@@ -79,6 +79,7 @@ gemm_bf16_N256_K7168.json
 gemm_bf16_N4096_K4096.json
 gemm_tf32_N256_K8192.json
 gemm_fp4_N2048_K7168_block_size16.json
+mm_fp4_gelu_quantize_N4352_kp576.json
 gemm_fp8_N1536_K7168.json
 mm_bf16_fp8_N4096_K4096.json
 mm_fp16_fp8_N4096_K4096.json
@@ -116,6 +117,8 @@ mla_paged_decode_h16_ckv512_kpe64_ps1.json
 mla_paged_decode_h16_ckv512_kpe64_ps64.json
 mla_swa_decode_sq1_h64_d1088_dv1024_ps64.json
 attention_ts_decode_tuple_multi_q_sq4_h32_kv4_d128_ps32.json
+prims_ts_context_fixed_bf16_q_fp8_kv_bfloat16_causal_h4_kv2_d128_wl-1.json
+prims_ts_context_nhd_fp8_q_nvfp4_kv_bfloat16_causal_h4_kv2_d128_wl-1_ps32.json
 prims_ts_decode_wrapper_tuple_multi_q_causal_sq4_maxq4_maxk2048_wl-1_pf0_um0_h32_kv4_d128_ps32.json
 prims_ts_decode_wrapper_tuple_multi_q_causal_sq4_maxq4_maxk2048_wl-1_pf0_um0_h32_kv4_d128_ps32_scales_ft.json
 prims_ts_decode_wrapper_tuple_multi_q_causal_plan_seq_lens_sq4_maxq4_maxk2048_wl-1_pf1_um1_h32_kv4_d128_ps32.json
@@ -126,6 +129,8 @@ prims_ts_decode_mla_one_shot_h128_d_qk576_ckv512_kpe64_ps32_sq4.json
 prims_ts_decode_mla_one_shot_h128_d_qk576_ckv512_kpe64_ps32_sq4_scales_tf.json
 prims_ts_decode_mla_one_shot_cp8_i128_h128_d_qk576_ckv512_kpe64_ps32_sq4.json
 prims_ts_decode_mla_wrapper_causal_maxq4_maxk2048_h128_d_qk576_ckv512_kpe64_ps32_sq4.json
+prims_ts_q_token_kv_block_sparse_packed_shared_bf16_q_bf16_kv_h32_kv4_d128_ps32_topk16.json
+prims_ts_q_token_kv_block_sparse_wrapper_packed_shared_bf16_q_bf16_kv_h32_kv4_d128_ps32_topk16_kb4_maxk2048_g4.json
 mm_bf16_fp4_cudnn_N2048_K7168_block_size16.json
 mm_bf16_fp4_cute_dsl_N2048_K7168_block_size16.json
 mm_bf16_fp4_cute_dsl_native_sf1d_N256_K1024_K_packed512_block_size16_SF_dim_016384.json
@@ -953,6 +958,17 @@ try:
     flashinfer.gemm.mm_fp4(a_fp4, b_fp4, a_d4, b_d4, block_size=BS4)
 except Exception:
     pass  # Requires Blackwell (SM100+)
+
+# Dense NVFP4 GEMM with a tanh-GELU and NVFP4 output epilogue (SM120/SM121).
+try:
+    from flashinfer.trace.templates.gemm import _mm_fp4_gelu_quantize_init
+
+    flashinfer.mm_fp4_gelu_quantize(
+        **_mm_fp4_gelu_quantize_init(M=1984, N=4352, K_packed=576, device=device)
+    )
+except Exception:
+    pass  # Requires SM12x.
+
 
 # ── SVDQuant fused NVFP4 GEMM (Blackwell: M×3072@3072×3072, rank 32) ─────────
 try:
@@ -2981,6 +2997,65 @@ with contextlib.suppress(Exception):
         is_var_seq=False,
     )
 
+# Mixed-KV context is traced through the live planned wrapper.
+if torch.cuda.get_device_capability() == (10, 0):
+    _ctx_plan = dict(
+        device=device,
+        batch_size=1,
+        max_q_len=32,
+        max_kv_len=128,
+        num_qo_heads=4,
+        num_kv_heads=2,
+        head_dim=128,
+        out_dtype=torch.bfloat16,
+        mask_type="causal",
+    )
+    try:
+        from flashinfer.attention.prims_ts import BatchPrefillTSWrapper
+
+        _ctx_fixed = BatchPrefillTSWrapper()
+        _ctx_fixed.plan(
+            **_ctx_plan, q_dtype=torch.bfloat16, k_dtype=torch.float8_e4m3fn
+        )
+        _ctx_q = torch.empty((1, 32, 4, 128), device=device, dtype=torch.bfloat16)
+        _ctx_kv = torch.empty(
+            (1, 128, 2, 128), device=device, dtype=torch.float8_e4m3fn
+        )
+    except Exception as exc:
+        print(f"Skipping fixed BF16-Q/FP8-KV context trace: {exc}")
+    else:
+        fi_trace(_ctx_fixed.run, q=_ctx_q, k=_ctx_kv, v=_ctx_kv, save_dir=SAVE_DIR)
+
+    try:
+        from flashinfer.attention.prims_ts import BatchPrefillPagedTSWrapper
+
+        _ctx_paged = BatchPrefillPagedTSWrapper("NHD")
+        _ctx_paged.plan(
+            **_ctx_plan, page_size=32, q_dtype=torch.float8_e4m3fn, k_dtype=torch.uint8
+        )
+        _ctx_paged_q = torch.empty(
+            (32, 4, 128), device=device, dtype=torch.float8_e4m3fn
+        )
+        _ctx_pages = torch.empty((4, 32, 2, 64), device=device, dtype=torch.uint8)
+        _ctx_sf = torch.empty((4, 32, 2, 8), device=device, dtype=torch.float8_e4m3fn)
+        _ctx_qo_indptr = torch.tensor([0, 32], device=device, dtype=torch.int32)
+        _ctx_block_tables = torch.arange(4, device=device, dtype=torch.int32)[None]
+        _ctx_seq_lens = torch.tensor([128], device=device, dtype=torch.int32)
+    except Exception as exc:
+        print(f"Skipping paged NHD FP8-Q/NVFP4-KV context trace: {exc}")
+    else:
+        fi_trace(
+            _ctx_paged.run,
+            q=_ctx_paged_q,
+            k_cache=_ctx_pages,
+            v_cache=_ctx_pages,
+            kv_scale_factors=(_ctx_sf, _ctx_sf),
+            qo_indptr=_ctx_qo_indptr,
+            block_tables=_ctx_block_tables,
+            seq_lens_kv=_ctx_seq_lens,
+            save_dir=SAVE_DIR,
+        )
+
 # PrimTS FMHA decode: causal SQ4 through the one-shot, caller-workspace, and
 # reusable-wrapper public surfaces (SM100/SM103 only).
 for _pts_semantic_PS in (32, 4):
@@ -3118,6 +3193,93 @@ for _pts_semantic_PS in (32, 4):
                 workspace_buffer=_pts_workspace,
             )
             _pts_wrapper.run(_pts_q, _pts_cache, _pts_seq_lens, _pts_block_tables)
+
+
+# PrimTS QToken-KvBlock-Sparse-Attention: packed one-shot and reusable wrapper
+# public surfaces (SM100/SM103/SM107).
+with contextlib.suppress(Exception):
+    _qt_B, _qt_total_q = 2, 8
+    _qt_Hq, _qt_Hkv, _qt_D, _qt_PS = 32, 4, 128, 32
+    _qt_topk, _qt_max_kv, _qt_G, _qt_kb = 16, 2048, 4, 4
+    _qt_pages_per_req = _qt_max_kv // _qt_PS
+    _qt_num_pages = _qt_B * _qt_pages_per_req
+    _qt_q = torch.randn(_qt_total_q, _qt_Hq, _qt_D, dtype=torch.bfloat16, device=device)
+    _qt_k = torch.zeros(
+        _qt_num_pages, _qt_Hkv, _qt_PS, _qt_D, dtype=torch.bfloat16, device=device
+    )
+    _qt_v = torch.zeros_like(_qt_k)
+    for _qt_req in range(_qt_B):
+        _qt_page = _qt_req * _qt_pages_per_req
+        _qt_k[_qt_page, :, :4, :] = torch.randn(
+            _qt_Hkv, 4, _qt_D, dtype=torch.bfloat16, device=device
+        )
+        _qt_v[_qt_page, :, :4, :] = torch.randn(
+            _qt_Hkv, 4, _qt_D, dtype=torch.bfloat16, device=device
+        )
+    _qt_block_table = torch.arange(
+        _qt_num_pages, dtype=torch.int32, device=device
+    ).view(_qt_B, _qt_pages_per_req)
+    _qt_indexer_block_ids = torch.zeros(
+        _qt_total_q, _qt_topk, dtype=torch.int32, device=device
+    )
+    _qt_token_to_request = torch.tensor(
+        [0, 0, 0, 0, 1, 1, 1, 1], dtype=torch.int32, device=device
+    )
+    _qt_query_positions = torch.tensor(
+        [0, 1, 2, 3, 0, 1, 2, 3], dtype=torch.int32, device=device
+    )
+    _qt_qo_indptr = torch.tensor([0, 4, 8], dtype=torch.int32, device=device)
+    _qt_ws_size = flashinfer.get_q_token_kv_block_sparse_workspace_size(
+        _qt_q,
+        _qt_k,
+        _qt_block_table,
+        block_topk=_qt_topk,
+        max_seq_len_kv=_qt_max_kv,
+        qo_indptr=_qt_qo_indptr,
+        group_size=_qt_G,
+        kv_block_size=_qt_kb,
+    )
+    _qt_workspace = torch.zeros(_qt_ws_size, dtype=torch.int8, device=device)
+    flashinfer.q_token_kv_block_sparse_attention_with_paged_kv_cache(
+        _qt_q,
+        (_qt_k, _qt_v),
+        _qt_block_table,
+        _qt_indexer_block_ids,
+        _qt_token_to_request,
+        _qt_query_positions,
+        _qt_workspace,
+        max_seq_len_kv=_qt_max_kv,
+        group_size=_qt_G,
+        kv_block_size=_qt_kb,
+        qo_indptr=_qt_qo_indptr,
+    )
+    _qt_wrapper = flashinfer.QTokenKvBlockSparsePagedTSWrapper()
+    _qt_wrapper.plan(
+        _qt_qo_indptr.numel() - 1,
+        _qt_Hq,
+        _qt_Hkv,
+        _qt_D,
+        _qt_kb,
+        _qt_PS,
+        _qt_topk,
+        _qt_max_kv,
+        device=_qt_q.device,
+        workspace_buffer=_qt_workspace,
+        packed_query=True,
+        group_size=_qt_G,
+        q_dtype=_qt_q.dtype,
+        kv_dtype=_qt_k.dtype,
+        out_dtype=_qt_q.dtype,
+    )
+    _qt_wrapper.run(
+        _qt_q,
+        (_qt_k, _qt_v),
+        _qt_block_table,
+        _qt_indexer_block_ids,
+        _qt_token_to_request,
+        _qt_query_positions,
+        qo_indptr=_qt_qo_indptr,
+    )
 
 
 # PrimTS MLA decode: the same causal SQ4 contract through all three public

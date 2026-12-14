@@ -581,7 +581,10 @@ def moe_reference_iq2_xs(
     swiglu_limit=None,
 ):
     """FP32 MoE oracle with BF16 decoded weights and materialized boundaries."""
-    if activation not in {"silu", "relu2"} or w13_layout not in {"w13", "w31"}:
+    if activation not in {"silu", "gelu_tanh", "relu2"} or w13_layout not in {
+        "w13",
+        "w31",
+    }:
         raise ValueError("unsupported IQ2_XS oracle activation or projection order")
     output = torch.zeros_like(x, dtype=torch.float32)
     selected = range(w13.shape[0]) if expert_ids is None else expert_ids
@@ -594,7 +597,7 @@ def moe_reference_iq2_xs(
         first = dequantize_blocks(w13[local]).bfloat16().to(x.device).float()
         second = dequantize_blocks(w2[local]).bfloat16().to(x.device).float()
         projected = (x[row].float() @ first.T).bfloat16().float()
-        if activation == "silu":
+        if activation in ("silu", "gelu_tanh"):
             left, right = projected.chunk(2, -1)
             gate, up = (left, right) if w13_layout == "w31" else (right, left)
             if swiglu_limit is not None:
@@ -602,7 +605,12 @@ def moe_reference_iq2_xs(
                     gate.clamp(max=swiglu_limit),
                     up.clamp(-swiglu_limit, swiglu_limit),
                 )
-            intermediate = (torch.nn.functional.silu(gate) * up).bfloat16().float()
+            act = (
+                torch.nn.functional.silu(gate)
+                if activation == "silu"
+                else torch.nn.functional.gelu(gate, approximate="tanh")
+            )
+            intermediate = (act * up).bfloat16().float()
         else:
             intermediate = projected.relu().square().bfloat16().float()
         contribution = (

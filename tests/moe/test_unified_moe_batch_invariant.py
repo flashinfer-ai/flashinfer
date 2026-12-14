@@ -1123,6 +1123,164 @@ def test_ranking_is_memoised_per_token_count():
     assert _rank_grouped.cache_info().hits == hits + 2
 
 
+def test_tuned_records_keep_the_pick_and_gemm2s_two_objects():
+    """What the runners hand the autotuner per GEMM (``schedule.tuned_head`` on GEMM2's ranked list): in rank order, the
+    records of the first ``TUNE_OBJECTS_GEMM2`` compiled objects (a grouped record's raster twin is its record's object, a
+    swapped record its own), the first record always; GEMM1's list is the ranked one. Over every class's runner at a
+    spread of shapes, token counts and both parts, device-free: each list starts with the ranking's first record (the
+    dispatcher's pick is untouched), is a part of the ranked list in its order, and what is left out is a further object."""
+    import dataclasses
+
+    from flashinfer.fused_moe import (
+        BatchInvariantFp4Config,
+        BatchInvariantFp8BlockConfig,
+        BatchInvariantFp8PerTensorConfig,
+        QuantFormat,
+    )
+    from flashinfer.fused_moe.batch_invariant import schedule as S
+    from flashinfer.fused_moe.batch_invariant.runner_fp4 import BatchInvariantFp4Runner
+    from flashinfer.fused_moe.batch_invariant.runner_fp8 import (
+        BatchInvariantFp8PerTensorRunner,
+    )
+    from flashinfer.fused_moe.batch_invariant.runner_fp8_block import (
+        BatchInvariantFp8BlockRunner,
+    )
+    from flashinfer.fused_moe.batch_invariant.runner_fp8bs import (
+        _configs_from_tactic_bs,
+    )
+    from flashinfer.gemm.batch_invariant.generator import Knobs
+
+    assert S.TUNE_OBJECTS_GEMM2 == 2
+    gm = Knobs((128, 256), (1, 2), False, True, "m", 1)
+    gn = dataclasses.replace(gm, raster_along="n")
+    g2 = Knobs((128, 192), (1, 2), False, True, "m", 1)
+    g3 = Knobs((256, 256), (2, 1), True, True, "m", 1)
+    s8, s16, s32 = (
+        Knobs((128, tn), (1, 1), False, True, "m", 1, swap_ab=True)
+        for tn in (8, 16, 32)
+    )
+    assert S.object_key(gm) == S.object_key(gn) == gm and S.object_key(s8) == s8
+    assert S.tuned_head([gm, gn, g2]) == [
+        gm,
+        gn,
+        g2,
+    ]  # two objects: the twin compiles nothing
+    assert S.tuned_head([gm, g2, g3]) == [gm, g2]
+    assert S.tuned_head([s8, s16, s32]) == [s8, s16]
+    assert S.tuned_head([gm, s8, gn, g2, s16]) == [gm, s8, gn]
+    assert S.tuned_head([gm, g2, g3], 1) == [gm] and S.tuned_head([]) == []
+
+    def check(ranked, tuned, where):
+        (r1, r2), (t1, t2) = ranked, tuned
+        assert t1 == r1 and t2 == S.tuned_head(r2), where
+        assert t2 and t2[0] == r2[0] and [c for c in r2 if c in t2] == t2, where
+        assert len({S.object_key(c) for c in t2}) <= S.TUNE_OBJECTS_GEMM2, where
+        kept = {S.object_key(c) for c in t2}
+        assert all(S.object_key(c) not in kept for c in r2 if c not in t2), where
+
+    def config(quant, backend, k, E, I):
+        return MoEConfig(
+            routing=RoutingConfig(
+                num_experts=E, top_k=k, method=RoutingMethodType.Renormalize
+            ),
+            quant=quant,
+            experts=ExpertConfig(intermediate_size=I),
+            activation=_SWIGLU,
+            backend=BackendOptions((backend,)),
+        )
+
+    Q = QuantFormat
+    dev = torch.device("cuda", 0)
+    fp8 = QuantConfig(weight=Q.FP8PerTensor, activation=Q.FP8PerTensor)
+    block = {
+        name: QuantConfig(weight=getattr(Q, name), activation=getattr(Q, name))
+        for name in ("MXFP8", "DeepSeekFp8")
+    }
+    fp4 = {
+        "nvfp4": QuantConfig(weight=Q.NVFP4, activation=Q.NVFP4),
+        "mxfp4": QuantConfig(weight=Q.MXFP4, activation=Q.MXFP4),
+        "mxfp4w8a": QuantConfig(weight=Q.MXFP4, activation=Q.MXFP8),
+    }
+    checked = shortened = 0
+    for family, sms, k64 in (("sm_107", 212, "_k64"), ("sm_100", 148, "")):
+        for H, I, E, k in (
+            (256, 128, 16, 4),
+            (1024, 512, 64, 6),
+            (2048, 768, 128, 8),
+            (7168, 2048, 256, 8),
+        ):
+            base = [
+                BatchInvariantMoeRunner(
+                    config(QuantConfig(), BatchInvariantBf16Config(), k, E, I), dev
+                ),
+                BatchInvariantFp8PerTensorRunner(
+                    config(fp8, BatchInvariantFp8PerTensorConfig(), k, E, I), dev
+                ),
+                BatchInvariantFp8BlockRunner(
+                    config(block["MXFP8"], BatchInvariantFp8BlockConfig(), k, E, I), dev
+                ),
+            ]
+            base[2]._in_fmt = "mxfp8" + k64
+            bs = BatchInvariantFp8BlockRunner(
+                config(block["DeepSeekFp8"], BatchInvariantFp8BlockConfig(), k, E, I),
+                dev,
+            )
+            four = {
+                name: BatchInvariantFp4Runner(
+                    config(q, BatchInvariantFp4Config(), k, E, I), dev
+                )
+                for name, q in fp4.items()
+            }
+            four["mxfp4w8a"]._in_fmt = "mxfp4w8a" + k64
+            for r in base + [bs] + list(four.values()):
+                r._part = (sms, family)  # the ranking's part, as the build sets it
+            for T in (1, 8, 64, 300, 4096, 16384):
+                for r in base:
+                    r._hidden = H
+                    ranked, tuned = r._ranked(T), r._tuned_records(T)
+                    check(ranked, tuned, (type(r).__name__, family, H, T))
+                    assert (tuned[0][0], tuned[1][0]) == r._pick(T)
+                    checked += 1
+                    shortened += len(tuned[1]) < len(ranked[1])
+                for blk in (128, 32):
+                    default = bs._fused_default(T, blk)
+                    pairs = [_configs_from_tactic_bs(t) for t in bs._tactics(T, H, blk)]
+                    # the 128-wide class lists both requantization spellings, the dispatcher's first; the rule holds
+                    # per spelling
+                    spellings = list(dict.fromkeys(p[2] for p in pairs))
+                    where = ("fp8bs", blk, family, H, T)
+                    assert spellings == (
+                        [default, not default] if blk == 128 else [False]
+                    ), where
+                    for fused in spellings:
+                        mine = [p for p in pairs if p[2] == fused]
+                        ranked = bs._ranked_bs(T, H, blk, fused)
+                        tuned = (
+                            list(dict.fromkeys(p[0] for p in mine)),
+                            list(dict.fromkeys(p[1] for p in mine)),
+                        )
+                        check(ranked, tuned, where + (fused,))
+                        assert len(mine) == len(tuned[0]) * len(tuned[1]), where
+                        shortened += len(tuned[1]) < len(ranked[1])
+                    assert pairs[0] == bs._default(T, H, blk)
+                    checked += 1
+                for name, r in four.items():
+                    for gather_form in (
+                        (False, True) if name != "mxfp4w8a" else (False,)
+                    ):
+                        ranked = r._ranked(T, H, gather_form)
+                        tuned = r._tuned_records(T, H, gather_form)
+                        where = (name, family, H, T, gather_form)
+                        check(ranked, tuned, where)
+                        shortened += len(tuned[1]) < len(ranked[1])
+                        assert (tuned[0][0], tuned[1][0]) == (
+                            ranked[0][0],
+                            ranked[1][0],
+                        )
+                        checked += 1
+    assert checked == 2 * 4 * 6 * (3 + 2 + 5) and shortened > 0
+
+
 def test_powlu_chain_normalises_subnormal_gates():
     """The declared log scales a positive subnormal gate into the normal range before its mantissa / exponent split, so
     the PowLU chain at the smallest subnormals lands within a few binary32 ulps of the activation's definition (its
@@ -2132,8 +2290,9 @@ def test_batch_permutation_and_subbatch_invariance():
 
 @needs_device
 def test_every_tactic_computes_the_class_and_autotuning_keeps_the_bits():
-    """Every tactic the autotuner may pick (the dispatcher's ranked record pairs) gives the same bits; tuning the layer
-    profiles them and the output before, during and after tuning is one output."""
+    """Every tactic the autotuner may pick (the product of GEMM1's ranked records and GEMM2's tuned ones) gives the same
+    bits, and so does a pair with a ranked record the list leaves out (a winner tuned or written down under the longer
+    list still replays); tuning the layer profiles the list and the output before, during and after tuning is one output."""
     from flashinfer.autotuner import AutoTuner, autotune
 
     T, k, H, I, E = 300, 6, 1024, 512, 64
@@ -2163,11 +2322,29 @@ def test_every_tactic_computes_the_class_and_autotuning_keeps_the_bits():
     inputs = runner.pack_inputs(packd, W)
     tactics_d = runner.get_valid_tactics(inputs, None)
     assert any(_configs_from_tactic(t)[0].swap_ab for t in tactics_d), tactics_d
-    for t in tactics_d:
+    # the list: GEMM1's ranked records x GEMM2's tuned ones, the dispatcher's pick first; the ranked pairs it leaves out
+    # (GEMM2's further objects) are tactics all the same
+    r1, r2 = runner._ranked(3)
+    t1, t2 = runner._tuned_records(3)
+    assert tactics_d == [_tactic(c1, c2) for c1 in t1 for c2 in t2]
+    assert _configs_from_tactic(tactics_d[0]) == runner._pick(3) == (r1[0], r2[0])
+    beyond = [_tactic(c1, c2) for c1 in r1 for c2 in r2 if c2 not in t2]
+    assert beyond and not set(beyond) & set(tactics_d), (r2, t2)
+    for t in tactics_d + beyond:
         c1, c2 = _configs_from_tactic(t)
         assert _tactic(c1, c2) == t
         out = runner.forward(runner.pack_inputs(packd, W), tactic=t)
         assert torch.equal(bits(out), refd), t
+    # ... and as the layer's cached winner
+    layer.reset_winner()
+    with autotune(True):
+        assert torch.equal(bits(layer(packd, W)), refd)
+    (key, (winner, tactic)), *rest = layer._winners.items()
+    assert winner is runner and not rest and tuple(tactic) in set(tactics_d)
+    for t in (beyond[0], beyond[-1]):
+        layer._winners[key] = (runner, t)
+        assert torch.equal(bits(layer(packd, W)), refd), t
+    layer.reset_winner()
     failed_before = (
         len(AutoTuner.get().stats.failed_tactics)
         if hasattr(AutoTuner.get(), "stats")
@@ -3300,3 +3477,1239 @@ def test_f32_prerouted_weights_round_in_the_combine_kernel():
     a = fused_moe(x, ids.cuda(), weights.cuda(), Wm, w_round=True)
     b = fused_moe(x, ids.cuda(), w16.float().cuda(), Wm)
     assert torch.equal(bits(a), bits(b))
+
+
+def test_pick_memos_and_launch_handles_follow_the_rankings():
+    """The runners' memoised picks, every MoE ranking memo and the launch-handle cache follow the dispatcher's rank cache:
+    a clear of the rankings (a device's registered numbers, ``rank.cache_clear()``) bumps the pick generation, empties the
+    ranking memos of every class dispatcher and forgets the handles; ``clear_kernel_cache`` is the handles' own clear."""
+    import importlib
+
+    from flashinfer.fused_moe.batch_invariant import api
+    from flashinfer.fused_moe.batch_invariant import runner as R
+    from flashinfer.fused_moe.batch_invariant import schedule as S_
+    from flashinfer.gemm.batch_invariant import heuristic as H
+
+    g = R.pick_generation()
+    S_.rank_grouped(7, 1536, 2048, 128, "swiglu", 212, "sm_107", 3, n_active=56)
+    assert S_._rank_grouped.cache_info().currsize >= 1
+    api._HANDLES[("probe",)] = None
+    api.clear_kernel_cache()
+    assert not api._HANDLES
+    api._HANDLES[("probe",)] = None
+    H.rank.cache_clear()
+    assert R.pick_generation() == g + 1
+    assert S_._rank_grouped.cache_info().currsize == 0
+    assert not api._HANDLES
+    for mod, fn in (
+        ("schedule_fp4", "_rank_grouped_fp4"),
+        ("schedule_fp8bs", "_rank_grouped_fp8bs"),
+        ("schedule_mxfp8", "_rank_grouped_mx"),
+        ("schedule_mxfp4w8a", "_rank_grouped_mx"),
+    ):
+        m = importlib.import_module(f"flashinfer.fused_moe.batch_invariant.{mod}")
+        assert getattr(m, fn).cache_clear in H._RANK_DEPENDENT_CACHES, mod
+
+
+def test_lazy_names_resolve_once_and_keep_the_light_import():
+    """``LazyNames`` binds every name of its loader at the first access and serves attributes afterwards; the loaders of
+    the runners name the kernel modules, which the package's import leaves unloaded until a kernel is first needed."""
+    from flashinfer.batch_invariant.support import LazyNames
+
+    loads = []
+
+    def load():
+        loads.append(1)
+        return dict(a=1, b=2)
+
+    names = LazyNames(load)
+    assert names.b == 2 and names.a == 1 and loads == [1]
+    assert "a" in vars(names) and "b" in vars(names)
+    assert not hasattr(names, "c")
+
+
+@needs_device
+def test_forward_memoises_the_pick_and_the_launch_handles():
+    """A forward after the first at a shape ranks nothing and fetches no compiled object: the runner's pick is memoised per
+    (token count, hidden size), the activation term is derived once, the two GEMM launches take cached handles keyed by
+    the indexed device, the record and the chain, and the memos empty with the rankings; the bits are the same throughout."""
+    from flashinfer.fused_moe.batch_invariant import api
+    from flashinfer.fused_moe.batch_invariant.runner import pick_generation
+    from flashinfer.gemm.batch_invariant.heuristic import rank
+
+    T, k, H, I, E = 5, 4, 256, 128, 16
+    x, logits, w1, w2 = _problem(T, k, H, I, E, seed=77)
+    layer = _layer(k, E, I)
+    W = _weights(w1, w2)
+    runner = layer.runners[0]
+    assert isinstance(runner, BatchInvariantMoeRunner)
+    pack = _logits_pack(x, logits)
+    ref = bits(layer(pack, W))
+    assert runner._act is not None and runner._activation() is runner._act
+    api.clear_kernel_cache()
+    runner._picks.clear()
+    calls = []
+    orig = runner._ranked
+
+    def counted(*args, **kw):
+        calls.append(1)
+        return orig(*args, **kw)
+
+    runner._ranked = counted  # type: ignore[method-assign]
+    try:
+        assert torch.equal(bits(layer(pack, W)), ref)
+        assert len(calls) == 1 and (T, H) in runner._picks
+        handles = dict(api._HANDLES)
+        assert len(handles) >= 2
+        dev = torch.cuda.current_device()
+        assert all(key[0] == dev for key in handles)
+        assert torch.equal(bits(layer(pack, W)), ref)
+        assert len(calls) == 1 and handles == api._HANDLES
+        rank.cache_clear()  # the rankings' clear takes the handles with it and retires the picks (dropped at the next pick)
+        assert not api._HANDLES and runner._picks_gen != pick_generation()
+        assert torch.equal(bits(layer(pack, W)), ref)
+        assert len(calls) == 2 and api._HANDLES.keys() == handles.keys()
+    finally:
+        del runner._ranked
+    # the public op on the same records gives the same bits as the runner's launch on the validated pack
+    ids, wts = api.route(logits.cuda(), k, runner._method)
+    c1, c2 = runner._pick(T)
+    out = api.fused_moe(
+        x.cuda(),
+        ids,
+        wts,
+        api.MoEWeights.from_view(W.get_view(runner.backend_key)),
+        config1=c1,
+        config2=c2,
+    )
+    assert torch.equal(bits(out), ref)
+
+
+def test_grouped_raster_argument_is_validated_and_names_one_object():
+    """The grouped body's raster order is a launch argument: the two raster placements of a record name one compiled object
+    (``kernel_name`` without the raster and grid tokens: ``Knobs.describe_object`` of the object record), ``object_record``
+    keeps every other knob, and a raster value outside the record space is a host error before any launch; the swapped
+    records keep the raster in their object name (one raster, no twin)."""
+    import dataclasses
+    import re
+
+    from flashinfer.fused_moe.batch_invariant.blocks import compile as C
+    from flashinfer.gemm.batch_invariant.generator import Knobs
+
+    rm = Knobs((128, 128), (1, 2), False, True, "m", 1)
+    rn = dataclasses.replace(rm, raster_along="n")
+    assert C.object_record(rm) == C.object_record(rn) == rm
+    assert C.object_record(dataclasses.replace(rn, grid_clusters=7)) == rm
+    for chain in ("swiglu", "plain", "relu2"):
+        a, b = C.kernel_name(rm, chain), C.kernel_name(rn, chain)
+        assert a == b and re.search(r"_r[mn](_|$)|_g\d", a) is None, a
+        assert a.startswith("grouped_bf16_") and "_mma128x128_cl1x2_1cta_tma" in a
+    other = dataclasses.replace(rm, mma_tiler_mn=(128, 256))
+    assert C.kernel_name(other, "plain") != C.kernel_name(rm, "plain")
+    assert C.raster_arg(rm) == 1 and C.raster_arg(rn) == 0
+    with pytest.raises(ValueError, match="raster"):
+        C.raster_arg(dataclasses.replace(rm, raster_along="k"))
+    sw = Knobs((128, 16), (1, 1), False, True, "m", 1, swap_ab=True)
+    assert "_rm_" in C.swapped_kernel_name(sw, "plain")
+
+
+@needs_device
+def test_raster_placements_share_one_compiled_object_and_the_bits(monkeypatch):
+    """The two raster placements of a grouped record launch ONE compiled object (one ``jit.build_and_load`` name without the
+    raster token) with bit-identical outputs, through the grouped GEMM entry and through the fused op with the twins as
+    GEMM1's and GEMM2's records; a swapped record's object is its own. The order reaches the kernel as its last launch
+    argument, each twin's own value, also at a shape of several M blocks and N tiles per expert, where the two orders
+    visit the tiles differently and both give another record's bits."""
+    import dataclasses
+    import re
+
+    import flashinfer.batch_invariant.jit as J
+    from flashinfer.fused_moe.batch_invariant import api
+    from flashinfer.fused_moe.batch_invariant.blocks import compile as C
+    from flashinfer.gemm.batch_invariant.generator import Knobs
+
+    names = []
+    orig = J.build_and_load
+
+    def recording(module, kernel, compile_fn):
+        names.append(kernel)
+        return orig(module, kernel, compile_fn)
+
+    J.build_and_load = recording
+    try:
+        C._compiled_grouped.cache_clear()
+        api.clear_kernel_cache()
+        T, k, H, I, E = 300, 4, 256, 128, 16
+        x, logits, w1, w2 = _problem(T, k, H, I, E, seed=91, adversarial=True)
+        w = api.MoEWeights.prepare(w1, w2)
+        ids, wts = api.route(logits, k)
+        base = Knobs((128, 128), (1, 2), False, True, "m", 1)
+        twin = dataclasses.replace(base, raster_along="n")
+        assert C.get_compiled_grouped(base, w.chain1) is C.get_compiled_grouped(
+            twin, w.chain1
+        )
+        ref = bits(api.fused_moe(x, ids, wts, w, config1=base, config2=base))
+        for c1, c2 in ((twin, base), (base, twin), (twin, twin)):
+            assert torch.equal(
+                bits(api.fused_moe(x, ids, wts, w, config1=c1, config2=c2)), ref
+            ), (c1.describe(), c2.describe())
+        counts, dest, src = api.permute_plan(ids, E)
+        x_perm = api.gather_rows(x, src, k, T * k, 0, "bf16")[1]
+        a_m = api.grouped_gemm(x_perm, w.w1i, counts, base, w.chain1)
+        a_n = api.grouped_gemm(x_perm, w.w1i, counts, twin, w.chain1)
+        assert torch.equal(bits(a_m), bits(a_n))
+        # two objects (GEMM1's chain, GEMM2's), each asked of the loader once: a twin never asks again
+        grouped = [n for n in names if n.startswith("grouped_bf16_")]
+        assert len(grouped) == len(set(grouped)) == 2 and all(
+            re.search(r"_r[mn](_|$)", n) is None for n in grouped
+        ), names
+        # the raster argument at the kernel's boundary, at a shape with 3 / 0 / 2 / 1 M blocks and 3 N tiles
+        handle_of, rasters = api.launch_handle, []
+
+        def recording(*args, **kw):
+            h = handle_of(*args, **kw)
+
+            def kernel(*operands):
+                rasters.append(operands[-1])
+                return h.kernel(*operands)
+
+            return h._replace(kernel=kernel)
+
+        monkeypatch.setattr(api, "launch_handle", recording)
+        g = torch.Generator().manual_seed(93)
+        E2, N2, K2 = 4, 768, 256
+        cnt = torch.tensor([300, 0, 150, 40], dtype=torch.int32, device="cuda")
+        rows = torch.randn(490, K2, generator=g).to(torch.bfloat16).cuda()
+        wide = torch.randn(E2, N2, K2, generator=g).to(torch.bfloat16).cuda()
+        small = Knobs((64, 64), (1, 1), False, True, "m", 1)
+        want = bits(api.grouped_gemm(rows, wide, cnt, small, "plain"))
+        for record, arg in ((base, 1), (twin, 0)):
+            got = api.grouped_gemm(rows, wide, cnt, record, "plain")
+            assert torch.equal(bits(got), want), record.describe()
+            assert rasters[-1] == arg == C.raster_arg(record)
+    finally:
+        J.build_and_load = orig
+
+
+def test_combine_warps_per_token_is_validated_and_names_one_object():
+    """The combine's warps per token and its weight rounding are launch arguments: every count and both roundings name one
+    compiled object (``combine_kernel_name`` carries the slots and the formats, no placement or rounding token), the
+    placement's argument is the count's log2, the rule's picks are counts the argument takes, and a count outside them is a
+    host error before any launch."""
+    import inspect
+    import re
+
+    from flashinfer.fused_moe.batch_invariant import combine as CB
+
+    name = CB.combine_kernel_name(8, "bf16", "bf16")
+    assert name == "moe_combine_k8_bf16_bf16" and re.search(r"_w(r|\d)", name) is None
+    assert "w_round" not in inspect.signature(CB.combine_kernel_name).parameters
+    assert CB.combine_kernel_name(4, "bf16", "bf16") != name
+    assert [CB.wpt_arg(w) for w in CB.WPT_VALUES] == [0, 1, 2, 3, 4]
+    for bad in (0, 3, 32, -1):
+        with pytest.raises(ValueError, match="warps per token"):
+            CB.wpt_arg(bad)
+    for sms in (148, 212):
+        for T in (1, 2, 7, 64, 300, 4096, 100000):
+            for H in (8, 256, 2048, 7168, 16384):
+                assert CB.warps_per_token(T, H, sms) in CB.WPT_VALUES, (T, H, sms)
+
+
+@needs_device
+def test_combine_placements_share_one_compiled_object_and_the_bits():
+    """Every warps-per-token placement of the combine, with either weight rounding, launches ONE compiled object (one
+    ``jit.build_and_load`` name per slot count, without a placement or rounding token) and gives the bits of the class's
+    CPU fold (``reference.combine_cpu``; the rounded weights' fold with ``w_round``), a dropped slot included."""
+    import flashinfer.batch_invariant.jit as J
+    from flashinfer.fused_moe.batch_invariant import combine as CB
+    from flashinfer.fused_moe.batch_invariant.reference import combine_cpu
+
+    names = []
+    orig = J.build_and_load
+
+    def recording(module, kernel, compile_fn):
+        names.append(kernel)
+        return orig(module, kernel, compile_fn)
+
+    J.build_and_load = recording
+    try:
+        CB.get_compiled_combine.cache_clear()
+        CB._compiled_combine.cache_clear()
+        g = torch.Generator(device="cuda").manual_seed(17)
+        for T, k, H in ((1, 8, 2048), (37, 4, 512), (300, 8, 7168)):
+            Tk = T * k
+            dest = (
+                torch.randperm(Tk, device="cuda", generator=g)
+                .to(torch.int32)
+                .view(T, k)
+                .clone()
+            )
+            dest[0, k - 1] = -1  # a dropped slot: the term +0
+            y = torch.randn(Tk, H, device="cuda", generator=g).to(torch.bfloat16)
+            w = torch.rand(T, k, device="cuda", generator=g)
+            kernels, refs = set(), []
+            for w_round in (False, True):
+                w_ref = w.to(torch.bfloat16).float() if w_round else w
+                ref = bits(combine_cpu(y, dest, w_ref))
+                refs.append(ref)
+                for wpt in CB.WPT_VALUES:
+                    out = torch.empty(T, H, dtype=torch.bfloat16, device="cuda")
+                    launch = CB.get_compiled_combine(k, "bf16", "bf16", wpt, w_round)
+                    kernels.add(id(launch.func))
+                    assert launch.args == (CB.wpt_arg(wpt), int(w_round))
+                    launch(y, dest, w, out, T, H)
+                    torch.cuda.synchronize()
+                    assert torch.equal(bits(out.cpu()), ref), (T, k, H, wpt, w_round)
+            assert len(kernels) == 1, (T, k, H)
+            assert not torch.equal(refs[0], refs[1]), "the rounding changes the fold"
+        assert sorted(names) == [
+            "moe_combine_k4_bf16_bf16",
+            "moe_combine_k8_bf16_bf16",
+        ], names
+    finally:
+        J.build_and_load = orig
+        CB.get_compiled_combine.cache_clear()
+        CB._compiled_combine.cache_clear()
+
+
+@needs_device
+def test_a_malformed_weight_view_is_refused_where_it_enters():
+    """The launch runs on operands the pack validated, the weight view's tensors among them (the grouped entries' rules on
+    the weights; nothing else reads a view's tensors before the kernels do): a view with a weight of another dtype, a K-strided weight or a second weight that does not fit the first is refused by the layer
+    and by the public op with a host error naming the view, and the well-formed view still gives its bits."""
+    from flashinfer.fused_moe.batch_invariant import api
+
+    T, k, H, I, E = 5, 4, 256, 128, 16
+    x, logits, w1, w2 = _problem(T, k, H, I, E, seed=79)
+    layer, W = _layer(k, E, I), _weights(w1, w2)
+    runner = layer.runners[0]
+    key = runner.backend_key
+    pack = _logits_pack(x, logits)
+    ref = bits(layer(pack, W))
+    view = W.get_view(key)
+    w2v = view["w2"]
+    strided = torch.zeros(E, H, 2 * I, dtype=w2v.dtype, device=w2v.device)[:, :, ::2]
+    ids, wts = api.route(logits.cuda(), k, runner._method)
+    for name, bad, err in (
+        ("w2", w2v.float(), TypeError),
+        ("w2", strided, ValueError),
+        ("w2", w2v[:, :, : I - 8].contiguous(), ValueError),
+    ):
+        malformed = dict(view)
+        malformed[name] = bad
+        Wb = MoEWeightPack({})
+        Wb.prepare_for(key, malformed)
+        with pytest.raises(err, match="weight view"):
+            layer(pack, Wb)
+        with pytest.raises(err, match="weight view"):
+            api.fused_moe(x.cuda(), ids, wts, api.MoEWeights.from_view(malformed))
+    assert torch.equal(bits(layer(pack, W)), ref)
+
+
+@needs_device
+def test_a_weight_view_is_read_and_checked_once_until_it_changes(monkeypatch):
+    """The view ``prepare_weights`` hands out keeps the weights object the runner built and checked from it: it is read
+    and checked at the first call and not at the next ones; an item replaced or a tensor changed in place is noticed (a
+    malformed one is refused, the restored view gives its bits); a copy of the view is a plain mapping, read at every
+    call; and what is kept lives in the view: the layer holds nothing of a weight pack that was dropped."""
+    import gc
+    import weakref
+
+    from flashinfer.fused_moe.batch_invariant import api
+
+    T, k, H, I, E = 5, 4, 256, 128, 16
+    x, logits, w1, w2 = _problem(T, k, H, I, E, seed=83)
+    layer, W = _layer(k, E, I), _weights(w1, w2)
+    pack = _logits_pack(x, logits)
+    runner = layer.runners[0]
+    ref = bits(layer(pack, W))
+    view = W.get_view(runner.backend_key)
+    reads = []
+    from_view = api.MoEWeights.from_view
+    monkeypatch.setattr(
+        api.MoEWeights,
+        "from_view",
+        staticmethod(lambda v: (reads.append(1), from_view(v))[1]),
+    )
+    kept = runner.pack_inputs(pack, W).weights
+    assert runner.pack_inputs(pack, W).weights is kept and not reads
+    assert torch.equal(bits(layer(pack, W)), ref) and not reads
+    # an item replaced: read and checked again
+    good = view["w2"]
+    view["w2"] = good.float()
+    with pytest.raises(TypeError, match="weight view"):
+        layer(pack, W)
+    view["w2"] = good
+    assert torch.equal(bits(layer(pack, W)), ref) and len(reads) == 2
+    assert torch.equal(bits(layer(pack, W)), ref) and len(reads) == 2
+    # a tensor changed in place: read and checked again
+    view["w2"].transpose_(1, 2)
+    with pytest.raises(ValueError, match="weight view"):
+        layer(pack, W)
+    view["w2"].transpose_(1, 2)
+    assert torch.equal(bits(layer(pack, W)), ref) and len(reads) == 4
+    # a copy is a plain mapping: read at every call
+    Wc = MoEWeightPack({})
+    Wc.prepare_for(runner.backend_key, dict(view))
+    assert torch.equal(bits(layer(pack, Wc)), ref)
+    assert torch.equal(bits(layer(pack, Wc)), ref) and len(reads) == 6
+    # a well-formed weight in its place, by replacement and by an in-place write: the launch reads the view as it is
+    # now (the bits of a plain copy of it), nothing derived from the weight it held before
+    good, other = (
+        view["w2"],
+        _weights(*_problem(T, k, H, I, E, seed=89)[2:]).get_view(runner.backend_key)[
+            "w2"
+        ],
+    )
+    assert other.shape == good.shape and not torch.equal(other, good)
+
+    def as_a_copy():
+        Wd = MoEWeightPack({})
+        Wd.prepare_for(runner.backend_key, dict(view))
+        return bits(layer(pack, Wd))
+
+    view["w2"] = other
+    replaced = bits(layer(pack, W))
+    assert torch.equal(replaced, as_a_copy()) and not torch.equal(replaced, ref)
+    view["w2"] = good
+    assert torch.equal(bits(layer(pack, W)), ref)
+    saved = good.clone()
+    good.copy_(other)
+    assert torch.equal(bits(layer(pack, W)), replaced)
+    good.copy_(saved)
+    assert torch.equal(bits(layer(pack, W)), ref)
+    # a pack prepared and called under inference mode (its tensors track no version) is kept as well
+    with torch.inference_mode():
+        Wi = _weights(w1, w2)
+        assert torch.equal(bits(layer(pack, Wi)), ref)
+        assert (
+            runner.pack_inputs(pack, Wi).weights is runner.pack_inputs(pack, Wi).weights
+        )
+        assert torch.equal(bits(layer(pack, Wi)), ref)
+    # the kept object lives in the view: a dropped pack is released
+    W2 = _weights(w1, w2)
+    assert torch.equal(bits(layer(pack, W2)), ref)
+    alive = weakref.ref(W2.get_view(runner.backend_key)["w1i"])
+    del W2
+    gc.collect()
+    assert alive() is None
+
+
+def test_the_weight_view_keeps_what_was_checked_until_it_or_a_tensor_changes():
+    """``api._WeightView``: what a runner keeps in a view is handed out under its key while the view and its tensors are
+    as they were checked -- not after an item is set, deleted or updated, not after a tensor's in-place change (a write, a
+    resize, a ``.data`` assignment; for inference tensors, which track no version, a change of what the checks read), not
+    for a change made while the view was being checked, and never from a copy or a pickle, which carry the items alone."""
+    import copy
+    import io
+    import pickle
+
+    from flashinfer.fused_moe.batch_invariant import api
+
+    w1 = torch.zeros(4, 16, 8, dtype=torch.bfloat16)
+    w2 = torch.zeros(4, 8, 8, dtype=torch.bfloat16)
+    items = {"w1i": w1, "w2": w2, "gated": True, "act": "silu", "params": ()}
+    view = api.MoEWeights(w1, w2).view()
+    assert isinstance(view, dict) and list(view) == list(items)
+    assert all(view[n] is v or view[n] == v for n, v in items.items())
+    kept = api.MoEWeights(w1, w2)
+
+    def keep():
+        # what a runner keeps: a weights object over the view's own tensors
+        nonlocal kept
+        w, ticket = api.kept_weights(view, "class")
+        if w is None:
+            kept = api.MoEWeights(view["w1i"], view["w2"])
+            api.keep_weights(view, ticket, "class", kept)
+        assert api.kept_weights(view, "class") == (kept, None)
+
+    assert api.kept_weights({}, "class") == (
+        None,
+        None,
+    )  # a plain mapping keeps nothing
+    keep()
+    assert api.kept_weights(view, "another class")[0] is None
+    for change in (
+        lambda: w1.resize_(4, 16, 4),
+        lambda: w2.fill_(1.0),
+        lambda: setattr(w1, "data", torch.zeros(2, 2, 2, dtype=torch.bfloat16)),
+        lambda: view.__setitem__("w2", w2.clone()),
+        lambda: view.update(act="relu2"),
+        lambda: view.pop("act"),
+        lambda: view.setdefault("act", "silu"),
+        lambda: view.__delitem__("act"),
+        lambda: view.__ior__({"act": "silu"}),
+        lambda: view.popitem(),
+        lambda: view.clear(),
+    ):
+        keep()
+        change()
+        assert api.kept_weights(view, "class")[0] is None
+    # a change between the ticket and the keep: what was built before it is never handed out
+    view.update(items)
+    for change in (lambda: view.__setitem__("act", "relu2"), lambda: w2.zero_()):
+        w, ticket = api.kept_weights(view, "class")
+        change()
+        api.keep_weights(view, ticket, "class", kept)
+        assert api.kept_weights(view, "class")[0] is None
+    keep()
+    saved = io.BytesIO()
+    torch.save(view, saved)
+    saved.seek(0)
+    for c in (
+        dict(view),
+        view.copy(),
+        copy.copy(view),
+        copy.deepcopy(view),
+        pickle.loads(pickle.dumps(view)),
+        torch.load(saved, weights_only=True),
+    ):
+        assert type(c) is not type(view) and list(c) == list(view)
+        assert api.kept_weights(c, "class") == (None, None)
+    # inference tensors track no version: the view keeps on what the checks read of them
+    with torch.inference_mode():
+        i1 = torch.zeros(4, 16, 8, dtype=torch.bfloat16)
+        i2 = torch.zeros(4, 8, 8, dtype=torch.bfloat16)
+        view = api.MoEWeights(i1, i2).view()
+        keep()
+        i2.fill_(1.0)  # a write changes nothing the checks read
+        assert api.kept_weights(view, "class")[0] is kept
+        for change in (
+            lambda: i2.transpose_(1, 2),
+            lambda: i1.resize_(4, 16, 4),
+            lambda: view.__setitem__("w2", i2.clone()),
+        ):
+            keep()
+            change()
+            assert api.kept_weights(view, "class")[0] is None
+    keep()  # and outside the mode that made them
+
+
+def test_the_launch_operands_are_built_once_for_a_kept_weights_object_only():
+    """``api.launch_operands``: what a fused launch derives from the weights alone is built once per argument set for the
+    weights object a view keeps (the runner's own, dropped with the view), and at every call for a caller's weights
+    object, whose fields may change between calls."""
+    from flashinfer.fused_moe.batch_invariant import api
+
+    w1 = torch.zeros(4, 16, 8, dtype=torch.bfloat16)
+    w2 = torch.zeros(4, 8, 8, dtype=torch.bfloat16)
+    built = []
+
+    def build(w, *args):
+        built.append(args)
+        return w.w1i.permute(1, 2, 0), w.w2.permute(1, 2, 0)
+
+    mine = api.MoEWeights(w1, w2)
+    a = api.launch_operands(mine, build)
+    b = api.launch_operands(mine, build)
+    assert (
+        len(built) == 2 and a[0] is not b[0]
+    )  # a caller's object: built at every call
+    mine.w2 = torch.ones(4, 8, 8, dtype=torch.bfloat16)
+    assert (
+        api.launch_operands(mine, build)[1]._base is mine.w2
+    )  # of the fields as they are now
+    view = mine.view()
+    w, ticket = api.kept_weights(view, "class")
+    kept = api.MoEWeights.from_view(view)
+    api.keep_weights(view, ticket, "class", kept)
+    del built[:]
+    a = api.launch_operands(kept, build, "x")
+    assert api.launch_operands(kept, build, "x") is a and a[0]._base is w1
+    c = api.launch_operands(
+        kept, build, "y"
+    )  # other arguments: built once each, both kept
+    assert c is not a and api.launch_operands(kept, build, "x") is a
+    assert api.launch_operands(kept, build, "y") is c and built == [("x",), ("y",)]
+    view["w2"] = w2  # the view changed: its next weights object starts without them
+    w, ticket = api.kept_weights(view, "class")
+    again = api.MoEWeights.from_view(view)
+    api.keep_weights(view, ticket, "class", again)
+    assert api.launch_operands(again, build, "x")[1]._base is w2 and len(built) == 3
+
+
+def test_a_bulk_update_that_raises_part_way_retires_the_kept_weights():
+    """``update`` and ``|=`` of a weight view with a sequence whose later element is malformed raise after the earlier
+    items were replaced: what was kept from the view before is retired all the same, so the next call reads and checks
+    the mapping as it stands."""
+    from flashinfer.fused_moe.batch_invariant import api
+
+    w1 = torch.zeros(4, 16, 8, dtype=torch.bfloat16)
+    w2 = torch.zeros(4, 8, 8, dtype=torch.bfloat16)
+    for bulk in (
+        lambda view, items: view.update(items),
+        lambda view, items: view.__ior__(items),
+    ):
+        view = api.MoEWeights(w1, w2).view()
+        _, ticket = api.kept_weights(view, "class")
+        api.keep_weights(view, ticket, "class", api.MoEWeights(w1, w2))
+        assert api.kept_weights(view, "class")[0] is not None
+        replacement = w2.clone()
+        with pytest.raises((ValueError, TypeError)):
+            bulk(view, [("w2", replacement), ("no value",)])
+        assert view["w2"] is replacement  # the first item went in before the error
+        assert api.kept_weights(view, "class")[0] is None
+
+
+def test_tuned_head_counts_the_placements_of_one_grouped_object_once():
+    """``schedule.tuned_head`` counts compiled objects: grouped records that differ in their launch arguments alone (the
+    raster order, the grid) are one object -- the identity ``blocks.compile.object_record`` compiles under, which
+    ``schedule.object_key`` restates over the whole grouped space; a swapped record's grid likewise -- so they do not shut
+    out the record of a second object; and the first record stays whatever the limit."""
+    import dataclasses
+
+    from flashinfer.fused_moe.batch_invariant import schedule as S
+    from flashinfer.fused_moe.batch_invariant.blocks.compile import (
+        object_record,
+        swapped_kernel_name,
+    )
+    from flashinfer.gemm.batch_invariant.generator import Knobs
+
+    gm = Knobs((128, 256), (1, 2), False, True, "m", 1)
+    gg = dataclasses.replace(gm, grid_clusters=7)
+    gn = dataclasses.replace(gm, raster_along="n")
+    g2 = Knobs((128, 192), (1, 2), False, True, "m", 1)
+    g3 = Knobs((256, 256), (2, 1), True, True, "m", 1)
+    for g in (gm, gg, gn, g2, g3):
+        assert S.object_key(g) == object_record(g)
+    assert S.object_key(gg) == S.object_key(gn) == S.object_key(gm) == gm
+    # the dispatcher restates the object's identity (it imports no kernel module): in step over the grouped space
+    for c in S.grouped_knobs():
+        for twin in (
+            c,
+            dataclasses.replace(c, raster_along="n"),
+            dataclasses.replace(c, grid_clusters=5),
+        ):
+            assert S.object_key(twin) == object_record(twin) == object_record(c)
+    # a swapped record's grid is a launch argument as well: one name, one object
+    for c in S.swapped_knobs():
+        other = dataclasses.replace(c, grid_clusters=5)
+        assert S.object_key(other) == S.object_key(c) == c
+        assert swapped_kernel_name(other, "plain") == swapped_kernel_name(c, "plain")
+    assert S.tuned_head([gm, gg, g2, g3]) == [gm, gg, g2]
+    assert S.tuned_head([gm, gn, gg, g2, g3]) == [gm, gn, gg, g2]
+    for limit in (0, -3):
+        assert S.tuned_head([gm, g2, g3], limit) == [gm]
+        assert S.tuned_head([gm, gg, g2], limit) == [gm, gg]
+        assert S.tuned_head([], limit) == []
+
+
+@needs_device
+def test_grouped_entries_fetch_the_compiled_object_once(monkeypatch):
+    """``grouped_gemm`` and ``grouped_gemm_gather`` ask for the compiled object once per call: a call with rows gets it
+    from the launch (its handle, once kept, asks no more), an empty call asks for it itself, since an empty call still
+    compiles the object. The records fix their grid, so the handle is kept without the device's occupancy answer (a
+    cold device may still be on the fallback count, whose handle is built again: the test below)."""
+    import dataclasses
+
+    from flashinfer.fused_moe.batch_invariant import api
+    from flashinfer.fused_moe.batch_invariant.schedule import swapped_knobs
+    from flashinfer.gemm.batch_invariant.generator import Knobs
+
+    bodies = api._k.bodies
+    calls = []
+    for name in ("get_compiled_grouped", "get_compiled_swapped"):
+        orig = getattr(bodies, name)
+
+        def counted(*args, _orig=orig, _name=name, **kw):
+            calls.append(_name)
+            return _orig(*args, **kw)
+
+        monkeypatch.setattr(bodies, name, counted)
+    g = torch.Generator().manual_seed(23)
+    E, N, K = 4, 128, 256
+    counts = [3, 0, 9, 4]
+    Tk = sum(counts)
+    cnt = torch.tensor(counts, dtype=torch.int32, device="cuda")
+    w = torch.randn(E, N, K, generator=g).to(torch.bfloat16).cuda()
+    a = torch.randn(Tk, K, generator=g).to(torch.bfloat16).cuda()
+    perm = torch.randperm(Tk, generator=g).to(torch.int32).cuda()
+    dense = dataclasses.replace(
+        Knobs((64, 64), (1, 1), False, True, "m", 1), grid_clusters=4
+    )
+    narrow = dataclasses.replace(
+        next(c for c in swapped_knobs() if c.swap_ab), grid_clusters=4
+    )
+    empty = torch.zeros(E, dtype=torch.int32, device="cuda")
+    for entry, cfg, args, none in (
+        (api.grouped_gemm, dense, (a, w, cnt), (a[:0], w, empty)),
+        (
+            api.grouped_gemm_gather,
+            narrow,
+            (a, perm, 1, w, cnt),
+            (a, perm[:0], 1, w, empty),
+        ),
+    ):
+        api.clear_kernel_cache()
+        calls.clear()
+        ref = entry(*args, cfg, "plain", Tk=Tk)
+        assert len(calls) == 1, (entry.__name__, calls)  # the launch's own fetch
+        again = entry(*args, cfg, "plain", Tk=Tk)
+        assert len(calls) == 1, (entry.__name__, calls)  # the kept handle: no fetch
+        assert torch.equal(bits(ref), bits(again))
+        api.clear_kernel_cache()
+        calls.clear()
+        out = entry(*none, cfg, "plain", Tk=0)
+        assert out.shape[0] == 0 and len(calls) == 1, (entry.__name__, calls)
+
+
+def test_a_launch_handle_is_kept_only_at_the_devices_recorded_cluster_count(
+    monkeypatch,
+):
+    """``api.launch_handle`` keeps a handle once its cluster count is the device's answer: the count recorded for the
+    device (or the record's own grid). A count returned as the fallback while the occupancy query was still being retried
+    is not kept, also when another thread recorded the measured count in between: the next call builds the handle again."""
+    import dataclasses
+
+    from flashinfer.fused_moe.batch_invariant import api
+    from flashinfer.gemm.batch_invariant.generator import Knobs
+
+    dev = torch.device("cuda", 0)
+    cfg = Knobs((128, 128), (1, 2), False, True, "m", 1)
+    size = cfg.cluster_m * cfg.cluster_n
+    saved = dict(api._CO_RESIDENT)
+    built = []
+
+    def build():
+        built.append(1)
+        return "kernel"
+
+    api.clear_kernel_cache()
+    try:
+        monkeypatch.setattr(api, "persistent_clusters", lambda d, c: 99)  # the fallback
+        api._CO_RESIDENT.pop((0, size), None)
+        h = api.launch_handle(dev, cfg, ("probe",), build)
+        assert h.clusters == 99 and not api._HANDLES  # nothing recorded yet
+        api._CO_RESIDENT[(0, size)] = (
+            53  # recorded by another thread after the fallback was returned
+        )
+        h = api.launch_handle(dev, cfg, ("probe",), build)
+        assert h.clusters == 99 and not api._HANDLES and len(built) == 2
+        monkeypatch.setattr(api, "persistent_clusters", lambda d, c: 53)
+        h = api.launch_handle(dev, cfg, ("probe",), build)
+        assert h.clusters == 53 and len(api._HANDLES) == 1
+        assert api.launch_handle(dev, cfg, ("probe",), build) is h and len(built) == 3
+        # a record that fixes its grid is kept at that grid
+        fixed = dataclasses.replace(cfg, grid_clusters=7)
+        monkeypatch.setattr(api, "persistent_clusters", lambda d, c: c.grid_clusters)
+        hf = api.launch_handle(dev, fixed, ("probe",), build)
+        assert (
+            hf.clusters == 7 and api.launch_handle(dev, fixed, ("probe",), build) is hf
+        )
+    finally:
+        api._CO_RESIDENT.clear()
+        api._CO_RESIDENT.update(saved)
+        api.clear_kernel_cache()
+
+
+def test_a_launch_handle_built_across_a_clear_is_not_kept(monkeypatch):
+    """A handle whose kernel was being built when another thread cleared the handles (``clear_kernel_cache()``) is
+    returned and not kept: it is stored in the table its lookup read, which the clear replaced, so no handle from before a
+    clear is handed out after it -- also for a record that fixes its grid, which is kept without asking the device."""
+    import dataclasses
+
+    from flashinfer.fused_moe.batch_invariant import api
+    from flashinfer.gemm.batch_invariant.generator import Knobs
+
+    dev = torch.device("cuda", 0)
+    cfg = dataclasses.replace(
+        Knobs((128, 128), (1, 2), False, True, "m", 1), grid_clusters=7
+    )
+    built = []
+
+    def build_then_cleared():
+        built.append(1)
+        if len(built) == 1:
+            api.clear_kernel_cache()  # another thread, between the lookup and the store
+        return "kernel"
+
+    monkeypatch.setattr(api, "persistent_clusters", lambda d, c: c.grid_clusters)
+    api.clear_kernel_cache()
+    try:
+        h = api.launch_handle(dev, cfg, ("probe",), build_then_cleared)
+        assert h.clusters == 7 and not api._HANDLES
+        again = api.launch_handle(dev, cfg, ("probe",), build_then_cleared)
+        assert again is not h and len(built) == 2 and len(api._HANDLES) == 1
+        assert api.launch_handle(dev, cfg, ("probe",), build_then_cleared) is again
+        assert len(built) == 2
+    finally:
+        api.clear_kernel_cache()
+
+
+def test_the_memo_of_picks_is_bounded():
+    """A runner's memo of picks does not grow with the token counts it has seen: it starts over at
+    ``runner.PICKS_MAX`` entries, and a pick taken again afterwards is the same pick."""
+    from flashinfer.fused_moe.batch_invariant import runner as R
+
+    r = BatchInvariantMoeRunner(_config(8, 64, 256), torch.device("cuda", 0))
+    r._part = (212, "sm_107")  # the ranking's part, as the build sets it
+    r._hidden = 1024
+    picks = {T: r._pick(T) for T in range(1, 1025)}
+    assert 0 < len(r._picks) <= R.PICKS_MAX
+    assert all(r._pick(T) == picks[T] for T in range(1, 1025, 97))
+    assert len(r._picks) <= R.PICKS_MAX
+
+
+def test_a_pick_computed_across_a_clear_of_the_rankings_is_not_kept():
+    """A pick whose rankings were read before another thread cleared them (``clear_rank_cache()``; that thread's own
+    pick then takes the runner's memo at the new generation) is returned but not kept: the generation is read before the
+    rankings and the pick is stored only when it is unchanged, in a memo that belongs to one generation."""
+    from flashinfer.fused_moe.batch_invariant.runner import pick_generation
+    from flashinfer.gemm.batch_invariant.heuristic import rank
+
+    r = BatchInvariantMoeRunner(_config(8, 64, 256), torch.device("cuda", 0))
+    r._part = (212, "sm_107")  # the ranking's part, as the build sets it
+    r._hidden = 1024
+    orig, calls = r._ranked, []
+
+    def ranked_then_cleared(T, H=None):
+        out = orig(T, H)
+        calls.append(T)
+        if len(calls) == 1:
+            rank.cache_clear()  # another thread clears the rankings ...
+            r._memo()  # ... and takes the memo for its own pick
+        return out
+
+    r._ranked = ranked_then_cleared  # type: ignore[method-assign]
+    g = pick_generation()
+    first = r._pick(7)
+    assert pick_generation() == g + 1 and (7, 1024) not in r._picks
+    assert r._pick(7) == first and calls == [7, 7] and (7, 1024) in r._picks
+    assert r._pick(7) == first and calls == [7, 7]
+
+
+def test_a_pick_is_ranked_and_kept_at_the_calls_hidden_size():
+    """A forward passes its hidden size to the pick: the memo's key and the ranking take that one value, whatever the
+    runner's last hidden size is by then (another thread's forward at another size moves it between the two reads)."""
+    r = BatchInvariantMoeRunner(_config(8, 64, 256), torch.device("cuda", 0))
+    r._part = (212, "sm_107")  # the ranking's part, as the build sets it
+    r._hidden = 1024
+    want = r._ranked(7)
+    orig, asked = r._ranked, []
+
+    def ranked_after_another_forward(T, H=None):
+        r._hidden = 2048  # another thread's forward, at another hidden size
+        asked.append(H)
+        return orig(T, H)
+
+    r._ranked = ranked_after_another_forward  # type: ignore[method-assign]
+    r._hidden = 2048
+    assert r._pick(7, 1024) == (want[0][0], want[1][0]) and asked == [1024]
+    assert (7, 1024) in r._picks and (7, 2048) not in r._picks
+    assert r._ranked(7, 1024) == want and r._tuned_records(7, 1024)[0] == want[0]
+    r._hidden = 1024
+    assert r._pick(7) == r._pick(
+        7, 1024
+    )  # the runner's last hidden size when none is passed
+
+
+def test_launch_operands_keep_aliases_and_build_copies_per_launch():
+    """``api.launch_operands``: for a weights object a view keeps, a set of operands that aliases the weights' memory is
+    built once per arguments and kept; a set with a tensor that is a copy is marked ``_PER_LAUNCH`` and built at every
+    launch. A weights object no view keeps has its operands built at every call."""
+    from flashinfer.fused_moe.batch_invariant import api
+
+    w1 = torch.zeros(4, 16, 8, dtype=torch.bfloat16)
+    w2 = torch.zeros(4, 8, 8, dtype=torch.bfloat16)
+    view = api.MoEWeights(w1, w2).view()
+    w = api.MoEWeights(view["w1i"], view["w2"])
+    calls = []
+
+    def aliasing(w, tag):
+        calls.append(("alias", tag))
+        return w.w1i.permute(1, 2, 0), w.w2.permute(1, 2, 0)
+
+    def copying(w, tag):
+        calls.append(("copy", tag))
+        return w.w1i.permute(1, 2, 0), w.w2.clone()
+
+    api.launch_operands(w, aliasing, "a")
+    api.launch_operands(w, aliasing, "a")
+    assert calls == [("alias", "a")] * 2  # a caller's object: nothing stays with it
+    calls.clear()
+    api.keep_weights(view, api.kept_weights(view, "class")[1], "class", w)
+    assert api.kept_weights(view, "class")[0] is w
+    first = api.launch_operands(w, aliasing, "a")
+    assert api.launch_operands(w, aliasing, "a") is first and len(calls) == 1
+    assert api.launch_operands(w, aliasing, "b") is not first and len(calls) == 2
+    calls.clear()
+    one, two = (api.launch_operands(w, copying, "c") for _ in range(2))
+    assert w._ops[("c",)] is api._PER_LAUNCH and one is not two
+    assert calls == [("copy", "c")] * 2 and one[1] is not two[1]
+
+
+@needs_device
+def test_kept_launch_operands_alias_the_weights():
+    """What a kept weights object keeps for the launches aliases the view's tensors (the kernel views of the weights):
+    the prepared view's operands are all kept. This class flattens no scale bytes; the classes that do test the
+    operand sets built per launch (a set with a copy is never kept)."""
+    from flashinfer.fused_moe.batch_invariant import api
+
+    T, k, H, I, E = 9, 4, 256, 128, 16
+    x, logits, w1, w2 = _problem(T, k, H, I, E, seed=131)
+    layer, W = _layer(k, E, I), _weights(w1, w2)
+    pack = _logits_pack(x, logits)
+    runner = layer.runners[0]
+    view = W.get_view(runner.backend_key)
+
+    layer(pack, W)
+    w = view._kept[2]
+    assert w._ops and all(ops is not api._PER_LAUNCH for ops in w._ops.values())
+    for ops in w._ops.values():
+        assert api._storages(api._tensors_in(ops)) <= w._own
+
+
+@needs_device
+def test_a_mutable_item_of_the_weight_view_changed_in_place_is_seen():
+    """A non-tensor item of the view that can change in place (the activation's parameters given as a list) is compared
+    by value with what it was when the weights were kept: a change made in place, which moves neither the view's token nor
+    any tensor, has the view read and checked again, as every call does for a plain mapping. The prepared view's items
+    are immutable, so its kept weights compare nothing per call."""
+    from flashinfer.batch_invariant import BatchInvariantUnsupportedError
+
+    T, k, H, I, E = 9, 4, 256, 128, 16
+    x, logits, w1, w2 = _problem(T, k, H, I, E, seed=131)
+    layer, W = _layer(k, E, I), _weights(w1, w2)
+    pack = _logits_pack(x, logits)
+    runner = layer.runners[0]
+    view = W.get_view(runner.backend_key)
+
+    ref = bits(layer(pack, W))
+    assert view._kept[6] == ()
+    params = list(view["params"])
+    view["params"] = params  # the same parameters as a list
+    assert torch.equal(bits(layer(pack, W)), ref)
+    kept = view._kept[2]
+    assert view._kept[6] and view._kept[6][0][0] is params
+    assert torch.equal(bits(layer(pack, W)), ref) and view._kept[2] is kept
+    params.append(2.0)  # in place: other parameters than the layer's activation
+    with pytest.raises(BatchInvariantUnsupportedError):
+        layer(pack, W)
+    params.pop()
+    assert torch.equal(bits(layer(pack, W)), ref)
+
+
+def test_kept_weights_follow_a_mutable_item_by_value():
+    """``api.kept_weights``: an item that cannot change in place (a scalar, a string, a tuple of such) is not looked at
+    again; a list, a dict or a tuple holding one is copied with the kept weights and compared with that copy at every
+    call, and an item that cannot be compared is never trusted; a view with an item that cannot be copied keeps nothing
+    (it is read and checked at every call, as a plain mapping is)."""
+    import threading
+
+    from flashinfer.fused_moe.batch_invariant import api
+
+    w1 = torch.zeros(4, 16, 8, dtype=torch.bfloat16)
+    w2 = torch.zeros(4, 8, 8, dtype=torch.bfloat16)
+
+    def keep(view):
+        w, ticket = api.kept_weights(view, "class")
+        if w is None:
+            api.keep_weights(
+                view, ticket, "class", api.MoEWeights(view["w1i"], view["w2"])
+            )
+        return api.kept_weights(view, "class")[0] is not None
+
+    view = api.MoEWeights(w1, w2).view()
+    assert keep(view) and view._kept[6] == ()
+    for item, change in (
+        ([4.0], lambda v: v.__setitem__(0, 8.0)),
+        ({"limit": 4.0}, lambda v: v.update(limit=8.0)),
+        ((1.0, [2.0]), lambda v: v[1].append(3.0)),
+        ({1.0, 2.0}, lambda v: v.add(3.0)),
+    ):
+        view = api.MoEWeights(w1, w2).view()
+        view["params"] = item
+        assert keep(view) and keep(view) and len(view._kept[6]) == 1
+        change(item)
+        assert api.kept_weights(view, "class")[0] is None
+        assert keep(view)  # kept again with the item as it now stands
+    view = api.MoEWeights(w1, w2).view()
+    view["params"] = object()  # no equality of its own: a copy never equals it
+    assert not keep(view)
+    view = api.MoEWeights(w1, w2).view()
+    view["params"] = [threading.Lock()]  # cannot be copied: no ticket, nothing kept
+    assert api.kept_weights(view, "class") == (None, None) and not keep(view)
+    assert api._immutable((1, "a", (2.0, None))) and not api._immutable((1, [2]))
+
+
+@needs_device
+def test_a_weight_view_for_another_shape_is_unsupported_not_malformed():
+    """A weight view whose tensors do not fit the layer's configuration (another expert count, hidden or intermediate
+    size, a scale block outside the class's sizes) is refused as unsupported: the typed error, raised by the comparison
+    of the weights with the configuration before the tensors' own operand rules are checked. Through the layer and the
+    runner, for a plain mapping and for a view that keeps its weights."""
+    from flashinfer.batch_invariant import BatchInvariantUnsupportedError
+
+    T, k, H, I, E = 9, 4, 256, 128, 16
+    x, logits, w1, w2 = _problem(T, k, H, I, E, seed=131)
+    layer, W = _layer(k, E, I), _weights(w1, w2)
+    pack = _logits_pack(x, logits)
+    runner = layer.runners[0]
+    view = W.get_view(runner.backend_key)
+
+    ref = bits(layer(pack, W))
+    cases = (
+        ("w1i", lambda t: t[:-1]),  # one expert fewer than the second weight
+        ("w1i", lambda t: t[..., : t.shape[-1] // 2]),  # another hidden size
+    )
+    for name, change in cases:
+        changed = dict(view)
+        changed[name] = change(view[name])
+        other = MoEWeightPack({})
+        other.prepare_for(runner.backend_key, changed)
+        for call in (
+            lambda: layer(pack, other),
+            lambda: runner.pack_inputs(pack, other),
+        ):
+            with pytest.raises(BatchInvariantUnsupportedError):
+                call()
+        saved = view[name]
+        view[name] = change(saved)
+        with pytest.raises(BatchInvariantUnsupportedError):
+            layer(pack, W)
+        view[name] = saved
+        assert torch.equal(bits(layer(pack, W)), ref), name
+
+
+def test_a_launch_handle_builds_its_kernel_before_it_asks_the_cluster_count(
+    monkeypatch,
+):
+    """``api.launch_handle`` fetches the compiled object first: a record outside the record space fails in its compile
+    (the getter's own refusal), not in the device's cluster query for a cluster shape no device has."""
+    from flashinfer.fused_moe.batch_invariant import api
+    from flashinfer.gemm.batch_invariant.generator import Knobs
+
+    asked = []
+    monkeypatch.setattr(api, "persistent_clusters", lambda d, c: asked.append(1) or 1)
+
+    def build():
+        raise AssertionError("no such record")
+
+    cfg = Knobs((128, 128), (1, 2), False, True, "m", 1)
+    api.clear_kernel_cache()
+    with pytest.raises(AssertionError, match="no such record"):
+        api.launch_handle(torch.device("cuda", 0), cfg, ("probe",), build)
+    assert not asked and not api._HANDLES
+
+
+@needs_device
+def test_the_public_op_checks_a_callers_plan_on_the_host(monkeypatch):
+    """A caller's plan is checked on the host by the public op before a launch reads it -- ``counts`` a contiguous int32
+    ``[E]``, every map a contiguous int32 covering the slots (another integer type, one entry short, a strided view, the
+    plan of no slot over one expert and a plan of another length are refused) -- and a well-formed one gives the op's own
+    plan's bits (a map given flat or by slots is the same entries); the layer's plan is the op's own and is not checked again."""
+    from flashinfer.fused_moe.batch_invariant import api
+
+    T, k, H, I, E = 6, 4, 256, 128, 8
+    x, logits, w1, w2 = _problem(T, k, H, I, E, seed=5)
+    layer, W, pack = _layer(k, E, I), _weights(w1, w2), _logits_pack(x, logits)
+    ids, wts = api.route(logits, k)
+    w = api.MoEWeights.prepare(w1, w2)
+    every = slice(None)
+    call = lambda plan, rows=every, **form: api.fused_moe(  # noqa: E731
+        x[rows], ids[rows], wts[rows], w, plan=plan, **form
+    )
+    plans = tuple(api.permute_plan(*a) for a in ((ids, E), (ids[:0], E), (ids[:0], 1)))
+    cases = (({}, *plans), ({"gather": False}, *plans))
+    for form, plan, empty, none in cases:
+        ref = bits(call(None, **form))
+        assert torch.equal(bits(call(plan, **form)), ref), form
+        for at in range(1, len(plan)):
+            # a flat map given by slots, a slots' map given flat: the same entries, read in the launch's shape
+            t = plan[at]
+            other = t.reshape(-1) if t.dim() == 2 else t.reshape(2, -1)
+            shaped = plan[:at] + (other,) + plan[at + 1 :]
+            assert torch.equal(bits(call(shaped, **form)), ref), (form, at)
+            if t.dim() == 2:
+                # a slots' map with spare entries after the slots' (taken from a larger buffer): they are not read
+                spare = torch.cat((t.reshape(-1), t.reshape(-1)[:1]))
+                longer = plan[:at] + (spare,) + plan[at + 1 :]
+                assert torch.equal(bits(call(longer, **form)), ref), (form, at)
+        for at, t in enumerate(plan):
+            flat = t.reshape(-1)
+            strided = torch.stack((flat, flat), 1).reshape(-1)[::2]
+            for bad in (t.long(), flat[:-1], strided):
+                with pytest.raises(ValueError, match="the plan's"):
+                    call(plan[:at] + (bad,) + plan[at + 1 :], **form)
+        with pytest.raises(ValueError, match="the plan's counts"):
+            call(none, **form)
+        with pytest.raises(ValueError, match="plan"):
+            call(plan[:-1], **form)
+        if empty is not None:
+            # an empty batch: its own empty plan gives the empty output, the empty plan of one expert is refused
+            with pytest.raises(ValueError, match="the plan's counts"):
+                call(none, rows=slice(0), **form)
+            assert call(empty, rows=slice(0), **form).shape == (0, H)
+    for mod in (api,):
+        monkeypatch.setattr(
+            mod,
+            "check_plan",
+            lambda *a, **kw: pytest.fail("the layer's plan is its own"),
+        )
+    assert torch.equal(bits(layer(pack, W)), ref)
+
+
+def test_a_weights_object_without_experts_is_refused():
+    """A hand-made weights object of no expert is refused where the weights enter a call (the group tables hold 1 to
+    ``MAX_E`` experts), before a plan is asked of it: an empty batch with explicit records is refused too."""
+    from flashinfer.fused_moe.batch_invariant import api
+    from flashinfer.gemm.batch_invariant.generator import Knobs
+
+    H, I, k = 256, 128, 4
+    w = api.MoEWeights(
+        torch.zeros(0, 2 * I, H, dtype=torch.bfloat16),
+        torch.zeros(0, H, I, dtype=torch.bfloat16),
+    )
+    with pytest.raises(ValueError, match="0 experts"):
+        api.check_weights(w)
+    with pytest.raises(ValueError, match="0 experts"):
+        api._check_weight_tensor("op", "w", w.w2, torch.bfloat16, "bf16", 8, 8, 8)
+    x = torch.zeros(0, H, dtype=torch.bfloat16)
+    ids = torch.zeros(0, k, dtype=torch.int32)
+    wts = torch.zeros(0, k, dtype=torch.float32)
+    record = Knobs((64, 64), (1, 1), False, True, "m", 1)
+    with pytest.raises(ValueError, match="0 experts"):
+        api.fused_moe(x, ids, wts, w, config1=record, config2=record)
+
+
+@needs_device
+def test_the_public_op_refuses_a_record_outside_the_space_on_an_empty_batch(
+    monkeypatch,
+):
+    """The public op asks for both GEMMs' bodies on an empty batch too (the grouped entries' contract: an empty call
+    still compiles its object), so a record outside the space is refused by its compile as it is with rows -- a grouped
+    record with no such raster order by the entry itself, since the order is a launch argument the object does not
+    name; an empty batch with records of the space returns the empty output without a launch."""
+    import dataclasses
+
+    from flashinfer.fused_moe.batch_invariant import api
+    from flashinfer.gemm.batch_invariant.generator import Knobs
+
+    T, k, H, I, E = 6, 4, 256, 128, 8
+    x, logits, w1, w2 = _problem(T, k, H, I, E, seed=5)
+    ids, wts = api.route(logits, k)
+    w = api.MoEWeights.prepare(w1, w2)
+    good = Knobs((64, 64), (1, 1), False, True, "m", 1)
+    outside = (
+        Knobs((128, 16), (2, 1), False, True, "m", 1, swap_ab=True),  # two CTAs
+        Knobs((96, 128), (1, 1), False, True, "m", 1),  # a 96-row tile
+    )
+    unordered = dataclasses.replace(good, raster_along="k")  # no such raster order
+    for rows in (slice(None), slice(0)):
+        for record in outside:
+            for c1, c2 in ((record, good), (good, record)):
+                with pytest.raises(AssertionError):
+                    api.fused_moe(
+                        x[rows], ids[rows], wts[rows], w, config1=c1, config2=c2
+                    )
+        # the raster order is a launch argument: the object does not name it, the entry checks it
+        for c1, c2 in ((unordered, good), (good, unordered)):
+            with pytest.raises(ValueError, match="raster"):
+                api.fused_moe(x[rows], ids[rows], wts[rows], w, config1=c1, config2=c2)
+    counts = torch.zeros(E, dtype=torch.int32, device="cuda")
+    with pytest.raises(ValueError, match="raster"):
+        api.grouped_gemm(x[:0], w.w1i, counts, unordered, "plain", Tk=0)
+    monkeypatch.setattr(
+        api, "launch_handle", lambda *a, **kw: pytest.fail("an empty batch launches")
+    )
+    for c1, c2 in ((good, good), (None, None)):
+        out = api.fused_moe(x[:0], ids[:0], wts[:0], w, config1=c1, config2=c2)
+        assert out.shape == (0, H)
+
+
+@needs_device
+def test_a_view_tensor_given_another_layout_through_data_is_seen():
+    """A ``.data`` assignment that keeps a view tensor's address and shape and changes its strides (the experts taken at
+    another stride of one buffer) moves neither the version nor the pointer: the kept weights' state reads the shape, the
+    strides and the dtype too, so the view is read and checked again and the next call computes the new layout's
+    experts, as a plain mapping's does; the same bytes rebound in another format are refused by the weight check."""
+    T, k, H, I, E = 9, 4, 256, 128, 16
+    x, logits, w1, w2 = _problem(T, k, H, I, E, seed=149)
+    layer, W = _layer(k, E, I), _weights(w1, w2)
+    pack = _logits_pack(x, logits)
+    runner = layer.runners[0]
+    view = W.get_view(runner.backend_key)
+    name = next(
+        n
+        for n, t in view.items()
+        if isinstance(t, torch.Tensor) and tuple(t.shape) == (E, H, I)
+    )
+    g = torch.Generator().manual_seed(151)
+    backing = torch.randn(2 * E, H, I, generator=g).to(torch.bfloat16).cuda()
+    backing[:E] = view[name]
+    view[name] = backing[:E]  # the first E experts of the buffer
+    ref = bits(layer(pack, W))
+    t = view[name]
+    kept = view._kept[2]
+    before = (t._version, t.data_ptr(), tuple(t.shape))
+    t.data = backing[::2]  # every other expert of it: the same address and shape
+    assert (t._version, t.data_ptr(), tuple(t.shape)) == before
+    plain = MoEWeightPack({})
+    plain.prepare_for(
+        runner.backend_key,
+        {
+            n: (v.contiguous().clone() if isinstance(v, torch.Tensor) else v)
+            for n, v in view.items()
+        },
+    )
+    want = bits(_layer(k, E, I)(pack, plain))
+    got = bits(layer(pack, W))
+    assert view._kept[2] is not kept  # read and checked again
+    assert torch.equal(got, want) and not torch.equal(got, ref)
+    # another format at the same address, shape and strides (the bytes read as fp16): the view is checked again, and
+    # the class's weight check refuses it as it does for a plain mapping
+    before = (t._version, t.data_ptr(), tuple(t.shape), t.stride())
+    t.data = t.data.view(torch.float16)
+    assert (t._version, t.data_ptr(), tuple(t.shape), t.stride()) == before
+    with pytest.raises(TypeError, match="bf16"):
+        layer(pack, W)
+    t.data = t.data.view(
+        torch.bfloat16
+    )  # back in the state the kept weights were checked in
+    assert torch.equal(bits(layer(pack, W)), want)
+
+
+def test_the_pick_generation_moves_after_the_rank_memos_are_cleared():
+    """``clear_rank_cache()`` clears the rankings and every memo built on one before the pick generation moves, whatever
+    the order the modules registered in (the schedules register their memos later than the runner module registers the
+    generation): a thread that reads the new generation reads no ranking from before the clear."""
+    from flashinfer.fused_moe.batch_invariant import runner as R
+    from flashinfer.gemm.batch_invariant import heuristic
+
+    seen = []
+
+    def late_memo_clear():
+        seen.append(R.pick_generation())
+
+    heuristic.on_rank_cache_clear(late_memo_clear)  # registered after the generation
+    try:
+        g = R.pick_generation()
+        heuristic.clear_rank_cache()
+        assert seen == [g] and R.pick_generation() == g + 1
+        heuristic.rank.cache_clear()  # the ranking's own clear is the same clear
+        assert seen == [g, g + 1] and R.pick_generation() == g + 2
+    finally:
+        heuristic._RANK_DEPENDENT_CACHES.remove(late_memo_clear)
+
+
+def test_padded_rows_max_is_the_worst_routing_of_the_slots():
+    """``api.padded_rows_max`` is the largest padded row count over every routing of the slots (dropped slots included),
+    by enumeration at a small atom; ``padded_rows_bound``, which sizes the op's own buffers, is at most one atom above."""
+    import itertools
+
+    from flashinfer.fused_moe.batch_invariant import api
+
+    align = 4
+    for E in (1, 2, 3):
+        for n in range(0, 14):
+            worst = max(
+                sum(-(-c // align) * align for c in counts)
+                for counts in itertools.product(range(n + 1), repeat=E)
+                if sum(counts) <= n
+            )
+            assert api.padded_rows_max(n, 1, E, align) == worst, (n, E)
+            bound = api.padded_rows_bound(n, 1, E, align)
+            assert worst <= bound <= worst + align, (n, E)
+    assert (
+        api.padded_rows_max(6, 4, 8) == 1024 and api.padded_rows_bound(6, 4, 8) == 1152
+    )

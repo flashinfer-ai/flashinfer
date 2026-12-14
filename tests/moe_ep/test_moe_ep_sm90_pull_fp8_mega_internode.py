@@ -644,6 +644,7 @@ def test_moe_ep_sm90_pull_fp8_mega_internode_tail_split_segments(
     )
 
 
+@pytest.mark.parametrize("hidden", [2560, 7168])
 @pytest.mark.parametrize(
     "swap_ab,mma_tiler_mnk,tokens",
     [
@@ -651,15 +652,17 @@ def test_moe_ep_sm90_pull_fp8_mega_internode_tail_split_segments(
         (False, (64, 128, 128), 64),
         (False, (64, 128, 128), 1024),
         (False, (64, 128, 128), 2048),
+        (False, (64, 128, 128), 8192),
     ],
 )
 def test_moe_ep_sm90_pull_fp8_internode_kernel_layout(
-    monkeypatch, swap_ab, mma_tiler_mnk, tokens
+    monkeypatch, hidden, swap_ab, mma_tiler_mnk, tokens
 ):
     """Host side, no launch: the internode kernel builds from the shim config,
     and the per-origin token counts sit in the counter prefix kernel_tail
-    zeroes before the next launch.  From 1024 tokens per rank the non-swap
-    epi_warps layout takes the early return, from 2048 in two phases."""
+    zeroes before the next launch.  Early return activates from 8 MiB of BF16
+    return payload (T>=1024 at H=7168, T>=2048 at H=2560) with shape-aware
+    return phases and seg0 prefix."""
     from types import SimpleNamespace
 
     import cutlass.utils as cutlass_utils
@@ -677,8 +680,8 @@ def test_moe_ep_sm90_pull_fp8_internode_kernel_layout(
         world_size=8,
         num_tokens_per_rank=tokens,
         num_topk=4,
-        num_total_experts=16,
-        hidden=1024,
+        num_total_experts=32,
+        hidden=hidden,
         intermediate=512,
         swap_ab=swap_ab,
         mma_tiler_mnk=mma_tiler_mnk,
@@ -693,15 +696,21 @@ def test_moe_ep_sm90_pull_fp8_internode_kernel_layout(
     # the early return, the dispatch warps reduce during the deferred local FC2.
     comm = kernel.token_comm
     assert comm.num_tail_reduce_warps == len(kernel.epilogue_warp_id)
-    assert comm.early_return == (not swap_ab and tokens >= 1024)
-    assert comm.tail_reduce_in_epilogue == (not comm.early_return)
-    two_phases = comm.early_return and tokens >= 2048
-    assert comm.ret_phases == (2 if two_phases else 1)
-    # Two return phases also split the local FC1: two thirds of the experts
-    # stay ahead of the remote blocks.
-    assert kernel.sched_seg0_fc1_experts == (
-        round(kernel.num_experts_per_rank * 2 / 3) if two_phases else None
+    wide = hidden > 4096
+    exp_early_return = (
+        not swap_ab and tokens >= 1024 and tokens * hidden * 2 >= 8 * 1024 * 1024
     )
+    assert comm.early_return == exp_early_return
+    assert comm.tail_reduce_in_epilogue == (not comm.early_return)
+    two_phases = comm.early_return and (tokens >= 8192 if wide else tokens >= 2048)
+    assert comm.ret_phases == (2 if two_phases else 1)
+    if two_phases:
+        exp_seg0 = max(1, round(kernel.num_experts_per_rank * 2 / 3)) if wide else 0
+    elif comm.early_return and tokens >= 2048:
+        exp_seg0 = max(1, kernel.num_experts_per_rank // 2)
+    else:
+        exp_seg0 = None
+    assert kernel.sched_seg0_fc1_experts == exp_seg0
     if comm.early_return:
         assert kernel.sched_defer_local_fc2
         assert kernel.sched_ret_phases == comm.ret_phases

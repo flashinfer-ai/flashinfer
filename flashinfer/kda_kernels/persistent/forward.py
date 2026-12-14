@@ -115,7 +115,6 @@ def _get_compiled(
             )
 
         g = torch.empty(T, H, D, dtype=bf, device=dev)
-        beta = torch.empty(T, H, dtype=bf, device=dev)
         alog = torch.empty(H, dtype=torch.float32, device=dev)
         dtb = torch.empty(H, D, dtype=torch.float32, device=dev)
         st = torch.empty(N * H, D, D, dtype=torch.float32, device=dev)
@@ -148,7 +147,12 @@ def _get_compiled(
                 qkv_fake(),
                 qkv_fake(),
                 mk(g),
-                mk(beta, 4),
+                cute.runtime.make_fake_tensor(
+                    cutlass.BFloat16,
+                    shape=(cute.sym_int(), H),
+                    stride=(cute.sym_int64(divisibility=8), 1),
+                    assumed_align=16,
+                ),
                 from_dlpack(alog, assumed_align=16),
                 from_dlpack(dtb, assumed_align=16),
                 mk(st),

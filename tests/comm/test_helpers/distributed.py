@@ -54,7 +54,7 @@ def run_processes(target, arguments, *, timeout: float = 300) -> None:
             process.close()
 
 
-def gpu_cases(values, *, index=None):
+def gpu_cases(values, *, index=None, launcher="self"):
     """Declare each parameter's physical world size without duplicating case lists."""
     import pytest
     from _pytest.mark.structures import ParameterSet
@@ -68,10 +68,13 @@ def gpu_cases(values, *, index=None):
             arguments = (value,) if index is None else value
             marks, identifier = (), None
             count = value if index is None else value[index]
+        resources = dict(count=count, launcher=launcher)
+        if launcher != "self":
+            resources["ranks"] = count
         result.append(
             pytest.param(
                 *arguments,
-                marks=[*marks, pytest.mark.gpu_resources(count=count)],
+                marks=[*marks, pytest.mark.gpu_resources(**resources)],
                 id=identifier,
             )
         )

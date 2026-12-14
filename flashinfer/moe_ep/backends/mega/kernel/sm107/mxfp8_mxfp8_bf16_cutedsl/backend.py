@@ -72,6 +72,7 @@ class Sm107Mxfp8BlockScaledMegaKernelBackend(MegaKernelBackend):
     supports_shared_expert = True
     supports_output_view = True
     supports_auto_workspaces = True
+    supports_variant_tuning = True
 
     def __init__(
         self,
@@ -474,7 +475,7 @@ class Sm107Mxfp8BlockScaledMegaKernelBackend(MegaKernelBackend):
             sm107_block_scaled_mega_moe,
         )
 
-        if output is not None:
+        if output is not None and self._kernel_config.shared_expert is None:
             num_tokens = int(output.shape[0])
         else:
             num_tokens = workspace.staged_tokens()
@@ -482,6 +483,8 @@ class Sm107Mxfp8BlockScaledMegaKernelBackend(MegaKernelBackend):
                 raise RuntimeError(
                     "compute() called before stage_inputs(); no token count is staged."
                 )
+            if output is not None:
+                num_tokens = min(num_tokens, int(output.shape[0]))
 
         from ..automatic import prepare_auto_configuration
 

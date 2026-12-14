@@ -41,6 +41,7 @@ from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.dependencies import require_s
 from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.kernel_helpers import (
     Mxfp8BlockSize,
     Nvfp4BlockSize,
+    ceil_div,
     swizzled_flat_sf_size,
 )
 from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.shared_expert import (
@@ -186,6 +187,9 @@ class Sm107BlockScaledMoeConfig:
     epilogue_warpgroups: int = 1
     shared_expert: Sm107SharedExpertConfig | None = None
     combine_dedup: bool = False
+    genphase_pusher_ctas: tuple[int, int] | None = dataclasses.field(
+        default=None, kw_only=True
+    )
 
     def __post_init__(self) -> None:
         validate_feature_config(self)
@@ -217,6 +221,19 @@ class Sm107BlockScaledMoeConfig:
             raise ValueError(f"unsupported kernel_variant {self.kernel_variant!r}.")
         if self.combine_dtype not in ("bf16", "nvfp4", "mxfp8"):
             raise ValueError(f"unsupported combine_dtype {self.combine_dtype!r}.")
+        if self.genphase_pusher_ctas is not None:
+            counts = self.genphase_pusher_ctas
+            if (
+                self.kernel_variant != "genphase"
+                or type(counts) is not tuple
+                or len(counts) != 2
+                or any(type(count) is not int for count in counts)
+                or not 0 < counts[1] < counts[0]
+            ):
+                raise ValueError(
+                    "genphase_pusher_ctas requires GenPhase and a (total, scale) pair "
+                    "with 0 < scale < total."
+                )
         if self.kernel_variant == "genphase" and self.combine_dtype != "bf16":
             raise ValueError("GenPhase requires BF16 combine.")
         if self.combine_dtype != "bf16" and self.reduce_topk_in_kernel:
@@ -401,8 +418,16 @@ class Sm107BlockScaledMoeConfig:
         mode, hint = self.schedule_policy
         if mode not in ("grouped", "phase_interleave", "decode"):
             raise ValueError(f"unknown schedule mode {mode!r}.")
-        if hint is not None and (type(hint) is not int or hint <= 0):
-            raise ValueError("schedule hint must be a positive Python integer or None.")
+        if hint is not None:
+            if mode == "decode":
+                if type(hint) is not int or not 0 <= hint < 65536:
+                    raise ValueError(
+                        "Decode FC1 lead must be an int in [0, 65535] or None."
+                    )
+            elif type(hint) is not int or hint <= 0:
+                raise ValueError(
+                    "schedule hint must be a positive Python integer or None."
+                )
         if self.work_id_mode not in ("grid_stride", "atomic_counter"):
             raise ValueError(f"unknown work_id_mode {self.work_id_mode!r}.")
         if self.token_back_mode not in (
@@ -419,13 +444,10 @@ class Sm107BlockScaledMoeConfig:
                 f"schedule_policy {mode!r} requires work_id_mode='atomic_counter'."
             )
         if mode == "decode" and (
-            self.kernel_variant != "genphase"
-            or self.shared_expert is not None
-            or self.batch_invariant
+            self.kernel_variant != "genphase" or self.batch_invariant
         ):
             raise ValueError(
-                "schedule_policy 'decode' requires GenPhase, no shared expert, "
-                "and batch_invariant=False."
+                "schedule_policy 'decode' requires GenPhase and batch_invariant=False."
             )
         if len(self.epi_flag_batches) != 2:
             raise ValueError("epi_flag_batches requires (FC1, FC2) values.")
@@ -473,16 +495,28 @@ class Sm107BlockScaledMoeConfig:
                 and (
                     self.quant_kind == "mxfp8_e4m3"
                     or (
-                        self.quant_kind in ("mxfp4_mxfp8", "nvfp4")
-                        and self.cluster_shape_mn == (4, 1)
+                        self.cluster_shape_mn == (4, 1)
+                        and (
+                            self.quant_kind in ("mxfp4_mxfp8", "nvfp4")
+                            or (
+                                mode == "decode"
+                                and self.quant_kind in ("mxfp4", "mxfp8_e5m2")
+                            )
+                        )
                     )
                 )
             )
-            if (
-                self.cluster_shape_mn != (4, 1) and not n64_decode
-            ) or self.fallback_cluster_shape_mn is not None:
+            wide_decode = (
+                mode == "decode"
+                and self.cluster_shape_mn == (2, 1)
+                and tiler[1] in (128, 256)
+            )
+            if self.fallback_cluster_shape_mn is not None or (
+                self.cluster_shape_mn != (4, 1) and not (n64_decode or wide_decode)
+            ):
                 raise ValueError(
-                    "GenPhase requires uniform cluster (4, 1), or an admitted N64 decode geometry at (2, 1) or (4, 1)."
+                    "GenPhase requires a uniform cluster. Cluster (2, 1) is supported "
+                    "for Decode at N128/N256 and MXFP8 E4M3 at N64."
                 )
             if not self.fc2_use_bulk:
                 raise ValueError("GenPhase requires fc2_use_bulk=True.")
@@ -490,14 +524,28 @@ class Sm107BlockScaledMoeConfig:
                 raise ValueError(
                     "GenPhase requires tile N 128 or 256, or an admitted N64 decode geometry."
                 )
-            if n64_decode and self.world_size > 1 and mode != "grouped":
-                # EP1 phase-interleave coverage does not establish multirank
-                # liveness: an EP2 dense/replay case stalls with this geometry.
-                # Reject before allocation or compilation; autotune applies
-                # this same config validation through is_valid_sm107.
+            if (
+                n64_decode
+                and self.world_size > 1
+                and mode == "decode"
+                and self.shared_expert is not None
+            ):
                 raise ValueError(
-                    "GenPhase N64 with world_size > 1 requires grouped scheduling; "
-                    "multirank phase_interleave/decode is not qualified."
+                    "Multirank GenPhase Decode with shared experts requires tile N128 or N256."
+                )
+            # An EP2 N64 phase-interleave run stalled in changing-route qualification.
+            # The provider's N64 Decode schedule uses a uniform (4, 1) cluster.
+            if (
+                n64_decode
+                and self.world_size > 1
+                and (
+                    mode == "phase_interleave"
+                    or (mode == "decode" and self.cluster_shape_mn != (4, 1))
+                )
+            ):
+                raise ValueError(
+                    "Multirank GenPhase N64 requires grouped scheduling "
+                    "or Decode with cluster (4, 1)."
                 )
             if tiler[2] != 2 * instruction_k:
                 raise ValueError(
@@ -612,6 +660,7 @@ class Sm107BlockScaledSymmBuffer:
         self.topk_idx = prepared.pop("topk_idx")
         self.__dict__.update(prepared)
         self._staged_tokens: Optional[int] = None
+        self._shared_staged_rows: Optional[int] = None
         self._destroyed = False
         self._tuning_state = AutoTuningState()
         self._tuning_inputs: tuple[MoEEpTensors, bool] | None = None
@@ -1052,6 +1101,10 @@ class Sm107BlockScaledSymmBuffer:
         if cfg.kernel_variant == "inference":
             impl_fields["epilogue_warpgroups"] = cfg.epilogue_warpgroups
             impl_fields["combine_dedup"] = cfg.combine_dedup
+        elif cfg.genphase_pusher_ctas is not None:
+            (impl_fields["pusher_cta_count"], impl_fields["sf_pusher_cta_count"]) = (
+                cfg.genphase_pusher_ctas
+            )
         if cfg.shared_expert is not None:
             for name, value in (
                 ("shared_l2_position", cfg.shared_expert.l2_position),
@@ -1080,6 +1133,34 @@ class Sm107BlockScaledSymmBuffer:
 
     def staged_tokens(self) -> Optional[int]:
         return self._staged_tokens
+
+    @property
+    def _bounds_shared_rows(self) -> bool:
+        return getattr(self.kernel, "supports_shared_execution_rows", False)
+
+    def shared_staging_rows(self, num_tokens: int) -> int:
+        capacity = self.shared_x.shape[0]
+        if not self._bounds_shared_rows:
+            return capacity
+        tile_rows = self.kernel.cta_tile_n
+        return min(capacity, ceil_div(num_tokens, tile_rows) * tile_rows)
+
+    def _extend_shared_staging(self, num_tokens: int) -> None:
+        # A tuned tactic may consume a wider final tile, or the whole workspace.
+        previous = self._shared_staged_rows
+        if previous is None:
+            return
+        rows = self.shared_staging_rows(num_tokens)
+        if rows <= previous:
+            return
+        self.shared_x[previous:rows].view(torch.uint8).zero_()
+        self.shared_x_sf_linear[previous:rows].view(torch.uint8).zero_()
+        sf_cols = self.shared_x_sf_linear.shape[1]
+        start = swizzled_flat_sf_size(previous, sf_cols)
+        end = swizzled_flat_sf_size(rows, sf_cols)
+        if start < end:
+            self.shared_x_sf[start:end].view(torch.uint8).zero_()
+        self._shared_staged_rows = rows
 
     def bind_scalars(self, values: dict) -> None:
         """Bind per-call NVFP4 scalar tensors (``fc1_alpha`` / ``fc2_alpha`` /
@@ -1156,7 +1237,7 @@ class Sm107BlockScaledSymmBuffer:
         if self._shared_weights is None:
             raise ValueError("bind shared weights before preparing shared fusion")
         fc1, fc2 = self._shared_weights
-        return dict(
+        operands = dict(
             shared_activation=_to_cute(self.shared_x),
             shared_activation_sf=_to_cute(self.shared_x_sf),
             shared_fc1_weight=_to_cute(fc1[0]),
@@ -1165,6 +1246,11 @@ class Sm107BlockScaledSymmBuffer:
             shared_fc2_weight_sf=_to_cute(fc2[1]),
             shared_output=_to_cute(self.shared_output, assumed_align=32),
         )
+        if self._bounds_shared_rows:
+            from cutlass import Int32
+
+            operands["shared_execution_rows"] = Int32(self.config.max_tokens_per_rank)
+        return operands
 
     def _runtime_kwargs(
         self,
@@ -1292,11 +1378,23 @@ class Sm107BlockScaledSymmBuffer:
         transformed_l2: TransformedBlockScaledWeights,
         *,
         output: Optional[torch.Tensor] = None,
+        num_tokens: Optional[int] = None,
     ) -> None:
         """Compile on first use, then launch the fused mega kernel."""
         if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
             self._tuning_state.graph_captured = True
         self.prepare(transformed_l1, transformed_l2, output=output)
+        if "shared_execution_rows" in self._launch_kwargs:
+            from cutlass import Int32
+
+            rows = self._staged_tokens if num_tokens is None else num_tokens
+            if rows is None:
+                rows = (
+                    self.config.max_tokens_per_rank
+                    if output is None
+                    else output.shape[0]
+                )
+            self._launch_kwargs["shared_execution_rows"] = Int32(rows)
         if self.config.reduce_topk_in_kernel:
             # red.add accumulation base: zero the output every launch.
             self.output_activation.zero_()
@@ -1376,8 +1474,14 @@ class Sm107BlockScaledSymmBuffer:
             self._release_execution_state()
             self.config, self.kernel = config, kernel
             self._allocate_execution_state(prepared=local)
+
+        def prepare_winner():
+            if self._staged_tokens is not None:
+                self._extend_shared_staging(self._staged_tokens)
+            self.prepare(transformed_l1, transformed_l2)
+
         comm.prepare_local(
-            lambda: self.prepare(transformed_l1, transformed_l2),
+            prepare_winner,
             self.config.world_size,
             self._process_group,
             phase="winner compilation",
@@ -1395,6 +1499,7 @@ class Sm107BlockScaledSymmBuffer:
         self._tuning_inputs = None
         self._bound_scalars = {}
         self._shared_weights = None
+        self._shared_staged_rows = None
         for name in ("shared_x", "shared_x_sf", "shared_x_sf_linear"):
             setattr(self, name, None)
         for name in ("x", "x_sf", "topk_weights"):
@@ -1456,6 +1561,7 @@ def get_symm_buffer_for_sm107_block_scaled_mega_moe(
     epilogue_warpgroups: int = 1,
     shared_expert: Sm107SharedExpertConfig | None = None,
     combine_dedup: bool = False,
+    genphase_pusher_ctas: tuple[int, int] | None = None,
 ) -> Sm107BlockScaledSymmBuffer:
     """Allocate the SM107 block-scaled mega session workspace.
 
@@ -1504,6 +1610,7 @@ def get_symm_buffer_for_sm107_block_scaled_mega_moe(
         epilogue_warpgroups=epilogue_warpgroups,
         shared_expert=shared_expert,
         combine_dedup=combine_dedup,
+        genphase_pusher_ctas=genphase_pusher_ctas,
     )
     return Sm107BlockScaledSymmBuffer(config, process_group=process_group)
 
@@ -1587,8 +1694,9 @@ def sm107_block_scaled_mega_moe(
     """Fused dispatch, FC1, SwiGLU/SiTU, FC2, and combine; writes ``y[:num_tokens]``.
 
     The caller must have staged ``symm_buffer.x`` / ``.x_sf`` and the routing
-    slices first. With ``y=None`` returns a workspace view (valid under stream
-    ordering until the next launch).
+    slices first. Record the full input count with ``note_staged_tokens`` when
+    requesting a prefix of a shared Decode batch. With ``y=None`` returns a
+    workspace view (valid under stream ordering until the next launch).
     """
     if not fast_math:
         import warnings
@@ -1629,30 +1737,36 @@ def sm107_block_scaled_mega_moe(
         "fc2", transformed_l2, fc2_shape, fc2_sf, cfg, symm_buffer.device
     )
 
-    if (
-        y is not None
+    execution_rows = num_tokens
+    if cfg.shared_expert is not None and symm_buffer._bounds_shared_rows:
+        staged_rows = symm_buffer.staged_tokens()
+        if staged_rows is not None:
+            # The reducer clears the combine slot for every staged route.
+            execution_rows = staged_rows
+
+    # A shorter output uses workspace storage so reduction still consumes the
+    # entire staged batch. REDG also requires its symmetric destination.
+    target = (
+        y[:num_tokens]
+        if y is not None
         and num_tokens > 0
+        and execution_rows <= num_tokens
         and not cfg.reduce_topk_in_kernel
         and y.is_contiguous()
         and y.data_ptr() % 16 == 0
-    ):
-        # TopkReduce runs locally and needs no symmetric output allocation.
-        # REDG still uses the workspace's registered symmetric destination.
-        symm_buffer.launch(transformed_l1, transformed_l2, output=y[:num_tokens])
-        if sync:
-            torch.cuda.synchronize()
-        return None
-
-    symm_buffer.launch(transformed_l1, transformed_l2)
-    out = symm_buffer.output_activation[:num_tokens]
-    if y is None:
-        if sync:
-            torch.cuda.synchronize()
-        return out
-    y[:num_tokens].copy_(out)
+        else None
+    )
+    symm_buffer.launch(
+        transformed_l1, transformed_l2, output=target, num_tokens=execution_rows
+    )
+    out = symm_buffer.output_activation[:num_tokens] if target is None else target
+    if execution_rows < num_tokens:
+        out[execution_rows:].zero_()
+    if y is not None and target is None:
+        y[:num_tokens].copy_(out)
     if sync:
         torch.cuda.synchronize()
-    return None
+    return out if y is None else None
 
 
 def sm107_block_scaled_mega_launch_thunk(

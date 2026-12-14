@@ -344,6 +344,9 @@ class MoELayer:
     # device.
     device: Optional[torch.device] = None
 
+    # Set by __init__; a layer built without it runs outside autotune(True).
+    tuner: Optional[AutoTuner] = None
+
     @flashinfer_api
     def __init__(self, config: MoEConfig, device: Optional[torch.device] = None):
         """Build the layer and the set of backend runners it will autotune over.

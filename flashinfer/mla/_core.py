@@ -53,6 +53,7 @@ from ..api_logging import (
     _CAKE_AUTO_CANDIDATES_ENV_VAR,
     flashinfer_api,
     flashinfer_experimental_api,
+    warn_experimental_backend_once,
 )
 from ..trace.templates.attention import (
     trtllm_batch_decode_mla_trace_dispatch,
@@ -3611,6 +3612,105 @@ def _cake_trtllm_mla_blackwell_supports(
     )
 
 
+def _cake_rubin_dsv32_sparse_mla_decode(
+    *,
+    query: torch.Tensor,
+    kv_cache: torch.Tensor,
+    workspace_buffer: torch.Tensor,
+    kv_lora_rank: int,
+    qk_rope_head_dim: int,
+    block_tables: torch.Tensor,
+    seq_lens: Optional[torch.Tensor],
+    max_seq_len: int,
+    sparse_mla_top_k: int,
+    out: Optional[torch.Tensor],
+    bmm1_scale: Union[float, torch.Tensor],
+    bmm2_scale: Union[float, torch.Tensor],
+    sinks: Optional[List[torch.Tensor]],
+    skip_softmax_threshold_scale_factor: Optional[float],
+    enable_pdl: Optional[bool],
+    uses_shared_paged_kv_idx: bool,
+    lse: Optional[torch.Tensor],
+    return_lse: bool,
+    cum_seq_lens_q: Optional[torch.Tensor],
+    sparse_mla_top_k_lens: Optional[torch.Tensor],
+    enable_dcp: bool,
+    use_fp16_softmax: Optional[bool],
+    multi_ctas_kv_counter_buffer: Optional[torch.Tensor],
+) -> torch.Tensor:
+    """``backend="cake"`` sparse MLA decode on SM107: the experimental Cake
+    DeepSeek-V3.2 static sparse decode (128 heads, E4M3 or BF16 query and
+    cache, BF16 output), ``flashinfer.experimental.
+    cake_rubin_dsv32_sparse_mla_decode``.  Token ``q`` of a request attends
+    the first ``min(seq_len - (q_len - 1 - q), sparse_mla_top_k)`` entries of
+    its index list, as trtllm-gen's sparse MLA.  Refused with a
+    ``ValueError``: what the backend does not serve (see its ``README.md``).
+    """
+    warn_experimental_backend_once("trtllm_batch_decode_with_kv_cache_mla", "cake")
+    unsupported = []
+    if cum_seq_lens_q is not None:
+        unsupported.append("cum_seq_lens_q")
+    if return_lse or lse is not None:
+        unsupported.append("lse")
+    if sinks is not None:
+        unsupported.append("sinks")
+    if skip_softmax_threshold_scale_factor is not None:
+        unsupported.append("skip_softmax_threshold_scale_factor")
+    if use_fp16_softmax:
+        unsupported.append("use_fp16_softmax")
+    if sparse_mla_top_k_lens is not None:
+        unsupported.append("sparse_mla_top_k_lens")
+    if not uses_shared_paged_kv_idx:
+        unsupported.append("uses_shared_paged_kv_idx=False")
+    if enable_dcp:
+        unsupported.append("enable_dcp")
+    if multi_ctas_kv_counter_buffer is not None:
+        unsupported.append("multi_ctas_kv_counter_buffer")
+    if isinstance(bmm1_scale, torch.Tensor) or isinstance(bmm2_scale, torch.Tensor):
+        unsupported.append("tensor bmm1_scale / bmm2_scale")
+    elif float(bmm2_scale) != 1.0:
+        unsupported.append("bmm2_scale != 1")
+    if seq_lens is None:
+        unsupported.append("seq_lens=None")
+    if unsupported:
+        raise ValueError(
+            "backend='cake' sparse MLA decode on SM107 does not support "
+            + ", ".join(unsupported)
+        )
+    from ..experimental.cake_rubin_dsv32_sparse_mla_decode import cake_backend
+
+    reason = cake_backend.unsupported_reason(
+        num_heads=int(query.shape[-2]),
+        dtype=query.dtype,
+        kv_lora_rank=kv_lora_rank,
+        qk_rope_head_dim=qk_rope_head_dim,
+        sparse_mla_top_k=int(sparse_mla_top_k),
+    )
+    if reason is not None:
+        raise ValueError(f"backend='cake' sparse MLA decode on SM107 serves {reason}")
+    if out is None:
+        out = torch.empty(
+            (*query.shape[:-1], kv_lora_rank),
+            dtype=torch.bfloat16,
+            device=query.device,
+        )
+    assert seq_lens is not None
+    return cake_backend.rubin_dsv32_sparse_mla_decode(
+        query,
+        kv_cache,
+        block_tables,
+        seq_lens,
+        out,
+        workspace_buffer,
+        max_seq_len=int(max_seq_len),
+        sparse_mla_top_k=int(sparse_mla_top_k),
+        bmm1_scale=float(bmm1_scale),
+        enable_pdl=(
+            device_support_pdl(query.device) if enable_pdl is None else enable_pdl
+        ),
+    )
+
+
 def _cake_mla_auto_candidate_reason(
     *,
     query: torch.Tensor,
@@ -5933,6 +6033,10 @@ def _mla_with_kv_cache_impl(
         never selects it; under ``flashinfer.autotune(True)`` its dense
         Blackwell route can win a uniform-Q ``"auto"`` request (see Autotune
         below).
+        On SM107, ``"cake"`` with ``sparse_mla_top_k > 0`` runs the
+        experimental Cake DeepSeek-V3.2 sparse decode
+        (``flashinfer/experimental/cake_rubin_dsv32_sparse_mla_decode``):
+        128 heads, E4M3 or BF16 Q/KV, BF16 output, ``bmm2_scale=1``, no LSE.
         cuDNN sparse MLA requires SM100/SM103, H64, BF16 Q/KV, latent rank 512,
         QK dimension 512 or 576, contiguous aligned packed Q/KV, scalar scales,
         and ``bmm2_scale=1``. Sinks, PDL, skip-softmax, DCP, and TRTLLM counter
@@ -7071,6 +7175,35 @@ def _mla_with_kv_cache_impl(
             enable_pdl,
         )
     elif resolved_backend == "cake":
+        if sparse_mla_top_k > 0 and get_compute_capability(query.device) == (10, 7):
+            # SM107 sparse MLA: the experimental Cake DeepSeek-V3.2 static
+            # sparse decode, before the families below (neither has an SM107
+            # sparse program).
+            return _cake_rubin_dsv32_sparse_mla_decode(
+                query=query,
+                kv_cache=kv_cache,
+                workspace_buffer=workspace_buffer,
+                kv_lora_rank=kv_lora_rank,
+                qk_rope_head_dim=qk_rope_head_dim,
+                block_tables=block_tables,
+                seq_lens=seq_lens,
+                max_seq_len=max_seq_len,
+                sparse_mla_top_k=sparse_mla_top_k,
+                out=out,
+                bmm1_scale=bmm1_scale,
+                bmm2_scale=bmm2_scale,
+                sinks=sinks,
+                skip_softmax_threshold_scale_factor=skip_softmax_threshold_scale_factor,
+                enable_pdl=enable_pdl,
+                uses_shared_paged_kv_idx=uses_shared_paged_kv_idx,
+                lse=lse,
+                return_lse=return_lse,
+                cum_seq_lens_q=cum_seq_lens_q,
+                sparse_mla_top_k_lens=sparse_mla_top_k_lens,
+                enable_dcp=enable_dcp,
+                use_fp16_softmax=use_fp16_softmax,
+                multi_ctas_kv_counter_buffer=multi_ctas_kv_counter_buffer,
+            )
         if not enable_dcp and _cake_trtllm_mla_blackwell_supports(
             query, qk_nope_head_dim, kv_lora_rank, qk_rope_head_dim, sparse_mla_top_k
         ):

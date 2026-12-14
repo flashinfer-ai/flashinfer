@@ -335,32 +335,42 @@ def test_aot_provider_discovery_skips_incompatible_provider(
 
 
 @pytest.mark.cpu_only
-def test_aot_provider_discovery_ignores_mismatched_shim(monkeypatch, caplog):
-    """A stale shim must not break the import that replaces it (#5886)."""
+@pytest.mark.parametrize(
+    ("source_version", "shim_version"),
+    [
+        ("0.7.0.post1", "0.7.0+cu130"),
+        ("0.0.0+unknown", "0.7.0+cu130"),
+        ("0.0.0+unknown", "0.0.0+unknown"),
+    ],
+)
+def test_aot_provider_discovery_ignores_unverified_shim(
+    monkeypatch, caplog, source_version, shim_version
+):
     monkeypatch.delenv("FLASHINFER_DISABLE_VERSION_CHECK", raising=False)
-    monkeypatch.setattr(jit_env, "flashinfer_version", "0.7.0.post1")
+    monkeypatch.setattr(jit_env, "flashinfer_version", source_version)
     monkeypatch.setattr(jit_env, "has_flashinfer_jit_cache", lambda: True)
 
     def get_jit_cache_providers():
-        raise AssertionError("a mismatched shim must not be queried")
+        pytest.fail("provider discovery queried an unverified shim")
 
     shim = SimpleNamespace(
-        __version__="0.7.0+cu130",
+        __version__=shim_version,
         get_jit_cache_providers=get_jit_cache_providers,
     )
     monkeypatch.setitem(sys.modules, "flashinfer_jit_cache", shim)
 
     assert jit_env._get_aot_providers() == ()
     assert "Ignoring incompatible flashinfer-jit-cache package" in caplog.text
-    assert "flashinfer download-kernels" in caplog.text
+    assert "kernels will be JIT-compiled instead" in caplog.text
 
 
 @pytest.mark.cpu_only
-def test_aot_provider_discovery_uses_mismatched_shim_when_check_disabled(
-    monkeypatch, tmp_path
+@pytest.mark.parametrize("source_version", ["0.7.0.post1", "0.0.0+unknown"])
+def test_aot_provider_discovery_uses_unverified_shim_when_check_disabled(
+    monkeypatch, tmp_path, source_version
 ):
     monkeypatch.setenv("FLASHINFER_DISABLE_VERSION_CHECK", "1")
-    monkeypatch.setattr(jit_env, "flashinfer_version", "0.7.0.post1")
+    monkeypatch.setattr(jit_env, "flashinfer_version", source_version)
     monkeypatch.setattr(jit_env, "has_flashinfer_jit_cache", lambda: True)
     stale_provider = SimpleNamespace(
         provider_id="sm90a",

@@ -26,7 +26,7 @@ decode and speculative decode retain the backend exposed by
 
 import functools
 import math
-from typing import Literal, Optional
+from typing import Literal, Optional, Sequence, Union
 
 import torch
 
@@ -36,6 +36,7 @@ from . import kda_prefill_cute as _kda_prefill_cute
 from . import kda_prefill_cute_small_bh as _kda_prefill_cute_small_bh
 from .api_logging import flashinfer_api, flashinfer_experimental_api
 from .cute_dsl.availability import is_cute_dsl_available
+from .kda_host_offsets import accepts_cu_seqlens_host
 from .trace.templates.kda import recurrent_kda_trace
 from .utils import get_compute_capability
 
@@ -163,6 +164,7 @@ def _try_cudnn_kda_prefill(
 
 
 @flashinfer_api(trace=recurrent_kda_trace)
+@accepts_cu_seqlens_host
 def recurrent_kda(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -195,6 +197,7 @@ def recurrent_kda(
     disable_state_update: bool = False,
     correction_cache: Optional[torch.Tensor] = None,
     kg_cache: Optional[torch.Tensor] = None,
+    cu_seqlens_host: Optional[Union[torch.Tensor, Sequence[int]]] = None,
     backend: Literal[
         "auto",
         "cute-dsl",
@@ -270,6 +273,9 @@ def recurrent_kda(
             Pre-sigmoided unless ``beta_is_logit=True``. Eligible frozen
             prefill accepts non-overlapping token-row-strided storage with a
             unit head stride, including a view into a fused projection.
+            On SM100/SM103, CuTe DSL also accepts this layout when batches
+            flatten without a copy. Contiguous beta retains 16-byte base
+            alignment; persistent CuTe requires 16-byte base and row alignment.
         A_log (Optional[torch.Tensor]):
             Log decay parameter of shape ``[H]``. Must be float32.
             Required when ``use_gate_in_kernel=True``.
@@ -363,6 +369,17 @@ def recurrent_kda(
         kg_cache (Optional[torch.Tensor]):
             Frozen-verify only: slot-indexed bf16 (raw key | raw gate)
             cache ``[num_slots, HV, T_max, 2*K]``.
+        cu_seqlens_host (Optional[Union[torch.Tensor, Sequence[int]]]):
+            Host copy of ``cu_seqlens`` (a 1-D CPU tensor or a sequence of
+            ints, same values and length). Packed prefill routes that need the
+            sequence lengths on the host (small-BH, CuTe DSL decomp, Cake) use
+            it instead of reading ``cu_seqlens`` back from the device, which
+            costs a stream synchronization per call and is not cached for
+            inference tensors, except that the CuTe DSL routes memoize an
+            int64 inference tensor per object and miss in-place refills.
+            Serving frameworks that already hold the batch
+            offsets on the host should pass them. The values are trusted, not
+            checked against the device tensor. Keyword-only. Default: ``None``.
         seq_order (Optional[torch.Tensor]):
             Optional packed-prefill sequence order, as a contiguous CUDA int32
             permutation of shape ``[N]``. CuTe DSL packed engine calls generate
@@ -415,7 +432,7 @@ def recurrent_kda(
         backend (Literal["auto", "cute-dsl", "cute-dsl-persistent", "tirx", "ptx", "cake", "small-bh", "cudnn"]):
             Implementation backend. ``"cute-dsl-persistent"`` explicitly selects
             the SM100/SM103 persistent prefill kernel with token-strided BF16
-            Q/K/V and contiguous G/beta, D128, heads divisible by eight,
+            Q/K/V/beta and contiguous G, D128, heads divisible by eight,
             FP32 state, fused Q/K normalization and beta sigmoid, and a gate
             bound in [-5, 0).
             Packed sequences must be nonempty. Graph capture requires an
@@ -1114,6 +1131,7 @@ def recurrent_kda(
             checkpoint_cu_starts=checkpoint_cu_starts,
             checkpoint_state_indices=checkpoint_state_indices,
             checkpoint_every_n_tokens=checkpoint_every_n_tokens,
+            allow_strided_beta=(backend == "cute-dsl"),
         )
         if backend == "cute-dsl" and not cute_dsl_eligible:
             if _kda_prefill_cute._is_cute_dsl_kda_prefill_dsl_too_old(q):
@@ -1179,6 +1197,7 @@ def recurrent_kda(
                     tensor.data_ptr() % 16 == 0
                     for tensor in (q, k, v, g, beta, A_log, dt_bias)
                 )
+                and (beta.shape[1] == 1 or beta.stride(1) % 8 == 0)
                 and initial_state.data_ptr() % 32 == 0
                 and (output is None or output.data_ptr() % 16 == 0)
             ):

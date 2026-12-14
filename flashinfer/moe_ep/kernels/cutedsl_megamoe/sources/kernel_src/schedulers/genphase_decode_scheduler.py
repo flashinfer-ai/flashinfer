@@ -152,6 +152,7 @@ from ...api import ImplDesc, OptionalRequirement, ProblemDesc
 from ...helpers.device_workspace import DeviceWorkspace
 from ...helpers.smem_workspace import SmemWorkspace
 from ...helpers.utils import padded_expert_rows
+from ...helpers.utils import ceil_div
 from .base import SchedulerBase, SchedulerWorkTileBase
 from .fc12_mapping import (
     BlockPhase,
@@ -590,6 +591,7 @@ class GenphaseDecodeFc12Scheduler(SharedExpertStreamMixin, SchedulerBase):
         device_workspace: DeviceWorkspace,
         expert_remap: Optional[cute.Tensor] = None,
         die: Optional[Int32] = None,
+        shared_execution_rows: Optional[Int32] = None,
     ) -> None:
         """Bind the transport, the claim worker, the phase cursors and the source index (0). Lead builds: K is a
         placeholder 0 here (a fixed MLIR structure for the device state) and the scheduler warp must call
@@ -636,6 +638,10 @@ class GenphaseDecodeFc12Scheduler(SharedExpertStreamMixin, SchedulerBase):
             self._lead_k_per_owner = (Int32(0), Int32(0)) if self.expert_half else (Int32(0),)
         if cutlass.const_expr(self.shared_fc2_position is not None):
             self._assign_shared_expert_stream(block_idx, device_workspace)
+            self._shared_execution_rows = shared_execution_rows
+            self._shared_execution_blocks = None
+            if cutlass.const_expr(shared_execution_rows is not None):
+                self._shared_execution_blocks = ceil_div(shared_execution_rows, Int32(self._shared_tile_n))
             # Not carried here: the routed-done latch always, the next id unless the shared ids are grid-stride.
             self._routed_done = None
             if cutlass.const_expr(self.shared_ids_atomic):
@@ -677,13 +683,13 @@ class GenphaseDecodeFc12Scheduler(SharedExpertStreamMixin, SchedulerBase):
         work_tile = make_fc12_done_tile(True)
         if stage < Int32(_DIE_FC2_OWN):
             local_id = worker.claim_next_work(counter)
-            if local_id < fc1_segment[1] * Int32(self.shared_token_blocks):
+            if local_id < fc1_segment[1] * self._execution_token_blocks():
                 work_tile = self._decode_shared_tile(local_id, 0, fc1_segment)
             else:
                 stage = stage + Int32(1)
         else:
             local_id = worker.claim_next_work(counter + Int32(1))
-            if local_id < fc2_segment[1] * Int32(self.shared_token_blocks):
+            if local_id < fc2_segment[1] * self._execution_token_blocks():
                 work_tile = self._decode_shared_tile(local_id, 1, fc2_segment)
             else:
                 stage = stage + Int32(1)
