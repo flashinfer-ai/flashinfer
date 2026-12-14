@@ -400,3 +400,140 @@ def test_fp4_quantize_entry_point_runs_the_mxfp4_class():
             cols,
         )
         assert torch.equal(q, rq) and torch.equal(sf, rsf)
+
+
+@needs_device
+def test_public_entries_route_through_cudnn_ops(monkeypatch):
+    """``mxfp8_quantize``, ``mxfp4_quantize`` and ``fp4_quantize(..., sf_vec_size=32, sf_use_ue8m0=True)`` under
+    ``batch_invariant=True`` delegate to ``cudnn.ops.{mxfp8,mxfp4}_quantize_forward`` (no in-tree MX quantizer kernel)."""
+    import importlib.util
+
+    import cudnn
+
+    assert (
+        importlib.util.find_spec("flashinfer.batch_invariant.quantization.mx_kernel")
+        is None
+    )
+    calls = {"mxfp8": 0, "mxfp4": 0}
+    orig_mxfp8 = cudnn.ops.mxfp8_quantize_forward
+    orig_mxfp4 = cudnn.ops.mxfp4_quantize_forward
+
+    def spy_mxfp8(*args, **kwargs):
+        calls["mxfp8"] += 1
+        return orig_mxfp8(*args, **kwargs)
+
+    def spy_mxfp4(*args, **kwargs):
+        calls["mxfp4"] += 1
+        return orig_mxfp4(*args, **kwargs)
+
+    monkeypatch.setattr(cudnn.ops, "mxfp8_quantize_forward", spy_mxfp8)
+    monkeypatch.setattr(cudnn.ops, "mxfp4_quantize_forward", spy_mxfp4)
+
+    x = adversarial_inputs(37, 128, torch.bfloat16, seed=13, block=BLOCK)
+    q8, sf8 = flashinfer.mxfp8_quantize(x, alignment=256, batch_invariant=True)
+    q4, sf4 = flashinfer.mxfp4_quantize(x, batch_invariant=True)
+    q4_alias, sf4_alias = flashinfer.fp4_quantize(
+        x, None, 32, sf_use_ue8m0=True, batch_invariant=True
+    )
+    assert calls == {"mxfp8": 1, "mxfp4": 2}
+    assert torch.equal(q4, q4_alias) and torch.equal(sf4, sf4_alias)
+    xp = torch.zeros(37, 256, dtype=x.dtype, device=x.device)
+    xp[:, :128] = x
+    ref8_codes, ref8_sf, _ = R.quantize_mx_reference(xp, S.MXFP8, swizzled="128x4")
+    assert torch.equal(q8.view(torch.uint8).cpu(), ref8_codes) and torch.equal(
+        sf8.cpu(), ref8_sf
+    )
+
+
+@needs_device
+@pytest.mark.parametrize("fmt", FMTS, ids=FMT_IDS)
+def test_nondefault_mx_scale_rules_and_native_masked_quantize(fmt):
+    """All six Lean-modeled MX ``ScaleRule`` variants delegate through ``mx_quantize`` and match ``R.quantize_mx_reference``
+    byte-for-byte; native masked ``mx_quantize(..., valid=...)`` preserves dead code bytes, zeroes dead scale bytes, and
+    enforces 16-byte alignment on caller ``out=`` buffers without materializing a temporary full-size input."""
+    from flashinfer.batch_invariant.quantization.lean_cases import MXQ_RULES
+
+    x = adversarial_inputs(37, 128, torch.bfloat16, seed=29, block=BLOCK)
+    for rule, rname in MXQ_RULES:
+        codes, sf = mx_quantize(x, fmt, "128x4", rule=rule)
+        ref_codes, ref_sf, _ = R.quantize_mx_reference(
+            x, fmt, swizzled="128x4", rule=rule
+        )
+        assert torch.equal(codes.cpu(), ref_codes), rname
+        assert torch.equal(sf.cpu(), ref_sf), rname
+
+    M, K = 64, 128
+    kbytes = K * fmt.elem_bits // 8
+    xm = adversarial_inputs(M, K, torch.bfloat16, seed=31, block=BLOCK)
+    valid = torch.arange(M, dtype=torch.int32, device="cuda")
+    valid[[0, 7, 33, 63]] = -1
+    live = (valid >= 0).cpu()
+    codes_out = torch.full((M, kbytes), 0xAB, dtype=torch.uint8, device="cuda")
+    sf_out = torch.full(
+        (L.sf_numel(M, K, BLOCK, "128x4"),), 0xCD, dtype=torch.uint8, device="cuda"
+    )
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+    base_mem = torch.cuda.memory_allocated()
+    c_got, sf_got = mx_quantize(
+        xm, fmt, "128x4", out=(codes_out, sf_out), valid=valid, enable_pdl=True
+    )
+    peak_delta = torch.cuda.max_memory_allocated() - base_mem
+    assert c_got.data_ptr() == codes_out.data_ptr() and peak_delta == 0
+    ref_c, ref_sf, _ = R.quantize_mx_reference(xm, fmt, swizzled="128x4")
+    assert torch.equal(c_got.cpu()[live], ref_c[live])
+    assert bool((c_got.cpu()[~live] == 0xAB).all())
+    logical_sf = L.unswizzle_sf(sf_got.cpu(), M, K, BLOCK, "128x4")
+    ref_logical_sf = L.unswizzle_sf(ref_sf, M, K, BLOCK, "128x4")
+    assert torch.equal(logical_sf[live], ref_logical_sf[live])
+    assert bool((logical_sf[~live] == 0).all())
+
+    # Misaligned caller codes_out is rejected directly on the masked path as well.
+    raw = torch.empty(M * kbytes + 16, dtype=torch.uint8, device="cuda")
+    bad_codes = raw[1 : 1 + M * kbytes].view(M, kbytes)
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        mx_quantize(xm, fmt, "128x4", out=(bad_codes, sf_out), valid=valid)
+
+
+@needs_device
+def test_provider_capability_errors_translate_to_batch_invariant_unsupported(
+    monkeypatch,
+):
+    """Provider ``ImportError`` / ``NotImplementedError`` refusals translate to ``BatchInvariantUnsupportedError`` naming
+    the class across ``mxfp8_quantize``, ``mxfp4_quantize`` and ``fp4_quantize``."""
+    import cudnn
+
+    x = torch.zeros(4, 64, dtype=torch.bfloat16, device="cuda")
+
+    def boom_import(*args, **kwargs):
+        raise ImportError("CuTe DSL compiler floor unmet")
+
+    monkeypatch.setattr(cudnn.ops, "mxfp8_quantize_forward", boom_import)
+    monkeypatch.setattr(cudnn.ops, "mxfp4_quantize_forward", boom_import)
+    with pytest.raises(bi.BatchInvariantUnsupportedError, match="mxfp8.quant"):
+        flashinfer.mxfp8_quantize(x, batch_invariant=True)
+    with pytest.raises(bi.BatchInvariantUnsupportedError, match="mxfp4.quant"):
+        flashinfer.mxfp4_quantize(x, batch_invariant=True)
+    with pytest.raises(bi.BatchInvariantUnsupportedError, match="mxfp4.quant"):
+        flashinfer.fp4_quantize(x, None, 32, sf_use_ue8m0=True, batch_invariant=True)
+
+
+def test_mx_dispatcher_agrees_with_cudnn_provider():
+    """FlashInfer's retained MX schedule selects the exact same configuration as ``cudnn.quantize.batch_invariant.mx_schedule``."""
+    pytest.importorskip("cudnn")
+    from cudnn.quantize.batch_invariant import mx_schedule as cudnn_mx_sched
+
+    for K in (32, 96, 1024, 4096, 16384):
+        for eb in (2, 4):
+            for layout in L.LAYOUTS:
+                for sm in SM_COUNTS:
+                    for M in (1, 37, 128, 4096, 8_388_480, 8_388_481):
+                        fi_cfg = C.default_config(M, K, eb, sm, layout)
+                        cu_cfg = cudnn_mx_sched.default_config(M, K, eb, sm, layout)
+                        assert fi_cfg.describe() == cu_cfg.describe(), (
+                            M,
+                            K,
+                            eb,
+                            layout,
+                            sm,
+                        )

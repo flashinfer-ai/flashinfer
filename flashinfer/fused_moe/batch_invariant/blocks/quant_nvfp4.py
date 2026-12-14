@@ -24,7 +24,7 @@ from ....batch_invariant import canon, jit
 from .. import pdl
 from ....batch_invariant.quantization.cute_ext import CuteF32
 from ....batch_invariant.quantization.layout import sanitize_symbol_name
-from ....batch_invariant.quantization.nvfp4_kernel import (
+from cudnn.quantize.batch_invariant.nvfp4_kernel import (
     VEC_BYTES,
     NvFP4QuantKernel,
     _CutePeers,
@@ -34,13 +34,13 @@ from ....batch_invariant.quantization.nvfp4_kernel import (
     _Span,
     _tiled_copy,
 )
-from ....batch_invariant.quantization.nvfp4_schedule import (
+from cudnn.quantize.batch_invariant.nvfp4_schedule import (
     BLOCK,
     LANES,
     SF_COL_TILE,
     QuantConfig,
 )
-from ....batch_invariant.quantization.nvfp4_spec import PER_TOKEN, row_scale_chain
+from cudnn.quantize.batch_invariant.nvfp4_spec import PER_TOKEN, row_scale_chain
 
 MODULE = "batch_invariant_moe_nvfp4_quant"
 
