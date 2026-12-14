@@ -12178,13 +12178,6 @@ def mm_fp4(
     >>> out.shape
     torch.Size([48, 256])
     """
-    # An empty batch has nothing to compute, and the kernels cannot be
-    # launched on it (the CuTe-DSL one dies with SIGFPE).
-    if a.shape[0] == 0:
-        if out is None:
-            out = torch.empty((0, b.shape[1]), device=a.device, dtype=out_dtype)
-        return out
-
     if batch_invariant:
         from .batch_invariant.tuning import mm_fp4_batch_invariant_auto
 
@@ -12209,6 +12202,10 @@ def mm_fp4(
             device=a.device,
             dtype=out_dtype,
         )
+    # An empty batch has nothing to compute, and the kernels cannot be
+    # launched on it (the CuTe-DSL one dies with SIGFPE).
+    if a.shape[0] == 0:
+        return out
 
     workspace_buffer = _get_stream_cache_buf(
         "mm_fp4_workspace", DEFAULT_WORKSPACE_SIZE, a.device

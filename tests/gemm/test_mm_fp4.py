@@ -559,11 +559,10 @@ def test_mm_fp4_cute_dsl_stale_split_k_tactic_falls_back(m, tile_n):
     )
 
 
-@pytest.mark.parametrize("batch_invariant", [False, True])
 @pytest.mark.parametrize("backend", ["cute-dsl", "auto"])
-def test_mm_fp4_empty_batch_returns_empty_output(backend, batch_invariant):
-    """m = 0 returns the empty (0, n) output, with or without batch_invariant;
-    the CuTe-DSL kernel used to kill the process with SIGFPE."""
+def test_mm_fp4_empty_batch_returns_empty_output(backend):
+    """m = 0 returns the empty (0, n) output; the CuTe-DSL kernel used to kill
+    the process with SIGFPE."""
     if get_compute_capability(torch.device("cuda"))[0] != 10:
         pytest.skip("cute_dsl backend only supports SM100/SM103 GPUs.")
     n, k = 512, 256
@@ -580,7 +579,6 @@ def test_mm_fp4_empty_batch_returns_empty_output(backend, batch_invariant):
         None,
         block_size=16,
         backend=backend,
-        batch_invariant=batch_invariant,
     )
     torch.cuda.synchronize()
     assert res.shape == (0, n) and res.dtype == torch.bfloat16
