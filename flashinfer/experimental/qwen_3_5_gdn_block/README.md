@@ -69,7 +69,10 @@ ids, offsets, accepted counts) are not read on the host; slot ids must be valid 
 
 `prepare_qwen_3_5_gdn_block(form, geometry=, device=, requests=, tokens_per_request=, backend=, param_dtypes=,
 ba_input=)` returns a `Qwen35GdnPlan` keyed by its `Qwen35GdnPlanSpec` (backend, form, requests, tokens per request,
-geometry, device, parameter dtypes, whether b and a come precomputed). A decode call with `ba` uses a `ba_input` plan
+geometry, device, parameter dtypes, whether b and a come precomputed). `backend=None` (the default of `prepare` and
+the entry points) takes the first of `api.AUTO_BACKENDS = ("cutedsl", "frost")` that serves the step: on a 1000 W B200
+cutedsl was faster than frost on every decode shape both serve, so it serves decode where admitted and frost serves the
+rest (verify, more than 128 rows). A decode call with `ba` uses a `ba_input` plan
 (the entry point's cache picks it; an explicit `plan=` must match). `plan.run(**tensors)` checks the tensors against the spec (typed `ValueError` naming the operand),
 lets the backend specialize for them when eager, and launches on the current stream. Pass `plan=` to the entry points,
 or let them use their LRU (32 plans; `flashinfer.experimental.qwen_3_5_gdn_block.api.clear_plan_cache()` drops it).

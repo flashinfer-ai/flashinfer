@@ -25,7 +25,12 @@ import torch
 
 from .backends.cutedsl import admission as _cutedsl_admission
 from .backends.frost import admission as _frost_admission
-from .support import Qwen35GdnDecline, Qwen35GdnGeometry, require_served
+from .support import (
+    Qwen35GdnDecline,
+    Qwen35GdnGeometry,
+    check_decline,
+    require_served,
+)
 
 __all__ = [
     "DEFAULT_PARAM_DTYPES",
@@ -182,6 +187,39 @@ def registered_backends() -> Tuple[str, ...]:
 def get_backend(name: str) -> Optional[Qwen35GdnBackend]:
     with _BACKENDS_LOCK:
         return _BACKENDS.get(name)
+
+
+#: ``backend=None`` takes the first of these that serves the step. On a 1000 W B200, cutedsl was faster than frost on
+#: every decode shape both serve (BS 1-128, FP8 and BF16 output), so the order alone decides; frost serves the rest.
+AUTO_BACKENDS: Tuple[str, ...] = ("cutedsl", "frost")
+
+
+def select_backend(
+    device,
+    geometry,
+    form: str,
+    *,
+    requests: Optional[int] = None,
+    tokens_per_request: Optional[int] = None,
+    ba_input: bool = False,
+) -> str:
+    """The backend ``backend=None`` resolves to: the first of :data:`AUTO_BACKENDS` that is registered and serves
+    the step, else ``"frost"`` (whose decline then names what is missing)."""
+    for name in AUTO_BACKENDS:
+        if get_backend(name) is not None and (
+            check_decline(
+                device,
+                geometry,
+                form,
+                name,
+                requests=requests,
+                tokens_per_request=tokens_per_request,
+                ba_input=ba_input,
+            )
+            is None
+        ):
+            return name
+    return "frost"
 
 
 # --------------------------------------------------------------------------- argument checks (host-side, no device read)
@@ -480,14 +518,24 @@ def prepare(
     device,
     requests: int,
     tokens_per_request: int = 1,
-    backend: str = "frost",
+    backend: Optional[str] = None,
     param_dtypes: ParamDtypes = DEFAULT_PARAM_DTYPES,
     ba_input: bool = False,
 ) -> Qwen35GdnPlan:
     """Build a plan outside CUDA-graph capture (not cached). ``ValueError`` for a malformed argument,
-    ``NotImplementedError`` naming what the backend does not serve, ``RuntimeError`` under capture."""
+    ``NotImplementedError`` naming what the backend does not serve, ``RuntimeError`` under capture. ``backend=None``:
+    :func:`select_backend`."""
     _check_not_capturing("prepare")
     dev = _device_of(device)
+    if backend is None:
+        backend = select_backend(
+            dev,
+            geometry,
+            form,
+            requests=requests,
+            tokens_per_request=tokens_per_request,
+            ba_input=ba_input,
+        )
     dtypes = _param_dtypes(param_dtypes)
     require_served(
         dev,
@@ -623,7 +671,16 @@ def _resolve_plan(
             device=device,
             requests=requests,
             tokens_per_request=tokens_per_request,
-            backend="frost" if backend is None else backend,
+            backend=backend
+            if backend is not None
+            else select_backend(
+                device,
+                geometry,
+                form,
+                requests=requests,
+                tokens_per_request=tokens_per_request,
+                ba_input=ba_input,
+            ),
             param_dtypes=param_dtypes,
             ba_input=ba_input,
         )

@@ -108,6 +108,7 @@ def test_verify_matches_reference(frost_device, requests, T, sm_policy):
             device=frost_device,
             requests=requests,
             tokens_per_request=T,
+            backend="frost",
         )
         plan._runner.kernel.sms = (
             B200_SMS  # the wrapper's launch policy input, before the first compile
@@ -116,7 +117,7 @@ def test_verify_matches_reference(frost_device, requests, T, sm_policy):
         case,
         *_two_calls(
             lambda t, out: qwen_3_5_gdn_block_verify(
-                **t, geometry=GEOMETRY, out=out, plan=plan
+                **t, geometry=GEOMETRY, out=out, plan=plan, backend="frost"
             ),
             case,
             rows,
@@ -135,6 +136,7 @@ def test_verify_cuda_graph_replay_matches_eager(frost_device):
         device=frost_device,
         requests=requests,
         tokens_per_request=T,
+        backend="frost",
     )
     q_a, out_a, ssm_a, conv_a = _two_calls(
         lambda t, out: plan.run(**t, out=out), case, rows, frost_device
@@ -163,4 +165,5 @@ def test_verify_declines_a_conv_pool_it_cannot_fuse(frost_device):
         qwen_3_5_gdn_block_verify(
             **_tensors(case, case.ssm_state.clone(), case.conv_state.clone()),
             geometry=GEOMETRY,
+            backend="frost",
         )

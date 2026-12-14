@@ -170,6 +170,77 @@ def test_plan_time_errors_are_typed():
         )
 
 
+# --------------------------------------------------------------------------- backend=None: the automatic choice
+
+AUTO_GEOMETRIES = {
+    "27b": FROST,
+    "27b_sigmoid": Qwen35GdnGeometry(**QWEN38_27B, output_gate="sigmoid"),
+    "35b": Qwen35GdnGeometry(**QWEN36_35B_A3B),
+    "other": Qwen35GdnGeometry(**dict(QWEN38_27B, d_model=4096)),
+}
+
+
+@pytest.fixture
+def both_as(monkeypatch):
+    """Both built-in admissions as they read on a 148-SM part of compute capability ``cc``, CuTe DSL installed."""
+
+    def patch(cc):
+        for module in (admission, cutedsl_admission):
+            monkeypatch.setattr(module, "device_cc", lambda device: cc)
+        monkeypatch.setattr(admission, "_sm_count", lambda device: 148)
+        monkeypatch.setattr(
+            "flashinfer.cute_dsl.availability.is_cute_dsl_available", lambda: True
+        )
+
+    return patch
+
+
+@pytest.mark.parametrize("cc", [(10, 0), (10, 3), (9, 0)], ids=str)
+@pytest.mark.parametrize("ba_input", [False, True], ids=["hidden", "ba"])
+@pytest.mark.parametrize(
+    "form, requests, tokens",
+    [
+        ("decode", None, None),
+        ("decode", 1, 1),
+        ("decode", 128, 1),
+        ("decode", 129, 1),
+        ("verify", 1, 6),
+        ("verify", 4, 6),
+        ("verify", 5, 6),
+    ],
+)
+@pytest.mark.parametrize("geometry", list(AUTO_GEOMETRIES))
+def test_auto_picks_the_first_backend_that_serves(
+    both_as, cc, geometry, form, requests, tokens, ba_input
+):
+    both_as(cc)
+    g = AUTO_GEOMETRIES[geometry]
+    shape = dict(requests=requests, tokens_per_request=tokens, ba_input=ba_input)
+    serving = [
+        name
+        for name in api.AUTO_BACKENDS
+        if qwen_3_5_gdn_block_support("cuda:0", g, form, name, **shape).served
+    ]
+    pick = api.select_backend("cuda:0", g, form, **shape)
+    # a backend that serves the step whenever one does; else frost, whose decline prepare then raises
+    assert pick == (serving[0] if serving else "frost")
+    if pick == "cutedsl":  # never outside cutedsl's envelope
+        assert cc == (10, 0) and form == "decode"
+        assert requests is None or requests <= cutedsl_admission.DECODE_MAX_BATCH_SIZE
+
+
+def test_backend_none_resolves_through_auto_backends(fake_backend, monkeypatch):
+    monkeypatch.setattr(api, "AUTO_BACKENDS", ("unregistered", "frost", "fake"))
+    t = _tensors(SMALL, 3, 1, "decode")
+    qwen_3_5_gdn_block_decode(**t, geometry=SMALL)  # frost declines SMALL on the CPU
+    assert [r.spec.backend for r in fake_backend] == ["fake"]
+    plan = prepare_qwen_3_5_gdn_block("decode", geometry=SMALL, device=CPU, requests=3)
+    assert plan.spec.backend == "fake"
+    monkeypatch.setattr(api, "AUTO_BACKENDS", ("frost",))
+    with pytest.raises(NotImplementedError, match="FROST"):
+        prepare_qwen_3_5_gdn_block("decode", geometry=SMALL, device=CPU, requests=3)
+
+
 # --------------------------------------------------------------------------- the registry with a fake backend
 
 SMALL = Qwen35GdnGeometry(

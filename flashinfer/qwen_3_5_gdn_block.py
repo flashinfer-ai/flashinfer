@@ -10,8 +10,9 @@ quantization. Two forms:
 * ``qwen_3_5_gdn_block_decode``: one token per request;
 * ``qwen_3_5_gdn_block_verify``: an MTP verify step, T tokens per request (the per-token state layout).
 
-Backends are pluggable (``flashinfer.experimental.qwen_3_5_gdn_block.api.register_backend``); the default, ``"frost"``,
-is CuTe DSL for SM100 (cc 10.0). Every entry point is experimental (API and backend): calling one is the opt-in. Nothing
+Backends are pluggable (``flashinfer.experimental.qwen_3_5_gdn_block.api.register_backend``); ``"cutedsl"`` and
+``"frost"`` are built in, both CuTe DSL for SM100 (cc 10.0), and ``backend=None`` takes the first of them that serves the
+step. Every entry point is experimental (API and backend): calling one is the opt-in. Nothing
 here imports the kernels or the DSL at import time; ``flashinfer/experimental/qwen_3_5_gdn_block/README.md`` is the
 feature page.
 """
@@ -127,7 +128,7 @@ def prepare_qwen_3_5_gdn_block(
     device,
     requests: int,
     tokens_per_request: int = 1,
-    backend: str = "frost",
+    backend: Optional[str] = None,
     param_dtypes=(torch.float32, torch.bfloat16, torch.bfloat16),
     ba_input: bool = False,
 ) -> "Qwen35GdnPlan":
@@ -144,8 +145,8 @@ def prepare_qwen_3_5_gdn_block(
         Requests per step (decode: token rows).
     tokens_per_request : int
         1 for decode; ``T = 1 + drafts`` for verify.
-    backend : str
-        A registered backend name.
+    backend : Optional[str]
+        A registered backend name; ``None``: the first of ``("cutedsl", "frost")`` that serves the step.
     param_dtypes : tuple of torch.dtype
         The dtypes of ``(A_log, dt_bias, norm_weight)`` the steps will pass, each ``torch.float32`` or
         ``torch.bfloat16``.
@@ -228,7 +229,7 @@ def qwen_3_5_gdn_block_decode(
         ``[C, K]`` bf16 contiguous (tap ``K - 1`` multiplies the newest input).
     geometry : Qwen35GdnGeometry
     backend : Optional[str]
-        ``None``: the plan's backend, else ``"frost"``.
+        ``None``: the plan's backend, else the first of ``("cutedsl", "frost")`` that serves the step.
     out : Optional[torch.Tensor]
         ``[rows, Hv, Dv]`` contiguous, the one output: bfloat16 receives the normed value, float8_e4m3fn its static
         quantization; default: the plan's FP8 buffer (overwritten by its next run).
