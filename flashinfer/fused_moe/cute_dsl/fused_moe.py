@@ -1655,8 +1655,8 @@ class CuteDslMoEWrapper:
             runtime, so its value may be updated in place (e.g. between CUDA
             graph replays) without recompiling. Required with ``ClampedRelu2``
             and rejected for every other activation. Not supported by
-            ``"w4a16"``. On SM107, requires ``"mxfp8"``, or ``"w4a4"``
-            with ``routing_weights_before_fc2=True``.
+            ``"w4a16"``. On SM107, requires ``"w4a4"`` with
+            ``routing_weights_before_fc2=True``.
         routing_weights_before_fc2 : bool
             Apply routing weights before GEMM2-input NVFP4 quantization,
             preserving BF16 rounding after GEMM1, clamping, squaring and
@@ -2403,8 +2403,9 @@ def cute_dsl_fused_moe(
         ``ClampedRelu2``). The kernel reads the tensor at runtime, so the
         compiled kernel does not depend on its value. Required with
         ``ClampedRelu2`` and rejected for every other activation. Supported
-        by ``"w4a4"``, ``"w4a8"`` and ``"mxfp8"``; not by ``"w4a16"`` or on
-        SM107.
+        by ``"w4a4"``, ``"w4a8"`` and ``"mxfp8"``; not by ``"w4a16"``. On
+        SM107, requires ``"mxfp8"``, or ``"w4a4"`` with
+        ``routing_weights_before_fc2=True``.
     per_token_scale : Optional[torch.Tensor]
         Optional W4A4 per-token input row scale for GEMM1.
     nvfp4_4over6 : NVFP44Over6Config or None
