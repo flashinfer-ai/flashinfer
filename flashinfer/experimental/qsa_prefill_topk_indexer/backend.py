@@ -107,15 +107,31 @@ def unservable_reason(
 # for part of that region, so "auto" leaves them to the caller.
 AUTO_GATE_MIN_ROWS = 512
 AUTO_GATE_MAX_ROW_KEYS_ANY_ROWS = 512
+_TOKENS_PER_BLOCK = 4
 
 
 def auto_gate_reason(rows: int, num_keys: int, max_row_keys: int) -> Optional[str]:
-    """Performance gate of ``backend="auto"``; None inside the gate."""
-    if rows >= AUTO_GATE_MIN_ROWS or max_row_keys <= AUTO_GATE_MAX_ROW_KEYS_ANY_ROWS:
+    """Performance gate of ``backend="auto"``; None inside the gate.
+
+    The kernel wins when no row sees more than 512 blocks, or when the request
+    with the longest context brings at least 512 rows. That request's row count
+    is not an input, so the gate uses a lower bound of it: a request with
+    ``max_row_keys`` blocks ends at token ``4 * max_row_keys``, the other
+    requests hold ``num_keys - max_row_keys`` blocks, and every block of
+    another request that is not one of its rows is cached prefix, so
+    ``rows - 4 * (num_keys - max_row_keys)`` rows at least belong to the
+    longest request. For a single request this is ``rows``.
+    """
+    if max_row_keys <= AUTO_GATE_MAX_ROW_KEYS_ANY_ROWS:
+        return None
+    longest_rows = rows - _TOKENS_PER_BLOCK * max(num_keys - max_row_keys, 0)
+    if longest_rows >= AUTO_GATE_MIN_ROWS:
         return None
     return (
-        f"outside the measured auto gate: rows={rows} < {AUTO_GATE_MIN_ROWS} with "
-        f"max_row_keys={max_row_keys} > {AUTO_GATE_MAX_ROW_KEYS_ANY_ROWS}"
+        f"outside the measured auto gate: max_row_keys={max_row_keys} > "
+        f"{AUTO_GATE_MAX_ROW_KEYS_ANY_ROWS} and the longest request is only known "
+        f"to have {max(longest_rows, 0)} < {AUTO_GATE_MIN_ROWS} of the {rows} rows "
+        f"(num_keys={num_keys})"
     )
 
 

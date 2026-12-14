@@ -566,8 +566,9 @@ def qsa_prefill_topk_indexer(
     backend : str
         ``"auto"`` (default) or ``"specialized"``. ``"auto"`` dispatches the
         specialized SM107 kernel only inside the gate where it was measured
-        faster than the serving stack's own indexer (``rows >= 512`` or
-        ``max_row_keys <= 512``); outside that gate, on
+        faster than the serving stack's own indexer (``max_row_keys <= 512``,
+        or ``rows - 4 * (num_keys - max_row_keys) >= 512``, which for a single
+        request is ``rows >= 512``); outside that gate, on
         other devices, or with ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1``
         the call raises ``NotImplementedError`` (FlashInfer has no other
         implementation of this contract) and the reason is appended to

@@ -43,6 +43,12 @@ using ffi::TensorView;
 #define SSTR (SS + 8)
 #define ZSAFE 4.8f
 #define CHK 8
+// Upper bound of the per-split candidate target, in units of TOPK. A split
+// that collects fewer than TOPK candidates is scored a second time, so the
+// bound must leave the sampled threshold enough margin on the longest splits.
+#ifndef CTGT_CAP
+#define CTGT_CAP 5.0f
+#endif
 
 __device__ __forceinline__ unsigned smaddr(const void* p) {
   return (unsigned)__cvta_generic_to_shared(p);
@@ -433,7 +439,7 @@ __global__ __launch_bounds__(NT, 3) void qsa_score(const __nv_bfloat16* __restri
             float aa = zsafe * sqrtf(g);
             float sc = 0.5f * (aa + sqrtf(aa * aa + 4.0f * (float)TOPK));
             // Limit candidate traffic; deficient splits are verified and rerun.
-            float ctgt = fminf(sc * sc, 3.0f * (float)TOPK);
+            float ctgt = fminf(sc * sc, CTGT_CAP * (float)TOPK);
             int m = (int)(ctgt / g);
             m = max(1, min(m, Sv));
             unsigned pref = 0;

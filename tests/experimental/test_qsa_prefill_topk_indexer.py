@@ -371,15 +371,21 @@ def test_dispatch_stats_recorded():
 
 
 def test_auto_gate():
-    """backend="auto" dispatches only inside the measured gate (at least 512
-    rows, or no row with more than 512 visible blocks); outside it the call
-    raises and records why, while an explicit "specialized" request still
-    runs."""
+    """backend="auto" dispatches only inside the measured gate (no row with more
+    than 512 visible blocks, or at least 512 rows known to belong to the request
+    with the longest context); outside it the call raises and records why, while
+    an explicit "specialized" request still runs."""
     from flashinfer import qsa as qsa_mod
 
     stats = qsa_mod.qsa_prefill_topk_indexer_dispatch_stats
-    # Inside: many rows on a long context, and few rows on a short context.
-    for prefix, extend in (((30000,), (600,)), ((1024,), (64,))):
+    # Inside: many rows on a long context, few rows on a short context, a long
+    # request with enough rows next to uncached ones, and uncached requests only.
+    for prefix, extend in (
+        ((30000,), (600,)),
+        ((1024,), (64,)),
+        ((30000, 0), (600, 900)),
+        ((0, 0, 0), (2400, 2400, 300)),
+    ):
         inp = make_inputs(prefix, extend, seed=21)
         before = stats["specialized"]
         out = qsa_prefill_topk_indexer(*inp)
@@ -388,6 +394,31 @@ def test_auto_gate():
     # Outside: few rows on a longer context, including just past the bound.
     with pytest.raises(NotImplementedError, match="auto gate"):
         qsa_prefill_topk_indexer(*make_inputs((2048,), (511,), seed=23))
+    # Outside: many rows in total, but the long-context request has few of them,
+    # or cannot be shown to have enough because another request has a prefix.
+    for prefix, extend in (((30000, 0), (64, 2000)), ((30000, 8000), (600, 600))):
+        with pytest.raises(NotImplementedError, match="auto gate"):
+            qsa_prefill_topk_indexer(*make_inputs(prefix, extend, seed=24))
+
+
+def test_auto_gate_rule():
+    from flashinfer.experimental.qsa_prefill_topk_indexer.backend import (
+        auto_gate_reason,
+    )
+
+    # (rows, num_keys, max_row_keys) -> inside
+    cases = [
+        ((512, 20000, 20000), True),
+        ((511, 20000, 20000), False),
+        ((64, 512, 512), True),
+        ((100000, 400000, 512), True),
+        ((1500, 7650 + 225, 7650), True),  # 600 long rows + 900 uncached rows
+        ((2064, 7516 + 500, 7516), False),  # 64 long rows + 2000 uncached rows
+        ((1200, 7650 + 2150, 7650), False),  # second request has a prefix
+        ((24000, 6000, 2000), True),  # three uncached requests
+    ]
+    for args, inside in cases:
+        assert (auto_gate_reason(*args) is None) == inside, args
     inp = make_inputs((30000,), (64,), seed=22)
     reasons = len(qsa_mod.qsa_prefill_topk_indexer_fallback_reasons)
     before = stats["specialized"]
