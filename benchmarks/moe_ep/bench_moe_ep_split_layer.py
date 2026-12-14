@@ -61,6 +61,7 @@ import torch
 import torch.distributed as dist
 
 from moe_ep_bench_utils import (
+    CollectiveError,
     TimingWindows,
     add_layer_args,
     add_profile_args,
@@ -75,6 +76,7 @@ from moe_ep_bench_utils import (
     local_batch_sizes,
     make_routing,
     print_rank0,
+    raise_if_any_rank_failed,
     random_expert_weights,
     rank_mean,
     resolve_times,
@@ -233,9 +235,14 @@ def _time_layer(
     forward_kwargs = {"graph_state": graph_state} if use_cuda_graph else {}
     # Only the step's own row count is profiled, not every bucket up to the
     # layer's tuning ceiling.
-    with autotune(tune, cache=autotune_cache, tuning_buckets=(expert_rows,)):
-        layer.forward(t, **forward_kwargs)
-    sync()
+    error = None
+    try:
+        with autotune(tune, cache=autotune_cache, tuning_buckets=(expert_rows,)):
+            layer.forward(t, **forward_kwargs)
+        torch.cuda.synchronize()
+    except (RuntimeError, ValueError, NotImplementedError) as exc:
+        error = exc
+    raise_if_any_rank_failed(error)
 
     windows, hook, around = _scope_windows(scope, stage_breakdown, stages, iters)
 
@@ -536,11 +543,15 @@ def main() -> None:
                 # The rank-major exchange hands the experts every rank's rows.
                 expert_rows=step_max_tokens * ep_size,
             )
+        except CollectiveError as exc:
+            # Raised on every rank together, with every rank's error.
+            error = str(exc)
         except (RuntimeError, ValueError, NotImplementedError) as exc:
             # Kernel selection rejects an unsupported configuration identically
             # on every rank, before the transport's first collective returns.
-            error = f"{type(exc).__name__}: {exc}"
-        error = first_error(error)
+            error = first_error(f"{type(exc).__name__}: {exc}")
+        else:
+            error = first_error(None)
         if error is not None:
             # A failed forward may leave the transport mid-round, so the sweep
             # stops here.
