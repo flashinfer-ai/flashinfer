@@ -33,12 +33,12 @@ from .quantization import packbits
 from .utils import (
     MaskMode,
     PosEncodingMode,
+    SINGLE_KERNEL_TMP_SIZE,
     TensorLayout,
     _check_cached_qkv_data_type,
     _check_kv_layout,
     _check_pos_encoding_mode,
     _get_cache_alibi_slopes_buf,
-    _get_cache_buf,
     _get_range_buf,
     _unpack_paged_kv_cache,
     canonicalize_torch_dtype,
@@ -590,7 +590,11 @@ class PODWithPagedKVCacheWrapper:
         # Prefill setup
         _check_pos_encoding_mode(pos_encoding_mode_p)
         _check_kv_layout(kv_layout_p)
-        tmp_p = _get_cache_buf("pod_with_kv_cache_tmp", 32 * 1024 * 1024, q_p.device)
+        # Scratch for the split-KV partial results; per call, so that calls on different streams
+        # do not overwrite each other.
+        tmp_p = torch.empty(
+            SINGLE_KERNEL_TMP_SIZE, dtype=torch.uint8, device=q_p.device
+        )
         if logits_soft_cap_p is None:
             logits_soft_cap_p = 0.0
         if sm_scale_p is None:

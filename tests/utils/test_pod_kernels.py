@@ -232,6 +232,137 @@ def test_pod_with_paged_kv_cache(
     )
 
 
+class _PODCase:
+    """A POD problem with a split-KV prefill, and its reference outputs."""
+
+    def __init__(self, seed, kv_len_p=4096, use_cuda_graph=False):
+        torch.manual_seed(seed)
+        num_heads, head_dim, page_size = 8, 128, 16
+        qo_len_p = 128
+        batch_size_d, kv_len_d = 8, 1024
+        device = "cuda:0"
+
+        def rand(*shape):
+            return torch.randn(*shape, device=device, dtype=torch.float16)
+
+        self.q_p = rand(qo_len_p, num_heads, head_dim)
+        self.k_p = rand(kv_len_p, num_heads, head_dim)
+        self.v_p = rand(kv_len_p, num_heads, head_dim)
+        self.q_d = rand(batch_size_d, num_heads, head_dim)
+
+        num_pages_per_seq = kv_len_d // page_size
+        total_num_pages = num_pages_per_seq * batch_size_d
+        self.kv_data = rand(total_num_pages, 2, page_size, num_heads, head_dim)
+        indptr = (
+            torch.arange(0, batch_size_d + 1, device=device, dtype=torch.int32)
+            * num_pages_per_seq
+        )
+        indices = torch.arange(0, total_num_pages, device=device, dtype=torch.int32)
+        last_page_len = torch.full(
+            (batch_size_d,), page_size, device=device, dtype=torch.int32
+        )
+        plan_args = (
+            indptr,
+            indices,
+            last_page_len,
+            num_heads,
+            num_heads,
+            head_dim,
+            page_size,
+        )
+
+        graph_buffers = {}
+        if use_cuda_graph:
+            graph_buffers = dict(
+                use_cuda_graph=True,
+                paged_kv_indptr_buffer=torch.empty_like(indptr),
+                paged_kv_indices_buffer=torch.empty_like(indices),
+                paged_kv_last_page_len_buffer=torch.empty_like(last_page_len),
+            )
+        self.wrapper = flashinfer.PODWithPagedKVCacheWrapper(
+            torch.empty(32 * 1024 * 1024, device=device, dtype=torch.int8),
+            "NHD",
+            **graph_buffers,
+        )
+        self.wrapper.plan(*plan_args, data_type=torch.float16)
+
+        self.decode_wrapper = flashinfer.decode.BatchDecodeWithPagedKVCacheWrapper(
+            torch.empty(32 * 1024 * 1024, device=device, dtype=torch.int8), "NHD"
+        )
+        self.decode_wrapper.plan(*plan_args, data_type=torch.float16)
+
+    def new_queries(self):
+        self.q_p.copy_(torch.randn_like(self.q_p))
+        self.q_d.copy_(torch.randn_like(self.q_d))
+
+    def reference(self):
+        return (
+            flashinfer.prefill.single_prefill_with_kv_cache(
+                self.q_p, self.k_p, self.v_p, causal=False
+            ),
+            self.decode_wrapper.run(self.q_d, self.kv_data),
+        )
+
+    def run(self):
+        return self.wrapper.run(self.q_p, self.k_p, self.v_p, self.q_d, self.kv_data)
+
+
+def _assert_pod_close(outputs, reference, tol=1e-3):
+    for out, ref, name in zip(outputs, reference, ("Prefill", "Decode"), strict=True):
+        torch.testing.assert_close(out, ref, rtol=tol, atol=tol, msg=f"{name} mismatch")
+
+
+def test_pod_cuda_graph_replay():
+    case = _PODCase(seed=0, use_cuda_graph=True)
+    case.run()  # compile and allocate outside of the capture
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        outputs = case.run()
+
+    for _ in range(3):
+        case.new_queries()
+        reference = case.reference()
+        graph.replay()
+        _assert_pod_close(outputs, reference)
+
+
+def test_pod_non_default_stream():
+    case = _PODCase(seed=0)
+    case.run()
+    case.new_queries()
+    reference = case.reference()
+    torch.cuda.synchronize()
+
+    stream = torch.cuda.Stream()
+    torch.cuda._sleep(2_000_000_000)  # keep the default stream busy
+    with torch.cuda.stream(stream):
+        outputs = case.run()
+    stream.synchronize()
+    _assert_pod_close(outputs, reference)
+    torch.cuda.synchronize()
+
+
+def test_pod_concurrent_streams():
+    # The prefill has to be long enough for the two launches to run at the same
+    # time on the GPU; with a 4096-token prefill this test passes without the fix.
+    cases = [_PODCase(seed=seed, kv_len_p=32768) for seed in range(2)]
+    # Each case run on its own is its reference.
+    references = [case.run() for case in cases]
+    streams = [torch.cuda.Stream() for _ in cases]
+    torch.cuda.synchronize()
+
+    outputs = []
+    for _ in range(50):
+        for case, reference, stream in zip(cases, references, streams, strict=True):
+            with torch.cuda.stream(stream):
+                outputs.append((case.run(), reference))
+    for stream in streams:
+        stream.synchronize()
+    for out, reference in outputs:
+        _assert_pod_close(out, reference, tol=1e-2)
+
+
 if __name__ == "__main__":
     test_pod_with_paged_kv_cache(
         # Prefill params
