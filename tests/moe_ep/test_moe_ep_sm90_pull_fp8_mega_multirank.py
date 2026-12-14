@@ -597,6 +597,8 @@ def _run_mega_layer(
                     tail_split_pairs=tail_split_pairs,
                     dispatch_pull_batch=dispatch_pull_batch,
                     dispatch_pull_rotate=dispatch_pull_rotate,
+                    rank_dedup=rank_dedup,
+                    fc1_weight_layout=fc1_weight_layout,
                 ),
                 quantize_input=quantize_input,
                 preprocess_weights=True,
