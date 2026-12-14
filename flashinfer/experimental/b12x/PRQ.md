@@ -23,18 +23,18 @@ Seeds are uint8 bytes of the little-endian seed words of each row: `[N,K/8]` (P1
 A uint16 or int32 seed tensor is refused; `seeds.view(torch.uint8)` gives the expected bytes.
 
 The routed source is `PackedSource(format="prq2", prq2_group_size=128)` with `PRQ2Weights`.
-The routed path supports scale groups 16, 32, 64, and 128.
-Routed P1 (`prq1_r32`, `prq1_r16`) and P3 (`prq3_r32`, `prq3_r16`) rows take G32 and G16 on the A4 planes, like P2; their A16 decode runs on the same planes.
+The routed path supports groups of 16, 32, 64, 128, and 256 weights.
+For P1, P2 and P3, A16 decode shares the packed A4 planes. Each group stores one signed E4M3 scale byte.
 Hidden and intermediate sizes must be divisible by 128. Gated A4 row planes also take I % 128 == 64:
 FC2 G64/G32/G16 everywhere, G128 FC2 rows (scales `[E,H,ceil(I/128)]`, a partial last group) only in the
 fused W4A16 loop, up to 1024 tokens (larger capacities fail at plan time). H % 128 == 64 is not supported
 (H is also the FC2 N of the 128-wide A4 tiles). The A16 paired planes keep H/I % 128.
 The dense recipe is `prq2`, with K divisible by 64 and N divisible by 8.
-Dense P2 (`prq2`), P1 (`prq1`) and P3 (`prq3`) take scale groups 128, 32 and 16; the scale shape `[N,ceil(K/G)]` selects the group.
+Dense P2 (`prq2`), P1 (`prq1`) and P3 (`prq3`) take scale groups 16, 32, 64, 128 and 256; the scale shape `[N,ceil(K/G)]` selects the group.
 P1 seeds expand through one of three LCG codebooks, chosen per weight: `pack_weight(..., p1_codebook="dual32" | "lcg64" | "knuth64")`
 for dense layers and `PackedSource(p1_codebook=...)` for routed experts (`dual32` by default). The environment variable
 `B12X_PRQ1_PRNG` only changes that default for weights packed without a codebook; it is a test override, read when a weight is packed.
-G32 and G16 keep the metadata as `[K/128,N,128/G]` signed E4M3 bytes (codecs `prq2_g32`, `prq2_g16`, and so on).
+G256 stores one byte per row per K256 tile. G64, G32 and G16 keep the metadata as `[K/128,N,128/G]` signed E4M3 bytes (codecs `prq2_g32`, `prq2_g16`, and so on).
 Dense K tail (K % 256 != 0): every block of B rows (B = 128 if N % 128 == 0, else 8) stores its whole K256
 blocks as before, then the tail as K64 units `[K%256/64, B, row_bytes/4]`; the metadata stores the whole units,
 then one partial unit `[N, ceil((K % unit) / G)]` (flat bytes, no padding). K % 256 == 0 programs are unchanged.
@@ -65,14 +65,14 @@ Automatic SIMT tuning candidates remain limited to M1.
 | Gated A4 micro (M1 to M8) | Any shape the generic micro kernel admits | Packed M1 kernel: ReLU2 only |
 | Gated A4 dynamic and staged prefill | Staged phases (dynamic M128, `nvfp4_materialize_intermediate=True`, shared input) at any M, with the atomic or the fixed-order (deterministic) route sum; monolithic dynamic kernel at M16 to M128 tiles | PRQ2 runs separate gate and up passes; the fused M16/M32 gate-up pipeline is NVFP4 only |
 | W2A16 | Scale groups 16, 32, 64, 128 | Clear error |
-| W2A4 and hybrid | FC1/FC2 scale groups 128/128, 128/64, 32/32 or 16/16 (G32 and G16 for P1, P2, P3); any A16 cutoff (`a16_max_tokens`, for example 1, 8, 16 or 128) | Clear error (other group pairs) |
+| W2A4 and hybrid | Matching FC1/FC2 groups of 16, 32, 64, 128 or 256 for P1, P2 and P3, plus 128/64; any A16 cutoff (`a16_max_tokens`, for example 1, 8, 16 or 128) | Clear error (other group pairs) |
 | A4 M1 packed micro and explicit direct M1 | M1, H1024, top-k 9, the 12 top-9 pairs below (`_prq2_m1_packed_geometry`) | Generic PRQ2 micro kernel: correct, slower |
 | Staged A4 prefill | M1..M131072, H1024, the 29 (experts, intermediate) pairs below, each at its own top-k (9 or 22) (`_prq2_staged_prefill_geometry`) | Explicit request: clear error. Default policy: monolithic dynamic kernel, correct, slower. |
-| Dense (shared experts, dense layers) | P1, P2, P3 at G128, G32, G16; K divisible by 64 (K256 blocks + K64 tail units), N divisible by 8; any activation function | Clear error |
+| Dense (shared experts, dense layers) | P1, P2, P3 at G16, G32, G64, G128, G256; K divisible by 64 (K256 blocks + K64 tail units), N divisible by 8; any activation function | Clear error |
 
 To add a staged prefill shape, add its `(experts, intermediate, top_k)` entry to `_PRQ2_STAGED_PREFILL_SHAPES` in `moe/fused_moe/_tuning.py`.
 Outside these entries the default policy falls back to the monolithic dynamic kernel for P2 G128 only.
-P1, P3 and the G32/G16 formats have no unstaged dynamic kernel: a ReLU2 prefill above the fused-loop range
+P1, P3 and P2 groups other than G128 have no unstaged dynamic kernel: a ReLU2 prefill above the fused-loop range
 at a shape or top-k outside the list fails at plan time with a clear error.
 To add a packed M1 shape, add it to `_PRQ2_M1_DIRECT_SHAPES` in the same file.
 Each new shape needs a parity case in `tests/experimental/b12x/moe/test_prq2_source.py` and a timing check.

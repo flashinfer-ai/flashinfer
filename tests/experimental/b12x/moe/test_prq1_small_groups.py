@@ -31,7 +31,7 @@ def _spec(quant_mode, group, activation="relu2"):
     )
 
 
-@pytest.mark.parametrize("group", [16, 32])
+@pytest.mark.parametrize("group", [16, 32, 64, 256])
 @pytest.mark.parametrize("activation", ["relu2", "silu"])
 def test_p1_a4_plan_selects_prq1_small_group_rows(group, activation):
     plan = plan_moe_weight_preparation(
@@ -86,7 +86,7 @@ def _rows_format(group):
 
 
 @pytest.mark.parametrize("group", [16, 32])
-def test_p1_plans_admit_g32_g16_and_reject_g64_and_a16_mode(group):
+def test_p1_plans_admit_small_groups_and_reject_a16_mode(group):
     pytest.importorskip("cuda.bindings")  # b12x.moe.fused_moe imports the CUDA driver
     plan = _plan((2, 256, 256), "relu2", group, cutoff=8)._impl
     assert plan.w4a16_scale_format == _rows_format(group)
@@ -94,8 +94,6 @@ def test_p1_plans_admit_g32_g16_and_reject_g64_and_a16_mode(group):
     _plan((2, 256, 192), "gelu_tanh", group)
     with pytest.raises(ValueError, match="A4 mode"):
         _plan((2, 256, 256), "relu2", group, mode="a16")
-    with pytest.raises(ValueError, match="G128"):
-        _plan((2, 256, 256), "relu2", 64)
 
 
 @pytest.mark.parametrize("group", [16, 32])
@@ -626,7 +624,7 @@ def test_p1_small_group_a16_decode_on_the_a4_planes(
     _check_close(replayed, expected, f"A16 replay N={tokens}")
 
 
-@pytest.mark.parametrize("group", [32, 16])
+@pytest.mark.parametrize("group", [32, 16, 64, 256])
 @pytest.mark.parametrize("tokens", [8, 512])
 @pytest.mark.parametrize("case", [0, 2])
 def test_p1_small_group_a4_graph_replay_equals_eager(case, tokens, group):

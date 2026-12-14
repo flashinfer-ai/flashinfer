@@ -83,10 +83,14 @@ def test_a4_small_groups_admit_an_a16_cutoff():
     )
 
 
-def test_a4_g64_stays_rejected():
-    with pytest.raises(ValueError, match="G128"):
+@pytest.mark.parametrize("h,i", [(384, 256), (256, 320)])
+def test_g256_requires_whole_groups_in_both_projections(h, i):
+    with pytest.raises(ValueError, match="H and I divisible by 256"):
         plan_moe_weight_preparation(
-            _spec("nvfp4", 64), num_experts=2, hidden_size=128, intermediate_size=256
+            _spec("nvfp4", 256, "silu"),
+            num_experts=2,
+            hidden_size=h,
+            intermediate_size=i,
         )
 
 

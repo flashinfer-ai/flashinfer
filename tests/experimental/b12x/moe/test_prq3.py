@@ -57,7 +57,7 @@ def test_p3_plans_select_prq3_r128():
 
 @pytest.mark.parametrize(
     "kwargs,match",
-    [(dict(mode="a16"), "A4 mode"), (dict(group=64), "G128|A4 requires")],
+    [(dict(mode="a16"), "A4 mode"), (dict(group=256), "divisible by 256")],
 )
 def test_p3_rejects_unsupported_plans(kwargs, match):
     with pytest.raises(ValueError, match=match):

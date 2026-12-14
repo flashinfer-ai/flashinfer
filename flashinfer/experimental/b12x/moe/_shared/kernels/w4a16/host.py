@@ -413,11 +413,15 @@ def plan_w4a16_buffers(
             in (
                 "prq2_r128",
                 "prq2_r128_w2g64",
+                "prq2_r64",
+                "prq2_r256",
                 "prq2_r32",
                 "prq2_r16",
                 *P1_ROWS_SCALE_FORMATS,  # prq1[_<codebook>]_r128[_w2g64], _r32, _r16
                 "prq3_r128",
                 "prq3_r128_w2g64",
+                "prq3_r64",
+                "prq3_r256",
                 "prq3_r32",
                 "prq3_r16",
             )  # A4 planes

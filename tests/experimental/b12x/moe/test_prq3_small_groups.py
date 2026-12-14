@@ -42,7 +42,7 @@ from tests.experimental.b12x.moe.prq2_validation import drop_cached_expert_views
 # --- plan contracts ---------------------------------------------------------------
 
 
-@pytest.mark.parametrize("group", [16, 32])
+@pytest.mark.parametrize("group", [16, 32, 64, 256])
 def test_p3_a4_plan_selects_the_small_group_row_format(group):
     activation = "relu2"
     from b12x.moe._shared.execution import make_moe_spec, plan_moe_weight_preparation
@@ -96,16 +96,9 @@ def test_p3_public_plan_admits_small_groups_with_an_a16_cutoff(group):
     assert gemma.w4a16_scale_format == f"prq3_r{group}"
 
 
-@pytest.mark.parametrize(
-    "kwargs,match",
-    [
-        (dict(group=64), "G128"),
-        (dict(group=32, mode="a16", cutoff=0), "A4 mode"),
-    ],
-)
-def test_p3_small_group_rejections_stay(kwargs, match):
-    with pytest.raises(ValueError, match=match):
-        _public_plan(**kwargs)
+def test_p3_small_group_requires_a4_mode():
+    with pytest.raises(ValueError, match="A4 mode"):
+        _public_plan(group=32, mode="a16", cutoff=0)
 
 
 # --- staged phases: copy, ring and decode model -------------------------------------

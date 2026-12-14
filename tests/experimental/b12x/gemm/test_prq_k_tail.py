@@ -39,9 +39,14 @@ TAIL_KN = [(64, 256), (192, 136), (320, 256), (2112, 136), (384, 136)]
 ORACLE_REGULAR = [
     (case, TAIL_KN[(i + j) % 5]) for i, case in enumerate(CASES) for j in (0, 2)
 ]
+NATIVE_CASES = [
+    (("prq1", 64), (320, 256)),
+    (("prq2", 64), (2112, 136)),
+    (("prq3", 256), (2112, 136)),
+]
 oracle_grid = parametrize_product(
-    {"family,group": CASES, "k,n": TAIL_KN},
-    regular=ORACLE_REGULAR,
+    {"family,group": CASES + [case for case, _ in NATIVE_CASES], "k,n": TAIL_KN},
+    regular=ORACLE_REGULAR + NATIVE_CASES,
     ids=lambda case: f"{case[0][0]}_g{case[0][1]}-k{case[1][0]}-n{case[1][1]}",
 )
 ROW_BYTES = {"prq2": 64, "prq1": 32, "prq3": 96}  # seed bytes per row and K256
@@ -314,6 +319,7 @@ def test_a16_and_gemv_match_oracle(family, group, k, n):
 
     seeds, scales, reference = _weights(family, n, k, group, all_scales=True)
     weight = _pack(family, seeds, scales, device)
+    assert weight.metadata.numel() == scales.numel()
     source = torch.eye(k, dtype=torch.bfloat16, device=device)
     for tile_m, tile_n, tile_k in _a16_tiles(family):
         with prepared(

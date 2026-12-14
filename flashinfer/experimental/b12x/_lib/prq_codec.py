@@ -27,7 +27,7 @@ from dataclasses import dataclass
 
 import torch
 
-PRQ_GROUP_SIZES = (16, 32, 64, 128)
+PRQ_GROUP_SIZES = (16, 32, 64, 128, 256)
 M32 = 0xFFFFFFFF
 E2M1_VALUES = (
     0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
@@ -114,25 +114,22 @@ def p1_active() -> PrqCodec:
     return p1_codec(p1_default_codebook())
 
 
-# MoE W4A16 scale formats of P1 row planes: "prq1_r128[_w2g64]", "prq1_r32" and
-# "prq1_r16" (dual32), and "prq1_<codebook>_r128[_w2g64]", "prq1_<codebook>_r32"
-# and "prq1_<codebook>_r16". A format names the compiled kernels, so the codebook
-# rides with it like the scale group.
+# MoE row formats encode the P1 codebook and scale group. The mixed
+# r128_w2g64 layout keeps FC1 at G128 and FC2 at G64.
 P1_ROWS_SCALE_FORMATS = {
     (f"prq1_{tail}" if book == "dual32" else f"prq1_{book}_{tail}"): (
         book,
         f"prq1_{tail}",
     )
     for book in P1_CODEBOOKS
-    for tail in ("r128", "r128_w2g64", "r32", "r16")
+    for tail in ("r16", "r32", "r64", "r128", "r256", "r128_w2g64")
 }
 
 
 def p1_rows_scale_format(codebook: str, w2g64: bool, group_size: int = 128) -> str:
-    """MoE scale format of P1 row planes with this codebook: FC1 group 128 (FC2
-    G64 or G128), 32 or 16."""
+    """MoE scale format for a P1 codebook, group, and optional G64 FC2."""
     p1_codec(codebook)
-    if group_size not in (128, 32, 16) or (w2g64 and group_size != 128):
+    if group_size not in PRQ_GROUP_SIZES or (w2g64 and group_size != 128):
         raise ValueError(f"no P1 row scale format for G{group_size}, w2g64={w2g64}")
     tail = f"r{group_size}" + ("_w2g64" if w2g64 else "")
     return f"prq1_{tail}" if codebook == "dual32" else f"prq1_{codebook}_{tail}"

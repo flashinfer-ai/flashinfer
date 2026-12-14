@@ -312,37 +312,12 @@ def plan_weights(
             )
         if (
             source.format.value == "prq2"
-            and activation.mode is ActivationMode.A4
-            and source.prq2_group_size != 128
-            and not (
-                source.prq_codec in (None, "p2") and source.prq2_group_size in (16, 32)
-            )
-            and not (source.prq_codec == "p3" and source.prq2_group_size in (16, 32))
-            # P1 A4 also runs G32/G16 (P1_B32/B16; scale formats prq1_r32/prq1_r16).
-            and not (source.prq_codec == "p1" and source.prq2_group_size in (16, 32))
+            and activation.mode is not ActivationMode.A4
+            and (source.prq_codec in ("p1", "p3") or source.prq2_group_size == 256)
         ):
-            # P2 A4 also runs G32/G16 (P2_B32/B16; scale formats prq2_r32/prq2_r16).
-            raise ValueError("PRQ2 A4 requires G128, or G32/G16 for P1, P2 and P3")
-
-        if (
-            source.format.value == "prq2"
-            and source.prq_codec in ("p1", "p3")
-            and (
-                activation.mode is not ActivationMode.A4
-                or (
-                    source.prq2_group_size != 128
-                    and not (
-                        source.prq_codec in ("p1", "p3")
-                        and source.prq2_group_size in (16, 32)
-                    )
-                )
-            )
-        ):
-            # P1 (PRQ1) and P3 (PRQ3) kernels read the row-major A4 planes only:
-            # A4 prefill and the A16 cutoff (a16_max_tokens) on the same planes;
-            # FC1 G128, FC2 G128 or G64 (Gemma 4 I 704, as PRQ2).
             raise ValueError(
-                f"PRQ codec {source.prq_codec!r} requires A4 mode with FC1 G128, G32 or G16"
+                f"PRQ codec {source.prq_codec!r} with G{source.prq2_group_size} "
+                "requires A4 mode (A16 runs on the same planes)"
             )
         if (
             source.format.value == "prq2"

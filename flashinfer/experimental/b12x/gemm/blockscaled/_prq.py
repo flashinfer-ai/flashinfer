@@ -25,7 +25,7 @@ class PRQLinearWeight(BlockQuantLinearWeight):
 
     PRQ2 G128 uses the IQ2_XXS geometry with two signed E4M3 metadata bytes.
     PRQ1 (P1) G128 uses [N/B,K/256,B,32] seed tiles and the PRQ2 metadata.
-    PRQ G32/G16 metadata is [K/128,N,128/G] signed E4M3 bytes.
+    PRQ G64/G32/G16 metadata is [K/128,N,128/G] signed E4M3 bytes.
     PRQ with K % 256 != 0 (K % 64 == 0) adds K64 tail units per B-row block
     and a partial metadata unit (see pack_prq2_weight).
     """
@@ -67,9 +67,9 @@ def pack_prq2_weight(
     one per K16, P3 (``codec='prq3'``) one 12-bit seed per K4 packed as uint8
     ``[N,3K/8]`` (b12x._lib.prq_codec.pack_p3_seeds(s).view(torch.uint8)). Stored rows are retiled as
     ``[N/B, K/256, B, row_bytes]`` with row_bytes 64 (P2), 32 (P1), 96 (P3).
-    The scale shape ``[N, K/G]`` selects the group G of 128, 32 or 16 weights.
-    G128 metadata is ``[K/256, N, 2]``; G32 and G16 metadata is
-    ``[K/128, N, 128/G]`` (codec ``'<codec>_g32'`` or ``'<codec>_g16'``).
+    The scale shape ``[N, ceil(K/G)]`` selects the group size. G128 and G256
+    store full units as ``[K/256, N, 256/G]``. Smaller groups use
+    ``[K/128, N, 128/G]``.
     P1 ``p1_codebook`` ("dual32", "lcg64", "knuth64"; None: dual32 or the test
     override B12X_PRQ1_PRNG) is always a codec suffix: ``'prq1_dual32'``,
     ``'prq1_g32_knuth64'``.
@@ -116,7 +116,9 @@ def pack_prq2_weight(
         None,
     )
     if group is None:
-        raise ValueError(f"{name} scales must have shape [N,K/G] for G128, G32 or G16")
+        raise ValueError(
+            f"{name} scales must have shape [N,K/G] for G in {PRQ_GROUP_SIZES}"
+        )
     with torch.cuda.device(seeds.device):
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError(f"{name} weight packing must precede CUDA graph capture")

@@ -63,6 +63,7 @@ class ScaleEncoding(_StringEnum):
     PRQ2_G16 = "prq2_g16"
     PRQ2_G32 = "prq2_g32"
     PRQ2_G64 = "prq2_g64"
+    PRQ2_G256 = "prq2_g256"
     PRQ2_G128 = "prq2_g128"
     # FC1 G128, FC2 G64 (row-major A4 planes only).
     PRQ2_G128_W2G64 = "prq2_g128_w2g64"
@@ -601,33 +602,14 @@ class MoEWeightPreparationPlan:
             # A4 plans (with or without an A16 cutoff) use the row-major A4
             # planes; the A16 route reads them too (no paired-row copy).
             w2g64 = self.specs[0].source_weight_scale is ScaleEncoding.PRQ2_G128_W2G64
-            # P3 G32/G16 (P3_B32/B16): row planes with one scale per 32/16 weights.
-            if self.prq_codec == "p3" and self.specs[0].source_weight_scale in {
-                ScaleEncoding.PRQ2_G32,
-                ScaleEncoding.PRQ2_G16,
-            }:
-                return self.specs[0].source_weight_scale.value.replace(
-                    "prq2_g", "prq3_r"
-                )
-            # P1 (any codebook): prq1[_<codebook>]_r128[_w2g64], _r32 or _r16 row
-            # planes (P1_B32/B16 at FC1 and FC2 G32/G16).
+            encoding = self.specs[0].source_weight_scale.value
+            group = 128 if w2g64 else int(encoding.removeprefix("prq2_g"))
             if self.prq_codec == "p1":
-                small = {ScaleEncoding.PRQ2_G32: 32, ScaleEncoding.PRQ2_G16: 16}
-                group = small.get(self.specs[0].source_weight_scale, 128)
                 from b12x._lib.prq_codec import p1_rows_scale_format
 
                 return p1_rows_scale_format(self.p1_codebook, w2g64, group)
-            if self.prq_codec == "p3":
-                return "prq3_r128_w2g64" if w2g64 else "prq3_r128"
-            # P2 G32/G16 (P2_B32/B16): row planes with one scale per 32/16 weights.
-            if self.specs[0].source_weight_scale in {
-                ScaleEncoding.PRQ2_G32,
-                ScaleEncoding.PRQ2_G16,
-            }:
-                return self.specs[0].source_weight_scale.value.replace("_g", "_r")
-            if w2g64:
-                return "prq2_r128_w2g64"
-            return "prq2_r128"
+            codec = "prq3" if self.prq_codec == "p3" else "prq2"
+            return f"{codec}_r{group}" + ("_w2g64" if w2g64 else "")
         return self.specs[0].source_weight_scale.value
 
     def required_weight_layout(self, quant_mode: str) -> PreparedWeightLayout | None:
@@ -808,7 +790,7 @@ def make_moe_spec(
         from b12x._lib.prq_codec import PRQ_GROUP_SIZES
 
         if type(group) is not int or group not in PRQ_GROUP_SIZES:
-            raise ValueError("PRQ2 scale group must be 16, 32, 64, or 128")
+            raise ValueError("PRQ2 scale group must be 16, 32, 64, 128, or 256")
         w2_group = group if prq2_w2_group_size is None else prq2_w2_group_size
         if w2_group != group and (group, w2_group) != (128, 64):
             raise ValueError("PRQ2 FC2 scale group must equal G, or be 64 with G128")
@@ -958,15 +940,20 @@ def plan_moe_weight_preparation(
                 or spec.source_weight_scale
                 not in {
                     ScaleEncoding.PRQ2_G128,
+                    ScaleEncoding.PRQ2_G256,
+                    ScaleEncoding.PRQ2_G64,
                     ScaleEncoding.PRQ2_G128_W2G64,
                     ScaleEncoding.PRQ2_G32,
                     ScaleEncoding.PRQ2_G16,
                 }
             ):
                 raise ValueError(
-                    "PRQ2 A4 requires BF16 I/O, ReLU², SiLU, or GELU-tanh, and G128 "
-                    "(or G32/G16)"
+                    "PRQ2 A4 requires BF16 I/O, ReLU², SiLU, or GELU-tanh, and a supported PRQ scale group"
                 )
+            if spec.source_weight_scale is ScaleEncoding.PRQ2_G256 and (
+                hidden_size % 256 or intermediate_size % 256
+            ):
+                raise ValueError("PRQ G256 requires H and I divisible by 256")
             # The A4 paths run the I % 128 == 64 tail only for gated FC1 (the
             # fused loop has no N-tile tail; the dynamic kernel takes the tail
             # for gated activations only), so ReLU2 keeps I % 128.

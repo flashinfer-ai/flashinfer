@@ -249,9 +249,13 @@ class Nvfp4MaterializedPhase2Kernel:
         prq3_units from set_prq3 (odd for I % 128 == 64).  Call after set_prq3,
         without set_prq2_fc2_g64."""
         self._check_layout_open()
-        if not self.prq3 or self.prq2_g64_units or int(group_size) not in (16, 32):
+        if (
+            not self.prq3
+            or self.prq2_g64_units
+            or int(group_size) not in (16, 32, 64, 256)
+        ):
             raise ValueError(
-                "P3 G32/G16 FC2 scales need set_prq3, no FC2 G64, and G 16 or 32"
+                "P3 FC2 scales need set_prq3, no FC2 G64, and G16, G32, G64 or G256"
             )
         self.prq3_small_g16 = int(group_size) // 16
         _, slots, stages = _prq2_pipeline(False, self.tile_m, phase=2)
@@ -278,9 +282,11 @@ class Nvfp4MaterializedPhase2Kernel:
             or self.prq1
             or self.prq3
             or self.prq2_g64_units
-            or int(group_size) not in (16, 32)
+            or int(group_size) not in (16, 32, 64, 256)
         ):
-            raise ValueError("G32/G16 scales need the P2 phase pipeline and G 16 or 32")
+            raise ValueError(
+                "scales need the P2 phase pipeline and G16, G32, G64 or G256"
+            )
         self.prq2_small_g16 = int(group_size) // 16
         self.prq2_small_units = int(k64_units)
         self.prq2_slot_bytes = prq2_small_group_slot_bytes(
@@ -315,10 +321,10 @@ class Nvfp4MaterializedPhase2Kernel:
             not self.prq1
             or self.prq3
             or self.prq2_g64_units
-            or int(group_size) not in (16, 32)
+            or int(group_size) not in (16, 32, 64, 256)
         ):
             raise ValueError(
-                "P1 G32/G16 scales need the P1 phase pipeline and G 16 or 32"
+                "P1 scales need the P1 phase pipeline and G16, G32, G64 or G256"
             )
         self.prq1_small_g16 = int(group_size) // 16
         self.prq1_small_halves = int(k64_units)

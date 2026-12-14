@@ -177,15 +177,13 @@ _W4A16_SCALE_FORMATS = {
     "prq2_g128": "prq2_g128",
     "prq2_r128": "prq2_r128",
     "prq2_r128_w2g64": "prq2_r128_w2g64",
-    "prq2_r32": "prq2_r32",
-    "prq2_r16": "prq2_r16",
+    **{f"prq2_r{g}": f"prq2_r{g}" for g in (16, 32, 64, 256)},
     **{
         f: f for f in P1_ROWS_SCALE_FORMATS
     },  # prq1[_<codebook>]_r128[_w2g64], _r32, _r16
     "prq3_r128": "prq3_r128",
     "prq3_r128_w2g64": "prq3_r128_w2g64",
-    "prq3_r32": "prq3_r32",
-    "prq3_r16": "prq3_r16",
+    **{f"prq3_r{g}": f"prq3_r{g}" for g in (16, 32, 64, 256)},
     "e4m3_k16": "e4m3_k16",
     "e4m3_k16_csf": "e4m3_k16_csf",
     "e4m3_k32": "e4m3_k32",
@@ -1740,19 +1738,13 @@ _PRQ_ROWS_W2G64_SCALE_FORMATS = (
     "prq3_r128_w2g64",
     *(f for f in _P1_CODEBOOK_ROWS_FORMATS if f.endswith("_w2g64")),
 )
-# P2 rows with G32/G16 scales (P2_B32/B16): A4 loop and staged phases only.
-_PRQ2_ROWS_SMALL_GROUP_FORMATS = {"prq2_r32": 32, "prq2_r16": 16}
-# P3 rows with G32/G16 scales (P3_B32/B16): the same kernels with the P3 decode.
-_PRQ3_ROWS_SMALL_GROUP_FORMATS = {"prq3_r32": 32, "prq3_r16": 16}
-# P1 rows with G32/G16 scales (P1_B32/B16): A4 loop, staged phases, A16 route.
-_PRQ1_ROWS_SMALL_GROUP_FORMATS = {"prq1_r32": 32, "prq1_r16": 16}
+_PRQ_ROWS_GROUPS = {
+    f"prq{codec}_r{group}": group
+    for codec in (1, 2, 3)
+    for group in (16, 32, 64, 128, 256)
+}
 _PRQ_ROWS_SCALE_FORMATS = (
-    "prq2_r128",
-    *_PRQ2_ROWS_SMALL_GROUP_FORMATS,
-    *_PRQ3_ROWS_SMALL_GROUP_FORMATS,
-    "prq1_r128",
-    *_PRQ1_ROWS_SMALL_GROUP_FORMATS,
-    "prq3_r128",
+    *_PRQ_ROWS_GROUPS,
     *_P1_CODEBOOK_ROWS_FORMATS,
     *_PRQ_ROWS_W2G64_SCALE_FORMATS,
 )
@@ -1777,11 +1769,7 @@ def _prq2_group_size(scale_format: str) -> int:
     (row-major A4 planes)."""
     if _prq2_rows_scale_format(scale_format):
         scale_format = split_p1_rows_scale_format(scale_format)[1]
-        return {
-            **_PRQ2_ROWS_SMALL_GROUP_FORMATS,
-            **_PRQ1_ROWS_SMALL_GROUP_FORMATS,
-            **_PRQ3_ROWS_SMALL_GROUP_FORMATS,
-        }.get(scale_format, 128)
+        return _PRQ_ROWS_GROUPS.get(scale_format, 128)
     return int(scale_format.removeprefix("prq2_g"))
 
 
@@ -11910,7 +11898,7 @@ def _get_dynamic_kernel(
         # P3 (PRQ3): only the staged phase kernels decode P3 seeds.
         raise ValueError("PRQ3 A4 runs only the staged phase kernels")
     if prq2_group != 128 and (
-        prq2_group not in (16, 32)
+        prq2_group not in (16, 32, 64, 256)
         or not prq2
         or prq2_w2_g64
         or not nvfp4_materialize_intermediate
@@ -12813,15 +12801,13 @@ def _launch_dynamic_flat(
         # into int32 words along the contiguous axis, then restore the order.
         w13_fp4 = w13_fp4.permute(2, 0, 1).view(torch.int32).permute(1, 2, 0)
         down_fp4 = down_fp4.permute(2, 0, 1).view(torch.int32).permute(1, 2, 0)
-    # P2/P1 G32/G16 (prq2_r32/r16, prq1_r32/r16): the w13 scales hold K/32 or
-    # K/16 groups per row (G128 holds K/128, so the byte count tells the group apart).
+    # Each row stores one scale byte per group for every PRQ codec.
     prq2_group = 128
-    # P3 G32/G16 (prq3_r32/r16) as well: the group count does not depend on the codec.
     if prq2:
         w13_groups = (
             w13_sf.numel() * w13_sf.element_size() // (int(E) * int(w13_fp4.shape[0]))
         )
-        if w13_groups in (int(k) // 32, int(k) // 16):
+        if w13_groups and int(k) % w13_groups == 0:
             prq2_group = int(k) // w13_groups
     # PRQ2 FC2 G64 (prq2_r128_w2g64): the down scales hold I / 64 groups per row.
     prq2_w2_g64 = bool(

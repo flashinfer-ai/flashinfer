@@ -501,13 +501,11 @@ def _validate_prq2_a4_fused(query, config) -> None:
         in (
             "prq2_r128",
             "prq2_r128_w2g64",
-            "prq2_r32",
-            "prq2_r16",
+            *(f"prq2_r{g}" for g in (16, 32, 64, 256)),
             *P1_ROWS_SCALE_FORMATS,  # prq1[_<codebook>]_r128[_w2g64], _r32, _r16
             "prq3_r128",
             "prq3_r128_w2g64",
-            "prq3_r32",
-            "prq3_r16",
+            *(f"prq3_r{g}" for g in (16, 32, 64, 256)),
         )
         and query.io_dtype == "bfloat16"
         and not query.apply_router_weight_on_input
@@ -527,16 +525,14 @@ _PRQ_K64_SCALE_FORMATS = (
     "prq2_r128_w2g64",
     *(f for f in P1_ROWS_SCALE_FORMATS if f.endswith("_w2g64")),
     "prq3_r128_w2g64",
-    "prq2_r32",
-    "prq2_r16",
-    "prq3_r32",
-    "prq3_r16",
+    *(f"prq2_r{g}" for g in (16, 32, 64, 256)),
+    *(f"prq3_r{g}" for g in (16, 32, 64, 256)),
     # P1 G32/G16 (P1_B32/B16, any codebook): the staged phases read P1 rows as
     # K64 halves.
     *(
         f
         for f, (_, rows) in P1_ROWS_SCALE_FORMATS.items()
-        if rows in ("prq1_r32", "prq1_r16")
+        if rows in ("prq1_r16", "prq1_r32", "prq1_r64", "prq1_r256")
     ),
 )
 
@@ -556,7 +552,7 @@ def _prq_staged_only_format(query) -> bool:
     """P1 (PRQ1), P3 (PRQ3) or P2 G32/G16 rows: outside the fused W4A16 loop,
     only the staged phases decode them in A4."""
     return str(query.w4a16_scale_format or "").startswith(
-        ("prq1_", "prq3_", "prq2_r32", "prq2_r16")
+        ("prq1_", "prq3_", "prq2_r32", "prq2_r16", "prq2_r64", "prq2_r256")
     )
 
 
@@ -603,7 +599,7 @@ def _prq1_relu2_staged_default(query) -> bool:
         and query.source_format == "prq2"
         and (
             str(query.w4a16_scale_format or "").startswith(
-                ("prq1_", "prq3_", "prq2_r32", "prq2_r16")
+                ("prq1_", "prq3_", "prq2_r32", "prq2_r16", "prq2_r64", "prq2_r256")
             )
             # W2-s A4: only the staged phases and the fused loop apply T_G.
             or getattr(query, "prq_w2s", False)

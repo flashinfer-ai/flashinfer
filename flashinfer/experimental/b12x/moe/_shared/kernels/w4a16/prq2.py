@@ -26,6 +26,8 @@ def pack_prq2_matrix(
     The packed planes are uint32[E,K/16,N/16,8,2] seeds and
     uint8[E,K/G,N/16,8,2] scales. Each seed still represents eight weights.
     """
+    if group_size == 256:
+        raise ValueError("PRQ2 G256 requires row planes")
     _validate_prq2_matrix(seeds, scales, group_size=group_size)
     e, n, k8 = seeds.shape
     k = k8 * 8
@@ -54,7 +56,9 @@ def _validate_prq2_matrix(seeds, scales, *, group_size, k_alignment=128, codec="
         raise ValueError(
             f"PRQ2 requires positive dimensions, N divisible by 16 and K by {k_alignment}"
         )
-    # A partial last group covers a K tail (K % G != 0, row planes only).
+    if group_size == 256 and k % group_size:
+        raise ValueError("PRQ G256 requires K divisible by 256")
+    # A partial last G128 group covers a K64 tail on row planes.
     if scales.dtype != torch.float8_e4m3fn or tuple(scales.shape) != (
         e,
         n,
@@ -119,10 +123,8 @@ def prepare_prq2_moe_weights(
     uint8[E,N,3K/8] (pack_p3_seeds: 8 seeds in 12 bytes per 32 weights), A4
     planes, FC1 G128 (scale format prq3_r128[_w2g64]); planes stay int32 and
     are told apart from P2 by their seed columns (3K/32, not K/16).
-    P2 A4 also takes G32 and G16 (P2_B32 / P2_B16, FC1 and FC2 the same G, H % 128
-    == 0, I % 64 == 0): scale formats prq2_r32 / prq2_r16, A4 loop and staged
-    phases only.  P1 A4 takes G32 and G16 the same way (P1_B32 / P1_B16, scale
-    formats prq1_r32 / prq1_r16; A4 loop, staged phases, and the A16 route).
+    All three codecs support row-major G16/G32/G64/G128/G256 scales, shared by
+    the A4 and A16 execution paths.
     A4 planes take I % 64 with every FC2 group: G128 FC2 rows with I % 128 == 64
     have a partial last group (scales [E,H,ceil(I/128)]) and run only in the fused
     W4A16 loop. H stays % 128 (it is also the FC2 N of the 128-wide A4 tiles).
@@ -135,12 +137,8 @@ def prepare_prq2_moe_weights(
     p1 = codec == "p1"
     if p1 and p1_codebook is None:
         p1_codebook = p1_default_codebook()
-    if codec != "p2" and (
-        activation_mode != "a4" or (group_size != 128 and group_size not in (16, 32))
-    ):
-        raise ValueError(
-            f"PRQ codec {codec!r} MoE requires A4 planes with FC1 G128, G32 or G16"
-        )
+    if codec != "p2" and activation_mode != "a4":
+        raise ValueError(f"PRQ codec {codec!r} requires A4 row planes")
     nc = PRQ_CODECS[codec]
     gated = activation in {"silu", "gelu_tanh"}
     if (
@@ -153,7 +151,6 @@ def prepare_prq2_moe_weights(
             "SiLU/GELU-tanh experts with up-first (w13) FC1 rows"
         )
     w2_group_size = group_size if w2_group_size is None else w2_group_size
-    small_groups = activation_mode == "a4" and group_size in (16, 32)
     if w2_group_size != group_size and (
         (group_size, w2_group_size) != (128, 64) or activation_mode != "a4"
     ):
@@ -195,8 +192,6 @@ def prepare_prq2_moe_weights(
     if activation_mode not in {"a16", "a4"}:
         raise ValueError("PRQ2 activation_mode must be a16 or a4")
     if activation_mode == "a4":
-        if group_size != 128 and group_size not in (16, 32):
-            raise ValueError("PRQ A4 requires G128, G32 or G16")
         _validate_prq2_matrix(w13_seeds, w13_scales, group_size=group_size, codec=codec)
         _validate_prq2_matrix(
             w2_seeds, w2_scales, group_size=w2_group_size, k_alignment=64, codec=codec
@@ -231,6 +226,16 @@ def prepare_prq2_moe_weights(
             )
         q13, s13 = pack_prq2_matrix(w13_seeds, w13_scales, group_size=group_size)
         q2, s2 = pack_prq2_matrix(w2_seeds, w2_scales, group_size=group_size)
+    if activation_mode == "a16":
+        scale_format = f"prq2_g{group_size}"
+    elif p1:
+        scale_format = p1_rows_scale_format(
+            p1_codebook, w2_group_size != group_size, group_size
+        )
+    else:
+        scale_format = f"prq{codec[1:]}_r{group_size}"
+        if w2_group_size != group_size:
+            scale_format += "_w2g64"
     device = w13_seeds.device
     return PreparedW4A16MoeWeights(
         w13=q13,
@@ -251,21 +256,5 @@ def prepare_prq2_moe_weights(
         w13_layout="packed",
         weight_layout="prq2",
         # A4 planes stay row-major; A16 M1 reads them in place (prq2_r128).
-        scale_format=(
-            p1_rows_scale_format(
-                p1_codebook,
-                w2_group_size != 128 and not small_groups,
-                group_size if small_groups else 128,
-            )
-            if p1
-            else f"prq3_r{group_size}"
-            if codec == "p3" and small_groups
-            else ("prq3_r128" if w2_group_size == 128 else "prq3_r128_w2g64")
-            if codec == "p3"
-            else f"prq2_r{group_size}"
-            if small_groups
-            else ("prq2_r128" if w2_group_size == 128 else "prq2_r128_w2g64")
-            if activation_mode == "a4"
-            else f"prq2_g{group_size}"
-        ),
+        scale_format=scale_format,
     )

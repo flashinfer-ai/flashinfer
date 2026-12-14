@@ -61,7 +61,7 @@ class PackedSource:
         if self.format is PackedSourceFormat.PRQ2:
             group = 128 if self.prq2_group_size is None else self.prq2_group_size
             if type(group) is not int or group not in PRQ_GROUP_SIZES:
-                raise ValueError("PRQ2 scale group must be 16, 32, 64, or 128")
+                raise ValueError("PRQ2 scale group must be 16, 32, 64, 128, or 256")
             object.__setattr__(self, "prq2_group_size", group)
             codec = "p2" if self.prq_codec is None else self.prq_codec
             if codec not in PRQ_CODECS:

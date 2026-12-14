@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from b12x._lib.quant.block_codec import BLOCK_CODECS
-from b12x._lib.prq_codec import P1_ROWS_SCALE_FORMATS, split_p1_rows_scale_format
+from b12x._lib.prq_codec import P1_ROWS_SCALE_FORMATS
 
 import math
 from collections.abc import Mapping
@@ -736,18 +736,8 @@ def _dynamic_program_arguments(plan, caps) -> dict[str, object]:
         "prq_w2s": caps.weight_plan.prq_w2s and quant_mode == "nvfp4",
         "prq3": caps.weight_plan.source_format == "prq2"
         and quant_mode == "nvfp4"
-        and caps.weight_plan.w4a16_scale_format
-        in ("prq3_r128", "prq3_r128_w2g64", "prq3_r32", "prq3_r16"),
-        # P2 G32/G16 (prq2_r32 / prq2_r16): the staged phases read small groups.
-        # P1 and P3 G32/G16 (prq1_r32 / prq1_r16, prq3_r32 / prq3_r16) as well.
-        "prq2_group": {
-            "prq2_r32": 32,
-            "prq2_r16": 16,
-            "prq1_r32": 32,
-            "prq1_r16": 16,
-            "prq3_r32": 32,
-            "prq3_r16": 16,
-        }.get(split_p1_rows_scale_format(caps.weight_plan.w4a16_scale_format)[1], 128)
+        and str(caps.weight_plan.w4a16_scale_format).startswith("prq3_"),
+        "prq2_group": _impl._prq2_group_size(caps.weight_plan.w4a16_scale_format)
         if caps.weight_plan.source_format == "prq2" and quant_mode == "nvfp4"
         else 128,
         "fp32_atomic_output": _impl._m1_fp32_atomic_eligible(

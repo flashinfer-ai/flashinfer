@@ -58,7 +58,7 @@ def test_p1_plans_select_prq1_r128(monkeypatch):
     "kwargs,match",
     [
         (dict(mode="a16"), "A4 mode"),
-        (dict(group=64), "G128|A4 requires"),
+        (dict(group=256), "divisible by 256"),
     ],
 )
 def test_p1_rejects_unsupported_plans(kwargs, match):

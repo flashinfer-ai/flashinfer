@@ -45,6 +45,7 @@ class ScaleEncoding(str, Enum):
     PRQ2_G16 = "prq2_g16"
     PRQ2_G32 = "prq2_g32"
     PRQ2_G64 = "prq2_g64"
+    PRQ2_G256 = "prq2_g256"
     PRQ2_G128 = "prq2_g128"
     PRQ2_G128_W2G64 = "prq2_g128_w2g64"
 

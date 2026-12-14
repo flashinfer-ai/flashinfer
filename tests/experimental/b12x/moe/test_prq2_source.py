@@ -553,20 +553,6 @@ def test_a4_source_plan_retains_compact_g128_and_quantized_activation():
     assert plan.quant_modes == frozenset({"nvfp4"})
     assert plan.required_weight_layout("nvfp4") is PreparedWeightLayout.PRQ2_COMPACT
     assert plan.discards_source_parameters
-    with pytest.raises(ValueError, match="G128"):
-        plan_moe_weight_preparation(
-            make_moe_spec(
-                quant_mode="nvfp4",
-                source_format="prq2",
-                activation="relu2",
-                io_dtype="bfloat16",
-                w13_layout="w13",
-                prq2_group_size=64,
-            ),
-            num_experts=2,
-            hidden_size=128,
-            intermediate_size=256,
-        )
 
 
 @pytest.mark.parametrize(
