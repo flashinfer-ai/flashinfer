@@ -54,8 +54,9 @@ from ..utils import get_compute_capability, get_device_sm_count
 # (row tile, GEMM2 variant) of the MoE tactics, GEMM1's variant dropped
 _TACTICS = tuple(dict.fromkeys((r, g2) for r, _, g2 in W4A16_SM80_TACTICS))
 _DEFAULT_TACTIC = (64, 0)
-# SM86 and SM89, whose 16-bit dense GEMMs sum each k128 in FP16 (GeForce runs the
-# FP32-accumulate HMMA at half the FP16-accumulate rate)
+# SM86 and SM89, whose 16-bit dense GEMMs are tuned between summing each k128 in FP16 and
+# in FP32 (GeForce runs the FP32-accumulate HMMA at half the FP16-accumulate rate, the
+# professional parts at the same rate)
 _F16_ACC_CCS = ((8, 6), (8, 9))
 
 _ones_cache: dict = {}
@@ -518,18 +519,14 @@ def _f16acc_module(nvfp4_4over6_config=None):
     ).build_and_load()
 
 
-def _mm_module(dtype: torch.dtype, device: torch.device, nvfp4: bool):
-    """The BF16 module, or an FP16 or FP32 output's (its prep and GEMM both); on SM86 and SM89
+def _mm_module(dtype: torch.dtype, nvfp4: bool, f16_acc: bool):
+    """The BF16 module, or an FP16 or FP32 output's (its prep and GEMM both); with ``f16_acc``
     an FP16 output of unshuffled NVFP4 operands with 128x4 scales (``nvfp4``), the
     FP16-accumulate one."""
     if dtype == torch.bfloat16:
         return _w4a16_moe_sm80_module(None, False, None, False)
-    if (
-        dtype == torch.float16
-        and nvfp4
-        and get_compute_capability(device) in _F16_ACC_CCS
-    ):
-        return _f16acc_module()
+    if dtype == torch.float16 and nvfp4 and f16_acc:
+        return _f16acc_module(None)
     return _out_module(dtype)
 
 
@@ -546,6 +543,7 @@ def _run_fp4(
     sf_8x4: bool,
     split: int,
     workspace: Optional[torch.Tensor] = None,
+    f16_acc: bool = False,
 ) -> None:
     """``out = (a @ b) * alpha`` for ``mm_fp4``'s NVFP4 (MXFP4: ``mx``) operands: the prep
     restores ``a`` to BF16 exactly (MXFP4: without its scales; ``sf_8x4``: its scales 8x4
@@ -554,13 +552,14 @@ def _run_fp4(
     (NVFP4, unshuffled, K % 128 == 0): each output tile's K is split over ``split`` CTAs, whose
     FP32 partial sums the tile's last CTA adds in split order (``gemm_fp4_split_k``). One host call
     (``mm_fp4``) takes the operands as given and runs both. ``workspace``: the current stream's
-    byte buffer that holds their scratch, when it is large enough (else the allocator's)."""
+    byte buffer that holds their scratch, when it is large enough (else the allocator's).
+    ``f16_acc``: an FP16 output of unshuffled NVFP4 operands sums each k128 in FP16."""
     m = int(a.shape[0])
     if m == 0:
         return
     if alpha is None:
         alpha = _ones(a.device)
-    module = _mm_module(out.dtype, out.device, not (mx or shuffled or sf_8x4))
+    module = _mm_module(out.dtype, not (mx or shuffled or sf_8x4), f16_acc)
     # the dense prep (split > 1's arrival counts are in the call's scratch, zeroed by the prep)
     args = (r, 5 if mx else 6 if sf_8x4 else 0, shuffled, split, workspace)
     if module.mm_fp4(a, b, a_descale, b_descale, alpha, out, *args):
@@ -599,19 +598,35 @@ _FP4_SPLITS = tuple(range(2, 17))
 class Sm8xMmFp4Runner(TunableRunner):
     """``_run_fp4`` behind ``mm_fp4`` as an autotuner candidate on ``mm_fp4``'s inputs; tactic:
     the row tile, or (row tile, split) for a split over K (NVFP4, unshuffled, K % 128 == 0, at
-    most 8 CTAs per SM, which bounds the partial sums' scratch)."""
+    most 8 CTAs per SM, which bounds the partial sums' scratch). ``f16_acc``: the candidate
+    that sums each k128 of an FP16 output of NVFP4 operands in FP16; ``f32_acc_rival``: the
+    FP32-accumulate candidate tuned against it, tagged in the cache key (the autotuner's file
+    key leaves the runner's hash out, and an untagged SM86/SM89 entry is the FP16 one's)."""
 
-    def __init__(self, shuffled: bool, sf_8x4: bool):
+    def __init__(
+        self,
+        shuffled: bool,
+        sf_8x4: bool,
+        f16_acc: bool = False,
+        f32_acc_rival: bool = False,
+    ):
         self.shuffled = shuffled
         self.sf_8x4 = sf_8x4
+        self.f16_acc = f16_acc
+        self.f32_acc_rival = f32_acc_rival
 
     def __hash__(self) -> int:
         # the value ``TunableRunner.__hash__`` computes over ``__dict__``, without the walk
-        return hash((self.shuffled, self.sf_8x4))
+        return hash((self.shuffled, self.sf_8x4, self.f16_acc, self.f32_acc_rival))
+
+    def _acc_tag(self) -> tuple:
+        return ("f32_acc",) if self.f32_acc_rival else ()
 
     def get_cache_key_extras(self, inputs) -> tuple:
         alpha_rows = inputs[4] is not None and inputs[4].numel() > 1
-        return (inputs[5], alpha_rows, inputs[8], self.shuffled, self.sf_8x4)
+        return (inputs[5], alpha_rows, inputs[8], self.shuffled, self.sf_8x4) + (
+            self._acc_tag()
+        )
 
     def get_valid_tactics(self, inputs, profile: OptimizationProfile) -> List:
         tactics: List = [8, 16, 32, 64]
@@ -645,6 +660,7 @@ class Sm8xMmFp4Runner(TunableRunner):
             self.sf_8x4,
             split,
             inputs[9] if len(inputs) > 9 else None,
+            self.f16_acc,
         )
         return out
 
@@ -652,12 +668,14 @@ class Sm8xMmFp4Runner(TunableRunner):
 
 
 @functools.cache
-def _runner(shuffled: bool, sf_8x4: bool) -> Sm8xMmFp4Runner:
-    """One runner per layout: its two attributes are read-only, so calls share it."""
-    return Sm8xMmFp4Runner(shuffled, sf_8x4)
+def _runner(
+    shuffled: bool, sf_8x4: bool, f16_acc: bool, f32_acc_rival: bool = False
+) -> Sm8xMmFp4Runner:
+    """One runner per layout and accumulator: its attributes are read-only, so calls share it."""
+    return Sm8xMmFp4Runner(shuffled, sf_8x4, f16_acc, f32_acc_rival)
 
 
-def sm8x_mm_fp4_runner(
+def sm8x_mm_fp4_runners(
     a: torch.Tensor,
     b: torch.Tensor,
     a_descale: torch.Tensor,
@@ -667,9 +685,12 @@ def sm8x_mm_fp4_runner(
     out: torch.Tensor,
     use_8x4_sf_layout: bool,
     use_shuffled_weight: bool = False,
-) -> Sm8xMmFp4Runner:
-    """The ``mm_fp4`` runner of every backend on SM8x (after the backend's requirement
-    check); ``use_shuffled_weight``: ``b`` and its scales in the trtllm backend's row shuffle."""
+    use_nvfp4: bool = True,
+) -> List[Sm8xMmFp4Runner]:
+    """The ``mm_fp4`` runners of every backend on SM8x (after the backend's requirement
+    check); ``use_shuffled_weight``: ``b`` and its scales in the trtllm backend's row shuffle.
+    On SM86 and SM89 an FP16 output of NVFP4 operands with 128x4 scales, unshuffled, has the
+    FP16-accumulate runner first and the FP32-accumulate one after it."""
     m, k, n = int(a.shape[0]), 2 * int(a.shape[1]), int(b.shape[1])
     if k % 32:
         raise ValueError(f"mm_fp4 on SM8x requires K % 32 == 0, got K={k}")
@@ -685,7 +706,14 @@ def sm8x_mm_fp4_runner(
             )
     if alpha is None:
         _ones(device)  # outside a tuner's graph capture
-    return _runner(use_shuffled_weight, use_8x4_sf_layout)
+    if (
+        out_dtype == torch.float16
+        and use_nvfp4
+        and not (use_shuffled_weight or use_8x4_sf_layout)
+        and get_compute_capability(device) in _F16_ACC_CCS
+    ):
+        return [_runner(False, False, True), _runner(False, False, False, True)]
+    return [_runner(use_shuffled_weight, use_8x4_sf_layout, False)]
 
 
 @functools.cache
@@ -747,12 +775,11 @@ def sm8x_mm_nvfp4_svdquant(
 
 # mm_fp4 with the activation quantize in the dense prep ---------------------------------------
 @functools.cache
-def _quantize_a_module(dtype: torch.dtype, device: torch.device, nvfp4_4over6_config):
+def _quantize_a_module(dtype: torch.dtype, f16_acc: bool, nvfp4_4over6_config):
     """The module whose dense prep quantizes a 16-bit ``a`` under the 4over6 ``nvfp4_4over6_config``
     (fp4_quantize's software converter) and restores it: FP16, the FP16 module (FP16 output;
-    SM86 and SM89: the FP16-accumulate one); BF16, the BF16 module (SM86 and SM89: the
+    ``f16_acc``: the FP16-accumulate one); BF16, the BF16 module (``f16_acc``: the
     FP16-accumulate one that restores ``a`` to FP16 and writes BF16)."""
-    f16_acc = get_compute_capability(device) in _F16_ACC_CCS
     if dtype == torch.float16:
         if f16_acc:
             return _f16acc_module(nvfp4_4over6_config)
@@ -768,17 +795,22 @@ def _quantize_a_module(dtype: torch.dtype, device: torch.device, nvfp4_4over6_co
 
 class Sm8xMmFp4QuantizeARunner(Sm8xMmFp4Runner):
     """``Sm8xMmFp4Runner`` on ``[a, b, a_global_scale, b_descale, alpha, out_dtype, out]`` with
-    ``a`` 16-bit ``[M, K]`` (the output's type), quantized by the prep."""
+    ``a`` 16-bit ``[M, K]`` (the output's type), quantized by the prep; ``f16_acc``: each k128
+    summed in FP16."""
 
-    def __init__(self, nvfp4_4over6_config):
-        super().__init__(False, False)
+    def __init__(
+        self, nvfp4_4over6_config, f16_acc: bool = False, f32_acc_rival: bool = False
+    ):
+        super().__init__(False, False, f16_acc, f32_acc_rival)
         self.nvfp4_4over6_config = nvfp4_4over6_config
 
     def __hash__(self) -> int:
-        return hash(self.nvfp4_4over6_config)
+        return hash((self.nvfp4_4over6_config, self.f16_acc, self.f32_acc_rival))
 
     def get_cache_key_extras(self, inputs) -> tuple:
-        return (inputs[5], inputs[4].numel() > 1, self.nvfp4_4over6_config)
+        return (inputs[5], inputs[4].numel() > 1, self.nvfp4_4over6_config) + (
+            self._acc_tag()
+        )
 
     def get_valid_tactics(self, inputs, profile: OptimizationProfile) -> List:
         tactics: List = [8, 16, 32, 64]
@@ -799,7 +831,7 @@ class Sm8xMmFp4QuantizeARunner(Sm8xMmFp4Runner):
         if tactic is None or tactic == -1:
             tactic = 64
         r, split = (tactic, 1) if isinstance(tactic, int) else tuple(tactic)
-        module = _quantize_a_module(out.dtype, out.device, self.nvfp4_4over6_config)
+        module = _quantize_a_module(out.dtype, self.f16_acc, self.nvfp4_4over6_config)
         if not module.mm_fp4(a, b, gs, b_descale, alpha, out, r, 0, False, split, None):
             raise RuntimeError("sm8x_mm_fp4_quantize_a: operands not taken")
         return out
@@ -838,11 +870,16 @@ def sm8x_mm_fp4_quantize_a(
     if m == 0:
         return out
     inputs = [a, b, a_global_scale, _flat_bytes(b_descale), alpha, a.dtype, out]
+    # SM86 and SM89: the FP16-accumulate candidate first, the FP32-accumulate one after it
+    if get_compute_capability(a.device) in _F16_ACC_CCS:
+        runners = [
+            Sm8xMmFp4QuantizeARunner(nvfp4_4over6_config, True),
+            Sm8xMmFp4QuantizeARunner(nvfp4_4over6_config, False, True),
+        ]
+    else:
+        runners = [Sm8xMmFp4QuantizeARunner(nvfp4_4over6_config)]
     runner, tactic = AutoTuner.get().choose_one(
-        "mm_fp4_quantize_a_sm8x",
-        [Sm8xMmFp4QuantizeARunner(nvfp4_4over6_config)],
-        _quantize_a_tuning(),
-        inputs,
+        "mm_fp4_quantize_a_sm8x", runners, _quantize_a_tuning(), inputs
     )
     runner(inputs=inputs, tactic=tactic)
     return out

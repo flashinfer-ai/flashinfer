@@ -12007,8 +12007,8 @@ _BMM_MXFP8_CUTE_DSL_TUNING_CONFIG = TuningConfig(
 )
 
 
-# SM8x only: ``mm_fp4`` imports the runner factory here on its first call.
-_sm8x_mm_fp4_runner: Optional[Callable[..., Any]] = None
+# SM8x only: ``mm_fp4`` imports the runners factory here on its first call.
+_sm8x_mm_fp4_runners: Optional[Callable[..., Any]] = None
 
 
 def _is_capturing_on(device: torch.device) -> bool:
@@ -12296,18 +12296,16 @@ def mm_fp4(
         tuning_config = _MM_FP4_TUNING_CONFIG_128x4
 
     if major == 8:  # every backend runs the SM8x dense GEMM
-        global _sm8x_mm_fp4_runner
-        if _sm8x_mm_fp4_runner is None:
-            from .fp4_dense_sm8x import sm8x_mm_fp4_runner
+        global _sm8x_mm_fp4_runners
+        if _sm8x_mm_fp4_runners is None:
+            from .fp4_dense_sm8x import sm8x_mm_fp4_runners
 
-            _sm8x_mm_fp4_runner = sm8x_mm_fp4_runner
+            _sm8x_mm_fp4_runners = sm8x_mm_fp4_runners
 
-        runners = [
-            _sm8x_mm_fp4_runner(
-                a, b, a_descale, b_descale, alpha, out_dtype, out, use_8x4_sf_layout,
-                backends == ["trtllm"],
-            )
-        ]  # fmt: skip
+        runners = _sm8x_mm_fp4_runners(
+            a, b, a_descale, b_descale, alpha, out_dtype, out, use_8x4_sf_layout,
+            backends == ["trtllm"], use_nvfp4,
+        )  # fmt: skip
     else:
         backend_to_runner_factory = {
             "cudnn": lambda: _cudnn_gemm_fp4_runner(tuning_config),
@@ -12347,9 +12345,11 @@ def mm_fp4(
     # The automatic cake candidate follows cute-dsl, listed by
     # _heuristic_func_mm_fp4 only while the tuner may select it. Drop it when
     # these exact operands are outside what it serves, so a cached cake winner
-    # never meets operands it rejects; the call then keeps cute-dsl.
+    # never meets operands it rejects; the call then keeps cute-dsl. (SM8x's runners are
+    # its dense GEMM's, not one per backend.)
     if (
-        len(runners) > 1
+        major != 8
+        and len(runners) > 1
         and backends[-1] == "cake"
         and not _cake_per_token_auto_candidate().cake_fp4_gemm_serves(
             inputs, use_8x4_sf_layout, enable_pdl
