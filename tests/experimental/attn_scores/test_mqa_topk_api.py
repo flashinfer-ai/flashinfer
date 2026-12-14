@@ -20,7 +20,10 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from tests.experimental.attn_scores.attn_score_reference import requires_sm100f
+from tests.experimental.attn_scores.attn_score_reference import (
+    requires_cutedsl_topk,
+    requires_sm100f,
+)
 
 
 @pytest.fixture(scope="module")
@@ -441,6 +444,7 @@ def test_context_capacity_rejected_before_cuda(benchmark, monkeypatch, capacity)
         benchmark.main()
 
 
+@requires_cutedsl_topk
 @requires_sm100f
 @pytest.mark.parametrize("batch_size,encoding", [(1, "fp8"), (2, "fp8"), (4, "mxfp4")])
 def test_fixed_context_capacity_keeps_live_oracle_bounds(
@@ -947,12 +951,13 @@ def test_selective_warning_and_lazy_import_in_fresh_process():
         ("block", ["--block-seconds", "0.5"], "Prefill API"),
         ("legacy", ["--reverse-order"], "comparisons"),
         # The PrimsTS backend takes FP8 Q/K and FP32 logits; these run on CuTeDSL.
-        (
+        pytest.param(
             "block",
             ["--backend", "cutedsl", "--qkv-dtype", "mxfp4", "--exact-oracle"],
             "Prefill API",
+            marks=requires_cutedsl_topk,
         ),
-        (
+        pytest.param(
             "block",
             [
                 "--backend",
@@ -963,13 +968,15 @@ def test_selective_warning_and_lazy_import_in_fresh_process():
                 "relu_strict",
             ],
             "Prefill API",
+            marks=requires_cutedsl_topk,
         ),
-        (
+        pytest.param(
             "block",
             ["--backend", "cutedsl", "--logits-dtype", "bfloat16"],
             "Prefill API",
+            marks=requires_cutedsl_topk,
         ),
-        (
+        pytest.param(
             "block",
             [
                 "--backend",
@@ -980,6 +987,7 @@ def test_selective_warning_and_lazy_import_in_fresh_process():
                 "relu_strict",
             ],
             "Prefill API",
+            marks=requires_cutedsl_topk,
         ),
     ],
 )
@@ -1052,6 +1060,7 @@ def test_benchmark_cli_smoke(tmp_path, protocol, extra, summary_text):
     assert summary_text in summary.stdout
 
 
+@requires_cutedsl_topk
 @requires_sm100f
 def test_benchmark_batched_deterministic_cli_smoke(tmp_path):
     import json
@@ -1154,6 +1163,7 @@ def test_candidate_rejects_invalid_dispatch_before_cuda(option, value, message):
         FP8MQATopKWrapper(**opts)
 
 
+@requires_cutedsl_topk
 @requires_sm100f
 def test_benchmark_cli_fp16_accumulation(tmp_path):
     import json

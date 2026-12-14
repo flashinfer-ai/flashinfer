@@ -29,6 +29,7 @@ import torch
 from tests.experimental.attn_scores.attn_score_reference import (
     check_decode,
     decode_case,
+    requires_packaged_shortlist,
     requires_sm100f,
 )
 
@@ -981,9 +982,11 @@ def test_new_plan_sizes_and_wrappers_compile_nothing(monkeypatch):
     """Batch sizes, lengths and wrapper lifetimes share JIT for one tactic and ABI."""
     from flashinfer.jit import MissingJITCacheError
 
-    max_keys = 16384
+    # Even the smallest batch needs a full grid of 512-key units to keep
+    # the planner's scale interleaving unchanged across these batch sizes.
+    max_keys = 24576
     first = decode_case(
-        [16000, 300, 0, 9000, 16384, 1, 5000, 12000],
+        [16000, 300, 0, 9000, max_keys, 1, 5000, 12000],
         1,
         8,
         page_size=64,
@@ -1199,6 +1202,7 @@ SAMPLER = "--kernel sample --config k1.implementation="
 
 
 @gpu
+@requires_packaged_shortlist
 @pytest.mark.parametrize(
     "flags",
     [
@@ -1222,13 +1226,17 @@ def test_bench_explores_the_kernels_the_wrapper_launches(tmp_path, flags):
     result = json.loads(output.read_text())
     explored = result["cell_exploration"]
     passed = result["status"] in ("pass", "complete")
-    assert passed and explored["candidates"], explored["rejected"]
+    assert passed and explored["candidates"], (
+        explored["rejected"],
+        result.get("skipped"),
+    )
     assert not [c for c in explored["rejected"] if "differs" in c["ineligible"]]
     if "--kernel" in flags:
         assert result["time_graph"] == "sample"
 
 
 @gpu
+@requires_packaged_shortlist
 def test_exported_k2_offer_keeps_the_measured_work_item(tmp_path):
     """Arms sharing one K2 symbol export the kv_per_work_item each one measured.
 
@@ -1244,10 +1252,19 @@ def test_exported_k2_offer_keeps_the_measured_work_item(tmp_path):
     )
     bench = "bench_prims_ts_attn_score.py"
     explore = ["--explore-shape-cells", PACKAGED, "--output", measured]
-    run_tool(bench, *cell, *shlex.split(SMOKE_TIMING), *explore)
+    run_tool(
+        bench,
+        *cell,
+        *shlex.split(SMOKE_TIMING),
+        *explore,
+        env={"GIT_DIR": str(tmp_path / "missing.git")},
+    )
     run_tool(bench, *cell, "--preview-shape-cells", PACKAGED, "--output", preview)
     receipt = json.loads(measured.read_text())
     assert receipt["status"] == "complete"
+    assert receipt["source"]["commit"] is None
+    assert receipt["source"]["dirty"] is None
+    assert receipt["source"]["provenance_error"]
     for arm in ("A", "B"):
         stdout = run_tool(
             "tune_prims_ts_attn_score.py",

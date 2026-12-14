@@ -19,6 +19,7 @@ from tests.experimental.attn_scores.attn_score_reference import (
     fp8,
     prefill_case,
     reference_scores,
+    requires_cutedsl_topk,
     requires_sm100f,
 )
 
@@ -29,7 +30,14 @@ from tests.experimental.attn_scores.attn_score_reference import (
 
 pytestmark = requires_sm100f
 
-BACKENDS = ["cutedsl", "primsts"]
+
+def backend_case(*shape, backend):
+    marks = requires_cutedsl_topk if backend == "cutedsl" else ()
+    return pytest.param(*shape, backend, marks=marks)
+
+
+BOTH_BACKENDS = ("cutedsl", "primsts")
+BACKENDS = [backend_case(backend=b) for b in BOTH_BACKENDS]
 PREFILL_ROWS = 256
 PREFILL_TOKENS = 32768
 PREFILL_RATIO = 4
@@ -43,12 +51,6 @@ def serving_case(seed):
 
 def make_wrapper(backend, case, *, top_k=512, **kwargs):
     from flashinfer import FP8MQATopKWrapper
-
-    if backend == "cutedsl" and torch.cuda.get_device_capability() not in (
-        (10, 0),
-        (10, 3),
-    ):
-        pytest.skip("the cutedsl backend requires SM 100 or SM 103")
 
     return FP8MQATopKWrapper(
         num_heads=case.q.shape[1],
@@ -93,8 +95,8 @@ PREFILL_CASES = [
     # heads, rows, tokens, top_k, ratio, backends
     # H4 eager is checked before the graph replay test.
     (8, PREFILL_ROWS, PREFILL_TOKENS, 512, PREFILL_RATIO, ["primsts"]),
-    (32, PREFILL_ROWS, PREFILL_TOKENS, 512, PREFILL_RATIO, BACKENDS),
-    (64, PREFILL_ROWS, PREFILL_TOKENS, 512, PREFILL_RATIO, BACKENDS),
+    (32, PREFILL_ROWS, PREFILL_TOKENS, 512, PREFILL_RATIO, BOTH_BACKENDS),
+    (64, PREFILL_ROWS, PREFILL_TOKENS, 512, PREFILL_RATIO, BOTH_BACKENDS),
     (8, 128, 16384, 1024, 1, ["primsts"]),
     (32, 128, 16384, 2048, 1, ["primsts"]),
     # The query span covers a short key domain (keys <= 4 x TopK); PrimsTS samples it.
@@ -104,7 +106,11 @@ PREFILL_CASES = [
 
 @pytest.mark.parametrize(
     ("heads", "rows", "tokens", "top_k", "ratio", "backend"),
-    [(*case[:5], b) for case in PREFILL_CASES for b in case[5]],
+    [
+        backend_case(*shape, backend=b)
+        for *shape, backends in PREFILL_CASES
+        for b in backends
+    ],
 )
 def test_eager_matches_reference(backend, heads, rows, tokens, top_k, ratio):
     case = prefill_case(rows, tokens, heads, seed=heads + rows, compression_ratio=ratio)

@@ -737,29 +737,14 @@ def _shared_scope(blocks):
     )
 
 
-def _static_environment():
+def _static_environment(identity=None):
     """Snapshot source/toolchain provenance once before a frozen-source run."""
     import importlib.metadata
-    import subprocess
 
-    root = Path(__file__).resolve().parents[5]
-    revision = subprocess.run(
-        ["git", "-C", str(root), "rev-parse", "HEAD"],
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout.strip()
-    dirty = bool(
-        subprocess.run(
-            ["git", "-C", str(root), "status", "--porcelain"],
-            check=True,
-            capture_output=True,
-            text=True,
-        ).stdout
-    )
+    identity = identity or source_identity()
     return dict(
-        revision=revision,
-        dirty=dirty,
+        revision=identity["commit"],
+        dirty=identity["dirty"],
         command=sys.argv,
         benchmark_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         dsl_version=importlib.metadata.version("nvidia-cutlass-dsl"),
@@ -3323,7 +3308,8 @@ def run_candidate(args):
     _print_notes(notes)
     dispatch = _dispatch_config(options[_baseline_label(options)], arch.name, sms)
     _print_dispatch_wrapper(args, dispatch)
-    provenance = _static_environment()
+    identity = source_identity()
+    provenance = _static_environment(identity)
     arms, shared = {}, {}
     for label, arm_options in options.items():
         group = groups[label]
@@ -3387,7 +3373,6 @@ def run_candidate(args):
         )
         reports[label].update(time_graph="k2", timing_scope=block["timing_scope"])
     _comparison_identity(comparison, reports)
-    identity = source_identity()
     identity["timing_script_sha256"] = identity["script_sha256"]
     identity.update(
         script=str(BENCH_CLI.resolve()),

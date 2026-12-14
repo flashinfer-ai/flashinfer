@@ -31,6 +31,18 @@ requires_sm100f = pytest.mark.skipif(
 )
 
 
+_CAPABILITY = torch.cuda.get_device_capability() if torch.cuda.is_available() else None
+
+requires_cutedsl_topk = pytest.mark.skipif(
+    _CAPABILITY not in ((10, 0), (10, 3)),
+    reason="CuTe DSL TopK requires SM100 or SM103",
+)
+requires_packaged_shortlist = pytest.mark.skipif(
+    _CAPABILITY not in ((10, 0), (10, 3)),
+    reason="requires a packaged attention score shortlist",
+)
+
+
 def fp8(shape, generator, device="cuda"):
     """Random E4M3FN values, generated on the CPU for reproducibility."""
     return torch.randn(shape, generator=generator).to(device).to(torch.float8_e4m3fn)
