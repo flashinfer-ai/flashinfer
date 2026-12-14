@@ -13,29 +13,25 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// Weight-only NVFP4 MoE for SM80 to SM90 with BF16 activations. NVFP4 weights are converted once
-// into packed weights (flashinfer.fused_moe.prepare_sm80_nvfp4_weights): per expert, 128 output
-// columns and 128 k, 8192 B of E2M1 codes in MMA fragment order, then 1024 B of block scales (the
-// E4M3 magnitude as a 5-bit exponent and 3-bit mantissa; the sign moves into the codes); a K tail
-// of at most 64 k takes a 5120 B tile. Products carry e2m1 x scale x 2^-7; the per-expert global
-// scale x 2^7 scales the fp32 accumulator. A forward is prep (routing -> blocks of R rows), GEMM1
-// (+ activation), GEMM2 and finalize. prep places entry f = token * top_k + slot at the rank of f
-// among its expert's entries, so the placement and every fp32 sum order repeat bit for bit.
+// Weight-only NVFP4 MoE for SM80 to SM90 with BF16 activations. NVFP4 weights are repacked once
+// (flashinfer.fused_moe.prepare_sm80_nvfp4_weights): per expert, 128 columns x 128 k as E2M1 codes
+// in MMA fragment order (kWBytes), then block scales (kSBytes: the E4M3 magnitude as a 5-bit
+// exponent and 3-bit mantissa, the sign moves into the codes); a K tail of at most 64 k takes
+// kTailRec. Products carry e2m1 x scale x 2^-7; the per-expert global scale x 2^7 scales the fp32
+// accumulator.
+// A forward is prep (routing -> blocks of R rows), GEMM1 (+ activation), GEMM2, finalize. prep
+// places entry f = token * top_k + slot at its rank among its expert's entries, so placement and
+// every fp32 sum order repeat bit for bit.
 // R 8, 16, 32: 8 warps of 16 columns; R 64: 4 warps of 32 columns, swizzled activation rows,
-// multi-CTA prep. R 96, kW64s (GEMM1), kG2W64x (GEMM2) and kG2W64v (kG2W64x, one 16 B scale load
-// per k128) cover two weight tiles per CTA, 8 warps of 32 or 4 of 64 columns; kX96 and kQ12 run R
-// 96 at 2 stages with the R 64 two-tile epilogue, a hoisted activation address and shift-only
-// dequant, kQ12 in 12 row parts, not 6. One CTA per output tile. sm_80 and sm_90 builds (cp.async,
-// ldmatrix, bf16 mma.sync); sm_86/87/89 run sm_80 code. All configs but R 96 at 3 stages (133632 B,
-// only where a block has that much) fit sm_86/89's 99 KB per-block shared memory (at most 89088 B).
-// NVFP4 activations (W4A4) run on the same packed weights: prep also restores the E2M1 x E4M3 input
-// to BF16, and GEMM1 with FQ quantizes its activation to NVFP4 (16-column blocks, E4M3 scales under
-// the FC2 global scale, as the CUTLASS SM80 path's doActivation) and writes code x scale in BF16.
-// Both restores are exact; the global scales go to the GEMM alphas.
-// A W4A16_SM80_F16 module runs all of it in FP16 (activations, MMA, outputs): the codes take
-// e2m1 x 2^-14 and the U5 scales s x 2^7, the same 2^-7 products, exact for U5 f >= 6 (every
-// NVFP4 scale; MXFP4 blocks within 24 binades of their expert's largest). Smaller MXFP4 blocks
-// round to FP16 subnormals (f = 5's 0.5 to 0); BF16 keeps all 30 binades.
+// multi-CTA prep; R 96, kW64s, kG2W64x, kG2W64v: two weight tiles per CTA; kX96, kQ12: R 96 at 2
+// stages. One CTA per output tile. sm_86/87/89 run sm_80 code; all configs but R 96 at 3 stages fit
+// their 99 KB shared memory.
+// W4A4: prep also restores the E2M1 x E4M3 input to BF16; GEMM1 with FQ quantizes its activation to
+// NVFP4 (as CUTLASS SM80's doActivation) and writes code x scale in BF16. Both exact; the global
+// scales go to the GEMM alphas.
+// W4A16_SM80_F16 runs all of it in FP16: codes e2m1 x 2^-14, U5 scales s x 2^7 (same 2^-7
+// products), exact for U5 f >= 6 (every NVFP4 scale; MXFP4 blocks within 24 binades of their
+// expert's largest); smaller MXFP4 blocks round to FP16 subnormals, BF16 keeps all 30 binades.
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -90,9 +86,8 @@ __device__ __forceinline__ void cp4(uint32_t s, const void* g) {
 __device__ __forceinline__ void lds32v(uint32_t* d, uint32_t a) {
   asm volatile("ld.volatile.shared.u32 %0, [%1];" : "=r"(d[0]) : "r"(a));
 }
-// gt / d for d = 1 + __expf(-gt), bit-identical to the IEEE division (checked
-// over all 2^32 fp32 gt on sm_80): the division's own fast path (MUFU.RCP + 4
-// FFMA) with the cases its FCHK sends to the slow path written out as selects,
+// gt / d for d = 1 + __expf(-gt), bit-identical to the IEEE division (checked over all 2^32 fp32 gt
+// on sm_80): its MUFU.RCP + 4 FFMA fast path, the cases its FCHK sends to the slow path as selects,
 // no branch.
 __device__ __forceinline__ float div_fast(float n, float d) {
   float r = flashinfer::math::ptx_rcp(d);
@@ -110,21 +105,19 @@ __device__ __forceinline__ float silu_div(float n, float d) {
   q = (n == 0.f || n == inf) ? n : q;
   return q;
 }
-// W4A16_SM80_F16: the module runs FP16 where the others run BF16 (activations, MMA, the restored
-// and intermediate rows, outputs); the bias, LoRA delta, routing weights and activation output keep
-// their own types. XT: that type, XT2 two of it.
+// W4A16_SM80_F16: FP16 where the others run BF16 (activations, MMA, restored and intermediate rows,
+// outputs); bias, LoRA delta, routing weights and activation output keep their types. XT: that
+// type, XT2 two of it.
 #ifdef W4A16_SM80_F16
 constexpr bool kF16 = true;
 #define W4A16_SM80_FMA_X2 "fma.rn.f16x2"
 #define W4A16_SM80_X(bf16, f16) f16
 #ifdef W4A16_SM80_F16_ACC
-// W4A16_SM80_F16_ACC (with W4A16_SM80_F16): the dense OW NVFP4 GEMM sums each k128 in FP16 (the
-// HMMA at its FP16-accumulate rate) and adds it to the FP32 sums; its weights are c s 2^-14, exact,
-// so a k128 of products of at most 6 x 448 x 2^-14 x 2688 stays under 65504. The price is the
-// low end: the HMMA adds each k16 in FP16, so products and partial sums near or under the FP16
-// subnormal range (2^-24) are lost, and a k128 whose final sum is above 2^-25 can still come out
-// as zero where the FP32 accumulation keeps it (measured: +0.5 codes on both sides under equal
-// block scales of 2^-6 or less).
+// W4A16_SM80_F16_ACC (with W4A16_SM80_F16): the dense OW NVFP4 GEMM sums each k128 in FP16 (HMMA at
+// its FP16-accumulate rate) and adds it to the FP32 sums; weights c s 2^-14 are exact and a k128
+// stays under 65504 (6 x 448 x 2^-14 x 2688). Price: products and partial sums near or under the
+// FP16 subnormal range (2^-24) are lost (measured +0.5 codes under equal block scales of 2^-6 or
+// less).
 constexpr bool kF16Acc = true;
 #else
 constexpr bool kF16Acc = false;
@@ -152,10 +145,9 @@ __device__ __forceinline__ float2 x2_f(XT2 v) {
 }
 __device__ __forceinline__ float x_round(float v) { return static_cast<float>(to_x(v)); }
 // W4A16_SM80_OUT_F16, W4A16_SM80_OUT_F32 (a BF16 module): GEMM2 alone (no finalize, no row scales)
-// writes FP16, rounded once from FP32, or FP32 (the dense GEMMs' float16, float32 outputs). OT:
-// GEMM2's output type.
-// W4A16_SM80_IO_BF16 (an FP16-accumulate module): the dense mm_fp4 on a BF16 a (quantized by the
-// dense prep, then restored to FP16 as the FP16 module's) writes BF16, rounded once from FP32.
+// writes FP16 or FP32, rounded once from FP32. OT: GEMM2's output type.
+// W4A16_SM80_IO_BF16 (an FP16-accumulate module): the dense mm_fp4 takes a BF16 a (quantized by the
+// dense prep, then restored to FP16) and writes BF16, rounded once from FP32.
 #if defined(W4A16_SM80_OUT_F16) || defined(W4A16_SM80_OUT_F32)
 static_assert(!kF16, "W4A16_SM80_OUT_F16 and W4A16_SM80_OUT_F32 are a BF16 module's");
 constexpr bool kOutOnly = true;
@@ -265,10 +257,9 @@ __device__ __forceinline__ void cvt31(uint32_t w, uint32_t* d) {
   d[0] = (w << 6) & 0x81C081C0u;
   d[1] = (w << 3) & 0x81C081C0u;
   d[2] = w & 0x81C081C0u;
-  // m = w & 0x2C002C00u has bits only in {10, 11, 13, 26, 27, 29} and
-  // 0x22000000 = 2^29 + 2^25, so __umulhi(m, 0x22000000) = (m >> 3) +
-  // (m >> 7), two bit-disjoint shifts. SHF computes the same bits with shifts
-  // instead of the IMAD.HI; sm_90 keeps the multiply.
+  // m has bits only in {10, 11, 13, 26, 27, 29} and 0x22000000 = 2^29 + 2^25, so __umulhi(m,
+  // 0x22000000) = (m >> 3) + (m >> 7), bit-disjoint. SHF: shifts in place of the IMAD.HI; sm_90
+  // keeps the multiply.
   const uint32_t m = w & 0x2C002C00u;
   const uint32_t x = SHF && !kSm90 ? (m >> 3) | (m >> 7) : __umulhi(m, 0x22000000u);
   d[3] = (x & 0x01C001C0u) | ((w & 0x40004000u) << 1);
@@ -299,9 +290,9 @@ __device__ __forceinline__ uint32_t nib2(uint32_t w, uint32_t w4) {
   const uint32_t q = __byte_perm(w4, w, (I << 4) | ((4 + I) << 12));
   return (q & 0x80008000u) | ((q >> 6) & 0x01C001C0u);
 }
-// OW: nibbles A and A + 4 of w (A 0, 1; nibbles 2, 6 and 3, 7 from w >> 8) as nib2's bf16x2:
-// each nibble times 2^(6 - 4 A) + 2^(12 - 4 A) has its magnitude bits at 6..8 and its sign at
-// 15 of its half, the rest masked off (one multiply in place of nib2's byte permute and shift).
+// OW: nibbles A and A + 4 of w (A 0, 1; nibbles 2, 6 and 3, 7 from w >> 8) as nib2's bf16x2: a
+// multiply by 2^(6 - 4 A) + 2^(12 - 4 A) puts the magnitude at bits 6..8 and the sign at 15 of each
+// half, the rest masked off (in place of nib2's byte permute and shift).
 template <int A>
 __device__ __forceinline__ uint32_t nib_pair(uint32_t w) {
   static_assert(A == 0 || A == 1, "nib_pair: nibbles 0, 4 or 1, 5");
@@ -311,10 +302,9 @@ __device__ __forceinline__ uint32_t nib_pair(uint32_t w) {
   constexpr uint32_t SM = 0x000F000Fu << (4 * A), k = 0x1040u >> (4 * A);
   return ((w & SM) * k) & 0x81C081C0u;
 }
-// OW MX: acc + RN(d 2^(ea + eb - BIAS)) for the E8M0 bytes ea, eb (255: NaN); two power-of-two
-// steps, the first exact (d 2^LO keeps d's last bit, d 2^HI overflows only past the result's
-// range), so a subnormal or overflowing product is rounded once. MXFP4: <247, -109, 117> (sh:
-// GemmParamsMx's); MXFP8 (F8): E4M3 weights <246, -100, 112>, E5M2 <254, -94, 90>.
+// OW MX: acc + RN(d 2^(ea + eb - BIAS)) for the E8M0 bytes ea, eb (255: NaN) in two power-of-two
+// steps, the first exact, so a subnormal or overflowing product is rounded once. MXFP4: <247, -109,
+// 117> (sh: GemmParamsMx's); MXFP8 (F8): E4M3 weights <246, -100, 112>, E5M2 <254, -94, 90>.
 template <int BIAS, int LO, int HI>
 __device__ __forceinline__ float mx_slow(float acc, float d, uint32_t ea, uint32_t eb, int sh = 0) {
   const int e = static_cast<int>(ea + eb) + sh - BIAS;
@@ -325,15 +315,14 @@ __device__ __forceinline__ float mx_slow(float acc, float d, uint32_t ea, uint32
   return ea == 255 || eb == 255 ? __int_as_float(0x7fffffff) : __fadd_rn(acc, r);
 }
 // OW: the E4M3 bytes sel picks from {b, a} (prmt, its bytes 1 and 3 the sign of bytes 0 and 2,
-// replicated) as a bf16x2 of s x 2^119, as the packed weights' scale pairs; E4M3 NaN stays NaN (its
-// s x 2^119, 1.875 x 2^127, one exponent step up).
+// replicated) as a bf16x2 of s x 2^119, as the packed weights' scale pairs; E4M3 NaN stays NaN (one
+// exponent step up).
 __device__ __forceinline__ uint32_t e4m3x2(uint32_t a, uint32_t b, uint32_t sel) {
   uint32_t y, r;
   asm("prmt.b32 %0, %1, %2, %3;" : "=r"(y) : "r"(a), "r"(b), "r"(sel));
   if constexpr (kF16) {
-    // kF16: f16x2 of s x 2^7 (the FP16 bits of s x 2^-8, exact, then times 2^15); E4M3 NaN
-    // is not kept (a finite 1.875 x 2^7)
-    // (kF16Acc: s x 2^0, times 2^8)
+    // kF16: f16x2 of s x 2^7 (the FP16 bits of s x 2^-8, exact, then times 2^15; kF16Acc: s x 2^0,
+    // times 2^8); E4M3 NaN is not kept (a finite 1.875 x 2^7)
     const uint32_t x = (y << 7) & 0x3F803F80u;
     constexpr uint32_t kUp = kF16Acc ? 0x5C005C00u : 0x78007800u;
     asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(x), "r"(kUp), "r"(0x80008000u));
@@ -352,8 +341,8 @@ __device__ __forceinline__ uint32_t f8_special(uint32_t v) {
          0x80808080u;
 }
 // F8: the FP8 bytes 0..3 of v as the bf16x2 pairs lo (bytes 0, 2) and hi (1, 3), each w x 2^-120
-// (E4M3) or w x 2^-112 (E5M2), exact (subnormals too); SPEC: an Inf or NaN byte keeps its sign and
-// mantissa under an all-ones exponent (BF16 Inf or NaN).
+// (E4M3) or w x 2^-112 (E5M2), exact; SPEC: an Inf or NaN byte keeps its sign and mantissa under an
+// all-ones exponent.
 template <int F8, bool SPEC>
 __device__ __forceinline__ void f8_bf16x2(uint32_t v, uint32_t& lo, uint32_t& hi) {
   constexpr int s = F8 == 1 ? 4 : 5;
@@ -440,10 +429,9 @@ struct GemmParams {
 #endif
 };
 
-// FQ GEMM1: GemmParams and the FC2 global scale num / den (den null or zero: num), each [E]
-// (stride 1) or one value. FQ GEMM2 (R 8, decode): sum_out [tokens][Nout] = out's top-k sum with
-// fin_w (float or XT) and fin_ids, as finalize. Its own type, so the other kernels keep their
-// parameters.
+// FQ GEMM1: GemmParams and the FC2 global scale num / den (den null or zero: num), each [E] (stride
+// 1) or one value. FQ GEMM2 (R 8, decode): sum_out [tokens][Nout] = out's top-k sum with fin_w
+// (float or XT) and fin_ids, as finalize.
 struct GemmParamsFq : GemmParams {
   const float* fq_num;
   const float* fq_den;
@@ -461,25 +449,23 @@ struct GemmParamsOw : GemmParams {
   int nka;
   bool alpha_rows;  // alpha [M] per row (the per-token alpha) in place of alpha[0]
 };
-// MX: GemmParamsOw and asf, the activation's E8M0 scales [pad(M, 128)][4 nka], 128x4 too. Its own
-// type, so the NVFP4 kernels keep their parameters. asf_off (groups, block_expert e the group):
-// row t's scales at row t + asf_off[e], the weights' at e [pad(N, 128)][4 nka]; null: one group.
-// sh: the activation restored at 2^(119 - sh) (an E5M2 one at 2^112: 7), its exponent added back
-// per k32 group.
+// MX: GemmParamsOw and asf, the activation's E8M0 scales [pad(M, 128)][4 nka], 128x4 too. asf_off
+// (groups, block_expert e the group): row t's scales at row t + asf_off[e], the weights' at e
+// [pad(N, 128)][4 nka]; null: one group. sh: the activation restored at 2^(119 - sh) (an E5M2 one
+// at 2^112: 7), its exponent added back per k32 group.
 struct GemmParamsMx : GemmParamsOw {
   const uint8_t* asf;
   const int* asf_off;
   int sh;
 };
-// F8 (the dense mm_fp8 / bmm_fp8): w the FP8 weights, byte (b, n, k) at b batch_stride +
-// n row_stride + (k / 128) kstep_stride + k % 128, b the block's expert (its batch); act prep's
-// BF16 activation [rows][kp] (kp = pad(K, 32)); the sum times alpha[0], times bs[0] (bmm's B scale;
-// null: 1) first. block_expert indexes no alpha.
-// MX (MXFP8): sf the weights' E8M0 scales (128x4, batch b at b sf_bstride), asf the
-// activation's, rows stacked over the batches (128x4, or 8x4 with a8x4), alpha[0] 1.
-// GW (the groupwise FP8 GEMM): FP32 scales per k-step, gsa's of activation row t at
-// (t / gm) sa_r + k sa_k, gsb's of batch b and weight rows 128 c .. at b sf_bstride + c sb_n +
-// k sb_k, alpha[0] 1.
+// F8 (the dense mm_fp8 / bmm_fp8): w the FP8 weights, byte (b, n, k) at b batch_stride + n
+// row_stride + (k / 128) kstep_stride + k % 128, b the block's expert (its batch); act prep's BF16
+// activation [rows][kp] (kp = pad(K, 32)); the sum times alpha[0], times bs[0] (bmm's B scale;
+// null: 1) first; block_expert indexes no alpha. MX (MXFP8): sf the weights' E8M0 scales (128x4,
+// batch b at b sf_bstride), asf the activation's, rows stacked over the batches (128x4, or 8x4 with
+// a8x4), alpha[0] 1. GW (groupwise FP8): FP32 scales per k-step, gsa's of activation row t at (t /
+// gm) sa_r + k sa_k, gsb's of batch b and weight rows 128 c .. at b sf_bstride + c sb_n + k sb_k,
+// alpha[0] 1.
 struct GemmParamsF8 : GemmParamsOw {
   long row_stride, kstep_stride, batch_stride;
   const float* bs;
@@ -559,14 +545,14 @@ __device__ __forceinline__ void fin_sum(const XT* __restrict__ y, const WT* __re
   *reinterpret_cast<uint4*>(out + static_cast<long>(t) * H + c * 8) = o;
 }
 
-// FQ GEMM2: once every CTA of column chunk c (CW columns) has stored its tile, the last of them to
-// count itself in p.cnt[c] writes the chunk's columns of sum_out. Thread 0's acq_rel add, after the
-// barrier, releases this CTA's stores and acquires the other CTAs' (all adds to p.cnt[c] form one
-// release sequence); the barrier after it orders the other threads' loads. nb 0: no tile, the
-// first CTAs write the (zero) sums. fin_sum's sums, a stage of whole tokens at a time: the CTA
-// stages their rows of y (through L2), weights and ids in the ring (RING bytes, free: no copy is
-// pending after the last k step, and the barriers follow every warp's reads; the host bounds top_k
-// by one token's stage), then a thread per token and 8 columns adds the slots in order.
+// FQ GEMM2: the last CTA of column chunk c (CW columns) to count itself in p.cnt[c], once every CTA
+// has stored its tile, writes the chunk's columns of sum_out. Thread 0's acq_rel add, after the
+// barrier, releases this CTA's stores and acquires the others' (all adds to p.cnt[c] form one
+// release sequence); the barrier after it orders the other threads' loads. nb 0: no tile, the first
+// CTAs write the (zero) sums. fin_sum's sums go a stage of whole tokens at a time: the CTA stages
+// their rows of y (through L2), weights and ids in the ring (RING bytes: free after the last k
+// step, no copy pending; the host bounds top_k by one token's stage), then a thread per token and 8
+// columns adds the slots in order.
 template <int NT, int CW, int RING>
 __device__ __forceinline__ void fin_chunk(GemmParamsFq const& p, int c, int nb) {
   constexpr int G = CW / 8;  // 8-column groups
@@ -660,11 +646,10 @@ __device__ __forceinline__ void fin_chunk(GemmParamsFq const& p, int c, int nb) 
   }
 }
 
-// 8 E2M1 codes (cvt_warp_fp16_to_fp4 order) times the E4M3 scale sf, as 8 BF16 (4 words): the
-// CUTLASS path's restoreNvfp4x8. Every product is exact in BF16. SW (below sm_90): the scale's
-// value is the quantizer's e4m3_to_fp32_sw, the same float without the cast's half emulation.
-// The R > 8 GEMM epilogues keep the cast: with SW, ptxas reallocates their main loops (fewer
-// CTAs, a spill).
+// 8 E2M1 codes (cvt_warp_fp16_to_fp4 order) times the E4M3 scale sf, as 8 exact BF16 (4 words): the
+// CUTLASS path's restoreNvfp4x8. SW (below sm_90): the scale's value is the quantizer's
+// e4m3_to_fp32_sw, the same float without the cast's half emulation. The R > 8 GEMM epilogues keep
+// the cast: with SW, ptxas reallocates their main loops (fewer CTAs, a spill).
 template <bool SW = true>
 __device__ __forceinline__ void restore_nvfp4x8(uint32_t codes, uint8_t sf, uint32_t* out) {
   __nv_fp8_e4m3 scale;
@@ -689,13 +674,7 @@ __device__ __forceinline__ void pair_k4(uint32_t* o) {
   o[3] = __byte_perm(b, d, 0x7632);
 }
 
-// XT pair (lo in the low 16 bits) and an 8 x 8 b16 transpose across the warp
-// (movmatrix, sm_75+): lane l reads row l / 4, columns 2 (l % 4) and + 1 of the
-// piece and gets the same positions of the transposed piece.
-__device__ __forceinline__ uint32_t pack_x2(float lo, float hi) {
-  XT2 h = to_x2(lo, hi);
-  return *reinterpret_cast<uint32_t*>(&h);
-}
+// OT pair, lo in the low 16 bits.
 __device__ __forceinline__ uint32_t pack_o2(float lo, float hi) {
   auto h = to_o2(lo, hi);
   return *reinterpret_cast<uint32_t*>(&h);
@@ -841,6 +820,8 @@ __device__ __forceinline__ float ext_bias(GemmExt const& x, const float* alpha, 
   return x.bias_alpha ? b * alpha[e] : b;
 }
 
+// 8 x 8 b16 transpose across the warp (movmatrix, sm_75+): lane l reads row l / 4, columns
+// 2 (l % 4) and + 1 of the piece and gets the same positions of the transposed piece.
 __device__ __forceinline__ uint32_t movm_trans(uint32_t x) {
   uint32_t y;
   asm volatile("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;\n" : "=r"(y) : "r"(x));
@@ -852,20 +833,18 @@ __device__ __forceinline__ int shuffled_row(int n) {
   return (n & ~31) | (n & 3) << 3 | (n >> 2 & 7);
 }
 
-// ACT: 0 none (GEMM2), 1 silu(gate) * up (GEMM1, gated), 2 relu(x)^2 (GEMM1,
-// not gated) KT: K % 128 != 0 (a tail k-step per chunk). G1E, Q12F: the R 96
-// 2-stage paths of kX96 and kQ12. VS: the scale load of kG2W64v. FQ (GEMM1): the
-// activation quantized to NVFP4 and written as BF16 code x scale; (R 8 GEMM2) fin_chunk. PT
-// (gemm_pt, per-token NVFP4): GEMM1 (relu2) scales a row by alpha s_t of its token (p.ws) and
-// GEMM2 by its row scale p.ws[b R + r], both on the FP32 sum as the reference's epilogue. OW
-// (gemm_ow, the dense mm_fp4): the weights in their own layout (GemmParamsOw) read with
-// ldmatrix, the BF16 activation as the k permutation of their nibbles, the sum times 2^7 then
-// alpha. SH (OW, NVFP4 or E4M3): the weights (and NVFP4 scales) in TRT-LLM's epilogue-tile-128 row
-// shuffle (shuffle_matrix_a, shuffle_matrix_sf_a), each row read from where it is stored. F8 (OW,
-// 1: E4M3 weights, 2: E5M2; gemm_fp8, the dense mm_fp8 / bmm_fp8): the FP8 weights (GemmParamsF8)
-// in 128 B rows, chunk c of row r at c ^ (r & 7), each word as two bf16x2 of w 2^-120 / 2^-112; the
-// activation (prep, x 2^112) in the matching k order, its rows gathered by rowmap. GW (F8): each
-// k-step's sum times its FP32 scales (GemmParamsF8).
+// ACT: 0 none (GEMM2), 1 silu(gate) * up (GEMM1, gated), 2 relu(x)^2 (GEMM1, not gated). KT: K %
+// 128 != 0 (a tail k-step per chunk). G1E, Q12F: the R 96 2-stage paths of kX96 and kQ12. VS: the
+// scale load of kG2W64v. FQ (GEMM1): the activation quantized to NVFP4, written as BF16 code x
+// scale; (R 8 GEMM2) fin_chunk. PT (gemm_pt, per-token NVFP4): GEMM1 (relu2) scales a row by alpha
+// s_t of its token (p.ws), GEMM2 by its row scale p.ws[b R + r], both on the FP32 sum as the
+// reference's epilogue. OW (gemm_ow, the dense mm_fp4): weights in their own layout (GemmParamsOw)
+// read with ldmatrix, the BF16 activation as the k permutation of their nibbles, the sum times 2^7
+// then alpha. SH (OW, NVFP4 or E4M3): weights (and NVFP4 scales) in TRT-LLM's epilogue-tile-128 row
+// shuffle (shuffle_matrix_a, shuffle_matrix_sf_a), each row read from where it is stored. F8 (OW;
+// 1: E4M3, 2: E5M2; gemm_fp8, the dense mm_fp8 / bmm_fp8): FP8 weights (GemmParamsF8), each word as
+// two bf16x2 of w 2^-120 / 2^-112; the activation (prep, x 2^112) in the matching k order, rows
+// gathered by rowmap. GW (F8): each k-step's sum times its FP32 scales.
 template <int R, int WC, int NW, int ACT, int STAGES, bool KT, int NC = 1, bool G1E = false,
           bool Q12F = false, bool VS = false, bool FQ = false, bool PT = false, bool OW = false,
           bool MX = false, bool SH = false, int F8 = 0, bool GW = false, bool SK = false>
@@ -890,10 +869,9 @@ __device__ __forceinline__ void gemm_body(GemmParamsT<FQ, OW, MX, F8> const& p) 
   static_assert((WC == 4 || WC == 8) && NW % WC == 0 && (R % RP == 0 || RP % R == 0) && TW % 8 == 0,
                 "warp tile");
   static_assert(kWBytes % (NT * 16) == 0 && kHalfW % (NT * 16) == 0 && kSBytes / 16 <= NT, "issue");
-  // At R 64 with 4 warps the activation rows sit at a 256 B pitch, the 16 B
-  // chunk q of row r at chunk q ^ (r & 7) (a permutation inside the chunk's 128
-  // B half), in place of the 272 B padded pitch. The cp.async writes and the
-  // ldmatrix reads take the same mapping; the stage keeps its R x 272 B.
+  // At R 64 with 4 warps the activation rows sit at a 256 B pitch, the 16 B chunk q of row r at
+  // chunk q ^ (r & 7) (inside the chunk's 128 B half), in place of the 272 B padded pitch. The
+  // cp.async writes and the ldmatrix reads take the same mapping; the stage keeps its R x 272 B.
   constexpr bool SWZ = R >= 64;
   // OW: 256 B rows at every R, chunk q of row r at q ^ X(r), X(r) = (r & 7) ^ ((r & 1) << 2)
   // (rows 2i and 2i + 1 in opposite 128 B halves: the LDS.128 of chunk 4 j + tq conflict-free)
@@ -947,9 +925,9 @@ __device__ __forceinline__ void gemm_body(GemmParamsT<FQ, OW, MX, F8> const& p) 
   const uint8_t* gws[NC];
   bool valid_chunk[NC];
   constexpr int RJ = R > RP ? R / RP : 1;
-  // Linear GEMM2 (ACT 0) at R 64, 2 stages: the RJ activation-row source
-  // pointers differ only by a constant RP * K, so keep one and rebuild the
-  // rest from it to free registers. Other ACT/R/STAGES keep gact[RJ].
+  // Linear GEMM2 (ACT 0) at R 64, 2 stages: the RJ activation-row source pointers differ only by a
+  // constant RP * K, so keep one and rebuild the rest from it to free registers. Other ACT/R/STAGES
+  // keep gact[RJ].
   constexpr bool kLinSingle = ACT == 0 && R == 64 && STAGES == 2 && !F8;
   constexpr int GJ = kLinSingle ? 1 : RJ;
   const XT* gact[GJ];
@@ -1104,7 +1082,7 @@ __device__ __forceinline__ void gemm_body(GemmParamsT<FQ, OW, MX, F8> const& p) 
           cp16z_l2(dst + q * NT * 16, gwq[q], inq[q]);
         }
       }
-      if constexpr (MX) {  // the weights' E8M0 atom of the k-step, then R activation words
+      if constexpr (MX) {
         if (tid < 32) cp16z(sw_i + islot + kWBytes, gsf, true);
         if (tid < R) cp4(sbase + islot + kWBytes + 512 + tid * 4, gasf);
       } else if (has_s) {  // atom 1 (k 64..127) is past K in a tail of at most 64
@@ -1226,9 +1204,8 @@ __device__ __forceinline__ void gemm_body(GemmParamsT<FQ, OW, MX, F8> const& p) 
     return x.up ? x.up[e] : p.alpha[e];
   };
 
-  // Writes one tile from per-lane fp32 values v[SC][G][4] (summed over k);
-  // gemm's mapping with tile warp slot ws = wc SC + s in place of the warp
-  // and rows offset by wt TW.
+  // Writes one tile from per-lane fp32 values v[SC][G][4] (summed over k); gemm's mapping with tile
+  // warp slot ws = wc SC + s in place of the warp and rows offset by wt TW.
   auto write_tile = [&](int b, int c, float(*v)[G][4]) {
     float a;
     if constexpr (F8 != 0)  // the scales' product first, as cuBLAS
@@ -1250,11 +1227,10 @@ __device__ __forceinline__ void gemm_body(GemmParamsT<FQ, OW, MX, F8> const& p) 
     [[maybe_unused]] const int prows = kSkipPad ? p.block_rows[b] : R;
     if constexpr (ACT == 0 && sizeof(OT) == 2 &&
                   (SC == 4 || (G1E && R == 96 && STAGES == 2 && !KT))) {
-      // v[s][gi][2 hh + h] is column ws 16 + 8 hh + g8, row gi 8 + 2 tq + h:
-      // per (s, gi, hh) an 8 x 8 piece, columns x rows, one bf16 pair (rows 2
-      // tq, 2 tq + 1) per lane. Transposed, lane (g8, tq) holds row gi 8 + g8,
-      // columns 8 hh + 2 tq and + 1: one 4 B store (Nout even, out 4 B
-      // aligned).
+      // v[s][gi][2 hh + h] is column ws 16 + 8 hh + g8, row gi 8 + 2 tq + h: per (s, gi, hh) an 8 x
+      // 8 piece, columns x rows, one bf16 pair (rows 2 tq, 2 tq + 1) per lane. Transposed, lane
+      // (g8, tq) holds row gi 8 + g8, columns 8 hh + 2 tq and + 1: one 4 B store (Nout even, out 4
+      // B aligned).
       if ((Nout & 1) == 0 && (reinterpret_cast<uintptr_t>(p.out) & 3) == 0) {
         const int rows = p.block_rows[b];
         int drow[G];
@@ -1292,9 +1268,8 @@ __device__ __forceinline__ void gemm_body(GemmParamsT<FQ, OW, MX, F8> const& p) 
         return;
       }
     }
-    // GEMM2 scatters rows: every destination row is loaded first (independent
-    // loads within the block), so no load waits behind the stores before it; -1
-    // marks a padding row.
+    // GEMM2 scatters rows: every destination row is loaded first (independent loads within the
+    // block), so no load waits behind the stores before it; -1 marks a padding row.
     int dst[G][2];
     [[maybe_unused]] float2 rs2[G];  // PT GEMM2: rows 2 tq and 2 tq + 1's scales
     if constexpr (ACT == 0) {
@@ -1329,7 +1304,7 @@ __device__ __forceinline__ void gemm_body(GemmParamsT<FQ, OW, MX, F8> const& p) 
           if (i < Nout) {
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
-              if (kSkipPad && r0 + h >= prows) continue;  // padding row
+              if (kSkipPad && r0 + h >= prows) continue;
               float gt = v[s][gi][h] * a, up = v[s][gi][2 + h] * (kExt ? ua * 128.f : a);
               if constexpr (PT) {  // the reference's BF16 GEMM1 outputs, as relu2's below
                 const float st = h ? rs.y : rs.x;
@@ -1353,7 +1328,7 @@ __device__ __forceinline__ void gemm_body(GemmParamsT<FQ, OW, MX, F8> const& p) 
 #pragma unroll
           for (int q = 0; q < 4; ++q) {
             const int nn = n + (q >> 1) * 8;
-            if (kSkipPad && r0 + (q & 1) >= prows) continue;  // padding row
+            if (kSkipPad && r0 + (q & 1) >= prows) continue;
             if (nn < Nout) {
               if constexpr (kExt) {
                 const float x = PT ? x_round(mul_ftz(v[s][gi][q] * 128.f, q & 1 ? rs.y : rs.x))
@@ -1425,8 +1400,8 @@ __device__ __forceinline__ void gemm_body(GemmParamsT<FQ, OW, MX, F8> const& p) 
   // FQ: the tile's activation (write_tile's, of BF16-rounded GEMM1 outputs as the CUTLASS path's
   // activation reads them; zero past Nout) staged as BF16 in the ring, free once every warp is past
   // its last step; then two threads per 16-column block quantize it with cvt_warp_fp16_to_fp4 (the
-  // CUTLASS path's NVFP4 quantizer, fp4_cvt) and store code x scale. Rows past the
-  // block's count are not stored (GEMM2 zero-fills them on load).
+  // CUTLASS path's NVFP4 quantizer, fp4_cvt) and store code x scale. Rows past the block's count
+  // are not stored (GEMM2 zero-fills them on load).
   [[maybe_unused]] auto write_tile_fq = [&](int b, int c, float(*v)[G][4], uint32_t slot) {
     if constexpr (FQ && ACT != 0) {
       constexpr int FC = ACT == 1 ? 64 * NC : kTileN * NC;  // the tile's output columns
@@ -1604,10 +1579,9 @@ __device__ __forceinline__ void gemm_body(GemmParamsT<FQ, OW, MX, F8> const& p) 
 #pragma unroll
       for (int q = 0; q < 4; ++q) acc[s][gi][q] = 0.f;
 
-  // Rows past the block's count are padding: zero activations whose results are
-  // dropped. A warp runs the ldmatrix and MMA of its 8-row groups only up to
-  // its last real row, in quarters of its G groups, so the group count is a
-  // constant in each copy of the step and acc stays in registers.
+  // Rows past the block's count are padding: zero activations whose results are dropped. A warp
+  // runs the ldmatrix and MMA of its 8-row groups only up to its last real row, in quarters of its
+  // G groups, so the group count is a constant in each copy of the step and acc stays in registers.
   constexpr int Q = (Q12F && R == 96 && STAGES == 2 && !KT && (ACT == 0 || ACT == 1)) ? 12
                     : R == 96                                                         ? 6
                               : (SC > 1 && G % 4 == 0 ? 4 : 1);
@@ -1922,14 +1896,13 @@ __device__ __forceinline__ void gemm_body(GemmParamsT<FQ, OW, MX, F8> const& p) 
             }
       }
     } else if constexpr (SC == 4) {
-      // Four 16-column slots per warp (128 fp32 accumulators): a slot's weights
-      // (8 B) and scales (4 B) of one k32 are read one k32 ahead, in place of
-      // the whole k128 up front. Same operands, same MMA order.
+      // Four 16-column slots per warp (128 fp32 accumulators): a slot's weights (8 B) and scales (4
+      // B) of one k32 are read one k32 ahead, not the whole k128 up front. Same operands, same MMA
+      // order.
       static_assert(G <= 8 && R == 64 && STAGES == 2,
                     "SC 4 step: the k16 activation fragments of R 64, 2 stages");
-      // VS (GEMM2 without a K tail, below sm_90): a slot's four scale words
-      // of the k128 are read once with one 16 B load, in place of one 4 B
-      // load per k32.
+      // VS (GEMM2 without a K tail, below sm_90): a slot's four scale words of the k128 are read
+      // with one 16 B load, not one 4 B load per k32.
       constexpr bool kVS = !kSm90 && ACT == 0 && !KT && VS;
       uint32_t wn[SC][2], sn[SC];
       uint32_t sc[SC][4];
@@ -2136,12 +2109,9 @@ __global__ void __launch_bounds__(NW * 32) gemm_pt(GemmParamsT<FQ> p) {
   gemm_body<R, WC, NW, ACT, STAGES, KT, 1, false, false, false, FQ, true>(p);
 }
 
-// OW (gemm_fp4, the dense mm_fp4; F8: gemm_fp8, the dense mm_fp8 / bmm_fp8): the BF16 modules of
-// the default recipe without epilogue extensions (w4a16_moe_sm80 and its out_f16 module);
-// W4A16_SM80_FP8 (gemm_fp8, prep_fp8): those and the FP16 module, which runs F8 3 (mm_fp16_fp8)
-// only the recipe modules too: mm_fp4 on a 16-bit a quantizes it in the dense prep
+// OW: the modules without epilogue extensions (no ACT) hold the dense GEMMs, gemm_fp4 (mm_fp4; a
+// 16-bit a is quantized in its prep) and gemm_fp8 (mm_fp8, bmm_fp8; F8 3: mm_fp16_fp8), prep_fp8.
 #if !defined(W4A16_SM80_ACT)
-#define W4A16_SM80_FP8
 #define W4A16_SM80_OW
 template <int R, int WC, int NW, int STAGES, bool KT, bool MX = false, bool SH = false, int F8 = 0,
           bool GW = false>
@@ -2157,11 +2127,10 @@ __global__ void __launch_bounds__(NW * 32) gemm_ow_sk(GemmParamsT<false, true> p
 }
 
 // gemm_fp8's input: the threads stride over the routing of b batches of bm rows to blocks of R
-// (block blk: batch blk / nbb, its rows (blk % nbb) R .. ; meta and rowmap as prep's), then over
-// x [b bm][K] FP8 (F8A 1: E4M3, 2: E5M2) restored times 2^112 into x_out [b bm][kp] BF16, a k32
-// group stored as gemm_fp8 reads it (position 8 t + 4 h + j: k 16 h + 4 t + {0, 2, 1, 3}[j]), zeros
-// past K (K % 16 == 0). Every FP8 value is exact in BF16 times 2^112; NaN and Inf stay. F8A 0
-// (F8 3's): x [b bm][K] XT, moved as it is.
+// (block blk: batch blk / nbb, its rows (blk % nbb) R ..; meta and rowmap as prep's), then over x
+// [b bm][K] FP8 (F8A 1: E4M3, 2: E5M2) restored times 2^112 into x_out [b bm][kp] BF16, a k32 group
+// stored as gemm_fp8 reads it (position 8 t + 4 h + j: k 16 h + 4 t + {0, 2, 1, 3}[j]), zeros past
+// K (K % 16 == 0). F8A 0 (F8 3's): x [b bm][K] XT, moved as it is.
 template <int F8A>
 __global__ void prep_fp8(const void* __restrict__ xv, XT* __restrict__ xo, int* __restrict__ meta,
                          int* __restrict__ rowmap, int max_blocks, int R, int nbb, long tokens,
@@ -2220,15 +2189,15 @@ __global__ void prep_fp8(const void* __restrict__ xv, XT* __restrict__ xo, int* 
 #endif
 
 // Per-token NVFP4 GEMM2 input (PT): the real rows of GEMM1's blocked output y [nb x R][kb x 16]
-// quantized as nvfp4QuantAndPerTokenScaleKernel (a thread per 16-value block, a row on whole
-// warps: the row's maximum |y|, its token scale s_r under gs[0] (null: the recipe's base inverse
-// scale), pt_scales) and restored in place; rs[b R + r] = alpha2[e] x s_r (FTZ, as
-// nvfp4RowScalesKernel) with alpha2 = out2[e] x out1[e] rounded as torch's product (out1 [E] or
-// [1]: o1s 1 or 0; null: out2[e]). CTA (b, z) holds rows z rpc to z rpc + rpc - 1 of block b.
-// FO (row_quant_fo, W4A16_SM80_ACT modules): also SM100's fc2_input_out, row rowmap[b R + r] = f <
-// entries receiving its codes [f][kb x 8 B], E4M3 block scales [f][kb] and token scale [f], rows
-// ld >= kb blocks apart (the buffers of a padded intermediate size). F8 (row_fp8): per-row FP8
-// (fp8_row) in place of NVFP4, rs[b R + r] = out2[e] / q.
+// quantized as nvfp4QuantAndPerTokenScaleKernel (a thread per 16-value block, a row on whole warps:
+// the row's maximum |y|, its token scale s_r under gs[0] (null: the recipe's base inverse scale),
+// pt_scales) and restored in place; rs[b R + r] = alpha2[e] x s_r (FTZ, as nvfp4RowScalesKernel),
+// alpha2 = out2[e] x out1[e] rounded as torch's product (out1 [E] or [1]: o1s 1 or 0; null:
+// out2[e]). CTA (b, z) holds rows z rpc .. z rpc + rpc - 1 of block b. FO (row_quant_fo,
+// W4A16_SM80_ACT modules): also SM100's fc2_input_out: row rowmap[b R + r] = f < entries receives
+// codes [f][kb x 8 B], E4M3 block scales [f][kb] and token scale [f], rows ld >= kb blocks apart (a
+// padded intermediate size). F8 (row_fp8): per-row FP8 (fp8_row) in place of NVFP4, rs[b R + r] =
+// out2[e] / q.
 struct Fc2Out {
   const int* rowmap;
   uint8_t* codes;
@@ -2321,9 +2290,8 @@ __global__ void __launch_bounds__(1024)
 }
 // GEMM2 input FQ F (W4A16_SM80_ACT modules): the real rows of y, times inv[e] if given (rounded to
 // XT), quantized in place on row_quant's blocks and restored to code x scale: F 1 MXFP8 and F 2
-// MXFP4 under E8M0 scales per 32 values (cvt_warp_fp16_to_mxfp8, cvt_warp_fp16_to_fp4 UE8M0: a
-// lane pair a scale, every lane through it), F 3 FP8 E4M3 (saturated). Exact in BF16 (FP16: in
-// its range).
+// MXFP4 under E8M0 scales per 32 values (cvt_warp_fp16_to_mxfp8, cvt_warp_fp16_to_fp4 UE8M0), F 3
+// FP8 E4M3 (saturated). Exact in BF16 (FP16: in its range).
 template <int F>
 __global__ void __launch_bounds__(1024) row_mx(XT* y, const int* __restrict__ meta, int max_blocks,
                                                int R, int kb, const float* __restrict__ inv) {
@@ -2346,7 +2314,7 @@ __global__ void __launch_bounds__(1024) row_mx(XT* y, const int* __restrict__ me
       v.elts[k] = to_x2(__fmul_rn(f.x, s), __fmul_rn(f.y, s));
     }
   }
-  uint8_t sf = 127;  // 2^0
+  uint8_t sf = 127;
   float q[16];
   if constexpr (F == 2) {
     const uint64_t c = tk::cvt_warp_fp16_to_fp4<XT, 32, 16, true>(v, 1.f, &sf);
@@ -2585,12 +2553,6 @@ __device__ __forceinline__ void dequant_pt(DqArgs const& d) {
   }
 }
 
-// One-CTA prep: warp w < W counts entries [w Q, (w + 1) Q) per expert in its own table row.
-// DQ: CTAs past the first restore the NVFP4 input instead (2: quantize the BF16 input first; 3:
-// per token, dequant_pt; 4: per entry under its expert's scale; 5 to 7: dequant_mx; 8: per token
-// FP8, dequant_pt<true>; 9: MXFP4 without its scales; 10: scales 8x4 swizzled).
-// ONE (one token, M <= 32): a one-row block per entry in entry order, its experts being distinct;
-// a BF16 input may take the PAIR restore.
 // An expert id outside [0, E) has no slot (as a negative one): -1.
 __device__ __forceinline__ int slot_expert(int e, int E) { return e < E ? e : -1; }
 
@@ -2598,6 +2560,12 @@ __device__ __forceinline__ int slot_expert(int e, int E) { return e < E ? e : -1
 template <int DQ>
 constexpr int kPrepCtas = k4over6 && DQ >= 2 ? 1 : 2;
 
+// One-CTA prep: warp w < W counts entries [w Q, (w + 1) Q) per expert in its own table row.
+// DQ: CTAs past the first restore the NVFP4 input instead (2: quantize the BF16 input first; 3:
+// per token, dequant_pt; 4: per entry under its expert's scale; 5 to 7: dequant_mx; 8: per token
+// FP8, dequant_pt<true>; 9: MXFP4 without its scales; 10: scales 8x4 swizzled).
+// ONE (one token, M <= 32): a one-row block per entry in entry order, its experts being distinct;
+// a BF16 input may take the PAIR restore.
 template <int R, int DQ = 0, bool LUT = false, bool ONE = false>
 __global__ void __launch_bounds__(1024, kPrepCtas<DQ>)
     prep(const int* __restrict__ ids, int M, int E, int W, int Q, int* nblocks, int* block_expert,
@@ -2720,12 +2688,11 @@ __global__ void __launch_bounds__(1024, kPrepCtas<DQ>)
   }
 }
 
-// Multi-CTA prep, the same blocks and rowmap as prep (entries of an expert in f
-// order): CTA c of nC owns entries [c CH, (c + 1) CH). prepx_count: per-chunk
-// expert counts pc[c][E]. prepx_scan (one CTA): pc becomes each chunk's first
-// rank within its expert, blocks as in prep, off[e] = the expert's first block.
-// prepx_place: prep's two passes over the chunk (warp w owns [f0 + w Q, f0 + (w
-// + 1) Q)), ranks offset by the chunk's base.
+// Multi-CTA prep, the same blocks and rowmap as prep (entries of an expert in f order): CTA c of nC
+// owns entries [c CH, (c + 1) CH). prepx_count: per-chunk expert counts pc[c][E]. prepx_scan (one
+// CTA): pc becomes each chunk's first rank within its expert, blocks as in prep, off[e] = the
+// expert's first block. prepx_place: prep's two passes over the chunk (warp w owns [f0 + w Q, f0 +
+// (w + 1) Q)), ranks offset by the chunk's base.
 template <int DQ = 0>
 __global__ void __launch_bounds__(1024, kPrepCtas<DQ>)
     prepx_count(const int* __restrict__ ids, int M, int E, int CH, int* __restrict__ pc, DqArgs dq,
@@ -3028,7 +2995,7 @@ void launch_tile(int R, GemmParamsT<FQ> const& p, int grid, cudaStream_t st) {
                                                                                          st);
 }
 
-#ifdef W4A16_SM80_FP8
+#ifdef W4A16_SM80_OW
 template <int R, int F8, bool MX = false, bool GW = false>
 constexpr int ow_stage_bytes() {  // gemm_body's kStage
   return F8 ? kF8WBytes + R * 256 + (MX || GW ? ((MX ? 512 : 16) + R * 4 + 127) / 128 * 128 : 0)
@@ -3107,27 +3074,23 @@ enum Variant : int64_t {
 
 using namespace flashinfer::w4a16_moe_sm80;
 
-// topk_ids [tokens, top_k] int32 -> meta: [0] block count, [1, 1 + max_blocks)
-// each block's expert, [1 + max_blocks, 1 + 2 max_blocks) its row count; rowmap
-// [max_blocks x row_tile]: each block row's entry (token * top_k + slot) or -1.
-// Row tiles 64 and 96 take the multi-CTA prep, whose per-chunk expert counts and
-// bases live in workspace (at least (ceil(M / 2048) + 1) x num_experts int32).
-// NVFP4 input (W4A4): x [tokens][K / 2] uint8 E2M1 pairs and x_sf E4M3, [tokens][>= K / 16] in
-// row-major order or (sf_swizzled) 128x4 swizzled, are restored into x_out [tokens][K] BF16 by
-// extra CTAs of the first prep kernel. A BF16 x [tokens][K] is quantized there first, under the
-// FP32 global scale x_sf [1], or x_sf [num_experts] (x_out [M][K]: entry f under its expert's
-// scale). With slot_experts (with x, row_tile < 64) topk_ids are slots,
-// slot_experts[slot] their experts. With x_ts (FP32 [tokens], a BF16 x) the BF16 input is
-// quantized per token (x_sf the base inverse scale) and x_ts receives the token scales. x_fmt
-// (W4A16_SM80_ACT modules, BF16) 1, 2, 3: x is MXFP8 [tokens][K] or MXFP4 [tokens][K / 2] under
-// E8M0 x_sf [tokens][>= K / 32] (or 128x4 swizzled), or FP8 E4M3 [tokens][K] (x_sf unread); x_fmt 4
-// (BF16 or FP16): x quantized per token to FP8 E4M3 as SM90's Humming path, x_ts receiving 1 / q
-// (x_sf unread). x_fmt 5 (W4A16_SM80_OW modules, gemm_fp4's input): x is MXFP4 restored without its
-// scales (times 2^119); x_fmt 6 (W4A16_SM80_OW, sf_swizzled): NVFP4 under 8x4 swizzled scales. With
-// alphas (FP32 [2 num_experts]) the first CTA writes the GEMM alphas num1 / den1, then num2 / den2
-// (FP32 [num_experts] over [1]).
-// Dense (mm_fp4, W4A16_SM80_OW): prep_dense routes the M rows in order to the one expert, topk_ids
-// giving M (its data unread), workspace unused, and zeroes cnt[0, ncnt).
+// topk_ids [tokens, top_k] int32 -> meta: [0] block count, [1, 1 + max_blocks) each block's expert,
+// [1 + max_blocks, 1 + 2 max_blocks) its row count; rowmap [max_blocks x row_tile]: each block
+// row's entry (token * top_k + slot) or -1. Row tiles 64 and 96 take the multi-CTA prep (per-chunk
+// counts and bases in workspace: at least (ceil(M / 2048) + 1) x num_experts int32).
+// Extra CTAs of the first prep kernel restore x into x_out [tokens][K] BF16: NVFP4 (W4A4) x
+// [tokens][K / 2] E2M1 pairs with E4M3 x_sf [tokens][>= K / 16] or (sf_swizzled) 128x4 swizzled; a
+// BF16 x is quantized first under the FP32 global scale x_sf [1] or [num_experts] (x_out [M][K]:
+// entry f under its expert's). slot_experts (with x, row_tile < 64): topk_ids are slots. x_ts (FP32
+// [tokens], BF16 x): per-token quantization (x_sf the base inverse scale), x_ts the token scales.
+// x_fmt (W4A16_SM80_ACT modules): 1 MXFP8 [tokens][K], 3 MXFP4 [tokens][K / 2] under E8M0 x_sf
+// [tokens][>= K / 32] (or 128x4 swizzled), 2 FP8 E4M3 [tokens][K] (x_sf unread), 4 per-token FP8
+// E4M3 as SM90's Humming path (x_ts gets 1 / q); W4A16_SM80_OW: 5 MXFP4 without its scales (times
+// 2^119; gemm_fp4's input), 6 NVFP4 under 8x4 swizzled scales (sf_swizzled).
+// alphas (FP32 [2 num_experts]): the first CTA writes the GEMM alphas num1 / den1, then num2 / den2
+// (FP32 [num_experts] over [1]). Dense (mm_fp4, W4A16_SM80_OW): prep_dense routes the M rows in
+// order to the one expert (topk_ids gives M, data unread; workspace unused) and zeroes cnt[0,
+// ncnt).
 static void prep_host(TensorView topk_ids, TensorView meta, TensorView rowmap, TensorView workspace,
                       int64_t num_experts, int64_t row_tile, int64_t max_blocks,
                       tvm::ffi::Optional<TensorView> x, tvm::ffi::Optional<TensorView> x_sf,
@@ -3174,8 +3137,6 @@ static void prep_host(TensorView topk_ids, TensorView meta, TensorView rowmap, T
   TVM_FFI_ICHECK(x_fmt == 0 || ((x_fmt == 5 || (x_fmt == 6 && sf_swizzled)) && dq &&
                                 !slot_experts.has_value() && !x_ts.has_value()))
       << "x_fmt: 0, or with x 5 (MXFP4 for gemm_fp4) or 6 (NVFP4, 8x4 swizzled x_sf)";
-#else
-  TVM_FFI_ICHECK(x_fmt == 0) << "MX inputs (x_fmt) take a W4A16_SM80_ACT module";
 #endif
   if (dq) {
     TensorView xv = x.value(), sv = x_sf.value(), ov = x_out.value();
@@ -3400,8 +3361,6 @@ static void prep_host(TensorView topk_ids, TensorView meta, TensorView rowmap, T
     x_fmt == 5 ? go(prepx_count<9>) : go(prepx_count<10>);
   };
   if (x_fmt) mx(false);
-#else
-  auto mx = [](bool) {};
 #endif
   if (dq && !x_fmt)
     d.ts    ? big(prepx_count<3>, sm_q)
@@ -3447,19 +3406,16 @@ void w4a16_moe_sm80_prep(TensorView topk_ids, TensorView meta, TensorView rowmap
             sf_swizzled, slot_experts, x_ts, x_fmt, alphas, num1, num2, den1, den2, nullptr, 0);
 }
 
-// One GEMM over the routed blocks. GEMM1 (activation 1: silu(gate) * up, 2:
-// relu(x)^2) reads act [tokens][K] through rowmap and writes the blocked
-// intermediate [max_blocks x row_tile][Nout]; GEMM2 (activation 0) reads that
-// and writes [tokens * top_k][Nout]. packed weights: [E][N / 128 chunks][k steps]; N
-// is the packed column count, a multiple of 128 (gated: gate and up each padded
-// to 64). alpha: [E] per-expert global scales. variant: a Variant. fc2_num (GEMM1 only): the
-// activation is quantized to NVFP4 under the global scale fc2_num / fc2_den (den absent or zero:
-// fc2_num), each float32 [E] or [1], and written as BF16 code x scale. topk_weights (GEMM2):
-// sum_out = out's top-k sum with topk_ids in [0, id_end) (finalize); counters: the prep's
-// workspace. row_scales
-// (per-token NVFP4, variant kBase, row_tile <= 64, relu2 or GEMM2): GEMM1 the token scales s_t
-// [tokens] (a row scale alpha s_t), GEMM2 row_quant's or row_mx fmt 4's [max_blocks x row_tile]
-// (alpha unused).
+// One GEMM over the routed blocks. GEMM1 (activation 1: silu(gate) * up, 2: relu(x)^2) reads act
+// [tokens][K] through rowmap and writes the blocked intermediate [max_blocks x row_tile][Nout];
+// GEMM2 (activation 0) reads that and writes [tokens * top_k][Nout]. Packed weights [E][N / 128
+// chunks][k steps], N a multiple of 128 (gated: gate and up each padded to 64); alpha [E]
+// per-expert global scales. fc2_num / fc2_den (GEMM1; float32 [E] or [1], den absent or zero:
+// fc2_num): the activation is quantized to NVFP4 under that global scale and written as BF16 code x
+// scale. topk_weights (GEMM2): sum_out = out's top-k sum with topk_ids in [0, id_end) (finalize).
+// counters: the prep's workspace. row_scales (per-token NVFP4, variant kBase, row_tile <= 64, relu2
+// or GEMM2): GEMM1 the token scales s_t [tokens] (alpha s_t per row), GEMM2 row_quant's or row_mx
+// fmt 4's [max_blocks x row_tile] (alpha unused).
 void w4a16_moe_sm80_finalize(TensorView y, TensorView topk_weights, TensorView topk_ids,
                              TensorView out, int64_t top_k, int64_t id_end);
 void w4a16_moe_sm80_gemm(
@@ -3594,8 +3550,7 @@ void w4a16_moe_sm80_gemm(
 #else
   TVM_FFI_ICHECK(!ext && act_p_alpha == 0)
       << "activation parameters, bias, LoRA, routing weights, the activation output and alpha_up "
-         "take a "
-         "W4A16_SM80_ACT module";
+         "take a W4A16_SM80_ACT module";
 #endif
   const bool pt = row_scales.has_value();
   if (pt) {
@@ -3695,14 +3650,13 @@ void w4a16_moe_sm80_gemm(
 #ifdef W4A16_SM80_OW
 // The dense mm_fp4 (OW): out [rows][Nout] = alpha x act w^T, act [rows][K] BF16 (prep's restored
 // NVFP4 activation, one expert: meta and rowmap of prep; without act_sf each 8 values in pair_k4's
-// order), w the NVFP4 weights [N][K / 2] as they
-// are, sf their E4M3 block scales 128x4-swizzled [pad(N, 128)][pad(K / 16, 4)]; alpha [1], or
-// [rows] per row with alpha_rows. Columns N .. Nout - 1 are 0. With shuffled (NVFP4, N % 32 == 0)
-// w and sf hold their rows in TRT-LLM's epilogue-tile-128 shuffle (nvfp4_quantize do_shuffle).
-// gemm_fp4_split_k: gemm_fp4 split over K into split CTAs per tile (NVFP4, K % 128 == 0), sk_ws
-// float32 >= tiles x split x row_tile x 128 their partial sums, sk_cnt int32 >= tiles zeroed once
-// (each launch leaves it zero).
-// The caller holds act's device guard and passes its stream st.
+// order), w the NVFP4 weights [N][K / 2] as they are, sf their E4M3 block scales 128x4-swizzled
+// [pad(N, 128)][pad(K / 16, 4)]; alpha [1], or [rows] per row with alpha_rows. Columns N .. Nout -
+// 1 are 0. With shuffled (NVFP4, N % 32 == 0) w and sf hold their rows in TRT-LLM's
+// epilogue-tile-128 shuffle (nvfp4_quantize do_shuffle). gemm_fp4_split_k: gemm_fp4 split over K
+// into split CTAs per tile (NVFP4, K % 128 == 0), sk_ws float32 >= tiles x split x row_tile x 128
+// their partial sums, sk_cnt int32 >= tiles zeroed once (each launch leaves it zero). The caller
+// holds act's device guard and passes its stream st.
 static void gemm_fp4_sk_on(cudaStream_t st, TensorView w, TensorView sf, TensorView alpha,
                            TensorView act, TensorView meta, TensorView rowmap, TensorView out,
                            int64_t row_tile, int64_t N, int64_t K, int64_t max_blocks,
@@ -3849,11 +3803,9 @@ bool transposed(const TensorView& t) {
 }
 
 // mm_fp4's scratch of `bytes`: the caller's workspace when it is a contiguous byte buffer of `dev`,
-// 256 B aligned and at least `bytes` long, else a tensor-allocator buffer that `own` keeps alive.
-// The workspace is the current stream's, so successive eager calls reuse it in stream order. A
-// capturing stream takes the allocator's buffer instead: graphs captured on one stream would bake
-// in the same workspace, and replays of two of them on different streams would overwrite each
-// other's scratch.
+// 256 B aligned and at least `bytes` long, else a tensor-allocator buffer that `own` keeps alive. A
+// capturing stream always takes the allocator's buffer: a graph must not bake in a workspace that
+// other graphs on the stream share.
 char* mm_fp4_scratch(const tvm::ffi::Optional<TensorView>& workspace, DLDevice dev, int64_t bytes,
                      ffi::Tensor& own, cudaStream_t st) {
   if (workspace.has_value()) {
@@ -3872,16 +3824,13 @@ char* mm_fp4_scratch(const tvm::ffi::Optional<TensorView>& workspace, DLDevice d
 }
 }  // namespace
 
-// mm_fp4's NVFP4 (MXFP4) GEMM in one host call, its operands as mm_fp4 takes them: out [M, Nout] =
-// (a @ b) x alpha, columns N .. Nout - 1 (Nout <= pad(N, 8)) 0, a [M, K / 2], b [K / 2, N] the
-// transpose of the [N, K / 2] weights, a_sf and b_sf their swizzled scales (contiguous, or 2-D
-// with their transpose contiguous). prep restores a to BF16 (x_fmt 0: NVFP4, 5: MXFP4, 6: NVFP4
-// under 8x4 swizzled a_sf), then gemm_fp4 (split > 1: gemm_fp4_split_k) writes out; their scratch
-// is one buffer, split > 1's arrival counts in it zeroed by prep: `scratch` when it is given, a
-// byte buffer of a's device, 256 B aligned and large enough (it must not overlap the operands and,
-// like the call, belongs to the current stream), else a tensor-allocator buffer, which a capturing
-// stream always takes (a graph must not bake in a buffer that other graphs share). prep is the
-// dense one (prep_dense): the M rows in order to one expert, no expert ids. False, nothing
+// mm_fp4's NVFP4 (MXFP4) GEMM in one host call, operands as mm_fp4 takes them: out [M, Nout] = (a @
+// b) x alpha, columns N .. Nout - 1 (Nout <= pad(N, 8)) 0, a [M, K / 2], b [K / 2, N] the transpose
+// of the [N, K / 2] weights, a_sf and b_sf their swizzled scales (contiguous, or 2-D with their
+// transpose contiguous). prep (the dense prep_dense) restores a to BF16 (x_fmt 0: NVFP4, 5: MXFP4,
+// 6: NVFP4 under 8x4 swizzled a_sf), then gemm_fp4 (split > 1: gemm_fp4_split_k) writes out; their
+// scratch is one buffer (split > 1's arrival counts zeroed by prep): `scratch` when usable
+// (mm_fp4_scratch; it must not overlap the operands), else an allocator buffer. False, nothing
 // launched: an operand's layout or alignment that the caller normalizes first (out: Nout % 8 == 0,
 // contiguous, 16 B aligned).
 bool w4a16_moe_sm80_mm_fp4(TensorView a, TensorView b, TensorView a_sf, TensorView b_sf,
@@ -3944,9 +3893,6 @@ bool w4a16_moe_sm80_mm_fp4(TensorView a, TensorView b, TensorView a_sf, TensorVi
   return true;
 }
 
-#endif
-
-#ifdef W4A16_SM80_FP8
 // gemm_fp8's input (prep_fp8): x [b bm][K] FP8 as uint8 (fmt 1: E4M3, 2: E5M2; BF16 modules) or
 // 16-bit (fmt 0: the module's type, w_fmt 3's), x_out [b bm][pad(K, 32)] of that type; meta and
 // rowmap route the b batches of bm = rows / b to blocks of row_tile.
@@ -3997,15 +3943,15 @@ void w4a16_moe_sm80_prep_fp8(TensorView x, TensorView x_out, TensorView meta, Te
 // The dense mm_fp8 / bmm_fp8 (F8): out [b bm][Nout] = alpha[0] x act w^T (bmm: alpha[0] bs[0], the
 // scales' product first) over prep_fp8's act, meta and rowmap; w FP8 as uint8 (w_fmt 1: E4M3, 2:
 // E5M2), byte (batch, n, k) at batch batch_stride + n row_stride + (k / 128) kstep_stride + k %
-// 128; shuffled (N % 32 == 0): row n stored at row shuffled_row(n) (TRT-LLM's epilogue-tile-128
-// shuffle, prepare_low_latency_gemm_weights; E4M3). Columns N .. Nout - 1 are 0. MXFP8 (sf):
-// the E8M0 block scales, sf the weights' (128x4 [pad(N, 128)][pad(K / 32, 4)], batch b at b
+// 128; shuffled (N % 32 == 0, E4M3): row n stored at row shuffled_row(n) (TRT-LLM's
+// epilogue-tile-128 shuffle, prepare_low_latency_gemm_weights). Columns N .. Nout - 1 are 0. MXFP8
+// (sf): E8M0 block scales, sf the weights' (128x4 [pad(N, 128)][pad(K / 32, 4)], batch b at b
 // sf_bstride; shuffled: the rows in the weights' shuffle) and asf the activation's (128x4, or 8x4
-// with a8x4, over the b bm rows), alpha 1. GW (gsb): the groupwise FP32 scales per k-step, gsa
+// with a8x4, over the b bm rows), alpha 1. GW (gsb): groupwise FP32 scales per k-step, gsa
 // [ceil(rows / gm)][nka] of the activation's rows in gm-row groups and gsb [batches][ceil(N /
 // 128)][nka] of each batch's 128-row weight groups (any strides), alpha 1. w_fmt 3 (mm_bf16_fp8,
-// mm_fp16_fp8; the FP16 module's only, not an out module's): E4M3 weights restored exactly
-// against prep_fp8's fmt 0 act, out = alpha[0] act w^T + bias (bias [Nout] of act's type, or none).
+// mm_fp16_fp8; the FP16 module's only, not an out module's): E4M3 weights restored exactly against
+// prep_fp8's fmt 0 act, out = alpha[0] act w^T + bias (bias [Nout] of act's type, or none).
 void w4a16_moe_sm80_gemm_fp8(TensorView w, TensorView alpha, tvm::ffi::Optional<TensorView> bs,
                              TensorView act, TensorView meta, TensorView rowmap, TensorView out,
                              int64_t row_tile, int64_t N, int64_t K, int64_t max_blocks,
@@ -4145,10 +4091,10 @@ void w4a16_moe_sm80_gemm_fp8(TensorView w, TensorView alpha, tvm::ffi::Optional<
 #endif
 
 // Per-token NVFP4 GEMM2 input: the real rows of GEMM1's blocked output y [max_blocks x row_tile][I]
-// (I % 16 == 0) quantized per row under gs (the base inverse scale) and restored in place;
-// row_scales [max_blocks x row_tile]: out2[e] (out1[e]) times the row's scale (see row_quant),
-// under gs, the base inverse scale (FP32 [1]; none: the recipe's). With fc2_ts (W4A16_SM80_ACT
-// modules) the entries of rowmap below fc2_ts.numel() also go to fc2_codes, fc2_sf and fc2_ts.
+// (I % 16 == 0) quantized per row under gs (the base inverse scale, FP32 [1]; none: the recipe's)
+// and restored in place; row_scales [max_blocks x row_tile]: out2[e] (out1[e]) times the row's
+// scale (see row_quant). With fc2_ts (W4A16_SM80_ACT modules) the entries of rowmap below
+// fc2_ts.numel() also go to fc2_codes, fc2_sf and fc2_ts.
 void w4a16_moe_sm80_row_quant(
     TensorView y, TensorView meta, TensorView out2, tvm::ffi::Optional<TensorView> out1,
     TensorView row_scales, int64_t row_tile, int64_t max_blocks, tvm::ffi::Optional<TensorView> gs,
@@ -4315,8 +4261,6 @@ TVM_FFI_DLL_EXPORT_TYPED_FUNC(row_quant, w4a16_moe_sm80_row_quant);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(gemm_fp4, w4a16_moe_sm80_gemm_fp4);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(gemm_fp4_split_k, w4a16_moe_sm80_gemm_fp4_split_k);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(mm_fp4, w4a16_moe_sm80_mm_fp4);
-#endif
-#ifdef W4A16_SM80_FP8
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(prep_fp8, w4a16_moe_sm80_prep_fp8);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(gemm_fp8, w4a16_moe_sm80_gemm_fp8);
 #endif

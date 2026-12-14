@@ -1790,8 +1790,7 @@ def cutlass_fused_moe(
         their own buffer. A buffer sized for the maximum token count is valid for all
         smaller counts on the same call.
 
-        The SM80 W4A16 kernels below SM100 (see ``quant_scales``) take no workspace buffer: they
-        reject one, and :func:`cutlass_fused_moe_workspace_size` does not apply to them.
+        The SM80 W4A16 kernels below SM100 (see ``quant_scales``) reject a workspace buffer.
 
     backend : str
         ``"cutlass"`` preserves the existing backend. ``"cake"`` selects the
@@ -2039,9 +2038,8 @@ def cutlass_fused_moe_workspace_size(
     Allocate the returned number of bytes once at model-load time (as a 1-D
     ``torch.uint8`` tensor) and pass the buffer as ``workspace_buffer=`` on
     every :func:`cutlass_fused_moe` call to eliminate the per-call
-    multi-GiB scratch allocation. The SM80 W4A16 kernels below SM100 (see the
-    ``quant_scales`` of :func:`cutlass_fused_moe`) take no workspace buffer:
-    this size does not apply to them.
+    multi-GiB scratch allocation. The SM80 W4A16 kernels below SM100 take no
+    workspace buffer.
 
     Parameters
     ----------
@@ -8819,9 +8817,8 @@ def trtllm_fused_moe_workspace_size(
     tensor) and pass it as ``workspace_buffer=`` to ``trtllm_*_moe`` /
     ``trtllm_*_routed_moe``. The launch then carves its routing maps,
     intermediate GEMM outputs and batched-GEMM workspaces from that buffer
-    instead of allocating and freeing them on every call. FP4 below SM100 runs
-    on the SM80 W4A16 kernels, which take no workspace buffer: this size does not apply to
-    them.
+    instead of allocating and freeing them on every call. FP4 below SM100 (the
+    SM80 W4A16 kernels) takes no workspace buffer.
 
     With ``tactic=None``, the size is measured by the launcher's own allocation
     code, over every tile size at ``max_num_tokens``, so one buffer fits whichever

@@ -1,24 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
-"""SM8x FP8 ``mm_fp8`` / ``bmm_fp8`` (per-tensor) and ``mm_mxfp8`` / ``bmm_mxfp8`` on the W4A16
-SM80 W4A16 MoE GEMM's dense path.
+"""SM8x FP8 and MXFP8 GEMMs (``mm_fp8``, ``bmm_fp8``, ``mm_mxfp8``, groupwise, DeepGEMM, grouped,
+``mm_bf16_fp8``) on the dense path of the SM80 W4A16 MoE GEMM.
 
-SM8x has no FP8 MMA. ``prep_fp8`` restores ``A`` (E4M3 or E5M2) to BF16 exactly, and ``gemm_fp8``
-reads the FP8 weight as given (E4M3 or E5M2: the unprocessed column-major ``B``, or the trtllm
-backend's prepared weight in its row shuffle) and writes ``A_scale * B_scale * (A @ B)`` in BF16
-or FP16, the scales' product formed first, as cuBLAS and cuDNN apply them; MXFP8 applies the
-E8M0 block scales of ``A`` and ``B`` (128x4-swizzled, ``A``'s 8x4 with ``use_8x4_sf_layout``)
-per 32-element k block; groupwise (``gemm_fp8_nt_groupwise``, ``gemm_fp8_nt_blockscaled``) the
-FP32 scales of ``A``'s 1- or 128-row groups and ``B``'s 128-row groups per 128-element k step;
-``group_deepgemm_fp8_nt_groupwise`` and ``batch_deepgemm_fp8_nt_groupwise`` the UE8M0 exponents
-the SM100 DeepGEMM takes of their scales, as MXFP8 scales, the rows routed by ``m_indices`` or
-``masked_m``; ``group_gemm_mxfp8_mxfp4_nt_groupwise`` the MXFP4 weights on the dense
-``mm_fp4`` GEMM (``gemm_fp4``) with ``A`` restored to BF16 in its routed row order, as
-``masked_scaled_bmm`` and ``ragged_scaled_bmm`` their FP4 weights (MXFP8: ``gemm_fp8``).
-``mm_bf16_fp8`` and ``mm_fp16_fp8`` run ``gemm_fp8`` on the 16-bit activation with the E4M3
-weight restored exactly in its type, the bias added to the FP32 sum before the one rounding.
-Every backend name keeps its SM100+ requirements and runs here; on SM89 the native per-tensor
-cuBLAS and cuDNN backends keep their own runners.
+SM8x has no FP8 MMA. ``prep_fp8`` restores ``A`` (E4M3 or E5M2) to BF16 exactly and ``gemm_fp8``
+reads the FP8 weight as given and writes ``A_scale * B_scale * (A @ B)`` in BF16 or FP16, the
+scales' product formed first, as cuBLAS and cuDNN apply them. MXFP8 applies E8M0 block scales
+per 32-element k block, groupwise the FP32 scales per 128-element k step, the DeepGEMM entry
+points their UE8M0 exponents as MXFP8 scales. MXFP4 weights run on the dense ``gemm_fp4`` with
+``A`` restored to BF16. Every backend name keeps its SM100+ requirements and runs here; on SM89
+the native per-tensor cuBLAS and cuDNN backends keep their own runners.
 """
 
 import functools
@@ -29,14 +20,13 @@ import torch
 from ..autotuner import (
     AutoTuner,
     ConstraintSpec,
-    DynamicTensorSpec,
     OptimizationProfile,
     TunableRunner,
     TuningConfig,
 )
 from ..fused_moe.w4a16_moe_sm80 import _w4a16_moe_sm80_module
 from ..utils import get_shared_bytes_per_block_optin
-from .fp4_dense_sm8x import _ones, _out_module, _pad
+from .fp4_dense_sm8x import _gemm_target, _ones, _out_module, _pad, _row_tuning
 
 _E4M3, _E5M2 = torch.float8_e4m3fn, torch.float8_e5m2
 _FMT = {_E4M3: 1, _E5M2: 2}
@@ -44,9 +34,8 @@ _OUT = (torch.bfloat16, torch.float16, torch.float32)  # the GEMM2 output module
 _FP4_FMT = {"nvfp4": 0, "mxfp4": 5, "mixed": None}  # the prep's A format (mixed: FP8)
 _I32_MAX = 2**31 - 1
 # GW over E4M3 weights: gemm_fp8 takes the weight's FP32 scale times 2^8 (the products carry
-# 2^-8) before the activation's, an intermediate that overflows from 2^120 where the scales'
-# product sa sb is finite to 2^128. The weight scales enter divided by 2^8 (exact from 2^-118)
-# and alpha 2^8 restores the sum: the same product sa sb, without that intermediate.
+# 2^-8) before the activation's, which overflows from 2^120 where sa sb is finite to 2^128. The
+# weight scales enter divided by 2^8 (exact from 2^-118), alpha 2^8 restores the sum.
 GROUPWISE_E4M3_ALPHA = 256.0
 
 
@@ -376,19 +365,21 @@ def _check(
     return shuffled
 
 
-class Sm8xFp8Runner(TunableRunner):
-    """``_run_fp8`` behind ``fp8_gemm_sm100`` (``mm_fp8``, ``bmm_fp8``) as an autotuner
-    candidate on its inputs ``[a, b, scale_a, scale_b, out, workspace]`` (plus ``bias`` when
-    given); tactic: the row tile."""
+class _RowTileRunner(TunableRunner):
+    """A runner whose tactic is the GEMM's row tile."""
+
+    def get_valid_tactics(self, inputs, profile: OptimizationProfile) -> List:
+        return [8, 16, 32, 64]
+
+
+class Sm8xFp8Runner(_RowTileRunner):
+    """``_run_fp8`` behind ``fp8_gemm_sm100`` (``mm_fp8``, ``bmm_fp8``)."""
 
     def __init__(self, names: Sequence[str]):
         self.names = tuple(names)
 
     def get_cache_key_extras(self, inputs) -> tuple:
         return (inputs[0].dtype, inputs[1].dtype, inputs[4].dtype, self.names)
-
-    def get_valid_tactics(self, inputs, profile: OptimizationProfile) -> List:
-        return [8, 16, 32, 64]
 
     def forward(self, inputs, tactic=-1, do_preparation=False, **kwargs):
         a, b, scale_a, scale_b, out = inputs[:5]
@@ -407,12 +398,10 @@ class Sm8xFp8Runner(TunableRunner):
         return out
 
 
-class Sm8xMxfp8Runner(TunableRunner):
-    """``_run_fp8`` on MXFP8 operands as an autotuner candidate behind ``mm_mxfp8`` (inputs
-    ``[a, b, a_descale, b_descale, out_dtype, out, workspace]``, 2-D) and ``mxfp8_gemm_sm100``
-    (``bmm_mxfp8``: ``[a, b, a_scale, b_scale, out, workspace]``, 3-D); tactic: the row tile.
-    ``shuffled``: ``b`` and its scales in the trtllm backend's row shuffle; ``a8x4``: ``A``'s
-    scales in the 8x4 layout."""
+class Sm8xMxfp8Runner(_RowTileRunner):
+    """``_run_fp8`` on MXFP8 operands behind ``mm_mxfp8`` (7 inputs, 2-D) and
+    ``mxfp8_gemm_sm100`` (``bmm_mxfp8``: 6 inputs, 3-D). ``shuffled``: ``b`` and its scales in
+    the trtllm backend's row shuffle; ``a8x4``: ``A``'s scales in the 8x4 layout."""
 
     def __init__(self, shuffled: bool = False, a8x4: bool = False):
         self.shuffled = shuffled
@@ -421,9 +410,6 @@ class Sm8xMxfp8Runner(TunableRunner):
     def get_cache_key_extras(self, inputs) -> tuple:
         out = inputs[5 if len(inputs) == 7 else 4]
         return (inputs[0].dtype, inputs[1].dtype, out.dtype, self.shuffled, self.a8x4)
-
-    def get_valid_tactics(self, inputs, profile: OptimizationProfile) -> List:
-        return [8, 16, 32, 64]
 
     def forward(self, inputs, tactic=-1, do_preparation=False, **kwargs):
         a, b, scale_a, scale_b = inputs[:4]
@@ -451,19 +437,15 @@ def sm8x_mxfp8_runner(
     return Sm8xMxfp8Runner(use_shuffled_weight, use_8x4_sf_layout)
 
 
-class Sm8xFp8GroupwiseRunner(TunableRunner):
-    """``_run_fp8`` with groupwise scales behind ``gemm_fp8_nt_groupwise`` as an autotuner
-    candidate on ``[a, b, a_scale, b_scale, out]`` (2-D, the scales as ``_run_fp8`` reads them,
-    ``A``'s in ``gm``-row groups); tactic: the row tile."""
+class Sm8xFp8GroupwiseRunner(_RowTileRunner):
+    """``_run_fp8`` with groupwise scales behind ``gemm_fp8_nt_groupwise`` (2-D, the scales as
+    ``_run_fp8`` reads them, ``A``'s in ``gm``-row groups)."""
 
     def __init__(self, gm: int):
         self.gm = gm
 
     def get_cache_key_extras(self, inputs) -> tuple:
         return (inputs[0].dtype, inputs[4].dtype, self.gm)
-
-    def get_valid_tactics(self, inputs, profile: OptimizationProfile) -> List:
-        return [8, 16, 32, 64]
 
     def forward(self, inputs, tactic=-1, do_preparation=False, **kwargs):
         a, b, scale_a, scale_b, out = inputs
@@ -475,10 +457,8 @@ class Sm8xFp8GroupwiseRunner(TunableRunner):
 
 
 class Sm8xGroupFp8GroupwiseRunner(Sm8xFp8GroupwiseRunner):
-    """``_run_fp8`` over ``m_indptr``'s row groups behind ``group_gemm_fp8_nt_groupwise`` on
-    ``[a, b, a_scale, b_scale, m_indptr, out]`` (``b`` ``(batch, N, K)``, the scales as
-    ``_run_fp8`` reads them; ``shuffled``: the trtllm MoE weight's rows in the shuffle);
-    tactic: the row tile."""
+    """``_run_fp8`` over ``m_indptr``'s row groups behind ``group_gemm_fp8_nt_groupwise``
+    (``b`` ``(batch, N, K)``; ``shuffled``: the trtllm MoE weight's rows in the shuffle)."""
 
     def __init__(self, gm: int, shuffled: bool = False):
         super().__init__(gm)
@@ -499,25 +479,13 @@ class Sm8xGroupFp8GroupwiseRunner(Sm8xFp8GroupwiseRunner):
 
 @functools.cache
 def _groupwise_tuning_config(gm: int, out_index: int = 4) -> TuningConfig:
-    from ..fused_moe.utils import (
-        get_hybrid_num_tokens_buckets,
-        map_to_hybrid_bucket_uncapped,
-    )
-
-    return TuningConfig(
-        dynamic_tensor_specs=(
-            DynamicTensorSpec(
-                (0,), (0,), get_hybrid_num_tokens_buckets, map_to_hybrid_bucket_uncapped
-            ),
+    return _row_tuning(
+        *(
+            (ConstraintSpec(2, 0, lambda shapes: -(-shapes[0][0] // gm)),)
+            if gm  # gm 0: per-tensor scales
+            else ()
         ),
-        constraint_specs=(
-            *(
-                (ConstraintSpec(2, 0, lambda shapes: -(-shapes[0][0] // gm)),)
-                if gm  # gm 0: per-tensor scales
-                else ()
-            ),
-            ConstraintSpec(out_index, 0, lambda shapes: shapes[0][0]),
-        ),
+        ConstraintSpec(out_index, 0, lambda shapes: shapes[0][0]),
     )
 
 
@@ -848,18 +816,14 @@ def _mx_rows(e: torch.Tensor) -> torch.Tensor:
     return x[..., None].expand(-1, -1, -1, -1, 4).reshape(-1)
 
 
-class Sm8xDeepGemmFp8Runner(TunableRunner):
-    """``_run_fp8`` on the DeepGEMM scales as MXFP8 behind ``group_deepgemm_fp8_nt_groupwise``
-    (``[a, b, a_sf, b_sf, m_indices, out]``, 2-D ``a``) and ``batch_deepgemm_fp8_nt_groupwise``
-    (``[a, b, a_sf, b_sf, masked_m, out]``, 3-D ``a``), and on the MXFP8 scales of
-    ``ragged_scaled_bmm`` and ``masked_scaled_bmm`` (``shuffled``: the trtllm MoE weight's
-    rows, 2-D ``a``); tactic: the row tile."""
+class Sm8xDeepGemmFp8Runner(_RowTileRunner):
+    """``_run_fp8`` on MXFP8 scales behind ``group_deepgemm_fp8_nt_groupwise`` (2-D ``a``,
+    ``rows`` the ``m_indices``), ``batch_deepgemm_fp8_nt_groupwise`` (3-D ``a``, ``rows`` the
+    ``masked_m``), ``ragged_scaled_bmm`` and ``masked_scaled_bmm`` (``shuffled``: the trtllm
+    MoE weight's rows, 2-D ``a``)."""
 
     def __init__(self, shuffled: bool = False):
         self.shuffled = shuffled
-
-    def get_valid_tactics(self, inputs, profile: OptimizationProfile) -> List:
-        return [8, 16, 32, 64]
 
     def forward(self, inputs, tactic=-1, do_preparation=False, **kwargs):
         a, b, a_sf, b_sf, rows, out = inputs
@@ -880,26 +844,12 @@ class Sm8xDeepGemmFp8Runner(TunableRunner):
 def _deepgemm_tuning_config(masked: bool) -> TuningConfig:
     if masked:
         return TuningConfig()
-    from ..fused_moe.utils import (
-        get_hybrid_num_tokens_buckets,
-        map_to_hybrid_bucket_uncapped,
-    )
-
-    return TuningConfig(
-        dynamic_tensor_specs=(
-            DynamicTensorSpec(
-                (0,), (0,), get_hybrid_num_tokens_buckets, map_to_hybrid_bucket_uncapped
-            ),
+    return _row_tuning(
+        ConstraintSpec(
+            2, 0, lambda shapes: _pad(shapes[0][0], 128) * -(-shapes[0][1] // 128) * 4
         ),
-        constraint_specs=(
-            ConstraintSpec(
-                2,
-                0,
-                lambda shapes: _pad(shapes[0][0], 128) * -(-shapes[0][1] // 128) * 4,
-            ),
-            ConstraintSpec(4, 0, lambda shapes: shapes[0][0]),
-            ConstraintSpec(5, 0, lambda shapes: shapes[0][0]),
-        ),
+        ConstraintSpec(4, 0, lambda shapes: shapes[0][0]),
+        ConstraintSpec(5, 0, lambda shapes: shapes[0][0]),
     )
 
 
@@ -1007,10 +957,8 @@ def _run_rows_fp4(
         )
     else:
         act = tok.index_select(0, idx)
-    direct = n % 8 == 0 and out.is_contiguous() and out.data_ptr() % 16 == 0
-    target = out
-    if not direct:  # the rows routed nowhere kept
-        target = torch.empty((rows, _pad(n, 8)), dtype=out.dtype, device=a.device)
+    target = _gemm_target(out, rows, n)
+    if target is not out:  # the rows routed nowhere kept
         target[:, :n].copy_(out)
     gemm = module if out.dtype == torch.bfloat16 else _out_module(out.dtype)
     gemm.gemm_fp4(
@@ -1018,22 +966,18 @@ def _run_rows_fp4(
         act, meta, rowmap, target, r, n, k, max_blocks, False, None if fmt == 0 else asf,
         False, asf_off, 7 if e5 else 0,
     )  # fmt: skip
-    if not direct:
+    if target is not out:
         out.copy_(target[:, :n])
 
 
-class Sm8xRowsFp4Runner(TunableRunner):
-    """``_run_rows_fp4`` as an autotuner candidate on ``[a, b, a_scale, b_scale, starts, ends,
-    alpha, asf_off, out]`` (the scales flat); tactic: the row tile."""
+class Sm8xRowsFp4Runner(_RowTileRunner):
+    """``_run_rows_fp4`` as an autotuner candidate (the scales flat)."""
 
     def __init__(self, fmt: Optional[int]):
         self.fmt = fmt
 
     def get_cache_key_extras(self, inputs) -> tuple:
         return (inputs[0].dtype, inputs[8].dtype, self.fmt)
-
-    def get_valid_tactics(self, inputs, profile: OptimizationProfile) -> List:
-        return [8, 16, 32, 64]
 
     def forward(self, inputs, tactic=-1, do_preparation=False, **kwargs):
         _run_rows_fp4(*inputs, 64 if tactic in (None, -1) else tactic, self.fmt)
@@ -1044,27 +988,13 @@ class Sm8xRowsFp4Runner(TunableRunner):
 def _rows_tuning_config(sf_div: int) -> TuningConfig:
     """``a``'s rows bucketed, its scales (a row's bytes / ``sf_div``) sized for SM100's per-group
     padding."""
-    from ..fused_moe.utils import (
-        get_hybrid_num_tokens_buckets,
-        map_to_hybrid_bucket_uncapped,
-    )
-
-    return TuningConfig(
-        dynamic_tensor_specs=(
-            DynamicTensorSpec(
-                (0,), (0,), get_hybrid_num_tokens_buckets, map_to_hybrid_bucket_uncapped
-            ),
+    return _row_tuning(
+        ConstraintSpec(
+            2,
+            0,
+            lambda s: _pad(s[0][0] + 127 * s[1][0], 128) * _pad(s[0][1] // sf_div, 4),
         ),
-        constraint_specs=(
-            ConstraintSpec(
-                2,
-                0,
-                lambda s: (
-                    _pad(s[0][0] + 127 * s[1][0], 128) * _pad(s[0][1] // sf_div, 4)
-                ),
-            ),
-            ConstraintSpec(8, 0, lambda s: s[0][0]),
-        ),
+        ConstraintSpec(8, 0, lambda s: s[0][0]),
     )
 
 
@@ -1438,21 +1368,22 @@ def _run_16(
     )  # fmt: skip
 
 
-class Sm8x16BitFp8Runner(TunableRunner):
-    """``_run_16`` as an autotuner candidate on ``[a, b, alpha, out]`` (plus ``bias`` when
-    given); tactic: the row tile."""
+class Sm8x16BitFp8Runner(_RowTileRunner):
+    """``_run_16`` as an autotuner candidate."""
 
     def get_cache_key_extras(self, inputs) -> tuple:
         return (inputs[0].dtype, len(inputs))
-
-    def get_valid_tactics(self, inputs, profile: OptimizationProfile) -> List:
-        return [8, 16, 32, 64]
 
     def forward(self, inputs, tactic=-1, do_preparation=False, **kwargs):
         a, b, alpha, out = inputs[:4]
         bias = inputs[4] if len(inputs) > 4 else None
         _run_16(a, b, alpha, bias, out, 64 if tactic in (None, -1) else tactic)
         return out
+
+
+@functools.cache
+def _16bit_tuning_config() -> TuningConfig:
+    return _row_tuning(ConstraintSpec(3, 0, lambda shapes: shapes[0][0]))
 
 
 def sm8x_mm_16bit_fp8(
@@ -1464,21 +1395,8 @@ def sm8x_mm_16bit_fp8(
 ) -> None:
     """``mm_bf16_fp8`` / ``mm_fp16_fp8`` on SM8x: ``launch_w8a16_fp8_gemm``'s validated 2-D
     operands (``b`` ``(N, K)`` E4M3, ``alpha`` one FP32)."""
-    from ..fused_moe.utils import (
-        get_hybrid_num_tokens_buckets,
-        map_to_hybrid_bucket_uncapped,
-    )
-
-    tuning = TuningConfig(
-        dynamic_tensor_specs=(
-            DynamicTensorSpec(
-                (0,), (0,), get_hybrid_num_tokens_buckets, map_to_hybrid_bucket_uncapped
-            ),
-        ),
-        constraint_specs=(ConstraintSpec(3, 0, lambda shapes: shapes[0][0]),),
-    )
     inputs = [a, b, alpha, out] + ([] if bias is None else [bias])
     chosen, tactic = AutoTuner.get().choose_one(
-        "mm_16bit_fp8_sm8x", [Sm8x16BitFp8Runner()], tuning, inputs
+        "mm_16bit_fp8_sm8x", [Sm8x16BitFp8Runner()], _16bit_tuning_config(), inputs
     )
     chosen(inputs=inputs, tactic=tactic)

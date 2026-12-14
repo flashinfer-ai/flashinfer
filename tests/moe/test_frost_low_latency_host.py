@@ -165,7 +165,7 @@ def test_warm_ffi_fresh_bindings_and_concurrent_streams(
     if torch.cuda.get_device_capability()[0] in (8, 12) and not isinstance(
         tactic, tuple
     ):
-        pytest.skip("SM8x and SM120 support Frost FMA tactics only")
+        pytest.skip("SM120 supports Frost FMA tactics only")
     first, a, reference_a = make_case(fmt, tokens, finalize, 9301)
     second, b, reference_b = make_case(fmt, tokens, finalize, 9302)
     first.forward(a, tactic)
@@ -245,7 +245,7 @@ def test_compiled_entry_does_not_retain_call_storage(fmt, tactic):
     if torch.cuda.get_device_capability()[0] in (8, 12) and not isinstance(
         tactic, tuple
     ):
-        pytest.skip("SM8x and SM120 support Frost FMA tactics only")
+        pytest.skip("SM120 supports Frost FMA tactics only")
     runner, inputs, reference = make_case(fmt, 1, True, 9401)
     refs = [weakref.ref(v) for v in inputs if isinstance(v, torch.Tensor)]
     runner.forward(inputs, tactic)

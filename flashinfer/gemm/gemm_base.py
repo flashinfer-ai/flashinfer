@@ -8266,11 +8266,11 @@ def _get_sm100_block_scaled_tactics(
 # SM100 CuTe-DSL kernel has the per-row alpha epilogue, and SM103 runs that
 # same kernel. The SM103 3xFP4 and SM107 kernels have no such epilogue, and the
 # SM100 kernel has not been validated with it on SM107, so SM107 is not
-# claimed. SM8x runs every backend on one dense GEMM (fp4_dense_sm8x), which
-# has the per-row alpha. _cute_dsl_gemm_fp4_requirement is the single place that enforces
+# claimed. _cute_dsl_gemm_fp4_requirement is the single place that enforces
 # this; the other FP4 backends never see a per-token alpha because
 # _heuristic_func_mm_fp4 drops them and _check_mm_fp4_problem_size rejects them
 # when requested explicitly.
+# SM8x runs every backend on its dense GEMM, which has the per-row alpha.
 _CUTE_DSL_PER_TOKEN_ALPHA_CCS = (80, 86, 87, 89, 100, 103)
 
 
@@ -12012,12 +12012,8 @@ _sm8x_mm_fp4_runners: Optional[Callable[..., Any]] = None
 
 
 def _is_capturing_on(device: torch.device) -> bool:
-    """Whether ``device``'s current stream is capturing a CUDA graph.
-
-    ``torch.cuda.is_current_stream_capturing`` looks at the current device, but the
-    stream cache and the GEMM launch use ``device``'s current stream, which is not
-    the current device's when a tensor lives on another one.
-    """
+    """Whether ``device``'s current stream is capturing a CUDA graph (``torch.cuda`` reads the
+    current device's, which a tensor on another device is not on)."""
     if device.index == torch.cuda.current_device():
         return torch.cuda.is_current_stream_capturing()
     with torch.cuda.device(device):
@@ -12243,8 +12239,7 @@ def mm_fp4(
         )
 
     major, minor = get_compute_capability(a.device)
-    # A capturing SM8x stream gets no stream-cache workspace: the GEMM takes its scratch from the
-    # tensor allocator then, and the cache must not publish a buffer that graphs would share.
+    # a capturing SM8x stream takes its scratch from the allocator, not the shared stream cache
     workspace_buffer = (
         None
         if major == 8 and _is_capturing_on(a.device)
@@ -12345,8 +12340,7 @@ def mm_fp4(
     # The automatic cake candidate follows cute-dsl, listed by
     # _heuristic_func_mm_fp4 only while the tuner may select it. Drop it when
     # these exact operands are outside what it serves, so a cached cake winner
-    # never meets operands it rejects; the call then keeps cute-dsl. (SM8x's runners are
-    # its dense GEMM's, not one per backend.)
+    # never meets operands it rejects; the call then keeps cute-dsl.
     if (
         major != 8
         and len(runners) > 1
@@ -12420,8 +12414,8 @@ def _cutlass_bmm_fp8_requirement(
 
 # cute-dsl bmm_fp8 is Rubin (sm107) only; the heuristic below never offers it
 # on sm100/sm103, so advertising those here would let an explicit
-# backend="cute-dsl" through to an empty runner list and an assert. SM8x takes
-# the empty list to its dense GEMM.
+# backend="cute-dsl" through to an empty runner list and an assert.
+# SM8x takes the empty list to its dense GEMM.
 @supported_compute_capability([80, 86, 87, 89, 107])
 def _cute_dsl_bmm_fp8_requirement(
     A: torch.Tensor,
@@ -13267,9 +13261,8 @@ def gemm_fp8_nt_groupwise(
             "gemm_fp8_nt_groupwise_workspace", DEFAULT_WORKSPACE_SIZE, a.device
         )
 
-    if (
-        get_compute_capability(a.device)[0] == 8
-    ):  # SM8x runs every backend on its dense GEMM
+    # SM8x runs every backend on its dense GEMM
+    if get_compute_capability(a.device)[0] == 8:
         from .fp8_dense_sm8x import sm8x_gemm_fp8_nt_groupwise
 
         sm8x_gemm_fp8_nt_groupwise(
@@ -13805,9 +13798,8 @@ def group_gemm_fp8_nt_groupwise(
     if out is None:
         out = torch.empty(out_shape, dtype=out_dtype, device=a.device)
 
-    if (
-        get_compute_capability(a.device)[0] == 8
-    ):  # SM8x runs both backends on its dense GEMM
+    # SM8x runs both backends on its dense GEMM
+    if get_compute_capability(a.device)[0] == 8:
         from .fp8_dense_sm8x import sm8x_group_gemm_fp8_nt_groupwise
 
         sm8x_group_gemm_fp8_nt_groupwise(
@@ -15686,8 +15678,7 @@ def mxfp8_gemm_sm100(
     tuner = AutoTuner.get()
 
     runners = []
-    # SM8x serves every backend name on the SM8x dense GEMM
-    if get_compute_capability(a.device)[0] == 8:
+    if get_compute_capability(a.device)[0] == 8:  # SM8x serves every backend name
         from .fp8_dense_sm8x import sm8x_mxfp8_runner
 
         runners.append(sm8x_mxfp8_runner(a.device))

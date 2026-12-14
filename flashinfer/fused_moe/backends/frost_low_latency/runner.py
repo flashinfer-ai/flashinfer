@@ -126,14 +126,8 @@ class FrostLowLatencyRunner(MoERunner):
 
         arch = get_compute_capability(self.device)
         self._supports_tc = arch in ((10, 0), (10, 3), (10, 7))
-        if not self._supports_tc and arch not in (
-            (8, 0),
-            (8, 6),
-            (8, 7),
-            (8, 9),
-            (9, 0),
-            (12, 0),
-        ):
+        sm8x = arch in ((8, 0), (8, 6), (8, 7), (8, 9))
+        if not (self._supports_tc or sm8x or arch in ((9, 0), (12, 0))):
             raise NotImplementedError(
                 "frost_low_latency requires SM80, SM86, SM87, SM89, SM90, SM100, "
                 "SM103, SM107 or SM120"
@@ -141,7 +135,7 @@ class FrostLowLatencyRunner(MoERunner):
         # SM8x takes the SM100-family MX top_k <= E range: FMA routes beyond
         # 32 per token run in chunks reduced by the Tensor Core combine.
         wide_mx = (
-            arch in ((8, 0), (8, 6), (8, 7), (8, 9))
+            sm8x
             and self.config.quant.activation is QuantFormat.MXFP8
             and self.config.routing.top_k <= self.config.routing.num_experts
         )

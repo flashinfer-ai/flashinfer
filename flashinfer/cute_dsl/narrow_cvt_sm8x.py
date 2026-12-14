@@ -1,22 +1,16 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
-"""Software lowering of narrow-format PTX conversions that the traced target lacks (SM80 to SM90).
+"""Software lowering of narrow-format PTX conversions the traced target lacks (SM80 to SM90).
 
-``fp4_common`` routes its ``llvm.inline_asm`` calls through ``target_inline_asm``. On a target that
-has the instruction the asm is emitted unchanged; below it the matching rule rewrites it into
-plain integer and float PTX.
+``target_inline_asm`` leaves the asm unchanged on a target that has the instruction; below it the
+matching rule rewrites it into plain integer and float PTX. Each replacement is exact for every
+input and follows the hardware cvt: ties-to-even, satfinite, NaN -> +6 (E2M1) and 0x7F (E4M3).
 """
 
 import cutlass
 import re
 from cutlass._mlir.dialects import llvm
 
-
-# =============================================================================
-# Software lowering of narrow-format conversions the target lacks
-# =============================================================================
-# Each replacement is exact for every input and follows the hardware cvt:
-# ties-to-even, satfinite, NaN -> +6 (E2M1) and 0x7F (E4M3).
 
 _SOFTWARE_CVT_REGS = (
     ".reg .b32 sw_b, sw_m, sw_t, sw_s, sw_lo, sw_hi;\n"

@@ -292,16 +292,9 @@ def _build_cudnn_moe_grouped_gemm_graph(
 
 
 def _sm8x_fp8(a: torch.Tensor) -> bool:
-    """FP8 below SM89, which cuDNN does not run: there ``grouped_mm_fp8`` takes the
-    SM8x dense FP8 GEMM, which has no execution plans."""
+    """Below SM89 (no cuDNN FP8): ``grouped_mm_fp8`` runs the plan-less SM8x GEMM."""
     major, minor = get_compute_capability(a.device)
     return major == 8 and minor < 9 and a.element_size() == 1
-
-
-def _sm8x_block_scale(a: torch.Tensor) -> bool:
-    """SM8x, where cuDNN runs no block-scaled grouped GEMM: there ``grouped_mm_mxfp8`` and
-    ``grouped_mm_fp4`` take the SM8x dense GEMMs, which have no execution plans."""
-    return get_compute_capability(a.device)[0] == 8
 
 
 def _cudnn_moe_grouped_gemm_plan_count(
@@ -574,7 +567,8 @@ def _cudnn_moe_block_scale_grouped_gemm_plan_count(
     ``range(count)``. Like the plain query, it compiles every plan once and is
     refused while a CUDA graph is being captured.
     """
-    if _sm8x_block_scale(a):
+    # SM8x: cuDNN has no block-scaled grouped GEMM, the plan-less SM8x dense GEMMs run
+    if get_compute_capability(a.device)[0] == 8:
         return 0
     token_3d = a.unsqueeze(0)
     weight_3d = b.transpose(1, 2)
@@ -638,7 +632,7 @@ def _run_cudnn_moe_block_scale_grouped_gemm_mxfp8(
             plan.  Non-negative values select a specific plan built with
             ``build_plan_policy.ALL``.
     """
-    if _sm8x_block_scale(a) and alpha is None:
+    if get_compute_capability(a.device)[0] == 8 and alpha is None:
         if tactic != -1:
             return None  # beyond the plan count, which is 0
         from ...gemm.fp8_dense_sm8x import sm8x_grouped_mm_mxfp8
@@ -742,7 +736,7 @@ def _run_cudnn_moe_block_scale_grouped_gemm_fp4(
             plan.  Non-negative values select a specific plan built with
             ``build_plan_policy.ALL``.
     """
-    if _sm8x_block_scale(a):
+    if get_compute_capability(a.device)[0] == 8:
         if tactic != -1:
             return None  # beyond the plan count, which is 0
         from ...gemm.fp8_dense_sm8x import sm8x_grouped_mm_fp4

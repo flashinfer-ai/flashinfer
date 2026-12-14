@@ -11,14 +11,14 @@ import cutlass.cute as cute
 import cutlass.torch as cutlass_torch
 import torch
 
-from ..cute_dsl.utils import cutlass_to_torch_dtype
-from ..tllm_enums import ActivationType
-from .kernels.grouped_gemm_masked_blackwell import (
+from ...cute_dsl.utils import cutlass_to_torch_dtype
+from ...tllm_enums import ActivationType
+from .grouped_gemm_masked_blackwell import (
     Sm100BlockScaledPersistentDenseGemmKernel,
     atomic_add_release_global,
 )
-from .fp4_dense_sm8x import _pad
-from .fp8_dense_sm8x import _OUT, _tuned_mxfp8, _tuned_rows_fp4
+from ..fp4_dense_sm8x import _pad
+from ..fp8_dense_sm8x import _OUT, _tuned_mxfp8, _tuned_rows_fp4
 
 _SAT = {torch.float8_e4m3fn: 448.0, torch.float8_e5m2: 57344.0}
 _NAME = "grouped_gemm_nt_masked_sm8x"
@@ -217,8 +217,7 @@ def sm8x_get_cute_dsl_compiled_masked_gemm_kernel(
                 _run(*args, 0, l)
             return c_tensor_gpu
         # Each CTA of the persistent grid adds 1 to an expert's signal once its tiles of
-        # that expert and the experts before it are stored: experts in order, each signal
-        # released only after the expert's output.
+        # that expert and the earlier ones are stored: experts in order, then signal.
         sms = torch.cuda.get_device_properties(dev).multi_processor_count
         ctas = min(sms // (cm * cn), sm_count, tiles) * cm * cn
         for e in range(l):
@@ -324,7 +323,7 @@ def sm8x_get_cute_dsl_compiled_masked_gemm_kernel(
         if not quantize_output:  # FP8, saturating as the kernel's conversion
             _masked_store(out, v.clamp(-_SAT[c_t], _SAT[c_t]).to(c_t), keep)
             return
-        from ..quantization.fp4_quantization import scaled_fp4_grouped_quantize
+        from ...quantization.fp4_quantization import scaled_fp4_grouped_quantize
 
         q, s = scaled_fp4_grouped_quantize(
             v.contiguous(), mm, _at(gsf, torch.float32, (nl,))[sl], nvfp4_4over6=None

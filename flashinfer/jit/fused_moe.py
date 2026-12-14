@@ -300,19 +300,14 @@ def gen_w4a16_moe_sm80_module(
         )
         name += "_" + nvfp4_4over6_cache_key(nvfp4_4over6_config)
     if disable_fp4_quant_fast_math:
-        defines, name = (
-            defines + " W4A16_SM80_DISABLE_FP4_QUANT_FAST_MATH",
-            name + "_no_fast_math",
-        )
+        defines += " W4A16_SM80_DISABLE_FP4_QUANT_FAST_MATH"
+        name += "_no_fast_math"
     if act is not None:
-        defines, name = (
-            defines + f" W4A16_SM80_ACT={int(act)}",
-            name + f"_act{int(act)}",
-        )
+        defines += f" W4A16_SM80_ACT={int(act)}"
+        name += f"_act{int(act)}"
     if f16:
         defines, name = defines + " W4A16_SM80_F16", name + "_f16"
-        # "acc": the dense OW GEMM sums each k128 in FP16 (SM86's and SM89's mm_fp4); "acc_bf16":
-        # that on a BF16 a, writing BF16 (their BF16 mm_fp4 with the activation quantize in the prep)
+        # SM86/SM89 mm_fp4 variants (see the docstring)
         if f16 in ("acc", "acc_bf16"):
             defines, name = defines + " W4A16_SM80_F16_ACC", name + "acc"
         if f16 == "acc_bf16":

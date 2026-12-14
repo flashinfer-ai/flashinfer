@@ -35,19 +35,12 @@ from .runners import (
 )
 
 
-# ---------------------------------------------------------------------------
-# SM80 to SM90 runners - NVFP4 weights on BF16 mma.sync
-# ---------------------------------------------------------------------------
-
-
 class Sm80Nvfp4Bf16Runner(MoERunner):
     """SM80 W4A16 over the view of :class:`Sm80Nvfp4Bf16Config`.
 
-    Takes the activations of every NVFP4 x BF16 runner: the typed values,
-    overridden per expert by the view's ``gemm1_alpha``, ``gemm1_beta`` and
-    ``gemm1_clamp_limit``, in output units. Tactics are the
-    ``(row tile, GEMM1 variant, GEMM2 variant)`` triples of
-    ``W4A16_SM80_TACTICS``; -1 runs row tile 64.
+    Takes the activations of every NVFP4 x BF16 runner: the typed values, overridden per expert
+    by the view's ``gemm1_alpha``, ``gemm1_beta`` and ``gemm1_clamp_limit``, in output units.
+    Tactics are ``W4A16_SM80_TACTICS``; -1 runs row tile 64.
     """
 
     backend_key = "sm80_nvfp4_bf16"
@@ -179,8 +172,7 @@ class Sm80Nvfp4Bf16Runner(MoERunner):
         return [view["w1_global_scale"], view["w2_global_scale"]]
 
     def _act_params(self, view: dict[str, torch.Tensor]) -> List[Any]:
-        """GEMM1's activation parameter tensors (alpha, beta, limit): the view's,
-        else the typed values TRT-LLM's tensors cannot default to."""
+        """GEMM1's activation parameter tensors (alpha, beta, limit): the view's, else the typed."""
         act, name = self.config.activation, type(self).__name__
         keys = ("gemm1_alpha", "gemm1_beta", "gemm1_clamp_limit")
         params = [view.get(k) for k in keys]
@@ -203,8 +195,7 @@ class Sm80Nvfp4Bf16Runner(MoERunner):
         return [self._typed.get(i) if p is None else p for i, p in enumerate(params)]
 
     def _typed_scalars(self) -> tuple[float, float, float]:
-        """GEMM1's activation scalars (alpha, beta, limit; inf: none) of the typed
-        value."""
+        """GEMM1's activation scalars (alpha, beta, limit; inf: none) of the typed value."""
         act, inf = self.config.activation, float("inf")
         if isinstance(act, SwiGLU):
             return act.alpha, act.beta, act.limit
@@ -285,21 +276,17 @@ class Sm80Nvfp4Bf16Runner(MoERunner):
 
 
 class Sm80Nvfp4Runner(Sm80Nvfp4Bf16Runner):
-    """SM80 W4A4 over the view of :class:`Sm80Nvfp4Config`, with the NVFP4 x
-    NVFP4 contract of :class:`TrtllmFp4RoutedRunner` below SM100 and the
-    activations of every NVFP4 x NVFP4 runner.
+    """SM80 W4A4 over the view of :class:`Sm80Nvfp4Config`: the NVFP4 x NVFP4 contract of
+    :class:`TrtllmFp4RoutedRunner` below SM100, with the activations of every NVFP4 x NVFP4 runner.
 
-    Takes TRT-LLM's NVFP4 hidden states (uint8 codes under linear E4M3 block
-    scales; per token with ``per_token_scale``) or BF16 ones, which the
-    routing prep quantizes to NVFP4 under ``"w1_input_global_scale"``. GEMM1
-    quantizes its output under ``"w2_input_global_scale"`` (FP32 scalars, the
-    quantization multiplier ``1 / input_scale``; default 1, unread per token).
-    The SM80 kernels' routing prep divides the weights' global scales by them each
-    call, so a CUDA graph reads a scale updated in place, as on SM100. The activation
-    parameters are the view tensors in output units, as
-    :class:`Sm80Nvfp4Bf16Runner` reads them. PowLU's ``m`` and ``limit``
-    and SiTU's unclamped linear branch, beyond TRT-LLM, are the typed values
-    unless the view gives them.
+    Takes TRT-LLM's NVFP4 hidden states (uint8 codes under linear E4M3 block scales; per token
+    with ``per_token_scale``) or BF16 ones, which the routing prep quantizes to NVFP4 under
+    ``"w1_input_global_scale"``. GEMM1 quantizes its output under ``"w2_input_global_scale"``
+    (FP32 scalars, the quantization multiplier ``1 / input_scale``; default 1, unread per token).
+    The routing prep divides the weights' global scales by them each call, so a CUDA graph reads
+    a scale updated in place, as on SM100. The activation parameters are the view tensors in
+    output units, as :class:`Sm80Nvfp4Bf16Runner` reads them; PowLU's ``m`` and ``limit`` and
+    SiTU's unclamped linear branch, beyond TRT-LLM, are the typed values unless the view gives them.
     """
 
     backend_key = "sm80_nvfp4"
@@ -545,12 +532,11 @@ class Sm80Nvfp4Runner(Sm80Nvfp4Bf16Runner):
 
 
 class Sm80Mxfp4Runner(Sm80Nvfp4Runner):
-    """SM80 MXFP4 over the view of :class:`Sm80Mxfp4Config`: the MXFP4 x MXFP8
-    and MXFP4 x BF16 contracts of :class:`TrtllmFp4RoutedRunner` and the MXFP4 x
-    MXFP4 one of :class:`CuTileMxfp4Runner` below SM100 (BF16 hidden states
-    quantized to MXFP4 before the GEMMs, GEMM1's output requantized to MXFP4),
-    with the activations of every runner of each pair, their limits in output
-    units. MXFP4 x MXFP4 may differ from cuTile in bits: E2M1 ties round to
+    """SM80 MXFP4 over the view of :class:`Sm80Mxfp4Config`: the MXFP4 x MXFP8 and MXFP4 x BF16
+    contracts of :class:`TrtllmFp4RoutedRunner` and the MXFP4 x MXFP4 one of
+    :class:`CuTileMxfp4Runner` below SM100 (BF16 hidden states quantized to MXFP4 before the GEMMs,
+    GEMM1's output requantized to MXFP4), with the activations of every runner of each pair,
+    their limits in output units. MXFP4 x MXFP4 may differ from cuTile in bits: E2M1 ties round to
     nearest even (cuTile's down) and GEMM1's output is requantized from BF16.
     """
 

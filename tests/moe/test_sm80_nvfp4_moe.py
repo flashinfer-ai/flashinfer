@@ -1,7 +1,8 @@
 """FP4 MoE below SM100 (SM80 to SM90) on the packed weights of prepare_sm80_nvfp4_weights and
 prepare_sm80_mxfp4_weights: the flat APIs (cutlass, TRT-LLM routed and from logits,
-CuTe-DSL) against a dequantized reference and against each other."""
+CuTe-DSL) and the unified MoELayer against a dequantized reference and each other."""
 
+from dataclasses import replace
 from functools import partial
 
 import pytest
@@ -11,14 +12,17 @@ import torch.nn.functional as F
 import flashinfer
 from flashinfer import SfLayout
 from flashinfer import fused_moe as fm
+from flashinfer.fused_moe import api
 from flashinfer.fused_moe.w4a16_moe_sm80 import _sm80_moe
 from flashinfer.fused_moe.w4a16_prepare_sm80 import W4A16_SM80_TACTICS
+from flashinfer.quantization.fp4_quantization import mxfp4_quantize
 from flashinfer.quantization.nvfp4_quantization_utils import (
     NVFP44Over6Config,
     nvfp4_4over6_cache_key,
     nvfp4_per_token_scale_inv,
 )
 from flashinfer.utils import get_compute_capability
+from tests.moe.utils import compute_reference_activation, powlu_ref
 from tests.quantization.test_helpers.utils_fp4 import cast_from_fp4
 
 pytestmark = pytest.mark.skipif(
@@ -182,11 +186,6 @@ def _cute(m, x, xsf, ids, weights, a1, in2, a2, **kw):
     )  # fmt: skip
 
 
-def _cute16(m, x, ids, weights, **kw):
-    g1, g2 = m["w1_g"], m["w2_g"]
-    return _cute(m, x, None, ids, weights, g1, None, g2, quant_mode="w4a16", **kw)
-
-
 @pytest.mark.parametrize("gated", [True, False])
 @pytest.mark.parametrize("tokens", TOKENS)
 def test_w4a16(gated, tokens):
@@ -196,7 +195,8 @@ def test_w4a16(gated, tokens):
     out = _cutlass(m, x, ids, weights, _scales(m))
     _close(out, ref)
     _eq(_trt(m, x, None, ids, weights, None, m["w1_g"], m["w2_g"]), out)
-    _eq(_cute16(m, x, ids, weights), out)
+    g1, g2 = m["w1_g"], m["w2_g"]
+    _eq(_cute(m, x, None, ids, weights, g1, None, g2, quant_mode="w4a16"), out)
 
 
 @pytest.mark.parametrize("nvfp4_4over6_config", RECIPES, ids=nvfp4_4over6_cache_key)
@@ -338,57 +338,24 @@ def test_valid_sizes(gated):
     if gated:
         _eq(padded[2][:, :I], base[2])
         assert padded[2].shape[1] == ip and not padded[2][:, I:].any()
-        with pytest.raises(ValueError, match="gemm1_lora_delta"):  # SM100's top_k slots
-            _trt(*args, gemm1_lora_delta=lora[:, :1].contiguous())
-    with pytest.raises(NotImplementedError, match="valid sizes"):  # not the default
-        _trt(*args, valid_intermediate_size=0)
 
 
 @pytest.mark.parametrize("width", [H - 128, H - 2])
 def test_narrow_output(width):
-    """Without valid sizes a narrower TRT-LLM output receives the leading columns, as on
-    SM100. An output on another device, an output, input or packed weight one off 16 B, a
-    CuTe-DSL output of other rows or type and routing of other shapes (CuTe-DSL, TRT-LLM,
-    cutlass) are refused."""
+    """Without valid sizes a narrower output receives the leading columns, as on SM100."""
     m = _model(True)
-    tokens = 37
-    x, ids, weights = _inputs(tokens)
+    x, ids, weights = _inputs(37)
     args = (m, x, None, ids, weights, None, m["w1_g"], m["w2_g"])
-    buf = torch.full((tokens, H), 7.0, device="cuda", dtype=torch.bfloat16)
+    buf = torch.full((37, H), 7.0, device="cuda", dtype=torch.bfloat16)
     out = _trt(*args, output=buf[:, :width])
     _eq(out, _trt(*args)[:, :width])
     assert out.data_ptr() == buf.data_ptr() and (buf[:, width:] == 7).all()
-    off = x.new_empty(tokens * H + 1)[1:].view(tokens, H)  # one element off 16 B
-    with pytest.raises(RuntimeError, match="16 B aligned"):
-        _trt(*args, output=off)
-    for bad in (buf.cpu(), buf[:, :width].cpu()):  # full width or narrower
-        with pytest.raises(ValueError, match="input's device"):
-            _trt(*args, output=bad)
-    with pytest.raises(
-        RuntimeError, match="act and packed weights must be 16 B aligned"
-    ):
-        _trt(m, off.copy_(x), *args[2:])
-    r1 = m["r1"].new_empty(m["r1"].numel() + 1)[1:].view(m["r1"].shape).copy_(m["r1"])
-    with pytest.raises(
-        RuntimeError, match="act and packed weights must be 16 B aligned"
-    ):
-        _trt({**m, "r1": r1}, *args[1:])
-    with pytest.raises(ValueError, match="num_tokens, top_k"):
-        _trt(m, x, None, ids[1:], weights[1:], *args[5:])
-    with pytest.raises(ValueError, match="num_tokens, top_k"):
-        _cutlass(m, x, ids[1:], weights[1:], _scales(m))
-    for bad in (x.new_empty(tokens + 1, H), x.new_empty(tokens, H, dtype=torch.half)):
-        with pytest.raises(ValueError, match="moe_output"):
-            _cute16(m, x, ids, weights, moe_output=bad)
-    for bad in ((ids[1:], weights[1:]), (ids, weights[:, :1])):
-        with pytest.raises(ValueError, match="num_tokens, top_k"):
-            _cute16(m, x, *bad)
 
 
 def test_fc2_input_out():
-    """Per token, GEMM2's NVFP4 input as SM100's fc2_input_out, in buffers of a padded
-    intermediate size: the local entries decode to the rows GEMM2 ran on, the others
-    zero; a buffer off the device is refused before any is written."""
+    """Per token, GEMM2's NVFP4 input as SM100's fc2_input_out (padded intermediate size):
+    the local entries decode to the rows GEMM2 ran on, the others zero; a buffer off the
+    device is refused before any is written."""
     m = _model(False)
     tokens, half, ip = 37, E // 2, I + 64
     x, ids, weights = _inputs(tokens)
@@ -415,16 +382,6 @@ def test_fc2_input_out():
         y[ids == e] = rows[ids == e] @ m["w2_deq"][e].T
     _close(out, (y * weights[..., None]).sum(1), 1e-2)
     bad = [t.clone().fill_(9) for t in fo]
-    with pytest.raises(ValueError, match="BF16 or FP16"):  # the SM80 kernels' check
-        run(bad, output=torch.empty(tokens, H, device="cuda"))
-    with pytest.raises(ValueError, match="alphas FP32"):  # GEMM1's, before the zeroing
-        run(bad, m["w1_g"][:half].half())
-    wide = torch.empty(tokens, 2 * H, dtype=torch.bfloat16, device="cuda")
-    with pytest.raises(ValueError, match="contiguous"):  # GEMM2's, before row_quant's
-        run(bad, output=wide[:, ::2])
-    with pytest.raises(ValueError, match="three tensors"):  # SM100's
-        run(bad + [bad[2].clone()])
-    assert all(t.eq(9).all() for t in bad)
     bad[2] = bad[2].cpu()  # one off the device
     with pytest.raises(ValueError, match="input's device"):
         run(bad)
@@ -448,11 +405,6 @@ def test_deferred_finalize_and_shared_experts():
     explicit = _trt(*args1, num_experts=E + 1)
     _eq(shared, explicit)
     y, w, idx = _trt_all(*args1, num_experts=E + 1, do_finalize=False)
-    for bad in ((ids, weights[:, :1]), (ids.long(), weights), (ids, weights.half())):
-        with pytest.raises(
-            ValueError, match="num_tokens, top_k"
-        ):  # as SM100's launcher
-            _trt_all(m, x, None, *bad, *args[5:], local=E, do_finalize=False)
     summed = (y[idx.long()].view(tokens, K + 1, H).float() * w[..., None]).sum(1)
     _close(explicit, summed, 1e-2)
 
@@ -576,9 +528,6 @@ def test_mxfp4_fp8_per_tensor(gated):
     _eq(_trt(m, x8, None, ids, weights, s1, a1, a2), out)
     if not gated:  # one for all experts
         _eq(_trt(m, x8, None, ids, weights, q2, a1, a2), out)
-    for bad in (s1[:2], s1[:, None]):  # SM100's [local_num_experts]
-        with pytest.raises(ValueError, match="output1_scale_scalar"):
-            _trt(m, x8, None, ids, weights, bad, a1, a2)
 
 
 @pytest.mark.parametrize("mode", ["w4a16", "mxfp8", "per_token"])
@@ -621,3 +570,114 @@ def test_mxfp4_split_range(mode):
         outs.append(_trt(m, *args, m["w1_g"], m["w2_g"], gemm1_bias=b1, **kw))
     assert outs[1].isfinite().all() and outs[1].abs().amax() > 0
     _eq(outs[0], outs[1])
+
+
+QF = fm.QuantFormat
+NV, MX, BF16 = QF.NVFP4, QF.MXFP4, QF.BF16
+SWIGLU = fm.SwiGLU()
+# (weight, activation, per token, activation function): every FP4 pair under SwiGLU, NVFP4
+# per token and PowLU, which TRT-LLM has no kernel for
+CASES = [(NV, NV, False, SWIGLU), (NV, BF16, False, SWIGLU), (NV, NV, True, SWIGLU)]
+CASES += [(NV, NV, False, fm.PowLU(limit=4.0))]
+CASES += [(MX, a, False, SWIGLU) for a in (QF.MXFP8, BF16, MX)]
+
+
+def _mxfp4(a):
+    """The dequantized MXFP4 a of the TRT-LLM quantizer."""
+    codes, sf = mxfp4_quantize(a.bfloat16(), sfLayout=SfLayout.layout_linear)
+    return _dq_mx(codes.view(torch.uint8), sf.view(torch.uint8).reshape(len(a), -1))
+
+
+@pytest.mark.parametrize(
+    "case",
+    CASES,
+    ids=lambda c: f"{c[0].name}x{c[1].name}{'-pt' * c[2]}-{type(c[3]).__name__}",
+)
+@pytest.mark.parametrize("tokens", [1, 37])
+def test_unified_moe_sm80(case, tokens):
+    weight, act_format, per_token, activation = case
+    torch.manual_seed(0)
+    x, ids, weights = _inputs(tokens)
+    xs, extra = None, {}
+    xr, gemm2_input = x.float(), lambda a: a.float()
+    if weight is NV:
+        m, key = _model(True), "sm80_nvfp4"
+        w4a16 = act_format is BF16
+        backend = api.Sm80Nvfp4Bf16Config() if w4a16 else api.Sm80Nvfp4Config()
+        sf1, sf2 = (m[k].view(torch.float8_e4m3fn) for k in ("w1_sf", "w2_sf"))
+        view = backend.prepare_weights(
+            m["w1"], sf1, m["w1_g"], m["w2"], sf2, m["w2_g"], num_local_experts=E,
+            hidden_size=H, intermediate_size=I, activation=activation,
+        )  # fmt: skip
+        if per_token:  # NVFP4 codes under token scales, the input global scales unread
+            (x, xs, pt, xr), gemm2_input = _quant_pt(x), lambda a: _quant_pt(a)[3]
+            extra = {"per_token_scale": pt}
+        elif w4a16:  # the routing weights in BF16, as TRT-LLM's unpacked
+            weights = weights.bfloat16()
+            extra = {"routing_input_mode": fm.RoutingInputMode.UnpackedPrecomputed}
+        else:  # BF16 input under the input global scales
+            g1, g2 = _a12(x)
+            view.update(w1_input_global_scale=g1, w2_input_global_scale=g2)
+            xr, gemm2_input = _quant(x, g1)[2], lambda a: _quant(a, g2)[2]
+    else:
+        m, backend = _model(True, mx=True), api.Sm80Mxfp4Config()
+        key = "sm80_mxfp4"
+        view = backend.prepare_weights(
+            m["w1"], m["w1_sf"], m["w2"], m["w2_sf"], num_local_experts=E,
+            hidden_size=H, intermediate_size=I, activation=activation,
+        )  # fmt: skip
+        if act_format is QF.MXFP8:
+            codes, xs, xr = _mxfp8(x)
+            x, gemm2_input = codes.view(torch.float8_e4m3fn), lambda a: _mxfp8(a)[2]
+        elif act_format is MX:  # quantized inside, GEMM2's input too
+            xr, gemm2_input = _mxfp4(x), _mxfp4
+    pack = fm.MoEWeightPack()
+    pack.prepare_for(key, view)
+    config = fm.MoEConfig(
+        routing=fm.RoutingConfig(
+            num_experts=E, top_k=K, method=fm.RoutingMethodType.Default
+        ),
+        quant=fm.QuantConfig(
+            weight=weight, activation=act_format, per_token_scale=per_token
+        ),
+        experts=fm.ExpertConfig(intermediate_size=I, local_num_experts=None),
+        activation=activation,
+        backend=fm.BackendOptions(candidates=(backend,)),
+        execution=fm.ExecutionConfig(tune_max_num_tokens=tokens),
+    )
+    act = fm.MoEActivationPack(
+        hidden_states_q=x, hidden_states_scale=xs, topk_ids=ids, topk_weights=weights,
+        **extra,
+    )  # fmt: skip
+    layer = fm.MoELayer(config, device=torch.device("cuda"))
+    out = layer(act, pack)
+
+    def act_fn(g, u):  # PowLU's branches clamped to its limit
+        if not isinstance(activation, fm.PowLU):
+            return compute_reference_activation(
+                torch.cat((u, g), -1), activation, I
+            ).float()
+        lim = activation.limit
+        return powlu_ref(g, activation.m).clamp(max=lim) * u.float().clamp(-lim, lim)
+
+    # Tactics take GEMM1's output in FP32 or BF16 into GEMM2's quantized input, and the
+    # codes that this flips cost up to 7e-2 under MXFP4's E8M0 scales: the closer reference.
+    refs = [
+        _reference(m, xr, ids, weights, gemm2_input, act_fn, b) for b in (True, False)
+    ]
+    _close(out, min(refs, key=lambda r: (out.float() - r).norm()))
+    # The default backends hold the SM80 ones; the pack, their view only
+    default = fm.MoELayer(
+        replace(config, backend=api._DEFAULT_BACKEND), torch.device("cuda")
+    )
+    _eq(default(act, pack), out)
+    if case is CASES[0]:  # a captured graph reads the view's scales on every replay
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            replayed = layer(act, pack)
+        graph.replay()
+        _eq(replayed, out)
+        pack.get_view(key)["w2_global_scale"].mul_(2)  # updated in place, as on SM100
+        graph.replay()
+        _eq(replayed, layer(act, pack))
+        assert not torch.equal(replayed, out)

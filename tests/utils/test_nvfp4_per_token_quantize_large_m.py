@@ -53,8 +53,7 @@ def _is_nvfp4_supported() -> bool:
     """The per-token NVFP4 CuTe-DSL quantizer needs SM80+ and CUDA >= 12.8."""
     if not torch.cuda.is_available():
         return False
-    device = torch.device("cuda")
-    return _is_fp4_supported(device)
+    return _is_fp4_supported(torch.device("cuda"))
 
 
 @pytest.mark.skipif(

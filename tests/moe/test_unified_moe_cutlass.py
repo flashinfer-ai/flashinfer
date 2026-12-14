@@ -2570,13 +2570,14 @@ def _is_cutlass_nvfp4_runtime_supported() -> bool:
 
 cutlass_nvfp4_required = pytest.mark.skipif(
     not _is_cutlass_nvfp4_runtime_supported(),
-    reason="requires SM8x/SM100/SM110/SM12x CUTLASS NVFP4 GPU and CUDA toolkit",
+    reason="requires SM100/SM110/SM12x CUTLASS NVFP4 GPU and CUDA toolkit",
 )
 
 
-def _flat_cutlass_has_sm100_abi() -> bool:
+def _flat_cutlass_sm100(*args):
     # Below SM100 the flat CUTLASS API runs FP4 on packed weights and has no MXFP8 kernel.
-    return get_compute_capability(torch.device("cuda"))[0] >= 10
+    if get_compute_capability(torch.device("cuda"))[0] >= 10:
+        return _run_flat_cutlass_independently(*args)
 
 
 def _make_nvfp4_case(num_tokens: int = 16, activation=None):
@@ -2733,11 +2734,9 @@ def test_cutlass_nvfp4_moe_layer_matches_quantized_reference(activation):
     runner = _pin_fallback_winner(layer, act)
 
     actual = layer(act, weights)
-    flat = None
-    if _flat_cutlass_has_sm100_abi():
-        flat = _run_flat_cutlass_independently(
-            CutlassNvfp4Config, "cutlass_nvfp4", act, weights, config
-        )
+    flat = _flat_cutlass_sm100(
+        CutlassNvfp4Config, "cutlass_nvfp4", act, weights, config
+    )
     expected = _nvfp4_quantized_reference(act, view, activation)
 
     assert layer.winner_backend == "cutlass_nvfp4"
@@ -2867,12 +2866,12 @@ def _is_cutlass_mxfp8_runtime_supported() -> bool:
 
 cutlass_mxfp8_mxfp4_required = pytest.mark.skipif(
     not _is_cutlass_nvfp4_runtime_supported(),
-    reason="requires SM8x/SM100/SM110/SM12x CUTLASS MXFP8xMXFP4 GPU and CUDA toolkit",
+    reason="requires SM100/SM110/SM12x CUTLASS MXFP8xMXFP4 GPU and CUDA toolkit",
 )
 
 cutlass_mxfp8_required = pytest.mark.skipif(
     not _is_cutlass_mxfp8_runtime_supported(),
-    reason="requires SM8x/SM100/SM103/SM107 CUTLASS MXFP8xMXFP8 GPU and CUDA toolkit",
+    reason="requires SM100/SM103/SM107 CUTLASS MXFP8xMXFP8 GPU and CUDA toolkit",
 )
 
 cutlass_w4a8_required = pytest.mark.skipif(
@@ -3167,11 +3166,9 @@ def test_cutlass_mxfp8_mxfp4_moe_layer_matches_quantized_reference(activation):
     layer = MoELayer(config)
     _pin_fallback_winner(layer, act)
     actual = layer(act, weights)
-    flat = None
-    if _flat_cutlass_has_sm100_abi():
-        flat = _run_flat_cutlass_independently(
-            CutlassMxfp8Mxfp4Config, "cutlass_mxfp8_mxfp4", act, weights, config
-        )
+    flat = _flat_cutlass_sm100(
+        CutlassMxfp8Mxfp4Config, "cutlass_mxfp8_mxfp4", act, weights, config
+    )
     expected = _reference(
         MoEActivationPack(x_dq, None, topk_ids, topk_weights),
         w1_dq,
@@ -3256,11 +3253,9 @@ def test_cutlass_mxfp8_moe_layer_matches_quantized_reference(activation):
     layer = MoELayer(config)
     _pin_fallback_winner(layer, act)
     actual = layer(act, weights)
-    flat = None
-    if _flat_cutlass_has_sm100_abi():
-        flat = _run_flat_cutlass_independently(
-            CutlassMxfp8Config, "cutlass_mxfp8", act, weights, config
-        )
+    flat = _flat_cutlass_sm100(
+        CutlassMxfp8Config, "cutlass_mxfp8", act, weights, config
+    )
     expected = _reference(
         MoEActivationPack(x_dq, None, topk_ids, topk_weights),
         w1_dq,
@@ -3514,9 +3509,6 @@ def test_cutlass_fp8_per_tensor_shares_canonical_pack_with_trtllm(activation):
     if not TrtllmFp8PerTensorConfig.supported(major * 10 + minor):
         pytest.skip("requires an arch with TRTLLM and CUTLASS per-tensor FP8")
     if major * 10 + minor == 89 and isinstance(activation, ReLU2):
-        # SM89 runs the native CUTLASS MoE kernel. Its unfused GEMM1 output
-        # is bf16 before the activation, and ReLU2's square amplifies that
-        # rounding past the fp32-intermediate reference below.
         pytest.skip("SM89 CUTLASS rounds the GEMM1 output to bf16 before ReLU2")
 
     torch.manual_seed(54)

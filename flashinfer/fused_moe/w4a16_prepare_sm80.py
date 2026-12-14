@@ -42,9 +42,8 @@ def _sm80_pack_weights(
 ) -> torch.Tensor:
     """Packed NVFP4 [E, N, K / 2] (low nibble = even K; gated: up rows, then gate rows) and its
     linear E4M3 block scales [E, N, K / 16] (or with ``u5`` their U5 bytes, 0 a zero block) as
-    packed weights [E, columns / 128 x K steps x tile],
-    experts chunked to ~1 GiB of int32 buffers. Codes [half 2][warp 8][lane 32][4 words], 3 + 1
-    bits each; scales [warp 8][g 8][16 B] U5 bytes, byte 4 j2 + 2 hi + jl. Padding is zero codes."""
+    packed weights [E, columns / 128 x K steps x tile]: codes [half 2][warp 8][lane 32][4 words],
+    3 + 1 bits each; scales [warp 8][g 8][16 B] U5 bytes, byte 4 j2 + 2 hi + jl; padding zero."""
     w = w.view(torch.uint8)
     num_experts, n, half_k = w.shape
     k, dev = 2 * half_k, w.device

@@ -72,7 +72,7 @@ def test_nvfp4_dequantize_native_finite_pairs(layout, global_scale):
     if not torch.cuda.is_available():
         pytest.skip("Native host dequantizer requires a CUDA build environment")
     major, minor = get_compute_capability(torch.device("cuda:0"))
-    if major * 10 + minor not in (90, 100, 103, 107, 110, 120, 121):
+    if major * 10 + minor not in (80, 86, 87, 89, 90, 100, 103, 107, 110, 120, 121):
         pytest.skip("No native FP4 quantization module for this architecture")
 
     packed, scales, expected = _finite_pairs(global_scale)

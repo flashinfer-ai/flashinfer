@@ -25,7 +25,6 @@ from .. import env as jit_env
 from ..core import (
     JitSpec,
     gen_jit_spec,
-    sm89_nvcc_flags,
     sm90a_nvcc_flags,
     sm100a_nvcc_flags,
     sm100f_nvcc_flags,
@@ -69,50 +68,6 @@ def gen_gemm_module() -> JitSpec:
             jit_env.FLASHINFER_CSRC_DIR / "flashinfer_gemm_binding.cu",
         ],
         extra_ldflags=["-lcublas", "-lcublasLt"],
-    )
-
-
-def gen_fp4_dense_sm89_module() -> JitSpec:
-    """SM89 NVFP4 x NVFP4 dense GEMM on the FP8 tensor cores (sm_89 only), prepared weights."""
-    return gen_jit_spec(
-        "fp4_dense_sm89",
-        [jit_env.FLASHINFER_CSRC_DIR / "fp4_dense_sm89.cu"],
-        extra_cuda_cflags=sm89_nvcc_flags,
-    )
-
-
-def gen_fp4_dense_sm89_quantize_a_module(nvfp4_4over6_config) -> JitSpec:
-    """The SM89 FP4 GEMM with mm_fp4_quantize_a: a BF16 activation quantized in the GEMM's
-    prologue under the resolved 4over6 ``nvfp4_4over6_config``, as fp4_quantize's SM8x module does
-    (its flags: FLASHINFER_FP4_SOFTWARE_CVT, fast math)."""
-    from ...quantization.nvfp4_quantization_utils import nvfp4_4over6_cache_key
-
-    defines = [
-        "FP4_DENSE_SM89_QUANTIZE_A",
-        f"FP4_DENSE_SM89_4OVER6_E4M3_MAX={nvfp4_4over6_config.e4m3_max}",
-        f"FP4_DENSE_SM89_4OVER6_ERR_MODE={int(nvfp4_4over6_config.err_mode)}",
-        f"FP4_DENSE_SM89_4OVER6_ERR_USE_FAST_MATH={int(nvfp4_4over6_config.err_use_fast_math)}",
-        "FLASHINFER_FP4_SOFTWARE_CVT",
-        "ENABLE_BF16",
-        "ENABLE_FP8",
-        "ENABLE_FP4",
-    ]
-    nv_internal = jit_env.FLASHINFER_CSRC_DIR / "nv_internal"
-    return gen_jit_spec(
-        "fp4_dense_sm89_" + nvfp4_4over6_cache_key(nvfp4_4over6_config),
-        [jit_env.FLASHINFER_CSRC_DIR / "fp4_dense_sm89.cu"],
-        extra_cuda_cflags=sm89_nvcc_flags + [f"-D{d}" for d in defines],
-        extra_include_paths=[nv_internal, nv_internal / "include"],
-    )
-
-
-def gen_fp4_dense_sm89_quantize_a_fp8_module() -> JitSpec:
-    """The SM89 FP4 GEMM with mm_fp4_quantize_a quantizing the BF16 activation to FP8 E4M3
-    values under the NVFP4 scale chain (experimental W4A8)."""
-    return gen_jit_spec(
-        "fp4_dense_sm89_a8",
-        [jit_env.FLASHINFER_CSRC_DIR / "fp4_dense_sm89.cu"],
-        extra_cuda_cflags=sm89_nvcc_flags + ["-DFP4_DENSE_SM89_QUANTIZE_A_FP8"],
     )
 
 

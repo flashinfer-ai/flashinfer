@@ -73,8 +73,7 @@ def _registered_generators(monkeypatch, sm_capabilities, overrides=None):
                 monkeypatch.setattr(
                     module, attr, lambda *args, _result=result, **kwargs: _result
                 )
-    # SM80 and SM90 build their own MXFP8 quantization modules with the SM100
-    # generator; only its default argument builds the SM100 module.
+    # SM80/SM90 reuse this generator with an arch argument; only "100" is SM100.
     monkeypatch.setattr(
         aot,
         "gen_mxfp8_quantization_sm100_module",

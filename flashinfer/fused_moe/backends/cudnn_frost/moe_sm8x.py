@@ -8,8 +8,6 @@ runners below and the adapter's validated view runs through that runner's SM8x p
 
 import dataclasses
 
-import torch
-
 from ...runners import CutlassMxfp8Mxfp4Runner, CutlassMxfp8Runner, CutlassNvfp4Runner
 
 
@@ -51,35 +49,3 @@ class Sm8xFrostMxfp8Mxfp4Runner(CutlassMxfp8Mxfp4Runner):
         from ...grouped_gemm_runners_sm8x import Sm8xFrostGroupedGemmMxfp8Mxfp4Runner
 
         return Sm8xFrostGroupedGemmMxfp8Mxfp4Runner
-
-
-def sm8x_pack_nvfp4(a):
-    a1 = a["a1"]
-    a2 = a["a2"]
-    act = a["act"]
-    e = a["e"]
-    h = a["h"]
-    i = a["i"]
-    mult = a["mult"]
-    self = a["self"]
-    sf1 = a["sf1"]
-    swizzled = a["swizzled"]
-    t = a["t"]
-    view = a["view"]
-    xsf = a["xsf"]
-    if swizzled:
-        from ....gemm.fp4_dense_sm8x import _unswizzle
-
-        act = dataclasses.replace(
-            act,
-            hidden_states_scale=_unswizzle(xsf.view(torch.uint8), t, h // 16),
-        )
-    # Frost's activation globals are scalars; CUTLASS takes a 0-d global or
-    # one per local expert.
-    view = dict(
-        view,
-        fc1_act_global_scale=a1.reshape(()),
-        fc2_act_global_scale=a2.reshape(()),
-    )
-    split = tuple(sf1.shape) == (mult, e, i, h // 16)
-    return self._pack_sm8x(act, view, "cutlass_nvfp4", split, "fc1_weight_block_scale")

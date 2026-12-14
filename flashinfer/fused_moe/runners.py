@@ -87,6 +87,7 @@ from .api import (
     _CUTILE_NVFP4_ARCHS,
     _CUTILE_W4A16_ARCHS,
     _PRIMS_TS_ARCHS,
+    # Typed activation values
     ActivationConfig,
     GELU,
     GeGLU,
@@ -1916,11 +1917,16 @@ class _CutlassRunnerBase(MoERunner):
                 self._sm8x = body(self.config, self.device)
             self._sm8x.check_support()
 
-    @staticmethod
-    def _sm8x_body_class() -> Any:
-        """The ``grouped_gemm_runners_sm8x`` pipeline that runs this pair where the CUTLASS
-        module has no kernel for it (its ``_supported_archs``), or None."""
-        return None
+    # ``grouped_gemm_runners_sm8x`` pipeline class for archs without CUTLASS kernels.
+    _sm8x_body: ClassVar[Optional[str]] = None
+
+    @classmethod
+    def _sm8x_body_class(cls) -> Any:
+        if cls._sm8x_body is None:
+            return None
+        from . import grouped_gemm_runners_sm8x
+
+        return getattr(grouped_gemm_runners_sm8x, cls._sm8x_body)
 
     def __init__(self, config: MoEConfig, device: torch.device):
         super().__init__()
@@ -2186,7 +2192,6 @@ class _CutlassRunnerBase(MoERunner):
 
     def _ensure_workspace(self, num_tokens: int, hidden_size: int) -> None:
         if self._sm8x is not None:
-            # The pipeline's stage buffers, cached per token bucket.
             self._workspace = self._sm8x._ensure_workspace(num_tokens, hidden_size)
             self._workspace_cache = self._sm8x._workspace_cache
             return
@@ -2524,6 +2529,7 @@ class CutlassBf16Runner(_CutlassRunnerBase):
     supported_quant_variants = ((QuantFormat.BF16, QuantFormat.BF16),)
     supported_activation_classes = _CUTLASS_SEMANTIC_ACTIVATIONS
     _supported_archs = _CUTLASS_BF16_ARCHS
+    _sm8x_body = "Sm8xCutlassGroupedGemmBf16Runner"
     _weight_dtype = torch.bfloat16
     _use_w4_group_scaling = False
     _required_weight_keys = ("fc1_expert_weights", "fc2_expert_weights")
@@ -2547,12 +2553,6 @@ class CutlassBf16Runner(_CutlassRunnerBase):
             )
         self._validate_weight_storage((w1, w2))
         return [w1, w2]
-
-    @staticmethod
-    def _sm8x_body_class() -> Any:
-        from .grouped_gemm_runners_sm8x import Sm8xCutlassGroupedGemmBf16Runner
-
-        return Sm8xCutlassGroupedGemmBf16Runner
 
 
 class CutlassW4A16Runner(_CutlassRunnerBase):
@@ -2640,6 +2640,7 @@ class CutlassNvfp4Runner(_CutlassRunnerBase):
     supported_quant_variants = ((QuantFormat.NVFP4, QuantFormat.NVFP4),)
     supported_activation_classes = _CUTLASS_SEMANTIC_ACTIVATIONS
     _supported_archs = _CUTLASS_NVFP4_ARCHS
+    _sm8x_body = "Sm8xCutlassGroupedGemmNvfp4Runner"
     _x_dtype = torch.uint8
     _weight_dtype = torch.int64
     _act_sf_vec_size = 16
@@ -2752,12 +2753,6 @@ class CutlassNvfp4Runner(_CutlassRunnerBase):
             inputs[11],
         ]
 
-    @staticmethod
-    def _sm8x_body_class() -> Any:
-        from .grouped_gemm_runners_sm8x import Sm8xCutlassGroupedGemmNvfp4Runner
-
-        return Sm8xCutlassGroupedGemmNvfp4Runner
-
 
 class CutlassFp8PerTensorRunner(_CutlassRunnerBase):
     """Unified adapter for CUTLASS per-tensor FP8 fused MoE.
@@ -2775,6 +2770,7 @@ class CutlassFp8PerTensorRunner(_CutlassRunnerBase):
     supported_quant_variants = ((QuantFormat.FP8PerTensor, QuantFormat.FP8PerTensor),)
     supported_activation_classes = _CUTLASS_SEMANTIC_ACTIVATIONS
     _supported_archs = _CUTLASS_FP8_ARCHS
+    _sm8x_body = "Sm8xCutlassGroupedGemmFp8PerTensorRunner"
     _x_dtype = torch.float8_e4m3fn
     _weight_dtype = torch.float8_e4m3fn
     _required_weight_keys = (
@@ -2819,12 +2815,6 @@ class CutlassFp8PerTensorRunner(_CutlassRunnerBase):
 
     def _quant_scales(self, inputs: List[torch.Tensor]) -> List[torch.Tensor]:
         return list(inputs[6:10])
-
-    @staticmethod
-    def _sm8x_body_class() -> Any:
-        from .grouped_gemm_runners_sm8x import Sm8xCutlassGroupedGemmFp8PerTensorRunner
-
-        return Sm8xCutlassGroupedGemmFp8PerTensorRunner
 
 
 class CutlassFp8BlockRunner(_CutlassRunnerBase):
@@ -3172,6 +3162,7 @@ class CutlassMxfp8Mxfp4Runner(_CutlassRunnerBase):
     supported_quant_variants = ((QuantFormat.MXFP4, QuantFormat.MXFP8),)
     supported_activation_classes = _CUTLASS_SEMANTIC_ACTIVATIONS
     _supported_archs = _CUTLASS_MXFP8_MXFP4_ARCHS
+    _sm8x_body = "Sm8xCutlassGroupedGemmMxfp8Mxfp4Runner"
     _x_dtype = torch.float8_e4m3fn
     _weight_dtype = torch.int64
     _use_mxfp8_act_scaling = True
@@ -3254,12 +3245,6 @@ class CutlassMxfp8Mxfp4Runner(_CutlassRunnerBase):
             inputs[9],
         ]
 
-    @staticmethod
-    def _sm8x_body_class() -> Any:
-        from .grouped_gemm_runners_sm8x import Sm8xCutlassGroupedGemmMxfp8Mxfp4Runner
-
-        return Sm8xCutlassGroupedGemmMxfp8Mxfp4Runner
-
 
 class CutlassMxfp8Runner(_CutlassRunnerBase):
     """Unified adapter for CUTLASS MXFP8 x MXFP8 fused MoE.
@@ -3275,6 +3260,7 @@ class CutlassMxfp8Runner(_CutlassRunnerBase):
     supported_quant_variants = ((QuantFormat.MXFP8, QuantFormat.MXFP8),)
     supported_activation_classes = _CUTLASS_SEMANTIC_ACTIVATIONS
     _supported_archs = _CUTLASS_MXFP8_ARCHS
+    _sm8x_body = "Sm8xCutlassGroupedGemmMxfp8Runner"
     _x_dtype = torch.float8_e4m3fn
     _weight_dtype = torch.float8_e4m3fn
     _use_mxfp8_act_scaling = True
@@ -3346,12 +3332,6 @@ class CutlassMxfp8Runner(_CutlassRunnerBase):
 
     def _quant_scales(self, inputs: List[torch.Tensor]) -> List[torch.Tensor]:
         return [inputs[6], inputs[8], inputs[7], inputs[9]]
-
-    @staticmethod
-    def _sm8x_body_class() -> Any:
-        from .grouped_gemm_runners_sm8x import Sm8xCutlassGroupedGemmMxfp8Runner
-
-        return Sm8xCutlassGroupedGemmMxfp8Runner
 
 
 class CutlassW4A8Runner(_CutlassRunnerBase):
@@ -6110,9 +6090,8 @@ class _TrtllmRunnerBase(MoERunner):
             )
 
     def _attach_sm8x(self, arch: int) -> None:
-        """Attach the SM8x pipeline where ``arch`` runs it; a runner calls this once
-        its configuration and arch checks have passed. A repeated check keeps the
-        attached (and possibly built) pipeline."""
+        """Attach the SM8x pipeline where ``arch`` runs it, once a runner's checks
+        have passed; a repeated check keeps the (possibly built) pipeline."""
         body = self._sm8x_body_class()
         if body is not None and arch in body._supported_archs:
             if type(self._sm8x) is not body:
@@ -6120,8 +6099,7 @@ class _TrtllmRunnerBase(MoERunner):
             self._sm8x.check_support()
 
     def _sm8x_body_class(self) -> Any:
-        """The ``grouped_gemm_runners_sm8x`` pipeline that runs this runner where the trtllm-gen
-        kernels do not exist (its ``_supported_archs``), or None."""
+        """The ``grouped_gemm_runners_sm8x`` pipeline for archs without trtllm-gen."""
         return None
 
     def _build(self) -> None:
@@ -12117,7 +12095,7 @@ class CudnnGroupedGemmBf16Runner(_CudnnGroupedGemmRunnerBase):
     supported_quant_variants = ((QuantFormat.BF16, QuantFormat.BF16),)
     _x_dtype = torch.bfloat16
     _weight_dtype = torch.bfloat16
-    _supported_archs: ClassVar[tuple[int, ...]] = _CUDNN_GROUPED_GEMM_BF16_ARCHS
+    _supported_archs = _CUDNN_GROUPED_GEMM_BF16_ARCHS
     _required_weight_keys = ("fc1_expert_weights", "fc2_expert_weights")
     _expected_num_inputs = 5
 

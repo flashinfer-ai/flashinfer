@@ -644,7 +644,7 @@ def test_mm_fp4_per_token_alpha_rejected_by_other_backends(backend):
     """A backend without a per-row epilogue would apply alpha[0] to every row;
     the implementation must refuse the call instead of running it."""
     if get_compute_capability(torch.device("cuda"))[0] not in [8, 10, 11, 12]:
-        pytest.skip("nvfp4_quantize needs SM8x or SM100+.")
+        pytest.skip("nvfp4_quantize needs SM100+.")
     m, n, k = 16, 256, 256
     torch.manual_seed(0)
     _, _, a_fp4, a_s, b_fp4, b_s, alpha = _nvfp4_operands(m, n, k)
@@ -995,7 +995,7 @@ def test_mm_fp4_l2_policy_rule():
 def test_mm_fp4_pdl_waits_for_alpha(backend, m, n, k):
     cc = get_compute_capability(torch.device("cuda"))
     if cc[0] < 9 or not mm_fp4.is_backend_supported(backend, cc[0] * 10 + cc[1]):
-        pytest.skip(f"{backend} with PDL is not supported on SM{cc[0]}{cc[1]}")
+        pytest.skip(f"{backend} is not supported on SM{cc[0]}{cc[1]}")
     a = torch.randn([m, k], device="cuda", dtype=torch.bfloat16)
     b = torch.randn([n, k], device="cuda", dtype=torch.bfloat16)
     a_global_sf = (448 * 6) / a.float().abs().max()

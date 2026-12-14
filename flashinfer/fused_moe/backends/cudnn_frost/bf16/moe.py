@@ -47,9 +47,7 @@ from ..tuning import prepared_state, ranked_tactics
 
 _WEIGHT_KEYS = frozenset(("fc1_expert_weights", "fc2_expert_weights"))
 _TAG = "cudnn_frost-bf16-moe-v2"
-_UNSUPPORTED = (
-    "cuDNN Frost BF16 MoE kernels require SM80, SM86, SM87, SM89, SM107a or SM120a"
-)
+_UNSUPPORTED = "cuDNN Frost BF16 MoE kernels require SM8x, SM107a or SM120a"
 
 
 @functools.lru_cache(maxsize=None)

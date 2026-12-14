@@ -14,10 +14,7 @@ from itertools import product
 import torch
 
 from .....fused_moe.api import QuantFormat, RoutingInputMode
-from .....fused_moe.runners import (
-    MoERunner,
-    _validate_prerouted_inputs,
-)
+from .....fused_moe.runners import MoERunner, _validate_prerouted_inputs
 from .....utils import get_compute_capability
 from .. import runtime as common
 from ..activations import ACTIVATIONS, activation_name
@@ -51,10 +48,7 @@ _WEIGHT_KEYS = (
     "fc2_input_scale",
 )
 _TAG = "cudnn_frost-mxfp8_mxfp4-moe-v2"
-_UNSUPPORTED = (
-    "cuDNN Frost MXFP8 × MXFP4 MoE kernels require "
-    "SM80, SM86, SM87, SM89, SM107a or SM120a"
-)
+_UNSUPPORTED = "cuDNN Frost MXFP8 × MXFP4 MoE kernels require SM8x, SM107a or SM120a"
 
 
 @functools.lru_cache(maxsize=None)

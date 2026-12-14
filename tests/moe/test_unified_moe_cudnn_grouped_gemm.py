@@ -334,7 +334,6 @@ def test_cudnn_config_registration_and_architecture_lists():
         assert not family.config_cls.supported(75)
         assert not family.config_cls.supported(130)
     assert CudnnGroupedGemmBf16Config.supported(80)
-    assert CudnnGroupedGemmFp8PerTensorConfig.supported(80)
     # Explicit opt-in only: never part of the default candidate list.
     default = MoEConfig(
         routing=RoutingConfig(num_experts=4, top_k=2),

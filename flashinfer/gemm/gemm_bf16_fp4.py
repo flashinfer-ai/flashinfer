@@ -6,7 +6,7 @@ Backend implementation details live in respective submodules for cuDNN,
 CuTe DSL, and the source-built Blackwell kernels.
 """
 
-from typing import Literal, Optional, Tuple
+from typing import Literal, Optional, Tuple, get_args
 
 import torch
 
@@ -39,13 +39,6 @@ _Bf16Fp4Backend = Literal[
     "blackwell-tiled",
 ]
 _SourceBuiltBf16Fp4Backend = Literal["blackwell-native", "blackwell-tiled"]
-_BF16_FP4_BACKENDS = (
-    "cudnn",
-    "cute-dsl",
-    "cute-dsl-native",
-    "blackwell-native",
-    "blackwell-tiled",
-)
 
 
 def _check_mm_bf16_fp4_problem_size(
@@ -131,16 +124,15 @@ def _cute_dsl_bf16_fp4_requirement(
 ):
     major, minor = get_compute_capability(a.device)
     cc = major * 10 + minor
-    expected_dtypes: Tuple[torch.dtype, ...]
-    if major == 8:  # SM8x runs its own packed weights or either SM100+ layout
-        expected_dtypes = (torch.uint8, torch.int32)
-    elif _cute_dsl_uses_sm100_layout(major, minor):
-        expected_dtypes = (torch.uint8,)
-    else:
-        expected_dtypes = (torch.int32,)
-    if b.dtype not in expected_dtypes:
+    expected_dtype = (
+        torch.uint8
+        if major == 8 or _cute_dsl_uses_sm100_layout(major, minor)
+        else torch.int32
+    )
+    # SM8x runs its own packed weights or either SM100+ layout
+    if b.dtype != expected_dtype and not (major == 8 and b.dtype == torch.int32):
         raise ValueError(
-            f"cute-dsl bf16 x fp4 on SM{cc} expects the {expected_dtypes[0]} weight "
+            f"cute-dsl bf16 x fp4 on SM{cc} expects the {expected_dtype} weight "
             "returned by prepare_bf16_fp4_weights(..., backend='cute-dsl'); "
             f"got {b.dtype}."
         )
@@ -214,9 +206,8 @@ def prepare_bf16_fp4_weights(
             ``"blackwell-tiled"``. The ``"cute-dsl-native"``
             backend returns the original canonical buffers without preparation.
             On SM8x every backend returns the W4A16 packed weights: ``b`` uint8
-            ``(N, ceil(size / N))`` with the packed weights in its first ``size``
-            bytes, ``b_descale`` an empty ``float8_e4m3fn`` tensor and
-            ``alpha`` unchanged.
+            ``(N, ceil(size / N))`` holding them in its first ``size`` bytes, an
+            empty ``float8_e4m3fn`` ``b_descale`` and ``alpha`` unchanged.
         block_size: SF block size.  Always 16 for FP4.
 
     Returns:
@@ -251,7 +242,7 @@ def prepare_bf16_fp4_weights(
         if alpha.dtype != torch.float32:
             raise TypeError(f"alpha must be float32; got {alpha.dtype}")
     if (
-        backend in _BF16_FP4_BACKENDS
+        backend in get_args(_Bf16Fp4Backend)
         and b.is_cuda
         and get_compute_capability(b.device)[0] == 8
     ):

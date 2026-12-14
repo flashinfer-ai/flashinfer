@@ -1067,22 +1067,20 @@ def gen_all_modules(
         if has_sm80 and get_cuda_version() >= Version("12.8"):
             jit_specs.append(gen_fp4_quantization_sm80_module())
             jit_specs.append(gen_mxfp8_quantization_sm100_module("80"))
-        # The SM80 W4A16 BF16 and FP16 modules, each one for the SM80 and SM90 targets;
-        # their software conversions compile CUDA 12.8's E8M0 type
+            # float16/float32-output variants for the SM8x dense GEMMs
+            jit_specs.append(gen_w4a16_moe_sm80_module(out="f16"))
+            jit_specs.append(gen_w4a16_moe_sm80_module(out="f32"))
+        # SM80 W4A16 MoE (BF16, FP16) and FP4 routing; needs CUDA 12.8's E8M0
         if (has_sm80 or has_sm90) and get_cuda_version() >= Version("12.8"):
             jit_specs.append(gen_w4a16_moe_sm80_module())
             jit_specs.append(gen_w4a16_moe_sm80_module(f16=True))
             jit_specs.append(gen_trtllm_gen_routing_module())  # FP4 MoE routing
-        if has_sm80 and get_cuda_version() >= Version("12.8"):
-            # SM8x dense GEMMs' float16 and float32 outputs (the SM80 W4A16 GEMM2 writing them)
-            jit_specs.append(gen_w4a16_moe_sm80_module(out="f16"))
-            jit_specs.append(gen_w4a16_moe_sm80_module(out="f32"))
         if has_sm90:
             jit_specs.append(gen_gemm_sm90_module())
             # fp8 blockscale GEMM (SM90)
             jit_specs.append(gen_fp8_blockscale_gemm_sm90_module())
-            # Match the toolkit gate for the enabled stock block-scale op, and the
-            # software conversions compile CUDA 12.8's E8M0 type, as on SM80
+            # Match the toolkit gate for the enabled stock block-scale op.
+            # The software-conversion modules also need CUDA 12.8's E8M0 type.
             if get_cuda_version() >= Version("12.8"):
                 jit_specs.append(gen_fp8bs_gemm_decodem_sm90_module())
                 jit_specs.append(gen_fp4_quantization_sm90_module())

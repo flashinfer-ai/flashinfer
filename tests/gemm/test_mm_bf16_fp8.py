@@ -58,7 +58,7 @@ def _major() -> int:
 
 
 def _skip_unless_arch(tactic: str) -> None:
-    """Skip a case whose forced variant belongs to another architecture."""
+    """Skip a case whose forced variant belongs to the other architecture."""
     table = {10: _TACTICS_SM100, 9: _TACTICS_SM90}.get(_major(), [])
     if tactic not in table:
         pytest.skip(f"{tactic} is not a variant of this architecture")
@@ -66,10 +66,9 @@ def _skip_unless_arch(tactic: str) -> None:
 
 def _arch_tactic(sm90: str, sm100: str) -> str:
     """This architecture's forced variant of a case (SM8x has none: skip)."""
-    tactic = {9: sm90, 10: sm100}.get(_major())
-    if tactic is None:
+    if _major() not in (9, 10):
         pytest.skip("no forced variants on this architecture")
-    return tactic
+    return sm100 if _major() == 10 else sm90
 
 
 def _check_against_reference(out, act, w_fp8, scale, bias, tag):

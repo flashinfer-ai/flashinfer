@@ -477,9 +477,7 @@ def mm_bf16_fp8(
 
     Notes
     -----
-    Runs on Hopper (``sm_90a``) and Blackwell (``sm_100a`` / ``sm_103a``), and
-    on SM8x, which has no FP8 MMA, as the SM8x dense GEMM (the weight restored
-    exactly to the activation dtype, ``tactic=None`` only);
+    Runs on Hopper (``sm_90a``) and Blackwell (``sm_100a`` / ``sm_103a``);
     ``mm_bf16_fp8.is_compute_capability_supported(cc)`` answers for a device.  The
     kernels are CuTe-DSL, compiled on first use of each kernel variant a call
     resolves to (so the first call of a new configuration is slow), and are
@@ -487,6 +485,8 @@ def mm_bf16_fp8(
     the JIT workspace like every CuTe-DSL kernel, so a later process reloads
     instead of recompiling; ``FLASHINFER_DISABLE_JIT`` and
     ``FLASHINFER_CUTE_DSL_DISABLE_CACHE`` apply.
+    SM8x has no FP8 MMA: it runs the SM8x dense GEMM on the weight restored
+    exactly to ``bfloat16`` (``tactic=None`` only).
 
     Shapes and layout: ``K`` must be a multiple of 16 and ``N`` a multiple of
     8, both non-zero, and ``M`` (the product of ``a``'s leading dimensions,

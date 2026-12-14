@@ -1178,8 +1178,7 @@ def mm_bf16_fp4_trace_dispatch(**kwargs):
     canonical weight with linear 2-D scales. The explicit cute-dsl-native
     backend consumes the contiguous canonical 128x4 scale buffer directly. Pass as
     ``trace=mm_bf16_fp4_trace_dispatch`` to ``@flashinfer_api``.
-    SM8x prepares W4A16 packed weights with empty scales; they have no template yet, so
-    they resolve to None (tracing records nothing).
+    SM8x's W4A16 packed weights (empty scales) have no template: None, nothing traced.
     """
     b_descale = kwargs.get("b_descale")
     if b_descale is not None and b_descale.numel() == 0:

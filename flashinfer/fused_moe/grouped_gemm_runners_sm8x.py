@@ -1,15 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
-"""The CUTLASS and TRT-LLM FP8-family fused-MoE runners' semantics over the SM8x grouped
-GEMMs, on the architectures where the CUTLASS fused-MoE module has no kernel for the
-quantization pair or the TRT-LLM fused-MoE kernels do not exist.
-
-``_CutlassRunnerBase``, ``TrtllmFp8BlockRunner`` and ``TrtllmFp8PerTensorRunner``
-delegate to these: the cuDNN grouped-GEMM pipeline
-(``moe_sort`` -> ``moe_permute`` -> GEMM1 -> activation -> GEMM2 -> ``moe_unpermute``) with
-the ``fp8_dense_sm8x`` grouped GEMMs and the delegating runner's activation set and scale
-conventions.
-"""
+"""The CUTLASS and TRT-LLM FP8-family fused-MoE runners' semantics over the SM8x grouped GEMMs,
+where the CUTLASS module has no kernel for the quantization pair or the TRT-LLM kernels do not
+exist. ``_CutlassRunnerBase``, ``TrtllmFp8BlockRunner`` and ``TrtllmFp8PerTensorRunner``
+delegate here: the cuDNN grouped-GEMM pipeline (``moe_sort`` -> ``moe_permute`` -> GEMM1 ->
+activation -> GEMM2 -> ``moe_unpermute``) over the ``fp8_dense_sm8x`` grouped GEMMs."""
 
 import dataclasses
 import math
@@ -25,7 +20,7 @@ from ..gemm.fp8_dense_sm8x import (
     sm8x_grouped_mm_fp8,
     sm8x_grouped_mm_mxfp8,
 )
-from .api import ActivationType, MoEConfig, SwiGLUStep
+from .api import ActivationType, MoEConfig, RoutingInputMode, SwiGLUStep
 from .runners import (
     _check_moe_sort_limits,
     _CudnnGroupedGemmBlockScaleRunnerBase,
@@ -116,9 +111,8 @@ def cutlass_activation(
 
 
 class _Sm8xGroupedGemmRunnerBase(_CudnnGroupedGemmRunnerBase):
-    """A delegating runner's pipeline over the SM8x grouped GEMMs. Built and driven by
-    that runner, which checked the configuration and packed the inputs; only the
-    pipeline's own limits are checked here."""
+    """A delegating runner's pipeline over the SM8x grouped GEMMs; that runner checked the
+    configuration and packed the inputs, so only the pipeline's own limits are checked here."""
 
     _intermediate_alignment: ClassVar[int]
 
@@ -400,18 +394,16 @@ class Sm8xCutlassGroupedGemmMxfp8Mxfp4Runner(_Sm8xCutlassGroupedGemmMxfp8RunnerB
 
 
 class Sm8xFrostGroupedGemmMxfp8Runner(Sm8xCutlassGroupedGemmMxfp8Runner):
-    """``CudnnFrostMxfp8MoeRunner`` on SM8x: the CUTLASS pipeline with GEMM1's
-    descaled float32 output kept for the activation, as Frost fuses the activation
-    into its float32 accumulator."""
+    """``CudnnFrostMxfp8MoeRunner`` on SM8x: the CUTLASS pipeline with GEMM1's descaled float32
+    output kept for the activation, as Frost fuses the activation into its accumulator."""
 
     _gemm1_out_dtype = torch.float32
 
 
 class Sm8xFrostGroupedGemmMxfp8Mxfp4Runner(Sm8xCutlassGroupedGemmMxfp8Mxfp4Runner):
-    """``CudnnFrostMxfp8Mxfp4MoeRunner`` on SM8x: the CUTLASS pipeline's packed
-    inputs, with Frost's per-expert ``fc1_input_scale`` and ``fc2_input_scale``
-    scaling each GEMM's float32 output; GEMM1's stays float32 for the activation,
-    as Frost fuses the activation into its accumulator."""
+    """``CudnnFrostMxfp8Mxfp4MoeRunner`` on SM8x: the CUTLASS pipeline's packed inputs, with
+    Frost's per-expert ``fc1_input_scale`` and ``fc2_input_scale`` scaling each GEMM's float32
+    output; GEMM1's stays float32 for the activation, as Frost fuses it into its accumulator."""
 
     _gemm1_alpha_input = 7
     _gemm2_alpha_input = 8
@@ -525,9 +517,8 @@ class Sm8xCutlassGroupedGemmNvfp4Runner(
 
 
 class Sm8xFrostGroupedGemmNvfp4Runner(Sm8xCutlassGroupedGemmNvfp4Runner):
-    """``CudnnFrostNvfp4MoeRunner`` on SM8x: GEMM1's descaled float32 output stays
-    float32 for the activation, as Frost fuses the activation into its
-    accumulator."""
+    """``CudnnFrostNvfp4MoeRunner`` on SM8x: GEMM1's descaled float32 output stays float32 for
+    the activation, as Frost fuses the activation into its accumulator."""
 
     _gemm1_out_dtype = torch.float32
 
@@ -535,9 +526,8 @@ class Sm8xFrostGroupedGemmNvfp4Runner(Sm8xCutlassGroupedGemmNvfp4Runner):
 def _route_repeated_experts(
     layout: _GroupedGemmLayout, topk_ids: torch.Tensor
 ) -> _GroupedGemmLayout:
-    """``moe_sort`` gives a token one row per distinct expert and -1 to repeats;
-    the native kernels weight every assignment, so point each repeat at its
-    expert's row."""
+    """``moe_sort`` gives a token one row per distinct expert and -1 to repeats; the native
+    kernels weight every assignment, so point each repeat at its expert's row."""
     rows = layout.token_to_row
     same = topk_ids.unsqueeze(2) == topk_ids.unsqueeze(1)
     rows = torch.where(same, rows.unsqueeze(1), -1).amax(2)
@@ -636,7 +626,6 @@ class _Sm8xTrtllmGroupedGemmFp8RunnerBase(_Sm8xCutlassGroupedGemmRunnerBase):
         """Run the TRT-LLM runner's packed ``inputs`` (``MoeRunnerInputs.to_list()``) under
         its launch ``kwargs``: the finalized output ``inputs[0]``, or SM100's unfinalized
         ``[gemm2_out, expert_weights, expanded_idx_to_permuted_idx]``."""
-        from .api import RoutingInputMode
         from .core import _validate_routing_replay_out
         from .w4a16_moe_sm80 import _trtllm_routing_sm80
 

@@ -2,25 +2,23 @@
 # SPDX-License-Identifier: Apache-2.0
 """SM8x dense ``mm_bf16_fp4`` on the SM80 W4A16 MoE GEMM (``csrc/w4a16_moe_sm80.cu``).
 
-Every ``mm_bf16_fp4`` backend name keeps its SM100+ requirements and runs here on SM8x as the
-SM80 W4A16 GEMM2 of one expert: activation none, top-k 1, no finalize, the identity row map of
-the MoE prep (one expert keeps the entries in token order). A float16 (float32) output runs
-the BF16 module whose GEMM2 writes FP16 (``W4A16_SM80_OUT_F16``), rounded once from FP32 (FP32,
-``W4A16_SM80_OUT_F32``).
+Every ``mm_bf16_fp4`` backend name keeps its SM100+ requirements and runs here as the SM80 W4A16
+GEMM2 of one expert: activation none, top-k 1, no finalize, the MoE prep's identity row map. A
+float16 (float32) output runs the BF16 module whose GEMM2 writes FP16 (``W4A16_SM80_OUT_F16``),
+rounded once from FP32 (FP32, ``W4A16_SM80_OUT_F32``).
 
-``prepare_bf16_fp4_weights`` on SM8x returns the packed weights of every backend: ``b`` uint8
+``prepare_bf16_fp4_weights`` on SM8x returns every backend's packed weights: ``b`` uint8
 ``[N, ceil(size / N)]`` whose first ``size`` bytes are the packed weights, ``b_descale`` an empty
 float8_e4m3fn tensor, ``alpha`` unchanged. ``mm_bf16_fp4`` also takes each backend's SM100+
-format (``cute-dsl-native``'s canonical weight among them) and builds its packed weights per call.
+format (``cute-dsl-native``'s canonical weight among them) and packs per call.
 
-``mm_fp4`` (NVFP4 or MXFP4 operands) runs on SM8x for every backend as the prep's exact BF16
-restore of ``a`` and the dense GEMM ``gemm_fp4``, which reads the ``[N, K/2]`` weight and its
-128x4-swizzled scales as given, with a scalar or per-token ``alpha``. For MXFP4 the restore
-leaves out ``a``'s E8M0 scales, which ``gemm_fp4`` applies with ``b``'s per 32-value block.
-The ``trtllm`` backend's ``b`` and ``b_descale`` (``nvfp4_quantize(do_shuffle=True)``) are read
-in their row shuffle, and an 8x4-swizzled ``a_descale`` is restored as such.
-``mm_nvfp4_svdquant`` runs the same GEMM into FP32 and adds the low-rank term there, rounded
-once to ``out``.
+``mm_fp4`` (NVFP4 or MXFP4) runs on SM8x for every backend as the prep's exact BF16 restore of
+``a`` and the dense GEMM ``gemm_fp4``, which reads the ``[N, K/2]`` weight and its 128x4-swizzled
+scales as given, with a scalar or per-token ``alpha``. MXFP4's restore leaves out ``a``'s E8M0
+scales, which ``gemm_fp4`` applies with ``b``'s per 32-value block. ``trtllm``'s ``b`` and
+``b_descale`` (``nvfp4_quantize(do_shuffle=True)``) are read in their row shuffle; an 8x4-swizzled
+``a_descale`` is restored as such. ``mm_nvfp4_svdquant`` runs the same GEMM into FP32 and adds
+the low-rank term there, rounded once to ``out``.
 """
 
 import functools
@@ -54,9 +52,8 @@ from ..utils import get_compute_capability, get_device_sm_count
 # (row tile, GEMM2 variant) of the MoE tactics, GEMM1's variant dropped
 _TACTICS = tuple(dict.fromkeys((r, g2) for r, _, g2 in W4A16_SM80_TACTICS))
 _DEFAULT_TACTIC = (64, 0)
-# SM86 and SM89, whose 16-bit dense GEMMs are tuned between summing each k128 in FP16 and
-# in FP32 (GeForce runs the FP32-accumulate HMMA at half the FP16-accumulate rate, the
-# professional parts at the same rate)
+# SM86 and SM89: 16-bit dense GEMMs are tuned between summing each k128 in FP16 and in FP32
+# (GeForce runs FP32-accumulate HMMA at half the FP16 rate, the professional parts at the same)
 _F16_ACC_CCS = ((8, 6), (8, 9))
 
 _ones_cache: dict = {}
@@ -84,10 +81,16 @@ def _bytes(t: torch.Tensor) -> torch.Tensor:
     return t if t.dtype == torch.uint8 else t.view(torch.uint8)
 
 
+def _gemm_target(out: torch.Tensor, m: int, n: int) -> torch.Tensor:
+    """``out`` if the GEMM can write it (N % 8 == 0, contiguous, 16 B aligned), else a pad."""
+    if n % 8 == 0 and out.is_contiguous() and out.data_ptr() % 16 == 0:
+        return out
+    return torch.empty((m, _pad(n, 8)), dtype=out.dtype, device=out.device)
+
+
 def _flat_bytes(t: torch.Tensor) -> torch.Tensor:
-    """``t``'s bytes in storage order as a flat uint8 alias (no copy). A strided view must
-    cover one dense block (the 6-D scale view of the SM10x cute-dsl prep), read from its
-    first element."""
+    """``t``'s bytes in storage order as a flat uint8 alias (no copy); a strided view must cover
+    one dense block (the 6-D scale view of the SM10x cute-dsl prep)."""
     if t.is_contiguous():
         return _bytes(t).reshape(-1)
     if (
@@ -216,11 +219,6 @@ def check_sm8x_blackwell_prepared_weight(
     return True
 
 
-# ---------------------------------------------------------------------------------------------
-# Packed weights from each backend's format
-# ---------------------------------------------------------------------------------------------
-
-
 def _unswizzle(b_descale: torch.Tensor, n: int, k_sf: int) -> torch.Tensor:
     """Linear ``(N, K_sf)`` uint8 scales of a 128x4-swizzled buffer (1-D, 2-D or the 6-D view)."""
     from .gemm_bf16_fp4 import _unswizzle_sf_128x4
@@ -335,11 +333,6 @@ def _call_prepared_weight(
         .view(torch.uint8)
     )
     return _pack_sm80_weights(_unpack_tiled(b, n, k), sf), n
-
-
-# ---------------------------------------------------------------------------------------------
-# Prep and GEMM
-# ---------------------------------------------------------------------------------------------
 
 
 def sm8x_prepare_bf16_fp4_weights(
@@ -486,12 +479,7 @@ def sm8x_mm_bf16_fp4(
         a = a.clone()
     if alpha is None:
         alpha = _ones(a.device)
-    direct = n % 8 == 0 and out.is_contiguous() and out.data_ptr() % 16 == 0
-    target = (
-        out
-        if direct
-        else torch.empty((m, _pad(n, 8)), dtype=out.dtype, device=a.device)
-    )
+    target = _gemm_target(out, m, n)
     from .gemm_bf16_fp4_cudnn import _BF16_FP4_TUNING_CONFIG
 
     runner = Sm8xBf16Fp4Runner(("mm_bf16_fp4", backend), n)
@@ -500,14 +488,9 @@ def sm8x_mm_bf16_fp4(
         "bf16_fp4_gemm", [runner], _BF16_FP4_TUNING_CONFIG, inputs
     )
     chosen(inputs=inputs, tactic=tactic)
-    if not direct:
+    if target is not out:
         out.copy_(target[:, :n])
     return out
-
-
-# ---------------------------------------------------------------------------------------------
-# mm_fp4 (NVFP4 x NVFP4, MXFP4 x MXFP4)
-# ---------------------------------------------------------------------------------------------
 
 
 @functools.cache
@@ -550,10 +533,10 @@ def _run_fp4(
     swizzled), then the dense GEMM (``gemm_fp4``) reads ``b`` and its 128x4-swizzled scales as
     given (MXFP4: and ``a``'s; ``shuffled``: both in the trtllm row shuffle). ``split`` > 1
     (NVFP4, unshuffled, K % 128 == 0): each output tile's K is split over ``split`` CTAs, whose
-    FP32 partial sums the tile's last CTA adds in split order (``gemm_fp4_split_k``). One host call
-    (``mm_fp4``) takes the operands as given and runs both. ``workspace``: the current stream's
-    byte buffer that holds their scratch, when it is large enough (else the allocator's).
-    ``f16_acc``: an FP16 output of unshuffled NVFP4 operands sums each k128 in FP16."""
+    FP32 partial sums the tile's last CTA adds in split order (``gemm_fp4_split_k``). One host
+    call takes the operands as given and runs both. ``workspace``: the current stream's byte
+    buffer for their scratch if large enough. ``f16_acc``: an FP16 output of unshuffled NVFP4
+    operands sums each k128 in FP16."""
     m = int(a.shape[0])
     if m == 0:
         return
@@ -577,15 +560,8 @@ def _run_fp4(
     asf = _flat_bytes(a_descale)
     if asf.data_ptr() % 4:
         asf = asf.clone()
-    # the GEMM writes an output of N % 8 == 0 columns, contiguous and 16 B aligned; else a
-    # padded copy
     n = int(b.shape[1])
-    direct = n % 8 == 0 and out.is_contiguous() and out.data_ptr() % 16 == 0
-    target = (
-        out
-        if direct
-        else torch.empty((m, _pad(n, 8)), dtype=out.dtype, device=a.device)
-    )
+    target = _gemm_target(out, m, n)
     if not module.mm_fp4(a, w.t(), asf, sf, alpha, target, *args):
         raise RuntimeError("mm_fp4 on SM8x: normalized operands were not taken")
     if target is not out:
@@ -593,6 +569,20 @@ def _run_fp4(
 
 
 _FP4_SPLITS = tuple(range(2, 17))
+
+
+def _tactics(device: torch.device, m: int, k: int, n: int, splittable) -> List:
+    """The row tiles, then with ``splittable`` and K % 128 == 0 the (row tile, split) pairs
+    whose CTAs fit 8 per SM."""
+    tactics: List = [8, 16, 32, 64]
+    if splittable and k % 128 == 0 and m != 0:
+        ctas = 8 * get_device_sm_count(device)
+        for r in (8, 16, 32, 64):
+            tiles = -(-m // r) * -(-n // 128)
+            tactics += [
+                (r, s) for s in _FP4_SPLITS if s <= k // 128 and tiles * s <= ctas
+            ]
+    return tactics
 
 
 class Sm8xMmFp4Runner(TunableRunner):
@@ -629,18 +619,14 @@ class Sm8xMmFp4Runner(TunableRunner):
         )
 
     def get_valid_tactics(self, inputs, profile: OptimizationProfile) -> List:
-        tactics: List = [8, 16, 32, 64]
         a, b = inputs[0], inputs[1]
-        m, k, n = int(a.shape[0]), 2 * int(a.shape[1]), int(b.shape[1])
-        if not inputs[8] or self.shuffled or k % 128 or m == 0:
-            return tactics
-        ctas = 8 * get_device_sm_count(a.device)
-        for r in (8, 16, 32, 64):
-            tiles = -(-m // r) * -(-n // 128)
-            tactics += [
-                (r, s) for s in _FP4_SPLITS if s <= k // 128 and tiles * s <= ctas
-            ]
-        return tactics
+        return _tactics(
+            a.device,
+            int(a.shape[0]),
+            2 * int(a.shape[1]),
+            int(b.shape[1]),
+            inputs[8] and not self.shuffled,
+        )
 
     def forward(self, inputs, tactic=-1, do_preparation=False, **kwargs):
         a, b, a_descale, b_descale, alpha, _, out = inputs[:7]
@@ -716,8 +702,8 @@ def sm8x_mm_fp4_runners(
     return [_runner(use_shuffled_weight, use_8x4_sf_layout, False)]
 
 
-@functools.cache
-def _nvfp4_svdquant_tuning() -> TuningConfig:
+def _row_tuning(*constraints: ConstraintSpec) -> TuningConfig:
+    """Input 0's rows bucketed, ``constraints`` sizing the other inputs from them."""
     from ..fused_moe.utils import (
         get_hybrid_num_tokens_buckets,
         map_to_hybrid_bucket_uncapped,
@@ -729,10 +715,15 @@ def _nvfp4_svdquant_tuning() -> TuningConfig:
                 (0,), (0,), get_hybrid_num_tokens_buckets, map_to_hybrid_bucket_uncapped
             ),
         ),
-        constraint_specs=(
-            ConstraintSpec(2, 0, lambda s: _pad(s[0][0], 128) * _pad(s[0][1] // 8, 4)),
-            ConstraintSpec(6, 0, lambda s: s[0][0]),
-        ),
+        constraint_specs=constraints,
+    )
+
+
+@functools.cache
+def _nvfp4_svdquant_tuning() -> TuningConfig:
+    return _row_tuning(
+        ConstraintSpec(2, 0, lambda s: _pad(s[0][0], 128) * _pad(s[0][1] // 8, 4)),
+        ConstraintSpec(6, 0, lambda s: s[0][0]),
     )
 
 
@@ -773,13 +764,11 @@ def sm8x_mm_nvfp4_svdquant(
     out.copy_(acc)
 
 
-# mm_fp4 with the activation quantize in the dense prep ---------------------------------------
 @functools.cache
 def _quantize_a_module(dtype: torch.dtype, f16_acc: bool, nvfp4_4over6_config):
-    """The module whose dense prep quantizes a 16-bit ``a`` under the 4over6 ``nvfp4_4over6_config``
-    (fp4_quantize's software converter) and restores it: FP16, the FP16 module (FP16 output;
-    ``f16_acc``: the FP16-accumulate one); BF16, the BF16 module (``f16_acc``: the
-    FP16-accumulate one that restores ``a`` to FP16 and writes BF16)."""
+    """The module whose dense prep quantizes a 16-bit ``a`` under ``nvfp4_4over6_config``
+    (fp4_quantize's software converter) and restores it: the FP16 or BF16 module, or with
+    ``f16_acc`` the FP16-accumulate one (for BF16: restores ``a`` to FP16, writes BF16)."""
     if dtype == torch.float16:
         if f16_acc:
             return _f16acc_module(nvfp4_4over6_config)
@@ -813,18 +802,10 @@ class Sm8xMmFp4QuantizeARunner(Sm8xMmFp4Runner):
         )
 
     def get_valid_tactics(self, inputs, profile: OptimizationProfile) -> List:
-        tactics: List = [8, 16, 32, 64]
         a, b = inputs[0], inputs[1]
-        m, k, n = int(a.shape[0]), int(a.shape[1]), int(b.shape[1])
-        if k % 128 or m == 0:
-            return tactics
-        ctas = 8 * get_device_sm_count(a.device)
-        for r in (8, 16, 32, 64):
-            tiles = -(-m // r) * -(-n // 128)
-            tactics += [
-                (r, s) for s in _FP4_SPLITS if s <= k // 128 and tiles * s <= ctas
-            ]
-        return tactics
+        return _tactics(
+            a.device, int(a.shape[0]), int(a.shape[1]), int(b.shape[1]), True
+        )
 
     def forward(self, inputs, tactic=-1, do_preparation=False, **kwargs):
         a, b, gs, b_descale, alpha, _, out = inputs[:7]
@@ -860,10 +841,9 @@ def sm8x_mm_fp4_quantize_a(
     nvfp4_4over6: Optional[NVFP44Over6Config] = _UNSET,
 ) -> torch.Tensor:
     """``mm_fp4(*fp4_quantize(a, a_global_scale, nvfp4_4over6=nvfp4_4over6), b, b_descale,
-    alpha, a.dtype)`` on SM8x with the quantize in the dense prep (no separate node): ``a``
-    FP16 or BF16 ``[M, K]`` contiguous, ``a_global_scale`` FP32 [1], ``b`` ``[K/2, N]`` uint8
-    (the transposed weight), ``b_descale`` 128x4-swizzled bytes; ``nvfp4_4over6`` resolved as
-    ``fp4_quantize`` resolves it."""
+    alpha, a.dtype)`` on SM8x with the quantize in the dense prep: ``a`` FP16 or BF16 ``[M, K]``
+    contiguous, ``a_global_scale`` FP32 [1], ``b`` ``[K/2, N]`` uint8 (the transposed weight),
+    ``b_descale`` 128x4-swizzled bytes; ``nvfp4_4over6`` resolved as ``fp4_quantize`` does."""
     nvfp4_4over6_config = resolve_nvfp4_4over6(nvfp4_4over6)
     m, n = int(a.shape[0]), int(b.shape[1])
     out = torch.empty((m, n), dtype=a.dtype, device=a.device)

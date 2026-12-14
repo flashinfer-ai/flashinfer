@@ -116,8 +116,7 @@ inline __device__ void quantizeAndStore(QuantT* dstPtr, uint4 vec, T const clamp
 __device__ __forceinline__ uint32_t fp32_to_e2m1_sw(float x) {
   uint32_t const bits = __float_as_uint(x);
   uint32_t const mag = bits & 0x7FFFFFFFu;
-#if defined(FLASHINFER_FP4_SOFTWARE_CVT_FFMA)  // FMA-based code; opt-in per module (the SM80 W4A16
-                                               // modules)
+#if defined(FLASHINFER_FP4_SOFTWARE_CVT_FFMA)  // FMA-based; opt-in per module (SM80 W4A16)
   uint32_t const lowc =
       __float_as_uint(__fmaf_rn(__uint_as_float(mag), 2.f, 8388608.f)) - 0x4B000000u;
   uint32_t const q = ((mag + 0x1FFFFFu + (mag >> 22 & 1u)) >> 22) - 252u;
@@ -139,8 +138,7 @@ __device__ __forceinline__ float nvfp4_quantize_mul(float a, float b) {
   return result;
 }
 
-// Below SM89: __nv_fp8_e4m3(x).__x and its float value, bit for bit, without the double and half
-// emulation.
+// Below SM89: bit-exact __nv_fp8_e4m3(x).__x and its float, without the double and half emulation.
 __device__ __forceinline__ uint8_t fp32_to_e4m3_sw(float x) {
   uint32_t const bits = __float_as_uint(x), mag = bits & 0x7FFFFFFFu;
   if (mag > 0x7F800000u) return 0x7Fu;
@@ -715,6 +713,7 @@ __device__ std::conditional_t<CVT_ELTS_PER_THREAD == 16, uint64_t, uint32_t> cvt
     uint64_t const e2m1Bits6 = static_cast<uint64_t>(e2m1Vec6);
     float error4 = 0.0f;
     float error6 = 0.0f;
+
     // Below SM100 in software, each element's errors are kept and added up after the loop.
     [[maybe_unused]] float errors4[CVT_ELTS_PER_THREAD], errors6[CVT_ELTS_PER_THREAD];
     auto const addError = [](float& error, [[maybe_unused]] float& kept, float elementError) {

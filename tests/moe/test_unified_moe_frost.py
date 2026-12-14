@@ -502,14 +502,11 @@ def frost_case(request):
     return _make_frost_case(request.param)
 
 
-_SM8X = ((8, 0), (8, 6), (8, 7), (8, 9))
-
-
 def _make_frost_case(dtype, geometry=(64, 2048, 1408, 6), frost_kernels=False):
     supported = ((10, 7), (12, 0))
     if dtype in ("bf16", "mxfp8", "mxfp8_mxfp4", "nvfp4") and not frost_kernels:
         # SM8x runs these forwards on the CUTLASS runners.
-        supported += _SM8X
+        supported += ((8, 0), (8, 6), (8, 7), (8, 9))
     if (
         not torch.cuda.is_available()
         or torch.cuda.get_device_capability() not in supported
@@ -523,7 +520,7 @@ def _make_frost_case(dtype, geometry=(64, 2048, 1408, 6), frost_kernels=False):
     try:
         if torch.cuda.get_device_capability() == (10, 7):
             require_moe_assembler()
-        if torch.cuda.get_device_capability() not in _SM8X:
+        if torch.cuda.get_device_capability()[0] != 8:
             require_graph_resource_retention()
     except NotImplementedError as exc:
         pytest.skip(str(exc))

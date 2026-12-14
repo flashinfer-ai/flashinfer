@@ -245,9 +245,9 @@ def grouped_mm_fp8(
     out_dtype : torch.dtype
         Output data type.  ``torch.bfloat16`` (default) or ``torch.float16``, ``torch.float32``.
     backend : str
-        Backend selector.  Currently only ``"cudnn"`` is supported (on SM80 / SM86 /
-        SM87, which have no cuDNN FP8, the SM8x dense FP8 GEMM with ``K % 16 == 0``
-        and no execution plans).
+        Backend selector.  Currently only ``"cudnn"`` is supported.
+        SM80 / SM86 / SM87 have no cuDNN FP8: they run the SM8x dense FP8 GEMM
+        (``K % 16 == 0``, no execution plans).
     tactic : int
         cuDNN execution plan index.  ``-1`` (default) uses the heuristic-best
         plan.  Non-negative values select a specific plan.
@@ -396,9 +396,9 @@ def grouped_mm_mxfp8(
     out_dtype : torch.dtype
         Output data type.  ``torch.bfloat16`` (default) or ``torch.float16``, ``torch.float32``.
     backend : str
-        Backend selector.  Currently only ``"cudnn"`` is supported (on SM80 / SM86 /
-        SM87 / SM89, which have no cuDNN block-scaled grouped GEMM, the SM8x dense
-        MXFP8 GEMM with ``K % 32 == 0`` and no execution plans).
+        Backend selector.  Currently only ``"cudnn"`` is supported.
+        SM80 / SM86 / SM87 / SM89 have no cuDNN block-scaled grouped GEMM: they run
+        the SM8x dense MXFP8 GEMM (``K % 32 == 0``, no execution plans).
     tactic : int
         cuDNN execution-plan index.  ``-1`` (default) uses the heuristic-best
         plan; non-negative values select a specific plan.
@@ -569,9 +569,9 @@ def grouped_mm_fp4(
         ``float8_e4m3fn`` scales) and ``32`` selects MXFP4 (with ``uint8``
         scales).  Defaults to ``16``.
     backend : str
-        Backend selector.  Currently only ``"cudnn"`` is supported (on SM80 / SM86 /
-        SM87 / SM89, which have no cuDNN block-scaled grouped GEMM, the SM8x dense
-        FP4 GEMM with ``K % 32 == 0`` and no execution plans).
+        Backend selector.  Currently only ``"cudnn"`` is supported.
+        SM80 / SM86 / SM87 / SM89 have no cuDNN block-scaled grouped GEMM: they run
+        the SM8x dense FP4 GEMM (``K % 32 == 0``, no execution plans).
     tactic : int
         cuDNN execution-plan index.  ``-1`` (default) uses the heuristic-best
         plan; non-negative values select a specific plan.

@@ -1036,9 +1036,7 @@ def mm_nvfp4_svdquant(
 
     On SM100/SM103, CUTLASS and the ``"cake"`` backend fuse the block-scaled
     NVFP4 residual GEMM with the rank-r
-    BF16 LoRA-up correction and optional bias; on SM80/SM86/SM87/SM89 CUTLASS runs
-    the NVFP4 GEMM into FP32 and adds the correction and bias there, rounded once.
-    On SM120/SM121, ``"cute-dsl"`` fuses the
+    BF16 LoRA-up correction and optional bias. On SM120/SM121, ``"cute-dsl"`` fuses the
     correction and bias into the b12x CuTe DSL kernel's FP32 accumulator epilogue, while
     ``"cute-dsl-unfused"`` retains the compositional implementation as a
     differential oracle and optional autotuning candidate. The LoRA rank ``r`` is inferred
@@ -1046,6 +1044,8 @@ def mm_nvfp4_svdquant(
     be a positive multiple of 32 (ranks 32-128 are validated). ``1/alpha`` must be folded
     into ``l1`` by the caller (``l1 = svdquant_lora_b / alpha``), so both backends yield
     the correction at its original scale.
+    On SM80/SM86/SM87/SM89, CUTLASS runs the NVFP4 GEMM into FP32 and adds the
+    correction and bias there, rounded once.
 
     Parameters
     ----------
@@ -1292,10 +1292,10 @@ def nvfp4_quantize_smooth(
     r"""Smooth + NVFP4 quantization: ``(xq, sf) = nvfp4-quantize(x * pre_quant_scale)``.
 
     The SM100/SM103 CUTLASS backend applies the SVDQuant per-input-channel smoothing scale
-    and NVFP4-quantizes in one pass; on SM80/SM86/SM87/SM89 it quantizes the BF16 product
-    ``x * pre_quant_scale``. The SM120/SM121 CuTe DSL backend also
+    and NVFP4-quantizes in one pass. The SM120/SM121 CuTe DSL backend also
     applies smoothing inside the NVFP4 quantizer, avoiding a BF16 intermediate.
     Both use ue4m3 block scales, the 128x4 swizzled layout, and SF vector size 16.
+    On SM80/SM86/SM87/SM89 it quantizes the BF16 product ``x * pre_quant_scale``.
 
     Parameters
     ----------

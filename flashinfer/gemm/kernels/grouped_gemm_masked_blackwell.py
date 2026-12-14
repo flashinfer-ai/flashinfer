@@ -3551,7 +3551,7 @@ def get_cute_dsl_compiled_masked_gemm_kernel(
 ) -> Callable:
     if sm_version in ("sm_80", "sm_86", "sm_87", "sm_89"):
         problem = dict(locals())
-        from ..grouped_gemm_masked_sm8x import (
+        from .grouped_gemm_masked_sm8x import (
             sm8x_get_cute_dsl_compiled_masked_gemm_kernel,
         )
 

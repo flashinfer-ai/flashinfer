@@ -1,11 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
-"""SM80 W4A16 MoE for NVFP4 and MXFP4 weights below SM100 (SM80 to SM90): the
-``csrc/w4a16_moe_sm80.cu`` module loader, the epilogue extensions, the tactic runner, the SM80 W4A16
-MoE and the routing and gate bodies of ``trtllm_fp4_block_scale_moe``,
-``trtllm_fp4_block_scale_routed_moe`` and ``cutlass_fused_moe`` that ``core`` delegates to on these
-architectures.
-"""
+"""SM80 W4A16 MoE for NVFP4 and MXFP4 weights below SM100: the ``csrc/w4a16_moe_sm80.cu`` loader,
+tactic runner and the bodies of the flat trtllm / cutlass MoE APIs that ``core`` delegates to."""
 
 import functools
 import torch
@@ -65,9 +61,8 @@ class _Sm80EpilogueExt:
     linear then gate) and ``bias2`` [E, H], FP32, BF16 or FP16, times alpha1 / alpha2 if
     ``bias_alpha``; ``lora`` BF16 [tokens * top_k, 2I] (linear then gate) added before the
     activation; ``rw`` [tokens, top_k] GEMM1's output times its routing weight (FP32, BF16 or
-    FP16); ``act_out``
-    BF16 [tokens * top_k, I] receives the activation (before ``rw``); ``up`` FP32 [E] the gated
-    linear half's own alpha (alpha1 [E, 2]); ``fc2_out`` per token SM100's
+    FP16); ``act_out`` BF16 [tokens * top_k, I] receives the activation (before ``rw``); ``up``
+    FP32 [E] the gated linear half's own alpha (alpha1 [E, 2]); ``fc2_out`` per token SM100's
     ``fc2_input_out`` as uint8 [entries, I' / 2], [entries, I' / 16] and FP32 [entries] (I' >= I;
     not in the key: the autotuner's runs drop it); ``x_fmt`` 1, 2, 3 an MXFP8, FP8 (its scale in
     alpha1) or MXFP4 ``x`` (uint8) under E8M0 ``x_scale`` per 32, restored by the prep; ``fq`` 1,
@@ -146,9 +141,8 @@ class _Sm80EpilogueExt:
 _SM80_NO_EPILOGUE_EXT = (None,) * 3 + (0.0,) * 3 + (0, None, False) + (None,) * 4
 
 
-_W4A16_SM80_PER_TOKEN_TACTICS = W4A16_SM80_TACTICS[
-    :4
-]  # per token: the base tiles 8 to 64
+# per token: the base tiles 8 to 64
+_W4A16_SM80_PER_TOKEN_TACTICS = W4A16_SM80_TACTICS[:4]
 
 
 def _check_sm80_device(x: torch.Tensor, *given: Any) -> None:
@@ -224,9 +218,8 @@ def _w4a16_moe_sm80(
         ext = replace(ext or _Sm80EpilogueExt(ActivationType.Swiglu), up=up)
     # 16-bit input under per-expert global scales: quantized per entry, GEMM1 reading entry rows
     pe = dq and not codes and not xf and x_scale.numel() > 1
-    if slot_experts is not None and (
-        row_tile >= 64 or not dq or pe
-    ):  # the prep's slots: R < 64
+    # the prep's slots: R < 64
+    if slot_experts is not None and (row_tile >= 64 or not dq or pe):
         topk_ids = slot_experts.index_select(0, topk_ids.view(-1)).view_as(topk_ids)
         slot_experts = None
     inter = intermediate_size
@@ -312,9 +305,8 @@ def _w4a16_moe_sm80(
         *((None,) * 5 if num is None else (alphas, *num, *den)),
     )  # fmt: skip
     blocked = blocked.view(rows, inter)
-    fq = (
-        (None, None) if pt else (fc2_scale, fc2_den)
-    )  # per token: GEMM2's scales by row_quant
+    # per token: GEMM2's scales by row_quant
+    fq = (None, None) if pt else (fc2_scale, fc2_den)
     m1.gemm(
         r1, alpha1, act, meta, rowmap, blocked, row_tile, 1 if gated else 2,
         1 if pe else top_k, n1, hidden, inter, max_blocks, gemm1, *fq, None, None, None, None,
@@ -462,9 +454,8 @@ class _W4A16Sm80Runner(TunableRunner):
     def get_cache_key_extras(self, inputs) -> tuple:  # a module each
         ext = None if self.ext is None else self.ext.key()
         out = None if inputs[7] is None else inputs[7].dtype
-        a1 = (
-            inputs[8] if len(inputs) > 8 else None
-        )  # per expert: the prep's rows per entry
+        # per expert: the prep's rows per entry
+        a1 = inputs[8] if len(inputs) > 8 else None
         pe = a1 is not None and a1.dtype == torch.float32 and a1.numel() > 1
         return (
             nvfp4_4over6_cache_key(self.nvfp4_4over6_config),
@@ -582,30 +573,20 @@ def _trtllm_routing_sm80(
 def _trtllm_fp4_sm80_moe(
     a, ids, weights, slot_experts=None, tactic=None
 ) -> List[torch.Tensor]:
-    """The TRT-LLM FP4 MoE below SM100, on the packed weights of ``prepare_sm80_nvfp4_weights`` in
-    the weight-scale slots, for ``a`` the arguments of ``trtllm_fp4_block_scale_routed_moe``
-    (or ``trtllm_fp4_block_scale_moe``) and the global expert ``ids`` with their ``weights``
-    (or slots with ``slot_experts``). The hidden states are NVFP4 (linear E4M3 block scales;
-    with ``per_token_scale`` per token), BF16 for BF16 activations, or BF16 quantized as they
-    are routed under ``hidden_states_scale`` (FP32 [1]; per token, ``per_token_scale``
-    receives the token scales). GEMM1's output is quantized under ``output1_scale_scalar``
-    (over ``output1_scale_gate_scalar`` when gated but SiTU, as on SM100). With NVFP4 activations
-    the biases and the SiTU / SwigluStep limits are in accumulator units, as on SM100 (the
-    limits in output units with ``_out_limits``, as ``Sm80Nvfp4Runner`` passes its view's). On the
-    packed weights of ``prepare_sm80_mxfp4_weights`` (their global scales in the scalars as NVFP4's:
-    ``output1_scale_gate_scalar`` [E] or [E, 2] linear then gate, a gated ``output1_scale_scalar``
-    with the gate half's) the hidden states are also MXFP8 (``float8_e4m3fn`` under linear E8M0
-    scales) or FP8 per tensor (its scale in the scalars), GEMM2's input MXFP8 or FP8 as on
-    SM100, and the biases and limits in output units. With ``gemm1_lora_delta``
-    the activation (BF16, (token, k) order, as GEMM2's rows) is appended to the return list.
-    With ``valid_hidden_size`` / ``valid_intermediate_size`` the packed weights are of the valid
-    (unpadded) weights and the rest is padded as on SM100: the hidden states, biases and delta are
-    read at their valid columns, the finalized output is ``valid_hidden_size`` wide, and GEMM2's
-    rows and the activation are zero-padded; without them a finalized ``output`` narrower than
-    the hidden size receives its leading columns. Per token ``fc2_input_out`` receives GEMM2's
-    input as on SM100. With ``_input_scales`` (``Sm80Nvfp4Runner``'s GEMM1 and GEMM2 input
-    scales, FP32 [1]) the gate and GEMM2 scalars are the weights' global scales and
-    ``output1_scale_scalar`` GEMM2's input scale, the alphas divided by the prep each call."""
+    """The TRT-LLM FP4 MoE below SM100 on ``prepare_sm80_nvfp4_weights`` (or ``_mxfp4_``) packed weights
+    in the weight-scale slots; ``a``: the arguments of ``trtllm_fp4_block_scale_(routed_)moe``, with
+    global expert ``ids`` and ``weights`` (or slots with ``slot_experts``). Hidden states: NVFP4 (linear
+    E4M3 scales; per token with ``per_token_scale``), BF16 (quantized as routed under
+    ``hidden_states_scale`` FP32 [1]; per token ``per_token_scale`` receives the scales), or with MXFP4
+    weights MXFP8 / FP8 per tensor. GEMM1's output is quantized under ``output1_scale_scalar`` (over
+    ``output1_scale_gate_scalar`` when gated but SiTU, as on SM100). With NVFP4 activations biases and
+    SiTU / SwigluStep limits are in accumulator units as on SM100 (limits in output units with
+    ``_out_limits``), with MXFP4 weights in output units. MXFP4 global scales ride in the scalars: ``output1_scale_gate_scalar`` [E] or [E, 2] (linear, then
+    gate), a gated ``output1_scale_scalar`` with the gate half's. ``gemm1_lora_delta``: the activation
+    (BF16, (token, k) order) is appended to the return list. With valid sizes the packed weights are
+    unpadded and the rest padded as on SM100; without them a narrower finalized ``output`` gets the
+    leading columns. ``_input_scales`` (``Sm80Nvfp4Runner``'s FP32 [1] GEMM1 / GEMM2 input scales): the
+    scalars are the weights' global scales, the alphas divided by the prep each call."""
     x, x_scale, pt = a["hidden_states"], a["hidden_states_scale"], a["per_token_scale"]
     dens = a.get("_input_scales")
     s1, s_gate, s2 = (
@@ -851,10 +832,9 @@ def _cutlass_fused_moe_sm80(a):
     use_w4_group_scaling = a["use_w4_group_scaling"]
     use_wfp4afp8_humming = a["use_wfp4afp8_humming"]
     workspace_buffer = a["workspace_buffer"]
-    # Below SM100 FP4 runs on packed weights passed as the block scales, which hold the codes too:
-    # the weight tensors give only shapes. MXFP4: MXFP8 or FP8 activations, and below SM90 (which
-    # runs its CUTLASS kernels) BF16 or FP16 ones, Humming-style ones FP8 per token and row as on
-    # SM90.
+    # Below SM100 the packed weights come in the block-scale slots (codes included): the weight
+    # tensors give only shapes. MXFP4 takes MXFP8 or FP8 input, below SM90 (which runs its
+    # CUTLASS kernels) also 16-bit, or Humming-style FP8 per token and row as on SM90.
     fp8 = input.dtype == torch.float8_e4m3fn
     mxfp4 = not use_packed_weights and (
         (fp8 and fc1_expert_weights.dtype == torch.int64)
@@ -865,13 +845,11 @@ def _cutlass_fused_moe_sm80(a):
         )
     )
     if major < 10 and (is_nvfp4 or mxfp4):
-        # NVFP4 (prepare_sm80_nvfp4_weights): quant_scales is [a1, w1 packed weights, alpha1, a2,
-        # w2 packed weights, alpha2], the 16-bit input quantized as it is routed (or NVFP4 input
-        # with input_sf), or for 16-bit activations [w1 packed weights, alpha1, w2 packed weights,
-        # alpha2]. MXFP4 (prepare_sm80_mxfp4_weights, their global scales in the alphas): [w1 packed
-        # weights, alpha1, w2 packed weights, alpha2] for MXFP8 (input_sf) or 16-bit activations;
-        # FP8 per tensor ones also GEMM2's input scale third, Humming-style ones an unread scalar or
-        # [E] there.
+        # quant_scales: NVFP4 W4A4 [a1, w1, alpha1, a2, w2, alpha2] (16-bit input quantized as
+        # routed, or NVFP4 with input_sf); 16-bit NVFP4 and MXFP4 (MXFP8 or 16-bit input)
+        # [w1, alpha1, w2, alpha2], w the packed weights of prepare_sm80_{nvfp4,mxfp4}_weights
+        # (MXFP4: global scales in the alphas); FP8 per tensor adds GEMM2's input scale third,
+        # Humming-style an unread scalar or [E] there.
         w4a4 = is_nvfp4 and len(quant_scales) == 6
         if (
             not w4a4
@@ -1077,3 +1055,151 @@ def _trtllm_fp4_block_scale_routed_sm80(a):
         ids = torch.cat((ids, shared), 1)
         weights = torch.cat((weights, torch.ones_like(shared, dtype=weights.dtype)), 1)
     return _trtllm_fp4_sm80_moe(a, ids, weights)
+
+
+def sm8x_cute_dsl_fused_moe_nvfp4(a):
+    """The SM80 body of ``cute_dsl_fused_moe`` (below SM100)."""
+    from ..utils import check_shape_dtype_device
+    from .cute_dsl.fused_moe import _check_gemm2_input_scale
+    from .cute_dsl.moe_utils import (
+        normalize_cute_dsl_moe_activation_type,
+        validate_cute_dsl_moe_clamped_relu2_config,
+        validate_cute_dsl_moe_situ_config,
+        validate_pre_fc2_routing,
+    )
+
+    activation_type = a["activation_type"]
+    clamped_relu2_limit = a["clamped_relu2_limit"]
+    fc2_input_scale = a["fc2_input_scale"]
+    local_expert_offset = a["local_expert_offset"]
+    localized_weights = a["localized_weights"]
+    moe_output = a["moe_output"]
+    num_experts = a["num_experts"]
+    num_local_experts = a["num_local_experts"]
+    nvfp4_4over6 = a["nvfp4_4over6"]
+    output_dtype = a["output_dtype"]
+    per_token_scale = a["per_token_scale"]
+    quant_mode = a["quant_mode"]
+    routing_weights_before_fc2 = a["routing_weights_before_fc2"]
+    situ_beta = a["situ_beta"]
+    situ_linear_beta = a["situ_linear_beta"]
+    swap_ab = a["swap_ab"]
+    swiglu_alpha = a["swiglu_alpha"]
+    swiglu_beta = a["swiglu_beta"]
+    swiglu_limit = a["swiglu_limit"]
+    tactic = a["tactic"]
+    token_final_scales = a["token_final_scales"]
+    token_selected_experts = a["token_selected_experts"]
+    top_k = a["top_k"]
+    w1_alpha = a["w1_alpha"]
+    w1_weight_sf = a["w1_weight_sf"]
+    w2_alpha = a["w2_alpha"]
+    w2_weight = a["w2_weight"]
+    w2_weight_sf = a["w2_weight_sf"]
+    x = a["x"]
+    x_sf = a["x_sf"]
+    # Below SM100 the packed weights (prepare_sm80_nvfp4_weights; W4A8 prepare_sm80_mxfp4_weights,
+    # global scales in the alphas) come in the weight-scale slots: the weights give only shapes.
+    # localized_* only steer the SM100 kernels.
+    if swap_ab:  # SM100 and SM103 only, as SM100's check below
+        from .prepare import _cute_dsl_gated_weight_group_size
+
+        _cute_dsl_gated_weight_group_size(x.device, swap_ab)
+    activation, gated = normalize_cute_dsl_moe_activation_type(activation_type)
+    validate_cute_dsl_moe_clamped_relu2_config(
+        activation, clamped_relu2_limit, x.device
+    )
+    validate_cute_dsl_moe_situ_config(activation, situ_beta, situ_linear_beta)
+    w4a4, pt = quant_mode == "w4a4", per_token_scale is not None
+    w4a8 = quant_mode == "w4a8"  # MXFP8 x, GEMM2's input MXFP8 as on SM100
+    validate_pre_fc2_routing(
+        routing_weights_before_fc2, quant_mode, activation, output_dtype, swap_ab,
+        per_token_scale=pt, localized_weights=localized_weights is not None,
+    )  # fmt: skip
+    x16 = (torch.bfloat16, torch.float16)
+    if quant_mode == "w4a16" and (x_sf is not None or fc2_input_scale is not None):
+        raise ValueError(  # as on SM100
+            "x_sf, fc2_input_scale, and per_token_scale must be None "
+            "when quant_mode='w4a16'"
+        )
+    if (
+        quant_mode not in ("w4a4", "w4a16", "w4a8")
+        or (x.dtype in x16) == (w4a4 or w4a8)
+        or output_dtype not in x16
+        or (quant_mode == "w4a16" and x.dtype != output_dtype)
+        or (x_sf is None or fc2_input_scale is None) == w4a4
+        or (w4a8 and (x.dtype != torch.float8_e4m3fn or x_sf is None))
+        or (w4a8 and x_sf.dtype != torch.uint8)
+        or (w4a8 and x_sf.shape != (len(x), x.shape[1] // 32))  # as on SM100
+        or (w4a4 and x.dtype != torch.uint8)
+        or (w4a4 and x_sf.dtype not in (torch.float8_e4m3fn, torch.uint8))
+        or (pt and not w4a4)
+    ):
+        raise NotImplementedError(
+            "Below SM100 CuTe-DSL MoE runs W4A4, W4A16 and W4A8 on packed weights: BF16 or FP16 "
+            "output (the W4A16 input of that type), per token with W4A4."
+        )
+    if w4a8 and output_dtype is not torch.bfloat16:  # as on SM100
+        raise ValueError("MXFP8 activations support only torch.bfloat16 output")
+    if w4a8 and token_final_scales.dtype is not torch.float32:  # as on SM100
+        raise TypeError("W4A8 token_final_scales must have dtype torch.float32")
+    nvfp4_4over6_config = (
+        resolve_nvfp4_4over6(nvfp4_4over6) if pt else None
+    )  # as on SM100
+    if pt and nvfp4_4over6 is not _UNSET:
+        _check_gemm2_input_scale(fc2_input_scale, nvfp4_4over6_config)
+    shape = (x.shape[0], w2_weight.shape[1])
+    if moe_output is None:
+        moe_output = x.new_empty(shape, dtype=output_dtype)
+    else:
+        check_shape_dtype_device(
+            moe_output, shape, output_dtype, x.device, "moe_output"
+        )
+    ids = token_selected_experts
+    if ids.shape[1:] != (top_k,):  # the rows and weights: the SM80 kernels' checks
+        raise ValueError("token_selected_experts must be [num_tokens, top_k].")
+    if local_expert_offset:  # local ids; the other ranks' are skipped
+        ids = ids - local_expert_offset
+    local = num_experts if num_local_experts is None else num_local_experts
+    if {w1_weight_sf.shape[0], w2_weight_sf.shape[0]} != {local}:  # as on SM100
+        raise ValueError("num_local_experts must match the expert weights")
+    inputs = [x, ids, token_final_scales, w1_weight_sf, w1_alpha]
+    inputs += [w2_weight_sf, w2_alpha, moe_output]
+    if w4a4:  # per token GEMM2 quantizes its rows under fc2_input_scale
+        if x_sf.numel() != x.shape[0] * (x.shape[1] // 8):
+            raise ValueError(
+                "Below SM100 W4A4 x_sf must be linear: [num_tokens, K / 16] E4M3 scales."
+            )
+        x_sf = x_sf.view(torch.uint8).reshape(x.shape[0], x.shape[1] // 8)
+        inputs[0] = x.view(torch.uint8)
+        inputs += [x_sf] + ([None, fc2_input_scale] if pt else [fc2_input_scale, None])
+        inputs += [None, per_token_scale]
+    elif w4a8:  # its E8M0 scales [tokens, K / 32]
+        inputs[0] = x.view(torch.uint8)
+        inputs += [x_sf, None, None]  # uint8 [tokens, K / 32], checked above
+    situ, inf = situ_beta is not None, float("inf")
+    rw = token_final_scales if routing_weights_before_fc2 else None
+    if rw is not None:  # GEMM1 weights its rows, the top-k sum adds them
+        inputs[2] = torch.ones_like(rw)
+    ext = _Sm80EpilogueExt(
+        ActivationType.Situ if situ else activation,
+        (None, None, clamped_relu2_limit),
+        (situ_beta, situ_linear_beta or inf, inf)
+        if situ
+        else (1.0, 0.0, inf)  # GeGLU-tanh reads none of them, as on SM100
+        if activation == ActivationType.GegluTanh
+        else (swiglu_alpha, swiglu_beta, swiglu_limit),
+        rw=rw,
+        x_fmt=int(w4a8),
+        fq=int(w4a8),
+    )
+    inter = w2_weight.shape[2] * 2
+    return _sm80_moe(
+        inputs,
+        inter,
+        gated,
+        8192,
+        tactic,
+        nvfp4_4over6_config=nvfp4_4over6_config,
+        ext=ext,
+    )
