@@ -27,6 +27,23 @@ def _digest(value):
     return hashlib.sha256(json.dumps(value, separators=(",", ":")).encode()).hexdigest()
 
 
+def _restrict_space(space, identities, normalize):
+    """Return ``space`` limited to ``identities``, or None if an anchor was removed."""
+    from flashinfer.fused_moe.da_tuner import FactorizedTacticSpace
+
+    wanted = set(identities)
+    kept = [t for t in space.all_tactics() if normalize(t.tactic) in wanted]
+    if len(kept) == len(space.all_tactics()):
+        return space
+    anchors = {}
+    for tile in {t.tile_n for t in kept}:
+        anchor = space.anchor(tile)
+        if normalize(anchor.tactic) not in wanted:
+            return None
+        anchors[tile] = anchor.tactic
+    return FactorizedTacticSpace(kept, anchors) if kept else None
+
+
 def iter_moe_tactic_results(
     runner, inputs, valid_tactics, profile, *, normalize, process_group=None
 ):
@@ -64,6 +81,11 @@ def iter_moe_tactic_results(
                 )
 
                 space = factory(inputs)
+                if type(space) is FactorizedTacticSpace:
+                    # Search only the legal tactics the runner offered: pruned
+                    # lists (split-K filters, blocklists) keep their factors as
+                    # long as each remaining tile keeps its anchor.
+                    space = _restrict_space(space, identities, normalize)
                 if type(space) is FactorizedTacticSpace:
                     declared = space.all_tactics()
                     keys = [normalize(tactic.tactic) for tactic in declared]

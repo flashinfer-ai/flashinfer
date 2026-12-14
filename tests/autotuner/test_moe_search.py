@@ -92,6 +92,15 @@ def test_filtered_space_keeps_only_legal_tactics():
     assert [t for t, _ in results] == legal
 
 
+def test_filtered_space_keeping_anchor_searches_the_subset():
+    values = {(8, i): 1 + i // 3 + i % 3 for i in range(9)}
+    legal = [(8, i) for i in range(9) if i != 4]
+    results, calls = collect(Runner(), values, legal)
+    assert results == [((8, 0), 1)]
+    assert (8, 4) not in calls
+    assert len(calls) < len(legal)
+
+
 def test_default_candidate_is_not_removed():
     values = {-1: 0.5, **{(8, i): i + 1 for i in range(9)}}
     results, calls = collect(Runner(), values, list(values))
@@ -168,7 +177,20 @@ def tuner(monkeypatch):
     return instance
 
 
-def test_strategy_inherits_restores_and_stays_thread_local(tuner):
+def test_default_strategy_is_factorized_and_env_overrides(tuner, monkeypatch):
+    monkeypatch.delenv("FLASHINFER_MOE_SEARCH_STRATEGY", raising=False)
+    assert tuner._effective_moe_search_strategy == "factorized"
+    monkeypatch.setenv("FLASHINFER_MOE_SEARCH_STRATEGY", "Exhaustive")
+    assert tuner._effective_moe_search_strategy == "exhaustive"
+    with autotune(moe_search_strategy="factorized"):
+        assert tuner._effective_moe_search_strategy == "factorized"
+    monkeypatch.setenv("FLASHINFER_MOE_SEARCH_STRATEGY", "joint")
+    with pytest.raises(ValueError, match="FLASHINFER_MOE_SEARCH_STRATEGY"):
+        _ = tuner._effective_moe_search_strategy
+
+
+def test_strategy_inherits_restores_and_stays_thread_local(tuner, monkeypatch):
+    monkeypatch.setenv("FLASHINFER_MOE_SEARCH_STRATEGY", "exhaustive")
     assert tuner._effective_moe_search_strategy == "exhaustive"
     with autotune(moe_search_strategy="factorized"):
         assert tuner._effective_moe_search_strategy == "factorized"
@@ -202,6 +224,8 @@ def test_invalid_strategy_does_not_get_or_mutate_tuner(monkeypatch):
 
 
 def test_strategy_restores_when_mode_setup_fails(tuner, monkeypatch):
+    monkeypatch.setenv("FLASHINFER_MOE_SEARCH_STRATEGY", "exhaustive")
+
     class BrokenLock:
         def __enter__(self):
             raise RuntimeError("injected mode setup failure")
@@ -248,7 +272,46 @@ def test_public_chooser_caches_selected_tactic_without_changing_policy(
     assert not tuner.is_tuning_mode
 
 
-def test_default_chooser_retains_order_and_failure_accounting(tuner, monkeypatch):
+def test_default_chooser_searches_factorized(tuner, monkeypatch):
+    monkeypatch.delenv("FLASHINFER_MOE_SEARCH_STRATEGY", raising=False)
+    calls = []
+
+    def profile(runner, tensors, tactic, config, **kwargs):
+        calls.append(tactic)
+        return 1 + tactic[1] // 3 + tactic[1] % 3
+
+    monkeypatch.setattr(tuner, "_profile_single_kernel", profile)
+    with autotune():
+        assert tuner.choose_one(
+            "test_moe", [Runner()], TuningConfig(), [torch.ones(4)]
+        )[1] == (8, 0)
+    assert len(calls) < 9
+
+
+def test_runner_without_factorization_skips_admission(tuner, monkeypatch):
+    import flashinfer.autotuner.moe_search as moe_search
+
+    class Plain(Runner):
+        get_factorized_tactic_space = None
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("A runner without factorization metadata must not be admitted")
+
+    calls = []
+
+    def profile(runner, tensors, tactic, config, **kwargs):
+        calls.append(tactic)
+        return 1.0
+
+    monkeypatch.setattr(moe_search, "iter_moe_tactic_results", forbidden)
+    monkeypatch.setattr(tuner, "_profile_single_kernel", profile)
+    with autotune(moe_search_strategy="factorized"):
+        tuner.choose_one("test_plain", [Plain()], TuningConfig(), [torch.ones(4)])
+    assert calls == [(8, i) for i in range(9)]
+
+
+def test_exhaustive_chooser_retains_order_and_failure_accounting(tuner, monkeypatch):
+    monkeypatch.setenv("FLASHINFER_MOE_SEARCH_STRATEGY", "exhaustive")
     calls = []
     runner = Runner()
 

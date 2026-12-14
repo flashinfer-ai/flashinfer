@@ -58,11 +58,13 @@ only uses previously cached or loaded configs. This is equivalent to ``flashinfe
 Factorized MoE search
 ^^^^^^^^^^^^^^^^^^^^^
 
-For ordinary TRT-LLM MoE calls, you can opt into a shorter search:
+Ordinary TRT-LLM MoE calls use a factorized search by default. To profile
+every legal pair of GEMM configurations instead, set
+``FLASHINFER_MOE_SEARCH_STRATEGY=exhaustive`` or pass the strategy explicitly:
 
 .. code-block:: python
 
-    with flashinfer.autotune(moe_search_strategy="factorized"):
+    with flashinfer.autotune(moe_search_strategy="exhaustive"):
         model(inputs)
 
 For each tile size, this strategy uses the runner's native factorization to
@@ -72,7 +74,8 @@ graphs and timing policy as exhaustive search. This can reduce preparation
 time, but it can miss a faster pair of configurations. Check the selected
 kernel's latency on your workload before deploying it.
 
-The default is ``"exhaustive"``. A nested context inherits its enclosing
+The default is ``"factorized"``, or the value of
+``FLASHINFER_MOE_SEARCH_STRATEGY``. A nested context inherits its enclosing
 strategy unless you supply one explicitly. The strategy only affects cache
 misses; changing it does not invalidate a previously selected tactic.
 Use a fresh cache when you want an exhaustive comparison, including when a
@@ -82,9 +85,11 @@ This optimization applies to plain ``autotune()``. ``autotune_v2`` also races
 the default tactic, so it uses exhaustive search even if an enclosing context
 requests factorized search. Debug logs report shortened searches and fallback.
 
-Runners without complete factorization metadata, including tactic spaces
-filtered by a blocklist, use exhaustive search. If a candidate fails during
-factorized search, the ordinary fallback reuses measurements already taken.
+Runners without complete factorization metadata use exhaustive search. A
+filtered tactic list (for example a blocklist) is searched factorized when
+every remaining tile keeps its anchor tactic, and exhaustively otherwise. If a
+candidate fails during factorized search, the ordinary fallback reuses
+measurements already taken.
 The existing out-of-memory handling still applies.
 
 With a distributed tuning group, every participant must use the same strategy
@@ -93,8 +98,8 @@ profiling, ranks compare the ordered legal tactics and factorization metadata.
 A metadata rejection selects exhaustive search on all ranks. Inconsistent legal
 tactics fail before profiling. This agreement does not recover an absent rank
 or make mismatched cache hits safe.
-An enabled context adds one metadata all-gather per uncached runner/profile,
-including non-MoE operations that then use exhaustive search.
+Factorized search adds one metadata all-gather per uncached MoE
+runner/profile. Runners without factorization metadata skip it.
 
 Autotuning in the Benchmark Harness
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

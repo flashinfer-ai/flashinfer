@@ -1016,6 +1016,20 @@ class TunableRunner(ABC):
         return hash(tuple(hashable_vals))
 
 
+_MOE_SEARCH_STRATEGIES = ("exhaustive", "factorized")
+
+
+def _default_moe_search_strategy() -> str:
+    """Strategy outside any ``autotune(moe_search_strategy=...)`` context."""
+    value = os.getenv("FLASHINFER_MOE_SEARCH_STRATEGY", "factorized").strip().lower()
+    if value not in _MOE_SEARCH_STRATEGIES:
+        raise ValueError(
+            "FLASHINFER_MOE_SEARCH_STRATEGY must be 'exhaustive' or 'factorized', "
+            f"got {value!r}"
+        )
+    return value
+
+
 @contextlib.contextmanager
 def autotune(
     tune_mode: bool = True,
@@ -1124,9 +1138,10 @@ def autotune(
             inherits the enclosing context. Not part of the cache identity.
         moe_search_strategy: Strategy for uncached ordinary MoE searches only.
             ``None`` inherits an enclosing context, defaulting to
-            ``"exhaustive"``. ``"factorized"`` opts into a bounded search;
-            unsupported metadata or filtered tactic spaces use exhaustive
-            fallback. Existing cached tactic entries remain valid under either
+            ``FLASHINFER_MOE_SEARCH_STRATEGY`` (``"factorized"`` unless set).
+            ``"factorized"`` runs a bounded FC1/FC2 coordinate search;
+            ``"exhaustive"`` profiles every legal pair. Runners without
+            factorization metadata always search exhaustively. Existing cached tactic entries remain valid under either
             strategy. All distributed tuning participants must set the same
             strategy.
 
@@ -2355,7 +2370,7 @@ class AutoTuner:
     def _effective_moe_search_strategy(self) -> str:
         """Inherit the enclosing strategy, using exhaustive outside contexts."""
         stack = self._get_moe_search_stack()
-        return stack[-1] if stack else "exhaustive"
+        return stack[-1] if stack else _default_moe_search_strategy()
 
     @property
     def _effective_measure_policy(self):
@@ -3909,9 +3924,14 @@ class AutoTuner:
                                     time_measured = float("inf")
                                 return time_measured
 
+                            # The capability check is rank-invariant, so non-MoE
+                            # runners skip the admission all-gather on every rank.
                             if (
                                 self._effective_moe_search_strategy == "factorized"
                                 and not race_default
+                                and callable(
+                                    getattr(r, "get_factorized_tactic_space", None)
+                                )
                             ):
                                 from flashinfer.autotuner.moe_search import (
                                     iter_moe_tactic_results,
