@@ -34,6 +34,7 @@ def publish(
     skip_empty=False,
     packed=False,
     strict_gt=False,
+    streaming=False,
     *,
     loc=None,
     ip=None,
@@ -85,6 +86,8 @@ def publish(
             "@ps st.global.v2.b32 [address],{$5,value};",
             "@ps st.global.b32 [address],value;",
         )
+    if streaming:
+        asm = _replace_ptx(asm, "st.global.", "st.global.cs.")
     if dtype == cutlass.BFloat16 and "f16" in asm:
         asm = _replace_ptx(asm, "f16", "bf16")
     args = [
@@ -131,6 +134,7 @@ def publish_pair(
     already_rounded=False,
     bank_local=False,
     strict_gt=False,
+    streaming=False,
     *,
     loc=None,
     ip=None,
@@ -222,6 +226,8 @@ def publish_pair(
             "@ps1 st.global.v2.b32 [address1],{$10,value1};",
             "@ps1 st.global.b32 [address1],value1;",
         )
+    if streaming:
+        asm = _replace_ptx(asm, "st.global.", "st.global.cs.")
     if already_rounded:
         if packed and dtype != cutlass.BFloat16:
             raise ValueError("packed already-rounded scores require BF16")

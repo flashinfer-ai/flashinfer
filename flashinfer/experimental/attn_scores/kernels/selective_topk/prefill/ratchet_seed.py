@@ -188,6 +188,7 @@ class RatchetSeedSelector:
         seed_fast: bool = True,
         cache12: bool = False,
         min_blocks_override: int = 0,
+        tail_unroll4: bool = True,
     ):
         assert num_banks in (4, 8)
         assert k in (512, 1024, 2048)
@@ -201,6 +202,7 @@ class RatchetSeedSelector:
         self.prev_wave_jumped = bool(prev_wave_jumped)
         self.seed_fast = bool(seed_fast)
         self.cache12 = bool(cache12) and (k >= 1024)
+        self.tail_unroll4 = bool(tail_unroll4)
         self.threads = 512
         self.bins = 1024
         self.barrier_id = 13
@@ -510,7 +512,9 @@ class RatchetSeedSelector:
                     else:
                         b_cache[j] = b
 
-                if cutlass.const_expr(self.k >= 1024 and not self.cache12):
+                if cutlass.const_expr(
+                    self.k >= 1024 and (self.tail_unroll4 or not self.cache12)
+                ):
                     # 4x-unrolled GMEM tail for 4x memory-level parallelism under 64-reg budget.
                     entry_buf = cute.make_rmem_tensor((4,), cutlass.Int64)
                     for base in cutlass.range(
@@ -665,7 +669,9 @@ class RatchetSeedSelector:
                                 ck[pos] = cutlass.Int32(score_key(sc))
                                 ci[pos] = entry
 
-                    if cutlass.const_expr(self.k >= 1024 and not self.cache12):
+                    if cutlass.const_expr(
+                        self.k >= 1024 and (self.tail_unroll4 or not self.cache12)
+                    ):
                         entry_buf = cute.make_rmem_tensor((4,), cutlass.Int64)
                         for base in cutlass.range(
                             self.bank_cache, bank_count, self.bank_threads * 4
@@ -1197,6 +1203,7 @@ def compile_ratchet_seed_selector(
     seed_fast: bool = True,
     cache12: bool = False,
     min_blocks_override: int = 0,
+    tail_unroll4: bool = True,
 ):
     def _cand():
         return cute.runtime.make_fake_tensor(
@@ -1230,6 +1237,7 @@ def compile_ratchet_seed_selector(
             seed_fast=seed_fast,
             cache12=cache12,
             min_blocks_override=min_blocks_override,
+            tail_unroll4=tail_unroll4,
         ),
         _cand(),
         _vec(cutlass.Int32),

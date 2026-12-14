@@ -56,6 +56,23 @@ def predicated_store64(ptr, value, predicate, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def predicated_store64_cs(ptr, value, predicate, *, loc=None, ip=None):
+    llvm.inline_asm(
+        None,
+        [
+            ptr.toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip),
+            cutlass.Int64(value).ir_value(loc=loc, ip=ip),
+            cutlass.Int32(predicate).ir_value(loc=loc, ip=ip),
+        ],
+        "{ .reg .pred p; setp.ne.u32 p, $2, 0; @p st.global.cs.b64 [$0], $1; }",
+        "l,l,r,~{memory}",
+        has_side_effects=True,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
 def predicated_store32(ptr, value, predicate, *, loc=None, ip=None):
     llvm.inline_asm(
         None,
@@ -65,6 +82,23 @@ def predicated_store32(ptr, value, predicate, *, loc=None, ip=None):
             cutlass.Int32(predicate).ir_value(loc=loc, ip=ip),
         ],
         "{ .reg .pred p; setp.ne.u32 p, $2, 0; @p st.global.b32 [$0], $1; }",
+        "l,r,r,~{memory}",
+        has_side_effects=True,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def predicated_store32_cs(ptr, value, predicate, *, loc=None, ip=None):
+    llvm.inline_asm(
+        None,
+        [
+            ptr.toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip),
+            cutlass.Int32(value).ir_value(loc=loc, ip=ip),
+            cutlass.Int32(predicate).ir_value(loc=loc, ip=ip),
+        ],
+        "{ .reg .pred p; setp.ne.u32 p, $2, 0; @p st.global.cs.b32 [$0], $1; }",
         "l,r,r,~{memory}",
         has_side_effects=True,
         loc=loc,
@@ -192,6 +226,8 @@ class FP8PrefillMQALogitsKernel:
         ratchet_w0_dense: bool = False,
         ratchet_resume_cursor: bool = False,
         ratchet_dense_gate_offset: int = 0,
+        ratchet_streaming_store: bool = False,
+        ratchet_sorted_tiles: bool = False,
         num_kv_stages: int = 4,
     ):
         self.pdl = bool(pdl)
@@ -206,6 +242,8 @@ class FP8PrefillMQALogitsKernel:
         self.ratchet_w0_dense = bool(ratchet_w0_dense)
         self.ratchet_resume_cursor = bool(ratchet_resume_cursor)
         self.ratchet_dense_gate_offset = int(ratchet_dense_gate_offset)
+        self.ratchet_streaming_store = bool(ratchet_streaming_store)
+        self.ratchet_sorted_tiles = bool(ratchet_sorted_tiles)
         # Opt-in BF16 head math; the default FP32 epilogue is retained.
         self.native_lowp = bool(native_bf16 or native_fp16)
         self.native_dtype = cutlass.Float16 if native_fp16 else cutlass.BFloat16
@@ -1120,6 +1158,20 @@ class FP8PrefillMQALogitsKernel:
             for _ti in cutlass.range(tidx, output.shape[1], self.threads_per_cta):
                 sTiles[_ti] = cutlass.Uint16(cutlass.Uint32(output[0, _ti]))
             cute.arch.barrier(barrier_id=14, number_of_threads=self.threads_per_cta)
+            if cutlass.const_expr(
+                self.ratchet_sorted_tiles and not self.ratchet_w0_dense
+            ):
+                current_num_kv = _sorted_wave_num_kv(
+                    sTiles,
+                    output.shape[1],
+                    _q_block_max_end(
+                        mCuSeqLenKEnd,
+                        start_q_block_clamped,
+                        self.block_q,
+                        num_q_tokens,
+                    ),
+                    self.ratchet_kv_per_tile,
+                )
 
         a_mcast_mask = cpasync.create_tma_multicast_mask(
             cluster_layout_vmnk, block_in_cluster_coord_vmnk, mcast_mode=2
@@ -1411,7 +1463,24 @@ class FP8PrefillMQALogitsKernel:
                             num_q_tokens - 1,
                         )
                         next_num_kv = (
-                            wave_num_kv
+                            (
+                                _sorted_wave_num_kv(
+                                    sTiles,
+                                    output.shape[1],
+                                    _q_block_max_end(
+                                        mCuSeqLenKEnd,
+                                        next_q_block_idx,
+                                        self.block_q,
+                                        num_q_tokens,
+                                    ),
+                                    self.ratchet_kv_per_tile,
+                                )
+                                if cutlass.const_expr(
+                                    self.ratchet_sorted_tiles
+                                    and not self.ratchet_w0_dense
+                                )
+                                else wave_num_kv
+                            )
                             if cutlass.const_expr(self.ratchet_max_smem_tiles > 0)
                             else (
                                 runtime_samples(
@@ -1545,7 +1614,24 @@ class FP8PrefillMQALogitsKernel:
                                 num_q_tokens - 1,
                             )
                             next_num_kv = (
-                                wave_num_kv
+                                (
+                                    _sorted_wave_num_kv(
+                                        sTiles,
+                                        output.shape[1],
+                                        _q_block_max_end(
+                                            mCuSeqLenKEnd,
+                                            next_q_block_idx,
+                                            self.block_q,
+                                            num_q_tokens,
+                                        ),
+                                        self.ratchet_kv_per_tile,
+                                    )
+                                    if cutlass.const_expr(
+                                        self.ratchet_sorted_tiles
+                                        and not self.ratchet_w0_dense
+                                    )
+                                    else wave_num_kv
+                                )
                                 if cutlass.const_expr(self.ratchet_max_smem_tiles > 0)
                                 else (
                                     runtime_samples(
@@ -1835,6 +1921,7 @@ class FP8PrefillMQALogitsKernel:
                                         and bank_rows.element_type == cutlass.Int32
                                     ),
                                     strict_gt=self.ratchet_strict_gt,
+                                    streaming=self.ratchet_streaming_store,
                                 )
                             else:
                                 cursor_even = publish_bank(
@@ -1856,6 +1943,7 @@ class FP8PrefillMQALogitsKernel:
                                         and bank_rows.element_type == cutlass.Int32
                                     ),
                                     strict_gt=self.ratchet_strict_gt,
+                                    streaming=self.ratchet_streaming_store,
                                 )
                         kv_idx = kv_idx + 1
                     if cutlass.const_expr(self.dsv4_full_tiles):
@@ -2013,6 +2101,7 @@ class FP8PrefillMQALogitsKernel:
                                             and bank_rows.element_type == cutlass.Int32
                                         ),
                                         strict_gt=self.ratchet_strict_gt,
+                                    streaming=self.ratchet_streaming_store,
                                     )
                                 else:
                                     cursor_even = publish_bank(
@@ -2034,6 +2123,7 @@ class FP8PrefillMQALogitsKernel:
                                             and bank_rows.element_type == cutlass.Int32
                                         ),
                                         strict_gt=self.ratchet_strict_gt,
+                                    streaming=self.ratchet_streaming_store,
                                     )
                             kv_idx = kv_idx + 1
                     while (
@@ -2289,6 +2379,7 @@ class FP8PrefillMQALogitsKernel:
                                                     == cutlass.Int32
                                                 ),
                                                 strict_gt=self.ratchet_strict_gt,
+                                    streaming=self.ratchet_streaming_store,
                                             )
                                         else:
                                             cursor_even = publish_bank(
@@ -2312,6 +2403,7 @@ class FP8PrefillMQALogitsKernel:
                                                     == cutlass.Int32
                                                 ),
                                                 strict_gt=self.ratchet_strict_gt,
+                                    streaming=self.ratchet_streaming_store,
                                             )
                                     kv_idx = kv_idx + 1
                             else:
@@ -2538,6 +2630,7 @@ class FP8PrefillMQALogitsKernel:
                                                     == cutlass.Int32
                                                 ),
                                                 strict_gt=self.ratchet_strict_gt,
+                                    streaming=self.ratchet_streaming_store,
                                             )
                                         else:
                                             cursor_even = publish_bank(
@@ -2561,6 +2654,7 @@ class FP8PrefillMQALogitsKernel:
                                                     == cutlass.Int32
                                                 ),
                                                 strict_gt=self.ratchet_strict_gt,
+                                    streaming=self.ratchet_streaming_store,
                                             )
                                     kv_idx = kv_idx + 1
                         else:
@@ -2733,6 +2827,7 @@ class FP8PrefillMQALogitsKernel:
                                                 == cutlass.Int32
                                             ),
                                             strict_gt=self.ratchet_strict_gt,
+                                    streaming=self.ratchet_streaming_store,
                                         )
                                     else:
                                         cursor_even = publish_bank(
@@ -2756,6 +2851,7 @@ class FP8PrefillMQALogitsKernel:
                                                 == cutlass.Int32
                                             ),
                                             strict_gt=self.ratchet_strict_gt,
+                                    streaming=self.ratchet_streaming_store,
                                         )
                                 kv_idx = kv_idx + 1
                     while kv_idx < num_kv:
@@ -2903,6 +2999,7 @@ class FP8PrefillMQALogitsKernel:
                                         and bank_rows.element_type == cutlass.Int32
                                     ),
                                     strict_gt=self.ratchet_strict_gt,
+                                    streaming=self.ratchet_streaming_store,
                                 )
                             else:
                                 cursor_even = publish_bank(
@@ -2924,6 +3021,7 @@ class FP8PrefillMQALogitsKernel:
                                         and bank_rows.element_type == cutlass.Int32
                                     ),
                                     strict_gt=self.ratchet_strict_gt,
+                                    streaming=self.ratchet_streaming_store,
                                 )
                         kv_idx = kv_idx + 1
                     if (
@@ -2958,7 +3056,28 @@ class FP8PrefillMQALogitsKernel:
                             next_q_block_idx * self.block_q + self.block_q - 1,
                             num_q_tokens - 1,
                         )
-                        next_num_kv = wave_num_kv if cutlass.const_expr(self.ratchet_max_smem_tiles > 0) else (mCuSeqLenKEnd[q_last_next] + 127) // 128
+                        next_num_kv = (
+                            (
+                                _sorted_wave_num_kv(
+                                    sTiles,
+                                    output.shape[1],
+                                    _q_block_max_end(
+                                        mCuSeqLenKEnd,
+                                        next_q_block_idx,
+                                        self.block_q,
+                                        num_q_tokens,
+                                    ),
+                                    self.ratchet_kv_per_tile,
+                                )
+                                if cutlass.const_expr(
+                                    self.ratchet_sorted_tiles
+                                    and not self.ratchet_w0_dense
+                                )
+                                else wave_num_kv
+                            )
+                            if cutlass.const_expr(self.ratchet_max_smem_tiles > 0)
+                            else (mCuSeqLenKEnd[q_last_next] + 127) // 128
+                        )
                     has_work = next_q_block_idx >= 0
             else:
                 while has_work:
@@ -3648,6 +3767,7 @@ class FP8PrefillMQALogitsKernel:
                                                 == cutlass.Int32,
                                                 ordered_threshold=self.num_heads == 32,
                                                 strict_gt=self.ratchet_strict_gt,
+                                    streaming=self.ratchet_streaming_store,
                                             )
                                         else:
                                             for local_q in cutlass.range_constexpr(
@@ -3734,6 +3854,7 @@ class FP8PrefillMQALogitsKernel:
                                                                 packed=candidates.element_type
                                                                 == cutlass.Int32,
                                                                 strict_gt=self.ratchet_strict_gt,
+                                    streaming=self.ratchet_streaming_store,
                                                             )
                                                         )
                                                     else:
@@ -3766,6 +3887,7 @@ class FP8PrefillMQALogitsKernel:
                                                             True,
                                                             True,
                                                             strict_gt=self.ratchet_strict_gt,
+                                    streaming=self.ratchet_streaming_store,
                                                         )
                                         kv_idx = kv_idx + self.splits
                                 else:
@@ -4293,6 +4415,7 @@ class FP8PrefillMQALogitsKernel:
                                                 == cutlass.Int32,
                                                 ordered_threshold=self.num_heads == 32,
                                                 strict_gt=self.ratchet_strict_gt,
+                                    streaming=self.ratchet_streaming_store,
                                             )
                                         else:
                                             for local_q in cutlass.range_constexpr(
@@ -4379,6 +4502,7 @@ class FP8PrefillMQALogitsKernel:
                                                                 packed=candidates.element_type
                                                                 == cutlass.Int32,
                                                                 strict_gt=self.ratchet_strict_gt,
+                                    streaming=self.ratchet_streaming_store,
                                                             )
                                                         )
                                                     else:
@@ -4411,6 +4535,7 @@ class FP8PrefillMQALogitsKernel:
                                                             True,
                                                             True,
                                                             strict_gt=self.ratchet_strict_gt,
+                                    streaming=self.ratchet_streaming_store,
                                                         )
                                         kv_idx = kv_idx + self.splits
                         while kv_idx + self.splits * 1 < num_kv:
@@ -4864,6 +4989,7 @@ class FP8PrefillMQALogitsKernel:
                                         packed=candidates.element_type == cutlass.Int32,
                                         ordered_threshold=self.num_heads == 32,
                                         strict_gt=self.ratchet_strict_gt,
+                                    streaming=self.ratchet_streaming_store,
                                     )
                                 else:
                                     for local_q in cutlass.range_constexpr(
@@ -4939,6 +5065,7 @@ class FP8PrefillMQALogitsKernel:
                                                     packed=candidates.element_type
                                                     == cutlass.Int32,
                                                     strict_gt=self.ratchet_strict_gt,
+                                    streaming=self.ratchet_streaming_store,
                                                 )
                                             else:
                                                 cursors[local_q] = publish_bank(
@@ -4968,6 +5095,7 @@ class FP8PrefillMQALogitsKernel:
                                                     True,
                                                     True,
                                                     strict_gt=self.ratchet_strict_gt,
+                                    streaming=self.ratchet_streaming_store,
                                                 )
                                 kv_idx = kv_idx + self.splits
                     while kv_idx < num_kv:
@@ -5318,6 +5446,7 @@ class FP8PrefillMQALogitsKernel:
                                 packed=candidates.element_type == cutlass.Int32,
                                 ordered_threshold=self.num_heads == 32,
                                 strict_gt=self.ratchet_strict_gt,
+                                    streaming=self.ratchet_streaming_store,
                             )
                         else:
                             for local_q in cutlass.range_constexpr(
@@ -5387,6 +5516,7 @@ class FP8PrefillMQALogitsKernel:
                                             packed=candidates.element_type
                                             == cutlass.Int32,
                                             strict_gt=self.ratchet_strict_gt,
+                                    streaming=self.ratchet_streaming_store,
                                         )
                                     else:
                                         cursors[local_q] = publish_bank(
@@ -5416,6 +5546,7 @@ class FP8PrefillMQALogitsKernel:
                                             True,
                                             True,
                                             strict_gt=self.ratchet_strict_gt,
+                                    streaming=self.ratchet_streaming_store,
                                         )
                         kv_idx = kv_idx + self.splits
                     for local_q in cutlass.range_constexpr(
@@ -5465,7 +5596,28 @@ class FP8PrefillMQALogitsKernel:
                             next_q_block_idx * self.block_q + self.block_q - 1,
                             num_q_tokens - 1,
                         )
-                        next_num_kv = wave_num_kv if cutlass.const_expr(self.ratchet_max_smem_tiles > 0) else (mCuSeqLenKEnd[q_last_next] + 127) // 128
+                        next_num_kv = (
+                            (
+                                _sorted_wave_num_kv(
+                                    sTiles,
+                                    output.shape[1],
+                                    _q_block_max_end(
+                                        mCuSeqLenKEnd,
+                                        next_q_block_idx,
+                                        self.block_q,
+                                        num_q_tokens,
+                                    ),
+                                    self.ratchet_kv_per_tile,
+                                )
+                                if cutlass.const_expr(
+                                    self.ratchet_sorted_tiles
+                                    and not self.ratchet_w0_dense
+                                )
+                                else wave_num_kv
+                            )
+                            if cutlass.const_expr(self.ratchet_max_smem_tiles > 0)
+                            else (mCuSeqLenKEnd[q_last_next] + 127) // 128
+                        )
                     has_work = next_q_block_idx >= 0
             subset_barrier(barrier_id=15, number_of_threads=self.num_math_threads)
             if cutlass.const_expr(self.num_heads != 4):
@@ -5478,6 +5630,57 @@ from .selection import finish_recovery
 from .selection import runtime_samples, block_samples
 
 from .selection import encode
+
+
+@cute.jit
+def _q_block_max_end(
+    mCuSeqLenKEnd,
+    qb: cutlass.Int32,
+    block_q: cutlass.Constexpr,
+    num_q_tokens: cutlass.Int32,
+):
+    qb_clamped = max(cutlass.Int32(0), qb)
+    base = qb_clamped * cutlass.Int32(block_q)
+    q_end = mCuSeqLenKEnd[min(base, num_q_tokens - cutlass.Int32(1))]
+    for t_i in cutlass.range_constexpr(1, block_q):
+        q_end = max(
+            q_end,
+            mCuSeqLenKEnd[
+                min(base + cutlass.Int32(t_i), num_q_tokens - cutlass.Int32(1))
+            ],
+        )
+    return q_end
+
+
+@cute.jit
+def _sorted_wave_num_kv(
+    sTiles,
+    n_tiles: cutlass.Int32,
+    q_end: cutlass.Int32,
+    kv_per_tile: cutlass.Constexpr,
+):
+    tile_keys = cutlass.Int32(128 * kv_per_tile)
+    res = n_tiles * cutlass.Int32(kv_per_tile)
+    if n_tiles <= cutlass.Int32(0):
+        res = cutlass.Int32(0)
+    elif (
+        cutlass.Int32(cutlass.Uint32(sTiles[n_tiles - cutlass.Int32(1)])) * tile_keys
+        < q_end
+    ):
+        res = n_tiles * cutlass.Int32(kv_per_tile)
+    elif cutlass.Int32(cutlass.Uint32(sTiles[cutlass.Int32(0)])) * tile_keys >= q_end:
+        res = cutlass.Int32(0)
+    else:
+        lo = cutlass.Int32(0)
+        hi = n_tiles
+        while lo < hi:
+            mid = (lo + hi) >> cutlass.Int32(1)
+            if cutlass.Int32(cutlass.Uint32(sTiles[mid])) * tile_keys < q_end:
+                lo = mid + cutlass.Int32(1)
+            else:
+                hi = mid
+        res = lo * cutlass.Int32(kv_per_tile)
+    return res
 
 
 @cute.jit
@@ -5494,6 +5697,7 @@ def publish_bank(
     raw_half: cutlass.Constexpr = False,
     pro_raw_packed: cutlass.Constexpr = False,
     strict_gt: cutlass.Constexpr = False,
+    streaming: cutlass.Constexpr = False,
 ):
     value = score
     if cutlass.const_expr(
@@ -5517,9 +5721,22 @@ def publish_bank(
             cute.arch.popc(mask & ((cutlass.Uint32(1) << lane) - 1))
         )
         if cutlass.const_expr(pred_store and bank_rows.element_type == cutlass.Int32):
-            predicated_store32(
+            if cutlass.const_expr(streaming):
+                predicated_store32_cs(
+                    bank_rows.iterator + row * bank_rows.stride[0] + pos,
+                    pack_half_index(value, index, dtype),
+                    hit & (pos < bank_rows.shape[1]),
+                )
+            else:
+                predicated_store32(
+                    bank_rows.iterator + row * bank_rows.stride[0] + pos,
+                    pack_half_index(value, index, dtype),
+                    hit & (pos < bank_rows.shape[1]),
+                )
+        elif cutlass.const_expr(streaming and bank_rows.element_type != cutlass.Int32):
+            predicated_store64_cs(
                 bank_rows.iterator + row * bank_rows.stride[0] + pos,
-                pack_half_index(value, index, dtype),
+                cutlass.Int64(encode(value, index, dtype, False)),
                 hit & (pos < bank_rows.shape[1]),
             )
         elif cutlass.const_expr(pred_store):
