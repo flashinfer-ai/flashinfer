@@ -1,6 +1,16 @@
 import triton  # type: ignore[import]
 import triton.language as tl  # type: ignore[import]
 
+_BLOCK_SIZE_K = 64
+
+
+def _needs_wide_b_offsets(k: int, n: int, stride_bk: int, stride_bn: int) -> bool:
+    # B can be a small view with a large stride. Both kernels compute the
+    # masked K lanes too, and gemm_kernel advances by a full tile each step.
+    last_k = triton.cdiv(k, _BLOCK_SIZE_K) * _BLOCK_SIZE_K - 1
+    last_offset = last_k * stride_bk + (n - 1) * stride_bn
+    return max(last_offset, _BLOCK_SIZE_K * stride_bk) >= 2**31
+
 
 def matmul_get_configs():
     return [
@@ -16,7 +26,7 @@ def matmul_get_configs():
         )
         for BM in [128]
         for BN in [128]
-        for BK in [64]
+        for BK in [_BLOCK_SIZE_K]
         for s in ([3])
         for w in [4]
     ]
@@ -70,11 +80,12 @@ def gemm_kernel_persistent(
     BLOCK_SIZE_K: tl.constexpr,
     GROUP_SIZE_M: tl.constexpr,
     NUM_SMS: tl.constexpr,
+    WIDE_B_OFFSETS: tl.constexpr = True,
 ):
     """Multiply strided matrices with persistent CTAs and an FP32 alpha/beta epilogue."""
-    # B may be a small view with a large stride in either dimension.
-    stride_bk = tl.cast(stride_bk, tl.int64)
-    stride_bn = tl.cast(stride_bn, tl.int64)
+    if WIDE_B_OFFSETS:
+        stride_bk = tl.cast(stride_bk, tl.int64)
+        stride_bn = tl.cast(stride_bn, tl.int64)
     start_pid = tl.program_id(axis=0)
     num_pid_m = tl.cdiv(M, BLOCK_SIZE_M)
     num_pid_n = tl.cdiv(N, BLOCK_SIZE_N)
@@ -249,10 +260,12 @@ def gemm_kernel(
     BLOCK_SIZE_N: tl.constexpr,  #
     BLOCK_SIZE_K: tl.constexpr,  #
     GROUP_SIZE_M: tl.constexpr,  #
+    WIDE_B_OFFSETS: tl.constexpr = True,
 ):
     """Multiply strided matrices with one program per tile and an FP32 epilogue."""
-    stride_bk = tl.cast(stride_bk, tl.int64)
-    stride_bn = tl.cast(stride_bn, tl.int64)
+    if WIDE_B_OFFSETS:
+        stride_bk = tl.cast(stride_bk, tl.int64)
+        stride_bn = tl.cast(stride_bn, tl.int64)
     pid = tl.program_id(axis=0)
     num_pid_m = tl.cdiv(M, BLOCK_SIZE_M)
     num_pid_n = tl.cdiv(N, BLOCK_SIZE_N)
