@@ -304,6 +304,8 @@ def _compile_fp8_ratchet_k2(
     h32_int_relu: bool = False,
     h64_int_relu: bool = True,
     kv_stages: int = 4,
+    h32_static_loop: bool = False,
+    h32_sms_mult: int = 1,
 ):
     attrs = dict(
         pdl=pdl,
@@ -353,12 +355,15 @@ def _compile_fp8_ratchet_k2(
             glm_skip_empty=True,
             dsv4_aligned_k=True,
             glm_single_q_stage=(top_k == 512),
-            num_sms=sms if top_k == 2048 else sms * 2,
+            num_sms=(sms * h32_sms_mult if interleave_queries and not w0_dense else sms)
+            if top_k == 2048 else sms * 2,
         )
         if pair_queries:
             attrs.update(glm_pair_queries=True, q_stage_override=1)
         if interleave_queries:
             attrs["q_stage_override"] = 1
+            if top_k == 2048 and not w0_dense and h32_static_loop:
+                attrs["static_main_loop"] = True
     else:
         # With static_main_loop=True (compile-time _FixedStage barriers), dsv4_alias_kv +
         # dsv4_direct_sync saved ~2.5ms on H64 1M B200 (62.23ms -> 59.65ms).
@@ -579,10 +584,18 @@ class RatchetTopK:
             "FLASHINFER_RATCHET_H32_K2048_INTERLEAVE", True
         )
         self.use_h32_int_relu = _env_flag("FLASHINFER_RATCHET_H32_INT_RELU", False)
+        self.h32_static_loop = _env_flag("FLASHINFER_RATCHET_H32_STATIC_LOOP", False)
+        self.h32_sms_mult = int(os.environ.get("FLASHINFER_RATCHET_H32_SMS_MULT", "1") or "1")
+        assert self.h32_sms_mult in (1, 2)
         self.use_h64_int_relu = _env_flag("FLASHINFER_RATCHET_H64_INT_RELU", True)
         self.fp8_kv_stages = int(
             os.environ.get("FLASHINFER_RATCHET_KV_STAGES", "6") or "6"
         )
+        if heads == 64:
+            self.fp8_kv_stages = int(
+                os.environ.get("FLASHINFER_RATCHET_H64_KV_STAGES", str(self.fp8_kv_stages))
+                or str(self.fp8_kv_stages)
+            )
         self.fp4_kv_stages = int(
             os.environ.get("FLASHINFER_RATCHET_FP4_KV_STAGES", "6") or "6"
         )
@@ -2037,6 +2050,8 @@ class RatchetTopK:
             w0_dense=self.use_w0_dense,
             interleave_queries=interleave_q,
             h32_int_relu=self.use_h32_int_relu,
+            h32_static_loop=self.h32_static_loop,
+            h32_sms_mult=self.h32_sms_mult,
             h64_int_relu=self.use_h64_int_relu,
             kv_stages=self.fp8_kv_stages,
         )
@@ -2051,6 +2066,8 @@ class RatchetTopK:
             sorted_tiles=self.use_causal_exit,
             interleave_queries=interleave_q,
             h32_int_relu=self.use_h32_int_relu,
+            h32_static_loop=self.h32_static_loop,
+            h32_sms_mult=self.h32_sms_mult,
             h64_int_relu=self.use_h64_int_relu,
             kv_stages=self.fp8_kv_stages,
         )
@@ -2066,6 +2083,8 @@ class RatchetTopK:
                 sorted_tiles=self.use_causal_exit,
                 interleave_queries=interleave_q,
                 h32_int_relu=self.use_h32_int_relu,
+                h32_static_loop=self.h32_static_loop,
+                h32_sms_mult=self.h32_sms_mult,
                 h64_int_relu=self.use_h64_int_relu,
                 kv_stages=self.fp8_kv_stages,
             )
@@ -2086,6 +2105,8 @@ class RatchetTopK:
                 sorted_tiles=self.use_causal_exit,
                 interleave_queries=interleave_q,
                 h32_int_relu=self.use_h32_int_relu,
+                h32_static_loop=self.h32_static_loop,
+                h32_sms_mult=self.h32_sms_mult,
                 h64_int_relu=self.use_h64_int_relu,
                 kv_stages=self.fp8_kv_stages,
             )
