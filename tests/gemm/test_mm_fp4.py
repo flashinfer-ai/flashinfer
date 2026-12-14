@@ -1069,7 +1069,9 @@ def test_sm8x_mm_fp4_quantize_a_matches_mm_fp4(res_dtype):
     a = torch.randn([m, k], device="cuda", dtype=res_dtype)
     g = ((448 * 6) / a.float().abs().max()).reshape(1)
     alpha = (1.0 / g).reshape(1)
-    a_fp4, a_s = nvfp4_quantize(a, g, sfLayout=SfLayout.layout_128x4, do_shuffle=False)
+    a_fp4, a_s = nvfp4_quantize(
+        a, g, sfLayout=SfLayout.layout_128x4, do_shuffle=False, nvfp4_4over6=None
+    )
     expected = mm_fp4(a_fp4, b_fp4.T, a_s, b_s.T, alpha, res_dtype)
     out = sm8x_mm_fp4_quantize_a(a, g, b_fp4.T, b_s, alpha, nvfp4_4over6=None)
     torch.testing.assert_close(out, expected, rtol=0, atol=0)
