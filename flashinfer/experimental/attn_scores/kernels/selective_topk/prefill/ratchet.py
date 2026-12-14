@@ -54,6 +54,8 @@ def _default_final_wave_chunks(
     env = os.environ.get("FLASHINFER_RATCHET_W3_CHUNKS", "").strip()
     if env:
         return max(1, int(env))
+    if not _env_flag("FLASHINFER_RATCHET_L2_CHUNK_EXTENDED", True):
+        return 3 if ((not is_mxfp4) and heads == 64 and final_tiles > 1600) else 1
     if is_mxfp4:
         return 2 if final_tiles > 2048 else 1
     if final_tiles <= 1024:

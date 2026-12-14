@@ -451,6 +451,13 @@ def test_l2_resident_final_wave_chunks_budget(monkeypatch):
         chunk_mb = (math.ceil(ft / c) * bpt) / (1024.0 * 1024.0)
         assert chunk_mb <= 37.5, f"Chunk too large ({chunk_mb:.1f} MB) for ft={ft} H={heads}"
 
+    # Verify baseline A/B toggle reproduces 1bdc5d2ff exactly
+    monkeypatch.setenv("FLASHINFER_RATCHET_L2_CHUNK_EXTENDED", "0")
+    assert chunks_fn(3280, 64, False) == 3
+    assert chunks_fn(1536, 64, False) == 1
+    assert chunks_fn(3280, 32, False) == 1
+    assert chunks_fn(3280, 32, True) == 1
+
 
 @pytest.mark.parametrize("tile_mult", [1, 8])
 def test_sorted_wave_causal_binary_search_exact(tile_mult):
