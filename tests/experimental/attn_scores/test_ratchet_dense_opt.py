@@ -369,6 +369,20 @@ def test_b200_smem_and_tile_cnt_alias_budgets():
         assert max_keys * 4 >= 4096 * 4
         assert total_cta * min_blocks <= b200_smem
 
+    # Verify K2 SMEM budgets for num_kv_stages=6 on B200 (228 KiB/SM) and lean UMMA lcm(6,2)=6<=8:
+    # 1) FP8 H64 (dsv4_alias_kv=True, num_q_stages=2, Uint16 sTiles <= 1600):
+    fp8_h64_smem = 6 * 128 * 128 + 2 * 256 * 128 + 2 * 256 * 4 + 6 * 128 * 4 + 1600 * 2 + 1024
+    assert fp8_h64_smem <= b200_smem
+    assert math.lcm(6, 2) <= 8
+    # 2) FP8 H32 (sKV_1=sKV_0, num_q_stages=1 or 2, Uint16 sTiles <= 1600):
+    fp8_h32_q1_smem = 6 * 128 * 128 + 1 * 256 * 128 + 1 * 256 * 4 + 6 * 128 * 4 + 1600 * 2 + 1024
+    fp8_h32_q2_smem = 6 * 128 * 128 + 2 * 256 * 128 + 2 * 256 * 4 + 6 * 128 * 4 + 1600 * 2 + 1024
+    assert fp8_h32_q1_smem <= b200_smem
+    assert fp8_h32_q2_smem <= b200_smem
+    # 3) MXFP4 H32 (num_groups=2, num_q_stages=1, N=128, Uint16 sTiles <= 1664):
+    fp4_h32_smem = 2 * 6 * (128 * 64 + 128 * 4) + 128 * 64 + 128 * 4 + 128 * 4 + 1664 * 2 + 1024
+    assert fp4_h32_smem <= b200_smem
+
 
 # ---------------------------------------------------------------------------
 # 2. Wave schedule, L2 chunking, sorted-wave causal exit, & math safety (CPU)
@@ -649,6 +663,10 @@ def test_sm100_dense_opt_exact_chunk_causal_and_supertile(
     monkeypatch.setenv("FLASHINFER_RATCHET_K512_W0_32", "1")
     monkeypatch.setenv("FLASHINFER_RATCHET_H32_K2048_SUPERTILE", "1")
     monkeypatch.setenv("FLASHINFER_RATCHET_FP4_SUPERTILE", "1")
+    monkeypatch.setenv("FLASHINFER_RATCHET_H32_K2048_INTERLEAVE", "1")
+    monkeypatch.setenv("FLASHINFER_RATCHET_H64_INT_RELU", "1")
+    monkeypatch.setenv("FLASHINFER_RATCHET_KV_STAGES", "6")
+    monkeypatch.setenv("FLASHINFER_RATCHET_FP4_KV_STAGES", "6")
 
     eng_opt = RatchetTopK(
         q,

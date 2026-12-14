@@ -194,6 +194,7 @@ def _compile_mxfp4_ratchet_k2(
     resume_cursor: bool = False,
     streaming_store: bool = False,
     sorted_tiles: bool = False,
+    kv_stages: int = 4,
 ):
     attrs = dict(
         pdl=pdl,
@@ -215,7 +216,7 @@ def _compile_mxfp4_ratchet_k2(
         remove_online_sf_transpose=remove_sf_transpose,
         use_batched_store=False,
         num_umma_stages=1,
-        num_kv_stages=4,
+        num_kv_stages=kv_stages,
         max_w_in_reg=32,
         num_epi_subtiles=1,
         math_registers=112,
@@ -299,6 +300,10 @@ def _compile_fp8_ratchet_k2(
     dense_gate_offset: int = 0,
     streaming_store: bool = False,
     sorted_tiles: bool = False,
+    interleave_queries: bool = False,
+    h32_int_relu: bool = False,
+    h64_int_relu: bool = True,
+    kv_stages: int = 4,
 ):
     attrs = dict(
         pdl=pdl,
@@ -334,6 +339,9 @@ def _compile_fp8_ratchet_k2(
         ratchet_dense_gate_offset=dense_gate_offset,
         ratchet_streaming_store=streaming_store,
         ratchet_sorted_tiles=sorted_tiles,
+        ratchet_interleave_queries=interleave_queries,
+        ratchet_h32_int_relu=h32_int_relu,
+        num_kv_stages=kv_stages,
     )
     if heads == 32:
         attrs.update(
@@ -345,6 +353,8 @@ def _compile_fp8_ratchet_k2(
         )
         if pair_queries:
             attrs.update(glm_pair_queries=True, q_stage_override=1)
+        if interleave_queries:
+            attrs["q_stage_override"] = 1
     else:
         # With static_main_loop=True (compile-time _FixedStage barriers), dsv4_alias_kv +
         # dsv4_direct_sync saved ~2.5ms on H64 1M B200 (62.23ms -> 59.65ms).
@@ -354,11 +364,11 @@ def _compile_fp8_ratchet_k2(
             dsv4_direct_sync=True,
             static_main_loop=True,
         )
-        if top_k == 2048 and use_relu_trick:
+        if use_relu_trick and (top_k == 2048 or h64_int_relu):
             attrs.update(dsv4_integer_period=32)
-            if dense_gate_offset and tile_mult == 8:
-                # The H64 fallback aliases its two KV buffers, leaving room for six stages.
-                attrs["num_kv_stages"] = 6
+        if top_k == 2048 and use_relu_trick and dense_gate_offset and tile_mult == 8:
+            # The H64 fallback aliases its two KV buffers, leaving room for six stages.
+            attrs["num_kv_stages"] = max(int(kv_stages), 6)
     if not use_relu_trick and DTYPES[signature[3][0]] == cutlass.BFloat16:
         attrs["weight_dtype"] = cutlass.BFloat16
 
@@ -561,6 +571,19 @@ class RatchetTopK:
             "FLASHINFER_RATCHET_CAUSAL_EXIT", True
         )
         self.use_seed_tail4 = _env_flag("FLASHINFER_RATCHET_SEED_TAIL4", True)
+        self.use_h32_k2048_interleave = (not self.use_smem_compact) and _env_flag(
+            "FLASHINFER_RATCHET_H32_K2048_INTERLEAVE", True
+        )
+        self.use_h32_int_relu = _env_flag("FLASHINFER_RATCHET_H32_INT_RELU", False)
+        self.use_h64_int_relu = _env_flag("FLASHINFER_RATCHET_H64_INT_RELU", True)
+        self.fp8_kv_stages = int(
+            os.environ.get("FLASHINFER_RATCHET_KV_STAGES", "6") or "6"
+        )
+        self.fp4_kv_stages = int(
+            os.environ.get("FLASHINFER_RATCHET_FP4_KV_STAGES", "6") or "6"
+        )
+        assert self.fp8_kv_stages in (4, 6, 8)
+        assert self.fp4_kv_stages in (4, 6, 8)
         self.jump_cfgs = {}
         if self.use_jump:
             self.jump_wave_idx = len(self.wave_ranges) - 2
@@ -900,6 +923,7 @@ class RatchetTopK:
         k2_w0_fn = _compile_mxfp4_ratchet_k2(
             0, False, max_smem_tiles, cols0, prepare_sf, sms, _sig(k2_w0_args[:-2]),
             use_relu_trick=use_relu_trick, pdl=self.pdl, w0_dense=self.use_w0_dense,
+            kv_stages=self.fp4_kv_stages,
         )
         k2_filt_fn = _compile_mxfp4_ratchet_k2(
             64, True, max_smem_tiles, cols_filt, prepare_sf, sms,
@@ -908,6 +932,7 @@ class RatchetTopK:
             tile_mult=1,
             streaming_store=self.use_streaming_store,
             sorted_tiles=self.use_causal_exit,
+            kv_stages=self.fp4_kv_stages,
         )
         k2_final_fn = (
             _compile_mxfp4_ratchet_k2(
@@ -917,6 +942,7 @@ class RatchetTopK:
                 tile_mult=self.final_tile_mult,
                 streaming_store=self.use_streaming_store,
                 sorted_tiles=self.use_causal_exit,
+                kv_stages=self.fp4_kv_stages,
             )
             if self.final_tile_mult == 8
             else k2_filt_fn
@@ -932,6 +958,7 @@ class RatchetTopK:
                 resume_cursor=True,
                 streaming_store=self.use_streaming_store,
                 sorted_tiles=self.use_causal_exit,
+                kv_stages=self.fp4_kv_stages,
             )
             if len(self.final_wave_chunks) > 1
             else None
@@ -1984,6 +2011,13 @@ class RatchetTopK:
 
         init_c = top_k // num_banks
         pair_queries = (heads == 32 and top_k == 2048 and m % 8 == 0 and n > 4 * top_k)
+        interleave_q = (
+            self.use_h32_k2048_interleave
+            and heads == 32
+            and top_k >= 1024
+            and m % 8 == 0
+            and use_relu_trick
+        )
         flash_epi = (heads == 32 and top_k == 512 and m >= 8192 and n >= 64 * top_k)
         use_offsets32_w0 = heads == 32 and m * cols0 < 2**31
         use_offsets32_filt = heads == 32 and m * cols_filt < 2**31
@@ -1995,6 +2029,10 @@ class RatchetTopK:
             flash_epi=flash_epi, splits=splits, offsets32=use_offsets32_w0,
             tile_mult=1,
             w0_dense=self.use_w0_dense,
+            interleave_queries=interleave_q,
+            h32_int_relu=self.use_h32_int_relu,
+            h64_int_relu=self.use_h64_int_relu,
+            kv_stages=self.fp8_kv_stages,
         )
         k2_filt_fn = _compile_fp8_ratchet_k2(
             heads, top_k, init_c, True, max_smem_tiles, cols_filt, sms,
@@ -2004,6 +2042,10 @@ class RatchetTopK:
             tile_mult=1,
             streaming_store=self.use_streaming_store,
             sorted_tiles=self.use_causal_exit,
+            interleave_queries=interleave_q,
+            h32_int_relu=self.use_h32_int_relu,
+            h64_int_relu=self.use_h64_int_relu,
+            kv_stages=self.fp8_kv_stages,
         )
         k2_final_fn = (
             _compile_fp8_ratchet_k2(
@@ -2014,6 +2056,10 @@ class RatchetTopK:
                 tile_mult=8,
                 streaming_store=self.use_streaming_store,
                 sorted_tiles=self.use_causal_exit,
+                interleave_queries=interleave_q,
+                h32_int_relu=self.use_h32_int_relu,
+                h64_int_relu=self.use_h64_int_relu,
+                kv_stages=self.fp8_kv_stages,
             )
             if self.final_tile_mult == 8
             else k2_filt_fn
@@ -2030,6 +2076,10 @@ class RatchetTopK:
                 resume_cursor=True,
                 streaming_store=self.use_streaming_store,
                 sorted_tiles=self.use_causal_exit,
+                interleave_queries=interleave_q,
+                h32_int_relu=self.use_h32_int_relu,
+                h64_int_relu=self.use_h64_int_relu,
+                kv_stages=self.fp8_kv_stages,
             )
             if len(self.final_wave_chunks) > 1
             else None

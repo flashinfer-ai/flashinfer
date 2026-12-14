@@ -130,7 +130,7 @@ from .selection import (
     propose,
 )
 
-from .integer_relu_fast import integer_relu4
+from .integer_relu_fast import integer_relu, integer_relu4
 
 _RND_RN = "rn"
 
@@ -228,6 +228,8 @@ class FP8PrefillMQALogitsKernel:
         ratchet_dense_gate_offset: int = 0,
         ratchet_streaming_store: bool = False,
         ratchet_sorted_tiles: bool = False,
+        ratchet_interleave_queries: bool = False,
+        ratchet_h32_int_relu: bool = False,
         num_kv_stages: int = 4,
     ):
         self.pdl = bool(pdl)
@@ -244,6 +246,8 @@ class FP8PrefillMQALogitsKernel:
         self.ratchet_dense_gate_offset = int(ratchet_dense_gate_offset)
         self.ratchet_streaming_store = bool(ratchet_streaming_store)
         self.ratchet_sorted_tiles = bool(ratchet_sorted_tiles)
+        self.ratchet_interleave_queries = bool(ratchet_interleave_queries)
+        self.ratchet_h32_int_relu = bool(ratchet_h32_int_relu)
         # Opt-in BF16 head math; the default FP32 epilogue is retained.
         self.native_lowp = bool(native_bf16 or native_fp16)
         self.native_dtype = cutlass.Float16 if native_fp16 else cutlass.BFloat16
@@ -346,7 +350,16 @@ class FP8PrefillMQALogitsKernel:
         )
         self.interleaved_queries = strict_interleave or (
             num_heads == 32
-            and top_k == 512
+            and (
+                top_k == 512
+                or (
+                    self.ratchet_interleave_queries
+                    and full_q_blocks
+                    and weight_dtype == cutlass.Float32
+                    and not self.native_lowp
+                    and output_dtype == cutlass.Float32
+                )
+            )
             and umma_n == 256
             and not glm_two_math_wg
             and glm_integer_period == 0
@@ -3174,14 +3187,19 @@ class FP8PrefillMQALogitsKernel:
                             else:
                                 if cutlass.const_expr(self.interleaved_queries):
                                     for cached_h in cutlass.range_constexpr(32):
-                                        glm_weights[cached_h * 2 + local_q] = (
-                                            _uniform_weight(
-                                                mW_raw.iterator
-                                                + (q_block_idx * self.block_q + slot)
-                                                * self.num_heads
-                                                + cached_h
-                                            )
+                                        w_u = _uniform_weight(
+                                            mW_raw.iterator
+                                            + (q_block_idx * self.block_q + slot)
+                                            * self.num_heads
+                                            + cached_h
                                         )
+                                        if cutlass.const_expr(
+                                            self.ratchet_h32_int_relu
+                                            and self.use_relu_trick
+                                            and cached_h < 4
+                                        ):
+                                            w_u = w_u * cutlass.Float32(2.0)
+                                        glm_weights[cached_h * 2 + local_q] = w_u
                                 else:
                                     for cached_h in cutlass.range_constexpr(32):
                                         glm_weights[local_q * 32 + cached_h] = sW[
@@ -3353,6 +3371,11 @@ class FP8PrefillMQALogitsKernel:
                                                     chunk * (16 // num_epi_subtiles),
                                                     16 // num_epi_subtiles,
                                                     self.use_relu_trick,
+                                                    integer_mask=(
+                                                        15
+                                                        if self.ratchet_h32_int_relu
+                                                        else 0
+                                                    ),
                                                 )
                                             result = cute.make_tensor(
                                                 pair_acc.iterator, cute.make_layout(2)
@@ -4001,6 +4024,11 @@ class FP8PrefillMQALogitsKernel:
                                                     chunk * (16 // num_epi_subtiles),
                                                     16 // num_epi_subtiles,
                                                     self.use_relu_trick,
+                                                    integer_mask=(
+                                                        15
+                                                        if self.ratchet_h32_int_relu
+                                                        else 0
+                                                    ),
                                                 )
                                             result = cute.make_tensor(
                                                 pair_acc.iterator, cute.make_layout(2)
@@ -4638,6 +4666,11 @@ class FP8PrefillMQALogitsKernel:
                                             chunk * (16 // num_epi_subtiles),
                                             16 // num_epi_subtiles,
                                             self.use_relu_trick,
+                                            integer_mask=(
+                                                15
+                                                if self.ratchet_h32_int_relu
+                                                else 0
+                                            ),
                                         )
                                     result = cute.make_tensor(
                                         pair_acc.iterator, cute.make_layout(2)
@@ -5147,6 +5180,9 @@ class FP8PrefillMQALogitsKernel:
                                     chunk * (16 // num_epi_subtiles),
                                     16 // num_epi_subtiles,
                                     self.use_relu_trick,
+                                    integer_mask=(
+                                        15 if self.ratchet_h32_int_relu else 0
+                                    ),
                                 )
                             result = cute.make_tensor(
                                 pair_acc.iterator, cute.make_layout(2)
@@ -5770,11 +5806,17 @@ def interleaved_partial(
     offset: cutlass.Constexpr,
     width: cutlass.Constexpr,
     relu: cutlass.Constexpr,
+    integer_mask: cutlass.Constexpr = 0,
 ):
     # Pair across queries; keep the original head order in each FP32 chain.
     for h in cutlass.range_constexpr(width):
         x = cute.make_tensor(fragment.iterator + h * 2, cute.make_layout(2)).load()
-        if cutlass.const_expr(relu):
+        if cutlass.const_expr(relu and ((integer_mask >> (offset + h)) & 1)):
+            v = cute.make_rmem_tensor((2,), cutlass.Float32)
+            v[0] = integer_relu(x[0])
+            v[1] = integer_relu(x[1])
+            positive = v.load()
+        elif cutlass.const_expr(relu):
             positive = indexer_add_packed_f32x2(x, abs(x), rnd="rn")
         else:
             positive = cute.max(
