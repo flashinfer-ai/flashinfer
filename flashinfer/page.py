@@ -434,8 +434,9 @@ def get_batch_indices_positions(
 
     from .triton.page import get_batch_indices_positions_kernel
 
+    seq_lens = seq_lens.to(device)
     get_batch_indices_positions_kernel[(batch_size,)](
-        append_indptr, seq_lens.to(device), batch_indices, positions,
+        append_indptr, seq_lens, batch_indices, positions,
         append_indptr.stride(0), seq_lens.stride(0),
         batch_indices.stride(0), positions.stride(0),
         num_stages=2,
