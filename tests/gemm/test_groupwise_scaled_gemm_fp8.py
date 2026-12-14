@@ -1452,7 +1452,7 @@ def test_grouped_cute_dsl_noncurrent_device(monkeypatch):
         pytest.skip("Requires two CUDA devices")
     initial = torch.cuda.current_device()
     target = (initial + 1) % torch.cuda.device_count()
-    _require_grouped_cute_dsl(sm100_only=True)
+    _require_grouped_cute_dsl(device=f"cuda:{target}", sm100_only=True)
     inputs = _grouped_cute_dsl_inputs(m=257, device=f"cuda:{target}")
     import flashinfer.gemm.kernels.grouped_gemm_contiguous_blackwell as mod
 

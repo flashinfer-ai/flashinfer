@@ -1043,7 +1043,7 @@ def sm8x_group_gemm_mxfp8_mxfp4_nt_groupwise(
     _tuned_rows_fp4(
         "group_gemm_mxfp8_mxfp4_nt_groupwise_sm8x", None,
         [a, b, a_scale.reshape(-1), b_scale.reshape(-1), ip[:-1], ip[1:],
-         torch.ones(groups, device=a.device), (sf_off - ip[:-1]).int(), out],
+         torch.ones(groups, dtype=torch.float32, device=a.device), (sf_off - ip[:-1]).int(), out],
     )  # fmt: skip
 
 
@@ -1145,7 +1145,7 @@ def sm8x_masked_scaled_bmm(
         _tuned_rows_fp4(
             "masked_scaled_bmm_sm8x", _FP4_FMT[block_scale_type],
             [a.view(q * m, k_a), b, *sf, st, st + masked_m.long().clamp(0, m),
-             torch.ones(q, device=a.device), torch.zeros_like(masked_m, dtype=torch.int32),
+             torch.ones(q, dtype=torch.float32, device=a.device), torch.zeros_like(masked_m, dtype=torch.int32),
              t.view(q * m, n)],
         )  # fmt: skip
     if t is not c:
@@ -1212,7 +1212,8 @@ def sm8x_ragged_scaled_bmm(
     if q == 0 or c.numel() == 0:
         return c
     ip = torch.cummax(m_indptr.clamp(0, total_m).long(), 0).values
-    gs = torch.ones(q, device=a.device)  # the cuTile kernel's 1 / (a_gs b_gs)
+    # the cuTile kernel's 1 / (a_gs b_gs)
+    gs = torch.ones(q, dtype=torch.float32, device=a.device)
     if a_global_scale is not None or b_global_scale is not None:
         ag = (
             _ones(a.device)
@@ -1325,7 +1326,11 @@ def sm8x_grouped_mm_fp4(
         a, b, a_descale, b_descale, m_indptr, k, block_size, out_dtype, out
     )
     if ip is not None:
-        gs = torch.ones(groups, device=a.device) if alpha is None else alpha
+        gs = (
+            torch.ones(groups, dtype=torch.float32, device=a.device)
+            if alpha is None
+            else alpha
+        )
         fmt = None if fp8_a else _FP4_FMT["nvfp4" if block_size == 16 else "mxfp4"]
         _tuned_rows_fp4(
             "grouped_mm_fp4_sm8x", fmt,

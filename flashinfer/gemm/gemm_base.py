@@ -13256,13 +13256,14 @@ def gemm_fp8_nt_groupwise(
             )
         return out
 
-    if backend in ("cutlass", "trtllm"):
+    # SM8x runs every backend on its dense GEMM, without the workspace
+    sm8x = get_compute_capability(a.device)[0] == 8
+    if backend in ("cutlass", "trtllm") and not sm8x:
         workspace_buffer = _get_stream_cache_buf(
             "gemm_fp8_nt_groupwise_workspace", DEFAULT_WORKSPACE_SIZE, a.device
         )
 
-    # SM8x runs every backend on its dense GEMM
-    if get_compute_capability(a.device)[0] == 8:
+    if sm8x:
         from .fp8_gemm_sm8x import sm8x_gemm_fp8_nt_groupwise
 
         sm8x_gemm_fp8_nt_groupwise(

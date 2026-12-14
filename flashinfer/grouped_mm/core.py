@@ -271,7 +271,9 @@ def grouped_mm_fp8(
         out_dtype = out.dtype
 
     if backend == "cudnn":
-        _check_cudnn_version(_CUDNN_MOE_MIN_VERSION, "grouped_mm_fp8")
+        major, minor = get_compute_capability(a.device)
+        if major != 8 or minor == 9:  # SM80 / SM86 / SM87 run without cuDNN
+            _check_cudnn_version(_CUDNN_MOE_MIN_VERSION, "grouped_mm_fp8")
         return _run_cudnn_moe_grouped_gemm(
             a,
             b,
@@ -414,9 +416,11 @@ def grouped_mm_mxfp8(
 
     if backend == "cudnn":
         major, minor = get_compute_capability(a.device)
-        _check_cudnn_version(
-            _cudnn_moe_block_scale_min_version(major * 10 + minor), "grouped_mm_mxfp8"
-        )
+        if major != 8:  # SM8x runs without cuDNN
+            _check_cudnn_version(
+                _cudnn_moe_block_scale_min_version(major * 10 + minor),
+                "grouped_mm_mxfp8",
+            )
         return _run_cudnn_moe_block_scale_grouped_gemm_mxfp8(
             a,
             b,
@@ -587,9 +591,10 @@ def grouped_mm_fp4(
 
     if backend == "cudnn":
         major, minor = get_compute_capability(a.device)
-        _check_cudnn_version(
-            _cudnn_moe_block_scale_min_version(major * 10 + minor), "grouped_mm_fp4"
-        )
+        if major != 8:  # SM8x runs without cuDNN
+            _check_cudnn_version(
+                _cudnn_moe_block_scale_min_version(major * 10 + minor), "grouped_mm_fp4"
+            )
         return _run_cudnn_moe_block_scale_grouped_gemm_fp4(
             a,
             b,

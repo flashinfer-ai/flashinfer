@@ -217,7 +217,8 @@ def test_w4a4(nvfp4_4over6_config, gated, tokens):
     out = _cutlass(m, x, ids, weights, scales, nvfp4_4over6=nvfp4_4over6_config)
     _close(out, ref)
     if nvfp4_4over6_config:  # the recipe reached the kernel
-        assert not torch.equal(_cutlass(m, x, ids, weights, scales), out)
+        plain = _cutlass(m, x, ids, weights, scales, nvfp4_4over6=None)
+        assert not torch.equal(plain, out)
         return
     swizzled = flashinfer.fp4_quantize(x, a1, 16)[1].view(torch.uint8)
     s1 = a2 * al1 if gated else a2.repeat(E)

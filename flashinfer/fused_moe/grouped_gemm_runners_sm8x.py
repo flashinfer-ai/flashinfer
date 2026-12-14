@@ -619,7 +619,18 @@ class _Sm8xTrtllmGroupedGemmFp8RunnerBase(_Sm8xCutlassGroupedGemmRunnerBase):
         self._routing, self._num_shared = routing, shared
         # Precomputed experts may repeat within a token; TRT-LLM's routing never does.
         self._repeated_experts = False
-        self._config_limit_tensor: Optional[torch.Tensor] = None
+        # Filled here, not on the first forward: that one may run under graph capture.
+        activation = self.config.activation
+        self._config_limit_tensor: Optional[torch.Tensor] = (
+            torch.full(
+                (self._num_local_experts,),
+                activation.limit,
+                dtype=torch.float32,
+                device=self.device,
+            )
+            if isinstance(activation, SwiGLUStep)
+            else None
+        )
 
     def _weight_inputs(
         self, kwargs: Mapping[str, Any], hidden_states_scale: Optional[torch.Tensor]
@@ -642,18 +653,8 @@ class _Sm8xTrtllmGroupedGemmFp8RunnerBase(_Sm8xCutlassGroupedGemmRunnerBase):
 
     def _config_limit(self) -> torch.Tensor:
         """``SwiGLUStep.limit`` of every expert, the kernels' value without a view limit."""
-        cached = self._config_limit_tensor
-        if cached is None:
-            activation = self.config.activation
-            assert isinstance(activation, SwiGLUStep)
-            cached = torch.full(
-                (self._num_local_experts,),
-                activation.limit,
-                dtype=torch.float32,
-                device=self.device,
-            )
-            self._config_limit_tensor = cached
-        return cached
+        assert self._config_limit_tensor is not None
+        return self._config_limit_tensor
 
     def run(  # type: ignore[override]
         self, inputs: List[Optional[torch.Tensor]], kwargs: Mapping[str, Any]

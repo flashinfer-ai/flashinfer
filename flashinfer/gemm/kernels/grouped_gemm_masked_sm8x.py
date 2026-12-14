@@ -275,7 +275,7 @@ def sm8x_get_cute_dsl_compiled_masked_gemm_kernel(
             _tuned_rows_fp4(
                 _NAME, fmt,
                 [x, w, st, s_wt, starts, starts + mm.long().clamp(0, big),
-                 torch.ones(l, device=dev) if scale is None else scale, asf_off,
+                 torch.ones(l, dtype=torch.float32, device=dev) if scale is None else scale, asf_off,
                  o2.view(l * big, small)],
             )  # fmt: skip
             if o2 is not dst:

@@ -3561,7 +3561,9 @@ void w4a16_moe_sm80_gemm(
     TVM_FFI_ICHECK(g1 ? rs.numel() >= act.numel() / K : rs.numel() >= max_blocks * row_tile)
         << "row_scales: GEMM1 [tokens], GEMM2 [max_blocks x row_tile]";
     p.ws = static_cast<float*>(rs.data_ptr());
-    TVM_FFI_ICHECK((reinterpret_cast<uintptr_t>(p.ws) & 7) == 0) << "row_scales: 8 B aligned";
+    // GEMM1 loads one scale per row, GEMM2 a float2 per row pair
+    TVM_FFI_ICHECK((reinterpret_cast<uintptr_t>(p.ws) & (g1 ? 3 : 7)) == 0)
+        << "row_scales: GEMM1 4 B, GEMM2 8 B aligned";
   }
   const int columns = static_cast<int>(N / kTileN);
   const bool nc2 = row_tile == 96 || variant == kW64s || variant == kG2W64x || variant == kG2W64v;

@@ -64,12 +64,16 @@ def _ones(device: torch.device) -> torch.Tensor:
     key = (device.type, device.index)
     value = _ones_cache.get(key)
     if value is None:
-        if _is_current_stream_capturing():
-            raise RuntimeError(
-                "SM8x dense FP4 needs a constant on the device; run one call before "
-                "capturing it in a CUDA graph."
-            )
-        value = _ones_cache[key] = torch.ones(1, dtype=torch.float32, device=device)
+        with torch.cuda.device(device):
+            if _is_current_stream_capturing():
+                raise RuntimeError(
+                    "SM8x dense FP4 needs a constant on the device; run one call "
+                    "before capturing it in a CUDA graph."
+                )
+            value = torch.ones(1, dtype=torch.float32, device=device)
+            # published only once written, so another stream can read it without waiting
+            torch.cuda.current_stream().synchronize()
+        _ones_cache[key] = value
     return value
 
 
@@ -542,6 +546,8 @@ def _run_fp4(
         return
     if alpha is None:
         alpha = _ones(a.device)
+    elif not alpha.is_contiguous():  # a per-token view; the GEMMs read it densely
+        alpha = alpha.contiguous()
     module = _mm_module(out.dtype, not (mx or shuffled or sf_8x4), f16_acc)
     # the dense prep (split > 1's arrival counts are in the call's scratch, zeroed by the prep)
     args = (r, 5 if mx else 6 if sf_8x4 else 0, shuffled, split, workspace)
@@ -821,14 +827,17 @@ class Sm8xMmFp4QuantizeARunner(Sm8xMmFp4Runner):
 
 
 @functools.cache
-def _quantize_a_tuning() -> TuningConfig:
+def _quantize_a_tuning(per_token_alpha: bool) -> TuningConfig:
     from dataclasses import replace
 
     from .gemm_base import _MM_FP4_TUNING_CONFIG_128x4
 
+    rows = (6, 4) if per_token_alpha else (6,)  # out, and a per-token alpha
     return replace(
         _MM_FP4_TUNING_CONFIG_128x4,
-        constraint_specs=(ConstraintSpec(6, 0, lambda shapes: shapes[0][0]),),
+        constraint_specs=tuple(
+            ConstraintSpec(i, 0, lambda shapes: shapes[0][0]) for i in rows
+        ),
     )
 
 
@@ -859,7 +868,10 @@ def sm8x_mm_fp4_quantize_a(
     else:
         runners = [Sm8xMmFp4QuantizeARunner(nvfp4_4over6_config)]
     runner, tactic = AutoTuner.get().choose_one(
-        "mm_fp4_quantize_a_sm8x", runners, _quantize_a_tuning(), inputs
+        "mm_fp4_quantize_a_sm8x",
+        runners,
+        _quantize_a_tuning(alpha.numel() > 1),
+        inputs,
     )
     runner(inputs=inputs, tactic=tactic)
     return out

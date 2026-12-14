@@ -284,13 +284,13 @@ def _w4a16_moe_sm80(
                    for t, n in scales)
             or any(t is not None and (t.dtype not in bt or t.numel() != num_experts * n)
                    for t, n in bias)
-            or r1.data_ptr() % 16 or r2.data_ptr() % 16 or per_token_scale.data_ptr() % 8
+            or r1.data_ptr() % 16 or r2.data_ptr() % 16 or per_token_scale.data_ptr() % 4
             or finalize and (out.dim() != 2 or out.shape[1] != hidden or out.data_ptr() % 16)
         ):  # fmt: skip
             raise ValueError(
                 "Below SM100 per token the SM80 kernels' tensors are contiguous: the scales FP32 "
                 "[1] or [num_experts] (fc2_den [1]), the biases FP32, BF16 or FP16 [num_experts, "
-                "N], the packed weights and output 16 B and per_token_scale 8 B aligned, the "
+                "N], the packed weights and output 16 B and per_token_scale 4 B aligned, the "
                 "output [num_tokens, hidden]."
             )
     # MX inputs: the extension module's prep
@@ -640,13 +640,15 @@ def _trtllm_fp4_sm80_moe(
         )))
         or s_gate is None or s2 is None or ((w4a4 or fp8 and x_scale is None) and s1 is None)
         or a.get("workspace_buffer") is not None or a.get("routing_metadata") is not None
+        or any(a.get(f"localized_{k}") is not None for k in ("weights", "streams", "sm_count"))
     ):  # fmt: skip
         raise NotImplementedError(
             "Below SM100 TRT-LLM FP4 runs on packed weights: NVFP4 hidden states, BF16 ones (with "
             "an FP32 global scale for NVFP4 activations), per token NVFP4 activations, MXFP8 or "
             "FP8 ones (MXFP4 packed weights), with the GEMM scalars; valid sizes multiples of 16 "
             "(MXFP8 and FP8: 32), the output [num_tokens, valid hidden] (without valid sizes at "
-            "most hidden wide: its leading columns); no workspace_buffer or routing_metadata."
+            "most hidden wide: its leading columns); no workspace_buffer, routing_metadata or "
+            "localized_* arguments."
         )
     if fo is not None and (  # SM100's checks
         not isinstance(fo, (tuple, list)) or len(fo) != 3
