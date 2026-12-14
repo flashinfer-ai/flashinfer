@@ -327,3 +327,27 @@ An explicit `MASTER_PORT`, or a non-standalone `TORCHRUN_PREFIX` when a pending
 batch uses torchrun, forces one group worker so independently launched tests
 cannot share a fixed rendezvous.
 Multi-node placement and coordination are unchanged.
+
+Run the file-cost helper from the repository root to estimate the cost of a
+test file on an eight-GPU allocation.
+
+```bash
+python -m scripts.infra.test_sharding.file_costs --capacity 8 \
+    tests/comm/test_allreduce_unified_api.py
+```
+
+Pass `--duration-estimates` with a timing CSV to use observed durations.
+The helper parses test source without importing it and reuses
+`EstimateBook` and its runtime first-row policy,
+combining measured function durations, fallback case counts and source overhead
+with conservative GPU-width hints. Statically ordinary and remote-only functions
+are excluded using inherited module/class/function resource marks; dynamic marks
+and parameter declarations are retained conservatively. Its JSON includes
+estimated GPU-seconds and
+timing coverage per file. Unknown/dynamic resource widths, node-exclusive files
+and host-memory-heavy files use whole-allocation cost. The helper also uses
+whole-allocation cost for `--serial` and for fixed or malformed rendezvous
+settings, since it cannot rule out torchrun before collection. These estimates guide
+placement only: pytest and the native executor still determine actual cases,
+resource eligibility and scheduling. Mixed-resource files and changing parameter
+matrices can make static costs approximate; they are not throughput guarantees.
