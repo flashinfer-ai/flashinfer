@@ -154,13 +154,30 @@ __device__ __forceinline__ float x_round(float v) { return static_cast<float>(to
 // W4A16_SM80_OUT_F16, W4A16_SM80_OUT_F32 (a BF16 module): GEMM2 alone (no finalize, no row scales)
 // writes FP16, rounded once from FP32, or FP32 (the dense GEMMs' float16, float32 outputs). OT:
 // GEMM2's output type.
+// W4A16_SM80_IO_BF16 (an FP16-accumulate module): the dense mm_fp4 on a BF16 a (quantized by the
+// dense prep, then restored to FP16 as the FP16 module's) writes BF16, rounded once from FP32.
 #if defined(W4A16_SM80_OUT_F16) || defined(W4A16_SM80_OUT_F32)
 static_assert(!kF16, "W4A16_SM80_OUT_F16 and W4A16_SM80_OUT_F32 are a BF16 module's");
 constexpr bool kOutOnly = true;
+constexpr bool kInBf16 = false;
+#elif defined(W4A16_SM80_IO_BF16)
+static_assert(kF16Acc, "W4A16_SM80_IO_BF16 is an FP16-accumulate module's");
+constexpr bool kOutOnly = true;
+constexpr bool kInBf16 = true;
 #else
 constexpr bool kOutOnly = false;
+constexpr bool kInBf16 = false;
 #endif
-#if defined(W4A16_SM80_OUT_F16)
+// The dense prep's 16-bit input type.
+constexpr DLDataType kAdl = kInBf16 ? dl_bfloat16 : kXdl;
+#if defined(W4A16_SM80_IO_BF16)
+using OT = __nv_bfloat16;
+__device__ __forceinline__ OT to_o(float v) { return __float2bfloat16_rn(v); }
+__device__ __forceinline__ __nv_bfloat162 to_o2(float lo, float hi) {
+  return __floats2bfloat162_rn(lo, hi);
+}
+constexpr DLDataType kOdl = dl_bfloat16;
+#elif defined(W4A16_SM80_OUT_F16)
 using OT = __half;
 __device__ __forceinline__ OT to_o(float v) { return __float2half_rn(v); }
 __device__ __forceinline__ __half2 to_o2(float lo, float hi) { return __floats2half2_rn(lo, hi); }
@@ -2449,7 +2466,8 @@ __device__ __forceinline__ void dequant_input(DqArgs const& d) {
     uint2 c;
     uint8_t s;
     if constexpr (BF) {  // the input quantizer's recipe (16 values a thread: no shuffle)
-      tensorrt_llm::kernels::PackedVec<XT, 16> v;
+      // the dense prep (PK) of a W4A16_SM80_IO_BF16 module reads BF16
+      tensorrt_llm::kernels::PackedVec<std::conditional_t<PK && kInBf16, __nv_bfloat16, XT>, 16> v;
       long xi = i;
       if constexpr (PE) {  // entry t: its token's row, its expert's scale (other experts: 1)
         const int e = __ldg(d.ids + t);
@@ -3161,7 +3179,7 @@ static void prep_host(TensorView topk_ids, TensorView meta, TensorView rowmap, T
 #endif
   if (dq) {
     TensorView xv = x.value(), sv = x_sf.value(), ov = x_out.value();
-    const bool bf16 = xv.dtype() == kXdl;  // 16-bit input (kF16: FP16)
+    const bool bf16 = xv.dtype() == (dense ? kAdl : kXdl);  // 16-bit input (kF16: FP16)
     if (!bf16) {
       CHECK_INPUT_AND_TYPE(xv, dl_uint8);
     }
@@ -3871,7 +3889,7 @@ bool w4a16_moe_sm80_mm_fp4(TensorView a, TensorView b, TensorView a_sf, TensorVi
                            bool shuffled, int64_t split, tvm::ffi::Optional<TensorView> scratch) {
   // a16: a [M, K] of the module's 16-bit type, quantized by prep under a_sf, FP32 [1] the global
   // scale (fp4_quantize's), with the input quantizer's recipe (x_fmt 0)
-  const bool a16 = a.dtype() == kXdl && x_fmt == 0;
+  const bool a16 = a.dtype() == kAdl && x_fmt == 0;
   TVM_FFI_ICHECK(a.ndim() == 2 && b.ndim() == 2 && out.ndim() == 2 &&
                  a.size(1) == (a16 ? 2 : 1) * b.size(0))
       << "mm_fp4: a [M, K / 2] (16-bit: [M, K]), b [K / 2, N], out [M, Nout]";
@@ -3911,7 +3929,7 @@ bool w4a16_moe_sm80_mm_fp4(TensorView a, TensorView b, TensorView a_sf, TensorVi
       meta(ip, dl_int32, dev, nmeta), rowmap(ip + nmeta, dl_int32, dev, nrow),
       workspace(ip, dl_int32, dev, 0), act(base + act_at, kXdl, dev, M, K),
       sums(base + sum_at, dl_float32, dev, nsum),
-      x(a.data_ptr(), a16 ? kXdl : dl_uint8, dev, M, a16 ? K : kh),
+      x(a.data_ptr(), a16 ? kAdl : dl_uint8, dev, M, a16 ? K : kh),
       x_sf(a_sf.data_ptr(), a16 ? dl_float32 : dl_uint8, dev, a_sf.numel()),
       w(b.data_ptr(), dl_uint8, dev, N, kh), sf(b_sf.data_ptr(), dl_uint8, dev, b_sf.numel());
   using Opt = tvm::ffi::Optional<TensorView>;
@@ -4006,7 +4024,8 @@ void w4a16_moe_sm80_gemm_fp8(TensorView w, TensorView alpha, tvm::ffi::Optional<
   if (bs.has_value()) {
     CHECK_INPUT_AND_TYPE(bs.value(), dl_float32);
   }
-  TVM_FFI_ICHECK(kF16 ? w_fmt == 3 : w_fmt == 1 || w_fmt == 2 || (w_fmt == 3 && !kOutOnly))
+  TVM_FFI_ICHECK(kF16 ? w_fmt == 3 && !kOutOnly
+                      : w_fmt == 1 || w_fmt == 2 || (w_fmt == 3 && !kOutOnly))
       << "w_fmt: 1 (E4M3) or 2 (E5M2; BF16 modules), 3 (E4M3 over a 16-bit act; no out module)";
   TVM_FFI_ICHECK(w_fmt == 3 ? !(shuffled || sf.has_value() || gsb.has_value() || bs.has_value())
                             : !bias.has_value())

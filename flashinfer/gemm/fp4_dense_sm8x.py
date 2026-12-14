@@ -742,12 +742,18 @@ def sm8x_mm_nvfp4_svdquant(
 def _quantize_a_module(dtype: torch.dtype, device: torch.device, nvfp4_4over6_config):
     """The module whose dense prep quantizes a 16-bit ``a`` under the 4over6 ``nvfp4_4over6_config``
     (fp4_quantize's software converter) and restores it: FP16, the FP16 module (FP16 output;
-    SM89: the FP16-accumulate one); BF16, the BF16 module."""
+    SM89: the FP16-accumulate one); BF16, the BF16 module (SM89: the FP16-accumulate one that
+    restores ``a`` to FP16 and writes BF16)."""
+    sm89 = get_compute_capability(device) == (8, 9)
     if dtype == torch.float16:
-        if get_compute_capability(device) == (8, 9):
+        if sm89:
             return _f16acc_module(nvfp4_4over6_config)
         return gen_w4a16_moe_sm80_module(
             nvfp4_4over6_config, False, None, True
+        ).build_and_load()
+    if sm89:
+        return gen_w4a16_moe_sm80_module(
+            nvfp4_4over6_config, False, None, "acc_bf16"
         ).build_and_load()
     return gen_w4a16_moe_sm80_module(nvfp4_4over6_config).build_and_load()
 
