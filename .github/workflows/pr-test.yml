@@ -322,7 +322,9 @@ jobs:
           fi
           if [ -n "${S3_BUCKET}" ] && [ -n "${S3_REGION}" ]; then
             echo "CI_COMPILE_CACHE_S3_URL=https://${S3_BUCKET}.s3.${S3_REGION}.amazonaws.com/compile-cache/main" >> "${GITHUB_ENV}"
-            echo "CI_COMPILE_CACHE_S3_LANE=${CI_GPU_NAME}/${LANE}" >> "${GITHUB_ENV}"
+            # The lane becomes part of an object key, which ci/compile_cache_s3.sh
+            # limits to [A-Za-z0-9._-]: "RTX PRO 6000" is stored as RTX-PRO-6000.
+            echo "CI_COMPILE_CACHE_S3_LANE=${CI_GPU_NAME//[^A-Za-z0-9._-]/-}/${LANE}" >> "${GITHUB_ENV}"
             # Only scheduled runs on main write, and only once an admin has
             # created the upload role. A writer compiles in a directory no
             # earlier job on this runner (any of them a pull request) can have
