@@ -68,8 +68,8 @@ def test_mm_fp4_auto_sm12x_disable_stream_k_matches_cutlass(monkeypatch, tmp_pat
         offered.append([type(r) for r in runners])
         return runner, tactic
 
-    # A fresh AutoTuner (restored by monkeypatch) has an empty cache, so every call
-    # here is untuned, and other tests' entries stay.
+    # A fresh AutoTuner (restored by monkeypatch) has an empty cache, so the calls
+    # outside autotune(True) are untuned, and other tests' entries stay.
     _fresh_autotuner(monkeypatch, tmp_path)
     monkeypatch.setattr(AutoTuner, "choose_one", spy)
 
@@ -83,6 +83,12 @@ def test_mm_fp4_auto_sm12x_disable_stream_k_matches_cutlass(monkeypatch, tmp_pat
     monkeypatch.setenv("FLASHINFER_FP4_GEMM_DISABLE_STREAM_K", "1")
     _, auto_runners = run("auto")
     _, cutlass_runners = run("cutlass")
+    assert auto_runners == cutlass_runners
+    # Under autotune(True) the tuner profiles every runner it is offered, so check
+    # the lists there too.
+    with autotune(True):
+        _, auto_runners = run("auto")
+        _, cutlass_runners = run("cutlass")
     assert auto_runners == cutlass_runners
 
 
