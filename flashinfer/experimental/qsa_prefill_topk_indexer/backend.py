@@ -130,6 +130,12 @@ def run(
     max_row_keys: int,
 ) -> None:
     module = _get_qsa_prefill_topk_indexer_module()
+    if q.dtype == torch.float8_e4m3fn:
+        # FP8 indexer caches: widen to the kernel's BF16 operands. The cast is
+        # exact (every e4m3 value is a BF16 value), runs on the caller's
+        # stream, and is captured by a CUDA graph like the kernel itself.
+        q = q.to(torch.bfloat16)
+        compressed_keys = compressed_keys.to(torch.bfloat16)
     # Candidate-list workspace, sized from the shapes alone. It is allocated
     # per call through torch so that it follows the caller's allocator, stream
     # and CUDA-graph capture; nothing is cached inside the extension.

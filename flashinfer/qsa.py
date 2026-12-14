@@ -46,10 +46,11 @@ QSA_TOPK_INDEXER_BACKENDS = ("auto", "specialized")
 qsa_topk_indexer_dispatch_stats: dict = {"specialized": 0}
 qsa_topk_indexer_fallback_reasons: list = []
 
-# Flat-key prefill variant (qsa_prefill_topk_indexer): BF16 queries and a flat
-# BF16 key tensor with per-row key ranges. CR * BLOCK_TOPK token slots +
+# Flat-key prefill variant (qsa_prefill_topk_indexer): BF16 or FP8 (e4m3)
+# queries and a flat key tensor of the same dtype with per-row key ranges. CR * BLOCK_TOPK token slots +
 # (CR - 1) causal-tail slots, no count column.
 QSA_PREFILL_INDEXER_WIDTH = 2051
+QSA_PREFILL_INDEXER_DTYPES = (torch.bfloat16, torch.float8_e4m3fn)
 
 # Backends accepted by qsa_prefill_topk_indexer. Same pattern as
 # qsa_topk_indexer above: "specialized" is the only implementation of this
@@ -434,8 +435,10 @@ def _check_qsa_prefill_topk_indexer_inputs(
     for name, t in tensors:
         if t.device != device:
             raise ValueError(f"{name} must be on {device}, got {t.device}.")
-    if q.dtype != torch.bfloat16 or compressed_keys.dtype != torch.bfloat16:
-        raise ValueError("q and compressed_keys must be bfloat16.")
+    if q.dtype not in QSA_PREFILL_INDEXER_DTYPES or compressed_keys.dtype != q.dtype:
+        raise ValueError(
+            "q and compressed_keys must both be bfloat16 or both be float8_e4m3fn."
+        )
     if q.ndim != 3 or q.shape[1:] != (QSA_INDEXER_NUM_HEADS, QSA_INDEXER_HEAD_DIM):
         raise ValueError(
             f"q must have shape [rows, {QSA_INDEXER_NUM_HEADS}, "
@@ -459,9 +462,10 @@ def _check_qsa_prefill_topk_indexer_inputs(
         if not t.is_contiguous():
             raise ValueError(f"{name} must be contiguous.")
     # The kernel uses 16-byte vector loads on the BF16 buffers. Fresh torch
-    # allocations are aligned; only storage-offset views can fail this.
+    # allocations are aligned; only storage-offset views can fail this. FP8
+    # inputs are widened into fresh buffers first, so they need no alignment.
     for name, t in (("q", q), ("compressed_keys", compressed_keys)):
-        if t.data_ptr() % 16:
+        if t.dtype == torch.bfloat16 and t.data_ptr() % 16:
             raise ValueError(f"{name} must be 16-byte aligned (storage-offset view).")
     if isinstance(max_row_keys, bool) or not isinstance(max_row_keys, int):
         raise ValueError("max_row_keys must be a Python int.")
@@ -491,7 +495,7 @@ def _check_qsa_prefill_topk_indexer_inputs(
 
 
 @flashinfer_experimental_api(
-    feature="QSA stage-1 prefill top-k block indexer (BF16 flat compressed keys, SM107)"
+    feature="QSA stage-1 prefill top-k block indexer (BF16 or FP8 flat compressed keys, SM107)"
 )
 def qsa_prefill_topk_indexer(
     q: torch.Tensor,
@@ -506,8 +510,8 @@ def qsa_prefill_topk_indexer(
     backend: str = "auto",
 ) -> torch.Tensor:
     r"""Select the top-scoring compressed key blocks for every prefill query
-    row (QSA stage 1) over a flat BF16 key tensor with per-row key ranges, and
-    expand them to token indices.
+    row (QSA stage 1) over a flat BF16 or FP8 (e4m3) key tensor with per-row
+    key ranges, and expand them to token indices.
 
     This is the flat-key counterpart of :func:`qsa_topk_indexer`: one call
     covers all new tokens of a prefill batch, each request's compressed keys
@@ -521,6 +525,11 @@ def qsa_prefill_topk_indexer(
     the partial causal tail (the tokens from ``4 * ((pos + 1) // 4)`` through
     ``pos``, at most ``3``) follows the last block, then ``-1`` padding.
 
+    FP8 (e4m3) queries and keys, the dtype of an FP8 indexer cache, are
+    widened to BF16 inside the call. Every e4m3 value is a BF16 value, so the
+    scores are those of the stored FP8 values and the selection rule below is
+    unchanged.
+
     Selection rule. Scores are accumulated in float32 from exact BF16
     products. Every selected block's exact score is at least the exact
     512th-best score of the row minus a float32 rounding tolerance, selected
@@ -532,9 +541,11 @@ def qsa_prefill_topk_indexer(
     Parameters
     ----------
     q : torch.Tensor
-        BF16 indexer queries, shape ``[rows, 4, 128]``.
+        BF16 or FP8 (``torch.float8_e4m3fn``) indexer queries, shape
+        ``[rows, 4, 128]``.
     compressed_keys : torch.Tensor
-        BF16 compressed keys, shape ``[num_keys, 1, 128]``.
+        Compressed keys of the same dtype as ``q``, shape
+        ``[num_keys, 1, 128]``.
     row_starts, row_ends : torch.Tensor
         int32 ``[rows]`` half-open key range of each row. Must satisfy
         ``0 <= row_starts <= row_ends <= num_keys``; values are read on the

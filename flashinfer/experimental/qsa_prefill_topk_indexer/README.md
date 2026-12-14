@@ -1,9 +1,9 @@
-# Experimental QSA prefill top-k block indexer, flat BF16 keys (SM107)
+# Experimental QSA prefill top-k block indexer, flat BF16 or FP8 keys (SM107)
 
 `flashinfer.qsa_prefill_topk_indexer` is the stage-1 indexer of QSA sparse
 attention on the call contract a serving prefill path uses: one row per
-prefill token, BF16 queries `[rows, 4, 128]`, BF16 compressed keys in one flat
-`[num_keys, 1, 128]` buffer, and a per-row key window
+prefill token, BF16 or FP8 (e4m3) queries `[rows, 4, 128]`, compressed keys of
+the same dtype in one flat `[num_keys, 1, 128]` buffer, and a per-row key window
 `[row_starts[r], row_ends[r])` into that buffer. For every row it scores the
 visible blocks (`sum_h relu(q[r, h] . key)` over the 4 index heads), keeps the
 top 512, and writes int32 `[rows, 2051]`:
@@ -18,6 +18,10 @@ top 512, and writes int32 `[rows, 2051]`:
 Valid entries are a contiguous prefix of the row. The order of the blocks
 inside the prefix is unspecified (the consumer does not depend on it); it is
 deterministic for given inputs.
+
+FP8 queries and keys (an FP8 indexer cache) are widened to BF16 inside the
+call. The widening is exact, so the scores are those of the stored FP8 values
+and everything below applies unchanged.
 
 It is a different contract from `flashinfer.qsa_topk_indexer` (FP8 paged keys,
 `[T, 2052]` ascending ids plus a count column), which is unchanged.
@@ -64,7 +68,7 @@ backend selection.
   call — and frees it on return. Calls where no row has more than 512 visible
   blocks need none.
 - Caller contract (validated where it is cheap): `q`, `compressed_keys` and
-  `out` contiguous and 16-byte aligned; `row_starts`/`row_ends` int32,
+  `out` contiguous, `out` and BF16 inputs 16-byte aligned; `row_starts`/`row_ends` int32,
   `query_positions` int64, `sequence_lengths_for_rows` int32 (accepted for
   the serving call signature, not read by the kernel);
   `0 <= row_starts[r] <= row_ends[r] <= num_keys` and

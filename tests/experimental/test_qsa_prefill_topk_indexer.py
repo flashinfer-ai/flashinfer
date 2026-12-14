@@ -1,8 +1,8 @@
 # Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
 
-"""QSA stage-1 prefill top-k block indexer over flat BF16 keys (SM107) against
-an exact PyTorch reference and a tie-aware selection rule."""
+"""QSA stage-1 prefill top-k block indexer over flat BF16 or FP8 keys (SM107)
+against an exact PyTorch reference and a tie-aware selection rule."""
 
 import pytest
 import torch
@@ -208,6 +208,76 @@ def test_zero_scores():
     inp[1] = inp[1].float().abs().to(torch.bfloat16)
     out = qsa_prefill_topk_indexer(*inp, backend="specialized")
     check_selection(out, *inp[:6])
+
+
+FP8 = torch.float8_e4m3fn
+
+
+def to_fp8(inp):
+    """The same call with q and keys stored as FP8 (e4m3), and the BF16
+    tensors holding exactly those stored values."""
+    fp8 = list(inp)
+    fp8[0] = inp[0].float().clamp(-448.0, 448.0).to(FP8)
+    fp8[1] = inp[1].float().clamp(-448.0, 448.0).to(FP8)
+    wide = list(inp)
+    wide[0] = fp8[0].to(torch.bfloat16)
+    wide[1] = fp8[1].to(torch.bfloat16)
+    return fp8, wide
+
+
+def test_fp8_widening_is_exact():
+    """Every finite e4m3 code widens to the BF16 value it encodes."""
+    codes = torch.arange(256, dtype=torch.uint8, device="cuda")
+    finite = (codes & 0x7F) != 0x7F
+    sign = 1.0 - 2.0 * (codes >> 7).float()
+    exp = ((codes >> 3) & 0xF).float()
+    mant = (codes & 0x7).float()
+    value = torch.where(
+        exp == 0,
+        mant / 8.0 * 2.0**-6,
+        (1.0 + mant / 8.0) * torch.pow(torch.tensor(2.0, device="cuda"), exp - 7.0),
+    )
+    widened = codes.view(FP8).to(torch.bfloat16).float()
+    assert torch.equal(widened[finite], (sign * value)[finite])
+
+
+@pytest.mark.parametrize(
+    "prefix,extend",
+    [((0,), (2404,)), ((20000,), (700,)), ((9000, 0, 300), (40, 900, 1100))],
+)
+def test_fp8_inputs(prefix, extend):
+    """FP8 queries and keys select exactly what the BF16 tensors holding the
+    same values select, and satisfy the selection rule on those values."""
+    fp8, wide = to_fp8(make_inputs(prefix, extend, seed=31 + len(prefix)))
+    out = qsa_prefill_topk_indexer(*fp8, backend="specialized")
+    assert torch.equal(out, qsa_prefill_topk_indexer(*wide, backend="specialized"))
+    check_selection(out, *wide[:6])
+    assert fp8[0].dtype == FP8 and fp8[1].dtype == FP8
+
+
+def test_fp8_cuda_graph_replay_and_unaligned_view():
+    fp8, wide = to_fp8(make_inputs((5000,), (3000,), seed=33))
+    # FP8 inputs are widened into fresh buffers, so a storage-offset view is fine.
+    flat = torch.zeros(fp8[1].numel() + 1, dtype=FP8, device="cuda")
+    fp8[1] = flat[1:].view_as(fp8[1]).copy_(fp8[1])
+    eager = qsa_prefill_topk_indexer(*fp8, backend="specialized").clone()
+    check_selection(eager, *wide[:6])
+    out = torch.empty_like(eager)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        qsa_prefill_topk_indexer(*fp8, out=out, backend="specialized")
+    out.fill_(-7)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(out, eager)
+
+
+def test_mixed_dtypes_are_rejected():
+    fp8, wide = to_fp8(make_inputs((0,), (600,), seed=34))
+    with pytest.raises(ValueError, match="both be"):
+        qsa_prefill_topk_indexer(fp8[0], *wide[1:])
+    with pytest.raises(ValueError, match="both be"):
+        qsa_prefill_topk_indexer(wide[0], fp8[1], *wide[2:])
 
 
 def test_cuda_graph_replay():
