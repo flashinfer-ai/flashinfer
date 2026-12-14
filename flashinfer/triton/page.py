@@ -24,16 +24,20 @@ def get_batch_indices_positions_kernel(
     seq_lens_ptr,
     batch_indices_ptr,
     positions_ptr,
+    indptr_stride,
+    seq_lens_stride,
+    batch_indices_stride,
+    positions_stride,
     num_stages: tl.constexpr,
 ):
     batch_idx = tl.program_id(0)
 
-    batch_start = tl.load(append_indptr + batch_idx)
-    batch_end = tl.load(append_indptr + batch_idx + 1)
-    seq_len = tl.load(seq_lens_ptr + batch_idx)
+    batch_start = tl.load(append_indptr + batch_idx * indptr_stride)
+    batch_end = tl.load(append_indptr + (batch_idx + 1) * indptr_stride)
+    seq_len = tl.load(seq_lens_ptr + batch_idx * seq_lens_stride)
 
     for i in tl.range(batch_start, batch_end, 128, num_stages=num_stages):
         offsets = tl.arange(0, 128) + i
         mask = offsets < batch_end
-        tl.store(batch_indices_ptr + offsets, batch_idx, mask)
-        tl.store(positions_ptr + offsets, offsets + seq_len - batch_end, mask)
+        tl.store(batch_indices_ptr + offsets * batch_indices_stride, batch_idx, mask)
+        tl.store(positions_ptr + offsets * positions_stride, offsets + seq_len - batch_end, mask)
