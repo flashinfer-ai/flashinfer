@@ -507,6 +507,24 @@ def test_negative_prefix_views_use_logical_values(backend):
     check_result(wrapper, run_eager(wrapper, logical), case)
 
 
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("prefix", ["qo_indptr", "kv_indptr"])
+def test_negative_staging_alias_rejected_before_copy(backend, prefix):
+    case = serving_case(seed=13)
+    wrapper = make_wrapper(backend, case)
+    staged = wrapper.input_buffers()
+    # A rejected KV alias must leave the earlier Q destination untouched.
+    staged["qo_indptr"].zero_()
+    staged["kv_indptr"].zero_()
+    staged[prefix].copy_(-getattr(case, prefix))
+    before = {name: staged[name].clone() for name in ("qo_indptr", "kv_indptr")}
+    step = replace(case, **{prefix: torch._neg_view(staged[prefix])})
+    with pytest.raises(ValueError, match="negative"):
+        wrapper.plan(step.qo_indptr, step.kv_indptr, num_query_rows=case.rows)
+    for name, expected in before.items():
+        assert torch.equal(staged[name], expected)
+
+
 def test_output_rejects_current_prefix_after_replan():
     case = serving_case(seed=13)
     wrapper = make_wrapper("primsts", case)
