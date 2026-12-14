@@ -1,0 +1,229 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Regression tests for 4-byte routing pointer alignment in MegaMoE staging.
+
+``fused_quant_stage`` binds ``topk_ids`` and ``topk_weights`` with
+``assumed_align=4`` and reads them element-wise. Requiring 16-byte alignment
+on routing pointers caused sliced views such as ``[4, 1, 6]`` int32/fp32
+batches (24-byte row stride, ``data_ptr() % 16 == 8``) to silently fall back
+to the slow PyTorch staging path (issue #10694).
+"""
+
+from __future__ import annotations
+
+import importlib
+
+import pytest
+import torch
+
+_STAGING_MODULES = [
+    (
+        "flashinfer.moe_ep.backends.mega.kernel.sm107"
+        ".nvfp4_nvfp4_bf16_cutedsl.staging",
+        "nvfp4",
+        16,
+    ),
+    (
+        "flashinfer.moe_ep.backends.mega.kernel.sm107"
+        ".mxfp8_mxfp8_bf16_cutedsl.staging",
+        "mxfp8_e4m3",
+        32,
+    ),
+    (
+        "flashinfer.moe_ep.backends.mega.kernel.sm100"
+        ".mxfp8_mxfp8_bf16_cutedsl.staging",
+        "mxfp4_mxfp8",
+        32,
+    ),
+]
+
+
+def _sliced_routes(
+    top_k: int,
+    *,
+    weight_dtype: torch.dtype = torch.float32,
+    expected_mod16: int,
+    expected_mod4: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    ids_buf = torch.arange(4 * top_k, device="cuda", dtype=torch.int32).reshape(
+        4, 1, top_k
+    )
+    weights_buf = (
+        torch.linspace(0.1, 1.0, 4 * top_k, device="cuda", dtype=torch.float32)
+        .to(weight_dtype)
+        .reshape(4, 1, top_k)
+    )
+    topk_ids = ids_buf[1]
+    topk_weights = weights_buf[1]
+    assert topk_ids.is_contiguous() and topk_weights.is_contiguous()
+    assert topk_ids.data_ptr() % 16 == expected_mod16
+    assert topk_ids.data_ptr() % 4 == 0
+    assert topk_weights.data_ptr() % 4 == expected_mod4
+    return topk_ids, topk_weights
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize(("module_path", "quant_kind", "sf_vec"), _STAGING_MODULES)
+@pytest.mark.parametrize(
+    ("top_k", "expected_mod16"),
+    [
+        (6, 8),  # 24B stride (issue #10694 T=1, top_k=6 repro)
+        (5, 4),  # 20B stride (strictly 4B-aligned, not 8B-aligned)
+    ],
+)
+def test_4byte_aligned_routes_take_fused_stage(
+    monkeypatch,
+    module_path: str,
+    quant_kind: str,
+    sf_vec: int,
+    top_k: int,
+    expected_mod16: int,
+) -> None:
+    staging_mod = importlib.import_module(module_path)
+    pre_unif = importlib.import_module(
+        "flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification"
+    )
+    quant_mod = importlib.import_module(
+        "flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification.quant_stage"
+    )
+
+    calls: list[tuple[int, int]] = []
+
+    def _spy_fused_quant_stage(hidden_states, topk_ids, topk_weights, *args, **kwargs):
+        calls.append((topk_ids.data_ptr(), topk_weights.data_ptr()))
+
+    monkeypatch.setattr(quant_mod, "fused_quant_stage", _spy_fused_quant_stage)
+    if hasattr(pre_unif, "fused_quant_stage"):
+        monkeypatch.setattr(pre_unif, "fused_quant_stage", _spy_fused_quant_stage)
+
+    hidden = 256
+    hidden_states = torch.randn(1, hidden, device="cuda", dtype=torch.bfloat16)
+    topk_ids, topk_weights = _sliced_routes(
+        top_k, expected_mod16=expected_mod16, expected_mod4=0
+    )
+
+    x_out = torch.empty(
+        (2, hidden // (2 if quant_kind == "nvfp4" else 1)),
+        device="cuda",
+        dtype=torch.uint8,
+    )
+    x_sf = torch.empty((2, hidden // sf_vec), device="cuda", dtype=torch.uint8)
+    topk_idx_out = torch.empty((2, top_k), device="cuda", dtype=torch.int32)
+    topk_weights_out = torch.empty((2, top_k), device="cuda", dtype=torch.float32)
+
+    kwargs = {}
+    if quant_kind == "mxfp4_mxfp8":
+        kwargs["kind"] = "mxfp4_mxfp8"
+    elif quant_kind == "mxfp8_e4m3":
+        kwargs["kind"] = "mxfp8_e4m3"
+        kwargs["enable_fused_stage"] = True
+    else:
+        kwargs["enable_fused_stage"] = True
+
+    staging_mod.stage_mega_moe_inputs(
+        hidden_states,
+        topk_weights,
+        topk_ids,
+        x_out,
+        x_sf,
+        topk_idx_out,
+        topk_weights_out,
+        **kwargs,
+    )
+
+    assert len(calls) == 1, f"Expected fused_quant_stage for {module_path} top_k={top_k}"
+    assert calls[0] == (topk_ids.data_ptr(), topk_weights.data_ptr())
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize(("module_path", "quant_kind", "sf_vec"), _STAGING_MODULES)
+def test_2byte_aligned_bf16_weights_fall_back_to_torch_stage(
+    monkeypatch,
+    module_path: str,
+    quant_kind: str,
+    sf_vec: int,
+) -> None:
+    staging_mod = importlib.import_module(module_path)
+    pre_unif = importlib.import_module(
+        "flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification"
+    )
+    quant_mod = importlib.import_module(
+        "flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification.quant_stage"
+    )
+
+    def _forbid_fused(*args, **kwargs):
+        raise AssertionError(
+            "fused_quant_stage must not be called for 2B-aligned weights"
+        )
+
+    monkeypatch.setattr(quant_mod, "fused_quant_stage", _forbid_fused)
+    monkeypatch.setattr(pre_unif, "fused_quant_stage", _forbid_fused)
+
+    hidden = 256
+    top_k = 5  # 5 * 2B = 10B stride => slice [1] has data_ptr() % 4 == 2
+    hidden_states = torch.randn(1, hidden, device="cuda", dtype=torch.bfloat16)
+    topk_ids, topk_weights = _sliced_routes(
+        top_k, weight_dtype=torch.bfloat16, expected_mod16=4, expected_mod4=2
+    )
+
+    x_out = torch.empty(
+        (2, hidden // (2 if quant_kind == "nvfp4" else 1)),
+        device="cuda",
+        dtype=torch.uint8,
+    )
+    x_sf = torch.empty((2, hidden // sf_vec), device="cuda", dtype=torch.uint8)
+    topk_idx_out = torch.empty((2, top_k), device="cuda", dtype=torch.int32)
+    topk_weights_out = torch.empty((2, top_k), device="cuda", dtype=torch.float32)
+
+    kwargs = {}
+    if quant_kind == "mxfp4_mxfp8":
+        kwargs["kind"] = "mxfp4_mxfp8"
+    elif quant_kind == "mxfp8_e4m3":
+        kwargs["kind"] = "mxfp8_e4m3"
+        kwargs["enable_fused_stage"] = True
+    else:
+        kwargs["enable_fused_stage"] = True
+
+    staging_mod.stage_mega_moe_inputs(
+        hidden_states,
+        topk_weights,
+        topk_ids,
+        x_out,
+        x_sf,
+        topk_idx_out,
+        topk_weights_out,
+        **kwargs,
+    )
+    assert torch.equal(topk_idx_out[:1], topk_ids)
+    assert torch.allclose(topk_weights_out[:1], topk_weights.to(torch.float32))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize(
+    "module_path",
+    [
+        "flashinfer.moe_ep.backends.mega.kernel.sm100"
+        ".nvfp4_nvfp4_bf16_cutedsl.staging",
+        "flashinfer.moe_ep.backends.mega.kernel.sm100"
+        ".mxfp8_mxfp8_bf16_cutedsl.staging",
+    ],
+)
+def test_batch_invariant_layout_accepts_4byte_and_rejects_2byte_routes(
+    module_path: str,
+) -> None:
+    staging_mod = importlib.import_module(module_path)
+    hidden_states = torch.randn(1, 256, device="cuda", dtype=torch.bfloat16)
+
+    topk_ids_4b, topk_weights_4b = _sliced_routes(
+        6, weight_dtype=torch.float32, expected_mod16=8, expected_mod4=0
+    )
+    staging_mod.require_batch_invariant_stage_layout(
+        hidden_states, topk_ids_4b, topk_weights_4b
+    )
+
+    topk_ids_4b_k5, topk_weights_2b = _sliced_routes(
+        5, weight_dtype=torch.bfloat16, expected_mod16=4, expected_mod4=2
+    )
+    with pytest.raises(ValueError, match="batch_invariant"):
+        staging_mod.require_batch_invariant_stage_layout(
+            hidden_states, topk_ids_4b_k5, topk_weights_2b
+        )
