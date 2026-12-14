@@ -148,17 +148,27 @@ void run(TensorView x, TensorView residual, TensorView post_mix, TensorView comb
   args.rmsnorm_scale = static_cast<float>(rmsnorm_scale);
 
   cudaStream_t stream = get_stream(x.device());
+  cudaLaunchConfig_t config{};
+  config.gridDim = dim3(static_cast<unsigned int>(grid_x));
+  config.blockDim = dim3(mhc::NUM_THREADS);
+  config.dynamicSmemBytes = mhc::SMEM_BYTES;
+  config.stream = stream;
+  cudaLaunchAttribute attr{};
+  attr.id = cudaLaunchAttributeCooperative;
+  attr.val.cooperative = 1;
+  config.attrs = &attr;
+  config.numAttrs = 1;
+
+  cudaError_t status;
   if constexpr (kUseTma) {
     const mhc::TensorMap fn_map = encode_fn_tma(fn.data_ptr());
-    mega_mhc_sm120_tma<kHidden, kShifted, kProducer, kResBound>
-        <<<static_cast<unsigned int>(grid_x), mhc::NUM_THREADS, mhc::SMEM_BYTES, stream>>>(
-            args, fn_map);
+    status = cudaLaunchKernelEx(
+        &config, mega_mhc_sm120_tma<kHidden, kShifted, kProducer, kResBound>, args, fn_map);
   } else {
-    mega_mhc_sm120<kHidden, kShifted, kProducer, kResBound>
-        <<<static_cast<unsigned int>(grid_x), mhc::NUM_THREADS, mhc::SMEM_BYTES, stream>>>(args);
+    status = cudaLaunchKernelEx(
+        &config, mega_mhc_sm120<kHidden, kShifted, kProducer, kResBound>, args);
   }
 
-  cudaError_t status = cudaPeekAtLastError();
   TVM_FFI_ICHECK(status == cudaSuccess)
       << "mega_mhc_sm120 launch failed: " << cudaGetErrorString(status);
 }

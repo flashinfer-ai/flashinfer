@@ -795,6 +795,8 @@ struct MegaMhc {
                         sts_v4_f32(xchg + (k * 128 + tid_wg) * 4, exchange_word(acc, stats, 4 * k),
                                    exchange_word(acc, stats, 4 * k + 1), exchange_word(acc, stats, 4 * k + 2),
                                    exchange_word(acc, stats, 4 * k + 3));
+                    if constexpr (USE_TMA)
+                        fence_proxy_async_shared();
                     bar_arrive(WG_K_FILLED_BAR, 256);
                     bar_sync(WG_K_READ_BAR, 256);       // WG0 has read them: the stages may be reused
                 } else {
@@ -805,6 +807,8 @@ struct MegaMhc {
                         lds_v4_f32(xchg + (k * 128 + tid_wg) * 4, v);
                         add_exchange(acc, stats, v, k);
                     }
+                    if constexpr (USE_TMA)
+                        fence_proxy_async_shared();
                     bar_arrive(WG_K_READ_BAR, 256);
                 }
                 if (wg == 0)
@@ -898,6 +902,8 @@ struct MegaMhc {
                     sts_v4_f32(stage + (k * 32 + lane) * 4, exchange_word(acc, stats, 4 * k),
                                exchange_word(acc, stats, 4 * k + 1), exchange_word(acc, stats, 4 * k + 2),
                                exchange_word(acc, stats, 4 * k + 3));
+                if constexpr (USE_TMA)
+                    fence_proxy_async_shared();
             }
             bar_sync(bar_id, 128);
             if (w == 0) {
@@ -913,6 +919,8 @@ struct MegaMhc {
                         }
                     }
                 }
+                if constexpr (USE_TMA)
+                    fence_proxy_async_shared();
             }
             // The stages are read; the next task may load into them.
             bar_sync(bar_id, 128);

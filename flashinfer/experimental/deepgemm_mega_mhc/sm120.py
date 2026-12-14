@@ -24,6 +24,8 @@ from __future__ import annotations
 
 import functools
 import math
+import threading
+import weakref
 from typing import Any
 
 SM120_CAPABILITIES = {(12, 0): "sm_120a"}
@@ -273,6 +275,56 @@ def load_sm120_program(
     return spec.build_and_load(), str(spec.get_library_path())
 
 
+_BARRIER_EPOCHS: dict = {}
+_BARRIER_EPOCHS_LOCK = threading.Lock()
+
+
+def _claim_split_barriers(plan, split_barriers, launch_epochs):
+    """Record ``plan`` as pairing ``split_barriers`` with ``launch_epochs``;
+    refuse to pair the same ``split_barriers`` storage with a different
+    ``launch_epochs`` storage while another live plan uses it.
+
+    Split barriers encode ``(epoch << 7) | count`` from ``launch_epochs``: two
+    plans sharing ``split_barriers`` with independent epoch counters can see
+    stale barrier values in ``[base, base + num_splits)``, erasing arrivals
+    (hang) or letting consumers pass ``wait_all_splits`` early (wrong output).
+    """
+    b_storage = split_barriers.untyped_storage()
+    b_nbytes = split_barriers.numel() * split_barriers.element_size()
+    if split_barriers.storage_offset() != 0 or b_storage.nbytes() != b_nbytes:
+        raise ValueError(
+            "split_barriers must own its whole storage (storage offset 0 and "
+            f"{split_barriers.numel()} elements spanning the storage); a sliced or "
+            f"offset view (offset {split_barriers.storage_offset()}, storage of "
+            f"{b_storage.nbytes()} bytes) is refused"
+        )
+    e_storage = launch_epochs.untyped_storage()
+    e_nbytes = launch_epochs.numel() * launch_epochs.element_size()
+    barrier_key = (b_storage.data_ptr(), b_nbytes, split_barriers.device.index)
+    epoch_key = (e_storage.data_ptr(), e_nbytes, launch_epochs.device.index)
+    with _BARRIER_EPOCHS_LOCK:
+        for stale in [
+            k
+            for k, users in _BARRIER_EPOCHS.items()
+            if not any(ref() for ref, _ in users)
+        ]:
+            del _BARRIER_EPOCHS[stale]
+        users = [
+            (ref, other)
+            for ref, other in _BARRIER_EPOCHS.get(barrier_key, ())
+            if ref() is not None
+        ]
+        for _ref, other_epoch in users:
+            if other_epoch != epoch_key:
+                raise ValueError(
+                    "split_barriers is already paired with a different launch_epochs "
+                    "storage by another live plan; plans sharing split_barriers must "
+                    "also share the same launch_epochs tensor"
+                )
+        users.append((weakref.ref(plan), epoch_key))
+        _BARRIER_EPOCHS[barrier_key] = users
+
+
 def init_sm120_plan(
     plan,
     *,
@@ -351,7 +403,7 @@ def init_sm120_plan(
     )
     plan.sf_layout = sf_layout
 
-    def require(name, tensor, dtype, shape, *, contiguous=True):
+    def require(name, tensor, dtype, shape, *, contiguous=True, align=16):
         if (
             tensor.dtype != dtype
             or tuple(tensor.shape) != shape
@@ -360,18 +412,20 @@ def init_sm120_plan(
             raise ValueError(f"{name} must be {dtype}{shape} on the input CUDA device")
         if contiguous and not tensor.is_contiguous():
             raise ValueError(f"{name} must be contiguous")
+        if align and tensor.data_ptr() % align:
+            raise ValueError(f"{name} must be {align}-byte aligned")
 
-    for name, tensor, dtype, shape in (
-        ("x", x, torch.bfloat16, (tokens, hidden)),
-        ("residual", residual, torch.bfloat16, (tokens, 4, hidden)),
-        ("post_mix", post_mix, torch.float32, (tokens, 4, 1)),
-        ("comb_res_mix", comb_res_mix, torch.float32, (tokens, 4, 4)),
-        ("fn", fn, torch.float32, (NOUT, 4 * hidden)),
-        ("mix_scales", mix_scales, torch.float32, (3,)),
-        ("mix_bases", mix_bases, torch.float32, (NOUT,)),
-        ("rmsnorm_weight", rmsnorm_weight, torch.bfloat16, (hidden,)),
+    for name, tensor, dtype, shape, align in (
+        ("x", x, torch.bfloat16, (tokens, hidden), 16),
+        ("residual", residual, torch.bfloat16, (tokens, 4, hidden), 16),
+        ("post_mix", post_mix, torch.float32, (tokens, 4, 1), 16),
+        ("comb_res_mix", comb_res_mix, torch.float32, (tokens, 4, 4), 16),
+        ("fn", fn, torch.float32, (NOUT, 4 * hidden), 16),
+        ("mix_scales", mix_scales, torch.float32, (3,), 4),
+        ("mix_bases", mix_bases, torch.float32, (NOUT,), 4),
+        ("rmsnorm_weight", rmsnorm_weight, torch.bfloat16, (hidden,), 16),
     ):
-        require(name, tensor, dtype, shape)
+        require(name, tensor, dtype, shape, align=align)
     if shifted:
         require("shifted_prev_mix", shifted_prev_mix, torch.float32, (tokens, 4, 1))
 
@@ -401,6 +455,7 @@ def init_sm120_plan(
     require("split_barriers", split_barriers, torch.uint64, (SPLIT_BARRIER_WORDS,))
     require("launch_epochs", launch_epochs, torch.uint64, (sms,))
     claim_launch_epochs(plan, launch_epochs, launch_sms)
+    _claim_split_barriers(plan, split_barriers, launch_epochs)
 
     prev = shifted_prev_mix if shifted else post_mix
     new_prev = out["new_prev_mix"] if shifted else out["new_post_mix"]

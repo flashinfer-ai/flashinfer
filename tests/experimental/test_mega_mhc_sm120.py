@@ -341,6 +341,36 @@ def test_sm120_mega_mhc_caller_owned_buffers_and_errors():
     with pytest.raises(ValueError, match="must own its whole storage"):
         prepare_mega_mhc(**in1, sf_layout="bf16", launch_epochs=storage[:sms])
 
+    # Shared split_barriers with separate launch_epochs is refused
+    other_epochs = torch.zeros((sms,), dtype=torch.uint64, device="cuda")
+    with pytest.raises(ValueError, match="different launch_epochs"):
+        prepare_mega_mhc(
+            **in1, sf_layout="bf16", split_barriers=barriers, launch_epochs=other_epochs
+        )
+    with pytest.raises(ValueError, match="different launch_epochs"):
+        prepare_mega_mhc(**in1, sf_layout="bf16", split_barriers=barriers)
+
+    # Sliced split_barriers view is refused
+    bar_storage = torch.zeros(
+        (_sm120.SPLIT_BARRIER_WORDS + 4,), dtype=torch.uint64, device="cuda"
+    )
+    with pytest.raises(ValueError, match="must own its whole storage"):
+        prepare_mega_mhc(
+            **in1,
+            sf_layout="bf16",
+            split_barriers=bar_storage[: _sm120.SPLIT_BARRIER_WORDS],
+        )
+
+    # Misaligned (non-16-byte-aligned) contiguous views are refused
+    flat_x = torch.zeros((1 * 4096 + 1,), dtype=torch.bfloat16, device="cuda")
+    bad_in = dict(in1, x=flat_x[1:].view(1, 4096))
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        prepare_mega_mhc(**bad_in, sf_layout="bf16")
+    bad_out = {k: v.clone() for k, v in p1.outputs.items()}
+    bad_out["y_bf16"] = flat_x[1:].view(1, 4096)
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        prepare_mega_mhc(**in1, sf_layout="bf16", out=bad_out)
+
     # update_fn() with no arg is a no-op; passing a new fn is refused
     p1.update_fn()
     with pytest.raises(ValueError, match="read the fn bound at plan time"):
