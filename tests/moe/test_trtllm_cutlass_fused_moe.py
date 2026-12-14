@@ -5475,6 +5475,297 @@ def test_workspace_cuda_graph_capture_replay():
     torch.testing.assert_close(out_t, out_e, rtol=0, atol=0)
 
 
+def _fp32_swiglu_moe_ref(x, topk_ids, topk_w, w1, w2, *, ep_rank=0):
+    """Independent FP32 SwiGLU reference (FC1 layout is [up | gate])."""
+    num_local_experts = w1.shape[0]
+    start_e = ep_rank * num_local_experts
+    x_f, w1_f, w2_f = x.float(), w1.float(), w2.float()
+    out = torch.zeros_like(x_f)
+    for local_e in range(num_local_experts):
+        tok_idx, slot_idx = torch.where(topk_ids == start_e + local_e)
+        if tok_idx.numel() == 0:
+            continue
+        w_up, w_gate = torch.chunk(w1_f[local_e], 2, dim=0)
+        x_sel = x_f[tok_idx]
+        fc2 = (F.silu(x_sel @ w_gate.t()) * (x_sel @ w_up.t())) @ w2_f[local_e].t()
+        out.index_add_(0, tok_idx, topk_w[tok_idx, slot_idx].float()[:, None] * fc2)
+    return out.to(x.dtype)
+
+
+def _make_dup_routing(num_tokens, top_k, num_local_experts, *, ep_size=4, ep_rank=0):
+    start_e = ep_rank * num_local_experts
+    remote_e = ((ep_rank + 1) % ep_size) * num_local_experts
+    ids = torch.empty(num_tokens, top_k, dtype=torch.int32, device="cuda")
+    w = torch.zeros(num_tokens, top_k, dtype=torch.float32, device="cuda")
+    t = torch.arange(num_tokens, dtype=torch.int32, device="cuda")
+    half_k = max(2, top_k // 2)
+    ids[:, 0], w[:, 0] = start_e, 0.5
+    ids[:, 1], w[:, 1] = start_e + 1 + (t % (num_local_experts - 1)), 0.5
+    for k in range(2, half_k):
+        ids[:, k] = remote_e + (k % num_local_experts)
+    ids[:, half_k:] = start_e  # duplicate placeholder slots (weight 0.0)
+    ids[0, :], w[0, :] = start_e, 0.0  # all-duplicate, all-zero-weight token
+    return ids, w
+
+
+def _poison_ws(ws, num_tokens, top_k, mode):
+    """Fill workspace_buffer ([moe_workspace | 128B-aligned src_to_dest_map])."""
+    if mode == "zeros":
+        ws.zero_()
+    elif mode == "all_ff":
+        ws.fill_(0xFF)
+    elif mode in ("tail_index", "huge_index"):
+        ws.view(torch.uint16).fill_(0xFF80)  # BF16 -inf
+        map_bytes = ((num_tokens * top_k * 4 + 127) // 128) * 128
+        idx = (num_tokens * top_k - 1) if mode == "tail_index" else 0x3F800000
+        ws[-map_bytes:].view(torch.int32).fill_(idx)
+    else:
+        raise ValueError(mode)
+
+
+def _run_dup_moe(
+    x,
+    ids,
+    w,
+    w1,
+    w2,
+    *,
+    ep_size=4,
+    ep_rank=0,
+    enable_alltoall=False,
+    ws=None,
+    init_out=None,
+):
+    from flashinfer.fused_moe.core import cutlass_fused_moe
+
+    out = cutlass_fused_moe(
+        x,
+        ids,
+        w,
+        w1,
+        w2,
+        output_dtype=x.dtype,
+        quant_scales=[],
+        ep_size=ep_size,
+        ep_rank=ep_rank,
+        enable_alltoall=enable_alltoall,
+        enable_pdl=False,
+        use_fused_finalize=False,
+        tune_max_num_tokens=max(x.shape[0], 256),
+        workspace_buffer=ws,
+        output=torch.zeros_like(x) if init_out is None else init_out,
+    )[0]
+    torch.cuda.synchronize()
+    return out
+
+
+def _alloc_dup_ws(
+    num_tokens, top_k, num_experts_total, *, ep_size=4, ep_rank=0, h=256, i=256
+):
+    from flashinfer.fused_moe.core import cutlass_fused_moe_workspace_size
+
+    n = cutlass_fused_moe_workspace_size(
+        num_tokens,
+        h,
+        i,
+        num_experts_total,
+        top_k,
+        x_dtype=torch.bfloat16,
+        weight_dtype=torch.bfloat16,
+        ep_size=ep_size,
+        ep_rank=ep_rank,
+        use_fused_finalize=False,
+    )
+    return torch.empty(n, dtype=torch.uint8, device="cuda")
+
+
+@_CUTLASS_MOE_ARCH_SKIP
+@pytest.mark.parametrize("enable_alltoall", [False, True])
+@pytest.mark.parametrize(
+    "poison_mode", ["zeros", "all_ff", "tail_index", "huge_index", "reused_prev_call"]
+)
+def test_duplicate_expert_ids_workspace_init_matrix(enable_alltoall, poison_mode):
+    """Duplicate local expert placeholders must match an independent FP32
+    reference across all workspace init states (enable_pdl=False)."""
+    torch.manual_seed(0)
+    n, k, ep_size, e_local, h, i = 81, 12, 4, 16, 256, 256
+    x = torch.randn(n, h, dtype=torch.bfloat16, device="cuda")
+    w1 = torch.randn(e_local, 2 * i, h, dtype=torch.bfloat16, device="cuda") * 0.02
+    w2 = torch.randn(e_local, h, i, dtype=torch.bfloat16, device="cuda") * 0.02
+    ids, w = _make_dup_routing(n, k, e_local, ep_size=ep_size, ep_rank=0)
+    ref = _fp32_swiglu_moe_ref(x, ids, w, w1, w2, ep_rank=0)
+    ws = _alloc_dup_ws(n, k, e_local * ep_size, ep_size=ep_size, ep_rank=0, h=h, i=i)
+
+    if poison_mode == "reused_prev_call":
+        prev_ids = torch.stack(
+            [torch.randperm(e_local, device="cuda")[:k] for _ in range(n)]
+        ).to(torch.int32)
+        prev_w = torch.softmax(torch.randn(n, k, device="cuda"), dim=1)
+        _run_dup_moe(
+            x, prev_ids, prev_w, w1, w2, enable_alltoall=enable_alltoall, ws=ws
+        )
+        map_bytes = ((n * k * 4 + 127) // 128) * 128
+        ws[:-map_bytes].view(torch.uint16).fill_(0xFF80)
+    else:
+        _poison_ws(ws, n, k, poison_mode)
+
+    out = _run_dup_moe(x, ids, w, w1, w2, enable_alltoall=enable_alltoall, ws=ws)
+    assert torch.isfinite(out).all()
+    torch.testing.assert_close(out, ref, rtol=2e-2, atol=2e-2)
+    assert torch.all(out[0] == 0)
+
+
+@_CUTLASS_MOE_ARCH_SKIP
+@pytest.mark.parametrize(
+    "n,k", [(5, 6), (81, 12), (256, 8), (257, 8), (300, 8), (1024, 12)]
+)
+def test_duplicate_expert_ids_dispatch_boundaries(n, k):
+    """Cover fused prologue (<=256, k in {1,2,4,6,8}) vs three-step prologue
+    boundaries, including 256 -> 257 consistency on identical prefix tokens."""
+    torch.manual_seed(1)
+    ep_size, e_local, h, i = 4, 16, 256, 256
+    x = torch.randn(n, h, dtype=torch.bfloat16, device="cuda")
+    w1 = torch.randn(e_local, 2 * i, h, dtype=torch.bfloat16, device="cuda") * 0.02
+    w2 = torch.randn(e_local, h, i, dtype=torch.bfloat16, device="cuda") * 0.02
+    ids, w = _make_dup_routing(n, k, e_local, ep_size=ep_size, ep_rank=0)
+    ref = _fp32_swiglu_moe_ref(x, ids, w, w1, w2, ep_rank=0)
+
+    ws = _alloc_dup_ws(n, k, e_local * ep_size, ep_size=ep_size, h=h, i=i)
+    _poison_ws(ws, n, k, "tail_index")
+    out = _run_dup_moe(x, ids, w, w1, w2, ws=ws)
+    assert torch.isfinite(out).all()
+    torch.testing.assert_close(out, ref, rtol=2e-2, atol=2e-2)
+    assert torch.all(out[0] == 0)
+
+    if (n, k) == (257, 8):
+        ws_256 = _alloc_dup_ws(256, k, e_local * ep_size, ep_size=ep_size, h=h, i=i)
+        _poison_ws(ws_256, 256, k, "tail_index")
+        out_256 = _run_dup_moe(x[:256], ids[:256], w[:256], w1, w2, ws=ws_256)
+        torch.testing.assert_close(out[:256], out_256, rtol=2e-2, atol=2e-2)
+
+
+@_CUTLASS_MOE_ARCH_SKIP
+@pytest.mark.parametrize("enable_alltoall", [False, True])
+def test_duplicate_expert_ids_ep_ranks_and_mixed_routing(enable_alltoall):
+    """Simulate all EP4 ranks on one GPU with mixed normal, duplicate non-zero
+    local/remote, multi-duplicate, all-zero, and no-local-expert tokens."""
+    torch.manual_seed(3)
+    n, k, ep_size, e_local, h, i = 300, 12, 4, 8, 256, 256
+    e_total = ep_size * e_local
+    x = torch.randn(n, h, dtype=torch.bfloat16, device="cuda")
+    w1_all = torch.randn(e_total, 2 * i, h, dtype=torch.bfloat16, device="cuda") * 0.02
+    w2_all = torch.randn(e_total, h, i, dtype=torch.bfloat16, device="cuda") * 0.02
+
+    ids = torch.empty(n, k, dtype=torch.int32, device="cuda")
+    w = torch.zeros(n, k, dtype=torch.float32, device="cuda")
+    for t in range(n):
+        kind = t % 5
+        if kind == 0:
+            ids[t] = torch.randperm(e_total, device="cuda")[:k].to(torch.int32)
+            w[t] = torch.softmax(torch.randn(k, device="cuda"), dim=0)
+        elif kind == 1:  # duplicate non-zero local expert on rank 1
+            ids[t] = torch.tensor(
+                [11, 19, 3, 27] + [11] * (k - 4), dtype=torch.int32, device="cuda"
+            )
+            w[t, :4] = torch.tensor([0.3, 0.3, 0.2, 0.2], device="cuda")
+        elif kind == 2:  # two distinct duplicate local experts (5, 6) + dup remote (21)
+            ids[t] = torch.tensor(
+                [5, 6, 21, 5, 6, 21, 5, 6] + [21] * (k - 8),
+                dtype=torch.int32,
+                device="cuda",
+            )
+            w[t, :3] = torch.tensor([0.4, 0.4, 0.2], device="cuda")
+        elif kind == 3:  # all-zero placeholder on rank 2
+            ids[t] = 18
+        else:  # rank 3 only -> ranks 0..2 have no local experts
+            ids[t] = torch.tensor(
+                [24, 25, 26, 27] + [24] * (k - 4), dtype=torch.int32, device="cuda"
+            )
+            w[t, :4] = 0.25
+
+    full_ref = _fp32_swiglu_moe_ref(x, ids, w, w1_all, w2_all, ep_rank=0)
+    ws = _alloc_dup_ws(n, k, e_total, ep_size=ep_size, h=h, i=i)
+    summed = torch.zeros(n, h, dtype=torch.float32, device="cuda")
+
+    for r in range(ep_size):
+        w1_l = w1_all[r * e_local : (r + 1) * e_local].contiguous()
+        w2_l = w2_all[r * e_local : (r + 1) * e_local].contiguous()
+        _poison_ws(
+            ws, n, k, "huge_index" if (enable_alltoall and r % 2) else "tail_index"
+        )
+        init_out = (
+            torch.zeros_like(x) if enable_alltoall else torch.full_like(x, float("nan"))
+        )
+        partial = _run_dup_moe(
+            x,
+            ids,
+            w,
+            w1_l,
+            w2_l,
+            ep_size=ep_size,
+            ep_rank=r,
+            enable_alltoall=enable_alltoall,
+            ws=ws,
+            init_out=init_out,
+        )
+        part_ref = _fp32_swiglu_moe_ref(x, ids, w, w1_l, w2_l, ep_rank=r)
+        assert torch.isfinite(partial).all()
+        torch.testing.assert_close(partial, part_ref, rtol=2e-2, atol=2e-2)
+        summed += partial.float()
+
+    torch.testing.assert_close(
+        summed.to(torch.bfloat16), full_ref, rtol=3e-2, atol=3e-2
+    )
+
+
+@_CUTLASS_MOE_ARCH_SKIP
+def test_duplicate_expert_ids_workspace_reuse_across_calls():
+    """Reuse one unzeroed workspace across varying batch sizes and routing patterns."""
+    torch.manual_seed(4)
+    ep_size, e_local, k, h, i, max_n = 4, 16, 12, 256, 256, 512
+    e_total = ep_size * e_local
+    w1 = torch.randn(e_local, 2 * i, h, dtype=torch.bfloat16, device="cuda") * 0.02
+    w2 = torch.randn(e_local, h, i, dtype=torch.bfloat16, device="cuda") * 0.02
+    ws = _alloc_dup_ws(max_n, k, e_total, ep_size=ep_size, h=h, i=i)
+    ws.view(torch.uint16).fill_(0xFF80)  # start poisoned, never zero between calls
+
+    def _norm(n):
+        ids = torch.stack(
+            [torch.randperm(e_total, device="cuda")[:k] for _ in range(n)]
+        ).int()
+        return ids, torch.softmax(torch.randn(n, k, device="cuda"), dim=1)
+
+    def _mixed(n):
+        ids, w = _make_dup_routing(n, k, e_local, ep_size=ep_size)
+        n_ids, n_w = _norm(n // 2)
+        ids[: n // 2], w[: n // 2] = n_ids, n_w
+        return ids, w
+
+    steps = [
+        ("large_normal", 512, _norm),
+        ("small_dup", 81, lambda n: _make_dup_routing(n, k, e_local, ep_size=ep_size)),
+        ("medium_mixed", 260, _mixed),
+        (
+            "large_all_zero",
+            512,
+            lambda n: (
+                torch.zeros(n, k, dtype=torch.int32, device="cuda"),
+                torch.zeros(n, k, dtype=torch.float32, device="cuda"),
+            ),
+        ),
+        ("small_normal", 64, _norm),
+    ]
+    for label, n, mk in steps:
+        x = torch.randn(n, h, dtype=torch.bfloat16, device="cuda")
+        ids, w = mk(n)
+        ref = _fp32_swiglu_moe_ref(x, ids, w, w1, w2, ep_rank=0)
+        out = _run_dup_moe(x, ids, w, w1, w2, ep_size=ep_size, ws=ws)
+        assert torch.isfinite(out).all(), f"Non-finite at {label}"
+        torch.testing.assert_close(out, ref, rtol=2e-2, atol=2e-2)
+        if label == "large_all_zero":
+            assert torch.all(out == 0)
+
+
 def _small_moe_inputs(m, hidden, inter, e, top_k, dtype=torch.bfloat16):
     w31 = torch.randn(e, 2 * inter, hidden, dtype=dtype, device="cuda") / 10
     w2 = torch.randn(e, hidden, inter, dtype=dtype, device="cuda") / 10
