@@ -12,10 +12,12 @@ Wheels built from this revision retain the HC CUDA JIT sources even with
 requires CUDA build tools; a source checkout is also supported.
 Requirements include PyTorch's CUDA
 `bmm(out_dtype=torch.float32)` API (available in PyTorch 2.8), Triton with Gluon,
-and CuTe-DSL >=4.8. The validated environment is PyTorch2.14.1, Triton3.8.0,
-CuTe-DSL4.8.0 and CUDA13.3 on GB300. MIG/green-context partitions and SM100
-hardware have not been validated; the BF16/FP16-weight small path needs non-portable16-CTA
-cluster launch support.
+and CuTe-DSL >=4.8. The BF16/FP16 small-token path requires non-portable
+16-CTA cluster launch support.
+
+W8A16 numerical and CUDA Graph tests passed on B200 (SM100) and GB300 (SM103),
+including the Down fallback on a restricted green-context stream. MIG remains
+untested.
 
 ## BF16/FP16 weight contract
 

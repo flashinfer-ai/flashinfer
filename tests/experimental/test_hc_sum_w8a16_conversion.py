@@ -51,7 +51,14 @@ def test_pack_rounding_scale_and_natural_order():
     assert torch.equal(weight, before)
 
 
-@pytest.mark.parametrize("default_device", ["meta", "cuda:0", "cuda:1"])
+@pytest.mark.parametrize(
+    "default_device",
+    [
+        "meta",
+        "cuda:0",
+        pytest.param("cuda:1", marks=pytest.mark.gpu_resources(count=2)),
+    ],
+)
 def test_pack_keeps_cpu_storage_with_non_cpu_default(default_device):
     device = torch.device(default_device)
     if device.type == "cuda" and (

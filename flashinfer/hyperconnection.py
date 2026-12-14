@@ -253,9 +253,13 @@ def prepare_hc_sum_w8a16_weights(
 ) -> Any:
     """Prepare FP8 E4M3FN weights for BF16 HC inference on SM100/SM103.
 
-    Checkpoint shapes match :func:`prepare_hc_sum_weights`. CPU preparation
-    folds RMS gamma into BF16 Down/Inject, then quantizes each branch/output
-    channel with ``scale=max(abs(weight))/448`` and FP8 round-to-nearest-even.
+    Checkpoint shapes match :func:`prepare_hc_sum_weights`. For CPU checkpoints,
+    pass an explicit SM100/SM103 CUDA target, e.g. ``device="cuda:0"``. If
+    ``device`` is omitted, the target defaults to ``down_weight.device``.
+
+    CPU preparation folds RMS gamma into BF16 Down/Inject, then quantizes
+    each branch/output channel with ``scale=max(abs(weight))/448`` and FP8
+    round-to-nearest-even.
     Zero channels use scale one. Up is quantized per output channel; RMS
     weights remain BF16. Projection matrices reside on the GPU as natural-order
     E4M3FN bytes with FP32 scales, shared by the small and large paths.

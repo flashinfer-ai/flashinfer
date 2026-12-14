@@ -327,7 +327,10 @@ def test_down_falls_back_on_green_context_stream(rows, use_graph):
     torch.testing.assert_close(actual.alpha, expected.alpha, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("default_device", ["meta", "cuda:1"])
+@pytest.mark.parametrize(
+    "default_device",
+    ["meta", pytest.param("cuda:1", marks=pytest.mark.gpu_resources(count=2))],
+)
 def test_prepare_cpu_weights_with_non_cpu_default(default_device):
     if default_device == "cuda:1" and torch.cuda.device_count() < 2:
         pytest.skip("requires two CUDA devices")
