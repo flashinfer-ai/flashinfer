@@ -887,13 +887,15 @@ def gen_tgv_gemm_sm10x_module(
     return gen_jit_spec(
         module_name,
         source_paths,
+        # The common flags apply to both arch variants. Without
+        # CUTLASS_ENABLE_GDC_FOR_SM100, cutlass::arch::wait_on_dependent_grids()
+        # compiles to nothing, so a pdl=True launch could read B before the
+        # producer kernel has finished writing it.
         extra_cuda_cflags=[
             "--expt-relaxed-constexpr",
             "-DCUTLASS_ENABLE_GDC_FOR_SM100=1",
         ]
-        + sm100f_nvcc_flags
-        if use_sm_100f
-        else sm100a_nvcc_flags,
+        + (sm100f_nvcc_flags if use_sm_100f else sm100a_nvcc_flags),
         extra_include_paths=[
             jit_env.FLASHINFER_INCLUDE_DIR,
             jit_env.FLASHINFER_CSRC_DIR,
