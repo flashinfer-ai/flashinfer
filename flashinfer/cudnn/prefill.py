@@ -1384,12 +1384,14 @@ class _PrefillMetadata:
             )
         )
         # Hopper cuDNN SDPA spends work on every declared batch entry, even when
-        # execution overrides the batch, at every head dim. Keep sequence-class
-        # reuse with a bounded batch.
+        # execution overrides the batch. Keep sequence-class reuse with a
+        # bounded batch. Below D256, 9.24 runs a plan whose cost does not
+        # depend on the declared batch, so it keeps the single cached graph.
         self._bounded_batch = bool(
             direct
             and not paged
             and q_dtype in (torch.float16, torch.bfloat16)
+            and (head_dim_qk == head_dim_vo == 256 or cudnn.backend_version() >= 92500)
             and num_kv_heads > 0
             and num_qo_heads % num_kv_heads == 0
             and num_qo_heads // num_kv_heads in (1, 2, 4, 8, 16)

@@ -35,8 +35,13 @@ def _indptr(lengths):
     return torch.tensor([0, *accumulate(lengths)], dtype=torch.int32)
 
 
-# (D_QK, D_V) at GQA 16/4: the batch bound applies at every Hopper head dim.
+# (D_QK, D_V) at GQA 16/4.
 _HEADS = [(64, 64), (128, 128), (192, 128), (256, 256)]
+
+
+def _bounded(heads):
+    # Below D256, cuDNN 9.24 keeps the single 4096-batch graph.
+    return heads == (256, 256) or prefill.cudnn.backend_version() >= 92500
 
 
 def _reference(q, k, v, qs, ks, causal, scales):
@@ -84,9 +89,12 @@ def _plan(w, qs, ks, dtype, causal, heads=(256, 256)):
         # Graph mode already declares explicit lengths and exact bounds.
         assert not w._cudnn_plan.metadata._bounded_batch
         assert w._cudnn_plan.override is None
-    else:
+    elif _bounded(heads):
         assert w._cudnn_plan.metadata._bounded_batch
         assert w._cudnn_plan.override == (1 << (len(qs) - 1).bit_length(), 128, 65536)
+    else:
+        assert not w._cudnn_plan.metadata._bounded_batch
+        assert w._cudnn_plan.override == (4096, 128, 65536)
 
 
 @pytest.mark.parametrize("heads", _HEADS)
@@ -108,6 +116,9 @@ def test_hopper_batch_bucket_replan(monkeypatch, dtype, causal, heads):
         out, lse = w.run(q, k, v, return_lse=True, lse_base="ln")
         _check(out, lse, _reference(q, k, v, qs, ks, causal, (1, 1, 1)), dtype)
         graphs.append(w._cudnn_plan.bound_graph.graph)
+    if not _bounded(heads):
+        assert all(graph is graphs[0] for graph in graphs)
+        return
     assert graphs[0] is not graphs[1]
     assert graphs[1] is graphs[2] is graphs[4]
     assert graphs[3] is not graphs[2]
