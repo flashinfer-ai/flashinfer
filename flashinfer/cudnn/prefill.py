@@ -1391,7 +1391,6 @@ class _PrefillMetadata:
             direct
             and not paged
             and q_dtype in (torch.float16, torch.bfloat16)
-            and (head_dim_qk == head_dim_vo == 256 or cudnn.backend_version() >= 92500)
             and num_kv_heads > 0
             and num_qo_heads % num_kv_heads == 0
             and num_qo_heads // num_kv_heads in (1, 2, 4, 8, 16)
@@ -1403,6 +1402,7 @@ class _PrefillMetadata:
             and self.sinks is None
             and self.batch_offsets_q.device.type == "cuda"
             and get_compute_capability(self.batch_offsets_q.device) == (9, 0)
+            and (head_dim_qk == head_dim_vo == 256 or cudnn.backend_version() >= 92500)
         )
         # The wrapper's initialization capacity is already fixed across
         # graph-mode replans. Preserve it without padding the packed total.
