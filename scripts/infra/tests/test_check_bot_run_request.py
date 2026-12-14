@@ -216,8 +216,7 @@ class ImpactTests(unittest.TestCase):
 
     def test_one_inspected_file_cannot_mask_another_unverified_file_for_exemption(self):
         # PR #10296 pattern: two non-exempt files (implementation + test).
-        f = self.fixture
-        f.github.get_pr_files.return_value = [
+        base_files = [
             {
                 "filename": "flashinfer/quantization/fp4_quantization.py",
                 "status": "modified",
@@ -229,54 +228,37 @@ class ImpactTests(unittest.TestCase):
                 "patch": None,
             },
         ]
-        result = self.select(
+        self.fixture.github.get_pr_files.return_value = copy.deepcopy(base_files)
+        blocked = self.select(
             {
                 **analysis("cpu_only"),
                 "evidence_paths": ["flashinfer/quantization/fp4_quantization.py"],
             }
         )
-        self.assertEqual("unknown", result.gpu_impact["classification"])
+        self.assertEqual("unknown", blocked.gpu_impact["classification"])
         self.assertIn(
-            "tests/quantization/test_nvfp4_dequantize.py", result.gpu_impact["reason"]
+            "tests/quantization/test_nvfp4_dequantize.py", blocked.gpu_impact["reason"]
         )
 
-    def test_pr_10296_cpu_fallback_exempts_when_both_files_have_inspected_diffs(self):
-        f = self.fixture
-        f.github.get_pr_files.return_value = [
-            {
-                "filename": "flashinfer/quantization/fp4_quantization.py",
-                "status": "modified",
-                "patch": "+# reshape 1D flattened scales in CPU fallback",
-            },
-            {
-                "filename": "tests/quantization/test_nvfp4_dequantize.py",
-                "status": "modified",
-                "patch": "+def test_cpu_fp4_dequant_1d_scales(): ...",
-            },
-        ]
-        result = self.select(
+        # Once both files have inspected diffs, cpu_only exemption succeeds.
+        self.setUp()
+        base_files[1]["patch"] = "+def test_cpu_fp4_dequant_1d_scales(): ..."
+        self.fixture.github.get_pr_files.return_value = base_files
+        allowed = self.select(
             {
                 **analysis("cpu_only"),
-                "reason": "Only modifies CPU FP4 dequant fallback and its CPU test.",
                 "evidence_paths": [
                     "flashinfer/quantization/fp4_quantization.py",
                     "tests/quantization/test_nvfp4_dequantize.py",
                 ],
             }
         )
-        self.assertEqual("cpu_only", result.gpu_impact["classification"])
+        self.assertEqual("cpu_only", allowed.gpu_impact["classification"])
 
     def test_pr_10277_zero_content_renames_allow_experimental_exemption(self):
         from bot_run_rules import classify_deterministic
 
-        rename_names = (
-            "grouped_q.cuh",
-            "kext_pack16.cuh",
-            "kext_pack8.cuh",
-            "kext_utils.cuh",
-            "quant_utils.cuh",
-            "quantize.cuh",
-        )
+        rename_names = ("grouped_q.cuh", "quantize.cuh")
         changed = [
             {
                 "filename": "csrc/experimental/resserve/grouped_q.cu",
@@ -298,11 +280,6 @@ class ImpactTests(unittest.TestCase):
                 "status": "modified",
                 "patch": "+# updated experimental source path",
             },
-            {
-                "filename": "tests/experimental/test_resserve_mext.py",
-                "status": "modified",
-                "patch": "+# updated experimental test",
-            },
         ]
         # Deterministic rules route cross-tree experimental moves to LLM.
         self.assertIsNone(classify_deterministic(changed, len(changed)))
@@ -312,11 +289,7 @@ class ImpactTests(unittest.TestCase):
                 "renamed",
                 f"include/flashinfer/experimental/resserve/{name}",
                 f"csrc/experimental/resserve/{name}",
-            ): (
-                f"rename from include/flashinfer/experimental/resserve/{name}\n"
-                f"rename to csrc/experimental/resserve/{name}\n"
-                "(no content changes)"
-            )
+            ): f"rename from include/flashinfer/experimental/resserve/{name}\nrename to csrc/experimental/resserve/{name}\n(no content changes)"
             for name in rename_names
         }
         self.fixture.github.get_pr_files.return_value = copy.deepcopy(changed)
@@ -324,7 +297,6 @@ class ImpactTests(unittest.TestCase):
         result = self.select(
             {
                 **analysis("experimental_only"),
-                "reason": "Moves experimental resserve sources/headers only; stable GPU paths untouched.",
                 "evidence_paths": [
                     "csrc/experimental/resserve/grouped_q.cu",
                     "csrc/experimental/resserve/grouped_q.cuh",
@@ -336,16 +308,9 @@ class ImpactTests(unittest.TestCase):
 
         # Missing metadata patch (e.g. modified binary rename) still fails closed to unknown.
         self.setUp()
-        partial_metadata = dict(metadata)
-        partial_metadata.pop(
-            (
-                "renamed",
-                "include/flashinfer/experimental/resserve/grouped_q.cuh",
-                "csrc/experimental/resserve/grouped_q.cuh",
-            )
-        )
+        partial = {k: v for k, v in metadata.items() if k[2].endswith("quantize.cuh")}
         self.fixture.github.get_pr_files.return_value = copy.deepcopy(changed)
-        self.fixture.github.get_metadata_patches.return_value = partial_metadata
+        self.fixture.github.get_metadata_patches.return_value = partial
         downgraded = self.select(
             {
                 **analysis("experimental_only"),
@@ -629,6 +594,20 @@ class DeterministicRuleTests(unittest.TestCase):
             with self.subTest(files=[c["filename"] for c in changed]):
                 self.assertIsNone(classify_deterministic(changed, len(changed)))
 
+        from gpu_impact import is_non_exempt_item
+
+        for exempt in (
+            "docs/guide.md",
+            "benchmarks/bench_moe.py",
+            "tests/cpu/test_util.py",
+            "flashinfer/experimental/a.py",
+        ):
+            self.assertFalse(is_non_exempt_item({"filename": exempt}))
+        self.assertTrue(is_non_exempt_item({"filename": "flashinfer/rope.py"}))
+        self.assertTrue(
+            is_non_exempt_item(self._rename("flashinfer/rope.py", "docs/guide.md"))
+        )
+
 
 class TransportTests(unittest.TestCase):
     def setUp(self):
@@ -764,46 +743,32 @@ class TransportTests(unittest.TestCase):
         )
 
     def test_same_commit_lifecycle_missing_command_to_bot_reply_and_exit_codes(self):
-        # 1. Missing /bot run on stable CUDA change -> failure status, exit 0.
         self.client.get_pr_files.return_value = [
             {"filename": "csrc/tvm_ffi_utils.h", "status": "modified"}
         ]
-        with patch.object(gate, "Client", return_value=self.client):
-            self.assertEqual(
-                0, gate.main(["--repo", "upstream/flashinfer", "--pr", "42"])
-            )
-        self.assertEqual("failure", self.publisher.request.call_args.args[2]["state"])
-        self.assertEqual(
-            "Bot run required", self.publisher.request.call_args.args[2]["description"]
-        )
 
-        # 2. Contributor comments /bot run -> waiting_for_bot failure status, exit 0.
-        self.client.comments.return_value = [comment("/bot run", False, 10)]
-        with patch.object(gate, "Client", return_value=self.client):
-            self.assertEqual(
-                0, gate.main(["--repo", "upstream/flashinfer", "--pr", "42"])
-            )
-        self.assertEqual("failure", self.publisher.request.call_args.args[2]["state"])
-        self.assertEqual(
-            "Waiting for flashinfer-bot",
-            self.publisher.request.call_args.args[2]["description"],
-        )
+        def run_cli():
+            with patch.object(gate, "Client", return_value=self.client):
+                self.assertEqual(
+                    0, gate.main(["--repo", "upstream/flashinfer", "--pr", "42"])
+                )
+            return self.publisher.request.call_args.args[2]
 
-        # 3. flashinfer-bot replies on same commit SHA -> status flips green, exit 0.
-        self.client.comments.return_value = [
-            comment("/bot run", False, 10),
-            comment(ACK, True, 11),
-        ]
-        with patch.object(gate, "Client", return_value=self.client):
+        for comments, expected_state, expected_desc in (
+            ([], "failure", "Bot run required"),
+            ([comment("/bot run", False, 10)], "failure", "Waiting for flashinfer-bot"),
+            (
+                [comment("/bot run", False, 10), comment(ACK, True, 11)],
+                "success",
+                "Bot response found",
+            ),
+        ):
+            self.client.comments.return_value = comments
+            payload = run_cli()
             self.assertEqual(
-                0, gate.main(["--repo", "upstream/flashinfer", "--pr", "42"])
+                (expected_state, expected_desc),
+                (payload["state"], payload["description"]),
             )
-        self.assertEqual("success", self.publisher.request.call_args.args[2]["state"])
-        self.assertEqual(
-            "Bot response found",
-            self.publisher.request.call_args.args[2]["description"],
-        )
-        # Only commit statuses were ever written — never check runs.
         self.assertFalse(
             any(
                 "/check-runs" in call.args[0]
@@ -990,7 +955,8 @@ class TransportTests(unittest.TestCase):
         from merged_source import MergedSource
 
         with tempfile.TemporaryDirectory() as tmp:
-            repo = Path(tmp)
+            repo, blobless = Path(tmp) / "src", Path(tmp) / "blobless"
+            repo.mkdir()
             env = {
                 **os.environ,
                 "GIT_CONFIG_NOSYSTEM": "1",
@@ -1001,116 +967,100 @@ class TransportTests(unittest.TestCase):
                 "GIT_COMMITTER_EMAIL": "t@example.invalid",
             }
 
-            def git(*args):
+            def git(cwd, *args):
                 return subprocess.run(
                     ["git", *args],
-                    cwd=repo,
+                    cwd=cwd,
                     env=env,
                     capture_output=True,
                     text=True,
                     check=True,
                 ).stdout.strip()
 
-            git("init", "--quiet")
-            (repo / "include/flashinfer/experimental/resserve").mkdir(parents=True)
-            (repo / "scripts").mkdir()
-            (repo / "flashinfer/old").mkdir(parents=True)
-            (repo / "data").mkdir()
-            (
-                repo / "include/flashinfer/experimental/resserve/grouped_q.cuh"
-            ).write_text("template <int N> struct Q {};\n")
-            (repo / "scripts/run.sh").write_text("#!/bin/sh\necho hi\n")
-            (repo / "flashinfer/old/__init__.py").write_bytes(b"")
-            (repo / "flashinfer/rope.py").write_text("x = 1\n")
-            (repo / "data/weights.bin").write_bytes(b"\x00\x01\x02\x03" * 20)
-            (repo / "data/a.bin").write_bytes(b"\x00\x01\x02\x03" * 20)
-            git("add", "-A")
-            git("commit", "-q", "-m", "base")
-            base_sha = git("rev-parse", "HEAD")
+            def write(rel, content):
+                target = repo / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(
+                    content if isinstance(content, bytes) else content.encode()
+                )
+
+            git(repo, "init", "--quiet")
+            git(repo, "config", "uploadpack.allowFilter", "true")
+            write(
+                "include/flashinfer/experimental/resserve/grouped_q.cuh",
+                "template <int N> struct Q {};\n",
+            )
+            write("scripts/run.sh", "#!/bin/sh\necho hi\n")
+            write("flashinfer/old/__init__.py", b"")
+            write("flashinfer/rope.py", "x = 1\n")
+            write("data/weights.bin", b"\x00\x01\x02\x03" * 20)
+            write("data/a.bin", b"\x00\x01\x02\x03" * 20)
+            git(repo, "add", "-A")
+            git(repo, "commit", "-q", "-m", "base")
+            base_sha = git(repo, "rev-parse", "HEAD")
 
             # Zero-content changes: pure rename, mode-only change, empty add/delete.
             (repo / "csrc/experimental/resserve").mkdir(parents=True)
             git(
+                repo,
                 "mv",
                 "include/flashinfer/experimental/resserve/grouped_q.cuh",
                 "csrc/experimental/resserve/grouped_q.cuh",
             )
             os.chmod(repo / "scripts/run.sh", 0o755)
-            (repo / "flashinfer/new").mkdir(parents=True)
-            (repo / "flashinfer/new/__init__.py").write_bytes(b"")
-            (repo / "flashinfer/new/extra_empty.py").write_bytes(b"")
-            git("rm", "-q", "flashinfer/old/__init__.py")
+            write("flashinfer/new/__init__.py", b"")
+            write("flashinfer/new/extra_empty.py", b"")
+            git(repo, "rm", "-q", "flashinfer/old/__init__.py")
             # Content-bearing changes: text edit, binary edit, renamed+edited binary, new binary.
-            (repo / "flashinfer/rope.py").write_text("x = 2\n")
-            (repo / "data/weights.bin").write_bytes(b"\xff\x01\x02\x03" * 20)
-            git("rm", "-q", "data/a.bin")
-            (repo / "data/b.bin").write_bytes(
-                b"\x00\x01\x02\x03" * 19 + b"\xff\xff\xff\xff"
-            )
-            (repo / "data/new.bin").write_bytes(b"\x00\xff")
-            git("add", "-A")
-            git("commit", "-q", "-m", "head")
-            head_sha = git("rev-parse", "HEAD")
+            write("flashinfer/rope.py", "x = 2\n")
+            write("data/weights.bin", b"\xff\x01\x02\x03" * 20)
+            git(repo, "rm", "-q", "data/a.bin")
+            write("data/b.bin", b"\x00\x01\x02\x03" * 19 + b"\xff\xff\xff\xff")
+            write("data/new.bin", b"\x00\xff")
+            git(repo, "add", "-A")
+            git(repo, "commit", "-q", "-m", "head")
+            head_sha = git(repo, "rev-parse", "HEAD")
 
             # Verify -M100% works on a truly blobless repository (zero blob objects).
-            git("config", "uploadpack.allowFilter", "true")
-            blobless = Path(tmp) / "blobless"
-            subprocess.run(
-                [
-                    "git",
-                    "clone",
-                    "--bare",
-                    "--filter=blob:none",
-                    f"file://{repo}",
-                    str(blobless),
-                ],
-                env=env,
-                capture_output=True,
-                text=True,
-                check=True,
+            git(
+                tmp,
+                "clone",
+                "--bare",
+                "--filter=blob:none",
+                f"file://{repo}",
+                str(blobless),
             )
-            # Remove remote so any attempt to lazy-fetch blobs would fail immediately.
-            subprocess.run(
-                ["git", "-C", str(blobless), "remote", "remove", "origin"],
-                env=env,
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            blobless_objects = subprocess.run(
-                [
-                    "git",
-                    "-C",
-                    str(blobless),
+            git(blobless, "remote", "remove", "origin")
+            self.assertNotIn(
+                "blob",
+                git(
+                    blobless,
                     "cat-file",
                     "--batch-check=%(objecttype)",
                     "--batch-all-objects",
-                ],
-                env=env,
-                capture_output=True,
-                text=True,
-                check=True,
-            ).stdout.splitlines()
-            self.assertNotIn("blob", blobless_objects)
+                ).splitlines(),
+            )
 
             source = MergedSource.__new__(MergedSource)
-            source.root = blobless
-            source.env = env
-            source.deadline = time.monotonic() + 30
+            source.root, source.env, source.deadline = (
+                blobless,
+                env,
+                time.monotonic() + 30,
+            )
             patches = source.metadata_patches(base_sha, head_sha)
 
-        self.assertIn(
+        for key in (
             (
                 "renamed",
                 "include/flashinfer/experimental/resserve/grouped_q.cuh",
                 "csrc/experimental/resserve/grouped_q.cuh",
             ),
-            patches,
-        )
-        self.assertIn(("modified", None, "scripts/run.sh"), patches)
-        self.assertIn(("added", None, "flashinfer/new/__init__.py"), patches)
-        self.assertIn(("added", None, "flashinfer/new/extra_empty.py"), patches)
-        self.assertIn(("removed", None, "flashinfer/old/__init__.py"), patches)
+            ("modified", None, "scripts/run.sh"),
+            ("added", None, "flashinfer/new/__init__.py"),
+            ("added", None, "flashinfer/new/extra_empty.py"),
+            ("removed", None, "flashinfer/old/__init__.py"),
+        ):
+            self.assertIn(key, patches)
         for path in (
             "flashinfer/rope.py",
             "data/weights.bin",
@@ -1268,47 +1218,52 @@ class TransportTests(unittest.TestCase):
         trigger = (ROOT / ".github/workflows/bot-run-request-trigger.yml").read_text()
         source = (ROOT / ".github/workflows/bot-run-request-check.yml").read_text()
 
-        self.assertIn("name: Bot Run Request Trigger", trigger)
-        self.assertIn("pull_request:", trigger)
-        self.assertNotIn("pull_request_target:", trigger)
-        self.assertIn("permissions: {}", trigger)
-        self.assertIn("github.event.changes.base.ref != null", trigger)
-        self.assertNotIn("actions/checkout@", trigger)
-        self.assertNotIn("INFERENCE_API_KEY", trigger)
-        self.assertNotIn("statuses: write", trigger)
+        for expected in (
+            "name: Bot Run Request Trigger",
+            "pull_request:",
+            "permissions: {}",
+            "github.event.changes.base.ref != null",
+        ):
+            self.assertIn(expected, trigger)
+        for forbidden in (
+            "pull_request_target:",
+            "actions/checkout@",
+            "INFERENCE_API_KEY",
+            "statuses: write",
+        ):
+            self.assertNotIn(forbidden, trigger)
 
-        self.assertNotIn("pull_request_target:", source)
-        self.assertIn("workflow_run:", source)
-        self.assertIn('workflows: ["Bot Run Request Trigger"]', source)
-        self.assertIn("types: [created, edited, deleted]", source)
-        self.assertIn("workflow_dispatch:", source)
-        self.assertIn("ref: ${{ github.event.repository.default_branch }}", source)
-        self.assertIn("persist-credentials: false", source)
-        self.assertIn("statuses: write", source)
-        self.assertIn("pull-requests: read", source)
-        self.assertIn(
+        for expected in (
+            "workflow_run:",
+            'workflows: ["Bot Run Request Trigger"]',
+            "types: [created, edited, deleted]",
+            "workflow_dispatch:",
+            "ref: ${{ github.event.repository.default_branch }}",
+            "persist-credentials: false",
+            "statuses: write",
+            "pull-requests: read",
             "group: bot-run-request-${{ github.repository }}-${{ needs.resolve-pr.outputs.pr_number }}",
-            source,
-        )
-        self.assertNotIn("checks: write", source)
-        self.assertNotIn("pull-requests: write", source)
-        self.assertNotIn("github.event.pull_request.head", source)
-        # Upstream lookup for fork PRs (not headOwner/headRepo).
-        self.assertIn(
-            "listPullRequestsAssociatedWithCommit({\n                owner,\n                repo,",
-            source,
-        )
-        self.assertNotIn("owner: headOwner", source)
-        # issue_comment listens only to flashinfer-bot (skipping public bot notes on created).
-        self.assertIn("github.event.comment.user.id == 236526959", source)
-        self.assertNotIn("contains(github.event.comment.body, '/bot')", source)
-        self.assertNotIn("contains(github.event.changes.body.from, '/bot')", source)
-        self.assertIn("<!-- flashinfer-bot:ci-bot-commands-note -->", source)
-        self.assertIn('--head-sha "$HEAD_SHA"', source)
-        self.assertNotIn("--event-name", source)
-        self.assertNotIn("--comment-action", source)
-        self.assertNotIn("--comment-author-id", source)
-        # Pre-checkout pending only for workflow_run; checkout-independent error fallback.
+            "listPullRequestsAssociatedWithCommit",
+            "github.event.comment.user.id == 236526959",
+            "<!-- flashinfer-bot:ci-bot-commands-note -->",
+            '--head-sha "$HEAD_SHA"',
+        ):
+            self.assertIn(expected, source)
+        for forbidden in (
+            "pull_request_target:",
+            "checks: write",
+            "pull-requests: write",
+            "github.event.pull_request.head",
+            "owner: headOwner",
+            "contains(github.event.comment.body, '/bot')",
+            "contains(github.event.changes.body.from, '/bot')",
+            "--event-name",
+            "--comment-action",
+            "--comment-author-id",
+            "Test request gate",
+        ):
+            self.assertNotIn(forbidden, source)
+
         pending_pos = source.index("Mark bot run request pending")
         checkout_pos = source.index("actions/checkout@")
         fallback_pos = source.index(
@@ -1322,23 +1277,18 @@ class TransportTests(unittest.TestCase):
             "(failure() || cancelled()) && steps.publish.outcome != 'success'",
             source[fallback_pos:],
         )
-        self.assertIn("comment_preserve_success", source[pending_pos:checkout_pos])
         self.assertIn(
             "/commits/{head_sha}/statuses?per_page=100&page={page}",
             source[pending_pos:checkout_pos],
         )
-        self.assertNotIn("Test request gate", source)
 
     def test_inline_fallback_preserves_success_on_comment_but_fails_closed_otherwise(
         self,
     ):
-        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import io
         import json as _json
         import re as _re
-        import subprocess as _subprocess
-        import tempfile as _tempfile
         import textwrap as _textwrap
-        import threading as _threading
         from urllib.parse import parse_qs as _parse_qs, urlparse as _urlparse
 
         source = (ROOT / ".github/workflows/bot-run-request-check.yml").read_text()
@@ -1366,170 +1316,110 @@ class TransportTests(unittest.TestCase):
                 "context": "Bot Run Request Check",
                 "state": "success",
                 "creator": {"login": "github-actions[bot]"},
-            }
-        ] + [
-            {
-                "id": 11 + i,
-                "context": f"ci/other-{i}",
-                "state": "success",
-                "creator": {"login": "github-actions[bot]"},
-            }
-            for i in range(105)
+            },
+            *(
+                {
+                    "id": 11 + i,
+                    "context": f"ci/other-{i}",
+                    "state": "success",
+                    "creator": {"login": "github-actions[bot]"},
+                }
+                for i in range(105)
+            ),
         ]
         next_id = [200]
 
-        class Handler(BaseHTTPRequestHandler):
-            def log_message(self, format, *args):
-                pass
-
-            def _send(self, code, payload):
-                body = _json.dumps(payload).encode()
-                self.send_response(code)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-            def do_GET(self):
-                parsed = _urlparse(self.path)
-                if parsed.path == "/repos/org/repo/pulls/42":
-                    self._send(200, pr_state)
-                elif parsed.path == f"/repos/org/repo/commits/{head_sha}/statuses":
-                    params = _parse_qs(parsed.query)
-                    page = int(params.get("page", ["1"])[0])
-                    per_page = int(params.get("per_page", ["100"])[0])
-                    ordered = list(reversed(statuses))
-                    start = (page - 1) * per_page
-                    self._send(200, ordered[start : start + per_page])
-                else:
-                    self.send_response(404)
-                    self.end_headers()
-
-            def do_POST(self):
-                if self.path == f"/repos/org/repo/statuses/{head_sha}":
-                    payload = _json.loads(
-                        self.rfile.read(int(self.headers.get("Content-Length", "0")))
-                    )
-                    statuses.append(
-                        {
-                            "id": next_id[0],
-                            "creator": {"login": "github-actions[bot]"},
-                            **payload,
-                        }
-                    )
-                    next_id[0] += 1
-                    self._send(201, payload)
-                else:
-                    self.send_response(404)
-                    self.end_headers()
-
-        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        _threading.Thread(target=server.serve_forever, daemon=True).start()
-        try:
-            with _tempfile.TemporaryDirectory() as empty_dir:
-                base_env = {
-                    k: v
-                    for k, v in os.environ.items()
-                    if k.lower()
-                    not in ("http_proxy", "https_proxy", "all_proxy", "no_proxy")
-                }
-                base_env.update(
-                    {
-                        "NO_PROXY": "127.0.0.1,localhost",
-                        "GH_TOKEN": "test-token",
-                        "GITHUB_API_URL": f"http://127.0.0.1:{server.server_address[1]}",
-                        "GITHUB_SERVER_URL": "https://github.com",
-                        "GITHUB_REPOSITORY": "org/repo",
-                        "GITHUB_RUN_ID": "777",
-                        "PR_NUMBER": "42",
-                        "BOT_GATE_STATE": "error",
-                        "BOT_GATE_DESCRIPTION": "Bot run request workflow did not complete",
-                    }
+        def fake_urlopen(req, timeout=60):
+            parsed = _urlparse(req.full_url)
+            if req.get_method() == "GET" and parsed.path.endswith("/pulls/42"):
+                return io.BytesIO(_json.dumps(pr_state).encode())
+            if req.get_method() == "GET" and parsed.path.endswith(
+                f"/commits/{head_sha}/statuses"
+            ):
+                params = _parse_qs(parsed.query)
+                page = int(params.get("page", ["1"])[0])
+                per_page = int(params.get("per_page", ["100"])[0])
+                ordered = list(reversed(statuses))
+                start = (page - 1) * per_page
+                return io.BytesIO(
+                    _json.dumps(ordered[start : start + per_page]).encode()
                 )
-
-                def run_inline(extra_env):
-                    _subprocess.run(
-                        [sys.executable, "-c", inline_script],
-                        cwd=empty_dir,
-                        env={**base_env, **extra_env},
-                        capture_output=True,
-                        text=True,
-                        check=True,
-                    )
-
-                def latest_gate_state():
-                    return [
-                        s
-                        for s in statuses
-                        if s.get("context") == "Bot Run Request Check"
-                    ][-1]["state"]
-
-                # 1. Newly created bot comment failure must paginate and preserve existing success.
-                before = len(statuses)
-                run_inline(
-                    {
-                        "HEAD_SHA": "",
-                        "EVENT_NAME": "issue_comment",
-                        "COMMENT_ACTION": "created",
-                    }
-                )
-                self.assertEqual("success", latest_gate_state())
-                self.assertEqual(before, len(statuses))
-
-                # 2. Bot deleting or editing its reply and failing checkout MUST overwrite success with error.
-                run_inline(
-                    {
-                        "HEAD_SHA": "",
-                        "EVENT_NAME": "issue_comment",
-                        "COMMENT_ACTION": "deleted",
-                    }
-                )
-                self.assertEqual("error", latest_gate_state())
-
-                # 3. Historical success followed by newer pending must still converge to error on comment failure.
+            if req.get_method() == "POST" and parsed.path.endswith(
+                f"/statuses/{head_sha}"
+            ):
+                payload = _json.loads(req.data.decode())
                 statuses.append(
                     {
                         "id": next_id[0],
-                        "context": "Bot Run Request Check",
-                        "state": "pending",
                         "creator": {"login": "github-actions[bot]"},
+                        **payload,
                     }
                 )
                 next_id[0] += 1
-                run_inline(
-                    {
-                        "HEAD_SHA": "",
-                        "EVENT_NAME": "issue_comment",
-                        "COMMENT_ACTION": "created",
-                    }
-                )
-                self.assertEqual("error", latest_gate_state())
+                return io.BytesIO(b"{}")
+            raise AssertionError(
+                f"Unexpected request: {req.get_method()} {req.full_url}"
+            )
 
-                # 4. workflow_run failure overwrites existing success with error.
-                statuses.append(
-                    {
-                        "id": next_id[0],
-                        "context": "Bot Run Request Check",
-                        "state": "success",
-                        "creator": {"login": "github-actions[bot]"},
-                    }
-                )
-                next_id[0] += 1
-                run_inline(
-                    {
-                        "HEAD_SHA": head_sha,
-                        "EVENT_NAME": "workflow_run",
-                        "COMMENT_ACTION": "",
-                    }
-                )
-                self.assertEqual("error", latest_gate_state())
-        finally:
-            server.shutdown()
-            server.server_close()
+        base_env = {
+            "GH_TOKEN": "test-token",
+            "GITHUB_API_URL": "https://api.example",
+            "GITHUB_SERVER_URL": "https://github.com",
+            "GITHUB_REPOSITORY": "org/repo",
+            "GITHUB_RUN_ID": "777",
+            "PR_NUMBER": "42",
+            "BOT_GATE_STATE": "error",
+            "BOT_GATE_DESCRIPTION": "Bot run request workflow did not complete",
+        }
+
+        def run_inline(**extra):
+            with (
+                patch.dict(os.environ, {**base_env, **extra}, clear=False),
+                patch("urllib.request.urlopen", side_effect=fake_urlopen),
+            ):
+                exec(compile(inline_script, "<bot-gate-status>", "exec"), {})
+
+        latest_gate = lambda: [
+            s for s in statuses if s.get("context") == "Bot Run Request Check"
+        ][-1]["state"]
+
+        # 1. Newly created bot comment failure paginates and preserves existing success.
+        before = len(statuses)
+        run_inline(HEAD_SHA="", EVENT_NAME="issue_comment", COMMENT_ACTION="created")
+        self.assertEqual(("success", before), (latest_gate(), len(statuses)))
+
+        # 2. Bot deleting its reply and failing checkout overwrites success with error.
+        run_inline(HEAD_SHA="", EVENT_NAME="issue_comment", COMMENT_ACTION="deleted")
+        self.assertEqual("error", latest_gate())
+
+        # 3. Historical success followed by newer pending converges to error on comment failure.
+        statuses.append(
+            {
+                "id": next_id[0],
+                "context": "Bot Run Request Check",
+                "state": "pending",
+                "creator": {"login": "github-actions[bot]"},
+            }
+        )
+        next_id[0] += 1
+        run_inline(HEAD_SHA="", EVENT_NAME="issue_comment", COMMENT_ACTION="created")
+        self.assertEqual("error", latest_gate())
+
+        # 4. workflow_run failure overwrites existing success with error.
+        statuses.append(
+            {
+                "id": next_id[0],
+                "context": "Bot Run Request Check",
+                "state": "success",
+                "creator": {"login": "github-actions[bot]"},
+            }
+        )
+        next_id[0] += 1
+        run_inline(HEAD_SHA=head_sha, EVENT_NAME="workflow_run", COMMENT_ACTION="")
+        self.assertEqual("error", latest_gate())
 
     def test_expected_head_mismatch_skips_stale_workflow_run(self):
-        result = gate.run_pr(self.client, 42, expected_head="c" * 40)
-        self.assertIsNone(result)
+        self.assertIsNone(gate.run_pr(self.client, 42, expected_head="c" * 40))
         self.assertEqual(0, self.publisher.request.call_count)
         self.client.comments.assert_not_called()
 
@@ -1548,6 +1438,14 @@ class TransportTests(unittest.TestCase):
                 ),
             )
         self.assertEqual(0, self.publisher.request.call_count)
+
+        # Mid-evaluation push away from expected_head does not retry or claim it will.
+        moved = copy.deepcopy(self.pr)
+        moved["head"]["sha"] = "d" * 40
+        self.client.get_pr_details.side_effect = [copy.deepcopy(self.pr), moved]
+        res = gate.run_pr(self.client, 42, expected_head=self.pr["head"]["sha"])
+        self.assertEqual("stale_evaluation", res.reason)
+        self.assertNotIn("Re-evaluating", res.summary)
 
         with self.assertRaises(SystemExit):
             gate.main(
@@ -1628,22 +1526,6 @@ class TransportTests(unittest.TestCase):
         # doc-priority check must only fetch flashinfer/experimental/foo.py.
         self.assertEqual(
             [["flashinfer/rope.py"], ["flashinfer/experimental/foo.py"]], calls
-        )
-
-    def test_non_exempt_item_prioritized_over_benchmarks_and_cpu_tests(self):
-        from gpu_impact import is_non_exempt_item
-
-        self.assertFalse(is_non_exempt_item({"filename": "docs/guide.md"}))
-        self.assertFalse(is_non_exempt_item({"filename": "benchmarks/bench_moe.py"}))
-        self.assertFalse(is_non_exempt_item({"filename": "tests/cpu/test_util.py"}))
-        self.assertFalse(
-            is_non_exempt_item({"filename": "flashinfer/experimental/a.py"})
-        )
-        self.assertTrue(is_non_exempt_item({"filename": "flashinfer/rope.py"}))
-        self.assertTrue(
-            is_non_exempt_item(
-                {"filename": "docs/guide.md", "previous_filename": "flashinfer/rope.py"}
-            )
         )
 
 

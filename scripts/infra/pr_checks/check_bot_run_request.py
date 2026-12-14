@@ -575,7 +575,11 @@ def run_pr(client, number, *, expected_head=None):
                 )
                 if not fresh:
                     retry = (
-                        latest["state"] == "open" and latest["base"]["ref"] == "main"
+                        latest["state"] == "open"
+                        and latest["base"]["ref"] == "main"
+                        and (
+                            not expected_head or latest["head"]["sha"] == expected_head
+                        )
                     )
                     result = stale_result(attempt == 0 and retry)
                 elif result.conclusion == "success" and client.shared_head(pr):
