@@ -310,6 +310,9 @@ def test_mm_fp4_cutlass_without_alpha_in_cuda_graph(monkeypatch, tmp_path):
     for _ in range(2):
         out = torch.empty([m, n], device="cuda", dtype=torch.bfloat16)
         graph = torch.cuda.CUDAGraph()
+        # The 1.0 for alpha=None is filled when the graph replays. The SM12x
+        # CUTLASS launch uses PDL and can read alpha before that fill
+        # (NVIDIA/cutlass#3786); flashinfer-ai/flashinfer#10807 removes PDL there.
         with torch.cuda.graph(graph):
             mm_fp4(
                 a_fp4, b_fp4.T, a_s, b_s.T, None, torch.bfloat16, out, backend="cutlass"
