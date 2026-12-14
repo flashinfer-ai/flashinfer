@@ -18,6 +18,7 @@ from ...api import (
     SwiGLU,
 )
 from ...runners import MoERunner, _validate_prerouted_inputs
+from ...shared.tuning import make_repeating_tensor_initializer, moe_topk_ids_init
 from ...utils import make_hybrid_bucket_mapper, map_to_hybrid_bucket
 from .activations import activation_kind
 from .catalog import GEMV_MAX_BATCH_SIZE
@@ -168,19 +169,27 @@ class ColonelsRunner(MoERunner):
             )
         return self._workspaces[key]
 
-    def _prepare_tuning_inputs(self, inputs, *, expert_map):
+    def _prepare_tuning_inputs(self, inputs, *, topk_ids, expert_map):
         m = inputs[1].shape[0]
-        ids = torch.arange(
-            m * self.config.routing.top_k, device=self.device, dtype=torch.int32
-        ).reshape(m, self.config.routing.top_k)
         routed_k = self.config.routing.top_k
-        inputs[2][:, :routed_k].copy_(ids % self.config.routing.num_experts)
+        num_experts = self.config.routing.num_experts
+        # Colonels keeps IDs separate from weights in both routing modes.
+        # Exclude the fixed shared slots when checking route concentration.
+        init_ids = (
+            make_repeating_tensor_initializer(
+                topk_ids[:, :routed_k], num_experts=num_experts, packed=False
+            )
+            if topk_ids.numel()
+            else moe_topk_ids_init(num_experts, packed=False)
+        )
+        ids = inputs[2][:, :routed_k]
+        ids.copy_(init_ids(ids.shape, ids.dtype, ids.device))
         inputs[3][:, :routed_k].fill_(1.0 / routed_k)
         if inputs[2].shape[1] > routed_k:
             inputs[2][:, routed_k:].copy_(
                 torch.arange(
-                    self.config.routing.num_experts,
-                    self.config.routing.num_experts + self.shared_experts,
+                    num_experts,
+                    num_experts + self.shared_experts,
                     dtype=torch.int32,
                     device=self.device,
                 )
@@ -271,7 +280,11 @@ class ColonelsRunner(MoERunner):
         tuning = TuningConfig(
             dynamic_tensor_specs=tuple(specs),
             use_cuda_graph=True,
-            inputs_pre_hook=partial(self._prepare_tuning_inputs, expert_map=expert_map),
+            inputs_pre_hook=partial(
+                self._prepare_tuning_inputs,
+                topk_ids=act.topk_ids,
+                expert_map=expert_map,
+            ),
         )
         return _Inputs(
             [

@@ -265,6 +265,43 @@ def test_autotuning(m):
     assert layer.winner_backend == "colonels_bf16"
 
 
+@pytest.mark.parametrize("shared", [0, 2])
+def test_autotuning_routes(shared):
+    tactic = ColonelsTactic(variant="bf16_gemv", block_n=16, up_block_k=256, stages=2)
+    layer, act, pack, _, _ = _case(tactic, m=8, local=8, shared=shared)
+    runner = layer.runners[0]
+    # A balanced permutation makes an accidental round-robin replacement visible.
+    ids = (torch.arange(16, dtype=torch.int32, device="cuda").view(8, 2) + 3) % 8
+    shared_ids = torch.arange(8, 8 + shared, dtype=torch.int32, device="cuda")
+    source = torch.cat((ids, shared_ids.expand(8, -1)), dim=1)
+    act = replace(
+        act, topk_ids=source, topk_weights=torch.ones_like(source, dtype=torch.float32)
+    )
+    inputs = runner.pack_inputs(act, pack)
+    prepare = runner.tuning_config_for(inputs).inputs_pre_hook
+
+    def profile(rows):
+        tensors = [t.new_empty((rows, t.shape[1])) for t in inputs[:4]]
+        prepared = prepare(tensors + inputs[4:])
+        torch.testing.assert_close(prepared[2][:, 2:], shared_ids.expand(rows, -1))
+        assert torch.all(prepared[3][:, :2] == 0.5)
+        assert torch.all(prepared[3][:, 2:] == 1.0)
+        return prepared[2][:, :2]
+
+    torch.testing.assert_close(profile(4), ids[:4])
+    torch.testing.assert_close(profile(8), ids)
+    expanded = profile(16)
+    assert not torch.equal(expanded[:8], expanded[8:])
+    # Warmup can reuse the same buffer with identical dummy tokens.
+    source[:, :2] = ids[0]
+    sampled = profile(8)
+    torch.testing.assert_close(profile(8), sampled)
+    assert sampled.unique().numel() > 2
+    assert torch.all((sampled >= 0) & (sampled < 8))
+    assert torch.all(sampled[:, 0] != sampled[:, 1])
+    torch.testing.assert_close(source[:, :2], ids[:1].expand(8, -1))
+
+
 def test_catalogue_has_all_families():
     for arch in (90, 103):
         tactics = get_colonels_tactics(arch)
