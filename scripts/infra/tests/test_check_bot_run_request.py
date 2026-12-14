@@ -405,6 +405,62 @@ class TransportTests(unittest.TestCase):
             "failure", self.publisher.request.call_args.args[2]["conclusion"]
         )
 
+    def test_failed_analysis_is_diagnosable_from_the_job_log(self):
+        import contextlib
+        import io
+        from unittest.mock import patch
+
+        self.client.get_pr_files.return_value = [
+            {"filename": "flashinfer/rope.py", "status": "modified"}
+        ]
+        impact = {
+            **analysis("unknown"),
+            "reason": "Inference Hub returned HTTP 503",
+            "analysis_attempts": [
+                {"effort": "default", "error": "Inference Hub returned HTTP 503"},
+                {"effort": "minimal", "error": "Automatic target selection timed out"},
+            ],
+        }
+        output = io.StringIO()
+        with (
+            patch.object(gate, "analyze_gpu_impact", return_value=impact),
+            contextlib.redirect_stdout(output),
+        ):
+            result = gate.run_pr(self.client, 42)
+        self.assertEqual(("failure", "unknown"), (result.conclusion, result.reason))
+        self.assertIn("Inference Hub returned HTTP 503", output.getvalue())
+        self.assertIn("Automatic target selection timed out", output.getvalue())
+        self.assertIn("PR #42: unknown (failure)", output.getvalue())
+
+    def test_diagnostic_redacts_credentials_and_cannot_emit_workflow_commands(self):
+        import contextlib
+        import io
+        import os
+        from unittest.mock import patch
+
+        self.client.get_pr_files.return_value = [
+            {"filename": "flashinfer/rope.py", "status": "modified"}
+        ]
+        secret = "private-inference-credential"
+        detail = secret + "\n::error::untrusted diagnostic " + "x" * 3000
+        impact = {
+            **analysis("unknown"),
+            "reason": detail,
+            "analysis_attempts": [{"effort": "default", "error": detail}],
+        }
+        output = io.StringIO()
+        with (
+            patch.dict(os.environ, {"INFERENCE_API_KEY": secret}),
+            patch.object(gate, "analyze_gpu_impact", return_value=impact),
+            contextlib.redirect_stdout(output),
+        ):
+            gate.run_pr(self.client, 42)
+        logged = output.getvalue()
+        self.assertNotIn(secret, logged)
+        self.assertNotIn("\n::error::", logged)
+        self.assertLess(len(logged), 2400)
+        self.assertIn("untrusted diagnostic", logged)
+
     def test_docs_fast_path_and_no_conversation_writes(self):
         from unittest.mock import patch
 

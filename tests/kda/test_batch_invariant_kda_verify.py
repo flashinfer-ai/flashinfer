@@ -269,13 +269,14 @@ def call_operator(p, packed):
 
 def test_verify_adds_no_fingerprint_source():
     """The verify's own kernel holds no row arithmetic and is not a source of the class (the store it needs lives in
-    the step kernel's header, which is one)."""
+    the step kernel, which is one)."""
     sources = spec.TERM_SOURCES + spec.TERM_INCLUDES + spec.TERM_CSRC
     assert sources == (
         "kda_kernels/kda_chunked_bt16.py",
-        "jit/kda_batch_invariant.py",
-        "flashinfer/kda/batch_invariant_decode.cuh",
-        "kda_batch_invariant.cu",
+        "batch_invariant/kda/step_kernel.py",
+        "batch_invariant/kda/cute_ext.py",
+        "batch_invariant/kda/ptx.py",
+        "batch_invariant/fp_interface/cute.py",
     )
     assert bi.class_name("recurrent_kda") == "kda.bf16.c16"
 
@@ -780,6 +781,82 @@ def test_pool_without_a_slot_is_refused():
         recurrent_kda_batch_invariant_accept(
             empty, ints([1]), ssm_state_indices=ints([0])
         )
+
+
+@needs_device
+def test_direct_settlement_checks_its_arguments():
+    """``ExactPool.settle`` refuses what the kernel cannot address before anything changes, and takes slot ids and
+    counts of any contiguous shape with one entry per sequence."""
+    h, T = 16, 6
+    p = params(h)
+    req = Requests(h, 2, 60, SEED + 5600, [3, 13])
+    slots = [0, 1]
+    pool, twin = start_pools(req, slots, p)
+    tok = req.stacked(req.drafts(T, [2, 1]))
+    call_api(p)(tok, pool, slots, None)
+    call_api(p)(tok, twin, slots, None)
+    ep = bi_pool.get_pool(pool)
+    live = [pool, *ep.mutable(), *ep.record.buffers()]
+    before = [t.clone() for t in live]
+    ids, kept = ints(slots), ints([2, 1])
+    for bad in (
+        lambda: ep.settle(pool, ids[:0], None),
+        lambda: ep.settle(pool, ids, kept[:1]),
+        lambda: ep.settle(pool, ids.long(), kept),
+        lambda: ep.settle(pool, ids, kept.long()),
+        lambda: ep.settle(pool, ids.cpu(), kept),
+        lambda: ep.settle(pool, torch.stack([ids, ids], 1)[:, 0], kept),
+        lambda: ep.settle(pool, ids, kept, spec.CHUNK + 1),
+        lambda: ep.settle(pool, ids, kept, -1),
+        lambda: ep.settle(pool[:1], ids, kept),
+        lambda: ep.settle(pool.cpu(), ids.cpu(), kept.cpu()),
+        lambda: ep.settle(pool.view(2 * pool.shape[0], h // 2, D, D), ids, kept),
+    ):
+        with pytest.raises(BatchInvariantUnsupportedError):
+            bad()
+    with pytest.raises(TypeError):
+        ep.settle(pool, ids, kept, checked=False)
+    # slot ids the span cannot take are refused before the settlement, with the verify still pending
+    with pytest.raises(BatchInvariantUnsupportedError):
+        ep.verify(
+            pool,
+            ids.view(2, 1),
+            kept,
+            tuple(tok[key].reshape(2 * T, h, *tok[key].shape[3:]) for key in KEYS),
+            torch.empty(2 * T, h, D, dtype=torch.bfloat16, device="cuda"),
+            p["A_log"],
+            p["dt_bias"],
+            LB,
+            1.0,
+            T,
+            checked=False,
+        )
+    torch.cuda.synchronize()
+    for t, c in zip(live, before, strict=True):
+        assert same_bits(t, c)
+    none = torch.zeros(0, h, D, D, dtype=torch.float32, device="cuda")
+    ep0 = bi_pool.get_pool(none)
+    ep0.verify_record()
+    with pytest.raises(BatchInvariantUnsupportedError):
+        ep0.settle(none, ids, None)
+    ep.settle(pool, ids.view(2, 1), kept.view(1, 2))
+    recurrent_kda_batch_invariant_accept(twin, kept, ssm_state_indices=ids)
+    assert_same_state(pool, twin, slots, "after a settlement with 2-D vectors")
+
+
+@needs_device
+def test_settle_kernel_arch_names_agree_on_this_device():
+    """On the device the test runs on, the architecture the disk cache files a kernel under and the one the settle
+    kernel is compiled for are one name, and the kernel is kept under it."""
+    from flashinfer.batch_invariant.kda import settle_kernel
+    from flashinfer.gdn_kernels.device_target import gdn_device_target
+    from flashinfer.jit.cute_dsl_core import _get_compile_arch
+
+    dev = torch.device("cuda", torch.cuda.current_device())
+    arch = gdn_device_target(dev).arch
+    with torch.cuda.device(dev):
+        assert _get_compile_arch() == arch.replace("_", "")
+    assert settle_kernel.kernel(dev) is settle_kernel._KERNELS[arch]
 
 
 @needs_device

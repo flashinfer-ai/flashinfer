@@ -19,6 +19,7 @@ import cutlass
 import math
 from cutlass import Int32
 from dataclasses import dataclass
+from ....device.quant_output import QuantOutputFormat, quant_output_format
 from .device.sage_scales import (
     SAGE_SCORE_BLOCK_COLS,
     sage_k_tile_bytes,
@@ -30,6 +31,7 @@ from ...sage.kernel.int32_scores import sage_score_seed_tile_bytes
 from ...sage.layout import SageScaleLayout
 from ...sage.modes import SageKTransport, SageScoreScaling
 from ...vc_attention import VC_MEAN_MMA_K, VC_MEAN_OPERANDS
+from .device.vc_scales import VC_KSCALE_WINDOW_TILES
 
 
 # ---------------------------------------------------------------------------
@@ -165,6 +167,9 @@ class FmhaConfig:
     # Misc
     buffer_align_bytes: int = 1024
     tmem_bar_id: int = 2
+    # Launch with PDL: wait for the preceding grid before the first global
+    # read and release the dependent grid once the CTA's TMEM is deallocated.
+    enable_pdl: bool = False
     cluster_shape_mn: tuple[int, int] = (1, 1)
     block_warps: int = 16
 
@@ -211,6 +216,16 @@ class FmhaConfig:
     # operands. The scale atoms ride the Q and K loads and the MMA warp copies
     # them into tensor memory before each QK step.
     use_mxfp8_qk: bool = False
+    # Quantized (block-scaled) output: the dtype of O's block scales, or None.
+    # With ``o_dtype`` it selects the format (``device/quant_output.py``);
+    # the correction warps then write one scale per ``sf_vec_size`` output
+    # channels next to the staged O tile.
+    out_sf_dtype: type | None = None
+
+    @property
+    def quant_output(self) -> QuantOutputFormat | None:
+        """The quantized output format, or None for a plain output."""
+        return quant_output_format(self.o_dtype, self.out_sf_dtype)
 
     # Variable sequence length mode stores Q/K/V/O as flattened
     # [sum_seqlen, head, dim] tensors and uses cum_seqlen_* for per-batch
@@ -291,6 +306,59 @@ class FmhaConfig:
     page_table_window_entries: int = 32
 
     @property
+    def is_bf16_q_fp8_kv(self) -> bool:
+        return (
+            self.q_dtype == cutlass.BFloat16
+            and self.k_dtype == self.v_dtype == cutlass.Float8E4M3FN
+        )
+
+    @property
+    def is_fp8_q_nvfp4_kv(self) -> bool:
+        return (
+            self.q_dtype == cutlass.Float8E4M3FN
+            and self.k_dtype == self.v_dtype == cutlass.Uint8
+        )
+
+    @property
+    def is_mixed_precision_kv(self) -> bool:
+        """Both K and V are converted from their storage dtype to the Q dtype."""
+        return self.is_bf16_q_fp8_kv or self.is_fp8_q_nvfp4_kv
+
+    @property
+    def has_kv_transform_warpgroup(self) -> bool:
+        """A dedicated four-warp group converts KV. D128 NVFP4 reuses correction warps."""
+        return self.is_bf16_q_fp8_kv or (self.is_fp8_q_nvfp4_kv and self.two_cta_umma)
+
+    @property
+    def raw_kv_stages(self) -> int:
+        # Each CTA stages half an operand. Prefetch past the next K/K/V/V handoff.
+        if self.clusters_query_heads:
+            if self.is_fp8_q_nvfp4_kv:
+                return 6
+            return 8 if self.single_qkv_instance else 4
+        if self.is_fp8_q_nvfp4_kv:
+            return 3  # The correction warps prefetch K alongside the current K/V.
+        return 2 if self.is_bf16_q_fp8_kv else 0
+
+    @property
+    def raw_kv_stage_bytes(self) -> int:
+        # NVFP4 has two values per byte and one E4M3 scale per 16 values.
+        elements = self.tma_copy_kv_elements
+        if self.is_fp8_q_nvfp4_kv:
+            # Scale rows cover the full tile, including both D slices at D256.
+            return elements // 2 + (
+                self.kv_tile_n * self.logical_head_dim_qk // 16
+                if self.use_paged_kv
+                else 0
+            )
+        return elements
+
+    @property
+    def v_mma_dtype(self):
+        # Native QK-BF16/PV-FP8 keeps V in E4M3; only converted K/V follows Q.
+        return self.q_dtype if self.is_mixed_precision_kv else self.v_dtype
+
+    @property
     def cta_group_size(self) -> int:
         """CTAs cooperating on one UMMA: 2 in the two-CTA form, else 1."""
         return 2 if self.two_cta_umma else 1
@@ -337,7 +405,11 @@ class FmhaConfig:
     @property
     def kv_tile_start_window_size_left(self) -> int:
         """Return the left-window width used to compute the first K/V tile."""
-        return self.window_size_left if self.head_paired else 0
+        return (
+            self.window_size_left
+            if self.head_paired or self.clusters_query_heads
+            else 0
+        )
 
     @property
     def needs_paged_v_tail_clear(self) -> bool:
@@ -347,7 +419,11 @@ class FmhaConfig:
         only exact-full causal grids omit it. Requiring complete Q work tiles
         also excludes a padded final query-paired domain.
         """
-        if not self.use_paged_kv or self.paged_v_tail_is_zero:
+        if (
+            not self.use_paged_kv
+            or self.paged_v_tail_is_zero
+            or self.is_mixed_precision_kv
+        ):
             return False
         q_work_tile_m = self.q_tile_m * self.work_tile_q_seq_tiles
         return not (
@@ -427,8 +503,8 @@ class FmhaConfig:
             and not self.has_varlen
             and not self.has_tmem_p_pipeline
             and not self.p_in_smem
-            and self.v_dtype is not None
-            and self.v_dtype.width in (8, 16)
+            and self.v_mma_dtype is not None
+            and self.v_mma_dtype.width in (8, 16)
             and not self.uses_d128_fp8_softmax_cadence
             and not self.uses_d256_fp8_softmax_cadence
             # The head-dim-staged PV path issues every K slice per call.
@@ -436,19 +512,35 @@ class FmhaConfig:
             # Softmax halves the QK N tile and PV halves its K slices, so the
             # two extents must match and split evenly.
             and self.qk_mma_tiler[1] == self.pv_mma_tiler[2]
-            and (self.pv_mma_tiler[2] // (16 if self.v_dtype.width == 16 else 32)) % 2
+            and (self.pv_mma_tiler[2] // (16 if self.v_mma_dtype.width == 16 else 32))
+            % 2
             == 0
+        )
+
+    @property
+    def splits_v_by_tokens(self) -> bool:
+        """D256 clustered BF16/FP8 paged PV consumes 64 tokens × 256 columns per stage."""
+        return (
+            self.use_paged_kv
+            and self.clusters_query_heads
+            and self.is_bf16_q_fp8_kv
+            and self.logical_head_dim_qk == 256
         )
 
     @property
     def pv_n_per_cta(self) -> int:
         """V head-dim columns one CTA stages per tile."""
-        return self.pv_mma_tiler[1] // self.cta_group_size
+        columns = (
+            self.head_dim_per_stage_kv
+            if self.stage_kv_by_head_dim and not self.splits_v_by_tokens
+            else self.pv_mma_tiler[1]
+        )
+        return columns // self.cta_group_size
 
     @property
     def pv_p_scale(self) -> float:
         """Return the P scale applied before PV MMA."""
-        if self.v_dtype is not None and self.v_dtype.width == 8:
+        if self.v_mma_dtype is not None and self.v_mma_dtype.width == 8:
             # E4M3 saturates at 448. Exact correction keeps P <= 1, so P scales
             # by 448. Lazy correction lets the softmax row max lag the true one
             # by up to corr_skip_threshold_log2, so P <= 2^threshold. Keep a
@@ -578,7 +670,7 @@ class FmhaConfig:
     @property
     def smem_p_bytes(self) -> int:
         """Bytes of one query group's SMEM P tile: q rows by k keys of the V dtype."""
-        return self.qk_mma_tiler[0] * self.qk_mma_tiler[1] * self.v_dtype.width // 8
+        return self.qk_mma_tiler[0] * self.qk_mma_tiler[1] * self.v_mma_dtype.width // 8
 
     @property
     def smem_q_head_dim(self) -> int:
@@ -595,7 +687,7 @@ class FmhaConfig:
     @property
     def smem_v_head_dim(self) -> int:
         """Physical V extent in complete 128-byte TMA fragments."""
-        fragment = min(1024 // self.v_dtype.width, self.pv_mma_tiler[1])
+        fragment = min(1024 // self.v_mma_dtype.width, self.pv_mma_tiler[1])
         return (self.pv_mma_tiler[1] + fragment - 1) // fragment * fragment
 
     @property
@@ -605,7 +697,11 @@ class FmhaConfig:
         Staged D256 uses the coalesced SMEM page-window path. Paired D128 loads
         page IDs directly in its K/V producer.
         """
-        return self.use_paged_kv and self.single_qkv_instance
+        return (
+            self.use_paged_kv
+            and self.single_qkv_instance
+            and not self.is_mixed_precision_kv
+        )
 
     @property
     def use_sage_attention(self) -> bool:
@@ -626,8 +722,7 @@ class FmhaConfig:
             and not self.p_in_smem
             and self.enable_early_tile_sum
             and self.q_dtype == cutlass.Float8E4M3FN
-            and self.k_dtype == cutlass.Float8E4M3FN
-            and self.v_dtype == cutlass.Float8E4M3FN
+            and self.v_mma_dtype == cutlass.Float8E4M3FN
         )
 
     @property
@@ -654,8 +749,7 @@ class FmhaConfig:
             and self.stage_kv_by_head_dim
             and self.qk_mma_tiler == (128, 128, 256)
             and self.q_dtype == cutlass.Float8E4M3FN
-            and self.k_dtype == cutlass.Float8E4M3FN
-            and self.v_dtype == cutlass.Float8E4M3FN
+            and self.v_mma_dtype == cutlass.Float8E4M3FN
         )
 
     @property
@@ -664,7 +758,7 @@ class FmhaConfig:
         return (
             not self.single_qkv_instance
             and self.q_tile_m == 128
-            and self.v_dtype
+            and self.v_mma_dtype
             in (
                 cutlass.Float16,
                 cutlass.BFloat16,
@@ -673,11 +767,21 @@ class FmhaConfig:
         )
 
     @property
+    def clusters_query_heads(self) -> bool:
+        """Mixed two-CTA kernels pair Q heads sharing a KV head and causal bound."""
+        return self.two_cta_umma and self.is_mixed_precision_kv
+
+    @property
     def uses_head_batch_seq_tile_order(self) -> bool:
-        """Return whether work tiles use head_batch_seq coordinates. Two-CTA
-        stays seq-first so the grid padding and the cluster axis agree."""
-        return self.uses_paired_fp8_head_batch_seq_tile_order or (
-            self.is_causal and self.balance_causal_workload and not self.two_cta_umma
+        """The cluster X axis groups Q heads for paged KV and Q rows for dense contiguous KV."""
+        return (
+            self.clusters_query_heads
+            or self.uses_paired_fp8_head_batch_seq_tile_order
+            or (
+                self.is_causal
+                and self.balance_causal_workload
+                and not self.two_cta_umma
+            )
         )
 
     @property
@@ -705,11 +809,9 @@ class FmhaConfig:
             and not self.two_cta_umma
             and not self.single_qkv_instance
             and self.q_dtype is not None
-            and self.k_dtype is not None
-            and self.v_dtype is not None
+            and self.v_mma_dtype is not None
             and self.q_dtype.width == 8
-            and self.k_dtype.width == 8
-            and self.v_dtype.width == 8
+            and self.v_mma_dtype.width == 8
         )
 
     # Work-tile mapping for the two peer Q/O tiles handled by each CTA:
@@ -720,10 +822,11 @@ class FmhaConfig:
         """Bytes of one softmax group's fp32 K-scale table, one word per K/V
         tile of the K/V length the kernel was built with, 16-byte padded. The
         table is sized at construction from ``max_kv_len``, before the fixed
-        plan lengths reach ``cfg``."""
+        plan lengths reach ``cfg``. A longer K/V length reuses one window of
+        ``VC_KSCALE_WINDOW_TILES`` words."""
         max_kv_len = self.max_num_pages_per_seq_kv * self.num_tokens_per_page
         entries = max((max_kv_len + self.kv_tile_n - 1) // self.kv_tile_n, 1)
-        return (entries * 4 + 15) // 16 * 16
+        return (min(entries, VC_KSCALE_WINDOW_TILES) * 4 + 15) // 16 * 16
 
     @property
     def vc_mean_operand_bytes(self) -> int:
@@ -804,7 +907,7 @@ class FmhaConfig:
         # channels and 128 query rows.
         if self.logical_head_dim_qk != 128 or self.pv_mma_tiler[1] != 128:
             raise ValueError("VC-Attention requires head_dim 128")
-        if self.q_dtype.width not in (8, 16) or self.v_dtype.width != 8:
+        if self.q_dtype.width not in (8, 16) or self.v_mma_dtype.width != 8:
             raise ValueError("VC-Attention requires 16-bit or E4M3 Q/K and E4M3 V")
         if not self.p_in_smem:
             raise ValueError(

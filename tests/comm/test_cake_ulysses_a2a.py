@@ -25,6 +25,7 @@ from tests.comm.cake_ulysses_a2a_fixture import (
 )
 from tests.comm.test_ulysses_a2a import multi_process_parallel
 from tests.cake.test_helpers.cake_package import cake_package
+from tests.comm.test_helpers.distributed import gpu_cases
 
 pkg = cake_package("cake_ulysses")
 cake_build = cake_package("cake_ulysses", "cake_build")
@@ -35,11 +36,11 @@ backend = cake_package("cake_ulysses", "cake_backend")
 # ---- the portfolio through the public communicator ---------------------------------
 
 
-def _correctness_worker(world_size, rank, port, nvlink_kernel):
+def _correctness_worker(world_size, rank, init_method, nvlink_kernel):
     torch.cuda.set_device(rank)
     dist.init_process_group(
         "nccl",
-        init_method=f"tcp://127.0.0.1:{port}",
+        init_method=init_method,
         rank=rank,
         world_size=world_size,
         device_id=torch.device("cuda", rank),
@@ -57,7 +58,7 @@ def _correctness_worker(world_size, rank, port, nvlink_kernel):
 
 
 @pytest.mark.parametrize("nvlink_kernel", NVLINK_KERNELS)
-@pytest.mark.parametrize("world_size", [2, 4, 6, 8])
+@pytest.mark.parametrize("world_size", gpu_cases([2, 4, 6, 8]))
 def test_generated_ulysses_portfolio(world_size, nvlink_kernel):
     if torch.cuda.device_count() < world_size:
         pytest.skip(f"requires {world_size} GPUs")
@@ -89,11 +90,11 @@ def _refresh(case, step):
         output.fill_(float("nan"))
 
 
-def _registered_worker(world_size, rank, port):
+def _registered_worker(world_size, rank, init_method):
     torch.cuda.set_device(rank)
     dist.init_process_group(
         "nccl",
-        init_method=f"tcp://127.0.0.1:{port}",
+        init_method=init_method,
         rank=rank,
         world_size=world_size,
         device_id=torch.device("cuda", rank),
@@ -177,7 +178,7 @@ def _registered_worker(world_size, rank, port):
         dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("world_size", [2, 4, 6, 8])
+@pytest.mark.parametrize("world_size", gpu_cases([2, 4, 6, 8]))
 def test_registered_outputs_take_the_direct_route(world_size):
     """Registered outputs: the portfolio bit-exact, alternation with caller-owned outputs, graph replay, close."""
     if torch.cuda.device_count() < world_size:
@@ -198,11 +199,11 @@ def _offset_input(dimensions, dtype, offset):
     return storage[offset:].view(dimensions)
 
 
-def _unaligned_rank_worker(world_size, rank, port):
+def _unaligned_rank_worker(world_size, rank, init_method):
     torch.cuda.set_device(rank)
     dist.init_process_group(
         "nccl",
-        init_method=f"tcp://127.0.0.1:{port}",
+        init_method=init_method,
         rank=rank,
         world_size=world_size,
         device_id=torch.device("cuda", rank),
@@ -243,7 +244,7 @@ def _unaligned_rank_worker(world_size, rank, port):
         dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("world_size", [2, 4, 6, 8])
+@pytest.mark.parametrize("world_size", gpu_cases([2, 4, 6, 8]))
 def test_registered_outputs_with_one_unaligned_rank(world_size):
     """Rank 1 passes every input one element into its storage, so its streams take the
     element path while its peers' take the 16-byte vector path; every correctness row
@@ -753,11 +754,11 @@ def _require_zone_route(counts, late, what):
     )
 
 
-def _zone_worker(world_size, rank, port, op, other_dtypes):
+def _zone_worker(world_size, rank, init_method, op, other_dtypes):
     torch.cuda.set_device(rank)
     dist.init_process_group(
         "nccl",
-        init_method=f"tcp://127.0.0.1:{port}",
+        init_method=init_method,
         rank=rank,
         world_size=world_size,
         device_id=torch.device("cuda", rank),
@@ -836,11 +837,11 @@ def _zone_worker(world_size, rank, port, op, other_dtypes):
         dist.destroy_process_group()
 
 
-def _zone_graph_worker(world_size, rank, port, op):
+def _zone_graph_worker(world_size, rank, init_method, op):
     torch.cuda.set_device(rank)
     dist.init_process_group(
         "nccl",
-        init_method=f"tcp://127.0.0.1:{port}",
+        init_method=init_method,
         rank=rank,
         world_size=world_size,
         device_id=torch.device("cuda", rank),
@@ -985,11 +986,11 @@ def _zone_graph_worker(world_size, rank, port, op):
         dist.destroy_process_group()
 
 
-def _zone_unaligned_worker(world_size, rank, port, op):
+def _zone_unaligned_worker(world_size, rank, init_method, op):
     torch.cuda.set_device(rank)
     dist.init_process_group(
         "nccl",
-        init_method=f"tcp://127.0.0.1:{port}",
+        init_method=init_method,
         rank=rank,
         world_size=world_size,
         device_id=torch.device("cuda", rank),
@@ -1166,11 +1167,11 @@ def _zone_shared(case, probe, late, step, units, graph):
         dist.barrier()
 
 
-def _zone_sharing_worker(world_size, rank, port):
+def _zone_sharing_worker(world_size, rank, init_method):
     torch.cuda.set_device(rank)
     dist.init_process_group(
         "nccl",
-        init_method=f"tcp://127.0.0.1:{port}",
+        init_method=init_method,
         rank=rank,
         world_size=world_size,
         device_id=torch.device("cuda", rank),
@@ -1247,6 +1248,7 @@ def _skip_without_zone_route():
         pytest.skip("build.json delivers no world-8 direct-route library yet")
 
 
+@pytest.mark.gpu_resources(count=8)
 def test_direct_gather_zone_world8():
     """The world-8 bf16 direct gather, with scatters between, plain and with
     one rank entering late (entry probe, kernel_end, post_barrier), on stream
@@ -1259,6 +1261,7 @@ def test_direct_gather_zone_world8():
     multi_process_parallel(8, _zone_worker, ("gather", True))
 
 
+@pytest.mark.gpu_resources(count=8)
 def test_direct_gather_zone_graph_replays_world8():
     """Back-to-back CUDA graph replays of gathers with a late rank, alone and
     mixed with scatters, then the staged route alternating with the gather."""
@@ -1266,6 +1269,7 @@ def test_direct_gather_zone_graph_replays_world8():
     multi_process_parallel(8, _zone_graph_worker, ("gather",))
 
 
+@pytest.mark.gpu_resources(count=8)
 def test_direct_gather_zone_with_one_unaligned_rank_world8():
     """One rank's inputs unaligned, as the late receiver and as a source into
     the late rank: bit-exact, and its own streams never use the zone."""
@@ -1273,6 +1277,7 @@ def test_direct_gather_zone_with_one_unaligned_rank_world8():
     multi_process_parallel(8, _zone_unaligned_worker, ("gather",))
 
 
+@pytest.mark.gpu_resources(count=8)
 def test_direct_scatter_zone_world8():
     """The world-8 bf16 direct scatter, with gathers between, checked as the
     gather is: plain and with one rank entering late, on the same stream
@@ -1283,6 +1288,7 @@ def test_direct_scatter_zone_world8():
     multi_process_parallel(8, _zone_worker, ("scatter", False))
 
 
+@pytest.mark.gpu_resources(count=8)
 def test_direct_scatter_zone_graph_replays_world8():
     """Back-to-back CUDA graph replays of scatters with a late rank, alone and
     mixed with gathers, then the staged route alternating with the scatter."""
@@ -1290,6 +1296,7 @@ def test_direct_scatter_zone_graph_replays_world8():
     multi_process_parallel(8, _zone_graph_worker, ("scatter",))
 
 
+@pytest.mark.gpu_resources(count=8)
 def test_direct_scatter_zone_with_one_unaligned_rank_world8():
     """One rank's inputs unaligned, as the late receiver of scatters and as a
     source into the late rank: bit-exact, and its own streams never use the
@@ -1298,6 +1305,7 @@ def test_direct_scatter_zone_with_one_unaligned_rank_world8():
     multi_process_parallel(8, _zone_unaligned_worker, ("scatter",))
 
 
+@pytest.mark.gpu_resources(count=8)
 def test_direct_zone_shared_by_scatter_and_gather_world8():
     """The world-8 bf16 scatter and gather share one communicator's zone:
     they alternate with a barrier between launches (the zone poisoned before

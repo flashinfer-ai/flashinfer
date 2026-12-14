@@ -21,7 +21,7 @@ def test_split_rejects_other_source_tiles(tile):
         for _, config in TUNING.eligible_plan(query, DEVICE).candidates
         if config.nvfp4_materialize_intermediate
     )
-    with pytest.raises(ValueError, match="M128 contract"):
+    with pytest.raises(ValueError, match="requires shared-input SiLU M128"):
         TUNING.configure(
             query, device=DEVICE, override=replace(split, dynamic_tile_m=tile)
         )

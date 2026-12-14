@@ -153,6 +153,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
     largest_die_sm_count: ClassVar[int] = 112  # upper bound on the SM count of one die
 
     # Reserve capacity for communication alongside the compute grid.
+    # The launch can choose the total pusher count and its scale-factor share.
     pusher_cta_count: ClassVar[int] = 27
     refine_participant_groups: ClassVar[int] = 2
     refine_output_stages: ClassVar[int] = 4
@@ -203,6 +204,8 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
             "reduce_topk_in_kernel": bool,
             "claim_gate_on_tma_a": OptionalRequirement(bool),
             "sf_plain_transport": OptionalRequirement(bool),
+            "pusher_cta_count": OptionalRequirement(int),
+            "sf_pusher_cta_count": OptionalRequirement(int),
             "helper_expert_count": OptionalRequirement(int),
             "total_helper_slots": OptionalRequirement(int),
             # None = off; cluster_shape_mn is not declared here: it is checked by value below.
@@ -212,7 +215,10 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
             "shared_die_aware": OptionalRequirement(Optional[str]),
         }
 
-    def __init__(self, problem_desc: ProblemDesc, impl_desc: ImplDesc) -> None:
+    def __init__(
+        self, problem_desc: ProblemDesc, impl_desc: ImplDesc, *, separate_tmp_buffer: bool = False
+    ) -> None:
+        self.separate_tmp_buffer = separate_tmp_buffer
         self._validate_desc_inputs(problem_desc, impl_desc)
         problem_desc, impl_desc = resolve_dlb_expert_counts(
             problem_desc, impl_desc, world_size=problem_desc["world_size"]
@@ -292,8 +298,9 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
         self.epi_flag_batches = impl_desc["epi_flag_batches"]
         self.launch_cluster_count = impl_desc["launch_cluster_count"]
         self.reduce_topk_in_kernel = impl_desc["reduce_topk_in_kernel"]
-        # Scheduler claims wait for TMA-A to take the previous unit (on by default; a few tuned entries run faster without).
+        # By default, scheduler claims wait for TMA-A to take the previous unit.
         self.claim_gate_on_tma_a = impl_desc.get("claim_gate_on_tma_a", True)
+        self.pusher_cta_count = impl_desc.get("pusher_cta_count", type(self).pusher_cta_count)
         self.helper_expert_count = impl_desc.get("helper_expert_count", 0)
         if type(self.helper_expert_count) is not int or self.helper_expert_count < 0:
             raise ValueError("helper_expert_count must be a non-negative exact int")
@@ -374,6 +381,20 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
             }
         )
         self.token_comm = GenphaseTokenComm(problem_desc, token_comm_impl_desc)
+        if "pusher_cta_count" in impl_desc or "sf_pusher_cta_count" in impl_desc:
+            # Refine CTAs can wait for other pushers to publish their data.
+            # Keep the rounded communication grid within one resident wave.
+            status, device = cuda.cuCtxGetDevice()
+            if status != cuda.CUresult.CUDA_SUCCESS:
+                raise RuntimeError(f"Cannot query the GenPhase CUDA device: {status}")
+            active_clusters = utils.HardwareInfo(device_id=int(device)).get_max_active_clusters(
+                self.token_comm.launch_cluster_width
+            )
+            if self.token_comm.launch_cluster_count > active_clusters:
+                raise ValueError(
+                    f"GenPhase communication needs {self.token_comm.launch_cluster_count} resident clusters, "
+                    f"but the device supports {active_clusters}. Reduce pusher_cta_count."
+                )
         self.max_routed_rows = self.token_comm.worst_case_data_rows
         self._validate_communication_geometry()
         self.tail = GenphaseTail(world_size=self.world_size)
@@ -456,7 +477,9 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
                 num_experts=self.expert_count,
                 batch_invariant=bool(problem_desc.get("batch_invariant", False)),
                 shared_term=self.reduce_shared_output,
-                outlive_producer=self.shared_expert and self.epilogue.combine_ll_encoded,
+                # Before another plan reuses tmp, the producer must finish even
+                # when the reduction has no valid routes to wait for.
+                outlive_producer=(self.shared_expert or self.separate_tmp_buffer) and self.epilogue.combine_ll_encoded,
             )
         )
 
@@ -638,7 +661,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
         # `cumulative_token_block_count + tile_n_idx` indexes.
         counter_slot_count = self.token_comm.worst_case_padded_rows(self.cta_tile_n) // self.cta_tile_n
 
-        device_workspace = DeviceWorkspace()
+        device_workspace = DeviceWorkspace(separate_tmp=self.separate_tmp_buffer)
         device_workspace.register(
             self.fc1_output_region,
             self.epilogue.fc1_output_dtype,
@@ -711,6 +734,9 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
     def get_workspace_sizes(self) -> Tuple[int, int]:
         return self._device_workspace.local_and_shared_bytes
 
+    def get_tmp_buffer_bytes(self) -> int:
+        return self._device_workspace.tmp_bytes
+
     @property
     def require_zero_workspace_leading_bytes(self) -> Tuple[int, int]:
         return self._device_workspace.require_zero_workspace_leading_bytes
@@ -763,11 +789,17 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
             f"{'apply_topk_fc1' if self.apply_topk_at_fc1 else 'apply_topk_fc2'}_"
             f"{'inkernel_reduce' if self.reduce_topk_in_kernel else 'separate_reduce'}_"
             f"claimgate{int(self.claim_gate_on_tma_a)}_sfplain{int(self.token_comm.sf_plain_transport)}_"
-            f"abstages{self._mainloop.num_weight_ab_stages}x{self._mainloop.num_token_ab_stages}"
+            + (
+                f"sfpusher{self.token_comm.sf_pusher_cta_count}_"
+                if self.token_comm.sf_pusher_cta_count != type(self.token_comm).sf_pusher_cta_count
+                else ""
+            )
+            + f"abstages{self._mainloop.num_weight_ab_stages}x{self._mainloop.num_token_ab_stages}"
             + ("_dlb_v1" if self.helper_expert_count > 0 else "")
             + "_llparity"
             + bi_suffix
             + self._shared_name_suffix()
+            + ("_sharedrows" if self.supports_shared_execution_rows else "")
             + ("_shareddiesplit" if self.shared_die_split else "")
             # The shared epilogue bakes the SiTU betas and the tanh sigmoid in at codegen time, so they must key the
             # compiled kernel; only non-default values change the name, so SwiGLU kernels keep their keys.
@@ -778,7 +810,12 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
             )
             + ("_tanhsigmoid" if self.epilogue.use_tanh_sigmoid else "")
             + ("_clamped_relu2_16_hw_tanh" if self.activation_divisor == 1 else "")
+            + ("_separate_tmp" if self.separate_tmp_buffer else "")
         )
+
+    @property
+    def supports_shared_execution_rows(self) -> bool:
+        return self.shared_expert and self.schedule_mode == "decode"
 
     def aot_compile(self, out_path: Optional[str] = None, **_compile_kwargs):
         """Compile against fake (metadata-only) inputs; ``out_path=None`` returns the in-memory callable.
@@ -864,6 +901,10 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
                 fc1_norm_const=fake_tensor(cutlass.Float32, (experts,), (0,), set(), 4),
             )
         fake_arguments.update(self._shared_fake_arguments(fake_tensor, tokens))
+        if self.separate_tmp_buffer:
+            fake_arguments.update(tmp_buffer=make_ptr(cutlass.Uint8, 0, AddressSpace.gmem, assumed_align=128))
+        if self.supports_shared_execution_rows:
+            fake_arguments["shared_execution_rows"] = Int32(tokens)
 
         compiled = cute.compile[cute.EnableTVMFFI(True)](self, **fake_arguments)
         if out_path is None:
@@ -872,14 +913,18 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
         return out_path
 
     def _aot_symbol_name(self) -> str:
-        identity = hashlib.sha256(self.name().encode()).hexdigest()[:16]
+        # The AOT ABI includes the optional shared row scalar even without Decode.
+        identity = hashlib.sha256(f"{self.name()}_rowsarg".encode()).hexdigest()[:16]
         return f"{_aot_symbol_prefix}_{identity}"
 
     def load_compiled(self, path: str):
         from cutlass.cute.runtime import load_module
 
         function = getattr(load_module(path, enable_tvm_ffi=True), self._aot_symbol_name())
-        return make_megamoe_aot_callable(function, self)
+        scalar_defaults = (
+            {"shared_execution_rows": self.max_tokens_per_rank} if self.supports_shared_execution_rows else None
+        )
+        return make_megamoe_aot_callable(function, self, scalar_defaults=scalar_defaults)
 
     # ------------------------------------------------------------------
     # Host entry
@@ -914,8 +959,12 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
         shared_fc2_weight: Optional[cute.Tensor] = None,  # (1, shared_intermediate_downproj, shared_output)
         shared_fc2_weight_sf: Optional[cute.Tensor] = None,  # (1, packed)
         shared_output: Optional[cute.Tensor] = None,  # (max_tokens_per_rank, shared_output) BF16, local
+        tmp_buffer: Optional[cute.Pointer] = None,
+        shared_execution_rows: Optional[Int32] = None,  # active rows in the capacity-sized shared buffers
     ) -> None:
         """Launch generation-phase dispatch, fused FC12, and the optional top-k reduce."""
+        if cutlass.const_expr(self.separate_tmp_buffer != (tmp_buffer is not None)):
+            raise ValueError("tmp_buffer must match the GenPhase workspace layout.")
         check_reduce_operand_alignment(output_activation=output_activation, shared_output=shared_output)
 
         helper_ready_bundle = (hot_expert_weight_ready_flags, hot_expert_weight_ready_generation)
@@ -967,6 +1016,12 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
                 shared_output=shared_output,
             )
         )
+        if cutlass.const_expr(shared_execution_rows is not None):
+            if cutlass.const_expr(not self.supports_shared_execution_rows):
+                raise ValueError("shared_execution_rows requires GenPhase Decode with a shared expert.")
+            shared_execution_rows = cutlass.max(
+                Int32(0), cutlass.min(Int32(self.max_tokens_per_rank), shared_execution_rows)
+            )
 
         local_rank = peer_rank_ptr_mapper_host.rank
         router_topk_scores = topk_scores if cutlass.const_expr(self.apply_topk_at_fc1) else None
@@ -983,9 +1038,10 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
             peer_rank_ptr_mapper_host,
             self._device_workspace,
             stream,
+            tmp_buffer=tmp_buffer,
         )
 
-        self._device_workspace.assign_device_members(local_workspace, shared_workspace)
+        self._device_workspace.assign_device_members(local_workspace, shared_workspace, tmp_buffer)
         peer_rank_ptr_mapper = peer_rank_ptr_mapper_host.make_device_object()
         dense_activation = self.token_comm.dense_activation_tensor(self._device_workspace)
         canonical_activation_sf = self.token_comm.canonical_activation_sf_tensor(self._device_workspace)
@@ -1205,6 +1261,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
             peer_rank_ptr_mapper,
             local_workspace,
             shared_workspace,
+            tmp_buffer,
             fc1_alpha,
             fc2_alpha,
             fc1_norm_const,
@@ -1219,6 +1276,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
             shared_fc2_output_tma_atom,
             shared_fc2_output_tma_tensor,
             shared_fc2_output,
+            shared_execution_rows,
         ).launch(
             grid=grid,
             block=[self.threads_per_cta, 1, 1],
@@ -1229,15 +1287,29 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
         )
         if cutlass.const_expr(not self.reduce_topk_in_kernel):
             reduce_scores = None if cutlass.const_expr(self.apply_topk_at_fc1) else topk_scores
-            self._topk_reduce(
-                pre_reduced_activation,
-                None,
-                output_activation,
-                reduce_scores,
-                stream,
-                topk_indices=topk_indices,
-                shared_term=shared_output if cutlass.const_expr(self.reduce_shared_output) else None,
-            )
+            shared_term = shared_output if cutlass.const_expr(self.reduce_shared_output) else None
+            run_reduce = True
+            if cutlass.const_expr(shared_execution_rows is not None):
+                output_rows = cutlass.min(Int32(output_activation.shape[0]), shared_execution_rows)
+                output_activation = rewrite_tensor_shape(output_activation, (output_rows, hidden))
+                run_reduce = output_rows > Int32(0)
+            if run_reduce:
+                self._topk_reduce(
+                    pre_reduced_activation,
+                    None,
+                    output_activation,
+                    reduce_scores,
+                    stream,
+                    topk_indices=topk_indices,
+                    shared_term=shared_term,
+                )
+            elif cutlass.const_expr(shared_execution_rows is not None):
+                # Keep the tail-ordered dependency on ranks with no local rows.
+                self._wait_for_fc12_tail().launch(grid=[1, 1, 1], block=[32, 1, 1], stream=stream, use_pdl=True)
+
+    @cute.kernel
+    def _wait_for_fc12_tail(self):
+        cute.arch.griddepcontrol_wait()
 
     @property
     def lazy_comm_waits(self) -> bool:
@@ -1264,7 +1336,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
     # Weight prefetch
     # ------------------------------------------------------------------
 
-    # Total across all clusters, issued once the payload flag is seen (see profiles/NOTES.md).
+    # Total across all clusters, issued once the payload flag is seen.
     l2_prefetch_budget_bytes: ClassVar[int] = 64 << 20
     l2_prefetch_chunk_bytes: ClassVar[int] = 16384
     # TMA-A arrives once per work tile it takes; the scheduler claims unit j only after
@@ -1425,6 +1497,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
         peer_rank_ptr_mapper: SymmetricBufferDevice,
         local_workspace: cute.Pointer,
         shared_workspace: cute.Pointer,
+        tmp_buffer: Optional[cute.Pointer],
         fc1_alpha: Optional[cute.Tensor],
         fc2_alpha: Optional[cute.Tensor],
         fc1_norm_const: Optional[cute.Tensor],
@@ -1449,6 +1522,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
         shared_fc2_output_tma_atom: Optional[cute.CopyAtom],
         shared_fc2_output_tma_tensor: Optional[cute.Tensor],
         shared_fc2_output: Optional[cute.Tensor],
+        shared_execution_rows: Optional[Int32],
     ):
         """Compose scheduler, mainloop, epilogue, and the workspace tail reset."""
         self._mainloop.materialize_codegen_members()
@@ -1456,7 +1530,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
         smem_allocator = utils.SmemAllocator()
         storage = smem_allocator.allocate(storage_type)
         smem_base = storage.buffer.data_ptr()
-        self._device_workspace.assign_device_members(local_workspace, shared_workspace)
+        self._device_workspace.assign_device_members(local_workspace, shared_workspace, tmp_buffer)
 
         fc1_done_counter = self._device_workspace.tensor(self.fc1_done_counter_region)
         fc1_output_sf_storage = self._device_workspace.tensor(self.fc1_output_sf_region)
@@ -1535,6 +1609,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
                 device_workspace=self._device_workspace,
                 expert_remap=expert_remap,
                 die=die,
+                shared_execution_rows=shared_execution_rows,
             )
         else:
             # grouped / phase_interleave schedulers.
@@ -1831,7 +1906,6 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
                 self._mainloop.run_tma_gather_b1(
                     fc1_tma_b_atom=fc1_tma_b_atom,
                     gather_index=gather_index,
-                    gather_source_rows=self.world_size * self.max_tokens_per_rank,
                     ab_pipeline=token_pipeline,
                     ab_pipeline_state=gather_b_pipeline_state,
                     sched_consumer=sched_consumer,

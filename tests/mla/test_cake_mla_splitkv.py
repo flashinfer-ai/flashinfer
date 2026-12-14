@@ -43,6 +43,36 @@ the max_seq_len 2049 where the listed ranges of B200 and GB300 start):
   row of KV 131072 and 64 splits follows in-place ``seq_lens`` updates (full, no
   KV token and back, short).
 
+The one-split direct program (domain ``mla_bf16_splitkv_direct``) is a build of
+the split-KV mainloop that serves BF16 requests with sinks of many query rows on
+the devices ``_SPLITKV_DIRECT_FROM`` lists: one split per query row, the sink and
+``bmm2_scale`` applied in its epilogue, the output written directly (no reducer,
+no scratch). The fixture lists the current device from max_seq_len 512 and 38
+query rows. Its sinks are drawn around the log of the rows' KV length, so the
+sink takes a share far from 0 and 1 of most rows. These tests check:
+
+- accuracy against FP64 at the level of TRTLLM-GEN (as above) at 38 to 128 query
+  rows and at 1023 and 2046, page 32 and 64, ``q_len`` 1 and 2, ``bmm2_scale``
+  1 and 0.75, varied, padded, short, tiny (1 to 64 tokens) and all-padded rows;
+- the sink factor: per (row, head) the output is the output with sinks -inf
+  times the FP64 factor ``1 / (1 + exp(sink - LSE))``, within two BF16 units;
+- the programs it replaces: with sinks -inf and ``bmm2_scale`` 1 it has the bits
+  of the split-KV program forced to one split; with sinks and ``bmm2_scale``
+  0.75 it is within two BF16 units of that program and within one unit of the
+  largest output of each (row, head) of the value-split program the request
+  takes without it;
+- padded rows hold +0; empty rows ignore stale shared memory;
+- run-to-run bitwise determinism, eager and under CUDA-graph replay, equal bits
+  in the default and the stateless mode, CUDA-graph replay after in-place
+  updates of ``seq_lens``, ``block_tables``, the query and the sinks, and no
+  scratch in either mode;
+- the range on the device: 38 rows at max_seq_len 512 take it, 37 rows or
+  max_seq_len 511 do not;
+- the binding: its row cap equals the host's and its kernel declaration equals
+  the rendered program's (no GPU needed), it rejects one row more and an output
+  that is not 32-byte aligned, which the host sends to the program the request
+  takes without the one-split direct one.
+
 Bit comparisons between two outputs view them as int16, so -0 and +0 differ
 (``torch.equal`` treats them as equal). Padded rows of the wide reducer must hold
 the bits of +0; those of the narrow reducers are compared as values (exact zeros).
@@ -86,11 +116,13 @@ def _require_blackwell() -> None:
 @pytest.fixture
 def splitkv_device(monkeypatch):
     """List the current device in ``_SPLITKV_RANGE`` from max_seq_len 1025, up
-    to 18 query rows, so these tests reach the split-KV program from max_seq_len
-    1025 as well (the listed ranges of B200 and GB300 start at 2049)."""
+    to the device's 2-split cap (37 on 148 SMs, 38 on 152), so these tests
+    reach the split-KV program from max_seq_len 1025 across all supported row
+    counts."""
     _require_blackwell()
     arch, num_sms = cake_module._device_facts(torch.cuda.current_device())
-    monkeypatch.setattr(cake_module, "_SPLITKV_RANGE", {(arch, num_sms): (1025, 18)})
+    cap = max(1, (num_sms // 2) // 2)
+    monkeypatch.setattr(cake_module, "_SPLITKV_RANGE", {(arch, num_sms): (1025, cap)})
     return arch, num_sms
 
 
@@ -116,9 +148,10 @@ def _inputs(batch, q_len, page_size, max_seq_len, pattern, seed):
     to all of ``max_seq_len``, the last request at ``max_seq_len``), ``padded``
     (``varied`` with every third request but the last at 0 and, with
     ``q_len > 1``, the next one but the last at 1: its first query row has no
-    causal KV token; a single request stays live), ``all_padded`` and
-    ``short`` (every request at most a quarter of ``max_seq_len``: most splits of
-    a row are empty).
+    causal KV token; a single request stays live), ``all_padded``, ``short``
+    (every request at most a quarter of ``max_seq_len``: most splits of a row are
+    empty) and ``tiny`` (every request 1 to 64 tokens: a sink takes a large share
+    of each row).
     """
     generator = torch.Generator(device="cuda").manual_seed(seed)
     width = -(-max_seq_len // page_size)
@@ -137,6 +170,10 @@ def _inputs(batch, q_len, page_size, max_seq_len, pattern, seed):
             (batch,),
             device="cuda",
             generator=generator,
+        )
+    elif pattern == "tiny":
+        seq_lens = torch.randint(
+            1, min(64, max_seq_len) + 1, (batch,), device="cuda", generator=generator
         )
     else:
         seq_lens = torch.randint(
@@ -282,7 +319,7 @@ _VARIANTS = {
 }
 
 
-@pytest.mark.parametrize("rows", [1, 4, 9, 18])
+@pytest.mark.parametrize("rows", [1, 4, 9, 18, 24, 30, 37])
 @pytest.mark.parametrize("max_seq_len", [2048, 4096, 16384])
 @pytest.mark.parametrize("variant", sorted(_VARIANTS))
 def test_splitkv_matches_trtllm_gen_and_fp64(
@@ -375,6 +412,8 @@ _DETERMINISM_CASES = {
     "rows1_kv16384": (1, 1, 32, 16384, False),
     "rows8_q_len2_page64_sink_kv4096": (4, 2, 64, 4096, True),
     "rows18_kv2048": (18, 1, 32, 2048, False),
+    "rows24_q_len2_sink_kv8192": (12, 2, 32, 8192, True),
+    "rows37_page64_sink_kv16384": (37, 1, 64, 16384, True),
 }
 
 
@@ -435,8 +474,20 @@ def test_splitkv_is_deterministic(splitkv_device, splitkv_domains, case):
 @pytest.mark.parametrize("stateless", [False, True])
 @pytest.mark.parametrize(
     "batch,q_len,page_size,max_seq_len",
-    [(2, 2, 32, 16384), (3, 1, 64, 4096), (9, 2, 32, 2048)],
-    ids=["rows4_kv16384", "rows3_page64_kv4096", "rows18_q_len2_kv2048"],
+    [
+        (2, 2, 32, 16384),
+        (3, 1, 64, 4096),
+        (9, 2, 32, 2048),
+        (12, 2, 32, 8192),
+        (37, 1, 64, 16384),
+    ],
+    ids=[
+        "rows4_kv16384",
+        "rows3_page64_kv4096",
+        "rows18_q_len2_kv2048",
+        "rows24_q_len2_kv8192",
+        "rows37_page64_kv16384",
+    ],
 )
 def test_splitkv_graph_replay_with_updated_inputs(
     splitkv_device, splitkv_domains, batch, q_len, page_size, max_seq_len, stateless
@@ -630,7 +681,7 @@ def test_auto_memo_seq_len_follows_the_splitkv_range(monkeypatch, start):
     domains = {}
     for max_seq_len in range(1, 8193):
         field = core._mla_auto_memo_seq_len(max_seq_len, 0)
-        assert field[2] == (max_seq_len >= start), max_seq_len
+        assert field[2] == (18 if max_seq_len >= start else 0), max_seq_len
         domain = cake_module.select_domain(
             dtype=torch.bfloat16,
             num_heads=NUM_HEADS,
@@ -1225,3 +1276,686 @@ def test_splitkv_binding_rejects_more_splits_than_it_merges(
     with pytest.raises(ValueError, match="no dispatch route"):
         _cake(query, kv_cache, block_tables, seq_lens, 32768, stateless=True)
         torch.cuda.synchronize()
+
+
+# --- One split per query row with sinks: the one-split direct program -------------
+
+# The range these tests list for the current device (``direct_device``): from
+# max_seq_len 512 and 38 query rows, whatever starts the listed devices have.
+_DIRECT_FROM = cake_module._SplitKvDirectFrom(max_seq_len=512, rows=38)
+
+
+@pytest.fixture
+def direct_device(monkeypatch):
+    """List the current device in ``_SPLITKV_DIRECT_FROM`` from ``_DIRECT_FROM``,
+    so these tests reach the one-split direct program on every Blackwell device
+    at the same row counts and lengths."""
+    _require_blackwell()
+    facts = cake_module._device_facts(torch.cuda.current_device())
+    monkeypatch.setattr(cake_module, "_SPLITKV_DIRECT_FROM", {facts: _DIRECT_FROM})
+    return facts
+
+
+def _direct_sinks(seq_lens, q_len, seed):
+    """Sink logits that take a share far from 0 and 1 of most rows: the log of the
+    median causal KV length of the live rows plus a standard normal draw per head.
+    The logits of ``_inputs`` have a standard deviation of about 0.43, so a row's
+    LSE is close to the log of its KV length."""
+    lengths = _row_lengths(seq_lens, q_len)
+    live = lengths[lengths > 0]
+    median = float(live.float().median()) if live.numel() else 1.0
+    generator = torch.Generator(device="cuda").manual_seed(100 + seed)
+    noise = torch.randn(NUM_HEADS, device="cuda", generator=generator)
+    return noise + math.log(max(1.0, median))
+
+
+def _lse_fp64(query, kv_cache, block_tables, seq_lens):
+    """[batch, q_len, heads] FP64 natural-log LSE of every query row's logits,
+    without the sink; -inf for a row without causal KV token."""
+    batch, q_len = query.shape[:2]
+    page_size = kv_cache.shape[-2]
+    kv_flat = kv_cache.reshape(-1, QK_DIM).double()
+    lse = torch.full(
+        (batch, q_len, NUM_HEADS), float("-inf"), dtype=torch.float64, device="cuda"
+    )
+    tokens = torch.arange(page_size, device="cuda")
+    lengths = _row_lengths(seq_lens, q_len).tolist()
+    for b in range(batch):
+        longest = max(lengths[b])
+        if longest <= 0:
+            continue
+        pages = block_tables[b, : -(-longest // page_size)].long()
+        keys = kv_flat[(pages[:, None] * page_size + tokens[None, :]).reshape(-1)]
+        for i in range(q_len):
+            length = lengths[b][i]
+            if length <= 0:
+                continue
+            logits = query[b, i].double() @ keys[:length].T * BMM1
+            lse[b, i] = torch.logsumexp(logits, dim=-1)
+    return lse
+
+
+def _bf16_units(
+    a: torch.Tensor, b: torch.Tensor, *, per_head: bool = False
+) -> torch.Tensor:
+    """Elementwise ``|a - b|`` in BF16 units of the larger magnitude (FP64), or with
+    ``per_head`` of the largest magnitude of the (row, head) (the last dimension)."""
+    a, b = a.double(), b.double()
+    magnitude = torch.maximum(a.abs(), b.abs())
+    if per_head:
+        magnitude = magnitude.amax(dim=-1, keepdim=True)
+    ulp = torch.exp2(torch.floor(torch.log2(magnitude.clamp_min(2.0**-126))) - 7)
+    return (a - b).abs() / ulp
+
+
+# name: (q_len, page_size, bmm2_scale, seq_lens pattern); every variant has sinks.
+_DIRECT_VARIANTS = {
+    "sinks": (1, 32, 1.0, "varied"),
+    "bmm2_scale": (1, 32, 0.75, "varied"),
+    "q_len2": (2, 32, 1.0, "varied"),
+    "padded": (1, 32, 1.0, "padded"),
+    "page64_bmm2_q_len2_padded": (2, 64, 0.75, "padded"),
+    "short_bmm2": (1, 32, 0.75, "short"),
+    "tiny_page64": (1, 64, 1.0, "tiny"),
+    "all_padded": (1, 32, 1.0, "all_padded"),
+}
+_DIRECT_DRAWS = range(3)
+
+
+def _direct_accuracy(
+    batch, q_len, page_size, bmm2_scale, pattern, max_seq_len, seeds, label
+):
+    """Every draw: the default and the stateless mode give the same bits, padded
+    rows hold +0 and live rows are within TRTLLM-GEN's maximum absolute error
+    against FP64 plus one BF16 unit, and within the suite's tolerance."""
+    for seed in seeds:
+        query, kv_cache, block_tables, seq_lens = _inputs(
+            batch, q_len, page_size, max_seq_len, pattern, seed
+        )
+        sink = _direct_sinks(seq_lens, q_len, seed)
+        outputs = [
+            _cake(
+                query,
+                kv_cache,
+                block_tables,
+                seq_lens,
+                max_seq_len,
+                sink=sink,
+                bmm2_scale=bmm2_scale,
+                out=_nan_out(query),
+                **mode,
+            )
+            for mode in ({}, {"stateless": True})
+        ]
+        torch.cuda.synchronize()
+        cell = f"{label} seed{seed}"
+        assert _same_bits(outputs[0], outputs[1]), cell
+        _check_wide_rows(
+            outputs[0],
+            query,
+            kv_cache,
+            block_tables,
+            seq_lens,
+            max_seq_len,
+            sink,
+            bmm2_scale,
+            cell,
+        )
+
+
+@pytest.mark.parametrize("rows", [38, 47, 64, 128])
+@pytest.mark.parametrize("max_seq_len", [512, 2048])
+@pytest.mark.parametrize("variant", sorted(_DIRECT_VARIANTS))
+def test_splitkv_direct_matches_trtllm_gen_and_fp64(
+    direct_device, splitkv_domains, variant, max_seq_len, rows
+):
+    """38 to 128 query rows with sinks, three draws per cell: accuracy against
+    FP64 at the level of TRTLLM-GEN, padded rows +0, default and stateless bits
+    equal."""
+    q_len, page_size, bmm2_scale, pattern = _DIRECT_VARIANTS[variant]
+    if rows % q_len:
+        pytest.skip("the row count is not a multiple of q_len")
+    _direct_accuracy(
+        rows // q_len,
+        q_len,
+        page_size,
+        bmm2_scale,
+        pattern,
+        max_seq_len,
+        _DIRECT_DRAWS,
+        f"{variant} kv{max_seq_len} rows{rows}",
+    )
+    assert splitkv_domains
+    assert set(splitkv_domains) == {cake_module.DOMAIN_BF16_SPLITKV_DIRECT}
+
+
+@pytest.mark.parametrize(
+    "batch,q_len,page_size,bmm2_scale,pattern",
+    [(1023, 1, 32, 0.75, "varied"), (1023, 2, 64, 0.75, "padded")],
+    ids=["rows1023", "rows2046_q_len2_page64_padded"],
+)
+def test_splitkv_direct_many_rows_match_trtllm_gen_and_fp64(
+    direct_device, splitkv_domains, batch, q_len, page_size, bmm2_scale, pattern
+):
+    """1023 and 2046 query rows (many work items per cluster) at max_seq_len
+    1024: accuracy against FP64 at the level of TRTLLM-GEN, padded rows +0."""
+    _direct_accuracy(
+        batch,
+        q_len,
+        page_size,
+        bmm2_scale,
+        pattern,
+        1024,
+        range(1),
+        f"rows{batch * q_len}",
+    )
+    assert set(splitkv_domains) == {cake_module.DOMAIN_BF16_SPLITKV_DIRECT}
+
+
+# name: (batch, q_len, page_size, bmm2_scale, seq_lens pattern, max_seq_len)
+_DIRECT_FACTOR_CASES = {
+    "rows64_tiny_bmm2": (64, 1, 32, 0.75, "tiny", 1024),
+    "rows48_q_len2_page64_varied": (24, 2, 64, 1.0, "varied", 2048),
+    "rows40_padded_bmm2": (40, 1, 32, 0.75, "padded", 512),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_DIRECT_FACTOR_CASES))
+def test_splitkv_direct_applies_the_sink_factor(direct_device, splitkv_domains, case):
+    """Per (row, head) the output with sinks is the output with sinks -inf (the
+    same program with no sink mass) times the FP64 sink factor
+    ``1 / (1 + exp(sink - LSE))``, within two BF16 units; padded rows hold +0 in
+    both.  The sinks take a share between 0.1 and 0.9 of at least a quarter of the
+    live (row, head) pairs, so a missing or misplaced sink cannot hide in the
+    rounding."""
+    batch, q_len, page_size, bmm2_scale, pattern, max_seq_len = _DIRECT_FACTOR_CASES[
+        case
+    ]
+    query, kv_cache, block_tables, seq_lens = _inputs(
+        batch, q_len, page_size, max_seq_len, pattern, 0
+    )
+    sink = _direct_sinks(seq_lens, q_len, 0)
+
+    def decode(sink_values):
+        return _cake(
+            query,
+            kv_cache,
+            block_tables,
+            seq_lens,
+            max_seq_len,
+            sink=sink_values,
+            bmm2_scale=bmm2_scale,
+            out=_nan_out(query),
+        )
+
+    with_sink = decode(sink)
+    no_mass = decode(torch.full_like(sink, float("-inf")))
+    torch.cuda.synchronize()
+    assert set(splitkv_domains) == {cake_module.DOMAIN_BF16_SPLITKV_DIRECT}
+    live = _row_lengths(seq_lens, q_len) > 0
+    for output in (with_sink, no_mass):
+        padded = output[~live]
+        assert _same_bits(padded, torch.zeros_like(padded)), case
+    lse = _lse_fp64(query, kv_cache, block_tables, seq_lens)[live]
+    share = torch.sigmoid(sink.double()[None, :] - lse)
+    assert float(((share > 0.1) & (share < 0.9)).double().mean()) >= 0.25, case
+    expected = (1.0 - share)[..., None] * no_mass[live].double()
+    units = _bf16_units(with_sink[live], expected)
+    print(f"{case}: max BF16 units {float(units.max()):.3f}")
+    assert float(units.max()) <= 2.0, case
+
+
+# name: (batch, q_len, page_size, max_seq_len, seq_lens pattern)
+_DIRECT_PARITY_CASES = {
+    "rows40_varied_kv1024": (40, 1, 32, 1024, "varied"),
+    "rows48_q_len2_page64_padded_kv2048": (24, 2, 64, 2048, "padded"),
+    "rows80_short_kv512": (80, 1, 32, 512, "short"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_DIRECT_PARITY_CASES))
+def test_splitkv_direct_matches_the_programs_it_replaces(
+    direct_device, splitkv_domains, forced_split, monkeypatch, case
+):
+    """Against the shipped programs on the same inputs: with sinks -inf and
+    ``bmm2_scale`` 1 the output has the bits of the split-KV program forced to one
+    split (its reducer then scales each partial by exactly 1); with sinks and
+    ``bmm2_scale`` 0.75 it is within two BF16 units of that program (which rounds
+    twice) and, in BF16 units of the largest output of each (row, head), within
+    one unit of the value-split program the request takes without the one-split
+    direct range (the share of equal bits is printed)."""
+    batch, q_len, page_size, max_seq_len, pattern = _DIRECT_PARITY_CASES[case]
+    query, kv_cache, block_tables, seq_lens = _inputs(
+        batch, q_len, page_size, max_seq_len, pattern, 0
+    )
+    sink = _direct_sinks(seq_lens, q_len, 0)
+    no_mass = torch.full_like(sink, float("-inf"))
+
+    def decode(sink_values, bmm2_scale):
+        return _cake(
+            query,
+            kv_cache,
+            block_tables,
+            seq_lens,
+            max_seq_len,
+            sink=sink_values,
+            bmm2_scale=bmm2_scale,
+            out=_nan_out(query),
+        )
+
+    direct_plain = decode(no_mass, 1.0)
+    direct = decode(sink, 0.75)
+    torch.cuda.synchronize()
+    assert set(splitkv_domains) == {cake_module.DOMAIN_BF16_SPLITKV_DIRECT}
+    splitkv_domains.clear()
+
+    used = forced_split(1)
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            cake_module,
+            "_SPLITKV_RANGE",
+            {direct_device: (1, cake_module._SPLITKV_DIRECT_MAX_ROWS)},
+        )
+        # Pass sink=None here: on padded rows (LSE -inf), the split-KV reducer
+        # forms (-inf) - (-inf) = NaN when sink is -inf, whereas sink=None
+        # scales every partial by 1 and leaves padded rows at +0.
+        split_plain = decode(None, 1.0)
+        split = decode(sink, 0.75)
+        torch.cuda.synchronize()
+    assert used and set(used) == {1}
+    assert set(splitkv_domains) == {cake_module.DOMAIN_BF16_SPLITKV}
+    splitkv_domains.clear()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cake_module, "_SPLITKV_DIRECT_FROM", {})
+        value_split = decode(sink, 0.75)
+        torch.cuda.synchronize()
+    assert splitkv_domains
+    assert set(splitkv_domains) <= {
+        cake_module.DOMAIN_BF16_VQUARTER,
+        cake_module.DOMAIN_BF16_VHALF,
+    }
+
+    assert _same_bits(direct_plain, split_plain), case
+    split_units = float(_bf16_units(direct, split).max())
+    # The value-split program accumulates in another order: one BF16 unit of the
+    # largest output of each (row, head).
+    units = float(_bf16_units(direct, value_split, per_head=True).max())
+    equal = direct.view(torch.int16) == value_split.view(torch.int16)
+    print(
+        f"{case}: vs split-KV max units {split_units:.3f}; vs value split max "
+        f"units {units:.3f}, equal bits {float(equal.double().mean()):.4f}"
+    )
+    assert split_units <= 2.0, case
+    assert units <= 1.0, case
+
+
+# name: (batch, q_len, page_size, max_seq_len)
+_DIRECT_DETERMINISM_CASES = {
+    "rows40_kv2048": (40, 1, 32, 2048),
+    "rows128_q_len2_page64_kv1024": (64, 2, 64, 1024),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_DIRECT_DETERMINISM_CASES))
+def test_splitkv_direct_is_deterministic(direct_device, splitkv_domains, case):
+    """With sinks and ``bmm2_scale`` 0.75: 200 eager calls and 1000 replays of a
+    captured graph give identical bits; the stateless mode agrees."""
+    batch, q_len, page_size, max_seq_len = _DIRECT_DETERMINISM_CASES[case]
+    query, kv_cache, block_tables, seq_lens = _inputs(
+        batch, q_len, page_size, max_seq_len, "padded", 0
+    )
+    sink = _direct_sinks(seq_lens, q_len, 0)
+
+    def decode(output, **kwargs):
+        return _cake(
+            query,
+            kv_cache,
+            block_tables,
+            seq_lens,
+            max_seq_len,
+            sink=sink,
+            bmm2_scale=0.75,
+            out=output,
+            **kwargs,
+        )
+
+    _check_deterministic(decode, query)
+    assert set(splitkv_domains) == {cake_module.DOMAIN_BF16_SPLITKV_DIRECT}
+
+
+@pytest.mark.parametrize("stateless", [False, True])
+@pytest.mark.parametrize(
+    "batch,q_len,page_size,max_seq_len",
+    [(40, 1, 32, 2048), (24, 2, 64, 1024), (64, 1, 32, 512)],
+    ids=["rows40_kv2048", "rows48_q_len2_page64_kv1024", "rows64_kv512"],
+)
+def test_splitkv_direct_graph_replay_with_updated_inputs(
+    direct_device, splitkv_domains, batch, q_len, page_size, max_seq_len, stateless
+):
+    """A graph captured once follows later in-place changes of ``seq_lens``,
+    ``block_tables``, the query and the sinks: every replay has the bits of an
+    eager call on fresh tensors holding the same values, matches FP64 at the level
+    of TRTLLM-GEN on live rows and holds +0 on padded rows (empty, tiny, short and
+    full rows included)."""
+    query, kv_cache, block_tables, seq_lens = _inputs(
+        batch, q_len, page_size, max_seq_len, "varied", 0
+    )
+    sink = _direct_sinks(seq_lens, q_len, 0)
+    out = _nan_out(query)
+
+    def decode(lens, table, output):
+        return _cake(
+            query,
+            kv_cache,
+            table,
+            lens,
+            max_seq_len,
+            sink=sink,
+            bmm2_scale=0.75,
+            out=output,
+            stateless=stateless,
+        )
+
+    graph = _capture(lambda output: decode(seq_lens, block_tables, output), out)
+
+    generator = torch.Generator(device="cuda").manual_seed(1)
+    width = block_tables.shape[1]
+    updates = [
+        ("captured", seq_lens.clone()),
+        ("all_zero", torch.zeros_like(seq_lens)),
+        ("all_max", torch.full_like(seq_lens, max_seq_len)),
+        ("padded", _inputs(batch, q_len, page_size, max_seq_len, "padded", 2)[3]),
+        ("short", _inputs(batch, q_len, page_size, max_seq_len, "short", 3)[3]),
+        ("tiny", _inputs(batch, q_len, page_size, max_seq_len, "tiny", 4)[3]),
+    ]
+    for label, values in updates:
+        seq_lens.copy_(values)
+        permutation = torch.randperm(batch * width, device="cuda", generator=generator)
+        block_tables.copy_(block_tables.reshape(-1)[permutation].reshape(batch, width))
+        out.fill_(float("nan"))
+        graph.replay()
+        eager = decode(seq_lens.clone(), block_tables.clone(), None)
+        torch.cuda.synchronize()
+        assert _same_bits(out, eager), label
+        _check_wide_rows(
+            out,
+            query,
+            kv_cache,
+            block_tables,
+            seq_lens,
+            max_seq_len,
+            sink,
+            0.75,
+            label,
+        )
+
+    query.copy_(_inputs(batch, q_len, page_size, max_seq_len, "varied", 5)[0])
+    sink.copy_(_direct_sinks(seq_lens, q_len, 5))
+    out.fill_(float("nan"))
+    graph.replay()
+    eager = decode(seq_lens.clone(), block_tables.clone(), None)
+    torch.cuda.synchronize()
+    assert _same_bits(out, eager), "query and sink update"
+    _check_wide_rows(
+        out,
+        query,
+        kv_cache,
+        block_tables,
+        seq_lens,
+        max_seq_len,
+        sink,
+        0.75,
+        "query and sink update",
+    )
+    assert set(splitkv_domains) == {cake_module.DOMAIN_BF16_SPLITKV_DIRECT}
+
+
+def test_splitkv_direct_empty_rows_ignore_stale_shared_memory(
+    direct_device, splitkv_domains
+):
+    """Every SM's shared memory is filled with 0xFF bytes (a BF16 and an FP32 NaN)
+    right before each of eight calls of 40 query rows, a quarter of them without
+    KV token and others of one token: a row that reads stale shared memory
+    instead of writing its zeros turns non-finite. Every call gives the same bits
+    and matches FP64 at the level of TRTLLM-GEN."""
+    from torch.utils.cpp_extension import load_inline
+
+    smem_fill = load_inline(
+        name="test_cake_mla_splitkv_smem_fill",
+        cpp_sources=["void fill_shared_memory_of_every_sm();"],
+        cuda_sources=[_SMEM_FILL_SOURCE],
+        functions=["fill_shared_memory_of_every_sm"],
+        verbose=False,
+    )
+    max_seq_len, page_size, q_len = 1024, 32, 1
+    query, kv_cache, block_tables, _ = _inputs(
+        40, q_len, page_size, max_seq_len, "varied", 0
+    )
+    seq_lens = torch.tensor(
+        [0, 1, 129, 300, 1024] * 8, dtype=torch.int32, device="cuda"
+    )
+    sink = _direct_sinks(seq_lens, q_len, 0)
+    first = None
+    for call in range(8):
+        smem_fill.fill_shared_memory_of_every_sm()
+        out = _cake(
+            query,
+            kv_cache,
+            block_tables,
+            seq_lens,
+            max_seq_len,
+            sink=sink,
+            out=_nan_out(query),
+        )
+        torch.cuda.synchronize()
+        if first is None:
+            first = out.clone()
+            _check_wide_rows(
+                out,
+                query,
+                kv_cache,
+                block_tables,
+                seq_lens,
+                max_seq_len,
+                sink,
+                1.0,
+                "empty rows",
+            )
+        assert _same_bits(out, first), call
+    assert set(splitkv_domains) == {cake_module.DOMAIN_BF16_SPLITKV_DIRECT}
+
+
+def test_splitkv_direct_takes_no_scratch(direct_device, splitkv_domains, monkeypatch):
+    """The default mode, the stateless mode and a stream capture of the one-split
+    direct program add no entry to the workspace cache; the replay has the bits of
+    a stateless call."""
+    # An empty workspace cache: entries of earlier tests do not count.
+    monkeypatch.setattr(cake_module, "_WORKSPACE_CACHE", OrderedDict())
+    query, kv_cache, block_tables, seq_lens = _inputs(40, 1, 32, 1024, "varied", 0)
+    sink = _direct_sinks(seq_lens, 1, 0)
+
+    def decode(**kwargs):
+        return _cake(query, kv_cache, block_tables, seq_lens, 1024, sink=sink, **kwargs)
+
+    decode()
+    decode(stateless=True)
+    out = _nan_out(query)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        decode(out=out)
+    graph.replay()
+    eager = decode(stateless=True)
+    torch.cuda.synchronize()
+    assert len(cake_module._WORKSPACE_CACHE) == 0
+    assert _same_bits(out, eager)
+    assert set(splitkv_domains) == {cake_module.DOMAIN_BF16_SPLITKV_DIRECT}
+
+
+def test_splitkv_direct_serves_its_range_on_the_device(direct_device, splitkv_domains):
+    """On the device: 38 query rows (the listed rows) at max_seq_len 512 (the
+    listed start) take the one-split direct program; 37 rows, or max_seq_len 511,
+    take the program the request takes without it. Every call matches FP64 at
+    the level of TRTLLM-GEN."""
+    start, min_rows = _DIRECT_FROM.max_seq_len, _DIRECT_FROM.rows
+    for rows, max_seq_len, direct in (
+        (min_rows, start, True),
+        (min_rows - 1, start, False),
+        (min_rows, start - 1, False),
+    ):
+        splitkv_domains.clear()
+        query, kv_cache, block_tables, seq_lens = _inputs(
+            rows, 1, 32, max_seq_len, "varied", 0
+        )
+        sink = _direct_sinks(seq_lens, 1, 0)
+        out = _cake(
+            query,
+            kv_cache,
+            block_tables,
+            seq_lens,
+            max_seq_len,
+            sink=sink,
+            bmm2_scale=0.75,
+            out=_nan_out(query),
+        )
+        torch.cuda.synchronize()
+        cell = f"rows{rows} kv{max_seq_len}"
+        assert len(splitkv_domains) == 1, cell
+        assert (
+            splitkv_domains[0] == cake_module.DOMAIN_BF16_SPLITKV_DIRECT
+        ) == direct, cell
+        _check_wide_rows(
+            out,
+            query,
+            kv_cache,
+            block_tables,
+            seq_lens,
+            max_seq_len,
+            sink,
+            0.75,
+            cell,
+        )
+
+
+def test_splitkv_direct_binding_caps_match_the_host():
+    """The binding accepts at most ``_SPLITKV_DIRECT_MAX_ROWS`` query rows (the
+    last 32-bit O element offset) and no module overrides the cap; each family of
+    the binding links its one program. No GPU needed."""
+    import re
+
+    text = cake_module._source_path(cake_module._SPLITKV_DIRECT_BINDING).read_text()
+    cap = cake_module._SPLITKV_DIRECT_MAX_ROWS
+    assert f"#define CAKE_SPLITKV_DIRECT_MAX_ROWS {cap}\n" in text
+    assert "(num_rows <= CAKE_SPLITKV_DIRECT_MAX_ROWS)" in text
+    assert cap * NUM_HEADS * LATENT == 2**31
+    kernels = set(re.findall(r"reinterpret_cast<const void\*>\((kernel_\w+)\)", text))
+    families = [
+        family
+        for family in cake_module.FAMILIES.values()
+        if family["binding"] == cake_module._SPLITKV_DIRECT_BINDING
+    ]
+    assert {family["arch"] for family in families} == {"sm_100a", "sm_103a"}
+    for family in families:
+        assert family["domain"] == cake_module.DOMAIN_BF16_SPLITKV_DIRECT
+        assert kernels == {f"kernel_{family['dependencies'][0]}"}
+        for flag in family.get("binding_flags", []):
+            assert not flag.startswith("-DCAKE_SPLITKV_DIRECT_MAX_ROWS")
+
+
+def test_splitkv_direct_binding_declares_the_rendered_kernel():
+    """The binding's ``extern "C"`` declaration of each family's program lists the
+    parameters of the rendered kernel, in order: the linker does not compare
+    them, so a mismatch would pass the arguments in the wrong slots. No GPU
+    needed."""
+    import re
+
+    binding = cake_module._source_path(cake_module._SPLITKV_DIRECT_BINDING).read_text()
+    families = [
+        family
+        for family in cake_module.FAMILIES.values()
+        if family["binding"] == cake_module._SPLITKV_DIRECT_BINDING
+    ]
+    assert families
+    for family in families:
+        (program,) = family["dependencies"]
+        unit = cake_module._source_path(
+            cake_module.MODULES[program]["device"]
+        ).read_text()
+        parameters = re.escape(f"kernel_{program}") + r"\(([^)]*)\)"
+        declared = re.findall(
+            r'extern "C" __global__ void ' + parameters + ";", binding
+        )
+        defined = re.findall(r"\bvoid\s+" + parameters + r"\s*\{", unit)
+        assert len(declared) == 1 and len(defined) == 1, program
+        assert declared[0].split() == defined[0].split(), program
+
+
+def test_splitkv_direct_binding_rejects_more_rows_and_a_misaligned_output(
+    direct_device, splitkv_domains, monkeypatch
+):
+    """The binding rejects one query row more than ``_SPLITKV_DIRECT_MAX_ROWS``
+    (no dispatch route) and an output that is not 32-byte aligned (the program
+    stores O in 32-byte accesses), both before any launch. The host sends a
+    16-byte aligned output to the program the request selects without the
+    one-split direct one, with that program's bits; a 32-byte aligned view of
+    the same buffer gets the bits of a fresh output."""
+    query, kv_cache, block_tables, seq_lens = _inputs(40, 1, 32, 1024, "varied", 0)
+    sink = _direct_sinks(seq_lens, 1, 0)
+    expected = _cake(query, kv_cache, block_tables, seq_lens, 1024, sink=sink)
+    torch.cuda.synchronize()
+
+    family = cake_module.family_for(
+        cake_module.DOMAIN_BF16_SPLITKV_DIRECT, *direct_device
+    )
+    run = cake_module.get_cake_trtllm_mla_blackwell_family(family).run
+
+    def launch(out, num_rows):
+        run(
+            query.reshape(-1, QK_DIM),
+            kv_cache.reshape(-1, 32, QK_DIM),
+            out.reshape(-1, LATENT),
+            seq_lens,
+            block_tables,
+            sink,
+            BMM1 * math.log2(math.e),
+            1.0,
+            num_rows,
+            1,
+            0,
+            int(block_tables.shape[1]),
+            1,
+            2,
+            torch.cuda.current_stream().cuda_stream,
+        )
+        torch.cuda.synchronize()
+
+    with pytest.raises(ValueError, match="no dispatch route"):
+        launch(_nan_out(query), cake_module._SPLITKV_DIRECT_MAX_ROWS + 1)
+
+    numel = expected.numel()
+    buffer = torch.full(
+        (numel + 16,), float("nan"), dtype=torch.bfloat16, device="cuda"
+    )
+    shifted = buffer[8 : 8 + numel].view(expected.shape)
+    assert shifted.data_ptr() % 32 == 16
+    with pytest.raises(ValueError, match="32-byte aligned"):
+        launch(shifted, query.shape[0])
+    assert torch.isnan(shifted).all()
+    _cake(query, kv_cache, block_tables, seq_lens, 1024, sink=sink, out=shifted)
+    torch.cuda.synchronize()
+    shifted_bits = shifted.clone()
+    aligned = buffer[16 : 16 + numel].view(expected.shape)
+    assert aligned.data_ptr() % 32 == 0
+    _cake(query, kv_cache, block_tables, seq_lens, 1024, sink=sink, out=aligned)
+    torch.cuda.synchronize()
+    assert _same_bits(aligned, expected)
+
+    monkeypatch.setattr(cake_module, "_SPLITKV_DIRECT_FROM", {})
+    without = _cake(query, kv_cache, block_tables, seq_lens, 1024, sink=sink)
+    torch.cuda.synchronize()
+    assert _same_bits(shifted_bits, without)
+    direct = cake_module.DOMAIN_BF16_SPLITKV_DIRECT
+    fallback = splitkv_domains[-1]
+    assert fallback != direct
+    assert splitkv_domains == [direct, fallback, direct, fallback]

@@ -211,7 +211,15 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
             **shared_kernel_impl_requirements(),
         }
 
-    def __init__(self, problem_desc: ProblemDesc, impl_desc: ImplDesc) -> None:
+    def __new__(cls, problem_desc: ProblemDesc, impl_desc: ImplDesc, *, separate_tmp_buffer: bool = False):
+        if separate_tmp_buffer and cls is BlockScaledSwapAbGenphaseMoeKernel:
+            return super().__new__(_SplitTmpGenphaseMoeKernel)
+        return super().__new__(cls)
+
+    def __init__(
+        self, problem_desc: ProblemDesc, impl_desc: ImplDesc, *, separate_tmp_buffer: bool = False
+    ) -> None:
+        self.separate_tmp_buffer = separate_tmp_buffer
         self._validate_desc_inputs(problem_desc, impl_desc)
         problem_desc, impl_desc = resolve_dlb_expert_counts(
             problem_desc, impl_desc, world_size=problem_desc["world_size"]
@@ -465,7 +473,8 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
                 num_experts=self.expert_count,
                 batch_invariant=bool(problem_desc.get("batch_invariant", False)),
                 shared_term=self.reduce_shared_output,
-                outlive_producer=self.shared_expert and self.epilogue.combine_ll_encoded,
+                # Even an all-masked reduction must finish after the producer before tmp reuse.
+                outlive_producer=(self.shared_expert or self.separate_tmp_buffer) and self.epilogue.combine_ll_encoded,
             )
         )
 
@@ -644,7 +653,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
         # `cumulative_token_block_count + tile_n_idx` indexes.
         counter_slot_count = self.token_comm.worst_case_padded_rows(self.cta_tile_n) // self.cta_tile_n
 
-        device_workspace = DeviceWorkspace()
+        device_workspace = DeviceWorkspace(separate_tmp=self.separate_tmp_buffer)
         device_workspace.register(
             self.fc1_output_region,
             self.epilogue.fc1_output_dtype,
@@ -716,6 +725,9 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
 
     def get_workspace_sizes(self) -> Tuple[int, int]:
         return self._device_workspace.local_and_shared_bytes
+
+    def get_tmp_buffer_bytes(self) -> int:
+        return self._device_workspace.tmp_bytes
 
     @property
     def require_zero_workspace_leading_bytes(self) -> Tuple[int, int]:
@@ -795,6 +807,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
             )
             + "_llparity"
             + bi_suffix
+            + ("_separate_tmp" if self.separate_tmp_buffer else "")
         )
 
     def aot_compile(self, out_path: Optional[str] = None, **_compile_kwargs):
@@ -881,6 +894,8 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
                 fc1_norm_const=fake_tensor(cutlass.Float32, (experts,), (0,), set(), 4),
             )
         fake_arguments.update(self._shared_fake_arguments(fake_tensor, tokens))
+        if self.separate_tmp_buffer:
+            fake_arguments.update(tmp_buffer=make_ptr(cutlass.Uint8, 0, AddressSpace.gmem, assumed_align=128))
 
         compiled = cute.compile[cute.EnableTVMFFI(True)](self, **fake_arguments)
         if out_path is None:
@@ -933,6 +948,46 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
         shared_output: Optional[cute.Tensor] = None,  # (max_tokens_per_rank, shared_output) BF16, local
     ) -> None:
         """Launch generation-phase dispatch, fused FC12, and the optional top-k reduce."""
+        self._launch(
+            activation, activation_sf, topk_indices, topk_scores,
+            fc1_weight, fc1_weight_sf, fc2_weight, fc2_weight_sf,
+            output_activation, local_workspace, shared_workspace, peer_rank_ptr_mapper_host, stream,
+            fc1_alpha, fc2_alpha, fc1_norm_const,
+            hot_expert_weight_ready_flags, hot_expert_weight_ready_generation,
+            shared_activation, shared_activation_sf, shared_fc1_weight, shared_fc1_weight_sf,
+            shared_fc2_weight, shared_fc2_weight_sf, shared_output, None,
+        )
+
+    @cute.jit
+    def _launch(
+        self,
+        activation: cute.Tensor,
+        activation_sf: cute.Tensor,
+        topk_indices: cute.Tensor,
+        topk_scores: cute.Tensor,
+        fc1_weight: cute.Tensor,
+        fc1_weight_sf: cute.Tensor,
+        fc2_weight: cute.Tensor,
+        fc2_weight_sf: cute.Tensor,
+        output_activation: cute.Tensor,
+        local_workspace: cute.Pointer,
+        shared_workspace: cute.Pointer,
+        peer_rank_ptr_mapper_host,
+        stream: cuda.CUstream,
+        fc1_alpha: Optional[cute.Tensor],
+        fc2_alpha: Optional[cute.Tensor],
+        fc1_norm_const: Optional[cute.Tensor],
+        hot_expert_weight_ready_flags: Optional[cute.Pointer],
+        hot_expert_weight_ready_generation: Optional[cutlass.Uint64],
+        shared_activation: Optional[cute.Tensor],
+        shared_activation_sf: Optional[cute.Tensor],
+        shared_fc1_weight: Optional[cute.Tensor],
+        shared_fc1_weight_sf: Optional[cute.Tensor],
+        shared_fc2_weight: Optional[cute.Tensor],
+        shared_fc2_weight_sf: Optional[cute.Tensor],
+        shared_output: Optional[cute.Tensor],
+        tmp_buffer: Optional[cute.Pointer],
+    ) -> None:
         check_reduce_operand_alignment(output_activation=output_activation, shared_output=shared_output)
 
         helper_ready_bundle = (hot_expert_weight_ready_flags, hot_expert_weight_ready_generation)
@@ -1002,9 +1057,10 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
             peer_rank_ptr_mapper_host,
             self._device_workspace,
             stream,
+            tmp_buffer=tmp_buffer,
         )
 
-        self._device_workspace.assign_device_members(local_workspace, shared_workspace)
+        self._device_workspace.assign_device_members(local_workspace, shared_workspace, tmp_buffer)
         peer_rank_ptr_mapper = peer_rank_ptr_mapper_host.make_device_object()
         dense_activation = self.token_comm.dense_activation_tensor(self._device_workspace)
         canonical_activation_sf = self.token_comm.canonical_activation_sf_tensor(self._device_workspace)
@@ -1218,6 +1274,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
             peer_rank_ptr_mapper,
             local_workspace,
             shared_workspace,
+            tmp_buffer,
             fc1_alpha,
             fc2_alpha,
             fc1_norm_const,
@@ -1442,6 +1499,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
         peer_rank_ptr_mapper: SymmetricBufferDevice,
         local_workspace: cute.Pointer,
         shared_workspace: cute.Pointer,
+        tmp_buffer: Optional[cute.Pointer],
         fc1_alpha: Optional[cute.Tensor],
         fc2_alpha: Optional[cute.Tensor],
         fc1_norm_const: Optional[cute.Tensor],
@@ -1473,7 +1531,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
         smem_allocator = utils.SmemAllocator()
         storage = smem_allocator.allocate(storage_type)
         smem_base = storage.buffer.data_ptr()
-        self._device_workspace.assign_device_members(local_workspace, shared_workspace)
+        self._device_workspace.assign_device_members(local_workspace, shared_workspace, tmp_buffer)
 
         fc1_done_counter = self._device_workspace.tensor(self.fc1_done_counter_region)
         fc1_output_sf_storage = self._device_workspace.tensor(self.fc1_output_sf_region)
@@ -1930,6 +1988,52 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
             cute.arch.cluster_arrive()
             cute.arch.cluster_wait()
         self._device_workspace.remove_device_members()
+
+
+class _SplitTmpGenphaseMoeKernel(BlockScaledSwapAbGenphaseMoeKernel):
+    # TVM-FFI counts every declared argument, including an optional None.
+    # Keep the extra pointer out of the unsplit entry and its existing AOT ABI.
+    @cute.jit
+    def __call__(
+        self,
+        activation: cute.Tensor,
+        activation_sf: cute.Tensor,
+        topk_indices: cute.Tensor,
+        topk_scores: cute.Tensor,
+        fc1_weight: cute.Tensor,
+        fc1_weight_sf: cute.Tensor,
+        fc2_weight: cute.Tensor,
+        fc2_weight_sf: cute.Tensor,
+        output_activation: cute.Tensor,
+        local_workspace: cute.Pointer,
+        shared_workspace: cute.Pointer,
+        peer_rank_ptr_mapper_host,
+        stream: cuda.CUstream,
+        fc1_alpha: Optional[cute.Tensor] = None,
+        fc2_alpha: Optional[cute.Tensor] = None,
+        fc1_norm_const: Optional[cute.Tensor] = None,
+        hot_expert_weight_ready_flags: Optional[cute.Pointer] = None,
+        hot_expert_weight_ready_generation: Optional[cutlass.Uint64] = None,
+        shared_activation: Optional[cute.Tensor] = None,
+        shared_activation_sf: Optional[cute.Tensor] = None,
+        shared_fc1_weight: Optional[cute.Tensor] = None,
+        shared_fc1_weight_sf: Optional[cute.Tensor] = None,
+        shared_fc2_weight: Optional[cute.Tensor] = None,
+        shared_fc2_weight_sf: Optional[cute.Tensor] = None,
+        shared_output: Optional[cute.Tensor] = None,
+        tmp_buffer: Optional[cute.Pointer] = None,
+    ) -> None:
+        if cutlass.const_expr(tmp_buffer is None):
+            raise ValueError("Split GenPhase workspace requires tmp_buffer.")
+        self._launch(
+            activation, activation_sf, topk_indices, topk_scores,
+            fc1_weight, fc1_weight_sf, fc2_weight, fc2_weight_sf,
+            output_activation, local_workspace, shared_workspace, peer_rank_ptr_mapper_host, stream,
+            fc1_alpha, fc2_alpha, fc1_norm_const,
+            hot_expert_weight_ready_flags, hot_expert_weight_ready_generation,
+            shared_activation, shared_activation_sf, shared_fc1_weight, shared_fc1_weight_sf,
+            shared_fc2_weight, shared_fc2_weight_sf, shared_output, tmp_buffer,
+        )
 
 
 __all__ = ["BlockScaledSwapAbGenphaseMoeKernel"]

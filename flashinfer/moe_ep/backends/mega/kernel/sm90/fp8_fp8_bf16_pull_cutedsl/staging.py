@@ -61,8 +61,7 @@ def stage_mega_moe_inputs(
       (``quantize_fp8_per_token_block``: ``scale = absmax / fp8_max``), staged
       into the fp32 ``x_sf`` columns.
 
-    PORT NOTE: torch-composed staging only — the sm100 fused single-launch
-    ``DataPreprocess`` staging kernel has no sm90 counterpart yet.
+    SM90 uses Torch staging.
     """
     num_tokens, hidden = hidden_states.shape
     if num_tokens == 0:

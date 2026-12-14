@@ -19,6 +19,10 @@ import torch
 
 import flashinfer
 from flashinfer.utils import get_compute_capability, has_flashinfer_jit_cache
+from tests.infra.test_helpers.parametrize import (
+    pairwise_product_cases,
+    parametrize_product,
+)
 
 
 @pytest.fixture(
@@ -37,12 +41,28 @@ def warmup_jit():
     yield
 
 
-@pytest.mark.parametrize(
-    "dim", [128, 256, 512, 855, 1710, 2048, 3420, 4096, 11008, 16384]
-)
-@pytest.mark.parametrize("batch_size", [1, 2, 4, 8, 16])
-@pytest.mark.parametrize("seq_len", [1, 2, 4, 8, 16, 32, 64, 128, 512])
-@pytest.mark.parametrize("enable_pdl", [True, False])
+# Only batch_size * seq_len reaches the kernel; against 2 * num_sms rows it picks
+# the split or the one-block-per-row launch. dim picks the vector width (8, 4, 2,
+# 1 for 855) and the block size.
+_ACT_AND_MUL_GRID = {
+    "dim": [128, 256, 512, 855, 1710, 2048, 3420, 4096, 11008, 16384],
+    "batch_size": [1, 2, 4, 8, 16],
+    "seq_len": [1, 2, 4, 8, 16, 32, 64, 128, 512],
+    "enable_pdl": [True, False],
+}
+
+
+def _act_and_mul_regular(axes):
+    # 128 rows at dim 1710 / 3420 take the unrolled split kernel at vector width
+    # 2 / 4; pairwise misses those with PDL off.
+    cases = list(pairwise_product_cases(axes))
+    for case in ((1710, 1, 128, False), (3420, 1, 128, False)):
+        if case not in cases:
+            cases.append(case)
+    return cases
+
+
+@parametrize_product(_ACT_AND_MUL_GRID, regular=_act_and_mul_regular)
 def test_fused_silu_mul(dim, batch_size, seq_len, enable_pdl):
     x = torch.randn(batch_size, seq_len, 2 * dim).to(0).to(torch.float16)
     major, _ = get_compute_capability(x.device)
@@ -53,12 +73,7 @@ def test_fused_silu_mul(dim, batch_size, seq_len, enable_pdl):
     torch.testing.assert_close(y_ref, y, rtol=1e-3, atol=1e-3)
 
 
-@pytest.mark.parametrize(
-    "dim", [128, 256, 512, 855, 1710, 2048, 3420, 4096, 11008, 16384]
-)
-@pytest.mark.parametrize("batch_size", [1, 2, 4, 8, 16])
-@pytest.mark.parametrize("seq_len", [1, 2, 4, 8, 16, 32, 64, 128, 512])
-@pytest.mark.parametrize("enable_pdl", [True, False])
+@parametrize_product(_ACT_AND_MUL_GRID, regular=_act_and_mul_regular)
 def test_fused_gelu_tanh_mul(dim, batch_size, seq_len, enable_pdl):
     x = torch.randn(batch_size, seq_len, 2 * dim).to(0).to(torch.float16)
     major, _ = get_compute_capability(x.device)
@@ -69,12 +84,7 @@ def test_fused_gelu_tanh_mul(dim, batch_size, seq_len, enable_pdl):
     torch.testing.assert_close(y_ref, y, rtol=1e-3, atol=1e-3)
 
 
-@pytest.mark.parametrize(
-    "dim", [128, 256, 512, 855, 1710, 2048, 3420, 4096, 11008, 16384]
-)
-@pytest.mark.parametrize("batch_size", [1, 2, 4, 8, 16])
-@pytest.mark.parametrize("seq_len", [1, 2, 4, 8, 16, 32, 64, 128, 512])
-@pytest.mark.parametrize("enable_pdl", [True, False])
+@parametrize_product(_ACT_AND_MUL_GRID, regular=_act_and_mul_regular)
 def test_fused_gelu_mul(dim, batch_size, seq_len, enable_pdl):
     x = torch.randn(batch_size, seq_len, 2 * dim).to(0).to(torch.float16)
     major, _ = get_compute_capability(x.device)

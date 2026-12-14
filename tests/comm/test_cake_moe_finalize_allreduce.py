@@ -12,6 +12,7 @@ import torch.distributed as dist
 
 import flashinfer.comm as comm
 from flashinfer.jit.cake_moe_finalize_comm import SMALL_TOKEN_MAX
+from tests.comm.test_helpers.distributed import gpu_cases
 
 
 HIDDEN_SIZE = 7168
@@ -573,7 +574,7 @@ def _worker(world_size: int, rank: int, dtype: torch.dtype, init_method: str) ->
         dist.destroy_process_group(group=group)
 
 
-@pytest.mark.parametrize("world_size", [2, 4, 8])
+@pytest.mark.parametrize("world_size", gpu_cases([2, 4, 8]))
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_cake_moe_finalize_allreduce(
     world_size: int, dtype: torch.dtype, tmp_path: Path
