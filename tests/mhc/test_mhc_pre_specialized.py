@@ -401,6 +401,45 @@ def _bf16_step(want):
 
 @requires_sm103
 @pytest.mark.parametrize(
+    "T", [1, 2, 4, 8, 16, 37, 64, 256, 300, 1000, 1024, 1300, 3000, 4096, 6100, 13000]
+)  # fmt: skip
+def test_normalized_output_is_the_norm_of_an_fp32_collapse(T):
+    """With the output norm every launch forms layer_input in fp32 before
+    normalizing it, also at the token counts whose dedicated kernels use the
+    packed bf16 chain without the norm. The result then equals the norm of
+    the correctly rounded collapse on all but a few percent of the elements
+    (the gates and the norm are fp32); the packed chain differs from it on
+    more than a quarter of the elements."""
+    residual, fn, hc_scale, hc_base = _make_inputs(T, seed=950 + T)
+    fn = fn.to(torch.bfloat16).float()
+    residual = (residual.float() * 30.0).to(torch.bfloat16)
+    w = _make_norm_weight(T)
+    got = mhc_pre(
+        residual, fn, hc_scale, hc_base,
+        rms_eps=SERVE_RMS_EPS, mhc_post_mult_value=SERVE_POST_MULT,
+        backend="specialized", norm_weight=w, norm_eps=SERVE_NORM_EPS,
+    )[2]  # fmt: skip
+    assert spec_mod.LAST_FALLBACK_REASONS == []
+    x = residual.reshape(T, HC * H).double()
+    mixes = (x @ fn.double().t()) * torch.rsqrt(
+        x.square().mean(-1, keepdim=True) + SERVE_RMS_EPS
+    )
+    pre = torch.sigmoid(mixes[:, :HC] * hc_scale[0].double() + hc_base[:HC].double())
+    collapsed = ((pre + EPS).unsqueeze(-1) * residual.double()).sum(1)
+    collapsed = collapsed.to(torch.bfloat16).double()
+    scale = torch.rsqrt(collapsed.square().mean(-1, keepdim=True) + SERVE_NORM_EPS)
+    want = (collapsed * scale * w.double()).to(torch.bfloat16).double()
+    step = _bf16_step(want)
+    err = (got.double() - want).abs()
+    assert torch.isfinite(got.float()).all()
+    frac = float((err > 0).double().mean())
+    assert frac < 0.03, f"{frac} of the elements differ from the reference"
+    frac2 = float((err >= 2 * step).double().mean())
+    assert frac2 < 0.003, f"{frac2} of the elements are 2+ steps off"
+
+
+@requires_sm103
+@pytest.mark.parametrize(
     "T", [100, 200, 300, 471, 700, 1000, 1300, 3000, 6000, 13000, 16383]
 )
 def test_off_grid_collapse_is_fp32_with_large_activations(T):
@@ -491,10 +530,12 @@ def test_off_grid_graph_replay_determinism(T, with_norm):
 @pytest.mark.parametrize("T", [1, 16, 256, 512, 1024, 2048, 4096, 8192])
 def test_new_arguments_leave_other_outputs_bitwise(T):
     """The post multiplier only scales post_mix (x2 is exact), and the output
-    norm only rewrites layer_input, as the RMSNorm of the unnormalized one.
-    Stated at token counts where the norm does not change the launch
-    configuration; elsewhere a call with the norm may run a different
-    configuration than one without, and the tolerance tests above apply."""
+    norm leaves post_mix and comb alone where it does not change the
+    projection kernels (not at 1 and 16 tokens, where a call with the norm
+    runs another instantiation). layer_input with the norm is the RMSNorm of
+    an fp32 collapse; a call without the norm forms the same collapse only at
+    2048 tokens (elsewhere in this list it uses the packed bf16 chain), so
+    that is where the two are compared; the tolerance tests cover the rest."""
     inputs = _make_inputs(T, seed=400 + T)
     w = _make_norm_weight(T)
     base = mhc_pre(*inputs, backend="specialized")
@@ -504,7 +545,11 @@ def test_new_arguments_leave_other_outputs_bitwise(T):
     normed = mhc_pre(
         *inputs, backend="specialized", norm_weight=w, norm_eps=SERVE_NORM_EPS
     )
+    if T in (1, 16):
+        return
     assert torch.equal(normed[0], base[0]) and torch.equal(normed[1], base[1])
+    if T != 2048:
+        return
     want = _rms_norm(base[2], w, SERVE_NORM_EPS).float()
     # same formula on the same bf16 input: at most one bf16 ulp apart
     err = (normed[2].float() - want).abs()

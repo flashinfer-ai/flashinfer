@@ -21,7 +21,10 @@ namespace ffi = tvm::ffi;
 
 void Run(ffi::TensorView residual, ffi::TensorView fn, ffi::TensorView hc_scale,
          ffi::TensorView hc_base, ffi::TensorView post_mix, ffi::TensorView comb,
-         ffi::TensorView layer_input, float rms_eps, float post_mult) {
+         ffi::TensorView layer_input, float rms_eps, float post_mult, bool fp32_collapse = false) {
+  // fp32_collapse: at the token counts that have a dedicated instantiation
+  // (which forms layer_input with a packed bf16 chain), launch the
+  // instantiation for the neighbouring counts instead; it collapses in fp32.
   const int T = static_cast<int>(residual.shape()[0]);
   if (T <= 0) return;
   cudaStream_t stream =
@@ -180,7 +183,18 @@ void Run(ffi::TensorView residual, ffi::TensorView fn, ffi::TensorView hc_scale,
   __nv_bfloat16* lip = static_cast<__nv_bfloat16*>(layer_input.data_ptr());
   if (T <= 8) {
     dim3 small_grid(CLU, 2, 1);
-    if (T == 1) {
+    if (fp32_collapse && (T == 1 || T == 2 || T == 4 || T == 8)) {
+      if (T <= 2) {
+        mhc_kernel<true, 2, 0, true><<<small_grid, NTH, sm_t2_push, stream>>>(
+            res, fnp, scp, bap, pop, cop, lip, T, 1, 2, rms_eps, post_mult);
+      } else if (T == 4) {
+        mhc_kernel<true, 4, 0, true><<<small_grid, NTH, sm_t4_push, stream>>>(
+            res, fnp, scp, bap, pop, cop, lip, T, 1, 2, rms_eps, post_mult);
+      } else {
+        mhc_kernel<true, 8, 0, true><<<small_grid, NTH, sm_t8_push, stream>>>(
+            res, fnp, scp, bap, pop, cop, lip, T, 1, 2, rms_eps, post_mult);
+      }
+    } else if (T == 1) {
       mhc_kernel<true, 2, 1, true><<<small_grid, NTH, sm_t2_push, stream>>>(
           res, fnp, scp, bap, pop, cop, lip, T, 1, 2, rms_eps, post_mult);
     } else if (T == 2) {
@@ -205,12 +219,12 @@ void Run(ffi::TensorView residual, ffi::TensorView fn, ffi::TensorView hc_scale,
     }
     return;
   }
-  if (T == 16) {
+  if (T == 16 && !fp32_collapse) {
     mhc_kernel<true, 8, 16, true><<<dim3(CLU, 4, 1), NTH, sm_t8_push, stream>>>(
         res, fnp, scp, bap, pop, cop, lip, T, 2, 4, rms_eps, post_mult);
     return;
   }
-  if (T == 32) {
+  if (T == 32 && !fp32_collapse) {
     mhc_kernel<true, 16, 32, true><<<dim3(CLU, 4, 1), NTH, sm_split, stream>>>(
         res, fnp, scp, bap, pop, cop, lip, T, 2, 4, rms_eps, post_mult);
     return;
@@ -222,7 +236,7 @@ void Run(ffi::TensorView residual, ffi::TensorView fn, ffi::TensorView hc_scale,
         res, fnp, scp, bap, pop, cop, lip, T, small_ntiles, small_nc, rms_eps, post_mult);
     return;
   }
-  if (T == 64) {
+  if (T == 64 && !fp32_collapse) {
     mhc_kernel<true, 16, 64, true><<<dim3(CLU, 8, 1), NTH, sm_t16_push, stream>>>(
         res, fnp, scp, bap, pop, cop, lip, T, 4, 8, rms_eps, post_mult);
     return;

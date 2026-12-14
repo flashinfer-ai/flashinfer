@@ -3599,9 +3599,9 @@ static MhcPath mhc_select_path(int T, bool has_norm) {
     if (T <= 16) return {kPathCompact, false};
     if (T <= 256) return {0, true};
     if (T <= 576) return {1, true};
-    if (T < 1472) return {2, true};
+    if (T <= 1216) return {2, true};
     if (T <= 2048) return {3, false};
-    if (T <= 4352) return {4, false};
+    if (T <= 6016) return {4, false};
     if (T <= 12160) return {5, true};
     return {6, true};
   }
@@ -3618,22 +3618,18 @@ static MhcPath mhc_select_path(int T, bool has_norm) {
   return {6, false};
 }
 
-// Whether a split-K configuration launched at T forms layer_input in fp32
-// (fmaf chain over the four streams, one rounding to bf16) rather than with
-// the packed bf16 chain of the tuned epilogues, which rounds the gates and
-// each partial sum to bf16. The packed chain is a few bf16 steps less accurate
-// on a fraction of the elements, which exceeds the documented absolute cap on
-// tokens with large activations. Without the norm it is kept only at the
-// token counts where the tuned kernels already ran before this policy; every
-// other count collapses in fp32, as the generic kernels above 256 tokens do.
-// With the norm the packed chain is kept: the normalized output stays inside
-// the tolerance on served activations, and the fp32 collapse costs 2-8% of
-// the launch there. MHC_FP32_COLLAPSE_WITH_NORM=1 selects it at build time.
-#ifndef MHC_FP32_COLLAPSE_WITH_NORM
-#define MHC_FP32_COLLAPSE_WITH_NORM 0
-#endif
+// Whether a launch at T forms layer_input in fp32 (fmaf chain over the four
+// streams, one rounding to bf16) rather than with the packed bf16 chain of
+// the tuned kernels, which rounds the gates and each partial sum to bf16. The
+// packed chain differs from the correctly rounded result on about a third of
+// the elements, on a few by several bf16 steps. Without the norm it is kept
+// only at the token counts where the tuned kernels already ran before this
+// policy, which stay bitwise the same; every other count collapses in fp32,
+// as the generic kernels above 256 tokens do. With the norm every launch
+// collapses in fp32, so the normalized output is as accurate as normalizing
+// an fp32 collapse.
 static bool mhc_fp32_collapse(int T, bool has_norm) {
-  if (has_norm) return MHC_FP32_COLLAPSE_WITH_NORM != 0;
+  if (has_norm) return true;
   return !(T == 256 || T == 512 || T == 1024 || T == 2048 || T == 4096 || T == 8192 || T == 16384);
 }
 
@@ -3653,7 +3649,7 @@ void Run(ffi::TensorView residual, ffi::TensorView fn, ffi::TensorView hc_scale,
   bool norm_done = false;
   if (sel.path == kPathCompact) {
     persistent_compact::Run(residual, fn, hc_scale, hc_base, post_mix, comb, layer_input, rms_eps,
-                            post_mult);
+                            post_mult, has_norm);
   } else if (sel.path == kPathSplit) {
     persistent_split::Run(residual, fn, hc_scale, hc_base, post_mix, comb, layer_input, rms_eps,
                           post_mult);
