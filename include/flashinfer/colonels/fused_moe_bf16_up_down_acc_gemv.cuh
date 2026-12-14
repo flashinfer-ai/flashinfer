@@ -1,375 +1,337 @@
 #pragma once
 
-#include <cooperative_groups.h>
-#include <cuda.h>
-#include <cudaTypedefs.h>
-#include <cuda_bf16.h>
-#include <stdio.h>
-
-#include <cassert>
-#include <cstdint>
+#include <cstring>
 #include <cuda/ptx>
-#include <cuda/std/limits>
+#include <type_traits>
 
 #include "fused_moe_activation.cuh"
 #include "fused_moe_helpers.cuh"
 
-using bf16 = __nv_bfloat16;
-using bf16_2 = __nv_bfloat162;
+namespace moe_gemv {
 
-#define AU 32
-#define AD 16
-
-__device__ __forceinline__ float vec_fma_bf16_bf16(const float4 a, const float4 b) {
-  float sum = 0;
-  const bf16_2* a_bf162_1 = (bf16_2*)&a.x;
-  const bf16_2* a_bf162_2 = (bf16_2*)&a.y;
-  const bf16_2* a_bf162_3 = (bf16_2*)&a.z;
-  const bf16_2* a_bf162_4 = (bf16_2*)&a.w;
-  const bf16_2* b_bf16_1 = (bf16_2*)&b.x;
-  const bf16_2* b_bf16_2 = (bf16_2*)&b.y;
-  const bf16_2* b_bf16_3 = (bf16_2*)&b.z;
-  const bf16_2* b_bf16_4 = (bf16_2*)&b.w;
-  sum += static_cast<float>(a_bf162_1->x) * static_cast<float>(b_bf16_1->x);
-  sum += static_cast<float>(a_bf162_1->y) * static_cast<float>(b_bf16_1->y);
-  sum += static_cast<float>(a_bf162_2->x) * static_cast<float>(b_bf16_2->x);
-  sum += static_cast<float>(a_bf162_2->y) * static_cast<float>(b_bf16_2->y);
-  sum += static_cast<float>(a_bf162_3->x) * static_cast<float>(b_bf16_3->x);
-  sum += static_cast<float>(a_bf162_3->y) * static_cast<float>(b_bf16_3->y);
-  sum += static_cast<float>(a_bf162_4->x) * static_cast<float>(b_bf16_4->x);
-  sum += static_cast<float>(a_bf162_4->y) * static_cast<float>(b_bf16_4->y);
-  return sum;
+__device__ __forceinline__ float2 unpack_bf16x2(uint32_t word) {
+  __nv_bfloat162 values;
+  memcpy(&values, &word, sizeof(values));
+  return __bfloat1622float2(values);
 }
 
-__device__ __forceinline__ float vec_fma_fp32_bf16(const float4 a, const float2 b) {
-  float sum = 0;
-  const bf16* b_bf16 = reinterpret_cast<const bf16*>(&b);
-  sum += a.x * (float)b_bf16[0];
-  sum += a.y * (float)b_bf16[1];
-  sum += a.z * (float)b_bf16[2];
-  sum += a.w * (float)b_bf16[3];
-  return sum;
+__device__ __forceinline__ float dot2(float2 a, float2 b) { return a.x * b.x + a.y * b.y; }
+
+struct InputVec {
+  float2 v[4];
+
+  __device__ __forceinline__ static InputVec load(const bf16* ptr) {
+    const uint4 raw = *reinterpret_cast<const uint4*>(ptr);
+    return {
+        {unpack_bf16x2(raw.x), unpack_bf16x2(raw.y), unpack_bf16x2(raw.z), unpack_bf16x2(raw.w)}};
+  }
+
+  __device__ __forceinline__ float dot(uint4 wv) const {
+    return dot2(v[0], unpack_bf16x2(wv.x)) + dot2(v[1], unpack_bf16x2(wv.y)) +
+           dot2(v[2], unpack_bf16x2(wv.z)) + dot2(v[3], unpack_bf16x2(wv.w));
+  }
+};
+
+template <int ROWS, int TILE, bool BLOCKED_WEIGHTS>
+__device__ __forceinline__ void stage_weights(unsigned char* dst, const CUtensorMap* map,
+                                              uint64_t* full, int row, int tile, int expert,
+                                              uint64_t policy) {
+  // Both layouts stage 64-column chunks in the same 128-byte swizzle.
+  expect_bytes(full, ROWS * TILE * sizeof(bf16));
+  if constexpr (BLOCKED_WEIGHTS) {
+    load_async_4d_with_policy(dst, map, full, 0, row, tile * (TILE / 64), expert, policy);
+  } else {
+    for (int chunk = 0; chunk < TILE / 64; ++chunk) {
+      load_async_4d_with_policy(dst + chunk * ROWS * 128, map, full, tile * TILE + chunk * 64, row,
+                                0, expert, policy);
+    }
+  }
 }
 
-template <int THREADS = 32>
-__device__ __forceinline__ float reduce_sum_bfly(float sum) {
-  if (THREADS >= 32) sum += __shfl_xor_sync(0xffffffff, sum, 16);
-  if (THREADS >= 16) sum += __shfl_xor_sync(0xffffffff, sum, 8);
-  if (THREADS >= 8) sum += __shfl_xor_sync(0xffffffff, sum, 4);
-  if (THREADS >= 4) sum += __shfl_xor_sync(0xffffffff, sum, 2);
-  if (THREADS >= 2) sum += __shfl_xor_sync(0xffffffff, sum, 1);
-  return sum;
-}
-
-template <int BN, int WARPS, int Z_SPLIT, moe_activation::Kind ACTIVATION,
-          bool BLOCKED_WEIGHTS = false, int DOWN_WEIGHT_BLOCK_K = 64>
-__global__ __launch_bounds__(WARPS * 32, 1) void fused_moe_bf16_wgmma_up_down_acc_gemv_kernel(
-    const bf16* x, const bf16* w13, const bf16* w2, bf16* __restrict__ out,
-    const int* __restrict__ topk_ids, const float* __restrict__ topk_weights, const int top_k,
-    int M, int N, int K, int num_experts, float scaling_factor,
-    typename moe_activation::Traits<ACTIVATION>::Params activation_params) {
+template <int BN, int BK, int WARPS, int STAGES, moe_activation::Kind ACTIVATION,
+          bool BLOCKED_WEIGHTS>
+__global__ __launch_bounds__((WARPS + 1) * 32, 1) void up_activation(
+    const bf16* x, const __grid_constant__ CUtensorMap tensor_map_w13, bf16* intermediate,
+    bf16* out_to_clear, const int32_t* topk_ids, const float* topk_weights, int top_k, int N, int K,
+    int num_experts, float scaling_factor,
+    typename moe_activation::Traits<ACTIVATION>::Params activation_params, int M,
+    bool weight_eviction) {
   using Activation = moe_activation::Traits<ACTIVATION>;
   constexpr int UP_FACTOR = Activation::GATED ? 2 : 1;
-  const int K2 = N / UP_FACTOR;
-  const int N2 = K;
-
-  // Loads per warp
-  constexpr int F4_TO_BF16_RATIO = sizeof(float4) / sizeof(bf16);
-  constexpr int F2_TO_BF16_RATIO = sizeof(float2) / sizeof(bf16);
-  constexpr int BK = F4_TO_BF16_RATIO * 32;
-  // After up projection we store x in float, so each lane loads a
-  // float2 (= 4 bf16) per K2 stride in the down proj.
-  //
-  // Gated activations halve the UP width; ungated activations retain it.
-  // Extra lanes split across output rows when the K2 slice is narrow.
-  constexpr int K2_PER_BLOCK = BN / UP_FACTOR;
-  constexpr int LANES_K_DOWN = K2_PER_BLOCK / 4 < 32 ? K2_PER_BLOCK / 4 : 32;
-  constexpr int N_SPLIT_LANES = 32 / LANES_K_DOWN;
-  // bf16 elements covered per warp-stage along K2 (= 4 * LANES_K_DOWN).
-  constexpr int BK2 = 4 * LANES_K_DOWN;
-  static_assert(BK2 <= K2_PER_BLOCK, "BK2 exceeds the K2 slice produced by the activation");
-
-  const int N_STAGES_UP = K / BK;
-  constexpr int N_STAGES_DOWN = K2_PER_BLOCK / BK2;
-  static_assert(N_STAGES_DOWN > 0);
-
-  constexpr int WN = BN / WARPS;
-  // w1 and w3 are interleaved in blocks of 8 and we need
-  // results from 2 blocks to do swiglu
-  static_assert(WN % 16 == 0);
-
-  constexpr int MAX_ACC_UP = WN < AU ? WN : AU;
-  // MAX_ACC_DOWN controls how many N2 rows each group processes per outer
-  // iteration of the down loop.  The final store packs 8 bf16 (= one float4)
-  // per group per chunk, so MAX_ACC_DOWN must be at least 8 (and a multiple
-  // of 8).
-  constexpr int MAX_ACC_DOWN_RAW = AD / N_SPLIT_LANES;
-  constexpr int MAX_ACC_DOWN = MAX_ACC_DOWN_RAW < 8 ? 8 : MAX_ACC_DOWN_RAW;
-  static_assert(MAX_ACC_DOWN % 8 == 0);
-
-  const int lane_id = threadIdx.x % 32;
-  const int warp_id = threadIdx.x / 32;
-  const int32_t warpM = blockIdx.y;
-  const int32_t warpN = blockIdx.x * WARPS + warp_id;
-  int token = warpM / top_k;
-
-  const int expert_id = topk_ids[warpM];
-  // vLLM uses -1 for padded routes, including CUDA graph capture inputs.
-  if (expert_id < 0 || expert_id >= num_experts) {
+  constexpr int ROWS = BN / WARPS;
+  constexpr int VEC_ELEMS = 16 / int(sizeof(bf16));
+  constexpr int STEPS = (BK / VEC_ELEMS > 32) ? (BK / VEC_ELEMS) / 32 : 1;
+  constexpr int STEP_K = BK / STEPS;
+  constexpr int LANES = STEP_K / VEC_ELEMS;
+  constexpr int GROUPS = 32 / LANES;
+  constexpr int ACC_ROWS = ROWS / GROUPS;
+  constexpr bool WARP_SHUFFLE_EPILOGUE = (LANES < 32) && (ROWS % 16 == 0);
+  constexpr int GROUP_ROWS = 16 / GROUPS;
+  static_assert(BK == 64 || BK == 128 || BK == 256 || BK == 512);
+  static_assert(BN % WARPS == 0 && BN % 16 == 0);
+  static_assert(ROWS % GROUPS == 0 && ACC_ROWS > 0);
+  static_assert(LANES == 32 ? (ROWS % 4 == 0 && BN <= 128)
+                            : (LANES == 16 ? ROWS % 8 == 0 : ROWS % 16 == 0));
+  // DOWN can prefetch weights while UP produces the activations it will wait for.
+  cudaTriggerProgrammaticLaunchCompletion();
+  // DOWN waits for all UP blocks. Clear before any exits, even for fully masked rows.
+  if (out_to_clear) {
+    const size_t block = size_t(blockIdx.y) * gridDim.x + blockIdx.x;
+    const size_t stride = size_t(gridDim.x) * gridDim.y * blockDim.x;
+    const size_t vectors = size_t(M) * (K / 8);
+    for (size_t i = block * blockDim.x + threadIdx.x; i < vectors; i += stride)
+      reinterpret_cast<uint4*>(out_to_clear)[i] = make_uint4(0, 0, 0, 0);
+  }
+  int tile_id = blockIdx.x;
+  int route = blockIdx.y;
+  const int expert = topk_ids[route];
+  // DOWN ignores invalid routes, so their scratch rows need not be initialized.
+  if (expert < 0 || expert >= num_experts) return;
+  const int token = route / top_k;
+  const int lane = threadIdx.x % 32;
+  const int warp = threadIdx.x / 32;
+  const int block_row = tile_id * BN;
+  extern __shared__ __align__(1024) unsigned char storage[];
+  __shared__ uint64_t full[STAGES], empty[STAGES];
+  if (threadIdx.x < STAGES) {
+    init_barrier(full + threadIdx.x, 1, 0);
+    init_barrier(empty + threadIdx.x, WARPS, 0);
+  }
+  cuda::ptx::fence_proxy_async(cuda::ptx::space_shared);
+  __syncthreads();
+  const int tiles = K / BK;
+  if (warp == 0) {
+    // Small UP tiles keep the ring resident alongside enough consumer warps.
+    if (elect_sync()) {
+      const uint64_t tma_policy = tma_cache_policy(weight_eviction);
+      for (int tile = 0; tile < tiles; ++tile) {
+        const int stage = tile % STAGES;
+        if (tile >= STAGES) wait(empty + stage, ((tile / STAGES) - 1) & 1);
+        unsigned char* stage_weights_ptr = storage + stage * (BN * BK * sizeof(bf16));
+        stage_weights<BN, BK, BLOCKED_WEIGHTS>(stage_weights_ptr, &tensor_map_w13, full + stage,
+                                               block_row, tile, expert, tma_policy);
+      }
+    }
     return;
   }
 
-  const float4* x_local_vec = reinterpret_cast<const float4*>(x + token * K);
-  // The full expert bank can contain more than INT_MAX elements.
-  const float4* w13_local_vec;
-  const bf16* w2_local_vec;
-  if constexpr (BLOCKED_WEIGHTS) {
-    w13_local_vec = reinterpret_cast<const float4*>(w13 + size_t(expert_id) * N * K);
-    w2_local_vec = w2 + size_t(expert_id) * N2 * K2;
-  } else {
-    w13_local_vec =
-        reinterpret_cast<const float4*>(w13 + size_t(expert_id) * N * K + warpN * WN * K);
-    w2_local_vec = w2 + size_t(expert_id) * N2 * K2 + blockIdx.z * (N2 / Z_SPLIT) * K2 +
-                   blockIdx.x * K2_PER_BLOCK;
+  const int first_row = block_row + (warp - 1) * ROWS;
+  intermediate += size_t(route) * (N / UP_FACTOR) + first_row / UP_FACTOR;
+  float acc[ACC_ROWS] = {};
+  const int lane_k = (lane % LANES) * VEC_ELEMS;
+  const int base_chunk = lane_k / 64;
+  const int col_bytes = (lane_k % 64) * int(sizeof(bf16));
+  for (int tile = 0; tile < tiles; ++tile) {
+    const int stage = tile % STAGES;
+    const unsigned char* stage_weights_ptr = storage + stage * (BN * BK * sizeof(bf16));
+    const int base_k = tile * BK + lane_k;
+    // Input loads are independent of TMA's ready barrier; prefetch all steps before waiting.
+    InputVec xv_buf[STEPS];
+    for (int s = 0; s < STEPS; ++s) {
+      const int k = base_k + s * STEP_K;
+      xv_buf[s] = InputVec::load(x + size_t(token) * K + k);
+    }
+    wait(full + stage, (tile / STAGES) & 1);
+    for (int step = 0; step < STEPS; ++step) {
+      const InputVec& xv = xv_buf[step];
+      const int chunk = step * (STEP_K / 64) + base_chunk;
+      for (int n = 0; n < ACC_ROWS; ++n) {
+        const int local_row = WARP_SHUFFLE_EPILOGUE
+                                  ? (warp - 1) * ROWS + (n / GROUP_ROWS) * 16 +
+                                        (lane / LANES) * GROUP_ROWS + n % GROUP_ROWS
+                                  : (warp - 1) * ROWS + (lane / LANES) * ACC_ROWS + n;
+        const int offset = (chunk * BN + local_row) * 128 + col_bytes;
+        const uint4 wv = *reinterpret_cast<const uint4*>(stage_weights_ptr + swizzle<3>(offset));
+        acc[n] += xv.dot(wv);
+      }
+    }
+    __syncwarp();
+    if (lane == 0) arrive(empty + stage, 1);
   }
-
-  // lane_id is decomposed as
-  //   group_id     = lane_id / LANES_K_DOWN   in [0, N_SPLIT_LANES)
-  //   lane_in_grp  = lane_id % LANES_K_DOWN   in [0, LANES_K_DOWN)
-  // Lanes with the same group_id cooperate on a K2-reduction across
-  // LANES_K_DOWN lanes; different groups handle disjoint slices of N2.
-  const int group_id = lane_id / LANES_K_DOWN;
-  const int lane_in_grp = lane_id % LANES_K_DOWN;
-
-  float acc[MAX_ACC_UP];
-  __shared__ float4 x2[K2_PER_BLOCK / 4];
-
-  constexpr int SMEM_COLS = K2_PER_BLOCK;
-  constexpr int SMEM_WARP_ROWS = MAX_ACC_DOWN * N_SPLIT_LANES;
-  constexpr int SMEM_WARP_OFF = SMEM_WARP_ROWS * SMEM_COLS;
-  constexpr int SMEM_ROWS = SMEM_WARP_ROWS * WARPS;
-  constexpr int SMEM_SIZE = SMEM_ROWS * SMEM_COLS;
-  // Total N2 rows owned by this block (across all (warp, group) outputs).
-  const int BN2 = N2 / Z_SPLIT;
-  extern __shared__ __align__(1024) uint8_t sh[];
-  bf16* w2_smem = reinterpret_cast<bf16*>(sh);
-  bf16* result = w2_smem + 2 * SMEM_SIZE;
-  const float2* w2_local_smem = reinterpret_cast<float2*>(w2_smem + warp_id * SMEM_WARP_OFF);
-  int load_stage = 0;
-  int smem_stage = 0;
-  constexpr int COPY_ELEMENTS = WARPS * 32 * F4_TO_BF16_RATIO;
-  static_assert(SMEM_SIZE % COPY_ELEMENTS == 0);
-  int weight_base = 0;
-  if constexpr (BLOCKED_WEIGHTS) {
-    const int first_k = (threadIdx.x * F4_TO_BF16_RATIO) % SMEM_COLS;
-    const int first_row = (threadIdx.x * F4_TO_BF16_RATIO) / SMEM_COLS;
-    const int weight_row = blockIdx.z * (N2 / Z_SPLIT) + first_row;
-    const int weight_col = blockIdx.x * K2_PER_BLOCK + first_k;
-    weight_base = (weight_col / DOWN_WEIGHT_BLOCK_K * N2 + weight_row) * DOWN_WEIGHT_BLOCK_K +
-                  weight_col % DOWN_WEIGHT_BLOCK_K;
+  for (int n = 0; n < ACC_ROWS; ++n) {
+    for (int delta = LANES / 2; delta > 0; delta /= 2)
+      acc[n] += __shfl_xor_sync(0xffffffff, acc[n], delta, LANES);
   }
-  auto load_w2 = [&](int acc_idx) {
-    if constexpr (BLOCKED_WEIGHTS) {
-      // Hoist the blocked address calculation; each iteration adds whole rows or K blocks.
-#pragma unroll
-      for (int j = 0; j < SMEM_SIZE / COPY_ELEMENTS; ++j) {
-        int row_offset = j * COPY_ELEMENTS / SMEM_COLS;
-        int col_offset = j * COPY_ELEMENTS % SMEM_COLS;
-        int smem_off = load_stage * SMEM_SIZE + threadIdx.x * F4_TO_BF16_RATIO + j * COPY_ELEMENTS;
-        int gmem_off = weight_base + (acc_idx + row_offset) * DOWN_WEIGHT_BLOCK_K + col_offset * N2;
-        uint32_t smem = __cvta_generic_to_shared(w2_smem + smem_off);
-        CP_ASYNC_CG(smem, w2_local_vec + gmem_off, 16);
-      }
-    } else {
-      for (int i = threadIdx.x * F4_TO_BF16_RATIO; i < SMEM_SIZE;
-           i += blockDim.x * F4_TO_BF16_RATIO) {
-        int k_off = i % SMEM_COLS;
-        int r = i / SMEM_COLS;
-        int n_off = (r + acc_idx) * K2;
-        int n_off_smem = r * SMEM_COLS;
-
-        int smem_off = (load_stage * SMEM_SIZE + n_off_smem + k_off);
-        int gmem_off = n_off + k_off;
-        uint32_t smem = __cvta_generic_to_shared(w2_smem + smem_off);
-        CP_ASYNC_CG(smem, w2_local_vec + gmem_off, 16);
-      }
+  const float routing_scale = topk_weights[route] * scaling_factor;
+  if constexpr (!WARP_SHUFFLE_EPILOGUE) {
+    __shared__ float partial[BN];
+    for (int n = 0; n < ACC_ROWS; ++n) {
+      if (lane % LANES == 0) partial[(warp - 1) * ROWS + (lane / LANES) * ACC_ROWS + n] = acc[n];
     }
-    load_stage ^= 1;
-    CP_ASYNC_COMMIT_GROUP();
-  };
-  // W2 is prescheduled so that we have more bytes in flight
-  load_w2(0);
-  if (SMEM_ROWS < BN2) load_w2(SMEM_ROWS);
-
-  for (int acc_idx = 0; acc_idx < WN; acc_idx += MAX_ACC_UP) {
-    memset(acc, 0, sizeof(acc));
-    for (int compute_stage = 0; compute_stage < N_STAGES_UP; compute_stage += 1) {
-      int k_off = compute_stage * 32 + lane_id;
-      const float4 x_val = x_local_vec[k_off];
-      for (int n = 0; n < MAX_ACC_UP; n++) {
-        // K is vector-aligned; divide the stride before forming each row offset.
-        int offset;
-        if constexpr (BLOCKED_WEIGHTS) {
-          int row = warpN * WN + acc_idx + n;
-          constexpr int BLOCK_VECS = 64 / F4_TO_BF16_RATIO;
-          offset = (k_off / BLOCK_VECS * N + row) * BLOCK_VECS + k_off % BLOCK_VECS;
-        } else {
-          offset = (acc_idx + n) * (K / F4_TO_BF16_RATIO) + k_off;
-        }
-        const float4 w13_val = w13_local_vec[offset];
-        acc[n] += vec_fma_bf16_bf16(x_val, w13_val);
-      }
-    }
-    for (int i = 0; i < MAX_ACC_UP; i++) {
-      float local_sum = acc[i];
-      float warp_sum = reduce_sum_bfly(local_sum);
-      acc[i] = warp_sum;
-    }
-
-    constexpr int ACC_PER_RESULT = 4 * UP_FACTOR;
-    constexpr int RES_PER_WARP = MAX_ACC_UP / ACC_PER_RESULT;
-    const float topk_scale = topk_weights[warpM] * scaling_factor;
-
-#pragma unroll
-    for (int i = 0; i < RES_PER_WARP; i++) {
-      // A bit hacky way but others look like dynamic indexing to the compiler
-      // and it spills to local
-      if (lane_id == i) {
-        float4 activated;
+    // The producer has exited; only consumer warps exchange the gate/up sums.
+    asm volatile("bar.sync 1, %0;" ::"n"(WARPS * 32) : "memory");
+    if (warp == 1) {
+      for (int i = lane; i < BN / UP_FACTOR; i += 32) {
+        float value;
         if constexpr (Activation::GATED) {
-          // Gate and value rows are interleaved in groups of eight.
-          const int x_idx = (i / 2) * 16 + (i % 2) * 4;
-          const int w_idx = x_idx + 8;
-          activated.x =
-              moe_activation::apply<Activation>(acc[x_idx], acc[w_idx], activation_params);
-          activated.y =
-              moe_activation::apply<Activation>(acc[x_idx + 1], acc[w_idx + 1], activation_params);
-          activated.z =
-              moe_activation::apply<Activation>(acc[x_idx + 2], acc[w_idx + 2], activation_params);
-          activated.w =
-              moe_activation::apply<Activation>(acc[x_idx + 3], acc[w_idx + 3], activation_params);
+          const int gate = (i / 8) * 16 + i % 8;
+          value = moe_activation::apply<Activation>(partial[gate], partial[gate + 8],
+                                                    activation_params);
         } else {
-          activated.x = moe_activation::apply<Activation>(acc[i * 4], activation_params);
-          activated.y = moe_activation::apply<Activation>(acc[i * 4 + 1], activation_params);
-          activated.z = moe_activation::apply<Activation>(acc[i * 4 + 2], activation_params);
-          activated.w = moe_activation::apply<Activation>(acc[i * 4 + 3], activation_params);
+          value = moe_activation::apply<Activation>(partial[i], activation_params);
         }
-        activated.x *= topk_scale;
-        activated.y *= topk_scale;
-        activated.z *= topk_scale;
-        activated.w *= topk_scale;
-        x2[(warp_id * WN + acc_idx) / ACC_PER_RESULT + i] = activated;
+        intermediate[i] = bf16(value * routing_scale);
+      }
+    }
+  } else {
+    using StoreVec = std::conditional_t<GROUP_ROWS == 8, uint4, uint2>;
+    for (int i = 0; i < ROWS / 16; ++i) {
+      __align__(sizeof(StoreVec)) bf16 packed[GROUP_ROWS];
+      for (int j = 0; j < GROUP_ROWS; ++j) {
+        float value;
+        if constexpr (Activation::GATED) {
+          // Gate/up rows are interleaved in groups of eight across the two warp halves.
+          const float up = __shfl_xor_sync(0xffffffff, acc[i * GROUP_ROWS + j], 16);
+          value = moe_activation::apply<Activation>(acc[i * GROUP_ROWS + j], up, activation_params);
+        } else {
+          value = moe_activation::apply<Activation>(acc[i * GROUP_ROWS + j], activation_params);
+        }
+        packed[j] = bf16(value * routing_scale);
+      }
+      if (lane % LANES == 0 && (!Activation::GATED || lane < 16)) {
+        const int offset = i * (16 / UP_FACTOR) + (lane / LANES) * GROUP_ROWS;
+        *reinterpret_cast<StoreVec*>(intermediate + offset) =
+            *reinterpret_cast<const StoreVec*>(packed);
       }
     }
   }
-  __syncthreads();
-  float acc2[MAX_ACC_DOWN];
-  bf16 acc2_bf16[MAX_ACC_DOWN];
-  // Linearised (warp, group) id; identifies which MAX_ACC_DOWN rows of the
-  // current SMEM_ROWS-row slab chunk this lane owns.
-  const int gi = warp_id * N_SPLIT_LANES + group_id;
-  for (int slab_row = 0; slab_row < BN2; slab_row += SMEM_ROWS) {
-    memset(acc2, 0, sizeof(acc2));
-    if (slab_row + SMEM_ROWS < BN2) {
-      CP_ASYNC_WAIT_GROUP(1);
-    } else {
-      CP_ASYNC_WAIT_GROUP(0);
-    }
-    __syncthreads();
+}
 
-    for (int compute_stage = 0; compute_stage < N_STAGES_DOWN; compute_stage += 1) {
-      int k_off = compute_stage * LANES_K_DOWN + lane_in_grp;
-      float4 x_val = x2[k_off];
-#pragma unroll
-      for (int n = 0; n < MAX_ACC_DOWN; n++) {
-        int n_off = (group_id * MAX_ACC_DOWN + n) * SMEM_COLS;
-        int smem_off = smem_stage * SMEM_SIZE + n_off + k_off * F2_TO_BF16_RATIO;
-        const float2 w2_val = w2_local_smem[smem_off / F2_TO_BF16_RATIO];
-
-        acc2[n] += vec_fma_fp32_bf16(x_val, w2_val);
-      }
-    }
-    __syncthreads();
-    smem_stage ^= 1;
-    if (slab_row + 2 * SMEM_ROWS < BN2) load_w2(slab_row + 2 * SMEM_ROWS);
-    for (int i = 0; i < MAX_ACC_DOWN; i++) {
-      acc2_bf16[i] = reduce_sum_bfly<LANES_K_DOWN>(acc2[i]);
-    }
-#pragma unroll
-    for (int i = 0; i < MAX_ACC_DOWN / 8; i++) {
-      if (lane_in_grp == i) {
-        const int row = slab_row + gi * MAX_ACC_DOWN + i * 8;
-        *reinterpret_cast<float4*>(result + row) = *reinterpret_cast<float4*>(&acc2_bf16[i * 8]);
-      }
-    }
+template <int BK, int BN, int WARPS, int STAGES, bool BLOCKED_WEIGHTS>
+__global__ __launch_bounds__((WARPS + 1) * 32, 1) void down_reduce(
+    const bf16* intermediate, const __grid_constant__ CUtensorMap tensor_map_w2, bf16* out,
+    const int32_t* topk_ids, int top_k, int N, int K, int num_experts, bool weight_eviction) {
+  static_assert(BN == 64 || BN == 128 || BN == 256);
+  constexpr int ROWS = BK / WARPS;
+  constexpr int VEC_ELEMS = 16 / int(sizeof(bf16));
+  // Match lane groups to the valid columns, keeping 16-byte reads per lane.
+  constexpr int LANES = BN / VEC_ELEMS;
+  constexpr int GROUPS = 32 / LANES;
+  static_assert(BK % WARPS == 0 && ROWS % GROUPS == 0 && ROWS > 0 && BK % 16 == 0);
+  int tile_id = blockIdx.x;
+  int route = blockIdx.y;
+  const int expert = topk_ids[route];
+  if (expert < 0 || expert >= num_experts) return;
+  const int lane = threadIdx.x % 32;
+  const int warp = threadIdx.x / 32;
+  const int first_row = tile_id * BK;
+  const int tiles = (N + BN - 1) / BN;
+  extern __shared__ __align__(1024) unsigned char storage[];
+  __shared__ uint64_t full[STAGES], empty[STAGES];
+  __shared__ __align__(16) bf16 result[BK];
+  if (threadIdx.x < STAGES) {
+    init_barrier(full + threadIdx.x, 1, 0);
+    init_barrier(empty + threadIdx.x, WARPS, 0);
   }
-
   cuda::ptx::fence_proxy_async(cuda::ptx::space_shared);
   __syncthreads();
-  if (warp_id == 0 && elect_sync()) {
-    cuda::ptx::cp_reduce_async_bulk(cuda::ptx::space_global, cuda::ptx::space_shared,
-                                    cuda::ptx::op_add, out + token * K + blockIdx.z * (K / Z_SPLIT),
-                                    result, (K / Z_SPLIT) * sizeof(__nv_bfloat16));
 
+  if (warp == 0) {
+    // This warp only stages weights. It can fill the ring before UP finishes.
+    if (elect_sync()) {
+      const uint64_t tma_policy = tma_cache_policy(weight_eviction);
+      for (int tile = 0; tile < tiles; ++tile) {
+        const int stage = tile % STAGES;
+        if (tile >= STAGES) wait(empty + stage, ((tile / STAGES) - 1) & 1);
+        unsigned char* stage_weights_ptr = storage + stage * (BK * BN * sizeof(bf16));
+        if (BLOCKED_WEIGHTS && N % 64 == 0)
+          stage_weights<BK, BN, true>(stage_weights_ptr, &tensor_map_w2, full + stage, first_row,
+                                      tile, expert, tma_policy);
+        else
+          stage_weights<BK, BN, false>(stage_weights_ptr, &tensor_map_w2, full + stage, first_row,
+                                       tile, expert, tma_policy);
+      }
+    }
+  } else {
+    // Only consumers access activations, after the PDL dependency is satisfied.
+    cudaGridDependencySynchronize();
+    const int consumer = warp - 1;
+    const bf16* hidden = intermediate + size_t(route) * N;
+    float acc[ROWS / GROUPS] = {};
+    const int k = (lane % LANES) * VEC_ELEMS;
+    const int chunk = k / 64;
+    const int col_bytes = (k % 64) * int(sizeof(bf16));
+    for (int tile = 0; tile < tiles; ++tile) {
+      const int stage = tile % STAGES;
+      const int column = tile * BN + k;
+      const unsigned char* stage_weights_ptr = storage + stage * (BK * BN * sizeof(bf16));
+      // Start activation loads before waiting for the matching TMA weight tile.
+      InputVec xv{};
+      if (column < N) xv = InputVec::load(hidden + column);
+      wait(full + stage, (tile / STAGES) & 1);
+      if (column < N) {
+        for (int n = 0; n < ROWS / GROUPS; ++n) {
+          const int local_row = consumer * ROWS + n * GROUPS + lane / LANES;
+          const int offset = (chunk * BK + local_row) * 128 + col_bytes;
+          const uint4 packed =
+              *reinterpret_cast<const uint4*>(stage_weights_ptr + swizzle<3>(offset));
+          acc[n] += xv.dot(packed);
+        }
+      }
+      // Each consumer warp releases its rows only after all its shared reads finish.
+      __syncwarp();
+      if (lane == 0) arrive(empty + stage, 1);
+    }
+    for (int n = 0; n < ROWS / GROUPS; ++n) {
+      float value = acc[n];
+      for (int delta = LANES / 2; delta > 0; delta /= 2)
+        value += __shfl_xor_sync(0xffffffff, value, delta, LANES);
+      if (lane % LANES == 0) result[consumer * ROWS + n * GROUPS + lane / LANES] = bf16(value);
+    }
+  }
+  cuda::ptx::fence_proxy_async(cuda::ptx::space_shared);
+  __syncthreads();
+  if (warp == 1 && elect_sync()) {
+    cuda::ptx::cp_reduce_async_bulk(cuda::ptx::space_global, cuda::ptx::space_shared,
+                                    cuda::ptx::op_add, out + size_t(route / top_k) * K + first_row,
+                                    result, BK * sizeof(bf16));
     cuda::ptx::cp_async_bulk_commit_group();
     asm volatile("cp.async.bulk.wait_group.read 0;" ::: "memory");
   }
 }
 
-template <int BN, int WARPS, int Z_SPLIT, moe_activation::Kind ACTIVATION,
-          bool BLOCKED_WEIGHTS = false>
-bool launch_fused_moe_kernel_up_down_acc_gemv(
-    const bf16* x, bf16* w, bf16* w2, bf16* out, const int* topk_ids, const float* topk_weights,
-    const int top_k, int M, int N, int K, int num_experts, float scaling_factor,
-    typename moe_activation::Traits<ACTIVATION>::Params activation_params, cudaStream_t stream) {
-  constexpr int UP_FACTOR = moe_activation::Traits<ACTIVATION>::GATED ? 2 : 1;
-  constexpr int K2_PER_BLOCK = BN / UP_FACTOR;
-  constexpr int LANES_K_DOWN = K2_PER_BLOCK / 4 < 32 ? K2_PER_BLOCK / 4 : 32;
-  constexpr int N_SPLIT_LANES = 32 / LANES_K_DOWN;
-
-  constexpr int MAX_ACC_DOWN_RAW = AD / N_SPLIT_LANES;
-  constexpr int MAX_ACC_DOWN = MAX_ACC_DOWN_RAW < 8 ? 8 : MAX_ACC_DOWN_RAW;
-
-  constexpr int SMEM_COLS = K2_PER_BLOCK;
-  constexpr int SMEM_ROWS = MAX_ACC_DOWN * N_SPLIT_LANES * WARPS;
-  constexpr int SMEM_SIZE = SMEM_ROWS * SMEM_COLS;
-  constexpr int STAGES = 2;
-  const int smem_size = sizeof(bf16) * (STAGES * SMEM_SIZE + K / Z_SPLIT);
-  if (smem_size + sizeof(float4) * (K2_PER_BLOCK / 4) > SM90_MAX_SMEM) {
-    fprintf(stderr,
-            "fused_moe gemv: BN=%d WARPS=%d requires %d bytes of "
-            "shared memory but SM90 max is %zu — skipping launch\n",
-            BN, WARPS, smem_size, SM90_MAX_SMEM);
+template <bool BLOCKED_WEIGHTS, int WARPS, int STAGES, typename Up, typename Down, typename Params>
+bool launch(Up up, Down down, int bn, int up_bk, int bk, int down_bn, const bf16* x, bf16* w1,
+            bf16* w2, bf16* out, bf16* intermediate, const int* ids, const float* weights,
+            int top_k, int m, int n, int k, int i, int experts, float scale, Params params,
+            bool clear_output, bool weight_eviction, cudaStream_t stream) {
+  if (int64_t(m) * top_k > 65535 || k % up_bk || k % bk || n % bn) return false;
+  CUtensorMap up_map{}, down_map{};
+  auto encode = [&](CUtensorMap* map, bf16* weight, int rows, int cols, int tile_rows,
+                    int tile_cols) {
+    if constexpr (BLOCKED_WEIGHTS) {
+      return encode_bf16_weight_map(map, weight, experts, rows, cols, tile_rows, tile_cols);
+    } else {
+      return encode_bf16_weight_map_row_major(map, weight, experts, rows, cols, tile_rows);
+    }
+  };
+  if (!encode(&up_map, w1, n, k, bn, up_bk) ||
+      !(i % 64 == 0 ? encode(&down_map, w2, k, i, bk, down_bn)
+                    : encode_bf16_weight_map_row_major(&down_map, w2, experts, k, i, bk)))
     return false;
-  }
-  if (K > 0 && K % 256 == 0 && BN <= N && N % BN == 0 && K % (Z_SPLIT * SMEM_ROWS) == 0) {
-    if (int64_t(M) * top_k > 65535) return false;
-    dim3 dimBlock(32 * WARPS, 1, 1);
-    dim3 dimGrid(std::ceil((float)N / (BN)), M * top_k, Z_SPLIT);
-    auto kernel = fused_moe_bf16_wgmma_up_down_acc_gemv_kernel<BN, WARPS, Z_SPLIT, ACTIVATION,
-                                                               BLOCKED_WEIGHTS>;
-    // N must be divisible by BN, so only narrow tactics need smaller K blocks.
-    if constexpr (BLOCKED_WEIGHTS && K2_PER_BLOCK < 64) {
-      if ((N / UP_FACTOR) % 64 != 0)
-        kernel =
-            fused_moe_bf16_wgmma_up_down_acc_gemv_kernel<BN, WARPS, Z_SPLIT, ACTIVATION, true, 32>;
-    }
-    if constexpr (BLOCKED_WEIGHTS && K2_PER_BLOCK < 32) {
-      if ((N / UP_FACTOR) % 32 != 0)
-        kernel =
-            fused_moe_bf16_wgmma_up_down_acc_gemv_kernel<BN, WARPS, Z_SPLIT, ACTIVATION, true, 16>;
-    }
-    if constexpr (BLOCKED_WEIGHTS && K2_PER_BLOCK < 16) {
-      if ((N / UP_FACTOR) % 16 != 0)
-        kernel =
-            fused_moe_bf16_wgmma_up_down_acc_gemv_kernel<BN, WARPS, Z_SPLIT, ACTIVATION, true, 8>;
-    }
-    gpuErrchk(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
-    kernel<<<dimGrid, dimBlock, smem_size, stream>>>(x, w, w2, out, topk_ids, topk_weights, top_k,
-                                                     M, N, K, num_experts, scaling_factor,
-                                                     activation_params);
-    gpuErrchk(cudaGetLastError());
-    return true;
-  }
-  return false;
+
+  const int up_bytes = bn * up_bk * STAGES * sizeof(bf16);
+  const int down_bytes = bk * down_bn * STAGES * sizeof(bf16);
+  gpuErrchk(cudaFuncSetAttribute(up, cudaFuncAttributeMaxDynamicSharedMemorySize, up_bytes));
+  gpuErrchk(cudaFuncSetAttribute(down, cudaFuncAttributeMaxDynamicSharedMemorySize, down_bytes));
+  cudaLaunchConfig_t config{};
+  config.gridDim = dim3(n / bn, m * top_k);
+  config.blockDim = dim3((WARPS + 1) * 32);
+  config.dynamicSmemBytes = up_bytes;
+  config.stream = stream;
+  gpuErrchk(cudaLaunchKernelEx(&config, up, x, up_map, intermediate, clear_output ? out : nullptr,
+                               ids, weights, top_k, n, k, experts, scale, params, m,
+                               weight_eviction));
+  cudaLaunchAttribute attr{};
+  attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attr.val.programmaticStreamSerializationAllowed = 1;
+  config.gridDim = dim3(k / bk, m * top_k);
+  config.dynamicSmemBytes = down_bytes;
+  config.attrs = &attr;
+  config.numAttrs = 1;
+  gpuErrchk(cudaLaunchKernelEx(&config, down, intermediate, down_map, out, ids, top_k, i, k,
+                               experts, weight_eviction));
+  return true;
 }
+
+}  // namespace moe_gemv

@@ -13,13 +13,35 @@ FUSED_MOE_VARIANTS = (
     "w8a8",
     "w8a8_persistent",
     "bf16_gemv",
-    "bf16_sm100",
-    "bf16_sm100_tmem",
-    "bf16_sm100_tmem_persistent",
     "bf16_sm100_persistent",
-    "bf16_sm100_gmem",
     "bf16_sm100_gmem_persistent",
 )
+
+GEMV_MAX_BATCH_SIZE = 16
+GEMV_MAX_ROUTES = 65535  # One route per grid.y index in both projections.
+
+# The two projections are compiled independently and paired at launch.
+GEMV_UP_TILES = (
+    (64, 64),
+    (32, 128),
+    (64, 128),
+    (16, 256),
+    (32, 256),
+    (64, 256),
+    (16, 512),
+    (32, 512),
+)
+GEMV_DOWN_TILES = (
+    (32, 64),
+    (64, 64),
+    (128, 64),
+    (16, 128),
+    (32, 128),
+    (64, 128),
+    (16, 256),
+    (32, 256),
+)
+
 
 KernelArgs = dict[str, int | bool]
 
@@ -39,7 +61,7 @@ def get_fused_moe_configs(
     dtypes raise ValueError.
 
     Pass each dictionary directly as the wrapper's ``config`` argument. It
-    includes the flags selecting persistent, SM100, SMEM/TMEM/GMEM variants.
+    includes the flags selecting persistent, SM100, SMEM/GMEM variants.
     GEMV uses a separate wrapper and routing inputs, so it is not included.
     Enumeration does not compile kernels or inspect the current GPU. K/N
     divisibility, shared memory and compiled-kernel availability still need
@@ -71,7 +93,6 @@ def get_fused_moe_configs(
             flags.update(
                 sm100=arch == 103,
                 gmem="gmem" in kernel,
-                tmem="tmem" in kernel,
                 gated=gated,
             )
             flags["activation"] = kind
@@ -89,28 +110,29 @@ def kernel_config_permutations(
         raise ValueError(f"Unknown fused MoE kernel: {kernel}")
     if kernel == "bf16_gemv":
         return [
-            {"block_n": bn, "warp_n": wn, "z_split": z}
-            for bn, wn in product((16, 32, 64, 128, 256, 512), (1, 2, 4, 8, 16))
-            if bn // wn >= 16 and not (bn == 512 and wn == 16)
-            for z in (1, 2, 4)
+            {
+                "block_n": bn,
+                "warp_n": 4,
+                "block_k": bk,
+                "up_block_k": up_bk,
+                "down_block_n": down_bn,
+                "stages": 2,
+            }
+            for (bn, up_bk), (bk, down_bn) in product(GEMV_UP_TILES, GEMV_DOWN_TILES)
         ]
 
     sm100 = kernel.startswith("bf16_sm100")
     gmem = "gmem" in kernel
-    smem = sm100 and not gmem and "tmem" not in kernel
     block_ms: tuple[int, ...]
     if sm100:
-        tiles = [(64, 4), (128, 4), (256, 4)]
-        if "tmem" in kernel:
-            tiles = [(64, 4), (128, 4)]
-        if gmem:
-            tiles = [(0, 4)]
-        block_ms = (64, 128, 256) if gmem or smem else (64, 128)
+        tiles = [(0, 4)] if gmem else [(64, 4), (128, 4), (256, 4)]
+        block_ms = (8, 64, 128, 256)
     else:
         persistent = kernel.endswith("_persistent")
         tiles = [(32, 8), (64, 8)] if persistent else [(32, 8), (64, 8), (64, 4)]
         block_ms = tuple(range(16, 129, 16) if persistent else range(8, 129, 8))
 
+    max_stages = {8: 6, 256: 7} if sm100 else {}
     configs: list[KernelArgs] = [
         {
             "block_m": bm,
@@ -119,17 +141,15 @@ def kernel_config_permutations(
             **({"stages": stages} if include_stages else {}),
         }
         for (bn, wn), bm in product(tiles, block_ms)
-        for stages in (
-            range(1, 8 if sm100 and bm == 256 else 6) if include_stages else (1,)
-        )
+        for stages in (range(1, max_stages.get(bm, 5) + 1) if include_stages else (1,))
     ]
-    if kernel == "w8a8_persistent" or gmem or smem:
+    if kernel == "w8a8_persistent" or sm100:
         configs = [
             {**config, "red_store": red_store}
             for config, red_store in product(configs, (False, True))
             if not gmem or config.get("stages", 1) <= 6 or red_store
         ]
-    if smem:
+    if sm100 and not gmem:
         configs = [
             {**config, "clusters": 2 if config["block_m"] == 256 else 1}
             for config in configs
@@ -137,7 +157,7 @@ def kernel_config_permutations(
     if gmem:
         configs = [
             {**config, "clusters": clusters}
-            for config, clusters in product(configs, (1, 2, 4, 8, 16))
+            for config, clusters in product(configs, (1, 2, 4))
             if config["block_m"] != 256 or clusters >= 2
         ]
         configs = [
@@ -149,10 +169,7 @@ def kernel_config_permutations(
             for config, weight_eviction, epilogue_warps in product(
                 configs, (False, True), (4, 8)
             )
-        ]
-        configs = [
-            {**config, "producer_warps": warps}
-            for config, warps in product(configs, (4, 8))
+            if config["block_m"] != 8 or epilogue_warps == 4
         ]
     return configs
 
@@ -183,21 +200,19 @@ def _kernel_arg_permutations(
 def supports_shape(config: KernelArgs, k: int, n: int) -> bool:
     if config.get("gemv", False):
         # GEMV's block_n is the whole UP tile; warp_n partitions it into warps.
-        return k % 256 == 0 and n >= config["block_n"] and n % config["block_n"] == 0
+        return (
+            k % config["up_block_k"] == 0
+            and k % config["block_k"] == 0
+            and n % config["block_n"] == 0
+        )
     if config.get("gmem", False):
         groups = config["clusters"] // (2 if config["block_m"] == 256 else 1)
-        barrier_groups = (
-            groups // 2 if config.get("cluster_fallback", False) else groups
-        )
         return (
-            (n + 255) // 256 >= groups
-            and k % (256 * groups) == 0
-            and n <= 64 * 256 * barrier_groups
+            config["clusters"] in (1, 2, 4)
+            and (n + 255) // 256 >= groups
+            and k % 128 == 0
         )
     tile_n = config["block_n"] * config["warp_n"]
     if config.get("sm100", False):
-        if not config.get("tmem", False):
-            return tile_n <= (n + 255) // 256 * 256
-        if n % 256:
-            return config["block_n"] == 64
+        return tile_n <= (n + 255) // 256 * 256
     return n >= tile_n and n % tile_n == 0

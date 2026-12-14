@@ -12,7 +12,12 @@ bool run(TensorView input, TensorView w1, TensorView w2_tensor,
          Optional<TensorView> down_scale, Optional<TensorView> scratch,
          Optional<TensorView> completion,
          int64_t topk, int64_t pipeline_stages, double scale, double clamp,
-         bool cluster_fallback, int64_t stream_ptr, int64_t num_sm_ids) {
+         bool cluster_fallback, int64_t stream_ptr, int64_t num_sm_ids
+         {% if variant == 'bf16_gemv' %}
+         , int64_t bn, int64_t up_bk, int64_t bk, int64_t down_bn,
+         bool clear_output, bool weight_eviction
+         {% endif %}
+         ) {
   for (auto tensor : {input, w1, w2_tensor, sorted, experts, padded_count, weights, output}) {
     CHECK_INPUT(tensor);
     TVM_FFI_ICHECK_EQ(tensor.device().device_id, input.device().device_id);
@@ -51,7 +56,9 @@ bool run(TensorView input, TensorView w1, TensorView w2_tensor,
   TVM_FFI_ICHECK_LE(topk, INT_MAX);
   int M = input.size(0), K = input.size(1), N = w1.size(1), num_experts = w1.size(0);
   int top_k = topk, stages = pipeline_stages, sorted_num = sorted.numel();
+  {% if variant != 'bf16_gemv' %}
   int block_m = {{ config.BM }};
+  {% endif %}
   TVM_FFI_ICHECK_GT(M, 0);
   TVM_FFI_ICHECK_EQ(w1.size(2), K);
   TVM_FFI_ICHECK_EQ(w2_tensor.size(0), num_experts);
@@ -64,7 +71,7 @@ bool run(TensorView input, TensorView w1, TensorView w2_tensor,
   TVM_FFI_ICHECK_GT(K, 0);
   TVM_FFI_ICHECK_GT(N, 0);
   TVM_FFI_ICHECK_GT(num_experts, 0);
-  TVM_FFI_ICHECK_EQ(K % 128, 0);
+  TVM_FFI_ICHECK_EQ(K % {{ 64 if variant == "bf16_gemv" else 128 }}, 0);
   TVM_FFI_ICHECK_EQ(N % {{ 16 if variant == "bf16_gemv" else 128 }}, 0);
   {% if variant == 'bf16_gemv' %}
   TVM_FFI_ICHECK_EQ(sorted.numel(), int64_t(M) * top_k);
@@ -111,18 +118,26 @@ bool run(TensorView input, TensorView w1, TensorView w2_tensor,
   if (completion.has_value()) {
     TVM_FFI_ICHECK({{ 'true' if completion_supported else 'false' }}) << "Completion flags require Hopper persistent kernels";
     TVM_FFI_ICHECK_EQ(completion.value().dtype(), dl_int32);
+    {% if completion_supported %}
     const int split_k = std::max(1, N / {{ config.BN * config.WN or 1 }});
     TVM_FFI_ICHECK_GE(completion.value().numel(), int64_t(M) * top_k * split_k + 1);
     experts_done = static_cast<int*>(completion.value().data_ptr());
+    {% endif %}
   }
   __nv_bfloat16* scratchpad = nullptr;
-  {% if gmem %}
+  {% if gmem or variant == "bf16_gemv" %}
   TVM_FFI_ICHECK(scratch.has_value());
   TVM_FFI_ICHECK_EQ(scratch.value().dtype(), dl_bfloat16);
   TVM_FFI_ICHECK_EQ(reinterpret_cast<uintptr_t>(scratch.value().data_ptr()) % 16, 0);
+  {% if gmem %}
   TVM_FFI_ICHECK_GT(num_sm_ids, 0);
   TVM_FFI_ICHECK_LE(num_sm_ids, INT_MAX);
   TVM_FFI_ICHECK_GE(scratch.value().numel(), num_sm_ids * std::min(block_m, 128) * (N / {{ ratio }}));
+  {% else %}
+  TVM_FFI_ICHECK_GE(scratch.value().numel(), int64_t(M) * top_k * (N / {{ ratio }}));
+  {% endif %}
   scratchpad = static_cast<__nv_bfloat16*>(scratch.value().data_ptr());
   {% endif %}
+  {% if variant != "bf16_gemv" %}
   return
+  {% endif %}

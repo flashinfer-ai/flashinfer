@@ -80,7 +80,6 @@ def _case(
     offset=0,
     shared=0,
     i=256,
-    tune_stages=True,
 ):
     _arch()
     activation = SwiGLU() if activation is None else activation
@@ -107,13 +106,8 @@ def _case(
     ids = torch.topk(torch.rand(m, global_e, device="cuda"), k, dim=-1).indices.int()
     weights = torch.softmax(torch.randn(m, k, device="cuda"), dim=-1) * 1.7
     tactics = (
-        (
-            tuple(
-                replace(tactic, stages=s)
-                for s in range(1, 8 if tactic.block_m == 256 else 6)
-            )
-        )
-        if tune_stages and tactic.variant.startswith("bf16_sm100")
+        tuple(replace(tactic, stages=s) for s in range(1, 8))
+        if tactic.variant.startswith("bf16_sm100")
         else (tactic,)
     )
     allowed = set(get_colonels_tactics(_arch()))
@@ -172,11 +166,7 @@ def test_weight_order_and_repr():
 @pytest.mark.parametrize(
     "variant",
     [
-        "bf16_sm100",
         "bf16_sm100_persistent",
-        "bf16_sm100_tmem",
-        "bf16_sm100_tmem_persistent",
-        "bf16_sm100_gmem",
         "bf16_sm100_gmem_persistent",
         "bf16_gemv",
         "bf16",
@@ -192,13 +182,11 @@ def test_bf16_families(variant, activation):
         variant=variant,
         block_n=0
         if "gmem" in variant
-        else 128
-        if variant == "bf16_gemv"
         else 32
         if variant in ("bf16", "bf16_persistent") and not activation.is_gated
         else 64,
         warp_n=8 if arch == 90 and variant != "bf16_gemv" else 4,
-        stages=4 if variant == "bf16_gemv" else 1,
+        stages=2 if variant == "bf16_gemv" else 1,
     )
     layer, act, pack, reference, _ = _case(tactic, activation)
     actual = layer(act, pack)
@@ -269,7 +257,7 @@ def test_autotuning(m):
         # Only GEMV supports this narrow shape, so the cutoff leaves no tactics.
         assert not valid
         return
-    gemv = ColonelsTactic(variant="bf16_gemv", block_n=16, warp_n=1, z_split=2)
+    gemv = ColonelsTactic(variant="bf16_gemv", block_n=16, up_block_k=256, stages=2)
     assert tuple(asdict(gemv).values()) in valid
     with autotune(True, tuning_buckets=(act.num_tokens,)):
         actual = layer(act, pack)
@@ -280,11 +268,23 @@ def test_autotuning(m):
 def test_catalogue_has_all_families():
     for arch in (90, 103):
         tactics = get_colonels_tactics(arch)
-        expected = len(get_fused_moe_configs(arch, "bf16", SwiGLU())) + len(
+        expected = len(get_fused_moe_configs(arch, "bf16", SwiGLU())) + 2 * len(
             kernel_config_permutations("bf16_gemv")
         )
         assert len(tactics) == len(set(tactics)) == expected
-        assert len({t.variant for t in tactics}) == (3 if arch == 90 else 7)
+        assert {t.variant for t in tactics} == (
+            {"bf16", "bf16_persistent", "bf16_gemv"}
+            if arch == 90
+            else {"bf16_sm100_persistent", "bf16_sm100_gmem_persistent", "bf16_gemv"}
+        )
+        gemvs = [t for t in tactics if t.variant == "bf16_gemv"]
+        assert len({t.compilation_parameters() for t in gemvs}) == 1
+        assert {t.weight_eviction for t in gemvs} == {False, True}
+        if arch == 103:
+            gemms = [t for t in tactics if t.variant != "bf16_gemv"]
+            assert {t.block_m for t in gemms} == {8, 64, 128, 256}
+            assert {t.clusters for t in gemms} == {1, 2, 4}
+            assert all(t.epilogue_warps == 4 for t in gemms if t.block_m == 8)
     fp8_tactics = get_colonels_tactics(90, fp8=True)
     assert (
         len(fp8_tactics)
@@ -502,9 +502,10 @@ def test_direct_launch_buffers():
     "updates",
     [
         dict(red_store=True),
-        dict(variant="bf16_sm100_tmem", stages=2),
+        dict(block_m=8),
+        dict(variant="bf16_sm100_gmem_persistent", block_m=8, block_n=0, clusters=2),
         dict(
-            variant="bf16_sm100_gmem",
+            variant="bf16_sm100_gmem_persistent",
             block_n=0,
             clusters=2,
             weight_eviction=True,
@@ -516,7 +517,6 @@ def test_direct_launch_buffers():
             block_n=0,
             clusters=4,
             cluster_fallback=True,
-            producer_warps=8,
         ),
     ],
 )
@@ -524,10 +524,32 @@ def test_kernel_options(updates):
     if _arch() != 103:
         pytest.skip("Blackwell tactic")
     tactic = replace(ColonelsTactic(), **updates)
-    layer, act, pack, reference, _ = _case(
-        tactic, ReLU2(), i=512, tune_stages="stages" not in updates
-    )
+    layer, act, pack, reference, _ = _case(tactic, ReLU2(), i=512, h=384, m=257)
     torch.testing.assert_close(layer(act, pack), reference, rtol=0.05, atol=0.002)
+
+
+@pytest.mark.parametrize("intermediate", [256, 384, 512])
+def test_gmem_down_tile_reuse(intermediate):
+    if _arch() != 103:
+        pytest.skip("Blackwell tactic")
+    # Four, six and eight K tiles exercise sweeps shorter than, equal to and
+    # longer than the six-stage ring. The final output tile is partial.
+    tactic = ColonelsTactic(
+        variant="bf16_sm100_gmem_persistent",
+        block_m=256,
+        block_n=0,
+        clusters=4,
+        cluster_fallback=True,
+        stages=6,
+    )
+    layer, act, pack, reference, _ = _case(
+        tactic, SwiGLU(), i=intermediate, h=1152, m=5377
+    )
+    runner = layer.runners[0]
+    output = runner.forward(
+        runner.pack_inputs(act, pack), tactic=tuple(asdict(tactic).values())
+    )
+    torch.testing.assert_close(output, reference, rtol=0.05, atol=0.002)
 
 
 def test_precomputed_shared_slots_and_unpacked_weights():
@@ -565,7 +587,7 @@ def test_precomputed_shared_slots_and_unpacked_weights():
 @pytest.mark.parametrize("activation", [SwiGLU(), ReLU2(), ClampedReLU2()])
 def test_gemv_narrow_intermediate(activation):
     _arch()
-    tactic = ColonelsTactic(variant="bf16_gemv", block_n=16, warp_n=1, z_split=2)
+    tactic = ColonelsTactic(variant="bf16_gemv", block_n=16, up_block_k=256, stages=2)
     layer, act, pack, reference, _ = _case(tactic, activation, i=16, m=1)
     torch.testing.assert_close(layer(act, pack), reference, rtol=0.05, atol=0.002)
 
@@ -628,7 +650,7 @@ def test_non_power_of_two_sort_padding(block_m):
 
 def test_explicit_gemv_larger_batch():
     _arch()
-    tactic = ColonelsTactic(variant="bf16_gemv", block_n=128, warp_n=4, z_split=4)
+    tactic = ColonelsTactic(variant="bf16_gemv", block_n=32, up_block_k=512, stages=2)
     layer, act, pack, expected, _ = _case(tactic, m=17)
     torch.testing.assert_close(layer(act, pack), expected, rtol=0.05, atol=0.002)
 
@@ -641,3 +663,56 @@ def test_more_routes_than_local_experts(shared):
         ColonelsTactic(), local=1, offset=2, shared=shared
     )
     torch.testing.assert_close(layer(act, pack), expected, rtol=0.05, atol=0.002)
+
+
+@pytest.mark.parametrize("evict", [False, True])
+def test_gemv_graph_and_direct_accumulation(evict):
+    _arch()
+    tactic = ColonelsTactic(
+        variant="bf16_gemv",
+        stages=2,
+        block_n=64,
+        up_block_k=64,
+        block_k=32,
+        down_block_n=128,
+        weight_eviction=evict,
+    )
+    layer, act, pack, reference, _ = _case(tactic, h=192, i=192, m=4)
+    torch.testing.assert_close(layer(act, pack), reference, rtol=0.05, atol=0.002)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        output = layer(act, pack)
+    graph.replay()
+    torch.testing.assert_close(output, reference, rtol=0.05, atol=0.002)
+    launch = layer.runners[0].runtime.launch
+    view = pack.get_view("colonels_bf16")
+    unused = torch.empty(1, device="cuda", dtype=torch.int32)
+    args = (
+        tactic,
+        0,
+        act.hidden_states_q,
+        view["w1"],
+        view["w2"],
+        (act.topk_ids, unused, unused),
+        act.topk_weights,
+        output,
+    )
+    assert launch(*args, zero_output=False)
+    torch.testing.assert_close(output, reference * 2, rtol=0.05, atol=0.004)
+    with pytest.raises(Exception, match="scratch"):
+        launch(*args, scratch=output.new_empty(act.topk_ids.numel() * 192 - 1))
+    act.topk_ids.fill_(-1)
+    output.fill_(float("nan"))
+    graph.replay()
+    assert torch.count_nonzero(output) == 0
+
+
+def test_tile_geometry():
+    gemv = ColonelsTactic(variant="bf16_gemv", stages=2, up_block_k=64, block_k=128)
+    assert gemv.supports_shape(384, 128, True)
+    assert not gemv.supports_shape(192, 128, True)
+    assert not replace(gemv, block_n=32, up_block_k=512).supports_shape(768, 128, True)
+    gmem = ColonelsTactic(variant="bf16_sm100_gmem_persistent", block_n=0, clusters=4)
+    assert gmem.supports_shape(384, 512, True)
+    assert not gmem.supports_shape(384, 512, False)
+    assert not gmem.supports_shape(320, 512, True)

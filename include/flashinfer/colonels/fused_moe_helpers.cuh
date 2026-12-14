@@ -1155,6 +1155,44 @@ __device__ __forceinline__ void arrive_mma_leader(uint64_t* bar, int cta_rank) {
   }
 }
 
+__device__ __forceinline__ uint64_t tma_cache_policy(bool evict_first) {
+  uint64_t policy;
+  if (evict_first) {
+    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
+  } else {
+    asm volatile("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;" : "=l"(policy));
+  }
+  return policy;
+}
+
+template <int CTA_GROUP = 1>
+__device__ __forceinline__ void load_async_4d_with_policy(void* dst, void const* const src_tma_map,
+                                                          uint64_t* bar, int global_dim0_idx,
+                                                          int global_dim1_idx, int global_dim2_idx,
+                                                          int global_dim3_idx, uint64_t policy) {
+  uint64_t tma_ptr = reinterpret_cast<uint64_t>(src_tma_map);
+  uint32_t mbar_ptr = tma_barrier_address<CTA_GROUP>(bar);
+  uint32_t dst_ptr = static_cast<uint32_t>(__cvta_generic_to_shared(dst));
+
+  if constexpr (CTA_GROUP == 2) {
+    asm volatile(
+        "cp.async.bulk.tensor.4d.cta_group::2.shared::cluster.global."
+        "mbarrier::complete_tx::bytes.L2::cache_hint "
+        "[%0], [%1, {%3, %4, %5, %6}], [%2], %7;" ::"r"(dst_ptr),
+        "l"(tma_ptr), "r"(mbar_ptr), "r"(global_dim0_idx), "r"(global_dim1_idx),
+        "r"(global_dim2_idx), "r"(global_dim3_idx), "l"(policy)
+        : "memory");
+  } else {
+    asm volatile(
+        "cp.async.bulk.tensor.4d.shared::cta.global.tile."
+        "mbarrier::complete_tx::bytes.L2::cache_hint "
+        "[%0], [%1, {%3, %4, %5, %6}], [%2], %7;" ::"r"(dst_ptr),
+        "l"(tma_ptr), "r"(mbar_ptr), "r"(global_dim0_idx), "r"(global_dim1_idx),
+        "r"(global_dim2_idx), "r"(global_dim3_idx), "l"(policy)
+        : "memory");
+  }
+}
+
 __device__ __forceinline__ void expect_bytes(uint64_t* bar, uint32_t bytes) {
   uint32_t bar_ptr = static_cast<uint32_t>(__cvta_generic_to_shared(bar));
   asm volatile(
@@ -1302,6 +1340,50 @@ __device__ __forceinline__ void tmem_dealloc(const uint32_t addr, int columns) {
                "n"(CTA_GROUP));
 }
 
+template <int REGS>
+__device__ __forceinline__ void tcgen05_ld_16x256b(uint32_t addr, float (&out)[REGS]) {
+  static_assert(REGS == 8 || REGS == 16);
+  if constexpr (REGS == 8) {
+    asm volatile(
+        "tcgen05.ld.sync.aligned.16x256b.x2.b32 "
+        "{%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
+        : "=f"(out[0]), "=f"(out[1]), "=f"(out[2]), "=f"(out[3]), "=f"(out[4]), "=f"(out[5]),
+          "=f"(out[6]), "=f"(out[7])
+        : "r"(addr));
+  } else {
+    asm volatile(
+        "tcgen05.ld.sync.aligned.16x256b.x4.b32 "
+        "{%0,%1,%2,%3,%4,%5,%6,%7,"
+        "%8,%9,%10,%11,%12,%13,%14,%15}, [%16];"
+        : "=f"(out[0]), "=f"(out[1]), "=f"(out[2]), "=f"(out[3]), "=f"(out[4]), "=f"(out[5]),
+          "=f"(out[6]), "=f"(out[7]), "=f"(out[8]), "=f"(out[9]), "=f"(out[10]), "=f"(out[11]),
+          "=f"(out[12]), "=f"(out[13]), "=f"(out[14]), "=f"(out[15])
+        : "r"(addr));
+  }
+}
+
+template <int TILES, int HALF_SPLIT_OFF = TILES>
+__device__ __forceinline__ void tcgen05_ld_16x32bx2(uint32_t addr, float (&out)[TILES]) {
+  static_assert(TILES == 8 || TILES == 16);
+  if constexpr (TILES == 8) {
+    asm volatile(
+        "tcgen05.ld.sync.aligned.16x32bx2.x8.b32 "
+        "{%0,%1,%2,%3,%4,%5,%6,%7}, [%8], %9;"
+        : "=f"(out[0]), "=f"(out[1]), "=f"(out[2]), "=f"(out[3]), "=f"(out[4]), "=f"(out[5]),
+          "=f"(out[6]), "=f"(out[7])
+        : "r"(addr), "n"(HALF_SPLIT_OFF));
+  } else {
+    asm volatile(
+        "tcgen05.ld.sync.aligned.16x32bx2.x16.b32 "
+        "{%0,%1,%2,%3,%4,%5,%6,%7,"
+        "%8,%9,%10,%11,%12,%13,%14,%15}, [%16], %17;"
+        : "=f"(out[0]), "=f"(out[1]), "=f"(out[2]), "=f"(out[3]), "=f"(out[4]), "=f"(out[5]),
+          "=f"(out[6]), "=f"(out[7]), "=f"(out[8]), "=f"(out[9]), "=f"(out[10]), "=f"(out[11]),
+          "=f"(out[12]), "=f"(out[13]), "=f"(out[14]), "=f"(out[15])
+        : "r"(addr), "n"(HALF_SPLIT_OFF));
+  }
+}
+
 template <int M, int N, int CTA_GROUP = 1>
 constexpr uint32_t build_idesc() {
   static_assert(N % 16 == 0 && N >= 16 && N <= 256, "invalid N shape for MMA");
@@ -1418,6 +1500,23 @@ inline bool encode_bf16_weight_map(CUtensorMap* map, bf16* weights, int experts,
   uint64_t stride[3] = {64 * sizeof(bf16), static_cast<uint64_t>(rows) * 64 * sizeof(bf16),
                         static_cast<uint64_t>(rows) * cols * sizeof(bf16)};
   uint32_t box[4] = {64, tile_rows, tile_k / 64, 1};
+  uint32_t elem_stride[4] = {1, 1, 1, 1};
+  return get_cuTensorMapEncodeTiled()(
+             map, CUtensorMapDataType::CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 4, weights, size, stride,
+             box, elem_stride, CUtensorMapInterleave::CU_TENSOR_MAP_INTERLEAVE_NONE,
+             CUtensorMapSwizzle::CU_TENSOR_MAP_SWIZZLE_128B,
+             CUtensorMapL2promotion::CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
+             CUtensorMapFloatOOBfill::CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
+}
+
+inline bool encode_bf16_weight_map_row_major(CUtensorMap* map, bf16* weights, int experts, int rows,
+                                             int cols, uint32_t tile_rows) {
+  uint64_t size[4] = {static_cast<uint64_t>(cols), static_cast<uint64_t>(rows), 1,
+                      static_cast<uint64_t>(experts)};
+  uint64_t stride[3] = {static_cast<uint64_t>(cols) * sizeof(bf16),
+                        static_cast<uint64_t>(rows) * cols * sizeof(bf16),
+                        static_cast<uint64_t>(rows) * cols * sizeof(bf16)};
+  uint32_t box[4] = {64, tile_rows, 1, 1};
   uint32_t elem_stride[4] = {1, 1, 1, 1};
   return get_cuTensorMapEncodeTiled()(
              map, CUtensorMapDataType::CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 4, weights, size, stride,

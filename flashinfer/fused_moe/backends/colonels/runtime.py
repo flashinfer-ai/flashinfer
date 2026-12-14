@@ -11,6 +11,7 @@ from ...cute_dsl.moe_utils import (
     moe_sort,
 )
 from ....jit.colonels import gen_colonels_module
+from .catalog import GEMV_MAX_ROUTES
 
 
 @cache
@@ -65,12 +66,18 @@ def precompile_kernels(tactics, activation, arch):
 
 
 @cache
+def _load_module(variant, parameters, activation, arch):
+    # Pipeline depths and GEMV tile pairs can share one JIT or AOT module.
+    return gen_colonels_module(variant, parameters, activation, arch).build_and_load()
+
+
+@cache
 def load_kernel(tactic, activation, arch):
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError("Warm the Colonels tactic before CUDA graph capture")
-    return gen_colonels_module(
+    return _load_module(
         tactic.variant, tactic.compilation_parameters(), activation, arch
-    ).build_and_load()
+    )
 
 
 class Workspace:
@@ -138,7 +145,8 @@ def launch(
     """Launch on prepared tensors; retain buffers until this stream completes.
 
     ``routing`` is the aligned (sorted ids, expert ids, padded count) triplet;
-    GEMV uses top-k ids in its first entry. Completion flags are caller-owned,
+    GEMV uses top-k ids in its first entry and accepts optional BF16 scratch
+    with one intermediate row per route. Completion flags are caller-owned,
     including initialization and coordination with an overlapped consumer.
     """
     device = x.device
@@ -176,6 +184,13 @@ def launch(
         or weights.shape[0] != x.shape[0]
     ):
         raise ValueError("Routing weights must be FP32 [tokens, top_k]")
+    gemv = tactic.variant == "bf16_gemv"
+    if gemv:
+        if weights.numel() > GEMV_MAX_ROUTES:
+            return False
+        if scratch is None:
+            # Only live until DOWN completes on this stream (or graph replay).
+            scratch = x.new_empty((weights.numel(), w2.shape[2]))
     reads = (x, w1, w2, *routing, weights, x_scale, w1_scale, w2_scale)
     writes = (out, scratch, experts_done)
     for index, target in enumerate(writes):
@@ -201,10 +216,22 @@ def launch(
     with torch.cuda.device(device):
         major, minor = torch.cuda.get_device_capability(device)
         module = load_kernel(tactic, activation, major * 10 + minor)
-        if zero_output:
+        if zero_output and not gemv:
             out.zero_()
         if x.shape[0] == 0:
             return True
+        gemv_args = (
+            (
+                tactic.block_n,
+                tactic.up_block_k,
+                tactic.block_k,
+                tactic.down_block_n,
+                zero_output,
+                tactic.weight_eviction,
+            )
+            if gemv
+            else ()
+        )
         return module.run(
             x,
             w1,
@@ -224,4 +251,5 @@ def launch(
             tactic.cluster_fallback,
             torch.cuda.current_stream(device).cuda_stream,
             get_num_sm_ids(device.index) if "gmem" in tactic.variant else 0,
+            *gemv_args,
         )

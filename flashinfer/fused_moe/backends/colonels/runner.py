@@ -20,6 +20,7 @@ from ...api import (
 from ...runners import MoERunner, _validate_prerouted_inputs
 from ...utils import make_hybrid_bucket_mapper, map_to_hybrid_bucket
 from .activations import activation_kind
+from .catalog import GEMV_MAX_BATCH_SIZE, GEMV_MAX_ROUTES
 from .tactics import ColonelsTactic, get_colonels_tactics
 
 
@@ -88,7 +89,7 @@ class ColonelsRunner(MoERunner):
             )
         if self.config.execution.enable_pdl is True:
             warnings.warn(
-                "Colonels ignores enable_pdl=True and uses standard kernel launches.",
+                "Colonels ignores enable_pdl=True. GEMV manages its own launch dependency.",
                 stacklevel=2,
             )
         if self.config.quant.swizzled_scale_factors:
@@ -361,7 +362,9 @@ class ColonelsRunner(MoERunner):
         )
 
     def _allows_gemv(self, num_tokens):
-        return not self.automatic_tactics or num_tokens <= 16
+        return num_tokens * self.top_k <= GEMV_MAX_ROUTES and (
+            not self.automatic_tactics or num_tokens <= GEMV_MAX_BATCH_SIZE
+        )
 
     def _candidate_tactics(self, num_tokens, hidden_size):
         allow_gemv = self._allows_gemv(num_tokens)
