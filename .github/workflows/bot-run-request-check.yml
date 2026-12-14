@@ -268,10 +268,14 @@ jobs:
           REPOSITORY: ${{ github.repository }}
           PR_NUMBER: ${{ needs.resolve-pr.outputs.pr_number }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          EVENT_NAME: ${{ github.event_name }}
+          COMMENT_ACTION: ${{ github.event.action }}
         run: >-
           python3 scripts/infra/pr_checks/check_bot_run_request.py
           --repo "$REPOSITORY" --pr "$PR_NUMBER"
           --head-sha "$HEAD_SHA"
+          --event-name "$EVENT_NAME"
+          --comment-action "$COMMENT_ACTION"
 
       - name: Fail bot run request gate if workflow execution failed
         if: (failure() || cancelled()) && steps.publish.outcome != 'success'

@@ -60,13 +60,70 @@ DOC_ASSET_EXTENSIONS = (
 )
 
 
+# Non-executable repository docs, legal/attribution files, and GitHub
+# community-health metadata. Executable `.github/` trees (`workflows/`,
+# `actions/`, etc.) are excluded so CI/build changes still get full review.
+GITHUB_DOC_ROOTS = (
+    ".github/ISSUE_TEMPLATE/",
+    ".github/PULL_REQUEST_TEMPLATE/",
+    ".github/DISCUSSION_TEMPLATE/",
+)
+GITHUB_DOC_FILES = frozenset(
+    {
+        "CODEOWNERS",
+        ".github/CODEOWNERS",
+        "docs/CODEOWNERS",
+        ".github/labeler.yml",
+        ".github/labeler.yaml",
+        ".github/FUNDING.yml",
+        ".github/CITATION.cff",
+        "CITATION.cff",
+    }
+)
+REPO_DOC_NAMES = frozenset(
+    {"license", "notice", "copying", "authors", "readme", "changelog"}
+)
+CODE_EXTENSIONS = (
+    ".py",
+    ".sh",
+    ".bash",
+    ".js",
+    ".ts",
+    ".c",
+    ".cc",
+    ".cpp",
+    ".cxx",
+    ".cu",
+    ".cuh",
+    ".h",
+    ".hpp",
+    ".cmake",
+)
+
+
 def is_documentation(path) -> bool:
     if not isinstance(path, str):
         return False
     lower = path.lower()
     if lower.endswith(DOC_EXTENSIONS):
         return True
-    return path.startswith("docs/") and lower.endswith(DOC_ASSET_EXTENSIONS)
+    if path.startswith("docs/") and lower.endswith(DOC_ASSET_EXTENSIONS):
+        return True
+    if path in GITHUB_DOC_FILES:
+        return True
+    if path.startswith(GITHUB_DOC_ROOTS) and lower.endswith(
+        (".md", ".rst", ".txt", ".yml", ".yaml")
+    ):
+        return True
+    if "/" not in path or path.startswith("licenses/"):
+        base = lower.rsplit("/", 1)[-1]
+        if base in REPO_DOC_NAMES or (
+            path.startswith("licenses/") and base.endswith((".txt", ".md", ".rst"))
+        ):
+            return True
+        if any(base.startswith(f"{name}.") for name in REPO_DOC_NAMES):
+            return not base.endswith(CODE_EXTENSIONS)
+    return False
 
 
 def is_deterministic_exempt_path(path) -> bool:

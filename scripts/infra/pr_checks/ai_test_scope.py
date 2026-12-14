@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Prepare a GitHub bot test scope without executing PR code.
 
-The selection policy follows ci-bot/src/pytest_targets.py and Phase 3 of
-flashinfer-pr-screen. This public Actions adapter is stdlib-only and reads the
-trusted base checkout's GitHub CI routing instead of internal GitLab routing.
+This public Actions adapter is stdlib-only and reads the trusted base
+checkout's GitHub CI routing instead of internal CI routing.
 """
 
 import ast
@@ -119,6 +118,15 @@ def _public_prose(text, secrets=(), limit=500):
 
 class TargetSelectionError(Exception):
     """No automatic run is safe; an explicit maintainer scope is required."""
+
+
+class InferenceServiceError(TargetSelectionError):
+    """Model service authentication or availability failure (not a GPU verdict)."""
+
+    def __init__(self, message, *, category="service_unavailable", status_code=None):
+        super().__init__(message)
+        self.category = category
+        self.status_code = status_code
 
 
 class ManualScopeError(ValueError):
@@ -300,7 +308,9 @@ class InferenceHub:
 
     def complete(self, context, task):
         if not self.api_key:
-            raise TargetSelectionError("INFERENCE_API_KEY is not configured")
+            raise InferenceServiceError(
+                "INFERENCE_API_KEY is not configured", category="auth"
+            )
         payload = {
             "model": self.model,
             "max_tokens": 4000,
@@ -312,7 +322,9 @@ class InferenceHub:
         }
         if self.reasoning_effort is not None:
             payload["reasoning_effort"] = self.reasoning_effort
-        for attempt in range(3):
+        host = urlsplit(self.base_url).netloc
+        max_attempts = 4
+        for attempt in range(max_attempts):
             request = urllib.request.Request(
                 self.base_url + "/chat/completions",
                 data=json.dumps(payload).encode(),
@@ -348,22 +360,46 @@ class InferenceHub:
                     ):
                         payload.pop("temperature")
                         continue
-                if error.code not in (408, 429, 500, 502, 503, 504) or attempt == 2:
+                if error.code in (401, 403):
+                    snippet = _redact_credentials(
+                        error.read(300).decode("utf-8", "replace"), (self.api_key,)
+                    )
+                    detail = (
+                        f": {' '.join(snippet.split())[:200]}"
+                        if snippet.strip()
+                        else ""
+                    )
+                    raise InferenceServiceError(
+                        f"Inference Hub auth failed (HTTP {error.code}, host={host}, model={self.model}){detail}",
+                        category="auth",
+                        status_code=error.code,
+                    ) from None
+                if error.code in (408, 429, 500, 502, 503, 504):
+                    if attempt == max_attempts - 1:
+                        raise InferenceServiceError(
+                            f"Inference Hub returned HTTP {error.code} (host={host}, model={self.model})",
+                            category="service_unavailable",
+                            status_code=error.code,
+                        ) from None
+                else:
                     raise TargetSelectionError(
                         f"Inference Hub returned HTTP {error.code}"
                     ) from None
             except (urllib.error.URLError, TimeoutError, OSError) as error:
-                if attempt == 2:
-                    raise TargetSelectionError(
-                        "Inference Hub request failed"
+                if attempt == max_attempts - 1:
+                    raise InferenceServiceError(
+                        f"Inference Hub request failed (host={host}, model={self.model})",
+                        category="service_unavailable",
                     ) from error
             except (ValueError, KeyError, IndexError, TypeError) as error:
                 raise TargetSelectionError(
                     "Inference Hub returned invalid JSON"
                 ) from error
-            if attempt < 2:
-                time.sleep(min(2**attempt, _remaining(self.deadline, 4)))
-        raise TargetSelectionError("Inference Hub retry limit reached")
+            if attempt < max_attempts - 1:
+                time.sleep(min(2 ** (attempt + 1), _remaining(self.deadline, 8)))
+        raise InferenceServiceError(
+            "Inference Hub retry limit reached", category="service_unavailable"
+        )
 
 
 def _unconditionally_skipped(source):
@@ -479,7 +515,9 @@ class PytestTargetSelector:
 
     def select(self, pr, *, include_gpu_impact=False):
         if not self.inference.api_key:
-            raise TargetSelectionError("INFERENCE_API_KEY is not configured")
+            raise InferenceServiceError(
+                "INFERENCE_API_KEY is not configured", category="auth"
+            )
         deadline = time.monotonic() + self.timeout
         self.inference.deadline = deadline
         self.github.deadline = deadline
@@ -598,9 +636,16 @@ class PytestTargetSelector:
         candidate_set = set(candidates)
         if include_gpu_impact:
             from gpu_impact import is_non_exempt_item
-
-            # Preserve non-exempt diffs first when the gate needs to verify them.
-            changed = sorted(changed, key=lambda item: not is_non_exempt_item(item))
+        # Preserve non-exempt diffs first (for GPU impact) with deterministic tie-breaking.
+        changed = sorted(
+            changed,
+            key=lambda item: (
+                not is_non_exempt_item(item) if include_gpu_impact else False,
+                item.get("filename") or "",
+                item.get("previous_filename") or "",
+                item.get("status") or "",
+            ),
+        )
         try:
             budget = EvidenceContext(
                 pr,

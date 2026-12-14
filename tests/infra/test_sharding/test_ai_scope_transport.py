@@ -80,8 +80,25 @@ class InferenceTransportTests(unittest.TestCase):
                 self.assertRaises(scope.TargetSelectionError) as caught,
             ):
                 scope.InferenceHub("secret").complete({}, "JSON")
-            self.assertEqual(3, call.call_count)
+            self.assertEqual(4, call.call_count)
+            self.assertIsInstance(caught.exception, scope.InferenceServiceError)
+            self.assertEqual("service_unavailable", caught.exception.category)
             self.assertNotIn("secret", str(caught.exception))
+        # Auth errors (401/403) fail fast without retrying and redact credentials.
+        auth_err = urllib.error.HTTPError(
+            "https://hub.example", 403, "Forbidden", {}, io.BytesIO(b"bad key secret")
+        )
+        with (
+            patch.object(scope.urllib.request, "urlopen", side_effect=auth_err) as call,
+            patch.object(scope.time, "sleep") as sleep,
+            self.assertRaises(scope.InferenceServiceError) as caught,
+        ):
+            scope.InferenceHub("secret").complete({}, "JSON")
+        self.assertEqual((1, 0), (call.call_count, sleep.call_count))
+        self.assertEqual(
+            ("auth", 403), (caught.exception.category, caught.exception.status_code)
+        )
+        self.assertNotIn("secret", str(caught.exception))
         for value in (
             completion("not JSON"),
             completion("[]"),

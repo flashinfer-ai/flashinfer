@@ -246,9 +246,58 @@ class PrComparisonTest(unittest.TestCase):
                     "head": {"sha": pr_head if missing else stale_base},
                 }
                 err = subprocess.CalledProcessError if missing else RuntimeError
-                with working_directory(repo), self.assertRaises(err):
+                with (
+                    working_directory(repo),
+                    mock.patch("pr_checks.api_gate.time.sleep"),
+                    self.assertRaises(err),
+                ):
                     gate.scan(pr)
                 self.assertFalse((repo / "reports/public-api.json").exists())
+
+        # Fallback to refs/pull/N/head when refs/pull/N/merge is absent; reject head mismatch; retry GET only.
+        from urllib.error import HTTPError
+        from pr_checks.github_api import GitHub, GitHubError
+
+        with self.repository(sync_main=True, change_pr_api=True) as snap:
+            repo, stale_base, target, pr_head, _ = snap
+            run_git(repo, "remote", "add", "origin", str(repo))
+            run_git(repo, "update-ref", "refs/pull/3/head", pr_head)
+            run_git(repo, "checkout", "-q", "--detach", target)
+            api = mock.Mock()
+            api.request.return_value = {"object": {"sha": target}}
+            gate = Gate(api, Context("org/repo", "1", {}))
+            pr = {"number": 3, "base": {"sha": stale_base}, "head": {"sha": pr_head}}
+            with working_directory(repo), mock.patch("pr_checks.api_gate.time.sleep"):
+                report = gate.scan(pr)
+                self.assertEqual(
+                    [f["path"] for f in report["findings"]], ["flashinfer/pr_api.py"]
+                )
+                with self.assertRaisesRegex(RuntimeError, "expected"):
+                    gate.scan({**pr, "head": {"sha": stale_base}})
+
+        gh = GitHub("tok", "https://api.example")
+        gh.opener = mock.Mock()
+        gh.opener.open.side_effect = [
+            HTTPError(
+                "https://api.example/x", 502, "Bad Gateway", {}, io.BytesIO(b"{}")
+            ),
+            io.BytesIO(b'{"ok": true}'),
+        ]
+        with mock.patch("pr_checks.github_api.time.sleep"):
+            self.assertEqual(gh.request("GET", "x"), {"ok": True})
+            for err in (
+                HTTPError(
+                    "https://api.example/c", 502, "Bad Gateway", {}, io.BytesIO(b"{}")
+                ),
+                TimeoutError("read timed out"),
+            ):
+                gh.opener.open.reset_mock(side_effect=True)
+                gh.opener.open.side_effect = err
+                with self.assertRaises(GitHubError):
+                    gh.request(
+                        "POST", "repos/org/repo/issues/1/comments", {"body": "hi"}
+                    )
+                self.assertEqual(gh.opener.open.call_count, 1)
 
 
 class SignatureAndAliasTest(unittest.TestCase):

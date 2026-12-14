@@ -36,7 +36,7 @@ def comment(body, bot=False, ident=1):
     }
 
 
-ACK = "GitLab MR [!3051](https://nv/flashinfer/-/merge_requests/3051) has been created, and the CI pipeline [#84885886](https://nv/flashinfer-ci/-/pipelines/84885886) is currently running."
+ACK = "Internal MR [!3051](https://ci.example.invalid/flashinfer/-/merge_requests/3051) has been created, and the CI pipeline [#84885886](https://ci.example.invalid/flashinfer-ci/-/pipelines/84885886) is currently running."
 ADVICE = "**AI found no pytest-applicable behavior change** (PR head `3ac003a01b20`):\n\nNo CI pipeline was started. Choose test paths with `/bot run tests/<dir-or-file>`."
 
 
@@ -72,7 +72,8 @@ class GateTests(unittest.TestCase):
             "**Stacked PR** (2 of 3)\n\n" + ADVICE,
             "Invalid `/bot run` path(s): xxx",
             "@user is not authorized to trigger this CI job.",
-            "**Mirroring Failed**\n\nFailed to mirror PR to GitLab.",
+            "**Mirroring Failed**\n\nFailed to mirror PR to internal CI.",
+            "MR [!3051](https://ci.example.invalid/flashinfer/-/merge_requests/3051) trigger failed.",
             "**Warning**: Failed to sync latest changes.",
         ):
             analyze = Mock(side_effect=AssertionError("Should skip LLM"))
@@ -354,6 +355,20 @@ class DeterministicRuleTests(unittest.TestCase):
                 ],
                 "gpu_required",
             ),
+            (self._mod(".github/CODEOWNERS"), "docs_only"),
+            (
+                self._mod(
+                    ".github/CODEOWNERS",
+                    ".github/labeler.yml",
+                    ".github/ISSUE_TEMPLATE/bug_report.yml",
+                    "NOTICE",
+                    "LICENSE.deepep.txt",
+                    "licenses/LICENSE.kda-for-kda",
+                    "docs/guide.md",
+                ),
+                "docs_only",
+            ),
+            (self._mod(".github/CODEOWNERS", "csrc/foo.cu"), "gpu_required"),
         ):
             self.assertEqual(
                 expected,
@@ -362,8 +377,13 @@ class DeterministicRuleTests(unittest.TestCase):
 
         for ambiguous in (
             self._mod("flashinfer/rope.py"),
+            self._mod(".github/CODEOWNERS", "flashinfer/rope.py"),
             self._mod("flashinfer/jit/attention/modules.py"),
             self._mod(".github/workflows/pr-test.yml"),
+            self._mod(".github/actions/setup/action.yml"),
+            self._mod(".github/ISSUE_TEMPLATE/run.py"),
+            self._mod("LICENSE.py"),
+            self._mod("licenses/check.py"),
             self._mod("tests/attention/test_rope.py"),
             self._mod("csrc/experimental/foo.cu"),
             self._mod("include/flashinfer/experimental/foo.cuh"),
@@ -421,6 +441,7 @@ class TransportTests(unittest.TestCase):
         self.client.get_current_base_sha.return_value = "b" * 40
         self.client.comments.return_value = []
         self.client.shared_head.return_value = False
+        self.client.has_bot_response_success.return_value = False
         self.client.run_url.return_value = self.run_url
         self.client.get_pr_files.return_value = [
             {"filename": "README.md", "status": "modified"}
@@ -550,12 +571,51 @@ class TransportTests(unittest.TestCase):
             self.setUp()
             getattr(self.client, attr).side_effect = val
             res = gate.run_pr(self.client, 42)
-            self.assertEqual(
-                ("failure", "evidence_error"), (res.conclusion, res.reason)
-            )
-            self.assertEqual(
-                "failure", self.publisher.request.call_args.args[2]["state"]
-            )
+            self.assertEqual(("error", "evidence_error"), (res.conclusion, res.reason))
+            self.assertEqual("error", self.publisher.request.call_args.args[2]["state"])
+
+        # Preserve prior verified "Bot response found" success on evidence_error (except edit/delete).
+        self.setUp()
+        self.client.comments.side_effect = err("Comments")
+        self.client.has_bot_response_success.return_value = True
+        kept = gate.run_pr(
+            self.client, 42, event_name="issue_comment", comment_action="created"
+        )
+        self.assertEqual(
+            ("success", "preserved_bot_response"), (kept.conclusion, kept.reason)
+        )
+        self.assertEqual(0, self.publisher.request.call_count)
+        deleted = gate.run_pr(
+            self.client, 42, event_name="issue_comment", comment_action="deleted"
+        )
+        self.assertEqual(
+            ("error", "evidence_error"), (deleted.conclusion, deleted.reason)
+        )
+        self.assertEqual("error", self.publisher.request.call_args.args[2]["state"])
+
+        # Client.has_bot_response_success accepts only github-actions[bot] "Bot response found" success.
+        c = gate.Client("upstream/flashinfer")
+        c.pages = Mock(
+            return_value=[
+                {
+                    "id": 1,
+                    "context": gate.STATUS_CONTEXT,
+                    "state": "success",
+                    "description": "Bot response found",
+                    "creator": {"login": "github-actions[bot]"},
+                },
+                {
+                    "id": 2,
+                    "context": gate.STATUS_CONTEXT,
+                    "state": "success",
+                    "description": "Bot run not required",
+                    "creator": {"login": "github-actions[bot]"},
+                },
+            ]
+        )
+        self.assertFalse(c.has_bot_response_success(self.pr))
+        c.pages.return_value.pop()
+        self.assertTrue(c.has_bot_response_success(self.pr))
 
         # Expired evidence deadline still gets an independent publication budget.
         self.setUp()
@@ -569,7 +629,7 @@ class TransportTests(unittest.TestCase):
         self.client.set_status.side_effect = lambda pr, st, d, u=None, **kw: (
             observed.append(self.client.deadline) if st != "pending" else None
         )
-        self.assertEqual("failure", gate.run_pr(self.client, 42).conclusion)
+        self.assertEqual("error", gate.run_pr(self.client, 42).conclusion)
         self.assertGreater(observed[0], time.monotonic())
 
     def test_head_base_races_expected_head_and_shared_head(self):
@@ -774,6 +834,8 @@ class TransportTests(unittest.TestCase):
             "github.event.comment.user.id == 236526959",
             "<!-- flashinfer-bot:ci-bot-commands-note -->",
             '--head-sha "$HEAD_SHA"',
+            '--event-name "$EVENT_NAME"',
+            '--comment-action "$COMMENT_ACTION"',
             "(failure() || cancelled()) && steps.publish.outcome != 'success'",
         ):
             self.assertIn(req, source)
@@ -782,7 +844,6 @@ class TransportTests(unittest.TestCase):
             "checks: write",
             "owner: headOwner",
             "contains(github.event.comment.body, '/bot')",
-            "--event-name",
         ):
             self.assertNotIn(bad, source)
 
@@ -918,13 +979,29 @@ class RetryAnalysisTests(unittest.TestCase):
         )
         self.assertEqual(model.calls[1][0], model.calls[2][0])
 
-        # Unknown retries once then fails closed; evidence cache is invalidated when context changes.
+        # Unknown retries once then fails closed; auth service error fails fast as state=error (distinct from gpu_required).
         impact, _ = self.run_outputs(
             [{"read_paths": []}, self.sel("unknown"), self.sel("unknown")]
         )
         self.assertEqual(
             ("unknown", 2), (impact["classification"], len(impact["analysis_attempts"]))
         )
+        auth_err = gate.InferenceServiceError("403", category="auth", status_code=403)
+        impact, model = self.run_outputs([auth_err])
+        self.assertEqual([None], model.efforts)
+        verdict = gate.evaluate_impact([], lambda: impact)
+        self.assertEqual(
+            ("error", "service_error"), (verdict.conclusion, verdict.reason)
+        )
+        self.assertIn("HTTP 403", verdict.title)
+        svc_err = gate.InferenceServiceError(
+            "502", category="service_unavailable", status_code=502
+        )
+        verdict502 = gate.evaluate_impact([], Mock(side_effect=svc_err))
+        self.assertEqual(
+            ("error", "service_error"), (verdict502.conclusion, verdict502.reason)
+        )
+        self.assertIn("HTTP 502", verdict502.title)
         wrapped = gate.RetryingImpactInference(
             fixtures.FakeInference(
                 [

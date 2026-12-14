@@ -19,6 +19,7 @@ from ai_test_scope import (
     EVIDENCE_PROMPT,
     GitHub,
     InferenceHub,
+    InferenceServiceError,
     PytestTargetSelector,
     TargetSelectionError,
     _public_prose,
@@ -102,6 +103,7 @@ def analyze_gpu_impact(client, pr, read_ci_file, inference=None):
     deadline = client.deadline
     attempts = []
     warnings = []
+    service_error = None
     secrets = (model.api_key, os.getenv("GH_TOKEN"), os.getenv("GITHUB_TOKEN"))
     for index, effort in enumerate((None, "minimal")):
         model.reasoning_effort = effort
@@ -125,12 +127,21 @@ def analyze_gpu_impact(client, pr, read_ci_file, inference=None):
                     "error": _public_prose(str(error), secrets),
                 }
             )
+            if isinstance(error, InferenceServiceError):
+                service_error = {
+                    "category": error.category,
+                    "status_code": error.status_code,
+                }
+                if error.category == "auth":
+                    break
+            else:
+                service_error = None
         else:
             attempts.append({"effort": effort or "default", "success": True})
             return {**impact, "analysis_attempts": attempts}
         finally:
             client.deadline = deadline
-    return {
+    result = {
         "classification": "unknown",
         "reason": attempts[-1]["error"],
         "evidence_paths": [],
@@ -139,6 +150,9 @@ def analyze_gpu_impact(client, pr, read_ci_file, inference=None):
         "analysis_attempts": attempts,
         "evidence_warnings": list(dict.fromkeys(warnings)),
     }
+    if service_error is not None:
+        result["service_error"] = service_error
+    return result
 
 
 def is_run_command(body):
@@ -166,7 +180,7 @@ def is_bot_response(item):
     # These are the internal service's replies, including failures/advice. Public
     # Actions suggestions carry a different marker and must not satisfy this gate.
     patterns = (
-        r"GitLab MR \[!\d+\].*?(?:pipeline|trigger failed)",
+        r"(?:[A-Za-z]+\s+)?MR \[!\d+\].*?(?:pipeline|trigger failed)",
         r"\*\*AI[- ](?:found|suggested|recommends|could not).*?No CI pipeline was started",
         r"\*\*Automatic target selection unavailable\.\*\*",
         r"The PR changed during target selection\. No CI pipeline was started",
@@ -225,6 +239,18 @@ def evaluate_impact(comments, analyze):
     )
     try:
         impact = analyze()
+    except InferenceServiceError as error:
+        impact = {
+            "classification": "unknown",
+            "reason": str(error),
+            "evidence_paths": [],
+            "targets": [],
+            "case_gap": "",
+            "service_error": {
+                "category": error.category,
+                "status_code": error.status_code,
+            },
+        }
     except (TargetSelectionError, ValueError) as error:
         impact = {
             "classification": "unknown",
@@ -282,6 +308,19 @@ def evaluate_impact(comments, analyze):
                 "`/bot run all` skips this directory."
             )
         return Result("success", kind, "Bot run not required", details, impact)
+    if kind == "unknown" and impact.get("service_error"):
+        svc = impact["service_error"]
+        code_tag = f" (HTTP {svc['status_code']})" if svc.get("status_code") else ""
+        if svc.get("category") == "auth":
+            title = f"Model service auth failed{code_tag}; rerun after fix"
+        else:
+            title = f"Model service unavailable{code_tag}; rerun check"
+        details += (
+            "\n\nInference service error (not a GPU-required determination). "
+            "Rerun this workflow via workflow_dispatch after service recovery, "
+            "or comment `/bot run` if urgent."
+        )
+        return Result("error", "service_error", title, details, impact)
     if kind == "unknown":
         title, reason = "Unable to determine GPU impact", "unknown"
         details += "\n\nNo exemption could be established. Comment `/bot run` and wait for the internal bot response."
@@ -411,24 +450,52 @@ class Client(GitHub):
         args = ["gh", "api", "--method", method, endpoint]
         if data is not None:
             args += ["--input", "-"]
-        try:
-            response = subprocess.run(
-                args,
-                input=json.dumps(data) if data is not None else None,
-                capture_output=True,
-                text=True,
-                check=True,
-                timeout=_remaining(self.deadline, 45),
-            )
-            if len(response.stdout) > 10_000_000:
-                raise TargetSelectionError(
-                    "GitHub response exceeds the evidence size limit"
+        max_attempts = 3 if method.upper() in ("GET", "HEAD") else 1
+        last_error = None
+        for attempt in range(max_attempts):
+            try:
+                response = subprocess.run(
+                    args,
+                    input=json.dumps(data) if data is not None else None,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                    timeout=_remaining(self.deadline, 45),
                 )
-            return json.loads(response.stdout) if response.stdout.strip() else None
-        except (subprocess.SubprocessError, OSError, ValueError) as error:
-            raise TargetSelectionError(
-                f"GitHub {method} request failed; check permissions or rerun the check"
-            ) from error
+                if len(response.stdout) > 10_000_000:
+                    raise TargetSelectionError(
+                        "GitHub response exceeds the evidence size limit"
+                    )
+                return json.loads(response.stdout) if response.stdout.strip() else None
+            except (subprocess.SubprocessError, OSError, ValueError) as error:
+                last_error = error
+                if attempt + 1 < max_attempts:
+                    try:
+                        time.sleep(min(2**attempt, _remaining(self.deadline, 4)))
+                        continue
+                    except TargetSelectionError:
+                        break
+        raise TargetSelectionError(
+            f"GitHub {method} request failed; check permissions or rerun the check"
+        ) from last_error
+
+    def has_bot_response_success(self, pr):
+        statuses = self.pages(
+            f"repos/{self.repository}/commits/{pr['head']['sha']}/statuses"
+        )
+        matching = [
+            item
+            for item in statuses
+            if item.get("context") == STATUS_CONTEXT
+            and (item.get("creator") or {}).get("login") == "github-actions[bot]"
+        ]
+        if not matching:
+            return False
+        latest = max(matching, key=lambda item: item.get("id", 0))
+        return (
+            latest.get("state") == "success"
+            and latest.get("description") == "Bot response found"
+        )
 
     def pages(self, endpoint, field=None):
         items = []
@@ -516,14 +583,21 @@ def stale_result(will_retry):
 
 def evidence_error(error):
     return Result(
-        "failure",
+        "error",
         "evidence_error",
         "Unable to read bot request evidence",
         _public_prose(str(error)),
     )
 
 
-def run_pr(client, number, *, expected_head=None):
+def run_pr(
+    client,
+    number,
+    *,
+    expected_head=None,
+    event_name="",
+    comment_action="",
+):
     for attempt in range(2):
         pr = copy.deepcopy(client.get_pr_details(number))
         if pr["state"] != "open" or pr["base"]["ref"] != "main":
@@ -587,45 +661,71 @@ def run_pr(client, number, *, expected_head=None):
             except TargetSelectionError as error:
                 result = evidence_error(error)
 
+        preserved = False
+        if result.reason == "evidence_error" and not (
+            event_name == "issue_comment" and comment_action in ("edited", "deleted")
+        ):
+            deadline = client.deadline
+            client.deadline = time.monotonic() + 30
+            try:
+                if client.has_bot_response_success(pr) and not client.shared_head(pr):
+                    preserved = True
+                    result = Result(
+                        "success",
+                        "preserved_bot_response",
+                        "Bot response found",
+                        "Preserved existing verified Bot response success after transient evidence read error: "
+                        + result.summary,
+                    )
+            except TargetSelectionError:
+                pass
+            finally:
+                client.deadline = deadline
+
         # A read can exhaust the evidence deadline. Give commit-status
         # publication its own bounded budget so a pending status completes.
-        deadline = client.deadline
-        client.deadline = time.monotonic() + 45
-        verify_base = base_sha is not None and result.reason not in {
-            "stale_evaluation",
-            "evidence_error",
-            "shared_head",
-        }
-        try:
+        if not preserved:
+            deadline = client.deadline
+            client.deadline = time.monotonic() + 45
+            verify_base = base_sha is not None and result.reason not in {
+                "stale_evaluation",
+                "evidence_error",
+                "service_error",
+                "shared_head",
+            }
             try:
-                client.set_status(
-                    pr,
-                    result.conclusion,
-                    result.title,
-                    run_url,
-                    base_sha=base_sha,
-                    verify_base=verify_base,
-                )
-                # Repair a success if a peer PR appeared between preflight and write.
-                if result.conclusion == "success" and client.shared_head(pr):
-                    result = shared_head_result()
+                try:
+                    client.set_status(
+                        pr,
+                        result.conclusion,
+                        result.title,
+                        run_url,
+                        base_sha=base_sha,
+                        verify_base=verify_base,
+                    )
+                    # Repair a success if a peer PR appeared between preflight and write.
+                    if result.conclusion == "success" and client.shared_head(pr):
+                        result = shared_head_result()
+                        client.deadline = time.monotonic() + 45
+                        client.set_status(pr, result.conclusion, result.title, run_url)
+                except PublicationBaseError as error:
+                    retry = error.changed
+                    result = (
+                        stale_result(attempt == 0) if retry else evidence_error(error)
+                    )
+                    # Verification can consume the whole deadline. The fallback
+                    # status write needs its own bounded budget and no second base read.
                     client.deadline = time.monotonic() + 45
                     client.set_status(pr, result.conclusion, result.title, run_url)
-            except PublicationBaseError as error:
-                retry = error.changed
-                result = stale_result(attempt == 0) if retry else evidence_error(error)
-                # Verification can consume the whole deadline. The fallback
-                # status write needs its own bounded budget and no second base read.
-                client.deadline = time.monotonic() + 45
-                client.set_status(pr, result.conclusion, result.title, run_url)
-        finally:
-            client.deadline = deadline
+            finally:
+                client.deadline = deadline
 
-        summary = f"## {STATUS_CONTEXT} — PR #{number}\n\n**{result.title}**\n\n{result.summary}\n"
+        base_note = f"\n\nBase: `{base_sha[:12]}`" if base_sha else ""
+        summary = f"## {STATUS_CONTEXT} — PR #{number}\n\n**{result.title}**\n\n{result.summary}{base_note}\n"
         if os.getenv("GITHUB_STEP_SUMMARY"):
             with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as stream:
                 stream.write(summary)
-        if result.reason in {"unknown", "evidence_error"}:
+        if result.reason in {"unknown", "evidence_error", "service_error"}:
             # Keep bounded, credential-redacted diagnostics in job logs.
             secrets = (
                 os.getenv("GH_TOKEN"),
@@ -634,6 +734,7 @@ def run_pr(client, number, *, expected_head=None):
             )
             diagnostic = {
                 "pr": number,
+                "base": base_sha[:12] if base_sha else "",
                 "verdict": result.reason,
                 "reason": _public_prose(result.summary, secrets, limit=800),
                 "attempts": [
@@ -663,6 +764,8 @@ def main(argv=None):
     parser.add_argument("--repo", required=True)
     parser.add_argument("--pr", type=int, required=True)
     parser.add_argument("--head-sha", default="")
+    parser.add_argument("--event-name", default="")
+    parser.add_argument("--comment-action", default="")
     args = parser.parse_args(argv)
     if not re.fullmatch(r"[\w.-]+/[\w.-]+", args.repo) or args.pr <= 0:
         parser.error("Invalid repository or PR")
@@ -677,6 +780,8 @@ def main(argv=None):
         Client(args.repo, timeout=540),
         args.pr,
         expected_head=head_sha or None,
+        event_name=args.event_name.strip(),
+        comment_action=args.comment_action.strip(),
     )
     return 0
 

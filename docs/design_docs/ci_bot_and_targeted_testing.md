@@ -15,13 +15,13 @@ FlashInfer's public CI is bifurcated:
 | | trigger | tests |
 |---|---|---|
 | GitHub Actions | a `run` comment addressed to the CI bot | JIT tests |
-| GitLab | `/bot run TEST_PATH` | the same JIT tests |
+| Internal CI | `/bot run TEST_PATH` | the same JIT tests |
 
 **The split is an infrastructure artifact, not a design choice.** The two systems run the
 same tests on different GPUs. Automation may drive either or both, and a caller should not
 have to care which.
 
-Historically only GitLab accepted a test path. The GitHub command took no arguments, so a
+Historically only internal CI accepted a test path. The GitHub command took no arguments, so a
 GitHub run was always the full matrix.
 
 Both now take a scope, and the policy is that **a scoped run is the default**:
@@ -479,6 +479,6 @@ this version handles individual PR heads.
 Verify comment-trigger refresh in the target repository after deployment;
 GitHub suppresses follow-up workflows for events produced using `GITHUB_TOKEN`,
 whereas the internal bot uses its separate account token. Existing bot replies
-can be consumed without changing the internal service or accessing GitLab APIs.
+can be consumed without changing the internal service or accessing internal CI APIs.
 The existing `PR Test / Test Results Summary` remains independent: passing this
 response check does not waive any other required test result.

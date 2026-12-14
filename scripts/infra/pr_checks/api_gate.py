@@ -11,6 +11,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -311,6 +312,83 @@ class Gate:
         Path("reports").mkdir(exist_ok=True)
         Path("reports/public-api.json").write_text(json.dumps(report, indent=2) + "\n")
 
+    @staticmethod
+    def _git_fetch(args: list[str], env: dict[str, str], *, attempts: int = 3) -> None:
+        for attempt in range(attempts):
+            try:
+                subprocess.run(
+                    ["git", "fetch", "--no-tags", *args],
+                    env=env,
+                    check=True,
+                    timeout=180,
+                    capture_output=True,
+                )
+                return
+            except subprocess.CalledProcessError:
+                if attempt + 1 >= attempts:
+                    raise
+                time.sleep(2**attempt)
+
+    def _resolve_scan_commits(self, pr: dict, env: dict[str, str]) -> tuple[str, str]:
+        number = pr["number"]
+        head_sha = pr["head"]["sha"]
+        base_sha = pr["base"]["sha"]
+
+        # Prefer GitHub's test merge (retried briefly while GitHub materializes it).
+        merge_error: Exception | None = None
+        for attempt in range(3):
+            try:
+                self._git_fetch(
+                    ["origin", f"refs/pull/{number}/merge"], env, attempts=1
+                )
+                return resolve_pr_comparison("FETCH_HEAD", head_sha, env=env)
+            except (subprocess.CalledProcessError, RuntimeError) as error:
+                merge_error = error
+                if attempt < 2:
+                    time.sleep(2**attempt)
+
+        # Fallback when refs/pull/{number}/merge is missing, stale, or conflicted:
+        # fetch refs/pull/{number}/head and verify it matches the pinned head SHA.
+        try:
+            self._git_fetch(["origin", f"refs/pull/{number}/head"], env)
+            fetched_head = subprocess.check_output(
+                [
+                    "git",
+                    "rev-parse",
+                    "--verify",
+                    "--end-of-options",
+                    "FETCH_HEAD^{commit}",
+                ],
+                env=env,
+                text=True,
+                stderr=subprocess.PIPE,
+            ).strip()
+        except subprocess.CalledProcessError as error:
+            raise merge_error from error
+        if fetched_head != head_sha:
+            raise RuntimeError(
+                f"PR #{number} head ref resolved to {fetched_head}, expected {head_sha}"
+            )
+        target_base = base_sha
+        if self.api is not None:
+            try:
+                ref = self.api.request("GET", f"{self.root}/git/ref/heads/main")
+                live_main = (ref or {}).get("object", {}).get("sha", "")
+                if re.fullmatch(r"[a-f0-9]{40}", live_main):
+                    target_base = live_main
+            except Exception:
+                pass
+        if (
+            subprocess.run(
+                ["git", "cat-file", "-e", f"{target_base}^{{commit}}"],
+                env=env,
+                capture_output=True,
+            ).returncode
+            != 0
+        ):
+            self._git_fetch(["origin", target_base], env)
+        return target_base, head_sha
+
     def scan(self, pr: dict) -> dict:
         if any(
             not re.fullmatch(r"[a-f0-9]{40}", pr[side]["sha"])
@@ -321,21 +399,8 @@ class Gate:
         if type(number) is not int or number <= 0:
             raise ValueError("Invalid PR number")
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-        # Inspect GitHub's test merge as data. The checkout stays trusted.
-        subprocess.run(
-            [
-                "git",
-                "fetch",
-                "--no-tags",
-                "origin",
-                f"refs/pull/{number}/merge",
-            ],
-            env=env,
-            check=True,
-            timeout=180,
-            capture_output=True,
-        )
-        base, head = resolve_pr_comparison("FETCH_HEAD", pr["head"]["sha"], env=env)
+        # Inspect PR git objects as data. The checkout stays trusted.
+        base, head = self._resolve_scan_commits(pr, env)
         # The executable path belongs to the trusted checkout, never a PR tree.
         scanner = Path(__file__).resolve().parents[1] / "check_pr_api_diff.py"
         with tempfile.TemporaryDirectory(
