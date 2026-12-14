@@ -72,21 +72,25 @@ def _signal_launch(addr: cutlass.Int64, value: cutlass.Int32, stream: cuda.CUstr
 
 
 @functools.cache
-def _compiled_signal() -> Callable:
-    return cute.compile(
-        _signal_launch,
-        cutlass.Int64(0),
-        cutlass.Int32(0),
-        cutlass_torch.current_stream(),
-    )
+def _compiled_signal(index: int) -> Callable:
+    """Per device: CuTe DSL otherwise compiles for device 0's arch."""
+    major, minor = torch.cuda.get_device_capability(index)
+    with torch.cuda.device(index):
+        return cute.compile[cute.GPUArch(f"sm_{major}{minor}")](
+            _signal_launch,
+            cutlass.Int64(0),
+            cutlass.Int32(0),
+            cutlass_torch.current_stream(),
+        )
 
 
-def _signal(addr: int, value: int) -> None:
+def _signal(addr: int, value: int, dev: torch.device) -> None:
     """The SM100 kernel's ``dst_signals`` add: ``atom.add.release.gpu`` of ``value`` at
-    ``addr``, after the work before it on the current stream."""
-    _compiled_signal()(
-        cutlass.Int64(addr), cutlass.Int32(value), cutlass_torch.current_stream()
-    )
+    ``addr``, after the work before it on ``dev``'s current stream (the GEMM's)."""
+    with torch.cuda.device(dev):
+        _compiled_signal(torch.cuda.current_device())(
+            cutlass.Int64(addr), cutlass.Int32(value), cutlass_torch.current_stream()
+        )
 
 
 def sm8x_get_cute_dsl_compiled_masked_gemm_kernel(
@@ -223,7 +227,7 @@ def sm8x_get_cute_dsl_compiled_masked_gemm_kernel(
         for e in range(l):
             if work:
                 _run(*args, e, 1)
-            _signal(dst_signals_tensor_gpu.data_ptr() + 4 * e, ctas)
+            _signal(dst_signals_tensor_gpu.data_ptr() + 4 * e, ctas, dev)
         return c_tensor_gpu
 
     def _run(a, b, sfa, sfb, mm, c, alpha, alpha_up, token_scale, out_scale, gsf, dev,
