@@ -51,6 +51,7 @@ from flashinfer.trace.templates.attention import (
 from flashinfer.utils import resolve_enable_pdl
 
 from ...common.scales import GlobalScale, normalize_scale, resolve_scale, scale_types
+from ...common.tuning import AttentionTuning, resolve_attention_tuning
 from .metadata import (
     PlanConfig,
     SparsePlan,
@@ -125,7 +126,6 @@ class QTokenKvBlockSparsePagedTSWrapper:
         packed_query: bool = False,
         split_kv: bool = True,
         fp32_partial_o: bool = False,
-        strict_softmax_max: bool = False,
         share_pattern_across_kv_heads: bool = True,
         count_current_block_in_topk: bool = True,
         balanced_scheduler: Optional[bool] = None,
@@ -136,6 +136,7 @@ class QTokenKvBlockSparsePagedTSWrapper:
         sm_scale: Optional[GlobalScale] = None,
         v_scale: GlobalScale = 1.0,
         enable_pdl: Optional[bool] = None,
+        tuning: Optional[AttentionTuning] = None,
     ) -> None:
         """Publish a capacity-only QToken-KvBlock-Sparse-Attention plan.
 
@@ -243,9 +244,8 @@ class QTokenKvBlockSparsePagedTSWrapper:
             4-token blocks, 64-token pages and separate NVFP4 scales. Pass
             the same flag to the workspace query. A single-partition launch
             needs no partials. Default False.
-        strict_softmax_max : bool, optional
-            On BF16 Q/O with D256 NVFP4 KV, rebase on every increase in
-            the running maximum. False preserves the kernel's usual margin.
+        tuning : AttentionTuning, optional
+            Configure the softmax rescale threshold in log2 units. The default is 0.0.
         share_pattern_across_kv_heads : bool, optional
             Share one top-k selection per query across all KV heads (default True).
         count_current_block_in_topk : bool, optional
@@ -273,8 +273,6 @@ class QTokenKvBlockSparsePagedTSWrapper:
         from ..decode.validation import validate_head_dim, validate_head_geometry
         from ...common.attention_args import validate_positive_int
 
-        if not isinstance(strict_softmax_max, bool):
-            raise TypeError("strict_softmax_max must be a bool")
         batch_size = validate_positive_int(batch_size, "batch_size")
         group_size = validate_positive_int(group_size, "group_size")
         block_topk = validate_positive_int(block_topk, "block_topk")
@@ -316,13 +314,6 @@ class QTokenKvBlockSparsePagedTSWrapper:
         if workspace_buffer.device != planned_device:
             raise ValueError("workspace_buffer must be on the planned device")
 
-        if strict_softmax_max and (
-            q_dtype != torch.bfloat16
-            or kv_dtype != torch.uint8
-            or out_dtype != torch.bfloat16
-            or head_dim != 256
-        ):
-            raise ValueError("strict_softmax_max requires D256 BF16 Q/O and NVFP4 KV")
         max_num_storage_pages = (max_seq_len_kv + page_size - 1) // page_size
         layout = get_workspace_layout(
             batch_size * group_size,
@@ -355,6 +346,9 @@ class QTokenKvBlockSparsePagedTSWrapper:
                 )
         if balanced_scheduler is not None and not isinstance(balanced_scheduler, bool):
             raise TypeError("balanced_scheduler must be None or a bool")
+        softmax_rescale_threshold_log2 = resolve_attention_tuning(
+            tuning, p_dtype=q_dtype
+        )
         candidate = PlanConfig(
             batch_size=batch_size,
             group_size=group_size,
@@ -370,7 +364,6 @@ class QTokenKvBlockSparsePagedTSWrapper:
             packed_query=packed_query,
             split_kv=split_kv,
             fp32_partial_o=fp32_partial_o,
-            strict_softmax_max=strict_softmax_max,
             share_pattern_across_kv_heads=share_pattern_across_kv_heads,
             count_current_block_in_topk=count_current_block_in_topk,
             balanced_scheduler=balanced_scheduler,
@@ -380,6 +373,8 @@ class QTokenKvBlockSparsePagedTSWrapper:
             sm_scale=sm_scale,
             v_scale=v_scale,
             enable_pdl=enable_pdl,
+            tuning=tuning,
+            softmax_rescale_threshold_log2=softmax_rescale_threshold_log2,
         )
         with self.plan_lock:
             self.config = candidate
@@ -752,13 +747,13 @@ class QTokenKvBlockSparsePagedTSWrapper:
                         sparse_block_size=config.kv_block_size,
                         split_kv=config.split_kv,
                         fp32_partial_o=config.fp32_partial_o,
-                        strict_softmax_max=config.strict_softmax_max,
                         share_pattern_across_kv_heads=config.share_pattern_across_kv_heads,
                         count_current_block_in_topk=config.count_current_block_in_topk,
                         fixed_query_len=fixed_query_len,
                         kv_scale_factors=kv_scale_factors,
                         balanced_scheduler=config.balanced_scheduler,
                         enable_pdl=config.enable_pdl,
+                        tuning=config.tuning,
                     )
                     self.prepared_key = prepared_key
         assert self.prepared_plan is not None
@@ -1110,13 +1105,13 @@ def prepare_q_token_kv_block_sparse_attention(
     sparse_block_size: int = 4,
     split_kv: bool = True,
     fp32_partial_o: bool = False,
-    strict_softmax_max: bool = False,
     share_pattern_across_kv_heads: bool = True,
     count_current_block_in_topk: bool = True,
     fixed_query_len: int = 0,
     kv_scale_factors: Optional[PagedKVScaleFactors] = None,
     balanced_scheduler: Optional[bool] = None,
     enable_pdl: Optional[bool] = None,
+    tuning: Optional[AttentionTuning] = None,
 ) -> SparsePlan:
     """Prepare one graph-stable metadata-plus-attention QToken-KvBlock-Sparse-Attention launch.
 
@@ -1192,8 +1187,8 @@ def prepare_q_token_kv_block_sparse_attention(
     fp32_partial_o : bool, optional
         Use the wrapper's FP32 partial output policy. Use the same value
         for workspace sizing.
-    strict_softmax_max : bool, optional
-        Rebase on each increase of the maximum for BF16 Q/O and D256 NVFP4 KV.
+    tuning : AttentionTuning, optional
+        Configure the softmax rescale threshold in log2 units. The default is 0.0.
     share_pattern_across_kv_heads : bool
         True (default) uses one pattern per query, shared by KV heads.
         False uses independent per-KV-head patterns. Match this setting in
@@ -1324,7 +1319,6 @@ def prepare_q_token_kv_block_sparse_attention(
         use_pdl=enable_pdl,
         split_kv=split_kv,
         fp32_partial_o=fp32_partial_o,
-        strict_softmax_max=strict_softmax_max,
         share_pattern_across_kv_heads=share_pattern_across_kv_heads,
         count_current_block_in_topk=count_current_block_in_topk,
         q_token_kv_block_sparse_page_memberships=(
@@ -1341,6 +1335,7 @@ def prepare_q_token_kv_block_sparse_attention(
         softmax_scale=scale_qk,
         output_scale=scale_v,
         balanced_scheduler=balanced_scheduler,
+        tuning=tuning,
     )
     # Preparation only binds shapes and storage; attention does not read these
     # outputs until metadata runs. Use its resolved format for the producer.
@@ -1433,12 +1428,12 @@ def q_token_kv_block_sparse_attention_with_paged_kv_cache(
     qo_indptr: Optional[torch.Tensor] = None,
     split_kv: bool = True,
     fp32_partial_o: bool = False,
-    strict_softmax_max: bool = False,
     share_pattern_across_kv_heads: bool = True,
     count_current_block_in_topk: bool = True,
     seq_lens: Optional[torch.Tensor] = None,
     kv_scale_factors: Optional[PagedKVScaleFactors] = None,
     enable_pdl: Optional[bool] = None,
+    tuning: Optional[AttentionTuning] = None,
 ) -> torch.Tensor:
     """Plan and run one QToken-KvBlock-Sparse-Attention launch.
 
@@ -1518,8 +1513,8 @@ def q_token_kv_block_sparse_attention_with_paged_kv_cache(
     fp32_partial_o : bool, optional
         Use the wrapper's FP32 partial output policy. Use the same value
         for workspace sizing.
-    strict_softmax_max : bool, optional
-        Rebase on each increase of the maximum for BF16 Q/O and D256 NVFP4 KV.
+    tuning : AttentionTuning, optional
+        Configure the softmax rescale threshold in log2 units. The default is 0.0.
     share_pattern_across_kv_heads : bool
         True (default) uses one pattern per query, shared by KV heads.
         False uses independent per-KV-head patterns. Match this setting in
@@ -1591,7 +1586,6 @@ def q_token_kv_block_sparse_attention_with_paged_kv_cache(
         mask_type=mask_type,
         split_kv=split_kv,
         fp32_partial_o=fp32_partial_o,
-        strict_softmax_max=strict_softmax_max,
         share_pattern_across_kv_heads=share_pattern_across_kv_heads,
         count_current_block_in_topk=count_current_block_in_topk,
         q_dtype=q.dtype,
@@ -1600,6 +1594,7 @@ def q_token_kv_block_sparse_attention_with_paged_kv_cache(
         sm_scale=sm_scale,
         v_scale=1.0 if v_scale is None else v_scale,
         enable_pdl=enable_pdl,
+        tuning=tuning,
     )
     return wrapper.run(
         q,

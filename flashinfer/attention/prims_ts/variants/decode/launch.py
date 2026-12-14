@@ -33,6 +33,11 @@ from ...common.paged_kv import (
     normalize_paged_kv_scale_factors,
 )
 from ...common.scales import GlobalScale, fake_scale, normalize_scale
+from ...common.tuning import (
+    DEFAULT_SOFTMAX_RESCALE_THRESHOLD_LOG2,
+    AttentionTuning,
+    resolve_attention_tuning,
+)
 from ...common.tensors import (
     attention_dtype_key,
     cutlass_dtype,
@@ -1892,6 +1897,30 @@ def resolve_decode_launch_spec(
     return replace(
         resolved, policy=tuple(policy.items()), requested_splits=requested_splits
     )
+
+
+def apply_decode_softmax_rescale_threshold(
+    spec: DecodeLaunchSpec,
+    tuning: AttentionTuning | None,
+) -> tuple[DecodeLaunchSpec, float]:
+    """Validate ``tuning`` against effective ``pv_dtype`` and return an immutable spec.
+
+    Schedules without safe deferred-anchor support (FMHA Swaps-MMA-AB and fused
+    GMEM split-KV with FP16 partial O) keep exact rescaling and normalize the
+    compiled threshold to ``0.0`` so they share one compiled kernel.
+    """
+    requested = resolve_attention_tuning(tuning, p_dtype=spec.config.pv_dtype)
+    effective = (
+        requested
+        if spec.config.supports_deferred_softmax_anchor
+        else DEFAULT_SOFTMAX_RESCALE_THRESHOLD_LOG2
+    )
+    if effective != spec.config.softmax_rescale_threshold_log2:
+        spec = replace(
+            spec,
+            config=replace(spec.config, softmax_rescale_threshold_log2=effective),
+        )
+    return spec, effective
 
 
 def resolve_decode_workspace_layout(

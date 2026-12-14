@@ -26,6 +26,7 @@ import flashinfer.attention.prims_ts.variants.decode as decode_package
 import flashinfer.attention.prims_ts.variants.decode.launch as decode_launch
 import flashinfer.attention.prims_ts.variants.decode.plan as decode_plan
 import flashinfer.attention.prims_ts.variants.decode.validation as decode_validation
+from flashinfer.attention.prims_ts import AttentionTuning
 from flashinfer.attention.prims_ts.variants.q_token_kv_block_sparse_metadata import (
     QTokenKvBlockSparsePagedTSWrapper,
     get_q_token_kv_block_sparse_max_workspace_size,
@@ -339,7 +340,6 @@ def test_q_token_kv_block_sparse_wrapper_matches_plan_run_grammar() -> None:
         "packed_query",
         "split_kv",
         "fp32_partial_o",
-        "strict_softmax_max",
         "share_pattern_across_kv_heads",
         "count_current_block_in_topk",
         "balanced_scheduler",
@@ -350,7 +350,10 @@ def test_q_token_kv_block_sparse_wrapper_matches_plan_run_grammar() -> None:
         "sm_scale",
         "v_scale",
         "enable_pdl",
+        "tuning",
     )
+    assert plan_parameters["tuning"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert plan_parameters["tuning"].default is None
     run_parameters = inspect.signature(QTokenKvBlockSparsePagedTSWrapper.run).parameters
     assert tuple(run_parameters) == (
         "self",
@@ -6930,13 +6933,26 @@ def test_nvfp4_prims_split_cap_and_non_nvfp4_policy() -> None:
 
 @_REQUIRES_PRIMS_TS_ATTENTION
 @pytest.mark.parametrize(
-    ("case_name", "heads_q_per_kv", "num_kv_heads", "fixed_seqlens", "split_kv"),
     (
-        ("fixed-seqlens-g1", 16, 2, True, True),
-        ("packed-g1-h32-split", 32, 1, False, True),
-        ("packed-g1-h12-split", 12, 1, False, True),
+        "case_name",
+        "heads_q_per_kv",
+        "num_kv_heads",
+        "fixed_seqlens",
+        "split_kv",
+        "threshold",
     ),
-    ids=("fixed-seqlens-g1", "packed-g1-h32-split", "packed-g1-h12-split"),
+    (
+        ("fixed-seqlens-g1", 16, 2, True, True, None),
+        ("fixed-seqlens-g1-t16", 16, 2, True, True, 16.0),
+        ("packed-g1-h32-split", 32, 1, False, True, None),
+        ("packed-g1-h12-split", 12, 1, False, True, None),
+    ),
+    ids=(
+        "fixed-seqlens-g1",
+        "fixed-seqlens-g1-t16",
+        "packed-g1-h32-split",
+        "packed-g1-h12-split",
+    ),
 )
 def test_nvfp4_prims_direct_q1_fixed_seqlens_and_wide_head_groups(
     case_name: str,
@@ -6944,6 +6960,7 @@ def test_nvfp4_prims_direct_q1_fixed_seqlens_and_wide_head_groups(
     num_kv_heads: int,
     fixed_seqlens: bool,
     split_kv: bool,
+    threshold: float | None,
 ) -> None:
     """Validate direct-G1 NVFP4 fixed-seqlens, 32-head Q64, and 12-head DSMEM split reduction."""
     _ = case_name
@@ -7037,6 +7054,9 @@ def test_nvfp4_prims_direct_q1_fixed_seqlens_and_wide_head_groups(
         qo_indptr=qo_indptr,
         seq_lens=seq_lens,
         split_kv=split_kv,
+        tuning=None
+        if threshold is None
+        else AttentionTuning(softmax_rescale_threshold_log2=threshold),
     )
 
     keys, values = (
@@ -7683,9 +7703,11 @@ def test_qtoken_precision_planning(monkeypatch):
     ]
     exact = dataclasses.replace(wide.config, softmax_rescale_threshold_log2=0.0)
     assert exact.softmax_anchor_headroom_log2 == 0.0
-    assert exact.compile_signature() != wide.config.compile_signature()
+    assert exact.compile_signature() == wide.config.compile_signature()
     direct = dataclasses.replace(plain.config, softmax_rescale_threshold_log2=0.0)
-    assert prims.make_nvfp4_prims_config(cs, direct).rebase_margin_log2 == 0.0
+    assert (
+        prims.make_nvfp4_prims_config(cs, direct).softmax_rescale_threshold_log2 == 0.0
+    )
     for override in (
         {"seq_len_q": 8},
         {"split_kv": False},
@@ -7697,12 +7719,11 @@ def test_qtoken_precision_planning(monkeypatch):
         with pytest.raises(ValueError, match="fp32_partial_o"):
             resolve(**(kwargs | override), fp32_partial_o=True)
 
-    for flag in ("fp32_partial_o", "strict_softmax_max"):
-        for op in (
-            QTokenKvBlockSparsePagedTSWrapper.plan,
-            q_token_kv_block_sparse_attention_with_paged_kv_cache,
-        ):
-            assert inspect.signature(op).parameters[flag].default is False
+    for op in (
+        QTokenKvBlockSparsePagedTSWrapper.plan,
+        q_token_kv_block_sparse_attention_with_paged_kv_cache,
+    ):
+        assert inspect.signature(op).parameters["fp32_partial_o"].default is False
 
 
 def test_qtoken_partial_storage_does_not_change_stats():
@@ -7819,7 +7840,6 @@ def test_qtoken_nvfp4_precision_graph(group, split, mixed_strides):
         q_dtype=q.dtype,
         kv_dtype=k.dtype,
         packed_query=group > 1,
-        strict_softmax_max=True,
         **opts,
     )
 

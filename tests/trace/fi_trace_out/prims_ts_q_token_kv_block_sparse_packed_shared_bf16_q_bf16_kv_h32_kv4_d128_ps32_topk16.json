@@ -168,11 +168,6 @@
       "dtype": "bool",
       "optional": true
     },
-    "strict_softmax_max": {
-      "shape": null,
-      "dtype": "bool",
-      "optional": true
-    },
     "share_pattern_across_kv_heads": {
       "shape": null,
       "dtype": "bool",

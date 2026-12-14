@@ -21,6 +21,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from ..block_sparse.common import num_sparse_pattern_heads
 from ...common.scales import GlobalScale, resolve_scale
+from ...common.tuning import AttentionTuning
 from .selection import (
     MAX_GROUP_SIZE,
     MAX_TILE_SIZE_Q,
@@ -149,7 +150,8 @@ class PlanConfig:
     v_scale: GlobalScale
     enable_pdl: bool
     fp32_partial_o: bool = False
-    strict_softmax_max: bool = False
+    tuning: Optional[AttentionTuning] = None
+    softmax_rescale_threshold_log2: float = 0.0
 
 
 @dataclass(frozen=True)

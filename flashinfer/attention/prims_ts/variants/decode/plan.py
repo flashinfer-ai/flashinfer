@@ -32,6 +32,7 @@ from ...common.paged_kv import (
     validate_block_table_metadata,
 )
 from ...common.scales import GlobalScale, normalize_scale, scale_types
+from ...common.tuning import AttentionTuning
 from ...common.tensors import (
     attention_dtype_key,
     resolve_cuda_device,
@@ -44,6 +45,7 @@ from .launch import (
     DecodeWorkspaceLayout,
     DecodeWorkspaceViews,
     DirectQ1CompileSpec,
+    apply_decode_softmax_rescale_threshold,
     bind_decode_workspace,
     decode_workspace_state_slice,
     get_compiled_decode,
@@ -110,6 +112,7 @@ class DecodePlanState:
     lse_mode: str = "none"
     use_attention_sinks: bool = False
     requested_splits: int = 1
+    softmax_rescale_threshold_log2: float = 0.0
     # Block-scale dtype of a quantized output, or None.
     out_scale_dtype: Optional[torch.dtype] = None
     planned_seq_lens_kv_host: Optional[tuple[int, ...]] = None
@@ -187,7 +190,6 @@ def prepare_batch_decode_plan(
     use_pdl: bool = False,
     split_kv: bool = True,
     fp32_partial_o: bool = False,
-    strict_softmax_max: bool = False,
     direct_q1_inputs: tuple[Optional[torch.Tensor], ...] = (),
     direct_q1_max_model_len: Optional[int] = None,
     direct_q1_sparse_block_size: int = 4,
@@ -200,9 +202,14 @@ def prepare_batch_decode_plan(
     softmax_scale: Optional[GlobalScale] = None,
     output_scale: GlobalScale = 1.0,
     balanced_scheduler: Optional[bool] = None,
+    tuning: Optional[AttentionTuning] = None,
 ) -> tuple["PrimsTSBatchDecodePlan", torch.Tensor]:
     """Validate and freeze one dense-block-table PrimTS launch contract."""
 
+    if tuning is not None and not isinstance(tuning, AttentionTuning):
+        raise TypeError(
+            f"tuning must be an AttentionTuning or None, got {type(tuning).__name__}"
+        )
     lse_mode = validate_lse_mode(lse_mode)
     validate_layout(kv_layout)
     validate_mask(mask_type)
@@ -345,8 +352,6 @@ def prepare_batch_decode_plan(
         and v_cache.is_contiguous()
         and int(k_cache.shape[0]) * storage_page_size * num_kv_heads < (1 << 31)
     )
-    if not isinstance(strict_softmax_max, bool):
-        raise TypeError("strict_softmax_max must be a bool")
     if not isinstance(fp32_partial_o, bool):
         raise TypeError("fp32_partial_o must be a bool")
     if fp32_partial_o and (nvfp4_interleaved_kv or direct_q1_sparse_block_size != 4):
@@ -356,19 +361,9 @@ def prepare_batch_decode_plan(
         use_attention_sinks=use_attention_sinks,
         fp32_partial_o=fp32_partial_o,
     )
-    if strict_softmax_max:
-        if not (
-            use_q_token_kv_block_sparse_route
-            and spec.config.uses_keeps_transformed_kv
-            and spec.config.use_nvfp4_kv
-            and head_dim == 256
-            and query.dtype == out_dtype == torch.bfloat16
-        ):
-            raise ValueError("strict_softmax_max requires D256 BF16 Q/O and NVFP4 KV")
-        # Geometry is unchanged. Do not mutate the shared launch spec.
-        spec = replace(
-            spec, config=replace(spec.config, softmax_rescale_threshold_log2=0.0)
-        )
+    spec, softmax_rescale_threshold_log2 = apply_decode_softmax_rescale_threshold(
+        spec, tuning
+    )
     if balanced_scheduler is not False and (
         use_q_token_kv_block_sparse_route
         and packed_query
@@ -679,5 +674,6 @@ def prepare_batch_decode_plan(
         direct_model_capacity=direct_q1_max_model_len or 0,
         direct_page_capacity=max_num_pages,
         direct_fixed_query_len=direct_q1_fixed_query_len,
+        softmax_rescale_threshold_log2=softmax_rescale_threshold_log2,
     )
     return plan, out

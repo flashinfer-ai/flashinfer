@@ -25,15 +25,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+from ....common.tuning import (
+    DEFAULT_SOFTMAX_RESCALE_THRESHOLD_LOG2,
+    canonicalize_softmax_rescale_threshold_log2,
+)
+
 
 # ---------------------------------------------------------------------------
 # Softmax and TMEM layout constants
 # ---------------------------------------------------------------------------
-
-# Lazy online-softmax rescaling margin in log2 units (2^16 = 65,536). Skipping
-# O rescaling when the running row max rises by less than this margin keeps
-# BF16/FP32 products well within dynamic range while avoiding extra TMEM passes.
-LAZY_REBASE_MARGIN_LOG2 = 16.0
 
 # Masked-out attention logit sentinel (-FLT_MAX) used instead of -inf so
 # exp2(score - row_max) produces zero without NaN when an entire row is masked.
@@ -185,7 +185,18 @@ class Nvfp4PrimsConfig:
     # True for the dynamic Cluster-DSMEM split-KV specialization (launched with
     # runtime cluster=(runtime_splits, 1, 1) for all S in {2..8, 16}).
     use_cluster_dsmem: bool = False
-    rebase_margin_log2: float = LAZY_REBASE_MARGIN_LOG2
+    # Log2-unit deferred online-softmax rescaling threshold (0.0 = exact rescaling).
+    softmax_rescale_threshold_log2: float = DEFAULT_SOFTMAX_RESCALE_THRESHOLD_LOG2
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "softmax_rescale_threshold_log2",
+            canonicalize_softmax_rescale_threshold_log2(
+                self.softmax_rescale_threshold_log2,
+                p_dtype="bfloat16",
+            ),
+        )
 
     @property
     def subpages_per_page(self) -> int:
@@ -434,15 +445,11 @@ def make_nvfp4_prims_config(compile_spec: Any, cfg: Any) -> Nvfp4PrimsConfig:
             int(cfg.flat_native_kv_num_heads) if cfg.use_flat_native_kv_tma else 1
         ),
         sm_count=sm_count,
-        rebase_margin_log2=(
-            LAZY_REBASE_MARGIN_LOG2
-            if cfg.softmax_rescale_threshold_log2 is None
-            else cfg.softmax_rescale_threshold_log2
-        ),
         storage_page_size=int(cfg.effective_storage_tokens_per_page),
         is_nhd_kv=(
             compile_spec.kv_cache_layout == "NHD" and int(compile_spec.num_kv_heads) > 1
         ),
         is_fixed_q1=(dq1 is not None and bool(dq1.fixed_query_layout)),
         is_packed_q1=(dq1 is not None and bool(cfg.use_variable_seqlens_q)),
+        softmax_rescale_threshold_log2=cfg.softmax_anchor_headroom_log2,
     )

@@ -129,9 +129,9 @@ launch arguments, so one preparation serves every layer. Pass the same
   scratch (typical for prefill; NVFP4 persistent Tail-64 wave balancing still
   reserves its bounded 64-route tail scratch); True permits automatic splits
   (typical for decode).
-- `strict_softmax_max=True` rebases the online softmax whenever the maximum
-  increases. This works for BF16 queries and outputs with D256 NVFP4 K/V,
-  including grouped prefill. The default keeps the selected kernel's margin.
+- `tuning=AttentionTuning(softmax_rescale_threshold_log2=0.0)` rebases the
+  online softmax on every increase of the maximum. This is also the default
+  for `tuning=None`. Positive thresholds defer rescaling in log2 units.
 - `fp32_partial_o=True` retains the normalized output of each split in FP32
   until the standalone reducer writes the final BF16 result. The log2-LSE
   already uses FP32. The partial output buffer uses twice as many bytes.
