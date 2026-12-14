@@ -537,6 +537,7 @@ class SwapABFp8GluEpilogue:
         # At token tile 32 a pass is one 8-token group, not a 16-token sub-tile.
         self._fc2_row_group8 = False
         self._mxfp4_fc1_ready_k256 = False
+        self._rematerialize_fc1_thread_idx = False
         # Early fc1_done publication (non-pp only, gated kernel-side):
         # drain this WG's FC1 bulk stores and release the tile flag right
         # after the tile's store issues, ahead of consume_next / the
@@ -1485,6 +1486,20 @@ class SwapABFp8GluEpilogue:
         gmem_fc1_c,
     ) -> None:
         """Process blockwise FC1 token groups in register-bounded chunks."""
+        if cutlass.const_expr(self._rematerialize_fc1_thread_idx):
+            # Read tid.x here so the compiler forms the store addresses
+            # inside the FC1 task instead of spilling them across the mainloop.
+            tidx = Int32(
+                llvm.inline_asm(
+                    Int32.mlir_type,
+                    [],
+                    "mov.u32 $0, %tid.x;",
+                    "=r",
+                    has_side_effects=True,
+                    is_align_stack=False,
+                    asm_dialect=llvm.AsmDialect.AD_ATT,
+                )
+            )
         # Inner epilogue IKET range for swap-AB, DeepGEMM-style blockwise FC1.
         # WGMMA and blockwise accumulator scaling have already finished. This
         # spans every register-bounded chunk, including gate/up fold, SwiGLU,

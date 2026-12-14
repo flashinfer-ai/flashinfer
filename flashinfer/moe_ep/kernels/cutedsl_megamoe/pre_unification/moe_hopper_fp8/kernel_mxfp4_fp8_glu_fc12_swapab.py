@@ -278,6 +278,45 @@ class Sm90SwapABSwigluMxfp4Fp8Fc12Kernel(
             peer32=self.fused_comm_optimizations.paired_bf16_stores,
             skip_zero_counts=self.fused_comm_optimizations.skip_zero_counts,
         )
+        # A full M128 N128 scratch accumulator would need 128 registers
+        # per math thread in addition to the running sum. Restrict the new
+        # fragments to folded pull layouts with K64 or K128 h scales.
+        self._split_fc2_n128 = (
+            tuple(self.mma_tiler) == (256, 128, 256)
+            and self.fc2_row_store_blocker() is None
+            and not self._weight_sf_decoupled()
+            and not self._tail_widths()
+        )
+        mx_pull = (
+            self._fp4_format_name == "MXFP4"
+            and self.has_in_kernel_dispatch_warps
+            and self.fc1_activation == "swiglu"
+            and not self.generate_c
+        )
+        # Unfolded decode tiles have room to keep both K128 operands
+        # live across two WGMMA groups with the store server enabled.
+        decode_layout = (
+            mx_pull
+            and tuple(self.mma_tiler) in ((256, 16, 256), (256, 32, 256))
+            and not self.fold_producer_warps
+            and self.fc1_store_offload
+            and not self.pingpong
+            and not self.rank_dedup
+            and tuple(self.cluster_shape_mn) == (1, 1)
+            and self.token_comm.active_dispatch_warps == 2
+            and self._fc2_activation_scale_k() == MXFP4_K_TILE
+            and not self._weight_sf_decoupled()
+            and not self._tail_widths()
+        )
+        folded_layout = (
+            mx_pull
+            and self.fold_producer_warps
+            and tuple(self.mma_tiler) in ((256, 64, 256), (256, 80, 256))
+        )
+        self._fc1_two_group_pipeline = (
+            self._split_fc2_n128 or folded_layout or decode_layout
+        )
+        self.epilogue._rematerialize_fc1_thread_idx = self._fc1_two_group_pipeline
         self.epilogue._mxfp4_fc1_ready_k256 = (
             self.mxfp4_optimizations.fc1_ready_mode == "k256"
         )
@@ -770,6 +809,18 @@ class Sm90SwapABSwigluMxfp4Fp8Fc12Kernel(
     # LDSM -> PRMT -> RS WGMMA consumer
     # ------------------------------------------------------------------
 
+    def _fc2_slice_mma(self) -> cute.TiledMma:
+        return sm90_utils.make_trivial_tiled_mma(
+            cutlass.Float8E4M3FN,
+            cutlass.Float8E4M3FN,
+            self.a_major_mode,
+            self.b_major_mode,
+            self.acc_dtype,
+            self.atom_layout_mnk,
+            tiler_mn=(64, 64),
+            a_source=warpgroup.OperandSource.RMEM,
+        )
+
     def wgmma_warpgroup_init(
         self,
         tiled_mma,
@@ -788,6 +839,19 @@ class Sm90SwapABSwigluMxfp4Fp8Fc12Kernel(
             (wg_idx, 0, None),
         )
         tCrB = tiled_mma.make_fragment_B(thr_mma.partition_B(sB))
+        if self._split_fc2_n128:
+            # The two FC2 descriptors alias disjoint rows of the same B
+            # stage. FC1 continues to consume its full-width descriptor.
+            narrow = self._fc2_slice_mma()
+            lane = narrow.get_slice(warpgroup_thread_layout(wg_idx))
+            shape = (64, self.mma_tiler[2])
+            low = cute.local_tile(sB, shape, (0, 0, None))
+            high = cute.local_tile(sB, shape, (1, 0, None))
+            tCrB = (
+                tCrB,
+                narrow.make_fragment_B(lane.partition_B(low)),
+                narrow.make_fragment_B(lane.partition_B(high)),
+            )
         cC = cute.make_identity_tensor(
             (self.wgmma_tiler[0], self.wgmma_tiler[1])
         )
@@ -1189,8 +1253,8 @@ class Sm90SwapABSwigluMxfp4Fp8Fc12Kernel(
         stage, so a layout is admitted only where that stage is known to be
         idle and large enough during FC2 tasks, and only with the option
         values it was verified with. On the K128 tiles the FC1 store server
-        drains the stage and the epilogue waits for it. On the K256 N80 tile
-        the producer warps are folded, so there is no server: the stage is
+        drains the stage and the epilogue waits for it. On folded K256 tiles
+        there is no separate store server. The stage is
         read only by the TMA store that ends an FC1 task, and the issuing
         lane waits for that read before the task boundary barrier.
         """
@@ -1203,7 +1267,6 @@ class Sm90SwapABSwigluMxfp4Fp8Fc12Kernel(
         if (
             self.token_back_by_dispatch
             or self.fc2_in_kernel_topk_reduce
-            or self.tail_split_pairs
             or self.dedup_combine
         ):
             return "unsupported FC2 token-back form"
@@ -1212,7 +1275,29 @@ class Sm90SwapABSwigluMxfp4Fp8Fc12Kernel(
         warps = int(self.token_comm.active_dispatch_warps)
         # rank_dedup="dispatch" is the former dedup_dispatch (bit-exact).
         dedup = bool(self.rank_dedup)
-        if tile == (256, 64, MXFP4_K_TILE):
+        folded_rows = (
+            tile[0] == 256
+            and tile[2] == 256
+            and tile[1] in (64, 80, 128)
+            and (tile[1] != 128 or self._fc2_activation_scale_k() in (64, MXFP4_K_TILE))
+            and self._fp4_format_name == "MXFP4"
+            and self.fold_producer_warps
+            and not self.fc1_store_offload
+            and not self.pingpong
+            and not self.generate_c
+            and not self.combine_format.is_quantized
+            and not getattr(self, "_mxfp4_fc2_tail_n8", False)
+            and getattr(self, "_mxfp4_fc1_ready_mode", "tile") == "tile"
+            and not dedup
+            and warps == 1
+            and cluster in ((1, 2), (2, 1))
+            and (not self.tail_split_pairs or cluster == (1, 2))
+        )
+        if self.tail_split_pairs and not folded_rows:
+            return "unsupported split pair layout"
+        if folded_rows:
+            admitted = True
+        elif tile == (256, 64, MXFP4_K_TILE):
             admitted = (
                 self.fc1_store_offload
                 and cluster == (1, 1)
@@ -1275,8 +1360,18 @@ class Sm90SwapABSwigluMxfp4Fp8Fc12Kernel(
         n_half,
         tidx,
     ):
-        """Run K256 FC1 as two synchronous four-WGMMA commit groups."""
-        if local_warp_idx < self.epilogue_warps_per_warpgroup:
+        """Run K256 FC1 with two groups of four K32 steps per stage."""
+        # local_warp_idx is warp_idx modulo four for both math groups.
+        # Constant-fold their redundant guards on N128 to keep live ranges
+        # inside the FC1 and FC2 branches and avoid spills.
+        if (
+            cutlass.const_expr(self._split_fc2_n128)
+            or local_warp_idx < self.epilogue_warps_per_warpgroup
+        ):
+            if cutlass.const_expr(self._split_fc2_n128):
+                full_b = tCrB[0]
+            else:
+                full_b = tCrB
             fp8_fragment_a = tiled_mma.make_fragment_A(
                 tiled_mma.partition_shape_A(
                     (self.wgmma_tile_m, 2 * MXFP4_K_TILE)
@@ -1304,102 +1399,101 @@ class Sm90SwapABSwigluMxfp4Fp8Fc12Kernel(
             )
             thr_mma = tiled_mma.get_slice(tidx % cutlass.Int32(128))
             partitioned_offsets = thr_mma.partition_A(offsets_wg)
-            release_state = ab_consumer_state.clone()
+            # The first K32 overwrites the entire destination. Accumulate
+            # in place on wide tiles to avoid carrying a second M128 result.
+            if cutlass.const_expr(self._split_fc2_n128):
+                accum_temp = accumulators
+            else:
+                accumulators.fill(0.0)
+            if cutlass.const_expr(self._fc1_two_group_pipeline):
+                for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
+                    trace_first = (local_warp_idx == cutlass.Int32(0)) & (k_tile == 0)
+                    if trace_first:
+                        iket.range_push("mx_f1_wait0")
+                    ab_pipeline.consumer_wait(ab_consumer_state)
+                    weight_sf_pipeline.consumer_wait(ab_consumer_state)
+                    if trace_first:
+                        iket.range_pop()
+                    stage_idx = ab_consumer_state.index
+                    cute.copy(
+                        tiled_copy,
+                        smem_partition[(None, None, None, stage_idx)],
+                        copy_view,
+                    )
+                    # Each K128 half writes disjoint A registers. Fence once
+                    # after decoding that half, then issue in increasing K order.
+                    # The second decode can overlap the first four WGMMAs.
+                    for group in cutlass.range_constexpr(2):
+                        if trace_first:
+                            iket.range_push("mx_f1_issue0" if group == 0 else "mx_f1_issue1")
+                            iket.range_push("mx_f1_cvt0" if group == 0 else "mx_f1_cvt1")
+                        begin = group * 4
+                        for offset in cutlass.range_constexpr(4):
+                            self._convert_packed_a_kblock(
+                                packed_registers,
+                                fp8_fragment_a,
+                                partitioned_offsets,
+                                begin + offset,
+                                stage_idx,
+                            )
+                        warpgroup.fence()
+                        if trace_first:
+                            iket.range_pop()
+                            iket.range_push("mx_f1_mma0" if group == 0 else "mx_f1_mma1")
+                        for offset in cutlass.range_constexpr(4):
+                            k_block = begin + offset
+                            if cutlass.const_expr(k_block == 0):
+                                tiled_mma.set(warpgroup.Field.ACCUMULATE, k_tile != 0)
+                            else:
+                                tiled_mma.set(warpgroup.Field.ACCUMULATE, True)
+                            cute.gemm(
+                                tiled_mma,
+                                accum_temp,
+                                fp8_fragment_a[(None, None, k_block)],
+                                full_b[(None, None, k_block, stage_idx)],
+                                accum_temp,
+                            )
+                        warpgroup.commit_group()
+                        if trace_first:
+                            iket.range_pop()
+                            iket.range_pop()
+                    # Drain both groups before reusing A registers or releasing
+                    # the B stage. Keep the last stage until scale promotion.
+                    if trace_first:
+                        iket.range_push("mx_f1_wgwait1")
+                    warpgroup.wait_group(0)
+                    if trace_first:
+                        iket.range_pop()
+                    if k_tile + 1 < k_tile_cnt:
+                        cute.arch.fence_proxy("async.shared", space="cta")
+                        cute.arch.sync_warp()
+                        weight_sf_pipeline.consumer_release(ab_consumer_state)
+                        ab_pipeline.consumer_release(ab_consumer_state)
+                        ab_consumer_state.advance()
+                stage_idx = ab_consumer_state.index
+                release_state = ab_consumer_state
+            else:
+                release_state = ab_consumer_state.clone()
 
-            accumulators.fill(0.0)
-            tiled_mma.set(warpgroup.Field.ACCUMULATE, False)
+                tiled_mma.set(warpgroup.Field.ACCUMULATE, False)
 
-            if local_warp_idx == cutlass.Int32(0):
-                iket.range_push("mx_f1_wait0")
-            ab_pipeline.consumer_wait(ab_consumer_state)
-            weight_sf_pipeline.consumer_wait(ab_consumer_state)
-            if local_warp_idx == cutlass.Int32(0):
-                iket.range_pop()
-            stage_idx = ab_consumer_state.index
-            cute.copy(
-                tiled_copy,
-                smem_partition[(None, None, None, stage_idx)],
-                copy_view,
-            )
-            if local_warp_idx == cutlass.Int32(0):
-                iket.range_push("mx_f1_issue0")
-            for k_block in cutlass.range_constexpr(4):
                 if local_warp_idx == cutlass.Int32(0):
-                    iket.range_push("mx_f1_cvt0")
-                self._convert_packed_a_kblock(
-                    packed_registers,
-                    fp8_fragment_a,
-                    partitioned_offsets,
-                    k_block,
-                    stage_idx,
-                )
-                warpgroup.fence()
-                if local_warp_idx == cutlass.Int32(0):
-                    iket.range_pop()
-                    iket.range_push("mx_f1_mma0")
-                cute.gemm(
-                    tiled_mma,
-                    accum_temp,
-                    fp8_fragment_a[(None, None, k_block)],
-                    tCrB[(None, None, k_block, stage_idx)],
-                    accum_temp,
-                )
-                if local_warp_idx == cutlass.Int32(0):
-                    iket.range_pop()
-                tiled_mma.set(warpgroup.Field.ACCUMULATE, True)
-            warpgroup.commit_group()
-            if local_warp_idx == cutlass.Int32(0):
-                iket.range_pop()
-            if local_warp_idx == cutlass.Int32(0):
-                iket.range_push("mx_f1_wgwait0")
-            warpgroup.wait_group(0)
-            if local_warp_idx == cutlass.Int32(0):
-                iket.range_pop()
-            if local_warp_idx == cutlass.Int32(0):
-                iket.range_push("mx_f1_issue1")
-            for k_block in cutlass.range_constexpr(4, 8):
-                if local_warp_idx == cutlass.Int32(0):
-                    iket.range_push("mx_f1_cvt1")
-                self._convert_packed_a_kblock(
-                    packed_registers,
-                    fp8_fragment_a,
-                    partitioned_offsets,
-                    k_block,
-                    stage_idx,
-                )
-                warpgroup.fence()
-                if local_warp_idx == cutlass.Int32(0):
-                    iket.range_pop()
-                    iket.range_push("mx_f1_mma1")
-                cute.gemm(
-                    tiled_mma,
-                    accum_temp,
-                    fp8_fragment_a[(None, None, k_block)],
-                    tCrB[(None, None, k_block, stage_idx)],
-                    accum_temp,
-                )
-                if local_warp_idx == cutlass.Int32(0):
-                    iket.range_pop()
-            warpgroup.commit_group()
-            if local_warp_idx == cutlass.Int32(0):
-                iket.range_pop()
-            if local_warp_idx == cutlass.Int32(0):
-                iket.range_push("mx_f1_wgwait1")
-            warpgroup.wait_group(0)
-            if local_warp_idx == cutlass.Int32(0):
-                iket.range_pop()
-            ab_consumer_state.advance()
-
-            for k_tile in cutlass.range(1, k_tile_cnt, 1, unroll=1):
+                    iket.range_push("mx_f1_wait0")
                 ab_pipeline.consumer_wait(ab_consumer_state)
                 weight_sf_pipeline.consumer_wait(ab_consumer_state)
+                if local_warp_idx == cutlass.Int32(0):
+                    iket.range_pop()
                 stage_idx = ab_consumer_state.index
                 cute.copy(
                     tiled_copy,
                     smem_partition[(None, None, None, stage_idx)],
                     copy_view,
                 )
+                if local_warp_idx == cutlass.Int32(0):
+                    iket.range_push("mx_f1_issue0")
                 for k_block in cutlass.range_constexpr(4):
+                    if local_warp_idx == cutlass.Int32(0):
+                        iket.range_push("mx_f1_cvt0")
                     self._convert_packed_a_kblock(
                         packed_registers,
                         fp8_fragment_a,
@@ -1408,16 +1502,32 @@ class Sm90SwapABSwigluMxfp4Fp8Fc12Kernel(
                         stage_idx,
                     )
                     warpgroup.fence()
+                    if local_warp_idx == cutlass.Int32(0):
+                        iket.range_pop()
+                        iket.range_push("mx_f1_mma0")
                     cute.gemm(
                         tiled_mma,
                         accum_temp,
                         fp8_fragment_a[(None, None, k_block)],
-                        tCrB[(None, None, k_block, stage_idx)],
+                        full_b[(None, None, k_block, stage_idx)],
                         accum_temp,
                     )
+                    if local_warp_idx == cutlass.Int32(0):
+                        iket.range_pop()
+                    tiled_mma.set(warpgroup.Field.ACCUMULATE, True)
                 warpgroup.commit_group()
+                if local_warp_idx == cutlass.Int32(0):
+                    iket.range_pop()
+                if local_warp_idx == cutlass.Int32(0):
+                    iket.range_push("mx_f1_wgwait0")
                 warpgroup.wait_group(0)
+                if local_warp_idx == cutlass.Int32(0):
+                    iket.range_pop()
+                if local_warp_idx == cutlass.Int32(0):
+                    iket.range_push("mx_f1_issue1")
                 for k_block in cutlass.range_constexpr(4, 8):
+                    if local_warp_idx == cutlass.Int32(0):
+                        iket.range_push("mx_f1_cvt1")
                     self._convert_packed_a_kblock(
                         packed_registers,
                         fp8_fragment_a,
@@ -1426,25 +1536,83 @@ class Sm90SwapABSwigluMxfp4Fp8Fc12Kernel(
                         stage_idx,
                     )
                     warpgroup.fence()
+                    if local_warp_idx == cutlass.Int32(0):
+                        iket.range_pop()
+                        iket.range_push("mx_f1_mma1")
                     cute.gemm(
                         tiled_mma,
                         accum_temp,
                         fp8_fragment_a[(None, None, k_block)],
-                        tCrB[(None, None, k_block, stage_idx)],
+                        full_b[(None, None, k_block, stage_idx)],
                         accum_temp,
                     )
+                    if local_warp_idx == cutlass.Int32(0):
+                        iket.range_pop()
                 warpgroup.commit_group()
+                if local_warp_idx == cutlass.Int32(0):
+                    iket.range_pop()
+                if local_warp_idx == cutlass.Int32(0):
+                    iket.range_push("mx_f1_wgwait1")
                 warpgroup.wait_group(0)
-                weight_sf_pipeline.consumer_release(release_state)
-                ab_pipeline.consumer_release(release_state)
-                release_state.advance()
+                if local_warp_idx == cutlass.Int32(0):
+                    iket.range_pop()
                 ab_consumer_state.advance()
 
-            # Keep the accepted K256 baseline explicit: every outstanding
-            # WGMMA group must be retired before the final scale promotion.
-            # This is redundant with the per-half waits above, but retaining
-            # it avoids carrying an unproven scheduling-only experiment.
-            warpgroup.wait_group(0)
+                for k_tile in cutlass.range(1, k_tile_cnt, 1, unroll=1):
+                    ab_pipeline.consumer_wait(ab_consumer_state)
+                    weight_sf_pipeline.consumer_wait(ab_consumer_state)
+                    stage_idx = ab_consumer_state.index
+                    cute.copy(
+                        tiled_copy,
+                        smem_partition[(None, None, None, stage_idx)],
+                        copy_view,
+                    )
+                    for k_block in cutlass.range_constexpr(4):
+                        self._convert_packed_a_kblock(
+                            packed_registers,
+                            fp8_fragment_a,
+                            partitioned_offsets,
+                            k_block,
+                            stage_idx,
+                        )
+                        warpgroup.fence()
+                        cute.gemm(
+                            tiled_mma,
+                            accum_temp,
+                            fp8_fragment_a[(None, None, k_block)],
+                            full_b[(None, None, k_block, stage_idx)],
+                            accum_temp,
+                        )
+                    warpgroup.commit_group()
+                    warpgroup.wait_group(0)
+                    for k_block in cutlass.range_constexpr(4, 8):
+                        self._convert_packed_a_kblock(
+                            packed_registers,
+                            fp8_fragment_a,
+                            partitioned_offsets,
+                            k_block,
+                            stage_idx,
+                        )
+                        warpgroup.fence()
+                        cute.gemm(
+                            tiled_mma,
+                            accum_temp,
+                            fp8_fragment_a[(None, None, k_block)],
+                            full_b[(None, None, k_block, stage_idx)],
+                            accum_temp,
+                        )
+                    warpgroup.commit_group()
+                    warpgroup.wait_group(0)
+                    weight_sf_pipeline.consumer_release(release_state)
+                    ab_pipeline.consumer_release(release_state)
+                    release_state.advance()
+                    ab_consumer_state.advance()
+
+                # Keep the accepted K256 baseline explicit: every outstanding
+                # WGMMA group must be retired before the final scale promotion.
+                # This is redundant with the per-half waits above, but retaining
+                # it avoids carrying an unproven scheduling-only experiment.
+                warpgroup.wait_group(0)
             # FC1's per-token scale is invariant over K. Read it from the
             # final still-owned stage after all WGMMA retire so no scale
             # fragment remains live across the K256 mainloop.
@@ -1455,12 +1623,15 @@ class Sm90SwapABSwigluMxfp4Fp8Fc12Kernel(
                 stage_idx=stage_idx,
                 scale_plane=cutlass.Int32(0),
                 tidx=tidx,
+                initialize=self._split_fc2_n128,
             )
             # Order the scale loads above before the async-proxy refill.
             cute.arch.fence_proxy("async.shared", space="cta")
             cute.arch.sync_warp()
             weight_sf_pipeline.consumer_release(release_state)
             ab_pipeline.consumer_release(release_state)
+            if cutlass.const_expr(self._fc1_two_group_pipeline):
+                ab_consumer_state.advance()
 
         return ab_consumer_state
 
@@ -1473,8 +1644,12 @@ class Sm90SwapABSwigluMxfp4Fp8Fc12Kernel(
         stage_idx,
         scale_plane,
         tidx,
+        first_m: cutlass.Constexpr = 0,
+        m_count: cutlass.Constexpr = 2,
+        first_n: cutlass.Constexpr = 0,
+        initialize: cutlass.Constexpr = False,
     ) -> None:
-        """Promote one K64 sum while retaining only one token-pair scale."""
+        """Promote one scale block while retaining only one token-pair scale."""
         lane_mod = (tidx % 32) % 4
         accum_regs_per_m64 = self.wgmma_tile_n // 2
         math_n = self.wgmma_tile_n
@@ -1485,10 +1660,12 @@ class Sm90SwapABSwigluMxfp4Fp8Fc12Kernel(
             # the source; the destination keeps the physical token-tile
             # layout (N64 for fc2_tail_n8; the tile of the width select).
             math_n = cute.size(accum_temp)
+        if cutlass.const_expr(m_count == 1):
+            math_n = 2 * cute.size(accum_temp)
         token_group_count = math_n // 8
         for token_group in cutlass.range_constexpr(token_group_count):
             token0 = (
-                cutlass.Int32(token_group * 8)
+                cutlass.Int32(first_n + token_group * 8)
                 + lane_mod * cutlass.Int32(2)
             )
             token1 = token0 + cutlass.Int32(1)
@@ -1498,26 +1675,27 @@ class Sm90SwapABSwigluMxfp4Fp8Fc12Kernel(
             token1_scale = Float32(
                 smem_activation_sf[token1, scale_plane, stage_idx]
             )
-            for m_sub in cutlass.range_constexpr(2):
+            for m_sub in cutlass.range_constexpr(m_count):
                 base = (
-                    m_sub * accum_regs_per_m64
+                    (first_m + m_sub) * accum_regs_per_m64
+                    + first_n // 2
                     + token_group * 4
                 )
                 src_base = m_sub * (math_n // 2) + token_group * 4
                 accumulators[base + 0] = (
-                    accumulators[base + 0]
+                    (Float32(0.0) if cutlass.const_expr(initialize) else accumulators[base + 0])
                     + accum_temp[src_base + 0] * token0_scale
                 )
                 accumulators[base + 1] = (
-                    accumulators[base + 1]
+                    (Float32(0.0) if cutlass.const_expr(initialize) else accumulators[base + 1])
                     + accum_temp[src_base + 1] * token1_scale
                 )
                 accumulators[base + 2] = (
-                    accumulators[base + 2]
+                    (Float32(0.0) if cutlass.const_expr(initialize) else accumulators[base + 2])
                     + accum_temp[src_base + 2] * token0_scale
                 )
                 accumulators[base + 3] = (
-                    accumulators[base + 3]
+                    (Float32(0.0) if cutlass.const_expr(initialize) else accumulators[base + 3])
                     + accum_temp[src_base + 3] * token1_scale
                 )
 
@@ -1599,7 +1777,10 @@ class Sm90SwapABSwigluMxfp4Fp8Fc12Kernel(
     ):
         """Run K256 FC2 with one short-lived converted K128 half."""
 
-        if local_warp_idx < self.epilogue_warps_per_warpgroup:
+        if (
+            cutlass.const_expr(self._split_fc2_n128)
+            or local_warp_idx < self.epilogue_warps_per_warpgroup
+        ):
             fp8_fragment_a = tiled_mma.make_fragment_A(
                 tiled_mma.partition_shape_A(
                     (self.wgmma_tile_m, MXFP4_K_TILE)
@@ -1628,6 +1809,19 @@ class Sm90SwapABSwigluMxfp4Fp8Fc12Kernel(
             thr_mma = tiled_mma.get_slice(tidx % cutlass.Int32(128))
             partitioned_offsets = thr_mma.partition_A(offsets_wg)
 
+            if cutlass.const_expr(self._split_fc2_n128):
+                # Keep the output accumulator live for both M64 slices. Reuse
+                # 32 registers of scratch for each M64 N64 partial sum.
+                a64 = tiled_mma.make_fragment_A(
+                    tiled_mma.partition_shape_A((64, MXFP4_K_TILE))
+                )
+                slice_mma = self._fc2_slice_mma()
+                b_slices = (tCrB[1], tCrB[2])
+                c64 = cute.make_tensor(
+                    accum_temp.iterator,
+                    cute.make_layout(slice_mma.partition_shape_C((64, 64))),
+                )
+
             accumulators.fill(0.0)
             for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
                 ab_pipeline.consumer_wait(ab_consumer_state)
@@ -1651,7 +1845,47 @@ class Sm90SwapABSwigluMxfp4Fp8Fc12Kernel(
                             copy_view[(None, None, packed_k64)],
                         )
 
-                    if cutlass.const_expr(
+                    if cutlass.const_expr(self._split_fc2_n128):
+                        # Each M64 slice keeps the same K32 products and the
+                        # same promotion order as the M128 MMA. One scale
+                        # covers two (K64) or four (K128) K32 products.
+                        blocks = self._fc2_activation_scale_k() // 32
+                        for group in cutlass.range_constexpr(4 // blocks):
+                            first = group * blocks
+                            if cutlass.const_expr(blocks == 4):
+                                plane = (
+                                    k_tile % cutlass.Int32(self._fc2_act_sf_k_tiles_per_group())
+                                ) * 2 + k128_half
+                            else:
+                                plane = cutlass.Int32(k128_half * 2 + group)
+                            for m in cutlass.range_constexpr(2):
+                                for offset in cutlass.range_constexpr(blocks):
+                                    block = first + offset
+                                    convert_packed_a_kblock_from_offset(
+                                        packed_registers, a64, partitioned_offsets,
+                                        block, k128_half * 4 + block, sf_stage_idx, m,
+                                    )
+                                # Reuse the decoded A across both N64 halves.
+                                # Drain before reading or reusing c64.
+                                for part in cutlass.range_constexpr(2):
+                                    warpgroup.fence()
+                                    for offset in cutlass.range_constexpr(blocks):
+                                        block = first + offset
+                                        slice_mma.set(warpgroup.Field.ACCUMULATE, offset != 0)
+                                        b_block = k128_half * 4 + block
+                                        cute.gemm(
+                                            slice_mma, c64, a64[(None, None, block)],
+                                            b_slices[part][(None, None, b_block, stage_idx)],
+                                            c64,
+                                        )
+                                    warpgroup.commit_group()
+                                    warpgroup.wait_group(0)
+                                    self._promote_accum_temp_blockwise_streaming(
+                                        accumulators, c64, smem_activation_sf, stage_idx,
+                                        plane, tidx, first_m=m, m_count=1,
+                                        first_n=part * 64,
+                                    )
+                    elif cutlass.const_expr(
                         self._fc2_activation_scale_k() == MXFP4_K_TILE
                     ):
                         # One h scale per K128 half: both K64 groups feed one
@@ -2123,7 +2357,10 @@ class Sm90SwapABSwigluMxfp4Fp8Fc12Kernel(
         _iket_active,
         tidx,
     ):
-        if local_warp_idx < self.epilogue_warps_per_warpgroup:
+        if (
+            cutlass.const_expr(self._split_fc2_n128)
+            or local_warp_idx < self.epilogue_warps_per_warpgroup
+        ):
             is_phase_linear1 = (
                 work_tile_info.phase == cutlass.Int32(BlockPhase.Linear1)
             )
