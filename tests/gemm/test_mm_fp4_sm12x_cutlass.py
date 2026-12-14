@@ -268,6 +268,9 @@ def test_mm_fp4_cutlass_sm12x_runs_aligned_edge_shapes(monkeypatch, tmp_path, n,
     ref = torch.mm(a.float(), b.float().T)
     cos_sim = F.cosine_similarity(ref.reshape(-1), out.float().reshape(-1), dim=0)
     assert cos_sim > 0.97
+    # The cosine check accepts any positive multiple of the result. The norm ratio
+    # also catches a wrong scale, such as alpha applied twice.
+    assert 0.9 < (out.float().norm() / ref.norm()).item() < 1.1
 
     from flashinfer.gemm import gemm_base
 
@@ -285,6 +288,7 @@ def test_mm_fp4_cutlass_sm12x_runs_aligned_edge_shapes(monkeypatch, tmp_path, n,
         torch.cuda.synchronize()
         cos_sim = F.cosine_similarity(ref.reshape(-1), out.float().reshape(-1), dim=0)
         assert cos_sim > 0.97, f"tactic {tactic}"
+        assert 0.9 < (out.float().norm() / ref.norm()).item() < 1.1, f"tactic {tactic}"
 
 
 def test_mm_fp4_cutlass_without_alpha_in_cuda_graph(monkeypatch, tmp_path):
