@@ -21,7 +21,12 @@ Dispatch contract (the specialized-backend pattern):
 
 - ``backend="auto"`` routes to "specialized" only on the exact shapes of the
   package allowlist (``mm_mxfp8_specialized_sm107_workloads.json``); every
-  other call keeps the stock path, with the reason recorded.
+  other call keeps the stock path, with the reason recorded. The file also
+  lists explicit-only shapes (K=5120 at M=32, (4, 6144, 1024) and
+  (12, 1536, 6144)): the kernel serves them for an
+  explicit ``backend="specialized"`` and ``"auto"`` never picks them, because
+  a serving decode graph that contains them replayed slower with the kernel
+  than with the stock backend.
 - An explicitly selected backend is never silently swapped AND never falls
   back: only ``backend="specialized"`` (or "auto") can reach this kernel, and
   explicit ``backend="specialized"`` that cannot serve a call raises
@@ -98,6 +103,12 @@ def _load_allowlist() -> Optional[dict]:
             "cc": tuple(int(v) for v in payload["compute_capability"]),
             "shapes": frozenset(
                 tuple(int(v) for v in shape) for shape in payload["shapes_mnk"]
+            ),
+            # Served for an explicit backend="specialized" only; "auto" and
+            # the autotuner never pick them (see the note in the JSON).
+            "explicit_only": frozenset(
+                tuple(int(v) for v in shape)
+                for shape in payload.get("explicit_only_shapes_mnk", [])
             ),
         }
     except (
@@ -201,6 +212,7 @@ def _common_supported(
     out: torch.Tensor,
     out_dtype: torch.dtype,
     use_8x4_sf_layout: bool,
+    explicit: bool = False,
 ) -> Optional[str]:
     """GPU-free guards of the specialized backend."""
     if os.environ.get(_DISABLE_ENV) == "1":
@@ -234,7 +246,10 @@ def _common_supported(
     allowlist = _load_allowlist()
     if allowlist is None:
         return "allowlist_unavailable"
-    if (a.shape[0], b.shape[1], a.shape[1]) not in allowlist["shapes"]:
+    mnk = (a.shape[0], b.shape[1], a.shape[1])
+    if mnk not in allowlist["shapes"] and not (
+        explicit and mnk in allowlist["explicit_only"]
+    ):
         return "shape_not_allowlisted"
     return None
 
@@ -301,10 +316,15 @@ def _specialized_supported(
     out: torch.Tensor,
     out_dtype: torch.dtype,
     use_8x4_sf_layout: bool,
+    explicit: bool = False,
 ) -> Optional[str]:
-    """Return ``None`` when the specialized backend serves this call, else the reason."""
+    """Return ``None`` when the specialized backend serves this call, else the reason.
+
+    ``explicit`` is True only for an explicit ``backend="specialized"`` call,
+    which is also served on the explicit-only shapes.
+    """
     reason = _common_supported(
-        a, b, a_descale, b_descale, out, out_dtype, use_8x4_sf_layout
+        a, b, a_descale, b_descale, out, out_dtype, use_8x4_sf_layout, explicit
     )
     if reason is not None:
         return reason
@@ -486,7 +506,7 @@ def dispatch_mm_mxfp8_specialized(
     global _marker_logged
     _stats["calls"] += 1
     reason = _specialized_supported(
-        a, b, a_descale, b_descale, out, out_dtype, use_8x4_sf_layout
+        a, b, a_descale, b_descale, out, out_dtype, use_8x4_sf_layout, explicit
     )
     if reason is None:
         if _launch_specialized(a, b, a_descale, b_descale, out):

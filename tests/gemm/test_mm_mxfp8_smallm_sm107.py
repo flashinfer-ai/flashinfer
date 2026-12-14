@@ -35,6 +35,8 @@ _MIN_COS_SIM = 0.98
 _ALLOWLIST = _load_allowlist()
 assert _ALLOWLIST is not None, "specialized allowlist must ship with the package"
 _ON_LIST_SHAPES = sorted(_ALLOWLIST["shapes"])
+# Served for an explicit backend="specialized" only; "auto" never picks them.
+_EXPLICIT_ONLY_SHAPES = sorted(_ALLOWLIST["explicit_only"])
 # A neighbor of the measured families that is NOT allowlisted.
 _OFF_LIST_SHAPE = (20, 7168, 5120)
 
@@ -78,7 +80,16 @@ def test_allowlist_is_well_formed():
         assert k % 32 == 0, (m, n, k)
         # the kernel's vector stores rely on 8-byte-aligned bf16 output rows
         assert n % 4 == 0, (m, n, k)
-    assert len(shapes) == 34
+    assert len(shapes) == 30
+    # these replay slower than the stock backend inside a serving decode
+    # graph: explicit-only, never an "auto" shape
+    assert _EXPLICIT_ONLY_SHAPES == [
+        (4, 6144, 1024),
+        (12, 1536, 6144),
+        (32, 1152, 5120),
+        (32, 1792, 5120),
+    ]
+    assert not shapes & allowlist["explicit_only"]
     for shape in _ON_LIST_SHAPES:
         assert shape in shapes, shape
     # measured rows that did not beat the strongest stock configuration on
@@ -95,6 +106,23 @@ def test_allowlist_is_well_formed():
         (24, 5120, 2048),
     ]:
         assert excluded not in shapes, excluded
+
+
+@pytest.mark.parametrize("m,n,k", _EXPLICIT_ONLY_SHAPES)
+def test_explicit_only_shapes_are_not_auto_candidates(m, n, k, monkeypatch):
+    """The auto / autotune guard declines an explicit-only shape; the guard of
+    an explicit backend="specialized" call accepts it."""
+    monkeypatch.delenv(_DISABLE_ENV, raising=False)
+    a = torch.zeros((m, k), dtype=torch.float8_e4m3fn)
+    # mm_mxfp8 convention: b is (K, N) column-major, i.e. b.t() contiguous
+    b = torch.zeros((n, k), dtype=torch.float8_e4m3fn).t()
+    a_sf = torch.zeros(_swizzled_sf_numel(m, k), dtype=torch.uint8)
+    b_sf = torch.zeros(_swizzled_sf_numel(n, k), dtype=torch.uint8)
+    out = torch.zeros((m, n), dtype=torch.bfloat16)
+    args = (a, b, a_sf, b_sf, out, torch.bfloat16, False)
+    assert specialized._common_supported(*args) == "shape_not_allowlisted"
+    assert specialized._common_supported(*args, explicit=True) is None
+    assert specialized.specialized_mm_mxfp8_eligible(*args) == "shape_not_allowlisted"
 
 
 def _fp8_cpu_view(shape, offset):
@@ -458,7 +486,9 @@ def test_specialized_matches_exact_reference_on_every_allowlisted_shape(
     allowlist = _load_allowlist()
     assert allowlist is not None
     calls = _count_kernel_launches(monkeypatch)
-    for served, (m, n, k) in enumerate(sorted(allowlist["shapes"]), start=1):
+    for served, (m, n, k) in enumerate(
+        sorted(allowlist["shapes"] | allowlist["explicit_only"]), start=1
+    ):
         a_q, b_q, a_sf, b_sf, _ = _quantized_problem(m, n, k)
         reference = _exact_dequant_reference(a_q, b_q, a_sf, b_sf)
         res = mm_mxfp8(
@@ -482,7 +512,9 @@ def test_specialized_plain_launch_matches_exact_reference_on_every_allowlisted_s
     allowlist = _load_allowlist()
     assert allowlist is not None
     calls = _count_kernel_launches(monkeypatch)
-    for served, (m, n, k) in enumerate(sorted(allowlist["shapes"]), start=1):
+    for served, (m, n, k) in enumerate(
+        sorted(allowlist["shapes"] | allowlist["explicit_only"]), start=1
+    ):
         a_q, b_q, a_sf, b_sf, _ = _quantized_problem(m, n, k)
         reference = _exact_dequant_reference(a_q, b_q, a_sf, b_sf)
         res = mm_mxfp8(
@@ -875,7 +907,7 @@ def _pdl_chain_problem(m, chain):
 @requires_sm107
 @pytest.mark.parametrize(
     "m,chain",
-    [(1, "entry"), (4, "entry"), (8, "entry"), (4, "completion"), (12, "completion")],
+    [(1, "entry"), (4, "entry"), (8, "entry"), (8, "completion"), (12, "completion")],
 )
 def test_specialized_pdl_chain_matches_synchronized_chain(m, chain, monkeypatch):
     """Back-to-back launches with no host synchronization produce exactly what
