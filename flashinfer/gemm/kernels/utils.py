@@ -234,7 +234,11 @@ def _rank_mm_fp4_autotune_tactics(valid_tactics, m, n, real_k, sm_count, max_tac
 
 # Per-tile cost of one persistent-kernel wave on SM100/SM103 MXFP8:
 # K * ns_per_k + fixed_us, least-squares fit over every tactic of a cold-L2
-# CUPTI sweep on B300 (TACTIC tables). Only the ratios between tiles matter.
+# CUPTI sweep on B300. Only the ratios between tiles matter.
+# Bump when _rank_mm_mxfp8_autotune_tactics orders differently: it is part of
+# the tactic cache key, so cached shortlist winners retune once.
+_MM_MXFP8_RANK_POLICY = "wave-fit-v1"
+
 _MM_MXFP8_TILE_WAVE_COST = {
     # (tile_m, tile_n): (ns per K element, fixed us)
     (128, 8): (0.941, 2.36),

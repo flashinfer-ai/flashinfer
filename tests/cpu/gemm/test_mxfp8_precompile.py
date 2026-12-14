@@ -374,14 +374,17 @@ def test_runner_tactic_pool_signature_follows_budget(monkeypatch, sm_minor, low_
     )
     name = "FLASHINFER_MM_MXFP8_CUTE_DSL_MAX_TACTICS"
     monkeypatch.delenv(name, raising=False)
+    policy = gemm_base._MM_MXFP8_RANK_POLICY
     assert runner.get_tactic_cache_key([]) == (
         "max_tactics",
         gemm_base._MM_MXFP8_CUTE_DSL_DEFAULT_MAX_TACTICS,
+        "rank",
+        policy,
     )
     monkeypatch.setenv(name, "0")
     assert runner.get_tactic_cache_key([]) == ("max_tactics", 0)
     monkeypatch.setenv(name, "32")
-    assert runner.get_tactic_cache_key([]) == ("max_tactics", 32)
+    assert runner.get_tactic_cache_key([]) == ("max_tactics", 32, "rank", policy)
     monkeypatch.setenv(name, "-1")
     with pytest.raises(ValueError, match="nonnegative"):
         runner.get_tactic_cache_key([])
