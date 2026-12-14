@@ -162,6 +162,15 @@ def test_sm100_only_build_registers_shared_and_sm100_modules(monkeypatch):
 
 
 @pytest.mark.cpu_only
+def test_sm90_build_registers_trtllm_mnnvl_comm(monkeypatch):
+    # MNNVL allreduce supports SM90; without a prebuilt module every multi-GPU
+    # Hopper start JIT-compiles it.
+    registered = _registered_generators(monkeypatch, {"sm90": True})
+
+    assert "gen_trtllm_mnnvl_comm_module" in registered
+
+
+@pytest.mark.cpu_only
 def test_combined_build_registers_both_variants(monkeypatch):
     registered = _registered_generators(
         monkeypatch,

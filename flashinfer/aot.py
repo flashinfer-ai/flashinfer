@@ -1269,7 +1269,7 @@ def gen_all_modules(
             or has_sm121
         ):
             jit_specs.append(gen_trtllm_comm_module())
-        if has_sm100 or has_sm103:
+        if has_sm90 or has_sm100 or has_sm103:
             jit_specs.append(gen_trtllm_mnnvl_comm_module())
         # Specialized two-rank AR + residual + RMSNorm (allreduce_fusion on compute
         # capability 10.3): one module, built for the exact sm_103a target only.
