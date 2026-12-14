@@ -447,9 +447,12 @@ def test_mm_fp4_auto_sm12x_flag_with_unaligned_shape(
     try:
         ref = mm_fp4(a_fp4, b_fp4.T, a_s, b_s.T, alpha, torch.bfloat16, backend="auto")
     except BackendSupportedError:
-        # auto found no backend for this shape on this host even without the flag,
-        # so there is nothing to compare.
-        pytest.skip(f"No auto backend for N={n}, K={k} on this host, flag or not.")
+        # auto found no backend for this shape on this host without the flag.
+        # With the flag it must find none either, not fall back to CUTLASS.
+        monkeypatch.setenv("FLASHINFER_FP4_GEMM_DISABLE_STREAM_K", "1")
+        with pytest.raises(BackendSupportedError):
+            mm_fp4(a_fp4, b_fp4.T, a_s, b_s.T, alpha, torch.bfloat16, backend="auto")
+        return
     monkeypatch.setenv("FLASHINFER_FP4_GEMM_DISABLE_STREAM_K", "1")
     out = mm_fp4(a_fp4, b_fp4.T, a_s, b_s.T, alpha, torch.bfloat16, backend="auto")
     torch.cuda.synchronize()
