@@ -340,6 +340,21 @@ class RatchetSeedSelector:
             if tid == 0:
                 thresholds[row] = cutlass.Float32(float("-inf"))
                 next_counts[row] = required
+        elif n < required and thresholds[row] == cutlass.Float32(float("-inf")):
+            # No score has been discarded: keep the partial seed until later
+            # waves contain K visible keys. Bank cursors remain variable here.
+            partial_span = (candidates.shape[1] - 8) // self.num_banks
+            partial_next_span = (next_candidates.shape[1] - 8) // self.num_banks
+            partial_bank_count = cutlass.Int32(candidates[row, bank])
+            for partial_offset in cutlass.range(local, partial_bank_count, self.bank_threads):
+                next_candidates[row, 8 + bank * partial_next_span + partial_offset] = candidates[
+                    row, 8 + bank * partial_span + partial_offset
+                ]
+            if local == 0:
+                next_candidates[row, bank] = cutlass.Int64(partial_bank_count)
+            if tid == 0:
+                next_counts[row] = n
+                samples[row, samples.shape[1] - 32] = cutlass.Float32(float("inf"))
         elif n < required:
             if tid == 0:
                 next_counts[row] = cutlass.Int32(-16777216)
@@ -1313,6 +1328,8 @@ class RatchetSeedSelector:
                 samples[row, samples.shape[1] - 31] = out_tau
                 samples[row, samples.shape[1] - 30] = win_hi
                 next_counts[row] = out_cnt
+            if tid < self.num_banks:
+                next_candidates[row, tid] = cutlass.Int64(self.k // self.num_banks)
 
 
 @functools.lru_cache(maxsize=64)
@@ -1717,9 +1734,40 @@ class RatchetDenseW0Selector:
                     hi_val = max(hi_val, cute.arch.shuffle_sync_bfly(hi_val, 1 << step))
 
             if n_vis < required:
+                # Retain every visible W0 score in tile order. The threshold
+                # stays -inf until enough visible keys arrive in later waves.
+                partial_next_span = (next_candidates.shape[1] - 8) // self.num_banks
+                for partial_j in cutlass.range_constexpr(self.items_per_thread):
+                    partial_idx = partial_j * self.threads + tid
+                    if (partial_idx < w0_keys) & (
+                        (vis_mask & (cutlass.Uint32(1) << cutlass.Uint32(partial_j))) != 0
+                    ):
+                        partial_tile_idx = partial_idx // cutlass.Int32(256)
+                        partial_tile_start = sTiles[partial_tile_idx] * cutlass.Int32(256)
+                        partial_phys = partial_tile_start + (partial_idx % cutlass.Int32(256))
+                        partial_rank = partial_phys - max(row_start, partial_tile_start)
+                        for partial_prior in cutlass.range(partial_tile_idx):
+                            partial_prior_start = sTiles[partial_prior] * cutlass.Int32(256)
+                            partial_rank += max(
+                                cutlass.Int32(0),
+                                min(row_end, partial_prior_start + cutlass.Int32(256))
+                                - max(row_start, partial_prior_start),
+                            )
+                        partial_dst_bank = partial_rank % self.num_banks
+                        partial_dst_slot = partial_rank // self.num_banks
+                        next_candidates[row, 8 + partial_dst_bank * partial_next_span + partial_dst_slot] = (
+                            cutlass.Int64(encode(cached_f32[partial_idx], partial_phys, cutlass.Float32, False))
+                        )
+                if tid < self.num_banks:
+                    next_candidates[row, tid] = cutlass.Int64(
+                        (n_vis + self.num_banks - 1 - tid) // self.num_banks
+                    )
                 if tid == 0:
-                    next_counts[row] = cutlass.Int32(-16777216)
-                    thresholds[row] = cutlass.Float32(float("inf"))
+                    next_counts[row] = n_vis
+                    thresholds[row] = cutlass.Float32(float("-inf"))
+                    samples[row, samples.shape[1] - 32] = hi_val
+                    samples[row, samples.shape[1] - 31] = cutlass.Float32(float("-inf"))
+                    samples[row, samples.shape[1] - 30] = hi_val
             else:
                 span_f = hi_val - lo_val
                 use_linear = (

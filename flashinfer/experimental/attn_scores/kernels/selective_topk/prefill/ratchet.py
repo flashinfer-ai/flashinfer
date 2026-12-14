@@ -344,6 +344,10 @@ def _compile_fp8_ratchet_k2(
         num_kv_stages=kv_stages,
     )
     if heads == 32:
+        # Dense W0 spills with six KV stages on SM100; filter waves retain
+        # the requested pipeline depth.
+        if w0_dense:
+            attrs["num_kv_stages"] = 4
         attrs.update(
             num_epi_subtiles=4 if (pair_queries or flash_epi) else 2,
             glm_skip_empty=True,
@@ -930,6 +934,7 @@ class RatchetTopK:
             _sig((*gemm_base, self.dummy_dense, self.starts, self.ends, self._thresh_storage, self.counts_0, self.buf, self.waves[0])),
             use_relu_trick=use_relu_trick, pdl=self.pdl,
             tile_mult=1,
+            resume_cursor=True,
             streaming_store=self.use_streaming_store,
             sorted_tiles=self.use_causal_exit,
             kv_stages=self.fp4_kv_stages,
@@ -940,6 +945,7 @@ class RatchetTopK:
                 _sig((*gemm_base, self.dummy_dense, self.starts, self.ends, self._thresh_storage, self.counts_0, self.buf, self.waves[-1])),
                 use_relu_trick=use_relu_trick, pdl=self.pdl,
                 tile_mult=self.final_tile_mult,
+                resume_cursor=True,
                 streaming_store=self.use_streaming_store,
                 sorted_tiles=self.use_causal_exit,
                 kv_stages=self.fp4_kv_stages,
@@ -2040,6 +2046,7 @@ class RatchetTopK:
             use_relu_trick=use_relu_trick, pdl=self.pdl, pair_queries=pair_queries,
             flash_epi=flash_epi, splits=splits, offsets32=use_offsets32_filt,
             tile_mult=1,
+            resume_cursor=True,
             streaming_store=self.use_streaming_store,
             sorted_tiles=self.use_causal_exit,
             interleave_queries=interleave_q,
@@ -2054,6 +2061,7 @@ class RatchetTopK:
                 use_relu_trick=use_relu_trick, pdl=self.pdl, pair_queries=pair_queries,
                 flash_epi=flash_epi, splits=splits, offsets32=use_offsets32_filt,
                 tile_mult=8,
+                resume_cursor=True,
                 streaming_store=self.use_streaming_store,
                 sorted_tiles=self.use_causal_exit,
                 interleave_queries=interleave_q,
