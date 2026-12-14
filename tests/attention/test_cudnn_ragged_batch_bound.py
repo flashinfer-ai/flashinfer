@@ -35,6 +35,10 @@ def _indptr(lengths):
     return torch.tensor([0, *accumulate(lengths)], dtype=torch.int32)
 
 
+# (D_QK, D_V) at GQA 16/4: the batch bound applies at every Hopper head dim.
+_HEADS = [(64, 64), (128, 128), (192, 128), (256, 256)]
+
+
 def _reference(q, k, v, qs, ks, causal, scales):
     outputs, stats = [], []
     q_start = k_start = 0
@@ -42,7 +46,9 @@ def _reference(q, k, v, qs, ks, causal, scales):
         qq = q[q_start : q_start + nq].double().transpose(0, 1)
         kk = k[k_start : k_start + nk].double().repeat_interleave(4, 1).transpose(0, 1)
         vv = v[k_start : k_start + nk].double().repeat_interleave(4, 1).transpose(0, 1)
-        scores = qq @ kk.transpose(-1, -2) * (256**-0.5 * scales[0] * scales[1])
+        scores = (
+            qq @ kk.transpose(-1, -2) * (q.shape[-1] ** -0.5 * scales[0] * scales[1])
+        )
         if causal:
             rows = torch.arange(nq, device=q.device)
             cols = torch.arange(nk, device=q.device)
@@ -60,13 +66,14 @@ def _check(o, lse, expected, dtype):
     torch.testing.assert_close(lse, expected[1], atol=0.002, rtol=0.002)
 
 
-def _plan(w, qs, ks, dtype, causal):
+def _plan(w, qs, ks, dtype, causal, heads=(256, 256)):
     w.plan(
         _indptr(qs),
         _indptr(ks),
         16,
         4,
-        256,
+        heads[0],
+        head_dim_vo=heads[1],
         q_data_type=dtype,
         kv_data_type=dtype,
         causal=causal,
@@ -82,9 +89,10 @@ def _plan(w, qs, ks, dtype, causal):
         assert w._cudnn_plan.override == (1 << (len(qs) - 1).bit_length(), 128, 65536)
 
 
+@pytest.mark.parametrize("heads", _HEADS)
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("causal", [False, True])
-def test_hopper_batch_bucket_replan(monkeypatch, dtype, causal):
+def test_hopper_batch_bucket_replan(monkeypatch, dtype, causal, heads):
     _require_hopper(monkeypatch)
     torch.manual_seed(13561)
     ws = torch.empty(128 << 20, device="cuda", dtype=torch.uint8)
@@ -93,10 +101,10 @@ def test_hopper_batch_bucket_replan(monkeypatch, dtype, causal):
     for batch in (2, 3, 4, 5, 3):
         qs = [31 + i for i in range(batch)]
         ks = [257 + 9 * i for i in range(batch)]
-        q = torch.randn(sum(qs), 16, 256, device="cuda", dtype=dtype)
-        k = torch.randn(sum(ks), 4, 256, device="cuda", dtype=dtype)
-        v = torch.randn_like(k)
-        _plan(w, qs, ks, dtype, causal)
+        q = torch.randn(sum(qs), 16, heads[0], device="cuda", dtype=dtype)
+        k = torch.randn(sum(ks), 4, heads[0], device="cuda", dtype=dtype)
+        v = torch.randn(sum(ks), 4, heads[1], device="cuda", dtype=dtype)
+        _plan(w, qs, ks, dtype, causal, heads)
         out, lse = w.run(q, k, v, return_lse=True, lse_base="ln")
         _check(out, lse, _reference(q, k, v, qs, ks, causal, (1, 1, 1)), dtype)
         graphs.append(w._cudnn_plan.bound_graph.graph)
@@ -109,15 +117,16 @@ def test_hopper_batch_bucket_replan(monkeypatch, dtype, causal):
 @pytest.mark.parametrize("causal", [False, True])
 @pytest.mark.parametrize("scale_kind", ["default", "scalar", "tensor"])
 @pytest.mark.parametrize("graph_mode", [False, True])
+@pytest.mark.parametrize("heads", [(128, 128), (256, 256)])
 def test_hopper_retained_batch_bound_graph(
-    monkeypatch, dtype, causal, scale_kind, graph_mode
+    monkeypatch, dtype, causal, scale_kind, graph_mode, heads
 ):
     _require_hopper(monkeypatch)
     torch.manual_seed(13577)
     qs, ks = [31, 33, 32], [257, 271, 263]
-    q = torch.randn(sum(qs), 16, 256, device="cuda", dtype=dtype)
-    k = torch.randn(sum(ks), 4, 256, device="cuda", dtype=dtype)
-    v = torch.randn_like(k)
+    q = torch.randn(sum(qs), 16, heads[0], device="cuda", dtype=dtype)
+    k = torch.randn(sum(ks), 4, heads[0], device="cuda", dtype=dtype)
+    v = torch.randn(sum(ks), 4, heads[1], device="cuda", dtype=dtype)
     ws = torch.empty(128 << 20, device="cuda", dtype=torch.uint8)
     w = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(
         ws,
@@ -126,7 +135,7 @@ def test_hopper_retained_batch_bound_graph(
         qo_indptr_buf=torch.empty(4, device="cuda", dtype=torch.int32),
         kv_indptr_buf=torch.empty(4, device="cuda", dtype=torch.int32),
     )
-    _plan(w, qs, ks, dtype, causal)
+    _plan(w, qs, ks, dtype, causal, heads)
     scales = (1.0, 1.0, 1.0) if scale_kind == "default" else (0.5, 0.75, 0.25)
     kwargs = (
         {}
@@ -138,7 +147,7 @@ def test_hopper_retained_batch_bound_graph(
             name: torch.full((1,), value, device="cuda", dtype=torch.float32)
             for name, value in kwargs.items()
         }
-    out = torch.empty_like(q)
+    out = torch.empty(*q.shape[:2], heads[1], device="cuda", dtype=dtype)
     lse = torch.empty(q.shape[:2], device="cuda", dtype=torch.float32)
 
     def run():
@@ -156,7 +165,7 @@ def test_hopper_retained_batch_bound_graph(
         q.mul_(0.75)
         k.neg_()
         v.mul_(0.5)
-        _plan(w, qs, ks, dtype, causal)
+        _plan(w, qs, ks, dtype, causal, heads)
         if scale_kind == "tensor":
             scales = (0.75, 0.5, 0.625)
             for tensor, value in zip(kwargs.values(), scales, strict=True):

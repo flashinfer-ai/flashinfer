@@ -92,9 +92,9 @@ both backend and FROST remain usable through the common graph contract.
 
 ### Hopper ragged declaration cache
 
-For unscaled, direct cumulative-length BF16/FP16 D256 ragged attention on Hopper,
-cuDNN 9.24+ uses a power-of-two batch declaration bound instead of the general
-4096-batch cache. Q/KV sequence cache classes remain unchanged. This reduces
+For unscaled, direct cumulative-length BF16/FP16 ragged attention on Hopper, at
+every head dim, cuDNN 9.24+ uses a power-of-two batch declaration bound instead
+of the general 4096-batch cache. Q/KV sequence cache classes remain unchanged. This reduces
 work in the cuDNN SDPA kernel while retaining plan reuse within a batch bucket;
 crossing that bound requires a different graph. The batch bound does not imply
 a packed-Q capacity. Existing FROST packed-capacity declarations are unchanged.
