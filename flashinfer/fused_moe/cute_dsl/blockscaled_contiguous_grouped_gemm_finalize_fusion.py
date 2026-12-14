@@ -363,6 +363,7 @@ def _get_compiled_finalize_kernel(
             scaling_vector_size=sf_vec_size,
             max_active_clusters=max_active_clusters,
             stream=stream,
+            **({} if is_rubin else {"options": "--enable-tvm-ffi"}),
             # Rubin strides must be runtime Int64s, not Python constexprs.
             **({"c_stride_row": cutlass.Int64(0)} if is_rubin else {}),
         )
@@ -784,29 +785,55 @@ def blockscaled_contiguous_grouped_gemm_finalize_fusion(
     # (a_ptr, b_ptr, a_sf_ptr, b_sf_ptr, c_ptr, alpha_ptr, tile_idx_ptr,
     #  mn_limit_ptr, permuted_idx_ptr, num_tiles_ptr, token_scales_ptr,
     #  [a_per_token_scale_ptr], m, n, k, l, num_tokens, top_k, stream)
-    compiled_gemm(
-        a_ptr,
-        b_ptr,
-        a_sf_ptr,
-        b_sf_ptr,
-        c_ptr,
-        alpha_ptr,
-        tile_idx_ptr,
-        mn_limit_ptr,
-        permuted_idx_ptr,
-        num_tiles_ptr,
-        token_scales_ptr,
-        *([] if is_rubin else [a_per_token_scale_ptr]),
-        permuted_m,
-        n,
-        k,
-        num_experts,
-        seq_len,
-        topk,
-        stream=stream,
-        # Match the runtime stride traced by the Rubin wrapper.
-        **({"c_stride_row": c_stride_row_val} if is_rubin else {}),
-    )
+    # Preserve the native executor for signatures with extra runtime keywords.
+    if is_rubin:
+        compiled_gemm(
+            a_ptr,
+            b_ptr,
+            a_sf_ptr,
+            b_sf_ptr,
+            c_ptr,
+            alpha_ptr,
+            tile_idx_ptr,
+            mn_limit_ptr,
+            permuted_idx_ptr,
+            num_tiles_ptr,
+            token_scales_ptr,
+            *([] if is_rubin else [a_per_token_scale_ptr]),
+            permuted_m,
+            n,
+            k,
+            num_experts,
+            seq_len,
+            topk,
+            stream=stream,
+            # Match the runtime stride traced by the Rubin wrapper.
+            **({"c_stride_row": c_stride_row_val} if is_rubin else {}),
+        )
+    else:
+        compiled_gemm(
+            a_ptr.address,
+            b_ptr.address,
+            a_sf_ptr.address,
+            b_sf_ptr.address,
+            c_ptr.address,
+            alpha_ptr.address,
+            tile_idx_ptr.address,
+            mn_limit_ptr.address,
+            permuted_idx_ptr.address,
+            num_tiles_ptr.address,
+            token_scales_ptr.address,
+            a_per_token_scale_ptr.address
+            if a_per_token_scale_ptr is not None
+            else None,
+            permuted_m,
+            n,
+            k,
+            num_experts,
+            seq_len,
+            topk,
+            torch_stream.cuda_stream,
+        )
 
     return out
 
