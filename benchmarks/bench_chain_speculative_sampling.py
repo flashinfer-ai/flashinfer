@@ -1,7 +1,8 @@
 """Measure the full chain sampler, including the correction/bonus draw.
 
-Run on each revision in a fresh process with its own JIT cache. Inputs are
-reused (no L2 flush). Timing excludes setup, JIT and graph capture.
+Run each revision in a fresh process with its own JIT cache. The timer
+flushes L2 before each measured graph replay. The 32 sampler calls within
+a replay reuse the same inputs. Timing excludes setup, JIT and graph capture.
 """
 
 import argparse
