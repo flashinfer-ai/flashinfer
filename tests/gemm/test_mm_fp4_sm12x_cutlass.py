@@ -199,14 +199,14 @@ def test_mm_fp4_cutlass_sm12x_flag_tuned_entry_kept_after_unset(monkeypatch, tmp
     monkeypatch.setattr(AutoTuner, "choose_one", spy)
     monkeypatch.setenv("FLASHINFER_FP4_GEMM_DISABLE_STREAM_K", "1")
     with autotune(True):
-        run()
-    tuned = run()
+        tuned = run()
     if tuned[1] == -1:
         # Tuning races the default tactic -1 too. When it wins, the tuned entry and
         # an untuned call both run -1, so this test cannot tell them apart.
         pytest.skip("the default tactic -1 won tuning; a kept entry is not observable")
     runner = gemm_base.get_gemm_sm120_module_cutlass_fp4().cutlass_fp4_gemm_runner()
     assert tuned[1] in runner.get_valid_tactics([], None)  # data-parallel
+    assert run() == tuned
     monkeypatch.delenv("FLASHINFER_FP4_GEMM_DISABLE_STREAM_K")
     assert run() == tuned
 
@@ -286,7 +286,7 @@ def test_mm_fp4_cutlass_sm12x_runs_aligned_edge_shapes(monkeypatch, tmp_path, n,
         assert cos_sim > 0.97, f"tactic {tactic}"
 
 
-def test_mm_fp4_cutlass_without_alpha_in_cuda_graph(monkeypatch, tmp_path, request):
+def test_mm_fp4_cutlass_without_alpha_in_cuda_graph(monkeypatch, tmp_path):
     # With the cached 1.0 of _prepare_alpha_for_launch (one per device) cleared,
     # each call under capture must create a 1.0 inside its graph. Creating the
     # cached tensor during capture would fail on stream.synchronize(), and a fill
@@ -296,18 +296,6 @@ def test_mm_fp4_cutlass_without_alpha_in_cuda_graph(monkeypatch, tmp_path, reque
     major, minor = get_compute_capability(torch.device("cuda"))
     if not mm_fp4.is_backend_supported("cutlass", major * 10 + minor):
         pytest.skip("No CUTLASS FP4 GEMM on this GPU.")
-    if (major, minor) == (12, 1):
-        # Measured on a GB10 (SM121): the first replay is wrong in up to half the
-        # elements, not in the last bits; not on every run, so strict=False.
-        request.applymarker(
-            pytest.mark.xfail(
-                reason="SM121: the SM12x CUTLASS FP4 kernel launches with PDL and its "
-                "epilogue reads alpha before the PDL wait, so a replay can read the 1.0 "
-                "before the fill recorded just ahead of it has written it "
-                "(NVIDIA/cutlass#3786)",
-                strict=False,
-            )
-        )
     # A fresh AutoTuner (restored by monkeypatch) has an empty cache, so the captured
     # calls and the eager reference run the same untuned tactic, and other tests'
     # entries stay.
@@ -332,8 +320,21 @@ def test_mm_fp4_cutlass_without_alpha_in_cuda_graph(monkeypatch, tmp_path, reque
     graphs[1].replay()
     graphs[0].replay()
     torch.cuda.synchronize()
-    _assert_untuned_cutlass_outputs_match(outs[1], ref)
-    _assert_untuned_cutlass_outputs_match(outs[0], ref)
+    try:
+        _assert_untuned_cutlass_outputs_match(outs[1], ref)
+        _assert_untuned_cutlass_outputs_match(outs[0], ref)
+    except AssertionError:
+        if (major, minor) != (12, 1):
+            raise
+        # Measured on a GB10 (SM121): the first replay is wrong in up to half the
+        # elements, not in the last bits, and not on every run. Only this output
+        # mismatch is expected there; capture and launch errors still fail.
+        pytest.xfail(
+            "SM121: the SM12x CUTLASS FP4 kernel launches with PDL and its "
+            "epilogue reads alpha before the PDL wait, so a replay can read the 1.0 "
+            "before the fill recorded just ahead of it has written it "
+            "(NVIDIA/cutlass#3786; fixed by flashinfer-ai/flashinfer#10807)"
+        )
 
 
 def test_mm_fp4_cutlass_without_alpha_on_two_streams(monkeypatch, tmp_path):
@@ -365,12 +366,15 @@ def test_mm_fp4_cutlass_without_alpha_on_two_streams(monkeypatch, tmp_path):
     # the caching allocator calls cudaMalloc, which can synchronize and hide a
     # missing wait.
     for stream, out in ((stream_a, out_a), (stream_b, out_b)):
+        stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream):
             mm_fp4(
                 a_fp4, b_fp4.T, a_s, b_s.T, one, torch.bfloat16, out, backend="cutlass"
             )
     # Overwrite the warmup results, so a call below that skipped its launch
-    # would not leave the expected output in place.
+    # would not leave the expected output in place. The warmups run on the side
+    # streams, so wait for them before the fills.
+    torch.cuda.synchronize()
     out_a.fill_(float("nan"))
     out_b.fill_(float("nan"))
     torch.cuda.synchronize()
@@ -441,4 +445,4 @@ def test_mm_fp4_auto_sm12x_flag_with_unaligned_shape(
 
 
 if __name__ == "__main__":
-    pytest.main([__file__])
+    raise SystemExit(pytest.main([__file__]))
