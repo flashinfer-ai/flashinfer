@@ -156,7 +156,9 @@ def source_identity(tree=None, *, script=None):
     tree = Path(tree or Path(__file__).resolve().parents[5]).resolve()
 
     def git(*arguments):
-        return subprocess.check_output(["git", "-C", str(tree), *arguments])
+        return subprocess.check_output(
+            ["git", "-C", str(tree), *arguments], stderr=subprocess.PIPE
+        )
 
     identity = {
         "tree": str(tree),
@@ -167,10 +169,11 @@ def source_identity(tree=None, *, script=None):
     try:
         identity.update(
             commit=git("rev-parse", "HEAD").decode().strip(),
+            dirty=bool(git("status", "--porcelain")),
             diff_sha256=hashlib.sha256(git("diff", "HEAD", "--binary")).hexdigest(),
         )
-    except subprocess.CalledProcessError as error:
-        identity.update(commit=None, provenance_error=str(error))
+    except (FileNotFoundError, subprocess.CalledProcessError) as error:
+        identity.update(commit=None, dirty=None, provenance_error=str(error))
     return identity
 
 
