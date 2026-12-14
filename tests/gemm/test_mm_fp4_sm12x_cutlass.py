@@ -324,6 +324,8 @@ def test_mm_fp4_cutlass_without_alpha_in_cuda_graph(monkeypatch, tmp_path):
         _assert_untuned_cutlass_outputs_match(outs[1], ref)
         _assert_untuned_cutlass_outputs_match(outs[0], ref)
     except AssertionError:
+        # SM120 runs the same PDL launch but has not shown the mismatch (RTX 5090,
+        # RTX Pro 6000), so it stays strict: a mismatch there fails the test.
         if (major, minor) != (12, 1):
             raise
         # Measured on a GB10 (SM121): the first replay is wrong in up to half the
