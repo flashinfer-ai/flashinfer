@@ -189,9 +189,11 @@ class RatchetSeedSelector:
         cache12: bool = False,
         min_blocks_override: int = 0,
         tail_unroll4: bool = True,
+        jump_cert_mode: str = "centered",
     ):
         assert num_banks in (4, 8)
         assert k in (512, 1024, 2048)
+        assert jump_cert_mode in ("centered", "uncentered")
         self.k = k
         self.num_banks = num_banks
         self.qblock = qblock
@@ -203,6 +205,7 @@ class RatchetSeedSelector:
         self.seed_fast = bool(seed_fast)
         self.cache12 = bool(cache12) and (k >= 1024)
         self.tail_unroll4 = bool(tail_unroll4)
+        self.jump_cert_mode = str(jump_cert_mode)
         self.threads = 512
         self.bins = 1024
         self.barrier_id = 13
@@ -238,6 +241,7 @@ class RatchetSeedSelector:
         next_counts,
         jump_rank: cutlass.Int32,
         jump_cert_cfg: cutlass.Int32,
+        scanned_tiles: cutlass.Int32,
         stream: cuda.CUstream,
     ):
         self.kernel(
@@ -252,6 +256,7 @@ class RatchetSeedSelector:
             next_counts,
             jump_rank,
             jump_cert_cfg,
+            scanned_tiles,
         ).launch(
             grid=(candidates.shape[0], 1, 1),
             block=(self.threads, 1, 1),
@@ -274,6 +279,7 @@ class RatchetSeedSelector:
         next_counts,
         jump_rank: cutlass.Int32,
         jump_cert_cfg: cutlass.Int32,
+        scanned_tiles: cutlass.Int32,
     ):
         pdl_prologue(self.pdl)
         row = cute.arch.block_idx()[0]
@@ -290,6 +296,7 @@ class RatchetSeedSelector:
             cute.make_layout(self.num_banks * self.bank_cache),
             byte_alignment=128,
         )
+        tile_cnt = cute.recast_tensor(cached, cutlass.Int32)
         staged = mem.allocate_tensor(
             cutlass.Int64,
             cute.make_layout(self.k),
@@ -864,9 +871,15 @@ class RatchetSeedSelector:
                         )
                         * j_step
                     )
-                # Zero 1,024-bucket SMEM tile hash for per-row Empirical Bernstein cluster certificate.
-                hist[tid] = cutlass.Int32(0)
-                hist[tid + self.threads] = cutlass.Int32(0)
+                if cutlass.const_expr(self.jump_cert_mode == "centered"):
+                    # Zero 4,096-entry collision-free tile counter aliased onto dead `cached` SMEM
+                    # (0 extra SMEM bytes; 2,048 Int64 = 16 KiB <= 32..64 KiB `cached`).
+                    for zj in cutlass.range_constexpr(4):
+                        cached[zj * self.threads + tid] = cutlass.Int64(0)
+                else:
+                    # Zero 1,024-bucket SMEM tile hash for per-row Empirical Bernstein cluster certificate.
+                    hist[tid] = cutlass.Int32(0)
+                    hist[tid + self.threads] = cutlass.Int32(0)
                 cute.arch.barrier(
                     barrier_id=self.barrier_id, number_of_threads=self.threads
                 )
@@ -904,28 +917,54 @@ class RatchetSeedSelector:
                         if cutlass.const_expr(self.enable_jump):
                             if (jump1_ok != 0) & (s0 > cand_tau1):
                                 my_strict1 += cutlass.Int32(1)
-                                tile_b0 = (
-                                    candidate_index(e0, False) >> cutlass.Int32(8)
-                                ) & cutlass.Int32(1023)
-                                cute.arch.atomic_add(
-                                    (hist.iterator + tile_b0).llvm_ptr,
-                                    cutlass.Int32(1),
-                                    sem="relaxed",
-                                    scope="cta",
-                                )
+                                if cutlass.const_expr(
+                                    self.jump_cert_mode == "centered"
+                                ):
+                                    tile_b0 = (
+                                        candidate_index(e0, False) >> cutlass.Int32(8)
+                                    ) & cutlass.Int32(4095)
+                                    cute.arch.atomic_add(
+                                        (tile_cnt.iterator + tile_b0).llvm_ptr,
+                                        cutlass.Int32(1),
+                                        sem="relaxed",
+                                        scope="cta",
+                                    )
+                                else:
+                                    tile_b0 = (
+                                        candidate_index(e0, False) >> cutlass.Int32(8)
+                                    ) & cutlass.Int32(1023)
+                                    cute.arch.atomic_add(
+                                        (hist.iterator + tile_b0).llvm_ptr,
+                                        cutlass.Int32(1),
+                                        sem="relaxed",
+                                        scope="cta",
+                                    )
                             if (jump2_ok != 0) & (s0 > cand_tau2):
                                 my_strict2 += cutlass.Int32(1)
                             if (jump1_ok != 0) & (s1 > cand_tau1):
                                 my_strict1 += cutlass.Int32(1)
-                                tile_b1 = (
-                                    candidate_index(e1, False) >> cutlass.Int32(8)
-                                ) & cutlass.Int32(1023)
-                                cute.arch.atomic_add(
-                                    (hist.iterator + tile_b1).llvm_ptr,
-                                    cutlass.Int32(1),
-                                    sem="relaxed",
-                                    scope="cta",
-                                )
+                                if cutlass.const_expr(
+                                    self.jump_cert_mode == "centered"
+                                ):
+                                    tile_b1 = (
+                                        candidate_index(e1, False) >> cutlass.Int32(8)
+                                    ) & cutlass.Int32(4095)
+                                    cute.arch.atomic_add(
+                                        (tile_cnt.iterator + tile_b1).llvm_ptr,
+                                        cutlass.Int32(1),
+                                        sem="relaxed",
+                                        scope="cta",
+                                    )
+                                else:
+                                    tile_b1 = (
+                                        candidate_index(e1, False) >> cutlass.Int32(8)
+                                    ) & cutlass.Int32(1023)
+                                    cute.arch.atomic_add(
+                                        (hist.iterator + tile_b1).llvm_ptr,
+                                        cutlass.Int32(1),
+                                        sem="relaxed",
+                                        scope="cta",
+                                    )
                             if (jump2_ok != 0) & (s1 > cand_tau2):
                                 my_strict2 += cutlass.Int32(1)
                         bank_id = pos // bank_slots
@@ -958,16 +997,30 @@ class RatchetSeedSelector:
                         if cutlass.const_expr(self.enable_jump):
                             if (jump1_ok != 0) & (win_score > cand_tau1):
                                 my_strict1 += cutlass.Int32(1)
-                                tile_b = (
-                                    candidate_index(win_entry, False)
-                                    >> cutlass.Int32(8)
-                                ) & cutlass.Int32(1023)
-                                cute.arch.atomic_add(
-                                    (hist.iterator + tile_b).llvm_ptr,
-                                    cutlass.Int32(1),
-                                    sem="relaxed",
-                                    scope="cta",
-                                )
+                                if cutlass.const_expr(
+                                    self.jump_cert_mode == "centered"
+                                ):
+                                    tile_b = (
+                                        candidate_index(win_entry, False)
+                                        >> cutlass.Int32(8)
+                                    ) & cutlass.Int32(4095)
+                                    cute.arch.atomic_add(
+                                        (tile_cnt.iterator + tile_b).llvm_ptr,
+                                        cutlass.Int32(1),
+                                        sem="relaxed",
+                                        scope="cta",
+                                    )
+                                else:
+                                    tile_b = (
+                                        candidate_index(win_entry, False)
+                                        >> cutlass.Int32(8)
+                                    ) & cutlass.Int32(1023)
+                                    cute.arch.atomic_add(
+                                        (hist.iterator + tile_b).llvm_ptr,
+                                        cutlass.Int32(1),
+                                        sem="relaxed",
+                                        scope="cta",
+                                    )
                             if (jump2_ok != 0) & (win_score > cand_tau2):
                                 my_strict2 += cutlass.Int32(1)
                         next_candidates[
@@ -1000,10 +1053,18 @@ class RatchetSeedSelector:
                 emp_s2 = cutlass.Int32(0)
                 emp_max = cutlass.Int32(0)
                 if cutlass.const_expr(self.enable_jump):
-                    c0 = hist[tid]
-                    c1 = hist[tid + self.threads]
-                    my_s2 = c0 * c0 + c1 * c1
-                    my_m = max(c0, c1)
+                    if cutlass.const_expr(self.jump_cert_mode == "centered"):
+                        my_s2 = cutlass.Int32(0)
+                        my_m = cutlass.Int32(0)
+                        for rj in cutlass.range_constexpr(8):
+                            c_rj = tile_cnt[rj * self.threads + tid]
+                            my_s2 += c_rj * c_rj
+                            my_m = max(my_m, c_rj)
+                    else:
+                        c0 = hist[tid]
+                        c1 = hist[tid + self.threads]
+                        my_s2 = c0 * c0 + c1 * c1
+                        my_m = max(c0, c1)
                     my_s2 = cute.arch.warp_redux_sync(my_s2, "add")
                     my_m = cute.arch.warp_redux_sync(my_m, "max")
                     if lane == 0:
@@ -1052,15 +1113,28 @@ class RatchetSeedSelector:
                     if cutlass.const_expr(self.enable_jump):
                         if (jump1_ok != 0) & (win_score > cand_tau1):
                             my_strict1 += cutlass.Int32(1)
-                            tile_b = (
-                                candidate_index(win_entry, False) >> cutlass.Int32(8)
-                            ) & cutlass.Int32(1023)
-                            cute.arch.atomic_add(
-                                (hist.iterator + tile_b).llvm_ptr,
-                                cutlass.Int32(1),
-                                sem="relaxed",
-                                scope="cta",
-                            )
+                            if cutlass.const_expr(self.jump_cert_mode == "centered"):
+                                tile_b = (
+                                    candidate_index(win_entry, False)
+                                    >> cutlass.Int32(8)
+                                ) & cutlass.Int32(4095)
+                                cute.arch.atomic_add(
+                                    (tile_cnt.iterator + tile_b).llvm_ptr,
+                                    cutlass.Int32(1),
+                                    sem="relaxed",
+                                    scope="cta",
+                                )
+                            else:
+                                tile_b = (
+                                    candidate_index(win_entry, False)
+                                    >> cutlass.Int32(8)
+                                ) & cutlass.Int32(1023)
+                                cute.arch.atomic_add(
+                                    (hist.iterator + tile_b).llvm_ptr,
+                                    cutlass.Int32(1),
+                                    sem="relaxed",
+                                    scope="cta",
+                                )
                         if (jump2_ok != 0) & (win_score > cand_tau2):
                             my_strict2 += cutlass.Int32(1)
                     next_candidates[
@@ -1086,10 +1160,18 @@ class RatchetSeedSelector:
                 emp_s2 = cutlass.Int32(0)
                 emp_max = cutlass.Int32(0)
                 if cutlass.const_expr(self.enable_jump):
-                    c0 = hist[tid]
-                    c1 = hist[tid + self.threads]
-                    my_s2 = c0 * c0 + c1 * c1
-                    my_m = max(c0, c1)
+                    if cutlass.const_expr(self.jump_cert_mode == "centered"):
+                        my_s2 = cutlass.Int32(0)
+                        my_m = cutlass.Int32(0)
+                        for rj in cutlass.range_constexpr(8):
+                            c_rj = tile_cnt[rj * self.threads + tid]
+                            my_s2 += c_rj * c_rj
+                            my_m = max(my_m, c_rj)
+                    else:
+                        c0 = hist[tid]
+                        c1 = hist[tid + self.threads]
+                        my_s2 = c0 * c0 + c1 * c1
+                        my_m = max(c0, c1)
                     my_s2 = cute.arch.warp_redux_sync(my_s2, "add")
                     my_m = cute.arch.warp_redux_sync(my_m, "max")
                     if lane == 0:
@@ -1129,24 +1211,81 @@ class RatchetSeedSelector:
                         (cutlass.Uint32(jump_cert_cfg) >> cutlass.Uint32(16))
                         & cutlass.Uint32(0xFFFF)
                     )
-                    # Scaled Empirical Bernstein: B_eff = emp_s2 / strict_prev1,
-                    # Var(|TopK ∩ P|) = (1 - f) * mu * B_eff = (1 - f) * (mu / strict_prev1) * emp_s2.
-                    rhs = (
-                        cutlass.Int64(jump_z2_1mf)
-                        * cutlass.Int64(jump_mu)
-                        * cutlass.Int64(emp_s2)
-                    )
-                    m1 = strict_prev1 - jump_mu - emp_max
-                    t1_cert = (jump_z2_1mf == cutlass.Int32(0)) | (
-                        (m1 > cutlass.Int32(0))
-                        & (
-                            cutlass.Int64(m1)
-                            * cutlass.Int64(m1)
-                            * cutlass.Int64(strict_prev1)
-                            * cutlass.Int64(1024)
-                            >= rhs
+                    # Empirical Bernstein finite-population cluster certificate:
+                    # "centered" uses collision-free 4,096-entry exact tile counts with centered
+                    # sample variance S_c = emp_s2 - strict_prev1^2 / scanned_tiles and Bennett
+                    # linear term (z^2(1-f)/3) * emp_max (matching RatchetDenseW0Selector).
+                    t1_cert = cutlass.Boolean(False)
+                    t2_cert = cutlass.Boolean(False)
+                    if cutlass.const_expr(self.jump_cert_mode == "centered"):
+                        if scanned_tiles >= cutlass.Int32(2):
+                            z2_1mf_f = cutlass.Float32(jump_z2_1mf) * cutlass.Float32(
+                                1.0 / 1024.0
+                            )
+                            nt_f = cutlass.Float32(scanned_tiles)
+                            ss_c = max(
+                                cutlass.Float32(0.0),
+                                cutlass.Float32(emp_s2)
+                                - cutlass.Float32(strict_prev1 * strict_prev1) / nt_f,
+                            )
+                            var_req = (
+                                z2_1mf_f
+                                * (
+                                    nt_f
+                                    / cutlass.Float32(scanned_tiles - cutlass.Int32(1))
+                                )
+                                * ss_c
+                            )
+                            bennett = (
+                                z2_1mf_f * cutlass.Float32(1.0 / 3.0)
+                            ) * cutlass.Float32(emp_max)
+                            m1_f = cutlass.Float32(strict_prev1 - jump_mu) - bennett
+                            t1_cert = (jump_z2_1mf == cutlass.Int32(0)) | (
+                                (m1_f > cutlass.Float32(0.0))
+                                & (m1_f * m1_f >= var_req)
+                            )
+                            m2_f = cutlass.Float32(strict_prev2 - jump_mu) - bennett
+                            t2_cert = (
+                                (jump1_ok != 0)
+                                & (strict_prev1 > cutlass.Int32(0))
+                                & (
+                                    (jump_z2_1mf == cutlass.Int32(0))
+                                    | (
+                                        (m2_f > cutlass.Float32(0.0))
+                                        & (m2_f * m2_f >= var_req)
+                                    )
+                                )
+                            )
+                    else:
+                        rhs = (
+                            cutlass.Int64(jump_z2_1mf)
+                            * cutlass.Int64(jump_mu)
+                            * cutlass.Int64(emp_s2)
                         )
-                    )
+                        m1 = strict_prev1 - jump_mu - emp_max
+                        t1_cert = (jump_z2_1mf == cutlass.Int32(0)) | (
+                            (m1 > cutlass.Int32(0))
+                            & (
+                                cutlass.Int64(m1)
+                                * cutlass.Int64(m1)
+                                * cutlass.Int64(strict_prev1)
+                                * cutlass.Int64(1024)
+                                >= rhs
+                            )
+                        )
+                        m2 = strict_prev2 - jump_mu - cutlass.Int32(2) * emp_max
+                        t2_cert = (
+                            (jump1_ok != 0)
+                            & (strict_prev1 > cutlass.Int32(0))
+                            & (m2 > cutlass.Int32(0))
+                            & (
+                                cutlass.Int64(m2)
+                                * cutlass.Int64(m2)
+                                * cutlass.Int64(strict_prev1)
+                                * cutlass.Int64(1024)
+                                >= rhs
+                            )
+                        )
                     t1_ok = (
                         (jump1_ok != 0)
                         & t1_cert
@@ -1154,19 +1293,6 @@ class RatchetSeedSelector:
                         & (strict_prev1 > cutlass.Int32(0))
                         & (strict_prev1 < cutlass.Int32(self.k))
                         & (vis_len >= cutlass.Int32(self.k * 8))
-                    )
-                    m2 = strict_prev2 - jump_mu - cutlass.Int32(2) * emp_max
-                    t2_cert = (
-                        (jump1_ok != 0)
-                        & (strict_prev1 > cutlass.Int32(0))
-                        & (m2 > cutlass.Int32(0))
-                        & (
-                            cutlass.Int64(m2)
-                            * cutlass.Int64(m2)
-                            * cutlass.Int64(strict_prev1)
-                            * cutlass.Int64(1024)
-                            >= rhs
-                        )
                     )
                     t2_ok = (
                         (jump2_ok != 0)
@@ -1204,6 +1330,7 @@ def compile_ratchet_seed_selector(
     cache12: bool = False,
     min_blocks_override: int = 0,
     tail_unroll4: bool = True,
+    jump_cert_mode: str = "centered",
 ):
     def _cand():
         return cute.runtime.make_fake_tensor(
@@ -1238,6 +1365,7 @@ def compile_ratchet_seed_selector(
             cache12=cache12,
             min_blocks_override=min_blocks_override,
             tail_unroll4=tail_unroll4,
+            jump_cert_mode=jump_cert_mode,
         ),
         _cand(),
         _vec(cutlass.Int32),
@@ -1248,6 +1376,7 @@ def compile_ratchet_seed_selector(
         f_samp,
         _vec(cutlass.Int32),
         _vec(cutlass.Int32),
+        cutlass.Int32(0),
         cutlass.Int32(0),
         cutlass.Int32(0),
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
@@ -1281,6 +1410,7 @@ class RatchetDenseW0Selector:
         min_blocks_override: int = 0,
         enable_jump: bool = False,
         jump_cert_mode: str = "centered",
+        max_keys: int = 0,
     ):
         assert num_banks in (4, 8)
         assert k in (512, 1024, 2048)
@@ -1297,14 +1427,16 @@ class RatchetDenseW0Selector:
         self.threads = 512
         self.bins = 1024
         self.barrier_id = 13
-        self.max_keys = 4096 if k == 512 else 8192
-        self.items_per_thread = self.max_keys // self.threads  # 8 (K=512) or 16 (K>=1024)
+        self.max_keys = int(max_keys) if max_keys > 0 else (4096 if k == 512 else 8192)
+        assert self.max_keys in (4096, 8192)
+        self.items_per_thread = self.max_keys // self.threads  # 8 (4096) or 16 (8192)
         if min_blocks_override > 0:
             self.min_blocks = int(min_blocks_override)
         elif self.fast_w0k3:
-            self.min_blocks = 3 if k >= 1024 else 4
+            # 16 items/thread (8192 keys) needs 64-reg budget (3 CTAs/SM) for zero spills.
+            self.min_blocks = 3 if (k >= 1024 or self.max_keys > 4096) else 4
         else:
-            self.min_blocks = 2 if k >= 1024 else 4
+            self.min_blocks = 2 if (k >= 1024 or self.max_keys > 4096) else 4
 
     @cute.jit
     def __call__(
@@ -2216,6 +2348,7 @@ class RatchetDenseW0Fallback:
         *,
         pdl: bool = True,
         deterministic: bool = False,
+        max_keys: int = 0,
     ):
         assert num_banks in (4, 8)
         assert k in (512, 1024, 2048)
@@ -2226,7 +2359,8 @@ class RatchetDenseW0Fallback:
         self.deterministic = bool(deterministic)
         self.threads = 512
         self.barrier_id = 13
-        self.max_keys = 4096 if k == 512 else 8192
+        self.max_keys = int(max_keys) if max_keys > 0 else (4096 if k == 512 else 8192)
+        assert self.max_keys in (4096, 8192)
         self.items_per_thread = self.max_keys // self.threads
 
     @cute.jit
@@ -2721,6 +2855,7 @@ def compile_ratchet_dense_w0_selector(
     min_blocks_override: int = 0,
     enable_jump: bool = False,
     jump_cert_mode: str = "centered",
+    max_keys: int = 0,
 ):
     return cute.compile(
         RatchetDenseW0Selector(
@@ -2733,6 +2868,7 @@ def compile_ratchet_dense_w0_selector(
             min_blocks_override=min_blocks_override,
             enable_jump=enable_jump,
             jump_cert_mode=jump_cert_mode,
+            max_keys=max_keys,
         ),
         *_dense_w0_fake_args(),
         cutlass.Int32(0),
@@ -2750,6 +2886,7 @@ def compile_ratchet_dense_w0_fallback(
     *,
     pdl: bool = True,
     deterministic: bool = False,
+    max_keys: int = 0,
 ):
     return cute.compile(
         RatchetDenseW0Fallback(
@@ -2758,6 +2895,7 @@ def compile_ratchet_dense_w0_fallback(
             qblock,
             pdl=pdl,
             deterministic=deterministic,
+            max_keys=max_keys,
         ),
         *_dense_w0_fake_args(),
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),

@@ -99,11 +99,13 @@ def _geometric_wave_ranges(nt: int, top_k: int, schedule: str = "fast"):
                 cuts = [64, 256, 1024]
     else:
         # Closed-form geometric schedule derived from the fixed 9.0*K candidate capacity:
-        #   w0 fits 100% inside Dense W0 SMEM (16 tiles for K<=512, 32 tiles for K>=1024),
-        #   W = ceil(log_{R_max}(nt / w0)) + 1 waves with 8-tile aligned cuts when nt % 8 == 0.
-        # R_max = 5.1 keeps 1M K>=1024 at 4 waves (128^(1/3) = 5.04 <= 5.1) while guaranteeing
+        #   w0 fits 100% inside Dense W0 SMEM (32 tiles for K>=1024 or K=512 at nt>=512,
+        #   16 tiles for K=512 at nt<512), eliminating the unnecessary 4th wave at 133K
+        #   and 5th wave at 1M for K=512 while doubling W0 sample coverage at R_max=5.1.
+        # R_max = 5.1 keeps 1M at 4 waves (128^(1/3) = 5.04 <= 5.1) while guaranteeing
         # bounded expansion ratios across arbitrary N in [16K, 1M] with zero piecewise cliffs.
-        w0 = 16 if top_k <= 512 else 32
+        use_k512_w0_32 = _env_flag("FLASHINFER_RATCHET_K512_W0_32", True)
+        w0 = 32 if (top_k > 512 or (use_k512_w0_32 and nt >= 512)) else 16
         r_max = float(os.environ.get("FLASHINFER_RATCHET_R_MAX", "5.1") or "5.1")
         if nt <= w0:
             cuts = []
@@ -532,6 +534,14 @@ class RatchetTopK:
         self.use_jump = eff_schedule in ("safe_jump", "jump")
         self.use_multijump = eff_schedule == "safe_jump"
         self.w0_jump_cert = "centered"
+        self.seed_jump_cert = (
+            os.environ.get("FLASHINFER_RATCHET_SEED_JUMP_CERT", "centered")
+            or "centered"
+        ).strip().lower()
+        assert self.seed_jump_cert in ("centered", "uncentered")
+        self.max_dense_w0_keys = (
+            8192 if (top_k >= 1024 or self.wave_ranges[0][1] > 16) else 4096
+        )
         w0_jump_min_k = int(
             os.environ.get("FLASHINFER_RATCHET_W0_JUMP_MIN_K", "1024") or "1024"
         )
@@ -539,7 +549,7 @@ class RatchetTopK:
             eff_schedule == "safe_jump"
             and len(self.wave_ranges) >= 3
             and top_k >= w0_jump_min_k
-            and (self.wave_ranges[0][1] * 256) <= (4096 if top_k == 512 else 8192)
+            and (self.wave_ranges[0][1] * 256) <= self.max_dense_w0_keys
         )
         self.use_sort_waves = _env_flag("FLASHINFER_RATCHET_SORT_WAVES", True)
         self.use_streaming_store = _env_flag(
@@ -608,26 +618,29 @@ class RatchetTopK:
         self.recovery_counters = torch.zeros((m // qtile,), device=dev, dtype=torch.int32)
 
         # Deterministic CPU-seeded random tile permutation.
-        # For FP8 when all wave boundaries align to 8 (2,048-key super-tiles = 16 KV-128
-        # blocks), keep ALL prefix waves W0..W_{W-2} at fine 256-key granularity (stratified
-        # across the full sequence so 16K buried needles & contiguous tie blocks never miss
-        # the prefix) and run the giant final wave W_{W-1} at 2,048-key super-tile granularity
+        # When all wave boundaries align to 8 (2,048-key super-tiles = 16 KV-128 blocks),
+        # keep ALL prefix waves W0..W_{W-2} at fine 256-key granularity (stratified across
+        # the full sequence so 16K buried needles & contiguous tie blocks never miss the
+        # prefix) and run the giant final wave W_{W-1} at 2,048-key super-tile granularity
         # (hoisted sTiles LDS + 256 KiB contiguous TMA):
-        #   - H64: final wave on all aligned configs.
-        #   - H32 (top_k < 2048, i.e. non-pair_queries): final wave when prefix >= 160 tiles
-        #     (H32 K=2048 pair_queries stays at tile_mult=1).
+        #   - FP8 H64: final wave on all aligned configs.
+        #   - FP8 H32 & MXFP4 H32: final wave when prefix >= 160 tiles.
+        use_h32_k2048_st = (not self.use_smem_compact) and _env_flag(
+            "FLASHINFER_RATCHET_H32_K2048_SUPERTILE", True
+        )
+        use_fp4_st = _env_flag("FLASHINFER_RATCHET_FP4_SUPERTILE", True)
         aligned_8 = (
-            (not is_mxfp4)
+            ((not is_mxfp4) or use_fp4_st)
             and (len(self.wave_ranges) >= 2)
             and (nt % 8 == 0)
             and all((s % 8 == 0) and (t % 8 == 0) for s, t in self.wave_ranges)
         )
-        if aligned_8 and heads == 64:
+        if aligned_8 and (not is_mxfp4) and heads == 64:
             self.supertile_from_wave = len(self.wave_ranges) - 1
         elif (
             aligned_8
             and heads == 32
-            and top_k < 2048
+            and (is_mxfp4 or top_k < 2048 or use_h32_k2048_st)
             and sum(t for _, t in self.wave_ranges[:-1]) >= 160
         ):
             self.supertile_from_wave = len(self.wave_ranges) - 1
@@ -784,7 +797,7 @@ class RatchetTopK:
 
         # Single-buffer in-place candidate arena (cuts 1M VRAM by ~3x -> 0.52x-0.90x of selective)
         self.buf = torch.empty((m, cols_filt), device=dev, dtype=torch.int64)
-        max_dense_w0_keys = 4096 if top_k == 512 else 8192
+        max_dense_w0_keys = self.max_dense_w0_keys
         self.use_w0_dense = (
             not (self.use_jump and self.jump_wave_idx == 0)
             and w0_keys <= max_dense_w0_keys
@@ -940,9 +953,15 @@ class RatchetTopK:
                 min_blocks_override=w0k3_mb,
                 enable_jump=w0_jump,
                 jump_cert_mode=self.w0_jump_cert,
+                max_keys=self.max_dense_w0_keys,
             )
             k3_w0_fb_fn = compile_ratchet_dense_w0_fallback(
-                512, 8, 4, pdl=self.pdl, deterministic=self.deterministic
+                512,
+                8,
+                4,
+                pdl=self.pdl,
+                deterministic=self.deterministic,
+                max_keys=self.max_dense_w0_keys,
             )
             k3_w0_fb_args = (self.w0_dense, self.waves[0], self.starts, self.ends, self.buf, self.thresholds, self.samples, self.dummy_queue, self.counts_a)
             k3_w0_args = (*k3_w0_fb_args, cutlass.Int32(w0_j_rcfg), cutlass.Int32(w0_j_ccfg))
@@ -959,6 +978,7 @@ class RatchetTopK:
                 cache12=seed_cache12,
                 min_blocks_override=seed_mb,
                 tail_unroll4=self.use_seed_tail4,
+                jump_cert_mode=self.seed_jump_cert,
             )
             k3_w0_fb_fn = None
             k3_w0_fb_args = None
@@ -974,6 +994,7 @@ class RatchetTopK:
                 self.counts_a,
                 cutlass.Int32(w0_j_rcfg),
                 cutlass.Int32(w0_j_ccfg),
+                cutlass.Int32(self.wave_ranges[0][1]),
             )
         k3_merge_fn = compile_ratchet_seed_selector(
             512,
@@ -988,6 +1009,7 @@ class RatchetTopK:
             cache12=seed_cache12,
             min_blocks_override=seed_mb,
             tail_unroll4=self.use_seed_tail4,
+            jump_cert_mode=self.seed_jump_cert,
         )
         need_merge_prev = any(
             (wi not in self.jump_cfgs) and ((wi - 1) in self.jump_cfgs)
@@ -1007,6 +1029,7 @@ class RatchetTopK:
                 cache12=seed_cache12,
                 min_blocks_override=seed_mb,
                 tail_unroll4=self.use_seed_tail4,
+                jump_cert_mode=self.seed_jump_cert,
             )
             if need_merge_prev
             else k3_merge_fn
@@ -1025,6 +1048,7 @@ class RatchetTopK:
                 cache12=seed_cache12,
                 min_blocks_override=seed_mb,
                 tail_unroll4=self.use_seed_tail4,
+                jump_cert_mode=self.seed_jump_cert,
             )
             if (self.use_jump and self.jump_wave_idx > 0)
             else k3_merge_fn
@@ -1043,6 +1067,7 @@ class RatchetTopK:
                 cache12=seed_cache12,
                 min_blocks_override=seed_mb,
                 tail_unroll4=self.use_seed_tail4,
+                jump_cert_mode=self.seed_jump_cert,
             )
             if len(self.jump_cfgs) > 1
             else k3_jump_fn
@@ -1909,6 +1934,9 @@ class RatchetTopK:
                             nc,
                             cutlass.Int32(j_rcfg),
                             cutlass.Int32(j_ccfg),
+                            cutlass.Int32(
+                                sum(c for _, c in self.wave_ranges[: wi + 1])
+                            ),
                         ),
                         self.buf,
                     ),
@@ -2023,9 +2051,15 @@ class RatchetTopK:
                 min_blocks_override=w0k3_mb,
                 enable_jump=w0_jump,
                 jump_cert_mode=self.w0_jump_cert,
+                max_keys=self.max_dense_w0_keys,
             )
             k3_w0_fb_fn = compile_ratchet_dense_w0_fallback(
-                top_k, num_banks, qtile, pdl=self.pdl, deterministic=self.deterministic
+                top_k,
+                num_banks,
+                qtile,
+                pdl=self.pdl,
+                deterministic=self.deterministic,
+                max_keys=self.max_dense_w0_keys,
             )
             k3_w0_fb_args = (self.w0_dense, self.waves[0], self.starts, self.ends, self.buf, self.thresholds, self.samples, self.dummy_queue, self.counts_a)
             k3_w0_args = (*k3_w0_fb_args, cutlass.Int32(w0_j_rcfg), cutlass.Int32(w0_j_ccfg))
@@ -2042,6 +2076,7 @@ class RatchetTopK:
                 cache12=seed_cache12,
                 min_blocks_override=seed_mb,
                 tail_unroll4=self.use_seed_tail4,
+                jump_cert_mode=self.seed_jump_cert,
             )
             k3_w0_fb_fn = None
             k3_w0_fb_args = None
@@ -2057,6 +2092,7 @@ class RatchetTopK:
                 self.counts_a,
                 cutlass.Int32(w0_j_rcfg),
                 cutlass.Int32(w0_j_ccfg),
+                cutlass.Int32(self.wave_ranges[0][1]),
             )
         k3_merge_fn = compile_ratchet_seed_selector(
             top_k,
@@ -2071,6 +2107,7 @@ class RatchetTopK:
             cache12=seed_cache12,
             min_blocks_override=seed_mb,
             tail_unroll4=self.use_seed_tail4,
+            jump_cert_mode=self.seed_jump_cert,
         )
         need_merge_prev = any(
             (wi not in self.jump_cfgs) and ((wi - 1) in self.jump_cfgs)
@@ -2090,6 +2127,7 @@ class RatchetTopK:
                 cache12=seed_cache12,
                 min_blocks_override=seed_mb,
                 tail_unroll4=self.use_seed_tail4,
+                jump_cert_mode=self.seed_jump_cert,
             )
             if need_merge_prev
             else k3_merge_fn
@@ -2108,6 +2146,7 @@ class RatchetTopK:
                 cache12=seed_cache12,
                 min_blocks_override=seed_mb,
                 tail_unroll4=self.use_seed_tail4,
+                jump_cert_mode=self.seed_jump_cert,
             )
             if (self.use_jump and self.jump_wave_idx > 0)
             else k3_merge_fn
@@ -2126,6 +2165,7 @@ class RatchetTopK:
                 cache12=seed_cache12,
                 min_blocks_override=seed_mb,
                 tail_unroll4=self.use_seed_tail4,
+                jump_cert_mode=self.seed_jump_cert,
             )
             if len(self.jump_cfgs) > 1
             else k3_jump_fn
@@ -3553,6 +3593,9 @@ class RatchetTopK:
                             nc,
                             cutlass.Int32(j_rcfg),
                             cutlass.Int32(j_ccfg),
+                            cutlass.Int32(
+                                sum(c for _, c in self.wave_ranges[: wi + 1])
+                            ),
                         ),
                         self.buf,
                     ),
