@@ -2462,6 +2462,10 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                         a_pipeline.consumer_wait(a_consumer_state, peek_a_full_status)
                         # A/SFA were written by cp.async (generic proxy) and are read by
                         # tcgen05.mma / tcgen05.cp (async proxy): order them with a proxy fence.
+                        # The a_pipeline completion releases the cp.async writes to the generic
+                        # proxy only, so this thread fences after its acquire wait and before
+                        # relaying to the leader CTA's MMA warp. The PTX memory model requires
+                        # the fence even though current hardware works without it.
                         cute.arch.fence_proxy(
                             "async.shared",
                             space="cta",
@@ -2830,7 +2834,12 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                         if cutlass.const_expr(not self.use_2cta_instrs):
                             # A/SFA were written by cp.async (generic proxy) and are read by
                             # tcgen05.mma / tcgen05.cp (async proxy) below: order them with a
-                            # proxy fence. The 2-CTA path fences in the A sync transform warp.
+                            # proxy fence. The a_pipeline completion releases the cp.async
+                            # writes to the generic proxy only, so the acquire wait alone does
+                            # not make them visible to this thread's async-proxy reads. The PTX
+                            # memory model requires the fence even though current hardware
+                            # works without it. The 2-CTA path fences in the A sync transform
+                            # warp.
                             cute.arch.fence_proxy(
                                 "async.shared",
                                 space="cta",
