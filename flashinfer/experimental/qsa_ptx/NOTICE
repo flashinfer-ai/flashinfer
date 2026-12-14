@@ -1,0 +1,5 @@
+Copyright 2026 Co-developed by KDA (Kernel Design Agents)
+
+Query sparse attention implementation under the MIT license.
+Retained attribution: Copyright (c) 2023-2026 Songlin Yang, Yu Zhang, Zhiyuan Li.
+Uses public NVIDIA CUDA and CuTe DSL interfaces.
