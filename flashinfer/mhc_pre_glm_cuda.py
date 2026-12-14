@@ -20,8 +20,18 @@ big-fuse path. Kill switch: FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1.
 
 Numerics contract: the fused projection runs on tensor cores with
 reduced-precision operands (the fp32 ``fn`` weights are converted to
-bf16/tf32 depending on the token-count arm) and fp32 accumulation, and some
-epilogues accumulate in bf16. The backend is validated against an fp32
+bf16/tf32 depending on the token-count arm) and fp32 accumulation.
+``layer_input`` is formed in one of two ways. A packed bf16 chain, which
+rounds the gates and each partial sum to bf16, is used by the kernels
+dedicated to a token count (``T`` in 1, 2, 4, ..., 64 and the powers of two
+from 128 to 16384, except 2048) and, with the output norm, at every ``T >= 17``
+outside ``1472..2048``. Against the correctly rounded result it differs on about a
+third of the elements, mostly by one bf16 step and on a few by
+several. Every other launch forms ``layer_input`` in fp32 and rounds once. On
+tokens with large activations (``|layer_input|`` of 8 or more, where one bf16
+step is at least 0.0625) the packed chain exceeds the max-error cap below;
+after the output norm the same relative error is inside the tolerance on
+served activations. The backend is validated against an fp32
 reference at the audited tolerance (atol 4e-3, rtol 1e-2, matched ratio
 >= 0.995, max-error cap 0.05) on GLM-5.3 workload statistics; fp32 weight
 structure below bf16/tf32 resolution is not preserved. Callers that need

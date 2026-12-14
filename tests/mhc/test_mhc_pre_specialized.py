@@ -393,6 +393,51 @@ def test_specialized_off_grid_token_counts_match_reference(T, serving):
     _assert_tol(out, ref, _norm_gain(unnormed, w, SERVE_NORM_EPS))
 
 
+def _bf16_step(want):
+    """Spacing of bf16 values in the binade of each element (exact)."""
+    _, exponent = torch.frexp(want.abs().clamp_min(2.0**-120))
+    return torch.ldexp(torch.ones_like(want), exponent - 8)
+
+
+@requires_sm103
+@pytest.mark.parametrize(
+    "T", [100, 200, 300, 471, 700, 1000, 1300, 3000, 6000, 13000, 16383]
+)
+def test_off_grid_collapse_is_fp32_with_large_activations(T):
+    """Without the output norm, a token count that has no dedicated kernel
+    forms layer_input in fp32 and rounds once, so it is the correctly rounded
+    collapse up to the gates' fp32 error, also on tokens whose activations
+    are large (where one bf16 step of the output exceeds the absolute cap of
+    the audited tolerance, so that contract cannot be used to check them).
+    The packed bf16 chain of the dedicated kernels differs from the correctly
+    rounded collapse on more than a quarter of the elements."""
+    residual, fn, hc_scale, hc_base = _make_inputs(T, seed=900 + T)
+    # bf16-representable projection weights, as a bf16 checkpoint has: the
+    # reduced-precision projection then adds no gate error of its own.
+    fn = fn.to(torch.bfloat16).float()
+    res = residual.float()
+    stream_gain = torch.tensor([30.0, 60.0, 200.0, 500.0], device=res.device)
+    res[1] *= stream_gain.view(HC, 1)
+    res[T // 2] *= 2000.0
+    residual = res.to(torch.bfloat16)
+    got = mhc_pre(residual, fn, hc_scale, hc_base, backend="specialized")[2]
+    assert spec_mod.LAST_FALLBACK_REASONS == []
+    x = residual.reshape(T, HC * H).double()
+    mixes = (x @ fn.double().t()) * torch.rsqrt(x.square().mean(-1, keepdim=True) + EPS)
+    pre = torch.sigmoid(mixes[:, :HC] * hc_scale[0].double() + hc_base[:HC].double())
+    exact = ((pre + EPS).unsqueeze(-1) * residual.double()).sum(1)
+    want = exact.to(torch.bfloat16).double()
+    step = _bf16_step(want)
+    err = (got.double() - want).abs()
+    assert torch.isfinite(got.float()).all()
+    frac = float((err > 0).double().mean())
+    assert frac < 0.01, f"{frac} of the elements differ"
+    # Largest error: two steps (a binade boundary) plus the fp32 gate error.
+    slack = 1e-4 * residual.double().abs().sum(1)
+    worst = float(((err - slack) / step).max())
+    assert worst <= 2.0, f"an element is off by {worst} bf16 steps"
+
+
 @requires_sm103
 @pytest.mark.parametrize(
     "T", [17, 65, 100, 129, 300, 513, 1000, 1300, 2049, 4353, 8193]
