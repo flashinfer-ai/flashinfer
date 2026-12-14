@@ -258,7 +258,9 @@ def test_per_token(nvfp4_4over6_config, gated, tokens):
     _eq(written, s)
     _eq(_cute(m, codes, sf.unsqueeze(-1), ids, weights, g1, base, g2, **kw), out)
     if nvfp4_4over6_config:  # the recipe reached the kernels
-        assert not torch.equal(_trt(m, codes, sf8, *args, per_token_scale=s), out)
+        assert not torch.equal(
+            _trt(m, codes, sf8, *args, per_token_scale=s, nvfp4_4over6=None), out
+        )
 
 
 @pytest.mark.parametrize("gated", [True, False])
@@ -312,6 +314,19 @@ def test_alltoall():
     assert local.any() and not local.all()
     _eq(out[local], ep[local])
     assert (out[~local] == 7).all()
+
+
+def test_wrapper_hidden_size():
+    """The wrapper's SM80 path runs the functional API and rejects a w2 whose rows are
+    not its hidden_size."""
+    m = _model(True)
+    x, ids, weights = _inputs(1)
+    g1, g2 = m["w1_g"], m["w2_g"]
+    args = (x, None, ids, weights, m["w1"], m["r1"], g1, None, m["w2"], m["r2"], g2)
+    out = flashinfer.CuteDslMoEWrapper(E, K, H, I, quant_mode="w4a16").run(*args)
+    _eq(out, _cute(m, x, None, ids, weights, g1, None, g2, quant_mode="w4a16"))
+    with pytest.raises(ValueError, match="hidden_size"):
+        flashinfer.CuteDslMoEWrapper(E, K, 2 * H, I, quant_mode="w4a16").run(*args)
 
 
 @pytest.mark.parametrize("gated", [True, False])

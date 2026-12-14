@@ -1996,6 +1996,11 @@ class CuteDslMoEWrapper:
         """
         if x.is_cuda and torch.cuda.get_device_capability(x.device)[0] < 10:
             # Below SM100: the functional API's SM80 path under this configuration.
+            if w2_weight.shape[1] != self.hidden_size:
+                raise ValueError(
+                    f"w2_weight has {w2_weight.shape[1]} output rows, expected "
+                    f"hidden_size={self.hidden_size}"
+                )
             return cute_dsl_fused_moe(
                 x, x_sf, token_selected_experts, token_final_scales, w1_weight, w1_weight_sf,
                 w1_alpha, fc2_input_scale, w2_weight, w2_weight_sf, w2_alpha, self.num_experts,

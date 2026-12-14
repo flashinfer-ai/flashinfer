@@ -199,8 +199,9 @@ def _e2m1_and_ufp8sf_scale_to_float_cpu(
         # E4M3: interpret raw bytes as float8_e4m3fn
         sf_float = ufp8_scale_tensor.view(torch.float8_e4m3fn).float()
     else:
-        # UE8M0: 2^(byte - 127)
-        sf_float = torch.pow(2.0, ufp8_scale_tensor.float() - 127.0)
+        # UE8M0: 2^(byte - 127); byte 0 decodes to zero, as in the native op
+        sf_byte = ufp8_scale_tensor.float()
+        sf_float = torch.where(sf_byte == 0, 0.0, torch.pow(2.0, sf_byte - 127.0))
 
     # Broadcast each SF over its sf_vec_size consecutive FP4 elements
     sf_expanded = sf_float.repeat_interleave(sf_vec_size, dim=-1)  # [M, K]
