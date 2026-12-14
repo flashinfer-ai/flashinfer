@@ -23,7 +23,6 @@ that single-GPU tests cannot:
   - Workspace shape [cp_size, ws_elems] with real multi-rank segments
 
 Run:
-  mpirun -np 2 pytest tests/comm/test_mnnvl_dcp_alltoall.py -v -s
   mpirun -np 4 pytest tests/comm/test_mnnvl_dcp_alltoall.py -v -s
 """
 
@@ -69,6 +68,7 @@ def _mpi4py_available() -> bool:
 
 
 pytestmark = [
+    pytest.mark.gpu_resources(count=4, launcher="mpi", ranks=4),
     pytest.mark.skipif(
         not _dcp_alltoall_supported(),
         reason="Requires SM90+ GPU (Hopper or Blackwell family)",
@@ -112,37 +112,23 @@ def _setup_rank():
 
 # ─── Module-level MNNVL workspace (allocated once, reused across tests) ──
 
-# Guard module-level allocation: pytestmark skipif conditions are not
-# enforced during module import (collection phase). If we allocate
-# unconditionally, CI environments without MNNVL will fail at
-# collection time instead of gracefully skipping.
-if _dcp_alltoall_supported() and mnnvl_available() and _mpi4py_available():
+
+@pytest.fixture(scope="module", autouse=True)
+def mnnvl_workspace():
+    # Collection must not allocate GPU memory before the launcher is selected.
+    # The bump allocator cannot free individual buffers, so share one per module.
+    global _rank, _cp_size, _comm, _mnnvl_workspace
     _rank, _cp_size, _comm = _setup_rank()
-
-    def _allocate_mnnvl_workspace_once():
-        """Allocate MNNVL workspace once at module level via the public API.
-
-        MnnvlMemory uses a global bump allocator that doesn't support
-        individual frees. Allocating per-test causes segfaults when
-        workspace tensors from previous tests get GC'd. So we allocate
-        once and reuse.
-        """
-        MnnvlMemory.initialize()
-        MnnvlMemory.comm = _comm
-
-        mapping = Mapping(
-            world_size=_cp_size,
-            rank=_rank,
-            cp_size=_cp_size,
-            tp_size=1,
-            pp_size=1,
-        )
-        return decode_cp_a2a_allocate_mnnvl_workspace(mapping)
-
-    _mnnvl_workspace = _allocate_mnnvl_workspace_once()
-else:
-    _rank, _cp_size, _comm = 0, 1, None
-    _mnnvl_workspace = None
+    MnnvlMemory.initialize()
+    MnnvlMemory.comm = _comm
+    mapping = Mapping(
+        world_size=_cp_size,
+        rank=_rank,
+        cp_size=_cp_size,
+        tp_size=1,
+        pp_size=1,
+    )
+    _mnnvl_workspace = decode_cp_a2a_allocate_mnnvl_workspace(mapping)
 
 
 # ─── Tests ───────────────────────────────────────────────────────────────

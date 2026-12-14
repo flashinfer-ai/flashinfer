@@ -5,25 +5,24 @@ from __future__ import annotations
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any, TypeAlias
 
+from .....core.tuning_state import prepared_for_serving, record_prepared
+
 if TYPE_CHECKING:
     import torch
 
     from flashinfer.autotuner import TuningContext
-    from .....kernel_src.sm100.next_cutedsl_megamoe.shim.block_scaled import (
+    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources.block_scaled import (
         BlockScaledSymmBuffer,
         TransformedBlockScaledWeights,
     )
-    from .mxfp8_mxfp8_bf16_cutedsl.backend import Mxfp8CutedslMegaKernelBackend
     from .standard_cutedsl import _StandardBlockScaledBackend
 
-    BlackwellBackend: TypeAlias = (
-        Mxfp8CutedslMegaKernelBackend | _StandardBlockScaledBackend
-    )
+    BlackwellBackend: TypeAlias = _StandardBlockScaledBackend
 
 
 def tuning_context() -> TuningContext:
     from flashinfer.autotuner import AutoTuner
-    from .....kernel_src.sm100.next_cutedsl_megamoe.shim.tuning_protocol import (
+    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources.tuning_protocol import (
         NAMESPACE,
         validate_context,
     )
@@ -46,7 +45,7 @@ def needs_selection(workspace: BlockScaledSymmBuffer, context: TuningContext) ->
 
 
 def tuning_identity(context: TuningContext, workspace: BlockScaledSymmBuffer) -> tuple:
-    from .....kernel_src.sm100.next_cutedsl_megamoe.shim.measurement import (
+    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources.measurement import (
         measurement_settings,
     )
 
@@ -63,6 +62,8 @@ def coordinate_workspace_replacement(
         return False
     context = tuning_context()
     state = workspace._tuning_state
+    if prepared_for_serving(state, context):
+        return False
     if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
         if state.cache_identity != context.cache_identity:
             raise RuntimeError(
@@ -113,7 +114,12 @@ def prepare_auto_configuration(
     """
     if backend._config.knobs != "auto":
         return
+    inputs = getattr(workspace, "_tuning_inputs", None)
     context = tuning_context()
+    state = workspace._tuning_state
+    if prepared_for_serving(state, context):
+        workspace._tuning_inputs = None
+        return
     select = needs_selection(workspace, context)
     import torch
 
@@ -130,19 +136,43 @@ def prepare_auto_configuration(
             raise ValueError("EP ranks disagree on whether MegaMoE tuning is enabled")
         select = any(pending for _, pending in decisions)
     if not select:
+        record_prepared(state, context)
+        workspace._tuning_inputs = None
         return
-    from .....kernel_src.sm100.next_cutedsl_megamoe.shim.autotune import (
+    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources.autotune import (
         autotune_sm100_block_scaled_mega_moe,
     )
-    from .....kernel_src.sm100.next_cutedsl_megamoe.shim.tuning import knob_keys
+    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources.tuning import knob_keys
 
     cfg = workspace.config
-    state = workspace._tuning_state
     if state.initial_knobs is None:
         state.initial_knobs = {name: getattr(cfg, name) for name in knob_keys(cfg)}
     constraints = (
         backend._genphase_constraints() if cfg.kernel_variant == "genphase" else None
     )
+    extra = {}
+    if inputs is not None:
+        from .forward_tuning import ForwardExecution
+
+        tensors, quantize_input = inputs
+        execution = ForwardExecution(
+            backend, tensors, quantize_input=quantize_input, output=output
+        )
+        if context.tuning_enabled:
+            from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources.autotune import (
+                _prepare_collectively,
+            )
+
+            _prepare_collectively(
+                execution.prepare_trial_output,
+                backend.ep_world_size,
+                backend.ep_comm_group if backend.ep_world_size > 1 else None,
+            )
+            output = execution.output
+        extra = {
+            "make_trial": execution.make_trial,
+            "execution_contract": execution.contract(),
+        }
     winner = autotune_sm100_block_scaled_mega_moe(
         output,
         weights[0],
@@ -154,12 +184,15 @@ def prepare_auto_configuration(
         force_tune=False,
         install_winner=True,
         allow_nondeterministic=backend._config.enable_in_kernel_fc2_reduce,
+        **extra,
     )
     if winner is None and state.graph_captured:
         # Captured explicit handles retain their prepared configuration.
+        record_prepared(state, context)
+        workspace._tuning_inputs = None
         return
     if winner is None and state.winner is not None:
-        from .....kernel_src.sm100.next_cutedsl_megamoe.shim.autotune import (
+        from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources.autotune import (
             _prepare_collectively,
         )
 
@@ -180,3 +213,5 @@ def prepare_auto_configuration(
             else None
         ),
     )
+    record_prepared(state, context)
+    workspace._tuning_inputs = None

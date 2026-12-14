@@ -5,6 +5,11 @@ that all work on every tile and split its **keys**: warpgroup ``k`` holds keys `
 of every row (the warps of the warpgroups share their TMEM lanes, so a row's keys are dealt out to
 ``n_wg`` threads). Per tile a thread
 
+* (``st.mask_mode == "key_set"``, the explicit-key-set class) loads the row's key bits of the tile, ``T / 32`` int32 from the
+  request's row-visibility block behind the descriptor table (``plan.F_VIS``), before waiting for ``S``, and masks by bit instead
+  of by range;
+* (``st.mask_mode == "key_ranges"``, the ranged class) masks by two unsigned compares per key against the hull of the row's
+  causal part and its range part (read once per unit from the same block) less the gap between the two;
 * copies the **whole** row of ``S`` out of TMEM for the ``rowmax`` plan (the canonical 128-leaf pairwise
   tree, recomputed by every slice: a redundant tree costs less than an exchange) and its own slice of
   the row for the exponentials, masks both by absolute key (``select``; only on boundary tiles),
@@ -29,23 +34,71 @@ warps 1..3 from overwriting the exchange buffer with the next tile's slices) bef
 the correction reads rows 0..31. Padding rows compute values that are never stored (no predicated regions).
 With the two-stage S / P plan (``operands.tmem_plan_for``) tile ``n`` reads ``S`` from and writes ``P`` into stage
 ``n % 2`` (a dynamic TMEM column offset; ``P`` over the first ``T/2`` columns of its own ``S`` stage).
+
+The token-head-scale kernels (``st.th``) apply the per-(token, head) scales here, once per key (``spec.scaled_score`` /
+``spec.scaled_prob``): every score copied out of TMEM is multiplied by its key's scale (``mul.rn``) BEFORE the mask and the
+maximum, so the step below runs on the scaled scores unchanged (the maximum is the register tree's: the TMEM load's own
+maximum is of the unscaled scores); every probability is multiplied by its key's value scale (``mul.rn``) right before
+the bf16 conversion that forms the P operand, while the row sum adds the unscaled probabilities. A masked key's operand is
+then set to ``+0`` by a select, never by the multiply: whatever bytes its scales hold (a NaN, an infinity), they reach no
+stored value. The scales of the tile's keys come from the smem side ring the conversion stage fills with the tile's K slot
+(``convert.fetch_tile_scales``), entry ``seq % sf_stages`` for the CTA's ``seq``-th tile.
 """
 
 from __future__ import annotations
 
 import cutlass
 import cutlass.cute as cute
-from cutlass import Float32, Int32
+from cutlass import Float32, Int32, Int64
+from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import tcgen05
+from cutlass.cutlass_dsl import T, dsl_user_op
 
 from ....batch_invariant import canon
 from ....batch_invariant.fp_interface.cute import CuteF32, fmax3
 
 
 from .. import spec
+from ..spec import MASK_KEY_RANGES, MASK_KEY_SET, MASK_NON_CAUSAL
+from ..plan import DESC_FIELDS, RANGE_ROW_TOKENS
 from .operands import ACC_DTYPE, BAR_SOFTMAX_ALL, BAR_XCHG, IN_DTYPE, Q_ROWS
 
 _NEG_INF = float("-inf")
+MASK_SELECT_MAX_D = 128  # the key mask as per-key selects (``masked_score``) serves the one-stage TMEM plan; the two-stage body at D = 256
+# keeps the per-key compare (the select form spills past its launch budget), and so does the replicated-row placement of the
+# per-tensor-scale low-bit-KV kernels (their decode units run it: the selects made its tile step slower there, the compares
+# the token-head-scale kernels'); the bf16 kernels take the selects in both placements
+
+
+@dsl_user_op
+def masked_score(
+    s: Float32, lim_lo: Int32, lim_hi: Int32, col: int, *, loc=None, ip=None
+) -> Float32:
+    """The spec's mask of one score: ``-inf`` when its key -- static column ``col`` of the tile -- lies outside the row's visible range
+    ``[lim_lo, lim_hi)`` (tile-relative bounds), else ``s`` unchanged. A select, not an arithmetic op: two compares of the bounds against
+    the immediate column and one ``selp`` per key, with no dependence between keys (the general per-key ``if`` lowered to a predicate
+    chain over uniform-register key sums, several times the instructions)."""
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [
+                Float32(s).ir_value(loc=loc, ip=ip),
+                Int32(lim_lo).ir_value(loc=loc, ip=ip),
+                Int32(lim_hi).ir_value(loc=loc, ip=ip),
+            ],
+            "{ .reg .pred p; setp.gt.s32 p, $2, %d; setp.le.or.s32 p, $3, %d, p; selp.f32 $0, 0fFF800000, $1, p; }"
+            % (col, col),
+            "=f,f,r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+        )
+    )
+
+
+def _bit(b: int) -> Int32:
+    """The int32 with only bit ``b`` set (bit 31 is the sign bit)."""
+    return Int32((1 << b) - (1 << 32) if b == 31 else 1 << b)
 
 
 class _RegLoader:
@@ -59,7 +112,7 @@ class _RegLoader:
         return self.vals[key[0]]
 
 
-def streamed_tile_probs(ss, rP_e, c, nms, fp, in_dtype):
+def streamed_tile_probs(ss, rP_e, c, nms, fp, in_dtype, vs=None):
     """The slice's exponentials, their bf16 conversion and the rowsum tree's subtree over the slice, emitted in KEY order as a stream:
     for every pair of keys ``p = EX2(fma(s, c, nms))`` (the two fmas as one ``fma.rn.f32x2``), the pair's bf16 words, and the
     pair's ``add`` -- the first level of the engine's adjacent pairwise tree (``canon._pairwise``: low index first, level by level) --
@@ -67,15 +120,22 @@ def streamed_tile_probs(ss, rP_e, c, nms, fp, in_dtype):
     tree, the same operand order). Written this way the live values at any point are the unprocessed scores, the finished P words
     and at most ``log2(keys)`` partial sums, so the P words can take the registers of the scores they came from; emitting every
     exponential before the first conversion kept all of them live next to the P block and cost the register allocator a copy of
-    most of them per tile. ``ss[i]`` is the score of key ``i`` of the slice (register ``i``). Plain Python: trace-time structure."""
+    most of them per tile. ``ss[i]`` is the score of key ``i`` of the slice (register ``i``). ``vs`` (the token-head-scale kernels):
+    ``vs[i]`` is key ``i``'s value scale and the pair's words are those of ``mul(p, vs)`` (one ``mul.rn.f32x2``), while the
+    sums take the unscaled ``p``. Plain Python: trace-time structure."""
     assert len(ss) % 2 == 0 and len(ss) & (len(ss) - 1) == 0, len(ss)
     stack = []  # (level, partial sum) of the completed subtrees, highest level first
     for i in range(0, len(ss), 2):
         x0, x1 = fp.fma2((ss[i], ss[i + 1]), (c, c), (nms, nms))
         p0 = fp.ex2(x0)
         p1 = fp.ex2(x1)
-        rP_e[i] = p0.to(in_dtype)
-        rP_e[i + 1] = p1.to(in_dtype)
+        if vs is None:
+            rP_e[i] = p0.to(in_dtype)
+            rP_e[i + 1] = p1.to(in_dtype)
+        else:
+            y0, y1 = fp.mul2((p0, p1), (vs[i], vs[i + 1]))
+            rP_e[i] = y0.to(in_dtype)
+            rP_e[i + 1] = y1.to(in_dtype)
         v = fp.add(p0, p1)
         level = 1
         while stack and stack[-1][0] == level:
@@ -162,11 +222,17 @@ def unit_loop(
     q_len: Int32,
     tile_lo: Int32,
     tile_hi: Int32,
+    mDesc: cute.Tensor,
+    vis_row: Int32,
+    s_ks: cute.Tensor,
+    s_vs: cute.Tensor,
+    seq0: Int32,
 ):
     """One unit for softmax warpgroup ``k``, in the full-row placement (its slice = keys ``[k kpt, (k+1) kpt)``) or the
     replicated-row placement (warp ``wq`` of the warpgroup takes slice ``4k + wq`` of ``4 n_wg``; the warpgroup's four
     slices are gathered in its warp 0 through smem before the P store). ``k`` is dynamic: the warpgroups run one copy
-    of this code (the slice index only moves TMEM column offsets and smem indices)."""
+    of this code (the slice index only moves TMEM column offsets and smem indices). ``s_ks`` / ``s_vs`` / ``seq0``: the
+    token-head-scale kernels' scale side ring and the CTA's tile count at the unit's first tile."""
     T, g, TPC = st.T, st.g, st.tpc
     tidx, _, _ = cute.arch.thread_idx()
     thread_idx = tidx % 128  # thread within the warpgroup (= TMEM lane)
@@ -191,6 +257,7 @@ def unit_loop(
     cS = cute.make_identity_tensor((Q_ROWS, T))
     tScS = qk_thr_mma.partition_C(cS)
     HWM = st.hw_rowmax
+    assert not (st.th and (HWM or st.n_wg != 1)), (st.kv_fmt, HWM, st.n_wg)
     if cutlass.const_expr(HWM):
         # the load returns each 32-column piece's maximum in an extra register (tcgen05.ld.red::max): the unmasked tile's row maximum
         # is the max.f32 join of the pieces -- the same exact maximum as the register tree
@@ -280,21 +347,79 @@ def unit_loop(
     assert len(reg_f) == T and len(reg_s) == kpt, (
         "every key must be owned exactly once by the thread"
     )
+    # the row's position-derived keys [lo_row, L_row): the bottom-right position's prefix (and the window); under the non-causal
+    # mode every key of the request -- as if every row sat at the last position with no window (the causal mode's masking code
+    # below, a static choice)
+    NON_CAUSAL = st.mask_mode == MASK_NON_CAUSAL
     token = q_tok0 + row // g
     pos = kv_len - q_len + token
+    if cutlass.const_expr(NON_CAUSAL):
+        pos = kv_len - 1
     L_row = pos + 1
     lo_row = Int32(0)
-    if window_left >= 0:
-        lo_row = pos - window_left
-        if lo_row < 0:
-            lo_row = Int32(0)
+    if cutlass.const_expr(not NON_CAUSAL):
+        if window_left >= 0:
+            lo_row = pos - window_left
+            if lo_row < 0:
+                lo_row = Int32(0)
     neg_inf = Float32(_NEG_INF)
     m = Float32(_NEG_INF)
     N = tile_hi - tile_lo
+    # ---- what the row sees: ONE dispatch on ``st.mask_mode`` (here, at the tile's bit load, at the decision whether the tile needs
+    # masking and at the mask itself); the causal mode is the last branch of each and its code is the body's own, which the
+    # non-causal mode shares with the position and the window chosen above. Under the two
+    # modes whose keys are data the row's data is read from its request's row-visibility block, which starts at table row
+    # ``vis_row`` (``DESC_FIELDS`` int32 per table row; ``plan.F_VIS``); a padding row reads the request's last row (a valid
+    # address; its values are never stored).
+    # key_ranges: the row also sees the keys [a_row, b_row) of its token's pair (a == b: none)
+    # key_set: the row's visible keys are its key-set words -- one bit per key of [0, kv_len), 32 keys per int32, WORDS words per
+    #   tile, the row's tiles consecutive, the request's rows in token order; bits past kv_len are zero
+    KEY_SET = st.mask_mode == MASK_KEY_SET
+    KEY_RANGES = st.mask_mode == MASK_KEY_RANGES
+    WORDS = T // 32
+    row_words = Int64(0)
+    mw = None
+    msw = None
+    n_sw = max(1, kpt // 32)  # the words of the thread's key slice
+    a_row = Int32(0)
+    b_row = Int32(0)
+    tok_m = token
+    if cutlass.const_expr(st.keys_are_data):
+        if tok_m > q_len - 1:
+            tok_m = q_len - 1
+    if cutlass.const_expr(KEY_RANGES):
+        range_row = vis_row + tok_m // RANGE_ROW_TOKENS
+        range_col = 2 * (tok_m % RANGE_ROW_TOKENS)
+        a_row = mDesc[(range_row, range_col)]
+        b_row = mDesc[(range_row, range_col + 1)]
+    if cutlass.const_expr(KEY_SET):
+        row_words = vis_row.to(Int64) * DESC_FIELDS + tok_m.to(Int64) * (
+            ((kv_len + T - 1) // T) * WORDS
+        )
+        mw = cute.make_rmem_tensor(cute.make_layout((WORDS,)), Int32)
+        msw = cute.make_rmem_tensor(cute.make_layout((n_sw,)), Int32)
 
     for n in range(N):
         t = tile_lo + n
         chunk_first = ((t % TPC) == 0) | (t == tile_lo)
+        if cutlass.const_expr(KEY_SET):
+            # the tile's key bits of this row, loaded before the wait for S (their latency overlaps the QK^T of the tile)
+            cute.autovec_copy(
+                cute.make_tensor(
+                    mDesc.iterator + cute.assume(row_words + t * WORDS, divby=WORDS),
+                    cute.make_layout((WORDS,)),
+                ),
+                mw,
+            )
+            if cutlass.const_expr(not one_slice):
+                slice_words = cute.make_tensor(
+                    mDesc.iterator + (row_words + t * WORDS + col_base // 32),
+                    cute.make_layout((n_sw,)),
+                )
+                for j in cutlass.range_constexpr(n_sw):
+                    msw[j] = slice_words[j]
+                if cutlass.const_expr(kpt < 32):
+                    msw[0] = msw[0] >> (col_base % 32)
         sh = s_cons.wait_and_advance()
         if cutlass.const_expr(OWN2):
             s_cons.advance(1)  # the other warpgroup's stage
@@ -327,23 +452,152 @@ def unit_loop(
                 barrier_id=BAR_SOFTMAX_ALL, number_of_threads=st.softmax_threads
             )
         k0 = t * T
+        if cutlass.const_expr(st.th):
+            # s'_k = mul(s_k, ks_k) for every key of the row (and of the slice), before the mask and the maximum
+            sfe = (seq0 + n) % st.sf_stages
+            for i in cutlass.range_constexpr(0, T, 2):
+                x0, x1 = CuteF32.mul2(
+                    (rF[i], rF[i + 1]),
+                    (
+                        s_ks[(int(cols_f[i]), sfe)],
+                        s_ks[(int(cols_f[i + 1]), sfe)],
+                    ),
+                )
+                rF[i] = x0
+                rF[i + 1] = x1
+            if cutlass.const_expr(not one_slice):
+                for i in cutlass.range_constexpr(0, kpt, 2):
+                    x0, x1 = CuteF32.mul2(
+                        (rS[i], rS[i + 1]),
+                        (
+                            s_ks[(col_base + int(cols_s[i]), sfe)],
+                            s_ks[(col_base + int(cols_s[i + 1]), sfe)],
+                        ),
+                    )
+                    rS[i] = x0
+                    rS[i + 1] = x1
         # mask only the tiles that need it: a boundary of a live row's visible range inside the tile. Interior tiles
         # are fully visible and padding rows (row >= rows_valid) are never masked: their values are never stored (a
         # warp-uniform decision, no arithmetic involved)
-        need_mask = cute.arch.vote_any_sync(
-            ((k0 < lo_row) | (k0 + T > L_row)) & (row < rows_valid)
-        )
+        need_mask = cutlass.Boolean(False)
+        if cutlass.const_expr(KEY_SET):
+            # a tile every live row of the warp sees whole needs no select (the same values: a placement)
+            w_all = mw[0]
+            for j in cutlass.range_constexpr(1, WORDS):
+                w_all = w_all & mw[j]
+            need_mask = cute.arch.vote_any_sync(
+                (w_all != Int32(-1)) & (row < rows_valid)
+            )
+        elif cutlass.const_expr(KEY_RANGES):
+            # a tile is unmasked for a row when it lies inside the row's causal keys or inside its range
+            need_mask = cute.arch.vote_any_sync(
+                ((k0 < lo_row) | (k0 + T > L_row))
+                & ((k0 < a_row) | (k0 + T > b_row))
+                & (row < rows_valid)
+            )
+        else:
+            need_mask = cute.arch.vote_any_sync(
+                ((k0 < lo_row) | (k0 + T > L_row)) & (row < rows_valid)
+            )
         if need_mask:
-            if cutlass.const_expr(not exchange):
-                for i in cutlass.range_constexpr(T):
-                    key = k0 + cols_f[i]
-                    if (key < lo_row) | (key >= L_row):
-                        rF[i] = neg_inf
-            if cutlass.const_expr(not one_slice):
-                for i in cutlass.range_constexpr(kpt):
-                    key = k0 + col_base + cols_s[i]
-                    if (key < lo_row) | (key >= L_row):
-                        rS[i] = neg_inf
+            if cutlass.const_expr(KEY_SET):
+                # a key outside the row's set is an absent leaf: its score becomes -inf before the maximum
+                if cutlass.const_expr(not exchange):
+                    for i in cutlass.range_constexpr(T):
+                        if (
+                            mw[int(cols_f[i]) // 32] & _bit(int(cols_f[i]) % 32)
+                        ) == Int32(0):
+                            rF[i] = neg_inf
+                if cutlass.const_expr(not one_slice):
+                    for i in cutlass.range_constexpr(kpt):
+                        if (
+                            msw[int(cols_s[i]) // 32] & _bit(int(cols_s[i]) % 32)
+                        ) == Int32(0):
+                            rS[i] = neg_inf
+            elif cutlass.const_expr(KEY_RANGES):
+                # the keys of this tile the row sees are the hull [u_lo, u_hi) of its causal part and its range part less the
+                # gap [g_lo, g_hi) between the two (empty unless both parts lie in the tile, apart)
+                k1 = k0 + T
+                u_lo = lo_row
+                if u_lo < k0:
+                    u_lo = k0
+                u_hi = L_row
+                if u_hi > k1:
+                    u_hi = k1
+                r_lo = a_row
+                if r_lo < k0:
+                    r_lo = k0
+                r_hi = b_row
+                if r_hi > k1:
+                    r_hi = k1
+                g_lo = Int32(0)
+                g_hi = Int32(0)
+                if r_lo < r_hi:
+                    if u_lo < u_hi:
+                        g_lo = u_hi
+                        if r_hi < g_lo:
+                            g_lo = r_hi
+                        g_hi = u_lo
+                        if r_lo > g_hi:
+                            g_hi = r_lo
+                        if r_lo < u_lo:
+                            u_lo = r_lo
+                        if r_hi > u_hi:
+                            u_hi = r_hi
+                    else:
+                        u_lo = r_lo
+                        u_hi = r_hi
+                # key in [lo, hi) as ONE unsigned compare, (key - lo) < (hi - lo): a key is masked when it is outside the hull
+                # or inside the gap -- two compares per key, as the causal body's mask
+                w_u = u_hi - u_lo
+                if w_u < 0:
+                    w_u = Int32(0)
+                w_g = g_hi - g_lo
+                if w_g < 0:
+                    w_g = Int32(0)
+                wu = cutlass.Uint32(w_u)
+                wg = cutlass.Uint32(w_g)
+                if cutlass.const_expr(not exchange):
+                    du = cutlass.Uint32(k0 - u_lo)
+                    dg = cutlass.Uint32(k0 - g_lo)
+                    for i in cutlass.range_constexpr(T):
+                        col = cutlass.Uint32(int(cols_f[i]))
+                        if ((du + col) >= wu) | ((dg + col) < wg):
+                            rF[i] = neg_inf
+                if cutlass.const_expr(not one_slice):
+                    du_s = cutlass.Uint32(k0 + col_base - u_lo)
+                    dg_s = cutlass.Uint32(k0 + col_base - g_lo)
+                    for i in cutlass.range_constexpr(kpt):
+                        col = cutlass.Uint32(int(cols_s[i]))
+                        if ((du_s + col) >= wu) | ((dg_s + col) < wg):
+                            rS[i] = neg_inf
+            # the causal mode. The row's visible range in tile-relative columns: key k0 + col is masked iff col < lim_lo or
+            # col >= lim_hi (the slice's columns offset by col_base)
+            elif cutlass.const_expr(
+                st.D <= MASK_SELECT_MAX_D and (not rep or st.th or not st.lowbit)
+            ):
+                lim_lo = lo_row - k0
+                lim_hi = L_row - k0
+                if cutlass.const_expr(not exchange):
+                    for i in cutlass.range_constexpr(T):
+                        rF[i] = masked_score(rF[i], lim_lo, lim_hi, int(cols_f[i]))
+                if cutlass.const_expr(not one_slice):
+                    lim_lo_s = lim_lo - col_base
+                    lim_hi_s = lim_hi - col_base
+                    for i in cutlass.range_constexpr(kpt):
+                        rS[i] = masked_score(rS[i], lim_lo_s, lim_hi_s, int(cols_s[i]))
+            else:
+                # the per-key compare (MASK_SELECT_MAX_D)
+                if cutlass.const_expr(not exchange):
+                    for i in cutlass.range_constexpr(T):
+                        key = k0 + cols_f[i]
+                        if (key < lo_row) | (key >= L_row):
+                            rF[i] = neg_inf
+                if cutlass.const_expr(not one_slice):
+                    for i in cutlass.range_constexpr(kpt):
+                        key = k0 + col_base + cols_s[i]
+                        if (key < lo_row) | (key >= L_row):
+                            rS[i] = neg_inf
         if cutlass.const_expr(exchange):
             sp = []
             for i in cutlass.range_constexpr(kpt):
@@ -403,8 +657,14 @@ def unit_loop(
             rPq_e = cute.make_tensor(
                 cute.recast_ptr(rPq.iterator, dtype=IN_DTYPE), cute.make_layout((kpt,))
             )
-        if cutlass.const_expr(not rep and not st.q2):
-            r_s = streamed_tile_probs(ss, rP_e, c, nms, CuteF32, IN_DTYPE)
+        vss = None
+        if cutlass.const_expr(st.th):
+            # the slice's value scales in key order: P'_k = cvt_bf16(mul(p_k, vs_k)), the row sum takes p_k
+            vss = []
+            for kk in cutlass.range_constexpr(kpt):
+                vss.append(s_vs[(col_base + kk, sfe)])
+        if cutlass.const_expr(not rep and st.streamed):
+            r_s = streamed_tile_probs(ss, rP_e, c, nms, CuteF32, IN_DTYPE, vss)
         else:
             ps = [None] * kpt
             for i in cutlass.range_constexpr(0, kpt, 2):
@@ -412,12 +672,26 @@ def unit_loop(
                 ps[i] = CuteF32.ex2(x0)
                 ps[i + 1] = CuteF32.ex2(x1)
             r_s = packed_pairwise_add(ps, CuteF32)
+            if cutlass.const_expr(st.th):
+                for i in cutlass.range_constexpr(0, kpt, 2):
+                    y0, y1 = CuteF32.mul2((ps[i], ps[i + 1]), (vss[i], vss[i + 1]))
+                    ps[i] = y0
+                    ps[i + 1] = y1
             if cutlass.const_expr(rep):
                 for i in cutlass.range_constexpr(kpt):
                     rPq_e[i] = ps[i].to(IN_DTYPE)
             else:
                 for i in cutlass.range_constexpr(kpt):
                     rP_e[i] = ps[i].to(IN_DTYPE)
+        if cutlass.const_expr(st.th):
+            if need_mask:  # a masked key's operand is +0 whatever its scale holds
+                for kk in cutlass.range_constexpr(kpt):
+                    key = k0 + col_base + kk
+                    if (key < lo_row) | (key >= L_row):
+                        if cutlass.const_expr(rep):
+                            rPq_e[kk] = Float32(0.0).to(IN_DTYPE)
+                        else:
+                            rP_e[kk] = Float32(0.0).to(IN_DTYPE)
         # ---- (m', r_slice) to the correction warpgroup, which owns the l chain and the merges
         sth = stats_prod.acquire_and_advance()
         s_m[(sth.index, row)] = m_new
@@ -483,6 +757,11 @@ def softmax_loop(
     q_len: Int32,
     tile_lo: Int32,
     tile_hi: Int32,
+    mDesc: cute.Tensor,
+    vis_row: Int32,
+    s_ks: cute.Tensor,
+    s_vs: cute.Tensor,
+    seq0: Int32,
 ):
     """One unit for softmax warpgroup ``k``: the replicated-row placement when the unit has at most ``rep_rows = (32 // g) g``
     live rows (``g <= 32``), the full-row placement otherwise. Returns the advanced pipelines."""
@@ -511,6 +790,11 @@ def softmax_loop(
                 q_len,
                 tile_lo,
                 tile_hi,
+                mDesc,
+                vis_row,
+                s_ks,
+                s_vs,
+                seq0,
             )
         else:
             s_cons, p_prod, stats_prod = unit_loop(
@@ -536,6 +820,11 @@ def softmax_loop(
                 q_len,
                 tile_lo,
                 tile_hi,
+                mDesc,
+                vis_row,
+                s_ks,
+                s_vs,
+                seq0,
             )
     else:
         s_cons, p_prod, stats_prod = unit_loop(
@@ -561,5 +850,10 @@ def softmax_loop(
             q_len,
             tile_lo,
             tile_hi,
+            mDesc,
+            vis_row,
+            s_ks,
+            s_vs,
+            seq0,
         )
     return s_cons, p_prod, stats_prod

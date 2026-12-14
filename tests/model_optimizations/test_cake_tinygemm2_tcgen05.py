@@ -11,6 +11,7 @@ import torch
 import torch.nn.functional as F
 
 from flashinfer.utils import get_compute_capability
+from tests.infra.test_helpers.parametrize import parametrize_product
 
 TILES = (
     "PACKED_NARROW",
@@ -101,9 +102,28 @@ def _reference(input, weight, bias, use_pdl):
     return out
 
 
-@pytest.mark.parametrize("batch_size,output_features,input_features", PARITY_SHAPES)
-@pytest.mark.parametrize("program", PROGRAMS)
-@pytest.mark.parametrize("wide", [False, True])
+def _parity_regular_cases(axes):
+    # Every program on every other shape. Program i is tile i // 4, bias
+    # (i // 2) % 2, PDL i % 2: each shape runs every tile with two of its four
+    # bias/PDL variants, and the wide operands alternate across tiles.
+    shapes, programs, wides = axes
+    return [
+        (shape, program, wides[(i // 4 + j // 2) % 2])
+        for i, program in enumerate(programs)
+        for j, shape in enumerate(shapes)
+        if (i % 2 + (i // 2) % 2 + i // 4 + j) % 2 == 0
+    ]
+
+
+@parametrize_product(
+    {
+        "batch_size,output_features,input_features": PARITY_SHAPES,
+        "program": PROGRAMS,
+        "wide": [False, True],
+    },
+    regular=_parity_regular_cases,
+    ids=lambda case: "-".join(map(str, (*case[0], case[1], case[2]))),
+)
 def test_tinygemm2_tcgen05_bitwise_parity(
     batch_size, output_features, input_features, program, wide
 ):
@@ -1310,12 +1330,31 @@ def test_tinygemm2_tcgen05_op_rejects_unaligned_out(program):
     assert torch.isnan(storage).all()
 
 
-@pytest.mark.parametrize(
-    "batch_size,output_features,input_features",
-    sorted({route[1:4] for route in ROUTES}),
+def _routes_bitwise_regular_cases(axes):
+    # The smallest and largest shape of each (capability, tile) window group, each
+    # with two of the four bias/PDL combinations.
+    groups = {}
+    for capability, *shape, _, tile in ROUTES:
+        groups.setdefault((capability, tile), set()).add(tuple(shape))
+    cases = set()
+    for shapes in groups.values():
+        by_size = sorted(shapes, key=lambda s: (s[1] * s[2], s))
+        cases |= {(by_size[0], True, False), (by_size[0], False, True)}
+        cases |= {(by_size[-1], False, False), (by_size[-1], True, True)}
+    return sorted(cases)
+
+
+@parametrize_product(
+    {
+        "batch_size,output_features,input_features": sorted(
+            {route[1:4] for route in ROUTES}
+        ),
+        "has_bias": [True, False],
+        "use_pdl": [False, True],
+    },
+    regular=_routes_bitwise_regular_cases,
+    ids=lambda case: "-".join(map(str, (*case[0], case[1], case[2]))),
 )
-@pytest.mark.parametrize("has_bias", [True, False])
-@pytest.mark.parametrize("use_pdl", [False, True])
 def test_tinygemm_bf16_routes_bitwise(
     batch_size, output_features, input_features, has_bias, use_pdl
 ):

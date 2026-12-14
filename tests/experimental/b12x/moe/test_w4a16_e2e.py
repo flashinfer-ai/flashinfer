@@ -50,6 +50,7 @@ from b12x.moe._shared.kernels.w4a16.prepare import (
 from b12x.testing.reference.helpers import (
     make_tp_moe_fp4_binding,
     prepare_tp_moe_fp4_experts,
+    require_b12x,
     run_tp_moe_fp4,
 )
 from b12x.testing.reference.w4a16_reference import (
@@ -1196,6 +1197,196 @@ def test_w4a16_route_packed_topk_sum_skips_unrouted_routes(
 
     assert bool(torch.isfinite(actual).all().item())
     _assert_matches_oracle(actual, expected, activation=activation)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("route_ids_dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize(
+    "activation", ["silu", "relu2"], ids=["tc-decode", "map-free-direct"]
+)
+def test_w4a16_decode_out_of_range_route_ids_contribute_zero(
+    activation: str,
+    route_ids_dtype: torch.dtype,
+) -> None:
+    """Route ids at or above the expert count (and int64 ids beyond int32, such
+    as 1 << 32) contribute zero, like -1. silu takes TC decode (fused top-k
+    sum). relu2 takes map-free direct decode with the separate top-k sum for
+    int32 ids, and route packing for int64 ids."""
+    require_b12x()
+    experts, hidden_size, intermediate_size = 8, 256, 256
+    rows = intermediate_size * (2 if activation == "silu" else 1)
+    m, topk = 4, 4
+    torch.manual_seed(20261206)
+    w13 = torch.randint(
+        0, 256, (experts, rows, hidden_size // 2), dtype=torch.uint8, device="cuda"
+    )
+    w2 = torch.randint(
+        0,
+        256,
+        (experts, hidden_size, intermediate_size // 2),
+        dtype=torch.uint8,
+        device="cuda",
+    )
+    w13_scale = _pattern_e8m0((experts, rows, hidden_size // 32))
+    w2_scale = _pattern_e8m0((experts, hidden_size, intermediate_size // 32), offset=1)
+    global_scale = torch.ones(experts, dtype=torch.float32, device="cuda")
+    prepared = prepare_w4a16_packed_weights(
+        w13,
+        w13_scale,
+        global_scale,
+        w2,
+        w2_scale,
+        global_scale,
+        activation=activation,
+        params_dtype=torch.bfloat16,
+        source_format="fp4_e8m0_k32",
+    )
+    buffers = make_w4a16_buffers(
+        prepared, m=m, topk=topk, dtype=torch.bfloat16, device=torch.device("cuda")
+    )
+    x = torch.randn(m, hidden_size, dtype=torch.bfloat16, device="cuda")
+    tokens = torch.arange(m, device="cuda")
+    valid_ids = torch.stack(
+        [(tokens * 3) % experts, (tokens * 3 + 5) % experts], dim=1
+    ).to(route_ids_dtype)
+    # Slot 2: id == expert count. Slot 3: 1 << 32 (int64; wraps to expert 0 if
+    # narrowed first) or expert count + 3 (int32).
+    beyond = (1 << 32) if route_ids_dtype == torch.int64 else experts + 3
+    invalid_ids = torch.tensor(
+        [[experts, beyond]] * m, dtype=route_ids_dtype, device="cuda"
+    )
+    topk_ids = torch.cat([valid_ids, invalid_ids], dim=1).contiguous()
+    dropped_ids = torch.cat([valid_ids, torch.full_like(invalid_ids, -1)], dim=1)
+    # Invalid slots keep large weights, so any contribution is visible.
+    topk_weights = torch.tensor(
+        [[0.5, 0.5, 1.0, 1.0]] * m, dtype=torch.float32, device="cuda"
+    )
+    route_mode = (
+        "auto" if activation == "relu2" and route_ids_dtype == torch.int64 else "direct"
+    )
+
+    def launch(ids: torch.Tensor) -> torch.Tensor:
+        # Stale scratch: NaN bytes poison any route row that is read but not written.
+        buffers.intermediate_cache13.view(torch.uint8).fill_(0xFF)
+        buffers.intermediate_cache2.view(torch.uint8).fill_(0xFF)
+        out = run_w4a16_moe(
+            x,
+            prepared,
+            topk_weights,
+            ids,
+            activation=activation,
+            intermediate_cache13=buffers.intermediate_cache13,
+            intermediate_cache2=buffers.intermediate_cache2,
+            output=buffers.output,
+            fc1_c_tmp=buffers.fc1_c_tmp,
+            fc2_c_tmp=buffers.fc2_c_tmp,
+            packed_route_indices=buffers.packed_route_indices,
+            block_expert_ids=buffers.block_expert_ids,
+            packed_route_count=buffers.packed_route_count,
+            expert_offsets=buffers.expert_offsets,
+            expert_counts=buffers.expert_counts,
+            swiglu_limit=10.0 if activation == "silu" else None,
+            route_mode=route_mode,
+        )
+        torch.cuda.synchronize()
+        return out.clone()
+
+    actual = launch(topk_ids)
+    if route_mode == "direct":
+        # Direct routes keep route-major FC1 (and, map-free, FC2) rows in
+        # intermediate_cache13. Invalid routes must not run a GEMM tile: their
+        # rows keep the 0xFF fill. A tile for expert >= the expert count would
+        # read past the weights and overwrite them.
+        # Row width = FC1 store width (rows); FC2 rows (hidden_size) fit inside.
+        scratch = buffers.intermediate_cache13.view(-1).view(torch.int16)
+        scratch = scratch[: m * topk * rows].view(m, topk, rows)
+        assert bool((scratch[:, 2:] == -1).all().item())
+        if activation == "relu2":
+            # Ungated FC1 writes its rows straight to intermediate_cache2.
+            fc1 = buffers.intermediate_cache2.view(-1).view(torch.int16)
+            fc1 = fc1[: m * topk * intermediate_size].view(m, topk, -1)
+            assert bool((fc1[:, 2:] == -1).all().item())
+    dropped = launch(dropped_ids)
+    expected = moe_reference_w4a16_fp4_e8m0_k32(
+        x,
+        w13,
+        w13_scale,
+        global_scale,
+        w2,
+        w2_scale,
+        global_scale,
+        valid_ids,
+        topk_weights[:, :2].contiguous(),
+        experts,
+        hidden_size,
+        intermediate_size,
+        activation=activation,
+        swiglu_limit=10.0 if activation == "silu" else None,
+        w13_layout="w13",
+    )
+
+    assert bool(torch.isfinite(actual).all().item())
+    # Zero-contribution reference: the same launch with the invalid slots at -1.
+    max_diff = (actual.float() - dropped.float()).abs().max().item()
+    assert max_diff <= 0.02 * dropped.float().abs().max().item(), max_diff
+    _assert_matches_oracle(actual, expected, activation=activation)
+
+
+@pytest.mark.parametrize(
+    "full_rotation", [False, True], ids=["mapped", "full-rotation"]
+)
+def test_w4a16_mapped_topk_sum_rejects_int64_ids_beyond_int32(
+    full_rotation: bool,
+) -> None:
+    """The mapped and full-rotation top-k sums read int64 route ids. An id that
+    int32 cannot hold (1 << 32 would narrow to expert 0) contributes zero, as
+    route packing drops it: its FC2 row is never written (NaN here)."""
+    from b12x.moe._shared.kernels.w4a16.kernel import _w4a16_topk_sum_launch_flat
+
+    require_b12x()
+    m, topk, hidden_size, num_experts = 4, 4, 256, 4
+    expert_map = torch.tensor(
+        [0, 1, 2, 3, -1, -1, -1, -1], dtype=torch.int32, device="cuda"
+    )
+    torch.manual_seed(20261207)
+    # The full-rotation sum reads fp16 route values.
+    route_dtype = torch.float16 if full_rotation else torch.bfloat16
+    fc2_out = torch.randn(m * topk, hidden_size, device="cuda").to(route_dtype)
+    ids = torch.tensor([[0, 2, 1 << 32, (1 << 32) + 1]] * m, device="cuda")
+    fc2_out.view(m, topk, hidden_size)[:, 2:] = float("nan")
+    dropped_ids = ids.clone()
+    dropped_ids[:, 2:] = -1
+    topk_weights = torch.rand(m, topk, device="cuda")
+    svh_table = torch.ones(hidden_size, dtype=torch.float16, device="cuda")
+
+    def run(route_ids: torch.Tensor) -> torch.Tensor:
+        out = torch.zeros(
+            m,
+            hidden_size,
+            dtype=torch.float32 if full_rotation else torch.bfloat16,
+            device="cuda",
+        )
+        _w4a16_topk_sum_launch_flat(
+            fc2_out,
+            out,
+            m,
+            topk,
+            hidden_size,
+            "fp16" if full_rotation else "bf16",
+            torch.cuda.current_stream().cuda_stream,
+            full_rotation=full_rotation,
+            num_experts=num_experts,
+            topk_weights=topk_weights if full_rotation else None,
+            route_expert_ids=route_ids,
+            expert_map=expert_map,
+            svh_table=svh_table if full_rotation else None,
+        )
+        torch.cuda.synchronize()
+        return out
+
+    actual = run(ids)
+    assert bool(torch.isfinite(actual).all().item())
+    assert torch.equal(actual, run(dropped_ids))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -3104,14 +3295,21 @@ def test_w4a16_modelopt_nvfp4_prepare_moe_matches_oracle(
 @pytest.mark.parametrize("prepare_native", [False, True])
 @pytest.mark.parametrize("w13_layout", ["up_gate", "gate_up"])
 @pytest.mark.parametrize("parameter_scales", [False, True])
+# I 704 (I % 128 == 64): the up-first FC1 path that runs without a row rotation.
+@pytest.mark.parametrize("intermediate_size", [128, 704])
 def test_w4a16_modelopt_nvfp4_explicit_w13_layout_matches_oracle(
     prepare_native: bool,
     w13_layout: str,
     parameter_scales: bool,
+    intermediate_size: int,
 ) -> None:
     """W13 physical order is an explicit input, independent of source_format."""
+    if intermediate_size % 128 and w13_layout == "gate_up":
+        # The fixture swaps halves of already swizzled scales; that is exact only
+        # at 128-row boundaries. The I % 128 == 64 case targets up_gate.
+        pytest.skip("gate_up fixture needs I % 128 == 0")
     torch.manual_seed(20260525 + (1000 if prepare_native else 0))
-    experts, hidden_size, intermediate_size = 8, 128, 128
+    experts, hidden_size = 8, 128
     topk, m = 2, 24
     activation = "silu"
     weights = _make_weights(

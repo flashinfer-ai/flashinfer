@@ -32,11 +32,17 @@ from flashinfer.gemm import is_cuda_tile_available
 from flashinfer.cute_dsl import is_cute_dsl_available, is_rubin_cute_dsl_available
 from flashinfer.testing.utils import dequantize_fp8, quantize_fp8
 from flashinfer.utils import get_compute_capability, is_sm12x_supported
+from tests.infra.test_helpers.parametrize import (
+    pairwise_product_cases,
+    parametrize_product,
+)
 
 # Peak host RSS 124-200 GiB in 9 of 35 flashinfer-ci nightly runs (2026-10),
 # from JIT-building the blockscale GEMM module when no earlier file in the job
-# built it; 2-4 GiB otherwise.
-pytestmark = pytest.mark.node_exclusive
+# built it; 2-4 GiB otherwise. The host-heavy slot keeps that compile away from
+# other host-heavy files without idling the other GPUs; peak GPU memory is
+# about 145 GiB, so the file also keeps its GPU to itself.
+pytestmark = [pytest.mark.host_memory_heavy, pytest.mark.gpu_exclusive]
 
 # Representative cuTile subset: every shape is a fresh tileiras JIT.
 _CUTILE_GEMM_SHAPES = {
@@ -49,12 +55,47 @@ _CUTILE_GROUP_GEMM_SHAPES = {
     for g in (1, 8)
 }
 
+_GEMM_SIZES = (128, 256, 512, 4096, 8192)
 
-@pytest.mark.parametrize("m", [128, 256, 512, 4096, 8192])
-@pytest.mark.parametrize("n", [128, 256, 512, 4096, 8192])
-@pytest.mark.parametrize("k", [128, 256, 512, 4096, 8192])
-@pytest.mark.parametrize("scale_major_mode", ["MN", "K"])
-@pytest.mark.parametrize("out_dtype", [torch.bfloat16])
+
+def _groupwise_gemm_regular(axes):
+    # Shapes are runtime arguments of one kernel per (backend, scale_major_mode);
+    # pair the shapes per backend instead of crossing them with every backend.
+    m_axis, n_axis, k_axis, _, backend_axis = axes
+    cases = []
+    for backend in backend_axis:
+        if backend == "cutile":
+            sub = pairwise_product_cases(
+                [
+                    sorted({s[0] for s in _CUTILE_GEMM_SHAPES}),
+                    sorted({s[1] for s in _CUTILE_GEMM_SHAPES}),
+                    sorted({s[2] for s in _CUTILE_GEMM_SHAPES}),
+                    ["K"],
+                ]
+            )
+        else:
+            k_valid = [k for k in k_axis if backend != "trtllm" or k % 256 == 0]
+            modes = ["MN", "K"] if backend == "cutlass" else ["MN"]
+            # Scale layout changes scale indexing: cover shape pairs per mode.
+            sub = [
+                case
+                for mode in modes
+                for case in pairwise_product_cases([m_axis, n_axis, k_valid, [mode]])
+            ]
+        cases += [(*case, backend) for case in sub]
+    return cases
+
+
+@parametrize_product(
+    {
+        "m": _GEMM_SIZES,
+        "n": _GEMM_SIZES,
+        "k": _GEMM_SIZES,
+        "scale_major_mode": ["MN", "K"],
+        "out_dtype": [torch.bfloat16],
+    },
+    regular=pairwise_product_cases,
+)
 def test_fp8_blockscale_gemm(
     m,
     n,
@@ -95,11 +136,16 @@ def test_fp8_blockscale_gemm(
     torch.testing.assert_close(c, ref_c, atol=1e-2, rtol=1e-2)
 
 
-@pytest.mark.parametrize("m", [128, 256, 512, 4096, 8192])
-@pytest.mark.parametrize("n", [128, 256, 512, 4096, 8192])
-@pytest.mark.parametrize("k", [128, 256, 512, 4096, 8192])
-@pytest.mark.parametrize("scale_major_mode", ["MN", "K"])
-@pytest.mark.parametrize("backend", ["cutlass", "trtllm", "cutile", "cute-dsl"])
+@parametrize_product(
+    {
+        "m": _GEMM_SIZES,
+        "n": _GEMM_SIZES,
+        "k": _GEMM_SIZES,
+        "scale_major_mode": ["MN", "K"],
+        "backend": ["cutlass", "trtllm", "cutile", "cute-dsl"],
+    },
+    regular=_groupwise_gemm_regular,
+)
 def test_fp8_groupwise_gemm(
     m,
     n,
@@ -174,8 +220,8 @@ def test_fp8_groupwise_gemm(
 
 @pytest.mark.parametrize("n", [192, 200])
 def test_fp8_groupwise_gemm_sm12x_unsupported_shape_raises(n):
-    # The SM12x kernel rejects n % 128 != 0; the error must reach the caller
-    # instead of returning with `out` unwritten.
+    # The SM12x CUTLASS requirement rejects unaligned N before launch;
+    # skip_check=True reaches the kernel wrapper, which must propagate its error.
     if not torch.cuda.is_available():
         pytest.skip("gemm_fp8_nt_groupwise requires CUDA")
     if not is_sm12x_supported(torch.device("cuda")):
@@ -186,7 +232,7 @@ def test_fp8_groupwise_gemm_sm12x_unsupported_shape_raises(n):
     a_scale = torch.ones((k // 128, m), device="cuda")
     b_scale = torch.ones((k // 128, math.ceil(n / 128)), device="cuda")
     out = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
-    with pytest.raises(RuntimeError, match="sm120"):
+    with pytest.raises(ValueError, match="N must be a multiple of 128"):
         gemm_fp8_nt_groupwise(
             a,
             b,
@@ -197,7 +243,89 @@ def test_fp8_groupwise_gemm_sm12x_unsupported_shape_raises(n):
             out_dtype=torch.bfloat16,
             backend="cutlass",
         )
+    with pytest.raises(RuntimeError, match="sm120"):
+        gemm_fp8_nt_groupwise(
+            a,
+            b,
+            a_scale,
+            b_scale,
+            "MN",
+            out=out,
+            out_dtype=torch.bfloat16,
+            backend="cutlass",
+            skip_check=True,
+        )
         torch.cuda.synchronize()
+
+
+@pytest.mark.parametrize(
+    "m,n,match",
+    [
+        (32, 128, "M must be a multiple of 128"),
+        (160, 128, "M must be a multiple of 128"),
+        (128, 64, "N must be a multiple of 128"),
+        (128, 192, "N must be a multiple of 128"),
+    ],
+)
+def test_fp8_blockscale_gemm_sm12x_unsupported_shape_raises(m, n, match):
+    if not torch.cuda.is_available():
+        pytest.skip("gemm_fp8_nt_blockscaled requires CUDA")
+    device = torch.device("cuda")
+    if not is_sm12x_supported(device):
+        pytest.skip("SM12x only")
+
+    a = torch.empty((m, 256), dtype=torch.float8_e4m3fn, device=device)
+    b = torch.empty((n, 256), dtype=torch.float8_e4m3fn, device=device)
+    a_scale = torch.ones((math.ceil(m / 128), 2), device=device)
+    b_scale = torch.ones((math.ceil(n / 128), 2), device=device)
+    with pytest.raises(ValueError, match=match):
+        gemm_fp8_nt_blockscaled(a, b, a_scale, b_scale, scale_major_mode="K")
+
+
+@pytest.mark.parametrize(
+    "sm12x,m,n,granularity,error",
+    [
+        (True, 32, 128, (1, 128, 128), None),
+        (True, 128, 128, (128, 128, 128), None),
+        (True, 32, 128, (128, 128, 128), "M must be a multiple of 128"),
+        (True, 128, 192, (1, 128, 128), "N must be a multiple of 128"),
+        (True, 128, 192, (128, 128, 128), "N must be a multiple of 128"),
+        (True, 128, 128, (64, 128, 128), "SM12x CUTLASS requires scale_granularity"),
+        (True, 128, 128, (1, 64, 128), "SM12x CUTLASS requires scale_granularity"),
+        (False, 32, 192, (128, 128, 128), None),
+    ],
+)
+def test_fp8_sm12x_cutlass_alignment_requirement(
+    monkeypatch, sm12x, m, n, granularity, error
+):
+    from flashinfer.gemm import gemm_base
+
+    monkeypatch.setattr(gemm_base, "is_sm12x_supported", lambda device: sm12x)
+    m_g, n_g, k_g = granularity
+    a = torch.empty((m, 256), dtype=torch.float8_e4m3fn)
+    b = torch.empty((n, 256), dtype=torch.float8_e4m3fn)
+    a_scale = torch.empty((math.ceil(m / m_g), 256 // k_g), dtype=torch.float32)
+    b_scale = torch.empty((math.ceil(n / n_g), 256 // k_g), dtype=torch.float32)
+    args = (a, b, a_scale, b_scale, "K")
+    kwargs = {"scale_granularity_mnk": granularity}
+    if error is None:
+        assert gemm_base._cutlass_gemm_fp8_nt_groupwise_requirement(*args, **kwargs)
+    else:
+        with pytest.raises(ValueError, match=error):
+            gemm_base._cutlass_gemm_fp8_nt_groupwise_requirement(*args, **kwargs)
+
+
+def test_fp8_sm12x_cutile_allows_unaligned_n():
+    """SM12x CUTLASS alignment rules do not block cuTile partial-N execution."""
+    from flashinfer.gemm import gemm_base
+
+    a = torch.empty((32, 256), dtype=torch.float8_e4m3fn)
+    b = torch.empty((64, 256), dtype=torch.float8_e4m3fn)
+    a_scale = torch.empty((32, 2), dtype=torch.float32)
+    b_scale = torch.empty((1, 2), dtype=torch.float32)
+    assert gemm_base._cutile_gemm_fp8_nt_groupwise_requirement(
+        a, b, a_scale, b_scale, "K", scale_granularity_mnk=(1, 128, 128)
+    )
 
 
 @pytest.mark.parametrize(
@@ -389,9 +517,16 @@ def test_fp8_groupwise_gemm_small_batch_size(m, n, k, scale_major_mode, backend)
     torch.testing.assert_close(c, ref_c, atol=1e-2, rtol=1e-2)
 
 
-@pytest.mark.parametrize("m", [1, 4, 17, 31, 32, 33, 64, 65, 128, 129, 192, 193, 256])
-@pytest.mark.parametrize("n", [256, 4096, 16384])
-@pytest.mark.parametrize("scale_major_mode", ["MN", "K"])
+# The tile choice depends on (m, n) through the wave count; pairwise keeps every
+# (m, n) pair and alternates the scale layout.
+@parametrize_product(
+    {
+        "m": [1, 4, 17, 31, 32, 33, 64, 65, 128, 129, 192, 193, 256],
+        "n": [256, 4096, 16384],
+        "scale_major_mode": ["MN", "K"],
+    },
+    regular=pairwise_product_cases,
+)
 def test_fp8_groupwise_gemm_sm120_tile_selection(m, n, scale_major_mode):
     """Each SM120 tile (swap-AB 128x32, swap-AB 128x64, 128x128) matches the
     reference and repeats bit for bit: the SM100 swap-AB path raced in its scale
@@ -401,6 +536,98 @@ def test_fp8_groupwise_gemm_sm120_tile_selection(m, n, scale_major_mode):
         pytest.skip("The swap-AB tile selection is SM120/121 only.")
     torch.random.manual_seed(0)
     k = 1024
+    num_repeats = 1000
+    tile_size = 128
+    out_dtype = torch.bfloat16
+
+    a_val = torch.randn((m, k), dtype=torch.float, device="cuda")
+    b_val = torch.randn((n, k), dtype=torch.float, device="cuda") / math.sqrt(k)
+
+    if scale_major_mode == "K":
+        a_scale_shape = (m, k // tile_size)
+        b_scale_shape = (n // tile_size, k // tile_size)
+    else:
+        a_scale_shape = (k // tile_size, m)
+        b_scale_shape = (k // tile_size, n // tile_size)
+    a_tile_shape = (1, tile_size)
+    b_tile_shape = (tile_size, tile_size)
+
+    a_fp8, a_scale = quantize_fp8(a_val, a_scale_shape, a_tile_shape, scale_major_mode)
+    b_fp8, b_scale = quantize_fp8(b_val, b_scale_shape, b_tile_shape, scale_major_mode)
+
+    a_dequant = dequantize_fp8(a_fp8, a_scale, scale_major_mode)
+    b_dequant = dequantize_fp8(b_fp8, b_scale, scale_major_mode)
+    ref_c = einsum(a_dequant, b_dequant, "m k, n k -> m n").to(out_dtype)
+
+    c = gemm_fp8_nt_groupwise(
+        a_fp8,
+        b_fp8,
+        a_scale,
+        b_scale,
+        scale_major_mode,
+        out_dtype=out_dtype,
+        backend="cutlass",
+    )
+    torch.testing.assert_close(c, ref_c, atol=1e-2, rtol=1e-2)
+
+    num_mismatched_repeats = torch.zeros((), dtype=torch.int64, device="cuda")
+    for _ in range(num_repeats):
+        c_repeat = gemm_fp8_nt_groupwise(
+            a_fp8,
+            b_fp8,
+            a_scale,
+            b_scale,
+            scale_major_mode,
+            out_dtype=out_dtype,
+            backend="cutlass",
+        )
+        num_mismatched_repeats += (c_repeat != c).any()
+    assert num_mismatched_repeats.item() == 0
+
+
+def _sm120_tile_grid(m, n, tile_n, num_sms):
+    """The CTA grid and wave count of an m x n GEMM on a tile_n-wide token tile, as the
+    dispatcher in csrc/gemm_groupwise_sm120.cu counts them."""
+    tiles = -(-n // 128) * -(-m // tile_n)
+    return tiles, -(-tiles // num_sms)
+
+
+# Rows are (m, n, k, token tile, waves): the tile the dispatcher picks and the wave count that
+# selects it. A two-wave 64-wide row splits K only while a tile has more than 8 K-iterations
+# (k > 1024); below that CUTLASS runs it data-parallel and the repeats never reach the partial-sum
+# reduction. No grid is two waves on both a 36-SM part and a 170-188 SM one, so the rule gets a row
+# per part and each skips on the other's card. The last two rows are above the widest swap-AB
+# tile, at a long and a short k.
+_SM120_SWAP_AB_ROWS = [
+    (64, 28672, 2048, 64, 2),
+    (64, 6144, 5120, 64, 2),
+    (512, 6656, 19968, 128, 2),
+    (1056, 8192, 256, 128, 4),
+]
+
+
+@pytest.mark.parametrize("m,n,k,tile_n,waves", _SM120_SWAP_AB_ROWS)
+@pytest.mark.parametrize("scale_major_mode", ["MN", "K"])
+def test_fp8_groupwise_gemm_sm120_swap_ab_two_wave(
+    m, n, k, tile_n, waves, scale_major_mode
+):
+    """A two-wave grid of the 64-wide tile through the Stream-K scheduler whole, at a k that
+    leaves it a split to make, and the 128x128 tile above the widest cutoff: every row matches
+    the dequantized reference and repeats bit for bit."""
+    compute_capability = get_compute_capability(torch.device(device="cuda"))
+    if compute_capability[0] != 12:
+        pytest.skip("The swap-AB tiles and their Stream-K schedule are SM120/121 only.")
+    num_sms = torch.cuda.get_device_properties(
+        torch.cuda.current_device()
+    ).multi_processor_count
+    _, tile_waves = _sm120_tile_grid(m, n, tile_n, num_sms)
+    _, baseline_waves = _sm120_tile_grid(m, n, 128, num_sms)
+    if tile_waves != waves or tile_waves > baseline_waves:
+        pytest.skip(
+            f"The {tile_n}-wide tile runs in {tile_waves} waves on {num_sms} SMs,"
+            f" not {waves} within the 128x128 tile's {baseline_waves}."
+        )
+    torch.random.manual_seed(0)
     num_repeats = 1000
     tile_size = 128
     out_dtype = torch.bfloat16
@@ -526,13 +753,44 @@ def test_fp8_groupwise_gemm_sm120_tile_selection_cuda_graph(scale_major_mode):
         torch.testing.assert_close(c_graph, ref_c, atol=1e-2, rtol=1e-2)
 
 
-@pytest.mark.parametrize("backend", ["trtllm", "cutile"])
-@pytest.mark.parametrize("m", [4, 128, 256, 512, 4096, 8192])
-@pytest.mark.parametrize("n", [128, 256, 512, 4096, 8192])
-@pytest.mark.parametrize("k", [128, 256, 512, 4096, 8192])
-@pytest.mark.parametrize("group_size", [1, 2, 4, 8])
-@pytest.mark.parametrize("scale_major_mode", ["MN", "K"])
-@pytest.mark.parametrize("out_dtype", [torch.bfloat16])
+def _groupwise_group_gemm_regular(axes):
+    backend_axis, m_axis, n_axis, k_axis, group_axis, mode_axis, dtype_axis = axes
+    cases = []
+    for backend in backend_axis:
+        if backend == "cutile":
+            # (n, k) stay coupled as in _CUTILE_GROUP_GEMM_SHAPES.
+            nk_axis = sorted({(s[1], s[2]) for s in _CUTILE_GROUP_GEMM_SHAPES})
+            sub = [
+                (m, nk[0], nk[1], g, "K", dtype)
+                for m, nk, g, dtype in pairwise_product_cases(
+                    [
+                        sorted({s[0] for s in _CUTILE_GROUP_GEMM_SHAPES}),
+                        nk_axis,
+                        sorted({s[3] for s in _CUTILE_GROUP_GEMM_SHAPES}),
+                        dtype_axis,
+                    ]
+                )
+            ]
+        else:
+            sub = pairwise_product_cases(
+                [m_axis, n_axis, k_axis, group_axis, mode_axis, dtype_axis]
+            )
+        cases += [(backend, *case) for case in sub]
+    return cases
+
+
+@parametrize_product(
+    {
+        "backend": ["trtllm", "cutile"],
+        "m": [4, 128, 256, 512, 4096, 8192],
+        "n": [128, 256, 512, 4096, 8192],
+        "k": [128, 256, 512, 4096, 8192],
+        "group_size": [1, 2, 4, 8],
+        "scale_major_mode": ["MN", "K"],
+        "out_dtype": [torch.bfloat16],
+    },
+    regular=_groupwise_group_gemm_regular,
+)
 def test_fp8_groupwise_group_gemm(
     m,
     n,
@@ -805,10 +1063,26 @@ def test_fp8_groupwise_group_gemm_uneven_segments(
     torch.testing.assert_close(out, ref_c, atol=1e-2, rtol=1e-2)
 
 
-@pytest.mark.parametrize("m", [128, 256, 512, 1024])
-@pytest.mark.parametrize("nk", [(128, 512), (512, 128), (4096, 7168), (7168, 2048)])
-@pytest.mark.parametrize("group_size", [1, 4, 8, 64, 128, 256])
-@pytest.mark.parametrize("out_dtype", [torch.bfloat16])
+@parametrize_product(
+    {
+        "m": [128, 256, 512, 1024],
+        "nk": [(128, 512), (512, 128), (4096, 7168), (7168, 2048)],
+        "group_size": [1, 4, 8, 64, 128, 256],
+        "out_dtype": [torch.bfloat16],
+    },
+    # Only m // group_size >= 128 does any work; the regular lane keeps every
+    # such (m, group_size) pair and every (n, k).
+    regular=[
+        (128, (128, 512), 1, torch.bfloat16),
+        (256, (512, 128), 1, torch.bfloat16),
+        (512, (4096, 7168), 1, torch.bfloat16),
+        (512, (7168, 2048), 4, torch.bfloat16),
+        (1024, (7168, 2048), 1, torch.bfloat16),
+        (1024, (128, 512), 4, torch.bfloat16),
+        (1024, (4096, 7168), 8, torch.bfloat16),
+        (1024, (512, 128), 8, torch.bfloat16),
+    ],
+)
 def test_fp8_groupwise_group_deepgemm(
     m,
     nk,
@@ -1165,6 +1439,7 @@ def test_grouped_cute_dsl_launch_stream(monkeypatch, k):
     torch.testing.assert_close(out, ref, atol=3e-2, rtol=3e-2)
 
 
+@pytest.mark.gpu_resources(count=2)
 def test_grouped_cute_dsl_noncurrent_device(monkeypatch):
     """Compile and launch on the input device, preserving the caller's context."""
     if torch.cuda.device_count() < 2:
@@ -1297,11 +1572,41 @@ def test_grouped_cute_dsl_concurrent_cache_miss(monkeypatch, k):
     assert len(mod._COMPILED) == 1
 
 
-@pytest.mark.parametrize("m", [128, 256, 512, 1024])
-@pytest.mark.parametrize("nk", [(128, 512), (512, 128), (4096, 7168), (7168, 2048)])
-@pytest.mark.parametrize("group_size", [1, 4, 8, 64, 128, 256])
-@pytest.mark.parametrize("out_dtype", [torch.bfloat16])
-@pytest.mark.parametrize("backend", ["deepgemm", "cake"])
+def _batch_deepgemm_masked_regular(axes):
+    m_axis, nk_axis, group_axis, dtype_axis, backend_axis = axes
+    small_groups = [g for g in group_axis if g <= 8]
+    cases = list(
+        pairwise_product_cases(
+            [m_axis, nk_axis, small_groups, dtype_axis, backend_axis]
+        )
+    )
+    # The fp32 reference for many groups at a large (n, k) needs tens of GB;
+    # the regular lane covers the large group counts at small (n, k) only.
+    small_nk = [nk for nk in nk_axis if max(nk) <= 512]
+    for i, g in enumerate(g for g in group_axis if g > 8):
+        for j, backend in enumerate(backend_axis):
+            cases.append(
+                (
+                    m_axis[(i + j) % len(m_axis)],
+                    small_nk[(i + j) % len(small_nk)],
+                    g,
+                    dtype_axis[0],
+                    backend,
+                )
+            )
+    return cases
+
+
+@parametrize_product(
+    {
+        "m": [128, 256, 512, 1024],
+        "nk": [(128, 512), (512, 128), (4096, 7168), (7168, 2048)],
+        "group_size": [1, 4, 8, 64, 128, 256],
+        "out_dtype": [torch.bfloat16],
+        "backend": ["deepgemm", "cake"],
+    },
+    regular=_batch_deepgemm_masked_regular,
+)
 def test_fp8_groupwise_batch_deepgemm_masked(
     m,
     nk,

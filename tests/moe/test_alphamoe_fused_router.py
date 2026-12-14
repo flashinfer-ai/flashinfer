@@ -503,6 +503,7 @@ def test_alphamoe_fused_router_routed_512_plain_atomic_counts():
     _assert_plan(logits, plan, top_k=8, block_m=16, has_shared_expert=False)
 
 
+@pytest.mark.gpu_resources(count=2)
 @requires_router_gpu
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two CUDA devices")
 def test_alphamoe_fused_router_routed_512_second_device():

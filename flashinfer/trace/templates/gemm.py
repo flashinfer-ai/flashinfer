@@ -258,6 +258,53 @@ mm_bf16_trace = TraceTemplate(
 )
 
 
+def _mm_tf32_init(
+    *,
+    M: int,
+    N: int = 256,
+    K: int = 4096,
+    device: str = "cuda",
+    seed: int = 0,
+):
+    """Build inputs for ``flashinfer.mm_tf32`` (``B`` column-major [K, N])."""
+    torch.manual_seed(seed)
+    a = torch.randn(M, K, dtype=torch.float32, device=device)
+    b = torch.randn(N, K, dtype=torch.float32, device=device).T  # [K, N] col-major
+    return {"a": a, "b": b}
+
+
+cast(Any, _mm_tf32_init)._trace_init_const_axes = ("N", "K")
+
+
+mm_tf32_trace = TraceTemplate(
+    op_type="gemm_tf32",
+    description=(
+        "General matrix multiply C = A @ B with fp32 inputs, TF32 MMAs and fp32 "
+        "output (B is column-major [K, N])."
+    ),
+    axes={
+        "M": Var(),
+        "N": Const(),
+        "K": Const(),
+    },
+    inputs={
+        "A": Tensor(["M", "K"], param="a"),
+        "B": Tensor(
+            ["K", "N"],
+            param="b",
+            description="Weight matrix in column-major layout (physical shape [K, N]).",
+        ),
+    },
+    outputs={
+        "C": Tensor(["M", "N"], dtype_from="a"),
+    },
+    tags=["status:verified"],
+    reference=_mm_reference,
+    check=_gemm_check,
+    init=_mm_tf32_init,
+)
+
+
 def _mm_fp8_init(
     *,
     M: int,
@@ -444,9 +491,9 @@ def _mm_fp4_init(
     )
     return {
         "a": a,
-        "b": mat2_fp4.T.contiguous(),
+        "b": mat2_fp4.T,
         "a_descale": a_descale,
-        "b_descale": mat2_descale.T.contiguous(),
+        "b_descale": mat2_descale.T,
         "block_size": int(block_size),
     }
 
@@ -496,6 +543,86 @@ mm_fp4_trace = TraceTemplate(
     reference=_mm_fp4_reference,
     check=_fp4_gemm_check,
     init=_mm_fp4_init,
+)
+
+
+def _mm_fp4_gelu_quantize_init(
+    *,
+    M: int,
+    N: int = 4352,
+    K_packed: int = 576,
+    M_padded: int = 0,  # derived
+    device: str = "cuda",
+    seed: int = 0,
+):
+    del M_padded
+    gen = torch.Generator(device=device).manual_seed(seed)
+    k_blocks = K_packed // 8
+    return {
+        "a": torch.randint(
+            256, (M, K_packed), dtype=torch.uint8, device=device, generator=gen
+        ),
+        "b": torch.randint(
+            256, (N, K_packed), dtype=torch.uint8, device=device, generator=gen
+        ).T,
+        "a_descale": torch.full(
+            ((M + 127) // 128 * 128, k_blocks), 0x38, dtype=torch.uint8, device=device
+        ),
+        "b_descale": torch.full(
+            ((N + 127) // 128 * 128, k_blocks), 0x38, dtype=torch.uint8, device=device
+        ).T,
+        "alpha": torch.full((1,), 0.001, dtype=torch.float32, device=device),
+        "bias": torch.randn(N, dtype=torch.bfloat16, device=device, generator=gen),
+        "output_global_scale": torch.full(
+            (1,), 256.0, dtype=torch.float32, device=device
+        ),
+    }
+
+
+cast(Any, _mm_fp4_gelu_quantize_init)._trace_init_const_axes = ("N", "K_packed")
+
+
+mm_fp4_gelu_quantize_trace = TraceTemplate(
+    op_type="gemm_fp4",
+    name_prefix="mm_fp4_gelu_quantize",
+    description="Dense NVFP4 GEMM with bias and tanh-GELU, emitting NVFP4 on SM12x.",
+    axes={
+        "M": Var(),
+        "N": Const(),
+        "K_packed": Const(abbrev="kp"),
+        "N_packed": Const(abbrev="", extract=lambda kw: int(kw["b"].shape[1]) // 2),
+        "M_padded": Var(),
+        "N_padded": Const(abbrev=""),
+        "K_blocks": Const(abbrev=""),
+        "N_blocks": Const(abbrev="", extract=lambda kw: int(kw["b"].shape[1]) // 16),
+        "one": Const(abbrev="", value=1),
+    },
+    inputs={
+        "a": Tensor(["M", "K_packed"], description="Row-major packed E2M1."),
+        "b": Tensor(["K_packed", "N"], description="Column-major packed E2M1."),
+        "a_descale": Tensor(
+            ["M_padded", "K_blocks"], description="128x4 swizzled E4M3."
+        ),
+        "b_descale": Tensor(
+            ["K_blocks", "N_padded"], description="Transposed 128x4 swizzled E4M3."
+        ),
+        "alpha": Tensor(["one"], dtype="float32"),
+        "bias": Tensor(["N"], dtype="bfloat16"),
+        "output_global_scale": Tensor(["one"], dtype="float32"),
+    },
+    outputs={
+        "quantized": Tensor(["M", "N_packed"], dtype="uint8"),
+        "scales": Tensor(
+            ["M_padded", "N_blocks"], dtype="uint8", description="128x4 swizzled E4M3."
+        ),
+    },
+    constraints=[
+        "M_padded == ((M + 127) // 128) * 128",
+        "N_padded == ((N + 127) // 128) * 128",
+        "K_blocks == K_packed // 8",
+    ],
+    tags=["status:verified", "quantization:nvfp4", "fused"],
+    init=_mm_fp4_gelu_quantize_init,
 )
 
 
@@ -1073,6 +1200,116 @@ mm_bf16_fp4_trace_dispatch.templates = [  # type: ignore[attr-defined]
     mm_bf16_fp4_cute_dsl_trace,
     mm_bf16_fp4_cute_dsl_sm100_trace,
 ]
+
+
+# ── Gathered-row BF16 x NVFP4 GEMV with scatter (SM12x) ──────────────────────
+
+
+def _gemv_bf16_fp4_gather_reference(
+    a,
+    b,
+    b_descale,
+    alpha,
+    row_ids,
+    out,
+    out_col_offset=0,
+    enable_pdl=True,
+    **_unused,
+):
+    """Dequantize the picked row-major NVFP4 rows, fp32 GEMV, scatter into out."""
+    lut = torch.tensor(
+        [0, 0.5, 1, 1.5, 2, 3, 4, 6, 0, -0.5, -1, -1.5, -2, -3, -4, -6],
+        dtype=torch.float32,
+        device=b.device,
+    )
+    sf = b_descale.view(torch.float8_e4m3fn).float()
+    for m in range(a.shape[0]):
+        keep = row_ids[m] >= 0
+        rows = row_ids[m][keep].long()
+        codes = b[rows].long()
+        w = torch.stack((lut[codes & 15], lut[codes >> 4]), dim=-1)
+        w = w.reshape(rows.numel(), -1) * sf[rows].repeat_interleave(16, dim=1)
+        if alpha is not None:
+            w = w * alpha.float()
+        out[m, out_col_offset + rows] = (w @ a[m].float()).to(out.dtype)
+    return out
+
+
+def _gemv_bf16_fp4_gather_init(
+    *,
+    M: int,
+    J: int = 4096,
+    K: int = 2560,
+    R: int = 32768,
+    N: int = 0,  # derived: R + out_col_offset
+    K_packed: int = 0,  # derived
+    K_sf: int = 0,  # derived
+    device: str = "cuda",
+    seed: int = 0,
+):
+    """Rows from fp4_quantize with linear scales; out zero-filled so untouched
+    columns compare equal."""
+    del N, K_packed, K_sf
+    from flashinfer import fp4_quantize  # noqa: PLC0415
+
+    if not torch.cuda.is_available() or torch.device(device).type != "cuda":
+        raise NotImplementedError("gemv_bf16_fp4_gather init requires CUDA")
+    if torch.cuda.get_device_capability(torch.device(device))[0] != 12:
+        raise NotImplementedError("gemv_bf16_fp4_gather requires SM120/121")
+    torch.manual_seed(seed)
+    offset = 128
+    w = torch.randn(R, K, dtype=torch.bfloat16, device=device) * 0.02
+    g_w = 2688.0 / w.float().abs().max()
+    b, sf = fp4_quantize(w, g_w.reshape(1), is_sf_swizzled_layout=False)
+    row_ids = torch.randn(M, R, device=device).topk(J, sorted=False).indices
+    return dict(
+        a=torch.randn(M, K, dtype=torch.bfloat16, device=device),
+        b=b,
+        b_descale=sf.view(torch.float8_e4m3fn).reshape(R, K // 16),
+        alpha=g_w.reciprocal().reshape(1).float(),
+        row_ids=row_ids,
+        out=torch.zeros(M, R + offset, dtype=torch.bfloat16, device=device),
+        out_col_offset=offset,
+    )
+
+
+gemv_bf16_fp4_gather_trace = TraceTemplate(
+    op_type="gemm_bf16_fp4",
+    name_prefix="gemv_bf16_fp4_gather",
+    description=(
+        "Per-token GEMV over gathered row-major NVFP4 rows (linear E4M3 block "
+        "scales), each result written to out[m, out_col_offset + row_ids[m, j]]. "
+        "Negative ids are skipped; other columns of out are left untouched. "
+        "SM120/121. Mutates ``out`` in place."
+    ),
+    axes={
+        "M": Var(description="Tokens."),
+        "J": Var(description="Picked rows per token."),
+        "R": Const(abbrev="r"),
+        "K": Const(abbrev="k"),
+        "K_packed": Const(),
+        "K_sf": Const(),
+        "N": Const(abbrev="n"),
+    },
+    inputs={
+        "a": Tensor(["M", "K"]),
+        "b": Tensor(["R", "K_packed"]),
+        "b_descale": Tensor(["R", "K_sf"]),
+        "alpha": Tensor(["1"], optional=True),
+        "row_ids": Tensor(["M", "J"]),
+        "out": Tensor(["M", "N"], description="In-place output buffer."),
+        "out_col_offset": Scalar("int32", optional=True),
+        "enable_pdl": Scalar("int32", optional=True),
+    },
+    outputs={
+        "out": Tensor(["M", "N"], dtype_from="out"),
+    },
+    constraints=["K == K_packed * 2", "K == K_sf * 16", "K % 32 == 0"],
+    tags=["status:verified", "quantization:fp4"],
+    reference=_gemv_bf16_fp4_gather_reference,
+    check=_fp4_gemm_check,
+    init=_gemv_bf16_fp4_gather_init,
+)
 
 
 # ── Batched matmuls (BMM) ────────────────────────────────────────────────────
@@ -2314,8 +2551,8 @@ def _mm_M1_16_K7168_N256_init(
     if not 1 <= M <= 16:
         raise ValueError(f"M must be in [1, 16], got {M}")
     mat_a = torch.randn(M, K, dtype=torch.bfloat16, device=device)
-    mat_b = torch.randn(K, N, dtype=torch.bfloat16, device=device)
-    out = torch.empty(M, N, dtype=torch.bfloat16, device=device)
+    mat_b = torch.randn(N, K, dtype=torch.bfloat16, device=device).T  # [K, N] col-major
+    out = torch.empty(M, N, dtype=torch.float32, device=device)
     return {"mat_a": mat_a, "mat_b": mat_b, "out": out}
 
 
@@ -2337,7 +2574,7 @@ mm_M1_16_K7168_N256_trace = TraceTemplate(
         "out": Tensor(["M", "N"], description="In-place output."),
     },
     outputs={
-        "out": Tensor(["M", "N"], dtype_from="mat_a"),
+        "out": Tensor(["M", "N"], dtype="float32"),
     },
     tags=["status:verified", "moe"],
     reference=_mm_M1_16_K7168_N256_reference,
@@ -2361,6 +2598,18 @@ def _mm_M1_16_K6144_N256_reference(
     return out
 
 
+def _mm_M1_16_K6144_N256_init(
+    *,
+    M: int,
+    K: int = 6144,
+    N: int = 256,
+    device: str = "cuda",
+    seed: int = 0,
+):
+    """Build inputs for the GLM-MoE-DSA router GEMM. Mutates ``out``."""
+    return _mm_M1_16_K7168_N256_init(M=M, K=K, N=N, device=device, seed=seed)
+
+
 mm_M1_16_K6144_N256_trace = TraceTemplate(
     op_type="gemm_bf16",
     name_prefix="mm_M1_16_K6144_N256",
@@ -2379,10 +2628,11 @@ mm_M1_16_K6144_N256_trace = TraceTemplate(
         "out": Tensor(["M", "N"], description="In-place output."),
     },
     outputs={
-        "out": Tensor(["M", "N"], dtype_from="mat_a"),
+        "out": Tensor(["M", "N"], dtype="float32"),
     },
     tags=["status:verified", "moe"],
     reference=_mm_M1_16_K6144_N256_reference,
+    init=_mm_M1_16_K6144_N256_init,
 )
 
 

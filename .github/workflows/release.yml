@@ -8,10 +8,12 @@ on:
         required: true
         type: string
   pull_request:
+    types: [labeled]
     paths:
       - '.python-version'
       - '.github/workflows/release.yml'
       - '.github/workflows/release-build.yml'
+      - '.github/workflows/release-authorize.yml'
       - 'build_utils.py'
       - 'ci/cuda-versions.json'
       - 'ci/validate_cuda_versions.py'
@@ -34,7 +36,12 @@ on:
 concurrency:
   # Superseded PR dry-runs only waste runner time; real release dispatches use
   # unique groups so they remain independent and are never auto-cancelled.
-  group: release-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  # Unrelated labels must not cancel an approved build.
+  group: >-
+    release-${{ github.event_name == 'pull_request' &&
+    format('pr-{0}', github.event.pull_request.number) || github.run_id }}${{
+    (github.event.action == 'labeled' && github.event.label.name != 'run-ci' &&
+    github.event.label.name != 'run-ci-focused') && '-noop' || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -42,6 +49,7 @@ permissions:
 
 jobs:
   setup:
+    if: github.event_name != 'pull_request' || github.event.label.name == 'run-ci' || github.event.label.name == 'run-ci-focused'
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.set-version.outputs.version }}
@@ -136,7 +144,8 @@ jobs:
 
   build:
     needs: setup
-    uses: ./.github/workflows/release-build.yml
+    # Keep runner job definitions on the allowlisted main ref.
+    uses: flashinfer-ai/flashinfer/.github/workflows/release-build.yml@main
     with:
       ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || inputs.tag }}
       repository: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name || github.repository }}

@@ -21,13 +21,15 @@ kernels compute the class's term:
 from __future__ import annotations
 
 import functools
+import threading
 import weakref
-from typing import Dict, Optional, Sequence, Tuple
+from collections import OrderedDict
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
 
-from ..support import unsupported
+from ..support import byte_range, unsupported
 from .spec import CHUNK, CLASS, HEAD_DIM
 
 _IO = torch.bfloat16
@@ -38,9 +40,9 @@ _POOLS: Dict[Tuple[int, int, int, torch.device], "GdnPool"] = {}
 
 @functools.cache
 def _module():
-    from ...jit.gdn_batch_invariant import gen_gdn_batch_invariant_module
+    from .step import StepModule
 
-    return gen_gdn_batch_invariant_module().build_and_load()
+    return StepModule
 
 
 def pool_key(pool: torch.Tensor) -> Tuple[int, int, int, torch.device]:
@@ -52,6 +54,37 @@ def pool_key(pool: torch.Tensor) -> Tuple[int, int, int, torch.device]:
         int(pool.shape[1]),
         pool.device,
     )
+
+
+def refuse_shared(name: str, buffer: torch.Tensor, others) -> None:
+    """A buffer the call writes may share no memory with another argument: ``others`` are ``(name, value)`` pairs."""
+    lo, hi = byte_range(buffer)
+    for other_name, other in others:
+        if isinstance(other, torch.Tensor) and other.device == buffer.device:
+            a, b = byte_range(other)
+            if lo < b and a < hi:
+                raise unsupported(
+                    CLASS,
+                    f"{name} that shares memory with {other_name}",
+                    "a buffer of its own",
+                )
+    if overlaps_a_pool(buffer):
+        raise unsupported(
+            CLASS,
+            f"{name} that shares memory with a state pool of the class",
+            "a buffer of its own",
+        )
+
+
+def overlaps_a_pool(t: torch.Tensor) -> bool:
+    """Whether ``t`` shares memory with any slot of a registered pool on its device."""
+    lo, hi = byte_range(t)
+    for (base, offset, HV, dev), gp in list(_POOLS.items()):
+        start = base + 4 * offset
+        end = start + 4 * gp.slots * HV * HEAD_DIM * HEAD_DIM
+        if dev == t.device and lo < end and start < hi:
+            return True
+    return False
 
 
 def capturing(device: torch.device) -> bool:
@@ -67,6 +100,17 @@ def get_pool(pool: torch.Tensor, num_q_heads: int) -> "GdnPool":
     pool's offset, released when that storage is freed, so any view of a long-lived buffer keeps its state)."""
     key = pool_key(pool)
     gp = _POOLS.get(key)
+    if gp is not None:
+        held = gp.storage()
+        if held is None or held.data_ptr() != key[0]:
+            # registered for a storage whose memory has since moved or been released
+            gp = None
+        elif int(pool.shape[0]) > gp.slots:
+            raise unsupported(
+                CLASS,
+                f"a pool of {int(pool.shape[0])} slots on memory the class holds the state of {gp.slots} slots for",
+                "the pool the first call named, or a view of it",
+            )
     if gp is None:
         if capturing(pool.device):
             raise RuntimeError(
@@ -78,8 +122,13 @@ def get_pool(pool: torch.Tensor, num_q_heads: int) -> "GdnPool":
         capacity = (storage.nbytes() - 4 * pool.storage_offset()) // slot_bytes
         gp = GdnPool(max(capacity, int(pool.shape[0])), pool, num_q_heads)
         _POOLS[key] = gp
-        weakref.finalize(storage, _POOLS.pop, key, None)
+        weakref.finalize(storage, _release, key, weakref.ref(gp))
     return gp
+
+
+def _release(key, gp_ref) -> None:
+    if _POOLS.get(key) is gp_ref():
+        _POOLS.pop(key, None)
 
 
 def _raise_if_misaligned(e: Exception) -> None:
@@ -143,11 +192,74 @@ def _pinned(
     return out
 
 
+_ZERO: Dict[Tuple[torch.device, int], Tuple[torch.Tensor, torch.Tensor]] = {}
+#: replaced index tensors, kept so that a launch still queued on another stream never reads freed memory
+_RETIRED: List[torch.Tensor] = []
+
+
+_ZERO_LOCK = threading.Lock()
+_INDEX: "OrderedDict[tuple, Tuple[torch.Tensor, ...]]" = OrderedDict()
+_INDEX_LOCK = threading.Lock()
+
+
+def index_tensors(
+    kind: str, offs: Sequence[int], dev: torch.device, build, dtypes=(torch.int32,)
+):
+    """Device index tensors derived from the host offsets (``build()`` returns one list per dtype), complete when
+    returned and never written. The last 16 are kept, keyed by stream, so a call with the offsets of an earlier one
+    copies nothing."""
+    key = (kind, dev, torch.cuda.current_stream(dev).cuda_stream, tuple(offs))
+    with _INDEX_LOCK:
+        got = _INDEX.get(key)
+        if got is not None:
+            _INDEX.move_to_end(key)
+            return got
+    got = tuple(
+        torch.tensor(values, dtype=dtype, device=dev)
+        for values, dtype in zip(build(), dtypes, strict=True)
+    )
+    with _INDEX_LOCK:
+        _INDEX[key] = got
+        while len(_INDEX) > 16:
+            _INDEX.popitem(last=False)
+    return got
+
+
+def _grown(cached, dev, HV, N) -> Tuple[torch.Tensor, torch.Tensor]:
+    if cached is not None:
+        state = cached[0]
+    else:
+        state = torch.zeros(1, HV, HEAD_DIM, HEAD_DIM, dtype=torch.float32, device=dev)
+    skip = torch.full((max(2 * N, 64),), -1, dtype=torch.int32, device=dev)
+    if cached is not None:
+        _RETIRED.append(cached[1])
+    # returned only once filled: another stream may use them next
+    torch.cuda.current_stream(dev).synchronize()
+    return state, skip
+
+
+def zero_state_prefill(rows, cu, offs, scale, out) -> torch.Tensor:
+    """The class's term for whole sequences from the zero state: one pinned launch, no pool read or written."""
+    v = rows[2]
+    dev, HV, N = v.device, int(v.shape[1]), len(offs) - 1
+    cached = _ZERO.get((dev, HV))
+    if cached is None or cached[1].numel() < N:
+        with _ZERO_LOCK:
+            cached = _ZERO.get((dev, HV))
+            if cached is None or cached[1].numel() < N:
+                cached = _ZERO[(dev, HV)] = _grown(cached, dev, HV, N)
+    state, skip = cached
+    if cu is None:
+        (cu,) = index_tensors("cu", offs, dev, lambda: (offs,))
+    return _pinned(rows, cu, list(offs), state, skip[:N], skip[:N], scale, output=out)
+
+
 class GdnPool:
     def __init__(self, slots: int, pool: torch.Tensor, num_q_heads: int) -> None:
         S, HV, HQ = int(slots), int(pool.shape[1]), int(num_q_heads)
         dev = pool.device
         self.slots, self.HV, self.HQ, self.device = S, HV, HQ, dev
+        self.storage = weakref.ref(pool.untyped_storage())
 
         def zeros(*shape, dtype=_IO):
             return torch.zeros(shape, dtype=dtype, device=dev)
@@ -167,6 +279,8 @@ class GdnPool:
         self.pending: Dict[int, int] = {}
         self._hist: Optional[Tuple[torch.Tensor, ...]] = None
         self._no_out = torch.empty((0, HV, HEAD_DIM), dtype=_IO, device=dev)
+        # a pool is never created inside a graph capture: the kernels' first launches happen here
+        _module().load(dev)
 
     def _side(self):
         return (
@@ -194,9 +308,7 @@ class GdnPool:
                 torch.zeros((n, *x.shape[1:]), dtype=x.dtype, device=self.device)
                 for x in rows
             )
-        _module().gdn_batch_invariant_stash(
-            *rows, slots, starts, ends, pool, self.cnt, *self._hist
-        )
+        _module().stash(*rows, slots, starts, ends, pool, self.cnt, *self._hist)
         for slot, n in zip(slot_list, tails, strict=True):
             if n:
                 self.pending[slot] = n
@@ -243,9 +355,7 @@ class GdnPool:
         """One token per slot: ``out[i]`` is the row of ``slots[i]``'s sequence at its position."""
         self.rebuild(pool)
         try:
-            _module().gdn_batch_invariant_decode_step(
-                q, k, v, g, beta, slots, out, pool, *self._side(), scale
-            )
+            _module().step(q, k, v, g, beta, slots, out, pool, *self._side(), scale)
         except RuntimeError as e:
             _raise_if_misaligned(e)
             raise
@@ -257,7 +367,7 @@ class GdnPool:
         only marks the bf16 state copy for a refresh."""
         q, k, v, g, beta = packed
         try:
-            _module().gdn_batch_invariant_decode_span(
+            _module().span(
                 q,
                 k,
                 v,

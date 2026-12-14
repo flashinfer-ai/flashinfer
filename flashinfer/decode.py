@@ -73,11 +73,14 @@ from .utils import (
     _check_cached_qkv_data_type,
     _check_kv_layout,
     _check_pos_encoding_mode,
+    _check_trtllm_gen_fmha_io,
     _check_workspace_buffer_alignment,
     check_shape_dtype_device,
+    check_has_sinks_undeclared,
     get_alibi_slopes,
     _get_cache_alibi_slopes_buf,
     _get_trtllm_gen_multi_ctas_kv_counter_buffer,
+    _get_trtllm_gen_workspace_counter_buffer,
     _resolve_trtllm_gen_multi_ctas_kv_counter_buffer,
     get_trtllm_gen_multi_ctas_kv_counter_bytes,
     _get_range_buf,
@@ -155,6 +158,7 @@ def _warn_deprecated_plan_positional_args(api_name: str) -> None:
 _PRIMS_TS_Q_TOKEN_KV_BLOCK_SPARSE_LAZY_EXPORTS = frozenset(
     {
         "QTokenKvBlockSparsePagedTSWrapper",
+        "get_q_token_kv_block_sparse_max_workspace_size",
         "get_q_token_kv_block_sparse_workspace_size",
         "q_token_kv_block_sparse_attention_with_paged_kv_cache",
     }
@@ -163,6 +167,7 @@ _PRIMS_TS_LAZY_EXPORTS = (
     frozenset(
         {
             "PrimsTSBatchDecodePlan",
+            "get_prims_ts_batch_decode_max_workspace_size",
             "get_prims_ts_batch_decode_workspace_size",
             "make_q_token_kv_block_sparse_qo_indptr",
             "prepare_prims_ts_batch_decode_with_kv_cache",
@@ -179,11 +184,11 @@ def __getattr__(name: str):
 
     if name in _PRIMS_TS_LAZY_EXPORTS:
         if name in _PRIMS_TS_Q_TOKEN_KV_BLOCK_SPARSE_LAZY_EXPORTS:
-            from .attention.prims_ts import q_token_kv_block_sparse_metadata
+            from .attention.prims_ts.variants import q_token_kv_block_sparse_metadata
 
             value = getattr(q_token_kv_block_sparse_metadata, name)
         else:
-            from .attention.prims_ts import decode
+            from .attention.prims_ts.variants import decode
 
             value = getattr(decode, name)
         globals()[name] = value
@@ -677,6 +682,16 @@ _AUTO_CUDNN_D256_MIN_UNITS_REPLAY = 64
 _AUTO_CUDNN_D256_MAX_UNITS = 256
 _AUTO_CUDNN_D256_GROUPS = (4, 8, 16)
 
+# Single-token d128 at pages of 2 / 4 keys (B200 / B300 grids in
+# _auto_decode_prefers_cudnn): cuDNN beats fa2's tensor-core decode except in a
+# band of (batch, KV head) units around one wave, where long caches lose.
+# Page 1 stays on fa2: some backend decode engines return wrong output at a
+# one-key page, and the first plan can be one of them until the frontend
+# declines it.
+_AUTO_CUDNN_SMALL_PAGES = (2, 4)
+_AUTO_CUDNN_SMALL_PAGE_GROUPS = (4, 8)
+_AUTO_CUDNN_SMALL_PAGE_UNIT_GAP = (64, 256)
+
 
 def _auto_decode_prefers_cudnn(
     *,
@@ -750,6 +765,22 @@ def _auto_decode_prefers_cudnn(
     stay on fa2; groups of 1, 2 and 32 and the non-dividing groups are
     unmeasured or run the prefill tile and stay on fa2 as well.
 
+    Single-token decode of bf16 head_dim-128 GQA models (groups 4 and
+    8) at pages of 2 or 4 keys also goes to cuDNN, outside a band of
+    ``batch_size * num_kv_heads`` units strictly between 64 and 256: fa2's
+    page gather slows it there while cuDNN's decode engine holds its page-16
+    speed. Measured on B200 (1000 W) and B300 (1100 W), cuDNN 9.27, bf16,
+    CUDA-graph replay, kernel time, 32/8 and 64/8, pages 1 and 4, batch
+    1-128, 2k / 8k / 32k caches, cuDNN vs fa2's tensor-core decode: 1.03-1.30x
+    at 8-64 and 256-1024 units; at 128 units 1.12-1.19x with 2k caches but
+    0.89-1.01x with 8k / 32k caches, so the band stays on fa2. Against the
+    CUDA-core decode (``use_tensor_cores=False``) cuDNN is 1.4-5.4x faster in
+    every measured cell. Page 2 was measured at one point (b16, 8k, 0.98x,
+    inside the band). Multi-token rows, windows and other head dims and
+    groups at these pages stay on fa2. Page 1 measured the same, but stays on
+    fa2 until the installed frontend declines the backend decode plans that
+    are wrong at one-key pages.
+
     ``fa2_available=False`` says the plan has no fa2 kernel at all (multi-token
     rows without tensor cores: the CUDA-core decode kernel is single-token);
     cudnn then takes every plan its decode path can run (fp16 / bf16 d128 /
@@ -810,6 +841,17 @@ def _auto_decode_prefers_cudnn(
     if head_dim not in (128, 256):
         return False
     group = num_qo_heads // num_kv_heads
+    if page_size in _AUTO_CUDNN_SMALL_PAGES:
+        if (
+            head_dim != 128
+            or q_data_type != torch.bfloat16
+            or q_len_per_req != 1
+            or window_left >= 0
+            or group not in _AUTO_CUDNN_SMALL_PAGE_GROUPS
+        ):
+            return False
+        lo, hi = _AUTO_CUDNN_SMALL_PAGE_UNIT_GAP
+        return not lo < batch_size * num_kv_heads < hi
     if page_size <= 0 or page_size % 8 != 0:
         return False
     if not (128 % page_size == 0 or page_size % 128 == 0):
@@ -1327,6 +1369,67 @@ def single_decode_with_kv_cache(
         return out
 
 
+def _batch_invariant_decode_causal(
+    q_len_per_req: int, is_causal: Optional[bool]
+) -> bool:
+    """The mask mode of the batch-invariant decode class: a single token per request is the causal class whatever
+    ``is_causal`` says; multi-token decode is causal unless ``is_causal=False``."""
+    return True if q_len_per_req <= 1 or is_causal is None else bool(is_causal)
+
+
+def _cudnn_auto_table_extent(longest: int, page_size: int) -> Tuple[int, int]:
+    # cuDNN bakes max_seq_len_kv and the block-table width into the built graph,
+    # so bucket both: consecutive decode steps then replay one cached graph
+    # instead of rebuilding it every time the longest sequence grows by a page.
+    max_kv_len = (
+        -(-longest // _CUDNN_DECODE_MAX_KV_BUCKET) * _CUDNN_DECODE_MAX_KV_BUCKET
+    )
+    return max_kv_len, -(-max_kv_len // page_size)
+
+
+# Host fields a failing plan may rebind before it raises (eager mode rebinds the
+# page buffers). Graph-mode buffers are written in place, after validation.
+_PLAN_ROUTE_STATE = (
+    "_cudnn_auto",
+    "_backend",
+    "_use_tensor_cores",
+    "_use_token_head_sf",
+    "_block_tables",
+    "_user_block_tables",
+    "_max_kv_len",
+    "_page_size",
+    "_paged_kv_indptr_buf",
+    "_paged_kv_indices_buf",
+    "_paged_kv_last_page_len_buf",
+    "_qo_indptr_buf",
+    "_cached_q_data_type",
+    "_cached_kv_data_type",
+    "_cached_o_data_type",
+    "_batch_size",
+    "_num_qo_heads",
+    "_num_kv_heads",
+)
+_UNSET = object()
+
+
+def _keep_route_on_failure(plan):
+    # A plan that raises leaves the wrapper serving its previous plan.
+    @functools.wraps(plan)
+    def wrapper(self, *args, **kwargs):
+        saved = {k: getattr(self, k, _UNSET) for k in _PLAN_ROUTE_STATE}
+        try:
+            return plan(self, *args, **kwargs)
+        except BaseException:
+            for k, v in saved.items():
+                if v is not _UNSET:
+                    setattr(self, k, v)
+                elif hasattr(self, k):
+                    delattr(self, k)
+            raise
+
+    return wrapper
+
+
 class BatchDecodeWithPagedKVCacheWrapper:
     r"""Wrapper class for decode attention with a paged KV cache (first proposed in
     `vLLM <https://arxiv.org/abs/2309.06180>`_) for a batch of requests.
@@ -1487,9 +1590,14 @@ class BatchDecodeWithPagedKVCacheWrapper:
             fp16/bf16 q/kv/o of one dtype, GQA, ``return_lse``, CUDA graphs,
             multi-token decode (``q_len_per_req > 1``, bottom-right causal), a left
             sliding window (``window_left``) and attention ``sinks``, but not RoPE,
-            soft-cap, fp8 or NVFP4 KV. A sink at ``q_len_per_req == 1`` is served when
+            soft-cap or NVFP4 KV. An FP8 KV cache takes an FP8 query of the same
+            dtype (``q_data_type == kv_data_type``, ``o_data_type`` fp16 / bf16):
+            the caller quantizes q and passes ``q_scale`` / ``k_scale`` /
+            ``v_scale`` to :meth:`run` as descales (scalars or scalar float32
+            device tensors, read at execution); a bf16 query with an FP8 cache
+            and FP8 with ``sinks`` are rejected. A sink at ``q_len_per_req == 1`` is served when
             the cuDNN stack's SDPA engines accept it (cudnn-frontend 1.30+ with the
-            FROST engines enabled); the backend engine raises a not-supported error
+            FROST engines enabled); otherwise, the backend engine raises a not-supported error
             at the first run.
             Pass a fixed ``block_tables`` to :meth:`plan` when capturing CUDA graphs so
             the captured block-table buffer is stable across re-plans.
@@ -1507,12 +1615,64 @@ class BatchDecodeWithPagedKVCacheWrapper:
         batch_invariant : bool
             Keyword-only. ``True`` runs the batch-invariant attention class (``flashinfer.batch_invariant``: same bits for a token
             whatever the batch, its neighbours, the configuration, the SM count, and whether it runs as prefill or decode) and
-            requires ``backend="auto"``. Inputs outside the class (dtypes other than bf16, head dims other than 64 / 128 / 256,
-            non-causal prefill, logits soft cap, custom masks, RoPE, scales, LSE output) raise
-            :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`; nothing falls back. CUDA graphs: capture
-            ``run()`` after ``plan()``; a replay reproduces the planned batch, and a new ``plan()`` needs a new capture
-            (``use_cuda_graph=True`` raises). ``plan()`` runs a host-side planner whose cost grows with the number of requests
-            (of the order of 10 us per request).
+            requires ``backend="auto"``. The mask mode is a class dimension: multi-token decode (``q_len_per_req > 1``) runs the
+            causal class (bottom-right aligned, optional ``window_left``) or, with ``is_causal=False``, the non-causal class (every
+            token sees its request's whole key range; no window); a single token per request is the causal class either way. Both
+            mask modes are available for every KV cache format below (the non-causal class of a format has its own fingerprint). The
+            KV cache is bf16 (the class ``attention.bf16``), fp8 (``kv_data_type`` ``torch.float8_e4m3fn`` / ``torch.float8_e5m2``
+            at ``plan()``: the classes ``attention.e4m3kv`` / ``attention.e5m2kv``, with the per-tensor ``k_scale`` / ``v_scale`` of
+            ``run()`` as the only scales; the fp8 values are widened exactly, the key scale enters the softmax constant and the
+            value scale multiplies once before the output rounding) or packed NVFP4 (``kv_data_type=torch.uint8``: the class
+            ``attention.nvfp4kv``, the ``kv_cache_sf`` e4m3 block scales of ``run()`` plus the same per-tensor scales; each value
+            times its block scale is an exact bf16 leaf; the K block scales are linear and the V block scales are linear unless
+            ``plan(v_sf_swizzled=True)`` states TRT-LLM's 4-token interleaved layout -- the layout is not detectable, so a cache
+            written for ``trtllm-gen`` must be planned with it). An fp8 cache planned with ``use_token_head_sf=True`` runs the
+            classes ``attention.e4m3kv_th`` / ``attention.e5m2kv_th``: ``run(kv_cache_sf=(k_sf, v_sf))`` brings one ``float32``
+            scale per (token, KV head) (the cache's shape minus the head dim; any strides); the fp8 values are widened exactly and
+            each scale enters once per key: key ``j``'s score is multiplied by ``k_sf_j`` before the softmax and its softmax weight
+            by ``v_sf_j`` before the bf16 rounding that forms the P operand of the PV product (the normaliser sums the unscaled
+            weights). Inputs outside the classes (q / o dtypes other than bf16, non-unit scales of an unscaled operand, head dims
+            other than 64 / 128 / 256, a window with ``is_causal=False``, logits soft cap, custom masks, RoPE) raise
+            :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`; nothing falls back. Unit scales: ``q_scale`` (and
+            the output scale) of ``None`` or exactly ``1.0`` is the unscaled bf16 operand of every class and is accepted, as are
+            ``k_scale`` / ``v_scale`` of ``None`` or ``1.0`` with a bf16 KV cache or a ``use_token_head_sf`` plan; any other value
+            raises. A scale is a number or a one-element floating-point tensor; a device tensor is read back once per tensor version
+            (not per call) and must have been passed to a call before a CUDA-graph capture of ``run()``.
+            ``return_lse=True`` returns the class's LSE member (fp32; the output bits are the same with and without it).
+            ``run(..., sinks=)`` with an fp32 ``[num_qo_heads]`` tensor runs the class's sink member (one virtual key per head in the softmax
+            denominator, merged once after the row's last chunk; the LSE includes it). Both members exist in both mask
+            modes and for every KV cache format, with their own receipts per mode and format: the LSE of a low-bit class is
+            that of its scaled scores (the key scale is part of the softmax constant, or of each key's score with
+            ``use_token_head_sf``) and no value scale enters it; the sink has no value, so the value scale multiplies the
+            output alone. CUDA graphs: capture
+            ``run()`` after ``plan()``; a replay reproduces the planned batch, and a new ``plan()`` needs a new capture --
+            unless the wrapper is built with ``use_cuda_graph=True``, which has the contract of the other backends: the
+            ``paged_kv_*_buffer`` tensors (int32, on the device) are given, the batch size and ``q_len_per_req`` are fixed
+            for the wrapper's lifetime (a change raises ``ValueError``), the mask mode, head counts, head dim, page size, window,
+            ``sm_scale`` and -- from the first ``run()`` -- the LSE mode and the presence of sinks are frozen (a change
+            raises :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`), and ``plan()`` or
+            :func:`flashinfer.decode.fast_decode_plan` before every replay refreshes the KV lengths and the page table
+            that the captured ``run()`` follows, with the bits of an eager call on the same batch. A request
+            without pages (a padded slot) is a null request, with and without ``use_cuda_graph``: zeros in its output
+            rows and ``-inf`` in its LSE, or with sinks the LSE of the sink alone; a request with fewer keys than
+            ``q_len_per_req`` is refused. A full ``plan()`` range-checks the page indices; ``fast_decode_plan`` under
+            ``use_cuda_graph=True`` does not (the caller's page table is trusted, as on the regular fast path). ``plan()`` runs a host-side planner whose cost
+            grows with the number of requests (of the order of 10 us per request).
+
+            Serving call shapes: the arguments the class does not consume are accepted at the values that ask for
+            nothing and raise at every other value -- ``q_scale`` / ``k_scale`` / ``v_scale`` of ``None`` or exactly
+            ``1.0`` (``k_scale`` / ``v_scale`` are operands of the per-tensor low-bit KV classes), ``seq_lens`` / ``block_tables`` that restate the page table,
+            ``fixed_split_size`` (``None`` / ``-1`` or any positive size: not used, the chunk length is a class constant)
+            and ``disable_split_kv`` (either value: the plan is the default plan). None of them
+            changes an output bit.
+
+            Low-bit KV caches under ``use_cuda_graph=True``: every class above runs under graphs with this contract and
+            the bits of an eager call of the class on the same batch. The KV cache dtype, ``use_token_head_sf`` and
+            ``v_sf_swizzled`` are frozen at the first plan (:func:`flashinfer.decode.fast_decode_plan` restates the dtype and keeps the other two). The ``kv_cache_sf`` scale tensors of the capture are read in
+            place by every replay. The per-tensor ``k_scale`` / ``v_scale`` are constants of the captured launch: they
+            are frozen at the first ``run()`` (a later ``run()`` with another value raises
+            :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`; a cache with other per-tensor scales
+            needs another wrapper), and a device-tensor scale must have been passed to a call before the capture.
 
         jit_args : Optional[List[Any]]
             If provided, the wrapper will use the provided arguments to create the JIT module,
@@ -1623,6 +1783,12 @@ class BatchDecodeWithPagedKVCacheWrapper:
         self._paged_kv_indptr_buf = paged_kv_indptr_buffer
         self._paged_kv_indices_buf = paged_kv_indices_buffer
         self._paged_kv_last_page_len_buf = paged_kv_last_page_len_buffer
+        if self._batch_invariant is not None and use_cuda_graph:
+            self._batch_invariant.bind_graph_buffers(
+                paged_kv_indptr_buffer,
+                paged_kv_indices_buffer,
+                paged_kv_last_page_len_buffer,
+            )
         self._use_tensor_cores = use_tensor_cores or backend in (
             "trtllm-gen",
             "cute-dsl",
@@ -1817,6 +1983,7 @@ class BatchDecodeWithPagedKVCacheWrapper:
         fixed_split_size: Optional[int] = None,
         disable_split_kv: bool = False,
         q_len_per_req: int = 1,
+        is_causal: Optional[bool] = None,
     ) -> Tuple[int, int]:
         r"""Return the caller-owned workspace size required by :meth:`plan`.
 
@@ -1829,6 +1996,13 @@ class BatchDecodeWithPagedKVCacheWrapper:
 
         This query is not available for ``cute-dsl``, ``trtllm-gen``, ``cudnn``,
         or ``cutile`` backends and raises ``NotImplementedError`` for them.
+
+        Under ``batch_invariant=True`` the size is that of the split-KV plan of
+        the mask mode :meth:`plan` will run, so pass the same ``q_len_per_req``,
+        ``is_causal`` and ``window_left`` as to :meth:`plan`: the two classes
+        plan different units for the same batch, and an input :meth:`plan`
+        refuses raises the same
+        :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError` here.
 
         Parameters
         ----------
@@ -1885,6 +2059,13 @@ class BatchDecodeWithPagedKVCacheWrapper:
             when this is ``True``.
         q_len_per_req : int
             The number of query tokens per request. Defaults to ``1``.
+        is_causal : Optional[bool]
+            Whether the mask is causal within each request block, as in :meth:`plan`.
+            Defaults to ``None``, which derives it from ``q_len_per_req > 1``. Values
+            that differ from that default are not supported by this wrapper, except
+            under ``batch_invariant=True``, where ``is_causal=False`` with
+            ``q_len_per_req > 1`` sizes the non-causal batch-invariant class and a
+            single token per request is the causal class either way.
 
         Returns
         -------
@@ -1911,7 +2092,14 @@ class BatchDecodeWithPagedKVCacheWrapper:
                 page_size,
                 window_left,
                 q_len_per_req,
+                causal=_batch_invariant_decode_causal(q_len_per_req, is_causal),
+                kv_data_type=kv_data_type if kv_data_type is not None else data_type,
             ), 0
+        if is_causal is not None and is_causal != (q_len_per_req > 1):
+            raise NotImplementedError(
+                f"backend={self._backend!r} derives the decode mask from "
+                "q_len_per_req; an explicit is_causal override is not supported"
+            )
         _check_workspace_buffer_alignment(
             self._float_workspace_buffer, "float_workspace_buffer"
         )
@@ -2246,7 +2434,10 @@ class BatchDecodeWithPagedKVCacheWrapper:
         is_causal : Optional[bool]
             Whether the mask is causal within each request block. Defaults to ``None``,
             which derives it from ``q_len_per_req > 1``. Values that differ from
-            that default are not supported by this wrapper.
+            that default are not supported by this wrapper, except under
+            ``batch_invariant=True``, where ``is_causal=False`` with ``q_len_per_req > 1``
+            runs the non-causal batch-invariant class (every token sees its request's
+            whole key range) and a single token per request is the causal class either way.
         use_token_head_sf : bool
             Whether the FP8 KV cache uses the per-(token, head) scale layout: a separate
             ``float32`` scale tensor (passed via ``kv_cache_sf`` in :meth:`run`) dequantizes
@@ -2254,6 +2445,24 @@ class BatchDecodeWithPagedKVCacheWrapper:
             ``e5m2``) with standard layout (last dim ``head_dim``), ``q`` must be ``fp16``
             (or ``bf16`` on SM80+), and the ``fa2`` tensor-core backend is forced.
             Defaults to ``False``.
+        v_sf_swizzled : bool
+            Keyword-only, read under ``batch_invariant=True`` with a packed NVFP4 KV cache (``kv_data_type=torch.uint8``): the
+            layout of the V block scales that :meth:`run` receives in ``kv_cache_sf``. ``False`` (default): linear, what
+            :func:`flashinfer.page.nvfp4_quantize_append_paged_kv_cache` writes. ``True``: TRT-LLM's 4-token interleaved
+            layout (what the ``trtllm-gen`` backend reads, and what serving engines write for it); ``page_size`` must then be
+            a multiple of four. The K block scales are linear in both. The layout cannot be detected from the tensors, so
+            the caller must state it: scales read in the other layout give wrong outputs with no error. Without
+            ``batch_invariant=True`` the layout is fixed by the backend and ``True`` raises ``ValueError``.
+        has_sinks : Optional[bool]
+            Keyword-only, for ``batch_invariant=True``, where a run with attention sinks and
+            a run without are different members of the class (different bits and receipts).
+            Declares whether every :meth:`run` of this plan is given sinks
+            (``run(..., sinks=)``): ``True`` makes a run without
+            sinks raise :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`,
+            ``False`` a run with sinks. Defaults to ``None``: each run decides by whether
+            sinks are given. The check is made in Python at :meth:`run`, so a captured CUDA
+            graph is unaffected, and a new :meth:`plan` replaces the declaration. Without
+            ``batch_invariant=True`` a value other than ``None`` raises ``ValueError``.
         Note
         ----
         The :meth:`plan` method should be called before any :meth:`run` or
@@ -2301,6 +2510,94 @@ class BatchDecodeWithPagedKVCacheWrapper:
             **plan_kwargs,
         )
 
+    def _plan_batch_invariant(
+        self,
+        indptr: torch.Tensor,
+        indices: torch.Tensor,
+        last_page_len: torch.Tensor,
+        num_qo_heads: int,
+        num_kv_heads: int,
+        head_dim: int,
+        page_size: int,
+        *,
+        pos_encoding_mode: str,
+        window_left: int,
+        logits_soft_cap: Optional[float],
+        q_data_type: Optional[Union[str, torch.dtype]],
+        kv_data_type: Optional[Union[str, torch.dtype]],
+        o_data_type: Optional[Union[str, torch.dtype]],
+        data_type: Optional[Union[str, torch.dtype]],
+        sm_scale: Optional[float],
+        rope_scale: Optional[float],
+        rope_theta: Optional[float],
+        non_blocking: bool,
+        seq_lens: Optional[torch.Tensor],
+        fixed_split_size: Optional[int],
+        disable_split_kv: bool,
+        q_len_per_req: int,
+        use_token_head_sf: bool = False,
+        indptr_host: Optional[torch.Tensor] = None,
+        fast: bool = False,
+        has_sinks: Optional[bool] = None,
+        block_tables: Optional[torch.Tensor] = None,
+        v_sf_swizzled: bool = False,
+        keep_format: bool = False,
+        causal: Optional[bool],
+    ) -> None:
+        """``plan()`` of the batch-invariant class; ``fast`` is the replan of :func:`fast_decode_plan`. ``causal``: the mask
+        mode (no default: ``plan()`` derives it from ``q_len_per_req`` and ``is_causal``); ``None`` is only for the fast
+        replan, which has no such argument and keeps the mode of the wrapper's last plan. ``keep_format`` is
+        likewise the fast replan's: it has no ``use_token_head_sf`` / ``v_sf_swizzled`` and keeps those of the wrapper's
+        last plan."""
+        assert self._batch_invariant is not None
+        self._batch_invariant.plan(
+            qo_indptr=None,
+            kv_indptr=indptr,
+            kv_indices=indices,
+            kv_last_page_len=last_page_len,
+            num_qo_heads=num_qo_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim_qk=head_dim,
+            head_dim_vo=None,
+            page_size=page_size,
+            causal=causal,
+            window_left=window_left,
+            logits_soft_cap=logits_soft_cap,
+            pos_encoding_mode=pos_encoding_mode,
+            q_data_type=q_data_type if q_data_type is not None else data_type,
+            kv_data_type=kv_data_type if kv_data_type is not None else data_type,
+            o_data_type=o_data_type,
+            sm_scale=sm_scale,
+            q_len_per_req=q_len_per_req,
+            non_blocking=non_blocking,
+            fixed_split_size=fixed_split_size,
+            disable_split_kv=disable_split_kv,
+            use_token_head_sf=use_token_head_sf,
+            rope_scale=rope_scale,
+            rope_theta=rope_theta,
+            seq_lens=seq_lens,
+            block_tables=block_tables,
+            kv_indptr_host=indptr_host,
+            fast=fast,
+            keep_format=keep_format,
+            v_sf_swizzled=v_sf_swizzled,
+            has_sinks=has_sinks,
+        )
+        self._batch_size = len(indptr) - 1
+        self._num_qo_heads = num_qo_heads
+        self._num_kv_heads = num_kv_heads
+        self._cached_q_data_type = q_data_type
+        self._cached_kv_data_type = kv_data_type
+        self._window_left = window_left
+        self._q_len_per_req = q_len_per_req
+        self._sm_scale = sm_scale
+        self._pos_encoding_mode = pos_encoding_mode
+        # the state the regular plans leave: callers compare it with their own settings
+        self._logits_soft_cap = 0.0 if logits_soft_cap is None else logits_soft_cap
+        self._rope_scale = rope_scale
+        self._rope_theta = rope_theta
+
+    @_keep_route_on_failure
     def _plan_impl(
         self,
         indptr: torch.Tensor,
@@ -2330,8 +2627,15 @@ class BatchDecodeWithPagedKVCacheWrapper:
         q_len_per_req: int = 1,
         is_causal: Optional[bool] = None,
         use_token_head_sf: bool = False,
+        v_sf_swizzled: bool = False,
+        has_sinks: Optional[bool] = None,
     ) -> None:
         """Shared plan() implementation for the paged-decode wrapper across backends."""
+        if v_sf_swizzled and self._batch_invariant is None:
+            raise ValueError(
+                "v_sf_swizzled is an option of batch_invariant=True; the regular backends fix the layout of the NVFP4 V "
+                "block scales (fa2: linear, trtllm-gen: the 4-token interleaved layout)"
+            )
         _check_workspace_buffer_alignment(
             self._float_workspace_buffer, "float_workspace_buffer"
         )
@@ -2345,56 +2649,40 @@ class BatchDecodeWithPagedKVCacheWrapper:
 
         if self._batch_invariant is not None:
             # the class's own checks run in the delegate; the arguments it does not take are refused there, before the plan
-            self._batch_invariant.refuse(
-                window_right=window_right, seq_lens=seq_lens, block_tables=block_tables
-            )
-            if is_causal is not None and is_causal != (q_len_per_req > 1):
-                from .batch_invariant.support import unsupported
-
-                raise unsupported(
-                    self._batch_invariant.CLASS,
-                    f"is_causal={is_causal} with q_len_per_req={q_len_per_req}",
-                    "the bottom-right causal mask (is_causal follows q_len_per_req > 1)",
-                )
-            self._batch_invariant.plan(
-                qo_indptr=None,
-                kv_indptr=indptr,
-                kv_indices=indices,
-                kv_last_page_len=last_page_len,
-                num_qo_heads=num_qo_heads,
-                num_kv_heads=num_kv_heads,
-                head_dim_qk=head_dim,
-                head_dim_vo=None,
-                page_size=page_size,
-                causal=True,
+            # (seq_lens / block_tables are accepted when they restate the page table)
+            self._batch_invariant.refuse(window_right=window_right)
+            causal = _batch_invariant_decode_causal(q_len_per_req, is_causal)
+            self._plan_batch_invariant(
+                indptr,
+                indices,
+                last_page_len,
+                num_qo_heads,
+                num_kv_heads,
+                head_dim,
+                page_size,
+                pos_encoding_mode=pos_encoding_mode,
                 window_left=window_left,
                 logits_soft_cap=logits_soft_cap,
-                pos_encoding_mode=pos_encoding_mode,
-                q_data_type=q_data_type if q_data_type is not None else data_type,
-                kv_data_type=kv_data_type if kv_data_type is not None else data_type,
+                q_data_type=q_data_type,
+                kv_data_type=kv_data_type,
                 o_data_type=o_data_type,
+                data_type=data_type,
                 sm_scale=sm_scale,
-                q_len_per_req=q_len_per_req,
-                non_blocking=non_blocking,
-                fixed_split_size=fixed_split_size,
-                disable_split_kv=disable_split_kv,
-                use_token_head_sf=use_token_head_sf,
                 rope_scale=rope_scale,
                 rope_theta=rope_theta,
+                non_blocking=non_blocking,
+                seq_lens=seq_lens,
+                block_tables=block_tables,
+                fixed_split_size=fixed_split_size,
+                disable_split_kv=disable_split_kv,
+                q_len_per_req=q_len_per_req,
+                use_token_head_sf=use_token_head_sf,
+                has_sinks=has_sinks,
+                causal=causal,
+                v_sf_swizzled=v_sf_swizzled,
             )
-            self._batch_size = len(indptr) - 1
-            self._num_qo_heads = num_qo_heads
-            self._num_kv_heads = num_kv_heads
-            self._cached_q_data_type = q_data_type
-            self._cached_kv_data_type = kv_data_type
-            self._window_left = window_left
-            self._q_len_per_req = q_len_per_req
-            self._sm_scale = sm_scale
-            self._pos_encoding_mode = pos_encoding_mode
-            self._logits_soft_cap = logits_soft_cap
-            self._rope_scale = rope_scale
-            self._rope_theta = rope_theta
             return
+        check_has_sinks_undeclared(has_sinks)
 
         # Normalized: the planner and kernels read these as raw pointers (#5260).
         indptr = indptr.contiguous()
@@ -2500,29 +2788,47 @@ class BatchDecodeWithPagedKVCacheWrapper:
                 "disable_split_kv is not supported by CUDA-core decode; "
                 "use use_tensor_cores=True with backend='fa2'."
             )
-        # A rejected split option must leave the previous plan's route intact.
-        self._cudnn_auto = cudnn_auto
         if self.is_cuda_graph_enabled:
             # The resolved backend is part of the frozen CUDA-graph shape: a
             # captured graph replays the kernels it was captured with, and
             # those read the metadata buffers of one path only.
             if (
                 self._cudnn_auto_frozen is not None
-                and self._cudnn_auto_frozen != self._cudnn_auto
+                and self._cudnn_auto_frozen != cudnn_auto
             ):
                 raise ValueError(
                     "backend='auto' is part of the frozen cudagraph shape: this "
                     "wrapper was first planned on "
                     f"{'cudnn' if self._cudnn_auto_frozen else 'the fa2 path'} and "
-                    f"this plan resolves to {'cudnn' if self._cudnn_auto else 'the fa2 path'}; "
+                    f"this plan resolves to {'cudnn' if cudnn_auto else 'the fa2 path'}; "
                     "keep block_tables, dtypes, window and q_len_per_req the same "
                     "across plans, or use a separate wrapper."
                 )
-            self._cudnn_auto_frozen = self._cudnn_auto
+        # The graph route freezes at the end of the first plan that succeeds.
+        self._cudnn_auto = cudnn_auto
         if window_right != 0 and self._backend != "cute-dsl":
             raise NotImplementedError(
                 "BatchDecodeWithPagedKVCacheWrapper only supports window_right != 0 "
                 "with backend='cute-dsl'"
+            )
+        indptr_host = indptr.to("cpu")
+        last_page_len_host = last_page_len.to("cpu")
+        if seq_lens is None:
+            kv_lens_arr_host = get_seq_lens(indptr_host, last_page_len_host, page_size)
+        else:
+            kv_lens_arr_host = seq_lens.cpu().to(torch.int32)
+        if self._uses_cudnn:
+            # Before any shared page buffer or cached dtype changes.
+            self._check_cudnn_plan(
+                batch_size,
+                page_size,
+                kv_lens_arr_host,
+                block_tables,
+                q_data_type,
+                kv_data_type,
+                o_data_type,
+                pos_encoding_mode,
+                logits_soft_cap,
             )
 
         if q_len_per_req < 1:
@@ -2590,9 +2896,6 @@ class BatchDecodeWithPagedKVCacheWrapper:
                 self.device, non_blocking=non_blocking
             )
 
-        indptr_host = indptr.to("cpu")
-        last_page_len_host = last_page_len.to("cpu")
-
         if fixed_split_size is not None and not self.use_tensor_cores:
             raise ValueError(
                 "fixed_split_size is only supported by tensor core decode for now."
@@ -2610,10 +2913,6 @@ class BatchDecodeWithPagedKVCacheWrapper:
         self._user_block_tables = block_tables is not None
         self._max_kv_len: Optional[int] = None
 
-        if seq_lens is None:
-            kv_lens_arr_host = get_seq_lens(indptr_host, last_page_len_host, page_size)
-        else:
-            kv_lens_arr_host = seq_lens.cpu().to(torch.int32)
         use_xqa_mtp_decode = _is_xqa_mtp_decode_supported(
             self.device,
             self._backend,
@@ -2762,6 +3061,7 @@ class BatchDecodeWithPagedKVCacheWrapper:
             self._sm_scale = sm_scale
             self._rope_scale = rope_scale
             self._rope_theta = rope_theta
+            self._freeze_auto_route()
             return
         if self._uses_cudnn:
             self._plan_cudnn(
@@ -2789,6 +3089,7 @@ class BatchDecodeWithPagedKVCacheWrapper:
             self._rope_theta = rope_theta
             self._q_len_per_req = q_len_per_req
             self._is_causal = is_causal
+            self._freeze_auto_route()
             return
         if self._backend == "cute-dsl":
             if logits_soft_cap is not None and logits_soft_cap > 0:
@@ -3006,6 +3307,92 @@ class BatchDecodeWithPagedKVCacheWrapper:
         self._rope_theta = rope_theta
         self._q_len_per_req = q_len_per_req
         self._is_causal = is_causal
+        self._freeze_auto_route()
+
+    def _freeze_auto_route(self) -> None:
+        if self.is_cuda_graph_enabled and self._cudnn_auto_frozen is None:
+            self._cudnn_auto_frozen = self._cudnn_auto
+
+    def _check_cudnn_plan(
+        self,
+        batch_size: int,
+        page_size: int,
+        kv_lens_arr_host: torch.Tensor,
+        block_tables: Optional[torch.Tensor],
+        q_data_type: torch.dtype,
+        kv_data_type: torch.dtype,
+        o_data_type: torch.dtype,
+        pos_encoding_mode: str,
+        logits_soft_cap: float,
+    ) -> None:
+        """Reject a cuDNN plan before it changes any of the live plan's state."""
+        if logits_soft_cap > 0:
+            raise NotImplementedError(
+                "cudnn decode backend does not support logits_soft_cap."
+            )
+        if pos_encoding_mode != "NONE":
+            raise NotImplementedError(
+                "cudnn decode backend does not apply position encoding "
+                f"(pos_encoding_mode must be 'NONE'); got {pos_encoding_mode!r}."
+            )
+        half = (torch.float16, torch.bfloat16)
+        fp8 = (torch.float8_e4m3fn, torch.float8_e5m2)
+        if q_data_type in fp8:
+            # Full FP8: the caller quantizes q; run() binds q/k/v descales.
+            if kv_data_type != q_data_type or o_data_type not in half:
+                raise NotImplementedError(
+                    "cudnn decode backend with an FP8 query requires kv_data_type "
+                    "equal to q_data_type and o_data_type torch.float16 or "
+                    f"torch.bfloat16; got q={q_data_type}, kv={kv_data_type}, "
+                    f"o={o_data_type}."
+                )
+        elif q_data_type not in half or not (
+            q_data_type == kv_data_type == o_data_type
+        ):
+            hint = (
+                " For an FP8 KV cache, quantize q to the cache dtype "
+                "(q_data_type=kv_data_type) and pass its descale as run(q_scale=...)."
+                if kv_data_type in fp8
+                else ""
+            )
+            raise NotImplementedError(
+                "cudnn decode backend requires q, kv and o to share one fp16 or bf16 "
+                f"dtype; got q={q_data_type}, kv={kv_data_type}, o={o_data_type}."
+                + hint
+            )
+
+        longest = int(kv_lens_arr_host.max())
+        if block_tables is not None:
+            if block_tables.device != self.device:
+                raise ValueError(
+                    "cudnn decode backend requires block_tables on the wrapper "
+                    f"device ({self.device}), got {block_tables.device}"
+                )
+            required_pages = -(-longest // page_size)
+            if (
+                block_tables.shape[0] != batch_size
+                or block_tables.shape[1] < required_pages
+            ):
+                raise ValueError(
+                    "cudnn decode backend: block_tables "
+                    f"{tuple(block_tables.shape)} cannot hold every planned "
+                    f"sequence (need {(batch_size, required_pages)} for "
+                    f"max kv_len={longest}, page_size={page_size})."
+                )
+            return
+        _, max_pages = _cudnn_auto_table_extent(longest, page_size)
+        table = self._cudnn_block_tables
+        if (
+            self.is_cuda_graph_enabled
+            and table is not None
+            and (table.shape[0] != batch_size or table.shape[1] < max_pages)
+        ):
+            raise ValueError(
+                "cudnn decode backend: the auto-built block table "
+                f"{tuple(table.shape)} is captured by the CUDA graph and cannot "
+                f"grow to {(batch_size, max_pages)}; pass a fixed block_tables to "
+                "plan() sized for the longest sequence the graph will see."
+            )
 
     def _plan_cudnn(
         self,
@@ -3024,22 +3411,26 @@ class BatchDecodeWithPagedKVCacheWrapper:
         non_blocking: bool,
     ) -> None:
         """Plan for backend='cudnn': validate, stage KV lengths and a dense block table."""
-        if logits_soft_cap > 0:
-            raise NotImplementedError(
-                "cudnn decode backend does not support logits_soft_cap."
+        if not self._user_block_tables:
+            max_kv_len, max_pages = _cudnn_auto_table_extent(
+                int(kv_lens_arr_host.max()), page_size
             )
-        if pos_encoding_mode != "NONE":
-            raise NotImplementedError(
-                "cudnn decode backend does not apply position encoding "
-                f"(pos_encoding_mode must be 'NONE'); got {pos_encoding_mode!r}."
+            table = self._cudnn_block_tables
+            reuse = (
+                table is not None
+                and table.shape[0] == batch_size
+                and table.shape[1] >= max_pages
             )
-        if q_data_type not in (torch.float16, torch.bfloat16) or not (
-            q_data_type == kv_data_type == o_data_type
-        ):
-            raise NotImplementedError(
-                "cudnn decode backend requires q, kv and o to share one fp16 or bf16 "
-                f"dtype; got q={q_data_type}, kv={kv_data_type}, o={o_data_type}."
-            )
+            if reuse:
+                max_pages = table.shape[1]
+                max_kv_len = max_pages * page_size
+            # Fill on the host first: a malformed row fails before the live plan changes.
+            indices_host = indices.to("cpu")
+            host_table = torch.zeros((batch_size, max_pages), dtype=torch.int32)
+            for i in range(batch_size):
+                begin = int(indptr_host[i])
+                end = int(indptr_host[i + 1])
+                host_table[i, : end - begin] = indices_host[begin:end]
 
         self._page_size = page_size
         if self._cudnn_q_lens_shape != (batch_size, q_len_per_req):
@@ -3074,59 +3465,16 @@ class BatchDecodeWithPagedKVCacheWrapper:
             kv_lens_arr_host.to(torch.int32), non_blocking=non_blocking
         )
 
-        max_kv_len = int(kv_lens_arr_host.max())
         if self._user_block_tables:
             # Caller-owned table: its width bounds the walk, so key the graph on it.
-            if self._block_tables.device != self.device:
-                raise ValueError(
-                    "cudnn decode backend requires block_tables on the wrapper "
-                    f"device ({self.device}), got {self._block_tables.device}"
-                )
-            required_pages = -(-max_kv_len // page_size)
-            if (
-                self._block_tables.shape[0] != batch_size
-                or self._block_tables.shape[1] < required_pages
-            ):
-                raise ValueError(
-                    "cudnn decode backend: block_tables "
-                    f"{tuple(self._block_tables.shape)} cannot hold every planned "
-                    f"sequence (need {(batch_size, required_pages)} for "
-                    f"max kv_len={max_kv_len}, page_size={page_size})."
-                )
             self._max_kv_len = self._block_tables.shape[1] * page_size
             return
 
-        # cuDNN bakes max_seq_len_kv and the block-table width into the built graph,
-        # so bucket both: consecutive decode steps then replay one cached graph
-        # instead of rebuilding it every time the longest sequence grows by a page.
-        max_kv_len = -(-max_kv_len // _CUDNN_DECODE_MAX_KV_BUCKET) * (
-            _CUDNN_DECODE_MAX_KV_BUCKET
-        )
-        max_pages = -(-max_kv_len // page_size)
-        table = self._cudnn_block_tables
-        if table is None or table.shape[0] != batch_size or table.shape[1] < max_pages:
-            if self.is_cuda_graph_enabled and table is not None:
-                raise ValueError(
-                    "cudnn decode backend: the auto-built block table "
-                    f"{tuple(table.shape)} is captured by the CUDA graph and cannot "
-                    f"grow to {(batch_size, max_pages)}; pass a fixed block_tables to "
-                    "plan() sized for the longest sequence the graph will see."
-                )
-            table = torch.zeros(
+        if not reuse:
+            table = torch.empty(
                 (batch_size, max_pages), dtype=torch.int32, device=self.device
             )
             self._cudnn_block_tables = table
-        else:
-            table.zero_()
-            max_pages = table.shape[1]
-            max_kv_len = max_pages * page_size
-
-        indices_host = indices.to("cpu")
-        host_table = torch.zeros((batch_size, max_pages), dtype=torch.int32)
-        for i in range(batch_size):
-            begin = int(indptr_host[i])
-            end = int(indptr_host[i + 1])
-            host_table[i, : end - begin] = indices_host[begin:end]
         table.copy_(host_table, non_blocking=non_blocking)
         self._block_tables = table
         self._max_kv_len = max_kv_len
@@ -3212,8 +3560,8 @@ class BatchDecodeWithPagedKVCacheWrapper:
         paged_kv_cache: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
         *args,
         q_scale: Optional[float] = None,
-        k_scale: Optional[float] = None,
-        v_scale: Optional[float] = None,
+        k_scale: Optional[Union[float, torch.Tensor]] = None,
+        v_scale: Optional[Union[float, torch.Tensor]] = None,
         out: Optional[torch.Tensor] = None,
         lse: Optional[torch.Tensor] = None,
         return_lse: Literal[False] = False,
@@ -3234,8 +3582,8 @@ class BatchDecodeWithPagedKVCacheWrapper:
         paged_kv_cache: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
         *args,
         q_scale: Optional[float] = None,
-        k_scale: Optional[float] = None,
-        v_scale: Optional[float] = None,
+        k_scale: Optional[Union[float, torch.Tensor]] = None,
+        v_scale: Optional[Union[float, torch.Tensor]] = None,
         out: Optional[torch.Tensor] = None,
         lse: Optional[torch.Tensor] = None,
         return_lse: Literal[True] = True,
@@ -3256,8 +3604,8 @@ class BatchDecodeWithPagedKVCacheWrapper:
         paged_kv_cache: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
         *args,
         q_scale: Optional[float] = None,
-        k_scale: Optional[float] = None,
-        v_scale: Optional[float] = None,
+        k_scale: Optional[Union[float, torch.Tensor]] = None,
+        v_scale: Optional[Union[float, torch.Tensor]] = None,
         out: Optional[torch.Tensor] = None,
         lse: Optional[torch.Tensor] = None,
         return_lse: bool = False,
@@ -3301,9 +3649,9 @@ class BatchDecodeWithPagedKVCacheWrapper:
             Additional arguments for the custom kernel.
         q_scale : Optional[float]
             The calibration scale of query for fp8 input, if not provided, will be set to ``1.0``.
-        k_scale : Optional[float]
+        k_scale : Optional[Union[float, torch.Tensor]]
             The calibration scale of key for fp8 or nvfp4 input, if not provided, will be set to ``1.0``.
-        v_scale : Optional[float]
+        v_scale : Optional[Union[float, torch.Tensor]]
             The calibration scale of value for fp8 or nvfp4 input, if not provided, will be set to ``1.0``.
         out : Optional[torch.Tensor]
             The output tensor, if not provided, will be allocated internally. Must be zero-init for cute-dsl backend.
@@ -3540,9 +3888,12 @@ class BatchDecodeWithPagedKVCacheWrapper:
         if sm_scale is None:
             head_dim = q.shape[-1]
             sm_scale = 1.0 / math.sqrt(head_dim)
-        if q_scale is not None:
+        # cuDNN FP8 binds q/k descales as graph operands; folding them here would
+        # launch two discarded tensor ops per step when they are device tensors.
+        cudnn_fp8 = self._backend == "cudnn" and is_float8(q)
+        if q_scale is not None and not cudnn_fp8:
             sm_scale *= q_scale
-        if k_scale is not None:
+        if k_scale is not None and not cudnn_fp8:
             sm_scale *= k_scale
         if rope_scale is None:
             rope_scale = 1.0
@@ -3748,6 +4099,12 @@ class BatchDecodeWithPagedKVCacheWrapper:
                 v_cache = v_cache.transpose(-3, -2)
             if q.stride(-1) != 1:
                 q = q.contiguous()
+            fp8_scales: dict[str, Any] = {}
+            if cudnn_fp8:
+                # The graph takes q/k/v descales as runtime operands (v scales
+                # O in-kernel); sm_scale was left unfolded above.
+                fp8_scales = dict(q_scale=q_scale, k_scale=k_scale, v_scale=v_scale)
+                v_scale = None
             # Staged at plan() time (device buffers, no host sync): safe to capture.
             # The graph is prepared once per signature (validation, graph-cache
             # lookup, variant pack); a step rebinds q / caches / out / lse and runs.
@@ -3819,6 +4176,7 @@ class BatchDecodeWithPagedKVCacheWrapper:
                     actual_seq_lens_kv=kv_lens,
                     block_tables=self._block_tables,
                     sinks=sinks,
+                    **fp8_scales,
                 )
         elif self.use_tensor_cores:
             # trtllm-gen applies v_scale in-kernel as its bmm2 scale.
@@ -4033,6 +4391,14 @@ class BatchDecodeWithPagedKVCacheWrapper:
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         r"""Warning: this function is deprecated, please use :meth:`run_return_lse` instead."""
         if self._batch_invariant is not None:
+            self._batch_invariant.validate_forward_options(
+                sm_scale=sm_scale,
+                pos_encoding_mode=pos_encoding_mode,
+                logits_soft_cap=logits_soft_cap,
+                rope_scale=rope_scale,
+                rope_theta=rope_theta,
+                window_left=window_left,
+            )
             return self.run_return_lse(
                 q, paged_kv_cache, q_scale=q_scale, k_scale=k_scale, v_scale=v_scale
             )
@@ -4471,9 +4837,20 @@ def trtllm_batch_decode_with_kv_cache(
 
     workspace_buffer : torch.Tensor
         Workspace used for trtllm-gen softmax stats/scratch or xqa scratch.
+        The workspace holds LSE statistics only when ``lse`` or ``return_lse`` is used.
+        The statistics take
+        ``8 * num_qo_heads * batch_size * round_up(max_q_len, 256)`` bytes plus a 1 MiB guard.
+        The remaining space holds partial results when a KV sequence is split across CTAs
+        and reduced through global memory. For the default one-wave split, the shipped
+        kernels need at most ``num_sms * 128 * (8 + 2 * min(head_dim, 256))`` bytes for
+        those partial results (4.8 MiB for head dim 128 on 148 SMs).
+
+        The opt-in multi-wave split can require more space. If it does not fit,
+        decode retries with the default split. An undersized workspace for the
+        default split raises ``RuntimeError``.
 
     block_tables : torch.Tensor
-        Page table of kv cache.
+        Page table of kv cache. Must be contiguous for the ``trtllm-gen`` backend.
         When ``uses_shared_paged_kv_idx`` is True (default): shape ``[batch_size, max_num_pages_per_seq]``.
         When ``uses_shared_paged_kv_idx`` is False: shape ``[batch_size, 2, max_num_pages_per_seq]``
         where dim 1 distinguishes K (0) and V (1) page indices.
@@ -4483,7 +4860,7 @@ def trtllm_batch_decode_with_kv_cache(
         front of the row in ascending original order; the remaining entries are ignored.
 
     seq_lens : torch.Tensor
-        A uint32 1D tensor indicating the kv sequence length of each prompt. shape: ``[batch_size]``.
+        A uint32 1D tensor indicating the kv sequence length of each prompt. shape: ``[batch_size]``. Must be contiguous for the ``trtllm-gen`` backend.
         When ``enable_block_sparse_attention`` is True: shape ``[num_kv_heads, batch_size]``
         (contiguous), holding the number of *surviving* kv tokens per (kv head, sequence) pair
         after dropping the non-selected pages. Since selected pages are packed in ascending
@@ -4494,7 +4871,7 @@ def trtllm_batch_decode_with_kv_cache(
 
     bmm1_scale : Union[float, torch.Tensor]
         Fused scale for bmm1 input.
-        When using the trtllm-gen backend, it can be a torch.Tensor with dtype torch.float32.
+        When using the trtllm-gen backend, it can be a torch.Tensor with dtype torch.float32 on the device of ``query``.
 
     bmm1_scale_log2 : Optional[torch.Tensor] = None
         Optional precomputed log2-form bmm1 scale for ``trtllm-gen``. When provided,
@@ -4503,7 +4880,7 @@ def trtllm_batch_decode_with_kv_cache(
 
     bmm2_scale : Union[float, torch.Tensor]
         fused scale for bmm2 input.
-        when using trtllm-gen backend, it can be a torch.Tensor with dtype torch.float32.
+        when using trtllm-gen backend, it can be a torch.Tensor with dtype torch.float32 on the device of ``query``.
 
     window_left : int = -1
         The left (inclusive) window size for the attention window, when set to ``-1``, the window
@@ -4511,6 +4888,7 @@ def trtllm_batch_decode_with_kv_cache(
 
     out :  Optional[Union[torch.Tensor, FP4Tensor]] = None
         output tensor, if not provided, will be allocated with ``out_dtype``, if ``out_dtype`` is not provided, will use the type of ``query``.
+        With the ``trtllm-gen`` backend it must be contiguous; the output allocated when it is not provided is contiguous whatever the strides of ``query``.
 
     out_dtype : Optional[Union[torch.dtype, str]] = None
         output dtype, if not provided, will use the type of ``out`` when given, otherwise the type of ``query``.
@@ -4523,7 +4901,7 @@ def trtllm_batch_decode_with_kv_cache(
         vector size for nvfp4 output tensor scale factor.
 
     sinks : Optional[List[torch.Tensor]] = None
-        additional value per head in the denominator of the softmax.
+        additional value per head in the denominator of the softmax. Must be contiguous for the ``trtllm-gen`` backend.
 
     kv_layout : str = "HND"
         The layout of the input k/v tensors, could be either ``NHD`` or ``HND``.
@@ -4563,7 +4941,7 @@ def trtllm_batch_decode_with_kv_cache(
         When None, all requests use uniform query length specified by ``q_len_per_req``.
 
     cum_seq_lens_q : Optional[torch.Tensor] = None
-        Cumulative query sequence lengths for variable-length query support, shape: ``[batch_size + 1]``, dtype: ``torch.int32``.
+        Cumulative query sequence lengths for variable-length query support, shape: ``[batch_size + 1]``, dtype: ``torch.int32``. Must be contiguous.
         Only supported by trtllm-gen backend. Must be provided together with ``max_q_len``.
         When None, all requests use uniform query length specified by ``q_len_per_req``.
 
@@ -4600,15 +4978,24 @@ def trtllm_batch_decode_with_kv_cache(
         be allocated internally.
 
     return_lse : bool = False
-        Whether to return the Log-Sum-Exp (LSE) values. Only supported by the
-        ``trtllm-gen`` backend. When True, the function returns a tuple
+        Whether to return the Log-Sum-Exp (LSE) values. Supported by the
+        ``trtllm-gen`` and ``cake`` backends. When True, the function returns a tuple
         ``(out, lse)`` where ``lse`` has shape ``[num_tokens, num_qo_heads]`` and
         dtype ``torch.float32``.
 
     multi_ctas_kv_counter_buffer : Optional[torch.Tensor] = None
         Optional separate counter buffer for ``trtllm-gen`` multi-CTA KV mode.
-        When omitted, FlashInfer creates a fresh zeroed internal buffer. When
-        provided, it must be zero-initialized at allocation (e.g. via
+        For non-DCP calls routed to ``trtllm-gen``, omitting the counter
+        caches a zero-initialized buffer on the supplied ``workspace_buffer``
+        tensor. Reuse the same workspace object and warm up before CUDA graph
+        capture with a call that needs at least as much counter capacity as
+        the captured call. This avoids a counter fill on each replay. A cache
+        miss during capture uses a graph-local buffer. Serialize GPU work that
+        shares a workspace, including graph replays. Use an event or stream
+        wait when switching streams. Keep the workspace tensor alive until
+        the last replay of every graph that uses it has completed.
+        DCP Split-KV requires a caller-provided counter buffer.
+        When provided, it must be zero-initialized at allocation (e.g. via
         ``torch.zeros``); the kernel self-resets the counters at the end of each
         launch, so it does not need to be re-zeroed between calls.
 
@@ -5061,7 +5448,12 @@ def trtllm_batch_decode_with_kv_cache(
             o_sf_start_index = 0
             if out_dtype is None:
                 out_dtype = out.dtype if out is not None else query.dtype
-            out = out if out is not None else torch.empty_like(query, dtype=out_dtype)
+            if out is None:
+                if backend == "cake":
+                    out = torch.empty_like(query, dtype=out_dtype)
+                else:
+                    # The kernel writes a packed output even for a permuted query.
+                    out = torch.empty(query.shape, dtype=out_dtype, device=query.device)
             if out_dtype not in (query.dtype, torch.float16, torch.bfloat16):
                 raise ValueError(f"Unsupported out_dtype: {out_dtype}")
             check_shape_dtype_device(out, query.shape, out_dtype, query.device, "out")
@@ -5118,6 +5510,20 @@ def trtllm_batch_decode_with_kv_cache(
                     "block-sparse attention requires contiguous seq_lens and "
                     "block_tables tensors"
                 )
+        if backend == "trtllm-gen":
+            _check_trtllm_gen_fmha_io(
+                query.device,
+                (
+                    ("out", out),
+                    ("out_scale_factor", out_scale_factor),
+                    ("workspace_buffer", workspace_buffer),
+                    ("block_tables", block_tables),
+                    ("seq_lens", seq_lens),
+                    ("cum_seq_lens_q", cum_seq_lens_q),
+                    ("sinks", sinks),
+                ),
+                (("bmm1_scale", bmm1_scale), ("bmm2_scale", bmm2_scale)),
+            )
 
         num_qo_heads = query.size(1)
         lse_shape = (query.size(0), num_qo_heads)
@@ -5208,7 +5614,17 @@ def trtllm_batch_decode_with_kv_cache(
             )
             return (out, lse) if return_lse else out
 
-        if backend != "cake" or multi_ctas_kv_counter_buffer is not None:
+        if multi_ctas_kv_counter_buffer is None:
+            if backend == "trtllm-gen":
+                multi_ctas_kv_counter_buffer = _get_trtllm_gen_workspace_counter_buffer(
+                    workspace_buffer,
+                    batch_size,
+                    num_qo_heads,
+                    sm_count,
+                    query.device,
+                )
+            # Cake handles omitted counters after selecting its decode route below.
+        else:
             multi_ctas_kv_counter_buffer = (
                 _resolve_trtllm_gen_multi_ctas_kv_counter_buffer(
                     multi_ctas_kv_counter_buffer,
@@ -5238,6 +5654,8 @@ def trtllm_batch_decode_with_kv_cache(
                 CakeFmhaAlignedHd64DecodeModule,
                 CakeFmhaAlignedMtpQ32DecodeModule,
                 CakeFmhaDecodeProgramModule,
+                CakeFmhaSuperNvfp4Module,
+                CakeFmhaSuperNvfp4TrtllmGenModule,
                 _resolve_cake_fmha_decode_module,
                 _run_cake_fmha_aligned_decode,
                 _run_cake_fmha_aligned_hd256_decode,
@@ -5282,6 +5700,8 @@ def trtllm_batch_decode_with_kv_cache(
                 multi_ctas_kv_counter_buffer=multi_ctas_kv_counter_buffer,
                 enable_pdl=enable_pdl,
                 length_aware_schedule=length_aware_schedule,
+                max_q_len=max_q_len,
+                mask=mask,
             )
             cake_module, optimized_loaded = _resolve_cake_fmha_decode_module(
                 query.device, cake_route
@@ -5394,10 +5814,20 @@ def trtllm_batch_decode_with_kv_cache(
                     bmm1_scale = float(bmm1_scale.item()) / log2e
                 if isinstance(bmm2_scale, torch.Tensor):
                     bmm2_scale = float(bmm2_scale.item())
-            if multi_ctas_kv_counter_buffer is None:
-                # Same per-call contract as backend="trtllm-gen": a fresh
-                # zero-initialized buffer when the caller passes none. The
-                # Cake on-device load-balanced route keeps its self-resetting
+            if multi_ctas_kv_counter_buffer is None and isinstance(
+                cake_module, CakeFmhaSuperNvfp4TrtllmGenModule
+            ):
+                # Supply a fresh counter for Cake's TRTLLM-Gen kernels.
+                multi_ctas_kv_counter_buffer = (
+                    _resolve_trtllm_gen_multi_ctas_kv_counter_buffer(
+                        None, batch_size, num_qo_heads, sm_count, query.device
+                    )
+                )
+            if multi_ctas_kv_counter_buffer is None and not isinstance(
+                cake_module, CakeFmhaSuperNvfp4Module
+            ):
+                # Allocate a fresh zero-initialized buffer when the caller passes
+                # none. Cake's on-device load-balanced route keeps its self-resetting
                 # split-KV counters here too, so size it for the larger of the
                 # two contracts, and allocate it last: the zero-fill is the
                 # first GPU activity of the call, and every host step between
@@ -5720,11 +6150,60 @@ def fast_decode_plan(
     compatible prepared graphs are still reused. The copy-elision below is
     specific to the FA2/FA3 module, not cuDNN's metadata contract.
 
+    A ``batch_invariant=True`` wrapper replans through its own planner. Under
+    ``use_cuda_graph=True`` the page indices are not range-checked, and what the
+    replan reads from the device depends on where the other metadata is.
+    ``indptr`` on the device is copied to the host at every page size unless
+    ``global_override_indptr_cpu``, its host copy, is given. ``last_page_len``
+    on the device is copied to the host from page size 2 up, with or without
+    ``global_override_indptr_cpu``, and is not read at page size 1 (a request's
+    key count is then its page count, so a request without keys has no page);
+    ``last_page_len`` on the host is read at every page size. The replan is free
+    of device readbacks with ``global_override_indptr_cpu`` given and either
+    page size 1 or ``last_page_len`` on the host.
+
+    A wrapper planned for a low-bit KV cache restates ``kv_data_type`` here and
+    keeps the ``use_token_head_sf`` and ``v_sf_swizzled`` of its last plan, which
+    this function has no argument for.
+
     Outside CUDA graphs, ``indptr``, ``indices`` and ``last_page_len`` become the
     wrapper's buffers without copying, so they must already be on the wrapper's
     device; a ``ValueError`` is raised otherwise. Use
     :meth:`BatchDecodeWithPagedKVCacheWrapper.plan` to plan with host metadata.
     """
+    if getattr(self, "_batch_invariant", None) is not None:
+        return self._plan_batch_invariant(
+            indptr,
+            indices,
+            last_page_len,
+            num_qo_heads,
+            num_kv_heads,
+            head_dim,
+            page_size,
+            pos_encoding_mode=pos_encoding_mode,
+            window_left=window_left,
+            logits_soft_cap=logits_soft_cap,
+            q_data_type=q_data_type,
+            kv_data_type=kv_data_type,
+            o_data_type=None,
+            data_type=data_type,
+            sm_scale=sm_scale,
+            rope_scale=rope_scale,
+            rope_theta=rope_theta,
+            non_blocking=non_blocking,
+            seq_lens=None,
+            fixed_split_size=fixed_split_size,
+            disable_split_kv=disable_split_kv,
+            q_len_per_req=q_len_per_req,
+            indptr_host=global_override_indptr_cpu,
+            fast=self.is_cuda_graph_enabled,
+            # nor has it use_token_head_sf / v_sf_swizzled: a replan keeps those of the wrapper's last plan (the KV cache
+            # dtype is an argument of this function and is restated)
+            keep_format=True,
+            # this function has no is_causal: a single token per request is the causal class, and a multi-token replan keeps
+            # the mask mode of the wrapper's last plan
+            causal=True if q_len_per_req <= 1 else None,
+        )
     # Normalized: kernels read these as raw pointers (#5260); no-op when contiguous.
     indptr = indptr.contiguous()
     indices = indices.contiguous()
