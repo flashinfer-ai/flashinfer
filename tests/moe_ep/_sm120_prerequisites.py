@@ -1,6 +1,7 @@
 """Check existing runtime prerequisites before single-rank integration tests."""
 
 import importlib.util
+import os
 from pathlib import Path
 import re
 import sys
@@ -46,6 +47,9 @@ def prerequisite_reason(guard, discover, device):
 
 
 def runtime_prerequisite_reason(device):
+    # Under MEGA_NO_DIST=1 the runtime runs neither guard.
+    if bool(int(os.environ.get("MEGA_NO_DIST", "0"))):
+        return None
     gin = _load("_sm120_test_gin_prerequisite", "transport/gin_runtime.py")
     topology = _load("_sm120_test_topology_prerequisite", "runtime/gpu_topology.py")
     return prerequisite_reason(
