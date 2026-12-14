@@ -185,7 +185,8 @@ def test_shared_staging_checks_rows_on_each_forward(input_rows, scale_rows):
         shared_scales=torch.empty(scale_rows, 4, dtype=torch.uint8),
     )
     workspace = SimpleNamespace(
-        config=SimpleNamespace(shared_expert=moe_ep.Sm100SharedExpertConfig(128))
+        config=SimpleNamespace(shared_expert=moe_ep.Sm100SharedExpertConfig(128)),
+        shared_x=torch.empty(2, 128, dtype=torch.float8_e4m3fn),
     )
 
     def unexpected_launch(*args):
