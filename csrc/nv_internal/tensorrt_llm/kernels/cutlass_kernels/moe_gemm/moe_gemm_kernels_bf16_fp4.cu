@@ -19,5 +19,6 @@
 namespace tensorrt_llm::kernels::cutlass_kernels {
 #if defined(ENABLE_BF16) && defined(ENABLE_FP4)
 template class MoeGemmRunner<__nv_bfloat16, Fp4Type, __nv_bfloat16>;
+template class MoeGemmRunner<__nv_bfloat16, Fp4Type, float>;
 #endif
 }  // namespace tensorrt_llm::kernels::cutlass_kernels

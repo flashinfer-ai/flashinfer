@@ -272,8 +272,18 @@ class FusedMoeRunner : public tvm::ffi::ModuleObj {
              "interleaved weight layout.";
       mInnerDimMultiplier = 2;
 #ifdef ENABLE_BF16
-      mKernelRunner =
-          std::make_shared<kernels::CutlassMoeFCRunner<__nv_bfloat16, kernels::Fp4Type>>();
+      switch (encode_dlpack_dtype(mOutputDtype)) {
+        case bfloat16_code:
+          mKernelRunner =
+              std::make_shared<kernels::CutlassMoeFCRunner<__nv_bfloat16, kernels::Fp4Type>>();
+          break;
+        case float32_code:
+          mKernelRunner = std::make_shared<
+              kernels::CutlassMoeFCRunner<__nv_bfloat16, kernels::Fp4Type, float>>();
+          break;
+        default:
+          TVM_FFI_ICHECK(false) << "SM90 MXFP4 W4A16 requires BF16 or FP32 output.";
+      }
 #endif
     }
 
