@@ -18,6 +18,7 @@ import math
 import torch
 from dataclasses import replace
 from ...common.attention_args import validate_positive_int
+from ...common.hardware import is_sm107a_compile_target
 from ...common.scales import GlobalScale
 from ...common.tensors import resolve_cuda_device, validate_runtime_device
 from ...common.workspace import append_workspace_section
@@ -25,6 +26,7 @@ from .kernel.device.kv_formats import validate_nvfp4_kv_formats
 from .kernel.sparse_selection import (
     prefer_sparse_d576_reload,
     select_sparse_mla_profile,
+    select_sparse_mla_row_persistent,
     tune_native_fp8_2cta_schedule,
 )
 from .launch import (
@@ -316,7 +318,7 @@ def resolve_sparse_d576_reload_plan(
         ("public_lse", (max_rows, num_heads), torch.float32),
     ):
         sections[name], byte_end = append_workspace_section(byte_end, shape, dtype)
-    return device, profile, spec, sections, byte_end, capacity, None
+    return device, profile, spec, sections, byte_end, capacity, None, None
 
 
 def resolve_sparse_mla_plan(
@@ -347,8 +349,8 @@ def resolve_sparse_mla_plan(
 ):
     """Resolve sparse geometry and scratch sizing without allocation/compilation.
 
-    Scale operands are accepted for plan() argument compatibility; they do not
-    affect geometry or workspace sizing.
+    Scale operands affect only whether the row-persistent schedule is selected (it
+    takes host-float scales); they do not affect geometry or workspace sizing.
     """
     # Imported here: the public MLAAttentionTuning type is defined in __init__.
     from . import tuning_rescale_threshold
@@ -430,6 +432,8 @@ def resolve_sparse_mla_plan(
             # SM107 schedules assume the SM107 kernel resources gated on the
             # compile target; an sm_100f build keeps the generic schedule.
             compute_capability = None
+    # The row-persistent kernel is built and validated for sm_107a only.
+    native_sm107_target = compute_capability == (10, 7) and is_sm107a_compile_target()
     profile = select_sparse_mla_profile(
         rows=max_rows,
         heads=num_qo_heads,
@@ -599,6 +603,26 @@ def resolve_sparse_mla_plan(
         max_q_len=1,
         packed_query=False,
     )
+    row_persistent = select_sparse_mla_row_persistent(
+        rows=max_rows,
+        heads=num_qo_heads,
+        rope_dim=qk_rope_head_dim,
+        dtype="bf16" if q_dtype == torch.bfloat16 else "fp8",
+        kv_cache_format=kv_cache_format,
+        max_topk=max_topk,
+        max_extra_topk=max_extra_topk,
+        use_attention_sinks=use_attention_sinks,
+        return_lse=return_lse,
+        has_output_quant=output_quant is not None,
+        rescale_threshold=softmax_rescale_threshold_log2,
+        host_scales=not any(
+            isinstance(scale, torch.Tensor)
+            for scale in (softmax_scale, output_scale, kv_cache_scale)
+        )
+        and kv_cache_scale == 1.0,
+        native_sm107_target=native_sm107_target,
+        sm_count=sm_count,
+    )
     sections = {}
     byte_end = 0
     for name, shape, dtype in (
@@ -606,7 +630,16 @@ def resolve_sparse_mla_plan(
         ("public_lse", (max_rows, num_qo_heads), torch.float32),
     ):
         sections[name], byte_end = append_workspace_section(byte_end, shape, dtype)
-    return device, profile, spec, sections, byte_end, capacity, output_quant
+    return (
+        device,
+        profile,
+        spec,
+        sections,
+        byte_end,
+        capacity,
+        output_quant,
+        row_persistent,
+    )
 
 
 def sparse_d576_workspace_bytes(max_rows: int, num_heads: int, split_kv: int) -> int:
