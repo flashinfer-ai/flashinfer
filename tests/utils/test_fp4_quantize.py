@@ -2523,6 +2523,27 @@ def test_nvfp4_batched_quantize(
         )
 
 
+@pytest.mark.parametrize(
+    "quantize, width",
+    [
+        (scaled_fp4_grouped_quantize, 256),
+        (silu_and_mul_scaled_nvfp4_experts_quantize, 512),
+    ],
+)
+@pytest.mark.parametrize("device", CUDA_DEVICES)
+def test_nvfp4_experts_empty_rows(quantize, width, device):
+    if not _is_fp4_supported(torch.device(device)):
+        pytest.skip("Nvfp4 requires compute capability of 10 or above")
+    x = torch.empty((2, 0, width), dtype=torch.bfloat16, device=device)
+    mask = torch.zeros(2, dtype=torch.int32, device=device)
+    scale = torch.ones(2, dtype=torch.float32, device=device)
+    out, sf = quantize(x, mask, scale)
+    assert out.shape == (0, 128, 2)
+    assert sf.shape == (32, 4, 0, 4, 4, 2)
+    # A zero-grid launch leaves an error for the next unrelated CUDA operation.
+    assert (scale + 1).sum().item() == 4
+
+
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("batch_shape", BATCH_SHAPES)
 @pytest.mark.parametrize("seed", SEEDS)

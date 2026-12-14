@@ -18,6 +18,7 @@
 #include <cuda_fp16.h>
 
 #include <cstdint>
+#include <limits>
 
 #include "flashinfer/fp4_layout.cuh"
 #include "tensorrt_llm/common/cudaUtils.h"
@@ -267,6 +268,9 @@ void silu_and_mul_scaled_nvfp4_experts_quantize(Tensor output, Tensor output_sca
   }
   TVM_FFI_ICHECK_EQ(k % BLOCK_SIZE, 0) << "k must be a multiple of 16";
   auto n_experts = input_global_scale.shape()[0];
+  TVM_FFI_ICHECK_LE(m_topk, std::numeric_limits<int>::max());
+  TVM_FFI_ICHECK_LE(k, std::numeric_limits<int>::max());
+  TVM_FFI_ICHECK_LE(n_experts, std::numeric_limits<int>::max());
   TVM_FFI_ICHECK_EQ(mask.shape()[0], n_experts);
   TVM_FFI_ICHECK_EQ(output.shape()[0], m_topk);
   TVM_FFI_ICHECK_EQ(output.shape()[1], k / 2);
