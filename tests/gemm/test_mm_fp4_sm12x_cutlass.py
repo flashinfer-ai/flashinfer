@@ -80,10 +80,6 @@ def test_mm_fp4_auto_sm12x_disable_stream_k_matches_cutlass(monkeypatch, tmp_pat
         assert len(offered) == 1  # one autotuner choice per mm_fp4 call
         return out, offered.pop()
 
-    monkeypatch.delenv("FLASHINFER_FP4_GEMM_DISABLE_STREAM_K", raising=False)
-    if run("auto")[1] == run("cutlass")[1]:
-        # Without the flag auto already offers CUTLASS alone: nothing to narrow.
-        pytest.skip("Without the flag, auto already offers CUTLASS alone on this host.")
     monkeypatch.setenv("FLASHINFER_FP4_GEMM_DISABLE_STREAM_K", "1")
     _, auto_runners = run("auto")
     _, cutlass_runners = run("cutlass")
@@ -187,10 +183,12 @@ def test_mm_fp4_cutlass_sm12x_flag_tuned_entry_kept_after_unset(monkeypatch, tmp
 
     def run():
         out = torch.empty([m, n], device="cuda", dtype=torch.bfloat16)
+        before = len(chosen)
         mm_fp4(
             a_fp4, b_fp4.T, a_s, b_s.T, alpha, torch.bfloat16, out, backend="cutlass"
         )
         torch.cuda.synchronize()
+        assert len(chosen) == before + 1  # one autotuner choice per mm_fp4 call
         return chosen[-1]
 
     # A fresh AutoTuner (restored by monkeypatch) starts with an empty cache and
@@ -316,6 +314,9 @@ def test_mm_fp4_cutlass_without_alpha_in_cuda_graph(monkeypatch, tmp_path):
             mm_fp4(
                 a_fp4, b_fp4.T, a_s, b_s.T, None, torch.bfloat16, out, backend="cutlass"
             )
+        # The 1.0 made during capture stays in the graph, not in the cache, so
+        # the next capture cannot share it.
+        assert not gemm_mm_fp4_cute_dsl._CUTE_DSL_ALPHA_ONE_CACHE
         outs.append(out)
         graphs.append(graph)
     # Replay the second graph first. If it shared the 1.0 filled by the first
