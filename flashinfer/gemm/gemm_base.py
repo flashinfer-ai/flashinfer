@@ -11746,8 +11746,8 @@ def _heuristic_func_mm_fp4(
       - On SM100 (B200) - use cudnn (faster based on benchmarks).
     - On SM12x (SM120, SM121) with FLASHINFER_FP4_GEMM_DISABLE_STREAM_K=1, use
       cutlass alone if "cutlass" is in suitable_backends. Otherwise the other
-      rules apply, and if a backend remains, a warning is logged once per
-      process.
+      rules apply, and if a backend remains, a warning is logged on the
+      first such call.
       batch_invariant=True and a per-token alpha (next paragraph) are checked
       before this rule and still decide those calls.
 
@@ -11800,7 +11800,7 @@ def _heuristic_func_mm_fp4(
     # CUTLASS alone. When "cutlass" is not among the suitable
     # backends (for example a call _cutlass_gemm_fp4_requirement rejects), auto
     # chooses as it does without the flag. If that leaves any backend, it logs
-    # once that the flag did not narrow auto. Scale tensors that are a
+    # on the first such call that the flag did not narrow auto. Scale tensors that are a
     # transposed copy of the quantizer output (and not square) fail
     # _fp4_scale_byte_order_problem in _cutlass_gemm_fp4_requirement, so
     # "cutlass" is then not suitable.
