@@ -106,3 +106,35 @@ def test_failed_busy_lock_leaves_no_undriven_futures(echo_workers):
         ]
     finally:
         pool.close()
+
+
+def test_busy_lock_retries_when_the_holder_unlinks_the_path(echo_workers):
+    """A holder whose release unlinks the lock file (as some filelock versions
+    do) must not leave the busy lock on the deleted inode: it would no longer
+    exclude a process that opens the path afresh."""
+    import fcntl
+
+    path = pre._precompile_lock_path()
+    holder = os.open(path, os.O_RDWR | os.O_CREAT, 0o666)
+    fcntl.flock(holder, fcntl.LOCK_EX)
+    busy = pre._BusyLock()
+    acquired = threading.Event()
+
+    def take():
+        busy.acquire()
+        acquired.set()
+
+    waiter = threading.Thread(target=take, daemon=True)
+    waiter.start()
+    try:
+        assert not acquired.wait(0.5)
+        os.unlink(path)
+        fcntl.flock(holder, fcntl.LOCK_UN)
+        os.close(holder)
+        assert acquired.wait(10)
+        other = FileLock(path, thread_local=False)
+        with pytest.raises(TimeoutError):
+            other.acquire(timeout=0.2)
+    finally:
+        busy.release()
+    waiter.join(10)

@@ -410,13 +410,28 @@ class _BusyLock:
 
     def acquire(self) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(self._path, os.O_RDWR | os.O_CREAT, 0o666)
-        try:
-            _native_lock.lock(fd)
-        except BaseException:
+        while True:
+            fd = os.open(self._path, os.O_RDWR | os.O_CREAT, 0o666)
+            try:
+                _native_lock.lock(fd)
+                held = os.fstat(fd)
+                try:
+                    current = os.stat(self._path)
+                except FileNotFoundError:
+                    current = None
+            except BaseException:
+                os.close(fd)
+                raise
+            # Some filelock releases unlink the path: a lock on the old inode
+            # would not exclude a process that opens the path afresh.
+            if current is not None and (held.st_dev, held.st_ino) == (
+                current.st_dev,
+                current.st_ino,
+            ):
+                self._fd = fd
+                return
+            _native_lock.unlock(fd)
             os.close(fd)
-            raise
-        self._fd = fd
 
     def release(self) -> None:
         fd, self._fd = self._fd, None
