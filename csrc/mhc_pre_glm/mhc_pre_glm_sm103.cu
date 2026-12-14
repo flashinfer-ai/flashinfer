@@ -18,6 +18,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <map>
 #include <mutex>
 #include <set>
@@ -3584,8 +3585,9 @@ __global__ __launch_bounds__(128) void mhc_out_norm_kernel(__nv_bfloat16* __rest
 // generic kernels off the tuned counts. `fuse_norm` says whether the output
 // norm is folded into the epilogue or runs as a trailing launch: folding
 // wins except behind the two epilogues that keep few vectors per thread.
-// Without the norm, every T that had a tuned configuration before this
-// policy (T <= 64 and the powers of two from 128) keeps the same kernels.
+// `packed` asks for the dedicated packed-chain kernels where they exist
+// (see mhc_packed_collapse_requested); it only changes the path at T = 128,
+// whose dedicated kernel is a separate persistent kernel.
 constexpr int kPathCompact = -1;
 constexpr int kPathSplit = -2;
 
@@ -3594,7 +3596,7 @@ struct MhcPath {
   bool fuse_norm;
 };
 
-static MhcPath mhc_select_path(int T, bool has_norm) {
+static MhcPath mhc_select_path(int T, bool has_norm, bool packed) {
   if (has_norm) {
     if (T <= 16) return {kPathCompact, false};
     if (T <= 256) return {0, true};
@@ -3606,7 +3608,7 @@ static MhcPath mhc_select_path(int T, bool has_norm) {
     return {6, true};
   }
   if (T <= 112) return {kPathCompact, false};
-  if (T == 128) return {kPathSplit, false};
+  if (T == 128 && packed) return {kPathSplit, false};
   if (T <= 256) return {0, false};
   if (T <= 512) return {1, false};
   if (T < 1024) return {T % 128 == 0 ? 2 : 1, false};
@@ -3618,18 +3620,22 @@ static MhcPath mhc_select_path(int T, bool has_norm) {
   return {6, false};
 }
 
-// Whether a launch at T forms layer_input in fp32 (fmaf chain over the four
-// streams, one rounding to bf16) rather than with the packed bf16 chain of
-// the tuned kernels, which rounds the gates and each partial sum to bf16. The
-// packed chain differs from the correctly rounded result on about a third of
-// the elements, on a few by several bf16 steps. Without the norm it is kept
-// only at the token counts where the tuned kernels already ran before this
-// policy, which stay bitwise the same; every other count collapses in fp32,
-// as the generic kernels above 256 tokens do. With the norm every launch
-// collapses in fp32, so the normalized output is as accurate as normalizing
-// an fp32 collapse.
-static bool mhc_fp32_collapse(int T, bool has_norm) {
-  if (has_norm) return true;
+// layer_input is formed in fp32 (fmaf chain over the four streams, one
+// rounding to bf16) at every token count, with or without the output norm.
+// The kernels dedicated to a token count (T in 1, 2, 4, ..., 64, 128 and the
+// powers of two up to 16384 except 2048) can instead use a packed bf16 chain,
+// which rounds the gates and each partial sum to bf16. It is up to 13% faster
+// there and differs from the correctly rounded result on about a third of
+// the elements, on a few by several bf16 steps. It is used only without the
+// norm and only when FLASHINFER_MHC_PRE_PACKED_COLLAPSE=1 is set in the
+// environment (read at each call).
+static bool mhc_packed_collapse_requested() {
+  const char* v = std::getenv("FLASHINFER_MHC_PRE_PACKED_COLLAPSE");
+  return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
+
+static bool mhc_fp32_collapse(int T, bool has_norm, bool packed) {
+  if (has_norm || !packed) return true;
   return !(T == 256 || T == 512 || T == 1024 || T == 2048 || T == 4096 || T == 8192 || T == 16384);
 }
 
@@ -3645,18 +3651,19 @@ void Run(ffi::TensorView residual, ffi::TensorView fn, ffi::TensorView hc_scale,
   const bool has_norm = norm_weight.has_value();
   const __nv_bfloat16* norm_p =
       has_norm ? static_cast<const __nv_bfloat16*>(norm_weight.value().data_ptr()) : nullptr;
-  const MhcPath sel = mhc_select_path(T, has_norm);
+  const bool packed = !has_norm && mhc_packed_collapse_requested();
+  const MhcPath sel = mhc_select_path(T, has_norm, packed);
   bool norm_done = false;
   if (sel.path == kPathCompact) {
     persistent_compact::Run(residual, fn, hc_scale, hc_base, post_mix, comb, layer_input, rms_eps,
-                            post_mult, has_norm);
+                            post_mult, !packed);
   } else if (sel.path == kPathSplit) {
     persistent_split::Run(residual, fn, hc_scale, hc_base, post_mix, comb, layer_input, rms_eps,
                           post_mult);
   } else if (mid_impl::RunBucketed(sel.path, residual, fn, hc_scale, hc_base, post_mix, comb,
                                    layer_input, rms_eps, post_mult,
                                    sel.fuse_norm ? norm_p : nullptr, static_cast<float>(norm_eps),
-                                   mhc_fp32_collapse(T, has_norm))) {
+                                   mhc_fp32_collapse(T, has_norm, packed))) {
     norm_done = sel.fuse_norm;
   } else {
     // The partial-tile projection could not be set up: generic kernels.

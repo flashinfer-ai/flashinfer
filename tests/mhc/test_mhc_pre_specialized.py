@@ -477,6 +477,60 @@ def test_off_grid_collapse_is_fp32_with_large_activations(T):
     assert worst <= 2.0, f"an element is off by {worst} bf16 steps"
 
 
+DEDICATED_T = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384]
+
+
+def _collapse_inputs_and_reference(T, seed):
+    """Inputs with bf16-representable projection weights and large
+    activations, and the correctly rounded collapse for default arguments."""
+    residual, fn, hc_scale, hc_base = _make_inputs(T, seed=seed)
+    fn = fn.to(torch.bfloat16).float()
+    residual = (residual.float() * 30.0).to(torch.bfloat16)
+    x = residual.reshape(T, HC * H).double()
+    mixes = (x @ fn.double().t()) * torch.rsqrt(x.square().mean(-1, keepdim=True) + EPS)
+    pre = torch.sigmoid(mixes[:, :HC] * hc_scale[0].double() + hc_base[:HC].double())
+    exact = ((pre + EPS).unsqueeze(-1) * residual.double()).sum(1)
+    return (residual, fn, hc_scale, hc_base), exact.to(torch.bfloat16).double()
+
+
+@requires_sm103
+@pytest.mark.parametrize("T", DEDICATED_T)
+def test_default_collapse_is_fp32_at_dedicated_token_counts(T, monkeypatch):
+    """Without the output norm, the token counts that have a dedicated kernel
+    also form layer_input in fp32 and round once, unless the packed bf16
+    chain is requested through the environment."""
+    monkeypatch.delenv("FLASHINFER_MHC_PRE_PACKED_COLLAPSE", raising=False)
+    inputs, want = _collapse_inputs_and_reference(T, seed=970 + T)
+    got = mhc_pre(*inputs, backend="specialized")[2]
+    assert spec_mod.LAST_FALLBACK_REASONS == []
+    assert torch.isfinite(got.float()).all()
+    frac = float(((got.double() - want).abs() > 0).double().mean())
+    assert frac < 0.01, f"{frac} of the elements differ"
+
+
+@requires_sm103
+@pytest.mark.parametrize("T", [16, 128, 1024])
+def test_packed_collapse_is_opt_in(T, monkeypatch):
+    """FLASHINFER_MHC_PRE_PACKED_COLLAPSE=1 selects the dedicated packed-chain
+    kernels without the output norm: the result stays inside the audited
+    tolerance on ordinary inputs but is no longer the correctly rounded
+    collapse. With the output norm the variable has no effect."""
+    inputs, want = _collapse_inputs_and_reference(T, seed=990 + T)
+    w = _make_norm_weight(T)
+    monkeypatch.delenv("FLASHINFER_MHC_PRE_PACKED_COLLAPSE", raising=False)
+    normed = mhc_pre(*inputs, backend="specialized", norm_weight=w)[2].clone()
+    monkeypatch.setenv("FLASHINFER_MHC_PRE_PACKED_COLLAPSE", "1")
+    got = mhc_pre(*inputs, backend="specialized")[2]
+    assert spec_mod.LAST_FALLBACK_REASONS == []
+    frac = float(((got.double() - want).abs() > 0).double().mean())
+    assert frac > 0.1, f"only {frac} of the elements differ: not the packed chain"
+    assert torch.equal(
+        mhc_pre(*inputs, backend="specialized", norm_weight=w)[2], normed
+    )
+    plain = _make_inputs(T, seed=990 + T)
+    _assert_tol(mhc_pre(*plain, backend="specialized"), _reference(*plain))
+
+
 @requires_sm103
 @pytest.mark.parametrize(
     "T", [17, 65, 100, 129, 300, 513, 1000, 1300, 2049, 4353, 8193]

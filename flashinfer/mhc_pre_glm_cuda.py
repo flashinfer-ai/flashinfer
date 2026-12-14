@@ -21,15 +21,17 @@ big-fuse path. Kill switch: FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1.
 Numerics contract: the fused projection runs on tensor cores with
 reduced-precision operands (the fp32 ``fn`` weights are converted to
 bf16/tf32 depending on the token-count arm) and fp32 accumulation.
-``layer_input`` is formed in one of two ways. Without the output norm, the
-kernels dedicated to a token count (``T`` in 1, 2, 4, ..., 64 and the powers
-of two from 128 to 16384, except 2048) use a packed bf16 chain, which rounds
-the gates and each partial sum to bf16. Against the correctly rounded result
-it differs on about a third of the elements, mostly by one bf16 step and on a
-few by several; on tokens with large activations (``|layer_input|`` of 8 or
-more, where one bf16 step is at least 0.0625) that exceeds the max-error
-cap below. Every other launch, and every launch with the output norm, forms
-``layer_input`` in fp32 and rounds once. The backend is validated against an fp32
+``layer_input`` is formed in fp32 and rounded to bf16 once, at every token
+count, with or without the output norm. The kernels dedicated to a token
+count (``T`` in 1, 2, 4, ..., 64, 128 and the powers of two up to 16384,
+except 2048) can instead use a packed bf16 chain, which rounds the gates and
+each partial sum to bf16: it is up to 13% faster there, differs from the
+correctly rounded result on about a third of the elements, mostly by one bf16
+step and on a few by several, and on tokens with large activations
+(``|layer_input|`` of 8 or more, where one bf16 step is at least 0.0625)
+exceeds the max-error cap below. It is used only without the output norm and
+only when ``FLASHINFER_MHC_PRE_PACKED_COLLAPSE=1`` is set in the environment.
+The backend is validated against an fp32
 reference at the audited tolerance (atol 4e-3, rtol 1e-2, matched ratio
 >= 0.995, max-error cap 0.05) on GLM-5.3 workload statistics; fp32 weight
 structure below bf16/tf32 resolution is not preserved. Callers that need
