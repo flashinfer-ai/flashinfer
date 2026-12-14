@@ -151,9 +151,12 @@ def object_cubins(path):
     return cubins
 
 
+TIMING_SCRIPT = Path(__file__).resolve()
+
+
 def source_identity(tree=None, *, script=None):
-    script = Path(script or Path(__file__).with_name("benchmark_utils.py")).resolve()
-    tree = Path(tree or Path(__file__).resolve().parents[5]).resolve()
+    script = Path(script).resolve() if script is not None else TIMING_SCRIPT
+    tree = Path(tree or TIMING_SCRIPT.parents[5]).resolve()
 
     def git(*arguments):
         return subprocess.check_output(
@@ -352,6 +355,38 @@ def identical_decode_routes(routes):
         and left.get("kv_per_work_item") == right.get("kv_per_work_item")
         and left["kernel_cubins"] == right.get("kernel_cubins")
         and left["launch_sources"] == right.get("launch_sources")
+    )
+
+
+# Only legacy prefill distinguishes layer-only and full-step receipts.
+_RESULT_SCHEMAS = {
+    ("prefill", "legacy", False): 21,
+    ("prefill", "legacy", True): 22,
+    ("prefill", "natural", None): 22,
+    ("decode", "natural", None): 23,
+    ("decode", "block", None): 23,
+    ("prefill", "block", None): 24,
+}
+
+
+def _result_schema(args):
+    layer_only = args.layer_only if args.timing_protocol == "legacy" else None
+    return _RESULT_SCHEMAS[args.phase, args.timing_protocol, layer_only]
+
+
+def result_protocol(result):
+    """Validate a receipt before rendering. Older files omit phase or protocol."""
+    version = result["schema_version"]
+    phase = result.get("phase")
+    protocol = result.get("protocol", {}).get("timing_protocol")
+    for (kind, timing, _), schema in _RESULT_SCHEMAS.items():
+        if version != schema or phase not in (None, kind):
+            continue
+        # Natural timing always records its protocol.
+        if protocol == timing or (protocol is None and timing != "natural"):
+            return timing
+    raise ValueError(
+        f"unsupported schema {version} for phase {phase} with timing protocol {protocol}"
     )
 
 
@@ -2627,40 +2662,25 @@ def run_cells(args, cells, run_cell, render, *, argv, script):
     a result. Construction order "both" runs each order of ``script`` with
     ``argv`` in a fresh process and aggregates the two strata.
     """
+    schema = _result_schema(args)
     if args.output is not None:
+        # Reserve before CUDA work; never overwrite a prior invocation's data.
         args.output.parent.mkdir(parents=True, exist_ok=True)
+        with args.output.open("x") as output:
+            json.dump(
+                {"schema_version": schema, "status": "starting", "rows": []}, output
+            )
+            output.write("\n")
     if args.construction_order == "both":
-        if args.output is not None:
-            with args.output.open("x") as output:
-                output.write(
-                    json.dumps(
-                        {
-                            "schema_version": 24 if args.phase == "prefill" else 23,
-                            "status": "starting",
-                            "rows": [],
-                        }
-                    )
-                    + "\n"
-                )
         result = run_api_strata(argv, args, script=script)
         if args.output is not None:
             _save_result(args.output, result)
         print(render_decode_result(result))
         return
-    if args.output is not None:
-        # Reserve before CUDA work; never overwrite a prior invocation's data.
-        with args.output.open("x") as output:
-            output.write('{"status": "starting", "rows": []}\n')
     importlib.import_module("flashinfer.attn_scores.kernels.fp8_paged_mqa_logits")
     result = {
         "phase": args.phase,
-        "schema_version": 24
-        if args.phase == "prefill" and args.timing_protocol == "block"
-        else 23
-        if args.phase == "decode"
-        else 22
-        if getattr(args, "layer_only", False)
-        else 21,
+        "schema_version": schema,
         "status": "running",
         "device": {
             "name": torch.cuda.get_device_name(),

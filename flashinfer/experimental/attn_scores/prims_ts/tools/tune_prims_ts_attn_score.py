@@ -626,10 +626,11 @@ def seed_shortlists(table, plan):
 def run_seed(args):
     if args.cell_table is None or args.tune_plan is None:
         raise ValueError("seed requires --cell-table and --tune-plan")
-    if Path(args.out).resolve() == args.cell_table.resolve():
+    destination = Path(args.out).resolve()
+    if destination == args.cell_table.resolve():
         raise ValueError("seed requires a separate probe table output")
     document = seed_shortlists(_read_json(args.cell_table), _read_json(args.tune_plan))
-    with atomic_output(Path(args.out)) as stream:
+    with atomic_output(destination) as stream:
         stream.write(_table_text(document))
     print(f"Wrote {len(document['shortlists'])} shortlist bands for measurement")
 
@@ -934,7 +935,7 @@ def prune_shortlists(document, plan):
     return result
 
 
-def main():
+def main(argv=None):
     ap = argparse.ArgumentParser(
         description="Build shortlists and config tables from existing tuning records."
     )
@@ -1031,7 +1032,7 @@ def main():
     ap.add_argument("--top", type=int, default=3)
     ap.add_argument("--max-loss", type=float, default=0.02)
     ap.add_argument("--gpu-arch", help="architecture of the imported records")
-    a = ap.parse_args()
+    a = ap.parse_args(argv)
     if a.max_aa_pct is not None and a.step != "write-concrete-cells":
         ap.error("--max-aa-pct requires write-concrete-cells")
     if a.aot_build_report is not None and (a.step != "aot" or a.aot_build_jobs is None):
