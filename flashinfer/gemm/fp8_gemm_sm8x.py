@@ -631,10 +631,12 @@ def sm8x_group_gemm_fp8_nt_groupwise(
                 "cuTile group_gemm_fp8_nt_groupwise on SM8x requires N and K scale "
                 f"granularities in multiples of 128; got {(gm, n_g, k_g)}."
             )
-        if (n_g, k_g) != (128, 128):  # each 128-element step's scale repeated
-            a_scale = a_scale.repeat_interleave(k_g // 128, 1)[:, :nka]
-            b_scale = b_scale.repeat_interleave(n_g // 128, 1)
-            b_scale = b_scale.repeat_interleave(k_g // 128, 2)[:, : -(-n // 128), :nka]
+        if (n_g, k_g) != (128, 128):  # each 128-element step's scale
+            steps = functools.partial(torch.arange, device=a_scale.device)
+            k_idx = steps(nka) // (k_g // 128)
+            a_scale = a_scale.index_select(1, k_idx)
+            b_scale = b_scale.index_select(1, steps(-(-n // 128)) // (n_g // 128))
+            b_scale = b_scale.index_select(2, k_idx)
     else:  # mma_sm is ignored; trtllm reads b in a's dtype
         if b.dtype != a.dtype:
             raise ValueError(

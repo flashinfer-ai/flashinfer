@@ -397,6 +397,19 @@ def test_fc2_input_out():
     for e in range(half):
         y[ids == e] = rows[ids == e] @ m["w2_deq"][e].T
     _close(out, (y * weights[..., None]).sum(1), 1e-2)
+    full = [t.clone().fill_(9) for t in fo]  # every expert local, routed in the kernel
+    fm.trtllm_fp4_block_scale_moe(
+        torch.randn(tokens, E, device="cuda"), None, codes, sf.view(torch.float8_e4m3fn),
+        m["w1"], m["r1"], None, None, None, None, m["w2"], m["r2"], None,
+        torch.ones(E, device="cuda"), m["w1_g"], m["w2_g"], E, K, None, None, ip, 0, E, None,
+        routing_method_type=fm.RoutingMethodType.Renormalize.value, activation_type=m["act"].value,
+        valid_intermediate_size=I, per_token_scale=s, fc2_input_out=full,
+    )  # fmt: skip
+    assert (
+        not full[0][:tokens, :, I // 2 :].any()
+        and not full[1][:tokens, :, I // 16 :].any()
+    )
+    assert full[2][:tokens].ne(0).all() and full[0][:tokens, :, : I // 2].any(2).all()
     bad = [t.clone().fill_(9) for t in fo]
     bad[2] = bad[2].cpu()  # one off the device
     with pytest.raises(ValueError, match="input's device"):

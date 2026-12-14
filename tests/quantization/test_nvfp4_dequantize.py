@@ -69,6 +69,7 @@ def test_nvfp4_dequantize_fallback_finite_pairs(global_scale):
 def test_nvfp4_dequantize_native_finite_pairs(layout, global_scale):
     # This is a host dequantizer, but its module is built with CUDA and selected
     # using the GPU architecture. It does not execute a GPU dequantization kernel.
+    # Below SM90 the call runs the PyTorch fallback instead of the native op.
     if not torch.cuda.is_available():
         pytest.skip("Native host dequantizer requires a CUDA build environment")
     major, minor = get_compute_capability(torch.device("cuda:0"))

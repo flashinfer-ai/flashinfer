@@ -10276,6 +10276,8 @@ def _cudnn_gemm_fp4_requirement(
 ):
     if use_8x4_sf_layout:
         raise ValueError("Only TRTLLM FP4 GEMM supports 8x4 scale factor layout.")
+    if get_compute_capability(a.device)[0] == 8:  # SM8x runs its dense GEMM, not cuDNN
+        return True
 
     if not _cudnn_available_or_raise_for_backend(backend):
         return False

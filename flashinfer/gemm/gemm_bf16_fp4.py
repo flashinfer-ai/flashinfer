@@ -93,6 +93,8 @@ def _cudnn_bf16_fp4_requirement(
             f"cudnn bf16 x fp4 expects the uint8 prepared weight from "
             f"prepare_bf16_fp4_weights(..., backend='cudnn'); got {b.dtype}."
         )
+    if get_compute_capability(a.device)[0] == 8:  # SM8x runs its dense GEMM, not cuDNN
+        return True
     _check_cudnn_fp4_availability()
 
     backend_version = cudnn.backend_version()

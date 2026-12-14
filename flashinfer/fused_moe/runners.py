@@ -12038,7 +12038,12 @@ class _CudnnGroupedGemmRunnerBase(MoERunner):
         _check_moe_sort_limits(type(self).__name__, self.config)
         from ..grouped_mm.cudnn import _CUDNN_MOE_MIN_VERSION, _check_cudnn_version
 
-        _check_cudnn_version(_CUDNN_MOE_MIN_VERSION, f"{self.backend_key} MoE")
+        if self._runs_cudnn():
+            _check_cudnn_version(_CUDNN_MOE_MIN_VERSION, f"{self.backend_key} MoE")
+
+    def _runs_cudnn(self) -> bool:
+        """Whether the grouped GEMMs run on cuDNN (not the SM8x dense GEMM)."""
+        return True
 
     def _check_activation_parameters(self) -> None:
         activation = self.config.activation
@@ -12607,13 +12612,13 @@ class _CudnnGroupedGemmRunnerBase(MoERunner):
         return pairs
 
     def _cache_key_extras(self) -> tuple:
+        extras = super()._cache_key_extras() + (self._device_arch,)
+        if not self._runs_cudnn():
+            return extras
         # Plan indices are only meaningful for the cuDNN build that produced them.
         import cudnn
 
-        return super()._cache_key_extras() + (
-            self._device_arch,
-            int(cudnn.backend_version()),
-        )
+        return extras + (int(cudnn.backend_version()),)
 
 
 class CudnnGroupedGemmBf16Runner(_CudnnGroupedGemmRunnerBase):
@@ -12702,6 +12707,9 @@ class CudnnGroupedGemmFp8PerTensorRunner(_CudnnGroupedGemmRunnerBase):
     _fc2_dequant_input = 7
     _fc2_act_quant_scale_input = 6  # the static E4M3 requantization scale
     _intermediate_dtype = torch.float8_e4m3fn
+
+    def _runs_cudnn(self) -> bool:  # SM80 to SM87 run grouped_mm_fp8 without cuDNN
+        return not 80 <= self._device_arch < 89
 
     def _pack_extra_inputs(
         self, act: MoEActivationPack, view: dict[str, torch.Tensor]
@@ -12847,6 +12855,11 @@ class _CudnnGroupedGemmBlockScaleRunnerBase(_CudnnGroupedGemmRunnerBase):
             block_size=self._block_size,
         )
 
+    def _runs_cudnn(
+        self,
+    ) -> bool:  # SM8x runs the block-scaled grouped GEMMs without cuDNN
+        return self._device_arch // 10 != 8
+
     def _check_support(self) -> None:
         super()._check_support()
         from ..grouped_mm.cudnn import (
@@ -12854,10 +12867,11 @@ class _CudnnGroupedGemmBlockScaleRunnerBase(_CudnnGroupedGemmRunnerBase):
             _cudnn_moe_block_scale_min_version,
         )
 
-        _check_cudnn_version(
-            _cudnn_moe_block_scale_min_version(self._device_arch),
-            f"{self.backend_key} MoE on SM{self._device_arch}",
-        )
+        if self._runs_cudnn():
+            _check_cudnn_version(
+                _cudnn_moe_block_scale_min_version(self._device_arch),
+                f"{self.backend_key} MoE on SM{self._device_arch}",
+            )
         intermediate_size = self.config.experts.intermediate_size
         if intermediate_size % _BLOCK_SCALE_TILE:
             raise NotImplementedError(

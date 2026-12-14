@@ -1336,9 +1336,11 @@ def nvfp4_quantize_smooth(
             )
         if global_scale.numel() < 1:
             raise ValueError("global_scale must contain at least one element")
-        if x.shape[0] == 0:
+        if x.shape[0] == 0 or x.shape[1] == 0:
             return (
-                torch.empty(0, x.shape[1] // 2, dtype=torch.uint8, device=x.device),
+                torch.empty(
+                    x.shape[0], x.shape[1] // 2, dtype=torch.uint8, device=x.device
+                ),
                 torch.empty(0, dtype=torch.uint8, device=x.device),
             )
         from ..quantization.fp4_quantization import fp4_quantize

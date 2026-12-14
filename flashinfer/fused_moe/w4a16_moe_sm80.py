@@ -778,10 +778,13 @@ def _trtllm_fp4_sm80_moe(
     )
     if (
         fo is not None
-        and (experts < a["num_experts"] or a.get("routing_logits") is None)
+        and (
+            experts < a["num_experts"] or a.get("routing_logits") is None or iv < inter
+        )
     ):  # once the call ran, what the SM80 kernels skip zero as on SM100: the other experts'
         # entries and the padded columns
-        skip = ((ids < 0) | (ids >= experts)).view(-1, 1)
+        e = ids if slot_experts is None else slot_experts.index_select(0, ids.view(-1))
+        skip = ((e < 0) | (e >= experts)).view(-1, 1)
         for t, n in zip((*fo[:2], fo[2][:, None]), (iv // 2, iv // 16, 1), strict=True):
             t[:, n:].zero_()
             t[:, :n].masked_fill_(skip, 0)

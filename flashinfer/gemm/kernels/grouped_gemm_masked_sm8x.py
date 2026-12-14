@@ -201,7 +201,9 @@ def sm8x_get_cute_dsl_compiled_masked_gemm_kernel(
                     "NVFP4 output requires c_tensor_gpu, out_scale_tensor_gpu "
                     "and out_global_scale_tensor_gpu"
                 )
-            c_tensor_gpu = torch.empty((l, m, c_n), dtype=c_t, device="cuda")
+            c_tensor_gpu = torch.empty(
+                (l, m, c_n), dtype=c_t, device=a_tensor_gpu.device
+            )
         assert enable_dst_signals == (dst_signals_tensor_gpu is not None)
         assert enable_barrier_flag == (barrier_flag_local_tensor_gpu is not None)
         assert enable_alpha_up == (alpha_up_tensor_gpu is not None)

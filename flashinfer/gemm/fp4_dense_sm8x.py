@@ -858,7 +858,10 @@ def sm8x_mm_fp4_quantize_a(
     out = torch.empty((m, n), dtype=a.dtype, device=a.device)
     if m == 0:
         return out
-    inputs = [a, b, a_global_scale, _flat_bytes(b_descale), alpha, a.dtype, out]
+    if not a.is_contiguous() or a.data_ptr() % 16:  # the prep reads 16 B aligned rows
+        a = a.clone(memory_format=torch.contiguous_format)
+    target = _gemm_target(out, m, n)
+    inputs = [a, b, a_global_scale, _flat_bytes(b_descale), alpha, a.dtype, target]
     # SM86 and SM89: the FP16-accumulate candidate first, the FP32-accumulate one after it
     if get_compute_capability(a.device) in _F16_ACC_CCS:
         runners = [
@@ -874,4 +877,6 @@ def sm8x_mm_fp4_quantize_a(
         inputs,
     )
     runner(inputs=inputs, tactic=tactic)
+    if target is not out:
+        out.copy_(target[:, :n])
     return out

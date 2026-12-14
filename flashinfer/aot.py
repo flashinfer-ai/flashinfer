@@ -1070,6 +1070,9 @@ def gen_all_modules(
             # float16/float32-output variants for the SM8x dense GEMMs
             jit_specs.append(gen_w4a16_moe_sm80_module(out="f16"))
             jit_specs.append(gen_w4a16_moe_sm80_module(out="f32"))
+            # SM86/SM89 mm_fp4's FP16-accumulate modules
+            jit_specs.append(gen_w4a16_moe_sm80_module(f16="acc"))
+            jit_specs.append(gen_w4a16_moe_sm80_module(f16="acc_bf16"))
         # SM80 W4A16 MoE (BF16, FP16) and FP4 routing; needs CUDA 12.8's E8M0
         if (has_sm80 or has_sm90) and get_cuda_version() >= Version("12.8"):
             jit_specs.append(gen_w4a16_moe_sm80_module())

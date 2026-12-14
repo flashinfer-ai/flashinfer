@@ -631,6 +631,9 @@ class _Sm8xTrtllmGroupedGemmFp8RunnerBase(_Sm8xCutlassGroupedGemmRunnerBase):
             if isinstance(activation, SwiGLUStep)
             else None
         )
+        # filled before a forward on any stream
+        if self._config_limit_tensor is not None:
+            torch.cuda.current_stream(self.device).synchronize()
 
     def _weight_inputs(
         self, kwargs: Mapping[str, Any], hidden_states_scale: Optional[torch.Tensor]

@@ -2200,6 +2200,8 @@ def test_nvfp4_quantize_tma_matches_non_tma(
 ) -> None:
     if not _is_fp4_supported(torch.device(device)):
         pytest.skip("Nvfp4 Requires compute capability >= 10 and CUDA >= 12.8")
+    if get_compute_capability(torch.device(device))[0] < 9:
+        pytest.skip("TMA requires SM90+")
 
     torch.set_default_device(device)
     torch.manual_seed(42)
@@ -2216,6 +2218,8 @@ def test_nvfp4_quantize_4over6_tma_matches_non_tma(
 ) -> None:
     if not _is_fp4_supported(torch.device(device)):
         pytest.skip("Nvfp4 Requires compute capability >= 10 and CUDA >= 12.8")
+    if get_compute_capability(torch.device(device))[0] < 9:
+        pytest.skip("TMA requires SM90+")
 
     torch.set_default_device(device)
     torch.manual_seed(42)
@@ -2234,6 +2238,8 @@ def test_nvfp4_batched_quantize_fp8_tma_matches_non_tma(
 ) -> None:
     if not _is_fp4_supported(torch.device(device)):
         pytest.skip("Nvfp4 Requires compute capability >= 10 and CUDA >= 12.8")
+    if get_compute_capability(torch.device(device))[0] < 9:
+        pytest.skip("TMA requires SM90+")
 
     torch.set_default_device(device)
     torch.manual_seed(42)
@@ -2369,6 +2375,8 @@ def test_nvfp4_quantize_tma_scale_stays_in_buffer(
 ) -> None:
     if not _is_fp4_supported(torch.device(device)):
         pytest.skip("Nvfp4 Requires compute capability >= 10 and CUDA >= 12.8")
+    if get_compute_capability(torch.device(device))[0] < 9:
+        pytest.skip("TMA requires SM90+")
 
     torch.set_default_device(device)
     torch.manual_seed(42)
