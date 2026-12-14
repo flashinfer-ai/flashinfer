@@ -72,6 +72,9 @@ def gemm_kernel_persistent(
     NUM_SMS: tl.constexpr,
 ):
     """Multiply strided matrices with persistent CTAs and an FP32 alpha/beta epilogue."""
+    # B may be a small view with a large stride in either dimension.
+    stride_bk = tl.cast(stride_bk, tl.int64)
+    stride_bn = tl.cast(stride_bn, tl.int64)
     start_pid = tl.program_id(axis=0)
     num_pid_m = tl.cdiv(M, BLOCK_SIZE_M)
     num_pid_n = tl.cdiv(N, BLOCK_SIZE_N)
@@ -248,6 +251,8 @@ def gemm_kernel(
     GROUP_SIZE_M: tl.constexpr,  #
 ):
     """Multiply strided matrices with one program per tile and an FP32 epilogue."""
+    stride_bk = tl.cast(stride_bk, tl.int64)
+    stride_bn = tl.cast(stride_bn, tl.int64)
     pid = tl.program_id(axis=0)
     num_pid_m = tl.cdiv(M, BLOCK_SIZE_M)
     num_pid_n = tl.cdiv(N, BLOCK_SIZE_N)
