@@ -143,10 +143,11 @@ def test_mm_bf16(
         torch.testing.assert_close(out, fp32_reference, rtol=2e-2, atol=5e-2)
 
 
-@pytest.mark.parametrize("backend", ["cudnn", "auto"])
+@pytest.mark.parametrize("backend", ["cudnn", "cublaslt", "auto"])
 @pytest.mark.parametrize("operand", ["out", "bias"])
 def test_mm_bf16_rejects_strided_out_and_bias(backend, operand):
-    _skip_unless_supported("cudnn")
+    if backend != "auto":
+        _skip_unless_supported(backend)
     a = torch.empty((3, 512), device="cuda", dtype=torch.bfloat16)
     b = torch.empty((256, 512), device=a.device, dtype=a.dtype).T
     shape = (3, 512) if operand == "out" else (512,)
@@ -156,10 +157,22 @@ def test_mm_bf16_rejects_strided_out_and_bias(backend, operand):
         mm_bf16(a, b, backend=backend, **{operand: strided})
 
 
-@pytest.mark.parametrize("backend", ["cudnn", "auto"])
+@pytest.mark.parametrize("backend", ["cudnn", "cutlass", "cublaslt"])
+def test_mm_bf16_rejects_row_padded_out(backend):
+    _skip_unless_supported(backend)
+    a = torch.empty((3, 512), device="cuda", dtype=torch.bfloat16)
+    b = torch.empty((256, 512), device=a.device, dtype=a.dtype).T
+    # Each row starts at an aligned address, but the row stride exceeds n.
+    out = torch.empty((3, 264), device=a.device, dtype=a.dtype)[:, :256]
+    with pytest.raises(ValueError, match="requires contiguous out"):
+        mm_bf16(a, b, out=out, backend=backend)
+
+
+@pytest.mark.parametrize("backend", ["cudnn", "cublaslt", "auto"])
 @pytest.mark.parametrize("operand", ["a", "b", "out", "bias"])
 def test_mm_bf16_rejects_misaligned_addresses(backend, operand):
-    _skip_unless_supported("cudnn")
+    if backend != "auto":
+        _skip_unless_supported(backend)
     shapes = {"a": (3, 512), "b": (256, 512), "out": (3, 256), "bias": (256,)}
     tensors = {}
     for name, shape in shapes.items():

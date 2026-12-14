@@ -882,23 +882,20 @@ def _check_mm_bf16_problem_size(
             raise ValueError(
                 f"Output dtype mismatch. Expected {out_dtype}, got {out.dtype}."
             )
-
-    if backend in ("cudnn", "auto"):
-        if out is not None and not out.is_contiguous():
+        if not out.is_contiguous():
             raise ValueError(
                 f"mm_bf16 with backend={backend!r} requires contiguous out."
             )
-        if bias is not None and not bias.is_contiguous():
+
+    if bias is not None and not bias.is_contiguous():
+        raise ValueError(f"mm_bf16 with backend={backend!r} requires contiguous bias.")
+
+    # A contiguous view can still start at a misaligned storage offset.
+    for name, tensor in (("a", a), ("b", b), ("out", out), ("bias", bias)):
+        if tensor is not None and tensor.data_ptr() % 16:
             raise ValueError(
-                f"mm_bf16 with backend={backend!r} requires contiguous bias."
+                f"mm_bf16 with backend={backend!r} requires 16-byte aligned {name}."
             )
-        # cuDNN plans assume 16-byte tensor addresses. Validate before auto
-        # dispatch so a misaligned offset view cannot reach another runner.
-        for name, tensor in (("a", a), ("b", b), ("out", out), ("bias", bias)):
-            if tensor is not None and tensor.data_ptr() % 16:
-                raise ValueError(
-                    f"mm_bf16 with backend={backend!r} requires 16-byte aligned {name}."
-                )
 
     return True
 
@@ -1020,8 +1017,7 @@ def mm_bf16(
     bias: Optional[torch.Tensor]
         Optional bias tensor, shape (n,). Enabled for cuDNN, TGV, TinyGEMM,
         and CuTeDSL backends; cuBLASLt supports bias with BF16 output.
-        Must be contiguous with ``backend="cudnn"`` or ``backend="auto"``.
-        Defaults to ``None``.
+        Must be contiguous. Defaults to ``None``.
 
     pdl: Optional[bool]
         Whether to use Programmatic Dependent Launch. TGV, TinyGEMM, and
@@ -1040,8 +1036,8 @@ def mm_bf16(
     out: Optional[torch.Tensor]
         Out tensor, shape (m, n), bf16, fp16, or fp32. FP16 and FP32 output are enabled
         for CUTLASS and cuDNN backends, FP32 output also for TGV; TinyGEMM and
-        CuTeDSL require bf16 output. Must be contiguous with ``backend="cudnn"``
-        or ``backend="auto"``.
+        CuTeDSL require bf16 output. Must be contiguous, with no padding
+        between rows.
 
     out_dtype: torch.dtype
         Output dtype, bf16, fp16, or fp32. Enabled for CUTLASS, cuDNN, and cuBLASLt backends;
@@ -1051,7 +1047,7 @@ def mm_bf16(
 
     backend: Literal["cudnn", "cutlass", "tgv", "cublaslt", "tinygemm", "cutile", "cute-dsl", "cake", "auto"]
         The backend to use for the operation. Defaults to ``"cudnn"``.
-        Both ``"cudnn"`` and ``"auto"`` require 16-byte aligned tensor addresses.
+        All backends require 16-byte aligned tensor addresses.
         ``"cudnn"`` uses the cuDNN backend.
         ``"cutlass"`` uses the CUTLASS backend.
         ``"tgv"`` uses the TGV backend.
