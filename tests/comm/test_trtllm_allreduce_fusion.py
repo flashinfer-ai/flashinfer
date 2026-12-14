@@ -23,6 +23,10 @@ from flashinfer.utils import get_compute_capability
 
 from flashinfer.comm.mnnvl import TorchDistBackend
 from tests.comm.test_helpers.rank_launch import launch_ranks
+from tests.infra.test_helpers.parametrize import (
+    pairwise_product_cases,
+    parametrize_product,
+)
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
@@ -613,11 +617,23 @@ def test_trtllm_allreduce_fusion_fp32_twoshot_max_tokens(world_size):
 
 
 # Run as: python tests/comm/test_trtllm_allreduce_fusion.py
+# Each world size is its own NRanks kernel instantiation. Pairwise keeps every
+# (dtype, hidden_dim) kernel/launch configuration per world size; legacy_api and
+# weight_bias do not reach kernel dispatch.
 @pytest.mark.parametrize("world_size", gpu_cases([2, 4, 8]))
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("hidden_dim", [1024, 2048, 4096, 7168, 8192])
-@pytest.mark.parametrize("legacy_api", [True, False])
-@pytest.mark.parametrize("weight_bias", [0.0, 1.0])
+@parametrize_product(
+    {
+        "dtype": [torch.float16, torch.bfloat16],
+        "hidden_dim": [1024, 2048, 4096, 7168, 8192],
+        "legacy_api": [True, False],
+        "weight_bias": [0.0, 1.0],
+    },
+    regular=pairwise_product_cases,
+    ids=lambda case: (
+        f"{str(case[0]).removeprefix('torch.')}-h{case[1]}"
+        f"-{'legacy' if case[2] else 'unified'}-wb{case[3]}"
+    ),
+)
 def test_trtllm_allreduce_fusion(
     world_size, dtype, hidden_dim, legacy_api, weight_bias
 ):
