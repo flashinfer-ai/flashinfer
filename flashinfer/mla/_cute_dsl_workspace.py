@@ -400,8 +400,9 @@ def get_cute_dsl_mla_decode_workspace_size_bytes(
 ) -> int:
     """Return the required ``workspace_buffer`` bytes for CuTe DSL MLA decode.
 
-    Same arguments as :func:`get_cute_dsl_mla_decode_workspace_requirement`;
-    returns its ``size_bytes``. The base alignment requirement (32 bytes) is
+    See :func:`get_cute_dsl_mla_decode_workspace_requirement` for the
+    arguments, which this function takes unchanged. It returns that
+    requirement's ``size_bytes``. The base alignment requirement (32 bytes) is
     met by buffers from the PyTorch CUDA allocator.
     """
     return _requirement(
