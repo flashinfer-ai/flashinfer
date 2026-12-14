@@ -17,20 +17,17 @@ import torch
 
 _STAGING_MODULES = [
     (
-        "flashinfer.moe_ep.backends.mega.kernel.sm107"
-        ".nvfp4_nvfp4_bf16_cutedsl.staging",
+        "flashinfer.moe_ep.backends.mega.kernel.sm107.nvfp4_nvfp4_bf16_cutedsl.staging",
         "nvfp4",
         16,
     ),
     (
-        "flashinfer.moe_ep.backends.mega.kernel.sm107"
-        ".mxfp8_mxfp8_bf16_cutedsl.staging",
+        "flashinfer.moe_ep.backends.mega.kernel.sm107.mxfp8_mxfp8_bf16_cutedsl.staging",
         "mxfp8_e4m3",
         32,
     ),
     (
-        "flashinfer.moe_ep.backends.mega.kernel.sm100"
-        ".mxfp8_mxfp8_bf16_cutedsl.staging",
+        "flashinfer.moe_ep.backends.mega.kernel.sm100.mxfp8_mxfp8_bf16_cutedsl.staging",
         "mxfp4_mxfp8",
         32,
     ),
@@ -130,7 +127,9 @@ def test_4byte_aligned_routes_take_fused_stage(
         **kwargs,
     )
 
-    assert len(calls) == 1, f"Expected fused_quant_stage for {module_path} top_k={top_k}"
+    assert len(calls) == 1, (
+        f"Expected fused_quant_stage for {module_path} top_k={top_k}"
+    )
     assert calls[0] == (topk_ids.data_ptr(), topk_weights.data_ptr())
 
 
@@ -201,10 +200,8 @@ def test_2byte_aligned_bf16_weights_fall_back_to_torch_stage(
 @pytest.mark.parametrize(
     "module_path",
     [
-        "flashinfer.moe_ep.backends.mega.kernel.sm100"
-        ".nvfp4_nvfp4_bf16_cutedsl.staging",
-        "flashinfer.moe_ep.backends.mega.kernel.sm100"
-        ".mxfp8_mxfp8_bf16_cutedsl.staging",
+        "flashinfer.moe_ep.backends.mega.kernel.sm100.nvfp4_nvfp4_bf16_cutedsl.staging",
+        "flashinfer.moe_ep.backends.mega.kernel.sm100.mxfp8_mxfp8_bf16_cutedsl.staging",
     ],
 )
 def test_batch_invariant_layout_accepts_4byte_and_rejects_2byte_routes(
