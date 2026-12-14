@@ -7639,6 +7639,7 @@ def test_primsts_public_topk_boundaries(heads, math_mode, keys, top_k, rows, rat
 @pytest.mark.parametrize("heads", (4, 32, 64))
 @pytest.mark.parametrize("math_mode", ("relu_fast", "relu_strict"))
 def test_primsts_contract_fallback_public_replay(heads, math_mode):
+    _blackwell()
     _check_primsts_public_boundary(
         heads,
         math_mode,

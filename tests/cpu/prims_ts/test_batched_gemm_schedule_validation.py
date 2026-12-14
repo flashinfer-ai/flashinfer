@@ -1494,7 +1494,7 @@ def test_task_level_pdl_wait_placement(config_name, mode, weight_l2_evict_first)
         build_batched_gemm_task_manager,
     )
     from flashinfer.prims_ts.batched_gemm.mixed_cga_ts import CgaTask
-    from flashinfer.prims_ts.batched_gemm.pdl_resources import (
+    from flashinfer.prims_ts.pdl_resources import (
         PdlLaunchBarrier,
         PdlWaitBarrier,
     )
@@ -1565,7 +1565,7 @@ def test_entry_wait_and_pdl_off_schedules_have_no_task_waits(use_pdl):
         _pdl_task_waits,
         build_batched_gemm_task_manager,
     )
-    from flashinfer.prims_ts.batched_gemm.pdl_resources import (
+    from flashinfer.prims_ts.pdl_resources import (
         PdlLaunchBarrier,
         PdlWaitBarrier,
     )

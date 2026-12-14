@@ -15,6 +15,7 @@ from tests.experimental.attn_scores.attn_score_reference import (
     check_prefill,
     decode_case,
     prefill_case,
+    requires_packaged_shortlist,
     requires_sm100f,
 )
 
@@ -103,6 +104,7 @@ def test_tuned_prefill_is_correct_eager_and_replayed(tmp_path):
     check_prefill(replayed, case, 512, live_tokens=20000)
 
 
+@requires_packaged_shortlist
 def test_autotune_picks_a_faster_unstored_pairing(tmp_path, monkeypatch):
     """Autotune crosses K1 and K2 blocks, and keeps a pairing no offer stores.
 
