@@ -125,6 +125,17 @@ def _norm_gain(layer_input, weight, eps):
     return (scale * weight.float().abs()).clamp_min(1.0)
 
 
+# Token counts on both sides of every launch-policy boundary, counts that are
+# not a multiple of a projection tile (64 or 128 rows), and counts that are a
+# multiple of the tile but not one of the tuned powers of two.
+OFF_GRID_T = [
+    17, 63, 65, 100, 112, 113, 127, 129, 191, 192, 200, 255, 257, 300, 320, 511,
+    513, 576, 577, 640, 700, 1000, 1023, 1025, 1152, 1153, 1280, 1300, 1471, 1472, 1536,
+    2047, 2049, 3000, 3072, 4097, 4352, 4353, 5888, 5889, 8191, 8193, 12160,
+    12161, 16383,
+]  # fmt: skip
+
+
 @requires_sm103
 @pytest.mark.parametrize("T", [1, 3, 37, 64, 128, 256, 333, 512, 1024, 2048, 4096])
 def test_specialized_matches_reference(T):
@@ -309,7 +320,7 @@ def test_unaligned_base_falls_back():
 
 @requires_sm103
 @pytest.mark.parametrize(
-    "T", [1, 2, 8, 16, 37, 64, 128, 256, 333, 512, 1024, 2048, 4096]
+    "T", [1, 2, 8, 16, 37, 64, 128, 256, 333, 512, 1024, 2048, 4096, 8192, 16384]
 )
 def test_specialized_serving_scalars_match_reference(T):
     """Non-default rms_eps / post multiplier and the fused output norm, as one
@@ -356,10 +367,89 @@ def test_specialized_scalar_cross_product(T, rms_eps, post_mult, with_norm):
 
 
 @requires_sm103
-@pytest.mark.parametrize("T", [1, 64, 128, 256, 1024])
+@pytest.mark.parametrize("T", OFF_GRID_T)
+@pytest.mark.parametrize("serving", [False, True])
+def test_specialized_off_grid_token_counts_match_reference(T, serving):
+    """Token counts between the tuned ones run the tuned configurations (on a
+    partial last projection tile where needed), in both argument contracts."""
+    inputs = _make_inputs(T, seed=600 + T)
+    if not serving:
+        out = mhc_pre(*inputs, backend="specialized")
+        assert spec_mod.LAST_FALLBACK_REASONS == []
+        _assert_tol(out, _reference(*inputs))
+        return
+    w = _make_norm_weight(T)
+    out = mhc_pre(
+        *inputs,
+        rms_eps=SERVE_RMS_EPS,
+        mhc_post_mult_value=SERVE_POST_MULT,
+        backend="specialized",
+        norm_weight=w,
+        norm_eps=SERVE_NORM_EPS,
+    )
+    assert spec_mod.LAST_FALLBACK_REASONS == []
+    ref = _reference(*inputs, SERVE_RMS_EPS, SERVE_POST_MULT, w, SERVE_NORM_EPS)
+    unnormed = _reference(*inputs, SERVE_RMS_EPS, SERVE_POST_MULT)[2]
+    _assert_tol(out, ref, _norm_gain(unnormed, w, SERVE_NORM_EPS))
+
+
+@requires_sm103
+@pytest.mark.parametrize(
+    "T", [17, 65, 100, 129, 300, 513, 1000, 1300, 2049, 4353, 8193]
+)
+@pytest.mark.parametrize("with_norm", [False, True])
+def test_partial_tile_writes_stay_inside_the_outputs(T, with_norm):
+    """A partial last projection tile must not write past row T-1 of any
+    output: run the module on views of larger sentinel-filled buffers."""
+    residual, fn, hc_scale, hc_base = _make_inputs(T, seed=700 + T)
+    w = _make_norm_weight(T) if with_norm else None
+    dev, pad = residual.device, 130
+    post = torch.full((T + pad, HC, 1), 7.0, dtype=torch.float32, device=dev)
+    comb = torch.full((T + pad, HC, HC), 7.0, dtype=torch.float32, device=dev)
+    layer = torch.full((T + pad, H), 7.0, dtype=torch.bfloat16, device=dev)
+    spec_mod.get_mhc_pre_glm_module().run(
+        residual, fn, hc_scale, hc_base, post[:T], comb[:T], layer[:T],
+        EPS, 1.0, w, SERVE_NORM_EPS,
+    )  # fmt: skip
+    torch.cuda.synchronize()
+    for buf in (post, comb, layer):
+        assert bool((buf[T:] == 7.0).all())
+    want = mhc_pre(
+        residual, fn, hc_scale, hc_base, backend="specialized",
+        norm_weight=w, norm_eps=SERVE_NORM_EPS,
+    )  # fmt: skip
+    for got, exp in zip((post[:T], comb[:T], layer[:T]), want, strict=True):
+        assert torch.equal(got, exp)
+
+
+@requires_sm103
+@pytest.mark.parametrize("T", [100, 300, 1000, 1300, 3000, 6000, 13000])
+@pytest.mark.parametrize("with_norm", [False, True])
+def test_off_grid_graph_replay_determinism(T, with_norm):
+    inputs = _make_inputs(T, seed=800 + T)
+    kwargs = dict(backend="specialized")
+    if with_norm:
+        kwargs.update(norm_weight=_make_norm_weight(T), norm_eps=SERVE_NORM_EPS)
+    eager = mhc_pre(*inputs, **kwargs)  # eager build before capture
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = mhc_pre(*inputs, **kwargs)
+    for _ in range(10):
+        graph.replay()
+        torch.cuda.synchronize()
+        for a, b in zip(eager, captured, strict=True):
+            assert torch.equal(a, b)
+
+
+@requires_sm103
+@pytest.mark.parametrize("T", [1, 16, 256, 512, 1024, 2048, 4096, 8192])
 def test_new_arguments_leave_other_outputs_bitwise(T):
     """The post multiplier only scales post_mix (x2 is exact), and the output
-    norm only rewrites layer_input, as the RMSNorm of the unnormalized one."""
+    norm only rewrites layer_input, as the RMSNorm of the unnormalized one.
+    Stated at token counts where the norm does not change the launch
+    configuration; elsewhere a call with the norm may run a different
+    configuration than one without, and the tolerance tests above apply."""
     inputs = _make_inputs(T, seed=400 + T)
     w = _make_norm_weight(T)
     base = mhc_pre(*inputs, backend="specialized")

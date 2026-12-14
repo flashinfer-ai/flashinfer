@@ -3,8 +3,16 @@ GLM-5.3 geometry: HC=4, H=4096, 24 projection rows, sinkhorn_repeat=20 and
 pre/sinkhorn epsilons 1e-6. It computes the FULL op (projection GEMM included)
 in one fused launch sequence and writes ``post_mix``/``comb``/``layer_input``
 directly. The RMS epsilon and the post multiplier are launch arguments
-(allowlisted values below); an optional output RMSNorm of ``layer_input`` runs
-as one trailing launch.
+(allowlisted values below); an optional output RMSNorm of ``layer_input`` is
+folded into the last kernel or runs as one trailing launch, whichever is
+faster for the token count.
+
+Token counts: the launch configurations are tuned at ``T <= 64`` and at the
+powers of two from 128 to 16384. Every other ``T`` in range runs the nearest
+tuned configuration on a grid sized for ``T`` (with a partial last projection
+tile when ``T`` is not a multiple of the tile), so cost grows smoothly with
+``T``. A call with the output norm can run a different configuration than a
+call without it at the same ``T``.
 
 Scope: ``residual`` of shape ``(T, 4, 4096)`` bfloat16 with ``1 <= T <= 16384``
 (the validated range) on SM103; everything else stays on the composable
