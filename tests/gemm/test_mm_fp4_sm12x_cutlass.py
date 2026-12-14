@@ -328,9 +328,9 @@ def test_mm_fp4_cutlass_without_alpha_in_cuda_graph(monkeypatch, tmp_path):
     graphs[0].replay()
     torch.cuda.synchronize()
     # Measured on a GB10 (SM121): only the first replay after the captures was
-    # wrong, whichever graph replayed first (up to half the elements, not in the
-    # last bits, not on every run); the replay after it matched every time. So
-    # the second replay, of graphs[0], is checked strictly.
+    # wrong, whichever graph replayed first. It was wrong in up to half the
+    # elements, not in the last bits, and not on every run. The replay after it
+    # matched every time, so the second replay, of graphs[0], is checked strictly.
     _assert_untuned_cutlass_outputs_match(outs[0], ref)
     try:
         _assert_untuned_cutlass_outputs_match(outs[1], ref)
