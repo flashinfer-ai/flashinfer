@@ -766,11 +766,47 @@ def test_hopper_completion_flags():
     assert (flags == 1).all()
 
 
-def _routing_workspace(weights, experts, block_m):
+def _routing_workspace(weights, experts, *block_sizes):
     from flashinfer.fused_moe.backends.colonels.runtime import Workspace
 
     m, k = weights.shape
-    return Workspace(m, 128, 128, experts, k, (block_m,), weights.device, False)
+    return Workspace(m, 128, 128, experts, k, block_sizes, weights.device, False)
+
+
+def test_shared_routing_buffers():
+    # 120 routes to one expert need 15, 2, 1 tiles and 120, 160, 128 slots.
+    workspace = _routing_workspace(torch.empty(120, 1, device="cpu"), 1, 8, 80, 128)
+    buffers = workspace.routing[8]
+    for block_m in (80, 128):
+        for name, buffer in buffers.items():
+            assert workspace.routing[block_m][name].data_ptr() == buffer.data_ptr()
+    assert buffers["out_tile_idx_to_expert_idx"].numel() == 15
+    assert buffers["out_tile_idx_to_mn_limit"].numel() == 15
+    assert buffers["out_permuted_idx_to_expanded_idx"].numel() == 160
+
+
+def test_shared_routing_graph_replay():
+    _arch()
+    ids = torch.zeros(129, 1, dtype=torch.int32, device="cuda")
+    weights = torch.ones_like(ids, dtype=torch.float32)
+    workspace = _routing_workspace(weights, 2, 8, 128)
+    workspace.sort(ids, weights, 2, 8)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        routes, experts, padded = workspace.sort(ids, weights, 2, 8)
+
+    # Overwrite the same storage with another tile size between replays.
+    for expert in (0, 1):
+        ids.fill_(1 - expert)
+        workspace.sort(ids[:1], weights[:1], 2, 128)
+        ids.fill_(expert)
+        graph.replay()
+        assert padded.item() == 136
+        assert (experts[:17] == expert).all()
+        torch.testing.assert_close(
+            routes[:129].sort().values,
+            torch.arange(129, device="cuda", dtype=ids.dtype),
+        )
 
 
 @pytest.mark.parametrize("block_m", [8, 24, 48, 80])

@@ -123,6 +123,8 @@ call clears the output because the kernels accumulate atomically.
 For caller-controlled scheduling, import `Workspace` and `launch` from
 `flashinfer.fused_moe.backends.colonels.runtime`. `Workspace.sort` returns the
 aligned `(sorted_token_ids, expert_ids, padded_count)` consumed by `launch`.
+All tile sizes share the same routing buffers. Finish consuming these views
+before the next `sort` or `route` on the same workspace.
 For GEMV the first entry is the original `[M, K]` IDs. The direct interface takes
 prepared weights, optional FP8 scales (input scales here are `[M, H/128]`),
 caller-owned output, scratch, and `experts_done`.

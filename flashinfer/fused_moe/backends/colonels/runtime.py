@@ -92,12 +92,18 @@ class Workspace:
         needs_scratch,
         scratch=None,
     ):
-        self.routing = {
-            bm: allocate_moe_sort_buffers(
-                num_tokens, num_experts, top_k, tile_tokens_dim=bm, device=device
+        block_sizes = tuple(block_sizes)
+        self.routing = {}
+        if block_sizes:
+            # Each tactic consumes its routing outputs before the next sort.
+            buffers = allocate_moe_sort_buffers(
+                num_tokens,
+                num_experts,
+                top_k,
+                tile_tokens_dim=block_sizes,
+                device=device,
             )
-            for bm in block_sizes
-        }
+            self.routing = dict.fromkeys(block_sizes, buffers)
         self.scratch = scratch
         if self.scratch is None and needs_scratch:
             self.scratch = allocate_scratch(intermediate_size, device)
