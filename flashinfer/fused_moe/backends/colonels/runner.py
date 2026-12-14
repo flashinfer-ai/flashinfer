@@ -288,7 +288,7 @@ class ColonelsRunner(MoERunner):
         )
         return _Inputs(
             [
-                torch.empty((m, h), device=x.device, dtype=torch.bfloat16),
+                self._prepare_bf16_output(act, h),
                 x,
                 act.topk_ids,
                 act.topk_weights.float(),

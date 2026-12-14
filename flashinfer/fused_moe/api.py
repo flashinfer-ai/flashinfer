@@ -5308,8 +5308,8 @@ class MoEActivationPack:
     )  # [num_experts] bfloat16 or float32 (independent of logits dtype)
     # Optional contiguous, 16-byte aligned [M, H] bfloat16 buffer on the
     # device of the activations, for the finalized output.
-    # Runners that write it in place (Prims-TS) write it here and return it;
-    # the others allocate their own. Callers use the returned tensor.
+    # Colonels and Prims-TS write to this buffer and return it. It must not
+    # overlap inputs. Other runners allocate their own. Use the returned tensor.
     output: Optional[Tensor] = field(default=None, kw_only=True)
     # Whether the output rows of tokens without a local expert (no top-k id in
     # this rank's local expert range) are written as zeros. False is for

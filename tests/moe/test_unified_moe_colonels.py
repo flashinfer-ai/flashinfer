@@ -192,7 +192,24 @@ def test_bf16_families(variant, activation):
     actual = layer(act, pack)
     torch.testing.assert_close(actual, reference, rtol=0.05, atol=0.002)
     actual.fill_(float("nan"))
-    torch.testing.assert_close(layer(act, pack), reference, rtol=0.05, atol=0.002)
+    assert layer(replace(act, output=actual), pack) is actual
+    torch.testing.assert_close(actual, reference, rtol=0.05, atol=0.002)
+
+
+def test_invalid_output_buffer():
+    layer, act, pack, _, _ = _case(ColonelsTactic(variant="bf16_gemv", stages=2))
+    x = act.hidden_states_q
+    for invalid in (
+        x[:1],
+        x.float(),
+        x.cpu(),
+        x.T.contiguous().T,
+        x.new_empty(x.numel() + 1)[1:].view_as(x),
+    ):
+        with pytest.raises(ValueError, match="output must be a contiguous"):
+            layer(replace(act, output=invalid), pack)
+    with pytest.raises(ValueError, match="alias"):
+        layer(replace(act, output=x), pack)
 
 
 @pytest.mark.parametrize("activation", [ReLU2(), SwiGLU()])
@@ -216,6 +233,7 @@ def test_expert_parallel_shared_and_graph(shared):
         ColonelsTactic(), offset=2, shared=shared
     )
     torch.testing.assert_close(layer(act, pack), reference, rtol=0.05, atol=0.002)
+    act = replace(act, output=torch.empty_like(act.hidden_states_q))
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
@@ -223,9 +241,11 @@ def test_expert_parallel_shared_and_graph(shared):
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             output = layer(act, pack)
+        assert output is act.output
     torch.cuda.current_stream().wait_stream(stream)
     for shift in (0, 1, 3):
         act.topk_ids.copy_((act.topk_ids + shift) % layer.config.routing.num_experts)
+        output.fill_(float("nan"))
         graph.replay()
         expected = _reference(
             act.hidden_states_q,
@@ -259,8 +279,10 @@ def test_autotuning(m):
         return
     gemv = ColonelsTactic(variant="bf16_gemv", block_n=16, up_block_k=256, stages=2)
     assert tuple(asdict(gemv).values()) in valid
+    act = replace(act, output=torch.empty_like(act.hidden_states_q))
     with autotune(True, tuning_buckets=(act.num_tokens,)):
         actual = layer(act, pack)
+    assert actual is act.output
     torch.testing.assert_close(actual, reference, rtol=0.05, atol=0.002)
     assert layer.winner_backend == "colonels_bf16"
 
@@ -393,7 +415,9 @@ def test_token_counts_and_masked_routes(m):
         SwiGLU(),
         factor=1.0,
     )
-    torch.testing.assert_close(layer(act, pack), expected, rtol=0.05, atol=0.002)
+    output = torch.full_like(act.hidden_states_q, float("nan"))
+    assert layer(replace(act, output=output), pack) is output
+    torch.testing.assert_close(output, expected, rtol=0.05, atol=0.002)
 
 
 def test_arbitrary_expert_map_and_multiple_packs():
@@ -443,9 +467,11 @@ def test_fp8_block(persistent):
     )
     pack = MoEWeightPack()
     pack.prepare_for("colonels_fp8_block", weights)
+    output = torch.empty_like(act.hidden_states_q)
     actual = MoELayer(config)(
-        MoEActivationPack(x, scale, act.topk_ids, act.topk_weights), pack
+        MoEActivationPack(x, scale, act.topk_ids, act.topk_weights, output=output), pack
     )
+    assert actual is output
     expected = _reference(
         act.hidden_states_q,
         *source,
@@ -728,9 +754,11 @@ def test_gemv_graph_and_direct_accumulation(evict, m, k):
         tactic, h=192, i=192, m=m, k=k, local=max(5, k)
     )
     torch.testing.assert_close(layer(act, pack), reference, rtol=0.05, atol=0.002)
+    act = replace(act, output=torch.empty_like(act.hidden_states_q))
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         output = layer(act, pack)
+    assert output is act.output
     graph.replay()
     torch.testing.assert_close(output, reference, rtol=0.05, atol=0.002)
     launch = layer.runners[0].runtime.launch
