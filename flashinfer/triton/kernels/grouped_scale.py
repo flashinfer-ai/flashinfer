@@ -41,18 +41,20 @@ def segment_scale_128x4_per_group_kernel(
     g_rows = tl.sum(tl.where(sel, hi - lo, 0), axis=0)
     g_block_start = tl.sum(tl.where(sel, block_end - blocks, 0), axis=0)
 
-    r = tl.arange(0, 128)
+    # Walk the destination words of each column group in memory order: word w of
+    # a 128-word group holds row r = (w % 4) * 32 + w // 4. Stores are then
+    # contiguous, and so are the loads of a group that starts on a 128-row block.
+    w = tl.arange(0, 128)
+    r = (w % 4) * 32 + w // 4
     c = col_tile * BLOCK_C + tl.arange(0, BLOCK_C)
     local = (dst_block - g_block_start) * 128 + r
     # local >= 0 and the clamp keep reads inside the source for a malformed m_indptr
     row_ok = in_range & (local >= 0) & (local < g_rows)
     s = tl.minimum(tl.maximum(g_lo + local, 0), src_rows - 1)
-    src_word = ((s // 128)[:, None] * num_col_words + c[None, :]) * 128 + (
+    src_word = ((s // 128)[None, :] * num_col_words + c[:, None]) * 128 + (
         (s % 32) * 4 + (s // 32) % 4
-    )[:, None]
-    dst_word = (dst_block * num_col_words + c[None, :]) * 128 + (
-        (r % 32) * 4 + (r // 32) % 4
-    )[:, None]
-    c_ok = c[None, :] < num_col_words
-    words = tl.load(src_ptr + src_word, mask=row_ok[:, None] & c_ok, other=0)
+    )[None, :]
+    dst_word = (dst_block * num_col_words + c[:, None]) * 128 + w[None, :]
+    c_ok = c[:, None] < num_col_words
+    words = tl.load(src_ptr + src_word, mask=row_ok[None, :] & c_ok, other=0)
     tl.store(dst_ptr + dst_word, words, mask=c_ok)
