@@ -321,15 +321,14 @@ class FP8MQATopKWrapper:
         Invalid prefixes set error bits 1, 2 or 4. Total-capacity bit 4 is
         checked when a layer runs with its bound K and stays set for the step.
         Read ``error`` and ``repair_error`` outside capture. Planning supports
-        capture after eager preparation. Keep both prefix tensors alive at
-        their captured addresses and update their values in place before
-        replay.
+        capture after eager preparation. Keep prefixes alive and unchanged
+        until the step's last run. For graph replay, update their values in
+        place at the captured addresses.
 
-        The prefixes are not copied: keep them alive and unchanged until the
-        step's last run, which may read them when it binds new K storage. The
-        ``"cutedsl"`` backend copies prefixes shorter than
-        ``max_batch_size + 1`` entries, because its compiled refresh reads the
-        full capacity extent.
+        The ``"cutedsl"`` backend stages prefixes shorter than
+        ``max_batch_size + 1`` entries. Both selective backends stage the pair
+        if either prefix is a lazy-negative view. Such a view must not alias
+        its own staging buffer from ``input_buffers()``.
 
         Parameters
         ----------

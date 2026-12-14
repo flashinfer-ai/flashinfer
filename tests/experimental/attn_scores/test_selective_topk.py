@@ -1628,205 +1628,117 @@ def test_native_head_accumulation_matches_rounded_fma_oracle(math_mode, dtype):
     check(replay)
 
 
-def test_module_retirement_is_deferred_during_caller_capture(monkeypatch):
-    """GC of a cyclic wrapper cannot unload its CUDA library during capture."""
+def _check_module_retirement(monkeypatch, collect):
+    """Collect a cyclic owner during capture, then drain it at an eager plan."""
     import gc
     import weakref
     from cutlass.cutlass_dsl.cuda_jit_executor import CudaDialectJitModule
-    from flashinfer.experimental.attn_scores import _topk_capacity as selective_capacity
+    from flashinfer.experimental.attn_scores import _topk_capacity as capacity
 
-    _blackwell()
+    rows, heads, keys = 64, 64, 1024
+    qo = torch.tensor([0, rows], device="cuda", dtype=torch.int32)
+    kv = torch.tensor([0, keys], device="cuda", dtype=torch.int32)
+    q = torch.ones((rows, heads, 128), device="cuda", dtype=torch.float8_e4m3fn)
+    k = torch.ones((keys, 128), device="cuda", dtype=torch.float8_e4m3fn)
+    weights = torch.ones((rows, heads), device="cuda")
+    scale = torch.ones(keys, device="cuda")
+    ends = keys - rows + torch.arange(1, rows + 1, device="cuda")
+
+    def make_wrapper():
+        return FP8MQATopKWrapper(
+            strategy="selective",
+            backend="cutedsl",
+            num_heads=heads,
+            max_context_length=keys,
+            max_chunk_size=rows,
+            max_batch_size=1,
+            device="cuda",
+        )
+
+    def plan_and_check(op):
+        op.plan(qo, kv)
+        ids = op.run(q, weights, k, k_scale=scale).long()
+        assert bool(((ids >= 0) & (ids < ends[:, None])).all())
+        ordered = ids.sort(1).values
+        assert not bool((ordered[:, 1:] == ordered[:, :-1]).any())
+        scores = k[ids, 0].float() * weights.sum(1)[:, None] * 128
+        torch.testing.assert_close(scores, torch.full_like(scores, 8192))
+        assert op.error.item() == op.repair_error.item() == 0
+
+    owner, successor = make_wrapper(), make_wrapper()
+    plan_and_check(owner)
+    plan_and_check(successor)
+    torch.cuda.synchronize()
     gc.collect()
-    enabled = gc.isenabled()
-    gc.disable()
-    calls = []
+    capacity._drain_deferred_metadata_modules()
+
+    # Compare live objects without keeping the owner alive or reusing a stale id.
+    owner_ref = weakref.ref(owner)
+    module_ref = weakref.ref(owner._capacity_plan._state._compiled.jit_module)
     original = CudaDialectJitModule.unload
+    unloads = []
 
     def observe(module):
         if module.cuda_library:
-            calls.append((id(module), torch.cuda.is_current_stream_capturing()))
+            if torch.cuda.is_current_stream_capturing():
+                unloads.append("during capture")
+            elif module is module_ref():
+                unloads.append("target")
         return original(module)
 
     monkeypatch.setattr(CudaDialectJitModule, "unload", observe)
+    sentinel = torch.zeros(1, device="cuda")
+    graph = torch.cuda.CUDAGraph()
+    cycle = [owner]
+    cycle.append(cycle)
+    del owner
+    enabled = gc.isenabled()
+    gc.disable()
     try:
-        rows, heads, keys = 64, 64, 1024
-        q = torch.ones((rows, heads, 128), device="cuda", dtype=torch.float8_e4m3fn)
-        k = torch.ones((keys, 128), device="cuda", dtype=torch.float8_e4m3fn)
-        weights = torch.ones((rows, heads), device="cuda")
-        scale = torch.ones(keys, device="cuda")
-        qo = torch.tensor([0, rows], device="cuda", dtype=torch.int32)
-        kv = torch.tensor([0, keys], device="cuda", dtype=torch.int32)
-
-        def build():
-            op = FP8MQATopKWrapper(
-                strategy="selective",
-                backend="cutedsl",
-                num_heads=heads,
-                max_context_length=keys,
-                max_chunk_size=rows,
-                max_batch_size=1,
-                device="cuda",
-            )
-            op.plan(qo, kv)
-            selected = op.run(q, weights, k, k_scale=scale)
-            ends = keys - rows + torch.arange(1, rows + 1, device="cuda")
-            ids = selected.long()
-            assert bool(((ids >= 0) & (ids < ends[:, None])).all())
-            ordered = ids.sort(1).values
-            assert not bool((ordered[:, 1:] == ordered[:, :-1]).any())
-            selected_scores = k[ids, 0].float() * weights.sum(1)[:, None] * 128
-            torch.testing.assert_close(
-                selected_scores, torch.full_like(selected_scores, 8192)
-            )
-            assert op.error.item() == op.repair_error.item() == 0
-            return op
-
-        op, successor = build(), build()
-        compiled = op._capacity_plan._state._compiled
-        module_id, module_ref = (
-            id(compiled.jit_module),
-            weakref.ref(compiled.jit_module),
-        )
-        owner_ref = weakref.ref(op)
-        gc.collect()  # Collect unrelated predecessors while the owner remains live.
-        cycle = [op]
-        cycle.append(cycle)
-        del op, compiled
-        sentinel = torch.zeros(1, device="cuda")
-        graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             del cycle
-            gc.collect()
+            collect()
+            assert owner_ref() is None
+            assert unloads == []
             sentinel.fill_(1)
-        assert owner_ref() is None
-        assert module_id in {
-            id(module) for module in selective_capacity._deferred_metadata_modules
-        }
-        assert not any(mid == module_id for mid, _ in calls)
-        graph.replay()
-        torch.cuda.synchronize()
-        assert sentinel.item() == 1
-        # A normal eager boundary drains deferred modules without changing scores.
-        successor.plan(qo, kv)
-        output = successor.run(q, weights, k, k_scale=scale)
-        ids = output.long()
-        assert bool(
-            (
-                (ids >= 0)
-                & (
-                    ids
-                    < keys - rows + torch.arange(1, rows + 1, device="cuda")[:, None]
-                )
-            ).all()
-        )
-        assert not bool((ids.sort(1).values[:, 1:] == ids.sort(1).values[:, :-1]).any())
-        selected_scores = k[ids, 0].float() * weights.sum(1)[:, None] * 128
-        torch.testing.assert_close(
-            selected_scores, torch.full_like(selected_scores, 8192)
-        )
-        assert (module_id, False) in calls
-        assert module_ref() is None or module_ref().is_unloaded()
-        assert not any(capturing for _, capturing in calls)
     finally:
         if enabled:
             gc.enable()
+
+    assert module_ref() in capacity._deferred_metadata_modules
+    assert unloads == []
+    plan_and_check(successor)
+    assert unloads == ["target"]
+    assert module_ref() is None or module_ref().is_unloaded()
+    graph.replay()
+    torch.cuda.synchronize()
+    assert sentinel.item() == 1
+
+
+def test_module_retirement_is_deferred_during_caller_capture(monkeypatch):
+    """GC of a cyclic wrapper cannot unload its CUDA library during capture."""
+    import gc
+
+    _blackwell()
+    _check_module_retirement(monkeypatch, gc.collect)
 
 
 def test_cross_thread_gc_defers_unload_until_plan(monkeypatch):
     """Another thread may collect a wrapper while the caller captures."""
     import gc
-    import threading
-    import weakref
-    from cutlass.cutlass_dsl.cuda_jit_executor import CudaDialectJitModule
-    from flashinfer.experimental.attn_scores._topk_capacity import (
-        _drain_deferred_metadata_modules,
-    )
+    from concurrent.futures import ThreadPoolExecutor
 
     _blackwell()
-    rows, heads, keys = 64, 64, 1024
-    qo = torch.tensor([0, rows], device="cuda", dtype=torch.int32)
-    kv = torch.tensor([0, keys], device="cuda", dtype=torch.int32)
-    options = dict(
-        strategy="selective",
-        num_heads=heads,
-        max_context_length=keys,
-        max_chunk_size=rows,
-        max_batch_size=1,
-        device="cuda",
-    )
-    owner = FP8MQATopKWrapper(**options)
-    successor = FP8MQATopKWrapper(**options)
-    owner.plan(qo, kv)
-    successor.plan(qo, kv)
-    q = torch.ones((rows, heads, 128), dtype=torch.float8_e4m3fn, device="cuda")
-    k = torch.ones((keys, 128), dtype=torch.float8_e4m3fn, device="cuda")
-    weights = torch.ones((rows, heads), device="cuda")
-    scale = torch.ones(keys, device="cuda")
-    result = owner.run(q, weights, k, k_scale=scale)
-    ends = keys - rows + torch.arange(1, rows + 1, device="cuda")
-    assert bool(((result >= 0) & (result < ends[:, None])).all())
-    assert not bool(
-        (result.sort(1).values[:, 1:] == result.sort(1).values[:, :-1]).any()
-    )
-    selected_scores = k[result.long(), 0].float() * weights.sum(1)[:, None] * 128
-    torch.testing.assert_close(selected_scores, torch.full_like(selected_scores, 8192))
-    torch.cuda.synchronize()
-    module = owner._capacity_plan._state._compiled.jit_module
-    module_id = id(module)
-    owner_ref = weakref.ref(owner)
-    original = CudaDialectJitModule.unload
-    calls = []
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        # Initialize the worker's CUDA context before the caller starts capture.
+        worker.submit(torch.cuda.set_device, torch.cuda.current_device()).result(
+            timeout=30
+        )
 
-    def observe(module):
-        if id(module) == module_id and module.cuda_library:
-            calls.append(torch.cuda.is_current_stream_capturing())
-        return original(module)
+        def collect():
+            worker.submit(gc.collect).result(timeout=30)
 
-    monkeypatch.setattr(CudaDialectJitModule, "unload", observe)
-    gc.collect()
-    _drain_deferred_metadata_modules()
-    enabled = gc.isenabled()
-    gc.disable()
-    cycle = [owner]
-    cycle.append(cycle)
-    holder = [cycle]
-    del owner, cycle, module
-    ready, start, done = threading.Event(), threading.Event(), threading.Event()
-
-    def worker():
-        torch.cuda.set_device(0)
-        ready.set()
-        start.wait()
-        try:
-            holder.clear()
-            gc.collect()
-        finally:
-            done.set()
-
-    thread = threading.Thread(target=worker)
-    thread.start()
-    assert ready.wait(30)
-    graph, stream = torch.cuda.CUDAGraph(), torch.cuda.Stream()
-    sentinel = torch.zeros(1, device="cuda")
-    try:
-        with torch.cuda.stream(stream):
-            graph.capture_begin()
-            start.set()
-            assert done.wait(30)
-            assert owner_ref() is None
-            assert calls == []
-            sentinel.fill_(1)
-            graph.capture_end()
-        successor.plan(qo, kv)
-        assert calls == [False]
-        graph.replay()
-        torch.cuda.synchronize()
-        assert sentinel.item() == 1
-    finally:
-        start.set()
-        thread.join(timeout=30)
-        if enabled:
-            gc.enable()
+        _check_module_retirement(monkeypatch, collect)
 
 
 def test_shared_mxfp4_filter_graph_matches_oracle():
