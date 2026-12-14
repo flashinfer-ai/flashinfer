@@ -23,7 +23,6 @@ from cutlass import BFloat16, Float32, Int32, Int64, Uint8, Uint32
 from cutlass.experimental import primitives as prims
 
 from .config import (
-    LAZY_REBASE_MARGIN_LOG2,
     MB_CLC,
     MB_CLC_GO,
     MB_O_EMPTY,
@@ -592,7 +591,7 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
                                     m_log2 = t_max_log2
                                     has_valid_mass = cutlass.Boolean(True)
                                 elif t_max_log2 > m_log2 + Float32(
-                                    LAZY_REBASE_MARGIN_LOG2
+                                    cfg.rebase_margin_log2
                                 ):
                                     alpha = cute.math.exp2(
                                         m_log2 - t_max_log2, fastmath=True
@@ -1073,7 +1072,7 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
                                     m_log2 = t_max_log2
                                     has_valid_mass = cutlass.Boolean(True)
                                 elif t_max_log2 > m_log2 + Float32(
-                                    LAZY_REBASE_MARGIN_LOG2
+                                    cfg.rebase_margin_log2
                                 ):
                                     alpha = cute.math.exp2(
                                         m_log2 - t_max_log2, fastmath=True
@@ -1437,7 +1436,7 @@ def q_token_kv_block_nvfp4_tcgen05_kernel(
                             if not has_valid_mass:
                                 m_log2 = t_max_log2
                                 has_valid_mass = cutlass.Boolean(True)
-                            elif t_max_log2 > m_log2 + Float32(LAZY_REBASE_MARGIN_LOG2):
+                            elif t_max_log2 > m_log2 + Float32(cfg.rebase_margin_log2):
                                 alpha = cute.math.exp2(
                                     m_log2 - t_max_log2, fastmath=True
                                 )

@@ -185,6 +185,7 @@ class Nvfp4PrimsConfig:
     # True for the dynamic Cluster-DSMEM split-KV specialization (launched with
     # runtime cluster=(runtime_splits, 1, 1) for all S in {2..8, 16}).
     use_cluster_dsmem: bool = False
+    rebase_margin_log2: float = LAZY_REBASE_MARGIN_LOG2
 
     @property
     def subpages_per_page(self) -> int:
@@ -351,7 +352,7 @@ def supports_nvfp4_prims(
     """
     from ...decode.kernel.device.kv_transform import has_direct_bf16_fp4_fp8_cvt
 
-    if not has_direct_bf16_fp4_fp8_cvt():
+    if cfg.fp32_partial_o or not has_direct_bf16_fp4_fp8_cvt():
         return False
     heads_q_per_kv = compile_spec.num_qo_heads // compile_spec.num_kv_heads
     if not (
@@ -433,6 +434,11 @@ def make_nvfp4_prims_config(compile_spec: Any, cfg: Any) -> Nvfp4PrimsConfig:
             int(cfg.flat_native_kv_num_heads) if cfg.use_flat_native_kv_tma else 1
         ),
         sm_count=sm_count,
+        rebase_margin_log2=(
+            LAZY_REBASE_MARGIN_LOG2
+            if cfg.softmax_rescale_threshold_log2 is None
+            else cfg.softmax_rescale_threshold_log2
+        ),
         storage_page_size=int(cfg.effective_storage_tokens_per_page),
         is_nhd_kv=(
             compile_spec.kv_cache_layout == "NHD" and int(compile_spec.num_kv_heads) > 1

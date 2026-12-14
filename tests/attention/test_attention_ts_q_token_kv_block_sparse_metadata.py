@@ -338,6 +338,8 @@ def test_q_token_kv_block_sparse_wrapper_matches_plan_run_grammar() -> None:
         "group_size",
         "packed_query",
         "split_kv",
+        "fp32_partial_o",
+        "strict_softmax_max",
         "share_pattern_across_kv_heads",
         "count_current_block_in_topk",
         "balanced_scheduler",
@@ -7616,3 +7618,251 @@ def test_q_token_kv_block_sparse_scalar_max_workspace_and_shared_tail() -> None:
             assert meta_end <= state_begin
             for partial in (v.partial_o, v.partial_stats):
                 assert partial.data_ptr() + partial.nbytes <= state_begin
+
+
+def test_qtoken_precision_planning(monkeypatch):
+    """Inspect the real planner and both cache keys without a CUDA launch."""
+    from contextlib import nullcontext
+
+    from flashinfer.attention.prims_ts.variants.decode.kernel import config
+    from flashinfer.attention.prims_ts.variants.q_token_kv_block_sparse_metadata import (
+        prims,
+    )
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (10, 3))
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    monkeypatch.setattr(
+        config, "get_max_active_clusters_for_cluster_size", lambda size: 152
+    )
+    monkeypatch.setattr(decode_launch, "get_device_sm_count", lambda device: 148)
+    monkeypatch.setattr("flashinfer.utils.get_device_sm_count", lambda device: 148)
+    # Avoid retaining a mock-device plan in the process-wide policy cache.
+    resolve = decode_launch.resolve_decode_launch_spec.__wrapped__
+    kwargs = dict(
+        device_index=0,
+        batch_size=2,
+        num_qo_heads=16,
+        num_kv_heads=2,
+        head_dim=256,
+        page_size=4,
+        max_kv_len=2052,
+        seq_len_q=1,
+        q_dtype_key="bfloat16",
+        k_dtype_key="float4_e2m1fn",
+        v_dtype_key="float4_e2m1fn",
+        out_dtype_key="bfloat16",
+        kv_layout="HND",
+        mask_type="causal",
+        packed_query=False,
+        window_left=-1,
+        storage_page_size=64,
+        use_q_token_kv_block_sparse_route=True,
+    )
+    plain = resolve(**kwargs)
+    wide = resolve(**kwargs, fp32_partial_o=True)
+    assert not plain.config.fp32_partial_o
+    assert wide.config.fp32_partial_o and not wide.config.runtime_split_kv
+    assert not decode_launch.uses_nvfp4_prims_scratch(wide.config, 256)
+    assert "fp32_partial_o" not in dict(plain.config.compile_signature())
+    assert dict(wide.config.compile_signature())["fp32_partial_o"]
+    cs = decode_launch.make_decode_compile_spec(
+        wide,
+        device_index=0,
+        num_qo_heads=16,
+        num_kv_heads=2,
+        head_dim=256,
+        page_size=4,
+        q_dtype_key="bfloat16",
+        k_dtype_key="float4_e2m1fn",
+        v_dtype_key="float4_e2m1fn",
+        out_dtype_key="bfloat16",
+    )
+    assert not prims.supports_nvfp4_prims(cs, wide.config)
+    assert dict(decode_launch.decode_reducer_compile_spec(cs).config_items)[
+        "fp32_partial_o"
+    ]
+    exact = dataclasses.replace(wide.config, softmax_rescale_threshold_log2=0.0)
+    assert exact.softmax_anchor_headroom_log2 == 0.0
+    assert exact.compile_signature() != wide.config.compile_signature()
+    direct = dataclasses.replace(plain.config, softmax_rescale_threshold_log2=0.0)
+    assert prims.make_nvfp4_prims_config(cs, direct).rebase_margin_log2 == 0.0
+    for override in (
+        {"seq_len_q": 8},
+        {"split_kv": False},
+        {"num_kv_heads": 1},
+        {"storage_page_size": 16},
+        {"packed_query": True},
+        {"share_pattern_across_kv_heads": False},
+    ):
+        with pytest.raises(ValueError, match="fp32_partial_o"):
+            resolve(**(kwargs | override), fp32_partial_o=True)
+
+    for flag in ("fp32_partial_o", "strict_softmax_max"):
+        for op in (
+            QTokenKvBlockSparsePagedTSWrapper.plan,
+            q_token_kv_block_sparse_attention_with_paged_kv_cache,
+        ):
+            assert inspect.signature(op).parameters[flag].default is False
+
+
+def test_qtoken_partial_storage_does_not_change_stats():
+    args = (((2, 2, 16, 8, 256), (2, 2, 16, 8), (1, 1, 1)), torch.bfloat16)
+    opts = dict(use_separate_reduction_kernel=True, use_split_kv=True)
+    regular = decode_launch.make_decode_workspace_layout(*args, **opts)
+    wide = decode_launch.make_decode_workspace_layout(
+        *args, **opts, fp32_partial_o=True
+    )
+    assert wide.partial_o.dtype == torch.float32
+    assert regular.partial_o.dtype == torch.bfloat16
+    assert wide.partial_stats.dtype == regular.partial_stats.dtype == torch.float32
+    assert wide.total_bytes - regular.total_bytes == 2 * 2 * 16 * 8 * 256 * 2
+    with pytest.raises(ValueError, match="separate reduction"):
+        decode_launch.make_decode_workspace_layout(
+            *args, use_separate_reduction_kernel=False, fp32_partial_o=True
+        )
+
+
+@_REQUIRES_PRIMS_TS_ATTENTION
+@pytest.mark.parametrize(
+    ("group", "split", "mixed_strides"),
+    [(1, True, False), (1, True, True), (1, False, False), (8, False, True)],
+)
+def test_qtoken_nvfp4_precision_graph(group, split, mixed_strides):
+    """Retain the planned ABI while the physical page order changes."""
+    if torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("FP32 partial output requires SM103")
+    rng = torch.Generator(device="cuda").manual_seed(97)
+    shape = (33, 2, 64)
+    k, v = [
+        torch.randint(
+            0, 256, (*shape, 128), generator=rng, device="cuda", dtype=torch.uint8
+        )
+        for _ in range(2)
+    ]
+    ks, vs = [
+        (torch.rand((*shape, 16), generator=rng, device="cuda") * 0.15 + 0.05).to(
+            torch.float8_e4m3fn
+        )
+        for _ in range(2)
+    ]
+    if mixed_strides:
+        k, v, ks = (x.transpose(1, 2).contiguous().transpose(1, 2) for x in (k, v, ks))
+    sf = (ks, _interleave_v_scale_factors(vs))
+    rows = 2 * group
+    q = torch.randn((rows, 16, 256), generator=rng, device="cuda", dtype=torch.bfloat16)
+    indptr = None
+    if group == 1:
+        q = q.view(2, 1, 1, 16, 256)
+    else:
+        indptr = torch.tensor([0, group, rows], device="cuda", dtype=torch.int32)
+    table = torch.arange(33, device="cuda", dtype=torch.int32).repeat(2, 1)
+    indices = torch.arange(512, device="cuda", dtype=torch.int32).repeat(rows, 1)
+    requests = torch.zeros(rows, dtype=torch.int32, device="cuda")
+    lengths = [2048, 2050] if group == 1 else list(range(2049 - rows, 2049))
+    positions = torch.tensor(lengths, dtype=torch.int32, device="cuda") - 1
+    fixed_lengths = None
+    if group == 1 and not mixed_strides:
+        fixed_lengths = positions + 1
+        requests, positions = None, None
+    out = torch.empty_like(q)
+    wrapper = QTokenKvBlockSparsePagedTSWrapper()
+    opts = dict(
+        block_topk=512,
+        max_seq_len_kv=2112,
+        group_size=group,
+        split_kv=split,
+        fp32_partial_o=split,
+    )
+    size = get_q_token_kv_block_sparse_workspace_size(
+        q, k, table, qo_indptr=indptr, **opts
+    )
+    assert size == get_q_token_kv_block_sparse_workspace_size(
+        2,
+        16,
+        2,
+        256,
+        64,
+        device=q.device,
+        q_dtype=q.dtype,
+        kv_dtype=k.dtype,
+        packed_query=group > 1,
+        **opts,
+    )
+    if split:
+        assert size <= get_q_token_kv_block_sparse_max_workspace_size(
+            2,
+            2,
+            16,
+            2,
+            256,
+            64,
+            block_topk=512,
+            max_seq_len_kv=2112,
+            q_dtype=q.dtype,
+            kv_dtype=k.dtype,
+            packed_query=False,
+            group_sizes=(1,),
+            split_kv=True,
+            fp32_partial_o=True,
+            device=q.device,
+        )
+    mem = torch.zeros(size, dtype=torch.uint8, device="cuda")
+    wrapper.plan(
+        2,
+        16,
+        2,
+        256,
+        4,
+        64,
+        device=q.device,
+        workspace_buffer=mem,
+        q_dtype=q.dtype,
+        kv_dtype=k.dtype,
+        packed_query=group > 1,
+        strict_softmax_max=True,
+        **opts,
+    )
+
+    def run():
+        return wrapper.run(
+            q,
+            (k, v),
+            table,
+            indices,
+            requests,
+            positions,
+            kv_scale_factors=sf,
+            seq_lens=fixed_lengths,
+            qo_indptr=indptr,
+            out=out,
+        )
+
+    def check():
+        cache = []
+        for payload, scales in ((k, ks), (v, vs)):
+            pages = dequantize_nvfp4_reference(payload, scales)[table[0].long()]
+            cache.append(pages.transpose(1, 2).reshape(-1, 2, 256).double())
+        for i, n in enumerate(lengths):
+            keys, values = (x[:n].repeat_interleave(8, dim=1) for x in cache)
+            logits = (
+                torch.einsum("hd,nhd->hn", q.view(rows, 16, 256)[i].double(), keys) / 16
+            )
+            ref = torch.einsum("hn,nhd->hd", logits.softmax(-1), values)
+            assert torch.linalg.vector_norm(
+                out.view(rows, 16, 256)[i].double() - ref
+            ) < 0.01 * torch.linalg.vector_norm(ref)
+
+    run()
+    plan = wrapper.prepared_plan.attention_plan
+    assert (plan.compiled_reducer is not None) == split
+    if split:
+        part = plan.workspace.partial_o
+        assert part.dtype == plan.workspace.partial_stats.dtype == torch.float32
+        assert (part[:, :, :2] != part[:, :, :2].bfloat16().float()).any()
+    check()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    table.copy_(table.flip(1))
+    graph.replay()
+    check()

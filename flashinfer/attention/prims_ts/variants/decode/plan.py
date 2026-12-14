@@ -186,6 +186,8 @@ def prepare_batch_decode_plan(
     use_q_token_kv_block_sparse_route: bool = False,
     use_pdl: bool = False,
     split_kv: bool = True,
+    fp32_partial_o: bool = False,
+    strict_softmax_max: bool = False,
     direct_q1_inputs: tuple[Optional[torch.Tensor], ...] = (),
     direct_q1_max_model_len: Optional[int] = None,
     direct_q1_sparse_block_size: int = 4,
@@ -343,10 +345,30 @@ def prepare_batch_decode_plan(
         and v_cache.is_contiguous()
         and int(k_cache.shape[0]) * storage_page_size * num_kv_heads < (1 << 31)
     )
+    if not isinstance(strict_softmax_max, bool):
+        raise TypeError("strict_softmax_max must be a bool")
+    if not isinstance(fp32_partial_o, bool):
+        raise TypeError("fp32_partial_o must be a bool")
+    if fp32_partial_o and (nvfp4_interleaved_kv or direct_q1_sparse_block_size != 4):
+        raise ValueError("fp32_partial_o requires separate scales and 4-token blocks")
     spec = resolve_decode_launch_spec(
         *policy_args,
         use_attention_sinks=use_attention_sinks,
+        fp32_partial_o=fp32_partial_o,
     )
+    if strict_softmax_max:
+        if not (
+            use_q_token_kv_block_sparse_route
+            and spec.config.uses_keeps_transformed_kv
+            and spec.config.use_nvfp4_kv
+            and head_dim == 256
+            and query.dtype == out_dtype == torch.bfloat16
+        ):
+            raise ValueError("strict_softmax_max requires D256 BF16 Q/O and NVFP4 KV")
+        # Geometry is unchanged. Do not mutate the shared launch spec.
+        spec = replace(
+            spec, config=replace(spec.config, softmax_rescale_threshold_log2=0.0)
+        )
     if balanced_scheduler is not False and (
         use_q_token_kv_block_sparse_route
         and packed_query
@@ -435,6 +457,7 @@ def prepare_batch_decode_plan(
         use_separate_reduction_kernel=spec.config.use_separate_reduction_kernel,
         use_split_kv=spec.config.use_split_kv,
         scratch_reserve=spec.scratch_reserve,
+        fp32_partial_o=spec.config.fp32_partial_o,
     )
     validate_workspace_buffer(
         workspace_buffer,

@@ -2140,6 +2140,8 @@ def _make_prims_ts_q_token_kv_block_sparse_trace(
     max_seq_len_kv: int = 1,
     planned_group_size: int = 1,
     split_kv: bool = True,
+    fp32_partial_o: bool = False,
+    strict_softmax_max: bool = False,
     count_current_block_in_topk: bool = True,
 ) -> TraceTemplate:
     separate_nvfp4 = kv_abi == "nvfp4"
@@ -2271,6 +2273,8 @@ def _make_prims_ts_q_token_kv_block_sparse_trace(
                 "kv_block_size": Scalar("int32", optional=True),
                 "mask_type": Scalar("string", optional=True),
                 "split_kv": Scalar("bool", optional=True),
+                "fp32_partial_o": Scalar("bool", optional=True),
+                "strict_softmax_max": Scalar("bool", optional=True),
                 "share_pattern_across_kv_heads": Scalar("bool", optional=True),
                 "count_current_block_in_topk": Scalar("bool", optional=True),
                 "enable_pdl": Scalar("bool", optional=True),
@@ -2312,6 +2316,10 @@ def _make_prims_ts_q_token_kv_block_sparse_trace(
     abi_tag = f"{q_tag}_q_{kv_abi}_kv"
     out_tag = f"_{out_dtype}" if out_dtype else ""
     split_tag = "_no_split" if (bound and not split_kv) else ""
+    if bound and fp32_partial_o:
+        split_tag += "_fp32_partial_o"
+    if bound and strict_softmax_max:
+        split_tag += "_strict_max"
     cur_tag = "_excl_cur" if (bound and not count_current_block_in_topk) else ""
     prefix = (
         f"prims_ts_q_token_kv_block_sparse_{'wrapper_' if bound else ''}"
@@ -2582,6 +2590,8 @@ def prims_ts_q_token_kv_block_sparse_wrapper_trace_dispatch(**kwargs):
         max_seq_len_kv=int(config.max_seq_len_kv),
         planned_group_size=int(config.group_size),
         split_kv=bool(config.split_kv),
+        fp32_partial_o=bool(config.fp32_partial_o),
+        strict_softmax_max=bool(config.strict_softmax_max),
         count_current_block_in_topk=bool(config.count_current_block_in_topk),
     )
     return _prims_ts_scale_trace(

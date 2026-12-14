@@ -970,6 +970,8 @@ class FmhaDecodeConfig:
     # Compile-time attention-mask selection. Public APIs normalize the string
     # names in MASK_TYPES to the integer constants used by CuTe DSL branches.
     mask_type: int = DENSE
+    # Keep normalized split outputs in FP32 until the standalone reduction.
+    fp32_partial_o: bool = False
 
     @property
     def acc_dtype_bytes(self) -> int:
@@ -2448,6 +2450,37 @@ class FmhaDecodeConfig:
         return self.use_cluster_smem_reduction and self.can_use_cluster_smem_reduction
 
     @property
+    def supports_fp32_partial_o(self) -> bool:
+        """Whether both ends of the split workspace support FP32 output rows.
+
+        The single-CTA reducer merges in registers. Cluster reducers publish
+        another 16-bit intermediate through shared memory.
+        """
+        return (
+            self.uses_keeps_transformed_kv
+            and self.uses_q_token_kv_block_sparse_page_route
+            and self.uses_nvfp4_scale_tensors
+            and self.use_bf16_q
+            and self.use_bf16_output
+            and self.quant_output is None
+            and self.headdim == 256
+            and self.heads_q_per_kv == 8
+            and self.max_seq_len_q == 1
+            and self.shares_sparse_pattern
+            and self.num_tokens_per_page == 4
+            and self.effective_storage_tokens_per_page == 64
+            and self.tile_size_q == 64
+            and self.tile_size_kv == 128
+            and self.num_insts_kv == 1
+            and self.has_valid_split_kv_fanout
+            and self.max_splits_kv <= 16
+            and self.use_separate_reduction_kernel
+            and not self.runtime_split_kv
+            and not self.use_cluster_smem_reduction
+            and self.parallel_reduction_cluster_size == 1
+        )
+
+    @property
     def supports_grouped_keeps(self) -> bool:
         """Whether a validated config uses a qualified grouped-Keeps recipe."""
         if self.tile_size_kv == 256:
@@ -2909,12 +2942,12 @@ class FmhaDecodeConfig:
     def use_bf16_separate_partial_o(self) -> bool:
         """Whether normalized separate-GMEM partial O uses BF16 storage.
 
-        FP16 output keeps FP16 partials to preserve its mantissa/error
-        envelope. BF16 and FP8 output use BF16 partials for the wider range,
+        Unless FP32 partials are requested, FP16 output keeps FP16 partials
+        and BF16 and FP8 output use BF16 partials for the wider range,
         as does a quantized output: its partials carry ``output_scale``, which
         must not overflow an FP16 carrier before the block scale is chosen.
         """
-        return (
+        return not self.fp32_partial_o and (
             self.use_bf16_output or self.use_fp8_output or self.quant_output is not None
         )
 
@@ -3798,6 +3831,13 @@ class FmhaDecodeConfig:
             config_field.name: getattr(self, config_field.name)
             for config_field in fields(self)
         }
+        if not self.fp32_partial_o:
+            # Preserve existing specializations for the default partial dtype.
+            del items["fp32_partial_o"]
+        elif not self.supports_fp32_partial_o:
+            raise ValueError(
+                "FP32 partial outputs require a supported split-KV profile"
+            )
         if not self.fixed_seqlen:
             policy = replace(self, fixed_seqlen=True)
             for name in LENGTH_DERIVED_FIELDS:
