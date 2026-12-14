@@ -47,6 +47,7 @@ from cutlass.cute.arch import griddepcontrol_launch_dependents, griddepcontrol_w
 from flashinfer.gemm.kernels.epilogue_utils import (
     epilogue_tma_store_with_alpha,
     epilogue_with_alpha,
+    tcgen05_fence,
 )
 
 
@@ -1257,6 +1258,9 @@ class Sm103BlockScaledPersistentDenseGemmKernel:
                         # delay the acc acquire to ublock tmem
                         if is_first_iteration:
                             acc_pipeline.producer_acquire(acc_producer_state)
+                            # The epilogue released this stage after its tcgen05.ld:
+                            # order the next tcgen05.mma after the wait.
+                            tcgen05_fence(before=False)
                             is_first_iteration = False
 
                         # MMA0
