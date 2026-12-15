@@ -24,23 +24,32 @@ from ....batch_invariant import canon, jit
 from .. import pdl
 from ....batch_invariant.quantization.cute_ext import CuteF32
 from ....batch_invariant.quantization.layout import sanitize_symbol_name
-from cudnn.quantize.batch_invariant.nvfp4_kernel import (
-    VEC_BYTES,
-    NvFP4QuantKernel,
-    _CutePeers,
-    _Loader,
-    _predicate,
-    _quantize_block,
-    _Span,
-    _tiled_copy,
-)
-from cudnn.quantize.batch_invariant.nvfp4_schedule import (
-    BLOCK,
-    LANES,
-    SF_COL_TILE,
-    QuantConfig,
-)
-from cudnn.quantize.batch_invariant.nvfp4_spec import PER_TOKEN, row_scale_chain
+from ....batch_invariant.support import unsupported
+
+try:
+    from cudnn.quantize.batch_invariant.nvfp4_kernel import (
+        VEC_BYTES,
+        NvFP4QuantKernel,
+        _CutePeers,
+        _Loader,
+        _predicate,
+        _quantize_block,
+        _Span,
+        _tiled_copy,
+    )
+    from cudnn.quantize.batch_invariant.nvfp4_schedule import (
+        BLOCK,
+        LANES,
+        SF_COL_TILE,
+        QuantConfig,
+    )
+    from cudnn.quantize.batch_invariant.nvfp4_spec import PER_TOKEN, row_scale_chain
+except (ImportError, NotImplementedError) as _exc:
+    raise unsupported(
+        "moe.nvfp4",
+        f"the installed nvidia-cudnn-frontend runtime ({_exc})",
+        "nvidia-cudnn-frontend>=1.36.0 with cudnn.quantize.batch_invariant support",
+    ) from _exc
 
 MODULE = "batch_invariant_moe_nvfp4_quant"
 

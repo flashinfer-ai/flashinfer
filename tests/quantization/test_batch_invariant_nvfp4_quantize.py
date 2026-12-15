@@ -1610,6 +1610,26 @@ def test_nvfp4_provider_capability_and_legacy_signature_guards(monkeypatch):
             batch_invariant=True,
         )
 
+    # Missing cudnn.quantize.batch_invariant in MoE quant_nvfp4 also translates to BatchInvariantUnsupportedError.
+    import importlib
+    import sys
+
+    saved = {
+        k: sys.modules.pop(k)
+        for k in list(sys.modules)
+        if k == "flashinfer.fused_moe.batch_invariant.blocks.quant_nvfp4"
+        or k.startswith("cudnn.quantize.batch_invariant")
+    }
+    sys.modules["cudnn.quantize.batch_invariant.nvfp4_kernel"] = None
+    try:
+        with pytest.raises(bi.BatchInvariantUnsupportedError, match="moe.nvfp4"):
+            importlib.import_module(
+                "flashinfer.fused_moe.batch_invariant.blocks.quant_nvfp4"
+            )
+    finally:
+        sys.modules.pop("cudnn.quantize.batch_invariant.nvfp4_kernel", None)
+        sys.modules.update(saved)
+
 
 @needs_device
 def test_nvfp4_provider_dispatcher_and_const_cache_parity():
