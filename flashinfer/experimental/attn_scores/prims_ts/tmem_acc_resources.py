@@ -414,19 +414,49 @@ class TmemAccResource(MemoryResource):
         # TMEM address = (lane << 16) | column.
         return col + ((cute.arch.warp_idx() % 4) * Int32(WARP_SIZE) << 16)
 
+    @cute.jit
+    def _load_stage_scales(self, stage_info: StageInfo):
+        cfg = self.cfg
+        per_block = cfg.eager_scales_per_block
+        if cutlass.const_expr(cfg.k_scale_load_role == "load"):
+            return cutlass.vector.full(
+                [cfg.blocks_per_epi_wg * per_block], 0.0, Float32
+            )
+        values = []
+        for block in cutlass.range_constexpr(cfg.blocks_per_epi_wg):
+            scale = self.sf_k.read_scale(stage_info, block=block, acquire=True)
+            if cutlass.const_expr(per_block == 1):
+                values.append(scale)
+            else:
+                values.extend(Float32(scale[k]) for k in range(per_block))
+        return cutlass.Vector.from_elements(tuple(values), Float32)
+
     @consumer_work(returns=(fragment, stage_scales))
     @cute.jit
     def load_stage(self, stage_info: StageInfo):
-        """Eager drain: every block's accumulator values and MMA-owned scales,
-        ready to release.
+        """Eager drain: snapshot MMA-owned scales and every block's accumulator
+        values into registers so the accumulator can release before head math.
 
-        Block-major, ``cfg.eager_block_values`` values per block: the row-wise
-        drain's columns, or the query-interleaved drain's top and bottom
-        16-value loads per 32-column group. All loads issue back to back
-        and complete under one wait::ld before their registers are packed.
-        Scales use acquire loads because the stage's empty arrive follows.
+        Called after waiting on the accumulator full barrier. Block-major,
+        ``cfg.eager_block_values`` values per block: the row-wise drain's
+        columns, or the query-interleaved drain's top and bottom 16-value loads
+        per 32-column group. When ``blocks_per_epi_wg == 1`` and
+        ``queries_per_epi_wg > 1``, MMA-owned scales are read first with CTA
+        acquire order before ``tcgen05.ld``: in SASS, issuing the scale ``LDS``
+        after ``tcgen05.wait::ld`` collides with live multi-query fragment
+        registers and delays ``SYNCS.ARRIVE`` past head reduction, whereas
+        multi-block stages would serialize two acquire loads before the first
+        TMEM load. All TMEM loads issue back to back and complete under one
+        ``tcgen05.wait::ld`` before packing; the caller must follow with
+        ``fence_reads()`` (``tcgen05.fence::before_thread_sync``) and
+        ``release()`` on the accumulator empty barrier.
         """
         cfg = self.cfg
+        snapshot_scales_first = cutlass.const_expr(
+            cfg.blocks_per_epi_wg == 1 and cfg.queries_per_epi_wg > 1
+        )
+        if cutlass.const_expr(snapshot_scales_first):
+            scales = self._load_stage_scales(stage_info)
         prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
         chunks = []
         for block in cutlass.range_constexpr(cfg.blocks_per_epi_wg):
@@ -437,19 +467,7 @@ class TmemAccResource(MemoryResource):
                 ):
                     for half in cutlass.range_constexpr(2):
                         # A 16x256b x4 load gives each thread 16 values.
-                        chunks.append(
-                            (
-                                16,
-                                prims.tcgen05_ld(
-                                    _tmem_load_shape(cfg),
-                                    prims.make_tmem_ptr(
-                                        lanes + Int32((half * 16 << 16) + 32 * g),
-                                        Float32,
-                                    ),
-                                    num=4,
-                                ),
-                            )
-                        )
+                        chunks.append((16, _load_qi_half(cfg, lanes, g, half)))
             else:
                 for first in cutlass.range_constexpr(
                     0, cfg.cols_per_epi_wg, cfg.tmem_ld_width
@@ -457,32 +475,32 @@ class TmemAccResource(MemoryResource):
                     chunks.append(
                         (
                             min(cfg.tmem_ld_width, cfg.cols_per_epi_wg - first),
-                            prims.tcgen05_ld(
-                                prims.Tcgen05LdStShape.SHAPE_32X32B,
-                                prims.make_tmem_ptr(lanes + Int32(first), Float32),
-                                num=cfg.tmem_chunk_cols(first),
-                            ),
+                            _load_row_chunk(cfg, lanes + Int32(first), first),
                         )
                     )
         prims.tcgen05_wait(kind=prims.Tcgen05Wait.LOAD)
         fragment = cutlass.Vector.from_elements(
             tuple(Float32(acc[i]) for used, acc in chunks for i in range(used)), Float32
         )
-        per_block = cfg.eager_scales_per_block
-        if cutlass.const_expr(cfg.k_scale_load_role == "load"):
-            scales = cutlass.vector.full(
-                [cfg.blocks_per_epi_wg * per_block], 0.0, Float32
-            )
-        else:
-            values = []
-            for block in cutlass.range_constexpr(cfg.blocks_per_epi_wg):
-                scale = self.sf_k.read_scale(stage_info, block=block, acquire=True)
-                if cutlass.const_expr(per_block == 1):
-                    values.append(scale)
-                else:
-                    values.extend(Float32(scale[k]) for k in range(per_block))
-            scales = cutlass.Vector.from_elements(tuple(values), Float32)
+        if cutlass.const_expr(not snapshot_scales_first):
+            scales = self._load_stage_scales(stage_info)
         return fragment, scales
+
+
+def _load_row_chunk(cfg, address, first):
+    return prims.tcgen05_ld(
+        prims.Tcgen05LdStShape.SHAPE_32X32B,
+        prims.make_tmem_ptr(address, Float32),
+        num=cfg.tmem_chunk_cols(first),
+    )
+
+
+def _load_qi_half(cfg, lanes, group, half):
+    return prims.tcgen05_ld(
+        _tmem_load_shape(cfg),
+        prims.make_tmem_ptr(lanes + Int32((half * 16 << 16) + 32 * group), Float32),
+        num=4,
+    )
 
 
 def _tmem_load_shape(cfg):
@@ -582,29 +600,6 @@ def _drain_rows(
                 emit(query, scores[query])
 
 
-def _drain_fragment(cfg, fragment, base, scale, weights, emit, doubled, alu_slot=True):
-    """Reduce an eager drain's register fragment in the chunk drain's order.
-
-    The four partial sums and ascending head order match ``_drain_row_chunks``,
-    so both drains produce the same bits.
-    """
-    sums = (Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0))
-    score = Float32(0.0)
-    for n in range(0, cfg.cols_per_epi_wg, 4):
-        if n % cfg.num_heads == 0:
-            sums = (Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0))
-        sums = _accumulate_heads(
-            cfg, fragment, base + n, weights, n, sums, doubled, alu_slot=alu_slot
-        )
-        if (n + 4) % cfg.num_heads == 0:
-            s0, s1, s2, s3 = sums
-            x, y = cute.arch.add_packed_f32x2((s0, s1), (s2, s3))
-            score = Float32(x + y) * Float32(scale)
-            if cutlass.const_expr(emit is not None):
-                emit(n // cfg.num_heads, score)
-    return score
-
-
 def _drain_row_chunks(
     cfg, lanes, scale, weights, emit, doubled, fragment=None, base=0, alu_slot=True
 ):
@@ -614,41 +609,30 @@ def _drain_row_chunks(
     SASS overlaps the prefetched load with completed-row stores in chunk mode;
     stage mode defers completion until the accumulator stage's final fence.
     """
-    if cutlass.const_expr(fragment is not None):
-        score = _drain_fragment(
-            cfg, fragment, base, scale, weights, emit, doubled, alu_slot
-        )
-        if cutlass.const_expr(emit is None):
-            return score
-        return
-    width = cfg.tmem_ld_width
-    # Padding the MMA does not widen the logical head reduction.
     columns = cfg.cols_per_epi_wg
-    next_acc = prims.tcgen05_ld(
-        prims.Tcgen05LdStShape.SHAPE_32X32B,
-        prims.make_tmem_ptr(lanes, Float32),
-        num=cfg.tmem_chunk_cols(0),
-    )
-    if cutlass.const_expr(cfg.tmem_ld_wait == "chunk"):
-        prims.tcgen05_wait(kind=prims.Tcgen05Wait.LOAD)
+    if cutlass.const_expr(fragment is not None):
+        width = columns
+        next_acc = fragment
+    else:
+        width = cfg.tmem_ld_width
+        next_acc = _load_row_chunk(cfg, lanes, 0)
+        if cutlass.const_expr(cfg.tmem_ld_wait == "chunk"):
+            prims.tcgen05_wait(kind=prims.Tcgen05Wait.LOAD)
     sums = (Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0))
     score = Float32(0.0)
     for first in range(0, columns, width):
         acc = next_acc
         if cutlass.const_expr(first + width < columns):
-            next_acc = prims.tcgen05_ld(
-                prims.Tcgen05LdStShape.SHAPE_32X32B,
-                prims.make_tmem_ptr(lanes + Int32(first + width), Float32),
-                num=cfg.tmem_chunk_cols(first + width),
-            )
+            next_acc = _load_row_chunk(cfg, lanes + Int32(first + width), first + width)
         for j in range(0, min(width, columns - first), 4):
             n = first + j
-            if n % cfg.num_heads == 0:
+            if cutlass.const_expr(n % cfg.num_heads == 0):
                 sums = (Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0))
+            offset = base + j if cutlass.const_expr(fragment is not None) else j
             sums = _accumulate_heads(
-                cfg, acc, j, weights, n, sums, doubled, alu_slot=alu_slot
+                cfg, acc, offset, weights, n, sums, doubled, alu_slot=alu_slot
             )
-            if (n + 4) % cfg.num_heads == 0:
+            if cutlass.const_expr((n + 4) % cfg.num_heads == 0):
                 s0, s1, s2, s3 = sums
                 x, y = cute.arch.add_packed_f32x2((s0, s1), (s2, s3))
                 score = Float32(x + y) * Float32(scale)
@@ -695,23 +679,13 @@ def _reduce_rows_qi(
                 tuple(fragment[first + i] for i in range(16)),
                 tuple(fragment[first + 16 + i] for i in range(16)),
             )
-        top = prims.tcgen05_ld(
-            _tmem_load_shape(cfg),
-            prims.make_tmem_ptr(lanes + Int32(32 * g), Float32),
-            num=4,
-        )
-        bottom = prims.tcgen05_ld(
-            _tmem_load_shape(cfg),
-            prims.make_tmem_ptr(lanes + Int32((16 << 16) + 32 * g), Float32),
-            num=4,
-        )
-        return top, bottom
+        return _load_qi_half(cfg, lanes, g, 0), _load_qi_half(cfg, lanes, g, 1)
 
     zero = (Float32(0.0), Float32(0.0))
     nxt = load(0)
     for g in range(groups):
         top, bottom = nxt
-        if g + 1 < groups:
+        if cutlass.const_expr(g + 1 < groups):
             nxt = load(g + 1)
         for half, frag in enumerate((top, bottom)):
             for u in range(queries_per_lane):
@@ -766,7 +740,7 @@ def _reduce_rows(
     registers. Traced inline from the calling work method.
     """
     row_stride = cfg.mma_m if row_stride is None else row_stride
-    if cfg.epi_qi:
+    if cutlass.const_expr(cfg.epi_qi):
 
         def reduce_slot(alu_slot):
             _reduce_rows_qi(

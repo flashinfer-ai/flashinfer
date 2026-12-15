@@ -498,15 +498,109 @@ class AttnScoreWorkQueue(WorkQueue):
         ):
             self.end_q = self.num_tiles
 
+    @staticmethod
+    def guarantees_nonempty_items(cfg: AttnScoreConfig) -> bool:
+        """Return whether every valid item emitted by this queue has stage_end > stage_begin."""
+        return cfg.sched == "balanced" and not cfg.prepared_sample_ranges
+
     @cute.jit
-    def _num_stages(self, q: Int32) -> Int32:
+    def _tile_in_grid(self, tile: Int32):
+        return (
+            tile >= 0
+            if cutlass.const_expr(self.cfg.reverse_q)
+            else tile < self.num_tiles
+        )
+
+    @cute.jit
+    def _row_end(self, tile: Int32, remaining: Int32, full: Constexpr[bool]) -> Int32:
+        """Return the maximum live row end in this query tile."""
+        if cutlass.const_expr(
+            full
+            and 1 < self.cfg.tile_q <= WARP_SIZE
+            and (self.cfg.tile_q & (self.cfg.tile_q - 1)) == 0
+        ):
+            lane = Int32(cute.arch.lane_idx()) & Int32(self.cfg.tile_q - 1)
+            first = cute.arch.make_warp_uniform(tile * Int32(self.cfg.tile_q))
+            value = cutlass.max(Int32(0), Int32(self.context_lens[first | lane]))
+            return cute.arch.warp_redux_sync(value, "max")
+        row_ends = cute.local_tile(
+            self.context_lens, (self.cfg.tile_q,), (Int64(tile),)
+        )
+        end = Int32(0)
+        for offset in cutlass.range_constexpr(self.cfg.tile_q):
+            if cutlass.const_expr(full) or offset < remaining:
+                end = cutlass.max(end, Int32(row_ends[offset]))
+        return end
+
+    @cute.jit
+    def _tile_row_end(self, q: Int32, *, aligned_rows: Constexpr[bool]) -> Int32:
+        """Return the maximum live row end across a contiguous query tile."""
+        rows = self.context_lens.shape[0]
+        end = Int32(0)
+        if cutlass.const_expr(aligned_rows):
+            if (
+                cutlass.const_expr(not self.cfg.packed_kv_origin)
+                or q < rows // self.cfg.tile_q
+            ):
+                end = self._row_end(q, Int32(self.cfg.tile_q), True)
+        else:
+            remaining = rows - q * Int32(self.cfg.tile_q)
+            # SASS otherwise predicates each global load on the row bound.
+            if remaining >= self.cfg.tile_q:
+                end = self._row_end(q, remaining, True)
+            elif cutlass.const_expr(self.cfg.tile_q > 1):
+                end = self._row_end(q, remaining, False)
+        return end
+
+    @staticmethod
+    @cute.jit
+    def _round_stages(
+        end: Int32,
+        token_units: Constexpr[int],
+        stage_multiple: Constexpr[int] = 1,
+    ) -> Int32:
+        """Round a nonnegative token extent up to KV stages or stage-unroll groups."""
+        if cutlass.const_expr(stage_multiple > 1):
+            group_tokens = token_units * stage_multiple
+            groups = (cutlass.Uint32(end) + group_tokens - 1) // group_tokens
+            return Int32(groups) * stage_multiple
+        return (end + Int32(token_units - 1)) // Int32(token_units)
+
+    @cute.jit
+    def _num_tile_stages(
+        self,
+        q: Int32,
+        stage_multiple: Constexpr[int] = 1,
+        *,
+        tile_in_bounds: Constexpr[bool] = False,
+    ) -> Int32:
         units = Int32(0)
         token_units = self.cfg.mma_m * self.cfg.blocks_per_unit
-        if (q >= 0) & (q < self.num_tiles):
-            if cutlass.const_expr(
-                self.request_lengths is not None
-                or (self.cfg.inline_balanced and self.schedule_meta is not None)
-            ):
+        uses_request_lengths = cutlass.const_expr(
+            self.request_lengths is not None
+            or (self.cfg.inline_balanced and self.schedule_meta is not None)
+        )
+        scans_rows = cutlass.const_expr(
+            not uses_request_lengths
+            and self.cfg.contiguous_kv
+            and (self.cfg.banked_candidates or cute.rank(self.schedule_meta.shape) == 1)
+        )
+        groups_from_rows = cutlass.const_expr(
+            stage_multiple > 1 and scans_rows and not self.cfg.packed_kv_origin
+        )
+        rows = self.context_lens.shape[0]
+        aligned_rows = cutlass.const_expr(
+            scans_rows and isinstance(rows, int) and rows % self.cfg.tile_q == 0
+        )
+        if cutlass.const_expr(tile_in_bounds):
+            valid = cutlass.Boolean(True)
+        elif cutlass.const_expr(aligned_rows and not self.cfg.packed_kv_origin):
+            bound = cutlass.min(self.num_tiles, rows // self.cfg.tile_q)
+            valid = cutlass.Uint32(q) < cutlass.Uint32(bound)
+        else:
+            valid = (q >= 0) & (q < self.num_tiles)
+        if cutlass.const_expr(tile_in_bounds) or valid:
+            if cutlass.const_expr(uses_request_lengths):
                 lengths = (
                     self.schedule_meta
                     if cutlass.const_expr(self.request_lengths is None)
@@ -520,28 +614,26 @@ class AttnScoreWorkQueue(WorkQueue):
                     self.cfg.next_n,
                 )
                 units = end // token_units + Int32(end % token_units != 0)
-            elif cutlass.const_expr(
-                self.cfg.contiguous_kv
-                and (
-                    self.cfg.banked_candidates
-                    or cute.rank(self.schedule_meta.shape) == 1
-                )
-            ):
+            elif cutlass.const_expr(scans_rows):
                 # Banked metadata has rank-two boundaries but per-row ends.
                 # Every tile covers the maximum of its rows' live ranges.
-                end = Int32(0)
-                for r in cutlass.range_constexpr(self.cfg.tile_q):
-                    row = q * Int32(self.cfg.tile_q) + Int32(r)
-                    if row < self.context_lens.shape[0]:
-                        end = cutlass.max(end, Int32(self.context_lens[row]))
-                units = (end + Int32(token_units - 1)) // Int32(token_units)
+                end = self._tile_row_end(q, aligned_rows=aligned_rows)
+                units = self._round_stages(
+                    end,
+                    token_units,
+                    stage_multiple if cutlass.const_expr(groups_from_rows) else 1,
+                )
                 if cutlass.const_expr(self.cfg.packed_kv_origin):
                     units -= packed_tile_origin(self.kv_starts, q, self.cfg)
             else:
-                units = (Int32(self.context_lens[q]) + Int32(token_units - 1)) // Int32(
-                    token_units
-                )
+                units = self._round_stages(Int32(self.context_lens[q]), token_units)
+        if cutlass.const_expr(stage_multiple > 1 and not groups_from_rows):
+            units = cute.ceil_div(units, stage_multiple) * stage_multiple
         return units
+
+    @cute.jit
+    def _num_stages(self, q: Int32) -> Int32:
+        return self._num_tile_stages(q)
 
     @cute.jit
     def _num_units(self, q: Int32) -> Int32:
@@ -637,20 +729,15 @@ class AttnScoreWorkQueue(WorkQueue):
         num_pairs = self._work_units(stages)
         # Zero-length tiles have no work; never step past this CTA's end.
         while (
-            (num_pairs == 0)
+            ((num_pairs == 0) | (pair_begin >= num_pairs))
             & (q < self.num_tiles)
-            & ((q != self.end_q) | (pair_begin != self.end_pair))
+            & ((q < self.end_q) | ((q == self.end_q) & (pair_begin < self.end_pair)))
         ):
             q = q + self._balanced_query_stride()
             pair_begin = Int32(0)
             stages = self._num_stages(q)
             num_pairs = self._work_units(stages)
         if cutlass.const_expr(self._balanced_query_stride() > 1):
-            while (num_pairs <= pair_begin) & (q < self.end_q):
-                q = q + self._balanced_query_stride()
-                pair_begin = Int32(0)
-                stages = self._num_stages(q)
-                num_pairs = self._work_units(stages)
             valid = (q < self.num_tiles) & (
                 (q < self.end_q) | ((q == self.end_q) & (pair_begin < self.end_pair))
             )
@@ -668,12 +755,20 @@ class AttnScoreWorkQueue(WorkQueue):
             pair_end = cutlass.min(
                 cute.ceil_div((split_idx + 1) * num_pairs, active), num_pairs
             )
+        stages_per_unit = self._unit_stages()
+        stage_end = cutlass.min(pair_end * stages_per_unit, stages)
+        if cutlass.const_expr(self.guarantees_nonempty_items(self.cfg)):
+            valid = (
+                valid
+                & (pair_begin < pair_end)
+                & (pair_begin * stages_per_unit < stage_end)
+            )
         return self._publish(
             q,
             pair_begin,
             pair_end,
             valid,
-            cutlass.min(pair_end * self._unit_stages(), stages),
+            stage_end,
         )
 
     @cute.jit
@@ -725,25 +820,52 @@ class AttnScoreWorkQueue(WorkQueue):
         q, begin, end, ok, stage_end = self._clc_coords(i, valid)
         return self._publish(q, begin, end, ok, stage_end)
 
+    def _uses_query_stride(self) -> bool:
+        cfg = self.cfg
+        return (cfg.epi_wg_kv == 1 or cfg.banked_candidates) and not (
+            (cfg.banked_candidates or cfg.has_store_wg) and cfg.kv_splits > 1
+        )
+
     @cute.jit
-    def _query_tile_item(self, tile: Int32, begin=None, limit=None) -> WorkTileInfo:
+    def _query_tile_item(
+        self,
+        tile: Int32,
+        begin=None,
+        limit=None,
+        *,
+        first_item: Constexpr[bool] = False,
+    ) -> WorkTileInfo:
         """Grid-stride item that owns a whole query tile."""
         if cutlass.const_expr(begin is None):
             begin = Int32(0)
+        uses_base_stages = cutlass.const_expr(
+            type(self)._num_stages is AttnScoreWorkQueue._num_stages
+        )
+        if cutlass.const_expr(first_item and uses_base_stages):
+            # Grid-stride launches min(num_tiles, num_sms) CTAs, so every
+            # launched CTA starts at a tile in [0, num_tiles).
+            valid = cutlass.Boolean(True)
+        else:
+            valid = self._tile_in_grid(tile)
         if cutlass.const_expr(limit is None):
-            stages = self._num_stages(tile)
-            limit = cute.ceil_div(stages, self.cfg.stage_unroll) * self.cfg.stage_unroll
-        self.cursor[0] = tile
+            if cutlass.const_expr(uses_base_stages):
+                limit = Int32(0)
+                if cutlass.const_expr(first_item) or valid:
+                    limit = self._num_tile_stages(
+                        tile, self.cfg.stage_unroll, tile_in_bounds=True
+                    )
+            else:
+                stages = self._num_stages(tile)
+                limit = (
+                    cute.ceil_div(stages, self.cfg.stage_unroll) * self.cfg.stage_unroll
+                )
         end = limit
         if cutlass.const_expr(self.cfg.global_pooled):
             end = cutlass.min(limit, begin + self._unit_stages())
+        self.cursor[0] = tile
+        if cutlass.const_expr(self.cfg.global_pooled):
             self.cursor[1] = end
             self.cursor[2] = limit
-        valid = (
-            tile >= 0
-            if cutlass.const_expr(self.cfg.reverse_q)
-            else tile < self.num_tiles
-        )
         return self._work_tile(tile, begin, end, valid)
 
     @cute.jit
@@ -981,14 +1103,14 @@ class AttnScoreWorkQueue(WorkQueue):
                 Int32(self.schedule_meta[(cta, 5)]),
             )
         elif cutlass.const_expr(self.schedule_meta.shape[1] == 8):
+            q = Int32(self.schedule_meta[(cta, 4)])
+            begin = Int32(self.schedule_meta[(cta, 5)])
+            end = Int32(self.schedule_meta[(cta, 2)])
             stage_end = Int32(self.schedule_meta[(cta, 6)])
-            item = self._publish(
-                Int32(self.schedule_meta[(cta, 4)]),
-                Int32(self.schedule_meta[(cta, 5)]),
-                Int32(self.schedule_meta[(cta, 2)]),
-                (Int32(self.schedule_meta[(cta, 7)]) & Int32(1)) != Int32(0),
-                stage_end,
+            valid = ((Int32(self.schedule_meta[(cta, 7)]) & Int32(1)) != Int32(0)) & (
+                begin * self._unit_stages() < stage_end
             )
+            item = self._publish(q, begin, end, valid, stage_end)
         else:
             item = self._generic_item(
                 Int32(self.schedule_meta[(cta, 0)]),
@@ -1060,17 +1182,13 @@ class AttnScoreWorkQueue(WorkQueue):
                 self.cfg.banked_candidates and self.cfg.kv_splits > 1
             ):
                 self.ring_state[0] = cta
-            if cutlass.const_expr(
-                (self.cfg.epi_wg_kv == 1 or self.cfg.banked_candidates)
-                and not (
-                    (self.cfg.banked_candidates or self.cfg.has_store_wg)
-                    and self.cfg.kv_splits > 1
+            if cutlass.const_expr(self._uses_query_stride()):
+                tile = (
+                    self.num_tiles - 1 - cta
+                    if cutlass.const_expr(self.cfg.reverse_q)
+                    else cta
                 )
-            ):
-                if cutlass.const_expr(self.cfg.reverse_q):
-                    item = self._query_tile_item(self.num_tiles - 1 - cta)
-                else:
-                    item = self._query_tile_item(cta)
+                item = self._query_tile_item(tile, first_item=True)
             else:
                 item = self._stride_item(cta)
         return item
@@ -1154,13 +1272,7 @@ class AttnScoreWorkQueue(WorkQueue):
         elif cutlass.const_expr(self.cfg.prepared_sample_ranges):
             item = self._next_sample_item(q)
         elif cutlass.const_expr(self.cfg.sched == "grid_stride"):
-            if cutlass.const_expr(
-                (self.cfg.epi_wg_kv == 1 or self.cfg.banked_candidates)
-                and not (
-                    (self.cfg.banked_candidates or self.cfg.has_store_wg)
-                    and self.cfg.kv_splits > 1
-                )
-            ):
+            if cutlass.const_expr(self._uses_query_stride()):
                 stride = Int32(cute.arch.grid_dim()[0])
                 next_q = (
                     q - stride if cutlass.const_expr(self.cfg.reverse_q) else q + stride

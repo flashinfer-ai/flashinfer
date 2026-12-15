@@ -172,28 +172,30 @@ def _publish_inline_sample_bounds(starts, ends, next_n: cutlass.Constexpr[int]):
         # ``publish`` is zero in a step's later layers, which read the bounds
         # its first layer published.
         row_starts, seq_lens, tile_ends, tile_meta, publish = starts
-        tile_q = (tile_meta.shape[1] - 4) // 2
-        tiles_per_request = (next_n + tile_q - 1) // tile_q
-        tid = cute.arch.thread_idx()[0]
-        if tid < WARP_SIZE:
-            if cutlass.Int32(publish[0]) != 0:
-                for tile in cutlass.range(
-                    cute.arch.block_idx()[0] * WARP_SIZE + tid,
-                    tile_ends.shape[0],
-                    cute.arch.grid_dim()[0] * WARP_SIZE,
-                ):
-                    publish_decode_tile_bounds(
-                        cutlass.Int32(seq_lens[tile // tiles_per_request]),
-                        row_starts,
-                        ends,
-                        tile_ends,
-                        tile_meta,
-                        tile,
-                        cutlass.Int32(0),
-                        1,
-                        next_n,
-                        tile_q,
-                    )
+        first_tile = cute.arch.block_idx()[0] * WARP_SIZE
+        if first_tile < tile_ends.shape[0]:
+            tile_q = (tile_meta.shape[1] - 4) // 2
+            tiles_per_request = (next_n + tile_q - 1) // tile_q
+            tid = cute.arch.thread_idx()[0]
+            if tid < WARP_SIZE:
+                if cutlass.Int32(publish[0]) != 0:
+                    for tile in cutlass.range(
+                        first_tile + tid,
+                        tile_ends.shape[0],
+                        cute.arch.grid_dim()[0] * WARP_SIZE,
+                    ):
+                        publish_decode_tile_bounds(
+                            cutlass.Int32(seq_lens[tile // tiles_per_request]),
+                            row_starts,
+                            ends,
+                            tile_ends,
+                            tile_meta,
+                            tile,
+                            cutlass.Int32(0),
+                            1,
+                            next_n,
+                            tile_q,
+                        )
 
 
 class DecodeSamplerMaxCtas:
@@ -221,6 +223,8 @@ class DecodeSamplerMaxCtas:
         self.columns = cfg.num_tmem_cols
         self._score_key_stages = cfg.num_kv_stages
         self.tmem_bar = 1
+        self.ptxas_max_registers = cfg.scorer_register_cap
+        self.ptxas_override_directives = self.ptxas_max_registers is not None
 
     def __repr__(self):
         return self.variant_name
@@ -232,7 +236,7 @@ class DecodeSamplerMaxCtas:
             for field in sorted(
                 dataclasses.fields(self.cfg), key=lambda field: field.name
             )
-            if field.name != "score_slots"
+            if field.name not in ("score_slots", "scorer_register_cap")
         )
 
     @cute.jit
@@ -716,16 +720,8 @@ class DecodeSamplerMaxCtas:
         warpgroup = pipeline.CooperativeGroup(
             pipeline.Agent.Thread, WARPS_PER_WARPGROUP * WARP_SIZE
         )
-        # Scale-copy addressing crosses the four-CTA register limit when a
-        # wide TMEM drain has multiple accumulator stages.
-        max_multi_stage_drain_columns = 32
-        stage_scales = (
-            not self.cfg.request_aligned
-            and self.cfg.tma_gather
-            and self.cfg.gather_lookahead == 1
-            and (
-                self.stages == 1 or self.drain_columns <= max_multi_stage_drain_columns
-            )
+        stage_scales = self.cfg.can_stage_scales and (
+            not self.cfg.needs_scale_cap or self.cfg.scorer_register_cap is not None
         )
         key_ring = self.key_resource.sample_ring(
             layout=key_layout,
@@ -738,7 +734,7 @@ class DecodeSamplerMaxCtas:
                 cta_layout,
                 "tma" if self.cfg.tma_gather else self.cfg.gather_completion,
             ),
-            scale_rows=self.tile[0] if stage_scales else 0,
+            scale_rows=self.tile[0] if cutlass.const_expr(stage_scales) else 0,
             scale_slots=self.cfg.gather_lookahead + 1,
         )
         acc_ring = TmemSampleAccResource(
@@ -1102,6 +1098,13 @@ _REFERENCE_PROPOSAL_SCORE_VECTOR = 4
 _WIDE_REFERENCE_PROPOSAL_REGISTER_CAP = 40
 
 
+def _validate_sample_plane(width, name):
+    if width < 512 or width & (width - 1):
+        raise TacticRejected(
+            f"{name} sampler needs a power-of-two sample plane of at least 512"
+        )
+
+
 def resolve_max_ctas_sample_scorer(
     *,
     rows,
@@ -1120,10 +1123,7 @@ def resolve_max_ctas_sample_scorer(
     inline_metadata=False,
 ):
     validate_max_ctas_tactic(tactic)
-    if capacity < 512 or capacity & (capacity - 1):
-        raise TacticRejected(
-            "max_ctas sampler needs a power-of-two sample plane of at least 512"
-        )
+    _validate_sample_plane(capacity, "max_ctas")
     request_aligned = sampler_binding.share_draws(tactic, next_n)
     score_rows = rows
     tile_q = None
@@ -1147,12 +1147,14 @@ def resolve_max_ctas_sample_scorer(
         balanced=balanced,
         request_aligned=request_aligned,
     )
+    if isinstance(arch, str):
+        arch = AttnScoreArchitectures.targets.get(arch, AttnScoreArchitectures.default)
     shared_sample_bounds = tactic.shared_sample_bounds
     if shared_sample_bounds is None:
         shared_sample_bounds = sampler_binding.shared_sample_bounds(
             tactic,
             capacity,
-            arch=arch,
+            arch=arch.name,
             math_mode=math_mode,
             next_n=next_n,
             rows=rows,
@@ -1168,7 +1170,7 @@ def resolve_max_ctas_sample_scorer(
             if tactic.score_tile_extrema
             else ParallelSampleConfigMaxCtas
         )
-        extra["proposal_ctas"] = tactic.proposal_ctas or 8
+        extra["proposal_ctas"] = tactic.proposal_ctas or DEFAULT_PROPOSAL_CTAS
     cfg = config_type(
         heads=heads,
         page_size=page_size,
@@ -1176,6 +1178,7 @@ def resolve_max_ctas_sample_scorer(
         top_k=top_k,
         math_mode=math_mode,
         score_slots=slots,
+        arch=arch,
         smem_capacity=smem_capacity,
         num_kv_stages=keys,
         num_umma_stages=umma,
@@ -1216,71 +1219,57 @@ def resolve_max_ctas_sample_scorer(
     return DecodeSamplerMaxCtas(cfg), slots
 
 
+def _sample_extrema(values):
+    rows, samples = values.shape
+    return torch.empty(
+        (rows, samples // WARP_SIZE, 2), dtype=torch.int32, device=values.device
+    )
+
+
+def _compile_decode_proposal(proposal, arguments, compile_stage):
+    return compile_stage(
+        proposal,
+        arguments,
+        registers=isinstance(proposal, WideReferenceProposal),
+        persistent=True,
+        signature=_sample_rows_signature(arguments),
+    )
+
+
 def compile_max_ctas_sampler(
     kernel, slots, sample_args, compile_stage, *, local_metadata=None
 ):
-    plane_width = sample_args[6].shape[1]
-    if plane_width < 512 or plane_width & (plane_width - 1):
-        raise TacticRejected(
-            "lean sampler needs a power-of-two sample plane of at least 512"
-        )
+    values = sample_args[6]
+    _validate_sample_plane(values.shape[1], "lean")
     cfg = kernel.cfg
     inline = cfg.sample_metadata == "inline"
     if (local_metadata is not None) != inline or (cfg.pdl and sample_args[-1] is None):
         raise RuntimeError("max_ctas sampler was resolved for a different launch")
-    pdl, proposal_cluster_size = cfg.pdl, cfg.proposal_cluster_size
-    args = (*sample_args[:-1], sample_args[-1] if pdl else None)
-    if (
-        not isinstance(cfg, ParallelSampleConfigMaxCtas)
-        and cfg.proposal_warps > WARPS_PER_WARPGROUP
-    ):
-        proposal = WideReferenceProposal(
-            top_k=cfg.top_k,
-            threads=cfg.proposal_warps * WARP_SIZE,
-            plane_width=plane_width,
-        )
-        runner = DecodeProposalPipeline(
-            None,
-            None,
-            None,
-            local_metadata=local_metadata,
-            score_launch=(slots,),
-        )
-        score_args = runner.score_arguments(args)
-        runner.score = compile_stage(
-            kernel.launch_score,
-            score_args,
-            persistent=True,
-            signature=_sample_rows_signature(score_args),
-        )
-        proposal_args = runner.proposal_arguments(args)
-        runner.proposal = compile_stage(
-            proposal,
-            proposal_args,
-            registers=True,
-            persistent=True,
-            signature=_sample_rows_signature(proposal_args),
-        )
-    elif isinstance(cfg, ParallelSampleConfigMaxCtas):
-        proposal, partials = build_histogram_proposal(
-            top_k=cfg.top_k,
-            parts=cfg.proposal_ctas,
-            rows=args[6].shape[0],
-            device=args[6].device,
-            pdl=pdl,
-            cluster_size=proposal_cluster_size,
-            threads=cfg.proposal_warps * WARP_SIZE,
-            extrema_tile_size=(
-                WARP_SIZE if isinstance(cfg, ParallelSampleExtremaConfigMaxCtas) else 0
-            ),
-        )
-        extrema = None
-        if isinstance(cfg, ParallelSampleExtremaConfigMaxCtas):
-            rows, samples = args[6].shape
-            extrema = torch.empty(
-                (rows, samples // WARP_SIZE, 2),
-                dtype=torch.int32,
-                device=args[6].device,
+    args = (*sample_args[:-1], sample_args[-1] if cfg.pdl else None)
+    parallel = isinstance(cfg, ParallelSampleConfigMaxCtas)
+    separate = parallel or cfg.proposal_warps > WARPS_PER_WARPGROUP
+    extrema = None
+    if separate:
+        threads = cfg.proposal_warps * WARP_SIZE
+        if parallel:
+            with_extrema = isinstance(cfg, ParallelSampleExtremaConfigMaxCtas)
+            proposal, partials = build_histogram_proposal(
+                top_k=cfg.top_k,
+                parts=cfg.proposal_ctas,
+                rows=values.shape[0],
+                device=values.device,
+                pdl=cfg.pdl,
+                cluster_size=cfg.proposal_cluster_size,
+                threads=threads,
+                extrema_tile_size=WARP_SIZE if with_extrema else 0,
+            )
+            if with_extrema:
+                extrema = _sample_extrema(values)
+                proposal = proposal.with_extrema
+        else:
+            partials = None
+            proposal = WideReferenceProposal(
+                top_k=cfg.top_k, threads=threads, plane_width=values.shape[1]
             )
         runner = DecodeProposalPipeline(
             None,
@@ -1288,31 +1277,41 @@ def compile_max_ctas_sampler(
             partials,
             extrema,
             local_metadata,
-            cluster_proposal=proposal_cluster_size is not None,
+            cluster_proposal=parallel and cfg.proposal_cluster_size is not None,
             score_launch=(slots,),
         )
         score_args = runner.score_arguments(args)
-        runner.score = compile_stage(
-            kernel.launch_score if extrema is None else kernel.with_extrema,
-            score_args,
-            persistent=True,
-            signature=_sample_rows_signature(score_args),
-        )
-        proposal_args = runner.proposal_arguments(args)
-        runner.proposal = compile_stage(
-            proposal if extrema is None else proposal.with_extrema,
-            proposal_args,
-            persistent=True,
-            signature=_sample_rows_signature(proposal_args),
-        )
     else:
         score_args = (*_inline_bounds_arguments(args, local_metadata), slots)
-        runner = compile_stage(
-            kernel,
+
+    def score_entry(scorer):
+        if not separate:
+            return scorer
+        return scorer.launch_score if extrema is None else scorer.with_extrema
+
+    signature = _sample_rows_signature(score_args)
+    if cfg.scorer_register_cap is None:
+        score = compile_stage(
+            score_entry(kernel), score_args, persistent=True, signature=signature
+        )
+    else:
+        uncapped = DecodeSamplerMaxCtas(cfg.with_scorer_spill_check(False))
+        score, spill_free = compile_stage(
+            score_entry(kernel),
             score_args,
             persistent=True,
-            signature=_sample_rows_signature(score_args),
+            signature=signature,
+            fallback_stage=score_entry(uncapped),
         )
+        if not spill_free:
+            cfg = uncapped.cfg
+    if separate:
+        runner.score = score
+        runner.proposal = _compile_decode_proposal(
+            proposal, runner.proposal_arguments(args), compile_stage
+        )
+    else:
+        runner = score
     return SamplePipelineMaxCtas(
         runner, cfg, slots, kernel.variant_name, local_metadata
     )

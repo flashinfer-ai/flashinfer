@@ -46,6 +46,7 @@ from .attn_score_utils import (
     _warp_ballot_rank,
 )
 from .gmem_meta_resources import packed_tile_origin
+from .smem_misc_resources import AttnScoreWorkQueue
 from .smem_out_resources import ThrowawayOutLayout, WarpStagingBuffers
 from .tmem_acc_resources import (
     _drain_rows,
@@ -53,6 +54,20 @@ from .tmem_acc_resources import (
 )
 
 _STORE_WARP_STRIPED_CURSORS = 4
+
+
+class _InteriorKvPublish(str):
+    """Schedule label for publication in a fully valid KV loop interval."""
+
+
+def _peel_candidate_bounds(cfg: AttnScoreConfig) -> bool:
+    return (
+        cfg.next_n is None
+        and cfg.contiguous_kv
+        and not cfg.has_store_wg
+        and not cfg.publish_pipeline
+        and cfg.epi_wg_kv == 1
+    )
 
 
 def _shared_row_base(cfg):
@@ -72,14 +87,23 @@ def _publish_warp_ranked(
     span,
     skip_popc: Constexpr[bool],
     slot_offset_fits_u32: Constexpr[bool],
+    interior: Constexpr[bool] = False,
+    uniform_ballot: Constexpr[bool] = False,
 ):
     """Append selected records at their warp ballot ranks and return the count."""
-    hit = (active != 0) & (score >= threshold)
+    if cutlass.const_expr(interior):
+        hit = score >= threshold
+    else:
+        hit = (active != 0) & (score >= threshold)
     mask = cute.arch.vote_ballot_sync(hit)
+    if cutlass.const_expr(uniform_ballot):
+        mask = Uint32(cute.arch.make_warp_uniform(mask))
     result = cursor
     if cutlass.const_expr(not skip_popc) or mask != 0:
         if cutlass.const_expr(skip_popc):
             rank, count = _warp_ballot_rank(mask)
+            if cutlass.const_expr(uniform_ballot):
+                count = cute.arch.make_warp_uniform(count)
         else:
             rank = cute.arch.popc(mask & cute.arch.lanemask_lt())
         slot = cursor + Int32(rank)
@@ -95,11 +119,36 @@ def _publish_warp_ranked(
             index,
             fp32_to_i32_bits(score),
         )
-        if cutlass.const_expr(skip_popc):
-            result = cursor + count
-        else:
-            result = cursor + Int32(cute.arch.popc(mask))
+        if cutlass.const_expr(not skip_popc):
+            count = Int32(cute.arch.popc(mask))
+            if cutlass.const_expr(uniform_ballot):
+                count = cute.arch.make_warp_uniform(count)
+        result = cursor + count
     return result
+
+
+@cute.jit
+def _load_aligned_pair_at(
+    base_addr: Int64,
+    index: Int32,
+    elem_stride: Constexpr[int],
+    dtype: Constexpr,
+):
+    # SASS: .align emits add-and-mask rounding. The base and element offset are
+    # already 8-byte aligned in this path.
+    addr = base_addr + Int64(
+        cutlass.Uint64(cutlass.Uint32(index))
+        * cutlass.Uint64(elem_stride * (dtype.width // 8))
+    )
+    ptr = cute.make_ptr(dtype, addr, cutlass.AddressSpace.gmem, assumed_align=8)
+    return prims.load_ext(ptr, dtype=dtype, count=2)
+
+
+@cute.jit
+def _load_aligned_row_pair(tensor, row):
+    return _load_aligned_pair_at(
+        Int64(tensor.iterator.toint()), row, 1, tensor.element_type
+    )
 
 
 @dataclass(kw_only=True)
@@ -119,6 +168,8 @@ class GmemThrowawayOutResource(MemoryResource):
 
     # NOTE: must sort field names alphabetically; each must write comment under 2 lines x 100 chars.
 
+    # Warp-uniform banked candidate row-zero base address for split-free direct math.
+    bank_base: Any = None
     # Stable issuing lane for deferred bulk reservations.
     bulk_issuer: Any = None
     # Per-row cursors, halves and pending offsets, local to each task.
@@ -135,6 +186,10 @@ class GmemThrowawayOutResource(MemoryResource):
     index_counts: Any = None
     # Physical work ordinal for the active query tile and KV split.
     item: Any = None
+    # Thread-local KV position induction variable for peeled direct drains.
+    kv_pos: Any = None
+    # Warp-uniform slot-shifted metadata base addresses for split-free direct math.
+    meta_bases: Any = None
     # Runtime split quantum in stages.
     split_work_unit: Any = None
     # Sampler thresholds and recovery policy for each query row.
@@ -192,6 +247,10 @@ class GmemThrowawayOutResource(MemoryResource):
         if cfg.global_pooled:
             self.bulk_issuer = cutlass.Array(cutlass.Boolean, 1, space=rmem)
             self.bulk_state = cutlass.Array(Int32, 5 * groups, space=rmem)
+        if self._hoisted_bank():
+            self.bank_base = cutlass.Array(Int64, 1, space=rmem)
+            if cfg.contiguous_kv:
+                self.meta_bases = cutlass.Array(Int64, 3, space=rmem)
         address_groups = 1 if _shared_row_base(cfg) else groups
         self.row_addr = cutlass.Array(Int64, address_groups, space=rmem)
         self.row_start = cutlass.Array(Int32, groups, space=rmem)
@@ -206,11 +265,90 @@ class GmemThrowawayOutResource(MemoryResource):
         # item[0]: out_row_base, item[1]: q_valid, item[2]: split_idx,
         # item[3]: causal_base
         self.item = cutlass.Array(Int32, 4, space=rmem)
+        if _peel_candidate_bounds(cfg):
+            self.kv_pos = cutlass.Array(Int32, 1, space=rmem)
+
+    def _hoisted_bank(self) -> bool:
+        return (
+            not self.cfg.has_store_wg
+            and self.cfg.banked_candidates
+            and self.cfg.kv_splits == 1
+        )
+
+    def _hoisted_slot(self) -> bool:
+        return self._hoisted_bank() and self.cfg.contiguous_kv
+
+    def _full_query_tiles(self) -> bool:
+        rows = self.tile_meta.shape[0]
+        return (
+            self.cfg.banked_candidates
+            and self.cfg.contiguous_kv
+            and isinstance(rows, int)
+            and rows % self.cfg.tile_q == 0
+        )
+
+    @cute.jit
+    def _warpgroup_segment(self) -> Int32:
+        segment = cute.arch.make_warp_uniform(
+            cute.arch.warp_idx() % WARPS_PER_WARPGROUP
+        )
+        if cutlass.const_expr(self.cfg.banked_candidates and self.cfg.epi_wg_kv > 1):
+            stream = (
+                cute.arch.make_warp_uniform(cute.arch.warp_idx() // WARPS_PER_WARPGROUP)
+                % self.cfg.epi_wg_kv
+            )
+            segment += stream * Int32(WARPS_PER_WARPGROUP)
+        return segment
+
+    @cute.jit
+    def _item_is_nonempty(self, stage_info: StageInfo):
+        if cutlass.const_expr(AttnScoreWorkQueue.guarantees_nonempty_items(self.cfg)):
+            return cutlass.Boolean(True)
+        return stage_info.work_tile.tile_idx[1] < stage_info.work_tile.tile_idx[2]
+
+    @cute.jit
+    def _bank_row_address(self, q: Int32, row: Int32, bank_offset: Int64) -> Int64:
+        if cutlass.const_expr(self._hoisted_bank()):
+            stride = cutlass.Uint64(self.values.layout.stride[0])
+            if cutlass.const_expr(self._hoisted_slot()):
+                row = q
+                stride = cutlass.Uint64(self.cfg.tile_q) * stride
+            return make_warp_uniform_i64(
+                self.bank_base[0]
+                + Int64(
+                    cutlass.Uint64(cutlass.Uint32(row)) * (stride * cutlass.Uint64(8))
+                )
+            )
+        return make_warp_uniform_i64(
+            Int64(self.values.iterator.toint())
+            + (Int64(row) * Int64(self.values.layout.stride[0]) + bank_offset)
+            * Int64(8)
+        )
 
     @producer_work(work_attrs=WorkAttr.AUXILIARY)
     @cute.jit
     def init_store_state(self, stage_info: StageInfo) -> None:
-        pass
+        cfg = self.cfg
+        if cutlass.const_expr(self._hoisted_bank()):
+            # SASS: bank_offset and the 8-word header are loop-invariant per
+            # warp; folding them once avoids seven per-item address ops.
+            segment = self._warpgroup_segment()
+            bank_offset = Int64(segment * self.seg_cap) + Int64(8)
+            if cutlass.const_expr(cfg.contiguous_kv):
+                slot = _epi_wg_q(cfg) * Int32(cfg.queries_per_epi_wg)
+                bank_offset += Int64(slot) * Int64(self.values.layout.stride[0])
+                self.meta_bases[0] = make_warp_uniform_i64(
+                    (self.tile_meta.iterator + slot).toint()
+                )
+                self.meta_bases[1] = make_warp_uniform_i64(
+                    (self.context_lens.iterator + slot).toint()
+                )
+                self.meta_bases[2] = make_warp_uniform_i64(
+                    (self.policy_values.iterator + slot).toint()
+                )
+            self.bank_base[0] = make_warp_uniform_i64(
+                Int64(self.values.iterator.toint()) + bank_offset * Int64(8)
+            )
 
     @cute.jit
     def _begin_bulk(self, stage_info):
@@ -782,7 +920,10 @@ class GmemThrowawayOutResource(MemoryResource):
                         self.cursors[g] = updated
 
     @cute.jit
-    def _publish_banked_count(self, row, segment, cursor):
+    def _publish_segment_count(self, row, segment, cursor):
+        if cutlass.const_expr(not self.cfg.banked_candidates):
+            self.index_counts[(row, segment + 1)] = cursor
+            return
         self.values[(row, segment)] = Int64(cursor)
         if cutlass.const_expr(self.cfg.selector_kv_parts == 1):
             self.values[(row, segment + 4)] = Int64(0)
@@ -815,39 +956,85 @@ class GmemThrowawayOutResource(MemoryResource):
         for g in cutlass.range_constexpr(cfg.num_q_groups):
             row = store_warp + g * self.cfg.num_store_warps
             out_row = out_row_base + row
-            if cutlass.const_expr(cfg.count_segment_span == 1):
-                if (row < q_valid) & (
-                    stage_info.work_tile.tile_idx[1] < stage_info.work_tile.tile_idx[2]
-                ):
-                    if cutlass.const_expr(cfg.kv_splits > 1):
-                        self.index_counts[
-                            (out_row, split_idx * WARP_SIZE + lane + 1)
-                        ] = self.cursors[g]
-                    else:
-                        self.index_counts[(out_row, lane + 1)] = self.cursors[g]
-            else:
-                if (row < q_valid) & (
-                    stage_info.work_tile.tile_idx[1] < stage_info.work_tile.tile_idx[2]
-                ):
-                    if cutlass.const_expr(cfg.count_segment_span == WARP_SIZE):
-                        if lane < _STORE_WARP_STRIPED_CURSORS:
-                            self.index_counts[
-                                (
-                                    out_row,
-                                    split_idx * _STORE_WARP_STRIPED_CURSORS + lane + 1,
-                                )
-                            ] = self.cursors[g]
-                    else:
-                        if lane == 0:
-                            self.index_counts[(out_row, split_idx + 1)] = self.cursors[
-                                g
-                            ]
+            item_nonempty = self._item_is_nonempty(stage_info)
+            if (row < q_valid) & item_nonempty:
+                if cutlass.const_expr(cfg.count_segment_span == 1):
+                    column = (
+                        split_idx * WARP_SIZE + lane + 1
+                        if cutlass.const_expr(cfg.kv_splits > 1)
+                        else lane + 1
+                    )
+                    self.index_counts[(out_row, column)] = self.cursors[g]
+                elif cutlass.const_expr(cfg.count_segment_span == WARP_SIZE):
+                    if lane < _STORE_WARP_STRIPED_CURSORS:
+                        column = split_idx * _STORE_WARP_STRIPED_CURSORS + lane + 1
+                        self.index_counts[(out_row, column)] = self.cursors[g]
+                else:
+                    if lane == 0:
+                        self.index_counts[(out_row, split_idx + 1)] = self.cursors[g]
 
     # -- query-group math-warp publication -----------------------------------------
 
+    def _uses_contiguous_row_pair(self) -> bool:
+        cfg = self.cfg
+        return (
+            cfg.banked_candidates
+            and cfg.contiguous_kv
+            and cfg.queries_per_epi_wg == 2
+            and cfg.tile_q % 2 == 0
+            and self.tile_meta.stride[0] == 1
+            and self.context_lens.stride[0] == 1
+            and self.policy_values.stride[0] == 1
+            and self.tile_meta.iterator.alignment >= 8
+            and self.context_lens.iterator.alignment >= 8
+            and self.policy_values.iterator.alignment >= 8
+        )
+
+    def _can_lane_pack_row_pair(self) -> bool:
+        return (
+            self._uses_contiguous_row_pair()
+            and self._full_query_tiles()
+            and self.cfg.kv_splits == 1
+        )
+
     @producer_work(work_attrs=WorkAttr.AUXILIARY)
     @cute.jit
-    def begin_row(self, stage_info: StageInfo) -> None:
+    def prefetch_row_pair(self, stage_info: StageInfo) -> None:
+        """Issue aligned contiguous row-pair global loads before waiting on W."""
+        if cutlass.const_expr(self._uses_contiguous_row_pair()):
+            cfg = self.cfg
+            q = Int32(stage_info.work_tile.tile_idx[0])
+            slot = _epi_wg_q(cfg) * Int32(cfg.queries_per_epi_wg)
+            if self._item_is_nonempty(stage_info):
+                if cutlass.const_expr(self._can_lane_pack_row_pair()):
+                    # SASS: lane 0 loads starts, lane 1 ends, lanes 2..31 thresholds.
+                    # Keeping the 64-bit load lane-divergent prevents PTXAS from
+                    # emitting R2UR immediately after w.wait() before w.load_weights().
+                    lane = Int32(cute.arch.lane_idx())
+                    base = self.meta_bases[2]
+                    if lane == Int32(0):
+                        base = self.meta_bases[0]
+                    elif lane == Int32(1):
+                        base = self.meta_bases[1]
+                    pair = _load_aligned_pair_at(base, q, cfg.tile_q, Int32)
+                    self.row_start[0] = pair[0]
+                    self.row_start[1] = pair[1]
+                else:
+                    self._begin_contiguous_row_pair(slot, q)
+
+    @cute.jit
+    def _row_threshold(self, row, active):
+        threshold = Float32(float("inf"))
+        if active:
+            if cutlass.const_expr(self.cfg.banked_candidates):
+                threshold = Float32(self.policy_values[row])
+            else:
+                threshold = i32_bits_to_fp32(self.policy_values[row])
+        return threshold
+
+    @producer_work(work_attrs=WorkAttr.AUXILIARY)
+    @cute.jit
+    def begin_row(self, stage_info: StageInfo, *, weights=None) -> None:
         cfg = self.cfg
         q = Int32(stage_info.work_tile.tile_idx[0])
         if cutlass.const_expr(cfg.queries_per_epi_wg == 1 and cfg.kv_splits == 1):
@@ -867,48 +1054,36 @@ class GmemThrowawayOutResource(MemoryResource):
                 self.row_end[0] = Int32(
                     self.tile_meta[(q, Int32(4 + cfg.tile_q) + slot)]
                 )
-            threshold = Float32(float("inf"))
-            if active:
-                if cutlass.const_expr(cfg.banked_candidates):
-                    threshold = Float32(self.policy_values[row])
-                else:
-                    threshold = i32_bits_to_fp32(self.policy_values[row])
-            self.row_thr[0] = threshold
-            span = self.seg_cap
-            segment = cute.arch.make_warp_uniform(
-                cute.arch.warp_idx() % WARPS_PER_WARPGROUP
-            )
-            if cutlass.const_expr(cfg.banked_candidates and cfg.epi_wg_kv > 1):
-                stream = (
-                    cute.arch.make_warp_uniform(
-                        cute.arch.warp_idx() // WARPS_PER_WARPGROUP
-                    )
-                    % cfg.epi_wg_kv
-                )
-                segment += stream * Int32(WARPS_PER_WARPGROUP)
-            bank_offset = Int64(segment * span)
-            if cutlass.const_expr(cfg.banked_candidates):
-                bank_offset += Int64(8)
-            output_row = row
-            self.row_addr[0] = make_warp_uniform_i64(
-                Int64(self.values.iterator.toint())
-                + (
-                    Int64(output_row) * Int64(self.values.layout.stride[0])
-                    + bank_offset
-                )
-                * Int64(8)
-            )
+            self.row_thr[0] = self._row_threshold(row, active)
+            bank_offset = Int64(0)
+            if cutlass.const_expr(not cfg.banked_candidates):
+                bank_offset = Int64(self._warpgroup_segment() * self.seg_cap)
+            self.row_addr[0] = self._bank_row_address(q, row, bank_offset)
             self.cursors[0] = Int32(0)
             self.item[0] = row
             self.item[1] = Int32(active)
         else:
             slot = _epi_wg_q(cfg) * Int32(cfg.queries_per_epi_wg)
+            rows = self.tile_meta.shape[0]
+            full_query_tiles = cutlass.const_expr(self._full_query_tiles())
+            hoisted_slot = cutlass.const_expr(self._hoisted_slot())
             if cutlass.const_expr(cfg.banked_candidates and cfg.contiguous_kv):
-                base = q * Int32(cfg.tile_q)
-                self.item[0] = base + slot
-                self.item[1] = cutlass.min(
-                    Int32(cfg.tile_q), Int32(self.tile_meta.shape[0]) - base
-                )
+                if cutlass.const_expr(hoisted_slot and full_query_tiles):
+                    # Slot is folded into bank_base and meta_bases; store q only
+                    # and defer q * tile_q + slot to publish_row_count.
+                    self.item[0] = q
+                    self.item[1] = Int32(cfg.tile_q)
+                else:
+                    base = q * Int32(cfg.tile_q)
+                    self.item[0] = base + slot
+                    if cutlass.const_expr(full_query_tiles):
+                        # When the staged row extent divides evenly by tile_q, every
+                        # math warpgroup slot in every valid tile is in bounds.
+                        self.item[1] = Int32(cfg.tile_q)
+                    else:
+                        # Math warpgroup slots stay inside the tile. Comparing with
+                        # the remaining rows lets SASS omit the preceding min.
+                        self.item[1] = Int32(rows) - base
             else:
                 self.item[0] = Int32(self.tile_meta[(q, 0)]) + slot
                 self.item[1] = Int32(self.tile_meta[(q, 2)])
@@ -923,7 +1098,7 @@ class GmemThrowawayOutResource(MemoryResource):
                             end = cutlass.max(end, Int32(self.context_lens[row]))
                 else:
                     end = Int32(self.context_lens[q])
-                if stage_info.work_tile.tile_idx[1] < stage_info.work_tile.tile_idx[2]:
+                if self._item_is_nonempty(stage_info):
                     split = self._split_for_item(
                         q, Int32(stage_info.work_tile.tile_idx[1]), end
                     )
@@ -934,63 +1109,72 @@ class GmemThrowawayOutResource(MemoryResource):
                     Int32(self.context_lens[q]),
                 )
             self.item[3] = split
-            span = self.seg_cap
-            segment = cute.arch.make_warp_uniform(
-                cute.arch.warp_idx() % WARPS_PER_WARPGROUP
-            )
-            if cutlass.const_expr(cfg.banked_candidates and cfg.epi_wg_kv > 1):
-                stream = (
-                    cute.arch.make_warp_uniform(
-                        cute.arch.warp_idx() // WARPS_PER_WARPGROUP
-                    )
-                    % cfg.epi_wg_kv
-                )
-                segment += stream * Int32(WARPS_PER_WARPGROUP)
-            if cutlass.const_expr(not cfg.banked_candidates or cfg.kv_splits > 1):
-                segment += split * Int32(WARPS_PER_WARPGROUP)
-            bank_offset = Int64(segment * span)
-            if cutlass.const_expr(cfg.banked_candidates):
-                bank_offset += Int64(8)
+            bank_offset = Int64(0)
+            if cutlass.const_expr(not self._hoisted_bank()):
+                segment = self._warpgroup_segment()
+                if cutlass.const_expr(not cfg.banked_candidates or cfg.kv_splits > 1):
+                    segment += split * Int32(WARPS_PER_WARPGROUP)
+                bank_offset = Int64(segment * self.seg_cap)
+                if cutlass.const_expr(cfg.banked_candidates):
+                    bank_offset += Int64(8)
             if cutlass.const_expr(_shared_row_base(cfg)):
-                self.row_addr[0] = make_warp_uniform_i64(
-                    Int64(self.values.iterator.toint())
-                    + (
-                        Int64(self.item[0]) * Int64(self.values.layout.stride[0])
-                        + bank_offset
-                    )
-                    * Int64(8)
-                )
+                self.row_addr[0] = self._bank_row_address(q, self.item[0], bank_offset)
+            pair_load = cutlass.const_expr(self._uses_contiguous_row_pair())
             for g in cutlass.range_constexpr(cfg.queries_per_epi_wg):
                 local_row = slot + Int32(g)
-                row = self.item[0] + Int32(g)
-                if cutlass.const_expr(cfg.banked_candidates and cfg.contiguous_kv):
-                    self.row_start[g] = Int32(0)
-                    self.row_end[g] = Int32(0)
-                    if local_row < self.item[1]:
-                        self.row_start[g] = Int32(self.tile_meta[row])
-                        self.row_end[g] = Int32(self.context_lens[row])
-                else:
-                    self.row_start[g] = Int32(self.tile_meta[(q, Int32(4) + local_row)])
-                    self.row_end[g] = Int32(
-                        self.tile_meta[(q, Int32(4 + cfg.tile_q) + local_row)]
-                    )
-                threshold = Float32(float("inf"))
-                if local_row < self.item[1]:
-                    if cutlass.const_expr(cfg.banked_candidates):
-                        threshold = Float32(self.policy_values[row])
+                row = (
+                    q * Int32(cfg.tile_q) + slot + Int32(g)
+                    if cutlass.const_expr(hoisted_slot and full_query_tiles)
+                    else self.item[0] + Int32(g)
+                )
+                if cutlass.const_expr(not pair_load):
+                    if cutlass.const_expr(cfg.banked_candidates and cfg.contiguous_kv):
+                        self.row_start[g] = Int32(0)
+                        self.row_end[g] = Int32(0)
+                        if local_row < self.item[1]:
+                            self.row_start[g] = Int32(self.tile_meta[row])
+                            self.row_end[g] = Int32(self.context_lens[row])
                     else:
-                        threshold = i32_bits_to_fp32(self.policy_values[row])
-                self.row_thr[g] = threshold
-                if cutlass.const_expr(not _shared_row_base(cfg)):
-                    self.row_addr[g] = make_warp_uniform_i64(
-                        Int64(self.values.iterator.toint())
-                        + (
-                            Int64(row) * Int64(self.values.layout.stride[0])
-                            + bank_offset
+                        self.row_start[g] = Int32(
+                            self.tile_meta[(q, Int32(4) + local_row)]
                         )
-                        * Int64(8)
-                    )
+                        self.row_end[g] = Int32(
+                            self.tile_meta[(q, Int32(4 + cfg.tile_q) + local_row)]
+                        )
+                    self.row_thr[g] = self._row_threshold(row, local_row < self.item[1])
+                if cutlass.const_expr(not _shared_row_base(cfg)):
+                    if cutlass.const_expr(g == 0):
+                        self.row_addr[0] = self._bank_row_address(q, row, bank_offset)
+                    else:
+                        # SASS otherwise multiplies every row by the same stride.
+                        self.row_addr[g] = self.row_addr[0] + (
+                            Int64(self.values.layout.stride[0]) * Int64(g * 8)
+                        )
                 self.cursors[g] = Int32(0)
+
+            if cutlass.const_expr(self._can_lane_pack_row_pair()):
+                # SASS: tie broadcast lane indices to a loaded vector weight
+                # FMUL so SHFL.IDX runs after LDS.128 + weight FMUL instead of
+                # right after w.wait(), with no extra BRA. Uniform head
+                # weights load nothing, so there is no load to tie to.
+                delta = Int32(0)
+                if cutlass.const_expr(weights is not None):
+                    lane = Int32(cute.arch.lane_idx())
+                    w_bits = fp32_to_i32_bits(weights[cfg.num_heads - 1])
+                    tagged = w_bits ^ lane
+                    delta = tagged ^ cute.arch.shuffle_sync(tagged, lane)
+                raw0 = self.row_start[0]
+                raw1 = self.row_start[1]
+                self.row_start[0] = cute.arch.shuffle_sync(raw0, delta)
+                self.row_start[1] = cute.arch.shuffle_sync(raw1, delta)
+                self.row_end[0] = cute.arch.shuffle_sync(raw0, delta + Int32(1))
+                self.row_end[1] = cute.arch.shuffle_sync(raw1, delta + Int32(1))
+                self.row_thr[0] = i32_bits_to_fp32(
+                    cute.arch.shuffle_sync(raw0, delta + Int32(2))
+                )
+                self.row_thr[1] = i32_bits_to_fp32(
+                    cute.arch.shuffle_sync(raw1, delta + Int32(2))
+                )
 
             if cutlass.const_expr(cfg.can_pair_banked_appends and cfg.skip_popc):
                 # The arena includes headroom for uneven bank occupancy.
@@ -999,12 +1183,84 @@ class GmemThrowawayOutResource(MemoryResource):
                 dense = cutlass.Boolean(False)
                 for g in cutlass.range_constexpr(cfg.queries_per_epi_wg):
                     row_keys = self.row_end[g] - self.row_start[g]
-                    dense |= (
-                        (slot + Int32(g) < self.item[1])
-                        & (row_keys > 0)
-                        & (Int64(row_keys) < sparse_keys)
+                    row_live = (row_keys > 0) & (Int64(row_keys) < sparse_keys)
+                    if cutlass.const_expr(not full_query_tiles):
+                        row_live &= slot + Int32(g) < self.item[1]
+                    dense |= row_live
+                if cutlass.const_expr(_peel_candidate_bounds(cfg)):
+                    self.row_pair_dense[0] = Uint32(
+                        cute.arch.make_warp_uniform(Int32(dense))
                     )
-                self.row_pair_dense[0] = Uint32(dense)
+                else:
+                    self.row_pair_dense[0] = Uint32(dense)
+
+    @cute.jit
+    def interior_kv(self):
+        """Intersect live KV bounds across the warpgroup's rows for unchecked drain."""
+        cfg = self.cfg
+        start = Int32(self.row_start[0])
+        end = Int32(self.row_end[0])
+        if cutlass.const_expr(cfg.queries_per_epi_wg == 1 and cfg.kv_splits == 1):
+            if self.item[1] == Int32(0):
+                start = Int32(0)
+                end = Int32(0)
+            return start, end
+        for row in cutlass.range_constexpr(1, cfg.queries_per_epi_wg):
+            start = cutlass.max(start, Int32(self.row_start[row]))
+            end = cutlass.min(end, Int32(self.row_end[row]))
+        if cutlass.const_expr(not (cfg.banked_candidates and cfg.contiguous_kv)):
+            if self.item[2] + Int32(cfg.queries_per_epi_wg) > self.item[1]:
+                end = Int32(0)
+        return start, end
+
+    @cute.jit
+    def init_kv_pos(self, first: Int32) -> None:
+        self.kv_pos[0] = (
+            Int32(first) * Int32(self.cfg.blocks_per_unit * self.cfg.mma_m)
+            + (cute.arch.warp_idx() % WARPS_PER_WARPGROUP) * WARP_SIZE
+            + cute.arch.lane_idx()
+        )
+
+    @cute.jit
+    def advance_kv_pos(self, step: Constexpr[int]) -> None:
+        self.kv_pos[0] = self.kv_pos[0] + Int32(
+            step * self.cfg.blocks_per_unit * self.cfg.mma_m
+        )
+
+    @cute.jit
+    def _load_row_pair_into_state(self, row) -> None:
+        starts = _load_aligned_row_pair(self.tile_meta, row)
+        ends = _load_aligned_row_pair(self.context_lens, row)
+        thresholds = _load_aligned_row_pair(self.policy_values, row)
+        for g in cutlass.range_constexpr(2):
+            self.row_start[g] = starts[g]
+            self.row_end[g] = ends[g]
+            self.row_thr[g] = thresholds[g]
+
+    @cute.jit
+    def _begin_contiguous_row_pair(self, slot, q):
+        base = q * Int32(self.cfg.tile_q)
+        row = base + slot
+        if cutlass.const_expr(self._full_query_tiles()):
+            self._load_row_pair_into_state(row)
+            return
+        rows = self.tile_meta.shape[0]
+        remaining = Int32(rows) - base
+        for g in cutlass.range_constexpr(2):
+            self.row_start[g] = Int32(0)
+            self.row_end[g] = Int32(0)
+            self.row_thr[g] = Float32(float("inf"))
+        if slot + 1 < remaining:
+            self._load_row_pair_into_state(row)
+        else:
+            # The tile and slot are even. With an even extent the live row
+            # count is also even, so the scalar edge cannot run. SASS can
+            # skip the secondary bound test and the scalar loads.
+            if cutlass.const_expr(not isinstance(rows, int) or rows % 2 != 0):
+                if slot < remaining:
+                    self.row_start[0] = Int32(self.tile_meta[row])
+                    self.row_end[0] = Int32(self.context_lens[row])
+                    self.row_thr[0] = Float32(self.policy_values[row])
 
     @producer_work
     @cute.jit
@@ -1072,23 +1328,13 @@ class GmemThrowawayOutResource(MemoryResource):
                         stage_info, scores, sub, query + 1 - pair_rows
                     )
 
-            _drain_rows(
-                cfg,
-                acc_lanes,
-                scale,
-                weights,
-                emit_pair,
-                fragment,
-                base,
-                key_slot=sub // cfg.epi_wg_kv,
-                relu_block_base=relu_base,
-            )
-            return
+            emit = emit_pair
+        else:
 
-        def emit(query, score):
-            if cutlass.const_expr(not cfg.banked_candidates):
-                score = selective_score_f32(score)
-            self._publish_row_block(stage_info, score, sub, query)
+            def emit(query, score):
+                if cutlass.const_expr(not cfg.banked_candidates):
+                    score = selective_score_f32(score)
+                self._publish_row_block(stage_info, score, sub, query)
 
         _drain_rows(
             cfg,
@@ -1104,6 +1350,10 @@ class GmemThrowawayOutResource(MemoryResource):
 
     @cute.jit
     def _row_block_key(self, stage_info: StageInfo, sub: Constexpr[int]):
+        if cutlass.const_expr(_peel_candidate_bounds(self.cfg)):
+            if cutlass.const_expr(sub == 0):
+                return self.kv_pos[0]
+            return self.kv_pos[0] + Int32(sub * self.cfg.mma_m)
         # Blocks past the item's last are padding of the final group: kv_pos
         # is beyond every row end, so they never publish.
         return (
@@ -1121,6 +1371,14 @@ class GmemThrowawayOutResource(MemoryResource):
         )
 
     @cute.jit
+    def _row_address(self, row: Constexpr[int]):
+        if cutlass.const_expr(_shared_row_base(self.cfg)):
+            return self.row_addr[0] + Int64(row) * Int64(
+                self.values.layout.stride[0]
+            ) * Int64(8)
+        return self.row_addr[row]
+
+    @cute.jit
     def _publish_row_pair(
         self,
         stage_info: StageInfo,
@@ -1130,18 +1388,27 @@ class GmemThrowawayOutResource(MemoryResource):
     ):
         kv_pos = self._row_block_key(stage_info, sub)
         pair_rows = self.cfg.bank_append_pair_rows
+        peeled = _peel_candidate_bounds(self.cfg)
+        interior = peeled and isinstance(stage_info.label, _InteriorKvPublish)
         hits = cute.make_rmem_tensor(pair_rows, cutlass.Boolean)
         masks = cute.make_rmem_tensor(pair_rows, Uint32)
         active_masks = self.row_pair_dense[0]
+        if cutlass.const_expr(peeled):
+            active_masks = Uint32(cute.arch.make_warp_uniform(active_masks))
         for i in cutlass.range_constexpr(pair_rows):
             row = first + i
             score = Float32(scores[i])
-            active = (kv_pos >= self.row_start[row]) & (kv_pos < self.row_end[row])
-            if cutlass.const_expr(not self.cfg.contiguous_kv):
-                active &= self.item[2] + Int32(row) < self.item[1]
-            hit = active & (score >= self.row_thr[row])
+            if cutlass.const_expr(interior):
+                hit = score >= self.row_thr[row]
+            else:
+                active = (kv_pos >= self.row_start[row]) & (kv_pos < self.row_end[row])
+                if cutlass.const_expr(not self.cfg.contiguous_kv):
+                    active &= self.item[2] + Int32(row) < self.item[1]
+                hit = active & (score >= self.row_thr[row])
             hits[i] = hit
             mask = Uint32(cute.arch.vote_ballot_sync(hit))
+            if cutlass.const_expr(peeled):
+                mask = Uint32(cute.arch.make_warp_uniform(mask))
             masks[i] = mask
             active_masks |= mask
         # SASS can skip every rank/count chain and predicated store with one warp branch.
@@ -1150,21 +1417,21 @@ class GmemThrowawayOutResource(MemoryResource):
             for i in cutlass.range_constexpr(pair_rows):
                 row = first + i
                 hit, mask, score = hits[i], masks[i], Float32(scores[i])
+                if cutlass.const_expr(peeled):
+                    mask = Uint32(cute.arch.make_warp_uniform(mask))
                 cursor = self.cursors[row]
                 slot = cursor + Int32(cute.arch.popc(mask & lanes))
-                if cutlass.const_expr(_shared_row_base(self.cfg)):
-                    row_addr = self.row_addr[0] + Int64(row) * Int64(
-                        self.values.layout.stride[0]
-                    ) * Int64(8)
-                else:
-                    row_addr = self.row_addr[row]
+                row_addr = self._row_address(row)
                 _store_pair_if(
                     hit & (slot < self.seg_cap),
                     cutlass.Uint64(row_addr) + cutlass.Uint64(Uint32(slot)) * 8,
                     kv_pos,
                     fp32_to_i32_bits(score),
                 )
-                self.cursors[row] = cursor + Int32(cute.arch.popc(mask))
+                count = Int32(cute.arch.popc(mask))
+                if cutlass.const_expr(peeled):
+                    count = cute.arch.make_warp_uniform(count)
+                self.cursors[row] = cursor + count
 
     @cute.jit
     def _publish_row_block(
@@ -1172,9 +1439,16 @@ class GmemThrowawayOutResource(MemoryResource):
     ) -> None:
         span = self.seg_cap
         kv_pos = self._row_block_key(stage_info, sub)
-        if cutlass.const_expr(
-            self.cfg.queries_per_epi_wg == 1 and self.cfg.kv_splits == 1
+        peeled = _peel_candidate_bounds(self.cfg)
+        interior = peeled and isinstance(stage_info.label, _InteriorKvPublish)
+        if cutlass.const_expr(interior):
+            active = cutlass.Boolean(True)
+        elif cutlass.const_expr(
+            (self.cfg.queries_per_epi_wg == 1 and self.cfg.kv_splits == 1)
+            or (self.cfg.banked_candidates and self.cfg.contiguous_kv)
         ):
+            # Out-of-bounds contiguous banked rows carry [0, 0), so the key
+            # range check rejects them without keeping item[1] live in the loop.
             active = (kv_pos >= self.row_start[group]) & (kv_pos < self.row_end[group])
         else:
             active = (
@@ -1182,12 +1456,7 @@ class GmemThrowawayOutResource(MemoryResource):
                 & (kv_pos >= self.row_start[group])
                 & (kv_pos < self.row_end[group])
             )
-        if cutlass.const_expr(_shared_row_base(self.cfg)):
-            row_addr = self.row_addr[0] + Int64(group) * Int64(
-                self.values.layout.stride[0]
-            ) * Int64(8)
-        else:
-            row_addr = self.row_addr[group]
+        row_addr = self._row_address(group)
         self.cursors[group] = _publish_warp_ranked(
             row_addr,
             score,
@@ -1200,6 +1469,8 @@ class GmemThrowawayOutResource(MemoryResource):
             self.cfg.banked_candidates
             and self.cfg.contiguous_kv
             and self.cfg.num_count_segments >= 4,
+            interior=interior,
+            uniform_ballot=peeled,
         )
 
     @producer_work
@@ -1210,51 +1481,26 @@ class GmemThrowawayOutResource(MemoryResource):
             self.cfg.queries_per_epi_wg == 1 and self.cfg.kv_splits == 1
         ):
             if (self.item[1] != 0) & (cute.arch.lane_idx() == 0):
-                segment = cute.arch.make_warp_uniform(
-                    cute.arch.warp_idx() % WARPS_PER_WARPGROUP
-                )
-                if cutlass.const_expr(
-                    self.cfg.banked_candidates and self.cfg.epi_wg_kv > 1
-                ):
-                    stream = (
-                        cute.arch.make_warp_uniform(
-                            cute.arch.warp_idx() // WARPS_PER_WARPGROUP
-                        )
-                        % self.cfg.epi_wg_kv
-                    )
-                    segment += stream * Int32(WARPS_PER_WARPGROUP)
-                if cutlass.const_expr(self.cfg.banked_candidates):
-                    row = self.item[0]
-                    self._publish_banked_count(row, segment, self.cursors[0])
-                else:
-                    self.index_counts[(self.item[0], segment + 1)] = self.cursors[0]
+                segment = self._warpgroup_segment()
+                self._publish_segment_count(self.item[0], segment, self.cursors[0])
         else:
-            segment = self.item[3] * Int32(
-                WARPS_PER_WARPGROUP
-            ) + cute.arch.make_warp_uniform(cute.arch.warp_idx() % WARPS_PER_WARPGROUP)
-            if cutlass.const_expr(
-                self.cfg.banked_candidates and self.cfg.epi_wg_kv > 1
-            ):
-                stream = (
-                    cute.arch.make_warp_uniform(
-                        cute.arch.warp_idx() // WARPS_PER_WARPGROUP
-                    )
-                    % self.cfg.epi_wg_kv
-                )
-                segment += stream * Int32(WARPS_PER_WARPGROUP)
+            segment = (
+                self.item[3] * Int32(WARPS_PER_WARPGROUP) + self._warpgroup_segment()
+            )
+            full_query_tiles = cutlass.const_expr(self._full_query_tiles())
+            hoisted_slot = cutlass.const_expr(full_query_tiles and self._hoisted_slot())
+            row_base = (
+                self.item[0] * Int32(self.cfg.tile_q) + self.item[2]
+                if cutlass.const_expr(hoisted_slot)
+                else self.item[0]
+            )
             for g in cutlass.range_constexpr(self.cfg.queries_per_epi_wg):
-                nonempty = (
-                    stage_info.work_tile.tile_idx[1] < stage_info.work_tile.tile_idx[2]
+                row_ok = self._item_is_nonempty(stage_info) & (
+                    cute.arch.lane_idx() == 0
                 )
-                if (
-                    nonempty
-                    & (self.item[2] + Int32(g) < self.item[1])
-                    & (cute.arch.lane_idx() == 0)
-                ):
-                    if cutlass.const_expr(self.cfg.banked_candidates):
-                        row = self.item[0] + Int32(g)
-                        self._publish_banked_count(row, segment, self.cursors[g])
-                    else:
-                        self.index_counts[(self.item[0] + Int32(g), segment + 1)] = (
-                            self.cursors[g]
-                        )
+                if cutlass.const_expr(not full_query_tiles):
+                    row_ok &= self.item[2] + Int32(g) < self.item[1]
+                if row_ok:
+                    self._publish_segment_count(
+                        row_base + Int32(g), segment, self.cursors[g]
+                    )
