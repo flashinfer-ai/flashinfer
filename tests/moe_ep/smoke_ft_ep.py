@@ -21,19 +21,17 @@ from __future__ import annotations
 
 import argparse
 import os
-
-# Support direct execution by torchrun as well as module execution.
-if not __package__:
-    import sys
-    from pathlib import Path
-
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-
-from tests.comm.test_helpers.distributed import new_rank_tcp_store
 import signal
 import sys
 import threading
 from datetime import timedelta
+from pathlib import Path
+
+# Support direct execution by torchrun as well as module execution.
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from tests.comm.test_helpers.distributed import new_rank_tcp_store
 
 _PG_TIMEOUT = timedelta(minutes=60)
 _FT_TIMEOUT_MS = 2000
