@@ -10576,8 +10576,8 @@ def _cutedsl_low_latency_gemm_fp4_requirement(
 def _b12x_gemm_fp4_requirement(
     a: torch.Tensor,
     b: torch.Tensor,
-    a_descale: torch.Tensor,  # unused
-    b_descale: torch.Tensor,  # unused
+    a_descale: torch.Tensor,
+    b_descale: torch.Tensor,
     alpha: Optional[torch.Tensor] = None,  # unused
     out_dtype: torch.dtype = torch.bfloat16,  # unused
     out: Optional[torch.Tensor] = None,
@@ -10608,7 +10608,19 @@ def _b12x_gemm_fp4_requirement(
             "b12x FP4 GEMM requires the contraction dim K to be a multiple of 32 "
             f"(TMA 16-byte alignment). Got K={real_k}."
         )
-    # The b12x epilogue reconstructs a packed (m, n) layout from out's pointer.
+    # The kernel reconstructs packed layouts from pointers, ignoring strides.
+    # Swizzled scales may be passed as a dense buffer or its transpose.
+    if not (
+        a.is_contiguous()
+        and b.T.is_contiguous()
+        and (a_descale.is_contiguous() or a_descale.T.is_contiguous())
+        and (b_descale.is_contiguous() or b_descale.T.is_contiguous())
+    ):
+        if backend != "b12x":
+            return False
+        raise ValueError(
+            "b12x FP4 GEMM requires contiguous a and b.T and packed scale buffers."
+        )
     if out is not None and not out.is_contiguous():
         if backend != "b12x":
             return False
@@ -12384,6 +12396,8 @@ def mm_fp4(
 
     Notes
     -----
+    The ``"b12x"`` backend requires contiguous ``a`` and ``b.T`` and packed
+    scale buffers without gaps. ``"auto"`` skips b12x for other layouts.
     When the cudnn/cutlass backend is used, both a and b should use the 128x4 scale factor layout: nvfp4_quantize(..., do_shuffle=False) when use_nvfp4=True, or mxfp4_quantize(...) when use_nvfp4=False.
     When trtllm backend is used, b must be quantized with 128x4 layout and `do_shuffle=True`. a can be quantized with either 128x4 or 8x4 layout (controlled by `use_8x4_sf_layout`) and `do_shuffle=False`.
     When cute_dsl backend is used, both a and b should be quantized with 128x4 scale factor layout:

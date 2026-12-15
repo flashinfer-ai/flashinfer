@@ -232,7 +232,8 @@ def test_mm_fp4_sm121_auto_order(monkeypatch):
 
 
 @pytest.mark.cpu_only
-def test_mm_fp4_b12x_rejects_strided_out(monkeypatch):
+@pytest.mark.parametrize("operand", ["a", "b", "a_descale", "b_descale", "out"])
+def test_mm_fp4_b12x_rejects_strided_views(monkeypatch, operand):
     from flashinfer.gemm import gemm_base
 
     monkeypatch.setattr(
@@ -241,12 +242,24 @@ def test_mm_fp4_b12x_rejects_strided_out(monkeypatch):
     monkeypatch.setattr(gemm_base, "_check_cute_dsl_availability", lambda: None)
     a = torch.empty((128, 64), dtype=torch.uint8)
     sf = torch.empty((128, 8), dtype=torch.float8_e4m3fn)
-    out = torch.empty((128, 256), dtype=torch.bfloat16)[:, :128]
+    args = dict(
+        a=a,
+        b=a.T,
+        a_descale=sf,
+        b_descale=sf.T,
+        out=torch.empty(128, 128, dtype=torch.bfloat16),
+    )
     check = gemm_base._b12x_gemm_fp4_requirement
-    assert check(a, a.T, sf, sf.T, out=out.contiguous(), backend="auto")
-    assert not check(a, a.T, sf, sf.T, out=out, backend="auto")
-    with pytest.raises(ValueError, match="contiguous output"):
-        check(a, a.T, sf, sf.T, out=out, backend="b12x")
+    assert check(**args, backend="auto")
+
+    x = args[operand]
+    if operand in ("b", "b_descale"):
+        args[operand] = x.new_empty((128, 2 * x.size(0)))[:, : x.size(0)].T
+    else:
+        args[operand] = x.new_empty((128, 2 * x.size(1)))[:, : x.size(1)]
+    assert not check(**args, backend="auto")
+    with pytest.raises(ValueError, match="contiguous"):
+        check(**args, backend="b12x")
 
 
 # Regression (#3560): b12x must accept ragged K (real floor K%32==0, not tile_k=128).
