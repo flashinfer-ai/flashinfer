@@ -39,12 +39,14 @@ from flashinfer.fused_moe.backends.colonels.catalog import (
     kernel_config_permutations,
 )
 from flashinfer.fused_moe.backends.colonels.prepare import interleave_gate_up
+from flashinfer.utils import get_compute_capability
 
 
 def _arch():
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
-    major, minor = torch.cuda.get_device_capability()
+    device = torch.device("cuda", torch.cuda.current_device())
+    major, minor = get_compute_capability(device)
     arch = major * 10 + minor
     if arch not in (90, 103):
         pytest.skip("Colonels requires SM90 or SM103")
