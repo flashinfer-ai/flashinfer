@@ -67,6 +67,7 @@ import dataclasses
 import enum
 import json
 import os
+import sys
 from typing import Any, Dict, List, Optional, Tuple
 
 import torch
@@ -421,6 +422,7 @@ def main() -> None:
     use_cuda_graph = not args.no_cuda_graph
 
     layer = None
+    sweep_error: Optional[str] = None
     for local_num_tokens in batch_sizes:
         label = f"{args.kernel_name} @ local_batch_size={local_num_tokens}"
         hidden_states = torch.randn(
@@ -473,6 +475,7 @@ def main() -> None:
             error = f"{type(exc).__name__}: {exc}"
         error = first_error(error)
         if error is not None:
+            sweep_error = error
             print_rank0(f"[{_TAG}] Stopping at {label}: {error}")
             break
         event_times, span_times, kernels = timings
@@ -519,6 +522,8 @@ def main() -> None:
             print(f"Report written to {args.output_file}", flush=True)
 
     dist.destroy_process_group()
+    if sweep_error is not None:
+        sys.exit(1)
 
 
 if __name__ == "__main__":
