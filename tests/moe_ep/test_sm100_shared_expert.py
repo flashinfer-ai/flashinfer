@@ -339,7 +339,9 @@ def _require_blackwell():
         pytest.skip("requires SM100/103")
 
 
-def _run_shared_layer(kind, quantize_input, variant, monkeypatch, corrupt=None):
+def _run_shared_layer(
+    kind, quantize_input, variant, monkeypatch, corrupt=None, tune=False
+):
     """Run the fused layer eagerly and under graph replay with masked routes.
 
     Returns the largest relative L2 error of the all-masked output against the
@@ -350,6 +352,9 @@ def _run_shared_layer(kind, quantize_input, variant, monkeypatch, corrupt=None):
 
     Under ``torchrun`` every rank runs the same case with eight local experts,
     and errors are reduced over ranks before any assertion.
+
+    With ``tune`` the configuration first goes through the startup search
+    (``knobs="auto"``), and the checks run on a layer built from its winner.
     """
     from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe import sources as pkg
 
@@ -366,6 +371,7 @@ def _run_shared_layer(kind, quantize_input, variant, monkeypatch, corrupt=None):
         intermediate_size=intermediate,
         top_k=top_k,
         kernel_variant=variant,
+        knobs="auto" if tune else None,
         shared_expert=moe_ep.Sm100SharedExpertConfig(shared_intermediate),
     )
     if kind == "nvfp4":
@@ -400,38 +406,65 @@ def _run_shared_layer(kind, quantize_input, variant, monkeypatch, corrupt=None):
         weight(8, hidden, intermediate),
         shared_expert=moe_ep.MoEWeightPack(layer_w13, layer_w2),
     )
-    layer = moe_ep.MoEEpLayer(
-        moe_ep.BootstrapConfig(world_size=world, rank=rank),
-        moe_ep.FleetParams(
-            num_experts=experts, max_tokens_per_rank=129, token_hidden_size=hidden
-        ),
-        weights,
-        backend=moe_ep.MegaConfig(
-            megakernel=kernel_config, quantize_input=quantize_input
-        ),
-    )
     tensors = moe_ep.MoEEpTensors(
         hidden_states=x,
         topk_ids=ids.clone(),
         topk_weights=torch.full((rows, top_k), 1 / top_k, device="cuda"),
     )
+    if not quantize_input:
+        if kind == "nvfp4":
+            tensors.hidden_states, tensors.scales = pkg.quantize_nvfp4_block16(
+                x.float()
+            )
+        else:
+            tensors.hidden_states, tensors.scales = pkg.quantize_mxfp8_block32(
+                x.float(),
+                torch.float8_e5m2 if kind == "mxfp8_e5m2" else torch.float8_e4m3fn,
+            )
+        # E4M3 routed activations also feed the E4M3 shared expert; the
+        # other routed formats need a separate shared input.
+        if kind in ("nvfp4", "mxfp8_e5m2"):
+            tensors.shared_hidden_states = x
+
+    def make_layer(config):
+        return moe_ep.MoEEpLayer(
+            moe_ep.BootstrapConfig(world_size=world, rank=rank),
+            moe_ep.FleetParams(
+                num_experts=experts, max_tokens_per_rank=129, token_hidden_size=hidden
+            ),
+            weights,
+            backend=moe_ep.MegaConfig(megakernel=config, quantize_input=quantize_input),
+        )
+
+    if tune:
+        import flashinfer
+        from flashinfer.autotune_cache import MeasurementPolicy
+
+        search = make_layer(kernel_config)
+        try:
+            with (
+                flashinfer.autotune_v2(
+                    persistent_cache=False,
+                    measurement_policy=MeasurementPolicy(
+                        execution_mode="cuda_graph", cold_l2=False
+                    ),
+                ),
+                flashinfer.autotune(cuda_graph_profile_replays=3),
+            ):
+                search.warmup(tensors)
+            kernel_config = search.get_tuned_config()
+        finally:
+            search.destroy()
+        assert kernel_config.shared_expert == options["shared_expert"]
+        assert isinstance(kernel_config.knobs, dict)
+        if variant != "auto":
+            assert kernel_config.kernel_variant == variant
+        variant = kernel_config.kernel_variant
+        assert variant in ("inference", "genphase")
+    layer = make_layer(kernel_config)
     graph = None
     masked_errors = []
     try:
-        if not quantize_input:
-            if kind == "nvfp4":
-                tensors.hidden_states, tensors.scales = pkg.quantize_nvfp4_block16(
-                    x.float()
-                )
-            else:
-                tensors.hidden_states, tensors.scales = pkg.quantize_mxfp8_block32(
-                    x.float(),
-                    torch.float8_e5m2 if kind == "mxfp8_e5m2" else torch.float8_e4m3fn,
-                )
-            # E4M3 routed activations also feed the E4M3 shared expert; the
-            # other routed formats need a separate shared input.
-            if kind in ("nvfp4", "mxfp8_e5m2"):
-                tensors.shared_hidden_states = x
         layer.warmup(tensors)
         workspace = layer._ensure_workspace()
         assert workspace.config.kernel_variant == variant
@@ -489,3 +522,30 @@ def test_shared_expert_reference_detects_wrong_shared_weight(
     _require_blackwell()
     error = _run_shared_layer("mxfp8_e4m3", True, variant, monkeypatch, corrupt=corrupt)
     assert error > 1e-3
+
+
+@pytest.mark.arch_blackwell
+@pytest.mark.parametrize("variant", ["auto", "inference", "genphase"])
+def test_shared_expert_startup_tuning(variant, monkeypatch):
+    """The startup search keeps the shared expert fused in every candidate."""
+    _require_blackwell()
+    from flashinfer.moe_ep.backends.mega.kernel.sm100 import variant_selection
+    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources import autotune as native
+
+    swept = []
+    sweep = native._sweep_sm100_mega_moe
+
+    def recorded_sweep(*args, **kwargs):
+        result = sweep(*args, **kwargs)
+        config = args[3].config
+        swept.append((config.kernel_variant, config.shared_expert is not None))
+        return result
+
+    # The variant selector binds the sweep at import, the knob search on use.
+    monkeypatch.setattr(native, "_sweep_sm100_mega_moe", recorded_sweep)
+    monkeypatch.setattr(variant_selection, "_sweep_sm100_mega_moe", recorded_sweep)
+    error = _run_shared_layer("mxfp8_e4m3", True, variant, monkeypatch, tune=True)
+    assert error < 1e-3
+    expected = ("inference", "genphase") if variant == "auto" else (variant,)
+    assert {name for name, _ in swept} == set(expected)
+    assert all(shared for _, shared in swept)
