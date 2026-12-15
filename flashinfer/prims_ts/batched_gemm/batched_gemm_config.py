@@ -256,6 +256,7 @@ class WarpLayout:
     load_sfb_regs: int = 48
     copy_sfa_regs: int = 48
     copy_sfb_regs: int = 48
+    sync_regs: int = 48
 
 
 @dataclass(kw_only=True, frozen=True)
@@ -1035,14 +1036,21 @@ class BatchedGemmConfig:
 
     Requires :attr:`use_pdl` and :attr:`use_early_exit`. By default that
     combination issues ``griddepcontrol.wait`` at kernel entry so that
-    ``num_non_exiting_ctas`` is visible. With ``1`` the entry wait is skipped
-    and the PDL wait comes only from the ``PdlWaitBarrier`` resource on the
-    GMEM A/B operand sourced from the predecessor, so this kernel's CTAs can
-    become resident while the predecessor is still running. The count is then
-    read without waiting for the predecessor, so it must have been produced by a
-    kernel that completed before the predecessor passed its own grid wait and
-    triggered ``launch_dependents`` (e.g. routing, with the predecessor waiting
-    on it before triggering).
+    ``num_non_exiting_ctas`` is visible. With ``1`` the entry wait is skipped:
+    the activation loaders wait through the ``PdlWaitBarrier`` resource and
+    inactive early-exit CTAs wait before they exit, so this kernel's CTAs can
+    become resident while the predecessor is still running. The count, the
+    ``tile_idx``/``mn_limit`` entries the weight loaders use to prefetch the
+    expert's weights and weight scale factors, and the routing metadata the
+    epilogue loads (with fused finalize also the expanded-to-permuted index map
+    and the expert weights) are then read without waiting for the predecessor,
+    so the kernel that produced them must have completed before this kernel could
+    launch: some kernel between the two must wait for the producer before it
+    triggers ``launch_dependents``. In the MoE, routing produces them and FC1
+    waits for routing before it triggers; FC2 launches after FC1 either
+    directly or, for DeepSeek FP8, through an activation kernel that triggers
+    on entry. The epilogue still waits when it loads a per-token activation
+    scale, which the predecessor may write.
     """
 
     # Per-token scale factors. SF-A is consumed by the epilogue for plain FP8;
@@ -2701,6 +2709,11 @@ class BatchedGemmConfig:
         return self.warp_layout.copy_sfb_regs
 
     @property
+    def sync_task_regs(self) -> int:
+        """Resolved register budget for this task."""
+        return self.warp_layout.sync_regs
+
+    @property
     def is_swap_ab(self) -> bool:
         """True when A=weights and B=activations."""
         return self.batch_mode == int(BatchMode.BATCH_N)
@@ -3029,11 +3042,14 @@ def _pack_warp_layout(cfg: BatchedGemmConfig, layout: _WarpOrder) -> None:
                 raise ValueError(f"{name} specifies an inactive loader")
             operand = name.removeprefix("num_load_").removesuffix("_warps")
             routed_operand = "b" if cfg.is_swap_ab else "a"
-            is_routed = (
-                cfg.has_routed_sfs and operand == f"sf{routed_operand}"
-                if operand.startswith("sf")
-                else cfg.has_routed_act and operand == routed_operand
-            )
+            # A conditional expression with short-circuit arms segfaults
+            # CPython under the CuTe DSL trace-time (pyir) bytecode rewriter.
+            if operand.startswith("sf"):
+                is_routed = (
+                    bool(cfg.has_routed_sfs) and operand == f"sf{routed_operand}"
+                )
+            else:
+                is_routed = bool(cfg.has_routed_act) and operand == routed_operand
             if requested != 1 and not is_routed:
                 raise ValueError(
                     f"{name} supports one warp for a non-routed TMA loader; "
@@ -3566,20 +3582,24 @@ def _resolve_warp_layout(cfg: BatchedGemmConfig) -> WarpLayout:
     }
     builder.num_load_sfab_warps = int(bool(cfg.use_deepseek_fp8))
     _compute_warp_layout(builder)
-    overlap_load_regs = (
-        cfg.mma_regs
-        if cfg.use_tile256_tmem_overlap and cfg.has_activation_side_effects
-        else cfg.load_regs
+    a_loaders_share_mma_group = (
+        cfg.use_tile256_tmem_overlap and cfg.has_activation_side_effects
     )
-    overlap_sf_regs = (
-        cfg.mma_regs
-        if cfg.use_tile256_tmem_overlap and cfg.has_activation_side_effects
-        else cfg.load_sf_regs
+    # setmaxnreg needs one budget per warp group; the overlap layout can pack
+    # the SF relay warp next to the MMA warp.
+    relay_shares_mma_group = (
+        a_loaders_share_mma_group
+        and not cfg.has_gather
+        and builder.num_sync_warps > 0
+        and builder.sync_warp_idx // 4 == builder.mma_warp_idx // 4
     )
+    overlap_load_regs = cfg.mma_regs if a_loaders_share_mma_group else cfg.load_regs
+    overlap_sf_regs = cfg.mma_regs if a_loaders_share_mma_group else cfg.load_sf_regs
     builder.load_a_regs = cfg.load_a_regs or overlap_load_regs
     builder.load_b_regs = cfg.load_b_regs or cfg.load_regs
     builder.load_sfa_regs = cfg.load_sfa_regs or overlap_sf_regs
     builder.load_sfb_regs = cfg.load_sfb_regs or cfg.load_sf_regs
+    builder.sync_regs = cfg.mma_regs if relay_shares_mma_group else cfg.sync_regs
     builder.copy_sfa_regs = cfg.copy_sf_regs
     builder.copy_sfb_regs = (
         72

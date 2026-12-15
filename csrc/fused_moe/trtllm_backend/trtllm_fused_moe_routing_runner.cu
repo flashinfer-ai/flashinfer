@@ -22,10 +22,11 @@
 
 #include "flashinfer/exception.h"
 #include "flashinfer/trtllm/batched_gemm/trtllmGen_bmm_export/trtllm/gen/DtypeDecl.h"
+#include "flashinfer/trtllm/common/config.h"
 #include "flashinfer/trtllm/fused_moe/RoutingKernel.h"
 #include "flashinfer/trtllm/fused_moe/runner.h"
 
-namespace tensorrt_llm {
+TRTLLM_NAMESPACE_BEGIN
 namespace kernels {
 namespace trtllmgen_moe {
 
@@ -61,7 +62,8 @@ void Runner::run(void* routingLogits, void* routingBias, int32_t numTokens, int3
                  int32_t* numNonExitingCtas, btg::Dtype dtypeElt, btg::Dtype dtypeBias,
                  bool useRoutingScalesOnInput, bool useDeepSeekFp8,
                  RoutingMethodType routingMethodType, cudaStream_t stream, btg::Dtype dtypeLogits,
-                 bool normTopkProb, int16_t* routing_replay_out, bool enable_pdl) {
+                 bool normTopkProb, int16_t* routing_replay_out, bool enable_pdl,
+                 int32_t const* numActiveTokensPtr) {
   if (routingMethodType == RoutingMethodType::DeepSeekV3 && nGroup <= 1) {
     // DeepSeek no-groups case: use routingCustom with SigmoidBias preprocess
     // and ScaledSumNormalize postprocess. This is more efficient than the full DeepSeek
@@ -98,6 +100,7 @@ void Runner::run(void* routingLogits, void* routingBias, int32_t numTokens, int3
     routingData.mPtrNumNonExitingCtas = numNonExitingCtas;
 
     routingData.mNumTokens = numTokens;
+    routingData.mPtrNumActiveTokens = numActiveTokensPtr;
     routingData.mNumExperts = numExperts;
     routingData.mTopK = topK;
     routingData.mNumFusedSharedExperts = numFusedSharedExpert;
@@ -140,6 +143,7 @@ void Runner::run(void* routingLogits, void* routingBias, int32_t numTokens, int3
     routingData.mPtrNumNonExitingCtas = numNonExitingCtas;
 
     routingData.mNumTokens = numTokens;
+    routingData.mPtrNumActiveTokens = numActiveTokensPtr;
     routingData.mNumExperts = numExperts;
     routingData.mTopK = topK;
     routingData.mNumFusedSharedExperts = numFusedSharedExpert;
@@ -188,6 +192,7 @@ void Runner::run(void* routingLogits, void* routingBias, int32_t numTokens, int3
     routingData.mPtrNumNonExitingCtas = numNonExitingCtas;
 
     routingData.mNumTokens = numTokens;
+    routingData.mPtrNumActiveTokens = numActiveTokensPtr;
     routingData.mNumExperts = numExperts;
     routingData.mTopK = topK;
     routingData.mPaddingLog2 = computeLog2(mTileTokensDim);
@@ -229,6 +234,7 @@ void Runner::run(void* routingLogits, void* routingBias, int32_t numTokens, int3
     routingData.mPtrScores = expertIds == nullptr ? routingLogits : nullptr;
     routingData.mPtrTopKIds = expertIds;
     routingData.mNumTokens = numTokens;
+    routingData.mPtrNumActiveTokens = numActiveTokensPtr;
     routingData.mNumExperts = numExperts;
     routingData.mNumFusedSharedExperts = numFusedSharedExpert;
     routingData.mNumExpertGroups = nGroup;
@@ -289,6 +295,7 @@ void Runner::run(void* routingLogits, void* routingBias, int32_t numTokens, int3
     routingData.mPtrScores = expertIds == nullptr ? routingLogits : nullptr;
     routingData.mPtrTopKIds = expertIds;
     routingData.mNumTokens = numTokens;
+    routingData.mPtrNumActiveTokens = numActiveTokensPtr;
     routingData.mNumExperts = numExperts;
     routingData.mTopK = topK;
     routingData.mPaddingLog2 = computeLog2(mTileTokensDim);
@@ -378,6 +385,7 @@ void Runner::run(void* routingLogits, void* routingBias, int32_t numTokens, int3
     // Inputs
     //
     routingData.mNumTokens = numTokens;
+    routingData.mPtrNumActiveTokens = numActiveTokensPtr;
     routingData.mNumExperts = numExperts;
     routingData.mTopK = topK;
     routingData.mNumFusedSharedExperts = numFusedSharedExpert;
@@ -399,4 +407,4 @@ void Runner::run(void* routingLogits, void* routingBias, int32_t numTokens, int3
 
 }  // namespace trtllmgen_moe
 }  // namespace kernels
-}  // namespace tensorrt_llm
+TRTLLM_NAMESPACE_END

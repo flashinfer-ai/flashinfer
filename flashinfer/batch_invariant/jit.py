@@ -78,6 +78,7 @@ MODULE_ROOTS: Dict[str, Tuple[str, ...]] = {
     "batch_invariant_moe": (
         "fused_moe/batch_invariant/blocks/compile.py",
         "fused_moe/batch_invariant/blocks/fp8bs_small.py",
+        "fused_moe/batch_invariant/blocks/swap_w4a16.py",
         "fused_moe/batch_invariant/route.py",
         "fused_moe/batch_invariant/route_plan.py",
         "fused_moe/batch_invariant/permute.py",
@@ -85,6 +86,10 @@ MODULE_ROOTS: Dict[str, Tuple[str, ...]] = {
         "fused_moe/batch_invariant/mx_permute.py",
         "fused_moe/batch_invariant/combine.py",
     ),
+    # the decode step of the KDA class and its inline-PTX instruction set
+    "batch_invariant_kda": ("batch_invariant/kda/step_kernel.py",),
+    # the record and settlement of the KDA class's multi-token verify (the step kernel's layout is in its closure)
+    "batch_invariant_kda_verify": ("batch_invariant/kda/settle_kernel.py",),
     # the NVFP4 MoE classes' row-mapped per-token quantization (the quantizer class's kernel with a destination row map)
     "batch_invariant_moe_nvfp4_quant": (
         "fused_moe/batch_invariant/blocks/quant_nvfp4.py",

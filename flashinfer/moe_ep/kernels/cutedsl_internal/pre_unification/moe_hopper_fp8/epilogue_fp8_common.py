@@ -119,6 +119,8 @@ class Fc2OutputDest:
     peer_rank_ptr_mapper: Any = None
     reduce_topk_in_kernel: bool = False
 
+    row_addresses: Optional[cute.Tensor] = None
+
     def __post_init__(self) -> None:
         if (self.metadata is None) != (self.peer_rank_ptr_mapper is None):
             raise ValueError(
@@ -132,6 +134,10 @@ class Fc2OutputDest:
 
     @cute.jit
     def resolve_token_row(self, pool_token_global) -> cute.Tensor:
+        if cutlass.const_expr(self.row_addresses is not None):
+            ptr = cute.make_ptr(cutlass.BFloat16, self.row_addresses[pool_token_global],
+                                cute.AddressSpace.gmem, assumed_align=16)
+            return cute.make_tensor(ptr, cute.make_layout(self.tensor.shape[2] // 2))
         if cutlass.const_expr(self.metadata is None):
             return cute.slice_(self.tensor, (pool_token_global, 0, None))
 

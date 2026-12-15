@@ -88,7 +88,7 @@ def test_mixed_cli_dispatch(monkeypatch):
 
 
 @pytest.mark.arch_blackwell
-@pytest.mark.gpu_2
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2)
 @pytest.mark.parametrize("quantize_input", [False, True])
 @pytest.mark.parametrize("fused", [False, True])
 @pytest.mark.parametrize("early", [False, True])

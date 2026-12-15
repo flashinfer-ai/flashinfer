@@ -79,7 +79,7 @@ def _scale(scale) -> float:
     return f
 
 
-#: The step binding's message for a pointer the kernel cannot load from (``csrc/kda_batch_invariant.cu``).
+#: The step entry's message for a pointer the kernel cannot load from (``pool._MISALIGNED``).
 _MISALIGNED = "does not start at such a boundary"
 
 
@@ -431,6 +431,7 @@ def _stateless(
         has_state_ckpt=ck is not None,
         has_state_indices=False,
         has_checkpoint_state_indices=False,
+        strided_beta=not beta.is_contiguous(),
     )
     ckpt_kwargs = {}
     if ck is not None:
@@ -667,6 +668,7 @@ def recurrent_kda_batch_invariant(
                 lower_bound,
                 scale_f,
                 rows,
+                checked=False,
             )
         except RuntimeError as e:
             if _MISALIGNED not in str(e):
@@ -806,6 +808,7 @@ def _append(
                 lens=torch.tensor(
                     [n for _, n in pieces], dtype=torch.int32, device=dev
                 ),
+                checked=False,
             )
 
     spans([(offs[i], head) for i, (head, _, _) in enumerate(splits)])
@@ -970,6 +973,7 @@ def recurrent_kda_batch_invariant_extend(
             lower_bound,
             scale_f,
             stride=T,
+            checked=False,
         )
         return rows.view(v.shape)
     rows = _append(

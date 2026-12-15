@@ -406,6 +406,45 @@ def _moe_bf16_fingerprint(
     )
 
 
+def _moe_w4a16_fingerprint(
+    H: int,
+    I: int,
+    top_k: int,
+    num_experts: int,
+    method: object = "Renormalize",
+    act: object = "swiglu",
+    params: Sequence[Optional[float]] = (),
+    gated: Optional[bool] = None,
+    n_group: Optional[int] = None,
+    topk_group: Optional[int] = None,
+) -> str:
+    """The W4A16 MoE classes behind ``MoELayer`` with ``BatchInvariantW4A16Config`` (MXFP4 expert weights x bf16
+    activations): the bf16 classes on the exactly decoded weights, so the dimensions of :func:`_moe_class_terms` under the
+    same bounds and no architecture dimension (the chains are exact and the fold is the bf16 class's ``mma16``), ``H`` and
+    ``I`` multiples of 128 (whole 128-element decode stages)."""
+    from flashinfer.fused_moe.batch_invariant.spec_w4a16 import K_ALIGN
+    from flashinfer.fused_moe.batch_invariant.spec_w4a16 import spec_fingerprint_w4a16
+
+    for dim, value in (("H", H), ("I", I)):
+        if value <= 0 or value % K_ALIGN:
+            raise ValueError(
+                f"fingerprint('fused_moe_w4a16'): {dim} {value} must be a positive multiple of {K_ALIGN} "
+                "(whole 128-element decode stages of the MXFP4 weight)"
+            )
+    rm, name, params, gated = _moe_class_terms(
+        "fused_moe_w4a16",
+        top_k,
+        num_experts,
+        method,
+        act,
+        params,
+        gated,
+        n_group,
+        topk_group,
+    )
+    return spec_fingerprint_w4a16(H, I, top_k, num_experts, rm, name, params, gated)
+
+
 def _moe_fp8_fingerprint(
     H: int,
     I: int,
@@ -888,6 +927,14 @@ CLASSES: Dict[str, ClassInfo] = {
         "moe.bf16",
         ("H", "I", "top_k", "num_experts"),
         _moe_bf16_fingerprint,
+        ("method", "act", "params", "gated", "n_group", "topk_group"),
+    ),
+    # the unified MoE layer with `BatchInvariantW4A16Config` (MXFP4 weights x bf16 activations): the bf16 classes on the
+    # exactly decoded weights, the bf16 classes' dimensions (no architecture dimension: exact chains, the bf16 fold)
+    "fused_moe_w4a16": ClassInfo(
+        "moe.w4a16",
+        ("H", "I", "top_k", "num_experts"),
+        _moe_w4a16_fingerprint,
         ("method", "act", "params", "gated", "n_group", "topk_group"),
     ),
     "megamoe_bf16": ClassInfo(
