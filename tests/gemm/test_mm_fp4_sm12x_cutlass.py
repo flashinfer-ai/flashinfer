@@ -529,7 +529,8 @@ def test_mm_fp4_auto_sm12x_flag_with_unaligned_shape(
     # The SM12x CUTLASS kernel cannot run an N that is not a multiple of 8 or a K
     # that is not a multiple of 32. So the explicit backend="cutlass" call raises
     # ValueError. With FLASHINFER_FP4_GEMM_DISABLE_STREAM_K=1, auto must not offer
-    # CUTLASS alone for such a shape. Its output must equal the output without the flag.
+    # CUTLASS alone for such a shape: it must offer the runners it offers without
+    # the flag, and its output must equal the output without the flag.
     if not is_sm12x_supported(torch.device("cuda")):
         pytest.skip("The CUTLASS shape checks apply on SM12x only.")
     m = 16
@@ -537,6 +538,16 @@ def test_mm_fp4_auto_sm12x_flag_with_unaligned_shape(
     alpha = torch.tensor([alpha], device="cuda", dtype=torch.float32)
     with pytest.raises(ValueError, match=match):
         mm_fp4(a_fp4, b_fp4.T, a_s, b_s.T, alpha, torch.bfloat16, backend="cutlass")
+    offered = []
+    # Wrap AutoTuner.choose_one to record which runners each call offers, by
+    # class name: the runner factories define their classes per call.
+    choose_one = AutoTuner.choose_one
+
+    def spy(self, custom_op, runners, *args, **kwargs):
+        offered.append([type(r).__qualname__ for r in runners])
+        return choose_one(self, custom_op, runners, *args, **kwargs)
+
+    monkeypatch.setattr(AutoTuner, "choose_one", spy)
     monkeypatch.delenv("FLASHINFER_FP4_GEMM_DISABLE_STREAM_K", raising=False)
     try:
         ref = mm_fp4(a_fp4, b_fp4.T, a_s, b_s.T, alpha, torch.bfloat16, backend="auto")
@@ -551,6 +562,8 @@ def test_mm_fp4_auto_sm12x_flag_with_unaligned_shape(
     out = mm_fp4(a_fp4, b_fp4.T, a_s, b_s.T, alpha, torch.bfloat16, backend="auto")
     torch.cuda.synchronize()
     assert torch.equal(out, ref)
+    assert len(offered) == 2  # one autotuner choice per mm_fp4 call
+    assert offered[1] == offered[0]
 
 
 if __name__ == "__main__":
