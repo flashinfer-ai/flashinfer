@@ -62,7 +62,6 @@ def _mxfp8_inputs(m, n, k):
 
 
 # Llama-3.1-70B TP8 qkv / o / gate_up per-rank linears (public HF config).
-@full_search("cute-dsl mm_mxfp8 shortlist pending")
 @pytest.mark.parametrize("n,k", [(1280, 8192), (8192, 1024), (7168, 8192)])
 def test_mm_mxfp8_cute_dsl(fake_sm103, n, k):
     from flashinfer.gemm import gemm_base
