@@ -3792,12 +3792,13 @@ def test_fused_shared_experts_custom_routing(
     )
 
 
-def test_fused_shared_experts_reject_llama4_routing():
-    """Fused shared experts must reject Llama4 routing.
+def test_fused_shared_experts_reject_unsupported_routing():
+    """Fused shared experts must reject Llama4 and the LogitBias methods.
 
     Every routing kernel except Llama4's top-1 kernel appends the fused
-    shared-expert slots (the C++ runner rejects Llama4 too). This guard is a
-    cheap host-side check, so this test does not require a GPU. Routing replay
+    shared-expert slots, but the C++ runner rejects shared experts for Llama4
+    and the LogitBias methods. This guard is a cheap host-side check, so this
+    test does not require a GPU. Routing replay
     with fused shared experts is covered by the GPU tests in
     ``test_trtllm_gen_routed_fused_moe.py``.
     """
@@ -3846,13 +3847,17 @@ def test_fused_shared_experts_reject_llama4_routing():
         (trtllm_fp8_block_scale_moe, fp8_kwargs),
         (trtllm_fp4_block_scale_moe, fp4_kwargs),
     ):
-        # Llama4's top-1 kernel is the one router without shared-expert slots.
-        with pytest.raises(ValueError, match=r"not supported .*Llama4"):
-            op(
-                **op_kwargs,
-                **common_kwargs,
-                routing_method_type=RoutingMethodType.Llama4.value,
-            )
+        for method in (
+            RoutingMethodType.Llama4,
+            RoutingMethodType.LogitBiasSigmoidRenorm,
+            RoutingMethodType.LogitBiasSigmoid,
+        ):
+            with pytest.raises(ValueError, match=rf"not supported .*{method.name}\b"):
+                op(
+                    **op_kwargs,
+                    **common_kwargs,
+                    routing_method_type=method.value,
+                )
 
 
 def test_routing_replay_out_rejects_undersized_dim0():

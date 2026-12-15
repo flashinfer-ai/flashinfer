@@ -4681,6 +4681,23 @@ class TestFusedSharedExpertsConfig:
             )
 
     @pytest.mark.parametrize(
+        "method",
+        [RoutingMethodType.LogitBiasSigmoidRenorm, RoutingMethodType.LogitBiasSigmoid],
+    )
+    def test_logit_bias_routing_rejected(self, method):
+        # The C++ runner rejects fused shared experts for the LogitBias methods.
+        with pytest.raises(ValueError, match="not supported with method"):
+            self._cfg(
+                num_shared=1,
+                routing=dict(
+                    method=method,
+                    n_group=None,
+                    topk_group=None,
+                    routed_scaling_factor=None,
+                ),
+            )
+
+    @pytest.mark.parametrize(
         "method", [RoutingMethodType.MiniMax2, RoutingMethodType.Renormalize]
     )
     def test_custom_routing_accepted(self, method):

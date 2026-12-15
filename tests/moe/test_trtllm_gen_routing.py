@@ -863,13 +863,29 @@ def test_invalid_group_args_rejected():
         )
 
 
-def test_llama4_fused_shared_experts_rejected():
-    """Llama4's top-1 kernel cannot fill the shared-expert slots and must error."""
+@pytest.mark.parametrize(
+    "routing_method",
+    [
+        RoutingMethodType.Llama4,
+        RoutingMethodType.LogitBiasSigmoidRenorm,
+        RoutingMethodType.LogitBiasSigmoid,
+    ],
+    ids=lambda m: m.name,
+)
+def test_unsupported_fused_shared_experts_rejected(routing_method):
+    """Llama4's top-1 kernel cannot fill the shared-expert slots, and the
+    runner rejects shared experts for the LogitBias methods; both must error."""
     num_experts = 16
     logits = make_logits(4, num_experts, torch.float32, 0)
+    is_llama4 = routing_method == RoutingMethodType.Llama4
+    bias = None if is_llama4 else make_bias(num_experts, torch.bfloat16, 1)
     with pytest.raises(Exception, match="fusing shared expert"):
         trtllm_gen_routing(
-            logits, None, RoutingMethodType.Llama4, 1, num_fused_shared_experts=1
+            logits,
+            bias,
+            routing_method,
+            1 if is_llama4 else 4,
+            num_fused_shared_experts=1,
         )
 
 

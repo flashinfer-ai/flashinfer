@@ -253,7 +253,8 @@ def trtllm_gen_routing(
         Number of experts selected per token.
     num_fused_shared_experts : int
         Extra fused shared-expert slots appended per token at weight 1.0
-        (every routing method except ``Llama4``).
+        (every routing method except ``Llama4``, ``LogitBiasSigmoidRenorm``
+        and ``LogitBiasSigmoid``).
     n_group, topk_group : int
         Expert-group parameters for grouped routing (DeepSeekV3). 0 disables
         grouping.

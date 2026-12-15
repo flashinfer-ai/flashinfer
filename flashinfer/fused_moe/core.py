@@ -5560,10 +5560,14 @@ def _validate_fused_shared_experts(
             f"num_fused_shared_experts={n_fused_shared}, local_expert_offset={local_expert_offset}, "
             f"local_num_experts={local_num_experts}, num_experts={num_experts}."
         )
-    # Every routing kernel except Llama4 (top-1 only) appends the shared-expert slots.
+    # Every routing kernel except Llama4 (top-1 only) appends the shared-expert
+    # slots. The C++ runner still rejects shared experts for the LogitBias
+    # methods, so reject them here too, before any launch.
     if routing_method_type in (
         RoutingMethodType.Llama4.value,
         RoutingMethodType.Unspecified.value,
+        RoutingMethodType.LogitBiasSigmoidRenorm.value,
+        RoutingMethodType.LogitBiasSigmoid.value,
     ):
         raise ValueError(
             "Fused shared experts (num_fused_shared_experts > 0) are not supported "

@@ -5223,10 +5223,13 @@ class MoEConfig:
         ):
             return
 
-        # Every routing kernel except Llama4 (top-1 only) emits shared-expert slots.
+        # Every routing kernel except Llama4 (top-1 only) emits shared-expert
+        # slots. The C++ runner still rejects them for the LogitBias methods.
         if self.routing.method in (
             RoutingMethodType.Llama4,
             RoutingMethodType.Unspecified,
+            RoutingMethodType.LogitBiasSigmoidRenorm,
+            RoutingMethodType.LogitBiasSigmoid,
         ):
             raise ValueError(
                 "num_fused_shared_experts > 0 is not supported with "
