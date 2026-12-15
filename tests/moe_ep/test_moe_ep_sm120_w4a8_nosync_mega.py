@@ -22,7 +22,7 @@ import warnings
 import pytest
 import torch
 import torch.distributed as dist
-from tests.comm.test_helpers.distributed import gpu_cases
+from tests.comm.test_helpers.distributed import file_rendezvous, gpu_cases
 
 
 def _weights(e, n, k, generator):
@@ -238,7 +238,7 @@ def _routing(args, m, experts, topk, generator):
     return idx, routing
 
 
-def _worker(rank, args):
+def _worker(rank, args, init_method=None):
     from flashinfer.moe_ep import MoEEpTensors
     from flashinfer.moe_ep.modes.nosync_layer import nosync_token_limit
     from flashinfer.moe_ep.backends.mega.kernel.sm120.mxfp4_mxfp8_bf16_cake.cake_staging import (
@@ -252,6 +252,7 @@ def _worker(rank, args):
     if not dist.is_initialized():  # under torchrun the group outlives each test
         dist.init_process_group(
             "nccl",
+            init_method=init_method,
             rank=rank,
             world_size=ep,
             timeout=datetime.timedelta(minutes=10),
@@ -424,9 +425,8 @@ def _worker(rank, args):
 
 
 def _run(args):
-    os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
-    os.environ.setdefault("MASTER_PORT", "29649")
-    torch.multiprocessing.spawn(_worker, args=(args,), nprocs=args.ep)
+    with file_rendezvous() as init_method:
+        torch.multiprocessing.spawn(_worker, args=(args, init_method), nprocs=args.ep)
 
 
 def _args(**overrides):
@@ -935,7 +935,7 @@ def _nvfp4_weights(e, n, k, generator):
 _INPUT_SCALE, _INTER_SCALE = 500.0, 50.0
 
 
-def _standalone_worker(rank, args):
+def _standalone_worker(rank, args, init_method):
     """The nosync kernel as the layer's only backend, in every activation format, against a dense
     reference with that format's quantization."""
     from flashinfer.moe_ep import (
@@ -957,6 +957,7 @@ def _standalone_worker(rank, args):
     torch.cuda.set_device(rank)
     dist.init_process_group(
         "nccl",
+        init_method=init_method,
         rank=rank,
         world_size=ep,
         timeout=datetime.timedelta(minutes=10),
@@ -1085,9 +1086,10 @@ def _standalone_worker(rank, args):
 
 
 def _run_standalone(args):
-    os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
-    os.environ.setdefault("MASTER_PORT", "29650")
-    torch.multiprocessing.spawn(_standalone_worker, args=(args,), nprocs=args.ep)
+    with file_rendezvous() as init_method:
+        torch.multiprocessing.spawn(
+            _standalone_worker, args=(args, init_method), nprocs=args.ep
+        )
 
 
 @pytest.mark.parametrize("activation", ["mxfp8", "mxfp4", "nvfp4"])
@@ -1137,10 +1139,11 @@ def test_sm120_nosync_nvfp4_model_shapes(hidden, intermediate, experts, topk):
     )
 
 
-def _bootstrap_one(rank, ep):
+def _bootstrap_one(rank, ep, init_method):
     torch.cuda.set_device(rank)
     dist.init_process_group(
         "nccl",
+        init_method=init_method,
         rank=rank,
         world_size=ep,
         timeout=datetime.timedelta(minutes=10),
@@ -1167,7 +1170,7 @@ def _off_reason(build):
     return layer, reasons[0]
 
 
-def _shared_expert_worker(rank, ep):
+def _shared_expert_worker(rank, ep, init_method):
     """cake with its in-kernel FP8 shared expert: the routed experts are zero, so the output is
     the shared expert alone; small calls must keep it (the nosync kernel stays off)."""
     from flashinfer.moe_ep import (
@@ -1180,7 +1183,7 @@ def _shared_expert_worker(rank, ep):
         Sm120_Mxfp4_Mxfp8_Bf16_Cake_MegaMoeConfig,
     )
 
-    bootstrap = _bootstrap_one(rank, ep)
+    bootstrap = _bootstrap_one(rank, ep, init_method)
     h, ih, experts, topk = 512, 256, 64, 6
     epr = experts // ep
     generator = torch.Generator(device="cuda").manual_seed(31 + rank)
@@ -1260,12 +1263,13 @@ def _shared_expert_worker(rank, ep):
 def test_sm120_nosync_off_with_cake_shared_expert():
     if not _sm120_gpus(4):
         pytest.skip("requires 4 SM120 GPUs")
-    os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
-    os.environ.setdefault("MASTER_PORT", "29649")
-    torch.multiprocessing.spawn(_shared_expert_worker, args=(4,), nprocs=4)
+    with file_rendezvous() as init_method:
+        torch.multiprocessing.spawn(
+            _shared_expert_worker, args=(4, init_method), nprocs=4
+        )
 
 
-def _geometry_worker(rank, ep):
+def _geometry_worker(rank, ep, init_method):
     """A geometry the nosync kernel does not cover (intermediate 64) on a backend that does: the
     option turns off before transforming the weights, the configured layer stays usable."""
     from flashinfer.moe_ep import (
@@ -1277,7 +1281,7 @@ def _geometry_worker(rank, ep):
         Sm120_Mxfp4_Mxfp8_Bf16_Cutedsl_MegaMoeConfig,
     )
 
-    bootstrap = _bootstrap_one(rank, ep)
+    bootstrap = _bootstrap_one(rank, ep, init_method)
     h, ih, experts = 256, 64, 8
     generator = torch.Generator(device="cuda").manual_seed(rank)
     raw1, _ = _weights(experts // ep, 2 * ih, h, generator)
@@ -1337,9 +1341,8 @@ def _geometry_worker(rank, ep):
 def test_sm120_nosync_off_for_unsupported_geometry():
     if not _sm120_gpus(2):
         pytest.skip("requires 2 SM120 GPUs")
-    os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
-    os.environ.setdefault("MASTER_PORT", "29649")
-    torch.multiprocessing.spawn(_geometry_worker, args=(2,), nprocs=2)
+    with file_rendezvous() as init_method:
+        torch.multiprocessing.spawn(_geometry_worker, args=(2, init_method), nprocs=2)
 
 
 if __name__ == "__main__":

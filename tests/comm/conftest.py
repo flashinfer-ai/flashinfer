@@ -102,22 +102,6 @@ def mnnvl_available() -> bool:
         return False
 
 
-def _default_dist_init_method() -> str:
-    value = os.environ.get("MASTER_PORT", "29500")
-    try:
-        master_port = int(value)
-    except ValueError as error:
-        raise pytest.UsageError(
-            f"MASTER_PORT must be an integer between 1 and 65534; got {value!r}"
-        ) from error
-    if not 1 <= master_port < 65535:
-        raise pytest.UsageError(
-            "MASTER_PORT must be between 1 and 65534 because tests/comm also "
-            f"uses MASTER_PORT + 1; got {master_port}"
-        )
-    return f"tcp://localhost:{master_port + 1}"
-
-
 def pytest_addoption(parser):
     parser.addoption("--num_nodes", type=int, default=1)
     parser.addoption("--node_id", type=int, default=0)
@@ -129,8 +113,11 @@ def pytest_addoption(parser):
 
 
 def pytest_configure(config):
-    if config.getoption("dist_init_method") is None:
-        config.option.dist_init_method = _default_dist_init_method()
+    if (
+        config.getoption("num_nodes") > 1
+        and config.getoption("dist_init_method") is None
+    ):
+        raise pytest.UsageError("multi-node tests require --dist_init_method")
 
 
 @pytest.fixture

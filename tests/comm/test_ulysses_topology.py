@@ -7,7 +7,6 @@ import importlib
 import multiprocessing as std_mp
 import os
 import queue as queue_mod
-import socket
 import sys
 import time
 
@@ -27,6 +26,7 @@ from flashinfer.comm.ulysses_topology import (
     resolve_ulysses_backend,
 )
 from tests.comm.test_helpers.ulysses import forbid_ipc_and_jit, full_mesh
+from tests.comm.test_helpers.distributed import file_rendezvous
 
 
 def _pcie_mesh(rank_order=None, world_size=8):
@@ -858,7 +858,9 @@ class _EvilBackend:
         raise RuntimeError("user __str__ must not be invoked before the gather")
 
 
-def _resolve_case_worker(rank, world_size, port, backends, patch, marker_path, q):
+def _resolve_case_worker(
+    rank, world_size, init_method, backends, patch, marker_path, q
+):
     mod = importlib.import_module("flashinfer.comm.ulysses_topology")
 
     def mesh_probe(device, r, *, probe_pcie=True):
@@ -925,7 +927,7 @@ def _resolve_case_worker(rank, world_size, port, backends, patch, marker_path, q
     try:
         dist.init_process_group(
             backend="gloo",
-            init_method=f"tcp://127.0.0.1:{port}",
+            init_method=init_method,
             rank=rank,
             world_size=world_size,
         )
@@ -968,50 +970,48 @@ def _run_resolve_case(backends, patch=None, marker_path=None, timeout=120):
     world_size = len(backends)
     ctx = std_mp.get_context("spawn")
     q = ctx.Queue()
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
-    procs = [
-        ctx.Process(
-            target=_resolve_case_worker,
-            args=(r, world_size, port, backends, patch, marker_path, q),
-        )
-        for r in range(world_size)
-    ]
-    results = {}
-    try:
-        for p in procs:
-            p.start()
-        deadline = time.time() + timeout
-        while len(results) < world_size and time.time() < deadline:
-            try:
-                rank, outcome = q.get(timeout=1)
-                results[rank] = outcome
-            except queue_mod.Empty:
-                pass
-        for p in procs:
-            p.join(timeout=max(1.0, deadline - time.time()))
-    finally:
-        for p in procs:
-            if p.is_alive():
-                p.terminate()
-                p.join(timeout=10)
-            if p.is_alive():
-                p.kill()
-                p.join(timeout=10)
+    with file_rendezvous() as init_method:
+        procs = [
+            ctx.Process(
+                target=_resolve_case_worker,
+                args=(r, world_size, init_method, backends, patch, marker_path, q),
+            )
+            for r in range(world_size)
+        ]
+        results = {}
+        try:
+            for p in procs:
+                p.start()
+            deadline = time.time() + timeout
+            while len(results) < world_size and time.time() < deadline:
+                try:
+                    rank, outcome = q.get(timeout=1)
+                    results[rank] = outcome
+                except queue_mod.Empty:
+                    pass
+            for p in procs:
+                p.join(timeout=max(1.0, deadline - time.time()))
+        finally:
+            for p in procs:
+                if p.is_alive():
+                    p.terminate()
+                    p.join(timeout=10)
+                if p.is_alive():
+                    p.kill()
+                    p.join(timeout=10)
 
-    assert len(results) == world_size, (
-        f"only ranks {sorted(results)} reported within {timeout}s "
-        f"(likely a rank left the collective sequence early or hung in "
-        f"teardown); results so far: {results}"
-    )
-    exitcodes = [p.exitcode for p in procs]
-    assert all(code == 0 for code in exitcodes), (
-        f"workers must exit naturally with code 0, got {exitcodes} (results: {results})"
-    )
-    outcomes = set(results.values())
-    assert len(outcomes) == 1, f"ranks disagree on the outcome: {results}"
-    return next(iter(outcomes))
+        assert len(results) == world_size, (
+            f"only ranks {sorted(results)} reported within {timeout}s "
+            f"(likely a rank left the collective sequence early or hung in "
+            f"teardown); results so far: {results}"
+        )
+        exitcodes = [p.exitcode for p in procs]
+        assert all(code == 0 for code in exitcodes), (
+            f"workers must exit naturally with code 0, got {exitcodes} (results: {results})"
+        )
+        outcomes = set(results.values())
+        assert len(outcomes) == 1, f"ranks disagree on the outcome: {results}"
+        return next(iter(outcomes))
 
 
 def test_resolve_2rank_invalid_backend_one_rank():

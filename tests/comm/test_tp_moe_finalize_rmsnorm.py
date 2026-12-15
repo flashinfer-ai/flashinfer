@@ -3,7 +3,6 @@
 
 import importlib
 import os
-from datetime import timedelta
 
 import pytest
 import torch
@@ -16,7 +15,11 @@ from flashinfer.comm import (
     supports_tp_moe_finalize_rmsnorm,
     tp_moe_finalize_rmsnorm,
 )
-from tests.comm.test_helpers.distributed import file_rendezvous, gpu_cases
+from tests.comm.test_helpers.distributed import (
+    connect_launcher_store,
+    file_rendezvous,
+    gpu_cases,
+)
 
 TOPK = 8
 HIDDEN_SIZE = 4096
@@ -167,14 +170,7 @@ def _make_permuted(
 def _init_group(local_rank: int, init_method: str | None, world_size: int) -> None:
     torch.cuda.set_device(local_rank)
     if init_method is None:
-        store = dist.TCPStore(
-            os.environ["MASTER_ADDR"],
-            int(os.environ["MASTER_PORT"]),
-            world_size,
-            False,
-            timeout=timedelta(seconds=180),
-        )
-        store = dist.PrefixStore(os.environ["FLASHINFER_TP_TEST_CASE"], store)
+        store = connect_launcher_store(os.environ["FLASHINFER_TP_TEST_CASE"])
         dist.init_process_group(
             "nccl", store=store, rank=int(os.environ["RANK"]), world_size=world_size
         )
