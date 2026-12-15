@@ -716,13 +716,10 @@ def test_graph_replay_two_block_chain(dtype, rows, deterministic):
     side = torch.cuda.Stream()
     side.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(side):
-        step()  # Compile and load every kernel before capture.
-        allocations = torch.cuda.memory_stats().get("allocation.all.allocated", 0)
+        warmup = step()
         eager = step()
-        # The explicit buffers make the repeated chain allocation-free.
-        assert (
-            torch.cuda.memory_stats().get("allocation.all.allocated", 0) == allocations
-        )
+        # Check HC output reuse independently of temporary cuBLAS workspaces.
+        assert [t.data_ptr() for t in eager] == [t.data_ptr() for t in warmup]
     torch.cuda.current_stream().wait_stream(side)
     torch.cuda.synchronize()
     check(eager)
