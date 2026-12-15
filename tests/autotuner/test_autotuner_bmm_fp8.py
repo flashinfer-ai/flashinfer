@@ -52,6 +52,8 @@ def test_autotuner_gemm(pre_tune, tune_mode, expected_cache_hit, m, n, k):
         )
     if not bmm_fp8.is_backend_supported("cudnn", compute_capability_number):
         pytest.skip("cudnn backend not supported on current compute capability.")
+    if compute_capability[0] == 8 and compute_capability[1] != 9:
+        pytest.skip("SM8x runs bmm_fp8 on its own FP8 GEMM, not cuDNN or cuBLASLt.")
 
     autotuner = AutoTuner.get()
     # Keep each test independent from other parametrized runs.
@@ -147,6 +149,8 @@ def test_autotuner_gemm_cross_bucket_m(backend):
         pytest.skip(f"bmm_fp8 not supported on sm{cc}.")
     if not bmm_fp8.is_backend_supported(backend, cc):
         pytest.skip(f"{backend} backend not supported on sm{cc}.")
+    if compute_capability[0] == 8 and compute_capability[1] != 9:
+        pytest.skip("SM8x runs bmm_fp8 on its own FP8 GEMM, not cuDNN or cuBLASLt.")
 
     autotuner = AutoTuner.get()
     autotuner.clear_cache()
