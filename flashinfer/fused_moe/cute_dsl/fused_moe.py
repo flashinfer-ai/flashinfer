@@ -151,9 +151,9 @@ def _canonicalize_quant_mode(quant_mode: str) -> str:
 def _check_clamped_relu2_supported(
     activation: ActivationType, quant_mode: str, device: Union[str, torch.device]
 ) -> None:
-    """ClampedRelu2 needs the SM100/SM103 gather GEMM1 epilogue: W4A16 and the
-    Rubin (SM107) NVFP4 kernels do not implement it. MXFP8 runs the SM100-family
-    kernels on SM107 too, so it is supported there."""
+    """ClampedRelu2 is implemented by the SM100/SM103 and Rubin (SM107) NVFP4 gather
+    GEMM1 epilogues; W4A16 does not implement it. MXFP8 runs the SM100-family
+    kernels on SM107 too, so it is supported there. W4A8 has no Rubin kernel."""
     if activation != ActivationType.ClampedRelu2:
         return
     if quant_mode == "w4a16":
@@ -162,13 +162,13 @@ def _check_clamped_relu2_supported(
         )
     device = torch.device(device)
     if (
-        quant_mode != "mxfp8"
+        quant_mode not in ("w4a4", "mxfp8")
         and device.type == "cuda"
         and torch.cuda.is_available()
         and torch.cuda.get_device_capability(device) == (10, 7)
     ):
         raise ValueError(
-            "ActivationType.ClampedRelu2 on SM107 requires quant_mode='mxfp8'"
+            "ActivationType.ClampedRelu2 on SM107 requires quant_mode='w4a4' or 'mxfp8'"
         )
 
 
@@ -1363,11 +1363,24 @@ def _moe_core_impl(
                     sf_layout=SF_LAYOUT_128x4,
                     enable_pdl=enable_pdl,
                     nvfp4_4over6=nvfp4_4over6,
+                    # Rubin: quantize only live rows (the rest stay padding).
+                    **(
+                        {
+                            "valid_rows": total_num_padded_tokens,
+                            "row_limits": tile_idx_to_mn_limit,
+                            "rows_per_group": tile_size,
+                            "sf_rows_per_group": (tile_size + 127) // 128 * 128,
+                        }
+                        if is_rubin
+                        else {}
+                    ),
                 )
             )
         intermediate_sf = convert_sf_to_mma_layout(
             intermediate_sf,
-            m=intermediate_sf.shape[0] if swap_ab else intermediate.shape[0],
+            m=intermediate_sf.shape[0]
+            if (swap_ab or is_rubin)
+            else intermediate.shape[0],
             k=intermediate.shape[1] * 2,
             num_groups=1,
             sf_vec_size=16,

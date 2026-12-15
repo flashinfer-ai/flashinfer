@@ -148,6 +148,7 @@ SUPPORTED_ACTIVATION_TYPES = (
     ActivationType.Swiglu,
     ActivationType.Situ,
     ActivationType.Relu2,
+    ActivationType.ClampedRelu2,
 )
 
 
@@ -265,6 +266,7 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
         # flashinfer: match the parameterized SwiGLU supported by Blackwell.
         swiglu_alpha: float = 1.0,
         swiglu_beta: float = 0.0,
+        use_a_per_token_scale: bool = False,
     ):
         # flashinfer dispatcher compatibility: the pre-sync kernel took
         # `enable_pdl`; TRT-LLM renamed it to `use_pdl`. Explicit enable_pdl
@@ -289,6 +291,10 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
         if activation_type == ActivationType.Swiglu and situ_beta is not None:
             activation_type = ActivationType.Situ
         self.activation_type = activation_type
+        # ClampedRelu2 (non-gated): relu(L * tanh(x / L)) ** 2, L read at runtime from clamped_relu2_limit.
+        self.use_clamped_relu2 = self.activation_type == ActivationType.ClampedRelu2
+        # Per-token A scale: alpha_row = alpha[expert] * a_per_token_scale[token_id // topk] (needs tile mn_limit in the epilogue).
+        self.use_a_per_token_scale = bool(use_a_per_token_scale)
         if self.activation_type == ActivationType.Situ:
             if situ_beta is None:
                 raise ValueError(
@@ -839,6 +845,8 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
         stream: cuda.CUstream,
         epilogue_op: cutlass.Constexpr = lambda x: x,
         c_sf_n_tile_offset: cutlass.Int64 = cutlass.Int64(0),
+        a_per_token_scale: Optional[cute.Tensor] = None,
+        clamped_relu2_limit: Optional[cute.Tensor] = None,
     ):
         """Execute the contiguous grouped GEMM with gather operation and SwiGLU fusion.
 
@@ -1287,6 +1295,8 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
             self.tile_sched_params,
             epilogue_op,
             c_sf_n_tile_offset,
+            a_per_token_scale,
+            clamped_relu2_limit,
         ).launch(
             grid=grid,
             block=[self.threads_per_cta, 1, 1],
@@ -1378,6 +1388,8 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
         tile_sched_params: utils.PersistentTileSchedulerParams,
         epilogue_op: cutlass.Constexpr,
         c_sf_n_tile_offset: cutlass.Int64 = cutlass.Int64(0),
+        a_per_token_scale: Optional[cute.Tensor] = None,
+        clamped_relu2_limit: Optional[cute.Tensor] = None,
     ):
         """
         GPU device kernel performing the Persistent batched GEMM computation.
@@ -2968,6 +2980,12 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
                 epi_tidx, tma_atom_c, tCgC_for_epi, epi_tile, sC
             )
 
+            clamp_limit = cutlass.Float32(1.0)
+            inv_clamp_limit = cutlass.Float32(1.0)
+            if cutlass.const_expr(self.use_clamped_relu2):
+                clamp_limit = clamped_relu2_limit[0]
+                inv_clamp_limit = cutlass.Float32(1.0) / clamp_limit
+
             if cutlass.const_expr(self.generate_sfc):
                 norm_const = norm_const_tensor[0]
                 # (EPI_TILE_M, EPI_TILE_N, RestM, RestN, RestL)
@@ -3011,11 +3029,13 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
             )
 
             # Get the first tile info
-            tile_info = cute.make_rmem_tensor((4,), cutlass.Int32)
+            tile_info = cute.make_rmem_tensor((5,), cutlass.Int32)
 
             tile_info_pipeline.consumer_wait(tile_info_consumer_state)
             for idx in cutlass.range(4, unroll_full=True):
                 tile_info[idx] = sInfo[(idx, tile_info_consumer_state.index)]
+            if cutlass.const_expr(self.use_a_per_token_scale):
+                tile_info[4] = sInfo[(4, tile_info_consumer_state.index)]
             is_valid_tile = tile_info[3] == 1
             cute.arch.fence_proxy(
                 "async.shared",
@@ -3037,6 +3057,12 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
 
                 expert_idx = mma_tile_coord_mnl[2]
                 alpha_val = alpha[expert_idx]
+                if cutlass.const_expr(self.use_a_per_token_scale):
+                    # One epilogue thread per TMEM lane = one tile row; padding rows keep the expert alpha.
+                    permuted_row = tile_info[0] * self.cta_tile_shape_mnk[0] + epi_tidx
+                    if permuted_row < tile_info[4]:
+                        expanded_idx = token_id_mapping_tensor[permuted_row]
+                        alpha_val = alpha_val * a_per_token_scale[expanded_idx // self.topk]
 
                 #
                 # Slice to per mma tile index
@@ -3158,6 +3184,10 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
                             self._apply_situ_epilogue(acc_vec_up, acc_vec_gate, alpha_val, tCompute)
                         elif cutlass.const_expr(self.activation_type == ActivationType.Relu2):
                             self._apply_relu2_epilogue(acc_vec_up, alpha_val, tCompute)
+                        elif cutlass.const_expr(self.activation_type == ActivationType.ClampedRelu2):
+                            self._apply_clamped_relu2_epilogue(
+                                acc_vec_up, alpha_val, clamp_limit, inv_clamp_limit, tCompute
+                            )
 
                         if cutlass.const_expr(self.generate_sfc):
                             # Float4E2M1FN quantization: per-vector absmax →
@@ -3335,6 +3365,8 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
                 tile_info_pipeline.consumer_wait(tile_info_consumer_state)
                 for idx in cutlass.range(4, unroll_full=True):
                     tile_info[idx] = sInfo[(idx, tile_info_consumer_state.index)]
+                if cutlass.const_expr(self.use_a_per_token_scale):
+                    tile_info[4] = sInfo[(4, tile_info_consumer_state.index)]
                 is_valid_tile = tile_info[3] == 1
                 cute.arch.fence_proxy(
                     "async.shared",
@@ -3580,6 +3612,45 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
             for i in cutlass.range_constexpr(cute.size(acc_vec_up.shape)):
                 scaled = acc_vec_up[i] * cutlass.Float32(alpha_val)
                 relu_val = cute.arch.fmax(scaled, 0.0)
+                tCompute[i] = relu_val * relu_val
+
+    @cute.jit
+    def _apply_clamped_relu2_epilogue(
+        self,
+        acc_vec_up: cute.Tensor,
+        alpha_val,
+        clamp_limit,
+        inv_clamp_limit,
+        tCompute: cute.Tensor,
+    ):
+        """ClampedRelu2: ``tCompute[i] = relu(L * tanh(alpha * up[i] / L)) ** 2`` (one tanh.approx per element)."""
+        if cutlass.const_expr(self.vectorized_f32):
+            for i in cutlass.range_constexpr(0, cute.size(acc_vec_up.shape), 2):
+                scaled = cute.arch.mul_packed_f32x2(
+                    (acc_vec_up[i], acc_vec_up[i + 1]),
+                    (cutlass.Float32(alpha_val), cutlass.Float32(alpha_val)),
+                )
+                scaled = cute.arch.mul_packed_f32x2(
+                    scaled, (inv_clamp_limit, inv_clamp_limit)
+                )
+                t = cute.arch.mul_packed_f32x2(
+                    (
+                        cute.math.tanh(scaled[0], fastmath=True),
+                        cute.math.tanh(scaled[1], fastmath=True),
+                    ),
+                    (clamp_limit, clamp_limit),
+                )
+                relu0 = cute.arch.fmax(t[0], 0.0)
+                relu1 = cute.arch.fmax(t[1], 0.0)
+                (
+                    tCompute[i],
+                    tCompute[i + 1],
+                ) = cute.arch.mul_packed_f32x2((relu0, relu1), (relu0, relu1))
+        else:
+            for i in cutlass.range_constexpr(cute.size(acc_vec_up.shape)):
+                v = acc_vec_up[i] * cutlass.Float32(alpha_val) * inv_clamp_limit
+                v = clamp_limit * cute.math.tanh(v, fastmath=True)
+                relu_val = cute.arch.fmax(v, 0.0)
                 tCompute[i] = relu_val * relu_val
 
     def epilog_tmem_copy_and_partition(
@@ -4261,6 +4332,8 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
         epilogue_op: cutlass.Constexpr = lambda x: x,
         c_stride_m: cutlass.Int64 = cutlass.Int64(0),
         c_sf_n_tile_offset: cutlass.Int64 = cutlass.Int64(0),
+        a_per_token_scale_ptr: Optional[cute.Pointer] = None,
+        clamped_relu2_limit_ptr: Optional[cute.Pointer] = None,
     ):
         scale_k = k // scaling_vector_size
         interm_size = n // 2 if self.is_gated else n
@@ -4300,13 +4373,16 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
         else:
             full_interm_size = 2 * interm_size
             full_c_shape = cute.make_ordered_layout((m, full_interm_size, 1), order=(0, 1, 2)).shape
-        c_sf = cute.make_tensor(
-            c_sf_ptr,
-            layout=cute.make_ordered_layout(
-                (32, 4, m // 128, 4, interm_size // (scaling_vector_size * 4), l),
-                order=(2, 1, 4, 0, 3, 5),
-            ),
-        )
+        # c_sf / global_sf are absent when the epilogue does not quantize its output (bf16 C, e.g. per-token activation).
+        c_sf = None
+        if cutlass.const_expr(c_sf_ptr is not None):
+            c_sf = cute.make_tensor(
+                c_sf_ptr,
+                layout=cute.make_ordered_layout(
+                    (32, 4, m // 128, 4, interm_size // (scaling_vector_size * 4), l),
+                    order=(2, 1, 4, 0, 3, 5),
+                ),
+            )
         alpha = cute.make_tensor(alpha_ptr, layout=cute.make_layout((l,)))
 
         tile_idx_to_group_idx = cute.make_tensor(
@@ -4319,7 +4395,19 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
         num_non_exiting_tiles = cute.make_tensor(
             num_non_exiting_tiles_ptr, layout=cute.make_layout((1,))
         )
-        global_sf = cute.make_tensor(global_sf_ptr, layout=cute.make_layout((1,)))
+        global_sf = None
+        if cutlass.const_expr(global_sf_ptr is not None):
+            global_sf = cute.make_tensor(global_sf_ptr, layout=cute.make_layout((1,)))
+        a_per_token_scale = (
+            cute.make_tensor(a_per_token_scale_ptr, layout=cute.make_layout((orig_m,)))
+            if cutlass.const_expr(a_per_token_scale_ptr is not None)
+            else None
+        )
+        clamped_relu2_limit = (
+            cute.make_tensor(clamped_relu2_limit_ptr, layout=cute.make_layout((1,)))
+            if cutlass.const_expr(clamped_relu2_limit_ptr is not None)
+            else None
+        )
 
         return self(
             a,
@@ -4339,6 +4427,8 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
             stream=stream,
             epilogue_op=epilogue_op,
             c_sf_n_tile_offset=c_sf_n_tile_offset,
+            a_per_token_scale=a_per_token_scale,
+            clamped_relu2_limit=clamped_relu2_limit,
         )
 
 
