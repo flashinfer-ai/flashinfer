@@ -19,6 +19,7 @@
 #include <cuda_runtime_api.h>
 
 #include <cstdint>
+#include <type_traits>
 #include <vector>
 
 // non-persistent-cooperative GEMM
@@ -48,6 +49,12 @@ class CutlassFp8BlockScaleGemmRunnerInterface {
                        size_t shape_k, cudaStream_t stream, float const* scales_a = nullptr,
                        float const* scales_b = nullptr) = 0;
 
+  virtual void moeGemmPrequantized(void* mat_d, __nv_fp8_e4m3 const* mat_a, void const* mat_b,
+                                   int64_t const* problem_m_offsets, size_t num_problems,
+                                   size_t expected_m, size_t max_shape_m, size_t max_shape_m_padded,
+                                   size_t shape_n, size_t shape_k, cudaStream_t stream,
+                                   float const* scales_a, float const* scales_b) = 0;
+
   virtual void strideBatchGemm(__nv_bfloat16* mat_d, int ld_d, int stride_d, __nv_fp8_e4m3* mat_a,
                                int ld_a, int stride_a, __nv_fp8_e4m3* mat_b, int ld_b, int stride_b,
                                int num_problems, int shape_m, int shape_n, int shape_k,
@@ -68,6 +75,8 @@ class CutlassFp8BlockScaleGemmRunnerInterface {
                                   size_t num_problems = 1) = 0;
 
   void configureWorkspace(char* ws_ptr) { workspace_ = ws_ptr; }
+
+  virtual bool isActivationPrequantized() const = 0;
 
   virtual size_t getFP8DataSize(int shape_m, int shape_n, bool is_act) = 0;
   virtual size_t getActScaleSize(int shape_m, int shape_k) = 0;
@@ -102,6 +111,12 @@ class CutlassFp8BlockScaleGemmRunner : public CutlassFp8BlockScaleGemmRunnerInte
                size_t num_problems, size_t shape_n, size_t shape_k, cudaStream_t stream,
                float const* scales_a = nullptr, float const* scales_b = nullptr) override;
 
+  void moeGemmPrequantized(void* mat_d, __nv_fp8_e4m3 const* mat_a, void const* mat_b,
+                           int64_t const* problem_m_offsets, size_t num_problems, size_t expected_m,
+                           size_t max_shape_m, size_t max_shape_m_padded, size_t shape_n,
+                           size_t shape_k, cudaStream_t stream, float const* scales_a,
+                           float const* scales_b) override;
+
   void strideBatchGemm(__nv_bfloat16* mat_d, int ld_d, int stride_d, __nv_fp8_e4m3* mat_a, int ld_a,
                        int stride_a, __nv_fp8_e4m3* mat_b, int ld_b, int stride_b, int num_problems,
                        int shape_m, int shape_n, int shape_k, cudaStream_t stream, float* scales_a,
@@ -126,6 +141,8 @@ class CutlassFp8BlockScaleGemmRunner : public CutlassFp8BlockScaleGemmRunnerInte
   size_t getWeightScaleSize(int shape_n, int shape_k) override;
   size_t getActWorkspaceSize(int shape_m, int shape_k) override;
   size_t getWeightWorkspaceSize(int shape_n, int shape_k) override;
+
+  bool isActivationPrequantized() const override { return std::is_same_v<ElementA, __nv_fp8_e4m3>; }
 
  private:
   int64_t max_shape_m_4_align_ = 0;
