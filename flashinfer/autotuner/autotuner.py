@@ -869,6 +869,49 @@ class OptimizationProfile:
         return tuple(tuple(_get_opt(d) for d in t) for t in self.shapes)
 
 
+_DEFAULT_MAX_CANDIDATES = 16
+
+
+def autotune_max_candidates() -> int | None:
+    """Candidates profiled per (shape, bucket), summed over one call's runners.
+
+    ``FLASHINFER_AUTOTUNE_MAX_CANDIDATES`` (default 16); 0 requests full
+    search and returns ``None``. Only runners that implement
+    ``TunableRunner.rank_tactics_heuristic`` are truncated; backends with their
+    own budget should also honor ``None``.
+    """
+    budget = int(
+        os.environ.get(
+            "FLASHINFER_AUTOTUNE_MAX_CANDIDATES", str(_DEFAULT_MAX_CANDIDATES)
+        )
+    )
+    if budget < 0:
+        raise ValueError("FLASHINFER_AUTOTUNE_MAX_CANDIDATES must be nonnegative")
+    return budget or None
+
+
+def _apply_candidate_budget(
+    runner: "TunableRunner",
+    inputs: list[torch.Tensor],
+    profile: "OptimizationProfile",
+    tactics: list[Any],
+    num_runners: int,
+) -> list[Any]:
+    budget = autotune_max_candidates()
+    if budget is None or not tactics:
+        return tactics
+    share = -(-budget // max(num_runners, 1))
+    if len(tactics) <= share:
+        return tactics
+    ranked = runner.rank_tactics_heuristic(inputs, profile, list(tactics))
+    if ranked is None:
+        return tactics
+    kept = list(ranked[:share])
+    if -1 in tactics and -1 not in kept:
+        kept.append(-1)
+    return kept
+
+
 class TunableRunner(ABC):
     # Some runners signal retryable discovery failures with an empty list.
     _retry_empty_tactics = False
@@ -893,6 +936,22 @@ class TunableRunner(ABC):
         valid kernel for these given input tensors.
         """
         return [-1]
+
+    def rank_tactics_heuristic(
+        self,
+        inputs: list[torch.Tensor],
+        profile: OptimizationProfile,
+        tactics: list[Any],
+    ) -> list[Any] | None:
+        """Optionally order ``tactics`` best-first by a heuristic, without timing.
+
+        ``None`` (the default) profiles every tactic. A list opts the runner
+        into the candidate budget (``autotune_max_candidates``): the autotuner
+        profiles only its first ``ceil(budget / number of runners)`` entries,
+        plus ``-1`` when it is among ``tactics``. Entries must come from
+        ``tactics``, and the order must be deterministic across tuning ranks.
+        """
+        return None
 
     def get_cache_key_extras(self, inputs: list[torch.Tensor]) -> tuple[Any, ...]:
         """Return extra values to include in the autotune cache key.
@@ -3779,6 +3838,9 @@ class AutoTuner:
                                 valid_tactics = self._blocklist.filter(
                                     custom_op, r, valid_tactics
                                 )
+                                valid_tactics = _apply_candidate_budget(
+                                    r, tensors, p, valid_tactics, len(runners)
+                                )
                                 if (
                                     r_id == 0
                                     and race_default
@@ -4543,6 +4605,9 @@ class AutoTuner:
             try:
                 valid_tactics = runner.get_valid_tactics(tensors, profile)
                 valid_tactics = self._blocklist.filter(custom_op, runner, valid_tactics)
+                valid_tactics = _apply_candidate_budget(
+                    runner, tensors, profile, valid_tactics, 1
+                )
             except (torch.cuda.OutOfMemoryError, MemoryError):
                 if _tune_process_group is None:
                     raise
@@ -5425,6 +5490,8 @@ class AutoTuner:
             and not tuning_config.use_cold_l2_cache
         ):
             policy += ("cuda_graph_timing_mode", "individual")
+        if autotune_max_candidates() is None:
+            policy += ("candidate_search", "full")
         return policy
 
     @staticmethod
