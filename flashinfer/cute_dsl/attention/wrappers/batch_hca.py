@@ -243,52 +243,76 @@ def _compile_hca_kernel(
     max_active_clusters = get_max_active_clusters(
         _CLUSTER_SHAPE_MNK[0] * _CLUSTER_SHAPE_MNK[1]
     )
-    kernel = BlackwellHeavilyCompressedAttentionForwardFP8(
-        acc_dtype=cutlass.Float32,
-        lse_dtype=cutlass.Float32,
-        mma_qk_tiler_mn=_MMA_QK_TILER_MN,
-        mma_pv_tiler_mn=_MMA_PV_TILER_MN,
-        max_active_clusters=max_active_clusters,
-        page_size_cmp=page_size_compressed,
-        skip_correction_threshold=0.0,
-        is_persistent=is_persistent,
-        is_var_seq=True,
-        is_var_split_kv=False,
-        is_causal=is_causal,
-        hca_compress_ratio=128,
-    )
-    (
-        query,
-        window_cache,
-        compressed_cache,
-        window_indices,
-        compressed_block_tables,
-        out,
-        lse,
-        workspace,
-        hca_seq_lens,
-        sparse_topk_lens,
-        window_valid_lens,
-        sinks,
-    ) = _make_hca_fake_tensors(
+    name, compile_fn = _hca_kernel_spec_args(
         page_size_compressed,
+        is_causal,
+        is_persistent,
         workspace_is_empty,
+        compute_capability,
+        max_active_clusters,
     )
-    stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
-    # max_active_clusters is baked into the persistent grid.
     return build_and_load_cute_dsl_kernel(
         _CUTE_DSL_MODULE,
-        make_kernel_name(
-            "hca",
+        name,
+        compile_fn,
+        extra_key_files=_kernel_source_files(),
+    )
+
+
+def _hca_kernel_spec_args(
+    page_size_compressed: int,
+    is_causal: bool,
+    is_persistent: bool,
+    workspace_is_empty: bool,
+    compute_capability: tuple[int, int],
+    max_active_clusters: int,
+) -> Tuple[str, Callable]:
+    """Kernel name and compile closure, shared with the jit-cache export."""
+    # max_active_clusters is baked into the persistent grid.
+    name = make_kernel_name(
+        "hca",
+        page_size_compressed,
+        is_causal,
+        is_persistent,
+        workspace_is_empty,
+        compute_capability,
+        "mac",
+        max_active_clusters,
+    )
+
+    def compile_fn():
+        kernel = BlackwellHeavilyCompressedAttentionForwardFP8(
+            acc_dtype=cutlass.Float32,
+            lse_dtype=cutlass.Float32,
+            mma_qk_tiler_mn=_MMA_QK_TILER_MN,
+            mma_pv_tiler_mn=_MMA_PV_TILER_MN,
+            max_active_clusters=max_active_clusters,
+            page_size_cmp=page_size_compressed,
+            skip_correction_threshold=0.0,
+            is_persistent=is_persistent,
+            is_var_seq=True,
+            is_var_split_kv=False,
+            is_causal=is_causal,
+            hca_compress_ratio=128,
+        )
+        (
+            query,
+            window_cache,
+            compressed_cache,
+            window_indices,
+            compressed_block_tables,
+            out,
+            lse,
+            workspace,
+            hca_seq_lens,
+            sparse_topk_lens,
+            window_valid_lens,
+            sinks,
+        ) = _make_hca_fake_tensors(
             page_size_compressed,
-            is_causal,
-            is_persistent,
             workspace_is_empty,
-            compute_capability,
-            "mac",
-            max_active_clusters,
-        ),
-        lambda: cute.compile(
+        )
+        return cute.compile(
             kernel,
             query,
             window_cache,
@@ -306,11 +330,11 @@ def _compile_hca_kernel(
             Float32(1.0),
             Float32(1.0),
             sinks,
-            stream,
+            cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
             options="--enable-tvm-ffi --opt-level 2",
-        ),
-        extra_key_files=_kernel_source_files(),
-    )
+        )
+
+    return name, compile_fn
 
 
 def _check_tensor(
