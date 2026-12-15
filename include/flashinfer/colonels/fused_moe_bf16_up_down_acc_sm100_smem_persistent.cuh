@@ -163,6 +163,8 @@ __global__ __cluster_dims__(C::CLUSTERS, 1, 1)
         typename C::ActivationParams activation_params, int pair_limit) {
   // Keep Blackwell instructions out of other architectures in a shared fatbin.
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 1000
+  // Let a PDL-aware shared expert start its prologue before the final reductions finish.
+  cudaTriggerProgrammaticLaunchCompletion();
   const int N2 = K;
   const int n_stages_up = K / C::BK;
   // TMA zero-fills the missing DOWN weights when only 128 columns remain.

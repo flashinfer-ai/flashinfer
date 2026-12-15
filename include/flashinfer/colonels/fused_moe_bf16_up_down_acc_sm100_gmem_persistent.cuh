@@ -175,6 +175,8 @@ __device__ __forceinline__ void fused_moe_bf16_wgmma_up_down_acc_body(
     typename C::ActivationParams activation_params) {
   // Keep Blackwell instructions out of other architectures in a shared fatbin.
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 1000
+  // Let a PDL-aware shared expert start its prologue before the final reductions finish.
+  cudaTriggerProgrammaticLaunchCompletion();
   const int N2 = K;
   const int K2 = N / C::UD_RATIO;
   const int n_stages_up = K / C::BK;

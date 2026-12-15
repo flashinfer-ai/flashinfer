@@ -99,6 +99,9 @@ of up to 256 tokens so routing can start while the gate projection finishes.
 Set `ExecutionConfig.enable_pdl` to override this routing choice.
 GEMV separately uses PDL internally so the down projection can
 prefetch weights while the up projection computes activations.
+GEMV and the Blackwell persistent kernels also signal that a following
+PDL-aware kernel, such as a shared expert's first GEMM, can start its
+prologue. The consumer still waits for the routed output before reading it.
 
 ## Tuning, graphs, and direct launches
 

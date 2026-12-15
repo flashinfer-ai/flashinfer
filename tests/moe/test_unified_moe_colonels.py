@@ -281,13 +281,18 @@ def test_routing_from_logits(m, variant, dtype, enable_pdl):
         if m == 0:
             assert actual.shape == act.hidden_states_q.shape
             return
+        # A PDL-aware consumer can start early, but must see every routed reduction.
+        identity = torch.eye(actual.shape[-1], device=actual.device, dtype=actual.dtype)
+        projected = actual @ identity
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             actual = layer(replace(act, routing_logits=logits @ gate), pack)
+            torch.mm(actual, identity, out=projected)
     torch.cuda.current_stream().wait_stream(stream)
     for shift in (0, 17):
         logits.copy_(logits.roll(shift, dims=1))
         graph.replay()
+        torch.testing.assert_close(projected, actual, rtol=0, atol=0)
         scores, ids = logits.topk(k, dim=-1)
         weights = scores.float().softmax(-1).bfloat16().float()
         expected = _reference(act.hidden_states_q, *source, ids, weights, SwiGLU())

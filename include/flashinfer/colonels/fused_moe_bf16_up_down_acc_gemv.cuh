@@ -209,6 +209,8 @@ __global__ __launch_bounds__((WARPS + 1) * 32, 1) void down_reduce(
   constexpr int LANES = BN / VEC_ELEMS;
   constexpr int GROUPS = 32 / LANES;
   static_assert(BK % WARPS == 0 && ROWS % GROUPS == 0 && ROWS > 0 && BK % 16 == 0);
+  // Allow a following PDL-aware GEMM to start while DOWN reduces the output.
+  cudaTriggerProgrammaticLaunchCompletion();
   int tile_id = blockIdx.x;
   int route = blockIdx.y;
   const int expert = topk_ids[route];
