@@ -12235,12 +12235,12 @@ def mm_fp4(
     """
     if isinstance(alpha, torch.Tensor) and alpha.device != a.device:
         # Move a host alpha to a's device once, before dispatch and tuning.
-        # b12x and CUTLASS copy it to the GPU at launch, but under
+        # The b12x and CUTLASS backends copy it to the GPU at launch, but under
         # autotune(True) the tuner profiles each tactic inside CUDA graph
-        # capture, where that copy is not allowed. cuDNN passes alpha's address
-        # to its kernel unchanged, so with a host alpha the kernel would read
-        # host memory, and cake and the batch-invariant path require every
-        # operand on one CUDA device.
+        # capture, where that copy is not allowed. The cuDNN backend passes
+        # alpha's address to its kernel unchanged, so with a host alpha the
+        # kernel would read host memory. The cake backend and the
+        # batch-invariant path require every operand on one CUDA device.
         alpha = alpha.to(a.device)
 
     if batch_invariant:
