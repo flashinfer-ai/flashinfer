@@ -333,3 +333,68 @@ def test_sparse_mla_configs_are_planned_per_sku_without_gpu():
         heads = {cfg[2].num_qo_heads for cfg in configs.values()}
         assert heads == {h for h, _ in aot.CASES}
     assert torch.cuda.get_device_capability is capability
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("arch", ["sm100a", "sm103a"])
+def test_sparse_mla_planning_preserves_device_caches(arch, monkeypatch):
+    pytest.importorskip("cutlass")
+    import functools
+    from types import SimpleNamespace
+
+    import torch
+
+    from flashinfer import utils
+    from flashinfer.attention import prims_ts_mla_decode_aot as aot
+
+    # Use fresh caches without clearing any entries owned by other tests.
+    queries = []
+    for name in (
+        "get_device_properties",
+        "get_compute_capability",
+        "device_support_pdl",
+    ):
+        query = functools.cache(getattr(utils, name).__wrapped__)
+        monkeypatch.setattr(utils, name, query)
+        queries.append(query)
+
+    monkeypatch.setattr(aot, "CASES", ((12, 1),))
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda device: SimpleNamespace(major=8, minor=9),
+    )
+    # Bypass the per-arch cache populated by the provider enumeration test.
+    plan = aot._configs_cached.__wrapped__
+
+    def plan_names():
+        before = [query.cache_info() for query in queries]
+        names = dict(plan(arch)).keys()
+        assert [query.cache_info() for query in queries] == before
+        return names
+
+    cold = plan_names()
+    assert cold
+    assert not utils.device_support_pdl(torch.device("cuda", 0))
+    assert plan_names() == cold
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(("arch", "cc"), [("sm100a", (10, 0)), ("sm103a", (10, 3))])
+def test_sparse_mla_provider_covers_152_sm(arch, cc, monkeypatch):
+    pytest.importorskip("cutlass")
+    from flashinfer.attention import prims_ts_mla_decode_aot as aot
+
+    # At 16 rows the 96-head schedule first differs between 148 and 152 SMs.
+    monkeypatch.setattr(aot, "CASES", ((96, 16),))
+    plan = aot._configs_cached.__wrapped__
+    shipped = dict(plan(arch)).keys()
+
+    def names_for(sms):
+        monkeypatch.setattr(aot, "SKUS", {arch: ((sms, cc, sms),)})
+        return dict(plan(arch)).keys()
+
+    b = names_for(148)
+    gb = names_for(152)
+    assert gb - b
+    assert b | gb <= shipped
