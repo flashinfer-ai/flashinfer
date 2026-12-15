@@ -130,7 +130,7 @@ from .selection import (
     propose,
 )
 
-from .integer_relu_fast import integer_relu, integer_relu4
+from .integer_relu_fast import integer_relu, integer_relu4, mixed_integer_relu4
 
 _RND_RN = "rn"
 
@@ -230,6 +230,11 @@ class FP8PrefillMQALogitsKernel:
         ratchet_sorted_tiles: bool = False,
         ratchet_interleave_queries: bool = False,
         ratchet_h32_int_relu: bool = False,
+        ratchet_h32_int_mask: int = 0,
+        ratchet_h64_int_mask: int = 0,
+        ratchet_h32_static_unroll: int = 4,
+        ratchet_h32_direct_bounds: bool = False,
+        ratchet_h64_epi1: bool = False,
         num_kv_stages: int = 4,
     ):
         self.pdl = bool(pdl)
@@ -248,6 +253,15 @@ class FP8PrefillMQALogitsKernel:
         self.ratchet_sorted_tiles = bool(ratchet_sorted_tiles)
         self.ratchet_interleave_queries = bool(ratchet_interleave_queries)
         self.ratchet_h32_int_relu = bool(ratchet_h32_int_relu)
+        self.ratchet_h32_int_mask = (
+            int(ratchet_h32_int_mask)
+            if int(ratchet_h32_int_mask)
+            else (15 if self.ratchet_h32_int_relu else 0)
+        )
+        assert ratchet_h32_static_unroll in (4, 8, 16)
+        self.ratchet_h32_static_unroll = int(ratchet_h32_static_unroll)
+        self.ratchet_h32_direct_bounds = bool(ratchet_h32_direct_bounds)
+        self.ratchet_h64_epi1 = bool(ratchet_h64_epi1) and num_heads == 64
         # Opt-in BF16 head math; the default FP32 epilogue is retained.
         self.native_lowp = bool(native_bf16 or native_fp16)
         self.native_dtype = cutlass.Float16 if native_fp16 else cutlass.BFloat16
@@ -300,13 +314,24 @@ class FP8PrefillMQALogitsKernel:
         self.dsv4_alias_kv = dsv4_alias_kv
         # A nonzero period routes fixed four-head groups through the integer pipe.
         # The raw E4M3FN D128 dot is bounded before scales.
-        assert dsv4_integer_period in (0, 32, 64)
+        assert dsv4_integer_period in (0, 4, 8, 16, 32, 64)
         assert not dsv4_integer_period or (num_heads == 64 and head_dim == 128)
-        self.dsv4_integer_head_mask = sum(
-            1 << h
-            for h in range(64)
-            if dsv4_integer_period and h % dsv4_integer_period < 4
-        )
+        if int(ratchet_h64_int_mask):
+            assert num_heads == 64 and head_dim == 128
+            self.dsv4_integer_head_mask = int(ratchet_h64_int_mask) & ((1 << 64) - 1)
+        else:
+            self.dsv4_integer_head_mask = sum(
+                1 << h
+                for h in range(64)
+                if dsv4_integer_period and h % dsv4_integer_period < 4
+            )
+        for _g in range(16):
+            assert ((self.dsv4_integer_head_mask >> (_g * 4)) & 0xF) in (0x0, 0x3, 0xF)
+        if self.static_loop32 and self.ratchet_max_smem_tiles > 0 and self.ratchet_tile_mult == 8:
+            assert (
+                self.ratchet_h32_static_unroll * self.splits <= 16
+                and 16 % (self.ratchet_h32_static_unroll * self.splits) == 0
+            )
         self.qsa_weights = qsa_weights
         self.qsa_unit_scale = qsa_unit_scale
         # At H4, one 16-column TMEM load covers four queries. Cache their weights per Q block.
@@ -366,7 +391,7 @@ class FP8PrefillMQALogitsKernel:
             and weights_prepared
             and use_relu_trick
         )
-        if self.interleaved_queries:
+        if self.interleaved_queries or self.ratchet_h64_epi1:
             num_epi_subtiles = 1
         self.num_epi_subtiles = num_epi_subtiles
         self.epi_dtype = epi_dtype
@@ -1328,7 +1353,9 @@ class FP8PrefillMQALogitsKernel:
 
         # H64 native math needs 112 registers: producers release to 32 first.
         # 512 * 112 + 128 * 32 fits the SM register file without spills.
-        if cutlass.const_expr(self.num_heads == 32 or self.native_lowp):
+        if cutlass.const_expr(
+            self.num_heads == 32 or self.native_lowp or self.ratchet_h64_epi1
+        ):
             if not is_math_warp:
                 cute.arch.warpgroup_reg_dealloc(32)
         if is_tma_warp_0:
@@ -1663,7 +1690,9 @@ class FP8PrefillMQALogitsKernel:
                     has_work = next_q_block_idx >= 0
 
         elif is_math_warp:
-            if cutlass.const_expr(self.num_heads == 32 or self.native_lowp):
+            if cutlass.const_expr(
+                self.num_heads == 32 or self.native_lowp or self.ratchet_h64_epi1
+            ):
                 cute.arch.warpgroup_reg_alloc(104 if self.glm_two_math_wg else 112)
             tmem.allocate(num_tmem_alloc_cols_total)
             subset_barrier(barrier_id=1, number_of_threads=self.num_math_threads + 32)
@@ -1880,12 +1909,26 @@ class FP8PrefillMQALogitsKernel:
                                     if cutlass.const_expr(self.use_relu_trick):
                                         if cutlass.const_expr(
                                             (
-                                                self.dsv4_integer_head_mask
-                                                >> (i * (64 // num_epi_subtiles) + h)
+                                                (
+                                                    self.dsv4_integer_head_mask
+                                                    >> (i * (64 // num_epi_subtiles) + h)
+                                                )
+                                                & 0xF
                                             )
-                                            & 1
+                                            == 0xF
                                         ):
                                             a4 = integer_relu4(x4)
+                                        elif cutlass.const_expr(
+                                            (
+                                                (
+                                                    self.dsv4_integer_head_mask
+                                                    >> (i * (64 // num_epi_subtiles) + h)
+                                                )
+                                                & 0xF
+                                            )
+                                            == 0x3
+                                        ):
+                                            a4 = mixed_integer_relu4(x4, False)
                                         else:
                                             a4 = indexer_add_packed_f32x2(
                                                 x4, abs(x4), rnd=_RND_RN
@@ -2055,14 +2098,30 @@ class FP8PrefillMQALogitsKernel:
                                         if cutlass.const_expr(self.use_relu_trick):
                                             if cutlass.const_expr(
                                                 (
-                                                    self.dsv4_integer_head_mask
-                                                    >> (
-                                                        i * (64 // num_epi_subtiles) + h
+                                                    (
+                                                        self.dsv4_integer_head_mask
+                                                        >> (
+                                                            i * (64 // num_epi_subtiles) + h
+                                                        )
                                                     )
+                                                    & 0xF
                                                 )
-                                                & 1
+                                                == 0xF
                                             ):
                                                 a4 = integer_relu4(x4)
+                                            elif cutlass.const_expr(
+                                                (
+                                                    (
+                                                        self.dsv4_integer_head_mask
+                                                        >> (
+                                                            i * (64 // num_epi_subtiles) + h
+                                                        )
+                                                    )
+                                                    & 0xF
+                                                )
+                                                == 0x3
+                                            ):
+                                                a4 = mixed_integer_relu4(x4, False)
                                             else:
                                                 a4 = indexer_add_packed_f32x2(
                                                     x4, abs(x4), rnd=_RND_RN
@@ -2317,19 +2376,42 @@ class FP8PrefillMQALogitsKernel:
                                                 ):
                                                     if cutlass.const_expr(
                                                         (
-                                                            self.dsv4_integer_head_mask
-                                                            >> (
-                                                                i
-                                                                * (
-                                                                    64
-                                                                    // num_epi_subtiles
+                                                            (
+                                                                self.dsv4_integer_head_mask
+                                                                >> (
+                                                                    i
+                                                                    * (
+                                                                        64
+                                                                        // num_epi_subtiles
+                                                                    )
+                                                                    + h
                                                                 )
-                                                                + h
                                                             )
+                                                            & 0xF
                                                         )
-                                                        & 1
+                                                        == 0xF
                                                     ):
                                                         a4 = integer_relu4(x4)
+                                                    elif cutlass.const_expr(
+                                                        (
+                                                            (
+                                                                self.dsv4_integer_head_mask
+                                                                >> (
+                                                                    i
+                                                                    * (
+                                                                        64
+                                                                        // num_epi_subtiles
+                                                                    )
+                                                                    + h
+                                                                )
+                                                            )
+                                                            & 0xF
+                                                        )
+                                                        == 0x3
+                                                    ):
+                                                        a4 = mixed_integer_relu4(
+                                                            x4, False
+                                                        )
                                                     else:
                                                         a4 = indexer_add_packed_f32x2(
                                                             x4, abs(x4), rnd=_RND_RN
@@ -2568,19 +2650,42 @@ class FP8PrefillMQALogitsKernel:
                                                 ):
                                                     if cutlass.const_expr(
                                                         (
-                                                            self.dsv4_integer_head_mask
-                                                            >> (
-                                                                i
-                                                                * (
-                                                                    64
-                                                                    // num_epi_subtiles
+                                                            (
+                                                                self.dsv4_integer_head_mask
+                                                                >> (
+                                                                    i
+                                                                    * (
+                                                                        64
+                                                                        // num_epi_subtiles
+                                                                    )
+                                                                    + h
                                                                 )
-                                                                + h
                                                             )
+                                                            & 0xF
                                                         )
-                                                        & 1
+                                                        == 0xF
                                                     ):
                                                         a4 = integer_relu4(x4)
+                                                    elif cutlass.const_expr(
+                                                        (
+                                                            (
+                                                                self.dsv4_integer_head_mask
+                                                                >> (
+                                                                    i
+                                                                    * (
+                                                                        64
+                                                                        // num_epi_subtiles
+                                                                    )
+                                                                    + h
+                                                                )
+                                                            )
+                                                            & 0xF
+                                                        )
+                                                        == 0x3
+                                                    ):
+                                                        a4 = mixed_integer_relu4(
+                                                            x4, False
+                                                        )
                                                     else:
                                                         a4 = indexer_add_packed_f32x2(
                                                             x4, abs(x4), rnd=_RND_RN
@@ -2770,15 +2875,32 @@ class FP8PrefillMQALogitsKernel:
                                             if cutlass.const_expr(self.use_relu_trick):
                                                 if cutlass.const_expr(
                                                     (
-                                                        self.dsv4_integer_head_mask
-                                                        >> (
-                                                            i * (64 // num_epi_subtiles)
-                                                            + h
+                                                        (
+                                                            self.dsv4_integer_head_mask
+                                                            >> (
+                                                                i * (64 // num_epi_subtiles)
+                                                                + h
+                                                            )
                                                         )
+                                                        & 0xF
                                                     )
-                                                    & 1
+                                                    == 0xF
                                                 ):
                                                     a4 = integer_relu4(x4)
+                                                elif cutlass.const_expr(
+                                                    (
+                                                        (
+                                                            self.dsv4_integer_head_mask
+                                                            >> (
+                                                                i * (64 // num_epi_subtiles)
+                                                                + h
+                                                            )
+                                                        )
+                                                        & 0xF
+                                                    )
+                                                    == 0x3
+                                                ):
+                                                    a4 = mixed_integer_relu4(x4, False)
                                                 else:
                                                     a4 = indexer_add_packed_f32x2(
                                                         x4, abs(x4), rnd=_RND_RN
@@ -2958,12 +3080,26 @@ class FP8PrefillMQALogitsKernel:
                                     if cutlass.const_expr(self.use_relu_trick):
                                         if cutlass.const_expr(
                                             (
-                                                self.dsv4_integer_head_mask
-                                                >> (i * (64 // num_epi_subtiles) + h)
+                                                (
+                                                    self.dsv4_integer_head_mask
+                                                    >> (i * (64 // num_epi_subtiles) + h)
+                                                )
+                                                & 0xF
                                             )
-                                            & 1
+                                            == 0xF
                                         ):
                                             a4 = integer_relu4(x4)
+                                        elif cutlass.const_expr(
+                                            (
+                                                (
+                                                    self.dsv4_integer_head_mask
+                                                    >> (i * (64 // num_epi_subtiles) + h)
+                                                )
+                                                & 0xF
+                                            )
+                                            == 0x3
+                                        ):
+                                            a4 = mixed_integer_relu4(x4, False)
                                         else:
                                             a4 = indexer_add_packed_f32x2(
                                                 x4, abs(x4), rnd=_RND_RN
@@ -3194,9 +3330,14 @@ class FP8PrefillMQALogitsKernel:
                                             + cached_h
                                         )
                                         if cutlass.const_expr(
-                                            self.ratchet_h32_int_relu
-                                            and self.use_relu_trick
-                                            and cached_h < 4
+                                            self.use_relu_trick
+                                            and (
+                                                (
+                                                    self.ratchet_h32_int_mask
+                                                    >> cached_h
+                                                )
+                                                & 1
+                                            )
                                         ):
                                             w_u = w_u * cutlass.Float32(2.0)
                                         glm_weights[cached_h * 2 + local_q] = w_u
@@ -3224,9 +3365,7 @@ class FP8PrefillMQALogitsKernel:
                     # Retire empty producer tiles after Q/weight setup so the
                     # empty-range branch does not affect scoring-loop scheduling.
                     if kv_idx >= num_kv:
-                        if cutlass.const_expr(
-                            self.num_heads == 64 and self.dsv4_direct_sync
-                        ):
+                        if cutlass.const_expr(self.dsv4_direct_sync):
                             cute.arch.mbarrier_wait(
                                 storage.umma_mbar_0.data_ptr()
                                 + umma_cons_state_0.index,
@@ -3243,18 +3382,33 @@ class FP8PrefillMQALogitsKernel:
                         umma_cons_state_0.advance()
                     if cutlass.const_expr(self.num_heads == 32):
                         if cutlass.const_expr(self.static_loop32):
-                            # Four tiles restore both pipeline rings to their entry stages. Branch on the entry stage
-                            # once so each TMEM and barrier index is a compile-time constant.
+                            # Unrolled group (multiple of 4) restores the 2-stage TMEM ring to its entry stage.
                             while (
                                 (
-                                    (kv_idx + self.splits * 3 < num_kv)
+                                    (
+                                        kv_idx
+                                        + self.splits
+                                        * (self.ratchet_h32_static_unroll - 1)
+                                        < num_kv
+                                    )
                                     & (
-                                        (kv_idx + self.splits * 3 + 1) * 128
+                                        (
+                                            kv_idx
+                                            + self.splits
+                                            * (self.ratchet_h32_static_unroll - 1)
+                                            + 1
+                                        )
+                                        * 128
                                         <= num_kv_tokens
                                     )
                                 )
                                 if cutlass.const_expr(self.unclamped_scale32)
-                                else (kv_idx + self.splits * 3 < num_kv)
+                                else (
+                                    kv_idx
+                                    + self.splits
+                                    * (self.ratchet_h32_static_unroll - 1)
+                                    < num_kv
+                                )
                             ):
                                 phase0 = umma_cons_state_0.phase
                                 phase1 = phase0 ^ 1
@@ -3278,7 +3432,9 @@ class FP8PrefillMQALogitsKernel:
                                         )
                                         else cutlass.Int32(0)
                                     )
-                                    for kv_unroll in cutlass.range_constexpr(4):
+                                    for kv_unroll in cutlass.range_constexpr(
+                                        self.ratchet_h32_static_unroll
+                                    ):
                                         kv_pos = (
                                             (
                                                 _super_base
@@ -3324,9 +3480,16 @@ class FP8PrefillMQALogitsKernel:
                                                 else min(kv_pos, num_kv_tokens - 1)
                                             ]
                                         )
-                                        umma_pipeline_0.consumer_wait(
-                                            stage_a[kv_unroll]
-                                        )
+                                        if cutlass.const_expr(self.dsv4_direct_sync):
+                                            cute.arch.mbarrier_wait(
+                                                storage.umma_mbar_0.data_ptr()
+                                                + stage_a[kv_unroll].index,
+                                                stage_a[kv_unroll].phase,
+                                            )
+                                        else:
+                                            umma_pipeline_0.consumer_wait(
+                                                stage_a[kv_unroll]
+                                            )
                                         tAcc = tCtAcc_base_0[
                                             (None, None, None, stage_a[kv_unroll].index)
                                         ][((None, None), 0, 0)]
@@ -3360,9 +3523,18 @@ class FP8PrefillMQALogitsKernel:
                                                 if cutlass.const_expr(
                                                     chunk == 2 * num_epi_subtiles - 1
                                                 ):
-                                                    umma_pipeline_0.consumer_release(
-                                                        stage_a[kv_unroll]
-                                                    )
+                                                    if cutlass.const_expr(
+                                                        self.dsv4_direct_sync
+                                                    ):
+                                                        cute.arch.mbarrier_arrive(
+                                                            storage.umma_mbar_0.data_ptr()
+                                                            + self.num_umma_stages
+                                                            + stage_a[kv_unroll].index
+                                                        )
+                                                    else:
+                                                        umma_pipeline_0.consumer_release(
+                                                            stage_a[kv_unroll]
+                                                        )
                                                     stage_a[kv_unroll].advance()
                                                 pair_acc = interleaved_partial(
                                                     tTR_rAcc,
@@ -3371,11 +3543,7 @@ class FP8PrefillMQALogitsKernel:
                                                     chunk * (16 // num_epi_subtiles),
                                                     16 // num_epi_subtiles,
                                                     self.use_relu_trick,
-                                                    integer_mask=(
-                                                        15
-                                                        if self.ratchet_h32_int_relu
-                                                        else 0
-                                                    ),
+                                                    integer_mask=self.ratchet_h32_int_mask,
                                                 )
                                             result = cute.make_tensor(
                                                 pair_acc.iterator, cute.make_layout(2)
@@ -3756,42 +3924,76 @@ class FP8PrefillMQALogitsKernel:
                                                     + bank_id * bank_span
                                                 )
                                             )
-                                            valid0 = (kv_pos >= start_cache[0]) & (
-                                                kv_pos < end_cache[0]
-                                            )
-                                            valid1 = (kv_pos >= start_cache[1]) & (
-                                                kv_pos < end_cache[1]
-                                            )
                                             if cutlass.const_expr(
-                                                not self.full_q_blocks
+                                                self.ratchet_h32_direct_bounds
+                                                and self.full_q_blocks
                                             ):
-                                                valid0 = valid0 & (
-                                                    pair_row < num_q_tokens
+                                                cursors[0], cursors[1] = fused_publish_pair(
+                                                    pair_ptr,
+                                                    pair_ptr + candidates.stride[0],
+                                                    scores[0],
+                                                    scores[1],
+                                                    tau_cache[0],
+                                                    tau_cache[1],
+                                                    cutlass.Int32(1),
+                                                    cutlass.Int32(1),
+                                                    kv_pos,
+                                                    cursors[0],
+                                                    cursors[1],
+                                                    bank_span,
+                                                    self.output_dtype,
+                                                    self.glm_skip_empty,
+                                                    packed=candidates.element_type
+                                                    == cutlass.Int32,
+                                                    ordered_threshold=self.num_heads
+                                                    == 32,
+                                                    bounds=(
+                                                        start_cache[0],
+                                                        end_cache[0],
+                                                        start_cache[1],
+                                                        end_cache[1],
+                                                    ),
+                                                    strict_gt=self.ratchet_strict_gt,
+                                                    streaming=self.ratchet_streaming_store,
                                                 )
-                                                valid1 = valid1 & (
-                                                    pair_row + 1 < num_q_tokens
+                                            else:
+                                                valid0 = (kv_pos >= start_cache[0]) & (
+                                                    kv_pos < end_cache[0]
                                                 )
-                                            cursors[0], cursors[1] = fused_publish_pair(
-                                                pair_ptr,
-                                                pair_ptr + candidates.stride[0],
-                                                scores[0],
-                                                scores[1],
-                                                tau_cache[0],
-                                                tau_cache[1],
-                                                valid0,
-                                                valid1,
-                                                kv_pos,
-                                                cursors[0],
-                                                cursors[1],
-                                                bank_span,
-                                                self.output_dtype,
-                                                self.glm_skip_empty,
-                                                packed=candidates.element_type
-                                                == cutlass.Int32,
-                                                ordered_threshold=self.num_heads == 32,
-                                                strict_gt=self.ratchet_strict_gt,
-                                    streaming=self.ratchet_streaming_store,
-                                            )
+                                                valid1 = (kv_pos >= start_cache[1]) & (
+                                                    kv_pos < end_cache[1]
+                                                )
+                                                if cutlass.const_expr(
+                                                    not self.full_q_blocks
+                                                ):
+                                                    valid0 = valid0 & (
+                                                        pair_row < num_q_tokens
+                                                    )
+                                                    valid1 = valid1 & (
+                                                        pair_row + 1 < num_q_tokens
+                                                    )
+                                                cursors[0], cursors[1] = fused_publish_pair(
+                                                    pair_ptr,
+                                                    pair_ptr + candidates.stride[0],
+                                                    scores[0],
+                                                    scores[1],
+                                                    tau_cache[0],
+                                                    tau_cache[1],
+                                                    valid0,
+                                                    valid1,
+                                                    kv_pos,
+                                                    cursors[0],
+                                                    cursors[1],
+                                                    bank_span,
+                                                    self.output_dtype,
+                                                    self.glm_skip_empty,
+                                                    packed=candidates.element_type
+                                                    == cutlass.Int32,
+                                                    ordered_threshold=self.num_heads
+                                                    == 32,
+                                                    strict_gt=self.ratchet_strict_gt,
+                                                    streaming=self.ratchet_streaming_store,
+                                                )
                                         else:
                                             for local_q in cutlass.range_constexpr(
                                                 self.block_q
@@ -3931,7 +4133,9 @@ class FP8PrefillMQALogitsKernel:
                                         )
                                         else cutlass.Int32(0)
                                     )
-                                    for kv_unroll in cutlass.range_constexpr(4):
+                                    for kv_unroll in cutlass.range_constexpr(
+                                        self.ratchet_h32_static_unroll
+                                    ):
                                         kv_pos = (
                                             (
                                                 _super_base
@@ -3977,9 +4181,16 @@ class FP8PrefillMQALogitsKernel:
                                                 else min(kv_pos, num_kv_tokens - 1)
                                             ]
                                         )
-                                        umma_pipeline_0.consumer_wait(
-                                            stage_b[kv_unroll]
-                                        )
+                                        if cutlass.const_expr(self.dsv4_direct_sync):
+                                            cute.arch.mbarrier_wait(
+                                                storage.umma_mbar_0.data_ptr()
+                                                + stage_b[kv_unroll].index,
+                                                stage_b[kv_unroll].phase,
+                                            )
+                                        else:
+                                            umma_pipeline_0.consumer_wait(
+                                                stage_b[kv_unroll]
+                                            )
                                         tAcc = tCtAcc_base_0[
                                             (None, None, None, stage_b[kv_unroll].index)
                                         ][((None, None), 0, 0)]
@@ -4013,9 +4224,18 @@ class FP8PrefillMQALogitsKernel:
                                                 if cutlass.const_expr(
                                                     chunk == 2 * num_epi_subtiles - 1
                                                 ):
-                                                    umma_pipeline_0.consumer_release(
-                                                        stage_b[kv_unroll]
-                                                    )
+                                                    if cutlass.const_expr(
+                                                        self.dsv4_direct_sync
+                                                    ):
+                                                        cute.arch.mbarrier_arrive(
+                                                            storage.umma_mbar_0.data_ptr()
+                                                            + self.num_umma_stages
+                                                            + stage_b[kv_unroll].index
+                                                        )
+                                                    else:
+                                                        umma_pipeline_0.consumer_release(
+                                                            stage_b[kv_unroll]
+                                                        )
                                                     stage_b[kv_unroll].advance()
                                                 pair_acc = interleaved_partial(
                                                     tTR_rAcc,
@@ -4024,11 +4244,7 @@ class FP8PrefillMQALogitsKernel:
                                                     chunk * (16 // num_epi_subtiles),
                                                     16 // num_epi_subtiles,
                                                     self.use_relu_trick,
-                                                    integer_mask=(
-                                                        15
-                                                        if self.ratchet_h32_int_relu
-                                                        else 0
-                                                    ),
+                                                    integer_mask=self.ratchet_h32_int_mask,
                                                 )
                                             result = cute.make_tensor(
                                                 pair_acc.iterator, cute.make_layout(2)
@@ -4409,42 +4625,76 @@ class FP8PrefillMQALogitsKernel:
                                                     + bank_id * bank_span
                                                 )
                                             )
-                                            valid0 = (kv_pos >= start_cache[0]) & (
-                                                kv_pos < end_cache[0]
-                                            )
-                                            valid1 = (kv_pos >= start_cache[1]) & (
-                                                kv_pos < end_cache[1]
-                                            )
                                             if cutlass.const_expr(
-                                                not self.full_q_blocks
+                                                self.ratchet_h32_direct_bounds
+                                                and self.full_q_blocks
                                             ):
-                                                valid0 = valid0 & (
-                                                    pair_row < num_q_tokens
+                                                cursors[0], cursors[1] = fused_publish_pair(
+                                                    pair_ptr,
+                                                    pair_ptr + candidates.stride[0],
+                                                    scores[0],
+                                                    scores[1],
+                                                    tau_cache[0],
+                                                    tau_cache[1],
+                                                    cutlass.Int32(1),
+                                                    cutlass.Int32(1),
+                                                    kv_pos,
+                                                    cursors[0],
+                                                    cursors[1],
+                                                    bank_span,
+                                                    self.output_dtype,
+                                                    self.glm_skip_empty,
+                                                    packed=candidates.element_type
+                                                    == cutlass.Int32,
+                                                    ordered_threshold=self.num_heads
+                                                    == 32,
+                                                    bounds=(
+                                                        start_cache[0],
+                                                        end_cache[0],
+                                                        start_cache[1],
+                                                        end_cache[1],
+                                                    ),
+                                                    strict_gt=self.ratchet_strict_gt,
+                                                    streaming=self.ratchet_streaming_store,
                                                 )
-                                                valid1 = valid1 & (
-                                                    pair_row + 1 < num_q_tokens
+                                            else:
+                                                valid0 = (kv_pos >= start_cache[0]) & (
+                                                    kv_pos < end_cache[0]
                                                 )
-                                            cursors[0], cursors[1] = fused_publish_pair(
-                                                pair_ptr,
-                                                pair_ptr + candidates.stride[0],
-                                                scores[0],
-                                                scores[1],
-                                                tau_cache[0],
-                                                tau_cache[1],
-                                                valid0,
-                                                valid1,
-                                                kv_pos,
-                                                cursors[0],
-                                                cursors[1],
-                                                bank_span,
-                                                self.output_dtype,
-                                                self.glm_skip_empty,
-                                                packed=candidates.element_type
-                                                == cutlass.Int32,
-                                                ordered_threshold=self.num_heads == 32,
-                                                strict_gt=self.ratchet_strict_gt,
-                                    streaming=self.ratchet_streaming_store,
-                                            )
+                                                valid1 = (kv_pos >= start_cache[1]) & (
+                                                    kv_pos < end_cache[1]
+                                                )
+                                                if cutlass.const_expr(
+                                                    not self.full_q_blocks
+                                                ):
+                                                    valid0 = valid0 & (
+                                                        pair_row < num_q_tokens
+                                                    )
+                                                    valid1 = valid1 & (
+                                                        pair_row + 1 < num_q_tokens
+                                                    )
+                                                cursors[0], cursors[1] = fused_publish_pair(
+                                                    pair_ptr,
+                                                    pair_ptr + candidates.stride[0],
+                                                    scores[0],
+                                                    scores[1],
+                                                    tau_cache[0],
+                                                    tau_cache[1],
+                                                    valid0,
+                                                    valid1,
+                                                    kv_pos,
+                                                    cursors[0],
+                                                    cursors[1],
+                                                    bank_span,
+                                                    self.output_dtype,
+                                                    self.glm_skip_empty,
+                                                    packed=candidates.element_type
+                                                    == cutlass.Int32,
+                                                    ordered_threshold=self.num_heads
+                                                    == 32,
+                                                    strict_gt=self.ratchet_strict_gt,
+                                                    streaming=self.ratchet_streaming_store,
+                                                )
                                         else:
                                             for local_q in cutlass.range_constexpr(
                                                 self.block_q
@@ -4622,7 +4872,14 @@ class FP8PrefillMQALogitsKernel:
                                         else min(kv_pos, num_kv_tokens - 1)
                                     ]
                                 )
-                                umma_pipeline_0.consumer_wait(umma_cons_state_0)
+                                if cutlass.const_expr(self.dsv4_direct_sync):
+                                    cute.arch.mbarrier_wait(
+                                        storage.umma_mbar_0.data_ptr()
+                                        + umma_cons_state_0.index,
+                                        umma_cons_state_0.phase,
+                                    )
+                                else:
+                                    umma_pipeline_0.consumer_wait(umma_cons_state_0)
                                 tAcc = tCtAcc_base_0[
                                     (None, None, None, umma_cons_state_0.index)
                                 ][((None, None), 0, 0)]
@@ -4655,9 +4912,16 @@ class FP8PrefillMQALogitsKernel:
                                         if cutlass.const_expr(
                                             chunk == 2 * num_epi_subtiles - 1
                                         ):
-                                            umma_pipeline_0.consumer_release(
-                                                umma_cons_state_0
-                                            )
+                                            if cutlass.const_expr(self.dsv4_direct_sync):
+                                                cute.arch.mbarrier_arrive(
+                                                    storage.umma_mbar_0.data_ptr()
+                                                    + self.num_umma_stages
+                                                    + umma_cons_state_0.index
+                                                )
+                                            else:
+                                                umma_pipeline_0.consumer_release(
+                                                    umma_cons_state_0
+                                                )
                                             umma_cons_state_0.advance()
                                         pair_acc = interleaved_partial(
                                             tTR_rAcc,
@@ -4666,11 +4930,7 @@ class FP8PrefillMQALogitsKernel:
                                             chunk * (16 // num_epi_subtiles),
                                             16 // num_epi_subtiles,
                                             self.use_relu_trick,
-                                            integer_mask=(
-                                                15
-                                                if self.ratchet_h32_int_relu
-                                                else 0
-                                            ),
+                                            integer_mask=self.ratchet_h32_int_mask,
                                         )
                                     result = cute.make_tensor(
                                         pair_acc.iterator, cute.make_layout(2)
@@ -4995,35 +5255,70 @@ class FP8PrefillMQALogitsKernel:
                                             + bank_id * bank_span
                                         )
                                     )
-                                    valid0 = (kv_pos >= start_cache[0]) & (
-                                        kv_pos < end_cache[0]
-                                    )
-                                    valid1 = (kv_pos >= start_cache[1]) & (
-                                        kv_pos < end_cache[1]
-                                    )
-                                    if cutlass.const_expr(not self.full_q_blocks):
-                                        valid0 = valid0 & (pair_row < num_q_tokens)
-                                        valid1 = valid1 & (pair_row + 1 < num_q_tokens)
-                                    cursors[0], cursors[1] = fused_publish_pair(
-                                        pair_ptr,
-                                        pair_ptr + candidates.stride[0],
-                                        scores[0],
-                                        scores[1],
-                                        tau_cache[0],
-                                        tau_cache[1],
-                                        valid0,
-                                        valid1,
-                                        kv_pos,
-                                        cursors[0],
-                                        cursors[1],
-                                        bank_span,
-                                        self.output_dtype,
-                                        self.glm_skip_empty,
-                                        packed=candidates.element_type == cutlass.Int32,
-                                        ordered_threshold=self.num_heads == 32,
-                                        strict_gt=self.ratchet_strict_gt,
-                                    streaming=self.ratchet_streaming_store,
-                                    )
+                                    if cutlass.const_expr(
+                                        self.ratchet_h32_direct_bounds
+                                        and self.full_q_blocks
+                                    ):
+                                        cursors[0], cursors[1] = fused_publish_pair(
+                                            pair_ptr,
+                                            pair_ptr + candidates.stride[0],
+                                            scores[0],
+                                            scores[1],
+                                            tau_cache[0],
+                                            tau_cache[1],
+                                            cutlass.Int32(1),
+                                            cutlass.Int32(1),
+                                            kv_pos,
+                                            cursors[0],
+                                            cursors[1],
+                                            bank_span,
+                                            self.output_dtype,
+                                            self.glm_skip_empty,
+                                            packed=candidates.element_type
+                                            == cutlass.Int32,
+                                            ordered_threshold=self.num_heads == 32,
+                                            bounds=(
+                                                start_cache[0],
+                                                end_cache[0],
+                                                start_cache[1],
+                                                end_cache[1],
+                                            ),
+                                            strict_gt=self.ratchet_strict_gt,
+                                            streaming=self.ratchet_streaming_store,
+                                        )
+                                    else:
+                                        valid0 = (kv_pos >= start_cache[0]) & (
+                                            kv_pos < end_cache[0]
+                                        )
+                                        valid1 = (kv_pos >= start_cache[1]) & (
+                                            kv_pos < end_cache[1]
+                                        )
+                                        if cutlass.const_expr(not self.full_q_blocks):
+                                            valid0 = valid0 & (pair_row < num_q_tokens)
+                                            valid1 = valid1 & (
+                                                pair_row + 1 < num_q_tokens
+                                            )
+                                        cursors[0], cursors[1] = fused_publish_pair(
+                                            pair_ptr,
+                                            pair_ptr + candidates.stride[0],
+                                            scores[0],
+                                            scores[1],
+                                            tau_cache[0],
+                                            tau_cache[1],
+                                            valid0,
+                                            valid1,
+                                            kv_pos,
+                                            cursors[0],
+                                            cursors[1],
+                                            bank_span,
+                                            self.output_dtype,
+                                            self.glm_skip_empty,
+                                            packed=candidates.element_type
+                                            == cutlass.Int32,
+                                            ordered_threshold=self.num_heads == 32,
+                                            strict_gt=self.ratchet_strict_gt,
+                                            streaming=self.ratchet_streaming_store,
+                                        )
                                 else:
                                     for local_q in cutlass.range_constexpr(
                                         self.block_q // (self.num_math_threads // 128)
@@ -5142,7 +5437,14 @@ class FP8PrefillMQALogitsKernel:
                                 else min(kv_pos, num_kv_tokens - 1)
                             ]
                         )
-                        umma_pipeline_0.consumer_wait(umma_cons_state_0)
+                        if cutlass.const_expr(self.dsv4_direct_sync):
+                            cute.arch.mbarrier_wait(
+                                storage.umma_mbar_0.data_ptr()
+                                + umma_cons_state_0.index,
+                                umma_cons_state_0.phase,
+                            )
+                        else:
+                            umma_pipeline_0.consumer_wait(umma_cons_state_0)
                         tAcc = tCtAcc_base_0[
                             (None, None, None, umma_cons_state_0.index)
                         ][((None, None), 0, 0)]
@@ -5171,7 +5473,14 @@ class FP8PrefillMQALogitsKernel:
                                 if cutlass.const_expr(
                                     chunk == 2 * num_epi_subtiles - 1
                                 ):
-                                    umma_pipeline_0.consumer_release(umma_cons_state_0)
+                                    if cutlass.const_expr(self.dsv4_direct_sync):
+                                        cute.arch.mbarrier_arrive(
+                                            storage.umma_mbar_0.data_ptr()
+                                            + self.num_umma_stages
+                                            + umma_cons_state_0.index
+                                        )
+                                    else:
+                                        umma_pipeline_0.consumer_release(umma_cons_state_0)
                                     umma_cons_state_0.advance()
                                 pair_acc = interleaved_partial(
                                     tTR_rAcc,
@@ -5180,9 +5489,7 @@ class FP8PrefillMQALogitsKernel:
                                     chunk * (16 // num_epi_subtiles),
                                     16 // num_epi_subtiles,
                                     self.use_relu_trick,
-                                    integer_mask=(
-                                        15 if self.ratchet_h32_int_relu else 0
-                                    ),
+                                    integer_mask=self.ratchet_h32_int_mask,
                                 )
                             result = cute.make_tensor(
                                 pair_acc.iterator, cute.make_layout(2)
@@ -5455,35 +5762,66 @@ class FP8PrefillMQALogitsKernel:
                                     + bank_id * bank_span
                                 )
                             )
-                            valid0 = (kv_pos >= start_cache[0]) & (
-                                kv_pos < end_cache[0]
-                            )
-                            valid1 = (kv_pos >= start_cache[1]) & (
-                                kv_pos < end_cache[1]
-                            )
-                            if cutlass.const_expr(not self.full_q_blocks):
-                                valid0 = valid0 & (pair_row < num_q_tokens)
-                                valid1 = valid1 & (pair_row + 1 < num_q_tokens)
-                            cursors[0], cursors[1] = fused_publish_pair(
-                                pair_ptr,
-                                pair_ptr + candidates.stride[0],
-                                scores[0],
-                                scores[1],
-                                tau_cache[0],
-                                tau_cache[1],
-                                valid0,
-                                valid1,
-                                kv_pos,
-                                cursors[0],
-                                cursors[1],
-                                bank_span,
-                                self.output_dtype,
-                                self.glm_skip_empty,
-                                packed=candidates.element_type == cutlass.Int32,
-                                ordered_threshold=self.num_heads == 32,
-                                strict_gt=self.ratchet_strict_gt,
+                            if cutlass.const_expr(
+                                self.ratchet_h32_direct_bounds
+                                and self.full_q_blocks
+                            ):
+                                cursors[0], cursors[1] = fused_publish_pair(
+                                    pair_ptr,
+                                    pair_ptr + candidates.stride[0],
+                                    scores[0],
+                                    scores[1],
+                                    tau_cache[0],
+                                    tau_cache[1],
+                                    cutlass.Int32(1),
+                                    cutlass.Int32(1),
+                                    kv_pos,
+                                    cursors[0],
+                                    cursors[1],
+                                    bank_span,
+                                    self.output_dtype,
+                                    self.glm_skip_empty,
+                                    packed=candidates.element_type == cutlass.Int32,
+                                    ordered_threshold=self.num_heads == 32,
+                                    bounds=(
+                                        start_cache[0],
+                                        end_cache[0],
+                                        start_cache[1],
+                                        end_cache[1],
+                                    ),
+                                    strict_gt=self.ratchet_strict_gt,
                                     streaming=self.ratchet_streaming_store,
-                            )
+                                )
+                            else:
+                                valid0 = (kv_pos >= start_cache[0]) & (
+                                    kv_pos < end_cache[0]
+                                )
+                                valid1 = (kv_pos >= start_cache[1]) & (
+                                    kv_pos < end_cache[1]
+                                )
+                                if cutlass.const_expr(not self.full_q_blocks):
+                                    valid0 = valid0 & (pair_row < num_q_tokens)
+                                    valid1 = valid1 & (pair_row + 1 < num_q_tokens)
+                                cursors[0], cursors[1] = fused_publish_pair(
+                                    pair_ptr,
+                                    pair_ptr + candidates.stride[0],
+                                    scores[0],
+                                    scores[1],
+                                    tau_cache[0],
+                                    tau_cache[1],
+                                    valid0,
+                                    valid1,
+                                    kv_pos,
+                                    cursors[0],
+                                    cursors[1],
+                                    bank_span,
+                                    self.output_dtype,
+                                    self.glm_skip_empty,
+                                    packed=candidates.element_type == cutlass.Int32,
+                                    ordered_threshold=self.num_heads == 32,
+                                    strict_gt=self.ratchet_strict_gt,
+                                    streaming=self.ratchet_streaming_store,
+                                )
                         else:
                             for local_q in cutlass.range_constexpr(
                                 self.block_q // (self.num_math_threads // 128)

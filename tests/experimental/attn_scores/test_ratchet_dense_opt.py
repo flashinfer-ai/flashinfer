@@ -29,6 +29,7 @@ from pathlib import Path
 try:
     import pytest
 except ImportError:  # pragma: no cover - allow bare-stdlib CPU verification
+
     class _MiniMark:
         @staticmethod
         def skipif(*_a, **_kw):
@@ -97,9 +98,7 @@ def _load_pure_ratchet_helpers():
     return ns
 
 
-def _sorted_wave_num_kv_ref(
-    tiles: list[int], q_end: int, kv_per_tile: int
-) -> int:
+def _sorted_wave_num_kv_ref(tiles: list[int], q_end: int, kv_per_tile: int) -> int:
     """Exact CPU mirror of `_sorted_wave_num_kv` in fp8_safe_filter.py / fp4_safe_filter.py."""
     n_tiles = len(tiles)
     tile_keys = 128 * kv_per_tile
@@ -175,7 +174,9 @@ def _get_func_params(tree: ast.AST, cls_name: str | None, fn_name: str):
 def test_cutedsl_signatures_and_launch_args_match():
     """Verify every modified CuTe DSL kernel, compiler wrapper, and launch tuple agrees."""
     trees = {
-        name: ast.parse((_PREFILL_DIR / f"{name}.py").read_text(), filename=f"{name}.py")
+        name: ast.parse(
+            (_PREFILL_DIR / f"{name}.py").read_text(), filename=f"{name}.py"
+        )
         for name in (
             "qsa_publish",
             "fp8_safe_filter",
@@ -186,8 +187,12 @@ def test_cutedsl_signatures_and_launch_args_match():
     }
 
     # RatchetSeedSelector __call__ / kernel / compile_ratchet_seed_selector alignment
-    call_pos, _, _ = _get_func_params(trees["ratchet_seed"], "RatchetSeedSelector", "__call__")
-    kern_pos, _, _ = _get_func_params(trees["ratchet_seed"], "RatchetSeedSelector", "kernel")
+    call_pos, _, _ = _get_func_params(
+        trees["ratchet_seed"], "RatchetSeedSelector", "__call__"
+    )
+    kern_pos, _, _ = _get_func_params(
+        trees["ratchet_seed"], "RatchetSeedSelector", "kernel"
+    )
     assert call_pos[1:-1] == kern_pos[1:]
     _, _, comp_node = _get_func_params(
         trees["ratchet_seed"], None, "compile_ratchet_seed_selector"
@@ -266,7 +271,11 @@ def test_cutedsl_signatures_and_launch_args_match():
         _, _, cnode = _get_func_params(trees["ratchet"], None, comp_fn)
         checked = 0
         for n in ast.walk(cnode):
-            if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "dict":
+            if (
+                isinstance(n, ast.Call)
+                and isinstance(n.func, ast.Name)
+                and n.func.id == "dict"
+            ):
                 for kw in n.keywords:
                     assert kw.arg in valid, f"{cls_name}.__init__ missing {kw.arg}"
                     checked += 1
@@ -324,13 +333,23 @@ def test_qsa_publish_ptx_streaming_templates():
                     + "@ps st.global.v2.b32 [address],{$5,value}; }"
                 )
                 if packed:
-                    asm = _replace_ptx(asm, "mad.wide.u32 address,pos,8,$1;", "mad.wide.u32 address,pos,4,$1;")
-                    asm = _replace_ptx(asm, "@ps st.global.v2.b32 [address],{$5,value};", "@ps st.global.b32 [address],value;")
+                    asm = _replace_ptx(
+                        asm,
+                        "mad.wide.u32 address,pos,8,$1;",
+                        "mad.wide.u32 address,pos,4,$1;",
+                    )
+                    asm = _replace_ptx(
+                        asm,
+                        "@ps st.global.v2.b32 [address],{$5,value};",
+                        "@ps st.global.b32 [address],value;",
+                    )
                 if streaming:
                     asm = _replace_ptx(asm, "st.global.", "st.global.cs.")
                 assert asm.count("{") == asm.count("}")
                 if streaming:
-                    expected_store = "st.global.cs.b32" if packed else "st.global.cs.v2.b32"
+                    expected_store = (
+                        "st.global.cs.b32" if packed else "st.global.cs.v2.b32"
+                    )
                     assert expected_store in asm
                     assert "st.global.v2" not in asm
                 else:
@@ -364,6 +383,8 @@ def test_b200_smem_and_tile_cnt_alias_budgets():
         (512, 8192, 3),
         (1024, 8192, 3),
         (2048, 8192, 3),
+        (1024, 12288, 2),
+        (2048, 12288, 2),
     ):
         total_cta = max_keys * 4 + k * 8 + 1408 * 4 + 128 * 8 + 64 * 4
         assert max_keys * 4 >= 4096 * 4
@@ -371,17 +392,37 @@ def test_b200_smem_and_tile_cnt_alias_budgets():
 
     # Verify K2 SMEM budgets for num_kv_stages=6 on B200 (228 KiB/SM) and lean UMMA lcm(6,2)=6<=8:
     # 1) FP8 H64 (dsv4_alias_kv=True, num_q_stages=2, Uint16 sTiles <= 1600):
-    fp8_h64_smem = 6 * 128 * 128 + 2 * 256 * 128 + 2 * 256 * 4 + 6 * 128 * 4 + 1600 * 2 + 1024
+    fp8_h64_smem = (
+        6 * 128 * 128 + 2 * 256 * 128 + 2 * 256 * 4 + 6 * 128 * 4 + 1600 * 2 + 1024
+    )
     assert fp8_h64_smem <= b200_smem
     assert math.lcm(6, 2) <= 8
     # 2) FP8 H32 (sKV_1=sKV_0, num_q_stages=1 or 2, Uint16 sTiles <= 1600):
-    fp8_h32_q1_smem = 6 * 128 * 128 + 1 * 256 * 128 + 1 * 256 * 4 + 6 * 128 * 4 + 1600 * 2 + 1024
-    fp8_h32_q2_smem = 6 * 128 * 128 + 2 * 256 * 128 + 2 * 256 * 4 + 6 * 128 * 4 + 1600 * 2 + 1024
+    fp8_h32_q1_smem = (
+        6 * 128 * 128 + 1 * 256 * 128 + 1 * 256 * 4 + 6 * 128 * 4 + 1600 * 2 + 1024
+    )
+    fp8_h32_q2_smem = (
+        6 * 128 * 128 + 2 * 256 * 128 + 2 * 256 * 4 + 6 * 128 * 4 + 1600 * 2 + 1024
+    )
     assert fp8_h32_q1_smem <= b200_smem
     assert fp8_h32_q2_smem <= b200_smem
     # 3) MXFP4 H32 (num_groups=2, num_q_stages=1, N=128, Uint16 sTiles <= 1664):
-    fp4_h32_smem = 2 * 6 * (128 * 64 + 128 * 4) + 128 * 64 + 128 * 4 + 128 * 4 + 1664 * 2 + 1024
+    fp4_h32_smem = (
+        2 * 6 * (128 * 64 + 128 * 4) + 128 * 64 + 128 * 4 + 128 * 4 + 1664 * 2 + 1024
+    )
     assert fp4_h32_smem <= b200_smem
+    # 4) MXFP4 H32 Shared-KV (block_q=8, 1 shared KV pipeline x 8 stages, 2 Q stages x 2 groups):
+    fp4_shared_smem = (
+        8 * (128 * 64 + 128 * 4)
+        + 2 * 2 * (128 * 64 + 128 * 4 + 128 * 4)
+        + 1664 * 2
+        + 1538 * 4
+        + 1024
+    )
+    assert fp4_shared_smem <= b200_smem
+    # 5) W0=48 K=512 SMEM budget (2 CTAs/SM):
+    w0_48_k512_cta = 12288 * 4 + 512 * 8 + 1408 * 4 + 128 * 8 + 64 * 4
+    assert w0_48_k512_cta * 2 <= b200_smem
 
 
 # ---------------------------------------------------------------------------
@@ -441,6 +482,41 @@ def test_k512_w0_32_wave_schedule_and_fallback_bound(monkeypatch):
             scanned = target
 
 
+def test_w0_48_reduces_waves_without_weakening_ratio(monkeypatch):
+    monkeypatch.delenv("FLASHINFER_RATCHET_R_MAX", raising=False)
+    gwr = _load_pure_ratchet_helpers()["_geometric_wave_ranges"]
+    monkeypatch.setenv("FLASHINFER_RATCHET_W0_48", "0")
+    original = {
+        (nt, k): gwr(nt, k, "safe_jump")
+        for nt in range(64, 4097)
+        for k in (512, 1024, 2048)
+    }
+    monkeypatch.setenv("FLASHINFER_RATCHET_W0_48", "1")
+    activated = 0
+    for (nt, k), prior in original.items():
+        ranges = gwr(nt, k, "safe_jump")
+        assert sum(count for _, count in ranges) == nt
+        if ranges == prior:
+            continue
+        activated += 1
+        assert k >= 1024 and ranges[0] == (0, 48)
+        assert len(ranges) < len(prior)
+        scanned = 48
+        for _, count in ranges[1:]:
+            assert scanned + count <= 5.1 * scanned
+            scanned += count
+    assert activated > 0
+    assert gwr(1024, 2048, "safe_jump") == [(0, 48), (48, 176), (224, 800)]
+    # Aligned rounding has no feasible <=5.1x cut here; keep the old schedule.
+    assert gwr(1232, 2048, "safe_jump") == original[1232, 2048]
+    for nt in (2048, 3072, 4096):
+        for k in (512, 1024, 2048):
+            assert gwr(nt, k, "safe_jump") == original[nt, k]
+    monkeypatch.setenv("FLASHINFER_RATCHET_W0_48_ALL_K", "1")
+    assert gwr(1024, 512, "safe_jump") == [(0, 48), (48, 176), (224, 800)]
+    assert gwr(4096, 512, "safe_jump") == original[4096, 512]
+
+
 def test_l2_resident_final_wave_chunks_budget(monkeypatch):
     """Every long-sequence final-wave chunk stays within ~37 MB L2 residency budget."""
     monkeypatch.delenv("FLASHINFER_RATCHET_W3_CHUNKS", raising=False)
@@ -449,21 +525,23 @@ def test_l2_resident_final_wave_chunks_budget(monkeypatch):
 
     cases = [
         # (final_tiles, heads, is_mxfp4, expected_chunks, bytes_per_tile)
-        (704, 64, False, 1, 132 * 256),   # 256K FP8 H64: 23.8 MB -> 1 chunk
+        (704, 64, False, 1, 132 * 256),  # 256K FP8 H64: 23.8 MB -> 1 chunk
         (1536, 64, False, 2, 132 * 256),  # 512K FP8 H64: 26.0 MB/chunk -> 2 chunks
         (2360, 64, False, 3, 132 * 256),  # 768K FP8 H64: 26.6 MB/chunk -> 3 chunks
         (3280, 64, False, 3, 132 * 256),  # 1M   FP8 H64: 36.9 MB/chunk -> 3 chunks
-        (704, 32, False, 1, 132 * 256),   # 256K FP8 H32: 23.8 MB -> 1 chunk
+        (704, 32, False, 1, 132 * 256),  # 256K FP8 H32: 23.8 MB -> 1 chunk
         (1536, 32, False, 2, 132 * 256),  # 512K FP8 H32: 26.0 MB/chunk -> 2 chunks
         (3280, 32, False, 4, 132 * 256),  # 1M   FP8 H32: 27.7 MB/chunk -> 4 chunks
-        (1536, 32, True, 1, 68 * 256),    # 512K MXFP4:   26.7 MB -> 1 chunk
-        (3280, 32, True, 2, 68 * 256),    # 1M   MXFP4:   28.5 MB/chunk -> 2 chunks
+        (1536, 32, True, 1, 68 * 256),  # 512K MXFP4:   26.7 MB -> 1 chunk
+        (3280, 32, True, 2, 68 * 256),  # 1M   MXFP4:   28.5 MB/chunk -> 2 chunks
     ]
     for ft, heads, is_fp4, exp_c, bpt in cases:
         c = chunks_fn(ft, heads, is_fp4)
         assert c == exp_c
         chunk_mb = (math.ceil(ft / c) * bpt) / (1024.0 * 1024.0)
-        assert chunk_mb <= 37.5, f"Chunk too large ({chunk_mb:.1f} MB) for ft={ft} H={heads}"
+        assert chunk_mb <= 37.5, (
+            f"Chunk too large ({chunk_mb:.1f} MB) for ft={ft} H={heads}"
+        )
 
     # Verify baseline A/B toggle reproduces 1bdc5d2ff exactly
     monkeypatch.setenv("FLASHINFER_RATCHET_L2_CHUNK_EXTENDED", "0")
@@ -517,7 +595,9 @@ def test_centered_4096_safe_jump_zero_underflow_and_buried_needle_safety():
     mu = math.ceil(k * f)
     sigma_iid = math.sqrt(k * f * (1.0 - f))
     jr1 = compute_jr(k, n_scan, n_tot, z_cluster=11.0)
-    jr2 = min(int(k * 0.72), max(jr1 + 1, int(math.ceil(k * f + 26.0 * sigma_iid)) + 16))
+    jr2 = min(
+        int(k * 0.72), max(jr1 + 1, int(math.ceil(k * f + 26.0 * sigma_iid)) + 16)
+    )
     z2_1mf = min(32767, int(math.ceil(16.0 * (1.0 - f) * 1024.0)))
     z2_1mf_f = z2_1mf / 1024.0
 
@@ -580,9 +660,13 @@ def test_centered_4096_safe_jump_zero_underflow_and_buried_needle_safety():
                 if r2 + 1 < k:
                     underflows += 1
 
-        assert underflows == 0, f"{scenario}: observed {underflows} Safe-Jump underflows!"
+        assert underflows == 0, (
+            f"{scenario}: observed {underflows} Safe-Jump underflows!"
+        )
         if scenario in ("iid", "cluster_3x"):
-            assert t1_pass >= 145, f"{scenario}: expected high T1 jump rate, got {t1_pass}/150"
+            assert t1_pass >= 145, (
+                f"{scenario}: expected high T1 jump rate, got {t1_pass}/150"
+            )
         if scenario in ("extreme_30tiles", "buried_needle_16k"):
             assert t1_pass == 0, f"{scenario}: T1 must brake on extreme clustering"
 
@@ -607,19 +691,40 @@ _SM100_CASES = [
 
 def _fp8_ref_scores(q, k, weights, k_scale):
     dots = torch.einsum("mhd,nd->mhn", q.float(), k.float())
-    return (torch.relu(dots) * weights.float().unsqueeze(-1)).sum(dim=1) * k_scale.float().unsqueeze(0)
+    return (torch.relu(dots) * weights.float().unsqueeze(-1)).sum(
+        dim=1
+    ) * k_scale.float().unsqueeze(0)
 
 
 def _mxfp4_ref_scores(q, k, weights, q_scale, k_scale):
     lut = torch.tensor(
-        [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
+        [
+            0.0,
+            0.5,
+            1.0,
+            1.5,
+            2.0,
+            3.0,
+            4.0,
+            6.0,
+            -0.0,
+            -0.5,
+            -1.0,
+            -1.5,
+            -2.0,
+            -3.0,
+            -4.0,
+            -6.0,
+        ],
         device=q.device,
         dtype=torch.float32,
     )
 
     def _unpack(x):
         u = x.view(torch.uint8)
-        out = torch.empty((*u.shape[:-1], u.shape[-1] * 2), device=u.device, dtype=torch.float32)
+        out = torch.empty(
+            (*u.shape[:-1], u.shape[-1] * 2), device=u.device, dtype=torch.float32
+        )
         out[..., 0::2] = lut[(u & 0x0F).long()]
         out[..., 1::2] = lut[((u >> 4) & 0x0F).long()]
         return out
@@ -628,8 +733,14 @@ def _mxfp4_ref_scores(q, k, weights, q_scale, k_scale):
         exp = s.view(torch.uint8).to(torch.int32) - 127
         return torch.ldexp(torch.ones_like(exp, dtype=torch.float32), exp)
 
-    qf = (_unpack(q).view(*q.shape[:2], 4, 32) * _ue8m0(q_scale.view(torch.uint8).reshape(*q.shape[:2], 4)).unsqueeze(-1)).reshape(*q.shape[:2], 128)
-    kf = (_unpack(k).view(k.shape[0], 4, 32) * _ue8m0(k_scale.view(torch.uint8).reshape(k.shape[0], 4)).unsqueeze(-1)).reshape(k.shape[0], 128)
+    qf = (
+        _unpack(q).view(*q.shape[:2], 4, 32)
+        * _ue8m0(q_scale.view(torch.uint8).reshape(*q.shape[:2], 4)).unsqueeze(-1)
+    ).reshape(*q.shape[:2], 128)
+    kf = (
+        _unpack(k).view(k.shape[0], 4, 32)
+        * _ue8m0(k_scale.view(torch.uint8).reshape(k.shape[0], 4)).unsqueeze(-1)
+    ).reshape(k.shape[0], 128)
     dots = torch.einsum("mhd,nd->mhn", qf, kf)
     return (torch.relu(dots) * weights.float().unsqueeze(-1)).sum(dim=1)
 
@@ -650,7 +761,9 @@ def _assert_exact_topk_ref(indices, scores, starts, ends, top_k, *, sorted_asc=F
         row_scores = scores[r, s:e]
         kth = torch.topk(row_scores, top_k, largest=True, sorted=True).values[-1].item()
         got_scores = scores[r, torch.tensor(got, device=scores.device)]
-        assert (got_scores >= kth - 1e-5).all(), f"row {r}: min got {got_scores.min().item()} < kth {kth}"
+        assert (got_scores >= kth - 1e-5).all(), (
+            f"row {r}: min got {got_scores.min().item()} < kth {kth}"
+        )
         strictly_above = (row_scores > kth + 1e-5).nonzero(as_tuple=False).flatten() + s
         got_set = set(got)
         missing = [int(x) for x in strictly_above.tolist() if int(x) not in got_set]
@@ -671,28 +784,53 @@ def test_sm100_dense_opt_exact_chunk_causal_and_supertile(
     )
 
     m = 32
-    tie_fraction = 0.25 if mode == "mass_tie" else 0.0
+    tie_fraction = 0.25 if mode in ("mass_tie", "sink_tie") else 0.0
+    has_sink = mode in ("sink_zoom", "sink_tie")
     gen = torch.Generator(device="cuda").manual_seed(1337)
     weights = (torch.rand((m, heads), generator=gen, device="cuda") * 0.5 + 0.1).float()
     if qkv_dtype == "fp8":
-        q = (torch.randn((m, heads, 128), generator=gen, device="cuda") * 0.5).to(torch.float8_e4m3fn)
-        k = (torch.randn((n, 128), generator=gen, device="cuda") * 0.5).to(torch.float8_e4m3fn)
-        k_scale = torch.rand((n,), generator=gen, device="cuda", dtype=torch.float32) * 0.5 + 0.5
+        q = (torch.randn((m, heads, 128), generator=gen, device="cuda") * 0.5).to(
+            torch.float8_e4m3fn
+        )
+        k = (torch.randn((n, 128), generator=gen, device="cuda") * 0.5).to(
+            torch.float8_e4m3fn
+        )
+        k_scale = (
+            torch.rand((n,), generator=gen, device="cuda", dtype=torch.float32) * 0.5
+            + 0.5
+        )
         if tie_fraction > 0.0:
             ntie = int(n * tie_fraction)
             k[:ntie] = k[0:1]
             k_scale[:ntie] = k_scale[0]
+        if has_sink:
+            k_scale[:16] = 200.0
         q_scale = None
         scores = _fp8_ref_scores(q, k, weights, k_scale)
     else:
-        q = torch.randint(0, 256, (m, heads, 64), generator=gen, device="cuda", dtype=torch.uint8)
-        k = torch.randint(0, 256, (n, 64), generator=gen, device="cuda", dtype=torch.uint8)
-        q_scale = torch.full((m, heads, 4), 127, device="cuda", dtype=torch.uint8).view(torch.int32).reshape(m, heads)
-        k_scale = torch.full((n, 4), 127, device="cuda", dtype=torch.uint8).view(torch.int32).reshape(n)
+        q = torch.randint(
+            0, 256, (m, heads, 64), generator=gen, device="cuda", dtype=torch.uint8
+        )
+        k = torch.randint(
+            0, 256, (n, 64), generator=gen, device="cuda", dtype=torch.uint8
+        )
+        q_scale = (
+            torch.full((m, heads, 4), 127, device="cuda", dtype=torch.uint8)
+            .view(torch.int32)
+            .reshape(m, heads)
+        )
+        k_scale = (
+            torch.full((n, 4), 127, device="cuda", dtype=torch.uint8)
+            .view(torch.int32)
+            .reshape(n)
+        )
         if tie_fraction > 0.0:
             ntie = int(n * tie_fraction)
             k[:ntie] = k[0:1]
             k_scale[:ntie] = k_scale[0]
+        if has_sink:
+            ks_u8 = k_scale.view(torch.uint8).reshape(n, 4)
+            ks_u8[:16] = 140
         scores = _mxfp4_ref_scores(q, k, weights, q_scale, k_scale)
 
     starts = torch.zeros((m,), device="cuda", dtype=torch.int32)
@@ -703,7 +841,12 @@ def test_sm100_dense_opt_exact_chunk_causal_and_supertile(
         ends[-1] = n
     elif mode == "ragged":
         ends = torch.tensor(
-            [n if (i % 4 == 0) else (n // 3 if (i % 4 == 1) else (0 if (i % 4 == 2) else top_k + 128)) for i in range(m)],
+            [
+                n
+                if (i % 4 == 0)
+                else (n // 3 if (i % 4 == 1) else (0 if (i % 4 == 2) else top_k + 128))
+                for i in range(m)
+            ],
             device="cuda",
             dtype=torch.int32,
         )
@@ -722,7 +865,7 @@ def test_sm100_dense_opt_exact_chunk_causal_and_supertile(
     monkeypatch.setenv("FLASHINFER_RATCHET_H32_K2048_INTERLEAVE", "1")
     monkeypatch.setenv("FLASHINFER_RATCHET_H64_INT_RELU", "1")
     monkeypatch.setenv("FLASHINFER_RATCHET_KV_STAGES", "6")
-    monkeypatch.setenv("FLASHINFER_RATCHET_FP4_KV_STAGES", "6")
+    monkeypatch.setenv("FLASHINFER_RATCHET_FP4_KV_STAGES", "4")
 
     eng_opt = RatchetTopK(
         q,
@@ -778,6 +921,7 @@ def test_sm100_dense_opt_exact_chunk_causal_and_supertile(
 
 
 if __name__ == "__main__":
+
     class _SimpleMonkeyPatch:
         def __init__(self):
             self._saved = {}
@@ -800,19 +944,47 @@ if __name__ == "__main__":
                     os.environ[k] = v
 
     cpu_tests = [
-        ("test_cutedsl_signatures_and_launch_args_match", lambda: test_cutedsl_signatures_and_launch_args_match()),
-        ("test_qsa_publish_ptx_streaming_templates", lambda: test_qsa_publish_ptx_streaming_templates()),
-        ("test_b200_smem_and_tile_cnt_alias_budgets", lambda: test_b200_smem_and_tile_cnt_alias_budgets()),
-        ("test_sorted_wave_causal_binary_search_exact[tm=1]", lambda: test_sorted_wave_causal_binary_search_exact(1)),
-        ("test_sorted_wave_causal_binary_search_exact[tm=8]", lambda: test_sorted_wave_causal_binary_search_exact(8)),
-        ("test_centered_4096_safe_jump_zero_underflow_and_buried_needle_safety", lambda: test_centered_4096_safe_jump_zero_underflow_and_buried_needle_safety()),
+        (
+            "test_cutedsl_signatures_and_launch_args_match",
+            lambda: test_cutedsl_signatures_and_launch_args_match(),
+        ),
+        (
+            "test_qsa_publish_ptx_streaming_templates",
+            lambda: test_qsa_publish_ptx_streaming_templates(),
+        ),
+        (
+            "test_b200_smem_and_tile_cnt_alias_budgets",
+            lambda: test_b200_smem_and_tile_cnt_alias_budgets(),
+        ),
+        (
+            "test_sorted_wave_causal_binary_search_exact[tm=1]",
+            lambda: test_sorted_wave_causal_binary_search_exact(1),
+        ),
+        (
+            "test_sorted_wave_causal_binary_search_exact[tm=8]",
+            lambda: test_sorted_wave_causal_binary_search_exact(8),
+        ),
+        (
+            "test_centered_4096_safe_jump_zero_underflow_and_buried_needle_safety",
+            lambda: test_centered_4096_safe_jump_zero_underflow_and_buried_needle_safety(),
+        ),
     ]
     for name, fn in cpu_tests:
         fn()
         print(f"PASS {name}")
     for name, fn in [
-        ("test_k512_w0_32_wave_schedule_and_fallback_bound", test_k512_w0_32_wave_schedule_and_fallback_bound),
-        ("test_l2_resident_final_wave_chunks_budget", test_l2_resident_final_wave_chunks_budget),
+        (
+            "test_k512_w0_32_wave_schedule_and_fallback_bound",
+            test_k512_w0_32_wave_schedule_and_fallback_bound,
+        ),
+        (
+            "test_l2_resident_final_wave_chunks_budget",
+            test_l2_resident_final_wave_chunks_budget,
+        ),
+        (
+            "test_w0_48_reduces_waves_without_weakening_ratio",
+            test_w0_48_reduces_waves_without_weakening_ratio,
+        ),
     ]:
         mp = _SimpleMonkeyPatch()
         try:
@@ -820,7 +992,7 @@ if __name__ == "__main__":
         finally:
             mp.undo()
         print(f"PASS {name}")
-    print("ALL 8 CPU VERIFICATION TESTS PASSED!")
+    print("ALL 9 CPU VERIFICATION TESTS PASSED!")
     if _HAS_SM100:
         for case in _SM100_CASES:
             mp = _SimpleMonkeyPatch()

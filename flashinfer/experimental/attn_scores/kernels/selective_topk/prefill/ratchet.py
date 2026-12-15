@@ -109,19 +109,38 @@ def _geometric_wave_ranges(nt: int, top_k: int, schedule: str = "fast"):
         use_k512_w0_32 = _env_flag("FLASHINFER_RATCHET_K512_W0_32", True)
         w0 = 32 if (top_k > 512 or (use_k512_w0_32 and nt >= 512)) else 16
         r_max = float(os.environ.get("FLASHINFER_RATCHET_R_MAX", "5.1") or "5.1")
-        if nt <= w0:
-            cuts = []
-        else:
-            ratio_total = nt / float(w0)
+        def balanced_cuts(first):
+            if nt <= first:
+                return []
+            ratio_total = nt / float(first)
             intervals = max(1, int(math.ceil(math.log(ratio_total) / math.log(r_max))))
+            # Keep 3-wave (intervals==2) expansion ratio <= 4.5x for W0<=32 so the
+            # 160K-208K physical-N cliff (e.g. DS-V4-Pro 768K, nt=774) avoids W0->W1 overflow.
+            if first <= 32 and intervals == 2 and ratio_total > 20.25:
+                intervals = 3
             align = 8 if (nt % 8 == 0 and nt >= 64) else 1
-            cuts = [w0]
+            result = [first]
             for step in range(1, intervals):
-                raw = w0 * (ratio_total ** (step / float(intervals)))
+                raw = first * (ratio_total ** (step / float(intervals)))
                 c = int(round(raw / align)) * align
-                c = max(cuts[-1] + align, min(nt - align, c))
-                if c < nt and c > cuts[-1]:
-                    cuts.append(c)
+                c = max(result[-1] + align, min(nt - align, c))
+                if c < nt and c > result[-1]:
+                    result.append(c)
+            return result
+
+        cuts = balanced_cuts(w0)
+        w0_48_min_k = 512 if _env_flag("FLASHINFER_RATCHET_W0_48_ALL_K", False) else 1024
+        if top_k >= w0_48_min_k and _env_flag("FLASHINFER_RATCHET_W0_48", False):
+            candidate = balanced_cuts(48)
+            bounds_48 = candidate + [nt]
+            # Grow W0 only when it removes a complete wave. Check the actual
+            # aligned ratios; rounding must not silently weaken the 5.1 bound.
+            if (
+                candidate
+                and len(candidate) < len(cuts)
+                and all(b <= r_max * a for a, b in zip(bounds_48, bounds_48[1:]))
+            ):
+                cuts = candidate
     bounds = [0] + [min(nt, c) for c in cuts if c < nt] + [nt]
     if len(bounds) < 3 and nt >= 2:
         bounds = [0, max(1, nt // 2), nt]
@@ -196,6 +215,9 @@ def _compile_mxfp4_ratchet_k2(
     sorted_tiles: bool = False,
     kv_stages: int = 4,
     hoist_tiles: bool = False,
+    fp4_int_mask: int = 0,
+    fp4_lean_pipe: bool = False,
+    fp4_qstages2: bool = False,
 ):
     attrs = dict(
         pdl=pdl,
@@ -225,7 +247,7 @@ def _compile_mxfp4_ratchet_k2(
         full_q_blocks=True,
         weights_prepared=use_relu_trick,
         branchless_publish=False,
-        num_q_stages=1,
+        num_q_stages=2 if fp4_qstages2 else 1,
         glm_mid_kv=True,
         glm_dual_kv=True,
         glm_pair_skip_empty=True,
@@ -240,6 +262,8 @@ def _compile_mxfp4_ratchet_k2(
         ratchet_streaming_store=streaming_store,
         ratchet_sorted_tiles=sorted_tiles,
         ratchet_hoist_tiles=hoist_tiles,
+        ratchet_fp4_int_mask=fp4_int_mask,
+        ratchet_fp4_lean_pipe=bool(fp4_lean_pipe),
     )
     if not use_relu_trick and DTYPES[signature[4][0]] == cutlass.BFloat16:
         attrs["weight_dtype"] = cutlass.BFloat16
@@ -308,7 +332,19 @@ def _compile_fp8_ratchet_k2(
     kv_stages: int = 4,
     h32_static_loop: bool = False,
     h32_sms_mult: int = 1,
+    h64_int_mask: int = 0,
+    h32_int_mask: int = 0,
+    h32_qstages2: bool = False,
+    h32_direct_sync: bool = False,
+    h32_static_unroll: int = 4,
+    h32_direct_bounds: bool = False,
+    h64_epi1: bool = False,
 ):
+    eff_h32_unroll = (
+        min(int(h32_static_unroll), 16 // splits)
+        if tile_mult == 8
+        else int(h32_static_unroll)
+    )
     attrs = dict(
         pdl=pdl,
         offsets32=offsets32,
@@ -345,6 +381,11 @@ def _compile_fp8_ratchet_k2(
         ratchet_sorted_tiles=sorted_tiles,
         ratchet_interleave_queries=interleave_queries,
         ratchet_h32_int_relu=h32_int_relu,
+        ratchet_h32_int_mask=h32_int_mask if heads == 32 else 0,
+        ratchet_h64_int_mask=h64_int_mask if heads == 64 else 0,
+        ratchet_h32_static_unroll=eff_h32_unroll,
+        ratchet_h32_direct_bounds=h32_direct_bounds,
+        ratchet_h64_epi1=h64_epi1 if heads == 64 else False,
         num_kv_stages=kv_stages,
     )
     if heads == 32:
@@ -356,16 +397,25 @@ def _compile_fp8_ratchet_k2(
             num_epi_subtiles=4 if (pair_queries or flash_epi) else 2,
             glm_skip_empty=True,
             dsv4_aligned_k=True,
-            glm_single_q_stage=(top_k == 512),
-            num_sms=(sms * h32_sms_mult if interleave_queries and not w0_dense else sms)
-            if top_k == 2048 else sms * 2,
+            glm_single_q_stage=(top_k == 512 and not h32_qstages2),
+            num_sms=(
+                sms
+                if splits == 1
+                else (
+                    (sms * h32_sms_mult if interleave_queries and not w0_dense else sms)
+                    if top_k == 2048
+                    else sms * 2
+                )
+            ),
         )
         if pair_queries:
-            attrs.update(glm_pair_queries=True, q_stage_override=1)
-        if interleave_queries:
-            attrs["q_stage_override"] = 1
-            if top_k == 2048 and not w0_dense and h32_static_loop:
-                attrs["static_main_loop"] = True
+            attrs.update(glm_pair_queries=True, q_stage_override=2 if h32_qstages2 else 1)
+        if interleave_queries or (top_k == 512 and h32_qstages2):
+            attrs["q_stage_override"] = 2 if h32_qstages2 else 1
+        if (interleave_queries or top_k == 512) and not w0_dense and h32_static_loop:
+            attrs["static_main_loop"] = True
+        if h32_direct_sync:
+            attrs["dsv4_direct_sync"] = True
     else:
         # With static_main_loop=True (compile-time _FixedStage barriers), dsv4_alias_kv +
         # dsv4_direct_sync saved ~2.5ms on H64 1M B200 (62.23ms -> 59.65ms).
@@ -409,7 +459,9 @@ def _compile_fp8_ratchet_k2(
             )
         tensors.append(t)
     compile_opts = "--enable-tvm-ffi" + (
-        " --ptxas-options=--maxrregcount=96" if heads != 32 else ""
+        " --ptxas-options=--maxrregcount=112"
+        if (heads != 32 and h64_epi1)
+        else (" --ptxas-options=--maxrregcount=96" if heads != 32 else "")
     )
     return cute.compile(
         FP8PrefillMQALogitsKernel(**attrs),
@@ -565,8 +617,16 @@ class RatchetTopK:
         self.max_dense_w0_keys = (
             8192 if (top_k >= 1024 or self.wave_ranges[0][1] > 16) else 4096
         )
+        w0_48_min_k = 512 if _env_flag("FLASHINFER_RATCHET_W0_48_ALL_K", False) else 1024
+        if (
+            top_k >= w0_48_min_k
+            and eff_schedule in ("fast", "safe_jump")
+            and self.wave_ranges[0][1] == 48
+            and _env_flag("FLASHINFER_RATCHET_W0_48", False)
+        ):
+            self.max_dense_w0_keys = 12288
         w0_jump_min_k = int(
-            os.environ.get("FLASHINFER_RATCHET_W0_JUMP_MIN_K", "1024") or "1024"
+            os.environ.get("FLASHINFER_RATCHET_W0_JUMP_MIN_K", "512") or "512"
         )
         self.use_w0_jump = (
             eff_schedule == "safe_jump"
@@ -586,7 +646,29 @@ class RatchetTopK:
             "FLASHINFER_RATCHET_H32_K2048_INTERLEAVE", True
         )
         self.use_h32_int_relu = _env_flag("FLASHINFER_RATCHET_H32_INT_RELU", False)
-        self.h32_static_loop = _env_flag("FLASHINFER_RATCHET_H32_STATIC_LOOP", False)
+        self.h32_int_mask = int(
+            os.environ.get("FLASHINFER_RATCHET_H32_INT_MASK", "0x11111111")
+            or "0x11111111",
+            0,
+        )
+        self.h64_int_mask = int(
+            os.environ.get("FLASHINFER_RATCHET_H64_INT_MASK", "0") or "0", 0
+        )
+        self.fp4_int_mask = int(
+            os.environ.get("FLASHINFER_RATCHET_FP4_INT_MASK", "0") or "0", 0
+        )
+        self.h32_splits1 = _env_flag("FLASHINFER_RATCHET_H32_SPLITS1", True)
+        self.h32_qstages2 = _env_flag("FLASHINFER_RATCHET_H32_QSTAGES2", False)
+        self.h32_direct_sync = _env_flag("FLASHINFER_RATCHET_H32_DIRECT_SYNC", True)
+        self.h32_static_unroll = int(
+            os.environ.get("FLASHINFER_RATCHET_H32_STATIC_UNROLL", "4") or "4"
+        )
+        assert self.h32_static_unroll in (4, 8, 16)
+        self.h32_direct_bounds = _env_flag(
+            "FLASHINFER_RATCHET_H32_DIRECT_BOUNDS", False
+        )
+        self.h64_epi1 = _env_flag("FLASHINFER_RATCHET_H64_EPI1", True)
+        self.h32_static_loop = _env_flag("FLASHINFER_RATCHET_H32_STATIC_LOOP", True)
         self.h32_sms_mult = int(os.environ.get("FLASHINFER_RATCHET_H32_SMS_MULT", "1") or "1")
         assert self.h32_sms_mult in (1, 2)
         self.use_h64_int_relu = _env_flag("FLASHINFER_RATCHET_H64_INT_RELU", True)
@@ -598,9 +680,12 @@ class RatchetTopK:
                 os.environ.get("FLASHINFER_RATCHET_H64_KV_STAGES", str(self.fp8_kv_stages))
                 or str(self.fp8_kv_stages)
             )
-        self.use_fp4_hoist_tiles = _env_flag("FLASHINFER_RATCHET_FP4_HOIST_TILES", False)
+        self.use_fp4_hoist_tiles = _env_flag("FLASHINFER_RATCHET_FP4_HOIST_TILES", True)
+        self.use_fp4_lean_pipe = _env_flag("FLASHINFER_RATCHET_FP4_LEAN_PIPE", True)
+        self.use_fp4_qstages2 = _env_flag("FLASHINFER_RATCHET_FP4_QSTAGES2", True)
+        self.use_k3_zoom = _env_flag("FLASHINFER_RATCHET_K3_ZOOM", True)
         self.fp4_kv_stages = int(
-            os.environ.get("FLASHINFER_RATCHET_FP4_KV_STAGES", "6") or "6"
+            os.environ.get("FLASHINFER_RATCHET_FP4_KV_STAGES", "4") or "4"
         )
         assert self.fp8_kv_stages in (4, 6, 8)
         assert self.fp4_kv_stages in (4, 6, 8)
@@ -671,7 +756,7 @@ class RatchetTopK:
         #   - FP8 H64: final wave on all aligned configs.
         #   - FP8 H32 & MXFP4 H32: final wave when prefix >= 160 tiles.
         use_h32_k2048_st = (not self.use_smem_compact) and _env_flag(
-            "FLASHINFER_RATCHET_H32_K2048_SUPERTILE", True
+            "FLASHINFER_RATCHET_H32_K2048_SUPERTILE", False
         )
         use_fp4_st = _env_flag("FLASHINFER_RATCHET_FP4_SUPERTILE", True)
         aligned_8 = (
@@ -709,26 +794,30 @@ class RatchetTopK:
                     if j != pick:
                         super_st.append(j)
             prefix_256 = [st * 8 + off for st in prefix_st for off in range(8)]
-            n_pre = len(prefix_256)
-            w0_n = self.wave_ranges[0][1]
-            w0_tiles = []
-            rem_256 = []
-            for i in range(w0_n):
-                lo = (i * n_pre) // w0_n
-                hi = ((i + 1) * n_pre) // w0_n
-                pick = rng.randrange(lo, hi)
-                w0_tiles.append(prefix_256[pick])
-                for j in range(lo, hi):
-                    if j != pick:
-                        rem_256.append(prefix_256[j])
-            rng.shuffle(w0_tiles)
+            # Stratify EVERY prefix wave W0..W_{st_from-2} across the ordered
+            # prefix super-tiles so W1 covers 100% of prefix super-tiles and no
+            # unseen 2,048-key hot cluster can dump all 8 sub-tiles into W_{st_from-1}.
+            rem_256 = prefix_256
+            wave_lists = []
+            for wi in range(st_from - 1):
+                w_n = self.wave_ranges[wi][1]
+                n_rem = len(rem_256)
+                w_tiles = []
+                next_rem = []
+                for i in range(w_n):
+                    lo = (i * n_rem) // w_n
+                    hi = ((i + 1) * n_rem) // w_n
+                    pick = rng.randrange(lo, hi)
+                    w_tiles.append(rem_256[pick])
+                    for j in range(lo, hi):
+                        if j != pick:
+                            next_rem.append(rem_256[j])
+                rng.shuffle(w_tiles)
+                wave_lists.append(w_tiles)
+                rem_256 = next_rem
             rng.shuffle(rem_256)
+            wave_lists.append(rem_256)
             rng.shuffle(super_st)
-            wave_lists = [w0_tiles]
-            cur = 0
-            for _, t in self.wave_ranges[1:st_from]:
-                wave_lists.append(rem_256[cur : cur + t])
-                cur += t
             st_cur = 0
             for _, t in self.wave_ranges[st_from:]:
                 cnt_st = t // 8
@@ -820,11 +909,15 @@ class RatchetTopK:
         else:
             self.final_wave_chunks = [self.waves[-1]]
 
-        fp8_splits = 2 if (not is_mxfp4 and heads == 32 and n >= 32 * top_k) else 1
+        fp8_splits = (
+            1
+            if (not is_mxfp4 and heads == 32 and self.h32_splits1)
+            else (2 if (not is_mxfp4 and heads == 32 and n >= 32 * top_k) else 1)
+        )
         num_banks = 8 if (is_mxfp4 or fp8_splits == 2) else 4
         if bank_span <= 0:
             if is_mxfp4:
-                bank_span = 1024
+                bank_span = 2048 if num_banks == 4 else 1024
             elif num_banks == 8:
                 bank_span = 2304 if top_k == 2048 else (1152 if top_k == 1024 else 1024)
             else:
@@ -938,6 +1031,8 @@ class RatchetTopK:
             self.thresholds, self.counts_0, self.recovery_queue, self.dummy_queue,
         )
 
+        num_banks = self.num_banks
+        init_c = 512 // num_banks
         w0_logits = self.w0_dense if self.use_w0_dense else self.dummy_dense
         k2_w0_args = (*gemm_base, w0_logits, self.starts, self.ends, self._thresh_storage, self.counts_0, self.buf_0, self.waves[0], m, n)
         k2_w0_fn = _compile_mxfp4_ratchet_k2(
@@ -945,9 +1040,12 @@ class RatchetTopK:
             use_relu_trick=use_relu_trick, pdl=self.pdl, w0_dense=self.use_w0_dense,
             kv_stages=self.fp4_kv_stages,
             hoist_tiles=self.use_fp4_hoist_tiles,
+            fp4_int_mask=self.fp4_int_mask,
+            fp4_lean_pipe=self.use_fp4_lean_pipe,
+            fp4_qstages2=self.use_fp4_qstages2,
         )
         k2_filt_fn = _compile_mxfp4_ratchet_k2(
-            64, True, max_smem_tiles, cols_filt, prepare_sf, sms,
+            init_c, True, max_smem_tiles, cols_filt, prepare_sf, sms,
             _sig((*gemm_base, self.dummy_dense, self.starts, self.ends, self._thresh_storage, self.counts_0, self.buf, self.waves[0])),
             use_relu_trick=use_relu_trick, pdl=self.pdl,
             tile_mult=1,
@@ -956,10 +1054,13 @@ class RatchetTopK:
             sorted_tiles=self.use_causal_exit,
             kv_stages=self.fp4_kv_stages,
             hoist_tiles=self.use_fp4_hoist_tiles,
+            fp4_int_mask=self.fp4_int_mask,
+            fp4_lean_pipe=self.use_fp4_lean_pipe,
+            fp4_qstages2=self.use_fp4_qstages2,
         )
         k2_final_fn = (
             _compile_mxfp4_ratchet_k2(
-                64, True, self.final_max_smem_tiles, cols_filt, prepare_sf, sms,
+                init_c, True, self.final_max_smem_tiles, cols_filt, prepare_sf, sms,
                 _sig((*gemm_base, self.dummy_dense, self.starts, self.ends, self._thresh_storage, self.counts_0, self.buf, self.waves[-1])),
                 use_relu_trick=use_relu_trick, pdl=self.pdl,
                 tile_mult=self.final_tile_mult,
@@ -968,13 +1069,16 @@ class RatchetTopK:
                 sorted_tiles=self.use_causal_exit,
                 kv_stages=self.fp4_kv_stages,
                 hoist_tiles=self.use_fp4_hoist_tiles,
+                fp4_int_mask=self.fp4_int_mask,
+                fp4_lean_pipe=self.use_fp4_lean_pipe,
+                fp4_qstages2=self.use_fp4_qstages2,
             )
             if self.final_tile_mult == 8
             else k2_filt_fn
         )
         k2_final_resume_fn = (
             _compile_mxfp4_ratchet_k2(
-                64, True,
+                init_c, True,
                 self.final_max_smem_tiles if self.final_tile_mult == 8 else max_smem_tiles,
                 cols_filt, prepare_sf, sms,
                 _sig((*gemm_base, self.dummy_dense, self.starts, self.ends, self._thresh_storage, self.counts_0, self.buf, self.waves[-1])),
@@ -985,6 +1089,9 @@ class RatchetTopK:
                 sorted_tiles=self.use_causal_exit,
                 kv_stages=self.fp4_kv_stages,
                 hoist_tiles=self.use_fp4_hoist_tiles,
+                fp4_int_mask=self.fp4_int_mask,
+                fp4_lean_pipe=self.use_fp4_lean_pipe,
+                fp4_qstages2=self.use_fp4_qstages2,
             )
             if len(self.final_wave_chunks) > 1
             else None
@@ -1000,7 +1107,7 @@ class RatchetTopK:
             w0k3_mb = 0
             k3_w0_fn = compile_ratchet_dense_w0_selector(
                 512,
-                8,
+                num_banks,
                 4,
                 pdl=self.pdl,
                 deterministic=self.deterministic,
@@ -1009,10 +1116,11 @@ class RatchetTopK:
                 enable_jump=w0_jump,
                 jump_cert_mode=self.w0_jump_cert,
                 max_keys=self.max_dense_w0_keys,
+                k3_zoom=self.use_k3_zoom and (self.max_dense_w0_keys > 8192),
             )
             k3_w0_fb_fn = compile_ratchet_dense_w0_fallback(
                 512,
-                8,
+                num_banks,
                 4,
                 pdl=self.pdl,
                 deterministic=self.deterministic,
@@ -1023,7 +1131,7 @@ class RatchetTopK:
         else:
             k3_w0_fn = compile_ratchet_seed_selector(
                 512,
-                8,
+                num_banks,
                 4,
                 pdl=self.pdl,
                 deterministic=self.deterministic,
@@ -1034,6 +1142,7 @@ class RatchetTopK:
                 min_blocks_override=seed_mb,
                 tail_unroll4=self.use_seed_tail4,
                 jump_cert_mode=self.seed_jump_cert,
+                k3_zoom=self.use_k3_zoom,
             )
             k3_w0_fb_fn = None
             k3_w0_fb_args = None
@@ -1053,7 +1162,7 @@ class RatchetTopK:
             )
         k3_merge_fn = compile_ratchet_seed_selector(
             512,
-            8,
+            num_banks,
             4,
             pdl=self.pdl,
             deterministic=self.deterministic,
@@ -1065,6 +1174,7 @@ class RatchetTopK:
             min_blocks_override=seed_mb,
             tail_unroll4=self.use_seed_tail4,
             jump_cert_mode=self.seed_jump_cert,
+            k3_zoom=self.use_k3_zoom,
         )
         need_merge_prev = any(
             (wi not in self.jump_cfgs) and ((wi - 1) in self.jump_cfgs)
@@ -1073,7 +1183,7 @@ class RatchetTopK:
         k3_merge_prev_fn = (
             compile_ratchet_seed_selector(
                 512,
-                8,
+                num_banks,
                 4,
                 pdl=self.pdl,
                 deterministic=self.deterministic,
@@ -1085,6 +1195,7 @@ class RatchetTopK:
                 min_blocks_override=seed_mb,
                 tail_unroll4=self.use_seed_tail4,
                 jump_cert_mode=self.seed_jump_cert,
+                k3_zoom=self.use_k3_zoom,
             )
             if need_merge_prev
             else k3_merge_fn
@@ -1092,7 +1203,7 @@ class RatchetTopK:
         k3_jump_fn = (
             compile_ratchet_seed_selector(
                 512,
-                8,
+                num_banks,
                 4,
                 pdl=self.pdl,
                 deterministic=self.deterministic,
@@ -1104,6 +1215,7 @@ class RatchetTopK:
                 min_blocks_override=seed_mb,
                 tail_unroll4=self.use_seed_tail4,
                 jump_cert_mode=self.seed_jump_cert,
+                k3_zoom=self.use_k3_zoom,
             )
             if (self.use_jump and self.jump_wave_idx > 0)
             else k3_merge_fn
@@ -1111,7 +1223,7 @@ class RatchetTopK:
         k3_jump_prev_fn = (
             compile_ratchet_seed_selector(
                 512,
-                8,
+                num_banks,
                 4,
                 pdl=self.pdl,
                 deterministic=self.deterministic,
@@ -1123,6 +1235,7 @@ class RatchetTopK:
                 min_blocks_override=seed_mb,
                 tail_unroll4=self.use_seed_tail4,
                 jump_cert_mode=self.seed_jump_cert,
+                k3_zoom=self.use_k3_zoom,
             )
             if len(self.jump_cfgs) > 1
             else k3_jump_fn
@@ -1140,7 +1253,7 @@ class RatchetTopK:
                 512,
                 ((n + 8191) // 8192) * 8192,
                 4,
-                8,
+                num_banks,
                 cutlass.Float32,
                 False,
                 self.pdl,
@@ -1149,19 +1262,33 @@ class RatchetTopK:
             )
         else:
             sel_sig = tuple((t.dtype, t.ndim) for t in sel_args)
-            k3_final_fn = compile_mxfp4_final_selector(
-                512,
-                cutlass.Float32,
-                15,
-                sel_sig,
-                qblock=4,
-                precounted=True,
-                wide_cache=True,
-                candidate_cols=cols_filt,
-                offsets32=(self.buf.numel() < 2**31),
-                compact=True,
-                pdl=self.pdl,
-            )
+            if num_banks == 8:
+                k3_final_fn = compile_mxfp4_final_selector(
+                    512,
+                    cutlass.Float32,
+                    15,
+                    sel_sig,
+                    qblock=4,
+                    precounted=True,
+                    wide_cache=True,
+                    candidate_cols=cols_filt,
+                    offsets32=(self.buf.numel() < 2**31),
+                    compact=True,
+                    pdl=self.pdl,
+                )
+            else:
+                k3_final_fn = compile_fp8_final_selector(
+                    512,
+                    cutlass.Float32,
+                    15,
+                    sel_sig,
+                    qblock=4,
+                    precounted=True,
+                    wide_cache=True,
+                    compact=True,
+                    pdl=self.pdl,
+                    candidate_cols=cols_filt,
+                )
         k4_tensors = (*k4_gemm_base, self.k4_dense, self.starts, self.ends, self._thresh_storage, final_counts, self.k4_candidates, self.output, self.recovery_counters, self.recovery_queue, self.samples)
         tuning = tuple(sorted(dict(max_w_in_reg=32, num_epi_subtiles=1, math_registers=208, store_registers=88).items()))
         k4_fn = compile_recovery_k4(
@@ -2061,6 +2188,13 @@ class RatchetTopK:
             h32_sms_mult=self.h32_sms_mult,
             h64_int_relu=self.use_h64_int_relu,
             kv_stages=self.fp8_kv_stages,
+            h64_int_mask=self.h64_int_mask,
+            h32_int_mask=self.h32_int_mask,
+            h32_qstages2=self.h32_qstages2,
+            h32_direct_sync=self.h32_direct_sync,
+            h32_static_unroll=self.h32_static_unroll,
+            h32_direct_bounds=self.h32_direct_bounds,
+            h64_epi1=self.h64_epi1,
         )
         k2_filt_fn = _compile_fp8_ratchet_k2(
             heads, top_k, init_c, True, max_smem_tiles, cols_filt, sms,
@@ -2077,6 +2211,13 @@ class RatchetTopK:
             h32_sms_mult=self.h32_sms_mult,
             h64_int_relu=self.use_h64_int_relu,
             kv_stages=self.fp8_kv_stages,
+            h64_int_mask=self.h64_int_mask,
+            h32_int_mask=self.h32_int_mask,
+            h32_qstages2=self.h32_qstages2,
+            h32_direct_sync=self.h32_direct_sync,
+            h32_static_unroll=self.h32_static_unroll,
+            h32_direct_bounds=self.h32_direct_bounds,
+            h64_epi1=self.h64_epi1,
         )
         k2_final_fn = (
             _compile_fp8_ratchet_k2(
@@ -2094,6 +2235,13 @@ class RatchetTopK:
                 h32_sms_mult=self.h32_sms_mult,
                 h64_int_relu=self.use_h64_int_relu,
                 kv_stages=self.fp8_kv_stages,
+                h64_int_mask=self.h64_int_mask,
+                h32_int_mask=self.h32_int_mask,
+                h32_qstages2=self.h32_qstages2,
+                h32_direct_sync=self.h32_direct_sync,
+                h32_static_unroll=self.h32_static_unroll,
+                h32_direct_bounds=self.h32_direct_bounds,
+                h64_epi1=self.h64_epi1,
             )
             if self.final_tile_mult == 8
             else k2_filt_fn
@@ -2116,6 +2264,13 @@ class RatchetTopK:
                 h32_sms_mult=self.h32_sms_mult,
                 h64_int_relu=self.use_h64_int_relu,
                 kv_stages=self.fp8_kv_stages,
+                h64_int_mask=self.h64_int_mask,
+                h32_int_mask=self.h32_int_mask,
+                h32_qstages2=self.h32_qstages2,
+                h32_direct_sync=self.h32_direct_sync,
+                h32_static_unroll=self.h32_static_unroll,
+                h32_direct_bounds=self.h32_direct_bounds,
+                h64_epi1=self.h64_epi1,
             )
             if len(self.final_wave_chunks) > 1
             else None
@@ -2140,6 +2295,7 @@ class RatchetTopK:
                 enable_jump=w0_jump,
                 jump_cert_mode=self.w0_jump_cert,
                 max_keys=self.max_dense_w0_keys,
+                k3_zoom=self.use_k3_zoom and (self.max_dense_w0_keys > 8192),
             )
             k3_w0_fb_fn = compile_ratchet_dense_w0_fallback(
                 top_k,
@@ -2165,6 +2321,7 @@ class RatchetTopK:
                 min_blocks_override=seed_mb,
                 tail_unroll4=self.use_seed_tail4,
                 jump_cert_mode=self.seed_jump_cert,
+                k3_zoom=self.use_k3_zoom,
             )
             k3_w0_fb_fn = None
             k3_w0_fb_args = None
@@ -2196,6 +2353,7 @@ class RatchetTopK:
             min_blocks_override=seed_mb,
             tail_unroll4=self.use_seed_tail4,
             jump_cert_mode=self.seed_jump_cert,
+            k3_zoom=self.use_k3_zoom,
         )
         need_merge_prev = any(
             (wi not in self.jump_cfgs) and ((wi - 1) in self.jump_cfgs)
@@ -2216,6 +2374,7 @@ class RatchetTopK:
                 min_blocks_override=seed_mb,
                 tail_unroll4=self.use_seed_tail4,
                 jump_cert_mode=self.seed_jump_cert,
+                k3_zoom=self.use_k3_zoom,
             )
             if need_merge_prev
             else k3_merge_fn
@@ -2235,6 +2394,7 @@ class RatchetTopK:
                 min_blocks_override=seed_mb,
                 tail_unroll4=self.use_seed_tail4,
                 jump_cert_mode=self.seed_jump_cert,
+                k3_zoom=self.use_k3_zoom,
             )
             if (self.use_jump and self.jump_wave_idx > 0)
             else k3_merge_fn
@@ -2254,6 +2414,7 @@ class RatchetTopK:
                 min_blocks_override=seed_mb,
                 tail_unroll4=self.use_seed_tail4,
                 jump_cert_mode=self.seed_jump_cert,
+                k3_zoom=self.use_k3_zoom,
             )
             if len(self.jump_cfgs) > 1
             else k3_jump_fn

@@ -161,6 +161,16 @@ def _target_is_rubin() -> bool:
     return arch.major == 10 and arch.minor >= 7
 
 
+class _FixedStage:
+    """Compile-time pipeline stage view for unrolled 4-stage TMA/UMMA loops."""
+
+    __slots__ = ("index", "phase")
+
+    def __init__(self, index: int, phase):
+        self.index = cutlass.Int32(index)
+        self.phase = phase
+
+
 class FP4PrefillMQALogitsKernel:
     """Contiguous MXFP4 MQA stages over grid-strided query/KV tiles.
 
@@ -234,6 +244,8 @@ class FP4PrefillMQALogitsKernel:
         ratchet_streaming_store: bool = False,
         ratchet_sorted_tiles: bool = False,
         ratchet_hoist_tiles: bool = False,
+        ratchet_fp4_int_mask: int = 0,
+        ratchet_fp4_lean_pipe: bool = False,
     ):
         # Static FP4 invariants imposed by the TMEM and SMEM layouts below.
         self.bank_local_candidates = bool(bank_local_candidates)
@@ -261,6 +273,7 @@ class FP4PrefillMQALogitsKernel:
         self.ratchet_resume_cursor = bool(ratchet_resume_cursor)
         self.ratchet_streaming_store = bool(ratchet_streaming_store)
         self.ratchet_sorted_tiles = bool(ratchet_sorted_tiles)
+        self.ratchet_fp4_int_mask = int(ratchet_fp4_int_mask) & 0xFFFFFFFF
         assert input_dtype in (cutlass.Float4E2M1FN, cutlass.Float8E4M3FN)
         self.input_dtype = input_dtype
         self.native_lowp = bool(native_bf16 or native_fp16)
@@ -409,7 +422,7 @@ class FP4PrefillMQALogitsKernel:
             and not self.paired_fp32_blocks
             and self.num_groups == 2
             and self.filter_unroll == 4
-            and num_kv_stages == 6
+            and num_kv_stages in (4, 6)
         )
 
         self.num_math_threads = self.num_groups * 256
@@ -425,6 +438,15 @@ class FP4PrefillMQALogitsKernel:
         self.num_umma_stages = num_umma_stages if num_umma_stages > 0 else 1
         # KV pipeline depth
         self.num_kv_stages = num_kv_stages if num_kv_stages > 0 else 6
+        self.ratchet_fp4_lean_pipe = (
+            bool(ratchet_fp4_lean_pipe)
+            and self.ratchet_max_smem_tiles > 0
+            and self.num_groups == 2
+            and self.splits == 1
+            and self.num_umma_stages == 1
+            and self.num_kv_stages == 4
+            and self.remove_online_sf_transpose
+        )
         self.max_w_in_reg = max_w_in_reg
 
         # acc_dtype is locked to fp32 for FP4 MXF4 SS (cannot be exposed).
@@ -1604,6 +1626,40 @@ class FP4PrefillMQALogitsKernel:
 
                 # Load KV + SF for group 0: block at kv_idx (contiguous,
                 # no block_table)
+                if cutlass.const_expr(self.ratchet_fp4_lean_pipe):
+                    while (kv_idx + 8 < num_kv) & (kv_prod_state_0.index == 0):
+                        tma_ph = kv_prod_state_0.phase
+                        for grp_j in cutlass.range_constexpr(4):
+                            tma_st = _FixedStage(grp_j, tma_ph)
+                            kv_pipeline_0.producer_acquire(tma_st)
+                            bar_j = kv_pipeline_0.producer_get_barrier(tma_st)
+                            _tkv = kv_idx + grp_j * 2
+                            _ttile = (
+                                cutlass.Int32(
+                                    cutlass.Uint32(
+                                        sTiles[_tkv >> self.ratchet_kv_shift]
+                                    )
+                                )
+                                * self.ratchet_kv_per_tile
+                                + (_tkv & self.ratchet_kv_mask)
+                            )
+                            cute.copy(
+                                tma_atom_a,
+                                tAgA_0[(None, 0, 0, _ttile)],
+                                tAsA_0[(None, grp_j)],
+                                tma_bar_ptr=bar_j,
+                                mcast_mask=a_mcast_mask,
+                            )
+                            cute.copy(
+                                tma_atom_sf_kv,
+                                tSgSF_KV_0[(None, 0, _ttile)],
+                                tSsSF_KV_0[(None, grp_j)],
+                                tma_bar_ptr=bar_j,
+                            )
+                        for grp_j in cutlass.range_constexpr(4):
+                            kv_prod_state_0.advance()
+                        kv_idx = kv_idx + 8
+
                 kv_pipeline_0.producer_acquire(kv_prod_state_0)
                 bar = kv_pipeline_0.producer_get_barrier(kv_prod_state_0)
                 stage = kv_prod_state_0.index
@@ -1727,6 +1783,40 @@ class FP4PrefillMQALogitsKernel:
                 num_kv = next_num_kv
 
                 # Load KV + SF for group 1: block at kv_idx + 1
+                if cutlass.const_expr(self.ratchet_fp4_lean_pipe):
+                    while (kv_idx + 8 < num_kv) & (kv_prod_state_1.index == 0):
+                        tma_ph = kv_prod_state_1.phase
+                        for grp_j in cutlass.range_constexpr(4):
+                            tma_st = _FixedStage(grp_j, tma_ph)
+                            kv_pipeline_1.producer_acquire(tma_st)
+                            bar_j = kv_pipeline_1.producer_get_barrier(tma_st)
+                            _tkv = kv_idx + 1 + grp_j * 2
+                            _ttile = (
+                                cutlass.Int32(
+                                    cutlass.Uint32(
+                                        sTiles[_tkv >> self.ratchet_kv_shift]
+                                    )
+                                )
+                                * self.ratchet_kv_per_tile
+                                + (_tkv & self.ratchet_kv_mask)
+                            )
+                            cute.copy(
+                                tma_atom_a,
+                                tAgA_1[(None, 0, 0, _ttile)],
+                                tAsA_1[(None, grp_j)],
+                                tma_bar_ptr=bar_j,
+                                mcast_mask=a_mcast_mask,
+                            )
+                            cute.copy(
+                                tma_atom_sf_kv,
+                                tSgSF_KV_1[(None, 0, _ttile)],
+                                tSsSF_KV_1[(None, grp_j)],
+                                tma_bar_ptr=bar_j,
+                            )
+                        for grp_j in cutlass.range_constexpr(4):
+                            kv_prod_state_1.advance()
+                        kv_idx = kv_idx + 8
+
                 kv_idx_1 = kv_idx + 1
                 kv_pipeline_1.producer_acquire(kv_prod_state_1)
                 bar = kv_pipeline_1.producer_get_barrier(kv_prod_state_1)
@@ -1957,6 +2047,80 @@ class FP4PrefillMQALogitsKernel:
                             tmem_thread_fence(before=False)
 
                     # Wait for KV, then TMEM capacity. Padded iterations compute unused results.
+                    if cutlass.const_expr(self.ratchet_fp4_lean_pipe):
+                        while (kv_idx + 8 < num_kv) & (
+                            kv_cons_state_umma_0.index == 0
+                        ):
+                            kv_ph = kv_cons_state_umma_0.phase
+                            umma_ph = umma_prod_state_0.phase
+                            for grp_j in cutlass.range_constexpr(4):
+                                kv_st = _FixedStage(grp_j, kv_ph)
+                                umma_st = _FixedStage(
+                                    0,
+                                    umma_ph if (grp_j & 1) == 0 else (umma_ph ^ 1),
+                                )
+                                kv_pipeline_0.consumer_wait(kv_st)
+                                umma_pipeline_0.producer_acquire(umma_st)
+                                tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
+                                sSF_KV_0_ue8m0_lean = cute.recast_tensor(
+                                    sSF_KV_0, Float8E8M0FNU
+                                )
+                                sSF_KV_0_chunk_j = cute.make_tensor(
+                                    sSF_KV_0_ue8m0_lean.iterator
+                                    + grp_j * sSF_KV_0_ue8m0_lean.layout.stride[1],
+                                    sfa_chunk_smem_layout,
+                                )
+                                tCsSFA_compact_j = cute.filter_zeros(sSF_KV_0_chunk_j)
+                                tCtSFA_compact_lean = cute.filter_zeros(tCtSFA)
+                                tiled_copy_s2t_sfa_lean = tcgen05.make_s2t_copy(
+                                    copy_atom_s2t, tCtSFA_compact_lean
+                                )
+                                thr_copy_s2t_sfa_lean = (
+                                    tiled_copy_s2t_sfa_lean.get_slice(0)
+                                )
+                                tCsSFA_s2t_j = tcgen05.get_s2t_smem_desc_tensor(
+                                    tiled_copy_s2t_sfa_lean,
+                                    thr_copy_s2t_sfa_lean.partition_S(tCsSFA_compact_j),
+                                )
+                                tCtSFA_s2t_lean = thr_copy_s2t_sfa_lean.partition_D(
+                                    tCtSFA_compact_lean
+                                )
+                                cute.copy(
+                                    tiled_copy_s2t_sfa_lean,
+                                    tCsSFA_s2t_j,
+                                    tCtSFA_s2t_lean,
+                                )
+                                tCtAcc_0_lean = tCtAcc_base_0[(None, None, None, 0)]
+                                for k_block in cutlass.range_constexpr(num_k_blocks):
+                                    tCtSFA_k = cute.slice_(
+                                        tCtSFA,
+                                        (None, None, k_block * self.sf_k_step, None),
+                                    )
+                                    tCtSFB_k = cute.slice_(
+                                        tCtSFB,
+                                        (None, None, k_block * self.sf_k_step, None),
+                                    )
+                                    tiled_mma.set(
+                                        tcgen05.Field.SFA, tCtSFA_k.iterator
+                                    )
+                                    tiled_mma.set(
+                                        tcgen05.Field.SFB, tCtSFB_k.iterator
+                                    )
+                                    cute.gemm(
+                                        tiled_mma,
+                                        tCtAcc_0_lean,
+                                        tCrA_0[None, None, k_block, grp_j],
+                                        tCrB[None, None, k_block, q_stage_0],
+                                        tCtAcc_0_lean,
+                                    )
+                                    tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
+                                kv_pipeline_0.consumer_release(kv_st)
+                                umma_pipeline_0.producer_commit(umma_st)
+                            for grp_j in cutlass.range_constexpr(4):
+                                kv_cons_state_umma_0.advance()
+                                umma_prod_state_0.advance()
+                            kv_idx = kv_idx + 8
+
                     kv_pipeline_0.consumer_wait(kv_cons_state_umma_0)
                     umma_pipeline_0.producer_acquire(umma_prod_state_0)
                     tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
@@ -2023,7 +2187,12 @@ class FP4PrefillMQALogitsKernel:
 
                     # Synchronize the UMMA warps on every tile so warp 0 cannot reach the next
                     # Q-scale overwrite before warp 1 has committed its MMA.
-                    subset_barrier(barrier_id=2, number_of_threads=32 * self.num_groups)
+                    # Under lean_pipe, sfb_war_pipeline already orders Q-block SFB overwrites
+                    # and each UMMA warp owns a disjoint SFA + accumulator TMEM region.
+                    if cutlass.const_expr(not self.ratchet_fp4_lean_pipe):
+                        subset_barrier(
+                            barrier_id=2, number_of_threads=32 * self.num_groups
+                        )
 
                     # Scheduler advance (grid-stride)
                     next_kv_idx = kv_idx + NUM_MATH_WG * self.splits
@@ -2139,6 +2308,82 @@ class FP4PrefillMQALogitsKernel:
 
                     # Process KV block for group 1 (kv_idx + 1)
                     # Unconditional UMMA
+                    if cutlass.const_expr(self.ratchet_fp4_lean_pipe):
+                        while (kv_idx + 8 < num_kv) & (
+                            kv_cons_state_umma_1.index == 0
+                        ):
+                            kv_ph = kv_cons_state_umma_1.phase
+                            umma_ph = umma_prod_state_1.phase
+                            for grp_j in cutlass.range_constexpr(4):
+                                kv_st = _FixedStage(grp_j, kv_ph)
+                                umma_st = _FixedStage(
+                                    0,
+                                    umma_ph if (grp_j & 1) == 0 else (umma_ph ^ 1),
+                                )
+                                kv_pipeline_1.consumer_wait(kv_st)
+                                umma_pipeline_1.producer_acquire(umma_st)
+                                tiled_mma.set(tcgen05.Field.ACCUMULATE, False)
+                                sSF_KV_1_ue8m0_lean = cute.recast_tensor(
+                                    sSF_KV_1, Float8E8M0FNU
+                                )
+                                sSF_KV_1_chunk_j = cute.make_tensor(
+                                    sSF_KV_1_ue8m0_lean.iterator
+                                    + grp_j * sSF_KV_1_ue8m0_lean.layout.stride[1],
+                                    sfa_chunk_smem_layout,
+                                )
+                                tCsSFA_compact_1_j = cute.filter_zeros(sSF_KV_1_chunk_j)
+                                tCtSFA_compact_1_lean = cute.filter_zeros(tCtSFA)
+                                tiled_copy_s2t_sfa_1_lean = tcgen05.make_s2t_copy(
+                                    copy_atom_s2t, tCtSFA_compact_1_lean
+                                )
+                                thr_copy_s2t_sfa_1_lean = (
+                                    tiled_copy_s2t_sfa_1_lean.get_slice(0)
+                                )
+                                tCsSFA_s2t_1_j = tcgen05.get_s2t_smem_desc_tensor(
+                                    tiled_copy_s2t_sfa_1_lean,
+                                    thr_copy_s2t_sfa_1_lean.partition_S(
+                                        tCsSFA_compact_1_j
+                                    ),
+                                )
+                                tCtSFA_s2t_1_lean = thr_copy_s2t_sfa_1_lean.partition_D(
+                                    tCtSFA_compact_1_lean
+                                )
+                                cute.copy(
+                                    tiled_copy_s2t_sfa_1_lean,
+                                    tCsSFA_s2t_1_j,
+                                    tCtSFA_s2t_1_lean,
+                                )
+                                tCtAcc_1_lean = tCtAcc_base_1[(None, None, None, 0)]
+                                for k_block in cutlass.range_constexpr(num_k_blocks_1):
+                                    tCtSFA_k = cute.slice_(
+                                        tCtSFA,
+                                        (None, None, k_block * self.sf_k_step, None),
+                                    )
+                                    tCtSFB_k = cute.slice_(
+                                        tCtSFB,
+                                        (None, None, k_block * self.sf_k_step, None),
+                                    )
+                                    tiled_mma.set(
+                                        tcgen05.Field.SFA, tCtSFA_k.iterator
+                                    )
+                                    tiled_mma.set(
+                                        tcgen05.Field.SFB, tCtSFB_k.iterator
+                                    )
+                                    cute.gemm(
+                                        tiled_mma,
+                                        tCtAcc_1_lean,
+                                        tCrA_1[None, None, k_block, grp_j],
+                                        tCrB[None, None, k_block, q_stage_1],
+                                        tCtAcc_1_lean,
+                                    )
+                                    tiled_mma.set(tcgen05.Field.ACCUMULATE, True)
+                                kv_pipeline_1.consumer_release(kv_st)
+                                umma_pipeline_1.producer_commit(umma_st)
+                            for grp_j in cutlass.range_constexpr(4):
+                                kv_cons_state_umma_1.advance()
+                                umma_prod_state_1.advance()
+                            kv_idx = kv_idx + 8
+
                     # Wait KV first, then TMEM empty
                     kv_pipeline_1.consumer_wait(kv_cons_state_umma_1)
                     umma_pipeline_1.producer_acquire(umma_prod_state_1)
@@ -2204,7 +2449,10 @@ class FP4PrefillMQALogitsKernel:
                     umma_prod_state_1.advance()
 
                     # Synchronize each tile so warp 0 cannot overwrite SFB while warp 1 reads it.
-                    subset_barrier(barrier_id=2, number_of_threads=32 * self.num_groups)
+                    if cutlass.const_expr(not self.ratchet_fp4_lean_pipe):
+                        subset_barrier(
+                            barrier_id=2, number_of_threads=32 * self.num_groups
+                        )
 
                     # Scheduler advance (grid-stride)
                     next_kv_idx = kv_idx + NUM_MATH_WG * self.splits
@@ -3095,10 +3343,14 @@ class FP4PrefillMQALogitsKernel:
                                             if cutlass.const_expr(
                                                 (
                                                     (
-                                                        4278190080
-                                                        if candidates.element_type
-                                                        == cutlass.Int32
-                                                        else 4026531840
+                                                        self.ratchet_fp4_int_mask
+                                                        if self.ratchet_fp4_int_mask
+                                                        else (
+                                                            4278190080
+                                                            if candidates.element_type
+                                                            == cutlass.Int32
+                                                            else 4026531840
+                                                        )
                                                     )
                                                     >> cached_h
                                                 )
@@ -3249,10 +3501,14 @@ class FP4PrefillMQALogitsKernel:
                                                         glm_weights,
                                                         local0,
                                                         self.use_relu_trick,
-                                                        4278190080
-                                                        if candidates.element_type
-                                                        == cutlass.Int32
-                                                        else 4026531840,
+                                                        self.ratchet_fp4_int_mask
+                                                        if self.ratchet_fp4_int_mask
+                                                        else (
+                                                            4278190080
+                                                            if candidates.element_type
+                                                            == cutlass.Int32
+                                                            else 4026531840
+                                                        ),
                                                     )
                                                 else:
                                                     acc0 = head_zero(
@@ -3938,10 +4194,14 @@ class FP4PrefillMQALogitsKernel:
                                                         glm_weights,
                                                         local0,
                                                         self.use_relu_trick,
-                                                        4278190080
-                                                        if candidates.element_type
-                                                        == cutlass.Int32
-                                                        else 4026531840,
+                                                        self.ratchet_fp4_int_mask
+                                                        if self.ratchet_fp4_int_mask
+                                                        else (
+                                                            4278190080
+                                                            if candidates.element_type
+                                                            == cutlass.Int32
+                                                            else 4026531840
+                                                        ),
                                                     )
                                                 )
                                             else:
@@ -4633,10 +4893,14 @@ class FP4PrefillMQALogitsKernel:
                                                 glm_weights,
                                                 local0,
                                                 self.use_relu_trick,
-                                                4278190080
-                                                if candidates.element_type
-                                                == cutlass.Int32
-                                                else 4026531840,
+                                                self.ratchet_fp4_int_mask
+                                                if self.ratchet_fp4_int_mask
+                                                else (
+                                                    4278190080
+                                                    if candidates.element_type
+                                                    == cutlass.Int32
+                                                    else 4026531840
+                                                ),
                                             )
                                         )
                                     else:
