@@ -38,15 +38,17 @@ namespace torch_ext {
 
 namespace {
 
-CutlassGemmConfig getFp4GemmConfig(int64_t m, int64_t n, int64_t k, int64_t tactic) {
-  auto getCutlassFp4GemmConfigs = []() {
-    CutlassFp4GemmRunner<__nv_bfloat16, FP4GemmType::W4A4_NVFP4_NVFP4> gemmRunner;
-    return gemmRunner.getConfigs();
-  };
-  static std::vector<CutlassGemmConfig> globalConfigs = getCutlassFp4GemmConfigs();
-  TVM_FFI_ICHECK(tactic >= 0 && tactic < globalConfigs.size())
-      << "tactic must be between 0 and " << globalConfigs.size();
-  return globalConfigs[tactic];
+const std::vector<CutlassGemmConfig>& getFp4GemmConfigs() {
+  static const auto configs =
+      CutlassFp4GemmRunner<__nv_bfloat16, FP4GemmType::W4A4_NVFP4_NVFP4>{}.getConfigs();
+  return configs;
+}
+
+CutlassGemmConfig getFp4GemmConfig(int64_t tactic) {
+  const auto& configs = getFp4GemmConfigs();
+  TVM_FFI_ICHECK(tactic >= 0 && tactic < configs.size())
+      << "tactic must be between 0 and " << configs.size();
+  return configs[tactic];
 }
 
 template <typename T>
@@ -139,7 +141,7 @@ void fp4_bmm_impl(TensorView mat1, TensorView mat2, TensorView mat1Scale, Tensor
 
   // Configure the kernel
   CutlassGemmConfig config =
-      (tactic >= 0) ? getFp4GemmConfig(m, n, k, tactic)
+      (tactic >= 0) ? getFp4GemmConfig(tactic)
                     : CutlassGemmConfig(CutlassTileConfigSM120::CtaShape128x128x128B,
                                         MainloopScheduleType::AUTO, EpilogueScheduleType::AUTO,
                                         ClusterShape::ClusterShape_1x1x1, /*swap_ab*/ false);
@@ -175,16 +177,21 @@ void fp4_gemm(TensorView mat1, TensorView mat2, TensorView mat1Scale, TensorView
   fp4_bmm_impl(mat1, mat2, mat1Scale, mat2Scale, globalScale, out, workspace_buffer, tactic);
 }
 
-int64_t fp4_gemm_tactic_num() {
-  static const int64_t totalTactics =
-      CutlassFp4GemmRunner<__nv_bfloat16, FP4GemmType::W4A4_NVFP4_NVFP4>{}.getConfigs().size();
-  return totalTactics;
-}
+int64_t fp4_gemm_tactic_num() { return getFp4GemmConfigs().size(); }
 
-bool fp4_gemm_tactic_is_stream_k(int64_t tactic) {
-  // Looks up the tactic with getFp4GemmConfig, the lookup fp4_gemm uses.
-  // getFp4GemmConfig ignores m, n and k, so they are passed as 0.
-  return getFp4GemmConfig(/*m=*/0, /*n=*/0, /*k=*/0, tactic).use_stream_k;
+bool fp4_gemm_tactic_is_stream_k(int64_t tactic) { return getFp4GemmConfig(tactic).use_stream_k; }
+
+int64_t fp4_gemm_128x128x128_dp_tactic() {
+  const auto& configs = getFp4GemmConfigs();
+  for (size_t tactic = 0; tactic < configs.size(); ++tactic) {
+    const auto& config = configs[tactic];
+    // The tile's 64 packed K bytes represent 128 FP4 elements.
+    if (config.tile_config_sm120 == CutlassTileConfigSM120::CtaShape128x128x64B &&
+        !config.swap_ab && !config.use_stream_k) {
+      return tactic;
+    }
+  }
+  TVM_FFI_THROW(RuntimeError) << "No unswapped 128x128x128 data-parallel NVFP4 tactic";
 }
 
 }  // namespace torch_ext
@@ -192,3 +199,5 @@ bool fp4_gemm_tactic_is_stream_k(int64_t tactic) {
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(fp4_gemm, torch_ext::fp4_gemm);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(fp4_gemm_tactic_num, torch_ext::fp4_gemm_tactic_num);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(fp4_gemm_tactic_is_stream_k, torch_ext::fp4_gemm_tactic_is_stream_k);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(fp4_gemm_128x128x128_dp_tactic,
+                              torch_ext::fp4_gemm_128x128x128_dp_tactic);

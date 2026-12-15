@@ -796,6 +796,64 @@ def test_cute_dsl_decode_paged_non_causal(
     )
 
 
+@pytest.mark.parametrize(
+    "first,second",
+    [((4, 32), (3, 100)), ((3, 100), (4, 32))],
+    ids=["q4w32_then_q3w100", "q3w100_then_q4w32"],
+)
+def test_cute_dsl_decode_paged_shared_kernel_across_q_len_and_window(first, second):
+    """q_len values with one prediction_tile and window values share one kernel."""
+    batch_size, kv_len, page_size, dtype = 4, 1024, 16, torch.bfloat16
+    kv, kv_indptr, kv_indices, _, seq_lens = _make_paged_kv(
+        batch_size, kv_len, page_size, NUM_KV_HEADS, HEAD_DIM, dtype, DEVICE
+    )
+    k_cache, v_cache = kv.unbind(dim=1)
+    sm_scale = 1.0 / math.sqrt(HEAD_DIM)
+    workspace = torch.empty(32 * 1024 * 1024, dtype=torch.uint8, device=DEVICE)
+    kernels = []
+    for q_len_per_req, window_left in (first, second):
+        torch.manual_seed(q_len_per_req)
+        q = torch.randn(
+            batch_size,
+            q_len_per_req,
+            NUM_QO_HEADS,
+            HEAD_DIM,
+            device=DEVICE,
+            dtype=dtype,
+        )
+        wrapper = BatchDecodePagedCuteDSLWrapper(workspace)
+        wrapper.plan(
+            kv_indptr,
+            kv_indices,
+            seq_lens,
+            num_qo_heads=NUM_QO_HEADS,
+            num_kv_heads=NUM_KV_HEADS,
+            head_dim=HEAD_DIM,
+            page_size=page_size,
+            q_data_type=dtype,
+            sm_scale=sm_scale,
+            q_len_per_req=q_len_per_req,
+            window_left=window_left,
+            window_right=0,
+        )
+        kernels.append(wrapper._compiled_fmha_std)
+        out = wrapper.run(
+            q.reshape(batch_size * q_len_per_req, NUM_QO_HEADS, HEAD_DIM),
+            k_cache,
+            v_cache,
+        )
+        ref = _decode_reference_paged_window(
+            q, k_cache, v_cache, kv_indptr, kv_indices, seq_lens, sm_scale, window_left
+        )
+        torch.testing.assert_close(
+            out.reshape(batch_size, q_len_per_req, NUM_QO_HEADS, HEAD_DIM),
+            ref,
+            rtol=5e-3,
+            atol=5e-3,
+        )
+    assert kernels[0] is kernels[1]
+
+
 def test_cute_dsl_decode_paged_non_causal_split_boundary_tile():
     """Non-causal boundary mask on non-zero split and softmax phase."""
     torch.manual_seed(0)

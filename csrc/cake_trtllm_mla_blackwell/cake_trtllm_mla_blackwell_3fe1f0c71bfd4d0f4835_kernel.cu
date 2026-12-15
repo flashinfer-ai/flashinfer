@@ -226,7 +226,7 @@ kernel_cake_trtllm_mla_blackwell_3fe1f0c71bfd4d0f4835(__nv_bfloat16* __restrict_
         }
     }
     if (warp == 0) {
-        float hd_stats[16];
+        alignas(8) float hd_stats[16];
         #pragma unroll
         for (int hd_q = 0; hd_q < 16; hd_q++) {
             hd_stats[hd_q] = 0.0f;
@@ -262,7 +262,7 @@ kernel_cake_trtllm_mla_blackwell_3fe1f0c71bfd4d0f4835(__nv_bfloat16* __restrict_
                 #pragma unroll 4
                 for (int hd_split = 0; hd_split < num_split; hd_split++) {
                     int hd_t_item = hd_local * num_split + hd_split;
-                    float hd_ml[2];
+                    alignas(8) float hd_ml[2];
                     asm volatile("ld.shared.v2.b32 {%0,%1}, [%2];"
                         : "=r"(*reinterpret_cast<uint32_t*>(&hd_ml[0])), "=r"(*reinterpret_cast<uint32_t*>(&hd_ml[(0) + 1]))
                         : "r"(table_addr + (unsigned int)(hd_t_item * 8)));
@@ -283,7 +283,7 @@ kernel_cake_trtllm_mla_blackwell_3fe1f0c71bfd4d0f4835(__nv_bfloat16* __restrict_
         }
     }
     __syncthreads();
-    float hd_acc[4];
+    alignas(8) float hd_acc[4];
     #pragma unroll
     for (int hd_e = 0; hd_e < 4; hd_e++) {
         hd_acc[hd_e] = 0.0f;
@@ -299,15 +299,15 @@ kernel_cake_trtllm_mla_blackwell_3fe1f0c71bfd4d0f4835(__nv_bfloat16* __restrict_
         for (int hd_k_1 = 0; hd_k_1 < 8; hd_k_1++) {
             int hd_e_item = hd_g_1 * 8 + hd_k_1;
             if (hd_e_item < hd_items) {
-                float hd_scales[2];
+                alignas(8) float hd_scales[2];
                 asm volatile("ld.shared.v2.b32 {%0,%1}, [%2];"
                     : "=r"(*reinterpret_cast<uint32_t*>(&hd_scales[0])), "=r"(*reinterpret_cast<uint32_t*>(&hd_scales[(0) + 1]))
                     : "r"(table_addr + (unsigned int)(hd_e_item * 8)));
-                unsigned int hd_words[2];
+                alignas(8) unsigned int hd_words[2];
                 asm volatile("ld.shared.v2.b32 {%0,%1}, [%2];"
                     : "=r"(*reinterpret_cast<uint32_t*>(&hd_words[0])), "=r"(*reinterpret_cast<uint32_t*>(&hd_words[(0) + 1]))
                     : "r"(stage_addr + (unsigned int)(hd_g_1 * 8192 + hd_k_1 * 1024 + tid * 8)));
-                float hd_x[4];
+                alignas(8) float hd_x[4];
                 #pragma unroll
                 for (int _pair = 0; _pair < 2; _pair++) {
                     (&hd_x[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(hd_words[_pair]) << 16);
@@ -318,19 +318,19 @@ kernel_cake_trtllm_mla_blackwell_3fe1f0c71bfd4d0f4835(__nv_bfloat16* __restrict_
                     hd_acc[hd_e_1] = __fmaf_rn(hd_acc[hd_e_1], hd_scales[0], hd_x[hd_e_1] * hd_scales[1]);
                 }
                 if (hd_cur_split == num_split - 1) {
-                    float hd_final[2];
+                    alignas(8) float hd_final[2];
                     asm volatile("ld.shared.v2.b32 {%0,%1}, [%2];"
                         : "=r"(*reinterpret_cast<uint32_t*>(&hd_final[0])), "=r"(*reinterpret_cast<uint32_t*>(&hd_final[(0) + 1]))
                         : "r"(head_ml_addr + (unsigned int)(hd_cur_local * 8)));
                     float _rcp_3 = approx_rcp(hd_final[1]);
                     float hd_inv_sum = ((hd_final[1] > 0.0f) ? _rcp_3 : 0.0f);
                     int hd_head = hd_cta + hd_cur_local * num_reduce_ctas;
-                    float hd_scaled[4];
+                    alignas(8) float hd_scaled[4];
                     const float2 _scale2_4 = {hd_inv_sum * bmm2_scale, hd_inv_sum * bmm2_scale};
                     #pragma unroll
                     for (int _ls = 0; _ls < 2; _ls++)
                         reinterpret_cast<float2*>(hd_scaled)[_ls] = mul_f32x2_rn_noftz(reinterpret_cast<float2*>(hd_acc)[_ls], _scale2_4);
-                    unsigned int hd_packed[2];
+                    alignas(8) unsigned int hd_packed[2];
                     #pragma unroll
                     for (int _lp = 0; _lp < 1; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(hd_scaled[_lp*2 + 0], hd_scaled[_lp*2+1 + 0]));

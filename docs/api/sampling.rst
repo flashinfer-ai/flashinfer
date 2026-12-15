@@ -38,6 +38,7 @@ Kernels for LLM sampling.
 
     sampling_from_probs
     sampling_from_logits
+    softcap_sampling_from_logits
     softmax
     log_softmax
     log_probs

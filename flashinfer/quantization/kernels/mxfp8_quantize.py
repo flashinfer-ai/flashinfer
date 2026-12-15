@@ -42,6 +42,7 @@ from ...cute_dsl.fp4_common import (
     get_ptr_as_int64,
 )
 from ...cute_dsl.utils import get_num_sm
+from ...jit.cute_dsl_core import build_and_load_cute_dsl_kernel
 from ..quantization_cute_dsl_utils import (
     # Constants
     SF_VEC_SIZE,
@@ -1006,6 +1007,17 @@ _TORCH_DTYPE_KEY = {
 }
 
 
+_CUTE_DSL_MODULE = "mxfp8_quantize"
+
+
+def _kernel_source_files() -> Tuple[str, ...]:
+    """Source files whose content invalidates the on-disk kernel cache."""
+    from ...cute_dsl import fp4_common
+    from .. import quantization_cute_dsl_utils
+
+    return (__file__, fp4_common.__file__, quantization_cute_dsl_utils.__file__)
+
+
 @functools.cache
 def _get_compiled_kernel_mxfp8_linear(
     dtype_key: str,
@@ -1049,15 +1061,20 @@ def _get_compiled_kernel_mxfp8_linear(
     )
     stream_fake = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
 
-    compiled_kernel = cute.compile(
-        kernel_obj,
-        input_fake,
-        output_fake,
-        scales_fake,
-        Int32(1),  # Dummy total_sf_blocks
-        Int32(1),  # Dummy num_blocks
-        stream_fake,
-        options="--enable-tvm-ffi",
+    compiled_kernel = build_and_load_cute_dsl_kernel(
+        _CUTE_DSL_MODULE,
+        f"linear_{dtype_key}_k{K}_kp{K_padded}_pdl{int(enable_pdl)}_2t{int(use_2t_per_sf)}",
+        lambda: cute.compile(
+            kernel_obj,
+            input_fake,
+            output_fake,
+            scales_fake,
+            Int32(1),  # Dummy total_sf_blocks
+            Int32(1),  # Dummy num_blocks
+            stream_fake,
+            options="--enable-tvm-ffi",
+        ),
+        extra_key_files=_kernel_source_files(),
     )
 
     return compiled_kernel, kernel_obj.SF_BLOCKS_PER_TB
@@ -1297,16 +1314,21 @@ def _get_compiled_kernel_mxfp8_tile128x4(
         cutlass.Uint8, (sym_scale_size,), assumed_align=16
     )
     stream_fake = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
-    compiled_kernel = cute.compile(
-        kernel_obj,
-        input_fake,
-        output_fake,
-        scales_fake,
-        Int32(1),  # Dummy M
-        Int32(128),  # Dummy padded_M
-        Int32(1),  # Dummy num_blocks
-        stream_fake,
-        options="--enable-tvm-ffi",
+    compiled_kernel = build_and_load_cute_dsl_kernel(
+        _CUTE_DSL_MODULE,
+        f"tile128x4g{col_groups}_{dtype_key}_k{K}_pdl{int(enable_pdl)}",
+        lambda: cute.compile(
+            kernel_obj,
+            input_fake,
+            output_fake,
+            scales_fake,
+            Int32(1),  # Dummy M
+            Int32(128),  # Dummy padded_M
+            Int32(1),  # Dummy num_blocks
+            stream_fake,
+            options="--enable-tvm-ffi",
+        ),
+        extra_key_files=_kernel_source_files(),
     )
     return compiled_kernel, kernel_obj.col_tiles
 
@@ -1356,16 +1378,22 @@ def _get_compiled_kernel_mxfp8_swizzled(
     )
     stream_fake = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
 
-    compiled_kernel = cute.compile(
-        kernel_obj,
-        input_fake,
-        output_fake,
-        scales_fake,
-        Int32(1),  # Dummy M
-        Int32(128),  # Dummy padded_M
-        Int32(1),  # Dummy num_blocks
-        stream_fake,
-        options="--enable-tvm-ffi",
+    compiled_kernel = build_and_load_cute_dsl_kernel(
+        _CUTE_DSL_MODULE,
+        f"swizzled_{dtype_key}_k{K}_sf{sf_layout}_pdl{int(enable_pdl)}"
+        f"_2t{int(use_2t_per_sf)}_small{int(small_blocks)}",
+        lambda: cute.compile(
+            kernel_obj,
+            input_fake,
+            output_fake,
+            scales_fake,
+            Int32(1),  # Dummy M
+            Int32(128),  # Dummy padded_M
+            Int32(1),  # Dummy num_blocks
+            stream_fake,
+            options="--enable-tvm-ffi",
+        ),
+        extra_key_files=_kernel_source_files(),
     )
 
     return compiled_kernel, kernel_obj.rows_per_block

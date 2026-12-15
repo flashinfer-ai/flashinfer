@@ -43,6 +43,7 @@ from ...cute_dsl.fp4_common import (
     st_global_u64,
 )
 from ...cute_dsl.utils import get_num_sm
+from ...jit.cute_dsl_core import build_and_load_cute_dsl_kernel
 from ..quantization_cute_dsl_utils import (
     # MXFP4 Constants
     MXFP4_SF_VEC_SIZE,
@@ -980,6 +981,17 @@ class MXFP4QuantizeTile128x4Kernel:
             cute.arch.griddepcontrol_launch_dependents()
 
 
+_CUTE_DSL_MODULE = "mxfp4_quantize"
+
+
+def _kernel_source_files() -> Tuple[str, ...]:
+    """Source files whose content invalidates the on-disk kernel cache."""
+    from ...cute_dsl import fp4_common
+    from .. import quantization_cute_dsl_utils
+
+    return (__file__, fp4_common.__file__, quantization_cute_dsl_utils.__file__)
+
+
 @functools.cache
 def _get_compiled_kernel_mxfp4_tile128x4(
     is_bfloat16: bool,
@@ -1004,16 +1016,21 @@ def _get_compiled_kernel_mxfp4_tile128x4(
         cutlass.Uint8, (sym_scale_size,), assumed_align=16
     )
     stream_fake = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
-    compiled_kernel = cute.compile(
-        kernel_obj,
-        input_fake,
-        output_fake,
-        scales_fake,
-        Int32(1),  # Dummy M
-        Int32(128),  # Dummy padded_M
-        Int32(1),  # Dummy num_blocks
-        stream_fake,
-        options="--enable-tvm-ffi",
+    compiled_kernel = build_and_load_cute_dsl_kernel(
+        _CUTE_DSL_MODULE,
+        f"tile128x4g{col_groups}_bf16{int(is_bfloat16)}_k{K}_pdl{int(enable_pdl)}",
+        lambda: cute.compile(
+            kernel_obj,
+            input_fake,
+            output_fake,
+            scales_fake,
+            Int32(1),  # Dummy M
+            Int32(128),  # Dummy padded_M
+            Int32(1),  # Dummy num_blocks
+            stream_fake,
+            options="--enable-tvm-ffi",
+        ),
+        extra_key_files=_kernel_source_files(),
     )
     return compiled_kernel, kernel_obj.col_tiles
 
@@ -1059,16 +1076,21 @@ def _get_compiled_kernel_mxfp4(
             cutlass_dtype, K, enable_pdl, use_4t_per_sf
         )
 
-        compiled_kernel = cute.compile(
-            linear_obj,
-            input_fake,
-            output_fake,
-            scales_fake,
-            Int32(1),  # Dummy M
-            Int32(1),  # Dummy total_sf_blocks
-            Int32(1),  # Dummy num_blocks
-            stream_fake,
-            options="--enable-tvm-ffi",
+        compiled_kernel = build_and_load_cute_dsl_kernel(
+            _CUTE_DSL_MODULE,
+            f"linear_bf16{int(is_bfloat16)}_k{K}_pdl{int(enable_pdl)}_4t{int(use_4t_per_sf)}",
+            lambda: cute.compile(
+                linear_obj,
+                input_fake,
+                output_fake,
+                scales_fake,
+                Int32(1),  # Dummy M
+                Int32(1),  # Dummy total_sf_blocks
+                Int32(1),  # Dummy num_blocks
+                stream_fake,
+                options="--enable-tvm-ffi",
+            ),
+            extra_key_files=_kernel_source_files(),
         )
 
         return compiled_kernel, linear_obj.SF_BLOCKS_PER_TB
@@ -1077,16 +1099,22 @@ def _get_compiled_kernel_mxfp4(
             cutlass_dtype, K, enable_pdl, use_4t_per_sf, sf_layout=sf_layout
         )
 
-        compiled_kernel = cute.compile(
-            swizzled_obj,
-            input_fake,
-            output_fake,
-            scales_fake,
-            Int32(1),  # Dummy M
-            Int32(128),  # Dummy padded_M
-            Int32(1),  # Dummy num_blocks
-            stream_fake,
-            options="--enable-tvm-ffi",
+        compiled_kernel = build_and_load_cute_dsl_kernel(
+            _CUTE_DSL_MODULE,
+            f"swizzled_bf16{int(is_bfloat16)}_k{K}_sf{sf_layout}"
+            f"_pdl{int(enable_pdl)}_4t{int(use_4t_per_sf)}",
+            lambda: cute.compile(
+                swizzled_obj,
+                input_fake,
+                output_fake,
+                scales_fake,
+                Int32(1),  # Dummy M
+                Int32(128),  # Dummy padded_M
+                Int32(1),  # Dummy num_blocks
+                stream_fake,
+                options="--enable-tvm-ffi",
+            ),
+            extra_key_files=_kernel_source_files(),
         )
 
         return compiled_kernel, swizzled_obj.rows_per_block
