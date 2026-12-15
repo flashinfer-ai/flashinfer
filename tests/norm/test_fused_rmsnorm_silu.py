@@ -856,6 +856,10 @@ def test_unaligned_contiguous_bf16(cols, offset):
     torch.cuda.synchronize()
     assert torch.equal(res_in, out_contig)
 
+    # Unaligned weight only
+    res_weight = flashinfer.fused_rmsnorm_silu(x_contig, w_unaligned, eps=1e-6)
+    assert torch.equal(res_weight, out_contig)
+
     # Unaligned input + unaligned weight + unaligned out=
     res_all = flashinfer.fused_rmsnorm_silu(
         x_unaligned, w_unaligned, eps=1e-6, out=out_unaligned
@@ -958,6 +962,20 @@ def test_row_strided_and_unaligned_nvfp4():
     )
     bs_view = bs_backing[:, : cols // 16].view(torch.float8_e4m3fn)
 
+    # Only the scale rows have an odd stride.
+    y, _ = flashinfer.fused_rmsnorm_silu(
+        x_contig, w, eps=1e-6, out=torch.empty_like(out_ctrl), block_scale=bs_view
+    )
+    assert torch.equal(y.view(torch.uint8), out_ctrl.view(torch.uint8))
+    assert torch.equal(bs_view.view(torch.uint8), bs_ctrl.view(torch.uint8))
+    assert (bs_backing[:, cols // 16 :] == 0x3C).all()
+    bs_backing.fill_(0x3C)
+
+    with pytest.raises(ValueError, match="block_scale rows must not overlap"):
+        flashinfer.fused_rmsnorm_silu(
+            x_contig, w, out=out_view, block_scale=bs_view[:1].expand_as(bs_view)
+        )
+
     y_fp4, bs = flashinfer.fused_rmsnorm_silu(
         x_strided, w, eps=1e-6, out=out_view, block_scale=bs_view
     )
@@ -992,3 +1010,8 @@ def test_empty_batch_and_invalid_last_dim_strides():
     out_bad = torch.empty(cols, 17, device="cuda", dtype=torch.bfloat16).t()
     with pytest.raises(ValueError, match="last dimension"):
         flashinfer.fused_rmsnorm_silu(x_ok, w, eps=1e-6, out=out_bad)
+
+    for stride in (0, cols - 1):
+        overlapping = torch.empty_like(x_ok).as_strided(x_ok.shape, (stride, 1))
+        with pytest.raises(ValueError, match="out rows must not overlap"):
+            flashinfer.fused_rmsnorm_silu(x_ok, w, out=overlapping)

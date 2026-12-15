@@ -2073,6 +2073,9 @@ def fused_rmsnorm_silu(
     Optimized for SM100 (B200) for WAN VAE decoder problem sizes.
     Other shapes and architectures (SM80+) use conservative fallback heuristics.
 
+    Rows may be padded, but the last dimension must be contiguous. Rows of
+    ``out`` and ``block_scale`` must not overlap within either tensor.
+
     Parameters
     ----------
     input: torch.Tensor
@@ -2142,7 +2145,7 @@ def fused_rmsnorm_silu(
         )
 
     if out is None:
-        out = torch.empty(input.shape, dtype=input.dtype, device=input.device)
+        out = torch.empty_like(input, memory_format=torch.contiguous_format)
     if out.device != input.device:
         raise ValueError("out must be on the same device as input")
     if out.stride(-1) != 1:
@@ -2173,6 +2176,9 @@ def fused_rmsnorm_silu(
             raise ValueError(
                 f"out shape mismatch for nvfp4: expected {expected_shape}, got {tuple(out.shape)}"
             )
+
+    if num_tokens > 1 and out.stride(0) < out.size(1):
+        raise ValueError("out rows must not overlap")
 
     major, minor = get_compute_capability(input.device)
     sm_version = major * 10 + minor
@@ -2237,6 +2243,8 @@ def fused_rmsnorm_silu(
                 raise ValueError(
                     f"block_scale must be contiguous along the last dimension (stride(-1) == 1), got stride {tuple(block_scale.stride())}"
                 )
+            if num_tokens > 1 and block_scale.stride(0) < num_blocks:
+                raise ValueError("block_scale rows must not overlap")
         scale_row_out = block_scale
     else:
         scale_row_out = torch.empty(0, dtype=torch.uint8, device=input.device)

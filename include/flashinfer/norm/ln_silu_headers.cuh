@@ -1628,7 +1628,7 @@ class BlockScaleRowHelper<Cvec, Ovec, 32> : private BlockScaleHelperBase<Cvec, O
  public:
   __device__ BlockScaleRowHelper() = default;
 
-  template <typename IOvec, bool ALIGNED = true>
+  template <bool ALIGNED = true, typename IOvec>
   __device__ void blockQuantizeStore(const IOvec& z_math, void* sf_ptr, index_t sf_idx, void* z_ptr,
                                      index_t z_idx) {
     const index_t group_id = lane / GROUP_SIZE;

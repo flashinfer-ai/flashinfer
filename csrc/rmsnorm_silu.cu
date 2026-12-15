@@ -160,7 +160,10 @@ void rmsnorm_silu(TensorView output, TensorView input, TensorView weight, double
                                             alignof(typename Ktraits::Ovec::Vec_type));
   }
 
-  if (all_aligned) {
+  // The vectorized kernel uses compile-time row widths, so aligned padding also needs the fallback.
+  const bool compact = input.stride(0) == cols && output.stride(0) == output.size(1) &&
+                       (!isBlockScaleOut || scale_row_out.stride(0) == scale_row_out.size(1));
+  if (all_aligned && compact) {
     ln_fwd_kernel<true><<<grid, block, 0, stream>>>(params, divisor);
   } else {
     ln_fwd_kernel<false><<<grid, block, 0, stream>>>(params, divisor);

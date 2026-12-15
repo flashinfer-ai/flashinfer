@@ -262,8 +262,8 @@ __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA, DESIRED_OCCUPANCY) void l
 
   for (int row = r; row < params.rows;
        row += row_increment_step, batch_idx += batch_increment_step, remainder += step_remainder) {
-    const input_t* row_x =
-        static_cast<const input_t*>(params.x) + static_cast<int64_t>(row) * params.x_row_stride;
+    const input_t* row_x = static_cast<const input_t*>(params.x) +
+                           static_cast<int64_t>(row) * (ALIGNED ? COLS : params.x_row_stride);
     index_t idx = c;
 
     // Load x and convert to compute type per row per thread.
@@ -317,11 +317,16 @@ __global__ __launch_bounds__(Ktraits::THREADS_PER_CTA, DESIRED_OCCUPANCY) void l
 
     idx = c;
     [[maybe_unused]] output_t* row_z =
-        static_cast<output_t*>(params.z) + static_cast<int64_t>(row) * params.z_row_stride;
+        static_cast<output_t*>(params.z) +
+        static_cast<int64_t>(row) * (ALIGNED ? COLS : params.z_row_stride);
     [[maybe_unused]] uint8_t* row_z_bytes =
-        static_cast<uint8_t*>(params.z) + static_cast<int64_t>(row) * params.z_row_stride;
-    [[maybe_unused]] uint8_t* row_sf_bytes = static_cast<uint8_t*>(params.scale_row) +
-                                             static_cast<int64_t>(row) * params.scale_row_stride;
+        static_cast<uint8_t*>(params.z) +
+        static_cast<int64_t>(row) * (ALIGNED ? (isFP4Out ? COLS / 2 : COLS) : params.z_row_stride);
+    [[maybe_unused]] uint8_t* row_sf_bytes = static_cast<uint8_t*>(params.scale_row);
+    if constexpr (isBlockScaleOut) {
+      row_sf_bytes +=
+          static_cast<int64_t>(row) * (ALIGNED ? COLS / block_scale_size : params.scale_row_stride);
+    }
 
     if constexpr (isAdaLN) {
       if constexpr (isBatchFirst) {
