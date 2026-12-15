@@ -9411,6 +9411,11 @@ def _cudnn_mm_mxfp8_runner():
                 return []
             return _cudnn_graph_engine_knob_tactics(graph)
 
+        def validate_tactic(self, inputs: List[torch.Tensor], tactic) -> bool:
+            return (
+                type(tactic) is int and tactic == -1
+            ) or _is_valid_cudnn_engine_knob_tactic(tactic)
+
         def forward(
             self,
             inputs: List[torch.Tensor],
@@ -10190,6 +10195,11 @@ def _cudnn_gemm_fp4_runner(tuning_config):
                 )
 
             return _cudnn_graph_engine_knob_tactics(graph)
+
+        def validate_tactic(self, inputs: List[torch.Tensor], tactic) -> bool:
+            return (
+                type(tactic) is int and tactic == -1
+            ) or _is_valid_cudnn_engine_knob_tactic(tactic)
 
         def forward(
             self,
@@ -15716,6 +15726,11 @@ def _cudnn_gemm_mxfp8_runner():
                 )
 
             return _cudnn_graph_engine_knob_tactics(graph)
+
+        def validate_tactic(self, inputs: List[torch.Tensor], tactic) -> bool:
+            return (
+                type(tactic) is int and tactic == -1
+            ) or _is_valid_cudnn_engine_knob_tactic(tactic)
 
         def forward(
             self,

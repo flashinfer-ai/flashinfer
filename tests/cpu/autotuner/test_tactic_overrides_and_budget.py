@@ -635,9 +635,10 @@ def test_autotune_v2_forwards_max_candidates_and_tactic_overrides(tuner_env):
 
 
 def test_cudnn_tactic_validator_requires_canonical_unique_knobs(monkeypatch):
-    from flashinfer.gemm import gemm_base
+    from flashinfer.gemm import gemm_base, gemm_bf16_fp4_cudnn
 
     monkeypatch.setattr(gemm_base, "CUDNN_AVAILABLE", False)
+    monkeypatch.setattr(gemm_bf16_fp4_cudnn, "CUDNN_AVAILABLE", False)
 
     # Canonical strictly-sorted unique knob IDs are valid.
     assert gemm_base._is_valid_cudnn_engine_knob_tactic((0, ()))
@@ -651,6 +652,147 @@ def test_cudnn_tactic_validator_requires_canonical_unique_knobs(monkeypatch):
     assert not gemm_base._is_valid_cudnn_engine_knob_tactic((3, ((1, 0), (1, 2))))
     assert not gemm_base._is_valid_cudnn_engine_knob_tactic((-1, ()))
     assert not gemm_base._is_valid_cudnn_engine_knob_tactic((True, ()))
+
+    # Every cuDNN engine+knob GEMM runner enforces the same canonical validator.
+    cfg = TuningConfig()
+    cudnn_runners = [
+        gemm_base._cudnn_gemm_fp8_runner(),
+        gemm_base._cudnn_gemm_bf16_runner(),
+        gemm_base._cudnn_mm_mxfp8_runner(),
+        gemm_base._cudnn_gemm_fp4_runner(cfg),
+        gemm_base._cudnn_gemm_mxfp8_runner(),
+        gemm_bf16_fp4_cudnn._cudnn_bf16_fp4_runner(cfg),
+    ]
+    for runner in cudnn_runners:
+        assert runner.validate_tactic([], -1)
+        assert runner.validate_tactic([], (3, ((1, 0), (5, 2))))
+        assert not runner.validate_tactic([], (3, ((5, 2), (1, 0))))
+        assert not runner.validate_tactic([], (3, ((1, 0), (1, 2))))
+        assert not runner.validate_tactic([], (-1, ()))
+        assert not runner.validate_tactic([], -1.0)
+
+
+def test_legacy_exact_key_override_uses_validate_cached_tactic(tuner_env, tmp_path):
+    tuner, profiled = tuner_env
+    cfg = TuningConfig()
+    inp = [torch.zeros(4, 8)]
+
+    class _LegacyMoeRunner(TunableRunner):
+        def __init__(self, *, allow_cached: bool = True):
+            self._allow_cached = allow_cached
+            self.validate_tactic_calls = 0
+            self.validate_cached_calls = 0
+
+        def get_cache_key_extras(self, inputs):
+            return ("base", True, (10, 0))
+
+        def legacy_cache_key_extras(self, inputs):
+            return (("base",),)
+
+        def validate_tactic(self, inputs, tactic):
+            self.validate_tactic_calls += 1
+            return True
+
+        def validate_cached_tactic(self, inputs, tactic):
+            self.validate_cached_calls += 1
+            return self._allow_cached and tactic in (1, 2)
+
+        def get_valid_tactics(self, inputs, profile):
+            return [0, 1, 2]
+
+        def forward(self, inputs, tactic=-1, **kwargs):
+            return inputs[0]
+
+    class _LegacyWithoutCachedValidator(TunableRunner):
+        def get_cache_key_extras(self, inputs):
+            return ("base", True, (10, 0))
+
+        def legacy_cache_key_extras(self, inputs):
+            return (("base",),)
+
+        def validate_tactic(self, inputs, tactic):
+            return True
+
+        def get_valid_tactics(self, inputs, profile):
+            return [0, 1]
+
+        def forward(self, inputs, tactic=-1, **kwargs):
+            return inputs[0]
+
+    runner = _LegacyMoeRunner(allow_cached=True)
+    current_key = AutoTuner._get_cache_key(
+        "legacy_moe_op", runner, ((4, 8),), cfg, runner.get_cache_key_extras(inp)
+    )
+    legacy_key = AutoTuner._get_cache_key(
+        "legacy_moe_op", runner, ((4, 8),), cfg, ("base",)
+    )
+    assert current_key.file_key != legacy_key.file_key
+
+    legacy_file = tmp_path / "legacy_override.json"
+    legacy_file.write_text(
+        json.dumps({legacy_key.file_key: ["_LegacyMoeRunner", 2]}),
+        encoding="utf-8",
+    )
+
+    # Exact-key override containing only the legacy alias matches in both
+    # replay and tuning modes and validates via validate_cached_tactic.
+    with autotune(False, tactic_overrides=str(legacy_file)):
+        assert tuner.choose_one("legacy_moe_op", [runner], cfg, inp) == (runner, 2)
+    assert runner.validate_cached_calls == 1
+    assert runner.validate_tactic_calls == 0
+
+    with autotune(True, tactic_overrides=str(legacy_file)):
+        assert tuner.choose_one("legacy_moe_op", [runner], cfg, inp) == (runner, 2)
+    assert profiled == []
+    assert runner.validate_cached_calls == 3  # profile check + final selection
+
+    # Geometry rejection in validate_cached_tactic must reject the legacy alias
+    # even when validate_tactic returns True unconditionally.
+    rejecting_runner = _LegacyMoeRunner(allow_cached=False)
+    with autotune(False, tactic_overrides=str(legacy_file)):
+        assert tuner.choose_one("legacy_moe_op", [rejecting_runner], cfg, inp) == (
+            rejecting_runner,
+            -1,
+        )
+    assert rejecting_runner.validate_cached_calls == 1
+    assert rejecting_runner.validate_tactic_calls == 0
+
+    # Runners without validate_cached_tactic must reject legacy alias overrides.
+    no_cached_validator = _LegacyWithoutCachedValidator()
+    legacy_no_val_key = AutoTuner._get_cache_key(
+        "legacy_moe_op", no_cached_validator, ((4, 8),), cfg, ("base",)
+    )
+    no_val_file = tmp_path / "legacy_no_val.json"
+    no_val_file.write_text(
+        json.dumps({legacy_no_val_key.file_key: ["_LegacyWithoutCachedValidator", 1]}),
+        encoding="utf-8",
+    )
+    with autotune(False, tactic_overrides=str(no_val_file)):
+        assert tuner.choose_one("legacy_moe_op", [no_cached_validator], cfg, inp) == (
+            no_cached_validator,
+            -1,
+        )
+
+    # When both current and legacy exact keys exist in the same override table,
+    # the current key takes precedence and validates via validate_tactic.
+    both_file = tmp_path / "both_keys.json"
+    both_file.write_text(
+        json.dumps(
+            {
+                legacy_key.file_key: ["_LegacyMoeRunner", 2],
+                current_key.file_key: ["_LegacyMoeRunner", 1],
+            }
+        ),
+        encoding="utf-8",
+    )
+    runner_both = _LegacyMoeRunner(allow_cached=True)
+    with autotune(False, tactic_overrides=str(both_file)):
+        assert tuner.choose_one("legacy_moe_op", [runner_both], cfg, inp) == (
+            runner_both,
+            1,
+        )
+    assert runner_both.validate_tactic_calls == 1
+    assert runner_both.validate_cached_calls == 0
 
 
 def test_nested_compound_stage_override_rejected_without_polluting_parent(tuner_env):
@@ -678,9 +820,9 @@ def test_nested_compound_stage_override_rejected_without_polluting_parent(tuner_
         ]
     }
 
-    # Nested stage pin inside compound choose_one must be rejected cleanly
-    # for both rank_tactics(k>1) and rank_tactics(k=1) -> choose_one delegation,
-    # and never pollute the parent's cache.
+    # Nested stage pin inside compound choose_one or outer rank_tactics(k>1)
+    # must be rejected cleanly for both rank_tactics(k>1) and rank_tactics(k=1)
+    # delegation, without polluting profiling_cache or ranked_cache.
     for runner_under_test in (parent, parent_k1):
         with (
             pytest.raises(ValueError, match="stage_gemm1.*compound_op"),
@@ -688,6 +830,16 @@ def test_nested_compound_stage_override_rejected_without_polluting_parent(tuner_
         ):
             tuner.choose_one("compound_op", [runner_under_test], cfg, inp)
         assert len(tuner.profiling_cache) == 0
+        assert len(tuner._ranked_cache()) == 0
+        assert profiled == []
+
+        with (
+            pytest.raises(ValueError, match="stage_gemm1.*compound_op"),
+            autotune(True, tactic_overrides=stage_pin),
+        ):
+            tuner.rank_tactics("compound_op", [runner_under_test], cfg, inp, k=2)
+        assert len(tuner.profiling_cache) == 0
+        assert len(tuner._ranked_cache()) == 0
         assert profiled == []
 
     # Standalone (non-nested) rank_tactics still honors the override cleanly.
@@ -696,7 +848,8 @@ def test_nested_compound_stage_override_rejected_without_polluting_parent(tuner_
         assert tuner.rank_tactics("stage_gemm1", [inner], cfg, inp, k=1) == [2]
     assert profiled == []
 
-    # Pinning the outer compound op and its compound tactic directly works cleanly.
+    # Pinning the outer compound op and its compound tactic directly works cleanly
+    # for both choose_one and rank_tactics(k>1).
     outer_pin = {
         "overrides": [
             {"op": "compound_op", "runner": "_CompoundRunner", "tactic": [2, 0]},
@@ -704,139 +857,331 @@ def test_nested_compound_stage_override_rejected_without_polluting_parent(tuner_
     }
     with autotune(True, tactic_overrides=outer_pin):
         assert tuner.choose_one("compound_op", [parent], cfg, inp) == (parent, (2, 0))
+        assert tuner.rank_tactics("compound_op", [parent], cfg, inp, k=2) == [(2, 0)]
     assert len(tuner.profiling_cache) == 0
+    assert len(tuner._ranked_cache()) == 0
     assert profiled == []
 
 
-_DIST_OVERRIDE_WORKER_SRC = r"""
-import datetime
-import os
-from pathlib import Path
-import torch
-import torch.distributed as dist
-from flashinfer.autotuner import (
-    AutoTuner,
-    TunableRunner,
-    TuningConfig,
-    autotune,
-    set_autotune_process_group,
-)
-from flashinfer.autotuner.autotuner import _TuningGroupError
-from flashinfer.autotune_cache import autotune_v2, autotune_v2_reload
-
-rank = int(os.environ["RANK"])
-world = int(os.environ["WORLD_SIZE"])
-root = Path(os.environ["CASE_ROOT"])
-
-class Runner(TunableRunner):
+class _DistSimpleRunner(TunableRunner):
     def get_valid_tactics(self, inputs, profile):
         return [0, 1]
+
     def forward(self, inputs, tactic=-1, **kwargs):
         return inputs[0]
 
-torch.cuda.is_current_stream_capturing = lambda: False
-calls = []
-def profile(self, runner, inputs, tactic, tuning_config, **kwargs):
-    calls.append(tactic)
-    elapsed = torch.tensor([1.0 if tactic == 0 else 2.0], dtype=torch.float64)
-    dist.all_reduce(elapsed, op=dist.ReduceOp.MAX)
-    return elapsed.item()
 
-AutoTuner._profile_single_kernel = profile
-dist.init_process_group(
-    "gloo",
-    init_method="file://" + str(root / "rendezvous"),
-    rank=rank,
-    world_size=world,
-    timeout=datetime.timedelta(seconds=30),
-)
-try:
-    tuner = AutoTuner.get()
-    runner = Runner()
-    cfg = TuningConfig(use_cold_l2_cache=False)
-    inp = [torch.zeros(4, 8)]
-    cache_root = root / "v2_cache"
+class _DistCompoundRunner(TunableRunner):
+    def __init__(self, inner: TunableRunner, cfg: TuningConfig):
+        self._inner = inner
+        self._cfg = cfg
 
-    # 1. Establish a valid shared winner (tactic=0) across both ranks.
-    set_autotune_process_group(dist.group.WORLD)
-    with autotune_v2(cache_root=cache_root):
-        assert tuner.choose_one("dist_override_op", [runner], cfg, inp) == (runner, 0)
-        assert tuner.rank_tactics("dist_override_rank_op", [runner], cfg, inp, k=2) == [0, 1]
-    dist.barrier()
+    def get_valid_tactics(self, inputs, profile):
+        g1 = AutoTuner.get().rank_tactics(
+            "dist_stage_gemm1", [self._inner], self._cfg, inputs, k=2
+        )
+        return [(t, 0) for t in g1]
 
-    # 2. Rank-local override disagreement on choose_one must fail with _TuningGroupError
-    #    BEFORE profiling or retiring the valid shared cache entry.
-    calls.clear()
-    rank0_override = (
-        {"overrides": [{"op": "dist_override_op", "runner": "Runner", "tactic": 1}]}
-        if rank == 0
-        else None
+    def forward(self, inputs, tactic=-1, **kwargs):
+        return inputs[0]
+
+
+def _dist_override_worker(rank: int, world: int, init_method: str, root_str: str):
+    import datetime
+    import os
+    from pathlib import Path
+    import torch.distributed as dist
+
+    from flashinfer.autotune_cache import autotune_v2, autotune_v2_reload
+    from flashinfer.autotuner import set_autotune_process_group
+    from flashinfer.autotuner.autotuner import _TuningGroupError
+
+    os.environ["FLASHINFER_AUTOTUNER_LOAD_FROM_FILE"] = "0"
+    root = Path(root_str)
+    torch.cuda.is_current_stream_capturing = lambda: False
+    calls: list[object] = []
+
+    def profile(self, runner, inputs, tactic, tuning_config, **kwargs):
+        calls.append(tactic)
+        score = 1.0 if tactic in (0, (0, 0)) else 2.0
+        elapsed = torch.tensor([score], dtype=torch.float64)
+        dist.all_reduce(elapsed, op=dist.ReduceOp.MAX)
+        return elapsed.item()
+
+    AutoTuner._profile_single_kernel = profile
+    dist.init_process_group(
+        "gloo",
+        init_method=init_method,
+        rank=rank,
+        world_size=world,
+        timeout=datetime.timedelta(seconds=30),
     )
-    failed = False
     try:
-        with autotune_v2(cache_root=cache_root, tactic_overrides=rank0_override):
-            tuner.choose_one("dist_override_op", [runner], cfg, inp)
-    except _TuningGroupError:
-        failed = True
-    assert failed, f"rank {rank}: expected _TuningGroupError on choose_one override mismatch"
-    assert calls == [], f"rank {rank}: unexpected profiling on override mismatch: {calls}"
+        tuner = AutoTuner.get()
+        tuner.clear_cache()
+        runner = _DistSimpleRunner()
+        cfg = TuningConfig(use_cold_l2_cache=False)
+        inp = [torch.zeros(4, 8)]
+        cache_root = root / "v2_cache"
 
-    # 3. Rank-local override disagreement on rank_tactics must also preserve cached shortlist.
-    rank0_rank_override = (
-        {"overrides": [{"op": "dist_override_rank_op", "runner": "Runner", "tactic": 1}]}
-        if rank == 0
-        else None
+        # 1. Establish valid shared winners and shortlist across both ranks.
+        set_autotune_process_group(dist.group.WORLD)
+        with autotune_v2(cache_root=cache_root):
+            assert tuner.choose_one("dist_override_op", [runner], cfg, inp) == (
+                runner,
+                0,
+            )
+            assert tuner.rank_tactics(
+                "dist_override_rank_op", [runner], cfg, inp, k=2
+            ) == [0, 1]
+        dist.barrier()
+
+        # 2. Rank-local override disagreement on choose_one must fail with
+        #    _TuningGroupError BEFORE profiling or retiring the valid shared cache.
+        calls.clear()
+        rank0_override = (
+            {
+                "overrides": [
+                    {
+                        "op": "dist_override_op",
+                        "runner": "_DistSimpleRunner",
+                        "tactic": 1,
+                    }
+                ]
+            }
+            if rank == 0
+            else None
+        )
+        failed = False
+        try:
+            with autotune_v2(cache_root=cache_root, tactic_overrides=rank0_override):
+                tuner.choose_one("dist_override_op", [runner], cfg, inp)
+        except _TuningGroupError:
+            failed = True
+        assert failed, (
+            f"rank {rank}: expected _TuningGroupError on choose_one override mismatch"
+        )
+        assert calls == [], (
+            f"rank {rank}: unexpected profiling on override mismatch: {calls}"
+        )
+
+        # 3. Rank-local override disagreement on rank_tactics must preserve the
+        #    cached shortlist (checked both immediately and after reload).
+        rank0_rank_override = (
+            {
+                "overrides": [
+                    {
+                        "op": "dist_override_rank_op",
+                        "runner": "_DistSimpleRunner",
+                        "tactic": 1,
+                    }
+                ]
+            }
+            if rank == 0
+            else None
+        )
+        failed_rank = False
+        try:
+            with autotune_v2(
+                cache_root=cache_root, tactic_overrides=rank0_rank_override
+            ):
+                tuner.rank_tactics("dist_override_rank_op", [runner], cfg, inp, k=2)
+        except _TuningGroupError:
+            failed_rank = True
+        assert failed_rank, (
+            f"rank {rank}: expected _TuningGroupError on rank_tactics override mismatch"
+        )
+        assert calls == [], (
+            f"rank {rank}: unexpected profiling on rank_tactics mismatch: {calls}"
+        )
+
+        # The retained shortlist must serve the unpinned lookup without profiling.
+        with autotune_v2(cache_root=cache_root):
+            assert tuner.rank_tactics(
+                "dist_override_rank_op", [runner], cfg, inp, k=2
+            ) == [0, 1]
+        assert calls == [], (
+            f"rank {rank}: shortlist was not retained after mismatch: {calls}"
+        )
+
+        # 4. Prior valid shared cache entries must remain intact after reload.
+        dist.barrier()
+        set_autotune_process_group(None)
+        autotune_v2_reload()
+        with autotune_v2(mode="replay", cache_root=cache_root):
+            assert tuner.choose_one("dist_override_op", [runner], cfg, inp) == (
+                runner,
+                0,
+            )
+            assert tuner.choose_one("dist_override_rank_op", [runner], cfg, inp) == (
+                runner,
+                0,
+            )
+
+        # 5. Identical overrides on all ranks agree cleanly with 0 profiling and
+        #    leave the underlying managed cache untouched.
+        dist.barrier()
+        set_autotune_process_group(dist.group.WORLD)
+        shared_override = {
+            "overrides": [
+                {"op": "dist_override_op", "runner": "_DistSimpleRunner", "tactic": 1}
+            ]
+        }
+        calls.clear()
+        with autotune_v2(cache_root=cache_root, tactic_overrides=shared_override):
+            assert tuner.choose_one("dist_override_op", [runner], cfg, inp) == (
+                runner,
+                1,
+            )
+        assert calls == []
+        set_autotune_process_group(None)
+        with autotune_v2(mode="replay", cache_root=cache_root):
+            assert tuner.choose_one("dist_override_op", [runner], cfg, inp) == (
+                runner,
+                0,
+            )
+        dist.barrier()
+    finally:
+        set_autotune_process_group(None)
+        dist.destroy_process_group()
+
+
+def _dist_compound_stage_pin_worker(
+    rank: int, world: int, init_method: str, root_str: str
+):
+    import datetime
+    import os
+    from pathlib import Path
+    import torch.distributed as dist
+
+    from flashinfer.autotune_cache import autotune_v2, autotune_v2_reload
+    from flashinfer.autotuner import set_autotune_process_group
+    from flashinfer.autotuner.autotuner import _TuningGroupError
+
+    os.environ["FLASHINFER_AUTOTUNER_LOAD_FROM_FILE"] = "0"
+    root = Path(root_str)
+    torch.cuda.is_current_stream_capturing = lambda: False
+    calls: list[object] = []
+
+    def profile(self, runner, inputs, tactic, tuning_config, **kwargs):
+        calls.append(tactic)
+        score = 1.0 if tactic in (0, (0, 0)) else 2.0
+        elapsed = torch.tensor([score], dtype=torch.float64)
+        dist.all_reduce(elapsed, op=dist.ReduceOp.MAX)
+        return elapsed.item()
+
+    AutoTuner._profile_single_kernel = profile
+    dist.init_process_group(
+        "gloo",
+        init_method=init_method,
+        rank=rank,
+        world_size=world,
+        timeout=datetime.timedelta(seconds=30),
     )
-    failed_rank = False
     try:
-        with autotune_v2(cache_root=cache_root, tactic_overrides=rank0_rank_override):
-            tuner.rank_tactics("dist_override_rank_op", [runner], cfg, inp, k=2)
-    except _TuningGroupError:
-        failed_rank = True
-    assert failed_rank, f"rank {rank}: expected _TuningGroupError on rank_tactics override mismatch"
-    assert calls == [], f"rank {rank}: unexpected profiling on rank_tactics mismatch: {calls}"
+        tuner = AutoTuner.get()
+        tuner.clear_cache()
+        inner = _DistSimpleRunner()
+        cfg = TuningConfig(use_cold_l2_cache=False)
+        parent = _DistCompoundRunner(inner, cfg)
+        inp = [torch.zeros(4, 8)]
+        cache_root = root / "v2_compound_cache"
 
-    # 4. Prior valid shared cache entries must remain intact for serving and reload.
-    dist.barrier()
-    set_autotune_process_group(None)
-    autotune_v2_reload()
-    with autotune_v2(mode="replay", cache_root=cache_root):
-        assert tuner.choose_one("dist_override_op", [runner], cfg, inp) == (runner, 0)
-        assert tuner.choose_one("dist_override_rank_op", [runner], cfg, inp) == (runner, 0)
+        # 1. Warm the managed winner & shortlist under the default policy.
+        set_autotune_process_group(dist.group.WORLD)
+        with autotune_v2(cache_root=cache_root):
+            assert tuner.choose_one("dist_compound_op", [parent], cfg, inp) == (
+                parent,
+                (0, 0),
+            )
+            assert tuner.rank_tactics(
+                "dist_compound_rank_op", [parent], cfg, inp, k=2
+            ) == [(0, 0), (1, 0)]
+        dist.barrier()
 
-    # 5. Identical overrides on all ranks agree cleanly with 0 profiling and leave cache intact.
-    dist.barrier()
-    set_autotune_process_group(dist.group.WORLD)
-    shared_override = {
-        "overrides": [{"op": "dist_override_op", "runner": "Runner", "tactic": 1}]
-    }
-    calls.clear()
-    with autotune_v2(cache_root=cache_root, tactic_overrides=shared_override):
-        assert tuner.choose_one("dist_override_op", [runner], cfg, inp) == (runner, 1)
-    assert calls == []
-    set_autotune_process_group(None)
-    with autotune_v2(mode="replay", cache_root=cache_root):
-        assert tuner.choose_one("dist_override_op", [runner], cfg, inp) == (runner, 0)
+        # 2. A distributed full-search retry (max_candidates=0) with a rejected
+        #    nested stage pin must fail cleanly WITHOUT retiring the prior
+        #    managed winner or in-memory shortlist.
+        stage_pin = {
+            "overrides": [
+                {
+                    "op": "dist_stage_gemm1",
+                    "runner": "_DistSimpleRunner",
+                    "tactic": 1,
+                }
+            ]
+        }
+        calls.clear()
+        failed_choose = False
+        try:
+            with autotune_v2(
+                cache_root=cache_root, max_candidates=0, tactic_overrides=stage_pin
+            ):
+                tuner.choose_one("dist_compound_op", [parent], cfg, inp)
+        except _TuningGroupError:
+            failed_choose = True
+        assert failed_choose, (
+            f"rank {rank}: expected _TuningGroupError for nested stage pin in choose_one"
+        )
 
-    dist.barrier()
-    print(f"dist_override OK rank={rank}", flush=True)
-finally:
-    set_autotune_process_group(None)
-    dist.destroy_process_group()
-"""
+        failed_rank = False
+        try:
+            with autotune_v2(
+                cache_root=cache_root, max_candidates=0, tactic_overrides=stage_pin
+            ):
+                tuner.rank_tactics("dist_compound_rank_op", [parent], cfg, inp, k=2)
+        except _TuningGroupError:
+            failed_rank = True
+        assert failed_rank, (
+            f"rank {rank}: expected _TuningGroupError for nested stage pin in rank_tactics"
+        )
+        assert calls == [], (
+            f"rank {rank}: unexpected profiling on rejected stage pin: {calls}"
+        )
+
+        # 3. Prior shortlist and managed winners must survive both before and
+        #    after reload.
+        with autotune_v2(cache_root=cache_root):
+            assert tuner.rank_tactics(
+                "dist_compound_rank_op", [parent], cfg, inp, k=2
+            ) == [(0, 0), (1, 0)]
+        assert calls == []
+
+        dist.barrier()
+        set_autotune_process_group(None)
+        autotune_v2_reload()
+        with autotune_v2(mode="replay", cache_root=cache_root):
+            assert tuner.choose_one("dist_compound_op", [parent], cfg, inp) == (
+                parent,
+                (0, 0),
+            )
+            assert tuner.choose_one("dist_compound_rank_op", [parent], cfg, inp) == (
+                parent,
+                (0, 0),
+            )
+        dist.barrier()
+    finally:
+        set_autotune_process_group(None)
+        dist.destroy_process_group()
 
 
 def test_distributed_override_disagreement_preserves_shared_cache(tmp_path):
-    import sys
+    from tests.comm.test_helpers.distributed import file_rendezvous, run_processes
 
-    from tests.autotuner.distributed_utils import run_rank_workers
+    with file_rendezvous() as init_method:
+        run_processes(
+            _dist_override_worker,
+            [(rank, 2, init_method, str(tmp_path)) for rank in range(2)],
+            timeout=120,
+        )
 
-    outputs, diagnostic = run_rank_workers(
-        tmp_path,
-        [[sys.executable, "-c", _DIST_OVERRIDE_WORKER_SRC]] * 2,
-        timeout=120,
-        CASE_ROOT=str(tmp_path),
-        FLASHINFER_AUTOTUNER_LOAD_FROM_FILE="0",
-    )
-    for rank, output in enumerate(outputs):
-        assert f"dist_override OK rank={rank}" in output, diagnostic
+
+def test_distributed_rejected_stage_pin_preserves_shared_winner(tmp_path):
+    from tests.comm.test_helpers.distributed import file_rendezvous, run_processes
+
+    with file_rendezvous() as init_method:
+        run_processes(
+            _dist_compound_stage_pin_worker,
+            [(rank, 2, init_method, str(tmp_path)) for rank in range(2)],
+            timeout=120,
+        )
