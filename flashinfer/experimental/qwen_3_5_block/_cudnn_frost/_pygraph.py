@@ -453,6 +453,7 @@ class pygraph:
 
         `alignment_value` promises every VALUE the tensor holds is a multiple of
         it; it constrains the contents, not the layout, and is not validated."""
+        self._check_mutable("add a tensor")  # [vendor.py P8] tensor creation mutates the graph too
         if not name:
             name = f"tensor_{len(self._tensors)}"
         if data_type is not None and getattr(data_type, "name", None) == "NOT_SET":
@@ -544,6 +545,7 @@ class pygraph:
 
     def tensor_scalar(self, value: Any, scalar_type: Any, name: str = "") -> Tensor:
         """Create a pass-by-value scalar tensor (classic tensor_scalar parity)."""
+        self._check_mutable("add a scalar tensor")  # [vendor.py P8] scalar creation mutates the graph too
         if not name:
             name = f"scalar_{len(self._tensors)}"
         t = Tensor(
