@@ -187,6 +187,7 @@ class RatchetSeedSelector:
         prev_wave_jumped: bool = False,
         seed_fast: bool = True,
         cache12: bool = False,
+        cache8: bool = False,
         min_blocks_override: int = 0,
         tail_unroll4: bool = True,
         jump_cert_mode: str = "centered",
@@ -204,7 +205,8 @@ class RatchetSeedSelector:
         self.enable_jump = bool(enable_jump)
         self.prev_wave_jumped = bool(prev_wave_jumped)
         self.seed_fast = bool(seed_fast)
-        self.cache12 = bool(cache12) and (k >= 1024)
+        self.cache8 = bool(cache8)
+        self.cache12 = bool(cache12) and (k >= 1024) and (not self.cache8)
         self.tail_unroll4 = bool(tail_unroll4)
         self.jump_cert_mode = str(jump_cert_mode)
         self.k3_zoom = bool(k3_zoom)
@@ -216,18 +218,18 @@ class RatchetSeedSelector:
         # 100% in SMEM (~86.5 KiB/CTA -> 2 CTAs/SM = 173 KiB << 228 KiB on B200).
         # Optional cache12 (12 items/thread = 6,144 entries = 48 KiB SMEM -> 70.5 KiB/CTA)
         # unlocks 3 CTAs/SM (211.5 KiB <= 228 KiB) when W0/W1 jumps keep candidates <= 6K.
-        # 8 items/thread (4,096 entries = 32 KiB SMEM) for K=512 keeps 4 CTAs/SM occupancy.
-        if k >= 1024:
-            self.cache_items = 12 if self.cache12 else 16
-        else:
+        # 8 items/thread (4,096 entries = 32 KiB SMEM) keeps 4 CTAs/SM occupancy.
+        if self.cache8 or k < 1024:
             self.cache_items = 8
+        else:
+            self.cache_items = 12 if self.cache12 else 16
         self.bank_cache = self.bank_threads * self.cache_items
         if min_blocks_override > 0:
             self.min_blocks = int(min_blocks_override)
-        elif k >= 1024:
-            self.min_blocks = 3 if self.cache12 else 2
-        else:
+        elif self.cache8 or k < 1024:
             self.min_blocks = 4
+        else:
+            self.min_blocks = 3 if self.cache12 else 2
 
     @cute.jit
     def __call__(
@@ -503,7 +505,7 @@ class RatchetSeedSelector:
 
                 # Pack two 16-bit bucket IDs per Uint32 register for K >= 1024 (8 regs);
                 # keep unpacked Int32[8] for K=512 to avoid shift/mask overhead.
-                pack_b = self.cache_items > 8
+                pack_b = (self.cache_items > 8) or (self.k >= 1024 and self.cache8)
                 b_cache = cute.make_rmem_tensor(
                     (self.cache_items // 2 if pack_b else self.cache_items,),
                     cutlass.Uint32 if pack_b else cutlass.Int32,
@@ -537,7 +539,9 @@ class RatchetSeedSelector:
                         b_cache[j] = b
 
                 if cutlass.const_expr(
-                    self.k >= 1024 and (self.tail_unroll4 or not self.cache12)
+                    self.k >= 1024
+                    and (not self.cache8)
+                    and (self.tail_unroll4 or not self.cache12)
                 ):
                     # 4x-unrolled GMEM tail for 4x memory-level parallelism under 64-reg budget.
                     entry_buf = cute.make_rmem_tensor((4,), cutlass.Int64)
@@ -694,7 +698,9 @@ class RatchetSeedSelector:
                                 ci[pos] = entry
 
                     if cutlass.const_expr(
-                        self.k >= 1024 and (self.tail_unroll4 or not self.cache12)
+                        self.k >= 1024
+                        and (not self.cache8)
+                        and (self.tail_unroll4 or not self.cache12)
                     ):
                         entry_buf = cute.make_rmem_tensor((4,), cutlass.Int64)
                         for base in cutlass.range(
@@ -1929,6 +1935,7 @@ def compile_ratchet_seed_selector(
     prev_wave_jumped: bool = False,
     seed_fast: bool = True,
     cache12: bool = False,
+    cache8: bool = False,
     min_blocks_override: int = 0,
     tail_unroll4: bool = True,
     jump_cert_mode: str = "centered",
@@ -1965,6 +1972,7 @@ def compile_ratchet_seed_selector(
             prev_wave_jumped=prev_wave_jumped,
             seed_fast=seed_fast,
             cache12=cache12,
+            cache8=cache8,
             min_blocks_override=min_blocks_override,
             tail_unroll4=tail_unroll4,
             jump_cert_mode=jump_cert_mode,

@@ -241,10 +241,14 @@ class FP8PrefillMQALogitsKernel:
         self.ratchet_max_smem_tiles = int(ratchet_max_smem_tiles)
         self.ratchet_init_cursor = int(ratchet_init_cursor)
         self.ratchet_strict_gt = bool(ratchet_strict_gt)
-        assert ratchet_tile_mult in (1, 8)
+        assert ratchet_tile_mult in (1, 4, 8)
         self.ratchet_tile_mult = int(ratchet_tile_mult)
         self.ratchet_kv_per_tile = 2 * self.ratchet_tile_mult
-        self.ratchet_kv_shift = 4 if self.ratchet_tile_mult == 8 else 1
+        self.ratchet_kv_shift = (
+            4
+            if self.ratchet_tile_mult == 8
+            else (3 if self.ratchet_tile_mult == 4 else 1)
+        )
         self.ratchet_kv_mask = self.ratchet_kv_per_tile - 1
         self.ratchet_w0_dense = bool(ratchet_w0_dense)
         self.ratchet_resume_cursor = bool(ratchet_resume_cursor)
@@ -327,10 +331,10 @@ class FP8PrefillMQALogitsKernel:
             )
         for _g in range(16):
             assert ((self.dsv4_integer_head_mask >> (_g * 4)) & 0xF) in (0x0, 0x3, 0xF)
-        if self.static_loop32 and self.ratchet_max_smem_tiles > 0 and self.ratchet_tile_mult == 8:
+        if self.static_loop32 and self.ratchet_max_smem_tiles > 0 and self.ratchet_tile_mult >= 4:
             assert (
-                self.ratchet_h32_static_unroll * self.splits <= 16
-                and 16 % (self.ratchet_h32_static_unroll * self.splits) == 0
+                self.ratchet_h32_static_unroll * self.splits <= self.ratchet_kv_per_tile
+                and self.ratchet_kv_per_tile % (self.ratchet_h32_static_unroll * self.splits) == 0
             )
         self.qsa_weights = qsa_weights
         self.qsa_unit_scale = qsa_unit_scale
@@ -2236,6 +2240,29 @@ class FP8PrefillMQALogitsKernel:
                                         self.ratchet_max_smem_tiles > 0
                                         and self.ratchet_tile_mult == 8
                                     )
+                                    else (
+                                        cutlass.Int32(
+                                            cutlass.Uint32(sTiles[kv_idx >> 3])
+                                        )
+                                        * 1024
+                                        + m_coord
+                                        if cutlass.const_expr(
+                                            self.ratchet_max_smem_tiles > 0
+                                            and self.ratchet_tile_mult == 4
+                                        )
+                                        else cutlass.Int32(0)
+                                    )
+                                )
+                                _super_base1 = (
+                                    cutlass.Int32(
+                                        cutlass.Uint32(sTiles[(kv_idx >> 3) + 1])
+                                    )
+                                    * 1024
+                                    + m_coord
+                                    if cutlass.const_expr(
+                                        self.ratchet_max_smem_tiles > 0
+                                        and self.ratchet_tile_mult == 4
+                                    )
                                     else cutlass.Int32(0)
                                 )
                                 for kv_unroll in cutlass.range_constexpr(16):
@@ -2248,21 +2275,35 @@ class FP8PrefillMQALogitsKernel:
                                         else (
                                             (
                                                 (
-                                                    cutlass.Int32(
-                                                        cutlass.Uint32(
-                                                            sTiles[kv_idx >> 1]
-                                                        )
-                                                    )
-                                                    * 2
-                                                    + (kv_idx & 1)
+                                                    _super_base
+                                                    if cutlass.const_expr(kv_unroll < 8)
+                                                    else _super_base1
                                                 )
-                                                * 128
-                                                + m_coord
+                                                + (kv_unroll & 7) * 128
                                             )
                                             if cutlass.const_expr(
                                                 self.ratchet_max_smem_tiles > 0
+                                                and self.ratchet_tile_mult == 4
                                             )
-                                            else (kv_idx * 128 + m_coord)
+                                            else (
+                                                (
+                                                    (
+                                                        cutlass.Int32(
+                                                            cutlass.Uint32(
+                                                                sTiles[kv_idx >> 1]
+                                                            )
+                                                        )
+                                                        * 2
+                                                        + (kv_idx & 1)
+                                                    )
+                                                    * 128
+                                                    + m_coord
+                                                )
+                                                if cutlass.const_expr(
+                                                    self.ratchet_max_smem_tiles > 0
+                                                )
+                                                else (kv_idx * 128 + m_coord)
+                                            )
                                         )
                                     )
                                     if cutlass.const_expr(self.dsv4_direct_sync):
@@ -2510,6 +2551,29 @@ class FP8PrefillMQALogitsKernel:
                                         self.ratchet_max_smem_tiles > 0
                                         and self.ratchet_tile_mult == 8
                                     )
+                                    else (
+                                        cutlass.Int32(
+                                            cutlass.Uint32(sTiles[kv_idx >> 3])
+                                        )
+                                        * 1024
+                                        + m_coord
+                                        if cutlass.const_expr(
+                                            self.ratchet_max_smem_tiles > 0
+                                            and self.ratchet_tile_mult == 4
+                                        )
+                                        else cutlass.Int32(0)
+                                    )
+                                )
+                                _super_base1 = (
+                                    cutlass.Int32(
+                                        cutlass.Uint32(sTiles[(kv_idx >> 3) + 1])
+                                    )
+                                    * 1024
+                                    + m_coord
+                                    if cutlass.const_expr(
+                                        self.ratchet_max_smem_tiles > 0
+                                        and self.ratchet_tile_mult == 4
+                                    )
                                     else cutlass.Int32(0)
                                 )
                                 for kv_unroll in cutlass.range_constexpr(16):
@@ -2522,21 +2586,35 @@ class FP8PrefillMQALogitsKernel:
                                         else (
                                             (
                                                 (
-                                                    cutlass.Int32(
-                                                        cutlass.Uint32(
-                                                            sTiles[kv_idx >> 1]
-                                                        )
-                                                    )
-                                                    * 2
-                                                    + (kv_idx & 1)
+                                                    _super_base
+                                                    if cutlass.const_expr(kv_unroll < 8)
+                                                    else _super_base1
                                                 )
-                                                * 128
-                                                + m_coord
+                                                + (kv_unroll & 7) * 128
                                             )
                                             if cutlass.const_expr(
                                                 self.ratchet_max_smem_tiles > 0
+                                                and self.ratchet_tile_mult == 4
                                             )
-                                            else (kv_idx * 128 + m_coord)
+                                            else (
+                                                (
+                                                    (
+                                                        cutlass.Int32(
+                                                            cutlass.Uint32(
+                                                                sTiles[kv_idx >> 1]
+                                                            )
+                                                        )
+                                                        * 2
+                                                        + (kv_idx & 1)
+                                                    )
+                                                    * 128
+                                                    + m_coord
+                                                )
+                                                if cutlass.const_expr(
+                                                    self.ratchet_max_smem_tiles > 0
+                                                )
+                                                else (kv_idx * 128 + m_coord)
+                                            )
                                         )
                                     )
                                     if cutlass.const_expr(self.dsv4_direct_sync):
@@ -3418,16 +3496,20 @@ class FP8PrefillMQALogitsKernel:
                                     _super_base = (
                                         (
                                             cutlass.Int32(
-                                                cutlass.Uint32(sTiles[kv_idx >> 4])
+                                                cutlass.Uint32(
+                                                    sTiles[
+                                                        kv_idx >> self.ratchet_kv_shift
+                                                    ]
+                                                )
                                             )
-                                            * 16
-                                            + (kv_idx & 15)
+                                            * self.ratchet_kv_per_tile
+                                            + (kv_idx & self.ratchet_kv_mask)
                                         )
                                         * 128
                                         + m_coord
                                         if cutlass.const_expr(
                                             self.ratchet_max_smem_tiles > 0
-                                            and self.ratchet_tile_mult == 8
+                                            and self.ratchet_tile_mult >= 4
                                             and self.splits <= 4
                                         )
                                         else cutlass.Int32(0)
@@ -3442,7 +3524,7 @@ class FP8PrefillMQALogitsKernel:
                                             )
                                             if cutlass.const_expr(
                                                 self.ratchet_max_smem_tiles > 0
-                                                and self.ratchet_tile_mult == 8
+                                                and self.ratchet_tile_mult >= 4
                                                 and self.splits <= 4
                                             )
                                             else (
@@ -4119,16 +4201,20 @@ class FP8PrefillMQALogitsKernel:
                                     _super_base = (
                                         (
                                             cutlass.Int32(
-                                                cutlass.Uint32(sTiles[kv_idx >> 4])
+                                                cutlass.Uint32(
+                                                    sTiles[
+                                                        kv_idx >> self.ratchet_kv_shift
+                                                    ]
+                                                )
                                             )
-                                            * 16
-                                            + (kv_idx & 15)
+                                            * self.ratchet_kv_per_tile
+                                            + (kv_idx & self.ratchet_kv_mask)
                                         )
                                         * 128
                                         + m_coord
                                         if cutlass.const_expr(
                                             self.ratchet_max_smem_tiles > 0
-                                            and self.ratchet_tile_mult == 8
+                                            and self.ratchet_tile_mult >= 4
                                             and self.splits <= 4
                                         )
                                         else cutlass.Int32(0)
@@ -4143,7 +4229,7 @@ class FP8PrefillMQALogitsKernel:
                                             )
                                             if cutlass.const_expr(
                                                 self.ratchet_max_smem_tiles > 0
-                                                and self.ratchet_tile_mult == 8
+                                                and self.ratchet_tile_mult >= 4
                                                 and self.splits <= 4
                                             )
                                             else (
@@ -4819,15 +4905,19 @@ class FP8PrefillMQALogitsKernel:
                         while kv_idx + self.splits * 1 < num_kv:
                             _super_base = (
                                 (
-                                    cutlass.Int32(cutlass.Uint32(sTiles[kv_idx >> 4]))
-                                    * 16
-                                    + (kv_idx & 15)
+                                    cutlass.Int32(
+                                        cutlass.Uint32(
+                                            sTiles[kv_idx >> self.ratchet_kv_shift]
+                                        )
+                                    )
+                                    * self.ratchet_kv_per_tile
+                                    + (kv_idx & self.ratchet_kv_mask)
                                 )
                                 * 128
                                 + m_coord
                                 if cutlass.const_expr(
                                     self.ratchet_max_smem_tiles > 0
-                                    and self.ratchet_tile_mult == 8
+                                    and self.ratchet_tile_mult >= 4
                                     and self.splits <= 4
                                 )
                                 else cutlass.Int32(0)
@@ -4837,7 +4927,7 @@ class FP8PrefillMQALogitsKernel:
                                     (_super_base + _kv_unroll * (self.splits * 128))
                                     if cutlass.const_expr(
                                         self.ratchet_max_smem_tiles > 0
-                                        and self.ratchet_tile_mult == 8
+                                        and self.ratchet_tile_mult >= 4
                                         and self.splits <= 4
                                     )
                                     else (

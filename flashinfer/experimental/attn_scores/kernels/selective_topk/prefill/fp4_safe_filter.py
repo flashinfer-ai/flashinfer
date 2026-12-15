@@ -246,6 +246,8 @@ class FP4PrefillMQALogitsKernel:
         ratchet_hoist_tiles: bool = False,
         ratchet_fp4_int_mask: int = 0,
         ratchet_fp4_lean_pipe: bool = False,
+        ratchet_fp4_static_math: bool = False,
+        ratchet_fp4_fast_cursor: bool = False,
     ):
         # Static FP4 invariants imposed by the TMEM and SMEM layouts below.
         self.bank_local_candidates = bool(bank_local_candidates)
@@ -265,10 +267,14 @@ class FP4PrefillMQALogitsKernel:
         self.ratchet_strict_gt = bool(ratchet_strict_gt)
         self.ratchet_w0_dense = bool(ratchet_w0_dense)
         self.ratchet_dense_gate_offset = int(ratchet_dense_gate_offset)
-        assert ratchet_tile_mult in (1, 8)
+        assert ratchet_tile_mult in (1, 4, 8)
         self.ratchet_tile_mult = int(ratchet_tile_mult)
         self.ratchet_kv_per_tile = 2 * self.ratchet_tile_mult
-        self.ratchet_kv_shift = 4 if self.ratchet_tile_mult == 8 else 1
+        self.ratchet_kv_shift = (
+            4
+            if self.ratchet_tile_mult == 8
+            else (3 if self.ratchet_tile_mult == 4 else 1)
+        )
         self.ratchet_kv_mask = self.ratchet_kv_per_tile - 1
         self.ratchet_resume_cursor = bool(ratchet_resume_cursor)
         self.ratchet_streaming_store = bool(ratchet_streaming_store)
@@ -411,10 +417,10 @@ class FP4PrefillMQALogitsKernel:
         )
         self.filter_unroll = 2 if local_blocks and self.paired_fp32_blocks else 4
         # Ratchet starts at KV zero and advances by 8 KV blocks per unrolled
-        # group. Each group stays inside one 16-KV super-tile; reuse its base.
+        # group. Each group stays inside one 8-KV (tm=4) or 16-KV (tm=8) super-tile; reuse its base.
         self.ratchet_hoist_tiles = (
             bool(ratchet_hoist_tiles)
-            and self.ratchet_tile_mult == 8
+            and self.ratchet_tile_mult >= 4
             and self.ratchet_max_smem_tiles > 0
             and not self.ratchet_w0_dense
             and self.interleaved_queries
@@ -438,6 +444,29 @@ class FP4PrefillMQALogitsKernel:
         self.num_umma_stages = num_umma_stages if num_umma_stages > 0 else 1
         # KV pipeline depth
         self.num_kv_stages = num_kv_stages if num_kv_stages > 0 else 6
+        self.ratchet_fp4_static_math = (
+            bool(ratchet_fp4_static_math)
+            and self.ratchet_max_smem_tiles > 0
+            and self.interleaved_queries
+            and not self.native_lowp
+            and not self.paired_fp32_blocks
+            and self.num_groups == 2
+            and self.num_umma_stages == 1
+        )
+        self.ratchet_fp4_skip_sw_tma = (
+            self.ratchet_fp4_static_math
+            and self.num_heads == 32
+            and not self.packed_native_weights
+            and self.weight_dtype == cutlass.Float32
+            and self.qsa_weights == 0
+        )
+        self.ratchet_fp4_fast_cursor = (
+            bool(ratchet_fp4_fast_cursor)
+            and self.ratchet_resume_cursor
+            and self.ratchet_max_smem_tiles > 0
+            and not self.ratchet_w0_dense
+            and self.output_dtype == cutlass.Float32
+        )
         self.ratchet_fp4_lean_pipe = (
             bool(ratchet_fp4_lean_pipe)
             and self.ratchet_max_smem_tiles > 0
@@ -770,7 +799,9 @@ class FP4PrefillMQALogitsKernel:
         # Q, Q scales, and weights share a barrier; Q scales contribute N * 4 bytes.
         sf_q_tma_bytes = self.N * 4
         self.num_q_tma_bytes = (
-            b_copy_size * atom_thr_size + sf_q_tma_bytes + w_copy_size
+            b_copy_size * atom_thr_size
+            + sf_q_tma_bytes
+            + (0 if self.ratchet_fp4_skip_sw_tma else w_copy_size)
         )
 
         # Schedule the query blocks of the rows the output view has: the engine binds the supplied rows of a step there.
@@ -1574,12 +1605,13 @@ class FP4PrefillMQALogitsKernel:
                 tSF_Q_sSF_Q[(None, q_prod_state.index)],
                 tma_bar_ptr=q_bar,
             )
-            cute.copy(
-                tma_atom_w,
-                tWgW[(None, next_q_block_idx)],
-                tWsW[(None, q_prod_state.index)],
-                tma_bar_ptr=q_bar,
-            )
+            if cutlass.const_expr(not self.ratchet_fp4_skip_sw_tma):
+                cute.copy(
+                    tma_atom_w,
+                    tWgW[(None, next_q_block_idx)],
+                    tWsW[(None, q_prod_state.index)],
+                    tma_bar_ptr=q_bar,
+                )
             q_prod_state.advance()
 
             while has_work:
@@ -1616,12 +1648,13 @@ class FP4PrefillMQALogitsKernel:
                             tSF_Q_sSF_Q[(None, q_prod_state.index)],
                             tma_bar_ptr=q_bar,
                         )
-                        cute.copy(
-                            tma_atom_w,
-                            tWgW[(None, prefetch_next_q)],
-                            tWsW[(None, q_prod_state.index)],
-                            tma_bar_ptr=q_bar,
-                        )
+                        if cutlass.const_expr(not self.ratchet_fp4_skip_sw_tma):
+                            cute.copy(
+                                tma_atom_w,
+                                tWgW[(None, prefetch_next_q)],
+                                tWsW[(None, q_prod_state.index)],
+                                tma_bar_ptr=q_bar,
+                            )
                         q_prod_state.advance()
 
                 # Load KV + SF for group 0: block at kv_idx (contiguous,
@@ -1629,19 +1662,32 @@ class FP4PrefillMQALogitsKernel:
                 if cutlass.const_expr(self.ratchet_fp4_lean_pipe):
                     while (kv_idx + 8 < num_kv) & (kv_prod_state_0.index == 0):
                         tma_ph = kv_prod_state_0.phase
+                        _tma_base = (
+                            cutlass.Int32(
+                                cutlass.Uint32(sTiles[kv_idx >> self.ratchet_kv_shift])
+                            )
+                            * self.ratchet_kv_per_tile
+                            + (kv_idx & self.ratchet_kv_mask)
+                            if cutlass.const_expr(self.ratchet_tile_mult >= 4)
+                            else cutlass.Int32(0)
+                        )
                         for grp_j in cutlass.range_constexpr(4):
                             tma_st = _FixedStage(grp_j, tma_ph)
                             kv_pipeline_0.producer_acquire(tma_st)
                             bar_j = kv_pipeline_0.producer_get_barrier(tma_st)
                             _tkv = kv_idx + grp_j * 2
                             _ttile = (
-                                cutlass.Int32(
-                                    cutlass.Uint32(
-                                        sTiles[_tkv >> self.ratchet_kv_shift]
+                                (_tma_base + grp_j * 2)
+                                if cutlass.const_expr(self.ratchet_tile_mult >= 4)
+                                else (
+                                    cutlass.Int32(
+                                        cutlass.Uint32(
+                                            sTiles[_tkv >> self.ratchet_kv_shift]
+                                        )
                                     )
+                                    * self.ratchet_kv_per_tile
+                                    + (_tkv & self.ratchet_kv_mask)
                                 )
-                                * self.ratchet_kv_per_tile
-                                + (_tkv & self.ratchet_kv_mask)
                             )
                             cute.copy(
                                 tma_atom_a,
@@ -1786,19 +1832,33 @@ class FP4PrefillMQALogitsKernel:
                 if cutlass.const_expr(self.ratchet_fp4_lean_pipe):
                     while (kv_idx + 8 < num_kv) & (kv_prod_state_1.index == 0):
                         tma_ph = kv_prod_state_1.phase
+                        _tma_base1 = (
+                            cutlass.Int32(
+                                cutlass.Uint32(sTiles[kv_idx >> self.ratchet_kv_shift])
+                            )
+                            * self.ratchet_kv_per_tile
+                            + (kv_idx & self.ratchet_kv_mask)
+                            + cutlass.Int32(1)
+                            if cutlass.const_expr(self.ratchet_tile_mult >= 4)
+                            else cutlass.Int32(0)
+                        )
                         for grp_j in cutlass.range_constexpr(4):
                             tma_st = _FixedStage(grp_j, tma_ph)
                             kv_pipeline_1.producer_acquire(tma_st)
                             bar_j = kv_pipeline_1.producer_get_barrier(tma_st)
                             _tkv = kv_idx + 1 + grp_j * 2
                             _ttile = (
-                                cutlass.Int32(
-                                    cutlass.Uint32(
-                                        sTiles[_tkv >> self.ratchet_kv_shift]
+                                (_tma_base1 + grp_j * 2)
+                                if cutlass.const_expr(self.ratchet_tile_mult >= 4)
+                                else (
+                                    cutlass.Int32(
+                                        cutlass.Uint32(
+                                            sTiles[_tkv >> self.ratchet_kv_shift]
+                                        )
                                     )
+                                    * self.ratchet_kv_per_tile
+                                    + (_tkv & self.ratchet_kv_mask)
                                 )
-                                * self.ratchet_kv_per_tile
-                                + (_tkv & self.ratchet_kv_mask)
                             )
                             cute.copy(
                                 tma_atom_a,
@@ -3279,19 +3339,31 @@ class FP4PrefillMQALogitsKernel:
                                 else min(outrow, num_q_tokens - 1)
                             )
                             _bank_id_init = math_group * 4 + local_tidx // 32
-                            cursors[local_q] = (
-                                cutlass.Int32(candidates[token_idx, _bank_id_init])
-                                if cutlass.const_expr(self.ratchet_resume_cursor)
-                                else cutlass.Int32(self.ratchet_init_cursor)
-                            )
-                            start_cache[local_q] = mCuSeqLenKStart[token_idx]
-                            end_cache[local_q] = mCuSeqLenKEnd[token_idx]
                             tau_cache[local_q] = filter_boundary(
                                 thresholds[token_idx], self.output_dtype
                             )
                             if cutlass.const_expr(self.num_heads == 32):
                                 if tau_cache[local_q] != tau_cache[local_q]:
                                     tau_cache[local_q] = cutlass.Float32(float("inf"))
+                            if cutlass.const_expr(self.ratchet_fp4_fast_cursor):
+                                cursors[local_q] = (
+                                    cutlass.Int32(self.ratchet_init_cursor)
+                                    if (
+                                        tau_cache[local_q]
+                                        != cutlass.Float32(float("-inf"))
+                                    )
+                                    else cutlass.Int32(
+                                        candidates[token_idx, _bank_id_init]
+                                    )
+                                )
+                            else:
+                                cursors[local_q] = (
+                                    cutlass.Int32(candidates[token_idx, _bank_id_init])
+                                    if cutlass.const_expr(self.ratchet_resume_cursor)
+                                    else cutlass.Int32(self.ratchet_init_cursor)
+                                )
+                            start_cache[local_q] = mCuSeqLenKStart[token_idx]
+                            end_cache[local_q] = mCuSeqLenKEnd[token_idx]
                             if cutlass.const_expr(self.num_heads == 32):
                                 if cutlass.const_expr(self.packed_native_weights):
                                     for cached_h in cutlass.range_constexpr(32 // 2):
@@ -4129,6 +4201,11 @@ class FP4PrefillMQALogitsKernel:
                                         ) * self.ratchet_kv_per_tile
                                         + (kv_idx & self.ratchet_kv_mask)
                                     ) * 128
+                                _static_ph0 = (
+                                    umma_cons_state_0.phase
+                                    if cutlass.const_expr(self.ratchet_fp4_static_math)
+                                    else cutlass.Int32(0)
+                                )
                                 for _kv_unroll in cutlass.range_constexpr(
                                     self.filter_unroll
                                 ):
@@ -4136,13 +4213,26 @@ class FP4PrefillMQALogitsKernel:
                                         self.ratchet_max_smem_tiles == 0
                                     ):
                                         kv_pos = (kv_idx + math_group) * 128 + m_coord
-                                    self.wait_barrier(
-                                        math_barriers + umma_cons_state_0.index,
-                                        umma_cons_state_0.phase,
-                                    )
-                                    tAcc = tCtAcc_base_0[
-                                        (None, None, None, umma_cons_state_0.index)
-                                    ][((None, None), 0, 0)]
+                                    if cutlass.const_expr(self.ratchet_fp4_static_math):
+                                        self.wait_barrier(
+                                            math_barriers,
+                                            _static_ph0
+                                            if cutlass.const_expr(
+                                                (_kv_unroll & 1) == 0
+                                            )
+                                            else (_static_ph0 ^ 1),
+                                        )
+                                        tAcc = tCtAcc_base_0[(None, None, None, 0)][
+                                            ((None, None), 0, 0)
+                                        ]
+                                    else:
+                                        self.wait_barrier(
+                                            math_barriers + umma_cons_state_0.index,
+                                            umma_cons_state_0.phase,
+                                        )
+                                        tAcc = tCtAcc_base_0[
+                                            (None, None, None, umma_cons_state_0.index)
+                                        ][((None, None), 0, 0)]
                                     tTR = thr_copy_ref.partition_S(
                                         cute.flat_divide(tAcc, epi_sub_mn)
                                     )
@@ -4175,12 +4265,19 @@ class FP4PrefillMQALogitsKernel:
                                                 if cutlass.const_expr(
                                                     pair_q == queries_per_wg // 2 - 1
                                                 ):
-                                                    cute.arch.mbarrier_arrive(
-                                                        math_barriers
-                                                        + self.num_umma_stages
-                                                        + umma_cons_state_0.index
-                                                    )
-                                                    umma_cons_state_0.advance()
+                                                    if cutlass.const_expr(
+                                                        self.ratchet_fp4_static_math
+                                                    ):
+                                                        cute.arch.mbarrier_arrive(
+                                                            math_barriers + 1
+                                                        )
+                                                    else:
+                                                        cute.arch.mbarrier_arrive(
+                                                            math_barriers
+                                                            + self.num_umma_stages
+                                                            + umma_cons_state_0.index
+                                                        )
+                                                        umma_cons_state_0.advance()
                                                 scores[local0], scores[local0 + 1] = (
                                                     interleaved_weighted_sum(
                                                         cute.make_tensor(
@@ -5477,9 +5574,22 @@ class FP4PrefillMQALogitsKernel:
                                 )
                                 bank_id = math_group * 4 + local_tidx // 32
                                 prev_cursor = (
-                                    cutlass.Int32(candidates[outrow, bank_id])
-                                    if cutlass.const_expr(self.ratchet_resume_cursor)
-                                    else cutlass.Int32(self.ratchet_init_cursor)
+                                    (
+                                        cutlass.Int32(self.ratchet_init_cursor)
+                                        if (
+                                            tau_cache[local_q]
+                                            != cutlass.Float32(float("-inf"))
+                                        )
+                                        else cutlass.Int32(candidates[outrow, bank_id])
+                                    )
+                                    if cutlass.const_expr(self.ratchet_fp4_fast_cursor)
+                                    else (
+                                        cutlass.Int32(candidates[outrow, bank_id])
+                                        if cutlass.const_expr(
+                                            self.ratchet_resume_cursor
+                                        )
+                                        else cutlass.Int32(self.ratchet_init_cursor)
+                                    )
                                 )
                                 cursor = cursors[local_q]
                                 candidates[outrow, bank_id] = candidates.element_type(
@@ -5606,19 +5716,31 @@ class FP4PrefillMQALogitsKernel:
                                 else min(outrow, num_q_tokens - 1)
                             )
                             _bank_id_init = math_group * 4 + local_tidx // 32
-                            cursors[local_q] = (
-                                cutlass.Int32(candidates[token_idx, _bank_id_init])
-                                if cutlass.const_expr(self.ratchet_resume_cursor)
-                                else cutlass.Int32(self.ratchet_init_cursor)
-                            )
-                            start_cache[local_q] = mCuSeqLenKStart[token_idx]
-                            end_cache[local_q] = mCuSeqLenKEnd[token_idx]
                             tau_cache[local_q] = filter_boundary(
                                 thresholds[token_idx], self.output_dtype
                             )
                             if cutlass.const_expr(self.num_heads == 32):
                                 if tau_cache[local_q] != tau_cache[local_q]:
                                     tau_cache[local_q] = cutlass.Float32(float("inf"))
+                            if cutlass.const_expr(self.ratchet_fp4_fast_cursor):
+                                cursors[local_q] = (
+                                    cutlass.Int32(self.ratchet_init_cursor)
+                                    if (
+                                        tau_cache[local_q]
+                                        != cutlass.Float32(float("-inf"))
+                                    )
+                                    else cutlass.Int32(
+                                        candidates[token_idx, _bank_id_init]
+                                    )
+                                )
+                            else:
+                                cursors[local_q] = (
+                                    cutlass.Int32(candidates[token_idx, _bank_id_init])
+                                    if cutlass.const_expr(self.ratchet_resume_cursor)
+                                    else cutlass.Int32(self.ratchet_init_cursor)
+                                )
+                            start_cache[local_q] = mCuSeqLenKStart[token_idx]
+                            end_cache[local_q] = mCuSeqLenKEnd[token_idx]
                             if cutlass.const_expr(self.num_heads == 32):
                                 if cutlass.const_expr(self.packed_native_weights):
                                     for cached_h in cutlass.range_constexpr(
@@ -6073,9 +6195,22 @@ class FP4PrefillMQALogitsKernel:
                                 )
                                 bank_id = math_group * 4 + local_tidx // 32
                                 prev_cursor = (
-                                    cutlass.Int32(candidates[outrow, bank_id])
-                                    if cutlass.const_expr(self.ratchet_resume_cursor)
-                                    else cutlass.Int32(self.ratchet_init_cursor)
+                                    (
+                                        cutlass.Int32(self.ratchet_init_cursor)
+                                        if (
+                                            tau_cache[local_q]
+                                            != cutlass.Float32(float("-inf"))
+                                        )
+                                        else cutlass.Int32(candidates[outrow, bank_id])
+                                    )
+                                    if cutlass.const_expr(self.ratchet_fp4_fast_cursor)
+                                    else (
+                                        cutlass.Int32(candidates[outrow, bank_id])
+                                        if cutlass.const_expr(
+                                            self.ratchet_resume_cursor
+                                        )
+                                        else cutlass.Int32(self.ratchet_init_cursor)
+                                    )
                                 )
                                 cursor = cursors[local_q]
                                 candidates[outrow, bank_id] = candidates.element_type(

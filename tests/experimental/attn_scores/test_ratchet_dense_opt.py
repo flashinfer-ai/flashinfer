@@ -88,9 +88,11 @@ def _load_pure_ratchet_helpers():
         "_default_final_wave_chunks",
         "_geometric_wave_ranges",
         "_jump_wave_ranges",
+        "_stratify_split",
+        "_build_supertile_wave_lists",
         "_compute_jump_rank",
     }
-    ns = {"math": math, "os": os}
+    ns = {"math": math, "os": os, "random": random}
     for node in tree.body:
         if isinstance(node, ast.FunctionDef) and node.name in keep:
             mod = ast.Module(body=[node], type_ignores=[])
@@ -920,6 +922,44 @@ def test_sm100_dense_opt_exact_chunk_causal_and_supertile(
     )
 
 
+def test_supertile_wave_lists_bijection():
+    """Verify _build_supertile_wave_lists produces exact disjoint bijection onto 0..nt-1."""
+    ns = _load_pure_ratchet_helpers()
+    build = ns["_build_supertile_wave_lists"]
+    cases = [
+        (1056, [(0, 32), (32, 72), (104, 224), (328, 728)], 8, 1),
+        (1056, [(0, 32), (32, 72), (104, 224), (328, 728)], 8, 4),
+        (1056, [(0, 32), (32, 72), (104, 224), (328, 728)], 8, 8),
+        (1056, [(0, 32), (32, 72), (104, 224), (328, 728)], 4, 4),
+        (4096, [(0, 32), (32, 128), (160, 656), (816, 3280)], 8, 4),
+        (4096, [(0, 32), (32, 128), (160, 656), (816, 3280)], 4, 4),
+        (2064, [(0, 32), (32, 96), (128, 384), (512, 1552)], 8, 4),
+        (1548, [(0, 32), (32, 84), (116, 312), (428, 1120)], 8, 1),
+        (1548, [(0, 32), (32, 84), (116, 312), (428, 1120)], 8, 8),
+        (1548, [(0, 48), (48, 228), (276, 1272)], 8, 1),
+        (1040, [(0, 32), (32, 152), (184, 856)], 8, 8),
+        (1548, [(0, 32), (32, 196), (228, 1320)], 8, 4),
+    ]
+    for nt, wr, ftm, w2tm in cases:
+        wls = build(nt, wr, len(wr) - 1, ftm, w2tm, 2026, True)
+        assert len(wls) == len(wr)
+        covered = []
+        for wi, (wl, (_, cnt)) in enumerate(zip(wls, wr, strict=True)):
+            assert wl == sorted(wl)
+            if wi == len(wr) - 1:
+                assert len(wl) == cnt // ftm
+                covered.extend(st * ftm + o for st in wl for o in range(ftm))
+            elif wi == len(wr) - 2 and w2tm > 1:
+                assert len(wl) == cnt // w2tm
+                covered.extend(st * w2tm + o for st in wl for o in range(w2tm))
+            else:
+                assert len(wl) == cnt
+                covered.extend(wl)
+        assert sorted(covered) == list(range(nt)), (
+            f"Bijection failed for {nt},{ftm},{w2tm}"
+        )
+
+
 if __name__ == "__main__":
 
     class _SimpleMonkeyPatch:
@@ -967,6 +1007,10 @@ if __name__ == "__main__":
         (
             "test_centered_4096_safe_jump_zero_underflow_and_buried_needle_safety",
             lambda: test_centered_4096_safe_jump_zero_underflow_and_buried_needle_safety(),
+        ),
+        (
+            "test_supertile_wave_lists_bijection",
+            lambda: test_supertile_wave_lists_bijection(),
         ),
     ]
     for name, fn in cpu_tests:
