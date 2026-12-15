@@ -80,6 +80,7 @@ def unservable_reason(
     max_row_keys: int,
     *,
     explicit: bool,
+    longest_request_rows: Optional[int] = None,
 ) -> Optional[str]:
     """Why the "specialized" backend does not serve this call, or None.
 
@@ -99,6 +100,7 @@ def unservable_reason(
             q.shape[0],
             compressed_keys.shape[0],
             max_row_keys,
+            longest_request_rows,
             fp8=q.dtype == torch.float8_e4m3fn,
         )
     return None
@@ -121,7 +123,12 @@ _TOKENS_PER_BLOCK = 4
 
 
 def auto_gate_reason(
-    rows: int, num_keys: int, max_row_keys: int, *, fp8: bool = False
+    rows: int,
+    num_keys: int,
+    max_row_keys: int,
+    longest_request_rows: Optional[int] = None,
+    *,
+    fp8: bool = False,
 ) -> Optional[str]:
     """Performance gate of ``backend="auto"``; None inside the gate.
 
@@ -132,19 +139,24 @@ def auto_gate_reason(
     requests hold ``num_keys - max_row_keys`` blocks, and every block of
     another request that is not one of its rows is cached prefix, so
     ``rows - 4 * (num_keys - max_row_keys)`` rows at least belong to the
-    longest request. For a single request this is ``rows``. FP8 inputs need
+    longest request. For a single request this is ``rows``. A caller that
+    knows the count passes it as ``longest_request_rows``. FP8 inputs need
     1024 such rows instead of 512.
     """
     if max_row_keys <= AUTO_GATE_MAX_ROW_KEYS_ANY_ROWS:
         return None
-    longest_rows = rows - _TOKENS_PER_BLOCK * max(num_keys - max_row_keys, 0)
+    if longest_request_rows is not None:
+        longest_rows, how = longest_request_rows, "has"
+    else:
+        longest_rows = rows - _TOKENS_PER_BLOCK * max(num_keys - max_row_keys, 0)
+        how = "is only known to have"
     min_rows = AUTO_GATE_MIN_ROWS_FP8 if fp8 else AUTO_GATE_MIN_ROWS
     if longest_rows >= min_rows:
         return None
     return (
         f"outside the measured auto gate: max_row_keys={max_row_keys} > "
-        f"{AUTO_GATE_MAX_ROW_KEYS_ANY_ROWS} and the longest request is only known "
-        f"to have {max(longest_rows, 0)} < {min_rows} of the {rows} rows "
+        f"{AUTO_GATE_MAX_ROW_KEYS_ANY_ROWS} and the longest request {how} "
+        f"{max(longest_rows, 0)} < {min_rows} of the {rows} rows "
         f"(num_keys={num_keys})"
     )
 

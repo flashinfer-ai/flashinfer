@@ -448,3 +448,23 @@ def test_auto_gate_rule():
         ((1924, 7650 + 225, 7650), True),
     ]:
         assert (auto_gate_reason(*args, fp8=True) is None) == inside, args
+    assert auto_gate_reason(1200, 7650 + 2150, 7650, 600, fp8=True) is not None
+    assert auto_gate_reason(1300, 7650 + 2150, 7650, 1024, fp8=True) is None
+    # The caller's exact row count of the longest request replaces the bound.
+    assert auto_gate_reason(1200, 7650 + 2150, 7650, 600) is None
+    assert auto_gate_reason(1500, 7650 + 225, 7650, 511) is not None
+    assert auto_gate_reason(600, 100, 100, 0) is None
+
+
+def test_auto_gate_longest_request_rows():
+    """With the longest request's row count given, auto dispatches a batch whose
+    other request has a cached prefix, and declines one where it has few rows."""
+    inp = make_inputs((30000, 8000), (600, 600), seed=24)
+    out = qsa_prefill_topk_indexer(*inp, longest_request_rows=600)
+    assert torch.equal(out, qsa_prefill_topk_indexer(*inp, backend="specialized"))
+    with pytest.raises(NotImplementedError, match="auto gate"):
+        qsa_prefill_topk_indexer(
+            *make_inputs((30000, 0), (600, 900), seed=24), longest_request_rows=100
+        )
+    with pytest.raises(ValueError, match="longest_request_rows"):
+        qsa_prefill_topk_indexer(*inp, longest_request_rows=1201)

@@ -508,6 +508,7 @@ def qsa_prefill_topk_indexer(
     out: Optional[torch.Tensor] = None,
     *,
     backend: str = "auto",
+    longest_request_rows: Optional[int] = None,
 ) -> torch.Tensor:
     r"""Select the top-scoring compressed key blocks for every prefill query
     row (QSA stage 1) over a flat BF16 or FP8 (e4m3) key tensor with per-row
@@ -561,13 +562,20 @@ def qsa_prefill_topk_indexer(
         Host-side upper bound of ``row_ends - row_starts`` over all rows. It
         must really bound every row: the per-row ranges are not read back to
         the host, and a longer row is undefined behavior.
+    longest_request_rows : Optional[int]
+        Host-side number of rows of the request that owns ``max_row_keys``
+        (the largest such count if several requests tie). Only read by the
+        ``"auto"`` gate; when omitted the gate uses a lower bound of it
+        computed from ``rows``, ``num_keys`` and ``max_row_keys``.
     out : Optional[torch.Tensor]
         Caller-owned int32 ``[rows, 2051]`` output; allocated when omitted.
     backend : str
         ``"auto"`` (default) or ``"specialized"``. ``"auto"`` dispatches the
         specialized SM107 kernel only inside the gate where it was measured
         faster than the serving stack's own indexer (``max_row_keys <= 512``,
-        or ``rows - 4 * (num_keys - max_row_keys) >= 512``, which for a single
+        or at least 512 rows in the request with the longest context:
+        ``longest_request_rows >= 512`` when given, else
+        ``rows - 4 * (num_keys - max_row_keys) >= 512``, which for a single
         request is ``rows >= 512``; FP8 inputs need 1024 instead of 512);
         outside that gate, on
         other devices, or with ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1``
@@ -606,8 +614,21 @@ def qsa_prefill_topk_indexer(
     )
     from .experimental.qsa_prefill_topk_indexer.backend import run, unservable_reason
 
+    if longest_request_rows is not None and (
+        isinstance(longest_request_rows, bool)
+        or not isinstance(longest_request_rows, int)
+        or not 0 <= longest_request_rows <= q.shape[0]
+    ):
+        raise ValueError(
+            "longest_request_rows must be an int in [0, rows], got "
+            f"{longest_request_rows!r} with rows={q.shape[0]}."
+        )
     reason = unservable_reason(
-        q, compressed_keys, max_row_keys, explicit=(backend == "specialized")
+        q,
+        compressed_keys,
+        max_row_keys,
+        explicit=(backend == "specialized"),
+        longest_request_rows=longest_request_rows,
     )
     if reason is not None:
         qsa_prefill_topk_indexer_fallback_reasons.append(reason)
