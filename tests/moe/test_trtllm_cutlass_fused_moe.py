@@ -26,10 +26,10 @@ import torch
 from torch.nn import functional as F
 
 import flashinfer.fused_moe as fused_moe
+from flashinfer.jit.cpp_ext import is_cuda_version_at_least
 from flashinfer.quantization.nvfp4_quantization_utils import NVFP44Over6Config
 from flashinfer.utils import (
     get_compute_capability,
-    is_cuda_version_at_least,
     is_sm90a_supported,
     is_sm100a_supported,
     is_sm12x_supported,
@@ -2303,8 +2303,8 @@ def test_moe_fp8_block_scaling_fused_quant_and_workspace():
             / 10
         )
         # Differentiate the two 128-channel FC2 activation blocks so multi-column
-        # scale indexing is exercised.
-        w31_weight[:, 128:256] *= 4.0
+        # scale indexing is exercised without inflating Relu2 output magnitudes.
+        w31_weight[:, :128] *= 0.25
         w2_weight = (
             torch.randn(
                 num_experts, hidden_size, intermediate_size, dtype=otype, device="cuda"

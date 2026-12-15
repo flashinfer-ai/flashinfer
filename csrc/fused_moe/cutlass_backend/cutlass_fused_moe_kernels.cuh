@@ -3684,8 +3684,6 @@ CutlassMoeFCRunner<T, WeightType, OutputType, InputType, BackBoneType, IsMXFPX, 
       overlapped_gemm1_gemm2_outputs_size =
           std::max(std::max(blockscale_fc1_output_size, blockscale_fc2_output_size),
                    std::max(min_fc1_out_bytes, min_fc2_out_bytes));
-      blockscale_gemm_runner->getWorkspaceSize(num_rows, hidden_size, inter_size, experts_per_token,
-                                               num_experts_per_node);
       int64_t const scale_leading_dim =
           fp8BlockScaleLeadingDim(static_cast<int64_t>(packed_rows), num_experts_per_node);
       overlapped_gemm1_gemm2_inputs_size =
