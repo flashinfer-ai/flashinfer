@@ -2263,6 +2263,12 @@ flashinfer.prims_ts_bf16_moe.fi_trace(
     hidden_states=_pts_moe_hidden_bf16,
     gemm1_weights=_pts_moe_w1_bf16,
     gemm2_weights=_pts_moe_w2_bf16,
+    activation_type=10,
+    gemm1_alpha=torch.full((_pts_moe_E,), 4.0, dtype=torch.float32, device=device),
+    gemm1_beta=torch.full((_pts_moe_E,), 25.0, dtype=torch.float32, device=device),
+    gemm1_clamp_limit=torch.full(
+        (_pts_moe_E,), 6.0, dtype=torch.float32, device=device
+    ),
     **_pts_moe_common,
 )
 flashinfer.prims_ts_bf16_routed_moe.fi_trace(
@@ -2270,6 +2276,12 @@ flashinfer.prims_ts_bf16_routed_moe.fi_trace(
     hidden_states=_pts_moe_hidden_bf16,
     gemm1_weights=_pts_moe_w1_bf16,
     gemm2_weights=_pts_moe_w2_bf16,
+    activation_type=10,
+    gemm1_alpha=torch.full((_pts_moe_E,), 4.0, dtype=torch.float32, device=device),
+    gemm1_beta=torch.full((_pts_moe_E,), 25.0, dtype=torch.float32, device=device),
+    gemm1_clamp_limit=torch.full(
+        (_pts_moe_E,), 6.0, dtype=torch.float32, device=device
+    ),
     **_pts_moe_common,
 )
 

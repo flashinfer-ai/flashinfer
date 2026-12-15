@@ -1189,7 +1189,7 @@ class TestTypedActivationConfig:
 
 
 @pytest.mark.parametrize(
-    "activation", (SwiGLU(), SwiGLUStep(), SwiGLUStep(limit=16.0), ReLU2())
+    "activation", (SwiGLU(), SwiGLUStep(), SwiGLUStep(limit=16.0), ReLU2(), SiTU())
 )
 def test_trtllm_bf16_preparation_shapes_for_declared_activations(activation):
     experts, hidden, intermediate = 2, 128, 128
@@ -1485,6 +1485,7 @@ class TestMoERunnerSupport:
             SwiGLU,
             SwiGLUStep,
             ReLU2,
+            SiTU,
         )
         assert TrtllmFp8PerTensorRunner.supported_activation_classes == (
             SwiGLU,

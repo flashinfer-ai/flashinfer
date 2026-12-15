@@ -5712,7 +5712,11 @@ def trtllm_bf16_moe(
         Maximum number of tokens for autotuning (default ``8192``).
     activation_type : int
         Activation type (default ``3`` — Swiglu).  ``3`` Swiglu;
-        ``6`` Relu2 (non-gated); ``7`` SwigluStep.
+        ``6`` Relu2 (non-gated); ``7`` SwigluStep; ``10`` SiTU.
+        SiTU uses unfused BF16 FC1 output and a separate activation kernel.
+        It computes ``(alpha*tanh(gate/alpha)*sigmoid(gate)) *
+        (beta*tanh(up/beta))``, after the optional gated-input clamp.
+        Missing low-level alpha/beta use ``1.0``; typed SiTU uses ``4.0/25.0``.
         ``12`` selects ClampedRelu2 and requires ``gemm1_clamp_limit``.
     norm_topk_prob : bool
         Whether to normalize the top-k probabilities (default ``True``).
@@ -5725,7 +5729,8 @@ def trtllm_bf16_moe(
         ``[0, num_tokens)`` are written.
     gemm1_alpha : Optional[torch.Tensor]
         Optional ``[local_num_experts]`` float32 CUDA per-expert SwiGLU OA
-        alpha parameter.  Supported with ``ActivationType.Swiglu``.  Any
+        alpha parameter. Supported with ``ActivationType.Swiglu`` or
+        ``ActivationType.Situ`` (positive finite gate tanh scale). Any
         subset of ``gemm1_alpha``, ``gemm1_beta``, ``gemm1_clamp_limit``
         can be provided independently.  When ``None`` (default),
         ``alpha=1.0`` is used.  Let GEMM1 output be split as ``X1``
@@ -5735,12 +5740,13 @@ def trtllm_bf16_moe(
         applied.
     gemm1_beta : Optional[torch.Tensor]
         Optional ``[local_num_experts]`` float32 CUDA per-expert SwiGLU OA
-        beta parameter.  Supported with ``ActivationType.Swiglu``.  When
-        ``None`` (default), ``beta=0.0`` is used.
+        beta parameter. Supported with SwiGLU or SiTU (positive finite
+        linear tanh scale). SiTU uses ``1.0`` when absent. When
+        ``None``, SwiGLU uses ``beta=0.0`` and SiTU uses ``beta=1.0``.
     gemm1_clamp_limit : Optional[torch.Tensor]
         Optional ``[local_num_experts]`` float32 CUDA per-expert clamp
-        limit.  With ``Swiglu``, clamps ``X1`` to ``[-limit, limit]`` and
-        ``X2`` from above before SiLU; ``None`` leaves both unclamped.
+        limit. With SwiGLU or SiTU, clamps ``X1`` to ``[-limit, limit]`` and
+        ``X2`` from above before activation; ``None`` leaves both unclamped.
         With ``SwigluStep``, clamps ``X1`` to ``[-limit, limit]`` and
         ``silu(X2)`` from above.  ``None`` uses a physical limit of ``7``.
         BF16 uses physical and raw accumulator units interchangeably.
@@ -5978,7 +5984,8 @@ def trtllm_bf16_routed_moe(
         ``[0, num_tokens)`` are written.
     gemm1_alpha : Optional[torch.Tensor]
         Optional ``[local_num_experts]`` float32 CUDA per-expert SwiGLU OA
-        alpha parameter.  Supported with ``ActivationType.Swiglu``.  Any
+        alpha parameter. Supported with ``ActivationType.Swiglu`` or
+        ``ActivationType.Situ`` (positive finite gate tanh scale). Any
         subset of ``gemm1_alpha``, ``gemm1_beta``, ``gemm1_clamp_limit``
         can be provided independently.  When ``None`` (default),
         ``alpha=1.0`` is used.  Let GEMM1 output be split as ``X1``
@@ -5988,12 +5995,13 @@ def trtllm_bf16_routed_moe(
         applied.
     gemm1_beta : Optional[torch.Tensor]
         Optional ``[local_num_experts]`` float32 CUDA per-expert SwiGLU OA
-        beta parameter.  Supported with ``ActivationType.Swiglu``.  When
-        ``None`` (default), ``beta=0.0`` is used.
+        beta parameter. Supported with SwiGLU or SiTU (positive finite
+        linear tanh scale). SiTU uses ``1.0`` when absent. When
+        ``None``, SwiGLU uses ``beta=0.0`` and SiTU uses ``beta=1.0``.
     gemm1_clamp_limit : Optional[torch.Tensor]
         Optional ``[local_num_experts]`` float32 CUDA per-expert clamp
-        limit. With ``ActivationType.Swiglu``, it clamps ``X1`` to
-        ``[-limit, limit]`` and ``X2`` from above before SiLU; ``None``
+        limit. With SwiGLU or SiTU, it clamps ``X1`` to
+        ``[-limit, limit]`` and ``X2`` from above before activation; ``None``
         disables that clamp. With ``ActivationType.SwigluStep``, it caps
         ``X1`` and ``silu(X2)`` at the physical limit; ``None`` uses ``7``.
         BF16 has no global FC1 dequant scale, so raw accumulator and

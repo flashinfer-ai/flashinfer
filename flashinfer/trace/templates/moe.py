@@ -2713,7 +2713,7 @@ def _moe_bf16_run_experts(
 ):
     """Un-quantized (bf16) MoE expert computation."""
     # Keep enum values local so the serialized reference needs only PyTorch.
-    swiglu, swiglu_step, geglu_tanh, relu2, clamped_relu2 = 3, 7, 8, 6, 12
+    swiglu, swiglu_step, geglu_tanh, relu2, situ, clamped_relu2 = 3, 7, 8, 6, 10, 12
     activation_type = int(activation_type)
     if situ_beta is None:
         if situ_linear_beta is not None:
@@ -2736,11 +2736,18 @@ def _moe_bf16_run_experts(
             raise ValueError(
                 "situ_linear_beta must be positive and finite in fp32 when set"
             )
-    if activation_type not in (swiglu, swiglu_step, geglu_tanh, relu2, clamped_relu2):
+    if activation_type not in (
+        swiglu,
+        swiglu_step,
+        geglu_tanh,
+        relu2,
+        situ,
+        clamped_relu2,
+    ):
         raise ValueError(
             f"Unsupported activation_type {activation_type!r}; "
             "expected 3 (SwiGLU), 7 (SwiGLUStep), 8 (GeGLUTanh), "
-            "6 (ReLU2), or 12 (ClampedRelu2)"
+            "6 (ReLU2), 10 (SiTU), or 12 (ClampedRelu2)"
         )
     if activation_type == swiglu_step:
         gemm1_weights = gemm1_weights.transpose(1, 2).flatten(2)
@@ -2776,7 +2783,18 @@ def _moe_bf16_run_experts(
             act = torch.relu(G1) ** 2
         else:
             X1, X2 = G1[:, :I], G1[:, I:]
-            if situ_beta is not None:
+            if activation_type == situ:
+                limit = _moe_expert_param(
+                    gemm1_clamp_limit, le, torch.finfo(torch.float32).max, X1.device
+                )
+                alpha = _moe_expert_param(gemm1_alpha, le, 1.0, X1.device)
+                beta = _moe_expert_param(gemm1_beta, le, 1.0, X1.device)
+                up = torch.clamp(X1, min=-limit, max=limit)
+                gate = torch.clamp(X2, max=limit)
+                act = (alpha * torch.tanh(gate / alpha) * torch.sigmoid(gate)) * (
+                    beta * torch.tanh(up / beta)
+                )
+            elif situ_beta is not None:
                 gate = situ_beta * torch.tanh(X2 / situ_beta) * torch.sigmoid(X2)
                 up = X1
                 if situ_linear_beta is not None:
@@ -3624,25 +3642,25 @@ _TRTLLM_MOE_COMMON_OUTPUTS: dict[str, Tensor | Scalar] = {
 
 _TRTLLM_BF16_SWIGLU_OA_INPUTS: dict[str, Tensor | Scalar] = {
     "activation_type": Scalar(
-        "int32", optional=True, description="3=SwiGLU, 7=SwiGLUStep, 6=ReLU2."
+        "int32", optional=True, description="3=SwiGLU, 7=SwiGLUStep, 6=ReLU2, 10=SiTU."
     ),
     "gemm1_alpha": Tensor(
         ["num_local_experts"],
         dtype="float32",
         optional=True,
-        description="Optional per-expert SwiGLU OA alpha.",
+        description="Optional per-expert SwiGLU alpha or SiTU gate tanh scale.",
     ),
     "gemm1_beta": Tensor(
         ["num_local_experts"],
         dtype="float32",
         optional=True,
-        description="Optional per-expert SwiGLU OA beta.",
+        description="Optional per-expert SwiGLU beta or SiTU linear tanh scale.",
     ),
     "gemm1_clamp_limit": Tensor(
         ["num_local_experts"],
         dtype="float32",
         optional=True,
-        description="Optional per-expert SwiGLU OA or SwiGLUStep clamp limit.",
+        description="Optional per-expert SwiGLU, SiTU, or SwiGLUStep clamp limit.",
     ),
 }
 

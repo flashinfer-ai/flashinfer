@@ -284,7 +284,7 @@ struct BF16DABodyBuffers {
   // Stable BF16 FFI width.
   // Sync with flashinfer/fused_moe/core.py:TrtllmDaBodyWorkspace.tensors.
   static constexpr int64_t kNumTensors = 4;
-  // FFI[0] FC1 output.
+  // FFI[0] FC1 output. SiTU owns a 3*I-wide slab: raw FC1 (2*I), then activation (I).
   // Sync with flashinfer/fused_moe/core.py:TrtllmDaBodyWorkspace.tensors.
   Tensor gemm1_output;
   // FFI[1] FC2 output.
@@ -309,14 +309,26 @@ struct BF16DABodyBuffers {
     return {gemm1_output, gemm2_output, workspace_fc1, workspace_fc2};
   }
 
+  static void* activation_ptr(Tensor const& buffer, int32_t intermediateSize) {
+    return intermediateSize > 0
+               ? static_cast<void*>(static_cast<char*>(buffer.data_ptr()) +
+                                    buffer.size(0) * 2 * intermediateSize * sizeof(uint16_t))
+               : nullptr;
+  }
+
   /** Bind BF16 body buffers to the BF16 runner workspace ABI. */
   template <typename Workspace>
-  void bind(Workspace& workspace) const {
+  void bind(Workspace& workspace, int32_t intermediateSize = 0) const {
     workspace.hidden_states_scale_linear = nullptr;
     workspace.gemm1_output = gemm1_output.data_ptr();
     workspace.gemm1_output_scale = nullptr;
-    workspace.activation_output = nullptr;
+    workspace.activation_output = activation_ptr(gemm1_output, intermediateSize);
     workspace.activation_output_scale = nullptr;
+    workspace.permuted_hidden_states =
+        intermediateSize > 0
+            ? static_cast<void*>(static_cast<char*>(gemm1_output.data_ptr()) +
+                                 gemm1_output.size(0) * 3 * intermediateSize * sizeof(uint16_t))
+            : nullptr;
     workspace.gemm2_output = gemm2_output.data_ptr();
     workspace.gemm2_output_scale = nullptr;
     workspace.bmm1_workspace = workspace_fc1.data_ptr();
@@ -2151,9 +2163,10 @@ class Bf16MoeLauncher : public FusedMoeLauncher {
           << "ClampedRelu2 accepts gemm1_clamp_limit only.";
     } else if (gemm1_alpha.has_value() || gemm1_beta.has_value() || gemm1_clamp_limit.has_value()) {
       TVM_FFI_ICHECK(activation_type == ActivationType::Swiglu ||
+                     activation_type == ActivationType::Situ ||
                      activation_type == ActivationType::SwigluStep)
           << "gemm1_alpha, gemm1_beta, and gemm1_clamp_limit are only supported for "
-             "ActivationType::Swiglu, or gemm1_clamp_limit alone for "
+             "ActivationType::Swiglu and ActivationType::Situ, or gemm1_clamp_limit alone for "
              "ActivationType::SwigluStep.";
     }
 
@@ -2170,7 +2183,10 @@ class Bf16MoeLauncher : public FusedMoeLauncher {
     int32_t max_num_padded_tokens = workspace.total_max_padded_tokens;
     int32_t max_num_padded_tokens_gemm1 =
         tensorrt_llm::kernels::trtllmgen_moe::Routing::maybeGetMinTokenCount(
-            max_num_padded_tokens, args->intermediate_size,
+            max_num_padded_tokens,
+            activation_type == ActivationType::Situ
+                ? std::min(args->intermediate_size, args->hidden_size)
+                : args->intermediate_size,
             btg::dtypeGetNumBits(btg::Dtype::Bfloat16));
     // gemm2_output is GEMM2's destination and finalize reads it at the GEMM2 stride, so it must
     // be sized by GEMM2's N, not by the (possibly narrower) caller output width.
@@ -2178,15 +2194,24 @@ class Bf16MoeLauncher : public FusedMoeLauncher {
     int32_t max_num_padded_tokens_gemm2 =
         tensorrt_llm::kernels::trtllmgen_moe::Routing::maybeGetMinTokenCount(
             max_num_padded_tokens, hidden_size_output, btg::dtypeGetNumBits(btg::Dtype::Bfloat16));
-    gemm1_output = _alloc_tensor({max_num_padded_tokens_gemm1, args->intermediate_size},
-                                 dl_bfloat16, hidden_states.device());
+    bool const unfused = activation_type == ActivationType::Situ;
+    gemm1_output = _alloc_tensor(
+        {max_num_padded_tokens_gemm1,
+         (unfused ? 3 * args->intermediate_size + args->hidden_size : args->intermediate_size)},
+        dl_bfloat16, hidden_states.device());
     gemm2_output = _alloc_tensor({max_num_padded_tokens_gemm2, hidden_size_output}, dl_bfloat16,
                                  hidden_states.device());
 
     workspace.hidden_states_scale_linear = nullptr;
     workspace.gemm1_output = gemm1_output.data_ptr();
     workspace.gemm1_output_scale = nullptr;
-    workspace.activation_output = nullptr;
+    workspace.activation_output =
+        BF16DABodyBuffers::activation_ptr(gemm1_output, unfused ? args->intermediate_size : 0);
+    workspace.permuted_hidden_states =
+        unfused ? static_cast<void*>(static_cast<char*>(gemm1_output.data_ptr()) +
+                                     gemm1_output.size(0) * 3 * args->intermediate_size *
+                                         sizeof(uint16_t))
+                : nullptr;
     workspace.activation_output_scale = nullptr;
     workspace.gemm2_output = gemm2_output.data_ptr();
     workspace.gemm2_output_scale = nullptr;
@@ -2231,7 +2256,7 @@ class Bf16MoeLauncher : public FusedMoeLauncher {
     args->mDtypeExpW = routing_metadata.expert_weights.dtype() == dl_float32 ? btg::Dtype::Fp32
                                                                              : btg::Dtype::Bfloat16;
     prepare_moe_runner(moe_tactic);
-    prepared.bind(workspace);
+    prepared.bind(workspace, activation_type == ActivationType::Situ ? args->intermediate_size : 0);
     args->gemm1_alpha =
         gemm1_alpha.has_value() ? static_cast<float*>(gemm1_alpha.value().data_ptr()) : nullptr;
     args->gemm1_beta =

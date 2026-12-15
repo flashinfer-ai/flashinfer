@@ -176,10 +176,12 @@ __global__ void activationKernel(KernelParams params) {
       for (int hiddenIdx = threadIdx.x + blockDim.x * blockIdx.x; hiddenIdx < params.innerDim / 2;
            hiddenIdx += blockDim.x * gridDim.x) {
         // Use int64_t to avoid overflow when permutedIdx * innerDim > INT32_MAX
-        int64_t const baseIdx = (int64_t)permutedIdx * params.innerDim + hiddenIdx;
+        int64_t const baseIdx = (int64_t)permutedIdx * params.innerDim +
+                                (params.interleavedInput ? 2 * hiddenIdx : hiddenIdx);
 
         float x1 = (float)params.inPtr[baseIdx];
-        float x2 = (float)params.inPtr[baseIdx + params.innerDim / 2];
+        float x2 =
+            (float)params.inPtr[baseIdx + (params.interleavedInput ? 1 : params.innerDim / 2)];
 
         Type out = (Type)gatedActivation(params, permutedIdx, x1, x2);
 
@@ -1109,6 +1111,7 @@ __global__ void permuteKernel(KernelParams params) {
       for (int k = 0; k < params.topK; k++) {
         int const expandedIdx = tokenIdx * params.topK + k;
         int const permutedIdx = params.expandedIdxToPermutedIdx[expandedIdx];
+        if (permutedIdx == -1) continue;
         params.outPtr[static_cast<int64_t>(permutedIdx) * params.hiddenDim + hiddenIdx] = data;
       }
     }

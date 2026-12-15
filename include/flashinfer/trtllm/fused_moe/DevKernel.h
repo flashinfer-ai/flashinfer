@@ -196,6 +196,8 @@ struct Data {
   // output elements; at 32 each warp owns one scale block.
   int32_t mDeepSeekSfBlockSize{128};
   bool mUseSitu{false};
+  // Unfused BF16 SiTU retains the public [up0, gate0, up1, gate1, ...] weight layout.
+  bool mInterleavedInput{false};
 
   void* inPtr;
   void* outPtr;
@@ -254,6 +256,7 @@ struct KernelParams {
   int32_t const* totalNumPaddedTokens;
 
   bool useSitu{false};
+  bool interleavedInput{false};
   float const* gatedActAlphaPtr = nullptr;
   float const* gatedActBetaPtr = nullptr;
   float const* gatedActClampLimitPtr = nullptr;
@@ -280,6 +283,7 @@ struct KernelParams {
     params.totalNumPaddedTokens = data.totalNumPaddedTokens;
 
     params.useSitu = data.mUseSitu;
+    params.interleavedInput = data.mInterleavedInput;
     params.gatedActAlphaPtr = data.gatedActAlphaPtr;
     params.gatedActBetaPtr = data.gatedActBetaPtr;
     params.gatedActClampLimitPtr = data.gatedActClampLimitPtr;

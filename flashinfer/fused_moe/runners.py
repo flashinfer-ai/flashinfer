@@ -7398,12 +7398,22 @@ class TrtllmBf16RoutedRunner(_TrtllmRunnerBase):
     supported_quant_variants: ClassVar[tuple[tuple[QuantFormat, QuantFormat], ...]] = (
         (QuantFormat.BF16, QuantFormat.BF16),
     )
-    # GeGLU and SiTU are represented by the launcher enum but have no matching kernels.
+    # SiTU uses an unfused BF16 activation; GeGLU has no matching kernels.
     supported_activation_classes: ClassVar[tuple[type[ActivationConfig], ...]] = (
         SwiGLU,
         SwiGLUStep,
         ReLU2,
+        SiTU,
     )
+
+    def _check_activation_parameters(self) -> None:
+        if (
+            isinstance(self.config.activation, SiTU)
+            and self.config.activation.linear_scale is None
+        ):
+            raise NotImplementedError(
+                f"{type(self).__name__} cannot represent SiTU(linear_scale=None)."
+            )
 
     def _check_support(self) -> None:
         super()._check_support()
