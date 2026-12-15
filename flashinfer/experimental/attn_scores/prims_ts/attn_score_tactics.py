@@ -47,6 +47,7 @@ from .attn_score_config import (
     TmemLdWait,
     WorkloadKey,
     candidate_role_registers,
+    validate_cluster_q,
     validate_relu_alu_mask,
 )
 
@@ -156,6 +157,8 @@ class AttnScoreTactic:
             0 if self.relu_alu_period is None else self.relu_alu_period,
             0 if self.relu_alu_slot_period is None else self.relu_alu_slot_period,
         )
+        if self.cluster_q is not None:
+            validate_cluster_q(self.cluster_q)
         self._validate_optional_flags("interleave_mma_scales", "pad_q_collectors")
         if self.stage_unroll is not None and (
             type(self.stage_unroll) is not int or self.stage_unroll <= 0
@@ -277,6 +280,7 @@ class AttnScoreTactic:
             self._l2_raster,
             self._max_partitions,
             self.buffered_store,
+            *optional("cluster_q"),
             *optional("cta_shards"),
             *optional("ctas_per_sm"),
             self.early_store_reservation,

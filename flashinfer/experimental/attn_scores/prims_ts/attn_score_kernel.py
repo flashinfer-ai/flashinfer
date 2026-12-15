@@ -111,6 +111,10 @@ from .smem_q_resources import SmemQResource
 from .smem_sf_k_resources import SmemSfKResource
 from .smem_w_resources import SmemWResource
 from .tmem_acc_resources import TmemAccResource
+from .ts_cluster import (
+    create_clc_fetch_async_pipeline_cfg,
+    create_tma_umma_pipeline_cfg,
+)
 
 # ---------------------------------------------------------------------------
 # Kernels
@@ -280,22 +284,33 @@ class _PrimsTSCandidateKernelBase:
     def _schedule_ctas(self, schedule_meta):
         return self.num_sms
 
-    def _kv_pipeline_config(self, producer, layout):
+    def _kv_pipeline_config(self, consumer, layout):
+        """TMA->UMMA KV ring; with ``cluster_q > 1`` uses cluster-scoped empty arrives."""
         cfg = self.cfg
-        return PipelineConfig.create_tma_umma_pipeline_cfg(
+        cluster = {}
+        if cutlass.const_expr(cfg.cluster_q > 1):
+            consumer = pipeline.CooperativeGroup(pipeline.Agent.Thread, cfg.cluster_q)
+            layout = (1, 1, cfg.cluster_q, 1)
+            cluster = dict(
+                mcast_mode_mn=(1, 0), runtime_cluster=cfg.fallback_cluster is not None
+            )
+        return create_tma_umma_pipeline_cfg(
             num_stages=cfg.num_kv_ring_stages // cfg.kv_banks,
             num_bytes=cfg.kv_stage_bytes // cfg.kv_producer_warps,
             producer_group=pipeline.CooperativeGroup(
                 pipeline.Agent.Thread, cfg.kv_producer_warps
             ),
-            consumer_group=producer,
+            consumer_group=consumer,
             cta_layout_vmnk=layout,
+            **cluster,
         )
 
     def _scale_pipeline_config(self, stream_threads, layout):
+        """CTA-local TMA->async K-scale ring (used when ``k_scale_load_role='load'``)."""
+        cfg = self.cfg
         return PipelineConfig.create_tma_async_pipeline_cfg(
-            num_stages=self.cfg.scale_stages_per_bank,
-            num_bytes=self.cfg.scale_stage_bytes,
+            num_stages=cfg.scale_stages_per_bank,
+            num_bytes=cfg.scale_stage_bytes,
             producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread),
             consumer_group=pipeline.CooperativeGroup(
                 pipeline.Agent.Thread, stream_threads // WARP_SIZE
@@ -417,7 +432,7 @@ class _PrimsTSCandidateKernelBase:
             cfg.epi_wg_kv,
             cfg.has_store_wg,
             cfg.publish_pipeline,
-            load_sfk=cfg.k_scale_load_role == "load",
+            load_sfk=cfg.uses_separate_scale_pipeline,
         )
         self.threads = self.task_warps.threads
 
@@ -700,9 +715,10 @@ class _PrimsTSCandidateKernelBase:
         if cutlass.const_expr(cfg.cta_shards is not None):
             grid = (num_tiles * Int32(cfg.cta_shards), 1, 1)
         elif cutlass.const_expr(cfg.clc_queue):
-            # One CTA per item; running CTAs claim the rest by CLC.
             tile_sched_params = cutlass_utils.ClcDynamicPersistentTileSchedulerParams(
-                (num_tiles * Int32(cfg.kv_splits), 1, 1), (1, 1, 1)
+                (num_tiles * Int32(cfg.kv_splits), 1, 1),
+                cfg.preferred_cluster,
+                fallback_cluster_shape_mnk=cfg.fallback_cluster,
             )
             grid = tile_sched_params.get_grid_shape()
         elif cutlass.const_expr(
@@ -711,7 +727,18 @@ class _PrimsTSCandidateKernelBase:
             # The resident CTAs walk unit ids with the grid stride; never a
             # pending CTA (one in the grid costs the walk its L2 request
             # merge). Generic units: (tile, split pair), at most T * S.
-            if cutlass.const_expr(
+            if cutlass.const_expr(cfg.cluster_q > 1):
+                cluster_count = (num_tiles + Int32(cfg.cluster_q - 1)) // Int32(
+                    cfg.cluster_q
+                )
+                cluster_slots = max(1, self.num_sms // cfg.cluster_q)
+                grid = (
+                    cutlass.min(cluster_count, Int32(cluster_slots))
+                    * Int32(cfg.cluster_q),
+                    1,
+                    1,
+                )
+            elif cutlass.const_expr(
                 cfg.epi_wg_kv == 1
                 and not (
                     (cfg.banked_candidates or cfg.has_store_wg) and cfg.kv_splits > 1
@@ -763,7 +790,8 @@ class _PrimsTSCandidateKernelBase:
         ).launch(
             grid=grid,
             block=[self.threads, 1, 1],
-            cluster=(1, 1, 1),
+            cluster=cfg.preferred_cluster,
+            fallback_cluster=cfg.fallback_cluster,
             # PTX .maxntid and .minnctapersm bound the register allocation for
             # the selected residency, including any setmaxnreg redistribution.
             min_blocks_per_mp=self.min_blocks_per_mp,
@@ -894,16 +922,15 @@ class _PrimsTSCandidateKernelBase:
                 ),
                 cta_layout_vmnk=vmnk,
             )
-            wq_kwargs["claim_config"] = (
-                PipelineConfig.create_clc_fetch_async_pipeline_cfg(
-                    num_stages=1,
-                    num_bytes=16,
-                    producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread),
-                    consumer_group=pipeline.CooperativeGroup(
-                        pipeline.Agent.Thread, WARP_SIZE
-                    ),
-                    cta_layout_vmnk=vmnk,
-                )
+            wq_kwargs["claim_config"] = create_clc_fetch_async_pipeline_cfg(
+                num_stages=1,
+                num_bytes=16,
+                producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread),
+                consumer_group=pipeline.CooperativeGroup(
+                    pipeline.Agent.Thread, WARP_SIZE * cfg.cluster_q
+                ),
+                cta_layout_vmnk=(1, 1, cfg.cluster_q, 1),
+                runtime_cluster=cfg.fallback_cluster is not None,
             )
         wq = self._make_work_queue(
             policy_values,
@@ -931,9 +958,14 @@ class _PrimsTSCandidateKernelBase:
             wq.request_lengths = schedule_meta
         if cutlass.const_expr(cfg.inline_balanced and cfg.contiguous_kv):
             wq.row_starts = block_table
-        if cutlass.const_expr(cfg.packed_kv_origin):
+        if cutlass.const_expr(cfg.packed_kv_origin or cfg.cluster_q > 1):
             if cutlass.const_expr(cute.rank(tile_meta.shape) != 1):
-                raise TacticRejected("packed KV origin needs rank-one row starts")
+                if cutlass.const_expr(cfg.packed_kv_origin):
+                    raise TacticRejected("packed KV origin needs rank-one row starts")
+                raise TacticRejected(
+                    "cluster_q > 1 requires rank-one contiguous row starts"
+                )
+        if cutlass.const_expr(cfg.packed_kv_origin):
             wq.kv_starts = tile_meta
         smem_q = SmemQResource(
             cfg=cfg,
@@ -995,7 +1027,7 @@ class _PrimsTSCandidateKernelBase:
                                     self._scale_pipeline_config(stream_threads, vmnk)
                                 )
                             }
-                            if cutlass.const_expr(cfg.k_scale_load_role == "load")
+                            if cutlass.const_expr(cfg.uses_separate_scale_pipeline)
                             else {}
                         ),
                         name=f"sf_k{bank}_{stream}",
@@ -1152,7 +1184,7 @@ class _PrimsTSCandidateKernelBase:
             *scores,
             smem_w,
             *accs,
-            *(sf_k if cutlass.const_expr(cfg.k_scale_load_role == "load") else []),
+            *(sf_k if cutlass.const_expr(cfg.uses_separate_scale_pipeline) else []),
         ):
             smem_allocator.add_resource(resource)
         clc_slot_alloc = clc_ring_alloc = None
@@ -1331,8 +1363,9 @@ class _PrimsTSCandidateKernelBase:
                 wq, gmem_meta, warp_idx, prefetch_first_pages
             )
 
-        pipeline.pipeline_init_arrive(cute.make_layout((1, 1, 1, 1)), is_relaxed=True)
-        pipeline.pipeline_init_wait(cute.make_layout((1, 1, 1, 1)))
+        init_cluster = cute.make_layout((1, 1, cfg.cluster_q, 1))
+        pipeline.pipeline_init_arrive(init_cluster, is_relaxed=True)
+        pipeline.pipeline_init_wait(init_cluster)
 
         if cutlass.const_expr(
             self.setup_before_dependency_wait and not inline_schedule
@@ -1347,7 +1380,7 @@ class _PrimsTSCandidateKernelBase:
         ):
             # K1 acquires METADATA before triggering K2. Load and MMA can
             # use those inputs before the bulk-acquire fence orders admission and publication.
-            if cutlass.const_expr(cfg.k_scale_load_role == "load"):
+            if cutlass.const_expr(cfg.uses_separate_scale_pipeline):
                 if (
                     warp_idx != self.task_warps.load.warp_idx
                     and warp_idx != self.task_warps.mma.warp_idx
@@ -1394,6 +1427,11 @@ class _PrimsTSCandidateKernelBase:
             if warp_idx == self.task_warps.padding.warp_idx:
                 tmem_ptr = cute.arch.retrieve_tmem_ptr(Float32, 16, tmem_ptr_smem)
                 cute.arch.dealloc_tmem(tmem_ptr, cfg.num_tmem_cols)
+
+        if cutlass.const_expr(cfg.cluster_q > 1):
+            # Peer CTAs may still complete DSMEM empty-barrier arrives into this CTA's SMEM.
+            prims.barrier_cluster_arrive()
+            prims.barrier_cluster_wait()
 
         self.finalize_output(gmem_out, smem_allocator)
 
@@ -1618,7 +1656,28 @@ class PrimsTSFP8MQASelectiveLogitsKernel(_PrimsTSCandidateKernelBase):
                 unroll_blocks, 1 << (tiling.num_kv_stages.bit_length() - 1)
             )
         self.num_sms = num_sms
+        overrides = {
+            name: value
+            for name in (
+                "cluster_q",
+                "early_store_reservation",
+                "inline_balanced",
+                "interleave_mma_scales",
+                "k_scale_load_role",
+                "pad_q_collectors",
+                "precompute_store_bounds",
+                "publish_buffer_bytes",
+                "publish_pipeline",
+                "scale_before_kv_wait",
+                "skip_popc",
+                "split_qw_pipelines",
+                "static_register_pool",
+                "warp_local_store",
+            )
+            if (value := getattr(tactic, name, None)) is not None
+        }
         self.cfg = AttnScoreConfig(
+            **overrides,
             uniform_query_weight=uniform_query_weight,
             epi_wg_kv=epi_wg_kv,
             epi_wg_q=epi_wg_q,
@@ -1629,41 +1688,16 @@ class PrimsTSFP8MQASelectiveLogitsKernel(_PrimsTSCandidateKernelBase):
             tmem_ld_width=tiling.tmem_ld_width,
             num_q_stages=tiling.num_q_stages,
             num_w_stages=tactic.num_w_stages if tactic is not None else None,
-            pad_q_collectors=(
-                tactic.pad_q_collectors
-                if tactic is not None and tactic.pad_q_collectors is not None
-                else False
-            ),
             num_kv_stages=tiling.num_kv_stages,
             num_umma_stages=tiling.num_umma_stages,
             count_segment_span=count_segment_span,
             banked_candidates=banked_candidates,
             buffered_store=tactic.buffered_store if tactic is not None else None,
-            skip_popc=(
-                tactic.skip_popc
-                if tactic is not None and tactic.skip_popc is not None
-                else False
-            ),
             store_warps_kv=tactic.store_warps_kv if tactic is not None else None,
             store_warps_q=tactic.store_warps_q if tactic is not None else None,
-            warp_local_store=(
-                tactic.warp_local_store
-                if tactic is not None and tactic.warp_local_store is not None
-                else False
-            ),
             global_pooled=global_pooled,
-            publish_pipeline=(
-                tactic.publish_pipeline
-                if tactic is not None and tactic.publish_pipeline is not None
-                else False
-            ),
             schedule_has_sentinel=schedule_has_sentinel,
             next_n=next_n,
-            publish_buffer_bytes=(
-                tactic.publish_buffer_bytes
-                if tactic is not None and tactic.publish_buffer_bytes is not None
-                else AttnScoreConfig.publish_buffer_bytes
-            ),
             pdl=pdl,
             split_kv=split_kv,
             causal_bounds=causal_bounds,
@@ -1676,26 +1710,6 @@ class PrimsTSFP8MQASelectiveLogitsKernel(_PrimsTSCandidateKernelBase):
             math_registers=math_registers,
             store_registers=store_registers,
             specialized_registers=specialized_registers,
-            split_qw_pipelines=(
-                tactic.split_qw_pipelines
-                if tactic is not None and tactic.split_qw_pipelines is not None
-                else AttnScoreConfig.split_qw_pipelines
-            ),
-            early_store_reservation=(
-                tactic.early_store_reservation
-                if tactic is not None and tactic.early_store_reservation is not None
-                else AttnScoreConfig.early_store_reservation
-            ),
-            precompute_store_bounds=(
-                tactic.precompute_store_bounds
-                if tactic is not None and tactic.precompute_store_bounds is not None
-                else AttnScoreConfig.precompute_store_bounds
-            ),
-            static_register_pool=(
-                tactic.static_register_pool
-                if tactic is not None and tactic.static_register_pool is not None
-                else AttnScoreConfig.static_register_pool
-            ),
             tile_kv=tile_kv,
             stage_unroll=(
                 tactic.stage_unroll
@@ -1706,11 +1720,6 @@ class PrimsTSFP8MQASelectiveLogitsKernel(_PrimsTSCandidateKernelBase):
             ),
             sched_mode=sched_mode,
             sched_reverse_q=sched_reverse_q,
-            inline_balanced=(
-                tactic.inline_balanced
-                if tactic is not None and tactic.inline_balanced is not None
-                else AttnScoreConfig.inline_balanced
-            ),
             page_size=phys_block_kv,
             query_interleaved=(
                 tactic.query_interleaved if tactic is not None else None
@@ -1720,32 +1729,13 @@ class PrimsTSFP8MQASelectiveLogitsKernel(_PrimsTSCandidateKernelBase):
             relu_alu_slot_period=(
                 (tactic.relu_alu_slot_period or 0) if tactic is not None else 0
             ),
-            scale_before_kv_wait=(
-                tactic.scale_before_kv_wait
-                if tactic is not None and tactic.scale_before_kv_wait is not None
-                else AttnScoreConfig.scale_before_kv_wait
-            ),
-            interleave_mma_scales=(
-                tactic.interleave_mma_scales
-                if tactic is not None and tactic.interleave_mma_scales is not None
-                else AttnScoreConfig.interleave_mma_scales
-            ),
-            k_scale_load_role=(
-                tactic.k_scale_load_role
-                if tactic is not None and tactic.k_scale_load_role is not None
-                else AttnScoreConfig.k_scale_load_role
-            ),
             num_scale_stages=(tactic.num_scale_stages if tactic is not None else None),
             weight_in_smem=(
                 tiling.tile_q * num_heads // epi_wg_q + num_heads >= math_registers
                 if requested_store is True and epi_wg_kv == 1
                 else None
             ),
-            store_warpgroup=(
-                tactic.store_warpgroup
-                if tactic is not None and tactic.store_warpgroup is not None
-                else store_warpgroup
-            ),
+            store_warpgroup=requested_store,
         )
         if self.cfg.num_count_segments != num_count_segments:
             # The caller's counts buffer fixes the count; the chosen topology

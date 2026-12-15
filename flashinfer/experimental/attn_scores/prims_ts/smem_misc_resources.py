@@ -48,6 +48,7 @@ from .gmem_meta_resources import (
     live_tile_end,
     packed_tile_origin,
 )
+from .ts_cluster import RuntimeClusterPipelineMixin, issue_clc_claim
 
 
 def _split_work_range(units: Int32, split: Int32, active: Int32) -> tuple[Int32, Int32]:
@@ -335,7 +336,7 @@ def warp_balanced_range(
 
 
 @dataclass(kw_only=True)
-class AttnScoreWorkQueue(WorkQueue):
+class AttnScoreWorkQueue(RuntimeClusterPipelineMixin, WorkQueue):
     """Static work queue; tile coordinate ``(tile, begin, end)``.
 
     Work assignment (``cfg.sched``, section 16 of the CLC note):
@@ -366,6 +367,22 @@ class AttnScoreWorkQueue(WorkQueue):
     item), which each task waits on before it advances (the MMA task on
     KV / Q, the math tasks on W / scores / accumulators, the store task on
     scores and, under CLC, on W). No task waits on a CLC barrier.
+
+    Clustered CLC barrier contract (``cfg.cluster_q > 1``): the one-stage
+    claim pipeline is built via TS ``create_pipeline`` from
+    ``create_clc_fetch_async_pipeline_cfg`` with
+    ``cta_layout_vmnk=(1, 1, cfg.cluster_q, 1)``,
+    ``consumer_group=CooperativeGroup(Thread, WARP_SIZE * cfg.cluster_q)``,
+    and ``runtime_cluster=cfg.fallback_cluster is not None``. One TS producer
+    op (:func:`issue_clc_claim`) runs on rank 0, acquiring the cluster-scoped
+    slot (arming every peer CTA's full barrier with ``expect_tx(16)`` up to
+    runtime ``cute.arch.cluster_size()``) and issuing multicast
+    ``clusterlaunchcontrol.try_cancel...multicast::cluster::all.b128``
+    (PTX ISA §9.7.15.18-19). Every CTA waits on its local full barrier,
+    decodes the 128-bit response via inherited TS
+    ``WorkQueue._decode_clc_response`` (including the async shared fence),
+    releases CTA 0's empty barrier, and maps ``first_cta_x + rank`` with the
+    runtime cluster max stage bound.
     """
 
     # NOTE: must sort field names alphabetically; each must write comment under 2 lines x 100 chars.
@@ -566,6 +583,18 @@ class AttnScoreWorkQueue(WorkQueue):
             return Int32(groups) * stage_multiple
         return (end + Int32(token_units - 1)) // Int32(token_units)
 
+    def _stage_sources(self):
+        uses_request_lengths = cutlass.const_expr(
+            self.request_lengths is not None
+            or (self.cfg.inline_balanced and self.schedule_meta is not None)
+        )
+        scans_rows = cutlass.const_expr(
+            not uses_request_lengths
+            and self.cfg.contiguous_kv
+            and (self.cfg.banked_candidates or cute.rank(self.schedule_meta.shape) == 1)
+        )
+        return uses_request_lengths, scans_rows
+
     @cute.jit
     def _num_tile_stages(
         self,
@@ -576,15 +605,7 @@ class AttnScoreWorkQueue(WorkQueue):
     ) -> Int32:
         units = Int32(0)
         token_units = self.cfg.mma_m * self.cfg.blocks_per_unit
-        uses_request_lengths = cutlass.const_expr(
-            self.request_lengths is not None
-            or (self.cfg.inline_balanced and self.schedule_meta is not None)
-        )
-        scans_rows = cutlass.const_expr(
-            not uses_request_lengths
-            and self.cfg.contiguous_kv
-            and (self.cfg.banked_candidates or cute.rank(self.schedule_meta.shape) == 1)
-        )
+        uses_request_lengths, scans_rows = self._stage_sources()
         groups_from_rows = cutlass.const_expr(
             stage_multiple > 1 and scans_rows and not self.cfg.packed_kv_origin
         )
@@ -820,6 +841,79 @@ class AttnScoreWorkQueue(WorkQueue):
         q, begin, end, ok, stage_end = self._clc_coords(i, valid)
         return self._publish(q, begin, end, ok, stage_end)
 
+    @cute.jit
+    def _cluster_stage_limit(self, q0: Int32, cluster_size: Int32) -> Int32:
+        """Maximum stage-unroll-aligned KV stages across ``[q0, q0 + cluster_size)``.
+
+        Uses a loop-free warp reduction over the runtime cluster's rows so ptxas
+        keeps cached math weights in uniform registers without an inner loop
+        backedge in the work-queue advance.
+        """
+        token_units = self.cfg.mma_m * self.cfg.blocks_per_unit
+        _, scans_rows = self._stage_sources()
+        if cutlass.const_expr(scans_rows and not self.cfg.packed_kv_origin):
+            lane = Int32(cute.arch.lane_idx())
+            first = cute.arch.make_warp_uniform(q0 * Int32(self.cfg.tile_q))
+            cluster_rows = cluster_size * Int32(self.cfg.tile_q)
+            rows = Int32(self.context_lens.shape[0])
+            live_end = cutlass.min(rows, self.num_tiles * Int32(self.cfg.tile_q))
+            chunks = cutlass.const_expr(
+                (self.cfg.cluster_q * self.cfg.tile_q + WARP_SIZE - 1) // WARP_SIZE
+            )
+            value = Int32(0)
+            for chunk in cutlass.range_constexpr(chunks):
+                row_off = Int32(chunk * WARP_SIZE) + lane
+                row = first + row_off
+                if (row_off < cluster_rows) & (row < live_end):
+                    value = cutlass.max(value, Int32(self.context_lens[row]))
+            end = cute.arch.warp_redux_sync(value, "max")
+            return self._round_stages(
+                end,
+                token_units,
+                self.cfg.stage_unroll,
+            )
+        limit = Int32(0)
+        for r in cutlass.range_constexpr(self.cfg.cluster_q):
+            if Int32(r) < cluster_size:
+                limit = cutlass.max(
+                    limit, self._num_tile_stages(q0 + Int32(r), self.cfg.stage_unroll)
+                )
+        return limit
+
+    @cute.jit
+    def _cluster_item(
+        self, tile: Int32, *, first_item: Constexpr[bool]
+    ) -> WorkTileInfo:
+        """Query-cluster item for contiguous query tiles ``[q0, q0 + cluster_size)``.
+
+        All CTAs compute the same cluster validity and take
+        ``max_{r in [0, cluster_size)} stages(q0 + r)`` so every CTA joins
+        every cluster KV multicast handshake in lockstep. On an odd/partial
+        tail tile or unequal causal partner lengths, shorter/padding CTAs
+        (``q >= num_tiles`` or shorter context) execute the same multicast
+        stages while their per-row ``[row_start, row_end)`` bounds mask
+        out-of-range keys and suppress publication.
+        """
+        rank = cute.arch.block_idx_in_cluster()
+        cluster_size = cute.arch.cluster_size()
+        q0 = tile - rank
+        stride = Int32(cute.arch.grid_dim()[0])
+        if cutlass.const_expr(first_item):
+            if cutlass.const_expr(self.cfg.reverse_q):
+                if q0 < self.num_tiles:
+                    q0 = q0 + ((self.num_tiles - Int32(1) - q0) // stride) * stride
+                else:
+                    q0 = Int32(-1)
+        else:
+            q0 = q0 - stride if cutlass.const_expr(self.cfg.reverse_q) else q0 + stride
+        cluster_valid = self._tile_in_grid(q0)
+        limit = Int32(0)
+        if cluster_valid:
+            limit = self._cluster_stage_limit(q0, cluster_size)
+        q = q0 + rank
+        self.cursor[0] = q
+        return self._work_tile(q, Int32(0), limit, cluster_valid)
+
     def _uses_query_stride(self) -> bool:
         cfg = self.cfg
         return (cfg.epi_wg_kv == 1 or cfg.banked_candidates) and not (
@@ -903,6 +997,31 @@ class AttnScoreWorkQueue(WorkQueue):
     # -- CLC exchange (load warp only) --------------------------------------
 
     @cute.jit
+    def _clc_cluster_coords(self, cta_base: Int32, is_valid):
+        """Map a cluster's first CTA id ``cta_base`` to this CTA's tile and cluster stage limit.
+
+        Uses runtime ``cute.arch.cluster_size()`` so coexisting preferred (4x1/8x1)
+        and fallback (2x1) clusters partition ``[0, grid_x)`` bijectively under
+        both forward and reverse Q traversal. In-grid padding clusters
+        (``q0 >= num_tiles``) keep ``ok = is_valid`` with ``stage_end = 0`` so
+        ``clc_claim_empty_at`` immediately advances to the next CLC claim rather
+        than exiting early while valid clusters remain in the queue.
+        """
+        rank = cute.arch.block_idx_in_cluster()
+        cluster_size = cute.arch.cluster_size()
+        grid_x = Int32(cute.arch.grid_dim()[0])
+        q0 = (
+            grid_x - cta_base - cluster_size
+            if cutlass.const_expr(self.cfg.reverse_q)
+            else cta_base
+        )
+        in_range = is_valid & (q0 >= Int32(0)) & (q0 < self.num_tiles)
+        stage_end = Int32(0)
+        if in_range:
+            stage_end = self._cluster_stage_limit(q0, cluster_size)
+        return q0 + rank, Int32(0), is_valid, stage_end
+
+    @cute.jit
     def _clc_step(self, issue, harvest) -> None:
         """Load warp. ``issue``: acquire the claim pipeline's slot, arm its
         full barrier (16 B) and send ``try_cancel`` into it. ``harvest``:
@@ -920,10 +1039,12 @@ class AttnScoreWorkQueue(WorkQueue):
             pst = pipeline.PipelineState(
                 1, Int32(0), Int32(0), Int32(1) ^ (count & Int32(1))
             )
-            self.claim_pipeline.producer_acquire(pst)
-            mbar = self.claim_pipeline.producer_get_barrier(pst)
-            with cute.arch.elect_one():
-                cute.arch.issue_clc_query(mbar, self.clc_slot)
+            issue_clc_claim(
+                self.claim_pipeline,
+                pst,
+                self.clc_slot,
+                clustered=cutlass.const_expr(self.cfg.cluster_q > 1),
+            )
         h = Int32(0)
         if issue:
             h = Int32(1)
@@ -935,20 +1056,26 @@ class AttnScoreWorkQueue(WorkQueue):
             )
             self.claim_pipeline.consumer_wait(cst)
             # Complete the response load before returning its slot to the producer.
-            response = prims.load_ext(
-                self.clc_slot,
-                dtype=cutlass.Int128,
-                order=prims.MemOrder.ACQUIRE,
-                scope=prims.MemScope.CTA,
-            )
-            m_idx = prims.clusterlaunchcontrol_query_cancel(
-                prims.ClusterLaunchControlQueryType.GET_FIRST_CTA_ID_X, response
-            )
-            is_valid = prims.clusterlaunchcontrol_query_cancel(
-                prims.ClusterLaunchControlQueryType.IS_CANCELED, response
-            )
+            if cutlass.const_expr(self.cfg.cluster_q > 1):
+                m_idx, _, _, is_valid = self._decode_clc_response(self.clc_slot)
+            else:
+                response = prims.load_ext(
+                    self.clc_slot,
+                    dtype=cutlass.Int128,
+                    order=prims.MemOrder.ACQUIRE,
+                    scope=prims.MemScope.CTA,
+                )
+                m_idx = prims.clusterlaunchcontrol_query_cancel(
+                    prims.ClusterLaunchControlQueryType.GET_FIRST_CTA_ID_X, response
+                )
+                is_valid = prims.clusterlaunchcontrol_query_cancel(
+                    prims.ClusterLaunchControlQueryType.IS_CANCELED, response
+                )
             self.claim_pipeline.consumer_release(cst)
-            q, begin, _, ok, stage_end = self._clc_coords(m_idx, is_valid)
+            if cutlass.const_expr(self.cfg.cluster_q > 1):
+                q, begin, ok, stage_end = self._clc_cluster_coords(m_idx, is_valid)
+            else:
+                q, begin, _, ok, stage_end = self._clc_coords(m_idx, is_valid)
             okw = Int32(0)
             if ok:
                 okw = Int32(1)
@@ -1160,7 +1287,15 @@ class AttnScoreWorkQueue(WorkQueue):
             # Item index (ring entry j is written at item j - 1) and claim count.
             self.ring_state[0] = Int32(0)
             self.ring_state[1] = Int32(0)
-            item = self._clc_item(cta, cutlass.Boolean(True))
+            if cutlass.const_expr(self.cfg.cluster_q > 1):
+                cta_base = cta - cute.arch.block_idx_in_cluster()
+                q, begin, ok, stage_end = self._clc_cluster_coords(
+                    cta_base, cutlass.Boolean(True)
+                )
+                self.cursor[0] = q
+                item = self._work_tile(q, begin, stage_end, ok)
+            else:
+                item = self._clc_item(cta, cutlass.Boolean(True))
         elif cutlass.const_expr(
             self.cfg.sched == "balanced" or self.schedule_meta is None
         ):
@@ -1178,19 +1313,22 @@ class AttnScoreWorkQueue(WorkQueue):
         elif cutlass.const_expr(self.cfg.prepared_sample_ranges):
             item = self._first_sample_item(cta)
         elif cutlass.const_expr(self.cfg.sched == "grid_stride"):
-            if cutlass.const_expr(
-                self.cfg.banked_candidates and self.cfg.kv_splits > 1
-            ):
-                self.ring_state[0] = cta
-            if cutlass.const_expr(self._uses_query_stride()):
-                tile = (
-                    self.num_tiles - 1 - cta
-                    if cutlass.const_expr(self.cfg.reverse_q)
-                    else cta
-                )
-                item = self._query_tile_item(tile, first_item=True)
+            if cutlass.const_expr(self.cfg.cluster_q > 1):
+                item = self._cluster_item(cta, first_item=True)
             else:
-                item = self._stride_item(cta)
+                if cutlass.const_expr(
+                    self.cfg.banked_candidates and self.cfg.kv_splits > 1
+                ):
+                    self.ring_state[0] = cta
+                if cutlass.const_expr(self._uses_query_stride()):
+                    tile = (
+                        self.num_tiles - 1 - cta
+                        if cutlass.const_expr(self.cfg.reverse_q)
+                        else cta
+                    )
+                    item = self._query_tile_item(tile, first_item=True)
+                else:
+                    item = self._stride_item(cta)
         return item
 
     @consumer_work(
@@ -1235,13 +1373,19 @@ class AttnScoreWorkQueue(WorkQueue):
                 order=prims.MemOrder.ACQUIRE,
                 scope=prims.MemScope.CTA,
             )
-            item = self._publish(
-                entry[0],
-                entry[1],
-                self._work_units(entry[2]),
-                entry[3] != Int32(0),
-                entry[2],
-            )
+            if cutlass.const_expr(self.cfg.cluster_q > 1):
+                self.cursor[0] = entry[0]
+                item = self._work_tile(
+                    entry[0], entry[1], entry[2], entry[3] != Int32(0)
+                )
+            else:
+                item = self._publish(
+                    entry[0],
+                    entry[1],
+                    self._work_units(entry[2]),
+                    entry[3] != Int32(0),
+                    entry[2],
+                )
             self.ring_pipeline.consumer_release(cst)
         elif cutlass.const_expr(self.cfg.sched == "balanced"):
             begin = self.cursor[2]
@@ -1272,7 +1416,9 @@ class AttnScoreWorkQueue(WorkQueue):
         elif cutlass.const_expr(self.cfg.prepared_sample_ranges):
             item = self._next_sample_item(q)
         elif cutlass.const_expr(self.cfg.sched == "grid_stride"):
-            if cutlass.const_expr(self._uses_query_stride()):
+            if cutlass.const_expr(self.cfg.cluster_q > 1):
+                item = self._cluster_item(q, first_item=False)
+            elif cutlass.const_expr(self._uses_query_stride()):
                 stride = Int32(cute.arch.grid_dim()[0])
                 next_q = (
                     q - stride if cutlass.const_expr(self.cfg.reverse_q) else q + stride

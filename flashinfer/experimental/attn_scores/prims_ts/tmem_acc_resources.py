@@ -236,7 +236,7 @@ class TmemAccResource(MemoryResource):
 
     def get_smem_requirements(self) -> list:
         # MMA-owned scales share accumulator full/empty barriers.
-        if self.cfg.k_scale_load_role == "load":
+        if self.cfg.uses_separate_scale_pipeline:
             return []
         return self.sf_k.get_smem_requirements()
 
@@ -461,7 +461,7 @@ class TmemAccResource(MemoryResource):
     def _load_stage_scales(self, stage_info: StageInfo):
         cfg = self.cfg
         per_block = cfg.eager_scales_per_block
-        if cutlass.const_expr(cfg.k_scale_load_role == "load"):
+        if cutlass.const_expr(cfg.uses_separate_scale_pipeline):
             return cutlass.vector.full(
                 [cfg.blocks_per_epi_wg * per_block], 0.0, Float32
             )

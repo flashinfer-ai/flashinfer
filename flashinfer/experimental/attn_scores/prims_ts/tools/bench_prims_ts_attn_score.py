@@ -329,6 +329,7 @@ def preview_cell(
         one_wave_fits,
         pool_pages,
         prefill_binding_for,
+        prefill_offers,
         resolve_decode_offer,
         resolve_decode_plan,
         resolve_prefill_plan,
@@ -350,7 +351,8 @@ def preview_cell(
         uniform_query_weight=uniform_query_weight,
     )
     raw_table = Path(path).read_bytes()
-    tactics = shortlist(key, parse_shortlists(json.loads(raw_table)))
+    parsed = parse_shortlists(json.loads(raw_table))
+    tactics = shortlist(key, parsed)
     if not tactics:
         raise ValueError(f"the draft shortlist has no cell for {key}")
     if next_n is not None:
@@ -384,6 +386,7 @@ def preview_cell(
             compression_ratio=compression_ratio,
             uniform_query_weight=uniform_query_weight,
         )
+        tactics = prefill_offers(binding, table=parsed)
     records, rejected = [], []
 
     def bind(tactic, index, *, arm=None, overrides=None):
@@ -945,6 +948,26 @@ def _request_offsets(args):
     return [request * args.kv_len for request in range(args.batch)]
 
 
+def _prefill_binding(args, target, rows, keys, capacity):
+    from flashinfer.experimental.attn_scores.prims_ts.attn_score_plans import (
+        prefill_binding_for,
+    )
+
+    return prefill_binding_for(
+        target,
+        heads=args.num_heads,
+        rows=rows,
+        keys=keys,
+        top_k=args.top_k,
+        math_mode=args.math_mode,
+        compression_ratio=_decode_compression_ratio(args),
+        capacity=capacity,
+        uniform_query_weight=bool(
+            getattr(args, "uniform_query_weight", _implicit_head_weights(args))
+        ),
+    )
+
+
 class ConfigResolver:
     """Resolve one arm's K2 config, tactic and stage plan before any compilation.
 
@@ -1141,23 +1164,12 @@ class ConfigResolver:
         values (stage unroll, stages) match the wrapper's.
         """
         from flashinfer.experimental.attn_scores.prims_ts.attn_score_plans import (
-            prefill_binding_for,
             prefill_offers,
             resolve_prefill_plan,
         )
 
         args = self.args
-        binding = prefill_binding_for(
-            target,
-            heads=args.num_heads,
-            rows=rows,
-            keys=keys,
-            top_k=args.top_k,
-            math_mode=args.math_mode,
-            compression_ratio=_decode_compression_ratio(args),
-            capacity=capacity,
-            uniform_query_weight=bool(getattr(args, "uniform_query_weight", False)),
-        )
+        binding = _prefill_binding(args, target, rows, keys, capacity)
         public = {
             field.name: getattr(args, field.name, None)
             for field in dataclasses.fields(AttnScoreTactic)
@@ -1194,6 +1206,8 @@ class ConfigResolver:
 
         args, sms = self.args, self.sms
         target = AttnScoreArchitectures.targets[self.arch]
+        if sms and sms != target.num_sms:
+            target = dataclasses.replace(target, num_sms=sms)
         rows, keys = args.batch * args.query_rows, args.batch * args.kv_len
         capacity = args.capacity or self.prefill_capacity(
             args.num_heads, args.top_k, keys
@@ -1458,6 +1472,51 @@ def resolve_configs(args, arch, sms):
     return ConfigResolver(args, arch, sms).resolve()
 
 
+def _print_prefill_autotune_offers(args, arch, sms):
+    """Print distinct K2 autotune offers for a contiguous single-batch prefill shape."""
+    if _decode_route(args) or args.batch != 1:
+        return
+    from flashinfer.experimental.attn_scores.prims_ts.attn_score_plans import (
+        table_prefill_choices,
+    )
+
+    target = AttnScoreArchitectures.targets[arch]
+    if sms and sms != target.num_sms:
+        target = dataclasses.replace(target, num_sms=sms)
+    binding = _prefill_binding(
+        args, target, args.query_rows, args.kv_len, args.capacity
+    )
+    try:
+        choices = table_prefill_choices(**vars(binding), pdl=True, allow_outside=True)
+    except TacticRejected:
+        return
+    if not choices:
+        return
+    distinct = {}
+    for plan, (index, cfg) in choices.items():
+        key = (cfg, plan.partitions, plan.raw_segments, plan.kv_per_work_item)
+        if key not in distinct or index < distinct[key][0]:
+            distinct[key] = (index, plan, cfg)
+    ordered = sorted(distinct.values(), key=lambda item: item[0])
+    print(
+        f"\nPrefill K2 autotune offers ({len(ordered)} distinct K2 configs across "
+        f"{len(choices)} offers; offer 0 = cold default):"
+    )
+    for index, plan, cfg in ordered:
+        tag = (
+            " (default)" if index == 0 else (" (cluster)" if cfg.cluster_q > 1 else "")
+        )
+        fb = f" fallback={cfg.fallback_cluster}" if cfg.fallback_cluster else ""
+        print(
+            f"  tactic {index:2d}{tag}: cluster_q={cfg.cluster_q} "
+            f"preferred={cfg.preferred_cluster}{fb} sched={cfg.sched} "
+            f"tile=({cfg.tile_q},{cfg.tile_kv}) "
+            f"stages=(q{cfg.num_q_stages},kv{cfg.num_kv_stages},u{cfg.num_umma_stages}) "
+            f"tmem_ld={cfg.tmem_ld_wait}/{cfg.tmem_ld_width} "
+            f"alu={cfg.relu_alu_count}/{cfg.relu_alu_period} wi={plan.kv_per_work_item}"
+        )
+
+
 def list_config(args):
     """Print the resolved configs of every arm without compiling."""
     print(f"CPU resolution for {args.gpu_arch}, {args.num_sms} SMs")
@@ -1474,6 +1533,7 @@ def list_config(args):
     ConfigTables(
         dispatch, {label: config[2] for label, config in configs.items()}
     ).print()
+    _print_prefill_autotune_offers(args, args.gpu_arch, args.num_sms)
     _print_skipped(skipped)
     _print_same_as(arms)
     plans = {}
@@ -6098,6 +6158,7 @@ def main(argv=None):
         if args.list_config:
             if args.kernel == "chain":
                 print("Public plans resolve on the device. Autotune:", args.autotune)
+                _print_prefill_autotune_offers(args, args.gpu_arch, args.num_sms)
             else:
                 (list_sample_config if args.kernel == "sample" else list_config)(args)
             return

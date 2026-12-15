@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from dataclasses import InitVar, dataclass, fields, replace
+from functools import cache
 from operator import attrgetter
 from typing import TYPE_CHECKING
 
@@ -785,22 +786,12 @@ def prefill_binding_for(
     )
 
 
-def prefill_offers(binding):
-    """The band's packaged offers in rank order; none outside the envelope."""
-    from .attn_score_shortlists import shortlist
-
-    shape = BindingShape(
-        arch=binding.arch.name,
-        uniform_query_weight=binding.uniform_query_weight,
-        num_sms=binding.arch.num_sms,
-        heads=binding.heads,
-        head_dim=128,
-        rows=binding.rows,
-        keys=binding.keys,
-        top_k=binding.top_k,
-        math_mode=binding.math_mode,
+def prefill_offers(binding, *, table=None):
+    """The band's packaged offers in rank order, plus eligible cluster offers."""
+    tactics, _ = _prefill_table(
+        **vars(binding), pdl=True, allow_outside=True, table=table
     )
-    return shortlist(shape.band(allow_outside=True))
+    return tactics
 
 
 def resolve_prefill_plan(binding, *, index=0, records=None):
@@ -869,6 +860,70 @@ _PREFILL_RELU_RATIO_FIELDS = (
     "relu_alu_slot_period",
 )
 
+_PREFILL_CLUSTER_Q_OFFER = 4
+
+
+def _prefill_cluster_offer_eligible(cfg, rows, num_sms):
+    """Structural eligibility for an appended preferred-4x1/fallback-2x1 prefill offer.
+
+    Mirrors the contiguous, non-pooled, single-stream, split_kv=1 contract of
+    cluster_q > 1 and requires at least one full SM wave of query tiles so
+    clusters fill resident SMs without under-filling a wave.
+    """
+    if not (
+        cfg.contiguous_kv
+        and cfg.tile_q > 1
+        and cfg.kv_splits == 1
+        and cfg.banked_candidates
+        and not cfg.global_pooled
+        and not cfg.has_store_wg
+        and not cfg.prepared_sample_ranges
+        and cfg.cta_shards is None
+        and not cfg.packed_kv_origin
+        and cfg.epi_wg_kv == 1
+        and cfg.cluster_q == 1
+    ):
+        return False
+    query_tiles = (rows + cfg.tile_q - 1) // cfg.tile_q
+    return query_tiles >= max(_PREFILL_CLUSTER_Q_OFFER, num_sms)
+
+
+def _append_prefill_cluster_offers(tactics, bind, rows, num_sms):
+    """Append structurally eligible preferred-4x1/fallback-2x1 grid_stride offers.
+
+    Existing offers and offer 0 (cold default) stay in place; each distinct K1
+    block in the band pairs with its first structurally eligible K2 offer with
+    cluster_q=4 and grid_stride scheduling.
+    """
+    from .attn_score_shortlists import offer_key
+
+    seen = {offer_key(record) for record in tactics}
+    seen_k1 = set()
+    appended = []
+    for index, record in enumerate(tactics):
+        k1 = {name: record[name] for name in ("route", "k1_sample") if name in record}
+        k1_key = offer_key(k1)
+        if k1_key in seen_k1:
+            continue
+        try:
+            _, cfg = bind(index)
+        except TacticRejected:
+            continue
+        if not _prefill_cluster_offer_eligible(cfg, rows, num_sms):
+            continue
+        seen_k1.add(k1_key)
+        k2_block = {
+            **record.get("k2_candidate", {}),
+            "cluster_q": _PREFILL_CLUSTER_Q_OFFER,
+            "sched_mode": "grid_stride",
+        }
+        candidate = {**k1, "k2_candidate": k2_block}
+        key = offer_key(candidate)
+        if key not in seen:
+            seen.add(key)
+            appended.append(candidate)
+    return (*tactics, *appended) if appended else tactics
+
 
 def prefill_mixed_incumbent(cfg, incumbent, work_item, incumbent_work_item):
     """Return the mixed kernel when the FMA-only offer reuses the incumbent."""
@@ -878,7 +933,7 @@ def prefill_mixed_incumbent(cfg, incumbent, work_item, incumbent_work_item):
     return cfg if replace(cfg, **ratio) == incumbent else None
 
 
-def table_prefill_choices(
+def _prefill_table(
     arch,
     *,
     heads,
@@ -892,41 +947,37 @@ def table_prefill_choices(
     qkv_dtype="fp8",
     num_sms=None,
     incumbent=None,
-    indices=None,
     allow_outside=False,
-    sampler_identity=None,
     records=None,
     uniform_query_weight=None,
+    table=None,
 ):
-    from flashinfer.experimental.attn_scores.prims_ts.sample.attn_score_tactics import (
-        SamplerTactic,
-    )
-
     from .attn_score_shortlists import shortlist
+    from .sample.attn_score_tactics import SamplerTactic
 
     num_sms = num_sms or arch.num_sms
     if uniform_query_weight is None:
         uniform_query_weight = bool(
             incumbent is not None and incumbent[0].uniform_query_weight
         )
-    shape = BindingShape(
-        arch=arch.name,
-        uniform_query_weight=uniform_query_weight,
-        num_sms=num_sms,
-        heads=heads,
-        head_dim=128,
-        rows=rows,
-        keys=keys,
-        top_k=top_k,
-        math_mode=math_mode,
-    )
-    tactics = (
-        shortlist(shape.band(qkv_dtype=qkv_dtype, allow_outside=allow_outside))
-        if records is None
-        else records
-    )
+    tactics = records
+    if records is None:
+        shape = BindingShape(
+            arch=arch.name,
+            uniform_query_weight=uniform_query_weight,
+            num_sms=num_sms,
+            heads=heads,
+            head_dim=128,
+            rows=rows,
+            keys=keys,
+            top_k=top_k,
+            math_mode=math_mode,
+        )
+        tactics = shortlist(
+            shape.band(qkv_dtype=qkv_dtype, allow_outside=allow_outside), table
+        )
     if not tactics:
-        return {}
+        return tactics, None
     if incumbent is None:
         incumbent = prefill_dispatch_config(
             heads,
@@ -946,7 +997,10 @@ def table_prefill_choices(
     if uniform_query_weight and not base.uniform_query_weight:
         base = replace(base, uniform_query_weight=True)
 
-    def bind(record):
+    # Cluster eligibility probes the same indices as serving; new records only append.
+    @cache
+    def bind(index):
+        record = tactics[index]
         sampler = None
         if options := record.get("k1_sample"):
             sampler = SamplerTactic(backend="primsts", **options)
@@ -985,20 +1039,24 @@ def table_prefill_choices(
             choice = replace(choice, tactic=replace(choice.tactic, **ratio))
         return replace(choice, sampler=sampler), cfg
 
-    def identify(choice):
-        return (
-            choice.sampler
-            if sampler_identity is None
-            else sampler_identity(choice.sampler)
-        )
+    if records is None and not base.packed_kv_origin:
+        tactics = _append_prefill_cluster_offers(tactics, bind, rows, num_sms)
+    return tactics, bind
 
+
+def table_prefill_choices(arch, *, indices=None, sampler_identity=None, **options):
+    tactics, bind = _prefill_table(arch, **options)
+    if not tactics:
+        return {}
     choices = {}
-    for index, record in enumerate(tactics):
+    for index in range(len(tactics)):
         if indices is not None and index not in indices:
             continue
         try:
-            choice, cfg = bind(record)
-            sampler = identify(choice)
+            choice, cfg = bind(index)
+            sampler = choice.sampler
+            if sampler_identity is not None:
+                sampler = sampler_identity(sampler)
         except TacticRejected:
             # The first tactic that binds this shape serves it.
             continue
@@ -1045,7 +1103,11 @@ def bind_prefill_offer(
     pooled = tactic.store_warpgroup is True
     split = prefill_binding.kv_parts(rows, tactic.tile_q, num_sms)
     if not pooled:
-        split = 1 if streams > 1 else min(split, max_partitions // 4)
+        split = (
+            1
+            if streams > 1 or tactic.cluster_q not in (None, 1)
+            else min(split, max_partitions // 4)
+        )
     plan = CandidatePlan(
         epi_wg_kv=streams,
         split_kv=split,

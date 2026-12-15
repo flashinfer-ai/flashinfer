@@ -342,7 +342,7 @@ def _create_tasks(
     def stream_accs(stream: int) -> list[TmemAccResource]:
         return [accs[bank * streams + stream] for bank in range(banks)]
 
-    load_scales = cfg.k_scale_load_role == "load"
+    load_scales = cfg.uses_separate_scale_pipeline
     interleave_scales = (
         cfg.interleave_mma_scales
         and streams == 1

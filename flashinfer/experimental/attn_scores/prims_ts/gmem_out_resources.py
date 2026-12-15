@@ -287,6 +287,7 @@ class GmemThrowawayOutResource(MemoryResource):
         return (
             self.cfg.banked_candidates
             and self.cfg.contiguous_kv
+            and self.cfg.cluster_q == 1
             and isinstance(rows, int)
             and rows % self.cfg.tile_q == 0
         )
@@ -1297,7 +1298,7 @@ class GmemThrowawayOutResource(MemoryResource):
         fragment. ``scales`` is the load ring's block scale, or the stage's
         MMA-owned scale vector."""
         scale = scales
-        if cutlass.const_expr(self.cfg.k_scale_load_role != "load"):
+        if cutlass.const_expr(not self.cfg.uses_separate_scale_pipeline):
             scale = scales[local]
         self._reduce_block(
             stage_info,

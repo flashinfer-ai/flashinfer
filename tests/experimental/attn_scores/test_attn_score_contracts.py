@@ -1611,3 +1611,56 @@ def test_qwen38_uniform_query_weight_resolution_and_conflicts():
         flashinfer.FP8MQATopKWrapper(
             backend="cutedsl", uniform_query_weight=True, **qwen_common
         )
+
+
+def test_cluster_q_contract_validation_and_default_identity():
+    """The default ABI stays unchanged; runtime fallback must not alias static 2x1."""
+    from flashinfer.experimental.attn_scores.prims_ts.attn_score_config import (
+        AttnScoreArchitectures,
+        TacticRejected,
+    )
+    from flashinfer.experimental.attn_scores.prims_ts.attn_score_plans import (
+        prefill_binding_for,
+    )
+
+    base, _ = prefill_binding_for(
+        AttnScoreArchitectures.default,
+        heads=64,
+        rows=8192,
+        keys=8192,
+        top_k=512,
+        math_mode="relu_fast",
+        compression_ratio=4,
+    ).incumbent
+    assert "cluster_q" not in base.cache_fields()
+    for size in (2, 4, 8):
+        cfg = replace(base, cluster_q=size)
+        assert cfg.cache_fields()["cluster_q"] == size
+        assert cfg.preferred_cluster == (size, 1, 1)
+        assert cfg.fallback_cluster == (None if size == 2 else (2, 1, 1))
+    with pytest.raises(TacticRejected, match="cluster_q must be"):
+        replace(base, cluster_q=3)
+    with pytest.raises(TacticRejected, match="contiguous prefill"):
+        replace(base, cluster_q=4, page_size=64, next_n=1, tile_q=1, epi_wg_q=1)
+    with pytest.raises(TacticRejected, match="non-pooled split_kv=1"):
+        replace(base, cluster_q=4, split_kv=2)
+    with pytest.raises(TacticRejected, match="non-pooled split_kv=1"):
+        replace(base, cluster_q=4, packed_kv_origin=True)
+
+
+def test_prefill_cluster_offer_requires_a_full_wave(capsys):
+    """The listing must preserve the default and omit underfilled clusters."""
+    from flashinfer.experimental.attn_scores.prims_ts.tools.bench_prims_ts_attn_score import (
+        main,
+    )
+
+    flags = shlex.split(
+        "--preset prefill --kernel candidate --num-heads 64 "
+        "--kv-len 8192 --head-weights implicit --list-config"
+    )
+    main([*flags, "--query-rows", "8192"])
+    listing = capsys.readouterr().out
+    assert "(default): cluster_q=1" in listing
+    assert "(cluster): cluster_q=4" in listing
+    main([*flags, "--query-rows", "512"])
+    assert "(cluster)" not in capsys.readouterr().out

@@ -123,7 +123,7 @@ class SmemOutResource(MemoryResource):
         MMA-owned scale vector."""
         cfg = self.cfg
         scale = scales
-        if cutlass.const_expr(cfg.k_scale_load_role != "load"):
+        if cutlass.const_expr(not cfg.uses_separate_scale_pipeline):
             per_block = cfg.eager_scales_per_block
             if cutlass.const_expr(per_block == 1):
                 scale = scales[local]
@@ -609,7 +609,7 @@ class SmemThrowawayOutResource(MemoryResource):
         ``scales`` is the load ring's block scale, or the stage's MMA-owned
         scale vector."""
         scale = scales
-        if cutlass.const_expr(self.cfg.k_scale_load_role != "load"):
+        if cutlass.const_expr(not self.cfg.uses_separate_scale_pipeline):
             scale = scales[local]
         self._reduce_block(
             stage_info,

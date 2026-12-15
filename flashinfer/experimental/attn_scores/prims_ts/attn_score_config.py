@@ -141,6 +141,11 @@ def score_config_dict(config):
     return values
 
 
+def validate_cluster_q(size: int) -> None:
+    if type(size) is not int or size not in (1, 2, 4, 8):
+        raise TacticRejected("cluster_q must be 1, 2, 4 or 8")
+
+
 def _tactic_field(default=MISSING, *, repr=True, tunable=True):
     """Declare a config field that also accepts a sparse tactic override."""
     metadata = {"tactic_override": True}
@@ -212,6 +217,8 @@ class AttnScoreConfig:
     CANDIDATE_REGISTERS: ClassVar[Tuple[int, int, int]] = (168, 152, 24)
     # Next-item ring depth; fixed at 2, distinct from the single CLC claim-response slot.
     clc_stages: int = 2
+    # CTAs per query cluster (1, 2, 4 or 8); >1 multicasts K across adjacent tiles.
+    cluster_q: int = _tactic_field(1)
     # Static KV shards per query tile. Each shard launches one CTA.
     cta_shards: Optional[int] = _tactic_field(None)
     # Minimum intended K2 residency for the static shard layout.
@@ -348,6 +355,7 @@ class AttnScoreConfig:
             "mma_m",
             "buffered_store",
             "clc_stages",
+            "cluster_q",
             "cta_shards",
             "ctas_per_sm",
             "early_store_reservation",
@@ -424,6 +432,8 @@ class AttnScoreConfig:
         config = score_config_dict(self)
         if not self.packed_kv_origin:
             del config["packed_kv_origin"]
+        if self.cluster_q == 1:
+            del config["cluster_q"]
         return config
 
     @staticmethod
@@ -525,20 +535,21 @@ class AttnScoreConfig:
                 "split_kv must be a power-of-two integer or one of "
                 f"{self.SPLIT_KV_OPTIONS}; got {self.split_kv!r}"
             )
+        validate_cluster_q(self.cluster_q)
         if type(self.interleave_mma_scales) is not bool:
             raise TacticRejected("interleave_mma_scales must be boolean")
         if type(self.skip_popc) is not bool:
             raise TacticRejected("skip_popc must be boolean")
         if type(self.scale_before_kv_wait) is not bool:
             raise TacticRejected("scale_before_kv_wait must be boolean")
-        if self.k_scale_load_role == "load":
-            # MMA issue ordering does not apply to the independent scale task.
+        if self.uses_separate_scale_pipeline:
+            # MMA issue ordering does not apply to the independent scale pipeline.
             object.__setattr__(self, "interleave_mma_scales", False)
             object.__setattr__(self, "scale_before_kv_wait", False)
         if type(self.pad_q_collectors) is not bool:
             raise TacticRejected("pad_q_collectors must be boolean")
         if self.num_scale_stages is not None:
-            if self.k_scale_load_role != "load":
+            if not self.uses_separate_scale_pipeline:
                 raise TacticRejected(
                     "num_scale_stages requires k_scale_load_role='load'"
                 )
@@ -882,8 +893,29 @@ class AttnScoreConfig:
             self._validate_shard_layout()
         elif self.ctas_per_sm is not None:
             raise TacticRejected("ctas_per_sm requires cta_shards")
+        if self.cluster_q > 1:
+            if not self.contiguous_kv or self.tile_q == 1:
+                raise TacticRejected(
+                    "cluster_q > 1 requires contiguous prefill query tiles"
+                )
+            if self.sched not in ("grid_stride", "clc"):
+                raise TacticRejected(
+                    "cluster_q > 1 requires grid_stride or clc scheduling; "
+                    f"{self.sched!r} has no cluster work handshake"
+                )
+            if (
+                self.kv_splits != 1
+                or self.global_pooled
+                or self.prepared_sample_ranges
+                or self.packed_kv_origin
+                or self.epi_wg_kv != 1
+            ):
+                raise TacticRejected(
+                    "cluster_q > 1 requires non-pooled split_kv=1 single-stream "
+                    "contiguous prefill"
+                )
         self._validate_register_split()
-        if self.k_scale_load_role == "load" and self.smem_bytes > self.smem_capacity:
+        if self.uses_separate_scale_pipeline and self.smem_bytes > self.smem_capacity:
             raise ScaleLoadSmemBudgetError(
                 f"num_scale_stages={self.resolved_num_scale_stages} with "
                 f"num_kv_stages={self.num_kv_stages} needs {self.smem_bytes} shared "
@@ -1164,11 +1196,26 @@ class AttnScoreConfig:
         return self.num_q_stages if self.num_w_stages is None else self.num_w_stages
 
     @property
+    def preferred_cluster(self) -> Tuple[int, int, int]:
+        """Preferred launch cluster shape along adjacent query tiles."""
+        return (self.cluster_q, 1, 1)
+
+    @property
+    def fallback_cluster(self) -> Optional[Tuple[int, int, int]]:
+        """Coexisting 2x1 fallback cluster when preferred cluster_q > 2 cannot fit a GPC."""
+        return (2, 1, 1) if self.cluster_q > 2 else None
+
+    @property
+    def uses_separate_scale_pipeline(self) -> bool:
+        """Whether K scales use their own TMA-async pipeline instead of the accumulator barrier."""
+        return self.k_scale_load_role == "load"
+
+    @property
     def resolved_num_scale_stages(self) -> int:
-        """Load role defaults to four stages rounded up to whole accumulator banks."""
+        """Load role defaults to four stages; MMA-owned scales match accumulator stages."""
         if self.num_scale_stages is not None:
             return self.num_scale_stages
-        if self.k_scale_load_role == "load":
+        if self.uses_separate_scale_pipeline:
             banks = self.accumulator_banks
             return ((4 + banks - 1) // banks) * banks
         return self.num_umma_stages
@@ -1196,7 +1243,7 @@ class AttnScoreConfig:
             + self.num_kv_ring_stages
             + self.epi_wg_kv * self.num_umma_stages
         )
-        if self.k_scale_load_role == "load":
+        if self.uses_separate_scale_pipeline:
             stages += self.epi_wg_kv * self.resolved_num_scale_stages
         data = q + w + kv + scales + Int64.width // 8
         if self.has_store_wg:
@@ -1481,6 +1528,7 @@ class AttnScoreConfig:
             for f in fields(self)
             if f.name not in readable
             and f.name not in ("store_warps_kv", "store_warps_q")
+            and (f.name != "cluster_q" or getattr(self, f.name) != 1)
             and (
                 f.name not in ("cta_shards", "ctas_per_sm")
                 or getattr(self, f.name) is not None
@@ -1547,7 +1595,7 @@ class AttnScoreConfig:
             if self.banked_candidates
             else "segmented",
         ]
-        if self.k_scale_load_role == "load":
+        if self.uses_separate_scale_pipeline:
             parts.append(f"ksl{self.resolved_num_scale_stages}")
         if self.has_store_wg:
             parts.append("storewarp")

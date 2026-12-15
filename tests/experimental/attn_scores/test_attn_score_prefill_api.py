@@ -7,6 +7,7 @@ optionally capture and replay) and checks the returned indices against an
 FP32 reference, the error bits, or the resolved backend.
 """
 
+import os
 import weakref
 from dataclasses import replace
 
@@ -20,6 +21,7 @@ from tests.experimental.attn_scores.attn_score_reference import (
     prefill_case,
     reference_scores,
     requires_cutedsl_topk,
+    requires_packaged_shortlist,
     requires_sm100f,
 )
 
@@ -793,3 +795,138 @@ def test_qwen38_primsts_auto_enables_uniform_query_weight():
     )
     with pytest.raises(ValueError, match="uniform_query_weight=True"):
         wrapper.run(case.q, case.weights, case.keys, k_scale=case.key_scales)
+
+
+def _run_prefill_config_oracle(monkeypatch, heads, k2, k1=None, *, fallback=False):
+    """Check the requested stages, an odd tail, unequal causal partners and empty work."""
+    from flashinfer.experimental.attn_scores.prims_ts import AttnScoreTactic, use_tactic
+    from flashinfer.experimental.attn_scores.prims_ts.attn_score_config import (
+        AttnScoreConfig,
+    )
+    from flashinfer.experimental.attn_scores.prims_ts.sample.attn_score_tactics import (
+        SamplerTactic,
+    )
+
+    if fallback:
+        # Keep the wider pipeline but launch 2x1. Never reuse a preferred-size binary.
+        assert k2["cluster_q"] in (4, 8)
+        fields = AttnScoreConfig.cache_fields
+        monkeypatch.setattr(
+            AttnScoreConfig,
+            "preferred_cluster",
+            property(lambda cfg: cfg.fallback_cluster or (cfg.cluster_q, 1, 1)),
+        )
+        monkeypatch.setattr(
+            AttnScoreConfig,
+            "cache_fields",
+            lambda cfg: {**fields(cfg), "_forced_fallback": 2}
+            if cfg.cluster_q > 2
+            else fields(cfg),
+        )
+
+    sms = torch.cuda.get_device_properties(
+        torch.cuda.current_device()
+    ).multi_processor_count
+    # H64 goes beyond one wave; the wider H8 query tile needs only a partial cluster.
+    rows = ((sms + 1) | 1) * 4 if heads == 64 else 5 * (256 // heads)
+    case = prefill_case(rows, 16384 if k1 else 8192, heads, compression_ratio=4)
+    sampler = SamplerTactic(**k1) if k1 else None
+    with use_tactic(AttnScoreTactic(**k2) if k2 else None, sampler=sampler):
+        wrapper = make_wrapper("primsts", case)
+        check_result(wrapper, run_eager(wrapper, case), case)
+        engine = wrapper._capacity_plan._engine
+        cfg = engine._candidate_config
+        for field, value in k2.items():
+            if field == "sched_mode":
+                assert cfg.sched == value
+            elif field == "kv_per_work_item":
+                assert dict(engine.stages)["K2"].arguments.args[-1] == value
+            elif hasattr(cfg, field):
+                assert getattr(cfg, field) == value, field
+        for field, value in (k1 or {}).items():
+            if field in engine.sampler_config:
+                assert engine.sampler_config[field] == value, field
+            else:
+                assert getattr(engine.sampler_tactic, field) == value, field
+        graph, indices = capture_prefill(wrapper, case)
+        # The first tile ends at 512 compressed keys; its partner needs another stage.
+        case.kv_indptr[-1] = rows + 2048 - cfg.tile_q
+        graph.replay()
+        check_result(wrapper, indices, case)
+        for active in (3, 0):
+            case.qo_indptr[-1] = case.kv_indptr[-1] = active
+            graph.replay()
+            assert wrapper.error.item() == wrapper.repair_error.item() == 0
+            assert torch.all(indices[: active or rows] == -1)
+
+
+@pytest.mark.parametrize(
+    "sched_mode, cluster_q, fallback",
+    [
+        ("grid_stride", 2, False),
+        ("grid_stride", 4, False),
+        ("grid_stride", 4, True),
+        ("clc", 8, False),
+        ("clc", 8, True),
+    ],
+)
+def test_cluster_sched_matrix_matches_reference(
+    monkeypatch, sched_mode, cluster_q, fallback
+):
+    """Static multicast and both runtime schedulers must work with partial clusters."""
+    k2 = dict(sched_mode=sched_mode, cluster_q=cluster_q)
+    _run_prefill_config_oracle(monkeypatch, 64, k2, fallback=fallback)
+
+
+def test_forced_config_matches_reference(monkeypatch):
+    """Override K1/K2 with FLASHINFER_ATTN_SCORE_FORCE_CONFIG, e.g. k2.cluster_q=4,k1.num_kv_stages=2.
+
+    FLASHINFER_ATTN_SCORE_FORCE_HEADS accepts comma-separated heads and
+    FLASHINFER_ATTN_SCORE_FORCE_FALLBACK=2 forces the runtime fallback.
+    """
+    from flashinfer.experimental.attn_scores.prims_ts.tools.bench_prims_ts_attn_score import (
+        ConfigSweep,
+    )
+
+    spec = os.getenv(
+        "FLASHINFER_ATTN_SCORE_FORCE_CONFIG",
+        "k2.sched_mode=clc,k2.cluster_q=4,k1.num_kv_stages=2",
+    )
+    items = [item.strip() for item in spec.replace(";", ",").split(",") if item.strip()]
+    stages = ConfigSweep(items, stage_name=None).stage_values()
+    fallback = os.getenv("FLASHINFER_ATTN_SCORE_FORCE_FALLBACK", "")
+    assert fallback in ("", "2")
+    for heads in os.getenv("FLASHINFER_ATTN_SCORE_FORCE_HEADS", "8").split(","):
+        with monkeypatch.context() as patch:
+            _run_prefill_config_oracle(
+                patch,
+                int(heads),
+                stages.get("k2", {}),
+                stages.get("k1"),
+                fallback=bool(fallback),
+            )
+
+
+@requires_packaged_shortlist
+def test_prefill_cluster_q4_autotune_offer_cache_and_extents(tmp_path, monkeypatch):
+    """An appended cluster winner must rebind from disk with a shorter live prefix."""
+    from flashinfer.autotuner import AutoTuner, autotune
+
+    def prefer_cluster(self, runner, inputs, tactic, *args, **kwargs):
+        return 1.0 if runner.tactic(tactic).tactic.cluster_q == 4 else 2.0
+
+    monkeypatch.setattr(AutoTuner, "_profile_single_kernel", prefer_cluster)
+    sms = torch.cuda.get_device_properties(
+        torch.cuda.current_device()
+    ).multi_processor_count
+    case = prefill_case(max(604, 4 * sms), 32768, 64, compression_ratio=4)
+    cache = str(tmp_path / "tune.json")
+    for tune in (True, False):
+        AutoTuner.get().clear_cache()
+        wrapper = make_wrapper("primsts", case)
+        if not tune:
+            case.kv_indptr[-1] = 8192
+        with autotune(tune, cache=cache):
+            indices = run_eager(wrapper, case)
+        assert wrapper._capacity_plan._engine._candidate_config.cluster_q == 4
+        check_result(wrapper, indices, case)
