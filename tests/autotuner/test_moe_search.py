@@ -70,7 +70,11 @@ def test_search_reuses_native_ids_and_measures_fewer_pairs():
     runner = Runner()
     values = {(8, i): 1 + i // 3 + i % 3 for i in range(9)}
     results, calls = collect(runner, values, [ForeignPair(8, i) for i in range(9)])
-    assert results == [((8, 0), 1)]
+    keys = [_tactic_to_json_hashable(t) for t, _ in results]
+    times = [v for _, v in results]
+    assert min(zip(keys, times, strict=True), key=lambda kv: kv[1]) == ((8, 0), 1)
+    # Every measured contender is reported, in enumeration order.
+    assert keys == sorted(calls)
     assert len(calls) < 9
     assert len(calls) == len(set(calls))
 
@@ -96,7 +100,7 @@ def test_filtered_space_keeping_anchor_searches_the_subset():
     values = {(8, i): 1 + i // 3 + i % 3 for i in range(9)}
     legal = [(8, i) for i in range(9) if i != 4]
     results, calls = collect(Runner(), values, legal)
-    assert results == [((8, 0), 1)]
+    assert min(results, key=lambda pair: pair[1]) == ((8, 0), 1)
     assert (8, 4) not in calls
     assert len(calls) < len(legal)
 
@@ -165,7 +169,7 @@ def test_coupled_local_minimum_is_not_a_global_guarantee():
     values = {(8, i): 3 for i in range(9)}
     values[(8, 0)], values[(8, 8)] = 2, 1
     results, _ = collect(Runner(), values)
-    assert results == [((8, 0), 2)]
+    assert min(results, key=lambda pair: pair[1]) == ((8, 0), 2)
     assert min(values.values()) == 1
 
 
@@ -187,6 +191,19 @@ def test_default_strategy_is_factorized_and_env_overrides(tuner, monkeypatch):
     monkeypatch.setenv("FLASHINFER_MOE_SEARCH_STRATEGY", "joint")
     with pytest.raises(ValueError, match="FLASHINFER_MOE_SEARCH_STRATEGY"):
         _ = tuner._effective_moe_search_strategy
+
+
+def test_invalid_env_leaves_no_context_state(tuner, monkeypatch):
+    monkeypatch.setenv("FLASHINFER_MOE_SEARCH_STRATEGY", "joint")
+    with (
+        pytest.raises(ValueError, match="FLASHINFER_MOE_SEARCH_STRATEGY"),
+        autotune(skip_ops={"fp4_gemm"}, tuning_buckets=(24,), round_up=True),
+    ):
+        pass
+    monkeypatch.setenv("FLASHINFER_MOE_SEARCH_STRATEGY", "exhaustive")
+    assert tuner._get_skip_ops_stack() == []
+    assert tuner._get_override_stack() == []
+    assert tuner._get_moe_search_stack() == []
 
 
 def test_strategy_inherits_restores_and_stays_thread_local(tuner, monkeypatch):

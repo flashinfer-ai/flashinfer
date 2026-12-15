@@ -1253,6 +1253,13 @@ def autotune(
             "moe_search_strategy must be None, 'exhaustive', or 'factorized'"
         )
     tuner = AutoTuner.get()
+    # Resolve before any context state is pushed: an invalid environment value
+    # must not leave skip-ops, bucket overrides or the tuning scope installed.
+    effective_moe_search_strategy = (
+        moe_search_strategy
+        if moe_search_strategy is not None
+        else tuner._effective_moe_search_strategy
+    )
 
     if tuning_buckets is not None and len(tuning_buckets) == 0:
         raise ValueError(
@@ -1328,11 +1335,7 @@ def autotune(
     scope_token = _tuning_scope.set(object())
 
     moe_search_stack = tuner._get_moe_search_stack()
-    moe_search_stack.append(
-        moe_search_strategy
-        if moe_search_strategy is not None
-        else tuner._effective_moe_search_strategy
-    )
+    moe_search_stack.append(effective_moe_search_strategy)
 
     # Reference-counted tuning mode: is_tuning_mode stays True as long as
     # at least one autotune(True) context is active, even if an

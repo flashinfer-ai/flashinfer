@@ -188,4 +188,11 @@ def iter_moe_tactic_results(
             yield tactic, observed[key]
         return
     logger.debug("Factorized MoE search profiled %d unique tactics", len(observed))
-    yield selected.tactic, observed[normalize(selected.tactic)]
+    # Yield every measured tactic in enumeration order so near-tie settling and
+    # the selection record see the real contenders. Each sweep keeps its best
+    # point, so the minimum here is the factorized winner (up to exact ties).
+    assert normalize(selected.tactic) in observed
+    for tactic in valid_tactics:
+        key = normalize(tactic)
+        if key in observed:
+            yield tactic, observed[key]
