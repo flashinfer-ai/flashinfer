@@ -654,12 +654,14 @@ def test_cudnn_tactic_validator_requires_canonical_unique_knobs(monkeypatch):
     assert not gemm_base._is_valid_cudnn_engine_knob_tactic((True, ()))
 
     # Every cuDNN engine+knob GEMM runner enforces the same canonical validator.
+    # Bypass @lru_cache on cached factories so the mocked CUDNN_AVAILABLE=False
+    # state neither reads from nor populates process-global runner caches.
     cfg = TuningConfig()
     cudnn_runners = [
-        gemm_base._cudnn_gemm_fp8_runner(),
-        gemm_base._cudnn_gemm_bf16_runner(),
-        gemm_base._cudnn_mm_mxfp8_runner(),
-        gemm_base._cudnn_gemm_fp4_runner(cfg),
+        gemm_base._cudnn_gemm_fp8_runner.__wrapped__(),
+        gemm_base._cudnn_gemm_bf16_runner.__wrapped__(),
+        gemm_base._cudnn_mm_mxfp8_runner.__wrapped__(),
+        gemm_base._cudnn_gemm_fp4_runner.__wrapped__(cfg),
         gemm_base._cudnn_gemm_mxfp8_runner(),
         gemm_bf16_fp4_cudnn._cudnn_bf16_fp4_runner(cfg),
     ]
@@ -863,6 +865,86 @@ def test_nested_compound_stage_override_rejected_without_polluting_parent(tuner_
     assert profiled == []
 
 
+def test_mla_cake_memo_state_bypasses_scoped_tactic_overrides(tuner_env):
+    from flashinfer.mla import _core as mla_core
+
+    tuner, _ = tuner_env
+    base_state = mla_core._mla_cake_memo_state(tuner)
+    assert base_state is not None
+
+    pin = {
+        "overrides": [
+            {
+                "op": "trtllm_batch_decode_mla",
+                "runner": "CakeMlaDecodeRunner",
+                "tactic": 0,
+            }
+        ]
+    }
+    with autotune(False, tactic_overrides=pin):
+        assert mla_core._mla_cake_memo_state(tuner) is None
+    assert mla_core._mla_cake_memo_state(tuner) == base_state
+
+    # Global load/clear advances winner-source generation so memo state changes.
+    assert tuner.load_tactic_overrides(pin) is True
+    loaded_state = mla_core._mla_cake_memo_state(tuner)
+    assert loaded_state is not None
+    assert loaded_state != base_state
+    tuner.clear_tactic_overrides()
+    cleared_state = mla_core._mla_cake_memo_state(tuner)
+    assert cleared_state is not None
+    assert cleared_state != loaded_state
+
+
+def test_two_stage_gemm2_pin_preserves_gemm1_shortlist_and_winner(tuner_env):
+    tuner, profiled = tuner_env
+    inner = _RankedRunner([0, 1, 2])
+    cfg = TuningConfig()
+    inp = [torch.zeros(4, 8)]
+
+    class _TwoStageCompoundRunner(TunableRunner):
+        def __init__(self, k1: int = 2):
+            self._k1 = k1
+
+        def get_valid_tactics(self, inputs, profile):
+            g1 = tuner.rank_tactics("two_stage_gemm1", [inner], cfg, inputs, k=self._k1)
+            g2 = tuner.rank_tactics("two_stage_gemm2", [inner], cfg, inputs, k=2)
+            return [(a, b) for a in g1 for b in g2]
+
+        def forward(self, inputs, tactic=-1, **kwargs):
+            return inputs[0]
+
+    for k1 in (2, 1):
+        tuner.clear_cache()
+        parent = _TwoStageCompoundRunner(k1=k1)
+        with autotune(True, max_candidates=16):
+            assert (
+                tuner.choose_one("two_stage_compound", [parent], cfg, inp)[0] is parent
+            )
+        profiled.clear()
+
+        # Retrying with max_candidates=0 and a GEMM2-only pin must NOT replace
+        # GEMM1's cached shortlist or winner when GEMM2 rejects the pin.
+        gemm2_pin = {
+            "overrides": [
+                {"op": "two_stage_gemm2", "runner": "_RankedRunner", "tactic": 2}
+            ]
+        }
+        with (
+            pytest.raises(ValueError, match="two_stage_gemm2.*two_stage_compound"),
+            autotune(True, max_candidates=0, tactic_overrides=gemm2_pin),
+        ):
+            tuner.choose_one("two_stage_compound", [parent], cfg, inp)
+
+        # Prior GEMM1 shortlist/winner under max_candidates=16 must still hit
+        # without re-profiling.
+        profiled.clear()
+        with autotune(True, max_candidates=16):
+            tuner.rank_tactics("two_stage_gemm1", [inner], cfg, inp, k=k1)
+            tuner.choose_one("two_stage_compound", [parent], cfg, inp)
+        assert profiled == []
+
+
 class _DistSimpleRunner(TunableRunner):
     def get_valid_tactics(self, inputs, profile):
         return [0, 1]
@@ -877,10 +959,14 @@ class _DistCompoundRunner(TunableRunner):
         self._cfg = cfg
 
     def get_valid_tactics(self, inputs, profile):
-        g1 = AutoTuner.get().rank_tactics(
+        tuner = AutoTuner.get()
+        g1 = tuner.rank_tactics(
             "dist_stage_gemm1", [self._inner], self._cfg, inputs, k=2
         )
-        return [(t, 0) for t in g1]
+        g2 = tuner.rank_tactics(
+            "dist_stage_gemm2", [self._inner], self._cfg, inputs, k=2
+        )
+        return [(a, b) for a in g1 for b in g2]
 
     def forward(self, inputs, tactic=-1, **kwargs):
         return inputs[0]
@@ -1065,7 +1151,8 @@ def _dist_compound_stage_pin_worker(
 
     def profile(self, runner, inputs, tactic, tuning_config, **kwargs):
         calls.append(tactic)
-        score = 1.0 if tactic in (0, (0, 0)) else 2.0
+        scores = {0: 1.0, 1: 2.0, (0, 0): 1.0, (0, 1): 2.0, (1, 0): 3.0, (1, 1): 4.0}
+        score = scores.get(tactic, 5.0)
         elapsed = torch.tensor([score], dtype=torch.float64)
         dist.all_reduce(elapsed, op=dist.ReduceOp.MAX)
         return elapsed.item()
@@ -1087,31 +1174,31 @@ def _dist_compound_stage_pin_worker(
         inp = [torch.zeros(4, 8)]
         cache_root = root / "v2_compound_cache"
 
-        # 1. Warm the managed winner & shortlist under the default policy.
+        # 1. Warm the managed winner & shortlists under an explicit capped policy
+        #    so the test does not depend on FLASHINFER_AUTOTUNE_MAX_CANDIDATES.
         set_autotune_process_group(dist.group.WORLD)
-        with autotune_v2(cache_root=cache_root):
+        with autotune_v2(cache_root=cache_root, max_candidates=16):
             assert tuner.choose_one("dist_compound_op", [parent], cfg, inp) == (
                 parent,
                 (0, 0),
             )
             assert tuner.rank_tactics(
                 "dist_compound_rank_op", [parent], cfg, inp, k=2
-            ) == [(0, 0), (1, 0)]
+            ) == [(0, 0), (0, 1)]
         dist.barrier()
 
         # 2. A distributed full-search retry (max_candidates=0) with a rejected
-        #    nested stage pin must fail cleanly WITHOUT retiring the prior
-        #    managed winner or in-memory shortlist.
+        #    GEMM2-only stage pin must fail cleanly WITHOUT retiring or replacing
+        #    GEMM1's cached stage shortlist/winner OR the parent's winner/shortlist.
         stage_pin = {
             "overrides": [
                 {
-                    "op": "dist_stage_gemm1",
+                    "op": "dist_stage_gemm2",
                     "runner": "_DistSimpleRunner",
                     "tactic": 1,
                 }
             ]
         }
-        calls.clear()
         failed_choose = False
         try:
             with autotune_v2(
@@ -1135,22 +1222,32 @@ def _dist_compound_stage_pin_worker(
         assert failed_rank, (
             f"rank {rank}: expected _TuningGroupError for nested stage pin in rank_tactics"
         )
-        assert calls == [], (
-            f"rank {rank}: unexpected profiling on rejected stage pin: {calls}"
-        )
 
-        # 3. Prior shortlist and managed winners must survive both before and
-        #    after reload.
-        with autotune_v2(cache_root=cache_root):
+        # 3. Prior capped-policy stage and parent shortlists/winners must survive
+        #    both immediately (0 profiling) and after reload.
+        calls.clear()
+        with autotune_v2(cache_root=cache_root, max_candidates=16):
+            assert tuner.rank_tactics("dist_stage_gemm1", [inner], cfg, inp, k=2) == [
+                0,
+                1,
+            ]
+            assert tuner.rank_tactics("dist_stage_gemm2", [inner], cfg, inp, k=2) == [
+                0,
+                1,
+            ]
             assert tuner.rank_tactics(
                 "dist_compound_rank_op", [parent], cfg, inp, k=2
-            ) == [(0, 0), (1, 0)]
-        assert calls == []
+            ) == [(0, 0), (0, 1)]
+        assert calls == [], (
+            f"rank {rank}: stage or parent shortlist was not retained: {calls}"
+        )
 
         dist.barrier()
         set_autotune_process_group(None)
         autotune_v2_reload()
         with autotune_v2(mode="replay", cache_root=cache_root):
+            assert tuner.choose_one("dist_stage_gemm1", [inner], cfg, inp) == (inner, 0)
+            assert tuner.choose_one("dist_stage_gemm2", [inner], cfg, inp) == (inner, 0)
             assert tuner.choose_one("dist_compound_op", [parent], cfg, inp) == (
                 parent,
                 (0, 0),
@@ -1159,6 +1256,40 @@ def _dist_compound_stage_pin_worker(
                 parent,
                 (0, 0),
             )
+
+        # 4. An unrelated override must still allow staged stage commits to flush
+        #    cleanly on full-search success.
+        dist.barrier()
+        set_autotune_process_group(dist.group.WORLD)
+        unrelated_pin = {
+            "overrides": [
+                {"op": "unrelated_op", "runner": "_DistSimpleRunner", "tactic": 1}
+            ]
+        }
+        with autotune_v2(
+            cache_root=cache_root, max_candidates=0, tactic_overrides=unrelated_pin
+        ):
+            assert tuner.choose_one("dist_compound_op", [parent], cfg, inp) == (
+                parent,
+                (0, 0),
+            )
+        calls.clear()
+        with autotune_v2(cache_root=cache_root, max_candidates=0):
+            assert tuner.rank_tactics("dist_stage_gemm1", [inner], cfg, inp, k=2) == [
+                0,
+                1,
+            ]
+            assert tuner.rank_tactics("dist_stage_gemm2", [inner], cfg, inp, k=2) == [
+                0,
+                1,
+            ]
+            assert tuner.choose_one("dist_compound_op", [parent], cfg, inp) == (
+                parent,
+                (0, 0),
+            )
+        assert calls == [], (
+            f"rank {rank}: staged commits did not flush after success: {calls}"
+        )
         dist.barrier()
     finally:
         set_autotune_process_group(None)

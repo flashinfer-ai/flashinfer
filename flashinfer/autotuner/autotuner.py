@@ -2518,7 +2518,7 @@ class _OverrideLocal(threading.local):
     moe_search_stack: list[str]
     max_candidates_stack: list[int | None]
     tactic_overrides_stack: list[_TacticOverrideTable]
-    active_tuning_op_stack: list[str]
+    active_tuning_op_stack: list[tuple[str, list[Callable[[], None]] | None]]
 
 
 class _SkipOpsLocal(threading.local):
@@ -2823,18 +2823,32 @@ class AutoTuner:
             local.tactic_overrides_stack = []
         return local.tactic_overrides_stack
 
-    def _get_active_tuning_op_stack(self) -> list[str]:
+    def _get_active_tuning_op_stack(
+        self,
+    ) -> list[tuple[str, list[Callable[[], None]] | None]]:
         """Return active outer tuning ops discovering candidates on this thread."""
         local = self._override_local
         if not hasattr(local, "active_tuning_op_stack"):
             local.active_tuning_op_stack = []
         return local.active_tuning_op_stack
 
+    def _outer_tuning_op_name(self) -> str | None:
+        stack = getattr(self._override_local, "active_tuning_op_stack", None)
+        return stack[-1][0] if stack else None
+
+    def _current_stage_commits(self) -> list[Callable[[], None]] | None:
+        stack = getattr(self._override_local, "active_tuning_op_stack", None)
+        return stack[-1][1] if stack else None
+
     @contextlib.contextmanager
-    def _active_tuning_op_scope(self, custom_op: str):
+    def _active_tuning_op_scope(
+        self,
+        custom_op: str,
+        stage_commits: list[Callable[[], None]] | None = None,
+    ):
         """Track an outer op while its runner enumerates/ranks child stage candidates."""
         stack = self._get_active_tuning_op_stack()
-        stack.append(custom_op)
+        stack.append((custom_op, stage_commits))
         try:
             yield
         finally:
@@ -4208,11 +4222,9 @@ class AutoTuner:
                 profiling_candidates = _ProfilingCandidates.from_runners(
                     runners, inputs, tactic_keys, race_default=race_default
                 )
-                outer_ops = getattr(
-                    self._override_local, "active_tuning_op_stack", None
-                )
+                outer_op = self._outer_tuning_op_name()
                 if _tune_process_group is not None or (
-                    outer_ops and self._has_active_tactic_overrides()
+                    outer_op is not None and self._has_active_tactic_overrides()
                 ):
                     # Verify override agreement before cache checks so rank-local
                     # override mismatches fail cleanly without retiring a valid
@@ -4247,12 +4259,12 @@ class AutoTuner:
                                 rejections=None,
                                 validation_profile=p_cand,
                             )
-                            if hit is not None and outer_ops:
+                            if hit is not None and outer_op is not None:
                                 raise ValueError(
                                     f"Tactic override for nested stage op '{custom_op}' "
                                     f"(runner={hit[1]}, source={hit[3]}) is not supported "
-                                    f"during compound tuning of '{outer_ops[-1]}'. Pin the "
-                                    f"outer op '{outer_ops[-1]}' with its compound tactic "
+                                    f"during compound tuning of '{outer_op}'. Pin the "
+                                    f"outer op '{outer_op}' with its compound tactic "
                                     f"instead."
                                 )
                             profile_overrides.append(
@@ -4279,12 +4291,12 @@ class AutoTuner:
                             blocked=override_blocked,
                             rejections=None,
                         )
-                        if final_hit is not None and outer_ops:
+                        if final_hit is not None and outer_op is not None:
                             raise ValueError(
                                 f"Tactic override for nested stage op '{custom_op}' "
                                 f"(runner={final_hit[1]}, source={final_hit[3]}) is not "
-                                f"supported during compound tuning of '{outer_ops[-1]}'. "
-                                f"Pin the outer op '{outer_ops[-1]}' with its compound "
+                                f"supported during compound tuning of '{outer_op}'. "
+                                f"Pin the outer op '{outer_op}' with its compound "
                                 f"tactic instead."
                             )
                         profile_overrides.append(
@@ -4316,6 +4328,9 @@ class AutoTuner:
             ]
 
             incomplete_winner: tuple[int, Any] | None = None
+            enclosing_stage_commits = self._current_stage_commits()
+            deferred_winners: dict[ProfilingCacheKey, tuple[int, Any]] = {}
+            deferred_discarded: set[ProfilingCacheKey] = set()
             pbar = None
             for _step, p in enumerate(profiles):
                 tensors = None
@@ -4459,13 +4474,25 @@ class AutoTuner:
                         # runners, e.g. low-M kernels at large M, do not steal
                         # candidate shares from active runners).
                         enumerated_runners: list[tuple[list[Any], bool]] = []
+                        # Stage child cache mutations while tactic overrides are
+                        # active so a rejected later-stage pin leaves earlier
+                        # stage caches untouched (flushed once all stages pass).
+                        own_stage_commits = (
+                            enclosing_stage_commits is None
+                            and self._has_active_tactic_overrides()
+                        )
+                        discovery_stage_commits: list[Callable[[], None]] | None = (
+                            [] if own_stage_commits else enclosing_stage_commits
+                        )
                         for r_id, r in enumerate(runners):
                             runner_preparation_oom = False
                             runner_error = None
                             valid_tactics = []
                             retry_tactics = False
                             try:
-                                with self._active_tuning_op_scope(custom_op):
+                                with self._active_tuning_op_scope(
+                                    custom_op, discovery_stage_commits
+                                ):
                                     valid_tactics = r.get_valid_tactics(tensors, p)
                                 retry_tactics = (
                                     profiling_candidates is not None
@@ -4512,19 +4539,48 @@ class AutoTuner:
                                 return runners[0], -1
                             enumerated_runners.append((valid_tactics, retry_tactics))
 
+                        # Flush staged child-stage commits now that all runners
+                        # completed candidate discovery without stage-pin errors.
+                        if own_stage_commits and discovery_stage_commits:
+                            for commit in discovery_stage_commits:
+                                commit()
+                            discovery_stage_commits.clear()
+
                         # Defer distributed retirement until candidate discovery
                         # succeeds so an aborted nested stage override leaves the
                         # prior managed winner intact, while still retiring stale
                         # winners before profiling starts.
                         if _tune_process_group is not None:
-                            self._discard_profile_cache(
-                                custom_op,
-                                runners,
-                                p.get_opt_shapes(),
-                                tuning_config,
-                                inputs,
-                                profile_inputs=tensors,
-                            )
+                            if enclosing_stage_commits is not None:
+                                step_discard_keys = self._profile_cache_keys(
+                                    custom_op,
+                                    runners,
+                                    p.get_opt_shapes(),
+                                    tuning_config,
+                                    inputs,
+                                    profile_inputs=tensors,
+                                )
+                                deferred_discarded.update(step_discard_keys)
+                                enclosing_stage_commits.append(
+                                    functools.partial(
+                                        self._discard_profile_cache,
+                                        custom_op,
+                                        runners,
+                                        p.get_opt_shapes(),
+                                        tuning_config,
+                                        None,
+                                        precomputed_keys=step_discard_keys,
+                                    )
+                                )
+                            else:
+                                self._discard_profile_cache(
+                                    custom_op,
+                                    runners,
+                                    p.get_opt_shapes(),
+                                    tuning_config,
+                                    inputs,
+                                    profile_inputs=tensors,
+                                )
 
                         active_runners = sum(
                             1 for tacs, _ in enumerated_runners if tacs
@@ -4782,34 +4838,90 @@ class AutoTuner:
                                     incomplete_winner = (runner_id, tactic)
                                 pbar.update(1)
                                 continue
-                            if _tune_process_group is None:
-                                self._discard_profile_cache(
-                                    custom_op,
-                                    runners,
-                                    p.get_opt_shapes(),
-                                    tuning_config,
-                                    inputs,
-                                    profile_inputs=tensors,
-                                    republish_key=cache_key.file_key,
-                                )
-                            self._cache_profile_result(
-                                cache_key,
-                                p,
-                                tuning_config,
-                                tactic,
-                                self._selection_record(
-                                    [t for t, _, _ in measured], winner
-                                ),
-                                profiling_candidates=profiling_candidates,
+                            selection_rec = self._selection_record(
+                                [t for t, _, _ in measured], winner
                             )
-                            if _tune_process_group is None:
-                                self._clear_rejected_profile(
-                                    custom_op,
-                                    runners,
-                                    p.get_opt_shapes(),
-                                    tuning_config,
-                                    inputs,
+                            if enclosing_stage_commits is not None:
+                                if _tune_process_group is None:
+                                    republish_discard_keys = self._profile_cache_keys(
+                                        custom_op,
+                                        runners,
+                                        p.get_opt_shapes(),
+                                        tuning_config,
+                                        inputs,
+                                        profile_inputs=tensors,
+                                    )
+                                    enclosing_stage_commits.append(
+                                        functools.partial(
+                                            self._discard_profile_cache,
+                                            custom_op,
+                                            runners,
+                                            p.get_opt_shapes(),
+                                            tuning_config,
+                                            None,
+                                            precomputed_keys=republish_discard_keys,
+                                            republish_key=cache_key.file_key,
+                                        )
+                                    )
+                                enclosing_stage_commits.append(
+                                    functools.partial(
+                                        self._cache_profile_result,
+                                        cache_key,
+                                        p,
+                                        tuning_config,
+                                        tactic,
+                                        selection_rec,
+                                        profiling_candidates=profiling_candidates,
+                                    )
                                 )
+                                if _tune_process_group is None:
+                                    clear_keys = self._profile_cache_keys(
+                                        custom_op,
+                                        runners,
+                                        p.get_opt_shapes(),
+                                        tuning_config,
+                                        inputs,
+                                    )
+                                    enclosing_stage_commits.append(
+                                        functools.partial(
+                                            self._clear_rejected_profile,
+                                            custom_op,
+                                            runners,
+                                            p.get_opt_shapes(),
+                                            tuning_config,
+                                            None,
+                                            precomputed_keys=clear_keys,
+                                        )
+                                    )
+                                deferred_winners[cache_key] = (runner_id, tactic)
+                                deferred_discarded.discard(cache_key)
+                            else:
+                                if _tune_process_group is None:
+                                    self._discard_profile_cache(
+                                        custom_op,
+                                        runners,
+                                        p.get_opt_shapes(),
+                                        tuning_config,
+                                        inputs,
+                                        profile_inputs=tensors,
+                                        republish_key=cache_key.file_key,
+                                    )
+                                self._cache_profile_result(
+                                    cache_key,
+                                    p,
+                                    tuning_config,
+                                    tactic,
+                                    selection_rec,
+                                    profiling_candidates=profiling_candidates,
+                                )
+                                if _tune_process_group is None:
+                                    self._clear_rejected_profile(
+                                        custom_op,
+                                        runners,
+                                        p.get_opt_shapes(),
+                                        tuning_config,
+                                        inputs,
+                                    )
                             self.stats.tuned_op_successful_configs[custom_op] = (
                                 self.stats.tuned_op_successful_configs.get(custom_op, 0)
                                 + 1
@@ -4833,15 +4945,51 @@ class AutoTuner:
 
             # Get the best runner and tactic from cache
             # If no valid tactic is found, the fallback runner and tactic will be used
-            has_selection, runner_id, tactic, _ = self.search_cache(
-                custom_op,
-                runners,
-                input_shapes,
-                tuning_config,
-                inputs=inputs,
-                require_profiling_policy=True,
-                profiling_candidates=profiling_candidates,
-            )
+            has_selection = False
+            runner_id = 0
+            tactic = -1
+            if enclosing_stage_commits is not None and (
+                deferred_winners or deferred_discarded
+            ):
+                final_lookup_keys = [
+                    self._get_cache_key(
+                        custom_op,
+                        r,
+                        input_shapes,
+                        tuning_config,
+                        r.get_cache_key_extras(inputs),
+                    )
+                    for r in runners
+                ]
+                matched_deferred = False
+                for k_final in final_lookup_keys:
+                    if k_final in deferred_winners:
+                        runner_id, tactic = deferred_winners[k_final]
+                        has_selection = True
+                        matched_deferred = True
+                        break
+                if not matched_deferred and not any(
+                    k_final in deferred_discarded for k_final in final_lookup_keys
+                ):
+                    has_selection, runner_id, tactic, _ = self.search_cache(
+                        custom_op,
+                        runners,
+                        input_shapes,
+                        tuning_config,
+                        inputs=inputs,
+                        require_profiling_policy=True,
+                        profiling_candidates=profiling_candidates,
+                    )
+            else:
+                has_selection, runner_id, tactic, _ = self.search_cache(
+                    custom_op,
+                    runners,
+                    input_shapes,
+                    tuning_config,
+                    inputs=inputs,
+                    require_profiling_policy=True,
+                    profiling_candidates=profiling_candidates,
+                )
 
             if not has_selection and incomplete_winner is not None:
                 measured_runner_id, measured_tactic = incomplete_winner
@@ -4861,19 +5009,80 @@ class AutoTuner:
                     has_selection, selection, phase=("final_selection", custom_op)
                 ):
                     # Serving does not consult the tuning group.
-                    self._discard_profile_cache(
-                        custom_op,
-                        runners,
-                        input_shapes,
-                        tuning_config,
-                        inputs,
-                        record_group_rejection=True,
-                    )
+                    if enclosing_stage_commits is not None:
+                        final_discard_keys = self._profile_cache_keys(
+                            custom_op, runners, input_shapes, tuning_config, inputs
+                        )
+                        enclosing_stage_commits.append(
+                            functools.partial(
+                                self._discard_profile_cache,
+                                custom_op,
+                                runners,
+                                input_shapes,
+                                tuning_config,
+                                None,
+                                precomputed_keys=final_discard_keys,
+                                record_group_rejection=True,
+                            )
+                        )
+                    else:
+                        self._discard_profile_cache(
+                            custom_op,
+                            runners,
+                            input_shapes,
+                            tuning_config,
+                            inputs,
+                            record_group_rejection=True,
+                        )
                     return runners[0], -1
-                self._clear_rejected_profile(
-                    custom_op, runners, input_shapes, tuning_config, inputs
-                )
+                if enclosing_stage_commits is not None:
+                    final_clear_keys = self._profile_cache_keys(
+                        custom_op, runners, input_shapes, tuning_config, inputs
+                    )
+                    enclosing_stage_commits.append(
+                        functools.partial(
+                            self._clear_rejected_profile,
+                            custom_op,
+                            runners,
+                            input_shapes,
+                            tuning_config,
+                            None,
+                            precomputed_keys=final_clear_keys,
+                        )
+                    )
+                else:
+                    self._clear_rejected_profile(
+                        custom_op, runners, input_shapes, tuning_config, inputs
+                    )
             return runners[runner_id], tactic
+
+    def _profile_cache_keys(
+        self,
+        custom_op,
+        runners,
+        input_shapes,
+        tuning_config,
+        inputs,
+        *,
+        profile_inputs=None,
+    ) -> tuple[ProfilingCacheKey, ...]:
+        keys: list[ProfilingCacheKey] = []
+        seen: set[ProfilingCacheKey] = set()
+        for runner in runners:
+            for tensors in (inputs, profile_inputs):
+                if tensors is None:
+                    continue
+                key = self._get_cache_key(
+                    custom_op,
+                    runner,
+                    input_shapes,
+                    tuning_config,
+                    runner.get_cache_key_extras(tensors),
+                )
+                if key not in seen:
+                    seen.add(key)
+                    keys.append(key)
+        return tuple(keys)
 
     def _clear_rejected_profile(
         self,
@@ -4882,9 +5091,15 @@ class AutoTuner:
         input_shapes,
         tuning_config,
         inputs,
+        *,
+        precomputed_keys: Sequence[ProfilingCacheKey] | None = None,
     ) -> None:
         rejected = self._rejected_file_keys.get(self._winner_cache_identity())
         if not rejected:
+            return
+        if precomputed_keys is not None:
+            for key in precomputed_keys:
+                rejected.discard(key.file_key)
             return
         for runner in runners:
             rejected.discard(
@@ -4918,6 +5133,7 @@ class AutoTuner:
         inputs,
         *,
         profile_inputs=None,
+        precomputed_keys: Sequence[ProfilingCacheKey] | None = None,
         republish_key: str | None = None,
         record_group_rejection: bool = False,
     ) -> None:
@@ -4938,48 +5154,44 @@ class AutoTuner:
         store = self._active_managed_store
         keep = self._keep_listed_record(custom_op) if store is not None else None
         rejected_file_keys: set[str] = set()
-        for runner in runners:
-            # Older runners may include exact dimensions in their extras.
-            # Retire both the lookup key and the synthesized bucket's key.
-            keys = {
-                self._get_cache_key(
-                    custom_op,
-                    runner,
-                    input_shapes,
-                    tuning_config,
-                    runner.get_cache_key_extras(tensors),
+        # Older runners may include exact dimensions in their extras.
+        # Retire both the lookup key and the synthesized bucket's key.
+        keys = (
+            precomputed_keys
+            if precomputed_keys is not None
+            else self._profile_cache_keys(
+                custom_op,
+                runners,
+                input_shapes,
+                tuning_config,
+                inputs,
+                profile_inputs=profile_inputs,
+            )
+        )
+        for key in keys:
+            winners.pop(key, None)
+            ranked.pop(key, None)
+            self._profiling_cache_policies.pop((identity, key), None)
+            self._profiling_cache_selections.pop((identity, key), None)
+            self._profiling_cache_candidates.pop((identity, key), None)
+            if identity is None:
+                self._file_configs.pop(key.file_key, None)
+                self._file_config_policies.pop(key.file_key, None)
+                self._file_config_selections.pop(key.file_key, None)
+                self._invalidated_file_keys.add(key.file_key)
+            else:
+                self._excluded_file_keys.setdefault(identity, set()).add(key.file_key)
+            if record_group_rejection:
+                self._rejected_file_keys.setdefault(identity, set()).add(key.file_key)
+                rejected_file_keys.add(key.file_key)
+            if store is not None:
+                self._managed_decoded.pop(
+                    (str(store.root), store.env_hash, key.key_fields), None
                 )
-                for tensors in (inputs, profile_inputs)
-                if tensors is not None
-            }
-            for key in keys:
-                winners.pop(key, None)
-                ranked.pop(key, None)
-                self._profiling_cache_policies.pop((identity, key), None)
-                self._profiling_cache_selections.pop((identity, key), None)
-                self._profiling_cache_candidates.pop((identity, key), None)
-                if identity is None:
-                    self._file_configs.pop(key.file_key, None)
-                    self._file_config_policies.pop(key.file_key, None)
-                    self._file_config_selections.pop(key.file_key, None)
-                    self._invalidated_file_keys.add(key.file_key)
-                else:
-                    self._excluded_file_keys.setdefault(identity, set()).add(
-                        key.file_key
-                    )
-                if record_group_rejection:
-                    self._rejected_file_keys.setdefault(identity, set()).add(
-                        key.file_key
-                    )
-                    rejected_file_keys.add(key.file_key)
-                if store is not None:
-                    self._managed_decoded.pop(
-                        (str(store.root), store.env_hash, key.key_fields), None
-                    )
-                    # Keep a successful same-key replacement visible to other
-                    # readers until publish atomically overwrites the file.
-                    if key.file_key != republish_key:
-                        store.discard(key.file_key, keep=keep)
+                # Keep a successful same-key replacement visible to other
+                # readers until publish atomically overwrites the file.
+                if key.file_key != republish_key:
+                    store.discard(key.file_key, keep=keep)
         if rejected_file_keys:
             # Retire other runner_hash instances of the same file_key in this identity.
             for table in (winners, ranked):
@@ -5247,15 +5459,13 @@ class AutoTuner:
                         validation_profile=profile,
                     )
                     if override_hit is not None:
-                        outer_ops = getattr(
-                            self._override_local, "active_tuning_op_stack", None
-                        )
-                        if outer_ops:
+                        outer_op = self._outer_tuning_op_name()
+                        if outer_op is not None:
                             raise ValueError(
                                 f"Tactic override for nested stage op '{custom_op}' "
                                 f"(runner={override_hit[1]}, source={override_hit[3]}) "
                                 f"is not supported during compound tuning of "
-                                f"'{outer_ops[-1]}'. Pin the outer op '{outer_ops[-1]}' "
+                                f"'{outer_op}'. Pin the outer op '{outer_op}' "
                                 f"with its compound tactic instead."
                             )
 
@@ -5352,11 +5562,18 @@ class AutoTuner:
                 raise MemoryError("OOM during tactic-ranking input preparation")
 
             assert tensors is not None
+            enclosing_stage_commits = self._current_stage_commits()
+            own_stage_commits = (
+                enclosing_stage_commits is None and self._has_active_tactic_overrides()
+            )
+            discovery_stage_commits: list[Callable[[], None]] | None = (
+                [] if own_stage_commits else enclosing_stage_commits
+            )
             runner_preparation_oom = False
             runner_error = None
             valid_tactics = []
             try:
-                with self._active_tuning_op_scope(custom_op):
+                with self._active_tuning_op_scope(custom_op, discovery_stage_commits):
                     valid_tactics = runner.get_valid_tactics(tensors, profile)
                 valid_tactics = self._blocklist.filter(custom_op, runner, valid_tactics)
                 valid_tactics = _apply_candidate_budget(
@@ -5394,19 +5611,50 @@ class AutoTuner:
                 tensors = None
                 raise MemoryError("OOM during tactic-ranking candidate preparation")
 
+            if own_stage_commits and discovery_stage_commits:
+                for commit in discovery_stage_commits:
+                    commit()
+                discovery_stage_commits.clear()
+
             # Retire old shortlist/managed winner only after candidate discovery
             # succeeds (so rejected nested stage pins preserve prior cache),
             # while still retiring stale entries before profiling begins.
-            ranked_cache.pop(cache_key, None)
-            if _tune_process_group is not None:
-                self._discard_profile_cache(
-                    custom_op,
-                    runners,
-                    profile.get_opt_shapes(),
-                    tuning_config,
-                    inputs,
-                    profile_inputs=tensors,
+            if enclosing_stage_commits is not None:
+                stage_retire_key = cache_key
+                enclosing_stage_commits.append(
+                    functools.partial(ranked_cache.pop, stage_retire_key, None)
                 )
+                if _tune_process_group is not None:
+                    stage_discard_keys = self._profile_cache_keys(
+                        custom_op,
+                        runners,
+                        profile.get_opt_shapes(),
+                        tuning_config,
+                        inputs,
+                        profile_inputs=tensors,
+                    )
+                    enclosing_stage_commits.append(
+                        functools.partial(
+                            self._discard_profile_cache,
+                            custom_op,
+                            runners,
+                            profile.get_opt_shapes(),
+                            tuning_config,
+                            None,
+                            precomputed_keys=stage_discard_keys,
+                        )
+                    )
+            else:
+                ranked_cache.pop(cache_key, None)
+                if _tune_process_group is not None:
+                    self._discard_profile_cache(
+                        custom_op,
+                        runners,
+                        profile.get_opt_shapes(),
+                        tuning_config,
+                        inputs,
+                        profile_inputs=tensors,
+                    )
 
             try:
                 if valid_tactics and "do_preparation" in runner_arg_names:
@@ -5464,16 +5712,6 @@ class AutoTuner:
                 tuning_config,
                 runner.get_cache_key_extras(tensors),
             )
-            if _tune_process_group is None:
-                self._discard_profile_cache(
-                    custom_op,
-                    runners,
-                    profile.get_opt_shapes(),
-                    tuning_config,
-                    inputs,
-                    profile_inputs=tensors,
-                    republish_key=cache_key.file_key,
-                )
             # Publish coverage using the prepared runner's hash, the
             # tactic-pool signature read before enumeration (matching
             # choose_one), and whether default tactic -1 participated so
@@ -5485,15 +5723,68 @@ class AutoTuner:
                 [tactic_key],
                 race_default=-1 in valid_tactics,
             )
-            self._cache_profile_result(
-                cache_key,
-                profile,
-                tuning_config,
-                ranked[0],
-                self._selection_record([t for t, _ in scored], 0),
-                profiling_candidates=profiling_candidates,
-            )
-            ranked_cache[cache_key] = (shortlist_identity, tuple(ranked))
+            selection_rec = self._selection_record([t for t, _ in scored], 0)
+            ranked_tuple = tuple(ranked)
+            if enclosing_stage_commits is not None:
+                if _tune_process_group is None:
+                    stage_republish_keys = self._profile_cache_keys(
+                        custom_op,
+                        runners,
+                        profile.get_opt_shapes(),
+                        tuning_config,
+                        inputs,
+                        profile_inputs=tensors,
+                    )
+                    enclosing_stage_commits.append(
+                        functools.partial(
+                            self._discard_profile_cache,
+                            custom_op,
+                            runners,
+                            profile.get_opt_shapes(),
+                            tuning_config,
+                            None,
+                            precomputed_keys=stage_republish_keys,
+                            republish_key=cache_key.file_key,
+                        )
+                    )
+                enclosing_stage_commits.append(
+                    functools.partial(
+                        self._cache_profile_result,
+                        cache_key,
+                        profile,
+                        tuning_config,
+                        ranked[0],
+                        selection_rec,
+                        profiling_candidates=profiling_candidates,
+                    )
+                )
+                enclosing_stage_commits.append(
+                    functools.partial(
+                        ranked_cache.__setitem__,
+                        cache_key,
+                        (shortlist_identity, ranked_tuple),
+                    )
+                )
+            else:
+                if _tune_process_group is None:
+                    self._discard_profile_cache(
+                        custom_op,
+                        runners,
+                        profile.get_opt_shapes(),
+                        tuning_config,
+                        inputs,
+                        profile_inputs=tensors,
+                        republish_key=cache_key.file_key,
+                    )
+                self._cache_profile_result(
+                    cache_key,
+                    profile,
+                    tuning_config,
+                    ranked[0],
+                    selection_rec,
+                    profiling_candidates=profiling_candidates,
+                )
+                ranked_cache[cache_key] = (shortlist_identity, ranked_tuple)
 
             return ranked[:k]
 
