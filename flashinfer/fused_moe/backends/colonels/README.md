@@ -94,7 +94,10 @@ TRT-LLM produces BF16 weights and the padded permutation together. GEMV
 reads selected IDs directly. Use precomputed routes for multiple groups,
 expert maps or fused shared experts.
 
-GEMV uses programmatic dependent launch internally so the down projection can
+By default, `FromLogits` uses programmatic dependent launch (PDL) for batches
+of up to 256 tokens so routing can start while the gate projection finishes.
+Set `ExecutionConfig.enable_pdl` to override this routing choice.
+GEMV separately uses PDL internally so the down projection can
 prefetch weights while the up projection computes activations.
 
 ## Tuning, graphs, and direct launches

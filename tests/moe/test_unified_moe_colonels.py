@@ -227,6 +227,7 @@ def test_sm103_default_hidden_tail(activation):
     torch.testing.assert_close(layer(act, pack), reference, rtol=0.05, atol=0.002)
 
 
+@pytest.mark.parametrize("enable_pdl", [None, False, True])
 @pytest.mark.parametrize(
     "m,variant,dtype",
     [
@@ -236,11 +237,12 @@ def test_sm103_default_hidden_tail(activation):
         (8, "bf16_sm100_persistent", torch.bfloat16),
         (16, "bf16_sm100_gmem_persistent", torch.float32),
         (64, "bf16_sm100_persistent", torch.bfloat16),
+        (256, "bf16_sm100_persistent", torch.bfloat16),
         (257, "bf16_sm100_gmem_persistent", torch.float32),
         (2048, "bf16_sm100_persistent", torch.bfloat16),
     ],
 )
-def test_routing_from_logits(m, variant, dtype):
+def test_routing_from_logits(m, variant, dtype, enable_pdl):
     if _arch() != 103:
         pytest.skip("Blackwell tactic")
     e, k = 128, 8
@@ -255,7 +257,13 @@ def test_routing_from_logits(m, variant, dtype):
         if dtype == torch.bfloat16
         else RoutingMethodType.Renormalize
     )
-    layer = MoELayer(replace(layer.config, routing=RoutingConfig(e, k, method)))
+    layer = MoELayer(
+        replace(
+            layer.config,
+            routing=RoutingConfig(e, k, method),
+            execution=replace(layer.config.execution, enable_pdl=enable_pdl),
+        )
+    )
     # Unique, exactly representable scores avoid ties at the top-k boundary.
     logits = torch.rand(m, e, device="cuda").argsort(-1).to(dtype) / 16
     act = MoEActivationPack(
@@ -267,13 +275,15 @@ def test_routing_from_logits(m, variant, dtype):
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
-        actual = layer(act, pack)
+        # Capture a producer for the logits so replay exercises the PDL dependency.
+        gate = torch.eye(e, device="cuda", dtype=dtype)
+        actual = layer(replace(act, routing_logits=logits @ gate), pack)
         if m == 0:
             assert actual.shape == act.hidden_states_q.shape
             return
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            actual = layer(act, pack)
+            actual = layer(replace(act, routing_logits=logits @ gate), pack)
     torch.cuda.current_stream().wait_stream(stream)
     for shift in (0, 17):
         logits.copy_(logits.roll(shift, dims=1))

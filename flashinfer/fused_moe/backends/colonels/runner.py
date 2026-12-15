@@ -1,7 +1,6 @@
 from dataclasses import asdict
 from functools import partial
 from typing import ClassVar
-import warnings
 
 from ...api import ActivationConfig
 
@@ -139,11 +138,6 @@ class ColonelsRunner(MoERunner):
         if not self.config.finalize.do_finalize:
             raise NotImplementedError(
                 "Colonels kernels always finalize the weighted output"
-            )
-        if self.config.execution.enable_pdl is True:
-            warnings.warn(
-                "Colonels ignores enable_pdl=True. GEMV manages its own launch dependency.",
-                stacklevel=2,
             )
         if self.config.quant.swizzled_scale_factors:
             raise NotImplementedError("Colonels requires linear block scales")
@@ -435,6 +429,7 @@ class ColonelsRunner(MoERunner):
                 None if gemv else tactic.block_m,
                 bias=routing_aux if self._biased_sigmoid else None,
                 scale=self._route_scale,
+                enable_pdl=self.config.execution.enable_pdl,
             )
         xs, s1, s2 = self._launch_scales(xs, s1, s2)
         scratch = None

@@ -27,7 +27,7 @@
 
 #include <limits>
 
-#include "flashinfer/trtllm/fused_moe/RoutingKernel.h"
+#include "flashinfer/trtllm/fused_moe/RoutingCustomPolicy.cuh"
 #include "tensorrt_llm/kernels/cuteDslKernels/moeUtils.h"
 #include "tvm_ffi_utils.h"
 
@@ -468,7 +468,8 @@ void moe_sort_from_logits(TensorView logits, TensorView weights, TensorView pack
                           ffi::Optional<TensorView> ids, TensorView histogram, TensorView sorted,
                           TensorView experts, TensorView limits, TensorView padded_count,
                           TensorView tile_count, int64_t tile_size, int64_t stream_ptr,
-                          ffi::Optional<TensorView> routing_bias, double route_scale) {
+                          ffi::Optional<TensorView> routing_bias, double route_scale,
+                          ffi::Optional<bool> enable_pdl) {
   using namespace moe::dev::routing;
   using Dtype = batchedGemm::trtllm::gen::Dtype;
   CHECK_INPUT(logits);
@@ -526,6 +527,9 @@ void moe_sort_from_logits(TensorView logits, TensorView weights, TensorView pack
     TVM_FFI_ICHECK_EQ(replay.numel(), m * k);
     data.mPtrRoutingReplayOut = static_cast<int16_t*>(replay.data_ptr());
   }
+  // Overlap the router prologue with the gate GEMM. Larger batches use a
+  // multi-kernel routing pipeline where PDL can slow down prefill.
+  data.mUsePdl = enable_pdl.value_or(m <= routingCustom::MaxNumTokensSingleClusterScores);
   data.mPtrScores = logits.data_ptr();
   data.mPtrTopKWeights = weights.data_ptr();
   data.mPtrTopKPacked = packed.data_ptr();
