@@ -231,6 +231,24 @@ def test_mm_fp4_sm121_auto_order(monkeypatch):
     assert order(["cudnn", "b12x"], nvfp4=False) == ["cudnn"]
 
 
+@pytest.mark.cpu_only
+def test_mm_fp4_b12x_rejects_strided_out(monkeypatch):
+    from flashinfer.gemm import gemm_base
+
+    monkeypatch.setattr(
+        gemm_base, "get_cuda_version", lambda: gemm_base.Version("13.0")
+    )
+    monkeypatch.setattr(gemm_base, "_check_cute_dsl_availability", lambda: None)
+    a = torch.empty((128, 64), dtype=torch.uint8)
+    sf = torch.empty((128, 8), dtype=torch.float8_e4m3fn)
+    out = torch.empty((128, 256), dtype=torch.bfloat16)[:, :128]
+    check = gemm_base._b12x_gemm_fp4_requirement
+    assert check(a, a.T, sf, sf.T, out=out.contiguous(), backend="auto")
+    assert not check(a, a.T, sf, sf.T, out=out, backend="auto")
+    with pytest.raises(ValueError, match="contiguous output"):
+        check(a, a.T, sf, sf.T, out=out, backend="b12x")
+
+
 # Regression (#3560): b12x must accept ragged K (real floor K%32==0, not tile_k=128).
 # K=192 (packed_k=96) is the shape #3560 broke; both auto_tuning values hit distinct paths.
 @pytest.mark.parametrize("k", [96, 192])

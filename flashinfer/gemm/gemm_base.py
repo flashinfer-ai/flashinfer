@@ -10580,12 +10580,10 @@ def _b12x_gemm_fp4_requirement(
     b_descale: torch.Tensor,  # unused
     alpha: Optional[torch.Tensor] = None,  # unused
     out_dtype: torch.dtype = torch.bfloat16,  # unused
-    out: Optional[torch.Tensor] = None,  # unused
+    out: Optional[torch.Tensor] = None,
     block_size: int = 16,  # unused
     use_8x4_sf_layout: bool = False,
-    backend: Literal[
-        "cudnn", "trtllm", "cutlass", "cute-dsl", "b12x", "auto"
-    ] = "auto",  # unused
+    backend: Literal["cudnn", "trtllm", "cutlass", "cute-dsl", "b12x", "auto"] = "auto",
     use_nvfp4: bool = True,
     enable_pdl: bool = True,  # unused
     batch_invariant: bool = False,  # unused
@@ -10610,6 +10608,11 @@ def _b12x_gemm_fp4_requirement(
             "b12x FP4 GEMM requires the contraction dim K to be a multiple of 32 "
             f"(TMA 16-byte alignment). Got K={real_k}."
         )
+    # The b12x epilogue reconstructs a packed (m, n) layout from out's pointer.
+    if out is not None and not out.is_contiguous():
+        if backend != "b12x":
+            return False
+        raise ValueError("b12x FP4 GEMM requires a contiguous output tensor.")
     _check_cute_dsl_availability()
     return True
 
@@ -12314,6 +12317,8 @@ def mm_fp4(
 
     out: Optional[torch.Tensor]
         Out tensor, shape (m, n), bf16 or fp16, defaults to ``None``.
+        Must be contiguous for ``backend="b12x"``. For strided outputs,
+        ``backend="auto"`` skips b12x.
         Must be contiguous for ``backend="cudnn"`` when the cuDNN override-shape
         path is unavailable (cuDNN < 9.23.1); ``backend="auto"`` then skips cuDNN.
 
