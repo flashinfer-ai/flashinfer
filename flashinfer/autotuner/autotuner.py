@@ -610,6 +610,15 @@ class TuningConfig:
             Cold-L2 profiling uses a separate measurement path. This
             choice is recorded as tuning provenance because it can change the
             winner; ordinary lookup can still consume that winner.
+        profile_warmup: Untimed eager calls per candidate before measurement.
+            ``None`` uses the autotuner default.
+        early_stop_ratio: Cold-L2 graph profiling only. After
+            ``early_stop_samples`` samples, a candidate whose median exceeds
+            this multiple of the fastest time measured so far in the same
+            profile bucket returns that median instead of taking the remaining
+            samples. Candidates near the leader are always fully sampled.
+            ``None`` disables it.
+        early_stop_samples: Samples taken before the early-stop check.
     """
 
     dynamic_tensor_specs: tuple[DynamicTensorSpec, ...] = ()
@@ -631,6 +640,9 @@ class TuningConfig:
     # (e.g. token_selected_experts in MoE workloads).
     inputs_pre_hook: Callable | None = None
     use_cuda_graph_individual_timing: bool = False
+    profile_warmup: int | None = None
+    early_stop_ratio: float | None = None
+    early_stop_samples: int = 3
 
     @property
     def uses_cold_chain(self) -> bool:
@@ -3757,6 +3769,10 @@ class AutoTuner:
                                 leave=True,
                             )
                         min_time = float("inf")
+                        # Fastest time profiled in this bucket so far. Factorized
+                        # search profiles before choose_one sees any result, so
+                        # min_time cannot serve as the early-stop reference.
+                        profiled_best = float("inf")
                         # (time, runner_id, tactic) per candidate in enumeration
                         # order, for near-tie settling and the selection record.
                         measured: list[tuple[float, int, Any]] = []
@@ -3856,7 +3872,15 @@ class AutoTuner:
                             runner_compared = not valid_tactics
 
                             def profile(tac):
-                                nonlocal skipped_count
+                                nonlocal skipped_count, profiled_best
+                                early_stop = {}
+                                if (
+                                    tuning_config.early_stop_ratio is not None
+                                    and profiled_best < float("inf")
+                                ):
+                                    early_stop["stop_above"] = (
+                                        profiled_best * tuning_config.early_stop_ratio
+                                    )
                                 try:
                                     time_measured = self._profile_single_kernel(
                                         r,
@@ -3864,8 +3888,10 @@ class AutoTuner:
                                         tac,
                                         tuning_config,
                                         input_tensor_batches=prepared_input_batches,
+                                        **early_stop,
                                         **kwargs,
                                     )
+                                    profiled_best = min(profiled_best, time_measured)
                                 except (torch.cuda.OutOfMemoryError, MemoryError):
                                     # Distributed autotuning: the per-tactic
                                     # all-reduce must run the same number of
@@ -4695,6 +4721,8 @@ class AutoTuner:
         tactic: Any,
         tuning_config: TuningConfig,
         input_tensor_batches: list[list[Any]] | None = None,
+        *,
+        stop_above: float = float("inf"),
         **kwargs,
     ) -> float:
         """Profile a single kernel implementation for performance measurement.
@@ -4704,6 +4732,8 @@ class AutoTuner:
             inputs (List[torch.Tensor]): Input tensors for the kernel
             tactic (int): Tactic ID to use for this profiling run
             tuning_config (TuningConfig): Tuning configuration
+            stop_above (float): Early-stop threshold in ms, see
+                ``TuningConfig.early_stop_ratio``.
 
         Returns:
             Execution time in milliseconds. Cold-L2 profiling returns the
@@ -4825,28 +4855,46 @@ class AutoTuner:
                     if graph is not None
                     else self.stream_delay_micro_secs
                 )
-                if delay_kernel_time_usec > 0:
-                    delay_kernel(delay_kernel_time_usec)
 
-                for sample_idx in range(num_samples):
-                    l2_flush()
-                    starts[sample_idx].record(stream)
-                    if graph is not None:
-                        graph.replay()
-                    else:
-                        _run_once(
-                            input_tensor_batches[sample_idx % len(input_tensor_batches)]
-                        )
-                    ends[sample_idx].record(stream)
+                def run_samples(begin: int, end: int) -> None:
+                    # The delay kernel keeps host launch overhead out of the
+                    # per-invocation measurements; one sync per batch.
+                    if delay_kernel_time_usec > 0:
+                        delay_kernel(delay_kernel_time_usec)
+                    for sample_idx in range(begin, end):
+                        l2_flush()
+                        starts[sample_idx].record(stream)
+                        if graph is not None:
+                            graph.replay()
+                        else:
+                            _run_once(
+                                input_tensor_batches[
+                                    sample_idx % len(input_tensor_batches)
+                                ]
+                            )
+                        ends[sample_idx].record(stream)
+                    stream.synchronize()
 
-                # One synchronization after all samples keeps host overhead
-                # out of the per-invocation measurements.
-                stream.synchronize()
+                def median_of(count: int) -> float:
+                    samples = [starts[i].elapsed_time(ends[i]) for i in range(count)]
+                    return statistics.median(samples) / len(captured_batches)
 
-            samples = [
-                start.elapsed_time(end) for start, end in zip(starts, ends, strict=True)
-            ]
-            return statistics.median(samples) / len(captured_batches)
+                first = num_samples
+                if (
+                    graph is not None
+                    and not chain
+                    and tuning_config.early_stop_ratio is not None
+                    and stop_above < float("inf")
+                ):
+                    first = min(num_samples, tuning_config.early_stop_samples)
+                run_samples(0, first)
+                if first < num_samples:
+                    partial = median_of(first)
+                    if partial > stop_above:
+                        return partial
+                    run_samples(first, num_samples)
+
+            return median_of(num_samples)
 
         def pure_profile(stream: torch.cuda.Stream, repeat: int) -> float:
             graph = torch.cuda.CUDAGraph()
@@ -5032,9 +5080,14 @@ class AutoTuner:
                         if uses_profile_arena or not tuning_config.use_cold_l2_cache
                         else [inputs]
                     )
+                warmup = (
+                    self.warmup
+                    if tuning_config.profile_warmup is None
+                    else tuning_config.profile_warmup
+                )
                 with _profile_measurement_scope():
                     # warm up, no timing
-                    for _ in range(self.warmup):
+                    for _ in range(warmup):
                         runner(input_tensor_batches[-1], tactic=tactic, **kwargs)
 
                     if tuning_config.use_cold_l2_cache:
