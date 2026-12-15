@@ -124,8 +124,9 @@ candidates best-first) honor the per-``(shape, bucket)`` candidate budget. By
 default, ``FLASHINFER_AUTOTUNE_MAX_CANDIDATES`` caps profiling at ``16``
 candidates per call (split evenly across runners, preserving fallback ``-1``
 when valid). Pass ``max_candidates`` to ``autotune()`` to override the budget
-for a specific tuning region, or ``max_candidates=0`` to request an exhaustive
-full search:
+for a specific tuning region, or ``max_candidates=0`` to remove the candidate
+cap (note that exhaustive MoE search also requires
+``moe_search_strategy="exhaustive"``):
 
 .. code-block:: python
 
@@ -133,7 +134,8 @@ full search:
     with flashinfer.autotune(True, max_candidates=8):
         model(inputs)
 
-    # Exhaustive search (retunes shortlisted cache entries)
+    # Remove the candidate cap (retunes shortlisted cache entries; add
+    # moe_search_strategy="exhaustive" for exhaustive MoE search)
     with flashinfer.autotune(True, max_candidates=0):
         model(inputs)
 
@@ -144,6 +146,9 @@ Serving engines can pin specific ``(op, runner[, profile])`` tactics from an
 external JSON file without editing code or running profiling:
 
 .. code-block:: python
+
+    import flashinfer
+    from flashinfer.autotuner import AutoTuner
 
     # Process-wide (or set FLASHINFER_TACTIC_OVERRIDES=/path/to/overrides.json)
     AutoTuner.get().load_tactic_overrides("/path/to/overrides.json")
@@ -178,7 +183,10 @@ fields. Note that GEMM ``"profile"`` tuples reflect ``AutoTuner``'s normalized
 keys, including ``(0,)`` placeholders for ``None``/scalar inputs and ``-1`` for
 constrained output/workspace dimensions; omit ``"profile"`` to pin an
 ``(op, runner)`` pair across all shapes, or copy exact keys from
-``save_configs()`` output.
+``save_configs()`` output. For multi-stage compound operations (such as CUTLASS
+MoE), pin the outer op and its compound tactic directly rather than internal
+``rank_tactics()`` stage ops. In distributed tuning groups, all participating
+ranks must configure identical tactic overrides.
 
 Config Lookup Priority
 ----------------------

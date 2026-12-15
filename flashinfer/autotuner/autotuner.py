@@ -1503,9 +1503,10 @@ def autotune(
             summed over the runners of one call. Overrides
             ``FLASHINFER_AUTOTUNE_MAX_CANDIDATES`` within this context.
             ``None`` inherits an enclosing context or the environment variable
-            (default ``16``); ``0`` requests full search and records
+            (default ``16``); ``0`` removes the candidate cap and records
             ``("candidate_search", "full")`` provenance so shortlisted entries
-            are retuned. Only runners implementing
+            are retuned. Exhaustive MoE search also requires
+            ``moe_search_strategy="exhaustive"``. Only runners implementing
             :meth:`TunableRunner.rank_tactics_heuristic` are truncated.
         tactic_overrides: Optional path to a JSON override file or an
             in-memory mapping pinning specific ``(op, runner[, profile])``
@@ -2503,6 +2504,7 @@ class _OverrideLocal(threading.local):
     moe_search_stack: list[str]
     max_candidates_stack: list[int | None]
     tactic_overrides_stack: list[_TacticOverrideTable]
+    choose_one_op_stack: list[str]
 
 
 class _SkipOpsLocal(threading.local):
@@ -2806,6 +2808,13 @@ class AutoTuner:
         if not hasattr(local, "tactic_overrides_stack"):
             local.tactic_overrides_stack = []
         return local.tactic_overrides_stack
+
+    def _get_choose_one_op_stack(self) -> list[str]:
+        """Return active outer choose_one op names on this thread."""
+        local = self._override_local
+        if not hasattr(local, "choose_one_op_stack"):
+            local.choose_one_op_stack = []
+        return local.choose_one_op_stack
 
     def _has_active_tactic_overrides(self) -> bool:
         """Fast check for whether any global or context-scoped overrides exist."""
@@ -4151,12 +4160,99 @@ class AutoTuner:
             # Signatures read before enumeration; coverage keeps them even if
             # preparation changes a runner's pool (see get_tactic_cache_key).
             tactic_keys = None
+            override_plan: tuple[Any, ...] | None = None
             try:
                 profiles = self._generate_optimization_profiles(tuning_config, inputs)
                 tactic_keys = _ProfilingCandidates.tactic_keys(runners, inputs)
                 profiling_candidates = _ProfilingCandidates.from_runners(
                     runners, inputs, tactic_keys, race_default=race_default
                 )
+                outer_ops = getattr(self._override_local, "choose_one_op_stack", None)
+                if _tune_process_group is not None or (
+                    outer_ops and self._has_active_tactic_overrides()
+                ):
+                    # Verify override agreement before cache checks so rank-local
+                    # override mismatches fail cleanly without retiring a valid
+                    # shared cache entry, and reject nested stage overrides
+                    # (including rank_tactics(..., k=1) delegating to choose_one).
+                    profile_overrides: list[Any] = []
+                    if self._has_active_tactic_overrides():
+
+                        def override_blocked(rn: str, tac: Any) -> bool:
+                            return self._blocklist.is_blocked(custom_op, rn, tac)
+
+                        for p_cand in profiles:
+                            p_keys = [
+                                (
+                                    r_id,
+                                    AutoTuner._get_cache_key(
+                                        custom_op,
+                                        r,
+                                        p_cand.get_opt_shapes(),
+                                        tuning_config,
+                                        r.get_cache_key_extras(inputs),
+                                    ),
+                                )
+                                for r_id, r in enumerate(runners)
+                            ]
+                            hit = self._lookup_tactic_override(
+                                custom_op,
+                                runners,
+                                p_keys,
+                                inputs,
+                                blocked=override_blocked,
+                                rejections=None,
+                                validation_profile=p_cand,
+                            )
+                            if hit is not None and outer_ops:
+                                raise ValueError(
+                                    f"Tactic override for nested stage op '{custom_op}' "
+                                    f"(runner={hit[1]}, source={hit[3]}) is not supported "
+                                    f"during compound tuning of '{outer_ops[-1]}'. Pin the "
+                                    f"outer op '{outer_ops[-1]}' with its compound tactic "
+                                    f"instead."
+                                )
+                            profile_overrides.append(
+                                (hit[0], hit[1], hit[2]) if hit is not None else None
+                            )
+                        final_keys = [
+                            (
+                                r_id,
+                                AutoTuner._get_cache_key(
+                                    custom_op,
+                                    r,
+                                    input_shapes,
+                                    tuning_config,
+                                    r.get_cache_key_extras(inputs),
+                                ),
+                            )
+                            for r_id, r in enumerate(runners)
+                        ]
+                        final_hit = self._lookup_tactic_override(
+                            custom_op,
+                            runners,
+                            final_keys,
+                            inputs,
+                            blocked=override_blocked,
+                            rejections=None,
+                        )
+                        if final_hit is not None and outer_ops:
+                            raise ValueError(
+                                f"Tactic override for nested stage op '{custom_op}' "
+                                f"(runner={final_hit[1]}, source={final_hit[3]}) is not "
+                                f"supported during compound tuning of '{outer_ops[-1]}'. "
+                                f"Pin the outer op '{outer_ops[-1]}' with its compound "
+                                f"tactic instead."
+                            )
+                        profile_overrides.append(
+                            (final_hit[0], final_hit[1], final_hit[2])
+                            if final_hit is not None
+                            else None
+                        )
+                    else:
+                        profile_overrides = [None] * (len(profiles) + 1)
+                    if _tune_process_group is not None:
+                        override_plan = tuple(profile_overrides)
             except (_TuningGroupError, _StickyCudaError):
                 raise
             except Exception as exc:
@@ -4165,7 +4261,7 @@ class AutoTuner:
                 plan_error = f"{type(exc).__name__}: {exc}"
             _check_tuning_group_phase(
                 ("profiles", custom_op),
-                (len(profiles), self._profiling_policy(tuning_config)),
+                (len(profiles), self._profiling_policy(tuning_config), override_plan),
                 plan_error,
             )
             # Record the total configs to try
@@ -4335,7 +4431,12 @@ class AutoTuner:
                             valid_tactics = []
                             retry_tactics = False
                             try:
-                                valid_tactics = r.get_valid_tactics(tensors, p)
+                                choose_one_ops = self._get_choose_one_op_stack()
+                                choose_one_ops.append(custom_op)
+                                try:
+                                    valid_tactics = r.get_valid_tactics(tensors, p)
+                                finally:
+                                    choose_one_ops.pop()
                                 retry_tactics = (
                                     profiling_candidates is not None
                                     and r._retry_empty_tactics
@@ -5043,6 +5144,8 @@ class AutoTuner:
             # Read before enumeration, as choose_one() does, so a pool that
             # changes during preparation is ranked again on the next pass.
             tactic_key = None
+            cache_key: ProfilingCacheKey | None = None
+            override_hit: tuple[int, str, Any, str] | None = None
             try:
                 input_shapes = tuple(self._get_input_sizes(inputs))
                 profiles = self._generate_optimization_profiles(tuning_config, inputs)
@@ -5071,6 +5174,38 @@ class AutoTuner:
                         f"while ranking '{custom_op}'"
                     ) from e
 
+                cache_key = AutoTuner._get_cache_key(
+                    custom_op,
+                    runner,
+                    profile.get_opt_shapes(),
+                    tuning_config,
+                    runner.get_cache_key_extras(inputs),
+                )
+                if self._has_active_tactic_overrides():
+                    override_hit = self._lookup_tactic_override(
+                        custom_op,
+                        runners,
+                        [(0, cache_key)],
+                        inputs,
+                        blocked=lambda rn, tac: self._blocklist.is_blocked(
+                            custom_op, rn, tac
+                        ),
+                        rejections=None,
+                        validation_profile=profile,
+                    )
+                    if override_hit is not None:
+                        outer_ops = getattr(
+                            self._override_local, "choose_one_op_stack", None
+                        )
+                        if outer_ops:
+                            raise ValueError(
+                                f"Tactic override for nested stage op '{custom_op}' "
+                                f"(runner={override_hit[1]}, source={override_hit[3]}) "
+                                f"is not supported during compound tuning of "
+                                f"'{outer_ops[-1]}'. Pin the outer op '{outer_ops[-1]}' "
+                                f"with its compound tactic instead."
+                            )
+
             except (_TuningGroupError, _StickyCudaError):
                 raise
             except Exception as exc:
@@ -5080,33 +5215,19 @@ class AutoTuner:
 
             _check_tuning_group_phase(
                 ("ranking_profile", custom_op),
-                self._profiling_policy(tuning_config),
+                (
+                    self._profiling_policy(tuning_config),
+                    (override_hit[1], override_hit[2])
+                    if override_hit is not None
+                    else None,
+                ),
                 plan_error,
             )
-            cache_key = AutoTuner._get_cache_key(
-                custom_op,
-                runner,
-                profile.get_opt_shapes(),
-                tuning_config,
-                runner.get_cache_key_extras(inputs),
-            )
+            assert cache_key is not None
             # A shortlist is reused only for the same measurement policy and
             # the same declared tactic pool (see get_tactic_cache_key).
             shortlist_identity = (self._profiling_policy(tuning_config), tactic_key)
             ranked_cache = self._ranked_cache()
-            override_hit: tuple[int, str, Any, str] | None = None
-            if self._has_active_tactic_overrides():
-                override_hit = self._lookup_tactic_override(
-                    custom_op,
-                    runners,
-                    [(0, cache_key)],
-                    inputs,
-                    blocked=lambda rn, tac: self._blocklist.is_blocked(
-                        custom_op, rn, tac
-                    ),
-                    rejections=None,
-                    validation_profile=profile,
-                )
             if override_hit is not None:
                 local_hit = True
                 hit_shortlist: tuple[Any, ...] = (override_hit[2],)

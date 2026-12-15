@@ -5465,6 +5465,7 @@ def _is_valid_cudnn_engine_knob_tactic(tactic: Any) -> bool:
         return False
     if not isinstance(knob_items, tuple):
         return False
+    prev_knob_id: int | None = None
     for item in knob_items:
         if (
             not isinstance(item, tuple)
@@ -5475,6 +5476,11 @@ def _is_valid_cudnn_engine_knob_tactic(tactic: Any) -> bool:
             or not isinstance(item[1], int)
         ):
             return False
+        # Require strictly sorted unique knob IDs matching _cudnn_graph_engine_knob_tactics
+        # so TacticsBlocklist lookup and cuDNN plan dispatch use the same canonical identity.
+        if prev_knob_id is not None and item[0] <= prev_knob_id:
+            return False
+        prev_knob_id = item[0]
         if CUDNN_AVAILABLE:
             try:
                 kt = cudnn.knob_type(item[0])

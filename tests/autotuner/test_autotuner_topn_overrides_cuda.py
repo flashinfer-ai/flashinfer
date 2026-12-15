@@ -163,6 +163,8 @@ def test_gemm_runners_max_candidates_pruning_and_accuracy(
         backend, cc
     ):
         pytest.skip(f"{op_name}(backend={backend!r}) unsupported on sm{cc}")
+    if backend == "cudnn" and not gemm_base.CUDNN_AVAILABLE:
+        pytest.skip("cuDNN frontend not available")
 
     tuner = _clean_tuner()
     profiled = _spy_profile(monkeypatch)
@@ -296,6 +298,8 @@ def test_cudnn_declarative_override_skips_plan_portfolio_and_validates(
         "cudnn", cc
     ):
         pytest.skip(f"{op_name}(backend='cudnn') unsupported on sm{cc}")
+    if not gemm_base.CUDNN_AVAILABLE:
+        pytest.skip("cuDNN frontend not available")
     if not gemm_base._is_cudnn_override_shape_available():
         pytest.skip("requires cuDNN override_shape support")
     import cudnn
@@ -345,12 +349,33 @@ def test_cudnn_declarative_override_skips_plan_portfolio_and_validates(
             out_override = run()
         _check_accuracy(out_override, ref, min_cos)
 
-        # Invalid cuDNN overrides (negative engine id, invalid knob_type, float -1.0)
-        # must be rejected cleanly by validate_tactic and fall back safely.
+        # Invalid cuDNN overrides (negative engine id, invalid knob_type, float -1.0,
+        # unsorted knob pairs, duplicate knob IDs) must be rejected cleanly by
+        # validate_tactic and fall back safely.
         monkeypatch.undo()
         profiled = _spy_profile(monkeypatch)
         tuner._logged_override_hits.clear()
-        for bad_tactic in [(-1, ()), (0, ((999999, 0),)), -1.0]:
+        valid_knobs = sorted(
+            {
+                int(val)
+                for name in dir(cudnn.knob_type)
+                if not name.startswith("_")
+                and isinstance(
+                    (val := getattr(cudnn.knob_type, name, None)), cudnn.knob_type
+                )
+                and int(val) >= 0
+            }
+        )
+        assert len(valid_knobs) >= 2
+        unsorted_tactic = (0, ((valid_knobs[1], 0), (valid_knobs[0], 0)))
+        dup_tactic = (0, ((valid_knobs[0], 0), (valid_knobs[0], 1)))
+        for bad_tactic in [
+            (-1, ()),
+            (0, ((999999, 0),)),
+            -1.0,
+            unsorted_tactic,
+            dup_tactic,
+        ]:
             tuner.clear_cache()
             profiled.clear()
             bad_override = {
