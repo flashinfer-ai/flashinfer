@@ -101,6 +101,10 @@ PrimTS sparse MLA decode kernels specialize on the GPU, so
 compute capability, occupancy) and per model (heads, rows) without a GPU; a SKU
 missing from its table JITs as before. The module lives outside `prims_ts/`
 because every source there is part of those kernels' key.
+The fused KDA decode and DSV4 HCA decode runtimes build their kernel name and
+compile closure through the same helper the export uses (`_kernel_spec_args`,
+`_hca_kernel_spec_args`), so a registered form and the runtime lookup cannot
+drift apart; HCA bakes the 2-CTA occupancy, so it ships for 148-SM parts only.
 
 ### Source-key coverage
 

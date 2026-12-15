@@ -12,6 +12,15 @@ hard error.
 from __future__ import annotations
 
 import os
+
+# Support direct execution by torchrun as well as module execution.
+if not __package__:
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from tests.comm.test_helpers.distributed import new_rank_tcp_store
 from datetime import timedelta
 import sys
 
@@ -39,19 +48,7 @@ def main() -> int:
         local_rank = int(os.environ.get("LOCAL_RANK", rank))
         torch.cuda.set_device(local_rank)
 
-    # NIXL Buffer rendezvous needs a TCPStore visible to all ranks.
-    # srun/torchrun sets MASTER_ADDR/MASTER_PORT for the NCCL backend;
-    # we open a NEW TCPStore on a sibling port for NIXL — using the
-    # same port as torch.distributed would clash.
-    master_addr = os.environ.get("MASTER_ADDR", "127.0.0.1")
-    master_port = int(os.environ.get("MASTER_PORT", "29500"))
-    nixl_port = master_port + 1
-    tcp_store = dist.TCPStore(
-        host_name=master_addr,
-        port=nixl_port,
-        world_size=world_size,
-        is_master=(rank == 0),
-    )
+    tcp_store = new_rank_tcp_store()
 
     from flashinfer.moe_ep import (
         dummy_moe_weights,

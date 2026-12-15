@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import argparse
 import os
-import socket
 
 import torch
 import torch.distributed as dist
@@ -31,11 +30,14 @@ from b12x.comm.pcie._dma_preparation import (
 from b12x.preparation import PreparationSession
 import torch.multiprocessing as mp
 
+# Support direct execution from the test directory.
+if not __package__:
+    import sys
+    from pathlib import Path
 
-def free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
+    sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
+
+from tests.comm.test_helpers.distributed import file_rendezvous
 
 
 def make_input(rank: int, device: torch.device, iteration: int = 0) -> torch.Tensor:
@@ -71,13 +73,13 @@ def assert_output(
     )
 
 
-def worker(rank: int, world: int, port: int, mode: str) -> None:
+def worker(rank: int, world: int, init_method: str, mode: str) -> None:
     os.environ["B12X_PCIE_DMA_FP8"] = mode
     torch.cuda.set_device(rank)
     device = torch.device(f"cuda:{rank}")
     dist.init_process_group(
         "nccl",
-        init_method=f"tcp://127.0.0.1:{port}",
+        init_method=init_method,
         rank=rank,
         world_size=world,
     )
@@ -163,7 +165,8 @@ def main() -> None:
     world = 4
     if not torch.cuda.is_available() or torch.cuda.device_count() < world:
         raise RuntimeError("this gate requires four visible CUDA GPUs")
-    mp.spawn(worker, args=(world, free_port(), args.mode), nprocs=world, join=True)
+    with file_rendezvous() as init_method:
+        mp.spawn(worker, args=(world, init_method, args.mode), nprocs=world, join=True)
 
 
 if __name__ == "__main__":
