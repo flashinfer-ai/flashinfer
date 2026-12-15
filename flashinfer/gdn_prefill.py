@@ -2505,15 +2505,6 @@ def chunk_gated_delta_rule(
             raise ValueError(
                 "max_seqlen is smaller than the longest sequence in cu_seqlens_cpu"
             )
-    # The CP rule takes ceil(total_seq_len / num_seqs) when there is no host
-    # copy: exact for one sequence, otherwise a lower bound, so the ">= 8192"
-    # test never sends a batch whose longest sequence is shorter to CP (a ragged
-    # batch can only miss it).  The V32 rule stays on the exact value.
-    sm8x_cp_max_seqlen = (
-        minimum_cp_max_seqlen
-        if _arch_major == 8 and sm8x_max_seqlen is None
-        else sm8x_max_seqlen
-    )
     cp_heuristic_matches = (
         (
             _arch_major in (9, 10, 12)
@@ -2525,9 +2516,10 @@ def chunk_gated_delta_rule(
             )
         )
         or should_use_cp_sm80_host(
-            sm8x_cp_max_seqlen,
+            sm8x_max_seqlen,
             _parallel_work,
             _device_capability,
+            minimum_cp_max_seqlen,
         )
         or should_use_cp_sm110_host(
             _parallel_work,
