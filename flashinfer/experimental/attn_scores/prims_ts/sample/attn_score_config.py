@@ -49,6 +49,7 @@ def _sample_fields(cfg):
         field.name: getattr(cfg, field.name)
         for field in dataclasses.fields(cfg)
         if (field.name != "uniform_query_weight" or cfg.uniform_query_weight)
+        and (field.name != "cluster_q" or cfg.cluster_q != 1)
     }
 
 
