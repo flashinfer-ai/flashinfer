@@ -161,6 +161,7 @@ class WorkflowRecoveryTests(unittest.TestCase):
         for req in (
             "workflow_run:",
             "workflow_dispatch:",
+            "github.ref == format('refs/heads/{0}', github.event.repository.default_branch)",
             "ref: ${{ github.event.repository.default_branch }}",
             "api_gate.py scan",
             "group: api-compatibility-${{ github.repository }}-${{ needs.resolve-pr.outputs.pr_number }}",
@@ -243,14 +244,18 @@ const fs = require('fs');
 const c = JSON.parse(fs.readFileSync(0, 'utf8'));
 Object.assign(process.env, c.env);
 let reads = 0;
+const statuses = [];
 const github = {rest: {pulls: {
   get: async () => { reads++; throw Error('503'); }, list: () => {}
-}, repos: {listPullRequestsAssociatedWithCommit: async () => ({data: c.peers})}},
-  paginate: async () => c.peers};
+}, repos: {
+  listPullRequestsAssociatedWithCommit: async () => ({data: c.peers}),
+  createCommitStatus: async (args) => { statuses.push(args); return {data: {}}; },
+}}, paginate: async () => c.peers};
 const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
 new AsyncFunction('github', 'context', 'core', c.script)(github,
-  {repo: {owner: 'org', repo: 'repo'}}, {info: () => {}, warning: () => {}})
-  .then(result => process.stdout.write(JSON.stringify({result, reads})))
+  {repo: {owner: 'org', repo: 'repo'}, serverUrl: 'https://github.com', runId: 7},
+  {info: () => {}, warning: () => {}})
+  .then(result => process.stdout.write(JSON.stringify({result, reads, statuses})))
   .catch(e => { console.error(e); process.exitCode = 1; });
 """
         peer = {
@@ -303,9 +308,24 @@ new AsyncFunction('github', 'context', 'core', c.script)(github,
                         capture_output=True,
                         check=True,
                     )
+                    payload = json.loads(result.stdout)
                     self.assertEqual(
-                        {"result": expected, "reads": 0}, json.loads(result.stdout)
+                        {"result": expected, "reads": 0},
+                        {"result": payload["result"], "reads": payload["reads"]},
                     )
+                    if env.get("PEER_COUNT") == "2":
+                        self.assertEqual(1, len(payload["statuses"]))
+                        self.assertEqual(
+                            ("a" * 40, "failure", "API compatibility"),
+                            (
+                                payload["statuses"][0]["sha"],
+                                payload["statuses"][0]["state"],
+                                payload["statuses"][0]["context"],
+                            ),
+                        )
+                        self.assertIn("shared", payload["statuses"][0]["description"])
+                    else:
+                        self.assertEqual([], payload["statuses"])
         # The deferred lookup still rejects a confirmed closed or non-main PR.
         for key, value in (("state", "closed"), ("base", {"ref": "release"})):
             fixture = bot_tests.TransportTests()
@@ -463,3 +483,89 @@ new AsyncFunction('github', 'context', 'core', c.script)(github,
                 {},
             )
         self.assertEqual(["error"], [post["state"] for post in posts])
+
+    def test_bot_head_capture_pins_comment_and_manual_fallback_to_start_sha(self):
+        workflow = ROOT / ".github/workflows/bot-run-request-check.yml"
+        source = workflow.read_text()
+        section = source.split("      - name: Capture evaluation head\n", 1)[1].split(
+            "      - name:", 1
+        )[0]
+        script = textwrap.dedent(section.split("        run: |\n", 1)[1])
+        h1, h2 = "a" * 40, "c" * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_gh = root / "gh"
+            fake_gh.write_text(
+                '#!/bin/sh\necho call >> "$CALLS_FILE"\necho "$REMOTE_HEAD"\n'
+            )
+            fake_gh.chmod(0o755)
+            for event_head, remote_head, calls, success in (
+                (h1, h2, 0, True),
+                ("", h1, 1, True),
+                ("", "bad", 1, False),
+            ):
+                output, counter = root / "output", root / "calls"
+                output.write_text("")
+                counter.write_text("")
+                env = {
+                    **os.environ,
+                    "PATH": str(root) + os.pathsep + os.environ["PATH"],
+                    "EVENT_HEAD_SHA": event_head,
+                    "REMOTE_HEAD": remote_head,
+                    "GITHUB_OUTPUT": str(output),
+                    "CALLS_FILE": str(counter),
+                    "GITHUB_REPOSITORY": "org/repo",
+                    "PR_NUMBER": "42",
+                }
+                result = subprocess.run(
+                    ["bash", "-e", "-c", script],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(success, result.returncode == 0)
+                self.assertEqual(calls, len(counter.read_text().splitlines()))
+                self.assertEqual(f"sha={h1}\n" if success else "", output.read_text())
+        self.assertEqual(3, source.count("HEAD_SHA: ${{ steps.head.outputs.sha }}"))
+        self.assertIn("steps.head.outputs.sha != ''", source)
+
+        # After a push from h1 -> h2, a failed comment/manual job pinned to h1 must not write error to h2.
+        posts = []
+
+        def fake_open(req, timeout=60):
+            if req.get_method() == "GET" and "/pulls/" in req.full_url:
+                return io.BytesIO(
+                    json.dumps(
+                        {
+                            "state": "open",
+                            "base": {"ref": "main"},
+                            "head": {"sha": h2},
+                        }
+                    ).encode()
+                )
+            posts.append(req.full_url)
+            return io.BytesIO(b"{}")
+
+        for event_name, action in (
+            ("issue_comment", "deleted"),
+            ("workflow_dispatch", ""),
+        ):
+            env = {
+                "GH_TOKEN": "dummy",
+                "GITHUB_API_URL": "https://api.example",
+                "GITHUB_SERVER_URL": "https://github.com",
+                "GITHUB_REPOSITORY": "org/repo",
+                "GITHUB_RUN_ID": "99",
+                "PR_NUMBER": "42",
+                "HEAD_SHA": h1,
+                "EVENT_NAME": event_name,
+                "COMMENT_ACTION": action,
+                "BOT_GATE_STATE": "error",
+                "BOT_GATE_DESCRIPTION": "failed",
+            }
+            with (
+                patch.dict(os.environ, env),
+                patch("urllib.request.urlopen", side_effect=fake_open),
+            ):
+                exec(compile(inline_script(workflow), "<bot-pinned>", "exec"), {})
+        self.assertEqual([], posts)

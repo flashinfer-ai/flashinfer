@@ -245,3 +245,129 @@ class RecoveryTests(unittest.TestCase):
             entry = source.tree(source.tree_sha)["tree"][0]
             self.assertEqual(path, entry["path"])
             self.assertEqual(content.decode(), source.blob(entry["sha"], 100))
+
+    def test_workflow_dispatch_provenance_requires_default_branch(self):
+        h = "a" * 40
+        fixture = api_tests.ApiGateWorkflowSplitTest()
+        state, _, run_scan, run_cmd, latest = fixture._make_harness(head_sha=h)
+        report = fixture._report(h)
+        for rid, cid, kwargs in (
+            ("40", 801, {"head_branch": "feature"}),
+            ("41", 802, {"head_repo": "fork/repo"}),
+        ):
+            run_scan(rid, report, h, event="workflow_dispatch", **kwargs)
+            run_cmd(
+                f"{rid}1",
+                cid,
+                "@flashinfer-bot API BREAK expected",
+                scan=lambda _pr: (_ for _ in ()).throw(AssertionError("untrusted")),
+            )
+            self.assertEqual("failure", latest(h))
+            self.assertIn((cid, "confused"), state["reactions"])
+        run_scan("42", report, h, event="workflow_dispatch", head_branch="main")
+        run_cmd("421", 803, "@flashinfer-bot API BREAK expected", report)
+        self.assertEqual("success", latest(h))
+
+    def test_stale_test_merge_base_falls_back_to_live_main(self):
+        from pr_checks.api_gate import Context
+
+        comp = api_tests.PrComparisonTest()
+        with comp.repository(sync_main=True, change_pr_api=False) as snap:
+            repo, stale_base, target, pr_head, old_merge = snap
+            api_tests.run_git(repo, "remote", "add", "origin", str(repo))
+            # Advance main with an API change after old_merge was built against target,
+            # and sync the PR branch onto new_main while refs/pull/3/merge stays stale.
+            api_tests.run_git(repo, "checkout", "-q", "main")
+            main_api = repo / "flashinfer/main_api.py"
+            main_api.write_text(main_api.read_text().replace("'new'", "'newer'"))
+            api_tests.run_git(repo, "add", "flashinfer/main_api.py")
+            api_tests.run_git(repo, "commit", "-qm", "advance main")
+            new_main = api_tests.run_git(repo, "rev-parse", "HEAD")
+            api_tests.run_git(repo, "checkout", "-q", "pr")
+            api_tests.run_git(repo, "merge", "--no-ff", "main", "-m", "sync new main")
+            synced_head = api_tests.run_git(repo, "rev-parse", "HEAD")
+            # Build a stale test merge whose second parent is synced_head, first parent is old target.
+            api_tests.run_git(repo, "checkout", "-q", "--detach", target)
+            api_tests.run_git(
+                repo, "merge", "--no-ff", synced_head, "-m", "stale test merge"
+            )
+            stale_merge = api_tests.run_git(repo, "rev-parse", "HEAD")
+            api_tests.run_git(repo, "update-ref", "refs/pull/3/merge", stale_merge)
+            api_tests.run_git(repo, "update-ref", "refs/pull/3/head", synced_head)
+            api_tests.run_git(repo, "checkout", "-q", "--detach", new_main)
+            api = Mock()
+            api.request.return_value = {"object": {"sha": new_main}}
+            gate = Gate(api, Context("org/repo", "1", {}))
+            pr = {
+                "number": 3,
+                "base": {"sha": stale_base},
+                "head": {"sha": synced_head},
+            }
+            with (
+                api_tests.working_directory(repo),
+                patch("pr_checks.api_gate.time.sleep"),
+            ):
+                resolved_base, resolved_head = gate._resolve_scan_commits(
+                    pr, dict(os.environ)
+                )
+                report = gate.scan(pr)
+            self.assertEqual((new_main, synced_head), (resolved_base, resolved_head))
+            self.assertEqual("COMPLETE", report["execution_status"])
+            self.assertEqual(new_main, report["base"])
+            self.assertEqual([], report["findings"])
+
+    def test_command_failures_after_pending_publish_error_status(self):
+        h = "a" * 40
+        fixture = api_tests.ApiGateWorkflowSplitTest()
+        state, gate_for, run_scan, _, latest = fixture._make_harness(head_sha=h)
+        report = fixture._report(h)
+        run_scan("50", report, h)
+
+        # 1. write_report failure in command_scan must clear pending to error.
+        g1 = gate_for("51", "issue_comment", "ci-bot-commands.yml")
+        pr = g1.bind(g1.pull(42))
+        g1.write_report = Mock(side_effect=OSError("disk full"))
+        self.assertIsNone(g1.command_scan(pr, lambda _p: dict(report)))
+        self.assertEqual("error", latest(h))
+
+        # 2. scan_context status failure in command_scan must clear pending to error.
+        g2 = gate_for("52", "issue_comment", "ci-bot-commands.yml")
+        real_status = g2.status
+
+        def fail_scan_status(p, name, st, desc):
+            if name == g2.scan_context(p) and st == "success":
+                raise GitHubError(502, "bad gateway")
+            return real_status(p, name, st, desc)
+
+        g2.status = fail_scan_status
+        self.assertIsNone(g2.command_scan(pr, lambda _p: dict(report)))
+        self.assertEqual("error", latest(h))
+
+        # 3. exception_context status failure in handle_command must clear pending to error.
+        run_scan("53", report, h)
+        c = {
+            "id": 901,
+            "body": "@flashinfer-bot API BREAK expected",
+            "user": {"login": "maintainer", "type": "User"},
+            "created_at": "2026-12-10T00:05:00Z",
+            "updated_at": "2026-12-10T00:05:00Z",
+            "html_url": "https://github.com/org/repo/pull/42#issuecomment-901",
+        }
+        state["comments"][901] = c
+        g3 = gate_for(
+            "54",
+            "issue_comment",
+            "ci-bot-commands.yml",
+            {"action": "created", "issue": {"number": 42}, "comment": c},
+        )
+        real_status3 = g3.status
+
+        def fail_exc_status(p, name, st, desc):
+            if name == g3.exception_context(p) and st == "success":
+                raise GitHubError(502, "bad gateway")
+            return real_status3(p, name, st, desc)
+
+        g3.status = fail_exc_status
+        g3.handle_command(scan=lambda _p: dict(report))
+        self.assertEqual("error", latest(h))
+        self.assertNotIn((901, "+1"), state["reactions"])

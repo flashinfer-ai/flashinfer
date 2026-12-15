@@ -129,12 +129,26 @@ jobs:
       group: bot-run-request-${{ github.repository }}-${{ needs.resolve-pr.outputs.pr_number }}
       queue: max
     steps:
+      - name: Capture evaluation head
+        id: head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ needs.resolve-pr.outputs.pr_number }}
+          EVENT_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          pr_head_sha="$EVENT_HEAD_SHA"
+          if [ -z "$pr_head_sha" ]; then
+            pr_head_sha=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq .head.sha)
+          fi
+          [[ "$pr_head_sha" =~ ^[a-f0-9]{40}$ ]] || exit 1
+          echo "sha=$pr_head_sha" >> "$GITHUB_OUTPUT"
+
       - name: Mark bot run request pending
         if: github.event_name == 'workflow_run'
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ needs.resolve-pr.outputs.pr_number }}
-          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_SHA: ${{ steps.head.outputs.sha }}
           EVENT_NAME: ${{ github.event_name }}
           COMMENT_ACTION: ${{ github.event.action }}
           BOT_GATE_STATE: pending
@@ -239,7 +253,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
           PR_NUMBER: ${{ needs.resolve-pr.outputs.pr_number }}
-          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_SHA: ${{ steps.head.outputs.sha }}
           EVENT_NAME: ${{ github.event_name }}
           COMMENT_ACTION: ${{ github.event.action }}
         run: >-
@@ -250,11 +264,11 @@ jobs:
           --comment-action "$COMMENT_ACTION"
 
       - name: Fail bot run request gate if workflow execution failed
-        if: (failure() || cancelled()) && steps.publish.outcome != 'success'
+        if: (failure() || cancelled()) && steps.publish.outcome != 'success' && steps.head.outputs.sha != ''
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ needs.resolve-pr.outputs.pr_number }}
-          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_SHA: ${{ steps.head.outputs.sha }}
           EVENT_NAME: ${{ github.event_name }}
           COMMENT_ACTION: ${{ github.event.action }}
           BOT_GATE_STATE: error

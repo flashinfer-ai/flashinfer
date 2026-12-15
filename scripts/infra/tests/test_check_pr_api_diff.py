@@ -118,7 +118,7 @@ class PrComparisonTest(unittest.TestCase):
             if sync_main:
                 run_git(repo, "merge", "--no-ff", "main", "-m", "sync main")
             pr_head = run_git(repo, "rev-parse", "HEAD")
-            run_git(repo, "checkout", "-q", "main")
+            run_git(repo, "checkout", "-q", "--detach", "main")
             run_git(repo, "merge", "--no-ff", "pr", "-m", "PR test merge")
             yield repo, stale_base, target, pr_head, run_git(repo, "rev-parse", "HEAD")
 
@@ -779,11 +779,21 @@ class ApiGateWorkflowSplitTest(unittest.TestCase):
 
         api = FakeAPI()
 
-        def gate_for(run_id, event, workflow, payload=None):
+        def gate_for(
+            run_id,
+            event,
+            workflow,
+            payload=None,
+            *,
+            head_branch="main",
+            head_repo="org/repo",
+        ):
             state["runs"][run_id] = {
                 "event": event,
                 "path": f".github/workflows/{workflow}",
                 "repository": {"full_name": "org/repo"},
+                "head_branch": head_branch,
+                "head_repository": {"full_name": head_repo},
             }
             g = Gate(api, Context("org/repo", run_id, payload or {}))
             g.publish = lambda *a, **kw: {"posted": 0}
@@ -795,8 +805,9 @@ class ApiGateWorkflowSplitTest(unittest.TestCase):
             expected_head,
             event="workflow_run",
             wf="pr-api-compatibility-report.yml",
+            **run_kwargs,
         ):
-            g = gate_for(run_id, event, wf)
+            g = gate_for(run_id, event, wf, **run_kwargs)
             g.scan = lambda pr: dict(report)
             g.run_scan(42, expected_head=expected_head)
 

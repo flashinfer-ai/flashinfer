@@ -107,6 +107,10 @@ class Context:
     def run_url(self) -> str:
         return f"{self.server_url}/{self.repository}/actions/runs/{self.run_id}"
 
+    @property
+    def default_branch(self) -> str:
+        return (self.payload.get("repository") or {}).get("default_branch") or "main"
+
     @classmethod
     def from_env(cls) -> Context:
         return cls(
@@ -220,11 +224,19 @@ class Gate:
         run = self.api.request(
             "GET", f"{self.root}/actions/runs/{target[len(prefix) :]}"
         )
-        return (
-            run.get("event") == event
-            and (run.get("path") or "").split("@")[0] == f".github/workflows/{workflow}"
-            and run.get("repository", {}).get("full_name") == self.context.repository
-        )
+        if (
+            run.get("event") != event
+            or (run.get("path") or "").split("@")[0] != f".github/workflows/{workflow}"
+            or (run.get("repository") or {}).get("full_name") != self.context.repository
+        ):
+            return False
+        if event == "workflow_dispatch":
+            return (
+                run.get("head_branch") == self.context.default_branch
+                and (run.get("head_repository") or {}).get("full_name")
+                == self.context.repository
+            )
+        return True
 
     def trusted_scan(self, record: dict) -> bool:
         return (
@@ -335,18 +347,61 @@ class Gate:
                     raise
                 time.sleep(2**attempt)
 
+    def _live_main_sha(self, number: int, env: dict[str, str]) -> str:
+        if self.api is not None:
+            try:
+                ref = self.api.request("GET", f"{self.root}/git/ref/heads/main")
+            except Exception as error:
+                raise RuntimeError(
+                    f"Could not resolve live main ref for PR #{number}: {error}"
+                ) from error
+            target_base = (ref or {}).get("object", {}).get("sha", "")
+            if not re.fullmatch(r"[a-f0-9]{40}", target_base):
+                raise RuntimeError(
+                    f"Live main ref returned invalid commit SHA for PR #{number}"
+                )
+            return target_base
+        try:
+            self._git_fetch(["origin", "refs/heads/main"], env)
+            return subprocess.check_output(
+                [
+                    "git",
+                    "rev-parse",
+                    "--verify",
+                    "--end-of-options",
+                    "FETCH_HEAD^{commit}",
+                ],
+                env=env,
+                text=True,
+                stderr=subprocess.PIPE,
+            ).strip()
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+            raise RuntimeError(
+                f"Could not resolve live main ref for PR #{number}: {error}"
+            ) from error
+
     def _resolve_scan_commits(self, pr: dict, env: dict[str, str]) -> tuple[str, str]:
         number = pr["number"]
         head_sha = pr["head"]["sha"]
+        target_base = self._live_main_sha(number, env)
 
         # Prefer GitHub's test merge (retried briefly while GitHub materializes it).
         merge_error: Exception | None = None
         for attempt in range(2):
+            if attempt > 0:
+                target_base = self._live_main_sha(number, env)
             try:
                 self._git_fetch(
                     ["origin", f"refs/pull/{number}/merge"], env, attempts=1
                 )
-                return resolve_pr_comparison("FETCH_HEAD", head_sha, env=env)
+                merge_base, resolved_head = resolve_pr_comparison(
+                    "FETCH_HEAD", head_sha, env=env
+                )
+                if merge_base != target_base:
+                    raise RuntimeError(
+                        f"PR #{number} test merge base {merge_base} lags behind main {target_base}"
+                    )
+                return merge_base, resolved_head
             except (
                 subprocess.CalledProcessError,
                 subprocess.TimeoutExpired,
@@ -378,37 +433,7 @@ class Gate:
             raise RuntimeError(
                 f"PR #{number} head ref resolved to {fetched_head}, expected {head_sha}"
             )
-        if self.api is not None:
-            try:
-                ref = self.api.request("GET", f"{self.root}/git/ref/heads/main")
-            except Exception as error:
-                raise RuntimeError(
-                    f"Could not resolve live main ref for PR #{number}: {error}"
-                ) from error
-            target_base = (ref or {}).get("object", {}).get("sha", "")
-            if not re.fullmatch(r"[a-f0-9]{40}", target_base):
-                raise RuntimeError(
-                    f"Live main ref returned invalid commit SHA for PR #{number}"
-                )
-        else:
-            try:
-                self._git_fetch(["origin", "refs/heads/main"], env)
-                target_base = subprocess.check_output(
-                    [
-                        "git",
-                        "rev-parse",
-                        "--verify",
-                        "--end-of-options",
-                        "FETCH_HEAD^{commit}",
-                    ],
-                    env=env,
-                    text=True,
-                    stderr=subprocess.PIPE,
-                ).strip()
-            except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
-                raise RuntimeError(
-                    f"Could not resolve live main ref for PR #{number}: {error}"
-                ) from error
+        target_base = self._live_main_sha(number, env)
         if (
             subprocess.run(
                 ["git", "cat-file", "-e", f"{target_base}^{{commit}}"],
@@ -564,6 +589,10 @@ class Gate:
                 )
             return False
 
+    def _fail_pending_gate(self, pr: dict, description: str) -> None:
+        if self.same_open_main_head(pr):
+            self.status(pr, GATE, "error", description)
+
     def command_scan(self, pr: dict, scan) -> dict | None:
         self.status(pr, GATE, "pending", "Re-evaluating API compatibility")
         try:
@@ -572,16 +601,35 @@ class Gate:
                 raise RuntimeError("API rescan did not complete")
         except Exception as error:
             self.warning(str(error))
-            if not self.current_head(pr):
+            try:
+                is_current = self.current_head(pr)
+            except Exception as check_error:
+                self.warning(f"API rescan head check failed: {check_error}")
+                self._fail_pending_gate(pr, "API rescan failed; inspect workflow logs")
+                return None
+            if not is_current:
                 if self.same_open_main_head(pr):
-                    self.status(
-                        pr, self.scan_context(pr), "error", "Trusted API rescan failed"
-                    )
+                    try:
+                        self.status(
+                            pr,
+                            self.scan_context(pr),
+                            "error",
+                            "Trusted API rescan failed",
+                        )
+                    except Exception as status_error:
+                        self.warning(
+                            f"API scan status could not be updated: {status_error}"
+                        )
                     self.status(
                         pr, GATE, "error", "API rescan failed; inspect workflow logs"
                     )
                 return None
-            self.status(pr, self.scan_context(pr), "error", "Trusted API rescan failed")
+            try:
+                self.status(
+                    pr, self.scan_context(pr), "error", "Trusted API rescan failed"
+                )
+            except Exception as status_error:
+                self.warning(f"API scan status could not be updated: {status_error}")
             self.status(pr, GATE, "error", "API rescan failed; inspect workflow logs")
             failed = {
                 "execution_status": "FAILED",
@@ -590,25 +638,26 @@ class Gate:
                 "base": pr["base"]["sha"],
                 "head": pr["head"]["sha"],
             }
-            self.write_report(failed)
             try:
+                self.write_report(failed)
                 self.publish(pr, failed)
             except Exception as publication_error:
                 self.warning(
                     f"API failure summary could not be updated: {publication_error}"
                 )
             return None
-        if not self.current_head(pr):
-            if self.same_open_main_head(pr):
-                self.status(
-                    pr,
-                    GATE,
-                    "error",
-                    "PR base changed during API rescan; retry the command",
+        try:
+            if not self.current_head(pr):
+                self._fail_pending_gate(
+                    pr, "PR base changed during API rescan; retry the command"
                 )
+                return None
+            self.write_report(report)
+            self.status(pr, self.scan_context(pr), "success", self.scan_description(pr))
+        except Exception as error:
+            self.warning(f"API rescan completion failed: {error}")
+            self._fail_pending_gate(pr, "API rescan failed; inspect workflow logs")
             return None
-        self.write_report(report)
-        self.status(pr, self.scan_context(pr), "success", self.scan_description(pr))
         return report
 
     def run_scan(
@@ -822,12 +871,19 @@ class Gate:
         if report is None:
             return
         if command == "expected" and not resumed:
-            self.status(
-                pr,
-                self.exception_context(pr),
-                "success",
-                self.decision_description(pr, command, comment["id"]),
-            )
+            try:
+                self.status(
+                    pr,
+                    self.exception_context(pr),
+                    "success",
+                    self.decision_description(pr, command, comment["id"]),
+                )
+            except Exception as error:
+                self.warning(f"API exception status could not be recorded: {error}")
+                self._fail_pending_gate(
+                    pr, "API gate evaluation failed; retry the command"
+                )
+                return
         if self.evaluate_safely(pr, report) and command == "expected":
             react("+1")
 
