@@ -269,22 +269,92 @@ def test_mm_mxfp8_provider_covers_runner_tactics(monkeypatch, sm_count):
 
 
 @pytest.mark.cpu_only
-def test_bf16_form_list_is_current():
-    """The generated form list matches the runners' current tactic lists."""
+@pytest.mark.parametrize("arch,cc", [("sm100a", (10, 0)), ("sm103a", (10, 3))])
+@pytest.mark.parametrize("sm_count", [148, 160])
+def test_mm_fp4_provider_covers_runner_tactics(monkeypatch, arch, cc, sm_count):
+    """For model shapes in the table, every kernel mm_fp4's cute-dsl runner
+    launches untuned or profiles (NVFP4, bf16 out, PDL, scalar alpha) is
+    packaged, under the name and source hash the runtime looks up."""
     pytest.importorskip("cutlass")
+    import types
+
+    import torch
+
+    from flashinfer.gemm import gemm_base
+    from flashinfer.gemm.gemm_mm_fp4_cute_dsl import (
+        _blockscaled_gemm_cache_key_files,
+        _blockscaled_kernel_disk_name,
+        _mm_fp4_cache_key,
+        mm_fp4_l2_policy,
+    )
+    from flashinfer.gemm.gemm_mm_fp4_cute_dsl_aot import (
+        MM_FP4_CUTE_DSL_AOT_OPERATION as operation,
+    )
+
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda *a, **k: types.SimpleNamespace(
+            multi_processor_count=sm_count, major=cc[0], minor=cc[1]
+        ),
+    )
+    monkeypatch.setattr(gemm_base, "get_device_sm_count", lambda device: sm_count)
+    gemm_base._select_sm100_mm_fp4_splitk_tactic.cache_clear()
+    gemm_base._cute_dsl_gemm_fp4_runner.cache_clear()
+    configs = operation.configs(arch)
+    runner = gemm_base._cute_dsl_gemm_fp4_runner(*cc, True, torch.bfloat16, True)
+    requested = set()
+
+    def request(tactic, m):
+        key = _mm_fp4_cache_key(
+            16,
+            tactic,
+            True,
+            torch.bfloat16,
+            None,
+            mm_fp4_l2_policy(m, tactic[0], tactic[2], tactic[4]),
+        )
+        requested.add(_blockscaled_kernel_disk_name(key, 1, None))
+
+    # Llama-3.1-70B TP8 and Qwen3-235B-A22B TP8 attention.
+    for n, k in ((1280, 8192), (8192, 1024), (7168, 8192), (8192, 3584), (1280, 4096)):
+        for m in (1, 3, 8, 16, 17, 32, 64, 200, 1024, 4096):
+            a = torch.empty((m, k // 2), dtype=torch.uint8, device="meta")
+            b = torch.empty((k // 2, n), dtype=torch.uint8, device="meta")
+            out = torch.empty((m, n), dtype=torch.bfloat16, device="meta")
+            alpha = torch.empty((1,), device="meta")
+            inputs = [a, b, None, None, alpha, None, out, None, None, None]
+            for tactic in runner.get_valid_tactics(inputs, None):
+                request(tactic, m)
+            request(
+                gemm_base._select_sm100_mm_fp4_splitk_tactic(
+                    m, n, k, sm_count, True, cc[1]
+                )
+                or gemm_base._select_sm100_mm_fp4_cute_dsl_tactic(
+                    m, n, k, sm_count, 16
+                ),
+                m,
+            )
+    assert requested <= set(configs), sorted(requested - set(configs))[:5]
+
+    spec = operation.make_spec(next(iter(configs.values())))
+    assert spec.expected_meta["source_sha256"] == cute_dsl_core._hash_source_files(
+        _blockscaled_gemm_cache_key_files()
+    )
+    assert spec.kernel_name.endswith("_macdyn")
+
+
+def _check_generated_forms(script):
+    """Run a form generator against its checked-in output."""
     import importlib.util
     import sys
 
-    path = (
-        Path(__file__).resolve().parents[3]
-        / "scripts"
-        / "gen_cute_dsl_aot_bf16_forms.py"
-    )
-    spec = importlib.util.spec_from_file_location("_gen_bf16_forms", path)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
     import torch
 
+    path = Path(__file__).resolve().parents[3] / "scripts" / script
+    spec = importlib.util.spec_from_file_location("_gen_forms", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
     saved = {
         name: getattr(torch.cuda, name)
         for name in (
@@ -296,13 +366,25 @@ def test_bf16_form_list_is_current():
     }
     try:
         spec.loader.exec_module(module)
-        assert module.current() == module.generate(), (
-            "rerun scripts/gen_cute_dsl_aot_bf16_forms.py"
-        )
+        assert module.current() == module.generate(), f"rerun scripts/{script}"
     finally:
         for name, value in saved.items():
             setattr(torch.cuda, name, value)
         sys.modules.pop(spec.name, None)
+
+
+@pytest.mark.cpu_only
+def test_mm_fp4_form_list_is_current():
+    """The generated form list matches the runner's current tactic lists."""
+    pytest.importorskip("cutlass")
+    _check_generated_forms("gen_cute_dsl_aot_fp4_forms.py")
+
+
+@pytest.mark.cpu_only
+def test_bf16_form_list_is_current():
+    """The generated form list matches the runners' current tactic lists."""
+    pytest.importorskip("cutlass")
+    _check_generated_forms("gen_cute_dsl_aot_bf16_forms.py")
 
 
 @pytest.mark.cpu_only

@@ -500,6 +500,15 @@ def test_mm_fp4_kernel_name_varies_with_every_argument(param):
         assert re.fullmatch(r"[0-9A-Za-z_]+", name), name
 
 
+@pytest.mark.cpu_only
+def test_mm_fp4_runtime_occupancy_name():
+    """Kernels taking the occupancy at launch get a distinct, SKU-free name."""
+    dynamic = _mm_fp4_name(**{**MM_FP4_NAME_BASELINE, "max_active_clusters": None})
+    assert dynamic.endswith("_macdyn")
+    assert dynamic != _mm_fp4_name(**MM_FP4_NAME_BASELINE)
+    assert re.fullmatch(r"[0-9A-Za-z_]+", dynamic), dynamic
+
+
 def _imported_kernel_sources(path, root):
     """``flashinfer.gemm.kernels`` source files imported anywhere in ``path``."""
     package = ".".join(path.relative_to(root).parent.parts)
