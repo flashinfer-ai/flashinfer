@@ -57,6 +57,7 @@ def get_aot_operations() -> tuple:
     """Registered operations; imports must not initialize a GPU."""
     from ..attention.prims_ts_mla_decode_aot import SPARSE_MLA_DECODE_AOT_OPERATION
     from ..gemm.gemm_bf16_cute_dsl_aot import BF16_CUTE_DSL_AOT_OPERATIONS
+    from ..cute_dsl.attention.monolithic.mla_decode_aot import MLA_MONO_AOT_OPERATIONS
     from ..gemm.gemm_mm_mxfp8_cute_dsl_aot import MM_MXFP8_CUTE_DSL_AOT_OPERATION
     from ..kda_kernels.kda_chunked_bt16_aot import KDA_CHUNKED_AOT_OPERATIONS
 
@@ -65,6 +66,7 @@ def get_aot_operations() -> tuple:
         MM_MXFP8_CUTE_DSL_AOT_OPERATION,
         *KDA_CHUNKED_AOT_OPERATIONS,
         SPARSE_MLA_DECODE_AOT_OPERATION,
+        *MLA_MONO_AOT_OPERATIONS,
     )
 
 
