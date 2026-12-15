@@ -540,3 +540,17 @@ def pytest_sessionfinish(session, exitstatus):
             )
     except Exception:  # pragma: no cover - diagnostics must never fail the run
         pass
+
+
+@pytest.fixture(autouse=True)
+def _batch_invariant_flashinfer_class(request, monkeypatch):
+    """FlashInfer's own batch-invariant attention tests pin FlashInfer's class: ``backend="auto"`` takes cuDNN's class on
+    SM100 / SM103 (``wrappers.AUTO_CUDNN_ARCHS``), which ``test_batch_invariant_attention_cudnn.py`` covers."""
+    name = request.module.__name__.rsplit(".", 1)[-1]
+    if (
+        name.startswith("test_batch_invariant_attention")
+        and name != "test_batch_invariant_attention_cudnn"
+    ):
+        from flashinfer.attention.batch_invariant import wrappers
+
+        monkeypatch.setattr(wrappers, "AUTO_CUDNN_ARCHS", ())

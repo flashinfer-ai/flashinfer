@@ -27,7 +27,7 @@ _LOW_BIT = ((9, 0),) + _SM100_SM103
 _FP8_KV = _LOW_BIT + ((10, 7),)
 _HALF_ONLY = ((10, 7), (12, 0), (12, 1))
 # where ``backend="auto"`` runs cuDNN's class: FlashInfer's has no kernel there
-_CUDNN_ROUTED = ((9, 0), (12, 0), (12, 1))
+_CUDNN_ROUTED = ((9, 0), (10, 0), (10, 3), (12, 0), (12, 1))
 LENGTHS = (1100, 517, 64, 3)
 
 
@@ -1686,8 +1686,8 @@ def test_half_only_members(cc, monkeypatch):
 
 
 def test_auto_routes_by_architecture(real_routing):
-    """``backend="auto"`` runs cuDNN's class where FlashInfer's has no kernel (SM90, SM120, SM121) and FlashInfer's on SM100
-    / SM103 / SM107; the mode takes no other backend, so ``backend="cudnn"`` is refused."""
+    """``backend="auto"`` runs cuDNN's class on SM90, SM100, SM103, SM120 and SM121 and FlashInfer's on SM107; the mode takes
+    no other backend, so ``backend="cudnn"`` is refused."""
     from flashinfer.batch_invariant import fingerprint
 
     major, minor = torch.cuda.get_device_capability()
