@@ -33,7 +33,6 @@ from flashinfer.gemm.batch_invariant.spec import (
     MX_MIXED_FMTS,
     chunk_unit,
     k_granule,
-    spec_fingerprint,
 )
 
 from tests.gemm.blockscaled_reference import fi_sm107_mixed
@@ -170,82 +169,6 @@ def alpha_t(v: float) -> torch.Tensor:
 
 
 # ----------------------------------------------------------------------------------------------- device-free
-
-
-def test_fingerprint_is_a_function_of_the_weight_shape_the_output_format_and_the_architecture():
-    f107 = bi.fingerprint(
-        "mm_mxfp8_mxfp4", N=4096, K=4096, out_dtype=torch.bfloat16, arch="sm_107"
-    )
-    f100 = bi.fingerprint(
-        "mm_mxfp8_mxfp4", N=4096, K=4096, out_dtype=torch.bfloat16, arch="sm_100"
-    )
-    assert f107.startswith("gemm-mxfp4w8a-k64-kfold-scaled-") and f100.startswith(
-        "gemm-mxfp4w8a-kfold-scaled-"
-    )
-    assert f107 != f100  # two instructions, two classes
-    assert f100 == bi.fingerprint(
-        "mm_mxfp8_mxfp4", N=4096, K=4096, out_dtype="bf16", arch="sm_103"
-    )
-    assert f107 == bi.fingerprint(
-        "mm_mxfp8_mxfp4", N=4096, K=4096, out_dtype="bf16", arch=(10, 7)
-    )
-    assert bi.fingerprint(
-        "mm_mxfp8_mxfp4", N=128, K=8192, out_dtype=torch.float16, arch="sm_100"
-    ).startswith("gemm-mxfp4w8a-kchunk4-scaled-")
-    # a weight in the mixed classes' lower-bound region carries the split class (8 chunks) on both parts; the MX rule would give 2
-    assert bi.fingerprint(
-        "mm_mxfp8_mxfp4", N=512, K=16384, out_dtype=torch.bfloat16, arch="sm_100"
-    ).startswith("gemm-mxfp4w8a-kchunk8-scaled-")
-    assert bi.fingerprint(
-        "mm_mxfp8_mxfp4", N=512, K=16384, out_dtype=torch.bfloat16, arch="sm_107"
-    ).startswith("gemm-mxfp4w8a-k64-kchunk8-scaled-")
-    assert bi.fingerprint(
-        "mm_mxfp8", N=512, K=16384, out_dtype=torch.bfloat16, arch="sm_100"
-    ).startswith("gemm-mxfp8-kchunk2-")
-    assert bi.fingerprint(
-        "mm_mxfp8_mxfp4", N=1024, K=16384, out_dtype=torch.bfloat16, arch="sm_100"
-    ).startswith("gemm-mxfp4w8a-kfold-scaled-")
-    # the output dtype and the raw K are dimensions of the specification; M and the layout of the scale buffers are not
-    distinct = {
-        bi.fingerprint("mm_mxfp8_mxfp4", N=4096, K=K, out_dtype=od, arch=arch)
-        for K in (4096, 4096 + 128)
-        for od in (torch.bfloat16, torch.float16)
-        for arch in ("sm_100", "sm_107")
-    }
-    assert len(distinct) == 8
-    # a different class from the one-format MX classes of the same shape and part: the step's operand formats differ
-    for arch in ("sm_100", "sm_107"):
-        mixed = bi.fingerprint(
-            "mm_mxfp8_mxfp4", N=4096, K=4096, out_dtype=torch.bfloat16, arch=arch
-        )
-        assert mixed != bi.fingerprint(
-            "mm_mxfp8", N=4096, K=4096, out_dtype=torch.bfloat16, arch=arch
-        )
-        assert mixed != bi.fingerprint(
-            "mm_fp4",
-            N=4096,
-            K=4096,
-            out_dtype=torch.bfloat16,
-            use_nvfp4=False,
-            arch=arch,
-        )
-    assert spec_fingerprint(4096, "bf16", 1, "mxfp4w8a") == f100
-    assert spec_fingerprint(4096, "bf16", 1, "mxfp4w8a_k64") == f107
-    assert bi.class_name("mm_mxfp8_mxfp4") == "gemm.mxfp4w8a"
-    with pytest.raises(TypeError):
-        bi.fingerprint("mm_mxfp8_mxfp4", N=4096, K=4096)
-    with pytest.raises(ValueError):
-        bi.fingerprint(
-            "mm_mxfp8_mxfp4",
-            N=4096,
-            K=4096,
-            out_dtype=torch.float32,
-            arch="sm_100",
-        )
-    with pytest.raises(ValueError):
-        bi.fingerprint(
-            "mm_mxfp8_mxfp4", N=4096, K=4096, out_dtype=torch.bfloat16, arch="sm_90"
-        )
 
 
 def test_chunk_rule_and_granules():
@@ -648,10 +571,8 @@ def test_default_alpha_is_visible_to_a_call_on_another_stream():
     busy = torch.randn(4096, 4096, device="cuda")
     torch.cuda.synchronize()
 
-    # The explicit-alpha graph also owns a device unit scalar. Start the first
-    # implicit-alpha call with both caches cold.
-    cudnn_gemm.build_quantized_graph.cache_clear()
-    cudnn_gemm._unit_alpha.cache_clear()
+    # Start the first implicit-alpha call with the unit-scalar cache cold.
+    cudnn_gemm._UNIT_ALPHA.clear()
     s1, s2 = torch.cuda.Stream(), torch.cuda.Stream()
     with torch.cuda.stream(s1):
         # Delay any initialization enqueued on the first stream.
@@ -663,6 +584,31 @@ def test_default_alpha_is_visible_to_a_call_on_another_stream():
     torch.cuda.synchronize()
     assert torch.equal(bits(first), ref)
     assert torch.equal(bits(second), ref)
+
+
+@needs_device
+def test_default_alpha_first_use_inside_graph_capture():
+    """The first implicit-alpha call may be the captured one: no host copy while capturing, and replay reads 1.0."""
+    from flashinfer.gemm.batch_invariant import cudnn_gemm
+
+    M, N, K = 64, 2048, 4096
+    a, sfa = adv_mx8(M, K, 43)
+    b, sfb = weight(N, K, 44)
+    # Builds the plan (never under capture); the implicit-alpha call shares it.
+    ref = bits(mm(a, b, sfa, sfb, alpha_t(1.0))).clone()
+    out = torch.empty(M, N, dtype=torch.bfloat16, device="cuda")
+    cudnn_gemm._UNIT_ALPHA.clear()
+    torch.cuda.synchronize()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        mm(a, b, sfa, sfb, None, out=out)
+    assert not cudnn_gemm._UNIT_ALPHA
+    out.zero_()
+    g.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(bits(out), ref)
+    assert torch.equal(bits(mm(a, b, sfa, sfb, None)), ref)
+    assert cudnn_gemm._UNIT_ALPHA
 
 
 @needs_device

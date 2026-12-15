@@ -34,8 +34,8 @@ TMEM_COLS_SM107 = 576  # the sm_107 TMEM (cute.arch.get_max_tmem_alloc_cols("sm_
 #: of the 16 KB A tile, gave wrong bits once the A ring crossed 256 KB, and are bit-identical to the wide tiles at or below
 #: it. The 14-bit start address of the shared-memory descriptors (16-byte units: a 256 KB window) would be a mechanism, but
 #: it does not fit the rest of the evidence: the B and scale-factor rings are allocated after A and, for the 128-row 64-wide
-#: records at 12 stages, end near 301 KB, and those records are bit-exact in the suite (`tests/gemm/test_batch_invariant_mm_mxfp8.py`,
-#: configuration agreement and the split implementations), so the window does not bind the B ring or the `tcgen05.cp`
+#: records at 12 stages, end near 301 KB. Those records gave bit-exact results in the original MXFP8 configuration
+#: and split tests, so the window does not bind the B ring or the `tcgen05.cp`
 #: source. The bound therefore covers the A ring, the one buffer the evidence implicates. FlashInfer's own block-scaled
 #: kernels plan against the sm_100 budget of 228 KB and never reach it.
 A_RING_MAX_BYTES = 1 << 18
@@ -660,7 +660,7 @@ def blockscaled_mma_loop(
     its own accumulator with the same K order from +0, so every output element's fold is unchanged. ``cc`` (the in-CTA
     chunk fold, ``Knobs.cta_chunks``, static) with ``chunks`` its runtime count: ``k_tile_cnt`` is the k-tiles of ONE chunk
     and the fold is issued once per chunk, chunks ascending, each from +0 into the next accumulator stage and committed to
-    the epilogue, which folds the chunk partials in order (``blocks/epilogue.py``)."""
+    the epilogue, which folds the chunk partials in order."""
     assert cute.size(tCrA, mode=[2]) == lowering.inner, (
         "one smem stage must hold exactly the lowering's inner steps"
     )

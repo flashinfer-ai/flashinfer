@@ -124,3 +124,9 @@ def test_batch_invariant_bf16_profiles_no_flashinfer_candidates():
         flashinfer.mm_bf16(a, b, backend="auto", batch_invariant=True)
     gemm.assert_called_once()
     choose.assert_not_called()
+
+
+def test_batch_invariant_top_k():
+    from flashinfer.gemm.batch_invariant import tuning
+
+    assert tuning.TOP_K <= K

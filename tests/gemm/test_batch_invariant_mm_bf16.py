@@ -104,51 +104,22 @@ def k_major(b: torch.Tensor) -> torch.Tensor:
 # ----------------------------------------------------------------------------------------------- device-free
 
 
-def test_fingerprint_is_a_function_of_the_weight_shape():
-    f = bi.fingerprint("mm_bf16", N=4096, K=4096)
-    assert f.startswith("gemm-bf16-kfold-") and f == bi.fingerprint(
-        "mm_bf16", N=4096, K=4096
+def test_spec_identifiers_are_unchanged():
+    """The specification's identifiers (used by the MoE classes and the Lean cases) are pinned: adding the bias
+    dimension must not move a bias-free one. The public receipt is cuDNN's (test_batch_invariant_gemm_receipt.py)."""
+    pinned = {
+        (4096, 4096): "gemm-bf16-kfold-aae1814611831992",
+        (128, 4096): "gemm-bf16-kchunk2-287033baede9fe6e",
+        (64, 8192): "gemm-bf16-kchunk8-caf0be5a5d78f061",
+        (512, 16384): "gemm-bf16-kchunk2-a9820c23c042f615",
+    }
+    for (N, K), ident in pinned.items():
+        assert spec_fingerprint(K, "bf16", chunks_for(N, K)) == ident
+    assert spec_fingerprint(4096, "bf16", 1, bias=True).startswith(
+        "gemm-bf16-kfold-bias-"
     )
-    assert bi.fingerprint("mm_bf16", N=128, K=4096).startswith("gemm-bf16-kchunk2-")
-    assert bi.fingerprint("mm_bf16", N=64, K=8192).startswith("gemm-bf16-kchunk8-")
-    assert bi.fingerprint("mm_bf16", N=0, K=4096).startswith("gemm-bf16-kfold-")
-    assert bi.fingerprint("mm_bf16", N=4096, K=4096) != bi.fingerprint(
-        "mm_bf16", N=4096, K=4096 + 16
-    )
-    assert bi.class_name("mm_bf16") == "gemm.bf16"
-    with pytest.raises(TypeError):
-        bi.fingerprint("mm_bf16", N=4096)
-    with pytest.raises(TypeError):
-        bi.fingerprint("mm_bf16", N=4096, K=4096, M=16)
-    # the bias is an optional dimension: a biased call is a different specification, bias=False the unbiased one
-    fb = bi.fingerprint("mm_bf16", N=4096, K=4096, bias=True)
-    with pytest.raises(
-        ValueError, match="bf16 class only"
-    ):  # no biased fp8 specification exists
+    with pytest.raises(ValueError, match="bf16 class only"):
         spec_fingerprint(4096, "bf16", 1, "e4m3", bias=True)
-    assert fb.startswith("gemm-bf16-kfold-bias-") and fb != f
-    assert bi.fingerprint("mm_bf16", N=4096, K=4096, bias=False) == f
-    assert bi.fingerprint("mm_bf16", N=128, K=4096, bias=True).startswith(
-        "gemm-bf16-kchunk2-bias-"
-    )
-
-
-def test_unbiased_fingerprints_are_unchanged():
-    """The unbiased class's identifiers are pinned: adding the bias dimension (or anything else) must not move the
-    bits, hence not the fingerprint, of a bias-free call."""
-    assert (
-        bi.fingerprint("mm_bf16", N=4096, K=4096) == "gemm-bf16-kfold-aae1814611831992"
-    )
-    assert (
-        bi.fingerprint("mm_bf16", N=128, K=4096) == "gemm-bf16-kchunk2-287033baede9fe6e"
-    )
-    assert (
-        bi.fingerprint("mm_bf16", N=64, K=8192) == "gemm-bf16-kchunk8-caf0be5a5d78f061"
-    )
-    assert (
-        bi.fingerprint("mm_bf16", N=512, K=16384)
-        == "gemm-bf16-kchunk2-a9820c23c042f615"
-    )
 
 
 def test_biased_chain_adds_the_bias_once_after_the_fold():

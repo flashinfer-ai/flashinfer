@@ -5758,12 +5758,11 @@ def clear_cudnn_graph_cache() -> None:
         build_cudnn_bf16_fp4_graph_override_shape,
     )
 
-    from .batch_invariant.cudnn_gemm import build_quantized_graph, clear_bf16_layouts
+    from .batch_invariant.cudnn_gemm import clear_bf16_layouts
 
     clear_bf16_layouts()
     _cudnn_override_all_plans.clear()
     cached_builders = (
-        build_quantized_graph,
         build_cudnn_bf16_fp4_graph,
         build_cudnn_bf16_fp4_graph_override_shape,
         build_cudnn_gemm_fp4_graph,
@@ -5864,18 +5863,24 @@ def build_cudnn_gemm_fp4_graph(
     alpha_is_not_none,
     use_nvfp4,
     tactic=-1,
+    *,
+    b_type=None,
+    batch_invariant: bool = False,
+    enable_pdl: bool = False,
 ):
     _check_cudnn_availability()
 
-    stream = torch.cuda.current_stream(device)
-    with cudnn.graph(_get_cudnn_handle(device, stream)) as (graph, _):
+    with cudnn.graph(_cudnn_graph_handle(device, batch_invariant)) as (graph, _):
         scale_type = cudnn.data_type.FP8_E4M3 if use_nvfp4 else cudnn.data_type.FP8_E8M0
 
         a_cudnn_tensor = graph.tensor(
             name="a", dim=a_shape, stride=a_stride, data_type=ab_type
         )
         b_cudnn_tensor = graph.tensor(
-            name="b", dim=b_shape, stride=b_stride, data_type=ab_type
+            name="b",
+            dim=b_shape,
+            stride=b_stride,
+            data_type=ab_type if b_type is None else b_type,
         )
         block_descale_a_cudnn_tensor = graph.tensor(
             name="block_descale_a",
@@ -5911,6 +5916,7 @@ def build_cudnn_gemm_fp4_graph(
             dequant_b_tensor,
             compute_data_type=cudnn.data_type.FLOAT,
             name="gemm",
+            **({"enable_pdl": True} if enable_pdl else {}),
         )
         c_tensor.set_data_type(cudnn.data_type.FLOAT)
 
@@ -5939,6 +5945,9 @@ def build_cudnn_gemm_fp4_graph(
         block_descale_b_cudnn_tensor.set_uid(UIDs.BLOCK_DESCALE_B_UID.value)
         c_final_cudnn_tensor.set_uid(UIDs.O_UID.value)
 
+        if batch_invariant:
+            _finalize_batch_invariant_graph(graph)
+            return graph
         _finalize_cudnn_graph_for_tactic(
             graph,
             tactic,
@@ -6551,11 +6560,13 @@ def build_cudnn_gemm_fp8_graph(
     o_type,
     device,
     tactic=-1,
+    *,
+    batch_invariant: bool = False,
+    out_stride=None,
 ):
     _check_cudnn_availability()
 
-    stream = torch.cuda.current_stream(device)
-    with cudnn.graph(_get_cudnn_handle(device, stream)) as (graph, _):
+    with cudnn.graph(_cudnn_graph_handle(device, batch_invariant)) as (graph, _):
         a_cudnn_tensor = graph.tensor(
             name="a", dim=a_shape, stride=a_stride, data_type=a_type
         )
@@ -6581,22 +6592,41 @@ def build_cudnn_gemm_fp8_graph(
             compute_data_type=cudnn.data_type.FLOAT,
         )
         c_cudnn_tensor.set_name("c").set_data_type(cudnn.data_type.FLOAT)
-        c_after_scale_a_cudnn_tensor = graph.mul(
-            name="scale_mul_a",
-            a=c_cudnn_tensor,
-            b=a_scale_cudnn_tensor,
-            compute_data_type=cudnn.data_type.FLOAT,
-        )
-        c_after_scale_b_cudnn_tensor = graph.mul(
-            name="scale_mul_b",
-            a=c_after_scale_a_cudnn_tensor,
-            b=b_scale_cudnn_tensor,
-            compute_data_type=cudnn.data_type.FLOAT,
-        )
+        if batch_invariant:
+            # The batch-invariant class forms A_scale * B_scale once, then
+            # applies it to the accumulator: (A @ B) * (sa * sb).
+            scale_cudnn_tensor = graph.mul(
+                name="scale_product",
+                a=a_scale_cudnn_tensor,
+                b=b_scale_cudnn_tensor,
+                compute_data_type=cudnn.data_type.FLOAT,
+            )
+            scale_cudnn_tensor.set_data_type(cudnn.data_type.FLOAT)
+            c_after_scale_b_cudnn_tensor = graph.mul(
+                name="scale_mul",
+                a=c_cudnn_tensor,
+                b=scale_cudnn_tensor,
+                compute_data_type=cudnn.data_type.FLOAT,
+            )
+        else:
+            c_after_scale_a_cudnn_tensor = graph.mul(
+                name="scale_mul_a",
+                a=c_cudnn_tensor,
+                b=a_scale_cudnn_tensor,
+                compute_data_type=cudnn.data_type.FLOAT,
+            )
+            c_after_scale_b_cudnn_tensor = graph.mul(
+                name="scale_mul_b",
+                a=c_after_scale_a_cudnn_tensor,
+                b=b_scale_cudnn_tensor,
+                compute_data_type=cudnn.data_type.FLOAT,
+            )
 
         c_after_scale_b_cudnn_tensor.set_name("c_final").set_output(True).set_data_type(
             o_type
         )
+        if out_stride is not None:
+            c_after_scale_b_cudnn_tensor.set_stride(out_stride)
 
         a_cudnn_tensor.set_uid(UIDs.A_UID.value)
         b_cudnn_tensor.set_uid(UIDs.B_UID.value)
@@ -6604,6 +6634,9 @@ def build_cudnn_gemm_fp8_graph(
         b_scale_cudnn_tensor.set_uid(UIDs.B_SCALE_UID.value)
         c_after_scale_b_cudnn_tensor.set_uid(UIDs.O_UID.value)
 
+        if batch_invariant:
+            _finalize_batch_invariant_graph(graph)
+            return graph
         _finalize_cudnn_graph_for_tactic(
             graph, tactic, [cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK]
         )
@@ -7012,14 +7045,7 @@ def build_cudnn_gemm_bf16_graph(
 ):
     _check_cudnn_availability()
 
-    # The batch-invariant engine runs on the caller's current stream on its build device.
-    # A handle-less graph avoids sharing a mutable handle across callers.
-    handle = (
-        None
-        if batch_invariant
-        else _get_cudnn_handle(device, torch.cuda.current_stream(device))
-    )
-    with cudnn.graph(handle) as (graph, _):
+    with cudnn.graph(_cudnn_graph_handle(device, batch_invariant)) as (graph, _):
         a_cudnn_tensor = graph.tensor(
             name="a", dim=a_shape, stride=a_stride, data_type=cudnn.data_type.BFLOAT16
         )
@@ -7057,13 +7083,30 @@ def build_cudnn_gemm_bf16_graph(
         c_final_cudnn_tensor.set_uid(UIDs.O_UID.value)
 
         if batch_invariant:
-            graph.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+            _finalize_batch_invariant_graph(graph)
+            return graph
         _finalize_cudnn_graph_for_tactic(
             graph, tactic, [cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK]
         )
-        if batch_invariant:
-            graph._fi_bi_workspace_size = graph.get_workspace_size()
         return graph
+
+
+def _cudnn_graph_handle(device, batch_invariant):
+    # The batch-invariant engine runs on the caller's current stream on its build
+    # device. A handle-less graph avoids sharing a mutable handle across callers.
+    if batch_invariant:
+        # This path bypasses the cache setup in _get_cudnn_handle.
+        _configure_cudnn_compiled_cache()
+        return None
+    return _get_cudnn_handle(device, torch.cuda.current_stream(device))
+
+
+def _finalize_batch_invariant_graph(graph):
+    graph.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+    _finalize_cudnn_graph_for_tactic(
+        graph, -1, [cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK]
+    )
+    graph._fi_bi_workspace_size = graph.get_workspace_size()
 
 
 def _batch_invariant_plan_error(cls, reason):
@@ -7089,6 +7132,12 @@ def _batch_invariant_device(device):
         if device.index == torch.cuda.current_device()
         else torch.cuda.device(device)
     )
+
+
+def _used_workspace(workspace, graph):
+    # The plan writes only this prefix; the caller may keep reads in the tail.
+    n = -(-graph._fi_bi_workspace_size // workspace.element_size())
+    return workspace.reshape(-1)[:n]
 
 
 def _execute_cudnn_batch_invariant(
@@ -7124,8 +7173,7 @@ def _execute_cudnn_batch_invariant(
 
         writes = [(out, "the output")]
         if workspace is not None:
-            used = workspace.reshape(-1)[: size // workspace.element_size()]
-            writes.append((used, "the workspace"))
+            writes.append((_used_workspace(workspace, graph), "the workspace"))
         if original_a is not None:
             extra_reads = (*extra_reads, (original_a, "A"))
         _require_disjoint(cls, writes, extra_reads)
@@ -13403,7 +13451,8 @@ def gemm_fp8_nt_groupwise(
         output; both scale layouts are accepted): a row of the output is
         bit-identical whatever the number of rows, the row's position in the
         batch or the configuration chosen, and the result is deterministic.
-        cuDNN selects the batch-invariant plan directly. The specification is
+        Under autotuning the class's top configurations for the shape are
+        profiled; all of them compute the same bits. The specification is
         ``flashinfer.batch_invariant.fingerprint("gemm_fp8_nt_groupwise", K=,
         out_dtype=)``. Unsupported inputs raise
         :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`
@@ -15623,6 +15672,8 @@ def build_cudnn_gemm_mxfp8_graph(
     o_type,  # cudnn.data_type, BF16 or FP16
     device,
     tactic=-1,
+    *,
+    batch_invariant: bool = False,
 ):
     if len(a_shape) != 3:
         raise ValueError(f"A shape must be 3D, got {a_shape}")
@@ -15670,8 +15721,7 @@ def build_cudnn_gemm_mxfp8_graph(
     # MXFP8 uses FP8_E8M0 for scale data
     scale_type = cudnn.data_type.FP8_E8M0
 
-    stream = torch.cuda.current_stream(device)
-    with cudnn.graph(_get_cudnn_handle(device, stream)) as (graph, _):
+    with cudnn.graph(_cudnn_graph_handle(device, batch_invariant)) as (graph, _):
         a_cudnn_tensor = graph.tensor(
             name="a",
             dim=tuple(a_shape),  # [b, m, k]
@@ -15734,6 +15784,9 @@ def build_cudnn_gemm_mxfp8_graph(
         block_descale_b_cudnn_tensor.set_uid(UIDs.BLOCK_DESCALE_B_UID.value)
         c_final_cudnn_tensor.set_uid(UIDs.O_UID.value)
 
+        if batch_invariant:
+            _finalize_batch_invariant_graph(graph)
+            return graph
         _finalize_cudnn_graph_for_tactic(
             graph, tactic, [cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK]
         )

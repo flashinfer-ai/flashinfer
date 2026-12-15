@@ -21,7 +21,7 @@ from flashinfer.gemm.batch_invariant.generator import (
     enumerate_space,
     knob_product,
 )
-from flashinfer.gemm.batch_invariant.heuristic import FAMILY_OF_CC, PARTS
+from flashinfer.gemm.batch_invariant.heuristic import PARTS
 from flashinfer.gemm.batch_invariant.schedule import (
     chunks_for,
     default_config,
@@ -170,91 +170,6 @@ def norm_rel_err(c, a, sfa_rows, bt, sfb_rows, alpha, nv) -> float:
 
 
 # ----------------------------------------------------------------------------------------------- device-free
-
-
-def test_fingerprint_is_a_function_of_the_weight_shape_the_output_format_the_format_and_the_architecture():
-    fp = bi.fingerprint
-    n107 = fp("mm_fp4", N=4096, K=4096, out_dtype=torch.bfloat16, arch="sm_107")
-    n100 = fp("mm_fp4", N=4096, K=4096, out_dtype=torch.bfloat16, arch="sm_100")
-    assert n107.startswith("gemm-nvfp4-k128-kfold-scaled-") and n100.startswith(
-        "gemm-nvfp4-kfold-scaled-"
-    )
-    assert n107 != n100  # two instructions, two classes
-    assert n100 == fp("mm_fp4", N=4096, K=4096, out_dtype="bf16", arch="sm_103")
-    assert n100 == fp(
-        "mm_fp4", N=4096, K=4096, out_dtype="bf16", arch="sm_100", use_nvfp4=True
-    )
-    assert n107 == fp("mm_fp4", N=4096, K=4096, out_dtype="bf16", arch=(10, 7))
-    # the SM107 NVFP4 class rule: a weight shape the chunk rule splits runs the 64-wide step's class on SM107 too, so its
-    # fingerprint is the SM100 one
-    s107 = fp("mm_fp4", N=128, K=16384, out_dtype=torch.bfloat16, arch="sm_107")
-    assert s107.startswith("gemm-nvfp4-kchunk8-scaled-")
-    assert s107 == fp("mm_fp4", N=128, K=16384, out_dtype=torch.bfloat16, arch="sm_100")
-    # MXFP4: its own classes, the architecture a dimension at every shape
-    m107 = fp(
-        "mm_fp4",
-        N=4096,
-        K=4096,
-        out_dtype=torch.bfloat16,
-        use_nvfp4=False,
-        arch="sm_107",
-    )
-    m100 = fp(
-        "mm_fp4",
-        N=4096,
-        K=4096,
-        out_dtype=torch.bfloat16,
-        use_nvfp4=False,
-        arch="sm_100",
-    )
-    assert m107.startswith("gemm-mxfp4-k128-kfold-scaled-") and m100.startswith(
-        "gemm-mxfp4-kfold-scaled-"
-    )
-    assert fp(
-        "mm_fp4",
-        N=128,
-        K=16384,
-        out_dtype=torch.float16,
-        use_nvfp4=False,
-        arch="sm_107",
-    ).startswith("gemm-mxfp4-k128-kchunk8-scaled-")
-    # the output dtype, the raw K, the format and the architecture are dimensions; M and the scale buffers' layout are not
-    distinct = {
-        fp("mm_fp4", N=4096, K=K, out_dtype=od, use_nvfp4=nv, arch=arch)
-        for K in (4096, 4096 + 32)
-        for od in (torch.bfloat16, torch.float16)
-        for nv in (True, False)
-        for arch in ("sm_100", "sm_107")
-    }
-    assert len(distinct) == 16
-    assert n100 != fp(
-        "mm_mxfp8", N=4096, K=4096, out_dtype=torch.bfloat16, arch="sm_100"
-    )
-    assert bi.class_name("mm_fp4") == "gemm.fp4"
-    if torch.cuda.is_available():
-        # the default architecture is the current device's: on a part of the mode its fingerprint; on any other part the
-        # typed error, because the family selects the block-scaled instruction and no other part's class is borrowed
-        if torch.cuda.get_device_capability() in FAMILY_OF_CC:
-            assert fp("mm_fp4", N=4096, K=4096, out_dtype=torch.bfloat16) == fp(
-                "mm_fp4",
-                N=4096,
-                K=4096,
-                out_dtype=torch.bfloat16,
-                arch=torch.device("cuda"),
-            )
-        else:
-            with pytest.raises(
-                bi.BatchInvariantUnsupportedError, match="not a part of the mode"
-            ):
-                fp("mm_fp4", N=4096, K=4096, out_dtype=torch.bfloat16)
-    with pytest.raises(TypeError):
-        fp("mm_fp4", N=4096, K=4096)
-    with pytest.raises(TypeError):
-        fp("mm_fp4", N=4096, K=4096, out_dtype=torch.bfloat16, dtype=E4)
-    with pytest.raises(ValueError):
-        fp("mm_fp4", N=4096, K=4096, out_dtype=torch.float32, arch="sm_100")
-    with pytest.raises(ValueError):
-        fp("mm_fp4", N=4096, K=4096, out_dtype=torch.bfloat16, arch="sm_90")
 
 
 def test_chunk_rule_takes_no_m_and_counts_whole_granules():
@@ -750,6 +665,13 @@ def test_unsupported_inputs_raise_and_nothing_falls_back():
     if FP4X2 is not None:
         assert torch.equal(
             bits(bi_mm(a.view(FP4X2), b.view(FP4X2), sfa, sfb, alpha, nv)), ref
+        )
+        # expanded native-FP4 rows are materialized through a byte view
+        row = a[:1].expand(16, -1)
+        row_sf = swizzle_sf(ra[:1].expand(16, -1).contiguous())
+        assert torch.equal(
+            bits(bi_mm(row.view(FP4X2), b.view(FP4X2), row_sf, sfb, alpha, nv)),
+            bits(bi_mm(row.contiguous(), b, row_sf, sfb, alpha, nv)),
         )
     # nothing to launch at M = 0
     out = bi_mm(

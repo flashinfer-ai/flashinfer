@@ -85,39 +85,6 @@ def norm_rel_err(c, a, b, sa, sb) -> float:
 # ----------------------------------------------------------------------------------------------- device-free
 
 
-def test_fingerprint_is_a_function_of_the_weight_shape_and_formats():
-    f = bi.fingerprint("bmm_fp8", N=4096, K=4096, dtype=E4, out_dtype=torch.bfloat16)
-    assert f.startswith("gemm-e4m3-kfold-scaled-") and f == bi.fingerprint(
-        "bmm_fp8", N=4096, K=4096, dtype="e4m3", out_dtype="bf16"
-    )
-    assert bi.fingerprint(
-        "bmm_fp8", N=128, K=4096, dtype=E4, out_dtype=torch.bfloat16
-    ).startswith("gemm-e4m3-kchunk2-scaled-")
-    assert bi.fingerprint(
-        "bmm_fp8", N=64, K=8192, dtype=E5, out_dtype=torch.float16
-    ).startswith("gemm-e5m2-kchunk8-scaled-")
-    # the input dtype, the output dtype and the raw K are dimensions of the specification; the batch and M are not
-    distinct = {
-        bi.fingerprint("bmm_fp8", N=4096, K=K, dtype=dt, out_dtype=od)
-        for K in (4096, 4096 + 32)
-        for dt in (E4, E5)
-        for od in (torch.bfloat16, torch.float16)
-    }
-    assert len(distinct) == 8
-    assert f != bi.fingerprint("mm_bf16", N=4096, K=4096)
-    assert bi.class_name("bmm_fp8") == "gemm.fp8"
-    with pytest.raises(TypeError):
-        bi.fingerprint("bmm_fp8", N=4096, K=4096, dtype=E4)
-    with pytest.raises(TypeError):
-        bi.fingerprint(
-            "bmm_fp8", N=4096, K=4096, dtype=E4, out_dtype=torch.bfloat16, b=4
-        )
-    with pytest.raises(ValueError):
-        bi.fingerprint(
-            "bmm_fp8", N=4096, K=4096, dtype=torch.bfloat16, out_dtype=torch.bfloat16
-        )
-
-
 def test_chunk_rule_takes_no_m_and_counts_32_wide_steps():
     import inspect
 
@@ -469,6 +436,12 @@ def test_public_output_buffer_and_graph_replay(b, M, N, K):
             bi.BatchInvariantUnsupportedError, match="A overlapping the output"
         ):
             bi_bmm(a_alias, B, sa, sb, out=out_alias)
+    scale_alias = out_alias.view(torch.float32).reshape(-1)[:1]
+    for name, lhs, rhs in (("a_scale", scale_alias, sb), ("b_scale", sa, scale_alias)):
+        with pytest.raises(
+            bi.BatchInvariantUnsupportedError, match=f"{name} overlapping the output"
+        ):
+            bi_bmm(A, B, lhs, rhs, out=out_alias)
 
 
 @needs_device
@@ -563,6 +536,23 @@ def test_chunk_count_and_workspace_checks():
             bi.BatchInvariantUnsupportedError, match="A overlapping the workspace"
         ):
             bmm_fp8_batch_invariant(pitched, weight, sa, sb, workspace=scratch_alias)
+        # The plan writes only the used prefix: B in the unused tail is not the error.
+        tail = -(-used * scratch.element_size() // 16) * 16
+        pool = torch.empty(
+            -(-max(source.nbytes, tail + weight.nbytes) // 16) * 16,
+            dtype=torch.uint8,
+            device=a.device,
+        )
+        pitched = (
+            pool[: source.nbytes].view(E4).as_strided(pitched.shape, pitched.stride())
+        )
+        tail_weight = pool[tail:].view(E4).as_strided(weight.shape, weight.stride())
+        with pytest.raises(
+            bi.BatchInvariantUnsupportedError, match="A overlapping the workspace"
+        ):
+            bmm_fp8_batch_invariant(
+                pitched, tail_weight, sa, sb, workspace=pool.view(torch.float32)
+            )
 
 
 @needs_device

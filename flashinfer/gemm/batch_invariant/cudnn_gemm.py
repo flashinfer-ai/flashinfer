@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """cuDNN graphs for batch-invariant GEMMs."""
 
-import functools
 import threading
 from collections import OrderedDict
 
@@ -10,6 +9,7 @@ import torch
 
 from .. import gemm_base
 from ..gemm_base import UIDs
+from ...batch_invariant.support import BatchInvariantUnsupportedError
 from .api import (
     CLASS,
     _binding_layout,
@@ -101,11 +101,14 @@ def bf16_gemm(a, b, out, bias, config, chunks, workspace):
                 graph, buffers, uids, out, workspace, CLASS, original_a
             )
         except ValueError as exc:
-            if "disjoint" not in str(exc):
+            if isinstance(exc, BatchInvariantUnsupportedError) or "disjoint" not in str(
+                exc
+            ):
                 raise
             writes = [(out, "the output")]
             if workspace is not None and graph._fi_bi_workspace_size:
-                writes.append((workspace, "the workspace"))
+                used = gemm_base._used_workspace(workspace, graph)
+                writes.append((used, "the workspace"))
             reads = [(a, "A"), (b, "B")]
             if bias is not None:
                 reads.append((bias, "bias"))
@@ -113,112 +116,113 @@ def bf16_gemm(a, b, out, bias, config, chunks, workspace):
             raise
 
 
-def _layout(t):
-    return tuple(t.shape), t.stride(), t.dtype
-
-
-_QUANTIZED_UIDS = (
+_PER_TENSOR_UIDS = (
     UIDs.A_UID.value,
     UIDs.B_UID.value,
     UIDs.A_SCALE_UID.value,
     UIDs.B_SCALE_UID.value,
     UIDs.O_UID.value,
 )
-_QUANTIZED_ALPHA_UIDS = (*_QUANTIZED_UIDS, UIDs.ALPHA_UID.value)
+_BLOCK_SCALED_UIDS = (
+    UIDs.A_UID.value,
+    UIDs.B_UID.value,
+    UIDs.BLOCK_DESCALE_A_UID.value,
+    UIDs.BLOCK_DESCALE_B_UID.value,
+    UIDs.O_UID.value,
+)
+_BLOCK_SCALED_ALPHA_UIDS = (*_BLOCK_SCALED_UIDS, UIDs.ALPHA_UID.value)
+_PACKED_FP4 = (torch.uint8, getattr(torch, "float4_e2m1fn_x2", None))
+_UNIT_ALPHA: dict = {}
 
 
-@functools.lru_cache(maxsize=None)
 def _unit_alpha(device):
-    # The blocking host-to-device copy publishes a fully initialized scalar
-    # for subsequent eager calls and captures on every stream of this device.
-    return torch.tensor([1.0], dtype=torch.float32, device=device)
+    # torch.tensor() copies from the host, which capture forbids, and a fill
+    # captured into a graph runs only on replay. Cache the 1.0 only outside
+    # capture, after its fill completes, so any stream may read it.
+    alpha = _UNIT_ALPHA.get(device)
+    if alpha is not None:
+        return alpha
+    alpha = torch.ones(1, dtype=torch.float32, device=device)
+    if torch.cuda.is_current_stream_capturing():
+        return alpha
+    torch.cuda.current_stream(device).synchronize()
+    return _UNIT_ALPHA.setdefault(device, alpha)
 
 
-@functools.lru_cache(maxsize=2048)
-def build_quantized_graph(
-    device,
-    a_layout,
-    b_layout,
-    sa_layout,
-    sb_layout,
-    out_layout,
-    block_size,
-    enable_pdl,
-):
-    """Cache a static graph for the device and complete operand layouts."""
-    cudnn = gemm_base.cudnn
-    fp32 = cudnn.data_type.FLOAT
-    g = cudnn.pygraph(compute_data_type=fp32, intermediate_data_type=fp32)
-    packed_types = (torch.uint8, getattr(torch, "float4_e2m1fn_x2", None))
-    has_alpha = b_layout[2] in packed_types
+def _batched(t):
+    # The gemm_base builders describe singleton-batch rank-3 operands.
+    shape, stride = tuple(t.shape), t.stride()
+    if t.dtype in _PACKED_FP4:
+        # Packed FP4 strides in torch are in bytes, in cuDNN in elements.
+        return gemm_base._real_fp4_shape_stride(shape, stride)
+    if len(shape) == 3:
+        return shape, stride
+    return (1, *shape), (
+        max(d * s for d, s in zip(shape, stride, strict=True)),
+        *stride,
+    )
 
-    def operand(uid, layout):
-        shape, stride, dtype = layout
-        if dtype in packed_types:
-            # Packed FP4 strides in torch are in bytes, in cuDNN in elements.
-            shape, stride = gemm_base._real_fp4_shape_stride(shape, stride)
-            shape, stride = shape[-2:], stride[-2:]
-            cu_type = cudnn.data_type.FP4_E2M1
-        else:
-            cu_type = gemm_base._torch_data_type_to_cudnn_data_type(dtype)
-        return g.tensor(dim=shape, stride=stride, data_type=cu_type, uid=uid.value)
 
-    def scale(uid, layout):
-        if block_size in (16, 32):
-            m, n = out_layout[0][-2:]
-            k = a_layout[0][-1] * (2 if a_layout[2] in packed_types else 1)
-            rows = m if uid == UIDs.A_SCALE_UID else n
-            padded_rows = (rows + 127) // 128 * 128
-            padded_blocks = (k // block_size + 3) // 4 * 4
-            shape = (padded_rows, padded_blocks)
-            stride = (padded_blocks, 1)
-            if uid == UIDs.B_SCALE_UID:
-                shape, stride = shape[::-1], stride[::-1]
-            cu_type = (
-                cudnn.data_type.FP8_E4M3
-                if block_size == 16
-                else cudnn.data_type.FP8_E8M0
-            )
-            return g.tensor(
-                dim=shape,
-                stride=stride,
-                data_type=cu_type,
-                reordering_type=cudnn.tensor_reordering.F8_128x4,
-                uid=uid.value,
-            )
-        shape, stride, _ = layout
-        return g.tensor(dim=shape, stride=stride, data_type=fp32, uid=uid.value)
+def _swizzled_scale(rows, k, block_size, transpose):
+    padded_rows = (rows + 127) // 128 * 128
+    padded_blocks = (k // block_size + 3) // 4 * 4
+    shape = (1, padded_rows, padded_blocks)
+    stride = (padded_rows * padded_blocks, padded_blocks, 1)
+    if transpose:
+        shape, stride = (1, padded_blocks, padded_rows), (stride[0], 1, padded_blocks)
+    return shape, stride
 
-    a, b = operand(UIDs.A_UID, a_layout), operand(UIDs.B_UID, b_layout)
-    sa, sb = scale(UIDs.A_SCALE_UID, sa_layout), scale(UIDs.B_SCALE_UID, sb_layout)
-    if block_size:
-        # Groupwise B has one FP32 scale per 128 x 128 block. MX and NV
-        # weights each have one swizzled scale per K block and output column.
-        n_block = 128 if block_size == 128 else 1
-        a = g.block_scale_dequantize(a, sa, block_size=[1, block_size]).set_data_type(
-            fp32
-        )
-        b = g.block_scale_dequantize(
-            b, sb, block_size=[block_size, n_block]
-        ).set_data_type(fp32)
-    y = g.matmul(A=a, B=b, enable_pdl=enable_pdl).set_data_type(fp32)
+
+def _build_quantized_graph(a, b, out, block_size, enable_pdl):
+    to_cudnn = gemm_base._torch_data_type_to_cudnn_data_type
+    a_shape, a_stride = _batched(a)
+    b_shape, b_stride = _batched(b)
+    o_type = to_cudnn(out.dtype)
     if not block_size:
-        # The FP8 per-tensor class forms the FP32 scale product before
-        # multiplying the accumulator and rounding to the output dtype.
-        alpha = g.mul(a=sa, b=sb).set_data_type(fp32)
-        y = g.mul(a=y, b=alpha)
-    elif has_alpha:
-        alpha = g.tensor(dim=[1], stride=[1], data_type=fp32, uid=UIDs.ALPHA_UID.value)
-        y = g.mul(a=y, b=alpha)
-    shape, stride, dtype = out_layout
-    y.set_dim(shape).set_stride(stride).set_output(True).set_data_type(
-        gemm_base._torch_data_type_to_cudnn_data_type(dtype)
-    ).set_uid(UIDs.O_UID.value)
-    g.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
-    gemm_base._finalize_cudnn_graph_for_tactic(g, -1, [cudnn.heur_mode.A])
-    g._fi_bi_workspace_size = g.get_workspace_size()
-    g._fi_bi_default_alpha = _unit_alpha(device) if has_alpha else None
-    return g
+        return gemm_base.build_cudnn_gemm_fp8_graph(
+            a_shape,
+            a_stride,
+            b_shape,
+            b_stride,
+            to_cudnn(a.dtype),
+            to_cudnn(b.dtype),
+            o_type,
+            a.device,
+            batch_invariant=True,
+            out_stride=out.stride() if out.dim() == 3 else None,
+        )
+    if b.dtype not in _PACKED_FP4:
+        return gemm_base.build_cudnn_gemm_mxfp8_graph(
+            a_shape,
+            a_stride,
+            to_cudnn(a.dtype),
+            b_shape,
+            b_stride,
+            to_cudnn(b.dtype),
+            block_size,
+            o_type,
+            a.device,
+            batch_invariant=True,
+        )
+    m, k, n = a_shape[-2], b_shape[-2], b_shape[-1]
+    fp4 = gemm_base.cudnn.data_type.FP4_E2M1
+    return gemm_base.build_cudnn_gemm_fp4_graph(
+        a_shape,
+        a_stride,
+        b_shape,
+        b_stride,
+        *_swizzled_scale(m, k, block_size, transpose=False),
+        *_swizzled_scale(n, k, block_size, transpose=True),
+        fp4 if a.dtype in _PACKED_FP4 else to_cudnn(a.dtype),
+        o_type,
+        block_size,
+        a.device,
+        True,
+        block_size == 16,
+        b_type=fp4,
+        batch_invariant=True,
+        enable_pdl=enable_pdl,
+    )
 
 
 def quantized_gemm(
@@ -248,6 +252,9 @@ def quantized_gemm(
             stride[-2] = a.size(-1)
             a = a.as_strided(a.shape, stride)
         else:
+            if a.dtype == _PACKED_FP4[1]:
+                # Some PyTorch builds have no CUDA copy for the native FP4 dtype.
+                a = a.view(torch.uint8)
             a = a.contiguous()
     # Both operand preparation and row materialization may replace A before
     # cuDNN sees it. Caller-provided writes must also be disjoint from its source.
@@ -256,30 +263,23 @@ def quantized_gemm(
         if a is not caller_a and (not out_fresh or workspace is not None)
         else None
     )
-    swizzled = block_size in (16, 32)
     with gemm_base._batch_invariant_device(a.device):
         try:
-            graph = build_quantized_graph(
-                a.device,
-                _layout(a),
-                _layout(b),
-                None if swizzled else _layout(sa),
-                None if swizzled else _layout(sb),
-                _layout(out),
-                block_size,
-                enable_pdl,
-            )
+            graph = _build_quantized_graph(a, b, out, block_size, enable_pdl)
         except gemm_base.cudnn.cudnnGraphNotSupportedError as exc:
             raise gemm_base._batch_invariant_plan_error(cls, exc) from exc
         # The cuDNN tensor descriptors specify the FP4 pairs and scale format
         # stored in these byte tensors. Bind their original buffers directly.
         buffers = (a, b, sa, sb, out)
-        uids = _QUANTIZED_UIDS
-        if graph._fi_bi_default_alpha is not None:
+        if not block_size:
+            uids = _PER_TENSOR_UIDS
+        elif b.dtype in _PACKED_FP4:
             if alpha is None:
-                alpha = graph._fi_bi_default_alpha
+                alpha = _unit_alpha(a.device)
             buffers += (alpha,)
-            uids = _QUANTIZED_ALPHA_UIDS
+            uids = _BLOCK_SCALED_ALPHA_UIDS
+        else:
+            uids = _BLOCK_SCALED_UIDS
         try:
             if oversized_scales and (not out_fresh or workspace is not None):
                 return gemm_base._execute_cudnn_batch_invariant(
@@ -296,14 +296,15 @@ def quantized_gemm(
                 graph, buffers, uids, out, workspace, cls, original_a
             )
         except ValueError as exc:
-            if "disjoint" not in str(exc):
+            if isinstance(exc, BatchInvariantUnsupportedError) or "disjoint" not in str(
+                exc
+            ):
                 raise
             writes = [(out, "the output")]
             if workspace is not None and graph._fi_bi_workspace_size:
-                writes.append((workspace, "the workspace"))
+                used = gemm_base._used_workspace(workspace, graph)
+                writes.append((used, "the workspace"))
             if not block_size:
-                sa_name, sb_name = "a scale", "a scale"
-            elif block_size == 128:
                 sa_name, sb_name = "a_scale", "b_scale"
             else:
                 sa_name, sb_name = "A's scales", "B's scales"

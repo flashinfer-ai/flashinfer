@@ -21,7 +21,7 @@ from flashinfer.gemm.batch_invariant.generator import (
     enumerate_space,
     knob_product,
 )
-from flashinfer.gemm.batch_invariant.heuristic import FAMILY_OF_CC, PARTS
+from flashinfer.gemm.batch_invariant.heuristic import PARTS
 from flashinfer.gemm.batch_invariant.schedule import (
     chunks_for,
     default_config,
@@ -124,70 +124,6 @@ def norm_rel_err(c, a, sfa, bt, sfb) -> float:
 
 
 # ----------------------------------------------------------------------------------------------- device-free
-
-
-def test_fingerprint_is_a_function_of_the_weight_shape_the_output_format_and_the_architecture():
-    f107 = bi.fingerprint(
-        "mm_mxfp8", N=4096, K=4096, out_dtype=torch.bfloat16, arch="sm_107"
-    )
-    f100 = bi.fingerprint(
-        "mm_mxfp8", N=4096, K=4096, out_dtype=torch.bfloat16, arch="sm_100"
-    )
-    assert f107.startswith("gemm-mxfp8-k64-kfold-") and f100.startswith(
-        "gemm-mxfp8-kfold-"
-    )
-    assert f107 != f100  # two instructions, two classes
-    assert f100 == bi.fingerprint(
-        "mm_mxfp8", N=4096, K=4096, out_dtype="bf16", arch="sm_103"
-    )
-    assert f107 == bi.fingerprint(
-        "mm_mxfp8", N=4096, K=4096, out_dtype="bf16", arch=(10, 7)
-    )
-    assert bi.fingerprint(
-        "mm_mxfp8", N=128, K=8192, out_dtype=torch.float16, arch="sm_100"
-    ).startswith("gemm-mxfp8-kchunk4-")
-    # the output dtype and the raw K are dimensions of the specification; M and the layout of the scale buffers are not
-    distinct = {
-        bi.fingerprint("mm_mxfp8", N=4096, K=K, out_dtype=od, arch=arch)
-        for K in (4096, 4096 + 32)
-        for od in (torch.bfloat16, torch.float16)
-        for arch in ("sm_100", "sm_107")
-    }
-    assert len(distinct) == 8
-    assert f100 != bi.fingerprint(
-        "bmm_fp8", N=4096, K=4096, dtype=E4, out_dtype=torch.bfloat16
-    )
-    assert bi.class_name("mm_mxfp8") == "gemm.mxfp8"
-    if torch.cuda.is_available():
-        # the default architecture is the current device's: on a part of the mode its fingerprint; on any other part the
-        # typed error, because the family selects the block-scaled instruction and no other part's class is borrowed
-        if torch.cuda.get_device_capability() in FAMILY_OF_CC:
-            assert bi.fingerprint(
-                "mm_mxfp8", N=4096, K=4096, out_dtype=torch.bfloat16
-            ) == bi.fingerprint(
-                "mm_mxfp8",
-                N=4096,
-                K=4096,
-                out_dtype=torch.bfloat16,
-                arch=torch.device("cuda"),
-            )
-        else:
-            with pytest.raises(
-                bi.BatchInvariantUnsupportedError, match="not a part of the mode"
-            ):
-                bi.fingerprint("mm_mxfp8", N=4096, K=4096, out_dtype=torch.bfloat16)
-    with pytest.raises(TypeError):
-        bi.fingerprint("mm_mxfp8", N=4096, K=4096)
-    with pytest.raises(TypeError):
-        bi.fingerprint("mm_mxfp8", N=4096, K=4096, out_dtype=torch.bfloat16, dtype=E4)
-    with pytest.raises(ValueError):
-        bi.fingerprint(
-            "mm_mxfp8", N=4096, K=4096, out_dtype=torch.float32, arch="sm_100"
-        )
-    with pytest.raises(ValueError):
-        bi.fingerprint(
-            "mm_mxfp8", N=4096, K=4096, out_dtype=torch.bfloat16, arch="sm_90"
-        )
 
 
 def test_chunk_rule_takes_no_m_and_counts_128_element_granules():

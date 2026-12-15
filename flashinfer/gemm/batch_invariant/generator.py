@@ -458,9 +458,9 @@ REFERENCE_SHAPE = (1000, 4096, 4096)  # the shape whose space is emitted to Lean
 
 @dataclass(frozen=True)
 class MainloopBlock:
-    """The K pipeline: TMA -> smem ring -> tcgen05.mma -> TMEM accumulator (``blocks/producer.py``,
-    ``blocks/mainloop.py``). The engine sees it as the ``kstep`` fold digit; the block's step width and K-block are
-    fixed by the format; its instruction variant by the knobs."""
+    """The K pipeline: TMA -> smem ring -> tcgen05.mma -> TMEM accumulator.
+    The engine sees the loop in ``blocks/mainloop.py`` as the ``kstep`` fold digit.
+    The format fixes the step width and K-block, and the knobs select the instruction variant."""
 
     in_fmt: str = "bf16"
     k_block_override: int = (
