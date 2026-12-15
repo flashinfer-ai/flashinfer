@@ -206,6 +206,8 @@ def get_backend(name: str) -> Optional[Qwen35GdnBackend]:
 #: ``backend=None`` takes the first of these that serves the step. On a 1000 W B200, cutedsl was faster than frost on
 #: every decode shape both serve (BS 1-128, FP8 and BF16 output), so the order alone decides; frost serves the rest.
 AUTO_BACKENDS: Tuple[str, ...] = ("cutedsl", "frost")
+#: The backends of :data:`AUTO_BACKENDS` whose runners also write the deprecated ``out_bf16``.
+_WRITES_OUT_BF16 = frozenset({"frost"})
 
 
 def select_backend(
@@ -216,10 +218,14 @@ def select_backend(
     requests: Optional[int] = None,
     tokens_per_request: Optional[int] = None,
     ba_input: bool = False,
+    out_bf16: bool = False,
 ) -> str:
     """The backend ``backend=None`` resolves to: the first of :data:`AUTO_BACKENDS` that is registered and serves
-    the step, else ``"frost"`` (whose decline then names what is missing)."""
+    the step (and, for a call passing ``out_bf16``, writes it), else ``"frost"`` (whose decline then names what is
+    missing)."""
     for name in AUTO_BACKENDS:
+        if out_bf16 and name not in _WRITES_OUT_BF16:
+            continue
         if get_backend(name) is not None and (
             check_decline(
                 device,
@@ -692,6 +698,7 @@ def _resolve_plan(
     tokens_per_request: int,
     param_dtypes,
     ba_input: bool = False,
+    out_bf16: bool = False,
 ) -> Qwen35GdnPlan:
     if plan is None:
         return cached_plan(
@@ -709,6 +716,7 @@ def _resolve_plan(
                 requests=requests,
                 tokens_per_request=tokens_per_request,
                 ba_input=ba_input,
+                out_bf16=out_bf16,
             ),
             param_dtypes=param_dtypes,
             ba_input=ba_input,
@@ -777,6 +785,7 @@ def decode(
         1,
         dtypes,
         ba_input,
+        out_bf16 is not None,
     )
     return plan.run(
         qkv=qkv,
@@ -837,6 +846,7 @@ def verify(
         requests,
         tokens,
         dtypes,
+        out_bf16=out_bf16 is not None,
     )
     return plan.run(
         qkv=qkv,

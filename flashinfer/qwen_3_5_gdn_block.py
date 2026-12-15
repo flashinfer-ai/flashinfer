@@ -236,16 +236,15 @@ def qwen_3_5_gdn_block_decode(
         quantization; default: the plan's FP8 buffer (overwritten by its next run).
     out_bf16 : Optional[torch.Tensor]
         Deprecated, prefer a BF16 ``out``. ``[rows, Hv, Dv]`` bf16 contiguous, to also receive the normed value next
-        to an FP8 ``out``. ``"frost"`` writes both in one launch; ``"cutedsl"`` writes one output and raises
-        ``NotImplementedError``.
+        to an FP8 ``out``. ``"frost"`` writes both in one launch, and ``backend=None`` then picks it; ``"cutedsl"``
+        writes one output and raises ``NotImplementedError``.
     plan : Optional[Qwen35GdnPlan]
         A prepared plan; default: the cached plan of this shape.
     ba : Optional[torch.Tensor]
         ``[rows, 2 * Hv]`` bf16, ``b`` and ``a`` precomputed (columns ``[0, Hv)`` give ``b``, ``[Hv, 2 Hv)`` give
         ``a``; columns contiguous, any 16-byte-multiple row stride), in place of ``hidden`` and ``ba_weight`` (pass
-        those as ``None``). Selects a plan built with ``ba_input=True``. It does not select the backend: pass
-        ``backend="cutedsl"`` (or a ``plan=`` prepared with ``ba_input=True``), since the default, ``"frost"``,
-        declines ``ba``.
+        those as ``None``). Selects a plan built with ``ba_input=True``; ``backend=None`` then picks ``"cutedsl"``
+        (``"frost"`` declines ``ba``).
 
     Returns
     -------

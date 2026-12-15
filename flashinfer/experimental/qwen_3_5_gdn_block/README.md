@@ -34,9 +34,8 @@ Two forms, each its own plan:
 | verify | `qwen_3_5_gdn_block_verify` | MTP verify, `T = 1 + drafts` tokens per request, `rows = requests * T` | per-token state layout: request `n` with `a = num_accepted_tokens[n]` starts from slot `state_indices[n, a - 1]` and writes the state after token `t` to slot `state_indices[n, t]`; its conv slot `state_indices[n, 0]` holds `T + K - 2` columns, the history is columns `a - 1 .. a + K - 3`, and the slot becomes `[old[a : a + K - 2], x_0 .. x_{T-1}]` |
 
 b and a may instead come precomputed: a decode call passes `ba` (`[rows, 2 Hv]`, the BA projection's BF16 output) in
-place of `hidden` and `ba_weight`, which then are `None`, and runs a plan built with `ba_input=True`. Passing `ba` does
-not select the backend: name one that serves it, `backend="cutedsl"` (or pass such a plan), since the default,
-`frost`, declines `ba`. `qkv`, `z` and `ba` need their last dimension contiguous, a 16-byte-aligned start and a row
+place of `hidden` and `ba_weight`, which then are `None`, and runs a plan built with `ba_input=True`. With `backend=None`
+such a plan goes to the first backend of `api.AUTO_BACKENDS` that serves `ba` (cutedsl; `frost` declines it). `qkv`, `z` and `ba` need their last dimension contiguous, a 16-byte-aligned start and a row
 stride that is a multiple of 16 bytes (8 BF16 elements), so all three can be views of one projection output
 (`[rows, q | k | v | z | b | a]`) without a copy when its row length and each piece's first column are multiples of 8.
 
@@ -78,7 +77,8 @@ ba_input=)` returns a `Qwen35GdnPlan` keyed by its `Qwen35GdnPlanSpec` (backend,
 geometry, device, parameter dtypes, whether b and a come precomputed). `backend=None` (the default of `prepare` and
 the entry points) takes the first of `api.AUTO_BACKENDS = ("cutedsl", "frost")` that serves the step: on a 1000 W B200
 cutedsl was faster than frost on every decode shape both serve, so it serves decode where admitted and frost serves the
-rest (verify, more than 128 rows). A decode call with `ba` uses a `ba_input` plan
+rest (verify, more than 128 rows). A call passing the deprecated `out_bf16` resolves to frost, the backend that writes
+it. A decode call with `ba` uses a `ba_input` plan
 (the entry point's cache picks it; an explicit `plan=` must match). `plan.run(**tensors)` checks the tensors against the spec (typed `ValueError` naming the operand),
 lets the backend specialize for them when eager, and launches on the current stream. Pass `plan=` to the entry points,
 or let them use their LRU (32 plans; `flashinfer.experimental.qwen_3_5_gdn_block.api.clear_plan_cache()` drops it).

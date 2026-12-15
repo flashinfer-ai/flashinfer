@@ -188,14 +188,16 @@ def both_as(monkeypatch):
         for module in (admission, cutedsl_admission):
             monkeypatch.setattr(module, "device_cc", lambda device: cc)
         monkeypatch.setattr(admission, "_sm_count", lambda device: 148)
-        monkeypatch.setattr(
-            "flashinfer.cute_dsl.availability.is_cute_dsl_available", lambda: True
-        )
+        for probe in ("is_cute_dsl_available", "is_cute_dsl_experimental_available"):
+            monkeypatch.setattr(
+                f"flashinfer.cute_dsl.availability.{probe}", lambda: True
+            )
 
     return patch
 
 
 @pytest.mark.parametrize("cc", [(10, 0), (10, 3), (9, 0)], ids=str)
+@pytest.mark.parametrize("out_bf16", [False, True], ids=["one_out", "out_bf16"])
 @pytest.mark.parametrize("ba_input", [False, True], ids=["hidden", "ba"])
 @pytest.mark.parametrize(
     "form, requests, tokens",
@@ -211,7 +213,7 @@ def both_as(monkeypatch):
 )
 @pytest.mark.parametrize("geometry", list(AUTO_GEOMETRIES))
 def test_auto_picks_the_first_backend_that_serves(
-    both_as, cc, geometry, form, requests, tokens, ba_input
+    both_as, cc, geometry, form, requests, tokens, ba_input, out_bf16
 ):
     both_as(cc)
     g = AUTO_GEOMETRIES[geometry]
@@ -220,12 +222,15 @@ def test_auto_picks_the_first_backend_that_serves(
         name
         for name in api.AUTO_BACKENDS
         if qwen_3_5_gdn_block_support("cuda:0", g, form, name, **shape).served
+        and (not out_bf16 or name in api._WRITES_OUT_BF16)
     ]
-    pick = api.select_backend("cuda:0", g, form, **shape)
+    pick = api.select_backend("cuda:0", g, form, out_bf16=out_bf16, **shape)
     # a backend that serves the step whenever one does; else frost, whose decline prepare then raises
     assert pick == (serving[0] if serving else "frost")
-    if pick == "cutedsl":  # never outside cutedsl's envelope
-        assert cc == (10, 0) and form == "decode"
+    if (
+        pick == "cutedsl"
+    ):  # never outside cutedsl's envelope, nor for a call that also wants out_bf16
+        assert cc == (10, 0) and form == "decode" and not out_bf16
         assert requests is None or requests <= cutedsl_admission.DECODE_MAX_BATCH_SIZE
 
 
@@ -236,6 +241,11 @@ def test_backend_none_resolves_through_auto_backends(fake_backend, monkeypatch):
     assert [r.spec.backend for r in fake_backend] == ["fake"]
     plan = prepare_qwen_3_5_gdn_block("decode", geometry=SMALL, device=CPU, requests=3)
     assert plan.spec.backend == "fake"
+    # the deprecated out_bf16 skips backends that do not write it: here only frost, which declines SMALL
+    q8 = torch.empty(3, 4, 16, dtype=torch.float8_e4m3fn)
+    y = torch.empty(3, 4, 16, dtype=torch.bfloat16)
+    with pytest.raises(NotImplementedError, match="FROST"):
+        qwen_3_5_gdn_block_decode(**t, geometry=SMALL, out=q8, out_bf16=y)
     monkeypatch.setattr(api, "AUTO_BACKENDS", ("frost",))
     with pytest.raises(NotImplementedError, match="FROST"):
         prepare_qwen_3_5_gdn_block("decode", geometry=SMALL, device=CPU, requests=3)
