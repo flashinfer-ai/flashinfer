@@ -3,6 +3,7 @@ import torch
 
 from flashinfer.triton.kernels.sm_constraint_gemm import _needs_wide_b_offsets
 from flashinfer.triton.sm_constraint_gemm import gemm, gemm_persistent
+from flashinfer.utils import get_compute_capability
 
 
 @pytest.mark.parametrize("delta", [-1, 0])
@@ -22,7 +23,9 @@ def test_b_offset_width_includes_masked_lanes_and_tile_step():
 @pytest.mark.parametrize("op", [gemm, gemm_persistent])
 @pytest.mark.parametrize("stride", [256, 1 << 24])
 def test_gemm_strided_b(op, stride):
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 8:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is required")
+    if get_compute_capability(torch.device("cuda")) < (8, 0):
         pytest.skip("Requires SM80 or newer")
     if stride == 1 << 24 and torch.cuda.mem_get_info()[0] < 6 * 1024**3:
         pytest.skip("Need space for a 4 GiB strided allocation")
