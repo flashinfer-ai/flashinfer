@@ -1,5 +1,6 @@
 import hashlib
 import importlib.util
+import json
 import os
 import platform
 import subprocess
@@ -1555,3 +1556,67 @@ def test_aot_script_overlaps_providers_in_private_package_copies():
     ) in registration
     assert "BUILD_ARCHITECTURE_LIST" not in text
     assert "AOT_PROVIDER_CONCURRENCY > MAX_JOBS" in text
+
+
+def _cute_dsl_provider_wheel(tmp_path, validation, *, meta=None, manifest_extra=()):
+    provider = "sm103a"
+    prefix = f"flashinfer_jit_cache/providers/{provider}"
+    module = f"bf16_gemm_direct_{provider}_cute_dsl"
+    meta = meta or {
+        "arch": provider,
+        "cute_dsl_provider_version": "nvidia-cutlass-dsl==4.8.0",
+        "source_sha256": "0" * 64,
+    }
+    manifest = {
+        "schema_version": 1,
+        "provider_id": provider,
+        "distribution": f"flashinfer-jit-cache-{provider}",
+        "version": "0.7.8+cu130",
+        "cuda_architectures": [provider],
+        "modules": sorted(["sampling", module, *manifest_extra]),
+    }
+    files = {
+        f"{prefix}/manifest.json": json.dumps(manifest),
+        f"{prefix}/jit_cache/sampling/sampling.so": "so",
+        f"{prefix}/jit_cache/{module}/k0.o": "o",
+        f"{prefix}/jit_cache/{module}/meta.json": json.dumps(meta),
+    }
+    wheel_path = tmp_path / "provider.whl"
+    with zipfile.ZipFile(wheel_path, "w") as archive:
+        for name, data in files.items():
+            archive.writestr(name, data)
+    return validation.Wheel(
+        path=wheel_path,
+        distribution=f"flashinfer-jit-cache-{provider}",
+        version="0.7.8+cu130",
+        requirements=(),
+        contents=tuple(sorted(files)),
+        metadata_path="provider.dist-info/METADATA",
+    )
+
+
+def test_provider_validation_accepts_cute_dsl_modules(
+    tmp_path, provider_validation_module
+):
+    validation = provider_validation_module
+    wheel = _cute_dsl_provider_wheel(tmp_path, validation)
+    with pytest.raises(ValueError, match="entry point"):
+        # Module checks pass; the synthetic wheel has no entry points file.
+        validation.validate_provider(wheel, "sm103a", "0.7.8+cu130")
+
+
+@pytest.mark.parametrize("case", ["wrong_arch", "unlisted"])
+def test_provider_validation_rejects_bad_cute_dsl_modules(
+    tmp_path, provider_validation_module, case
+):
+    validation = provider_validation_module
+    if case == "wrong_arch":
+        wheel = _cute_dsl_provider_wheel(
+            tmp_path, validation, meta={"arch": "sm100a", "source_sha256": "x"}
+        )
+        match = "Invalid CuTe-DSL provider metadata"
+    else:
+        wheel = _cute_dsl_provider_wheel(tmp_path, validation, manifest_extra=["gone"])
+        match = "manifest modules"
+    with pytest.raises(ValueError, match=match):
+        validation.validate_provider(wheel, "sm103a", "0.7.8+cu130")

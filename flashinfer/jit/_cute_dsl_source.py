@@ -699,14 +699,23 @@ def _expand_key_files(paths: tuple) -> tuple:
     return tuple(set(files) | set(initializers))
 
 
+def _source_label(path: str) -> str:
+    """Name a key file by its path inside the package, so a jit-cache provider
+    built from one installation matches every other installation."""
+    resolved = Path(path).resolve()
+    if resolved.is_relative_to(_PACKAGE_DIR):
+        return resolved.relative_to(_PACKAGE_DIR.parent).as_posix()
+    return str(path)
+
+
 def _hash_source_files(paths: tuple) -> str:
     files, initializers = _key_sources(paths)
     sha = hashlib.sha256()
-    for path in sorted(files):
-        sha.update(path.encode())
+    for path in sorted(files, key=_source_label):
+        sha.update(_source_label(path).encode())
         with open(path, "rb") as f:
             sha.update(f.read())
-    for path in sorted(initializers):
-        sha.update(f"{path} (initializer)".encode())
+    for path in sorted(initializers, key=_source_label):
+        sha.update(f"{_source_label(path)} (initializer)".encode())
         sha.update(_initializer_digest(Path(path), initializers[path]).encode())
     return sha.hexdigest()

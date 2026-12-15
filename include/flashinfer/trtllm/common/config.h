@@ -20,20 +20,12 @@
 
 /**
  * \def TRTLLM_ABI_NAMESPACE
- * This macro is used to open an implicitly inline namespace block for the ABI version.
- * This macro can be overridden to change the ABI version.
- * The default ABI version is _v1.
+ * Inline ABI namespace nested inside `tensorrt_llm::`. FlashInfer uses its own
+ * default (TensorRT-LLM uses `_v1`) to avoid symbol collisions when both are
+ * loaded in one process. Can be overridden.
  */
 #ifndef TRTLLM_ABI_NAMESPACE
-#define TRTLLM_ABI_NAMESPACE _v1
-#endif
-
-// MSVC-mode nvcc does not merge a plain `namespace tensorrt_llm {` with an inline ABI
-// namespace, and most files here open the plain form, so on Windows the ABI namespace is
-// left out and TRTLLM_NAMESPACE_BEGIN opens the same plain namespace as those files.
-#if defined(_MSC_VER) && !defined(TRTLLM_ABI_NAMESPACE_BEGIN)
-#define TRTLLM_ABI_NAMESPACE_BEGIN
-#define TRTLLM_ABI_NAMESPACE_END
+#define TRTLLM_ABI_NAMESPACE flashinfer_v1
 #endif
 
 #ifndef TRTLLM_ABI_NAMESPACE_BEGIN

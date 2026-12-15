@@ -49,7 +49,6 @@ _BT16_BASELINE = dict(
     state_dtype=cutlass.Float32,
     gate_dtype=cutlass.BFloat16,
     safe_gate=True,
-    gate_lower_bound=-5.0,
     has_state_in=True,
     has_state_out=True,
     has_state_ckpt=False,
@@ -63,7 +62,6 @@ _BT16_ALTERNATES = dict(
     state_dtype=cutlass.BFloat16,
     gate_dtype=cutlass.Float32,
     safe_gate=False,
-    gate_lower_bound=-3.0,
     has_state_in=False,
     has_state_out=False,
     has_state_ckpt=True,
@@ -75,13 +73,19 @@ _BT16_ALTERNATES = dict(
 
 
 def test_chunked_bt16_name_covers_every_compile_parameter():
-    """Every ``compile`` parameter is encoded in the kernel name, and each changes it."""
+    """Every build parameter is encoded in the kernel name, and each changes it.
+
+    ``gate_lower_bound`` is a runtime argument, so it is the one ``compile``
+    parameter that the build (and the name) leaves out.
+    """
     pytest.importorskip("cutlass.experimental.cuda")
     from flashinfer.kda_kernels import kda_chunked_bt16 as bt16
 
     compile_params = set(inspect.signature(bt16.compile.__wrapped__).parameters)
+    build_params = set(inspect.signature(bt16._build_unified.__wrapped__).parameters)
     name_params = set(inspect.signature(bt16._unified_kernel_name).parameters)
-    assert compile_params == name_params == set(_BT16_BASELINE)
+    assert compile_params - {"gate_lower_bound"} == build_params
+    assert build_params == name_params == set(_BT16_BASELINE)
     baseline = bt16._unified_kernel_name(**_BT16_BASELINE)
     for param, alternate in _BT16_ALTERNATES.items():
         changed = bt16._unified_kernel_name(**{**_BT16_BASELINE, param: alternate})

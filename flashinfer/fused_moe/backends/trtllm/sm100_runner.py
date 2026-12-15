@@ -203,6 +203,10 @@ class MoERunner(TunableRunner):
                 self.num_experts,
                 packed=(routing_input_mode != RoutingInputMode.UnpackedPrecomputed),
             )
+        # Graph capture plus its first replay already warm each candidate, and
+        # most factorized-search candidates are far from the bucket leader.
+        kwargs.setdefault("profile_warmup", 1)
+        kwargs.setdefault("early_stop_ratio", 1.1)
         return make_moe_tuning_config(
             moe_inputs,
             num_experts=self.num_experts,

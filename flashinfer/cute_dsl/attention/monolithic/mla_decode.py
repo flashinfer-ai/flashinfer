@@ -40,6 +40,10 @@ from flashinfer.cute_dsl.utils import (
     get_num_sm,
     torch_to_cutlass_dtype,
 )
+from flashinfer.gdn_kernels.cute_dsl_cache_naming import make_kernel_name
+from flashinfer.jit.cute_dsl_core import build_and_load_cute_dsl_kernel
+
+_CUTE_DSL_MODULE = "cute_dsl_mla_decode_monolithic"
 
 _CUDA_GRID_Y_MAX = 65_535
 _STATIC_REDUCER_MAX_SPLITS = 48
@@ -246,6 +250,22 @@ def _check_can_implement(
         )
 
 
+def _kernel_source_files() -> Tuple[str, ...]:
+    """Source files whose content invalidates the on-disk kernel cache."""
+    import flashinfer.cute_dsl.utils as cute_dsl_utils
+
+    from . import mla_decode_fp8, mla_decode_fp16, mla_helpers, mla_reducer
+
+    return (
+        __file__,
+        mla_decode_fp16.__file__,
+        mla_decode_fp8.__file__,
+        mla_helpers.__file__,
+        mla_reducer.__file__,
+        cute_dsl_utils.__file__,
+    )
+
+
 @functools.cache
 def _get_compiled_mla_kernel(
     arch: str,
@@ -279,13 +299,66 @@ def _get_compiled_mla_kernel(
     """
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError("CuTe DSL MLA must be prepared before CUDA graph capture")
+    # Clusters of 2 CTAs along M (num_heads).
+    max_active_clusters = get_max_active_clusters(2)
+    kernel_name, compile_fn = _mla_kernel_spec_args(
+        arch=arch,
+        torch_dtype=torch_dtype,
+        torch_out_dtype=torch_out_dtype,
+        page_size=page_size,
+        kv_lora_rank=kv_lora_rank,
+        qk_rope_head_dim=qk_rope_head_dim,
+        num_heads=num_heads,
+        seq_len_q=seq_len_q,
+        is_persistent=is_persistent,
+        is_var_seq=is_var_seq,
+        is_var_q=is_var_q,
+        is_var_split_kv=is_var_split_kv,
+        reducer_d_tiles=reducer_d_tiles,
+        reducer_max_splits=reducer_max_splits,
+        skip_correction_threshold=skip_correction_threshold,
+        is_workspace_size_zero=is_workspace_size_zero,
+        enable_pdl=enable_pdl,
+        enable_dcp=enable_dcp,
+        cp_world=cp_world,
+        max_active_clusters=max_active_clusters,
+    )
+    return build_and_load_cute_dsl_kernel(
+        _CUTE_DSL_MODULE,
+        kernel_name,
+        compile_fn,
+        extra_key_files=_kernel_source_files(),
+    )
 
+
+def _mla_kernel_spec_args(
+    arch: str,
+    torch_dtype: torch.dtype,
+    torch_out_dtype: torch.dtype,
+    page_size: int,
+    kv_lora_rank: int,
+    qk_rope_head_dim: int,
+    num_heads: int,
+    seq_len_q: int,
+    is_persistent: bool,
+    is_var_seq: bool,
+    is_var_q: bool,
+    is_var_split_kv: bool,
+    reducer_d_tiles: int,
+    reducer_max_splits: int,
+    skip_correction_threshold: float,
+    is_workspace_size_zero: bool,
+    enable_pdl: bool,
+    enable_dcp: bool,
+    cp_world: int,
+    max_active_clusters: int,
+) -> Tuple[str, Callable]:
+    """Kernel name and compile closure; no device queries, so a GPU-free
+    jit-cache export (``mla_decode_aot``) builds the same spec."""
     # Tile sizes for Blackwell mma.
     # (128, 128) for QK and (128, 256) for PV.
     mma_qk_tiler_mn = (128, 128)
     mma_pv_tiler_mn = (128, 256)
-    # 2 CTAs along M (num_heads)
-    cluster_shape_mnk = (2, 1, 1)
 
     is_fp8 = torch_dtype == torch.float8_e4m3fn
     KernelClass = (
@@ -301,9 +374,7 @@ def _get_compiled_mla_kernel(
         lse_dtype=cutlass.Float32,
         mma_qk_tiler_mn=mma_qk_tiler_mn,
         mma_pv_tiler_mn=mma_pv_tiler_mn,
-        max_active_clusters=get_max_active_clusters(
-            cluster_shape_mnk[0] * cluster_shape_mnk[1]
-        ),
+        max_active_clusters=max_active_clusters,
         page_size=page_size,
         skip_correction_threshold=skip_correction_threshold,
         is_persistent=is_persistent,
@@ -468,7 +539,33 @@ def _get_compiled_mla_kernel(
 
     stream_fake = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
 
-    compiled_kernel = cute.compile(
+    # max_active_clusters is baked into the persistent grid, so it keys the
+    # artifact alongside every argument of this function.
+    kernel_name = make_kernel_name(
+        "mla",
+        arch,
+        torch_dtype,
+        torch_out_dtype,
+        page_size,
+        kv_lora_rank,
+        qk_rope_head_dim,
+        num_heads,
+        seq_len_q,
+        is_persistent,
+        is_var_seq,
+        is_var_q,
+        is_var_split_kv,
+        reducer_d_tiles,
+        reducer_max_splits,
+        skip_correction_threshold,
+        is_workspace_size_zero,
+        enable_pdl,
+        enable_dcp,
+        cp_world,
+        "mac",
+        max_active_clusters,
+    )
+    return kernel_name, lambda: cute.compile(
         kernel_obj,
         q_latent_fake,
         q_rope_fake,
@@ -490,8 +587,6 @@ def _get_compiled_mla_kernel(
         stream_fake,
         options=f"--enable-tvm-ffi --opt-level 2 --gpu-arch {arch}",
     )
-
-    return compiled_kernel
 
 
 # TODO: query[..., :kv_lora_rank], do we need to remove such kind of slice and move the logic to call routine in the kernel file.
