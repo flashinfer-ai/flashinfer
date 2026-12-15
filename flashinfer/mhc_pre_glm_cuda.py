@@ -169,6 +169,9 @@ def supported_with_reasons(
         or norm_weight.shape[0] != _H
         or norm_weight.dtype != torch.bfloat16
         or not norm_weight.is_contiguous()
+        # the kernel reads raw storage, which holds the opposite sign of a
+        # lazy negative view
+        or norm_weight.is_neg()
     ):
         r.append("norm_weight_geometry")
     if r:

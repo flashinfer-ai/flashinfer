@@ -688,6 +688,8 @@ def test_new_argument_allowlist_and_fallback():
     assert reasons(norm_eps=3e-6) == []  # norm_eps is unused without a weight
     assert "norm_weight_geometry" in reasons(norm_weight=w.float())
     assert "norm_weight_geometry" in reasons(norm_weight=w[: H // 2])
+    # A lazy negative view has the right values and the opposite storage sign.
+    assert "norm_weight_geometry" in reasons(norm_weight=torch._neg_view(-w))
     with pytest.raises(ValueError, match="never"):
         mhc_pre(*args, backend="specialized", norm_weight=w.float())
     # "auto" serves an fp32 norm weight on the big-fuse path, norm included.
