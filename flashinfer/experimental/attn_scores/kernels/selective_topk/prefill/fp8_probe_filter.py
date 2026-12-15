@@ -87,7 +87,7 @@ class FP8ProbeFilterKernel:
         union_eight: bool = False,
         slot_major: bool = False,
     ):
-        assert probe_slots in (8, 12, 16, 20), f"Unsupported probe width {probe_slots}"
+        assert probe_slots in (8, 12, 16, 20, 24, 28, 32), f"Unsupported probe width {probe_slots}"
         assert num_neg_dirs in (0, 1, 2), f"num_neg_dirs must be 0 (auto), 1, or 2; got {num_neg_dirs}"
         assert head_dim == 128
         assert ratchet_tile_mult in (1, 8)
@@ -122,7 +122,7 @@ class FP8ProbeFilterKernel:
             self.epi_sub_cols = 32 if slot_major else 16
             self.math_registers = 104  # 512*104 + 128*48 fits the 96*640 launch allocation.
             self.pos_cache_per_q = 4 if slot_major else 8
-        else:
+        elif self.probe_slots == 20:
             self.N = 240
             self.num_subgroups = 3
             self.block_q_macro = 12
@@ -130,6 +130,16 @@ class FP8ProbeFilterKernel:
             self.epi_sub_cols = 16  # 5 x tcgen05.ld.x16 (single 16-reg tTR_rAcc!)
             self.math_registers = 152  # 384*152 + 128*48 fits the 128*512 launch allocation.
             self.pos_cache_per_q = 16
+        else:
+            # Phase 4A wider H64 probe widths: S in (24, 28, 32) -> N in (192, 224, 256)!
+            # S=32 hits N=256 (100% full SM100 UMMA efficiency) with 2 warp-groups (8 math warps).
+            self.block_q_macro = 8
+            self.N = self.block_q_macro * self.probe_slots
+            self.num_subgroups = 2
+            self.num_math_warps = 8
+            self.epi_sub_cols = 32 if self.probe_slots == 32 else 16
+            self.math_registers = 192  # 256*192 + 128*48 = 55,296 <= 65,536 -> 0 B spill!
+            self.pos_cache_per_q = 4
 
         # The S16 supertile path otherwise spills its persistent task cursor.
         # Each (query macro, split) owns its survivor banks and can run in its own CTA.
@@ -1053,7 +1063,7 @@ class FP8ProbeFilterKernel:
                         if cutlass.const_expr(self.slot_major):
                             for slot in cutlass.range_constexpr(self.pos_cache_per_q):
                                 w_cache[4 * slot + q_off] = sW_probe_1d[w_base_wg + 4 * slot + q_off]
-                        else:
+                        elif cutlass.const_expr(self.probe_slots <= 20):
                             for h in cutlass.range_constexpr(self.pos_cache_per_q):
                                 w_val = sW_probe_1d[w_base_wg + q_off * self.probe_slots + h]
                                 if cutlass.const_expr(self.use_relu_trick and h < 4 and (self.probe_slots != 16 or q_off == 0 or q_off == 2)):
@@ -1206,7 +1216,7 @@ class FP8ProbeFilterKernel:
                                     sQMeta_i32[qm_base + q_off, 1],
                                     kv_pos, scale_val, knorm_val,
                                 )
-                        else:
+                        elif cutlass.const_expr(self.probe_slots == 20):
                             # Sub 0: Q0[0..15]
                             cute.copy(tiled_copy_ref, tTR_cur[(None, None, None, 0, wg * 5 + 0)], tTR_rAcc)
                             cute.arch.fence_view_async_tmem_load()
@@ -1273,6 +1283,72 @@ class FP8ProbeFilterKernel:
                                 sQMeta_i32[qm_base + 3, 0], sQMeta_i32[qm_base + 3, 1],
                                 kv_pos, scale_val, knorm_val,
                             )
+                        elif cutlass.const_expr(self.probe_slots == 32):
+                            # Fast S=32 path: 1 x tcgen05.ld.x32 per query row (4 TMEM loads total, 2x fewer fences!)
+                            for q_off in cutlass.range_constexpr(4):
+                                cute.copy(
+                                    tiled_copy_ref,
+                                    tTR_cur[(None, None, None, 0, wg * 4 + q_off)],
+                                    tTR_rAcc,
+                                )
+                                cute.arch.fence_view_async_tmem_load()
+                                if cutlass.const_expr(q_off == 3):
+                                    cute.arch.mbarrier_arrive(
+                                        storage.umma_empty_mbar.data_ptr() + u_st
+                                    )
+                                qb = w_base_wg + q_off * 32
+                                p_acc = cute.full((4,), 0.0, dtype=cutlass.Float32)
+                                for off in cutlass.range_constexpr(0, 28, 4):
+                                    p_acc = self._pos_block4_smem(
+                                        tTR_rAcc, off, sW_probe_1d, qb + off, p_acc, zero4
+                                    )
+                                surv_g = surv_g | self._finish_query_ub_smem(
+                                    p_acc, tTR_rAcc, 28, sW_probe_1d, qb + 28,
+                                    tau_reg[q_off], cguard_reg[q_off], eta_reg[q_off],
+                                    sQMeta_i32[qm_base + q_off, 0],
+                                    sQMeta_i32[qm_base + q_off, 1],
+                                    kv_pos, scale_val, knorm_val,
+                                )
+                        else:
+                            # Phase 4A wider H64 widths: S in (24, 28), 4*S % 16 == 0, S % 4 == 0
+                            n_subs = (4 * self.probe_slots) // self.epi_sub_cols
+                            p_acc = cute.full((4,), 0.0, dtype=cutlass.Float32)
+                            for sub in cutlass.range_constexpr(n_subs):
+                                cute.copy(
+                                    tiled_copy_ref,
+                                    tTR_cur[(None, None, None, 0, wg * n_subs + sub)],
+                                    tTR_rAcc,
+                                )
+                                cute.arch.fence_view_async_tmem_load()
+                                if cutlass.const_expr(sub == n_subs - 1):
+                                    cute.arch.mbarrier_arrive(
+                                        storage.umma_empty_mbar.data_ptr() + u_st
+                                    )
+                                for off in cutlass.range_constexpr(0, self.epi_sub_cols, 4):
+                                    col_abs = sub * self.epi_sub_cols + off
+                                    q_off = col_abs // self.probe_slots
+                                    slot = col_abs % self.probe_slots
+                                    if cutlass.const_expr(slot == 0):
+                                        p_acc = self._pos_block4_smem(
+                                            tTR_rAcc, off, sW_probe_1d,
+                                            w_base_wg + q_off * self.probe_slots,
+                                            cute.full((4,), 0.0, dtype=cutlass.Float32), zero4,
+                                        )
+                                    elif cutlass.const_expr(slot < self.probe_slots - 4):
+                                        p_acc = self._pos_block4_smem(
+                                            tTR_rAcc, off, sW_probe_1d,
+                                            w_base_wg + q_off * self.probe_slots + slot,
+                                            p_acc, zero4,
+                                        )
+                                    else:
+                                        surv_g = surv_g | self._finish_query_ub_smem(
+                                            p_acc, tTR_rAcc, off, sW_probe_1d,
+                                            w_base_wg + q_off * self.probe_slots + slot,
+                                            tau_reg[q_off], cguard_reg[q_off], eta_reg[q_off],
+                                            sQMeta_i32[qm_base + q_off, 0],
+                                            sQMeta_i32[qm_base + q_off, 1],
+                                            kv_pos, scale_val, knorm_val,
+                                        )
 
                         if cutlass.const_expr(self.probe_slots >= 16):
                             w_mask = cute.arch.vote_ballot_sync(surv_g)

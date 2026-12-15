@@ -39,6 +39,9 @@ GATE_PRUNE_S16 = 1
 GATE_PRUNE_S20 = 2
 GATE_PRUNE_S8 = 3
 GATE_PRUNE_S12 = 4
+GATE_PRUNE_S24 = 5
+GATE_PRUNE_S28 = 6
+GATE_PRUNE_S32 = 7
 
 # Size of device-side gate stats buffer (Int32):
 #   [0]: W2 gate surviving subgroup-keys
@@ -71,6 +74,12 @@ def default_gate_mode_id(heads: int, num_slots: int) -> int:
             return GATE_PRUNE_S16
         if num_slots == 20:
             return GATE_PRUNE_S20
+        if num_slots == 24:
+            return GATE_PRUNE_S24
+        if num_slots == 28:
+            return GATE_PRUNE_S28
+        if num_slots == 32:
+            return GATE_PRUNE_S32
     elif heads == 32:
         if num_slots == 8:
             return GATE_PRUNE_S8
