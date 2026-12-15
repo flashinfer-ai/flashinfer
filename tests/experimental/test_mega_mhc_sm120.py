@@ -350,6 +350,46 @@ def test_sm120_mega_mhc_caller_owned_buffers_and_errors():
     with pytest.raises(ValueError, match="different launch_epochs"):
         prepare_mega_mhc(**in1, sf_layout="bf16", split_barriers=barriers)
 
+    # Deleting earlier plans must keep the barrier pairing while barriers stays alive:
+    # serial sharing with the same epochs works, re-pairing with fresh epochs is refused.
+    import gc
+
+    retained_barriers = torch.zeros(
+        (_sm120.SPLIT_BARRIER_WORDS,), dtype=torch.uint64, device="cuda"
+    )
+    retained_epochs = torch.zeros((sms,), dtype=torch.uint64, device="cuda")
+    p_tmp = prepare_mega_mhc(
+        **in1,
+        sf_layout="bf16",
+        deterministic=True,
+        split_barriers=retained_barriers,
+        launch_epochs=retained_epochs,
+    )
+    p_tmp.run()
+    torch.cuda.synchronize()
+    del p_tmp
+    gc.collect()
+    with pytest.raises(ValueError, match="different launch_epochs"):
+        prepare_mega_mhc(**in1, sf_layout="bf16", split_barriers=retained_barriers)
+    with pytest.raises(ValueError, match="different launch_epochs"):
+        prepare_mega_mhc(
+            **in1,
+            sf_layout="bf16",
+            split_barriers=retained_barriers,
+            launch_epochs=other_epochs,
+        )
+    p_serial = prepare_mega_mhc(
+        **in1,
+        sf_layout="bf16",
+        deterministic=False,
+        split_barriers=retained_barriers,
+        launch_epochs=retained_epochs,
+    )
+    p_serial.run()
+    torch.cuda.synchronize()
+    _check_outputs(p_serial.outputs, _mhc_reference(in1), dup1)
+    assert retained_epochs.cpu().tolist() == [2] * sms
+
     # Sliced split_barriers view is refused
     bar_storage = torch.zeros(
         (_sm120.SPLIT_BARRIER_WORDS + 4,), dtype=torch.uint64, device="cuda"

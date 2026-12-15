@@ -279,15 +279,19 @@ _BARRIER_EPOCHS: dict = {}
 _BARRIER_EPOCHS_LOCK = threading.Lock()
 
 
-def _claim_split_barriers(plan, split_barriers, launch_epochs):
-    """Record ``plan`` as pairing ``split_barriers`` with ``launch_epochs``;
-    refuse to pair the same ``split_barriers`` storage with a different
-    ``launch_epochs`` storage while another live plan uses it.
+def _claim_split_barriers(split_barriers, launch_epochs):
+    """Track the pairing between a ``split_barriers`` storage and its
+    ``launch_epochs`` storage for the lifetime of the ``split_barriers`` storage.
 
-    Split barriers encode ``(epoch << 7) | count`` from ``launch_epochs``: two
-    plans sharing ``split_barriers`` with independent epoch counters can see
-    stale barrier values in ``[base, base + num_splits)``, erasing arrivals
-    (hang) or letting consumers pass ``wait_all_splits`` early (wrong output).
+    Split barriers encode ``(epoch << 7) | count`` from ``launch_epochs``:
+    reusing a ``split_barriers`` buffer with a different (or freshly zeroed)
+    ``launch_epochs`` storage — even after the earlier plan has been deleted —
+    can leave stale barrier values in ``[base, base + num_splits)``, erasing
+    arrivals (hang) or letting consumers pass ``wait_all_splits`` early (wrong
+    output). Keeping weakrefs to both ``UntypedStorage`` objects preserves
+    serial sharing of the same ``(split_barriers, launch_epochs)`` pair across
+    plans while rejecting any re-pairing until ``split_barriers`` itself is
+    released.
     """
     b_storage = split_barriers.untyped_storage()
     b_nbytes = split_barriers.numel() * split_barriers.element_size()
@@ -299,30 +303,26 @@ def _claim_split_barriers(plan, split_barriers, launch_epochs):
             f"{b_storage.nbytes()} bytes) is refused"
         )
     e_storage = launch_epochs.untyped_storage()
-    e_nbytes = launch_epochs.numel() * launch_epochs.element_size()
     barrier_key = (b_storage.data_ptr(), b_nbytes, split_barriers.device.index)
-    epoch_key = (e_storage.data_ptr(), e_nbytes, launch_epochs.device.index)
     with _BARRIER_EPOCHS_LOCK:
         for stale in [
-            k
-            for k, users in _BARRIER_EPOCHS.items()
-            if not any(ref() for ref, _ in users)
+            k for k, (b_ref, _e_ref) in _BARRIER_EPOCHS.items() if b_ref() is None
         ]:
             del _BARRIER_EPOCHS[stale]
-        users = [
-            (ref, other)
-            for ref, other in _BARRIER_EPOCHS.get(barrier_key, ())
-            if ref() is not None
-        ]
-        for _ref, other_epoch in users:
-            if other_epoch != epoch_key:
+        existing = _BARRIER_EPOCHS.get(barrier_key)
+        if existing is not None:
+            _b_ref, e_ref = existing
+            if e_ref() is not e_storage:
                 raise ValueError(
                     "split_barriers is already paired with a different launch_epochs "
-                    "storage by another live plan; plans sharing split_barriers must "
-                    "also share the same launch_epochs tensor"
+                    "storage; plans sharing or reusing split_barriers must also share "
+                    "the same launch_epochs tensor"
                 )
-        users.append((weakref.ref(plan), epoch_key))
-        _BARRIER_EPOCHS[barrier_key] = users
+        else:
+            _BARRIER_EPOCHS[barrier_key] = (
+                weakref.ref(b_storage),
+                weakref.ref(e_storage),
+            )
 
 
 def init_sm120_plan(
@@ -455,7 +455,7 @@ def init_sm120_plan(
     require("split_barriers", split_barriers, torch.uint64, (SPLIT_BARRIER_WORDS,))
     require("launch_epochs", launch_epochs, torch.uint64, (sms,))
     claim_launch_epochs(plan, launch_epochs, launch_sms)
-    _claim_split_barriers(plan, split_barriers, launch_epochs)
+    _claim_split_barriers(split_barriers, launch_epochs)
 
     prev = shifted_prev_mix if shifted else post_mix
     new_prev = out["new_prev_mix"] if shifted else out["new_post_mix"]
