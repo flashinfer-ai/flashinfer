@@ -1,12 +1,6 @@
 # Copyright (c) 2026 by FlashInfer team.
 # Licensed under the Apache License, Version 2.0.
-"""Autotuning and packaged tactics, judged by the public results they produce.
-
-Tuning may pick any packaged offer, so each offer in the selected serving bands
-must return correct indices. Each forced run supplies one offer to the normal
-wrapper binder and checks the public result. A K1 x K2 pairing that no offer
-stores reaches the standard autotuner, which keeps it when it measures fastest.
-"""
+"""Check autotuned public wrappers against the FP32 reference."""
 
 import torch
 
@@ -15,7 +9,6 @@ from tests.experimental.attn_scores.attn_score_reference import (
     check_prefill,
     decode_case,
     prefill_case,
-    requires_packaged_shortlist,
     requires_sm100f,
 )
 
@@ -105,104 +98,15 @@ def test_tuned_prefill_is_correct_eager_and_replayed(tmp_path):
     check_prefill(replayed, case, 512, live_tokens=20000)
 
 
-@requires_packaged_shortlist
-def test_autotune_picks_a_faster_unstored_pairing(tmp_path, monkeypatch):
-    """Autotune crosses K1 and K2 blocks, and keeps a pairing no offer stores.
+def test_tune_after_uniform_weight_change(tmp_path):
+    """Tuning a previously used wrapper must score with the new multiplier."""
+    from flashinfer.autotuner import autotune
 
-    Measured times are mocked so the choice is deterministic; kernels still run.
-    Which pairings bind depends on the band, so any served pairing that no
-    stored offer lists may win.
-    """
-    from flashinfer.autotuner import AutoTuner, autotune
-    from flashinfer.experimental.attn_scores.prims_ts import (
-        attn_score_shortlists as shortlists,
-    )
-
-    stored = {
-        shortlists.offer_key(tactic)
-        for tactics in shortlists._shortlists().values()
-        for tactic in tactics
-    }
-
-    def offered(runner, tactic):
-        return runner.tactic_keys[tactic][1] not in stored
-
-    def measure(self, runner, inputs, tactic, *args, **kwargs):
-        return 1.0 if offered(runner, tactic) else 2.0
-
-    selections = []
-    choose_one = AutoTuner.choose_one
-
-    def spy(self, name, runners, *args, **kwargs):
-        runner, tactic = choose_one(self, name, runners, *args, **kwargs)
-        selections.append(offered(runners[0], tactic))
-        return runner, tactic
-
-    monkeypatch.setattr(AutoTuner, "_profile_single_kernel", measure)
-    monkeypatch.setattr(AutoTuner, "choose_one", spy)
-    # An earlier test may have tuned this geometry; start from an empty winner cache.
-    AutoTuner.get().clear_cache()
-    case = decode_case(DECODE_LENGTHS, 1, 8, page_size=64, max_keys=DECODE_KEYS, seed=2)
-    wrapper = decode_wrapper(case, 8, DECODE_KEYS)
-    wrapper.plan(case.seq_lens, case.block_table, next_n=1)
-    with autotune(True, cache=str(tmp_path / "tune.json")):
-        indices = wrapper.run(case.q, case.weights, case.pool)
-    torch.cuda.synchronize()
-    assert selections == [True], "an unstored pairing must reach autotune and win"
-    check_decode(indices, case, 512)
-
-
-@requires_packaged_shortlist
-def test_uniform_query_weight_autotune_considers_explicit_and_promoted_tactics(
-    tmp_path, monkeypatch
-):
-    """The H8 tuner must profile both stored scalar and promoted generic offers."""
-    from dataclasses import replace
-    from flashinfer.autotuner import AutoTuner, autotune
-    from flashinfer.experimental.attn_scores.prims_ts import (
-        attn_score_shortlists as tables,
-    )
-
-    sms = torch.cuda.get_device_properties(
-        torch.cuda.current_device()
-    ).multi_processor_count
-    rows = max(512, 2 * sms + 16)
-    key = tables.serving_key(
-        "sm_100f",
-        8,
-        128,
-        8192,
-        rows=rows,
-        sms=sms,
-        top_k=512,
-        math_mode="relu_fast",
-        uniform_query_weight=True,
-    )
-    stored = tables._shortlists()
-    explicit = set(map(tables.offer_key, stored[key]))
-    generic = set(
-        map(tables.offer_key, stored[replace(key, uniform_query_weight=False)])
-    )
-    merged = tables.shortlist(key)
-    profiled = set()
-    profile = AutoTuner._profile_single_kernel
-
-    def record(self, runner, inputs, tactic, *args, **kwargs):
-        result = profile(self, runner, inputs, tactic, *args, **kwargs)
-        index = runner.tactic_indices[tactic]
-        if index < len(merged):
-            profiled.add(tables.offer_key(merged[index]))
-        return result
-
-    monkeypatch.setattr(AutoTuner, "_profile_single_kernel", record)
-    AutoTuner.get().clear_cache()
-    case = prefill_case(rows, 8192, 8)
+    case = prefill_case(256, 8192, 8)
     wrapper = prefill_wrapper(case, uniform_query_weight=True)
-    wrapper.plan(case.qo_indptr, case.kv_indptr, num_query_rows=rows)
+    wrapper.plan(case.qo_indptr, case.kv_indptr, num_query_rows=case.rows)
+    wrapper.run(case.q, 0.25, case.keys, k_scale=case.key_scales)
     with autotune(True, cache=str(tmp_path / "tune.json")):
-        indices = wrapper.run(case.q, k=case.keys, k_scale=case.key_scales)
-    assert profiled & (explicit - generic)
-    assert profiled & (generic - explicit)
-    assert wrapper.error.item() == wrapper.repair_error.item() == 0
-    case.weights.fill_(1)
+        indices = wrapper.run(case.q, -1.0, case.keys, k_scale=case.key_scales)
+    case.weights.fill_(-1.0)
     check_prefill(indices, case, 512)

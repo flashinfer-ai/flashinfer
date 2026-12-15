@@ -1727,9 +1727,11 @@ def measure_autotune_profiling(enabled):
                     milliseconds = measured_ms
                 return measured_ms
             finally:
+                index = runner.tactic_indices[max(tactic, 0)]
                 profiles.append(
                     {
-                        "tactic": runner.tactic_indices[max(tactic, 0)],
+                        "tactic": index,
+                        **runner.profile_observations.get(index, {}),
                         "chain_ms": milliseconds,
                         "cold_l2": tuning_config.use_cold_l2_cache,
                         "cuda_graph": tuning_config.use_cuda_graph,

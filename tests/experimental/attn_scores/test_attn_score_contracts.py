@@ -1664,3 +1664,29 @@ def test_prefill_cluster_offer_requires_a_full_wave(capsys):
     assert "(cluster): cluster_q=4" in listing
     main([*flags, "--query-rows", "512"])
     assert "(cluster)" not in capsys.readouterr().out
+
+
+def test_decode_autotune_runner_uses_cuda_graph_cold_l2_policy(monkeypatch):
+    """A decode graph prewarm consumes its workspace; profiling needs a fresh one."""
+    from flashinfer.experimental.attn_scores.prims_ts.runner import (
+        PrimsTsAttnScoreRunner,
+    )
+
+    class CudaInput(torch.Tensor):
+        is_cuda = True
+
+    runner = PrimsTsAttnScoreRunner(
+        "prims_ts_decode_chain", (0, 1), lambda _: object(), (), capture_owned=True
+    )
+    assert (
+        runner.tuning_config.use_cuda_graph and runner.tuning_config.use_cold_l2_cache
+    )
+    warmed = []
+
+    def capture(device, call):
+        warmed.append(call)
+        return True
+
+    monkeypatch.setattr(runner, "_prewarm", capture)
+    runner.precompile_tactics([torch.empty(0).as_subclass(CudaInput)], [0, 1], None)
+    assert runner._call(0) is not warmed[0]

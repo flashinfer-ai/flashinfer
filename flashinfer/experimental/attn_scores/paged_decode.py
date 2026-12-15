@@ -112,19 +112,11 @@ def _capacity_tuning_inputs(inputs, max_keys):
 
 
 def _layer_runner(workspace):
-    """Time a trial's per-layer chain; only its first call publishes bounds.
-
-    Later calls skip the step's METADATA/BALANCE, or K1's inline bounds.
-    """
-    published = False
-
-    def run():
-        nonlocal published
-        output = workspace.run(step_metadata=not published)
-        published = True
-        return output
-
-    return run
+    """Publish this trial's bounds and schedule before any timed capture."""
+    # A step shares one plan across layers. Only the first use of this
+    # workspace publishes; the remaining layers reuse its bounds.
+    workspace.run(step_metadata=True)
+    return lambda: workspace.run(step_metadata=False)
 
 
 class PagedSelectiveTopK:
@@ -578,7 +570,7 @@ class PagedSelectiveTopK:
         if capturing and (bound is not None or geometry not in self._tactic_selected):
             return bound
 
-        from flashinfer.autotuner import AutoTuner
+        from flashinfer.autotuner import AutoTuner, TuningConfig
 
         tuner = AutoTuner.get()
         if bound is not None and not tuner.is_tuning_mode:
@@ -610,6 +602,13 @@ class PagedSelectiveTopK:
                 tactic_keys=tactic_keys,
                 tactic_indices=indices,
                 capture_owned=True,
+                # Decode reads layer-specific pages directly. Q and the new
+                # keys are fresh, but attention and MLP work separates reads
+                # of the same history. Use CUPTI to isolate one cold graph
+                # call without including the flush or warming those pages.
+                tuning_config=TuningConfig(
+                    use_cuda_graph=True, use_cold_l2_cache=True, prefer_cupti=True
+                ),
             )
             index = runner.choose_index(tuner, self.device)
         self._tactic_selected[geometry] = index
@@ -684,7 +683,7 @@ class PagedSelectiveTopK:
         if len(offers) > 1:
             choices = decode_shortlist(shape, max_tile_q=offers[0].k2.tile_q)
             tactic_keys = tuple((index, offer_key(choices[index])) for index in indices)
-            context = (shape.tuning_key(), decode_winner_source_digest())
+            context = (shape.tuning_key(), decode_winner_source_digest(), "layer_cupti")
             options = (self.deterministic, self.sort, self.return_topk_scores)
             if any(options):
                 context = (*context, options)
