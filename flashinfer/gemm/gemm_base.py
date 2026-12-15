@@ -14205,7 +14205,7 @@ def group_gemm_fp8_nt_groupwise(
         out = torch.empty(out_shape, dtype=out_dtype, device=a.device)
 
     # SM8x runs both backends on its dense GEMM
-    if get_compute_capability(a.device)[0] == 8:
+    if a.is_cuda and get_compute_capability(a.device)[0] == 8:
         from .fp8_gemm_sm8x import sm8x_group_gemm_fp8_nt_groupwise
 
         sm8x_group_gemm_fp8_nt_groupwise(
