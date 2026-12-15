@@ -233,6 +233,11 @@ Source provenance does not imply GPU qualification on every supported device.
 Retain each measurement's source revision, workload and timing boundary when
 refreshing these records.
 
+The `pre_unification/moe_hopper_fp8/push_megamoe_kernel_fp8.py` `topk_idx`
+keyword argument fix on standalone `TopkReduce` and `split_reduce_tail` /
+`_view_shared` support for SM90 Push are in-tree changes made after the export
+(manifest hash updated); preserve them across future snapshot refreshes.
+
 ## Clamped squared ReLU
 
 `activation='clamped_relu2'` selects `(16*tanh(relu(x)/16))**2` with hardware
