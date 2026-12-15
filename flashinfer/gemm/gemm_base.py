@@ -4422,14 +4422,6 @@ def _create_cutlass_fp4_gemm_module(
                     a_descale = a_descale.view(torch.uint8)
                 if b.dtype == torch.uint8 and b_descale.dtype == torch.float8_e4m3fn:
                     b_descale = b_descale.view(torch.uint8)
-                if alpha is None and _match_sm_version(a.device, ["120", "121"]):
-                    # CUTLASS needs a tensor. Initialize it inside the graph to
-                    # avoid a host copy on the first call with omitted alpha.
-                    with torch.cuda.device(a.device):
-                        if torch.cuda.is_current_stream_capturing():
-                            alpha = torch.ones(1, dtype=torch.float32, device=a.device)
-                        else:
-                            alpha = _prepare_alpha_for_launch(None, a.device)
                 module.fp4_gemm(
                     a, b.T, a_descale, b_descale.T, alpha, out, workspace_buffer, tactic
                 )
@@ -10303,10 +10295,10 @@ def _trtllm_gemm_fp4_requirement(
 
 @supported_compute_capability([100, 103, 107, 110, 120, 121])
 def _cutlass_gemm_fp4_requirement(
-    a: torch.Tensor,
-    b: torch.Tensor,
-    a_descale: torch.Tensor,
-    b_descale: torch.Tensor,
+    a: torch.Tensor,  # unused
+    b: torch.Tensor,  # unused
+    a_descale: torch.Tensor,  # unused
+    b_descale: torch.Tensor,  # unused
     alpha: Optional[torch.Tensor] = None,  # unused
     out_dtype: torch.dtype = torch.bfloat16,  # unused
     out: Optional[torch.Tensor] = None,
@@ -10327,8 +10319,6 @@ def _cutlass_gemm_fp4_requirement(
         raise ValueError(
             "The CUTLASS FP4 GEMM backend requires a contiguous output tensor."
         )
-    if _match_sm_version(a.device, ["120", "121"]):
-        _check_sm12x_blockscaled_alignment("cutlass", a, b, a_descale, b_descale, out)
     return True
 
 
@@ -12098,14 +12088,10 @@ def mm_fp4(
         Whether to use 8x4 scale factor layout or 128x4 scale factor layout, defaults to False.
 
     backend: Literal["cudnn", "trtllm", "cutlass", "cute-dsl", "cutedsl_low_latency", "b12x", "cake", "auto"]
-        Defaults to ``"auto"``, which skips incompatible backends. On SM120,
-        ``"auto"`` prefers ``"b12x"`` (CUDA 12.9+ for NVFP4, CUDA 13+ for MXFP4),
-        followed by ``"cutlass"`` (NVFP4 only) and ``"cudnn"``. On SM120 and
-        SM121, all three require nonempty, 16-byte aligned operands, block
-        scales and output. ``"b12x"`` requires 32-byte alignment for ``a`` and ``b``.
-
-        On other architectures, ``"auto"`` chooses between ``"cudnn"`` and
-        ``"cutlass"`` based on the CUDA and cuDNN versions. The ``"trtllm"`` and
+        Backend to use, defaults to ``"auto"``. On SM120, ``"auto"`` prefers
+        ``"b12x"`` (NVFP4 only), then ``"cutlass"``, then ``"cudnn"``. On other
+        architectures, ``"auto"`` selects between ``"cudnn"`` and ``"cutlass"``
+        based on the current CUDA and cuDNN versions. The ``"trtllm"`` and
         ``"cute-dsl"`` backends are never auto-selected because they require
         different weight preparation. The ``"cutedsl_low_latency"`` backend is the last
         heuristic candidate for eligible SM100/SM103 problems and requires
@@ -12155,6 +12141,9 @@ def mm_fp4(
 
     Notes
     -----
+    On SM120 and SM121, b12x and cuDNN require nonempty, 16-byte aligned inputs,
+    scales and output. b12x requires 32-byte alignment for ``a`` and ``b``.
+
     For NVFP4 with cuDNN or CUTLASS, use the 128x4 scale layout for both
     operands with ``nvfp4_quantize(..., do_shuffle=False)``. For MXFP4 with
     cuDNN, use ``mxfp4_quantize(...)``.

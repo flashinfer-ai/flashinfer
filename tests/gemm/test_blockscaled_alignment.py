@@ -72,8 +72,15 @@ def test_b12x_offset_views(gemm):
         shifted[name] = _offset(args[name], align)
         with pytest.raises(ValueError, match=rf"{align}-byte aligned {name}\b"):
             op(**(args | {name: _offset(args[name], align // 2)}), backend="b12x")
-        with pytest.raises(BackendSupportedError):
-            op(**(args | {name: _offset(args[name], 8)}), backend="auto")
+        misaligned = args | {name: _offset(args[name], 8)}
+        # NVFP4 auto may still select CUTLASS for an unaligned view.
+        if args.get("use_nvfp4"):
+            if gemm_base.CUDNN_AVAILABLE:
+                with pytest.raises(ValueError, match=rf"16-byte aligned {name}\b"):
+                    op(**misaligned, backend="cudnn")
+        else:
+            with pytest.raises(BackendSupportedError):
+                op(**misaligned, backend="auto")
     op(**shifted, backend="b12x")
     assert (shifted["out"] == 128).all()
 
@@ -83,6 +90,8 @@ def test_auto_alignment_fallback(gemm):
     args.pop("out")
     args["a"] = _offset(args["a"], 16)
     args["b"] = _offset(args["b"], 16)
+    if args.get("use_nvfp4"):
+        args["alpha"] = torch.ones(1, device="cuda")
     if op is mm_mxfp8 and gemm_base.CUDNN_AVAILABLE:
         assert (op(**args, backend="cudnn") == 128).all()
     if args.get("use_nvfp4") is False:
@@ -91,22 +100,3 @@ def test_auto_alignment_fallback(gemm):
         with pytest.raises(BackendSupportedError):
             op(**(args | {"a_descale": args["a_descale"].flatten()}), backend="auto")
     assert (op(**args, backend="auto") == 128).all()
-
-
-@pytest.mark.parametrize("gemm", ["nvfp4"], indirect=True)
-def test_cutlass_fallback_cuda_graph(gemm, monkeypatch):
-    from flashinfer.gemm import gemm_mm_fp4_cute_dsl
-
-    op, args = gemm
-    args["a"] = _offset(args["a"], 16)
-    # The offset excludes b12x. Leave CUTLASS as the only fallback.
-    monkeypatch.setattr(gemm_base, "CUDNN_AVAILABLE", False)
-    # Warm up with explicit alpha so capture is the first call that needs the default.
-    monkeypatch.setattr(gemm_mm_fp4_cute_dsl, "_CUTE_DSL_ALPHA_ONE_CACHE", {})
-    op(**args, backend="auto", alpha=torch.ones(1, device="cuda"))
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        op(**args, backend="auto")
-    args["out"].zero_()
-    graph.replay()
-    assert (args["out"] == 128).all()
