@@ -40,6 +40,11 @@ assert NSLOT <= 32
 assert CLUSTER_N * THREADS * VEC == H
 
 
+@functools.cache
+def _sm_version(device_index: int) -> int:
+    return get_sm_version(device_index)
+
+
 @cute.jit
 def _store4_remote(ptr, mbar, peer, x0, x1, x2, x3):
     """One transaction-counted 16-byte store into a peer CTA's SMEM."""
@@ -427,30 +432,49 @@ def run(
         raise ValueError("router_input must be aligned contiguous FP32 like branch")
     if branch.shape[0] == 0:
         return
-    with torch.cuda.device(branch.device):
-        fn = _get_compiled(
-            float(post_eps),
-            float(next_eps),
-            float(next_gain_center),
-            post_weight is not None,
-            float(post_gain_center) if post_weight is not None else 0.0,
-            0 if alpha_scalar is None else 1 if alpha_scalar == 1.0 else 2,
-            enable_pdl,
-            router_input is not None,
-            get_sm_version(branch.device),
-        )
-        fn(
-            branch,
-            residual,
-            alpha.unsqueeze(0),
-            beta.unsqueeze(0),
-            next_weight.unsqueeze(0),
-            residual_out,
-            ffn_input,
-            (post_weight if post_weight is not None else next_weight).unsqueeze(0),
-            router_input if router_input is not None else residual_out,
-            1.0 if alpha_scalar is None else float(alpha_scalar),
-        )
+    idx = branch.get_device()
+    if idx != torch._C._cuda_getDevice():
+        with torch.cuda.device(idx):
+            return run(
+                branch=branch,
+                residual=residual,
+                alpha=alpha,
+                beta=beta,
+                next_weight=next_weight,
+                post_eps=post_eps,
+                next_eps=next_eps,
+                next_gain_center=next_gain_center,
+                residual_out=residual_out,
+                ffn_input=ffn_input,
+                post_weight=post_weight,
+                post_gain_center=post_gain_center,
+                alpha_scalar=alpha_scalar,
+                enable_pdl=enable_pdl,
+                router_input=router_input,
+            )
+    fn = _get_compiled(
+        float(post_eps),
+        float(next_eps),
+        float(next_gain_center),
+        post_weight is not None,
+        float(post_gain_center) if post_weight is not None else 0.0,
+        0 if alpha_scalar is None else 1 if alpha_scalar == 1.0 else 2,
+        enable_pdl,
+        router_input is not None,
+        _sm_version(idx),
+    )
+    fn(
+        branch,
+        residual,
+        alpha.unsqueeze(0),
+        beta.unsqueeze(0),
+        next_weight.unsqueeze(0),
+        residual_out,
+        ffn_input,
+        (post_weight if post_weight is not None else next_weight).unsqueeze(0),
+        router_input if router_input is not None else residual_out,
+        1.0 if alpha_scalar is None else float(alpha_scalar),
+    )
 
 
 def gated_residual_next_rmsnorm(

@@ -89,6 +89,11 @@ FIRST = EP.EVICT_FIRST
 LAST = EP.EVICT_LAST
 
 
+@functools.cache
+def _sm_version(device_index: int) -> int:
+    return get_sm_version(device_index)
+
+
 def _btree(vals):
     """Balanced binary fold of a compile-time list (adjacent pairs first)."""
     while len(vals) > 1:
@@ -494,6 +499,21 @@ def run(
 ):
     if branch.shape[0] == 0:  # empty invocation: nothing to launch
         return
+    idx = branch.get_device()
+    if idx != torch._C._cuda_getDevice():
+        with torch.cuda.device(idx):
+            return run(
+                branch,
+                stream,
+                norm_weight,
+                alpha,
+                beta,
+                eps,
+                gain_center,
+                mode,
+                output,
+                enable_pdl,
+            )
     mode_i = int(mode)
     m = branch.shape[0]
     vec, s = _config(m, mode_i)
@@ -512,21 +532,20 @@ def run(
     # split costs more than it saves -- the launch cannot start the row until a
     # single GPC has eight free SMs -- so wide splits are clustered pairwise.
     cx = s if s <= 4 else 2
-    with torch.cuda.device(branch.device):
-        fn = _get_compiled(
-            vec,
-            s,
-            mode_i,
-            lowreg,
-            float(gain_center),
-            float(eps),
-            mbpm,
-            cx,
-            bool(enable_pdl),
-            get_sm_version(branch.device),
-        )
-        # Launch on the caller's current stream so the kernel is graph capturable.
-        fn(branch, stream, norm_weight, alpha, beta, output)
+    fn = _get_compiled(
+        vec,
+        s,
+        mode_i,
+        lowreg,
+        float(gain_center),
+        float(eps),
+        mbpm,
+        cx,
+        bool(enable_pdl),
+        _sm_version(idx),
+    )
+    # Launch on the caller's current stream so the kernel is graph capturable.
+    fn(branch, stream, norm_weight, alpha, beta, output)
 
 
 def gated_residual_rmsnorm(
