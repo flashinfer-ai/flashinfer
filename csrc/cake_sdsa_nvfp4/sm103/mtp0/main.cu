@@ -32,8 +32,12 @@ constexpr int64_t kPartMlBytes = AlignUp(sizeof(float) * kMaxUnits * 64);
 
 int64_t mtp0_workspace_bytes() { return kPartOBytes + kPartMlBytes; }
 
-void mtp0_run(TensorView query, TensorView kv_cache, TensorView positions, TensorView block_table,
-              double bmm1_scale, double bmm2_scale, TensorView out, char* workspace) {
+// lse: optional [rows, 32] fp32 base-2 log-sum-exp of the scaled scores (-inf: no key);
+// lengths: optional [rows] int32 count of valid keys (they come first in positions), so the
+// kernel skips the tiles past it.
+void mtp0_run_lse(TensorView query, TensorView kv_cache, TensorView positions,
+                  TensorView block_table, double bmm1_scale, double bmm2_scale, TensorView out,
+                  char* workspace, float* lse, int* lengths) {
   const int64_t R = query.size(0);
   const int64_t B = block_table.size(0);
   const int rows = static_cast<int>(R / B);
@@ -57,7 +61,7 @@ void mtp0_run(TensorView query, TensorView kv_cache, TensorView positions, Tenso
   attn<<<static_cast<unsigned>(R * splits), 256, kSmemBytes, stream>>>(
       Ptr<uint8_t>(query), Ptr<uint8_t>(kv_cache), Ptr<int>(positions), Ptr<int>(block_table),
       part_o, part_ml, Ptr<__nv_bfloat16>(out), rows, static_cast<int>(block_table.size(1)), splits,
-      keys_per_split, qk_scale_log2, out_scale);
+      keys_per_split, qk_scale_log2, out_scale, lse, lengths);
   CheckCuda(cudaGetLastError(), "mtp0 attention launch");
   if (splits == 1) return;
 
@@ -73,6 +77,12 @@ void mtp0_run(TensorView query, TensorView kv_cache, TensorView positions, Tenso
   config.numAttrs = 1;
   __nv_bfloat16* out_ptr = Ptr<__nv_bfloat16>(out);
   CheckCuda(cudaLaunchKernelEx(&config, cake_mtp0_combine::device::kernel_kf_mtp0_cake_combine,
-                               part_o, part_ml, out_ptr, splits, out_scale),
+                               part_o, part_ml, out_ptr, splits, out_scale, lse),
             "mtp0 combine launch");
+}
+
+void mtp0_run(TensorView query, TensorView kv_cache, TensorView positions, TensorView block_table,
+              double bmm1_scale, double bmm2_scale, TensorView out, char* workspace) {
+  mtp0_run_lse(query, kv_cache, positions, block_table, bmm1_scale, bmm2_scale, out, workspace,
+               nullptr, nullptr);
 }
