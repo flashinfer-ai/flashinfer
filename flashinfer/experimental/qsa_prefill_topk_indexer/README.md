@@ -41,8 +41,10 @@ visible blocks have a unique answer and are compared exactly.
 
 The **API is experimental** (`@flashinfer_experimental_api`; calling it is the
 opt-in and warns once) and the **backend is experimental**. This package holds
-the kernel, the JIT spec (`jit.py`), the loader cache and custom-op
-registration (`backend.py`) and the backend support check. The core entry
+the kernels (`csrc/qsa_prefill_topk_indexer_kernels.cuh`, raw-pointer device
+code), their TVM-FFI launcher (`csrc/qsa_prefill_topk_indexer.cu`), the JIT
+spec (`jit.py`), the loader cache and custom-op registration (`backend.py`)
+and the backend support check. The core entry
 point in `flashinfer/qsa.py` keeps the public signature, shared validation and
 backend selection.
 
