@@ -978,6 +978,32 @@ static void validate_routing_replay_out(TensorView const& replay, TensorView con
       << "routing_replay_out must be contiguous (packed row-major)";
 }
 
+// Validate the optional device count of leading live tokens and return its address, or null when
+// it is absent. The kernels load the count on device, so only its type, size and placement are
+// checked here: its value is never read on the host.
+static int32_t const* validate_num_active_tokens(Optional<TensorView> const& num_active_tokens,
+                                                 TensorView const& hidden_states) {
+  if (!num_active_tokens.has_value()) {
+    return nullptr;
+  }
+  TensorView const& count = num_active_tokens.value();
+  TVM_FFI_ICHECK_EQ(count.dtype(), dl_int32) << "num_active_tokens must be int32.";
+  TVM_FFI_ICHECK_EQ(count.numel(), 1) << "num_active_tokens must hold a single count.";
+  TVM_FFI_ICHECK(count.device().device_type == kDLCUDA)
+      << "num_active_tokens must be a CUDA tensor.";
+  TVM_FFI_ICHECK_EQ(count.device().device_id, hidden_states.device().device_id)
+      << "num_active_tokens must live on the hidden_states device.";
+  return static_cast<int32_t const*>(count.data_ptr());
+}
+
+// Finalize output type for the caller's output tensor. A float32 output is produced by the
+// finalize converting on store; GEMM2 still runs bf16, which Void keeps as the output type.
+static btg::Dtype finalize_out_dtype_for(TensorView const& output) {
+  TVM_FFI_ICHECK(output.dtype() == dl_bfloat16 || output.dtype() == dl_float32)
+      << "output must be bfloat16 or float32.";
+  return output.dtype() == dl_float32 ? btg::Dtype::Fp32 : btg::Dtype::Void;
+}
+
 // Validate fc2_input_out = [codes, block_scales, token_scales] (see MoERunnerArgs). As for
 // routing_replay_out, dim0 is only bounded from below so that a buffer allocated for the
 // maximum batch can be reused under CUDA graphs.
@@ -1951,7 +1977,7 @@ class FusedMoeLauncher {
         static_cast<int*>(num_non_exiting_ctas.data_ptr()), args->mDtypeElt, mRoutingBiasDtype,
         use_routing_scales_on_input, use_deep_seek_fp8,
         static_cast<RoutingMethodType>(routing_method_type), routing_stream, mRoutingLogitsDtype,
-        norm_topk_prob, replay_ptr, enable_pdl);
+        norm_topk_prob, replay_ptr, enable_pdl, args->num_active_tokens_ptr);
 
     check_moe();
     prepare_moe(moe_tactic);
@@ -2410,7 +2436,7 @@ class StagedMoeLauncher : public FusedMoeLauncher {
         static_cast<int*>(num_non_exiting_ctas.data_ptr()), args->mDtypeElt, mRoutingBiasDtype,
         use_routing_scales_on_input, routing_use_deep_seek_fp8(),
         static_cast<RoutingMethodType>(routing_method_type), routing_stream, mRoutingLogitsDtype,
-        norm_topk_prob, replay_ptr, enable_pdl);
+        norm_topk_prob, replay_ptr, enable_pdl, args->num_active_tokens_ptr);
   }
 
   /** Take the routing outputs from caller-built metadata instead of running routing. */
@@ -5096,7 +5122,7 @@ class Fp8BlockScaleLauncher : public FusedMoeLauncher {
         static_cast<int*>(num_non_exiting_ctas.data_ptr()), args->mDtypeElt, mRoutingBiasDtype,
         use_routing_scales_on_input, use_deep_seek_fp8,
         static_cast<RoutingMethodType>(routing_method_type), routing_stream, mRoutingLogitsDtype,
-        norm_topk_prob, replay_ptr, enable_pdl);
+        norm_topk_prob, replay_ptr, enable_pdl, args->num_active_tokens_ptr);
 
     check_moe();
     prepare_moe(moe_tactic);
@@ -5887,23 +5913,23 @@ class FP4BlockScaleLauncher : public FusedMoeLauncher {
       replay_ptr = reinterpret_cast<int16_t*>(routing_replay_out.value().data_ptr());
     }
 
-    routing_runner.run(args->routing_logits, args->routing_bias, args->num_tokens,
-                       args->num_experts, args->top_k, args->num_fused_shared_experts,
-                       args->n_group, args->topk_group, args->local_expert_offset,
-                       args->local_num_experts, args->routed_scaling_factor,
-                       static_cast<int*>(topk_ids.data_ptr()),
-                       static_cast<int*>(expert_count_histogram.data_ptr()),
-                       static_cast<int*>(total_num_padded_tokens.data_ptr()),
-                       static_cast<int*>(expanded_idx_to_permuted_idx.data_ptr()),
-                       static_cast<int*>(permuted_idx_to_expanded_idx_ptr()),
-                       static_cast<int*>(permuted_idx_to_token_idx.data_ptr()), expert_ids_param,
-                       expert_weights_param, static_cast<int*>(num_tokens_per_expert.data_ptr()),
-                       static_cast<int*>(cta_idx_xy_to_batch_idx.data_ptr()),
-                       static_cast<int*>(cta_idx_xy_to_mn_limit.data_ptr()),
-                       static_cast<int*>(num_non_exiting_ctas.data_ptr()), args->mDtypeElt,
-                       mRoutingBiasDtype, use_routing_scales_on_input, use_deep_seek_fp8,
-                       static_cast<RoutingMethodType>(routing_method_type), routing_stream,
-                       mRoutingLogitsDtype, norm_topk_prob, replay_ptr, enable_pdl);
+    routing_runner.run(
+        args->routing_logits, args->routing_bias, args->num_tokens, args->num_experts, args->top_k,
+        args->num_fused_shared_experts, args->n_group, args->topk_group, args->local_expert_offset,
+        args->local_num_experts, args->routed_scaling_factor,
+        static_cast<int*>(topk_ids.data_ptr()),
+        static_cast<int*>(expert_count_histogram.data_ptr()),
+        static_cast<int*>(total_num_padded_tokens.data_ptr()),
+        static_cast<int*>(expanded_idx_to_permuted_idx.data_ptr()),
+        static_cast<int*>(permuted_idx_to_expanded_idx_ptr()),
+        static_cast<int*>(permuted_idx_to_token_idx.data_ptr()), expert_ids_param,
+        expert_weights_param, static_cast<int*>(num_tokens_per_expert.data_ptr()),
+        static_cast<int*>(cta_idx_xy_to_batch_idx.data_ptr()),
+        static_cast<int*>(cta_idx_xy_to_mn_limit.data_ptr()),
+        static_cast<int*>(num_non_exiting_ctas.data_ptr()), args->mDtypeElt, mRoutingBiasDtype,
+        use_routing_scales_on_input, use_deep_seek_fp8,
+        static_cast<RoutingMethodType>(routing_method_type), routing_stream, mRoutingLogitsDtype,
+        norm_topk_prob, replay_ptr, enable_pdl, args->num_active_tokens_ptr);
 
     check_moe();
     prepare_moe(moe_tactic);
@@ -6045,7 +6071,8 @@ Array<Optional<Tensor>> trtllm_bf16_moe(
     Array<int64_t> moe_tactic, int64_t activation_type, bool norm_topk_prob,
     Optional<TensorView> routing_replay_out, Array<Tensor> da_routing_metadata,
     Array<Tensor> da_body_workspace, bool is_da_body_preparation,
-    Optional<TensorView> workspace_buffer, bool query_workspace_size) {
+    Optional<TensorView> workspace_buffer, bool query_workspace_size,
+    Optional<TensorView> num_active_tokens) {
   // Just some basic type validation first and leave more checks to the launcher
   if (routing_logits.has_value()) {
     TVM_FFI_ICHECK(routing_logits.value().dtype() == dl_float32 ||
@@ -6066,6 +6093,9 @@ Array<Optional<Tensor>> trtllm_bf16_moe(
   auto const num_tokens = hidden_states.size(0);
   auto const hidden_size = hidden_states.size(1);
   auto const activation = validateAndCastActivationType(activation_type);
+  int32_t const* const num_active_tokens_ptr =
+      validate_num_active_tokens(num_active_tokens, hidden_states);
+  btg::Dtype const finalize_out_dtype = finalize_out_dtype_for(output);
 
   auto const gemm1_bias_type_enum = gemm1_lora_delta.has_value()
                                         ? batchedGemm::gemm::BiasType::Mn
@@ -6100,6 +6130,8 @@ Array<Optional<Tensor>> trtllm_bf16_moe(
     args->do_finalize = do_finalize;
     args->output = output.data_ptr();
     args->output_scale = nullptr;
+    args->num_active_tokens_ptr = num_active_tokens_ptr;
+    args->mDtypeFinalizeOut = finalize_out_dtype;
 
     // Create and initialize launcher for this tile size
     auto launcher = std::make_unique<Bf16MoeLauncher>(
@@ -6481,7 +6513,8 @@ Array<Optional<Tensor>> trtllm_fp8_block_scale_moe(
     int64_t act_type, bool norm_topk_prob, Optional<TensorView> routing_replay_out,
     Array<Tensor> da_routing_metadata, Array<Tensor> da_body_workspace, bool is_da_body_preparation,
     Optional<int64_t> valid_hidden_size, Optional<int64_t> valid_intermediate_size,
-    Optional<TensorView> workspace_buffer, bool query_workspace_size) {
+    Optional<TensorView> workspace_buffer, bool query_workspace_size,
+    Optional<TensorView> num_active_tokens) {
   auto activation_type = validateAndCastActivationType(act_type);
   validateFp8BlockScaleGemm1ActivationParams(gemm1_alpha, gemm1_beta, gemm1_clamp_limit,
                                              quantization_type, activation_type);
@@ -6549,6 +6582,9 @@ Array<Optional<Tensor>> trtllm_fp8_block_scale_moe(
 
   auto const num_tokens = hidden_states.size(0);
   auto const hidden_size = hidden_states.size(1);
+  int32_t const* const num_active_tokens_ptr =
+      validate_num_active_tokens(num_active_tokens, hidden_states);
+  btg::Dtype const finalize_out_dtype = finalize_out_dtype_for(output);
   TVM_FFI_ICHECK(!(gemm1_lora_delta.has_value() && gemm1_bias.has_value()))
       << "gemm1_lora_delta and per-expert gemm1_bias cannot both be provided.";
   auto const gemm1_bias_type_enum = gemm1_lora_delta.has_value()
@@ -6593,6 +6629,8 @@ Array<Optional<Tensor>> trtllm_fp8_block_scale_moe(
     args->do_finalize = do_finalize;
     args->output = output.data_ptr();
     args->output_scale = nullptr;
+    args->num_active_tokens_ptr = num_active_tokens_ptr;
+    args->mDtypeFinalizeOut = finalize_out_dtype;
     set_valid_moe_dims(*args, output.size(1), valid_hidden_size, valid_intermediate_size);
 
     // Create and initialize launcher for this tile size

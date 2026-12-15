@@ -112,11 +112,11 @@ def _run_worker(
     local_size,
     inter_rank,
     inter_size,
-    dtype,
+    dtypes,
+    full,
     dist_init_method,
 ):
     max_local_bs = 4096
-    num_data = 100
     hidden_size = 8192
     world_rank = inter_rank * local_size + local_rank
     world_size = inter_size * local_size
@@ -142,60 +142,74 @@ def _run_worker(
     inter_tp_size_list = [
         val for val in range(1, inter_size + 1) if inter_size % val == 0
     ]
-    data = prepare_data(max_local_bs, hidden_size, world_size, dtype, device)
-    local_bs_list = (
-        np.random.permutation(max_local_bs - 2)[: num_data - 2] + 2
-    ).tolist() + [1, max_local_bs]
-    for local_tp_size, inter_tp_size in product(local_tp_size_list, inter_tp_size_list):
-        local_dp_size = local_size // local_tp_size
-        inter_dp_size = inter_size // inter_tp_size
-        mixed_comm_handler = MixedCommHandler(
-            world_rank=world_rank,
-            world_size=world_size,
-            local_rank=local_rank,
-            local_size=local_size,
-            inter_rank=inter_rank,
-            inter_size=inter_size,
-            local_tp_size=local_tp_size,
-            local_dp_size=local_dp_size,
-            inter_tp_size=inter_tp_size,
-            inter_dp_size=inter_dp_size,
-            dtype=dtype,
-            device=device,
-        )
-        info_dict_base = {
-            "local_rank": local_rank,
-            "inter_rank": inter_rank,
-            "local_tp_size": local_tp_size,
-            "local_dp_size": local_dp_size,
-            "inter_tp_size": inter_tp_size,
-            "inter_dp_size": inter_dp_size,
-            "dtype": dtype,
-        }
-        if world_rank == 0:
-            valid_op_list = [val.name for val in mixed_comm_handler.valid_op_list]
-            valid_mode_list = [val.name for val in mixed_comm_handler.valid_mode_list]
-            print(info_dict_base, flush=True)
-            print(f"{valid_op_list=}", flush=True)
-            print(f"{valid_mode_list=}", flush=True)
-            for op, mode in product(
-                mixed_comm_handler.valid_op_list, mixed_comm_handler.valid_mode_list
-            ):
-                max_block_size_dict = mixed_comm_handler.max_block_size_dict.get(
-                    (op, mode), None
-                )
-                print(f"{op.name=}, {mode.name=}, {max_block_size_dict=}", flush=True)
-            print(flush=True)
-        for op in mixed_comm_handler.valid_op_list:
-            check_op(op, mixed_comm_handler, data, local_bs_list, info_dict_base)
-        mixed_comm_handler.shutdown()
+    if full:
+        num_data = 100
+        local_bs_list = (
+            np.random.permutation(max_local_bs - 2)[: num_data - 2] + 2
+        ).tolist() + [1, max_local_bs]
+    else:
+        # Powers of two step through the block planner's size regimes; the
+        # random sizes add unaligned remainders.
+        local_bs_list = [1 << k for k in range(max_local_bs.bit_length())] + (
+            np.random.permutation(max_local_bs - 2)[:5] + 2
+        ).tolist()
+    for dtype in dtypes:
+        data = prepare_data(max_local_bs, hidden_size, world_size, dtype, device)
+        for local_tp_size, inter_tp_size in product(
+            local_tp_size_list, inter_tp_size_list
+        ):
+            local_dp_size = local_size // local_tp_size
+            inter_dp_size = inter_size // inter_tp_size
+            mixed_comm_handler = MixedCommHandler(
+                world_rank=world_rank,
+                world_size=world_size,
+                local_rank=local_rank,
+                local_size=local_size,
+                inter_rank=inter_rank,
+                inter_size=inter_size,
+                local_tp_size=local_tp_size,
+                local_dp_size=local_dp_size,
+                inter_tp_size=inter_tp_size,
+                inter_dp_size=inter_dp_size,
+                dtype=dtype,
+                device=device,
+            )
+            info_dict_base = {
+                "local_rank": local_rank,
+                "inter_rank": inter_rank,
+                "local_tp_size": local_tp_size,
+                "local_dp_size": local_dp_size,
+                "inter_tp_size": inter_tp_size,
+                "inter_dp_size": inter_dp_size,
+                "dtype": dtype,
+            }
+            if world_rank == 0:
+                valid_op_list = [val.name for val in mixed_comm_handler.valid_op_list]
+                valid_mode_list = [
+                    val.name for val in mixed_comm_handler.valid_mode_list
+                ]
+                print(info_dict_base, flush=True)
+                print(f"{valid_op_list=}", flush=True)
+                print(f"{valid_mode_list=}", flush=True)
+                for op, mode in product(
+                    mixed_comm_handler.valid_op_list, mixed_comm_handler.valid_mode_list
+                ):
+                    max_block_size_dict = mixed_comm_handler.max_block_size_dict.get(
+                        (op, mode), None
+                    )
+                    print(
+                        f"{op.name=}, {mode.name=}, {max_block_size_dict=}", flush=True
+                    )
+                print(flush=True)
+            for op in mixed_comm_handler.valid_op_list:
+                check_op(op, mixed_comm_handler, data, local_bs_list, info_dict_base)
+            mixed_comm_handler.shutdown()
     torch.distributed.barrier()
     torch.distributed.destroy_process_group()
 
 
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("local_size", gpu_cases([2, 4, 8]))
-def test_mixed_comm(local_size, num_nodes, node_id, dtype, dist_init_method):
+def test_mixed_comm(local_size, num_nodes, node_id, dist_init_method, request):
     compute_capability = get_compute_capability(torch.device(device="cuda"))
     compute_capability_number = compute_capability[0] * 10 + compute_capability[1]
     if not run_mixed_comm.is_compute_capability_supported(compute_capability_number):
@@ -213,7 +227,16 @@ def test_mixed_comm(local_size, num_nodes, node_id, dtype, dist_init_method):
     for local_rank in range(local_size):
         process = mp.Process(
             target=_run_worker,
-            args=(local_rank, local_size, node_id, num_nodes, dtype, dist_init_method),
+            # Both dtypes share one process group; failures report the dtype.
+            args=(
+                local_rank,
+                local_size,
+                node_id,
+                num_nodes,
+                (torch.float16, torch.bfloat16),
+                request.config.getoption("--full"),
+                dist_init_method,
+            ),
             name=f"Worker-{local_rank}",
         )
         process.start()

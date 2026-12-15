@@ -273,6 +273,9 @@ def recurrent_kda(
             Pre-sigmoided unless ``beta_is_logit=True``. Eligible frozen
             prefill accepts non-overlapping token-row-strided storage with a
             unit head stride, including a view into a fused projection.
+            On SM100/SM103, CuTe DSL also accepts this layout when batches
+            flatten without a copy. Contiguous beta retains 16-byte base
+            alignment; persistent CuTe requires 16-byte base and row alignment.
         A_log (Optional[torch.Tensor]):
             Log decay parameter of shape ``[H]``. Must be float32.
             Required when ``use_gate_in_kernel=True``.
@@ -429,7 +432,7 @@ def recurrent_kda(
         backend (Literal["auto", "cute-dsl", "cute-dsl-persistent", "tirx", "ptx", "cake", "small-bh", "cudnn"]):
             Implementation backend. ``"cute-dsl-persistent"`` explicitly selects
             the SM100/SM103 persistent prefill kernel with token-strided BF16
-            Q/K/V and contiguous G/beta, D128, heads divisible by eight,
+            Q/K/V/beta and contiguous G, D128, heads divisible by eight,
             FP32 state, fused Q/K normalization and beta sigmoid, and a gate
             bound in [-5, 0).
             Packed sequences must be nonempty. Graph capture requires an
@@ -1128,6 +1131,7 @@ def recurrent_kda(
             checkpoint_cu_starts=checkpoint_cu_starts,
             checkpoint_state_indices=checkpoint_state_indices,
             checkpoint_every_n_tokens=checkpoint_every_n_tokens,
+            allow_strided_beta=(backend == "cute-dsl"),
         )
         if backend == "cute-dsl" and not cute_dsl_eligible:
             if _kda_prefill_cute._is_cute_dsl_kda_prefill_dsl_too_old(q):
@@ -1193,6 +1197,7 @@ def recurrent_kda(
                     tensor.data_ptr() % 16 == 0
                     for tensor in (q, k, v, g, beta, A_log, dt_bias)
                 )
+                and (beta.shape[1] == 1 or beta.stride(1) % 8 == 0)
                 and initial_state.data_ptr() % 32 == 0
                 and (output is None or output.data_ptr() % 16 == 0)
             ):

@@ -11,7 +11,12 @@ import cutlass.cute as cute
 import torch
 
 from ...cute_dsl.utils import ceil_div, cutlass_to_torch_dtype
-from ...tllm_enums import ActivationType
+from ...tllm_enums import (
+    DEFAULT_SWIGLU_ALPHA,
+    DEFAULT_SWIGLU_BETA,
+    DEFAULT_SWIGLU_LIMIT,
+    ActivationType,
+)
 from .grouped_gemm_masked_blackwell import (
     Sm100BlockScaledPersistentDenseGemmKernel,
     atomic_add_release_global,
@@ -99,9 +104,7 @@ def sm8x_get_cute_dsl_compiled_masked_gemm_kernel(
     is_combine_fusion: bool,
     is_swap_ab: bool,
     activation_type: Optional[int],
-    swiglu_alpha: float,
-    swiglu_beta: float,
-    swiglu_limit: float,
+    runtime_swiglu: bool,
     enable_alpha_up: bool,
     enable_a_per_token_scale: bool,
 ) -> Callable[..., torch.Tensor]:
@@ -177,7 +180,16 @@ def sm8x_get_cute_dsl_compiled_masked_gemm_kernel(
         a_per_token_scale_tensor_gpu: Optional[torch.Tensor] = None,
         out_scale_tensor_gpu: Optional[torch.Tensor] = None,
         out_global_scale_tensor_gpu: Optional[torch.Tensor] = None,
+        swiglu_alpha: float = DEFAULT_SWIGLU_ALPHA,
+        swiglu_beta: float = DEFAULT_SWIGLU_BETA,
+        swiglu_limit: float = DEFAULT_SWIGLU_LIMIT,
     ) -> torch.Tensor:
+        if not runtime_swiglu and (swiglu_alpha, swiglu_beta, swiglu_limit) != (
+            DEFAULT_SWIGLU_ALPHA,
+            DEFAULT_SWIGLU_BETA,
+            DEFAULT_SWIGLU_LIMIT,
+        ):
+            raise ValueError("non-default swiglu parameters need runtime_swiglu=True")
         dev = a_tensor_gpu.device
         sms = torch.cuda.get_device_properties(dev).multi_processor_count
         if sm_count < sms:  # SM8x runs the GEMM on every SM: no smaller budget
@@ -203,7 +215,8 @@ def sm8x_get_cute_dsl_compiled_masked_gemm_kernel(
             a_tensor_gpu, b_tensor_gpu, sfa_tensor_gpu, sfb_tensor_gpu,
             _at(masked_m_tensor_gpu, torch.int32, (l,)), c_tensor_gpu,
             alpha_tensor_gpu, alpha_up_tensor_gpu, a_per_token_scale_tensor_gpu,
-            out_scale_tensor_gpu, out_global_scale_tensor_gpu, dev,
+            out_scale_tensor_gpu, out_global_scale_tensor_gpu,
+            (swiglu_alpha, swiglu_beta, swiglu_limit), dev,
         )  # fmt: skip
         work = bool(l and big and small and k)
         if dst_signals_tensor_gpu is None:
@@ -219,8 +232,8 @@ def sm8x_get_cute_dsl_compiled_masked_gemm_kernel(
             _signal(dst_signals_tensor_gpu.data_ptr() + 4 * e, ctas, dev)
         return c_tensor_gpu
 
-    def _run(a, b, sfa, sfb, mm, c, alpha, alpha_up, token_scale, out_scale, gsf, dev,
-             e0, ne):  # fmt: skip
+    def _run(a, b, sfa, sfb, mm, c, alpha, alpha_up, token_scale, out_scale, gsf,
+             swiglu, dev, e0, ne):  # fmt: skip
         """Experts ``e0 : e0 + ne`` of the problem."""
         sl = slice(e0, e0 + ne)
         A = _at(a, ab_t, (nl, m, kb) if a_major == "k" else (nl, kb, m))[sl]
@@ -313,6 +326,7 @@ def sm8x_get_cute_dsl_compiled_masked_gemm_kernel(
             if token_scale is not None:
                 ts = _at(token_scale, torch.float32, (nl, m, 1))[sl]
                 gs, us = gs * ts, us * ts
+            swiglu_alpha, swiglu_beta, swiglu_limit = swiglu
             gate = (gate * gs).clamp(max=swiglu_limit)
             up = (up * us).clamp(-swiglu_limit, swiglu_limit)
             v = gate * torch.sigmoid(swiglu_alpha * gate) * (up + swiglu_beta)

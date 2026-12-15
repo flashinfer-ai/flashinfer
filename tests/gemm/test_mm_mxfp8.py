@@ -1,3 +1,5 @@
+import os
+from unittest import mock
 from types import SimpleNamespace
 
 import pytest
@@ -260,7 +262,11 @@ def _mxfp8_cute_dsl_tactics(m, n, k=128):
     out = torch.empty((m, n), dtype=torch.bfloat16, device=device)
     major, minor = get_compute_capability(device)
     runner = gemm_base._cute_dsl_gemm_mxfp8_runner(major, minor, True, torch.bfloat16)
-    return runner.get_valid_tactics([a, b, a_sf, b_sf, torch.bfloat16, out, None], None)
+    # The full pool, not the default autotune shortlist.
+    with mock.patch.dict(os.environ, {"FLASHINFER_MM_MXFP8_CUTE_DSL_MAX_TACTICS": "0"}):
+        return runner.get_valid_tactics(
+            [a, b, a_sf, b_sf, torch.bfloat16, out, None], None
+        )
 
 
 def test_mm_mxfp8_cute_dsl_narrow_tiles_only_within_32_tokens():

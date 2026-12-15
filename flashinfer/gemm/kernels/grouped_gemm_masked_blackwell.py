@@ -663,6 +663,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
         swiglu_alpha: float = DEFAULT_SWIGLU_ALPHA,
         swiglu_beta: float = DEFAULT_SWIGLU_BETA,
         swiglu_limit: float = DEFAULT_SWIGLU_LIMIT,
+        runtime_swiglu: bool = False,
     ):
         """Initializes the configuration for a Blackwell dense GEMM kernel.
 
@@ -692,6 +693,8 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
         :param swiglu_beta: Bias added to the up projection.
         :param swiglu_limit: Clamp limit. The gate is clamped from above and
             the up projection on both sides.
+        :param runtime_swiglu: Take alpha/beta/limit as runtime ``Float32``
+            arguments instead of baking the ``swiglu_*`` values.
         """
         supported_sm_versions = ["sm_100", "sm_103", "sm_107"]
         assert sm_version in supported_sm_versions, (
@@ -726,6 +729,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
         self.swiglu_alpha = swiglu_alpha
         self.swiglu_beta = swiglu_beta
         self.swiglu_limit = swiglu_limit
+        self.runtime_swiglu = runtime_swiglu
 
         self.cta_group = (
             tcgen05.CtaGroup.TWO if self.use_2cta_instrs else tcgen05.CtaGroup.ONE
@@ -946,6 +950,9 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
         a_per_token_scale_tensor: Optional[cute.Tensor] = None,
         out_scale_tensor: Optional[cute.Tensor] = None,
         out_global_scale_tensor: Optional[cute.Tensor] = None,
+        swiglu_alpha_rt: Optional[cutlass.Float32] = None,
+        swiglu_beta_rt: Optional[cutlass.Float32] = None,
+        swiglu_limit_rt: Optional[cutlass.Float32] = None,
     ):
         """Execute the GEMM operation in steps:
         - Setup static attributes before smem/grid/tma computation
@@ -1258,6 +1265,9 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
             a_per_token_scale_tensor,
             out_scale_tensor,
             out_global_scale_tensor,
+            swiglu_alpha_rt,
+            swiglu_beta_rt,
+            swiglu_limit_rt,
         ).launch(
             grid=grid,
             block=[self.threads_per_cta, 1, 1],
@@ -1304,6 +1314,9 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
         a_per_token_scale: Optional[cute.Tensor],
         out_scale: Optional[cute.Tensor],
         out_global_scale: Optional[cute.Tensor],
+        swiglu_alpha_rt: Optional[cutlass.Float32] = None,
+        swiglu_beta_rt: Optional[cutlass.Float32] = None,
+        swiglu_limit_rt: Optional[cutlass.Float32] = None,
     ):
         """
         GPU device kernel performing the Persistent batched GEMM computation.
@@ -2150,6 +2163,9 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                                 up_scale,
                                 gate_scale,
                                 tCompute,
+                                swiglu_alpha_rt,
+                                swiglu_beta_rt,
+                                swiglu_limit_rt,
                             )
                         else:
                             tCompute.store(tTR_rAcc.load() * out_alpha)
@@ -2421,16 +2437,24 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
         up_scale: cutlass.Float32,
         gate_scale: cutlass.Float32,
         out: cute.Tensor,
+        alpha_rt: Optional[cutlass.Float32] = None,
+        beta_rt: Optional[cutlass.Float32] = None,
+        limit_rt: Optional[cutlass.Float32] = None,
     ):
         """Compute ``gate * sigmoid(alpha * gate) * (up + beta)`` into ``out``.
 
         Both projections are scaled before clamping: the gate only from
         above and the up projection on both sides.
         """
-        limit = cutlass.Float32(self.swiglu_limit)
-        beta = cutlass.Float32(self.swiglu_beta)
         log2e = cutlass.Float32(1.4426950408889634)
-        neg_alpha_log2e = -(cutlass.Float32(self.swiglu_alpha) * log2e)
+        if cutlass.const_expr(self.runtime_swiglu):
+            limit = limit_rt
+            beta = beta_rt
+            neg_alpha_log2e = -(alpha_rt * log2e)
+        else:
+            limit = cutlass.Float32(self.swiglu_limit)
+            beta = cutlass.Float32(self.swiglu_beta)
+            neg_alpha_log2e = -(cutlass.Float32(self.swiglu_alpha) * log2e)
         for i in cutlass.range_constexpr(0, cute.size(out), 2):
             up = cute.arch.mul_packed_f32x2(
                 (up_vec[i], up_vec[i + 1]), (up_scale, up_scale)
@@ -3247,6 +3271,7 @@ class MaskedBatchedMatmulCuteDSL:
         swiglu_alpha: float = DEFAULT_SWIGLU_ALPHA,
         swiglu_beta: float = DEFAULT_SWIGLU_BETA,
         swiglu_limit: float = DEFAULT_SWIGLU_LIMIT,
+        runtime_swiglu: bool = False,
     ):
         self._m = m
         self._n = n
@@ -3270,6 +3295,7 @@ class MaskedBatchedMatmulCuteDSL:
         self._swiglu_alpha = swiglu_alpha
         self._swiglu_beta = swiglu_beta
         self._swiglu_limit = swiglu_limit
+        self._runtime_swiglu = runtime_swiglu
         # A gated activation writes half as many output columns as B has rows.
         self._c_n = n // 2 if activation_type is not None else n
         if not Sm100BlockScaledPersistentDenseGemmKernel.can_implement(
@@ -3321,6 +3347,9 @@ class MaskedBatchedMatmulCuteDSL:
         a_per_token_scale_ptr: Optional[cute.Pointer],
         out_scale_ptr: Optional[cute.Pointer],
         out_global_scale_ptr: Optional[cute.Pointer],
+        swiglu_alpha: cutlass.Float32,
+        swiglu_beta: cutlass.Float32,
+        swiglu_limit: cutlass.Float32,
         current_stream: cuda.CUstream,
     ):
         a_tensor = cute.make_tensor(
@@ -3495,6 +3524,7 @@ class MaskedBatchedMatmulCuteDSL:
             swiglu_alpha=self._swiglu_alpha,
             swiglu_beta=self._swiglu_beta,
             swiglu_limit=self._swiglu_limit,
+            runtime_swiglu=self._runtime_swiglu,
         )(
             a_tensor,
             b_tensor,
@@ -3516,6 +3546,11 @@ class MaskedBatchedMatmulCuteDSL:
             a_per_token_scale_tensor,
             out_scale_tensor,
             out_global_scale_tensor,
+            *(
+                (swiglu_alpha, swiglu_beta, swiglu_limit)
+                if cutlass.const_expr(self._runtime_swiglu)
+                else ()
+            ),
         )
 
 
@@ -3543,12 +3578,12 @@ def get_cute_dsl_compiled_masked_gemm_kernel(
     is_combine_fusion: bool = False,
     is_swap_ab: bool = False,
     activation_type: Optional[int] = None,
-    swiglu_alpha: float = DEFAULT_SWIGLU_ALPHA,
-    swiglu_beta: float = DEFAULT_SWIGLU_BETA,
-    swiglu_limit: float = DEFAULT_SWIGLU_LIMIT,
+    runtime_swiglu: bool = False,
     enable_alpha_up: bool = False,
     enable_a_per_token_scale: bool = False,
 ) -> Callable:
+    """Compile the masked GEMM. With ``runtime_swiglu`` the returned callable
+    takes ``swiglu_alpha/beta/limit`` per call; otherwise it bakes the defaults."""
     if sm_version in ("sm_80", "sm_86", "sm_87", "sm_89"):
         problem = dict(locals())
         from .grouped_gemm_masked_sm8x import (
@@ -3905,11 +3940,12 @@ def get_cute_dsl_compiled_masked_gemm_kernel(
             is_combine_fusion=is_combine_fusion,
             is_swap_ab=is_swap_ab,
             activation_type=activation_type,
-            swiglu_alpha=swiglu_alpha,
-            swiglu_beta=swiglu_beta,
-            swiglu_limit=swiglu_limit,
+            runtime_swiglu=runtime_swiglu,
         ),
         *get_cute_pointers(None),
+        cutlass.Float32(DEFAULT_SWIGLU_ALPHA),
+        cutlass.Float32(DEFAULT_SWIGLU_BETA),
+        cutlass.Float32(DEFAULT_SWIGLU_LIMIT),
         cutlass_torch.current_stream(),
     )
 
@@ -3932,7 +3968,16 @@ def get_cute_dsl_compiled_masked_gemm_kernel(
         a_per_token_scale_tensor_gpu: Optional[torch.Tensor] = None,
         out_scale_tensor_gpu: Optional[torch.Tensor] = None,
         out_global_scale_tensor_gpu: Optional[torch.Tensor] = None,
+        swiglu_alpha: float = DEFAULT_SWIGLU_ALPHA,
+        swiglu_beta: float = DEFAULT_SWIGLU_BETA,
+        swiglu_limit: float = DEFAULT_SWIGLU_LIMIT,
     ):
+        if not runtime_swiglu and (swiglu_alpha, swiglu_beta, swiglu_limit) != (
+            DEFAULT_SWIGLU_ALPHA,
+            DEFAULT_SWIGLU_BETA,
+            DEFAULT_SWIGLU_LIMIT,
+        ):
+            raise ValueError("non-default swiglu parameters need runtime_swiglu=True")
         if c_tensor_gpu is None:
             if quantize_output:
                 raise ValueError(
@@ -3972,6 +4017,9 @@ def get_cute_dsl_compiled_masked_gemm_kernel(
                     out_global_scale_tensor_gpu,
                 ]
             ),
+            cutlass.Float32(swiglu_alpha),
+            cutlass.Float32(swiglu_beta),
+            cutlass.Float32(swiglu_limit),
             current_stream,
         )
 
@@ -4489,9 +4537,11 @@ def _grouped_gemm_nt_masked_sm100(
         is_combine_fusion=is_combine_fusion,
         is_swap_ab=is_swap_ab,
         activation_type=activation_type,
-        swiglu_alpha=float(swiglu_alpha),
-        swiglu_beta=float(swiglu_beta),
-        swiglu_limit=float(swiglu_limit),
+        # Default parameters keep the baked-constant epilogue; any other values
+        # share one kernel that reads them at run time.
+        runtime_swiglu=activation_type is not None
+        and (float(swiglu_alpha), float(swiglu_beta), float(swiglu_limit))
+        != (DEFAULT_SWIGLU_ALPHA, DEFAULT_SWIGLU_BETA, DEFAULT_SWIGLU_LIMIT),
         enable_alpha_up=alpha_up is not None,
         enable_a_per_token_scale=a_per_token_scale is not None,
     )(
@@ -4513,6 +4563,9 @@ def _grouped_gemm_nt_masked_sm100(
         a_per_token_scale_tensor_gpu=a_per_token_scale,
         out_scale_tensor_gpu=out_scale,
         out_global_scale_tensor_gpu=out_global_scale,
+        swiglu_alpha=float(swiglu_alpha),
+        swiglu_beta=float(swiglu_beta),
+        swiglu_limit=float(swiglu_limit),
     )
 
 

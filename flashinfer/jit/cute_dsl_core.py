@@ -100,6 +100,32 @@ def _get_cute_dsl_version() -> str:
     )
 
 
+@functools.cache
+def _get_cute_dsl_provider_version() -> str:
+    """Compiler fingerprint that a jit-cache provider object must match.
+
+    Exported objects are host code linked against the CuTe-DSL runtime and the
+    TVM-FFI C ABI; Torch and the Python ABI only matter at call time, and
+    wheel RECORD hashes differ between otherwise identical installs. So a
+    provider is matched on distribution names and versions only, which keeps
+    one provider wheel usable across Torch builds and Python versions.
+    """
+    import importlib.metadata
+
+    stack = set()
+    for dist in importlib.metadata.distributions():
+        name = (dist.metadata["Name"] or "").lower().replace("_", "-")
+        if name == "apache-tvm-ffi" or name.startswith("nvidia-cutlass-dsl"):
+            stack.add(f"{name}=={dist.version}")
+    return ";".join(sorted(stack))
+
+
+@functools.cache
+def _read_provider_meta(meta_path: Path) -> Any:
+    # Provider files are immutable for the life of the process.
+    return _read_meta(meta_path)
+
+
 def _get_compile_arch() -> str:
     """The CuTe-DSL compilation target, e.g. ``sm100a``.
 
@@ -177,6 +203,16 @@ class JitSpecCuteDsl(JitSpec):
         if not enable_tvm_ffi:
             # The two export formats must never share a module directory.
             self.expected_meta["tvm_ffi"] = False
+        self.provider_meta = {
+            key: value
+            for key, value in self.expected_meta.items()
+            if key != "cute_dsl_version"
+        }
+        self.provider_meta["cute_dsl_provider_version"] = (
+            _get_cute_dsl_provider_version()
+        )
+        # The provider object this spec loaded, if any.
+        self._provider_object_path: Optional[Path] = None
         # Retained by build() as a fallback when the artifact cannot be loaded
         # from the disk cache because persistence failed or it was invalidated.
         self._compiled_kernel: Optional[Any] = None
@@ -237,15 +273,53 @@ class JitSpecCuteDsl(JitSpec):
                 raise
             return value if self._same_cache_generation(marker) else None
 
+    def _provider_object_paths(self) -> list[Path]:
+        """Matching objects in installed jit-cache providers, best first.
+
+        Providers are read-only: locks, invalidation and exports stay in the
+        mutable JIT directory, and a provider miss falls through to it.
+        """
+        paths = []
+        arch = self.expected_meta["arch"]
+        for provider in jit_env.FLASHINFER_AOT_PROVIDERS:
+            if (
+                arch not in provider.cuda_architectures
+                or self.module_dir_name not in provider.modules
+            ):
+                continue
+            module_dir = provider.jit_cache_dir / self.module_dir_name
+            path = module_dir / self.object_path.name
+            if (
+                _read_provider_meta(module_dir / _META_FILENAME) == self.provider_meta
+                and path.is_file()
+            ):
+                paths.append(path)
+        return paths
+
     @property
     def is_compiled(self) -> bool:
-        return self._cached_entry(load=False) is True
+        return bool(self._provider_object_paths()) or (
+            self._cached_entry(load=False) is True
+        )
 
     def get_library_path(self) -> Path:
-        return self.object_path
+        if self._provider_object_path is not None:
+            return self._provider_object_path
+        paths = self._provider_object_paths()
+        return paths[0] if paths else self.object_path
 
     def try_load(self) -> Optional[Any]:
-        """The cached kernel iff its object and metadata belong to the same generation."""
+        """A provider object, else the cached kernel iff its object and
+        metadata belong to the same generation."""
+        for path in self._provider_object_paths():
+            try:
+                kernel = self._load_object(path)
+            except Exception as e:  # noqa: BLE001 -- fall back to the JIT cache
+                logger.warning(f"Failed to load CuTe-DSL provider object {path}: {e}.")
+                continue
+            self._provider_object_path = path
+            logger.debug(f"Loaded CuTe-DSL kernel {self.name} from provider {path}")
+            return kernel
         try:
             return self._cached_entry(load=True)
         except Exception as e:
@@ -353,11 +427,12 @@ class JitSpecCuteDsl(JitSpec):
         raise RuntimeError(f"No valid cached CuTe-DSL kernel for {self.name}")
 
     def _load_from_disk(self) -> Any:
+        return self._load_object(self.object_path)
+
+    def _load_object(self, path: Path) -> Any:
         import cutlass.cute as cute
 
-        module = cute.runtime.load_module(
-            str(self.object_path), enable_tvm_ffi=self.enable_tvm_ffi
-        )
+        module = cute.runtime.load_module(str(path), enable_tvm_ffi=self.enable_tvm_ffi)
         return getattr(module, self.symbol)
 
     def _export_object(self, object_path: Path) -> None:

@@ -872,6 +872,7 @@ def _cutlass_fused_moe_sm80(a):
             or cluster_size != 1
             or workspace_buffer is not None
             or profile_ids is not None
+            or a["num_active_tokens"] is not None
             or use_wfp4afp8_humming
             and (
                 fp8
@@ -885,7 +886,7 @@ def _cutlass_fused_moe_sm80(a):
                 "input_sf NVFP4), MXFP4 with MXFP8 (input_sf), FP8 per tensor or 16-bit input, and "
                 "output of BF16 or FP16 (16-bit input: that type); Humming-style MXFP4 16-bit "
                 "input, its third scale FP32, a scalar or [num_experts]"
-                "; no workspace_buffer or profile_ids."
+                "; no workspace_buffer, profile_ids or num_active_tokens."
             )
         act = ActivationType(activation_type)
         if act == ActivationType.InvalidType:  # as CUTLASS's dispatch

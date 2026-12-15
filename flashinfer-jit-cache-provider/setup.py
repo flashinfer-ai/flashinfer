@@ -22,6 +22,8 @@ setup(
             "manifest.json",
             "jit_cache/**/*.so",
             "jit_cache/**/*.dll",
+            "jit_cache/*_cute_dsl/*.o",
+            "jit_cache/*_cute_dsl/meta.json",
             "jit_cache/cudnn_frontend/**/*",
         ]
     },
