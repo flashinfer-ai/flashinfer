@@ -457,6 +457,7 @@ class ColonelsRunner(MoERunner):
             out,
             scratch=scratch,
             zero_output=clear is None,
+            enable_pdl=self.config.execution.enable_pdl,
             x_scale=xs,
             w1_scale=s1,
             w2_scale=s2,

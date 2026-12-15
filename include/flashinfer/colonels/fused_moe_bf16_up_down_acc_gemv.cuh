@@ -300,7 +300,7 @@ template <bool BLOCKED_WEIGHTS, int WARPS, int STAGES, typename Up, typename Dow
 bool launch(Up up, Down down, int bn, int up_bk, int bk, int down_bn, const bf16* x, bf16* w1,
             bf16* w2, bf16* out, bf16* intermediate, ColonelsRoutingIds ids,
             ColonelsRoutingWeights weights, int top_k, int m, int n, int k, int i, int experts,
-            float scale, Params params, bool clear_output, bool weight_eviction,
+            float scale, Params params, bool clear_output, bool weight_eviction, bool enable_pdl,
             cudaStream_t stream) {
   constexpr int max_grid_y = 65535;
   if (top_k <= 0 || top_k > max_grid_y || k % up_bk || k % bk || n % bn) return false;
@@ -322,7 +322,7 @@ bool launch(Up up, Down down, int bn, int up_bk, int bk, int down_bn, const bf16
   const size_t down_bytes = bk * down_bn * STAGES * sizeof(bf16);
   gpuErrchk(cudaFuncSetAttribute(up, cudaFuncAttributeMaxDynamicSharedMemorySize, up_bytes));
   gpuErrchk(cudaFuncSetAttribute(down, cudaFuncAttributeMaxDynamicSharedMemorySize, down_bytes));
-  auto attr = colonels_pdl_attribute();
+  auto attr = colonels_pdl_attribute(enable_pdl);
   cudaLaunchConfig_t up_config{{}, dim3((WARPS + 1) * 32), up_bytes, stream, &attr, 1};
   cudaLaunchConfig_t down_config = up_config;
   down_config.dynamicSmemBytes = down_bytes;

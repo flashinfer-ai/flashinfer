@@ -13,6 +13,7 @@ from ...cute_dsl.moe_utils import (
     moe_sort,
 )
 from ....jit.colonels import gen_colonels_module
+from ....utils import resolve_enable_pdl
 
 
 @cache
@@ -229,6 +230,7 @@ def launch(
     clamp=0.5,
     experts_done=None,
     zero_output=True,
+    enable_pdl=None,
 ):
     """Launch on prepared tensors; retain buffers until this stream completes.
 
@@ -301,6 +303,7 @@ def launch(
         module = load_kernel(tactic, activation, major * 10 + minor)
         if x.shape[0] == 0:
             return True
+        enable_pdl = resolve_enable_pdl(enable_pdl, device)
         if gemv:
             extra_args = (
                 tactic.block_n,
@@ -309,9 +312,10 @@ def launch(
                 tactic.down_block_n,
                 zero_output,
                 tactic.weight_eviction,
+                enable_pdl,
             )
         elif tactic.variant.startswith("bf16_sm100"):
-            extra_args = (zero_output,)
+            extra_args = (zero_output, enable_pdl)
         else:
             if zero_output:
                 out.zero_()

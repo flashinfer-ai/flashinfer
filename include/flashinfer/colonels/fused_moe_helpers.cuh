@@ -54,10 +54,10 @@ struct ColonelsRoutingArray {
 using ColonelsRoutingWeights = ColonelsRoutingArray<float, bf16>;
 using ColonelsRoutingIds = ColonelsRoutingArray<int32_t, int16_t>;
 
-inline cudaLaunchAttribute colonels_pdl_attribute() {
+inline cudaLaunchAttribute colonels_pdl_attribute(bool enable_pdl) {
   cudaLaunchAttribute attr{};
   attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
-  attr.val.programmaticStreamSerializationAllowed = 1;
+  attr.val.programmaticStreamSerializationAllowed = enable_pdl;
   return attr;
 }
 

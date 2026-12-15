@@ -676,7 +676,8 @@ bool launch_fused_moe_kernel_up_down_acc(
     const bf16* x, bf16* w, bf16* w2, bf16* out, const int* sorted_token_ids, const int* expert_ids,
     const int* num_tokens_post_padded, ColonelsRoutingWeights topk_weights, const int top_k, int M,
     int N, int K, int num_experts, int sorted_num, int block_m, float scaling_factor,
-    typename moe_activation::Traits<ACTIVATION>::Params activation_params, cudaStream_t stream) {
+    typename moe_activation::Traits<ACTIVATION>::Params activation_params, bool enable_pdl,
+    cudaStream_t stream) {
   using C = constants<BM, BN, STAGES, RED_STORE, ACTIVATION, EPILOGUE_WARPS, CLUSTERS>;
   const int N2 = K;
   const int K2 = N / C::UD_RATIO;
@@ -752,7 +753,7 @@ bool launch_fused_moe_kernel_up_down_acc(
                                 C::BK2))
       return false;
 
-    auto attr = colonels_pdl_attribute();
+    auto attr = colonels_pdl_attribute(enable_pdl);
     cudaLaunchConfig_t config{dimGrid, dimBlock, C::sMemSize, stream, &attr, 1};
     gpuErrchk(cudaLaunchKernelEx(&config, kernel, tensor_map_x, tensor_map_w, tensor_map_w2, out,
                                  sorted_token_ids, expert_ids, num_tokens_post_padded, topk_weights,
@@ -770,7 +771,7 @@ bool dispatch_stages_impl(int stages, const bf16* x, bf16* w, bf16* w2, bf16* ou
                           const int top_k, int M, int N, int K, int num_experts, int sorted_num,
                           int block_m, float scaling_factor,
                           typename moe_activation::Traits<ACTIVATION>::Params activation_params,
-                          cudaStream_t stream) {
+                          bool enable_pdl, cudaStream_t stream) {
   using C = constants<BM, BN, 1, RED_STORE, ACTIVATION, EPILOGUE_WARPS, CLUSTERS>;
   constexpr int MAX_STAGES = C::MAX_STAGES;
   if constexpr (MAX_STAGES > 0) {
@@ -778,14 +779,16 @@ bool dispatch_stages_impl(int stages, const bf16* x, bf16* w, bf16* w2, bf16* ou
       return launch_fused_moe_kernel_up_down_acc<BM, BN, CLUSTERS, MAX_STAGES, RED_STORE,
                                                  ACTIVATION, EPILOGUE_WARPS>(
           x, w, w2, out, sorted_token_ids, expert_ids, num_tokens_post_padded, topk_weights, top_k,
-          M, N, K, num_experts, sorted_num, block_m, scaling_factor, activation_params, stream);
+          M, N, K, num_experts, sorted_num, block_m, scaling_factor, activation_params, enable_pdl,
+          stream);
   }
   if constexpr (!C::PAIR && MAX_STAGES > 1) {
     if (stages == MAX_STAGES - 1)
       return launch_fused_moe_kernel_up_down_acc<BM, BN, CLUSTERS, MAX_STAGES - 1, RED_STORE,
                                                  ACTIVATION, EPILOGUE_WARPS>(
           x, w, w2, out, sorted_token_ids, expert_ids, num_tokens_post_padded, topk_weights, top_k,
-          M, N, K, num_experts, sorted_num, block_m, scaling_factor, activation_params, stream);
+          M, N, K, num_experts, sorted_num, block_m, scaling_factor, activation_params, enable_pdl,
+          stream);
   }
   return false;
 }
@@ -797,17 +800,18 @@ bool dispatch_stages(int stages, const bf16* x, bf16* w, bf16* w2, bf16* out,
                      const int top_k, int M, int N, int K, int num_experts, int sorted_num,
                      int block_m, float scaling_factor,
                      typename moe_activation::Traits<ACTIVATION>::Params activation_params,
-                     cudaStream_t stream) {
+                     bool enable_pdl, cudaStream_t stream) {
   if constexpr (BM == 128 && CLUSTERS == 1) {
     if (N == 256)
       return dispatch_stages_impl<BM, BN, CLUSTERS, RED_STORE, ACTIVATION, 16>(
           stages, x, w, w2, out, sorted_token_ids, expert_ids, num_tokens_post_padded, topk_weights,
           top_k, M, N, K, num_experts, sorted_num, block_m, scaling_factor, activation_params,
-          stream);
+          enable_pdl, stream);
   }
   constexpr int EPILOGUE_WARPS = BM == 8 ? 4 : 8;
   return dispatch_stages_impl<BM, BN, CLUSTERS, RED_STORE, ACTIVATION, EPILOGUE_WARPS>(
       stages, x, w, w2, out, sorted_token_ids, expert_ids, num_tokens_post_padded, topk_weights,
-      top_k, M, N, K, num_experts, sorted_num, block_m, scaling_factor, activation_params, stream);
+      top_k, M, N, K, num_experts, sorted_num, block_m, scaling_factor, activation_params,
+      enable_pdl, stream);
 }
 }  // namespace moe_sm100_persistent

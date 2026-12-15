@@ -805,7 +805,8 @@ bool launch_fused_moe_kernel_up_down_acc_impl(
     const int* sorted_token_ids, const int* expert_ids, const int* num_tokens_post_padded,
     ColonelsRoutingWeights topk_weights, const int top_k, int M, int N, int K, int num_experts,
     int sorted_num, int block_m, float scaling_factor,
-    typename moe_activation::Traits<ACTIVATION>::Params activation_params, cudaStream_t stream) {
+    typename moe_activation::Traits<ACTIVATION>::Params activation_params, bool enable_pdl,
+    cudaStream_t stream) {
   using C = constants<BM, STAGES, CLUSTERS, RED_STORE, ACTIVATION, BM == 256 ? 2 : 1, BM,
                       WEIGHT_EVICTION, EPILOGUE_WARPS>;
   using F =
@@ -899,7 +900,7 @@ bool launch_fused_moe_kernel_up_down_acc_impl(
       if (res != CUDA_SUCCESS) return false;
     }
 
-    cudaLaunchAttribute attrs[3]{colonels_pdl_attribute()};
+    cudaLaunchAttribute attrs[3]{colonels_pdl_attribute(enable_pdl)};
     cudaLaunchConfig_t config{dimGrid, dimBlock, launch_smem, stream, attrs, 1};
     if constexpr (!PREFERRED_CLUSTERS) {
       gpuErrchk(cudaLaunchKernelEx(
@@ -931,15 +932,15 @@ bool launch_fused_moe_kernel_up_down_acc(
     const int* sorted_token_ids, const int* expert_ids, const int* num_tokens_post_padded,
     ColonelsRoutingWeights topk_weights, const int top_k, int M, int N, int K, int num_experts,
     int sorted_num, int block_m, float scaling_factor,
-    typename moe_activation::Traits<ACTIVATION>::Params activation_params, cudaStream_t stream,
-    bool cluster_fallback = false) {
+    typename moe_activation::Traits<ACTIVATION>::Params activation_params, bool enable_pdl,
+    cudaStream_t stream, bool cluster_fallback = false) {
   if (cluster_fallback) {
     if constexpr (BM == 256 && CLUSTERS >= 4) {
       return launch_fused_moe_kernel_up_down_acc_impl<BM, STAGES, CLUSTERS, RED_STORE, ACTIVATION,
                                                       true, WEIGHT_EVICTION, EPILOGUE_WARPS>(
           x, w, w2, out, scratchpad, num_sm_ids, sorted_token_ids, expert_ids,
           num_tokens_post_padded, topk_weights, top_k, M, N, K, num_experts, sorted_num, block_m,
-          scaling_factor, activation_params, stream);
+          scaling_factor, activation_params, enable_pdl, stream);
     } else {
       return false;
     }
@@ -948,7 +949,7 @@ bool launch_fused_moe_kernel_up_down_acc(
                                                   false, WEIGHT_EVICTION, EPILOGUE_WARPS>(
       x, w, w2, out, scratchpad, num_sm_ids, sorted_token_ids, expert_ids, num_tokens_post_padded,
       topk_weights, top_k, M, N, K, num_experts, sorted_num, block_m, scaling_factor,
-      activation_params, stream);
+      activation_params, enable_pdl, stream);
 }
 
 template <int BM, int CLUSTERS, bool RED_STORE, moe_activation::Kind ACTIVATION,
@@ -959,7 +960,7 @@ bool dispatch_stages(int stages, const bf16* x, bf16* w, bf16* w2, bf16* out, bf
                      const int top_k, int M, int N, int K, int num_experts, int sorted_num,
                      int block_m, float scaling_factor,
                      typename moe_activation::Traits<ACTIVATION>::Params activation_params,
-                     cudaStream_t stream, bool cluster_fallback = false) {
+                     bool enable_pdl, cudaStream_t stream, bool cluster_fallback = false) {
   using C = constants<BM, 1, CLUSTERS, RED_STORE, ACTIVATION, BM == 256 ? 2 : 1, BM,
                       WEIGHT_EVICTION, EPILOGUE_WARPS>;
   constexpr int MAX_STAGES = C::MAX_STAGES;
@@ -969,7 +970,7 @@ bool dispatch_stages(int stages, const bf16* x, bf16* w, bf16* w2, bf16* out, bf
                                                  WEIGHT_EVICTION, EPILOGUE_WARPS>(
           x, w, w2, out, scratchpad, num_sm_ids, sorted_token_ids, expert_ids,
           num_tokens_post_padded, topk_weights, top_k, M, N, K, num_experts, sorted_num, block_m,
-          scaling_factor, activation_params, stream, cluster_fallback);
+          scaling_factor, activation_params, enable_pdl, stream, cluster_fallback);
   }
   if constexpr (MAX_STAGES > 1) {
     if (stages == MAX_STAGES - 1)
@@ -977,7 +978,7 @@ bool dispatch_stages(int stages, const bf16* x, bf16* w, bf16* w2, bf16* out, bf
                                                  ACTIVATION, WEIGHT_EVICTION, EPILOGUE_WARPS>(
           x, w, w2, out, scratchpad, num_sm_ids, sorted_token_ids, expert_ids,
           num_tokens_post_padded, topk_weights, top_k, M, N, K, num_experts, sorted_num, block_m,
-          scaling_factor, activation_params, stream, cluster_fallback);
+          scaling_factor, activation_params, enable_pdl, stream, cluster_fallback);
   }
   return false;
 }

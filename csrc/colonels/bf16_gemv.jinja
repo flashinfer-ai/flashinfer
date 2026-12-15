@@ -18,6 +18,7 @@
   return moe_gemv::launch<blocked, warps, depth>(
       up, down, bn, up_bk, bk, down_bn, x, w, w2, out, scratchpad, topk_ids, topk_weights,
       top_k, M, N, K, N / {{ ratio }}, num_experts, scaling_factor,
-      moe_activation::make_params<kind>(activation_params), clear_output, weight_eviction, stream);
+      moe_activation::make_params<kind>(activation_params), clear_output, weight_eviction,
+      enable_pdl, stream);
 }
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(run, run);

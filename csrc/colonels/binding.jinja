@@ -15,9 +15,9 @@ bool run(TensorView input, TensorView w1, TensorView w2_tensor,
          bool cluster_fallback, int64_t stream_ptr, int64_t num_sm_ids
          {% if variant == 'bf16_gemv' %}
          , int64_t bn, int64_t up_bk, int64_t bk, int64_t down_bn,
-         bool clear_output, bool weight_eviction
+         bool clear_output, bool weight_eviction, bool enable_pdl
          {% elif variant.startswith("bf16_sm100") %}
-         , bool clear_output
+         , bool clear_output, bool enable_pdl
          {% endif %}
          ) {
   for (auto tensor : {input, w1, w2_tensor, sorted, experts, padded_count, weights, output}) {
@@ -160,7 +160,7 @@ bool run(TensorView input, TensorView w1, TensorView w2_tensor,
     constexpr int threads = 128, vectors_per_thread = 8;
     const int vectors = output.numel() / 8;
     const int blocks = flashinfer::ceil_div(vectors, threads * vectors_per_thread);
-    auto attr = colonels_pdl_attribute();
+    auto attr = colonels_pdl_attribute(enable_pdl);
     cudaLaunchConfig_t config{dim3(blocks), dim3(threads), 0, stream, &attr, 1};
     gpuErrchk(cudaLaunchKernelEx(&config, colonels_clear_output<vectors_per_thread>,
                                  reinterpret_cast<uint4*>(out), vectors));
