@@ -35,6 +35,20 @@ namespace norm {
 
 using namespace tensorrt_llm::common;
 
+// The two-pass norm kernels below (RMSNorm, RMSNormQuant, FusedAddRMSNorm, FusedAddRMSNormQuant)
+// keep each thread's part of the row in registers between the passes when one round of the block
+// covers the row (ROW_IN_REGISTERS: d <= VEC_SIZE * num_threads). Otherwise they read the row
+// again from global memory (RMSNorm*) or cache it in shared memory (FusedAddRMSNorm*). Both forms
+// map elements to threads and sum them in the same order, so their outputs are bitwise identical.
+#define FLASHINFER_DISPATCH_ROW_IN_REGISTERS(one_round, ROW_IN_REGISTERS, ...) \
+  if (one_round) {                                                             \
+    constexpr bool ROW_IN_REGISTERS = true;                                    \
+    __VA_ARGS__                                                                \
+  } else {                                                                     \
+    constexpr bool ROW_IN_REGISTERS = false;                                   \
+    __VA_ARGS__                                                                \
+  }
+
 template <typename T>
 struct QuantTypeStaticVals;
 
@@ -61,7 +75,7 @@ struct QuantTypeStaticVals<__nv_fp8_e5m2> {
   static constexpr float MIN_SCALING_FACTOR_RCP = 57344.f * 512.f;
 };
 
-template <uint32_t VEC_SIZE, typename T>
+template <uint32_t VEC_SIZE, typename T, bool ROW_IN_REGISTERS = false>
 __global__ void RMSNormKernel(T* __restrict__ input, T* __restrict__ weight, T* __restrict__ output,
                               const uint32_t d, const uint32_t stride_input,
                               const uint32_t stride_output, float weight_bias, float eps) {
@@ -72,10 +86,11 @@ __global__ void RMSNormKernel(T* __restrict__ input, T* __restrict__ weight, T* 
   // NOTE(Zihao): it's guaranteed that num_warps should be smaller than 32
   const uint32_t thread_id = tx + ty * warp_size;
   const uint32_t num_threads = num_warps * warp_size;
-  const uint32_t rounds = ceil_div(d, VEC_SIZE * num_threads);
+  const uint32_t rounds = ROW_IN_REGISTERS ? 1 : ceil_div(d, VEC_SIZE * num_threads);
   extern __shared__ float smem[];
 
   float sum_sq = 0.f;
+  vec_t<T, VEC_SIZE> input_row;  // ROW_IN_REGISTERS: this thread's part of the row
 
 #if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
   asm volatile("griddepcontrol.wait;");
@@ -90,6 +105,9 @@ __global__ void RMSNormKernel(T* __restrict__ input, T* __restrict__ weight, T* 
 #pragma unroll
     for (uint32_t j = 0; j < VEC_SIZE; j++) {
       sum_sq += float(input_vec[j]) * float(input_vec[j]);
+    }
+    if constexpr (ROW_IN_REGISTERS) {
+      input_row = input_vec;
     }
   }
 
@@ -125,7 +143,12 @@ __global__ void RMSNormKernel(T* __restrict__ input, T* __restrict__ weight, T* 
     input_vec.fill(0.f);
     weight_vec.fill(0.f);
     if ((i * num_threads + thread_id) * VEC_SIZE < d) {
-      input_vec.load(input + bx * stride_input + i * num_threads * VEC_SIZE + thread_id * VEC_SIZE);
+      if constexpr (ROW_IN_REGISTERS) {
+        input_vec = input_row;
+      } else {
+        input_vec.load(input + bx * stride_input + i * num_threads * VEC_SIZE +
+                       thread_id * VEC_SIZE);
+      }
       weight_vec.load(weight + i * num_threads * VEC_SIZE + thread_id * VEC_SIZE);
     }
 #pragma unroll
@@ -150,6 +173,7 @@ cudaError_t RMSNorm(T* input, T* weight, T* output, uint32_t batch_size, uint32_
 
   const uint32_t block_size = std::min<uint32_t>(1024, d / vec_size);
   const uint32_t num_warps = ceil_div(block_size, 32);
+  const bool row_in_registers = d <= vec_size * num_warps * 32;
   dim3 nblks(batch_size);
   dim3 nthrs(32, num_warps);
   const uint32_t smem_size = num_warps * sizeof(float);
@@ -168,16 +192,18 @@ cudaError_t RMSNorm(T* input, T* weight, T* output, uint32_t batch_size, uint32_
   config.attrs = attrs;
 
   DISPATCH_ALIGNED_VEC_SIZE(vec_size, VEC_SIZE, {
-    auto kernel = RMSNormKernel<VEC_SIZE, T>;
-    FLASHINFER_CUDA_CALL(
-        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
-    FLASHINFER_CUDA_CALL(cudaLaunchKernelEx(&config, kernel, input, weight, output, d, stride_input,
-                                            stride_output, weight_bias, eps));
+    FLASHINFER_DISPATCH_ROW_IN_REGISTERS(row_in_registers, ROW_IN_REGISTERS, {
+      auto kernel = RMSNormKernel<VEC_SIZE, T, ROW_IN_REGISTERS>;
+      FLASHINFER_CUDA_CALL(
+          cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
+      FLASHINFER_CUDA_CALL(cudaLaunchKernelEx(&config, kernel, input, weight, output, d,
+                                              stride_input, stride_output, weight_bias, eps));
+    });
   });
   return cudaSuccess;
 }
 
-template <uint32_t VEC_SIZE, typename T, typename O>
+template <uint32_t VEC_SIZE, typename T, typename O, bool ROW_IN_REGISTERS = false>
 __global__ void RMSNormQuantKernel(T* __restrict__ input, T* __restrict__ weight,
                                    O* __restrict__ output, const uint32_t d,
                                    const uint32_t stride_input, const uint32_t stride_output,
@@ -189,10 +215,11 @@ __global__ void RMSNormQuantKernel(T* __restrict__ input, T* __restrict__ weight
   // NOTE(Zihao): it's guaranteed that num_warps should be smaller than 32
   const uint32_t thread_id = tx + ty * warp_size;
   const uint32_t num_threads = num_warps * warp_size;
-  const uint32_t rounds = ceil_div(d, VEC_SIZE * num_threads);
+  const uint32_t rounds = ROW_IN_REGISTERS ? 1 : ceil_div(d, VEC_SIZE * num_threads);
   extern __shared__ float smem[];
 
   float sum_sq = 0.f;
+  vec_t<T, VEC_SIZE> input_row;  // ROW_IN_REGISTERS: this thread's part of the row
 
 #if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
   asm volatile("griddepcontrol.wait;" ::: "memory");
@@ -208,6 +235,9 @@ __global__ void RMSNormQuantKernel(T* __restrict__ input, T* __restrict__ weight
 #pragma unroll
     for (uint32_t j = 0; j < VEC_SIZE; j++) {
       sum_sq += float(input_vec[j]) * float(input_vec[j]);
+    }
+    if constexpr (ROW_IN_REGISTERS) {
+      input_row = input_vec;
     }
   }
 
@@ -246,7 +276,12 @@ __global__ void RMSNormQuantKernel(T* __restrict__ input, T* __restrict__ weight
     input_vec.fill(0.f);
     weight_vec.fill(0.f);
     if ((i * num_threads + thread_id) * VEC_SIZE < d) {
-      input_vec.load(input + bx * stride_input + i * num_threads * VEC_SIZE + thread_id * VEC_SIZE);
+      if constexpr (ROW_IN_REGISTERS) {
+        input_vec = input_row;
+      } else {
+        input_vec.load(input + bx * stride_input + i * num_threads * VEC_SIZE +
+                       thread_id * VEC_SIZE);
+      }
       weight_vec.load(weight + i * num_threads * VEC_SIZE + thread_id * VEC_SIZE);
     }
 #pragma unroll
@@ -273,6 +308,7 @@ cudaError_t RMSNormQuant(T* input, T* weight, O* output, uint32_t batch_size, ui
 
   const uint32_t block_size = std::min<uint32_t>(1024, d / vec_size);
   const uint32_t num_warps = ceil_div(block_size, 32);
+  const bool row_in_registers = d <= vec_size * num_warps * 32;
   dim3 nblks(batch_size);
   dim3 nthrs(32, num_warps);
   const uint32_t smem_size = num_warps * sizeof(float);
@@ -290,11 +326,14 @@ cudaError_t RMSNormQuant(T* input, T* weight, O* output, uint32_t batch_size, ui
   config.attrs = attrs;
 
   DISPATCH_ALIGNED_VEC_SIZE(vec_size, VEC_SIZE, {
-    auto kernel = RMSNormQuantKernel<VEC_SIZE, T, O>;
-    FLASHINFER_CUDA_CALL(
-        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
-    FLASHINFER_CUDA_CALL(cudaLaunchKernelEx(&config, kernel, input, weight, output, d, stride_input,
-                                            stride_output, weight_bias, scale, eps));
+    FLASHINFER_DISPATCH_ROW_IN_REGISTERS(row_in_registers, ROW_IN_REGISTERS, {
+      auto kernel = RMSNormQuantKernel<VEC_SIZE, T, O, ROW_IN_REGISTERS>;
+      FLASHINFER_CUDA_CALL(
+          cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
+      FLASHINFER_CUDA_CALL(cudaLaunchKernelEx(&config, kernel, input, weight, output, d,
+                                              stride_input, stride_output, weight_bias, scale,
+                                              eps));
+    });
   });
   return cudaSuccess;
 }
@@ -422,7 +461,7 @@ cudaError_t QKRMSNorm(T* input, T* weight, T* output, uint32_t batch_size, uint3
   return cudaSuccess;
 }
 
-template <uint32_t VEC_SIZE, typename T>
+template <uint32_t VEC_SIZE, typename T, bool ROW_IN_REGISTERS = false>
 __global__ void FusedAddRMSNormKernel(T* __restrict__ input, T* __restrict__ residual,
                                       T* __restrict__ weight, const uint32_t d,
                                       const uint32_t stride_input, const uint32_t stride_residual,
@@ -433,11 +472,12 @@ __global__ void FusedAddRMSNormKernel(T* __restrict__ input, T* __restrict__ res
   const uint32_t num_warps = blockDim.y;
   const uint32_t thread_id = tx + ty * warp_size;
   const uint32_t num_threads = num_warps * warp_size;
-  const uint32_t rounds = ceil_div(d, VEC_SIZE * num_threads);
+  const uint32_t rounds = ROW_IN_REGISTERS ? 1 : ceil_div(d, VEC_SIZE * num_threads);
   extern __shared__ float smem[];
   float* smem_x = smem + ceil_div(num_warps, 4) * 4;
 
   float sum_sq = 0.f;
+  vec_t<float, VEC_SIZE> x_row;  // ROW_IN_REGISTERS: this thread's part of the row
 #if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
   asm volatile("griddepcontrol.wait;");
 #endif
@@ -465,7 +505,11 @@ __global__ void FusedAddRMSNormKernel(T* __restrict__ input, T* __restrict__ res
     if ((i * num_threads + thread_id) * VEC_SIZE < d) {
       residual_vec.store(residual + bx * stride_residual + i * num_threads * VEC_SIZE +
                          thread_id * VEC_SIZE);
-      x_vec.store(smem_x + i * num_threads * VEC_SIZE + thread_id * VEC_SIZE);
+      if constexpr (ROW_IN_REGISTERS) {
+        x_row = x_vec;
+      } else {
+        x_vec.store(smem_x + i * num_threads * VEC_SIZE + thread_id * VEC_SIZE);
+      }
     }
   }
 
@@ -503,7 +547,11 @@ __global__ void FusedAddRMSNormKernel(T* __restrict__ input, T* __restrict__ res
     x_vec.fill(0.f);
     if ((i * num_threads + thread_id) * VEC_SIZE < d) {
       weight_vec.load(weight + i * num_threads * VEC_SIZE + thread_id * VEC_SIZE);
-      x_vec.load(smem_x + i * num_threads * VEC_SIZE + thread_id * VEC_SIZE);
+      if constexpr (ROW_IN_REGISTERS) {
+        x_vec = x_row;
+      } else {
+        x_vec.load(smem_x + i * num_threads * VEC_SIZE + thread_id * VEC_SIZE);
+      }
     }
 #pragma unroll
     for (uint32_t j = 0; j < VEC_SIZE; j++) {
@@ -529,7 +577,11 @@ cudaError_t FusedAddRMSNorm(T* input, T* residual, T* weight, uint32_t batch_siz
   const uint32_t num_warps = ceil_div(block_size, 32);
   dim3 nblks(batch_size);
   dim3 nthrs(32, num_warps);
-  const uint32_t smem_size = (ceil_div(num_warps, 4) * 4 + d) * sizeof(float);
+  // One round of the block covers the row: the kernel keeps it in registers, and shared memory
+  // holds only the per-warp sums.
+  const bool row_in_registers = d <= vec_size * num_warps * 32;
+  const uint32_t smem_size =
+      (ceil_div(num_warps, 4) * 4 + (row_in_registers ? 0 : d)) * sizeof(float);
   float weight_bias = 0.f;
   void* args[] = {&input,        &residual,        &weight,      &d,
                   &stride_input, &stride_residual, &weight_bias, &eps};
@@ -546,17 +598,19 @@ cudaError_t FusedAddRMSNorm(T* input, T* residual, T* weight, uint32_t batch_siz
   config.attrs = attrs;
 
   DISPATCH_ALIGNED_VEC_SIZE(vec_size, VEC_SIZE, {
-    auto kernel = FusedAddRMSNormKernel<VEC_SIZE, T>;
-    FLASHINFER_CUDA_CALL(
-        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
-    FLASHINFER_CUDA_CALL(cudaLaunchKernelEx(&config, kernel, input, residual, weight, d,
-                                            stride_input, stride_residual, weight_bias, eps));
+    FLASHINFER_DISPATCH_ROW_IN_REGISTERS(row_in_registers, ROW_IN_REGISTERS, {
+      auto kernel = FusedAddRMSNormKernel<VEC_SIZE, T, ROW_IN_REGISTERS>;
+      FLASHINFER_CUDA_CALL(
+          cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
+      FLASHINFER_CUDA_CALL(cudaLaunchKernelEx(&config, kernel, input, residual, weight, d,
+                                              stride_input, stride_residual, weight_bias, eps));
+    });
   });
 
   return cudaSuccess;
 }
 
-template <uint32_t VEC_SIZE, typename T, typename O>
+template <uint32_t VEC_SIZE, typename T, typename O, bool ROW_IN_REGISTERS = false>
 __global__ void FusedAddRMSNormQuantKernel(T* __restrict__ input, T* __restrict__ residual,
                                            T* __restrict__ weight, O* __restrict__ output,
                                            const uint32_t d, const uint32_t stride_input,
@@ -569,11 +623,12 @@ __global__ void FusedAddRMSNormQuantKernel(T* __restrict__ input, T* __restrict_
   const uint32_t num_warps = blockDim.y;
   const uint32_t thread_id = tx + ty * warp_size;
   const uint32_t num_threads = num_warps * warp_size;
-  const uint32_t rounds = ceil_div(d, VEC_SIZE * num_threads);
+  const uint32_t rounds = ROW_IN_REGISTERS ? 1 : ceil_div(d, VEC_SIZE * num_threads);
   extern __shared__ float smem[];
   float* smem_x = smem + ceil_div(num_warps, 4) * 4;
 
   float sum_sq = 0.f;
+  vec_t<float, VEC_SIZE> x_row;  // ROW_IN_REGISTERS: this thread's part of the row
 #if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
   asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif
@@ -602,7 +657,11 @@ __global__ void FusedAddRMSNormQuantKernel(T* __restrict__ input, T* __restrict_
     if ((i * num_threads + thread_id) * VEC_SIZE < d) {
       residual_vec.store(residual + bx * stride_residual + i * num_threads * VEC_SIZE +
                          thread_id * VEC_SIZE);
-      x_vec.store(smem_x + i * num_threads * VEC_SIZE + thread_id * VEC_SIZE);
+      if constexpr (ROW_IN_REGISTERS) {
+        x_row = x_vec;
+      } else {
+        x_vec.store(smem_x + i * num_threads * VEC_SIZE + thread_id * VEC_SIZE);
+      }
     }
   }
 
@@ -643,7 +702,11 @@ __global__ void FusedAddRMSNormQuantKernel(T* __restrict__ input, T* __restrict_
     x_vec.fill(0.f);
     if ((i * num_threads + thread_id) * VEC_SIZE < d) {
       weight_vec.load(weight + i * num_threads * VEC_SIZE + thread_id * VEC_SIZE);
-      x_vec.load(smem_x + i * num_threads * VEC_SIZE + thread_id * VEC_SIZE);
+      if constexpr (ROW_IN_REGISTERS) {
+        x_vec = x_row;
+      } else {
+        x_vec.load(smem_x + i * num_threads * VEC_SIZE + thread_id * VEC_SIZE);
+      }
     }
 #pragma unroll
     for (uint32_t j = 0; j < VEC_SIZE; j++) {
@@ -671,7 +734,11 @@ cudaError_t FusedAddRMSNormQuant(T* input, T* residual, T* weight, O* output, ui
   const uint32_t num_warps = ceil_div(block_size, 32);
   dim3 nblks(batch_size);
   dim3 nthrs(32, num_warps);
-  const uint32_t smem_size = (ceil_div(num_warps, 4) * 4 + d) * sizeof(float);
+  // One round of the block covers the row: the kernel keeps it in registers, and shared memory
+  // holds only the per-warp sums.
+  const bool row_in_registers = d <= vec_size * num_warps * 32;
+  const uint32_t smem_size =
+      (ceil_div(num_warps, 4) * 4 + (row_in_registers ? 0 : d)) * sizeof(float);
   float weight_bias = 0.f;
 
   cudaLaunchConfig_t config;
@@ -686,12 +753,14 @@ cudaError_t FusedAddRMSNormQuant(T* input, T* residual, T* weight, O* output, ui
   config.attrs = attrs;
 
   DISPATCH_ALIGNED_VEC_SIZE(vec_size, VEC_SIZE, {
-    auto kernel = FusedAddRMSNormQuantKernel<VEC_SIZE, T, O>;
-    FLASHINFER_CUDA_CALL(
-        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
-    FLASHINFER_CUDA_CALL(cudaLaunchKernelEx(&config, kernel, input, residual, weight, output, d,
-                                            stride_input, stride_residual, stride_output,
-                                            weight_bias, scale, eps));
+    FLASHINFER_DISPATCH_ROW_IN_REGISTERS(row_in_registers, ROW_IN_REGISTERS, {
+      auto kernel = FusedAddRMSNormQuantKernel<VEC_SIZE, T, O, ROW_IN_REGISTERS>;
+      FLASHINFER_CUDA_CALL(
+          cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
+      FLASHINFER_CUDA_CALL(cudaLaunchKernelEx(&config, kernel, input, residual, weight, output, d,
+                                              stride_input, stride_residual, stride_output,
+                                              weight_bias, scale, eps));
+    });
   });
 
   return cudaSuccess;
@@ -846,6 +915,7 @@ cudaError_t GemmaRMSNorm(T* input, T* weight, T* output, uint32_t batch_size, ui
 
   const uint32_t block_size = std::min<uint32_t>(1024, d / vec_size);
   const uint32_t num_warps = ceil_div(block_size, 32);
+  const bool row_in_registers = d <= vec_size * num_warps * 32;
   dim3 nblks(batch_size);
   dim3 nthrs(32, num_warps);
   const uint32_t smem_size = num_warps * sizeof(float);
@@ -864,11 +934,13 @@ cudaError_t GemmaRMSNorm(T* input, T* weight, T* output, uint32_t batch_size, ui
   config.attrs = attrs;
 
   DISPATCH_ALIGNED_VEC_SIZE(vec_size, VEC_SIZE, {
-    auto kernel = RMSNormKernel<VEC_SIZE, T>;
-    FLASHINFER_CUDA_CALL(
-        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
-    FLASHINFER_CUDA_CALL(cudaLaunchKernelEx(&config, kernel, input, weight, output, d, stride_input,
-                                            stride_output, weight_bias, eps));
+    FLASHINFER_DISPATCH_ROW_IN_REGISTERS(row_in_registers, ROW_IN_REGISTERS, {
+      auto kernel = RMSNormKernel<VEC_SIZE, T, ROW_IN_REGISTERS>;
+      FLASHINFER_CUDA_CALL(
+          cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
+      FLASHINFER_CUDA_CALL(cudaLaunchKernelEx(&config, kernel, input, weight, output, d,
+                                              stride_input, stride_output, weight_bias, eps));
+    });
   });
   return cudaSuccess;
 }
@@ -884,7 +956,11 @@ cudaError_t GemmaFusedAddRMSNorm(T* input, T* residual, T* weight, uint32_t batc
   dim3 nblks(batch_size);
   dim3 nthrs(32, num_warps);
   // NOTE(Zihao): use ceil_div(num_warps, 4) * 4 for address alignment to 16 bytes
-  const uint32_t smem_size = (ceil_div(num_warps, 4) * 4 + d) * sizeof(float);
+  // One round of the block covers the row: the kernel keeps it in registers, and shared memory
+  // holds only the per-warp sums.
+  const bool row_in_registers = d <= vec_size * num_warps * 32;
+  const uint32_t smem_size =
+      (ceil_div(num_warps, 4) * 4 + (row_in_registers ? 0 : d)) * sizeof(float);
   float weight_bias = 1.f;
   void* args[] = {&input,        &residual,        &weight,      &d,
                   &stride_input, &stride_residual, &weight_bias, &eps};
@@ -901,11 +977,13 @@ cudaError_t GemmaFusedAddRMSNorm(T* input, T* residual, T* weight, uint32_t batc
   config.attrs = attrs;
 
   DISPATCH_ALIGNED_VEC_SIZE(vec_size, VEC_SIZE, {
-    auto kernel = FusedAddRMSNormKernel<VEC_SIZE, T>;
-    FLASHINFER_CUDA_CALL(
-        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
-    FLASHINFER_CUDA_CALL(cudaLaunchKernelEx(&config, kernel, input, residual, weight, d,
-                                            stride_input, stride_residual, weight_bias, eps));
+    FLASHINFER_DISPATCH_ROW_IN_REGISTERS(row_in_registers, ROW_IN_REGISTERS, {
+      auto kernel = FusedAddRMSNormKernel<VEC_SIZE, T, ROW_IN_REGISTERS>;
+      FLASHINFER_CUDA_CALL(
+          cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
+      FLASHINFER_CUDA_CALL(cudaLaunchKernelEx(&config, kernel, input, residual, weight, d,
+                                              stride_input, stride_residual, weight_bias, eps));
+    });
   });
 
   return cudaSuccess;
