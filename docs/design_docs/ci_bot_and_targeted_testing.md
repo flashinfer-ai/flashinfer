@@ -29,6 +29,125 @@ Both now take a scope, and the policy is that **a scoped run is the default**:
 The full matrix is the exception — a final pre-merge check of a cross-cutting change — because
 an unscoped run is the most expensive thing a PR comment can do.
 
+## Runner workflow identity
+
+`pr-test-dispatch.yml` owns PR, scheduled and manual triggers, authorization,
+scope selection, and result reporting. Its authorized test job calls
+`flashinfer-ai/flashinfer/.github/workflows/pr-test.yml@main`. The existing
+runner-group entry remains unchanged:
+
+```text
+flashinfer-ai/flashinfer/.github/workflows/pr-test.yml@refs/heads/main
+```
+
+`pr-test.yml` exposes only `workflow_call` and directly defines the self-hosted
+test matrix and provider-spec lint. The job definitions come from `main`; the
+checkout SHA, optional merge snapshot, Docker tag, and matrices come from the
+caller's setup job. The test matrix retains PR fail-fast and scheduled-run
+coverage. The caller passes only the two sccache secrets; the reusable jobs
+retain their existing token permissions. The reusable workflow independently
+authorizes the GitHub-supplied triggering event on a GitHub-hosted runner before
+either self-hosted job can start. It accepts only `run-ci`/`run-ci-focused` label
+events on PRs targeting this repository's `main` directly or through a stack,
+or scheduled/manual events on this repository's `main`. Every PR in a stack
+requires its own CI run; stack admission uses GitHub's event metadata.
+Caller inputs cannot grant admission. For `run-ci-focused`, the trusted check
+requires both snapshot fields, binds checkout to the event's PR head, reads the
+published commit statuses independently, and verifies the base, tree, and scope
+digest. Runner jobs consume its verified outputs. Ordinary `run-ci` and main
+scheduled/manual runs retain their no-snapshot path. This check is necessary
+because the PR-editable dispatcher cannot enforce the runner boundary.
+
+Runner cleanup removes only Docker containers with a mount source exactly
+matching the current checkout. It applies the same ownership check on every
+host because callers can change both the lane kind and requested runner labels;
+cleanup must not stop neighboring jobs on shared GPU hosts.
+
+Keep the remote `@main` reference: a local `./.github/workflows/pr-test.yml`
+reference resolves to the caller's commit and would lose the allowed workflow
+identity on pull requests. Deployment requires the reusable `workflow_call`
+interface to exist on `main` before the new dispatcher is enabled. The repository
+requires `Test Results Summary`, so this PR cannot validate its pinned call
+against the old `main`. Land a compatible interface first while preserving the
+existing entry workflow, then deploy the dispatcher, or obtain an authorized
+merge exception for the cutover. Do not weaken the runner allowlist or branch
+protection to make the call validate. No runner allowlist change is needed.
+Manual dispatches and workflow-specific API queries now use `pr-test-dispatch.yml`; the workflow name
+and required `Test Results Summary` job name remain unchanged. API consumers of
+individual lane names must account for the reusable call's `Self-hosted checks / `
+prefix. GPU execution and runner admission must be verified after deployment.
+
+PR result lookups consult both dispatcher and legacy workflow history for the
+same head SHA, but reuse requires an artifact recording the same head, base,
+and merge tree as the event merge, with the base still at the target branch tip.
+The trusted authorization job records this source for each run attempt, for both
+full and focused runs. Partial reruns inherit the latest successful authorization
+record from the same run when that dependency is not rerun. Legacy runs without
+that record, expired records (14 days), and stale event merges require a fresh
+CI request. Active runs without a record
+are followed until authorization publishes one or the run finishes. Only older
+runs are followed, preventing summary jobs from waiting on each other. History
+refreshes every five minutes, caches source records per attempt, and backs off
+on API errors; an unreadable history remains unknown and cannot fail the check
+on its own (the GitHub job timeout still applies). Offline scope replay recognizes
+the split routing marker and requires dispatcher evidence only for revisions using the split layout.
+Avoid rerunning legacy scheduled runs after cutover: their original issue-report
+code cannot see the new workflow history and may reopen the shared tracking
+issue. If a legacy scheduled run is rerun, verify the tracking issue afterward.
+
+## Release runner workflow identity
+
+Release and Nightly Release call
+`flashinfer-ai/flashinfer/.github/workflows/release-build.yml@main`.
+Release CI Docker dispatches through `release-ci-docker-dispatch.yml` and calls
+`flashinfer-ai/flashinfer/.github/workflows/release-ci-docker.yml@main`.
+The self-hosted image jobs retain this existing allowlist path; the dispatcher
+owns triggers, manifest publication, and image-tag update PRs.
+Nightly Release dispatches through `nightly-release-dispatch.yml`, which calls
+`nightly-release.yml@main` for GPU tests, retaining the existing nightly allowlist
+entry. Its wheel builds still call `release-build.yml@main`. AOT cache seeds call
+`aot-cache-seed-build.yml@main`. The two manual qualification callers use
+`megamoe-batch-invariant-test.yml@main` and `moe-ep-sm107-test.yml@main`.
+The runner group needs these selected-workflow entries:
+
+```text
+flashinfer-ai/flashinfer/.github/workflows/release-build.yml@refs/heads/main
+flashinfer-ai/flashinfer/.github/workflows/release-ci-docker.yml@refs/heads/main
+flashinfer-ai/flashinfer/.github/workflows/nightly-release.yml@refs/heads/main
+flashinfer-ai/flashinfer/.github/workflows/aot-cache-seed-build.yml@refs/heads/main
+flashinfer-ai/flashinfer/.github/workflows/megamoe-batch-invariant-test.yml@refs/heads/main
+flashinfer-ai/flashinfer/.github/workflows/moe-ep-sm107-test.yml@refs/heads/main
+```
+
+Only jobs directly defined in a selected workflow gain runner access. Adding
+`release.yml` does not authorize the jobs in `release-build.yml`, and selecting
+`release-ci-docker.yml@main` does not admit jobs defined at a PR merge ref.
+Each reusable runner workflow first calls `release-authorize.yml@main` on a
+GitHub-hosted runner, without checking out caller code. PR builds require the GitHub-supplied
+`run-ci`/`run-ci-focused` label event targeting this repository's `main` (directly
+or through a stack). Release PR triggers listen only for label events; opening
+or updating a PR does not start runner jobs. Main-branch wheel builds accept
+scheduled/manual runs; image builds accept push/manual runs. Other events,
+repositories and branch dispatches are rejected inside the trusted interface.
+Nightly GPU tests accept only scheduled/manual events on `main`; AOT cache seeds
+accept only push/manual events on `main`. Qualification jobs accept only manual
+events on `main`. These three policies reject PR events even when they carry an
+approval label; every checkout uses the verified triggering commit.
+
+The callers pass source refs and repositories independently: release builds use
+the PR head or release tag, nightly builds use the triggering commit, and Docker
+builds use the triggering commit (the merge commit for PRs). Admission checks
+these inputs against the triggering event and passes only verified source
+outputs to the build jobs. Release tags are resolved once to an immutable commit.
+Docker builds also receive the source's CUDA matrix and generated image tag.
+PR image builds still smoke-test without logging in to Docker Hub or publishing
+images.
+
+The authorization and reusable runner workflows must exist on `main` before
+their pinned callers can validate. Deploy these interfaces and their admission
+policies first, then enable the callers and selected workflow entries. The new
+files cannot be resolved remotely from this topic branch; do not enable a runner entry for an older, ungated build interface.
+
 ## The command vocabulary
 
 The bot answers a comment in one of four ways, and this vocabulary is load-bearing —
@@ -192,7 +311,7 @@ existing `run-ci-focused` label, whose event requires snapshot metadata. Explici
 paths and `run all` clear that marker and use `run-ci`. Status reads, writes and
 clears must succeed before labeling. Head and current target tip are rechecked.
 
-`pr-test.yml` verifies the scope fingerprint (including an empty full-suite scope),
+`pr-test-dispatch.yml` verifies the scope fingerprint (including an empty full-suite scope),
 reconstructs the pinned base/head merge, and checks its tree before scheduling.
 GPU jobs reconstruct the same source before initializing submodules. A stale
 GitHub merge ref is not authoritative. Missing metadata, changed scope, conflicts
@@ -209,3 +328,134 @@ bounded to 15 seconds each, with a five-second forced-termination grace period.
 A helper timeout follows the rejection path before publishing statuses or
 applying a CI label. Feedback still depends on GitHub availability and the runner
 remaining alive within the ten-minute job limit.
+
+## Bot Run Request Check
+
+`Bot Run Request Check` is a separate merge gate for internal `/bot run`
+requests. It does **not** aggregate pipeline results or establish test coverage.
+The gate is a commit status. Its Details link opens the `Bot run request
+details` check run, which holds all prompts and diagnostics alongside the
+Actions summary; the gate never posts conversation comments or reactions.
+
+The gate first scans the PR's paginated comment history for a response from the
+trusted `flashinfer-bot` account to an internal `/bot run` request. Pipeline
+acknowledgements, AI advice saying no pipeline was started, authorization
+rejections and trigger errors all qualify. A qualifying historical response
+continues to satisfy this policy after new commits. The gate does not require
+pipeline creation, a passing result or a matching tested commit. Unrelated
+bot reports, public `@flashinfer-bot` suggestions and copied replies do not count.
+Finding a qualifying response skips base SHA lookup, source inspection and
+inference. The gate still verifies that the PR head and target branch are current.
+
+Without a reply, the gate exempts documentation-only, CPU-only and
+experimental-only changes. It checks for documentation first, including
+Python comment and docstring edits verified against both versions of the file.
+Changes confined to the experimental source/test trees and documentation can
+also be classified without inference. An experimental
+opt-in in core can qualify if the evidence establishes that stable GPU behavior
+is unchanged. The analysis prioritizes outside diffs and can use the full
+source of an added file. The Check cites the evidence that supports the
+conclusion. An uncited supplemental diff does not by itself prevent exemption.
+Mixed changes that affect stable GPU behavior still require a bot
+response. Experimental tests run in their own lane. To run a specific
+experimental test via the internal bot, use
+`/bot run tests/experimental/<test-file>.py`. The default `/bot run all`
+collection skips this directory.
+
+The optional GPU-impact analysis extends `ai_test_scope.py` with the same
+inspected source/test/CI evidence and an independent impact assessment. File
+extensions and `tests/cpu/` alone cannot establish CPU-only behavior. CUDA
+compilation can run on the host. CI scheduling, cache population, lint and
+other host-only build checks can qualify as CPU-only if GPU-free validation
+covers the change and runtime behavior stays unchanged. Changes affecting
+device execution, such as emitted device code, runtime dispatch, layouts,
+workspace, CUDA graphs, synchronization and communication, can require GPU
+validation even when a build runs on a CPU runner. New PR tests are included
+even if they are not among the recommended targets.
+Stable GPU changes still require a bot response when no test case was selected.
+The gate skips missing or invalid supplemental file requests and drops invalid
+test suggestions. Check Details lists warnings alongside the impact result.
+The gate can read requested regular files from the pinned PR tree. Ordinary
+bot commands use the model's bounded file inventory.
+The GPU-impact response uses compact JSON with default reasoning. If analysis
+fails validation or returns `unknown`, the gate retries once with
+`reasoning_effort=minimal`. A validated evidence-file request is reused only
+when its context is unchanged. If the second impact analysis is still
+uncertain or invalid, the check fails and requires
+`/bot run` and an internal bot response. A known stable GPU change requires a
+reply immediately, without a model retry.
+
+Use retained patches and supplied file bodies whenever they are available.
+Only when neither content source is supplied and the context budget omitted it
+may GPU classification fall back to the filename/path. The check records this
+as filename-only evidence. The model still must not infer CPU-only merely from
+a `.py` suffix or a `tests/cpu/` location. Under this gate's policy, filename-only
+evidence does not by itself trigger a hard rejection of a model's CPU/docs
+classification; the model should return `unknown` if it cannot support one. Missing patch text
+is informational and does not automatically override a documentation/CPU-only
+model conclusion. The model should return `unknown` when the available evidence
+cannot support a conclusion. An incomplete changed-file list or invalid
+classification evidence still prevents an exemption. A verified bot
+response remains sufficient even when analysis is unavailable.
+
+| State without a qualifying bot response | Check result |
+| --- | --- |
+| Documentation/CPU-only change | Success: bot run not required, with reason |
+| Experimental-only change | Success: bot run optional, with an explicit experimental test command |
+| Stable GPU change, no command | Failure: comment `/bot run` |
+| Stable GPU change, command found | Failure: waiting for `flashinfer-bot`, with command link |
+| Unable to establish GPU impact | Failure: specific missing evidence/error and next action |
+
+Commands with multiple spaces or tabs, such as `/bot  run tests/attention`, are
+recognized. This check does not repeat the internal bot's path validation;
+invalid trailing arguments still count as a request for the waiting message,
+and the bot's rejection response satisfies the agreed response-only policy.
+Quoted examples, fenced code and prose mentions do not issue commands.
+
+Changed files are read from an immutable comparison of the captured base and
+head commit SHAs, and that same list/base is used throughout source analysis.
+A partial comparison (including GitHub's 300-file compare limit) cannot grant
+an exemption. The gate rechecks the live PR before completing the Check.
+For conclusions that depend on source, it also rechecks the base after
+preparing the Check payload, immediately before writing it. A detected
+snapshot change completes the captured Check as stale and re-evaluates once.
+A second snapshot change finishes with a failure and rerun instruction.
+Post-start evidence read failures complete the Check with a failure reason.
+The ref read and Check write are separate GitHub API calls, so a base advance
+between them can still occur.
+
+The trusted default-branch workflow handles PR open/synchronize/reopen/ready and
+base-edit events, plus PR comment creation/edit/deletion. It publishes the
+`Bot Run Request Check` commit status and the `Bot run request details` check
+run on the PR head (not on `issue_comment`'s default branch SHA). The gate is a
+status because these events run the workflow on the default-branch SHA, so
+GitHub cannot attach a check run created on the PR head to this workflow's check
+suite; it files it under an arbitrary other workflow instead. A status is listed
+by its context alone. Check runs published under the status name by the
+original implementation are kept at the status's conclusion when their PR is
+re-evaluated. A per-head/base/analysis-version result can reuse its impact
+assessment, but comments are read again on every event so deleted responses do
+not persist as cached exemptions. Stale head/base completions are discarded.
+A manual dispatch with `pr_number` can re-evaluate an existing PR.
+PR source is evidence only: no imports, installs or test collection are allowed
+in the credential-bearing job. A separate read-only PR workflow runs CPU tests
+of this implementation before its default-branch handler is deployed.
+
+### Enabling the merge blocker
+
+After the implementation is merged to the default branch and has emitted its
+first result, a repository administrator must add the exact **Bot Run Request
+Check** context from GitHub Actions as a required status check in the `main`
+branch protection. Preserve other required checks and review/bypass
+settings. Verify that a missing/failing result blocks merging and that a
+qualifying response or CPU/docs exemption satisfies this requirement. The
+workflow alone does not configure branch protection. If merge queue is enabled,
+add merge-group evaluation before requiring this context for queued merges;
+this version handles individual PR heads.
+
+Verify comment-trigger refresh in the target repository after deployment;
+GitHub suppresses follow-up workflows for events produced using `GITHUB_TOKEN`,
+whereas the internal bot uses its separate account token. Existing bot replies
+can be consumed without changing the internal service or accessing GitLab APIs.
+The existing `PR Test / Test Results Summary` remains independent: passing this
+response check does not waive any other required test result.

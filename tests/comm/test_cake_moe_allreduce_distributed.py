@@ -14,6 +14,7 @@ import torch.distributed as dist
 
 import flashinfer.comm as comm
 from flashinfer.jit import cake_trtllm_moe_allreduce_union as union
+from tests.comm.test_helpers.distributed import gpu_cases
 
 
 HIDDEN_SIZE = 7168
@@ -548,7 +549,7 @@ _DISTRIBUTED_CASES = (
 
 @pytest.mark.parametrize(
     "world_size,dtype",
-    _DISTRIBUTED_CASES,
+    gpu_cases(_DISTRIBUTED_CASES, index=0),
     ids=("tp2-fp16", "tp2-bf16", "tp4-fp16", "tp4-bf16", "tp8-fp16", "tp8-bf16"),
 )
 def test_cake_moe_reduction_correctness(world_size: int, dtype: torch.dtype) -> None:
