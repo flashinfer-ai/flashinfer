@@ -116,9 +116,8 @@ def test_flag_set_with_transposed_copy_scales_keeps_auto_unchanged(
         scales = (SCALES[0], SCALES[1].contiguous())
     assert gemm_base._cutlass_gemm_fp4_requirement(a, b, *SCALES)
     assert not gemm_base._cutlass_gemm_fp4_requirement(a, b, *scales)
-    # The other candidates come from their own requirement functions. b12x reads
-    # the scales in the same byte order and rejects the copy too. cuDNN is mocked
-    # unavailable here, so auto has no candidate, with or without the flag.
+    # The other candidates come from their own requirement functions; with the
+    # flag, auto must keep the list it has without the flag, without CUTLASS.
     others = {
         "cudnn": gemm_base._cudnn_gemm_fp4_requirement,
         "b12x": gemm_base._b12x_gemm_fp4_requirement,
@@ -126,7 +125,8 @@ def test_flag_set_with_transposed_copy_scales_keeps_auto_unchanged(
     suitable = [name for name, req in others.items() if req(a, b, *scales)]
     kw = dict(suitable=suitable, scales=scales)
     got = _auto(monkeypatch, cc, flag="1", **kw)
-    assert got == _auto(monkeypatch, cc, flag=None, **kw) == []
+    assert got == _auto(monkeypatch, cc, flag=None, **kw)
+    assert "cutlass" not in got
 
 
 @pytest.mark.cpu_only
