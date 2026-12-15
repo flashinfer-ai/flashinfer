@@ -242,6 +242,11 @@ class Sm90SwapABSwigluMxfp4Fp8Fc12Kernel(
         return (
             bool(getattr(self, "fold_producer_warps", False))
             or self.wgmma_tile_n <= 16
+            or (
+                self.enable_token_comm
+                and self.epi_reg_cnt >= 176
+                and self.wgmma_tile_n <= 32
+            )
         )
 
     def _weight_aux_smem_dtype(self) -> Type[cutlass.Numeric]:

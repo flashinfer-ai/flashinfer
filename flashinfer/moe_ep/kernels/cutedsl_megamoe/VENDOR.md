@@ -233,6 +233,13 @@ Source provenance does not imply GPU qualification on every supported device.
 Retain each measurement's source revision, workload and timing boundary when
 refreshing these records.
 
+The SM90 MXFP4 decode overlap/preamble cleanups in
+`pre_unification/moe_hopper_fp8/megamoe_kernel_fp8.py`,
+`pre_unification/moe_hopper_fp8/kernel_mxfp4_fp8_glu_fc12_swapab.py`, and
+`pre_unification/comm/token_comm.py` (intranode 20-cycle spin wait, preserving
+1000-cycle GIN spin) are in-tree changes made after the export (manifest hashes
+updated); preserve them across future snapshot refreshes.
+
 ## Clamped squared ReLU
 
 `activation='clamped_relu2'` selects `(16*tanh(relu(x)/16))**2` with hardware

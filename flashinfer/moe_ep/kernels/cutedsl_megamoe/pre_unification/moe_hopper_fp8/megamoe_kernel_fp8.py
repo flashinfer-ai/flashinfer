@@ -2116,7 +2116,7 @@ class Sm90MegaMoESwapABMxfp4Fp8Kernel(
         mxfp4_fc1_ready_mode="tile", mxfp4_fc2_act_scale_k=64,
         mxfp4_fc2_row_store=False,
         solo_dispatch_preamble=False, early_cta_exit=False,
-        k128_mainloop_prefetch=True, skip_empty_epilogue=False,
+        k128_mainloop_prefetch=True, skip_empty_epilogue=True,
         dispatch_choose_unroll=-1, dispatch_count_loop=False,
         tail_width_select=False, split_reduce_tail=False,
         dispatch_count_exchange=False,
@@ -2232,7 +2232,6 @@ class Sm90MegaMoESwapABMxfp4Fp8Kernel(
             and tc._pull_batch == 1
             and tc.dispatch_pull_depth == 1
             and not tc._pull_rotate
-            and not tc.compact_pull_buffer
             and self.num_sched_stages == 1
             and self.fc1_store_offload
             and not self.fc1_early_done_publish
@@ -2272,7 +2271,7 @@ class Sm90MegaMoESwapABMxfp4Fp8Kernel(
         # standalone token-back warps. The rank-dedup dispatch keeps the
         # shared order: its K loops are not shorter in this one.
         if cutlass.const_expr(
-            self.reallocate_unfolded_registers and not self.rank_dedup
+            not self.rank_dedup and not self.token_back_standalone
         ):
             if warp_idx >= cutlass.Int32(self.dispatch_warp_id[0]):
                 cute.arch.setmaxregister_decrease(self.dispatch_reg_cnt)

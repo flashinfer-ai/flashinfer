@@ -4476,7 +4476,7 @@ class TokenInPullTokenBackPush:
                 spin_wait(
                     counter_ptr,
                     lambda v: v >= peek_threshold,
-                    fail_sleep_cycles=1000,
+                    fail_sleep_cycles=1000 if self.enable_nccl_gin else 20,
                     scope="sys" if self.enable_nccl_gin else "gpu",
                 )
                 _iket.range_pop()
@@ -13103,7 +13103,7 @@ class TokenInPullTokenBackPush:
                         overlap_word_ptr,
                         lambda v: (v & Int32(self._overlap_arrival_mask))
                         == Int32(token_comm_args.sm_count - 1),
-                        fail_sleep_cycles=200,
+                        fail_sleep_cycles=20,
                     )
                     cute.arch.fence_acq_rel_gpu()
             cute.arch.barrier(
