@@ -28,6 +28,7 @@ Common utilities used by all norm kernels:
 import functools
 import math
 import operator
+import struct
 from typing import Callable, Optional
 
 import cutlass
@@ -42,6 +43,7 @@ from ..cute_dsl.utils import (
     get_num_sm,
     mbarrier_wait_acquire_cluster,
 )
+from ..cute_dsl import utils as _cute_dsl_utils
 
 
 # =============================================================================
@@ -673,6 +675,42 @@ def _probe_max_cluster_n(device_index: int) -> Optional[int]:
         return None
 
 
+# (shared_memory_per_block_optin, max cluster) a GPU-free provider export
+# compiles for, in place of the current device's.
+_export_device_limits: Optional[tuple] = None
+
+
+def set_norm_export_device_limits(limits: Optional[tuple]) -> None:
+    global _export_device_limits
+    _export_device_limits = limits
+
+
+def _max_cluster(device_index: int, sm_version: int) -> int:
+    if sm_version < 90:
+        return 1
+    probed = _probe_max_cluster_n(device_index)
+    if probed is None:
+        return 8 if sm_version // 10 == 12 else 16
+    cap = 1
+    while cap * 2 <= min(probed, 16):
+        cap *= 2
+    return cap
+
+
+def norm_device_limits() -> tuple:
+    """``(shared_memory_per_block_optin, max_cluster_n)`` the norm kernels are
+    compiled for; both shape the kernel, so they are part of its disk key."""
+    if _export_device_limits is not None:
+        return _export_device_limits
+    device = torch.cuda.current_device()
+    smem = torch.cuda.get_device_properties(device).shared_memory_per_block_optin
+    return smem, _max_cluster(device, get_sm_version(device))
+
+
+def norm_smem_optin() -> int:
+    return norm_device_limits()[0]
+
+
 def max_cluster_n(sm_version: int) -> int:
     """Largest power-of-two cluster (at most 16) the norm kernels may launch here.
 
@@ -680,13 +718,9 @@ def max_cluster_n(sm_version: int) -> int:
     (GB10, SM121) rejects them with cudaErrorInvalidClusterSize. Ask the driver;
     if it cannot answer, use the portable 8 on SM12x and 16 elsewhere.
     """
-    probed = _probe_max_cluster_n(torch.cuda.current_device())
-    if probed is None:
-        return 8 if sm_version // 10 == 12 else 16
-    cap = 1
-    while cap * 2 <= min(probed, 16):
-        cap *= 2
-    return cap
+    if _export_device_limits is not None:
+        return _export_device_limits[1]
+    return _max_cluster(torch.cuda.current_device(), sm_version)
 
 
 @dsl_user_op
@@ -1151,3 +1185,74 @@ __all__ = [
     "get_cutlass_dtype",
     "get_num_sm",
 ]
+
+
+def _norm_key_part(value) -> str:
+    """A filename-safe spelling of one kernel configuration value."""
+    if isinstance(value, bool):
+        return str(int(value))
+    if isinstance(value, float):
+        # Exact bits, so e.g. weight_bias 1.0 and 1.0000001 never share a kernel.
+        return struct.pack("!d", value).hex()
+    return str(value)
+
+
+# This file and the CuTe helpers its device code calls (e.g.
+# mbarrier_wait_acquire_cluster); every norm kernel is compiled against them.
+_NORM_SHARED_KEY_FILES = (__file__, _cute_dsl_utils.__file__)
+
+
+def build_and_load_norm_kernel(module_name, compile_fn, key_files, **config):
+    """Compile a norm kernel through the CuTe-DSL disk cache.
+
+    ``config`` holds every argument the compiled kernel depends on; it names the
+    kernel on disk, so later processes reload it instead of recompiling.
+    ``key_files`` are the kernel's own sources; edits to them or to the shared
+    norm and CuTe helper sources invalidate the module.
+    """
+    from ..jit.core import MissingJITCacheError, logger
+    from ..jit.cute_dsl_core import _compile_in_process, build_and_load_cute_dsl_kernel
+
+    config["smem"], config["maxc"] = norm_device_limits()
+    kernel_name = "_".join(f"{k}{_norm_key_part(v)}" for k, v in config.items())
+    key_files = (*key_files, *_NORM_SHARED_KEY_FILES)
+    if _export_device_limits is not None:
+        # Provider export (flashinfer.norm.norm_aot): hand back the spec the
+        # runtime would build; the exporter compiles it.
+        from ..jit._cute_dsl_source import _hash_source_files
+        from ..jit.cute_dsl_core import JitSpecCuteDsl
+
+        return JitSpecCuteDsl(
+            module_name, kernel_name, compile_fn, _hash_source_files(key_files)
+        )
+    compile_failed = False
+
+    def tracked_compile():
+        nonlocal compile_failed
+        try:
+            return compile_fn()
+        except BaseException:
+            compile_failed = True
+            raise
+
+    try:
+        return build_and_load_cute_dsl_kernel(
+            module_name,
+            kernel_name,
+            tracked_compile,
+            extra_key_files=key_files,
+        )
+    except MissingJITCacheError:
+        # FLASHINFER_DISABLE_JIT with nothing cached or shipped for this width:
+        # compile in-process as the norm ops always have.
+        return _compile_in_process(compile_fn)
+    except OSError as error:
+        if compile_failed:
+            raise
+        # The cache's lock files and directories need a writable
+        # FLASHINFER_JIT_DIR; without one, compile in-process as before.
+        logger.warning(
+            f"CuTe-DSL disk cache unavailable for {module_name}/{kernel_name} "
+            f"({error}); compiling in-process."
+        )
+        return _compile_in_process(compile_fn)

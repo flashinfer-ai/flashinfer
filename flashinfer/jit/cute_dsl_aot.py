@@ -58,11 +58,13 @@ def get_aot_operations() -> tuple:
     from ..gemm.gemm_bf16_cute_dsl_aot import BF16_CUTE_DSL_AOT_OPERATIONS
     from ..gemm.gemm_mm_mxfp8_cute_dsl_aot import MM_MXFP8_CUTE_DSL_AOT_OPERATION
     from ..kda_kernels.kda_chunked_bt16_aot import KDA_CHUNKED_AOT_OPERATIONS
+    from ..norm.norm_aot import NORM_AOT_OPERATIONS
 
     return (
         *BF16_CUTE_DSL_AOT_OPERATIONS,
         MM_MXFP8_CUTE_DSL_AOT_OPERATION,
         *KDA_CHUNKED_AOT_OPERATIONS,
+        *NORM_AOT_OPERATIONS,
     )
 
 

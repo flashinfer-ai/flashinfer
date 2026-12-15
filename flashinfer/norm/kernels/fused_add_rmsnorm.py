@@ -23,6 +23,7 @@ Includes:
 
 import functools
 import math
+import os
 
 import cutlass
 import cutlass.cute as cute
@@ -30,6 +31,7 @@ import torch
 from cutlass import Float32, Int32, Int64
 
 from ..utils import (
+    norm_smem_optin,
     COPY_BITS,
     get_fp8_max,
     rcp_approx_ftz,
@@ -46,9 +48,15 @@ from ..utils import (
     predicate_k,
     _torch_dtype_to_str,
     get_cutlass_dtype,
+    build_and_load_norm_kernel,
 )
 
 from .rmsnorm import _LATENCY_BOUND_SMS, RMSNormKernel
+
+_RMSNORM_FILE = os.path.join(os.path.dirname(__file__), "rmsnorm.py")
+# This file's own sources for the CuTe-DSL disk cache key; the shared norm and
+# CuTe helpers are added by build_and_load_norm_kernel.
+_KEY_FILES = (__file__, _RMSNORM_FILE)
 
 
 # =============================================================================
@@ -101,10 +109,7 @@ class FusedAddRMSNormKernel:
 
         if self.copy_bits >= 32:
             tile_bytes_2 = 2 * self.rows_per_block * self.cols_per_tile * elem_bytes
-            props = torch.cuda.get_device_properties(torch.cuda.current_device())
-            self.use_async_copy = (
-                tile_bytes_2 <= props.shared_memory_per_block_optin // 2
-            )
+            self.use_async_copy = tile_bytes_2 <= norm_smem_optin() // 2
         else:
             self.use_async_copy = False
 
@@ -120,8 +125,7 @@ class FusedAddRMSNormKernel:
         if sm_version < 90:
             return 1
 
-        props = torch.cuda.get_device_properties(torch.cuda.current_device())
-        max_smem_bytes = props.shared_memory_per_block_optin
+        max_smem_bytes = norm_smem_optin()
         elem_size = dtype.width // 8
         occupancy_target = max_smem_bytes // 2
 
@@ -484,10 +488,7 @@ class FusedAddRMSNormQuantKernel:
 
         if self.copy_bits >= 32:
             tile_bytes_2 = 2 * self.rows_per_block * self.cols_per_tile * elem_bytes
-            props = torch.cuda.get_device_properties(torch.cuda.current_device())
-            self.use_async_copy = (
-                tile_bytes_2 <= props.shared_memory_per_block_optin // 2
-            )
+            self.use_async_copy = tile_bytes_2 <= norm_smem_optin() // 2
         else:
             self.use_async_copy = False
 
@@ -942,19 +943,28 @@ def _get_compiled_fused_add_rmsnorm_kernel(
 
     stream_fake = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
 
-    compiled_kernel = cute.compile(
-        kernel_obj,
-        x_fake,
-        r_fake,
-        w_fake,
-        Int64(1),
-        Float32(1e-6),
-        enable_pdl,
-        stream_fake,
-        options="--enable-tvm-ffi",
+    return build_and_load_norm_kernel(
+        "cute_fused_add_rmsnorm",
+        lambda: cute.compile(
+            kernel_obj,
+            x_fake,
+            r_fake,
+            w_fake,
+            Int64(1),
+            Float32(1e-6),
+            enable_pdl,
+            stream_fake,
+            options="--enable-tvm-ffi",
+        ),
+        key_files=_KEY_FILES,
+        kind="fused_add_rmsnorm",
+        dtype=dtype_str,
+        h=H,
+        wb=weight_bias,
+        pdl=enable_pdl,
+        sm=sm_version,
+        contig=contiguous,
     )
-
-    return compiled_kernel
 
 
 @functools.cache
@@ -1012,21 +1022,32 @@ def _get_compiled_fused_add_rmsnorm_quant_kernel(
 
     stream_fake = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
 
-    compiled_kernel = cute.compile(
-        kernel_obj,
-        y_fake,
-        x_fake,
-        r_fake,
-        w_fake,
-        Int64(1),
-        s_fake,
-        Float32(1e-6),
-        enable_pdl,
-        stream_fake,
-        options="--enable-tvm-ffi",
+    return build_and_load_norm_kernel(
+        "cute_fused_add_rmsnorm",
+        lambda: cute.compile(
+            kernel_obj,
+            y_fake,
+            x_fake,
+            r_fake,
+            w_fake,
+            Int64(1),
+            s_fake,
+            Float32(1e-6),
+            enable_pdl,
+            stream_fake,
+            options="--enable-tvm-ffi",
+        ),
+        key_files=_KEY_FILES,
+        kind="fused_add_rmsnorm_quant",
+        dtype=dtype_str,
+        out=out_dtype_str,
+        h=H,
+        wb=weight_bias,
+        pdl=enable_pdl,
+        hwfp8=use_hw_fp8,
+        sm=sm_version,
+        contig=contiguous,
     )
-
-    return compiled_kernel
 
 
 # =============================================================================
