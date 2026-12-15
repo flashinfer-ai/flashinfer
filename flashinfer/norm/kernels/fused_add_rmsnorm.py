@@ -31,6 +31,7 @@ import torch
 from cutlass import Float32, Int32, Int64
 
 from ..utils import (
+    norm_smem_optin,
     COPY_BITS,
     get_fp8_max,
     rcp_approx_ftz,
@@ -108,10 +109,7 @@ class FusedAddRMSNormKernel:
 
         if self.copy_bits >= 32:
             tile_bytes_2 = 2 * self.rows_per_block * self.cols_per_tile * elem_bytes
-            props = torch.cuda.get_device_properties(torch.cuda.current_device())
-            self.use_async_copy = (
-                tile_bytes_2 <= props.shared_memory_per_block_optin // 2
-            )
+            self.use_async_copy = tile_bytes_2 <= norm_smem_optin() // 2
         else:
             self.use_async_copy = False
 
@@ -127,8 +125,7 @@ class FusedAddRMSNormKernel:
         if sm_version < 90:
             return 1
 
-        props = torch.cuda.get_device_properties(torch.cuda.current_device())
-        max_smem_bytes = props.shared_memory_per_block_optin
+        max_smem_bytes = norm_smem_optin()
         elem_size = dtype.width // 8
         occupancy_target = max_smem_bytes // 2
 
@@ -491,10 +488,7 @@ class FusedAddRMSNormQuantKernel:
 
         if self.copy_bits >= 32:
             tile_bytes_2 = 2 * self.rows_per_block * self.cols_per_tile * elem_bytes
-            props = torch.cuda.get_device_properties(torch.cuda.current_device())
-            self.use_async_copy = (
-                tile_bytes_2 <= props.shared_memory_per_block_optin // 2
-            )
+            self.use_async_copy = tile_bytes_2 <= norm_smem_optin() // 2
         else:
             self.use_async_copy = False
 

@@ -57,8 +57,13 @@ def get_aot_operations() -> tuple:
     """Registered operations; imports must not initialize a GPU."""
     from ..gemm.gemm_bf16_cute_dsl_aot import BF16_CUTE_DSL_AOT_OPERATIONS
     from ..kda_kernels.kda_chunked_bt16_aot import KDA_CHUNKED_AOT_OPERATIONS
+    from ..norm.norm_aot import NORM_AOT_OPERATIONS
 
-    return (*BF16_CUTE_DSL_AOT_OPERATIONS, *KDA_CHUNKED_AOT_OPERATIONS)
+    return (
+        *BF16_CUTE_DSL_AOT_OPERATIONS,
+        *KDA_CHUNKED_AOT_OPERATIONS,
+        *NORM_AOT_OPERATIONS,
+    )
 
 
 def _cute_dsl_arch(arch: str) -> str:

@@ -675,6 +675,42 @@ def _probe_max_cluster_n(device_index: int) -> Optional[int]:
         return None
 
 
+# (shared_memory_per_block_optin, max cluster) a GPU-free provider export
+# compiles for, in place of the current device's.
+_export_device_limits: Optional[tuple] = None
+
+
+def set_norm_export_device_limits(limits: Optional[tuple]) -> None:
+    global _export_device_limits
+    _export_device_limits = limits
+
+
+def _max_cluster(device_index: int, sm_version: int) -> int:
+    if sm_version < 90:
+        return 1
+    probed = _probe_max_cluster_n(device_index)
+    if probed is None:
+        return 8 if sm_version // 10 == 12 else 16
+    cap = 1
+    while cap * 2 <= min(probed, 16):
+        cap *= 2
+    return cap
+
+
+def norm_device_limits() -> tuple:
+    """``(shared_memory_per_block_optin, max_cluster_n)`` the norm kernels are
+    compiled for; both shape the kernel, so they are part of its disk key."""
+    if _export_device_limits is not None:
+        return _export_device_limits
+    device = torch.cuda.current_device()
+    smem = torch.cuda.get_device_properties(device).shared_memory_per_block_optin
+    return smem, _max_cluster(device, get_sm_version(device))
+
+
+def norm_smem_optin() -> int:
+    return norm_device_limits()[0]
+
+
 def max_cluster_n(sm_version: int) -> int:
     """Largest power-of-two cluster (at most 16) the norm kernels may launch here.
 
@@ -682,13 +718,9 @@ def max_cluster_n(sm_version: int) -> int:
     (GB10, SM121) rejects them with cudaErrorInvalidClusterSize. Ask the driver;
     if it cannot answer, use the portable 8 on SM12x and 16 elsewhere.
     """
-    probed = _probe_max_cluster_n(torch.cuda.current_device())
-    if probed is None:
-        return 8 if sm_version // 10 == 12 else 16
-    cap = 1
-    while cap * 2 <= min(probed, 16):
-        cap *= 2
-    return cap
+    if _export_device_limits is not None:
+        return _export_device_limits[1]
+    return _max_cluster(torch.cuda.current_device(), sm_version)
 
 
 @dsl_user_op
@@ -1181,7 +1213,18 @@ def build_and_load_norm_kernel(module_name, compile_fn, key_files, **config):
     from ..jit.core import MissingJITCacheError, logger
     from ..jit.cute_dsl_core import _compile_in_process, build_and_load_cute_dsl_kernel
 
+    config["smem"], config["maxc"] = norm_device_limits()
     kernel_name = "_".join(f"{k}{_norm_key_part(v)}" for k, v in config.items())
+    key_files = (*key_files, *_NORM_SHARED_KEY_FILES)
+    if _export_device_limits is not None:
+        # Provider export (flashinfer.norm.norm_aot): hand back the spec the
+        # runtime would build; the exporter compiles it.
+        from ..jit._cute_dsl_source import _hash_source_files
+        from ..jit.cute_dsl_core import JitSpecCuteDsl
+
+        return JitSpecCuteDsl(
+            module_name, kernel_name, compile_fn, _hash_source_files(key_files)
+        )
     compile_failed = False
 
     def tracked_compile():
@@ -1197,11 +1240,11 @@ def build_and_load_norm_kernel(module_name, compile_fn, key_files, **config):
             module_name,
             kernel_name,
             tracked_compile,
-            extra_key_files=(*key_files, *_NORM_SHARED_KEY_FILES),
+            extra_key_files=key_files,
         )
     except MissingJITCacheError:
-        # FLASHINFER_DISABLE_JIT with nothing cached: the jit-cache wheels ship no
-        # CuTe-DSL kernels, so compile in-process as the norm ops always have.
+        # FLASHINFER_DISABLE_JIT with nothing cached or shipped for this width:
+        # compile in-process as the norm ops always have.
         return _compile_in_process(compile_fn)
     except OSError as error:
         if compile_failed:
