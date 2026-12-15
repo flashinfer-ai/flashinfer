@@ -44,6 +44,53 @@ def test_threshold_follows_fastest_profiled_in_bucket(tuner, monkeypatch, strate
         best = min(best, measured)
 
 
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"early_stop_ratio": 1.1, "early_stop_samples": 0},
+        {"early_stop_ratio": 1.1, "early_stop_samples": 1.5},
+        {"early_stop_ratio": 0.9},
+        {"early_stop_ratio": float("nan")},
+        {"profile_warmup": -1},
+    ],
+)
+def test_invalid_settings_are_rejected(kwargs):
+    with pytest.raises(ValueError):
+        TuningConfig(**kwargs)
+
+
+def test_tuning_group_samples_fully(tuner, monkeypatch, tmp_path):
+    import torch.distributed as dist
+
+    from flashinfer.autotuner import set_autotune_process_group
+
+    if dist.is_initialized():
+        pytest.skip("a default process group already exists")
+    seen = []
+
+    def profile(runner, tensors, tactic, config, **kwargs):
+        seen.append("stop_above" in kwargs)
+        return _times(tactic)
+
+    monkeypatch.setattr(tuner, "_profile_single_kernel", profile)
+    dist.init_process_group(
+        "gloo", init_method=f"file://{tmp_path / 'store'}", rank=0, world_size=1
+    )
+    try:
+        set_autotune_process_group(dist.group.WORLD)
+        with autotune(moe_search_strategy="exhaustive"):
+            tuner.choose_one(
+                "test_group",
+                [Runner()],
+                TuningConfig(early_stop_ratio=1.1),
+                [torch.ones(4)],
+            )
+    finally:
+        set_autotune_process_group(None)
+        dist.destroy_process_group()
+    assert len(seen) == 9 and not any(seen)
+
+
 def test_disabled_by_default(tuner, monkeypatch):
     seen = []
 

@@ -644,6 +644,19 @@ class TuningConfig:
     early_stop_ratio: float | None = None
     early_stop_samples: int = 3
 
+    def __post_init__(self) -> None:
+        if self.early_stop_ratio is not None:
+            # A ratio below 1 could stop the leader; zero samples has no median.
+            if not self.early_stop_ratio >= 1.0:
+                raise ValueError("early_stop_ratio must be at least 1")
+            if (
+                not isinstance(self.early_stop_samples, int)
+                or self.early_stop_samples < 1
+            ):
+                raise ValueError("early_stop_samples must be a positive integer")
+        if self.profile_warmup is not None and self.profile_warmup < 0:
+            raise ValueError("profile_warmup must be non-negative")
+
     @property
     def uses_cold_chain(self) -> bool:
         """Whether cold-L2 samples time a multi-launch arena chain."""
@@ -3874,8 +3887,12 @@ class AutoTuner:
                             def profile(tac):
                                 nonlocal skipped_count, profiled_best
                                 early_stop = {}
+                                # A rank-local stop against an all-reduced
+                                # threshold could let a candidate win without
+                                # full sampling, so tuning groups sample fully.
                                 if (
                                     tuning_config.early_stop_ratio is not None
+                                    and _tune_process_group is None
                                     and profiled_best < float("inf")
                                 ):
                                     early_stop["stop_above"] = (
