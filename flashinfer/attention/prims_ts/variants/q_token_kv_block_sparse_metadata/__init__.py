@@ -51,6 +51,7 @@ from flashinfer.trace.templates.attention import (
 from flashinfer.utils import resolve_enable_pdl
 
 from ...common.scales import GlobalScale, normalize_scale, resolve_scale, scale_types
+from ...common.workspace import get_cached_strided_offsets
 from .metadata import (
     PlanConfig,
     SparsePlan,
@@ -334,6 +335,13 @@ class QTokenKvBlockSparsePagedTSWrapper:
                 )
         if balanced_scheduler is not None and not isinstance(balanced_scheduler, bool):
             raise TypeError("balanced_scheduler must be None or a bool")
+        if not packed_query:
+            # Fixed-Q attention binds the cached route offsets [0, G, 2G, ...].
+            # Create them here, outside capture, so a first run() may prepare
+            # inside capture.
+            get_cached_strided_offsets(
+                planned_device, count=batch_size + 1, stride=group_size
+            )
         candidate = PlanConfig(
             batch_size=batch_size,
             group_size=group_size,
