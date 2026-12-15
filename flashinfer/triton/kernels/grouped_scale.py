@@ -51,10 +51,11 @@ def segment_scale_128x4_per_group_kernel(
     # local >= 0 and the clamp keep reads inside the source for a malformed m_indptr
     row_ok = in_range & (local >= 0) & (local < g_rows)
     s = tl.minimum(tl.maximum(g_lo + local, 0), src_rows - 1)
-    src_word = ((s // 128)[None, :] * num_col_words + c[:, None]) * 128 + (
+    # int64 block indices: a buffer can hold more than 2**31 words
+    src_word = ((s // 128).to(tl.int64)[None, :] * num_col_words + c[:, None]) * 128 + (
         (s % 32) * 4 + (s // 32) % 4
     )[None, :]
-    dst_word = (dst_block * num_col_words + c[:, None]) * 128 + w[None, :]
+    dst_word = (dst_block.to(tl.int64) * num_col_words + c[:, None]) * 128 + w[None, :]
     c_ok = c[:, None] < num_col_words
     words = tl.load(src_ptr + src_word, mask=row_ok[None, :] & c_ok, other=0)
     tl.store(dst_ptr + dst_word, words, mask=c_ok)
