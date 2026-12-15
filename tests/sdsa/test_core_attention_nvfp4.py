@@ -336,7 +336,7 @@ def test_cake_kernel(kernel, case):
 
 def _sm103_prefill():
     target = _target_module()
-    if target != "sm103":
+    if target not in ("sm103", "sm107"):
         pytest.skip("the sm103 prefill kernel's workspace layout is tested on sm103")
     return target
 
@@ -646,7 +646,7 @@ def _reference_lse(a, b):
 def test_lse(case, with_lengths):
     """Cake mtp0 and sm103 prefill match the FP32 reference with and without lengths."""
     target = _target_module()
-    if target != "sm103":
+    if target not in ("sm103", "sm107"):
         pytest.skip("the LSE variants are built for the sm103 mtp0 and prefill kernels")
     a = make_inputs(case)
     rows_total = a["query"].shape[0]
@@ -771,7 +771,7 @@ def _lse_call_inputs(a, shared):
 
 def test_shared_block_table():
     """One shared identity table + pool slots as positions gives the per-request result (DCP rank call shape)."""
-    if _target_module() != "sm103":
+    if _target_module() not in ("sm103", "sm107"):
         pytest.skip("shared_block_table runs the sm103 mtp0 kernel")
     a = make_inputs(decode(150, 2, 600))
     rows_total = a["query"].shape[0]
@@ -811,7 +811,7 @@ def test_shared_block_table():
 )
 def test_cuda_graph_lse(captured, replayed, shared):
     """A graph captured with ``lse`` and ``lengths`` replays other lengths and padded rows to the eager bits."""
-    if _target_module() != "sm103":
+    if _target_module() not in ("sm103", "sm107"):
         pytest.skip("the LSE variants are built for the sm103 mtp0 kernel")
     a = make_inputs(captured, seed=1)
     positions, table, lengths = _lse_call_inputs(a, shared)
@@ -875,7 +875,7 @@ def test_cuda_graph_lse(captured, replayed, shared):
 )
 def test_lse_rejected(shape, dtype, stride_trick):
     """A strided, wrong-dtype or wrong-shape lse raises on every Cake LSE route; it is never written."""
-    if _target_module() != "sm103":
+    if _target_module() not in ("sm103", "sm107"):
         pytest.skip("the LSE variants are built for the sm103 mtp0 and prefill kernels")
     for case in (decode(20, 2, 600), PREFILL_CASES[0]):
         a = make_inputs(case)
@@ -904,7 +904,7 @@ def test_lse_rejected(shape, dtype, stride_trick):
 
 @pytest.mark.parametrize("bad", ["dtype", "shape", "strided"])
 def test_lengths_rejected(bad):
-    if _target_module() != "sm103":
+    if _target_module() not in ("sm103", "sm107"):
         pytest.skip("lengths is read by the sm103 mtp0 kernel")
     a = make_inputs(decode(20, 2, 600))
     rows_total = a["query"].shape[0]
@@ -933,7 +933,7 @@ def test_lengths_rejected(bad):
 def test_direct_lse_wrappers_reject_misaligned_out():
     """The direct LSE wrappers apply the same 32-byte alignment check as ``cake.run``."""
     target = _target_module()
-    if target != "sm103":
+    if target not in ("sm103", "sm107"):
         pytest.skip("the LSE variants are built for the sm103 mtp0 and prefill kernels")
     ws = _workspace(torch.cuda.current_device())[core.ZEROED_WORKSPACE_BYTES :]
     for case, wrapper in (
