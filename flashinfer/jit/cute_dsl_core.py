@@ -14,6 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 """
 
+import errno
 import functools
 import hashlib
 import json
@@ -491,7 +492,9 @@ def build_and_load_cute_dsl_kernel(
     Convenience wrapper constructing a :class:`JitSpecCuteDsl` and running
     its ``build_and_load()``. On a cache hit the kernel is reloaded from the
     exported object file without recompilation; on a miss ``compile_fn``
-    runs, and the result is stored in the on-disk module directory.
+    runs, and the result is stored in the on-disk module directory. If the
+    lock files cannot be created (read-only ``FLASHINFER_JIT_DIR``), a miss
+    compiles in process without the disk cache.
 
     Parameters
     ----------
@@ -547,4 +550,38 @@ def build_and_load_cute_dsl_kernel(
         enable_tvm_ffi=enable_tvm_ffi,
         export_compile_fn=export_compile_fn,
     )
+    if os.environ.get("FLASHINFER_DISABLE_JIT"):
+        return spec.build_and_load()
+    cached = spec.try_load()
+    if cached is not None:
+        return cached
+    # A miss takes lock files under FLASHINFER_JIT_DIR/tmp; on a read-only
+    # cache compile without the disk cache instead of failing.
+    try:
+        _check_lock_paths_writable(spec)
+    except OSError as e:
+        _warn_lock_dir_unavailable(e)
+        return _compile_in_process(compile_fn)
     return spec.build_and_load()
+
+
+_lock_dir_warning_logged = False
+
+
+def _check_lock_paths_writable(spec: JitSpecCuteDsl) -> None:
+    """Raise OSError if a lock file of ``spec`` cannot be opened for writing."""
+    for path in (spec.lock_path, spec.module_lock_path):  # creates tmp/
+        target = path if path.exists() else path.parent
+        if not os.access(target, os.W_OK):
+            raise PermissionError(errno.EACCES, "Not writable", str(target))
+
+
+def _warn_lock_dir_unavailable(error: OSError) -> None:
+    global _lock_dir_warning_logged
+    if _lock_dir_warning_logged:
+        return
+    _lock_dir_warning_logged = True
+    logger.warning(
+        f"CuTe-DSL disk cache is not writable ({error}); compiling kernels "
+        "in process without caching them."
+    )
