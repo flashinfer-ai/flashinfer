@@ -50,6 +50,7 @@ import cutlass.cute as cute
 import cuda.bindings.driver as cuda
 import torch
 
+from flashinfer.jit.cute_dsl_core import _compile_in_process
 from flashinfer.utils import get_compute_capability
 from flashinfer.cute_dsl.utils import (
     get_cutlass_dtype,
@@ -339,7 +340,8 @@ def _get_compiled_finalize_kernel(
         #  token_final_scales_ptr, [a_per_token_scale_ptr],
         #  m, n, k, l, num_tokens, top_k,
         #  tile_size, scaling_vector_size, max_active_clusters, stream)
-        compiled_gemm = cute.compile(
+        compile_fn = functools.partial(
+            cute.compile,
             wrapper_fn,
             a_ptr,
             b_ptr,
@@ -368,7 +370,8 @@ def _get_compiled_finalize_kernel(
             **({"c_stride_row": cutlass.Int64(0)} if is_rubin else {}),
         )
 
-        _finalize_kernel_cache[cache_key] = compiled_gemm
+        # CuTe compiler options are shared across kernels in this process.
+        _finalize_kernel_cache[cache_key] = _compile_in_process(compile_fn)
 
     return _finalize_kernel_cache[cache_key]
 

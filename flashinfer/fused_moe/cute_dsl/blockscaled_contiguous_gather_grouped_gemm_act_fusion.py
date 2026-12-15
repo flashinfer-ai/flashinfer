@@ -60,6 +60,7 @@ from flashinfer.tllm_enums import (
     DEFAULT_SWIGLU_BETA,
     DEFAULT_SWIGLU_LIMIT,
 )
+from flashinfer.jit.cute_dsl_core import _compile_in_process
 from flashinfer.utils import get_compute_capability
 from flashinfer.cute_dsl.utils import (
     get_cutlass_dtype,
@@ -441,7 +442,8 @@ def _get_compiled_gather_kernel(
         #  clamped_relu2_limit_ptr, routing_weights_ptr], orig_m, m, n, k, l,
         #  tile_size, scaling_vector_size,
         #  max_active_clusters, stream)
-        compiled_gemm = cute.compile(
+        compile_fn = functools.partial(
+            cute.compile,
             wrapper_fn,
             a_ptr,
             b_ptr,
@@ -490,7 +492,8 @@ def _get_compiled_gather_kernel(
             **({"zero_out_ptr": zero_out_ptr} if zero_out_ptr is not None else {}),
         )
 
-        _gather_kernel_cache[cache_key] = compiled_gemm
+        # CuTe compiler options are shared across kernels in this process.
+        _gather_kernel_cache[cache_key] = _compile_in_process(compile_fn)
 
     return _gather_kernel_cache[cache_key]
 
