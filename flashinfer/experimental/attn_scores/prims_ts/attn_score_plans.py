@@ -457,17 +457,71 @@ def bind_decode_cell_tactic(
     return offer, bind_decode_offer(shape, offer, num_pages=num_pages)
 
 
-def decode_shortlist(shape):
+def _decode_one_wave_geometry(shape, *, max_tile_q):
+    """Return a balanced one-wave query-tile geometry for multi-row decode, or None."""
+    if not (shape.balanced and shape.global_pooled and shape.next_n > 1):
+        return None
+    cap = min(shape.next_n, 256 // shape.heads)
+    if max_tile_q is not None:
+        cap = min(cap, max_tile_q)
+    if cap < 1:
+        return None
+    min_tiles = (shape.next_n + cap - 1) // cap
+    batch = shape.rows // shape.next_n
+    sms = shape.num_sms
+    for wi in (256, 512):
+        kv_items = (shape.keys + wi - 1) // wi
+        max_tiles_per_req = sms // (batch * kv_items)
+        if max_tiles_per_req < min_tiles:
+            continue
+        tiles = min(shape.next_n, max_tiles_per_req)
+        tile_q = (shape.next_n + tiles - 1) // tiles
+        if tile_q < cap:
+            return {"tile_q": tile_q, "kv_per_work_item": wi}
+        if wi > 256:
+            return {"kv_per_work_item": wi}
+    return None
+
+
+def _decode_base_shortlist(shape):
     from .attn_score_shortlists import shortlist
 
     return shortlist(shape.band(next_n=shape.next_n, allow_outside=True))
 
 
+def decode_shortlist(shape, *, max_tile_q=None, base=None):
+    """Shortlist tactics plus the one-wave offer that decode autotuning appends."""
+    if base is None:
+        base = _decode_base_shortlist(shape)
+    return _with_one_wave(shape, base, max_tile_q)
+
+
+def one_wave_fits(shape, plan):
+    """An appended one-wave offer is served only if it fills at most one wave."""
+    kv_items = (shape.keys + plan.kv_per_work_item - 1) // plan.kv_per_work_item
+    return plan.query_tiles * kv_items <= shape.num_sms
+
+
+def _with_one_wave(shape, base, max_tile_q):
+    if not base or not (
+        geometry := _decode_one_wave_geometry(shape, max_tile_q=max_tile_q)
+    ):
+        return base
+    offer = dict(base[0])
+    offer.pop("inline_meta", None)
+    k2 = dict(offer.get("k2_candidate", {}))
+    k2.pop("tile_q", None)
+    if geometry.get("tile_q") == 1:
+        k2.pop("tile_kv", None)
+    offer["k2_candidate"] = {**k2, **geometry}
+    return (*base, offer)
+
+
 def table_decode_offers(
     shape, *, num_pages, limits=None, compression_ratio=None, alternates=False
 ):
-    choices = decode_shortlist(shape)
-    if not choices:
+    base = _decode_base_shortlist(shape)
+    if not base:
         return
 
     options = dict(
@@ -475,6 +529,7 @@ def table_decode_offers(
     )
     # The incumbent only resolves sparse tactic fields; it is never served.
     incumbent = resolve_decode_offer(shape, **options)
+    choices = _with_one_wave(shape, base, incumbent.k2.tile_q)
     found = set()
     for index, tactic in enumerate(choices):
         try:
@@ -482,6 +537,8 @@ def table_decode_offers(
             resolve_shape_decode(shape, plan, num_pages=num_pages)
         except TacticRejected:
             # The first tactic that binds this shape serves it.
+            continue
+        if index >= len(base) and not one_wave_fits(shape, plan):
             continue
         if offer in found:
             continue
@@ -1085,7 +1142,7 @@ def prefill_candidate_kernel(
         candidate_uses_causal_bounds=False,
         math_mode=math_mode,
         tiling=tiling,
-        sched_mode="clc" if split_kv == 2 else "grid_stride",
+        sched_mode="grid_stride",
         banked_candidates=True,
         arch=arch,
         pdl=pdl,

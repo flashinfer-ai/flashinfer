@@ -324,6 +324,8 @@ def preview_cell(
     """Preview the CPU binder and list the offers eligible for live autotuning."""
     from flashinfer.experimental.attn_scores.prims_ts.attn_score_plans import (
         decode_shape,
+        decode_shortlist,
+        one_wave_fits,
         pool_pages,
         prefill_binding_for,
         resolve_decode_offer,
@@ -363,6 +365,11 @@ def preview_cell(
         )
         pages = pool_pages(shape)
         incumbent_offer = resolve_decode_offer(shape, num_pages=pages)
+        # Live autotuning also offers a one-wave variant after the table rows.
+        table_count = len(tactics)
+        tactics = decode_shortlist(
+            shape, max_tile_q=incumbent_offer.k2.tile_q, base=tactics
+        )
     else:
         binding = prefill_binding_for(
             arch,
@@ -387,6 +394,12 @@ def preview_cell(
                     shape, tactic, incumbent_offer, num_pages=pages
                 )
                 plan = resolved.plan
+                if (
+                    index is not None
+                    and index >= table_count
+                    and not one_wave_fits(shape, plan)
+                ):
+                    raise TacticRejected("one-wave offer exceeds one wave")
                 if resolved.sampler is not None:
                     scorer, grid, choice = resolved.sampler
                     config = scorer.cfg
@@ -1363,14 +1376,16 @@ class ConfigResolver:
 
         if shape is None:
             shape, pages = self.decode_shape()
-        choices = decode_shortlist(shape)
-        if not choices:
-            raise ValueError("paged decode shape is outside the serving envelope")
-        first, _, _ = next(
+        first_entry = next(
             table_decode_offers(
                 shape, num_pages=pages, compression_ratio=shape.compression_ratio
-            )
+            ),
+            None,
         )
+        if first_entry is None:
+            raise ValueError("paged decode shape is outside the serving envelope")
+        first, first_offer, _ = first_entry
+        choices = decode_shortlist(shape, max_tile_q=first_offer.k2.tile_q)
         served = getattr(self.args, "base_tactic", None)
         if served is None:
             served = first

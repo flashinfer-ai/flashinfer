@@ -1274,3 +1274,124 @@ def test_exported_k2_offer_keeps_the_measured_work_item(tmp_path):
         assert report["benchmark_sha256"] == receipt["source"]["script_sha256"]
         schedule = report["resolved_config"]["schedule"]
         assert exported["kv_per_work_item"] == schedule["kv_per_work_item"]
+
+
+@pytest.mark.parametrize(("registers", "cap"), [(65536, 96), (57344, None)])
+def test_staged_scale_sampler_cap_uses_target_budget(registers, cap):
+    from flashinfer.experimental.attn_scores.prims_ts.attn_score_config import (
+        AttnScoreArchitectures,
+    )
+    from flashinfer.experimental.attn_scores.prims_ts.sample.attn_score_config import (
+        SampleConfigMaxCtas,
+    )
+
+    arch = replace(AttnScoreArchitectures.default, registers_per_sm=registers)
+    cfg = SampleConfigMaxCtas(
+        arch=arch,
+        smem_capacity=arch.smem_capacity,
+        heads=64,
+        next_n=1,
+        top_k=512,
+        page_size=64,
+        math_mode="relu_fast",
+        score_slots=1,
+        tma_gather=True,
+        gather_lookahead=1,
+        num_kv_stages=2,
+    )
+    assert cfg.scorer_register_cap == cap
+
+
+@pytest.mark.parametrize("spills", [False, True])
+def test_scorer_compiler_falls_back_on_register_spills(monkeypatch, spills):
+    from types import SimpleNamespace
+
+    from flashinfer.experimental.attn_scores.prims_ts import attn_score_compile_cache
+
+    kernel = SimpleNamespace(ptxas_max_registers=96, ptxas_override_directives=True)
+    calls = []
+
+    def compile_scorer(flags):
+        calls.append(flags)
+        for flag in shlex.split(flags):
+            if flag.startswith("--dump-dir="):
+                (Path(flag.split("=", 1)[1]) / "scorer.cubin").write_bytes(b"trial")
+        return flags
+
+    monkeypatch.setattr(
+        attn_score_compile_cache,
+        "compile_decode_stage",
+        lambda _kernel, _args, _flags, _arch, build: build(),
+    )
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: False)
+    monkeypatch.setattr(
+        attn_score_compile_cache, "_cubin_has_no_stack", lambda _: not spills
+    )
+    flags, capped = attn_score_compile_cache.compile_spill_free_decode_scorer(
+        kernel, (), "--enable-tvm-ffi", "sm_103a", compile_scorer
+    )
+    assert "--maxrregcount=96" in calls[0] and "--keep-cubin" in calls[0]
+    assert capped is not spills
+    assert ("--maxrregcount=96" in flags) is capped
+
+
+def test_split_kv_prefill_uses_grid_stride():
+    from flashinfer.experimental.attn_scores.prims_ts.attn_score_config import (
+        AttnScoreArchitectures,
+    )
+    from flashinfer.experimental.attn_scores.prims_ts.attn_score_plans import (
+        prefill_binding_for,
+    )
+
+    cfg, _ = prefill_binding_for(
+        AttnScoreArchitectures.default,
+        heads=32,
+        rows=256,
+        keys=32768,
+        top_k=512,
+        math_mode="relu_fast",
+        compression_ratio=4,
+    ).incumbent
+    assert (cfg.split_kv, cfg.sched) == (2, "grid_stride")
+
+
+@pytest.mark.parametrize(
+    "rows, keys, extra",
+    [
+        (5, 8192, [(2, 256)]),
+        (5, 32768, [(3, 512)]),
+        (15, 32768, []),
+    ],
+)
+def test_decode_one_wave_offers(rows, keys, extra):
+    """Use wider work items when needed; three requests no longer fit one wave."""
+    from flashinfer.experimental.attn_scores.prims_ts.attn_score_config import (
+        AttnScoreArchitectures,
+    )
+    from flashinfer.experimental.attn_scores.prims_ts.attn_score_plans import (
+        decode_shape,
+        pool_pages,
+        table_decode_offers,
+    )
+    from flashinfer.experimental.attn_scores.prims_ts.attn_score_shortlists import (
+        shortlist,
+    )
+
+    shape = decode_shape(
+        AttnScoreArchitectures.default,
+        rows=rows,
+        keys=keys,
+        heads=32,
+        next_n=5,
+        page_size=64,
+        top_k=512,
+        math_mode="relu_fast",
+        compression_ratio=4,
+    )
+    base = shortlist(shape.band(next_n=5, allow_outside=True))
+    offers = table_decode_offers(shape, num_pages=pool_pages(shape), alternates=True)
+    assert [
+        (offer.k2.tile_q, plan.kv_per_work_item)
+        for i, offer, plan in offers
+        if i >= len(base)
+    ] == extra

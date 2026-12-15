@@ -30,6 +30,7 @@ reads the disk. Every new binding reloads its stages from this cache.
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from copy import copy
 import dataclasses
 import functools
@@ -37,6 +38,9 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shlex
+import struct
+import tempfile
 from typing import Any, Callable
 
 _DISK_MODULE_NAME = "prims_ts_attn_score"
@@ -238,6 +242,7 @@ def metadata_signature(kernel, arguments):
 
 
 def ptxas_register_flags(kernel):
+    kernel = getattr(kernel, "__self__", kernel)
     cap = getattr(kernel, "ptxas_max_registers", None)
     if getattr(kernel, "ptxas_override_directives", False):
         # PTX launch bounds otherwise take precedence over maxrregcount.
@@ -486,14 +491,7 @@ def _decode_compile_spec(kernel: Any, arguments: tuple) -> tuple:
     )
 
 
-def compile_decode_stage(
-    kernel: Any,
-    arguments: tuple,
-    options: str,
-    arch: str,
-    compile_fn: Callable[[], Any],
-) -> Any:
-    """Load or compile a paged sampler, scorer or recovery entry."""
+def _decode_stage_cache_identity(kernel, arguments, options, arch):
     import torch
 
     from flashinfer.attention.prims_ts.compile_cache import (
@@ -504,7 +502,7 @@ def compile_decode_stage(
     from .attn_score_utils import iket_compiler_opt
 
     if cute_dsl_cache_disabled():
-        return _compile_with_cache(compile_fn)
+        return None
     owner = getattr(kernel, "__self__", kernel)
     kind = getattr(owner, "variant_name", None)
     if kind is None:
@@ -520,12 +518,121 @@ def compile_decode_stage(
         sort_fields=True,
     )
     if key is None:
-        return _compile_with_cache(compile_fn)
+        return None
 
     major, minor = torch.cuda.get_device_capability()
-    module_name = "prims_ts_decode_scores"
-    kernel_name = f"{kind}_sm{major}{minor}_{key}"
     source_sha256 = _decode_source_sha256()
     if source_sha256 is None:
-        return _compile_with_cache(compile_fn)
-    return _compile_with_cache(compile_fn, (module_name, kernel_name, source_sha256))
+        return None
+    return "prims_ts_decode_scores", f"{kind}_sm{major}{minor}_{key}", source_sha256
+
+
+def compile_decode_stage(
+    kernel: Any,
+    arguments: tuple,
+    options: str,
+    arch: str,
+    compile_fn: Callable[[], Any],
+) -> Any:
+    """Load or compile a paged sampler, scorer or recovery entry."""
+    identity = _decode_stage_cache_identity(kernel, arguments, options, arch)
+    return _compile_with_cache(compile_fn, identity)
+
+
+def _cubin_has_no_stack(cubin):
+    """Check the global CUDA ELF frame-size records for a cap trial."""
+    if cubin[:6] != b"\x7fELF\x02\x01":
+        return False
+    section_header = struct.Struct("<IIQQQQIIQQ")
+    try:
+        (machine,) = struct.unpack_from("<H", cubin, 0x12)
+        if machine != 190:  # EM_CUDA
+            return False
+        (section_offset,) = struct.unpack_from("<Q", cubin, 0x28)
+        entry_size, count, names_index = struct.unpack_from("<HHH", cubin, 0x3A)
+        if entry_size != section_header.size or names_index >= count:
+            return False
+        table_end = section_offset + count * entry_size
+        if table_end > len(cubin):
+            return False
+        table = memoryview(cubin)[section_offset:table_end]
+        names_offset, names_size = section_header.unpack_from(
+            table, names_index * entry_size
+        )[4:6]
+        names = cubin[names_offset : names_offset + names_size]
+        for header in section_header.iter_unpack(table):
+            name = header[0]
+            if names[name : name + 9] == b".nv.info\0":
+                offset, size = header[4:6]
+                break
+        else:
+            return False
+        end = offset + size
+        if end > len(cubin):
+            return False
+        frame_found = False
+        while offset < end:
+            fmt, attr, size = struct.unpack_from("<BBH", cubin, offset)
+            offset += 4
+            if fmt != 4 or offset + size > end:
+                return False
+            # EIATTR_FRAME_SIZE and EIATTR_MIN_STACK_SIZE are per symbol.
+            if attr in (0x11, 0x12):
+                if size != 8 or struct.unpack_from("<I", cubin, offset + 4)[0]:
+                    return False
+                frame_found |= attr == 0x11
+            offset += size
+        return frame_found
+    except struct.error:
+        return False
+
+
+class _ScorerStackFrame(Exception):
+    """The capped scorer has, or could not rule out, a stack frame."""
+
+
+def compile_spill_free_decode_scorer(
+    kernel, arguments, options, arch, compile_fn, *, fallback_fn=None
+):
+    """Keep a capped scorer only when its compiled image has no local frame."""
+    import torch
+    from flashinfer.jit.cute_dsl_core import JitSpecCuteDsl
+
+    capped = options + ptxas_register_flags(kernel)
+    checked = capped + " (checked scorer stack)"
+    # Use a distinct cache key for the uncapped result of a rejected cap.
+    fallback = checked + " (uncapped)"
+    build_fallback = fallback_fn or (lambda: compile_fn(options))
+    if torch.cuda.is_initialized():
+        identity = _decode_stage_cache_identity(kernel, arguments, fallback, arch)
+        if identity is not None:
+            module, name, source = identity
+            cached = JitSpecCuteDsl(module, name, build_fallback, source).try_load()
+            if cached is not None:
+                return cached, False
+
+    with ExitStack() as artifacts:
+
+        def build_checked():
+            directory = artifacts.enter_context(
+                tempfile.TemporaryDirectory(prefix="prims-ts-scorer-")
+            )
+            scorer = compile_fn(
+                f"{capped} --keep-cubin --dump-dir={shlex.quote(directory)}"
+            )
+            cubins = list(Path(directory).glob("*.cubin"))
+            if len(cubins) != 1 or not _cubin_has_no_stack(cubins[0].read_bytes()):
+                raise _ScorerStackFrame
+            return scorer
+
+        try:
+            return (
+                compile_decode_stage(kernel, arguments, checked, arch, build_checked),
+                True,
+            )
+        except _ScorerStackFrame:
+            pass
+    return (
+        compile_decode_stage(kernel, arguments, fallback, arch, build_fallback),
+        False,
+    )

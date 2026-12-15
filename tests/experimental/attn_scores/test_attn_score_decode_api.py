@@ -675,7 +675,8 @@ def test_one_graph_runs_every_layer_after_one_eager_layer(next_n, separate):
 
     generator = torch.Generator().manual_seed(72)
     for step in range(3):
-        lengths = ragged_lengths(8, TEST_KEYS, 73 + step)
+        # Drain the entire queue between populated steps, then refill it.
+        lengths = [0] * 8 if step == 1 else ragged_lengths(8, TEST_KEYS, 73 + step)
         first.seq_lens.copy_(torch.tensor(lengths, dtype=torch.int32))
         for case in layers:
             case.q.copy_(fp8(case.q.shape, generator))

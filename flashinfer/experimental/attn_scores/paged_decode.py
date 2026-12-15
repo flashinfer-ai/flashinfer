@@ -662,7 +662,7 @@ class PagedSelectiveTopK:
         indices, offers, plans = zip(*entries, strict=True)
         context, tactic_keys = (), ()
         if len(offers) > 1:
-            choices = decode_shortlist(shape)
+            choices = decode_shortlist(shape, max_tile_q=offers[0].k2.tile_q)
             tactic_keys = tuple((index, offer_key(choices[index])) for index in indices)
             context = (shape.tuning_key(), decode_winner_source_digest())
             options = (self.deterministic, self.sort, self.return_topk_scores)

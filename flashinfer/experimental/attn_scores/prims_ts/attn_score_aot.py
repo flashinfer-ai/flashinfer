@@ -186,6 +186,13 @@ def _cell_key(target, workload):
     )
 
 
+def _sampler_config(cfg):
+    fields = dataclasses.asdict(cfg)
+    if fields.get("scorer_register_cap") is None:
+        fields.pop("scorer_register_cap", None)
+    return fields
+
+
 def _decode(target, workload, index):
     _, heads, batch, queries, keys, page, top_k, mode, ratio = workload
     shape = decode_shape(
@@ -207,7 +214,7 @@ def _decode(target, workload, index):
     resolved = dict(
         k2=dataclasses.asdict(k2),
         sampler=None if sampler is None else dataclasses.asdict(sampler[2]),
-        sampler_config=None if sampler is None else dataclasses.asdict(sampler[0].cfg),
+        sampler_config=None if sampler is None else _sampler_config(sampler[0].cfg),
         sampler_grid=None if sampler is None else sampler[1],
         metadata=plan.metadata_mode,
         raster=plan.dispatch.l2_raster,
@@ -217,7 +224,7 @@ def _decode(target, workload, index):
     layer_sampler = bound.layer_sampler(_arch(target))
     layer_k1 = None
     if layer_sampler is not sampler and layer_sampler is not None:
-        resolved["layer_sampler_config"] = dataclasses.asdict(layer_sampler[0].cfg)
+        resolved["layer_sampler_config"] = _sampler_config(layer_sampler[0].cfg)
         layer_k1 = layer_sampler[0].cfg.variant_name
     return resolved, (plan, pages, shape.l2_cache_bytes, layer_k1)
 

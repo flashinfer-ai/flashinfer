@@ -86,7 +86,9 @@ from .attn_score_sample_max_ctas_kernel import (
     DEFAULT_PROPOSAL_CTAS,
     StandaloneSampleProposal,
     WideReferenceProposal,
+    _compile_decode_proposal,
     _decode_proposal_arguments,
+    _sample_extrema,
     _publish_inline_sample_bounds,
     _sample_rows_signature,
     _sample_stage_width,
@@ -768,7 +770,7 @@ def prims_decode_sample_scorer(
             smem_capacity=arch.smem_capacity,
             tactic=tactic,
             balanced=balanced,
-            arch=arch.name,
+            arch=arch,
             pdl=pdl,
             inline_metadata=inline_metadata,
         )
@@ -837,9 +839,6 @@ def prims_decode_sample_scorer(
         pdl=pdl,
         arch=arch,
     )
-    register_cap = scorer.ptxas_max_registers
-    if register_cap is not None and register_cap * scorer.threads > 65536:
-        raise TacticRejected("sampler gather roles exceed the CTA register-pool budget")
     return scorer, grid
 
 
@@ -931,11 +930,7 @@ def build_prims_decode_sampler(
     # The last proposer retires each live counter. Empty rows have no contributors.
     completed = torch.zeros_like(ends)
     counts = torch.empty((rows, 5), dtype=torch.int32, device=device)
-    extrema = None
-    if tactic.score_tile_extrema:
-        extrema = torch.empty(
-            (rows, capacity // WARP_SIZE, 2), dtype=torch.int32, device=device
-        )
+    extrema = _sample_extrema(values) if tactic.score_tile_extrema else None
     launch = DecodeSampleLaunch(
         None,
         scorer.cfg,
@@ -997,12 +992,7 @@ def build_prims_decode_sampler(
             )
             if extrema is not None:
                 proposal = proposal.with_extrema
-        proposal_args = result.proposal_arguments(args)
-        result.proposal = compile_stage(
-            proposal,
-            proposal_args,
-            registers=isinstance(proposal, WideReferenceProposal),
-            persistent=True,
-            signature=_sample_rows_signature(proposal_args),
+        result.proposal = _compile_decode_proposal(
+            proposal, result.proposal_arguments(args), compile_stage
         )
     return result

@@ -600,6 +600,9 @@ def test_graph_replay_tracks_inputs_and_lengths(backend):
     ):
         case.q.copy_(fp8(case.q.shape, generator))
         case.weights.copy_(torch.rand(case.weights.shape, generator=generator))
+        case.key_scales.copy_(
+            torch.rand(case.key_scales.shape, generator=generator) + 0.5
+        )
         case.kv_indptr[-1] = live
         graph.replay()
         torch.cuda.synchronize()
@@ -689,3 +692,18 @@ def test_prefill_replay_stress():
         graph.replay()
         torch.cuda.synchronize()
         check_result(wrapper, indices, case, live_tokens=live)
+
+
+def test_empty_split_after_full_prefill():
+    """An empty second split must clear the candidate headers from the full step."""
+    from flashinfer.experimental.attn_scores.prims_ts import AttnScoreTactic, use_tactic
+
+    case = prefill_case(256, 16384, 32, compression_ratio=4)
+    with use_tactic(AttnScoreTactic(kv_per_work_item=1024)):
+        wrapper = make_wrapper("primsts", case)
+        check_result(wrapper, run_eager(wrapper, case), case)
+        graph, indices = capture_prefill(wrapper, case)
+        # 600 compressed keys still need selection but fit in one work item.
+        case.kv_indptr[-1] = 2400
+        graph.replay()
+        check_result(wrapper, indices, case)

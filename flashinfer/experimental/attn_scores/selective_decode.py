@@ -1375,10 +1375,17 @@ class DecodeSelectiveWorkspace:
             return None if x is None else cutlass.Int32(x)
 
         def compile_stage(
-            stage, args, *, registers=False, persistent=False, signature=None
+            stage,
+            args,
+            *,
+            registers=False,
+            persistent=False,
+            signature=None,
+            fallback_stage=None,
         ):
             from flashinfer.experimental.attn_scores.prims_ts.attn_score_compile_cache import (
                 candidate_signature,
+                compile_spill_free_decode_scorer,
                 metadata_signature,
                 ptxas_register_flags,
                 signature_arguments,
@@ -1396,14 +1403,23 @@ class DecodeSelectiveWorkspace:
             if registers:
                 flags += ptxas_register_flags(stage)
 
-            def compile_kernel():
+            def compile_kernel(build_flags=flags, target=stage):
                 operands = (
                     signature_arguments(signature)
                     if signature is not None
                     else tuple(cv(x) for x in args)
                 )
-                return cute.compile(stage, *operands, stream, options=flags)
+                return cute.compile(target, *operands, stream, options=build_flags)
 
+            if fallback_stage is not None:
+                return compile_spill_free_decode_scorer(
+                    stage,
+                    signature,
+                    options,
+                    arch.name,
+                    compile_kernel,
+                    fallback_fn=lambda: compile_kernel(options, fallback_stage),
+                )
             if persistent:
                 from flashinfer.experimental.attn_scores.prims_ts.attn_score_compile_cache import (
                     compile_decode_stage,
