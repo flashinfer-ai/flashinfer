@@ -1147,6 +1147,16 @@ def launch_decode(
 def decode_reducer_compile_spec(compile_spec: DecodeCompileSpec) -> DecodeCompileSpec:
     """Share the runtime-Q reducer across exact-Q main kernels."""
     items = dict(compile_spec.config_items)
+    # The standalone reducer consumes normalized partials. Only the FP8 PV
+    # sink term uses the producer's threshold-dependent quantization scale.
+    # Preserve unknown or incomplete configurations conservatively.
+    if "v_dtype" in items and items.get("softmax_rescale_threshold_log2"):
+        from .kernel.config import FmhaDecodeConfig
+
+        if not FmhaDecodeConfig(**items).use_fp8_pv:
+            items["softmax_rescale_threshold_log2"] = (
+                DEFAULT_SOFTMAX_RESCALE_THRESHOLD_LOG2
+            )
     if items.get("fixed_seqlen_q"):
         items["fixed_seqlen_q"] = False
         del items["max_seq_len_q"]
@@ -1635,7 +1645,7 @@ def resolve_decode_launch_spec(
         and window_left == -1
     ):
         raise ValueError(
-            "fp32_partial_o requires SM103 fixed G1, HND NVFP4 KV with BF16 Q/O, "
+            "partial_o_dtype=torch.float32 requires SM103 fixed G1, HND NVFP4 KV with BF16 Q/O, "
             "16/2 heads, D256, shared 4-token blocks, 64-token pages and split_kv=True"
         )
 

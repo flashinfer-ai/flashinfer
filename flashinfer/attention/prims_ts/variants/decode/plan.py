@@ -36,6 +36,7 @@ from ...common.tuning import AttentionTuning
 from ...common.tensors import (
     attention_dtype_key,
     resolve_cuda_device,
+    use_fp32_partials,
     validate_runtime_device,
 )
 from ...common.workspace import get_cached_strided_offsets, validate_workspace_buffer
@@ -189,7 +190,7 @@ def prepare_batch_decode_plan(
     use_q_token_kv_block_sparse_route: bool = False,
     use_pdl: bool = False,
     split_kv: bool = True,
-    fp32_partial_o: bool = False,
+    partial_o_dtype: Optional[torch.dtype] = None,
     direct_q1_inputs: tuple[Optional[torch.Tensor], ...] = (),
     direct_q1_max_model_len: Optional[int] = None,
     direct_q1_sparse_block_size: int = 4,
@@ -352,10 +353,11 @@ def prepare_batch_decode_plan(
         and v_cache.is_contiguous()
         and int(k_cache.shape[0]) * storage_page_size * num_kv_heads < (1 << 31)
     )
-    if not isinstance(fp32_partial_o, bool):
-        raise TypeError("fp32_partial_o must be a bool")
+    fp32_partial_o = use_fp32_partials(partial_o_dtype)
     if fp32_partial_o and (nvfp4_interleaved_kv or direct_q1_sparse_block_size != 4):
-        raise ValueError("fp32_partial_o requires separate scales and 4-token blocks")
+        raise ValueError(
+            "partial_o_dtype=torch.float32 requires separate scales and 4-token blocks"
+        )
     spec = resolve_decode_launch_spec(
         *policy_args,
         use_attention_sinks=use_attention_sinks,

@@ -2452,7 +2452,7 @@ def _make_prims_ts_q_token_kv_block_sparse_trace(
                 "kv_block_size": Scalar("int32", optional=True),
                 "mask_type": Scalar("string", optional=True),
                 "split_kv": Scalar("bool", optional=True),
-                "fp32_partial_o": Scalar("bool", optional=True),
+                "partial_o_dtype": Scalar("dtype", optional=True),
                 "share_pattern_across_kv_heads": Scalar("bool", optional=True),
                 "count_current_block_in_topk": Scalar("bool", optional=True),
                 "enable_pdl": Scalar("bool", optional=True),

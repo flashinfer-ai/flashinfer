@@ -51,6 +51,7 @@ from flashinfer.trace.templates.attention import (
 from flashinfer.utils import resolve_enable_pdl
 
 from ...common.scales import GlobalScale, normalize_scale, resolve_scale, scale_types
+from ...common.tensors import use_fp32_partials
 from ...common.tuning import AttentionTuning, resolve_attention_tuning
 from .metadata import (
     PlanConfig,
@@ -125,7 +126,7 @@ class QTokenKvBlockSparsePagedTSWrapper:
         group_size: int = 1,
         packed_query: bool = False,
         split_kv: bool = True,
-        fp32_partial_o: bool = False,
+        partial_o_dtype: Optional[torch.dtype] = None,
         share_pattern_across_kv_heads: bool = True,
         count_current_block_in_topk: bool = True,
         balanced_scheduler: Optional[bool] = None,
@@ -238,12 +239,12 @@ class QTokenKvBlockSparsePagedTSWrapper:
             ``qo_indptr`` (default False, fixed 5D ``[B, Nq, G, Hq, D]`` Q).
         split_kv : bool, optional
             Permit automatic split-KV fanout (default True).
-        fp32_partial_o : bool, optional
-            Keep normalized split outputs in FP32 until the final BF16 store.
+        partial_o_dtype : torch.dtype, optional
+            Pass ``torch.float32`` to keep split outputs in FP32 until the BF16 store.
             Requires the SM103 fixed G1 path with 16/2 heads, D256, shared
             4-token blocks, 64-token pages and separate NVFP4 scales. Pass
-            the same flag to the workspace query. A single-partition launch
-            needs no partials. Default False.
+            the same dtype to the workspace query. A single-partition launch
+            needs no partials. ``None`` keeps the default precision.
         tuning : AttentionTuning, optional
             Configure the softmax rescale threshold in log2 units. The default is 0.0.
         share_pattern_across_kv_heads : bool, optional
@@ -273,6 +274,7 @@ class QTokenKvBlockSparsePagedTSWrapper:
         from ..decode.validation import validate_head_dim, validate_head_geometry
         from ...common.attention_args import validate_positive_int
 
+        fp32_partial_o = use_fp32_partials(partial_o_dtype)
         batch_size = validate_positive_int(batch_size, "batch_size")
         group_size = validate_positive_int(group_size, "group_size")
         block_topk = validate_positive_int(block_topk, "block_topk")
@@ -746,7 +748,9 @@ class QTokenKvBlockSparsePagedTSWrapper:
                         group_size=config.group_size,
                         sparse_block_size=config.kv_block_size,
                         split_kv=config.split_kv,
-                        fp32_partial_o=config.fp32_partial_o,
+                        partial_o_dtype=torch.float32
+                        if config.fp32_partial_o
+                        else None,
                         share_pattern_across_kv_heads=config.share_pattern_across_kv_heads,
                         count_current_block_in_topk=config.count_current_block_in_topk,
                         fixed_query_len=fixed_query_len,
@@ -791,7 +795,7 @@ def get_q_token_kv_block_sparse_max_workspace_size(
     max_num_routes: Optional[int] = None,
     packed_query: bool = True,
     split_kv: Optional[bool] = None,
-    fp32_partial_o: bool = False,
+    partial_o_dtype: Optional[torch.dtype] = None,
     share_pattern_across_kv_heads: bool = True,
     count_current_block_in_topk: bool = True,
 ) -> int:
@@ -852,8 +856,8 @@ def get_q_token_kv_block_sparse_max_workspace_size(
     split_kv : bool, optional
         ``None`` (default) bounds over both ``split_kv=False`` and
         ``split_kv=True`` plans; ``False`` or ``True`` bounds only that mode.
-    fp32_partial_o : bool, optional
-        Reserve FP32 partial output for split, fixed G1 plans with
+    partial_o_dtype : torch.dtype, optional
+        Use ``torch.float32`` for FP32 partials in fixed G1 split plans with
         ``group_sizes=(1,)`` and ``packed_query=False``.
     share_pattern_across_kv_heads : bool, optional
         Match the setting passed to :meth:`QTokenKvBlockSparsePagedTSWrapper.plan`.
@@ -884,7 +888,7 @@ def get_q_token_kv_block_sparse_max_workspace_size(
         max_num_routes=max_num_routes,
         packed_query=packed_query,
         split_kv=split_kv,
-        fp32_partial_o=fp32_partial_o,
+        fp32_partial_o=use_fp32_partials(partial_o_dtype),
         share_pattern_across_kv_heads=share_pattern_across_kv_heads,
         count_current_block_in_topk=count_current_block_in_topk,
     )
@@ -903,7 +907,7 @@ def get_q_token_kv_block_sparse_workspace_size(
     group_size: int = 1,
     kv_block_size: int = 4,
     split_kv: bool = True,
-    fp32_partial_o: bool = False,
+    partial_o_dtype: Optional[torch.dtype] = None,
     share_pattern_across_kv_heads: bool = True,
     count_current_block_in_topk: bool = True,
 ) -> int: ...
@@ -927,7 +931,7 @@ def get_q_token_kv_block_sparse_workspace_size(
     group_size: int = 1,
     kv_block_size: int = 4,
     split_kv: bool = True,
-    fp32_partial_o: bool = False,
+    partial_o_dtype: Optional[torch.dtype] = None,
     share_pattern_across_kv_heads: bool = True,
     count_current_block_in_topk: bool = True,
 ) -> int: ...
@@ -943,7 +947,7 @@ def get_q_token_kv_block_sparse_workspace_size(
     group_size: int = 1,
     kv_block_size: int = 4,
     split_kv: bool = True,
-    fp32_partial_o: bool = False,
+    partial_o_dtype: Optional[torch.dtype] = None,
     share_pattern_across_kv_heads: bool = True,
     count_current_block_in_topk: bool = True,
     q: Any = UNSET_ARG,
@@ -1018,8 +1022,8 @@ def get_q_token_kv_block_sparse_workspace_size(
         Logical sparse-block size in tokens: 4, 8, 16, 32, 64, or 128 (default 4).
     split_kv : bool, optional
         Whether automatic split-KV is enabled (default True).
-    fp32_partial_o : bool, optional
-        Match the split output precision passed to the wrapper plan.
+    partial_o_dtype : torch.dtype, optional
+        Match the wrapper plan (``None`` or ``torch.float32``).
     share_pattern_across_kv_heads : bool, optional
         Whether KV heads share each query token's indexer row; each query token
         still supplies one row when True (default True).
@@ -1066,7 +1070,7 @@ def get_q_token_kv_block_sparse_workspace_size(
         group_size=group_size,
         kv_block_size=kv_block_size,
         split_kv=split_kv,
-        fp32_partial_o=fp32_partial_o,
+        fp32_partial_o=use_fp32_partials(partial_o_dtype),
         share_pattern_across_kv_heads=share_pattern_across_kv_heads,
         count_current_block_in_topk=count_current_block_in_topk,
         q=q,
@@ -1104,7 +1108,7 @@ def prepare_q_token_kv_block_sparse_attention(
     group_size: int = 1,
     sparse_block_size: int = 4,
     split_kv: bool = True,
-    fp32_partial_o: bool = False,
+    partial_o_dtype: Optional[torch.dtype] = None,
     share_pattern_across_kv_heads: bool = True,
     count_current_block_in_topk: bool = True,
     fixed_query_len: int = 0,
@@ -1184,9 +1188,9 @@ def prepare_q_token_kv_block_sparse_attention(
     sparse_block_size : int
         Logical sparse-block size in tokens: 4, 8, 16, 32, 64, or 128.
 
-    fp32_partial_o : bool, optional
-        Use the wrapper's FP32 partial output policy. Use the same value
-        for workspace sizing.
+    partial_o_dtype : torch.dtype, optional
+        Pass ``torch.float32`` for FP32 partials, or ``None`` for the default.
+        Pass the same value to the workspace query.
     tuning : AttentionTuning, optional
         Configure the softmax rescale threshold in log2 units. The default is 0.0.
     share_pattern_across_kv_heads : bool
@@ -1270,6 +1274,7 @@ def prepare_q_token_kv_block_sparse_attention(
     if block_indices.shape[0] != num_query_tokens:
         raise ValueError("block_indices must have one row per flattened query token")
 
+    fp32_partial_o = use_fp32_partials(partial_o_dtype)
     layout = get_workspace_layout_from_tensors(
         query,
         k_cache,
@@ -1318,7 +1323,7 @@ def prepare_q_token_kv_block_sparse_attention(
         use_q_token_kv_block_sparse_route=True,
         use_pdl=enable_pdl,
         split_kv=split_kv,
-        fp32_partial_o=fp32_partial_o,
+        partial_o_dtype=partial_o_dtype,
         share_pattern_across_kv_heads=share_pattern_across_kv_heads,
         count_current_block_in_topk=count_current_block_in_topk,
         q_token_kv_block_sparse_page_memberships=(
@@ -1427,7 +1432,7 @@ def q_token_kv_block_sparse_attention_with_paged_kv_cache(
     out_dtype: Optional[torch.dtype] = None,
     qo_indptr: Optional[torch.Tensor] = None,
     split_kv: bool = True,
-    fp32_partial_o: bool = False,
+    partial_o_dtype: Optional[torch.dtype] = None,
     share_pattern_across_kv_heads: bool = True,
     count_current_block_in_topk: bool = True,
     seq_lens: Optional[torch.Tensor] = None,
@@ -1510,9 +1515,9 @@ def q_token_kv_block_sparse_attention_with_paged_kv_cache(
         query layout. Pass False for prefill and True for decode, matching
         the value used to size ``workspace_buffer``.
 
-    fp32_partial_o : bool, optional
-        Use the wrapper's FP32 partial output policy. Use the same value
-        for workspace sizing.
+    partial_o_dtype : torch.dtype, optional
+        Pass ``torch.float32`` for FP32 partials, or ``None`` for the default.
+        Pass the same value to the workspace query.
     tuning : AttentionTuning, optional
         Configure the softmax rescale threshold in log2 units. The default is 0.0.
     share_pattern_across_kv_heads : bool
@@ -1585,7 +1590,7 @@ def q_token_kv_block_sparse_attention_with_paged_kv_cache(
         packed_query=packed_query,
         mask_type=mask_type,
         split_kv=split_kv,
-        fp32_partial_o=fp32_partial_o,
+        partial_o_dtype=partial_o_dtype,
         share_pattern_across_kv_heads=share_pattern_across_kv_heads,
         count_current_block_in_topk=count_current_block_in_topk,
         q_dtype=q.dtype,

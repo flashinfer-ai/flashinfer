@@ -862,7 +862,7 @@ def get_max_workspace_size(
         packed_query or candidate_groups != [1] or split_kv is False
     ):
         raise ValueError(
-            "fp32_partial_o requires split enabled and fixed group_sizes=(1,)"
+            "partial_o_dtype=torch.float32 requires split enabled and fixed group_sizes=(1,)"
         )
 
     split_route_limit = 0
@@ -1048,7 +1048,7 @@ def get_workspace_layout(
     if not isinstance(fp32_partial_o, bool):
         raise TypeError("fp32_partial_o must be a bool")
     if fp32_partial_o and sparse_block_size != 4:
-        raise ValueError("fp32_partial_o requires 4-token blocks")
+        raise ValueError("partial_o_dtype=torch.float32 requires 4-token blocks")
     if not isinstance(max_num_storage_pages, int) or isinstance(
         max_num_storage_pages, bool
     ):
@@ -1525,7 +1525,7 @@ def get_workspace_layout_from_tensors(
     if not isinstance(fp32_partial_o, bool):
         raise TypeError("fp32_partial_o must be a bool")
     if fp32_partial_o and k_cache.shape[3] != head_dim // 2:
-        raise ValueError("fp32_partial_o requires separate NVFP4 scales")
+        raise ValueError("partial_o_dtype=torch.float32 requires separate NVFP4 scales")
     if k_cache.device != query.device or k_cache.shape[3] not in cache_head_dims:
         raise ValueError("query and k_cache must share device and head dimension")
     if block_table.ndim != 2 or block_table.dtype != torch.int32:

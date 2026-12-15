@@ -163,9 +163,9 @@
       "dtype": "bool",
       "optional": true
     },
-    "fp32_partial_o": {
+    "partial_o_dtype": {
       "shape": null,
-      "dtype": "bool",
+      "dtype": "dtype",
       "optional": true
     },
     "share_pattern_across_kv_heads": {
