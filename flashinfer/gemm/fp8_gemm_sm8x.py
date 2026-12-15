@@ -25,8 +25,8 @@ from ..autotuner import (
     TuningConfig,
 )
 from ..fused_moe.w4a16_moe_sm80 import _w4a16_moe_sm80_module
-from ..utils import get_shared_bytes_per_block_optin
-from .fp4_dense_sm8x import _gemm_target, _ones, _out_module, _pad, _row_tuning
+from ..utils import get_shared_bytes_per_block_optin, round_up
+from .fp4_dense_sm8x import _gemm_target, _ones, _out_module, _route_bufs, _row_tuning
 
 _E4M3, _E5M2 = torch.float8_e4m3fn, torch.float8_e5m2
 _FMT = {_E4M3: 1, _E5M2: 2}
@@ -37,6 +37,14 @@ _I32_MAX = 2**31 - 1
 # and alpha 2^8 restores the sum (no scale is rescaled on its own, which could overflow or
 # underflow where sa sb is finite).
 GROUPWISE_E4M3_ALPHA = 256.0
+_DEV_FP8 = "FP8 GEMM operands, scales and output must be on one device"
+_DEV_MXFP8 = "MXFP8 GEMM operands, scales and output must be on one device"
+_DEV_MXFP4_GROUP = "MXFP4 group GEMM operands, scales and output must be on one device"
+_DEV_BMM_MASKED = "Scaled BMM operands, scales and masked_m must be on one device"
+_DEV_BMM_INDPTR = "Scaled BMM operands, scales and m_indptr must be on one device"
+_DEV_GROUPED = (
+    "grouped GEMM operands, scales, alpha, m_indptr and output must be on one device"
+)
 
 
 def _weight(b: torch.Tensor, k: int, n: int, shuffled: bool):
@@ -57,11 +65,14 @@ def _weight(b: torch.Tensor, k: int, n: int, shuffled: bool):
     return w.view(torch.uint8).reshape(-1), k, 128, n * k
 
 
-def _restack(sf: torch.Tensor, batches: int, rows: int, k: int, g: int) -> torch.Tensor:
-    """The ``g``x4-swizzled E8M0 scales ``sf`` of ``batches`` stacked ``rows``-row operands
-    (``mxfp8_quantize`` of the 3-D tensor) with each batch starting at a ``g``-row atom."""
-    nka, p = -(-k // 128), _pad(rows, g)
-    if sf.numel() < _pad(batches * rows, g) * nka * 4:
+def _restack(
+    sf: torch.Tensor, batches: int, rows: int, nka: int, g: int, inverse: bool = False
+) -> torch.Tensor:
+    """The ``g``x4-swizzled E8M0 scales ``sf`` (``nka`` k128 steps) of ``batches`` stacked
+    ``rows``-row operands (``mxfp8_quantize`` of the 3-D tensor) with each batch starting at a
+    ``g``-row atom; ``inverse``: the scales ``sf`` so placed, as those of the stacked rows."""
+    p, stacked = round_up(rows, g), round_up(batches * rows, g)
+    if not inverse and sf.numel() < stacked * nka * 4:
         raise ValueError(
             "MXFP8 scales are shorter than their operand's swizzled layout"
         )
@@ -73,11 +84,23 @@ def _restack(sf: torch.Tensor, batches: int, rows: int, k: int, g: int) -> torch
         within = x % 32 * 16 + x % 128 // 32 * 4 if g == 128 else x % 8 * 4
         return x // g * nka * g * 4 + within
 
-    out = torch.zeros(batches * p * nka * 4, dtype=torch.uint8, device=sf.device)
-    out[off(t // rows * p + t % rows)[:, None] + jo] = sf.reshape(-1)[
-        off(t)[:, None] + jo
-    ]
+    src, dst = off(t), off(t // rows * p + t % rows)
+    if inverse:
+        src, dst = dst, src
+    out = torch.zeros(
+        (stacked if inverse else batches * p) * nka * 4,
+        dtype=torch.uint8,
+        device=sf.device,
+    )
+    out[dst[:, None] + jo] = sf.reshape(-1)[src[:, None] + jo]
     return out
+
+
+def _one_device(what: str, a: torch.Tensor, *ts: Optional[torch.Tensor]) -> None:
+    dev = a.device
+    for t in ts:
+        if t is not None and t.device != dev:
+            raise ValueError(what)
 
 
 def _contiguous(*named: Tuple[str, Optional[torch.Tensor]]) -> None:
@@ -90,14 +113,6 @@ def _aligned(t: torch.Tensor, align: int) -> torch.Tensor:
     if not t.is_contiguous() or t.data_ptr() % align:
         t = t.clone(memory_format=torch.contiguous_format)
     return t.reshape(-1)
-
-
-def _route_ints(
-    rows: int, prep_groups: int, r: int, max_blocks: int
-) -> Tuple[int, int, int]:
-    """The int32 sizes of ``_route_rows``' ``meta``, ``rowmap`` and ``workspace``, the last
-    the W4A16 prep's for routing ``prep_groups`` groups (0: no prep routing)."""
-    return 1 + 2 * max_blocks, max_blocks * r, (-(-rows // 2048) + 1) * prep_groups
 
 
 def _prep_routes(groups: int, r: int, device: torch.device) -> bool:
@@ -218,19 +233,19 @@ def _run_fp8(
     groups = int(b.shape[0]) if routed else batches
     if m == 0 or batches == 0 or n == 0 or groups == 0:
         return
-    kp, nka, sf_bstride = _pad(k, 32), -(-k // 128), 0
+    kp, nka, sf_bstride = round_up(k, 32), -(-k // 128), 0
     if mx:
         scale_a, scale_b = _aligned(scale_a, 4), _aligned(scale_b, 16)
         if groups > 1:
-            sf_bstride = _pad(n, 128) * nka * 4
+            sf_bstride = round_up(n, 128) * nka * 4
             if batches > 1 and n % 128:  # each batch's weight scales at a 128-row atom
-                scale_b = _restack(scale_b, batches, n, k, 128)
+                scale_b = _restack(scale_b, batches, n, nka, 128)
     g = (8 if a8x4 else 128) if mx else max(gm, 1)
     # the GEMM's activation offsets are 32-bit: one batch (and g-row atom chunk) per call
     if batches * m * kp > _I32_MAX and (batches > 1 or m > g):
         if mx and batches > 1 and m % g:
-            scale_a = _restack(scale_a, batches, m, k, g)
-        mp, rows = _pad(m, g), max(g, _I32_MAX // kp // g * g)
+            scale_a = _restack(scale_a, batches, m, nka, g)
+        mp, rows = round_up(m, g), max(g, _I32_MAX // kp // g * g)
         for i in range(batches):
             bi = b if (shuffled and not mx) or routed else b[i : i + 1]
             sb = scale_b[i * sf_bstride :] if mx and not routed else scale_b
@@ -261,10 +276,9 @@ def _run_fp8(
         max_blocks = batches + (rows - batches) // r
     # the prep's workspace only when it routes the rows (``_route_rows``)
     prep = (routed or masked_m is not None) and _prep_routes(groups, r, a.device)
-    ints = _route_ints(rows, groups if prep else 0, r, max_blocks)
-    meta, rowmap, workspace = torch.empty(
-        sum(ints), dtype=torch.int32, device=a.device
-    ).split(ints)
+    meta, rowmap, workspace = _route_bufs(
+        a.device, rows, groups if prep else 0, r, max_blocks
+    )
     act = torch.empty((rows, kp), dtype=torch.bfloat16, device=a.device)
     module = _w4a16_moe_sm80_module(None, False, None, False)
     module.prep_fp8(
@@ -289,7 +303,7 @@ def _run_fp8(
     target = (
         out.view(rows, n)
         if direct
-        else torch.empty((rows, _pad(n, 8)), dtype=tdtype, device=a.device)
+        else torch.empty((rows, round_up(n, 8)), dtype=tdtype, device=a.device)
     )
     if not direct and (routed or masked_m is not None):  # rows routed nowhere kept
         target[:, :n].view(batches, m, n).copy_(out)
@@ -317,8 +331,7 @@ def _check(
     """The SM100+ runners' dtype and layout contract for ``names``, with ``a`` ``(batch, M, K)``,
     ``b`` ``(batch, K, N)`` (or the trtllm weight) and ``out`` ``(batch, M, N)`` on one device;
     True: ``b`` is the trtllm backend's prepared weight."""
-    if any(t.device != a.device for t in (b, out, *scales)):
-        raise ValueError("FP8 GEMM operands, scales and output must be on one device")
+    _one_device(_DEV_FP8, a, b, out, *scales)
     if a.dtype not in _FMT or b.dtype not in _FMT:
         raise ValueError(f"FP8 GEMM requires FP8 operands, got {a.dtype} and {b.dtype}")
     k = int(a.shape[2])
@@ -405,10 +418,7 @@ class Sm8xMxfp8Runner(_RowTileRunner):
     def forward(self, inputs, tactic=-1, do_preparation=False, **kwargs):
         a, b, scale_a, scale_b = inputs[:4]
         res = out = inputs[5 if len(inputs) == 7 else 4]
-        if any(t.device != a.device for t in (b, scale_a, scale_b, out)):
-            raise ValueError(
-                "MXFP8 GEMM operands, scales and output must be on one device"
-            )
+        _one_device(_DEV_MXFP8, a, b, scale_a, scale_b, out)
         if a.dim() == 2:
             a, b, out = a[None], b[None], out[None]
         _run_fp8(
@@ -498,8 +508,7 @@ def sm8x_gemm_fp8_nt_groupwise(
     128, K / 128)`` row-major, ``cutile`` K-major scales of exactly those shapes."""
     m, k = (int(x) for x in a.shape)
     n, nka, gm = int(b.shape[0]), -(-k // 128), int(scale_granularity_mnk[0])
-    if any(t.device != a.device for t in (b, a_scale, b_scale, out)):
-        raise ValueError("FP8 GEMM operands, scales and output must be on one device")
+    _one_device(_DEV_FP8, a, b, a_scale, b_scale, out)
     # cutlass reads b in a's dtype, trtllm and cutile take e4m3
     if (
         a.dtype not in _FMT
@@ -578,8 +587,7 @@ def sm8x_group_gemm_fp8_nt_groupwise(
     cum_m, k = int(a.shape[0]), int(a.shape[-1])
     groups, n = int(b.shape[0]), int(b.shape[1])
     nka = -(-k // 128)
-    if any(t.device != a.device for t in (b, a_scale, b_scale, m_indptr, out)):
-        raise ValueError("FP8 GEMM operands, scales and output must be on one device")
+    _one_device(_DEV_FP8, a, b, a_scale, b_scale, m_indptr, out)
     gm, n_g, k_g = (int(x) for x in scale_granularity_mnk)
     if backend == "cutile":
         if scale_major_mode != "K":
@@ -657,13 +665,6 @@ def _run_group_groupwise(
     chosen(inputs=inputs, tactic=tactic)
 
 
-def _grouped_one_device(a: torch.Tensor, *ts: Optional[torch.Tensor]) -> None:
-    if any(t is not None and t.device != a.device for t in ts):
-        raise ValueError(
-            "grouped GEMM operands, scales, alpha, m_indptr and output must be on one device"
-        )
-
-
 def sm8x_grouped_mm_fp8(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -676,7 +677,7 @@ def sm8x_grouped_mm_fp8(
     """``grouped_mm_fp8`` on SM80 / SM86 / SM87: ``alpha * (a @ b[e]^T)`` over cuDNN's MOE
     segments (the starts ``m_indptr[:-1]``, the last segment to ``a.shape[0]``);
     ``use_shuffled_weight``: ``b`` the trtllm MoE weight, its rows in the shuffle."""
-    _grouped_one_device(a, b, m_indptr, alpha, out)
+    _one_device(_DEV_GROUPED, a, b, m_indptr, alpha, out)
     cum_m, k = (int(x) for x in a.shape)
     if k % 16:
         raise ValueError(f"FP8 GEMM requires K % 16 == 0, got K={k}")
@@ -745,8 +746,7 @@ def sm8x_ragged_block_scaled_bmm(
             f"({vec})"
         )
     scales = (b_scale, m_indptr) + (() if a_scale is None else (a_scale,))
-    if any(t.device != a.device for t in (b, *scales)):
-        raise ValueError("FP8 GEMM operands, scales and output must be on one device")
+    _one_device(_DEV_FP8, a, b, *scales)
     if vec % 128 or n % vec or k % vec or out_dtype not in _OUT:
         raise NotImplementedError(
             "ragged_block_scaled_bmm on SM8x requires block scales of a multiple of 128 "
@@ -803,7 +803,7 @@ def _mx_rows(e: torch.Tensor) -> torch.Tensor:
     blocks) of the exponents ``e`` ``[(group,) rows, ceil(K / 128)]``, each group's rows padded
     to a 128-row atom."""
     rows, nka = int(e.shape[-2]), int(e.shape[-1])
-    x = e.new_zeros(*e.shape[:-2], _pad(rows, 128), nka)
+    x = e.new_zeros(*e.shape[:-2], round_up(rows, 128), nka)
     x[..., :rows, :] = e
     x = x.view(-1, 4, 32, nka).permute(0, 3, 2, 1)
     return x[..., None].expand(-1, -1, -1, -1, 4).reshape(-1)
@@ -839,7 +839,9 @@ def _deepgemm_tuning_config(masked: bool) -> TuningConfig:
         return TuningConfig()
     return _row_tuning(
         ConstraintSpec(
-            2, 0, lambda shapes: _pad(shapes[0][0], 128) * -(-shapes[0][1] // 128) * 4
+            2,
+            0,
+            lambda shapes: round_up(shapes[0][0], 128) * -(-shapes[0][1] // 128) * 4,
         ),
         ConstraintSpec(4, 0, lambda shapes: shapes[0][0]),
         ConstraintSpec(5, 0, lambda shapes: shapes[0][0]),
@@ -865,8 +867,7 @@ def sm8x_deepgemm_fp8_nt_groupwise(
     groups, n = int(b.shape[0]), int(b.shape[1])
     if m == 0:
         return
-    if any(t.device != a.device for t in (b, a_scale, b_scale, rows, out)):
-        raise ValueError("FP8 GEMM operands, scales and output must be on one device")
+    _one_device(_DEV_FP8, a, b, a_scale, b_scale, rows, out)
     if recipe is None:  # the SM100 default recipe
         assert a_scale.dtype in (torch.float, torch.int)
         recipe = (1, 128, 128) if b_scale.dtype == torch.float else (1, 1, 128)
@@ -917,10 +918,7 @@ def _run_rows_fp4(
     # the prep routes the rows if it can, else restores them (fmt) as one group
     fits = _prep_routes(groups, r, a.device)
     prep_groups = groups if fits else (0 if fmt is None else 1)
-    ints = _route_ints(rows, prep_groups, r, max_blocks)
-    meta, rowmap, workspace = torch.empty(
-        sum(ints), dtype=torch.int32, device=a.device
-    ).split(ints)
+    meta, rowmap, workspace = _route_bufs(a.device, rows, prep_groups, r, max_blocks)
     rowmap.fill_(-1)  # gathered whole below: the unrouted blocks' rows too
     module = _w4a16_moe_sm80_module(None, False, None, False)
     asf = _aligned(a_scale.view(torch.uint8), 4)
@@ -985,7 +983,8 @@ def _rows_tuning_config(sf_div: int) -> TuningConfig:
         ConstraintSpec(
             2,
             0,
-            lambda s: _pad(s[0][0] + 127 * s[1][0], 128) * _pad(s[0][1] // sf_div, 4),
+            lambda s: round_up(s[0][0] + 127 * s[1][0], 128)
+            * round_up(s[0][1] // sf_div, 4),
         ),
         ConstraintSpec(8, 0, lambda s: s[0][0]),
     )
@@ -1022,10 +1021,7 @@ def sm8x_group_gemm_mxfp8_mxfp4_nt_groupwise(
     where the SM100 kernel reads them: ``b_scale`` group ``i``'s 128x4 at ``i pad(N, 128)``
     rows, ``a_scale`` group ``i``'s rows from ``(m_indptr[i] + 127 i) // 128 * 128``."""
     cum_m, groups = int(a.shape[0]), int(b.shape[0])
-    if any(t.device != a.device for t in (b, a_scale, b_scale, m_indptr, out)):
-        raise ValueError(
-            "MXFP4 group GEMM operands, scales and output must be on one device"
-        )
+    _one_device(_DEV_MXFP4_GROUP, a, b, a_scale, b_scale, m_indptr, out)
     if cum_m == 0 or groups == 0:
         return
     need = (cum_m + 127 * groups) // 128 * 128 * -(-int(a.shape[1]) // 128) * 4
@@ -1093,10 +1089,7 @@ def sm8x_masked_scaled_bmm(
     )  # fmt: skip
     if masked_m.numel() != q:
         raise ValueError(f"masked_m must have the same number of elements as Q ({q})")
-    if any(t.device != a.device for t in (b, a_scale, b_scale, masked_m)):
-        raise ValueError(
-            "Scaled BMM operands, scales and masked_m must be on one device"
-        )
+    _one_device(_DEV_BMM_MASKED, a, b, a_scale, b_scale, masked_m)
     masked_m = masked_m.reshape(-1)
     if block_scale_type not in ("nvfp4", "mxfp4", "mxfp8", "mixed"):
         raise ValueError(f"Invalid block scale type: {block_scale_type}")
@@ -1179,10 +1172,7 @@ def sm8x_ragged_scaled_bmm(
     if m_indptr.numel() != q + 1:
         raise ValueError(f"m_indptr must have Q+1 ({q + 1}) elements")
     gss = [t for t in (a_global_scale, b_global_scale) if t is not None]
-    if any(t.device != a.device for t in (b, a_scale, b_scale, m_indptr, *gss)):
-        raise ValueError(
-            "Scaled BMM operands, scales and m_indptr must be on one device"
-        )
+    _one_device(_DEV_BMM_INDPTR, a, b, a_scale, b_scale, m_indptr, *gss)
     m_indptr = m_indptr.reshape(-1)
     vec = 16 if block_scale_type == "nvfp4" else 32
     q_sb, rnb, rkb, n2, k256b = b_scale.shape
@@ -1244,14 +1234,14 @@ def _grouped_mm_rows(
     """The output and cuDNN's MOE segment boundaries (the starts ``m_indptr[:-1]``, the last
     segment to ``a.shape[0]``, nondecreasing; None: nothing to compute) of the block-scaled
     ``grouped_mm`` after the scales' size check (128x4-swizzled, ``vec``-element blocks)."""
-    _grouped_one_device(a, b, a_descale, b_descale, m_indptr, out)
+    _one_device(_DEV_GROUPED, a, b, a_descale, b_descale, m_indptr, out)
     cum_m, (groups, n) = int(a.shape[0]), (int(x) for x in b.shape[:2])
     if k % 32:
         raise ValueError(f"block-scaled grouped GEMM requires K % 32 == 0, got K={k}")
-    per_row = _pad(k // vec, 4)
+    per_row = round_up(k // vec, 4)
     if (
-        a_descale.numel() < _pad(cum_m, 128) * per_row
-        or b_descale.numel() < groups * _pad(n, 128) * per_row
+        a_descale.numel() < round_up(cum_m, 128) * per_row
+        or b_descale.numel() < groups * round_up(n, 128) * per_row
     ):
         raise ValueError(
             "a_descale and b_descale must hold the 128x4-swizzled scales of a and of "
@@ -1310,7 +1300,7 @@ def sm8x_grouped_mm_fp4(
     """``grouped_mm_fp4`` on SM8x (``block_size`` 16: NVFP4, 32: MXFP4): ``alpha * (a @
     b[e]^T)`` over cuDNN's MOE segments, the rows before ``m_indptr[0]`` unwritten; an FP8
     ``a`` (MXFP8, its E8M0 scales 128x4-swizzled like FP4's) runs against MXFP4 weights."""
-    _grouped_one_device(a, alpha)
+    _one_device(_DEV_GROUPED, a, alpha)
     fp8_a = a.dtype in _FMT
     if fp8_a and block_size != 32:
         raise ValueError("an FP8 a runs against MXFP4 weights only (block_size 32)")
@@ -1346,7 +1336,7 @@ def _run_16(
     """``out = alpha * (a @ b.T) + bias``: ``a`` ``(M, K)`` BF16 or FP16, ``b`` ``(N, K)`` E4M3,
     ``bias`` ``(N,)`` of ``a``'s type or None, ``out`` ``(M, N)``, contiguous."""
     m, k = (int(x) for x in a.shape)
-    n, kp = int(b.shape[0]), _pad(k, 32)
+    n, kp = int(b.shape[0]), round_up(k, 32)
     rows = _I32_MAX // kp  # the GEMM's activation offsets are 32-bit
     if m > rows:
         for r0 in range(0, m, rows):

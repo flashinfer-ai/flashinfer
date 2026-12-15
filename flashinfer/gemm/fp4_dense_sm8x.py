@@ -47,7 +47,7 @@ from ..quantization.nvfp4_quantization_utils import (
     NVFP44Over6Config,
     resolve_nvfp4_4over6,
 )
-from ..utils import get_compute_capability, get_device_sm_count
+from ..utils import get_compute_capability, get_device_sm_count, round_up
 
 # (row tile, GEMM2 variant) of the MoE tactics, GEMM1's variant dropped
 _TACTICS = tuple(dict.fromkeys((r, g2) for r, _, g2 in W4A16_SM80_TACTICS))
@@ -78,10 +78,6 @@ def _ones(device: torch.device) -> torch.Tensor:
     return value
 
 
-def _pad(x: int, y: int) -> int:
-    return -(-x // y) * y
-
-
 def _bytes(t: torch.Tensor) -> torch.Tensor:
     return t if t.dtype == torch.uint8 else t.view(torch.uint8)
 
@@ -90,7 +86,7 @@ def _gemm_target(out: torch.Tensor, m: int, n: int) -> torch.Tensor:
     """``out`` if the GEMM can write it (N % 8 == 0, contiguous, 16 B aligned), else a pad."""
     if n % 8 == 0 and out.is_contiguous() and out.data_ptr() % 16 == 0:
         return out
-    return torch.empty((m, _pad(n, 8)), dtype=out.dtype, device=out.device)
+    return torch.empty((m, round_up(n, 8)), dtype=out.dtype, device=out.device)
 
 
 def _flat_bytes(t: torch.Tensor) -> torch.Tensor:
@@ -228,7 +224,7 @@ def _unswizzle(b_descale: torch.Tensor, n: int, k_sf: int) -> torch.Tensor:
     """Linear ``(N, K_sf)`` uint8 scales of a 128x4-swizzled buffer (1-D, 2-D or the 6-D view)."""
     from .gemm_bf16_fp4 import _unswizzle_sf_128x4
 
-    nbytes = _pad(n, 128) * _pad(k_sf, 4)
+    nbytes = round_up(n, 128) * round_up(k_sf, 4)
     flat = _flat_bytes(b_descale)
     if flat.numel() < nbytes:
         raise ValueError(
@@ -392,6 +388,15 @@ def _out_module(dtype: torch.dtype):
     return gen_w4a16_moe_sm80_module(out=out).build_and_load()
 
 
+def _route_bufs(
+    device: torch.device, rows: int, prep_groups: int, r: int, max_blocks: int
+) -> Tuple[torch.Tensor, ...]:
+    """The int32 ``meta``, ``rowmap`` and ``workspace`` of ``_route_rows`` (the last the W4A16
+    prep's for routing ``prep_groups`` groups; 0: no prep routing), one allocation."""
+    ints = 1 + 2 * max_blocks, max_blocks * r, (-(-rows // 2048) + 1) * prep_groups
+    return torch.empty(sum(ints), dtype=torch.int32, device=device).split(ints)
+
+
 def _run(
     a: torch.Tensor,
     rec: torch.Tensor,
@@ -405,10 +410,7 @@ def _run(
     r, g2 = tactic
     m, k = int(a.shape[0]), int(a.shape[1])
     max_blocks = -(-m // r)
-    ints = (1 + 2 * max_blocks, max_blocks * r, -(-m // 2048) + 1)
-    meta, rowmap, workspace = torch.empty(
-        sum(ints), dtype=torch.int32, device=a.device
-    ).split_with_sizes(ints)
+    meta, rowmap, workspace = _route_bufs(a.device, m, 1, r, max_blocks)
     topk_ids = torch.zeros((m, 1), dtype=torch.int32, device=a.device)
     module = _w4a16_moe_sm80_module(None, False, None, False)
     # the BF16 module's prep; an FP16 or FP32 output takes that output module's GEMM2
@@ -729,7 +731,9 @@ def _row_tuning(*constraints: ConstraintSpec) -> TuningConfig:
 @functools.cache
 def _nvfp4_svdquant_tuning() -> TuningConfig:
     return _row_tuning(
-        ConstraintSpec(2, 0, lambda s: _pad(s[0][0], 128) * _pad(s[0][1] // 8, 4)),
+        ConstraintSpec(
+            2, 0, lambda s: round_up(s[0][0], 128) * round_up(s[0][1] // 8, 4)
+        ),
         ConstraintSpec(6, 0, lambda s: s[0][0]),
     )
 
@@ -776,17 +780,12 @@ def _quantize_a_module(dtype: torch.dtype, f16_acc: bool, nvfp4_4over6_config):
     """The module whose dense prep quantizes a 16-bit ``a`` under ``nvfp4_4over6_config``
     (fp4_quantize's software converter) and restores it: the FP16 or BF16 module, or with
     ``f16_acc`` the FP16-accumulate one (for BF16: restores ``a`` to FP16, writes BF16)."""
-    if dtype == torch.float16:
-        if f16_acc:
-            return _f16acc_module(nvfp4_4over6_config)
-        return gen_w4a16_moe_sm80_module(
-            nvfp4_4over6_config, False, None, True
-        ).build_and_load()
-    if f16_acc:
-        return gen_w4a16_moe_sm80_module(
-            nvfp4_4over6_config, False, None, "acc_bf16"
-        ).build_and_load()
-    return gen_w4a16_moe_sm80_module(nvfp4_4over6_config).build_and_load()
+    if dtype == torch.float16 and f16_acc:
+        return _f16acc_module(nvfp4_4over6_config)
+    f16 = True if dtype == torch.float16 else ("acc_bf16" if f16_acc else False)
+    return gen_w4a16_moe_sm80_module(
+        nvfp4_4over6_config, False, None, f16
+    ).build_and_load()
 
 
 class Sm8xMmFp4QuantizeARunner(Sm8xMmFp4Runner):

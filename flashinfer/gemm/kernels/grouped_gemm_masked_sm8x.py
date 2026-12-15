@@ -10,21 +10,17 @@ import cutlass
 import cutlass.cute as cute
 import torch
 
-from ...cute_dsl.utils import cutlass_to_torch_dtype
+from ...cute_dsl.utils import ceil_div, cutlass_to_torch_dtype
 from ...tllm_enums import ActivationType
 from .grouped_gemm_masked_blackwell import (
     Sm100BlockScaledPersistentDenseGemmKernel,
     atomic_add_release_global,
 )
-from ..fp4_dense_sm8x import _pad
-from ..fp8_gemm_sm8x import _OUT, _tuned_mxfp8, _tuned_rows_fp4
+from ...utils import round_up
+from ..fp8_gemm_sm8x import _OUT, _restack, _tuned_mxfp8, _tuned_rows_fp4
 
 _SAT = {torch.float8_e4m3fn: 448.0, torch.float8_e5m2: 57344.0}
 _NAME = "grouped_gemm_nt_masked_sm8x"
-
-
-def _cdiv(a: int, b: int) -> int:
-    return (a + b - 1) // b
 
 
 def _at(t: torch.Tensor, dtype: torch.dtype, shape: Tuple[int, ...]) -> torch.Tensor:
@@ -34,24 +30,6 @@ def _at(t: torch.Tensor, dtype: torch.dtype, shape: Tuple[int, ...]) -> torch.Te
     return torch.empty(0, dtype=dtype, device=t.device).set_(
         t.untyped_storage(), offset, shape
     )
-
-
-def _unstack(sf: torch.Tensor, batches: int, rows: int, nka: int) -> torch.Tensor:
-    """``_restack``'s inverse: the 128x4-swizzled scales of ``batches`` operands, each at a
-    128-row atom, as those of their ``batches * rows`` rows stacked."""
-    p = _pad(rows, 128)
-    t = torch.arange(batches * rows, device=sf.device)
-    j = torch.arange(nka * 4, device=sf.device)
-    jo = j // 4 * 512 + j % 4
-
-    def off(x: torch.Tensor) -> torch.Tensor:
-        return x // 128 * nka * 512 + x % 32 * 16 + x % 128 // 32 * 4
-
-    out = torch.zeros(
-        _pad(batches * rows, 128) * nka * 4, dtype=torch.uint8, device=sf.device
-    )
-    out[off(t)[:, None] + jo] = sf[off(t // rows * p + t % rows)[:, None] + jo]
-    return out
 
 
 def _masked_store(dst: torch.Tensor, val: torch.Tensor, keep: torch.Tensor) -> None:
@@ -172,12 +150,12 @@ def sm8x_get_cute_dsl_compiled_masked_gemm_kernel(
         torch.float32 if alpha_dtype is None else cutlass_to_torch_dtype(alpha_dtype)
     )
     c_n = n // 2 if gated else n
-    kb, rk = (k // 2 if fp4 else k), _cdiv(_cdiv(k, sf_vec_size), 4)
+    kb, rk = (k // 2 if fp4 else k), ceil_div(ceil_div(k, sf_vec_size), 4)
     big, small = (n, m) if is_swap_ab else (m, n)  # the rows masked (tokens), weights'
     cm, cn = cluster_shape_mn
     cta_m = mma_tiler_mn[0] // (2 if mma_tiler_mn[0] == 256 else 1)
     cta_n = mma_tiler_mn[1] // (2 if gated else 1)
-    tiles = l * _cdiv(_cdiv(m, cta_m), cm) * _cdiv(_cdiv(c_n, cta_n), cn)
+    tiles = l * ceil_div(ceil_div(m, cta_m), cm) * ceil_div(ceil_div(c_n, cta_n), cn)
     nl = l  # the problem's experts (``_run`` takes a range of them)
 
     def tensor_api(
@@ -249,8 +227,8 @@ def sm8x_get_cute_dsl_compiled_masked_gemm_kernel(
         B = _at(b, ab_t, (nl, n, kb) if b_major == "k" else (nl, kb, n))[sl]
         A = A if a_major == "k" else A.transpose(1, 2).contiguous()
         B = B if b_major == "k" else B.transpose(1, 2).contiguous()
-        sa = _at(sfa, torch.uint8, (nl, _pad(m, 128) * rk * 4))[sl].reshape(-1)
-        sb = _at(sfb, torch.uint8, (nl, _pad(n, 128) * rk * 4))[sl].reshape(-1)
+        sa = _at(sfa, torch.uint8, (nl, round_up(m, 128) * rk * 4))[sl].reshape(-1)
+        sb = _at(sfb, torch.uint8, (nl, round_up(n, 128) * rk * 4))[sl].reshape(-1)
         (tok, s_tok), (wt, s_wt) = (
             ((B, sb), (A, sa)) if is_swap_ab else ((A, sa), (B, sb))
         )
@@ -267,8 +245,16 @@ def sm8x_get_cute_dsl_compiled_masked_gemm_kernel(
         def gemm(dst: torch.Tensor, scale: Optional[torch.Tensor]) -> None:
             """``dst`` (masked rows) ``= scale (tok @ wt^T)``, ``scale`` FP4 only."""
             if not fp4:
-                st = _unstack(s_tok, l, big, rk) if big % 128 and l > 1 else s_tok
-                sw = _unstack(s_wt, l, small, rk) if small % 128 and l > 1 else s_wt
+                st = (
+                    _restack(s_tok, l, big, rk, 128, inverse=True)
+                    if big % 128 and l > 1
+                    else s_tok
+                )
+                sw = (
+                    _restack(s_wt, l, small, rk, 128, inverse=True)
+                    if small % 128 and l > 1
+                    else s_wt
+                )
                 _tuned_mxfp8(_NAME, True, [tok, wt, st, sw, mm, dst])
                 return
             fmt = 0 if sf_dtype == cutlass.Float8E4M3FN else 5
@@ -278,13 +264,13 @@ def sm8x_get_cute_dsl_compiled_masked_gemm_kernel(
                 w = torch.cat([w.reshape(-1, 8), torch.zeros_like(w).view(-1, 8)], 1)
                 x, w = x.view(l * big, 2 * kb), w.view(l, small, 2 * kb)
             st = (
-                _unstack(s_tok, l, big, rk)
+                _restack(s_tok, l, big, rk, 128, inverse=True)
                 if not fmt and big % 128 and l > 1
                 else s_tok
             )
             starts = torch.arange(l, device=dev) * big
             asf_off = torch.arange(l, dtype=torch.int32, device=dev) * (
-                (_pad(big, 128) - big) if fmt else 0
+                (round_up(big, 128) - big) if fmt else 0
             )
             o2 = dst if dst.is_contiguous() else dst.contiguous()
             _tuned_rows_fp4(
@@ -344,7 +330,7 @@ def sm8x_get_cute_dsl_compiled_masked_gemm_kernel(
             v.contiguous(), mm, _at(gsf, torch.float32, (nl,))[sl], nvfp4_4over6=None
         )
         _masked_store(out, q.permute(2, 0, 1).view(torch.uint8), keep)
-        rm, rkc = _cdiv(m, 128), _cdiv(c_n, 64)
+        rm, rkc = ceil_div(m, 128), ceil_div(c_n, 64)
         osf = _at(out_scale, torch.uint8, (nl, rm, rkc, 32, 4, 4))[sl]
         row = (  # (rm, 32, 4): the 128x4 atom's row rmi * 128 + r4 * 32 + r32
             torch.arange(rm, device=dev).view(rm, 1, 1) * 128
