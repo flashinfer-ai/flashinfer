@@ -21,7 +21,7 @@ whose rank count equals the launch world size, then run it in its own torchrun
 session:
 
     CAKE_SM120_MEGAMOE_FIXTURE_DIR=/path/to/fixture torchrun --nproc_per_node=4 \
-        -m pytest tests/moe_ep/test_sm120_w4a8_cake_fixture.py -m "gpu_4 and arch_sm120" -v
+        -m pytest tests/moe_ep/test_sm120_w4a8_cake_fixture.py -m "gpu_resources and arch_sm120" -v
 
 The fixture stores the weights in the *kernel* layout (gate/up rows interleaved
 by 8, UE8M0 scales packed four K-blocks per word).  The test rebuilds the
@@ -124,7 +124,7 @@ def _canonical_from_kernel_layout(fx: dict, device: torch.device, local: int):
 
 
 @pytest.mark.arch_sm120
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.parametrize(
     "variant",
     [

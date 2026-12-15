@@ -699,7 +699,7 @@ def _expand_key_files(paths: tuple) -> tuple:
     return tuple(set(files) | set(initializers))
 
 
-def _source_key_path(path: str) -> str:
+def _source_label(path: str) -> str:
     """Use a stable package identity while keeping external paths distinct."""
     try:
         relative = Path(path).resolve().relative_to(_PACKAGE_DIR)
@@ -717,11 +717,11 @@ def _source_key_path(path: str) -> str:
 def _hash_source_files(paths: tuple) -> str:
     files, initializers = _key_sources(paths)
     sha = hashlib.sha256()
-    for path in sorted(files, key=_source_key_path):
-        sha.update(_source_key_path(path).encode())
+    for path in sorted(files, key=_source_label):
+        sha.update(_source_label(path).encode())
         with open(path, "rb") as f:
             sha.update(f.read())
-    for path in sorted(initializers, key=_source_key_path):
-        sha.update(f"{_source_key_path(path)} (initializer)".encode())
+    for path in sorted(initializers, key=_source_label):
+        sha.update(f"{_source_label(path)} (initializer)".encode())
         sha.update(_initializer_digest(Path(path), initializers[path]).encode())
     return sha.hexdigest()

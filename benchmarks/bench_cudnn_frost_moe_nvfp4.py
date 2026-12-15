@@ -529,6 +529,11 @@ def discover_original(arch, quant, activation, exclude=()):
         # Frost is measured separately against the competing backend pool.
         if runner_cls.backend_key.startswith("cudnn_frost_"):
             continue
+        # The batch-invariant backends are opt-in classes with their own arithmetic
+        # (named explicitly, never a default candidate), not members of this
+        # cross-validated pool.
+        if runner_cls.backend_key.startswith("batch_invariant_"):
+            continue
         supported_acts = (
             runner_cls.supported_activation_classes_by_quant.get(quant.pair, ())
             if runner_cls.supported_activation_classes_by_quant

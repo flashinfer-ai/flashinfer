@@ -416,8 +416,8 @@ template <int BLOCK_SIZE, int EXPERTS_PER_TOKEN, int LOG2_NUM_EXPERTS>
 __global__ void fusedBuildExpertMapsSortFirstTokenKernel(
     int const* const token_selected_experts, int* const permuted_row_to_unpermuted_row,
     int* const unpermuted_row_to_permuted_row, int64_t* const expert_first_token_offset,
-    int64_t const num_tokens, int const experts_per_token, int const start_expert,
-    int const end_expert, int const num_experts_per_node) {
+    int64_t const num_tokens, int const* num_active_tokens_ptr, int const experts_per_token,
+    int const start_expert, int const end_expert, int const num_experts_per_node) {
   // Only using block wise collective so we can only have one block
   assert(gridDim.x == 1);
 
@@ -426,8 +426,6 @@ __global__ void fusedBuildExpertMapsSortFirstTokenKernel(
   assert(num_experts_per_node <= (1 << LOG2_NUM_EXPERTS));
 
   int const token = blockIdx.x * BLOCK_SIZE + threadIdx.x;
-
-  bool is_valid_token = token < num_tokens;
 
   // This is the masked expert id for this token
   int local_token_selected_experts[EXPERTS_PER_TOKEN];
@@ -438,6 +436,15 @@ __global__ void fusedBuildExpertMapsSortFirstTokenKernel(
 #if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
   cudaGridDependencySynchronize();
 #endif
+
+  // Tokens at or beyond the device count carry no routing; their ids may be stale. The count is
+  // written by an earlier kernel, so it is read after the PDL wait like every other input.
+  int64_t const num_live_tokens =
+      num_active_tokens_ptr == nullptr
+          ? num_tokens
+          : max(static_cast<int64_t>(0),
+                min(num_tokens, static_cast<int64_t>(*num_active_tokens_ptr)));
+  bool is_valid_token = token < num_live_tokens;
 
 // build expert map
 // we need to populate expert ids for all threads, even if there are
@@ -504,8 +511,9 @@ template <int BLOCK_SIZE, int EXPERTS_PER_TOKEN, int LOG2_NUM_EXPERTS>
 bool fusedBuildExpertMapsSortFirstTokenDispatch(
     int const* token_selected_experts, int* permuted_row_to_unpermuted_row,
     int* unpermuted_row_to_permuted_row, int64_t* expert_first_token_offset,
-    int64_t const num_tokens, int const num_experts_per_node, int const experts_per_token,
-    int const start_expert, int const end_expert, bool enable_pdl, cudaStream_t stream) {
+    int64_t const num_tokens, int const* num_active_tokens_ptr, int const num_experts_per_node,
+    int const experts_per_token, int const start_expert, int const end_expert, bool enable_pdl,
+    cudaStream_t stream) {
   TLLM_CHECK_WITH_INFO(num_experts_per_node == (end_expert - start_expert),
                        "num_experts_per_node must be equal to end_expert - start_expert");
   int const threads = BLOCK_SIZE;
@@ -543,10 +551,10 @@ bool fusedBuildExpertMapsSortFirstTokenDispatch(
 
   check_cuda_error(
       cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shared_size));
-  check_cuda_error(
-      cudaLaunchKernelEx(&config, kernel, token_selected_experts, permuted_row_to_unpermuted_row,
-                         unpermuted_row_to_permuted_row, expert_first_token_offset, num_tokens,
-                         experts_per_token, start_expert, end_expert, num_experts_per_node));
+  check_cuda_error(cudaLaunchKernelEx(
+      &config, kernel, token_selected_experts, permuted_row_to_unpermuted_row,
+      unpermuted_row_to_permuted_row, expert_first_token_offset, num_tokens, num_active_tokens_ptr,
+      experts_per_token, start_expert, end_expert, num_experts_per_node));
 
   return true;
 }
@@ -555,8 +563,9 @@ template <int EXPERTS_PER_TOKEN, int LOG2_NUM_EXPERTS>
 bool fusedBuildExpertMapsSortFirstTokenBlockSize(
     int const* token_selected_experts, int* permuted_row_to_unpermuted_row,
     int* unpermuted_row_to_permuted_row, int64_t* expert_first_token_offset,
-    int64_t const num_tokens, int const num_experts_per_node, int const experts_per_token,
-    int const start_expert, int const end_expert, bool enable_pdl, cudaStream_t stream) {
+    int64_t const num_tokens, int const* num_active_tokens_ptr, int const num_experts_per_node,
+    int const experts_per_token, int const start_expert, int const end_expert, bool enable_pdl,
+    cudaStream_t stream) {
   int const block_size = num_tokens;
   if (num_tokens > 256) {
     TLLM_LOG_TRACE(
@@ -576,16 +585,17 @@ bool fusedBuildExpertMapsSortFirstTokenBlockSize(
 
   return func(token_selected_experts, permuted_row_to_unpermuted_row,
               unpermuted_row_to_permuted_row, expert_first_token_offset, num_tokens,
-              num_experts_per_node, experts_per_token, start_expert, end_expert, enable_pdl,
-              stream);
+              num_active_tokens_ptr, num_experts_per_node, experts_per_token, start_expert,
+              end_expert, enable_pdl, stream);
 }
 
 template <int LOG2_NUM_EXPERTS>
 bool fusedBuildExpertMapsSortFirstTokenBlockSize(
     int const* token_selected_experts, int* permuted_row_to_unpermuted_row,
     int* unpermuted_row_to_permuted_row, int64_t* expert_first_token_offset,
-    int64_t const num_tokens, int const num_experts_per_node, int const experts_per_token,
-    int const start_expert, int const end_expert, bool enable_pdl, cudaStream_t stream) {
+    int64_t const num_tokens, int const* num_active_tokens_ptr, int const num_experts_per_node,
+    int const experts_per_token, int const start_expert, int const end_expert, bool enable_pdl,
+    cudaStream_t stream) {
   auto func = &fusedBuildExpertMapsSortFirstTokenBlockSize<1, LOG2_NUM_EXPERTS>;
   switch (experts_per_token) {
     case 1: {
@@ -616,15 +626,18 @@ bool fusedBuildExpertMapsSortFirstTokenBlockSize(
   }
   return func(token_selected_experts, permuted_row_to_unpermuted_row,
               unpermuted_row_to_permuted_row, expert_first_token_offset, num_tokens,
-              num_experts_per_node, experts_per_token, start_expert, end_expert, enable_pdl,
-              stream);
+              num_active_tokens_ptr, num_experts_per_node, experts_per_token, start_expert,
+              end_expert, enable_pdl, stream);
 }
 
-bool fusedBuildExpertMapsSortFirstToken(
-    int const* token_selected_experts, int* permuted_row_to_unpermuted_row,
-    int* unpermuted_row_to_permuted_row, int64_t* expert_first_token_offset,
-    int64_t const num_tokens, int const num_experts_per_node, int const experts_per_token,
-    int const start_expert, int const end_expert, bool enable_pdl, cudaStream_t stream) {
+bool fusedBuildExpertMapsSortFirstToken(int const* token_selected_experts,
+                                        int* permuted_row_to_unpermuted_row,
+                                        int* unpermuted_row_to_permuted_row,
+                                        int64_t* expert_first_token_offset,
+                                        int64_t const num_tokens, int const* num_active_tokens_ptr,
+                                        int const num_experts_per_node, int const experts_per_token,
+                                        int const start_expert, int const end_expert,
+                                        bool enable_pdl, cudaStream_t stream) {
   // We need enough bits to represent [0, num_experts_per_node+1] (inclusive) i.e.
   // num_experts_per_node + 2 values This is floor(log2(num_experts_per_node+1)) + 1
   int expert_log = static_cast<int>(log2(num_experts_per_node + 1)) + 1;
@@ -641,8 +654,8 @@ bool fusedBuildExpertMapsSortFirstToken(
 
     return funcs[expert_log - 1](token_selected_experts, permuted_row_to_unpermuted_row,
                                  unpermuted_row_to_permuted_row, expert_first_token_offset,
-                                 num_tokens, num_experts_per_node, experts_per_token, start_expert,
-                                 end_expert, enable_pdl, stream);
+                                 num_tokens, num_active_tokens_ptr, num_experts_per_node,
+                                 experts_per_token, start_expert, end_expert, enable_pdl, stream);
   }
   TLLM_LOG_TRACE("Experts per node %d does not have supported fused moe prologues",
                  num_experts_per_node);
@@ -661,12 +674,10 @@ int64_t computeNumTokensPerBlock(int64_t const num_tokens, int64_t const num_exp
 }
 
 template <int kNumTokensPerBlock>
-__global__ void blockExpertPrefixSumKernel(int const* token_selected_experts,
-                                           int* blocked_expert_counts,
-                                           int* blocked_row_to_unpermuted_row,
-                                           int64_t const num_tokens,
-                                           int64_t const num_experts_per_token,
-                                           int const start_expert_id) {
+__global__ void blockExpertPrefixSumKernel(
+    int const* token_selected_experts, int* blocked_expert_counts,
+    int* blocked_row_to_unpermuted_row, int64_t const num_tokens, int const* num_active_tokens_ptr,
+    int64_t const num_experts_per_token, int const start_expert_id) {
   using BlockScan = cub::BlockScan<int, kNumTokensPerBlock>;
   __shared__ typename BlockScan::TempStorage temp_storage;
 
@@ -680,8 +691,15 @@ __global__ void blockExpertPrefixSumKernel(int const* token_selected_experts,
   cudaGridDependencySynchronize();
 #endif
 
+  // Tokens at or beyond the device count carry no routing; their ids may be stale. The count is
+  // written by an earlier kernel, so it is read after the PDL wait like every other input.
+  int64_t const num_live_tokens =
+      num_active_tokens_ptr == nullptr
+          ? num_tokens
+          : max(static_cast<int64_t>(0),
+                min(num_tokens, static_cast<int64_t>(*num_active_tokens_ptr)));
   int expanded_token_id = -1;
-  if (token_id < num_tokens) {
+  if (token_id < num_live_tokens) {
     for (int i = 0; i < num_experts_per_token; i++) {
       // TODO(enweiz): Fix uncoalesced access with shared memory.
       int const expert_id =
@@ -712,9 +730,10 @@ __global__ void blockExpertPrefixSumKernel(int const* token_selected_experts,
 
 void blockExpertPrefixSum(int const* token_selected_experts, int* blocked_expert_counts,
                           int* blocked_row_to_unpermuted_row, int64_t const num_tokens,
-                          int64_t const num_experts_per_node, int64_t const num_experts_per_token,
-                          int64_t const num_tokens_per_block, int64_t const num_blocks_per_seq,
-                          int const start_expert_id, bool enable_pdl, cudaStream_t stream) {
+                          int const* num_active_tokens_ptr, int64_t const num_experts_per_node,
+                          int64_t const num_experts_per_token, int64_t const num_tokens_per_block,
+                          int64_t const num_blocks_per_seq, int const start_expert_id,
+                          bool enable_pdl, cudaStream_t stream) {
   dim3 const blocks(num_experts_per_node, num_blocks_per_seq);
   dim3 const threads(num_tokens_per_block);
 
@@ -742,8 +761,8 @@ void blockExpertPrefixSum(int const* token_selected_experts, int* blocked_expert
     func = blockExpertPrefixSumKernel<512>;
   }
   cudaLaunchKernelEx(&config, func, token_selected_experts, blocked_expert_counts,
-                     blocked_row_to_unpermuted_row, num_tokens, num_experts_per_token,
-                     start_expert_id);
+                     blocked_row_to_unpermuted_row, num_tokens, num_active_tokens_ptr,
+                     num_experts_per_token, start_expert_id);
 }
 
 template <int kNumThreadsPerBlock>
@@ -966,16 +985,17 @@ void threeStepBuildExpertMapsSortFirstToken(
     int* permuted_row_to_unpermuted_row, int* unpermuted_row_to_permuted_row,
     int64_t* expert_first_token_offset, int* blocked_expert_counts,
     int* blocked_expert_counts_cumsum, int* blocked_row_to_unpermuted_row, int64_t const num_tokens,
-    int64_t const num_experts_per_node, int64_t const num_experts_per_token,
-    int const start_expert_id, bool enable_pdl, cudaStream_t stream) {
+    int const* num_active_tokens_ptr, int64_t const num_experts_per_node,
+    int64_t const num_experts_per_token, int const start_expert_id, bool enable_pdl,
+    cudaStream_t stream) {
   int64_t const num_tokens_per_block = computeNumTokensPerBlock(num_tokens, num_experts_per_node);
   int64_t const num_blocks_per_seq =
       tensorrt_llm::common::ceilDiv(num_tokens, num_tokens_per_block);
 
   blockExpertPrefixSum(token_selected_experts, blocked_expert_counts, blocked_row_to_unpermuted_row,
-                       num_tokens, num_experts_per_node, num_experts_per_token,
-                       num_tokens_per_block, num_blocks_per_seq, start_expert_id, enable_pdl,
-                       stream);
+                       num_tokens, num_active_tokens_ptr, num_experts_per_node,
+                       num_experts_per_token, num_tokens_per_block, num_blocks_per_seq,
+                       start_expert_id, enable_pdl, stream);
   sync_check_cuda_error(stream);
 
   globalExpertPrefixSum(blocked_expert_counts, blocked_expert_counts_cumsum,
@@ -1141,7 +1161,7 @@ __device__ void writeSF(int64_t num_tokens_before_expert, int64_t expert_id,
                         int64_t num_cols,
                         TmaWarpSpecializedGroupedGemmInput::ElementSF* act_sf_flat,
                         TmaWarpSpecializedGroupedGemmInput::ElementSF const* input_sf,
-                        bool const swizzled_input_sf = true) {
+                        bool const swizzled_input_sf = true, int64_t const input_num_cols = 0) {
   static constexpr int NumThreadsPerSF = VecSize / ElementsPerThread;
 
   // We need to offset into the scaling factors for just this expert
@@ -1175,7 +1195,8 @@ __device__ void writeSF(int64_t num_tokens_before_expert, int64_t expert_id,
             cvt_quant_get_sf_out_offset<TmaWarpSpecializedGroupedGemmInput::ElementSF,
                                         NumThreadsPerSF>(
                 std::nullopt /* batchIdx */, source_token_id, elem_idx, std::nullopt /* numRows */,
-                num_cols / VecSize,
+                // A LINEAR row has no K padding: its stride is the input's own column count.
+                (input_num_cols ? input_num_cols : num_cols) / VecSize,
                 const_cast<TmaWarpSpecializedGroupedGemmInput::ElementSF*>(input_sf),
                 QuantizationSFLayout::LINEAR);
         *sf_out = *sf_in;
@@ -1567,6 +1588,12 @@ __host__ __device__ constexpr static U arrayConvert(T const& input) {
 
 constexpr static int EXPAND_THREADS_PER_BLOCK = 256;
 
+// Pre-quantized NVFP4 row expansion: FP4 values in one 16-byte vector, and the scale factors (SFs)
+// of one K group of the 128x4 swizzled SF atom (these 4 SFs are contiguous, so one 4-byte access
+// moves a group).
+constexpr static int kFp4ElemsPerVec = 32;
+constexpr static int kSfsPerGroup = 4;
+
 template <class InputActivationsType, class ExpandedActivationsType,
           TmaWarpSpecializedGroupedGemmInput::FpXBlockScalingType BlockScalingType,
           bool PRE_QUANT_AWQ, bool DISABLE_FP4_QUANT_FAST_MATH = false,
@@ -1602,11 +1629,11 @@ __global__ void expandInputRowsKernel(
       std::is_same_v<ExpandedActivationsType, Fp4Type> &&
       BlockScalingType == TmaWarpSpecializedGroupedGemmInput::FpXBlockScalingType::NVFP4 &&
       !PRE_QUANT_AWQ;
-  constexpr bool is_nvfp4_input = is_nvfp4 && std::is_same_v<InputActivationsType, Fp4Type>;
-  constexpr bool need_nvfp4_quant = is_nvfp4 && !is_nvfp4_input;
+  static_assert(!std::is_same_v<InputActivationsType, Fp4Type>,
+                "Pre-quantized NVFP4 input is expanded by expandPrequantizedFp4RowsKernel");
+  constexpr bool need_nvfp4_quant = is_nvfp4;
 #else
   constexpr bool is_nvfp4 = false;
-  constexpr bool is_nvfp4_input = false;
   constexpr bool need_nvfp4_quant = false;
 #endif
 
@@ -1653,11 +1680,8 @@ __global__ void expandInputRowsKernel(
 
     // Load 128-bits per thread
 
-    constexpr int64_t ELEM_PER_BYTE = is_nvfp4_input ? 2 : 1;
-    using DataElem = std::conditional_t<
-        is_nvfp4_input, uint32_t,
-        std::conditional_t<is_mxfp8_input, uint64_t,
-                           cutlass::Array<InputActivationsType, ELEM_PER_THREAD>>>;
+    using DataElem = std::conditional_t<is_mxfp8_input, uint64_t,
+                                        cutlass::Array<InputActivationsType, ELEM_PER_THREAD>>;
     using OutputElem = std::conditional_t<
         is_nvfp4, uint32_t,
         std::conditional_t<is_mxfp8, uint64_t,
@@ -1667,8 +1691,8 @@ __global__ void expandInputRowsKernel(
     int64_t const source_k_rank = unpermuted_row / num_tokens;
     int64_t const source_row = unpermuted_row % num_tokens;
 
-    auto const* source_row_ptr = reinterpret_cast<DataElem const*>(
-        unpermuted_input + source_row * hidden_size / ELEM_PER_BYTE);
+    auto const* source_row_ptr =
+        reinterpret_cast<DataElem const*>(unpermuted_input + source_row * hidden_size);
     // Cast first to handle when this is FP4
     auto* dest_row_ptr = reinterpret_cast<OutputElem*>(permuted_output) +
                          permuted_row * hidden_size / ELEM_PER_THREAD;
@@ -1712,9 +1736,9 @@ __global__ void expandInputRowsKernel(
         } else {
           assert(act_scale_idx == 0 &&
                  "Cannot use per-expert act scale for pre-quantized activations");
-          writeSF<VecSize, ELEM_PER_THREAD>(num_tokens_before_expert, expert, source_row,
-                                            permuted_row, elem_index, padded_hidden_size,
-                                            fc1_act_sf_flat, input_sf, swizzled_input_sf);
+          writeSF<VecSize, ELEM_PER_THREAD>(
+              num_tokens_before_expert, expert, source_row, permuted_row, elem_index,
+              padded_hidden_size, fc1_act_sf_flat, input_sf, swizzled_input_sf, hidden_size);
           auto out_vec = cutlass::platform::bit_cast<OutputElem>(in_vec);
           cutlass::arch::global_store<OutputElem, sizeof(OutputElem)>(
               out_vec, dest_row_ptr + elem_index, true);
@@ -1817,6 +1841,195 @@ __global__ void expandInputRowsKernel(
   // straddle the inter_size boundary within valid rows.
 }
 
+#ifdef ENABLE_FP4
+static_assert(kFp4ElemsPerVec * sizeof_bits<Fp4Type>::value == 8 * static_cast<int>(sizeof(uint4)));
+static_assert(kSfsPerGroup * sizeof(TmaWarpSpecializedGroupedGemmInput::ElementSF) ==
+              sizeof(uint32_t));
+static_assert(TmaWarpSpecializedGroupedGemmInput::MinKDimAlignmentNVFP4 /
+                      TmaWarpSpecializedGroupedGemmInput::NVFP4BlockScaleVectorSize %
+                      kSfsPerGroup ==
+                  0,
+              "The K padding of the SF rows must hold whole groups");
+
+// Row expansion for NVFP4 input that is already quantized. The expansion is a pure gather of the
+// FP4 rows and their scale factors (SFs), so it copies with few and wide accesses:
+// - Each CTA copies a contiguous run of permuted rows. All threads share the run's 16-byte vectors.
+// - Each row's source row, expert, and SF offsets are looked up once and shared via shared memory.
+// - SFs are copied a K group (4 SFs) at a time, since the SFs of one K group of the 128x4 swizzled
+//   atom are contiguous.
+// expandPrequantizedFp4RowsKernelLauncher checks the alignment this needs.
+__global__ void expandPrequantizedFp4RowsKernel(
+    Fp4Type const* unpermuted_input, Fp4Type* permuted_output, float const* unpermuted_scales,
+    float* permuted_scales, int const* permuted_row_to_unpermuted_row, int64_t const num_tokens,
+    int64_t const hidden_size, int64_t const k, int64_t const* expert_first_token_offset,
+    TmaWarpSpecializedGroupedGemmInput::ElementSF* fc1_act_sf_flat,
+    TmaWarpSpecializedGroupedGemmInput::ElementSF const* input_sf, bool const swizzled_input_sf,
+    int64_t const num_experts_per_node) {
+  using ElementSF = TmaWarpSpecializedGroupedGemmInput::ElementSF;
+  constexpr int VecSize = TmaWarpSpecializedGroupedGemmInput::NVFP4BlockScaleVectorSize;
+  constexpr int rows_per_step = EXPAND_THREADS_PER_BLOCK;
+
+  __shared__ int64_t step_source_row[rows_per_step];
+  __shared__ int64_t step_sf_expert_offset[rows_per_step];
+  __shared__ int step_row_in_expert[rows_per_step];
+
+#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+  cudaGridDependencySynchronize();
+#endif
+
+  int64_t const padded_hidden_size = TmaWarpSpecializedGroupedGemmInput::alignToSfDim(
+      hidden_size, TmaWarpSpecializedGroupedGemmInput::MinKDimAlignmentNVFP4);
+  int const num_sf_cols = static_cast<int>(hidden_size / VecSize);
+  int const num_padded_sf_cols = static_cast<int>(padded_hidden_size / VecSize);
+  int const sf_groups_per_row = num_padded_sf_cols / kSfsPerGroup;
+  int const vecs_per_row = static_cast<int>(hidden_size / kFp4ElemsPerVec);
+  auto const* input_vecs = reinterpret_cast<uint4 const*>(unpermuted_input);
+  auto* output_vecs = reinterpret_cast<uint4*>(permuted_output);
+  auto const input_sf_layout =
+      swizzled_input_sf ? QuantizationSFLayout::SWIZZLED_128x4 : QuantizationSFLayout::LINEAR;
+  // A LINEAR input SF row holds num_sf_cols SFs, so its groups are 4-byte aligned only if
+  // num_sf_cols is a multiple of the group size. SWIZZLED_128x4 groups always are.
+  bool const input_sf_groups_aligned = swizzled_input_sf || num_sf_cols % kSfsPerGroup == 0;
+  auto const sf_scaling_type = TmaWarpSpecializedGroupedGemmInput::FpXBlockScalingType::NVFP4;
+
+  int64_t const num_valid_tokens = expert_first_token_offset[num_experts_per_node];
+  int64_t const rows_per_block =
+      tensorrt_llm::common::ceilDiv(num_valid_tokens, static_cast<int64_t>(gridDim.x));
+  int64_t const row_begin = std::min(blockIdx.x * rows_per_block, num_valid_tokens);
+  int64_t const row_end = std::min(row_begin + rows_per_block, num_valid_tokens);
+
+  for (int64_t step_begin = row_begin; step_begin < row_end; step_begin += rows_per_step) {
+    int const step_rows =
+        static_cast<int>(std::min(static_cast<int64_t>(rows_per_step), row_end - step_begin));
+    __syncthreads();  // The previous step is done with the shared row tables
+    if (threadIdx.x < step_rows) {
+      int64_t const permuted_row = step_begin + threadIdx.x;
+      int64_t const unpermuted_row = permuted_row_to_unpermuted_row[permuted_row];
+      int64_t const source_row = unpermuted_row % num_tokens;
+      int64_t const expert = findTotalEltsLessThanTarget(expert_first_token_offset,
+                                                         num_experts_per_node, permuted_row + 1) -
+                             1;
+      int64_t const num_tokens_before_expert = expert_first_token_offset[expert];
+      step_source_row[threadIdx.x] = source_row;
+      step_sf_expert_offset[threadIdx.x] = getOffsetActivationSF(
+          expert, num_tokens_before_expert, padded_hidden_size, sf_scaling_type);
+      step_row_in_expert[threadIdx.x] = static_cast<int>(permuted_row - num_tokens_before_expert);
+      if (permuted_scales) {
+        int64_t const source_k_idx = source_row * k + unpermuted_row / num_tokens;
+        permuted_scales[permuted_row] = unpermuted_scales ? unpermuted_scales[source_k_idx] : 1.0f;
+      }
+    }
+    __syncthreads();
+
+    // Consecutive threads copy consecutive 16-byte vectors of the run
+    int const step_vecs = step_rows * vecs_per_row;
+    for (int index = threadIdx.x; index < step_vecs; index += EXPAND_THREADS_PER_BLOCK) {
+      int const row = index / vecs_per_row;
+      int const vec = index - row * vecs_per_row;
+      output_vecs[(step_begin + row) * vecs_per_row + vec] =
+          input_vecs[step_source_row[row] * vecs_per_row + vec];
+    }
+
+    // Consecutive threads copy the same SF group of consecutive rows, which are adjacent in the
+    // swizzled atom. SFs past hidden_size are the zero padding along K.
+    int const step_sf_groups = step_rows * sf_groups_per_row;
+    for (int index = threadIdx.x; index < step_sf_groups; index += EXPAND_THREADS_PER_BLOCK) {
+      int const sf_col = index / step_rows * kSfsPerGroup;
+      int const row = index % step_rows;
+      auto* sf_out = cvt_quant_get_sf_out_offset<ElementSF, 1>(
+          std::nullopt /* batchIdx */, step_row_in_expert[row], sf_col, std::nullopt /* numRows */,
+          num_padded_sf_cols, fc1_act_sf_flat + step_sf_expert_offset[row],
+          QuantizationSFLayout::SWIZZLED_128x4);
+      if (!sf_out) {
+        continue;
+      }
+      uint32_t sf_group = 0;
+      if (input_sf && sf_col < num_sf_cols) {
+        // num_sf_cols is the row stride of a LINEAR input SF (no K padding); SWIZZLED_128x4 rounds
+        // it up itself.
+        auto const* sf_in = cvt_quant_get_sf_out_offset<ElementSF, 1>(
+            std::nullopt /* batchIdx */, step_source_row[row], sf_col, std::nullopt /* numRows */,
+            num_sf_cols, const_cast<ElementSF*>(input_sf), input_sf_layout);
+        int const num_sfs = std::min(static_cast<int>(kSfsPerGroup), num_sf_cols - sf_col);
+        if (num_sfs == kSfsPerGroup && input_sf_groups_aligned) {
+          sf_group = *reinterpret_cast<uint32_t const*>(sf_in);
+        } else {
+          for (int i = 0; i < num_sfs; i++) {
+            sf_group |= static_cast<uint32_t>(sf_in[i]) << (8 * i);
+          }
+        }
+      }
+      *reinterpret_cast<uint32_t*>(sf_out) = sf_group;
+    }
+  }
+
+#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+  cudaTriggerProgrammaticLaunchCompletion();
+#endif
+
+  // N-dim SF padding is intentionally omitted here as well; see expandInputRowsKernel above.
+}
+
+inline void expandPrequantizedFp4RowsKernelLauncher(
+    Fp4Type const* unpermuted_input, Fp4Type* permuted_output, float const* unpermuted_scales,
+    float* permuted_scales, int const* permuted_row_to_unpermuted_row, int64_t const num_rows,
+    int64_t const hidden_size, int const k, int const num_experts_per_node,
+    QuantParams const& quant_params, int64_t* expert_first_token_offset,
+    TmaWarpSpecializedGroupedGemmInput::ElementSF* fc1_act_sf_flat,
+    TmaWarpSpecializedGroupedGemmInput::ElementSF const* input_sf, bool const swizzled_input_sf,
+    bool enable_pdl, cudaStream_t stream) {
+  using ElementSF = TmaWarpSpecializedGroupedGemmInput::ElementSF;
+  auto const is_aligned = [](void const* ptr, size_t alignment) {
+    return reinterpret_cast<uintptr_t>(ptr) % alignment == 0;
+  };
+  size_t const sf_group_bytes = kSfsPerGroup * sizeof(ElementSF);
+  // Pre-quantized NVFP4 expansion only gathers FP4 rows and input_sf without reading
+  // fc1.act_global_scale. Do not reject 1-D fc1.act_global_scale (use_per_expert_act_scale):
+  // callers may pass a broadcast [num_experts_per_node] tensor, and checking values would sync.
+  TLLM_CHECK_WITH_INFO(quant_params.fp4.fc1.weight_block_scale,
+                       "NVFP4 block scaling is expected for FP4xFP4");
+  TLLM_CHECK_WITH_INFO(
+      hidden_size % kFp4ElemsPerVec == 0,
+      "Pre-quantized NVFP4 MoE input needs hidden_size to be a multiple of %d, got %lld",
+      kFp4ElemsPerVec, static_cast<long long>(hidden_size));
+  TLLM_CHECK_WITH_INFO(
+      is_aligned(unpermuted_input, sizeof(uint4)) && is_aligned(permuted_output, sizeof(uint4)),
+      "Pre-quantized NVFP4 MoE input and permuted rows must be %zu-byte aligned", sizeof(uint4));
+  TLLM_CHECK_WITH_INFO(
+      fc1_act_sf_flat && is_aligned(fc1_act_sf_flat, sf_group_bytes) &&
+          is_aligned(input_sf, sf_group_bytes),
+      "Pre-quantized NVFP4 MoE input and FC1 scale factors must be %zu-byte aligned",
+      sf_group_bytes);
+
+  auto* func = &expandPrequantizedFp4RowsKernel;
+  static int64_t const smCount = tensorrt_llm::common::getMultiProcessorCount();
+  static int32_t const maxBlocksPerSM = [&]() {
+    int numBlocks = 0;
+    check_cuda_error(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&numBlocks, func,
+                                                                   EXPAND_THREADS_PER_BLOCK, 0));
+    return numBlocks;
+  }();
+  int64_t const blocks =
+      std::min<int64_t>(smCount * maxBlocksPerSM, std::max<int64_t>(num_rows * k, 1));
+  int32_t const threads = EXPAND_THREADS_PER_BLOCK;
+
+  cudaLaunchConfig_t config;
+  config.gridDim = static_cast<unsigned int>(blocks);
+  config.blockDim = threads;
+  config.dynamicSmemBytes = 0;
+  config.stream = stream;
+  cudaLaunchAttribute attrs[1];
+  attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attrs[0].val.programmaticStreamSerializationAllowed = enable_pdl;
+  config.numAttrs = 1;
+  config.attrs = attrs;
+  cudaLaunchKernelEx(&config, func, unpermuted_input, permuted_output, unpermuted_scales,
+                     permuted_scales, permuted_row_to_unpermuted_row, num_rows, hidden_size,
+                     static_cast<int64_t>(k), expert_first_token_offset, fc1_act_sf_flat, input_sf,
+                     swizzled_input_sf, static_cast<int64_t>(num_experts_per_node));
+}
+#endif
+
 // Named functors instead of generic lambdas: the MSVC host compiler of the Windows port
 // fails on the nested generic lambdas of the original dispatch (Windows ARM64 port).
 template <class InputActivationsType, class ExpandedActivationsType>
@@ -1907,6 +2120,9 @@ void expandInputRowsKernelLauncher(
       TLLM_CHECK_WITH_INFO(quant_params.fp4.fc1.weight_block_scale,
                            "NVFP4 block scaling is expected for FP4xFP4");
       TLLM_CHECK_WITH_INFO(!prequant_scales, "NVFP4 is not supported for AWQ");
+      static_assert(
+          !std::is_same_v<InputActivationsType, Fp4Type>,
+          "Pre-quantized NVFP4 input is expanded by expandPrequantizedFp4RowsKernelLauncher");
       return dispatchNVFP44Over6Config(
           quant_params.fp4.nvfp4_4over6_code,
           NVFP4ExpandInputRowsKernelSelector<InputActivationsType, ExpandedActivationsType>{});
@@ -2012,15 +2228,12 @@ template <typename OutputType, class GemmOutputType, class ScaleBiasType, ScaleM
 __global__ void finalizeMoeRoutingKernel(
     GemmOutputType const* expanded_permuted_rows, OutputType* reduced_unpermuted_output,
     ScaleBiasType const* bias, float const* scales, int const* unpermuted_row_to_permuted_row,
-    int const* token_selected_experts, int64_t const padded_cols, int64_t const unpadded_cols,
-    int64_t const experts_per_token, int const num_experts_per_node, int const start_expert_id) {
+    int const* token_selected_experts, int64_t const num_rows, int const* num_active_tokens_ptr,
+    int64_t const padded_cols, int64_t const unpadded_cols, int64_t const experts_per_token,
+    int const num_experts_per_node, int const start_expert_id) {
   assert(padded_cols % 4 == 0);
   assert(unpadded_cols % 4 == 0);
   assert(unpadded_cols <= padded_cols);
-  int64_t const original_row = blockIdx.x;
-  int64_t const num_rows = gridDim.x;
-  auto const offset = original_row * unpadded_cols;
-  OutputType* reduced_row_ptr = reduced_unpermuted_output + offset;
 
   // Load 128-bits per thread, according to the smallest data type we read/write
   constexpr int64_t FINALIZE_ELEM_PER_THREAD =
@@ -2037,48 +2250,61 @@ __global__ void finalizeMoeRoutingKernel(
   using ComputeElem = cutlass::Array<float, FINALIZE_ELEM_PER_THREAD>;
   auto const* bias_v = reinterpret_cast<BiasElem const*>(bias);
   auto const* expanded_permuted_rows_v = reinterpret_cast<InputElem const*>(expanded_permuted_rows);
-  auto* reduced_row_ptr_v = reinterpret_cast<OutputElem*>(reduced_row_ptr);
 
 #if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
   cudaGridDependencySynchronize();
 #endif
 
+  // Rows at or beyond the device token count hold no token: they are neither read nor written, so
+  // the launcher sizes the grid by the SM count instead of the host-side buffer rows. The count is
+  // written by an earlier kernel, so it is read after the PDL wait like every other input.
+  int64_t const num_live_rows =
+      num_active_tokens_ptr == nullptr
+          ? num_rows
+          : max(static_cast<int64_t>(0),
+                min(num_rows, static_cast<int64_t>(*num_active_tokens_ptr)));
+
+  for (int64_t original_row = blockIdx.x; original_row < num_live_rows; original_row += gridDim.x) {
+    auto* reduced_row_ptr_v =
+        reinterpret_cast<OutputElem*>(reduced_unpermuted_output + original_row * unpadded_cols);
+
 #pragma unroll
-  for (int elem_index = start_offset; elem_index < num_elems_in_orig_col; elem_index += stride) {
-    ComputeElem thread_output;
-    thread_output.fill(0);
-    for (int k_idx = 0; k_idx < experts_per_token; ++k_idx) {
-      int64_t const k_offset = original_row * experts_per_token + k_idx;
-      int64_t const expert_id = token_selected_experts[k_offset] - start_expert_id;
-      if (expert_id < 0 || expert_id >= num_experts_per_node) {
-        continue;
+    for (int elem_index = start_offset; elem_index < num_elems_in_orig_col; elem_index += stride) {
+      ComputeElem thread_output;
+      thread_output.fill(0);
+      for (int k_idx = 0; k_idx < experts_per_token; ++k_idx) {
+        int64_t const k_offset = original_row * experts_per_token + k_idx;
+        int64_t const expert_id = token_selected_experts[k_offset] - start_expert_id;
+        if (expert_id < 0 || expert_id >= num_experts_per_node) {
+          continue;
+        }
+
+        int64_t const expanded_original_row = original_row + k_idx * num_rows;
+        int64_t const expanded_permuted_row = unpermuted_row_to_permuted_row[expanded_original_row];
+
+        int64_t const expanded_rows = num_rows * experts_per_token;
+        if (expanded_permuted_row < 0 || expanded_permuted_row >= expanded_rows) {
+          continue;
+        }
+
+        float const row_scale = (SCALE_MODE == ScaleMode::NO_SCALE) ? 1.f : scales[k_offset];
+
+        auto const* expanded_permuted_rows_row_ptr =
+            expanded_permuted_rows_v + expanded_permuted_row * num_elems_in_padded_col;
+
+        ComputeElem expert_result =
+            arrayConvert<InputElem, ComputeElem>(expanded_permuted_rows_row_ptr[elem_index]);
+        if (bias) {
+          auto const* bias_ptr = bias_v + expert_id * num_elems_in_padded_col;
+          expert_result = expert_result + arrayConvert<BiasElem, ComputeElem>(bias_ptr[elem_index]);
+        }
+
+        thread_output = thread_output + row_scale * expert_result;
       }
 
-      int64_t const expanded_original_row = original_row + k_idx * num_rows;
-      int64_t const expanded_permuted_row = unpermuted_row_to_permuted_row[expanded_original_row];
-
-      int64_t const expanded_rows = num_rows * experts_per_token;
-      if (expanded_permuted_row < 0 || expanded_permuted_row >= expanded_rows) {
-        continue;
-      }
-
-      float const row_scale = (SCALE_MODE == ScaleMode::NO_SCALE) ? 1.f : scales[k_offset];
-
-      auto const* expanded_permuted_rows_row_ptr =
-          expanded_permuted_rows_v + expanded_permuted_row * num_elems_in_padded_col;
-
-      ComputeElem expert_result =
-          arrayConvert<InputElem, ComputeElem>(expanded_permuted_rows_row_ptr[elem_index]);
-      if (bias) {
-        auto const* bias_ptr = bias_v + expert_id * num_elems_in_padded_col;
-        expert_result = expert_result + arrayConvert<BiasElem, ComputeElem>(bias_ptr[elem_index]);
-      }
-
-      thread_output = thread_output + row_scale * expert_result;
+      OutputElem output_elem = arrayConvert<ComputeElem, OutputElem>(thread_output);
+      reduced_row_ptr_v[elem_index] = output_elem;
     }
-
-    OutputElem output_elem = arrayConvert<ComputeElem, OutputElem>(thread_output);
-    reduced_row_ptr_v[elem_index] = output_elem;
   }
 #if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
   cudaTriggerProgrammaticLaunchCompletion();
@@ -2193,10 +2419,11 @@ void finalizeMoeRoutingKernelLauncher(
     GemmOutputType const* expanded_permuted_rows, OutputType* reduced_unpermuted_output,
     ScaleBiasType const* bias, float const* final_scales, int const* unpermuted_row_to_permuted_row,
     int const* permuted_row_to_unpermuted_row, int const* token_selected_experts,
-    int64_t const* expert_first_token_offset, int64_t const num_rows, int64_t const padded_cols,
-    int64_t const unpadded_cols, int64_t const experts_per_token,
-    int64_t const num_experts_per_node, MOEParallelismConfig parallelism_config,
-    bool const enable_alltoall, bool enable_pdl, cudaStream_t stream) {
+    int64_t const* expert_first_token_offset, int64_t const num_rows,
+    int const* num_active_tokens_ptr, int64_t const padded_cols, int64_t const unpadded_cols,
+    int64_t const experts_per_token, int64_t const num_experts_per_node,
+    MOEParallelismConfig parallelism_config, bool const enable_alltoall, bool enable_pdl,
+    cudaStream_t stream) {
   // Only add bias on rank 0 for tensor parallelism
   bool const is_rank_0 = parallelism_config.tp_rank == 0;
   ScaleBiasType const* bias_ptr = is_rank_0 ? bias : nullptr;
@@ -2231,8 +2458,12 @@ void finalizeMoeRoutingKernelLauncher(
                        unpadded_cols, experts_per_token, num_experts_per_node, start_expert_id);
   } else {
     // If all-gather reduce-scatter is used, finalizeMoeRouting must fill invalid output tokens with
-    // zeros.
-    int64_t const blocks = num_rows;
+    // zeros. With a device token count the kernel strides over the live rows only, so a persistent
+    // grid replaces the one-block-per-buffer-row launch.
+    static int const smCount = tensorrt_llm::common::getMultiProcessorCount();
+    int64_t const blocks = num_active_tokens_ptr == nullptr
+                               ? num_rows
+                               : std::min<int64_t>(num_rows, static_cast<int64_t>(smCount) * 8);
     int64_t const threads = FINALIZE_THREADS_PER_BLOCK;
     config.gridDim = blocks;
     config.blockDim = threads;
@@ -2242,8 +2473,8 @@ void finalizeMoeRoutingKernelLauncher(
                                                          ScaleMode::NO_SCALE>;
     cudaLaunchKernelEx(&config, func, expanded_permuted_rows, reduced_unpermuted_output, bias_ptr,
                        final_scales, unpermuted_row_to_permuted_row, token_selected_experts,
-                       padded_cols, unpadded_cols, experts_per_token, num_experts_per_node,
-                       start_expert_id);
+                       num_rows, num_active_tokens_ptr, padded_cols, unpadded_cols,
+                       experts_per_token, num_experts_per_node, start_expert_id);
   }
 }
 
@@ -2253,10 +2484,10 @@ void finalizeMoeRoutingKernelLauncher(
       ScaleBiasT const* bias, float const* final_scales,                                    \
       int const* unpermuted_row_to_permuted_row, int const* permuted_row_to_unpermuted_row, \
       int const* expert_for_source_row, int64_t const* expert_first_token_offset,           \
-      int64_t const num_rows, int64_t const padded_cols, int64_t const actual_cols,         \
-      int64_t const experts_per_token, int64_t const num_experts_per_node,                  \
-      MOEParallelismConfig parallelism_config, bool const enable_alltoall, bool enable_pdl, \
-      cudaStream_t stream);
+      int64_t const num_rows, int const* num_active_tokens_ptr, int64_t const padded_cols,  \
+      int64_t const actual_cols, int64_t const experts_per_token,                           \
+      int64_t const num_experts_per_node, MOEParallelismConfig parallelism_config,          \
+      bool const enable_alltoall, bool enable_pdl, cudaStream_t stream);
 
 // // Instantiate the data types that are used by the external pytorch op
 // INSTANTIATE_FINALIZE_MOE_ROUTING(half, half, half);
@@ -3464,15 +3695,20 @@ void CutlassMoeFCRunner<
                            int64_t const expanded_num_rows, int64_t const hidden_size,
                            int64_t const inter_size, int const num_experts_per_node,
                            ActivationParams fc1_activation_type, QuantParams& quant_params,
-                           bool enable_pdl, cudaStream_t stream) {
+                           bool enable_pdl, cudaStream_t stream,
+                           int64_t const expected_tokens_per_expert) {
   bool const is_gated_activation = isGatedActivation(fc1_activation_type);
 
   int shape_n = is_gated_activation ? inter_size * 2 : inter_size;
   int shape_k = hidden_size;
+  int64_t const expected_m =
+      expected_tokens_per_expert > 0
+          ? expected_tokens_per_expert
+          : (expanded_num_rows + num_experts_per_node - 1) / num_experts_per_node;
 
   // NOTE: we assume gemm_runner.configureWorkspace has already been called.
   gemm_runner.moeGemm(gemm_output, input, fc1_expert_weights, expert_first_token_offset,
-                      num_experts_per_node, shape_n, shape_k, stream, nullptr,
+                      num_experts_per_node, expected_m, shape_n, shape_k, stream, nullptr,
                       quant_params.fp8_block_scaling.fc1_scales_ptrs);
 
   sync_check_cuda_error(stream);
@@ -3506,23 +3742,36 @@ void CutlassMoeFCRunner<
                            int64_t const unpadded_hidden_size, int64_t const inter_size,
                            int64_t const num_experts_per_node, int64_t const k,
                            MOEParallelismConfig parallelism_config, bool const enable_alltoall,
-                           QuantParams& quant_params, bool enable_pdl, cudaStream_t stream) {
+                           QuantParams& quant_params, bool enable_pdl, cudaStream_t stream,
+                           int const* num_active_tokens_ptr, bool fp32_final_output) {
   int shape_n = hidden_size;
   int shape_k = inter_size;
 
+  int64_t const full_num_experts = num_experts_per_node * parallelism_config.ep_size;
+  int64_t const expected_m = (expanded_num_rows + full_num_experts - 1) / full_num_experts;
   // NOTE: we assume gemm_runner.configureWorkspace has already been called.
   gemm_runner.moeGemm(gemm_output, input, fc2_expert_weights, expert_first_token_offset,
-                      num_experts_per_node, shape_n, shape_k, stream, nullptr,
+                      num_experts_per_node, expected_m, shape_n, shape_k, stream, nullptr,
                       quant_params.fp8_block_scaling.fc2_scales_ptrs);
 
   sync_check_cuda_error(stream);
 
-  finalizeMoeRoutingKernelLauncher<OutputType, UnfusedGemmOutputType>(
-      static_cast<UnfusedGemmOutputType const*>(gemm_output), final_output, fc2_expert_biases,
-      unpermuted_final_scales, unpermuted_row_to_permuted_row, permuted_row_to_unpermuted_row,
-      token_selected_experts, expert_first_token_offset, num_rows, hidden_size,
-      unpadded_hidden_size, k, num_experts_per_node, parallelism_config, enable_alltoall,
-      enable_pdl, stream);
+  if (fp32_final_output) {
+    finalizeMoeRoutingKernelLauncher<float, UnfusedGemmOutputType>(
+        static_cast<UnfusedGemmOutputType const*>(gemm_output),
+        reinterpret_cast<float*>(final_output), fc2_expert_biases, unpermuted_final_scales,
+        unpermuted_row_to_permuted_row, permuted_row_to_unpermuted_row, token_selected_experts,
+        expert_first_token_offset, num_rows, num_active_tokens_ptr, hidden_size,
+        unpadded_hidden_size, k, num_experts_per_node, parallelism_config, enable_alltoall,
+        enable_pdl, stream);
+  } else {
+    finalizeMoeRoutingKernelLauncher<OutputType, UnfusedGemmOutputType>(
+        static_cast<UnfusedGemmOutputType const*>(gemm_output), final_output, fc2_expert_biases,
+        unpermuted_final_scales, unpermuted_row_to_permuted_row, permuted_row_to_unpermuted_row,
+        token_selected_experts, expert_first_token_offset, num_rows, num_active_tokens_ptr,
+        hidden_size, unpadded_hidden_size, k, num_experts_per_node, parallelism_config,
+        enable_alltoall, enable_pdl, stream);
+  }
 }
 
 template <class T, class WeightType, class OutputType, class InputType, class ScaleBiasType,
@@ -3557,36 +3806,34 @@ CutlassMoeFCRunner<T, WeightType, OutputType, InputType, ScaleBiasType, IsMXFPX,
 
 template <class T, class WeightType, class OutputType, class InputType, class BackBoneType,
           bool IsMXFPX, Sm90Wfp4Afp8ScaleMode Sm90Wfp4Afp8Mode, class Enable>
-void CutlassMoeFCRunner<
-    T, WeightType, OutputType, InputType, BackBoneType, IsMXFPX, Sm90Wfp4Afp8Mode,
-    Enable>::gemm1(MoeGemmRunner<T, WeightType, OutputType, ScaleBiasType, IsMXFPX,
-                                 Sm90Wfp4Afp8Mode>& gemm_runner,
-                   DeepSeekBlockScaleGemmRunner* fp8_blockscale_gemm_runner, T const* const input,
-                   T* const output, void* const intermediate_result,
-                   int64_t const* const expert_first_token_offset,
-                   int const* const permuted_token_selected_experts,
-                   TmaWarpSpecializedGroupedGemmInput const tma_ws_input_template,
-                   WeightType const* const fc1_expert_weights,
-                   ScaleBiasType const* const fc1_expert_biases,
-                   int64_t const* const num_valid_tokens_ptr,
-                   ScaleBiasType const* const fc1_int_scales, float const* const fc1_fp8_dequant,
-                   float const* const fc2_fp8_quant, float* const act_fp8_token_scale,
-                   TmaWarpSpecializedGroupedGemmInput::ElementSF const* fc1_fp4_act_flat,
-                   TmaWarpSpecializedGroupedGemmInput::ElementSF* fc2_fp4_act_flat,
-                   QuantParams quant_params, int64_t const num_rows,
-                   int64_t const expanded_num_rows, int64_t const hidden_size,
-                   int64_t const inter_size, int const num_experts_per_node,
-                   ActivationParams fc1_activation_type, float const** alpha_scale_ptr_array,
-                   bool bias_is_broadcast, cudaStream_t stream,
-                   cutlass_extensions::CutlassGemmConfig config, bool min_latency_mode,
-                   int* num_active_experts_per, int* active_expert_global_ids, bool enable_pdl) {
+void CutlassMoeFCRunner<T, WeightType, OutputType, InputType, BackBoneType, IsMXFPX,
+                        Sm90Wfp4Afp8Mode, Enable>::
+    gemm1(MoeGemmRunner<T, WeightType, OutputType, ScaleBiasType, IsMXFPX, Sm90Wfp4Afp8Mode>&
+              gemm_runner,
+          DeepSeekBlockScaleGemmRunner* fp8_blockscale_gemm_runner, T const* const input,
+          T* const output, void* const intermediate_result,
+          int64_t const* const expert_first_token_offset,
+          int const* const permuted_token_selected_experts,
+          TmaWarpSpecializedGroupedGemmInput const tma_ws_input_template,
+          WeightType const* const fc1_expert_weights, ScaleBiasType const* const fc1_expert_biases,
+          int64_t const* const num_valid_tokens_ptr, ScaleBiasType const* const fc1_int_scales,
+          float const* const fc1_fp8_dequant, float const* const fc2_fp8_quant,
+          float* const act_fp8_token_scale,
+          TmaWarpSpecializedGroupedGemmInput::ElementSF const* fc1_fp4_act_flat,
+          TmaWarpSpecializedGroupedGemmInput::ElementSF* fc2_fp4_act_flat, QuantParams quant_params,
+          int64_t const num_rows, int64_t const expanded_num_rows, int64_t const hidden_size,
+          int64_t const inter_size, int const num_experts_per_node,
+          ActivationParams fc1_activation_type, float const** alpha_scale_ptr_array,
+          bool bias_is_broadcast, cudaStream_t stream, cutlass_extensions::CutlassGemmConfig config,
+          bool min_latency_mode, int* num_active_experts_per, int* active_expert_global_ids,
+          bool enable_pdl, int64_t const expected_tokens_per_expert) {
   if (fp8_blockscale_gemm_runner) {
     TLLM_CHECK(!min_latency_mode);
     Self::BlockScaleFC1(*fp8_blockscale_gemm_runner, input, output, intermediate_result,
                         expert_first_token_offset, fc1_expert_weights, fc1_expert_biases,
                         fc2_fp8_quant, num_rows, expanded_num_rows, hidden_size, inter_size,
-                        num_experts_per_node, fc1_activation_type, quant_params, enable_pdl,
-                        stream);
+                        num_experts_per_node, fc1_activation_type, quant_params, enable_pdl, stream,
+                        expected_tokens_per_expert);
     return;
   }
 
@@ -3842,7 +4089,8 @@ void CutlassMoeFCRunner<T, WeightType, OutputType, InputType, BackBoneType, IsMX
           bool use_lora, void* fc2_lora, cudaStream_t stream,
           MOEParallelismConfig parallelism_config, bool const enable_alltoall,
           cutlass_extensions::CutlassGemmConfig config, bool min_latency_mode,
-          int* num_active_experts_per, int* active_expert_global_ids, bool enable_pdl) {
+          int* num_active_experts_per, int* active_expert_global_ids, bool enable_pdl,
+          int const* num_active_tokens_ptr, bool fp32_final_output) {
   int64_t const* total_tokens_including_expert = expert_first_token_offset + 1;
 
   bool const using_tma_ws_gemm2 = gemm_runner.isTmaWarpSpecialized(config);
@@ -3854,13 +4102,13 @@ void CutlassMoeFCRunner<T, WeightType, OutputType, InputType, BackBoneType, IsMX
   }
 
   if (fp8_blockscale_gemm_runner) {
-    Self::BlockScaleFC2(*fp8_blockscale_gemm_runner, input, gemm_output, final_output,
-                        expert_first_token_offset, fc2_expert_weights, fc2_expert_biases,
-                        unpermuted_final_scales, unpermuted_row_to_permuted_row,
-                        permuted_row_to_unpermuted_row, token_selected_experts,
-                        num_valid_tokens_ptr, num_rows, expanded_num_rows, hidden_size,
-                        unpadded_hidden_size, inter_size, num_experts_per_node, k,
-                        parallelism_config, enable_alltoall, quant_params, enable_pdl, stream);
+    Self::BlockScaleFC2(
+        *fp8_blockscale_gemm_runner, input, gemm_output, final_output, expert_first_token_offset,
+        fc2_expert_weights, fc2_expert_biases, unpermuted_final_scales,
+        unpermuted_row_to_permuted_row, permuted_row_to_unpermuted_row, token_selected_experts,
+        num_valid_tokens_ptr, num_rows, expanded_num_rows, hidden_size, unpadded_hidden_size,
+        inter_size, num_experts_per_node, k, parallelism_config, enable_alltoall, quant_params,
+        enable_pdl, stream, num_active_tokens_ptr, fp32_final_output);
     return;
   }
 
@@ -3868,6 +4116,11 @@ void CutlassMoeFCRunner<T, WeightType, OutputType, InputType, BackBoneType, IsMX
   if (using_tma_ws_gemm2) {
     tma_ws_input = tma_ws_input_template;
     if (tma_ws_input.fusion == TmaWarpSpecializedGroupedGemmInput::EpilogueFusion::FINALIZE) {
+      // The fused epilogue zero-fills every buffer row and stores OutputType, so it can honor
+      // neither a device token count nor an fp32 output; both select the unfused finalize.
+      TLLM_CHECK_WITH_INFO(num_active_tokens_ptr == nullptr && !fp32_final_output,
+                           "GEMM2 finalize fusion is incompatible with num_active_tokens and "
+                           "fp32 output");
       // TODO For some reason this has to be done here, it should not overlap with anything else,
       // but doing it in setupTmaWarpSpecializedInputs gives a different result. Ideally, we want
       // this to run on a second stream and overlap with everything else
@@ -3937,20 +4190,30 @@ void CutlassMoeFCRunner<T, WeightType, OutputType, InputType, BackBoneType, IsMX
       tma_ws_input.fusion == TmaWarpSpecializedGroupedGemmInput::EpilogueFusion::FINALIZE;
   bool has_different_output_type_tma_ws = !using_fused_finalize && using_tma_ws_gemm2;
 
+  // fp32_final_output converts on the finalize store; finalize fusion is off in that mode because
+  // the fused epilogue writes OutputType.
+  auto finalize = [&](auto const* gemm_rows) {
+    using GemmRows = std::remove_cv_t<std::remove_pointer_t<decltype(gemm_rows)>>;
+    if (fp32_final_output) {
+      finalizeMoeRoutingKernelLauncher<float, GemmRows>(
+          gemm_rows, reinterpret_cast<float*>(final_output), fc2_expert_biases,
+          unpermuted_final_scales, unpermuted_row_to_permuted_row, permuted_row_to_unpermuted_row,
+          token_selected_experts, expert_first_token_offset, num_rows, num_active_tokens_ptr,
+          hidden_size, unpadded_hidden_size, k, num_experts_per_node, parallelism_config,
+          enable_alltoall, enable_pdl, stream);
+    } else {
+      finalizeMoeRoutingKernelLauncher<OutputType, GemmRows>(
+          gemm_rows, final_output, fc2_expert_biases, unpermuted_final_scales,
+          unpermuted_row_to_permuted_row, permuted_row_to_unpermuted_row, token_selected_experts,
+          expert_first_token_offset, num_rows, num_active_tokens_ptr, hidden_size,
+          unpadded_hidden_size, k, num_experts_per_node, parallelism_config, enable_alltoall,
+          enable_pdl, stream);
+    }
+  };
   if (has_different_output_type_ampere || has_different_output_type_tma_ws) {
-    finalizeMoeRoutingKernelLauncher<OutputType, UnfusedGemmOutputType>(
-        static_cast<UnfusedGemmOutputType const*>(gemm_output), final_output, fc2_expert_biases,
-        unpermuted_final_scales, unpermuted_row_to_permuted_row, permuted_row_to_unpermuted_row,
-        token_selected_experts, expert_first_token_offset, num_rows, hidden_size,
-        unpadded_hidden_size, k, num_experts_per_node, parallelism_config, enable_alltoall,
-        enable_pdl, stream);
+    finalize(static_cast<UnfusedGemmOutputType const*>(gemm_output));
   } else if (!using_tma_ws_gemm2) {
-    finalizeMoeRoutingKernelLauncher<OutputType, T>(
-        static_cast<T const*>(gemm_output), final_output, fc2_expert_biases,
-        unpermuted_final_scales, unpermuted_row_to_permuted_row, permuted_row_to_unpermuted_row,
-        token_selected_experts, expert_first_token_offset, num_rows, hidden_size,
-        unpadded_hidden_size, k, num_experts_per_node, parallelism_config, enable_alltoall,
-        enable_pdl, stream);
+    finalize(static_cast<T const*>(gemm_output));
   }
   sync_check_cuda_error(stream);
 }
@@ -4202,7 +4465,8 @@ void CutlassMoeFCRunner<
                     MOEParallelismConfig parallelism_config, bool const enable_alltoall,
                     bool use_lora, LoraParams& lora_params, bool use_deepseek_fp8_block_scale,
                     bool use_mxfp8_act_scaling, bool min_latency_mode,
-                    MoeMinLatencyParams& min_latency_params, bool enable_pdl, cudaStream_t stream) {
+                    MoeMinLatencyParams& min_latency_params, bool enable_pdl, cudaStream_t stream,
+                    int const* num_active_tokens_ptr) {
   static constexpr bool int_scales_required = std::is_same<WeightType, uint8_t>::value ||
                                               std::is_same<WeightType, cutlass::uint4b_t>::value ||
                                               use_wfp4a16;
@@ -4369,7 +4633,9 @@ void CutlassMoeFCRunner<
   int start_expert = num_experts_per_node * parallelism_config.ep_rank;
   int end_expert = start_expert + num_experts_per_node;
 
-  bool const needs_num_valid = parallelism_config.ep_size > 1;
+  // Rows past the last expert offset hold no token of this rank: with EP they belong to other
+  // ranks, with a device token count they lie beyond it.
+  bool const needs_num_valid = parallelism_config.ep_size > 1 || num_active_tokens_ptr != nullptr;
   int64_t const* num_valid_tokens_ptr =
       needs_num_valid ? expert_first_token_offset_ + num_experts_per_node : nullptr;
 
@@ -4431,8 +4697,8 @@ void CutlassMoeFCRunner<
       // W4AFP8
       fused_prologue_result = fusedBuildExpertMapsSortFirstToken(
           token_selected_experts, permuted_row_to_unpermuted_row_, unpermuted_row_to_permuted_row,
-          expert_first_token_offset_, num_rows, num_experts_per_node, experts_per_token,
-          start_expert, end_expert, enable_pdl, stream);
+          expert_first_token_offset_, num_rows, num_active_tokens_ptr, num_experts_per_node,
+          experts_per_token, start_expert, end_expert, enable_pdl, stream);
     }
 
     if (!fused_prologue_result) {
@@ -4441,7 +4707,8 @@ void CutlassMoeFCRunner<
           token_selected_experts, permuted_token_selected_experts_, permuted_row_to_unpermuted_row_,
           unpermuted_row_to_permuted_row, expert_first_token_offset_, blocked_expert_counts_,
           blocked_expert_counts_cumsum_, blocked_row_to_unpermuted_row_, num_rows,
-          num_experts_per_node, experts_per_token, start_expert, enable_pdl, stream);
+          num_active_tokens_ptr, num_experts_per_node, experts_per_token, start_expert, enable_pdl,
+          stream);
     }
 
     sync_check_cuda_error(stream);
@@ -4463,8 +4730,6 @@ void CutlassMoeFCRunner<
       TLLM_CUDA_CHECK(cudaEventRecord(*(lora_params.memcpy_event_ptr), stream));
     }
 
-    // Only NVFP4xNVFP4 supports FC1 per-expert act scale
-    bool use_per_expert_act_scale = use_fp4 ? quant_params.fp4.fc1.use_per_expert_act_scale : false;
     T* gemm1_input_expand =
         use_w4afp8 ? reinterpret_cast<T*>(smoothed_act_) : reinterpret_cast<T*>(permuted_data_);
     float* fp8_token_dequant_scale = nullptr;
@@ -4478,17 +4743,37 @@ void CutlassMoeFCRunner<
       humming_permuted_token_selected_experts = permuted_token_selected_experts_;
       act_fp8_token_scale_ptr_array = alpha_scale_ptr_array_fc1_;
     }
-    expandInputRowsKernelLauncher(
-        input_activations, gemm1_input_expand, token_topk_unpermuted_scales,
-        permuted_token_final_scales_, permuted_row_to_unpermuted_row_,
-        humming_permuted_token_selected_experts, num_rows, hidden_size, experts_per_token,
-        num_experts_per_node, quant_params, use_per_expert_act_scale, expert_first_token_offset_,
-        fc1_fp4_act_scale_, input_sf, swizzled_input_sf,
-        (use_w4afp8 && !use_fp8_input) ? quant_params.groupwise.fc1.act_scales : nullptr,
-        fp8_token_dequant_scale, fp8_expert_residual_scale, act_fp8_token_scale_ptr_array,
-        enable_pdl, stream);
+#ifdef ENABLE_FP4
+    if constexpr (std::is_same_v<InputType, Fp4Type>) {
+      static_assert(std::is_same_v<T, Fp4Type>, "Pre-quantized NVFP4 input expands to NVFP4");
+      // Already quantized NVFP4 input: the expansion only gathers the FP4 rows and their SFs
+      expandPrequantizedFp4RowsKernelLauncher(
+          input_activations, gemm1_input_expand, token_topk_unpermuted_scales,
+          permuted_token_final_scales_, permuted_row_to_unpermuted_row_, num_rows, hidden_size,
+          experts_per_token, num_experts_per_node, quant_params, expert_first_token_offset_,
+          fc1_fp4_act_scale_, input_sf, swizzled_input_sf, enable_pdl, stream);
+    } else
+#endif
+    {
+      // Only NVFP4xNVFP4 supports FC1 per-expert act scale
+      bool use_per_expert_act_scale =
+          use_fp4 ? quant_params.fp4.fc1.use_per_expert_act_scale : false;
+      expandInputRowsKernelLauncher(
+          input_activations, gemm1_input_expand, token_topk_unpermuted_scales,
+          permuted_token_final_scales_, permuted_row_to_unpermuted_row_,
+          humming_permuted_token_selected_experts, num_rows, hidden_size, experts_per_token,
+          num_experts_per_node, quant_params, use_per_expert_act_scale, expert_first_token_offset_,
+          fc1_fp4_act_scale_, input_sf, swizzled_input_sf,
+          (use_w4afp8 && !use_fp8_input) ? quant_params.groupwise.fc1.act_scales : nullptr,
+          fp8_token_dequant_scale, fp8_expert_residual_scale, act_fp8_token_scale_ptr_array,
+          enable_pdl, stream);
+    }
 
     int64_t* gemm_expert_first_token_offset = expert_first_token_offset_;
+    // A device token count can leave a single rank (or an all-to-all rank) with no local row,
+    // which the padding below does not cover; the binding rejects the combination.
+    TLLM_CHECK_WITH_INFO(!(use_deepseek_fp8_block_scale && num_active_tokens_ptr != nullptr),
+                         "num_active_tokens is not supported with DeepSeek FP8 block scaling");
     // Grouped FP8 block-scale GEMMs need at least one local row. For an empty EP
     // rank, pad a zero row using separate GEMM offsets. Preserve routing metadata
     // so the all-gather/reduce-scatter finalizer discards the dummy row. A call
@@ -4547,6 +4832,8 @@ void CutlassMoeFCRunner<
                              num_valid_tokens_ptr, expanded_num_rows, hidden_size, use_awq, stream);
     }
     sync_check_cuda_error(stream);
+    int64_t const expected_tokens_per_expert =
+        (expanded_num_rows + full_num_experts - 1) / full_num_experts;
     Self::gemm1(moe_gemm_runner_, blockscale_gemm_runner, gemm1_input, gemm1_result,
                 glu_inter_result_, gemm_expert_first_token_offset,
                 humming_permuted_token_selected_experts, gemm1_tma_ws_input, fc1_expert_weights,
@@ -4555,7 +4842,7 @@ void CutlassMoeFCRunner<
                 fc1_fp4_act_scale_, fc2_fp4_act_scale_, quant_params, num_rows, expanded_num_rows,
                 hidden_size, inter_size, num_experts_per_node, fc1_activation_type,
                 alpha_scale_ptr_array_fc1_, !use_lora, stream, *gemm1_config_, false, nullptr,
-                nullptr, enable_pdl);
+                nullptr, enable_pdl, expected_tokens_per_expert);
     sync_check_cuda_error(stream);
 
     if (use_lora) {
@@ -4568,15 +4855,16 @@ void CutlassMoeFCRunner<
         applyPrequantScale(smoothed_act_, gemm1_result, quant_params.groupwise.fc2.act_scales,
                            num_valid_tokens_ptr, expanded_num_rows, inter_size, use_awq, stream);
     sync_check_cuda_error(stream);
-    Self::gemm2(
-        moe_gemm_runner_, blockscale_gemm_runner, gemm2_input, gemm2_result, final_output,
-        gemm_expert_first_token_offset, gemm2_tma_ws_input, fc2_expert_weights, fc2_expert_biases,
-        fc2_int_scales, fc2_fp8_dequant, fc2_fp4_act_scale_, quant_params,
-        token_topk_unpermuted_scales, permuted_token_final_scales_, unpermuted_row_to_permuted_row,
-        permuted_row_to_unpermuted_row_, token_selected_experts, num_valid_tokens_ptr, num_rows,
-        expanded_num_rows, hidden_size, unpadded_hidden_size, inter_size, num_experts_per_node,
-        experts_per_token, alpha_scale_ptr_array_fc2_, use_lora, lora_fc2_result_, stream,
-        parallelism_config, enable_alltoall, *gemm2_config_, false, nullptr, nullptr, enable_pdl);
+    Self::gemm2(moe_gemm_runner_, blockscale_gemm_runner, gemm2_input, gemm2_result, final_output,
+                gemm_expert_first_token_offset, gemm2_tma_ws_input, fc2_expert_weights,
+                fc2_expert_biases, fc2_int_scales, fc2_fp8_dequant, fc2_fp4_act_scale_,
+                quant_params, token_topk_unpermuted_scales, permuted_token_final_scales_,
+                unpermuted_row_to_permuted_row, permuted_row_to_unpermuted_row_,
+                token_selected_experts, num_valid_tokens_ptr, num_rows, expanded_num_rows,
+                hidden_size, unpadded_hidden_size, inter_size, num_experts_per_node,
+                experts_per_token, alpha_scale_ptr_array_fc2_, use_lora, lora_fc2_result_, stream,
+                parallelism_config, enable_alltoall, *gemm2_config_, false, nullptr, nullptr,
+                enable_pdl, num_active_tokens_ptr, fp32_final_output_);
     sync_check_cuda_error(stream);
   }
 }
@@ -5298,7 +5586,8 @@ void GemmProfilerBackend::prepareRouting(int num_tokens, char* workspace_ptr_cha
           token_selected_experts, permuted_token_selected_experts, permuted_row_to_unpermuted_row,
           unpermuted_row_to_permuted_row, expert_first_token_offset, blocked_expert_counts,
           blocked_expert_counts_cumsum, blocked_row_to_unpermuted_row, num_tokens,
-          mNumExpertsPerNode, mK, start_expert_id, enable_pdl, stream);
+          /*num_active_tokens_ptr=*/nullptr, mNumExpertsPerNode, mK, start_expert_id, enable_pdl,
+          stream);
       sync_check_cuda_error(stream);
     }
   }

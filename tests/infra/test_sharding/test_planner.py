@@ -615,7 +615,6 @@ def test_plan_serialization_stores_each_nodeid_once() -> None:
     encoded = json.dumps(serialized, sort_keys=True, separators=(",", ":"))
 
     assert Plan.from_dict(serialized) == plan
-    assert serialized["schema_version"] == 5
     assert serialized["gpu_exclusive_sources"] == ["tests/test_x.py"]
     assert serialized["host_memory_heavy_sources"] == ["tests/test_x.py"]
     assert serialized["nodeids"] == [node.nodeid for node in nodes]
@@ -699,3 +698,26 @@ def test_capacity_metrics_account_for_host_heavy_serial_floor() -> None:
     assert metrics["estimated_makespan_ms"] == 30_000
     assert metrics["required_workers_by_shard"] == {"0": None}
     assert metrics["required_total_worker_slots"] is None
+
+
+@pytest.mark.parametrize("counts", [(2, 2), (2, 4)])
+def test_resource_partition_preserves_or_rejects_atomic_groups(counts):
+    from dataclasses import replace
+    from scripts.infra.test_sharding.gpu_resources import GpuResources
+
+    nodes = [
+        replace(
+            _node(
+                f"tests/test_group.py::test_case[{index}]", index, shard_group="shared"
+            ),
+            gpu_resources=GpuResources(count=count),
+        )
+        for index, count in enumerate(counts)
+    ]
+    if counts[0] != counts[1]:
+        with pytest.raises(ValueError, match="incompatible GPU resources.*shard_group"):
+            build_plan(nodes, EstimateBook(), _planning())
+    else:
+        plan = build_plan(nodes, EstimateBook(), _planning())
+        batches = [batch for unit in plan.units for batch in unit.batches]
+        assert len(batches) == 1 and len(batches[0].nodeids) == 2

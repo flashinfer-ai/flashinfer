@@ -2,13 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Real Gloo processes must reject incompatible plans before timing reduces."""
 
-import os
 from pathlib import Path
-import subprocess
 import sys
-import time
 
 import pytest
+
+from tests.autotuner.distributed_utils import run_rank_workers
 
 
 _WORKER = r"""
@@ -143,35 +142,15 @@ finally:
 
 @pytest.mark.parametrize("world_size", [2, 4])
 def test_distributed_phase_checks_and_rank_local_shapes(tmp_path, world_size):
-    processes = []
-    deadline = time.monotonic() + 120
-    try:
-        for rank in range(world_size):
-            processes.append(
-                subprocess.Popen(
-                    [sys.executable, "-c", _WORKER],
-                    cwd=Path(__file__).resolve().parents[2],
-                    env={
-                        **os.environ,
-                        "CUDA_VISIBLE_DEVICES": "",
-                        "RANK": str(rank),
-                        "WORLD_SIZE": str(world_size),
-                        "STORE": str(tmp_path / "rendezvous"),
-                        "FLASHINFER_AUTOTUNER_LOAD_FROM_FILE": "0",
-                    },
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                )
-            )
-        for rank, process in enumerate(processes):
-            output, _ = process.communicate(timeout=max(1, deadline - time.monotonic()))
-            assert process.returncode == 0, f"rank {rank}:\n{output}"
-            assert f"OK {rank} local_shapes" in output
-            assert f"OK {rank} all_skip" in output
-    finally:
-        for process in processes:
-            if process.poll() is None:
-                process.kill()
-        for process in processes:
-            process.communicate()
+    outputs, diagnostic = run_rank_workers(
+        tmp_path,
+        [[sys.executable, "-c", _WORKER]] * world_size,
+        timeout=120,
+        cwd=Path(__file__).resolve().parents[2],
+        CUDA_VISIBLE_DEVICES="",
+        STORE=str(tmp_path / "rendezvous"),
+        FLASHINFER_AUTOTUNER_LOAD_FROM_FILE="0",
+    )
+    for rank, output in enumerate(outputs):
+        assert f"OK {rank} local_shapes" in output, diagnostic
+        assert f"OK {rank} all_skip" in output, diagnostic

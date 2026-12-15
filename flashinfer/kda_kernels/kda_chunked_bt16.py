@@ -88,6 +88,7 @@ Reproducing the results::
 """
 
 import argparse
+import os
 import weakref
 from dataclasses import dataclass
 from functools import lru_cache
@@ -95,12 +96,18 @@ from typing import Callable, Protocol, cast
 
 import torch
 import cuda.bindings.driver as cuda_driver
+from flashinfer.gdn_kernels.cute_dsl_cache_naming import make_kernel_name
+from flashinfer.jit.cute_dsl_core import build_and_load_cute_dsl_kernel
 
 import cutlass
 import cutlass.experimental.cuda as cuda
 import cutlass.experimental.primitives as prims
 import cutlass.cute as cute
 from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream
+
+from flashinfer.kda_prefill import _supports_cute_beta_layout
+
+from ..kda_host_offsets import cast_source_of, host_cu_seqlens_for
 
 
 LOG2_E: float = 1.4426950408889634
@@ -204,7 +211,12 @@ def safe_gate_log2_increment_prehalved(
     if cutlass.const_expr(SAFE_GATE):
         half_scale = cutlass.Float32(GATE_SCALE_LOG2 * 0.5)
         tanh_value = cute.math.tanh(half_scaled_gate, approx=True)
-        return tanh_value * half_scale + half_scale
+        return cute.math.fma(
+            tanh_value,
+            half_scale,
+            half_scale,
+            rounding=cute.math.RoundingMode.NEAREST_EVEN,
+        )
     return half_scaled_gate
 
 
@@ -1317,6 +1329,8 @@ def tma_stage_load_inputs(
     tma_desc_v: cutlass.GridConstant[cuda.TensorMap],
     tma_desc_gate: cutlass.GridConstant[cuda.TensorMap],
     beta_tile_stage,
+    beta_logit: cutlass.BFloat16,
+    strided_beta: cutlass.Constexpr,
     beta_g,
     heads32,
     raw_q_smem,
@@ -1350,12 +1364,17 @@ def tma_stage_load_inputs(
             # g == 1 -> 8-head group rows (slot = head % 8, token = lane);
             # g > 1  -> whole packed rows from token (start - start % g)
             #           (slot = head, token = start % g + lane).
-            b_idx = lane * cutlass.Int32(8) + head_idx % cutlass.Int32(8)
-            if beta_g > cutlass.Int32(1):
-                b_idx = (sequence_start % beta_g + lane) * heads32 + head_idx
-            beta_logit = beta_tile_stage[b_idx].to(cutlass.Float32)
+            if cutlass.const_expr(strided_beta):
+                beta_logit_f32 = beta_logit.to(cutlass.Float32)
+            else:
+                b_idx = lane * cutlass.Int32(8) + head_idx % cutlass.Int32(8)
+                if beta_g > cutlass.Int32(1):
+                    b_idx = (sequence_start % beta_g + lane) * heads32 + head_idx
+                beta_logit_f32 = beta_tile_stage[b_idx].to(cutlass.Float32)
             half = cutlass.Float32(0.5)
-            beta_value = cute.math.tanh(beta_logit * half, approx=True) * half + half
+            beta_value = (
+                cute.math.tanh(beta_logit_f32 * half, approx=True) * half + half
+            )
         raw_beta_smem[lane] = beta_value
     prims.bar_warp_sync(cute.arch.FULL_MASK)
     if prims.elect_sync():
@@ -4671,6 +4690,7 @@ def kernel(
     SAFE_GATE: cutlass.Constexpr,
     GATE_SCALE_LOG2: cutlass.Constexpr,
     gate_dtype: cutlass.Constexpr,
+    strided_beta: cutlass.Constexpr,
 ) -> None:
     """BT=16 KDA forward kernel.
 
@@ -5005,8 +5025,9 @@ def kernel(
                 # consume v/beta, and the standalone auxiliary-MMA warp consumes
                 # beta while constructing the pairwise tile.
                 prims.mbarrier_init(raw_consumed_mbar.subview(stage), 9)
-            for stage in cutlass.range_constexpr(BETA_TILE_STAGE_COUNT):
-                prims.mbarrier_init(beta_tile_mbar.subview(stage), 1)
+            if cutlass.const_expr(not strided_beta):
+                for stage in cutlass.range_constexpr(BETA_TILE_STAGE_COUNT):
+                    prims.mbarrier_init(beta_tile_mbar.subview(stage), 1)
     elif warp_idx == ROLES.tcgen05_mma:
         if prims.elect_sync():
             prims.mbarrier_init(qstate_acc_ready_mbar, 1)
@@ -5098,37 +5119,55 @@ def kernel(
             beta_row0 = sequence_start // beta_g
             beta_rows_per_chunk = cutlass.Int32(BT) // beta_g
             beta_head_group = (bidy // cutlass.Int32(8)) * cutlass.Int32(8)
-            for pre in cutlass.range_constexpr(BETA_TMA_LOOKAHEAD):
-                if cutlass.Int32(pre) < num_chunks:
-                    if prims.elect_sync():
-                        prims.mbarrier_arrive_expect_tx(
-                            beta_tile_mbar.subview(pre % BETA_TILE_STAGE_COUNT),
-                            beta_tile_tx,
-                        )
-                        beta_c0 = beta_head_group
-                        beta_c1 = sequence_start + cutlass.Int32(pre * BT)
-                        if beta_g > cutlass.Int32(1):
-                            beta_c0 = cutlass.Int32(0)
-                            beta_c1 = (
-                                beta_row0 + cutlass.Int32(pre) * beta_rows_per_chunk
+            if cutlass.const_expr(not strided_beta):
+                for pre in cutlass.range_constexpr(BETA_TMA_LOOKAHEAD):
+                    if cutlass.Int32(pre) < num_chunks:
+                        if prims.elect_sync():
+                            prims.mbarrier_arrive_expect_tx(
+                                beta_tile_mbar.subview(pre % BETA_TILE_STAGE_COUNT),
+                                beta_tile_tx,
                             )
-                        prims.cp_async_bulk_tensor_shared_cta_global(
-                            beta_tile_smem.subview(
-                                (pre % BETA_TILE_STAGE_COUNT) * BETA_TILE_STAGE_ELEMS
-                            ),
-                            tma_desc_beta.get_ptr(),
-                            (beta_c0, beta_c1),
-                            beta_tile_mbar.subview(pre % BETA_TILE_STAGE_COUNT),
-                        )
+                            beta_c0 = beta_head_group
+                            beta_c1 = sequence_start + cutlass.Int32(pre * BT)
+                            if beta_g > cutlass.Int32(1):
+                                beta_c0 = cutlass.Int32(0)
+                                beta_c1 = (
+                                    beta_row0 + cutlass.Int32(pre) * beta_rows_per_chunk
+                                )
+                            prims.cp_async_bulk_tensor_shared_cta_global(
+                                beta_tile_smem.subview(
+                                    (pre % BETA_TILE_STAGE_COUNT)
+                                    * BETA_TILE_STAGE_ELEMS
+                                ),
+                                tma_desc_beta.get_ptr(),
+                                (beta_c0, beta_c1),
+                                beta_tile_mbar.subview(pre % BETA_TILE_STAGE_COUNT),
+                            )
+            # Gather the next beta chunk while the current operands are consumed.
+            prefetched_beta = cutlass.BFloat16(0.0)
+            if cutlass.const_expr(strided_beta):
+                if (lane < BT) & (lane < seqlen):
+                    prefetched_beta = beta[
+                        0, cutlass.Int64(sequence_start) + lane, bidy
+                    ]
             raw_stage = cutlass.Int32(0)
             raw_consumed_phase = cutlass.Int32(1)
             for chunk in cutlass.range(num_chunks, unroll=1):
                 chunk_start = chunk * BT
+                beta_logit = prefetched_beta
+                if cutlass.const_expr(strided_beta):
+                    prefetched_beta = cutlass.BFloat16(0.0)
+                    next_token = chunk_start + BT + lane
+                    if (lane < BT) & (next_token < seqlen):
+                        prefetched_beta = beta[
+                            0, cutlass.Int64(sequence_start) + next_token, bidy
+                        ]
                 beta_tile_slot = chunk % BETA_TILE_STAGE_COUNT
-                tma_transfer_wait(
-                    beta_tile_mbar.subview(beta_tile_slot),
-                    (chunk // BETA_TILE_STAGE_COUNT) % 2,
-                )
+                if cutlass.const_expr(not strided_beta):
+                    tma_transfer_wait(
+                        beta_tile_mbar.subview(beta_tile_slot),
+                        (chunk // BETA_TILE_STAGE_COUNT) % 2,
+                    )
                 raw_q_stage = raw_q_smem.subview(raw_stage * RAW_Q_STAGE_SIZE)
                 raw_k_stage = raw_k_smem.subview(raw_stage * RAW_K_STAGE_SIZE)
                 raw_v_stage = raw_v_smem.subview(raw_stage * RAW_V_STAGE_SIZE)
@@ -5148,6 +5187,8 @@ def kernel(
                     tma_desc_v,
                     tma_desc_gate,
                     beta_tile_smem.subview(beta_tile_slot * BETA_TILE_STAGE_ELEMS),
+                    beta_logit,
+                    strided_beta,
                     beta_g,
                     heads32,
                     raw_q_stage,
@@ -5164,27 +5205,28 @@ def kernel(
                     tma_tx_bytes,
                     gate_dtype,
                 )
-                beta_next = chunk + BETA_TMA_LOOKAHEAD
-                if beta_next < num_chunks:
-                    beta_next_slot = beta_next % BETA_TILE_STAGE_COUNT
-                    if prims.elect_sync():
-                        prims.mbarrier_arrive_expect_tx(
-                            beta_tile_mbar.subview(beta_next_slot),
-                            beta_tile_tx,
-                        )
-                        beta_c0 = beta_head_group
-                        beta_c1 = sequence_start + beta_next * BT
-                        if beta_g > cutlass.Int32(1):
-                            beta_c0 = cutlass.Int32(0)
-                            beta_c1 = beta_row0 + beta_next * beta_rows_per_chunk
-                        prims.cp_async_bulk_tensor_shared_cta_global(
-                            beta_tile_smem.subview(
-                                beta_next_slot * BETA_TILE_STAGE_ELEMS
-                            ),
-                            tma_desc_beta.get_ptr(),
-                            (beta_c0, beta_c1),
-                            beta_tile_mbar.subview(beta_next_slot),
-                        )
+                if cutlass.const_expr(not strided_beta):
+                    beta_next = chunk + BETA_TMA_LOOKAHEAD
+                    if beta_next < num_chunks:
+                        beta_next_slot = beta_next % BETA_TILE_STAGE_COUNT
+                        if prims.elect_sync():
+                            prims.mbarrier_arrive_expect_tx(
+                                beta_tile_mbar.subview(beta_next_slot),
+                                beta_tile_tx,
+                            )
+                            beta_c0 = beta_head_group
+                            beta_c1 = sequence_start + beta_next * BT
+                            if beta_g > cutlass.Int32(1):
+                                beta_c0 = cutlass.Int32(0)
+                                beta_c1 = beta_row0 + beta_next * beta_rows_per_chunk
+                            prims.cp_async_bulk_tensor_shared_cta_global(
+                                beta_tile_smem.subview(
+                                    beta_next_slot * BETA_TILE_STAGE_ELEMS
+                                ),
+                                tma_desc_beta.get_ptr(),
+                                (beta_c0, beta_c1),
+                                beta_tile_mbar.subview(beta_next_slot),
+                            )
                 raw_stage, raw_wrapped = advance_ring_stage(
                     raw_stage,
                     1,
@@ -6134,6 +6176,7 @@ def host(
     GATE_SCALE_LOG2: cutlass.Constexpr,
     THREADS: cutlass.Constexpr,
     gate_dtype: cutlass.Constexpr,
+    strided_beta: cutlass.Constexpr,
 ) -> None:
     num_sequences = cu_seqlens.shape[0] - 1
     heads = q.shape[2]
@@ -6172,35 +6215,39 @@ def host(
         stride_order=(0, 1, 2, 3),
         swizzle=cuda.TensorMapSwizzle.s128b,
     )
-    # beta transport: one descriptor family over the SAME contiguous [T, H]
-    # memory, runtime-shaped by g = 8/gcd(heads, 8) (see the constants block).
-    # g == 1: view (heads, T) box (8, BT) -- per-head-group 16B rows.
-    # g > 1 : packed view (g*heads, ceil(T/g)) box (g*heads, BT/g + 1).
-    beta_heads = cutlass.Int32(beta.shape[2])
-    beta_lsb = beta_heads & (-beta_heads)
-    beta_g = cutlass.Int32(8) // cutlass.min(beta_lsb, cutlass.Int32(8))
-    beta_is_pair = cutlass.Int32(1)
-    if beta_g == cutlass.Int32(1):
-        beta_is_pair = cutlass.Int32(0)
-    beta_rows = (cutlass.Int32(beta.shape[1]) + beta_g - cutlass.Int32(1)) // beta_g
-    beta_inner = beta_g * beta_heads
-    beta_box_inner = (
-        cutlass.Int32(8) * (cutlass.Int32(1) - beta_is_pair) + beta_inner * beta_is_pair
-    )
-    beta_box_outer = (
-        cutlass.Int32(BT) * (cutlass.Int32(1) - beta_is_pair)
-        + (cutlass.Int32(BT) // beta_g + cutlass.Int32(1)) * beta_is_pair
-    )
-    beta_tma_view = cute.make_tensor(
-        beta.iterator,
-        cute.make_layout((beta_inner, beta_rows), stride=(1, beta_inner)),
-    )
-    tma_desc_beta = cuda.create_tensor_map_tiled_from_view(
-        beta_tma_view,
-        box_dims=(beta_box_inner, beta_box_outer),
-        stride_order=(0, 1),
-        swizzle=cuda.TensorMapSwizzle.none,
-    )
+    # Projection views need not have a TMA-compatible row pitch; placeholder is unused when strided_beta=True.
+    tma_desc_beta = tma_desc_q
+    if cutlass.const_expr(not strided_beta):
+        # beta transport: one descriptor family over the SAME contiguous [T, H]
+        # memory, runtime-shaped by g = 8/gcd(heads, 8) (see the constants block).
+        # g == 1: view (heads, T) box (8, BT) -- per-head-group 16B rows.
+        # g > 1 : packed view (g*heads, ceil(T/g)) box (g*heads, BT/g + 1).
+        beta_heads = cutlass.Int32(beta.shape[2])
+        beta_lsb = beta_heads & (-beta_heads)
+        beta_g = cutlass.Int32(8) // cutlass.min(beta_lsb, cutlass.Int32(8))
+        beta_is_pair = cutlass.Int32(1)
+        if beta_g == cutlass.Int32(1):
+            beta_is_pair = cutlass.Int32(0)
+        beta_rows = (cutlass.Int32(beta.shape[1]) + beta_g - cutlass.Int32(1)) // beta_g
+        beta_inner = beta_g * beta_heads
+        beta_box_inner = (
+            cutlass.Int32(8) * (cutlass.Int32(1) - beta_is_pair)
+            + beta_inner * beta_is_pair
+        )
+        beta_box_outer = (
+            cutlass.Int32(BT) * (cutlass.Int32(1) - beta_is_pair)
+            + (cutlass.Int32(BT) // beta_g + cutlass.Int32(1)) * beta_is_pair
+        )
+        beta_tma_view = cute.make_tensor(
+            beta.iterator,
+            cute.make_layout((beta_inner, beta_rows), stride=(1, beta_inner)),
+        )
+        tma_desc_beta = cuda.create_tensor_map_tiled_from_view(
+            beta_tma_view,
+            box_dims=(beta_box_inner, beta_box_outer),
+            stride_order=(0, 1),
+            swizzle=cuda.TensorMapSwizzle.none,
+        )
     tma_desc_o = cuda.create_tensor_map_tiled_from_view(
         out_tma,
         box_dims=o_tma_box,
@@ -6235,6 +6282,7 @@ def host(
         SAFE_GATE,
         GATE_SCALE_LOG2,
         gate_dtype,
+        strided_beta,
     ).launch(
         grid=(heads, num_sequences, 1),
         block=(THREADS, 1, 1),
@@ -6252,7 +6300,9 @@ def host(
 _CU_CONTENTS_MEMO: dict = {}
 
 
-def _cu_seqlens_contents(cu_seqlens: torch.Tensor) -> tuple:
+def _cu_seqlens_contents(
+    cu_seqlens: torch.Tensor, reuse_inference_memo: bool = True
+) -> tuple:
     """cu_seqlens contents as a host tuple, sync-free on the steady path.
 
     Every plan/decision cache keys on the CONTENTS of cu_seqlens: keying on
@@ -6269,20 +6319,25 @@ def _cu_seqlens_contents(cu_seqlens: torch.Tensor) -> tuple:
     owner is a different (dead or dying) object; and an unchanged
     `_version` (catches in-place mutation, which shares the version
     counter across views). Tensors without version counters (inference
-    mode) memoize with version None and still get the identity protection.
+    mode) memoize with version None and still get the identity protection;
+    ``reuse_inference_memo=False`` re-reads them instead.
     """
 
+    host_contents = host_cu_seqlens_for(cu_seqlens)
+    if host_contents is not None:
+        return host_contents
     key = cu_seqlens.data_ptr()
-    try:
-        ver = cu_seqlens._version
-    except Exception:  # inference tensors track no version counter
-        ver = None
+    ver = None if cu_seqlens.is_inference() else cu_seqlens._version
     ent = _CU_CONTENTS_MEMO.get(key)
-    if ent is not None:
+    if ent is not None and (ver is not None or reuse_inference_memo):
         wr, memo_ver, contents = ent
         if wr() is cu_seqlens and memo_ver == ver:
             return contents
-    contents = tuple(int(x) for x in cu_seqlens.cpu().tolist())
+    source = cast_source_of(cu_seqlens)
+    if source is not None:
+        contents = _cu_seqlens_contents(source, reuse_inference_memo=False)
+    else:
+        contents = tuple(int(x) for x in cu_seqlens.cpu().tolist())
     _CU_CONTENTS_MEMO[key] = (weakref.ref(cu_seqlens), ver, contents)
     return contents
 
@@ -6765,9 +6820,9 @@ def tma_prep_stage_load_inputs(
         token_idx = chunk_start_tok + lane
         beta_value = cutlass.Float32(0.0)
         if token_idx < seqlen:
-            beta_logit = beta_logits[0, sequence_start + token_idx, head_idx].to(
-                cutlass.Float32
-            )
+            beta_logit = beta_logits[
+                0, cutlass.Int64(sequence_start) + token_idx, head_idx
+            ].to(cutlass.Float32)
             half = cutlass.Float32(0.5)
             beta_value = cute.math.tanh(beta_logit * half, approx=True) * half + half
         raw_beta_smem[lane] = beta_value
@@ -8951,6 +9006,11 @@ def kernel_chain_dv2(
                 raw_ready_mbar.subview(raw_stage),
                 (chunk // K2_RAW_STAGE_COUNT) % 2,
             )
+            # The state projection MMA below reads every K-block of state_as_input,
+            # but state_input_ready only covers the right half (packed by CG1). The
+            # left half is packed by CG0 and signalled on state_input_ready_l, which
+            # warp 13 waits before its own state x k MMA; wait for it here as well.
+            state_input_ready_wait(state_input_ready_l_mbar, chunk % 2)
             si_phase12 = state_input_ready_wait(state_input_ready_mbar, si_phase12)
             prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
             output_ready_wait(
@@ -9578,6 +9638,7 @@ def host_unified(
     THREADS: cutlass.Constexpr,
     MODE: cutlass.Constexpr,
     gate_dtype: cutlass.Constexpr,
+    strided_beta: cutlass.Constexpr,
 ) -> None:
     n_seq = cu_seqlens.shape[0] - 1
     heads = q.shape[2]
@@ -9695,6 +9756,7 @@ def host_unified(
             GATE_SCALE_LOG2,
             THREADS,
             gate_dtype,
+            strided_beta,
         )
 
 
@@ -9706,7 +9768,8 @@ def _unified_fakes(
     has_state_ckpt: bool,
     has_state_indices: bool,
     has_checkpoint_state_indices: bool,
-    gate_dtype: type = cutlass.BFloat16,
+    gate_dtype: type,
+    strided_beta: bool,
 ) -> tuple:
     """Union fake-tensor set for the single `host_unified` compile.
 
@@ -9737,7 +9800,17 @@ def _unified_fakes(
     fgate = F(gate_dtype, (1, ss, sh, DK), stride_order=(3, 2, 1, 0), assumed_align=16)
     fa_log = F(cutlass.Float32, (sh,), stride_order=(0,), assumed_align=16)
     fdt = F(cutlass.Float32, (sh, DK), stride_order=(1, 0), assumed_align=16)
-    fbeta = F(cutlass.BFloat16, (1, ss, sh), stride_order=(2, 1, 0), assumed_align=16)
+    if strided_beta:
+        fbeta = cute.runtime.make_fake_tensor(
+            cutlass.BFloat16,
+            shape=(1, ss, sh),
+            stride=(cute.sym_int64(), cute.sym_int64(), 1),
+            assumed_align=2,
+        )
+    else:
+        fbeta = F(
+            cutlass.BFloat16, (1, ss, sh), stride_order=(2, 1, 0), assumed_align=16
+        )
     fcu = F(cutlass.Int64, (scu,), stride_order=(0,), assumed_align=8)
     forder = F(cutlass.Int32, (sn,), stride_order=(0,), assumed_align=8)
     fstate_indices = (
@@ -9942,6 +10015,7 @@ def _make_call(unified: Callable, spec: dict) -> CompiledKDA:
         spec["has_state_indices"],
         spec.get("has_checkpoint_state_indices", False),
     )
+    built_strided_beta = spec.get("strided_beta", False)
 
     def call(
         q,
@@ -9981,7 +10055,8 @@ def _make_call(unified: Callable, spec: dict) -> CompiledKDA:
             state_indices is not None,
             checkpoint_state_indices is not None,
         )
-        if want != built_states:
+        strided_beta = not beta.is_contiguous()
+        if want != built_states or strided_beta != built_strided_beta:
             sibling = compile(
                 dtype=spec["dtype"],
                 state_dtype=spec["state_dtype"],
@@ -9994,6 +10069,7 @@ def _make_call(unified: Callable, spec: dict) -> CompiledKDA:
                 has_state_indices=want[3],
                 has_checkpoint_state_indices=want[4],
                 mode=spec["mode"],
+                strided_beta=strided_beta,
             )
             return sibling(
                 q,
@@ -10031,6 +10107,11 @@ def _make_call(unified: Callable, spec: dict) -> CompiledKDA:
         # feed the kernels directly in token-major memory order: the hosts
         # build every TMA descriptor from explicit (shape, stride) tuples, so
         # no logical permute is needed anywhere.
+        if strided_beta and not _supports_cute_beta_layout(beta):
+            raise ValueError(
+                "beta must have non-overlapping token rows, unit head stride, "
+                "and a flattenable batch"
+            )
         packed_layout = cu_seqlens is not None
         if not packed_layout:
             bsz = int(q.shape[0])
@@ -10152,19 +10233,13 @@ def _make_call(unified: Callable, spec: dict) -> CompiledKDA:
         # execute).  This wrapper does NOT own a third copy -- it only asks the
         # workspace helper which operands to marshal.
         if kind == "engine":
-            # beta rides a TMA descriptor built over the compact [T, H] layout:
-            # the base must be 16B-aligned (cuTensorMapEncodeTiled hard rule)
-            # and the memory contiguous.  Fresh allocator tensors always pass;
-            # an odd-token-offset VIEW at heads % 8 != 0 is the one real way
-            # to violate it -- fail loudly with the one-line fix.
-            if (not beta.is_contiguous()) or beta.data_ptr() % 16:
+            if beta.is_contiguous() and beta.data_ptr() % 16:
                 raise ValueError(
-                    "beta must be contiguous [1, T, H] with a 16-byte-aligned "
-                    "base for the TMA beta transport; pass the unsliced tensor "
-                    "or call .contiguous()"
+                    "contiguous beta must have a 16-byte-aligned base for the TMA beta transport"
                 )
             if (
-                heads % 8
+                beta.is_contiguous()
+                and heads % 8
                 and heads
                 * (BT + 8 // (heads & -heads if heads & -heads < 8 else 8))
                 * 2
@@ -10304,6 +10379,106 @@ def _make_call(unified: Callable, spec: dict) -> CompiledKDA:
     return compiled_call
 
 
+def _unified_kernel_name(
+    dtype,
+    state_dtype,
+    gate_dtype,
+    safe_gate,
+    gate_lower_bound,
+    has_state_in,
+    has_state_out,
+    has_state_ckpt,
+    has_state_indices,
+    has_checkpoint_state_indices,
+    mode,
+    strided_beta,
+) -> str:
+    return make_kernel_name(
+        "unified",
+        dtype,
+        state_dtype,
+        gate_dtype,
+        safe_gate,
+        gate_lower_bound,
+        has_state_in,
+        has_state_out,
+        has_state_ckpt,
+        has_state_indices,
+        has_checkpoint_state_indices,
+        mode,
+        strided_beta,
+    )
+
+
+def _unified_spec_args(
+    dtype,
+    state_dtype,
+    gate_dtype,
+    safe_gate,
+    gate_lower_bound,
+    has_state_in,
+    has_state_out,
+    has_state_ckpt,
+    has_state_indices,
+    has_checkpoint_state_indices,
+    mode,
+    strided_beta,
+):
+    """``(kernel_name, compile_fn)`` of the unified kernel, shared with the
+    jit-cache provider build."""
+    gate_scale_log2 = gate_lower_bound * LOG2_E
+    fakes, fckpt, fcuk, fcheckpoint_state_indices = _unified_fakes(
+        dtype,
+        state_dtype,
+        has_state_in,
+        has_state_out,
+        has_state_ckpt,
+        has_state_indices,
+        has_checkpoint_state_indices,
+        gate_dtype,
+        strided_beta,
+    )
+
+    def compile_unified():
+        return cute.compile(
+            host_unified,
+            *fakes,
+            make_fake_stream(),
+            0,  # seq_route
+            0,  # sm_count
+            0,  # checkpoint_stride_chunks
+            0,  # prep_num_ctas
+            0,  # prep_cpc
+            DEFAULT_SCALE,
+            fckpt,
+            fcuk,
+            fcheckpoint_state_indices,
+            safe_gate,
+            gate_scale_log2,
+            THREADS_PER_CTA,
+            mode,  # MODE constexpr (route specialization)
+            gate_dtype,  # gate ABI dtype constexpr (32-bit vs 16-bit gate path)
+            strided_beta,
+            options="--enable-tvm-ffi",
+        )
+
+    name = _unified_kernel_name(
+        dtype,
+        state_dtype,
+        gate_dtype,
+        safe_gate,
+        gate_lower_bound,
+        has_state_in,
+        has_state_out,
+        has_state_ckpt,
+        has_state_indices,
+        has_checkpoint_state_indices,
+        mode,
+        strided_beta,
+    )
+    return name, compile_unified
+
+
 @lru_cache(maxsize=None)
 def compile(  # noqa: A001
     dtype: type = cutlass.BFloat16,
@@ -10317,6 +10492,8 @@ def compile(  # noqa: A001
     has_state_indices: bool = False,
     has_checkpoint_state_indices: bool = False,
     mode=None,
+    *,
+    strided_beta: bool = False,
 ) -> CompiledKDA:
     """Compile KDA; the returned callable is the single host entry.
 
@@ -10333,6 +10510,7 @@ def compile(  # noqa: A001
       * "engine" -> engine-only build (decomp branch const-folds away).
       * "decomp" -> decomp-only build (engine branch const-folds away).
     ("auto" is accepted as an alias for None.)
+    `strided_beta` selects a runtime-pitch beta load instead of compact beta TMA.
     """
 
     if dtype not in CLI_DTYPES.values():
@@ -10346,37 +10524,26 @@ def compile(  # noqa: A001
         mode = None
     if mode not in (None, "engine", "decomp"):
         raise ValueError(f"Unknown mode: {mode}")
-    gate_scale_log2 = gate_lower_bound * LOG2_E
 
-    fakes, fckpt, fcuk, fcheckpoint_state_indices = _unified_fakes(
+    kernel_name, compile_unified = _unified_spec_args(
         dtype,
         state_dtype,
+        gate_dtype,
+        safe_gate,
+        gate_lower_bound,
         has_state_in,
         has_state_out,
         has_state_ckpt,
         has_state_indices,
         has_checkpoint_state_indices,
-        gate_dtype,
+        mode,
+        strided_beta,
     )
-    unified = cute.compile(
-        host_unified,
-        *fakes,
-        make_fake_stream(),
-        0,  # seq_route
-        0,  # sm_count
-        0,  # checkpoint_stride_chunks
-        0,  # prep_num_ctas
-        0,  # prep_cpc
-        DEFAULT_SCALE,
-        fckpt,
-        fcuk,
-        fcheckpoint_state_indices,
-        safe_gate,
-        gate_scale_log2,
-        THREADS_PER_CTA,
-        mode,  # MODE constexpr (route specialization)
-        gate_dtype,  # gate ABI dtype constexpr (32-bit vs 16-bit gate path)
-        options="--enable-tvm-ffi",
+    unified = build_and_load_cute_dsl_kernel(
+        "kda_chunked_bt16",
+        kernel_name,
+        compile_unified,
+        (os.path.realpath(__file__),),
     )
     fn = _make_call(
         unified,
@@ -10392,6 +10559,7 @@ def compile(  # noqa: A001
             has_state_indices=has_state_indices,
             has_checkpoint_state_indices=has_checkpoint_state_indices,
             mode=mode,
+            strided_beta=strided_beta,
         ),
     )
     # Eager device-module load: keep the module resident from build time with one
@@ -10408,6 +10576,7 @@ def compile(  # noqa: A001
             has_state_indices,
             has_checkpoint_state_indices,
             gate_dtype,
+            strided_beta=strided_beta,
         )
     return fn
 
@@ -10422,6 +10591,8 @@ def _eager_module_load(
     has_state_indices: bool = False,
     has_checkpoint_state_indices: bool = False,
     gate_dtype: type = cutlass.BFloat16,
+    *,
+    strided_beta: bool,
 ) -> None:
     """One launch to make the device module resident so no real call lazy-loads.
 
@@ -10443,6 +10614,10 @@ def _eager_module_load(
             random_state=False,
             gate_dtype=gate_dtype,
         )
+        if strided_beta:
+            beta = torch.empty(
+                (1, seqlen, heads + 1), dtype=beta.dtype, device=beta.device
+            )[..., :heads].copy_(beta)
         out = torch.zeros_like(v)
         initial_state = state if has_state_in else None
         final_state = torch.zeros_like(state) if has_state_out else None

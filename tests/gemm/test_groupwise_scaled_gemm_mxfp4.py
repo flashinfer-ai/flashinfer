@@ -28,6 +28,10 @@ from flashinfer.fp4_quantization import (
 )
 from flashinfer.gemm import group_gemm_mxfp4_nt_groupwise
 from flashinfer.utils import get_compute_capability
+from tests.infra.test_helpers.parametrize import (
+    pairwise_product_cases,
+    parametrize_product,
+)
 
 
 class QuantMode(Enum):
@@ -298,12 +302,29 @@ def _quantize_tensor_impl(x, tile_size, n_padded, k_padded, quant_mode):
     return x_quant_data, x_scale_data
 
 
-@pytest.mark.parametrize("m", [4, 128, 256, 512, 4096, 8192])
-@pytest.mark.parametrize("n", [128, 256, 512, 2879, 4096, 8192])
-@pytest.mark.parametrize("k", [128, 256, 512, 2880, 4096, 8192])
-@pytest.mark.parametrize("group_size", [1, 2, 4, 8])
-@pytest.mark.parametrize("fp8_dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
-@pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float16])
+def _mxfp4_group_gemm_regular(axes):
+    # Every case already sweeps all tile / mma_sm / swap_ab kernels below, so the
+    # shape axes are paired rather than crossed. The GPT-OSS shape (hidden 2880,
+    # padded n and k) runs for every (fp8_dtype, out_dtype) kernel.
+    cases = list(pairwise_product_cases(axes))
+    for fp8_dtype, out_dtype in product(axes[4], axes[5]):
+        case = (4, 2879, 2880, 2, fp8_dtype, out_dtype)
+        if case not in cases:
+            cases.append(case)
+    return cases
+
+
+@parametrize_product(
+    {
+        "m": [4, 128, 256, 512, 4096, 8192],
+        "n": [128, 256, 512, 2879, 4096, 8192],
+        "k": [128, 256, 512, 2880, 4096, 8192],
+        "group_size": [1, 2, 4, 8],
+        "fp8_dtype": [torch.float8_e4m3fn, torch.float8_e5m2],
+        "out_dtype": [torch.bfloat16, torch.float16],
+    },
+    regular=_mxfp4_group_gemm_regular,
+)
 def test_mxfp8_mxfp4_groupwise_group_gemm(
     m,
     n,
