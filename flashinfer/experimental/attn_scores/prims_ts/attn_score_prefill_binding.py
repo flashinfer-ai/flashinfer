@@ -115,12 +115,15 @@ def capacity_profile_engine(
     score_bounds,
     sampler_tactic,
     score_dtype=None,
+    uniform_weight=None,
     **options,
 ):
     """Prepare private stages for a full contiguous, causal K extent."""
     from .attn_score_tactics import use_tactic
     from .runner import _fill_profile_fp8
 
+    if uniform_weight is not None:
+        weights = uniform_weight
     rows, keys = q.shape[0], k.shape[0]
     starts = torch.zeros_like(live_starts)
     ends = torch.arange(1, rows + 1, dtype=torch.int32, device=q.device)
@@ -132,7 +135,8 @@ def capacity_profile_engine(
         q, k = torch.empty_like(q), torch.empty_like(k)
         _fill_profile_fp8(q, generator)
         _fill_profile_fp8(k, generator)
-        weights = torch.full_like(weights, 128**-0.5)
+        if isinstance(weights, torch.Tensor):
+            weights = torch.full_like(weights, 128**-0.5)
         k_scale = torch.ones_like(k_scale)
     score_ends = (
         torch.where(ends > options["top_k"], ends, starts) if score_bounds else None

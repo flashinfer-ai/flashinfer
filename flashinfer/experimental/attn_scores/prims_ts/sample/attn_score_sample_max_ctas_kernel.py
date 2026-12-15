@@ -27,7 +27,6 @@ sampler and the prefill sampler, built from the K2 scorer template.
 
 from __future__ import annotations
 
-import dataclasses
 import hashlib
 import json
 import math
@@ -97,6 +96,7 @@ from .attn_score_config import (
     ParallelSampleConfigMaxCtas,
     ParallelSampleExtremaConfigMaxCtas,
     SampleConfigMaxCtas,
+    _sample_fields,
     _validate_max_ctas_options,
 )
 from .attn_score_tasks import (
@@ -213,7 +213,7 @@ class DecodeSamplerMaxCtas:
         )
         self.fast = cfg.math_mode == "relu_fast"
         mma_n = cfg.mma_n
-        self.tile = (128, mma_n, 128)
+        self.tile = (128, mma_n, cfg.head_dim)
         self.drain_columns = cfg.query_columns if cfg.request_aligned else mma_n
         self.query_groups = cfg.groups_per_request
         self.overlap_query_groups = cfg.query_group_stride != cfg.tile_q
@@ -231,13 +231,9 @@ class DecodeSamplerMaxCtas:
 
     @property
     def compile_spec(self):
-        return tuple(
-            (field.name, getattr(self.cfg, field.name))
-            for field in sorted(
-                dataclasses.fields(self.cfg), key=lambda field: field.name
-            )
-            if field.name not in ("score_slots", "scorer_register_cap")
-        )
+        fields = _sample_fields(self.cfg)
+        del fields["score_slots"], fields["scorer_register_cap"]
+        return tuple(sorted(fields.items()))
 
     @cute.jit
     def request_draw(self, position, request, start, end, samples):
@@ -641,23 +637,24 @@ class DecodeSamplerMaxCtas:
                     zero = cute.make_rmem_tensor((16,), cutlass.Float8E4M3FN)
                     zero.fill(0)
                     cute.autovec_copy(zero, dst)
-            if cutlass.const_expr(self.cfg.request_aligned):
-                for column in cutlass.range(
-                    thread, self.next_n * self.drain_columns, 128
-                ):
-                    query_row = row + column // self.drain_columns
-                    head = column % self.drain_columns
-                    weight = cutlass.Float32(0)
-                    if head < self.heads:
-                        weight = weights[query_row, head]
-                    shared_weights[column, 0] = stage_sample_relu_weight(
-                        weight, head, self.cfg
-                    )
-            else:
-                if thread < self.heads:
-                    shared_weights[thread, 0] = stage_sample_relu_weight(
-                        weights[row, thread], thread, self.cfg
-                    )
+            if cutlass.const_expr(not self.cfg.uniform_query_weight):
+                if cutlass.const_expr(self.cfg.request_aligned):
+                    for column in cutlass.range(
+                        thread, self.next_n * self.drain_columns, 128
+                    ):
+                        query_row = row + column // self.drain_columns
+                        head = column % self.drain_columns
+                        weight = cutlass.Float32(0)
+                        if head < self.heads:
+                            weight = weights[query_row, head]
+                        shared_weights[column, 0] = stage_sample_relu_weight(
+                            weight, head, self.cfg
+                        )
+                else:
+                    if thread < self.heads:
+                        shared_weights[thread, 0] = stage_sample_relu_weight(
+                            weights[row, thread], thread, self.cfg
+                        )
             cute.arch.cp_async_commit_group()
             cute.arch.cp_async_wait_group(0)
             cute.arch.fence_view_async_shared()
@@ -772,11 +769,16 @@ class DecodeSamplerMaxCtas:
                 alignment=128,
             )
         )
-        weights_alloc = smem.add(
-            SmemAllocation(
-                "sample_weights", dtype=cutlass.Float32, count=weight_rows, alignment=16
+        weights_alloc = None
+        if cutlass.const_expr(not self.cfg.uniform_query_weight):
+            weights_alloc = smem.add(
+                SmemAllocation(
+                    "sample_weights",
+                    dtype=cutlass.Float32,
+                    count=weight_rows,
+                    alignment=16,
+                )
             )
-        )
         row_stop_alloc = None
         if cutlass.const_expr(not self.cfg.row_aligned):
             row_stop_alloc = smem.add(
@@ -828,12 +830,14 @@ class DecodeSamplerMaxCtas:
             query_layout.outer,
             query_layout.inner,
         )
-        shared_weights = smem_tensor(
-            block,
-            weights_alloc,
-            cutlass.Float32,
-            cute.make_layout((weight_rows, 1)),
-        )
+        shared_weights = None
+        if cutlass.const_expr(not self.cfg.uniform_query_weight):
+            shared_weights = smem_tensor(
+                block,
+                weights_alloc,
+                cutlass.Float32,
+                cute.make_layout((weight_rows, 1)),
+            )
         shared_scales = key_ring.staged_scales(
             block, self.tile[0], self.cfg.gather_lookahead + 1
         )
@@ -983,6 +987,8 @@ def _sample_rows_signature(tensor, *, fixed_rows=False):
         return tuple(
             _sample_rows_signature(item, fixed_rows=fixed_rows) for item in tensor
         )
+    if isinstance(tensor, float):
+        return 1.0
     if not isinstance(tensor, torch.Tensor):
         return tensor
     return TensorSignature.bind(tensor, axes=() if fixed_rows else (0,))
@@ -1121,6 +1127,7 @@ def resolve_max_ctas_sample_scorer(
     arch,
     pdl=False,
     inline_metadata=False,
+    uniform_query_weight=False,
 ):
     validate_max_ctas_tactic(tactic)
     _validate_sample_plane(capacity, "max_ctas")
@@ -1172,6 +1179,7 @@ def resolve_max_ctas_sample_scorer(
         )
         extra["proposal_ctas"] = tactic.proposal_ctas or DEFAULT_PROPOSAL_CTAS
     cfg = config_type(
+        uniform_query_weight=uniform_query_weight,
         heads=heads,
         page_size=page_size,
         next_n=next_n,

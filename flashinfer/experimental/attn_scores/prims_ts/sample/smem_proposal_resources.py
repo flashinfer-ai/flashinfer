@@ -243,7 +243,9 @@ class SmemProposalResource(MemoryResource):
                     if pos < samples:
                         value = out.values[row, pos]
                     upper[row, pos] = value
-                if cutlass.const_expr(cfg.math_mode == "relu_fast"):
+                if cutlass.const_expr(
+                    cfg.math_mode == "relu_fast" and not cfg.uniform_query_weight
+                ):
                     for head in cutlass.range(lane, cfg.num_heads, lanes_per_row):
                         thresholds[
                             (rows + WARP_SIZE - 1) // WARP_SIZE * WARP_SIZE

@@ -37,6 +37,7 @@ from .attn_score_config import (
     AttnScoreArchitectures,
     AttnScoreBindingEnvelope,
     is_sm100_family,
+    score_config_dict,
 )
 from .attn_score_tactics import AttnScoreTactic
 
@@ -130,6 +131,12 @@ class ShortlistKey:
     next_n: str
     max_keys: str
     max_chunk_size: str
+    uniform_query_weight: bool = False
+
+
+def shortlist_key_dict(key: ShortlistKey) -> dict[str, object]:
+    """Serialize a ShortlistKey, omitting the default uniform_query_weight=False ABI."""
+    return score_config_dict(key)
 
 
 def _row_bands():
@@ -150,6 +157,7 @@ def serving_key(
     next_n=None,
     qkv_dtype="fp8",
     logits_dtype="fp32",
+    uniform_query_weight=False,
     allow_outside=False,
 ):
     """Map a prepared binding to a shortlist band."""
@@ -191,6 +199,7 @@ def serving_key(
         next_n="1" if prefill or next_n == 1 else ">1",
         max_keys=next(b for b, limit in _max_keys_bands() if max_keys <= limit),
         max_chunk_size=_row_bands()[row_band],
+        uniform_query_weight=bool(uniform_query_weight),
     )
 
 
@@ -256,6 +265,7 @@ def parse_shortlists(document):
         raise ValueError("shortlists must be a list")
 
     key_types = get_type_hints(ShortlistKey)
+    required_key_fields = key_types.keys() - {"uniform_query_weight"}
     tactic_fields = {
         "k2_candidate": {
             field.name
@@ -274,7 +284,7 @@ def parse_shortlists(document):
             raise ValueError("shortlist key must be an object with named fields")
         if unknown := raw_key.keys() - key_types.keys():
             raise ValueError(f"unknown shortlist key fields: {sorted(unknown)}")
-        if missing := key_types.keys() - raw_key.keys():
+        if missing := required_key_fields - raw_key.keys():
             raise ValueError(f"missing shortlist key fields: {sorted(missing)}")
         for name, value in raw_key.items():
             expected = key_types[name]
@@ -374,7 +384,7 @@ def offer_key(record):
     return json.dumps(record, sort_keys=True, separators=(",", ":"))
 
 
-def chain_product(tactics):
+def chain_product(tactics, *, fallback=()):
     """Return the stored tactics, then every K1 x K2 pairing they do not list.
 
     Each K1 block, with its route, meets each K2 block and its METADATA choice,
@@ -383,12 +393,16 @@ def chain_product(tactics):
     pairings a shape cannot run.
     """
     stages = {("route", "k1_sample"): {}, ("k2_candidate", "inline_meta"): {}}
-    for tactic in tactics:
+    offers = list(tactics)
+    seen = {offer_key(tactic) for tactic in tactics}
+    for tactic in fallback:
+        if (key := offer_key(tactic)) not in seen:
+            seen.add(key)
+            offers.append(tactic)
+    for tactic in offers:
         for names, pins in stages.items():
             block = {name: tactic[name] for name in names if name in tactic}
             pins.setdefault(offer_key(block), block)
-    seen = {offer_key(tactic) for tactic in tactics}
-    offers = list(tactics)
     samplers, candidates = (pins.values() for pins in stages.values())
     for k1 in samplers:
         for k2 in candidates:
@@ -399,12 +413,23 @@ def chain_product(tactics):
     return tuple(offers)
 
 
+def _lookup_band(band, table):
+    offers = table.get(band)
+    if offers is None and band.math_mode != "relu_fast":
+        offers = table.get(dataclasses.replace(band, math_mode="relu_fast"))
+    return offers
+
+
 def shortlist(key, table=None, *, stored=False):
     """Return a supported band's tactics in table order; tactic 0 serves first.
 
     Serving offers the band's stored tactics followed by their missing K1 x K2
     pairings (``chain_product``); ``stored=True`` returns the table's tactics
     alone, as table tools rewrite them.
+    When ``key.uniform_query_weight`` is True, explicit ``uniform_query_weight=True`` tactics
+    for the resolved band lead (preserving their table indices) and are
+    followed by the band's generic tactics promoted to ``uniform_query_weight=True``,
+    so serving and autotune consider both kinds under one rule.
     A band without its own entry borrows the nearest covered band: the same
     row band at the next larger context band, then the next larger row band
     from the same context band upward, each also through its relu_fast band.
@@ -428,9 +453,15 @@ def shortlist(key, table=None, *, stored=False):
             band = dataclasses.replace(
                 key, max_keys=max_keys, max_chunk_size=max_chunk_size
             )
-            offers = table.get(band)
-            if offers is None and key.math_mode != "relu_fast":
-                offers = table.get(dataclasses.replace(band, math_mode="relu_fast"))
+            offers = _lookup_band(band, table)
+            if key.uniform_query_weight and (offers is None or not stored):
+                generic = _lookup_band(
+                    dataclasses.replace(band, uniform_query_weight=False), table
+                )
+                if offers is None:
+                    offers = generic
+                elif generic:
+                    return chain_product(offers, fallback=generic)
             if offers is not None:
                 return offers if stored else chain_product(offers)
     raise ValueError(f"no shortlist tactic covers {key}")

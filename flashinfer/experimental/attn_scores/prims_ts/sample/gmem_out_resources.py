@@ -78,6 +78,8 @@ class GmemSampleOutResource(MemoryResource):
     sample_parameters: Any = None
     # Assigned by the shared scorer kernel; the sample plane has no splits.
     split_work_unit: Any = None
+    # Optional runtime uniform-head multiplier for uniform_query_weight scoring.
+    uniform_weight: Any = None
     # Dense FP32 sample plane, one row per query.
     values: Any = None
 
@@ -91,6 +93,7 @@ class GmemSampleOutResource(MemoryResource):
         sample_parameters,
         extrema=None,
         proposal=None,
+        uniform_weight=None,
         tile_meta=None,
         context_lens=None,
         capacity=None,
@@ -101,6 +104,7 @@ class GmemSampleOutResource(MemoryResource):
         # The sample plane needs no candidate capacity, cursors or staging.
         del tile_meta, context_lens, capacity, seg_cap, publish_allocation
         MemoryResource.__init__(self, **kwargs)
+        self.uniform_weight = uniform_weight
         self.cfg, self.values, self.index_counts = cfg, values, index_counts
         self.policy_values, self.extrema = policy_values, extrema
         self.proposal = proposal
@@ -197,8 +201,6 @@ class GmemSampleOutResource(MemoryResource):
 
             def emit(query, score):
                 self._store_paged(stage_info, selective_score_f32(score), sub)
-
-            _drain_rows(cfg, acc_lanes, scale, weights, emit, fragment, base)
         else:
             first = Int32(stage_info.work_tile.tile_idx[0]) * Int32(cfg.tile_q)
             first += _epi_wg_q(cfg) * Int32(cfg.queries_per_epi_wg)
@@ -218,10 +220,18 @@ class GmemSampleOutResource(MemoryResource):
                 if row < self.values.shape[0]:
                     self.values[(row, position)] = Float32(score)
 
-            # Keep the sampled score tensor outside the staged strict ReLU branch.
-            _drain_rows(
-                cfg, acc_lanes, scale, weights, emit, fragment, base, defer_emit=True
-            )
+        # Keep the prefill score tensor outside the staged strict ReLU branch.
+        _drain_rows(
+            cfg,
+            acc_lanes,
+            scale,
+            weights,
+            emit,
+            fragment,
+            base,
+            defer_emit=not cfg.page_size,
+            uniform_weight=self.uniform_weight,
+        )
 
     @cute.jit
     def _sample_lane(self):

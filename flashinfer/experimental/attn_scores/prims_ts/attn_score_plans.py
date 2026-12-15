@@ -48,6 +48,8 @@ class BindingShape:
     rows: int
     # Selected keys per row.
     top_k: int
+    # Apply one uniform head weight after ReLU instead of reading a weight tensor.
+    uniform_query_weight: bool = False
 
     def band(self, *, next_n=None, qkv_dtype="fp8", allow_outside=False):
         from .attn_score_shortlists import serving_key
@@ -63,6 +65,7 @@ class BindingShape:
             math_mode=self.math_mode,
             next_n=next_n,
             qkv_dtype=qkv_dtype,
+            uniform_query_weight=self.uniform_query_weight,
             allow_outside=allow_outside,
         )
 
@@ -134,7 +137,8 @@ class DecodeShape(BindingShape):
 
     def tuning_key(self):
         """Identify the exact workload while sharing offers across page sizes."""
-        return _decode_tuning_key(self)
+        key = _decode_tuning_key(self)
+        return (*key, "uniform_query_weight") if self.uniform_query_weight else key
 
 
 # Winner caches serialize these values in this order across page sizes.
@@ -157,7 +161,9 @@ _DECODE_TUNING_KEY_FIELDS = (
     "backend_scope",
 )
 if sorted(_DECODE_TUNING_KEY_FIELDS) != sorted(
-    field.name for field in fields(DecodeShape) if field.name != "page_size"
+    field.name
+    for field in fields(DecodeShape)
+    if field.name not in ("page_size", "uniform_query_weight")
 ):
     raise RuntimeError("DecodeShape fields and its persisted tuning key disagree")
 _decode_tuning_key = attrgetter(*_DECODE_TUNING_KEY_FIELDS)
@@ -244,6 +250,7 @@ def resolve_decode_offer(
         max_keys=shape.keys,
         top_k=shape.top_k,
         math_mode=shape.math_mode,
+        uniform_query_weight=shape.uniform_query_weight,
         l2_cache_bytes=shape.l2_cache_bytes,
         global_pooled=shape.global_pooled,
         balanced_kv=shape.balanced,
@@ -628,6 +635,7 @@ def resolve_bound_decode(plan, sampler, *, rows, next_n, keys, arch, num_pages):
         next_n=next_n,
         top_k=plan.top_k,
         math_mode=cfg.math_mode,
+        uniform_query_weight=cfg.uniform_query_weight,
         sms=num_sms,
         arch=arch,
         tactic=tactic,
@@ -636,6 +644,34 @@ def resolve_bound_decode(plan, sampler, *, rows, next_n, keys, arch, num_pages):
         num_pages=num_pages,
         inline_metadata=metadata.sampler_inline,
     )
+    if (
+        cfg.uniform_query_weight
+        and (
+            arch.name,
+            rows,
+            next_n,
+            cfg.num_heads,
+            cfg.page_size,
+            plan.top_k,
+            cfg.math_mode,
+        )
+        == ("sm_103a", 8, 1, 4, 64, 512, "relu_fast")
+        and tactic.implementation == "pipeline"
+        and tactic.proposal == "parallel_histogram"
+        and tactic.tma_gather
+        and tactic.score_tile_extrema
+        and scorer.threads == 384
+        and grid <= num_sms
+        and scorer.cfg.stage_unroll == 4
+        and k2.global_pooled
+        and k2.sched_mode == "grid_stride"
+        and k2.cta_shards == 55
+        and k2.tile_kv == 128
+        and k2.stage_unroll == 1
+    ):
+        # The implicit K1 fits next to two K2 CTAs in the SM register file.
+        # Reserve SMEM to allow the same one K2 CTA alongside K1 as explicit W.
+        scorer.launch_smem_bytes = 128 * 1024
     tactic = replace(tactic, tma_gather=bool(tactic.tma_gather))
     return ResolvedDecodePlan(
         plan=plan, k2=k2, sampler=(scorer, grid, tactic), metadata=metadata
@@ -679,6 +715,8 @@ class PrefillBinding:
     rows: int
     # Selected keys per query row.
     top_k: int
+    # Apply one uniform head weight after ReLU instead of reading a weight tensor.
+    uniform_query_weight: bool
 
 
 @dataclass(frozen=True)
@@ -700,7 +738,16 @@ class ResolvedPrefillPlan:
 
 
 def prefill_binding_for(
-    arch, *, heads, rows, keys, top_k, math_mode, compression_ratio, capacity=None
+    arch,
+    *,
+    heads,
+    rows,
+    keys,
+    top_k,
+    math_mode,
+    compression_ratio,
+    capacity=None,
+    uniform_query_weight=False,
 ):
     """Prepare the standalone FP8 prefill dispatch at a benchmark shape."""
     capacity = capacity or prefill_binding.prefill_capacity(heads, top_k, keys)
@@ -713,9 +760,11 @@ def prefill_binding_for(
         math_mode,
         arch,
         top_k,
+        uniform_query_weight=uniform_query_weight,
     )
     return PrefillBinding(
         arch=arch,
+        uniform_query_weight=uniform_query_weight,
         heads=heads,
         rows=rows,
         keys=keys,
@@ -733,6 +782,7 @@ def prefill_offers(binding):
 
     shape = BindingShape(
         arch=binding.arch.name,
+        uniform_query_weight=binding.uniform_query_weight,
         num_sms=binding.arch.num_sms,
         heads=binding.heads,
         head_dim=128,
@@ -747,16 +797,8 @@ def prefill_offers(binding):
 def resolve_prefill_plan(binding, *, index=0, records=None):
     """Bind one prefill offer with the binder the public wrapper uses."""
     choices = table_prefill_choices(
-        binding.arch,
-        heads=binding.heads,
-        rows=binding.rows,
-        keys=binding.keys,
-        top_k=binding.top_k,
-        math_mode=binding.math_mode,
-        capacity=binding.capacity,
+        **vars(binding),
         pdl=True,
-        max_partitions=binding.max_partitions,
-        incumbent=binding.incumbent,
         records=records,
         indices=(index,),
     )
@@ -778,6 +820,7 @@ def decode_shape(
     math_mode,
     compression_ratio,
     full_workspace=True,
+    uniform_query_weight=False,
 ):
     from flashinfer.experimental.attn_scores.selective_decode import (
         decode_dispatch,
@@ -788,6 +831,7 @@ def decode_shape(
     dispatch = decode_dispatch(arch=arch, num_heads=heads, **limits)
     return DecodeShape(
         arch=arch.name,
+        uniform_query_weight=uniform_query_weight,
         num_sms=arch.num_sms,
         heads=heads,
         head_dim=128,
@@ -843,6 +887,7 @@ def table_prefill_choices(
     allow_outside=False,
     sampler_identity=None,
     records=None,
+    uniform_query_weight=None,
 ):
     from flashinfer.experimental.attn_scores.prims_ts.sample.attn_score_tactics import (
         SamplerTactic,
@@ -851,8 +896,13 @@ def table_prefill_choices(
     from .attn_score_shortlists import shortlist
 
     num_sms = num_sms or arch.num_sms
+    if uniform_query_weight is None:
+        uniform_query_weight = bool(
+            incumbent is not None and incumbent[0].uniform_query_weight
+        )
     shape = BindingShape(
         arch=arch.name,
+        uniform_query_weight=uniform_query_weight,
         num_sms=num_sms,
         heads=heads,
         head_dim=128,
@@ -881,8 +931,11 @@ def table_prefill_choices(
             max_partitions=max_partitions,
             pdl=pdl,
             qkv_dtype=qkv_dtype,
+            uniform_query_weight=uniform_query_weight,
         )
     base, baseline_plan = incumbent
+    if uniform_query_weight and not base.uniform_query_weight:
+        base = replace(base, uniform_query_weight=True)
 
     def bind(record):
         sampler = None
@@ -916,6 +969,7 @@ def table_prefill_choices(
                 max_partitions=max_partitions,
                 qkv_dtype=qkv_dtype,
                 num_sms=num_sms,
+                uniform_query_weight=uniform_query_weight,
             )
         if any(getattr(cfg, name) != value for name, value in ratio.items()):
             cfg = replace(cfg, **ratio)
@@ -967,6 +1021,7 @@ def bind_prefill_offer(
     max_partitions,
     qkv_dtype="fp8",
     num_sms=None,
+    uniform_query_weight=False,
 ):
     """Bind an alternate against the prepared publication and selector ABI."""
     num_sms = num_sms or arch.num_sms
@@ -994,7 +1049,9 @@ def bind_prefill_offer(
             "prefill geometry exceeds the prepared selector partitions"
         )
     cfg = (
-        pooled_prefill_config(plan, heads, 128, math_mode, pdl)
+        pooled_prefill_config(
+            plan, heads, 128, math_mode, pdl, uniform_query_weight=uniform_query_weight
+        )
         if pooled
         else prefill_candidate_kernel(
             heads,
@@ -1009,6 +1066,7 @@ def bind_prefill_offer(
             keys=keys,
             top_k=top_k,
             qkv_dtype=qkv_dtype,
+            uniform_query_weight=uniform_query_weight,
         ).cfg
     )
     cfg.candidate_buffers(rows, capacity)
@@ -1036,6 +1094,7 @@ def prefill_dispatch_config(
     pdl=True,
     offline=True,
     qkv_dtype="fp8",
+    uniform_query_weight=False,
 ):
     """Resolve the offline public prefill plan and its candidate configuration."""
     split = prefill_binding.default_split(heads, rows, num_sms, math_mode, arch.name)
@@ -1054,6 +1113,7 @@ def prefill_dispatch_config(
         top_k=top_k,
         qkv_dtype=qkv_dtype,
         prefer_eager=offline,
+        uniform_query_weight=uniform_query_weight,
     ).cfg
     return cfg, replace(
         plan,
@@ -1080,6 +1140,7 @@ def prefill_candidate_kernel(
     qkv_dtype=None,
     prefer_eager=False,
     packed_kv_origin=False,
+    uniform_query_weight=False,
 ):
     """Resolve the public banked prefill kernel without compiling or allocating."""
     from .attn_score_kernel import PrimsTSFP8MQASelectiveLogitsKernel
@@ -1120,6 +1181,7 @@ def prefill_candidate_kernel(
         count_segment_span=32,
         candidate_uses_causal_bounds=False,
         math_mode=math_mode,
+        uniform_query_weight=uniform_query_weight,
         tiling=tiling,
         sched_mode="grid_stride",
         banked_candidates=True,
@@ -1158,7 +1220,9 @@ def prefill_candidate_kernel(
     return kernel
 
 
-def pooled_prefill_config(plan, heads, head_dim, math_mode, pdl):
+def pooled_prefill_config(
+    plan, heads, head_dim, math_mode, pdl, *, uniform_query_weight=False
+):
     """Resolve the pooled store layout independently of the banked default."""
     if plan.publication != "pooled" or plan.query_columns % heads:
         raise TacticRejected("pooled query columns must contain whole query rows")
@@ -1173,6 +1237,7 @@ def pooled_prefill_config(plan, heads, head_dim, math_mode, pdl):
         split_kv=plan.split_kv,
         causal_bounds=False,
         math_mode=math_mode,
+        uniform_query_weight=uniform_query_weight,
         pdl=pdl,
         **prefill_binding.pooled_options(plan, heads),
     )

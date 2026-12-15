@@ -17,6 +17,12 @@ import weakref
 
 import torch
 
+from .indexer_config import (
+    resolve_model_config,
+    resolve_uniform_query_weight,
+    validate_uniform_query_weight,
+)
+
 
 @dataclass
 class _EagerBinding:
@@ -150,6 +156,7 @@ class PagedSelectiveTopK:
         head_dim,
         top_k,
         math_mode,
+        uniform_query_weight,
         compression_ratio,
         qkv_dtype,
         logits_dtype,
@@ -176,12 +183,13 @@ class PagedSelectiveTopK:
             raise ValueError(
                 "backend='primsts' requires head_dim 128, FP8 Q/K and FP32 weights and logits"
             )
-        from flashinfer.experimental.attn_scores.indexer_config import (
-            resolve_model_config,
-        )
-
-        resolve_model_config(
+        model_config = resolve_model_config(
             num_heads, head_dim, top_k, compression_ratio, model_config
+        )
+        uniform_query_weight = resolve_uniform_query_weight(
+            uniform_query_weight,
+            backend="primsts",
+            model_config=model_config,
         )
         if not direct_prefill_shape_supported(num_heads):
             raise ValueError("backend='primsts' does not support this head geometry")
@@ -226,6 +234,7 @@ class PagedSelectiveTopK:
             )
         self._max_chunk_size, self._max_batch_size = max_chunk_size, max_batch_size
         self._math_mode = "relu_fast" if math_mode is None else math_mode
+        self.uniform_query_weight = uniform_query_weight
         if self._math_mode not in ("relu_fast", "relu_strict"):
             raise ValueError("backend='primsts' requires relu_fast or relu_strict")
         from flashinfer.experimental.attn_scores.selective_decode import decode_dispatch
@@ -352,9 +361,15 @@ class PagedSelectiveTopK:
         _check_tensor("q", q, self.device, torch.float8_e4m3fn)
         if tuple(q.shape) != (batch, next_n, self.num_heads, 128):
             raise ValueError("q must be contiguous FP8 [B,next_n,H,128]")
-        _check_tensor("weights", weights, self.device, torch.float32)
-        if tuple(weights.shape) != (batch, next_n, self.num_heads):
-            raise ValueError("weights must be contiguous FP32 [B,next_n,H]")
+        weights = validate_uniform_query_weight(
+            weights,
+            uniform_query_weight=self.uniform_query_weight,
+            math_mode=self.math_mode,
+        )
+        if not self.uniform_query_weight:
+            _check_tensor("weights", weights, self.device, torch.float32)
+            if tuple(weights.shape) != (batch, next_n, self.num_heads):
+                raise ValueError("weights must be contiguous FP32 [B,next_n,H]")
         _check_tensor("kv_fused", kv_fused, self.device, torch.uint8)
         if (
             kv_fused.ndim != 4
@@ -427,6 +442,7 @@ class PagedSelectiveTopK:
                     next_n=next_n,
                     top_k=self.top_k,
                     math_mode=self.math_mode,
+                    uniform_query_weight=self.uniform_query_weight,
                     global_pooled=candidate_plan.dispatch.global_pooled,
                     candidate_plan=candidate_plan,
                     compression_ratio=self._compression_ratio,
@@ -450,6 +466,7 @@ class PagedSelectiveTopK:
         binding = (
             layout,
             tuple(t.data_ptr() for t in tensors),
+            weights if isinstance(weights, float) else None,
             next_n,
             out is None,
             sampler_tactic,
@@ -494,6 +511,7 @@ class PagedSelectiveTopK:
                     max_keys=self.max_keys,
                     top_k=self.top_k,
                     math_mode=self.math_mode,
+                    uniform_query_weight=self.uniform_query_weight,
                     num_sms=props.multi_processor_count,
                     arch=attn_score_arch(torch.cuda.get_device_capability(self.device)),
                     global_pooled=choice("_global_pooled", self._global_pooled),
@@ -623,6 +641,7 @@ class PagedSelectiveTopK:
         arch = attn_score_arch(torch.cuda.get_device_capability(self.device))
         shape = DecodeShape(
             arch=arch.name,
+            uniform_query_weight=self.uniform_query_weight,
             num_sms=props.multi_processor_count,
             heads=self.num_heads,
             head_dim=128,

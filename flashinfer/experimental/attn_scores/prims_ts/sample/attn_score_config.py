@@ -44,16 +44,21 @@ from flashinfer.experimental.attn_scores.prims_ts.sample.gmem_out_resources impo
 )
 
 
+def _sample_fields(cfg):
+    return {
+        field.name: getattr(cfg, field.name)
+        for field in dataclasses.fields(cfg)
+        if (field.name != "uniform_query_weight" or cfg.uniform_query_weight)
+    }
+
+
 def _sample_scorer_name(cfg, parts, *, readable):
     """Finish a scorer name with a hash of the remaining static fields."""
     hidden = {
-        field.name: getattr(cfg, field.name)
-        for field in dataclasses.fields(cfg)
-        if field.name not in readable
-        and (
-            field.name not in ("relu_alu_count", "relu_alu_period")
-            or getattr(cfg, field.name)
-        )
+        name: value
+        for name, value in _sample_fields(cfg).items()
+        if name not in readable
+        and (name not in ("relu_alu_count", "relu_alu_period") or value)
     }
     digest = hashlib.sha256(
         json.dumps(
@@ -373,6 +378,7 @@ def _validate_max_ctas_options(options, *, allow_unset=False):
 
 @dataclass(frozen=True, kw_only=True)
 class SampleConfigMaxCtas:
+    head_dim: ClassVar[int] = 128
     min_tmem_columns: ClassVar[int] = 32
     # A gather warpgroup and one scheduler warp.
     threads: ClassVar[int] = (WARPS_PER_WARPGROUP + 1) * WARP_SIZE
@@ -404,6 +410,8 @@ class SampleConfigMaxCtas:
     score_slots: int
     # Selected keys per query row.
     top_k: int
+    # Apply one runtime scalar head weight after the ReLU sum.
+    uniform_query_weight: bool = dataclasses.field(default=False, repr=False)
 
     # ---------------------------------------------------------------------------
     # Tuned tactic
@@ -458,6 +466,8 @@ class SampleConfigMaxCtas:
             raise TacticRejected("sample heads must be a multiple of four in [4,64]")
         if self.page_size not in (32, 64, 128) or self.next_n < 1 or self.top_k < 1:
             raise TacticRejected("invalid paged sample geometry")
+        if type(self.uniform_query_weight) is not bool:
+            raise TacticRejected("uniform_query_weight must be bool")
         if self.math_mode not in ("relu_fast", "relu_strict"):
             raise TacticRejected("sample math_mode must be relu_fast or relu_strict")
         validate_relu_alu_mask(
@@ -495,7 +505,7 @@ class SampleConfigMaxCtas:
             return
         # Wide multi-stage drains stage scales only with four resident CTAs.
         staged_scale_smem = (
-            (self.num_kv_stages * 128 + self.mma_n) * 128
+            (self.num_kv_stages * 128 + self.mma_n) * self.head_dim
             + 128 * 4 * (self.gather_lookahead + 1)
             + 1024
         )

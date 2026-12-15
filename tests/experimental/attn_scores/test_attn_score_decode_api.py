@@ -957,3 +957,45 @@ def test_collecting_another_recovery_workspace_during_capture():
             if gc_was_enabled:
                 gc.enable()
     assert not DecodeQueueRecovery._retired.get(case.q.device)
+
+
+def test_uniform_query_weight_runtime_scalar_multiplier():
+    """Paged sampled and short rows must both keep the captured scalar."""
+    case = decode_case([515, 8192], 5, 8, page_size=64, max_keys=8192)
+    wrapper = make_wrapper(
+        case, heads=8, max_keys=8192, uniform_query_weight=True, return_topk_scores=True
+    )
+    wrapper.plan(case.seq_lens, case.block_table, next_n=case.next_n)
+
+    def check(result, weight):
+        indices, scores = result
+        case.weights.fill_(weight)
+        check_decode(indices, case, 512)
+        check_returned_scores(indices, scores, case)
+
+    check(wrapper.run(case.q, kv_fused=case.pool), 1.0)
+    check(wrapper.run(case.q, 0.25, case.pool), 0.25)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = wrapper.run(case.q, 0.25, case.pool)
+    check(wrapper.run(case.q, 0.0, case.pool), 0.0)
+    case.seq_lens.zero_()
+    graph.replay()
+    check(captured, 0.25)
+    case.seq_lens.copy_(torch.tensor([8192, 300], dtype=torch.int32))
+    graph.replay()
+    check(captured, 0.25)
+    with pytest.raises(ValueError, match="uniform_query_weight=True"):
+        wrapper.run(case.q, case.weights, case.pool)
+    with pytest.raises(ValueError, match="finite"):
+        wrapper.run(case.q, 1e100, case.pool)
+
+
+def test_qwen38_paged_decode_auto_enables_uniform_query_weight():
+    """Only an explicitly named Qwen model can omit the paged weights."""
+    case = decode_case([4096], 1, 4, page_size=64, max_keys=4096)
+    options = dict(heads=4, max_keys=4 * 4096, compression_ratio=4)
+    wrapper = make_wrapper(case, **options, model_config="Qwen3.8-Flash-Next")
+    wrapper.plan(case.seq_lens, case.block_table, next_n=1)
+    case.weights.fill_(1)
+    check_decode(wrapper.run(case.q, kv_fused=case.pool), case, 512)
