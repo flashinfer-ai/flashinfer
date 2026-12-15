@@ -166,7 +166,7 @@ def test_shared_staging_graphs_share_workspace(cuda_device):
 @pytest.mark.parametrize("prequantized", [False, True])
 def test_bucket_bounded_shared_staging_graphs(cuda_device, prequantized, monkeypatch):
     if not prequantized:
-        stage = shared_expert._shared_bf16_stager()
+        stage = common_shared_expert._shared_bf16_stager()
         if stage is None:
             pytest.skip("requires the fused BF16 stager")
         monkeypatch.setenv("FLASHINFER_MEGA_FUSED_STAGE", "1")
