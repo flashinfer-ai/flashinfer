@@ -440,6 +440,10 @@ def _run_shared_layer(
         import flashinfer
         from flashinfer.autotune_cache import MeasurementPolicy
 
+        from flashinfer.autotuner import AutoTuner
+
+        # A winner left in memory by an earlier search would skip this one.
+        AutoTuner.get().clear_cache()
         search = make_layer(kernel_config)
         try:
             with (
