@@ -574,13 +574,19 @@ def qsa_prefill_topk_indexer(
     max_row_keys : int
         Host-side upper bound of ``row_ends - row_starts`` over all rows. It
         must really bound every row: the per-row ranges are not read back to
-        the host, and a longer row is undefined behavior.
+        the host, and a longer row is undefined behavior. The candidate
+        workspace and the scoring pass are planned from this value, so a
+        loose bound above 512 costs both even when no row has that many
+        visible blocks; pass the tightest bound available.
     longest_request_rows : Optional[int]
-        Host-side number of rows of the request that owns ``max_row_keys``
-        (the largest such count if several requests tie); for a single
-        request it is ``rows``. Only read by the ``"auto"`` gate. The count
-        cannot be derived from the other arguments, so when it is omitted
-        ``"auto"`` serves only calls with ``max_row_keys <= 512``.
+        Host-side number of rows of the request with the greatest actual
+        visible-block count, i.e. the largest ``row_ends - row_starts`` of
+        any of its rows (the largest row count if several requests tie); for
+        a single request it is ``rows``. It is defined by the requests, not
+        by ``max_row_keys``, which may be a loose bound that no request
+        reaches. Only read by the ``"auto"`` gate. The count cannot be
+        derived from the other arguments, so when it is omitted ``"auto"``
+        serves only calls with ``max_row_keys <= 512``.
     out : Optional[torch.Tensor]
         Caller-owned int32 ``[rows, 2051]`` output; allocated when omitted.
     backend : str

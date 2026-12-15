@@ -137,8 +137,9 @@ def auto_gate_reason(
     That request's row count is not an input of the kernel and cannot be
     bounded from ``rows``, ``num_keys`` and ``max_row_keys``: a request shorter
     than one block has rows but no keys, and ``max_row_keys`` may be a loose
-    bound. The caller therefore passes it as ``longest_request_rows`` (for a
-    single request it is ``rows``); without it a call whose rows can see more
+    bound. The caller therefore passes it as ``longest_request_rows``: the row
+    count of the request with the greatest actual visible-block count (for a
+    single request it is ``rows``). Without it a call whose rows can see more
     than 512 blocks is outside the gate.
     """
     if max_row_keys <= AUTO_GATE_MAX_ROW_KEYS_ANY_ROWS:
@@ -172,14 +173,21 @@ def run(
     max_row_keys: int,
 ) -> None:
     module = _get_qsa_prefill_topk_indexer_module()
-    if q.dtype == torch.float8_e4m3fn and max_row_keys > QSA_INDEXER_BLOCK_TOPK:
-        # FP8 indexer caches: widen to the kernel's BF16 operands. The cast is
-        # exact (every e4m3 value is a BF16 value), runs on the caller's
-        # stream, and is captured by a CUDA graph like the kernel itself. When
-        # no row sees more than 512 blocks nothing is scored and the kernel
-        # reads neither tensor, so they are passed through as they are.
-        q = q.to(torch.bfloat16)
-        compressed_keys = compressed_keys.to(torch.bfloat16)
+    if q.dtype == torch.float8_e4m3fn:
+        if max_row_keys > QSA_INDEXER_BLOCK_TOPK:
+            # FP8 indexer caches: widen to the kernel's BF16 operands. The
+            # cast is exact (every e4m3 value is a BF16 value), runs on the
+            # caller's stream, and is captured by a CUDA graph like the
+            # kernel itself.
+            q = q.to(torch.bfloat16)
+            compressed_keys = compressed_keys.to(torch.bfloat16)
+        else:
+            # max_row_keys <= 512: nothing is scored and the kernel reads
+            # neither tensor, so no copy is made. They cross the native
+            # boundary as zero-copy byte views, because tensor exchange is
+            # not available for the FP8 dtype on every supported stack.
+            q = q.view(torch.uint8)
+            compressed_keys = compressed_keys.view(torch.uint8)
     # Candidate-list workspace, sized from the shapes alone. It is allocated
     # per call through torch so that it follows the caller's allocator, stream
     # and CUDA-graph capture; nothing is cached inside the extension.

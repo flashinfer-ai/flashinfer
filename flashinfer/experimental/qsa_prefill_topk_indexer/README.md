@@ -57,8 +57,9 @@ backend selection.
 - `backend="auto"` dispatches the kernel only inside the gate where it was
   measured faster than the serving path's existing indexer, both eagerly and
   under CUDA-graph replay: `max_row_keys <= 512`, or at least 512 rows in the
-  request with the longest context (`longest_request_rows >= 512`; for a single
-  request the caller passes `longest_request_rows=rows`). FP8 inputs need 1024
+  request with the longest context (`longest_request_rows >= 512`, the row
+  count of the request with the most visible blocks, whatever bound is passed
+  as `max_row_keys`; for a single request it is `rows`). FP8 inputs need 1024
   such rows instead of 512. That row count cannot be derived from the other
   arguments (a request shorter than one block has rows but no keys, and
   `max_row_keys` may be a loose bound), so a call that omits it is inside the
@@ -73,8 +74,11 @@ backend selection.
   CUDA-graph safe: warm up once before capture so the JIT module is built.
 - Memory: each call allocates a temporary candidate workspace through torch,
   about 32 KiB per (row, key-split) pair — roughly 0.5 GiB for a 16,384-row
-  call — and frees it on return. Calls where no row has more than 512 visible
-  blocks need none.
+  call — and frees it on return. The workspace is planned from the supplied
+  `max_row_keys`, not from the per-row ranges on the device: a call with
+  `max_row_keys <= 512` needs none, and a loose bound above 512 allocates the
+  workspace (and runs the scoring pass) even when no row has that many visible
+  blocks, so pass the tightest bound available.
 - Caller contract (validated where it is cheap): `q`, `compressed_keys` and
   `out` contiguous, `out` and BF16 inputs 16-byte aligned; `row_starts`/`row_ends` int32,
   `query_positions` int64, `sequence_lengths_for_rows` int32 (accepted for

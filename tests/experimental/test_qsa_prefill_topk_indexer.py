@@ -4,6 +4,8 @@
 """QSA stage-1 prefill top-k block indexer over flat BF16 or FP8 keys (SM107)
 against an exact PyTorch reference and a tie-aware selection rule."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -290,16 +292,41 @@ def test_fp8_cuda_graph_replay_and_unaligned_view():
     assert torch.equal(out, eager)
 
 
-def test_fp8_rows_within_budget_skip_widening():
-    """With no row above 512 visible blocks nothing is scored, so FP8 inputs
-    are passed through unwidened (a storage-offset view included) and the
-    output is the reference's."""
+def test_fp8_rows_within_budget_skip_widening(monkeypatch):
+    """With max_row_keys <= 512 nothing is scored, so FP8 inputs are not
+    widened: the native runner receives zero-copy byte views of the caller's
+    storage (a storage-offset view included) and the output is the
+    reference's. Above the budget it receives BF16 copies."""
+    from flashinfer.experimental.qsa_prefill_topk_indexer import backend
+
+    module = backend._get_qsa_prefill_topk_indexer_module()
+    seen = []
+
+    def run(selected, q, compressed_keys, *rest):
+        seen.append((q, compressed_keys))
+        return module.run(selected, q, compressed_keys, *rest)
+
+    monkeypatch.setattr(
+        backend,
+        "_get_qsa_prefill_topk_indexer_module",
+        lambda: SimpleNamespace(run=run, scratch_bytes=module.scratch_bytes),
+    )
     fp8, wide = to_fp8(make_inputs((0, 1000), (2051, 1051), seed=35))
     assert fp8[6] <= BLOCK_TOPK
     flat = torch.zeros(fp8[1].numel() + 1, dtype=FP8, device="cuda")
     fp8[1] = flat[1:].view_as(fp8[1]).copy_(fp8[1])
     out = qsa_prefill_topk_indexer(*fp8, backend="specialized")
     assert torch.equal(out, ref_qsa_prefill_topk_indexer(*wide))
+    for passed, given in zip(seen.pop(), fp8[:2], strict=True):
+        assert passed.dtype == torch.uint8 and passed.shape == given.shape
+        assert passed.data_ptr() == given.data_ptr()  # no copy
+
+    fp8, _ = to_fp8(make_inputs((0,), (2056,), seed=36))
+    assert fp8[6] > BLOCK_TOPK
+    qsa_prefill_topk_indexer(*fp8, backend="specialized")
+    for passed, given in zip(seen.pop(), fp8[:2], strict=True):
+        assert passed.dtype == torch.bfloat16
+        assert passed.data_ptr() != given.data_ptr()
 
 
 def test_mixed_dtypes_are_rejected():
