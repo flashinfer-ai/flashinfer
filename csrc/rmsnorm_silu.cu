@@ -31,8 +31,8 @@ void rmsnorm_silu(TensorView output, TensorView input, TensorView weight, double
   // A contiguous slice can still start partway through a vector.
   auto check_layout = [](TensorView tensor, size_t alignment, const char* name) {
     CHECK_CUDA(tensor);
-    TVM_FFI_ICHECK(tensor.IsContiguous()) << name << " must be contiguous";
-    TVM_FFI_ICHECK_EQ(reinterpret_cast<uintptr_t>(tensor.data_ptr()) % alignment, 0)
+    check_contiguous(tensor, name);
+    TVM_FFI_CHECK(reinterpret_cast<uintptr_t>(tensor.data_ptr()) % alignment == 0, ValueError)
         << name << " must be aligned to " << alignment << " bytes";
   };
   check_layout(input, alignof(Ktraits::Ivec::Vec_type), "input");

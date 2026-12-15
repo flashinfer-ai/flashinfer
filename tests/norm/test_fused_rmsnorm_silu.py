@@ -445,7 +445,7 @@ def test_invalid_vector_layout(name, layout):
     else:
         kwargs[name] = F.pad(tensor.flatten(), (1, 0))[1:].view_as(tensor)
         message = f"{name} must be aligned"
-    with pytest.raises(RuntimeError, match=message):
+    with pytest.raises(ValueError, match=message):
         flashinfer.fused_rmsnorm_silu(**kwargs)
 
 
@@ -464,7 +464,7 @@ def test_invalid_block_scale_layout(layout):
     else:
         scale = storage.flatten()[1 : 1 + 17 * 16].view(17, 16)
         message = "block_scale must be aligned"
-    with pytest.raises(RuntimeError, match=message):
+    with pytest.raises(ValueError, match=message):
         flashinfer.fused_rmsnorm_silu(x, weight, out=out, block_scale=scale)
 
 
