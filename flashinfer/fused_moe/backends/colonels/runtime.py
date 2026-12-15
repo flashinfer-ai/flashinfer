@@ -144,6 +144,10 @@ class Workspace:
         scratch=None,
     ):
         block_sizes = tuple(block_sizes)
+        # Only the logits sorter requires a power-of-two tile up to 256.
+        self._gemv_block_m = next(
+            (bm for bm in block_sizes if 0 < bm <= 256 and bm.bit_count() == 1), None
+        )
         self.routing = {}
         if block_sizes:
             # Each tactic consumes its routing outputs before the next sort.
@@ -167,8 +171,12 @@ class Workspace:
         # GEMV consumes the router's int16 top-k IDs, not the permutation.
         ids = None
         if block_m is None:
+            block_m = self._gemv_block_m
+            if block_m is None:
+                raise ValueError(
+                    "GEMV logits routing requires a configured power-of-two block_m in [1, 256]"
+                )
             ids = torch.empty_like(weights, dtype=torch.int16)
-            block_m = next(iter(self.routing))
         m, experts = logits.shape
         tiles = get_max_num_tiles(m, weights.shape[1], experts, block_m)
         buffers = self.routing[block_m]
