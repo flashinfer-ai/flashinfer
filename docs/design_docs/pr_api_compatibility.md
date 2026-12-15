@@ -77,6 +77,13 @@ per-parameter diagnostics remain in the report artifact.
 
 ## Maintainer exception
 
+The read-only `pull_request` trigger is skipped for conflicting PRs and head
+commits containing CI-skip instructions. If no automatic scan appears, run
+`pr-api-compatibility-report.yml` on `main` with `pr_number` through
+`workflow_dispatch`. Manual and automatic scans capture one head for all pending,
+scan and failure steps; an older job cannot publish to a replacement head.
+Only revision-validated scan attempts produce the downloadable report artifact.
+
 ```text
 @flashinfer-bot API BREAK expected, reason: intentional API cleanup
 ```

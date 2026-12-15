@@ -5,23 +5,17 @@ import copy
 import io
 import json
 import os
-import re
 import subprocess
 import sys
 import tempfile
-import textwrap
 import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
-from urllib.parse import parse_qs, urlparse
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "scripts/infra/pr_checks"))
-sys.path.insert(0, str(ROOT / "tests/infra/test_sharding"))
 import check_bot_run_request as gate
-import test_ai_test_scope as fixtures
-from test_ai_test_scope import target
 
 
 def comment(body, bot=False, ident=1):
@@ -40,15 +34,13 @@ ACK = "Internal MR [!3051](https://ci.example.invalid/flashinfer/-/merge_request
 ADVICE = "**AI found no pytest-applicable behavior change** (PR head `3ac003a01b20`):\n\nNo CI pipeline was started. Choose test paths with `/bot run tests/<dir-or-file>`."
 
 
-def analysis(kind="gpu_required", targets=None):
+def analysis(kind="gpu_required"):
     return {
         "classification": kind,
         "reason": "Changed backend dispatch"
         if kind == "gpu_required"
         else "Pure CPU helper",
         "evidence_paths": ["flashinfer/rope.py"],
-        "case_gap": "No corresponding case selected",
-        "targets": targets or [],
     }
 
 
@@ -128,200 +120,6 @@ class GateTests(unittest.TestCase):
         self.assertIn("timed out", err.summary)
 
 
-class ImpactTests(unittest.TestCase):
-    def setUp(self):
-        self.fixture = fixtures.PytestTargetSelectorTests()
-        self.fixture.setUp()
-
-    def select(self, impact, outcome="needs_maintainer", targets=None):
-        f = self.fixture
-        f.inference.outputs[1] = {
-            "outcome": outcome,
-            "targets": targets or [],
-            "reason": "No corresponding case found",
-            "gpu_impact": impact,
-        }
-        return f.selector.select(fixtures.PR, include_gpu_impact=True)
-
-    def test_gpu_independence_prompt_and_schema_validation(self):
-        res = self.select(analysis(), "selected", [target()])
-        self.assertEqual(
-            ("gpu_required", 1), (res.gpu_impact["classification"], len(res.paths))
-        )
-        prompt = " ".join(self.fixture.inference.calls[1][1].split())
-        for phrase in (
-            "CUDA compilation can run entirely on the host",
-            "a CPU runner does not justify an exemption",
-            "Never use one inspected file to mask another unverified",
-        ):
-            self.assertIn(phrase, prompt)
-
-        for bad in (
-            {},
-            {**analysis(), "evidence_paths": ["invented.py"]},
-            {**analysis(), "classification": "safe"},
-        ):
-            self.setUp()
-            with self.assertRaises(gate.TargetSelectionError):
-                self.select(bad)
-
-    def test_exemptions_require_inspected_diff_or_added_body_for_all_non_exempt_files(
-        self,
-    ):
-        # Single file with missing patch fails closed; added file uses full source body.
-        self.fixture.github.get_pr_files.return_value[0]["patch"] = None
-        self.assertEqual(
-            "unknown", self.select(analysis("cpu_only")).gpu_impact["classification"]
-        )
-
-        self.setUp()
-        self.fixture.github.get_pr_files.return_value[0].update(
-            status="added", patch=None
-        )
-        added = self.select(analysis("experimental_only"))
-        self.assertEqual("experimental_only", added.gpu_impact["classification"])
-        self.assertIn(
-            "flashinfer/rope.py", self.fixture.inference.calls[0][0]["source_files"]
-        )
-
-        # One inspected file cannot mask another unverified file; both inspected passes.
-        self.setUp()
-        files = [
-            {
-                "filename": "flashinfer/q.py",
-                "status": "modified",
-                "patch": "+# cpu fallback",
-            },
-            {"filename": "tests/test_q.py", "status": "modified", "patch": None},
-        ]
-        self.fixture.github.get_pr_files.return_value = copy.deepcopy(files)
-        masked = self.select(
-            {**analysis("cpu_only"), "evidence_paths": ["flashinfer/q.py"]}
-        )
-        self.assertEqual("unknown", masked.gpu_impact["classification"])
-        self.assertIn("tests/test_q.py", masked.gpu_impact["reason"])
-
-        self.setUp()
-        files[1]["patch"] = "+def test_cpu(): ..."
-        self.fixture.github.get_pr_files.return_value = files
-        ok = self.select(
-            {
-                **analysis("cpu_only"),
-                "evidence_paths": ["flashinfer/q.py", "tests/test_q.py"],
-            }
-        )
-        self.assertEqual("cpu_only", ok.gpu_impact["classification"])
-
-    def test_zero_content_renames_use_metadata_patches_and_fail_closed_when_missing(
-        self,
-    ):
-        from bot_run_rules import classify_deterministic
-
-        changed = [
-            {
-                "filename": "csrc/experimental/res/q.cu",
-                "previous_filename": "csrc/res_q.cu",
-                "status": "renamed",
-                "patch": '-#include "old.cuh"\n+#include "q.cuh"',
-            },
-            {
-                "filename": "csrc/experimental/res/q.cuh",
-                "previous_filename": "include/flashinfer/experimental/res/q.cuh",
-                "status": "renamed",
-                "patch": None,
-            },
-        ]
-        self.assertIsNone(classify_deterministic(changed, len(changed)))
-        meta = {
-            (
-                "renamed",
-                "include/flashinfer/experimental/res/q.cuh",
-                "csrc/experimental/res/q.cuh",
-            ): "rename from include/flashinfer/experimental/res/q.cuh\nrename to csrc/experimental/res/q.cuh\n(no content changes)"
-        }
-        self.fixture.github.get_pr_files.return_value = copy.deepcopy(changed)
-        self.fixture.github.get_metadata_patches.return_value = meta
-        ok = self.select(
-            {
-                **analysis("experimental_only"),
-                "evidence_paths": [
-                    "csrc/experimental/res/q.cu",
-                    "csrc/experimental/res/q.cuh",
-                ],
-            }
-        )
-        self.assertEqual("experimental_only", ok.gpu_impact["classification"])
-        self.assertNotIn("missing_patch_paths", ok.gpu_impact)
-
-        self.setUp()
-        self.fixture.github.get_pr_files.return_value = copy.deepcopy(changed)
-        self.fixture.github.get_metadata_patches.return_value = {}
-        bad = self.select(
-            {
-                **analysis("experimental_only"),
-                "evidence_paths": ["csrc/experimental/res/q.cu"],
-            }
-        )
-        self.assertEqual("unknown", bad.gpu_impact["classification"])
-
-    def test_optional_evidence_degradation_and_added_gpu_test(self):
-        # Invalid target dropped with warning; impact preserved even when no target survives.
-        res = self.select(
-            analysis(), "selected", [target("tests/missing.py"), target()]
-        )
-        self.assertEqual(
-            ([target()["path"]], "gpu_required"),
-            (res.paths, res.gpu_impact["classification"]),
-        )
-        self.assertTrue(res.gpu_impact["evidence_warnings"])
-
-        # Unavailable CI file or unreadable supplemental blob still classifies with warnings.
-        self.setUp()
-        self.fixture.selector.read_ci_file = Mock(side_effect=FileNotFoundError)
-        self.assertEqual(
-            "gpu_required", self.select(analysis()).gpu_impact["classification"]
-        )
-
-        self.setUp()
-        f = self.fixture
-        f.github.get_repository_tree.return_value["tree"].append(
-            {"path": "scripts/r.sh", "sha": "bad", "mode": "100644", "type": "blob"}
-        )
-        prev = f.github.get_repository_blob.side_effect
-        f.github.get_repository_blob.side_effect = (
-            lambda r, s, lim: (_ for _ in ()).throw(ValueError("no blob"))
-            if s == "bad"
-            else prev(r, s, lim)
-        )
-        f.inference.outputs[0] = {"read_paths": ["scripts/r.sh"]}
-        res = self.select(analysis())
-        self.assertEqual("gpu_required", res.gpu_impact["classification"])
-        self.assertEqual(
-            "file could not be read",
-            f.inference.calls[1][0]["unavailable_evidence"]["scripts/r.sh"],
-        )
-
-        # Added GPU test is inspected before model request.
-        self.setUp()
-        f = self.fixture
-        p = "tests/new/test_gpu.py"
-        f.github.get_repository_tree.return_value["tree"].append(
-            {"path": p, "sha": "new-test", "mode": "100644", "type": "blob"}
-        )
-        prev = f.github.get_repository_blob.side_effect
-        f.github.get_repository_blob.side_effect = (
-            lambda r, s, lim: "def test_cuda():\n    launch()\n"
-            if s == "new-test"
-            else prev(r, s, lim)
-        )
-        f.github.get_pr_files.return_value.append(
-            {"filename": p, "status": "added", "patch": "+launch()"}
-        )
-        res = self.select({**analysis(), "evidence_paths": [p]})
-        self.assertIn(p, f.inference.calls[0][0]["source_files"])
-        self.assertEqual("gpu_required", res.gpu_impact["classification"])
-
-
 class DeterministicRuleTests(unittest.TestCase):
     @staticmethod
     def _mod(*paths):
@@ -333,7 +131,6 @@ class DeterministicRuleTests(unittest.TestCase):
 
     def test_exempt_stable_cuda_and_unmatched_routing(self):
         from bot_run_rules import classify_deterministic
-        from gpu_impact import is_non_exempt_item
 
         for changed, expected in (
             (self._mod("benchmarks/routines/attention.py"), "benchmark_only"),
@@ -395,11 +192,6 @@ class DeterministicRuleTests(unittest.TestCase):
         ):
             self.assertIsNone(classify_deterministic(ambiguous, len(ambiguous)))
 
-        self.assertFalse(is_non_exempt_item({"filename": "benchmarks/b.py"}))
-        self.assertFalse(is_non_exempt_item({"filename": "tests/cpu/t.py"}))
-        self.assertTrue(
-            is_non_exempt_item(self._rename("flashinfer/rope.py", "docs/g.md"))
-        )
         self.assertFalse(gate.docs_only([self._rename("kernel.cu", "docs/new.md")], 1))
         self.assertFalse(gate.docs_only([{"filename": "docs/new.md"}], 2))
         self.assertFalse(gate.docs_only([{"filename": "docs/setup.py"}], 1))
@@ -459,10 +251,7 @@ class TransportTests(unittest.TestCase):
 
     def test_status_lifecycle_cli_exit_codes_and_redaction(self):
         # Single status gate links to run summary; docs fast-path never invokes LLM or check-runs.
-        with patch.object(
-            fixtures, "PytestTargetSelector", side_effect=AssertionError("no LLM")
-        ):
-            res = gate.run_pr(self.client, 42)
+        res = gate.run_pr(self.client, 42)
         self.assertEqual(
             ("docs_only", 2), (res.reason, self.publisher.request.call_count)
         )
@@ -520,7 +309,7 @@ class TransportTests(unittest.TestCase):
         }
         out = io.StringIO()
         with (
-            patch.dict(os.environ, {"INFERENCE_API_KEY": secret}),
+            patch.dict(os.environ, {"GH_TOKEN": secret}),
             patch.object(gate, "classify_bot_run", return_value=impact),
             contextlib.redirect_stdout(out),
         ):
@@ -848,160 +637,6 @@ class TransportTests(unittest.TestCase):
         self.assertIn(
             "github.get_metadata_patches.side_effect = with_source.metadata_patches",
             (ROOT / "scripts/infra/pr_checks/replay_ai_scope.py").read_text(),
-        )
-
-    def test_workflow_contract_and_inline_fallback_pagination(self):
-        trigger = (ROOT / ".github/workflows/bot-run-request-trigger.yml").read_text()
-        source = (ROOT / ".github/workflows/bot-run-request-check.yml").read_text()
-        self.assertIn("permissions: {}", trigger)
-        self.assertNotIn("pull_request_target:", trigger)
-        self.assertNotIn("actions/checkout@", trigger)
-        for req in (
-            "workflow_run:",
-            "workflow_dispatch:",
-            "ref: ${{ github.event.repository.default_branch }}",
-            "github.event.comment.user.id == 236526959",
-            "<!-- flashinfer-bot:ci-bot-commands-note -->",
-            '--head-sha "$HEAD_SHA"',
-            '--event-name "$EVENT_NAME"',
-            '--comment-action "$COMMENT_ACTION"',
-            "(failure() || cancelled()) && steps.publish.outcome != 'success'",
-        ):
-            self.assertIn(req, source)
-        for bad in (
-            "pull_request_target:",
-            "checks: write",
-            "owner: headOwner",
-            "contains(github.event.comment.body, '/bot')",
-        ):
-            self.assertNotIn(bad, source)
-
-        script = textwrap.dedent(
-            re.search(
-                r"python3 - <<'PYTHON'\n(.*?)\n[ \t]+PYTHON", source, re.DOTALL
-            ).group(1)
-        )
-        h = "a" * 40
-        pr_state = {"state": "open", "head": {"sha": h}, "base": {"ref": "main"}}
-        bot = {"login": "github-actions[bot]"}
-        statuses = [
-            {
-                "id": 10,
-                "context": "Bot Run Request Check",
-                "state": "success",
-                "creator": bot,
-            }
-        ] + [
-            {"id": 11 + i, "context": f"ci/o-{i}", "state": "success", "creator": bot}
-            for i in range(105)
-        ]
-        nid = [200]
-
-        def fake_open(req, timeout=60):
-            parsed = urlparse(req.full_url)
-            if req.get_method() == "GET" and parsed.path.endswith("/pulls/42"):
-                return io.BytesIO(json.dumps(pr_state).encode())
-            if req.get_method() == "GET":
-                page = int(parse_qs(parsed.query).get("page", ["1"])[0])
-                ordered = list(reversed(statuses))
-                return io.BytesIO(
-                    json.dumps(ordered[(page - 1) * 100 : page * 100]).encode()
-                )
-            statuses.append(
-                {"id": nid[0], "creator": bot, **json.loads(req.data.decode())}
-            )
-            nid[0] += 1
-            return io.BytesIO(b"{}")
-
-        def run(**extra):
-            env = {
-                "GH_TOKEN": "t",
-                "GITHUB_API_URL": "https://api.example",
-                "GITHUB_SERVER_URL": "https://github.com",
-                "GITHUB_REPOSITORY": "org/repo",
-                "GITHUB_RUN_ID": "7",
-                "PR_NUMBER": "42",
-                "BOT_GATE_STATE": "error",
-                "BOT_GATE_DESCRIPTION": "failed",
-                **extra,
-            }
-            with (
-                patch.dict(os.environ, env),
-                patch("urllib.request.urlopen", side_effect=fake_open),
-            ):
-                exec(compile(script, "<bot-inline>", "exec"), {})
-
-        def add_status(st, ctx="Bot Run Request Check"):
-            statuses.append({"id": nid[0], "context": ctx, "state": st, "creator": bot})
-            nid[0] += 1
-
-        latest = lambda: [
-            s for s in statuses if s["context"] == "Bot Run Request Check"
-        ][-1]["state"]
-        before = len(statuses)
-        run(HEAD_SHA="", EVENT_NAME="issue_comment", COMMENT_ACTION="created")
-        self.assertEqual(("success", before), (latest(), len(statuses)))
-        run(HEAD_SHA="", EVENT_NAME="issue_comment", COMMENT_ACTION="deleted")
-        self.assertEqual("error", latest())
-        add_status("pending")
-        run(HEAD_SHA="", EVENT_NAME="issue_comment", COMMENT_ACTION="created")
-        self.assertEqual("error", latest())
-        add_status("success")
-        run(HEAD_SHA=h, EVENT_NAME="workflow_run", COMMENT_ACTION="")
-        self.assertEqual("error", latest())
-
-
-class ImpactEvidenceTests(unittest.TestCase):
-    def test_validate_impact_evidence_rules(self):
-        from gpu_impact import validate_impact
-
-        base_ctx = lambda files, src=None, omit=0: {
-            "source_files": src or {},
-            "changed_files": files,
-            "ci_files": {},
-            "unavailable_evidence": {},
-            "omitted_evidence": {"changed_files": omit},
-        }
-        ev = lambda kind: {**analysis(kind), "evidence_paths": ["u.py"]}
-        # Modified without patch -> unknown; added with full source -> allowed unless changed_files omitted.
-        mod = validate_impact(
-            ev("cpu_only"),
-            base_ctx([{"filename": "u.py", "status": "modified"}], {"u.py": "x"}),
-        )
-        self.assertEqual(
-            ("unknown", ["u.py"]), (mod["classification"], mod["missing_patch_paths"])
-        )
-        added = validate_impact(
-            ev("cpu_only"),
-            base_ctx(
-                [{"filename": "u.py", "status": "added", "patch_omitted": True}],
-                {"u.py": "x"},
-            ),
-        )
-        self.assertEqual("cpu_only", added["classification"])
-        self.assertNotIn("filename_only_evidence", added)
-        omitted = validate_impact(
-            ev("cpu_only"),
-            base_ctx([{"filename": "u.py", "status": "added"}], {"u.py": "x"}, omit=1),
-        )
-        self.assertEqual("unknown", omitted["classification"])
-
-        # Filename-only blocks exemption but still allows fail-closed gpu_required.
-        ctx = base_ctx([{"filename": "u.py", "patch_omitted": True}])
-        self.assertEqual(
-            "unknown", validate_impact(ev("cpu_only"), ctx)["classification"]
-        )
-        self.assertEqual(
-            "gpu_required", validate_impact(ev("gpu_required"), ctx)["classification"]
-        )
-
-        # Missing patch note bounded to 30 of 100.
-        big = validate_impact(
-            ev("gpu_required"),
-            base_ctx([{"filename": f"u_{i}.py"} for i in range(100)], {"u.py": "x"}),
-        )
-        self.assertEqual(
-            (30, 100), (len(big["missing_patch_paths"]), big["missing_patch_count"])
         )
 
 

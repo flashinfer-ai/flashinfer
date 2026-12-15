@@ -61,20 +61,7 @@ jobs:
               if (!/^[1-9][0-9]*$/.test(issuePr)) {
                 return '';
               }
-              try {
-                const { data: pr } = await github.rest.pulls.get({
-                  owner,
-                  repo,
-                  pull_number: Number(issuePr),
-                });
-                if (pr.state === 'open' && pr.base.ref === 'main') {
-                  return issuePr;
-                }
-                core.info(`Ignoring closed or non-main pull request #${issuePr}`);
-              } catch (error) {
-                core.warning(`Could not validate pull request #${issuePr}: ${error.message}`);
-              }
-              return '';
+              return issuePr;
             }
             if (eventName === 'workflow_dispatch') {
               const dispatchPr = String(process.env.DISPATCH_PR_NUMBER || '').trim();
@@ -83,24 +70,9 @@ jobs:
 
             const candidate = String(process.env.CANDIDATE_PR || '').trim();
             const headSha = process.env.HEAD_SHA;
+            // The queued evaluator validates open/main and the captured head.
             if (/^[1-9][0-9]*$/.test(candidate)) {
-              try {
-                const { data: candidatePr } = await github.rest.pulls.get({
-                  owner,
-                  repo,
-                  pull_number: Number(candidate),
-                });
-                if (
-                  candidatePr.state === 'open'
-                  && candidatePr.base.ref === 'main'
-                  && candidatePr.head.sha === headSha
-                ) {
-                  return candidate;
-                }
-                core.info(`Ignoring stale or non-main pull request candidate #${candidate}`);
-              } catch (error) {
-                core.warning(`Could not validate pull request #${candidate}: ${error.message}`);
-              }
+              return candidate;
             }
 
             let associated = [];
@@ -155,7 +127,7 @@ jobs:
       statuses: write
     concurrency:
       group: bot-run-request-${{ github.repository }}-${{ needs.resolve-pr.outputs.pr_number }}
-      cancel-in-progress: false
+      queue: max
     steps:
       - name: Mark bot run request pending
         if: github.event_name == 'workflow_run'
@@ -232,7 +204,11 @@ jobs:
                           break
                       if len(statuses) < 100:
                           break
-                  skip = bool(latest_status and latest_status.get("state") == "success")
+                  skip = bool(
+                      latest_status
+                      and latest_status.get("state") == "success"
+                      and latest_status.get("target_url") != target
+                  )
               if not skip:
                   data = {
                       "context": "Bot Run Request Check",

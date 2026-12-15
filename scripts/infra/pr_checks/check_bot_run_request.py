@@ -20,8 +20,11 @@ from ai_test_scope import (
     _public_prose,
     _remaining,
 )
-from bot_run_rules import classify_bot_run, classify_deterministic
-from gpu_impact import EXEMPT_CLASSIFICATIONS
+from bot_run_rules import (
+    EXEMPT_CLASSIFICATIONS,
+    classify_bot_run,
+    classify_deterministic,
+)
 
 # The required merge gate is a single commit status on the PR head whose
 # Details link opens this workflow run's Actions Summary. No separate check run
@@ -122,43 +125,16 @@ def evaluate_impact(comments, analyze):
             "classification": "unknown",
             "reason": str(error),
             "evidence_paths": [],
-            "targets": [],
-            "case_gap": "",
         }
     kind = impact["classification"]
     details = _public_prose(
         impact["reason"],
-        (os.getenv("GH_TOKEN"), os.getenv("INFERENCE_API_KEY")),
+        (os.getenv("GH_TOKEN"), os.getenv("GITHUB_TOKEN")),
         limit=1500,
     )
     if impact.get("evidence_paths"):
         details += "\n\nEvidence: " + ", ".join(
             html.escape(path) for path in impact["evidence_paths"]
-        )
-    if impact.get("targets"):
-        details += "\n\nSuggested tests: " + ", ".join(
-            html.escape(path) for path in impact["targets"]
-        )
-    if impact.get("missing_patch_paths"):
-        details += "\n\nPatch content unavailable (informational): " + ", ".join(
-            html.escape(path) for path in impact["missing_patch_paths"]
-        )
-        count = impact["missing_patch_count"]
-        if count > len(impact["missing_patch_paths"]):
-            details += f" (showing the first 30 of {count} files)"
-    if impact.get("case_gap"):
-        details += "\n\nTest selection gap: " + _public_prose(
-            impact["case_gap"], limit=1000
-        )
-    if impact.get("evidence_warnings"):
-        details += "\n\nWarnings:\n" + "\n".join(
-            "- "
-            + _public_prose(
-                warning,
-                (os.getenv("GH_TOKEN"), os.getenv("INFERENCE_API_KEY")),
-                limit=300,
-            )
-            for warning in impact["evidence_warnings"]
         )
     if kind in EXEMPT_CLASSIFICATIONS:
         if kind == "experimental_only":
@@ -566,7 +542,6 @@ def run_pr(
             secrets = (
                 os.getenv("GH_TOKEN"),
                 os.getenv("GITHUB_TOKEN"),
-                os.getenv("INFERENCE_API_KEY"),
             )
             diagnostic = {
                 "pr": number,

@@ -9,6 +9,10 @@ import json
 import re
 import tokenize
 
+EXEMPT_CLASSIFICATIONS = frozenset(
+    {"docs_only", "cpu_only", "experimental_only", "benchmark_only"}
+)
+
 EXPERIMENTAL_ROOTS = ("flashinfer/experimental/", "tests/experimental/")
 BENCHMARK_ROOTS = ("benchmarks/",)
 CPU_TEST_ROOTS = ("tests/cpu/",)
@@ -52,6 +56,8 @@ STABLE_CUDA_CPP_EXTENSIONS = (
     ".cxx",
     ".h",
     ".hpp",
+    ".hh",
+    ".hxx",
     ".ptx",
     ".sass",
 )
@@ -100,7 +106,10 @@ def ci_metadata_change(before, after) -> bool:
     try:
         documents = [
             json.loads(
-                source, object_pairs_hook=unique_object, parse_constant=reject_constant
+                source,
+                object_pairs_hook=unique_object,
+                parse_constant=reject_constant,
+                parse_float=reject_constant,
             )
             for source in (before, after)
         ]
@@ -123,7 +132,7 @@ def ci_metadata_change(before, after) -> bool:
         return json.dumps(documents[0], sort_keys=True) == json.dumps(
             documents[1], sort_keys=True
         )
-    except (ValueError, TypeError, UnicodeError):
+    except (ValueError, TypeError, UnicodeError, RecursionError):
         return False
 
 
@@ -261,7 +270,7 @@ def python_documentation_change(before, after) -> bool:
 
     try:
         return comparable(before) == comparable(after)
-    except (SyntaxError, UnicodeError, ValueError, tokenize.TokenError):
+    except (SyntaxError, UnicodeError, ValueError, tokenize.TokenError, RecursionError):
         return False
 
 
@@ -344,8 +353,6 @@ def classify_deterministic(
             "classification": "gpu_required",
             "reason": "Stable CUDA/C++ source or header changes require GPU verification.",
             "evidence_paths": cuda_cpp_paths[:30],
-            "case_gap": "",
-            "targets": [],
         }
 
     # Never grant an exemption from an incomplete file list.
@@ -391,8 +398,6 @@ def classify_deterministic(
             else "cpu_only",
             "reason": "Only version metadata and deterministically exempt paths changed.",
             "evidence_paths": file_list[:30],
-            "case_gap": "",
-            "targets": [],
         }
 
     # Pure docs / Python comment+docstring-only edits take priority.
@@ -401,8 +406,6 @@ def classify_deterministic(
             "classification": "docs_only",
             "reason": "Only documentation, comments, or docstrings changed.",
             "evidence_paths": file_list[:30],
-            "case_gap": "",
-            "targets": [],
         }
 
     has_experimental = any(experimental_path(path) for path in all_paths)
@@ -432,17 +435,19 @@ def classify_deterministic(
             } - py_doc_only
             matched = set(py_doc_only)
             if remaining_py_paths:
-                with closing(read_python_sources(remaining_py_paths)) as sources:
-                    for path, (before, after) in sources:
-                        if python_documentation_change(before, after):
-                            matched.add(path)
+                try:
+                    with closing(read_python_sources(remaining_py_paths)) as sources:
+                        for path, (before, after) in sources:
+                            if python_documentation_change(before, after):
+                                matched.add(path)
+                except Exception:
+                    # Path exemptions already hold; this read only refines the label.
+                    matched.clear()
             if matched == {item["filename"] for item in non_doc_items}:
                 return {
                     "classification": "docs_only",
                     "reason": "Only documentation, comments, or docstrings changed.",
                     "evidence_paths": file_list[:30],
-                    "case_gap": "",
-                    "targets": [],
                 }
 
     if has_experimental:
@@ -450,31 +455,23 @@ def classify_deterministic(
             "classification": "experimental_only",
             "reason": "Changes are confined to experimental paths and exempt docs/benchmarks/CPU tests.",
             "evidence_paths": file_list[:30],
-            "case_gap": "",
-            "targets": [],
         }
     if has_benchmark and not has_cpu_test:
         return {
             "classification": "benchmark_only",
             "reason": "Changes are confined to benchmarks and documentation.",
             "evidence_paths": file_list[:30],
-            "case_gap": "",
-            "targets": [],
         }
     if has_cpu_test and not has_benchmark:
         return {
             "classification": "cpu_only",
             "reason": "Changes are confined to CI tooling/metadata, CPU-only tests, and documentation.",
             "evidence_paths": file_list[:30],
-            "case_gap": "",
-            "targets": [],
         }
     return {
         "classification": "cpu_only",
         "reason": "Changes are confined to benchmarks, CPU-only tests, and documentation.",
         "evidence_paths": file_list[:30],
-        "case_gap": "",
-        "targets": [],
     }
 
 
@@ -485,8 +482,6 @@ def classify_bot_run(changed, expected_count, read_python_sources=None):
             "classification": "cpu_only",
             "reason": "The complete PR diff contains no changed files.",
             "evidence_paths": [],
-            "targets": [],
-            "case_gap": "",
         }
     decision = classify_deterministic(changed, expected_count, read_python_sources)
     if decision is not None:
@@ -495,6 +490,4 @@ def classify_bot_run(changed, expected_count, read_python_sources=None):
         "classification": "bot_required",
         "reason": "Changes do not match a deterministic bot-run exemption.",
         "evidence_paths": [item["filename"] for item in changed][:30],
-        "targets": [],
-        "case_gap": "",
     }

@@ -54,15 +54,16 @@ class GitHub:
                     body = response.read()
                     return json.loads(body) if body else None
             except HTTPError as error:
+                if error.code in TRANSIENT_HTTP_CODES and attempt + 1 < max_attempts:
+                    error.close()
+                    time.sleep(2**attempt)
+                    continue
                 try:
                     details = json.load(error)
-                except (ValueError, TypeError):
+                except (ValueError, TypeError, OSError):
                     details = {}
                 finally:
                     error.close()
-                if error.code in TRANSIENT_HTTP_CODES and attempt + 1 < max_attempts:
-                    time.sleep(2**attempt)
-                    continue
                 errors = details.get("errors", []) if isinstance(details, dict) else []
                 raise GitHubError(
                     error.code,

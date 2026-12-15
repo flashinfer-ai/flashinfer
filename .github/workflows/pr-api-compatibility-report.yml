@@ -65,24 +65,9 @@ jobs:
             }
             const candidate = String(process.env.CANDIDATE_PR || '').trim();
             const headSha = process.env.HEAD_SHA;
+            // The queued evaluator validates open/main and the captured head.
             if (/^[1-9][0-9]*$/.test(candidate)) {
-              try {
-                const { data: candidatePr } = await github.rest.pulls.get({
-                  owner,
-                  repo,
-                  pull_number: Number(candidate),
-                });
-                if (
-                  candidatePr.state === 'open'
-                  && candidatePr.base.ref === 'main'
-                  && candidatePr.head.sha === headSha
-                ) {
-                  return candidate;
-                }
-                core.info(`Ignoring stale or non-main pull request candidate #${candidate}`);
-              } catch (error) {
-                core.warning(`Could not validate pull request #${candidate}: ${error.message}`);
-              }
+              return candidate;
             }
 
             let associated = [];
@@ -118,6 +103,10 @@ jobs:
                 + matches.map((pr) => `#${pr.number}`).join(', ')
               );
             }
+            if (matches.length !== 1) {
+              core.warning(`Expected one PR for head ${headSha}, found ${matches.length}`);
+              return '';
+            }
             const pullRequest = matches[0];
             if (!pullRequest) {
               core.info(`No open PR targeting main found for workflow head ${headSha}`);
@@ -143,11 +132,25 @@ jobs:
       group: api-compatibility-${{ github.repository }}-${{ needs.resolve-pr.outputs.pr_number }}
       queue: max
     steps:
+      - name: Capture scan head
+        id: head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ needs.resolve-pr.outputs.pr_number }}
+          EVENT_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          pr_head_sha="$EVENT_HEAD_SHA"
+          if [ -z "$pr_head_sha" ]; then
+            pr_head_sha=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq .head.sha)
+          fi
+          [[ "$pr_head_sha" =~ ^[a-f0-9]{40}$ ]] || exit 1
+          echo "sha=$pr_head_sha" >> "$GITHUB_OUTPUT"
+
       - name: Mark current API gate pending
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ needs.resolve-pr.outputs.pr_number }}
-          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_SHA: ${{ steps.head.outputs.sha }}
           API_GATE_STATE: pending
           API_GATE_DESCRIPTION: Preparing trusted API scan
         run: &api-gate-status |
@@ -211,7 +214,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ needs.resolve-pr.outputs.pr_number }}
-          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_SHA: ${{ steps.head.outputs.sha }}
         run: >-
           python3 scripts/infra/pr_checks/api_gate.py scan
           --pr "$PR_NUMBER" --head-sha "$HEAD_SHA"
@@ -231,11 +234,11 @@ jobs:
         run: echo "::warning::API evidence upload failed; the completed gate result is unchanged."
 
       - name: Fail API gate if workflow execution failed
-        if: (failure() || cancelled()) && steps.scan.outcome != 'success'
+        if: (failure() || cancelled()) && steps.scan.outcome != 'success' && steps.head.outputs.sha != ''
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ needs.resolve-pr.outputs.pr_number }}
-          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_SHA: ${{ steps.head.outputs.sha }}
           API_GATE_STATE: error
           API_GATE_DESCRIPTION: Trusted API workflow did not complete
         run: *api-gate-status

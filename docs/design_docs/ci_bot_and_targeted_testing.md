@@ -369,7 +369,8 @@ The gate runs a three-stage decision flow:
    Modified devcontainer JSON can qualify when a complete base/head comparison
    proves that only `FLASHINFER_SCAN_REPO_URL` in `containerEnv`/`remoteEnv`
    changed. Malformed JSON, duplicate keys, unavailable source or any additional
-   configuration change prevents that exemption.
+   configuration change prevents that exemption. Configurations with floating-point
+   numbers conservatively skip this shortcut to avoid rounding away a change.
    An empty diff qualifies only when the API also reports zero changed files.
 3. **Require a bot response for everything else**: stable CUDA/C++ changes
    require a response directly. Core Python, ordinary tests, JIT/build changes,
@@ -445,7 +446,28 @@ imports, installs or test collection are allowed in the credential-bearing job.
 A separate read-only PR workflow runs CPU tests of this implementation before
 its default-branch handler is deployed.
 
+The per-PR evaluation queue retains pending runs (`queue: max`) so a delayed
+notification for an older head cannot replace a pending evaluation of the current
+head. GitHub permits at most 100 pending runs in that queue.
+
+`pull_request` triggers do not run while a PR conflicts with its base, or when
+the head commit requests `[skip ci]`. If the conflict clears without a new PR
+event, or an unchanged head still lacks a result, a maintainer can dispatch
+`bot-run-request-check.yml` on `main` with `pr_number`. Dispatch it also when a
+shared-head peer closes: the surviving PR can then pass on the same SHA, without
+pushing a distinct commit. The `closed` event does not automatically refresh
+its peers.
+
 ### Enabling the merge blocker
+
+Before rollout, inspect current heads of open PRs for legacy Check Runs named
+**Bot Run Request Check**. GitHub requires both a Check Run and a commit status
+when they share a required name. This evaluator updates only commit statuses;
+it cannot clear a failed legacy Check Run on the same SHA. For affected PRs,
+push a new head commit and dispatch the evaluator after deployment. If retaining
+those SHAs is necessary, plan an explicit required-context migration with a
+repository administrator before removing the old handler. Preserve all other
+required checks; do not treat a green commit status as clearing a legacy check.
 
 After the implementation is merged to the default branch and has emitted its
 first result, a repository administrator must add the exact **Bot Run Request

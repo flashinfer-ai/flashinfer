@@ -120,7 +120,7 @@ class MergedSource:
             self.close()
             raise
 
-    def git(self, *args, check=True, input=None):
+    def git(self, *args, check=True, input=None, text=True):
         remaining = self.deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError("Merged source preparation timed out")
@@ -142,7 +142,7 @@ class MergedSource:
             cwd=self.root,
             env=self.env,
             capture_output=True,
-            text=True,
+            text=text,
             input=input,
             timeout=min(remaining, 90),
         )
@@ -157,7 +157,8 @@ class MergedSource:
         if sha != self.tree_sha:
             raise ValueError("Unexpected merged tree")
         entries = []
-        for record in self.git("ls-tree", "-r", "-l", "-z", sha).stdout.split("\0"):
+        raw = self.git("ls-tree", "-r", "-l", "-z", sha, text=False).stdout
+        for record in raw.decode("utf-8", "surrogateescape").split("\0"):
             if not record:
                 continue
             metadata, path = record.split("\t", 1)
@@ -178,7 +179,9 @@ class MergedSource:
             raise ValueError("Invalid source blob")
         if int(self.git("cat-file", "-s", sha).stdout) > max_bytes:
             raise ValueError("Repository blob exceeds the evidence size limit")
-        return self.git("cat-file", "blob", sha).stdout
+        return self.git("cat-file", "blob", sha, text=False).stdout.decode(
+            "utf-8", "replace"
+        )
 
     def metadata_patches(self, base_sha, head_sha):
         """Synthesize diff headers for zero-content regular-file changes.
@@ -194,8 +197,14 @@ class MergedSource:
         ):
             raise ValueError("Invalid diff commits")
         output = self.git(
-            "diff", "--raw", "--no-abbrev", "-z", "-M100%", f"{base_sha}...{head_sha}"
-        ).stdout
+            "diff",
+            "--raw",
+            "--no-abbrev",
+            "-z",
+            "-M100%",
+            f"{base_sha}...{head_sha}",
+            text=False,
+        ).stdout.decode("utf-8", "surrogateescape")
         patches = {}
         tokens = iter(output.split("\0"))
         for header in tokens:

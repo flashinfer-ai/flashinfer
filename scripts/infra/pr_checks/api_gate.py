@@ -463,7 +463,6 @@ class Gate:
             report = json.loads(output.read_text())
         if report["head"] != pr["head"]["sha"]:
             raise ValueError("API report head mismatch")
-        self.write_report(report)
         gate_state(report, False)
         return report
 
@@ -608,6 +607,7 @@ class Gate:
                     "PR base changed during API rescan; retry the command",
                 )
             return None
+        self.write_report(report)
         self.status(pr, self.scan_context(pr), "success", self.scan_description(pr))
         return report
 
@@ -619,6 +619,7 @@ class Gate:
             if pr_number is not None
             else self.context.payload["pull_request"]["number"]
         )
+        Path("reports/public-api.json").unlink(missing_ok=True)
         for attempt in range(2):
             pr = self.bind(self.pull(number))
             if pr["state"] != "open" or pr.get("base", {}).get("ref") != "main":
@@ -670,6 +671,7 @@ class Gate:
                         "PR base changed during API scan; retry the workflow",
                     )
                     return
+                self.write_report(report)
                 complete = report["execution_status"] == "COMPLETE"
                 self.status(
                     pr,

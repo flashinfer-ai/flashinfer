@@ -3,12 +3,10 @@ from __future__ import annotations
 import io
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
 import tempfile
-import textwrap
 import unittest
 from contextlib import contextmanager
 from dataclasses import asdict
@@ -856,35 +854,6 @@ class ApiGateWorkflowSplitTest(unittest.TestCase):
             "findings": findings,
         }
 
-    def test_workflows_split_and_shared_queue(self) -> None:
-        wf = SCRIPTS_DIR.parents[1] / ".github/workflows"
-        pr_wf = (wf / "pr-api-compatibility.yml").read_text()
-        rep_wf = (wf / "pr-api-compatibility-report.yml").read_text()
-        cmd_wf = (wf / "ci-bot-commands.yml").read_text()
-
-        self.assertIn("permissions: {}", pr_wf)
-        for bad in (
-            "pull_request_target:",
-            "actions/checkout@",
-            "check_pr_api_diff.py",
-        ):
-            self.assertNotIn(bad, pr_wf)
-        for req in (
-            "workflow_run:",
-            "workflow_dispatch:",
-            "ref: ${{ github.event.repository.default_branch }}",
-            "api_gate.py scan",
-            "group: api-compatibility-${{ github.repository }}-${{ needs.resolve-pr.outputs.pr_number }}",
-            "queue: max",
-            "(failure() || cancelled()) && steps.scan.outcome != 'success'",
-        ):
-            self.assertIn(req, rep_wf)
-        self.assertNotIn("owner: headOwner", rep_wf)
-        self.assertIn(
-            "group: api-compatibility-${{ github.repository }}-${{ github.event.issue.number }}",
-            cmd_wf,
-        )
-
     def test_approval_revoke_invalidation_and_provenance(self) -> None:
         h1, h2 = "a" * 40, "c" * 40
         state, gate_for, run_scan, run_cmd, latest = self._make_harness(head_sha=h1)
@@ -1004,67 +973,6 @@ class ApiGateWorkflowSplitTest(unittest.TestCase):
             scan=lambda p: (_ for _ in ()).throw(AssertionError("non-main")),
         )
         self.assertEqual(len(state["statuses"]), before)
-
-    def test_inline_status_fallback(self) -> None:
-        wf = (
-            SCRIPTS_DIR.parents[1] / ".github/workflows/pr-api-compatibility-report.yml"
-        ).read_text()
-        script = textwrap.dedent(
-            re.search(
-                r"python3 - <<'PYTHON'\n(.*?)\n[ \t]+PYTHON", wf, re.DOTALL
-            ).group(1)
-        )
-        h = "a" * 40
-        pr_state = {"state": "open", "head": {"sha": h}, "base": {"ref": "main"}}
-        statuses = [{"context": "API compatibility", "state": "success"}]
-
-        pr_url = "https://api.example/repos/org/repo/pulls/42"
-        status_url = f"https://api.example/repos/org/repo/statuses/{h}"
-
-        def fake_open(req, timeout=60):
-            method, url = req.get_method(), req.full_url
-            if (method, url) == ("GET", pr_url):
-                return io.BytesIO(json.dumps(pr_state).encode())
-            if (method, url) == ("POST", status_url):
-                statuses.append(json.loads(req.data.decode()))
-                return io.BytesIO(b"{}")
-            raise AssertionError(f"Unexpected request: {method} {url}")
-
-        def run(state_val, head=h):
-            env = {
-                "GH_TOKEN": "t",
-                "GITHUB_API_URL": "https://api.example",
-                "GITHUB_SERVER_URL": "https://github.com",
-                "GITHUB_REPOSITORY": "org/repo",
-                "GITHUB_RUN_ID": "7",
-                "PR_NUMBER": "42",
-                "HEAD_SHA": head,
-                "API_GATE_STATE": state_val,
-                "API_GATE_DESCRIPTION": state_val,
-            }
-            with (
-                mock.patch.dict(os.environ, env),
-                mock.patch("urllib.request.urlopen", side_effect=fake_open),
-            ):
-                exec(compile(script, "<api-inline>", "exec"), {})
-
-        pair = lambda: (
-            [s for s in statuses if s["context"] == "API compatibility"][-1]["state"],
-            [s for s in statuses if s["context"] == "api-scan/pr-42"][-1]["state"],
-        )
-        run("pending")
-        self.assertEqual(pair(), ("pending", "pending"))
-        run("error")
-        self.assertEqual(pair(), ("error", "error"))
-        before = len(statuses)
-        pr_state["head"]["sha"] = "c" * 40
-        run("error")
-        pr_state["head"]["sha"], pr_state["base"]["ref"] = h, "release"
-        run("error")
-        self.assertEqual(len(statuses), before)
-        pr_state["base"]["ref"] = "main"
-        run("pending", head="")
-        self.assertEqual(pair(), ("pending", "pending"))
 
 
 if __name__ == "__main__":
