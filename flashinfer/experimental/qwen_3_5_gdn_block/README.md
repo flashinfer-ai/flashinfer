@@ -23,7 +23,8 @@ gate = silu (Qwen3.5) or sigmoid (Qwen4), geometry.output_gate
 out = y (bf16 out)  or  FP8_E4M3(satfinite(y * fp32(1 / out_scale)))   (float8_e4m3fn out, static per-tensor scale)
 ```
 
-A call writes one output, `out`, whose dtype selects it: BF16 `y` or its FP8 quantization.
+A call writes one output, `out`, whose dtype selects it: BF16 `y` or its FP8 quantization. The deprecated `out_bf16`
+also receives `y` next to an FP8 `out` (FROST only; prefer a BF16 `out`).
 
 Two forms, each its own plan:
 
@@ -33,13 +34,17 @@ Two forms, each its own plan:
 | verify | `qwen_3_5_gdn_block_verify` | MTP verify, `T = 1 + drafts` tokens per request, `rows = requests * T` | per-token state layout: request `n` with `a = num_accepted_tokens[n]` starts from slot `state_indices[n, a - 1]` and writes the state after token `t` to slot `state_indices[n, t]`; its conv slot `state_indices[n, 0]` holds `T + K - 2` columns, the history is columns `a - 1 .. a + K - 3`, and the slot becomes `[old[a : a + K - 2], x_0 .. x_{T-1}]` |
 
 b and a may instead come precomputed: a decode call passes `ba` (`[rows, 2 Hv]`, the BA projection's BF16 output) in
-place of `hidden` and `ba_weight`, which then are `None`, and runs a plan built with `ba_input=True`. `qkv`, `z` and
-`ba` need only their last dimension contiguous, so all three can be views of one projection output (`[rows, q | k |
-v | z | b | a]`) without a copy.
+place of `hidden` and `ba_weight`, which then are `None`, and runs a plan built with `ba_input=True`. Passing `ba` does
+not select the backend: name one that serves it, `backend="cutedsl"` (or pass such a plan), since the default,
+`frost`, declines `ba`. `qkv`, `z` and `ba` need their last dimension contiguous, a 16-byte-aligned start and a row
+stride that is a multiple of 16 bytes (8 BF16 elements), so all three can be views of one projection output
+(`[rows, q | k | v | z | b | a]`) without a copy when its row length and each piece's first column are multiples of 8.
 
 A decode row with slot `<= 0`, or a verify request whose source slot `state_indices[n, a - 1]` is `<= 0`, is padding:
-zero outputs, no state touched. A verify slot `state_indices[n, t] <= 0` (`t > 0`) skips that state write. A live
-verify request needs `state_indices[n, 0] > 0` and every request carries exactly `T` tokens (`cu_seqlens[n] = n T`).
+zero outputs, no state written (the `cutedsl` BS 1-2 and BS 3-4 optimizations still load slot 0's state for a padding
+token and discard it, so slot 0 must exist). A verify slot `state_indices[n, t] <= 0` (`t > 0`) skips that state
+write. A live verify request needs `state_indices[n, 0] > 0` and every request carries exactly `T` tokens
+(`cu_seqlens[n] = n T`).
 
 ## Arguments and layouts
 
@@ -60,6 +65,7 @@ verify request needs `state_indices[n, 0] > 0` and every request carries exactly
 | `conv_state` | decode `[num_slots, C, K - 1]`; verify `[num_slots, C, T + K - 2]` | bf16 | a view, oldest column first; FROST verify needs it channel-contiguous (stored `[num_slots, L, C]`) |
 | `conv_weight` | `[C, K]` | bf16 | contiguous; tap `K - 1` multiplies the newest input |
 | `out` (optional) | `[rows, Hv, Dv]` | bf16 or float8_e4m3fn | contiguous; the one output: `y`, or its FP8 quantization; default: the plan's FP8 buffer, overwritten by its next run |
+| `out_bf16` (optional, deprecated) | `[rows, Hv, Dv]` | bf16 | contiguous; also receives `y`, next to an FP8 `out` only; FROST writes both in one launch, cutedsl raises `NotImplementedError` (pass a BF16 `out` instead) |
 
 Every tensor lives on the plan's device (the current CUDA device) and is 16-byte aligned. Device-side values (slot
 ids, offsets, accepted counts) are not read on the host; slot ids must be valid in both pools. The dtypes of `A_log`,
@@ -77,7 +83,7 @@ or let them use their LRU (32 plans; `flashinfer.experimental.qwen_3_5_gdn_block
 CUDA graphs: build the plan and run each binding once eagerly, then capture `plan.run` (or the entry point with a
 warm cache). A capture of a cold binding raises `RuntimeError`; a cached plan a graph was captured over is retained past
 its LRU eviction until `clear_plan_cache()`. Runs of one plan must be ordered on one stream (the plan's default output
-and the backend's scratch buffers are shared by its runs).
+and the backend's scratch buffers and tickets are shared by its runs); runs of different plans may overlap.
 
 `qwen_3_5_gdn_block_support(device, geometry, form, backend="frost", requests=None, tokens_per_request=None,
 ba_input=False)` is the init-time predicate: it never raises, and a declined answer carries `kind` (`argument`, `backend`, `form`, `device`,
@@ -86,7 +92,8 @@ ba_input=False)` is the init-time predicate: it never raises, and a declined ans
 
 ## The backend interface
 
-A backend registers two callables (`flashinfer.experimental.qwen_3_5_gdn_block.api`):
+A backend registers two callables (`flashinfer.experimental.qwen_3_5_gdn_block.api`) and whether it serves plans
+that take b and a precomputed:
 
 ```python
 from flashinfer.experimental.qwen_3_5_gdn_block import api
@@ -95,23 +102,24 @@ from flashinfer.experimental.qwen_3_5_gdn_block.support import Qwen35GdnDecline
 def support_fn(device, geometry, form, requests, tokens_per_request, ba_input=False):
     """None = served, else Qwen35GdnDecline(kind, reason). Cheap, no kernel import, should not raise.
     requests / tokens_per_request are None when the caller asks without a step shape; decode passes T = 1.
-    ba_input=True (passed only for such plans): b and a come precomputed in ba. A support function without a
-    ba_input parameter declines those plans (kind "form") without being called."""
+    ba_input=True (passed only for such plans): b and a come precomputed in ba. A backend registered without
+    ba_input=True declines those plans (kind "form") without its support_fn being called."""
 
 def build_fn(spec):  # spec: api.Qwen35GdnPlanSpec
     """Called once per plan, outside capture, after support_fn admitted the spec; may compile and allocate.
     Returns a runner with prepare(inputs) and run(inputs)."""
 
-api.register_backend("my_backend", support_fn, build_fn)
+api.register_backend("my_backend", support_fn, build_fn, ba_input=False)
 ```
 
 The runner receives an `api.Qwen35GdnInputs` (the checked tensors of the table above; `out` always set, BF16 or FP8,
-`out_scale` `None` for a BF16 `out`, `cu_seqlens` / `num_accepted_tokens` on verify only, `ba` set and `hidden` /
-`ba_weight` `None` for a `ba_input` plan):
+`out_scale` `None` for a BF16 `out`, `out_bf16` set only next to an FP8 `out`, `cu_seqlens` / `num_accepted_tokens`
+on verify only, `ba` set and `hidden` / `ba_weight` `None` for a `ba_input` plan):
 
 - `prepare(inputs)`: before every eager run, never under capture; compile or specialize for this binding (strides,
   alignment) and be cheap when already done. Raise `NotImplementedError` for a binding the backend does not serve.
-- `run(inputs)`: launch on `torch.cuda.current_stream()`, write `inputs.out` (the only output), update
+- `run(inputs)`: launch on `torch.cuda.current_stream()`, write `inputs.out` and, when set, `inputs.out_bf16` (a
+  backend that writes one output raises `NotImplementedError` for it in `prepare` and `run`), update
   `conv_state` and `ssm_state` in place with the semantics above (including padding rows / requests). Capturable once
   `prepare` saw an equivalent binding; raise `RuntimeError` under capture otherwise.
 
@@ -128,7 +136,8 @@ conv, the per-token state layout, no programmatic dependent launch) are ported b
 branch they were validated in (only headers, docstrings and comments changed); `admission.py` is the lightweight gate
 and `runner.py` binds a plan's inputs to the two wrappers (whose compiled kernels are shared by every plan that compiles
 the same code). The kernels gate the norm with SiLU(z) only (`output_gate="sigmoid"` is declined) and write both an FP8
-and a BF16 output: the runner binds the caller's `out` to the one of its dtype and its own scratch buffer to the other.
+and a BF16 output: the runner binds the caller's `out` to the one of its dtype and its own scratch buffer to the other
+(or, next to an FP8 `out`, the caller's `out_bf16`).
 
 Served: decode at up to 65535 rows (one grid row per request, CUDA's grid Y limit); verify at `2 <= T <= 10` tokens per request for one request and `2 <= T <= 8` from
 two requests on, up to 4 requests (the fused conv's envelope; a grid within one wave would admit more, which no current
@@ -171,7 +180,7 @@ compiles separately; the limits below are for a 148-SM B200):
 A CTA claims either a whole (token, qk_head), that is its R (token, v_head)s (R = V heads / K heads: one CTA reads the
 q / k conv history, convolves it once and writes it back), or a single (token, v_head) (the R (token, v_head)s of a
 (token, qk_head) may run on R CTAs; each convolves q / k, and an `atom.inc` ticket per (token, qk_head), which wraps so
-that it is 0 between launches, lets the last reader write the new history). The host chooses per batch size: single
+that it is 0 between launches, lets the last reader write the new history; each plan owns its ticket array). The host chooses per batch size: single
 (token, v_head) claims while BS x V heads <= 1.5 x SMs; above that, whole (token, qk_head) claims, except that when
 they leave a last round of at most half the SMs, those are claimed one (token, v_head) at a time. Both conv pool
 layouts are served: `[slots, conv_dim, 3]` and channel-contiguous. The batch size is limited to 128 by the load warp's
@@ -183,23 +192,27 @@ slot table.
 
 - `test_support.py` (CPU): geometry form checks (including `output_gate`), typed declines of the probe (which never
   raises; FROST declines the sigmoid gate), the FROST step-shape envelope, typed plan-time errors, the registry and plan
-  cache with a fake backend (a BF16 `out` reaches the runner without a scale), operand checks (an FP8 `out` without
-  `out_scale`, an `out` of another dtype),
-  `ba_input` plans (FROST's decline, cutedsl's admission without the `d_model` rule, the `ba` operand checks and the
-  plan match), and that importing the API and probing load no kernel.
+  cache with a fake backend (a BF16 `out` reaches the runner without a scale, `out_bf16` next to an FP8 `out`),
+  operand checks (an FP8 `out` without `out_scale`, an `out` of another dtype, `out_bf16` malformed or next to a BF16
+  `out`), cutedsl's `dsl` decline without `cutlass.experimental`, `ba_input` plans (FROST's decline, cutedsl's
+  admission without the `d_model` rule, the `ba` operand checks, the plan match, a non-bool `ba_input` refused before
+  the plan-cache lookup, the capability declared at registration), and that importing the API and probing load no
+  kernel.
 Every GPU case makes one call per output type (FP8, then BF16 without a scale) on the same inputs.
 
-- `test_frost_decode.py`: rows 1, 2, 3, 4, 8, 16, 64 (the last row a padding row from two rows on); FP32 `dt_bias` /
-  norm weight with a dim-first conv pool; a CUDA-graph replay bitwise equal to the eager run.
+- `test_frost_decode.py`: rows 1, 2, 3, 4, 8, 16, 64 (padding rows: the last one, slot 0, from two rows on, and the
+  middle one, slot -1, from three on); FP32 `dt_bias` / norm weight with a dim-first conv pool; a CUDA-graph replay
+  bitwise equal to the eager run; one call writing an FP8 `out` and `out_bf16`.
 - `test_frost_verify.py`: requests 1, 2, 4 x T 4, 6 (the last request a padding request from two on, random accepted
   counts), each under the device's launch policy and the 148-SM policy; a CUDA-graph replay; the typed decline of a conv
-  pool the fused conv cannot read.
+  pool the fused conv cannot read; one call writing an FP8 `out` and `out_bf16`.
 - `test_cutedsl_decode.py`: the 27B and 35B-A3B geometries x BS 1, 2, 3, 4, 8, 16, 32, 64, 128 x both conv pool
-  layouts (the last token a padding token from BS 2 on; on a 148-SM B200 BS 1-4 use single (token, v_head) claims,
+  layouts (padding tokens as in `test_frost_decode.py`; on a 148-SM B200 BS 1-4 use single (token, v_head) claims,
   BS 32 whole (token, qk_head) claims with a last round of single ones, the others whole (token, qk_head) claims); the
   sigmoid gate at BS 1, 4 and 32; FP32 parameters with the plan's own FP8 output; CUDA-graph replays bitwise equal to
   the eager run at BS 1, 4 and 32; each with `hidden` + `ba_weight` and with `ba` (with `ba`, BS 1-4 take the BS 1-2
-  and BS 3-4 optimizations); and the `ba` kernel's path per batch size.
+  and BS 3-4 optimizations); the `ba` kernel's path per batch size; the typed refusals of `out_bf16` and of a zero
+  row stride; and two plans of one geometry sharing the compiled kernels but not the tickets.
 
 The reference (`reference.py`) is pure torch: the whole chain with the kernels' rounding points, the recurrence in
 FP64. Inputs are small-magnitude and seeded; `hidden` in {-1, 0, 1} and `ba_weight` in k/256 make the BA projection
@@ -208,7 +221,7 @@ moved (the kernels' SiLU uses `ex2.approx`), so the reference's q / k / v equal 
 the kernels were validated with against the unfused op chain: FP8 bytes agree on more than 99.9% of live outputs, the
 BF16 `y` within 2^-6 relative + 1e-3, the conv pool bitwise, written SSM slots within 1e-4 of the FP64 recurrence,
 other slots untouched, padding outputs zero; and the FP8 output bitwise equal to the static quantization of the BF16
-`y` a second call on the same inputs wrote. The tests pass on a B200 (cc 10.0, 148 SMs) with nvidia-cutlass-dsl 4.8.0 and torch 2.14
+`y` a second call on the same inputs wrote. The tests pass on a B200 (cc 10.0, 148 SMs) with nvidia-cutlass-dsl 4.8.0 and torch 2.9.1
 (cu130).
 
 ## Not in this draft (future work)
@@ -221,4 +234,3 @@ other slots untouched, padding outputs zero; and the FP8 output bitwise equal to
   compiled off).
 - Verify beyond 4 requests (served elsewhere by a separate speculative conv followed by the verify on convolved
   inputs), other geometries or tensor-parallel shards, SM103, and requests with fewer than `T` tokens.
-- A second backend: register it with `api.register_backend` (see "The backend interface").

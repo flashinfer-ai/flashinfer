@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Admission of the cutedsl backend: which device, geometry and step shapes its kernel serves.
 
-Imports torch and FlashInfer's CuTe DSL presence probe only, never the kernel. The rules mirror ``gdn.py``
-(cited per rule); ``runner.py`` re-checks them against the kernel module at plan time.
+Imports torch and FlashInfer's CuTe DSL presence probe only, never the kernel; the probe looks for
+``cutlass.experimental``, which the kernel imports. The rules mirror ``gdn.py`` (cited per rule); ``runner.py``
+re-checks them against the kernel module at plan time.
 """
 
 from __future__ import annotations
@@ -60,11 +61,13 @@ def support(
         return Qwen35GdnDecline(
             "device", f"cutedsl targets SM100 (cc 10.0) only; found {found}"
         )
-    from flashinfer.cute_dsl.availability import is_cute_dsl_available
+    from flashinfer.cute_dsl.availability import is_cute_dsl_experimental_available
 
-    if not is_cute_dsl_available():
+    if not is_cute_dsl_experimental_available():
         return Qwen35GdnDecline(
-            "dsl", "nvidia-cutlass-dsl is not installed; cutedsl is CuTe DSL"
+            "dsl",
+            "cutedsl needs nvidia-cutlass-dsl with cutlass.experimental (validated with 4.8.0); install or upgrade "
+            "nvidia-cutlass-dsl",
         )
     if form != "decode":
         return Qwen35GdnDecline(

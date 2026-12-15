@@ -194,6 +194,8 @@ class _Recorder:
             inputs.out.fill_(2.0)
         else:
             inputs.out.view(torch.uint8).fill_(1)
+        if inputs.out_bf16 is not None:
+            inputs.out_bf16.fill_(3.0)
         self.ran.append(inputs)
 
 
@@ -290,6 +292,13 @@ def test_registry_and_plan_cache_with_a_fake_backend(fake_backend):
     assert inputs.out_scale is None
     qwen_3_5_gdn_block_verify(**tv, geometry=SMALL, backend="fake", out=out)
     assert fake_backend[-1].ran[-1].out_scale is None
+    # the deprecated out_bf16 next to an FP8 out reaches the runner
+    q8 = torch.empty(8, 4, 16, dtype=torch.float8_e4m3fn)
+    ret = qwen_3_5_gdn_block_verify(
+        **tv, geometry=SMALL, backend="fake", out=q8, out_bf16=out
+    )
+    assert ret is q8 and bool((out == 3.0).all())
+    assert fake_backend[-1].ran[-1].out_bf16 is out
 
     # an explicit plan; a plan of another form is refused
     plan = prepare_qwen_3_5_gdn_block(
@@ -329,6 +338,8 @@ def test_registry_and_plan_cache_with_a_fake_backend(fake_backend):
         ("out_scale", torch.ones(2), "one-element"),
         ("out_scale", None, "an FP8 out needs out_scale"),
         ("out", torch.empty(3, 4, 16, dtype=torch.float16), "out must be"),
+        ("out_bf16", torch.empty(3, 4, 16, dtype=torch.float16), "out_bf16 must be"),
+        ("out_bf16", torch.empty(2, 4, 16, dtype=torch.bfloat16), "out_bf16 must"),
     ],
 )
 def test_bind_inputs_names_the_operand(fake_backend, name, value, match):
@@ -338,12 +349,21 @@ def test_bind_inputs_names_the_operand(fake_backend, name, value, match):
         qwen_3_5_gdn_block_decode(**t, geometry=SMALL, backend="fake")
 
 
+def test_out_bf16_goes_with_an_fp8_out(fake_backend):
+    t = _tensors(SMALL, 3, 1, "decode")
+    y = torch.empty(3, 4, 16, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="next to an FP8 out"):
+        qwen_3_5_gdn_block_decode(
+            **dict(t, out_scale=None), geometry=SMALL, backend="fake", out=y, out_bf16=y
+        )
+
+
 # --------------------------------------------------------------------------- b and a precomputed (ba_input)
 
 
 def test_ba_input_support():
-    """FROST's support function has no ba_input parameter: a typed decline before any device check. cutedsl serves
-    ba_input decode plans and then drops its d_model rule (no BA projection)."""
+    """FROST is registered without ba_input: a typed decline before any device check. cutedsl serves ba_input decode
+    plans and then drops its d_model rule (no BA projection)."""
     for form in ("decode", "verify"):
         sup = qwen_3_5_gdn_block_support(CPU, FROST, form, ba_input=True)
         assert not sup.served and sup.kind == "form" and "precomputed" in sup.reason, (
@@ -357,10 +377,24 @@ def test_ba_input_support():
     assert not sup.served and sup.kind == "argument", sup
 
 
+def test_cutedsl_dsl_decline(monkeypatch):
+    """On SM100 without ``cutlass.experimental`` (an older DSL) cutedsl declines with kind ``dsl``."""
+    monkeypatch.setattr(cutedsl_admission, "device_cc", lambda device: (10, 0))
+    monkeypatch.setattr(
+        "flashinfer.cute_dsl.availability.is_cute_dsl_experimental_available",
+        lambda: False,
+    )
+    sup = qwen_3_5_gdn_block_support(
+        "cuda:0", Qwen35GdnGeometry(**QWEN36_35B_A3B), "decode", "cutedsl"
+    )
+    assert not sup.served and sup.kind == "dsl" and "upgrade" in sup.reason, sup
+
+
 def test_cutedsl_ba_input_admission(monkeypatch):
     monkeypatch.setattr(cutedsl_admission, "device_cc", lambda device: (10, 0))
     monkeypatch.setattr(
-        "flashinfer.cute_dsl.availability.is_cute_dsl_available", lambda: True
+        "flashinfer.cute_dsl.availability.is_cute_dsl_experimental_available",
+        lambda: True,
     )
     odd = Qwen35GdnGeometry(**dict(QWEN36_35B_A3B, d_model=1000))
     for g in (Qwen35GdnGeometry(**QWEN36_35B_A3B), odd):
@@ -389,7 +423,7 @@ def fake_ba_backend():
         built.append(_Recorder(spec))
         return built[-1]
 
-    api.register_backend("fake_ba", support_fn, build_fn)
+    api.register_backend("fake_ba", support_fn, build_fn, ba_input=True)
     yield built
     api.unregister_backend("fake_ba")
     api.clear_plan_cache()
@@ -433,6 +467,17 @@ def test_ba_input_plans_with_a_fake_backend(fake_ba_backend):
         with pytest.raises(ValueError, match=match):
             qwen_3_5_gdn_block_decode(**t, **kw, geometry=SMALL, backend="fake_ba")
 
+    # a cached ba_input plan is not served to ba_input=1
+    with pytest.raises(ValueError, match="ba_input must be a bool"):
+        api.cached_plan(
+            "decode",
+            geometry=SMALL,
+            device=CPU,
+            requests=3,
+            backend="fake_ba",
+            ba_input=1,
+        )
+
     plan = prepare_qwen_3_5_gdn_block(
         "decode", geometry=SMALL, device=CPU, requests=3, backend="fake_ba"
     )
@@ -449,6 +494,28 @@ def test_ba_input_plans_with_a_fake_backend(fake_ba_backend):
             backend="fake_ba",
             ba_input=True,
         ).run(**t, hidden=hidden, ba_weight=ba_weight, ba=ba)
+
+
+def test_ba_input_capability_is_declared_at_registration():
+    """A backend registered without ba_input=True declines ba_input plans without its support function being asked,
+    even when that function takes a ba_input parameter."""
+    asked = []
+
+    def support_fn(
+        device, geometry, form, requests, tokens_per_request, ba_input=False
+    ):
+        asked.append(ba_input)
+        return None
+
+    api.register_backend("no_ba", support_fn, lambda spec: None)
+    try:
+        sup = qwen_3_5_gdn_block_support(CPU, SMALL, "decode", "no_ba", ba_input=True)
+        assert not sup.served and sup.kind == "form" and "ba_input=True" in sup.reason
+        assert asked == []
+    finally:
+        api.unregister_backend("no_ba")
+    with pytest.raises(ValueError, match="ba_input must be a bool"):
+        api.register_backend("bad", support_fn, lambda spec: None, ba_input=1)
 
 
 # --------------------------------------------------------------------------- import isolation
