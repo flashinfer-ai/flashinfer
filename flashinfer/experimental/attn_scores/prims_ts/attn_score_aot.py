@@ -33,6 +33,7 @@ import torch
 from .attn_score_config import (
     TacticRejected,
     AttnScoreArchitectures,
+    score_config_dict,
 )
 from .attn_score_plans import (
     decode_shape,
@@ -43,9 +44,9 @@ from .attn_score_plans import (
 from .attn_score_shortlists import (
     ShortlistKey,
     _shortlists,
-    chain_product,
     serving_key,
     shortlist,
+    shortlist_key_dict,
 )
 
 
@@ -163,6 +164,15 @@ class FixtureWorkload(NamedTuple):
     top_k: int
     math_mode: str
     compression_ratio: int
+    uniform_query_weight: bool = False
+
+    def score_options(self):
+        return dict(
+            top_k=self.top_k,
+            math_mode=self.math_mode,
+            compression_ratio=self.compression_ratio,
+            uniform_query_weight=self.uniform_query_weight,
+        )
 
 
 def _arch(target):
@@ -172,39 +182,36 @@ def _arch(target):
 
 
 def _cell_key(target, workload):
-    phase, heads, batch, queries, keys, _, top_k, mode, _ = workload
     return serving_key(
         target,
-        heads,
+        workload.heads,
         128,
-        keys,
-        rows=batch * queries,
+        workload.keys,
+        rows=workload.batch * workload.query_rows,
         sms=_arch(target).num_sms,
-        next_n=queries if phase == "decode" else None,
-        top_k=top_k,
-        math_mode=mode,
+        next_n=workload.query_rows if workload.phase == "decode" else None,
+        top_k=workload.top_k,
+        math_mode=workload.math_mode,
+        uniform_query_weight=workload.uniform_query_weight,
     )
 
 
 def _sampler_config(cfg):
-    fields = dataclasses.asdict(cfg)
+    fields = score_config_dict(cfg)
     if fields.get("scorer_register_cap") is None:
         fields.pop("scorer_register_cap", None)
     return fields
 
 
 def _decode(target, workload, index):
-    _, heads, batch, queries, keys, page, top_k, mode, ratio = workload
     shape = decode_shape(
         _arch(target),
-        rows=batch * queries,
-        keys=keys,
-        heads=heads,
-        next_n=queries,
-        page_size=page,
-        top_k=top_k,
-        math_mode=mode,
-        compression_ratio=ratio,
+        rows=workload.batch * workload.query_rows,
+        keys=workload.keys,
+        heads=workload.heads,
+        next_n=workload.query_rows,
+        page_size=workload.page_size,
+        **workload.score_options(),
     )
     pages = pool_pages(shape)
     baseline = resolve_decode_offer(shape, num_pages=pages)
@@ -212,7 +219,7 @@ def _decode(target, workload, index):
     bound = resolve_decode_plan(shape, record, baseline, num_pages=pages)
     plan, k2, sampler = bound.plan, bound.k2, bound.sampler
     resolved = dict(
-        k2=dataclasses.asdict(k2),
+        k2=score_config_dict(k2),
         sampler=None if sampler is None else dataclasses.asdict(sampler[2]),
         sampler_config=None if sampler is None else _sampler_config(sampler[0].cfg),
         sampler_grid=None if sampler is None else sampler[1],
@@ -232,15 +239,12 @@ def _decode(target, workload, index):
 def _prefill(target, workload, index):
     from .attn_score_plans import prefill_binding_for, resolve_prefill_plan
 
-    _, heads, _, rows, keys, _, top_k, mode, ratio = workload
     binding = prefill_binding_for(
         _arch(target),
-        heads=heads,
-        rows=rows,
-        keys=keys,
-        top_k=top_k,
-        math_mode=mode,
-        compression_ratio=ratio,
+        heads=workload.heads,
+        rows=workload.query_rows,
+        keys=workload.keys,
+        **workload.score_options(),
     )
     resolved = resolve_prefill_plan(binding, index=index)
     plan, cfg, capacity = resolved.plan, resolved.k2, binding.capacity
@@ -250,7 +254,7 @@ def _prefill(target, workload, index):
         tactic=dataclasses.replace(plan.tactic, kv_per_work_item=None),
     )
     return dict(
-        k2=dataclasses.asdict(cfg),
+        k2=score_config_dict(cfg),
         plan=dataclasses.asdict(static_plan),
         capacity=capacity,
     ), (
@@ -292,15 +296,26 @@ def _bindings(key, sms):
         if phase == "prefill" and queries > keys * ratio:
             continue
         yield FixtureWorkload(
-            phase, heads, batch, queries, keys, page, top_k, key.math_mode, ratio
+            phase,
+            heads,
+            batch,
+            queries,
+            keys,
+            page,
+            top_k,
+            key.math_mode,
+            ratio,
+            key.uniform_query_weight,
         )
 
 
 def representative_binding(target, workload, index):
-    resolver = _decode if workload[0] == "decode" else _prefill
+    resolver = _decode if workload.phase == "decode" else _prefill
     resolved, launch = resolver(target, workload, index)
     sampler = (
-        resolved["sampler"] if workload[0] == "decode" else resolved["plan"]["sampler"]
+        resolved["sampler"]
+        if workload.phase == "decode"
+        else resolved["plan"]["sampler"]
     )
     if sampler is not None:
         # Keep the reserved null slot in existing AOT fingerprints.
@@ -319,7 +334,7 @@ def cell_inventory():
     for target, (key, tactics) in itertools.product(
         ("sm_100a", "sm_103a"), _shortlists().items()
     ):
-        missing = set(range(len(chain_product(tactics))))
+        missing = set(range(len(shortlist(key))))
         errors = {}
         for workload in _bindings(key, _arch(target).num_sms):
             if _cell_key(target, workload) != key:
@@ -330,16 +345,19 @@ def cell_inventory():
                 except TacticRejected as error:
                     errors[index] = str(error)
                     continue
-                fixture = fixtures.setdefault(
-                    (target, workload, digest),
-                    dict(
+                identity = target, workload, digest
+                if identity not in fixtures:
+                    fields = workload._asdict()
+                    if not workload.uniform_query_weight:
+                        del fields["uniform_query_weight"]
+                    fixtures[identity] = dict(
                         target=target,
-                        cell=dataclasses.asdict(key),
+                        cell=shortlist_key_dict(key),
                         tactics=[],
-                        workload=workload._asdict(),
+                        workload=fields,
                         resolved_sha256=digest,
-                    ),
-                )
+                    )
+                fixture = fixtures[identity]
                 fixture["tactics"].append(index)
                 if workload.phase == "decode":
                     fixture["metadata"] = launch[0].metadata_mode

@@ -30,6 +30,30 @@ from cutlass.cutlass_dsl import dsl_user_op
 from .attn_score_config import TacticRejected
 
 
+def validate_uniform_query_weight(
+    weight: float | None, *, uniform_query_weight: bool
+) -> float | None:
+    """Validate a runtime scalar uniform head weight for uniform_query_weight."""
+    if not uniform_query_weight:
+        if weight is not None:
+            raise ValueError("scalar weights require uniform_query_weight=True")
+        return None
+    if weight is None:
+        return 1.0
+    if isinstance(weight, bool) or not isinstance(weight, (int, float)):
+        import torch
+
+        if isinstance(weight, torch.Tensor):
+            raise ValueError(
+                "weights must be a finite float or None with uniform_query_weight=True"
+            )
+        raise TypeError("uniform query weight must be a finite float or None")
+    fp32_max = float.fromhex("0x1.fffffep127")
+    if not -fp32_max <= weight <= fp32_max:
+        raise ValueError("uniform query weight must be finite and fit in FP32")
+    return float(weight)
+
+
 @dataclass(frozen=True, kw_only=True)
 class AttnScoreTiling:
     """Request tiling and pipeline policy of one scorer specialization."""

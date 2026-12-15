@@ -91,6 +91,7 @@ class FP8PagedMQATopKWrapper:
         head_dim: int = 128,
         top_k: int = 512,
         math_mode: str | None = None,
+        uniform_query_weight: bool | None = None,
         compression_ratio: int = 1,
         qkv_dtype: Literal["fp8"] = "fp8",
         logits_dtype: torch.dtype = torch.float32,
@@ -121,8 +122,10 @@ class FP8PagedMQATopKWrapper:
             Score and head-weight dtypes. Only ``torch.float32`` is supported.
         model_config : str, optional
             Model name that must agree with ``num_heads``, ``head_dim``,
-            ``top_k`` and ``compression_ratio``. Decode applies no
-            model-specific numerical checks.
+            ``top_k`` and ``compression_ratio``. ``"Qwen3.8-Flash-Next"``
+            automatically enables ``uniform_query_weight`` (while keeping real
+            key scales) and raises ``ValueError`` if ``uniform_query_weight=False``
+            is passed explicitly.
         max_context_length : int
             Positive context capacity in original tokens. The compressed-key
             capacity ``max_keys = max_context_length // compression_ratio``
@@ -148,6 +151,13 @@ class FP8PagedMQATopKWrapper:
             Head-reduction arithmetic. None selects ``"relu_fast"``.
             Fast mode requires finite weights that are zero or have magnitude
             at least ``2**-125``.
+        uniform_query_weight : bool, optional
+            Apply one runtime scalar weight to every head after ReLU instead of
+            reading a per-head weight tensor. Pass a Python float as
+            ``weights`` in ``run``, or omit ``weights`` to use ``1.0``.
+            ``None`` (the default) enables this automatically for
+            ``model_config="Qwen3.8-Flash-Next"`` and leaves other configs
+            opt-in.
         deterministic : bool, optional
             Prefer smaller logical key indices when scores tie at the cutoff.
         sort : bool, optional
@@ -173,6 +183,8 @@ class FP8PagedMQATopKWrapper:
             raise ValueError("paged TopK supports selective only")
         if backend != "primsts":
             raise ValueError("paged TopK supports backend='primsts' only")
+        if uniform_query_weight is not None and type(uniform_query_weight) is not bool:
+            raise TypeError("uniform_query_weight must be bool or None")
         for name, value in (
             ("deterministic", deterministic),
             ("sort", sort),
@@ -193,6 +205,7 @@ class FP8PagedMQATopKWrapper:
             head_dim=head_dim,
             top_k=top_k,
             math_mode=math_mode,
+            uniform_query_weight=uniform_query_weight,
             compression_ratio=compression_ratio,
             qkv_dtype=qkv_dtype,
             logits_dtype=logits_dtype,
@@ -253,8 +266,8 @@ class FP8PagedMQATopKWrapper:
     def run(
         self,
         q: torch.Tensor,
-        weights: torch.Tensor,
-        kv_fused: torch.Tensor,
+        weights: torch.Tensor | float | None = None,
+        kv_fused: torch.Tensor | None = None,
         *,
         out: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
@@ -264,10 +277,15 @@ class FP8PagedMQATopKWrapper:
         ----------
         q : torch.Tensor
             Contiguous CUDA E4M3FN ``[B, next_n, num_heads, 128]`` queries.
-        weights : torch.Tensor
-            Contiguous CUDA float32 ``[B, next_n, num_heads]`` head weights.
+        weights : torch.Tensor, float, or None
+            Contiguous CUDA float32 ``[B, next_n, num_heads]`` head weights
+            when ``uniform_query_weight=False``. With
+            ``uniform_query_weight=True``, pass a finite Python float scalar
+            applied to every head at runtime without recompiling, or omit this
+            operand to use ``1.0``.
             Fast-mode weights must be finite and zero or at least ``2**-125``
-            in magnitude; this precondition is not checked.
+            in magnitude; this precondition is not checked. No head-dimension normalization
+            is applied. CUDA graphs retain the captured scalar.
         kv_fused : torch.Tensor
             Contiguous CUDA uint8 ``[num_pages, page_size, 1, 132]`` with at
             least one page. Each page contains ``page_size * 128`` E4M3FN
@@ -367,6 +385,11 @@ class FP8PagedMQATopKWrapper:
     def return_topk_scores(self) -> bool:
         """Whether run returns a score for each selected index."""
         return self._impl.return_topk_scores
+
+    @property
+    def uniform_query_weight(self) -> bool:
+        """Whether this wrapper uses uniform per-head runtime scalar weights."""
+        return self._impl.uniform_query_weight
 
     @property
     def max_keys(self) -> int:

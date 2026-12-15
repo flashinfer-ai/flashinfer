@@ -101,26 +101,30 @@ class SmemWResource(MemoryResource):
         # TMA writes each stage at a 128-byte aligned (1024 for SW128) address,
         # so small stages are padded to the required alignment.
         self.stage_bytes = (stage_bytes + alignment - 1) // alignment * alignment
-        self._alloc = SmemAllocation(
-            f"{self.name}_data",
-            size_bytes=self.stage_bytes * self.pipeline_config.num_stages,
-            alignment=alignment,
-        )
+        if cutlass.const_expr(cfg.uniform_query_weight):
+            self._alloc = None
+            n = 1
+        else:
+            self._alloc = SmemAllocation(
+                f"{self.name}_data",
+                size_bytes=self.stage_bytes * self.pipeline_config.num_stages,
+                alignment=alignment,
+            )
+            n = cfg.cols_per_epi_wg
+            if cutlass.const_expr(cfg.epi_qi):
+                n //= 4
+            elif cutlass.const_expr(_strict_query_group_halved(cfg)):
+                n += 1
+            if cutlass.const_expr(cfg.relu_alu_slot_period):
+                n += sum(relu_alu_head(cfg, i) for i in range(n))
         self.weights_addr = TaskLocalVariable(dtype=Int32, default=Int32(0))
-        n = self.cfg.cols_per_epi_wg + (
-            1 if _strict_query_group_halved(self.cfg) else 0
-        )
-        if self.cfg.epi_qi:
-            n = self.cfg.cols_per_epi_wg // 4
-        if self.cfg.relu_alu_slot_period:
-            n += sum(relu_alu_head(cfg, i) for i in range(n))
         self.weights = TaskLocalVariable(
             dtype=Float32,
             default_factory=lambda: cutlass.vector.full([n], 0.0, Float32),
         )
 
     def get_smem_requirements(self) -> list:
-        return [self._alloc]
+        return [] if self._alloc is None else [self._alloc]
 
     @cute.jit
     def _stage(self, stage_info: StageInfo, dtype: Constexpr = cutlass.Uint8):
@@ -139,12 +143,15 @@ class SmemWResource(MemoryResource):
     @producer_work
     @cute.jit
     def load_w(self, stage_info: StageInfo, *, query_start: Int32) -> None:
-        self._tma(stage_info, (Int32(0), query_start))
+        if cutlass.const_expr(not self.cfg.uniform_query_weight):
+            self._tma(stage_info, (Int32(0), query_start))
 
     @consumer_work(returns=(weights_addr,))
     @cute.jit
     def stage_address(self, stage_info: StageInfo) -> Int32:
         """Shared address of the waited W stage (``cfg.smem_weights``)."""
+        if cutlass.const_expr(self.cfg.uniform_query_weight):
+            return Int32(0)
         address = Int32(
             (stage_info.context.smem_base.data_ptr() + self._alloc.offset).toint()
         ) + stage_info.stage_idx * Int32(self.stage_bytes)
@@ -187,6 +194,8 @@ class SmemWResource(MemoryResource):
     @consumer_work(returns=(weights,))
     @cute.jit
     def load_weights(self, stage_info: StageInfo):
+        if cutlass.const_expr(self.cfg.uniform_query_weight):
+            return cutlass.vector.full([1], 0.0, Float32)
         w = self._stage(stage_info, Float32)
         uniform_lanes = (
             self.cfg.epi_wg_q > 1 or self.cfg.has_store_wg

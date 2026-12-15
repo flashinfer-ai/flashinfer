@@ -293,12 +293,15 @@ def attach_candidate_scores(engine, starts, ends, scores, ready):
 
 
 class SelectedScores:
-    def __init__(self, heads, encoding, mode, pdl, page_size=0, next_n=1):
+    def __init__(
+        self, heads, encoding, mode, pdl, page_size=0, next_n=1, *, uniform_weight=None
+    ):
         self.pdl = pdl
         self.heads = heads
         self.mx = encoding != "fp8"
         self.fp4 = encoding == "mxfp4"
         self.page_size, self.next_n = page_size, next_n
+        self.uniform_weight = uniform_weight
         self.native = {
             "native_fp16": cutlass.Float16,
             "native_bf16": cutlass.BFloat16,
@@ -382,7 +385,13 @@ class SelectedScores:
             h = chunk * 8
             qrow = cutlass.Int64(row) * self.heads + (h + group) % self.heads
             head = (h + lane * 2) % self.heads
-            wa, wb = cutlass.Float32(w[row, head]), cutlass.Float32(w[row, head + 1])
+            if cutlass.const_expr(
+                self.uniform_weight is None and isinstance(w, cute.Tensor)
+            ):
+                wa = cutlass.Float32(w[row, head])
+                wb = cutlass.Float32(w[row, head + 1])
+            else:
+                wa, wb = cutlass.Float32(1), cutlass.Float32(1)
             dots = cute.make_rmem_tensor(4, cutlass.Float32)
             dots.fill(0)
             for block in cutlass.range_constexpr(4):
@@ -455,6 +464,12 @@ class SelectedScores:
                     + cute.arch.shuffle_sync_bfly(a, 1)
                     + cute.arch.shuffle_sync_bfly(b, 1)
                 )
+            # K2's fast ReLU doubles each term and halves its coefficient.
+            # The recompute uses the ordinary ReLU and the full coefficient.
+            if cutlass.const_expr(self.uniform_weight is not None):
+                value *= cutlass.Float32(self.uniform_weight)
+            elif cutlass.const_expr(not isinstance(w, cute.Tensor)):
+                value *= cutlass.Float32(w)
             if cutlass.const_expr(self.page_size):
                 key = key0 if cutlass.const_expr(pair == 0) else key1
                 offset = offset0 if cutlass.const_expr(pair == 0) else offset1
@@ -468,18 +483,25 @@ class SelectedScores:
                 out[row, slot + pair * 8] = out.element_type(value)
 
 
+def _score_weights(weights, placeholder):
+    return (placeholder, 1.0) if weights is None else (weights, None)
+
+
 def bind_paged_scores(operands, ready, ids, scores, sms, math_mode):
     """Bind FP8 score recomputation to the decode page table and output."""
     inputs = operands.inputs
     q, weights, pages = inputs.q, inputs.weights, inputs.pages
     page_size = pages.shape[1]
     pool = pages.reshape(pages.shape[0], -1)
+    if isinstance(weights, torch.Tensor):
+        weights = operands.view(weights, weights.reshape(-1, q.shape[-2]))
+    w_arg, uniform_weight = _score_weights(weights, ids)
     args = (
         operands.view(q, q.view(torch.int32).reshape(-1, 32)),
         operands.view(pages, pool.view(torch.int32)),
         ids,
         operands.view(pages, pool.view(torch.float32)),
-        operands.view(weights, weights.reshape(-1, q.shape[-2])),
+        w_arg,
         inputs.block_table,
         ids,
         ready,
@@ -496,19 +518,34 @@ def bind_paged_scores(operands, ready, ids, scores, sms, math_mode):
         sms=sms,
         page_size=page_size,
         next_n=q.shape[1],
+        uniform_weight=uniform_weight,
     ), args
 
 
 def bind_scores(
-    state, keys, scale, q_scale, indices, scores, encoding, mode, ready, pdl
+    state,
+    keys,
+    scale,
+    q_scale,
+    indices,
+    scores,
+    encoding,
+    mode,
+    ready,
+    pdl,
+    *,
+    uniform_weight=None,
 ):
     q = state.q.view(torch.int32).flatten(0, 1)
+    w_arg, static_uniform_weight = _score_weights(
+        state.weights if uniform_weight is None else uniform_weight, indices
+    )
     args = (
         q,
         keys.view(torch.int32),
         q_scale if q_scale is not None else indices,
         scale.view(torch.int32).flatten() if q_scale is not None else scale,
-        state.weights,
+        w_arg,
         state.row_requests,
         state.physical_kv_indptr,
         ready,
@@ -520,5 +557,6 @@ def bind_scores(
         encoding,
         mode,
         pdl,
+        uniform_weight=static_uniform_weight,
         sms=torch.cuda.get_device_properties(keys.device).multi_processor_count,
     ), args

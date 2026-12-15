@@ -7244,7 +7244,11 @@ def test_return_scores_for_short_mxfp4_rows(monkeypatch):
         raise RuntimeError("score warmup failed")
 
     with monkeypatch.context() as patch:
-        patch.setattr(selected_scores, "bind_scores", lambda *args: (fail_warmup, ()))
+        patch.setattr(
+            selected_scores,
+            "bind_scores",
+            lambda *args, **kwargs: (fail_warmup, ()),
+        )
         with pytest.raises(RuntimeError, match="score warmup failed"):
             op.run(q, w, k, k_scale=normal, q_scale=qs)
     assert len(plan._score_bindings) == len(plan._engines) == 1

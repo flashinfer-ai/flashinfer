@@ -320,6 +320,7 @@ def preview_cell(
     config_offers=(),
     base_tactic=None,
     live_plans=None,
+    uniform_query_weight=False,
 ):
     """Preview the CPU binder and list the offers eligible for live autotuning."""
     from flashinfer.experimental.attn_scores.prims_ts.attn_score_plans import (
@@ -346,6 +347,7 @@ def preview_cell(
         next_n=next_n,
         qkv_dtype=in_dtype,
         logits_dtype=out_dtype,
+        uniform_query_weight=uniform_query_weight,
     )
     raw_table = Path(path).read_bytes()
     tactics = shortlist(key, parse_shortlists(json.loads(raw_table)))
@@ -362,6 +364,7 @@ def preview_cell(
             top_k=top_k,
             math_mode=math_mode,
             compression_ratio=compression_ratio,
+            uniform_query_weight=uniform_query_weight,
         )
         pages = pool_pages(shape)
         incumbent_offer = resolve_decode_offer(shape, num_pages=pages)
@@ -379,6 +382,7 @@ def preview_cell(
             top_k=top_k,
             math_mode=math_mode,
             compression_ratio=compression_ratio,
+            uniform_query_weight=uniform_query_weight,
         )
     records, rejected = [], []
 
@@ -999,6 +1003,10 @@ class ConfigResolver:
             name: getattr(args, name) for name in ("num_heads", "head_dim", "page_size")
         }
         args._auto_fields = getattr(args, "_auto_fields", set())
+        if getattr(
+            args, "uniform_query_weight", None
+        ) is None and _implicit_head_weights(args):
+            args.uniform_query_weight = True
         for field, value in overrides.get("k2", {}).items():
             if field not in fields:
                 raise ValueError(f"k2.{field}: unknown field; see --list-config")
@@ -1014,6 +1022,12 @@ class ConfigResolver:
                 args.requested_kv_per_work_item = value
             if value is None:
                 args._auto_fields.add(field)
+        if getattr(args, "uniform_query_weight", False) and not _uniform_head_weights(
+            args
+        ):
+            raise ValueError(
+                "k2.uniform_query_weight: requires --head-weights implicit or uniform"
+            )
 
     # -- candidate capacity ---------------------------------------------------
 
@@ -1142,6 +1156,7 @@ class ConfigResolver:
             math_mode=args.math_mode,
             compression_ratio=_decode_compression_ratio(args),
             capacity=capacity,
+            uniform_query_weight=bool(getattr(args, "uniform_query_weight", False)),
         )
         public = {
             field.name: getattr(args, field.name, None)
@@ -1157,14 +1172,14 @@ class ConfigResolver:
             if served is not None and index != served:
                 continue
             try:
-                resolve_prefill_plan(binding, records=(record,))
+                resolved = resolve_prefill_plan(binding, records=(record,))
             except TacticRejected:
                 if served is not None:
                     raise
                 continue
             if public:
                 record = with_cell_overrides(record, {"k2": public}, "prefill")
-            resolved = resolve_prefill_plan(binding, records=(record,))
+                resolved = resolve_prefill_plan(binding, records=(record,))
             self._prefill_launch_unit = resolved.plan.kv_per_work_item
             return resolved.k2
         if served is not None:
@@ -1217,6 +1232,7 @@ class ConfigResolver:
                 target,
                 args.top_k,
                 batch=args.batch,
+                uniform_query_weight=bool(getattr(args, "uniform_query_weight", False)),
                 offline=not any(
                     getattr(args, field.name, None) is not None
                     for field in dataclasses.fields(AttnScoreTactic)
@@ -1329,6 +1345,7 @@ class ConfigResolver:
             max_keys=_max_kv_len(args),
             top_k=args.top_k,
             math_mode=args.math_mode,
+            uniform_query_weight=bool(getattr(args, "uniform_query_weight", False)),
             num_sms=self.sms,
             arch=AttnScoreArchitectures.targets[self.arch],
             tile_q=args.tile_q,
@@ -1345,6 +1362,7 @@ class ConfigResolver:
         balanced = args.balanced and bool(args.global_pooled)
         shape = DecodeShape(
             arch=AttnScoreArchitectures.targets[self.arch].name,
+            uniform_query_weight=problem["uniform_query_weight"],
             rows=problem["max_chunk_size"],
             keys=problem["max_keys"],
             heads=args.num_heads,
@@ -1603,6 +1621,34 @@ def make_problem(args):
     )
 
 
+def _implicit_head_weights(args):
+    return getattr(args, "head_weights", "random") == "implicit"
+
+
+def _uniform_head_weights(args):
+    return getattr(args, "head_weights", "random") in ("uniform", "implicit")
+
+
+def _uniform_query_weight_arg(args):
+    value = getattr(args, "uniform_query_weight_value", None)
+    if value is None:
+        return None
+    from flashinfer.experimental.attn_scores.prims_ts.attn_score_math import (
+        validate_uniform_query_weight,
+    )
+
+    if not _uniform_head_weights(args):
+        raise ValueError(
+            "--uniform-query-weight requires --head-weights implicit or uniform"
+        )
+    return validate_uniform_query_weight(value, uniform_query_weight=True)
+
+
+def _uniform_weight_value(args):
+    value = _uniform_query_weight_arg(args)
+    return 1.0 if value is None else value
+
+
 def _load_inputs(args, cfg):
     rows = args.query_rows * args.batch
     q, keys, scales, weights = build_prefill_tensors(
@@ -1613,6 +1659,8 @@ def _load_inputs(args, cfg):
         args.kv_len,
         args.seed,
     )
+    if _uniform_head_weights(args):
+        weights.fill_(_uniform_weight_value(args))
     starts = torch.zeros(rows, dtype=torch.int32, device="cuda")
     ends = torch.full_like(starts, args.kv_len)
     if cfg.causal_bounds:
@@ -2368,6 +2416,8 @@ class DecodeScorer(PreparedScorer):
             if shared is None
             else shared.inputs
         )
+        if shared is None and _uniform_head_weights(args):
+            inputs.weights.fill_(_uniform_weight_value(args))
         rows, capacity = inputs.q.shape[0] * inputs.q.shape[1], args.capacity
         tiles = args.batch * math.ceil(args.query_rows / cfg.tile_q)
         buffers = cfg.candidate_buffers(rows, capacity)
@@ -2417,7 +2467,11 @@ class DecodeScorer(PreparedScorer):
             )
         )
         qview = inputs.q.view(torch.uint8).reshape(-1, 128, 1)
-        wview = inputs.weights.reshape(rows, cfg.num_heads)
+        wview = (
+            _uniform_weight_value(args)
+            if cfg.uniform_query_weight
+            else inputs.weights.reshape(rows, cfg.num_heads)
+        )
         pageview = inputs.pool.reshape(inputs.pool.shape[0], -1)
         stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
         binaries = []
@@ -2425,6 +2479,8 @@ class DecodeScorer(PreparedScorer):
         def compile_arg(value):
             if isinstance(value, torch.Tensor):
                 return from_dlpack(value, assumed_align=16)
+            if isinstance(value, float):
+                return cutlass.Float32(value)
             return None if value is None else cutlass.Int32(value)
 
         def compile_stage(name, stage, arguments, *, registers=False):
@@ -2618,6 +2674,8 @@ class DecodeScorer(PreparedScorer):
                 ("thresholds", self.thresholds),
             )
         }
+        if cfg.uniform_query_weight:
+            input_bytes["weights"] = 0
         metrics = _metrics(
             cfg,
             args,
@@ -2922,6 +2980,8 @@ def _candidate_launch_spec(cfg, num_sms, raw, q):
                 stride=list(tensor.stride()),
                 dtype=str(tensor.dtype).removeprefix("torch."),
             )
+            if isinstance(tensor, torch.Tensor)
+            else dict(scalar=float(tensor), dtype="float32")
             for name, tensor in tensors.items()
         },
     )
@@ -3078,7 +3138,7 @@ class CandidateScorer(PreparedScorer):
         raw = (
             kv,
             q.reshape(-1, args.head_dim, 1).view(torch.uint8),
-            weights,
+            _uniform_weight_value(args) if cfg.uniform_query_weight else weights,
             values,
             table,
             counts,
@@ -3191,7 +3251,11 @@ class CandidateScorer(PreparedScorer):
             "query": q.numel() * q.element_size(),
             "keys": sum(key.numel() * key.element_size() for key in keys),
             "key_scales": sum(scale.numel() * scale.element_size() for scale in scales),
-            "weights": weights.numel() * weights.element_size(),
+            "weights": (
+                0
+                if cfg.uniform_query_weight
+                else weights.numel() * weights.element_size()
+            ),
         }
         metadata = [("context_lens", context), ("tile_meta", tiles)]
         if not cfg.contiguous_kv or not cfg.banked_candidates:
@@ -3448,6 +3512,7 @@ def validate_args(args, *, gpu=False):
         raise ValueError(
             "timing: warmup and pause-seconds must be nonnegative, min-seconds positive"
         )
+    _uniform_query_weight_arg(args)
     lengths = getattr(args, "request_lengths", None)
     if lengths is not None and (
         not _decode_route(args)
@@ -3522,6 +3587,7 @@ def cell_benchmark_preview(
         out_dtype="fp32",
         autotune=args.autotune,
         config_offers=offers,
+        uniform_query_weight=_implicit_head_weights(args),
         base_tactic=getattr(args, "base_tactic", None),
         live_plans=live_plans,
     )
@@ -3770,8 +3836,12 @@ def sampler_probe(kind, arguments, heads, page_size):
         raise ValueError(f"sampler has no exact index probe adapter: {kind}")
     q.zero_()
     q.reshape(-1, heads, 128)[:, 0, 0] = one
-    w.zero_()
-    w.reshape(-1, heads)[:, 0] = 1
+    if isinstance(w, torch.Tensor):
+        w.zero_()
+        w.reshape(-1, heads)[:, 0] = 1
+    else:
+        # Position codes must stay injective even when the measured weight is zero.
+        args[3 if kind == "prefill_fp8" else 2] = 1.0
     samples.fill_(float("nan"))
     upper.fill_(float("nan"))
     # Prefill score storage includes collector padding beyond the live Q rows.
@@ -4123,6 +4193,9 @@ def list_sample_config(args):
     arms = {DISPATCH: {}, **_overrides(args)}
     if args.compare_cutedsl:
         arms[REFERENCE] = {"backend": "cutedsl"}
+    if _implicit_head_weights(args):
+        for label, tactic in arms.items():
+            tactic.setdefault("uniform_query_weight", label != REFERENCE)
     ConfigTables(
         None,
         {label: {"k1": tactic} for label, tactic in arms.items()},
@@ -4316,6 +4389,9 @@ class _Workload:
             self.requests = (
                 (self.q, self.weights, self.k, self.scale, end.clamp_min(0)),
             )
+        if _uniform_head_weights(args):
+            weights = self.decode.weights if self.decode is not None else self.weights
+            weights.fill_(_uniform_weight_value(args))
         self.rows = sum(q.shape[0] for q, *_ in self.requests)
         self.ends = torch.cat([request[-1] for request in self.requests])
         self.starts = torch.zeros_like(self.ends)
@@ -4336,16 +4412,6 @@ class _Workload:
         if native_prefill and required_backend != "cutedsl":
             raise ValueError("native prefill comparison requires CuTeDSL")
         args = self.args
-        options = dict(
-            num_heads=args.num_heads,
-            top_k=args.top_k,
-            device=self.device,
-            max_context_length=_max_kv_len(args) * args.compression_ratio,
-            max_batch_size=args.batch,
-            max_chunk_size=self.rows,
-            compression_ratio=args.compression_ratio,
-            math_mode=args.math_mode,
-        )
         k2 = (
             AttnScoreTactic(
                 _global_pooled=args.global_pooled,
@@ -4357,22 +4423,16 @@ class _Workload:
         )
         reference = required_backend == "cutedsl"
         with use_tactic(k2, sampler=tactic, reference_sampler=reference):
-            if (data := self.decode) is not None:
-                owner = FP8PagedMQATopKWrapper(page_size=args.page_size, **options)
-                owner.plan(data.lengths, data.table, next_n=args.query_rows)
-                if candidate_plan is not None:
-                    # Sampler offers share the canonical K2 register and schedule budget.
-                    owner._candidate_plans[
-                        (args.batch, args.query_rows, None, tactic)
-                    ] = candidate_plan
-                launch = functools.partial(owner.run, data.q, data.weights, data.pool)
-            else:
-                owner = FP8MQATopKWrapper(
-                    backend="cutedsl" if native_prefill else "primsts", **options
-                )
-                owner.plan(self.qo, self.kv, num_query_rows=self.rows)
-                launch = functools.partial(
-                    owner.run, self.q, self.weights, self.k, k_scale=self.scale
+            owner, launch = _public_owner(
+                self,
+                reference=reference,
+                native_prefill=native_prefill,
+                align_rows=False,
+            )
+            if self.decode is not None and candidate_plan is not None:
+                # Sampler offers share the canonical K2 register and schedule budget.
+                owner._candidate_plans[(args.batch, args.query_rows, None, tactic)] = (
+                    candidate_plan
                 )
 
         def call():
@@ -4917,8 +4977,9 @@ def validate_public_chain(args, *, gpu):
         raise ValueError("chain mode requires CUDA")
 
 
-def _public_owner(workload):
+def _public_owner(workload, *, reference=False, native_prefill=False, align_rows=True):
     args = workload.args
+    implicit = _implicit_head_weights(args) and not reference
     common = dict(
         num_heads=args.num_heads,
         top_k=args.top_k,
@@ -4929,21 +4990,32 @@ def _public_owner(workload):
         compression_ratio=args.compression_ratio,
         math_mode=args.math_mode,
     )
+    uniform_weight = _uniform_query_weight_arg(args)
+    if implicit:
+        common["uniform_query_weight"] = True
     if (data := workload.decode) is not None:
         owner = FP8PagedMQATopKWrapper(page_size=args.page_size, **common)
         owner.plan(data.lengths, data.table, next_n=args.query_rows)
-        return owner, lambda: owner.run(data.q, data.weights, data.pool)
+        return owner, functools.partial(
+            owner.run, data.q, uniform_weight if implicit else data.weights, data.pool
+        )
     from flashinfer.experimental.attn_scores.selective_prefill import (
         prefill_row_alignment,
     )
 
-    # The continuous wrapper requires a head-count-specific Q row multiple.
-    align = prefill_row_alignment(args.num_heads)
-    common["max_chunk_size"] = (workload.rows + align - 1) // align * align
-    owner = FP8MQATopKWrapper(backend="primsts", **common)
+    if align_rows:
+        align = prefill_row_alignment(args.num_heads)
+        common["max_chunk_size"] = (workload.rows + align - 1) // align * align
+    owner = FP8MQATopKWrapper(
+        backend="cutedsl" if native_prefill else "primsts", **common
+    )
     owner.plan(workload.qo, workload.kv, num_query_rows=workload.rows)
-    return owner, lambda: owner.run(
-        workload.q, workload.weights, workload.k, k_scale=workload.scale
+    return owner, functools.partial(
+        owner.run,
+        workload.q,
+        uniform_weight if implicit else workload.weights,
+        workload.k,
+        k_scale=workload.scale,
     )
 
 
@@ -5148,6 +5220,9 @@ def run_public_chain(args, *, table_sha256=None):
             compression_ratio=args.compression_ratio,
             page_size=args.page_size if workload.decode is not None else None,
             math_mode=args.math_mode,
+            head_weights=getattr(args, "head_weights", "random"),
+            uniform_query_weight=_implicit_head_weights(args),
+            uniform_query_weight_value=_uniform_query_weight_arg(args),
         ),
         time_graph=None if args.correctness_only else "full",
         timing_scope=None
@@ -5193,7 +5268,14 @@ def run_public_chain(args, *, table_sha256=None):
 
 def normalize_workload(cell):
     """Use the same exact-shape defaults for probing and ranking."""
-    workload = {"head_dim": 128, "compression_ratio": 4, **cell}
+    workload = {
+        "head_dim": 128,
+        "compression_ratio": 4,
+        "uniform_query_weight": False,
+        **cell,
+    }
+    if type(workload["uniform_query_weight"]) is not bool:
+        raise ValueError("uniform_query_weight must be bool")
     if workload["phase"] == "decode":
         workload.setdefault("page_size", 64)
         if workload["page_size"] not in (32, 64, 128):
@@ -5246,6 +5328,16 @@ def run_tune_plan(args):
             )
         config = copy.copy(args)
         config.preset = workload["phase"]
+        if workload["uniform_query_weight"]:
+            if args.head_weights == "uniform":
+                raise ValueError(
+                    "--head-weights uniform conflicts with an implicit-weight tune cell"
+                )
+            config.head_weights = "implicit"
+        elif _implicit_head_weights(args):
+            raise ValueError(
+                "--head-weights implicit conflicts with an explicit-weight tune cell"
+            )
         config.batch = workload["batch"]
         config.query_rows = workload["query_rows"]
         config.num_heads = workload["num_heads"]
@@ -5736,6 +5828,20 @@ def parser():
         default="natural",
         help="K1/K2 timing: natural order, or each arm's A/A followed by AB/BA.",
     )
+    workload.add_argument(
+        "--head-weights",
+        choices=("random", "uniform", "implicit"),
+        default="random",
+        help="Head weights: explicit random weights, explicit constant, or uniform_query_weight.",
+    )
+    workload.add_argument(
+        "--uniform-query-weight",
+        dest="uniform_query_weight_value",
+        type=float,
+        default=None,
+        help="Constant head-weight multiplier for --head-weights implicit or uniform "
+        "(default: 1.0).",
+    )
     tuning.add_argument(
         "--autotune",
         action=argparse.BooleanOptionalAction,
@@ -5904,6 +6010,7 @@ def parser():
         help="Also print each arm's per-kernel CUPTI union/exclusive times.",
     )
     existing = {a.dest for a in p._actions}
+    existing.add("uniform_query_weight")  # Its CLI flag accepts the multiplier.
     for cls in (AttnScoreConfig, AttnScoreTactic):
         hints = typing.get_type_hints(cls)
         for field in dataclasses.fields(cls):
@@ -5954,6 +6061,7 @@ def main(argv=None):
             _run_with_l2_policy(args, run_tune_plan)
             return
         if args.preview_shape_cells is not None:
+            _uniform_query_weight_arg(args)
             if args.config and not args.autotune:
                 raise ValueError("config exploration requires --autotune")
             sweep = ConfigSweep(args.config, stage_name=None)

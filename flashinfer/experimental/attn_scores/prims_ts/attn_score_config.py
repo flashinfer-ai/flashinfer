@@ -133,6 +133,14 @@ class AttnScoreArchitectures:
     default = targets["sm_100f"]
 
 
+def score_config_dict(config):
+    """Serialize the score policy, keeping the existing weighted cache keys."""
+    values = asdict(config)
+    if values.get("uniform_query_weight") is False:
+        del values["uniform_query_weight"]
+    return values
+
+
 def _tactic_field(default=MISSING, *, repr=True, tunable=True):
     """Declare a config field that also accepts a sparse tactic override."""
     metadata = {"tactic_override": True}
@@ -191,6 +199,8 @@ class AttnScoreConfig:
     split_kv: Union[int, str]
     # Accepted symbolic split policy; numeric splits retain their ABI validation.
     SPLIT_KV_OPTIONS: ClassVar[Tuple[str, ...]] = ("auto",)
+    # Apply one runtime scalar head weight after the ReLU sum.
+    uniform_query_weight: bool = field(default=False, repr=False)
 
     # ---------------------------------------------------------------------------
     # Tuned tactic
@@ -329,6 +339,7 @@ class AttnScoreConfig:
             "pdl",
             "schedule_has_sentinel",
             "split_kv",
+            "uniform_query_weight",
         }
     )
     # Execution and layout choices resolved before preparing the stages.
@@ -406,8 +417,11 @@ class AttnScoreConfig:
         )
 
     def cache_fields(self) -> dict:
-        """Serialize the cache key, omitting the default packed-window specialization."""
-        config = asdict(self)
+        """Serialize the cache key, omitting the default packed-window specialization.
+
+        Explicit head weights also keep their existing key without ``uniform_query_weight``.
+        """
+        config = score_config_dict(self)
         if not self.packed_kv_origin:
             del config["packed_kv_origin"]
         return config
@@ -471,6 +485,8 @@ class AttnScoreConfig:
         }
 
     def __post_init__(self):
+        if type(self.uniform_query_weight) is not bool:
+            raise TacticRejected("uniform_query_weight must be bool")
         if self.next_n is not None:
             if type(self.next_n) is not int or self.next_n < 1:
                 raise TacticRejected("next_n must be a positive integer")
@@ -1230,7 +1246,7 @@ class AttnScoreConfig:
 
     @property
     def w_stage_bytes(self) -> int:
-        return self.mma_n * (Float32.width // 8)
+        return 0 if self.uniform_query_weight else self.mma_n * (Float32.width // 8)
 
     @property
     def kv_stage_bytes(self) -> int:
@@ -1476,6 +1492,7 @@ class AttnScoreConfig:
                     "packed_kv_origin",
                     "relu_alu_slot_period",
                     "skip_popc",
+                    "uniform_query_weight",
                     "warp_local_store",
                 )
                 or getattr(self, f.name)

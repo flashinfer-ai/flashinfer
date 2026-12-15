@@ -203,6 +203,7 @@ class _CapacitySelectiveTopKPlan:
         compression_ratio=1,
         math_mode="relu_strict",
         acc_dtype=torch.float32,
+        uniform_query_weight=None,
         qkv_dtype="fp8",
         logits_dtype=torch.float32,
         weights_dtype=torch.float32,
@@ -284,11 +285,21 @@ class _CapacitySelectiveTopKPlan:
             )
         if max_partitions is not None and backend != "primsts":
             raise ValueError("max_partitions requires backend='primsts'")
-        from .indexer_config import resolve_model_config
+        from .indexer_config import resolve_model_config, resolve_uniform_query_weight
 
         model_config = resolve_model_config(
             num_heads, head_dim, top_k, compression_ratio, model_config
         )
+        uniform_query_weight = resolve_uniform_query_weight(
+            uniform_query_weight,
+            backend=backend,
+            model_config=model_config,
+        )
+        if uniform_query_weight and (publish_candidate_blocks or candidate_capacity):
+            raise ValueError(
+                "uniform_query_weight requires contiguous PrimsTS FP8 token selection"
+            )
+        self._uniform_query_weight = uniform_query_weight
         row_alignment = prefill_row_alignment(num_heads)
         if (
             type(max_chunk_size) is not int
@@ -437,13 +448,15 @@ class _CapacitySelectiveTopKPlan:
             if publish_candidate_blocks
             else max_chunk_size,
             runtime_refresh=backend == "primsts",
+            uniform_weights=uniform_query_weight,
         )
         self._engines = {}
         self._templates = {}
         self._scale_owners = {}
         self._k_scale = None
         self._state.q.zero_()
-        self._state.weights.fill_(128**-0.5)
+        if not uniform_query_weight:
+            self._state.weights.fill_(128**-0.5)
         self._q_scale = (
             torch.full(
                 (max_chunk_size, num_heads),
@@ -491,7 +504,7 @@ class _CapacitySelectiveTopKPlan:
             self._candidate_starts = torch.zeros_like(self._starts)
         self._keys = None
         self._scales = None
-        self._qwen = model_config == "Qwen3.8-Flash-Next"
+        self._qwen = model_config == "Qwen3.8-Flash-Next" and backend != "primsts"
         self._fast = math_mode == "relu_fast"
         # PrimsTS checks the bound K extent in per-layer metadata. Step-only
         # bounds check a shorter K with the key-capacity guard.
@@ -677,12 +690,14 @@ class _CapacitySelectiveTopKPlan:
             for tensor, original in saved:
                 tensor.copy_(original)
 
-    def _prepare_pool(self, keys, scale, key):
+    def _prepare_pool(self, keys, scale, key, *, uniform_weight=None):
         """Bind a K/scale pool at its first eager run; CUDA graphs belong to the caller.
 
         The first run of each K binding compiles and warms its engine, and a
         packed plan allocates its alignment pool; later runs reuse them.
         """
+        if self._uniform_query_weight and uniform_weight is None:
+            uniform_weight = 1.0
         _drain_deferred_metadata_modules()
         with torch.cuda.device(self._state.device):
             previous_k_scale = self._k_scale
@@ -728,7 +743,9 @@ class _CapacitySelectiveTopKPlan:
                         engine = ThrowawayTopK(
                             self._state.q,
                             score_keys,
-                            self._state.weights,
+                            uniform_weight
+                            if self._uniform_query_weight
+                            else self._state.weights,
                             self._candidate_starts
                             if self._sparse_candidates
                             else self._starts,
@@ -754,6 +771,7 @@ class _CapacitySelectiveTopKPlan:
                             compression_ratio=self._capacity.compression_ratio,
                             math_mode=self.math_mode,
                             acc_dtype=self._acc_dtype,
+                            uniform_query_weight=self._uniform_query_weight,
                             out=self._selected,
                             # Publishers score short rows too, to select candidate blocks.
                             _token_score_buffers=(self._scores, self._score_ready)
@@ -829,6 +847,10 @@ class _CapacitySelectiveTopKPlan:
                     engine = self._bind_engine(
                         score_keys, score_scale, template=template
                     )
+                    if self._uniform_query_weight:
+                        self._rebind_engine_uniform_query_weight(
+                            engine, key, uniform_weight
+                        )
                 self._engines[key] = self._engine = engine
                 self._prepare_key_capacity_guard(keys, key)
                 self._guard_key_capacity(key)
@@ -850,6 +872,7 @@ class _CapacitySelectiveTopKPlan:
                         self._math_mode,
                         self._score_ready,
                         engine.pdl,
+                        uniform_weight=uniform_weight,
                     )
                     rows = self._step_rows
                     launch(*args, self._selected[:rows], self._scores[:rows])
@@ -1080,7 +1103,7 @@ class _CapacitySelectiveTopKPlan:
         )
         key_scales = scales.flatten()
         tensors = (
-            state.weights.flatten(),
+            None if self._uniform_query_weight else state.weights.flatten(),
             key_scales,
             self._q_scale.flatten() if self._q_scale is not None else self._starts,
             state.active_shape,
@@ -1104,6 +1127,7 @@ class _CapacitySelectiveTopKPlan:
                     False,
                     self._metadata_flags.numel(),
                     top_k=self.top_k,
+                    uniform_weights=self._uniform_query_weight,
                 )
                 self._metadata_compiled = _bind_metadata_module_lifetime(
                     _compile_runtime_metadata(kernel, arguments, state.device)
@@ -1171,6 +1195,32 @@ class _CapacitySelectiveTopKPlan:
                 )
             )
 
+    def _rebind_engine_uniform_query_weight(self, engine, key, uniform_weight):
+        """Update the runtime scalar uniform weight across compiled stages without recompiling."""
+        if engine._uniform_query_weight == uniform_weight:
+            return
+        from .prims_ts.attn_score_prefill import bind_uniform_stages
+
+        if cache := getattr(engine, "_row_stages", None):
+            # K1 and K4 launches are shared across row extents.
+            rebound = {}
+            engine._row_stages = {
+                rows: bind_uniform_stages(stages, uniform_weight, rebound)
+                for rows, stages in cache.items()
+            }
+            engine.stages = engine._row_stages[engine._bound_rows]
+        else:
+            engine.stages = bind_uniform_stages(engine.stages, uniform_weight)
+        engine._sampler_args = engine.stages[0][1].arguments.args
+        if hasattr(engine, "_capacity_profile"):
+            engine._capacity_profile = partial(
+                engine._capacity_profile, uniform_weight=uniform_weight
+            )
+        if key in self._score_bindings:
+            launch, args = self._score_bindings[key]
+            self._score_bindings[key] = launch, (*args[:4], uniform_weight, *args[5:])
+        engine._uniform_query_weight = uniform_weight
+
     def run(
         self,
         q,
@@ -1182,6 +1232,16 @@ class _CapacitySelectiveTopKPlan:
         q_scale=None,
         candidate_blocks=None,
     ):
+        uniform_weight = None
+        if self._uniform_query_weight:
+            from .prims_ts.attn_score_math import validate_uniform_query_weight
+
+            uniform_weight = validate_uniform_query_weight(
+                weights, uniform_query_weight=True
+            )
+            weights = None
+        elif isinstance(weights, (int, float)):
+            raise ValueError("scalar weights require uniform_query_weight=True")
         copies = self._state._payload_copies(q, weights)
         direct_candidates = None
         key = self._pool_key(kv_fused, k_scale)
@@ -1274,6 +1334,7 @@ class _CapacitySelectiveTopKPlan:
             k_scale=k_scale,
             out=out,
             candidate_blocks=direct_candidates,
+            uniform_weight=uniform_weight,
         )
 
     @property
@@ -1478,6 +1539,7 @@ class _CapacitySelectiveTopKPlan:
         k_scale,
         out=None,
         candidate_blocks=None,
+        uniform_weight=None,
     ):
         """Score a layer; consume/copy the shared output before the next layer."""
         selected = self._check_output(q, weights, kv_fused, out)
@@ -1490,9 +1552,15 @@ class _CapacitySelectiveTopKPlan:
             self._state.stage_payload(q, weights, copies)
             self._check_caller_capture(capturing, "layer payload copies")
             if new_binding:
-                self._prepare_pool(kv_fused, k_scale, key)
+                self._prepare_pool(
+                    kv_fused, k_scale, key, uniform_weight=uniform_weight
+                )
             self._k_scale = k_scale
             self._engine = self._engines[key]
+            if not new_binding and self._uniform_query_weight:
+                self._rebind_engine_uniform_query_weight(
+                    self._engine, key, uniform_weight
+                )
             self._guard_key_capacity(key)
             self._prepare_layer_inputs(kv_fused, key)
             engine = self._engine
@@ -1546,6 +1614,7 @@ class _CapacitySelectiveTopKPlan:
             not self._rows_bindable
             or out.shape[0] != self._capacity.max_chunk_size
             or out.data_ptr() % 16
+            or out.is_neg()
         ):
             return None
         from dataclasses import replace
@@ -1586,6 +1655,8 @@ class _CapacitySelectiveTopKPlan:
 
         selected = self._selected[: q.shape[0]]
         if out is not None:
+            if out.is_neg() and out.data_ptr() == selected.data_ptr():
+                raise ValueError("a negative view cannot alias the shared output")
             if out.data_ptr() != selected.data_ptr():
                 bounds = _byte_range(out)
                 static_overlap = self._overlaps_plan(bounds)

@@ -49,9 +49,10 @@ class FP8MQATopKWrapper:
     later does not update that graph. Recapture to use the selected chain.
 
     Model selection uses head count, head dimension, TopK and compression ratio.
-    Kimi-K3.1-Pro and GLM-5.3 share a policy. Explicit Qwen selection requires
-    weights equal to ``1/sqrt(128)`` rounded to the planned dtype, and unit K
-    scales for FP8. Head arithmetic (``math_mode``) and logits precision are
+    Kimi-K3.1-Pro and GLM-5.3 share a policy. Explicit Qwen selection on
+    CuTeDSL requires weights equal to ``1/sqrt(128)`` rounded to the planned
+    dtype and unit K scales for FP8. PrimsTS uses a runtime scalar (default
+    ``1.0``) and retains K scales. Head arithmetic and logits precision are
     independent. ``logits_dtype`` defines score ordering, including ties.
 
     ``run`` returns shared int32 token indices local to each request, padded
@@ -106,6 +107,15 @@ class FP8MQATopKWrapper:
         Q/K encoding: ``"fp8"``, ``"mxfp8"`` or ``"mxfp4"``.
     logits_dtype : torch.dtype
         Score ranking precision (FP32, FP16 or BF16).
+    uniform_query_weight : bool, optional
+        With the PrimsTS FP8 backend, apply one runtime scalar weight to every
+        head after ReLU instead of reading a per-head weight tensor. Pass a
+        Python float as ``weights`` in ``run`` or ``run_scaled``, or omit
+        ``weights`` to use ``1.0``. ``None`` (the default) enables this
+        automatically for ``model_config="Qwen3.8-Flash-Next"`` when resolved
+        to PrimsTS (keeping real key scales) and leaves other configs opt-in.
+        Passing ``False`` with ``model_config="Qwen3.8-Flash-Next"`` on PrimsTS
+        raises ``ValueError``.
     weights_dtype : torch.dtype
         Head-weight storage dtype (FP32 or BF16).
     model_config : str, optional
@@ -168,7 +178,7 @@ class FP8MQATopKWrapper:
     tile by ``2**-9`` in shared memory (rounded to E4M3FN) and apply the 512
     factor to weights so partial sums stay within FP16; Q should fill the E4M3FN
     range because values with ``|q| < 8`` round to integers. Exception:
-    ``model_config="Qwen3.8-Flash-Next"`` uses unscaled unit-scale FP8 inputs
+    CuTeDSL with ``model_config="Qwen3.8-Flash-Next"`` uses unit-scale FP8 inputs
     (``k_scale=1``), skips the ``2**-9`` Q rescale, and therefore requires raw
     ``Q . K`` dot products and partial sums to stay within FP16 range
     (``<= 65504``).
@@ -195,6 +205,7 @@ class FP8MQATopKWrapper:
         top_k: int = 512,
         math_mode: str | None = None,
         acc_dtype: torch.dtype = torch.float32,
+        uniform_query_weight: bool | None = None,
         compression_ratio: int = 1,
         num_keys: int | None = None,
         qkv_dtype: Literal["fp8", "mxfp8", "mxfp4"] = "fp8",
@@ -219,6 +230,10 @@ class FP8MQATopKWrapper:
                 "declare_specialized_contract applies to backend='auto' "
                 "(and is implicit for backend='specialized')"
             )
+        if uniform_query_weight is not None and type(uniform_query_weight) is not bool:
+            raise TypeError("uniform_query_weight must be bool or None")
+        if uniform_query_weight and backend != "primsts":
+            raise ValueError("uniform_query_weight requires backend='primsts'")
 
         options = dict(
             max_context_length=max_context_length,
@@ -269,6 +284,7 @@ class FP8MQATopKWrapper:
         else:
             from ..experimental.attn_scores import _continuous_plan_factory
 
+            options["uniform_query_weight"] = uniform_query_weight
             self._capacity_plan = _continuous_plan_factory(backend)(
                 **options, backend=backend
             )
@@ -276,6 +292,9 @@ class FP8MQATopKWrapper:
                 from ..api_logging import warn_experimental_backend_once
 
                 warn_experimental_backend_once("FP8MQATopKWrapper", backend)
+        self._uniform_query_weight = bool(
+            getattr(self._capacity_plan, "_uniform_query_weight", False)
+        )
         self._compression_ratio = compression_ratio
         self._qkv_dtype = qkv_dtype
         self._deterministic = deterministic
@@ -407,8 +426,8 @@ class FP8MQATopKWrapper:
     def run(
         self,
         q: torch.Tensor,
-        weights: torch.Tensor,
-        k: torch.Tensor,
+        weights: torch.Tensor | float | None = None,
+        k: torch.Tensor | None = None,
         *,
         k_scale: torch.Tensor,
         out: torch.Tensor | None = None,
@@ -428,9 +447,13 @@ class FP8MQATopKWrapper:
         q : torch.Tensor
             Contiguous CUDA queries. FP8 and MXFP8 use E4M3FN ``[Q, H, D]``;
             MXFP4 uses packed int8 or uint8 ``[Q, H, D/2]``.
-        weights : torch.Tensor
-            CUDA head weights ``[Q, H]`` with the configured FP32 or BF16 dtype.
-            FP32 weights are contiguous; BF16 rows may be padded.
+        weights : torch.Tensor, float, or None
+            CUDA head weights ``[Q, H]`` with the configured FP32 or BF16 dtype
+            when ``uniform_query_weight=False``. FP32 weights are contiguous;
+            BF16 rows may be padded. With ``uniform_query_weight=True``, pass a
+            finite Python float scalar applied to every head at runtime without
+            recompiling, or omit this operand to use ``1.0``. No head-dimension
+            normalization is applied. CUDA graphs retain the captured scalar.
         k : torch.Tensor
             Contiguous CUDA keys: E4M3FN ``[N, D]`` for FP8 and MXFP8, or
             packed int8 or uint8 ``[N, D/2]`` for MXFP4. Block-scaled storage has
@@ -475,9 +498,18 @@ class FP8MQATopKWrapper:
             ``logits_dtype``. Padding and NaNs have score negative infinity.
             Clone the scores to retain them across calls.
         """
+        return self._run(q, weights, k, k_scale, q_scale, out, candidate_blocks)
+
+    def _run(self, q, weights, k, k_scale, q_scale, out, candidate_blocks):
+        if not self._uniform_query_weight and isinstance(weights, (int, float)):
+            raise ValueError("scalar weights require uniform_query_weight=True")
         k, k_scale = self._unpack_kv(k, k_scale)
+        if not isinstance(q, torch.Tensor):
+            raise TypeError("Q must be a tensor")
+        if self._qkv_dtype == "mxfp4" and q.dtype == torch.int8:
+            q = q.view(torch.uint8)
         return self._capacity_plan.run(
-            self._unpack_q_data(q),
+            q,
             weights,
             k,
             k_scale=k_scale,
@@ -485,13 +517,6 @@ class FP8MQATopKWrapper:
             q_scale=q_scale,
             candidate_blocks=candidate_blocks,
         )
-
-    def _unpack_q_data(self, q):
-        if not isinstance(q, torch.Tensor):
-            raise TypeError("Q must be a tensor")
-        if self._qkv_dtype == "mxfp4" and q.dtype == torch.int8:
-            return q.view(torch.uint8)
-        return q
 
     def _unpack_kv(self, kv, k_scale=None):
         if isinstance(kv, tuple):
@@ -513,7 +538,7 @@ class FP8MQATopKWrapper:
         self,
         q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
         kv: tuple[torch.Tensor, torch.Tensor],
-        weights: torch.Tensor,
+        weights: torch.Tensor | float | None = None,
         *,
         out: torch.Tensor | None = None,
         candidate_blocks: torch.Tensor | None = None,
@@ -528,8 +553,12 @@ class FP8MQATopKWrapper:
         kv : tuple of torch.Tensor
             Continuous (key, key scale) pair; ``k`` and ``k_scale`` follow
             ``run``, including eager preparation before capture.
-        weights : torch.Tensor
-            Head weights [Q, H] in the configured dtype.
+        weights : torch.Tensor, float, or None
+            Head weights [Q, H] in the configured dtype when
+            ``uniform_query_weight=False``. With ``uniform_query_weight=True``,
+            pass a finite Python float scalar applied to every head at runtime
+            without recompiling, or omit this operand to use ``1.0``. CUDA graphs
+            retain the captured scalar.
         out : torch.Tensor, optional
             Contiguous CUDA int32 [Q, top_k] destination, written as in
             ``run``.
@@ -541,21 +570,12 @@ class FP8MQATopKWrapper:
         torch.Tensor or tuple of torch.Tensor
             As in ``run``, returns indices or the pair ``(indices, scores)``.
         """
-        k, k_scale = self._unpack_kv(kv)
         q_scale = None
         if isinstance(q, tuple):
             if len(q) != 2 or not isinstance(q[1], torch.Tensor):
                 raise ValueError("scaled Q must be a (q, q_scale) tensor pair")
             q, q_scale = q
-        return self._capacity_plan.run(
-            self._unpack_q_data(q),
-            weights,
-            k,
-            k_scale=k_scale,
-            q_scale=q_scale,
-            out=out,
-            candidate_blocks=candidate_blocks,
-        )
+        return self._run(q, weights, kv, None, q_scale, out, candidate_blocks)
 
     @flashinfer_experimental_api(feature="FP8MQATopKWrapper")
     def prepare_pool(
@@ -609,7 +629,8 @@ class FP8MQATopKWrapper:
 
         After the first eager ``plan_ranges`` call, fetch this dictionary again
         for the ``starts`` and ``ends`` staging buffers. Write directly to their
-        active slices for subsequent range plans.
+        active slices for subsequent range plans. The dictionary omits
+        ``"weights"`` when ``uniform_query_weight=True``.
         """
         return self._capacity_plan.input_buffers()
 
@@ -644,6 +665,11 @@ class FP8MQATopKWrapper:
     def return_topk_scores(self) -> bool:
         """Whether run returns a score for each selected index."""
         return self._return_topk_scores
+
+    @property
+    def uniform_query_weight(self) -> bool:
+        """Whether this wrapper uses uniform per-head runtime scalar weights."""
+        return self._uniform_query_weight
 
     @property
     def strategy(self) -> str:

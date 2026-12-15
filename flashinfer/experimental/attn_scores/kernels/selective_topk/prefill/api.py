@@ -16,7 +16,7 @@ Stratified sampling proposes thresholds; exact recovery handles failed rows."""
 import torch
 import functools
 from cutlass import testing
-from ..api import DTYPES
+from ..api import DTYPES, _prefill_weights
 from .candidate_publication import candidate_records_per_row
 from ..mqa_logits_util import KernelLaunch
 from .upper_compile import compile_sampler, sampler_config
@@ -131,6 +131,7 @@ class ThrowawayTopK:
         pdl=True,
         math_mode="relu_strict",
         acc_dtype=torch.float32,
+        uniform_query_weight=False,
         out=None,
         _score_ends=None,
         _token_score_buffers=None,
@@ -205,11 +206,8 @@ class ThrowawayTopK:
                 max_keys = 2**31 - 1
         if m == 0 or not 0 < n <= max_keys:
             raise ValueError(f"requires nonempty Q and 1..{max_keys} keys")
-        if weights.shape != q.shape[:2] or weights.dtype not in (
-            torch.float32,
-            torch.bfloat16,
-        ):
-            raise ValueError("weights must be FP32 or BF16 [M,H]")
+        weights, weights_dtype = _prefill_weights(q, weights, uniform_query_weight)
+        self._uniform_query_weight = weights if uniform_query_weight else None
         from ...._selective_math_policy import resolve_prefill_backend
 
         backend = resolve_prefill_backend(
@@ -217,11 +215,13 @@ class ThrowawayTopK:
             num_heads=heads,
             head_dim=128,
             qkv_dtype=self.qkv_dtype,
-            weights_dtype=weights.dtype,
+            weights_dtype=weights_dtype,
             logits_dtype=logits_dtype,
             math_mode=math_mode,
         )
         self.resolved_backend = backend
+        if uniform_query_weight and backend != "primsts":
+            raise ValueError("uniform_query_weight requires PrimsTS FP8 scoring")
         use_banked = self._prims_banked_candidates = backend == "primsts"
         if use_banked and (_filter_config or {}).get("publish_blocks"):
             raise ValueError("PrimsTS does not support candidate block publication")
@@ -258,11 +258,10 @@ class ThrowawayTopK:
             k_scale.shape != (k.shape[0],) or k_scale.dtype != torch.float32
         ):
             raise ValueError("FP8 key scales must be FP32 [N]")
-        tensors = (
-            [q, k, weights, starts, ends, k_scale]
-            + ([] if q_scale is None else [q_scale])
-            + ([] if _score_ends is None else [_score_ends])
-        )
+        tensors = [q, k, starts, ends, k_scale]
+        if not uniform_query_weight:
+            tensors.append(weights)
+        tensors.extend(t for t in (q_scale, _score_ends) if t is not None)
         if any(
             not t.is_cuda or t.device != q.device or not t.is_contiguous()
             for t in tensors
@@ -448,7 +447,7 @@ class ThrowawayTopK:
         prepare_kv_sf = glm_prepare_sf or dsv32_prepare_sf
         qsa_weights = policy.get("qsa_weights", 0)
         qsa_unit_scale = policy.get("qsa_unit_scale", False)
-        if qsa_weights and _validate_numerics:
+        if qsa_weights and _validate_numerics and not uniform_query_weight:
             if heads != 4:
                 raise ValueError("QSA specialization requires H4")
             if qsa_weights == 1:
@@ -467,7 +466,7 @@ class ThrowawayTopK:
         ):
             raise ValueError("QSA unit scale contract violated")
 
-        if weights.dtype == torch.bfloat16 and not (native_bf16 or native_fp16):
+        if weights_dtype == torch.bfloat16 and not (native_bf16 or native_fp16):
             # FP32 head math must read the BF16-rounded constant. Native modes
             # already round to 181/2048 (45.25 after the FP8/FP16 rebalance).
             qsa_weights = 0
@@ -482,15 +481,10 @@ class ThrowawayTopK:
 
         weight_offset = (m + 31) // 32 * 32
         filter_rows = (m + 7) // 8 * 8 if heads == 32 and self.qkv_dtype == "fp8" else m
-        metadata_words = (
-            weight_offset
-            + (
-                rows
-                if heads in (4, 32) and self.qkv_dtype in ("mxfp4", "mxfp8")
-                else filter_rows
-            )
-            * heads
-        )
+        padded_weights = heads in (4, 32) and self.qkv_dtype in ("mxfp4", "mxfp8")
+        metadata_words = weight_offset
+        if not uniform_query_weight:
+            metadata_words += (rows if padded_weights else filter_rows) * heads
         if (dsv4 or dsv32_prepare_sf) and self.qkv_dtype in ("mxfp4", "mxfp8"):
             metadata_words = max(metadata_words, weight_offset + cols)
         weights_end = metadata_words
@@ -499,9 +493,7 @@ class ThrowawayTopK:
         self._threshold_storage = empty((metadata_words,), torch.float32)
         self.thresholds = self._threshold_storage[:m]
         prepared_weights = self._threshold_storage[weight_offset:weights_end]
-        if (
-            heads in (4, 32) and self.qkv_dtype in ("mxfp4", "mxfp8")
-        ) or filter_rows > m:
+        if padded_weights or (not uniform_query_weight and filter_rows > m):
             prepared_weights.zero_()
         # K2 candidates die after K3. K4 reuses the same per-row arena,
         # with dense scores and recovery candidates disjoint during recovery.
@@ -707,35 +699,24 @@ class ThrowawayTopK:
             sm100
             and self.qkv_dtype == "fp8"
             and math_mode == "relu_strict"
-            and weights.dtype == torch.bfloat16
+            and weights_dtype == torch.bfloat16
             and heads in (32, 64)
         )
         if self.qkv_dtype == "fp8":
-            gemm_inputs = (kb, k_scale, qb.reshape(-1, 128), weights.reshape(-1))
-            filter_q = gemm_inputs[2]
-            if heads == 32 and filter_rows > m:
-                filter_q = torch.cat(
-                    (
-                        filter_q,
-                        torch.zeros(
-                            ((filter_rows - m) * heads, 128),
-                            dtype=filter_q.dtype,
-                            device=q.device,
-                        ),
-                    )
+            flat_weights = weights if uniform_query_weight else weights.reshape(-1)
+            gemm_inputs = (kb, k_scale, qb.reshape(-1, 128), flat_weights)
+            filter_inputs = gemm_inputs
+            if not use_banked:
+                filter_q = gemm_inputs[2]
+                pad_rows = max(filter_rows - m, m % 2)
+                if pad_rows:
+                    filter_q = torch.cat((filter_q, filter_q.new_zeros((pad_rows * heads, 128))))
+                filter_inputs = (
+                    kb,
+                    k_scale,
+                    filter_q,
+                    prepared_weights if safe or prepare_filter_weights else flat_weights,
                 )
-            if m % 2 and heads != 32:
-                filter_q = torch.cat((filter_q, torch.zeros_like(filter_q[:heads])))
-            filter_inputs = (
-                kb,
-                k_scale,
-                filter_q,
-                prepared_weights
-                if safe or prepare_filter_weights
-                else weights.reshape(-1),
-            )
-            # K1 publishes retained samples directly through the unused candidate argument.
-            sample_candidates = self.upper_samples
         else:
             # The public adapter validates live fast-path scale bounds per replay.
             sfk = k_scale.view(torch.uint8).reshape(n, 4)
@@ -787,7 +768,7 @@ class ThrowawayTopK:
                 sfq.reshape(-1, 128).t(),
                 wp.reshape(-1, 128).t(),
             )
-            filter_inputs, sample_candidates = gemm_inputs, self.upper_samples
+            filter_inputs = gemm_inputs
             if dsv4 or dsv32_prepare_sf:
                 prepared_sf = self._threshold_storage[
                     weight_offset : weight_offset + cols
@@ -857,7 +838,8 @@ class ThrowawayTopK:
             *sample_inputs,
             sample_logits,
             *scoring_tail,
-            sample_candidates,
+            # K1 publishes retained samples directly through the unused candidate argument.
+            self.upper_samples,
             self.output,
             self.recovery_queue,
             m,
@@ -870,16 +852,6 @@ class ThrowawayTopK:
             empty((m, block_columns), logits_dtype)
             if policy.get("publish_blocks")
             else None
-        )
-        filter_storage = self.block_scores if self.block_scores is not None else dense
-        filter_args = (
-            *filter_inputs,
-            filter_storage,
-            *scoring_tail,
-            self.candidates,
-            self.output,
-            m,
-            kb.shape[0],
         )
         select_args = (
             self.candidates,
@@ -927,6 +899,9 @@ class ThrowawayTopK:
         def signature(args, dynamic):
             result = []
             for i, t in enumerate(args[:-2]):
+                if isinstance(t, float):
+                    result.append("f32")
+                    continue
                 shape = (-1, *t.shape[1:])
                 if self.qkv_dtype in ("mxfp4", "mxfp8") and i in (2, 3, 4):
                     shape = (*t.shape[:-1], -1)
@@ -1092,10 +1067,14 @@ class ThrowawayTopK:
             ),
             sampler_tactic=(),
         )
-        if use_banked and self.qkv_dtype == 'fp8' and logits_dtype == torch.float32:
+        if use_banked:
             from flashinfer.experimental.attn_scores.prims_ts.sample.attn_score_sample_kernel import prepare_prefill_sampler
             prepared_sampler = prepare_prefill_sampler(
-                sample_args, *self._sampler_build.args, **self._sampler_build.keywords
+                sample_args,
+                *self._sampler_build.args,
+                uniform_query_weight=uniform_query_weight,
+                uniform_weight=self._uniform_query_weight,
+                **self._sampler_build.keywords,
             )
             self.sampler_tactic = prepared_sampler.tactic
             self._sampler_build = prepared_sampler.build
@@ -1114,7 +1093,7 @@ class ThrowawayTopK:
         native_block_fp8 = (
             shared_block_fp8
             and (native_bf16 or native_fp16)
-            and weights.dtype == torch.float32
+            and weights_dtype == torch.float32
             and m % 4 == 0
         )
         shared_kv_queries = shared_native_h32 or (
@@ -1186,7 +1165,7 @@ class ThrowawayTopK:
             self.qkv_dtype == "fp8"
             and math_mode == "relu_strict"
             and logits_dtype == torch.float32
-            and weights.dtype == torch.float32
+            and weights_dtype == torch.float32
         )
         h32_interleave = (
             strict_fp8_fp32
@@ -1215,11 +1194,21 @@ class ThrowawayTopK:
                 tile_q=candidate_tile,
                 tactic=candidate_tactic,
                 packed_kv_origin=bool(policy.get("packed_windows")),
+                uniform_query_weight=uniform_query_weight,
                 use_family_defaults=(
                     offline_plan is not None and offline_plan.publication == "banked"
                 ),
             )
         else:
+            filter_args = (
+                *filter_inputs,
+                self.block_scores if self.block_scores is not None else dense,
+                *scoring_tail,
+                self.candidates,
+                self.output,
+                m,
+                kb.shape[0],
+            )
             filt = compile_filter(
                 self.qkv_dtype,
                 top_k,
@@ -1613,6 +1602,7 @@ class ThrowawayTopK:
             deterministic=deterministic,
             sort=sort,
             runtime_grid=use_banked,
+            uniform_query_weight=uniform_query_weight,
         )
         def bind_selector_scores(select, output_arg):
             # Keep indices as a stage argument so a shorter plan can rebind the output view.
@@ -1721,6 +1711,7 @@ class ThrowawayTopK:
                     ),
                     allow_outside=True,
                     sampler_identity=sampler_identity,
+                    uniform_query_weight=uniform_query_weight,
                 )
             if deterministic:
                 # Deterministic tie rescue reads the banked arena layout.
@@ -1752,6 +1743,7 @@ class ThrowawayTopK:
                     chunk_rows=chunk_rows,
                     pdl=self.pdl,
                     math_mode=math_mode,
+                    uniform_query_weight=uniform_query_weight,
                     _validate_numerics=False,
                     backend=backend,
                     max_partitions=max_partitions,
@@ -1816,6 +1808,7 @@ class ThrowawayTopK:
             recovery_stage = next(stage for stage in self.stages if stage[0] == "K4")
 
             def build_chain(choice):
+                candidate_weights = self._uniform_query_weight if uniform_query_weight else weights
                 if choice.publication == "pooled":
                     from flashinfer.experimental.attn_scores.prims_ts.attn_score_prefill import (
                         build_pooled_prefill_candidate,
@@ -1826,13 +1819,18 @@ class ThrowawayTopK:
                     from .pooled_selection import compile_pooled_selector
 
                     pooled_cfg = pooled_prefill_config(
-                        choice, heads, 128, math_mode, self.pdl
+                        choice,
+                        heads,
+                        128,
+                        math_mode,
+                        self.pdl,
+                        uniform_query_weight=uniform_query_weight,
                     )
                     compiled, arguments, cursors = build_pooled_prefill_candidate(
                         self,
                         q,
                         k,
-                        weights,
+                        candidate_weights,
                         starts,
                         ends,
                         k_scale,
@@ -1887,7 +1885,7 @@ class ThrowawayTopK:
                         self,
                         q,
                         k,
-                        weights,
+                        candidate_weights,
                         starts,
                         ends,
                         k_scale,
@@ -1900,6 +1898,7 @@ class ThrowawayTopK:
                         packed_kv_origin=bool(policy.get("packed_windows")),
                         resolved_config=resolved,
                         expected_config=offered_cfg,
+                        uniform_query_weight=uniform_query_weight,
                     )
                     self._candidate_configs[choice] = self._candidate_config
                     selected = make_selector(choice.partitions // 4, choice.split_kv)
@@ -1949,7 +1948,7 @@ class ThrowawayTopK:
                 self.glm_kv_parts = choice.selector_kv_parts
             if cell_choices:
                 select_prefill_candidate(self, self._candidate_choices[0])
-        self._owners = (tensors, gemm_inputs, filter_inputs, sample_candidates, dense)
+        self._owners = (tensors, gemm_inputs, filter_inputs, self.upper_samples, dense)
 
         if sort and not deterministic and not use_banked:
             self.stages.append(self._output_sort_stage(n, _token_score_buffers))

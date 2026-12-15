@@ -60,9 +60,14 @@ class SmemOutResource(MemoryResource):
     even: Constexpr[TaskLocalVariable] = TaskLocalVariable.uninitialized()
     # Task-local score plane for the odd KV block.
     odd: Constexpr[TaskLocalVariable] = TaskLocalVariable.uninitialized()
+    # The scalar bypasses the W ring and scales the reduced sum.
+    uniform_weight: Any = None
 
-    def __init__(self, cfg: AttnScoreConfig, **kwargs: Any) -> None:
+    def __init__(
+        self, cfg: AttnScoreConfig, uniform_weight: Any = None, **kwargs: Any
+    ) -> None:
         super().__init__(**kwargs)
+        self.uniform_weight = uniform_weight
         self.cfg = cfg
         self._alloc = SmemAllocation(
             f"{self.name}_data",
@@ -168,6 +173,7 @@ class SmemOutResource(MemoryResource):
             base=base,
             key_slot=block,
             relu_block_base=relu_kv_block_base(self.cfg, stage_info),
+            uniform_weight=self.uniform_weight,
         )
         # PipelineAsync orders these generic stores before the store warps' LDS.
 
@@ -382,6 +388,7 @@ class SmemThrowawayOutResource(MemoryResource):
     store_issuer: Any = None
     stage_bytes: Constexpr[int] = 0
     tile_meta: Any = None
+    uniform_weight: Any = None
     values: Any = None
     writers: Constexpr[int] = 0
 
@@ -395,9 +402,11 @@ class SmemThrowawayOutResource(MemoryResource):
         policy_values,
         tile_meta,
         values,
+        uniform_weight=None,
         **kwargs,
     ):
         super().__init__(**kwargs)
+        self.uniform_weight = uniform_weight
         self.cfg = cfg
         self.publish_warp = publish_warp
         self.capacity = capacity
@@ -660,6 +669,7 @@ class SmemThrowawayOutResource(MemoryResource):
             base,
             key_slot=sub // cfg.epi_wg_kv,
             relu_block_base=relu_kv_block_base(cfg, stage_info),
+            uniform_weight=self.uniform_weight,
         )
         prims.fence_proxy(kind=prims.Proxy.ASYNC_SHARED, space=SharedSpace.shared_cta)
 

@@ -39,6 +39,7 @@ from flashinfer.experimental.attn_scores.prims_ts.attn_score_config import (
     AttnScoreBindingEnvelope,
     TacticRejected,
     attn_score_arch,
+    score_config_dict,
 )
 from flashinfer.experimental.attn_scores.prims_ts.attn_score_kernel import (
     PrimsTSFP8MQASelectiveLogitsKernel,
@@ -101,6 +102,7 @@ from .attn_score_sample_max_ctas_kernel import (
 )
 from .attn_score_config import (
     _PROPOSAL_CACHED_SCORES_PER_THREAD,
+    _sample_fields,
     DecodeSampleConfig,
     PrefillSampleConfig,
     sample_proposal_token,
@@ -236,7 +238,7 @@ class PrimsTSPrefillSampler:
         keys: cute.Tensor,
         scales: cute.Tensor,
         q: cute.Tensor,
-        weights: cute.Tensor,
+        weights,
         scores: cute.Tensor,
         starts: cute.Tensor,
         ends: cute.Tensor,
@@ -256,10 +258,12 @@ class PrimsTSPrefillSampler:
         if cutlass.const_expr(scores.element_type != cutlass.Float32):
             raise TacticRejected("sample scoring requires FP32 sample outputs")
         groups = (rows + cfg.tile_q - 1) // cfg.tile_q
-        w = cute.make_tensor(
-            weights.iterator,
-            cute.make_layout((rows, cfg.num_heads), stride=(cfg.num_heads, 1)),
-        )
+        w = weights
+        if cutlass.const_expr(not cfg.uniform_query_weight):
+            w = cute.make_tensor(
+                weights.iterator,
+                cute.make_layout((rows, cfg.num_heads), stride=(cfg.num_heads, 1)),
+            )
         threshold_bits = cute.recast_tensor(thresholds, cutlass.Int32)
         parameters = (
             starts,
@@ -268,7 +272,7 @@ class PrimsTSPrefillSampler:
             upper,
             queue,
             positions,
-            weights,
+            None if cutlass.const_expr(cfg.uniform_query_weight) else weights,
             rows,
             key_count,
         )
@@ -293,12 +297,13 @@ class PrimsTSPrefillSampler:
         )
 
 
-def _prefill_sample_config(arguments, attrs):
+def _prefill_sample_config(arguments, attrs, *, uniform_query_weight=False):
     """Resolve the sample plane independently of launch scheduling tactics."""
     heads = attrs["num_heads"]
     tile_q = attrs["umma_n"] // heads
     capacity = arguments[4].shape[1] - 32
-    cfg = PrefillSampleConfig(
+    return PrefillSampleConfig(
+        uniform_query_weight=uniform_query_weight,
         num_heads=heads,
         head_dim=128,
         tile_q=tile_q,
@@ -323,7 +328,6 @@ def _prefill_sample_config(arguments, attrs):
         sample_common_domain=attrs.get("pro_common_domain", False),
         **prefill_binding.sampler_config_options(attrs),
     )
-    return cfg
 
 
 @dataclass(frozen=True)
@@ -346,7 +350,14 @@ class PreparedPrefillSampler:
     with_tactic: Callable | None = None
 
 
-def prepare_prefill_sampler(arguments, *args, sampler_backend="auto", **kwargs):
+def prepare_prefill_sampler(
+    arguments,
+    *args,
+    sampler_backend="auto",
+    uniform_query_weight=False,
+    uniform_weight=None,
+    **kwargs,
+):
     """Select a provider through the shared tactic interface and prepare its ABI.
 
     An explicit tactic can override the default. Joint offers reuse these buffers.
@@ -355,13 +366,14 @@ def prepare_prefill_sampler(arguments, *args, sampler_backend="auto", **kwargs):
     """
     if sampler_backend not in ("auto", "cutedsl", "primsts"):
         raise TacticRejected("sampler_backend must be auto, cutedsl or primsts")
-    kwargs = dict(kwargs)
     requested = kwargs.pop("sampler_tactic", ())
     exhaustive = kwargs.get("exhaustive", False)
     tactic = prefill_binding.bind_prefill_sampler_tactic(
         sampler_backend, requested, has_sample_config=not exhaustive
     )
     if tactic is None:
+        if uniform_query_weight:
+            raise TacticRejected("uniform_query_weight requires the PrimsTS sampler")
         config = sampler_config(*args, **kwargs)
         return PreparedPrefillSampler(
             tactic=tactic,
@@ -374,7 +386,9 @@ def prepare_prefill_sampler(arguments, *args, sampler_backend="auto", **kwargs):
             "PrimsTS sample scoring requires non-exhaustive FP8 prefill"
         )
     _, attrs, _ = sampler_kernel(*args, **kwargs)
-    cfg = _prefill_sample_config(arguments, attrs)
+    cfg = _prefill_sample_config(
+        arguments, attrs, uniform_query_weight=uniform_query_weight
+    )
     device = arguments[0].device
     arch = attn_score_arch(torch.cuda.get_device_capability(device))
     num_sms = torch.cuda.get_device_properties(device).multi_processor_count
@@ -387,6 +401,8 @@ def prepare_prefill_sampler(arguments, *args, sampler_backend="auto", **kwargs):
         return dataclasses.replace(cfg, **options)
 
     default = resolve(tactic)
+    if uniform_query_weight:
+        arguments = (*arguments[:3], uniform_weight, *arguments[4:])
     # Launch tactics share the same score plane, rollout bounds and sample positions.
     arguments = (
         *arguments,
@@ -406,7 +422,7 @@ def prepare_prefill_sampler(arguments, *args, sampler_backend="auto", **kwargs):
         return PreparedPrefillSampler(
             tactic=choice,
             arguments=arguments,
-            config=dataclasses.asdict(config),
+            config=score_config_dict(config),
             build=build,
             variant_name=config.variant_name,
             with_tactic=bind,
@@ -430,14 +446,13 @@ class PrimsTSSampleScorer(PrimsTSFP8MQASelectiveLogitsKernel):
 
     @property
     def compile_spec(self):
-        fields = [
-            (field.name, getattr(self.cfg, field.name))
-            for field in dataclasses.fields(self.cfg)
-        ]
-        fields.append(("sample_rows_capacity", self.sample_rows_capacity))
+        fields = _sample_fields(self.cfg)
+        fields["sample_rows_capacity"] = self.sample_rows_capacity
         if self.single_row_schedule:
-            fields.append(("single_row_grid", self.num_sms))
-        return tuple(sorted(fields, key=lambda field: field[0]))
+            fields["single_row_grid"] = self.num_sms
+        if self.launch_smem_bytes is not None:
+            fields["launch_smem_bytes"] = self.launch_smem_bytes
+        return tuple(sorted(fields.items()))
 
     def _launch_ctas(self, auxiliary):
         return self.num_sms if self.single_row_schedule else auxiliary[6][0]
@@ -742,6 +757,7 @@ def prims_decode_sample_scorer(
     balanced=True,
     num_pages=None,
     inline_metadata=False,
+    uniform_query_weight=False,
 ):
     """Resolve and validate the paged sample geometry without allocating buffers.
 
@@ -773,6 +789,7 @@ def prims_decode_sample_scorer(
             arch=arch,
             pdl=pdl,
             inline_metadata=inline_metadata,
+            uniform_query_weight=uniform_query_weight,
         )
     validate_prims_decode_tactic(tactic)
     if tactic.proposal_warps is not None:
@@ -824,6 +841,7 @@ def prims_decode_sample_scorer(
             num_umma_stages=tactic.num_umma_stages or 2,
         ),
         math_mode=math_mode,
+        uniform_query_weight=uniform_query_weight,
         schedule_has_sentinel=True,
         store_warpgroup=False,
         query_group_multiquery=True,
@@ -898,6 +916,8 @@ def build_prims_decode_sampler(
             balanced=balanced,
             num_pages=pages.shape[0],
             inline_metadata=local_metadata is not None,
+            uniform_query_weight=candidate is not None
+            and candidate.cfg.uniform_query_weight,
         )
     if tactic.implementation == "max_ctas":
         return compile_max_ctas_sampler(

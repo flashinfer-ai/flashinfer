@@ -83,6 +83,7 @@ def _candidate_kernel(
     split_kv,
     math_mode,
     arch,
+    uniform_query_weight=False,
     global_pooled=False,
     publish_buffer_bytes=None,
     publish_pipeline=None,
@@ -279,6 +280,7 @@ def _candidate_kernel(
         count_segment_span=None if global_pooled else 32,
         candidate_uses_causal_bounds=False,
         math_mode=math_mode,
+        uniform_query_weight=uniform_query_weight,
         tiling=replace(
             ATTN_SCORE_TILING,
             tile_q=tile_q,
@@ -717,6 +719,7 @@ def decode_candidate_plan(
     math_mode,
     num_sms,
     arch,
+    uniform_query_weight=False,
     global_pooled=None,
     publish_buffer_bytes=None,
     publish_pipeline=None,
@@ -784,6 +787,7 @@ def decode_candidate_plan(
             ("num_heads", num_heads),
             ("page_size", page_size),
             ("math_mode", math_mode),
+            ("uniform_query_weight", uniform_query_weight),
             ("next_n", next_n),
         ):
             if getattr(kernel_cfg, field) != expected:
@@ -866,6 +870,7 @@ def decode_candidate_plan(
         split_kv=split_kv,
         math_mode=math_mode,
         arch=arch,
+        uniform_query_weight=uniform_query_weight,
         global_pooled=global_pooled,
         publish_buffer_bytes=publish_buffer_bytes,
         publish_pipeline=publish_pipeline,
@@ -1094,23 +1099,35 @@ class DecodeInputs:
     """Caller tensors for one paged decode layer. Output storage is bound separately."""
 
     q: torch.Tensor
-    weights: torch.Tensor
+    weights: torch.Tensor | float | None
     pages: torch.Tensor
     seq_lens: torch.Tensor
     block_table: torch.Tensor
 
     def named_tensors(self):
         # dataclasses.asdict would deep-copy the caller's tensors.
-        return vars(self).items()
+        return tuple(
+            (name, tensor)
+            for name, tensor in vars(self).items()
+            if isinstance(tensor, torch.Tensor)
+        )
 
     def layout(self):
-        return tuple((name, _effective_layout(t)) for name, t in self.named_tensors())
+        def describe(t):
+            if isinstance(t, torch.Tensor):
+                return _effective_layout(t)
+            return None if t is None else "f32"
+
+        return tuple((name, describe(t)) for name, t in vars(self).items())
 
     def canonical_views(self):
         """Use canonical singleton strides when compiling a reusable template."""
-        return DecodeInputs(
-            **{name: t.view(t.shape) for name, t in self.named_tensors()}
+        return replace(
+            self, **{name: t.view(t.shape) for name, t in self.named_tensors()}
         )
+
+
+_SCALAR_WEIGHT = object()
 
 
 @dataclass(frozen=True)
@@ -1178,6 +1195,7 @@ class DecodeSelectiveWorkspace:
         next_n,
         top_k,
         math_mode,
+        uniform_query_weight=False,
         global_pooled=None,
         publish_buffer_bytes=None,
         publish_pipeline=None,
@@ -1237,6 +1255,13 @@ class DecodeSelectiveWorkspace:
         arch = attn_score_arch(torch.cuda.get_device_capability(device))
         if arch is None:
             raise ValueError("backend='primsts' requires an SM10x device")
+        if uniform_query_weight:
+            from .prims_ts.attn_score_math import validate_uniform_query_weight
+
+            weights = validate_uniform_query_weight(weights, uniform_query_weight=True)
+            inputs = replace(inputs, weights=weights)
+        elif not isinstance(weights, torch.Tensor):
+            raise ValueError("weights must be a tensor when uniform_query_weight=False")
         plan = candidate_plan or decode_candidate_plan(
             compression_ratio=compression_ratio,
             batch=batch,
@@ -1246,6 +1271,7 @@ class DecodeSelectiveWorkspace:
             max_keys=max_keys,
             top_k=top_k,
             math_mode=math_mode,
+            uniform_query_weight=uniform_query_weight,
             num_sms=sms,
             arch=arch,
             global_pooled=global_pooled,
@@ -1257,6 +1283,10 @@ class DecodeSelectiveWorkspace:
             l2_raster=l2_raster,
             l2_cache_bytes=torch.cuda.get_device_properties(device).L2_cache_size,
         )
+        if plan.kernel.cfg.uniform_query_weight != uniform_query_weight:
+            raise ValueError(
+                "candidate_plan uniform_query_weight must match uniform_query_weight"
+            )
         global_pooled, balanced_kv = (
             plan.dispatch.global_pooled,
             plan.dispatch.balanced_kv,
@@ -1360,7 +1390,11 @@ class DecodeSelectiveWorkspace:
         else:
             schedule = torch.empty((sms + 1, 2), device=device, dtype=torch.int32)
         qview = operands.view(q, q.view(torch.uint8).reshape(-1, 128, 1))
-        wview = operands.view(weights, weights.reshape(rows, heads))
+        wview = (
+            weights
+            if uniform_query_weight
+            else operands.view(weights, weights.reshape(rows, heads))
+        )
         pageview = operands.view(
             pages, pages.view(torch.uint8).reshape(pages.shape[0], -1)
         )
@@ -1372,6 +1406,8 @@ class DecodeSelectiveWorkspace:
                 return from_dlpack(x, assumed_align=16)
             if isinstance(x, tuple):
                 return tuple(cv(y) for y in x)
+            if isinstance(x, float):
+                return cutlass.Float32(x)
             return None if x is None else cutlass.Int32(x)
 
         def compile_stage(
@@ -1441,6 +1477,7 @@ class DecodeSelectiveWorkspace:
         self._request_recovery = next_n > 1
         self._recovery = DecodeQueueRecovery(
             operands=operands,
+            uniform_query_weight=uniform_query_weight,
             starts=starts,
             ends=ends,
             thresholds=thresholds[:rows],
@@ -1836,6 +1873,8 @@ class DecodeSelectiveWorkspace:
         owned = {id(self._own_out): self._own_out}
 
         def describe(value):
+            if isinstance(value, float) and value is operands.inputs.weights:
+                return _SCALAR_WEIGHT
             if not isinstance(value, torch.Tensor) or not value.numel():
                 return value
             view = operands.describe(value)
@@ -1866,6 +1905,8 @@ class DecodeSelectiveWorkspace:
         def bind(value):
             if value is self._own_out:
                 return bound.out
+            if value is _SCALAR_WEIGHT:
+                return inputs.weights
             if isinstance(value, _InputView):
                 if value not in views:
                     views[value] = value.bind(inputs)

@@ -320,9 +320,18 @@ def test_deterministic_ties_keep_the_smallest_indices(backend, heads, top_k):
         check(torch.cat((higher, cutoff_ties[:1])))
 
 
-@pytest.mark.parametrize("heads", [32, 64])
-@pytest.mark.parametrize("math_mode", ["relu_fast", "relu_strict"])
-def test_packed_requests_match_each_reference(heads, math_mode):
+@pytest.mark.parametrize(
+    "heads, math_mode, model",
+    [
+        *(
+            (heads, mode, None)
+            for heads in (32, 64)
+            for mode in ("relu_fast", "relu_strict")
+        ),
+        (4, "relu_fast", "Qwen3.8-Flash-Next"),
+    ],
+)
+def test_packed_requests_match_each_reference(heads, math_mode, model):
     """Each packed request selects request-local keys, eagerly and on replay."""
     from flashinfer import FP8MQATopKWrapper
 
@@ -338,17 +347,24 @@ def test_packed_requests_match_each_reference(heads, math_mode):
         torch.cat([getattr(case, name) for case in cases])
         for name in ("q", "weights", "keys", "key_scales")
     )
+    if model:
+        weights = None
+        for case in cases:
+            case.weights.fill_(1)
     rows = torch.tensor([0] + [case.rows for case in cases]).cumsum(0)
     tokens = torch.tensor([0] + [int(case.kv_indptr[-1]) for case in cases]).cumsum(0)
     qo, kv = (t.to(device="cuda", dtype=torch.int32) for t in (rows, tokens))
+    num_rows = int(rows[-1])
     wrapper = FP8MQATopKWrapper(
         num_heads=heads,
         top_k=512,
         max_context_length=32768,
-        max_chunk_size=int(rows[-1]),
+        # H4 prefill chunks are 64-row multiples; H32/H64 divide 64.
+        max_chunk_size=-(-num_rows // 64) * 64,
         max_batch_size=4,
         device="cuda",
         backend="primsts",
+        model_config=model,
         compression_ratio=ratio,
         math_mode=math_mode,
     )
@@ -359,11 +375,11 @@ def test_packed_requests_match_each_reference(heads, math_mode):
         for case, begin, end in zip(cases, rows[:-1], rows[1:], strict=True):
             check_prefill(indices[begin:end], case, 512)
 
-    wrapper.plan(qo, kv)
+    wrapper.plan(qo, kv, num_query_rows=num_rows)
     check(wrapper.run(q, weights, keys, k_scale=scales))
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        wrapper.plan(qo, kv)
+        wrapper.plan(qo, kv, num_query_rows=num_rows)
         indices = wrapper.run(q, weights, keys, k_scale=scales)
     graph.replay()
     torch.cuda.synchronize()
@@ -497,6 +513,15 @@ def test_prefill_returns_scores_for_direct_out():
     released = weakref.ref(out)
     del out, indices
     assert released() is None
+
+    # A separate negative destination needs a logical copy; self-aliasing cannot use one.
+    negative = torch._neg_view(torch.empty_like(shared))
+    kv = case.keys, case.key_scales
+    result, _ = wrapper.run_scaled(case.q, kv, case.weights, out=negative)
+    assert result is negative
+    check_result(wrapper, result, case)
+    with pytest.raises(ValueError, match="negative view"):
+        wrapper.run_scaled(case.q, kv, case.weights, out=torch._neg_view(shared))
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
@@ -707,3 +732,64 @@ def test_empty_split_after_full_prefill():
         case.kv_indptr[-1] = 2400
         graph.replay()
         check_result(wrapper, indices, case)
+
+
+def test_uniform_query_weight_runtime_scalar_multiplier(monkeypatch):
+    """Changing the scalar reuses code, while replay keeps the captured value."""
+    import cutlass.cute as cute
+
+    case = prefill_case(64, 4096, 32)
+    wrapper = make_wrapper(
+        "primsts",
+        case,
+        uniform_query_weight=True,
+        return_topk_scores=True,
+        math_mode="relu_strict",
+    )
+    assert "weights" not in wrapper.input_buffers()
+    wrapper.plan(case.qo_indptr, case.kv_indptr, num_query_rows=case.rows)
+    kv = case.keys, case.key_scales
+
+    def check(result, weight):
+        indices, scores = result
+        assert wrapper.error.item() == wrapper.repair_error.item() == 0
+        ref = reference_scores(case.q, case.weights.fill_(weight), *kv)
+        assert_topk_rows(indices, ref, case.visible(int(case.kv_indptr[-1])), 512)
+        ids = indices.cpu().long()
+        expected = ref.gather(1, ids.clamp_min(0)).masked_fill_(ids < 0, -torch.inf)
+        torch.testing.assert_close(scores.cpu(), expected, rtol=1e-4, atol=1e-4)
+
+    check(wrapper.run(case.q, k=case.keys, k_scale=case.key_scales), 1.0)
+    monkeypatch.setattr(
+        cute, "compile", lambda *a, **kw: pytest.fail("scalar change recompiled")
+    )
+    check(wrapper.run_scaled(case.q, kv, 0.25), 0.25)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        wrapper.plan(case.qo_indptr, case.kv_indptr, num_query_rows=case.rows)
+        captured = wrapper.run_scaled(case.q, kv, 0.25)
+    wrapper.plan(case.qo_indptr, case.kv_indptr, num_query_rows=case.rows)
+    # All keys tie at zero, forcing bounded recovery.
+    check(wrapper.run_scaled(case.q, kv, 0.0), 0.0)
+    # Rows on either side of the cutoff exercise sampled and short-row scoring.
+    case.kv_indptr[-1] = 544
+    graph.replay()
+    check(captured, 0.25)
+    with pytest.raises(ValueError, match="uniform_query_weight=True"):
+        wrapper.run_scaled(case.q, kv, case.weights)
+
+
+def test_qwen38_primsts_auto_enables_uniform_query_weight():
+    """Explicit Qwen uses unit head weight without dropping the real key scales."""
+    case = serving_case(seed=38)
+    wrapper = make_wrapper(
+        "primsts", case, model_config="Qwen3.8-Flash-Next", return_topk_scores=True
+    )
+    wrapper.plan(case.qo_indptr, case.kv_indptr, num_query_rows=case.rows)
+    indices, scores = wrapper.run(case.q, k=case.keys, k_scale=case.key_scales)
+    ref = reference_scores(case.q, case.weights.fill_(1), case.keys, case.key_scales)
+    torch.testing.assert_close(
+        scores.cpu(), ref.gather(1, indices.cpu().long()), rtol=1e-4, atol=1e-4
+    )
+    with pytest.raises(ValueError, match="uniform_query_weight=True"):
+        wrapper.run(case.q, case.weights, case.keys, k_scale=case.key_scales)

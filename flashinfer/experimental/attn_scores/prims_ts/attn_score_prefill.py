@@ -30,6 +30,31 @@ from . import attn_score_prefill_binding as prefill_binding
 from .attn_score_plans import prefill_candidate_kernel
 
 
+def bind_uniform_stages(stages, weight, rebound=None):
+    """Bind the FP8 scalar in a private launch list, leaving shared tactics intact."""
+    from cutlass import testing
+
+    def bind(name, stage):
+        if name not in ("K1", "K2", "K4"):
+            return stage
+        if rebound is not None and id(stage) in rebound:
+            return rebound[id(stage)]
+        args = stage.arguments.args
+        # Banked recovery packs the GEMM operands before its CTA count.
+        packed = name == "K4" and isinstance(args[0], tuple)
+        operands = list(args[0] if packed else args)
+        operands[2 if name == "K2" else 3] = weight
+        args = (tuple(operands), *args[1:]) if packed else operands
+        launch = replace(
+            stage, arguments=testing.JitArguments(*args, **stage.arguments.kwargs)
+        )
+        if rebound is not None:
+            rebound[id(stage)] = launch
+        return launch
+
+    return [(name, bind(name, stage)) for name, stage in stages]
+
+
 def _prepare_prefill_chain(engine, choice):
     rebind = getattr(engine, "_candidate_rebind", None)
     candidate = replace(choice, sampler=None)
@@ -47,7 +72,11 @@ def _prepare_prefill_chain(engine, choice):
         if rebind is not None:
             name, stage = sampler
             sampler = name, rebind(stage)
-    return [sampler, *engine._candidate_chains[candidate]], prepared
+    stages = [sampler, *engine._candidate_chains[candidate]]
+    # Builders and cached launches can belong to a different pool binding.
+    if (weight := getattr(engine, "_uniform_query_weight", None)) is not None:
+        stages = bind_uniform_stages(stages, weight)
+    return stages, prepared
 
 
 def select_prefill_candidate(engine, choice):
@@ -172,6 +201,7 @@ def build_prefill_candidate(
     packed_kv_origin=False,
     resolved_config=None,
     expected_config=None,
+    uniform_query_weight=False,
 ):
     """Compile the candidate stage against the caller-owned buffers."""
     heads, m, n, sms = q.shape[1], q.shape[0], k.shape[0], num_sms
@@ -197,6 +227,7 @@ def build_prefill_candidate(
             qkv_dtype=engine.qkv_dtype,
             prefer_eager=use_family_defaults,
             packed_kv_origin=packed_kv_origin,
+            uniform_query_weight=uniform_query_weight,
         )
     else:
         if packed_kv_origin:
@@ -214,28 +245,33 @@ def build_prefill_candidate(
         kv_per_work_item = prefill_binding.work_item_length(
             kernel.cfg, m, sms, arch.name, tactic
         )
-    unit = kernel.cfg.work_item_length(kv_per_work_item)
-    bank_span = kernel.cfg.candidate_buffers(m, capacity).segment_capacity
-    engine._candidate_config = kernel.cfg
-    score_ends = ends if score_ends is None else score_ends
-    # Views bind the origin buffers directly; no payload is reformatted.
+    cfg = engine._candidate_config = kernel.cfg
+    buffers = cfg.candidate_buffers(m, capacity)
+    if cfg.banked_candidates:
+        values, counts, thresholds = engine.candidates, engine.counts, engine.thresholds
+    else:
+        # Segmented records follow the selector's eight header words.
+        values = engine.candidates[:, 8:]
+        counts = torch.empty(buffers.counts, dtype=torch.int32, device=q.device)
+        thresholds = engine.thresholds.view(torch.int32)
+        k_scale = k_scale.view(1, -1)
     filter_args = (
         k.view(torch.uint8),
-        q.view(torch.uint8).reshape(-1, 128, 1),
+        q.view(torch.uint8).reshape(-1, cfg.head_dim, 1),
         weights,
-        engine.candidates,
+        values,
         starts,
-        engine.counts,
-        score_ends,
+        counts,
+        ends if score_ends is None else score_ends,
         starts,
         starts,
-        engine.thresholds,
+        thresholds,
         k_scale,
         n,
         (m + tile - 1) // tile,
         capacity,
-        bank_span,
-        unit,
+        buffers.segment_capacity,
+        cfg.work_item_length(kv_per_work_item),
     )
     kernel.capacity_staged = getattr(engine, "_capacity_staged", True)
     filt = _compile_prefill_candidate(kernel, filter_args, arch)
@@ -299,42 +335,25 @@ def build_pooled_prefill_candidate(
         raise TacticRejected(
             "pooled prefill requires explicit row bounds and clc/grid_stride"
         )
-    rows, heads, dim = q.shape
+    _, heads, dim = q.shape
     if (heads, dim, cfg.pdl) != (cfg.num_heads, cfg.head_dim, engine.pdl):
         raise TacticRejected(
             "pooled config does not match the caller's Q or PDL contract"
         )
-    # Segmented records follow the selector's eight header words.
-    capacity = engine.candidates.shape[1] - 8
-    buffers = cfg.candidate_buffers(rows, capacity)
-    arch = attn_score_arch(torch.cuda.get_device_capability(q.device))
-    if arch is None:
-        raise ValueError("PrimsTS candidate requires an SM10x device")
-    if kv_per_work_item is None:
-        kv_per_work_item = prefill_binding.work_item_length(
-            cfg, rows, num_sms, arch.name
-        )
-    cursors = torch.empty(buffers.counts, dtype=torch.int32, device=q.device)
-    score_ends = ends if score_ends is None else score_ends
-    arguments = (
-        k.view(torch.uint8),
-        q.view(torch.uint8).reshape(-1, dim, 1),
+    compiled, arguments = build_prefill_candidate(
+        engine,
+        q,
+        k,
         weights,
-        engine.candidates[:, 8:],
         starts,
-        cursors,
+        ends,
+        k_scale,
         score_ends,
-        starts,
-        starts,
-        engine.thresholds.view(torch.int32),
-        k_scale.view(1, -1),
-        k.shape[0],
-        (rows + cfg.tile_q - 1) // cfg.tile_q,
-        capacity,
-        buffers.segment_capacity,
-        cfg.work_item_length(kv_per_work_item),
+        cfg.math_mode,
+        num_sms,
+        kv_per_work_item=kv_per_work_item,
+        resolved_config=cfg,
     )
-    kernel = PrimsTSFP8MQASelectiveLogitsKernel.from_config(cfg, num_sms)
-    engine._candidate_config = cfg
-    kernel.capacity_staged = getattr(engine, "_capacity_staged", True)
-    return _compile_prefill_candidate(kernel, arguments, arch), arguments, cursors
+    # Pooled recovery also consumes K2's count cursors.
+    cursors = arguments[5]
+    return compiled, arguments, cursors

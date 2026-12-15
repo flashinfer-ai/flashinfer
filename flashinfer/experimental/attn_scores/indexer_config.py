@@ -52,3 +52,30 @@ def resolve_model_config(heads, head_dim, top_k, compression_ratio, model_config
     if inferred == "Qwen3.8-Flash-Next" and model_config is None:
         return None
     return model_config if model_config is not None else inferred
+
+
+def resolve_uniform_query_weight(
+    uniform_query_weight: bool | None,
+    *,
+    backend: str,
+    model_config: str | None,
+) -> bool:
+    """Resolve ``uniform_query_weight`` for a selective backend and model config.
+
+    On ``backend="primsts"``, ``model_config="Qwen3.8-Flash-Next"`` turns on
+    uniform weights automatically when ``uniform_query_weight`` is omitted
+    (``None``) and rejects an explicit ``False``. Other model configs and
+    ``model_config=None`` keep uniform weights opt-in.
+    """
+    if uniform_query_weight is not None and type(uniform_query_weight) is not bool:
+        raise TypeError("uniform_query_weight must be bool or None")
+    if backend == "primsts" and model_config == "Qwen3.8-Flash-Next":
+        if uniform_query_weight is False:
+            raise ValueError(
+                f"model_config={model_config!r} with backend='primsts' requires "
+                "uniform_query_weight=True; omit uniform_query_weight or pass True"
+            )
+        return True
+    if uniform_query_weight is True and backend != "primsts":
+        raise ValueError("uniform_query_weight requires backend='primsts'")
+    return bool(uniform_query_weight)

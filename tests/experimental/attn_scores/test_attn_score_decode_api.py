@@ -271,6 +271,8 @@ def test_out_view_as_returns_caller_tensor():
     first = run_eager(wrapper, case, out=out)
     assert first is out
     check_decode(first, case, 512)
+    with pytest.raises(ValueError, match="negative view"):
+        wrapper.run(case.q, case.weights, case.pool, out=torch._neg_view(out))
     alias = out.view_as(out)
     alias.fill_(-3)
     second = wrapper.run(case.q, case.weights, case.pool, out=alias)
@@ -942,3 +944,46 @@ def test_collecting_another_recovery_workspace_during_capture():
             if gc_was_enabled:
                 gc.enable()
     assert not DecodeQueueRecovery._retired.get(case.q.device)
+
+
+def test_uniform_query_weight_runtime_scalar_multiplier(monkeypatch):
+    """Paged sampled and short rows must both keep the captured scalar."""
+    import cutlass.cute as cute
+
+    case = decode_case([300, 8192], 1, 8, page_size=64, max_keys=8192)
+    wrapper = make_wrapper(
+        case, heads=8, max_keys=8192, uniform_query_weight=True, return_topk_scores=True
+    )
+    wrapper.plan(case.seq_lens, case.block_table, next_n=1)
+
+    def check(result, weight):
+        indices, scores = result
+        case.weights.fill_(weight)
+        check_decode(indices, case, 512)
+        check_returned_scores(indices, scores, case)
+
+    check(wrapper.run(case.q, kv_fused=case.pool), 1.0)
+    monkeypatch.setattr(
+        cute, "compile", lambda *a, **kw: pytest.fail("scalar change recompiled")
+    )
+    check(wrapper.run(case.q, 0.25, case.pool), 0.25)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = wrapper.run(case.q, 0.25, case.pool)
+    check(wrapper.run(case.q, 0.0, case.pool), 0.0)
+    case.seq_lens.copy_(case.seq_lens.flip(0))
+    graph.replay()
+    check(captured, 0.25)
+    with pytest.raises(ValueError, match="uniform_query_weight=True"):
+        wrapper.run(case.q, case.weights, case.pool)
+
+
+def test_qwen38_paged_decode_auto_enables_uniform_query_weight():
+    """Only an explicitly named Qwen model can omit the paged weights."""
+    case = decode_case([4096], 1, 4, page_size=64, max_keys=4096)
+    options = dict(heads=4, max_keys=4 * 4096, compression_ratio=4)
+    assert not make_wrapper(case, **options).uniform_query_weight
+    wrapper = make_wrapper(case, **options, model_config="Qwen3.8-Flash-Next")
+    wrapper.plan(case.seq_lens, case.block_table, next_n=1)
+    case.weights.fill_(1)
+    check_decode(wrapper.run(case.q, kv_fused=case.pool), case, 512)

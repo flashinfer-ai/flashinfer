@@ -874,8 +874,13 @@ def run_row(kv_len, args):
     )
     if weight_option is None and model_inputs:
         weights.mul_(0.01)
-    if weight_option is None and input_model == "Qwen3.8-Flash-Next":
-        weights.fill_(128**-0.5)
+    constant_weight = (
+        128**-0.5
+        if weight_option is None and input_model == "Qwen3.8-Flash-Next"
+        else None
+    )
+    if constant_weight is not None:
+        weights.fill_(constant_weight)
     weights = weights.to(getattr(torch, getattr(args, "weights_dtype", "float32")))
     cu_q = torch.tensor(groups.q_prefix, device="cuda", dtype=torch.int32)
     cu_tokens = torch.tensor(groups.token_prefix, device="cuda", dtype=torch.int32)
@@ -953,7 +958,11 @@ def run_row(kv_len, args):
         _validate_backend(route_backend, selective.resolved_backend)
         staged = selective.input_buffers()
         staged["q"].copy_(q)
-        staged["weights"].copy_(weights)
+        launch_weights = (
+            constant_weight
+            if selective.uniform_query_weight
+            else staged["weights"].copy_(weights)
+        )
         if fp4 or mxfp8:
             staged["q_scale"].copy_(q_scale)
         staged["qo_indptr"].copy_(cu_q)
@@ -970,7 +979,7 @@ def run_row(kv_len, args):
         def layer():
             return selective.run(
                 staged["q"],
-                staged["weights"],
+                launch_weights,
                 dense_keys,
                 k_scale=dense_scales,
                 **run_options,
@@ -1240,13 +1249,18 @@ def run_row(kv_len, args):
         "input_distribution": distribution,
         "head_weights": {
             "option": weight_option,
-            "distribution": "uniform [0, 1)"
-            if weight_distribution == "positive"
-            else "normal (0, 1)",
-            "scale": 1.0 if weight_option is not None or not model_inputs else 0.01,
-            "constant": 128**-0.5
-            if weight_option is None and input_model == "Qwen3.8-Flash-Next"
-            else None,
+            "distribution": "constant"
+            if constant_weight is not None
+            else (
+                "uniform [0, 1)"
+                if weight_distribution == "positive"
+                else "normal (0, 1)"
+            ),
+            "scale": 0.01
+            if model_inputs and weight_option is None and constant_weight is None
+            else 1.0,
+            "constant": constant_weight,
+            "uniform_query_weight": selective.uniform_query_weight,
         },
         "math_mode": selective.math_mode,
         "acc_dtype": str(selective.acc_dtype).removeprefix("torch."),
@@ -1724,6 +1738,14 @@ def run(args, argv, *, script) -> None:
         if args.phase == "prefill" and args.acc_dtype == "float16"
         else "primsts"
     )
+    if args.phase == "prefill" and args.model_config == "Qwen3.8-Flash-Next":
+        if args.weights is not None or args.model_profile not in (
+            None,
+            args.model_config,
+        ):
+            raise ValueError(
+                "Qwen requires constant head weights and a matching model profile"
+            )
     if args.phase == "prefill" and args.timing_protocol == "natural":
         args.layer_only = True
     if args.compare_cutedsl and (

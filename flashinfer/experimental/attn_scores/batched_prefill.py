@@ -158,7 +158,9 @@ class _PackedWindowPlan(_PackedPlan):
 
     def __init__(self, **options):
         super().__init__(**options)
-        self._check_ctas = 32 if self._fast or self._qwen else 0
+        self._check_ctas = (
+            32 if self._qwen or (self._fast and not self._uniform_query_weight) else 0
+        )
         self._window_flags = torch.empty(
             (max(1, self._check_ctas * self._capacity.max_batch_size),),
             device=self._state.device,
@@ -222,7 +224,9 @@ class _PackedWindowPlan(_PackedPlan):
             args = tuple(
                 from_dlpack(t)
                 for t in (
-                    state.weights.flatten(),
+                    self._starts
+                    if self._uniform_query_weight
+                    else state.weights.flatten(),
                     scales.flatten(),
                     self._q_scale.flatten()
                     if self._q_scale is not None
@@ -241,6 +245,7 @@ class _PackedWindowPlan(_PackedPlan):
                     self._qkv_dtype != "fp8",
                     self._check_ctas,
                     pdl=False,
+                    uniform_weights=self._uniform_query_weight,
                 )
                 self._window_validate = _bind_metadata_module_lifetime(
                     _compile_for_device(state.device, check, args, stream)

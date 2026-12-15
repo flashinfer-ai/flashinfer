@@ -45,7 +45,7 @@ def decode_wrapper(case, heads, max_keys):
     )
 
 
-def prefill_wrapper(case):
+def prefill_wrapper(case, **kwargs):
     from flashinfer import FP8MQATopKWrapper
 
     return FP8MQATopKWrapper(
@@ -56,6 +56,7 @@ def prefill_wrapper(case):
         device="cuda",
         backend="primsts",
         compression_ratio=case.compression_ratio,
+        **kwargs,
     )
 
 
@@ -149,3 +150,59 @@ def test_autotune_picks_a_faster_unstored_pairing(tmp_path, monkeypatch):
     torch.cuda.synchronize()
     assert selections == [True], "an unstored pairing must reach autotune and win"
     check_decode(indices, case, 512)
+
+
+@requires_packaged_shortlist
+def test_uniform_query_weight_autotune_considers_explicit_and_promoted_tactics(
+    tmp_path, monkeypatch
+):
+    """The H8 tuner must profile both stored scalar and promoted generic offers."""
+    from dataclasses import replace
+    from flashinfer.autotuner import AutoTuner, autotune
+    from flashinfer.experimental.attn_scores.prims_ts import (
+        attn_score_shortlists as tables,
+    )
+
+    sms = torch.cuda.get_device_properties(
+        torch.cuda.current_device()
+    ).multi_processor_count
+    rows = max(512, 2 * sms + 16)
+    key = tables.serving_key(
+        "sm_100f",
+        8,
+        128,
+        8192,
+        rows=rows,
+        sms=sms,
+        top_k=512,
+        math_mode="relu_fast",
+        uniform_query_weight=True,
+    )
+    stored = tables._shortlists()
+    explicit = set(map(tables.offer_key, stored[key]))
+    generic = set(
+        map(tables.offer_key, stored[replace(key, uniform_query_weight=False)])
+    )
+    merged = tables.shortlist(key)
+    profiled = set()
+    profile = AutoTuner._profile_single_kernel
+
+    def record(self, runner, inputs, tactic, *args, **kwargs):
+        result = profile(self, runner, inputs, tactic, *args, **kwargs)
+        index = runner.tactic_indices[tactic]
+        if index < len(merged):
+            profiled.add(tables.offer_key(merged[index]))
+        return result
+
+    monkeypatch.setattr(AutoTuner, "_profile_single_kernel", record)
+    AutoTuner.get().clear_cache()
+    case = prefill_case(rows, 8192, 8)
+    wrapper = prefill_wrapper(case, uniform_query_weight=True)
+    wrapper.plan(case.qo_indptr, case.kv_indptr, num_query_rows=rows)
+    with autotune(True, cache=str(tmp_path / "tune.json")):
+        indices = wrapper.run(case.q, k=case.keys, k_scale=case.key_scales)
+    assert profiled & (explicit - generic)
+    assert profiled & (generic - explicit)
+    assert wrapper.error.item() == wrapper.repair_error.item() == 0
+    case.weights.fill_(1)
+    check_prefill(indices, case, 512)

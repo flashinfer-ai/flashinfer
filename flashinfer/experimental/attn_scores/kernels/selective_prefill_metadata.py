@@ -23,16 +23,27 @@ class SelectivePrefillMetadata:
     """
 
     packed = False
+    uniform_weights = False
 
     def __init__(
-        self, heads, qwen, fast, block_scaled, check_ctas=256, top_k=512, pdl=True
+        self,
+        heads,
+        qwen,
+        fast,
+        block_scaled,
+        check_ctas=256,
+        top_k=512,
+        pdl=True,
+        uniform_weights=False,
     ):
         self.top_k = top_k
         self.heads = heads
         self.qwen = qwen
         self.fast = fast
         self.block_scaled = block_scaled
-        self.check = qwen or fast
+        if uniform_weights:
+            self.uniform_weights = True
+        self.check = qwen or (fast and not uniform_weights)
         self.check_ctas = check_ctas
         # Without validate there is no predecessor in this module to depend on.
         self.pdl = self.check and bool(pdl)
@@ -118,28 +129,29 @@ class SelectivePrefillMetadata:
             live_keys = physical_kv[1]
             if cutlass.const_expr(key_extent is not None):
                 live_keys = min(live_keys, key_extent)
-        while index < live_weights:
-            w = weights[weight_base + index]
-            if cutlass.const_expr(self.qwen):
-                # Compare against the representable input constant. The DSL
-                # can fold a BF16 -> FP32 constant cast before rounding it.
-                expected = (
-                    181 / 2048
-                    if cutlass.const_expr(weights.element_type == cutlass.BFloat16)
-                    else 128**-0.5
-                )
-                good = cutlass.Float32(w) == cutlass.Float32(expected)
-            else:
-                magnitude = abs(w)
-                good = ((magnitude == 0) | (magnitude >= cutlass.Float32(2**-125))) & (
-                    magnitude < cutlass.Float32(float("inf"))
-                )
-            bad = bad | cutlass.Int32(not good)
-            if cutlass.const_expr(self.fast and self.block_scaled):
-                bits = cutlass.Uint32(q_scales[weight_base + index])
-                for shift in cutlass.range_constexpr(4):
-                    bad = bad | cutlass.Int32(((bits >> (shift * 8)) & 255) > 159)
-            index += self.check_ctas * 256
+        if cutlass.const_expr(not self.uniform_weights):
+            while index < live_weights:
+                w = weights[weight_base + index]
+                if cutlass.const_expr(self.qwen):
+                    # Compare against the representable input constant. The DSL
+                    # can fold a BF16 -> FP32 constant cast before rounding it.
+                    expected = (
+                        181 / 2048
+                        if cutlass.const_expr(weights.element_type == cutlass.BFloat16)
+                        else 128**-0.5
+                    )
+                    good = cutlass.Float32(w) == cutlass.Float32(expected)
+                else:
+                    magnitude = abs(w)
+                    good = (
+                        (magnitude == 0) | (magnitude >= cutlass.Float32(2**-125))
+                    ) & (magnitude < cutlass.Float32(float("inf")))
+                bad = bad | cutlass.Int32(not good)
+                if cutlass.const_expr(self.fast and self.block_scaled):
+                    bits = cutlass.Uint32(q_scales[weight_base + index])
+                    for shift in cutlass.range_constexpr(4):
+                        bad = bad | cutlass.Int32(((bits >> (shift * 8)) & 255) > 159)
+                index += self.check_ctas * 256
         if cutlass.const_expr(
             (self.qwen and not self.block_scaled) or (self.fast and self.block_scaled)
         ):

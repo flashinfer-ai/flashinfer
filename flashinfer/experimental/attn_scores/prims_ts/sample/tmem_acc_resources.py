@@ -92,6 +92,25 @@ class TmemSampleAccResource(TmemAccResource):
         )
 
     @cute.jit
+    def _reduce_score(self, registers, weights, scale):
+        cfg = self.keys.owner.cfg
+        uniform_weight = (
+            self.query_stage[1]
+            if cutlass.const_expr(cfg.uniform_query_weight)
+            else None
+        )
+        score = (
+            TmemAccResource.reduce_sample_fragment(
+                cfg, registers, weights, uniform_weight
+            )
+            * scale
+        )
+        # Proposal ranks NaNs after finite scores, matching the reference.
+        if score != score:
+            score = cutlass.Float32(float("-inf"))
+        return score
+
+    @cute.jit
     def drain_shared_scores(self, coords, common_window, count, position):
         owner = self.keys.owner
         _, first, start, end, samples, request, _, _, _ = coords
@@ -128,18 +147,13 @@ class TmemSampleAccResource(TmemAccResource):
                 )
                 cute.copy(tmem_copy, thread_copy.partition_S(fragment), registers)
                 cute.arch.fence_view_async_tmem_load()
-                weights = cute.make_tensor(
-                    shared_weights.iterator + local * owner.drain_columns,
-                    cute.make_layout((owner.heads, 1)),
-                )
-                score = (
-                    TmemAccResource.reduce_sample_fragment(
-                        owner.cfg, registers, weights
+                weights = None
+                if cutlass.const_expr(not owner.cfg.uniform_query_weight):
+                    weights = cute.make_tensor(
+                        shared_weights.iterator + local * owner.drain_columns,
+                        cute.make_layout((owner.heads, 1)),
                     )
-                    * scale
-                )
-                if score != score:
-                    score = cutlass.Float32(float("-inf"))
+                score = self._reduce_score(registers, weights, scale)
                 self.publish_shared_score(
                     common_window,
                     first + local,
@@ -314,15 +328,7 @@ class TmemSampleAccResource(TmemAccResource):
                             owner.page_size,
                         )
                     ]
-                score = (
-                    TmemAccResource.reduce_sample_fragment(
-                        owner.cfg, registers, shared_weights
-                    )
-                    * scale
-                )
-                # Proposal ranks NaNs after finite scores, matching the reference.
-                if score != score:
-                    score = cutlass.Float32(float("-inf"))
+                score = self._reduce_score(registers, shared_weights, scale)
                 GmemSampleOutResource.write_score(
                     values, upper, row, position, score, split_upper_index=True
                 )

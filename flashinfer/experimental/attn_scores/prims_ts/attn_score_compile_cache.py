@@ -132,6 +132,8 @@ def signature_arguments(signature):
             return spec.argument()
         if isinstance(spec, tuple):
             return tuple(argument(item) for item in spec)
+        if isinstance(spec, float):
+            return cutlass.Float32(spec)
         return None if spec is None else cutlass.Int32(spec)
 
     return tuple(argument(spec) for spec in signature)
@@ -179,6 +181,8 @@ def candidate_signature(kernel, arguments):
     def metadata(tensor):
         if tensor is None:
             return None
+        if isinstance(tensor, float):
+            return 1.0
         if isinstance(tensor, tuple):
             return tuple(metadata(item) for item in tensor)
         return workspace(tensor)
@@ -198,7 +202,7 @@ def candidate_signature(kernel, arguments):
     signature = (
         rows(arguments[0]),
         workspace(arguments[1]),
-        workspace(arguments[2]),
+        metadata(arguments[2]),
         # Arena and page-table row strides are fixed for the deployment.
         workspace(values),
         workspace(table),
@@ -461,13 +465,22 @@ def _decode_compile_spec(kernel: Any, arguments: tuple) -> tuple:
 
     owner = getattr(kernel, "__self__", kernel)
     entry = getattr(getattr(kernel, "__func__", None), "__name__", "__call__")
-    if hasattr(owner, "compile_spec"):
-        config = owner.compile_spec
-    elif getattr(owner, "single_request_schedule", False):
-        config = (owner.cfg, owner.num_sms, "single_request_schedule")
-    elif hasattr(owner, "cfg"):
-        config = (owner.cfg, owner.num_sms)
-    else:
+    config = getattr(owner, "compile_spec", dataclasses.MISSING)
+    if config is dataclasses.MISSING and hasattr(owner, "cfg"):
+        cfg = owner.cfg
+        if getattr(cfg, "uniform_query_weight", None) is False:
+            from flashinfer.attention.prims_ts.compile_cache import stable_value
+
+            module, name, fields = stable_value(cfg, sort_fields=True)
+            cfg = (
+                module,
+                name,
+                tuple(pair for pair in fields if pair[0] != "uniform_query_weight"),
+            )
+        config = (cfg, owner.num_sms)
+        if getattr(owner, "single_request_schedule", False):
+            config += ("single_request_schedule",)
+    elif config is dataclasses.MISSING:
         config = tuple(sorted(vars(owner).items()))
 
     def layout(argument):

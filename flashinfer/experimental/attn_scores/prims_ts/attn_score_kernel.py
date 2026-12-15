@@ -136,6 +136,7 @@ class _PrimsTSCandidateKernelBase:
 
     cfg: AttnScoreConfig
     num_sms: int
+    launch_smem_bytes: int | None = None
     metadata_resource_type = GmemMetaResource
     task_factory = staticmethod(_create_tasks)
     setup_before_dependency_wait = False
@@ -425,7 +426,7 @@ class _PrimsTSCandidateKernelBase:
         self,
         kv_fused: cute.Tensor,
         q: cute.Tensor,
-        weights: cute.Tensor,
+        weights,
         values: cute.Tensor,
         block_table: cute.Tensor,
         index_counts: cute.Tensor,
@@ -572,12 +573,6 @@ class _PrimsTSCandidateKernelBase:
             q_fp8.iterator,
             cute.make_layout((cfg.head_dim, q.shape[0]), stride=(1, cfg.head_dim)),
         )
-        w_view = cute.make_tensor(
-            weights.iterator,
-            cute.make_layout(
-                (cfg.num_heads, weights.shape[0]), stride=(1, weights.layout.stride[0])
-            ),
-        )
         if cutlass.const_expr(cfg.epi_qi or cfg.tile_q == 1):
             q_heads = cute.make_tensor(
                 q_fp8.iterator,
@@ -685,9 +680,21 @@ class _PrimsTSCandidateKernelBase:
             tma_scale = ts_cuda.create_tensor_map_tiled_from_view(
                 scale_view, box_dims=(cfg.scale_page_rows, 1), stride_order=(0, 1)
             )
-        tma_w = ts_cuda.create_tensor_map_tiled_from_view(
-            w_view, box_dims=(cfg.num_heads, cfg.tile_q), stride_order=(0, 1)
-        )
+        tma_w = None
+        uniform_weight = None
+        if cutlass.const_expr(cfg.uniform_query_weight):
+            uniform_weight = weights
+        else:
+            w_view = cute.make_tensor(
+                weights.iterator,
+                cute.make_layout(
+                    (cfg.num_heads, weights.shape[0]),
+                    stride=(1, weights.layout.stride[0]),
+                ),
+            )
+            tma_w = ts_cuda.create_tensor_map_tiled_from_view(
+                w_view, box_dims=(cfg.num_heads, cfg.tile_q), stride_order=(0, 1)
+            )
         grid = (self._launch_ctas(auxiliary), 1, 1)
         tile_sched_params = None
         if cutlass.const_expr(cfg.cta_shards is not None):
@@ -752,6 +759,7 @@ class _PrimsTSCandidateKernelBase:
             kv_per_work_item,
             split_work_unit,
             tile_sched_params,
+            uniform_weight,
         ).launch(
             grid=grid,
             block=[self.threads, 1, 1],
@@ -761,6 +769,7 @@ class _PrimsTSCandidateKernelBase:
             min_blocks_per_mp=self.min_blocks_per_mp,
             max_number_threads=self.launch_thread_bound,
             preferred_smem_carveout=self.preferred_smem_carveout,
+            smem=self.launch_smem_bytes,
             use_pdl=cfg.pdl,
             stream=stream,
         )
@@ -788,6 +797,7 @@ class _PrimsTSCandidateKernelBase:
         tile_sched_params: Optional[
             cutlass_utils.ClcDynamicPersistentTileSchedulerParams
         ] = None,
+        uniform_weight: Optional[cutlass.Float32] = None,
     ):
         cfg = self.cfg
         # K1 publishes this CTA's sample ranges when no METADATA schedule exists.
@@ -820,12 +830,15 @@ class _PrimsTSCandidateKernelBase:
         q_ptr = tma_q.get_ptr()
         kv_ptr = tma_kv.get_ptr()
         scale_ptr = tma_scale.get_ptr()
-        w_ptr = tma_w.get_ptr()
+        w_ptr = None
+        if cutlass.const_expr(not cfg.uniform_query_weight):
+            w_ptr = tma_w.get_ptr()
         if warp_idx == self.task_warps.load.warp_idx:
             prims.prefetch_tensormap(q_ptr)
             prims.prefetch_tensormap(kv_ptr)
             prims.prefetch_tensormap(scale_ptr)
-            prims.prefetch_tensormap(w_ptr)
+            if cutlass.const_expr(not cfg.uniform_query_weight):
+                prims.prefetch_tensormap(w_ptr)
 
         single_thread_group = pipeline.CooperativeGroup(pipeline.Agent.Thread)
         math_threads = WARP_SIZE * self.task_warps.math_warps
@@ -846,18 +859,21 @@ class _PrimsTSCandidateKernelBase:
             w_consumer_warps += self.task_warps.store.num_warps
         if cutlass.const_expr(cfg.publish_pipeline):
             w_consumer_warps += self.task_warps.publish.num_warps
-        w_cfg = PipelineConfig.create_tma_async_pipeline_cfg(
+        # W also orders the next-item CLC ring when there is no weight payload.
+        w_args = dict(
             num_stages=cfg.resolved_num_w_stages,
-            num_bytes=cfg.w_stage_bytes,
             producer_group=single_thread_group,
-            # CLC: the store task also waits on W per item (it orders the
-            # load warp's next-item ring write ahead of the store task).
             consumer_group=pipeline.CooperativeGroup(
-                pipeline.Agent.Thread,
-                w_consumer_warps,
+                pipeline.Agent.Thread, w_consumer_warps
             ),
             cta_layout_vmnk=vmnk,
         )
+        if cutlass.const_expr(cfg.uniform_query_weight and cfg.split_qw_pipelines):
+            w_cfg = PipelineConfig.create_async_async_pipeline_cfg(**w_args)
+        else:
+            w_cfg = PipelineConfig.create_tma_async_pipeline_cfg(
+                num_bytes=cfg.w_stage_bytes, **w_args
+            )
         kv_cfg = self._kv_pipeline_config(single_thread_group, vmnk)
 
         wq_kwargs = {}
@@ -1007,7 +1023,10 @@ class _PrimsTSCandidateKernelBase:
                 )
                 scores.append(
                     SmemOutResource(
-                        cfg=cfg, pipeline_config=score_cfg, name=f"SmemScore{stream}"
+                        cfg=cfg,
+                        uniform_weight=uniform_weight,
+                        pipeline_config=score_cfg,
+                        name=f"SmemScore{stream}",
                     )
                 )
         publish_alloc = None
@@ -1026,6 +1045,7 @@ class _PrimsTSCandidateKernelBase:
                         policy_values=policy_values,
                         tile_meta=tile_meta,
                         values=values,
+                        uniform_weight=uniform_weight,
                         name=f"SmemOut{stream}",
                         pipeline_config=PipelineConfig.create_async_async_pipeline_cfg(
                             num_stages=2,
@@ -1061,6 +1081,7 @@ class _PrimsTSCandidateKernelBase:
             capacity=capacity,
             seg_cap=segment_capacity,
             publish_allocation=publish_alloc,
+            uniform_weight=uniform_weight,
             name="GmemOut",
         )
         gmem_out.split_work_unit = split_work_unit
@@ -1092,6 +1113,7 @@ class _PrimsTSCandidateKernelBase:
                         capacity=capacity,
                         seg_cap=segment_capacity,
                         publish_allocation=publish_alloc,
+                        uniform_weight=uniform_weight,
                         name=f"GmemOut{stream}",
                         split_work_unit=split_work_unit,
                     )
@@ -1437,6 +1459,7 @@ class PrimsTSFP8MQASelectiveLogitsKernel(_PrimsTSCandidateKernelBase):
         count_segment_span: Optional[int] = None,
         candidate_uses_causal_bounds: bool = True,
         math_mode: str = "relu_strict",
+        uniform_query_weight: bool = False,
         tiling: AttnScoreTiling = ATTN_SCORE_TILING,
         math_registers: Optional[int] = None,
         store_registers: Optional[int] = None,
@@ -1596,6 +1619,7 @@ class PrimsTSFP8MQASelectiveLogitsKernel(_PrimsTSCandidateKernelBase):
             )
         self.num_sms = num_sms
         self.cfg = AttnScoreConfig(
+            uniform_query_weight=uniform_query_weight,
             epi_wg_kv=epi_wg_kv,
             epi_wg_q=epi_wg_q,
             num_heads=num_heads,

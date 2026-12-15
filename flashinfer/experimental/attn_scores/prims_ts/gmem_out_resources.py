@@ -210,6 +210,8 @@ class GmemThrowawayOutResource(MemoryResource):
     staging: Constexpr[Any] = None
     # Query-tile request indices and causal bounds.
     tile_meta: Any = None
+    # Optional runtime uniform-head multiplier for uniform_query_weight scoring.
+    uniform_weight: Any = None
     # Packed candidate record arena and bank headers.
     values: Any = None
 
@@ -225,9 +227,11 @@ class GmemThrowawayOutResource(MemoryResource):
         seg_cap=None,
         publish_allocation=None,
         split_work_unit=None,
+        uniform_weight=None,
         **kwargs,
     ) -> None:
         super().__init__(**kwargs)
+        self.uniform_weight = uniform_weight
         self.capacity = capacity
         self.seg_cap = seg_cap
         self.cfg = cfg
@@ -1158,7 +1162,9 @@ class GmemThrowawayOutResource(MemoryResource):
                 # right after w.wait(), with no extra BRA. Uniform head
                 # weights load nothing, so there is no load to tie to.
                 delta = Int32(0)
-                if cutlass.const_expr(weights is not None):
+                if cutlass.const_expr(
+                    weights is not None and not cfg.uniform_query_weight
+                ):
                     lane = Int32(cute.arch.lane_idx())
                     w_bits = fp32_to_i32_bits(weights[cfg.num_heads - 1])
                     tagged = w_bits ^ lane
@@ -1346,6 +1352,7 @@ class GmemThrowawayOutResource(MemoryResource):
             base,
             key_slot=sub // cfg.epi_wg_kv,
             relu_block_base=relu_base,
+            uniform_weight=self.uniform_weight,
         )
 
     @cute.jit

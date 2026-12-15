@@ -26,7 +26,7 @@ def _compile_prefill_sampler(workload, plan, tensor, weights):
     from .. import attn_score_prefill as prefill
     from ..attn_score_tactics import AttnScoreTactic, use_tactic
 
-    _, heads, _, rows, keys, _, top_k, mode, ratio = workload
+    rows, heads, keys = workload.query_rows, workload.heads, workload.keys
     compile_candidate = prefill._compile_prefill_candidate
 
     def compile_selected(kernel, arguments, arch):
@@ -55,15 +55,13 @@ def _compile_prefill_sampler(workload, plan, tensor, weights):
         api.ThrowawayTopK(
             tensor((rows, heads, 128), torch.float8_e4m3fn),
             tensor((keys, 128), torch.float8_e4m3fn),
-            weights,
+            None if workload.uniform_query_weight else weights,
             starts,
             ends,
             k_scale=tensor((keys,), torch.float32),
-            top_k=top_k,
             backend="primsts",
-            compression_ratio=ratio,
             pdl=True,
-            math_mode=mode,
+            **workload.score_options(),
             _score_ends=ends,
             _validate_numerics=False,
         )
@@ -89,12 +87,13 @@ def compile_cell_fixture(fixture):
     digest, launch = representative_binding(target, workload, index)
     if digest != fixture["resolved_sha256"]:
         raise ValueError("compile fixture needs regeneration")
-    phase, heads, batch, queries, keys, page, top_k, mode, ratio = workload
+    batch, queries = workload.batch, workload.query_rows
+    heads, keys = workload.heads, workload.keys
     arch = _arch(target)
     rows = batch * queries
     properties = SimpleNamespace(multi_processor_count=arch.num_sms)
     layer_k1 = None
-    if phase == "decode":
+    if workload.phase == "decode":
         plan, page_count, l2_cache_bytes, layer_k1 = launch
         properties.L2_cache_size = l2_cache_bytes
     if layer_k1 != fixture.get("layer_k1"):
@@ -153,8 +152,12 @@ def compile_cell_fixture(fixture):
         ):
             patches.enter_context(patch.object(obj, name, replacement))
 
-        weights = tensor((rows, heads), torch.float32)
-        if phase == "decode":
+        weights = (
+            1.0
+            if workload.uniform_query_weight
+            else tensor((rows, heads), torch.float32)
+        )
+        if workload.phase == "decode":
             from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill import (
                 crossing_precounted,
                 crossing_precounted_mxfp4,
@@ -179,6 +182,7 @@ def compile_cell_fixture(fixture):
                     skip_recovery if name == "__init__" else lambda *_args, **_kw: None
                 )
                 patches.enter_context(patch.object(module, name, stub))
+            page = workload.page_size
             DecodeSelectiveWorkspace(
                 DecodeInputs(
                     q=tensor((batch, queries, heads, 128), torch.float8_e4m3fn),
@@ -190,10 +194,8 @@ def compile_cell_fixture(fixture):
                 page_size=page,
                 max_keys=keys,
                 next_n=queries,
-                top_k=top_k,
-                math_mode=mode,
                 candidate_plan=plan,
-                compression_ratio=ratio,
+                **workload.score_options(),
             )
         else:
             plan, cfg, capacity = launch
@@ -205,7 +207,7 @@ def compile_cell_fixture(fixture):
                 thresholds=tensor((rows,), torch.float32),
                 pdl=True,
                 qkv_dtype="fp8",
-                top_k=top_k,
+                top_k=workload.top_k,
             )
             args = (
                 engine,
@@ -234,10 +236,8 @@ def compile_cell_fixture(fixture):
                         heads=heads,
                         rows=rows,
                         keys=keys,
-                        top_k=top_k,
-                        math_mode=mode,
-                        compression_ratio=ratio,
                         capacity=capacity,
+                        **workload.score_options(),
                     )
                     incumbent, incumbent_plan = binding.incumbent
                     resolved = prefill_mixed_incumbent(
@@ -248,13 +248,14 @@ def compile_cell_fixture(fixture):
                     )
                 prefill.build_prefill_candidate(
                     *args,
-                    mode,
+                    workload.math_mode,
                     arch.num_sms,
                     split_kv=plan.split_kv,
                     tactic=tactic,
                     kv_per_work_item=plan.kv_per_work_item,
                     resolved_config=resolved,
                     expected_config=cfg,
+                    uniform_query_weight=workload.uniform_query_weight,
                 )
     if layer_k1 is not None and not compiled_layer_k1:
         raise ValueError(f"later-layer K1 {layer_k1} was not compiled")

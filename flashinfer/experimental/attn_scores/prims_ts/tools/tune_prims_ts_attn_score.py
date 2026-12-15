@@ -35,7 +35,6 @@ import math
 import os
 import statistics
 import sys
-from dataclasses import asdict
 from pathlib import Path
 
 if __package__ in (None, ""):
@@ -47,6 +46,7 @@ from flashinfer.experimental.attn_scores.prims_ts.attn_score_shortlists import (
     parse_shortlists,
     serving_key,
     shortlist,
+    shortlist_key_dict,
 )
 from flashinfer.experimental.attn_scores.prims_ts.tools.bench_prims_ts_attn_score import (
     K2Verdict,
@@ -497,6 +497,7 @@ def _band_key(workload):
         top_k=workload["top_k"],
         math_mode=workload["math_mode"],
         next_n=workload.get("next_n") if workload["phase"] == "decode" else None,
+        uniform_query_weight=workload["uniform_query_weight"],
     )
 
 
@@ -615,7 +616,7 @@ def seed_shortlists(table, plan):
         grouped[band] = [dict(offer) for offer in shortlist(band, table, stored=True)]
     document = dict(
         shortlists=[
-            dict(key=asdict(key), tactics=offers)
+            dict(key=shortlist_key_dict(key), tactics=offers)
             for key, offers in sorted(grouped.items())
         ],
     )
@@ -649,13 +650,22 @@ def _tuning_cell(workload):
         workload.get("compression_ratio", 4),
         workload.get("next_n"),
         workload.get("page_size"),
+        workload["uniform_query_weight"],
     )
 
 
 def _receipt_cell(workload):
     phase = workload["phase"]
     rows = workload["batch"] * workload["query_rows"]
+    # Older receipts stored the multiplier under the ABI flag's name.
+    implicit = workload.get("head_weights") == "implicit"
+    uniform = workload.get("uniform_query_weight", implicit)
+    if "head_weights" in workload:
+        if isinstance(uniform, bool) and uniform != implicit:
+            raise ValueError("receipt head_weights conflicts with uniform_query_weight")
+        uniform = implicit
     return dict(
+        uniform_query_weight=uniform,
         phase=phase,
         arch=workload["arch"],
         num_sms=workload["num_sms"],
@@ -674,12 +684,9 @@ def rank_shortlists(seed, plan, paths, *, table_sha256, autotune_l2="hot"):
     """Aggregate measured exact-shape winners and near ties by band."""
     from datetime import date
 
-    from flashinfer.experimental.attn_scores.prims_ts.attn_score_shortlists import (
-        chain_product,
-    )
-
-    # Receipts index the served offers: stored tactics, then their pairings.
-    offers = {key: chain_product(t) for key, t in parse_shortlists(seed).items()}
+    # Uniform receipts index the merged ABI-specific and promoted generic offers.
+    table = parse_shortlists(seed)
+    offers = {key: shortlist(key, table) for key in table}
     cells = {_tuning_cell(cell): cell for cell in plan["cells"]}
     if len(cells) != len(plan["cells"]):
         raise ValueError("duplicate exact workloads in tuner plan")
@@ -747,7 +754,7 @@ def rank_shortlists(seed, plan, paths, *, table_sha256, autotune_l2="hot"):
         coverage[key].update(close)
         completed[cell] = dict(
             workload=cells[cell],
-            key=asdict(key),
+            key=shortlist_key_dict(key),
             source=receipt["source"],
             receipt=str(path),
             profiling_seconds=seconds,
@@ -779,7 +786,10 @@ def rank_shortlists(seed, plan, paths, *, table_sha256, autotune_l2="hot"):
             key=lambda index: (-coverage[key][index], -wins[key][index], index),
         )
         ranked.append(
-            dict(key=asdict(key), tactics=[candidates[index] for index in indices])
+            dict(
+                key=shortlist_key_dict(key),
+                tactics=[candidates[index] for index in indices],
+            )
         )
     return dict(shortlists=ranked), list(completed.values())
 
@@ -826,7 +836,7 @@ def run_rank(args):
         merged = original | parse_shortlists(document)
         document = dict(
             shortlists=[
-                dict(key=asdict(key), tactics=list(offers))
+                dict(key=shortlist_key_dict(key), tactics=list(offers))
                 for key, offers in sorted(merged.items())
             ]
         )

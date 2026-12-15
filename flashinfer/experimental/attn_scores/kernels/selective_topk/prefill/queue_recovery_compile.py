@@ -13,11 +13,13 @@ import functools
 import cutlass
 import cutlass.cute as cute
 from ...._compile_cache import disk_cached_compile
-from ..api import DTYPES
+from ..api import DTYPES, _bf16_weights
 
 
 @functools.lru_cache(maxsize=128)
-@disk_cached_compile("queue_gemm", omit_defaults=("runtime_grid",))
+@disk_cached_compile(
+    "queue_gemm", omit_defaults=("runtime_grid", "uniform_query_weight")
+)
 def _compile_gemm(
     qkv_dtype,
     mode,
@@ -41,6 +43,7 @@ def _compile_gemm(
     deterministic=False,
     sort=True,
     runtime_grid=False,
+    uniform_query_weight=False,
 ):
     block_fp8 = qkv_dtype == "mxfp8"
     if block_fp8:
@@ -61,16 +64,17 @@ def _compile_gemm(
         )
     if mode != "recover":
         raise ValueError("only recovery GEMM is supported")
+    bf16_weights = not uniform_query_weight and _bf16_weights(qkv_dtype, signature)
+    allow_glm = not (native_bf16 or native_fp16 or bf16_weights or uniform_query_weight)
     if qkv_dtype == "fp8":
-        if glm_mid_idle and not (native_bf16 or native_fp16):
+        if glm_mid_idle and allow_glm:
             from .fp8_glmflash_queue_recovery import FP8PrefillMQALogitsKernel as GEMM
         else:
             from .fp8_queue_recovery import FP8PrefillMQALogitsKernel as GEMM
+    elif glm_short_recovery and not block_fp8 and allow_glm:
+        from .fp4_glmflash_queue_recovery import FP4PrefillMQALogitsKernel as GEMM
     else:
-        if glm_short_recovery and not block_fp8 and not (native_bf16 or native_fp16):
-            from .fp4_glmflash_queue_recovery import FP4PrefillMQALogitsKernel as GEMM
-        else:
-            from .fp4_queue_recovery import FP4PrefillMQALogitsKernel as GEMM
+        from .fp4_queue_recovery import FP4PrefillMQALogitsKernel as GEMM
     attrs = dict(
         pdl=pdl,
         num_heads=heads,
@@ -88,37 +92,17 @@ def _compile_gemm(
     )
     if qkv_dtype == "mxfp4":
         attrs.update(use_batched_store=False)
-        if mode == "filter":
-            attrs.update(
-                max_w_in_reg=32,
-                num_epi_subtiles=4,
-                math_registers=192,
-                store_registers=104,
-            )
-    elif mode == "filter":
-        attrs.update(
-            umma_n=256,
-            max_w_in_reg=4,
-            num_epi_subtiles=4,
-            math_registers=192,
-            store_registers=104,
-            weights_prepared=True,
-        )
-    if mode in ("filter", "recover"):
-        attrs.update(dict(tuning))
+    attrs.update(dict(tuning))
     if native_bf16:
         attrs.update(native_bf16=True)
     if native_fp16:
         attrs.update(native_fp16=True)
     if block_fp8:
         attrs.update(input_dtype=cutlass.Float8E4M3FN, num_kv_stages=4)
-    weight_dtype = DTYPES[signature[4 if qkv_dtype == "mxfp4" else 3][0]]
-    if weight_dtype == cutlass.BFloat16:
-        if qkv_dtype == "mxfp4":
-            from .fp4_queue_recovery import FP4PrefillMQALogitsKernel as GEMM
-        else:
-            from .fp8_queue_recovery import FP8PrefillMQALogitsKernel as GEMM
-        attrs["weight_dtype"] = weight_dtype
+    if uniform_query_weight:
+        attrs["uniform_query_weight"] = True
+    elif bf16_weights:
+        attrs["weight_dtype"] = cutlass.BFloat16
     if single_row_tasks:
         if (
             qkv_dtype != "mxfp4"
@@ -132,7 +116,11 @@ def _compile_gemm(
     kernel = GEMM(**attrs, deterministic=deterministic, sort=sort)
     # Fix contiguous head/feature dimensions for TMA and MMA, while rows remain dynamic.
     tensors = []
-    for index, (d, shape) in enumerate(signature):
+    for index, spec in enumerate(signature):
+        if spec in (None, "f32"):
+            tensors.append(None if spec is None else cutlass.Float32(1.0))
+            continue
+        d, shape = spec
         dims = tuple(cute.sym_int() if x < 0 else x for x in shape)
         order = tuple(reversed(range(len(shape))))
         if qkv_dtype == "mxfp4" and index in (2, 3, 4):
