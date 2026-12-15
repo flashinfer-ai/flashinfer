@@ -1367,6 +1367,16 @@ def test_sm90_pair_mask_boundaries(heads):
         positions[1::2, 0, 1025:] = keys[1025:]
         graph.replay()
         assert_close(case, inputs, out)
+    # Disjoint lists straddle the initial address batch and the next
+    # five passes. The final tile must reuse a valid key for padding.
+    for boundary in (256, 1536):
+        for delta in (-1, 0, 1):
+            positions.fill_(-1)
+            half = boundary // 2
+            positions[:, 0, :half] = keys[:half]
+            positions[:, 1, : half + delta] = keys[: half + delta] + TOP_K
+            graph.replay()
+            assert_close(case, inputs, out)
     positions[:, 0] = keys
     positions[:, 1] = keys + TOP_K
     graph.replay()
