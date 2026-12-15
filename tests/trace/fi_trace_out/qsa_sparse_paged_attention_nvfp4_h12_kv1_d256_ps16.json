@@ -107,13 +107,21 @@
       "dtype": "float32",
       "optional": true
     },
+    "seq_lens": {
+      "shape": [
+        "num_rows"
+      ],
+      "dtype": "int32",
+      "optional": true
+    },
     "output_gate": {
       "shape": [
         "num_rows",
         "num_qo_heads",
         "head_dim"
       ],
-      "dtype": "bfloat16"
+      "dtype": "bfloat16",
+      "optional": true
     },
     "k_sf": {
       "shape": [

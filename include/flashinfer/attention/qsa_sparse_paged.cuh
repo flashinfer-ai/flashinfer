@@ -98,6 +98,7 @@ struct Params {
   const uint8_t* k_sf;  // NVFP4 only
   const uint8_t* v_sf;
   const int32_t* indices;
+  const int32_t* seq_lens;  // Optional logical token bound per row, no count column.
   const int32_t* block_table;
   const int32_t* token_to_req;
   const nv_bfloat16* gate;  // contiguous [num_rows, num_qo_heads, kHeadDim]
@@ -350,7 +351,8 @@ __global__ void __launch_bounds__(kNumThreads) SparsePagedAttentionKernel(const 
   int index2 = load_index(split + 2 * stride), index3 = load_index(split + 3 * stride);
   const int request = p.token_to_req[row];
   // The trailing column holds the row's valid-entry count, never a token index.
-  const int valid_count = p.indices[indices_row + p.topk];
+  const int valid_count = p.seq_lens ? p.topk : p.indices[indices_row + p.topk];
+  const int seq_len = p.seq_lens ? p.seq_lens[row] : INT_MAX;
   const bool request_ok = request >= 0 && request < p.num_requests;
   const int64_t table_row = int64_t(min(max(request, 0), p.num_requests - 1)) * p.table_stride_req;
   const int first_head = kv_head * p.group_size;
@@ -411,7 +413,7 @@ __global__ void __launch_bounds__(kNumThreads) SparsePagedAttentionKernel(const 
             ? int((__umulhi(uint32_t(safe), page_mul) + uint32_t(safe)) >> page_shift)
             : safe / p.page_size;
     offset = safe - logical_page * p.page_size;
-    page = request_ok && index >= 0 && logical_page < p.table_width
+    page = request_ok && index >= 0 && index < seq_len && logical_page < p.table_width
                ? p.block_table[table_row + logical_page]
                : -1;
   };
@@ -701,18 +703,18 @@ __global__ void __launch_bounds__(kNumThreads) SparsePagedAttentionKernel(const 
     if (p.num_splits == 1) {
       // Round to BF16 like the unfused path, then apply the gate in FP32.
       const nv_bfloat16* gate =
-          p.gate + (int64_t(row) * p.num_qo_heads + qo_head) * kHeadDim + dim0;
+          p.gate ? p.gate + (int64_t(row) * p.num_qo_heads + qo_head) * kHeadDim + dim0 : nullptr;
       nv_bfloat16* out =
           p.out + int64_t(row) * p.out_stride_row + qo_head * p.out_stride_head + dim0;
 #pragma unroll
       for (uint32_t h = 0; h < 2; ++h) {
-        uint4 gate8 = reinterpret_cast<const uint4*>(gate)[h], out8;
+        uint4 gate8 = gate ? reinterpret_cast<const uint4*>(gate)[h] : uint4{}, out8;
         const nv_bfloat16* gv = reinterpret_cast<const nv_bfloat16*>(&gate8);
         nv_bfloat16* ov = reinterpret_cast<nv_bfloat16*>(&out8);
 #pragma unroll
         for (uint32_t j = 0; j < 8; ++j) {
           const float attn = __bfloat162float(__float2bfloat16(v[8 * h + j]));
-          ov[j] = __float2bfloat16(attn * sigmoid(__bfloat162float(gv[j])));
+          ov[j] = __float2bfloat16(p.gate ? attn * sigmoid(__bfloat162float(gv[j])) : attn);
         }
         reinterpret_cast<uint4*>(out)[h] = out8;
       }
@@ -747,7 +749,8 @@ __global__ void __launch_bounds__(32 * kMergeWarps<F>) MergeKernel(const MergePa
   const int chunk = (p.num_splits + int(num_warps) - 1) / int(num_warps);
   const int first = int(warp) * chunk, last = min(first + chunk, p.num_splits);
   uint4 gate8 = make_uint4(0, 0, 0, 0);
-  if (warp == 0) gate8 = *reinterpret_cast<const uint4*>(p.gate + row_head * kHeadDim + dim);
+  if (warp == 0 && p.gate)
+    gate8 = *reinterpret_cast<const uint4*>(p.gate + row_head * kHeadDim + dim);
 
   float m = -math::inf, den = 0.f, acc[8] = {};
   for (int base = first; base < last; base += kMergeDepth) {
@@ -801,7 +804,7 @@ __global__ void __launch_bounds__(32 * kMergeWarps<F>) MergeKernel(const MergePa
 #pragma unroll
     for (uint32_t j = 0; j < 8; ++j) {
       const float attn = __bfloat162float(__float2bfloat16(merged[j] * inv));
-      ov[j] = __float2bfloat16(attn * sigmoid(__bfloat162float(gv[j])));
+      ov[j] = __float2bfloat16(p.gate ? attn * sigmoid(__bfloat162float(gv[j])) : attn);
     }
     *reinterpret_cast<uint4*>(p.out + int64_t(row) * p.out_stride_row + head * p.out_stride_head +
                               dim) = out8;
@@ -876,8 +879,9 @@ inline cudaError_t SparsePagedAttention(const Params& p, cudaStream_t stream) {
       Params chunk = p;
       chunk.q += row0 * p.q_stride_row;
       chunk.indices += row0 * p.indices_stride_row;
+      if (chunk.seq_lens) chunk.seq_lens += row0;
       chunk.token_to_req += row0;
-      chunk.gate += int64_t(row0) * p.num_qo_heads * kHeadDim;
+      if (chunk.gate) chunk.gate += int64_t(row0) * p.num_qo_heads * kHeadDim;
       chunk.out += row0 * p.out_stride_row;
       if (p.num_splits > 1) {
         chunk.partial_out += int64_t(row0) * p.num_qo_heads * kHeadDim;
