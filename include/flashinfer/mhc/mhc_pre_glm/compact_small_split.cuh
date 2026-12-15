@@ -538,6 +538,13 @@ __global__ void __cluster_dims__(CLU, 1, 1) __launch_bounds__(NTH, 1)
     }
     __syncthreads();
 
+    // A cluster that owns more than one tile ended the previous tile with a
+    // relaxed arrival and no wait. Complete that phase before this tile
+    // arrives again: a second arrival inside a phase a peer has not reached
+    // yet would let the publish barrier below open early. The wait sits after
+    // this tile's local projection so its latency overlaps the MMA work.
+    if (it > 0) cluster_wait();
+
     // --------- reduce over warps into this CTA's published buffer -------
     float* acct = accs + (SPLIT ? 0 : (it & 1)) * (TT * ACCW);
     if constexpr (PUSH_OWNERS) {

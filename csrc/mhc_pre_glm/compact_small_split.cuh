@@ -11,6 +11,7 @@
 #include <tvm/ffi/extra/c_env_api.h>
 #include <tvm/ffi/tvm_ffi.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <flashinfer/mhc/mhc_pre_glm/compact_small_split.cuh>
@@ -18,6 +19,15 @@
 namespace persistent_compact {
 
 namespace ffi = tvm::ffi;
+
+// Test hook (0 = off): upper bound on the resident cluster counts the launcher
+// plans with. Tests set it through the module's
+// set_compact_cluster_cap_for_testing export to run several tiles per cluster
+// on a device whose occupancy would give every tile its own cluster.
+inline std::atomic<int>& cluster_cap_for_testing() {
+  static std::atomic<int> cap{0};
+  return cap;
+}
 
 void Run(ffi::TensorView residual, ffi::TensorView fn, ffi::TensorView hc_scale,
          ffi::TensorView hc_base, ffi::TensorView post_mix, ffi::TensorView comb,
@@ -169,6 +179,11 @@ void Run(ffi::TensorView residual, ffi::TensorView fn, ffi::TensorView hc_scale,
       maxclu_by_dev[dev_] = std::make_pair(maxclu, maxclu_base);
     }
   }  // cfg_lk released before launch
+  const int cluster_cap = cluster_cap_for_testing().load(std::memory_order_relaxed);
+  if (cluster_cap > 0) {
+    maxclu = maxclu < cluster_cap ? maxclu : cluster_cap;
+    maxclu_base = maxclu_base < cluster_cap ? maxclu_base : cluster_cap;
+  }
 
   const int ntiles = (T + TT - 1) / TT;
   const int split = (2 * ntiles <= maxclu) ? 1 : 0;

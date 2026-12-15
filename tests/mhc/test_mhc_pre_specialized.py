@@ -393,6 +393,35 @@ def test_specialized_off_grid_token_counts_match_reference(T, serving):
     _assert_tol(out, ref, _norm_gain(unnormed, w, SERVE_NORM_EPS))
 
 
+@requires_sm103
+@pytest.mark.parametrize(
+    "T,cluster_cap",
+    [(40, 1), (65, 2), (100, 5), (112, 5), (112, 2), (112, 1)],
+)
+def test_compact_kernel_with_several_tiles_per_cluster(T, cluster_cap):
+    """The compact kernel on fewer clusters than tiles: a cluster then runs
+    several tiles in a row and has to finish each tile's cluster phase before
+    it publishes the next. A device with few resident clusters reaches this at
+    the upper end of the compact range; the launcher's test hook forces it
+    here. Repeated so that an early barrier release would show."""
+    module = spec_mod.get_mhc_pre_glm_module()
+    inputs = _make_inputs(T, seed=900 + T)
+    ref = _reference(*inputs)
+    module.set_compact_cluster_cap_for_testing(cluster_cap)
+    try:
+        first = None
+        for _ in range(50):
+            out = mhc_pre(*inputs, backend="specialized")
+            assert spec_mod.LAST_FALLBACK_REASONS == []
+            _assert_tol(out, ref)
+            if first is None:
+                first = [t.clone() for t in out]
+            for got, want in zip(out, first, strict=True):
+                assert torch.equal(got, want)
+    finally:
+        module.set_compact_cluster_cap_for_testing(0)
+
+
 def _bf16_step(want):
     """Spacing of bf16 values in the binade of each element (exact)."""
     _, exponent = torch.frexp(want.abs().clamp_min(2.0**-120))

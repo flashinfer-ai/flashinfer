@@ -3637,4 +3637,12 @@ void Run(ffi::TensorView residual, ffi::TensorView fn, ffi::TensorView hc_scale,
   }
 }
 
+// Test hook, not part of the Python API: plan the compact kernel with at most
+// `cap` resident clusters (0 restores the device's occupancy), so tests can
+// run it with several tiles per cluster.
+void SetCompactClusterCapForTesting(int64_t cap) {
+  persistent_compact::cluster_cap_for_testing().store(cap > 0 ? static_cast<int>(cap) : 0);
+}
+
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(run, Run);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(set_compact_cluster_cap_for_testing, SetCompactClusterCapForTesting);
