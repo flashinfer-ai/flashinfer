@@ -233,6 +233,12 @@ Source provenance does not imply GPU qualification on every supported device.
 Retain each measurement's source revision, workload and timing boundary when
 refreshing these records.
 
+The zero-stage-loss dedicated `sFc2Row` buffer (`2048 B/WG`) and invariant-based
+`fc2_row_store_blocker` admission in
+`pre_unification/moe_hopper_fp8/{epilogue_fp8_swapab,kernel_fp8_glu_fc12_swapab,kernel_mxfp4_fp8_glu_fc12_swapab}.py`
+are in-tree changes made after the export (manifest hashes updated); preserve
+them across future snapshot refreshes.
+
 ## Clamped squared ReLU
 
 `activation='clamped_relu2'` selects `(16*tanh(relu(x)/16))**2` with hardware

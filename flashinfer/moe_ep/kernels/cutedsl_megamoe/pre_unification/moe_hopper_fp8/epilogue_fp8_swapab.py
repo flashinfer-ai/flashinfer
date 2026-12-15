@@ -536,6 +536,9 @@ class SwapABFp8GluEpilogue:
         self._fc2_row_stores = False
         # At token tile 32 a pass is one 8-token group, not a 16-token sub-tile.
         self._fc2_row_group8 = False
+        # Dedicated 2048 B/WG SMEM stage for N=8/16 tiles when sC is smaller
+        # than 2048 B and allocating it does not reduce num_ab_stage.
+        self._fc2_row_dedicated_smem = False
         self._mxfp4_fc1_ready_k256 = False
         # Early fc1_done publication (non-pp only, gated kernel-side):
         # drain this WG's FC1 bulk stores and release the tile flag right
@@ -625,6 +628,10 @@ class SwapABFp8GluEpilogue:
     @property
     def bytes_per_stage(self) -> int:
         return cute.size_in_bytes(self.fc1_output_dtype, self.smem_layout_one_stage)
+
+    @property
+    def fc2_row_stage_bytes(self) -> int:
+        return 2048 if self._fc2_row_dedicated_smem else self.bytes_per_stage
 
     @property
     def fc1_amax_smem_layout(self) -> cute.Layout:
@@ -2309,7 +2316,7 @@ class SwapABFp8GluEpilogue:
                     )
             stage_addr = (
                 fc2_row_stage_buffer.iterator.toint()
-                + cutlass.Int32(n_half) * cutlass.Int32(self.bytes_per_stage)
+                + cutlass.Int32(n_half) * cutlass.Int32(self.fc2_row_stage_bytes)
             )
             row_bar = pipeline.NamedBarrier(
                 barrier_id=self._fc1_store_sync_bar_id + n_half,
@@ -2701,6 +2708,7 @@ class SwapABFp8GluEpilogue:
         fc1_offload_mbox=None,
         token_comm_args=None,
         gmem_fc1_c=None,
+        smem_fc2_row_buffer=None,
     ) -> None:
         """
         Run the full FP8 fc1+fc2 fused MMA+epilogue task-tile loop.
@@ -3022,7 +3030,9 @@ class SwapABFp8GluEpilogue:
                             ),
                         )
                 if cutlass.const_expr(
-                    self._fc2_row_stores and self._fc1_store_offload
+                    self._fc2_row_stores
+                    and not self._fc2_row_dedicated_smem
+                    and self._fc1_store_offload
                 ):
                     # FC2 row store: the store server now owns this
                     # warpgroup's stage; the next FC2 task must wait for it
@@ -3095,18 +3105,22 @@ class SwapABFp8GluEpilogue:
                         epi_wg_order_state=epi_wg_order_state,
                     )
                     if cutlass.const_expr(self._fc2_row_stores):
-                        # FC2 row store: the FC2 epilogue stages its rows
-                        # in this warpgroup's FC1 store stage.
-                        fc2_args.update(
-                            fc2_row_stage_buffer=smem_fc1_output_buffer,
-                        )
-                        if cutlass.const_expr(self._fc1_store_offload):
+                        if cutlass.const_expr(self._fc2_row_dedicated_smem):
                             fc2_args.update(
-                                fc2_row_empty_mbar_ptr=(
-                                    fc1_offload_empty_mbar_ptr + warpgroup_idx
-                                ),
-                                fc2_row_phase_word=fc1_off_phase,
+                                fc2_row_stage_buffer=smem_fc2_row_buffer,
                             )
+                        else:
+                            # FC2 row store: reuse this warpgroup's FC1 store stage.
+                            fc2_args.update(
+                                fc2_row_stage_buffer=smem_fc1_output_buffer,
+                            )
+                            if cutlass.const_expr(self._fc1_store_offload):
+                                fc2_args.update(
+                                    fc2_row_empty_mbar_ptr=(
+                                        fc1_offload_empty_mbar_ptr + warpgroup_idx
+                                    ),
+                                    fc2_row_phase_word=fc1_off_phase,
+                                )
                     if cutlass.const_expr(
                         self._token_back_by_dispatch
                         or (
@@ -3135,7 +3149,9 @@ class SwapABFp8GluEpilogue:
                             epi_wg_order_state,
                         ) = self._run_fc2_half_tile(**fc2_args, n_half=n_half)
                 if cutlass.const_expr(
-                    self._fc2_row_stores and self._fc1_store_offload
+                    self._fc2_row_stores
+                    and not self._fc2_row_dedicated_smem
+                    and self._fc1_store_offload
                 ):
                     # The FC2 epilogue waited for the store server if the
                     # stage was busy: nothing is outstanding until the next

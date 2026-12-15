@@ -746,6 +746,72 @@ class Sm90SwapABSwigluFp8Fc12Kernel(_Sm90Fp8Fc12KernelBase):
             self.num_sched_stages,
         )
 
+        # Check whether a dedicated 2048 B/WG FC2 row-staging buffer fits in
+        # unused SMEM slack without reducing num_ab_stage (for N=8 / N=16 tiles).
+        self._fc2_row_dedicated_smem_fits = False
+        if (
+            self.epilogue.bytes_per_stage < 2048
+            and getattr(self, "overlay_capacity", None) is None
+        ):
+            _saved_nvfp4_budget = getattr(self, "nvfp4_smem_budget", None)
+            try:
+                _, ab_with_fc2_row, _ = self._compute_stages(
+                    tiled_mma,
+                    self.mma_tiler,
+                    self.a_dtype,
+                    self.b_dtype,
+                    c_bytes_total + self.num_c_stage * 2048 + 128,
+                    self.smem_capacity,
+                    self.occupancy,
+                    self.num_sched_stages,
+                )
+                self._fc2_row_dedicated_smem_fits = (
+                    ab_with_fc2_row == self.num_ab_stage
+                )
+            except ValueError:
+                self._fc2_row_dedicated_smem_fits = False
+            finally:
+                if _saved_nvfp4_budget is not None:
+                    self.nvfp4_smem_budget = _saved_nvfp4_budget
+
+        if (
+            self.enable_token_comm
+            and self.fp8_scale_mode in ("blockwise", "per_tensor")
+            and not self.generate_c
+            and not getattr(self, "deterministic", False)
+            and not getattr(self, "enable_nccl_gin", False)
+            and not getattr(self, "dedup_combine", False)
+            and not self.token_back_by_dispatch
+            and not self.fc2_in_kernel_topk_reduce
+            and not self.tail_split_pairs
+            and not self.pingpong
+        ):
+            tile = tuple(int(v) for v in self.mma_tiler_mnk)
+            hidden = (
+                int(self.static_expert_shape[2])
+                if self.static_expert_shape is not None
+                else 0
+            )
+            if (
+                not getattr(getattr(self, "combine_format", None), "is_quantized", True)
+                and tile[0] == 256
+                and hidden > 0
+                and hidden % 128 == 0
+                and (
+                    self.epilogue.bytes_per_stage >= 2048
+                    or self._fc2_row_dedicated_smem_fits
+                )
+            ):
+                self.epilogue._fc2_row_stores = True
+                self.epilogue._fc2_row_dedicated_smem = (
+                    self.epilogue.bytes_per_stage < 2048
+                )
+                self.epilogue._fc2_row_group8 = (
+                    tile[1] % 16 != 0
+                    or self.epilogue._fc2_row_dedicated_smem
+                    or self.epilogue.bytes_per_stage < 4096
+                )
+
         self.a_smem_layout_staged = sm90_utils.make_smem_layout_a(
             self.a_layout,
             self.mma_tiler,
@@ -2669,6 +2735,14 @@ class Sm90SwapABSwigluFp8Fc12Kernel(_Sm90Fp8Fc12KernelBase):
             layout=self.epilogue.fc1_amax_smem_layout,
             byte_alignment=16,
         )
+        if cutlass.const_expr(self.epilogue._fc2_row_dedicated_smem):
+            sFc2Row = smem.allocate_tensor(
+                element_type=cutlass.Uint8,
+                layout=cute.make_layout(self.num_c_stage * 2048),
+                byte_alignment=128,
+            )
+        else:
+            sFc2Row = None
 
         # ════════════════════════════════════════════════════════════════════
         # Epilogue warps (one or two four-warp groups)
@@ -2752,6 +2826,8 @@ class Sm90SwapABSwigluFp8Fc12Kernel(_Sm90Fp8Fc12KernelBase):
                 math_wg_order_barrier=math_wg_order_barrier,
                 epi_wg_order_barrier=epi_wg_order_barrier,
             )
+            if cutlass.const_expr(self.epilogue._fc2_row_dedicated_smem):
+                _run_kwargs["smem_fc2_row_buffer"] = sFc2Row
             if cutlass.const_expr(self.fc1_store_offload):
                 _run_kwargs.update(
                     fc1_offload_full_mbar_ptr=(

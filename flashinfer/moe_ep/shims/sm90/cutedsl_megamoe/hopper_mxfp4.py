@@ -961,7 +961,7 @@ class MegaMoEHopperMxfp4Frontend(MegaMoEHopperFp8Frontend):
                 mxfp4_fc2_tail_n8=c.fc2_tail_n8,
                 mxfp4_fc1_ready_mode=c.fc1_ready_mode,
                 mxfp4_fc2_act_scale_k=c.fc2_act_scale_k,
-                mxfp4_fc2_row_store=False,
+                mxfp4_fc2_row_store=c.fc2_row_store,
                 **self._push_kernel_extra_kwargs(),
             )
             launch_clusters = eff_clusters
@@ -1594,7 +1594,7 @@ def _apply_fp4_push_policy(
         compact_pull_buffer=False,
         dispatch_pull_batch=1,
         dispatch_pull_rotate=False,
-        fc2_row_store=False,
+        fc2_row_store=config.fc2_row_store,
         fc2_tail_n8=False,
         fc1_ready_mode="tile",
         tail_split_pairs=False,
