@@ -132,7 +132,6 @@ NONTRANSPOSE_BASELINE = {
         torch.bfloat16,
         torch.bfloat16,
     ),
-    "scale": 0.08838834764831845,
     "use_qk_l2norm": True,
 }
 
@@ -173,7 +172,6 @@ MTP_BASELINE = {
     "disable_state_update": False,
     "use_pool_indexing": False,
     "pool_strides_key": None,
-    "scale": 0.08838834764831845,
     "use_qk_l2norm": True,
     "tile_v": 64,
     "vec_size": 8,
@@ -221,7 +219,6 @@ BF16_STATE_BASELINES = {
         False,  # effective_disable_final
         False,  # cache_intermediate_states
         True,  # use_qk_l2norm_in_kernel
-        0.08838834764831845,  # scale
         1.0,  # softplus_beta
         20.0,  # softplus_threshold
         True,  # use_packed_fma
@@ -247,7 +244,6 @@ BF16_STATE_BASELINES = {
         False,
         False,
         True,
-        0.08838834764831845,
         1.0,
         20.0,
         True,
@@ -359,7 +355,6 @@ def test_kernel_name_signature_covers_getter_params(getter, name_fn):
             _with_dtype(NONTRANSPOSE_BASELINE, 2, torch.float16),
             id="dtype_key-a",
         ),
-        ("scale", 0.0625),
         ("use_qk_l2norm", False),
     ],
 )
@@ -424,7 +419,6 @@ def test_pretranspose_name_varies_with_every_argument(param, alternate):
         ("disable_state_update", True),
         ("use_pool_indexing", True),
         ("pool_strides_key", (262144, 16384, 128, 1)),
-        ("scale", 0.0625),
         ("use_qk_l2norm", False),
         ("tile_v", 128),
         ("vec_size", 4),
