@@ -36,6 +36,7 @@ from flashinfer.fused_moe.shared.validation import (
     resolve_moe_act_sf_layout,
 )
 from flashinfer.jit.core import logger
+from flashinfer.jit.cubin_loader import prefetch_artifacts
 from flashinfer.quantization.nvfp4_quantization_utils import (
     NVFP4_4OVER6_CODE_FROM_ENV,
 )
@@ -306,6 +307,7 @@ class MoERunner(TunableRunner):
                 moe_inputs.hidden_states.shape[0],
                 moe_inputs.gemm1_lora_delta is not None,
             )
+        self._prefetch_cubins(rows)
         tactics = []
         anchors = {}
         for tile_n, config, fc1, fc2, is_anchor in rows:
@@ -321,6 +323,18 @@ class MoERunner(TunableRunner):
             if is_anchor:
                 anchors[int(tile_n)] = identity
         return FactorizedTacticSpace(tactics, anchors)
+
+    def _prefetch_cubins(self, rows) -> None:
+        """Download the tactic space's FC1/FC2 cubins in parallel before the
+        sweep's first launches fetch them one by one. Best effort."""
+        try:
+            indices = sorted({int(r[k]) for r in rows for k in (2, 3)})
+            if not indices:
+                return
+            flat = list(self.moe_op.trtllm_get_bmm_cubin_artifacts(indices))
+            prefetch_artifacts(list(zip(flat[0::2], flat[1::2], strict=True)))
+        except Exception as e:  # noqa: BLE001 - the lazy per-launch path still works
+            logger.debug(f"trtllm-gen cubin prefetch skipped: {e}")
 
     def forward(
         self,

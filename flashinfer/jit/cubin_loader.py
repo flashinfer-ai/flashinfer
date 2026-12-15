@@ -22,6 +22,7 @@ import pathlib
 import random
 from urllib.parse import urljoin
 import shutil
+import threading
 import time
 from typing import TYPE_CHECKING, Union
 import uuid
@@ -282,9 +283,73 @@ def get_artifact(
 
     os.makedirs(os.path.dirname(local_path), exist_ok=True)
     uri = safe_urljoin(FLASHINFER_CUBINS_REPOSITORY, file_name)
+    _log_on_demand_download_hint()
     logger.info(f"Fetching {file_name} from {uri}")
     download_file(uri, local_path, session=session, expected_sha256=sha256)
     return load_cubin(local_path, sha256) or b""
+
+
+_on_demand_hint_lock = threading.Lock()
+_on_demand_hint_logged = False
+
+
+def _log_on_demand_download_hint() -> None:
+    global _on_demand_hint_logged
+    with _on_demand_hint_lock:
+        if _on_demand_hint_logged:
+            return
+        _on_demand_hint_logged = True
+    logger.info(
+        f"Downloading kernel binaries on demand into {FLASHINFER_CUBIN_DIR}. "
+        "To install them ahead of time, run `flashinfer download-kernels` "
+        "(installs the matching flashinfer-cubin wheel)."
+    )
+
+
+PREFETCH_MAX_WORKERS = 8
+
+
+def prefetch_artifacts(artifacts: "list[tuple[str, str]]") -> None:
+    """Download the missing ones of ``(file_name, sha256)`` artifacts in parallel.
+
+    Best effort: each download goes through :func:`get_artifact` (lock, sha256
+    check, atomic rename), and anything that fails here is fetched again on
+    first use. Downloads are latency-bound, so a few concurrent streams cut a
+    cold tactic sweep's wait several times over.
+    """
+    if os.getenv("FLASHINFER_NO_DOWNLOAD"):
+        return
+    missing = list(
+        dict.fromkeys(
+            (name, sha)
+            for name, sha in artifacts
+            if not (FLASHINFER_CUBIN_DIR / name).is_file()
+        )
+    )
+    if not missing:
+        return
+    import concurrent.futures
+
+    import requests  # type: ignore[import-untyped]
+
+    local = threading.local()
+
+    def fetch(item: "tuple[str, str]") -> None:
+        if not hasattr(local, "session"):
+            local.session = requests.Session()
+        try:
+            get_artifact(item[0], item[1], session=local.session)
+        except Exception as e:  # noqa: BLE001 - first use retries the download
+            logger.debug(f"Prefetch of {item[0]} failed: {e}")
+
+    start = time.perf_counter()
+    workers = min(PREFETCH_MAX_WORKERS, len(missing))
+    with concurrent.futures.ThreadPoolExecutor(workers) as pool:
+        list(pool.map(fetch, missing))
+    logger.info(
+        f"Prefetched {len(missing)} kernel binaries in "
+        f"{time.perf_counter() - start:.1f} s ({workers} streams)"
+    )
 
 
 # Backward-compatible alias

@@ -7272,6 +7272,18 @@ Array<Array<int64_t>> trtllm_get_valid_localized_moe_configs(
                                                          act_type, sm_count);
 }
 
+/// Artifact path and sha256 of each batched-GEMM config's cubin, flattened as [path0, sha0, path1,
+/// sha1, ...]. Config indices are the FC1/FC2 coordinates of trtllm_get_valid_moe_factorizations.
+Array<tvm::ffi::String> trtllm_get_bmm_cubin_artifacts(Array<int64_t> const config_indices) {
+  std::vector<int64_t> const indices(config_indices.begin(), config_indices.end());
+  Array<tvm::ffi::String> result;
+  for (auto const& [path, sha256] : tensorrt_llm::kernels::getBatchedGemmCubinArtifacts(indices)) {
+    result.push_back(path);
+    result.push_back(sha256);
+  }
+  return result;
+}
+
 /// Return valid complete tactics decomposed into tile-N, FC1, FC2, and anchor coordinates.
 Array<Array<int64_t>> trtllm_get_valid_moe_factorizations(
     int64_t const dtype_act_, int64_t const dtype_weights_,
@@ -7758,6 +7770,7 @@ TVM_FFI_DLL_EXPORT_TYPED_FUNC(trtllm_get_valid_localized_moe_configs,
                               trtllm_get_valid_localized_moe_configs);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(trtllm_get_valid_moe_factorizations,
                               trtllm_get_valid_moe_factorizations);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(trtllm_get_bmm_cubin_artifacts, trtllm_get_bmm_cubin_artifacts);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(trtllm_moe_allocate_canonical_routing,
                               trtllm_moe_allocate_canonical_routing);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(trtllm_moe_canonicalize_routing, trtllm_moe_canonicalize_routing);
