@@ -28,6 +28,11 @@ also fails if it leaves a temporary file, if the store logs a warning, or if
 an operation takes no step the Interleaver sees. Lookups through memos may
 be stale by design and are not checked.
 
+The v1 cache file (``load_configs``/``save_configs``) is checked the same
+way, with one AutoTuner per process. ``save_configs`` takes no lock, so its
+serial meaning reads the file and later replaces it: a save landing in
+between may be lost. What it writes must still follow from what it read.
+
 To check a new operation, give it a serial meaning like the operation classes
 below and add it to a scenario.
 """
@@ -44,6 +49,7 @@ import pathlib
 import shutil
 import tempfile
 import threading
+from typing import NamedTuple
 
 import pytest
 import torch
@@ -65,6 +71,10 @@ WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_TRUNC | os.O_APPEND
 
 
 class Runner(TunableRunner):
+    def __init__(self, instance=0):
+        # Instances that differ here share a file key but not a cache key.
+        self.instance = instance
+
     def get_valid_tactics(self, inputs, profile):
         return [0, LISTED, ALLOWED]
 
@@ -672,3 +682,223 @@ def test_tuner_retirement_is_linearizable(
         memo = "warm" if warm else "cold"
         broken += [f"before={initial} memo={memo} B {foreign}: {f}" for f in found]
     assert not broken, f"{len(broken)} of {total} schedules:\n" + "\n".join(broken[:20])
+
+
+# The v1 cache file. Its record is the set of (key name, tactic) it holds.
+
+
+def _cache_key(name):
+    return AutoTuner._get_cache_key(
+        f"test::cache_file_{name}",
+        RUNNER,
+        SHAPES,
+        TuningConfig(),
+        RUNNER.get_cache_key_extras(INPUTS),
+    )
+
+
+CACHE_FILE_KEYS = {_cache_key(name).file_key: name for name in "ab"}
+
+
+class _Process(NamedTuple):
+    """What one process holds of the cache file, for the serial meaning."""
+
+    loaded: frozenset = frozenset()  # (name, tactic) loaded and still held
+    tuned: frozenset = frozenset()  # (name, tactic) tuned in memory
+    invalidated: frozenset = frozenset()  # names retired
+    read: frozenset = frozenset()  # the file its running save read
+
+
+class LoadConfigs(Op):
+    """``load_configs``, returning the entries the process then holds."""
+
+    def __repr__(self):
+        return "load_configs()"
+
+    def __call__(self, actor):
+        actor.tuner.load_configs(actor.path)
+        held = actor.tuner._file_configs.items()
+        return frozenset((CACHE_FILE_KEYS[k], tactic) for k, (_, tactic) in held)
+
+    def outcomes(self, record, local, part):
+        names = {name for name, _ in record}
+        held = record | frozenset(e for e in local.loaded if e[0] not in names)
+        return [(record, local._replace(loaded=held), held)]
+
+
+class Tuned(Op):
+    """A winner the process tuned, held in memory."""
+
+    visible = False
+
+    def __init__(self, name, tactic):
+        self.name, self.tactic = name, tactic
+
+    def __repr__(self):
+        return f"tuned({self.name}={self.tactic})"
+
+    def __call__(self, actor):
+        actor.tuner.profiling_cache[_cache_key(self.name)] = (self.tactic, None)
+        actor.tuner._dirty = True
+
+    def outcomes(self, record, local, part):
+        tuned = {**dict(local.tuned), self.name: self.tactic}
+        return [(record, local._replace(tuned=frozenset(tuned.items())), ANY)]
+
+
+class RetireKey(Op):
+    """``_discard_profile_cache`` of one key outside any v2 context."""
+
+    visible = False
+
+    def __init__(self, name):
+        self.name = name
+
+    def __repr__(self):
+        return f"retire({self.name})"
+
+    def __call__(self, actor):
+        actor.tuner._discard_profile_cache(
+            f"test::cache_file_{self.name}", [RUNNER], SHAPES, TuningConfig(), INPUTS
+        )
+
+    def outcomes(self, record, local, part):
+        def held(entries):
+            return frozenset(e for e in entries if e[0] != self.name)
+
+        local = local._replace(
+            loaded=held(local.loaded),
+            tuned=held(local.tuned),
+            invalidated=local.invalidated | {self.name},
+        )
+        return [(record, local, ANY)]
+
+
+class RejectGroup(RetireKey):
+    """A tuning group's rejection of one key, through another instance of
+    the runner: it retires the process's winners under every instance."""
+
+    def __repr__(self):
+        return f"reject({self.name})"
+
+    def __call__(self, actor):
+        actor.tuner._discard_profile_cache(
+            f"test::cache_file_{self.name}",
+            [Runner(instance=1)],
+            SHAPES,
+            TuningConfig(),
+            INPUTS,
+            record_group_rejection=True,
+        )
+
+
+class SaveConfigs(Op):
+    """``save_configs``: reads the file, then replaces it with the merge."""
+
+    parts = 2
+
+    def __repr__(self):
+        return "save_configs()"
+
+    def __call__(self, actor):
+        actor.tuner.save_configs(actor.path)
+
+    def outcomes(self, record, local, part):
+        if part == 0:
+            return [(record, local._replace(read=record), ANY)]
+        merged = dict(local.read)
+        for name in local.invalidated:
+            merged.pop(name, None)  # a superseded runner's key, whatever it holds
+        tuned = dict(local.tuned)
+        for name, tactic in local.loaded:
+            if name not in tuned:
+                merged.setdefault(name, tactic)  # fills a key the file lacks
+        merged.update(tuned)
+        return [(frozenset(merged.items()), local, ANY)]
+
+
+def _cache_file_on_disk(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            entries = json.load(f)
+    except FileNotFoundError:
+        entries = {}
+    record = frozenset(
+        (CACHE_FILE_KEYS[k], v[1]) for k, v in entries.items() if not k.startswith("_")
+    )
+    return record, sorted(n for n in os.listdir(path.parent) if n != path.name)
+
+
+def _process():
+    AutoTuner._instance = None
+    return AutoTuner.get()
+
+
+def cache_file_actors(programs):
+    """Actors that run *programs*, each with its own AutoTuner, on one file."""
+
+    def make(root, initial):
+        path = root / "cache.json"
+        if initial:
+            seed = _process()
+            for name, tactic in initial:
+                seed.profiling_cache[_cache_key(name)] = (tactic, None)
+            seed.save_configs(str(path))
+        actors = []
+        for name, ops in programs.items():
+            actor = Actor(name, ops)
+            actor.tuner, actor.path, actor.local = _process(), str(path), _Process()
+            actors.append(actor)
+        return actors, root, lambda: _cache_file_on_disk(path)
+
+    return make
+
+
+CACHE_FILE_SCENARIOS = {
+    # Another process saves a newer winner for a key this one loaded.
+    "loaded_entry_next_to_a_newer_save": (
+        {"a": 1},
+        {
+            "P": [LoadConfigs(), Tuned("b", 5), SaveConfigs()],
+            "Q": [Tuned("a", 2), SaveConfigs()],
+        },
+    ),
+    # A retired key is removed whatever the file holds (backend_notes.md).
+    "retired_key_next_to_a_newer_save": (
+        {"a": 1},
+        {
+            "P": [LoadConfigs(), RetireKey("a"), SaveConfigs()],
+            "Q": [Tuned("a", 2), SaveConfigs()],
+        },
+    ),
+    # A tuning group rejects a key that this process tuned and saved, through
+    # another instance of the runner, while another process saves the key.
+    "group_rejection_through_another_runner": (
+        {},
+        {
+            "P": [Tuned("a", 1), SaveConfigs(), RejectGroup("a"), SaveConfigs()],
+            "Q": [Tuned("a", 2), SaveConfigs()],
+        },
+    ),
+    # Both load; one retires a key the other re-tunes, and each tunes another.
+    "two_processes_retire_and_retune": (
+        {"a": 1, "b": 1},
+        {
+            "P": [LoadConfigs(), RetireKey("a"), Tuned("b", 2), SaveConfigs()],
+            "Q": [LoadConfigs(), Tuned("a", 3), SaveConfigs()],
+        },
+    ),
+}
+
+
+@pytest.mark.parametrize("scenario", list(CACHE_FILE_SCENARIOS))
+def test_cache_file_saves_are_linearizable(
+    tmp_path, monkeypatch, interleaver, scenario
+):
+    monkeypatch.delenv("FLASHINFER_TACTICS_BLOCKLIST", raising=False)
+    monkeypatch.setattr(AutoTuner, "_instance", None)
+    initial, programs = CACHE_FILE_SCENARIOS[scenario]
+    count, broken = explore(
+        tmp_path, interleaver, cache_file_actors(programs), frozenset(initial.items())
+    )
+    assert not broken, f"{len(broken)} of {count} schedules:\n" + "\n".join(broken[:20])
