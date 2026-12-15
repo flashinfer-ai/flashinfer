@@ -42,7 +42,13 @@ from .attn_score_utils import (
 @dataclass(kw_only=True)
 class SmemSfKResource(MemoryResource):
     """Per-token FP32 KV scales of one KV block (one page, several smaller
-    pages, or contiguous KV), owned by the corresponding accumulator stage."""
+    pages, or contiguous KV), owned by the corresponding accumulator stage or
+    an independent TMA-async ring.
+
+    Even with ``cfg.cluster_q > 1``, K scales stay CTA-local (loaded per CTA
+    into the MMA-owned accumulator stage under ``k_scale_load_role='mma'``) so
+    only K tiles pay cluster multicast/empty-barrier synchronization.
+    """
 
     # NOTE: must sort field names alphabetically; each must write comment under 2 lines x 100 chars.
 
@@ -73,7 +79,7 @@ class SmemSfKResource(MemoryResource):
             size_bytes=self.stage_bytes
             * (
                 cfg.scale_stages_per_bank
-                if cfg.k_scale_load_role == "load"
+                if cfg.uses_separate_scale_pipeline
                 else cfg.accumulator_stages_per_bank
             ),
             alignment=alignment,

@@ -33,11 +33,25 @@ from cutlass.experimental.task_scheduling.resources import (
 
 from .attn_score_config import AttnScoreConfig
 from .attn_score_utils import _smem_stage
+from .ts_cluster import RuntimeClusterPipelineMixin
 
 
 @dataclass(kw_only=True, init=False)
-class SmemKResource(MemoryResource):
-    """One full ``[tile_kv, head_dim]`` stage, addressed in M128 slices."""
+class SmemKResource(RuntimeClusterPipelineMixin, MemoryResource):
+    """One full ``[tile_kv, head_dim]`` stage, addressed in M128 slices.
+
+    With ``cfg.cluster_q > 1`` (2x1, or preferred 4x1/8x1 with coexisting 2x1
+    fallback), the KV pipeline is built via TS ``create_pipeline`` from
+    ``create_tma_umma_pipeline_cfg`` with ``cta_layout_vmnk=(1, 1, cfg.cluster_q, 1)``,
+    ``mcast_mode_mn=(1, 0)``, ``consumer_group=CooperativeGroup(Thread, cfg.cluster_q)``,
+    and ``runtime_cluster=cfg.fallback_cluster is not None``. Each CTA arms and
+    waits on its own local full barrier in ``kv.acquire()`` / ``kv.wait()``.
+    Only cluster rank 0 issues the cluster TMA multicast with the pipeline's
+    multicast mask (derived from runtime ``cute.arch.cluster_size()`` when
+    fallback is active), delivering data and ``complete_tx`` to every CTA in
+    the cluster. The cluster-scoped empty barrier ensures no CTA refills a
+    stage until every CTA in the cluster has released it.
+    """
 
     # NOTE: must sort field names alphabetically; each must write comment under 2 lines x 100 chars.
 
@@ -81,12 +95,23 @@ class SmemKResource(MemoryResource):
     @cute.jit
     def _tma(self, stage_info: StageInfo, coords, block: Constexpr[int] = 0) -> None:
         if prims.elect_sync():
-            prims.cp_async_bulk_tensor_shared_cta_global(
-                self._box(stage_info, block * self.cfg.pages_per_block),
-                self.tma_desc,
-                coords,
-                stage_info.barrier,
-            )
+            if cutlass.const_expr(self.cfg.cluster_q > 1):
+                if cute.arch.block_idx_in_cluster() == 0:
+                    prims.cp_async_bulk_tensor_shared_cluster_global(
+                        self._box(stage_info, block * self.cfg.pages_per_block),
+                        self.tma_desc,
+                        coords,
+                        stage_info.barrier,
+                        [],
+                        multicast_mask=cutlass.Int16(self.pipeline.consumer_mask),
+                    )
+            else:
+                prims.cp_async_bulk_tensor_shared_cta_global(
+                    self._box(stage_info, block * self.cfg.pages_per_block),
+                    self.tma_desc,
+                    coords,
+                    stage_info.barrier,
+                )
 
     @consumer_work(returns=(desc,))
     @cute.jit

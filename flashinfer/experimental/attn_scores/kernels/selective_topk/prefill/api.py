@@ -999,14 +999,18 @@ class ThrowawayTopK:
                 arch=candidate_arch.name,
                 tactic=candidate_tactic,
             )
-            glm_kv_parts = prefill_binding.kv_parts(m, candidate_tile, sms)
-            glm_kv_parts = min(glm_kv_parts, self.max_partitions // 4)
             if offline_plan is not None:
                 glm_kv_parts = offline_plan.split_kv
+            elif candidate_tactic.cluster_q not in (None, 1):
+                glm_kv_parts = 1
             elif candidate_tactic.sched_mode == "clc":
                 if max_partitions is None:
                     self.max_partitions = max(self.max_partitions, 8)
                 glm_kv_parts = 2
+            else:
+                glm_kv_parts = min(
+                    prefill_binding.kv_parts(m, candidate_tile, sms), self.max_partitions // 4
+                )
             candidate_split_kv = glm_kv_parts
             if candidate_tactic.epi_wg_kv not in (None, 1):
                 # Independent direct streams each own four selector banks.
