@@ -37,15 +37,17 @@ struct clc_cursor {
   __device__ __forceinline__ bool next(clc_smem<STAGES>& smem, uint32_t total_work,
                                        uint32_t& work_idx) {
     uint32_t is_valid;
-    wait<CLUSTERS>(smem.full + stage, phase);
-    clc_query_response(smem.response + stage, is_valid, work_idx);
-    work_idx /= CLUSTERS;
-    arrive<CLUSTERS, 0>(smem.empty + stage);
-    if (++stage == STAGES) {
-      stage = 0;
-      phase ^= 1;
-    }
-    return is_valid && work_idx < total_work;
+    do {
+      wait<CLUSTERS>(smem.full + stage, phase);
+      clc_query_response(smem.response + stage, is_valid, work_idx);
+      work_idx /= CLUSTERS;
+      arrive<CLUSTERS, 0>(smem.empty + stage);
+      if (++stage == STAGES) {
+        stage = 0;
+        phase ^= 1;
+      }
+    } while (is_valid && work_idx >= total_work);
+    return is_valid;
   }
 
   __device__ __forceinline__ void run_scheduler(clc_smem<STAGES>& smem, uint32_t total_work,
@@ -64,7 +66,7 @@ struct clc_cursor {
       wait<CLUSTERS>(smem.full + stage, phase);
       clc_query_response(smem.response + stage, is_valid, work_idx);
       work_idx /= CLUSTERS;
-      if (!is_valid || work_idx >= total_work) break;
+      if (!is_valid) break;
       expect_bytes(smem.full + stage, sizeof(int4));
       arrive<CLUSTERS, 0>(smem.empty + stage);
       if (++stage == STAGES) {
@@ -72,23 +74,8 @@ struct clc_cursor {
         phase ^= 1;
         first_pass = false;
       }
-    }
-    // A cancelled padding block ends worker processing; a failed cancellation
-    // ends CLC entirely, since retrying after observing failure is undefined.
-    if (is_valid) {
-      arrive<CLUSTERS, 0>(smem.empty + stage);
-      if (cta_rank == 0) {
-        // Every reader must release the terminal response before reuse.
-        wait<CLUSTERS>(smem.empty + stage, phase);
-        do {
-          // Reuse this one slot locally; peer schedulers have stopped.
-          phase ^= 1;
-          expect_bytes(smem.full + stage, sizeof(int4));
-          clc_try_cancel<false>(smem.response + stage, smem.full + stage);
-          wait<CLUSTERS>(smem.full + stage, phase);
-          clc_query_response(smem.response + stage, is_valid, work_idx);
-        } while (is_valid);
-      }
+      // No producer runs for padding, so request the next tile here.
+      if (work_idx >= total_work) request(smem, cta_rank);
     }
   }
 };
