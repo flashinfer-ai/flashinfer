@@ -82,12 +82,17 @@ other backends retain their existing DeepSeekV3 shared-expert contract.
 The sorter supports at most 32 combined routes per token and 2048 local plus
 shared experts. Colonels always returns finalized output.
 
-On SM103, BF16 layers with all experts local also accept `FromLogits` for
-`Renormalize` and `RenormalizeNaive`. Supply contiguous BF16 or FP32 logits
-of shape `[tokens, num_experts]`. TRT-LLM selects the top-k experts and
-computes BF16 softmax weights and the padded permutation together. GEMV reads
-the selected IDs directly. Use precomputed routes for bias, grouping, scaling,
-expert maps, or fused shared experts.
+On SM103, BF16 layers with all experts local accept `FromLogits` with
+contiguous BF16 or FP32 logits of shape `[tokens, num_experts]`.
+`Renormalize` and `RenormalizeNaive` compute softmax over the selected experts.
+Single-group `DeepSeekV3` also requires a contiguous BF16 or FP32
+`routing_bias` vector of length `num_experts`. Omit both group counts or set
+both to one. The router selects experts using `sigmoid(logits) + routing_bias`,
+then normalizes the selected unbiased sigmoid scores and applies
+`routed_scaling_factor`. Leave the factor at one when scaling the output.
+TRT-LLM produces BF16 weights and the padded permutation together. GEMV
+reads selected IDs directly. Use precomputed routes for multiple groups,
+expert maps or fused shared experts.
 
 GEMV uses programmatic dependent launch internally so the down projection can
 prefetch weights while the up projection computes activations.
@@ -96,12 +101,30 @@ prefetch weights while the up projection computes activations.
 
 `ColonelsBf16Config(tactics=...)` and `ColonelsFp8BlockConfig(tactics=...)` accept
 immutable `ColonelsTactic` values. An empty tuple searches the complete catalogue.
-`get_colonels_tactics(arch, fp8=False)` exposes the
-complete source catalogue, including tile sizes, stages, clusters, reduction
+`get_colonels_tactics(arch, fp8=False, activation=SwiGLU())` exposes the
+catalogue for that activation, including tile sizes, stages, clusters, reduction
 stores, preferred cluster fallback, weight eviction, and GMEM epilogue warps.
-On SM103 the SMEM and GMEM kernels use cluster launch control and select the
-producer warp count from the tile geometry. Both support 8-token tiles.
+On SM103 the persistent SMEM and GMEM kernels support 8-token tiles and
+select the producer warp count from the tile geometry.
 Regenerate saved tactics after upgrading from the older catalogue.
+
+For SM103 BF16 SwiGLU routed from logits, the autotuner also profiles adaptive
+SMEM tactics with two CTAs per cluster. They require a per-rank intermediate
+size of at least 512 divisible by 128. BM8 additionally requires 1–8 tokens
+and at most 64 routes. BM64 and BM128 support larger batches. The runner
+launches the selected tactic unchanged.
+
+| Block M | Stages at BN128 | Stages at BN256 | Output reduction |
+| ---: | ---: | ---: | --- |
+| 8 | 6 | 6 | Bulk |
+| 64 | 4 | 4 | Direct |
+| 128 | 3 | 2 | Direct |
+
+On each launch or graph replay, an adaptive tactic reads the padded row count. If two
+CTAs per tile fit in one wave, they split the gate and up projection, exchange
+the activated halves in cluster shared memory and compute alternating output
+columns in groups of 256. Otherwise each CTA handles a full tile. Both paths
+use a static grid and the same split-K count, with no extra global workspace.
 
 GEMV uses separate up/activation and down/reduction kernels. Their weight tiles
 are `[block_n, up_block_k]` and `[block_k, down_block_n]`. Each projection uses

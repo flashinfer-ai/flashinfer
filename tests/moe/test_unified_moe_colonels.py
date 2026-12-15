@@ -112,7 +112,7 @@ def _case(
         if tactic.variant.startswith("bf16_sm100")
         else (tactic,)
     )
-    allowed = set(get_colonels_tactics(_arch()))
+    allowed = set(get_colonels_tactics(_arch(), activation=activation))
     tactics = tuple(t for t in tactics if t in allowed)
     assert tactics
     backend = ColonelsBf16Config(tactics=tactics)
@@ -284,6 +284,68 @@ def test_routing_from_logits(m, variant, dtype):
         torch.testing.assert_close(actual, expected, rtol=0.05, atol=0.002)
 
 
+@pytest.mark.parametrize(
+    "m,e,variant,dtype",
+    [
+        (1, 240, "bf16_gemv", torch.float32),
+        (4, 304, "bf16_gemv", torch.bfloat16),
+        (8, 368, "bf16_sm100_persistent", torch.float32),
+        (512, 432, "bf16_sm100_gmem_persistent", torch.bfloat16),
+        (2048, 496, "bf16_sm100_persistent", torch.float32),
+    ],
+)
+def test_deepseek_single_group_logits(m, e, variant, dtype):
+    if _arch() != 103:
+        pytest.skip("Blackwell routing")
+    k = 9
+    tactic = ColonelsTactic(
+        variant=variant,
+        block_n=0 if "gmem" in variant else 64,
+        stages=2 if variant == "bf16_gemv" else 1,
+    )
+    layer, act, pack, _, _ = _case(tactic, ReLU2(), m=m, h=512, local=e, k=k)
+    routing = RoutingConfig(e, k, RoutingMethodType.DeepSeekV3, 1, 1, 2.5)
+    layer = MoELayer(replace(layer.config, routing=routing))
+    logits = torch.full((m, e), -8, device="cuda", dtype=dtype)
+    # The bias promotes a low-scoring expert and displaces one of the top k.
+    indices = torch.arange(k, device="cuda") + torch.arange(m, device="cuda")[:, None]
+    logits.scatter_(
+        1,
+        indices % (e - 2),
+        torch.linspace(-1, 1, k, device="cuda", dtype=dtype).expand(m, k),
+    )
+    bias_dtype = torch.bfloat16 if dtype == torch.float32 else torch.float32
+    bias = torch.zeros(e, device="cuda", dtype=bias_dtype)
+    bias[-1] = 1.0
+    logits[:, -2:] = -1.5
+    inputs = MoEActivationPack(
+        act.hidden_states_q,
+        None,
+        routing_input_mode=RoutingInputMode.FromLogits,
+        routing_logits=logits,
+        routing_bias=bias,
+    )
+    layer(inputs, pack)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = layer(inputs, pack)
+    for shift in (0, -1):
+        bias.copy_(bias.roll(shift))
+        graph.replay()
+        probs = logits.float().sigmoid()
+        ids = (probs + bias.float()).topk(k).indices
+        w = probs.gather(1, ids)
+        w = (w * 2.5 / w.sum(-1, keepdim=True)).bfloat16().float()
+        expected = layer(
+            MoEActivationPack(act.hidden_states_q, None, ids.int(), w), pack
+        )
+        torch.testing.assert_close(actual, expected, rtol=0.05, atol=0.002)
+    # A row with zero sigmoid mass must not create NaN route weights.
+    logits.fill_(-torch.inf)
+    graph.replay()
+    assert torch.count_nonzero(actual) == 0
+
+
 def test_reject_unsupported_logits():
     if _arch() != 103:
         pytest.skip("Blackwell tactic")
@@ -301,6 +363,13 @@ def test_reject_unsupported_logits():
     layer = MoELayer(replace(layer.config, routing=routing))
     with pytest.raises(NotImplementedError, match="routing_input_mode"):
         layer(replace(act, routing_bias=logits[0]), pack)
+    routing = RoutingConfig(5, 2, RoutingMethodType.DeepSeekV3, 1, 1)
+    layer = MoELayer(replace(layer.config, routing=routing))
+    with pytest.raises(NotImplementedError, match="routing_input_mode"):
+        layer(act, pack)
+    grouped = MoELayer(replace(layer.config, routing=replace(routing, n_group=5)))
+    with pytest.raises(NotImplementedError, match="routing_input_mode"):
+        grouped(replace(act, routing_bias=logits[0]), pack)
 
 
 @pytest.mark.parametrize("shared", [0, 1, 2])
@@ -350,14 +419,16 @@ def test_autotuning(m):
     )
     runner = layer.runners[0]
     assert runner.tactics == get_colonels_tactics(_arch())
-    valid = runner.get_valid_tactics(runner.pack_inputs(act, pack), None)
+    inputs = runner.pack_inputs(act, pack)
+    assert runner.tuning_config_for(inputs).use_cuda_graph
+    valid = runner.get_valid_tactics(inputs, None)
     if m > 16:
         # Only GEMV supports this narrow shape, so the cutoff leaves no tactics.
         assert not valid
         return
     gemv = ColonelsTactic(variant="bf16_gemv", block_n=16, up_block_k=256, stages=2)
     assert tuple(asdict(gemv).values()) in valid
-    act = replace(act, output=torch.empty_like(act.hidden_states_q))
+    act = replace(act, output=torch.full_like(act.hidden_states_q, float("nan")))
     with autotune(True, tuning_buckets=(act.num_tokens,)):
         actual = layer(act, pack)
     assert actual is act.output
@@ -440,6 +511,16 @@ def test_catalogue_shared_activations(arch, activation):
     configs = get_fused_moe_configs(arch, "bf16", activation)
     assert configs
     assert all(config["gated"] == activation.is_gated for config in configs)
+    tactics = get_colonels_tactics(arch, activation=activation)
+    paired = {t for t in tactics if t.is_paired}
+    if arch == 103 and activation.is_gated:
+        assert len(paired) == 6
+        assert {(t.block_m, t.block_n) for t in paired} == {
+            (bm, bn) for bm in (8, 64, 128) for bn in (128, 256)
+        }
+        assert all(t.clusters == 2 and t.red_store == (t.block_m != 8) for t in paired)
+    else:
+        assert not paired
 
 
 @pytest.mark.parametrize(
@@ -934,3 +1015,8 @@ def test_tile_geometry():
     assert gmem.supports_shape(384, 512, True)
     assert not gmem.supports_shape(384, 512, False)
     assert not gmem.supports_shape(320, 512, True)
+    paired = ColonelsTactic(block_m=8, block_n=128, stages=6, clusters=2)
+    assert paired.supports_shape(384, 512, True)
+    assert not paired.supports_shape(384, 384, True)
+    assert not paired.supports_shape(384, 576, True)
+    assert not paired.supports_shape(384, 512, False)

@@ -467,7 +467,8 @@ TVM_FFI_DLL_EXPORT_TYPED_FUNC(flashinfer_moe_sort, moe_sort);
 void moe_sort_from_logits(TensorView logits, TensorView weights, TensorView packed,
                           ffi::Optional<TensorView> ids, TensorView histogram, TensorView sorted,
                           TensorView experts, TensorView limits, TensorView padded_count,
-                          TensorView tile_count, int64_t tile_size, int64_t stream_ptr) {
+                          TensorView tile_count, int64_t tile_size, int64_t stream_ptr,
+                          ffi::Optional<TensorView> routing_bias, double route_scale) {
   using namespace moe::dev::routing;
   using Dtype = batchedGemm::trtllm::gen::Dtype;
   CHECK_INPUT(logits);
@@ -497,10 +498,26 @@ void moe_sort_from_logits(TensorView logits, TensorView weights, TensorView pack
   TVM_FFI_ICHECK_EQ(tile_count.numel(), 1);
 
   routingCustom::Data data{};
-  data.mPreprocessType = RoutingPreprocessType::None;
-  data.mPostprocessType = RoutingPostprocessType::Softmax;
   data.mDtypeInput = logits.dtype() == dl_float32 ? Dtype::Fp32 : Dtype::Bfloat16;
   data.mDtypeOutput = Dtype::Bfloat16;
+  if (routing_bias.has_value()) {
+    // Single-group DeepSeekV3 ranks with the bias but weights the unbiased sigmoid.
+    auto bias = routing_bias.value();
+    CHECK_INPUT(bias);
+    TVM_FFI_ICHECK_EQ(bias.device().device_id, logits.device().device_id);
+    TVM_FFI_ICHECK_EQ(bias.ndim(), 1);
+    TVM_FFI_ICHECK_EQ(bias.size(0), e);
+    TVM_FFI_ICHECK(bias.dtype() == dl_bfloat16 || bias.dtype() == dl_float32);
+    data.mPreprocessType = RoutingPreprocessType::SigmoidBias;
+    data.mPostprocessType = RoutingPostprocessType::ScaledSumNormalize;
+    data.mPtrRoutingBias = bias.data_ptr();
+    data.mDtypeBias = bias.dtype() == dl_float32 ? Dtype::Fp32 : Dtype::Bfloat16;
+    data.mRouteScale = route_scale;
+    data.mSumEpsilon = 1e-20f;
+  } else {
+    data.mPreprocessType = RoutingPreprocessType::None;
+    data.mPostprocessType = RoutingPostprocessType::Softmax;
+  }
   if (ids.has_value()) {
     auto replay = ids.value();
     CHECK_INPUT(replay);

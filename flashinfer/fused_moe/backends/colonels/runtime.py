@@ -112,7 +112,7 @@ class Workspace:
         with torch.cuda.device(ids.device):
             return self._sort_on_device(ids, weights, num_experts, block_m)
 
-    def route(self, logits, weights, block_m):
+    def route(self, logits, weights, block_m, *, bias=None, scale=1.0):
         # GEMV consumes the router's int16 top-k IDs, not the permutation.
         ids = None
         if block_m is None:
@@ -140,6 +140,8 @@ class Workspace:
             buffers["out_num_non_exiting_tiles"],
             block_m,
             torch.cuda.current_stream().cuda_stream,
+            bias,
+            scale,
         )
         return (ids if ids is not None else sorted_ids), tile_experts, count
 

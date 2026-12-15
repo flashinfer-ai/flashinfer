@@ -15,6 +15,7 @@ from ...api import (
     QuantFormat,
     ReLU2,
     RoutingInputMode,
+    RoutingMethodType,
     SwiGLU,
 )
 from ...runners import MoERunner, _validate_logits_inputs, _validate_prerouted_inputs
@@ -75,14 +76,25 @@ class ColonelsRunner(MoERunner):
         self.shared_experts = config.experts.num_fused_shared_experts
         self.total_experts = self.local_experts + self.shared_experts
         self.top_k = routing.top_k + self.shared_experts
+        self._biased_sigmoid = routing.method == RoutingMethodType.DeepSeekV3
+        self._route_scale = (
+            routing.routed_scaling_factor
+            if routing.routed_scaling_factor is not None
+            else 1.0
+        )
         self._supports_logits = (
             self._dtype == torch.bfloat16
             and ColonelsBf16Config.supports_logits(self.arch, routing.method)
             and self.local_experts == routing.num_experts
             and not self.shared_experts
-            and routing.n_group is None
-            and routing.topk_group is None
-            and routing.routed_scaling_factor in (None, 1.0)
+            and (
+                (routing.n_group, routing.topk_group) == (None, None)
+                or (
+                    self._biased_sigmoid
+                    and (routing.n_group, routing.topk_group) == (1, 1)
+                )
+            )
+            and (self._biased_sigmoid or self._route_scale == 1.0)
         )
         backend = config.backend.candidates[0]
         self.automatic_tactics = not backend.tactics
@@ -105,7 +117,7 @@ class ColonelsRunner(MoERunner):
     def _can_route_logits(self, act, view):
         return (
             self._supports_logits
-            and act.routing_bias is None
+            and (act.routing_bias is not None) == self._biased_sigmoid
             and view.get("expert_map") is None
         )
 
@@ -349,6 +361,9 @@ class ColonelsRunner(MoERunner):
                 topk_ids=act.topk_ids,
                 expert_map=expert_map,
             )
+        # FromLogits uses a global bias vector. Precomputed routes can use a
+        # global-to-local expert map instead. Both are static across token buckets.
+        routing_aux = act.routing_bias if act.routing_bias is not None else expert_map
         return _Inputs(
             [
                 self._prepare_bf16_output(act, h),
@@ -358,7 +373,7 @@ class ColonelsRunner(MoERunner):
                 v["w1"],
                 v["w2"],
                 *scales,
-                expert_map if expert_map is not None else self._empty,
+                routing_aux if routing_aux is not None else self._empty,
             ],
             tuning,
         )
@@ -400,21 +415,27 @@ class ColonelsRunner(MoERunner):
             return self._run_on_device(inputs, tactic)
 
     def _run_on_device(self, inputs, tactic):
-        out, x, routes, weights, w1, w2, xs, s1, s2, expert_map = inputs
+        out, x, routes, weights, w1, w2, xs, s1, s2, routing_aux = inputs
         if x.shape[0] == 0:
             out.zero_()
             return True
         workspace = self._workspace(*x.shape)
         gemv = tactic.variant == "bf16_gemv"
         if routes.dtype == torch.int32:
-            ids, weights = self._routes(routes, weights, expert_map)
+            ids, weights = self._routes(routes, weights, routing_aux)
             routing = (
                 (ids, self._gemv_experts, self._gemv_count)
                 if gemv
                 else workspace.sort(ids, weights, self.total_experts, tactic.block_m)
             )
         else:
-            routing = workspace.route(routes, weights, None if gemv else tactic.block_m)
+            routing = workspace.route(
+                routes,
+                weights,
+                None if gemv else tactic.block_m,
+                bias=routing_aux if self._biased_sigmoid else None,
+                scale=self._route_scale,
+            )
         xs, s1, s2 = self._launch_scales(xs, s1, s2)
         scratch = None
         if "gmem" in tactic.variant:
