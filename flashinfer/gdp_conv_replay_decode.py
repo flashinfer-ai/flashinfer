@@ -582,8 +582,8 @@ def gdp_conv_replay_materialize(
         rounds stochastically with one 32-bit value shared by every element; None / "none" rounds to nearest. An FP32
         state is never rounded.
     max_ctas : int, optional
-        The grid; default one CTA per SM. Any grid computes every selected item; a larger grid (up to 4 per SM) raises
-        the throughput of calls that publish many requests.
+        The grid; default one CTA per SM, which runs 3 items at a time. Any grid computes every selected item; a grid
+        above the SM count runs one item per CTA (up to 4 CTAs per SM).
 
     Raises
     ------

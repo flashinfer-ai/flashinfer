@@ -279,6 +279,20 @@ class GdpStages:
     #                       take a constant-false predicate and an invariant source (knob fused_u_pad_constant_copy).
     k_after_inverse = False
     u_pad_literal = False
+    # Live-range forms of _math_item (fused knobs fused_v_addr / fused_flush_parity_at_wait, CuTe DSL >= 4.8 only;
+    # same values). At the fused kernel's 80-register cap the DSL 4.8 compiler (NVVM 13.4) keeps values live that the
+    # 4.6 one recomputed late, and ptxas spills; which form spills least depends on the knob set, so dispatch picks:
+    #   v_addr_form             where the solve's V views (sV / sV_hi) take their SMEM address: "item_start" (a select
+    #                           on flush at the item start, the base form; NVVM 13.4 may sink it to the solve, and ptxas
+    #                           then keeps the item loops' cursor in vector instead of uniform registers),
+    #                           "warp_uniform" (that select marked warp-uniform: it stays at the item start and the
+    #                           loops keep the uniform datapath, at the cost of one more live register) or "solve"
+    #                           (the selects made at the solve from an opaque re-test of flush: nothing live across the
+    #                           item, no uniform cursor).
+    #   flush_parity_at_wait    the flush-count parity (cursor >> 1) & 1 re-derived from an opaque cursor at each of its
+    #                           two waits instead of being passed in (computed at the item start and kept live).
+    v_addr_form = "item_start"
+    flush_parity_at_wait = False
     # hist_gram_warp: the math warp (2..4) that stores the non-flush history Gram into SC and fences it toward H before
     # d_ready. The kernel class sets it (fused 2, separate GDP 3) to keep the store off warp 4, which shares SMSP 0 with
     # W0 and is most often the last math warp at d_ready.
@@ -2389,14 +2403,22 @@ class GdpStages:
         # The solve's reads are ordered before the next item's writers by the per-item retire, which follows this body
         # in every role.
 
+    def _flush_parity(self, flush_phase, cursor):
+        """The math item's flush-count parity: flush_phase, or with flush_parity_at_wait (cursor >> 1) & 1 from an
+        opaque cursor here (so it is not computed at the item start and kept live through the item)."""
+        if cutlass.const_expr(self.flush_parity_at_wait):
+            return (opaque(cursor) >> 1) & 1
+        return flush_phase
+
     @cute.jit
     def _math_item(self, ctx, flush, batch_idx, head_idx, slot, base, hist_len, valid_len, tid, phase, flush_phase,
-                   conv_args=None, seed_word=None):
+                   conv_args=None, seed_word=None, cursor=None):
         """Math warps 2..5: warp 2's gate and decay tables, D, the fold drain on flush, the solve and the output
         epilogue. SX is not read here outside the smem_conv conv. smem_conv (the fused kernel): the K / Q conv
         (_conv_kq) runs first, in SX, and W0 (warp 2 when not w0_tables) writes the gate tables; conv_args are the
         conv's extra arguments. seed_word (sr_seed_preload, CLC loops): the seed's low word, loaded once per CTA by the
-        caller; None: loaded here on flush items."""
+        caller; None: loaded here on flush items. cursor (flush_parity_at_wait): the item cursor, from which the
+        flush-count parity is re-derived at its waits (flush_phase is then unused)."""
         warp_idx = cute.arch.make_warp_uniform(tid // 32)
         lane = tid % 32
         norm_early = None
@@ -2406,13 +2428,17 @@ class GdpStages:
             norm_early = gated_norm.load_row_gates(ctx["norm_z"], ctx["norm_w"], batch_idx, head_idx, warp_idx, lane,
                                                   self.tokens, valid_len)
         tmem_base = ctx["tmem_holding_buf"][0]
-        sv_addr = sel(flush, ctx["v_addr_flush"], ctx["v_addr_nonflush"], Int32)
-        sV = cute.make_tensor(cute.make_ptr(Float16, sv_addr,
-            cute.AddressSpace.smem, assumed_align=128), ctx["v_layout"])
-        # The view the solve uses for V's 1 KB block 2 (rows 16..23): 6144 B further on flush (a fresh 1024-B aligned
-        # base, not a dynamic offset on a swizzled pointer).
-        sV_hi = cute.make_tensor(cute.make_ptr(Float16, sv_addr + sel(flush, 6144, 0, Int32),
-            cute.AddressSpace.smem, assumed_align=128), ctx["v_layout"])
+        sV = sV_hi = None
+        if cutlass.const_expr(self.v_addr_form != "solve"):
+            sv_addr = sel(flush, ctx["v_addr_flush"], ctx["v_addr_nonflush"], Int32)
+            if cutlass.const_expr(self.v_addr_form == "warp_uniform"):
+                sv_addr = cute.arch.make_warp_uniform(sv_addr)
+            sV = cute.make_tensor(cute.make_ptr(Float16, sv_addr,
+                cute.AddressSpace.smem, assumed_align=128), ctx["v_layout"])
+            # The view the solve uses for V's 1 KB block 2 (rows 16..23): 6144 B further on flush (a fresh 1024-B
+            # aligned base, not a dynamic offset on a swizzled pointer).
+            sV_hi = cute.make_tensor(cute.make_ptr(Float16, sv_addr + sel(flush, 6144, 0, Int32),
+                cute.AddressSpace.smem, assumed_align=128), ctx["v_layout"])
         # Local names for every tensor this body stores through: a subscript store whose base is the context dict would
         # make the DSL yield (and rebind) the whole dict per region.
         sHistWeight = ctx["sHistWeight"]
@@ -2478,7 +2504,7 @@ class GdpStages:
         if not flush:
             # Second gram_a_ready completion of this non-flush item: the history Gram is complete, which also frees
             # TMEM A.
-            cute.arch.mbarrier_wait(ctx["gram_a_ready"], flush_phase ^ 1)
+            cute.arch.mbarrier_wait(ctx["gram_a_ready"], self._flush_parity(flush_phase, cursor) ^ 1)
             U.fence_after_sync()
             cute.arch.mbarrier_wait(ctx["u_full"], phase)
             U.fence_after_sync()
@@ -2520,7 +2546,7 @@ class GdpStages:
                     # FP16 drops 13 mantissa bits per value: cvt.rs.f16x2 takes rbits[12:0] / [28:16].
                     shared_sr_noise = seed & Uint32(0x1FFF1FFF)
             for half in cutlass.range_constexpr(2):
-                cute.arch.mbarrier_wait(ctx["fold_done"][half], flush_phase)
+                cute.arch.mbarrier_wait(ctx["fold_done"][half], self._flush_parity(flush_phase, cursor))
                 if cutlass.const_expr(self.state_dtype != "float32"):
                     cute.arch.mbarrier_wait(ctx["state_full"][half], phase)
                 U.fence_after_sync()
@@ -2584,6 +2610,16 @@ class GdpStages:
         diagnostic_rows = ctx["diagnostic_u"][wide_index(ctx["diagnostic_u"], batch_idx), None, head_idx, None, None]
         ring_rows = pool_get(ctx["u_ring"], slot, head_idx, None, None, None)
         output_rows = ctx["out"][wide_index(ctx["out"], batch_idx), None, head_idx, None]
+        if cutlass.const_expr(self.v_addr_form == "solve"):
+            # The V views made here from an opaque re-test of flush: from `flush` NVVM 13.4 selects the address once at
+            # the item start, or threads the select into a phi across the flush drains, and keeps it live to here.
+            flush_late = opaque(hist_len) >= ctx["flush_min"]
+            sV = cute.make_tensor(cute.make_ptr(Float16,
+                sel(flush_late, ctx["v_addr_flush"], ctx["v_addr_nonflush"], Int32),
+                cute.AddressSpace.smem, assumed_align=128), ctx["v_layout"])
+            sV_hi = cute.make_tensor(cute.make_ptr(Float16,
+                sel(flush_late, ctx["v_addr_flush"] + 6144, ctx["v_addr_nonflush"], Int32),
+                cute.AddressSpace.smem, assumed_align=128), ctx["v_layout"])
         args = (projection, ctx["sPanel"], sV, ctx["sEpilogueScratch"], ctx["inverse_ready"], phase, diagnostic_rows,
                 ring_rows, output_rows, valid_len, warp_idx, lane)
         tables = {"sTargetGate": sTargetGate, "sOutRowOffset": sOutRowOffset, "sV_hi": sV_hi, "norm": norm}

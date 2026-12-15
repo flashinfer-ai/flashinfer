@@ -48,6 +48,11 @@ _K_CHUNKS_PER_THREAD = _K_ROWS * DK // 8 // THREADS     # 6 16-B chunks of K row
 _U_CHUNKS_PER_THREAD = _K_ROWS * DV // 8 // THREADS     # 3 16-B chunks of U rows per thread
 _DRAIN_KEYS = DK // 2                     # accumulator values per thread: one row v, 64 adjacent keys
 _TMEM_COLS = 128                          # the 64 x 128 FP32 accumulator (M = 64 uses 128 columns of N = 128)
+# Items in flight per CTA on the default grid (one CTA per SM): GROUPS independent 128-thread groups, each with its own
+# SMEM operands, mbarrier and 128 TMEM columns. 3 groups fit the register file without a bound (3 x 128 threads x
+# 168 registers); several items per SM hide the item's chain of dependent memory round trips, while the grid (and so
+# the launch cost of an empty call) stays at one CTA per SM.
+GROUPS = 3
 _ELEM_BYTES = {"float16": 2, "bfloat16": 2, "float32": 4}
 _COMPILED = {}
 
@@ -63,24 +68,26 @@ def _conv_runs(heads):
 
 
 class MaterializeKernel(GdpStages):
-    """The materialization kernel: persistent, tcgen05, 128 threads. Work items are (selected request, layer, head),
-    grid-strided in request order over `active_request_indices`: without `num_active` a CTA stops at the first -1 it
-    reads (Mamba-2: the list has a full -1 suffix), with it the walk covers num_active entries and skips -1 entries
-    (GDN). A CTA with no work allocates no TMEM and exits, so a step that publishes nothing costs one launch, and the
-    cost otherwise scales with the selected requests. One item:
+    """The materialization kernel: persistent, tcgen05, `groups` independent groups of 128 threads per CTA (GROUPS on
+    the default grid of one CTA per SM, 1 on a larger grid), each with its own SMEM operands, mbarrier and 128 TMEM
+    columns. Work items are (selected request, layer, head), grid-strided in request order over
+    `active_request_indices` (group g of CTA c starts at item c + g x grid): without `num_active` a group stops at the
+    first -1 it reads (Mamba-2: the list has a full -1 suffix), with it the walk covers num_active entries and skips -1
+    entries (GDN). A CTA with no work allocates no TMEM and exits, so a step that publishes nothing costs one launch,
+    and the cost otherwise scales with the selected requests. One item:
       1. every load at once (one memory round trip after the metadata): the thread's 64 checkpoint values (row v, keys
          k0 .. k0 + 63: the TMEM drain's layout), its 6 + 3 16-B chunks of the 16 K / U ring entries (3 rows each)
          with the g of each U chunk's entry, and its conv-window chunks;
       2. the fold's operands -> SMEM in CuTe's UMMA layouts (MN-major, 128-B swizzle): B = the K rows as stored,
          A = w_s U rounded once to FP16 (the decode fold's operand, GdpStages._build_d; an FP32 state adds the FP16 lo
          part, the decode's fold_split), zero rows past j = 3 m;
-      3. warp 0 issues the fold on the tensor cores, one tcgen05 MMA M64 N128 K16 per needed step (CuTe's
+      3. the group's warp 0 issues the fold on the tensor cores, one tcgen05 MMA M64 N128 K16 per needed step (CuTe's
          MmaF16BF16Op, A and B from SMEM, FP32 accumulator in 128 TMEM columns; FP32 state: a second pass with the lo
-         part), committed to an mbarrier; every thread drains its row (tcgen05.ld 16x32bx2), forms
+         part), committed to the group's mbarrier; every thread drains its row (tcgen05.ld 16x32bx2), forms
          exp(g[m-1]) S_0 + acc in FP32 and rounds it once to the state's dtype (gdp_conv_replay's flush rounding:
          stochastic_rounding="shared_value", one shared random value, or to nearest; FP32 stored as is); m = 0 stores
          the loaded bytes;
-      4. the conv window copy: every thread loads its rows in step 1, a CTA barrier follows (on every path, m = 0
+      4. the conv window copy: every thread loads its rows in step 1, the group's barrier follows (on every path, m = 0
          included), and the stores come after it, so dst == src is safe (the barrier orders the threads' loads before
          any thread's stores).
     The decode flush folds the same operands on tcgen05 inside the warp-specialized replay pipeline (A in TMEM, per
@@ -90,12 +97,13 @@ class MaterializeKernel(GdpStages):
 
     Compile-time: heads H, ring slots R, ring layout, state dtype, conv-state rows R_c, null_block_id
     (GdpStages.live_min: slots <= null_block_id are padding, as in the replay kernels), stochastic_rounding (bool: the
-    decode flush's shared_value SR), has_num_active (a num_active device scalar bounds the walk) and the grid."""
+    decode flush's shared_value SR), has_num_active (a num_active device scalar bounds the walk), the grid and the
+    groups per CTA."""
 
     def __init__(self, *, heads: int, ring_slots: int, ring_layout: str, state_dtype: str, conv_rows: int,
                  null_block_id: int, stochastic_rounding: bool, has_num_active: bool, grid_ctas: int,
-                 ctas_per_sm: int = 1):
-        self.ctas_per_sm = ctas_per_sm
+                 ctas_per_sm: int = 1, groups: int = 1):
+        self.ctas_per_sm, self.groups = ctas_per_sm, groups
         self.heads, self.ring_slots, self.ring_layout = heads, ring_slots, ring_layout
         self.state_dtype = state_dtype
         self.conv_rows, self.null_block_id, self.grid_ctas = conv_rows, null_block_id, grid_ctas
@@ -136,19 +144,21 @@ class MaterializeKernel(GdpStages):
         tables = (state_ptrs, state_strides, k_ptrs, k_strides, u_ptrs, u_strides, g_ptrs, g_strides, conv_ptrs,
                   conv_strides)
         tiled_mma = self._fold_mma()
-        a_layout = sm100_utils.make_smem_layout_a(tiled_mma, (DV, DK, _K_ROWS), Float16, 1)
-        b_layout = sm100_utils.make_smem_layout_b(tiled_mma, (DV, DK, _K_ROWS), Float16, 1)
+        # one operand stage per group
+        a_layout = sm100_utils.make_smem_layout_a(tiled_mma, (DV, DK, _K_ROWS), Float16, self.groups)
+        b_layout = sm100_utils.make_smem_layout_b(tiled_mma, (DV, DK, _K_ROWS), Float16, self.groups)
         # _operand_address applies the 128-B swizzle (FP16 MN-major with MN >= 64: CuTe's SW128 atom)
         assert str(a_layout.inner) == str(b_layout.inner) == str(cute.make_swizzle(3, 4, 3)), (a_layout, b_layout)
-        # A grid of more than one CTA per SM (max_ctas) takes the register bound for SLOTS_PER_SM (4) resident CTAs (the
-        # TMEM budget, 4 x 128 columns), so up to 4 x SMs CTAs run in one wave; the default grid (one per SM) takes none
-        # and so spills nothing. preferred_smem_carveout -1 keeps the driver's default carveout and spares the DSL a
-        # device query at compile time (it reads the SM's shared memory size for min_blocks_per_mp > 1 otherwise).
+        # A grid of more than one CTA per SM (max_ctas; one group per CTA) takes the register bound for SLOTS_PER_SM (4)
+        # resident CTAs (the TMEM budget, 4 x 128 columns), so up to 4 x SMs CTAs run in one wave; the default grid (one
+        # CTA of GROUPS groups per SM) takes none. preferred_smem_carveout -1 keeps the driver's default carveout and
+        # spares the DSL a device query at compile time (it reads the SM's shared memory size for min_blocks_per_mp > 1
+        # otherwise).
         bound = dict(min_blocks_per_mp=SLOTS_PER_SM, preferred_smem_carveout=-1) if self.ctas_per_sm > 1 else {}
         self.kernel(*tables, src_slots, dst_slots, ring_start, prefix_len, active, num_active, bank, seed, layers,
                     batch,
-                    tiled_mma, a_layout, b_layout).launch(grid=(self.grid_ctas, 1, 1), block=(THREADS, 1, 1),
-                                                          stream=stream, **bound)
+                    tiled_mma, a_layout, b_layout).launch(grid=(self.grid_ctas, 1, 1),
+                                                          block=(THREADS * self.groups, 1, 1), stream=stream, **bound)
 
     @cute.jit
     def _table(self, ptrs, strides, layer):
@@ -173,9 +183,13 @@ class MaterializeKernel(GdpStages):
                active: cute.Pointer, num_active: cute.Pointer, bank: cute.Pointer, seed: cute.Pointer,
                layers: Int32, batch: Int32, tiled_mma: cute.TiledMma, a_layout: cute.ComposedLayout,
                b_layout: cute.ComposedLayout):
-        tidx, _, _ = cute.arch.thread_idx()
+        cta_tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
-        warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
+        cta_warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
+        # the thread's group (one item at a time) and its index / warp in the group (a group's warps are 4 g .. 4 g + 3,
+        # so warp w of a group reaches TMEM lanes 32 w .. 32 w + 31, as in a 128-thread CTA)
+        group = cta_warp // (THREADS // 32)
+        tidx, warp_idx = cta_tidx % THREADS, cta_warp % (THREADS // 32)
         smem = utils.SmemAllocator()
         sA = smem.allocate_tensor(Float16, a_layout.outer, byte_alignment=1024, swizzle=a_layout.inner)
         sB = smem.allocate_tensor(Float16, b_layout.outer, byte_alignment=1024, swizzle=b_layout.inner)
@@ -183,7 +197,7 @@ class MaterializeKernel(GdpStages):
         if cutlass.const_expr(self.fold_split):
             # FP32 state: the A operand's FP16 lo part (the decode flush's fold_split, GdpStages)
             sA_lo = smem.allocate_tensor(Float16, a_layout.outer, byte_alignment=1024, swizzle=a_layout.inner)
-        mbar = smem.allocate_tensor(cutlass.Int64, cute.make_layout(1), byte_alignment=8)
+        mbar = smem.allocate_tensor(cutlass.Int64, cute.make_layout(self.groups), byte_alignment=8)
         tmem_holder = smem.allocate_tensor(Int32, cute.make_layout(1), byte_alignment=4)
         units = layers * self.heads
         walk = batch
@@ -191,21 +205,29 @@ class MaterializeKernel(GdpStages):
             walk = Int32(gmem_scalar(Int32, num_active.toint(), 4)[0])
             walk = cutlass.select_(walk > batch, batch, cutlass.select_(walk < 0, Int32(0), walk))
         total = walk * units
-        work = bidx
-        request = self._request_of(active, work, units, total)
-        # TMEM (128 FP32 columns: the accumulator) only for a CTA with work: an empty call allocates nothing
-        busy = work < total
+        # group 0's first work unit is the CTA's smallest, so the CTA has work iff group 0 has
+        request = self._request_of(active, bidx, units, total)
+        # TMEM (128 FP32 columns per group: the accumulators) only for a CTA with work: an empty call allocates nothing
+        busy = bidx < total
         if cutlass.const_expr(not self.has_num_active):
             busy = request >= 0
         if busy:
-            if warp_idx == 0:
-                cute.arch.alloc_tmem(_TMEM_COLS, tmem_holder.iterator)
+            work = bidx + group * self.grid_ctas
+            request = self._request_of(active, work, units, total)
+            if cta_warp == 0:
+                cute.arch.alloc_tmem(self.tmem_cols, tmem_holder.iterator)
+                # at once, as the decode kernels do: while a CTA holds the allocation permit, no other CTA on the SM
+                # can allocate (CTAs of a grid above the SM count would otherwise run one at a time)
+                cute.arch.relinquish_tmem_alloc_permit()
                 with cute.arch.elect_one():
-                    cute.arch.mbarrier_init(mbar.iterator, 1)
+                    for g in cutlass.range_constexpr(self.groups):
+                        cute.arch.mbarrier_init(mbar.iterator + g, 1)
             cute.arch.mbarrier_init_fence()
             cute.arch.sync_threads()
             tmem = cute.arch.retrieve_tmem_ptr(Float32, 16, tmem_holder.iterator)
-            acc = cute.make_tensor(tmem, tiled_mma.make_fragment_C(tiled_mma.partition_shape_C((DV, DK))).layout)
+            acc = cute.make_tensor(cute.make_ptr(Float32, tmem.toint() + group * _TMEM_COLS, cute.AddressSpace.tmem,
+                                                 assumed_align=16),
+                                   tiled_mma.make_fragment_C(tiled_mma.partition_shape_C((DV, DK))).layout)
             phase = Int32(0)
             while work < total:
                 if request >= 0:
@@ -223,21 +245,32 @@ class MaterializeKernel(GdpStages):
                         tables = (state_ptrs, state_strides, k_ptrs, k_strides, u_ptrs, u_strides, g_ptrs, g_strides,
                                   conv_ptrs, conv_strides)
                         phase = self._item(tables, layer, head, src, dst, m, ring_pos, seed, tidx, warp_idx,
-                                           (sA, sA_lo, sB), mbar, tiled_mma, acc, phase)
+                                           (sA, sA_lo, sB), group, mbar.iterator + group, tiled_mma, acc, phase)
                 # Mamba-2's walk ends at the first -1 (a full -1 suffix follows); with num_active, GDN's skips it
                 stop = request < 0
                 if cutlass.const_expr(self.has_num_active):
                     stop = Boolean(False)
-                work = cutlass.select_(stop, total, work + self.grid_ctas)
+                work = cutlass.select_(stop, total, work + self.grid_ctas * self.groups)
                 request = self._request_of(active, work, units, total)
-            if warp_idx == 0:
-                cute.arch.relinquish_tmem_alloc_permit()
-                cute.arch.dealloc_tmem(tmem, _TMEM_COLS)
+            cute.arch.sync_threads()                    # every group done with its TMEM columns
+            if cta_warp == 0:
+                cute.arch.dealloc_tmem(tmem, self.tmem_cols)
+
+    @property
+    def tmem_cols(self):
+        """The CTA's TMEM allocation: 128 columns per group, rounded up to a power of 2 (the allocation unit)."""
+        return 1 << (_TMEM_COLS * self.groups - 1).bit_length()
 
     @cute.jit
-    def _item(self, tables, layer, head, src, dst, m, ring_pos, seed, tidx, warp_idx, operands, mbar, tiled_mma, acc,
-              phase):
-        """One (request, layer, head) item: the published state and the head's conv window copy. Returns the
+    def _group_sync(self, group):
+        """The group's barrier (named barrier 1 + group, 128 threads): the groups run their items independently."""
+        cute.arch.barrier(barrier_id=1 + group, number_of_threads=THREADS)
+
+    @cute.jit
+    def _item(self, tables, layer, head, src, dst, m, ring_pos, seed, tidx, warp_idx, operands, group, mbar,
+              tiled_mma, acc, phase):
+        """One (request, layer, head) item of the thread's group (tidx, warp_idx: in the group; the operands' stage
+        `group`; mbar: the group's mbarrier): the published state and the head's conv window copy. Returns the
         mbarrier phase for the next item."""
         state_ptrs, state_strides, k_ptrs, k_strides, u_ptrs, u_strides, g_ptrs, g_strides, conv_ptrs, conv_strides \
             = tables
@@ -288,7 +321,7 @@ class MaterializeKernel(GdpStages):
             for i in cutlass.range_constexpr(_K_CHUNKS_PER_THREAD):
                 chunk = tidx + i * THREADS
                 row = chunk // (DK // 8)
-                sstore(self._operand_address(sB, (chunk % (DK // 8)) * 8, row),
+                sstore(self._operand_address(sB, (chunk % (DK // 8)) * 8, row, group),
                        [cutlass.select_(row < m * NU, w, zero) for w in k_words[i]])
             for i in cutlass.range_constexpr(_U_CHUNKS_PER_THREAD):
                 chunk = tidx + i * THREADS
@@ -300,30 +333,31 @@ class MaterializeKernel(GdpStages):
                 product = cute.recast_tensor(raw, Float16).load().to(Float32) * weight
                 hi = cute.make_rmem_tensor(cute.make_layout(8), Float16)
                 hi.store(product.to(Float16))
-                cute.autovec_copy(hi, self._operand_tensor(sA, (chunk % (DV // 8)) * 8, row))
+                cute.autovec_copy(hi, self._operand_tensor(sA, (chunk % (DV // 8)) * 8, row, group))
                 if cutlass.const_expr(self.fold_split):
                     lo = cute.make_rmem_tensor(cute.make_layout(8), Float16)
                     lo.store((product - hi.load().to(Float32)).to(Float16))
-                    cute.autovec_copy(lo, self._operand_tensor(sA_lo, (chunk % (DV // 8)) * 8, row))
+                    cute.autovec_copy(lo, self._operand_tensor(sA_lo, (chunk % (DV // 8)) * 8, row, group))
             cute.arch.fence_view_async_shared()          # the operands -> the tensor core's async proxy
-            cute.arch.sync_threads()
+            self._group_sync(group)
             if warp_idx == 0:
                 mma = _private_copy(tiled_mma)
                 tCrA, tCrB = mma.make_fragment_A(sA), mma.make_fragment_B(sB)
                 for k_block in cutlass.range_constexpr(_K_ROWS // 16):
                     if k_block * 16 < m * NU:                         # K16 steps past row 3 m add only zeros
                         mma.set(tcgen05.Field.ACCUMULATE, k_block > 0)
-                        cute.gemm(mma, acc, tCrA[None, None, k_block, 0], tCrB[None, None, k_block, 0], acc)
+                        cute.gemm(mma, acc, tCrA[None, None, k_block, group], tCrB[None, None, k_block, group], acc)
                 if cutlass.const_expr(self.fold_split):
                     # FP32 state: the second pass, acc += A_lo B (GdpStages._issue_fold_half_lo's role)
                     tCrA_lo = mma.make_fragment_A(sA_lo)
                     mma.set(tcgen05.Field.ACCUMULATE, True)
                     for k_block in cutlass.range_constexpr(_K_ROWS // 16):
                         if k_block * 16 < m * NU:
-                            cute.gemm(mma, acc, tCrA_lo[None, None, k_block, 0], tCrB[None, None, k_block, 0], acc)
+                            cute.gemm(mma, acc, tCrA_lo[None, None, k_block, group], tCrB[None, None, k_block, group],
+                                      acc)
                 with cute.arch.elect_one():
-                    tcgen05.commit(mbar.iterator)
-            cute.arch.mbarrier_wait(mbar.iterator, phase)
+                    tcgen05.commit(mbar)
+            cute.arch.mbarrier_wait(mbar, phase)
             U.fence_after_sync()           # the MMA's TMEM writes before the drain's tcgen05.ld (as the decode)
             phase = phase ^ 1
             # ---- 3. drain (row v, 64 keys per thread), S_m = exp(g[m-1]) S_0 + acc in FP32, one rounding
@@ -357,30 +391,32 @@ class MaterializeKernel(GdpStages):
                 gstore(state_dst + Int64(16 * q), old[q])
         # ---- 4. the conv window copy: every thread loaded its rows in step 1; this barrier (on every path, also
         # m = 0) orders all of those loads before any thread's stores, so dst == src is safe
-        cute.arch.sync_threads()
+        self._group_sync(group)
         for live, target, words in conv:
             if live:
                 gstore(target, words)
         # TMEM and SMEM reuse by the next item. CuTe has no tcgen05.fence::{before,after}_thread_sync wrapper:
         # FlashInfer's U.fence_before_sync / U.fence_after_sync.
         U.fence_before_sync()
-        cute.arch.sync_threads()
+        self._group_sync(group)
         U.fence_after_sync()
         return phase
 
     @cute.jit
-    def _operand_tensor(self, operand, mn, k):
-        """The 8 MN-consecutive FP16 elements (mn .. mn + 7, k) of an operand as a 16-B aligned SMEM tensor."""
-        return cute.make_tensor(cute.make_ptr(Float16, self._operand_address(operand, mn, k), cute.AddressSpace.smem,
+    def _operand_tensor(self, operand, mn, k, stage):
+        """The 8 MN-consecutive FP16 elements (mn .. mn + 7, k) of an operand's stage as a 16-B aligned SMEM tensor."""
+        return cute.make_tensor(cute.make_ptr(Float16, self._operand_address(operand, mn, k, stage),
+                                              cute.AddressSpace.smem,
                                               assumed_align=16), cute.make_layout(8))
 
     @cute.jit
-    def _operand_address(self, operand, mn, k):
-        """SMEM byte address of operand element (mn, k) (k = j, the fold's K index) in its UMMA layout (MN-major,
+    def _operand_address(self, operand, mn, k, stage):
+        """SMEM byte address of operand element (mn, k) (k = j, the fold's K index) of stage `stage` (a group's) in its
+        UMMA layout (MN-major,
         128-B swizzle): the outer layout's offset, then the swizzle as a byte-address XOR (Swizzle<3,4,3> of the
         1024-B aligned buffer, as GdpStages applies it to its swizzled tiles). A 16-B chunk of 8 MN-consecutive
         elements at an 8-aligned mn stays contiguous under the swizzle."""
-        raw = operand.iterator.toint() + operand.layout(((mn, k % 16), 0, k // 16, 0)) * 2
+        raw = operand.iterator.toint() + operand.layout(((mn, k % 16), 0, k // 16, stage)) * 2
         byte_swizzle = cute.make_composed_layout(cute.make_swizzle(3, 4, 3), 0, cute.make_layout(1 << 18))
         return Int32(byte_swizzle(raw))
 
@@ -420,7 +456,7 @@ class MaterializeKernel(GdpStages):
         (rows (position + i) mod R_c of line src, history rows of the source's conv ring), destined for rows i of line
         dst, over the head's 88 16-B chunks of 8 channels per row (264, at most 3 per thread; position >= 0, a
         constant-divisor modulo). Returns [(live, destination address, loaded words)]. Every access to the head's
-        channels stays in this CTA, and the item's barrier before the stores orders every thread's loads before any
+        channels stays in this group, and the item's barrier before the stores orders every thread's loads before any
         thread's stores, so dst == src is safe. Plain global
         loads (ops.gload, from an in-bounds address for every thread), not a predicated inline-asm load: an asm
         without side effects or a memory clobber could legally sink past the barrier."""
@@ -641,9 +677,10 @@ def gdp_conv_replay_materialize(
     stochastic_rounding,
     whether num_active is given, max_ctas (the grid; default one CTA per SM: 148 on a B200; any grid computes every
     selected item). The grid is independent of B, L and H, so it is not a recompile trigger. One CTA per SM by default
-    because every CTA of a kernel that can allocate TMEM costs launch time even if it exits at once; a larger grid (up
-    to 4 per SM: a build with a register bound for 4 resident CTAs) raises the throughput of calls that publish many
-    requests.
+    because every CTA of a kernel that can allocate TMEM costs launch time even if it exits at once; that CTA runs
+    GROUPS (3) items at a time, one per 128-thread group, for the throughput of calls that publish many requests. A
+    grid above the SM count runs one item per CTA (up to 4 CTAs per SM: a build with a register bound for 4 resident
+    CTAs).
 
     hist_layout is the layout of the source history buffers: the one every gdp_conv_replay call on them passes.
 
@@ -711,15 +748,17 @@ def gdp_conv_replay_materialize(
     # batch size; CTAs past the work exit at once.
     grid = max(1, int(max_ctas) if max_ctas else sms)
     ctas_per_sm = SLOTS_PER_SM if grid > sms else 1
+    groups = GROUPS if grid <= sms else 1        # several items per CTA on a grid of at most one CTA per SM
     key = (capability, heads, R, hist_layout, dtype_name, conv_rows, null_block_id, stochastic,
-           num_active is not None, grid, ctas_per_sm)
+           num_active is not None, grid, ctas_per_sm, groups)
     args = _args(tables, src_slots, dst_slots, ring_start, replay_prefix_len, active_request_indices,
                  num_active if num_active is not None else ring_start, hist_bank if banked else ring_start,
                  seed if stochastic else ring_start)
     if key not in _COMPILED:
         kernel = MaterializeKernel(heads=heads, ring_slots=R, ring_layout=hist_layout, state_dtype=dtype_name,
                                    conv_rows=conv_rows, null_block_id=null_block_id, stochastic_rounding=stochastic,
-                                   has_num_active=num_active is not None, grid_ctas=grid, ctas_per_sm=ctas_per_sm)
+                                   has_num_active=num_active is not None, grid_ctas=grid, ctas_per_sm=ctas_per_sm,
+                                   groups=groups)
         _COMPILED[key] = compile_kernel(kernel, compile_arch(capability), *args, Int32(layers), Int32(batch),
                                         stream_of(device), tvm_ffi=False, cache_key=("materialize", key))
     _COMPILED[key](*args, Int32(layers), Int32(batch), stream_of(device))

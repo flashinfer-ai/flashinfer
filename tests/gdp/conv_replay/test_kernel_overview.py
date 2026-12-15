@@ -405,8 +405,8 @@ def _fused(tokens, ring, rows, **kw):
 
 
 def test_s6_fused_knobs_and_defaults():
-    # S6: 19 knobs and the defaults the page lists.
-    assert len(FusedConvGdpKernel.KNOBS) == 19
+    # S6: 23 knobs and the defaults the page lists.
+    assert len(FusedConvGdpKernel.KNOBS) == 23
     k = FusedConvGdpKernel
     assert (
         k.fused_prewait_history_max_waves,
@@ -421,7 +421,7 @@ def test_s6_fused_knobs_and_defaults():
         k.fused_kq_conv_unmasked_full_window is None
         and frozenset({3}) == k.KQ_UNMASKED_FULL_WINDOW_OFF_T
     )
-    assert k.fused_unified_history_staging is None
+    assert k.fused_unified_history_staging is None and k.fused_v_addr == "item_start"
     others = k.KNOBS - {
         "fused_prewait_history_max_waves",
         "fused_conv_engine",
@@ -429,6 +429,7 @@ def test_s6_fused_knobs_and_defaults():
         "fused_kq_conv_pingpong",
         "fused_kq_conv_unmasked_full_window",
         "fused_unified_history_staging",
+        "fused_v_addr",
     }
     assert all(getattr(k, name) is False for name in others), others
     assert k.column_inverse and k.raw_gates

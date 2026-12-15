@@ -13,7 +13,8 @@ import torch
 
 pytestmark = [
     pytest.mark.skipif(
-        not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
+        not torch.cuda.is_available()
+        or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
         reason="needs an sm_100 / sm_103 GPU",
     ),
     pytest.mark.skipif(

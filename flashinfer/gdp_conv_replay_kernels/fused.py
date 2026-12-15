@@ -63,6 +63,7 @@ import torch
 from cutlass import BFloat16, Boolean, Float16, Float32, Int32, Int64, Uint32
 from cutlass.cute.nvgpu import cpasync
 
+from ._ptx import opaque
 from ._umma import U
 
 from .conv_math import (C_HEAD, CONV_POS_OFFSET, DK, DV, NU, SILU_MODES, WIDTH, butterfly_sums, conv_taps, k_run,
@@ -169,13 +170,30 @@ class FusedConvGdpKernel(GdpStages):
     # comment: where and why).
     fused_ptxas_o2 = False
     PTXAS_O2_MIN_DSL = (4, 8)
+    # Live-range forms for the DSL 4.8 compiler (NVVM 13.4), on CuTe DSL >= LIVE_RANGE_FORMS_MIN_DSL only (older DSLs
+    # build the base form either way). Same outputs. At the 80-register cap NVVM 13.4 keeps values live that the DSL 4.6
+    # compiler recomputed late, and ptxas spills; which form spills least (and keeps ptxas's uniform datapath) depends
+    # on the knob set, so the dispatch tables choose them per cell:
+    fused_k_ring_addr_per_store = False  # the K / Q conv's K-ring store addresses formed at each store from opaque
+    #                                      row / offset terms (`_k_ring_store_addr`) instead of one lane base
+    fused_flush_parity_at_wait = False   # the math item's flush-count parity re-derived at its two waits
+    #                                      (GdpStages.flush_parity_at_wait)
+    fused_v_addr = "item_start"          # where the solve's V views take their SMEM address: "item_start" |
+    #                                      "warp_uniform" | "solve" (GdpStages.v_addr_form)
+    fused_v_weights_wait_late = False    # W1's V conv waits for its weight cp.async group (and syncs the warp)
+    #                                      after the v_full wait and the first raw-row load instead of before: NVVM 13.4
+    #                                      code otherwise lets ptxas issue the conv-state tap loads after that wait, so
+    #                                      their latency no longer overlaps it (T2 B1)
+    LIVE_RANGE_FORMS_MIN_DSL = (4, 8)
     KNOBS = frozenset({
         "fused_kq_conv_unroll", "fused_kq_conv_pingpong", "fused_kq_conv_unmasked_full_window", "fused_conv_engine",
         "fused_conv_weight_lane_offset", "fused_v_conv_32_lanes", "fused_v_conv_unmasked_store",
         "fused_first_item_early", "fused_gate_params_with_logits", "fused_prewait_history_max_waves",
         "fused_prewait_history_on_math_warp", "fused_state_evict_first", "fused_next_item_tap_l2_prefetch",
         "fused_gate_tables_on_math_warp", "fused_unified_history_staging", "fused_inverse_branchless_select",
-        "fused_k_ring_store_after_inverse", "fused_u_pad_constant_copy", "fused_ptxas_o2"})
+        "fused_k_ring_store_after_inverse", "fused_u_pad_constant_copy", "fused_ptxas_o2",
+        "fused_k_ring_addr_per_store", "fused_flush_parity_at_wait", "fused_v_addr",
+        "fused_v_weights_wait_late"})
     @property
     def ptxas_options(self):
         """The compile's extra ptxas options (host.compile_ffi): "-O2" with fused_ptxas_o2 on CuTe DSL >=
@@ -230,6 +248,7 @@ class FusedConvGdpKernel(GdpStages):
         assert isinstance(self.fused_first_item_early, bool), knobs
         assert self.fused_conv_engine in ("smem_staged", "registers"), knobs
         assert isinstance(self.fused_ptxas_o2, bool), knobs
+        assert self.fused_v_addr in ("item_start", "warp_uniform", "solve"), knobs
         self.ring_slots, self.write_diagnostic_fp32_u = ring_slots, write_diagnostic_fp32_u
         # T: the GDP stages' layouts of the replay GDP at the same T (the compact panel at T <= 4).
         self.tokens = tokens
@@ -246,6 +265,12 @@ class FusedConvGdpKernel(GdpStages):
         self.w0_builds_gate_tables = not self.fused_gate_tables_on_math_warp
         self.k_after_inverse = bool(self.fused_k_ring_store_after_inverse)
         self.u_pad_literal = bool(self.fused_u_pad_constant_copy)
+        # The live-range forms (CuTe DSL >= LIVE_RANGE_FORMS_MIN_DSL; the base forms below it).
+        forms = dsl_version() >= self.LIVE_RANGE_FORMS_MIN_DSL
+        self.k_ring_addr_per_store = forms and bool(self.fused_k_ring_addr_per_store)
+        self.flush_parity_at_wait = forms and bool(self.fused_flush_parity_at_wait)
+        self.v_addr_form = self.fused_v_addr if forms else "item_start"
+        self.v_weights_wait_late = forms and bool(self.fused_v_weights_wait_late)
         self.heads, self.x_pitch, self.conv_rows = heads, x_pitch, conv_rows
         # Pool slot strides (elements; host.slot_stride, None = dense; compile-time): the conv-state line in bytes
         # (dense: R_c * 704 H * 2) and the K ring slot for the hand-written K-ring
@@ -284,6 +309,21 @@ class FusedConvGdpKernel(GdpStages):
             return ctx["k_ring"].iterator.toint() + (Int64(slot) * self.heads + head_idx) * (R * 768)
         return ctx["k_ring"].iterator.toint() + Int64(slot) * Int64(2 * self.k_slot_stride) \
             + Int64(head_idx) * (R * 768)
+
+    def _k_ring_store_addr(self, k_ring_addr, ring_slot):
+        """Byte address of this lane's 16 B in K ring [slot, head_idx, ring_slot]. k_ring_addr_per_store: formed here
+        from opaque() row / offset terms, so NVVM 13.4 (DSL 4.8) can neither hoist one 64-bit address out of the
+        unrolled token steps and keep it live through all of them, nor hoist its parts (base + lane offset, the
+        widened head index)."""
+        if cutlass.const_expr(self.k_ring_addr_per_store):
+            R = self.ring_slots
+            base, slot, head_idx, lane_offset = k_ring_addr
+            if self.k_slot_stride is None:
+                head_addr = base + Int64(opaque(slot) * self.heads + head_idx) * (R * 768)
+            else:
+                head_addr = base + Int64(opaque(slot)) * Int64(2 * self.k_slot_stride) + Int64(head_idx) * (R * 768)
+            return head_addr + Int64(opaque(lane_offset + ring_slot * 768))
+        return k_ring_addr + Int64(ring_slot) * 768
 
     def _conv_ring_row(self, row0, offset):
         """Row (row0 + offset) mod R_c for row0, offset in [0, R_c) (one conditional subtract)."""
@@ -622,7 +662,13 @@ class FusedConvGdpKernel(GdpStages):
         qk_scale = sel(vector == 0, ctx["scale"], Float32(1.0), Float32)
         window_slot0 = self._append_slot0(base, hist_len, ctx["flush_min"])
         published = self._k_published(base, hist_len, valid_len)
-        k_ring_addr = self._k_ring_head_addr(ctx, slot, head_idx) + Int64((vector - 1) * 256 + 2 * 8 * segment)
+        # This lane's K-ring store base (its byte offset in a 768-B row added): the Int64 address of K ring
+        # [slot, head_idx, 0] + offset, or with k_ring_addr_per_store the terms `_k_ring_store_addr` forms each store's
+        # address from.
+        if cutlass.const_expr(self.k_ring_addr_per_store):
+            k_ring_addr = (ctx["k_ring"].iterator.toint(), slot, head_idx, (vector - 1) * 256 + 2 * 8 * segment)
+        else:
+            k_ring_addr = self._k_ring_head_addr(ctx, slot, head_idx) + Int64((vector - 1) * 256 + 2 * 8 * segment)
         if cutlass.const_expr(self.conv_rows < self.tokens + WIDTH - 1):
             # x_{T-1}'s conv-state row is tap 0's (R_c = T + 2): every lane's tap loads precede the stores below.
             cute.arch.sync_warp()
@@ -689,14 +735,14 @@ class FusedConvGdpKernel(GdpStages):
                                       taps[3])
                     if cutlass.const_expr(not self.banked):
                         if (vector > 0) & (window_slot0 + token >= R):
-                            gstore(k_ring_addr + Int64(window_slot0 + token - R) * 768, packed)
+                            gstore(self._k_ring_store_addr(k_ring_addr, window_slot0 + token - R), packed)
             else:
                 gstore(state_addr + Int64(self._conv_ring_row(conv_row0, token)) * state_row_bytes,
                                   taps[3])
                 # (banked: W0's TMA publishes every K row of a full window; nothing wraps.)
                 if cutlass.const_expr(not self.banked):
                     if (vector > 0) & (window_slot0 + token >= R):
-                        gstore(k_ring_addr + Int64(window_slot0 + token - R) * 768, packed)
+                        gstore(self._k_ring_store_addr(k_ring_addr, window_slot0 + token - R), packed)
         else:
             if token < valid_len:
                 gstore(state_addr + Int64(self._conv_ring_row(conv_row0, token)) * state_row_bytes,
@@ -704,11 +750,11 @@ class FusedConvGdpKernel(GdpStages):
                 ring_slot = window_slot0 + token
                 if cutlass.const_expr(self.banked):
                     if (vector > 0) & sel(published, Boolean(False), Boolean(True), Boolean):
-                        gstore(k_ring_addr + Int64(ring_slot) * 768, packed)
+                        gstore(self._k_ring_store_addr(k_ring_addr, ring_slot), packed)
                 else:
                     if (vector > 0) & sel(published, ring_slot >= R, True, Boolean):
                         ring_slot = sel(ring_slot >= R, ring_slot - R, ring_slot, Int32)
-                        gstore(k_ring_addr + Int64(ring_slot) * 768, packed)
+                        gstore(self._k_ring_store_addr(k_ring_addr, ring_slot), packed)
         # The next token's taps: the window moves 2 tokens (raw rows t + 1, t + 2, read before any half-warp
         # overwrites its row below).
         if step < (self.tokens + 1) // 2 - 1:
@@ -779,9 +825,10 @@ class FusedConvGdpKernel(GdpStages):
         panel_addr = Int32(ctx["sPanel"].iterator.toint())
         self._stage_v_weights(ctx, head_idx, lane, panel_addr)
         cute.arch.cp_async_commit_group()
-        cute.arch.cp_async_wait_group(0)
-        # Every lane staged weight quads other lanes read.
-        cute.arch.sync_warp()
+        if cutlass.const_expr(not self.v_weights_wait_late):
+            cute.arch.cp_async_wait_group(0)
+            # Every lane staged weight quads other lanes read.
+            cute.arch.sync_warp()
         row0 = lane // 8
         cute.arch.mbarrier_wait(ctx["v_full"], phase)
         U.fence_after_sync()
@@ -789,6 +836,9 @@ class FusedConvGdpKernel(GdpStages):
             words = sload(raw_addr + row0 * 128 + (chunk ^ ((row0 & 7) << 4)), 4)
             for word in cutlass.range_constexpr(4):
                 window[3, word] = words[word]
+        if cutlass.const_expr(self.v_weights_wait_late):
+            cute.arch.cp_async_wait_group(0)
+            cute.arch.sync_warp()
         weights = cute.make_rmem_tensor((16,), Uint32)
         weights.fill(0)
         if active:
@@ -867,13 +917,17 @@ class FusedConvGdpKernel(GdpStages):
         panel_addr = Int32(ctx["sPanel"].iterator.toint())
         self._stage_v_weights(ctx, head_idx, lane, panel_addr)
         cute.arch.cp_async_commit_group()
-        cute.arch.cp_async_wait_group(0)
-        # Every lane staged weight quads other lanes read.
-        cute.arch.sync_warp()
+        if cutlass.const_expr(not self.v_weights_wait_late):
+            cute.arch.cp_async_wait_group(0)
+            # Every lane staged weight quads other lanes read.
+            cute.arch.sync_warp()
         cute.arch.mbarrier_wait(ctx["v_full"], phase)
         U.fence_after_sync()
         for word in cutlass.range_constexpr(3):
             window[3, word] = sload(raw_addr + word * 128 + (chunk ^ ((word & 7) << 4)) + in_chunk, 1)[0]
+        if cutlass.const_expr(self.v_weights_wait_late):
+            cute.arch.cp_async_wait_group(0)
+            cute.arch.sync_warp()
         # Channel 2 w + h: quad 32 w + lane, words 2 h, 2 h + 1 (taps 0 / 1, 2 / 3).
         weights = []
         for word in cutlass.range_constexpr(3):
@@ -1241,9 +1295,15 @@ class FusedConvGdpKernel(GdpStages):
                 flush = item_hist_len >= flush_min
                 if slot >= self.live_min:
                     phase = cursor & 1
-                    flush_phase = (cursor >> 1) & 1
-                    self._math_item(ctx, flush, batch_idx, head_idx, slot, item_base, item_hist_len, item_valid_len,
-                                    tid, phase, flush_phase, (conv_line, pos), seed_word=seed_word)
+                    if cutlass.const_expr(self.flush_parity_at_wait):
+                        self._math_item(ctx, flush, batch_idx, head_idx, slot, item_base, item_hist_len,
+                                        item_valid_len, tid, phase, None, (conv_line, pos), seed_word=seed_word,
+                                        cursor=cursor)
+                    else:
+                        flush_phase = (cursor >> 1) & 1
+                        self._math_item(ctx, flush, batch_idx, head_idx, slot, item_base, item_hist_len,
+                                        item_valid_len, tid, phase, flush_phase, (conv_line, pos),
+                                        seed_word=seed_word)
                 else:
                     if cutlass.const_expr(self.zero_inactive_out):
                         # A padding item's output rows are stored as +0.

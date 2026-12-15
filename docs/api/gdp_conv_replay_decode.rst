@@ -428,8 +428,9 @@ separate pair in several windows. A candidate that draws less power and so runs 
 - The checkpoint is FP16 by default. BF16 trades precision (8 vs 11 significant bits) for range, and FP32 is the
   accuracy-first option at about 2x the cost.
 - The ``"tanh"`` SiLU saves one special-function operation per channel over the ``"ex2rcp"`` form at no visible accuracy cost.
-- History sizes and conv-state rows default to the minimum the contract needs (``hist_slots``, ``conv_state_rows``); any
-  larger allocation works.
+- History sizes and conv-state rows default to the minimum the contract needs (``hist_slots``, ``conv_state_rows``);
+  larger allocations work up to ``hist_slots(8, hist_layout)`` (banked S 16, canonical R 24) and ``conv_state_rows(8)``
+  (12 rows), the sizes T = 8 needs.
 
 Benchmark
 ---------

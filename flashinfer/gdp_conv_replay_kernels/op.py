@@ -587,7 +587,9 @@ def gdp_conv_replay(
         hash(route)
     except Exception:       # noqa: BLE001 (not tensors / malformed or unhashable options: the full path raises)
         route = None
-    launcher = None if VALIDATE else _LAUNCHERS.get(route)
+    # a failed bank check skips the cache: rank-5 histories can match a banked route (same shape and strides as the
+    # bank-merged view), and the full path raises for them
+    launcher = None if VALIDATE or bank_error is not None else _LAUNCHERS.get(route)
     if launcher is not None:
         result = launcher.launch(x, ab, conv_weight, conv_state, conv_state_indices, gate_params, state, k_hist, u_hist,
                                  g_hist, state_indices, ring_start, hist_len, valid_len, seed, scale, flush_min, out,

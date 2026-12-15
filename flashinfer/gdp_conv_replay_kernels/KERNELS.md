@@ -605,6 +605,18 @@ pool slots, waves, symbols, history layouts) are in README.md.
   DSL >= 4.8 only (`PTXAS_O2_MIN_DSL`; older DSLs build the -O3 kernel). The B200 and B300 tables set it in
   norm-off knob sets (`dispatch._PTXAS_O2`) and in norm-on rows of `dispatch.GATED_NORM_TABLE_SM100` / `_SM103`,
   where a DSL 4.8 spill makes -O3 >= 1 % slower than -O2; the comment there says where and why.
+- Live-range forms, on CuTe DSL >= 4.8 only (`LIVE_RANGE_FORMS_MIN_DSL`; older DSLs build the default form whatever the
+  knob says, so their kernels do not change). DSL 4.8's NVVM keeps some values live from where they are computed to
+  where they are used, which can spill at the fused kernel's 80-register cap; these forms compute them later:
+  - `fused_k_ring_addr_per_store`: W0's K-ring stores form each store's 64-bit address at the store from 32-bit parts,
+    instead of one 64-bit head address kept across the token loop.
+  - `fused_flush_parity_at_wait`: the math warps derive the flush barrier parity from the item cursor at each wait,
+    instead of once at the item start.
+  - `fused_v_addr`: where the math warps select the item's V home (flush or non-flush buffer): `item_start` (default),
+    `warp_uniform` (at the item start, marked warp-uniform so ptxas keeps it in a uniform register) or `solve` (at the
+    solve, from the history length).
+  - `fused_v_weights_wait_late`: W1's V conv waits for its weight copy after the V-full barrier and its first state-row
+    load, so the conv-state tap loads issue before that wait.
 
 ### Separate conv flags (`conv.run_conv` keywords, `dispatch._CONV_*`)
 

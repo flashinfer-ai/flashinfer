@@ -292,6 +292,28 @@ def test_banked_matches_canonical(tokens, batch, fused, wrap, sizes):
                 ), (n, slot, t)
 
 
+def test_banked_rank5_after_warm_call_raises():
+    """Rank-5 [pool, H, 2 S, ...] histories with the banked layout have the shape and strides of a valid call's
+    bank-merged view, so they would match its cached launcher: a warm call must raise like a cold one, with nothing
+    written."""
+    step = make_step(8, 4, seed=5)
+    bank = torch.zeros(4, dtype=torch.int32, device="cuda")
+    banked = to_banked(step, bank)
+    meta = dict(
+        ring_start=step.ring_start, hist_len=step.hist_len, valid_len=step.valid_len
+    )
+    bufs = dict(conv_state=step.conv_state.clone(), state=step.state.clone(), **banked)
+    _run(
+        step, dict(bufs), meta, None, hist_layout="banked", hist_bank=bank
+    )  # warm: the route is cached
+    before = {n: t.clone() for n, t in bufs.items()}
+    with pytest.raises(ValueError, match=r"\[pool, H, 2, S, 3, 128\]"):
+        _run(step, bufs, meta, None, hist_layout="banked", hist_bank=bank, banked=False)
+    torch.cuda.synchronize()
+    for n, t in bufs.items():
+        assert torch.equal(bits(t), bits(before[n])), f"{n} written by a rejected call"
+
+
 def test_banked_input_checks():
     step = make_step(8, 4, seed=3)
     bank = torch.zeros(4, dtype=torch.int32, device="cuda")

@@ -22,7 +22,8 @@ DK, DV, NU = 128, 64, 3
 SCALE = 128**-0.5
 # The GPU tests' skip mark: an sm_100 / sm_103 device.
 GPU = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
     reason="needs an sm_100 / sm_103 GPU",
 )
 # Cases outside the default test tier: conftest.py deselects them unless pytest runs with --full (upstream FlashInfer's
