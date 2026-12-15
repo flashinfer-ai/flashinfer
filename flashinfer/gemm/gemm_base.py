@@ -4145,9 +4145,10 @@ def _create_cutlass_fp4_gemm_module(
                     a_descale = a_descale.view(torch.uint8)
                 if b.dtype == torch.uint8 and b_descale.dtype == torch.float8_e4m3fn:
                     b_descale = b_descale.view(torch.uint8)
-                if alpha is None:
-                    # alpha is optional in mm_fp4, but the C++ op needs a tensor.
-                    alpha = _prepare_alpha_for_launch(None, a.device)
+                # alpha is optional in mm_fp4, but the C++ op needs a float32
+                # tensor of shape [1] on a's device. A host or 0-dim alpha is
+                # moved and reshaped here, as the b12x runner does.
+                alpha = _prepare_alpha_for_launch(alpha, a.device)
                 module.fp4_gemm(
                     a, b.T, a_descale, b_descale.T, alpha, out, workspace_buffer, tactic
                 )

@@ -434,6 +434,36 @@ def test_mm_fp4_cutlass_without_alpha_on_two_streams(monkeypatch, tmp_path):
     _assert_untuned_cutlass_outputs_match(out_a, ref)
 
 
+@pytest.mark.parametrize("flag", [None, "1"])
+def test_mm_fp4_cutlass_with_host_alpha(monkeypatch, tmp_path, flag):
+    # A float32 alpha on the host, or with no dimension, must give the same output
+    # as the same alpha on the GPU. With the flag set, auto on SM12x runs CUTLASS
+    # alone, so the CUTLASS runner must accept such an alpha as b12x does.
+    major, minor = get_compute_capability(torch.device("cuda"))
+    if not mm_fp4.is_backend_supported("cutlass", major * 10 + minor):
+        pytest.skip("No CUTLASS FP4 GEMM on this GPU.")
+    if flag is not None and not is_sm12x_supported(torch.device("cuda")):
+        pytest.skip("The flag narrows auto on SM12x only.")
+    # A fresh AutoTuner (restored by monkeypatch) has an empty cache, so every
+    # call runs the same untuned tactic, and other tests' entries stay.
+    _fresh_autotuner(monkeypatch, tmp_path)
+    if flag is None:
+        monkeypatch.delenv("FLASHINFER_FP4_GEMM_DISABLE_STREAM_K", raising=False)
+    else:
+        monkeypatch.setenv("FLASHINFER_FP4_GEMM_DISABLE_STREAM_K", flag)
+    backend = "cutlass" if flag is None else "auto"
+    m, n, k = 16, 4096, 4096
+    _, _, a_fp4, a_s, b_fp4, b_s, alpha = _nvfp4_operands(m, n, k)
+    alpha = torch.as_tensor(alpha, dtype=torch.float32, device="cuda").reshape(1)
+
+    def run(al):
+        return mm_fp4(a_fp4, b_fp4.T, a_s, b_s.T, al, torch.bfloat16, backend=backend)
+
+    ref = run(alpha)
+    for host_alpha in (alpha.cpu(), alpha.cpu().reshape(())):
+        assert torch.equal(run(host_alpha), ref)
+
+
 @pytest.mark.parametrize(
     "n, k, match",
     [(65, 4096, "N to be a multiple of 8"), (4096, 112, "multiple of 32")],
