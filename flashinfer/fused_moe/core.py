@@ -7234,7 +7234,7 @@ def trtllm_fp8_block_scale_moe(
         enable_pdl,
         tune_max_num_tokens,
         fp8_quantization_type,
-        num_fused_shared_experts if num_fused_shared_experts is not None else 0,
+        _nfse,
         activation_type,
         norm_topk_prob,
         routing_replay_out,
