@@ -175,7 +175,7 @@ class BlackwellHeavilyCompressedAttentionForwardFP8:
         :type is_var_split_kv: bool
         :param is_causal: Whether to apply HCA sparse causal masking
         :type is_causal: bool
-        :param seq_len_q: Sequence length of Q, used for causal visibility
+        :param seq_len_q: Unused; the kernel reads the query length at run time
         :type seq_len_q: int
         :param hca_compress_ratio: Number of raw KV tokens represented by one compressed HCA slot
         :type hca_compress_ratio: int
@@ -837,6 +837,7 @@ class BlackwellHeavilyCompressedAttentionForwardFP8:
             block_split_kvs,
             sparse_mla_topk_lens,
             window_valid_lens,
+            q_latent.shape[2],
             softmax_scale_log2,
             output_scale,
             attn_sink_unscaled,
@@ -937,6 +938,7 @@ class BlackwellHeavilyCompressedAttentionForwardFP8:
         block_split_kvs: cute.Tensor,
         sparse_mla_topk_lens: cute.Tensor,
         window_valid_lens: cute.Tensor,
+        seq_len_q: cutlass.Int32,
         softmax_scale_log2: cutlass.Float32,
         output_scale: cutlass.Float32,
         attn_sink_unscaled: cute.Tensor,
@@ -1166,6 +1168,7 @@ class BlackwellHeavilyCompressedAttentionForwardFP8:
                     # Construct fixed common/tma_qk/tma_pv params for load_tma
                     tma_common_params = SimpleNamespace(
                         blk_coord=blk_coord,
+                        seq_len_q=seq_len_q,
                         load_q_pipeline=load_q_pipeline,
                         load_k_pipeline=load_k_pipeline,
                         mPT_cmp=mPT_cmp,
@@ -1215,6 +1218,7 @@ class BlackwellHeavilyCompressedAttentionForwardFP8:
                     # Construct fixed common/tma_qk/tma_pv params for load_tma
                     tma_common_params = SimpleNamespace(
                         blk_coord=blk_coord,
+                        seq_len_q=seq_len_q,
                         load_v_pipeline=load_v_pipeline,
                         mPT_cmp=mPT_cmp,
                     )
@@ -1403,10 +1407,10 @@ class BlackwellHeavilyCompressedAttentionForwardFP8:
                             cache_seqs[blk_coord[2]], self.mma_qk_tiler[1]
                         ),
                         K_valid=self.get_effective_hca_k(
-                            sparse_mla_topk_lens, blk_coord
+                            sparse_mla_topk_lens, blk_coord, seq_len_q
                         ),
                         window_valid_len=self.get_window_valid_len(
-                            window_valid_lens, blk_coord
+                            window_valid_lens, blk_coord, seq_len_q
                         ),
                         L=mCL_cmp.shape[1],
                         tmem_ptr=tmem_ptr,
@@ -1491,6 +1495,7 @@ class BlackwellHeavilyCompressedAttentionForwardFP8:
                         # gather4 tensor tree crosses the other copy segment.
                         swa_load_qk_common_params = SimpleNamespace(
                             blk_coord=blk_coord,
+                            seq_len_q=seq_len_q,
                             load_k_pipeline=load_k_pipeline,
                             mWindowIndices=mWindowIndices,
                             swa_load_warp_idx=(warp_idx - self.swa_load_warp_ids[0]),
@@ -1509,6 +1514,7 @@ class BlackwellHeavilyCompressedAttentionForwardFP8:
 
                         swa_load_pv_common_params = SimpleNamespace(
                             blk_coord=blk_coord,
+                            seq_len_q=seq_len_q,
                             load_v_pipeline=load_v_pipeline,
                             mWindowIndices=mWindowIndices,
                             swa_load_warp_idx=(warp_idx - self.swa_load_warp_ids[0]),
@@ -1537,10 +1543,10 @@ class BlackwellHeavilyCompressedAttentionForwardFP8:
                             cache_seqs[blk_coord[2]], self.mma_qk_tiler[1]
                         ),
                         K_valid=self.get_effective_hca_k(
-                            sparse_mla_topk_lens, blk_coord
+                            sparse_mla_topk_lens, blk_coord, seq_len_q
                         ),
                         window_valid_len=self.get_window_valid_len(
-                            window_valid_lens, blk_coord
+                            window_valid_lens, blk_coord, seq_len_q
                         ),
                         L=mCL_cmp.shape[1],
                         tmem_ptr=tmem_ptr,
@@ -1776,22 +1782,26 @@ class BlackwellHeavilyCompressedAttentionForwardFP8:
         self,
         sparse_mla_topk_lens: cute.Tensor,
         blk_coord: cute.Coord,
+        seq_len_q: cutlass.Int32,
     ) -> cutlass.Int32:
-        return sparse_mla_topk_lens[self.get_page_table_row(blk_coord)]
+        return sparse_mla_topk_lens[self.get_page_table_row(blk_coord, seq_len_q)]
 
     @cute.jit
     def get_window_valid_len(
         self,
         window_valid_lens: cute.Tensor,
         blk_coord: cute.Coord,
+        seq_len_q: cutlass.Int32,
     ) -> cutlass.Int32:
-        return window_valid_lens[self.get_page_table_row(blk_coord)]
+        return window_valid_lens[self.get_page_table_row(blk_coord, seq_len_q)]
 
     @cute.jit
-    def get_page_table_row(self, blk_coord: cute.Coord) -> cutlass.Int32:
+    def get_page_table_row(
+        self, blk_coord: cute.Coord, seq_len_q: cutlass.Int32
+    ) -> cutlass.Int32:
         row = blk_coord[2]
         if cutlass.const_expr(self.is_causal):
-            row = blk_coord[2] * self.seq_len_q + blk_coord[1]
+            row = blk_coord[2] * seq_len_q + blk_coord[1]
         return row
 
     @cute.jit
@@ -1887,7 +1897,8 @@ class BlackwellHeavilyCompressedAttentionForwardFP8:
         cluster_n_qk = qk_params.tiled_mma_qk.thr_id.shape
         cta_in_cluster_qk = common_params.blk_coord[0] % cluster_n_qk
         window_k_tile_idx = (
-            self.get_page_table_row(common_params.blk_coord) * cluster_n_qk
+            self.get_page_table_row(common_params.blk_coord, common_params.seq_len_q)
+            * cluster_n_qk
             + cta_in_cluster_qk
         )
         k_iter_offset = common_params.swa_load_warp_idx * self.swa_k_iters_per_warp
@@ -1937,7 +1948,9 @@ class BlackwellHeavilyCompressedAttentionForwardFP8:
         )
         cluster_m_pv = v_params.tiled_mma_pv.thr_id.shape
         cta_in_cluster_pv = common_params.blk_coord[0] % cluster_m_pv
-        window_row = self.get_page_table_row(common_params.blk_coord)
+        window_row = self.get_page_table_row(
+            common_params.blk_coord, common_params.seq_len_q
+        )
         v_iter_offset = common_params.swa_load_warp_idx * self.swa_v_iters_per_warp
         for local_iter in cutlass.range_constexpr(self.swa_v_iters_per_warp):
             v_iter = v_iter_offset + local_iter
@@ -1983,7 +1996,9 @@ class BlackwellHeavilyCompressedAttentionForwardFP8:
         :return: The load q producer state and load k producer state
         :rtype: tuple[pipeline.PipelineState, pipeline.PipelineState]
         """
-        page_table_row = self.get_page_table_row(common_params.blk_coord)
+        page_table_row = self.get_page_table_row(
+            common_params.blk_coord, common_params.seq_len_q
+        )
         mPT_cmp_b = common_params.mPT_cmp[None, page_table_row]
 
         # Flatten divide and partition global tensors for QK TMA load
@@ -2087,7 +2102,9 @@ class BlackwellHeavilyCompressedAttentionForwardFP8:
         :return: The load v producer state
         :rtype: pipeline.PipelineState
         """
-        page_table_row = self.get_page_table_row(common_params.blk_coord)
+        page_table_row = self.get_page_table_row(
+            common_params.blk_coord, common_params.seq_len_q
+        )
         mPT_cmp_b = common_params.mPT_cmp[None, page_table_row]
 
         cta_n = self.mma_pv_tiler[1] // v_params.tiled_mma_pv.thr_id.shape

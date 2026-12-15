@@ -25,6 +25,14 @@ import torch.multiprocessing as mp
 
 from flashinfer.comm import all_gather_matmul
 from flashinfer.utils import get_compute_capability
+
+# Direct script execution puts tests/comm on sys.path instead of the checkout.
+if not __package__:
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
 from tests.comm.test_helpers.distributed import gpu_cases
 
 HID = 8192

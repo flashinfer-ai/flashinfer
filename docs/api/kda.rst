@@ -450,7 +450,11 @@ non-overlapping token-row strides with contiguous head/features, 16-byte-aligned
 base pointers and token strides divisible by eight BF16 elements. Fixed batches
 must flatten without a copy (batch stride equals token count times token stride).
 Explicit ``backend="cute-dsl"`` consumes these views directly, including views
-into packed QKV storage; G, beta and output retain their contiguous layouts.
+into packed QKV storage. On SM100/SM103, explicit ``backend="cute-dsl"`` also
+accepts beta with non-overlapping token rows, unit head stride, and a
+flattenable batch; contiguous beta keeps its 16-byte base alignment requirement,
+while ``backend="auto"`` preserves its existing routing for non-contiguous beta.
+G and output retain contiguous layouts.
 It supports the in-kernel lower-bound gate, fixed or packed-varlen
 layout, BF16 recurrent state, explicit ``seq_order``, and the same checkpoint
 contract as Cake. ``checkpoint_cu_starts`` must always be int64. Packed
@@ -874,8 +878,10 @@ This backend requires SM100 or SM103 with
 ``nvidia-cutlass-dsl>=4.7.0``. Its supported contract is:
 
 * BF16 Q/K/V ``[B,T,H,128]`` with the token-strided layout described above
-  for ``cute-dsl``; contiguous, 16-byte-aligned BF16 G ``[B,T,H,128]`` and
-  beta ``[B,T,H]``; ``T > 1``, positive H divisible by eight and
+  for ``cute-dsl``; contiguous, 16-byte-aligned BF16 G ``[B,T,H,128]``;
+  BF16 beta ``[B,T,H]`` with unit head stride, non-overlapping rows,
+  16-byte-aligned base and row pitch, and a flattenable batch;
+  ``T > 1``, positive H divisible by eight and
   ``B*T*H*128 < 2**31``;
 * contiguous FP32 ``A_log[H]`` and ``dt_bias[H*128]`` or ``dt_bias[H,128]``;
 * ``use_qk_l2norm_in_kernel=True``, ``use_gate_in_kernel=True``,
