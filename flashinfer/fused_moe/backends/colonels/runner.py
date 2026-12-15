@@ -198,6 +198,10 @@ class ColonelsRunner(MoERunner):
     def _cache_key_extras(self):
         return super()._cache_key_extras() + (self.arch, tuple(self.tactics))
 
+    def _input_cache_key_extras(self, inputs):
+        # Profiles preserve dtype even when top_k == num_experts makes shapes identical.
+        return ("precomputed" if inputs[2].dtype == torch.int32 else "logits",)
+
     def _workspace(self, num_tokens, hidden_size):
         # The sorter uses the current batch size, independently of buffer capacity.
         capacity = self.config.execution.tune_max_num_tokens
@@ -407,6 +411,8 @@ class ColonelsRunner(MoERunner):
         return local, weights
 
     def _run(self, inputs, tactic):
+        if not self.validate_tactic(inputs, tactic):
+            return False
         with torch.cuda.device(self.device):
             return self._run_on_device(inputs, tactic)
 
@@ -475,6 +481,17 @@ class ColonelsRunner(MoERunner):
         if num_tokens <= 8 and num_tokens * self.top_k <= 64:
             return (8, 64, 128)
         return (64, 128)
+
+    def validate_tactic(self, inputs, tactic, profile=None):
+        if tactic == -1:
+            return True
+        t = tactic if isinstance(tactic, ColonelsTactic) else ColonelsTactic(*tactic)
+        if not t.is_paired:
+            return True
+        m = inputs[1].shape[0] if profile is None else profile.get_opt_shapes()[1][0]
+        return t.block_m in self._paired_block_ms(m, inputs[2].dtype != torch.int32)
+
+    validate_tactic_for_profile = validate_tactic
 
     def _candidate_tactics(self, num_tokens, hidden_size, from_logits):
         allow_gemv = self._allows_gemv(num_tokens)
