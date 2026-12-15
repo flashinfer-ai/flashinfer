@@ -1343,6 +1343,36 @@ def test_sm90_wide_quad_collisions(batch, rows, heads):
     torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("heads", [4, 8, 16, 32])
+def test_sm90_pair_mask_boundaries(heads):
+    """Move shared and private keys across tile boundaries in one captured graph."""
+    _sm90()
+    batch, rows = 128, 2
+    case = decode(batch, rows, 2 * TOP_K)
+    inputs = make_inputs(case, heads=heads, width=(1 << 20) // PAGE)
+    positions = inputs["positions"].view(batch, rows, TOP_K)
+    keys = torch.arange(TOP_K, device=positions.device, dtype=positions.dtype)
+    positions[:, 0] = keys
+    positions[:, 1] = keys + TOP_K
+    expected = _run(inputs)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = _run(inputs)
+    for hits in (0, 1, 63, 64, 65, TOP_K - 1, TOP_K, 0):
+        # An odd multiplier permutes the power-of-two range. Interleave
+        # hits across lanes rather than providing pre-grouped lists.
+        second = (keys * 73) % TOP_K
+        positions[:, 1] = torch.where(keys < hits, second, second + TOP_K)
+        positions[::2, 0, 1025:] = -1
+        positions[1::2, 0, 1025:] = keys[1025:]
+        graph.replay()
+        assert_close(case, inputs, out)
+    positions[:, 0] = keys
+    positions[:, 1] = keys + TOP_K
+    graph.replay()
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize(
     "batch,rows",
     [(128, 2), (64, 3), (80, 4), (128, 4), (88, 5), (128, 6), (72, 7), (128, 8)],

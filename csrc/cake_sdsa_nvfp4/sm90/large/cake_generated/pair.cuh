@@ -58,8 +58,8 @@ __device__ __forceinline__ int make_warp_uniform(int x) {
 #define SMEM_SVAL_STAGE_BYTES 1024
 #define SMEM_SVAL_STRIDE 1024
 #define SMEM_SCNT_OFF 228352
-#define SMEM_SCNT_STAGE_BYTES 64
-#define SMEM_SCNT_STRIDE 64
+#define SMEM_SCNT_STAGE_BYTES 96
+#define SMEM_SCNT_STRIDE 96
 #define SMEM_SBM_OFF 66560
 #define SMEM_SBM_STAGE_BYTES 32768
 #define SMEM_SBM_STRIDE 32768
@@ -73,6 +73,7 @@ __device__ __forceinline__ int make_warp_uniform(int x) {
 #define SMEM_SRED_STAGE_BYTES 65536
 #define SMEM_SRED_STRIDE 65536
 #define SMEM_TOTAL 228480
+static_assert(SMEM_SCNT_OFF + SMEM_SCNT_STAGE_BYTES <= SMEM_TOTAL);
 #define THREADS 384
 #define LAUNCH_MIN_BLOCKS 1
 
@@ -182,7 +183,7 @@ __device__ __forceinline__ int paired_requests(const int* pos, int total, int ro
     return pairs / per_request;
 }
 
-template <bool Quad, bool Sparse = false>
+template <bool Quad, bool Sparse = false, bool GroupHits = false>
 __device__ __forceinline__ void sdsa_pair_body(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __restrict__ pos, int* __restrict__ bt, unsigned int* __restrict__ out, float* __restrict__ ws, unsigned int* __restrict__ cnt, float sc1, float sc2, int rows, int tw, int S, int nh)
 {
     int first_row = 2 * int(blockIdx.x);
@@ -441,6 +442,21 @@ __device__ __forceinline__ void sdsa_pair_body(uint8_t* __restrict__ q, uint8_t*
                 pr[5] = 0;
                 pr[6] = 0;
                 pr[7] = 0;
+                float alpha0 = 1.0f, alpha1 = 1.0f;
+                auto update_sum = [&]() {
+                    red[0] = sacc[0] + sacc[1] + (sacc[4] + sacc[5]);
+                    red[4] = sacc[2] + sacc[3] + (sacc[6] + sacc[7]);
+                    red[1] = sacc[8] + sacc[9] + (sacc[12] + sacc[13]);
+                    red[5] = sacc[10] + sacc[11] + (sacc[14] + sacc[15]);
+                    red[2] = sacc[16] + sacc[17] + (sacc[20] + sacc[21]);
+                    red[6] = sacc[18] + sacc[19] + (sacc[22] + sacc[23]);
+                    red[3] = sacc[24] + sacc[25] + (sacc[28] + sacc[29]);
+                    red[7] = sacc[26] + sacc[27] + (sacc[30] + sacc[31]);
+                    float ls0 = red[0] + red[1] + (red[2] + red[3]);
+                    float ls1 = red[4] + red[5] + (red[6] + red[7]);
+                    lrun0 = lrun0 * alpha0 + ls0;
+                    lrun1 = lrun1 * alpha1 + ls1;
+                };
                 if ((vw0 | vw1) != 0) {
                     if ((vw0 & vw1) != 4294967295u) {
                         unsigned int vb0 = vw0 >> (unsigned int)(2 * qd);
@@ -516,8 +532,8 @@ __device__ __forceinline__ void sdsa_pair_body(uint8_t* __restrict__ q, uint8_t*
                     float mnew1 = fmaxf(mrun1, tmax1 * sc1u);
                     float muse0 = ((mnew0 == -CUDART_INF_F) ? 0.0f : mnew0);
                     float muse1 = ((mnew1 == -CUDART_INF_F) ? 0.0f : mnew1);
-                    float alpha0 = approx_exp2(mrun0 - muse0);
-                    float alpha1 = approx_exp2(mrun1 - muse1);
+                    alpha0 = approx_exp2(mrun0 - muse0);
+                    alpha1 = approx_exp2(mrun1 - muse1);
                     mrun0 = mnew0;
                     mrun1 = mnew1;
                     float nmb0 = 8.807355f - muse0;
@@ -586,18 +602,7 @@ __device__ __forceinline__ void sdsa_pair_body(uint8_t* __restrict__ q, uint8_t*
                     sacc[29] = _exp2_34;
                     float _exp2_35 = approx_exp2(__fmaf_rn(sacc[31], sc1u, nmb1));
                     sacc[31] = _exp2_35;
-                    red[0] = sacc[0] + sacc[1] + (sacc[4] + sacc[5]);
-                    red[4] = sacc[2] + sacc[3] + (sacc[6] + sacc[7]);
-                    red[1] = sacc[8] + sacc[9] + (sacc[12] + sacc[13]);
-                    red[5] = sacc[10] + sacc[11] + (sacc[14] + sacc[15]);
-                    red[2] = sacc[16] + sacc[17] + (sacc[20] + sacc[21]);
-                    red[6] = sacc[18] + sacc[19] + (sacc[22] + sacc[23]);
-                    red[3] = sacc[24] + sacc[25] + (sacc[28] + sacc[29]);
-                    red[7] = sacc[26] + sacc[27] + (sacc[30] + sacc[31]);
-                    float ls0 = red[0] + red[1] + (red[2] + red[3]);
-                    float ls1 = red[4] + red[5] + (red[6] + red[7]);
-                    lrun0 = lrun0 * alpha0 + ls0;
-                    lrun1 = lrun1 * alpha1 + ls1;
+                    if constexpr (!GroupHits) update_sum();
                     uint16_t _cvt_satfinite_e4m3x2_f32_36;
                     asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(_cvt_satfinite_e4m3x2_f32_36) : "f"(sacc[1]), "f"(sacc[0]));
                     uint16_t _cvt_satfinite_e4m3x2_f32_37;
@@ -663,6 +668,9 @@ __device__ __forceinline__ void sdsa_pair_body(uint8_t* __restrict__ q, uint8_t*
                     : "r"(pr[4]), "r"(pr[5]), "r"(pr[6]), "r"(pr[7]), "l"((uint64_t)(v_desc + 512))
                     : "memory");
                 asm volatile("wgmma.commit_group.sync.aligned;" ::: "memory");
+                // PV uses the packed probabilities. Reduce the unrounded
+                // scores while PV is in flight, without touching its accumulators.
+                if (GroupHits && (vw0 | vw1) != 0) update_sum();
                 asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
                 asm volatile("" : "+f"(o[0]), "+f"(o[1]), "+f"(o[2]), "+f"(o[3]), "+f"(o[4]), "+f"(o[5]), "+f"(o[6]), "+f"(o[7]), "+f"(o[8]), "+f"(o[9]), "+f"(o[10]), "+f"(o[11]), "+f"(o[12]), "+f"(o[13]), "+f"(o[14]), "+f"(o[15]), "+f"(o[16]), "+f"(o[17]), "+f"(o[18]), "+f"(o[19]), "+f"(o[20]), "+f"(o[21]), "+f"(o[22]), "+f"(o[23]), "+f"(o[24]), "+f"(o[25]), "+f"(o[26]), "+f"(o[27]), "+f"(o[28]), "+f"(o[29]), "+f"(o[30]), "+f"(o[31]) :: "memory");
                 asm volatile("" : "+f"(o[32]), "+f"(o[33]), "+f"(o[34]), "+f"(o[35]), "+f"(o[36]), "+f"(o[37]), "+f"(o[38]), "+f"(o[39]), "+f"(o[40]), "+f"(o[41]), "+f"(o[42]), "+f"(o[43]), "+f"(o[44]), "+f"(o[45]), "+f"(o[46]), "+f"(o[47]), "+f"(o[48]), "+f"(o[49]), "+f"(o[50]), "+f"(o[51]), "+f"(o[52]), "+f"(o[53]), "+f"(o[54]), "+f"(o[55]), "+f"(o[56]), "+f"(o[57]), "+f"(o[58]), "+f"(o[59]), "+f"(o[60]), "+f"(o[61]), "+f"(o[62]), "+f"(o[63]) :: "memory");
@@ -836,11 +844,12 @@ __device__ __forceinline__ void sdsa_pair_body(uint8_t* __restrict__ q, uint8_t*
             asm volatile("cp.async.wait_group 0;");
             asm volatile("barrier.sync 1, 256;" ::: "memory");
             if (wide) {
-                // A's valid prefix goes into the union without a scan.
-                #pragma unroll
-                for (int i = 0; i < 2; ++i)
-                    reinterpret_cast<int4*>(sList)[ct * 2 + i] =
-                        make_int4(pa[4 * i], pa[4 * i + 1], pa[4 * i + 2], pa[4 * i + 3]);
+                if constexpr (!GroupHits) {
+                    #pragma unroll
+                    for (int i = 0; i < 2; ++i)
+                        reinterpret_cast<int4*>(sList)[ct * 2 + i] =
+                            make_int4(pa[4 * i], pa[4 * i + 1], pa[4 * i + 2], pa[4 * i + 3]);
+                }
                 reinterpret_cast<uint2*>(sMask)[ct] = make_uint2(0x01010101u, 0x01010101u);
                 #pragma unroll
                 for (int k = 0; k < 8; ++k) {
@@ -874,8 +883,8 @@ __device__ __forceinline__ void sdsa_pair_body(uint8_t* __restrict__ q, uint8_t*
             unsigned int mb[8];
             unsigned int cnt2 = 0;
             if (wide) {
-                // A is already in prefix order. A hit marks A's key for both
-                // rows. Misses (including collisions) stay private to B.
+                // A hit marks A's key for both rows. Misses (including
+                // collisions) stay private to B.
                 #pragma unroll
                 for (int k = 0; k < 8; ++k) {
                     ma[k] = 0;
@@ -916,6 +925,20 @@ __device__ __forceinline__ void sdsa_pair_body(uint8_t* __restrict__ q, uint8_t*
                     }
                 }
             }
+            if (GroupHits && wide) {
+                // Save A's length before reusing the low half of the scan
+                // for shared keys. The high half still counts B-only keys.
+                const unsigned valid = __reduce_add_sync(0xffffffffu, cnt2 & 65535u);
+                if (lane == 0) sCnt[16 + cw] = valid;
+                asm volatile("barrier.sync 1, 256;" ::: "memory");
+                unsigned hits = 0;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    ma[j] = pa[j] >= 0 ? sMask[8 * ct + j] : 0;
+                    hits += ma[j] == 3;
+                }
+                cnt2 = (cnt2 & 0xffff0000u) | hits;
+            }
             unsigned int inc = cnt2;
             unsigned int up_0 = __shfl_up_sync(0xFFFFFFFF, inc, 1, 32);
             if (lane_1 >= 1) {
@@ -954,13 +977,24 @@ __device__ __forceinline__ void sdsa_pair_body(uint8_t* __restrict__ q, uint8_t*
             unsigned int exs = wbase + inc - cnt2;
             unsigned int totA = tot & 65535;
             int oa = (int)(exs & 65535);
+            int private_a = oa;
+            if (GroupHits && wide) {
+                // Order the union as shared, A-only, B-only. Whole private
+                // tiles then skip the other row's softmax. Valid keys are a
+                // prefix, so exactly 8*ct - oa earlier A keys are private
+                // whenever this thread has a valid key.
+                private_a = totA + 8 * ct - oa;
+                totA = 0;
+                #pragma unroll
+                for (int w = 0; w < 8; ++w) totA += sCnt[16 + w];
+            }
             int ob_1 = (int)(totA + (exs >> 16));
             #pragma unroll
             for (int k_3 = 0; k_3 < 8; k_3++) {
                 if (ma[k_3] != 0) {
-                    sList[oa] = pa[k_3];
-                    sMask[oa] = (uint8_t)ma[k_3];
-                    oa = oa + 1;
+                    const int offset = GroupHits && wide && ma[k_3] == 3 ? oa++ : private_a++;
+                    sList[offset] = pa[k_3];
+                    sMask[offset] = (uint8_t)ma[k_3];
                 }
             }
             #pragma unroll
@@ -1563,7 +1597,7 @@ extern "C" {
 __global__ __launch_bounds__(384, LAUNCH_MIN_BLOCKS) void
 kernel_kf_cake_pair(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __restrict__ pos, int* __restrict__ bt, unsigned int* __restrict__ out, float* __restrict__ ws, unsigned int* __restrict__ cnt, float sc1, float sc2, int rows, int tw, int S, int nh)
 {
-    sdsa_pair_body<false>(q, kv, pos, bt, out, ws, cnt, sc1, sc2, rows, tw, S, nh);
+    sdsa_pair_body<false, false, true>(q, kv, pos, bt, out, ws, cnt, sc1, sc2, rows, tw, S, nh);
 }
 __global__ __launch_bounds__(384, LAUNCH_MIN_BLOCKS) void
 kernel_kf_cake_quad(uint8_t* __restrict__ q, uint8_t* __restrict__ kv, int* __restrict__ pos, int* __restrict__ bt, unsigned int* __restrict__ out, float* __restrict__ ws, unsigned int* __restrict__ cnt, float sc1, float sc2, int rows, int tw, int S, int nh)
