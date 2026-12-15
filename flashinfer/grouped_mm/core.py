@@ -390,6 +390,8 @@ def grouped_mm_mxfp8(
         The tensor is the 128x4 swizzle of all ``cum_m`` token rows as one
         matrix. ``mxfp8_quantize(a, is_sf_swizzled_layout=True)`` returns it
         flat; pass it reshaped to two dimensions.
+        Scales already packed per expert segment are a different layout and
+        are read as this one; pass the quantizer output for all rows instead.
         Expert segments in ``m_indptr`` need not start on multiples of 128.
         The cuDNN backend re-lays out the scales internally into the
         per-group padded order that cuDNN reads.
@@ -570,6 +572,8 @@ def grouped_mm_fp4(
         matrix. ``nvfp4_quantize`` returns it flat as uint8; for NVFP4
         (``block_size=16``) pass it viewed as float8_e4m3fn and reshaped to two
         dimensions, e.g. ``a_sf.view(torch.float8_e4m3fn).reshape(round_up(cum_m, 128), -1)``.
+        Scales already packed per expert segment are a different layout and
+        are read as this one; pass the quantizer output for all rows instead.
         Expert segments in ``m_indptr`` need not start on multiples of 128.
         The cuDNN backend re-lays out the scales internally into the
         per-group padded order that cuDNN reads.
