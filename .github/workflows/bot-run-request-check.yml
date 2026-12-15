@@ -138,7 +138,16 @@ jobs:
         run: |
           pr_head_sha="$EVENT_HEAD_SHA"
           if [ -z "$pr_head_sha" ]; then
-            pr_head_sha=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq .head.sha)
+            for attempt in 1 2 3; do
+              if pr_head_sha=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq .head.sha) \
+                && [[ "$pr_head_sha" =~ ^[a-f0-9]{40}$ ]]; then
+                break
+              fi
+              pr_head_sha=""
+              if [ "$attempt" -lt 3 ]; then
+                sleep "$attempt"
+              fi
+            done
           fi
           [[ "$pr_head_sha" =~ ^[a-f0-9]{40}$ ]] || exit 1
           echo "sha=$pr_head_sha" >> "$GITHUB_OUTPUT"

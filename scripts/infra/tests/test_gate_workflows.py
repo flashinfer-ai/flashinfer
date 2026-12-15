@@ -339,10 +339,9 @@ new AsyncFunction('github', 'context', 'core', c.script)(github,
         self.assertIn("queue: max", bot_workflow)
         self.assertNotIn("cancel-in-progress: true", bot_workflow)
 
-    def test_manual_api_head_capture_and_publication_use_one_sha(self):
-        workflow = ROOT / ".github/workflows/pr-api-compatibility-report.yml"
+    def _assert_head_capture(self, workflow: Path, step_name: str) -> str:
         source = workflow.read_text()
-        section = source.split("      - name: Capture scan head\n", 1)[1].split(
+        section = source.split(f"      - name: {step_name}\n", 1)[1].split(
             "      - name:", 1
         )[0]
         script = textwrap.dedent(section.split("        run: |\n", 1)[1])
@@ -351,13 +350,21 @@ new AsyncFunction('github', 'context', 'core', c.script)(github,
             root = Path(tmp)
             fake_gh = root / "gh"
             fake_gh.write_text(
-                '#!/bin/sh\necho call >> "$CALLS_FILE"\necho "$REMOTE_HEAD"\n'
+                '#!/bin/sh\necho call >> "$CALLS_FILE"\n'
+                'n=$(wc -l < "$CALLS_FILE")\n'
+                'if [ "$n" -le "${FAIL_FIRST:-0}" ]; then exit 1; fi\n'
+                'echo "$REMOTE_HEAD"\n'
             )
             fake_gh.chmod(0o755)
-            for event_head, remote_head, calls, success in (
-                (h1, h2, 0, True),
-                ("", h1, 1, True),
-                ("", "bad", 1, False),
+            fake_sleep = root / "sleep"
+            fake_sleep.write_text("#!/bin/sh\nexit 0\n")
+            fake_sleep.chmod(0o755)
+            for event_head, remote_head, fail_first, calls, success in (
+                (h1, h2, 0, 0, True),
+                ("", h1, 0, 1, True),
+                ("", h1, 1, 2, True),
+                ("", h1, 3, 3, False),
+                ("", "bad", 0, 3, False),
             ):
                 output, counter = root / "output", root / "calls"
                 output.write_text("")
@@ -367,6 +374,7 @@ new AsyncFunction('github', 'context', 'core', c.script)(github,
                     "PATH": str(root) + os.pathsep + os.environ["PATH"],
                     "EVENT_HEAD_SHA": event_head,
                     "REMOTE_HEAD": remote_head,
+                    "FAIL_FIRST": str(fail_first),
                     "GITHUB_OUTPUT": str(output),
                     "CALLS_FILE": str(counter),
                     "GITHUB_REPOSITORY": "org/repo",
@@ -383,6 +391,12 @@ new AsyncFunction('github', 'context', 'core', c.script)(github,
                 self.assertEqual(f"sha={h1}\n" if success else "", output.read_text())
         self.assertEqual(3, source.count("HEAD_SHA: ${{ steps.head.outputs.sha }}"))
         self.assertIn("steps.head.outputs.sha != ''", source)
+        return source
+
+    def test_manual_api_head_capture_and_publication_use_one_sha(self):
+        workflow = ROOT / ".github/workflows/pr-api-compatibility-report.yml"
+        self._assert_head_capture(workflow, "Capture scan head")
+        h1, h2 = "a" * 40, "c" * 40
         heads, posts = iter([h1, h2]), []
 
         def fake_open(req, timeout=60):
@@ -486,48 +500,8 @@ new AsyncFunction('github', 'context', 'core', c.script)(github,
 
     def test_bot_head_capture_pins_comment_and_manual_fallback_to_start_sha(self):
         workflow = ROOT / ".github/workflows/bot-run-request-check.yml"
-        source = workflow.read_text()
-        section = source.split("      - name: Capture evaluation head\n", 1)[1].split(
-            "      - name:", 1
-        )[0]
-        script = textwrap.dedent(section.split("        run: |\n", 1)[1])
+        self._assert_head_capture(workflow, "Capture evaluation head")
         h1, h2 = "a" * 40, "c" * 40
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            fake_gh = root / "gh"
-            fake_gh.write_text(
-                '#!/bin/sh\necho call >> "$CALLS_FILE"\necho "$REMOTE_HEAD"\n'
-            )
-            fake_gh.chmod(0o755)
-            for event_head, remote_head, calls, success in (
-                (h1, h2, 0, True),
-                ("", h1, 1, True),
-                ("", "bad", 1, False),
-            ):
-                output, counter = root / "output", root / "calls"
-                output.write_text("")
-                counter.write_text("")
-                env = {
-                    **os.environ,
-                    "PATH": str(root) + os.pathsep + os.environ["PATH"],
-                    "EVENT_HEAD_SHA": event_head,
-                    "REMOTE_HEAD": remote_head,
-                    "GITHUB_OUTPUT": str(output),
-                    "CALLS_FILE": str(counter),
-                    "GITHUB_REPOSITORY": "org/repo",
-                    "PR_NUMBER": "42",
-                }
-                result = subprocess.run(
-                    ["bash", "-e", "-c", script],
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                )
-                self.assertEqual(success, result.returncode == 0)
-                self.assertEqual(calls, len(counter.read_text().splitlines()))
-                self.assertEqual(f"sha={h1}\n" if success else "", output.read_text())
-        self.assertEqual(3, source.count("HEAD_SHA: ${{ steps.head.outputs.sha }}"))
-        self.assertIn("steps.head.outputs.sha != ''", source)
 
         # After a push from h1 -> h2, a failed comment/manual job pinned to h1 must not write error to h2.
         posts = []
