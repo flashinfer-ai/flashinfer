@@ -71,15 +71,13 @@ def require_ep_cuda13():
 
 @pytest.fixture
 def require_split_backend(request, require_ep_cuda13):
-    """Gate split regressions before their first collective.
+    """Gate the selected split backend before its first collective."""
 
-    The graph tests parametrize ``backend``; unparametrized guard and memo
-    regressions exercise nccl_ep only.
-    """
     from flashinfer.moe_ep import available_backends
 
     callspec = getattr(request.node, "callspec", None)
-    backend = callspec.params.get("backend", "nccl_ep") if callspec else "nccl_ep"
+    params = callspec.params if callspec else {}
+    backend = params.get("backend") or params.get("comm_backend") or "nccl_ep"
     selected = request.config.getoption("--backend")
     if selected not in (None, "both", backend):
         pytest.skip(f"requires {backend}; --backend={selected}")
