@@ -794,6 +794,19 @@ __device__ __forceinline__ void sdsa_pair_body(uint8_t* __restrict__ q, uint8_t*
             }
             long long bt_row = (long long)b * (long long)tw;
             bool bt_smem = tw <= 4096;
+            // Start scattered page lookups before constructing the dictionary.
+            // Match on logical keys (20 bits), but compact physical slots.
+            const bool physical = GroupHits && wide;
+            int slot_a[8], slot_b[8];
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                slot_a[i] = pa[i];
+                slot_b[i] = pb[i];
+                if (physical && pa[i] >= 0)
+                    slot_a[i] = bt[bt_row + (pa[i] >> 6)] * 64 + (pa[i] & 63);
+                if (physical && pb[i] >= 0)
+                    slot_b[i] = bt[bt_row + (pb[i] >> 6)] * 64 + (pb[i] & 63);
+            }
             if (bt_smem) {
                 if ((tw & 3) == 0 && (reinterpret_cast<uint64_t>(bt) & 15) == 0) {
                     for (int c_2 = ct; c_2 < tw / 4; c_2 += 256) {
@@ -993,14 +1006,14 @@ __device__ __forceinline__ void sdsa_pair_body(uint8_t* __restrict__ q, uint8_t*
             for (int k_3 = 0; k_3 < 8; k_3++) {
                 if (ma[k_3] != 0) {
                     const int offset = GroupHits && wide && ma[k_3] == 3 ? oa++ : private_a++;
-                    sList[offset] = pa[k_3];
+                    sList[offset] = slot_a[k_3];
                     sMask[offset] = (uint8_t)ma[k_3];
                 }
             }
             #pragma unroll
             for (int k_4 = 0; k_4 < 8; k_4++) {
                 if (mb[k_4] != 0) {
-                    sList[ob_1] = pb[k_4];
+                    sList[ob_1] = slot_b[k_4];
                     sMask[ob_1] = 2;
                     ob_1 = ob_1 + 1;
                 }
@@ -1018,7 +1031,9 @@ __device__ __forceinline__ void sdsa_pair_body(uint8_t* __restrict__ q, uint8_t*
                 // token, since other slots in the same page can contain NaNs.
                 int p0 = sList[0];
                 dtoken = p0 & 63;
-                if (bt_smem) {
+                if (physical) {
+                    dpage = p0 >> 6;
+                } else if (bt_smem) {
                     dpage = sBt[p0 >> 6];
                 } else {
                     dpage = bt[bt_row + (long long)(p0 >> 6)];
@@ -1026,11 +1041,10 @@ __device__ __forceinline__ void sdsa_pair_body(uint8_t* __restrict__ q, uint8_t*
             }
             // All conversion warps must read sList[0] before any warp rewrites it.
             asm volatile("barrier.sync 1, 256;" ::: "memory");
-            #pragma unroll 1
-            for (int k0 = 0; k0 * 256 < n; k0 += 8) {
+            auto prepare_slots = [&](int k0, int count) {
                 int pg[8];
                 #pragma unroll
-                for (int k_5 = 0; k_5 < 8; k_5++) {
+                for (int k_5 = 0; k_5 < count; k_5++) {
                     int e = ct + (k0 + k_5) * 256;
                     int pv = -1;
                     if (e < n) {
@@ -1038,7 +1052,9 @@ __device__ __forceinline__ void sdsa_pair_body(uint8_t* __restrict__ q, uint8_t*
                     }
                     pg[k_5] = dpage;
                     if (pv >= 0) {
-                        if (bt_smem) {
+                        if (physical) {
+                            pg[k_5] = pv >> 6;
+                        } else if (bt_smem) {
                             pg[k_5] = sBt[pv >> 6];
                         } else {
                             pg[k_5] = bt[bt_row + (long long)(pv >> 6)];
@@ -1046,7 +1062,7 @@ __device__ __forceinline__ void sdsa_pair_body(uint8_t* __restrict__ q, uint8_t*
                     }
                 }
                 #pragma unroll
-                for (int k_6 = 0; k_6 < 8; k_6++) {
+                for (int k_6 = 0; k_6 < count; k_6++) {
                     int e_1 = ct + (k0 + k_6) * 256;
                     int pv_1 = -1;
                     unsigned int km = 0;
@@ -1074,6 +1090,13 @@ __device__ __forceinline__ void sdsa_pair_body(uint8_t* __restrict__ q, uint8_t*
                         sVal[(e0 >> 6) * 4 + 2 + (e0 >> 5 & 1)] = vb;
                     }
                 }
+            };
+            // One pass of 256 threads covers the two initial 64-key loads.
+            if constexpr (GroupHits) {
+                if (n > 0) prepare_slots(0, 1);
+            } else {
+                #pragma unroll 1
+                for (int k0 = 0; k0 * 256 < n; k0 += 8) prepare_slots(k0, 8);
             }
             asm volatile("barrier.sync 1, 256;" ::: "memory");
             unsigned int tab_lane = sTab_addr + (unsigned int)((lane_1 & 3) * 8);
@@ -1149,6 +1172,14 @@ __device__ __forceinline__ void sdsa_pair_body(uint8_t* __restrict__ q, uint8_t*
                     "cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];\n\t"
                     "}"
                     :: "r"(raw_full_addr + 8) : "memory");
+            }
+            if constexpr (GroupHits) {
+                // Prepare the other masks and addresses while the two loads
+                // are in flight. Five passes per iteration cover up to 15 more.
+                constexpr int passes = 5;
+                #pragma unroll 1
+                for (int k0 = 1; k0 * 256 < n; k0 += passes) prepare_slots(k0, passes);
+                asm volatile("barrier.sync 1, 256;" ::: "memory");
             }
             unsigned int stage_1 = 0;
             unsigned int _phase_empty = 1;
