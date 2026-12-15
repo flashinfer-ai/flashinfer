@@ -95,7 +95,12 @@ def unservable_reason(
     if cc != (10, 7):
         return f"specialized kernel targets SM107 only; device is sm{cc[0]}{cc[1]}"
     if not explicit:
-        return auto_gate_reason(q.shape[0], compressed_keys.shape[0], max_row_keys)
+        return auto_gate_reason(
+            q.shape[0],
+            compressed_keys.shape[0],
+            max_row_keys,
+            fp8=q.dtype == torch.float8_e4m3fn,
+        )
     return None
 
 
@@ -104,13 +109,20 @@ def unservable_reason(
 # measured call with at least 512 rows, and on every measured call where no
 # row sees more than 512 blocks (nothing is scored then). Calls with fewer
 # rows over longer contexts were slower under graph replay, or only on par,
-# for part of that region, so "auto" leaves them to the caller.
+# for part of that region, so "auto" leaves them to the caller. FP8 inputs pay
+# a widening copy per call, and a call whose sampled thresholds come out too
+# high scores a split twice (data dependent, up to about 1.5x); between 512
+# and 1024 rows the FP8 margin does not cover both, so their row threshold is
+# higher.
 AUTO_GATE_MIN_ROWS = 512
+AUTO_GATE_MIN_ROWS_FP8 = 1024
 AUTO_GATE_MAX_ROW_KEYS_ANY_ROWS = 512
 _TOKENS_PER_BLOCK = 4
 
 
-def auto_gate_reason(rows: int, num_keys: int, max_row_keys: int) -> Optional[str]:
+def auto_gate_reason(
+    rows: int, num_keys: int, max_row_keys: int, *, fp8: bool = False
+) -> Optional[str]:
     """Performance gate of ``backend="auto"``; None inside the gate.
 
     The kernel wins when no row sees more than 512 blocks, or when the request
@@ -120,17 +132,19 @@ def auto_gate_reason(rows: int, num_keys: int, max_row_keys: int) -> Optional[st
     requests hold ``num_keys - max_row_keys`` blocks, and every block of
     another request that is not one of its rows is cached prefix, so
     ``rows - 4 * (num_keys - max_row_keys)`` rows at least belong to the
-    longest request. For a single request this is ``rows``.
+    longest request. For a single request this is ``rows``. FP8 inputs need
+    1024 such rows instead of 512.
     """
     if max_row_keys <= AUTO_GATE_MAX_ROW_KEYS_ANY_ROWS:
         return None
     longest_rows = rows - _TOKENS_PER_BLOCK * max(num_keys - max_row_keys, 0)
-    if longest_rows >= AUTO_GATE_MIN_ROWS:
+    min_rows = AUTO_GATE_MIN_ROWS_FP8 if fp8 else AUTO_GATE_MIN_ROWS
+    if longest_rows >= min_rows:
         return None
     return (
         f"outside the measured auto gate: max_row_keys={max_row_keys} > "
         f"{AUTO_GATE_MAX_ROW_KEYS_ANY_ROWS} and the longest request is only known "
-        f"to have {max(longest_rows, 0)} < {AUTO_GATE_MIN_ROWS} of the {rows} rows "
+        f"to have {max(longest_rows, 0)} < {min_rows} of the {rows} rows "
         f"(num_keys={num_keys})"
     )
 

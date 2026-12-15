@@ -400,6 +400,16 @@ def test_auto_gate():
         with pytest.raises(NotImplementedError, match="auto gate"):
             qsa_prefill_topk_indexer(*make_inputs(prefix, extend, seed=24))
 
+    # FP8 inputs need 1024 rows of the longest request instead of 512.
+    fp8, _ = to_fp8(make_inputs((30000,), (600,), seed=25))
+    with pytest.raises(NotImplementedError, match="auto gate"):
+        qsa_prefill_topk_indexer(*fp8)
+    fp8, wide = to_fp8(make_inputs((30000,), (1024,), seed=26))
+    before = stats["specialized"]
+    out = qsa_prefill_topk_indexer(*fp8)
+    assert stats["specialized"] == before + 1
+    check_selection(out, *wide[:6])
+
     inp = make_inputs((30000,), (64,), seed=22)
     reasons = len(qsa_mod.qsa_prefill_topk_indexer_fallback_reasons)
     before = stats["specialized"]
@@ -429,3 +439,12 @@ def test_auto_gate_rule():
     ]
     for args, inside in cases:
         assert (auto_gate_reason(*args) is None) == inside, args
+    # FP8 inputs: 1024 rows of the longest request instead of 512.
+    for args, inside in [
+        ((1024, 20000, 20000), True),
+        ((1023, 20000, 20000), False),
+        ((64, 512, 512), True),
+        ((1500, 7650 + 225, 7650), False),  # 600 long rows + 900 uncached rows
+        ((1924, 7650 + 225, 7650), True),
+    ]:
+        assert (auto_gate_reason(*args, fp8=True) is None) == inside, args
