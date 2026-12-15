@@ -18,9 +18,12 @@
 #ifdef ENABLE_FP8_BLOCK_SCALE
 #include "fp8_blockscale_gemm_kernel.cuh"
 #endif
+#include "flashinfer/trtllm/common/config.h"
 #include "tensorrt_llm/common/logger.h"
 
-namespace tensorrt_llm::kernels::fp8_blockscale_gemm {
+TRTLLM_NAMESPACE_BEGIN
+
+namespace kernels::fp8_blockscale_gemm {
 
 template <typename ElementA, typename ElementB, typename ElementD>
 void CutlassFp8BlockScaleGemmRunner<ElementA, ElementB, ElementD>::gemm(
@@ -94,8 +97,8 @@ void CutlassFp8BlockScaleGemmRunner<ElementA, ElementB, ElementD>::gemm(
 template <typename ElementA, typename ElementB, typename ElementD>
 void CutlassFp8BlockScaleGemmRunner<ElementA, ElementB, ElementD>::moeGemm(
     void* mat_d, void const* mat_a, void const* mat_b, int64_t const* problem_m_offsets,
-    size_t num_problems, size_t shape_n, size_t shape_k, cudaStream_t stream, float const* scales_a,
-    float const* scales_b) {
+    size_t num_problems, size_t expected_m, size_t shape_n, size_t shape_k, cudaStream_t stream,
+    float const* scales_a, float const* scales_b) {
 #ifdef ENABLE_FP8_BLOCK_SCALE
   constexpr bool internal_quantize_a = !std::is_same_v<ElementA, __nv_fp8_e4m3>;
   constexpr bool internal_quantize_b = !std::is_same_v<ElementB, __nv_fp8_e4m3>;
@@ -137,7 +140,7 @@ void CutlassFp8BlockScaleGemmRunner<ElementA, ElementB, ElementD>::moeGemm(
     fp8_grouped_gemm_run(reinterpret_cast<__nv_bfloat16 const*>(mat_a), fp8_mat_a,
                          per_token_per_128c_scales, reinterpret_cast<__nv_bfloat16 const*>(mat_b),
                          fp8_mat_b, per_block_scales, reinterpret_cast<__nv_bfloat16*>(mat_d),
-                         problem_m_offsets, num_problems, expected_m_, max_shape_m_4_align_,
+                         problem_m_offsets, num_problems, expected_m, max_shape_m_4_align_,
                          max_shape_m_32_align_padded_, shape_n, shape_k, stream,
                          internal_quantize_a, internal_quantize_b);
   } else if constexpr (std::is_same_v<ElementA, __nv_bfloat16> &&
@@ -145,14 +148,14 @@ void CutlassFp8BlockScaleGemmRunner<ElementA, ElementB, ElementD>::moeGemm(
     fp8_grouped_gemm_run(reinterpret_cast<__nv_bfloat16 const*>(mat_a), fp8_mat_a,
                          per_token_per_128c_scales, nullptr, fp8_mat_b, per_block_scales,
                          reinterpret_cast<__nv_bfloat16*>(mat_d), problem_m_offsets, num_problems,
-                         expected_m_, max_shape_m_4_align_, max_shape_m_32_align_padded_, shape_n,
+                         expected_m, max_shape_m_4_align_, max_shape_m_32_align_padded_, shape_n,
                          shape_k, stream, internal_quantize_a, internal_quantize_b);
   } else if constexpr (std::is_same_v<ElementA, __nv_fp8_e4m3> &&
                        std::is_same_v<ElementB, __nv_fp8_e4m3>) {
     fp8_grouped_gemm_run(nullptr, fp8_mat_a, per_token_per_128c_scales,
                          reinterpret_cast<__nv_bfloat16 const*>(mat_b), fp8_mat_b, per_block_scales,
                          reinterpret_cast<__nv_bfloat16*>(mat_d), problem_m_offsets, num_problems,
-                         expected_m_, max_shape_m_4_align_, max_shape_m_32_align_padded_, shape_n,
+                         expected_m, max_shape_m_4_align_, max_shape_m_32_align_padded_, shape_n,
                          shape_k, stream, internal_quantize_a, internal_quantize_b);
   } else {
     TLLM_THROW("fp8 blockscale gemm only support __nv_fp8_e4m3 or bfloat16 as dataType.");
@@ -163,6 +166,46 @@ void CutlassFp8BlockScaleGemmRunner<ElementA, ElementB, ElementD>::moeGemm(
 #else   // ENABLE_FP8_BLOCK_SCALE
   TLLM_THROW("fp8 blockscale gemm only supported on cuda version 12.8 or higher.");
 #endif  // ENABLE_FP8_BLOCK_SCALE
+}
+
+template <typename ElementA, typename ElementB, typename ElementD>
+void CutlassFp8BlockScaleGemmRunner<ElementA, ElementB, ElementD>::moeGemm(
+    void* mat_d, void const* mat_a, void const* mat_b, int64_t const* problem_m_offsets,
+    size_t num_problems, size_t shape_n, size_t shape_k, cudaStream_t stream, float const* scales_a,
+    float const* scales_b) {
+  moeGemm(mat_d, mat_a, mat_b, problem_m_offsets, num_problems, expected_m_, shape_n, shape_k,
+          stream, scales_a, scales_b);
+}
+
+template <typename ElementA, typename ElementB, typename ElementD>
+void CutlassFp8BlockScaleGemmRunner<ElementA, ElementB, ElementD>::moeGemmPrequantized(
+    void* mat_d, __nv_fp8_e4m3 const* mat_a, void const* mat_b, int64_t const* problem_m_offsets,
+    size_t num_problems, size_t expected_m, size_t max_shape_m, size_t max_shape_m_padded,
+    size_t shape_n, size_t shape_k, cudaStream_t stream, float const* scales_a,
+    float const* scales_b) {
+#ifdef ENABLE_FP8_BLOCK_SCALE
+  if constexpr (std::is_same_v<ElementA, __nv_fp8_e4m3> &&
+                std::is_same_v<ElementB, __nv_fp8_e4m3>) {
+#ifdef COMPILE_HOPPER_TMA_GEMMS
+    TLLM_CHECK(mat_a != nullptr && scales_a != nullptr && mat_b != nullptr && scales_b != nullptr);
+    int64_t const clamped_m = static_cast<int64_t>(std::max<size_t>(max_shape_m, 1));
+    int64_t const clamped_m_padded = static_cast<int64_t>(std::max<size_t>(max_shape_m_padded, 1));
+    fp8_grouped_gemm_run(nullptr, const_cast<__nv_fp8_e4m3*>(mat_a), const_cast<float*>(scales_a),
+                         nullptr, reinterpret_cast<__nv_fp8_e4m3*>(const_cast<void*>(mat_b)),
+                         const_cast<float*>(scales_b), reinterpret_cast<__nv_bfloat16*>(mat_d),
+                         problem_m_offsets, num_problems, expected_m, clamped_m, clamped_m_padded,
+                         shape_n, shape_k, stream, /*internal_quantize_a=*/false,
+                         /*internal_quantize_b=*/false);
+#else
+    TLLM_THROW("fp8 blockscale gemm only support Hopper.");
+#endif
+  } else {
+    TLLM_THROW(
+        "moeGemmPrequantized requires ElementA == __nv_fp8_e4m3 and ElementB == __nv_fp8_e4m3.");
+  }
+#else
+  TLLM_THROW("fp8 blockscale gemm only supported on cuda version 12.8 or higher.");
+#endif
 }
 
 template <typename ElementA, typename ElementB, typename ElementD>
@@ -216,14 +259,18 @@ template <typename ElementA, typename ElementB, typename ElementD>
 size_t CutlassFp8BlockScaleGemmRunner<ElementA, ElementB, ElementD>::getWorkspaceSizeBase(
     size_t max_shape_m, size_t shape_n, size_t shape_k, size_t num_problems) {
 #ifdef ENABLE_FP8_BLOCK_SCALE
-  max_shape_m_4_align_ = std::max(max_shape_m_4_align_, int64_t(div_up(max_shape_m, 4) * 4));
+  constexpr bool internal_quantize_a = !std::is_same_v<ElementA, __nv_fp8_e4m3>;
+  constexpr bool internal_quantize_b = !std::is_same_v<ElementB, __nv_fp8_e4m3>;
+  if constexpr (internal_quantize_a) {
+    max_shape_m_4_align_ = std::max(max_shape_m_4_align_, int64_t(div_up(max_shape_m, 4) * 4));
+  } else {
+    max_shape_m_4_align_ = std::max<int64_t>(max_shape_m, 1);
+  }
   if (expected_m_ == 0) {
     expected_m_ = div_up(max_shape_m_4_align_, num_problems);
   }
   max_shape_m_32_align_padded_ = deep_gemm::compute_padded_offset(max_shape_m, num_problems);
 
-  constexpr bool internal_quantize_a = !std::is_same_v<ElementA, __nv_fp8_e4m3>;
-  constexpr bool internal_quantize_b = !std::is_same_v<ElementB, __nv_fp8_e4m3>;
   size_t total_workspace_size = 0;
   if constexpr (internal_quantize_a) {
     // fp8_mat_a
@@ -346,4 +393,6 @@ template class CutlassFp8BlockScaleGemmRunner<__nv_bfloat16, __nv_fp8_e4m3, __nv
 template class CutlassFp8BlockScaleGemmRunner<__nv_fp8_e4m3, __nv_bfloat16, __nv_bfloat16>;
 template class CutlassFp8BlockScaleGemmRunner<__nv_fp8_e4m3, __nv_fp8_e4m3, __nv_bfloat16>;
 
-}  // namespace tensorrt_llm::kernels::fp8_blockscale_gemm
+}  // namespace kernels::fp8_blockscale_gemm
+
+TRTLLM_NAMESPACE_END

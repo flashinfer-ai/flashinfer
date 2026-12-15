@@ -5,6 +5,7 @@ import dataclasses
 import os
 
 import pytest
+
 import torch
 import torch.distributed as dist
 
@@ -23,8 +24,8 @@ from flashinfer.moe_ep import (
 )
 from flashinfer.moe_ep.core.kernel.registry import create_mega_kernel
 from flashinfer.moe_ep.modes.mega_layer import MoEEpMegaLayer
-from flashinfer.moe_ep.kernel_src.sm107.next_cutedsl_megamoe import sm107_candidates
-from flashinfer.moe_ep.kernel_src.sm107.next_cutedsl_megamoe.shim import (
+from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import sm107_candidates
+from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import (
     autotune as native,
     knob_cache,
     tuning_protocol,
@@ -37,6 +38,10 @@ from tests.moe_ep.sm107_test_utils import (
     weight_pack,
 )
 from tests.moe_ep import test_moe_ep_sm107_block_scaled_mega_multirank as problem
+
+pytestmark = pytest.mark.gpu_resources(
+    count=4, launcher="torchrun", ranks=4, architecture=107
+)
 
 
 @pytest.fixture(scope="module")
@@ -61,7 +66,6 @@ def rubin_bootstrap(request):
         finalize_moe_ep_runtime(runtime)
 
 
-@pytest.mark.gpu_2
 @pytest.mark.arch_rubin
 @pytest.mark.parametrize(
     "kind,variant,ikr,geometry,policy_name",
@@ -163,7 +167,7 @@ def test_rubin_auto_persistence_and_capture(
         monkeypatch.setattr(
             native, "sm107_candidates", lambda *args, **kwargs: candidates
         )
-        from flashinfer.moe_ep.kernel_src.sm107 import next_cutedsl_megamoe as package
+        from flashinfer.moe_ep.shims.sm107 import cutedsl_megamoe as package
 
         monkeypatch.setattr(
             package, "sm107_candidates", lambda *args, **kwargs: candidates
@@ -389,3 +393,37 @@ def test_rubin_auto_persistence_and_capture(
         tuner.clear_cache()
         for layer in reversed(layers):
             layer.destroy()
+
+
+@pytest.mark.arch_rubin
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2, architecture=107)
+@pytest.mark.parametrize(
+    "kind,variant,policy_name",
+    [
+        pytest.param("nvfp4", "inference", "native", id="staged-nvfp4"),
+        pytest.param(
+            "mxfp4_mxfp8", "genphase", "prequantized", id="prequantized-mixed"
+        ),
+    ],
+)
+def test_two_rank_auto_persistence_and_capture(
+    kind,
+    variant,
+    policy_name,
+    monkeypatch,
+    tmp_path,
+    rubin_bootstrap,
+):
+    """Retain tuning, cache, replay and collective checks at the EP2 partition."""
+    if rubin_bootstrap.world_size != 2:
+        pytest.skip("requires torchrun with exactly 2 ranks")
+    test_rubin_auto_persistence_and_capture(
+        kind,
+        variant,
+        False,
+        (512, 256, 8, 96, 128),
+        policy_name,
+        monkeypatch,
+        tmp_path,
+        rubin_bootstrap,
+    )

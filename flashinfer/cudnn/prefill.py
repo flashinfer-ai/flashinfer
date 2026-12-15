@@ -20,6 +20,8 @@ from .utils import (
     cudnn_frontend_frost_runtime_available,
 )
 
+from .aot_bundle import seed_cudnn_frontend_bundles
+
 try:
     import cudnn
 
@@ -45,7 +47,7 @@ _CUDNN_NATIVE_HN_SUPPORTED = bool(
 def _cudnn_supports_direct_seqlens(dtype: torch.dtype, *, mixed: bool = False) -> bool:
     """Whether the backend supports token-unit offsets for this graph.
 
-    FlashInfer's FE >=1.32 floor supplies the cumulative-length inputs and
+    The required frontend supplies the cumulative-length inputs and
     ragged-offset multipliers. The backend still needs 9.24 for fp16/bf16,
     or 9.25 for FP8 and mixed cumulative/per-batch mask lengths.
     """
@@ -63,6 +65,43 @@ def _cudnn_supports_direct_seqlens(dtype: torch.dtype, *, mixed: bool = False) -
         return False
 
 
+def _cudnn_supports_device_split_count() -> bool:
+    """cuDNN-FE chooses the paged D128 split count on the device (knob SPLIT_KV_RUNTIME).
+
+    A graph declared at a class batch then serves every live batch of the class
+    without fixing the count to the declaration.
+    """
+    return CUDNN_AVAILABLE and hasattr(
+        getattr(cudnn, "knob_type", None), "SPLIT_KV_RUNTIME"
+    )
+
+
+def cudnn_class_batch(
+    batch_size: int,
+    q_bound: int,
+    num_qo_heads: int,
+    num_kv_heads: int,
+    sm_count: int,
+) -> int:
+    """Declared batch of a short-chunk class graph, else ``batch_size``.
+
+    Batch 1 keeps its own graph (cuDNN-FE compiles a batch-one kernel). From
+    batch 2, one graph serves a class: rows past the live batch are
+    zero-length sequences. The capacity follows where cuDNN-FE splits the KV
+    loop: 16 when the class packs GQA heads (fewer Q tiles), otherwise one wave
+    of unpacked units. Larger batches keep the exact declaration.
+    """
+    if batch_size < 2 or q_bound > 128 or num_kv_heads <= 0:
+        return batch_size
+    group = num_qo_heads // num_kv_heads
+    tiles = -(-q_bound // 128)
+    packed = (
+        group > 1 and -(-q_bound * group // 128) * num_kv_heads < tiles * num_qo_heads
+    )
+    capacity = 16 if packed else sm_count // (num_qo_heads * tiles)
+    return capacity if batch_size <= capacity else batch_size
+
+
 def _cudnn_supports_paged_token_offsets(
     dtype: torch.dtype, *, explicit_q: bool, explicit_kv: bool
 ) -> bool:
@@ -78,7 +117,7 @@ def _cudnn_supports_paged_token_offsets(
 
 @functools.cache
 def _cudnn_supports_paged_auto() -> bool:
-    """The qualified paged prefill selection requires FE 1.32 / cuDNN 9.24."""
+    """The qualified paged prefill selection requires the packed-split runtime and cuDNN 9.24+."""
     if not CUDNN_AVAILABLE:
         return False
     try:
@@ -93,22 +132,33 @@ def _cudnn_supports_paged_auto() -> bool:
 
 
 @functools.cache
-def _cudnn_supports_paged_gqa_auto(head_dim: int) -> bool:
-    """D256 needs FE 1.33 placement and matching native split origins."""
-    if head_dim != 256 or not _cudnn_supports_paged_auto():
+def _cudnn_has_hopper_d256_prefill_engine() -> bool:
+    """H100 / H200 D256 prefill leads FA3 on a backend engine cuDNN 9.26 added.
+
+    On 9.24 the frontend falls back to a slower engine (group 2: 0.07-0.47x FA3)
+    or its own kernel, which trails FA3 on long square prefill (#10756).
+    """
+    if not CUDNN_AVAILABLE:
         return False
     try:
-        from packaging.version import Version
+        return cudnn.backend_version() >= 92600
+    except Exception:
+        return False
 
+
+@functools.cache
+def _cudnn_supports_paged_auto_head_dim(head_dim: int) -> bool:
+    """Paged auto at D64 / D256 also needs their native packed splits and physical origins."""
+    if head_dim not in (64, 128, 256) or not _cudnn_supports_paged_auto():
+        return False
+    if head_dim == 128:
+        return True
+    try:
         binder = getattr(getattr(cudnn, "_pybind_module", None), "_SdpaThdBinder", None)
-        return (
-            Version(cudnn.__version__) >= Version("1.33.0")
-            and bool(getattr(binder, f"supports_paged_d{head_dim}_packed_split", False))
-            and bool(
-                getattr(
-                    binder, f"supports_paged_d{head_dim}_split_physical_origins", False
-                )
-            )
+        return bool(
+            getattr(binder, f"supports_paged_d{head_dim}_packed_split", False)
+        ) and bool(
+            getattr(binder, f"supports_paged_d{head_dim}_split_physical_origins", False)
         )
     except (AttributeError, TypeError, ValueError):
         return False
@@ -175,6 +225,36 @@ def _cudnn_supports_bounded_ragged(*, d128: bool = False) -> bool:
         return False
 
 
+@functools.cache
+def _sm_count(device_index: int) -> int:
+    return torch.cuda.get_device_properties(device_index).multi_processor_count
+
+
+def _ragged_one_wave_declaration(
+    batch: int, num_qo_heads: int, max_seq_q: int, max_seq_kv: int, device
+) -> Optional[tuple[int, int]]:
+    """Declared (s_q, s_kv) for a long-KV ragged step whose 128-row query
+    tiles fit in one wave, else None.
+
+    Such a step needs split-KV to fill the GPU. cuDNN offers its split-KV plans
+    only with per-request mask lengths, and runs them unsplit under a shape
+    override, so these steps get an exact-batch graph instead of the override
+    envelope. Power-of-two length classes keep graphs reusable across steps.
+    """
+    if batch < 1 or max_seq_q < 1 or max_seq_kv < max(4 * max_seq_q, 4096):
+        return None
+    if get_compute_capability(device)[0] != 10:
+        return None
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    if batch * num_qo_heads * -(-max_seq_q // 128) > _sm_count(index):
+        return None
+
+    def pow2(n: int) -> int:
+        return 1 << (int(n) - 1).bit_length()
+
+    return (1 if max_seq_q == 1 else pow2(max_seq_q), pow2(max_seq_kv))
+
+
 def _cudnn_supports_shape_override() -> bool:
     if os.environ.get(_PREFILL_SHAPE_OVERRIDE_ENV, "1") == "0":
         return False
@@ -193,7 +273,12 @@ def _override_seq_class(max_seq: int, *, is_q: bool) -> int:
 
 
 def _override_cache_shape(
-    batch_size: int, max_seq_q: int, max_seq_kv: int, *, bounded_ragged: bool = False
+    batch_size: int,
+    max_seq_q: int,
+    max_seq_kv: int,
+    *,
+    bounded_ragged: bool = False,
+    bounded_batch: bool = False,
 ) -> tuple[int, int, int]:
     """Declared (batch, s_q, s_kv) of the override graph for a real (b, s_q,
     s_kv). q and kv are classed separately (a short-q / long-kv step must not
@@ -216,7 +301,8 @@ def _override_cache_shape(
         )
         return cache_b, cache_q, cache_kv
     cache_b = max(
-        _OVERRIDE_CACHE_BATCH, 1 << (max(int(batch_size), 1) - 1).bit_length()
+        1 if bounded_batch else _OVERRIDE_CACHE_BATCH,
+        1 << (max(int(batch_size), 1) - 1).bit_length(),
     )
     return (
         cache_b,
@@ -257,7 +343,18 @@ def _get_dummy_scale_tensor(device: torch.device):
     return t
 
 
+def _device_index(stream, device) -> int:
+    if stream is not None:
+        device = stream.device
+    if isinstance(device, torch.device):
+        device = device.index
+    return torch.cuda.current_device() if device is None else int(device)
+
+
 def _create_cudnn_handle(stream=None, *, device=None):
+    # Kernels shipped with a jit-cache provider reach cuDNN-FE's compiled cache before the first build.
+    # Entries are accepted per device architecture, so seeding is per device.
+    seed_cudnn_frontend_bundles(_device_index(stream, device))
     return get_cudnn_attention_handle(cudnn, stream, device=device)
 
 
@@ -361,6 +458,7 @@ def _prefill_descriptor_key(
     token_offsets: bool = False,
     window_left: Optional[int] = None,
     sinks: Optional[torch.Tensor] = None,
+    bounded_batch: bool = False,
 ):
     if actual_seq_lens_q is not None:
         graph_b = actual_seq_lens_q.shape[0]
@@ -402,17 +500,19 @@ def _prefill_descriptor_key(
     )
     key = (core, (return_lse, layout(batch_offsets_stats) if return_lse else None))
     return (
-        _prefill_override_descriptor_key(key, override_cache)
+        _prefill_override_descriptor_key(
+            key, override_cache, bounded_batch=bounded_batch
+        )
         if override_cache is not None
         else key
     )
 
 
-def _prefill_graph_total_q(override_cache, max_total_num_rows):
+def _prefill_graph_total_q(override_cache, max_total_num_rows, *, bounded_batch=False):
     if override_cache is None:
         return max_total_num_rows
-    if override_cache[0] >= _OVERRIDE_CACHE_BATCH:
-        # Preserve the broad fallback's existing declaration and cache domain.
+    if bounded_batch or override_cache[0] >= _OVERRIDE_CACHE_BATCH:
+        # A batch-cache bound does not also declare a packed-Q capacity.
         return None
     capacity = override_cache[0] * override_cache[1]
     return (
@@ -422,7 +522,7 @@ def _prefill_graph_total_q(override_cache, max_total_num_rows):
     )
 
 
-def _prefill_override_descriptor_key(key, override_cache):
+def _prefill_override_descriptor_key(key, override_cache, *, bounded_batch=False):
     core, (return_lse, stats) = key
     (
         shape,
@@ -436,7 +536,9 @@ def _prefill_override_descriptor_key(key, override_cache):
         window_left,
         has_sinks,
     ) = core
-    total_q = _prefill_graph_total_q(override_cache, shape[3])
+    total_q = _prefill_graph_total_q(
+        override_cache, shape[3], bounded_batch=bounded_batch
+    )
 
     def indptr_layout(layout):
         if layout is None:
@@ -532,6 +634,7 @@ if CUDNN_AVAILABLE:
         token_offsets: bool = False,
         window_left: Optional[int] = None,
         sinks: Optional[torch.Tensor] = None,
+        bounded_batch: bool = False,
     ):
         global _prefill_graph_builds
         _prefill_graph_builds += 1
@@ -574,7 +677,9 @@ if CUDNN_AVAILABLE:
             )
         graph_s_qo = max_token_seq_q
         graph_s_kv = max_sequence_kv
-        graph_total_q = _prefill_graph_total_q(override_cache, max_total_num_rows)
+        graph_total_q = _prefill_graph_total_q(
+            override_cache, max_total_num_rows, bounded_batch=bounded_batch
+        )
         if override_cache is not None:
             graph_b, graph_s_qo, graph_s_kv = override_cache
         if block_tables is not None:
@@ -1028,6 +1133,13 @@ if CUDNN_AVAILABLE:
                 if actual_seq_lens_kv is not None:
                     tensors_to_return.append(cudnn_actual_seq_lens_kv)
 
+            if (
+                not use_cu_seq_lens
+                and (batch_offsets_q is not None or batch_offsets_k is not None)
+                and (actual_seq_lens_q is not None or actual_seq_lens_kv is not None)
+            ):
+                # SM120 prefill derives lengths from ragged offsets and ignores explicit ones.
+                g.deselect_engines(["sdpa_fwd_prefill_sm120"])
             if workspace_limit is not None:
                 # The same constraint applies to backend and Python engines.
                 # This graph has its own cache key; never filter a shared graph.
@@ -1185,6 +1297,7 @@ class _PrefillMetadata:
     max_total_num_rows: Optional[int] = None
     _bounded_ragged: bool = False
     _bounded_paged: bool = False
+    _bounded_batch: bool = False
     _token_offsets: bool = False
 
     def resolve(self, q, k_cache, v_cache, *, batch_offsets_units="elements"):
@@ -1218,6 +1331,7 @@ class _PrefillMetadata:
         batch_offsets_units="tokens",
         token_strides=None,
     ):
+        self._bounded_batch = False
         self._bounded_ragged = (
             q_dtype in (torch.float16, torch.bfloat16)
             # The bounded-override contract is part of FE 1.31. Keep older
@@ -1268,6 +1382,25 @@ class _PrefillMetadata:
                 if paged
                 else self.batch_offsets_k is not None
             )
+        )
+        # Hopper D256 spends work inside SDPA on the declared batch, even when
+        # execution overrides it. Keep sequence-class reuse with a bounded batch.
+        self._bounded_batch = bool(
+            direct
+            and not paged
+            and q_dtype in (torch.float16, torch.bfloat16)
+            and head_dim_qk == head_dim_vo == 256
+            and num_kv_heads > 0
+            and num_qo_heads % num_kv_heads == 0
+            and num_qo_heads // num_kv_heads in (1, 2, 4, 8, 16)
+            and self.max_token_per_sequence is not None
+            and self.max_token_per_sequence >= 2
+            and self.actual_seq_lens_q is None
+            and self.actual_seq_lens_kv is None
+            and self.window_left is None
+            and self.sinks is None
+            and self.batch_offsets_q.device.type == "cuda"
+            and get_compute_capability(self.batch_offsets_q.device) == (9, 0)
         )
         # The wrapper's initialization capacity is already fixed across
         # graph-mode replans. Preserve it without padding the packed total.
@@ -1422,6 +1555,7 @@ class _PrefillMetadata:
                 self.max_token_per_sequence,
                 self.max_sequence_kv,
                 bounded_ragged=self._bounded_ragged,
+                bounded_batch=self._bounded_batch,
             )
         return None
 
@@ -1447,6 +1581,7 @@ class _PrefillMetadata:
             token_offsets=self._token_offsets,
             window_left=self.window_left,
             sinks=self.sinks,
+            bounded_batch=self._bounded_batch,
         )
 
 
@@ -1548,6 +1683,7 @@ class _CudnnPrefillPlan:
             and previous.override_enabled == enabled
             and previous.metadata._bounded_ragged == metadata._bounded_ragged
             and previous.metadata._bounded_paged == metadata._bounded_paged
+            and previous.metadata._bounded_batch == metadata._bounded_batch
             and previous.metadata._token_offsets == metadata._token_offsets
             and previous.metadata.window_left == metadata.window_left
             and previous.exact_keys[True][0][0][1:]
@@ -1626,6 +1762,7 @@ class _CudnnPrefillPlan:
             and self.override_enabled == previous.override_enabled
             and metadata._bounded_ragged == previous.metadata._bounded_ragged
             and metadata._bounded_paged == previous.metadata._bounded_paged
+            and metadata._bounded_batch == previous.metadata._bounded_batch
         ):
             self.override = previous.override
             self.exact_keys = previous.exact_keys
@@ -1636,7 +1773,9 @@ class _CudnnPrefillPlan:
             )
             self.exact_keys = ((exact[0], (False, None)), exact)
             if self.override is not None:
-                override = _prefill_override_descriptor_key(exact, self.override)
+                override = _prefill_override_descriptor_key(
+                    exact, self.override, bounded_batch=metadata._bounded_batch
+                )
                 self.override_keys = ((override[0], (False, None)), override)
             else:
                 self.override_keys = self.exact_keys

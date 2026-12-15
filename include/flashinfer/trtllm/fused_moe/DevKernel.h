@@ -48,6 +48,17 @@ namespace moe::dev {
 
 #define LAUNCH_ESC(...) __VA_ARGS__
 
+#if defined(__CUDACC__)
+// Tokens the activation / finalize kernels visit: the host count, clamped by the optional device
+// count (rows at or beyond it hold no token). A value below zero counts as zero, as in routing.
+template <typename Params>
+__device__ __forceinline__ int32_t activeTokenCount(Params const& params) {
+  return params.numActiveTokensPtr == nullptr
+             ? params.numTokens
+             : max(0, min(params.numTokens, __ldg(params.numActiveTokensPtr)));
+}
+#endif
+
 #define LAUNCH_PDL(data, coopLaunch, types, kernel, numBlocks, numThreads, smemSize, stream) \
   cudaLaunchConfig_t config{};                                                               \
   config.gridDim = numBlocks;                                                                \
@@ -116,9 +127,9 @@ namespace moe::dev {
     FLASHINFER_WARN("Unsupported dtypeElt");                                                      \
   }
 
-// Keep the second-input choice compile-time. This doubles the 6 dtype-pair x 3 top-k-unroll x
-// 2 PDL finalize instantiations from 36 to 72 per kernel, trading build time/binary size for an
-// unchanged single-input hot path.
+// Keep the second-input choice compile-time. With the fp32 output of bf16 / fp16 elements this
+// makes 10 (element, output, expert-weight) type triples x 3 top-k unrolls x 2 second-input x 2 PDL
+// = 120 instantiations per kernel, trading build time / binary size for an unchanged hot path.
 #define LAUNCH_FINALIZE_PDL(data, types, kernel, numBlocks, numThreads, smemSize, stream)      \
   if (data.inPtr2 != nullptr) {                                                                \
     LAUNCH_PDL(data, false, LAUNCH_ESC(types, true), kernel, numBlocks, numThreads, smemSize,  \
@@ -128,27 +139,48 @@ namespace moe::dev {
                stream);                                                                        \
   }
 
+// Finalize launches: KernelParams<elt, out, expW, topK, secondInput, pdl>. The output type is the
+// element type unless Data::mDtypeOut asks for fp32 (bf16 / fp16 elements only).
+#define LAUNCH_EXPW_TYPED(launch, data, kernel, typeElt, typeOut, topK, numBlocks, numThreads, \
+                          smemSize, stream)                                                    \
+  if (data.mDtypeExpW == tg::Dtype::Fp32) {                                                    \
+    launch(data, LAUNCH_ESC(typeElt, typeOut, float, topK), kernel, numBlocks, numThreads,     \
+           smemSize, stream);                                                                  \
+  } else if (data.mDtypeExpW == tg::Dtype::Bfloat16) {                                         \
+    launch(data, LAUNCH_ESC(typeElt, typeOut, cutlass::bfloat16_t, topK), kernel, numBlocks,   \
+           numThreads, smemSize, stream);                                                      \
+  } else {                                                                                     \
+    FLASHINFER_WARN("Unsupported dtypeExpW");                                                  \
+  }
+
+#define LAUNCH_EXPW_ELT(launch, data, kernel, typeElt, topK, numBlocks, numThreads, smemSize,      \
+                        stream)                                                                    \
+  if (data.mDtypeOut == tg::Dtype::Fp32) {                                                         \
+    LAUNCH_EXPW_TYPED(launch, data, kernel, typeElt, float, topK, numBlocks, numThreads, smemSize, \
+                      stream);                                                                     \
+  } else if (data.mDtypeOut == tg::Dtype::Void || data.mDtypeOut == data.mDtypeElt) {              \
+    LAUNCH_EXPW_TYPED(launch, data, kernel, typeElt, typeElt, topK, numBlocks, numThreads,         \
+                      smemSize, stream);                                                           \
+  } else {                                                                                         \
+    FLASHINFER_WARN("Unsupported dtypeOut");                                                       \
+  }
+
 #define LAUNCH_EXPW(launch, data, kernel, topK, numBlocks, numThreads, smemSize, stream)          \
-  if (data.mDtypeElt == tg::Dtype::Fp16 && data.mDtypeExpW == tg::Dtype::Fp32) {                  \
-    launch(data, LAUNCH_ESC(cutlass::half_t, float, topK), kernel, numBlocks, numThreads,         \
-           smemSize, stream);                                                                     \
-  } else if (data.mDtypeElt == tg::Dtype::E4m3 && data.mDtypeExpW == tg::Dtype::Fp32) {           \
-    launch(data, LAUNCH_ESC(cutlass::float_e4m3_t, float, topK), kernel, numBlocks, numThreads,   \
-           smemSize, stream);                                                                     \
-  } else if (data.mDtypeElt == tg::Dtype::Bfloat16 && data.mDtypeExpW == tg::Dtype::Fp32) {       \
-    launch(data, LAUNCH_ESC(cutlass::bfloat16_t, float, topK), kernel, numBlocks, numThreads,     \
-           smemSize, stream);                                                                     \
-  } else if (data.mDtypeElt == tg::Dtype::Fp16 && data.mDtypeExpW == tg::Dtype::Bfloat16) {       \
-    launch(data, LAUNCH_ESC(cutlass::half_t, cutlass::bfloat16_t, topK), kernel, numBlocks,       \
-           numThreads, smemSize, stream);                                                         \
-  } else if (data.mDtypeElt == tg::Dtype::E4m3 && data.mDtypeExpW == tg::Dtype::Bfloat16) {       \
-    launch(data, LAUNCH_ESC(cutlass::float_e4m3_t, cutlass::bfloat16_t, topK), kernel, numBlocks, \
-           numThreads, smemSize, stream);                                                         \
-  } else if (data.mDtypeElt == tg::Dtype::Bfloat16 && data.mDtypeExpW == tg::Dtype::Bfloat16) {   \
-    launch(data, LAUNCH_ESC(cutlass::bfloat16_t, cutlass::bfloat16_t, topK), kernel, numBlocks,   \
-           numThreads, smemSize, stream);                                                         \
+  if (data.mDtypeElt == tg::Dtype::Fp16) {                                                        \
+    LAUNCH_EXPW_ELT(launch, data, kernel, cutlass::half_t, topK, numBlocks, numThreads, smemSize, \
+                    stream);                                                                      \
+  } else if (data.mDtypeElt == tg::Dtype::E4m3) {                                                 \
+    if (data.mDtypeOut == tg::Dtype::Void || data.mDtypeOut == tg::Dtype::E4m3) {                 \
+      LAUNCH_EXPW_TYPED(launch, data, kernel, cutlass::float_e4m3_t, cutlass::float_e4m3_t, topK, \
+                        numBlocks, numThreads, smemSize, stream);                                 \
+    } else {                                                                                      \
+      FLASHINFER_WARN("Unsupported dtypeOut for e4m3 elements");                                  \
+    }                                                                                             \
+  } else if (data.mDtypeElt == tg::Dtype::Bfloat16) {                                             \
+    LAUNCH_EXPW_ELT(launch, data, kernel, cutlass::bfloat16_t, topK, numBlocks, numThreads,       \
+                    smemSize, stream);                                                            \
   } else {                                                                                        \
-    FLASHINFER_WARN("Unsupported pair");                                                          \
+    FLASHINFER_WARN("Unsupported dtypeElt");                                                      \
   }
 
 #define LAUNCH_TOPK_EXPW_WITH(launch, data, kernel, numBlocks, numThreads, smemSize, stream) \
@@ -203,6 +235,8 @@ struct Data {
 
   int32_t innerDim;
   int32_t numTokens;
+  // Optional device count of leading live tokens; see MoERunnerArgs::num_active_tokens_ptr.
+  int32_t const* numActiveTokensPtr = nullptr;
   int32_t topK;
   int32_t* expandedIdxToPermutedIdx;
 
@@ -219,6 +253,17 @@ struct Data {
   // Only read when one of the pointers above is set.
   int32_t const* ctaIdxXyToBatchIdx = nullptr;
   int32_t tileTokensDim{0};
+
+  // Persistent DeepSeek FP8 activation (activationDeepSeekKernelPersistent128): the permuted
+  // row -> token map (-1 for the padding rows inside an expert's last tile; at least
+  // totalMaxPaddedTokens entries) and the upper bound on the padded row count (the permuted
+  // buffers hold at least this many rows; the live count is *totalNumPaddedTokens, on the
+  // device). The persistent kernel runs only when persistentActivationSupported() holds (map and
+  // bound set, 128-wide scale blocks, a row width that is a whole number of blocks, 16-byte
+  // aligned buffers, and the tile -> expert map when the per-expert controls are set); otherwise
+  // the pair-parallel activationDeepSeekKernel runs.
+  int32_t const* permutedIdxToTokenIdx = nullptr;
+  int32_t totalMaxPaddedTokens{0};
 };
 
 template <typename Type_, int32_t NumTokensPerCta_, bool UsePdl_>
@@ -236,6 +281,7 @@ struct KernelParams {
 
   int32_t innerDim;
   int32_t numTokens;
+  int32_t const* numActiveTokensPtr = nullptr;
   int32_t topK;
   int32_t* expandedIdxToPermutedIdx;
 
@@ -246,6 +292,9 @@ struct KernelParams {
   float const* gatedActClampLimitPtr = nullptr;
   int32_t const* ctaIdxXyToBatchIdx = nullptr;
   int32_t tileTokensDim{0};
+
+  int32_t const* permutedIdxToTokenIdx = nullptr;
+  int32_t totalMaxPaddedTokens{0};
 
   static KernelParams setKernelParams(Data const& data) {
     KernelParams params;
@@ -260,6 +309,7 @@ struct KernelParams {
 
     params.innerDim = data.innerDim;
     params.numTokens = data.numTokens;
+    params.numActiveTokensPtr = data.numActiveTokensPtr;
     params.topK = data.topK;
     params.totalNumPaddedTokens = data.totalNumPaddedTokens;
 
@@ -268,6 +318,9 @@ struct KernelParams {
     params.gatedActClampLimitPtr = data.gatedActClampLimitPtr;
     params.ctaIdxXyToBatchIdx = data.ctaIdxXyToBatchIdx;
     params.tileTokensDim = data.tileTokensDim;
+
+    params.permutedIdxToTokenIdx = data.permutedIdxToTokenIdx;
+    params.totalMaxPaddedTokens = data.totalMaxPaddedTokens;
 
     return params;
   }
@@ -406,9 +459,17 @@ namespace tg = batchedGemm::trtllm::gen;
 
 struct Data {
   tg::Dtype mDtypeElt{tg::Dtype::Fp16};
+  // Output element type: Void means mDtypeElt; Fp32 converts bf16 / fp16 inputs on store.
+  tg::Dtype mDtypeOut{tg::Dtype::Void};
   tg::Dtype mDtypeExpW{tg::Dtype::Bfloat16};
   bool mUsePdl{false};
   bool mUseDeepSeekFp8{false};
+  // The GEMM producing inPtr already stored every token with exactly one local expert in outPtr
+  // (scaled by its expert weight); only zero rows and multi-expert tokens remain.
+  bool mSingleExpertTokensDone{false};
+  // Write the zero rows of tokens without a local expert. When false, their rows of outPtr (and
+  // of outDqSfsPtr) are left as they are, for callers that never read them.
+  bool mZeroRowsWithoutLocalExpert{true};
 
   void* inPtr;
   void* inPtr2 = nullptr;
@@ -420,6 +481,8 @@ struct Data {
   int32_t* expandedIdxToPermutedIdx;
 
   int32_t numTokens;
+  // Optional device count of leading live tokens; rows at or beyond it are not written.
+  int32_t const* numActiveTokensPtr = nullptr;
   int32_t numExperts;
   int32_t topK;
   // Final output row width of the MoE block.
@@ -429,10 +492,11 @@ struct Data {
   int32_t const* totalNumPaddedTokens;
 };
 
-template <typename Type_, typename TypeExpW_, int TopKUnrollFactor_, bool UseSecondInput_,
-          bool UsePdl_>
+template <typename Type_, typename TypeOut_, typename TypeExpW_, int TopKUnrollFactor_,
+          bool UseSecondInput_, bool UsePdl_>
 struct KernelParams {
   using Type = Type_;
+  using TypeOut = TypeOut_;
   using TypeExpW = TypeExpW_;
   static constexpr int TopKUnrollFactor = TopKUnrollFactor_;
   static constexpr bool UseSecondInput = UseSecondInput_;
@@ -441,7 +505,7 @@ struct KernelParams {
   Type const* inPtr;
   Type const* inPtr2;
   TypeExpW const* expertWeightsPtr;
-  Type* outPtr;
+  TypeOut* outPtr;
 
   float* inDqSfsPtr = nullptr;
   float* outDqSfsPtr = nullptr;
@@ -451,9 +515,11 @@ struct KernelParams {
   int32_t hiddenDim;
   int32_t hiddenDimPadded;
   int32_t numTokens;
+  int32_t const* numActiveTokensPtr = nullptr;
   int32_t numExperts;
   int32_t topK;
   int32_t const* totalNumPaddedTokens;
+  bool zeroRowsWithoutLocalExpert;
 
   static KernelParams setKernelParams(Data const& data) {
     KernelParams params;
@@ -461,7 +527,8 @@ struct KernelParams {
     params.inPtr = (Type*)data.inPtr;
     params.inPtr2 = (Type*)data.inPtr2;
     params.expertWeightsPtr = (TypeExpW*)data.expertWeightsPtr;
-    params.outPtr = (Type*)data.outPtr;
+    params.outPtr = (TypeOut*)data.outPtr;
+    params.numActiveTokensPtr = data.numActiveTokensPtr;
     params.inDqSfsPtr = data.inDqSfsPtr;
     params.outDqSfsPtr = data.outDqSfsPtr;
 
@@ -473,6 +540,7 @@ struct KernelParams {
     params.numExperts = data.numExperts;
     params.topK = data.topK;
     params.totalNumPaddedTokens = data.totalNumPaddedTokens;
+    params.zeroRowsWithoutLocalExpert = data.mZeroRowsWithoutLocalExpert;
 
     return params;
   }

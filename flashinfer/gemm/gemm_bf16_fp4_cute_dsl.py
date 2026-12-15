@@ -89,7 +89,10 @@ def _select_bf16_fp4_k_splits(
         # Split only the tile shapes that the tactic space pairs with splits.
         return 1
     tiles = -(-m // tile_m) * -(-n // tile_n)
-    if tiles * 3 > sm_count:
+    # For multi-row decode with a long K, halving the mainloop pays for the
+    # reduction launch even when the unsplit grid occupies half a wave.
+    max_tiles = sm_count // (2 if m > 1 and k >= 2048 else 3)
+    if tiles > max_tiles:
         return 1
     k_tiles = k // tile_k
     for splits in (8, 4, 2):
@@ -1068,7 +1071,7 @@ def _cute_dsl_bf16_fp4_runner(enable_pdl: bool = True) -> TunableRunner:
                 # occupancy multiplies the co-resident CTA slots per SM, so
                 # occ2 x split-K fits 2x the pieces in one wave.
                 slots = sm_count * cfg[6]
-                base_waves = -(-tiles // sm_count)
+                base_waves = -(-tiles // slots)
                 split_waves = (-(-tiles * splits // slots)) / splits
                 return split_waves <= 0.75 * base_waves
 

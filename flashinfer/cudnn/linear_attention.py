@@ -26,7 +26,7 @@ from typing import Optional, Union
 import torch
 
 from ..api_logging import flashinfer_api
-from ..utils import _get_cache_buf, get_device_index
+from ..utils import _get_cache_buf, _configure_cudnn_compiled_cache, get_device_index
 
 try:
     import cudnn
@@ -35,8 +35,6 @@ try:
 except Exception:
     cudnn = None
     CUDNN_AVAILABLE = False
-
-_MIN_FRONTEND_VERSION = (1, 29)
 
 
 def _linear_gate(g: Optional[torch.Tensor], ones_shape, dtype, device):
@@ -162,29 +160,16 @@ def _linear_attention_auto_available() -> bool:
     if not CUDNN_AVAILABLE:
         return False
     try:
-        return Version(cudnn.__version__) >= Version("1.31") and (
-            Version(version("nvidia-cutlass-dsl")) >= Version("4.7")
-        )
+        return Version(version("nvidia-cutlass-dsl")) >= Version("4.7")
     except (AttributeError, InvalidVersion, PackageNotFoundError):
         return False
 
 
-def _check_cudnn_frontend(feature: str, minimum=_MIN_FRONTEND_VERSION) -> None:
-    """Fail fast on a frontend that has no linear-attention graph node."""
+def _check_cudnn_frontend(feature: str) -> None:
+    """Require the optional cuDNN runtime for explicit calls."""
     if not CUDNN_AVAILABLE:
         raise RuntimeError(
             f"cuDNN {feature} requires the cudnn Python frontend. Install with: "
-            "pip install -U 'nvidia-cudnn-frontend[cutedsl]'"
-        )
-    try:
-        version = tuple(int(part) for part in cudnn.__version__.split(".")[:2])
-    except (ValueError, AttributeError):
-        return
-    if version < minimum:
-        want = ".".join(str(part) for part in minimum)
-        raise RuntimeError(
-            f"cuDNN {feature} requires cudnn-frontend >= {want}, found "
-            f"{cudnn.__version__}. Upgrade with: "
             "pip install -U 'nvidia-cudnn-frontend[cutedsl]'"
         )
 
@@ -193,6 +178,7 @@ def _create_cudnn_handle(stream: torch.cuda.Stream):
     handle = _cudnn_handles.get(stream.device_index)
     if handle is None:
         with torch.cuda.device(stream.device_index):
+            _configure_cudnn_compiled_cache()
             handle = cudnn.create_handle()
         _cudnn_handles[stream.device_index] = handle
     cudnn.set_stream(handle, stream.cuda_stream)
@@ -377,7 +363,9 @@ if CUDNN_AVAILABLE:
             if overwrite_initial_state:
                 attrs["overwrite_initial_state"] = True
 
-            O, fs, _checkpoints = getattr(graph, family)(**ports, **attrs)
+            # Outputs come in a fixed order that FE releases extend at the end
+            # (1.33 appends composed_initial_state); only O and final_state are used.
+            O, fs = getattr(graph, family)(**ports, **attrs)[:2]
 
             O.set_uid(UIDs.O_UID.value).set_output(True).set_dim(
                 list(o.shape)
@@ -420,13 +408,7 @@ if CUDNN_AVAILABLE:
         # Cache the completed build, including a compatibility fallback. A
         # failed overwrite graph must neither enter the cache nor be retried
         # on every warm call. This is an FE capability, not a backend version.
-        try:
-            version = tuple(int(part) for part in cudnn.__version__.split(".")[:2])
-        except (AttributeError, ValueError):
-            version = ()
-        overwrite = overwrite_initial_state and (
-            version >= (1, 30) or kwargs.get("state_indices") is not None
-        )
+        overwrite = overwrite_initial_state
         try:
             result = _create_la_graph(
                 *args, overwrite_initial_state=overwrite, **kwargs
@@ -792,7 +774,6 @@ def cudnn_chunk_gated_delta_rule(
     num_seqs = cu_seqlens.shape[0] - 1
     overwrite = False
     if state_indices is not None:
-        _check_cudnn_frontend("GDN state pools", (1, 31))
         overwrite = _validate_la_state_pool(
             state_indices,
             initial_state,
@@ -958,7 +939,6 @@ def cudnn_chunk_gated_delta_product(
     num_seqs = cu_seqlens.shape[0] - 1
     overwrite = False
     if state_indices is not None:
-        _check_cudnn_frontend("GDP state pools", (1, 31))
         overwrite = _validate_la_state_pool(
             state_indices,
             initial_state,
@@ -1122,7 +1102,6 @@ def cudnn_chunk_gated_delta_rule2(
     num_seqs = cu_seqlens.shape[0] - 1
     overwrite = False
     if state_indices is not None:
-        _check_cudnn_frontend("GDN2 state pools", (1, 31))
         overwrite = _validate_la_state_pool(
             state_indices,
             initial_state,
@@ -1223,8 +1202,9 @@ def cudnn_recurrent_kda(
     ordinary multi-token prefill subset: no speculative decode,
     no ``initial_state_source``, no state checkpoints.
 
-    Requires cudnn-frontend 1.31.0+ with the ``cutedsl`` extra. Everything else
-    the engine decides for itself.
+    Requires cudnn-frontend 1.31.0+ with the ``cutedsl`` extra. The wrapper
+    also refuses ``use_gate_in_kernel`` without ``lower_bound`` (see
+    ``lower_bound``); everything else the engine decides for itself.
 
     Parameters
     ----------
@@ -1260,6 +1240,10 @@ def cudnn_recurrent_kda(
         Read ``beta`` as logits and apply the sigmoid in the kernel.
     lower_bound : float, optional
         Safe-gate lower bound, forwarded as cuDNN's ``gate_lower_bound``.
+        Required with ``use_gate_in_kernel``: cuDNN's in-kernel KDA gate is
+        ``lower_bound * sigmoid(exp(A_log) * (g + dt_bias))`` and has no
+        unbounded ``-exp(A_log) * softplus(g + dt_bias)`` form, so ``None``
+        raises ``ValueError``.
     cu_seqlens : torch.Tensor
         ``[num_seqs + 1]`` int32 or int64. Required.
     initial_state, output_state : torch.Tensor, optional
@@ -1300,6 +1284,15 @@ def cudnn_recurrent_kda(
         raise ValueError(
             "cudnn_recurrent_kda: use_gate_in_kernel requires both A_log and dt_bias"
         )
+    if use_gate_in_kernel and lower_bound is None:
+        raise ValueError(
+            "cudnn_recurrent_kda: use_gate_in_kernel requires a lower_bound: "
+            "cuDNN's in-kernel KDA gate is lower_bound * sigmoid(exp(A_log) * "
+            "(g + dt_bias)) and has no unbounded -exp(A_log) * softplus(g + dt_bias) "
+            "form. To keep the softplus gate, pass it precomputed in log space "
+            "as g with use_gate_in_kernel=False; pass a negative lower_bound "
+            "only for a model that uses the bounded sigmoid gate."
+        )
 
     out_shape = tuple(v.shape)
     q = q.squeeze(0) if q.dim() == 4 else q
@@ -1325,7 +1318,6 @@ def cudnn_recurrent_kda(
     o = output.squeeze(0) if output.dim() == 4 else output
     num_seqs = cu_seqlens.shape[0] - 1
     if state_indices is not None:
-        _check_cudnn_frontend("KDA state pools", (1, 31))
         if num_seqs <= 0 or q.shape[0] <= num_seqs:
             raise NotImplementedError(
                 "cuDNN KDA state_indices requires ordinary packed multi-token prefill"

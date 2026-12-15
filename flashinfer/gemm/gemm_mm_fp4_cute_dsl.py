@@ -31,6 +31,7 @@ def _blockscaled_gemm_cache_key_files() -> tuple:
         dense_blockscaled_gemm_sm100,
         dense_blockscaled_gemm_sm100_common,
         dense_blockscaled_gemm_sm103,
+        epilogue_utils,
     )
 
     return (
@@ -38,6 +39,7 @@ def _blockscaled_gemm_cache_key_files() -> tuple:
         dense_blockscaled_gemm_sm100.__file__,
         dense_blockscaled_gemm_sm100_common.__file__,
         dense_blockscaled_gemm_sm103.__file__,
+        epilogue_utils.__file__,
     )
 
 
@@ -74,6 +76,7 @@ def _compile_block_scaled_gemm(
     per_token_alpha=None,
     disk_kernel_name_fn=None,
     cache_key_files_fn=None,
+    dynamic_max_active_clusters=False,
 ):
     """Compile a block-scaled GEMM kernel via CuTe DSL and cache it.
 
@@ -90,6 +93,10 @@ def _compile_block_scaled_gemm(
     For FP4 runners, ``ab_cutlass_dtype`` is ``Uint8`` because FP4 data is
     stored as uint8 in torch (2 FP4 values per byte); the kernel wrapper
     recasts from Uint8 to Float4E2M1FN internally.
+
+    With ``dynamic_max_active_clusters`` the compiled kernel takes the returned
+    ``max_active_clusters`` as its last launch argument, and its disk name does
+    not depend on the GPU, so jit-cache providers can ship it.
     """
     if device_index is None:
         device_index = torch.cuda.current_device()
@@ -117,6 +124,7 @@ def _compile_block_scaled_gemm(
         batch_size=batch_size,
         max_active_clusters=max_active_clusters,
         per_token_alpha=per_token_alpha,
+        dynamic_max_active_clusters=dynamic_max_active_clusters,
     )
 
     if cache_module_name is None:
@@ -130,7 +138,11 @@ def _compile_block_scaled_gemm(
             cache_key_files_fn = _blockscaled_gemm_cache_key_files
         compiled_gemm = build_and_load_cute_dsl_kernel(
             cache_module_name,
-            disk_kernel_name_fn(cache_key, batch_size, max_active_clusters),
+            disk_kernel_name_fn(
+                cache_key,
+                batch_size,
+                None if dynamic_max_active_clusters else max_active_clusters,
+            ),
             compile_kernel,
             extra_key_files=cache_key_files_fn(),
         )
@@ -209,7 +221,10 @@ def _mm_mxfp8_cache_key(
 
 
 def _mxfp8_blockscaled_kernel_disk_name(cache_key, batch_size, max_active_clusters):
-    """On-disk kernel name encoding every SM100 mm_mxfp8 codegen parameter."""
+    """On-disk kernel name encoding every SM100 mm_mxfp8 codegen parameter.
+
+    ``max_active_clusters`` None means the kernel takes it at launch.
+    """
     (
         sf_vec_size,
         mma_tiler_mn,
@@ -226,7 +241,117 @@ def _mxfp8_blockscaled_kernel_disk_name(cache_key, batch_size, max_active_cluste
         f"_c{cluster_shape_mn[0]}x{cluster_shape_mn[1]}"
         f"_swap{int(swap_ab)}_pf{int(use_prefetch)}"
         f"_pdl{int(enable_pdl)}_{dtype}_splitk{split_k_slices}"
+        f"_b{batch_size}_mac{'dyn' if max_active_clusters is None else max_active_clusters}"
+    )
+
+
+def _mm_mxfp8_sm107_cache_key(
+    mma_tiler_mn, cluster_shape_mn, swap_ab, mma_inst_shape_m, out_dtype
+):
+    """In-memory and on-disk specialization key for SM107 mm_mxfp8."""
+    return (mma_tiler_mn, cluster_shape_mn, swap_ab, mma_inst_shape_m, out_dtype)
+
+
+def _mxfp8_sm107_kernel_disk_name(cache_key, batch_size, max_active_clusters):
+    """On-disk kernel name encoding every SM107 mm_mxfp8 codegen parameter.
+
+    The SM107 kernel's MMA inst/tiler K are module constants, so they are
+    covered by the source fingerprint rather than the name.
+    """
+    mma_tiler_mn, cluster_shape_mn, swap_ab, mma_inst_shape_m, out_dtype = cache_key
+    dtype = str(out_dtype).removeprefix("torch.")
+    return (
+        f"t{mma_tiler_mn[0]}x{mma_tiler_mn[1]}"
+        f"_c{cluster_shape_mn[0]}x{cluster_shape_mn[1]}"
+        f"_swap{int(swap_ab)}_im{mma_inst_shape_m}_{dtype}"
         f"_b{batch_size}_mac{max_active_clusters}"
+    )
+
+
+def _blockscaled_mxfp8_sm107_cache_key_files() -> tuple:
+    """Source files whose content invalidates the on-disk SM107 mm_mxfp8 kernels."""
+    from . import gemm_base
+    from .kernels import (
+        dense_blockscaled_gemm_sm100,
+        dense_blockscaled_gemm_sm100_common,
+        dense_blockscaled_gemm_sm107,
+        epilogue_utils,
+        utils as kernel_utils,
+    )
+
+    # Include the SM100 base, epilogue helpers, and SM107 MMA K constants.
+    return (
+        __file__,
+        dense_blockscaled_gemm_sm107.__file__,
+        dense_blockscaled_gemm_sm100.__file__,
+        dense_blockscaled_gemm_sm100_common.__file__,
+        epilogue_utils.__file__,
+        kernel_utils.__file__,
+        gemm_base.__file__,
+    )
+
+
+def _mm_mxfp8_sm120_cache_key(
+    sf_vec_size,
+    mma_tiler_mn,
+    cluster_shape_mn,
+    swap_ab,
+    use_prefetch,
+    kernel_type,
+    use_tma_store,
+    enable_pdl,
+    out_dtype,
+):
+    """In-memory and on-disk specialization key for SM120 (b12x) mm_mxfp8."""
+    return (
+        sf_vec_size,
+        mma_tiler_mn,
+        cluster_shape_mn,
+        swap_ab,
+        use_prefetch,
+        kernel_type,
+        use_tma_store,
+        enable_pdl,
+        out_dtype,
+    )
+
+
+def _mxfp8_sm120_kernel_disk_name(cache_key, batch_size, max_active_clusters):
+    """On-disk kernel name encoding every SM120 mm_mxfp8 codegen parameter."""
+    (
+        sf_vec_size,
+        mma_tiler_mn,
+        cluster_shape_mn,
+        swap_ab,
+        use_prefetch,
+        kernel_type,
+        use_tma_store,
+        enable_pdl,
+        out_dtype,
+    ) = cache_key
+    tma = "x" if use_tma_store is None else int(use_tma_store)
+    dtype = str(out_dtype).removeprefix("torch.")
+    return (
+        f"sf{sf_vec_size}_t{mma_tiler_mn[0]}x{mma_tiler_mn[1]}"
+        f"_c{cluster_shape_mn[0]}x{cluster_shape_mn[1]}"
+        f"_swap{int(swap_ab)}_pf{int(use_prefetch)}_{kernel_type}"
+        f"_tma{tma}_pdl{int(enable_pdl)}_{dtype}"
+        f"_b{batch_size}_mac{max_active_clusters}"
+    )
+
+
+def _blockscaled_mxfp8_sm120_cache_key_files() -> tuple:
+    """Source files whose content invalidates the on-disk SM120 mm_mxfp8 kernels."""
+    from ..cute_dsl import utils as cute_dsl_utils
+    from . import gemm_mm_mxfp8_cute_dsl
+    from .kernels import dense_blockscaled_gemm_sm120_b12x
+
+    # cute_dsl.utils builds the kernel's scale-factor shared-memory layouts.
+    return (
+        __file__,
+        dense_blockscaled_gemm_sm120_b12x.__file__,
+        cute_dsl_utils.__file__,
+        gemm_mm_mxfp8_cute_dsl.__file__,
     )
 
 
@@ -243,12 +368,48 @@ def _make_blockscaled_gemm_compile_fn(
     batch_size,
     max_active_clusters,
     per_token_alpha=None,
+    dynamic_max_active_clusters=False,
 ):
     """Build a zero-arg closure that runs ``cute.compile`` for gemm."""
     import cutlass
     import cutlass.cute as cute
 
     from cutlass.cute.runtime import make_ptr
+
+    # The kernels type max_active_clusters as Constexpr (public classes, other
+    # callers). Only the top-level annotation decides what becomes a launch
+    # argument, so this wrapper makes it one without changing the kernels.
+    @cute.jit
+    def dynamic_occupancy_wrapper(
+        mA: cute.Tensor,
+        mB: cute.Tensor,
+        mC: cute.Tensor,
+        sf_m: cutlass.Int64,
+        sf_n: cutlass.Int64,
+        sf_k: cutlass.Int64,
+        l: cutlass.Constexpr,
+        a_sf_ptr: cute.Pointer,
+        b_sf_ptr: cute.Pointer,
+        alpha_tensor: cute.Tensor,
+        max_active_clusters: cutlass.Int32,
+        current_stream,
+        swap_ab: cutlass.Constexpr,
+    ):
+        gemm.wrapper(
+            mA,
+            mB,
+            mC,
+            sf_m,
+            sf_n,
+            sf_k,
+            l,
+            a_sf_ptr,
+            b_sf_ptr,
+            alpha_tensor,
+            max_active_clusters,
+            current_stream,
+            swap_ab,
+        )
 
     def compile_kernel():
         sym_m = cute.sym_int()
@@ -294,7 +455,7 @@ def _make_blockscaled_gemm_compile_fn(
         stream_fake = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
 
         return cute.compile(
-            gemm.wrapper,
+            dynamic_occupancy_wrapper if dynamic_max_active_clusters else gemm.wrapper,
             a_fake,
             b_fake,
             c_fake,
@@ -305,7 +466,9 @@ def _make_blockscaled_gemm_compile_fn(
             a_sf_ptr,
             b_sf_ptr,
             alpha_fake,
-            max_active_clusters,
+            cutlass.Int32(max_active_clusters)
+            if dynamic_max_active_clusters
+            else max_active_clusters,
             stream_fake,
             swap_ab,
             options="--opt-level 2 --enable-tvm-ffi",
@@ -408,8 +571,7 @@ def _mm_fp4_precompile_worker(payload):
             compile_fn,
             _hash_source_files(tuple(payload["key_files"])),
         )
-        if not spec.is_compiled:
-            spec.compile_and_persist()
+        spec.compile_and_persist(force=False)
         return (kernel_name, None)
     except Exception as e:  # noqa: BLE001 -- reported to the parent
         return (kernel_name, f"{type(e).__name__}: {e}")
@@ -490,18 +652,29 @@ def _get_mm_fp4_cute_dsl_compile_workers() -> int:
 
 
 def _run_mm_fp4_precompile_pool(payloads) -> None:
-    """Compile mm_fp4 tactics into the on-disk cache with a subprocess pool.
+    """Compile mm_fp4 tactics with workers shared by the autotune context.
 
-    Each subprocess runs _mm_fp4_precompile_worker.
+    Each device's pool is sized on first use and released when the outermost
+    tuning-enabled context exits. Calls outside a context use a temporary pool.
     """
     from multiprocessing import get_context
 
-    num_workers = min(_get_mm_fp4_cute_dsl_compile_workers(), len(payloads))
-    logger.info(
-        f"[mm_fp4 cute-dsl] precompiling {len(payloads)} tactics "
-        f"with {num_workers} workers"
-    )
-    with get_context("spawn").Pool(num_workers) as pool:
+    from ..autotuner._resources import get_tuning_resource
+
+    logger.info(f"[mm_fp4 cute-dsl] precompiling {len(payloads)} tactics")
+
+    def make_pool():
+        num_workers = min(_get_mm_fp4_cute_dsl_compile_workers(), len(payloads))
+        logger.info(f"[mm_fp4 cute-dsl] starting {num_workers} compile workers")
+        return get_context("spawn").Pool(num_workers)
+
+    # Size once: live workers themselves lower the available host memory.
+    key = ("mm_fp4_compile_pool", payloads[0]["device_index"])
+    pool = get_tuning_resource(key, make_pool)
+    if pool is None:
+        with make_pool() as pool:
+            results = pool.map(_mm_fp4_precompile_worker, payloads)
+    else:
         results = pool.map(_mm_fp4_precompile_worker, payloads)
     for kernel_name, err in results:
         if err is not None:

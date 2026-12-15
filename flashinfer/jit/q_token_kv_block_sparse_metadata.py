@@ -14,32 +14,48 @@ See the License for the specific language governing permissions and
 limitations under the License.
 """
 
-import functools
 from pathlib import Path
 
 from . import env as jit_env
 from .core import JitSpec, gen_jit_spec
 
 
+_DEFAULT_PACKAGE_CSRC_DIR = Path(__file__).resolve().parents[1] / "data" / "csrc"
+
+
 def _q_token_kv_block_sparse_source_paths() -> tuple[list[Path], list[str | Path]]:
-    """Resolve checkout-local QToken-KvBlock-Sparse-Attention sources, with installed-package fallback."""
+    """Resolve QToken-KvBlock-Sparse-Attention sources from FLASHINFER_CSRC_DIR.
 
-    checkout = Path(__file__).resolve().parents[2]
-    checkout_sources = [
-        checkout / "csrc" / "prims_ts_q_token_kv_block_sparse_metadata.cu",
-        checkout / "csrc" / "prims_ts_q_token_kv_block_sparse_metadata_jit_binding.cu",
+    Falls back to the importing checkout only when ``FLASHINFER_CSRC_DIR`` is
+    still the default runtime package-data path (editable checkout without
+    ``flashinfer/data``). Explicit overrides such as ``aot.generate_jit_specs``
+    never silently pull files from the importing checkout.
+    """
+
+    csrc_dir = Path(jit_env.FLASHINFER_CSRC_DIR)
+    csrc_sources = [
+        csrc_dir / "prims_ts_q_token_kv_block_sparse_metadata.cu",
+        csrc_dir / "prims_ts_q_token_kv_block_sparse_metadata_jit_binding.cu",
     ]
-    checkout_include = checkout / "include"
-    if all(path.is_file() for path in checkout_sources) and checkout_include.is_dir():
-        return checkout_sources, [checkout_include]
-    return [
-        jit_env.FLASHINFER_CSRC_DIR / "prims_ts_q_token_kv_block_sparse_metadata.cu",
-        jit_env.FLASHINFER_CSRC_DIR
-        / "prims_ts_q_token_kv_block_sparse_metadata_jit_binding.cu",
-    ], []
+    if all(path.is_file() for path in csrc_sources):
+        return csrc_sources, []
+    if csrc_dir.resolve() == _DEFAULT_PACKAGE_CSRC_DIR.resolve():
+        checkout = Path(__file__).resolve().parents[2]
+        checkout_sources = [
+            checkout / "csrc" / "prims_ts_q_token_kv_block_sparse_metadata.cu",
+            checkout
+            / "csrc"
+            / "prims_ts_q_token_kv_block_sparse_metadata_jit_binding.cu",
+        ]
+        checkout_include = checkout / "include"
+        if (
+            all(path.is_file() for path in checkout_sources)
+            and checkout_include.is_dir()
+        ):
+            return checkout_sources, [checkout_include]
+    return csrc_sources, []
 
 
-@functools.cache
 def gen_prims_ts_q_token_kv_block_sparse_metadata_module() -> JitSpec:
     """Build the JIT spec for direct Q1 and grouped sort-union metadata."""
 
@@ -48,5 +64,4 @@ def gen_prims_ts_q_token_kv_block_sparse_metadata_module() -> JitSpec:
         "prims_ts_q_token_kv_block_sparse_metadata_head_aware",
         sources,
         extra_include_paths=include_paths,
-        extra_cuda_cflags=["-lineinfo"],
     )

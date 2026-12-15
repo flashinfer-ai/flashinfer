@@ -202,9 +202,8 @@ def test_fp8_decode_is_rejected_before_log2_probe(monkeypatch, prepared):
         window_left=-1,
         sinks=None,
     )
-    with pytest.raises(
-        ValueError, match="only supports torch.float16 and torch.bfloat16"
-    ):
+    # FP8 q/KV is served, an FP8 output is not.
+    with pytest.raises(ValueError, match="FP8 decode writes torch.float16"):
         if prepared:
             decode.prepare_cudnn_batch_decode(q, k, k, 0.125, **kwargs)
         else:
@@ -307,10 +306,9 @@ def test_cudnn_log2_capture_replan_and_base_switch(monkeypatch, kind, dtype, nat
             return wrapper.run(q, keys, values, **kwargs)
         return wrapper.run(q, (k, v), **kwargs)
 
-    # Paged preparation needs mixed-form sequence lengths (cuDNN 9.25+).
-    # Older runtimes still exercise correctness, capture and replan below.
-    prepared_supported = kind != "paged" or prefill._cudnn_supports_direct_seqlens(
-        dtype, mixed=True
+    # The paged wrapper stages explicit Q and KV lengths, supported from 9.24.
+    prepared_supported = kind != "paged" or prefill._cudnn_supports_paged_token_offsets(
+        dtype, explicit_q=True, explicit_kv=True
     )
 
     def check_graph(wrapper, expected_native):

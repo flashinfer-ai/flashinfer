@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""H100 admission follows the native provider boundary without readback."""
+"""H100 / H200 admission follows the native provider boundary without readback."""
 
 from itertools import accumulate
 from types import SimpleNamespace
@@ -25,6 +25,11 @@ import flashinfer.prefill as fp
 pytestmark = pytest.mark.cpu_only
 
 
+@pytest.fixture(params=[torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+def dtype(request):
+    return request.param
+
+
 def route(
     monkeypatch,
     qs,
@@ -34,18 +39,21 @@ def route(
     sms=132,
     name="NVIDIA H100 80GB HBM3",
     available=True,
+    engine=True,
+    dtype=torch.bfloat16,
     **changes,
 ):
     monkeypatch.setattr(fp, "get_compute_capability", lambda device: cc)
     monkeypatch.setattr(fp, "get_device_sm_count", lambda device: sms)
     monkeypatch.setattr(fp, "get_device_name", lambda device: name)
     monkeypatch.setattr(fp, "_cudnn_supports_paged_auto", lambda: available)
+    monkeypatch.setattr(fp, "_cudnn_has_hopper_d256_prefill_engine", lambda: engine)
     args = dict(
         device=torch.device("cpu"),
         layout="HND",
-        q_dtype=torch.bfloat16,
-        kv_dtype=torch.bfloat16,
-        o_dtype=torch.bfloat16,
+        q_dtype=dtype,
+        kv_dtype=dtype,
+        o_dtype=dtype,
         head_dim_qk=256,
         head_dim_vo=256,
         batch=len(qs),
@@ -63,17 +71,44 @@ def route(
     return fp._hopper_paged_auto_cudnn(**args)
 
 
+@pytest.mark.parametrize("layout", ["HND", "NHD"])
+@pytest.mark.parametrize("page_size", [16, 32, 64, 128])
+def test_layout_and_page_transfer(dtype, monkeypatch, layout, page_size):
+    assert route(
+        monkeypatch, [65], [16379], dtype=dtype, layout=layout, page_size=page_size
+    )
+    assert not route(
+        monkeypatch, [65], [65], dtype=dtype, layout=layout, page_size=page_size
+    )
+
+
+@pytest.mark.parametrize("layout", ["HND", "NHD"])
+@pytest.mark.parametrize("page_size", [16, 32, 64, 128])
+def test_noncausal_keeps_its_qualified_storage_domain(
+    dtype, monkeypatch, layout, page_size
+):
+    # The layout/page proposal was qualified with a causal mask. Merging the
+    # independent noncausal feature must not admit their unmeasured product.
+    assert route(
+        monkeypatch,
+        [65],
+        [16379],
+        dtype=dtype,
+        layout=layout,
+        page_size=page_size,
+        causal=False,
+    ) is (layout == "HND" and page_size == 16)
+
+
 @pytest.mark.parametrize("batch", [1, 4, 32])
 @pytest.mark.parametrize("group", [1, 2, 4, 8, 16])
 @pytest.mark.parametrize("hq", [16, 32, 48])
-@pytest.mark.parametrize(
-    "q,expected", [(63, False), (64, False), (65, True), (129, True)]
-)
-def test_provider_boundary_and_group_transfer(
-    monkeypatch, batch, group, hq, q, expected
-):
+@pytest.mark.parametrize("q", [16, 31, 32, 64, 65, 129])
+def test_short_batches_need_a_group_of_four(dtype, monkeypatch, batch, group, hq, q):
     qs = [q] + [1] * (batch - 1)
-    assert route(monkeypatch, qs, [16384] * batch, hq=hq, hk=hq // group) is expected
+    assert route(
+        monkeypatch, qs, [16384] * batch, hq=hq, hk=hq // group, dtype=dtype
+    ) is (q > 64 or (group >= 4 and q >= 32))
 
 
 @pytest.mark.parametrize(
@@ -83,12 +118,22 @@ def test_provider_boundary_and_group_transfer(
         ([513] * 4, [513] * 4, True),
         ([16384], [16384], True),
         ([129, 1], [32768, 1], True),
+        ([2048, 129], [65536, 4096], True),
+        ([129, 1], [131072, 1], True),
     ],
 )
-def test_full_prefill_and_mixed_lengths_are_included(monkeypatch, qs, ks, expected):
-    assert route(monkeypatch, qs, ks) is expected
+def test_full_prefill_and_mixed_lengths_are_included(
+    dtype, monkeypatch, qs, ks, expected
+):
+    assert route(monkeypatch, qs, ks, dtype=dtype) is expected
     assert (
-        route(monkeypatch, qs, ks, seq_lens_q=torch.tensor(qs, dtype=torch.int32))
+        route(
+            monkeypatch,
+            qs,
+            ks,
+            seq_lens_q=torch.tensor(qs, dtype=torch.int32),
+            dtype=dtype,
+        )
         is expected
     )
 
@@ -96,14 +141,15 @@ def test_full_prefill_and_mixed_lengths_are_included(monkeypatch, qs, ks, expect
 @pytest.mark.parametrize(
     "change",
     [
-        dict(layout="NHD"),
-        dict(q_dtype=torch.float16),
-        dict(kv_dtype=torch.float16),
+        dict(layout="NDH"),
+        dict(q_dtype=torch.float32),
+        dict(kv_dtype=torch.float32),
         dict(o_dtype=torch.float32),
         dict(head_dim_qk=128),
         dict(head_dim_vo=128),
-        dict(page_size=64),
-        dict(hq=8, hk=2),
+        dict(page_size=8),
+        dict(page_size=256),
+        dict(hq=4, hk=1),
         dict(hq=64, hk=8),
         dict(hk=0),
         dict(hq=32, hk=3),
@@ -116,16 +162,16 @@ def test_full_prefill_and_mixed_lengths_are_included(monkeypatch, qs, ks, expect
         dict(qo_indptr_host=torch.tensor([1, 66], dtype=torch.int32)),
     ],
 )
-def test_unqualified_inputs_do_not_change_provider(monkeypatch, change):
-    assert not route(monkeypatch, [65], [16384], **change)
+def test_unqualified_inputs_do_not_change_provider(dtype, monkeypatch, change):
+    assert not route(monkeypatch, [65], [16384], **change, dtype=dtype)
 
 
 @pytest.mark.parametrize(
     "qs,ks",
-    [([0, 65], [4096, 4096]), ([65], [64]), ([16385], [32768]), ([65], [32769])],
+    [([0, 65], [4096, 4096]), ([65], [64]), ([16385], [32768]), ([65], [131073])],
 )
-def test_actual_lengths_must_stay_within_the_domain(monkeypatch, qs, ks):
-    assert not route(monkeypatch, qs, ks)
+def test_actual_lengths_must_stay_within_the_domain(dtype, monkeypatch, qs, ks):
+    assert not route(monkeypatch, qs, ks, dtype=dtype)
 
 
 class DeviceOnly:
@@ -139,8 +185,8 @@ class DeviceOnly:
 
 
 @pytest.mark.parametrize("field", ["kv_lens", "seq_lens_q", "qo_indptr_host"])
-def test_no_admission_readback(monkeypatch, field):
-    assert not route(monkeypatch, [65], [16384], **{field: DeviceOnly()})
+def test_no_admission_readback(dtype, monkeypatch, field):
+    assert not route(monkeypatch, [65], [16384], **{field: DeviceOnly()}, dtype=dtype)
 
 
 @pytest.mark.parametrize(
@@ -150,20 +196,44 @@ def test_no_admission_readback(monkeypatch, field):
         dict(sms=114),
         dict(sms=78),
         dict(name="NVIDIA H20"),
-        dict(name="NVIDIA H200"),
+        dict(name="NVIDIA H200 NVL"),
+        dict(name="NVIDIA H100 PCIe"),
         dict(available=False),
+        dict(engine=False),
     ],
 )
-def test_h100_evidence_does_not_enable_other_devices(monkeypatch, hardware):
-    assert not route(monkeypatch, [65], [16384], **hardware)
+def test_h100_evidence_does_not_enable_other_devices(dtype, monkeypatch, hardware):
+    assert not route(monkeypatch, [65], [16384], **hardware, dtype=dtype)
+
+
+@pytest.mark.parametrize("ks", [[16384], [131072]])
+def test_h200_admits_the_causal_domain_only(dtype, monkeypatch, ks):
+    assert route(monkeypatch, [65], ks, name="NVIDIA H200", dtype=dtype)
+    assert not route(
+        monkeypatch, [65], ks, name="NVIDIA H200", causal=False, dtype=dtype
+    )
+
+
+def test_noncausal_keeps_the_32k_key_bound(dtype, monkeypatch):
+    assert route(monkeypatch, [65], [32768], causal=False, dtype=dtype)
+    assert not route(monkeypatch, [65], [32769], causal=False, dtype=dtype)
 
 
 class AdmissionObserved(Exception):
     pass
 
 
-def planned_route(monkeypatch, *, q=65, captured=None, requested="auto", **features):
-    route(monkeypatch, [q], [16384])
+def planned_route(
+    monkeypatch,
+    *,
+    q=65,
+    captured=None,
+    requested="auto",
+    dtype=torch.bfloat16,
+    native="fa3",
+    **features,
+):
+    route(monkeypatch, [q], [16384], dtype=dtype)
     w = fp.BatchPrefillWithPagedKVCacheWrapper.__new__(
         fp.BatchPrefillWithPagedKVCacheWrapper
     )
@@ -183,7 +253,7 @@ def planned_route(monkeypatch, *, q=65, captured=None, requested="auto", **featu
         device=torch.device("cpu"),
         _qo_indptr_buf=torch.tensor([0, q], dtype=torch.int32),
     )
-    monkeypatch.setattr(fp, "determine_attention_backend", lambda *a, **k: "fa3")
+    monkeypatch.setattr(fp, "determine_attention_backend", lambda *a, **k: native)
     result = []
 
     def observe(backend, *args):
@@ -193,7 +263,7 @@ def planned_route(monkeypatch, *, q=65, captured=None, requested="auto", **featu
     monkeypatch.setattr(fp, "_validate_paged_query_lengths", observe)
     args = dict(
         causal=True,
-        q_data_type=torch.bfloat16,
+        q_data_type=dtype,
         seq_lens=torch.tensor([16384], dtype=torch.int32),
         max_token_per_sequence=q,
         max_sequence_kv=16384,
@@ -216,15 +286,16 @@ def planned_route(monkeypatch, *, q=65, captured=None, requested="auto", **featu
 
 @pytest.mark.parametrize("captured", [None, "fa2", "fa3"])
 @pytest.mark.parametrize("q", [64, 65])
-def test_real_planner_preserves_native_capture_schedules(monkeypatch, captured, q):
-    expected = captured or ("fa2" if q == 64 else "cudnn")
-    assert planned_route(monkeypatch, captured=captured, q=q) == expected
+def test_real_planner_preserves_native_capture_schedules(
+    dtype, monkeypatch, captured, q
+):
+    expected = captured or "cudnn"
+    assert planned_route(monkeypatch, captured=captured, q=q, dtype=dtype) == expected
 
 
 @pytest.mark.parametrize(
     "feature",
     [
-        dict(causal=False),
         dict(window_left=127),
         dict(logits_soft_cap=1.0),
         dict(use_fp16_qk_reduction=True),
@@ -234,25 +305,64 @@ def test_real_planner_preserves_native_capture_schedules(monkeypatch, captured, 
         dict(pos_encoding_mode="ROPE_LLAMA"),
     ],
 )
-def test_real_planner_keeps_feature_guards(monkeypatch, feature):
-    assert planned_route(monkeypatch, **feature) == "fa3"
+def test_real_planner_keeps_feature_guards(dtype, monkeypatch, feature):
+    assert planned_route(monkeypatch, **feature, dtype=dtype) == "fa3"
 
 
 @pytest.mark.parametrize("requested", ["fa2", "fa3", "cudnn"])
-def test_explicit_backends_are_preserved(monkeypatch, requested):
-    assert planned_route(monkeypatch, requested=requested) == requested
+def test_explicit_backends_are_preserved(dtype, monkeypatch, requested):
+    assert planned_route(monkeypatch, requested=requested, dtype=dtype) == requested
 
 
-def test_no_cuda_initialization():
+def test_no_cuda_initialization(
+    dtype,
+):
     assert not torch.cuda.is_initialized()
 
 
-@pytest.mark.parametrize("kv,expected", [(8097, False), (8098, True)])
-def test_actual_work_crossing(monkeypatch, kv, expected):
-    assert route(monkeypatch, [65], [kv]) is expected
+@pytest.mark.parametrize("kv,expected", [(2048, False), (2049, True)])
+def test_actual_work_crossing(dtype, monkeypatch, kv, expected):
+    assert route(monkeypatch, [65], [kv], dtype=dtype) is expected
 
 
-def test_actual_work_uses_paired_lengths_not_declared_maxima(monkeypatch):
-    # Both graphs declare B2/Q129/KV4096, but only one has enough actual work.
-    assert route(monkeypatch, [129, 129], [4096, 4096])
-    assert not route(monkeypatch, [129, 1], [4096, 1])
+def test_actual_work_uses_paired_lengths_not_declared_maxima(dtype, monkeypatch):
+    # Both graphs declare B2/Q129/KV1024, but only one has enough actual work.
+    assert route(monkeypatch, [129, 129], [1024, 1024], dtype=dtype)
+    assert not route(monkeypatch, [129, 1], [1024, 1], dtype=dtype)
+
+
+@pytest.mark.parametrize("field", ["q_dtype", "kv_dtype", "o_dtype"])
+def test_mixed_precision_is_not_admitted(dtype, monkeypatch, field):
+    other = torch.float16 if dtype == torch.bfloat16 else torch.bfloat16
+    assert not route(monkeypatch, [65], [16384], dtype=dtype, **{field: other})
+
+
+@pytest.mark.parametrize("causal", [True, False])
+@pytest.mark.parametrize("captured", [None, "fa2", "fa3"])
+def test_real_planner_mask_transfer_preserves_native_capture(
+    dtype, monkeypatch, causal, captured
+):
+    assert planned_route(
+        monkeypatch, causal=causal, captured=captured, dtype=dtype
+    ) == (captured or "cudnn")
+
+
+@pytest.mark.parametrize("kv,expected", [(2016, False), (2017, True)])
+def test_noncausal_actual_work_crossing(dtype, monkeypatch, kv, expected):
+    assert route(monkeypatch, [65], [kv], dtype=dtype, causal=False) is expected
+
+
+def test_noncausal_actual_work_does_not_use_triangular_estimate(dtype, monkeypatch):
+    assert route(monkeypatch, [65], [2017], dtype=dtype, causal=False)
+    assert not route(monkeypatch, [65], [2017], dtype=dtype, causal=True)
+
+
+def test_noncausal_work_uses_paired_lengths(dtype, monkeypatch):
+    assert route(monkeypatch, [129, 129], [4096, 4096], dtype=dtype, causal=False)
+    assert not route(monkeypatch, [129, 65], [129, 1024], dtype=dtype, causal=False)
+
+
+def test_noncausal_blackwell_does_not_inherit_hopper_admission(dtype, monkeypatch):
+    assert planned_route(monkeypatch, causal=False, native="fa2", dtype=dtype) == "fa2"
+    # The helper also independently rejects Blackwell.
+    assert not route(monkeypatch, [65], [16384], dtype=dtype, causal=False, cc=(10, 0))
