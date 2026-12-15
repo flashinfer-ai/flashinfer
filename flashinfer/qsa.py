@@ -570,9 +570,10 @@ def qsa_prefill_topk_indexer(
         the host, and a longer row is undefined behavior.
     longest_request_rows : Optional[int]
         Host-side number of rows of the request that owns ``max_row_keys``
-        (the largest such count if several requests tie). Only read by the
-        ``"auto"`` gate; when omitted the gate uses a lower bound of it
-        computed from ``rows``, ``num_keys`` and ``max_row_keys``.
+        (the largest such count if several requests tie); for a single
+        request it is ``rows``. Only read by the ``"auto"`` gate. The count
+        cannot be derived from the other arguments, so when it is omitted
+        ``"auto"`` serves only calls with ``max_row_keys <= 512``.
     out : Optional[torch.Tensor]
         Caller-owned int32 ``[rows, 2051]`` output; allocated when omitted.
     backend : str
@@ -580,10 +581,8 @@ def qsa_prefill_topk_indexer(
         specialized SM107 kernel only inside the gate where it was measured
         faster than the serving stack's own indexer (``max_row_keys <= 512``,
         or at least 512 rows in the request with the longest context:
-        ``longest_request_rows >= 512`` when given, else
-        ``rows - 4 * (num_keys - max_row_keys) >= 512``, which for a single
-        request is ``rows >= 512``; FP8 inputs need 1024 instead of 512);
-        outside that gate, on
+        ``longest_request_rows >= 512``; FP8 inputs need 1024 instead of
+        512); outside that gate, on
         other devices, or with ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1``
         the call raises ``NotImplementedError`` (FlashInfer has no other
         implementation of this contract) and the reason is appended to

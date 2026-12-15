@@ -120,7 +120,6 @@ def unservable_reason(
 AUTO_GATE_MIN_ROWS = 512
 AUTO_GATE_MIN_ROWS_FP8 = 1024
 AUTO_GATE_MAX_ROW_KEYS_ANY_ROWS = 512
-_TOKENS_PER_BLOCK = 4
 
 
 def auto_gate_reason(
@@ -134,30 +133,30 @@ def auto_gate_reason(
     """Performance gate of ``backend="auto"``; None inside the gate.
 
     The kernel wins when no row sees more than 512 blocks, or when the request
-    with the longest context brings at least 512 rows. That request's row count
-    is not an input, so the gate uses a lower bound of it: a request with
-    ``max_row_keys`` blocks ends at token ``4 * max_row_keys``, the other
-    requests hold ``num_keys - max_row_keys`` blocks, and every block of
-    another request that is not one of its rows is cached prefix, so
-    ``rows - 4 * (num_keys - max_row_keys)`` rows at least belong to the
-    longest request. For a single request this is ``rows``. A caller that
-    knows the count passes it as ``longest_request_rows``. FP8 inputs need
-    1024 such rows instead of 512.
+    with the longest context brings at least 512 rows (1024 for FP8 inputs).
+    That request's row count is not an input of the kernel and cannot be
+    bounded from ``rows``, ``num_keys`` and ``max_row_keys``: a request shorter
+    than one block has rows but no keys, and ``max_row_keys`` may be a loose
+    bound. The caller therefore passes it as ``longest_request_rows`` (for a
+    single request it is ``rows``); without it a call whose rows can see more
+    than 512 blocks is outside the gate.
     """
     if max_row_keys <= AUTO_GATE_MAX_ROW_KEYS_ANY_ROWS:
         return None
-    if longest_request_rows is not None:
-        longest_rows, how = longest_request_rows, "has"
-    else:
-        longest_rows = rows - _TOKENS_PER_BLOCK * max(num_keys - max_row_keys, 0)
-        how = "is only known to have"
     min_rows = AUTO_GATE_MIN_ROWS_FP8 if fp8 else AUTO_GATE_MIN_ROWS
-    if longest_rows >= min_rows:
+    if longest_request_rows is None:
+        return (
+            f"outside the measured auto gate: max_row_keys={max_row_keys} > "
+            f"{AUTO_GATE_MAX_ROW_KEYS_ANY_ROWS} and longest_request_rows was not "
+            f"given, so the longest request is not known to have {min_rows} of "
+            f"the {rows} rows (num_keys={num_keys})"
+        )
+    if longest_request_rows >= min_rows:
         return None
     return (
         f"outside the measured auto gate: max_row_keys={max_row_keys} > "
-        f"{AUTO_GATE_MAX_ROW_KEYS_ANY_ROWS} and the longest request {how} "
-        f"{max(longest_rows, 0)} < {min_rows} of the {rows} rows "
+        f"{AUTO_GATE_MAX_ROW_KEYS_ANY_ROWS} and the longest request has "
+        f"{longest_request_rows} < {min_rows} of the {rows} rows "
         f"(num_keys={num_keys})"
     )
 

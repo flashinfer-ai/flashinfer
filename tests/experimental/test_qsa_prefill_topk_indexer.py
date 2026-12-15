@@ -416,43 +416,64 @@ def test_dispatch_stats_recorded():
     assert qsa_mod.qsa_prefill_topk_indexer_dispatch_stats["specialized"] == before + 1
 
 
+def longest_request_rows(prefix, extend):
+    """Rows of the request with the most compressed blocks (host lengths)."""
+    blocks = [(p + e) // CR for p, e in zip(prefix, extend, strict=True)]
+    return max(e for b, e in zip(blocks, extend, strict=True) if b == max(blocks))
+
+
 def test_auto_gate():
     """backend="auto" dispatches only inside the measured gate (no row with more
-    than 512 visible blocks, or at least 512 rows known to belong to the request
-    with the longest context); outside it the call raises and records why, while
-    an explicit "specialized" request still runs."""
+    than 512 visible blocks, or at least 512 rows in the request with the
+    longest context, a count the caller passes); outside it the call raises and
+    records why, while an explicit "specialized" request still runs."""
     from flashinfer import qsa as qsa_mod
 
     stats = qsa_mod.qsa_prefill_topk_indexer_dispatch_stats
     # Inside: many rows on a long context, few rows on a short context, a long
-    # request with enough rows next to uncached ones, and uncached requests only.
+    # request with enough rows next to uncached ones or next to a request with
+    # a cached prefix, and uncached requests only.
     for prefix, extend in (
         ((30000,), (600,)),
         ((1024,), (64,)),
         ((30000, 0), (600, 900)),
+        ((30000, 8000), (600, 600)),
         ((0, 0, 0), (2400, 2400, 300)),
     ):
         inp = make_inputs(prefix, extend, seed=21)
         before = stats["specialized"]
-        out = qsa_prefill_topk_indexer(*inp)
+        out = qsa_prefill_topk_indexer(
+            *inp, longest_request_rows=longest_request_rows(prefix, extend)
+        )
         assert stats["specialized"] == before + 1
         assert torch.equal(out, qsa_prefill_topk_indexer(*inp, backend="specialized"))
-    # Outside: few rows on a longer context, including just past the bound.
-    with pytest.raises(NotImplementedError, match="auto gate"):
-        qsa_prefill_topk_indexer(*make_inputs((2048,), (511,), seed=23))
-    # Outside: many rows in total, but the long-context request has few of them,
-    # or cannot be shown to have enough because another request has a prefix.
-    for prefix, extend in (((30000, 0), (64, 2000)), ((30000, 8000), (600, 600))):
+    # Inside without the count: no row sees more than 512 blocks.
+    inp = make_inputs((1024,), (64,), seed=21)
+    before = stats["specialized"]
+    qsa_prefill_topk_indexer(*inp)
+    assert stats["specialized"] == before + 1
+    # Outside: few rows on a longer context, including just past the bound, and
+    # many rows in total of which the long-context request has few.
+    for prefix, extend in (((2048,), (511,)), ((30000, 0), (64, 2000))):
         with pytest.raises(NotImplementedError, match="auto gate"):
+            qsa_prefill_topk_indexer(
+                *make_inputs(prefix, extend, seed=23),
+                longest_request_rows=longest_request_rows(prefix, extend),
+            )
+    # Outside: rows can see more than 512 blocks and the count is not given. It
+    # cannot be derived: the second request here is shorter than one block, so
+    # it adds a row and no keys, and the long request has 511 rows of the 512.
+    for prefix, extend in (((30000,), (600,)), ((30000, 0), (511, 1))):
+        with pytest.raises(NotImplementedError, match="longest_request_rows"):
             qsa_prefill_topk_indexer(*make_inputs(prefix, extend, seed=24))
 
     # FP8 inputs need 1024 rows of the longest request instead of 512.
     fp8, _ = to_fp8(make_inputs((30000,), (600,), seed=25))
     with pytest.raises(NotImplementedError, match="auto gate"):
-        qsa_prefill_topk_indexer(*fp8)
+        qsa_prefill_topk_indexer(*fp8, longest_request_rows=600)
     fp8, wide = to_fp8(make_inputs((30000,), (1024,), seed=26))
     before = stats["specialized"]
-    out = qsa_prefill_topk_indexer(*fp8)
+    out = qsa_prefill_topk_indexer(*fp8, longest_request_rows=1024)
     assert stats["specialized"] == before + 1
     check_selection(out, *wide[:6])
 
@@ -461,7 +482,7 @@ def test_auto_gate():
     reasons.clear()
     before = stats["specialized"]
     with pytest.raises(NotImplementedError, match="auto gate"):
-        qsa_prefill_topk_indexer(*inp)
+        qsa_prefill_topk_indexer(*inp, longest_request_rows=64)
     assert len(reasons) == 1 and "auto gate" in reasons[0]
     assert stats["specialized"] == before
     out = qsa_prefill_topk_indexer(*inp, backend="specialized")
@@ -473,45 +494,41 @@ def test_auto_gate_rule():
         auto_gate_reason,
     )
 
-    # (rows, num_keys, max_row_keys) -> inside
+    # (rows, num_keys, max_row_keys, longest_request_rows) -> inside
     cases = [
-        ((512, 20000, 20000), True),
-        ((511, 20000, 20000), False),
-        ((64, 512, 512), True),
+        ((512, 20000, 20000, 512), True),
+        ((511, 20000, 20000, 511), False),
+        ((64, 512, 512), True),  # no row above 512 blocks: no count needed
         ((100000, 400000, 512), True),
-        ((1500, 7650 + 225, 7650), True),  # 600 long rows + 900 uncached rows
-        ((2064, 7516 + 500, 7516), False),  # 64 long rows + 2000 uncached rows
-        ((1200, 7650 + 2150, 7650), False),  # second request has a prefix
-        ((24000, 6000, 2000), True),  # three uncached requests
+        ((600, 100, 100, 0), True),
+        ((1500, 7650 + 225, 7650, 600), True),  # 600 long rows + 900 uncached rows
+        ((2064, 7516 + 500, 7516, 64), False),  # 64 long rows + 2000 uncached rows
+        ((1200, 7650 + 2150, 7650, 600), True),  # second request has a prefix
+        ((1500, 7650 + 225, 7650, 511), False),
+        ((24000, 6000, 2000, 8000), True),  # three uncached requests
+        # Rows can see more than 512 blocks and the count is not given.
+        ((512, 20000, 20000), False),
+        ((24000, 6000, 2000), False),
+        ((512, 639, 639), False),  # 511 long rows + 1 row of a blockless request
     ]
     for args, inside in cases:
         assert (auto_gate_reason(*args) is None) == inside, args
     # FP8 inputs: 1024 rows of the longest request instead of 512.
     for args, inside in [
-        ((1024, 20000, 20000), True),
-        ((1023, 20000, 20000), False),
+        ((1024, 20000, 20000, 1024), True),
+        ((1023, 20000, 20000, 1023), False),
         ((64, 512, 512), True),
-        ((1500, 7650 + 225, 7650), False),  # 600 long rows + 900 uncached rows
-        ((1924, 7650 + 225, 7650), True),
+        ((1500, 7650 + 225, 7650, 600), False),  # 600 long rows + 900 uncached rows
+        ((1300, 7650 + 2150, 7650, 1024), True),
+        ((1024, 20000, 20000), False),
     ]:
         assert (auto_gate_reason(*args, fp8=True) is None) == inside, args
-    assert auto_gate_reason(1200, 7650 + 2150, 7650, 600, fp8=True) is not None
-    assert auto_gate_reason(1300, 7650 + 2150, 7650, 1024, fp8=True) is None
-    # The caller's exact row count of the longest request replaces the bound.
-    assert auto_gate_reason(1200, 7650 + 2150, 7650, 600) is None
-    assert auto_gate_reason(1500, 7650 + 225, 7650, 511) is not None
-    assert auto_gate_reason(600, 100, 100, 0) is None
 
 
 def test_auto_gate_longest_request_rows():
-    """With the longest request's row count given, auto dispatches a batch whose
-    other request has a cached prefix, and declines one where it has few rows."""
+    """The count is validated against the row count of the call."""
     inp = make_inputs((30000, 8000), (600, 600), seed=24)
-    out = qsa_prefill_topk_indexer(*inp, longest_request_rows=600)
-    assert torch.equal(out, qsa_prefill_topk_indexer(*inp, backend="specialized"))
-    with pytest.raises(NotImplementedError, match="auto gate"):
-        qsa_prefill_topk_indexer(
-            *make_inputs((30000, 0), (600, 900), seed=24), longest_request_rows=100
-        )
     with pytest.raises(ValueError, match="longest_request_rows"):
         qsa_prefill_topk_indexer(*inp, longest_request_rows=1201)
+    with pytest.raises(ValueError, match="longest_request_rows"):
+        qsa_prefill_topk_indexer(*inp, longest_request_rows=True)

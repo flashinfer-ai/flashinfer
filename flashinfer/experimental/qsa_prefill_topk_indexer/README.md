@@ -54,15 +54,15 @@ backend selection.
   calls.
 - `backend="auto"` dispatches the kernel only inside the gate where it was
   measured faster than the serving path's existing indexer, both eagerly and
-  under CUDA-graph replay: `max_row_keys <= 512`, or at least 512 rows known to
-  belong to the request with the longest context
-  (`longest_request_rows >= 512` when the caller passes that count, otherwise
-  the lower bound `rows - 4 * (num_keys - max_row_keys) >= 512`; for a single
-  request this is `rows >= 512`). FP8 inputs need 1024 such rows instead of 512.
-  Calls with fewer rows over a longer context, and batches where a long-context
-  request cannot be shown to bring that many rows, are outside the gate
-  (under graph replay the existing indexer is faster or on par for part of that
-  region) and raise `NotImplementedError`.
+  under CUDA-graph replay: `max_row_keys <= 512`, or at least 512 rows in the
+  request with the longest context (`longest_request_rows >= 512`; for a single
+  request the caller passes `longest_request_rows=rows`). FP8 inputs need 1024
+  such rows instead of 512. That row count cannot be derived from the other
+  arguments (a request shorter than one block has rows but no keys, and
+  `max_row_keys` may be a loose bound), so a call that omits it is inside the
+  gate only when `max_row_keys <= 512`. Calls with fewer rows over a longer
+  context are outside the gate (under graph replay the existing indexer is
+  faster or on par for part of that region) and raise `NotImplementedError`.
   `backend="specialized"` skips this performance gate and is never swapped for
   anything else.
 - Kill switch: `FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1` guarantees the kernel
@@ -103,8 +103,10 @@ pos = torch.arange(prefix, prefix + extend, device="cuda")
 row_starts = torch.zeros(extend, dtype=torch.int32, device="cuda")
 row_ends = ((pos + 1) // 4).to(torch.int32)
 seq = torch.full((extend,), prefix + extend, dtype=torch.int32, device="cuda")
+# "auto" gates on the row count of the request with the longest context.
 out = qsa_prefill_topk_indexer(
-    q, keys, row_starts, row_ends, pos, seq, max_row_keys=num_keys
+    q, keys, row_starts, row_ends, pos, seq, max_row_keys=num_keys,
+    longest_request_rows=extend,
 )
 assert out.shape == (extend, 2051) and out.dtype == torch.int32
 ```
