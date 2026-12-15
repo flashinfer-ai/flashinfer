@@ -759,3 +759,66 @@ def test_eligibility_probe_tolerates_out_none(monkeypatch):
         )
         == "out_dtype"
     )
+
+
+@pytest.mark.parametrize("aliased_input", ["a", "b", "a_descale", "b_descale"])
+def test_specialized_partial_output_overlap_and_adjacent_storage(
+    aliased_input, monkeypatch
+):
+    """CPU-only; no GPU required. Partial byte overlap must be refused for
+    every input, while adjacent buffers sharing storage remain admissible.
+    """
+    monkeypatch.delenv(_DISABLE_ENV, raising=False)
+    m, n, k = 4, 6144, 384
+    a, a_sf = _const_operand(m, k, 1, 127, device="cpu")
+    b, b_sf = _const_operand(n, k, 1, 127, device="cpu")
+    operands = [a, b, a_sf, b_sf]
+    input_index = ("a", "b", "a_descale", "b_descale").index(aliased_input)
+    original = operands[input_index]
+    input_bytes = original.numel() * original.element_size()
+    output_bytes = m * n * torch.empty((), dtype=torch.bfloat16).element_size()
+    assert input_bytes > 32 and input_bytes % 32 == 0
+
+    storage = torch.full((input_bytes + output_bytes,), 0x3F, dtype=torch.uint8)
+    operands[input_index] = (
+        storage[:input_bytes].view(original.dtype).view(original.shape)
+    )
+    a, b, a_sf, b_sf = operands
+    overlapping_out = storage[32 : 32 + output_bytes].view(torch.bfloat16).view(m, n)
+    adjacent_out = storage[input_bytes:].view(torch.bfloat16).view(m, n)
+    assert overlapping_out.is_contiguous() and adjacent_out.is_contiguous()
+    assert overlapping_out.data_ptr() % 16 == 0
+    assert overlapping_out.data_ptr() == operands[input_index].data_ptr() + 32
+    assert adjacent_out.data_ptr() == operands[input_index].data_ptr() + input_bytes
+
+    assert specialized._common_supported(
+        a, b.T, a_sf, b_sf, adjacent_out, torch.bfloat16, False
+    ) is None
+    assert (
+        specialized.specialized_mm_mxfp8_eligible(
+            a, b.T, a_sf, b_sf, overlapping_out, torch.bfloat16, False
+        )
+        == "overlap"
+    )
+
+    saved_storage = storage.clone()
+    before = _mm_mxfp8_specialized_stats()
+    dispatch_args = (
+        a, b.T, a_sf, b_sf, overlapping_out, torch.bfloat16, False
+    )
+    assert specialized.dispatch_mm_mxfp8_specialized(
+        *dispatch_args, explicit=False
+    ) is False
+    with pytest.raises(NotImplementedError, match="cannot serve this call \\(overlap\\)"):
+        specialized.dispatch_mm_mxfp8_specialized(*dispatch_args, explicit=True)
+
+    after = _mm_mxfp8_specialized_stats()
+    assert after["calls"] == before["calls"] + 2
+    assert after["fallback_dispatches"] == before["fallback_dispatches"] + 2
+    assert after["fallback_reasons"].get("overlap", 0) == (
+        before["fallback_reasons"].get("overlap", 0) + 2
+    )
+    assert after["explicit_refusals"] == before["explicit_refusals"] + 1
+    assert after["backend_dispatches"] == before["backend_dispatches"]
+    assert torch.equal(storage, saved_storage)
+
