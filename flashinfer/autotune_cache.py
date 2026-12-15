@@ -736,12 +736,31 @@ def _resolve_managed_store(
             store = ManagedAutotuneCache(manifest=manifest, root=resolved)
             tuner._managed_stores[reg_key] = store
         if attach_ambient and store is not tuner._managed_cache:
-            if tuner._managed_cache is not None:
-                logger.info(
+            previous = tuner._managed_cache
+            if previous is not None:
+                old_id = (str(previous.root), previous.env_hash)
+                new_id = (str(store.root), store.env_hash)
+                message = (
                     f"[Autotuner]: Re-attaching managed autotune cache at "
-                    f"{resolved} (was {tuner._managed_cache.root}, "
-                    f"env {tuner._managed_cache.env_hash})."
+                    f"{resolved} (env {store.env_hash}; was {previous.root}, "
+                    f"env {previous.env_hash})."
                 )
+                if old_id != new_id and (
+                    (old_id, new_id) not in tuner._warned_store_replacements
+                ):
+                    # Every later bare lookup in the process now reads the new
+                    # store, so winners tuned only into the previous one fall
+                    # back. Integrations often raise FlashInfer's log level, so
+                    # surface the replacement above INFO, once per pair.
+                    tuner._warned_store_replacements.add((old_id, new_id))
+                    logger.warning(
+                        message + " Bare lookups in this process now read the "
+                        "new store; winners tuned only into the previous store "
+                        "are no longer served. Use cache_scope='context' for a "
+                        "store that should not replace the process store."
+                    )
+                else:
+                    logger.info(message)
             tuner._managed_cache = store
             from .autotuner.protocol import _advance_execution_generation
 
@@ -759,6 +778,44 @@ def _resolve_managed_store(
             )
         _hydrate_from_store(tuner, store)
         return store
+
+
+@dataclasses.dataclass(frozen=True)
+class AttachedAutotuneCache:
+    """Read-only identity of the managed store attached to the process.
+
+    Returned by :func:`attached_autotune_cache`. ``root`` is the cache root
+    directory, ``env_hash`` the environment identity and ``env_dir`` the
+    directory holding that identity's entries.
+    """
+
+    root: pathlib.Path
+    env_hash: str
+    env_dir: pathlib.Path
+
+
+def attached_autotune_cache() -> Optional[AttachedAutotuneCache]:
+    """Return the managed store attached for bare serving, or ``None``.
+
+    This is the process-scope ambient store set by
+    ``autotune_v2(cache_scope="process")``, the store that lookups outside any
+    ``autotune_v2`` context read. A store selected only by a context-scoped
+    ``autotune_v2`` is not reported. Integrations can compare it with the
+    store they attached, for example before capturing CUDA graphs, to detect
+    that another component in the process replaced it.
+    """
+    from .autotuner import AutoTuner
+
+    tuner = AutoTuner.get()
+    with tuner._lock:
+        store = tuner._managed_cache
+    if store is None:
+        return None
+    return AttachedAutotuneCache(
+        root=pathlib.Path(store.root),
+        env_hash=store.env_hash,
+        env_dir=pathlib.Path(store.env_dir),
+    )
 
 
 def _hydrate_from_store(tuner, store) -> None:
