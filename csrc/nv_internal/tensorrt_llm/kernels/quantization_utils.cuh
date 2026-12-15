@@ -434,6 +434,23 @@ __device__ __forceinline__ float compute_4over6_error_rn(float diff) {
   }
 }
 
+// Membermask for the __shfl_xor_sync butterfly among the NUM_THREADS_PER_SF
+// lanes that share one scale factor:
+// - Restricts synchronization to the aligned 2- or 4-lane SF group rather than
+//   the full warp (`0xffffffff`), which violates the CUDA warp-shuffle contract
+//   when a warp straddles a padding column boundary (`colIdx >= numColThreads`)
+//   or when `blockDim.x` is not a multiple of 32 (e.g. `invokeFP4Quantization`
+//   launching `n / 8` or `n / 16` threads).
+template <int NUM_THREADS_PER_SF>
+__device__ __forceinline__ uint32_t cvt_sf_group_shfl_mask() {
+  static_assert(NUM_THREADS_PER_SF == 2 || NUM_THREADS_PER_SF == 4, "Unsupported SF group size.");
+  constexpr uint32_t kGroupSize = static_cast<uint32_t>(NUM_THREADS_PER_SF);
+  constexpr uint32_t kGroupMask = (1U << kGroupSize) - 1U;
+  uint32_t laneId = 0;
+  asm("mov.u32 %0, %%laneid;" : "=r"(laneId));
+  return kGroupMask << (laneId & ~(kGroupSize - 1U));
+}
+
 template <class Type, int SF_VEC_SIZE, int CVT_ELTS_PER_THREAD, bool UE8M0_SF,
           bool DISABLE_FP4_QUANT_FAST_MATH = false, typename NVFP4_4OVER6_CONFIG = std::false_type>
 __device__ std::conditional_t<CVT_ELTS_PER_THREAD == 16, uint64_t, uint32_t> cvt_warp_fp16_to_fp4(
@@ -464,10 +481,11 @@ __device__ std::conditional_t<CVT_ELTS_PER_THREAD == 16, uint64_t, uint32_t> cvt
   constexpr int CVT_NUM_THREADS_PER_SF = SF_VEC_SIZE / CVT_ELTS_PER_THREAD;
   // Get the absolute maximum among all 16 values (two threads for 16, four threads for 32).
   if constexpr (CVT_NUM_THREADS_PER_SF >= 2) {
-    localMax = cuda_max(__shfl_xor_sync(uint32_t(-1), localMax, 1), localMax);
-  }
-  if constexpr (CVT_NUM_THREADS_PER_SF == 4) {
-    localMax = cuda_max(__shfl_xor_sync(uint32_t(-1), localMax, 2), localMax);
+    uint32_t const sfGroupMask = cvt_sf_group_shfl_mask<CVT_NUM_THREADS_PER_SF>();
+    localMax = cuda_max(__shfl_xor_sync(sfGroupMask, localMax, 1), localMax);
+    if constexpr (CVT_NUM_THREADS_PER_SF == 4) {
+      localMax = cuda_max(__shfl_xor_sync(sfGroupMask, localMax, 2), localMax);
+    }
   }
   // Get the final absolute maximum values.
   float vecMax = float(cuda_max(localMax.x, localMax.y));
@@ -647,12 +665,13 @@ __device__ std::conditional_t<CVT_ELTS_PER_THREAD == 16, uint64_t, uint32_t> cvt
     }
 
     if constexpr (CVT_NUM_THREADS_PER_SF >= 2) {
-      error4 = __fadd_rn(error4, __shfl_xor_sync(uint32_t(-1), error4, 1));
-      error6 = __fadd_rn(error6, __shfl_xor_sync(uint32_t(-1), error6, 1));
-    }
-    if constexpr (CVT_NUM_THREADS_PER_SF == 4) {
-      error4 = __fadd_rn(error4, __shfl_xor_sync(uint32_t(-1), error4, 2));
-      error6 = __fadd_rn(error6, __shfl_xor_sync(uint32_t(-1), error6, 2));
+      uint32_t const sfGroupMask = cvt_sf_group_shfl_mask<CVT_NUM_THREADS_PER_SF>();
+      error4 = __fadd_rn(error4, __shfl_xor_sync(sfGroupMask, error4, 1));
+      error6 = __fadd_rn(error6, __shfl_xor_sync(sfGroupMask, error6, 1));
+      if constexpr (CVT_NUM_THREADS_PER_SF == 4) {
+        error4 = __fadd_rn(error4, __shfl_xor_sync(sfGroupMask, error4, 2));
+        error6 = __fadd_rn(error6, __shfl_xor_sync(sfGroupMask, error6, 2));
+      }
     }
 
     if (error4 < error6) {
@@ -814,7 +833,8 @@ __device__ uint64_t cvt_warp_fp8_to_fp4(PackedVec<Type, CVT_ELTS_PER_THREAD>& ve
   constexpr int CVT_NUM_THREADS_PER_SF = SF_VEC_SIZE / CVT_ELTS_PER_THREAD;
   if constexpr (CVT_NUM_THREADS_PER_SF == 2) {
     // For block 32, we need to reduce the local max across two threads.
-    localMax = __hmax2(__shfl_xor_sync(uint32_t(-1), localMax, 1), localMax);
+    localMax = __hmax2(
+        __shfl_xor_sync(cvt_sf_group_shfl_mask<CVT_NUM_THREADS_PER_SF>(), localMax, 1), localMax);
   }
 
   // Get the final absolute maximum values.
@@ -888,10 +908,11 @@ __device__ std::conditional_t<CVT_ELTS_PER_THREAD == 16, uint4, uint64_t> cvt_wa
   constexpr int CVT_NUM_THREADS_PER_SF = SF_VEC_SIZE / CVT_ELTS_PER_THREAD;
   // Get the absolute maximum among all 16 values (two threads for 16, four threads for 32).
   if constexpr (CVT_NUM_THREADS_PER_SF >= 2) {
-    localMax = cuda_max(__shfl_xor_sync(uint32_t(-1), localMax, 1), localMax);
-  }
-  if constexpr (CVT_NUM_THREADS_PER_SF == 4) {
-    localMax = cuda_max(__shfl_xor_sync(uint32_t(-1), localMax, 2), localMax);
+    uint32_t const sfGroupMask = cvt_sf_group_shfl_mask<CVT_NUM_THREADS_PER_SF>();
+    localMax = cuda_max(__shfl_xor_sync(sfGroupMask, localMax, 1), localMax);
+    if constexpr (CVT_NUM_THREADS_PER_SF == 4) {
+      localMax = cuda_max(__shfl_xor_sync(sfGroupMask, localMax, 2), localMax);
+    }
   }
   // Get the final absolute maximum values.
   float vecMax = float(cuda_max(localMax.x, localMax.y));

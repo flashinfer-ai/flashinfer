@@ -20,13 +20,15 @@
 #include <cuda_bf16.h>
 
 #include "cake_ffi_checks.h"
+#include <tvm/ffi/optional.h>
 
 #include <cstdint>
 
-extern "C" __global__ void kernel_cake_kda_prefill_916e2aaecf002793198c(__nv_bfloat16* __restrict__ q, const __grid_constant__ CUtensorMap q_tma, __nv_bfloat16* __restrict__ k, const __grid_constant__ CUtensorMap k_tma, __nv_bfloat16* __restrict__ v, const __grid_constant__ CUtensorMap v_tma, __nv_bfloat16* __restrict__ g, const __grid_constant__ CUtensorMap g_tma, __nv_bfloat16* __restrict__ beta, const __grid_constant__ CUtensorMap beta_tma, float* __restrict__ A_log, float* __restrict__ dt_bias, long long* __restrict__ cu_seqlens, int* __restrict__ seq_order, __nv_bfloat16* __restrict__ initial_state, __nv_bfloat16* __restrict__ out, const __grid_constant__ CUtensorMap out_tma, __nv_bfloat16* __restrict__ final_state, int num_heads, int use_initial_state, int store_final_state, float scale, float lower_bound, unsigned long long state_indices_addr, unsigned long long state_checkpoints_addr, unsigned long long checkpoint_cu_starts_addr, long long beta_token_stride, long long state_slot_stride, int use_state_indices, int checkpoint_every_n_tokens, long long* __restrict__ cu_chunk_offsets, __nv_bfloat16* __restrict__ chunk_state, unsigned int* __restrict__ state_checkpoint_needed, __nv_bfloat16* __restrict__ tape_qd, __nv_bfloat16* __restrict__ tape_kd, __nv_bfloat16* __restrict__ tape_kr, __nv_bfloat16* __restrict__ tape_j, float* __restrict__ tape_restore_factor, __nv_bfloat16* __restrict__ tape_e, __nv_bfloat16* __restrict__ tape_x, __nv_bfloat16* __restrict__ tape_r, float* __restrict__ norm_inv_out, __nv_bfloat16* __restrict__ decay_out, float* __restrict__ beta_active_out, float* __restrict__ initial_state_f32, unsigned int* __restrict__ zero_workspace, int zero_words, int num_sequences, const __grid_constant__ CUtensorMap state_checkpoints_tma, float* __restrict__ final_state_f32, long long g_token_stride, long long* __restrict__ window_table, int state_indices_i64, long long* __restrict__ gathered_row_starts, long long* __restrict__ gathered_final_offsets, long long final_slot_stride, long long q_stride_m3, long long k_stride_m3, long long v_stride_m3);
+extern "C" __global__ void kernel_cake_kda_prefill_916e2aaecf002793198c(__nv_bfloat16* __restrict__ q, const __grid_constant__ CUtensorMap q_tma, __nv_bfloat16* __restrict__ k, const __grid_constant__ CUtensorMap k_tma, __nv_bfloat16* __restrict__ v, const __grid_constant__ CUtensorMap v_tma, __nv_bfloat16* __restrict__ g, const __grid_constant__ CUtensorMap g_tma, __nv_bfloat16* __restrict__ beta, const __grid_constant__ CUtensorMap beta_tma, float* __restrict__ A_log, float* __restrict__ dt_bias, long long* __restrict__ cu_seqlens, int* __restrict__ seq_order, __nv_bfloat16* __restrict__ initial_state, __nv_bfloat16* __restrict__ out, const __grid_constant__ CUtensorMap out_tma, __nv_bfloat16* __restrict__ final_state, int num_heads, int use_initial_state, int store_final_state, float scale, float lower_bound, int* state_indices, __nv_bfloat16* state_checkpoints, long long* checkpoint_cu_starts, long long beta_token_stride, long long state_slot_stride, int use_state_indices, int checkpoint_every_n_tokens, long long* __restrict__ cu_chunk_offsets, __nv_bfloat16* __restrict__ chunk_state, unsigned int* __restrict__ state_checkpoint_needed, __nv_bfloat16* __restrict__ tape_qd, __nv_bfloat16* __restrict__ tape_kd, __nv_bfloat16* __restrict__ tape_kr, __nv_bfloat16* __restrict__ tape_j, float* __restrict__ tape_restore_factor, __nv_bfloat16* __restrict__ tape_e, __nv_bfloat16* __restrict__ tape_x, __nv_bfloat16* __restrict__ tape_r, float* __restrict__ norm_inv_out, __nv_bfloat16* __restrict__ decay_out, float* __restrict__ beta_active_out, float* __restrict__ initial_state_f32, unsigned int* __restrict__ zero_workspace, int zero_words, int num_sequences, const __grid_constant__ CUtensorMap state_checkpoints_tma, float* __restrict__ final_state_f32, long long g_token_stride, long long* __restrict__ window_table, int state_indices_i64, long long* __restrict__ gathered_row_starts, long long* __restrict__ gathered_final_offsets, long long final_slot_stride, long long q_stride_m3, long long k_stride_m3, long long v_stride_m3, long long* state_indices64);
 
 namespace cake_binding_kernel_cake_kda_prefill_916e2aaecf002793198c {
 
+using tvm::ffi::Optional;
 using tvm::ffi::TensorView;
 
 constexpr const char* KERNEL_NAME = "kernel_cake_kda_prefill_916e2aaecf002793198c";
@@ -49,6 +51,14 @@ void CheckCu(CUresult result, const char* what) {
 }
 
 void* DataPtr(const TensorView& t) { return static_cast<char*>(t.data_ptr()) + t.byte_offset(); }
+
+// The checked `CK.ptr_param_abi(align=N)`: the address the kernel takes is a multiple of N bytes.
+void CheckAligned(const TensorView& t, const char* name, int64_t align) {
+  const uintptr_t address = reinterpret_cast<uintptr_t>(DataPtr(t));
+  TVM_FFI_CHECK(address % static_cast<uintptr_t>(align) == 0, ValueError)
+      << KERNEL_NAME << ": '" << name << "' must be aligned to " << align << " bytes, as the kernel states "
+      << "(CK.ptr_param_abi(align=" << align << ")), but its data is at " << reinterpret_cast<void*>(address);
+}
 
 void CheckRank(const TensorView& t, const char* name, int rank) {
   TVM_FFI_CHECK(t.ndim() >= rank, ValueError)
@@ -347,7 +357,7 @@ CUtensorMap EncodeTma_state_checkpoints_tma(const TensorView& t) {
 // The number of tensor maps the caller's buffer holds, in the order of the descriptor arguments.
 int64_t TensorMapCount() { return 7; }
 
-void EncodeTensorMaps(TensorView a_q, TensorView a_q_tma, TensorView a_k, TensorView a_k_tma, TensorView a_v, TensorView a_v_tma, TensorView a_g, TensorView a_g_tma, TensorView a_beta, TensorView a_beta_tma, TensorView a_A_log, TensorView a_dt_bias, TensorView a_cu_seqlens, TensorView a_seq_order, TensorView a_initial_state, TensorView a_out, TensorView a_out_tma, TensorView a_final_state, int64_t a_num_heads, int64_t a_use_initial_state, int64_t a_store_final_state, double a_scale, double a_lower_bound, int64_t a_state_indices_addr, int64_t a_state_checkpoints_addr, int64_t a_checkpoint_cu_starts_addr, int64_t a_beta_token_stride, int64_t a_state_slot_stride, int64_t a_use_state_indices, int64_t a_checkpoint_every_n_tokens, TensorView a_cu_chunk_offsets, TensorView a_chunk_state, TensorView a_state_checkpoint_needed, TensorView a_tape_qd, TensorView a_tape_kd, TensorView a_tape_kr, TensorView a_tape_j, TensorView a_tape_restore_factor, TensorView a_tape_e, TensorView a_tape_x, TensorView a_tape_r, TensorView a_norm_inv_out, TensorView a_decay_out, TensorView a_beta_active_out, TensorView a_initial_state_f32, TensorView a_zero_workspace, int64_t a_zero_words, int64_t a_num_sequences, TensorView a_state_checkpoints_tma, TensorView a_final_state_f32, int64_t a_g_token_stride, TensorView a_window_table, int64_t a_state_indices_i64, TensorView a_gathered_row_starts, TensorView a_gathered_final_offsets, int64_t a_final_slot_stride, TensorView a_tensor_maps) {
+void EncodeTensorMaps(TensorView a_q, TensorView a_q_tma, TensorView a_k, TensorView a_k_tma, TensorView a_v, TensorView a_v_tma, TensorView a_g, TensorView a_g_tma, TensorView a_beta, TensorView a_beta_tma, TensorView a_A_log, TensorView a_dt_bias, TensorView a_cu_seqlens, TensorView a_seq_order, TensorView a_initial_state, TensorView a_out, TensorView a_out_tma, TensorView a_final_state, int64_t a_num_heads, int64_t a_use_initial_state, int64_t a_store_final_state, double a_scale, double a_lower_bound, Optional<TensorView> a_state_indices, Optional<TensorView> a_state_checkpoints, Optional<TensorView> a_checkpoint_cu_starts, int64_t a_beta_token_stride, int64_t a_state_slot_stride, int64_t a_use_state_indices, int64_t a_checkpoint_every_n_tokens, TensorView a_cu_chunk_offsets, TensorView a_chunk_state, TensorView a_state_checkpoint_needed, TensorView a_tape_qd, TensorView a_tape_kd, TensorView a_tape_kr, TensorView a_tape_j, TensorView a_tape_restore_factor, TensorView a_tape_e, TensorView a_tape_x, TensorView a_tape_r, TensorView a_norm_inv_out, TensorView a_decay_out, TensorView a_beta_active_out, TensorView a_initial_state_f32, TensorView a_zero_workspace, int64_t a_zero_words, int64_t a_num_sequences, TensorView a_state_checkpoints_tma, TensorView a_final_state_f32, int64_t a_g_token_stride, TensorView a_window_table, int64_t a_state_indices_i64, TensorView a_gathered_row_starts, TensorView a_gathered_final_offsets, int64_t a_final_slot_stride, Optional<TensorView> a_state_indices64, TensorView a_tensor_maps) {
   DLDevice dev = a_q.device();
   tvm::ffi::CUDADeviceGuard device_guard(dev.device_id);
   check_cuda_tensor(a_q, "q");
@@ -380,12 +390,14 @@ void EncodeTensorMaps(TensorView a_q, TensorView a_q_tma, TensorView a_k, Tensor
   check_dtype(a_seq_order, DLDataType{kDLInt, 32, 1}, "seq_order");
   check_cuda_tensor(a_initial_state, "initial_state");
   check_dtype(a_initial_state, DLDataType{kDLBfloat, 16, 1}, "initial_state");
+  CheckAligned(a_initial_state, "initial_state", 32);
   check_cuda_tensor(a_out, "out");
   check_dtype(a_out, DLDataType{kDLBfloat, 16, 1}, "out");
   check_cuda_tensor(a_out_tma, "out_tma");
   check_dtype(a_out_tma, DLDataType{kDLBfloat, 16, 1}, "out_tma");
   check_cuda_tensor(a_final_state, "final_state");
   check_dtype(a_final_state, DLDataType{kDLBfloat, 16, 1}, "final_state");
+  CheckAligned(a_final_state, "final_state", 16);
   TVM_FFI_CHECK(a_num_heads >= -2147483648LL && a_num_heads <= 2147483647LL, ValueError)
       << KERNEL_NAME << ": 'num_heads' = " << a_num_heads
       << " is outside the i32 range [-2147483648, 2147483647]";
@@ -395,15 +407,12 @@ void EncodeTensorMaps(TensorView a_q, TensorView a_q_tma, TensorView a_k, Tensor
   TVM_FFI_CHECK(a_store_final_state >= -2147483648LL && a_store_final_state <= 2147483647LL, ValueError)
       << KERNEL_NAME << ": 'store_final_state' = " << a_store_final_state
       << " is outside the i32 range [-2147483648, 2147483647]";
-  TVM_FFI_CHECK(a_state_indices_addr >= 0LL && a_state_indices_addr <= 9223372036854775807LL, ValueError)
-      << KERNEL_NAME << ": 'state_indices_addr' = " << a_state_indices_addr
-      << " is outside the u64 range [0, 9223372036854775807]";
-  TVM_FFI_CHECK(a_state_checkpoints_addr >= 0LL && a_state_checkpoints_addr <= 9223372036854775807LL, ValueError)
-      << KERNEL_NAME << ": 'state_checkpoints_addr' = " << a_state_checkpoints_addr
-      << " is outside the u64 range [0, 9223372036854775807]";
-  TVM_FFI_CHECK(a_checkpoint_cu_starts_addr >= 0LL && a_checkpoint_cu_starts_addr <= 9223372036854775807LL, ValueError)
-      << KERNEL_NAME << ": 'checkpoint_cu_starts_addr' = " << a_checkpoint_cu_starts_addr
-      << " is outside the u64 range [0, 9223372036854775807]";
+  if (a_state_indices.has_value()) check_cuda_tensor(a_state_indices.value(), "state_indices");
+  if (a_state_indices.has_value()) check_dtype(a_state_indices.value(), DLDataType{kDLInt, 32, 1}, "state_indices");
+  if (a_state_checkpoints.has_value()) check_cuda_tensor(a_state_checkpoints.value(), "state_checkpoints");
+  if (a_state_checkpoints.has_value()) check_dtype(a_state_checkpoints.value(), DLDataType{kDLBfloat, 16, 1}, "state_checkpoints");
+  if (a_checkpoint_cu_starts.has_value()) check_cuda_tensor(a_checkpoint_cu_starts.value(), "checkpoint_cu_starts");
+  if (a_checkpoint_cu_starts.has_value()) check_dtype(a_checkpoint_cu_starts.value(), DLDataType{kDLInt, 64, 1}, "checkpoint_cu_starts");
   TVM_FFI_CHECK(a_use_state_indices >= -2147483648LL && a_use_state_indices <= 2147483647LL, ValueError)
       << KERNEL_NAME << ": 'use_state_indices' = " << a_use_state_indices
       << " is outside the i32 range [-2147483648, 2147483647]";
@@ -461,6 +470,8 @@ void EncodeTensorMaps(TensorView a_q, TensorView a_q_tma, TensorView a_k, Tensor
   check_dtype(a_gathered_row_starts, DLDataType{kDLInt, 64, 1}, "gathered_row_starts");
   check_cuda_tensor(a_gathered_final_offsets, "gathered_final_offsets");
   check_dtype(a_gathered_final_offsets, DLDataType{kDLInt, 64, 1}, "gathered_final_offsets");
+  if (a_state_indices64.has_value()) check_cuda_tensor(a_state_indices64.value(), "state_indices64");
+  if (a_state_indices64.has_value()) check_dtype(a_state_indices64.value(), DLDataType{kDLInt, 64, 1}, "state_indices64");
   CheckRank(a_q, "q", 3);
   CheckUnitInnerStride(a_q, "q");
   check_same_device(a_q_tma, a_q, "q_tma", "q");
@@ -492,6 +503,12 @@ void EncodeTensorMaps(TensorView a_q, TensorView a_q_tma, TensorView a_k, Tensor
   check_same_device(a_out_tma, a_q, "out_tma", "q");
   check_contiguous(a_final_state, "final_state");
   check_same_device(a_final_state, a_q, "final_state", "q");
+  if (a_state_indices.has_value()) check_contiguous(a_state_indices.value(), "state_indices");
+  if (a_state_indices.has_value()) check_same_device(a_state_indices.value(), a_q, "state_indices", "q");
+  if (a_state_checkpoints.has_value()) check_contiguous(a_state_checkpoints.value(), "state_checkpoints");
+  if (a_state_checkpoints.has_value()) check_same_device(a_state_checkpoints.value(), a_q, "state_checkpoints", "q");
+  if (a_checkpoint_cu_starts.has_value()) check_contiguous(a_checkpoint_cu_starts.value(), "checkpoint_cu_starts");
+  if (a_checkpoint_cu_starts.has_value()) check_same_device(a_checkpoint_cu_starts.value(), a_q, "checkpoint_cu_starts", "q");
   check_contiguous(a_cu_chunk_offsets, "cu_chunk_offsets");
   check_same_device(a_cu_chunk_offsets, a_q, "cu_chunk_offsets", "q");
   check_contiguous(a_chunk_state, "chunk_state");
@@ -534,6 +551,8 @@ void EncodeTensorMaps(TensorView a_q, TensorView a_q_tma, TensorView a_k, Tensor
   check_same_device(a_gathered_row_starts, a_q, "gathered_row_starts", "q");
   check_contiguous(a_gathered_final_offsets, "gathered_final_offsets");
   check_same_device(a_gathered_final_offsets, a_q, "gathered_final_offsets", "q");
+  if (a_state_indices64.has_value()) check_contiguous(a_state_indices64.value(), "state_indices64");
+  if (a_state_indices64.has_value()) check_same_device(a_state_indices64.value(), a_q, "state_indices64", "q");
   TVM_FFI_CHECK((a_checkpoint_every_n_tokens >= 0LL), ValueError)
       << KERNEL_NAME << ": requires (checkpoint_every_n_tokens >= 0)";
   TVM_FFI_CHECK((a_num_heads >= 1LL), ValueError)
@@ -557,7 +576,7 @@ void EncodeTensorMaps(TensorView a_q, TensorView a_q_tma, TensorView a_k, Tensor
   maps[6] = EncodeTma_state_checkpoints_tma(a_state_checkpoints_tma);
 }
 
-void Run(TensorView a_q, TensorView a_q_tma, TensorView a_k, TensorView a_k_tma, TensorView a_v, TensorView a_v_tma, TensorView a_g, TensorView a_g_tma, TensorView a_beta, TensorView a_beta_tma, TensorView a_A_log, TensorView a_dt_bias, TensorView a_cu_seqlens, TensorView a_seq_order, TensorView a_initial_state, TensorView a_out, TensorView a_out_tma, TensorView a_final_state, int64_t a_num_heads, int64_t a_use_initial_state, int64_t a_store_final_state, double a_scale, double a_lower_bound, int64_t a_state_indices_addr, int64_t a_state_checkpoints_addr, int64_t a_checkpoint_cu_starts_addr, int64_t a_beta_token_stride, int64_t a_state_slot_stride, int64_t a_use_state_indices, int64_t a_checkpoint_every_n_tokens, TensorView a_cu_chunk_offsets, TensorView a_chunk_state, TensorView a_state_checkpoint_needed, TensorView a_tape_qd, TensorView a_tape_kd, TensorView a_tape_kr, TensorView a_tape_j, TensorView a_tape_restore_factor, TensorView a_tape_e, TensorView a_tape_x, TensorView a_tape_r, TensorView a_norm_inv_out, TensorView a_decay_out, TensorView a_beta_active_out, TensorView a_initial_state_f32, TensorView a_zero_workspace, int64_t a_zero_words, int64_t a_num_sequences, TensorView a_state_checkpoints_tma, TensorView a_final_state_f32, int64_t a_g_token_stride, TensorView a_window_table, int64_t a_state_indices_i64, TensorView a_gathered_row_starts, TensorView a_gathered_final_offsets, int64_t a_final_slot_stride, TensorView a_tensor_maps, int64_t grid_x, int64_t grid_y, int64_t grid_z) {
+void Run(TensorView a_q, TensorView a_q_tma, TensorView a_k, TensorView a_k_tma, TensorView a_v, TensorView a_v_tma, TensorView a_g, TensorView a_g_tma, TensorView a_beta, TensorView a_beta_tma, TensorView a_A_log, TensorView a_dt_bias, TensorView a_cu_seqlens, TensorView a_seq_order, TensorView a_initial_state, TensorView a_out, TensorView a_out_tma, TensorView a_final_state, int64_t a_num_heads, int64_t a_use_initial_state, int64_t a_store_final_state, double a_scale, double a_lower_bound, Optional<TensorView> a_state_indices, Optional<TensorView> a_state_checkpoints, Optional<TensorView> a_checkpoint_cu_starts, int64_t a_beta_token_stride, int64_t a_state_slot_stride, int64_t a_use_state_indices, int64_t a_checkpoint_every_n_tokens, TensorView a_cu_chunk_offsets, TensorView a_chunk_state, TensorView a_state_checkpoint_needed, TensorView a_tape_qd, TensorView a_tape_kd, TensorView a_tape_kr, TensorView a_tape_j, TensorView a_tape_restore_factor, TensorView a_tape_e, TensorView a_tape_x, TensorView a_tape_r, TensorView a_norm_inv_out, TensorView a_decay_out, TensorView a_beta_active_out, TensorView a_initial_state_f32, TensorView a_zero_workspace, int64_t a_zero_words, int64_t a_num_sequences, TensorView a_state_checkpoints_tma, TensorView a_final_state_f32, int64_t a_g_token_stride, TensorView a_window_table, int64_t a_state_indices_i64, TensorView a_gathered_row_starts, TensorView a_gathered_final_offsets, int64_t a_final_slot_stride, Optional<TensorView> a_state_indices64, TensorView a_tensor_maps, int64_t grid_x, int64_t grid_y, int64_t grid_z) {
   DLDevice dev = a_q.device();
   tvm::ffi::CUDADeviceGuard device_guard(dev.device_id);
   check_cuda_tensor(a_q, "q");
@@ -590,12 +609,14 @@ void Run(TensorView a_q, TensorView a_q_tma, TensorView a_k, TensorView a_k_tma,
   check_dtype(a_seq_order, DLDataType{kDLInt, 32, 1}, "seq_order");
   check_cuda_tensor(a_initial_state, "initial_state");
   check_dtype(a_initial_state, DLDataType{kDLBfloat, 16, 1}, "initial_state");
+  CheckAligned(a_initial_state, "initial_state", 32);
   check_cuda_tensor(a_out, "out");
   check_dtype(a_out, DLDataType{kDLBfloat, 16, 1}, "out");
   check_cuda_tensor(a_out_tma, "out_tma");
   check_dtype(a_out_tma, DLDataType{kDLBfloat, 16, 1}, "out_tma");
   check_cuda_tensor(a_final_state, "final_state");
   check_dtype(a_final_state, DLDataType{kDLBfloat, 16, 1}, "final_state");
+  CheckAligned(a_final_state, "final_state", 16);
   TVM_FFI_CHECK(a_num_heads >= -2147483648LL && a_num_heads <= 2147483647LL, ValueError)
       << KERNEL_NAME << ": 'num_heads' = " << a_num_heads
       << " is outside the i32 range [-2147483648, 2147483647]";
@@ -605,15 +626,12 @@ void Run(TensorView a_q, TensorView a_q_tma, TensorView a_k, TensorView a_k_tma,
   TVM_FFI_CHECK(a_store_final_state >= -2147483648LL && a_store_final_state <= 2147483647LL, ValueError)
       << KERNEL_NAME << ": 'store_final_state' = " << a_store_final_state
       << " is outside the i32 range [-2147483648, 2147483647]";
-  TVM_FFI_CHECK(a_state_indices_addr >= 0LL && a_state_indices_addr <= 9223372036854775807LL, ValueError)
-      << KERNEL_NAME << ": 'state_indices_addr' = " << a_state_indices_addr
-      << " is outside the u64 range [0, 9223372036854775807]";
-  TVM_FFI_CHECK(a_state_checkpoints_addr >= 0LL && a_state_checkpoints_addr <= 9223372036854775807LL, ValueError)
-      << KERNEL_NAME << ": 'state_checkpoints_addr' = " << a_state_checkpoints_addr
-      << " is outside the u64 range [0, 9223372036854775807]";
-  TVM_FFI_CHECK(a_checkpoint_cu_starts_addr >= 0LL && a_checkpoint_cu_starts_addr <= 9223372036854775807LL, ValueError)
-      << KERNEL_NAME << ": 'checkpoint_cu_starts_addr' = " << a_checkpoint_cu_starts_addr
-      << " is outside the u64 range [0, 9223372036854775807]";
+  if (a_state_indices.has_value()) check_cuda_tensor(a_state_indices.value(), "state_indices");
+  if (a_state_indices.has_value()) check_dtype(a_state_indices.value(), DLDataType{kDLInt, 32, 1}, "state_indices");
+  if (a_state_checkpoints.has_value()) check_cuda_tensor(a_state_checkpoints.value(), "state_checkpoints");
+  if (a_state_checkpoints.has_value()) check_dtype(a_state_checkpoints.value(), DLDataType{kDLBfloat, 16, 1}, "state_checkpoints");
+  if (a_checkpoint_cu_starts.has_value()) check_cuda_tensor(a_checkpoint_cu_starts.value(), "checkpoint_cu_starts");
+  if (a_checkpoint_cu_starts.has_value()) check_dtype(a_checkpoint_cu_starts.value(), DLDataType{kDLInt, 64, 1}, "checkpoint_cu_starts");
   TVM_FFI_CHECK(a_use_state_indices >= -2147483648LL && a_use_state_indices <= 2147483647LL, ValueError)
       << KERNEL_NAME << ": 'use_state_indices' = " << a_use_state_indices
       << " is outside the i32 range [-2147483648, 2147483647]";
@@ -671,6 +689,8 @@ void Run(TensorView a_q, TensorView a_q_tma, TensorView a_k, TensorView a_k_tma,
   check_dtype(a_gathered_row_starts, DLDataType{kDLInt, 64, 1}, "gathered_row_starts");
   check_cuda_tensor(a_gathered_final_offsets, "gathered_final_offsets");
   check_dtype(a_gathered_final_offsets, DLDataType{kDLInt, 64, 1}, "gathered_final_offsets");
+  if (a_state_indices64.has_value()) check_cuda_tensor(a_state_indices64.value(), "state_indices64");
+  if (a_state_indices64.has_value()) check_dtype(a_state_indices64.value(), DLDataType{kDLInt, 64, 1}, "state_indices64");
   CheckRank(a_q, "q", 3);
   CheckUnitInnerStride(a_q, "q");
   check_same_device(a_q_tma, a_q, "q_tma", "q");
@@ -702,6 +722,12 @@ void Run(TensorView a_q, TensorView a_q_tma, TensorView a_k, TensorView a_k_tma,
   check_same_device(a_out_tma, a_q, "out_tma", "q");
   check_contiguous(a_final_state, "final_state");
   check_same_device(a_final_state, a_q, "final_state", "q");
+  if (a_state_indices.has_value()) check_contiguous(a_state_indices.value(), "state_indices");
+  if (a_state_indices.has_value()) check_same_device(a_state_indices.value(), a_q, "state_indices", "q");
+  if (a_state_checkpoints.has_value()) check_contiguous(a_state_checkpoints.value(), "state_checkpoints");
+  if (a_state_checkpoints.has_value()) check_same_device(a_state_checkpoints.value(), a_q, "state_checkpoints", "q");
+  if (a_checkpoint_cu_starts.has_value()) check_contiguous(a_checkpoint_cu_starts.value(), "checkpoint_cu_starts");
+  if (a_checkpoint_cu_starts.has_value()) check_same_device(a_checkpoint_cu_starts.value(), a_q, "checkpoint_cu_starts", "q");
   check_contiguous(a_cu_chunk_offsets, "cu_chunk_offsets");
   check_same_device(a_cu_chunk_offsets, a_q, "cu_chunk_offsets", "q");
   check_contiguous(a_chunk_state, "chunk_state");
@@ -744,6 +770,8 @@ void Run(TensorView a_q, TensorView a_q_tma, TensorView a_k, TensorView a_k_tma,
   check_same_device(a_gathered_row_starts, a_q, "gathered_row_starts", "q");
   check_contiguous(a_gathered_final_offsets, "gathered_final_offsets");
   check_same_device(a_gathered_final_offsets, a_q, "gathered_final_offsets", "q");
+  if (a_state_indices64.has_value()) check_contiguous(a_state_indices64.value(), "state_indices64");
+  if (a_state_indices64.has_value()) check_same_device(a_state_indices64.value(), a_q, "state_indices64", "q");
   TVM_FFI_CHECK((a_checkpoint_every_n_tokens >= 0LL), ValueError)
       << KERNEL_NAME << ": requires (checkpoint_every_n_tokens >= 0)";
   TVM_FFI_CHECK((a_num_heads >= 1LL), ValueError)
@@ -786,9 +814,9 @@ void Run(TensorView a_q, TensorView a_q_tma, TensorView a_k, TensorView a_k_tma,
   int32_t v_store_final_state = static_cast<int32_t>(a_store_final_state);
   float v_scale = static_cast<float>(a_scale);
   float v_lower_bound = static_cast<float>(a_lower_bound);
-  uint64_t v_state_indices_addr = static_cast<uint64_t>(a_state_indices_addr);
-  uint64_t v_state_checkpoints_addr = static_cast<uint64_t>(a_state_checkpoints_addr);
-  uint64_t v_checkpoint_cu_starts_addr = static_cast<uint64_t>(a_checkpoint_cu_starts_addr);
+  void* v_state_indices = a_state_indices.has_value() ? DataPtr(a_state_indices.value()) : nullptr;
+  void* v_state_checkpoints = a_state_checkpoints.has_value() ? DataPtr(a_state_checkpoints.value()) : nullptr;
+  void* v_checkpoint_cu_starts = a_checkpoint_cu_starts.has_value() ? DataPtr(a_checkpoint_cu_starts.value()) : nullptr;
   int64_t v_beta_token_stride = static_cast<int64_t>(a_beta_token_stride);
   int64_t v_state_slot_stride = static_cast<int64_t>(a_state_slot_stride);
   int32_t v_use_state_indices = static_cast<int32_t>(a_use_state_indices);
@@ -822,7 +850,8 @@ void Run(TensorView a_q, TensorView a_q_tma, TensorView a_k, TensorView a_k_tma,
   int64_t v_q_stride_m3 = a_q.stride(-3);
   int64_t v_k_stride_m3 = a_k.stride(-3);
   int64_t v_v_stride_m3 = a_v.stride(-3);
-  void* kernel_args[] = {&v_q, &v_q_tma, &v_k, &v_k_tma, &v_v, &v_v_tma, &v_g, &v_g_tma, &v_beta, &v_beta_tma, &v_A_log, &v_dt_bias, &v_cu_seqlens, &v_seq_order, &v_initial_state, &v_out, &v_out_tma, &v_final_state, &v_num_heads, &v_use_initial_state, &v_store_final_state, &v_scale, &v_lower_bound, &v_state_indices_addr, &v_state_checkpoints_addr, &v_checkpoint_cu_starts_addr, &v_beta_token_stride, &v_state_slot_stride, &v_use_state_indices, &v_checkpoint_every_n_tokens, &v_cu_chunk_offsets, &v_chunk_state, &v_state_checkpoint_needed, &v_tape_qd, &v_tape_kd, &v_tape_kr, &v_tape_j, &v_tape_restore_factor, &v_tape_e, &v_tape_x, &v_tape_r, &v_norm_inv_out, &v_decay_out, &v_beta_active_out, &v_initial_state_f32, &v_zero_workspace, &v_zero_words, &v_num_sequences, &v_state_checkpoints_tma, &v_final_state_f32, &v_g_token_stride, &v_window_table, &v_state_indices_i64, &v_gathered_row_starts, &v_gathered_final_offsets, &v_final_slot_stride, &v_q_stride_m3, &v_k_stride_m3, &v_v_stride_m3};
+  void* v_state_indices64 = a_state_indices64.has_value() ? DataPtr(a_state_indices64.value()) : nullptr;
+  void* kernel_args[] = {&v_q, &v_q_tma, &v_k, &v_k_tma, &v_v, &v_v_tma, &v_g, &v_g_tma, &v_beta, &v_beta_tma, &v_A_log, &v_dt_bias, &v_cu_seqlens, &v_seq_order, &v_initial_state, &v_out, &v_out_tma, &v_final_state, &v_num_heads, &v_use_initial_state, &v_store_final_state, &v_scale, &v_lower_bound, &v_state_indices, &v_state_checkpoints, &v_checkpoint_cu_starts, &v_beta_token_stride, &v_state_slot_stride, &v_use_state_indices, &v_checkpoint_every_n_tokens, &v_cu_chunk_offsets, &v_chunk_state, &v_state_checkpoint_needed, &v_tape_qd, &v_tape_kd, &v_tape_kr, &v_tape_j, &v_tape_restore_factor, &v_tape_e, &v_tape_x, &v_tape_r, &v_norm_inv_out, &v_decay_out, &v_beta_active_out, &v_initial_state_f32, &v_zero_workspace, &v_zero_words, &v_num_sequences, &v_state_checkpoints_tma, &v_final_state_f32, &v_g_token_stride, &v_window_table, &v_state_indices_i64, &v_gathered_row_starts, &v_gathered_final_offsets, &v_final_slot_stride, &v_q_stride_m3, &v_k_stride_m3, &v_v_stride_m3, &v_state_indices64};
   cudaLaunchConfig_t config{};
   config.gridDim = dim3(static_cast<unsigned>(grid_x), static_cast<unsigned>(grid_y), static_cast<unsigned>(grid_z));
   config.blockDim = dim3(1024, 1, 1);

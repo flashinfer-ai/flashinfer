@@ -28,16 +28,19 @@ the fused op.
 
 from __future__ import annotations
 
-from typing import Any, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import torch
 
 from ...autotuner import TuningConfig
 from ...batch_invariant.support import (
     BatchInvariantUnsupportedError,
+    LazyNames,
     check_device,
     unsupported,
 )
+from ...gemm.batch_invariant.generator import Knobs
+from ...gemm.batch_invariant.heuristic import on_rank_cache_clear
 from ..api import (
     GELU,
     GeGLU,
@@ -65,6 +68,87 @@ MOE_BF16_ARCHS: Tuple[Tuple[int, int], ...] = ((10, 0), (10, 3), (10, 7))
 _X, _IDS, _W, _W1, _W2, _OUT = range(6)
 
 
+def _load_api() -> Dict[str, Any]:
+    from .api import (
+        MoEWeights,
+        _fused_moe_run,
+        check_weights,
+        keep_weights,
+        kept_weights,
+        route,
+        route_plan,
+    )
+    from .blocks.epilogue import GroupedChain
+    from .blocks.scheduler import MAX_E
+    from .route_plan import ROUTE_PLAN_MAX_SLOTS, ROUTE_PLAN_MAX_TOKENS
+    from .schedule import (
+        TOP_K,
+        active_experts,
+        rank_grouped,
+        rows_per_expert,
+        tuned_head,
+    )
+
+    return dict(
+        MoEWeights=MoEWeights,
+        check_weights=check_weights,
+        keep_weights=keep_weights,
+        kept_weights=kept_weights,
+        fused_moe_run=_fused_moe_run,
+        route=route,
+        route_plan=route_plan,
+        GroupedChain=GroupedChain,
+        MAX_E=MAX_E,
+        ROUTE_PLAN_MAX_SLOTS=ROUTE_PLAN_MAX_SLOTS,
+        ROUTE_PLAN_MAX_TOKENS=ROUTE_PLAN_MAX_TOKENS,
+        TOP_K=TOP_K,
+        active_experts=active_experts,
+        rank_grouped=rank_grouped,
+        rows_per_expert=rows_per_expert,
+        tuned_head=tuned_head,
+    )
+
+
+_api = LazyNames(_load_api)
+
+# the runners' memoised picks follow the dispatcher's rankings: a clear of the rank cache (a device's registered numbers)
+# bumps the generation and every runner drops its memo at its next pick. The bump runs after every memo built on the
+# rankings is cleared (the schedules register theirs later than this module): a thread that reads the new generation
+# reads no ranking from before the clear
+_PICK_GENERATION = [0]
+
+
+def _bump_pick_generation() -> None:
+    _PICK_GENERATION[0] += 1
+
+
+on_rank_cache_clear(_bump_pick_generation, after=True)
+
+
+def pick_generation() -> int:
+    """The generation of the memoised picks (bumped whenever the rankings are cleared)."""
+    return _PICK_GENERATION[0]
+
+
+#: Entries a runner's memo of picks holds before it starts over: a serving process sees many token counts, and a memo
+#: with an entry or more per count would grow with them.
+PICKS_MAX = 256
+
+
+def keep_pick(
+    memo: Dict[tuple, tuple], key: tuple, value: tuple, gen: Optional[int] = None
+) -> tuple:
+    """``value`` kept under ``key`` in a runner's memo of picks (and returned); the memo starts over at ``PICKS_MAX``
+    entries. ``gen``: the pick generation read before a value derived from the rankings was computed -- when the rankings
+    were cleared since (another thread's ``clear_rank_cache()``), the value came from the old ones and is not kept."""
+    if gen is not None and gen != _PICK_GENERATION[0]:
+        return value
+    if len(memo) >= PICKS_MAX:
+        memo.clear()
+    memo[key] = value
+    return value
+
+
 def _tactic(c1, c2) -> tuple:
     """A pair of records as a flat tuple of scalars (JSON round-trip safe for the autotuner's cache): the tile, the cluster,
     the CTA group, the raster and the swapped flag (the record's body: the grouped or the swapped one) per record."""
@@ -87,8 +171,6 @@ _TACTIC_FIELDS = 7
 
 
 def _configs_from_tactic(t: tuple):
-    from ...gemm.batch_invariant.generator import Knobs
-
     def one(v):
         return Knobs(
             (int(v[0]), int(v[1])),
@@ -151,6 +233,7 @@ class _PackedInputs(list):
 
     weights_dtype: torch.dtype = torch.float32
     w_round: bool = False  # f32 weights of the packed mode: rounded to bf16 by the combine kernel, not on the host
+    weights: Any = None  # the pack's checked weights object (a plain list: rebuilt from the packed tensors)
 
 
 class BatchInvariantMoeRunnerBase(MoERunner):
@@ -221,13 +304,21 @@ class BatchInvariantMoeRunnerBase(MoERunner):
         self._method: Optional[Any] = None
         self._grouped_other: bool = False
         self._logits_refusal: Optional[Tuple[Any, ...]] = None
+        # the activation's chain, a function of the configuration: derived once, at the support check
+        self._act: Optional[Any] = None
+        # the dispatcher's picks per shape key, taken at the pick generation `_picks_gen` (see `pick_generation`)
+        self._picks: Dict[tuple, tuple] = {}
+        self._picks_gen: int = -1
 
     # ---- support ---------------------------------------------------------------------------------------------------
     def _activation(self):
         """The chain of the layer's activation (``spec.ActSpec``: gating, chain name, binary32 parameters)."""
-        from .spec import activation_of
+        a = self._act
+        if a is None:
+            from .spec import activation_of
 
-        return activation_of(self.config.activation)
+            a = self._act = activation_of(self.config.activation)
+        return a
 
     def _local_experts(self) -> Tuple[int, int]:
         """``(offset, count)`` of this shard's experts (every expert without expert parallelism)."""
@@ -345,27 +436,43 @@ class BatchInvariantMoeRunnerBase(MoERunner):
         return s
 
     # ---- the weight view (format hooks) -------------------------------------------------------------------------------
-    def _weights_from_view(self, view):
-        """The weight view as the kernels consume it (``MoEWeights`` / ``MoEWeightsE4M3``)."""
-        from .api import MoEWeights
+    def _read_weights(self, view) -> Tuple[Any, Optional[Callable[[], None]]]:
+        """``(w, pending)``: the weight view as the kernels consume it (``MoEWeights`` / ``MoEWeightsE4M3``). A view that
+        keeps what was built from it (``api._WeightView``) hands that object out, read and checked before (``pending``
+        None), until it or one of its tensors changes. Otherwise ``w`` is read from the view and ``pending()`` checks its
+        tensors against the bodies' operand rules and keeps it: the pack calls it after its own comparison of the weights
+        with the configuration, whose refusal is the typed one (a view for another shape or activation is unsupported, not
+        malformed), and before anything is launched."""
+        w, ticket = _api.kept_weights(view, self.CLASS)
+        if w is not None:
+            return w, None
+        w = _api.MoEWeights.from_view(view)
 
-        return MoEWeights.from_view(view)
+        def pending() -> None:
+            _api.check_weights(w)
+            _api.keep_weights(view, ticket, self.CLASS, w)
+
+        return w, pending
+
+    def _weights_from_view(self, view):
+        """The weight view as the kernels consume it, its tensors checked against the bodies' operand rules (the pack's
+        own path is :meth:`_read_weights`, which leaves the check until after the pack's typed refusals)."""
+        w, pending = self._read_weights(view)
+        if pending is not None:
+            pending()
+        return w
 
     def _weight_tensors(self, w) -> List[torch.Tensor]:
         """The view's tensors in the pack, in the order ``_weights_from_tensors`` rebuilds them."""
         return [w.w1i, w.w2]
 
     def _weights_from_tensors(self, a, tensors: List[torch.Tensor]):
-        from .api import MoEWeights
-
         w1i, w2 = tensors
-        return MoEWeights(w1i, w2, a.gated, a.act, a.params)
+        return _api.MoEWeights(w1i, w2, a.gated, a.act, a.params)
 
     def _chain1(self, a):
         """GEMM1's epilogue chain of the layer's activation ``a`` (``spec.ActSpec``), for the dispatcher."""
-        from .blocks.epilogue import GroupedChain
-
-        return GroupedChain("glu" if a.gated else "act", a.act, "bf16", a.params)
+        return _api.GroupedChain("glu" if a.gated else "act", a.act, "bf16", a.params)
 
     def _chain2(self):
         """GEMM2's epilogue chain, for the dispatcher."""
@@ -392,10 +499,11 @@ class BatchInvariantMoeRunnerBase(MoERunner):
 
     def _act_tensors_of(
         self, act: MoEActivationPack, weights: MoEWeightPack
-    ) -> Tuple[List[torch.Tensor], Any]:
+    ) -> Tuple[List[torch.Tensor], Any, Optional[Callable[[], None]]]:
         """The pack's activation tensors for this weight pack, and the weights when the class read the view for them (else
-        ``None``: the pack reads it); a class whose activation layout follows the prepared weights overrides this."""
-        return self._act_tensors(act), None
+        ``None``: the pack reads it) with their pending check (:meth:`_read_weights`); a class whose activation layout
+        follows the prepared weights overrides this."""
+        return self._act_tensors(act), None, None
 
     def _plan_form(self, T: int, H: int) -> dict:
         """The fused route + plan launch's form at this token count (``route_plan``'s ``align`` / ``dual`` / ``pad_align``):
@@ -413,18 +521,16 @@ class BatchInvariantMoeRunnerBase(MoERunner):
     ) -> List[torch.Tensor]:
         self._require_built()
         self._validate_pack_contract(act)
-        from .api import route, route_plan
-
         cfg = self.config
         cls = self.CLASS
         plan: List[torch.Tensor] = []
-        xs, w = self._act_tensors_of(act, weights)
+        xs, w, pending = self._act_tensors_of(act, weights)
         x = xs[0]
         T = x.shape[0]
         k, E = cfg.routing.top_k, cfg.routing.num_experts
         e_off, e_local = self._local_experts()
         if w is None:
-            w = self._weights_from_view(weights.get_view(self.backend_key))
+            w, pending = self._read_weights(weights.get_view(self.backend_key))
         if (
             x.shape[1] != w.hidden_size
             or w.num_experts != e_local
@@ -452,6 +558,9 @@ class BatchInvariantMoeRunnerBase(MoERunner):
                 "a weight view prepared with this layer's activation "
                 "(prepare_weights(..., activation=config.activation))",
             )
+        if pending is not None:
+            # a view read at this call: its tensors against the bodies' operand rules, after the typed refusals above
+            pending()
         mode = act.routing_input_mode
         weights_dtype = torch.float32  # the class's weights from logits are fp32
         w_round = False
@@ -482,19 +591,16 @@ class BatchInvariantMoeRunnerBase(MoERunner):
                     "a bias exactly for the methods that select on sigmoid(l) + bias",
                 )
             scale = self._scale_tensor() if self._method.scaled else None
-            from .blocks.scheduler import MAX_E
-            from .route_plan import ROUTE_PLAN_MAX_SLOTS, ROUTE_PLAN_MAX_TOKENS
-
             if (
-                0 < T <= ROUTE_PLAN_MAX_TOKENS
-                and T * k <= ROUTE_PLAN_MAX_SLOTS
-                and cfg.routing.num_experts <= MAX_E
+                0 < T <= _api.ROUTE_PLAN_MAX_TOKENS
+                and T * k <= _api.ROUTE_PLAN_MAX_SLOTS
+                and cfg.routing.num_experts <= _api.MAX_E
                 and not self._plan_in_kernel(T, x.shape[1])
             ):
                 # routing and the permutation plan in one launch (a placement: the same bits and integers), in the form the
                 # class's packing takes at this token count; a shard plans its local experts by their local ids. A class
                 # whose first GEMM builds the plan itself at this token count launches the routing alone.
-                ids, wts, *plan = route_plan(
+                ids, wts, *plan = _api.route_plan(
                     act.routing_logits,
                     k,
                     self._method,
@@ -506,7 +612,7 @@ class BatchInvariantMoeRunnerBase(MoERunner):
                 if e_off:
                     ids = ids - e_off
             else:
-                ids, wts = route(act.routing_logits, k, self._method, bias, scale)
+                ids, wts = _api.route(act.routing_logits, k, self._method, bias, scale)
                 if e_off:
                     ids = ids - e_off
         else:
@@ -532,19 +638,21 @@ class BatchInvariantMoeRunnerBase(MoERunner):
                 w_round = wts.dtype != torch.bfloat16
             else:
                 weights_dtype = wts.dtype
-            wts = wts.to(torch.float32).contiguous()
+            if wts.dtype != torch.float32:
+                wts = wts.to(torch.float32)
+            wts = wts.contiguous()
         out = torch.empty(T, x.shape[1], dtype=torch.bfloat16, device=x.device)
         packed = _PackedInputs(xs + [ids, wts] + self._weight_tensors(w) + [out] + plan)
         packed.weights_dtype = weights_dtype
         packed.w_round = w_round
+        packed.weights = w
         return packed
 
     # ---- tactics ---------------------------------------------------------------------------------------------------
-    def _ranked(self, T: int) -> Tuple[list, list]:
+    def _ranked(self, T: int, H: Optional[int] = None) -> Tuple[list, list]:
         """The dispatcher's ranked records of the two GEMMs at ``T`` tokens (``rank_grouped`` memoises its arguments, all
-        scalars of the configuration and the part: a forward without a tactic pays the ranking once per token count)."""
-        from .schedule import TOP_K, active_experts, rank_grouped, rows_per_expert
-
+        scalars of the configuration and the part: a forward without a tactic pays the ranking once per token count).
+        ``H``: the call's hidden size (a call passes its own; the runner's last one otherwise)."""
         cfg = self.config
         E, k, I = (
             cfg.routing.num_experts,
@@ -552,14 +660,14 @@ class BatchInvariantMoeRunnerBase(MoERunner):
             cfg.experts.intermediate_size,
         )
         E_local = self._local_experts()[1]
-        H = self._hidden
+        H = self._hidden if H is None else H
         # the rows per expert follow the global routing; the groups are the shard's experts
-        rows, n_act = rows_per_expert(T, k, E), active_experts(T, k, E_local)
+        rows, n_act = _api.rows_per_expert(T, k, E), _api.active_experts(T, k, E_local)
         a = self._activation()
         sm_count, family = self._part if self._part is not None else (None, None)
         n1 = 2 * I if a.gated else I
         return (
-            rank_grouped(
+            _api.rank_grouped(
                 rows,
                 n1,
                 H,
@@ -567,10 +675,10 @@ class BatchInvariantMoeRunnerBase(MoERunner):
                 self._chain1(a),
                 sm_count,
                 family,
-                TOP_K,
+                _api.TOP_K,
                 n_active=n_act,
             ),
-            rank_grouped(
+            _api.rank_grouped(
                 rows,
                 H,
                 I,
@@ -578,16 +686,54 @@ class BatchInvariantMoeRunnerBase(MoERunner):
                 self._chain2(),
                 sm_count,
                 family,
-                TOP_K,
+                _api.TOP_K,
                 n_active=n_act,
             ),
         )
 
+    def _tuned_records(self, T: int, H: Optional[int] = None) -> Tuple[list, list]:
+        """The records of the two GEMMs the autotuner profiles at ``T`` tokens (the tactics are their product): GEMM1's
+        ranked list and, of GEMM2's, the records of its best-ranked compiled objects (``schedule.tuned_head``). Each list
+        starts with the dispatcher's pick; a record left out stays a tactic the runner replays."""
+        r1, r2 = self._ranked(T, H)
+        return r1, _api.tuned_head(r2)
+
     def get_valid_tactics(self, inputs: List[torch.Tensor], profile) -> List[Any]:
         self._require_built()
-        self._hidden = int(inputs[_X].shape[1])
-        r1, r2 = self._ranked(int(inputs[_X].shape[0]))
+        self._hidden = H = int(inputs[_X].shape[1])
+        r1, r2 = self._tuned_records(int(inputs[_X].shape[0]), H)
         return [_tactic(c1, c2) for c1 in r1 for c2 in r2]
+
+    def _memo(self) -> Dict[tuple, tuple]:
+        """The runner's memoised picks: a new memo when the rankings were cleared since the last one was taken (not the
+        old one emptied: a pick another thread is still computing from the cleared rankings lands in the memo it took)."""
+        gen = pick_generation()
+        if self._picks_gen != gen:
+            self._picks = {}
+            self._picks_gen = gen
+        return self._picks
+
+    def _pick(self, T: int, H: Optional[int] = None) -> Tuple[Any, Any]:
+        """The dispatcher's records of the two GEMMs at ``T`` tokens (a forward without a tactic), memoised per (token
+        count, hidden size): a forward ranks nothing after the first at its shape. The key and the ranking take the one
+        hidden size the call passes (another thread's forward may move the runner's in between)."""
+        H = self._hidden if H is None else H
+        memo = self._memo()
+        key = (T, H)
+        p = memo.get(key)
+        if p is None:
+            gen = pick_generation()  # before the rankings are read
+            r1, r2 = self._ranked(T, H)
+            p = keep_pick(memo, key, (r1[0], r2[0]), gen)
+        return p
+
+    def _accept_tactic(
+        self, tactic: tuple, c1: Any, c2: Any, w: Any, H: Optional[int] = None
+    ) -> None:
+        """A given tactic's records against the class's record space at this shape, where the class's op refuses a record
+        outside it (a hand-made tactic: a host error instead of an assertion or a compile); memoised per tactic and
+        hidden size, so a replayed winner pays it once. The dispatcher's pick is never asked. The bf16 op takes its
+        records as given: nothing to ask."""
 
     def _cache_key_extras(self) -> tuple:
         return MoERunner._cache_key_extras(self) + (self.TACTIC_TAG,)
@@ -595,40 +741,25 @@ class BatchInvariantMoeRunnerBase(MoERunner):
     # ---- launch ----------------------------------------------------------------------------------------------------
     def _launch(self, x, ids, wts, w, out, c1, c2, plan, inputs):
         """The fused op on the packed inputs with the records ``c1`` / ``c2``; the layer's output (or its unfinalized
-        triple)."""
-        from .api import fused_moe
-
+        triple). The pack validated every operand, so the op's launch runs on them directly (one validation per call)."""
+        T, H = x.shape
+        k, E, I = ids.shape[1], w.num_experts, w.intermediate_size
         if not self.config.finalize.do_finalize:
             # the layer's unfinalized triple: GEMM2's per-slot rows grouped by expert in expert order and, inside a group,
             # in token-slot order (rows past the valid ones -- a dropped slot's share -- are not written), the weights as the
             # combine would fold them (exactly widened to fp32 by the fold: the mode's dtype carries the same values) and the
             # row of every (token, slot) in the flat layout, -1 for a dropped slot; the class's slot-order fold over the
             # triple is the finalized output bit for bit (TRTLLM-Gen's rows are atomically placed and not reproducible)
-            _, im = fused_moe(
-                x,
-                ids,
-                wts,
-                w,
-                out=out,
-                config1=c1,
-                config2=c2,
-                plan=plan,
-                return_intermediates=True,
-                finalize=False,
-            )
+            _, im = _api.fused_moe_run(
+                x, ids, wts, w, out, c1, c2, T, H, k, E, I,
+                plan=plan, return_intermediates=True, finalize=False,
+            )  # fmt: skip
             weights_dtype = getattr(inputs, "weights_dtype", torch.float32)
             return [im["y"], wts.to(weights_dtype), im["dest"].reshape(-1)]
-        fused_moe(
-            x,
-            ids,
-            wts,
-            w,
-            out=out,
-            config1=c1,
-            config2=c2,
-            plan=plan,
-            w_round=getattr(inputs, "w_round", False),
-        )
+        _api.fused_moe_run(
+            x, ids, wts, w, out, c1, c2, T, H, k, E, I,
+            plan=plan, w_round=getattr(inputs, "w_round", False),
+        )  # fmt: skip
         return out
 
     def forward(
@@ -646,13 +777,19 @@ class BatchInvariantMoeRunnerBase(MoERunner):
         plan = (
             tuple(inputs[n + 1 :]) or None
         )  # the plan's tensors, in the form the class packed them
-        self._hidden = int(xs[0].shape[1])
+        self._hidden = H = int(xs[0].shape[1])
+        given = None
         if tactic == -1 or tactic is None:
-            r1, r2 = self._ranked(int(xs[0].shape[0]))
-            c1, c2 = r1[0], r2[0]
+            c1, c2 = self._pick(int(xs[0].shape[0]), H)
         else:
-            c1, c2 = _configs_from_tactic(tuple(tactic))
-        w = self._weights_from_tensors(self._activation(), tensors)
+            given = tuple(tactic)
+            c1, c2 = _configs_from_tactic(given)
+        # the pack's checked weights object (a plain list: rebuilt from the packed tensors)
+        w = getattr(inputs, "weights", None)
+        if w is None:
+            w = self._weights_from_tensors(self._activation(), tensors)
+        if given is not None:
+            self._accept_tactic(given, c1, c2, w, H)
         x = xs[0] if na == 1 else tuple(xs)
         return self._launch(x, ids, wts, w, out, c1, c2, plan, inputs)
 

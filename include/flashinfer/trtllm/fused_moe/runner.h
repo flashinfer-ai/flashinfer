@@ -63,6 +63,12 @@ enum class RoutingMethodType : int64_t {
   TopKSigmoid = 9,
   // Unspecified
   Unspecified = 10,
+  // Appended after Unspecified to preserve existing enum values.
+  // LogitBiasSigmoidRenorm: TopK(logits + bias) -> Sigmoid(logits) -> Renormalize -> Scale
+  // (routeScale=routed_scaling_factor, epsilon=1e-20)
+  LogitBiasSigmoidRenorm = 11,
+  // LogitBiasSigmoid: TopK(logits + bias) -> Sigmoid(logits) -> Scale (no renormalization)
+  LogitBiasSigmoid = 12,
 };
 
 inline int32_t maybeGetMinTokenCount(int32_t numPaddedTokens, int32_t hiddenSize,
@@ -94,6 +100,10 @@ inline std::string serializeMoeRoutingMethodType(RoutingMethodType routingMethod
       return "Sigmoid";
     case RoutingMethodType::TopKSigmoid:
       return "TopKSigmoid";
+    case RoutingMethodType::LogitBiasSigmoidRenorm:
+      return "LogitBiasSigmoidRenorm";
+    case RoutingMethodType::LogitBiasSigmoid:
+      return "LogitBiasSigmoid";
     default:
       return "InvalidRountingMethod";  // TODO throw error
   };
@@ -151,7 +161,8 @@ class Runner {
            batchedGemm::trtllm::gen::Dtype dtypeBias, bool useRoutingScalesOnInput,
            bool useDeepSeekFp8, RoutingMethodType routingMethodType, cudaStream_t stream,
            batchedGemm::trtllm::gen::Dtype dtypeLogits, bool normTopkProb = true,
-           int16_t* routing_replay_out = nullptr, bool enable_pdl = true);
+           int16_t* routing_replay_out = nullptr, bool enable_pdl = true,
+           int32_t const* numActiveTokensPtr = nullptr);
 
  private:
   friend class MoE::Runner;
@@ -402,6 +413,12 @@ struct MoERunnerArgs {
   btg::Dtype mDtypeElt{btg::Dtype::Void};
   btg::Dtype mDtypeExpW{btg::Dtype::Bfloat16};
   btg::Dtype mDtypeOut{btg::Dtype::Bfloat16};
+  // Finalize output type: Void keeps mDtypeOut, Fp32 writes the finalized rows as fp32 (GEMM2
+  // still produces mDtypeOut; the finalize converts on store).
+  btg::Dtype mDtypeFinalizeOut{btg::Dtype::Void};
+  // Optional device int32 count of leading live tokens, see Routing DataBase::mPtrNumActiveTokens.
+  // Routing, activation and finalize skip the rows at or beyond it.
+  int32_t const* num_active_tokens_ptr{nullptr};
 
   // Apply routing scale factors to input activations
   bool mUseRoutingScalesOnInput{false};

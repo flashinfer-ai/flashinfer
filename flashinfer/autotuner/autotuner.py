@@ -869,6 +869,49 @@ class OptimizationProfile:
         return tuple(tuple(_get_opt(d) for d in t) for t in self.shapes)
 
 
+_DEFAULT_MAX_CANDIDATES = 16
+
+
+def autotune_max_candidates() -> int | None:
+    """Candidates profiled per (shape, bucket), summed over one call's runners.
+
+    ``FLASHINFER_AUTOTUNE_MAX_CANDIDATES`` (default 16); 0 requests full
+    search and returns ``None``. Only runners that implement
+    ``TunableRunner.rank_tactics_heuristic`` are truncated; backends with their
+    own budget should also honor ``None``.
+    """
+    budget = int(
+        os.environ.get(
+            "FLASHINFER_AUTOTUNE_MAX_CANDIDATES", str(_DEFAULT_MAX_CANDIDATES)
+        )
+    )
+    if budget < 0:
+        raise ValueError("FLASHINFER_AUTOTUNE_MAX_CANDIDATES must be nonnegative")
+    return budget or None
+
+
+def _apply_candidate_budget(
+    runner: "TunableRunner",
+    inputs: list[torch.Tensor],
+    profile: "OptimizationProfile",
+    tactics: list[Any],
+    num_runners: int,
+) -> list[Any]:
+    budget = autotune_max_candidates()
+    if budget is None or not tactics:
+        return tactics
+    share = -(-budget // max(num_runners, 1))
+    if len(tactics) <= share:
+        return tactics
+    ranked = runner.rank_tactics_heuristic(inputs, profile, list(tactics))
+    if ranked is None:
+        return tactics
+    kept = list(ranked[:share])
+    if -1 in tactics and -1 not in kept:
+        kept.append(-1)
+    return kept
+
+
 class TunableRunner(ABC):
     # Some runners signal retryable discovery failures with an empty list.
     _retry_empty_tactics = False
@@ -893,6 +936,22 @@ class TunableRunner(ABC):
         valid kernel for these given input tensors.
         """
         return [-1]
+
+    def rank_tactics_heuristic(
+        self,
+        inputs: list[torch.Tensor],
+        profile: OptimizationProfile,
+        tactics: list[Any],
+    ) -> list[Any] | None:
+        """Optionally order ``tactics`` best-first by a heuristic, without timing.
+
+        ``None`` (the default) profiles every tactic. A list opts the runner
+        into the candidate budget (``autotune_max_candidates``): the autotuner
+        profiles only its first ``ceil(budget / number of runners)`` entries,
+        plus ``-1`` when it is among ``tactics``. Entries must come from
+        ``tactics``, and the order must be deterministic across tuning ranks.
+        """
+        return None
 
     def get_cache_key_extras(self, inputs: list[torch.Tensor]) -> tuple[Any, ...]:
         """Return extra values to include in the autotune cache key.
@@ -1016,6 +1075,20 @@ class TunableRunner(ABC):
         return hash(tuple(hashable_vals))
 
 
+_MOE_SEARCH_STRATEGIES = ("exhaustive", "factorized")
+
+
+def _default_moe_search_strategy() -> str:
+    """Strategy outside any ``autotune(moe_search_strategy=...)`` context."""
+    value = os.getenv("FLASHINFER_MOE_SEARCH_STRATEGY", "factorized").strip().lower()
+    if value not in _MOE_SEARCH_STRATEGIES:
+        raise ValueError(
+            "FLASHINFER_MOE_SEARCH_STRATEGY must be 'exhaustive' or 'factorized', "
+            f"got {value!r}"
+        )
+    return value
+
+
 @contextlib.contextmanager
 def autotune(
     tune_mode: bool = True,
@@ -1025,6 +1098,8 @@ def autotune(
     skip_ops: str | set[str] | None = None,
     cuda_graph_profile_replays: int | None = None,
     tie_tolerance: float | None = None,
+    *,
+    moe_search_strategy: str | None = None,
 ):
     """Context manager for autotuning with optional file-based caching.
 
@@ -1057,12 +1132,13 @@ def autotune(
         tuning_buckets: Optional sequence of integer measurement points.
             When provided, replaces the default power-of-2 buckets for all
             operations within this context.  For example,
-            ``tuning_buckets=(64, 128, 256, 512, 1024)`` profiles those batch
-            sizes.  Listed sizes that an op maps to the same bucket share one
-            tuned entry, profiled at the size equal to that bucket, or else at
-            the largest of them.  Duplicates are removed and values are sorted
+            ``tuning_buckets=(64, 128, 256, 512, 1024)`` profiles exactly
+            those batch sizes.  Duplicates are removed and values are sorted
             automatically.  Must contain **at least one** value when provided;
             pass ``None`` (or omit) to inherit the current buckets.
+
+            The override applies only while this context is active, at
+            tuning time and at lookup time alike; see *Bucket scope* below.
 
             **Selecting buckets** -- more buckets give finer-grained profiling
             (better peak performance) at the cost of longer tuning time; fewer
@@ -1074,8 +1150,6 @@ def autotune(
             for throughput-oriented serving, cover the larger range.
 
         round_up: Controls how runtime sizes map to profiled buckets.
-            Ignored when ``tuning_buckets`` is given (each op's own mapper
-            is used then).
 
             * ``None`` (default) -- inherit from enclosing ``autotune()``
               context, or ``False`` if there is none.
@@ -1089,6 +1163,8 @@ def autotune(
             selects 256.  Rounding up can improve performance when the best
             kernel for a larger bucket also performs well at nearby smaller
             sizes (see the PR discussion for benchmark data on cuDNN plans).
+            Like ``tuning_buckets``, the setting applies only while this
+            context is active.
 
         skip_ops: Optional set of ``custom_op`` names to exclude from
             autotuning.  Operations whose ``custom_op`` string matches an
@@ -1119,11 +1195,20 @@ def autotune(
             separate processes pick the same tactic more often; the kept
             tactic can measure up to ``tie_tolerance`` slower. ``None``
             inherits the enclosing context. Not part of the cache identity.
+        moe_search_strategy: Strategy for uncached ordinary MoE searches only.
+            ``None`` inherits an enclosing context, defaulting to
+            ``FLASHINFER_MOE_SEARCH_STRATEGY`` (``"factorized"`` unless set).
+            ``"factorized"`` runs a bounded FC1/FC2 coordinate search;
+            ``"exhaustive"`` profiles every legal pair. Runners without
+            factorization metadata always search exhaustively. Existing cached tactic entries remain valid under either
+            strategy. All distributed tuning participants must set the same
+            strategy.
 
     Raises:
         ValueError: If ``tuning_buckets`` is provided but empty.
         ValueError: If ``cuda_graph_profile_replays`` is less than one.
         ValueError: If ``tie_tolerance`` is negative or at least one.
+        ValueError: If ``moe_search_strategy`` is not a supported strategy.
 
     .. rubric:: Edge-case behaviour
 
@@ -1139,19 +1224,36 @@ def autotune(
     ``map_to_tuning_buckets`` maps the runtime size to the nearest profiled
     bucket, so an unsupported raw size never reaches the kernel directly.
 
-    **Round-up beyond the largest bucket** -- When ``round_up=True`` is used
-    without ``tuning_buckets`` and the runtime size exceeds every bucket, the
-    value is clamped to the largest bucket (see
-    :func:`~flashinfer.fused_moe.utils.round_to_nearest_bucket`).
+    **Round-up beyond the largest bucket** -- When ``round_up=True`` and the
+    runtime size exceeds every bucket, the value is clamped to the largest
+    bucket (see :func:`~flashinfer.fused_moe.utils.round_to_nearest_bucket`).
 
     **Nested / sequential contexts** -- Overrides are managed on a per-thread
     stack.  A nested ``autotune()`` pushes its overrides; on exit the outer
-    context's values are restored.  Sequential contexts are fully independent.
+    context's values are restored.  Sequential contexts do not inherit each
+    other's ``tuning_buckets`` or ``round_up``, but they share one cache.
+    A cache entry is keyed by the bucket that the runtime size maps to, not
+    by the bucket list, so two lists containing the same size (for example
+    ``(8, 16)`` and ``(16, 32)``) use the same entry for that size.
 
-    **Using both parameters together** -- ``round_up`` has no effect.  Each
-    op's own mapper decides which bucket a runtime size uses, and a size whose
-    op bucket no listed size maps to finds no tuned entry inside the context
-    and uses the default tactic.
+    **Using both parameters together** is fully supported:
+    ``autotune(tuning_buckets=(100, 300, 600), round_up=True)`` profiles
+    at 100, 300, and 600 and, while the context is active, rounds runtime
+    sizes *up* to the nearest of those buckets.
+
+    **Bucket scope** -- ``tuning_buckets`` and ``round_up`` apply only
+    inside the ``autotune()`` context that sets them.  After it exits, each
+    operation maps runtime sizes with its own bucket mapper again.  A tactic
+    tuned for a bucket that is not on the operation's own grid (for example
+    24 when the operation uses powers of two) is stored under that bucket,
+    and outside the context a runtime size maps to a different bucket, so
+    that tactic is not found: the lookup uses the entry of the other bucket
+    if there is one, otherwise the fallback tactic.  To use such results,
+    run inference inside
+    ``autotune(False, tuning_buckets=..., round_up=...)`` with the same
+    values that were used for tuning.  A cache file does not store these
+    settings, and loading it with ``cache=`` does not restore them: pass
+    them again together with ``cache=``.
 
     Examples::
 
@@ -1167,9 +1269,24 @@ def autotune(
         with autotune(False, cache="my_configs.json", round_up=True):
             model(inputs)
 
-        # round_up has no effect together with tuning_buckets
+        # Combine custom buckets with round-up
         with autotune(True, tuning_buckets=(100, 300, 600), round_up=True):
             model(inputs)  # profiles at 100, 300, 600
+
+        # Off-grid buckets: use the same settings at tuning and at inference
+        buckets = (8, 16, 24)
+        with autotune(True, cache="my_configs.json",
+                      tuning_buckets=buckets, round_up=True):
+            model(inputs)  # profiles at 8, 16, 24
+        with autotune(False, tuning_buckets=buckets, round_up=True):
+            model(inputs)  # a batch of 20 uses the tactic tuned for 24
+        model(inputs)  # outside: the op's own mapper; 20 may not reach 24
+
+        # Later process: the cache file does not carry the settings,
+        # pass them again when loading it
+        with autotune(False, cache="my_configs.json",
+                      tuning_buckets=buckets, round_up=True):
+            model(inputs)
 
         # Nested contexts: inner overrides, outer restored on exit
         with autotune(True, tuning_buckets=(128, 256)):
@@ -1190,7 +1307,18 @@ def autotune(
         with autotune(True, cache="my_configs.json", tie_tolerance=0.005):
             model(inputs)
     """
+    if moe_search_strategy not in (None, "exhaustive", "factorized"):
+        raise ValueError(
+            "moe_search_strategy must be None, 'exhaustive', or 'factorized'"
+        )
     tuner = AutoTuner.get()
+    # Resolve before any context state is pushed: an invalid environment value
+    # must not leave skip-ops, bucket overrides or the tuning scope installed.
+    effective_moe_search_strategy = (
+        moe_search_strategy
+        if moe_search_strategy is not None
+        else tuner._effective_moe_search_strategy
+    )
 
     if tuning_buckets is not None and len(tuning_buckets) == 0:
         raise ValueError(
@@ -1265,6 +1393,9 @@ def autotune(
 
     scope_token = _tuning_scope.set(object())
 
+    moe_search_stack = tuner._get_moe_search_stack()
+    moe_search_stack.append(effective_moe_search_strategy)
+
     # Reference-counted tuning mode: is_tuning_mode stays True as long as
     # at least one autotune(True) context is active, even if an
     # autotune(False) context overlaps on another thread.
@@ -1279,6 +1410,7 @@ def autotune(
             logger.info("[Autotuner]: Autotuning process starts ...")
     except BaseException:
         _tuning_scope.reset(scope_token)
+        moe_search_stack.pop()
         if pushed:
             override_stack.pop()
         if skip_ops is not None:
@@ -1296,6 +1428,7 @@ def autotune(
             tuner.is_tuning_mode = tuner._active_tuning_contexts > 0
 
         # Pop the overrides we pushed (thread-local, no lock needed).
+        moe_search_stack.pop()
         if pushed:
             override_stack.pop()
         if skip_ops is not None:
@@ -2025,6 +2158,7 @@ OverrideStack: TypeAlias = list[Override]
 
 class _OverrideLocal(threading.local):
     stack: OverrideStack
+    moe_search_stack: list[str]
 
 
 class _SkipOpsLocal(threading.local):
@@ -2286,6 +2420,19 @@ class AutoTuner:
         if not hasattr(local, "stack"):
             local.stack = OverrideStack()
         return local.stack
+
+    def _get_moe_search_stack(self) -> list[str]:
+        """Return this thread's MoE search strategies, separate from overrides."""
+        local = self._override_local
+        if not hasattr(local, "moe_search_stack"):
+            local.moe_search_stack = []
+        return local.moe_search_stack
+
+    @property
+    def _effective_moe_search_strategy(self) -> str:
+        """Inherit the enclosing strategy, using exhaustive outside contexts."""
+        stack = self._get_moe_search_stack()
+        return stack[-1] if stack else _default_moe_search_strategy()
 
     @property
     def _effective_measure_policy(self):
@@ -3180,22 +3327,8 @@ class AutoTuner:
             new_gen: tuple[int, ...] | Callable[[int], Iterable[int]]
             new_map: Callable[[int], int]
             if buckets is not None:
-                # Keep the op's own mapper so tuning and inference build the
-                # same cache key even if the largest bucket is off the op's grid
-                # (e.g. 21504 vs. 32768).
-                new_map = spec.map_to_tuning_buckets
-                # Profile one listed size per key: the size equal to the key,
-                # else the largest.  The smallest would store e.g. the tactic
-                # measured at M=1 under key 1024.
-                sizes_by_key: dict[int, list[int]] = {}
-                for size in sorted(set(buckets)):
-                    sizes_by_key.setdefault(new_map(size), []).append(size)
-                new_gen = tuple(
-                    sorted(
-                        key if key in sizes else sizes[-1]
-                        for key, sizes in sizes_by_key.items()
-                    )
-                )
+                new_gen = tuple(sorted(set(buckets)))
+                new_map = make_bucket_mapper(new_gen, round_map=round_up_flag)
             elif round_up_flag:
                 if isinstance(spec.gen_tuning_buckets, (list, tuple)):
                     sorted_gen = tuple(sorted(set(spec.gen_tuning_buckets)))
@@ -3705,6 +3838,9 @@ class AutoTuner:
                                 valid_tactics = self._blocklist.filter(
                                     custom_op, r, valid_tactics
                                 )
+                                valid_tactics = _apply_candidate_budget(
+                                    r, tensors, p, valid_tactics, len(runners)
+                                )
                                 if (
                                     r_id == 0
                                     and race_default
@@ -3780,7 +3916,9 @@ class AutoTuner:
                                 return runners[0], -1
 
                             runner_compared = not valid_tactics
-                            for tac in valid_tactics:
+
+                            def profile(tac):
+                                nonlocal skipped_count
                                 try:
                                     time_measured = self._profile_single_kernel(
                                         r,
@@ -3849,6 +3987,34 @@ class AutoTuner:
                                     # Set time_measured to inf to notify the failure of the tactic. This can happen when `get_valid_tactics` mistakenly return wrong tactics
                                     # or some runtime error occurs during profiling.
                                     time_measured = float("inf")
+                                return time_measured
+
+                            # The capability check is rank-invariant, so non-MoE
+                            # runners skip the admission all-gather on every rank.
+                            if (
+                                self._effective_moe_search_strategy == "factorized"
+                                and not race_default
+                                and callable(
+                                    getattr(r, "get_factorized_tactic_space", None)
+                                )
+                            ):
+                                from flashinfer.autotuner.moe_search import (
+                                    iter_moe_tactic_results,
+                                )
+
+                                tactic_results = iter_moe_tactic_results(
+                                    r,
+                                    tensors,
+                                    valid_tactics,
+                                    profile,
+                                    normalize=_tactic_to_json_hashable,
+                                    process_group=_tune_process_group,
+                                )
+                            else:
+                                tactic_results = (
+                                    (tac, profile(tac)) for tac in valid_tactics
+                                )
+                            for tac, time_measured in tactic_results:
                                 measured.append((time_measured, r_id, tac))
                                 runner_compared |= time_measured < float("inf")
                                 if time_measured < min_time:
@@ -4020,6 +4186,18 @@ class AutoTuner:
                 ).file_key
             )
 
+    def _keep_listed_record(self, custom_op: str):
+        """Managed-record predicate for this process's tactics blocklist.
+
+        None when no blocklist is loaded, so retirement removes every record.
+        """
+        if not self._blocklist.is_loaded:
+            return None
+        blocklist = self._blocklist
+        return lambda record: blocklist.is_blocked(
+            custom_op, record.runner, record.tactic
+        )
+
     def _discard_profile_cache(
         self,
         custom_op,
@@ -4036,11 +4214,18 @@ class AutoTuner:
 
         Distributed rejection runs before profiling so failure cannot revive
         divergent winners. Single-process retuning commits only on success.
+        A managed record whose tactic this process's tactics blocklist lists
+        stays on disk: no lookup here serves it, and the store is shared with
+        processes that may run without the blocklist. The store decides on
+        the record on disk, not on this process's lookup memos, since another
+        process may have published since. A successful retune overwrites it
+        through publish.
         """
         winners = self._winner_cache()
         ranked = self._ranked_cache()
         identity = self._winner_cache_identity()
         store = self._active_managed_store
+        keep = self._keep_listed_record(custom_op) if store is not None else None
         rejected_file_keys: set[str] = set()
         for runner in runners:
             # Older runners may include exact dimensions in their extras.
@@ -4083,7 +4268,7 @@ class AutoTuner:
                     # Keep a successful same-key replacement visible to other
                     # readers until publish atomically overwrites the file.
                     if key.file_key != republish_key:
-                        store.discard(key.file_key)
+                        store.discard(key.file_key, keep=keep)
         if rejected_file_keys:
             # Retire other runner_hash instances of the same file_key in this identity.
             for table in (winners, ranked):
@@ -4420,6 +4605,9 @@ class AutoTuner:
             try:
                 valid_tactics = runner.get_valid_tactics(tensors, profile)
                 valid_tactics = self._blocklist.filter(custom_op, runner, valid_tactics)
+                valid_tactics = _apply_candidate_budget(
+                    runner, tensors, profile, valid_tactics, 1
+                )
             except (torch.cuda.OutOfMemoryError, MemoryError):
                 if _tune_process_group is None:
                     raise
@@ -4508,12 +4696,24 @@ class AutoTuner:
                     profile_inputs=tensors,
                     republish_key=cache_key.file_key,
                 )
+            # Publish coverage using the prepared runner's hash, the
+            # tactic-pool signature read before enumeration (matching
+            # choose_one), and whether default tactic -1 participated so
+            # v1->v1 warm reuse stays intact while autotune_v2() consumers
+            # still compare -1 when it was not ranked.
+            profiling_candidates = _ProfilingCandidates.from_runners(
+                runners,
+                inputs,
+                [tactic_key],
+                race_default=-1 in valid_tactics,
+            )
             self._cache_profile_result(
                 cache_key,
                 profile,
                 tuning_config,
                 ranked[0],
                 self._selection_record([t for t, _ in scored], 0),
+                profiling_candidates=profiling_candidates,
             )
             ranked_cache[cache_key] = (shortlist_identity, tuple(ranked))
 
@@ -4950,7 +5150,13 @@ class AutoTuner:
             # Re-raise even if the collective itself failed, so the original
             # profiling error is never masked by a secondary reduce error.
             if profile_exc is not None:
-                raise profile_exc
+                try:
+                    raise profile_exc
+                finally:
+                    # Break the frame -> exception -> traceback cycle, so the
+                    # failed tactic's graph and its pool reference are freed
+                    # when the caller handles the error, not at the next GC.
+                    del profile_exc
 
         shapes = self._get_input_sizes(inputs)
         logger.debug(
@@ -5284,6 +5490,8 @@ class AutoTuner:
             and not tuning_config.use_cold_l2_cache
         ):
             policy += ("cuda_graph_timing_mode", "individual")
+        if autotune_max_candidates() is None:
+            policy += ("candidate_search", "full")
         return policy
 
     @staticmethod
