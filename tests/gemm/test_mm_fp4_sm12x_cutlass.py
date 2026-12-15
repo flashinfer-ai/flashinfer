@@ -465,6 +465,56 @@ def test_mm_fp4_cutlass_with_host_alpha(monkeypatch, tmp_path, flag):
 
 
 @pytest.mark.parametrize(
+    "backend, flag", [("cutlass", None), ("auto", "1"), ("auto", None)]
+)
+def test_mm_fp4_cutlass_tunes_with_host_alpha(monkeypatch, tmp_path, backend, flag):
+    # Under autotune(True) the tuner profiles each tactic inside CUDA graph
+    # capture, where a host alpha cannot be copied to the GPU. A host alpha must
+    # still be tuned: no tactic may fail profiling, and the tuner caches a choice.
+    # Without the flag, auto on SM12x also tunes b12x and cuDNN. The host alpha
+    # must also be offered the same runners as the same alpha on the GPU.
+    major, minor = get_compute_capability(torch.device("cuda"))
+    if not mm_fp4.is_backend_supported("cutlass", major * 10 + minor):
+        pytest.skip("No CUTLASS FP4 GEMM on this GPU.")
+    if backend == "auto" and not is_sm12x_supported(torch.device("cuda")):
+        pytest.skip("The auto cases check the SM12x candidate lists.")
+    if flag is None:
+        monkeypatch.delenv("FLASHINFER_FP4_GEMM_DISABLE_STREAM_K", raising=False)
+    else:
+        monkeypatch.setenv("FLASHINFER_FP4_GEMM_DISABLE_STREAM_K", flag)
+    m, n, k = 16, 4096, 4096
+    _, _, a_fp4, a_s, b_fp4, b_s, alpha = _nvfp4_operands(m, n, k)
+    host_alpha = torch.as_tensor(alpha, dtype=torch.float32).reshape(1).cpu()
+    offered = []
+    # Wrap AutoTuner.choose_one to record which runners each call offers, by
+    # class name: the runner factories define their classes per call.
+    choose_one = AutoTuner.choose_one
+
+    def spy(self, custom_op, runners, *args, **kwargs):
+        offered.append([type(r).__qualname__ for r in runners])
+        return choose_one(self, custom_op, runners, *args, **kwargs)
+
+    monkeypatch.setattr(AutoTuner, "choose_one", spy)
+
+    def tune(al):
+        # A fresh AutoTuner (restored by monkeypatch) starts with an empty cache
+        # and empty statistics, so each call profiles; other tests' entries stay.
+        _fresh_autotuner(monkeypatch, tmp_path)
+        with autotune(True):
+            mm_fp4(a_fp4, b_fp4.T, a_s, b_s.T, al, torch.bfloat16, backend=backend)
+        torch.cuda.synchronize()
+        assert len(offered) == 1  # one autotuner choice per mm_fp4 call
+        return offered.pop()
+
+    device_runners = tune(host_alpha.cuda())
+    assert tune(host_alpha) == device_runners
+    tuner = AutoTuner.get()
+    assert not tuner.stats.failed_profiling_count.get("fp4_gemm")
+    assert tuner.stats.tuned_op_successful_configs.get("fp4_gemm", 0) > 0
+    assert tuner.profiling_cache
+
+
+@pytest.mark.parametrize(
     "n, k, match",
     [(65, 4096, "N to be a multiple of 8"), (4096, 112, "multiple of 32")],
 )
