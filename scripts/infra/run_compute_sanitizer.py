@@ -203,7 +203,11 @@ def resolve_report_api_errors(
 
 
 def build_sanitizer_options(
-    tool: str, report_api_errors: str, log_file: Path
+    tool: str,
+    report_api_errors: str,
+    log_file: Path,
+    *,
+    target_processes: str = "application-only",
 ) -> list[str]:
     """Construct compute-sanitizer options placed before the pytest command."""
     options = [
@@ -215,7 +219,7 @@ def build_sanitizer_options(
         "--log-file",
         str(log_file).replace("%", "%%"),
         "--target-processes",
-        "application-only",
+        target_processes,
         "--check-exit-code",
         "yes",
         "--print-limit",
@@ -402,13 +406,19 @@ def parse_junit_xml(junit_path: Path) -> dict[str, Any]:
         suites = test_suites(ET.parse(junit_path).getroot())
         if not suites:
             return empty
-        tests = sum(int(s.attrib.get("tests", "0")) for s in suites)
-        skipped = sum(int(s.attrib.get("skipped", "0")) for s in suites)
-        failures = sum(int(s.attrib.get("failures", "0")) for s in suites)
-        errors = sum(int(s.attrib.get("errors", "0")) for s in suites)
+        tests = skipped = failures = errors = 0
+        for suite in suites:
+            s_tests = int(suite.attrib.get("tests", "0"))
+            s_skipped = int(suite.attrib.get("skipped", "0"))
+            s_failures = int(suite.attrib.get("failures", "0"))
+            s_errors = int(suite.attrib.get("errors", "0"))
+            if min(s_tests, s_skipped, s_failures, s_errors) < 0 or s_skipped > s_tests:
+                return empty
+            tests += s_tests
+            skipped += s_skipped
+            failures += s_failures
+            errors += s_errors
     except (ET.ParseError, OSError, ValueError, LookupError):
-        return empty
-    if min(tests, skipped, failures, errors) < 0:
         return empty
     return {
         "exists": True,
@@ -416,7 +426,7 @@ def parse_junit_xml(junit_path: Path) -> dict[str, Any]:
         "skipped": skipped,
         "failures": failures,
         "errors": errors,
-        "executed": max(0, tests - skipped),
+        "executed": tests - skipped,
     }
 
 
@@ -878,6 +888,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             if warning:
                 print(f"WARNING: {warning}", file=sys.stderr)
 
+        # Curated --suite presets are validated as parent-only; explicit pytest targets
+        # may spawn CUDA child processes (e.g. torch.compile CUDA-graph tests).
+        target_processes = "application-only" if args.suite else "all"
         plans = []
         for target in targets:
             san_log = output_dir / f"{target.name}.{args.tool}.sanitizer.log"
@@ -885,7 +898,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             junit_xml = output_dir / f"{target.name}.{args.tool}.junit.xml"
             command = [
                 sanitizer_bin,
-                *build_sanitizer_options(args.tool, args.report_api_errors, san_log),
+                *build_sanitizer_options(
+                    args.tool,
+                    args.report_api_errors,
+                    san_log,
+                    target_processes=target_processes,
+                ),
                 sys.executable,
                 "-m",
                 "pytest",
@@ -1035,38 +1053,51 @@ def _execute_plans(
 
         # Finalization boundary: default SIGTERM/SIGINT restored before committing summary.
         overall_code = overall_exit_code(outcomes, sig_state.received_signal)
-        atomic_write_json(
-            summary_path,
-            {
-                "schema_version": SUMMARY_SCHEMA_VERSION,
-                "tool": args.tool,
-                "suite": args.suite,
-                "shard_index": args.shard_index,
-                "shard_count": args.shard_count,
-                "sanitizer_bin": sanitizer_bin,
-                "sanitizer_version": sanitizer_version,
-                "no_cuda_memory_caching": args.no_cuda_memory_caching,
-                "report_api_errors": args.report_api_errors
-                if args.tool == "memcheck"
-                else None,
-                "report_api_errors_requested": (
-                    report_api_errors_requested if args.tool == "memcheck" else None
-                ),
-                "allow_all_skipped": args.allow_all_skipped,
-                "started_at": started_at,
-                "ended_at": time.time(),
-                "elapsed_seconds": round(time.monotonic() - started_monotonic, 3),
-                "exit_code": overall_code,
-                "targets": outcomes,
-            },
-        )
+        summary_write_error: str | None = None
+        try:
+            atomic_write_json(
+                summary_path,
+                {
+                    "schema_version": SUMMARY_SCHEMA_VERSION,
+                    "tool": args.tool,
+                    "suite": args.suite,
+                    "shard_index": args.shard_index,
+                    "shard_count": args.shard_count,
+                    "sanitizer_bin": sanitizer_bin,
+                    "sanitizer_version": sanitizer_version,
+                    "no_cuda_memory_caching": args.no_cuda_memory_caching,
+                    "report_api_errors": args.report_api_errors
+                    if args.tool == "memcheck"
+                    else None,
+                    "report_api_errors_requested": (
+                        report_api_errors_requested if args.tool == "memcheck" else None
+                    ),
+                    "allow_all_skipped": args.allow_all_skipped,
+                    "started_at": started_at,
+                    "ended_at": time.time(),
+                    "elapsed_seconds": round(time.monotonic() - started_monotonic, 3),
+                    "exit_code": overall_code,
+                    "targets": outcomes,
+                },
+            )
+        except OSError as error:
+            summary_write_error = (
+                f"failed to write summary JSON {summary_path}: {error}"
+            )
+            if overall_code == int(ExitCode.OK):
+                overall_code = int(ExitCode.INFRA_ERROR)
+        excerpts = {
+            idx: _failure_excerpt(Path(item["sanitizer_log"]))
+            for idx, item in enumerate(outcomes)
+            if item["status"] == "sanitizer_error"
+        }
 
     summary_lines = [
         f"\n{'=' * 42}\nCOMPUTE-SANITIZER SUMMARY (tool={args.tool})\n{'=' * 42}"
     ]
     if not outcomes:
         summary_lines.append("  (no targets assigned to this shard)")
-    for item in outcomes:
+    for idx, item in enumerate(outcomes):
         summary_lines.append(
             f"  [{item['status'].upper():15s}] {item['name']} "
             f"({item['elapsed_seconds']:.1f}s, exit={item['exit_code']}) — {item['reason']}"
@@ -1076,10 +1107,12 @@ def _execute_plans(
                 f"    sanitizer_log: {item['sanitizer_log']}\n    pytest_log:    {item['pytest_log']}"
             )
             if item["status"] == "sanitizer_error":
-                summary_lines.extend(_failure_excerpt(Path(item["sanitizer_log"])))
-    summary_lines.append(
-        f"Summary JSON: {summary_path}\nOverall exit code: {overall_code}\n{'=' * 42}"
-    )
+                summary_lines.extend(excerpts.get(idx, ()))
+    if summary_write_error is not None:
+        summary_lines.append(f"ERROR: {summary_write_error}")
+    else:
+        summary_lines.append(f"Summary JSON: {summary_path}")
+    summary_lines.append(f"Overall exit code: {overall_code}\n{'=' * 42}")
     _safe_print("\n".join(summary_lines))
     return overall_code
 

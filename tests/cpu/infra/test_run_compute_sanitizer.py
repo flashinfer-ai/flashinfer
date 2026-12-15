@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 import json
 import os
 import shlex
@@ -205,6 +206,7 @@ def test_summary_schema_and_auto_report_api_errors(tmp_path: Path) -> None:
         assert summary["schema_version"] == 1
         assert summary["report_api_errors"] == expected
         cmd = summary["targets"][0]["command"]
+        assert cmd[cmd.index("--target-processes") + 1] == "all"
         if expected is None:
             assert "--report-api-errors" not in cmd
         else:
@@ -269,7 +271,15 @@ def test_select_targets_env_and_options(tmp_path: Path) -> None:
         "memcheck", "extended", tmp_path / "dir%100" / "m.log"
     )
     assert opts[opts.index("--log-file") + 1].endswith("dir%%100/m.log")
+    assert opts[opts.index("--target-processes") + 1] == "application-only"
     assert opts[opts.index("--report-api-errors") + 1] == "extended"
+    opts_all = rcs.build_sanitizer_options(
+        "memcheck",
+        "extended",
+        tmp_path / "m.log",
+        target_processes="all",
+    )
+    assert opts_all[opts_all.index("--target-processes") + 1] == "all"
 
     target = rcs.SanitizerTarget("t", ("tests/a.py",), (("CUSTOM", "1"),))
     env, overrides = rcs.build_target_env(
@@ -325,7 +335,13 @@ def test_cli_validation_dry_run_windows_and_numeric_bounds(
         )
         == 0
     )
-    assert "DRY RUN: tool=synccheck shard=0/2 targets=4" in capsys.readouterr().out
+    dry_out = capsys.readouterr().out
+    assert "DRY RUN: tool=synccheck shard=0/2 targets=4" in dry_out
+    assert "--target-processes application-only" in dry_out
+    assert (
+        _run(tmp_path / "missing-ok", tmp_path / "dry2", "--dry-run", "tests/a.py") == 0
+    )
+    assert "--target-processes all" in capsys.readouterr().out
     assert not (tmp_path / "dry" / "summary.json").exists()
     assert _run(tmp_path / "missing-cs", tmp_path / "o", "tests/a.py") == 3
 
@@ -479,10 +495,12 @@ def test_unreadable_log_bad_junit_all_skipped_and_log_parser(
     monkeypatch.undo()
     assert "unreadable sanitizer log" in _summary(out_u)["targets"][0]["reason"]
 
-    # Non-numeric JUnit counters and unknown XML encodings are treated as unusable, never crashing.
+    # Non-numeric JUnit counters, unknown XML encodings, and skipped > tests are unusable.
     for bad_xml in (
         '<testsuites><testsuite tests="unknown" skipped="0"/></testsuites>',
         '<?xml version="1.0" encoding="made-up-encoding"?><testsuite tests="1"/>',
+        '<testsuites><testsuite tests="1" skipped="2"/></testsuites>',
+        '<testsuites><testsuite tests="5" skipped="0"/><testsuite tests="1" skipped="2"/></testsuites>',
     ):
         p = tmp_path / "bad.xml"
         p.write_text(bad_xml, encoding="utf-8")
@@ -617,7 +635,7 @@ def test_multi_target_precedence_env_and_relative_binary(
 
 @_POSIX_ONLY
 def test_infra_errors_lock_version_decode_and_fixed_clock_deadline(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     # 1. Invalid UTF-8 in --version falls back to empty string (explicit mode).
     bad_ver = tmp_path / "bad-ver-cs"
@@ -671,40 +689,114 @@ def test_infra_errors_lock_version_decode_and_fixed_clock_deadline(
     assert proc.returncode == rcs.ExitCode.INFRA_ERROR
     assert "already holds" in proc.stderr
 
+    # 5. Summary JSON write failure reports outcomes without traceback and preserves higher exit codes.
+    out_sum_dir = tmp_path / "out_summary_dir"
+    (out_sum_dir / "summary.json").mkdir(parents=True)
+    capsys.readouterr()
+    assert _run(stub_ok, out_sum_dir, "tests/a.py") == rcs.ExitCode.INFRA_ERROR
+    sum_err_out = capsys.readouterr().out
+    assert "[PASSED         ] tests-a.py" in sum_err_out
+    assert "ERROR: failed to write summary JSON" in sum_err_out
+    assert "Summary JSON:" not in sum_err_out
+
+    stub_san_err = _write_fake_sanitizer(
+        tmp_path / "san-err-cs",
+        behavior_code=(
+            'log_file.write_text("========= COMPUTE-SANITIZER\\n'
+            "========= Invalid __global__ write of size 4 bytes\\n"
+            '========= ERROR SUMMARY: 1 error\\n", encoding="utf-8")\n'
+            "raise SystemExit(86)"
+        ),
+    )
+    out_sum_dir_err = tmp_path / "out_summary_dir_err"
+    (out_sum_dir_err / "summary.json").mkdir(parents=True)
+    lock_held = False
+    excerpt_under_lock: list[bool] = []
+    real_lock = rcs._lock_output_dir
+    real_excerpt = rcs._failure_excerpt
+
+    @contextlib.contextmanager
+    def _track_lock(output_dir: Path):
+        nonlocal lock_held
+        with real_lock(output_dir):
+            lock_held = True
+            try:
+                yield
+            finally:
+                lock_held = False
+
+    def _track_excerpt(log_path: Path, max_lines: int = 25) -> list[str]:
+        excerpt_under_lock.append(lock_held)
+        return real_excerpt(log_path, max_lines=max_lines)
+
+    monkeypatch.setattr(rcs, "_lock_output_dir", _track_lock)
+    monkeypatch.setattr(rcs, "_failure_excerpt", _track_excerpt)
+    assert (
+        _run(stub_san_err, out_sum_dir_err, "tests/a.py")
+        == rcs.ExitCode.SANITIZER_ERROR
+    )
+    san_sum_out = capsys.readouterr().out
+    assert excerpt_under_lock == [True]
+    assert "Invalid __global__ write of size 4 bytes" in san_sum_out
+    assert "ERROR: failed to write summary JSON" in san_sum_out
+
 
 @_POSIX_ONLY
-def test_timeout_process_group_cleanup_and_large_log_capture(tmp_path: Path) -> None:
-    # 1. Wall-clock timeout kills SIGTERM-ignoring grandchild while capturing 512 KiB to pytest.log.
+def test_timeout_process_group_cleanup_and_large_log_capture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1a. Large stdout capture (512 KiB) is tested without a tight wall-clock race.
+    stub_large = _write_fake_sanitizer(
+        tmp_path / "large-log-cs",
+        behavior_code=(
+            'chunk = "X" * 4096\n'
+            "for _ in range(128):\n"
+            "    print(chunk, flush=True)\n"
+            'log_file.write_text("========= COMPUTE-SANITIZER\\n========= ERROR SUMMARY: 0 errors\\n", encoding="utf-8")\n'
+            f"junit_file.write_text({_PASSING_JUNIT_XML!r}, encoding='utf-8')\n"
+            "raise SystemExit(0)"
+        ),
+    )
+    out_large = tmp_path / "out_large"
+    assert _run(stub_large, out_large, "tests/a.py") == 0
+    assert (out_large / "tests-a.py.memcheck.pytest.log").stat().st_size >= 128 * 4096
+
+    # 1b. Wall-clock timeout fires only after grandchild readiness, then kills SIGTERM-ignoring grandchild.
     desc_pid = tmp_path / "desc.pid"
     stub = _write_fake_sanitizer(
         tmp_path / "wall-cs",
         behavior_code=f"""\
             import subprocess, time
             subprocess.Popen({_sleeper_cmd(desc_pid)!r})
-            deadline = time.monotonic() + 5.0
-            while not Path({str(desc_pid)!r}).is_file() and time.monotonic() < deadline:
-                time.sleep(0.02)
-            chunk = "X" * 4096
-            for _ in range(128):
-                print(chunk, flush=True)
             time.sleep(30)
         """,
     )
+    safety_deadline = time.monotonic() + 10.0
+
+    def _expire_after_descendant_ready(
+        _wall_deadline: float | None,
+    ) -> tuple[float, bool]:
+        if desc_pid.is_file() or time.monotonic() >= safety_deadline:
+            return 0.0, True
+        return 0.02, False
+
+    monkeypatch.setattr(rcs, "_next_poll_timeout", _expire_after_descendant_ready)
     out_wall = tmp_path / "out_wall"
     assert (
         _run(
             stub,
             out_wall,
             "--timeout-seconds",
-            "0.7",
+            "30",
             "--timeout-grace-seconds",
             "0.15",
             "tests/a.py",
         )
         == 124
     )
+    monkeypatch.undo()
+    assert desc_pid.is_file()
     _assert_process_stopped(int(desc_pid.read_text(encoding="utf-8")))
-    assert (out_wall / "tests-a.py.memcheck.pytest.log").stat().st_size >= 128 * 4096
 
     # 2. Detached grandchild inheriting stdout is cleaned up immediately after leader exits 0.
     orphan_pid = tmp_path / "orphan.pid"
