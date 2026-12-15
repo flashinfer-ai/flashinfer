@@ -383,8 +383,9 @@ def test_mm_fp4_b12x_output_row_alignment(
                 skip_check=False,
             )
 
+        tuning_buckets = (m,) if auto_tuning else None
         # Profile this regression shape without allocating unrelated M buckets.
-        with autotune(auto_tuning, tuning_buckets=(m,)):
+        with autotune(auto_tuning, tuning_buckets=tuning_buckets):
             run()
 
         def check_output():
@@ -418,7 +419,12 @@ def test_mm_fp4_b12x_output_row_alignment(
                 check_output()
 
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
+            # Keep the same bucket scope as warmup so AutoTuner lookup and cuDNN
+            # override-shape cache_m reuse the warmed plan during capture.
+            with (
+                autotune(False, tuning_buckets=tuning_buckets),
+                torch.cuda.graph(graph),
+            ):
                 run()
             for _ in range(2):
                 out.fill_(float("nan"))
