@@ -156,6 +156,7 @@ def _compile_mxfp4_ratchet_k2(
     use_relu_trick: bool = True,
     pdl: bool = True,
     w0_dense: bool = False,
+    dense_gate_offset: int = 0,
 ):
     attrs = dict(
         pdl=pdl,
@@ -194,6 +195,7 @@ def _compile_mxfp4_ratchet_k2(
         ratchet_init_cursor=init_cursor,
         ratchet_strict_gt=strict_gt,
         ratchet_w0_dense=w0_dense,
+        ratchet_dense_gate_offset=dense_gate_offset,
     )
     if not use_relu_trick and DTYPES[signature[4][0]] == cutlass.BFloat16:
         attrs["weight_dtype"] = cutlass.BFloat16
@@ -433,17 +435,37 @@ class RatchetTopK:
         smem_compact_env = (
             os.environ.get("FLASHINFER_RATCHET_SMEM_COMPACT", "0").strip().lower()
         )
+        phase4a_enabled_env = (
+            os.environ.get("FLASHINFER_RATCHET_PHASE4A", "1").strip().lower()
+            in ("1", "true", "on", "yes")
+        )
         self.use_smem_compact = (
             smem_compact_env in ("1", "true", "on", "yes")
-            and (not is_mxfp4)
-            and (heads == 64 or os.environ.get("FLASHINFER_RATCHET_SMEM_COMPACT_ARCH", "twopass").strip().lower() == "twopass")
+            and ((not is_mxfp4) or phase4a_enabled_env)
+            and (
+                heads == 64
+                or is_mxfp4
+                or os.environ.get("FLASHINFER_RATCHET_SMEM_COMPACT_ARCH", "twopass").strip().lower() == "twopass"
+            )
             and (nt >= 512)
             and (m >= 16)
             and (
-                (((nt >= 1024) if heads == 64 else (nt >= 768)) if m >= 8192 else (nt >= 1280))
+                (
+                    ((nt >= 1024) if heads == 64 else (nt >= 768))
+                    if m >= 8192
+                    else (nt >= 1024 if is_mxfp4 else nt >= 1280)
+                )
                 or int(os.environ.get("FLASHINFER_RATCHET_SMEM_COMPACT_FORCE", "0") or "0") != 0
             )
         )
+        eff_schedule = os.environ.get("FLASHINFER_RATCHET_SCHEDULE") or schedule
+        assert eff_schedule in ("fast", "safe_jump", "jump", "legacy")
+        if self.deterministic or nt < 512:
+            if eff_schedule in ("safe_jump", "jump"):
+                eff_schedule = "fast"
+
+        self.schedule = eff_schedule
+        self.wave_ranges = _geometric_wave_ranges(nt, top_k, schedule=eff_schedule)
         self._compact_owners = ()
 
         # Threshold + halved-weight contiguous storage (+2 optional gate slots for SMEM-Compact W3 & W2)
@@ -466,14 +488,6 @@ class RatchetTopK:
         self.counts = self.counts_0  # Alias for _CapacitySelectiveTopKPlan compatibility
         self.samples = torch.zeros((m, 288), device=dev, dtype=torch.float32)
 
-        eff_schedule = os.environ.get("FLASHINFER_RATCHET_SCHEDULE") or schedule
-        assert eff_schedule in ("fast", "safe_jump", "jump", "legacy")
-        if self.deterministic or nt < 512:
-            if eff_schedule in ("safe_jump", "jump"):
-                eff_schedule = "fast"
-
-        self.schedule = eff_schedule
-        self.wave_ranges = _geometric_wave_ranges(nt, top_k, schedule=eff_schedule)
         self.use_jump = eff_schedule in ("safe_jump", "jump")
         self.use_multijump = eff_schedule == "safe_jump"
         self.w0_jump_cert = "centered"
@@ -952,11 +966,574 @@ class RatchetTopK:
             native_bf16=False, native_fp16=False, deterministic=self.deterministic, sort=self.sort,
         )
 
+        compact_ctx = None
+        if self.use_smem_compact:
+            def compact_stage(fn, *args, **kwargs):
+                return KernelLaunch(fn, testing.JitArguments(*args, **kwargs), self.buf)
+
+            from .fp4_compact_gather_filter import compile_fp4_compact_gather_filter
+            from .fp4_probe_filter import compile_fp4_probe_filter
+            from .fp4_probe_filter_dual import compile_fp4_dual_group_probe_filter
+            from .ratchet_phase4a_mxfp4 import (
+                alloc_mxfp4_sampled_planes,
+                alloc_sf_q_probe,
+                build_gate_sample_row_ids,
+                check_npos_shortcircuit_mxfp4,
+                compute_k_norm_metric_mxfp4,
+                eval_w2_online_gate_dual_l_mxfp4,
+                fit_geom_mean_metric_mxfp4_device,
+                mxfp4_probe_macro_geometry,
+                prepare_q_probe_mxfp4_phase4a,
+                select_mxfp4_width,
+            )
+
+            q_u8 = q.contiguous().view(torch.uint8).reshape(m, 32, 64)
+            q_u8_2d = q_u8.reshape(m * 32, 64)
+            sfq_2d = q_scale.contiguous().view(torch.int32).reshape(m, 32)
+            sfq_1d = sfq_2d.reshape(m * 32)
+            w_2d = weights.contiguous().reshape(m, 32)
+            raw_w_flat = weights.contiguous().reshape(-1)
+            wf_compact = (
+                self.prepared_w_flat
+                if use_relu_trick
+                else (raw_w_flat if raw_w_flat.dtype == torch.float32 else raw_w_flat.float())
+            )
+
+            prim_slots = int(os.environ.get("FLASHINFER_RATCHET_MXFP4_SLOTS", "24") or "24")
+            if prim_slots not in (16, 20, 24):
+                raise ValueError(f"Unsupported FLASHINFER_RATCHET_MXFP4_SLOTS={prim_slots}")
+            wide_slots_default = 0
+            wide_slots = int(
+                os.environ.get("FLASHINFER_RATCHET_MXFP4_WIDE_SLOTS", str(wide_slots_default))
+                or str(wide_slots_default)
+            )
+            if wide_slots not in (0, 16, 20, 24) or wide_slots == prim_slots:
+                wide_slots = 0
+
+            # MXFP4 default metric: "euclid" (at S=24, 22 raw positive heads cover ~96% of positive mass on
+            # DS-V4.1-Flash, so arith_guard dominates pos_err and Euclid gives BOTH lower survival (0.8%-1.5%!)
+            # AND 0.00ms metric_fit + 0.068ms k_norm + ~0.35ms prep! Override via FLASHINFER_RATCHET_MXFP4_METRIC.)
+            phase4a_metric = (
+                os.environ.get("FLASHINFER_RATCHET_MXFP4_METRIC", "euclid")
+                .strip()
+                .lower()
+            )
+            is_mx_euclid = phase4a_metric == "euclid"
+            # With V5D Dual-Group Probe (2.74ms/768t = 1.39x faster than Dense!), compacting BOTH W3+W4
+            # on 5-wave 1M contexts (93.75% of N) saves an extra -0.7ms (~1.14x E2E on L20!), while
+            # 512K contexts (wave_ranges[-2][1]=320 < 512) automatically stay W4-only with conditional graph!
+            compact_w2 = (
+                len(self.waves) >= 4
+                and self.wave_ranges[-2][1] >= 512
+                and os.environ.get("FLASHINFER_RATCHET_MXFP4_COMPACT_W2", "1") != "0"
+            )
+            force_mode = int(os.environ.get("FLASHINFER_RATCHET_SMEM_COMPACT_FORCE", "0") or "0")
+            if force_mode > 0:
+                npos_max_frac = 1.01
+                bypass_thresh = 100.0
+            elif force_mode < 0:
+                npos_max_frac = -1.0
+                bypass_thresh = -1.0
+            else:
+                npos_max_frac = float(os.environ.get("FLASHINFER_RATCHET_MXFP4_NPOS_MAX", "0.90"))
+                bypass_thresh = float(
+                    os.environ.get("FLASHINFER_RATCHET_MXFP4_BYPASS_THRESH", "0.96")
+                )
+
+            # Always physical-tile-sort the compact final wave for L2 row-buffer locality; keep single unchunked
+            # launch up to 4096 tiles (1M context) to eliminate 2nd Probe/Gather/zero_surv launch & L2 thrash!
+            last_tiles_n = int(self.waves[-1].shape[1])
+            default_mx_chunks = 2 if last_tiles_n > 4096 else 1
+            mx_chunks_n = int(
+                os.environ.get("FLASHINFER_RATCHET_MXFP4_W3_CHUNKS", str(default_mx_chunks))
+                or str(default_mx_chunks)
+            )
+            physical_tiles = self.waves[-1].sort(dim=1).values.contiguous()
+            if mx_chunks_n >= 2:
+                final_chunks = [
+                    part.clone(memory_format=torch.contiguous_format)
+                    for part in physical_tiles.tensor_split(min(mx_chunks_n, last_tiles_n), dim=1)
+                    if part.shape[1]
+                ]
+            else:
+                final_chunks = [physical_tiles]
+
+            w2_wi = len(self.waves) - 2
+            w2_sorted_tiles = self.waves[w2_wi].sort(dim=1).values.contiguous()
+            w2_tiles_256 = self.waves[w2_wi].reshape(-1).contiguous()
+            w1_tiles_256 = (
+                self.waves[len(self.waves) - 3].reshape(-1).contiguous()
+                if compact_w2
+                else w2_tiles_256
+            )
+            max_compact_tiles = max(
+                max(int(ch.shape[1]) for ch in final_chunks),
+                int(self.waves[w2_wi].shape[1]) if compact_w2 else 0,
+            )
+            compact_smem_tiles = ((max_compact_tiles + 31) // 32) * 32
+
+            pre_wave_end = len(self.waves) - (2 if compact_w2 else 1)
+            pre_tiles_256 = []
+            for p_wi in range(max(1, pre_wave_end)):
+                pre_tiles_256.extend(self.waves[p_wi].reshape(-1).cpu().tolist())
+            if not pre_tiles_256:
+                pre_tiles_256 = [0]
+            samp_ids_buf = torch.tensor(
+                [min(n - 1, pre_tiles_256[(j * len(pre_tiles_256)) // 32] * 256 + 127) for j in range(32)],
+                device=dev,
+                dtype=torch.int32,
+            )
+            n_cal_keys = min(2048, len(pre_tiles_256) * 256)
+            metric_key_ids_buf = torch.tensor(
+                [
+                    min(
+                        n - 1,
+                        pre_tiles_256[(j * len(pre_tiles_256)) // n_cal_keys] * 256 + ((j * 37 + 13) & 255),
+                    )
+                    for j in range(n_cal_keys)
+                ],
+                device=dev,
+                dtype=torch.int32,
+            )
+            metric_row_ids_buf = torch.linspace(
+                0, max(0, m - 1), steps=min(128, m), device=dev
+            ).long().to(torch.int32)
+
+            # Metric & probe staging buffers
+            c_hi_buf = torch.empty((128, 128), device=dev, dtype=torch.bfloat16)
+            c_lo_buf = torch.empty((128, 128), device=dev, dtype=torch.bfloat16)
+            cinv_hi_t_buf = torch.empty((128, 128), device=dev, dtype=torch.bfloat16)
+            cinv_lo_t_buf = torch.empty((128, 128), device=dev, dtype=torch.bfloat16)
+            cinv_f32_buf = torch.empty((128, 128), device=dev, dtype=torch.float32)
+            metric_meta_buf = torch.zeros((4,), device=dev, dtype=torch.float32)
+            eye_buf = torch.eye(128, device=dev, dtype=torch.float32)
+            k_norm_buf = torch.empty((n,), device=dev, dtype=torch.float32)
+
+            alloc_slots = max(prim_slots, wide_slots)
+            q_probe_alloc = torch.empty((m, alloc_slots, 64), device=dev, dtype=torch.uint8)
+            w_probe_alloc = torch.empty((m, alloc_slots), device=dev, dtype=torch.float32)
+            q_probe_prim = q_probe_alloc.view(-1)[: m * prim_slots * 64].view(m, prim_slots, 64)
+            w_probe_prim = w_probe_alloc.view(-1)[: m * prim_slots].view(m, prim_slots)
+            sf_q_probe_prim = alloc_sf_q_probe(m, prim_slots, dev)
+            guard_buf = torch.empty((m, 2), device=dev, dtype=torch.float32)
+            scratch_buf = torch.empty((m, 4), device=dev, dtype=torch.float32)
+            coeff_buf = torch.empty((m, 2, 32), device=dev, dtype=torch.float32)
+
+            d_gate_mode = torch.ones((1,), device=dev, dtype=torch.int32)
+            d_gate_w2 = torch.zeros((1,), device=dev, dtype=torch.int32)
+            d_gate_w2_l1 = torch.zeros((1,), device=dev, dtype=torch.int32)
+            d_gate_w2_l2 = torch.zeros((1,), device=dev, dtype=torch.int32)
+            d_gate_w3_l1 = torch.zeros((1,), device=dev, dtype=torch.int32)
+            d_gate_w3_l2 = torch.zeros((1,), device=dev, dtype=torch.int32)
+            d_gate_stats = torch.zeros((4,), device=dev, dtype=torch.int32)
+            d_gate_w2_stats = torch.zeros((4,), device=dev, dtype=torch.int32)
+            tmp_stats_l1 = torch.zeros((4,), device=dev, dtype=torch.int32)
+            tmp_stats_l2 = torch.zeros((4,), device=dev, dtype=torch.int32)
+            d_gate_f32 = self._thresh_storage[self._dense_gate_offset : self._dense_gate_offset + 1]
+            d_gate_w2_f32 = self._thresh_storage[self._dense_gate_w2_offset : self._dense_gate_w2_offset + 1]
+
+            # Survivor staging buffers (splits=3 -> 12 zero-atomic banks)
+            prim_bqm, prim_sgm, _, _, _ = mxfp4_probe_macro_geometry(prim_slots)
+            num_sg = (m + 3) // 4
+            num_sg_pad = max(num_sg, ((m + prim_bqm - 1) // prim_bqm) * prim_sgm)
+            if wide_slots > 0:
+                wide_bqm, wide_sgm, _, _, _ = mxfp4_probe_macro_geometry(wide_slots)
+                num_sg_pad = max(num_sg_pad, ((m + wide_bqm - 1) // wide_bqm) * wide_sgm)
+
+            use_dual_probe = (
+                os.environ.get("FLASHINFER_RATCHET_MXFP4_DUAL_GROUP", "1").strip().lower()
+                not in ("0", "false", "off", "no")
+            )
+            if use_dual_probe:
+                probe_splits = 2  # Dual-group: Group 0 -> banks 0..3, Group 1 -> banks 4..7 (8 banks total!)
+                num_surv_banks = 8
+            else:
+                num_macro_min = (m + max(prim_bqm, 12) - 1) // max(prim_bqm, 12)
+                probe_splits = 3 if num_macro_min >= 8 else (2 if num_macro_min >= 4 else 1)
+                splits_ov = int(os.environ.get("FLASHINFER_RATCHET_PROBE_SPLITS", "0") or "0")
+                if splits_ov in (1, 2, 3):
+                    probe_splits = splits_ov
+                num_surv_banks = 4 * probe_splits
+            max_chunk_keys = max_compact_tiles * 256
+            bank_align = num_surv_banks * 128
+            cap_frac = 35
+            surv_cap = max(
+                bank_align,
+                min(
+                    ((max_chunk_keys * cap_frac // 100 + bank_align - 1) // bank_align) * bank_align,
+                    (131072 // bank_align) * bank_align,
+                ),
+            )
+            surv_ids_buf = torch.empty((num_sg_pad, surv_cap), device=dev, dtype=torch.int32)
+            gather_counters = torch.zeros((num_sg_pad + 1, 12), device=dev, dtype=torch.int32)
+            surv_cnt_buf = gather_counters[:-1]
+            next_qb_buf = gather_counters[-1, :1]
+
+            # Real B200 SM100-calibrated MXFP4 two-pass cost model (V5D 0-LDS DualGroup Probe + 8-Bank 2-CTA/SM Gather):
+            #   Dense H=32 = 1.00 (3.80 ms/768t); V5D S=24 = 0.72 (2.74 ms/768t = 1.39x faster than Dense!);
+            #   8-Bank 2-CTA/SM Gather s2_mult = 4.50; Pure-Euclid fixed (knorm 0.06 + prep 0.50 + gate 0.16) = 0.72 ms.
+            #   Activates automatically on L20 (7/7 -> 1.11x-1.15x!) and L14 (2/2 -> 1.11x-1.13x!),
+            #   while cleanly bypassing L8 & L2 (p_hat >= 3.08% > 2.78% cutoff) with zero regressions!
+            s1_costs = {16: 0.60, 20: 0.67, 24: 0.72}
+            covered_tiles = last_tiles_n + (int(self.waves[w2_wi].shape[1]) if compact_w2 else 0)
+            dense_cov_ms = max(1.0, (covered_tiles / 768.0) * 3.80 * (m / 8192.0))
+            fixed_ovh_ms = 0.72 if is_mx_euclid else 1.50
+            fixed_ovh_frac = fixed_ovh_ms / dense_cov_ms
+            prim_s1_cost = s1_costs[prim_slots] + fixed_ovh_frac
+            mx_s2_mult = float(os.environ.get("FLASHINFER_RATCHET_MXFP4_S2_MULT", "4.50"))
+            gate_margin = 0.02
+
+            gate_sample_groups = 16 if m >= 64 else max(1, m // 4)
+            gate_sample_tiles = 8
+            gate_row_ids_buf = build_gate_sample_row_ids(
+                m, group_size=4, num_sample_groups=gate_sample_groups, device=dev
+            )
+            gate_partials = torch.empty(
+                (2, gate_sample_groups, 2 * gate_sample_tiles, 2), device=dev, dtype=torch.int32
+            )
+            prim_planes = alloc_mxfp4_sampled_planes(
+                int(gate_row_ids_buf.numel()), prim_slots, dev, heads=32
+            )
+
+            # Compile SM100 Pass-1 Probe (640-thread Dual-Group FP16x2 by default), Pass-2 Compact Gather, & Fallbacks
+            if use_dual_probe:
+                k2_probe_l1_fn = compile_fp4_dual_group_probe_filter(
+                    probe_slots=prim_slots, num_neg_dirs=1, max_smem_tiles=compact_smem_tiles,
+                    sms=sms, use_relu_trick=use_relu_trick,
+                    remove_online_sf_transpose=prepare_sf, pdl=self.pdl,
+                )
+                k2_probe_l2_fn = compile_fp4_dual_group_probe_filter(
+                    probe_slots=prim_slots, num_neg_dirs=2, max_smem_tiles=compact_smem_tiles,
+                    sms=sms, use_relu_trick=use_relu_trick,
+                    remove_online_sf_transpose=prepare_sf, pdl=self.pdl,
+                )
+            else:
+                k2_probe_l1_fn = compile_fp4_probe_filter(
+                    probe_slots=prim_slots, num_neg_dirs=1, max_smem_tiles=compact_smem_tiles,
+                    sms=sms, splits=probe_splits, use_relu_trick=use_relu_trick,
+                    remove_online_sf_transpose=prepare_sf, pdl=self.pdl, tile_mult=1,
+                )
+                k2_probe_l2_fn = compile_fp4_probe_filter(
+                    probe_slots=prim_slots, num_neg_dirs=2, max_smem_tiles=compact_smem_tiles,
+                    sms=sms, splits=probe_splits, use_relu_trick=use_relu_trick,
+                    remove_online_sf_transpose=prepare_sf, pdl=self.pdl, tile_mult=1,
+                )
+            k2_gather_fn = compile_fp4_compact_gather_filter(
+                init_cursor=64, strict_gt=True, max_smem_tiles=compact_smem_tiles,
+                cand_cols=cols_filt, sms=sms, num_surv_banks=num_surv_banks,
+                use_relu_trick=use_relu_trick, weights_prepared=use_relu_trick,
+                pdl=self.pdl, tile_mult=1, resume_cursor=False, num_banks=8, output_splits=1,
+            )
+            k2_gather_resume_fn = (
+                compile_fp4_compact_gather_filter(
+                    init_cursor=64, strict_gt=True, max_smem_tiles=compact_smem_tiles,
+                    cand_cols=cols_filt, sms=sms, num_surv_banks=num_surv_banks,
+                    use_relu_trick=use_relu_trick, weights_prepared=use_relu_trick,
+                    pdl=self.pdl, tile_mult=1, resume_cursor=True, num_banks=8, output_splits=1,
+                )
+                if len(final_chunks) > 1
+                else None
+            )
+            k2_dense_fb_fn = _compile_mxfp4_ratchet_k2(
+                64, True, max_smem_tiles, cols_filt, prepare_sf, sms,
+                _sig((*gemm_base, self.dummy_dense, self.starts, self.ends, self._thresh_storage, self.counts_0, self.buf, self.waves[-1])),
+                use_relu_trick=use_relu_trick, pdl=self.pdl,
+                dense_gate_offset=self._dense_gate_offset,
+            )
+            k2_w2_dense_fb_fn = (
+                _compile_mxfp4_ratchet_k2(
+                    64, True, max_smem_tiles, cols_filt, prepare_sf, sms,
+                    _sig((*gemm_base, self.dummy_dense, self.starts, self.ends, self._thresh_storage, self.counts_0, self.buf, self.waves[w2_wi])),
+                    use_relu_trick=use_relu_trick, pdl=self.pdl,
+                    dense_gate_offset=self._dense_gate_w2_offset,
+                )
+                if compact_w2
+                else None
+            )
+
+            # Optional Wide Arm (S=24 alongside primary S=20 for high-n_pos DS-V4.1-Flash!)
+            wide = None
+            wide_owners = ()
+            if wide_slots > 0 and force_mode == 0:
+                q_probe_wide = q_probe_alloc.view(-1)[: m * wide_slots * 64].view(m, wide_slots, 64)
+                w_probe_wide = w_probe_alloc.view(-1)[: m * wide_slots].view(m, wide_slots)
+                sf_q_probe_wide = alloc_sf_q_probe(m, wide_slots, dev)
+                wide_mode = torch.zeros((1,), device=dev, dtype=torch.int32)
+                wide_l1 = torch.zeros((1,), device=dev, dtype=torch.int32)
+                wide_l2 = torch.zeros((1,), device=dev, dtype=torch.int32)
+                wide_stats = torch.zeros((4,), device=dev, dtype=torch.int32)
+                wide_w2_mode = torch.zeros((1,), device=dev, dtype=torch.int32)
+                wide_w2_l1 = torch.zeros((1,), device=dev, dtype=torch.int32)
+                wide_w2_l2 = torch.zeros((1,), device=dev, dtype=torch.int32)
+                wide_w2_stats = torch.zeros((4,), device=dev, dtype=torch.int32)
+                wide_planes = alloc_mxfp4_sampled_planes(
+                    int(gate_row_ids_buf.numel()), wide_slots, dev, heads=32
+                )
+                if use_dual_probe:
+                    wide_probe_l1_fn = compile_fp4_dual_group_probe_filter(
+                        probe_slots=wide_slots, num_neg_dirs=1, max_smem_tiles=compact_smem_tiles,
+                        sms=sms, use_relu_trick=use_relu_trick,
+                        remove_online_sf_transpose=prepare_sf, pdl=self.pdl,
+                    )
+                    wide_probe_l2_fn = compile_fp4_dual_group_probe_filter(
+                        probe_slots=wide_slots, num_neg_dirs=2, max_smem_tiles=compact_smem_tiles,
+                        sms=sms, use_relu_trick=use_relu_trick,
+                        remove_online_sf_transpose=prepare_sf, pdl=self.pdl,
+                    )
+                else:
+                    wide_probe_l1_fn = compile_fp4_probe_filter(
+                        probe_slots=wide_slots, num_neg_dirs=1, max_smem_tiles=compact_smem_tiles,
+                        sms=sms, splits=probe_splits, use_relu_trick=use_relu_trick,
+                        remove_online_sf_transpose=prepare_sf, pdl=self.pdl, tile_mult=1,
+                    )
+                    wide_probe_l2_fn = compile_fp4_probe_filter(
+                        probe_slots=wide_slots, num_neg_dirs=2, max_smem_tiles=compact_smem_tiles,
+                        sms=sms, splits=probe_splits, use_relu_trick=use_relu_trick,
+                        remove_online_sf_transpose=prepare_sf, pdl=self.pdl, tile_mult=1,
+                    )
+                wide_s1_cost = s1_costs[wide_slots] + fixed_ovh_frac
+                wide_owners = (
+                    q_probe_wide, w_probe_wide, sf_q_probe_wide,
+                    wide_mode, wide_l1, wide_l2, wide_stats,
+                    wide_w2_mode, wide_w2_l1, wide_w2_l2, wide_w2_stats,
+                    *wide_planes,
+                )
+                wide = dict(
+                    slots=wide_slots,
+                    s1_cost=wide_s1_cost,
+                    mode=wide_mode, l1=wide_l1, l2=wide_l2, stats=wide_stats,
+                    w2_mode=wide_w2_mode, w2_l1=wide_w2_l1, w2_l2=wide_w2_l2, w2_stats=wide_w2_stats,
+                    probe_base=(
+                        kb, self.prepared_sfk, k_norm_buf,
+                        q_probe_wide.reshape(m * wide_slots, 64),
+                        sf_q_probe_wide,
+                        w_probe_wide.reshape(m * wide_slots),
+                        guard_buf,
+                    ),
+                    probe_l1_fn=wide_probe_l1_fn,
+                    probe_l2_fn=wide_probe_l2_fn,
+                    w1_check=compact_stage(
+                        eval_w2_online_gate_dual_l_mxfp4,
+                        q_u8, sfq_2d, w_2d, self.thresholds, self.starts, self.ends,
+                        kb, sfk_raw, k_norm_buf, samp_ids_buf, gate_row_ids_buf, w1_tiles_256,
+                        q_probe_wide, sf_q_probe_wide, w_probe_wide, guard_buf, scratch_buf, coeff_buf,
+                        cinv_hi_t_buf, cinv_lo_t_buf, cinv_f32_buf, metric_meta_buf,
+                        d_gate_mode, wide_w2_l1, wide_w2_l2, wide_w2_mode, wide_w2_stats,
+                        tmp_stats_l1, tmp_stats_l2,
+                        num_slots=wide_slots, heads=32, group_size=4,
+                        num_sample_groups=gate_sample_groups, num_sample_tiles=gate_sample_tiles,
+                        count_partials=gate_partials, use_relu_trick=use_relu_trick,
+                        margin=gate_margin, bypass_thresh=bypass_thresh,
+                        s1_cost_l1=wide_s1_cost, s1_cost_l2=wide_s1_cost, s2_mult=mx_s2_mult,
+                        sampled_planes=wide_planes, is_euclid=is_mx_euclid,
+                    ),
+                    w1_choose=compact_stage(
+                        select_mxfp4_width,
+                        d_gate_w2, d_gate_w2_l1, d_gate_w2_l2, d_gate_w2_stats,
+                        wide_w2_mode, wide_w2_l1, wide_w2_l2, wide_w2_stats,
+                        f32_mode=d_gate_w2_f32,
+                        prim_cost=prim_s1_cost, wide_cost=wide_s1_cost, s2_cost=mx_s2_mult,
+                    ),
+                    w1_prep=compact_stage(
+                        prepare_q_probe_mxfp4_phase4a,
+                        q_u8, sfq_2d, w_2d, self.thresholds, kb, sfk_raw, samp_ids_buf, wide_w2_l1,
+                        cinv_hi_t_buf, cinv_lo_t_buf, cinv_f32_buf, metric_meta_buf,
+                        alternate_l2_gate=wide_w2_l2, num_slots=wide_slots, num_neg_dirs=1,
+                        use_relu_trick=use_relu_trick,
+                        q_probe_out=q_probe_wide, sf_q_probe_out=sf_q_probe_wide,
+                        w_probe_out=w_probe_wide, guard_out=guard_buf,
+                        scratch_out=scratch_buf, coeff_out=coeff_buf, is_euclid=is_mx_euclid,
+                    ),
+                    w2_check=compact_stage(
+                        eval_w2_online_gate_dual_l_mxfp4,
+                        q_u8, sfq_2d, w_2d, self.thresholds, self.starts, self.ends,
+                        kb, sfk_raw, k_norm_buf, samp_ids_buf, gate_row_ids_buf, w2_tiles_256,
+                        q_probe_wide, sf_q_probe_wide, w_probe_wide, guard_buf, scratch_buf, coeff_buf,
+                        cinv_hi_t_buf, cinv_lo_t_buf, cinv_f32_buf, metric_meta_buf,
+                        d_gate_mode, wide_l1, wide_l2, wide_mode, wide_stats,
+                        tmp_stats_l1, tmp_stats_l2,
+                        num_slots=wide_slots, heads=32, group_size=4,
+                        num_sample_groups=gate_sample_groups, num_sample_tiles=gate_sample_tiles,
+                        count_partials=gate_partials, use_relu_trick=use_relu_trick,
+                        margin=gate_margin, bypass_thresh=bypass_thresh,
+                        s1_cost_l1=wide_s1_cost, s1_cost_l2=wide_s1_cost, s2_mult=mx_s2_mult,
+                        sampled_planes=wide_planes,
+                        inherit_any=(d_gate_w2 if compact_w2 else None),
+                        inherit_l1=(wide_w2_l1 if compact_w2 else None),
+                        inherit_l2=(wide_w2_l2 if compact_w2 else None),
+                        inherit_stats=(d_gate_w2_stats if compact_w2 else None),
+                        is_euclid=is_mx_euclid,
+                    ),
+                    w2_choose=compact_stage(
+                        select_mxfp4_width,
+                        d_gate_mode, d_gate_w3_l1, d_gate_w3_l2, d_gate_stats,
+                        wide_mode, wide_l1, wide_l2, wide_stats,
+                        f32_mode=d_gate_f32,
+                        w2_mode=(d_gate_w2 if compact_w2 else None),
+                        prim_cost=prim_s1_cost, wide_cost=wide_s1_cost, s2_cost=mx_s2_mult,
+                    ),
+                    w2_prep=compact_stage(
+                        prepare_q_probe_mxfp4_phase4a,
+                        q_u8, sfq_2d, w_2d, self.thresholds, kb, sfk_raw, samp_ids_buf, wide_l1,
+                        cinv_hi_t_buf, cinv_lo_t_buf, cinv_f32_buf, metric_meta_buf,
+                        alternate_l2_gate=wide_l2, num_slots=wide_slots, num_neg_dirs=1,
+                        use_relu_trick=use_relu_trick,
+                        q_probe_out=q_probe_wide, sf_q_probe_out=sf_q_probe_wide,
+                        w_probe_out=w_probe_wide, guard_out=guard_buf,
+                        scratch_out=scratch_buf, coeff_out=coeff_buf,
+                        skip_if_gate_nonzero=(d_gate_w2 if compact_w2 else None),
+                        is_euclid=is_mx_euclid,
+                    ),
+                )
+
+            self._compact_d_gate_mode = d_gate_mode
+            self._compact_d_gate_stats = d_gate_stats
+            self._compact_d_gate_w2 = d_gate_w2
+            self._compact_d_gate_w2_stats = d_gate_w2_stats
+            self._compact_d_gate_w3_l1 = d_gate_w3_l1
+            self._compact_d_gate_w3_l2 = d_gate_w3_l2
+            self._compact_surv_cnt = surv_cnt_buf
+            self._compact_bank_cap = surv_cap // num_surv_banks
+            self._compact_num_banks = num_surv_banks
+            self._compact_w2_enabled = compact_w2
+            self._compact_dual_l = True
+            self._compact_phase4a = True
+            self._compact_final_chunks = final_chunks
+            self._compact_owners = (
+                q_u8, q_u8_2d, sfq_2d, sfq_1d, w_2d, wf_compact,
+                samp_ids_buf, metric_key_ids_buf, metric_row_ids_buf,
+                c_hi_buf, c_lo_buf, cinv_hi_t_buf, cinv_lo_t_buf, cinv_f32_buf, metric_meta_buf, eye_buf,
+                k_norm_buf, q_probe_alloc, w_probe_alloc, sf_q_probe_prim,
+                guard_buf, scratch_buf, coeff_buf,
+                d_gate_mode, d_gate_w2, d_gate_w2_l1, d_gate_w2_l2, d_gate_w3_l1, d_gate_w3_l2,
+                d_gate_stats, d_gate_w2_stats, tmp_stats_l1, tmp_stats_l2,
+                gate_row_ids_buf, gate_partials, *prim_planes,
+                surv_ids_buf, gather_counters, surv_cnt_buf, next_qb_buf,
+                w1_tiles_256, w2_tiles_256, w2_sorted_tiles, *final_chunks, *wide_owners,
+            )
+
+            compact_ctx = dict(
+                compact_w2=compact_w2,
+                w2_sorted_tiles=w2_sorted_tiles,
+                final_chunks=final_chunks,
+                wide=wide,
+                run_npos=compact_stage(
+                    check_npos_shortcircuit_mxfp4,
+                    w_2d, d_gate_mode, d_gate_stats, num_slots=prim_slots, max_pos_frac=npos_max_frac, heads=32,
+                ),
+                run_metric_fit=(
+                    None
+                    if is_mx_euclid
+                    else compact_stage(
+                        fit_geom_mean_metric_mxfp4_device,
+                        kb, sfk_raw, q_u8, sfq_2d, w_2d, metric_key_ids_buf, metric_row_ids_buf,
+                        m_raw_ref=20, mode=phase4a_metric,
+                        c_hi_out=c_hi_buf, c_lo_out=c_lo_buf,
+                        cinv_hi_t_out=cinv_hi_t_buf, cinv_lo_t_out=cinv_lo_t_buf,
+                        cinv_f32_out=cinv_f32_buf, metric_meta_out=metric_meta_buf,
+                        eye_buf=eye_buf,
+                    )
+                ),
+                run_k_norm=compact_stage(
+                    compute_k_norm_metric_mxfp4,
+                    kb, sfk_raw, c_hi_buf, c_lo_buf, metric_meta_buf,
+                    k_norm_out=k_norm_buf, gate=d_gate_mode, is_euclid=is_mx_euclid,
+                ),
+                run_w1_dual_gate=compact_stage(
+                    eval_w2_online_gate_dual_l_mxfp4,
+                    q_u8, sfq_2d, w_2d, self.thresholds, self.starts, self.ends,
+                    kb, sfk_raw, k_norm_buf, samp_ids_buf, gate_row_ids_buf, w1_tiles_256,
+                    q_probe_prim, sf_q_probe_prim, w_probe_prim, guard_buf, scratch_buf, coeff_buf,
+                    cinv_hi_t_buf, cinv_lo_t_buf, cinv_f32_buf, metric_meta_buf,
+                    d_gate_mode, d_gate_w2_l1, d_gate_w2_l2, d_gate_w2, d_gate_w2_stats,
+                    tmp_stats_l1, tmp_stats_l2,
+                    num_slots=prim_slots, heads=32, group_size=4,
+                    num_sample_groups=gate_sample_groups, num_sample_tiles=gate_sample_tiles,
+                    count_partials=gate_partials, use_relu_trick=use_relu_trick,
+                    margin=gate_margin, bypass_thresh=bypass_thresh,
+                    s1_cost_l1=prim_s1_cost, s1_cost_l2=prim_s1_cost, s2_mult=mx_s2_mult,
+                    gate_f32_out=d_gate_w2_f32, sampled_planes=prim_planes, is_euclid=is_mx_euclid,
+                ),
+                run_w2_dual_gate=compact_stage(
+                    eval_w2_online_gate_dual_l_mxfp4,
+                    q_u8, sfq_2d, w_2d, self.thresholds, self.starts, self.ends,
+                    kb, sfk_raw, k_norm_buf, samp_ids_buf, gate_row_ids_buf, w2_tiles_256,
+                    q_probe_prim, sf_q_probe_prim, w_probe_prim, guard_buf, scratch_buf, coeff_buf,
+                    cinv_hi_t_buf, cinv_lo_t_buf, cinv_f32_buf, metric_meta_buf,
+                    d_gate_mode, d_gate_w3_l1, d_gate_w3_l2, d_gate_mode, d_gate_stats,
+                    tmp_stats_l1, tmp_stats_l2,
+                    num_slots=prim_slots, heads=32, group_size=4,
+                    num_sample_groups=gate_sample_groups, num_sample_tiles=gate_sample_tiles,
+                    count_partials=gate_partials, use_relu_trick=use_relu_trick,
+                    margin=gate_margin, bypass_thresh=bypass_thresh,
+                    s1_cost_l1=prim_s1_cost, s1_cost_l2=prim_s1_cost, s2_mult=mx_s2_mult,
+                    gate_f32_out=d_gate_f32, sampled_planes=prim_planes,
+                    inherit_any=(d_gate_w2 if compact_w2 else None),
+                    inherit_l1=(d_gate_w2_l1 if compact_w2 else None),
+                    inherit_l2=(d_gate_w2_l2 if compact_w2 else None),
+                    inherit_stats=(d_gate_w2_stats if compact_w2 else None),
+                    is_euclid=is_mx_euclid,
+                ),
+                run_prep_w2_full_dual=compact_stage(
+                    prepare_q_probe_mxfp4_phase4a,
+                    q_u8, sfq_2d, w_2d, self.thresholds, kb, sfk_raw, samp_ids_buf, d_gate_w2_l1,
+                    cinv_hi_t_buf, cinv_lo_t_buf, cinv_f32_buf, metric_meta_buf,
+                    alternate_l2_gate=d_gate_w2_l2, num_slots=prim_slots, num_neg_dirs=1,
+                    use_relu_trick=use_relu_trick,
+                    q_probe_out=q_probe_prim, sf_q_probe_out=sf_q_probe_prim,
+                    w_probe_out=w_probe_prim, guard_out=guard_buf,
+                    scratch_out=scratch_buf, coeff_out=coeff_buf, is_euclid=is_mx_euclid,
+                ),
+                run_prep_w3_full_dual=compact_stage(
+                    prepare_q_probe_mxfp4_phase4a,
+                    q_u8, sfq_2d, w_2d, self.thresholds, kb, sfk_raw, samp_ids_buf, d_gate_w3_l1,
+                    cinv_hi_t_buf, cinv_lo_t_buf, cinv_f32_buf, metric_meta_buf,
+                    alternate_l2_gate=d_gate_w3_l2, num_slots=prim_slots, num_neg_dirs=1,
+                    use_relu_trick=use_relu_trick,
+                    q_probe_out=q_probe_prim, sf_q_probe_out=sf_q_probe_prim,
+                    w_probe_out=w_probe_prim, guard_out=guard_buf,
+                    scratch_out=scratch_buf, coeff_out=coeff_buf,
+                    skip_if_gate_nonzero=(d_gate_w2 if compact_w2 else None),
+                    is_euclid=is_mx_euclid,
+                ),
+                run_zero_surv=compact_stage(torch.Tensor.zero_, gather_counters),
+                probe_base=(
+                    kb, self.prepared_sfk, k_norm_buf,
+                    q_probe_prim.reshape(m * prim_slots, 64),
+                    sf_q_probe_prim,
+                    w_probe_prim.reshape(m * prim_slots),
+                    guard_buf,
+                ),
+                gather_base=(kb, sfk_raw, q_u8_2d, sfq_1d, wf_compact),
+                surv_ids=surv_ids_buf,
+                surv_cnt=surv_cnt_buf,
+                next_qb=next_qb_buf,
+                d_gate_mode=d_gate_mode,
+                d_gate_w2=d_gate_w2,
+                d_gate_w2_l1=d_gate_w2_l1,
+                d_gate_w2_l2=d_gate_w2_l2,
+                d_gate_w3_l1=d_gate_w3_l1,
+                d_gate_w3_l2=d_gate_w3_l2,
+                k2_probe_l1_fn=k2_probe_l1_fn,
+                k2_probe_l2_fn=k2_probe_l2_fn,
+                k2_gather_fn=k2_gather_fn,
+                k2_gather_resume_fn=k2_gather_resume_fn,
+                k2_dense_fb_fn=k2_dense_fb_fn,
+                k2_w2_dense_fb_fn=k2_w2_dense_fb_fn,
+            )
+
         self.stages = [
             ("setup", KernelLaunch(setup_fn, testing.JitArguments(*setup_args), self.thresholds)),
+        ]
+        if compact_ctx is not None:
+            self.stages.append(("npos_gate", compact_ctx["run_npos"]))
+            if compact_ctx["run_metric_fit"] is not None:
+                self.stages.append(("metric_fit", compact_ctx["run_metric_fit"]))
+            self.stages.append(("k_norm", compact_ctx["run_k_norm"]))
+        self.stages.extend([
             ("W0_K2", KernelLaunch(k2_w0_fn, testing.JitArguments(*k2_w0_args), self.buf_0)),
             ("W0_K3", KernelLaunch(k3_w0_fn, testing.JitArguments(*k3_w0_args), self.buf)),
-        ]
+        ])
         if k3_w0_fb_fn is not None:
             self.stages.append(
                 ("W0_K3_fb", KernelLaunch(k3_w0_fb_fn, testing.JitArguments(*k3_w0_fb_args), self.buf))
@@ -964,10 +1541,196 @@ class RatchetTopK:
         cc, nc = self.counts_a, self.counts_b
         for wi in range(1, len(self.waves)):
             wt = self.waves[wi]
-            self.stages.append((
-                f"W{wi}_K2",
-                KernelLaunch(k2_filt_fn, testing.JitArguments(*gemm_base, self.dummy_dense, self.starts, self.ends, self._thresh_storage, cc, self.buf, wt, m, n), self.buf),
-            ))
+            is_last = wi == len(self.waves) - 1
+            is_prev_w2 = (
+                compact_ctx is not None
+                and compact_ctx["compact_w2"]
+                and (wi == len(self.waves) - 2)
+            )
+            if is_prev_w2:
+                wt_s = compact_ctx["w2_sorted_tiles"]
+                wide = compact_ctx["wide"]
+                if wide is not None:
+                    self.stages.append(("w1_gate_wide", wide["w1_check"]))
+                self.stages.append(("w1_gate", compact_ctx["run_w1_dual_gate"]))
+                if wide is not None:
+                    self.stages.append(("select_probe_width_mxfp4_w2", wide["w1_choose"]))
+                    self.stages.append(("q_probe_prep_w2_wide", wide["w1_prep"]))
+                self.stages.append(("q_probe_prep_w2_full_dual", compact_ctx["run_prep_w2_full_dual"]))
+                self.stages.append((f"W{wi}_K2_zero", compact_ctx["run_zero_surv"]))
+                if wide is not None:
+                    self.stages.append((
+                        f"W{wi}_K2_probe_wide_l1",
+                        KernelLaunch(
+                            wide["probe_l1_fn"],
+                            testing.JitArguments(
+                                *wide["probe_base"],
+                                self.starts, self.ends, self._thresh_storage, wt_s,
+                                compact_ctx["surv_ids"], compact_ctx["surv_cnt"],
+                                wide["w2_l1"], m, n,
+                            ),
+                            compact_ctx["surv_cnt"],
+                        ),
+                    ))
+                    self.stages.append((
+                        f"W{wi}_K2_probe_wide_l2",
+                        KernelLaunch(
+                            wide["probe_l2_fn"],
+                            testing.JitArguments(
+                                *wide["probe_base"],
+                                self.starts, self.ends, self._thresh_storage, wt_s,
+                                compact_ctx["surv_ids"], compact_ctx["surv_cnt"],
+                                wide["w2_l2"], m, n,
+                            ),
+                            compact_ctx["surv_cnt"],
+                        ),
+                    ))
+                self.stages.append((
+                    f"W{wi}_K2_probe_l1",
+                    KernelLaunch(
+                        compact_ctx["k2_probe_l1_fn"],
+                        testing.JitArguments(
+                            *compact_ctx["probe_base"],
+                            self.starts, self.ends, self._thresh_storage, wt_s,
+                            compact_ctx["surv_ids"], compact_ctx["surv_cnt"],
+                            compact_ctx["d_gate_w2_l1"], m, n,
+                        ),
+                        compact_ctx["surv_cnt"],
+                    ),
+                ))
+                self.stages.append((
+                    f"W{wi}_K2_probe_l2",
+                    KernelLaunch(
+                        compact_ctx["k2_probe_l2_fn"],
+                        testing.JitArguments(
+                            *compact_ctx["probe_base"],
+                            self.starts, self.ends, self._thresh_storage, wt_s,
+                            compact_ctx["surv_ids"], compact_ctx["surv_cnt"],
+                            compact_ctx["d_gate_w2_l2"], m, n,
+                        ),
+                        compact_ctx["surv_cnt"],
+                    ),
+                ))
+                self.stages.append((
+                    f"W{wi}_K2_gather",
+                    KernelLaunch(
+                        compact_ctx["k2_gather_fn"],
+                        testing.JitArguments(
+                            *compact_ctx["gather_base"],
+                            self.starts, self.ends, self._thresh_storage, cc, self.buf,
+                            wt_s, compact_ctx["surv_ids"], compact_ctx["surv_cnt"],
+                            compact_ctx["next_qb"], compact_ctx["d_gate_w2"], m, n,
+                        ),
+                        self.buf,
+                    ),
+                ))
+                self.stages.append((
+                    f"W{wi}_K2_dense_fb",
+                    KernelLaunch(
+                        compact_ctx["k2_w2_dense_fb_fn"],
+                        testing.JitArguments(
+                            *gemm_base, self.dummy_dense, self.starts, self.ends,
+                            self._thresh_storage, cc, self.buf, wt, m, n,
+                        ),
+                        self.buf,
+                    ),
+                ))
+            elif is_last and compact_ctx is not None:
+                wide = compact_ctx["wide"]
+                if wide is not None:
+                    self.stages.append(("w2_gate_wide", wide["w2_check"]))
+                self.stages.append(("w2_gate", compact_ctx["run_w2_dual_gate"]))
+                if wide is not None:
+                    self.stages.append(("select_probe_width_mxfp4", wide["w2_choose"]))
+                    self.stages.append(("q_probe_prep_wide", wide["w2_prep"]))
+                self.stages.append(("q_probe_prep_w3_full_dual", compact_ctx["run_prep_w3_full_dual"]))
+                chunks = compact_ctx["final_chunks"]
+                for ci, ch in enumerate(chunks):
+                    sfx = chr(ord("a") + ci) if len(chunks) > 1 else ""
+                    g_fn = compact_ctx["k2_gather_fn"] if ci == 0 else compact_ctx["k2_gather_resume_fn"]
+                    self.stages.append((f"W{wi}{sfx}_K2_zero", compact_ctx["run_zero_surv"]))
+                    if wide is not None:
+                        self.stages.append((
+                            f"W{wi}{sfx}_K2_probe_wide_l1",
+                            KernelLaunch(
+                                wide["probe_l1_fn"],
+                                testing.JitArguments(
+                                    *wide["probe_base"],
+                                    self.starts, self.ends, self._thresh_storage, ch,
+                                    compact_ctx["surv_ids"], compact_ctx["surv_cnt"],
+                                    wide["l1"], m, n,
+                                ),
+                                compact_ctx["surv_cnt"],
+                            ),
+                        ))
+                        self.stages.append((
+                            f"W{wi}{sfx}_K2_probe_wide_l2",
+                            KernelLaunch(
+                                wide["probe_l2_fn"],
+                                testing.JitArguments(
+                                    *wide["probe_base"],
+                                    self.starts, self.ends, self._thresh_storage, ch,
+                                    compact_ctx["surv_ids"], compact_ctx["surv_cnt"],
+                                    wide["l2"], m, n,
+                                ),
+                                compact_ctx["surv_cnt"],
+                            ),
+                        ))
+                    self.stages.append((
+                        f"W{wi}{sfx}_K2_probe_l1",
+                        KernelLaunch(
+                            compact_ctx["k2_probe_l1_fn"],
+                            testing.JitArguments(
+                                *compact_ctx["probe_base"],
+                                self.starts, self.ends, self._thresh_storage, ch,
+                                compact_ctx["surv_ids"], compact_ctx["surv_cnt"],
+                                compact_ctx["d_gate_w3_l1"], m, n,
+                            ),
+                            compact_ctx["surv_cnt"],
+                        ),
+                    ))
+                    self.stages.append((
+                        f"W{wi}{sfx}_K2_probe_l2",
+                        KernelLaunch(
+                            compact_ctx["k2_probe_l2_fn"],
+                            testing.JitArguments(
+                                *compact_ctx["probe_base"],
+                                self.starts, self.ends, self._thresh_storage, ch,
+                                compact_ctx["surv_ids"], compact_ctx["surv_cnt"],
+                                compact_ctx["d_gate_w3_l2"], m, n,
+                            ),
+                            compact_ctx["surv_cnt"],
+                        ),
+                    ))
+                    self.stages.append((
+                        f"W{wi}{sfx}_K2_gather",
+                        KernelLaunch(
+                            g_fn,
+                            testing.JitArguments(
+                                *compact_ctx["gather_base"],
+                                self.starts, self.ends, self._thresh_storage, cc, self.buf,
+                                ch, compact_ctx["surv_ids"], compact_ctx["surv_cnt"],
+                                compact_ctx["next_qb"], compact_ctx["d_gate_mode"], m, n,
+                            ),
+                            self.buf,
+                        ),
+                    ))
+                self.stages.append((
+                    f"W{wi}_K2_dense_fb",
+                    KernelLaunch(
+                        compact_ctx["k2_dense_fb_fn"],
+                        testing.JitArguments(
+                            *gemm_base, self.dummy_dense, self.starts, self.ends,
+                            self._thresh_storage, cc, self.buf, wt, m, n,
+                        ),
+                        self.buf,
+                    ),
+                ))
+            else:
+                self.stages.append((
+                    f"W{wi}_K2",
+                    KernelLaunch(k2_filt_fn, testing.JitArguments(*gemm_base, self.dummy_dense, self.starts, self.ends, self._thresh_storage, cc, self.buf, wt, m, n), self.buf),
+                ))
             if wi < len(self.waves) - 1:
                 is_jw = wi in self.jump_cfgs
                 prev_jw = (wi - 1) in self.jump_cfgs
@@ -1303,7 +2066,7 @@ class RatchetTopK:
             probe_slots = int(os.environ.get("FLASHINFER_RATCHET_SMEM_COMPACT_SLOTS") or default_slots)
             if compact_arch == "singlepass":
                 probe_slots = 16
-            supported_slots = (8, 12, 16) if heads == 32 else (16, 20)
+            supported_slots = (8, 12, 16) if heads == 32 else (16, 20, 24, 28, 32)
             if probe_slots not in supported_slots:
                 raise ValueError(f"Unsupported FLASHINFER_RATCHET_SMEM_COMPACT_SLOTS={probe_slots}")
             neg_dirs_raw = (
@@ -1324,6 +2087,24 @@ class RatchetTopK:
                     raise ValueError(
                         f"Unsupported FLASHINFER_RATCHET_NUM_NEG_DIRS={neg_dirs_raw}"
                     )
+            phase4a_env = os.environ.get("FLASHINFER_RATCHET_PHASE4A", "1").strip().lower()
+            use_phase4a = (
+                phase4a_env in ("1", "true", "on", "yes")
+                and compact_arch == "twopass"
+                and dual_l_mode
+            )
+            phase4a_metric = (
+                os.environ.get("FLASHINFER_RATCHET_PHASE4A_METRIC", "geom_mean_res")
+                .strip()
+                .lower()
+            )
+            h64_wide_slots = (
+                int(os.environ.get("FLASHINFER_RATCHET_H64_WIDE_SLOTS", "0"))
+                if (use_phase4a and heads == 64 and probe_slots == 20)
+                else 0
+            )
+            if h64_wide_slots not in (0, 24, 28, 32):
+                raise ValueError(f"Unsupported FLASHINFER_RATCHET_H64_WIDE_SLOTS={h64_wide_slots}")
             compact_w2 = (
                 compact_arch == "twopass"
                 and len(self.waves) >= 4
@@ -1335,8 +2116,11 @@ class RatchetTopK:
 
             k_norm_buf = torch.empty((n,), device=self.dev, dtype=torch.float32)
             k_sn_buf = torch.empty((n, 2), device=self.dev, dtype=torch.float32)
-            q_probe_buf = torch.empty((m, probe_slots, 128), device=self.dev, dtype=torch.float8_e4m3fn)
-            w_probe_buf = torch.empty((m, probe_slots), device=self.dev, dtype=torch.float32)
+            alloc_slots = max(probe_slots, h64_wide_slots)
+            q_probe_alloc = torch.empty((m, alloc_slots, 128), device=self.dev, dtype=torch.float8_e4m3fn)
+            w_probe_alloc = torch.empty((m, alloc_slots), device=self.dev, dtype=torch.float32)
+            q_probe_buf = q_probe_alloc.view(-1)[: m * probe_slots * 128].view(m, probe_slots, 128)
+            w_probe_buf = w_probe_alloc.view(-1)[: m * probe_slots].view(m, probe_slots)
             guard_buf = torch.empty((m, 2), device=self.dev, dtype=torch.float32)
             scratch_buf = torch.empty(
                 (m, 8 if (not dual_l_mode and num_neg_dirs == 0) else 4),
@@ -1419,7 +2203,7 @@ class RatchetTopK:
                 npos_max_frac = -1.0
                 bypass_thresh = -1.0
             else:
-                npos_max_frac = 0.65
+                npos_max_frac = (0.78 if heads == 32 else 0.65) if use_phase4a else 0.65
                 bypass_thresh = float(
                     os.environ.get("FLASHINFER_RATCHET_SMEM_COMPACT_BYPASS_THRESH", "0.96")
                 )
@@ -1544,7 +2328,7 @@ class RatchetTopK:
                 if choose_width:
                     small_macro = (256 // (4*small_slots))*4
                     num_sg_pad = max(num_sg_pad, ((m + small_macro-1)//small_macro)*(small_macro//4))
-                if probe_slots == 20 and num_macro_pad >= 16:
+                if probe_slots in (20, 24, 28, 32) and num_macro_pad >= 16:
                     probe_splits = 3
                 elif num_macro_pad >= 4:
                     probe_splits = 2
@@ -1593,14 +2377,18 @@ class RatchetTopK:
                 next_qb_buf = gather_counters[-1, :1]
 
                 # Empirically calibrated SM100 two-pass cost model (v15 B200 fit):
-                # cost = s1_cost + 3.85 * p_hat + margin(0.04) < bypass_thresh(0.96)
-                gate_s1_cost = 0.32 if probe_slots == 16 else 0.41
+                # cost = s1_cost + s2_mult * p_hat + margin(0.04) < bypass_thresh(0.96)
+                if heads == 32 and use_phase4a:
+                    gate_s1_cost = {8: 0.40, 12: 0.48, 16: 0.56}.get(probe_slots, 0.56)
+                    gate_s2_mult = 6.5
+                else:
+                    gate_s1_cost = {16: 0.32, 20: 0.41, 24: 0.48, 28: 0.52, 32: 0.56}.get(probe_slots, 0.41)
+                    gate_s2_mult = 4.25 if (use_phase4a and heads == 64) else 3.85
                 if heads == 64 and probe_slots == 20 and not compact_w2 and self.nt <= 1024:
                     # Account for the measured fixed cost before a short final wave.
                     final_tiles = self.waves[-1].shape[1] * tile_mult_final
                     dense_w3_ms = 1.48e-6 * m * final_tiles
                     gate_s1_cost += 0.5 / dense_w3_ms
-                gate_s2_mult = 3.85
                 gate_margin = 0.04
 
                 slot_major = heads == 32 and probe_slots == 16 and dual_l_mode
@@ -1750,7 +2538,7 @@ class RatchetTopK:
                     m, group_size=4, num_sample_groups=gate_sample_groups, device=self.dev
                 )
                 sampled_planes = None
-                gate_sample_tiles = 8
+                gate_sample_tiles = 16 if (use_phase4a and heads == 64) else 8
                 gate_partials = None
                 if dual_l_mode:
                     gate_partials = torch.empty((2, gate_sample_groups, 2 * gate_sample_tiles, 2), device=self.dev, dtype=torch.int32)
@@ -1759,6 +2547,72 @@ class RatchetTopK:
                         buf.new_empty((2, rows) + buf.shape[1:])
                         for buf in (q_probe_buf, w_probe_buf, guard_buf, scratch_buf, coeff_buf)
                     )
+                p4a_owners = ()
+                run_metric_fit = None
+                h32_twotier = None
+                if use_phase4a:
+                    from .ratchet_phase4a import (
+                        commit_h32_p4a_gates,
+                        compute_k_scale_norm_metric,
+                        decide_h32_phase4a_upgrade,
+                        eval_w2_online_gate_dual_l_phase4a,
+                        fit_geom_mean_metric_device,
+                        prepare_q_probe_phase4a,
+                        select_h64_wide,
+                    )
+
+                    # 2048 stratified prefix keys across all prefix tiles (captures global RoPE/multi-doc key covariance!)
+                    n_cal_keys = min(2048, len(pre_tiles_256) * 256)
+                    cal_key_list = [
+                        min(
+                            n - 1,
+                            pre_tiles_256[(j * len(pre_tiles_256)) // n_cal_keys] * 256
+                            + ((j * 37 + 13) & 255),
+                        )
+                        for j in range(n_cal_keys)
+                    ]
+                    metric_key_ids_buf = torch.tensor(cal_key_list, device=self.dev, dtype=torch.int32)
+                    n_cal_rows = min(128, m)
+                    metric_row_ids_buf = torch.linspace(
+                        0, max(0, m - 1), steps=n_cal_rows, device=self.dev
+                    ).long().to(torch.int32)
+                    c_hi_buf = torch.empty((128, 128), device=self.dev, dtype=torch.bfloat16)
+                    c_lo_buf = torch.empty((128, 128), device=self.dev, dtype=torch.bfloat16)
+                    cinv_hi_t_buf = torch.empty((128, 128), device=self.dev, dtype=torch.bfloat16)
+                    cinv_lo_t_buf = torch.empty((128, 128), device=self.dev, dtype=torch.bfloat16)
+                    cinv_f32_buf = torch.empty((128, 128), device=self.dev, dtype=torch.float32)
+                    metric_meta_buf = torch.zeros((4,), device=self.dev, dtype=torch.float32)
+                    eye_buf = torch.eye(128, device=self.dev, dtype=torch.float32)
+                    eye3_buf = 3.0 * eye_buf
+                    ns_scratch_bufs = tuple(
+                        torch.empty((128, 128), device=self.dev, dtype=torch.float32) for _ in range(6)
+                    )
+                    p4a_owners = (
+                        q_probe_alloc, w_probe_alloc,
+                        metric_key_ids_buf, metric_row_ids_buf,
+                        c_hi_buf, c_lo_buf, cinv_hi_t_buf, cinv_lo_t_buf,
+                        cinv_f32_buf, metric_meta_buf, eye_buf, eye3_buf, *ns_scratch_bufs,
+                    )
+                    run_metric_fit = compact_stage(
+                        fit_geom_mean_metric_device,
+                        k_fp8, q_fp8, w_2d, metric_key_ids_buf, metric_row_ids_buf,
+                        m_raw_ref=(12 if heads == 32 else 16),
+                        mode=phase4a_metric,
+                        c_hi_out=c_hi_buf, c_lo_out=c_lo_buf,
+                        cinv_hi_t_out=cinv_hi_t_buf, cinv_lo_t_out=cinv_lo_t_buf,
+                        cinv_f32_out=cinv_f32_buf, metric_meta_out=metric_meta_buf,
+                        eye_buf=eye_buf, eye3_buf=eye3_buf, ns_scratch=ns_scratch_bufs,
+                    )
+
+                use_h32_twotier = (
+                    use_phase4a
+                    and heads == 32
+                    and choose_width
+                    and (not compact_w2)
+                    and force_mode == 0
+                    and os.environ.get("FLASHINFER_RATCHET_H32_TWOTIER", "1").strip().lower() not in ("0", "false", "off", "no")
+                )
+
                 small = None
                 if choose_width:
                     from .ratchet_probe_prep import select_h32_width
@@ -1782,29 +2636,220 @@ class RatchetTopK:
                                 strict_gt=True,max_smem_tiles=compact_smem_tiles,cand_cols=cols_filt,sms=sms,
                                 num_surv_banks=num_surv_banks,gather_mode=gather_mode,use_relu_trick=use_relu_trick,
                                 weights_prepared=use_relu_trick,pdl=self.pdl,tile_mult=tile_mult_final,resume_cursor=resume)
-                    small = dict(
-                        eight=gather_eight, gather=small_gather, large_only=large_only, small_only=small_mode,
-                        check=compact_stage(eval_w2_online_gate_dual_l,
+                    if use_phase4a and not use_h32_twotier:
+                        small_check = compact_stage(
+                            eval_w2_online_gate_dual_l_phase4a,
+                            q_fp8, w_2d, self.thresholds, self.starts, self.ends, k_fp8, ks_f, k_norm_buf,
+                            samp_ids_buf, gate_row_ids_buf, w2_tiles_256, small_q, small_w, guard_buf, scratch_buf, coeff_buf,
+                            cinv_hi_t_buf, cinv_lo_t_buf, cinv_f32_buf, metric_meta_buf,
+                            d_gate_mode, small_l1, small_l2, small_mode, small_stats, tmp_stats_l1, tmp_stats_l2,
+                            heads=heads, num_slots=small_slots, group_size=4, num_sample_groups=gate_sample_groups,
+                            num_sample_tiles=gate_sample_tiles, count_partials=gate_partials, use_relu_trick=use_relu_trick,
+                            margin=0.04, bypass_thresh=bypass_thresh, s1_cost_l1=0.40 if small_slots==8 else 0.48,
+                            s1_cost_l2=0.40 if small_slots==8 else 0.48, s2_mult=6.5, sampled_planes=small_planes,
+                        )
+                        small_prep = compact_stage(
+                            prepare_q_probe_phase4a,
+                            q_fp8, w_2d, self.thresholds, k_fp8, ks_f, samp_ids_buf, small_l1,
+                            cinv_hi_t_buf, cinv_lo_t_buf, cinv_f32_buf, metric_meta_buf,
+                            alternate_l2_gate=small_l2, num_slots=small_slots, num_neg_dirs=1, use_relu_trick=use_relu_trick,
+                            q_probe_out=small_q, w_probe_out=small_w, guard_out=guard_buf, scratch_out=scratch_buf, coeff_out=coeff_buf,
+                        )
+                    else:
+                        small_check = compact_stage(eval_w2_online_gate_dual_l,
                             q_fp8,w_2d,self.thresholds,self.starts,self.ends,k_fp8,ks_f,k_norm_buf,
                             samp_ids_buf,gate_row_ids_buf,w2_tiles_256,small_q,small_w,guard_buf,scratch_buf,coeff_buf,
                             d_gate_mode,small_l1,small_l2,small_mode,small_stats,tmp_stats_l1,tmp_stats_l2,
                             heads=heads,num_slots=small_slots,group_size=4,num_sample_groups=gate_sample_groups,
                             num_sample_tiles=gate_sample_tiles,count_partials=gate_partials,use_relu_trick=use_relu_trick,
                             margin=0.04,bypass_thresh=0.96,s1_cost_l1=0.40 if small_slots==8 else 0.48,
-                            s1_cost_l2=0.40 if small_slots==8 else 0.48,s2_mult=6.5,sampled_planes=small_planes),
+                            s1_cost_l2=0.40 if small_slots==8 else 0.48,s2_mult=6.5,sampled_planes=small_planes)
+                        small_prep = compact_stage(prepare_q_probe, q_fp8,w_2d,self.thresholds,k_fp8,ks_f,samp_ids_buf,small_l1,
+                            alternate_l2_gate=small_l2,num_slots=small_slots,num_neg_dirs=1,use_relu_trick=use_relu_trick,
+                            q_probe_out=small_q,w_probe_out=small_w,guard_out=guard_buf,scratch_out=scratch_buf,coeff_out=coeff_buf)
+                    small = dict(
+                        eight=gather_eight, gather=small_gather, large_only=large_only, small_only=small_mode,
+                        check=small_check,
                         choose=compact_stage(select_h32_width,small_mode,small_l1,small_l2,small_stats,
                                                  d_gate_mode,d_gate_w3_l1,d_gate_w3_l2,d_gate_stats,d_gate_f32,
                                                  d_gate_w2, large_only, small_slots),
-                        prep=compact_stage(prepare_q_probe, q_fp8,w_2d,self.thresholds,k_fp8,ks_f,samp_ids_buf,small_l1,
-                            alternate_l2_gate=small_l2,num_slots=small_slots,num_neg_dirs=1,use_relu_trick=use_relu_trick,
-                            q_probe_out=small_q,w_probe_out=small_w,guard_out=guard_buf,scratch_out=scratch_buf,coeff_out=coeff_buf),
+                        prep=small_prep,
                         probe_base=(kb,k_sn_buf,small_q.view(torch.uint8).view(-1,128),small_w.view(-1),guard_buf),
                         probes=tuple(zip(small_fns,(small_l1,small_l2))))
+                    if use_h32_twotier:
+                        d_npos_p4a = torch.ones((1,), device=self.dev, dtype=torch.int32)
+                        d_need_p4a = torch.zeros((1,), device=self.dev, dtype=torch.int32)
+                        d_p4a_seed = torch.zeros((1,), device=self.dev, dtype=torch.int32)
+                        p4a_mode = torch.zeros((1,), device=self.dev, dtype=torch.int32)
+                        p4a_l1 = torch.zeros((1,), device=self.dev, dtype=torch.int32)
+                        p4a_l2 = torch.zeros((1,), device=self.dev, dtype=torch.int32)
+                        p4a_stats = torch.zeros((4,), device=self.dev, dtype=torch.int32)
+                        p4a_sm_mode = torch.zeros((1,), device=self.dev, dtype=torch.int32)
+                        p4a_sm_l1 = torch.zeros((1,), device=self.dev, dtype=torch.int32)
+                        p4a_sm_l2 = torch.zeros((1,), device=self.dev, dtype=torch.int32)
+                        p4a_sm_stats = torch.zeros((4,), device=self.dev, dtype=torch.int32)
+                        p4a_large_only = torch.zeros((1,), device=self.dev, dtype=torch.int32)
+                        p4a_f32 = torch.zeros((1,), device=self.dev, dtype=torch.float32)
+                        p4a_owners = p4a_owners + (
+                            d_npos_p4a, d_need_p4a, d_p4a_seed,
+                            p4a_mode, p4a_l1, p4a_l2, p4a_stats,
+                            p4a_sm_mode, p4a_sm_l1, p4a_sm_l2, p4a_sm_stats, p4a_large_only, p4a_f32,
+                        )
+                        # Rebind retained_stage to d_npos_p4a so both Tier-1 Euclid and Tier-2 Phase 4A get fit_samples!
+                        retained_stage = compact_stage(
+                            prepare_retained_prefix_samples, self.buf, self.starts, self.ends,
+                            prefix_mask, samp_ids_buf, d_npos_p4a, fit_samples,
+                            num_keys=n, top_k=top_k, banks=self.num_banks, bank_span=self.bank_span,
+                        )
+                        h32_twotier = dict(
+                            d_npos_p4a=d_npos_p4a,
+                            d_need_p4a=d_need_p4a,
+                            d_p4a_seed=d_p4a_seed,
+                            small_mode=small_mode,
+                            small_l1=small_l1,
+                            small_l2=small_l2,
+                            large_only=large_only,
+                            run_npos_euc=compact_stage(
+                                check_npos_shortcircuit,
+                                w_2d, d_gate_mode, d_gate_stats, max_pos_frac=0.65, heads=heads, num_slots=probe_slots,
+                            ),
+                            run_npos_p4a=compact_stage(
+                                check_npos_shortcircuit,
+                                w_2d, d_npos_p4a, p4a_stats, max_pos_frac=npos_max_frac, heads=heads, num_slots=probe_slots,
+                            ),
+                            run_k_norm_euc=compact_stage(
+                                compute_k_scale_norm, k_fp8, ks_f, k_norm_out=k_norm_buf, k_sn_out=k_sn_buf, gate=d_gate_mode,
+                            ),
+                            run_k_norm_p4a=compact_stage(
+                                compute_k_scale_norm_metric, k_fp8, ks_f, c_hi_buf, c_lo_buf, metric_meta_buf,
+                                k_norm_out=k_norm_buf, k_sn_out=k_sn_buf, gate=d_p4a_seed,
+                            ),
+                            run_decide_upgrade=compact_stage(
+                                decide_h32_phase4a_upgrade,
+                                d_npos_p4a, d_gate_mode, d_gate_stats,
+                                small_mode, small_l1, small_l2, large_only, d_gate_w3_l1, d_gate_w3_l2,
+                                d_need_p4a, d_p4a_seed, upgrade_phat_thresh=0.045,
+                            ),
+                            run_small_check_p4a=compact_stage(
+                                eval_w2_online_gate_dual_l_phase4a,
+                                q_fp8, w_2d, self.thresholds, self.starts, self.ends, k_fp8, ks_f, k_norm_buf,
+                                samp_ids_buf, gate_row_ids_buf, w2_tiles_256, small_q, small_w, guard_buf, scratch_buf, coeff_buf,
+                                cinv_hi_t_buf, cinv_lo_t_buf, cinv_f32_buf, metric_meta_buf,
+                                d_p4a_seed, p4a_sm_l1, p4a_sm_l2, p4a_sm_mode, p4a_sm_stats, tmp_stats_l1, tmp_stats_l2,
+                                heads=heads, num_slots=small_slots, group_size=4, num_sample_groups=gate_sample_groups,
+                                num_sample_tiles=gate_sample_tiles, count_partials=gate_partials, use_relu_trick=use_relu_trick,
+                                margin=0.04, bypass_thresh=bypass_thresh, s1_cost_l1=0.40 if small_slots==8 else 0.48,
+                                s1_cost_l2=0.40 if small_slots==8 else 0.48, s2_mult=6.5, sampled_planes=small_planes,
+                            ),
+                            run_w2_gate_p4a=compact_stage(
+                                eval_w2_online_gate_dual_l_phase4a,
+                                q_fp8, w_2d, self.thresholds, self.starts, self.ends, k_fp8, ks_f, k_norm_buf,
+                                fit_samples, gate_row_ids_buf, w2_tiles_256, q_probe_buf, w_probe_buf, guard_buf, scratch_buf, coeff_buf,
+                                cinv_hi_t_buf, cinv_lo_t_buf, cinv_f32_buf, metric_meta_buf,
+                                d_p4a_seed, p4a_l1, p4a_l2, p4a_mode, p4a_stats, tmp_stats_l1, tmp_stats_l2,
+                                heads=heads, num_slots=probe_slots, group_size=4, num_sample_groups=gate_sample_groups,
+                                num_sample_tiles=gate_sample_tiles, count_partials=gate_partials, use_relu_trick=use_relu_trick,
+                                margin=gate_margin, bypass_thresh=bypass_thresh, s1_cost_l1=gate_s1_cost,
+                                s1_cost_l2=gate_s1_cost, s2_mult=gate_s2_mult, gate_f32_out=p4a_f32, sampled_planes=sampled_planes,
+                            ),
+                            run_select_p4a=compact_stage(
+                                select_h32_width, p4a_sm_mode, p4a_sm_l1, p4a_sm_l2, p4a_sm_stats,
+                                p4a_mode, p4a_l1, p4a_l2, p4a_stats, p4a_f32, d_gate_w2, p4a_large_only, small_slots,
+                            ),
+                            run_commit_p4a=compact_stage(
+                                commit_h32_p4a_gates,
+                                d_need_p4a,
+                                p4a_mode, p4a_l1, p4a_l2, p4a_stats, p4a_sm_mode, p4a_sm_l1, p4a_sm_l2, p4a_large_only, p4a_f32,
+                                d_gate_mode, d_gate_w3_l1, d_gate_w3_l2, d_gate_stats, small_mode, small_l1, small_l2, large_only, d_gate_f32,
+                            ),
+                            run_small_prep_p4a=compact_stage(
+                                prepare_q_probe_phase4a,
+                                q_fp8, w_2d, self.thresholds, k_fp8, ks_f, samp_ids_buf, p4a_sm_l1,
+                                cinv_hi_t_buf, cinv_lo_t_buf, cinv_f32_buf, metric_meta_buf,
+                                alternate_l2_gate=p4a_sm_l2, num_slots=small_slots, num_neg_dirs=1, use_relu_trick=use_relu_trick,
+                                q_probe_out=small_q, w_probe_out=small_w, guard_out=guard_buf, scratch_out=scratch_buf, coeff_out=coeff_buf,
+                            ),
+                            run_prep_w3_p4a=compact_stage(
+                                prepare_q_probe_phase4a,
+                                q_fp8, w_2d, self.thresholds, k_fp8, ks_f, fit_samples, p4a_l1,
+                                cinv_hi_t_buf, cinv_lo_t_buf, cinv_f32_buf, metric_meta_buf,
+                                alternate_l2_gate=p4a_l2, num_slots=probe_slots, num_neg_dirs=1, use_relu_trick=use_relu_trick,
+                                q_probe_out=q_probe_buf, w_probe_out=w_probe_buf, guard_out=guard_buf, scratch_out=scratch_buf, coeff_out=coeff_buf,
+                            ),
+                        )
+
+                # Phase 4A H64 Dynamic Wide Arm (S=32, N=256 full UMMA alongside S=20 primary!)
+                wide = None
+                wide_owners = ()
+                if use_phase4a and heads == 64 and h64_wide_slots in (24, 28, 32) and force_mode == 0:
+                    wide_q = q_probe_alloc.view(-1)[: m * h64_wide_slots * 128].view(m, h64_wide_slots, 128)
+                    wide_w = w_probe_alloc.view(-1)[: m * h64_wide_slots].view(m, h64_wide_slots)
+                    wide_mode, wide_l1, wide_l2 = (torch.zeros_like(d_gate_mode) for _ in range(3))
+                    wide_stats = torch.zeros_like(d_gate_stats)
+                    wide_planes = tuple(
+                        buf.new_empty((2, rows) + buf.shape[1:])
+                        for buf in (wide_q, wide_w, guard_buf, scratch_buf, coeff_buf)
+                    )
+                    wide_fns = tuple(
+                        compile_fp8_probe_filter(
+                            num_heads=64, probe_slots=h64_wide_slots, num_neg_dirs=l,
+                            max_smem_tiles=compact_smem_tiles, sms=sms, splits=probe_splits,
+                            use_relu_trick=use_relu_trick, pdl=self.pdl, tile_mult=tile_mult_final,
+                        )
+                        for l in (1, 2)
+                    )
+                    wide_s1_cost = {24: 0.58, 28: 0.64, 32: 0.68}[h64_wide_slots]
+                    wide_owners = (wide_q, wide_w, wide_mode, wide_l1, wide_l2, wide_stats, *wide_planes)
+                    wide = dict(
+                        slots=h64_wide_slots,
+                        mode=wide_mode,
+                        l1=wide_l1,
+                        l2=wide_l2,
+                        stats=wide_stats,
+                        check=compact_stage(
+                            eval_w2_online_gate_dual_l_phase4a,
+                            q_fp8, w_2d, self.thresholds, self.starts, self.ends, k_fp8, ks_f, k_norm_buf,
+                            samp_ids_buf, gate_row_ids_buf, w2_tiles_256, wide_q, wide_w, guard_buf, scratch_buf, coeff_buf,
+                            cinv_hi_t_buf, cinv_lo_t_buf, cinv_f32_buf, metric_meta_buf,
+                            d_gate_mode, wide_l1, wide_l2, wide_mode, wide_stats, tmp_stats_l1, tmp_stats_l2,
+                            heads=heads, num_slots=h64_wide_slots, group_size=4,
+                            num_sample_groups=gate_sample_groups, num_sample_tiles=gate_sample_tiles,
+                            count_partials=gate_partials, use_relu_trick=use_relu_trick,
+                            margin=gate_margin, bypass_thresh=bypass_thresh,
+                            s1_cost_l1=wide_s1_cost, s1_cost_l2=wide_s1_cost, s2_mult=gate_s2_mult,
+                            sampled_planes=wide_planes,
+                            inherit_any=(d_gate_w2 if compact_w2 else None),
+                            inherit_l1=(d_gate_w2_l1 if compact_w2 else None),
+                            inherit_l2=(d_gate_w2_l2 if compact_w2 else None),
+                            inherit_stats=(d_gate_w2_stats if compact_w2 else None),
+                        ),
+                        choose=compact_stage(
+                            select_h64_wide,
+                            d_gate_mode, d_gate_w3_l1, d_gate_w3_l2, d_gate_stats,
+                            wide_mode, wide_l1, wide_l2, wide_stats,
+                            d_gate_f32, d_gate_w2,
+                            prim_cost=gate_s1_cost, wide_cost=wide_s1_cost, s2_cost=gate_s2_mult,
+                        ),
+                        prep=compact_stage(
+                            prepare_q_probe_phase4a,
+                            q_fp8, w_2d, self.thresholds, k_fp8, ks_f, samp_ids_buf, wide_l1,
+                            cinv_hi_t_buf, cinv_lo_t_buf, cinv_f32_buf, metric_meta_buf,
+                            alternate_l2_gate=wide_l2, num_slots=h64_wide_slots, num_neg_dirs=1,
+                            use_relu_trick=use_relu_trick,
+                            q_probe_out=wide_q, w_probe_out=wide_w, guard_out=guard_buf,
+                            scratch_out=scratch_buf, coeff_out=coeff_buf,
+                        ),
+                        probe_base=(kb, k_sn_buf, wide_q.view(torch.uint8).view(-1, 128), wide_w.view(-1), guard_buf),
+                        probes=tuple(zip(wide_fns, (wide_l1, wide_l2))),
+                    )
+
                 self._compact_surv_cnt = surv_cnt_buf
                 self._compact_bank_cap = surv_cap // num_surv_banks
                 self._compact_num_banks = num_surv_banks
                 self._compact_w2_enabled = compact_w2
                 self._compact_dual_l = dual_l_mode
+                self._compact_phase4a = use_phase4a
+                self._compact_h32_twotier = h32_twotier
                 self._compact_d_gate_w2 = d_gate_w2
                 self._compact_d_gate_w2_stats = d_gate_w2_stats
                 self._compact_d_gate_w3_l1 = d_gate_w3_l1
@@ -1816,6 +2861,7 @@ class RatchetTopK:
                     d_gate_stats, d_gate_w2_stats, tmp_stats_l1, tmp_stats_l2,
                     samp_ids_buf, gate_row_ids_buf, w1_tiles_256, w2_tiles_256, qp_u8_2d, wp_1d,
                     surv_ids_buf, surv_cnt_buf, next_qb_buf,
+                    *p4a_owners, *wide_owners,
                 )
 
                 w3_q, w3_w = qp_u8_2d, wp_1d
@@ -1830,17 +2876,127 @@ class RatchetTopK:
                         pack_h32_probe_slots, q_probe_buf, w_probe_buf, w3_q, w3_w,
                         d_gate_w3_l1, d_gate_w3_l2,
                     )
+
+                if use_phase4a and not use_h32_twotier:
+                    run_k_norm_stage = compact_stage(
+                        compute_k_scale_norm_metric,
+                        k_fp8, ks_f, c_hi_buf, c_lo_buf, metric_meta_buf,
+                        k_norm_out=k_norm_buf, k_sn_out=k_sn_buf,
+                        gate=d_gate_mode if heads == 32 else None,
+                    )
+                    run_w1_dual_gate_stage = compact_stage(
+                        eval_w2_online_gate_dual_l_phase4a,
+                        q_fp8, w_2d, self.thresholds, self.starts, self.ends,
+                        k_fp8, ks_f, k_norm_buf, samp_ids_buf, gate_row_ids_buf, w1_tiles_256,
+                        q_probe_buf, w_probe_buf, guard_buf, scratch_buf, coeff_buf,
+                        cinv_hi_t_buf, cinv_lo_t_buf, cinv_f32_buf, metric_meta_buf,
+                        d_gate_mode, d_gate_w2_l1, d_gate_w2_l2, d_gate_w2, d_gate_w2_stats,
+                        tmp_stats_l1, tmp_stats_l2,
+                        heads=heads, num_slots=probe_slots, group_size=4,
+                        num_sample_groups=gate_sample_groups, num_sample_tiles=gate_sample_tiles,
+                        count_partials=gate_partials,
+                        use_relu_trick=use_relu_trick, margin=gate_margin, bypass_thresh=bypass_thresh,
+                        s1_cost_l1=gate_s1_cost, s1_cost_l2=gate_s1_cost, s2_mult=gate_s2_mult,
+                        gate_f32_out=d_gate_w2_f32, sampled_planes=sampled_planes,
+                    )
+                    run_w2_dual_gate_stage = compact_stage(
+                        eval_w2_online_gate_dual_l_phase4a,
+                        q_fp8, w_2d, self.thresholds, self.starts, self.ends,
+                        k_fp8, ks_f, k_norm_buf, fit_samples, gate_row_ids_buf, w2_tiles_256,
+                        q_probe_buf, w_probe_buf, guard_buf, scratch_buf, coeff_buf,
+                        cinv_hi_t_buf, cinv_lo_t_buf, cinv_f32_buf, metric_meta_buf,
+                        d_gate_mode, d_gate_w3_l1, d_gate_w3_l2, d_gate_mode, d_gate_stats,
+                        tmp_stats_l1, tmp_stats_l2,
+                        heads=heads, num_slots=probe_slots, group_size=4,
+                        num_sample_groups=gate_sample_groups, num_sample_tiles=gate_sample_tiles,
+                        count_partials=gate_partials,
+                        use_relu_trick=use_relu_trick, margin=gate_margin, bypass_thresh=bypass_thresh,
+                        s1_cost_l1=gate_s1_cost, s1_cost_l2=gate_s1_cost, s2_mult=gate_s2_mult,
+                        gate_f32_out=d_gate_f32, sampled_planes=sampled_planes, reuse_samples=compact_w2,
+                        inherit_any=(d_gate_w2 if compact_w2 else None),
+                        inherit_l1=(d_gate_w2_l1 if compact_w2 else None),
+                        inherit_l2=(d_gate_w2_l2 if compact_w2 else None),
+                        inherit_stats=(d_gate_w2_stats if compact_w2 else None),
+                    )
+                    run_prep_w2_full_dual_stage = compact_stage(
+                        prepare_q_probe_phase4a,
+                        q_fp8, w_2d, self.thresholds, k_fp8, ks_f, samp_ids_buf, d_gate_w2_l1,
+                        cinv_hi_t_buf, cinv_lo_t_buf, cinv_f32_buf, metric_meta_buf,
+                        alternate_l2_gate=d_gate_w2_l2, num_slots=probe_slots, num_neg_dirs=1,
+                        use_relu_trick=use_relu_trick,
+                        q_probe_out=q_probe_buf, w_probe_out=w_probe_buf, guard_out=guard_buf,
+                        scratch_out=scratch_buf, coeff_out=coeff_buf,
+                    )
+                    run_prep_w3_full_dual_stage = compact_stage(
+                        prepare_q_probe_phase4a,
+                        q_fp8, w_2d, self.thresholds, k_fp8, ks_f, fit_samples, d_gate_w3_l1,
+                        cinv_hi_t_buf, cinv_lo_t_buf, cinv_f32_buf, metric_meta_buf,
+                        alternate_l2_gate=d_gate_w3_l2, num_slots=probe_slots, num_neg_dirs=1,
+                        use_relu_trick=use_relu_trick,
+                        q_probe_out=q_probe_buf, w_probe_out=w_probe_buf, guard_out=guard_buf,
+                        scratch_out=scratch_buf, coeff_out=coeff_buf,
+                        skip_if_gate_nonzero=(d_gate_w2 if compact_w2 else None),
+                    )
+                else:
+                    run_k_norm_stage = compact_stage(compute_k_scale_norm,
+                        k_fp8, ks_f, k_norm_out=k_norm_buf, k_sn_out=k_sn_buf,
+                        gate=d_gate_mode if heads == 32 else None
+                    )
+                    run_w1_dual_gate_stage = compact_stage(eval_w2_online_gate_dual_l,
+                        q_fp8, w_2d, self.thresholds, self.starts, self.ends,
+                        k_fp8, ks_f, k_norm_buf, samp_ids_buf, gate_row_ids_buf, w1_tiles_256,
+                        q_probe_buf, w_probe_buf, guard_buf, scratch_buf, coeff_buf,
+                        d_gate_mode, d_gate_w2_l1, d_gate_w2_l2, d_gate_w2, d_gate_w2_stats,
+                        tmp_stats_l1, tmp_stats_l2,
+                        heads=heads, num_slots=probe_slots, group_size=4,
+                        num_sample_groups=gate_sample_groups, num_sample_tiles=gate_sample_tiles,
+                        count_partials=gate_partials,
+                        use_relu_trick=use_relu_trick, margin=gate_margin, bypass_thresh=bypass_thresh,
+                        s1_cost_l1=gate_s1_cost, s1_cost_l2=gate_s1_cost, s2_mult=gate_s2_mult,
+                        gate_f32_out=d_gate_w2_f32, sampled_planes=sampled_planes,
+                    )
+                    run_w2_dual_gate_stage = compact_stage(eval_w2_online_gate_dual_l,
+                        q_fp8, w_2d, self.thresholds, self.starts, self.ends,
+                        k_fp8, ks_f, k_norm_buf, fit_samples, gate_row_ids_buf, w2_tiles_256,
+                        q_probe_buf, w_probe_buf, guard_buf, scratch_buf, coeff_buf,
+                        d_gate_mode, d_gate_w3_l1, d_gate_w3_l2, d_gate_mode, d_gate_stats,
+                        tmp_stats_l1, tmp_stats_l2,
+                        heads=heads, num_slots=probe_slots, group_size=4,
+                        num_sample_groups=gate_sample_groups, num_sample_tiles=gate_sample_tiles,
+                        count_partials=gate_partials,
+                        use_relu_trick=use_relu_trick, margin=gate_margin, bypass_thresh=bypass_thresh,
+                        s1_cost_l1=gate_s1_cost, s1_cost_l2=gate_s1_cost, s2_mult=gate_s2_mult,
+                        gate_f32_out=d_gate_f32, sampled_planes=sampled_planes, reuse_samples=compact_w2,
+                        inherit_any=(d_gate_w2 if compact_w2 else None),
+                        inherit_l1=(d_gate_w2_l1 if compact_w2 else None),
+                        inherit_l2=(d_gate_w2_l2 if compact_w2 else None),
+                        inherit_stats=(d_gate_w2_stats if compact_w2 else None),
+                    )
+                    run_prep_w2_full_dual_stage = compact_stage(prepare_q_probe,
+                        q_fp8, w_2d, self.thresholds, k_fp8, ks_f, samp_ids_buf, d_gate_w2_l1,
+                        alternate_l2_gate=d_gate_w2_l2, num_slots=probe_slots, num_neg_dirs=1, use_relu_trick=use_relu_trick,
+                        q_probe_out=q_probe_buf, w_probe_out=w_probe_buf, guard_out=guard_buf,
+                        scratch_out=scratch_buf, coeff_out=coeff_buf,
+                    )
+                    run_prep_w3_full_dual_stage = compact_stage(prepare_q_probe,
+                        q_fp8, w_2d, self.thresholds, k_fp8, ks_f, fit_samples, d_gate_w3_l1,
+                        alternate_l2_gate=d_gate_w3_l2, num_slots=probe_slots, num_neg_dirs=1, use_relu_trick=use_relu_trick,
+                        q_probe_out=q_probe_buf, w_probe_out=w_probe_buf, guard_out=guard_buf,
+                        scratch_out=scratch_buf, coeff_out=coeff_buf,
+                        skip_if_gate_nonzero=(d_gate_w2 if compact_w2 else None),
+                    )
+
                 compact_ctx = dict(
                     arch="twopass",
                     small=small,
+                    wide=wide,
+                    h32_twotier=h32_twotier,
+                    run_metric_fit=run_metric_fit,
                     pack_slots_stage=pack_slots_stage,
                     w3_probe_base=(kb, k_sn_buf, w3_q, w3_w, guard_buf),
                     compact_w2=compact_w2,
                     dual_l_mode=dual_l_mode,
-                    run_k_norm=compact_stage(compute_k_scale_norm,
-                        k_fp8, ks_f, k_norm_out=k_norm_buf, k_sn_out=k_sn_buf,
-                        gate=d_gate_mode if heads == 32 else None
-                    ),
+                    run_k_norm=run_k_norm_stage,
                     run_npos=compact_stage(check_npos_shortcircuit,
                         w_2d, d_gate_mode, d_gate_stats, max_pos_frac=npos_max_frac, heads=heads, num_slots=probe_slots
                     ),
@@ -1864,51 +3020,11 @@ class RatchetTopK:
                         scratch_out=scratch_buf, coeff_out=coeff_buf,
                         skip_if_gate_nonzero=(d_gate_w2 if compact_w2 else None),
                     ),
-                    # Dual-L layer-adaptive prep & gates (~92 us on 128 rows -> 0.53 ms full prep for winner only!)
-                    run_w1_dual_gate=compact_stage(eval_w2_online_gate_dual_l,
-                        q_fp8, w_2d, self.thresholds, self.starts, self.ends,
-                        k_fp8, ks_f, k_norm_buf, samp_ids_buf, gate_row_ids_buf, w1_tiles_256,
-                        q_probe_buf, w_probe_buf, guard_buf, scratch_buf, coeff_buf,
-                        d_gate_mode, d_gate_w2_l1, d_gate_w2_l2, d_gate_w2, d_gate_w2_stats,
-                        tmp_stats_l1, tmp_stats_l2,
-                        heads=heads, num_slots=probe_slots, group_size=4,
-                        num_sample_groups=gate_sample_groups, num_sample_tiles=gate_sample_tiles,
-                        count_partials=gate_partials,
-                        use_relu_trick=use_relu_trick, margin=gate_margin, bypass_thresh=bypass_thresh,
-                        s1_cost_l1=gate_s1_cost, s1_cost_l2=gate_s1_cost, s2_mult=gate_s2_mult,
-                        gate_f32_out=d_gate_w2_f32, sampled_planes=sampled_planes,
-                    ),
+                    run_w1_dual_gate=run_w1_dual_gate_stage,
                     retained_stage=retained_stage,
-                    run_w2_dual_gate=compact_stage(eval_w2_online_gate_dual_l,
-                        q_fp8, w_2d, self.thresholds, self.starts, self.ends,
-                        k_fp8, ks_f, k_norm_buf, fit_samples, gate_row_ids_buf, w2_tiles_256,
-                        q_probe_buf, w_probe_buf, guard_buf, scratch_buf, coeff_buf,
-                        d_gate_mode, d_gate_w3_l1, d_gate_w3_l2, d_gate_mode, d_gate_stats,
-                        tmp_stats_l1, tmp_stats_l2,
-                        heads=heads, num_slots=probe_slots, group_size=4,
-                        num_sample_groups=gate_sample_groups, num_sample_tiles=gate_sample_tiles,
-                        count_partials=gate_partials,
-                        use_relu_trick=use_relu_trick, margin=gate_margin, bypass_thresh=bypass_thresh,
-                        s1_cost_l1=gate_s1_cost, s1_cost_l2=gate_s1_cost, s2_mult=gate_s2_mult,
-                        gate_f32_out=d_gate_f32, sampled_planes=sampled_planes, reuse_samples=compact_w2,
-                        inherit_any=(d_gate_w2 if compact_w2 else None),
-                        inherit_l1=(d_gate_w2_l1 if compact_w2 else None),
-                        inherit_l2=(d_gate_w2_l2 if compact_w2 else None),
-                        inherit_stats=(d_gate_w2_stats if compact_w2 else None),
-                    ),
-                    run_prep_w2_full_dual=compact_stage(prepare_q_probe,
-                        q_fp8, w_2d, self.thresholds, k_fp8, ks_f, samp_ids_buf, d_gate_w2_l1,
-                        alternate_l2_gate=d_gate_w2_l2, num_slots=probe_slots, num_neg_dirs=1, use_relu_trick=use_relu_trick,
-                        q_probe_out=q_probe_buf, w_probe_out=w_probe_buf, guard_out=guard_buf,
-                        scratch_out=scratch_buf, coeff_out=coeff_buf,
-                    ),
-                    run_prep_w3_full_dual=compact_stage(prepare_q_probe,
-                        q_fp8, w_2d, self.thresholds, k_fp8, ks_f, fit_samples, d_gate_w3_l1,
-                        alternate_l2_gate=d_gate_w3_l2, num_slots=probe_slots, num_neg_dirs=1, use_relu_trick=use_relu_trick,
-                        q_probe_out=q_probe_buf, w_probe_out=w_probe_buf, guard_out=guard_buf,
-                        scratch_out=scratch_buf, coeff_out=coeff_buf,
-                        skip_if_gate_nonzero=(d_gate_w2 if compact_w2 else None),
-                    ),
+                    run_w2_dual_gate=run_w2_dual_gate_stage,
+                    run_prep_w2_full_dual=run_prep_w2_full_dual_stage,
+                    run_prep_w3_full_dual=run_prep_w3_full_dual_stage,
                     run_w1_gate=compact_stage(eval_w2_online_gate,
                         q_probe_buf, w_probe_buf, guard_buf, self.thresholds, self.starts, self.ends,
                         k_fp8, ks_f, k_norm_buf, w1_tiles_256, d_gate_mode, d_gate_w2_stats,
@@ -1959,10 +3075,19 @@ class RatchetTopK:
             ("setup", KernelLaunch(setup_fn, testing.JitArguments(*setup_args), self.thresholds)),
         ]
         if compact_ctx is not None:
-            prep_stages = ("npos_gate", "k_norm") if heads == 32 else ("k_norm", "npos_gate")
-            for name in prep_stages:
-                runner = compact_ctx["run_npos" if name == "npos_gate" else "run_k_norm"]
-                self.stages.append((name, runner))
+            if compact_ctx.get("h32_twotier") is not None:
+                tt = compact_ctx["h32_twotier"]
+                self.stages.append(("npos_gate", tt["run_npos_euc"]))
+                self.stages.append(("npos_gate_p4a", tt["run_npos_p4a"]))
+            elif compact_ctx.get("run_metric_fit") is not None:
+                self.stages.append(("npos_gate", compact_ctx["run_npos"]))
+                self.stages.append(("metric_fit", compact_ctx["run_metric_fit"]))
+                self.stages.append(("k_norm", compact_ctx["run_k_norm"]))
+            else:
+                prep_stages = ("npos_gate", "k_norm") if heads == 32 else ("k_norm", "npos_gate")
+                for name in prep_stages:
+                    runner = compact_ctx["run_npos" if name == "npos_gate" else "run_k_norm"]
+                    self.stages.append((name, runner))
         self.stages.extend([
             ("W0_K2", KernelLaunch(k2_w0_fn, testing.JitArguments(*k2_w0_args), self.buf_0)),
             ("W0_K3", KernelLaunch(k3_w0_fn, testing.JitArguments(*k3_w0_args), self.buf)),
@@ -2066,16 +3191,43 @@ class RatchetTopK:
                     self.stages.append(("w2_gate", compact_ctx["run_w2_gate"]))
                 elif compact_ctx.get("dual_l_mode", False):
                     small = compact_ctx.get("small")
-                    if small is not None:
+                    wide = compact_ctx.get("wide")
+                    tt = compact_ctx.get("h32_twotier")
+                    if tt is not None:
+                        retained_stage = compact_ctx.get("retained_stage")
+                        if retained_stage is not None:
+                            self.stages.append(("w2_gate_seed_ids", retained_stage))
+                        self.stages.append(("k_norm_euc", tt["run_k_norm_euc"]))
                         self.stages.append(("w2_gate_small", small["check"]))
-                    retained_stage = compact_ctx.get("retained_stage")
-                    if retained_stage is not None:
-                        self.stages.append(("w2_gate_seed_ids", retained_stage))
-                    self.stages.append(("w2_gate", compact_ctx["run_w2_dual_gate"]))
-                    if small is not None:
+                        self.stages.append(("w2_gate", compact_ctx["run_w2_dual_gate"]))
                         self.stages.append(("select_probe_width", small["choose"]))
                         self.stages.append(("q_probe_prep_small", small["prep"]))
-                    self.stages.append(("q_probe_prep_w3_full_dual", compact_ctx["run_prep_w3_full_dual"]))
+                        self.stages.append(("q_probe_prep_w3_full_dual", compact_ctx["run_prep_w3_full_dual"]))
+                        self.stages.append(("decide_p4a_upgrade", tt["run_decide_upgrade"]))
+                        self.stages.append(("metric_fit", compact_ctx["run_metric_fit"]))
+                        self.stages.append(("k_norm", tt["run_k_norm_p4a"]))
+                        self.stages.append(("w2_gate_small_p4a", tt["run_small_check_p4a"]))
+                        self.stages.append(("w2_gate_p4a", tt["run_w2_gate_p4a"]))
+                        self.stages.append(("select_probe_width_p4a", tt["run_select_p4a"]))
+                        self.stages.append(("commit_p4a_gates", tt["run_commit_p4a"]))
+                        self.stages.append(("q_probe_prep_small_p4a", tt["run_small_prep_p4a"]))
+                        self.stages.append(("q_probe_prep_w3_p4a", tt["run_prep_w3_p4a"]))
+                    else:
+                        if small is not None:
+                            self.stages.append(("w2_gate_small", small["check"]))
+                        if wide is not None:
+                            self.stages.append(("w2_gate_wide", wide["check"]))
+                        retained_stage = compact_ctx.get("retained_stage")
+                        if retained_stage is not None:
+                            self.stages.append(("w2_gate_seed_ids", retained_stage))
+                        self.stages.append(("w2_gate", compact_ctx["run_w2_dual_gate"]))
+                        if small is not None:
+                            self.stages.append(("select_probe_width", small["choose"]))
+                            self.stages.append(("q_probe_prep_small", small["prep"]))
+                        if wide is not None:
+                            self.stages.append(("select_probe_width_h64", wide["choose"]))
+                            self.stages.append(("q_probe_prep_wide", wide["prep"]))
+                        self.stages.append(("q_probe_prep_w3_full_dual", compact_ctx["run_prep_w3_full_dual"]))
                 elif compact_ctx.get("compact_w2", False):
                     # Reuse the 128 sampled rows already prepared before W2 (w2_gate uses live tau_W2!)
                     self.stages.append(("w2_gate", compact_ctx["run_w2_gate"]))
@@ -2118,6 +3270,13 @@ class RatchetTopK:
                                         small_fn, testing.JitArguments(*small["probe_base"],self.starts,self.ends,
                                         self._thresh_storage,ch,compact_ctx["surv_ids"],compact_ctx["surv_cnt"],
                                         small_gate,m,n),compact_ctx["surv_cnt"])))
+                            if compact_ctx.get("wide") is not None:
+                                wide = compact_ctx["wide"]
+                                for l, (wide_fn, wide_gate) in enumerate(wide["probes"], 1):
+                                    self.stages.append((f"W{wi}{sfx}_K2_probe_wide_l{l}", KernelLaunch(
+                                        wide_fn, testing.JitArguments(*wide["probe_base"], self.starts, self.ends,
+                                        self._thresh_storage, ch, compact_ctx["surv_ids"], compact_ctx["surv_cnt"],
+                                        wide_gate, m, n), compact_ctx["surv_cnt"])))
                             self.stages.append((
                                 f"W{wi}{sfx}_K2_probe_l1",
                                 KernelLaunch(
@@ -2260,18 +3419,73 @@ class RatchetTopK:
         if graph is not None:
             names = [name for name, _ in self.stages]
             last = f"W{len(self.waves) - 1}"
-            start = min(idx for idx, name in enumerate(names) if name.startswith("w2_gate"))
             stop = names.index(last + "_K3")
-            norm = self.stages[names.index("k_norm")][1]
+            tt = getattr(self, "_compact_h32_twotier", None)
+            if tt is not None:
+                # Two-Tier Euclid-First CUDA Graph Conditional Routing for H=32 (minimal 3 conditional nodes):
+                #   Cond 1 (Euclid): k_norm + seed + gate + prep (zero metric_fit on Kimi L47/L91, GLM-5.3!)
+                #   Cond 2 (Phase 4A): seed + metric_fit + metric k_norm + gate + prep (runs ONLY if Euclid needs upgrade!)
+                #   Cond 3 (Shared W3): pack + probe + gather iff either Tier 1 or Tier 2 activated!
+                idx_seed = names.index("w2_gate_seed_ids")
+                idx_euc0 = names.index("k_norm_euc")
+                idx_dec = names.index("decide_p4a_upgrade")
+                idx_p4a0 = names.index("metric_fit")
+                idx_w3 = names.index("w3_pack_slots")
+                for _, stage in self.stages[:idx_seed]:
+                    stage.run(candidate_k_block_ids)
+                # Reset live gate flags cleanly for every graph replay
+                self._thresh_storage[self._dense_gate_offset : self._dense_gate_offset + 1].zero_()
+                self._compact_d_gate_stats[:2].zero_()
+                tt["small_mode"].zero_()
+                tt["small_l1"].zero_()
+                tt["small_l2"].zero_()
+                tt["large_only"].zero_()
+                self._compact_d_gate_w3_l1.zero_()
+                self._compact_d_gate_w3_l2.zero_()
+                # Cond 1: Tier-1 fast Euclid (seed + k_norm + dual-L gate + full prep) iff n_pos <= 0.65
+                graph.begin_capture_to_if_node((self._compact_d_gate_mode != 0).reshape(()))
+                try:
+                    self.stages[idx_seed][1].run(candidate_k_block_ids)
+                    for _, stage in self.stages[idx_euc0:idx_dec]:
+                        stage.run(candidate_k_block_ids)
+                finally:
+                    graph.end_capture_to_conditional_node()
+                # 1-thread upgrade decision (sets d_need_p4a = 1 iff n_pos<=0.78 and (euc bypassed or p_hat>=4.5%))
+                self.stages[idx_dec][1].run(candidate_k_block_ids)
+                # Cond 2: Tier-2 Phase 4A (seed + metric_fit + metric k_norm + gate + prep) iff d_need_p4a != 0
+                graph.begin_capture_to_if_node((tt["d_need_p4a"] != 0).reshape(()))
+                try:
+                    self.stages[idx_seed][1].run(candidate_k_block_ids)
+                    for _, stage in self.stages[idx_p4a0:idx_w3]:
+                        stage.run(candidate_k_block_ids)
+                finally:
+                    graph.end_capture_to_conditional_node()
+                # Cond 3: Shared W3 probe + gather iff either Tier 1 or Tier 2 activated!
+                graph.begin_capture_to_if_node((self._compact_d_gate_mode != 0).reshape(()))
+                try:
+                    for name, stage in self.stages[idx_w3:stop]:
+                        if not name.endswith("_K2_dense_fb"):
+                            stage.run(candidate_k_block_ids)
+                finally:
+                    graph.end_capture_to_conditional_node()
+                for name, stage in self.stages[idx_w3:stop]:
+                    if name.endswith("_K2_dense_fb"):
+                        stage.run(candidate_k_block_ids)
+                for _, stage in self.stages[stop:]:
+                    stage.run(candidate_k_block_ids)
+                return self.output
+            start = min(idx for idx, name in enumerate(names) if name.startswith("w2_gate"))
+            cond_prep = [self.stages[i][1] for i, name in enumerate(names) if name in ("metric_fit", "k_norm")]
             for name, stage in self.stages[:start]:
-                if name != "k_norm":
+                if name not in ("metric_fit", "k_norm"):
                     stage.run(candidate_k_block_ids)
             # n_pos can bypass the complete group, even after an active replay.
             self._thresh_storage[self._dense_gate_offset:self._dense_gate_offset+1].zero_()
             self._compact_d_gate_stats[:2].zero_()
             graph.begin_capture_to_if_node((self._compact_d_gate_mode != 0).reshape(()))
             try:
-                norm.run(candidate_k_block_ids)
+                for pstage in cond_prep:
+                    pstage.run(candidate_k_block_ids)
                 for name, stage in self.stages[start:stop]:
                     if not name.endswith("_K2_dense_fb"):
                         stage.run(candidate_k_block_ids)
@@ -2284,6 +3498,16 @@ class RatchetTopK:
             for _, stage in self.stages[stop:]:
                 stage.run(candidate_k_block_ids)
             return self.output
+        if getattr(self, "_compact_h32_twotier", None) is not None:
+            tt = self._compact_h32_twotier
+            self._thresh_storage[self._dense_gate_offset : self._dense_gate_offset + 1].zero_()
+            self._compact_d_gate_stats[:2].zero_()
+            tt["small_mode"].zero_()
+            tt["small_l1"].zero_()
+            tt["small_l2"].zero_()
+            tt["large_only"].zero_()
+            self._compact_d_gate_w3_l1.zero_()
+            self._compact_d_gate_w3_l2.zero_()
         for _, stage in self.stages:
             stage.run(candidate_k_block_ids)
         return self.output

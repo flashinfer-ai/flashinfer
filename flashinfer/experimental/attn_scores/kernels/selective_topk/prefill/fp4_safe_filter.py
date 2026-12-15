@@ -194,6 +194,7 @@ class FP4PrefillMQALogitsKernel:
         ratchet_init_cursor: int = 0,
         ratchet_strict_gt: bool = False,
         ratchet_w0_dense: bool = False,
+        ratchet_dense_gate_offset: int = 0,
     ):
         # Static FP4 invariants imposed by the TMEM and SMEM layouts below.
         self.bank_local_candidates = bool(bank_local_candidates)
@@ -212,6 +213,7 @@ class FP4PrefillMQALogitsKernel:
         self.ratchet_init_cursor = int(ratchet_init_cursor)
         self.ratchet_strict_gt = bool(ratchet_strict_gt)
         self.ratchet_w0_dense = bool(ratchet_w0_dense)
+        self.ratchet_dense_gate_offset = int(ratchet_dense_gate_offset)
         assert input_dtype in (cutlass.Float4E2M1FN, cutlass.Float8E4M3FN)
         self.input_dtype = input_dtype
         self.native_lowp = bool(native_bf16 or native_fp16)
@@ -825,6 +827,8 @@ class FP4PrefillMQALogitsKernel:
                         counts[row] = 0
             cute.arch.barrier(barrier_id=14, number_of_threads=self.threads_per_cta)
         work = cutlass.Boolean(True)
+        if cutlass.const_expr(self.ratchet_dense_gate_offset > 0):
+            work = thresholds[self.ratchet_dense_gate_offset] == cutlass.Float32(0.0)
         if cutlass.const_expr(self.mode == "recover"):
             work = cutlass.Boolean(False)
             for offset in cutlass.range_constexpr(self.block_q):
