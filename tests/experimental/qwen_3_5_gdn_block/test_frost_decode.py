@@ -130,6 +130,20 @@ def test_decode_fp32_params_and_dim_first_conv_pool(frost_device):
     _check(case, q, y, ssm, conv)
 
 
+def test_decode_out_bf16_next_to_fp8_out(frost_device):
+    """The deprecated ``out_bf16``: one call writes the FP8 ``out`` and the BF16 normed value."""
+    rows = 4
+    case = make_case(rows, 1, seed=13, device=frost_device, form="decode")
+    ssm, conv = case.ssm_state.clone(), case.conv_state.clone()
+    q, y = _outputs(rows, frost_device)
+    ret = qwen_3_5_gdn_block_decode(
+        **_tensors(case, ssm, conv), geometry=GEOMETRY, out=q, out_bf16=y
+    )
+    assert ret is q
+    torch.cuda.synchronize()
+    _check(case, q, y, ssm, conv)
+
+
 def test_decode_cuda_graph_replay_matches_eager(frost_device):
     rows = 4
     case = make_case(rows, 1, seed=11, device=frost_device, form="decode")

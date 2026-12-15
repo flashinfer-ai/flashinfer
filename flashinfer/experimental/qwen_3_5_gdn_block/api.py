@@ -88,9 +88,10 @@ class Qwen35GdnInputs:
     """One call's tensors after :func:`bind_inputs` checked them against the plan's spec: what a runner reads.
 
     ``out`` is always a tensor (the caller's or the plan's FP8 buffer): BF16 (the normed value y) or FP8 E4M3 (y /
-    ``out_scale``); ``out_scale`` is ``None`` for a BF16 ``out``. ``cu_seqlens`` / ``num_accepted_tokens`` are set on
-    ``verify`` only. A ``ba_input`` plan's inputs carry ``ba`` and ``hidden`` / ``ba_weight`` are ``None``; any other
-    plan's the reverse.
+    ``out_scale``); ``out_scale`` is ``None`` for a BF16 ``out``. ``out_bf16`` (deprecated) is ``None`` unless the
+    caller also asked for the BF16 normed value next to an FP8 ``out``. ``cu_seqlens`` / ``num_accepted_tokens`` are
+    set on ``verify`` only. A ``ba_input`` plan's inputs carry ``ba`` and ``hidden`` / ``ba_weight`` are ``None``; any
+    other plan's the reverse.
     """
 
     qkv: torch.Tensor
@@ -106,6 +107,7 @@ class Qwen35GdnInputs:
     conv_state: torch.Tensor
     conv_weight: torch.Tensor
     out: torch.Tensor
+    out_bf16: Optional[torch.Tensor] = None
     cu_seqlens: Optional[torch.Tensor] = None
     num_accepted_tokens: Optional[torch.Tensor] = None
     ba: Optional[torch.Tensor] = None
@@ -117,8 +119,9 @@ class Qwen35GdnRunner(Protocol):
     ``prepare(inputs)`` runs before every eager ``run`` and never under CUDA-graph capture: compile or specialize for
     this binding (strides, pointers' alignment); cheap when already done. It raises ``NotImplementedError`` for a
     binding the backend does not serve. ``run(inputs)`` launches on the current stream, writes ``inputs.out`` (BF16 or
-    FP8, the only output a caller sees) and updates ``conv_state`` / ``ssm_state`` in place; it must be capturable once
-    ``prepare`` saw an equivalent binding, and raise ``RuntimeError`` under capture otherwise.
+    FP8) and, when set, ``inputs.out_bf16`` (a backend that writes one output raises ``NotImplementedError`` for it),
+    and updates ``conv_state`` / ``ssm_state`` in place; it must be capturable once ``prepare`` saw an equivalent
+    binding, and raise ``RuntimeError`` under capture otherwise.
     """
 
     def prepare(self, inputs: Qwen35GdnInputs) -> None: ...
@@ -126,7 +129,8 @@ class Qwen35GdnRunner(Protocol):
     def run(self, inputs: Qwen35GdnInputs) -> None: ...
 
 
-# support_fn(device, geometry, form, requests, tokens_per_request), plus ba_input=True for a ba_input plan
+# support_fn(device, geometry, form, requests, tokens_per_request), plus ba_input=True for a ba_input plan of a
+# backend registered with ba_input=True
 SupportFn = Callable[..., Optional[Qwen35GdnDecline]]
 BuildFn = Callable[[Qwen35GdnPlanSpec], Qwen35GdnRunner]
 
@@ -137,16 +141,18 @@ class Qwen35GdnBackend:
 
     ``support_fn(device, geometry, form, requests, tokens_per_request)`` returns ``None`` when served, else a
     :class:`~flashinfer.experimental.qwen_3_5_gdn_block.support.Qwen35GdnDecline`; ``requests`` /
-    ``tokens_per_request`` are ``None`` when the caller asks without a step shape. For a plan that takes b and a
-    precomputed it is called with the keyword ``ba_input=True``; a support function without a ``ba_input`` parameter
-    (or ``**kwargs``) does not serve such plans. It must be cheap, must not import kernels, and should not raise.
-    ``build_fn(spec)`` returns the plan's :class:`Qwen35GdnRunner`; it runs outside CUDA-graph capture, after
-    ``support_fn`` admitted the spec, and may compile and allocate.
+    ``tokens_per_request`` are ``None`` when the caller asks without a step shape. It must be cheap, must not import
+    kernels, and should not raise. ``build_fn(spec)`` returns the plan's :class:`Qwen35GdnRunner`; it runs outside
+    CUDA-graph capture, after ``support_fn`` admitted the spec, and may compile and allocate. ``ba_input``: whether
+    the backend serves plans that take b and a precomputed; for such a plan ``support_fn`` is called with the keyword
+    ``ba_input=True``, and a backend registered without the capability declines it (kind ``"form"``) without being
+    asked.
     """
 
     name: str
     support_fn: SupportFn
     build_fn: BuildFn
+    ba_input: bool = False
 
 
 _BACKENDS: Dict[str, Qwen35GdnBackend] = {}
@@ -154,21 +160,29 @@ _BACKENDS_LOCK = threading.Lock()
 
 
 def register_backend(
-    name: str, support_fn: SupportFn, build_fn: BuildFn, *, replace: bool = False
+    name: str,
+    support_fn: SupportFn,
+    build_fn: BuildFn,
+    *,
+    replace: bool = False,
+    ba_input: bool = False,
 ) -> None:
-    """Register a backend under ``name`` (see :class:`Qwen35GdnBackend` for the two callables' contract).
+    """Register a backend under ``name`` (see :class:`Qwen35GdnBackend` for the two callables' contract);
+    ``ba_input=True`` declares that it serves plans that take b and a precomputed.
 
     Re-registering a name needs ``replace=True``, which also drops that backend's cached plans."""
     if not isinstance(name, str) or not name:
         raise ValueError(f"backend name must be a non-empty str, got {name!r}")
     if not callable(support_fn) or not callable(build_fn):
         raise ValueError("support_fn and build_fn must be callable")
+    if not isinstance(ba_input, bool):
+        raise ValueError(f"ba_input must be a bool, got {ba_input!r}")
     with _BACKENDS_LOCK:
         if name in _BACKENDS and not replace:
             raise ValueError(
                 f"a Qwen 3.5 GDN block backend named {name!r} is already registered; pass replace=True"
             )
-        _BACKENDS[name] = Qwen35GdnBackend(name, support_fn, build_fn)
+        _BACKENDS[name] = Qwen35GdnBackend(name, support_fn, build_fn, ba_input)
     _drop_backend_plans(name)
 
 
@@ -288,6 +302,7 @@ def bind_inputs(
     out,
     cu_seqlens=None,
     num_accepted_tokens=None,
+    out_bf16=None,
     ba=None,
 ) -> Qwen35GdnInputs:
     """Check one call's tensors against ``spec`` (typed ``ValueError`` naming the operand); see the README for the
@@ -340,6 +355,12 @@ def bind_inputs(
                 "an FP8 out needs out_scale, a one-element float32 tensor (the static FP8 output scale)"
             )
         out_scale = _tensor(out_scale, "out_scale", tuple(out_scale.shape), f32, dev)
+    if out_bf16 is not None:
+        if out.dtype != torch.float8_e4m3fn:
+            _fail(
+                "out_bf16 receives the BF16 normed value next to an FP8 out; a BF16 out already is that value"
+            )
+        out_bf16 = _tensor(out_bf16, "out_bf16", (rows, hv, dv), bf16, dev)
     conv_weight = _tensor(
         conv_weight, "conv_weight", (g.conv_dim, g.conv_kernel), bf16, dev
     )
@@ -399,6 +420,7 @@ def bind_inputs(
         conv_state=conv_state,
         conv_weight=conv_weight,
         out=out,
+        out_bf16=out_bf16,
         cu_seqlens=cu_seqlens,
         num_accepted_tokens=num_accepted_tokens,
         ba=ba,
@@ -412,7 +434,7 @@ class Qwen35GdnPlan:
     """One backend bound to one step shape (:attr:`spec`). Built by :func:`prepare` (or the functional entries' LRU).
 
     Runs of one plan must be ordered on one stream: the plan's default output and the runner's buffers (FROST: the
-    per-request conv-reader tickets) are reused by every run.
+    per-request conv-reader tickets; cutedsl: the q / k history tickets) are reused by every run.
     """
 
     def __init__(self, spec: Qwen35GdnPlanSpec, runner: Qwen35GdnRunner):
@@ -454,11 +476,13 @@ class Qwen35GdnPlan:
         cu_seqlens: Optional[torch.Tensor] = None,
         num_accepted_tokens: Optional[torch.Tensor] = None,
         out: Optional[torch.Tensor] = None,
+        out_bf16: Optional[torch.Tensor] = None,
         ba: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Run one step on the current stream; returns the output: ``out`` (BF16 y, or FP8 E4M3 y / ``out_scale``), or
         the plan's own FP8 buffer when ``out`` is None (overwritten by the next run). ``out_scale`` is required for an
-        FP8 output and unused for a BF16 one. The plan's device must be the current CUDA device. A ``ba_input`` plan
+        FP8 output and unused for a BF16 one. ``out_bf16`` (deprecated, prefer a BF16 ``out``) also receives the BF16
+        normed value next to an FP8 output. The plan's device must be the current CUDA device. A ``ba_input`` plan
         takes ``ba`` in place of ``hidden`` and ``ba_weight``."""
         dev = self.spec.device
         if dev.type == "cuda" and torch.cuda.current_device() != dev.index:
@@ -483,6 +507,7 @@ class Qwen35GdnPlan:
             cu_seqlens=cu_seqlens,
             num_accepted_tokens=num_accepted_tokens,
             out=self._out if out is None else out,
+            out_bf16=out_bf16,
             ba=ba,
         )
         if _capturing():
@@ -604,6 +629,10 @@ def cached_plan(
 ) -> Qwen35GdnPlan:
     """The functional entries' plan: an LRU of :data:`PLAN_CACHE_SIZE` plans keyed on the spec. Under CUDA-graph capture
     only a cached plan is served (and then retained past its eviction); a cold one raises ``RuntimeError``."""
+    if not isinstance(
+        ba_input, bool
+    ):  # before the lookup: 1 == True would find a ba_input plan
+        _fail(f"ba_input must be a bool, got {ba_input!r}")
     dev = _device_of(device)
     capturing = _capturing()
     try:
@@ -723,6 +752,7 @@ def decode(
     geometry,
     backend=None,
     out=None,
+    out_bf16=None,
     plan=None,
     ba=None,
 ):
@@ -762,6 +792,7 @@ def decode(
         conv_state=conv_state,
         conv_weight=conv_weight,
         out=out,
+        out_bf16=out_bf16,
         ba=ba,
     )
 
@@ -785,6 +816,7 @@ def verify(
     geometry,
     backend=None,
     out=None,
+    out_bf16=None,
     plan=None,
 ):
     """See :func:`flashinfer.qwen_3_5_gdn_block.qwen_3_5_gdn_block_verify`."""
@@ -822,6 +854,7 @@ def verify(
         conv_state=conv_state,
         conv_weight=conv_weight,
         out=out,
+        out_bf16=out_bf16,
     )
 
 
@@ -843,4 +876,4 @@ def _build_cutedsl(spec: Qwen35GdnPlanSpec) -> Qwen35GdnRunner:
     return build(spec)
 
 
-register_backend("cutedsl", _cutedsl_admission.support, _build_cutedsl)
+register_backend("cutedsl", _cutedsl_admission.support, _build_cutedsl, ba_input=True)

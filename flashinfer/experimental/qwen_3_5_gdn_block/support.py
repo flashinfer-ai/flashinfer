@@ -10,7 +10,6 @@ errors), so a shape the probe advertises is one ``prepare`` accepts.
 
 from __future__ import annotations
 
-import inspect
 from dataclasses import dataclass
 from typing import Optional, Tuple
 
@@ -150,15 +149,6 @@ def _count_decline(name: str, value) -> Optional[Qwen35GdnDecline]:
     return None
 
 
-def _takes_ba_input(support_fn) -> bool:
-    """Whether a backend's support function has a ``ba_input`` parameter (or ``**kwargs``)."""
-    try:
-        parameters = inspect.signature(support_fn).parameters.values()
-    except (TypeError, ValueError):
-        return False
-    return any(p.name == "ba_input" or p.kind == p.VAR_KEYWORD for p in parameters)
-
-
 def check_decline(
     device,
     geometry,
@@ -205,11 +195,10 @@ def check_decline(
         )
     if form == "decode":
         tokens_per_request = 1
-    if ba_input and not _takes_ba_input(entry.support_fn):
+    if ba_input and not entry.ba_input:
         return Qwen35GdnDecline(
             "form",
-            f"the {backend!r} backend does not take b and a precomputed (its support function has no ba_input "
-            "parameter)",
+            f"the {backend!r} backend does not take b and a precomputed (registered without ba_input=True)",
         )
     try:
         if ba_input:

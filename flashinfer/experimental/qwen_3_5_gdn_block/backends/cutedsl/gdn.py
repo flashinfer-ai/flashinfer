@@ -9,7 +9,8 @@ Per token and V head (the block's semantics, ``README.md``): BA projection ``ba 
 conv1d + SiLU of the q / k / v channels (conv state updated in place), q / k L2 norm (q times 1/sqrt(128)), the gated
 delta rule on the FP32 SSM state (updated in place), gated RMSNorm of the BF16 core output with SiLU(z) or sigmoid(z)
 (``KernelConfig.sigmoid_gate``), and one output: the BF16 normed value y, or its static FP8 E4M3 quantization (the
-element type of ``out``). A token whose slot is <= 0 is padding: zero output, no state read or written.
+element type of ``out``). A token whose slot is <= 0 is padding: zero output, no state written (direct state and pair
+tiles load slot 0's tiles for it and discard them; the other paths read no state for it).
 
 Geometry: 16 K heads, head dims 128, conv kernel 4; ``num_heads_v`` = 16 R V heads with R = 2 (32 V heads,
 Qwen3.6-35B-A3B and Qwen4-35B-A3B) or R = 3 (48 V heads, Qwen3.8-27B); the BA-projection kernel: ``d_model`` any
@@ -2621,7 +2622,9 @@ class CuteDslGdn:
     """Host side of the BA-projection kernel for one geometry and output gate (``sigmoid_gate``): compiles per binding
     (conv / state strides, parameter dtypes, output dtype) and launches on the current stream. ``compile`` and
     ``__call__`` take the block's operands in the block's order, with b and a given as ``hidden, ba_weight``; ``out``
-    is ``[batch_size, num_heads_v, 128]`` BF16 (y) or FP8 E4M3 (y / ``out_scale``; ``out_scale`` is unused for BF16)."""
+    is ``[batch_size, num_heads_v, 128]`` BF16 (y) or FP8 E4M3 (y / ``out_scale``; ``out_scale`` is unused for BF16).
+    ``tickets`` is the caller's ``[TICKETS]`` int32 q / k history ticket array, zero before its first launch and left
+    zero by each launch; launches that may overlap (other streams) need separate arrays."""
 
     launcher = staticmethod(run_cutedsl_gdn)
 
@@ -2659,8 +2662,6 @@ class CuteDslGdn:
         self.direct_state = False
         self.pair_tiles = False
         self.compiled: dict = {}
-        # q / k history tickets: 0 between launches (each launch takes exactly R per live (token, qk_head))
-        self.tickets = torch.zeros(TICKETS, dtype=torch.int32, device=device)
 
     def token_qk_head_claims(self, batch_size: int) -> int:
         return token_qk_head_claim_count(
@@ -2723,6 +2724,7 @@ class CuteDslGdn:
         norm_weight,
         out_scale,
         out,
+        tickets,
     ):
         batch_size = qkv.shape[0]
         hv = self.num_heads_v
@@ -2753,7 +2755,7 @@ class CuteDslGdn:
             from_dlpack(norm_weight, assumed_align=4),
             scale_view,
             out_view,
-            from_dlpack(self.tickets, assumed_align=16),
+            from_dlpack(tickets, assumed_align=16),
         )
 
     def _kernel_config(self, batch_size, conv_state, ssm_state) -> KernelConfig:
@@ -2796,6 +2798,7 @@ class CuteDslGdn:
         norm_weight,
         out_scale,
         out,
+        tickets,
     ):
         batch_size = qkv.shape[0]
         key = self.key(
@@ -2818,6 +2821,7 @@ class CuteDslGdn:
             norm_weight,
             out_scale,
             out,
+            tickets,
         )
         stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
         self.compiled[key] = cute.compile(
@@ -2845,6 +2849,7 @@ class CuteDslGdn:
         norm_weight,
         out_scale,
         out,
+        tickets,
     ):
         batch_size = qkv.shape[0]
         assert batch_size <= MAX_TOKENS
@@ -2875,6 +2880,7 @@ class CuteDslGdn:
             norm_weight,
             out_scale,
             out,
+            tickets,
         )
         stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
         compiled(
@@ -2905,6 +2911,7 @@ class CuteDslGdn:
         norm_weight,
         out_scale,
         out,
+        tickets,
     ):
         self._compile(
             qkv,
@@ -2919,6 +2926,7 @@ class CuteDslGdn:
             norm_weight,
             out_scale,
             out,
+            tickets,
         )
 
     def __call__(
@@ -2936,6 +2944,7 @@ class CuteDslGdn:
         norm_weight,
         out_scale,
         out,
+        tickets,
     ):
         self._launch(
             qkv,
@@ -2950,6 +2959,7 @@ class CuteDslGdn:
             norm_weight,
             out_scale,
             out,
+            tickets,
         )
 
 
@@ -3009,6 +3019,7 @@ class CuteDslGdnBaInput(CuteDslGdn):
         norm_weight,
         out_scale,
         out,
+        tickets,
     ):
         self._compile(
             qkv,
@@ -3023,6 +3034,7 @@ class CuteDslGdnBaInput(CuteDslGdn):
             norm_weight,
             out_scale,
             out,
+            tickets,
         )
 
     def __call__(  # type: ignore[override]
@@ -3039,6 +3051,7 @@ class CuteDslGdnBaInput(CuteDslGdn):
         norm_weight,
         out_scale,
         out,
+        tickets,
     ):
         self._launch(
             qkv,
@@ -3053,4 +3066,5 @@ class CuteDslGdnBaInput(CuteDslGdn):
             norm_weight,
             out_scale,
             out,
+            tickets,
         )

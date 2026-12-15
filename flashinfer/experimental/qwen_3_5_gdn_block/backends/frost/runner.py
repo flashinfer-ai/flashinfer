@@ -4,9 +4,10 @@
 ``FrostGdnVerify`` (verify, per-token state layout: ``journal=False``).
 
 The wrappers compile per binding (their ``key``: step shape, strides, launch policy) and own their output buffers per
-row count. The kernels write both an FP8 and a BF16 output: before each launch a runner binds the caller's one output
+row count. The kernels write both an FP8 and a BF16 output: before each launch a runner binds the caller's output
 (FP8 or BF16) into the wrapper's output slot of that type and its own scratch buffer into the other (with a unit scale
-when the caller's output is BF16, which has no scale). Runners share the compiled kernels with every runner whose
+when the caller's output is BF16, which has no scale), or, next to an FP8 output, the caller's deprecated
+``out_bf16`` into the BF16 slot. Runners share the compiled kernels with every runner whose
 wrapper compiles the same code: the wrappers' keys leave out the device, ``eps`` and the parameter dtypes, so those
 key the shared table.
 """
@@ -46,11 +47,15 @@ class _Outputs:
         return self.unit_scale if x.out_scale is None else x.out_scale
 
     def bind(self, x: Qwen35GdnInputs) -> None:
-        """The caller's output into its slot, scratch into the other."""
+        """The caller's output into its slot; the other slot gets ``out_bf16`` when set (FP8 ``out`` only), else
+        scratch."""
         if x.out.dtype == torch.bfloat16:
             self.buffers["qout"], self.buffers["out"] = self.scratch_fp8, x.out
         else:
-            self.buffers["qout"], self.buffers["out"] = x.out, self.scratch_bf16
+            self.buffers["qout"] = x.out
+            self.buffers["out"] = (
+                self.scratch_bf16 if x.out_bf16 is None else x.out_bf16
+            )
 
 
 def _not_compiled(form: str) -> RuntimeError:

@@ -5,7 +5,8 @@
 
 Both compile per binding (conv / SSM pool strides, parameter dtypes, the output dtype: BF16 or FP8) and launch with the
 batch size as a runtime value; plans of one device, epsilon, output gate, geometry and input form share one instance
-and its compiled kernels.
+and its compiled kernels. Each runner (each plan) owns its q / k history tickets, so runs of different plans may
+overlap on different streams.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ from .gdn import (
     NUM_HEADS_QK,
     CONV_WIDTH,
     BA_STEP_ELEMENTS,
+    TICKETS,
     CuteDslGdn,
     CuteDslGdnBaInput,
 )
@@ -59,9 +61,21 @@ class CuteDslDecodeRunner:
     def __init__(self, spec: Qwen35GdnPlanSpec):
         self.spec = spec
         self.kernel = _kernel(spec)
+        # this plan's q / k history tickets: 0 between its runs (each run takes exactly R per live (token, qk_head))
+        self.tickets = torch.zeros(TICKETS, dtype=torch.int32, device=spec.device)
 
     def _args(self, x: Qwen35GdnInputs) -> tuple:
+        if x.out_bf16 is not None:
+            raise NotImplementedError(
+                "cutedsl writes one output: pass a BF16 out for the normed value instead of out_bf16"
+            )
         ba_operands = (x.ba,) if self.spec.ba_input else (x.hidden, x.ba_weight)
+        for name, operand in (("qkv", x.qkv), ("z", x.z), ("ba", x.ba)):
+            # a broadcast row (stride 0) would compile under the key of a dense binding
+            if operand is not None and operand.stride(0) == 0:
+                raise NotImplementedError(
+                    f"cutedsl: {name} needs a nonzero row stride, got strides {list(operand.stride())}"
+                )
         return (
             x.qkv,
             x.z,
@@ -75,6 +89,7 @@ class CuteDslDecodeRunner:
             x.norm_weight,
             x.out_scale,
             x.out,
+            self.tickets,
         )
 
     def prepare(self, inputs: Qwen35GdnInputs) -> None:

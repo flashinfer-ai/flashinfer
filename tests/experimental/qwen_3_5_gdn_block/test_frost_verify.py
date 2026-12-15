@@ -126,6 +126,21 @@ def test_verify_matches_reference(frost_device, requests, T, sm_policy):
     )
 
 
+def test_verify_out_bf16_next_to_fp8_out(frost_device):
+    """The deprecated ``out_bf16``: one call writes the FP8 ``out`` and the BF16 normed value."""
+    requests, T = 2, 4
+    rows = requests * T
+    case = make_case(requests, T, seed=9, device=frost_device, form="verify")
+    ssm, conv = case.ssm_state.clone(), case.conv_state.clone()
+    q, y = _outputs(rows, frost_device)
+    ret = qwen_3_5_gdn_block_verify(
+        **_tensors(case, ssm, conv), geometry=GEOMETRY, out=q, out_bf16=y
+    )
+    assert ret is q
+    torch.cuda.synchronize()
+    _check(case, q, y, ssm, conv)
+
+
 def test_verify_cuda_graph_replay_matches_eager(frost_device):
     requests, T = 2, 4
     rows = requests * T

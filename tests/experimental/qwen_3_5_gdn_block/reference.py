@@ -98,7 +98,8 @@ def make_case(
     g=QWEN38_27B,
 ) -> Case:
     """Small-magnitude random inputs at geometry ``g``; ``requests * tokens`` rows, distinct live slots, the last
-    request (row, for decode) a padding one when there are several. ``qkv`` / ``z`` are strided views of one QKVZ
+    request (row, for decode) a padding one (slot 0) when there are several, and for decode from three rows on the
+    middle row one too (slot -1, a serving stack's pad id). ``qkv`` / ``z`` are strided views of one QKVZ
     projection output, as a serving stack holds them. ``conv_dim_first`` stores the conv pool ``[slots, C, L]``
     instead of channel-innermost ``[slots, L, C]``."""
     torch.manual_seed(seed)
@@ -125,6 +126,8 @@ def make_case(
         idx = idx.view(requests, tokens)
     if requests > 1:
         idx[-1] = 0
+    if form == "decode" and rows >= 3:
+        idx[rows // 2] = -1
     a_dt, dt_dt, w_dt = param_dtypes
     case = Case(
         qkv=qkvz[:, :c],

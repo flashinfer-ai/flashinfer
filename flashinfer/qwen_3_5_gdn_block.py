@@ -191,6 +191,7 @@ def qwen_3_5_gdn_block_decode(
     geometry: "Qwen35GdnGeometry",
     backend: Optional[str] = None,
     out: Optional[torch.Tensor] = None,
+    out_bf16: Optional[torch.Tensor] = None,
     plan: Optional["Qwen35GdnPlan"] = None,
     ba: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
@@ -198,7 +199,7 @@ def qwen_3_5_gdn_block_decode(
 
     ``Hv, Hk, Dv, Dk, K`` are ``geometry.num_v_heads, num_k_heads, head_v_dim, head_k_dim, conv_kernel``;
     ``C = geometry.conv_dim = 2 * Hk * Dk + Hv * Dv``. Row ``r`` reads and writes slot ``state_indices[r]`` of both
-    pools; a slot ``<= 0`` marks a padding row (zero outputs, no state touched).
+    pools; a slot ``<= 0`` marks a padding row (zero outputs, no state written).
 
     Parameters
     ----------
@@ -233,12 +234,18 @@ def qwen_3_5_gdn_block_decode(
     out : Optional[torch.Tensor]
         ``[rows, Hv, Dv]`` contiguous, the one output: bfloat16 receives the normed value, float8_e4m3fn its static
         quantization; default: the plan's FP8 buffer (overwritten by its next run).
+    out_bf16 : Optional[torch.Tensor]
+        Deprecated, prefer a BF16 ``out``. ``[rows, Hv, Dv]`` bf16 contiguous, to also receive the normed value next
+        to an FP8 ``out``. ``"frost"`` writes both in one launch; ``"cutedsl"`` writes one output and raises
+        ``NotImplementedError``.
     plan : Optional[Qwen35GdnPlan]
         A prepared plan; default: the cached plan of this shape.
     ba : Optional[torch.Tensor]
         ``[rows, 2 * Hv]`` bf16, ``b`` and ``a`` precomputed (columns ``[0, Hv)`` give ``b``, ``[Hv, 2 Hv)`` give
         ``a``; columns contiguous, any 16-byte-multiple row stride), in place of ``hidden`` and ``ba_weight`` (pass
-        those as ``None``). Selects a plan built with ``ba_input=True``.
+        those as ``None``). Selects a plan built with ``ba_input=True``. It does not select the backend: pass
+        ``backend="cutedsl"`` (or a ``plan=`` prepared with ``ba_input=True``), since the default, ``"frost"``,
+        declines ``ba``.
 
     Returns
     -------
@@ -263,6 +270,7 @@ def qwen_3_5_gdn_block_decode(
         geometry=geometry,
         backend=backend,
         out=out,
+        out_bf16=out_bf16,
         plan=plan,
         ba=ba,
     )
@@ -288,6 +296,7 @@ def qwen_3_5_gdn_block_verify(
     geometry: "Qwen35GdnGeometry",
     backend: Optional[str] = None,
     out: Optional[torch.Tensor] = None,
+    out_bf16: Optional[torch.Tensor] = None,
     plan: Optional["Qwen35GdnPlan"] = None,
 ) -> torch.Tensor:
     """One MTP verify step (``T`` tokens per request, ``rows = requests * T``) of the GDN block, with the per-token
@@ -336,5 +345,6 @@ def qwen_3_5_gdn_block_verify(
         geometry=geometry,
         backend=backend,
         out=out,
+        out_bf16=out_bf16,
         plan=plan,
     )

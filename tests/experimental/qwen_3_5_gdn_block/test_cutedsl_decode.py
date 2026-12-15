@@ -169,7 +169,7 @@ def test_decode_sigmoid_gate(device, model, batch_size, ba_input):
 @BA_INPUT
 @pytest.mark.parametrize("model", list(GEOMETRIES))
 def test_decode_fp32_params_plan_output(device, model, ba_input):
-    """FP32 dt_bias and norm weight (another plan), no out: the plan's own FP8 output."""
+    """FP32 dt_bias and norm weight (another plan); the FP8 call passes no out (the plan's own FP8 output)."""
     g = GEOMETRIES[model]
     case = make_case(
         4,
@@ -180,18 +180,58 @@ def test_decode_fp32_params_plan_output(device, model, ba_input):
         param_dtypes=(torch.float32, torch.float32, torch.float32),
         g=g,
     )
-    ssm, conv = case.ssm_state.clone(), case.conv_state.clone()
-    q = qwen_3_5_gdn_block_decode(
-        **_tensors(case, ssm, conv, ba_input),
-        geometry=Qwen35GdnGeometry(**g),
-        backend=BACKEND,
-    )
-    torch.cuda.synchronize()
-    assert q.dtype == torch.float8_e4m3fn
-    ref_y, ref_q, ref_ssm, ref_conv, live = reference(case, "decode")
-    assert same_bytes(q[live], ref_q[live]) > 0.999
-    assert not q[~live].view(torch.uint8).any()
-    assert torch.equal(conv, ref_conv)
+    geometry = Qwen35GdnGeometry(**g)
+
+    def run(tensors, out):
+        if out.dtype == torch.float8_e4m3fn:
+            q = qwen_3_5_gdn_block_decode(**tensors, geometry=geometry, backend=BACKEND)
+            assert q.dtype == torch.float8_e4m3fn
+            out.copy_(q)
+            return out
+        return qwen_3_5_gdn_block_decode(
+            **tensors, geometry=geometry, out=out, backend=BACKEND
+        )
+
+    _check(case, *_run_both(case, ba_input, g, 4, device, run))
+
+
+@BA_INPUT
+def test_decode_refusals(device, ba_input):
+    """Typed refusals before any compile or launch: the deprecated ``out_bf16`` (cutedsl writes one output) and a
+    broadcast row (stride 0), which would compile under the key of a dense binding."""
+    g = GEOMETRIES["35b"]
+    batch_size = 2
+    case = make_case(batch_size, 1, seed=3, device=device, form="decode", g=g)
+    geometry = Qwen35GdnGeometry(**g)
+    q, y = _outputs(g, batch_size, device)
+    tensors = _tensors(case, case.ssm_state.clone(), case.conv_state.clone(), ba_input)
+    with pytest.raises(NotImplementedError, match="out_bf16"):
+        qwen_3_5_gdn_block_decode(
+            **tensors, geometry=geometry, out=q, out_bf16=y, backend=BACKEND
+        )
+    broadcast = dict(tensors, qkv=case.qkv[:1].expand(batch_size, -1))
+    with pytest.raises(NotImplementedError, match="row stride"):
+        qwen_3_5_gdn_block_decode(
+            **broadcast, geometry=geometry, out=q, backend=BACKEND
+        )
+
+
+def test_plans_own_their_tickets(device):
+    """Two plans of one geometry share the compiled kernels but not the q / k history tickets, so their runs may
+    overlap on different streams."""
+    plans = [
+        prepare_qwen_3_5_gdn_block(
+            "decode",
+            geometry=Qwen35GdnGeometry(**QWEN38_27B),
+            device=device,
+            requests=batch_size,
+            backend=BACKEND,
+        )
+        for batch_size in (4, 8)
+    ]
+    runners = [plan._runner for plan in plans]
+    assert runners[0].kernel is runners[1].kernel
+    assert runners[0].tickets.data_ptr() != runners[1].tickets.data_ptr()
 
 
 @BA_INPUT
