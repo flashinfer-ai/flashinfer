@@ -169,11 +169,22 @@ def supported_with_reasons(
         or norm_weight.shape[0] != _H
         or norm_weight.dtype != torch.bfloat16
         or not norm_weight.is_contiguous()
-        # the kernel reads raw storage, which holds the opposite sign of a
-        # lazy negative view
-        or norm_weight.is_neg()
     ):
         r.append("norm_weight_geometry")
+    # The kernel reads raw storage, which holds the opposite sign of a lazy
+    # negative view (torch._neg_view): such a tensor has the right dtype,
+    # shape and layout and the wrong bytes. This holds for the residual with
+    # or without the layout checks. The dtypes above are real, so no tensor
+    # that passes them can carry the conjugate bit.
+    for _name, _t in (
+        ("residual", residual),
+        ("fn", fn),
+        ("hc_scale", hc_scale),
+        ("hc_base", hc_base),
+        ("norm_weight", norm_weight),
+    ):
+        if _t is not None and _t.is_neg():
+            r.append(_name + "_lazy_negative_view")
     if r:
         return r
     if residual.device.type != "cuda" or any(

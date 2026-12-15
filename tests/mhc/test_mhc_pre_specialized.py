@@ -422,6 +422,97 @@ def test_compact_kernel_with_several_tiles_per_cluster(T, cluster_cap):
         module.set_compact_cluster_cap_for_testing(0)
 
 
+LAZY_NEG_INPUTS = ["residual", "fn", "hc_scale", "hc_base", "norm_weight"]
+
+
+def _lazy_neg_case(name, T):
+    residual, fn, hc_scale, hc_base = _make_inputs(T, seed=700 + T)
+    tensors = {
+        "residual": residual,
+        "fn": fn,
+        "hc_scale": hc_scale,
+        "hc_base": hc_base,
+        "norm_weight": _make_norm_weight(T),
+    }
+    lazy = dict(tensors)
+    lazy[name] = torch._neg_view(-tensors[name])  # same values, negated storage
+    assert lazy[name].is_neg()
+    assert torch.equal(lazy[name].resolve_neg(), tensors[name])
+    return tensors, lazy
+
+
+def _serve_call(t, backend):
+    return mhc_pre(
+        t["residual"],
+        t["fn"],
+        t["hc_scale"],
+        t["hc_base"],
+        rms_eps=SERVE_RMS_EPS,
+        mhc_post_mult_value=SERVE_POST_MULT,
+        backend=backend,
+        norm_weight=t["norm_weight"],
+        norm_eps=SERVE_NORM_EPS,
+    )
+
+
+@requires_sm103
+@pytest.mark.parametrize("name", LAZY_NEG_INPUTS)
+@pytest.mark.parametrize("T", [1, 128])
+def test_lazy_negative_views_are_not_dispatched(name, T):
+    """A lazy negative view (torch._neg_view) has the dtype, shape and layout
+    the kernel accepts and storage of the opposite sign, and the kernel reads
+    storage. No tensor of the call may reach it that way: "auto" keeps the
+    generic path and an explicit "specialized" request raises like its other
+    guard failures."""
+    _, lazy = _lazy_neg_case(name, T)
+    reasons = spec_mod.supported_with_reasons(
+        lazy["residual"],
+        lazy["fn"],
+        lazy["hc_scale"],
+        lazy["hc_base"],
+        SERVE_RMS_EPS,
+        EPS,
+        EPS,
+        SERVE_POST_MULT,
+        SINK,
+        norm_weight=lazy["norm_weight"],
+        norm_eps=SERVE_NORM_EPS,
+    )
+    assert reasons == [f"{name}_lazy_negative_view"]
+    before = dict(spec_mod.DISPATCH_STATS)
+    _serve_call(lazy, "auto")
+    assert spec_mod.DISPATCH_STATS["specialized"] == before["specialized"]
+    assert spec_mod.DISPATCH_STATS["fallback"] == before["fallback"] + 1
+    with pytest.raises(ValueError, match="never"):
+        _serve_call(lazy, "specialized")
+
+
+@requires_sm103
+@pytest.mark.parametrize("T", [1, 128])
+def test_lazy_negative_fn_keeps_its_logical_sign_under_auto(T):
+    """With a non-default RMS epsilon "auto" used to project through PyTorch,
+    which honours a lazy negative ``fn``. The call is now inside the
+    specialized kernel's scalar allowlist, so the guard has to keep it on the
+    generic path: the result is that of the materialized ``fn``, not of its
+    backing storage."""
+    tensors, lazy = _lazy_neg_case("fn", T)
+    out = _serve_call(lazy, "auto")
+    resolved = dict(lazy)
+    resolved["fn"] = lazy["fn"].resolve_neg()
+    for got, want in zip(out, _serve_call(resolved, "big-fuse"), strict=True):
+        assert torch.equal(got, want)
+    w = tensors["norm_weight"]
+    args = (tensors["residual"], tensors["fn"], tensors["hc_scale"], tensors["hc_base"])
+    ref = _reference(*args, SERVE_RMS_EPS, SERVE_POST_MULT, w, SERVE_NORM_EPS)
+    unnormed = _reference(*args, SERVE_RMS_EPS, SERVE_POST_MULT)[2]
+    _assert_tol(out, ref, _norm_gain(unnormed, w, SERVE_NORM_EPS))
+    # The storage has the opposite sign: reading it gives a different result.
+    flipped = dict(lazy)
+    flipped["fn"] = -tensors["fn"]
+    wrong = _serve_call(flipped, "specialized")
+    assert not torch.equal(wrong[0], out[0])
+
+
 def _bf16_step(want):
     """Spacing of bf16 values in the binade of each element (exact)."""
     _, exponent = torch.frexp(want.abs().clamp_min(2.0**-120))
@@ -688,8 +779,6 @@ def test_new_argument_allowlist_and_fallback():
     assert reasons(norm_eps=3e-6) == []  # norm_eps is unused without a weight
     assert "norm_weight_geometry" in reasons(norm_weight=w.float())
     assert "norm_weight_geometry" in reasons(norm_weight=w[: H // 2])
-    # A lazy negative view has the right values and the opposite storage sign.
-    assert "norm_weight_geometry" in reasons(norm_weight=torch._neg_view(-w))
     with pytest.raises(ValueError, match="never"):
         mhc_pre(*args, backend="specialized", norm_weight=w.float())
     # "auto" serves an fp32 norm weight on the big-fuse path, norm included.
