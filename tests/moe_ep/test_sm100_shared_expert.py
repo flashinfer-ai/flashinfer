@@ -1,10 +1,12 @@
 """Blackwell shared-expert configuration and weight preparation contracts."""
 
 import dataclasses
+import os
 from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.distributed as dist
 
 from flashinfer import moe_ep
 from flashinfer.moe_ep.backends.mega.kernel.shared_expert import (
@@ -29,11 +31,12 @@ from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources.kernel_helpers import
         moe_ep.Sm100_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig,
     ],
 )
-def test_shared_expert_reaches_native_config(config_class):
+@pytest.mark.parametrize("variant", ["inference", "genphase"])
+def test_shared_expert_reaches_native_config(config_class, variant):
     config = config_class(
         256,
         2,
-        kernel_variant="genphase",
+        kernel_variant=variant,
         shared_expert=moe_ep.Sm100SharedExpertConfig(128),
     )
     backend = create_mega_kernel(config)
@@ -43,9 +46,14 @@ def test_shared_expert_reaches_native_config(config_class):
     fleet = moe_ep.FleetParams(4, 128, 512)
     native = backend._workspace_config(fleet)
     assert native.shared_expert == config.shared_expert
-    assert native.kernel_variant == "genphase"
+    assert native.kernel_variant == variant
     assert backend._finalize_mode(fleet) is moe_ep.FinalizeMode.DEFAULT
     assert native != dataclasses.replace(native, shared_expert=None)
+    if variant == "inference":
+        # The fused shared tiles need a non-overlapping tile and the epilogue
+        # token-return path.
+        assert native.resolved_mma_tiler_mnk[1] in (64, 128)
+        assert native.token_back_mode == "epi_warps"
 
 
 @pytest.mark.parametrize("kind", ["mxfp8_e4m3", "mxfp8_e5m2"])
@@ -99,12 +107,13 @@ def test_shared_weights_use_same_layout_for_bf16_and_prequantized(kind):
         {"swiglu_alpha": 1.702, "swiglu_beta": 1.0},
     ],
 )
-def test_shared_expert_rejects_conflicting_options(options):
+@pytest.mark.parametrize("variant", ["inference", "genphase"])
+def test_shared_expert_rejects_conflicting_options(options, variant):
     with pytest.raises(ValueError, match="shared_expert"):
         moe_ep.Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(
             128,
             2,
-            kernel_variant="genphase",
+            kernel_variant=variant,
             shared_expert=moe_ep.Sm100SharedExpertConfig(128),
             **options,
         )
@@ -164,15 +173,78 @@ def test_rejects_missing_prepared_shared_pair(monkeypatch):
         )
 
 
-@pytest.mark.parametrize("variant", ["inference", "auto"])
-def test_shared_expert_requires_genphase(variant):
-    with pytest.raises(MoEEpConfigError, match="requires kernel_variant='genphase'"):
-        moe_ep.Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(
-            128,
-            2,
-            kernel_variant=variant,
-            shared_expert=moe_ep.Sm100SharedExpertConfig(128),
-        )
+@pytest.mark.parametrize("variant", ["inference", "genphase", "auto"])
+def test_shared_expert_accepts_every_variant(variant):
+    config = moe_ep.Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(
+        128,
+        2,
+        kernel_variant=variant,
+        knobs="auto" if variant == "auto" else None,
+        shared_expert=moe_ep.Sm100SharedExpertConfig(128),
+    )
+    assert create_mega_kernel(config).supports_shared_expert
+
+
+@pytest.mark.parametrize(
+    "knobs,message",
+    [
+        ({"mma_tiler_mnk": (256, 256, 128)}, "N64 or N128"),
+        ({"token_back_mode": "standalone_warps"}, "epi_warps"),
+        (
+            {"cluster_shape_mn": (4, 1), "fallback_cluster_shape_mn": (2, 1)},
+            "uniform clusters",
+        ),
+    ],
+)
+def test_standard_shared_expert_rejects_unsupported_native_knobs(knobs, message):
+    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources import (
+        Sm100BlockScaledMoeConfig,
+    )
+
+    native = Sm100BlockScaledMoeConfig(
+        num_total_experts=16,
+        max_tokens_per_rank=128,
+        num_topk=2,
+        hidden=128,
+        intermediate=128,
+        rank=0,
+        world_size=2,
+        mma_tiler_mnk=(256, 128, 128),
+        cluster_shape_mn=(2, 1),
+        token_back_mode="epi_warps",
+        shared_expert=moe_ep.Sm100SharedExpertConfig(128),
+    )
+    with pytest.raises(ValueError, match=message):
+        dataclasses.replace(native, **knobs)
+
+
+def test_standard_shared_expert_tuning_candidates_are_admissible():
+    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources import (
+        Sm100BlockScaledMoeConfig,
+    )
+    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources.tuning import (
+        sm100_standard_candidates,
+    )
+
+    native = Sm100BlockScaledMoeConfig(
+        num_total_experts=16,
+        max_tokens_per_rank=128,
+        num_topk=2,
+        hidden=128,
+        intermediate=128,
+        rank=0,
+        world_size=2,
+        mma_tiler_mnk=(256, 128, 128),
+        cluster_shape_mn=(2, 1),
+        token_back_mode="epi_warps",
+        shared_expert=moe_ep.Sm100SharedExpertConfig(128),
+    )
+    candidates = sm100_standard_candidates(native)
+    assert candidates
+    for knobs in candidates:
+        assert knobs["mma_tiler_mnk"][1] in (64, 128)
+        assert knobs["token_back_mode"] == "epi_warps"
+        assert knobs["fallback_cluster_shape_mn"] is None
 
 
 @pytest.mark.parametrize("input_rows,scale_rows", [(1, 2), (2, 1)])
@@ -259,26 +331,41 @@ def _shared_ffn(x, w13, w2):
     return (activation @ _e4m3_round_trip(w2[0]).T).bfloat16().float()
 
 
-@pytest.mark.arch_blackwell
-@pytest.mark.parametrize("kind", ["nvfp4", "mxfp4_mxfp8", "mxfp8_e4m3", "mxfp8_e5m2"])
-@pytest.mark.parametrize("quantize_input", [True, False])
-def test_genphase_shared_expert_layer(kind, quantize_input, monkeypatch):
-    """The fused layer adds the shared FFN to routed, masked and replayed rows."""
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in (
-        (10, 0),
-        (10, 3),
-    ):
+def _require_blackwell():
+    if not torch.cuda.is_available():
         pytest.skip("requires SM100/103")
+    torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", "0")))
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+        pytest.skip("requires SM100/103")
+
+
+def _run_shared_layer(kind, quantize_input, variant, monkeypatch, corrupt=None):
+    """Run the fused layer eagerly and under graph replay with masked routes.
+
+    Returns the largest relative L2 error of the all-masked output against the
+    shared FFN evaluated with the uncorrupted weights. ``corrupt`` names a
+    shared weight ("w13" or "w2") that the layer receives scaled by 1.01; the
+    sampled oracle then still agrees with the kernel, so only the independent
+    FFN reference can detect the fault.
+
+    Under ``torchrun`` every rank runs the same case with eight local experts,
+    and errors are reduced over ranks before any assertion.
+    """
     from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe import sources as pkg
 
-    monkeypatch.setenv("MEGA_NO_DIST", "1")
+    rank, world = (
+        int(os.environ.get("RANK", "0")),
+        int(os.environ.get("WORLD_SIZE", "1")),
+    )
+    if world == 1:
+        monkeypatch.setenv("MEGA_NO_DIST", "1")
     monkeypatch.setenv("FLASHINFER_MOE_EP_KNOB_CACHE", "off")
-    rows, experts, top_k, hidden, shared_intermediate = 17, 8, 3, 384, 256
+    rows, experts, top_k, hidden, shared_intermediate = 17, 8 * world, 3, 384, 256
     intermediate = 256 if kind == "mxfp4_mxfp8" else 192
     options = dict(
         intermediate_size=intermediate,
         top_k=top_k,
-        kernel_variant="genphase",
+        kernel_variant=variant,
         shared_expert=moe_ep.Sm100SharedExpertConfig(shared_intermediate),
     )
     if kind == "nvfp4":
@@ -291,18 +378,30 @@ def test_genphase_shared_expert_layer(kind, quantize_input, monkeypatch):
     def weight(*shape):
         return (torch.randn(*shape, device="cuda") / shape[-1] ** 0.5).bfloat16()
 
+    def worst(value):
+        value = torch.tensor(value, device="cuda")
+        if world > 1:
+            dist.all_reduce(value, op=dist.ReduceOp.MAX)
+        return value.item()
+
+    # The shared expert is replicated: every rank draws the same weights.
     torch.manual_seed(192)
-    x = torch.randn(rows, hidden, device="cuda", dtype=torch.bfloat16)
-    ids = torch.arange(rows * top_k, device="cuda").view(rows, top_k) % experts
     shared_w13 = weight(1, 2 * shared_intermediate, hidden)
     shared_w2 = weight(1, hidden, shared_intermediate)
+    torch.manual_seed(193 + rank)
+    x = torch.randn(rows, hidden, device="cuda", dtype=torch.bfloat16)
+    ids = (
+        torch.arange(rows * top_k, device="cuda").view(rows, top_k) + rank * 5
+    ) % experts
+    layer_w13 = shared_w13 * 1.01 if corrupt == "w13" else shared_w13
+    layer_w2 = shared_w2 * 1.01 if corrupt == "w2" else shared_w2
     weights = moe_ep.MoEWeightPack(
-        weight(experts, 2 * intermediate, hidden),
-        weight(experts, hidden, intermediate),
-        shared_expert=moe_ep.MoEWeightPack(shared_w13, shared_w2),
+        weight(8, 2 * intermediate, hidden),
+        weight(8, hidden, intermediate),
+        shared_expert=moe_ep.MoEWeightPack(layer_w13, layer_w2),
     )
     layer = moe_ep.MoEEpLayer(
-        moe_ep.BootstrapConfig(world_size=1, rank=0),
+        moe_ep.BootstrapConfig(world_size=world, rank=rank),
         moe_ep.FleetParams(
             num_experts=experts, max_tokens_per_rank=129, token_hidden_size=hidden
         ),
@@ -317,6 +416,7 @@ def test_genphase_shared_expert_layer(kind, quantize_input, monkeypatch):
         topk_weights=torch.full((rows, top_k), 1 / top_k, device="cuda"),
     )
     graph = None
+    masked_errors = []
     try:
         if not quantize_input:
             if kind == "nvfp4":
@@ -334,20 +434,21 @@ def test_genphase_shared_expert_layer(kind, quantize_input, monkeypatch):
                 tensors.shared_hidden_states = x
         layer.warmup(tensors)
         workspace = layer._ensure_workspace()
+        assert workspace.config.kernel_variant == variant
+        assert workspace.kernel.shared_expert
         shared_only = _shared_ffn(x, shared_w13, shared_w2)
 
         def check(output, masked):
             indices, expected = pkg.sampled_reference(
                 workspace, *layer._transformed, rows, sample_size=rows
             )
-            assert pkg.output_error(output, indices, expected) < 0.025
+            assert worst(pkg.output_error(output, indices, expected)) < 0.025
             if masked:
                 # With every route masked the output is the shared FFN alone.
                 # The reference quantizes in the test, so it checks the staged
                 # input and weights without the workspace or sampled oracle.
-                # The bound is nonzero because FP32 summation order differs.
                 error = (output[:rows].float() - shared_only).norm()
-                assert float(error / shared_only.norm()) < 1e-3
+                masked_errors.append(worst(float(error / shared_only.norm())))
 
         check(layer.forward(tensors), False)
         graph = torch.cuda.CUDAGraph()
@@ -363,3 +464,28 @@ def test_genphase_shared_expert_layer(kind, quantize_input, monkeypatch):
         if graph is not None:
             graph.reset()
         layer.destroy()
+    assert len(masked_errors) == 2
+    return max(masked_errors)
+
+
+@pytest.mark.arch_blackwell
+@pytest.mark.parametrize("variant", ["genphase", "inference"])
+@pytest.mark.parametrize("kind", ["nvfp4", "mxfp4_mxfp8", "mxfp8_e4m3", "mxfp8_e5m2"])
+@pytest.mark.parametrize("quantize_input", [True, False])
+def test_shared_expert_layer(kind, quantize_input, variant, monkeypatch):
+    """The fused layer adds the shared FFN to routed, masked and replayed rows."""
+    _require_blackwell()
+    # The bound is nonzero because FP32 summation order differs.
+    assert _run_shared_layer(kind, quantize_input, variant, monkeypatch) < 1e-3
+
+
+@pytest.mark.arch_blackwell
+@pytest.mark.parametrize("variant", ["genphase", "inference"])
+@pytest.mark.parametrize("corrupt", ["w13", "w2"])
+def test_shared_expert_reference_detects_wrong_shared_weight(
+    corrupt, variant, monkeypatch
+):
+    """A one percent error in either shared weight exceeds the reference bound."""
+    _require_blackwell()
+    error = _run_shared_layer("mxfp8_e4m3", True, variant, monkeypatch, corrupt=corrupt)
+    assert error > 1e-3
