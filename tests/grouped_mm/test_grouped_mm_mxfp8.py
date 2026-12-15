@@ -346,7 +346,12 @@ class TestGroupedMmMxfp8:
         monkeypatch.setattr(core, "_executable_plan_indices", record)
         core._build_cudnn_moe_block_scale_grouped_gemm_graph.cache_clear()
         try:
-            count()
+            try:
+                count()
+            except RuntimeError as err:
+                if "cuDNN offers only plans of" not in str(err):
+                    raise
+                pytest.skip("the real entries already exclude every plan here")
             names = names_seen[-1]
             # The real entries stay listed. Add one more plan name that they do not
             # cover: the one matching the fewest plans (e.g. one knob setting).
