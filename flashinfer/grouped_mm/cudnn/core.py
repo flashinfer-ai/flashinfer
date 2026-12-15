@@ -794,7 +794,7 @@ def _build_cudnn_moe_block_scale_grouped_gemm_graph(
         if offered and not _executable_plan_indices(offered, excluded_engines):
             raise RuntimeError(
                 f"cuDNN offers only plans of {', '.join(excluded_engines)} for this "
-                "grouped GEMM, and they give wrong results here (see "
+                "grouped GEMM, and the engine exclusion leaves them all out (see "
                 f"_BAD_CUDNN_ENGINES); set {_CUDNN_BAD_ENGINES_ENV}=0 to run them anyway"
             )
         # Keeps the engines out of the heuristic choice (tactic -1); the indexed
