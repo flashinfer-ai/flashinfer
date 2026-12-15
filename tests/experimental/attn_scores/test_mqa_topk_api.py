@@ -59,6 +59,26 @@ def test_benchmark_compression_ratio(benchmark, model, explicit, expected):
 
 
 @pytest.mark.parametrize(
+    "override",
+    ["--weights signed", "--model-profile DS-V4-Flash"],
+)
+def test_qwen_benchmark_rejects_inconsistent_inputs(benchmark, override):
+    argv = [
+        "--phase",
+        "prefill",
+        "--backend",
+        "primsts",
+        "--model-config",
+        "Qwen3.8-Flash-Next",
+        *override.split(),
+    ]
+    with pytest.raises(ValueError, match="Qwen requires constant"):
+        benchmark.run(
+            benchmark.parser().parse_args(argv), argv, script=benchmark.__file__
+        )
+
+
+@pytest.mark.parametrize(
     ("native_first", "failure"),
     [
         (155.81251525878906, None),

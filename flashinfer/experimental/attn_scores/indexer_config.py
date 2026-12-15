@@ -10,6 +10,8 @@
 # limitations under the License.
 """Shape contracts for automatic selective policy selection."""
 
+import torch
+
 MODEL_CONFIGS = {
     "DS-V3.2": (64, 128, 2048, 1),
     "DS-V4-Flash": (64, 128, 512, 4),
@@ -52,3 +54,53 @@ def resolve_model_config(heads, head_dim, top_k, compression_ratio, model_config
     if inferred == "Qwen3.8-Flash-Next" and model_config is None:
         return None
     return model_config if model_config is not None else inferred
+
+
+def resolve_uniform_query_weight(
+    uniform_query_weight: bool | None,
+    *,
+    backend: str,
+    model_config: str | None,
+) -> bool:
+    """Resolve ``uniform_query_weight`` for a selective backend and model config.
+
+    On ``backend="primsts"``, ``model_config="Qwen3.8-Flash-Next"`` turns on
+    uniform weights automatically when ``uniform_query_weight`` is omitted
+    (``None``) and rejects an explicit ``False``. Other model configs and
+    ``model_config=None`` keep uniform weights opt-in.
+    """
+    if uniform_query_weight is not None and type(uniform_query_weight) is not bool:
+        raise TypeError("uniform_query_weight must be bool or None")
+    if backend == "primsts" and model_config == "Qwen3.8-Flash-Next":
+        if uniform_query_weight is False:
+            raise ValueError(
+                f"model_config={model_config!r} with backend='primsts' requires "
+                "uniform_query_weight=True; omit uniform_query_weight or pass True"
+            )
+        return True
+    if uniform_query_weight is True and backend != "primsts":
+        raise ValueError("uniform_query_weight requires backend='primsts'")
+    return bool(uniform_query_weight)
+
+
+def validate_uniform_query_weight(weight, *, uniform_query_weight: bool, math_mode):
+    """Validate a runtime scalar uniform head weight for uniform_query_weight."""
+    if not uniform_query_weight:
+        if isinstance(weight, (int, float)):
+            raise ValueError("scalar weights require uniform_query_weight=True")
+        return weight
+    if weight is None:
+        return 1.0
+    if isinstance(weight, torch.Tensor):
+        raise ValueError(
+            "weights must be a finite float or None with uniform_query_weight=True"
+        )
+    if isinstance(weight, bool) or not isinstance(weight, (int, float)):
+        raise TypeError("uniform query weight must be a finite float or None")
+    fp32_max = float.fromhex("0x1.fffffep127")
+    if not -fp32_max <= weight <= fp32_max:
+        raise ValueError("uniform query weight must be finite and fit in FP32")
+    # Fast ReLU halves the weight before applying it to x + abs(x).
+    if math_mode == "relu_fast" and 0 < abs(weight) < 2**-125:
+        raise ValueError("relu_fast requires zero or a weight of magnitude >= 2**-125")
+    return float(weight)

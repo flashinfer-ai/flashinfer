@@ -762,6 +762,7 @@ def test_tuner_round_trips_the_packaged_table(tmp_path):
         ({"max_chunk_size": 16}, "max_chunk_size"),
         ({"page_size": None}, "page_size"),
         ({"page_size": 0}, "page_size"),
+        ({"uniform_query_weight": "false"}, "uniform_query_weight"),
     ],
 )
 def test_seed_rejects_inconsistent_decode_geometry(tmp_path, capsys, override, field):
@@ -873,6 +874,7 @@ def test_ranker_requires_complete_passing_receipts(tmp_path, capsys):
     from flashinfer.experimental.attn_scores.prims_ts.attn_score_shortlists import (
         expand_templates,
         serving_key,
+        shortlist_key_dict,
     )
     from flashinfer.experimental.attn_scores.prims_ts.tools.tune_prims_ts_attn_score import (
         main,
@@ -899,8 +901,18 @@ def test_ranker_requires_complete_passing_receipts(tmp_path, capsys):
     table, plan, output = (
         tmp_path / f"{name}.json" for name in ("table", "plan", "out")
     )
+    # The two ABIs share an exact shape. In the uniform band index 1 is
+    # the first promoted offer, not the generic band's second offer.
+    uniform_key = shortlist_key_dict(replace(key, uniform_query_weight=True))
     table.write_text(
-        json.dumps({"shortlists": [{"key": asdict(key), "tactics": offers}]})
+        json.dumps(
+            {
+                "shortlists": [
+                    dict(key=shortlist_key_dict(key), tactics=offers),
+                    dict(key=uniform_key, tactics=[{"route": "auto"}]),
+                ]
+            }
+        )
     )
     # The plan omits the default page size. The benchmark records its resolved value.
     plan.write_text(json.dumps({"cells": [cell]}))
@@ -960,7 +972,21 @@ def test_ranker_requires_complete_passing_receipts(tmp_path, capsys):
         wrong_policy.value.code == 2
         and "expected hot-L2 autotune ranking" in capsys.readouterr().err
     )
-    other = dict(key=asdict(replace(key, num_heads=4)), tactics=offers)
+    plan.write_text(
+        json.dumps({"cells": [cell, dict(cell, uniform_query_weight=True)]})
+    )
+    workload = dict(
+        receipt["workload"], head_weights="implicit", uniform_query_weight=False
+    )
+    uniform_path = tmp_path / "cell-0001.json"
+    uniform_path.write_text(json.dumps(dict(receipt, status="pass", workload=workload)))
+    with pytest.raises(SystemExit):
+        main([*argv, "--autotune-l2", "cold"])
+    assert "conflicts" in capsys.readouterr().err
+    # Legacy receipts store the multiplier here. Zero still means the scalar ABI.
+    workload["uniform_query_weight"] = 0.0
+    uniform_path.write_text(json.dumps(dict(receipt, status="pass", workload=workload)))
+    other = dict(key=shortlist_key_dict(replace(key, num_heads=4)), tactics=offers)
     serving = tmp_path / "serving.json"
     serving.write_text(json.dumps({"shortlists": [other]}))
     output.symlink_to(serving)
@@ -968,9 +994,10 @@ def test_ranker_requires_complete_passing_receipts(tmp_path, capsys):
     assert output.is_symlink()
     ranked = expand_templates(json.loads(output.read_text()))
     assert other in ranked["shortlists"]
-    assert dict(key=asdict(key), tactics=offers[1:]) in ranked["shortlists"]
-    [ranking] = json.loads((tmp_path / "TUNER_REPORT.json").read_text())
-    assert ranking["autotune_l2"] == "cold"
+    assert dict(key=shortlist_key_dict(key), tactics=offers[1:]) in ranked["shortlists"]
+    assert dict(key=uniform_key, tactics=offers[:1]) in ranked["shortlists"]
+    rankings = json.loads((tmp_path / "TUNER_REPORT.json").read_text())
+    assert all(row["autotune_l2"] == "cold" for row in rankings)
 
 
 def test_tuner_inventories_every_packaged_offer(tmp_path, serving_table):
@@ -993,6 +1020,65 @@ def test_tuner_inventories_every_packaged_offer(tmp_path, serving_table):
     assert expected <= witnessed and len(witnessed) > len(expected)
 
 
+@gpu
+def test_uniform_weight_math_contract():
+    from flashinfer import FP8MQATopKWrapper, FP8PagedMQATopKWrapper
+    from flashinfer.experimental.attn_scores.kernels.selective_topk.api import (
+        ThrowawayTopK,
+    )
+    from tests.experimental.attn_scores.attn_score_reference import prefill_case
+
+    case = prefill_case(128, 2048, 4)
+    paged = decode_case([2048], 1, 4, page_size=64, max_keys=2048)
+    options = dict(
+        num_heads=4,
+        max_context_length=2048,
+        max_batch_size=1,
+        device="cuda",
+        uniform_query_weight=True,
+        math_mode="relu_fast",
+        top_k=512,
+    )
+    pre = FP8MQATopKWrapper(backend="primsts", max_chunk_size=case.rows, **options)
+    pre.plan(case.qo_indptr, case.kv_indptr, num_query_rows=case.rows)
+    dec = FP8PagedMQATopKWrapper(page_size=64, max_chunk_size=1, **options)
+    dec.plan(paged.seq_lens, paged.block_table, next_n=1)
+    ends = case.visible(2048).int().cuda()
+    starts = torch.zeros_like(ends)
+
+    def cutedsl(w, mode="relu_fast"):
+        # CuTeDSL validates the scalar before rejecting scalar-mode execution.
+        ThrowawayTopK(
+            case.q,
+            case.keys,
+            w,
+            starts,
+            ends,
+            k_scale=case.key_scales,
+            backend="cutedsl",
+            math_mode=mode,
+            uniform_query_weight=True,
+            top_k=512,
+        )
+
+    for w in (2**-149, -(2**-149), 2**-126, -(2**-126), float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="finite|2\\*\\*-125"):
+            cutedsl(w)
+        with pytest.raises(ValueError, match="finite|2\\*\\*-125"):
+            pre.run(case.q, w, case.keys, k_scale=case.key_scales)
+        with pytest.raises(ValueError, match="finite|2\\*\\*-125"):
+            dec.run(paged.q, w, paged.pool)
+    with pytest.raises(ValueError, match="requires PrimsTS"):
+        cutedsl(2**-149, "relu_strict")
+    for w in (0.0, 2**-125, -(2**-125)):
+        with pytest.raises(ValueError, match="requires PrimsTS"):
+            cutedsl(w)
+        pre.run(case.q, w, case.keys, k_scale=case.key_scales)
+        assert pre.error.item() == pre.repair_error.item() == 0
+        paged.weights.fill_(w)
+        check_decode(dec.run(paged.q, w, paged.pool), paged, 512)
+
+
 def test_bench_previews_a_cell_on_cpu():
     flags = shlex.split(
         "--num-heads 8 --batch 8 --query-rows 1 --kv-len 32768 --page-size 64 "
@@ -1009,6 +1095,7 @@ def test_bench_previews_a_cell_on_cpu():
     [
         ("--num-heads 8 --kv-len 8192 --max-kv-len 4096", "max-kv-len"),
         ("--num-heads 8 --config k2.not_a_field=1", "unknown field"),
+        ("--num-heads 8 --uniform-query-weight 0.25", "head-weights"),
         ("", "supply --num-heads"),
     ],
 )
@@ -1381,3 +1468,47 @@ def test_exported_k2_offer_keeps_the_measured_work_item(tmp_path):
         assert report["benchmark_sha256"] == receipt["source"]["script_sha256"]
         schedule = report["resolved_config"]["schedule"]
         assert exported["kv_per_work_item"] == schedule["kv_per_work_item"]
+
+
+@pytest.mark.parametrize(
+    "wrapper_name", ["FP8MQATopKWrapper", "FP8PagedMQATopKWrapper"]
+)
+def test_uniform_query_weight_requires_bool(wrapper_name):
+    import flashinfer
+
+    wrapper = getattr(flashinfer, wrapper_name)
+    with pytest.raises(TypeError, match="uniform_query_weight must be bool"):
+        wrapper(
+            num_heads=8,
+            max_context_length=32768,
+            max_chunk_size=32,
+            max_batch_size=1,
+            device="cuda",
+            uniform_query_weight=1,
+        )
+
+
+def test_qwen38_uniform_query_weight_resolution_and_conflicts():
+    import flashinfer
+
+    qwen_common = dict(
+        num_heads=4,
+        head_dim=128,
+        top_k=512,
+        compression_ratio=4,
+        max_context_length=32768,
+        max_chunk_size=64,
+        max_batch_size=1,
+        device="cuda",
+        model_config="Qwen3.8-Flash-Next",
+    )
+    with pytest.raises(ValueError, match="uniform_query_weight=True"):
+        flashinfer.FP8MQATopKWrapper(
+            backend="primsts", uniform_query_weight=False, **qwen_common
+        )
+    with pytest.raises(ValueError, match="uniform_query_weight=True"):
+        flashinfer.FP8PagedMQATopKWrapper(uniform_query_weight=False, **qwen_common)
+    with pytest.raises(ValueError, match="requires backend='primsts'"):
+        flashinfer.FP8MQATopKWrapper(
+            backend="cutedsl", uniform_query_weight=True, **qwen_common
+        )

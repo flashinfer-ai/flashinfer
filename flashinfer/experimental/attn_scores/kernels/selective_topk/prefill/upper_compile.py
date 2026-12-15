@@ -14,7 +14,7 @@ import inspect
 import cutlass
 import cutlass.cute as cute
 from ...._compile_cache import disk_cached_compile
-from ..api import DTYPES
+from ..api import DTYPES, _bf16_weights
 
 
 def _sampler_options(
@@ -75,10 +75,12 @@ def _sampler_options(
         raise ValueError(
             "native_bf16 sampler requires H4/H32/H64 FP8 or MXFP4 inputs and FP16/BF16/FP32 logits without relu trick"
         )
+    bf16_weights = _bf16_weights(qkv, signature)
     if qkv == "fp8":
         from .sampler_upper_fp8 import FP8PrefillMQALogitsKernel as GEMM
     elif (
         glm_short_margin
+        and not bf16_weights
         and not block_fp8
         and not (native_bf16 or native_fp16)
         and not count_override
@@ -111,9 +113,6 @@ def _sampler_options(
         attrs.update(
             glm_short_quantile=glm_short_quantile,
             prepare_filter_weights=prepare_filter_weights,
-        )
-    if qkv == "fp8":
-        attrs.update(
             umma_n=256,
             max_umma_pipeline=False,
             max_w_in_reg=0,
@@ -228,13 +227,8 @@ def _sampler_options(
         attrs.update(num_epi_subtiles=1 if heads == 4 else 4)
     if block_fp8:
         attrs.update(input_dtype=cutlass.Float8E4M3FN, num_q_stages=2)
-    weight_dtype = DTYPES[signature[4 if qkv == "mxfp4" else 3][0]]
-    if weight_dtype == cutlass.BFloat16:
-        if qkv == "mxfp4":
-            from .sampler_upper_fp4 import FP4PrefillMQALogitsKernel as GEMM
-        else:
-            from .sampler_upper_fp8 import FP8PrefillMQALogitsKernel as GEMM
-        attrs["weight_dtype"] = weight_dtype
+    if bf16_weights:
+        attrs["weight_dtype"] = cutlass.BFloat16
     attrs["num_epi_subtiles"] = min(attrs["num_epi_subtiles"], heads // 4)
     if exhaustive:
         from .short_domain import ShortDomainFP8, ShortDomainFP4

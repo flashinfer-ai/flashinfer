@@ -64,15 +64,19 @@ H64 (`top_k=2048`). For standard 448 / amax callers it accepts the full E4M3FN
 range because the filter multiplies its Q tiles by `2**-9` before the tensor
 cores read them. That step rounds Q elements below 8 in magnitude to integers,
 so Q must fill the range as the 448 / amax quantization does; a much smaller
-range loses recall silently. `model_config="Qwen3.8-Flash-Next"` uses unscaled
+range loses recall silently. On CuTeDSL, `model_config="Qwen3.8-Flash-Next"` uses unscaled
 unit-scale FP8 inputs, skips the `2**-9` Q rescale, and requires raw `Q . K`
 dot products and partial sums to remain within FP16 range (`<= 65504`). See
 `FP8MQATopKWrapper`.
 
 `model_config` may select a named model policy. Its shape must match the
-wrapper configuration. Explicit `model_config="Qwen3.8-Flash-Next"` requires weights of
-`1/sqrt(128)` rounded to the planned weight dtype and unit K scales for FP8.
-Other inputs with the same shape retain the general numerical contract.
+wrapper configuration. Explicit `model_config="Qwen3.8-Flash-Next"` on
+`backend="cutedsl"` requires weights of `1/sqrt(128)` rounded to the planned
+weight dtype and unit K scales for FP8. On `backend="primsts"`, it automatically
+enables `uniform_query_weight=True` (keeping real K scales; omit `weights` in
+`run()` for `1.0` or pass a float) and raises `ValueError` on
+`uniform_query_weight=False` or tensor weights. Other inputs with the same shape
+retain the general numerical contract.
 
 > [!NOTE]
 > Kimi-K3.1-Pro and GLM-5.3 share H32/D128/K2048/ratio-1 and use one policy.

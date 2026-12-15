@@ -110,7 +110,7 @@ class DecodeQueueRecovery:
         self, *, operands, starts, ends,
         thresholds, counts, upper, row_queue, out, page_size, max_keys,
         next_n, top_k, math_mode, sms, request_recovery=False,
-        recycle=False, reset_counts=None,
+        recycle=False, reset_counts=None, uniform_query_weight=False,
         deterministic=False, sort=True,
     ):
         import torch
@@ -148,7 +148,10 @@ class DecodeQueueRecovery:
         ))
         scales = operands.view(pages, pool[:, page_size * 128:].view(torch.float32).t())
         query = operands.view(q, q.view(torch.uint8).reshape(-1, 128))
-        weight = operands.view(weights, weights.reshape(-1))
+        if uniform_query_weight:
+            weight = weights if isinstance(weights, float) else 1.0
+        else:
+            weight = operands.view(weights, weights.reshape(-1))
         self._owners = (q, weights, pages, seq_lens, block_table, keys, scales)
         kernel_options = dict(
             num_heads=heads, umma_n=umma_n, num_sms=0,
@@ -161,6 +164,7 @@ class DecodeQueueRecovery:
             # The recovery query tile is part of its resolved tactic. Keep
             # the base's partial-tile simplification with a runtime arena.
             task_queries=task_queries,
+            uniform_query_weight=uniform_query_weight,
         )
         self._args = (
             keys, scales, query, weight,
@@ -182,7 +186,11 @@ class DecodeQueueRecovery:
         arch = f"sm_{major}{minor}a"
 
         def rows(tensor):
-            return None if tensor is None else TensorSignature.bind(tensor, axes=(0,))
+            if tensor is None:
+                return None
+            if isinstance(tensor, float):
+                return 1.0
+            return TensorSignature.bind(tensor, axes=(0,))
 
         def compile_ingress(use_requests, launch_args, metadata):
             kernel = FP8PrefillMQALogitsKernel(
@@ -191,15 +199,7 @@ class DecodeQueueRecovery:
             signature = (
                 TensorSignature.bind(launch_args[0], axes=(2,)),
                 TensorSignature.bind(launch_args[1], axes=(1,)),
-                rows(launch_args[2]),
-                rows(launch_args[3]),
-                rows(launch_args[4]),
-                *(rows(tensor) for tensor in launch_args[5:9]),
-                rows(launch_args[9]),
-                rows(launch_args[10]),
-                rows(launch_args[11]),
-                rows(launch_args[12]),
-                rows(launch_args[13]),
+                *map(rows, launch_args[2:14]),
                 *launch_args[14:],
             )
             metadata_spec = (rows(metadata[0]), rows(metadata[1]), rows(metadata[2]))

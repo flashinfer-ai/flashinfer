@@ -20,7 +20,9 @@ from ....._compile_cache import disk_cached_compile
 
 
 def compile_call(kernel_type, args, *config, sms=None, **kwargs):
-    signature = tuple((t.dtype, t.ndim) for t in args)
+    signature = tuple(
+        ("f32", None) if isinstance(t, float) else (t.dtype, t.ndim) for t in args
+    )
     return _compile_call(
         args[0].device,
         kernel_type,
@@ -38,7 +40,9 @@ def _compile_call(device, kernel_type, signature, config, kwargs, sms):
     if sms is not None:
         kernel.sms = sms
     tensors = [
-        cute.runtime.make_fake_compact_tensor(
+        cutlass.Float32(1.0)
+        if rank is None
+        else cute.runtime.make_fake_compact_tensor(
             DTYPES[dtype],
             tuple(cute.sym_int() for _ in range(rank)),
             stride_order=tuple(reversed(range(rank))),

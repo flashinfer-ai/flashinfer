@@ -70,6 +70,25 @@ def _relu_pair(v0: Float32, v1: Float32, doubled: Constexpr[bool]):
 
 
 @cute.jit
+def _uniform_relu_pair(v0, v1, fast: Constexpr[bool], alu: Constexpr[bool]):
+    """Keep all fast-mode terms doubled until the final scale."""
+    pair = _relu_pair(v0, v1, fast and not alu)
+    if cutlass.const_expr(fast and alu):
+        pair = cute.arch.add_packed_f32x2(pair, pair)
+    return pair
+
+
+def _uniform_weight_scale(cfg, uniform_weight=None):
+    """Fold the fast ReLU's factor of two into the constant head weight."""
+    half = 0.5 if cfg.math_mode == "relu_fast" else 1.0
+    if cutlass.const_expr(uniform_weight is None):
+        return Float32(half)
+    if cutlass.const_expr(half == 1.0):
+        return Float32(uniform_weight)
+    return Float32(uniform_weight) * Float32(half)
+
+
+@cute.jit
 def _accumulate_heads(
     cfg: Constexpr,
     acc,
@@ -87,6 +106,21 @@ def _accumulate_heads(
     alu_first = alu_slot and relu_alu_head(cfg, n)
     alu_second = alu_slot and relu_alu_head(cfg, n + 2)
     fast = cfg.math_mode == "relu_fast"
+    if cutlass.const_expr(cfg.uniform_query_weight):
+        first = _uniform_relu_pair(
+            Float32(acc[j]), Float32(acc[j + 1]), fast, alu_first
+        )
+        second = _uniform_relu_pair(
+            Float32(acc[j + 2]), Float32(acc[j + 3]), fast, alu_second
+        )
+        heads = getattr(cfg, "num_heads", getattr(cfg, "heads", 0))
+        if cutlass.const_expr(n % heads == 0):
+            # ReLU gives positive zero for either input zero sign.
+            # Seeding the chains here avoids packed adds with RZ in SASS.
+            return first[0], first[1], second[0], second[1]
+        s0x, s0y = cute.arch.add_packed_f32x2(first, (sums[0], sums[1]))
+        s1x, s1y = cute.arch.add_packed_f32x2(second, (sums[2], sums[3]))
+        return s0x, s0y, s1x, s1y
     a0, a1 = _relu_pair(
         Float32(acc[j]), Float32(acc[j + 1]), doubled or (fast and not alu_first)
     )
@@ -178,7 +212,9 @@ class TmemAccResource(MemoryResource):
         """Reduce a sampled key with the accumulator's packed FP32 operation."""
         sums = cute.make_rmem_tensor((4,), Float32)
         sums.fill(0)
-        row = cute.slice_(weights, (None, 0))
+        row = None
+        if cutlass.const_expr(not cfg.uniform_query_weight):
+            row = cute.slice_(weights, (None, 0))
         for group in cutlass.range_constexpr(cfg.heads // 4):
             sums[0], sums[1], sums[2], sums[3] = _accumulate_heads(
                 cfg,
@@ -189,6 +225,8 @@ class TmemAccResource(MemoryResource):
                 sums,
                 half_weights=cfg.math_mode == "relu_fast" and not cfg.relu_alu_count,
             )
+        if cutlass.const_expr(cfg.uniform_query_weight):
+            return (sums[0] + sums[2]) + (sums[1] + sums[3])
         return sums[0] + sums[1] + sums[2] + sums[3]
 
     def get_smem_requirements(self) -> list:
@@ -546,6 +584,7 @@ def _drain_rows(
     defer_emit: Constexpr[bool] = False,
     key_slot: Constexpr[int] = 0,
     relu_block_base=None,
+    uniform_weight=None,
 ):
     """Reduce query-major columns and hand each finished row to its output sink.
 
@@ -558,6 +597,7 @@ def _drain_rows(
         and not cfg.has_store_wg
         and cfg.queries_per_epi_wg == 1
         and cfg.math_mode == "relu_strict"
+        and not cfg.uniform_query_weight
     ):
         if cutlass.const_expr(cfg.global_pooled or defer_emit):
             score = Float32(0.0)
@@ -591,7 +631,16 @@ def _drain_rows(
 
         def reduce_slot(alu_slot):
             _drain_row_chunks(
-                cfg, lanes, scale, weights, sink, False, fragment, base, alu_slot
+                cfg,
+                lanes,
+                scale,
+                weights,
+                sink,
+                False,
+                fragment,
+                base,
+                alu_slot,
+                uniform_weight=uniform_weight,
             )
 
         _with_relu_slot(cfg, key_slot, relu_block_base, reduce_slot)
@@ -601,7 +650,16 @@ def _drain_rows(
 
 
 def _drain_row_chunks(
-    cfg, lanes, scale, weights, emit, doubled, fragment=None, base=0, alu_slot=True
+    cfg,
+    lanes,
+    scale,
+    weights,
+    emit,
+    doubled,
+    fragment=None,
+    base=0,
+    alu_slot=True,
+    uniform_weight=None,
 ):
     """Drain fixed-width TMEM chunks; register dependencies order their uses.
 
@@ -610,6 +668,8 @@ def _drain_row_chunks(
     stage mode defers completion until the accumulator stage's final fence.
     """
     columns = cfg.cols_per_epi_wg
+    if cutlass.const_expr(cfg.uniform_query_weight):
+        scale = Float32(scale) * _uniform_weight_scale(cfg, uniform_weight)
     if cutlass.const_expr(fragment is not None):
         width = columns
         next_acc = fragment
@@ -655,6 +715,7 @@ def _reduce_rows_qi(
     fragment=None,
     base=0,
     alu_slot=True,
+    uniform_weight=None,
 ) -> None:
     """Drain the query-interleaved accumulator (``cfg.epi_qi``).
 
@@ -671,6 +732,9 @@ def _reduce_rows_qi(
     queries_per_lane = 8 // num_heads
     head_pairs = num_heads // 2
     groups = cfg.queries_per_epi_wg // rows_per_group
+    if cutlass.const_expr(cfg.uniform_query_weight):
+        weight = _uniform_weight_scale(cfg, uniform_weight)
+        scales = tuple(Float32(scales[k]) * weight for k in range(4))
 
     def load(g):
         if cutlass.const_expr(fragment is not None):
@@ -693,18 +757,26 @@ def _reduce_rows_qi(
                 for c in range(head_pairs):
                     # The packed values here are two keys for the same head.
                     # Give both heads in the query pair the same activation.
-                    pair_doubled = cfg.math_mode == "relu_fast" and not (
-                        alu_slot and relu_alu_head(cfg, 2 * c)
-                    )
+                    fast = cfg.math_mode == "relu_fast"
+                    alu = alu_slot and relu_alu_head(cfg, 2 * c)
                     column = 4 * (u * head_pairs + c)
                     for e in range(2):
                         h = 2 * c + e
                         v0 = Float32(frag[column + e])
                         v1 = Float32(frag[column + 2 + e])
-                        a0, a1 = _relu_pair(v0, v1, pair_doubled)
-                        index = (g * queries_per_lane + u) * num_heads + h
-                        w = weights[relu_alu_weight_index(cfg, index, alu_slot)]
-                        chains[h % 4] = _fma_f32x2((a0, a1), (w, w), chains[h % 4])
+                        if cutlass.const_expr(cfg.uniform_query_weight):
+                            pair = _uniform_relu_pair(v0, v1, fast, alu)
+                            if cutlass.const_expr(h < 4):
+                                chains[h] = pair
+                            else:
+                                chains[h % 4] = cute.arch.add_packed_f32x2(
+                                    pair, chains[h % 4]
+                                )
+                        else:
+                            a0, a1 = _relu_pair(v0, v1, fast and not alu)
+                            index = (g * queries_per_lane + u) * num_heads + h
+                            w = weights[relu_alu_weight_index(cfg, index, alu_slot)]
+                            chains[h % 4] = _fma_f32x2((a0, a1), (w, w), chains[h % 4])
                 sum_x = cute.arch.add_packed_f32x2(chains[0], chains[2])
                 sum_y = cute.arch.add_packed_f32x2(chains[1], chains[3])
                 total = cute.arch.add_packed_f32x2(sum_x, sum_y)
@@ -728,6 +800,7 @@ def _reduce_rows(
     base=0,
     key_slot=0,
     relu_block_base=None,
+    uniform_weight=None,
 ) -> None:
     """Score this thread's KV row against each query row of the tile.
 
@@ -754,6 +827,7 @@ def _reduce_rows(
                 fragment,
                 base,
                 alu_slot,
+                uniform_weight=uniform_weight,
             )
 
         _with_relu_slot(cfg, key_slot, relu_block_base, reduce_slot)
@@ -772,4 +846,5 @@ def _reduce_rows(
         base,
         key_slot=key_slot,
         relu_block_base=relu_block_base,
+        uniform_weight=uniform_weight,
     )
