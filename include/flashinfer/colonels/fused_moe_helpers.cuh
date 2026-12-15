@@ -69,19 +69,6 @@ __device__ __forceinline__ int wait_for_routing(const int* padded_count) {
   return count;
 }
 
-// Persistent kernels reduce into a cleared output. Signal them early, but
-// preserve stream ordering for both the clear and the routing data they read.
-template <int VECTORS_PER_THREAD>
-__global__ void colonels_clear_output(uint4* out, int vectors) {
-  cudaTriggerProgrammaticLaunchCompletion();
-  cudaGridDependencySynchronize();
-#pragma unroll
-  for (int j = 0; j < VECTORS_PER_THREAD; ++j) {
-    int i = (blockIdx.x * VECTORS_PER_THREAD + j) * blockDim.x + threadIdx.x;
-    if (i < vectors) out[i] = make_uint4(0, 0, 0, 0);
-  }
-}
-
 #define IS_SM90A (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && __CUDA_ARCH__ < 1000)
 
 __forceinline__ PFN_cuTensorMapEncodeTiled_v12000 get_cuTensorMapEncodeTiled() {

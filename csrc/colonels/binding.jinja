@@ -157,13 +157,7 @@ bool run(TensorView input, TensorView w1, TensorView w2_tensor,
   {% endif %}
   {% if variant.startswith("bf16_sm100") %}
   if (clear_output) {
-    constexpr int threads = 128, vectors_per_thread = 8;
-    const int vectors = output.numel() / 8;
-    const int blocks = flashinfer::ceil_div(vectors, threads * vectors_per_thread);
-    auto attr = colonels_pdl_attribute(enable_pdl);
-    cudaLaunchConfig_t config{dim3(blocks), dim3(threads), 0, stream, &attr, 1};
-    gpuErrchk(cudaLaunchKernelEx(&config, colonels_clear_output<vectors_per_thread>,
-                                 reinterpret_cast<uint4*>(out), vectors));
+    gpuErrchk(cudaMemsetAsync(out, 0, output.numel() * sizeof(*out), stream));
   }
   {% endif %}
   {% if variant != "bf16_gemv" %}
