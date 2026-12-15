@@ -467,6 +467,11 @@ def _check_qsa_prefill_topk_indexer_inputs(
     for name, t in tensors:
         if not t.is_contiguous():
             raise ValueError(f"{name} must be contiguous.")
+        # The kernel reads raw storage, which holds the opposite sign of a
+        # lazy negative view (the dtypes above are real, so there is no
+        # conjugate bit to check).
+        if t.is_neg():
+            raise ValueError(f"{name} must not be a lazy negative view.")
     # The kernel uses 16-byte vector loads on the BF16 buffers. Fresh torch
     # allocations are aligned; only storage-offset views can fail this. FP8
     # inputs are widened into fresh buffers first, so they need no alignment.
@@ -490,6 +495,8 @@ def _check_qsa_prefill_topk_indexer_inputs(
             )
         if out.data_ptr() % 16:
             raise ValueError("out must be 16-byte aligned (storage-offset view).")
+        if out.is_neg():
+            raise ValueError("out must not be a lazy negative view.")
         # Rows are written while other rows are still reading the inputs.
         out_lo = out.data_ptr()
         out_hi = out_lo + out.numel() * out.element_size()

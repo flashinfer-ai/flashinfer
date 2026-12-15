@@ -374,6 +374,33 @@ def test_input_validation():
         qsa_prefill_topk_indexer(*inp, backend="fa2")
 
 
+def test_lazy_negative_views_are_rejected():
+    """A lazy negative view is contiguous and aligned, but its storage holds
+    the opposite sign, and the kernel reads storage. Every input and a
+    caller-provided out are rejected on the host."""
+    inp = list(make_inputs((0,), (2056,), seed=14))
+    names = (
+        "q",
+        "compressed_keys",
+        "row_starts",
+        "row_ends",
+        "query_positions",
+        "sequence_lengths_for_rows",
+    )
+    for i, name in enumerate(names):
+        bad = list(inp)
+        bad[i] = torch._neg_view(-inp[i])  # same values, negated storage
+        assert bad[i].is_neg() and torch.equal(bad[i], inp[i])
+        for backend in ("auto", "specialized"):
+            with pytest.raises(ValueError, match=f"{name} must not be a lazy negative"):
+                qsa_prefill_topk_indexer(*bad, backend=backend)
+    out = torch._neg_view(
+        torch.zeros((inp[0].shape[0], WIDTH), dtype=torch.int32, device="cuda")
+    )
+    with pytest.raises(ValueError, match="out must not be a lazy negative"):
+        qsa_prefill_topk_indexer(*inp, out=out, backend="specialized")
+
+
 def test_kill_switch_never_dispatches(monkeypatch):
     """FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1 must never dispatch the
     specialized kernel; with no other implementation of this contract the
