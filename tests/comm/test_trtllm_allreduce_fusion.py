@@ -23,6 +23,7 @@ from flashinfer.utils import get_compute_capability
 
 from flashinfer.comm.mnnvl import TorchDistBackend
 from tests.comm.test_helpers.rank_launch import launch_ranks
+from tests.comm.test_helpers.rmsnorm import rms_norm_reference
 from tests.infra.test_helpers.parametrize import (
     pairwise_product_cases,
     parametrize_product,
@@ -1010,9 +1011,7 @@ def _ws2_torch_reference(x_all, residual, gamma, weight_bias):
     """fp32 sum -> bf16, + residual -> bf16, RMSNorm in fp32 -> bf16."""
     s = torch.stack([x.float() for x in x_all]).sum(0).to(residual.dtype)
     h = (s.float() + residual.float()).to(residual.dtype)
-    hf = h.float()
-    rstd = torch.rsqrt(hf.pow(2).mean(-1, keepdim=True) + _WS2_EPS)
-    return s, h, (hf * rstd * (weight_bias + gamma.float())).to(residual.dtype)
+    return s, h, rms_norm_reference(h, gamma, eps=_WS2_EPS, weight_bias=weight_bias)
 
 
 def _ws2_alias(aliasing, x, residual):

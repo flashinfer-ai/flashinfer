@@ -17,6 +17,7 @@ from tests.comm.test_helpers.distributed import (
     gpu_cases,
     run_processes,
 )
+from tests.comm.test_helpers.rmsnorm import rms_norm_reference
 
 
 HIDDEN_SIZE = 7168
@@ -343,14 +344,7 @@ def _reduction_worker(
             allreduce_ref = _rank_order_state_allreduce(local, dtype, group)
             allreduce_ref_f32 = allreduce_ref.float()
             residual_ref = (allreduce_ref_f32 + residual_in.float()).to(dtype)
-            residual_ref_f32 = residual_ref.float()
-            norm_ref = (
-                residual_ref_f32
-                * torch.rsqrt(
-                    residual_ref_f32.square().mean(dim=-1, keepdim=True) + rms_eps
-                )
-                * rms_gamma.float()
-            ).to(dtype)
+            norm_ref = rms_norm_reference(residual_ref, rms_gamma, eps=rms_eps)
 
             # Calls without the all-reduce output run the same kernels against
             # the loader-owned scratch tensor; the rows below cover its first
