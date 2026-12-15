@@ -195,6 +195,7 @@ def _compile_mxfp4_ratchet_k2(
     streaming_store: bool = False,
     sorted_tiles: bool = False,
     kv_stages: int = 4,
+    hoist_tiles: bool = False,
 ):
     attrs = dict(
         pdl=pdl,
@@ -238,6 +239,7 @@ def _compile_mxfp4_ratchet_k2(
         ratchet_resume_cursor=resume_cursor,
         ratchet_streaming_store=streaming_store,
         ratchet_sorted_tiles=sorted_tiles,
+        ratchet_hoist_tiles=hoist_tiles,
     )
     if not use_relu_trick and DTYPES[signature[4][0]] == cutlass.BFloat16:
         attrs["weight_dtype"] = cutlass.BFloat16
@@ -596,6 +598,7 @@ class RatchetTopK:
                 os.environ.get("FLASHINFER_RATCHET_H64_KV_STAGES", str(self.fp8_kv_stages))
                 or str(self.fp8_kv_stages)
             )
+        self.use_fp4_hoist_tiles = _env_flag("FLASHINFER_RATCHET_FP4_HOIST_TILES", False)
         self.fp4_kv_stages = int(
             os.environ.get("FLASHINFER_RATCHET_FP4_KV_STAGES", "6") or "6"
         )
@@ -941,6 +944,7 @@ class RatchetTopK:
             0, False, max_smem_tiles, cols0, prepare_sf, sms, _sig(k2_w0_args[:-2]),
             use_relu_trick=use_relu_trick, pdl=self.pdl, w0_dense=self.use_w0_dense,
             kv_stages=self.fp4_kv_stages,
+            hoist_tiles=self.use_fp4_hoist_tiles,
         )
         k2_filt_fn = _compile_mxfp4_ratchet_k2(
             64, True, max_smem_tiles, cols_filt, prepare_sf, sms,
@@ -951,6 +955,7 @@ class RatchetTopK:
             streaming_store=self.use_streaming_store,
             sorted_tiles=self.use_causal_exit,
             kv_stages=self.fp4_kv_stages,
+            hoist_tiles=self.use_fp4_hoist_tiles,
         )
         k2_final_fn = (
             _compile_mxfp4_ratchet_k2(
@@ -962,6 +967,7 @@ class RatchetTopK:
                 streaming_store=self.use_streaming_store,
                 sorted_tiles=self.use_causal_exit,
                 kv_stages=self.fp4_kv_stages,
+                hoist_tiles=self.use_fp4_hoist_tiles,
             )
             if self.final_tile_mult == 8
             else k2_filt_fn
@@ -978,6 +984,7 @@ class RatchetTopK:
                 streaming_store=self.use_streaming_store,
                 sorted_tiles=self.use_causal_exit,
                 kv_stages=self.fp4_kv_stages,
+                hoist_tiles=self.use_fp4_hoist_tiles,
             )
             if len(self.final_wave_chunks) > 1
             else None

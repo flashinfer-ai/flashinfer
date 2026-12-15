@@ -233,6 +233,7 @@ class FP4PrefillMQALogitsKernel:
         ratchet_resume_cursor: bool = False,
         ratchet_streaming_store: bool = False,
         ratchet_sorted_tiles: bool = False,
+        ratchet_hoist_tiles: bool = False,
     ):
         # Static FP4 invariants imposed by the TMEM and SMEM layouts below.
         self.bank_local_candidates = bool(bank_local_candidates)
@@ -396,6 +397,20 @@ class FP4PrefillMQALogitsKernel:
             and output_dtype == cutlass.Float32
         )
         self.filter_unroll = 2 if local_blocks and self.paired_fp32_blocks else 4
+        # Ratchet starts at KV zero and advances by 8 KV blocks per unrolled
+        # group. Each group stays inside one 16-KV super-tile; reuse its base.
+        self.ratchet_hoist_tiles = (
+            bool(ratchet_hoist_tiles)
+            and self.ratchet_tile_mult == 8
+            and self.ratchet_max_smem_tiles > 0
+            and not self.ratchet_w0_dense
+            and self.interleaved_queries
+            and not self.native_lowp
+            and not self.paired_fp32_blocks
+            and self.num_groups == 2
+            and self.filter_unroll == 4
+            and num_kv_stages == 6
+        )
 
         self.num_math_threads = self.num_groups * 256
         self.num_specialized_threads = 128
@@ -3849,6 +3864,15 @@ class FP4PrefillMQALogitsKernel:
                                 kv_idx + (self.filter_unroll - 1) * self.num_groups
                                 < num_kv
                             ):
+                                if cutlass.const_expr(self.ratchet_hoist_tiles):
+                                    ratchet_group_base = (
+                                        cutlass.Int32(
+                                            cutlass.Uint32(
+                                                sTiles[kv_idx >> self.ratchet_kv_shift]
+                                            )
+                                        ) * self.ratchet_kv_per_tile
+                                        + (kv_idx & self.ratchet_kv_mask)
+                                    ) * 128
                                 for _kv_unroll in cutlass.range_constexpr(
                                     self.filter_unroll
                                 ):
@@ -4238,16 +4262,23 @@ class FP4PrefillMQALogitsKernel:
                                             + umma_cons_state_0.index
                                         )
                                         umma_cons_state_0.advance()
-                                    if cutlass.const_expr(
-                                        self.ratchet_max_smem_tiles > 0
-                                    ):
-                                        kv_pos = (
-                                            cutlass.Int32(
-                                cutlass.Uint32(sTiles[kv_idx >> self.ratchet_kv_shift])
-                            )
-                            * self.ratchet_kv_per_tile
-                            + (kv_idx & self.ratchet_kv_mask) + math_group
-                                        ) * 128 + m_coord
+                                    if cutlass.const_expr(self.ratchet_max_smem_tiles > 0):
+                                        if cutlass.const_expr(self.ratchet_hoist_tiles):
+                                            kv_pos = (
+                                                ratchet_group_base
+                                                + _kv_unroll * (self.num_groups * 128)
+                                                + math_group * 128 + m_coord
+                                            )
+                                        else:
+                                            kv_pos = (
+                                                cutlass.Int32(
+                                                    cutlass.Uint32(
+                                                        sTiles[kv_idx >> self.ratchet_kv_shift]
+                                                    )
+                                                ) * self.ratchet_kv_per_tile
+                                                + (kv_idx & self.ratchet_kv_mask)
+                                                + math_group
+                                            ) * 128 + m_coord
                                     if cutlass.const_expr(self.ratchet_w0_dense):
                                         _wp = (kv_idx + math_group) * 128 + m_coord
                                         for local_q in cutlass.range_constexpr(
