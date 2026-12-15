@@ -415,6 +415,9 @@ class ColonelsRunner(MoERunner):
             return True
         workspace = self._workspace(*x.shape)
         gemv = tactic.variant == "bf16_gemv"
+        clear = None
+        if tactic.variant.startswith("bf16_sm100"):
+            clear = self.runtime.prepare_output_clear(out, routes, weights, routing_aux)
         if routes.dtype == torch.int32:
             ids, weights = self._routes(routes, weights, routing_aux)
             routing = (
@@ -439,6 +442,8 @@ class ColonelsRunner(MoERunner):
             scratch = self.runtime.allocate_scratch(
                 self.config.experts.intermediate_size, self.device, tactic.block_m
             )
+        if clear is not None:
+            clear.run(out)
         return self.runtime.launch(
             tactic,
             self.kind,
@@ -449,6 +454,7 @@ class ColonelsRunner(MoERunner):
             weights,
             out,
             scratch=scratch,
+            zero_output=clear is None,
             x_scale=xs,
             w1_scale=s1,
             w2_scale=s2,

@@ -188,12 +188,7 @@ __device__ __forceinline__ void fused_moe_bf16_wgmma_up_down_acc_body(
   const int UP_TILES =
       ((N + C::MMA_N_UP * C::N_GROUPS - 1) / (C::MMA_N_UP * C::N_GROUPS)) * C::N_GROUPS;
   const int LOCAL_UP_TILES = UP_TILES / C::N_GROUPS;
-  const int total_tokens = num_tokens_post_padded[0];
-  const int total_blocks = flashinfer::ceil_div(total_tokens, C::BM);
-  const uint32_t block_start = blockIdx.x / C::CLUSTERS;
-  if (block_start >= total_blocks) {
-    return;
-  }
+
   int cta_rank = 0;
   if constexpr (C::CLUSTERS > 1) {
     asm volatile("mov.b32 %0, %%cluster_ctarank;" : "=r"(cta_rank));
@@ -229,7 +224,6 @@ __device__ __forceinline__ void fused_moe_bf16_wgmma_up_down_acc_body(
   typename C::smem_up& s = *reinterpret_cast<typename C::smem_up*>(sh + C::OVERLAY_OFF);
   typename C::smem_down& s_d = *reinterpret_cast<typename C::smem_down*>(sh + C::OVERLAY_OFF);
 
-  // Since it reduces occupancy to 1, is there a reason to request less?
   if (threadIdx.x == 0) {
     for (int i = 0; i < C::STAGES; i++) {
       init_barrier(&bar[i], 1, 0);
@@ -256,6 +250,15 @@ __device__ __forceinline__ void fused_moe_bf16_wgmma_up_down_acc_body(
   asm volatile("mov.u32 %0, %%smid;" : "=r"(scratch_sm));
   const uint32_t scratch_row_base = scratch_sm * C::SCRATCH_ROWS_PER_SM;
   uint32_t tmem_addr = smem_p.tmem_addr;
+
+  const int total_tokens = wait_for_routing(num_tokens_post_padded);
+  const int total_blocks = flashinfer::ceil_div(total_tokens, C::BM);
+  const uint32_t block_start = blockIdx.x / C::CLUSTERS;
+  if (block_start >= total_blocks) {
+    // Padding CTAs have also allocated TMEM by the time routing completes.
+    if (warp_id == 1) tmem_dealloc<C::CTA_GROUP>(tmem_addr, C::TMEM_COLS);
+    return;
+  }
   int smem_stage = 0;
   int p = 0;
   x_tile_cursor<C::STAGES> x_cursor;
@@ -896,32 +899,26 @@ bool launch_fused_moe_kernel_up_down_acc_impl(
       if (res != CUDA_SUCCESS) return false;
     }
 
+    cudaLaunchAttribute attrs[3]{colonels_pdl_attribute()};
+    cudaLaunchConfig_t config{dimGrid, dimBlock, launch_smem, stream, attrs, 1};
     if constexpr (!PREFERRED_CLUSTERS) {
-      kernel<<<dimGrid, dimBlock, launch_smem, stream>>>(
-          tensor_map_x, tensor_map_w, tensor_map_w2, tensor_map_s, tensor_map_s_partial, scratchpad,
-          out, sorted_token_ids, expert_ids, num_tokens_post_padded, topk_weights, top_k, M, N, K,
-          scaling_factor, activation_params);
+      gpuErrchk(cudaLaunchKernelEx(
+          &config, kernel, tensor_map_x, tensor_map_w, tensor_map_w2, tensor_map_s,
+          tensor_map_s_partial, scratchpad, out, sorted_token_ids, expert_ids,
+          num_tokens_post_padded, topk_weights, top_k, M, N, K, scaling_factor, activation_params));
     } else {
-      cudaLaunchAttribute attributes[2]{};
       // CUDA fills space left by preferred clusters with half-sized M128 clusters.
-      attributes[0].id = cudaLaunchAttributeClusterDimension;
-      attributes[0].val.clusterDim = {F::CLUSTERS, 1, 1};
-      attributes[1].id = cudaLaunchAttributePreferredClusterDimension;
-      attributes[1].val.preferredClusterDim = {C::CLUSTERS, 1, 1};
-      cudaLaunchConfig_t config{};
-      config.gridDim = dimGrid;
-      config.blockDim = dimBlock;
-      config.dynamicSmemBytes = launch_smem;
-      config.stream = stream;
-      config.attrs = attributes;
-      config.numAttrs = 2;
+      attrs[1].id = cudaLaunchAttributeClusterDimension;
+      attrs[1].val.clusterDim = {F::CLUSTERS, 1, 1};
+      attrs[2].id = cudaLaunchAttributePreferredClusterDimension;
+      attrs[2].val.preferredClusterDim = {C::CLUSTERS, 1, 1};
+      config.numAttrs = 3;
       gpuErrchk(cudaLaunchKernelEx(&config, kernel, tensor_map_x, tensor_map_w, tensor_map_w2,
                                    tensor_map_s, tensor_map_s_partial, scratchpad, out,
                                    sorted_token_ids, expert_ids, num_tokens_post_padded,
                                    topk_weights, top_k, M, N, K, scaling_factor, activation_params,
                                    tensor_map_s_fallback));
     }
-    gpuErrchk(cudaGetLastError());
     return true;
   }
   return false;

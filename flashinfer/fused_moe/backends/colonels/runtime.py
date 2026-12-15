@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from functools import cache
 import os
+from threading import local
 
 import torch
 
@@ -8,6 +9,7 @@ from ...cute_dsl.moe_utils import (
     _get_moe_utils_module,
     allocate_moe_sort_buffers,
     get_max_num_tiles,
+    moe_output_memset_inplace,
     moe_sort,
 )
 from ....jit.colonels import gen_colonels_module
@@ -77,6 +79,53 @@ def load_kernel(tactic, activation, arch):
     return _load_module(
         tactic.variant, tactic.compilation_parameters(), activation, arch
     )
+
+
+# Concurrent captures cannot share a stream or re-record each other's events.
+_thread_local = local()
+
+
+def overlaps(a, b):
+    # All operands have been validated as contiguous.
+    return (
+        a.data_ptr() < b.data_ptr() + b.nbytes
+        and b.data_ptr() < a.data_ptr() + a.nbytes
+    )
+
+
+class _OutputClear:
+    def __init__(self, device):
+        self.stream = torch.cuda.Stream(device=device)
+        # PyTorch creates the CUDA event handles on the first record.
+        self.ready = self.stream.record_event()
+        self.done = self.stream.record_event()
+
+    def run(self, out):
+        self.stream.wait_event(self.ready)
+        try:
+            with torch.cuda.stream(self.stream):
+                moe_output_memset_inplace(out)
+        finally:
+            self.done.record(self.stream)
+            self.done.wait()
+
+
+def prepare_output_clear(out, *routing_inputs):
+    if not hasattr(_thread_local, "clears"):
+        _thread_local.clears = {}
+    clears = _thread_local.clears
+    if not torch.cuda.is_current_stream_capturing():
+        # Warm the resources, but avoid switching streams in eager mode.
+        if out.device not in clears:
+            clears[out.device] = _OutputClear(out.device)
+        return None
+
+    # Capture may run on a different thread, or routing may read a view of out.
+    clear = clears.get(out.device)
+    if clear is None or any(overlaps(out, t) for t in routing_inputs):
+        return None
+    clear.ready.record()
+    return clear
 
 
 class Workspace:
@@ -239,17 +288,8 @@ def launch(
     for index, target in enumerate(writes):
         if target is None or not target.numel():
             continue
-        start = target.data_ptr()
-        end = start + target.numel() * target.element_size()
         for tensor in reads + writes[index + 1 :]:
-            if (
-                tensor is not None
-                and tensor.numel()
-                and (
-                    start < tensor.data_ptr() + tensor.numel() * tensor.element_size()
-                    and tensor.data_ptr() < end
-                )
-            ):
+            if tensor is not None and tensor.numel() and overlaps(target, tensor):
                 raise ValueError(
                     "Output and mutable workspace must not alias other launch buffers"
                 )
@@ -259,12 +299,10 @@ def launch(
     with torch.cuda.device(device):
         major, minor = torch.cuda.get_device_capability(device)
         module = load_kernel(tactic, activation, major * 10 + minor)
-        if zero_output and not gemv:
-            out.zero_()
         if x.shape[0] == 0:
             return True
-        gemv_args = (
-            (
+        if gemv:
+            extra_args = (
                 tactic.block_n,
                 tactic.up_block_k,
                 tactic.block_k,
@@ -272,9 +310,12 @@ def launch(
                 zero_output,
                 tactic.weight_eviction,
             )
-            if gemv
-            else ()
-        )
+        elif tactic.variant.startswith("bf16_sm100"):
+            extra_args = (zero_output,)
+        else:
+            if zero_output:
+                out.zero_()
+            extra_args = ()
         return module.run(
             x,
             w1,
@@ -294,5 +335,5 @@ def launch(
             tactic.cluster_fallback,
             torch.cuda.current_stream(device).cuda_stream,
             get_num_sm_ids(device.index) if "gmem" in tactic.variant else 0,
-            *gemv_args,
+            *extra_args,
         )

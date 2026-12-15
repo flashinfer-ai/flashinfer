@@ -97,8 +97,17 @@ expert maps or fused shared experts.
 By default, `FromLogits` uses programmatic dependent launch (PDL) for batches
 of up to 256 tokens so routing can start while the gate projection finishes.
 Set `ExecutionConfig.enable_pdl` to override this routing choice.
-GEMV separately uses PDL internally so the down projection can
-prefetch weights while the up projection computes activations.
+When the router signals early, the GEMV up projection can initialize its
+barriers while routing runs. It waits for the selected IDs before signaling
+the down projection, which prefetches weights while the up projection
+computes activations. During CUDA graph capture the Blackwell persistent
+GEMM path schedules a memset on an auxiliary stream alongside routing.
+Warmup prepares one stream and two events per host thread and device.
+All layers and batch sizes on that thread and device reuse them.
+The stream waits for prior users of the output, then rejoins the caller
+before GEMM. Eager calls, direct launches, captures on a thread without
+warmup, and cases where the output overlaps a routing input keep the
+separate PDL-aware clear.
 GEMV and the Blackwell persistent kernels also signal that a following
 PDL-aware kernel, such as a shared expert's first GEMM, can start its
 prologue. The consumer still waits for the routed output before reading it.

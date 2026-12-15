@@ -289,8 +289,9 @@ def test_routing_from_logits(m, variant, dtype, enable_pdl):
             actual = layer(replace(act, routing_logits=logits @ gate), pack)
             torch.mm(actual, identity, out=projected)
     torch.cuda.current_stream().wait_stream(stream)
-    for shift in (0, 17):
-        logits.copy_(logits.roll(shift, dims=1))
+    # Change the padded count between replays. A column shift alone only renames experts.
+    for replay_logits in (logits[:1].roll(17, dims=1), logits.clone()):
+        logits.copy_(replay_logits)
         graph.replay()
         torch.testing.assert_close(projected, actual, rtol=0, atol=0)
         scores, ids = logits.topk(k, dim=-1)
@@ -704,35 +705,17 @@ def test_direct_launch_buffers():
     ids, weights = runner._routes(act.topk_ids, act.topk_weights, runner._empty)
     routing = runner._workspace(*act.hidden_states_q.shape).sort(ids, weights, 5, 64)
     view = pack.get_view("colonels_bf16")
-    output = torch.empty_like(act.hidden_states_q)
-    assert launch(
-        tactic, 0, act.hidden_states_q, view["w1"], view["w2"], routing, weights, output
-    )
+    output = torch.full_like(act.hidden_states_q, float("nan"))
+    args = (tactic, 0, act.hidden_states_q, view["w1"], view["w2"], routing, weights)
+    assert launch(*args, output)
     torch.testing.assert_close(output, reference, rtol=0.05, atol=0.002)
+    assert launch(*args, output, zero_output=False)
+    torch.testing.assert_close(output, reference * 2, rtol=0.05, atol=0.004)
     with pytest.raises(ValueError, match="alias"):
-        launch(
-            tactic,
-            0,
-            act.hidden_states_q,
-            view["w1"],
-            view["w2"],
-            routing,
-            weights,
-            act.hidden_states_q,
-        )
+        launch(*args, act.hidden_states_q)
     flags = torch.zeros(100, dtype=torch.int32, device="cuda")
     with pytest.raises(Exception, match="Completion flags"):
-        launch(
-            tactic,
-            0,
-            act.hidden_states_q,
-            view["w1"],
-            view["w2"],
-            routing,
-            weights,
-            output,
-            experts_done=flags,
-        )
+        launch(*args, output, experts_done=flags)
 
 
 @pytest.mark.parametrize(

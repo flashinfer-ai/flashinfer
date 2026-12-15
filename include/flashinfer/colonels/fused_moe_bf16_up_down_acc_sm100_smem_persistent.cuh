@@ -170,20 +170,7 @@ __global__ __cluster_dims__(C::CLUSTERS, 1, 1)
   // TMA zero-fills the missing DOWN weights when only 128 columns remain.
   const int n_stages_down = (N2 - 1) / C::BN2 + 1;
   const int SPLIT_K = (N + C::BLN - 1) / C::BLN;
-  const int total_tokens = num_tokens_post_padded[0];
-  // A graph replay can switch between sharing a tile and one tile per CTA.
-  const int stripes = C::PAIR && total_tokens <= pair_limit ? 2 : 1;
-  const int up_cols = C::BLN / stripes;
-  const int stripe = blockIdx.x % stripes;
-  const int up_start = stripe * up_cols;
-  const uint32_t work_start = blockIdx.x / (stripes * C::CTA_GROUP);
 
-  const int total_blocks = flashinfer::ceil_div(total_tokens, C::BM);
-  const int total_work = total_blocks * SPLIT_K;
-
-  if (work_start >= total_work) {
-    return;
-  }
   int cta_rank = 0;
   if constexpr (C::CTA_GROUP > 1) {
     asm volatile("mov.b32 %0, %%cluster_ctarank;" : "=r"(cta_rank));
@@ -209,8 +196,7 @@ __global__ __cluster_dims__(C::CLUSTERS, 1, 1)
   typename C::smem_up& s = *reinterpret_cast<typename C::smem_up*>(sh + C::OVERLAY_OFF);
   typename C::smem_down& s_d = *reinterpret_cast<typename C::smem_down*>(sh + C::OVERLAY_OFF);
 
-  // CLC cancels a whole cluster. Paired work fits in one wave, and in the
-  // fallback each CTA owns a different tile, so both use a static grid.
+  // Set up the peer barrier before routing determines whether this tile is paired.
   if (threadIdx.x == 0) {
     if constexpr (!C::PAIR) init_barrier(down_done, !C::RED_STORE ? C::EPILOGUE_THREADS : 1, 0);
     for (int i = 0; i < C::STAGES; i++) {
@@ -221,23 +207,40 @@ __global__ __cluster_dims__(C::CLUSTERS, 1, 1)
       init_barrier(e_to_c_bar + i, C::CTA_GROUP * C::EPILOGUE_THREADS, 0);
       init_barrier(c_to_e_bar + i, 1, 0);
     }
-    if (stripes == 2) {
+    if constexpr (C::PAIR) {
       init_barrier(&smem_p.peer_ready, 1, 0);
       expect_bytes(&smem_p.peer_ready, C::ACT_ELEMENTS / 2 * sizeof(bf16));
       asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
-    } else if constexpr (!C::PAIR) {
+    } else {
       clc_cursor<C::CLC_STAGES, C::CLUSTERS, C::CLC_READERS>::init(smem_p.clc, cta_rank);
     }
   } else if (warp_id == 1) {
     tmem_alloc<C::CTA_GROUP>(__cvta_generic_to_shared(&smem_p.tmem_addr), C::TMEM_COLS);
   }
 
-  if (stripes == 2 || C::CTA_GROUP > 1) {
+  if constexpr (C::CLUSTERS > 1) {
     cg::this_cluster().sync();
   } else {
     __syncthreads();
   }
   uint32_t tmem_addr = smem_p.tmem_addr;
+
+  const int total_tokens = wait_for_routing(num_tokens_post_padded);
+  // A graph replay can switch between sharing a tile and one tile per CTA.
+  const int stripes = C::PAIR && total_tokens <= pair_limit ? 2 : 1;
+  const int up_cols = C::BLN / stripes;
+  const int stripe = blockIdx.x % stripes;
+  const int up_start = stripe * up_cols;
+  const uint32_t work_start = blockIdx.x / (stripes * C::CTA_GROUP);
+
+  const int total_blocks = flashinfer::ceil_div(total_tokens, C::BM);
+  const int total_work = total_blocks * SPLIT_K;
+
+  if (work_start >= total_work) {
+    // Padding CTAs have also allocated TMEM by the time routing completes.
+    if (warp_id == 1) tmem_dealloc<C::CTA_GROUP>(tmem_addr, C::TMEM_COLS);
+    return;
+  }
   int smem_stage = 0;
   int p = 0;
   int down_done_phase = 0;
@@ -749,11 +752,11 @@ bool launch_fused_moe_kernel_up_down_acc(
                                 C::BK2))
       return false;
 
-    kernel<<<dimGrid, dimBlock, C::sMemSize, stream>>>(
-        tensor_map_x, tensor_map_w, tensor_map_w2, out, sorted_token_ids, expert_ids,
-        num_tokens_post_padded, topk_weights, top_k, M, N, K, scaling_factor, activation_params,
-        pair_limit);
-    gpuErrchk(cudaGetLastError());
+    auto attr = colonels_pdl_attribute();
+    cudaLaunchConfig_t config{dimGrid, dimBlock, C::sMemSize, stream, &attr, 1};
+    gpuErrchk(cudaLaunchKernelEx(&config, kernel, tensor_map_x, tensor_map_w, tensor_map_w2, out,
+                                 sorted_token_ids, expert_ids, num_tokens_post_padded, topk_weights,
+                                 top_k, M, N, K, scaling_factor, activation_params, pair_limit));
     return true;
   }
   return false;

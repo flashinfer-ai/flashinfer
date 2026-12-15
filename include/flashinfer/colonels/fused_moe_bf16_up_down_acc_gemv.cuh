@@ -73,7 +73,18 @@ __global__ __launch_bounds__((WARPS + 1) * 32, 1) void up_activation(
   static_assert(ROWS % GROUPS == 0 && ACC_ROWS > 0);
   static_assert(LANES == 32 ? (ROWS % 4 == 0 && BN <= 128)
                             : (LANES == 16 ? ROWS % 8 == 0 : ROWS % 16 == 0));
-  // DOWN can prefetch weights while UP produces the activations it will wait for.
+  extern __shared__ __align__(1024) unsigned char storage[];
+  __shared__ uint64_t full[STAGES], empty[STAGES];
+  if (threadIdx.x < STAGES) {
+    init_barrier(full + threadIdx.x, 1, 0);
+    init_barrier(empty + threadIdx.x, WARPS, 0);
+  }
+  cuda::ptx::fence_proxy_async(cuda::ptx::space_shared);
+  __syncthreads();
+
+  // DOWN prefetches by expert ID before waiting for UP. Finish waiting for
+  // routing before signaling DOWN, even for masked routes.
+  cudaGridDependencySynchronize();
   cudaTriggerProgrammaticLaunchCompletion();
   // DOWN waits for all UP blocks. Clear before any exits, even for fully masked rows.
   if (out_to_clear) {
@@ -92,14 +103,6 @@ __global__ __launch_bounds__((WARPS + 1) * 32, 1) void up_activation(
   const int lane = threadIdx.x % 32;
   const int warp = threadIdx.x / 32;
   const int block_row = tile_id * BN;
-  extern __shared__ __align__(1024) unsigned char storage[];
-  __shared__ uint64_t full[STAGES], empty[STAGES];
-  if (threadIdx.x < STAGES) {
-    init_barrier(full + threadIdx.x, 1, 0);
-    init_barrier(empty + threadIdx.x, WARPS, 0);
-  }
-  cuda::ptx::fence_proxy_async(cuda::ptx::space_shared);
-  __syncthreads();
   const int tiles = K / BK;
   if (warp == 0) {
     // Small UP tiles keep the ring resident alongside enough consumer warps.
@@ -315,21 +318,14 @@ bool launch(Up up, Down down, int bn, int up_bk, int bk, int down_bn, const bf16
                     : encode_bf16_weight_map_row_major(&down_map, w2, experts, k, i, bk)))
     return false;
 
-  const int up_bytes = bn * up_bk * STAGES * sizeof(bf16);
-  const int down_bytes = bk * down_bn * STAGES * sizeof(bf16);
+  const size_t up_bytes = bn * up_bk * STAGES * sizeof(bf16);
+  const size_t down_bytes = bk * down_bn * STAGES * sizeof(bf16);
   gpuErrchk(cudaFuncSetAttribute(up, cudaFuncAttributeMaxDynamicSharedMemorySize, up_bytes));
   gpuErrchk(cudaFuncSetAttribute(down, cudaFuncAttributeMaxDynamicSharedMemorySize, down_bytes));
-  cudaLaunchAttribute attr{};
-  attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
-  attr.val.programmaticStreamSerializationAllowed = 1;
-  cudaLaunchConfig_t up_config{};
-  up_config.blockDim = dim3((WARPS + 1) * 32);
-  up_config.dynamicSmemBytes = up_bytes;
-  up_config.stream = stream;
+  auto attr = colonels_pdl_attribute();
+  cudaLaunchConfig_t up_config{{}, dim3((WARPS + 1) * 32), up_bytes, stream, &attr, 1};
   cudaLaunchConfig_t down_config = up_config;
   down_config.dynamicSmemBytes = down_bytes;
-  down_config.attrs = &attr;
-  down_config.numAttrs = 1;
 
   // Keep every token's routes in one grid so UP clears each output row exactly once.
   const int tokens_per_grid = max_grid_y / top_k;
