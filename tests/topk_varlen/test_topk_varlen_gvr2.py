@@ -1533,6 +1533,25 @@ def test_gvr2_hopper_hint_free_split_replay(batch, next_n):
         valid = _row_valid_lens([n] + [0] * (batch - 1), rows, next_n, 1, width)
         target = next_n - 1
         row = logits[target]
+        # The last sampled pair supplies eight of the 48 high scores. Check
+        # the histogram decision before exact fallback can hide a missing
+        # half-sector at the second stripe or strided-tail boundary.
+        for pairs in (511, 512, 513, 1023, 1024, 1025):
+            end = pairs * stride + 3
+            lengths[0] = end
+            row[:end].zero_()
+            row[end:] = 3e38
+            for pair in (0, 1, 2, 3, 4, pairs - 1):
+                row[pair * stride : pair * stride + 8] = 10
+            slab.fill_(-1)
+            indices.fill_(-2)
+            graph.replay()
+            assert (slab[target, 1::2] != -1).sum() == 48
+            _check_varlen_rows(
+                logits[target : target + 1], indices[target : target + 1], [end], k
+            )
+            assert not workspace[:first].any()
+        lengths[0] = n
         sample = torch.arange(16, device=_DEV)[:, None] * stride + torch.arange(
             8, device=_DEV
         )

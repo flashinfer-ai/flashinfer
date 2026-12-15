@@ -2197,12 +2197,24 @@ class GvrMainKernel:
             fsa = cute.make_rmem_tensor((4,), cutlass.Float32)
             fsb = cute.make_rmem_tensor((4,), cutlass.Float32)
             shas = cutlass.Int32(0)
-            if tidx < SMP:
+            sample_threads = SMP
+            if cutlass.const_expr(self.hopper_split):
+                sample_threads = SMP * cutlass.Int32(2)
+            if tidx < sample_threads:
                 shas = cutlass.Int32(1)
             if shas != cutlass.Int32(0):
-                p4 = tidx * SS2 * cutlass.Int32(2)
-                C.ld_g_f32x4(atom128, x_addr, p4, fsa)
-                C.ld_g_f32x4(atom128, x_addr, p4 + cutlass.Int32(1), fsb)
+                if cutlass.const_expr(self.hopper_split):
+                    # Adjacent lanes read the two float4s of one 32-byte sector.
+                    # A second stripe covers the rest of the first BLK pairs;
+                    # the strided tail still starts at pair BLK.
+                    sample_line = (tidx & cutlass.Int32(-2)) * SS2 + (tidx & cutlass.Int32(1))
+                    C.ld_g_f32x4(atom128, x_addr, sample_line, fsa)
+                    if tidx + cutlass.Int32(BLK) < sample_threads:
+                        C.ld_g_f32x4(atom128, x_addr, sample_line + cutlass.Int32(BLK) * SS2, fsb)
+                else:
+                    sample_line = tidx * SS2 * cutlass.Int32(2)
+                    C.ld_g_f32x4(atom128, x_addr, sample_line, fsa)
+                    C.ld_g_f32x4(atom128, x_addr, sample_line + cutlass.Int32(1), fsb)
                 if cutlass.const_expr(self.prefill):
                     # only thread 0's float4 0 holds the <=3 lead lanes; substitute
                     # lane 3 (a -inf would drive f2s_rz to INT_MIN and index the
@@ -2220,9 +2232,10 @@ class GvrMainKernel:
                 for t in cutlass.range_constexpr(4):
                     smn = C.fmin_f32(smn, fsa[t])
                     smx = C.fmax_f32(smx, fsa[t])
-                for t in cutlass.range_constexpr(4):
-                    smn = C.fmin_f32(smn, fsb[t])
-                    smx = C.fmax_f32(smx, fsb[t])
+                if cutlass.const_expr(not self.hopper_split) or tidx + cutlass.Int32(BLK) < sample_threads:
+                    for t in cutlass.range_constexpr(4):
+                        smn = C.fmin_f32(smn, fsb[t])
+                        smx = C.fmax_f32(smx, fsb[t])
             fma_ = cute.make_rmem_tensor((4,), cutlass.Float32)  # strided-tail pair bufs
             fmb_ = cute.make_rmem_tensor((4,), cutlass.Float32)
             j = tidx + cutlass.Int32(BLK)  # strided tail
@@ -2326,11 +2339,12 @@ class GvrMainKernel:
                         if bq > cutlass.Int32(NBS - 1):
                             bq = cutlass.Int32(NBS - 1)
                         C.atomic_add_cta(s_hist.iterator + bq, cutlass.Int32(1))
-                    for t in cutlass.range_constexpr(4):
-                        bq = C.f2s_rz((fsb[t] - SMIN) * sc_s)
-                        if bq > cutlass.Int32(NBS - 1):
-                            bq = cutlass.Int32(NBS - 1)
-                        C.atomic_add_cta(s_hist.iterator + bq, cutlass.Int32(1))
+                    if cutlass.const_expr(not self.hopper_split) or tidx + cutlass.Int32(BLK) < sample_threads:
+                        for t in cutlass.range_constexpr(4):
+                            bq = C.f2s_rz((fsb[t] - SMIN) * sc_s)
+                            if bq > cutlass.Int32(NBS - 1):
+                                bq = cutlass.Int32(NBS - 1)
+                            C.atomic_add_cta(s_hist.iterator + bq, cutlass.Int32(1))
                 j = tidx + cutlass.Int32(BLK)  # tail re-loads
                 while j < SMP:
                     p4 = j * SS2 * cutlass.Int32(2)
