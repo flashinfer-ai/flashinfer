@@ -186,23 +186,24 @@ class Workspace:
         # The fused path needs packed top-k scratch but no inverse permutation.
         packed = buffers["out_expanded_idx_to_permuted_idx"]
         histogram = packed.new_empty(max(512, 2 * experts))
-        _get_moe_utils_module().flashinfer_moe_sort_from_logits(
-            logits,
-            weights,
-            packed,
-            ids,
-            histogram,
-            sorted_ids,
-            tile_experts,
-            buffers["out_tile_idx_to_mn_limit"],
-            count,
-            buffers["out_num_non_exiting_tiles"],
-            block_m,
-            torch.cuda.current_stream().cuda_stream,
-            bias,
-            scale,
-            enable_pdl,
-        )
+        with torch.cuda.device(logits.device):
+            _get_moe_utils_module().flashinfer_moe_sort_from_logits(
+                logits,
+                weights,
+                packed,
+                ids,
+                histogram,
+                sorted_ids,
+                tile_experts,
+                buffers["out_tile_idx_to_mn_limit"],
+                count,
+                buffers["out_num_non_exiting_tiles"],
+                block_m,
+                torch.cuda.current_stream().cuda_stream,
+                bias,
+                scale,
+                enable_pdl,
+            )
         return (ids if ids is not None else sorted_ids), tile_experts, count
 
     def _sort_on_device(self, ids, weights, num_experts, block_m):
