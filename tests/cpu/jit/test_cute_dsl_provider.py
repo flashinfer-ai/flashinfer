@@ -207,6 +207,68 @@ def test_registered_operations_enumerate_without_gpu():
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("sm_count", [148, 160])
+def test_mm_mxfp8_provider_covers_runner_tactics(monkeypatch, sm_count):
+    """Every kernel mm_mxfp8's cute-dsl runner can launch (bf16 out, PDL) is
+    packaged, under the name and source hash the runtime looks up."""
+    pytest.importorskip("cutlass")
+    import types
+
+    import torch
+
+    from flashinfer.gemm import gemm_base
+    from flashinfer.gemm.gemm_mm_fp4_cute_dsl import (
+        _blockscaled_mxfp8_gemm_cache_key_files,
+        _mm_mxfp8_cache_key,
+        _mxfp8_blockscaled_kernel_disk_name,
+    )
+    from flashinfer.gemm.gemm_mm_mxfp8_cute_dsl_aot import (
+        MM_MXFP8_CUTE_DSL_AOT_OPERATION as operation,
+    )
+
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda *a, **k: types.SimpleNamespace(
+            multi_processor_count=sm_count, major=10, minor=3
+        ),
+    )
+    configs = operation.configs("sm103a")
+    runner = gemm_base._cute_dsl_gemm_mxfp8_runner(10, 3, True, torch.bfloat16)
+    requested = set()
+    # DeepSeek-V4.1-Flash dense shapes at TP8 plus odd and large extents.
+    for n, k in ((1536, 5120), (4096, 1280), (5120, 4096), (512, 8192), (24576, 7168)):
+        for m in (1, 3, 8, 16, 17, 32, 64, 200, 1024, 16384):
+            a = torch.empty((m, k), device="meta")
+            b = torch.empty((k, n), device="meta")
+            out = torch.empty((m, n), device="meta")
+            inputs = [a, b, None, None, torch.bfloat16, out, None]
+            tactics = runner.get_valid_tactics(inputs, None)
+            if m <= 32:  # the untuned low-M fallback
+                tactics.append(
+                    (
+                        (128, 8 if m <= 8 else 16 if m <= 16 else 32),
+                        (1, 1),
+                        True,
+                        False,
+                        1,
+                    )
+                )
+            for tile, cluster, swap, prefetch, slices in tactics:
+                key = _mm_mxfp8_cache_key(
+                    32, tile, cluster, swap, prefetch, True, torch.bfloat16, slices
+                )
+                requested.add(_mxfp8_blockscaled_kernel_disk_name(key, 1, None))
+    assert requested <= set(configs), sorted(requested - set(configs))[:5]
+
+    spec = operation.make_spec(next(iter(configs.values())))
+    assert spec.expected_meta["source_sha256"] == cute_dsl_core._hash_source_files(
+        _blockscaled_mxfp8_gemm_cache_key_files()
+    )
+    assert spec.kernel_name.endswith("_macdyn")
+
+
+@pytest.mark.cpu_only
 def test_bf16_form_list_is_current():
     """The generated form list matches the runners' current tactic lists."""
     pytest.importorskip("cutlass")
