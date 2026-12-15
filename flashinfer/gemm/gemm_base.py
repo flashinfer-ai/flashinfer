@@ -5351,8 +5351,7 @@ def _cudnn_out_is_honored(
 def _cudnn_strided_out_error(ops: str) -> ValueError:
     return ValueError(
         f"{ops} with backend='cudnn' requires a contiguous out when the cuDNN "
-        "override-shape path is unavailable (cuDNN < 9.23.1) or when a tuned "
-        "tactic fails and the runner falls back to the default plan."
+        "override-shape path is unavailable (cuDNN < 9.23.1)."
     )
 
 
@@ -6832,16 +6831,31 @@ def _cudnn_gemm_fp8_runner():
                     f"tactic=-1. ({exc})",
                     stacklevel=2,
                 )
-                _cudnn_gemm_fp8(
-                    workspace_buffer,
-                    a,
-                    b,
-                    scale_a,
-                    scale_b,
-                    out,
-                    out.dtype,
-                    tactic=-1,
-                )
+                # The per-shape graph has no output stride, so a strided out
+                # retries the override graph, which honors it (#10789).
+                if self._use_override_shape and not out.is_contiguous():
+                    graph = self._get_override_graph(a, b, out, tactic=-1)
+                    execute_cudnn_gemm_fp8_graph_override_shape(
+                        graph,
+                        a,
+                        b,
+                        scale_a,
+                        scale_b,
+                        out,
+                        workspace_buffer,
+                        tactic=-1,
+                    )
+                else:
+                    _cudnn_gemm_fp8(
+                        workspace_buffer,
+                        a,
+                        b,
+                        scale_a,
+                        scale_b,
+                        out,
+                        out.dtype,
+                        tactic=-1,
+                    )
             return out
 
     return CudnnFp8GemmRunner()
@@ -7610,8 +7624,7 @@ def mm_fp8(
         Output tensor, shape (m, n). If None, a new tensor will be allocated.
         cuDNN honors a non-contiguous ``out`` only on its override-shape path
         (cuDNN >= 9.23.1). Below that, ``backend="cudnn"`` raises ``ValueError``
-        and ``backend="auto"`` skips cuDNN; when a cuDNN tactic fails and the
-        runner falls back to the default plan, the call raises ``ValueError``.
+        and ``backend="auto"`` skips cuDNN.
 
     backend: Literal["trtllm_low_latency", "cutedsl_low_latency", "cublas", "cudnn", "cutlass", "cake", "auto"]
         Backend to use for computation. Default is "trtllm_low_latency".
@@ -9358,16 +9371,31 @@ def _cudnn_mm_mxfp8_runner():
                     f"tactic=-1. ({exc})",
                     stacklevel=2,
                 )
-                _cudnn_gemm_mxfp8(
-                    a=a.unsqueeze(0),
-                    b=b.unsqueeze(0),
-                    a_descale=a_descale,
-                    b_descale=b_descale,
-                    out=out.unsqueeze(0),
-                    out_dtype=out.dtype,
-                    workspace_buffer=workspace_buffer,
-                    tactic=-1,
-                )
+                # The per-shape graph has no output stride, so a strided out
+                # retries the override graph, which honors it (#10789).
+                if self._use_override_shape and not out.is_contiguous():
+                    graph = self._get_override_graph(a, b, out, tactic=-1)
+                    execute_cudnn_gemm_mxfp8_graph_override_shape(
+                        graph=graph,
+                        a=a.unsqueeze(0),
+                        b=b.unsqueeze(0),
+                        a_descale=a_descale,
+                        b_descale=b_descale,
+                        c_final=out.unsqueeze(0),
+                        workspace=workspace_buffer,
+                        tactic=-1,
+                    )
+                else:
+                    _cudnn_gemm_mxfp8(
+                        a=a.unsqueeze(0),
+                        b=b.unsqueeze(0),
+                        a_descale=a_descale,
+                        b_descale=b_descale,
+                        out=out.unsqueeze(0),
+                        out_dtype=out.dtype,
+                        workspace_buffer=workspace_buffer,
+                        tactic=-1,
+                    )
             return out
 
     return CudnnMmMxfp8GemmRunner()
@@ -9592,8 +9620,7 @@ def mm_mxfp8(
         into it (supported by the CUTLASS, cuDNN, b12x, and cutedsl_low_latency backends).
         cuDNN honors a non-contiguous ``out`` only on its override-shape path
         (cuDNN >= 9.23.1). Below that, ``backend="cudnn"`` raises ``ValueError``
-        and ``backend="auto"`` skips cuDNN; when a cuDNN tactic fails and the
-        runner falls back to the default plan, the call raises ``ValueError``.
+        and ``backend="auto"`` skips cuDNN.
         Defaults to ``None``.
 
     out_dtype: torch.dtype
@@ -12559,6 +12586,9 @@ def bmm_fp8(
 
     out: Optional[torch.Tensor]
         Out tensor, shape (b, m, n), bf16 or fp16, defaults to ``None``.
+        cuDNN honors a non-contiguous ``out`` only on its override-shape path
+        (cuDNN >= 9.23.1). Below that, ``backend="cudnn"`` raises ``ValueError``
+        and ``backend="auto"`` skips cuDNN.
 
     backend: Literal["cudnn", "cublas", "cutlass", "cute-dsl", "auto"]
         The backend to use for the operation. Defaults to ``"cublas"``.
@@ -13032,10 +13062,6 @@ def gemm_fp8_nt_groupwise(
 
     out: Optional[torch.Tensor]
         Output tensor, shape (m, n). If not specified, we will create an output tensor explicitly.
-        cuDNN honors a non-contiguous ``out`` only on its override-shape path
-        (cuDNN >= 9.23.1). Below that, ``backend="cudnn"`` raises ``ValueError``
-        and ``backend="auto"`` skips cuDNN; when a cuDNN tactic fails and the
-        runner falls back to the default plan, the call raises ``ValueError``.
 
     out_dtype: Optional[torch.dtype]
         If out is not specified, we will create an output tensor with this dtype.
@@ -15531,16 +15557,31 @@ def _cudnn_gemm_mxfp8_runner():
                     f"tactic=-1. ({exc})",
                     stacklevel=2,
                 )
-                _cudnn_gemm_mxfp8(
-                    a=a,
-                    b=b,
-                    a_descale=scale_a,
-                    b_descale=scale_b,
-                    out=out,
-                    out_dtype=out.dtype,
-                    workspace_buffer=workspace_buffer,
-                    tactic=-1,
-                )
+                # The per-shape graph has no output stride, so a strided out
+                # retries the override graph, which honors it (#10789).
+                if self._use_override_shape and not out.is_contiguous():
+                    graph = self._get_override_graph(a, b, out, tactic=-1)
+                    execute_cudnn_gemm_mxfp8_graph_override_shape(
+                        graph=graph,
+                        a=a,
+                        b=b,
+                        a_descale=scale_a,
+                        b_descale=scale_b,
+                        c_final=out,
+                        workspace=workspace_buffer,
+                        tactic=-1,
+                    )
+                else:
+                    _cudnn_gemm_mxfp8(
+                        a=a,
+                        b=b,
+                        a_descale=scale_a,
+                        b_descale=scale_b,
+                        out=out,
+                        out_dtype=out.dtype,
+                        workspace_buffer=workspace_buffer,
+                        tactic=-1,
+                    )
             return out
 
     return CudnnMxfp8GemmRunner()
@@ -15808,8 +15849,7 @@ def bmm_mxfp8(
         Out tensor, shape (b, m, n), of ``dtype``, defaults to ``None``.
         cuDNN honors a non-contiguous ``out`` only on its override-shape path
         (cuDNN >= 9.23.1). Below that, ``backend="cudnn"`` raises ``ValueError``
-        and ``backend="auto"`` skips cuDNN; when a cuDNN tactic fails and the
-        runner falls back to the default plan, the call raises ``ValueError``.
+        and ``backend="auto"`` skips cuDNN.
 
     backend: Literal["cudnn", "cutlass", "cute-dsl", "auto"]
         The backend to use for the operation. Defaults to ``"auto"``.

@@ -150,22 +150,18 @@ def test_mm_fp8_cudnn_requirement_returns_false_for_auto(monkeypatch):
     )
 
 
-def test_mm_fp8_cudnn_requires_contiguous_out_in_fallback(monkeypatch):
-    """The tactic-failure fallback refuses a strided out even when the
-    override-shape path is available, so it cannot write packed (#10789)."""
+def test_mm_fp8_cudnn_requires_contiguous_out_in_fallback_without_override_shape(
+    monkeypatch,
+):
+    """Without the override-shape path, the tactic-failure fallback's per-shape
+    graph still refuses a strided out instead of writing it packed (#10789)."""
     _mm_fp8_cudnn_gate()
     pytest.importorskip("cudnn")
     factory = gemm_base._cudnn_gemm_fp8_runner
     factory.cache_clear()
     try:
         runner = factory()
-        # Pin the override path so the test always exercises the tactic-failure fallback.
-        monkeypatch.setattr(runner, "_use_override_shape", True)
-
-        def raiser(a, b, out, tactic=-1):
-            raise RuntimeError("simulated tactic failure")
-
-        monkeypatch.setattr(runner, "_get_override_graph", raiser)
+        monkeypatch.setattr(runner, "_use_override_shape", False)
         a = torch.zeros([1, 16, 64], device="cuda").to(torch.float8_e4m3fn)
         b = torch.zeros([1, 64, 48], device="cuda").to(torch.float8_e4m3fn)
         buf = torch.zeros([16, 112], device="cuda", dtype=torch.bfloat16)
@@ -177,6 +173,44 @@ def test_mm_fp8_cudnn_requires_contiguous_out_in_fallback(monkeypatch):
             pytest.raises(ValueError, match="requires a contiguous out"),
         ):
             runner.forward(inputs, tactic=0)
+    finally:
+        factory.cache_clear()
+
+
+def test_mm_fp8_cudnn_fallback_retries_override_graph_for_strided_out(monkeypatch):
+    """With the override-shape path, the tactic-failure fallback retries the
+    override graph with tactic=-1, which writes a strided out in place (#10789)."""
+    _mm_fp8_cudnn_gate()
+    pytest.importorskip("cudnn")
+    if not gemm_base._is_cudnn_override_shape_available():
+        pytest.skip("The cuDNN override-shape path requires cuDNN >= 9.23.1.")
+    factory = gemm_base._cudnn_gemm_fp8_runner
+    factory.cache_clear()
+    try:
+        runner = factory()
+        get_override_graph = runner._get_override_graph
+
+        def fail_tuned_tactic(a, b, out, tactic=-1):
+            if tactic != -1:
+                raise RuntimeError("simulated tactic failure")
+            return get_override_graph(a, b, out, tactic=tactic)
+
+        monkeypatch.setattr(runner, "_get_override_graph", fail_tuned_tactic)
+        a = torch.zeros([1, 16, 64], device="cuda").to(torch.float8_e4m3fn)
+        bq = torch.zeros([1, 48, 64], device="cuda").to(torch.float8_e4m3fn)
+        b = bq.transpose(1, 2)
+        # Zero inputs give a zero product: a packed write would leave view rows
+        # at the sentinel and zero cells past the view.
+        buf = torch.full([16, 112], -123.0, device="cuda", dtype=torch.bfloat16)
+        scale = torch.ones(1, device="cuda", dtype=torch.float32)
+        workspace = torch.empty(
+            gemm_base.DEFAULT_WORKSPACE_SIZE, device="cuda", dtype=torch.uint8
+        )
+        inputs = [a, b, scale, scale, buf[:, :48].unsqueeze(0), workspace]
+        with pytest.warns(UserWarning, match="falling back to default tactic=-1"):
+            runner.forward(inputs, tactic=0)
+        assert torch.all(buf[:, :48] == 0)
+        assert torch.all(buf[:, 48:] == -123.0)
     finally:
         factory.cache_clear()
 

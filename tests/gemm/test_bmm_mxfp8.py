@@ -418,19 +418,16 @@ def test_bmm_mxfp8_cudnn_requirement_returns_false_for_auto(monkeypatch):
     )
 
 
-def test_bmm_mxfp8_cudnn_requires_contiguous_out_in_fallback(monkeypatch):
-    """The tactic-failure fallback refuses a strided out even when the
-    override-shape path is available, so it cannot write packed (#10789)."""
+def test_bmm_mxfp8_cudnn_requires_contiguous_out_in_fallback_without_override_shape(
+    monkeypatch,
+):
+    """Without the override-shape path, the tactic-failure fallback's per-shape
+    graph still refuses a strided out instead of writing it packed (#10789)."""
     _bmm_mxfp8_cudnn_gate()
     pytest.importorskip("cudnn")
     # _cudnn_gemm_mxfp8_runner is a plain function, not lru_cached: nothing to clear.
     runner = gemm_base._cudnn_gemm_mxfp8_runner()  # pyright: ignore[reportPrivateUsage]
-    monkeypatch.setattr(runner, "_use_override_shape", True)
-
-    def raiser(a, b, out, tactic=-1):
-        raise RuntimeError("simulated tactic failure")
-
-    monkeypatch.setattr(runner, "_get_override_graph", raiser)
+    monkeypatch.setattr(runner, "_use_override_shape", False)
     A = torch.empty((2, 128, 256), dtype=torch.float8_e4m3fn)
     Bq = torch.empty((2, 128, 256), dtype=torch.float8_e4m3fn)
     B = Bq.transpose(1, 2)
@@ -444,6 +441,40 @@ def test_bmm_mxfp8_cudnn_requires_contiguous_out_in_fallback(monkeypatch):
         pytest.raises(ValueError, match="requires a contiguous out"),
     ):
         runner.forward(inputs, tactic=0)
+
+
+def test_bmm_mxfp8_cudnn_fallback_retries_override_graph_for_strided_out(monkeypatch):
+    """With the override-shape path, the tactic-failure fallback retries the
+    override graph with tactic=-1, which writes a strided out in place (#10789)."""
+    _bmm_mxfp8_cudnn_gate()
+    pytest.importorskip("cudnn")
+    if not gemm_base._is_cudnn_override_shape_available():  # pyright: ignore[reportPrivateUsage]
+        pytest.skip("The cuDNN override-shape path requires cuDNN >= 9.23.1.")
+    runner = gemm_base._cudnn_gemm_mxfp8_runner()  # pyright: ignore[reportPrivateUsage]
+    get_override_graph = runner._get_override_graph
+
+    def fail_tuned_tactic(a, b, out, tactic=-1):
+        if tactic != -1:
+            raise RuntimeError("simulated tactic failure")
+        return get_override_graph(a, b, out, tactic=tactic)
+
+    monkeypatch.setattr(runner, "_get_override_graph", fail_tuned_tactic)
+    A = torch.zeros((2, 128, 256), device="cuda").to(torch.float8_e4m3fn)
+    Bq = torch.zeros((2, 128, 256), device="cuda").to(torch.float8_e4m3fn)
+    B = Bq.transpose(1, 2)
+    A_scale = torch.full((2048,), 127, dtype=torch.uint8, device="cuda")
+    B_scale = torch.full((2048,), 127, dtype=torch.uint8, device="cuda")
+    # Zero inputs give a zero product: a packed write would leave view rows
+    # at the sentinel and zero cells past the view.
+    buf = torch.full((2, 128, 320), -123.0, dtype=torch.bfloat16, device="cuda")
+    workspace = torch.empty(
+        gemm_base.DEFAULT_WORKSPACE_SIZE, dtype=torch.uint8, device="cuda"
+    )
+    inputs = [A, B, A_scale, B_scale, buf[..., :128], workspace]
+    with pytest.warns(UserWarning, match="falling back to default tactic=-1"):
+        runner.forward(inputs, tactic=0)
+    assert torch.all(buf[..., :128] == 0)
+    assert torch.all(buf[..., 128:] == -123.0)
 
 
 def test_bmm_mxfp8_cudnn_allows_contiguous_out_without_override_shape(monkeypatch):
