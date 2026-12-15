@@ -399,8 +399,8 @@ def test_mm_fp4_cutlass_without_alpha_on_two_streams(monkeypatch, tmp_path):
     torch.cuda.synchronize()
     out_a.fill_(float("nan"))
     out_b.fill_(float("nan"))
-    # The scalar the hook below hands out, allocated now and holding 0.0 until
-    # its delayed fill: an allocation inside the hook could call cudaMalloc,
+    # The hook below hands out this scalar, allocated now and holding 0.0 until
+    # its delayed fill. An allocation inside the hook could call cudaMalloc,
     # which can wait for the sleep and so hide a missing wait.
     scalar = torch.zeros(1, device="cuda", dtype=torch.float32)
     torch.cuda.synchronize()
