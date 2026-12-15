@@ -262,3 +262,13 @@ Update these files' SHA-256 entries in `export_manifest.json` after reapplying
 the changes; it records the final vendored bytes. Run
 `tests/moe_ep/test_provider_package.py` and the affected SM107 activation and
 EP4 graph-replay tests before accepting the refresh.
+
+Blackwell Standard uses the retained GenPhase shared-expert components to
+run an optional MXFP8 FFN. These are FlashInfer changes to the provider
+snapshot, so a refresh overwrites them. On refresh, retain the shared FC1
+readiness, tile loads, and final reduction in the Standard
+`block_scaled_swap_ab_fc12_extension.py`,
+`block_scaled_swap_ab_fc12_mainloop.py`, and
+`block_scaled_swap_ab_mega_moe_kernel.py` files under
+`sources/kernel_src/blackwell/inference/mega/`. Verify both the shared and
+routed-only kernels before updating their manifest hashes.

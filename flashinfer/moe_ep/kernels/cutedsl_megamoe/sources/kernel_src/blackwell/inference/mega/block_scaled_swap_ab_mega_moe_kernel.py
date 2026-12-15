@@ -42,6 +42,15 @@ from ....schedulers.fc12_scheduler import (
 )
 from ....schedulers.non_clc_mixed_cga import NonClcMixedCgaConfig
 from ...custom_mix_cga_helpers import TmaAtomOrPair, pipeline_init_arrive_mixed_cga, pipeline_init_wait_mixed_cga
+from ..genphase.block_scaled_swap_ab_fc12_epilogue import (
+    GatedActEpilogueArgs as SharedGatedActEpilogueArgs,
+    SwapABGatedActEpilogue as SharedGatedActEpilogue,
+)
+from ..genphase.shared_expert_helper import (
+    SharedExpertKernelMixin,
+    shared_kernel_impl_requirements,
+    shared_kernel_problem_requirements,
+)
 from .block_scaled_swap_ab_fc12_epilogue import GatedActEpilogueArgs, SwapABGatedActEpilogue
 from .block_scaled_swap_ab_fc12_epilogue_dedup import GatedActEpilogueArgsDedup, SwapABGatedActEpilogueDedup
 from .block_scaled_swap_ab_fc12_extension import BlockScaledSwapAbFc12Extension
@@ -62,12 +71,15 @@ def _internode_component():
 _aot_symbol_prefix = "blackwell_mega_moe_aot"
 
 
-class BlockScaledSwapAbMegaMoeKernel(KernelClass):
+class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
     """Compose pull dispatch, persistent FC12, token-back, and reduction."""
 
     fc1_output_region: ClassVar[str] = "blackwell.mega_moe.fc1_output"
     fc1_output_sf_region: ClassVar[str] = "blackwell.mega_moe.fc1_output_sf"
     fc1_done_counter_region: ClassVar[str] = "blackwell.mega_moe.fc1_done_counter"
+    shared_fc1_output_region: ClassVar[str] = "blackwell.mega_moe.shared_fc1_output"
+    shared_fc1_output_sf_region: ClassVar[str] = "blackwell.mega_moe.shared_fc1_output_sf"
+    shared_fc1_done_counter_region: ClassVar[str] = "blackwell.mega_moe.shared_fc1_done_counter"
     topk_reduce_counter_region: ClassVar[str] = "blackwell.mega_moe.topk_reduce_counters"
     epilogue_warp_ids: ClassVar[Tuple[int, int, int, int]] = (0, 1, 2, 3)
     mma_warp_id: ClassVar[int] = 4
@@ -108,6 +120,7 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             # multiplies s_t back before the gated activation. Optional so existing descriptors
             # stay valid; it keys the compiled kernel (workspace region + epilogue path).
             "fc1_activation_per_token_scale": OptionalRequirement(bool),
+            **shared_kernel_problem_requirements(),
         }
 
     @classmethod
@@ -151,6 +164,7 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             "dedup_copies_per_fill": OptionalRequirement(int),
             # Combine dedup: fc2_done poll backoff cap in ns (default 1000; MEGA_DEDUP_WAIT_SLEEP_MAX_NS overrides).
             "dedup_poll_max_sleep_ns": OptionalRequirement(int),
+            **shared_kernel_impl_requirements(),
         }
 
     def __init__(self, problem_desc: ProblemDesc, impl_desc: ImplDesc) -> None:
@@ -287,9 +301,28 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
                 "preferred_cluster_count and fallback_cluster_count."
             )
 
+        self._resolve_shared_expert(problem_desc, impl_desc)
+        if self.shared_expert:
+            if (
+                self.internode or self.combine_dedup or self.reduce_topk_in_kernel or self.skip_topk_reduce
+                or self.topk_reduce_persistent or problem_desc.get("batch_invariant", False)
+                or self.fc1_activation_per_token_scale
+                or self.token_back_mode != "epi_warps"
+                or self.combine_format.act_dtype is not cutlass.BFloat16
+                or self.combine_format.is_quantized
+            ):
+                raise ValueError(
+                    "Shared expert requires single-domain, non-BI Standard with separate BF16 reduction, "
+                    "epi_warps, and no dedup or per-token FC1 scale."
+                )
+            if self.mixed_cga_config.is_mixed or self.mma_tiler_mnk[1] == 256:
+                raise ValueError("Shared expert requires uniform clusters and a non-overlapping N64 or N128 tile.")
         self._validate_geometry()
         self._resolve_schedule_hint()
         mma_cta_count = 2 if self.use_2cta_instrs else 1
+        self.mma_k_mode = "1x"
+        self.mma_instruction_mnk = (*self.mma_tiler_mnk[:2], self.quant_kind.instruction_k(self.mma_k_mode))
+        self.cta_tile_m = self.mma_tiler_mnk[0] // mma_cta_count
         mma_instruction = Tcgen05MmaInstruction(
             a_type=self.a_dtype,
             b_type=self.b_dtype,
@@ -301,6 +334,8 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             sf_vec_size=self.sf_vec_size,
         )
         tmem_plan = make_tcgen05_tmem_plan(mma_instruction, self.architecture, self.mma_tiler_mnk)
+        if self.heterogeneous_shared:
+            tmem_plan = self._merge_shared_tmem_plan(tmem_plan, mma_cta_count)
         tokens_per_fc1_ready_slot = self.mma_tiler_mnk[1] * self.cluster_shape_mn[1]
         hidden_per_fc2_cluster_tile = self.mma_tiler_mnk[0] // mma_cta_count * self.cluster_shape_mn[0]
         fc2_done_signals_per_token_tile = (
@@ -387,6 +422,16 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
                     else {}
                 ),
                 "publish_fc2_done": self.token_comm.publishes_fc2_done,
+                **(
+                    {
+                        **self._shared_scheduler_impl_fields(),
+                        "expert_sizes_ready_region": self.token_comm.sizes_ready_region,
+                        "expert_sizes_ready_target": self.token_comm.sizes_ready_target,
+                        "expert_sizes_ready_scope": "sys",
+                    }
+                    if self.shared_expert
+                    else {}
+                ),
                 # Combine dedup: the FC2 epilogue scatters rows into TokenCommDedup's order buffer.
                 **(
                     {
@@ -404,10 +449,15 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             BlackwellFusedFc12Scheduler if self.schedule_mode == "grouped" else PhaseInterleavedFc12Scheduler
         )
         self.scheduler = scheduler_type(fc12_problem_desc, resolved_impl_desc)
-        if self.combine_dedup:
+        if self.shared_expert:
+            # Standard's BF16 epilogue returns directly to peers in epi_warps mode. Reuse the
+            # shared-capable epilogue with the plain combine plane and the same routed metadata.
+            self.epilogue = SharedGatedActEpilogue(fc12_problem_desc, resolved_impl_desc)
+        elif self.combine_dedup:
             self.epilogue = SwapABGatedActEpilogueDedup(fc12_problem_desc, resolved_impl_desc)
         else:
             self.epilogue = SwapABGatedActEpilogue(fc12_problem_desc, resolved_impl_desc)
+        self._make_shared_epilogue(fc12_problem_desc, resolved_impl_desc)
         if self.epilogue.fc1_output_dtype is not self.b_dtype:
             raise ValueError("Epilogue FC1 output dtype must match the Mainloop B dtype.")
         if self.epilogue.fc1_output_sf_dtype is not self.sf_dtype:
@@ -416,6 +466,7 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             raise ValueError("Epilogue and Mainloop scale vector sizes must match.")
         self._device_workspace = self._build_device_workspace()
         self._mainloop, self._smem_workspace = self._build_mainloop_and_smem(fc12_problem_desc, resolved_impl_desc)
+        self._check_shared_tile_k()
         if self.dedup_epilogue_tail_combine:
             self._check_epilogue_tail_ring()
         self.masks_invalid_combine_slots = not self.reduce_topk_in_kernel and not self.internode
@@ -441,6 +492,7 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
                 internode=internode_reduce,
                 persistent=self.topk_reduce_persistent,
                 batch_invariant=bool(problem_desc.get("batch_invariant", False)),
+                shared_term=self.reduce_shared_output,
             )
         )
         self._route_reset = ClearInvalidRoutes(
@@ -449,6 +501,10 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             self.token_comm.combine_sf_hidden_padded * self.combine_format.scale_dtype.width // 8
             if self.combine_format.is_quantized else 0,
         )
+
+    @property
+    def shared_tile_k(self) -> int:
+        return max(super().shared_tile_k, 4 * self.shared_quant_kind.sf_vec_size)
 
     def _validate_geometry(self) -> None:
         if self.skip_topk_reduce and self.internode:
@@ -650,6 +706,7 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             )
         self.scheduler.register_device_workspace(device_workspace)
         self.token_comm.register_device_workspace(device_workspace)
+        self._register_shared_workspace(device_workspace)
         device_workspace.finalize()
         return device_workspace
 
@@ -731,7 +788,7 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             f"sched{self.schedule_mode}_hint{self.hint}_pad{self.token_padding_block}x{self.sf_padding_block}_"
             f"work{self.work_id_mode}_"
             f"fc2store{'tma' if self.epilogue.fc2_use_tma else 'ublk' if self.epilogue.fc2_use_ublk else 'stg'}_"
-            f"fc2tmastages{self.epilogue.fc2_tma_stages}_asyncrel{int(self.epilogue.epi_async_release)}_"
+            f"fc2tmastages{self.epilogue.fc2_tma_stages}_asyncrel{int(getattr(self.epilogue, 'epi_async_release', False))}_"
             f"epiflag{epi_flags}_clusters{self.launch_cluster_count}_ctas{self.mixed_cga_config.total_cta_cnt}_"
             f"tokeninflag{self.token_in_flag_batch}_tokenback{self.token_back_mode}_"
             f"combine{self.combine_format.name}_clamp{self.gate_up_clamp}_"
@@ -747,9 +804,8 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             # Off / SwiGLU keep the historical name so existing compiled-kernel caches stay valid.
             + ("_fc1actscale" if self.fc1_activation_per_token_scale else "")
             + (f"_act{self.gate_activation}" if self.gate_activation != "swiglu" else "")
-            # Every build takes the tmp_buffer operand (None with the internode component): an ABI change, so it
-            # keys the compiled kernel and its AOT symbol.
-            + "_tmpbuf_v1"
+            # All AOT entries have the trailing shared operands in their positional ABI.
+            + "_tmpbuf_v2"
             + ("_tanhsigmoid" if self.epilogue.use_tanh_sigmoid else "")
             + ("_dedup" if self.combine_dedup else "")
             + (f"_c{self.token_comm.order_chunk_bytes}" if self.combine_dedup else "")
@@ -758,6 +814,7 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             + (f"_poll{self.token_comm.fc2_done_wait_sleep_max_ns}" if self.combine_dedup else "")
             + ("_diagskiptb" if self._diag_skip_token_back else "")
             + bi_suffix
+            + self._shared_name_suffix()
         )
 
     default_dedup_poll_max_sleep_ns: ClassVar[int] = 1000
@@ -826,7 +883,7 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             fc2_weight_sf=fake_tensor(self.sf_dtype, (experts, fc2_weight_sf_columns), (1, 0), {0}, 16),
             # 32 B under combine dedup: TopkReduceDedup stores 256-bit rows.
             output_activation=fake_tensor(
-                output_dtype, (tokens, hidden), (1, 0), {0}, REDUCE_OPERAND_ALIGN_BYTES if self.combine_dedup else 16
+                output_dtype, (tokens, hidden), (1, 0), {0}, REDUCE_OPERAND_ALIGN_BYTES if self.combine_dedup or self.shared_expert else 16
             ),
             # Opaque byte workspaces: a bare base pointer, like to_cute_ptr. The 128-byte promise matches the
             # alignment the registered regions assume, so the caller must hand over 128-byte-aligned bases.
@@ -877,6 +934,7 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
                 fc1_activation_per_token_scale=fake_tensor(cutlass.Float32, (tokens,), (0,), {0}, 4),
             )
 
+        fake_arguments.update(self._shared_fake_arguments(fake_tensor, tokens))
         compiled = cute.compile[cute.EnableTVMFFI(True)](self, **fake_arguments)
         if out_path is None:
             return compiled
@@ -904,7 +962,10 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
         smem_workspace = SmemWorkspace()
         self.token_comm.register_smem_regions(smem_workspace)
         self.scheduler.register_smem_regions(smem_workspace)
-        self.epilogue.register_smem_regions(smem_workspace)
+        if self.shared_expert:
+            self.epilogue.register_smem_regions(smem_workspace, **self._shared_smem_kwargs())
+        else:
+            self.epilogue.register_smem_regions(smem_workspace)
         fixed_component_bytes = smem_workspace.estimate_total_bytes()
         alignment_shift_bytes = max(region.byte_alignment for region in smem_workspace.regions())
         mainloop_smem_budget_bytes = smem_limit - fixed_component_bytes - alignment_shift_bytes
@@ -953,6 +1014,13 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
         fc1_activation_per_token_scale: Optional[cute.Tensor] = None,
         # Caller-owned int32[1] live-token count for persistent finalization.
         num_valid_tokens: Optional[cute.Tensor] = None,
+        shared_activation: Optional[cute.Tensor] = None,
+        shared_activation_sf: Optional[cute.Tensor] = None,
+        shared_fc1_weight: Optional[cute.Tensor] = None,
+        shared_fc1_weight_sf: Optional[cute.Tensor] = None,
+        shared_fc2_weight: Optional[cute.Tensor] = None,
+        shared_fc2_weight_sf: Optional[cute.Tensor] = None,
+        shared_output: Optional[cute.Tensor] = None,
     ) -> None:
         """Launch router, fused MegaMoE compute, and optional TopK reduce."""
         if cutlass.const_expr(self.combine_dedup):
@@ -1054,6 +1122,21 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
                         f"so {scalar_name} must be None."
                     )
 
+        self._check_shared_operands(
+            dict(
+                shared_activation=shared_activation,
+                shared_activation_sf=shared_activation_sf,
+                shared_fc1_weight=shared_fc1_weight,
+                shared_fc1_weight_sf=shared_fc1_weight_sf,
+                shared_fc2_weight=shared_fc2_weight,
+                shared_fc2_weight_sf=shared_fc2_weight_sf,
+                shared_output=shared_output,
+            )
+        )
+
+
+        if cutlass.const_expr(self.shared_expert):
+            check_reduce_operand_alignment(output_activation=output_activation, shared_output=shared_output)
         router_topk_scores = topk_scores if cutlass.const_expr(self.apply_topk_at_fc1) else None
         # The internode router packs the Stage 1 relay messages from the caller's FP4 rows and scale
         # factors; the NVLink-domain router takes no payload inputs (keeps its specialization).
@@ -1246,6 +1329,24 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             self.epilogue.prepare_tma_store_params(fc1_output_gemm, fc2_output)
         )
 
+        (
+            shared_tma_params,
+            shared_fc1_output_tma_atom,
+            shared_fc1_output_tma_tensor,
+            shared_fc2_output_tma_atom,
+            shared_fc2_output_tma_tensor,
+            shared_fc2_output,
+        ) = self._prepare_shared_operands(
+            shared_activation,
+            shared_activation_sf,
+            shared_fc1_weight,
+            shared_fc1_weight_sf,
+            shared_fc2_weight,
+            shared_fc2_weight_sf,
+            shared_output,
+        )
+
+
         grid = self.scheduler.get_grid_shape(max_active_clusters=self.launch_cluster_count)
         self._device_workspace.remove_device_members()
         kernel = self._kernel(
@@ -1289,6 +1390,12 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             gin_dev_comm,
             gin_window,
             shared_window_offset,
+            shared_tma_params if cutlass.const_expr(self.shared_expert) else None,
+            shared_fc1_output_tma_atom,
+            shared_fc1_output_tma_tensor,
+            shared_fc2_output_tma_atom,
+            shared_fc2_output_tma_tensor,
+            shared_fc2_output,
         )
         if cutlass.const_expr(self.mixed_cga_config.is_mixed):
             kernel.launch(
@@ -1340,6 +1447,7 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
                     message_index=combine_message_index,
                     topk_indices=topk_indices,
                     local_rank=local_rank,
+                    shared_term=shared_output if cutlass.const_expr(self.reduce_shared_output) else None,
                 )
 
     @cute.kernel
@@ -1385,6 +1493,12 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
         gin_dev_comm,
         gin_window,
         gin_shared_window_offset,  # Optional[Int64]: None without GIN resources
+        shared_tma_params: Optional[tuple],
+        shared_fc1_output_tma_atom: Optional[cute.CopyAtom],
+        shared_fc1_output_tma_tensor: Optional[cute.Tensor],
+        shared_fc2_output_tma_atom: Optional[cute.CopyAtom],
+        shared_fc2_output_tma_tensor: Optional[cute.Tensor],
+        shared_fc2_output: Optional[cute.Tensor],
     ):
         """Compose TokenComm, Scheduler, Mainloop, and Epilogue."""
         # First statement on purpose: a by-value NCCL DevComm argument must be materialized where it
@@ -1483,13 +1597,28 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
                 terminal_flags=hot_expert_weight_ready_flags,
                 expected_generation=hot_expert_weight_ready_generation,
             )
+        shared_fc1_done_ptr, shared_fc2_threshold = self._shared_counter_bindings()
         kernel_extension = BlockScaledSwapAbFc12Extension(
             sf_vec_size=self.sf_vec_size,
             fc1_done_counter_pointer=fc1_done_counter.iterator,
             fc2_spin_threshold=fc2_spin_threshold,
             fc1_ready_counter_pointer=self.token_comm.fc1_ready_counter_pointer(self._device_workspace),
+            shared_fc1_done_counter_pointer=shared_fc1_done_ptr,
+            shared_fc2_spin_threshold=shared_fc2_threshold,
         )
-        if cutlass.const_expr(self.combine_dedup):
+        shared_kernel_extension, shared_epilogue_bindings = self._shared_device_bindings(
+            kernel_extension,
+            shared_fc1_output_tma_atom,
+            shared_fc1_output_tma_tensor,
+            shared_fc2_output_tma_atom,
+            shared_fc2_output_tma_tensor,
+            shared_fc2_output,
+        )
+        if cutlass.const_expr(self.shared_expert):
+            optional_epilogue_args = SharedGatedActEpilogueArgs(
+                fc1_alpha=fc1_alpha, fc2_alpha=fc2_alpha, fc1_norm_const=fc1_norm_const, topk_scores=pool_topk_scores
+            )
+        elif cutlass.const_expr(self.combine_dedup):
             optional_epilogue_args = GatedActEpilogueArgsDedup(
                 fc1_alpha=fc1_alpha,
                 fc2_alpha=fc2_alpha,
@@ -1525,9 +1654,10 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             iket.range_push("scheduler.register_group")
             scheduler.initialize_fallback_group()
             iket.range_pop()
-            iket.range_push("scheduler.wait_sizes_ready")
-            self.token_comm.wait_for_sizes_ready(self._device_workspace)
-            iket.range_pop()
+            if cutlass.const_expr(not self.shared_expert):
+                iket.range_push("scheduler.wait_sizes_ready")
+                self.token_comm.wait_for_sizes_ready(self._device_workspace)
+                iket.range_pop()
             iket.range_push("scheduler.gen_work")
             work_tile = scheduler.gen_next_work()
             iket.range_pop()
@@ -1567,6 +1697,8 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
                 ab_pipeline_state=tma_a_pipeline_state,
                 sched_consumer=sched_consumer,
                 kernel_extension=kernel_extension,
+                shared_tma_params=shared_tma_params,
+                shared_kernel_extension=shared_kernel_extension,
             )
             iket.range_pop()
 
@@ -1589,6 +1721,8 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
                 kernel_extension=kernel_extension,
                 fc1_done_counter_pointer=fc1_done_counter.iterator,
                 fc2_spin_threshold=fc2_spin_threshold,
+                shared_tma_params=shared_tma_params,
+                shared_kernel_extension=shared_kernel_extension,
             )
             iket.range_pop()
 
@@ -1612,29 +1746,53 @@ class BlockScaledSwapAbMegaMoeKernel(KernelClass):
             tmem_allocator.allocate(self._mainloop.num_tmem_alloc_cols)
             tmem_allocator.wait_for_alloc()
             tmem_pointer = tmem_allocator.retrieve_ptr(self.acc_dtype)
-            self.epilogue.run(
-                self._smem_workspace,
-                smem_base,
-                tmem_pointer,
-                acc_pipeline,
-                sched_consumer,
-                kernel_extension,
-                fc1_output_tma_atom,
-                fc1_output_tma_tensor,
-                fc1_output_sf,
-                fc2_output_tma_atom,
-                fc2_output_tma_tensor,
-                fc2_output,
-                fc1_done_counter,
-                thread_idx,
-                token_src_metadata,
-                fc2_done_counter,
-                fc2_output_sf,
-                peer_rank_ptr_mapper,
-                optional_epilogue_args,
-                self.token_comm.relay_landing_tensor(self._device_workspace),
-                self.token_comm.fc2_done_fanout(self._device_workspace, peer_rank_ptr_mapper),
-            )
+            if cutlass.const_expr(self.shared_expert):
+                self.epilogue.run(
+                    self._smem_workspace,
+                    smem_base,
+                    tmem_pointer,
+                    acc_pipeline,
+                    sched_consumer,
+                    kernel_extension,
+                    fc1_output_tma_atom,
+                    fc1_output_tma_tensor,
+                    fc1_output_sf,
+                    fc2_output_tma_atom,
+                    fc2_output_tma_tensor,
+                    fc2_output,
+                    fc1_done_counter,
+                    thread_idx,
+                    token_src_metadata,
+                    fc2_done_counter,
+                    fc2_output_sf,
+                    peer_rank_ptr_mapper,
+                    optional_epilogue_args,
+                    shared=shared_epilogue_bindings,
+                )
+            else:
+                self.epilogue.run(
+                    self._smem_workspace,
+                    smem_base,
+                    tmem_pointer,
+                    acc_pipeline,
+                    sched_consumer,
+                    kernel_extension,
+                    fc1_output_tma_atom,
+                    fc1_output_tma_tensor,
+                    fc1_output_sf,
+                    fc2_output_tma_atom,
+                    fc2_output_tma_tensor,
+                    fc2_output,
+                    fc1_done_counter,
+                    thread_idx,
+                    token_src_metadata,
+                    fc2_done_counter,
+                    fc2_output_sf,
+                    peer_rank_ptr_mapper,
+                    optional_epilogue_args,
+                    self.token_comm.relay_landing_tensor(self._device_workspace),
+                    self.token_comm.fc2_done_fanout(self._device_workspace, peer_rank_ptr_mapper),
+                )
             tmem_allocator.relinquish_alloc_permit()
             tmem_allocator.free(tmem_allocator.retrieve_ptr(self.acc_dtype), self._mainloop.num_tmem_alloc_cols)
             iket.range_pop()
