@@ -2216,12 +2216,12 @@ static inline int64_t fp8BlockScaleLeadingDim(int64_t rows, int64_t num_experts_
 static inline void runBlockScaleMoeGemm(
     kernels::fp8_blockscale_gemm::CutlassFp8BlockScaleGemmRunnerInterface& runner,
     void* gemm_output, void const* input, void const* weights,
-    int64_t const* expert_first_token_offset, int64_t num_experts_per_node, int shape_n,
-    int shape_k, int64_t expanded_num_rows, int64_t cols, float const* weight_scales,
+    int64_t const* expert_first_token_offset, int64_t num_experts_per_node, int64_t expected_m,
+    int shape_n, int shape_k, int64_t expanded_num_rows, int64_t cols, float const* weight_scales,
     cudaStream_t stream) {
   if (!runner.isActivationPrequantized()) {
     runner.moeGemm(gemm_output, input, weights, expert_first_token_offset, num_experts_per_node,
-                   shape_n, shape_k, stream, nullptr, weight_scales);
+                   expected_m, shape_n, shape_k, stream, nullptr, weight_scales);
     return;
   }
   int64_t const packed_rows = std::max<int64_t>(expanded_num_rows, 1);
@@ -2230,8 +2230,8 @@ static inline void runBlockScaleMoeGemm(
   auto const* scales_a = reinterpret_cast<float const*>(reinterpret_cast<char const*>(input) +
                                                         fp8BlockScaleByteOffset(packed_rows, cols));
   runner.moeGemmPrequantized(gemm_output, fp8_a, weights, expert_first_token_offset,
-                             num_experts_per_node, packed_rows, scale_leading_dim, shape_n, shape_k,
-                             stream, scales_a, weight_scales);
+                             num_experts_per_node, expected_m, packed_rows, scale_leading_dim,
+                             shape_n, shape_k, stream, scales_a, weight_scales);
 }
 
 template <class InputActivationsType>
@@ -3939,15 +3939,20 @@ void CutlassMoeFCRunner<
                            int64_t const expanded_num_rows, int64_t const hidden_size,
                            int64_t const inter_size, int const num_experts_per_node,
                            ActivationParams fc1_activation_type, QuantParams& quant_params,
-                           bool enable_pdl, cudaStream_t stream) {
+                           bool enable_pdl, cudaStream_t stream,
+                           int64_t const expected_tokens_per_expert) {
   bool const is_gated_activation = isGatedActivation(fc1_activation_type);
 
   int shape_n = is_gated_activation ? inter_size * 2 : inter_size;
   int shape_k = hidden_size;
+  int64_t const expected_m =
+      expected_tokens_per_expert > 0
+          ? expected_tokens_per_expert
+          : (expanded_num_rows + num_experts_per_node - 1) / num_experts_per_node;
 
   runBlockScaleMoeGemm(gemm_runner, gemm_output, input, fc1_expert_weights,
-                       expert_first_token_offset, num_experts_per_node, shape_n, shape_k,
-                       expanded_num_rows, hidden_size,
+                       expert_first_token_offset, num_experts_per_node, expected_m, shape_n,
+                       shape_k, expanded_num_rows, hidden_size,
                        quant_params.fp8_block_scaling.fc1_scales_ptrs, stream);
 
   sync_check_cuda_error(stream);
@@ -4003,9 +4008,11 @@ void CutlassMoeFCRunner<
   int shape_n = hidden_size;
   int shape_k = inter_size;
 
+  int64_t const full_num_experts = num_experts_per_node * parallelism_config.ep_size;
+  int64_t const expected_m = (expanded_num_rows + full_num_experts - 1) / full_num_experts;
   runBlockScaleMoeGemm(gemm_runner, gemm_output, input, fc2_expert_weights,
-                       expert_first_token_offset, num_experts_per_node, shape_n, shape_k,
-                       expanded_num_rows, inter_size,
+                       expert_first_token_offset, num_experts_per_node, expected_m, shape_n,
+                       shape_k, expanded_num_rows, inter_size,
                        quant_params.fp8_block_scaling.fc2_scales_ptrs, stream);
 
   sync_check_cuda_error(stream);
@@ -4060,36 +4067,34 @@ CutlassMoeFCRunner<T, WeightType, OutputType, InputType, ScaleBiasType, IsMXFPX,
 
 template <class T, class WeightType, class OutputType, class InputType, class BackBoneType,
           bool IsMXFPX, Sm90Wfp4Afp8ScaleMode Sm90Wfp4Afp8Mode, class Enable>
-void CutlassMoeFCRunner<
-    T, WeightType, OutputType, InputType, BackBoneType, IsMXFPX, Sm90Wfp4Afp8Mode,
-    Enable>::gemm1(MoeGemmRunner<T, WeightType, OutputType, ScaleBiasType, IsMXFPX,
-                                 Sm90Wfp4Afp8Mode>& gemm_runner,
-                   DeepSeekBlockScaleGemmRunner* fp8_blockscale_gemm_runner, T const* const input,
-                   T* const output, void* const intermediate_result,
-                   int64_t const* const expert_first_token_offset,
-                   int const* const permuted_token_selected_experts,
-                   TmaWarpSpecializedGroupedGemmInput const tma_ws_input_template,
-                   WeightType const* const fc1_expert_weights,
-                   ScaleBiasType const* const fc1_expert_biases,
-                   int64_t const* const num_valid_tokens_ptr,
-                   ScaleBiasType const* const fc1_int_scales, float const* const fc1_fp8_dequant,
-                   float const* const fc2_fp8_quant, float* const act_fp8_token_scale,
-                   TmaWarpSpecializedGroupedGemmInput::ElementSF const* fc1_fp4_act_flat,
-                   TmaWarpSpecializedGroupedGemmInput::ElementSF* fc2_fp4_act_flat,
-                   QuantParams quant_params, int64_t const num_rows,
-                   int64_t const expanded_num_rows, int64_t const hidden_size,
-                   int64_t const inter_size, int const num_experts_per_node,
-                   ActivationParams fc1_activation_type, float const** alpha_scale_ptr_array,
-                   bool bias_is_broadcast, cudaStream_t stream,
-                   cutlass_extensions::CutlassGemmConfig config, bool min_latency_mode,
-                   int* num_active_experts_per, int* active_expert_global_ids, bool enable_pdl) {
+void CutlassMoeFCRunner<T, WeightType, OutputType, InputType, BackBoneType, IsMXFPX,
+                        Sm90Wfp4Afp8Mode, Enable>::
+    gemm1(MoeGemmRunner<T, WeightType, OutputType, ScaleBiasType, IsMXFPX, Sm90Wfp4Afp8Mode>&
+              gemm_runner,
+          DeepSeekBlockScaleGemmRunner* fp8_blockscale_gemm_runner, T const* const input,
+          T* const output, void* const intermediate_result,
+          int64_t const* const expert_first_token_offset,
+          int const* const permuted_token_selected_experts,
+          TmaWarpSpecializedGroupedGemmInput const tma_ws_input_template,
+          WeightType const* const fc1_expert_weights, ScaleBiasType const* const fc1_expert_biases,
+          int64_t const* const num_valid_tokens_ptr, ScaleBiasType const* const fc1_int_scales,
+          float const* const fc1_fp8_dequant, float const* const fc2_fp8_quant,
+          float* const act_fp8_token_scale,
+          TmaWarpSpecializedGroupedGemmInput::ElementSF const* fc1_fp4_act_flat,
+          TmaWarpSpecializedGroupedGemmInput::ElementSF* fc2_fp4_act_flat, QuantParams quant_params,
+          int64_t const num_rows, int64_t const expanded_num_rows, int64_t const hidden_size,
+          int64_t const inter_size, int const num_experts_per_node,
+          ActivationParams fc1_activation_type, float const** alpha_scale_ptr_array,
+          bool bias_is_broadcast, cudaStream_t stream, cutlass_extensions::CutlassGemmConfig config,
+          bool min_latency_mode, int* num_active_experts_per, int* active_expert_global_ids,
+          bool enable_pdl, int64_t const expected_tokens_per_expert) {
   if (fp8_blockscale_gemm_runner) {
     TLLM_CHECK(!min_latency_mode);
     Self::BlockScaleFC1(*fp8_blockscale_gemm_runner, input, output, intermediate_result,
                         expert_first_token_offset, fc1_expert_weights, fc1_expert_biases,
                         fc2_fp8_quant, num_rows, expanded_num_rows, hidden_size, inter_size,
-                        num_experts_per_node, fc1_activation_type, quant_params, enable_pdl,
-                        stream);
+                        num_experts_per_node, fc1_activation_type, quant_params, enable_pdl, stream,
+                        expected_tokens_per_expert);
     return;
   }
 
@@ -5118,6 +5123,8 @@ void CutlassMoeFCRunner<
                              num_valid_tokens_ptr, expanded_num_rows, hidden_size, use_awq, stream);
     }
     sync_check_cuda_error(stream);
+    int64_t const expected_tokens_per_expert =
+        (expanded_num_rows + full_num_experts - 1) / full_num_experts;
     Self::gemm1(moe_gemm_runner_, blockscale_gemm_runner, gemm1_input, gemm1_result,
                 glu_inter_result_, gemm_expert_first_token_offset,
                 humming_permuted_token_selected_experts, gemm1_tma_ws_input, fc1_expert_weights,
@@ -5126,7 +5133,7 @@ void CutlassMoeFCRunner<
                 fc1_fp4_act_scale_, fc2_fp4_act_scale_, quant_params, num_rows, expanded_num_rows,
                 hidden_size, inter_size, num_experts_per_node, fc1_activation_type,
                 alpha_scale_ptr_array_fc1_, !use_lora, stream, *gemm1_config_, false, nullptr,
-                nullptr, enable_pdl);
+                nullptr, enable_pdl, expected_tokens_per_expert);
     sync_check_cuda_error(stream);
 
     if (use_lora) {

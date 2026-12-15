@@ -113,6 +113,7 @@ from .kernels.utils import (
     _SM107_MXFP8_MMA_TILER_K,
     _get_sm107_mxfp8_tactics,
     _rank_mm_fp4_autotune_tactics,
+    _MM_MXFP8_RANK_POLICY,
     _rank_mm_mxfp8_autotune_tactics,
     _select_sm100_mm_fp4_cute_dsl_tactic,
     _select_sm107_mm_fp4_cute_dsl_tactic,
@@ -3516,6 +3517,28 @@ def _tgv_gemm_runner(dtype: torch.dtype, use_sm_100f: bool):
     return TGVRunner()
 
 
+def _bf16_cute_dsl_full_tactics() -> bool:
+    """``FLASHINFER_MM_BF16_CUTE_DSL_FULL_TACTICS=1`` profiles every pipeline depth."""
+    return os.environ.get("FLASHINFER_MM_BF16_CUTE_DSL_FULL_TACTICS", "0") == "1"
+
+
+def _deepest_stage_per_config(tactics: list, stage_index: int) -> list:
+    """Keep ``tactics[0]`` (the default) and the deepest stage count of every
+    config that differs only in it, in first-seen order.
+
+    In a B300 sweep of every tactic (21 shapes, M = 1..32) the deepest stage
+    left after the runners' own pruning was within 2.2% of the best stage.
+    """
+    if not tactics or _bf16_cute_dsl_full_tactics():
+        return tactics
+    deepest: dict = {}
+    for tactic in tactics:
+        config = tactic[:stage_index] + tactic[stage_index + 1 :]
+        if config not in deepest or tactic[stage_index] > deepest[config][stage_index]:
+            deepest[config] = tactic
+    return list(dict.fromkeys((tactics[0], *deepest.values())))
+
+
 class _CuteDSLBf16Runner(TunableRunner):
     """Base of the runners behind ``backend="cute-dsl"``.
 
@@ -3548,6 +3571,11 @@ class _CuteDSLBf16Runner(TunableRunner):
             bool(pdl),
             self.compute_capability,
         )
+
+    def get_tactic_cache_key(self, inputs: List[torch.Tensor]) -> tuple | None:
+        # Only the opt-in full list reports a pool, so entries tuned before the
+        # stage pruning keep serving and the full list retunes.
+        return ("full_tactics", True) if _bf16_cute_dsl_full_tactics() else None
 
     def _compile_requests(self, inputs: List[torch.Tensor], tactics: list) -> list:
         """``(family, params)`` of the kernels the default tactic and
@@ -3670,8 +3698,9 @@ def _cute_dsl_splitk_bf16_gemm_runner(
             # Pruning reads the SM count and cluster capacity of the current device.
             with torch.cuda.device(a.device):
                 tactics = autotune_tactics(m, n, k)
-            return list(
-                dict.fromkeys(astuple(config) for config in (default, *tactics))
+            return _deepest_stage_per_config(
+                list(dict.fromkeys(astuple(config) for config in (default, *tactics))),
+                stage_index=3,  # (mma_m, mma_n, split_k, ab_stages)
             )
 
         def _compile_requests(self, inputs: List[torch.Tensor], tactics: list) -> list:
@@ -3765,10 +3794,12 @@ def _cute_dsl_warp_splitk_bf16_gemm_runner(compute_capability: int):
                 return []
             a, b, *_ = inputs
             with torch.cuda.device(a.device):
-                return [
+                tactics = [
                     astuple(config)
                     for config in autotune_tactics(a.shape[0], b.shape[1], a.shape[1])
                 ]
+            # (output_tile, token_tile, k_tile, stages, b_loader_warps)
+            return _deepest_stage_per_config(tactics, stage_index=3)
 
         def _compile_requests(self, inputs: List[torch.Tensor], tactics: list) -> list:
             if not self.supports_inputs(inputs):
@@ -8305,9 +8336,19 @@ def _sm107_low_m_split_k(
     return 1
 
 
+# Default per-bucket candidate count of the mm_mxfp8 cute-dsl autotune shortlist
+# (see _rank_mm_mxfp8_autotune_tactics).
+_MM_MXFP8_CUTE_DSL_DEFAULT_MAX_TACTICS = 12
+
+
 def _mm_mxfp8_cute_dsl_max_tactics() -> int:
-    """``FLASHINFER_MM_MXFP8_CUTE_DSL_MAX_TACTICS``; 0 (the default) is full search."""
-    budget = int(os.environ.get("FLASHINFER_MM_MXFP8_CUTE_DSL_MAX_TACTICS", "0"))
+    """``FLASHINFER_MM_MXFP8_CUTE_DSL_MAX_TACTICS``; 0 is full search."""
+    budget = int(
+        os.environ.get(
+            "FLASHINFER_MM_MXFP8_CUTE_DSL_MAX_TACTICS",
+            str(_MM_MXFP8_CUTE_DSL_DEFAULT_MAX_TACTICS),
+        )
+    )
     if budget < 0:
         raise ValueError("MXFP8 tactic budget must be nonnegative")
     return budget
@@ -8357,7 +8398,10 @@ def _cute_dsl_gemm_mxfp8_runner(
             # reused after the budget changes, e.g. when returning to the full
             # search. The default 0 is reported too: a lone runner returning None
             # opts out of coverage checks, so its budgeted winner would be reused.
-            return ("max_tactics", _mm_mxfp8_cute_dsl_max_tactics())
+            budget = _mm_mxfp8_cute_dsl_max_tactics()
+            if budget == 0:
+                return ("max_tactics", 0)
+            return ("max_tactics", budget, "rank", _MM_MXFP8_RANK_POLICY)
 
         def get_valid_tactics(
             self,
@@ -8607,7 +8651,7 @@ def _cute_dsl_gemm_mxfp8_runner(
                     enable_pdl,
                 )
 
-            compiled_gemm, _ = _compile_block_scaled_gemm(
+            compiled_gemm, max_active_clusters = _compile_block_scaled_gemm(
                 kernel_cache,
                 cache_key,
                 make_kernel,
@@ -8626,6 +8670,7 @@ def _cute_dsl_gemm_mxfp8_runner(
                 device_index=get_device_index(a.device),
                 disk_kernel_name_fn=_mxfp8_blockscaled_kernel_disk_name,
                 cache_key_files_fn=_blockscaled_mxfp8_gemm_cache_key_files,
+                dynamic_max_active_clusters=True,
             )
 
             alpha_for_launch = _prepare_alpha_for_launch(None, a.device)
@@ -8644,6 +8689,7 @@ def _cute_dsl_gemm_mxfp8_runner(
                 kernel_a_sf.data_ptr(),
                 kernel_b_sf.data_ptr(),
                 alpha_for_launch,
+                max_active_clusters,
             )
             return out
 
@@ -9882,6 +9928,12 @@ def _cudnn_gemm_fp4(
 ):
     _check_cudnn_availability()
 
+    if out is not None and not out.is_contiguous():
+        raise ValueError(
+            "mm_fp4 with backend='cudnn' requires contiguous out when cuDNN < 9.23.1 "
+            "or when falling back to default tactic=-1."
+        )
+
     # the fp4 cudnn graph will be shared for both mm and bmm, so
     # here we need to get the 3d shape and stride including the
     # batch dimension for both input and block scale tensors.
@@ -10235,6 +10287,17 @@ def _cudnn_gemm_fp4_requirement(
     if use_8x4_sf_layout:
         raise ValueError("Only TRTLLM FP4 GEMM supports 8x4 scale factor layout.")
 
+    if (
+        out is not None
+        and not out.is_contiguous()
+        and not _is_cudnn_override_shape_available()
+    ):
+        if backend == "cudnn":
+            raise ValueError(
+                "mm_fp4 with backend='cudnn' requires contiguous out when cuDNN < 9.23.1."
+            )
+        return False
+
     if not _cudnn_available_or_raise_for_backend(backend):
         return False
 
@@ -10457,6 +10520,47 @@ def _b12x_gemm_fp4_requirement(
 # Keyed by device, dtypes, launch options, and tactic.
 _CUTEDSL_LOW_LATENCY_BLOCK_SCALED_KERNEL_CACHE: dict[tuple, Callable] = {}
 
+# Default autotune candidate count of the cutedsl_low_latency runner; 0 profiles
+# every enumerated tactic.
+_CUTEDSL_LOW_LATENCY_DEFAULT_MAX_TACTICS = 16
+# Pipeline depths the shortlist keeps, in priority order. The winner is decided
+# by split_k; at the default CTA-K, depths 4-12 time within a few percent.
+_CUTEDSL_LOW_LATENCY_SHORTLIST_STAGES = (4, 8, 6, 12)
+
+
+def _cutedsl_low_latency_max_tactics() -> int:
+    """``FLASHINFER_CUTEDSL_LOW_LATENCY_MAX_TACTICS``; 0 is full search."""
+    budget = int(
+        os.environ.get(
+            "FLASHINFER_CUTEDSL_LOW_LATENCY_MAX_TACTICS",
+            str(_CUTEDSL_LOW_LATENCY_DEFAULT_MAX_TACTICS),
+        )
+    )
+    if budget < 0:
+        raise ValueError("cutedsl_low_latency tactic budget must be nonnegative")
+    return budget
+
+
+def _cutedsl_low_latency_shortlist(
+    tactics: list[tuple[int, int, int, int]], budget: int
+) -> list[tuple[int, int, int, int]]:
+    """At most ``budget`` of ``tactics``: the untuned default (``tactics[0]``),
+    then every split_k at the default's CTA-K for each depth in
+    ``_CUTEDSL_LOW_LATENCY_SHORTLIST_STAGES``.
+
+    A list within the budget is returned as is, so a caller that narrows
+    ``autotune_tactics`` (e.g. to one pinned tactic) keeps its list.
+    """
+    if budget == 0 or len(tactics) <= budget:
+        return tactics
+    default = tactics[0]
+    rank = {stages: i for i, stages in enumerate(_CUTEDSL_LOW_LATENCY_SHORTLIST_STAGES)}
+    kept = sorted(
+        (t for t in tactics if t[0] == default[0] and t[1] in rank and t != default),
+        key=lambda t: (rank[t[1]], t[3]),
+    )
+    return [default, *kept][:budget]
+
 
 @functools.lru_cache(maxsize=64)
 def _cutedsl_low_latency_blockscaled_gemm_runner(
@@ -10580,12 +10684,30 @@ def _cutedsl_low_latency_blockscaled_gemm_runner(
                 bias_tensor is not None,
             )
 
+        def get_tactic_cache_key(self, inputs: List[torch.Tensor]) -> tuple:
+            # The budget trims get_valid_tactics() without changing the runner's
+            # identity; a winner tuned under one budget must not serve another.
+            budget = _cutedsl_low_latency_max_tactics()
+            if budget == 0:
+                return ("max_tactics", 0)
+            return (
+                "max_tactics",
+                budget,
+                "stages",
+                _CUTEDSL_LOW_LATENCY_SHORTLIST_STAGES,
+            )
+
         def get_valid_tactics(
             self,
             inputs: List[torch.Tensor],
             profile: OptimizationProfile,
         ) -> list[tuple[int, int, int, int]]:
-            return valid_tactics(*prepare_inputs(inputs))
+            # forward() still accepts every enumerated tactic and keeps its
+            # untuned default; only the profiled candidates are trimmed.
+            return _cutedsl_low_latency_shortlist(
+                valid_tactics(*prepare_inputs(inputs)),
+                _cutedsl_low_latency_max_tactics(),
+            )
 
         def forward(
             self,
@@ -12071,6 +12193,8 @@ def mm_fp4(
 
     out: Optional[torch.Tensor]
         Out tensor, shape (m, n), bf16 or fp16, defaults to ``None``.
+        Must be contiguous for ``backend="cudnn"`` when the cuDNN override-shape
+        path is unavailable (cuDNN < 9.23.1); ``backend="auto"`` then skips cuDNN.
 
     block_size: int
         Block size for FP4 quantization, only 16 and 32 are supported. 16 in case of nvfp4 quantization. 32 in case of mxfp4 quantization.
@@ -13029,8 +13153,8 @@ def gemm_fp8_nt_groupwise(
 
     scale_major_mode: Literal["MN", "K"]
         The layout mode of scale tensor, `MN` for MN-major scale with shape of
-        ``(k // block_size, *)`` and `K` for K-major scale with shape of
-        ``(*, k // block_size)``
+        ``(ceil(k / k_granularity), *)`` and `K` for K-major scale with shape of
+        ``(*, ceil(k / k_granularity))``
 
     mma_sm: int
         How many SMs to use for the MMA operation, must be 1 or 2.
@@ -13618,8 +13742,8 @@ def _check_group_gemm_fp8_nt_groupwise_problem_size(
 def group_gemm_fp8_nt_groupwise(
     a: torch.Tensor,  # (cum_m, k)
     b: torch.Tensor,  # (batch_size, n, k)
-    a_scale: torch.Tensor,  # (k // block_size, cum_m)
-    b_scale: torch.Tensor,  # (batch_size, k // block_size, n // block_size)
+    a_scale: torch.Tensor,  # (ceil(k / gk), ceil(cum_m / gm))
+    b_scale: torch.Tensor,  # (batch_size, ceil(k / gk), ceil(n / gn))
     m_indptr: torch.Tensor,  # (batch_size + 1, )
     scale_granularity_mnk: Tuple[int, int, int] = (1, 128, 128),
     scale_major_mode: Literal["MN", "K"] = "MN",
@@ -13642,12 +13766,14 @@ def group_gemm_fp8_nt_groupwise(
         Column-major input tensor shape ``(batch_size, n, k)``, data type is ``torch.float8_e4m3fn`` or ``torch.float8_e5m2``.
 
     a_scale: torch.Tensor
-        Column-major scale tensor for a, shape ``(cum_m, k // block_size)`` if scale_major_mode is ``K``
-        or shape ``(k // block_size, cum_m)`` if scale_major_mode is ``MN``, data type is ``torch.float32``.
+        Column-major scale tensor for a, shape ``(ceil(cum_m / m_granularity), ceil(k / k_granularity))``
+        if scale_major_mode is ``K`` or shape ``(ceil(k / k_granularity), ceil(cum_m / m_granularity))``
+        if scale_major_mode is ``MN``, data type is ``torch.float32``.
 
     b_scale: torch.Tensor
-        Row-major scale tensor for b, shape ``(batch_size, n // block_size, k // block_size)`` if scale_major_mode is ``K``,
-        or shape ``(batch_size, k // block_size, n // block_size)`` if scale_major_mode is ``MN``, with data type ``torch.float32``.
+        Row-major scale tensor for b, shape ``(batch_size, ceil(n / n_granularity), ceil(k / k_granularity))``
+        if scale_major_mode is ``K``, or shape ``(batch_size, ceil(k / k_granularity), ceil(n / n_granularity))``
+        if scale_major_mode is ``MN``, with data type ``torch.float32``.
 
     m_indptr: torch.Tensor
         The indptr of the segment lengths, shape ``(batch_size + 1,)``, data type is ``torch.int32``.
@@ -13658,8 +13784,8 @@ def group_gemm_fp8_nt_groupwise(
 
     scale_major_mode: Literal["MN", "K"]
         The layout mode of scale tensor, `MN` for MN-major scale with shape of
-        ``(k // block_size, *)`` and `K` for K-major scale with shape of
-        ``(*, k // block_size)``
+        ``(ceil(k / k_granularity), *)`` and `K` for K-major scale with shape of
+        ``(*, ceil(k / k_granularity))``
 
     mma_sm: int
         How many SMs to use for the MMA operation, must be 1 or 2.
@@ -13736,6 +13862,35 @@ def group_gemm_fp8_nt_groupwise(
             scale_granularity_mnk=scale_granularity_mnk,
             scale_major_mode=scale_major_mode or "K",
             segment_alignment=segment_alignment,
+        )
+
+    batch_size = b.shape[0]
+    scale_granularity_m, scale_granularity_n, scale_granularity_k = (
+        scale_granularity_mnk
+    )
+    sf_m = (a.shape[0] + scale_granularity_m - 1) // scale_granularity_m
+    sf_n = (n + scale_granularity_n - 1) // scale_granularity_n
+    sf_k = (k + scale_granularity_k - 1) // scale_granularity_k
+    if scale_major_mode == "K":
+        expected_b_scale_shape = (batch_size, sf_n, sf_k)
+        if a_scale.ndim != 2 or a_scale.shape[0] < sf_m or a_scale.shape[1] != sf_k:
+            raise ValueError(
+                f"a_scale shape mismatch for K-major mode: expected (>={sf_m}, {sf_k}), "
+                f"got {tuple(a_scale.shape)}"
+            )
+    elif scale_major_mode == "MN":
+        expected_b_scale_shape = (batch_size, sf_k, sf_n)
+        if a_scale.ndim != 2 or a_scale.shape[0] != sf_k or a_scale.shape[1] < sf_m:
+            raise ValueError(
+                f"a_scale shape mismatch for MN-major mode: expected ({sf_k}, >={sf_m}), "
+                f"got {tuple(a_scale.shape)}"
+            )
+    else:
+        raise ValueError(f"Unsupported scale_major_mode: {scale_major_mode}")
+    if tuple(b_scale.shape) != expected_b_scale_shape:
+        raise ValueError(
+            f"b_scale shape mismatch for {scale_major_mode}-major mode: "
+            f"expected {expected_b_scale_shape}, got {tuple(b_scale.shape)}"
         )
 
     if is_sm12x_supported(a.device):

@@ -40,15 +40,20 @@ class CutlassFp8BlockScaleGemmRunnerInterface {
                     float const* scales_a, float const* scales_b, cudaStream_t stream) = 0;
 
   virtual void moeGemm(void* mat_d, void const* mat_a, void const* mat_b,
+                       int64_t const* problem_m_offsets, size_t num_problems, size_t expected_m,
+                       size_t shape_n, size_t shape_k, cudaStream_t stream,
+                       float const* scales_a = nullptr, float const* scales_b = nullptr) = 0;
+
+  virtual void moeGemm(void* mat_d, void const* mat_a, void const* mat_b,
                        int64_t const* problem_m_offsets, size_t num_problems, size_t shape_n,
                        size_t shape_k, cudaStream_t stream, float const* scales_a = nullptr,
                        float const* scales_b = nullptr) = 0;
 
   virtual void moeGemmPrequantized(void* mat_d, __nv_fp8_e4m3 const* mat_a, void const* mat_b,
                                    int64_t const* problem_m_offsets, size_t num_problems,
-                                   size_t max_shape_m, size_t max_shape_m_padded, size_t shape_n,
-                                   size_t shape_k, cudaStream_t stream, float const* scales_a,
-                                   float const* scales_b) = 0;
+                                   size_t expected_m, size_t max_shape_m, size_t max_shape_m_padded,
+                                   size_t shape_n, size_t shape_k, cudaStream_t stream,
+                                   float const* scales_a, float const* scales_b) = 0;
 
   virtual void strideBatchGemm(__nv_bfloat16* mat_d, int ld_d, int stride_d, __nv_fp8_e4m3* mat_a,
                                int ld_a, int stride_a, __nv_fp8_e4m3* mat_b, int ld_b, int stride_b,
@@ -71,7 +76,6 @@ class CutlassFp8BlockScaleGemmRunnerInterface {
 
   void configureWorkspace(char* ws_ptr) { workspace_ = ws_ptr; }
 
-  virtual int64_t getActScaleLeadingDim() const = 0;
   virtual bool isActivationPrequantized() const = 0;
 
   virtual size_t getFP8DataSize(int shape_m, int shape_n, bool is_act) = 0;
@@ -99,11 +103,16 @@ class CutlassFp8BlockScaleGemmRunner : public CutlassFp8BlockScaleGemmRunnerInte
             float const* scales_a, float const* scales_b, cudaStream_t stream) override;
 
   void moeGemm(void* mat_d, void const* mat_a, void const* mat_b, int64_t const* problem_m_offsets,
+               size_t num_problems, size_t expected_m, size_t shape_n, size_t shape_k,
+               cudaStream_t stream, float const* scales_a = nullptr,
+               float const* scales_b = nullptr) override;
+
+  void moeGemm(void* mat_d, void const* mat_a, void const* mat_b, int64_t const* problem_m_offsets,
                size_t num_problems, size_t shape_n, size_t shape_k, cudaStream_t stream,
                float const* scales_a = nullptr, float const* scales_b = nullptr) override;
 
   void moeGemmPrequantized(void* mat_d, __nv_fp8_e4m3 const* mat_a, void const* mat_b,
-                           int64_t const* problem_m_offsets, size_t num_problems,
+                           int64_t const* problem_m_offsets, size_t num_problems, size_t expected_m,
                            size_t max_shape_m, size_t max_shape_m_padded, size_t shape_n,
                            size_t shape_k, cudaStream_t stream, float const* scales_a,
                            float const* scales_b) override;
@@ -133,7 +142,6 @@ class CutlassFp8BlockScaleGemmRunner : public CutlassFp8BlockScaleGemmRunnerInte
   size_t getActWorkspaceSize(int shape_m, int shape_k) override;
   size_t getWeightWorkspaceSize(int shape_n, int shape_k) override;
 
-  int64_t getActScaleLeadingDim() const override { return max_shape_m_32_align_padded_; }
   bool isActivationPrequantized() const override { return std::is_same_v<ElementA, __nv_fp8_e4m3>; }
 
  private:

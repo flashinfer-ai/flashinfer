@@ -876,6 +876,148 @@ def test_fp8_groupwise_group_gemm(
     torch.testing.assert_close(out, ref_c, atol=1e-2, rtol=1e-2)
 
 
+@pytest.mark.parametrize(
+    "m,n,k,group_size",
+    [
+        (128, 192, 384, 2),
+        (128, 384, 192, 2),
+        (128, 192, 192, 4),
+        (4, 64, 256, 2),
+    ],
+)
+@pytest.mark.parametrize("scale_major_mode", ["MN", "K"])
+@pytest.mark.parametrize("out_dtype", [torch.bfloat16])
+def test_fp8_groupwise_group_gemm_partial_tiles(
+    m,
+    n,
+    k,
+    group_size,
+    scale_major_mode,
+    out_dtype,
+):
+    """Grouped FP8 groupwise GEMM with partial N/K tiles across multiple groups (SM100)."""
+    compute_capability = get_compute_capability(torch.device(device="cuda"))
+    if compute_capability[0] != 10:
+        pytest.skip(
+            "Multi-group partial-tile group_gemm_fp8_nt_groupwise test targets SM100 GPUs."
+        )
+    torch.random.manual_seed(0)
+    tile_size = 128
+
+    a_val = torch.randn((group_size * m, k), dtype=torch.float, device="cuda")
+    b_val = torch.randn(
+        (group_size, n, k), dtype=torch.float, device="cuda"
+    ) / math.sqrt(k)
+
+    n_scales = (n + tile_size - 1) // tile_size
+    k_scales = (k + tile_size - 1) // tile_size
+    if scale_major_mode == "K":
+        a_scale_shape = (group_size * m, k_scales)
+        b_scale_shape = (group_size, n_scales, k_scales)
+    else:
+        a_scale_shape = (k_scales, m * group_size)
+        b_scale_shape = (group_size, k_scales, n_scales)
+    a_tile_shape = (1, tile_size)
+    b_tile_shape = (1, tile_size, tile_size)
+
+    a_fp8, a_scale = quantize_fp8(a_val, a_scale_shape, a_tile_shape, scale_major_mode)
+    b_fp8, b_scale = quantize_fp8(b_val, b_scale_shape, b_tile_shape, scale_major_mode)
+
+    a_dequant = dequantize_fp8(a_fp8, a_scale, scale_major_mode, a_tile_shape)
+    b_dequant = dequantize_fp8(b_fp8, b_scale, scale_major_mode, b_tile_shape)
+
+    m_indptr = torch.arange(0, group_size + 1, dtype=torch.int32, device="cuda") * m
+
+    out = group_gemm_fp8_nt_groupwise(
+        a_fp8,
+        b_fp8,
+        a_scale,
+        b_scale,
+        m_indptr,
+        scale_major_mode=scale_major_mode,
+        out_dtype=out_dtype,
+        backend="trtllm",
+    )
+    ref_c = (
+        einsum(
+            a_dequant.view((group_size, m, k)),
+            b_dequant,
+            "b m k, b n k -> b m n",
+        )
+        .view((group_size * m, n))
+        .to(out_dtype)
+    )
+    torch.testing.assert_close(out, ref_c, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("out_dtype", [torch.bfloat16])
+def test_fp8_groupwise_group_gemm_mn_major_m128_granularity(out_dtype):
+    """Regression test for MN-major M=128 scale granularity extent in group GEMM (SM100/SM120)."""
+    compute_capability = get_compute_capability(torch.device(device="cuda"))
+    if compute_capability[0] not in [10, 12]:
+        pytest.skip(
+            "group_gemm_fp8_nt_groupwise with scale_granularity_mnk=(128, 128, 128) "
+            "targets SM100/SM120 GPUs."
+        )
+    torch.random.manual_seed(0)
+    group_size, m, n, k = 1, 256, 128, 256
+    tile_size = 128
+    scale_major_mode = "MN"
+    scale_granularity_mnk = (tile_size, tile_size, tile_size)
+
+    a_val = torch.randn((group_size * m, k), dtype=torch.float, device="cuda")
+    # Use distinct magnitudes across K and M tiles so K-tile scale indexing and
+    # SFA.size(1) * scale_granularity_m bounds are both exercised.
+    a_val[:, :tile_size] *= 0.5
+    a_val[:, tile_size:] *= 4.0
+    a_val[:tile_size, :] *= 1.0
+    a_val[tile_size:, :] *= 2.0
+
+    b_val = torch.randn(
+        (group_size, n, k), dtype=torch.float, device="cuda"
+    ) / math.sqrt(k)
+    b_val[:, :, tile_size:] *= 2.0
+
+    m_scales = (m * group_size + tile_size - 1) // tile_size
+    n_scales = (n + tile_size - 1) // tile_size
+    k_scales = (k + tile_size - 1) // tile_size
+    a_scale_shape = (k_scales, m_scales)
+    b_scale_shape = (group_size, k_scales, n_scales)
+    a_tile_shape = (tile_size, tile_size)
+    b_tile_shape = (1, tile_size, tile_size)
+
+    a_fp8, a_scale = quantize_fp8(a_val, a_scale_shape, a_tile_shape, scale_major_mode)
+    b_fp8, b_scale = quantize_fp8(b_val, b_scale_shape, b_tile_shape, scale_major_mode)
+    assert not torch.allclose(a_scale[0], a_scale[1])
+
+    a_dequant = dequantize_fp8(a_fp8, a_scale, scale_major_mode, a_tile_shape)
+    b_dequant = dequantize_fp8(b_fp8, b_scale, scale_major_mode, b_tile_shape)
+
+    m_indptr = torch.arange(0, group_size + 1, dtype=torch.int32, device="cuda") * m
+
+    out = group_gemm_fp8_nt_groupwise(
+        a_fp8,
+        b_fp8,
+        a_scale,
+        b_scale,
+        m_indptr,
+        scale_granularity_mnk=scale_granularity_mnk,
+        scale_major_mode=scale_major_mode,
+        out_dtype=out_dtype,
+        backend="trtllm",
+    )
+    ref_c = (
+        einsum(
+            a_dequant.view((group_size, m, k)),
+            b_dequant,
+            "b m k, b n k -> b m n",
+        )
+        .view((group_size * m, n))
+        .to(out_dtype)
+    )
+    torch.testing.assert_close(out, ref_c, atol=1e-2, rtol=1e-2)
+
+
 @pytest.mark.parametrize("segment_alignment", [128, 256])
 @pytest.mark.parametrize("m", [256, 512])
 @pytest.mark.parametrize("n", [256])
