@@ -7,6 +7,7 @@ on:
       - '.github/workflows/bot-run-request*.yml'
       - 'scripts/infra/pr_checks/**'
       - 'scripts/infra/tests/test_check_bot_run_request.py'
+      - 'scripts/infra/tests/fixtures/bot_run_rules.json'
       - 'tests/infra/test_sharding/test_ai*.py'
 
 permissions:

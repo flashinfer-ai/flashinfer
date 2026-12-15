@@ -331,7 +331,7 @@ class DeterministicRuleTests(unittest.TestCase):
     def _rename(old, new):
         return {"filename": new, "previous_filename": old, "status": "renamed"}
 
-    def test_exempt_stable_cuda_and_llm_routing(self):
+    def test_exempt_stable_cuda_and_unmatched_routing(self):
         from bot_run_rules import classify_deterministic
         from gpu_impact import is_non_exempt_item
 
@@ -386,8 +386,6 @@ class DeterministicRuleTests(unittest.TestCase):
             self._mod("LICENSE.py"),
             self._mod("licenses/check.py"),
             self._mod("tests/attention/test_rope.py"),
-            self._mod("csrc/experimental/foo.cu"),
-            self._mod("include/flashinfer/experimental/foo.cuh"),
             [self._rename("csrc/foo.cu", "csrc/experimental/foo.cu")],
             [
                 self._rename(
@@ -462,7 +460,7 @@ class TransportTests(unittest.TestCase):
     def test_status_lifecycle_cli_exit_codes_and_redaction(self):
         # Single status gate links to run summary; docs fast-path never invokes LLM or check-runs.
         with patch.object(
-            gate, "PytestTargetSelector", side_effect=AssertionError("no LLM")
+            fixtures, "PytestTargetSelector", side_effect=AssertionError("no LLM")
         ):
             res = gate.run_pr(self.client, 42)
         self.assertEqual(
@@ -523,7 +521,7 @@ class TransportTests(unittest.TestCase):
         out = io.StringIO()
         with (
             patch.dict(os.environ, {"INFERENCE_API_KEY": secret}),
-            patch.object(gate, "analyze_gpu_impact", return_value=impact),
+            patch.object(gate, "classify_bot_run", return_value=impact),
             contextlib.redirect_stdout(out),
         ):
             gate.run_pr(self.client, 42)
@@ -533,6 +531,46 @@ class TransportTests(unittest.TestCase):
         c.request = Mock()
         c.set_status(self.pr, "failure", "x" * 200, "https://example/run")
         self.assertEqual(140, len(c.request.call_args.args[2]["description"]))
+
+    def test_pure_rules_never_construct_a_model(self):
+        import ai_test_scope
+
+        examples = json.loads(
+            (Path(__file__).with_name("fixtures") / "bot_run_rules.json").read_text()
+        )
+        with (
+            patch.object(
+                ai_test_scope,
+                "InferenceHub",
+                side_effect=AssertionError("inference forbidden"),
+            ),
+            patch.object(
+                ai_test_scope,
+                "PytestTargetSelector",
+                side_effect=AssertionError("selection forbidden"),
+            ),
+            patch.dict(os.environ, {"INFERENCE_API_KEY": ""}),
+        ):
+            for case in examples:
+                changed, state, kind = (
+                    case["files"],
+                    case["state"],
+                    case["classification"],
+                )
+                with self.subTest(changed=changed):
+                    self.pr["changed_files"] = case.get("expected_count", len(changed))
+                    self.client.get_pr_files.return_value = changed
+                    self.client.python_sources_at.return_value = dict(
+                        case.get("sources", [])
+                    )
+                    result = gate.run_pr(self.client, 42)
+                    self.assertEqual(
+                        (state, kind),
+                        (result.conclusion, result.analysis["classification"]),
+                    )
+        workflow = (ROOT / ".github/workflows/bot-run-request-check.yml").read_text()
+        self.assertNotIn("INFERENCE_API_KEY", workflow)
+        self.assertNotIn("CI_BOT_TARGET_MODEL", workflow)
 
     def test_bot_reply_fast_path_and_deletion_recomputes(self):
         self.client.comments.return_value = [comment(ACK, True, 11)]
@@ -568,12 +606,23 @@ class TransportTests(unittest.TestCase):
             ("get_current_base_sha", err("Base")),
             ("get_current_base_sha", ["b" * 40, err("PubBase")]),
             ("get_pr_details", [self.pr, err("Final")]),
+            ("get_pr_files_at", err("Compare")),
+            ("python_sources_at", err("Blob")),
         ):
             self.setUp()
+            if attr == "python_sources_at":
+                self.client.get_pr_files.return_value = [
+                    {"filename": "flashinfer/rope.py", "status": "modified"}
+                ]
             getattr(self.client, attr).side_effect = val
             res = gate.run_pr(self.client, 42)
             self.assertEqual(("error", "evidence_error"), (res.conclusion, res.reason))
             self.assertEqual("error", self.publisher.request.call_args.args[2]["state"])
+        src_client = gate.Client("upstream/flashinfer")
+        src_client._comparison = ("b" * 40, self.pr["head"]["sha"], "c" * 40)
+        src_client.request = Mock(side_effect=err("Tree 502"))
+        with self.assertRaises(err):
+            list(src_client.python_sources_at(self.pr, "b" * 40, {"a.py"}))
 
         # Preserve prior verified "Bot response found" success on evidence_error (except edit/delete).
         self.setUp()
@@ -683,27 +732,6 @@ class TransportTests(unittest.TestCase):
             ["pending", "success", "failure"],
             [c.args[2]["state"] for c in self.publisher.request.call_args_list],
         )
-
-    def test_pinned_pr_source_snapshot_isolation(self):
-        changed = [{"filename": "flashinfer/rope.py", "status": "modified"}]
-        pinned = gate.PinnedPRSource(self.client, self.pr, "b" * 40, changed)
-
-        # Underlying live base changes do not leak into the pinned base snapshot.
-        self.client.get_current_base_sha.return_value = "d" * 40
-        self.assertEqual("b" * 40, pinned.get_current_base_sha(self.pr))
-
-        # Mutating caller-supplied or returned file lists cannot corrupt internal state.
-        changed[0]["filename"] = "mutated.py"
-        changed.append({"filename": "extra.py", "status": "added"})
-        returned = pinned.get_pr_files(42)
-        returned[0]["filename"] = "other.py"
-        returned.append({"filename": "more.py", "status": "added"})
-        self.assertEqual(
-            [{"filename": "flashinfer/rope.py", "status": "modified"}],
-            pinned.get_pr_files(42),
-        )
-        with self.assertRaises(gate.TargetSelectionError):
-            pinned.get_pr_files(99)
 
     def test_pinned_compare_and_comment_pagination(self):
         client = gate.Client("upstream/flashinfer")
@@ -923,102 +951,7 @@ class TransportTests(unittest.TestCase):
         self.assertEqual("error", latest())
 
 
-class RetryAnalysisTests(unittest.TestCase):
-    def setUp(self):
-        self.fixture = fixtures.PytestTargetSelectorTests()
-        self.fixture.setUp()
-        self.fixture.github.deadline = time.monotonic() + 540
-
-    def run_outputs(self, outputs):
-        class Model(fixtures.FakeInference):
-            reasoning_effort = None
-
-            def __init__(self):
-                super().__init__(outputs)
-                self.efforts = []
-
-            def complete(self, context, task):
-                self.efforts.append(self.reasoning_effort)
-                val = super().complete(context, task)
-                if isinstance(val, Exception):
-                    raise val
-                return val
-
-        model = Model()
-        return gate.analyze_gpu_impact(
-            self.fixture.github, fixtures.PR, self.fixture.read_ci, model
-        ), model
-
-    @staticmethod
-    def sel(kind):
-        return {
-            "outcome": "needs_maintainer",
-            "targets": [],
-            "reason": "Advice",
-            "gpu_impact": analysis(kind),
-        }
-
-    def test_retry_policy_and_evidence_cache(self):
-        from ai_test_scope import EVIDENCE_PROMPT
-
-        # Known cpu/gpu does not retry; failed final request retries minimal with cached evidence.
-        impact, model = self.run_outputs([{"read_paths": []}, self.sel("cpu_only")])
-        self.assertEqual(
-            ("cpu_only", [None, None]), (impact["classification"], model.efforts)
-        )
-
-        impact, model = self.run_outputs(
-            [
-                {"read_paths": []},
-                gate.TargetSelectionError("bad json"),
-                self.sel("gpu_required"),
-            ]
-        )
-        self.assertEqual(
-            ("gpu_required", [None, None, "minimal"]),
-            (impact["classification"], model.efforts),
-        )
-        self.assertEqual(model.calls[1][0], model.calls[2][0])
-
-        # Unknown retries once then fails closed; auth service error fails fast as state=error (distinct from gpu_required).
-        impact, _ = self.run_outputs(
-            [{"read_paths": []}, self.sel("unknown"), self.sel("unknown")]
-        )
-        self.assertEqual(
-            ("unknown", 2), (impact["classification"], len(impact["analysis_attempts"]))
-        )
-        auth_err = gate.InferenceServiceError("403", category="auth", status_code=403)
-        impact, model = self.run_outputs([auth_err])
-        self.assertEqual([None], model.efforts)
-        verdict = gate.evaluate_impact([], lambda: impact)
-        self.assertEqual(
-            ("error", "service_error"), (verdict.conclusion, verdict.reason)
-        )
-        self.assertIn("HTTP 403", verdict.title)
-        svc_err = gate.InferenceServiceError(
-            "502", category="service_unavailable", status_code=502
-        )
-        verdict502 = gate.evaluate_impact([], Mock(side_effect=svc_err))
-        self.assertEqual(
-            ("error", "service_error"), (verdict502.conclusion, verdict502.reason)
-        )
-        self.assertIn("HTTP 502", verdict502.title)
-        wrapped = gate.RetryingImpactInference(
-            fixtures.FakeInference(
-                [
-                    {"read_paths": ["a.py"]},
-                    self.sel("gpu_required"),
-                    {"read_paths": ["b.py"]},
-                ]
-            )
-        )
-        wrapped.complete({"head": "1"}, EVIDENCE_PROMPT)
-        wrapped.complete({"head": "1"}, "selection")
-        wrapped.retry = True
-        self.assertEqual(
-            {"read_paths": ["b.py"]}, wrapped.complete({"head": "2"}, EVIDENCE_PROMPT)
-        )
-
+class ImpactEvidenceTests(unittest.TestCase):
     def test_validate_impact_evidence_rules(self):
         from gpu_impact import validate_impact
 

@@ -351,62 +351,41 @@ The gate runs a three-stage decision flow:
    Unrelated bot reports, public `@flashinfer-bot` suggestions and copied
    replies do not count. Finding a qualifying response skips base SHA lookup,
    source inspection and inference.
-2. **Narrow deterministic rules** (`scripts/infra/pr_checks/bot_run_rules.py`,
-   no LLM):
-   - **Exempt allowlist**: documentation (`*.md`, `*.rst`, non-executable
-     doc assets under `docs/`, `.github/**`, and root/`licenses/` legal or
-     governance files such as `CODEOWNERS`, `LICENSE*`, `NOTICE`), AST-verified
-     Python comment/docstring-only edits compared against both base and head
-     blobs, `benchmarks/**` (`benchmark_only`), `flashinfer/experimental/**` &
-     `tests/experimental/**` (`experimental_only`), `tests/cpu/**` (`cpu_only`),
-     and combinations of those exempt categories.
-   - **Unambiguous stable CUDA/C++ GPU-required rule**: files under
-     `csrc/**` or `include/flashinfer/**` (excluding `csrc/experimental/**` and
-     `include/flashinfer/experimental/**`) whose extension is one of
-     `.cu`/`.cuh`/`.cpp`/`.cc`/`.cxx`/`.h`/`.hpp`/`.ptx`/`.sass` immediately
-     require `/bot run` without calling the LLM. For renames, both old and new
-     paths must satisfy this rule; moves across stable and experimental trees
-     fall back to the LLM unless the PR also modifies an independent stable
-     CUDA/C++ file.
-3. **LLM fallback** (`gpu_impact.py` + `ai_test_scope.py`): ambiguous changes
-   such as `flashinfer/jit/**`, `flashinfer/aot.py`,
-   `scripts/infra/**`, core Python (`flashinfer/**`), and ordinary `tests/**`
-   (outside `tests/cpu/` and `tests/experimental/`) go to the LLM for
-   content-level GPU impact analysis.
+2. **Deterministic exemptions** (`scripts/infra/pr_checks/bot_run_rules.py`):
+   documentation/governance paths, `.github/**`, benchmarks, CPU tests and
+   explicitly experimental trees (including experimental C++ sources) retain
+   their policy exemptions. Modified Python files can qualify when complete
+   base/head AST comparison establishes comment/docstring-only edits, preserving
+   compiler/type directives. A complete one-line numeric release/prerelease
+   `version.txt` replacement also qualifies as CPU metadata. Every changed file,
+   including both paths of a rename, must qualify; one exempt file cannot mask
+   another runtime change. CI controllers, sharding/telemetry and their CPU tests
+   under `scripts/infra/pr_checks/`, `scripts/infra/test_sharding/`,
+   `scripts/infra/tests/`, `tests/infra/test_sharding/`, `ci/scripts/` and
+   `ci/tests/` also qualify, together with the explicitly listed host-side
+   validators/reporters in `CI_TOOLING_FILES`. Native CUDA/C++ files do not
+   inherit these CI exemptions. Build/install scripts, Docker images, dependency
+   pins, CUDA version tables and GPU test bodies remain outside this extension.
+   Modified devcontainer JSON can qualify when a complete base/head comparison
+   proves that only `FLASHINFER_SCAN_REPO_URL` in `containerEnv`/`remoteEnv`
+   changed. Malformed JSON, duplicate keys, unavailable source or any additional
+   configuration change prevents that exemption.
+   An empty diff qualifies only when the API also reports zero changed files.
+3. **Require a bot response for everything else**: stable CUDA/C++ changes
+   require a response directly. Core Python, ordinary tests, JIT/build changes,
+   cross-boundary renames and any other unmatched change also require a response,
+   with an explanation that no rule established an exemption. This does not
+   claim that an unmatched change has been proved to affect a GPU.
 
-The LLM GPU-impact analysis extends `ai_test_scope.py` with the same inspected
-source/test/CI evidence and an independent impact assessment. CUDA compilation
-can run on the host; CI scheduling, cache population, lint and other host-only
-checks can qualify as CPU-only if GPU-free validation covers the change and
-runtime behavior stays unchanged. Changes affecting device execution, such as
-emitted device code, runtime dispatch, layouts, workspace, CUDA graphs,
-synchronization and communication, require GPU validation even when a build runs
-on a CPU runner. New PR tests are included even if they are not among the
-recommended targets. Stable GPU changes still require a bot response when no
-test case was selected. The gate skips missing or invalid supplemental file
-requests and drops invalid test suggestions, recording warnings in the Actions
-summary. If analysis fails validation or returns `unknown`, the gate retries
-once with `reasoning_effort=minimal` (reusing a validated evidence-file request
-only when its context is unchanged). If the second attempt is still uncertain
-or invalid, the check fails and requires `/bot run` and an internal bot
-response.
+This gate never calls an LLM and needs no inference key or model. It parses immutable repository data without executing PR code.
+Complex CPU-only changes can therefore require an extra bot request. Missing or
+incomplete comparison/source evidence never grants an exemption; transport
+errors remain explicit errors. Existing response recognition, head/base checks,
+per-PR concurrency and status-publication safeguards still apply.
 
-**Tightened LLM exemption evidence check**: to grant *any* LLM exemption
-(`cpu_only`, `docs_only`, `benchmark_only`, `experimental_only`), every
-non-exempt changed file in the PR must have concrete inspected diff (`patch`)
-or added-file full source (`source_files`) evidence, and filename-only citations
-are rejected for exemptions. For regular files with provably zero content diff
-(pure renames, mode-only changes, and empty added/deleted files where GitHub's
-API omits `patch`), `MergedSource.metadata_patches()` synthesizes standard Git
-diff metadata headers from the pinned local `git diff --raw -M100%` tree SHAs (never
-for binary or truncated diffs), while keeping those files in LLM review so
-paths, callers, and build/JIT references are still checked. One inspected file
-can never mask another unverified or missing-patch file in the same PR. When
-evidence is incomplete or any non-exempt file lacks verified evidence, any LLM
-exemption is downgraded to `unknown` (fail closed -> `/bot run` required).
-`gpu_required` remains fail-closed and may rely on filename-only or partial
-context. A verified bot response remains sufficient even when analysis is
-unavailable.
+The automatic test-scope recommendation command described above is separate
+and still uses `ai_test_scope.py`; removing inference from this gate does not
+remove inference from that command.
 
 | State without a qualifying bot response | Check result |
 | --- | --- |
@@ -414,7 +393,8 @@ unavailable.
 | Experimental-only change | Success: bot run optional, with an explicit experimental test command |
 | Stable GPU change, no command | Failure: comment `/bot run` |
 | Stable GPU change, command found | Failure: waiting for `flashinfer-bot`, with command link |
-| Unable to establish GPU impact | Failure: specific missing evidence/error and next action |
+| No deterministic exemption | Failure: request a bot response; no model retry |
+| Unable to read evidence | Error: retry after the evidence service recovers |
 
 Commands with multiple spaces or tabs, such as `/bot  run tests/attention`, are
 recognized. This check does not repeat the internal bot's path validation;
@@ -446,7 +426,7 @@ which also listens to `flashinfer-bot` PR comment creation/edit/deletion
 conversation comments (including contributor `/bot` comments and public
 `@flashinfer-bot` note creations) are filtered out before evaluation: a new
 `flashinfer-bot` reply immediately turns the status green without writing
-`pending` or reading diffs/LLM, while bot comment edits/deletions re-evaluate
+`pending` or reading diffs, while bot comment edits/deletions re-evaluate
 from scratch. On `workflow_run`, the pending step, evaluator (`--head-sha`), and
 error fallback all bind to the same event `head_sha` so a stale run never writes
 to a newer commit. Before publishing `success`,

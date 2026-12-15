@@ -9,23 +9,18 @@ import hashlib
 import html
 import json
 import os
-from pathlib import Path
 import re
 import subprocess
 import sys
 import time
 
 from ai_test_scope import (
-    EVIDENCE_PROMPT,
     GitHub,
-    InferenceHub,
-    InferenceServiceError,
-    PytestTargetSelector,
     TargetSelectionError,
     _public_prose,
     _remaining,
 )
-from bot_run_rules import classify_deterministic
+from bot_run_rules import classify_bot_run, classify_deterministic
 from gpu_impact import EXEMPT_CLASSIFICATIONS
 
 # The required merge gate is a single commit status on the PR head whose
@@ -36,123 +31,6 @@ BOT_ID = 236526959  # Stable GitHub account ID; never rely on copied display tex
 PUBLIC_NOTE = "<!-- flashinfer-bot:ci-bot-commands-note -->"
 # Python source is compared locally and does not consume model context.
 MAX_PYTHON_DOC_SOURCE_BYTES = 1_000_000
-
-
-class PinnedPRSource:
-    """Bind source analysis to one immutable base/head/file-list snapshot."""
-
-    def __init__(self, client, pr, base_sha, changed):
-        self.client = client
-        self.number = pr["number"]
-        self.base_sha = base_sha
-        self.changed = copy.deepcopy(changed)
-
-    def __getattr__(self, name):
-        return getattr(self.client, name)
-
-    @property
-    def deadline(self):
-        return self.client.deadline
-
-    @deadline.setter
-    def deadline(self, value):
-        self.client.deadline = value
-
-    def get_current_base_sha(self, pr):
-        # run_pr checks the real current base separately before publication.
-        return self.base_sha
-
-    def get_pr_files(self, number):
-        if number != self.number:
-            raise TargetSelectionError("Unexpected PR for pinned file list")
-        return copy.deepcopy(self.changed)
-
-
-class RetryingImpactInference:
-    """Reuse validated file requests only while their pinned context is identical."""
-
-    def __init__(self, model):
-        self.model = model
-        self.api_key = model.api_key
-        self.deadline = None
-        self.retry = False
-        self.evidence = None
-        self.evidence_context = None
-        self.confirmed = False
-
-    def complete(self, context, task):
-        if task == EVIDENCE_PROMPT:
-            key = json.dumps(context, sort_keys=True)
-            if self.retry and self.confirmed and key == self.evidence_context:
-                return copy.deepcopy(self.evidence)
-            self.confirmed = False
-        else:
-            # Selection is reached only after the selector validates read_paths.
-            self.confirmed = True
-        self.model.deadline = self.deadline
-        result = self.model.complete(context, task)
-        if task == EVIDENCE_PROMPT:
-            self.evidence = copy.deepcopy(result)
-            self.evidence_context = key
-        return result
-
-
-def analyze_gpu_impact(client, pr, read_ci_file, inference=None):
-    model = inference or InferenceHub()
-    wrapped = RetryingImpactInference(model)
-    deadline = client.deadline
-    attempts = []
-    warnings = []
-    service_error = None
-    secrets = (model.api_key, os.getenv("GH_TOKEN"), os.getenv("GITHUB_TOKEN"))
-    for index, effort in enumerate((None, "minimal")):
-        model.reasoning_effort = effort
-        wrapped.retry = index > 0
-        try:
-            # Share the outer budget between attempts and leave publication time.
-            available = _remaining(deadline, 540) - 60
-            if available <= 0:
-                raise TargetSelectionError("Insufficient time for analysis retry")
-            selector = PytestTargetSelector(client, read_ci_file, inference=wrapped)
-            selector.timeout = min(selector.timeout, available / (2 - index))
-            selection = selector.select(pr, include_gpu_impact=True)
-            impact = {**selection.gpu_impact, "targets": selection.paths}
-            warnings.extend(impact.get("evidence_warnings", []))
-            if impact["classification"] == "unknown":
-                raise TargetSelectionError(impact["reason"])
-        except (TargetSelectionError, ValueError) as error:
-            attempts.append(
-                {
-                    "effort": effort or "default",
-                    "error": _public_prose(str(error), secrets),
-                }
-            )
-            if isinstance(error, InferenceServiceError):
-                service_error = {
-                    "category": error.category,
-                    "status_code": error.status_code,
-                }
-                if error.category == "auth":
-                    break
-            else:
-                service_error = None
-        else:
-            attempts.append({"effort": effort or "default", "success": True})
-            return {**impact, "analysis_attempts": attempts}
-        finally:
-            client.deadline = deadline
-    result = {
-        "classification": "unknown",
-        "reason": attempts[-1]["error"],
-        "evidence_paths": [],
-        "targets": [],
-        "case_gap": "",
-        "analysis_attempts": attempts,
-        "evidence_warnings": list(dict.fromkeys(warnings)),
-    }
-    if service_error is not None:
-        result["service_error"] = service_error
-    return result
 
 
 def is_run_command(body):
@@ -223,7 +101,7 @@ def bot_response_result(comments):
             "bot_response_found",
             "Bot response found",
             evidence_link(reply, "Internal bot response")
-            + "\n\nSource and LLM analysis skipped. Pipeline creation, result and commit correspondence are not evaluated.",
+            + "\n\nSource analysis skipped. Pipeline creation, result and commit correspondence are not evaluated.",
         )
     return None
 
@@ -239,18 +117,6 @@ def evaluate_impact(comments, analyze):
     )
     try:
         impact = analyze()
-    except InferenceServiceError as error:
-        impact = {
-            "classification": "unknown",
-            "reason": str(error),
-            "evidence_paths": [],
-            "targets": [],
-            "case_gap": "",
-            "service_error": {
-                "category": error.category,
-                "status_code": error.status_code,
-            },
-        }
     except (TargetSelectionError, ValueError) as error:
         impact = {
             "classification": "unknown",
@@ -294,11 +160,6 @@ def evaluate_impact(comments, analyze):
             )
             for warning in impact["evidence_warnings"]
         )
-    if len(impact.get("analysis_attempts", [])) > 1:
-        details += "\n\nAnalysis attempts:\n" + "\n".join(
-            "- " + item["effort"] + ": " + item.get("error", "succeeded")
-            for item in impact["analysis_attempts"]
-        )
     if kind in EXEMPT_CLASSIFICATIONS:
         if kind == "experimental_only":
             details += (
@@ -308,27 +169,14 @@ def evaluate_impact(comments, analyze):
                 "`/bot run all` skips this directory."
             )
         return Result("success", kind, "Bot run not required", details, impact)
-    if kind == "unknown" and impact.get("service_error"):
-        svc = impact["service_error"]
-        code_tag = f" (HTTP {svc['status_code']})" if svc.get("status_code") else ""
-        if svc.get("category") == "auth":
-            title = f"Model service auth failed{code_tag}; rerun after fix"
-        else:
-            title = f"Model service unavailable{code_tag}; rerun check"
-        details += (
-            "\n\nInference service error (not a GPU-required determination). "
-            "Rerun this workflow via workflow_dispatch after service recovery, "
-            "or comment `/bot run` if urgent."
-        )
-        return Result("error", "service_error", title, details, impact)
     if kind == "unknown":
-        title, reason = "Unable to determine GPU impact", "unknown"
+        title, reason = "Unable to establish a bot-run exemption", "unknown"
         details += "\n\nNo exemption could be established. Comment `/bot run` and wait for the internal bot response."
     elif command:
         title, reason = "Waiting for flashinfer-bot", "waiting_for_bot"
     else:
         title, reason = "Bot run required", "command_missing"
-        details += "\n\nGPU-related changes: comment `/bot run` and wait for `flashinfer-bot` to reply."
+        details += "\n\nComment `/bot run` and wait for `flashinfer-bot` to reply."
     if command:
         details += (
             "\n\nDetected "
@@ -440,8 +288,8 @@ class Client(GitHub):
                         return
                     texts.append(text)
                 yield path, texts
-        except (TargetSelectionError, KeyError, TypeError, ValueError):
-            # This shortcut requires both complete versions. Continue with normal analysis.
+        except (KeyError, TypeError, ValueError):
+            # Non-transport malformed payload; do not grant an exemption.
             return
         finally:
             self.deadline = deadline
@@ -618,24 +466,13 @@ def run_pr(
             client.set_status(pr, "pending", "Checking bot run request", run_url)
             try:
                 base_sha = client.get_current_base_sha(pr)
-
-                def analyze():
-                    changed = client.get_pr_files_at(pr, base_sha)
-                    deterministic = classify_deterministic(
-                        changed,
-                        pr.get("changed_files"),
-                        lambda paths: client.python_sources_at(pr, base_sha, paths),
-                    )
-                    if deterministic is not None:
-                        return deterministic
-                    root = Path(__file__).resolve().parents[3]
-                    return analyze_gpu_impact(
-                        PinnedPRSource(client, pr, base_sha, changed),
-                        pr,
-                        lambda path: (root / path).read_text(),
-                    )
-
-                result = evaluate_impact(comments, analyze)
+                changed = client.get_pr_files_at(pr, base_sha)
+                decision = classify_bot_run(
+                    changed,
+                    pr.get("changed_files"),
+                    lambda paths: client.python_sources_at(pr, base_sha, paths),
+                )
+                result = evaluate_impact(comments, lambda: decision)
             except TargetSelectionError as error:
                 result = evidence_error(error)
 
@@ -690,7 +527,6 @@ def run_pr(
             verify_base = base_sha is not None and result.reason not in {
                 "stale_evaluation",
                 "evidence_error",
-                "service_error",
                 "shared_head",
             }
             try:
@@ -725,7 +561,7 @@ def run_pr(
         if os.getenv("GITHUB_STEP_SUMMARY"):
             with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as stream:
                 stream.write(summary)
-        if result.reason in {"unknown", "evidence_error", "service_error"}:
+        if result.reason in {"unknown", "evidence_error"}:
             # Keep bounded, credential-redacted diagnostics in job logs.
             secrets = (
                 os.getenv("GH_TOKEN"),
@@ -737,17 +573,6 @@ def run_pr(
                 "base": base_sha[:12] if base_sha else "",
                 "verdict": result.reason,
                 "reason": _public_prose(result.summary, secrets, limit=800),
-                "attempts": [
-                    {
-                        "effort": _public_prose(
-                            item.get("effort", ""), secrets, limit=30
-                        ),
-                        "error": _public_prose(
-                            item.get("error", ""), secrets, limit=300
-                        ),
-                    }
-                    for item in (result.analysis or {}).get("analysis_attempts", [])[:2]
-                ],
             }
             print("Bot gate diagnostic: " + json.dumps(diagnostic, ensure_ascii=True))
         print(f"PR #{number}: {result.reason} ({result.conclusion})")
