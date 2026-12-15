@@ -121,7 +121,8 @@ def prepare_output_clear(out, *routing_inputs):
             clears[out.device] = _OutputClear(out.device)
         return None
 
-    # Capture may run on a different thread, or routing may read a view of out.
+    # Routing can consume inputs that launch() never sees. Record the fork
+    # here, but let launch() check all final operands before issuing the clear.
     clear = clears.get(out.device)
     if clear is None or any(overlaps(out, t) for t in routing_inputs):
         return None
@@ -230,6 +231,7 @@ def launch(
     clamp=0.5,
     experts_done=None,
     zero_output=True,
+    output_clear=None,
     enable_pdl=None,
 ):
     """Launch on prepared tensors; retain buffers until this stream completes.
@@ -315,6 +317,9 @@ def launch(
                 enable_pdl,
             )
         elif tactic.variant.startswith("bf16_sm100"):
+            if zero_output and output_clear is not None:
+                output_clear.run(out)
+                zero_output = False
             extra_args = (zero_output, enable_pdl)
         else:
             if zero_output:

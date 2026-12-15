@@ -450,8 +450,6 @@ class ColonelsRunner(MoERunner):
             scratch = self.runtime.allocate_scratch(
                 self.config.experts.intermediate_size, self.device, tactic.block_m
             )
-        if clear is not None:
-            clear.run(out)
         return self.runtime.launch(
             tactic,
             self.kind,
@@ -462,7 +460,7 @@ class ColonelsRunner(MoERunner):
             weights,
             out,
             scratch=scratch,
-            zero_output=clear is None,
+            output_clear=clear,
             enable_pdl=self.config.execution.enable_pdl,
             x_scale=xs,
             w1_scale=s1,
