@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import os
-import shlex
 import subprocess
 import sys
 import tempfile
@@ -18,6 +17,7 @@ from typing import Any, Sequence
 
 from .gpu_resources import GpuResources, architecture_environment
 from .discovery import discover, declared_architecture
+from .distributed import has_fixed_rendezvous
 from .estimates import EstimateBook
 from .io import atomic_write_json
 from .junit import (
@@ -1376,12 +1376,11 @@ class _ShardExecutor:
             else {},
         )
         workers = max(1, min(len(devices), len(queue.pending)))
-        torchrun_prefix = os.environ.get("TORCHRUN_PREFIX")
         # A fixed rendezvous belongs to one group; do not share it concurrently.
-        if os.environ.get("MASTER_PORT") or (
-            torchrun_prefix
-            and any(resources.launcher == "torchrun" for resources in pending_resources)
-            and "--standalone" not in shlex.split(torchrun_prefix)
+        if has_fixed_rendezvous(
+            uses_torchrun=any(
+                resources.launcher == "torchrun" for resources in pending_resources
+            )
         ):
             workers = 1
             write_console(
