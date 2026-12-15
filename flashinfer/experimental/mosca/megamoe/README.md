@@ -121,7 +121,8 @@ JIT only. `jit.py` builds two kinds of tvm-ffi modules with FlashInfer's JIT:
   - the same against the stable `sm100_fp8_fp4_bf16_deepgemm` backend, when
     `deep_gemm` is installed;
   - every switch against an independent torch oracle, in both layouts;
-  - `fast_math=False`, against the stable backend;
+  - `fast_math=False`, bitwise against the switches-off kernel and against the
+    independent torch oracle (DeepGEMM versions differ in non-fast SwiGLU rounding);
   - pre-quantized input;
   - the replicated layout, against slice + all-gather;
   - CUDA-graph replays against eager, including a token count never run before
