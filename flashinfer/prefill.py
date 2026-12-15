@@ -3815,6 +3815,11 @@ def _blackwell_paged_auto_cudnn(
     (32 at D256, and at D64 past 16 requests); past 16 requests D128 needs more
     than 64, where cuDNN's unsplit short-row plan loses to FA2. Rubin's
     short-row plans do not pack or split yet, so Rubin keeps them on FA2.
+
+    Pages of 1 / 2 / 4 / 8 keys reach cuDNN on B200 / B300 for bf16 D128 chunks
+    longer than 128 tokens with 4Mi or more attended pairs: FA2 gathers such
+    pages at a fraction of its page-16 speed while cuDNN's paged plans do not.
+    Everything else at these pages stays on FA2 (unmeasured or slower).
     """
     if not (
         layout in ("HND", "NHD")
@@ -3822,7 +3827,7 @@ def _blackwell_paged_auto_cudnn(
         and q_dtype in (torch.bfloat16, torch.float16)
         and head_dim_qk == head_dim_vo
         and head_dim_qk in (64, 128, 256)
-        and page_size in (16, 32, 64)
+        and page_size in (1, 2, 4, 8, 16, 32, 64)
         and batch > 0
         and 8 <= hq <= 64
         and hk > 0
@@ -3862,6 +3867,16 @@ def _blackwell_paged_auto_cudnn(
         longest = max_kv
     cc = get_compute_capability(device)
     short = max(queries) <= 128
+    if page_size < 16:
+        # Measured guards only: the shared floor and arch list below may widen.
+        return (
+            not short
+            and head_dim_qk == 128
+            and q_dtype == torch.bfloat16
+            and work >= 4 * 1024 * 1024
+            and cc in ((10, 0), (10, 3))
+            and _cudnn_supports_paged_auto_head_dim(head_dim_qk)
+        )
     group = hq // hk
     if short and not (
         cc != (10, 7)

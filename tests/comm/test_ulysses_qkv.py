@@ -14,6 +14,7 @@ from tests.comm.test_ulysses_communicator import (
 )
 from tests.comm.test_ulysses_lowp_boundary import inputs
 from tests.comm.test_helpers.distributed import gpu_cases
+from tests.infra.test_helpers.parametrize import parametrize_product
 
 
 def _require_gpus(world_size):
@@ -495,8 +496,10 @@ def _non_nccl_group_body(rank, world, group, backend):
     return "ok", f"Gloo-only groups are rejected before {backend} resources are armed"
 
 
+# One capability check serves both backends; test_ulysses_communicator.py also
+# covers nvlink's ordering before IPC.
 @pytest.mark.gpu_resources(count=2)
-@pytest.mark.parametrize("backend", ["nccl", "nvlink"])
+@parametrize_product({"backend": ["nccl", "nvlink"]}, regular=[("nccl",)], ids="-".join)
 def test_qkv_rejects_group_without_nccl_at_construction(backend):
     _require_gpus(2)
     _run_multi_rank(
