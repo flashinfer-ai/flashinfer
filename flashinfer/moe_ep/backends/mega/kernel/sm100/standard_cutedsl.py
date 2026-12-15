@@ -160,7 +160,10 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
 
     def _finalize_mode(self, fleet):
         """Resolve AUTO for inference; GenPhase requires default finalization."""
-        if self._config.kernel_variant == "genphase":
+        if (
+            self._config.kernel_variant == "genphase"
+            or self._config.shared_expert is not None
+        ):
             return FinalizeMode.DEFAULT
         mode = self._config.finalize_mode
         if mode is not FinalizeMode.AUTO:
@@ -385,6 +388,14 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
         # Legacy FP4 permits N256/K256; standard inference requires K128 at N256.
         if kind == "nvfp4" and knobs.get("mma_tiler_mnk") == (256, 256, 256):
             knobs["mma_tiler_mnk"] = (256, 256, 128)
+        if k.shared_expert is not None:
+            # The fused shared tiles need a non-overlapping N64 or N128 tile
+            # and the epilogue token-return path.
+            m, n, reduction = knobs.get("mma_tiler_mnk", (256, 128, 128))
+            if n == 256:
+                knobs["mma_tiler_mnk"] = (m, 128, reduction)
+            knobs["token_back_mode"] = "epi_warps"
+            knobs.pop("token_back_by_dispatch", None)
         if isinstance(k.knobs, dict) and not native:
             knobs.update(k.knobs)
         if not knobs.pop("force_static_sched", True):
@@ -453,6 +464,7 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
             rank=self.ep_rank,
             world_size=self.ep_world_size,
             quant_kind=kind,
+            shared_expert=k.shared_expert,
             mma_tiler_mnk=tile,
             cluster_shape_mn=cluster[:2],
             schedule_policy=(schedule, knobs.get("group_hint")),

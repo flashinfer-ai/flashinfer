@@ -1042,7 +1042,7 @@ The raw megakernel config must be wrapped in `MegaConfig` — `MoEEpLayer` route
 
 The SM100 NVFP4, MXFP8, and MXFP8-activation/MXFP4-weight CuTe DSL configs
 accept `shared_expert=Sm100SharedExpertConfig(intermediate_size=...)` with
-`kernel_variant="genphase"`.
+`kernel_variant="inference"`, `"genphase"` or `"auto"`.
 Nest one replicated `MoEWeightPack` on each rank in the routed pack's
 `shared_expert` field. The shared FC1 and FC2 weights have shapes
 `[1, 2 * shared_intermediate, hidden]` and `[1, hidden, shared_intermediate]`.
@@ -1056,8 +1056,10 @@ MXFP8 data with row-major E8M0 `shared_scales`.
 
 Fusion is opt-in and requires one NVLink domain, uniform clusters, default
 SwiGLU constants, separate BF16 reduction, and 128-aligned hidden and shared
-intermediate dimensions. For startup tuning, specify
-`kernel_variant="genphase"` in `tune_workspace()` to search GenPhase knobs.
+intermediate dimensions. Standard inference additionally uses N64 or N128
+tiles and the epilogue token-return path; its default and tuning candidates
+are restricted accordingly. GenPhase keeps its 1024-row capacity limit and
+grouped or phase-interleave schedules.
 
 ## Sharing scratch between MegaMoE workspaces
 

@@ -162,8 +162,6 @@ class BlockScaledMoeConfig:
                 raise ValueError(
                     "shared_expert must be Sm100SharedExpertConfig or None."
                 )
-            if self.kernel_variant != "genphase":
-                raise ValueError("Blackwell shared_expert requires GenPhase.")
             if self.hidden % 128 or self.activation != "swiglu":
                 raise ValueError(
                     "Shared fusion requires SwiGLU and 128-aligned hidden size."
@@ -174,6 +172,9 @@ class BlockScaledMoeConfig:
                 self.batch_invariant
                 or self.reduce_topk_in_kernel
                 or self.combine_dtype != "bf16"
+                or getattr(self, "use_custom_finalize", False)
+                or getattr(self, "use_persistent_finalize_kernel", False)
+                or getattr(self, "enable_fc1_activation_per_token_scale", False)
             ):
                 raise ValueError(
                     "Shared fusion requires ordinary separate BF16 reduction."
