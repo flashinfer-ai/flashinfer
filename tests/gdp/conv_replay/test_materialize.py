@@ -18,7 +18,6 @@ from test_gdp_conv_replay import TOL
 
 import flashinfer.gdp_conv_replay_kernels as gdp_kernels
 from flashinfer.gdp_conv_replay_kernels import materialize as materialize_module
-from flashinfer.gdp_conv_replay_kernels import op as gop
 
 pytestmark = GPU
 
@@ -100,7 +99,7 @@ def _call(
         active,
         kw.pop("num_active", None),
         num_heads=lay0["state"].shape[1],
-        hist_slots=lay0["k_hist"].shape[2],
+        hist_slots=_hist_slots(lay0),
         conv_rows=lay0["conv_state"].shape[1],
         state_dtype=lay0["state"].dtype,
         hist_layout=layout,
@@ -110,10 +109,15 @@ def _call(
     )
 
 
+def _hist_slots(layer):
+    """The materializer's hist_slots: R = k_hist.shape[2] canonical, S = k_hist.shape[3] (per bank) banked."""
+    k = layer["k_hist"]
+    return k.shape[3] if k.dim() == 6 else k.shape[2]
+
+
 def max_prefix(layers, layout):
-    """The longest prefix the call accepts (longer: skipped): min(16, R) canonical, min(16, R / 2) banked."""
-    ring = layers[0]["k_hist"].shape[2]
-    return min(16, ring // 2 if layout == "banked" else ring)
+    """The longest prefix the call accepts (longer: skipped): min(16, R) canonical, min(16, S) banked."""
+    return min(16, _hist_slots(layers[0]))
 
 
 def check(
@@ -138,7 +142,9 @@ def check(
     if num_active is None:
         selected = selected[: selected.index(-1)] if -1 in selected else selected
     else:
-        selected = [r for r in selected[:num_active] if r >= 0]
+        selected = [
+            r for r in selected[: max(0, min(num_active, len(selected)))] if r >= 0
+        ]
     worst = 0.0
     longest = max_prefix(layers, layout)
     for l, (lay, old) in enumerate(zip(layers, before, strict=False)):
@@ -202,6 +208,7 @@ def _active(rows, batch):
 def _setup(
     tokens, layout, heads, batch, seed, dtype=torch.float16, conv_rows=None, **meta
 ):
+    """(step, bufs, ring, rows, modulus); ring is hist_slots (R canonical, S per bank banked)."""
     ring = gdp_kernels.hist_slots(tokens, layout)
     rows = conv_rows or gdp_kernels.conv_state_rows(tokens)
     modulus = gdp_kernels.ring_start_modulus(ring, rows, layout)
@@ -211,7 +218,7 @@ def _setup(
         batch,
         heads,
         seed=seed,
-        ring=ring,
+        ring=2 * ring if layout == "banked" else ring,
         conv_rows=rows,
         pool=pool,
         ring_start_max=modulus,
@@ -368,8 +375,6 @@ def test_grid_stride_and_pad_zero(layout):
 
 
 def _run_op(step, bufs, meta, bank, layout, x=None):
-    # the op claims one history layout per process; forget the claim so this call may use either layout
-    gop._reset_hist_layout_claim()
     out = gdp_kernels.gdp_conv_replay(
         step.x if x is None else x[0],
         step.ab if x is None else x[1],
@@ -884,6 +889,26 @@ def test_input_checks():
         )
     with pytest.raises(ValueError, match="ring_start must be"):
         call(*t, src, dst, step.ring_start.tolist(), step.hist_len, active, **kw)
+    with pytest.raises(ValueError, match="2\\^31"):  # L * H * B: the int32 work counter
+        call(
+            *t,
+            src,
+            dst,
+            step.ring_start,
+            step.hist_len,
+            active,
+            **dict(kw, num_heads=1 << 29),
+        )
+    # the maxima (gdp_conv_replay's): banked S 16, canonical R 24, R_c 12 (the T8 sizes)
+    for over in (
+        dict(hist_slots=17),
+        dict(hist_slots=25, hist_layout="canonical", hist_bank=None),
+        dict(conv_rows=13),
+    ):
+        with pytest.raises(ValueError, match="maximum"):
+            call(
+                *t, src, dst, step.ring_start, step.hist_len, active, **dict(kw, **over)
+            )
     # an FP32 state is never rounded: no seed needed there; round to nearest needs none either
     wide = dict(bufs, state=bufs["state"].float())
     call(
@@ -911,6 +936,61 @@ def test_input_checks():
             [bufs["u_hist"]],
             [bufs["g_hist"]],
             [bufs["conv_state"]],
+        )
+    big = {
+        n: torch.zeros(
+            bufs[n].shape[:3] + (17,) + bufs[n].shape[4:],
+            dtype=bufs[n].dtype,
+            device="cuda",
+        )
+        for n in HIST_NAMES
+    }  # S 17 > 16
+    with pytest.raises(ValueError, match="S <= 16"):
+        gdp_kernels.gdp_conv_replay_materialize_tables(
+            [bufs["state"]],
+            [big["k_hist"]],
+            [big["u_hist"]],
+            [big["g_hist"]],
+            [bufs["conv_state"]],
+        )
+    conv13 = torch.zeros(
+        bufs["conv_state"].shape[0],
+        13,
+        bufs["conv_state"].shape[2],
+        dtype=torch.bfloat16,
+        device="cuda",
+    )  # R_c 13 > 12
+    with pytest.raises(ValueError, match="R_c <= 12"):
+        gdp_kernels.gdp_conv_replay_materialize_tables(
+            [bufs["state"]],
+            [bufs["k_hist"]],
+            [bufs["u_hist"]],
+            [bufs["g_hist"]],
+            [conv13],
+        )
+    with pytest.raises(ValueError, match="adjacent banks"):  # banks 24 slots apart
+        gap = {
+            n: torch.cat([bufs[n]] * 2, 2)
+            .flatten(2, 3)[:, :, :48]
+            .unflatten(2, (2, 24))[:, :, :, :16]
+            for n in HIST_NAMES
+        }
+        gdp_kernels.gdp_conv_replay_materialize_tables(
+            [bufs["state"]],
+            [gap["k_hist"]],
+            [gap["u_hist"]],
+            [gap["g_hist"]],
+            [bufs["conv_state"]],
+        )
+    with pytest.raises(
+        ValueError, match="adjacent banks"
+    ):  # a canonical layer among banked ones
+        gdp_kernels.gdp_conv_replay_materialize_tables(
+            [bufs["state"]] * 2,
+            [bufs["k_hist"]] * 2,
+            [bufs["u_hist"], bufs["u_hist"].flatten(2, 3)],
+            [bufs["g_hist"]] * 2,
+            [bufs["conv_state"]] * 2,
         )
     with pytest.raises(ValueError, match="one tensor per layer"):
         gdp_kernels.gdp_conv_replay_materialize_tables(
@@ -1097,9 +1177,9 @@ def test_out_of_range_prefix_skipped(layout):
 def test_walk_mamba2_and_gdn():
     """GDN's walk (num_active given): the first num_active entries of active_request_indices are walked and -1 entries
     among them are skipped, so a list with a hole publishes every live entry; num_active larger than B is clamped, 0
-    publishes nothing. Mamba-2's walk (no num_active) on its contract's list (selected ids, then a full -1 suffix)
-    publishes exactly the selected prefix. (A live entry after a -1 without num_active breaks Mamba-2's contract: a
-    CTA whose first unit lies past the -1 never reads it, in Mamba-2's kernel as in this one.)"""
+    publishes nothing, a negative one too. Mamba-2's walk (no num_active) on its contract's list (selected ids, then a
+    full -1 suffix) publishes exactly the selected prefix. (A live entry after a -1 without num_active breaks Mamba-2's
+    contract: a CTA whose first unit lies past the -1 never reads it, in Mamba-2's kernel as in this one.)"""
     batch = 8
     step, bufs, ring, rows, modulus = _setup(4, "banked", 6, batch, seed=71)
     slots = step.state_indices.cpu()
@@ -1119,6 +1199,7 @@ def test_walk_mamba2_and_gdn():
         (holed, 4),
         (holed, 100),
         (holed, 0),
+        (holed, -1),
         (prefix_only, None),
     ):
         before = _snap([bufs])

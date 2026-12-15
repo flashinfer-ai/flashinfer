@@ -3,8 +3,9 @@
 """Random inputs for one `gdp_conv_replay` step: an in_proj output buffer, conv weights and history buffers, gate
 parameters, and a replay pool whose history slots outside each request's history are NaN (a kernel that reads them
 produces NaN). History buffers are canonical by default (the tests' reference reads canonical slots);
-hist_layout="banked" builds the package's default layout instead (Step.layout_kwargs() gives the op's hist_layout /
-hist_bank arguments).
+hist_layout="banked" builds the package's default layout instead, with its bank dimension (Step.layout_kwargs() gives
+the op's hist_layout / hist_bank arguments; flat_hist / bank_hist convert between the op's [pool, H, 2, S, ...] banked
+buffers and the kernels' [pool, H, R = 2 S, ...] views of the same memory).
 
 Conv channel order: the op takes the checkpoint's householder-major order V [3, H, 64] | K [3, H, 128] | Q [H, 128].
 The random conv channels are drawn in the head-major order V [H, 3, 64] | K [H, 3, 128] | Q [H, 128] and permuted into
@@ -66,6 +67,17 @@ HIST_SLOTS = 24
 FLUSH_MIN = 9
 
 
+def flat_hist(t):
+    """A history buffer as the kernels see it: canonical as is, banked [pool, H, 2, S, ...] as its [pool, H, 2 S, ...]
+    view (bank k's slot s at S k + s)."""
+    return t.flatten(2, 3) if t.dim() in (4, 6) else t
+
+
+def bank_hist(t):
+    """The inverse of flat_hist for a banked buffer: [pool, H, R, ...] as the op's [pool, H, 2, R / 2, ...] view."""
+    return t.unflatten(2, (2, t.shape[2] // 2))
+
+
 @dataclass
 class Step:
     tokens: int
@@ -88,6 +100,11 @@ class Step:
     seed: torch.Tensor
     hist_layout: str = "canonical"
     hist_bank: torch.Tensor | None = None
+
+    @property
+    def ring_slots(self):
+        """The kernels' history slots R (banked: both banks, 2 S)."""
+        return flat_hist(self.k_hist).shape[2]
 
     @property
     def conv_pos(self):
@@ -169,7 +186,7 @@ def make_step(
     short=True,
     flush_share=0.35,
     conv_rows=None,
-    ring=HIST_SLOTS,
+    ring=None,
     flush_min=FLUSH_MIN,
     pitch_pad=0,
     pool=None,
@@ -184,7 +201,8 @@ def make_step(
     """One step's inputs. padding: every 5th request is a padding row (state_indices -1); short: every 3rd request has a
     short draft (valid_len < T); about flush_share of the requests flush (hist_len >= flush_min). ring_start, hist_len,
     valid_len, state_indices: explicit per-request values instead of the random ones (state_indices: pool slots, < 0 for
-    padding rows). ring: the history slots R (banked: the default 24 becomes 32); ring_start_max: random ring_start
+    padding rows). ring: the history slots R (default 24 canonical, 32 banked: banked buffers are
+    [pool, H, 2, R / 2, ...]); ring_start_max: random ring_start
     values in [0, ring_start_max) (default R, banked R_c; the op accepts ring_start < ring_start_modulus(R, R_c));
     pitch_pad: extra BF16 columns at the end of each in_proj row. hist_layout="banked": request r's history entry j at
     slot S bank[r] + j (S = R / 2, random banks). The conv-state ring is drawn with x_0 at ring_start + hist_len and
@@ -230,8 +248,8 @@ def make_step(
         slots = _ints(state_indices, batch, "state_indices")
     conv_state_indices = (slots + 1).clamp(min=0).to(torch.int32)
     banked = hist_layout == "banked"
-    if banked and ring == HIST_SLOTS:
-        ring = 32
+    if ring is None:
+        ring = 32 if banked else HIST_SLOTS
     random_ring_start = torch.randint(
         0,
         ring_start_max or (conv_rows if banked else ring),
@@ -287,6 +305,9 @@ def make_step(
     seed_t = torch.randint(0, 2**31 - 1, (1,), generator=g, dtype=torch.int64)
     to = lambda t: t.to(device).contiguous()  # noqa: E731
     proj = to(proj)
+    k_hist, u_hist, g_hist = (
+        bank_hist(to(t)) if banked else to(t) for t in (k_hist, u_hist, g_hist)
+    )
     return Step(
         tokens,
         heads,
@@ -298,9 +319,9 @@ def make_step(
         to(conv_state_indices),
         to(gate_params),
         to(state),
-        to(k_hist),
-        to(u_hist),
-        to(g_hist),
+        k_hist,
+        u_hist,
+        g_hist,
         to(slots),
         to(ring_start),
         to(hist_len),

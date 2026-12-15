@@ -1,9 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """The dispatch tables of gdp_conv_replay_kernels/dispatch.py, written out independently in a compact text form.
-tests/test_contract.py checks dispatch.select_kernels against them on CPU, so a table change has to be made both here
-and in dispatch.py. The knob and option meanings are defined at their definitions (fused.FusedConvGdpKernel.KNOBS,
-gdp.prepare_gdp, conv.run_conv) and in the package docs.
+test_contract.py (this directory) checks dispatch.select_kernels against them on CPU, so a table change has to be made
+both here and in dispatch.py. The knob and option meanings are defined at their definitions
+(fused.FusedConvGdpKernel.KNOBS, gdp.prepare_gdp, conv.run_conv) and in the package docs.
 
 Layout as in dispatch.py: per arch and T a part shared by every H and per-(T, H) entries for the tuned H (10, 20, 40,
 80) that take precedence at their items; other H use the nearest tuned H on a log scale (tuned_h). Item ranges are

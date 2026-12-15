@@ -13,12 +13,11 @@ import math
 import pytest
 import torch
 
-from fixtures import GPU, SCALE, bits, make_step
+from fixtures import GPU, SCALE, bank_hist, bits, make_step
 from test_gdp_conv_replay import TOL, compare, reference, written_masks
 from test_hist_layout import HIST_NAMES, to_banked
 
 import flashinfer.gdp_conv_replay_kernels as gdp_kernels
-from flashinfer.gdp_conv_replay_kernels import op as gop
 
 TOLS = {
     torch.float16: TOL,
@@ -64,8 +63,6 @@ def _run(step, bufs, **kw):
     )
     kw.setdefault("hist_layout", "canonical")
     kw.setdefault("pdl", True)
-    # the op claims one history layout per process; forget the claim so this call may use either layout
-    gop._reset_hist_layout_claim()
     gdp_kernels.gdp_conv_replay(
         *step.args(bufs),
         scale=SCALE,
@@ -148,11 +145,13 @@ def test_g_clamp_banked_matches_canonical(tokens, batch, fused):
         **to_banked(step, bank),
     )
     out_c = _run(step, canon, fused=fused, g_clamp=c)
-    args = list(step.args(banked))
+    args = list(
+        step.args(
+            {n: bank_hist(t) if n in HIST_NAMES else t for n, t in banked.items()}
+        )
+    )
     args[11] = step.ring_start % rows
     out_b = torch.zeros_like(out_c)
-    # the op claims one history layout per process; forget the claim so this call may use either layout
-    gop._reset_hist_layout_claim()
     gdp_kernels.gdp_conv_replay(
         *args,
         scale=SCALE,
@@ -232,6 +231,9 @@ def test_g_clamp_not_binding_is_unclamped(fused):
         (math.inf, ValueError),
         (0.0, ValueError),
         (1e39, ValueError),
+        (10**400, ValueError),
+        (1e-40, ValueError),
+        (1e-50, ValueError),
     ],
 )
 def test_g_clamp_rejects(value, error):
@@ -247,3 +249,6 @@ def test_g_clamp_accepts():
     assert check_g_clamp(None) is None
     assert check_g_clamp(2) == 2.0 and isinstance(check_g_clamp(2), float)
     assert check_g_clamp(0.25) == 0.25
+    assert check_g_clamp(float.fromhex("0x1p-126")) == float.fromhex(
+        "0x1p-126"
+    )  # FP32's smallest normal

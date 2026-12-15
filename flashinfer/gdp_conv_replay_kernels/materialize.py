@@ -7,7 +7,7 @@ into another pool slot (prefix caching), the gdp_conv_replay counterpart of Flas
 The replay op keeps per pool slot a checkpoint S_0 and the request's history in the K / U / g history buffers. The state
 after the first m history entries is
 
-    S_m = exp(g[m-1]) S_0 + sum_{s < m} exp(g[m-1] - g[s]) sum_u K[s, u] U[s, u]^T      (S_0 when m = 0)
+    S_m = exp(g[m-1]) S_0 + sum_{s < m} exp(g[m-1] - g[s]) sum_u U[s, u] K[s, u]^T      (S_0 when m = 0)
 
 the decode flush's fold with m entries. This module computes S_m for selected requests and writes it to a destination
 slot, in all layers of one call, reading the source state and history buffers only. It also copies the conv window: the
@@ -31,8 +31,10 @@ from cutlass.cute.runtime import make_ptr
 from ._ptx import ex2_approx, pack_bf16x2_rs
 from ._umma import U
 from .conv_math import C_HEAD, DK, DV, LOG2E, NU
-from .gdp_stages import RING_LAYOUTS, STATE_DTYPES, GdpStages, _private_copy
-from .host import SLOTS_PER_SM, compile_arch, compile_kernel, is_slot_dense, stochastic_rounding_enabled, stream_of
+from .dispatch import CONV_STATE_ROWS
+from .gdp_stages import RING_LAYOUTS, STATE_DTYPES, GdpStages, _private_copy, min_ring_slots
+from .host import (SLOTS_PER_SM, compile_arch, compile_kernel, is_slot_dense, merge_banks, stochastic_rounding_enabled,
+                   stream_of)
 from .ops import gload, gmem_scalar, gstore, sstore
 
 __all__ = ["gdp_conv_replay_materialize", "gdp_conv_replay_materialize_tables", "MaterializeTables", "MAX_PREFIX"]
@@ -470,17 +472,30 @@ def _i64_table(values, device):
 
 def gdp_conv_replay_materialize_tables(states, k_hists, u_hists, g_hists, conv_states) -> MaterializeTables:
     """The pointer / stride tables of `gdp_conv_replay_materialize` from per-layer pool tensors (lists of L tensors,
-    the ones gdp_conv_replay takes: state [pool, H, 64, 128] FP16 / BF16 / FP32, k_hist [pool, H, R, 3, 128] FP16,
-    u_hist [pool, H, R, 3, 64] FP16, g_hist [pool, H, R] FP32, conv_state [lines, R_c, 704 H] BF16). Every layer must
-    have the same H, R, R_c and state dtype, and slot-dense pools (host.is_slot_dense). Build once at load time: the
-    tables hold the tensors' addresses, so the tensors must stay allocated (and not move) while the tables are used.
-    ValueError on a mismatch."""
+    the ones gdp_conv_replay takes: state [pool, H, 64, 128] FP16 / BF16 / FP32, k_hist / u_hist / g_hist
+    [pool, H, R, 3, 128] / [pool, H, R, 3, 64] FP16 / [pool, H, R] FP32 (canonical) or [pool, H, 2, S, 3, 128] /
+    [pool, H, 2, S, 3, 64] / [pool, H, 2, S] (banked, adjacent banks; the layout follows from the rank), conv_state
+    [lines, R_c, 704 H] BF16). Every layer must have the same H, history layout and slot count, R_c and state dtype,
+    and slot-dense pools (host.is_slot_dense); the slot count and R_c at most gdp_conv_replay's maxima (S 16 / R 24,
+    R_c 12). Build once at load time: the tables hold the tensors' addresses, so the
+    tensors must stay allocated (and not move) while the tables are used. ValueError on a mismatch."""
     groups = [list(states), list(k_hists), list(u_hists), list(g_hists), list(conv_states)]
     layers = len(groups[0])
     if layers == 0 or any(len(g) != layers for g in groups):
         raise ValueError("one tensor per layer in every list")
     s0, k0, c0 = groups[0][0], groups[1][0], groups[4][0]
-    heads, R = s0.shape[1], k0.shape[2] if k0.dim() == 5 else 0
+    if s0.dim() != 4:
+        raise ValueError(f"state: every layer must be [pool, H, {DV}, {DK}], got {tuple(s0.shape)}")
+    # banked: every history buffer as its [pool, H, 2 S, ...] view (no copy; merge_banks), then the canonical checks
+    banked = k0.dim() == 6
+    for i, rank in ((1, 6), (2, 6), (3, 4)) if banked else ():
+        merged = [merge_banks(t) if t.dim() == rank else None for t in groups[i]]
+        if any(t is None for t in merged):
+            raise ValueError("banked history buffers: every layer must be [pool, H, 2, S, 3, 128] / "
+                             "[pool, H, 2, S, 3, 64] / [pool, H, 2, S] with adjacent banks (dim 2 of size 2, its "
+                             "stride = S x the slot stride)")
+        groups[i] = merged
+    heads, R = s0.shape[1], groups[1][0].shape[2] if groups[1][0].dim() == 5 else 0
     if str(s0.dtype).removeprefix("torch.") not in STATE_DTYPES:
         raise ValueError(f"state dtype: one of {STATE_DTYPES}")
     expect = [((heads, DV, DK), s0.dtype), ((heads, R, NU, DK), torch.float16),
@@ -493,6 +508,11 @@ def gdp_conv_replay_materialize_tables(states, k_hists, u_hists, g_hists, conv_s
                 dims = ", ".join(map(str, shape))
                 raise ValueError(f"{name}: every layer must be a slot-dense CUDA {dtype} [*, {dims}]"
                                  f" on one device, got {t.dtype} {tuple(t.shape)} stride {tuple(t.stride())}")
+    max_r = min_ring_slots(8, "banked" if banked else "canonical")
+    if R > max_r or c0.shape[1] > CONV_STATE_ROWS[8]:
+        raise ValueError(f"history slots ({'banked S <= 16' if banked else 'canonical R <= 24'}, hist_slots(8)) and "
+                         f"conv-state rows (R_c <= {CONV_STATE_ROWS[8]}, conv_state_rows(8)): got "
+                         f"{'S = ' + str(R // 2) if banked else 'R = ' + str(R)}, R_c = {c0.shape[1]}")
     tables = []
     for group in groups:
         tables += [_i64_table([t.data_ptr() for t in group], s0.device),
@@ -541,8 +561,8 @@ def gdp_conv_replay_materialize(
     `active_request_indices`, every layer l and head h, it publishes into pool slot dst_slots[l, b] of the layer's
     pools:
       - the state after the first m = replay_prefix_len[b] history entries of source slot src_slots[l, b]: its
-        checkpoint replayed through those entries, S_m = exp(g[m-1]) S_0 + sum_{s<m} exp(g[m-1] - g[s]) K_s^T U_s
-        (the decode flush's fold with m entries);
+        checkpoint replayed through those entries, S_m = exp(g[m-1]) S_0 + sum_{s<m} exp(g[m-1] - g[s]) U_s^T K_s
+        ([64, 128] = V x K, as stored; the decode flush's fold with m entries);
       - the conv window copy: the conv inputs of the 3 positions before that point, copied out of the source's conv
         ring into rows 0..2 of the destination conv line (gdp_conv_replay's "fresh after prefill" form). These are 3
         history rows gdp_conv_replay already wrote; nothing is computed. A framework's generic conv snapshot does
@@ -552,8 +572,10 @@ def gdp_conv_replay_materialize(
 
     Tables (int64 [L]; `gdp_conv_replay_materialize_tables` builds them from per-layer tensors): base address and slot
     (dim-0) stride in elements of each layer's state [pool, H, 64, 128] (FP16 / BF16 / FP32), K history buffer
-    [pool, H, R, 3, 128] FP16, U history [pool, H, R, 3, 64] FP16, g history [pool, H, R] FP32 and conv state
-    [lines, R_c, 704 H] BF16. All layers share H, R, R_c and the state dtype. 16-B aligned bases and strides.
+    [pool, H, R, 3, 128] FP16, U history [pool, H, R, 3, 64] FP16, g history [pool, H, R] FP32 (banked:
+    [pool, H, 2, S, ...] with adjacent banks, the same memory as R = 2 S slots) and conv state [lines, R_c, 704 H]
+    BF16. All layers share H, the slot count, R_c and the state dtype. 16-B aligned bases and strides; the tables
+    themselves contiguous.
 
     Metadata (CUDA int32, contiguous):
       src_slots, dst_slots   [L, B], as Mamba-2's (GDN's [B] is the L = 1 case): source and destination pool slot per
@@ -561,8 +583,9 @@ def gdp_conv_replay_materialize(
       ring_start             [B]: the request's `ring_start` tracker after the step's tracker commit (Mamba-2's
                              ring_start; GDN: cache_base). canonical: history entry j at slot (ring_start + j)
                              mod R (wrapping); the same cursor positions the conv ring (rows mod R_c),
-                             so it is the unreduced tracker in [0, M), M = ring_start_modulus(R, R_c) (= R whenever R_c
-                             divides R, e.g. R = 24, R_c = 12 (T = 8) or R = 16, R_c = 8 (T = 4)). banked: it
+                             so it is the unreduced tracker in [0, M), M = ring_start_modulus(R, R_c, "canonical")
+                             (= R whenever R_c divides R, e.g. R = 24, R_c = 12 (T = 8) or R = 16, R_c = 8 (T = 4)).
+                             banked: it
                              positions the conv ring only; the history is at slot
                              S hist_bank + j.
       replay_prefix_len      [B]: m, as Mamba-2's (GDN: count): 0 <= m <= the source's hist_len (<= 16). 0 copies the
@@ -572,13 +595,14 @@ def gdp_conv_replay_materialize(
       num_active             optional CUDA int32 [1], GDN's device scalar: the number of selected entries (at least the
                              live ones; clamped to B). Given: the walk covers the first num_active entries and skips
                              -1 entries (GDN's contract). None: the walk ends at the first -1 (Mamba-2's contract, a
-                             full -1 suffix). Either way a call that selects nothing costs one launch whose CTAs exit
-                             at once.
+                             full -1 suffix). A call with num_active = 0 (or, without num_active, a leading -1)
+                             costs one launch whose CTAs exit at once; a positive num_active walks its entries, holes
+                             included.
       hist_bank              [B], banked only: the request's post-commit bank word (history entry j at slot
-                             S hist_bank + j, S = R / 2).
+                             S hist_bank + j).
     Skipped rows (nothing written, no error; Mamba-2's and GDN's rule): a (request, layer) with src or dst
     <= null_block_id (the package's padding rule, gdp_conv_replay's null_block_id; Mamba-2 skips == pad_slot_id, GDN
-    negative slots), and a request with m < 0 or m > min(16, R) (canonical) / min(16, R / 2) (banked), the longest
+    negative slots), and a request with m < 0 or m > min(16, R) (canonical) / min(16, S) (banked), the longest
     history the buffers hold (Mamba-2: count > max_window, GDN: count > 16). m <= the source's hist_len cannot be
     checked on the device and is the caller's contract (a larger m within those bounds publishes an unspecified
     state).
@@ -609,7 +633,10 @@ def gdp_conv_replay_materialize(
     (the decode fold splits the keys into halves with A in TMEM, another accumulation order); both are within the
     package's checkpoint-fold tolerance of the FP64 replay.
 
-    Options (compile-time; one build per combination): num_heads (H), hist_slots (R), conv_rows (R_c), state_dtype,
+    Options (compile-time; one build per combination): num_heads (H), hist_slots (the history buffers' slot count:
+    R = k_hist.shape[2] canonical, S = k_hist.shape[3] per bank banked; at most gdp_conv_replay's maximum
+    hist_slots(8, hist_layout), S 16 / R 24), conv_rows (R_c, at most 12),
+    state_dtype,
     hist_layout ("banked" / "canonical"), null_block_id (>= -1; e.g. 0 for a framework that pads with block id 0),
     stochastic_rounding,
     whether num_active is given, max_ctas (the grid; default one CTA per SM: 148 on a B200; any grid computes every
@@ -618,8 +645,11 @@ def gdp_conv_replay_materialize(
     to 4 per SM: a build with a register bound for 4 resident CTAs) raises the throughput of calls that publish many
     requests.
 
+    hist_layout is the layout of the source history buffers: the one every gdp_conv_replay call on them passes.
+
     Graph capture: no host sync, no allocation (the grid depends on max_ctas and the device only). Warm up (compile)
     before capture. Device-side values are not checked (out-of-range slots or bank words are undefined behaviour).
+    L * H * B must be below 2^31 (the kernel's int32 work counter; ValueError otherwise).
     """
     sr_mode = stochastic_rounding_enabled(stochastic_rounding)     # validated for every state dtype (FP32 ignores it)
     if hist_layout not in RING_LAYOUTS:
@@ -628,9 +658,12 @@ def gdp_conv_replay_materialize(
     if dtype_name not in STATE_DTYPES:
         raise ValueError(f"state_dtype: one of {STATE_DTYPES}")
     banked = hist_layout == "banked"
-    heads, R, conv_rows = int(num_heads), int(hist_slots), int(conv_rows)
-    if heads < 1 or R < 2 or (banked and R % 2) or conv_rows < 3:
-        raise ValueError("num_heads >= 1, hist_slots >= 2 (banked: even), conv_rows >= 3")
+    heads, slots, conv_rows = int(num_heads), int(hist_slots), int(conv_rows)
+    max_slots, max_rows = min_ring_slots(8, hist_layout) // (2 if banked else 1), CONV_STATE_ROWS[8]
+    if heads < 1 or not (1 if banked else 2) <= slots <= max_slots or not 3 <= conv_rows <= max_rows:
+        raise ValueError(f"num_heads >= 1, hist_slots {'1' if banked else '2'}..{max_slots} (the maximum: "
+                         f"hist_slots(8, {hist_layout!r})), conv_rows 3..{max_rows} (the maximum: conv_state_rows(8))")
+    R = 2 * slots if banked else slots          # the kernel's ring slots (banked: both banks, bank k at S k)
     if isinstance(null_block_id, bool) or not isinstance(null_block_id, int) or null_block_id < -1:
         raise ValueError("null_block_id: an int >= -1")
     tables = [state_ptrs, state_slot_strides, k_hist_ptrs, k_hist_slot_strides, u_hist_ptrs, u_hist_slot_strides,
@@ -638,8 +671,9 @@ def gdp_conv_replay_materialize(
     layers = state_ptrs.shape[0] if isinstance(state_ptrs, torch.Tensor) and state_ptrs.dim() == 1 else 0
     for t in tables:
         if not isinstance(t, torch.Tensor) or t.dtype != torch.int64 or tuple(t.shape) != (layers,) \
-                or not t.is_cuda or layers == 0:
-            raise ValueError("pointer / stride tables (conv state included): CUDA int64 [L] each, L >= 1")
+                or not t.is_contiguous() or not t.is_cuda or layers == 0:
+            # (the kernel reads layer l's entry at table + 8 l)
+            raise ValueError("pointer / stride tables (conv state included): contiguous CUDA int64 [L] each, L >= 1")
     device = state_ptrs.device
     if not isinstance(ring_start, torch.Tensor):
         raise ValueError("ring_start must be a contiguous non-empty CUDA int32 vector")
@@ -652,6 +686,8 @@ def gdp_conv_replay_materialize(
     for t, name in ((src_slots, "src_slots"), (dst_slots, "dst_slots")):
         if t.dtype != torch.int32 or tuple(t.shape) != (layers, batch) or not t.is_contiguous() or not t.is_cuda:
             raise ValueError(f"{name} must be a contiguous CUDA int32 [L, B] = [{layers}, {batch}] tensor")
+    if layers * heads * batch >= 1 << 31:
+        raise ValueError("L * H * B must be below 2^31 (the kernel's int32 work counter)")
     if banked:
         if hist_bank is None:
             raise ValueError("hist_layout='banked': hist_bank (int32 [B]) is required")

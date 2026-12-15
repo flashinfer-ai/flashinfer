@@ -146,6 +146,9 @@ def test_dsl_version_in_meta(tmp_path, monkeypatch):
     from flashinfer.jit import env as jit_env
 
     monkeypatch.setattr(jit_env, "FLASHINFER_JIT_DIR", tmp_path)
+    monkeypatch.setenv(
+        "CUTE_DSL_ARCH", "sm_100a"
+    )  # the compile arch without a device query (CPU-only hosts)
     spec = core.JitSpecCuteDsl(host.DISK_CACHE_MODULE, "x", lambda: None, "0" * 64)
     stack = spec.expected_meta["cute_dsl_version"]
     installed = importlib.metadata.version("nvidia-cutlass-dsl")
@@ -153,10 +156,7 @@ def test_dsl_version_in_meta(tmp_path, monkeypatch):
         f"nvidia-cutlass-dsl=={installed}:" in stack
         and str(cutlass.__version__) == installed
     )
-    assert (
-        spec.module_dir
-        == tmp_path / f"{host.DISK_CACHE_MODULE}_{core._get_compile_arch()}_cute_dsl"
-    )
+    assert spec.module_dir == tmp_path / f"{host.DISK_CACHE_MODULE}_sm100a_cute_dsl"
 
 
 def test_key_files():
@@ -322,17 +322,25 @@ def _cell_outputs(cell, pkg):
         conv, gdp = sys.modules[f"{pkg}.conv"], sys.modules[f"{pkg}.gdp"]
         step = make_step(tokens, batch, heads, seed=5, ring=8 + 2 * tokens)
         conv_state, k_hist = step.conv_state.clone(), step.k_hist.clone()
-        q_buf = torch.empty(
-            (batch, heads, tokens, 128), dtype=torch.float16, device="cuda"
+        # sentinel-filled: the conv stores no Q / V for padding rows and tokens >= valid_len, and the rows it leaves
+        # are compared across processes
+        q_buf = torch.full(
+            (batch, heads, tokens, 128),
+            float("nan"),
+            dtype=torch.float16,
+            device="cuda",
         )
-        v_buf = torch.empty(
-            (batch, heads, tokens, 192), dtype=torch.float16, device="cuda"
+        v_buf = torch.full(
+            (batch, heads, tokens, 192),
+            float("nan"),
+            dtype=torch.float16,
+            device="cuda",
         )
-        log_alpha = torch.empty(
-            (batch, tokens, heads), dtype=torch.float32, device="cuda"
+        log_alpha = torch.full(
+            (batch, tokens, heads), float("nan"), dtype=torch.float32, device="cuda"
         )
-        beta = torch.empty(
-            (batch, tokens, heads, 3), dtype=torch.float32, device="cuda"
+        beta = torch.full(
+            (batch, tokens, heads, 3), float("nan"), dtype=torch.float32, device="cuda"
         )
         a_log, dt_bias = (
             step.gate_params[0].contiguous(),
@@ -415,7 +423,7 @@ def _cell_outputs(cell, pkg):
         weight = torch.randn(64 * heads, generator=g, device="cuda").to(torch.bfloat16)
         return {"out": bits(kernels.gated_rmsnorm(x, z, weight, 1e-5))}
     assert cell == "materialize"
-    ring = kernels.hist_slots(tokens, "banked")
+    ring = kernels.hist_slots(tokens, "banked")  # S slots per bank
     rows = kernels.conv_state_rows(tokens)
     pool = 2 * batch + 4
     step = make_step(
@@ -423,7 +431,7 @@ def _cell_outputs(cell, pkg):
         batch,
         heads,
         seed=9,
-        ring=ring,
+        ring=2 * ring,
         conv_rows=rows,
         pool=pool,
         ring_start_max=kernels.ring_start_modulus(ring, rows, "banked"),

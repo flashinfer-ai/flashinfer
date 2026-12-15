@@ -399,3 +399,411 @@ gdp_prefill_trace.templates = [  # type: ignore[attr-defined]
     _gdp_prefill_default_trace,
     _gdp_prefill_pool_trace,
 ]
+
+
+# ── GDP conv + replay speculative decode (gdp_conv_replay_decode) ─────────────
+
+
+def _gdp_conv_replay_init(
+    *,
+    batch_size: int,
+    num_tokens: int = 0,  # derived: batch_size * seq_len
+    pool_size: int = 0,
+    conv_lines: int = 0,
+    seq_len: int = 4,
+    num_heads: int = 8,
+    conv_rows: int = 8,
+    hist_slots: int = 12,
+    hist_layout: str = "banked",
+    device: str = "cuda",
+    seed: int = 0,
+):
+    """Build inputs for ``flashinfer.gdp_conv_replay_decode.gdp_conv_replay``.
+
+    One step of B requests with T = seq_len draft tokens each, H heads. The in_proj rows hold the 704*H conv
+    channels then the 4*H gate logits (b, a); requests use pool slots 0..B-1 with history lengths below the flush
+    threshold, random positions and (banked) banks. hist_slots is S per bank (banked) or R (canonical).
+    """
+    del num_tokens
+    torch.manual_seed(seed)
+    B, T, H = batch_size, seq_len, num_heads
+    pool = max(pool_size, B)
+    lines = max(conv_lines, B)
+    conv_dim = 704 * H
+
+    def rand(*shape, dtype, s=1.0):
+        return (s * torch.randn(*shape, device=device)).to(dtype)
+
+    proj = rand(B * T, conv_dim + 4 * H, dtype=torch.bfloat16, s=0.5)
+    banked = hist_layout == "banked"
+    slots = (pool, H, 2, hist_slots) if banked else (pool, H, hist_slots)
+    if banked:
+        ring_start = torch.randint(0, conv_rows, (B,), dtype=torch.int32, device=device)
+    else:
+        modulus = hist_slots * conv_rows // math.gcd(hist_slots, conv_rows)
+        ring_start = torch.randint(0, modulus, (B,), dtype=torch.int32, device=device)
+    gate_params = torch.stack(
+        [
+            torch.empty(H, device=device).uniform_(-1.0, 0.5),  # A_log
+            torch.randn(H, device=device),  # dt_bias
+        ]
+    ).contiguous()
+    inputs = {
+        "x": proj[:, :conv_dim],
+        "ab": proj[:, conv_dim:],
+        "conv_weight": rand(conv_dim, 4, dtype=torch.bfloat16, s=0.5),
+        "conv_state": rand(lines, conv_rows, conv_dim, dtype=torch.bfloat16, s=0.5),
+        "conv_state_indices": torch.arange(B, dtype=torch.int32, device=device),
+        "gate_params": gate_params,
+        "state": rand(pool, H, 64, 128, dtype=torch.float16, s=0.05),
+        "k_hist": rand(*slots, 3, 128, dtype=torch.float16, s=0.1),
+        "u_hist": rand(*slots, 3, 64, dtype=torch.float16, s=0.1),
+        "g_hist": -torch.rand(*slots, device=device),
+        "state_indices": torch.arange(B, dtype=torch.int32, device=device),
+        "ring_start": ring_start,
+        "hist_len": torch.randint(0, 9, (B,), dtype=torch.int32, device=device),
+        "valid_len": torch.randint(1, T + 1, (B,), dtype=torch.int32, device=device),
+        "seed": torch.randint(0, 2**31, (1,), dtype=torch.int64, device=device),
+        "scale": 128**-0.5,
+        "hist_layout": hist_layout,
+    }
+    if banked:
+        inputs["hist_bank"] = torch.randint(
+            0, 2, (B,), dtype=torch.int32, device=device
+        )
+    return inputs
+
+
+_gdp_conv_replay_init._trace_init_const_axes = (  # type: ignore[attr-defined]
+    "seq_len",
+    "num_heads",
+    "conv_rows",
+    "hist_slots",
+)
+
+
+def _gdp_conv_replay_canonical_init(
+    *,
+    batch_size: int,
+    num_tokens: int = 0,  # derived: batch_size * seq_len
+    pool_size: int = 0,
+    conv_lines: int = 0,
+    seq_len: int = 4,
+    num_heads: int = 8,
+    conv_rows: int = 8,
+    hist_slots: int = 16,
+    hist_layout: str = "canonical",
+    device: str = "cuda",
+    seed: int = 0,
+):
+    """``_gdp_conv_replay_init`` with canonical history buffers (hist_slots = R)."""
+    assert hist_layout == "canonical"
+    return _gdp_conv_replay_init(
+        batch_size=batch_size,
+        num_tokens=num_tokens,
+        pool_size=pool_size,
+        conv_lines=conv_lines,
+        seq_len=seq_len,
+        num_heads=num_heads,
+        conv_rows=conv_rows,
+        hist_slots=hist_slots,
+        hist_layout="canonical",
+        device=device,
+        seed=seed,
+    )
+
+
+_gdp_conv_replay_canonical_init._trace_init_const_axes = (  # type: ignore[attr-defined]
+    _gdp_conv_replay_init._trace_init_const_axes  # type: ignore[attr-defined]
+)
+_gdp_conv_replay_canonical_init._trace_init_dependencies = (  # type: ignore[attr-defined]
+    _gdp_conv_replay_init,
+)
+
+
+def _gdp_conv_replay_seq_len(kwargs):
+    """T = x's rows per request (the op reads it from the shapes)."""
+    x, indices = kwargs.get("x"), kwargs.get("state_indices")
+    if not isinstance(x, torch.Tensor) or not isinstance(indices, torch.Tensor):
+        return None
+    batch = int(indices.shape[0])
+    return int(x.shape[0]) // batch if batch else None
+
+
+def _gdp_conv_replay_norm_dim(kwargs):
+    """64 * H, the gated norm's width (H from gate_params)."""
+    gate_params = kwargs.get("gate_params")
+    if not isinstance(gate_params, torch.Tensor) or gate_params.dim() != 2:
+        return None
+    return 64 * int(gate_params.shape[1])
+
+
+def _gdp_conv_replay_template(hist_layout: str) -> TraceTemplate:
+    banked = hist_layout == "banked"
+    hist = (
+        ["pool_size", "num_heads", "num_banks", "hist_slots"]
+        if banked
+        else ["pool_size", "num_heads", "hist_slots"]
+    )
+    axes = {
+        "batch_size": Var(description="Requests in the step (B)."),
+        "num_tokens": Var(description="in_proj rows of the step, B * T."),
+        "pool_size": Var(description="Slots of the state and history pools."),
+        "conv_lines": Var(description="Lines of the conv-state pool."),
+        "seq_len": Const(
+            description="Draft tokens per request (T, 1..8; compiled in).",
+            abbrev="t",
+            extract=_gdp_conv_replay_seq_len,
+        ),
+        "num_heads": Const(description="GDP heads (H, even).", abbrev="h"),
+        "conv_rows": Const(
+            description="Conv-state rows R_c per line (>= T + 2).", abbrev="rc"
+        ),
+        "hist_slots": Const(
+            description=(
+                "History slots per bank S (>= 8 + T)"
+                if banked
+                else "History slots R (>= 8 + 2T)"
+            ),
+            abbrev="s" if banked else "r",
+        ),
+        "conv_dim": Const(description="Conv channels, 704 * H.", abbrev=""),
+        "gate_dim": Const(
+            description="Gate logits per row, 4 * H (b [3, H] then a [H]).", abbrev=""
+        ),
+        "norm_dim": Const(
+            description="Gated-norm width, 64 * H.",
+            abbrev="",
+            extract=_gdp_conv_replay_norm_dim,
+        ),
+        "conv_width": Const(description="Conv taps.", abbrev="", value=4),
+        "num_householder": Const(
+            description="Householder updates per token.", abbrev="", value=3
+        ),
+        "head_k_dim": Const(description="K / Q head size.", abbrev="", value=128),
+        "head_v_dim": Const(description="V head size.", abbrev="", value=64),
+        "num_gate_params": Const(
+            description="Rows of gate_params: A_log, dt_bias.", abbrev="", value=2
+        ),
+        "one": Const(description="Single-element tensors.", abbrev="", value=1),
+    }
+    if banked:
+        axes["num_banks"] = Const(description="History banks.", abbrev="", value=2)
+    k_hist = hist + ["num_householder", "head_k_dim"]
+    u_hist = hist + ["num_householder", "head_v_dim"]
+    pools = {
+        "conv_state": Tensor(
+            ["conv_lines", "conv_rows", "conv_dim"],
+            description="BF16 conv-state ring: the previous conv inputs of each line.",
+        ),
+        "state": Tensor(
+            ["pool_size", "num_heads", "head_v_dim", "head_k_dim"],
+            description="Checkpoint states [V, K] (FP16 / BF16 / FP32).",
+        ),
+        "k_hist": Tensor(k_hist, description="FP16 K history."),
+        "u_hist": Tensor(u_hist, description="FP16 U history."),
+        "g_hist": Tensor(hist, description="FP32 log-decay history."),
+    }
+    inputs = {
+        "x": Tensor(
+            ["num_tokens", "conv_dim"],
+            description=(
+                "BF16 view of the in_proj output at the conv channels (V | K | Q, "
+                "householder-major); row r * T + t is token t of request r."
+            ),
+        ),
+        "ab": Tensor(
+            ["num_tokens", "gate_dim"],
+            description="BF16 view of the same in_proj rows at the gate logits, within the row pitch.",
+        ),
+        "conv_weight": Tensor(
+            ["conv_dim", "conv_width"], description="BF16 conv weights."
+        ),
+        "conv_state": pools["conv_state"],
+        "conv_state_indices": Tensor(
+            ["batch_size"], description="int32 conv-state line per request."
+        ),
+        "gate_params": Tensor(
+            ["num_gate_params", "num_heads"], description="FP32 (A_log; dt_bias)."
+        ),
+        "state": pools["state"],
+        "k_hist": pools["k_hist"],
+        "u_hist": pools["u_hist"],
+        "g_hist": pools["g_hist"],
+        "state_indices": Tensor(
+            ["batch_size"],
+            description="int32 pool slot per request (<= null_block_id: padding).",
+        ),
+        "ring_start": Tensor(
+            ["batch_size"], description="int32 ring position tracker."
+        ),
+        "hist_len": Tensor(["batch_size"], description="int32 history entries P."),
+        "valid_len": Tensor(
+            ["batch_size"], description="int32 valid draft tokens n (<= T)."
+        ),
+        "seed": Tensor(["one"], description="int64 stochastic-rounding seed."),
+        "scale": Scalar("float32", description="Q scale."),
+        "flush_min": Scalar("int32", optional=True),
+        "stochastic_rounding": Scalar(
+            "string", optional=True, description='"shared_value" or None.'
+        ),
+        "zero_inactive_out": Scalar("bool", optional=True),
+        "fused": Scalar("bool", optional=True),
+        "silu": Scalar("string", optional=True, description='"tanh" or "ex2rcp".'),
+        "pdl": Scalar("bool", optional=True),
+        "hist_layout": Scalar("string", optional=True, description=f"{hist_layout!r}."),
+        "null_block_id": Scalar("int32", optional=True),
+        "gated_norm_z": Tensor(
+            ["num_tokens", "norm_dim"],
+            param="gated_norm",
+            tuple_idx=0,
+            optional=True,
+            dtype="bfloat16",
+            description="gated_norm = (z, weight, eps): the gate z, BF16.",
+        ),
+        "gated_norm_weight": Tensor(
+            ["norm_dim"],
+            param="gated_norm",
+            tuple_idx=1,
+            optional=True,
+            dtype="bfloat16",
+            description="gated_norm's weight, BF16 (eps: its third element).",
+        ),
+        "gated_norm_placement": Scalar("string", optional=True),
+        "launch_dependents": Scalar("bool", optional=True),
+        "g_clamp": Scalar(
+            "float32", optional=True, description="Decay clamp c (FP32)."
+        ),
+    }
+    if banked:
+        inputs["hist_bank"] = Tensor(
+            ["batch_size"], description="int32 bank word per request (0 / 1)."
+        )
+    outputs = {
+        "output": Tensor(
+            ["batch_size", "seq_len", "num_heads", "head_v_dim"],
+            dtype="bfloat16",
+            description="Query readouts (or their gated RMSNorm), BF16 [B, T, H, 64].",
+        ),
+    }
+    for name, spec in pools.items():
+        outputs[name] = Tensor(
+            spec.dim_names,
+            dtype_from=name,
+            param=name,
+            description=f"{name}, updated in place.",
+        )
+    return TraceTemplate(
+        op_type="gdp",
+        name_prefix=f"gdp_conv_replay_{hist_layout}",
+        description=(
+            "Gated DeltaProduct speculative-decode step after in_proj: the causal conv "
+            "(width 4, SiLU, fused gating from the raw logits) of each request's T draft "
+            "tokens, then the replay recurrence on its checkpoint state and K / U / g "
+            "history. The pools (state, history, conv state) are updated in place; "
+            f"history layout {hist_layout!r}."
+        ),
+        axes=axes,
+        inputs=inputs,
+        outputs=outputs,
+        constraints=[
+            "num_tokens == batch_size * seq_len",
+            "1 <= seq_len <= 8",
+            "num_heads % 2 == 0",
+            "conv_dim == 704 * num_heads",
+            "gate_dim == 4 * num_heads",
+            "conv_rows >= seq_len + 2",
+            "hist_slots >= 8 + seq_len" if banked else "hist_slots >= 8 + 2 * seq_len",
+            "pool_size >= batch_size",
+        ],
+        tags=["stage:mtp", "status:wip"],  # no reference: the kernels' tests hold it
+        init=_gdp_conv_replay_init if banked else _gdp_conv_replay_canonical_init,
+    )
+
+
+_gdp_conv_replay_banked_trace = _gdp_conv_replay_template("banked")
+_gdp_conv_replay_canonical_trace = _gdp_conv_replay_template("canonical")
+
+
+def gdp_conv_replay_trace(**kwargs):
+    """The template of the call's history layout (default banked)."""
+    if kwargs.get("hist_layout", "banked") == "canonical":
+        return _gdp_conv_replay_canonical_trace
+    return _gdp_conv_replay_banked_trace
+
+
+gdp_conv_replay_trace.templates = [  # type: ignore[attr-defined]
+    _gdp_conv_replay_banked_trace,
+    _gdp_conv_replay_canonical_trace,
+]
+
+
+@torch.no_grad()
+def _gdp_gated_rmsnorm_reference(x, z, weight, eps, out=None, enable_pdl=False):
+    """Per 64-wide head: y = silu(z) x, out = y / sqrt(mean(y^2) + eps) weight (FP32, rounded to BF16)."""
+    rows = x.shape[0]
+    xf = x.float().reshape(rows, -1, 64)
+    zf = z.float().reshape(rows, -1, 64)
+    y = torch.nn.functional.silu(zf) * xf
+    inv_rms = torch.rsqrt(y.square().mean(dim=-1, keepdim=True) + float(eps))
+    return (
+        (y * inv_rms * weight.float().view(-1, 64)).to(torch.bfloat16).reshape(x.shape)
+    )
+
+
+def _gdp_gated_rmsnorm_init(
+    *,
+    num_tokens: int,
+    num_heads: int = 8,
+    device: str = "cuda",
+    seed: int = 0,
+):
+    torch.manual_seed(seed)
+    shape = (num_tokens, num_heads, 64)
+    return {
+        "x": torch.randn(shape, dtype=torch.bfloat16, device=device),
+        "z": torch.randn(shape, dtype=torch.bfloat16, device=device),
+        "weight": (1.0 + 0.1 * torch.randn(64 * num_heads, device=device)).to(
+            torch.bfloat16
+        ),
+        "eps": 1e-5,
+    }
+
+
+_gdp_gated_rmsnorm_init._trace_init_const_axes = ("num_heads",)  # type: ignore[attr-defined]
+
+
+def _gdp_gated_rmsnorm_heads(kwargs):
+    weight = kwargs.get("weight")
+    return int(weight.shape[0]) // 64 if isinstance(weight, torch.Tensor) else None
+
+
+gdp_gated_rmsnorm_trace = TraceTemplate(
+    op_type="gated_rmsnorm",
+    name_prefix="gdp_gated_rmsnorm",
+    description=(
+        "The GDP layer's gated RMSNorm per 64-wide head (gdp_conv_replay's gated_norm "
+        "for rows outside the op): y = silu(z) x, out = y / sqrt(mean(y^2) + eps) weight. "
+        "x, z and out may also be [num_tokens, hidden_size]."
+    ),
+    axes={
+        "num_tokens": Var(description="Rows."),
+        "num_heads": Const(abbrev="h", extract=_gdp_gated_rmsnorm_heads),
+        "head_dim": Const(abbrev="", value=64),
+        "hidden_size": Const(abbrev="", description="64 * num_heads."),
+    },
+    inputs={
+        "x": Tensor(["num_tokens", "num_heads", "head_dim"]),
+        "z": Tensor(["num_tokens", "num_heads", "head_dim"], description="The gate."),
+        "weight": Tensor(["hidden_size"]),
+        "eps": Scalar("float32", description=">= 0, applied in FP32."),
+        "enable_pdl": Scalar("bool", optional=True),
+    },
+    outputs={
+        "output": Tensor(["num_tokens", "num_heads", "head_dim"], dtype="bfloat16"),
+    },
+    constraints=["hidden_size == num_heads * head_dim"],
+    tags=["status:verified", "fused"],
+    reference=_gdp_gated_rmsnorm_reference,
+    init=_gdp_gated_rmsnorm_init,
+)

@@ -63,14 +63,14 @@ def test_s1_cpu_dispatch_is_b200_portfolio(monkeypatch):
 # ---- Section 2: global buffers, history sizes, conv-state ring -----------------------------------------------------
 @pytest.mark.parametrize("tokens", range(1, 9))
 def test_s2_hist_slots(tokens):
-    # S2 history-size table: banked 2 (8 + T), canonical 8 + 2T.
-    assert op.hist_slots(tokens, "banked") == 2 * (8 + tokens)
+    # S2 history-size table: banked two banks of 8 + T, canonical 8 + 2T.
+    assert op.hist_slots(tokens, "banked") == 8 + tokens
     assert op.hist_slots(tokens, "canonical") == 8 + 2 * tokens
 
 
 def test_s2_hist_slot_examples_and_default():
-    # S2: T1 / T4 / T8 = 18 / 24 / 32 banked, 10 / 16 / 24 canonical; banked is the default layout.
-    assert [op.hist_slots(t, "banked") for t in (1, 4, 8)] == [18, 24, 32]
+    # S2: T1 / T4 / T8 = 9 / 12 / 16 per bank banked, 10 / 16 / 24 canonical; banked is the default layout.
+    assert [op.hist_slots(t, "banked") for t in (1, 4, 8)] == [9, 12, 16]
     assert [op.hist_slots(t, "canonical") for t in (1, 4, 8)] == [10, 16, 24]
     assert op.DEFAULT_HIST_LAYOUT == "banked" and set(op.HIST_LAYOUTS) == {
         "banked",

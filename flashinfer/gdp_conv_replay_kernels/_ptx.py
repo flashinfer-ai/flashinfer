@@ -11,7 +11,7 @@ Most are NVVM dialect ops or LLVM NVVM intrinsics. This is the only module with 
     more freedom, and the conv compiles to different code (register allocation, scheduling) with them;
   - tanh_approx: the llvm.nvvm.tanh.approx.f intrinsic is semantically equivalent, but LLVM schedules the code around
     it differently; inline asm keeps the codegen the dispatch tables were tuned on;
-  - l2_policy, l2_demote, l2_discard: createpolicy / applypriority / discard have no NVVM op or intrinsic;
+  - l2_policy, l2_discard: createpolicy / discard have no NVVM op or intrinsic;
   - the gate math (log_alpha_of, sigmoid_of and their BF16-word forms): a fixed-rounding sequence kept as one block,
     since as separate ops LLVM folds and reorders parts of it (e.g. a BF16 widen + add into one BF16 add);
   - tid_x_opaque, opaque: they exist to be opaque to LLVM.
@@ -109,15 +109,6 @@ def l2_policy(kind: str, *, loc=None, ip=None) -> Int64:
     r = llvm.inline_asm(IRT.i64(), [], f"createpolicy.fractional.L2::{kind}.b64 $0, 1.0;", "=l",
                         has_side_effects=False, is_align_stack=False, loc=loc, ip=ip)
     return Int64(r)
-
-
-@dsl_user_op
-def l2_demote(address, *, loc=None, ip=None) -> None:
-    """applypriority.global.L2::evict_normal [a], 128: the 128-B L2 line at `address` back to normal eviction priority.
-    A line stored with an evict_last policy stays protected until an evict_normal access, this, or a discard touches
-    it; plain and evict_first accesses leave it protected. No data effect."""
-    llvm.inline_asm(None, [Int64(address).ir_value(loc=loc, ip=ip)], "applypriority.global.L2::evict_normal [$0], 128;",
-                    "l", has_side_effects=True, is_align_stack=False, loc=loc, ip=ip)
 
 
 @dsl_user_op

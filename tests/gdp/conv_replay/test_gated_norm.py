@@ -207,6 +207,14 @@ def test_placement_dispatch():
                         "conv",
                         "gdp",
                     }
+                    # codegen_options: a tuple of known option names (a bare string would be read letter by letter)
+                    options = ((r.separate_delta or {}).get("conv") or {}).get(
+                        "codegen_options", ()
+                    )
+                    assert (
+                        isinstance(options, tuple)
+                        and set(options) <= gdp_kernels.conv.CODEGEN_OPTIONS
+                    ), options
             for heads in (6, 10, 24, 80):
                 for batch in (1, 2, 3, 4, 8, 16, 32, 64, 128, 256, 512):
                     items = batch * heads

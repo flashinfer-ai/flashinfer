@@ -17,7 +17,16 @@ from __future__ import annotations
 import pytest
 import torch
 
-from fixtures import GPU, SCALE, b200_fused, bits, head_to_op_channels, make_step, tier
+from fixtures import (
+    GPU,
+    SCALE,
+    b200_fused,
+    bits,
+    flat_hist,
+    head_to_op_channels,
+    make_step,
+    tier,
+)
 from reference import commit, reference_step
 
 import flashinfer.gdp_conv_replay_kernels as gdp_kernels
@@ -29,11 +38,11 @@ TOL = dict(out=2e-2, u_hist=5e-3, k_hist=2e-3, state=3e-3, g_hist=1e-6)
 
 
 def written_masks(step, flush_min=9):
-    """Bool masks (host tensors) of what one step writes: out tokens [B, T], history slots [pool, H, R] and flushed
-    checkpoint slots [pool]."""
+    """Bool masks (host tensors) of what one step writes: out tokens [B, T], history slots [pool, H, R] (canonical slot
+    math; banked buffers as their [pool, H, 2 S] views) and flushed checkpoint slots [pool]."""
     batch, tokens = step.state_indices.shape[0], step.tokens
     pool, heads = step.state.shape[:2]
-    ring = step.k_hist.shape[2]
+    ring = step.ring_slots
     slot, n, b, p = (
         t.cpu().long()
         for t in (step.state_indices, step.valid_len, step.ring_start, step.hist_len)
@@ -80,10 +89,10 @@ def compare(
             "out rows of padding requests / tokens >= valid_len must be +0"
         )
     for name in ("k_hist", "u_hist", "g_hist"):
-        got, want = bufs[name].to(dev), ref[name].to(dev)
+        got, want = flat_hist(bufs[name].to(dev)), flat_hist(ref[name].to(dev))
         keep = ~slots[..., None, None] if got.dim() == 5 else ~slots
         keep = keep.expand(got.shape)
-        assert _equal_where(got, before[name].to(dev), keep), (
+        assert _equal_where(got, flat_hist(before[name].to(dev)), keep), (
             f"{name}: a slot outside the window changed"
         )
         if slots.any():

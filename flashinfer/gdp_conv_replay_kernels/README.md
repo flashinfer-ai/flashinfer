@@ -33,12 +33,15 @@ import torch
 from flashinfer import gdp_conv_replay_decode as gdp
 
 T = drafts                                     # in_proj rows per request (1..8), compiled in
-rows = gdp.conv_state_rows(T)                  # conv-state ring rows R_c (12 at T8; any R_c >= T + 2)
-slots = gdp.hist_slots(T)                      # K / U / g history-buffer slots, banked: R = 2 (8 + T) (32 at T8)
-M = gdp.ring_start_modulus(slots, rows)           # ring_start wraps at M (banked: R_c)
+rows = gdp.conv_state_rows(T)                  # conv-state ring rows R_c (12 at T8; any R_c in T + 2 .. 12)
+S = gdp.hist_slots(T)                          # history slots per bank (banked: 2 banks of S = 8 + T, 16 at T8)
+M = gdp.ring_start_modulus(S, rows)            # ring_start wraps at M (banked: R_c)
 # once per layer, at load time
 gate_params = torch.stack([A_log, dt_bias]).float()      # [2, H]
 conv_state = torch.zeros(lines, rows, 704 * H, dtype=torch.bfloat16, device="cuda")   # or a view of a framework pool
+k_hist = torch.empty(pool, H, 2, S, 3, 128, dtype=torch.float16, device="cuda")      # no initialization needed
+u_hist = torch.empty(pool, H, 2, S, 3, 64, dtype=torch.float16, device="cuda")
+g_hist = torch.empty(pool, H, 2, S, dtype=torch.float32, device="cuda")
 # new request (after prefill): ring_start = hist_len = hist_bank = 0, rows 0..2 of its line = the prompt's last 3
 # conv inputs
 # per step, before graph replay
@@ -72,23 +75,26 @@ slot math, the metadata lifecycle, the state dtypes and the numerics.
 
 ### Replay state and pools
 
-- Per pool slot: the checkpoint [H, 64, 128] (V x K; FP16, BF16 or FP32), the FP16 K history buffer [H, R, 3, 128]
-  (normalized keys), the FP16 U history buffer [H, R, 3, 64] and the FP32 g history buffer [H, R] (cumulative log
-  decay). R >= `hist_slots(T, hist_layout)`; R is read from the allocation and compiled in. The history buffers need no
+- Per pool slot: the checkpoint [H, 64, 128] (V x K; FP16, BF16 or FP32), the FP16 K history buffer (normalized
+  keys), the FP16 U history buffer and the FP32 g history buffer (cumulative log decay): [H, 2, S, 3, 128],
+  [H, 2, S, 3, 64] and [H, 2, S] banked (two banks of S slots), [H, R, 3, 128], [H, R, 3, 64] and [H, R] canonical.
+  S or R >= `hist_slots(T, hist_layout)`; it is read from the allocation and compiled in. The history buffers need no
   initialization, zeroing or copying: with hist_len = 0 nothing is read from them.
 - **Pool layouts**: every pool tensor (`conv_state`, `state`, `k_hist`, `u_hist`, `g_hist`) needs only each slot's block
   dense in its shape (`t[0].is_contiguous()`), a slot stride that is a multiple of 16 B and at least the block, and a
-  16-B aligned base; strides may differ per tensor. The op therefore runs zero-copy on views of framework pools, such
-  as vLLM's paged mamba cache or TRT-LLM's `[layers, blocks, ssm | conv]` pool. The pool's slot count can change at run
-  time (e.g. a reallocated KV cache) without recompiling; inner dims and slot strides are compile-time constants (a
+  16-B aligned base; strides may differ per tensor (a banked buffer's dense slot block keeps its two banks adjacent,
+  bank stride = S x the slot stride, which the op checks). The op therefore runs zero-copy on views of framework pools,
+  such as vLLM's paged mamba cache or TRT-LLM's `[layers, blocks, ssm | conv]` pool. The pool's slot count can change at
+  run time (e.g. a reallocated KV cache) without recompiling; inner dims and slot strides are compile-time constants (a
   stride change recompiles once). Slot offsets are 64-bit; batch tensors switch their large offsets to 64 bits when a
   tensor spans 2^31 or more elements.
 
 ### Conv state
 
-The conv state is a token-major ring of R_c >= T + 2 rows of 704 H BF16 conv inputs per line (row = token position mod
-R_c, channels contiguous). The step's token t is at position ring_start + hist_len + 3 + t, its taps at positions
-ring_start + hist_len + i, i = 0..2; the op computes the positions itself and writes the step's n conv inputs in place.
+The conv state is a token-major ring of R_c rows (minimum T + 2, maximum 12) of 704 H BF16 conv inputs per line (row =
+token position mod R_c, channels contiguous). The step's token t is at position ring_start + hist_len + 3 + t, its taps
+at positions ring_start + hist_len + i, i = 0..2; the op computes the positions itself and writes the step's n conv
+inputs in place.
 The ring never shifts. R_c >= T + 2 keeps the next step's 3 taps alive for any accepted count c >= 1. ring_start wraps
 at M = `ring_start_modulus(R, R_c, hist_layout)`, a multiple of R_c, so the conv position stays continuous across
 flushes.
@@ -96,39 +102,43 @@ flushes.
 ### History layout
 
 The K / U / g history buffers hold each request's replay history (hist_len = P entries) and receive the step's appends
-(valid_len = n tokens). With b = ring_start[r] and S = R / 2:
+(valid_len = n tokens). With b = ring_start[r] and k = `hist_bank[r]`:
 
-| layout | minimum R, `hist_slots(T, layout)` | history entry t < P | append slot of token t < n | ring_start wraps at |
-|---|---|---|---|---|
-| `"banked"` (default) | 2 (8 + T): 32 at T8, 24 at T4, 18 at T1 | S k + t, k = `hist_bank[r]` | flush step: S (1 - k) + t; else S k + P + t | R_c |
-| `"canonical"` | 8 + 2T: 24 at T8, 16 at T4, 10 at T1 | (b + t) mod R | (b + P + t) mod R | lcm(R, R_c) |
+| layout | shapes (K / U / g) | minimum S or R, `hist_slots(T, layout)` (maximum: the T8 size) | history entry t < P | append slot of token t < n | ring_start wraps at |
+|---|---|---|---|---|---|
+| `"banked"` (default) | [pool, H, 2, S, 3, 128] / [pool, H, 2, S, 3, 64] / [pool, H, 2, S] | S = 8 + T per bank: 16 at T8, 12 at T4, 9 at T1 | bank k, slot t | flush step: bank 1 - k, slot t; else bank k, slot P + t | R_c |
+| `"canonical"` | [pool, H, R, 3, 128] / [pool, H, R, 3, 64] / [pool, H, R] | R = 8 + 2T: 24 at T8, 16 at T4, 10 at T1 | (b + t) mod R | (b + P + t) mod R | lcm(R, R_c) |
 
 - A step flushes iff hist_len >= flush_min (at most 9), so hist_len <= 8 + T at step start: canonical needs the P
   history slots and the T appended ones distinct (8 + 2T), banked needs a bank of 8 + T.
 - banked takes `hist_bank` (int32 [B], one bank word per request, flipped by the caller on a flush step); canonical
-  takes none.
-- One layout per process: the history buffers a step writes are read by the next step's kernels, so a second layout
-  raises.
+  takes none. The op checks that the buffers' rank matches `hist_layout` and raises ValueError naming the expected
+  shapes otherwise.
+- A set of history buffers has one layout: the buffers a step writes are read by the next step's kernels, so every
+  call on them (the op and `gdp_conv_replay_materialize`) passes the same `hist_layout`. The op checks that `hist_bank`
+  is passed iff the layout is banked; history buffers of the other layout in the same process are independent.
 - Both layouts run the same arithmetic. Out, the checkpoint, the conv state and every history value are byte-identical;
   only the slots differ.
-- A canonical history buffer converts to banked slots with S k + t <- (b + t) mod R for t < P, for any k.
+- A canonical history buffer converts to banked slots with [k, t] <- (b + t) mod R for t < P, for any k.
 
 banked is the default because no kernel ever wraps a history index. That removes index selects and address arithmetic
 from the per-item critical path. On a B200 at H80 it is faster by 0.9-2.5 us (separate pair) and 2.1-14 us (fused
 kernel) per step at T8 B64-512. It costs history memory (per pool slot and head; checkpoint 16 KiB):
 
-| T | canonical R, checkpoint + history buffers | banked R, checkpoint + history buffers | banked over canonical |
+| T | canonical R, checkpoint + history buffers | banked 2 x S, checkpoint + history buffers | banked over canonical |
 |---|---|---|---|
-| 1 | 10, 27.3 KiB | 18, 36.3 KiB | +33 % |
-| 4 | 16, 34.1 KiB | 24, 43.1 KiB | +26 % |
-| 8 | 24, 43.1 KiB | 32, 52.1 KiB | +21 % |
+| 1 | 10, 27.3 KiB | 2 x 9, 36.3 KiB | +33 % |
+| 4 | 16, 34.1 KiB | 2 x 12, 43.1 KiB | +26 % |
+| 8 | 24, 43.1 KiB | 2 x 16, 52.1 KiB | +21 % |
 
 **Canonical is supported and correct, but its dispatch tables are tuned only at B200 T8.** At T < 8 on B200 and on all
 of B300 it runs the plans tuned for banked.
 
 The layout does not depend on T, and M depends only on the allocations. One set of history buffers and conv-state lines
-therefore serves steps of different T if it is sized for the largest T used: R >= `hist_slots(T_max)` and R_c >=
-T_max + 2 (`conv_state_rows(8)` = 12 covers every T).
+therefore serves steps of different T if it is sized for the largest T used: S or R >= `hist_slots(T_max)` and R_c >=
+T_max + 2. Sizes: minimum `hist_slots(T)` / T + 2, maximum the T8 sizes `hist_slots(8)` (banked S 16, canonical R 24)
+/ `conv_state_rows(8)` = 12, what the largest T and flush_min need; the op rejects larger buffers (ValueError).
+Buffers sized for T8 serve every T.
 
 ### Metadata and the post-step update
 
@@ -140,16 +150,22 @@ T_max + 2 (`conv_state_rows(8)` = 12 covers every T).
   the gather (like every metadata write) completes before the op's PDL predecessor starts, i.e. before in_proj, not
   between in_proj and the op (Launch, PDL and host cost).
 - The kernels do not update the trackers. After the last GDP layer of the step, with c = the accepted tokens of each
-  request (c >= 1 for every active request) and M = `ring_start_modulus(R, R_c, hist_layout)`:
+  request (c >= 1 for every active request) and M = `ring_start_modulus(R, R_c, hist_layout)`, update the live rows'
+  slots (`*_slots`: the per-slot tracker tensors):
 
   ```python
+  live = state_indices > null_block_id                # padding rows take no part
+  slot, c = state_indices[live], c[live]
+  ring_start, hist_len = ring_start_slots[slot], hist_len_slots[slot]
   flush = hist_len >= flush_min                       # 9 by default
-  ring_start = torch.where(flush, (ring_start + hist_len) % M, ring_start)
-  hist_bank ^= flush.int()                            # banked only
-  hist_len = torch.where(flush, 0, hist_len) + c
+  ring_start_slots[slot] = torch.where(flush, (ring_start + hist_len) % M, ring_start)
+  hist_bank_slots[slot] ^= flush.int()                # banked only
+  hist_len_slots[slot] = torch.where(flush, 0, hist_len) + c
   ```
 
-  then scatter them back to the slot tensors. Padding rows keep their values.
+  Padding rows are neither gathered for the update nor scattered back, so no slot is written for them (with the
+  default null_block_id -1, `t[-1]` would be the last pool slot, another request's). The boolean selection
+  synchronizes with the host; a captured step uses the framework's own index of its live rows instead.
 - **Seed**: stochastic rounding of the checkpoint fold (`stochastic_rounding="shared_value"`, the default) needs an
   int64 [1] device tensor with a fresh random value every step (e.g. `torch.randint` before graph replay). A constant
   or a counter correlates the rounding across steps. `stochastic_rounding=None` rounds to nearest.
@@ -161,9 +177,10 @@ T_max + 2 (`conv_state_rows(8)` = 12 covers every T).
 - **Zero rows**: output rows of padding requests and of tokens >= valid_len are unspecified unless
   `zero_inactive_out=True`, which stores +0 there on every path.
 - **Unchecked values**: device-resident metadata is not checked (that would need a host sync): state_indices and
-  conv_state_indices < pool / lines, 0 <= ring_start < M, 0 <= hist_len <= min(16, R - T) (banked: <= S) and hist_len <
-  flush_min + T_max, hist_bank in {0, 1}, and 1 <= valid_len <= T on active rows. Out-of-range values are undefined
-  behaviour.
+  conv_state_indices < pool / lines, 0 <= ring_start < M, 0 <= hist_len <= min(16, R - T) (banked: <= min(16, S)) and
+  hist_len < flush_min + T_max, hist_bank in {0, 1}, and 1 <= valid_len <= T on active rows. Out-of-range values are
+  undefined behaviour. Conv positions (ring_start + hist_len + 3 + t) are computed in int32 (M <= 276 at the allowed R
+  and R_c).
 
 ### First step after prefill
 
@@ -293,17 +310,17 @@ drafts: padding shorter drafts to a larger T build is slower than the native bui
   Buffers allocated per call save nothing: the op allocates from the same torch caching allocator. Replayed CUDA
   graphs have no per-call host cost. `GDP_CONV_REPLAY_VALIDATE=1` (read at import) sends every call through the full
   path (a debugging aid; without it no check that guards memory or results is skipped).
-- **out and workspace**: `workspace` (uint8, at least `flashinfer.gdp_conv_replay_decode.workspace_bytes(T, B, H)`
-  bytes, about 656 B per request, head and token; the fused kernel uses none) holds the separate pair's intermediates.
-  The kernels write `out` and use the workspace asynchronously on the current stream until they finish: keep both alive,
-  and do not read `out` or touch the workspace from another stream, until then. Calls in stream order may share one
-  workspace; calls that may run concurrently (other streams, or graphs replayed concurrently) each need their own. A
-  CUDA graph captures the buffer addresses: keep a captured `out` / workspace alive and unmoved for the graph's
-  lifetime.
+- **out and workspace**: `workspace` (uint8, 128-B aligned, at least
+  `flashinfer.gdp_conv_replay_decode.workspace_bytes(T, B, H)` bytes, about 656 B per request, head and token; the fused
+  kernel uses none) holds the separate pair's intermediates. `workspace_bytes` is a multiple of 256, so workspaces
+  carved back to back from an aligned buffer stay aligned. The kernels write `out` and use the workspace asynchronously
+  on the current stream until they finish: keep both alive, and do not read `out` or touch the workspace from another
+  stream, until then. Calls in stream order may share one workspace; calls that may run concurrently (other streams, or
+  graphs replayed concurrently) each need their own. A CUDA graph captures the buffer addresses: keep a captured `out` /
+  workspace alive and unmoved for the graph's lifetime.
 - **Validation**: the host checks (shapes, dtypes, strides and layouts, 16-B alignment of the pool slots, metadata,
   seed, hist_bank, ab and out, x on the current CUDA device, compute capability, flush_min, history sizes) are the same
-  on every path and run before the first launch. A call that fails them raises and changes nothing; it also does not
-  claim the process's history layout.
+  on every path and run before the first launch. A call that fails them raises and changes nothing.
 
 ## Gated RMSNorm and the next kernel
 
@@ -325,6 +342,8 @@ position (its checkpoint replayed through the first m history entries, folded on
 into another pool slot, all layers in one call, with `gdp_conv_replay`'s `seed` / `stochastic_rounding`. Its per-layer
 pointer / stride tables come from `gdp_conv_replay_materialize_tables`. It takes the same selection arrays as
 FlashInfer's Mamba-2 `replayssm_materialize` and GDN `gdn_prefix_materialize`. Call it after the step's tracker update.
+Its `hist_slots` is the history buffers' slot count as `hist_slots(T, layout)` gives it (S per bank banked, R
+canonical), and the tables accept the same banked [pool, H, 2, S, ...] buffers as the op.
 
 ## Dispatch
 
@@ -430,12 +449,12 @@ way (CUDA-graph replay, CUPTI span, the same per-sample preparation and hist_len
 **State memory** per request and head (FP16 checkpoint 16 KiB, K / U / g history 1,156 B per slot, conv state R_c x
 704 BF16 at the default `conv_state_rows(T)`; multiply by H and the number of GDP layers):
 
-| T | canonical: R, total | banked (default): R, total |
+| T | canonical: R, total | banked (default): 2 x S, total |
 |---|---|---|
-| 1 | 10, 32.8 KiB | 18, 41.8 KiB |
-| 2 | 12, 35.0 KiB | 20, 44.1 KiB |
-| 4 | 16, 45.1 KiB | 24, 54.1 KiB |
-| 8 | 24, 59.6 KiB | 32, 68.6 KiB |
+| 1 | 10, 32.8 KiB | 2 x 9, 41.8 KiB |
+| 2 | 12, 35.0 KiB | 2 x 10, 44.1 KiB |
+| 4 | 16, 45.1 KiB | 2 x 12, 54.1 KiB |
+| 8 | 24, 59.6 KiB | 2 x 16, 68.6 KiB |
 
 A BF16 checkpoint is the same size; an FP32 checkpoint adds 16 KiB.
 
@@ -458,7 +477,7 @@ outside it carry the `full` mark (`fixtures.tier`), the large ones the `slow` ma
   read, multi-step chains, the seed, and the fused kernel byte for byte against the separate path.
 - `test_hist_layout.py`: the banked layout bit for bit against canonical over multi-step chains, T switching on one
   allocation, the fused kernel and the separate pair alternating while T changes (canonical chain against the
-  reference), the hist_bank checks and one layout per process.
+  reference), the hist_bank checks, and both layouts on separate buffers in one process.
 - `test_gate_prep.py`: the separate conv's log_alpha / beta bit for bit against a Triton scalar-prep kernel on every
   row, token and head (four logit profiles incl. NaN / inf / threshold values, launch configurations, graph replay),
   no writes outside them, unchanged inputs, and misaligned inputs rejected or computed identically.
@@ -563,10 +582,13 @@ buffers, knob sets and knobs) are in `KERNELS.md`.
 - **b**: `ring_start[r]`, the token-stream position of the request's history entry 0 (Metadata and the post-step
   update).
 - **c**: the tokens of a request accepted in a step (1 <= c <= n), which the caller adds to hist_len.
-- **R**: K / U / g history-buffer slots per (pool slot, head), `k_hist.shape[2]`; minimum `op.hist_slots(T, layout)`.
-- **R_c**: conv-state rows per line, `conv_state.shape[1]`; any R_c >= T + 2; tuned sizes `dispatch.CONV_STATE_ROWS`
-  (4 at T1-2, 8 at T3-6, 12 at T7-8).
-- **S**: banked bank size, R / 2 (`GdpStages.bank_slots`).
+- **R**: K / U / g history-buffer slots per (pool slot, head): canonical `k_hist.shape[2]`, minimum
+  `op.hist_slots(T, "canonical")`, maximum 24; banked 2 S, the slots of the kernels' [pool, H, 2 S, ...] view of the
+  two banks.
+- **R_c**: conv-state rows per line, `conv_state.shape[1]`; minimum T + 2, maximum 12; tuned sizes
+  `dispatch.CONV_STATE_ROWS` (4 at T1-2, 8 at T3-6, 12 at T7-8).
+- **S**: banked slots per bank, `k_hist.shape[3]`; minimum `op.hist_slots(T, "banked")` (`GdpStages.bank_slots`),
+  maximum 16.
 - **M**: the modulus the caller wraps `ring_start` at, `op.ring_start_modulus`: R_c (banked) or lcm(R, R_c) (canonical).
 - **k**: `hist_bank[r]` in {0, 1}, the request's bank (banked only).
 - **NU**: Householder updates per token, 3 (`conv_math.NU`). DK = 128 (K / Q width), DV = 64 (V width).
@@ -578,10 +600,11 @@ buffers, knob sets and knobs) are in `KERNELS.md`.
 - **K / U / g history buffers**: per (pool slot, head) buffers of normalized FP16 K rows (3 x 128 per token),
   FP16 U rows (3 x 64 per token) and the FP32 cumulative log decay g per token.
 - **canonical layout**: one R-slot buffer that wraps around (a ring); history entry t at slot (b + t) mod R, appends
-  at (b + P + t) mod R; R >= 8 + 2T; ring_start wraps at lcm(R, R_c).
-- **banked layout** (default, `op.DEFAULT_HIST_LAYOUT`): two banks of S >= 8 + T slots, R = 2S; history at S k + t,
-  non-flush appends at S k + P + t, flush appends at S (1 - k) + t; nothing wraps; ring_start positions the conv state
-  only.
+  at (b + P + t) mod R; 8 + 2T <= R <= 24; ring_start wraps at lcm(R, R_c).
+- **banked layout** (default, `op.DEFAULT_HIST_LAYOUT`): two banks of S (8 + T <= S <= 16) slots, buffers
+  [pool, H, 2, S, ...] (the host passes the kernels the [pool, H, 2 S, ...] view, slot S k + s); history at bank k,
+  slot t; non-flush appends at bank k, slot P + t; flush appends at bank 1 - k, slot t; nothing wraps; ring_start
+  positions the conv state only.
 - **checkpoint**: `state[slot]`, the [H, 64, 128] (V x K) recurrent state at the start of the history window, FP16 /
   BF16 / FP32.
 - **replay**: rebuilding the state at token P - 1 from the checkpoint and the P history entries, then running the n

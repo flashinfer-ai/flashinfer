@@ -33,9 +33,9 @@ CUDA graphs, its own cold-L2 rule: an L2-sized buffer zeroed before each iterati
 cooldown); --timer auto (default) picks `cupti_bench` when cupti-python is importable, else that.
 
 Workload: H heads (--heads), every request active with valid_len = T, history buffers of gdp_kernels.hist_slots(T) slots
-in the package's default layout. hist_len (P) is drawn i.i.d. per request from the stationary law of the acceptance
-chain at T (no warm-up): flush iff P >= 9, P' = c after a flush and P + c otherwise, with the accepted count c (verifier
-token included, 1 <= c <= T) i.i.d. per step from the one-parameter conditional-acceptance law
+(per bank) in the package's default layout. hist_len (P) is drawn i.i.d. per request from the stationary law of the
+acceptance chain at T (no warm-up): flush iff P >= 9, P' = c after a flush and P + c otherwise, with the accepted count
+c (verifier token included, 1 <= c <= T) i.i.d. per step from the one-parameter conditional-acceptance law
 
     P(c = k) = p^(k - 1) (1 - p) for k < T,   P(c = T) = p^(T - 1)
 
@@ -169,7 +169,10 @@ def make_inputs(tokens, batch, heads, seed=0, accept_p=ACCEPT_P):
         gdp_kernels.conv_state_rows(tokens),
         gdp_kernels.hist_slots(tokens, layout),
     )
-    k = torch.randn((batch, heads, ring, 3, 128), generator=g)
+    slots = (
+        (2, ring) if layout == "banked" else (ring,)
+    )  # banked: two banks of S = hist_slots slots
+    k = torch.randn((batch, heads, *slots, 3, 128), generator=g)
     i32 = lambda t: t.to(torch.int32).to(dev)  # noqa: E731
     args = dict(
         x=proj[:, Z_HEAD * heads : (Z_HEAD + C_HEAD) * heads],
@@ -191,10 +194,10 @@ def make_inputs(tokens, batch, heads, seed=0, accept_p=ACCEPT_P):
         .to(dev),
         state=(0.1 * torch.randn((batch, heads, 64, 128), generator=g)).half().to(dev),
         k_hist=(k / k.norm(dim=-1, keepdim=True)).half().to(dev),
-        u_hist=(0.05 * torch.randn((batch, heads, ring, 3, 64), generator=g))
+        u_hist=(0.05 * torch.randn((batch, heads, *slots, 3, 64), generator=g))
         .half()
         .to(dev),
-        g_hist=(-torch.rand((batch, heads, ring), generator=g)).to(dev),
+        g_hist=(-torch.rand((batch, heads, *slots), generator=g)).to(dev),
         state_indices=i32(torch.randperm(batch, generator=g)),
         ring_start=i32(
             torch.randint(
@@ -559,11 +562,27 @@ def main(argv=None):
         )
         * (0.3 / opts.hidden**0.5)
     ).to(torch.bfloat16)
-    w_fp4 = nvfp4_quantize(w_in) if opts.inproj == "nvfp4" else None
-    prep = "restore, L2 reset + read flush, cooldown" if timer == "cupti" else "cold L2"
+    w_fp4 = None
+    if opts.inproj == "nvfp4":
+        try:
+            w_fp4 = nvfp4_quantize(w_in)
+        except Exception as e:  # noqa: BLE001 (any failure of the optional NVFP4 path: fall back to BF16)
+            print(
+                f"note: the NVFP4 weight quantization did not run ({e}); every cell's in_proj is BF16 torch.mm",
+                flush=True,
+            )
+    # the timing method as it runs: bench_gpu_time without cupti-python falls back to CUDA events and, for these
+    # argument-less callables, gives up its cold-L2 flush
+    method = (
+        "CUPTI span, CUDA graph, restore, L2 reset + read flush, cooldown"
+        if timer == "cupti"
+        else "CUPTI span, CUDA graph, cold L2"
+        if have_cupti()
+        else "CUDA events, CUDA graph, warm L2 (no cupti-python)"
+    )
     print(
         f"{torch.cuda.get_device_name()}, H {opts.heads}, hidden {opts.hidden}, in_proj {opts.inproj}, timer {timer} "
-        f"(CUPTI span, CUDA graph, {prep}), PDL {not opts.no_pdl}, stationary hist_len (acceptance p = "
+        f"({method}), PDL {not opts.no_pdl}, stationary hist_len (acceptance p = "
         f"{accept_p:.6g}), {opts.draws} draws, mean over draws of the median of {opts.iters} iterations split across "
         f"them (us)"
     )

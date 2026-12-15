@@ -3,7 +3,7 @@
 """The pool tensors' slot count (conv_state lines, state / k_hist / u_hist / g_hist slots) is a run-time extent of the
 compiled code: one process runs the same (T, B, H) form on pools of three sizes (the third allocated after the second
 is freed, as a framework reallocating its cache) with exactly one compile per kernel; every size gives the first
-size's bytes and the last one a fresh compile's; CUDA graphs re-captured on a reallocated pool compile nothing; a
+size's bytes and the last one a fresh launcher's; CUDA graphs re-captured on a reallocated pool compile nothing; a
 slot-stride change compiles once more (strides stay compile-time constants) and computes the same bytes."""
 
 from __future__ import annotations
@@ -137,7 +137,9 @@ def test_pool_resize_one_compile(tokens, batch, fused, layout, norm, monkeypatch
         held = bufs
         if i < len(sizes) - 1:
             continue
-        # the last size: a fresh compile (empty caches, no launcher) gives the same bytes
+        # the last size: a fresh launcher (empty in-process compile caches, no cached launcher; the kernel itself comes
+        # from FlashInfer's disk cache where that is active, so this is not a fresh compile: test_compile_cache.py
+        # checks that cache-loaded and compiled kernels write the same bytes) gives the same bytes
         fresh = (
             _resized(base, extra, seed=extra + 1)
             if extra
@@ -150,11 +152,11 @@ def test_pool_resize_one_compile(tokens, batch, fused, layout, norm, monkeypatch
             m.setattr(op_module, "_LAUNCHERS", {})
             _call(step, fresh, fused, norm, z, weight, fresh_out)
         assert torch.equal(bits(out), bits(fresh_out)), (
-            f"+{extra}: out vs a fresh compile"
+            f"+{extra}: out vs a fresh launcher"
         )
         for n in POOLS:
             assert torch.equal(bits(bufs[n]), bits(fresh[n])), (
-                f"+{extra}: {n} vs a fresh compile"
+                f"+{extra}: {n} vs a fresh launcher"
             )
     del held
     for i in (1, 2):
@@ -229,10 +231,18 @@ def test_pool_resize_graph(tokens, batch, fused):
     "tokens,batch,fused",
     [(8, 8, True), pytest.param(4, 64, False, marks=pytest.mark.slow)],
 )
-def test_slot_stride_change_recompiles(tokens, batch, fused):
+def test_slot_stride_change_recompiles(tokens, batch, fused, monkeypatch):
     """A pool with another slot stride (padded slots) is a new compile (strides are compile-time constants) and computes
     the dense pool's bytes."""
     step, z, weight = _step(tokens, batch, "canonical", seed=7500 + batch)
+    for module, name in (
+        (fused_module, "_COMPILED"),
+        (pair_module, "_COMPILED"),
+        (op_module, "_LAUNCHERS"),
+    ):
+        monkeypatch.setattr(
+            module, name, {}
+        )  # count this test's compiles from zero (also on a rerun)
     base = step.mutable()
     dense = {n: t.clone() for n, t in base.items()}
     dense_out = _call(

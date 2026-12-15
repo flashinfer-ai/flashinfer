@@ -71,9 +71,12 @@ def reference_step(
     silu=None,
     g_clamp=None,
 ):
-    """One step. Every tensor is read on the CPU and left unchanged; returns a dict with out [B, T, H, 64] (FP64 of
-    the BF16-rounded values, NaN where the op writes nothing), and the updated conv_state, state, k_hist, u_hist,
-    g_hist (copies in the input dtypes). silu: the SiLU form ("ex2rcp" | "tanh"; None = the op's default)."""
+    """One step. Every tensor is read on the CPU and left unchanged; returns a dict with out [B, T, H, 64] (FP64 of the
+    BF16-rounded values; +0 for padding requests and tokens >= valid_len), and the updated conv_state, state, k_hist,
+    u_hist, g_hist (copies in the input dtypes and shapes). silu: the SiLU form ("ex2rcp" | "tanh"; None = the op's
+    default). The history slot math is canonical; banked [pool, H, 2, S, ...] buffers are read as their
+    [pool, H, 2 S, ...] view, which agrees with the banked slots where both rules give the same slot (e.g. hist_len = 0
+    and bank 0)."""
     silu = _op_silu() if silu is None else silu
     cpu = lambda t: t.detach().cpu()  # noqa: E731
     x, ab, conv_weight, gate_params = (
@@ -84,6 +87,10 @@ def reference_step(
     )
     conv_state, state, k_hist, u_hist, g_hist = (
         cpu(t).clone() for t in (conv_state, state, k_hist, u_hist, g_hist)
+    )
+    shapes = [t.shape for t in (k_hist, u_hist, g_hist)]
+    k_hist, u_hist, g_hist = (
+        t.flatten(2, 3) if t.dim() in (4, 6) else t for t in (k_hist, u_hist, g_hist)
     )
     conv_state_indices, state_indices, ring_start, hist_len, valid_len = (
         cpu(t).long()
@@ -192,6 +199,9 @@ def reference_step(
             k_hist[slot, :, s] = k[t].half()
             u_hist[slot, :, s] = appended_u[t].half()
             g_hist[slot, :, s] = cumulative[t].float()
+    k_hist, u_hist, g_hist = (
+        t.view(shape) for t, shape in zip((k_hist, u_hist, g_hist), shapes, strict=True)
+    )
     return dict(
         out=out,
         conv_state=conv_state,
@@ -246,6 +256,10 @@ def reference_materialize(
     i) mod R_c of line `slot`): the conv window copy, the rows a request restarted from the published state reads (raw
     values, [3, 704 H])."""
     cpu = lambda t: t.detach().cpu()  # noqa: E731
+    # banked [pool, H, 2, S, ...] buffers as [pool, H, R = 2 S, ...] (bank k's slot s at S k + s)
+    k_hist, u_hist, g_hist = (
+        t.flatten(2, 3) if t.dim() in (4, 6) else t for t in (k_hist, u_hist, g_hist)
+    )
     ring = k_hist.shape[2]
     current = cpu(state[slot]).double().transpose(-1, -2).clone()  # [H, 128, 64]
     m = int(prefix_len)

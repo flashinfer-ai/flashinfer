@@ -9,9 +9,10 @@ directly (the op keeps the two tensors internal) and check:
   EVERY (row, token, head): padding rows and tokens >= valid_len included, because the prep writes them all;
 - no stray writes: NaN guard words before and after both allocations are unchanged, and the call leaves its inputs
   (the in_proj buffer incl. the logits, conv_weight, A_log, dt_bias) bit-identical;
-- input contract of the 16-B vector path: log_alpha / beta / A_log / dt_bias 4 B off a 16-B boundary, and the logit
-  block 4 elements off (16-B logit loads misaligned), are either rejected by a host check (ValueError) or produce the
-  identical values (the scalar path).
+- input contract of both gate-prep forms: log_alpha / beta / A_log / dt_bias 4 B off a 16-B boundary, the logit
+  block 4 elements off (8 B: an even offset, so the vector form's 4-B logit pairs stay aligned) and 1 element off (an
+  odd ab_offset: the load-first scalar form), are either rejected by a host check (a ValueError naming the misaligned
+  tensor) or produce the identical values.
 
 Logit profiles: "default" (the fixtures' draw: logits N(0, 1), A_log -2 +- 0.15), "wide" (|logit| <= 40, A_log in
 [-6, 3], dt_bias in [-5, 5]: crosses the threshold 20 and exp under / overflow), "binade" (every binade 2^-30 .. 2^7
@@ -24,7 +25,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from fixtures import GPU, SCALE, bits, make_step
+from fixtures import GPU, SCALE, bits, flat_hist, make_step
 
 from flashinfer.gdp_conv_replay_kernels import conv
 
@@ -185,7 +186,10 @@ def run_prep(
     dt_bias = params[dt_start + dt_bias_off : dt_start + dt_bias_off + heads]
     a_log.copy_(step.gate_params[0])
     dt_bias.copy_(step.gate_params[1])
-    conv_state, k_hist = step.conv_state.clone(), step.k_hist.clone()
+    conv_state, k_hist = (
+        step.conv_state.clone(),
+        flat_hist(step.k_hist.clone()),
+    )  # the kernel's [pool, H, R, ...]
     q_buf = torch.empty((batch, heads, tokens, 128), dtype=torch.float16, device=dev)
     v_buf = torch.empty(
         (batch, heads, tokens, NU * 64), dtype=torch.float16, device=dev
@@ -289,7 +293,8 @@ def check_prep(step, logit_col, profile, **kw):
         )
 
 
-# (T, B, H): the vector path (PH 2 at every even H; the scalar path needs odd H, none here), one to 64 requests
+# (T, B, H): the vector form (PH 2 at every even H; the scalar form, for an odd H or an odd ab_offset, is
+# test_gate_prep_misaligned's "logits_odd" case), one to 64 requests
 # (padding rows from B3, short drafts, valid_len 0 rows)
 CASES = [
     (8, 1, 80),
@@ -390,7 +395,7 @@ def test_gate_prep_launch_configs(cfg, hist_layout, graph):
 
 @GPU
 @pytest.mark.parametrize(
-    "misalign", ["log_alpha", "beta", "a_log", "dt_bias", "logits"]
+    "misalign", ["log_alpha", "beta", "a_log", "dt_bias", "logits", "logits_odd"]
 )
 @pytest.mark.parametrize(
     "cfg,hist_layout",
@@ -400,26 +405,35 @@ def test_gate_prep_launch_configs(cfg, hist_layout, graph):
     ],
 )
 def test_gate_prep_misaligned(misalign, cfg, hist_layout):
-    """A tensor 4 B off its 16-B boundary (logits: 4 elements off) is rejected with ValueError or gives the identical
-    values; anything else (an assert, a fault, different values) fails."""
+    """A tensor 4 B off its 16-B boundary (logits: 4 elements off, or 1 element off for the scalar path) is rejected
+    with a ValueError naming it or gives the identical values; anything else (another error, an assert, a fault,
+    different values) fails."""
     heads = 80
-    pad = 8 if misalign == "logits" else 0
+    logits = misalign.startswith("logits")
+    pad = 8 if logits else 0
     step = _step(8, 3, heads, seed=990, pitch_pad=pad, hist_layout=hist_layout)
     logit_col = 768 * heads
-    if misalign == "logits":  # move the 4H logit columns 4 elements on
-        logits = step.proj[:, logit_col : logit_col + 4 * heads].clone()
+    if logits:  # move the 4H logit columns 4 (odd: 1) elements on
+        values = step.proj[:, logit_col : logit_col + 4 * heads].clone()
         step.proj[:, logit_col : logit_col + 4 * heads] = 0
-        logit_col += 4
-        step.proj[:, logit_col : logit_col + 4 * heads] = logits
+        logit_col += 1 if misalign == "logits_odd" else 4
+        step.proj[:, logit_col : logit_col + 4 * heads] = values
+        # logits_odd: an odd ab_offset selects the scalar form; logits (8 B off) keeps the vector form
+        ab_offset = logit_col - 64 * heads
+        assert ab_offset % 2 == (misalign == "logits_odd")
+        assert conv.use_gate_prep_vec(heads, ab_offset, 0, 0) == (misalign == "logits")
     kw = {
         f"{misalign}_off"
         if misalign in ("a_log", "dt_bias")
         else {"log_alpha": "la_off", "beta": "beta_off"}.get(misalign, "la_off"): int(
-            misalign != "logits"
+            not logits
         )
     }
     try:
         check_prep(step, logit_col, misalign, hist_layout=hist_layout, **kw, **cfg)
         print(f"{misalign} misaligned: identical values")
     except ValueError as e:  # rejected by a host check: the contract allows it
+        assert ("logit" if logits else misalign) in str(e), (
+            f"{misalign}: rejected for another reason: {e}"
+        )
         print(f"{misalign} misaligned: rejected ({e})")

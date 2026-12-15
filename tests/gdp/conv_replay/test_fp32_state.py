@@ -63,6 +63,9 @@ def _fp32(bufs):
 def run32(step, bufs, **kw):
     kw.setdefault("hist_layout", "canonical")
     kw.setdefault("pdl", True)
+    kw.setdefault(
+        "zero_inactive_out", True
+    )  # (the separate pair zeroes them anyway; False = unspecified)
     out = gdp_kernels.gdp_conv_replay(*step.args(bufs), scale=SCALE, **kw)
     torch.cuda.synchronize()
     return out
@@ -284,7 +287,9 @@ def test_fp32_banked_matches_canonical(tokens, batch, sizes):
     appends equal the canonical ones, no stray history writes, and the banked history decodes to the canonical one
     (test_hist_layout's helpers; there the FP16 state)."""
     ring = 24 if sizes == "padded" else gdp_kernels.hist_slots(tokens, "canonical")
-    rb = 32 if sizes == "padded" else gdp_kernels.hist_slots(tokens, "banked")
+    rb = (
+        32 if sizes == "padded" else 2 * gdp_kernels.hist_slots(tokens, "banked")
+    )  # 2 S slots
     rows = gdp_kernels.conv_state_rows(tokens)
     modulus = gdp_kernels.ring_start_modulus(ring, rows, "canonical")
     step = make_step(

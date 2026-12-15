@@ -75,7 +75,7 @@ from cutlass.cute.nvgpu import LoadCacheMode, OperandMajorMode, cpasync, tcgen05
 from ._umma import U
 
 from ._ptx import prefetch_l2
-from ._ptx import (bf16x2_hi_f32, bf16x2_lo_f32, div_full, ex2_approx, l2_demote, l2_discard, named_barrier_arrive,
+from ._ptx import (bf16x2_hi_f32, bf16x2_lo_f32, div_full, ex2_approx, l2_discard, named_barrier_arrive,
                    named_barrier_sync, opaque, pack_bf16x2, pack_bf16x2_rs, pack_f16x2_rs, tid_x_opaque)
 from . import gated_norm
 from .conv_math import LOG2E
@@ -90,8 +90,9 @@ def min_ring_slots(tokens, ring_layout="canonical"):
     - canonical: the P history slots and the T appended ones are distinct, so R >= 8 + 2T.
     - banked: a bank holds P <= 8 + T entries (a non-flush step appends after P <= 8), so two banks of >= 8 + T slots.
 
-    Any larger allocation works: the kernels take R (and the bank size R / 2) from the ring's shape at compile time,
-    and the layout does not depend on T, so rings sized for the largest T in use serve every smaller T."""
+    A larger allocation works (the op accepts up to min_ring_slots(8)): the kernels take R (and the bank size R / 2)
+    from the ring's shape at compile time, and the layout does not depend on T, so rings sized for the largest T in use
+    serve every smaller T."""
     return 2 * (8 + tokens) if ring_layout == "banked" else 8 + 2 * tokens
 
 # Checkpoint storage dtypes (compile-time `state_dtype`). R = S [K; Q]^T is an FP16 x FP16 tcgen05 MMA (K / Q are
@@ -1774,13 +1775,9 @@ class GdpStages:
 
     @cute.jit
     def _release_line(self, address):
-        """release_qv on the 128-B L2 line at `address`: discard.global.L2 on a 128-B aligned row. A caller workspace
-        need only be 16-B aligned, and a misaligned row shares its first and last lines with rows of other items that
-        may not have been read yet; such a row's line is demoted instead (applypriority evict_normal: priority only)."""
-        if (address & Int64(127)) == Int64(0):
-            l2_discard(address)
-        else:
-            l2_demote(address)
+        """release_qv on the 128-B L2 line at `address`: discard.global.L2. The workspace is 128-B aligned (op's host
+        check; its regions start at 256-B multiples), so every Q / V row covers whole lines of its own item."""
+        l2_discard(address)
 
     @cute.jit
     def _release_qv(self, ctx, batch_idx, head_idx, lane):

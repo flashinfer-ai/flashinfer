@@ -445,6 +445,7 @@ class RingConvKernel:
                         k_pos_u32 = Uint32(ring_base + request_hist_len)
                         window_slot0 = Int32(k_pos_u32 - (k_pos_u32 // Uint32(R)) * Uint32(R))
                         if cutlass.const_expr(R % R_c == 0):
+                            # R // R_c - 1 selects, unrolled at trace time (<= 7: the op caps R at 24, and R_c >= 3)
                             conv_row0 = window_slot0
                             for _k in cutlass.range_constexpr(R // R_c - 1):
                                 conv_row0 = cutlass.select_(conv_row0 >= R_c, conv_row0 - R_c, conv_row0)

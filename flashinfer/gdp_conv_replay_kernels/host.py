@@ -35,17 +35,31 @@ def stochastic_rounding_enabled(mode):
     return mode == "shared_value"
 
 
+def finite_float(value):
+    """float(value) for an int or float (not a bool) that converts to a finite float, else None (an int too large for a
+    float, e.g. 10**400, included)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        v = float(value)
+    except OverflowError:
+        return None
+    return v if abs(v) < float("inf") else None
+
+
 def check_g_clamp(g_clamp):
-    """gdp_conv_replay's g_clamp as the kernels' compile-time float: None (no clamp), or a c > 0 finite in FP32 (int or
-    float) -> float(c). A bool or any other type raises TypeError; NaN, inf, c <= 0 and c above FP32's range raise
+    """gdp_conv_replay's g_clamp as the kernels' compile-time float: None (no clamp), or a c in FP32's normal range
+    [2^-126, FP32 max] (int or float) -> float(c), applied in FP32. A bool or any other type raises TypeError; NaN, inf,
+    c <= 0, c below 2^-126 (sub-normal in FP32) and c above FP32's range (an int too large for a float included) raise
     ValueError."""
     if g_clamp is None:
         return None
     if isinstance(g_clamp, bool) or not isinstance(g_clamp, (int, float)):
         raise TypeError(f"g_clamp must be None or a positive finite float, got {type(g_clamp).__name__} {g_clamp!r}")
-    c = float(g_clamp)
-    if not (c > 0.0 and c <= float.fromhex("0x1.fffffep+127")):     # FP32 max
-        raise ValueError(f"g_clamp must be None or a positive finite float (g = max(g, -g_clamp)), got {g_clamp!r}")
+    c = finite_float(g_clamp)
+    if c is None or not (float.fromhex("0x1p-126") <= c <= float.fromhex("0x1.fffffep+127")):  # FP32 normal range
+        raise ValueError(f"g_clamp must be None or a positive finite float in FP32's normal range [2^-126, FP32 max] "
+                         f"(g = max(g, -g_clamp)), got {g_clamp!r}")
     return c
 
 
@@ -104,6 +118,17 @@ def slot_stride(tensor):
     return int(tensor.stride(0))
 
 
+def merge_banks(t):
+    """A banked history buffer [pool, H, 2, S, ...] as the kernels' view [pool, H, 2 S, ...] (same memory, no copy:
+    bank k's slot s is slot S k + s), or None when dim 2 is not 2 or the banks are not adjacent (bank stride != S x the
+    slot stride)."""
+    if t.shape[2] != 2 or t.stride(2) != t.shape[3] * t.stride(3):
+        return None
+    # a view (the banks are adjacent) of a detached alias: it shares t's memory but holds no reference to t itself, so
+    # a cache of the view (op._MERGED) does not keep t alive
+    return t.detach().flatten(2, 3)
+
+
 def one_slot_dense(tensor):
     """A single-slot pool tensor viewed with the dense slot stride (the block; same memory, only slot 0 exists), so
     its compiled layout and the dense / strided slot math do not depend on an arbitrary dim-0 stride; any other
@@ -142,13 +167,15 @@ def ffi_views_pool(tensors, pool_indices):
 
 def check_conv_inputs(x, conv_weight, conv_state, tokens, heads):
     """The conv's inputs, shared by every path: x a BF16 [B*T, >= 704H] view with unit channel stride and 16-B aligned
-    rows, conv_weight contiguous BF16 [704H, 4], conv_state a slot-dense BF16 ring [lines, R_c >= T + 2, 704H]."""
+    rows, conv_weight contiguous 16-B aligned BF16 [704H, 4], conv_state a slot-dense BF16 ring
+    [lines, R_c >= T + 2, 704H]."""
     channels = C_HEAD * heads
     if x.dim() != 2 or x.shape[1] < channels or x.stride(1) != 1 or x.dtype != torch.bfloat16 \
             or (x.stride(0) * 2) % 16 or x.data_ptr() % 16:
         raise ValueError("x must be a [B*T, >=704H] BF16 view with unit channel stride and 16-B aligned rows")
-    if conv_weight.shape != (channels, WIDTH) or not conv_weight.is_contiguous() or conv_weight.dtype != torch.bfloat16:
-        raise ValueError("conv_weight must be contiguous BF16 [704H, 4]")
+    if conv_weight.shape != (channels, WIDTH) or not conv_weight.is_contiguous() \
+            or conv_weight.dtype != torch.bfloat16 or conv_weight.data_ptr() % 16:
+        raise ValueError("conv_weight must be contiguous, 16-B aligned BF16 [704H, 4]")
     if conv_state.dim() != 3 or conv_state.shape[1] < tokens + WIDTH - 2 or conv_state.shape[2] != channels \
             or not is_slot_dense(conv_state) or conv_state.dtype != torch.bfloat16:
         raise ValueError("conv_state must be a slot-dense BF16 ring [lines, R_c >= T + 2, 704H] (each line contiguous, "
@@ -165,9 +192,9 @@ def check_gdp_tensors(batch_size, heads, state, state_indices, out, diagnostic_u
     write_diagnostic_fp32_u is False (it is never written). state_dtypes: the checkpoint dtypes the kernel accepts.
     Returns the device capability."""
     # Ranks first, so a wrong-rank tensor raises the ValueError below instead of an IndexError.
-    if out.dim() != 4 or k_ring.dim() != 5:
-        raise ValueError(f"requires out [B, T, H, {DV}] and k_hist [pool, H, R, 3, {DK}], got out {tuple(out.shape)}, "
-                         f"k_hist {tuple(k_ring.shape)}")
+    if out.dim() != 4 or k_ring.dim() != 5 or state.dim() != 4:
+        raise ValueError(f"requires out [B, T, H, {DV}], k_hist [pool, H, R, 3, {DK}] and state [pool, H, {DV}, {DK}], "
+                         f"got out {tuple(out.shape)}, k_hist {tuple(k_ring.shape)}, state {tuple(state.shape)}")
     # R >= 8 + 2T: the canonical minimum (up to 8 + T history entries plus T appends). hist_len stays below
     # flush_min + T, so flush_min <= 9 keeps it within the rings' 8 + T history slots, and flush_min + T - 1 <= 16
     # within the 16 history entries the kernels handle.
@@ -438,9 +465,10 @@ def check_gated_norm(gated_norm, rows, heads, device):
             or not weight.is_contiguous() or weight.data_ptr() % 16 or weight.device != device:
         raise ValueError(f"gated_norm weight must be a contiguous, 16-B aligned BF16 [{64 * heads}] tensor on the "
                          "op's device")
-    if isinstance(eps, bool) or not isinstance(eps, (int, float)) or not 0.0 <= float(eps) < float("inf"):
+    e = finite_float(eps)
+    if e is None or e < 0.0:
         raise ValueError("gated_norm eps must be a finite float >= 0")
-    return (z, weight), float(eps)
+    return (z, weight), e
 
 
 def norm_tensors(gated_norm):

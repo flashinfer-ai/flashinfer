@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import math
 import os
+import weakref
 
 import torch
 
@@ -21,7 +22,8 @@ from .gdp import prepare_gdp
 from .gdp_stages import DEFAULT_FLUSH_MIN, STATE_DTYPES, min_ring_slots
 from .gated_norm import PLACEMENTS, GatedRmsNormKernel, lanes_for_rows, standalone_kernel
 from .host import (check_conv_inputs, check_gated_norm, check_gdp_tensors, compile_arch, compile_ffi, env_stream,
-                   check_g_clamp, is_aligned_strided, norm_call_args, one_slot_dense, stochastic_rounding_enabled)
+                   check_g_clamp, finite_float, is_aligned_strided, merge_banks, norm_call_args, one_slot_dense,
+                   stochastic_rounding_enabled)
 from .pair import prepare_pair, workspace_layout
 
 __all__ = ["gdp_conv_replay", "gated_rmsnorm", "conv_state_rows", "hist_slots", "ring_start_modulus", "workspace_bytes",
@@ -29,12 +31,13 @@ __all__ = ["gdp_conv_replay", "gated_rmsnorm", "conv_state_rows", "hist_slots", 
 
 HIST_LAYOUTS = ("banked", "canonical")          # the accepted hist_layout values
 DEFAULT_HIST_LAYOUT = "banked"
-_SESSION_HIST_LAYOUT = None
 # GDP_CONV_REPLAY_VALIDATE=1: every call takes the full path (all host checks, the dispatch, the compile-cache lookup)
 # instead of the cached launcher of an already validated call form (_Launcher). Debugging aid; the default fast path
 # skips no check that guards memory or results (_Launcher). Read at import; tests may set VALIDATE directly.
 VALIDATE = os.environ.get("GDP_CONV_REPLAY_VALIDATE", "0") == "1"
 _LAUNCHERS = {}         # route key (_route_key) -> _Launcher of the last validated call of that form
+# id(k_hist) -> _banked_hists' result for one set of banked history buffers (_banked_hists)
+_MERGED = {}
 _PLAIN = (bool, int, float, str, type(None), type)     # option types a launcher may be cached for
 
 
@@ -46,60 +49,85 @@ def _hist_layout(name):
 
 
 def hist_slots(tokens: int, hist_layout: str = DEFAULT_HIST_LAYOUT) -> int:
-    """K / U / g history-buffer slots R to allocate per (pool slot, head) for steps of up to `tokens` (T) tokens (the
-    minimum; any larger R works). A step flushes iff hist_len >= flush_min (<= 9), so hist_len <= 8 + T at step start.
-    canonical: 8 + 2T (T8 24, T4 16, T1 10): the P history slots and the T appended ones are distinct.
-    banked: two banks of 8 + T, R = 2 (8 + T) (T8 32, T4 24, T1 18).
+    """The minimum history-buffer slot count for steps of up to `tokens` (T) tokens, the size of the buffers' slot
+    dimension. A step flushes iff hist_len >= flush_min (<= 9), so hist_len <= 8 + T at step start. The maximum the op
+    accepts is hist_slots(8, hist_layout) (banked S 16, canonical R 24), what the largest T and flush_min need: buffers
+    sized for T8 serve every T.
+    canonical: R = 8 + 2T slots per (pool slot, head) (T8 24, T4 16, T1 10), k_hist [pool, H, R, 3, 128]: the P history
+    slots and the T appended ones are distinct.
+    banked: S = 8 + T slots per bank (T8 16, T4 12, T1 9), k_hist [pool, H, 2, S, 3, 128]: two banks of S.
     History buffers shared by steps of different T: allocate for the largest T (the layout does not depend on T).
     ValueError for tokens outside 1..8 or an unknown layout."""
     hist_layout = _hist_layout(hist_layout)
     if not 1 <= int(tokens) <= 8:
         raise ValueError("tokens 1..8")
-    return min_ring_slots(int(tokens), hist_layout)
+    slots = min_ring_slots(int(tokens), hist_layout)
+    return slots // 2 if hist_layout == "banked" else slots
 
 
 def ring_start_modulus(hist_slots: int, conv_rows: int, hist_layout: str = DEFAULT_HIST_LAYOUT) -> int:
-    """The modulus M the caller wraps `ring_start` at, from the allocated history slots R (hist_slots =
-    k_hist.shape[2]) and conv-state rows R_c (conv_state.shape[1]): canonical lcm(R, R_c) (ring_start serves both:
-    history slot ring_start mod R, conv row ring_start mod R_c); banked R_c (ring_start positions the conv state only).
+    """The modulus M the caller wraps `ring_start` at, from the allocated history slots (the buffers' slot dimension,
+    as hist_slots gives it: canonical R = k_hist.shape[2], banked S = k_hist.shape[3]) and conv-state rows R_c
+    (conv_state.shape[1]): canonical lcm(R, R_c) (ring_start serves both: history slot ring_start mod R, conv row
+    ring_start mod R_c); banked R_c (ring_start positions the conv state only; S is not used).
     Wrapping at a multiple of every ring size the layout reduces it by keeps it continuous. Depends on the allocations,
     not on T. ValueError for an unknown layout."""
     hist_layout = _hist_layout(hist_layout)
     return int(conv_rows) if hist_layout == "banked" else math.lcm(int(hist_slots), int(conv_rows))
 
 
-def _claim_hist_layout(hist_layout):
-    """One history layout per process: the history buffers a step writes are read by the next step's kernels, so every
-    kernel of a serving process must use the same layout (mixing them would misread the history)."""
-    global _SESSION_HIST_LAYOUT
-    if _SESSION_HIST_LAYOUT is None:
-        _SESSION_HIST_LAYOUT = hist_layout
-    if _SESSION_HIST_LAYOUT != hist_layout:
-        raise ValueError(f"hist_layout={hist_layout!r}, but this process already runs hist_layout="
-                         f"{_SESSION_HIST_LAYOUT!r}; one history layout per process")
+# The history buffers' shapes per layout (error messages).
+_HIST_SHAPES = {"canonical": "[pool, H, R, 3, 128] / [pool, H, R, 3, 64] / [pool, H, R]",
+                "banked": "[pool, H, 2, S, 3, 128] / [pool, H, 2, S, 3, 64] / [pool, H, 2, S]"}
 
 
-def _reset_hist_layout_claim():
-    """Tests / benchmarks only: forget the process's history layout (the caller owns the consistency of its history
-    buffers) and the cached launchers (so a test's patched dispatch or kernel options take effect)."""
-    global _SESSION_HIST_LAYOUT
-    _SESSION_HIST_LAYOUT = None
-    _clear_launchers()
+def _banked_hists(k_hist, u_hist, g_hist):
+    """The banked history buffers k_hist / u_hist / g_hist [pool, H, 2, S, 3, 128] / [pool, H, 2, S, 3, 64] /
+    [pool, H, 2, S] as the kernels' [pool, H, R = 2 S, ...] views (host.merge_banks); ValueError for another rank, a
+    bank dimension other than 2 or banks that are not adjacent. Every other check runs on the views.
+    The views of the last call on a set of buffers are kept (_MERGED, about 5 us of eager host time per call): reused
+    while the call passes the same three tensor objects at the same data pointers, dropped when k_hist is freed. A
+    buffer whose shape or strides are changed in place (resize_, as_strided_) is not detected: pass a new tensor."""
+    entry = _MERGED.get(id(k_hist))
+    if entry is not None and entry[0]() is k_hist and entry[1]() is u_hist and entry[2]() is g_hist \
+            and entry[3] == (k_hist.data_ptr(), u_hist.data_ptr(), g_hist.data_ptr()):
+        return entry[4]
+    hists = (k_hist, u_hist, g_hist)
+    tensors = isinstance(k_hist, torch.Tensor) and isinstance(u_hist, torch.Tensor) and isinstance(g_hist, torch.Tensor)
+    if not tensors or (k_hist.dim(), u_hist.dim(), g_hist.dim()) != (6, 6, 4):
+        got = ", ".join(str(tuple(t.shape)) if isinstance(t, torch.Tensor) else type(t).__name__ for t in hists)
+        raise ValueError(f"hist_layout='banked': k_hist / u_hist / g_hist must be {_HIST_SHAPES['banked']} "
+                         f"(two banks of S slots), got {got}")
+    merged = merge_banks(k_hist), merge_banks(u_hist), merge_banks(g_hist)
+    if any(t is None for t in merged):
+        raise ValueError(f"hist_layout='banked': k_hist / u_hist / g_hist must be {_HIST_SHAPES['banked']} with "
+                         "adjacent banks (dim 2 of size 2, its stride = S x the slot stride), got "
+                         + ", ".join(f"{tuple(t.shape)} stride {tuple(t.stride())}" for t in hists))
+    key = id(k_hist)
+    _MERGED[key] = (weakref.ref(k_hist, lambda _, key=key: _MERGED.pop(key, None)), weakref.ref(u_hist),
+                    weakref.ref(g_hist), (k_hist.data_ptr(), u_hist.data_ptr(), g_hist.data_ptr()), merged)
+    return merged
 
 
 def _clear_launchers():
     """Tests only: forget the cached launchers. A launcher holds its compiled functions, so code that changes a kernel's
     compile-time behaviour in place (a patched kernel class attribute with the compile cache cleared in place) calls
-    this before and after; a replaced compile-cache dict or select_kernels is detected by the launcher itself."""
+    this before and after; a replaced compile-cache dict or select_kernels is detected by the launcher itself. Also
+    forgets the banked buffers' cached views (_MERGED)."""
     _LAUNCHERS.clear()
+    _MERGED.clear()
+
+
+MAX_CONV_ROWS = CONV_STATE_ROWS[8]      # the largest conv-state ring R_c the op accepts (12)
 
 
 def conv_state_rows(tokens: int) -> int:
     """Conv-state ring rows R_c to allocate for drafts of `tokens` (T) tokens: 4 at T1-2, 8 at T3-6, 12 at T7-8, the
-    sizes the dispatch tables were tuned with. Any R_c >= T + 2 works: the conv position ring_start + hist_len + 3 is
-    reduced mod R_c in-kernel, and ring_start wraps at ring_start_modulus(R, R_c), a multiple of R_c, so it stays
-    continuous across flushes. A conv-state pool shared by steps of different T needs R_c >= T + 2 for the largest T:
-    allocate max(conv_state_rows(T)) over those T (12 covers every T). ValueError for tokens outside 1..8."""
+    sizes the dispatch tables were tuned with. Any R_c from T + 2 up to the maximum 12 (conv_state_rows(8)) works: the
+    conv position ring_start + hist_len + 3 is reduced mod R_c in-kernel, and ring_start wraps at
+    ring_start_modulus(R, R_c), a multiple of R_c, so it stays continuous across flushes. A conv-state pool shared by
+    steps of different T needs R_c >= T + 2 for the largest T: allocate max(conv_state_rows(T)) over those T (12, the
+    T8 size, covers every T). ValueError for tokens outside 1..8."""
     if int(tokens) not in CONV_STATE_ROWS:
         raise ValueError("tokens 1..8")
     return CONV_STATE_ROWS[int(tokens)]
@@ -117,8 +145,9 @@ def gated_rmsnorm(x: torch.Tensor, z: torch.Tensor, weight: torch.Tensor, eps: f
 
     x, z: BF16 [rows, heads, 64] (or [rows, 64 * heads]) on the current CUDA device, unit stride over the 64 * heads
     values, 16-B aligned base and row stride (z may be the gate columns of the in_proj output). weight: BF16
-    [64 * heads], contiguous, 16-B aligned. eps: a float >= 0 (compiled in). out: like x, allocated contiguous if None;
-    it may be x itself, but must not otherwise overlap x or z. rows * heads < 2^28. enable_pdl (default False,
+    [64 * heads], contiguous, 16-B aligned. eps: a float >= 0, applied in FP32 (compiled in). out: like x, allocated
+    contiguous if None; it may be x itself, but must not otherwise overlap x, z or weight, and its rows must not overlap
+    each other. rows * heads < 2^28. enable_pdl (default False,
     opt-in): launch with programmatic dependent launch (the kernel reads nothing before it waits for its
     predecessor). Compiles on first use per head count, row strides, eps and enable_pdl (rows is a run-time extent;
     two lane layouts by size). Returns out."""
@@ -152,7 +181,8 @@ def gated_rmsnorm(x: torch.Tensor, z: torch.Tensor, weight: torch.Tensor, eps: f
             or not weight.is_contiguous() or weight.data_ptr() % 16 or weight.device != x.device:
         raise ValueError(f"gated_rmsnorm weight must be a contiguous, 16-B aligned BF16 [{64 * heads}] tensor on x's "
                          "device")
-    if isinstance(eps, bool) or not isinstance(eps, (int, float)) or not 0.0 <= float(eps) < float("inf"):
+    eps = finite_float(eps)
+    if eps is None or eps < 0.0:
         raise ValueError("gated_rmsnorm eps must be a finite float >= 0")
     if rows == 0:
         return out
@@ -160,7 +190,7 @@ def gated_rmsnorm(x: torch.Tensor, z: torch.Tensor, weight: torch.Tensor, eps: f
     capability = torch.cuda.get_device_capability(x.device)
     lanes = lanes_for_rows(rows * heads)
     strides = tuple(t.stride(0) for t in (tensors[0], tensors[1], tensors[3]))
-    key = (capability, heads, strides, float(eps), bool(enable_pdl), lanes)
+    key = (capability, heads, strides, eps, bool(enable_pdl), lanes)
     fn = _RMSNORM_COMPILED.get(key)
     if fn is None:
         import cutlass
@@ -180,7 +210,8 @@ def gated_rmsnorm(x: torch.Tensor, z: torch.Tensor, weight: torch.Tensor, eps: f
 def workspace_bytes(tokens: int, batch_size: int, heads: int) -> int:
     """Bytes of the optional `workspace` of a step of T tokens, B requests and H heads: the separate pair's
     intermediates (q, v, gate values; pair.workspace_layout). A larger workspace also works; the fused kernel uses
-    none."""
+    none. A caller's workspace must be 128-B aligned; workspace_bytes is a multiple of 256, so workspaces carved back to
+    back from an aligned buffer stay aligned."""
     if not 1 <= int(tokens) <= 8:
         raise ValueError("tokens 1..8")
     return workspace_layout(int(batch_size), int(tokens), int(heads))[1]
@@ -233,10 +264,12 @@ def _workspace_views(workspace, batch_size, tokens, heads):
 
 
 def _workspace_ok(workspace, need, device):
-    """A caller workspace: contiguous 16-B aligned uint8 [>= need] on `device` (the fused kernel uses none, but every
-    path accepts the same arguments)."""
+    """A caller workspace: contiguous 128-B aligned uint8 [>= need] on `device` (the fused kernel uses none, but every
+    path accepts the same arguments). 128 B: release_qv discards the Q / V rows' L2 lines (GdpStages._release_line),
+    which must not hold another item's rows; the regions start at 256-B multiples (pair.WORKSPACE_ALIGN). The op's own
+    workspace comes from the torch caching allocator (512-B aligned blocks)."""
     return (workspace.dtype == torch.uint8 and workspace.dim() == 1 and workspace.stride(0) == 1
-            and workspace.shape[0] >= need and workspace.device == device and workspace.data_ptr() % 16 == 0)
+            and workspace.shape[0] >= need and workspace.device == device and workspace.data_ptr() % 128 == 0)
 
 
 # _route_key's first option (flush_min): the entries from here on are the call's options.
@@ -269,16 +302,17 @@ class _Launcher:
       compiles the new form. Those checks accept unsigned for signed integer dtypes, so the metadata dtypes are
       compared here; they skip the stride of a size-1 dimension, which addresses nothing (e.g. ab's row stride at
       B * T = 1, where the full path still requires x's).
-    - Checked here: x on the current CUDA device, ab a view of x's allocation at a valid offset (separate: the validated
-      one, which the conv reads through x; the pair's compiled checks cover ab's own layout), the process's history
-      layout, the gate-parameter alignment that picked the conv's gate-prep form, the workspace dtype, and that the
-      compile cache (fused._COMPILED / pair._COMPILED) and the op's select_kernels were not replaced (tests). Scalars
-      are in the route key.
+    - Checked here: x on the current CUDA device, ab a view of x's allocation at a valid offset, ending within x's row
+      pitch (separate: the validated offset, which the conv reads through x; the pair's compiled checks cover ab's own
+      layout), the call's history layout (the route key's; checked again here), the gate-parameter alignment that
+      picked the conv's gate-prep form, the workspace dtype and 128-B alignment, and that the compile cache
+      (fused._COMPILED / pair._COMPILED) and the op's select_kernels were not replaced (tests). Scalars are in the route
+      key.
     One launcher per route key: calls that alternate two valid layouts of one route (e.g. two state pools with different
     slot strides) take the full path each time (correct, not fast)."""
 
-    __slots__ = ("fused", "select", "caches", "diagnostic_u", "last", "out_shape", "ab_min", "ab_diff", "fn", "ints",
-                 "workspace_bytes", "gate_vec", "vec_shape", "int_dtypes")
+    __slots__ = ("fused", "select", "caches", "diagnostic_u", "last", "out_shape", "ab_min", "ab_diff", "ab_bytes",
+                 "fn", "ints", "workspace_bytes", "gate_vec", "vec_shape", "int_dtypes", "hist_layout")
 
     def launch(self, x, ab, conv_weight, conv_state, conv_state_indices, gate_params, state, k_hist, u_hist, g_hist,
                state_indices, ring_start, hist_len, valid_len, seed, scale, flush_min, out, hist_layout, hist_bank,
@@ -288,7 +322,7 @@ class _Launcher:
         like every other tensor; eps and the tuple's form are in the route key."""
         norm = norm_call_args(gated_norm)
         # int32 / int64 metadata exactly (the compiled checks also accept uint32 / uint64)
-        if select_kernels is not self.select or _SESSION_HIST_LAYOUT != hist_layout \
+        if select_kernels is not self.select or self.hist_layout != hist_layout \
                 or x.device.index != torch.cuda.current_device() \
                 or ab.untyped_storage().data_ptr() != x.untyped_storage().data_ptr() \
                 or self.int_dtypes != (conv_state_indices.dtype, state_indices.dtype, ring_start.dtype, hist_len.dtype,
@@ -297,7 +331,8 @@ class _Launcher:
         ab_diff = ab.data_ptr() - x.data_ptr()
         bank = ring_start if hist_bank is None else hist_bank
         if self.fused:
-            if _fused._COMPILED is not self.caches or ab_diff < self.ab_min or ab_diff & 1 or (
+            if _fused._COMPILED is not self.caches or ab_diff < self.ab_min or ab_diff & 1 \
+                    or ab_diff + self.ab_bytes > 2 * x.stride(0) or (
                     workspace is not None and not _workspace_ok(workspace, self.workspace_bytes, x.device)):
                 return None
             if out is None:
@@ -311,12 +346,13 @@ class _Launcher:
             _fused.LAST_LAUNCH.update(self.last[0])
             return out
         if _pair._COMPILED is not self.caches or ab_diff != self.ab_diff \
+                or ab_diff + self.ab_bytes > 2 * x.stride(0) \
                 or (self.vec_shape and not gate_params.data_ptr() & 7) != self.gate_vec:
             return None
         if workspace is None:
             workspace = torch.empty(self.workspace_bytes, dtype=torch.uint8, device=x.device)
-        elif workspace.dtype != torch.uint8 or workspace.dim() != 1:      # (the compiled checks accept int8)
-            return None
+        elif workspace.dtype != torch.uint8 or workspace.dim() != 1 or workspace.data_ptr() & 127:
+            return None     # (the compiled checks accept int8 and a 16-B aligned base; release_qv needs 128 B)
         elif workspace.shape[0] != self.workspace_bytes:
             workspace = workspace[:self.workspace_bytes]
         if out is None:
@@ -391,7 +427,9 @@ def gdp_conv_replay(
         hist_len = where(flush, 0, hist_len) + c
 
     The op picks a fused conv + GDP kernel or a conv -> GDP kernel pair, and their compile-time options, by T, B * H,
-    H and the GPU; every choice takes the same arguments and leaves the same memory contents. The package README
+    H and the GPU; every choice takes the same arguments and leaves the same memory contents, except that a separate
+    conv at 4 channels per thread or the fused register conv can round some K / Q values 1 ulp differently (README,
+    "Paths"). The package README
     ("Contract") describes the history slot math, the first step after prefill, the state dtypes, the dispatch and the
     numerics.
 
@@ -402,14 +440,15 @@ def gdp_conv_replay(
         and row stride; row r*T + t is token t of request r. Channels in householder-major order V [3, H, 64] |
         K [3, H, 128] | Q [H, 128]: V channel (u H + h) 64 + d and K channel 192 H + (u H + h) 128 + d for update u.
     ab : torch.Tensor
-        BF16 [B*T, 4*H] view of the same in_proj rows (same allocation and row stride, after x's 704*H channels): the
-        gate logits b [3, H] (update u, head h at column u*H + h), then a [H].
+        BF16 [B*T, 4*H] view of the same in_proj rows (same allocation and row stride, after x's 704*H channels and
+        within the row pitch): the gate logits b [3, H] (update u, head h at column u*H + h), then a [H].
     conv_weight : torch.Tensor
         BF16 [704*H, 4], channels as in x; column 0 multiplies the oldest tap.
     conv_state : torch.Tensor
-        BF16 [lines, R_c, 704*H] token-major conv-input ring, a pool tensor, updated in place. R_c >= T + 2
-        (`conv_state_rows(T)`). Row q mod R_c holds the conv input of token position q; the step's token t is
-        position ring_start + hist_len + 3 + t, its taps are positions ring_start + hist_len + 0..2.
+        BF16 [lines, R_c, 704*H] token-major conv-input ring, a pool tensor, updated in place. R_c: minimum T + 2
+        (`conv_state_rows(T)`), maximum 12 (`conv_state_rows(8)`). Row q mod R_c holds the conv input of token
+        position q; the step's token t is position ring_start + hist_len + 3 + t, its taps are positions ring_start +
+        hist_len + 0..2.
     conv_state_indices : torch.Tensor
         int32 [B], the conv_state line of each request. Not read for padding rows.
     gate_params : torch.Tensor
@@ -418,9 +457,12 @@ def gdp_conv_replay(
         FP16, BF16 or FP32 [pool, H, 64, 128] (V x K) checkpoint, a pool tensor, folded in place on flush steps. FP32
         runs the conv -> GDP pair only.
     k_hist, u_hist, g_hist : torch.Tensor
-        The history buffers, pool tensors appended in place, R = k_hist.shape[2] >= `hist_slots(T, hist_layout)`
-        slots per (pool slot, head): FP16 [pool, H, R, 3, 128] normalized K, FP16 [pool, H, R, 3, 64] U and FP32
-        [pool, H, R] cumulative log decay. They need no initialization.
+        The history buffers, pool tensors appended in place: FP16 normalized K, FP16 U and FP32 cumulative log decay.
+        They need no initialization. canonical: [pool, H, R, 3, 128], [pool, H, R, 3, 64] and [pool, H, R], R slots
+        per (pool slot, head). banked: [pool, H, 2, S, 3, 128], [pool, H, 2, S, 3, 64] and [pool, H, 2, S], two banks
+        of S slots, adjacent (bank stride = S x the slot stride, as in a [.., 2, S, ..] allocation or any view of
+        one). R or S: minimum `hist_slots(T, hist_layout)`, maximum `hist_slots(8, hist_layout)` (S 16, R 24), so
+        buffers sized for T8 serve every T. A tensor of the other layout's rank raises ValueError.
     state_indices : torch.Tensor
         int32 [B], the pool slot of each request. A value <= null_block_id marks a padding row: nothing is read or
         written for it.
@@ -428,8 +470,8 @@ def gdp_conv_replay(
         int32 [B] per-request trackers. ring_start marks history entry 0: the conv ring uses it modulo R_c, and the
         canonical history buffer modulo R. The caller wraps it at `ring_start_modulus` (R_c banked, lcm(R, R_c)
         canonical), so advancing it across a flush preserves both ring positions. Ranges: ring_start in [0, M),
-        hist_len P (0 <= P <= min(16, R - T); banked P <= R / 2) and the step's live tokens n (1 <= n <= T on active
-        rows). All zero (with hist_bank 0) for a new request.
+        hist_len P (canonical 0 <= P <= min(16, R - T), banked 0 <= P <= min(16, S)) and the step's live tokens n
+        (1 <= n <= T on active rows). All zero (with hist_bank 0) for a new request.
     seed : torch.Tensor
         int64 [1] device tensor holding a fresh random value every step (e.g. torch.randint on the device, before graph
         replay) for stochastic rounding; only the low 32 bits are read. Ignored without stochastic rounding and with
@@ -462,7 +504,9 @@ def gdp_conv_replay(
         with PDL (conv -> GDP, and -> the standalone gated norm): each waits before it reads the previous one's
         output.
     hist_layout : {"banked", "canonical"}, default "banked"
-        The history-buffer slot layout; one layout per process. Both store the same values, in different slots.
+        The history-buffer layout, which the buffers' rank must match (above). Both store the same values, in different
+        slots. A set of history buffers has one layout: every call on those buffers (this op and
+        gdp_conv_replay_materialize) passes the same one.
     hist_bank : torch.Tensor, optional
         banked: int32 [B], contiguous, each request's bank (0 or 1), flipped by the caller on flush steps.
         canonical: None.
@@ -470,15 +514,16 @@ def gdp_conv_replay(
         Rows whose state_indices value is <= null_block_id are padding (-1: the negative values; 0: also slot 0).
         Compiled in.
     workspace : torch.Tensor, optional
-        Contiguous, 16-B aligned uint8 [>= `workspace_bytes(T, B, H)`] scratch for the conv -> GDP pair's
-        intermediates; allocated per call if None. Contents are scratch (on multi-wave launches the GDP drops the Q / V
+        Contiguous, 128-B aligned uint8 [>= `workspace_bytes(T, B, H)`] scratch for the conv -> GDP pair's
+        intermediates; allocated per call if None. workspace_bytes is a multiple of 256, so workspaces carved back to
+        back from an aligned buffer stay aligned. Contents are scratch (on multi-wave launches the GDP drops the Q / V
         lines from L2 without write-back). In use until the step's kernels finish on the stream: calls that may run
         concurrently need their own.
     gated_norm : tuple, optional
         (z, weight, eps): out holds the gated RMSNorm of the GDP output instead, per (token, head) over its 64 values
         o: y = silu(z) o, out = RN_bf16(y / sqrt(mean(y^2) + eps) weight) (gate before the norm, one group per
         head). z: BF16 [B*T, 64*H], unit column stride, 16-B aligned base and row stride; weight: contiguous BF16
-        [64*H]; eps: float >= 0, compiled in.
+        [64*H]; eps: float >= 0, applied in FP32, compiled in.
     gated_norm_placement : {"epilogue_lanes", "epilogue_smem_rows", "standalone"}, optional
         Testing and tuning only: force where the norm runs (same bytes). None: the dispatch's placement.
     launch_dependents : bool, default False
@@ -487,7 +532,7 @@ def gdp_conv_replay(
         finish. Compiled in.
     g_clamp : float, optional
         The model's decay clamp c > 0: log_alpha = max(log_alpha, -c) in FP32 after every gate computation (as
-        g.clamp_min(-c)). Compiled in; None emits no clamp.
+        g.clamp_min(-c)). c must be in FP32's normal range (>= 2^-126). Compiled in; None emits no clamp.
 
     Returns
     -------
@@ -514,7 +559,8 @@ def gdp_conv_replay(
       shape above, any slot stride that is a multiple of 16 B and at least the block, 16-B aligned base. The slot count
       is a run-time extent; strides and inner sizes are compiled in.
     - Device-resident metadata is not checked (that would need a host sync): out-of-range indices, ring_start, hist_len,
-      hist_bank or valid_len values are undefined behaviour.
+      hist_bank or valid_len values are undefined behaviour. The kernels compute conv positions (ring_start + hist_len
+      + 3 + t) in int32: M + 32 fits in int32 (M <= 276 at the allowed R and R_c).
     - out and workspace must not overlap any other argument.
     - PDL contract (pdl=True, opt-in): the op may start, and read its other inputs, while its PDL predecessor (the
       kernel launched just before it on the stream, normally in_proj) still runs. Complete before that predecessor
@@ -526,6 +572,14 @@ def gdp_conv_replay(
     - Kernels compile on first use per shape and option set: warm up before CUDA graph capture. The calls are
       graph-capturable and do not synchronize.
     """
+    # banked: the [pool, H, 2, S, ...] history buffers as the kernels' [pool, H, 2 S, ...] views (no copy); a failed
+    # shape check is raised by the full path, in its order of checks
+    bank_error = None
+    if hist_layout == "banked":
+        try:
+            k_hist, u_hist, g_hist = _banked_hists(k_hist, u_hist, g_hist)
+        except ValueError as error:
+            bank_error = error
     try:
         route = _route_key(x, gate_params, state, k_hist, conv_state, state_indices, flush_min, stochastic_rounding,
                            out, zero_inactive_out, fused, silu, pdl, hist_layout, hist_bank, null_block_id, workspace,
@@ -564,8 +618,9 @@ def gdp_conv_replay(
                          "keep the same slices).")
     if silu not in SILU_MODES:
         raise ValueError(f"silu: one of {SILU_MODES}")
-    if tuple(gate_params.shape) != (2, heads) or gate_params.dtype != torch.float32 or not gate_params.is_contiguous():
-        raise ValueError("gate_params must be contiguous FP32 [2, H] = (A_log; dt_bias)")
+    if tuple(gate_params.shape) != (2, heads) or gate_params.dtype != torch.float32 or not gate_params.is_contiguous() \
+            or gate_params.device != x.device:
+        raise ValueError("gate_params must be contiguous FP32 [2, H] = (A_log; dt_bias) on x's device")
     if ab.dim() != 2 or tuple(ab.shape) != (batch_size * tokens, (NU + 1) * heads) or ab.dtype != torch.bfloat16 \
             or ab.stride(1) != 1 or ab.stride(0) != x.stride(0):
         raise ValueError("ab must be a BF16 [B*T, 4*H] view of the in_proj rows of x (same row stride)")
@@ -573,17 +628,28 @@ def gdp_conv_replay(
     if ab.device != x.device or ab.untyped_storage().data_ptr() != x.untyped_storage().data_ptr():
         raise ValueError("ab must be a view of the same in_proj allocation as x")
     ab_offset = (ab.data_ptr() - x.data_ptr()) // x.element_size()
-    if ab_offset < C_HEAD * heads or (ab.data_ptr() - x.data_ptr()) % x.element_size():
-        raise ValueError("ab must lie in x's in_proj rows after the 704*H conv channels")
+    if ab_offset < C_HEAD * heads or ab_offset + (NU + 1) * heads > x.stride(0) \
+            or (ab.data_ptr() - x.data_ptr()) % x.element_size():
+        raise ValueError("ab must lie in x's in_proj rows after the 704*H conv channels, within the row pitch")
     hist_layout = _hist_layout(hist_layout)
     banked = hist_layout == "banked"
-    slots = k_hist.shape[2] if k_hist.dim() == 5 else 0
-    if slots < hist_slots(tokens, hist_layout) or (banked and slots % 2):
-        raise ValueError(f"k_hist / u_hist / g_hist: R = {slots} slots, need R >= hist_slots(T={tokens}, "
-                         f"{hist_layout!r}) = {hist_slots(tokens, hist_layout)}"
-                         + (" and even (two banks of R / 2)" if banked else ""))
-    if conv_state.dim() != 3 or conv_state.shape[1] < tokens + 2:
-        raise ValueError(f"conv_state: R_c rows >= T + 2 = {tokens + 2} needed")
+    if bank_error is not None:
+        raise bank_error
+    if not banked and (k_hist.dim(), u_hist.dim(), g_hist.dim()) != (5, 5, 3):        # (banked: _banked_hists)
+        raise ValueError(f"hist_layout='canonical': k_hist / u_hist / g_hist must be {_HIST_SHAPES['canonical']}, got "
+                         f"{tuple(k_hist.shape)}, {tuple(u_hist.shape)}, {tuple(g_hist.shape)} (banked buffers "
+                         f"{_HIST_SHAPES['banked']} take hist_layout='banked')")
+    # k_hist.shape[2]: the kernels' R (banked: the two banks' 2 S)
+    need, slots = hist_slots(tokens, hist_layout), k_hist.shape[2] // 2 if banked else k_hist.shape[2]
+    top = hist_slots(8, hist_layout)        # the maximum: what T8 and flush_min 9 need
+    if not need <= slots <= top:
+        raise ValueError("k_hist / u_hist / g_hist: " + (f"S = {slots} slots per bank" if banked else
+                                                         f"R = {slots} slots")
+                         + f", need >= hist_slots(T={tokens}, {hist_layout!r}) = {need} and <= the maximum "
+                         + f"hist_slots(8, {hist_layout!r}) = {top}")
+    if conv_state.dim() != 3 or not tokens + 2 <= conv_state.shape[1] <= MAX_CONV_ROWS:
+        raise ValueError(f"conv_state: R_c rows >= T + 2 = {tokens + 2} and <= the maximum conv_state_rows(8) = "
+                         f"{MAX_CONV_ROWS} needed")
     if banked:
         if hist_bank is None or hist_bank.dtype != torch.int32 or tuple(hist_bank.shape) != (batch_size,) \
                 or not hist_bank.is_contiguous() or hist_bank.device != x.device:
@@ -606,7 +672,7 @@ def gdp_conv_replay(
     diagnostic_u = _unused_diagnostic_u(batch_size, tokens, heads, x.device)
     need = workspace_layout(batch_size, tokens, heads)[1]
     if workspace is not None and not _workspace_ok(workspace, need, x.device):
-        raise ValueError(f"workspace must be a contiguous 16-B aligned uint8 tensor of >= workspace_bytes(T, B, H) = "
+        raise ValueError(f"workspace must be a contiguous 128-B aligned uint8 tensor of >= workspace_bytes(T, B, H) = "
                          f"{need} bytes on x's device")
     _check_call(x, ab, conv_weight, conv_state, conv_state_indices, state, state_indices, out, diagnostic_u, k_hist,
                 u_hist, g_hist, hist_len, ring_start, valid_len, seed, hist_bank, flush_min=flush_min, tokens=tokens,
@@ -619,8 +685,7 @@ def gdp_conv_replay(
         raise ValueError(f"gated_norm_placement: None or one of {PLACEMENTS}, with gated_norm")
     if not isinstance(launch_dependents, bool):
         raise ValueError("launch_dependents: a bool")
-    # Every host check has passed: nothing below raises ValueError, so an invalid call never claims a layout.
-    _claim_hist_layout(hist_layout)
+    # Every host check has passed: nothing below raises ValueError.
     # silu is the caller's: the plan depends on T, B, H and the layout only, and every kernel runs the given form.
     launch_plan = select_kernels(tokens, batch_size, heads, x.device, fused=fused, hist_layout=hist_layout,
                                  gated_norm=None if gated_norm is None else gated_norm_placement or True)
@@ -641,10 +706,12 @@ def gdp_conv_replay(
         () if hist_bank is None else (hist_bank,))
     launcher = _Launcher()
     launcher.select = select_kernels
+    launcher.hist_layout = hist_layout
     launcher.fused = launch_plan.fused
     launcher.diagnostic_u = diagnostic_u
     launcher.out_shape = tuple(out.shape)
     launcher.int_dtypes = tuple(t.dtype for t in metadata_words)
+    launcher.ab_bytes = 2 * (NU + 1) * heads     # ab's BF16 width: it must end within x's row pitch
     if launch_plan.fused:
         fn, tensors = prepare_fused(
             x, conv_weight, conv_state, conv_state_indices, state, state_indices, out, diagnostic_u, k_hist, u_hist,

@@ -27,10 +27,10 @@ CUDA terms used below:
 
 Package terms: an item is one (request, head) pair; a pool slot is a request's row of the state and history pools
 (`state_indices[r]`); the resident slots are the CTAs that fit on the GPU at once (`host.resident_slots`), and a wave is
-that many items. P = hist_len[r], n = valid_len[r], b = ring_start[r]; R is the K / U / g history size (slots), R_c the
-conv-state ring rows, S = R / 2 the banked bank size, M the modulus the caller wraps b at. NU = 3 Householder updates
-per token; K / Q are 128 wide, V 64. W0 and W1 are warps 0 and 1, the math warps are warps 2..5. A flush step folds the
-history into the checkpoint.
+that many items. P = hist_len[r], n = valid_len[r], b = ring_start[r]; R is the kernels' K / U / g history size (slots;
+banked R = 2 S), R_c the conv-state ring rows, S the banked bank size, M the modulus the caller wraps b at. NU = 3
+Householder updates per token; K / Q are 128 wide, V 64. W0 and W1 are warps 0 and 1, the math warps are warps 2..5. A
+flush step folds the history into the checkpoint.
 
 ## 1. What runs
 
@@ -64,19 +64,21 @@ any 16-B multiple slot stride (`host.is_slot_dense`); the stride is compiled in.
 | x | BF16 [B*T, >= 704 H] view of in_proj | channels V [3,H,64] \| K [3,H,128] \| Q [H,128] (`conv_math.v_run` / `k_run` / `q_run`) | in_proj | conv / fused |
 | ab | BF16 [B*T, 4 H], same rows as x | b [3, H] then a [H] | in_proj | conv gate prep / fused W0 |
 | conv_weight | BF16 [704 H, 4] | column 0 = oldest tap | caller | conv / fused |
-| conv_state | BF16 [lines, R_c, 704 H] | R_c >= T + 2; tuned `dispatch.CONV_STATE_ROWS` | conv / fused (rows of the n new tokens) | conv / fused (3 tap rows) |
+| conv_state | BF16 [lines, R_c, 704 H] | T + 2 <= R_c <= 12; tuned `dispatch.CONV_STATE_ROWS` | conv / fused (rows of the n new tokens) | conv / fused (3 tap rows) |
 | state (checkpoint) | FP16 / BF16 / FP32 [pool, H, 64, 128] | V x K | GDP / fused, flush only | GDP / fused, every item |
-| k_hist | FP16 [pool, H, R, 3, 128] | R >= `op.hist_slots(T, layout)` | conv / fused (append slots) | GDP / fused (history) |
-| u_hist | FP16 [pool, H, R, 3, 64] | same R | GDP / fused math warps (solve) | GDP / fused W1 (old U) |
-| g_hist | FP32 [pool, H, R] | same R | GDP / fused W0 | GDP / fused gate tables |
+| k_hist | FP16 [pool, H, R, 3, 128] (banked: the op's [pool, H, 2, S, 3, 128], R = 2 S) | R (canonical) or S (banked) >= `op.hist_slots(T, layout)` | conv / fused (append slots) | GDP / fused (history) |
+| u_hist | FP16 [pool, H, R, 3, 64] (banked: [pool, H, 2, S, 3, 64]) | same R | GDP / fused math warps (solve) | GDP / fused W1 (old U) |
+| g_hist | FP32 [pool, H, R] (banked: [pool, H, 2, S]) | same R | GDP / fused W0 | GDP / fused gate tables |
 | out | BF16 [B, T, H, 64] | | GDP / fused math warps | caller |
 
-History sizes (`gdp_stages.min_ring_slots`, exposed as `op.hist_slots`). A step flushes iff P >= flush_min (<= 9), so
-P <= 8 + T at step start.
+History sizes (`gdp_stages.min_ring_slots`; `op.hist_slots` gives R canonical, S banked). A step flushes iff
+P >= flush_min (<= 9), so P <= 8 + T at step start. The op takes banked buffers with an explicit bank dimension,
+[pool, H, 2, S, ...], and passes the kernels the [pool, H, 2 S, ...] view of the same memory (`host.merge_banks`; the
+banks must be adjacent, bank stride = S x the slot stride), so the kernels see one R-slot buffer in both layouts.
 
 | Layout | History entry t < P | Append slot of token t < n | Minimum R | T1 / T4 / T8 | ring_start wraps at M (`op.ring_start_modulus`) |
 |---|---|---|---|---|---|
-| banked (default) | S k + t | S (1 - k) + t on flush, else S k + P + t | 2 (8 + T), S = R / 2 | 18 / 24 / 32 | R_c |
+| banked (default) | S k + t | S (1 - k) + t on flush, else S k + P + t | S = 8 + T per bank, R = 2 S | S 9 / 12 / 16 | R_c |
 | canonical | (b + t) mod R | (b + P + t) mod R | 8 + 2T | 10 / 16 / 24 | lcm(R, R_c) |
 
 k = hist_bank[r]. In banked mode the bank word reaches the kernels through a metadata pointer: the separate conv's and

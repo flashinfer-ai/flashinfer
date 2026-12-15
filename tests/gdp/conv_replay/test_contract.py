@@ -356,7 +356,11 @@ def _chain(step, bufs, steps, **kw):
         step.hist_bank,
     )
     modulus = gdp_kernels.ring_start_modulus(
-        step.k_hist.shape[2], step.conv_state.shape[1], step.hist_layout
+        step.ring_slots, step.conv_state.shape[1], step.hist_layout
+    )
+    # live rows: state_indices > null_block_id (with null_block_id 0, slot 0 rows are padding too)
+    live_index = torch.where(
+        step.state_indices > kw.get("null_block_id", -1), step.state_indices, -1
     )
     outs = []
     for i in range(steps):
@@ -364,15 +368,17 @@ def _chain(step, bufs, steps, **kw):
             step.x.copy_(
                 (0.3 * torch.randn(step.x.shape, generator=g)).to(torch.bfloat16)
             )
+            # accepted counts 1..valid_len (the contract's c <= n)
             accepted = torch.randint(
                 1, step.tokens + 1, ring_start.shape, generator=g, dtype=torch.int32
             ).cuda()
-            flush = (step.state_indices >= 0) & (hist_len >= 9)
+            accepted = torch.minimum(accepted, step.valid_len)
+            flush = (live_index >= 0) & (hist_len >= 9)
             ring_start, hist_len = commit(
                 ring_start,
                 hist_len,
-                torch.where(step.state_indices >= 0, accepted, 0),
-                step.state_indices,
+                torch.where(live_index >= 0, accepted, 0),
+                live_index,
                 modulus=modulus,
             )
             bank = None if bank is None else (bank ^ flush.to(torch.int32))
@@ -384,6 +390,7 @@ def _chain(step, bufs, steps, **kw):
                 "hist_bank": bank,
             }
         )
+        # a clone: a given out is reused by the next call
         outs.append(
             gdp_kernels.gdp_conv_replay(
                 *call_step.args(bufs),
@@ -391,7 +398,7 @@ def _chain(step, bufs, steps, **kw):
                 stochastic_rounding=None,
                 **{"pdl": True, **kw},
                 **call_step.layout_kwargs(),
-            )
+            ).clone()
         )
     torch.cuda.synchronize()
     return outs
@@ -503,6 +510,45 @@ def test_fast_path_rejects_like_full_path(tokens, batch, fused):
         )
     for n, t in bufs.items():
         assert torch.equal(bits(t), bits(snapshot[n])), f"ab: {n}"
+    # ab from the next in_proj row (same allocation, stride and dtype): it ends past x's row pitch
+    rows, heads = tokens * batch, step.heads
+    spare = torch.zeros(
+        (rows + 1, step.proj.shape[1]), dtype=torch.bfloat16, device="cuda"
+    )
+    spare[:rows] = step.proj
+    args = list(step.args(bufs))
+    args[0], args[1] = (
+        spare[:rows, 64 * heads : 768 * heads],
+        spare[1:, 768 * heads : 772 * heads],
+    )
+    with pytest.raises(ValueError, match="within the row pitch"):
+        gdp_kernels.gdp_conv_replay(
+            *args,
+            scale=SCALE,
+            pdl=True,
+            hist_layout="canonical",
+            stochastic_rounding=None,
+            fused=fused,
+            out=_zeros_out(step),
+        )
+    for n, t in bufs.items():
+        assert torch.equal(bits(t), bits(snapshot[n])), f"ab pitch: {n}"
+    # a 2-B misaligned conv_weight: the shared host check's ValueError on the fast path too
+    args = list(step.args(bufs))
+    flat = step.conv_weight.flatten()
+    args[2] = torch.cat([flat[:1], flat])[1:].view(step.conv_weight.shape)
+    with pytest.raises(ValueError, match="conv_weight"):
+        gdp_kernels.gdp_conv_replay(
+            *args,
+            scale=SCALE,
+            pdl=True,
+            hist_layout="canonical",
+            stochastic_rounding=None,
+            fused=fused,
+            out=_zeros_out(step),
+        )
+    for n, t in bufs.items():
+        assert torch.equal(bits(t), bits(snapshot[n])), f"conv_weight: {n}"
     # uint32 metadata (the compiled checks accept unsigned for signed ints; the op does not)
     args = list(step.args(bufs))
     args[10] = step.state_indices.view(torch.uint32)
@@ -543,7 +589,8 @@ def test_fast_path_rejects_like_full_path(tokens, batch, fused):
 )
 def test_workspace(tokens, batch, fused):
     """A caller workspace (workspace_bytes(T, B, H) bytes, or more) gives the bytes of the op's own; the fused kernel
-    ignores it; a short, misaligned or wrong-dtype workspace raises ValueError and changes nothing."""
+    ignores it; a short, misaligned (16-B but not 128-B aligned included) or wrong-dtype workspace raises ValueError
+    and changes nothing."""
     step = make_step(tokens, batch, seed=5300 + batch)
     need = gdp_kernels.workspace_bytes(tokens, batch, step.heads)
     ref = step.mutable()
@@ -564,6 +611,7 @@ def test_workspace(tokens, batch, fused):
     bad = {
         "short": torch.empty(need - 16, dtype=torch.uint8, device="cuda"),
         "misaligned": torch.empty(need + 16, dtype=torch.uint8, device="cuda")[8:],
+        "16-B aligned": torch.empty(need + 128, dtype=torch.uint8, device="cuda")[16:],
         "dtype": torch.empty(need // 2, dtype=torch.int16, device="cuda"),
     }
     for name, workspace in bad.items():
@@ -820,6 +868,16 @@ def _bad_inputs():
         ),
         ("null_block_id -2", kwarg("null_block_id", -2)),
         ("null_block_id float", kwarg("null_block_id", 0.0)),
+        (
+            "conv_weight misaligned",
+            arg(
+                2,
+                lambda w, s: torch.cat([w.flatten()[:1], w.flatten()])[1:].view(
+                    w.shape
+                ),
+            ),
+        ),
+        ("gate_params on the CPU", arg(5, lambda g, s: g.cpu())),
     ]
 
 
@@ -827,23 +885,23 @@ def _bad_inputs():
 @pytest.mark.parametrize("fused", [True, False])
 @pytest.mark.parametrize("name,edit", _bad_inputs(), ids=[n for n, _ in _bad_inputs()])
 def test_input_validation(name, edit, fused):
-    """Every path runs the same host checks: an invalid call raises ValueError before any launch, writes no
-    buffer and does not claim the process's history layout."""
-    from flashinfer.gdp_conv_replay_kernels import op
-
+    """Every path runs the same host checks: an invalid call raises ValueError before any launch and writes no
+    buffer."""
     step = make_step(4, 2, 8, seed=1, padding=False)
     args, kw = (
         list(step.args()),
         dict(scale=SCALE, hist_layout="canonical", fused=fused),
     )
     edit(args, kw, step)
-    before = [bits(t.clone()) for t in args if isinstance(t, torch.Tensor)]
+    tensors = [
+        t for t in args + list(kw.values()) if isinstance(t, torch.Tensor)
+    ]  # out included
+    before = [bits(t.clone()) for t in tensors]
     with pytest.raises(ValueError):
         gdp_kernels.gdp_conv_replay(*args, **kw)
     torch.cuda.synchronize()
-    after = [bits(t) for t in args if isinstance(t, torch.Tensor)]
+    after = [bits(t) for t in tensors]
     assert all(torch.equal(x, y) for x, y in zip(before, after, strict=True))
-    assert op._SESSION_HIST_LAYOUT is None
 
 
 @GPU
@@ -1006,10 +1064,13 @@ def test_flush_min(tokens, flush_min):
 
 
 @GPU
-@pytest.mark.parametrize("tokens,batch", [(8, 16), (4, 16), (8, 4), (2, 16), (1, 16)])
-def test_hist_slots_48(tokens, batch):
-    """R = 48 (the contract allows any R >= 8 + 2T)."""
-    step = make_step(tokens, batch, seed=48 + batch, ring=48)
+@pytest.mark.parametrize(
+    "tokens,batch,ring",
+    [(4, 16, 23), (8, 4, 24), (2, 16, 21), (1, 16, 24), (6, 16, 22)],
+)
+def test_hist_slots_any(tokens, batch, ring):
+    """R between the minimum 8 + 2T and the maximum 24 (the T8 size, so buffers sized for T8 serve every T)."""
+    step = make_step(tokens, batch, seed=48 + batch, ring=ring)
     bufs = step.mutable()
     out = run(step, bufs, out=_zeros_out(step))
     compare(
@@ -1181,10 +1242,10 @@ def test_minimal_hist(tokens, batch, fused):
 
 
 @GPU
-@pytest.mark.parametrize("ring,rows", [(24, 10), (25, 12), (26, 11)])
+@pytest.mark.parametrize("ring,rows", [(24, 10), (24, 11)])
 def test_mixed_tokens_any_allocation(ring, rows):
-    """test_mixed_tokens on history buffers sized for T8 but not by the package's sizes: R_c does not divide R
-    (ring_start wraps at lcm(R, R_c) = 120 / 300 / 286), T8 -> T4 -> T1 -> T6 -> T2 -> T7 -> T8 on the same
+    """test_mixed_tokens on history buffers sized for T8 with a conv-state ring other than the package's: R_c does not
+    divide R (ring_start wraps at lcm(R, R_c) = 120 / 264), T8 -> T4 -> T1 -> T6 -> T2 -> T7 -> T8 on the same
     allocations."""
     batch, heads = 8, 80
     modulus = gdp_kernels.ring_start_modulus(ring, rows, "canonical")
@@ -1280,6 +1341,101 @@ def test_undersized_hist_raise(tokens):
     )
 
 
+@GPU
+@pytest.mark.parametrize(
+    "tokens,hist_layout",
+    [(1, "banked"), (8, "banked"), (1, "canonical"), (8, "canonical")],
+)
+def test_oversized_hist_raise(tokens, hist_layout):
+    """History buffers above the maximum hist_slots(8) (banked S 16, canonical R 24) or a conv-state ring above
+    conv_state_rows(8) = 12 raise before any launch (nothing written), at every T; the maxima run at every T."""
+    banked = hist_layout == "banked"
+    top = gdp_kernels.hist_slots(8, hist_layout)
+    ring = 2 * top if banked else top  # make_step's ring: banked 2 S
+    for bad_ring, bad_rows in ((ring + (2 if banked else 1), 12), (ring, 13)):
+        step = make_step(
+            tokens,
+            4,
+            seed=9,
+            ring=bad_ring,
+            conv_rows=bad_rows,
+            ring_start=[0, 1, 2, 3],
+            hist_len=[0] * 4,
+            hist_layout=hist_layout,
+        )
+        bufs = step.mutable()
+        before = {n: t.clone() for n, t in bufs.items()}
+        with pytest.raises(ValueError, match="maximum"):
+            gdp_kernels.gdp_conv_replay(
+                *step.args(bufs), scale=SCALE, pdl=True, **step.layout_kwargs()
+            )
+        for name in bufs:
+            assert torch.equal(bits(bufs[name]), bits(before[name])), name
+    step = make_step(
+        tokens,
+        4,
+        seed=9,
+        ring=ring,
+        conv_rows=12,
+        ring_start=[0, 1, 2, 3],
+        hist_len=[0] * 4,
+        hist_layout=hist_layout,
+    )
+    gdp_kernels.gdp_conv_replay(
+        *step.args(step.mutable()), scale=SCALE, pdl=True, **step.layout_kwargs()
+    )
+
+
+def test_banked_views():
+    """CPU: banked history buffers [pool, H, 2, S, ...] reach the kernels as [pool, H, 2 S, ...] views of the same memory
+    (bank k's slot s at S k + s, also for a strided pool view); the views of the last call on a set of buffers are
+    reused for the same tensor objects only, are rebuilt when a buffer's memory changes, and do not keep the buffers
+    alive; a non-adjacent bank or a bank dimension other than 2 raises ValueError."""
+    import gc
+
+    op = gdp_kernels.op
+    op._clear_launchers()
+    page = torch.zeros(6, 2 * 80 * 2 * 9 * 3 * 128, dtype=torch.float16)
+    k = page[:, : 80 * 2 * 9 * 3 * 128].view(
+        6, 80, 2, 9, 3, 128
+    )  # slot stride 2 x the block
+    u = torch.zeros(6, 80, 2, 9, 3, 64, dtype=torch.float16)
+    g = torch.zeros(6, 80, 2, 9)
+    views = op._banked_hists(k, u, g)
+    assert [tuple(t.shape) for t in views] == [
+        (6, 80, 18, 3, 128),
+        (6, 80, 18, 3, 64),
+        (6, 80, 18),
+    ]
+    assert views[0].stride() == (k.stride(0),) + k.stride()[1:2] + k.stride()[3:]
+    assert all(
+        v.data_ptr() == t.data_ptr() for v, t in zip(views, (k, u, g), strict=True)
+    )
+    k[1, 2, 1, 4, 0, 5] = 7.0  # bank 1, slot 4 -> merged slot 9 + 4
+    assert float(views[0][1, 2, 13, 0, 5]) == 7.0
+    again = op._banked_hists(k, u, g)
+    assert all(a is b for a, b in zip(again, views, strict=True)), (
+        "the cached views of the same buffers"
+    )
+    other = op._banked_hists(k, u.clone(), g)
+    assert other[1] is not views[1] and other[1].data_ptr() != views[1].data_ptr()
+    u.set_(
+        torch.zeros(6, 80, 2, 9, 3, 64, dtype=torch.float16)
+    )  # same object, new memory
+    assert op._banked_hists(k, u, g)[1].data_ptr() == u.data_ptr()
+    del k, views, again, other
+    gc.collect()
+    assert not op._MERGED, "a freed k_hist's views are dropped"
+    for bad in (
+        torch.zeros(6, 80, 3, 9, 3, 128, dtype=torch.float16),
+        torch.zeros(6, 80, 2, 10, 3, 128, dtype=torch.float16)[:, :, :, :9],
+    ):
+        with pytest.raises(ValueError, match="adjacent banks"):
+            op._banked_hists(bad, u, g)
+    with pytest.raises(ValueError, match=r"\[pool, H, 2, S, 3, 128\]"):
+        op._banked_hists(u.flatten(2, 3), u, g)
+
+
 def test_hist_size_helpers():
     assert [gdp_kernels.hist_slots(t, "canonical") for t in range(1, 9)] == [
         10,
@@ -1292,31 +1448,31 @@ def test_hist_size_helpers():
         24,
     ]
     assert [gdp_kernels.hist_slots(t, "banked") for t in range(1, 9)] == [
-        18,
-        20,
-        22,
-        24,
-        26,
-        28,
-        30,
-        32,
-    ]
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+    ]  # per bank
     assert gdp_kernels.ring_start_modulus(24, 12, "canonical") == 24
     assert gdp_kernels.ring_start_modulus(10, 4, "canonical") == 20
     assert gdp_kernels.ring_start_modulus(22, 12, "canonical") == 132
-    assert gdp_kernels.ring_start_modulus(32, 12, "banked") == 12
+    assert gdp_kernels.ring_start_modulus(16, 12, "banked") == 12
     # the package default is banked
     assert [gdp_kernels.hist_slots(t) for t in range(1, 9)] == [
-        18,
-        20,
-        22,
-        24,
-        26,
-        28,
-        30,
-        32,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
     ]
-    assert gdp_kernels.ring_start_modulus(32, 12) == 12
+    assert gdp_kernels.ring_start_modulus(16, 12) == 12
     with pytest.raises(ValueError):
         gdp_kernels.hist_slots(8, "banked16")
 

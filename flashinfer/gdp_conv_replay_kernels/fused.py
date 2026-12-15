@@ -1292,9 +1292,9 @@ def prepare_fused(x, conv_weight, conv_state, conv_state_indices, state, state_i
                   null_block_id=-1, gated_norm=None, gated_norm_impl="epilogue_lanes", gated_norm_placement="epilogue",
                   launch_dependents=False, g_clamp=None):
     """The checks and the compiled kernel of one fused launch (compiled on first use): returns (fn, tensors), and
-    fn(*tensors, float(scale), int(flush_min)) launches it on the current torch stream of the tensors' device. fn is
-    a TVM-FFI function (host.compile_ffi): it checks each call's tensors against the compiled layouts itself, so a
-    caller may reuse it for later calls with other tensors of the same layouts.
+    fn(*tensors, float(scale), int(flush_min), *norm_call_args(gated_norm)) launches it on the current torch
+    stream of the tensors' device. fn is a TVM-FFI function (host.compile_ffi): it checks each call's tensors against
+    the compiled layouts itself, so a caller may reuse it for later calls with other tensors of the same layouts.
     T = out.shape[1] (1..8) at compile time; shorter windows via valid_len.
 
     x            [B*T, >= 704H] BF16 view at the in_proj V block (row stride = in_proj pitch)

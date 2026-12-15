@@ -80,14 +80,14 @@ def _host_threads():
 
 
 @pytest.fixture(autouse=True)
-def _hist_layout_claim():
-    """The op allows one history layout per process (gdp_conv_replay_kernels.op._claim_hist_layout); the suite runs both
-    layouts, each on its own history buffers, so every test starts unclaimed."""
+def _fresh_launchers():
+    """Every test starts and ends without cached launchers (gdp_conv_replay_kernels.op._clear_launchers), so no test
+    takes a launcher validated by another test's tensors or patched kernels."""
     try:
         from flashinfer.gdp_conv_replay_kernels import op
     except Exception:  # noqa: BLE001 (collection without the package's dependencies)
         yield
         return
-    op._reset_hist_layout_claim()
+    op._clear_launchers()
     yield
-    op._reset_hist_layout_claim()
+    op._clear_launchers()

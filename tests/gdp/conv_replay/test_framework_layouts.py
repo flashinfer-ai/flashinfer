@@ -17,7 +17,7 @@ in and are part of every compile key; a dense call with the same shapes runs fir
 The prefill -> decode handoff (all-zero ring_start / hist_len / hist_bank = "fresh after prefill"): the frameworks'
 prefill convs leave the last 3 prompt tokens' conv inputs in rows 0..2 of the line (oldest first; zeros before the
 prompt); with zeroed metadata the op's conv reads exactly those rows, as vLLM's causal_conv1d_update does
-(test_handoff_reference_matches_vllm_update).
+(test_handoff_reference_matches_vllm_update, against a local model of vLLM's update: vLLM itself is not imported).
 """
 
 from __future__ import annotations
@@ -389,12 +389,19 @@ def _bad_layouts(step):
                 4:
             ].view(t.shape),
         ),
+        (
+            "g_hist banks not adjacent",
+            "g_hist",  # (banked [pool, H, 2, S]: 4 slots between the banks)
+            lambda t: torch.zeros(
+                t.shape[:3] + (t.shape[3] + 4,), dtype=t.dtype, device=t.device
+            )[..., : t.shape[3]],
+        ),
     ]
 
 
 @GPU
 @pytest.mark.parametrize("fused", [True, False])
-@pytest.mark.parametrize("index", range(8))
+@pytest.mark.parametrize("index", range(9))
 def test_bad_pool_layouts_rejected(fused, index):
     step = make_step(8, 4, seed=5, hist_layout="banked", padding=False)
     name, target, edit = _bad_layouts(step)[index]
@@ -429,8 +436,8 @@ def vllm_prefill_rows(prompt, rows):
 
 
 def vllm_update(line, x, w):
-    """vLLM's causal_conv1d_update on the first decode step after prefill (num_accepted_tokens None / 1): taps rows
-    0..2 of the line, then the n new tokens; SiLU(conv) in FP64 (the reference's sum order)."""
+    """A local model of vLLM's causal_conv1d_update on the first decode step after prefill (num_accepted_tokens None /
+    1): taps rows 0..2 of the line, then the n new tokens; SiLU(conv) in FP64 (the reference's sum order)."""
     seq = [line[i].double() for i in range(WIDTH - 1)] + [
         x[t].double() for t in range(x.shape[0])
     ]
@@ -476,8 +483,9 @@ def _handoff_step(tokens, batch, prompt_len, conv_rows, hist_layout, device):
 @pytest.mark.parametrize("tokens,conv_rows", [(1, 3), (4, 6), (4, 8), (8, 10), (8, 12)])
 def test_handoff_reference_matches_vllm_update(tokens, conv_rows, prompt_len):
     """CPU: with zeroed metadata the reference's conv reads rows 0..2 (vLLM's prefill rows) and computes vLLM's
-    causal_conv1d_update conv: the K history buffer's appended rows equal vLLM's conv output normalized and rounded to
-    FP16 bit for bit, and the n new conv inputs land in rows (3 + t) mod R_c (positions 3 + t)."""
+    causal_conv1d_update conv (vllm_update, a local model of it): the K history buffer's appended rows equal vLLM's conv
+    output normalized and rounded to FP16 bit for bit, and the n new conv inputs land in rows (3 + t) mod R_c (positions
+    3 + t)."""
     conv_rows = max(conv_rows, tokens + 2)
     step = _handoff_step(tokens, 3, prompt_len, conv_rows, "canonical", "cpu")
     heads = step.heads

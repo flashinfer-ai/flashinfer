@@ -13,22 +13,23 @@ from __future__ import annotations
 import pytest
 import torch
 
-from fixtures import GPU, SCALE, b200_fused, bits, make_step, tier
+from fixtures import GPU, SCALE, b200_fused, bank_hist, bits, make_step, tier
 
 import flashinfer.gdp_conv_replay_kernels as gdp_kernels
-from flashinfer.gdp_conv_replay_kernels import op as gop
 
 pytestmark = GPU
 
 R, RB = (
     24,
     32,
-)  # the T8 package sizes (R >= 8 + 2T and banks >= 8 + T also work: the "minimal" cases)
+)  # the T8 sizes, the maxima (R >= 8 + 2T and banks >= 8 + T also work: the "minimal" cases)
 HIST_NAMES = ("k_hist", "u_hist", "g_hist")
+# The banked history buffers here are the kernels' [pool, H, RB = 2 S, ...] views (slot S k + s); _run passes the op
+# their [pool, H, 2, S, ...] form (fixtures.bank_hist, the same memory).
 
 
 def to_banked(step, bank, rb=RB):
-    """Canonical history buffers -> banked (R = rb, banks of S = rb / 2): request r's history entry t < P at slot S
+    """Canonical history buffers -> banked (rb = 2 S slots, banks of S): request r's history entry t < P at slot S
     bank[r] + t; every other slot NaN."""
     out = {}
     ring = step.k_hist.shape[2]
@@ -77,15 +78,16 @@ def decode_banked(banked, meta, bank, state_indices):
 
 
 def _run(step, bufs, meta, fused, **layout):
-    """One op call; the canonical layout unless `layout` names one (the package default is banked)."""
+    """One op call; the canonical layout unless `layout` names one (the package default is banked). Banked buffers
+    (bufs: the [pool, H, 2 S, ...] views) go to the op as [pool, H, 2, S, ...]; banked=False passes them as given."""
     layout.setdefault("hist_layout", "canonical")
+    as_banked = layout.pop("banked", layout["hist_layout"] == "banked")
+    hists = [bank_hist(bufs[n]) if as_banked else bufs[n] for n in HIST_NAMES]
     out = torch.zeros(
         (step.state_indices.shape[0], step.tokens, step.heads, 64),
         dtype=torch.bfloat16,
         device="cuda",
     )
-    # the op claims one history layout per process; forget the claim so this call may use either layout
-    gop._reset_hist_layout_claim()
     gdp_kernels.gdp_conv_replay(
         step.x,
         step.ab,
@@ -94,9 +96,7 @@ def _run(step, bufs, meta, fused, **layout):
         step.conv_state_indices,
         step.gate_params,
         bufs["state"],
-        bufs["k_hist"],
-        bufs["u_hist"],
-        bufs["g_hist"],
+        *hists,
         step.state_indices,
         meta["ring_start"],
         meta["hist_len"],
@@ -146,7 +146,9 @@ def test_banked_matches_canonical(tokens, batch, fused, wrap, sizes):
     """sizes "padded": canonical R 24 / banked 2 x 16; "minimal": canonical R = 8 + 2T (ring_start < lcm(R, R_c)),
     banked 2 x (8 + T)."""
     ring = R if sizes == "padded" else gdp_kernels.hist_slots(tokens, "canonical")
-    rb = RB if sizes == "padded" else gdp_kernels.hist_slots(tokens, "banked")
+    rb = (
+        RB if sizes == "padded" else 2 * gdp_kernels.hist_slots(tokens, "banked")
+    )  # 2 S slots
     rows = gdp_kernels.conv_state_rows(tokens)
     modulus = gdp_kernels.ring_start_modulus(ring, rows, "canonical")
     step = make_step(
@@ -242,11 +244,17 @@ def test_banked_matches_canonical(tokens, batch, fused, wrap, sizes):
             assert torch.equal(
                 bits(banked[n][~written[n]]), bits(before[n][~written[n]])
             ), f"{n}: stray write"
-        # the caller's update (accepted counts c <= valid_len), both layouts
+        # the caller's update (accepted counts 1 <= c <= valid_len on active rows, 0 on padding rows), both layouts
         accepted = torch.tensor(
             [
-                int(torch.randint(0, int(v) + 1, (1,), generator=g))
-                for v in meta["valid_len"]
+                int(torch.randint(1, int(v) + 1, (1,), generator=g))
+                if s >= 0 and v >= 1
+                else 0
+                for s, v in zip(
+                    step.state_indices.tolist(),
+                    meta["valid_len"].tolist(),
+                    strict=False,
+                )
             ],
             dtype=torch.int32,
             device="cuda",
@@ -295,8 +303,8 @@ def test_banked_input_checks():
     with pytest.raises(ValueError, match="hist_bank"):
         _run(step, bufs, meta, None, hist_layout="banked")
     with pytest.raises(
-        ValueError, match="hist_slots"
-    ):  # canonical R 24 < 2 (8 + T) = 32
+        ValueError, match=r"\[pool, H, 2, S, 3, 128\]"
+    ):  # canonical-rank buffers, banked layout
         _run(
             step,
             dict(bufs, **{n: getattr(step, n) for n in HIST_NAMES}),
@@ -304,13 +312,44 @@ def test_banked_input_checks():
             None,
             hist_layout="banked",
             hist_bank=bank,
+            banked=False,
         )
-    with pytest.raises(ValueError, match="even"):  # R 33: two banks need an even R
-        odd = {
-            n: torch.cat([banked[n], banked[n][:, :, :1]], 2).contiguous()
+    with pytest.raises(
+        ValueError, match=r"\[pool, H, R, 3, 128\]"
+    ):  # banked-rank buffers, canonical layout
+        _run(step, bufs, meta, None, hist_layout="canonical", banked=True)
+    with pytest.raises(ValueError, match="adjacent banks"):  # a bank dimension of 3
+        three = {
+            n: torch.cat([banked[n]] * 3, 2).unflatten(2, (3, 32))[:, :, :, :16]
             for n in HIST_NAMES
         }
-        _run(step, dict(bufs, **odd), meta, None, hist_layout="banked", hist_bank=bank)
+        _run(
+            step,
+            dict(bufs, **three),
+            meta,
+            None,
+            hist_layout="banked",
+            hist_bank=bank,
+            banked=False,
+        )
+    with pytest.raises(
+        ValueError, match="adjacent banks"
+    ):  # banks of 16 slots 24 slots apart
+        gap = {
+            n: torch.cat([banked[n]] * 3, 2)[:, :, :48].unflatten(2, (2, 24))[
+                :, :, :, :16
+            ]
+            for n in HIST_NAMES
+        }
+        _run(
+            step,
+            dict(bufs, **gap),
+            meta,
+            None,
+            hist_layout="banked",
+            hist_bank=bank,
+            banked=False,
+        )
     with pytest.raises(ValueError, match="hist_slots"):  # banks of 15 < 8 + T at T8
         small = {n: banked[n][:, :, :30].contiguous() for n in HIST_NAMES}
         _run(
@@ -336,9 +375,7 @@ def test_banked_input_checks():
             step.conv_state_indices,
             step.gate_params,
             bufs["state"],
-            bufs["k_hist"],
-            bufs["u_hist"],
-            bufs["g_hist"],
+            *(bank_hist(bufs[n]) for n in HIST_NAMES),
             step.state_indices,
             meta["ring_start"],
             meta["hist_len"],
@@ -350,63 +387,57 @@ def test_banked_input_checks():
         _run(step, bufs, meta, None, hist_layout="banked16", hist_bank=bank)
 
 
-def test_one_layout_per_process():
+@pytest.mark.parametrize("fused", [True, False])
+def test_two_layouts_one_process(fused):
+    """Two sets of history buffers, one per layout, in one process: calls alternate canonical -> banked -> canonical ->
+    banked on the same pools of each set (the second call of each layout takes its cached launcher) and every call
+    matches the other layout's bytes (out, checkpoint, conv state)."""
     step = make_step(8, 4, seed=5)
     bank = torch.zeros(4, dtype=torch.int32, device="cuda")
     meta = dict(
         ring_start=step.ring_start, hist_len=step.hist_len, valid_len=step.valid_len
     )
-    out = torch.zeros((4, 8, step.heads, 64), dtype=torch.bfloat16, device="cuda")
-    args = (
-        step.x,
-        step.ab,
-        step.conv_weight,
-        step.conv_state.clone(),
-        step.conv_state_indices,
-        step.gate_params,
-        step.state.clone(),
+    rows = step.conv_state.shape[1]
+    canon = dict(
+        conv_state=step.conv_state.clone(),
+        state=step.state.clone(),
+        **{n: getattr(step, n).clone() for n in HIST_NAMES},
     )
-    gdp_kernels.gdp_conv_replay(
-        *args,
-        step.k_hist.clone(),
-        step.u_hist.clone(),
-        step.g_hist.clone(),
-        step.state_indices,
-        meta["ring_start"],
-        meta["hist_len"],
-        meta["valid_len"],
-        step.seed,
-        scale=SCALE,
-        pdl=True,
-        out=out,
-        hist_layout="canonical",
+    banked = dict(
+        conv_state=step.conv_state.clone(),
+        state=step.state.clone(),
+        **to_banked(step, bank),
     )
-    banked = to_banked(step, bank)
-    with pytest.raises(ValueError, match="one history layout per process"):
-        gdp_kernels.gdp_conv_replay(
-            *args,
-            banked["k_hist"],
-            banked["u_hist"],
-            banked["g_hist"],
-            step.state_indices,
-            meta["ring_start"],
-            meta["hist_len"],
-            meta["valid_len"],
-            step.seed,
-            scale=SCALE,
-            pdl=True,
-            out=out,
+    for it in range(2):
+        if it:  # fresh in_proj rows; the same trackers (no commit: the history is read, not advanced)
+            nxt = make_step(8, 4, seed=6)
+            step.x, step.ab, step.seed = nxt.x, nxt.ab, nxt.seed
+        out_c = _run(step, canon, meta, fused)
+        out_b = _run(
+            step,
+            banked,
+            dict(meta, ring_start=meta["ring_start"] % rows),
+            fused,
             hist_layout="banked",
             hist_bank=bank,
+        )
+        assert torch.equal(bits(out_c), bits(out_b)), ("out", it)
+        assert torch.equal(bits(canon["state"]), bits(banked["state"])), (
+            "checkpoint",
+            it,
+        )
+        assert torch.equal(bits(canon["conv_state"]), bits(banked["conv_state"])), (
+            "conv state",
+            it,
         )
 
 
 @pytest.mark.parametrize(
     "ring,rb,rows,fused",
-    [(24, 32, 12, None), (25, 34, 10, False), (25, 34, 10, True), (24, 48, 12, False)],
+    [(24, 32, 12, None), (24, 32, 10, False), (24, 32, 10, True), (24, 32, 11, False)],
 )
 def test_tokens_switch_same_hist(ring, rb, rows, fused):
-    """History buffers sized for T8 (canonical R >= 24, banked banks >= 16, R_c >= 10) run T8 -> T4 -> T1 -> T6 ->
+    """History buffers sized for T8 (canonical R 24, banked banks of 16, R_c 10..12: the maxima) run T8 -> T4 -> T1 -> T6 ->
     T2 -> T7 -> T3 -> T8 steps on the same allocations, both layouts. Every step is bit-identical between them (out,
     checkpoint, conv state, appended K / U / g) and the decoded histories agree after every caller update; the
     ring_start values wrap at lcm(R, R_c) (canonical) / R_c (banked), which do not depend on T."""
@@ -493,10 +524,15 @@ def test_tokens_switch_same_hist(ring, rb, rows, fused):
             assert torch.equal(
                 bits(banked[n][~written[n]]), bits(before[n][~written[n]])
             ), f"{n}: stray write"
+        # accepted counts 1 <= c <= valid_len on active rows, 0 on padding rows
         accepted = torch.tensor(
             [
-                int(torch.randint(0, int(v) + 1, (1,), generator=g))
-                for v in step.valid_len
+                int(torch.randint(1, int(v) + 1, (1,), generator=g))
+                if s >= 0 and v >= 1
+                else 0
+                for s, v in zip(
+                    step.state_indices.tolist(), step.valid_len.tolist(), strict=False
+                )
             ],
             dtype=torch.int32,
             device="cuda",
@@ -691,10 +727,14 @@ LATENCY_STACK_KNOBS = (
     [(8, 12, False), (8, 12, True), (8, 4, True), (4, 12, False)],
 )
 def test_latency_stack_knobs_identical(tokens, batch, full_bank, monkeypatch):
-    """The fused kernel with each knob of LATENCY_STACK_KNOBS on (one at a time and all together) writes the
-    defaults' bytes on banked history buffers: out, checkpoint, K / U / g history buffers, conv state.
+    """The fused kernel with each knob of LATENCY_STACK_KNOBS on (one at a time and all together, the others off)
+    writes the all-off build's bytes on banked history buffers: out, checkpoint, K / U / g history buffers, conv state.
+    Each variant is the dispatched plan with those six knobs replaced (the kernel takes its knobs from the plan, and
+    they are in its compile keys, so every variant is its own build); LAST_LAUNCH confirms the launched knob values.
     full_bank: P = 8 / 16 alternating (full banks), every 3rd draft short."""
+    import dataclasses
     from flashinfer.gdp_conv_replay_kernels import fused as fmod
+    from flashinfer.gdp_conv_replay_kernels import op as op_module
 
     extra = {}
     if full_bank:
@@ -707,14 +747,22 @@ def test_latency_stack_knobs_identical(tokens, batch, full_bank, monkeypatch):
     step = make_step(
         tokens, batch, seed=7100 + tokens + batch, hist_layout="banked", **extra
     )
-    knobs = list(LATENCY_STACK_KNOBS)
+    select = op_module.select_kernels
     runs = {}
     for name, on in (
-        [("default", ())] + [(k, (k,)) for k in knobs] + [("all", tuple(knobs))]
+        [("off", ())]
+        + [(k, (k,)) for k in LATENCY_STACK_KNOBS]
+        + [("all", LATENCY_STACK_KNOBS)]
     ):
-        for k in LATENCY_STACK_KNOBS:
-            monkeypatch.setattr(fmod.FusedConvGdpKernel, k, k in on)
-        monkeypatch.setattr(fmod, "_COMPILED", {})
+        want = {k: k in on for k in LATENCY_STACK_KNOBS}
+
+        def select_knobs(*args, _want=want, **kw):
+            plan = select(*args, **kw)
+            return dataclasses.replace(
+                plan, knobs=tuple(sorted({**dict(plan.knobs), **_want}.items()))
+            )
+
+        monkeypatch.setattr(op_module, "select_kernels", select_knobs)
         bufs = step.mutable()
         out = torch.zeros(
             (batch, tokens, step.heads, 64), dtype=torch.bfloat16, device="cuda"
@@ -728,8 +776,13 @@ def test_latency_stack_knobs_identical(tokens, batch, full_bank, monkeypatch):
             **step.layout_kwargs(),
         )
         torch.cuda.synchronize()
+        launched = fmod.LAST_LAUNCH["knobs"]
+        assert {k: launched.get(k) for k in LATENCY_STACK_KNOBS} == want, (
+            name,
+            launched,
+        )
         runs[name] = (out, bufs)
-    ref_out, ref = runs.pop("default")
+    ref_out, ref = runs.pop("off")
     for name, (out, bufs) in runs.items():
         assert torch.equal(bits(out), bits(ref_out)), f"{name}: out"
         for n in ref:

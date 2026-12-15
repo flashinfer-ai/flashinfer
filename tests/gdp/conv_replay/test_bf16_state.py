@@ -52,11 +52,12 @@ def _bf16(bufs):
 
 # Default tier: the first case of each T and kernel path at H80 (B200 tables), of each path at H8, and of each path at
 # B >= 512.
+# (The tests run the canonical layout, so the tier reads the canonical table.)
 TIER = tier(
     CASES,
-    lambda c: (c[0], b200_fused(*c)) if c[2] == 80 else None,
-    lambda c: b200_fused(*c) if c[2] == 8 else None,
-    lambda c: b200_fused(*c) if c[1] >= 512 else None,
+    lambda c: (c[0], b200_fused(*c, hist_layout="canonical")) if c[2] == 80 else None,
+    lambda c: b200_fused(*c, hist_layout="canonical") if c[2] == 8 else None,
+    lambda c: b200_fused(*c, hist_layout="canonical") if c[1] >= 512 else None,
 )
 
 
