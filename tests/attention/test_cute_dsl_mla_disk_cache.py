@@ -44,6 +44,10 @@ _SCRIPT = textwrap.dedent(
     import sys
     import torch
     import cutlass.cute as cute
+    from flashinfer.jit import env as jit_env
+
+    # flashinfer-jit-cache ships some of these kernels; test the disk cache.
+    jit_env.FLASHINFER_AOT_PROVIDERS = ()
 
     if sys.argv[1] == "forbid_compile":
         def _boom(*args, **kwargs):
