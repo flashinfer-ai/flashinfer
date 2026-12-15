@@ -851,7 +851,7 @@ def test_taken_over_extent_keeps_its_side_state_until_the_buffer_is_freed():
     ep = bi_pool._POOLS[key][0]
     recurrent_kda_batch_invariant_reset(pool[:1])
     assert bi_pool._RETIRED[key] is ep and key not in bi_pool._POOLS
-    assert int(bi_pool.get_pool(pool[:1]).cnt.abs().sum()) == 0
+    assert not bool(bi_pool._open(bi_pool.get_pool(pool[:1]).cnt).any())
     rows = decode_all(s, pool, 0, p, 16, 18)
     assert same_bits(rows, ref[16:18]) and bi_pool._POOLS[key][0] is ep
     del ep, pool
@@ -1122,7 +1122,7 @@ def test_unsupported_inputs_raise_and_nothing_runs():
         )
     assert same_bits(pool, before)
     assert bi_pool.pool_key(pool) not in bi_pool._POOLS or not bool(
-        (bi_pool._POOLS[bi_pool.pool_key(pool)][0].cnt > 0).any()
+        bi_pool._open(bi_pool._POOLS[bi_pool.pool_key(pool)][0].cnt).any()
     )
 
 
@@ -1250,6 +1250,46 @@ def test_multi_token_step_staged_on_per_segment_states():
     assert same_bits(out[0], ref[n0 : n0 + T])
     rows = decode_all(s, pool, 0, p, n0 + T, n0 + T + 4)
     assert same_bits(rows, ref[n0 + T :])
+
+
+@needs_device
+@pytest.mark.parametrize(
+    "starts,lens",
+    [([0, 6, 18], [6, 6, 2]), ([0, 6, -2], [6, 6, 2]), ([0, 6, 12], [6, 6, 2**31 - 1])],
+)
+def test_direct_ragged_span_refuses_rows_outside_the_packed_rows(starts, lens):
+    h, n, T = 16, 3, 6
+    p = params(h)
+    seqs = [make_seq(40, h, SEED + 900 + i, GATES["steep"]) for i in range(n)]
+    pool = new_pool(seqs, list(range(n)))
+    bi_prefill([sub(s, 0, 5) for s in seqs], pool, list(range(n)), p)
+    ep = bi_pool.get_pool(pool)
+    packed = tuple(
+        torch.cat([s[key][5 : 5 + T] for s in seqs], 0).contiguous()
+        for key in ("q", "k", "v", "g", "beta")
+    )
+    out = torch.full((n * T, h, D), 3.0, dtype=torch.bfloat16, device="cuda")
+    state, counts = pool.clone(), ep.cnt.clone()
+
+    def i32(v):
+        return torch.tensor(v, dtype=torch.int32, device="cuda")
+
+    with pytest.raises(BatchInvariantUnsupportedError, match="leave the packed rows"):
+        ep.span(
+            pool,
+            i32(list(range(n))),
+            packed,
+            out,
+            p["A_log"],
+            p["dt_bias"],
+            p["lower_bound"],
+            D**-0.5,
+            starts=i32(starts),
+            lens=i32(lens),
+        )
+    torch.cuda.synchronize()
+    assert bool((out.float() == 3.0).all())
+    assert torch.equal(pool, state) and torch.equal(ep.cnt, counts)
 
 
 if __name__ == "__main__" and "--digest" in sys.argv:

@@ -95,20 +95,52 @@ def _gemm_fp8_nt_groupwise_fingerprint(
     )
 
 
+def _attention_kv_fmt(kv_dtype: Union[torch.dtype, str, None]) -> str:
+    """The attention class of a KV cache dtype: bf16 (the default class), ``torch.float8_e4m3fn`` / ``"e4m3"`` and
+    ``torch.float8_e5m2`` / ``"e5m2"`` (the fp8-KV classes), ``torch.uint8`` / ``"nvfp4"``, and ``"e4m3th"`` / ``"e5m2th"`` (the
+    per-(token, head)-scale classes, also reached with an fp8 dtype and ``use_token_head_sf=True``)."""
+    names = {
+        None: "bf16",
+        torch.bfloat16: "bf16",
+        "bf16": "bf16",
+        torch.float8_e4m3fn: "e4m3",
+        torch.float8_e5m2: "e5m2",
+        "e4m3": "e4m3",
+        "e5m2": "e5m2",
+        torch.uint8: "nvfp4",  # FlashInfer's NVFP4 paged KV cache: packed e2m1 nibbles with e4m3 block scales
+        "nvfp4": "nvfp4",
+        "e4m3th": "e4m3th",  # the per-(token, head)-scale classes by name (or an fp8 dtype with use_token_head_sf=True)
+        "e5m2th": "e5m2th",
+    }
+    if hasattr(torch, "float4_e2m1fn_x2"):
+        names[torch.float4_e2m1fn_x2] = "nvfp4"
+    if kv_dtype not in names:
+        raise ValueError(
+            "fingerprint(<attention wrapper>) takes kv_dtype torch.bfloat16 (the default), torch.float8_e4m3fn, "
+            f"torch.float8_e5m2 or torch.uint8 (NVFP4) (or 'bf16' / 'e4m3' / 'e5m2' / 'nvfp4'), not {kv_dtype!r}"
+        )
+    return names[kv_dtype]
+
+
 def _attention_fingerprint(
     head_dim: int,
     causal: Optional[bool] = None,
     custom_mask: bool = False,
     lse_base: Optional[str] = None,
     sinks: bool = False,
+    kv_dtype: Union[torch.dtype, str, None] = None,
+    use_token_head_sf: bool = False,
 ) -> str:
-    """The attention class at ``head_dim`` under a mask mode; ``causal=None`` is the causal class (the decode wrapper's
-    ``is_causal=None``), never a truth value. ``custom_mask=True`` names the explicit-key-set class a ``plan()`` with a custom
-    mask runs (the mask is data of that class: its values never enter the identifier); the mask replaces the position-derived
-    keys, so ``causal`` is not read with it, as ``plan()`` does not read it. ``lse_base`` / ``sinks`` name the class's LSE and
-    sink members: the causal and the non-causal class have both, the explicit-key-set class the LSE member alone."""
+    """The attention class at ``head_dim`` under a mask mode and a KV cache format; ``causal=None`` is the causal class (the
+    decode wrapper's ``is_causal=None``), never a truth value. ``custom_mask=True`` names the explicit-key-set class a
+    ``plan()`` with a custom mask runs (the mask is data of that class: its values never enter the identifier); the mask
+    replaces the position-derived keys, so ``causal`` is not read with it, as ``plan()`` does not read it. ``lse_base`` /
+    ``sinks`` name the class's LSE and sink members: the causal and the non-causal class have both, for every cache format
+    with a receipt each, the explicit-key-set class the LSE member alone. The explicit-key-set class is a bf16-KV class:
+    ``custom_mask=True`` with a low-bit ``kv_dtype`` (or ``use_token_head_sf``) names no class and raises."""
     from ..attention.batch_invariant.spec import (
         MASK_KEY_SET,
+        TH_KV_FMTS,
         lse_fingerprint,
         mask_fingerprint,
         sink_fingerprint,
@@ -119,7 +151,23 @@ def _attention_fingerprint(
         raise ValueError(
             f"sinks names the sink member of the class: True or False, got {sinks!r}"
         )
+    kv_fmt = _attention_kv_fmt(kv_dtype)
+    if kv_fmt in TH_KV_FMTS:
+        use_token_head_sf = True
+    elif use_token_head_sf:
+        if kv_fmt + "th" not in TH_KV_FMTS:
+            raise ValueError(
+                "fingerprint(<attention wrapper>, use_token_head_sf=True) takes kv_dtype torch.float8_e4m3fn or "
+                f"torch.float8_e5m2 (the per-(token, head)-scale classes are fp8 classes), not {kv_dtype!r}"
+            )
+        kv_fmt += "th"
     if custom_mask:
+        if kv_fmt != "bf16":
+            raise ValueError(
+                "the explicit-key-set class (custom_mask=True) is a bf16-KV class: it has no receipt for kv_dtype "
+                f"{kv_dtype!r}"
+                + (" with use_token_head_sf" if use_token_head_sf else "")
+            )
         if sinks:
             raise ValueError(
                 "the explicit-key-set class (custom_mask=True) has no sink member"
@@ -129,10 +177,10 @@ def _attention_fingerprint(
         return mask_fingerprint(head_dim)
     causal = True if causal is None else bool(causal)
     if lse_base is not None:
-        return lse_fingerprint(head_dim, lse_base, sinks, causal=causal)
+        return lse_fingerprint(head_dim, lse_base, sinks, causal=causal, kv_fmt=kv_fmt)
     if sinks:
-        return sink_fingerprint(head_dim, causal=causal)
-    return spec_fingerprint(head_dim, causal=causal)
+        return sink_fingerprint(head_dim, causal=causal, kv_fmt=kv_fmt)
+    return spec_fingerprint(head_dim, causal=causal, kv_fmt=kv_fmt)
 
 
 #: The prefill wrappers' ``plan()`` defaults to ``causal=False``, which runs the non-causal class: their receipt has no
@@ -952,12 +1000,20 @@ CLASSES: Dict[str, ClassInfo] = {
     # dimension of the prefill wrappers' receipt (their plan() defaults to the non-causal class) and optional for the decode
     # wrapper, whose default (a single token per request, or `is_causal=None`) is the causal class. `lse_base` names the
     # class's LSE member (`return_lse=True`), a receipt of its own per head dim, mode and base; `sinks=True` names the sink
-    # member (a call with attention sinks), with its own output and LSE receipts in each mode
+    # member (a call with attention sinks), with its own output and LSE receipts in each mode. The KV cache dtype is an optional
+    # dimension: bf16 (the default) names the bf16 class, torch.float8_e4m3fn / torch.float8_e5m2 the fp8-KV classes
+    # (attention.e4m3kv / attention.e5m2kv: exactly widened fp8 leaves, the key scale inside the log2 constant, one mul by the
+    # value scale before the conversion) and torch.uint8 the NVFP4-KV class (attention.nvfp4kv: e2m1 values times their e4m3
+    # block scales as exact bf16 leaves, the same chain); `use_token_head_sf=True` with an fp8 kv_dtype names the
+    # per-(token, head)-scale classes (attention.e4m3kv_th / attention.e5m2kv_th: exactly widened fp8 leaves, each key's score
+    # multiplied by its key scale before the softmax step and each key's probability by its value scale before the bf16
+    # rounding of the PV operand, under the bf16 class's constant and epilogue)
+    # -- each format under either mask mode, with the LSE and sink members of its own
     "BatchDecodeWithPagedKVCacheWrapper": ClassInfo(
         "attention.bf16",
         ("head_dim",),
         _attention_fingerprint,
-        ("causal", "lse_base", "sinks"),
+        ("causal", "lse_base", "sinks", "kv_dtype", "use_token_head_sf"),
     ),
     # a prefill plan with a custom mask runs the explicit-key-set class (`custom_mask=True`): a token's output depends on its own
     # mask row (ANDed with the window), its head and its request's keys alone; `causal` is not a dimension of that class (the
@@ -966,7 +1022,7 @@ CLASSES: Dict[str, ClassInfo] = {
         "attention.bf16",
         ("head_dim", "causal"),
         _attention_fingerprint,
-        ("custom_mask", "lse_base", "sinks"),
+        ("custom_mask", "lse_base", "sinks", "kv_dtype", "use_token_head_sf"),
         note=_PREFILL_CAUSAL_NOTE,
         waived=(("custom_mask", "causal"),),
     ),
@@ -974,7 +1030,7 @@ CLASSES: Dict[str, ClassInfo] = {
         "attention.bf16",
         ("head_dim", "causal"),
         _attention_fingerprint,
-        ("custom_mask", "lse_base", "sinks"),
+        ("custom_mask", "lse_base", "sinks", "kv_dtype", "use_token_head_sf"),
         note=_PREFILL_CAUSAL_NOTE,
         waived=(("custom_mask", "causal"),),
     ),
@@ -1180,6 +1236,22 @@ def fingerprint(op: str, **dims) -> str:
     non-causal mode only (``custom_mask=True`` with ``sinks=True`` raises, and the ranges wrapper takes no ``sinks``).
     The mode precedes the members in the name (``attn-bf16-d<D>-nc-lse-<base>-...``, ``attn-bf16-d<D>-nc-sink-...``,
     ``attn-bf16-d<D>-nc-sink-lse-<base>-...``).
+    The optional ``kv_dtype`` names the KV cache format: ``torch.bfloat16`` (the default) is the bf16 class,
+    ``torch.float8_e4m3fn`` / ``torch.float8_e5m2`` the fp8-KV classes (``attn-e4m3kv-d...`` / ``attn-e5m2kv-d...``: the fp8
+    keys and values widened to bf16 exactly at every leaf, the per-tensor ``k_scale`` inside the one binary32 constant ``c =
+    fp32(sm_scale * k_scale * log2 e)``, and one ``mul.rn`` by ``v_scale`` before the single rounding) and ``torch.uint8``
+    the NVFP4-KV class (``attn-nvfp4kv-d...``: the e2m1 values times their e4m3 block scales as exact bf16 leaves, the same
+    chain); the scales' values, like the cache, are inputs. The optional ``use_token_head_sf=True`` with an fp8 ``kv_dtype``
+    names the per-(token, head)-scale classes (``attn-e4m3kv_th-d...`` / ``attn-e5m2kv_th-d...``, the wrappers'
+    ``plan(use_token_head_sf=True)``): the K and V leaves are the fp8 values widened exactly, the score of key ``j`` is
+    ``mul.rn(s_j, k_sf[j, kv_head])`` before the tile step, and the PV operand of key ``j`` is ``cvt.rn.bf16(mul.rn(p_j,
+    v_sf[j, kv_head]))`` while the row sum adds the unscaled ``p_j``; ``c`` and the epilogue are the bf16 class's. The scale
+    tensors' values, like the cache, are inputs. Every KV cache format has both mask modes: ``causal=False`` with a
+    ``kv_dtype`` names that format's non-causal class (``attn-e4m3kv-d<D>-nc-*`` and so on).
+    The LSE and sink members exist for every KV cache format: ``lse_base`` / ``sinks=True`` together with a ``kv_dtype``
+    name that format's members (``attn-<kv>-d<D>-[nc-][sink-]lse-<base>-...``, ``attn-<kv>-d<D>-[nc-]sink-...``). The LSE is
+    that of the scaled scores (the key scale is inside ``c``, or per key in the token-head-scale classes) and no value
+    scale enters it; the sink is a key of zero value, so the value scale multiplies the output after the sink's normaliser.
 
     ``trtllm_batch_decode_with_kv_cache_mla`` and ``trtllm_prefill_with_kv_cache_mla`` (sparse MLA on SM100 / SM103 /
     SM107) take the Q / KV ``dtype`` (``torch.float8_e4m3fn`` or ``torch.bfloat16``) and ``head_dim`` (576 for RoPE rows,
@@ -1206,6 +1278,10 @@ def fingerprint(op: str, **dims) -> str:
     'gemm-mxfp8-k64-kfold-...'
     >>> fingerprint("mm_fp4", N=4096, K=4096, out_dtype=torch.bfloat16, arch="sm_100")  # doctest: +SKIP
     'gemm-nvfp4-kfold-...'
+    >>> fingerprint("BatchDecodeWithPagedKVCacheWrapper", head_dim=128, kv_dtype=torch.float8_e4m3fn)  # doctest: +SKIP
+    'attn-e4m3kv-d128-...'
+    >>> fingerprint("BatchDecodeWithPagedKVCacheWrapper", head_dim=128, kv_dtype=torch.float8_e4m3fn, use_token_head_sf=True)  # doctest: +SKIP
+    'attn-e4m3kv_th-d128-...'
     >>> fingerprint("recurrent_kda")  # doctest: +SKIP
     'kda-bf16-c16-engine-...'
     >>> fingerprint("fused_moe_fp8", H=2048, I=768, top_k=8, num_experts=128)  # doctest: +SKIP

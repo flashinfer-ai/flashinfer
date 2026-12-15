@@ -16,6 +16,118 @@ _HAS_DIRECT_FP4_TO_BF16_CVT = cutlass.CUDA_VERSION.major > 13 or (
 
 
 @dsl_user_op
+def _cvt_e4m3x2_to_bf16x2(
+    scale_word: Uint32,
+    use_hi_half: bool,
+    *,
+    loc=None,
+    ip=None,
+) -> Uint32:
+    """Convert two packed E4M3 scales (low or high 16 bits) to BF16x2."""
+    extract_pair = (
+        "mov.b32 {_, scale_pair}, $1;"
+        if use_hi_half
+        else "mov.b32 {scale_pair, _}, $1;"
+    )
+    asm = f"""
+    {{
+        .reg .b16 scale_pair;
+        {extract_pair}
+        cvt.rn.bf16x2.e4m3x2 $0, scale_pair;
+    }}
+    """
+    return Uint32(
+        llvm.inline_asm(
+            Uint32.mlir_type,
+            [Uint32(scale_word).ir_value(loc=loc, ip=ip)],
+            asm,
+            "=r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _e2m1x16_with_bf16x2_scale(
+    packed_lo: Uint32,
+    packed_hi: Uint32,
+    scale_bf16x2_pair: Uint32,
+    use_hi_scale: bool,
+    *,
+    loc=None,
+    ip=None,
+) -> tuple[BFloat16, ...]:
+    """Decode one 16-value NVFP4 block using one half of a BF16x2 scale pair.
+
+    Unpacking the scale via ``{sh, sh}`` lets ptxas fold the broadcast directly
+    into ``HMUL2.BF16_V2 .H0_H0`` / ``.H1_H1`` with zero ``PRMT``/``SHF``.
+    """
+    broadcast = (
+        "mov.b32 {_, sh}, $10; mov.b32 sc, {sh, sh};"
+        if use_hi_scale
+        else "mov.b32 {sh, _}, $10; mov.b32 sc, {sh, sh};"
+    )
+    asm = f"""
+    {{
+        .reg .b8 q0, q1, q2, q3, q4, q5, q6, q7;
+        .reg .b16 sh;
+        .reg .b32 sc;
+
+        {broadcast}
+        mov.b32 {{q0, q1, q2, q3}}, $8;
+        mov.b32 {{q4, q5, q6, q7}}, $9;
+        cvt.rn.bf16x2.e2m1x2 $0, q0;
+        cvt.rn.bf16x2.e2m1x2 $1, q1;
+        cvt.rn.bf16x2.e2m1x2 $2, q2;
+        cvt.rn.bf16x2.e2m1x2 $3, q3;
+        cvt.rn.bf16x2.e2m1x2 $4, q4;
+        cvt.rn.bf16x2.e2m1x2 $5, q5;
+        cvt.rn.bf16x2.e2m1x2 $6, q6;
+        cvt.rn.bf16x2.e2m1x2 $7, q7;
+        mul.rn.bf16x2 $0, $0, sc;
+        mul.rn.bf16x2 $1, $1, sc;
+        mul.rn.bf16x2 $2, $2, sc;
+        mul.rn.bf16x2 $3, $3, sc;
+        mul.rn.bf16x2 $4, $4, sc;
+        mul.rn.bf16x2 $5, $5, sc;
+        mul.rn.bf16x2 $6, $6, sc;
+        mul.rn.bf16x2 $7, $7, sc;
+    }}
+    """
+    result = llvm.inline_asm(
+        llvm.StructType.get_literal([Uint32.mlir_type] * 8),
+        [
+            Uint32(packed_lo).ir_value(loc=loc, ip=ip),
+            Uint32(packed_hi).ir_value(loc=loc, ip=ip),
+            Uint32(scale_bf16x2_pair).ir_value(loc=loc, ip=ip),
+        ],
+        asm,
+        "=r,=r,=r,=r,=r,=r,=r,=r,r,r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    packed_type = ir.VectorType.get([8], Uint32.mlir_type, loc=loc)
+    packed_values = [
+        llvm.extractvalue(Uint32.mlir_type, result, [idx], loc=loc, ip=ip)
+        for idx in range(8)
+    ]
+    packed = vector.from_elements(packed_type, packed_values, loc=loc, ip=ip)
+    result_type = ir.VectorType.get([16], BFloat16.mlir_type, loc=loc)
+    result_vector = llvm.bitcast(result_type, packed, loc=loc, ip=ip)
+    result_values = [
+        vector.extract(result_vector, [], [idx], loc=loc, ip=ip) for idx in range(16)
+    ]
+    return tuple(BFloat16(value) for value in result_values)
+
+
+@dsl_user_op
 def e2m1x16_e4m3_to_bf16x16(
     packed_e2m1_lo: Uint32,
     packed_e2m1_hi: Uint32,
@@ -220,33 +332,57 @@ def decode_nvfp4_fragment_to_bf16(
         ]
     output_type = ir.VectorType.get([fragment_size], BFloat16.mlir_type, loc=loc)
     output_values: list[ir.Value] = []
-    for scale_idx in range(scale_count):
-        if scale_count == 2:
-            scale_bits = Uint32(
-                llvm.zext(
-                    Uint32.mlir_type,
-                    scale_bytes[scale_idx],
+    if _HAS_DIRECT_FP4_TO_BF16_CVT and scale_count >= 4:
+        for scale_idx in range(0, scale_count, 2):
+            scale_pair = _cvt_e4m3x2_to_bf16x2(
+                Uint32(scale_words[scale_idx // 4]),
+                bool((scale_idx % 4) >= 2),
+                loc=loc,
+                ip=ip,
+            )
+            for sub in range(2):
+                output_values.extend(
+                    value.ir_value(loc=loc, ip=ip)
+                    for value in _e2m1x16_with_bf16x2_scale(
+                        Uint32(packed_words[2 * (scale_idx + sub)]),
+                        Uint32(packed_words[2 * (scale_idx + sub) + 1]),
+                        scale_pair,
+                        bool(sub == 1),
+                        loc=loc,
+                        ip=ip,
+                    )
+                )
+    else:
+        for scale_idx in range(scale_count):
+            if scale_count == 2:
+                scale_bits = Uint32(
+                    llvm.zext(
+                        Uint32.mlir_type,
+                        scale_bytes[scale_idx],
+                        loc=loc,
+                        ip=ip,
+                    )
+                )
+            else:
+                scale_bits = Uint32(scale_words[scale_idx // 4])
+                if scale_idx % 4:
+                    scale_bits = scale_bits >> Uint32((scale_idx % 4) * 8)
+            output_values.extend(
+                value.ir_value(loc=loc, ip=ip)
+                for value in e2m1x16_e4m3_to_bf16x16(
+                    Uint32(packed_words[2 * scale_idx]),
+                    Uint32(packed_words[2 * scale_idx + 1]),
+                    scale_bits,
                     loc=loc,
                     ip=ip,
                 )
             )
-        else:
-            scale_bits = Uint32(scale_words[scale_idx // 4])
-            if scale_idx % 4:
-                scale_bits = scale_bits >> Uint32((scale_idx % 4) * 8)
-        output_values.extend(
-            value.ir_value(loc=loc, ip=ip)
-            for value in e2m1x16_e4m3_to_bf16x16(
-                Uint32(packed_words[2 * scale_idx]),
-                Uint32(packed_words[2 * scale_idx + 1]),
-                scale_bits,
-                loc=loc,
-                ip=ip,
-            )
-        )
 
     output = vector.from_elements(output_type, output_values, loc=loc, ip=ip)
     return cute.TensorSSA(output, (fragment_size,), cutlass.BFloat16)
 
 
-__all__ = ["decode_nvfp4_fragment_to_bf16", "e2m1x16_e4m3_to_bf16x16"]
+__all__ = [
+    "decode_nvfp4_fragment_to_bf16",
+    "e2m1x16_e4m3_to_bf16x16",
+]

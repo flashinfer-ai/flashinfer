@@ -8,7 +8,7 @@ The class's term is the native SM100 / SM103 / SM107 chunked KDA prefill (the BT
 ``lower_bound * sigmoid(exp(A_log) * (g + dt_bias))``, in-kernel beta sigmoid, fp32 state): a sequence's rows and its
 state at every multiple of 16 tokens are functions of the sequence's own inputs and its initial state. Decode computes
 row ``p`` of that prefill from the boundary state and the rows since it: the term is the replay of the partial chunk
-through the same kernel, and the step kernel of :mod:`.pool` (``include/flashinfer/kda/batch_invariant_decode.cuh``) is
+through the same kernel, and the step kernel of :mod:`.pool` (the CuTe-DSL kernel of :mod:`.step_kernel`) is
 a placement of it that keeps the earlier rows' intermediates instead of recomputing them, so decode row ``p`` is
 prefill row ``p`` bit for bit. The arithmetic of that replay (which boundary, how many rows, when a chunk commits) is
 here and stated in Lean (``lean/BIKernels/Kda.lean``, cases from :mod:`.lean_cases`).
@@ -30,11 +30,17 @@ ROUTE = "engine"
 #: The compute capabilities the class is stated and tested for: SM100 (B200), SM103 (B300) and SM107 (Rubin), which
 #: give one set of bits for the same inputs.
 KDA_ARCHS = ((10, 0), (10, 3), (10, 7))
-#: The source files that define the term: relative to the ``flashinfer`` package (the prefill kernel and the step's
-#: build flags), to its C++ include directory (the step kernel) and to its ``csrc`` directory (the step's launcher).
-TERM_SOURCES = ("kda_kernels/kda_chunked_bt16.py", "jit/kda_batch_invariant.py")
-TERM_INCLUDES = ("flashinfer/kda/batch_invariant_decode.cuh",)
-TERM_CSRC = ("kda_batch_invariant.cu",)
+#: The source files that define the term, relative to the ``flashinfer`` package: the prefill kernel, the step kernel,
+#: its floating-point primitives and inline-PTX instruction set and the shared ``.rn`` operations. No C++ source is one.
+TERM_SOURCES = (
+    "kda_kernels/kda_chunked_bt16.py",
+    "batch_invariant/kda/step_kernel.py",
+    "batch_invariant/kda/cute_ext.py",
+    "batch_invariant/kda/ptx.py",
+    "batch_invariant/fp_interface/cute.py",
+)
+TERM_INCLUDES = ()
+TERM_CSRC = ()
 #: The first fp32 values of a (slot, head) state compared by the decode step to notice a state the caller replaced.
 STAMP = 8
 #: ``log2(e)`` as the prefill kernel spells it (its gate scale is ``lower_bound * log2(e)``).
@@ -89,24 +95,34 @@ def append_split(count: int, n: int) -> Tuple[int, int, int]:
     return head, whole, n - head - whole
 
 
+def verify_split(count: int, n: int) -> Tuple[int, int]:
+    """A verify of ``n`` rows (at most a chunk) on a slot holding ``count`` open rows leaves ``(count after, saved)``:
+    ``saved`` is ``-1`` while the rows stay inside the open chunk (the boundary state and the cached rows below
+    ``count`` are untouched, the record is the count and the decay prefix), else the number of cached rows of the open
+    chunk that the rows after the boundary replace, recorded with the boundary state (``count + n - 16``, which is at
+    most ``count`` for ``n <= 16``)."""
+    over = count + n - CHUNK
+    return (count + n) % CHUNK, (-1 if over < 0 else min(over, count))
+
+
+def accepted_count(count: int, kept: int) -> int:
+    """The open rows of a slot that held ``count`` before a verify and keeps ``kept`` of its rows."""
+    return (count + kept) % CHUNK
+
+
+def accepted_commits(count: int, kept: int) -> int:
+    """The boundaries the kept rows cross: how often the settled slot's boundary state has advanced."""
+    return (count + kept) // CHUNK
+
+
 def _package_dir() -> str:
     return os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
 def source_digest() -> str:
-    from ...jit import env as jit_env
-
     h = hashlib.sha256()
-    paths = [(rel, os.path.join(_package_dir(), rel)) for rel in TERM_SOURCES]
-    paths += [
-        (rel, os.path.join(str(jit_env.FLASHINFER_INCLUDE_DIR), rel))
-        for rel in TERM_INCLUDES
-    ]
-    paths += [
-        (rel, os.path.join(str(jit_env.FLASHINFER_CSRC_DIR), rel)) for rel in TERM_CSRC
-    ]
-    for rel, path in paths:
-        with open(path, "rb") as f:
+    for rel in TERM_SOURCES:
+        with open(os.path.join(_package_dir(), rel), "rb") as f:
             h.update(rel.encode())
             h.update(f.read())
     return h.hexdigest()
@@ -125,7 +141,7 @@ def _dsl_version() -> str:
 @functools.lru_cache(maxsize=None)
 def spec_fingerprint() -> str:
     """Identifier of the class: the class constants, the digest of the sources that are the term (both kernels, the
-    step's launcher and its build flags; the kernels are hand-written, so their source is the dataflow and an edit
+    step's instruction set and its pinned operations; the kernels are hand-written, so their source is the dataflow and an edit
     renames the class) and the installed ``nvidia-cutlass-dsl`` version, which compiles the prefill kernel: the
     identifier therefore differs between environments with different DSL builds."""
     parts = [
@@ -143,6 +159,11 @@ def spec_fingerprint() -> str:
     ]
     digest = hashlib.sha256("|".join(parts).encode()).hexdigest()[:16]
     return f"kda-bf16-c16-engine-{digest}"
+
+
+def verify_cases(pairs: List[Tuple[int, int]]) -> List[Tuple[int, int, int, int]]:
+    """``(count, n, count after, saved + 1)`` per verify: the rows the Lean cases pin (``0``: nothing saved)."""
+    return [(c, n, verify_split(c, n)[0], verify_split(c, n)[1] + 1) for c, n in pairs]
 
 
 def replay_cases(positions: List[int]) -> List[Tuple[int, int, int, bool]]:

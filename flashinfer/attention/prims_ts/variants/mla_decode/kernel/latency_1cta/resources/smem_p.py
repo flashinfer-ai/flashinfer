@@ -60,6 +60,7 @@ from ...device.ops import (
 )
 from ......device.packing import pack_float4_to_fp8_e4m3
 
+from ......device.task import RESOURCE_INIT_TAKES_CAPTURED_SCHEDULE
 from .common import MlaResource
 
 # =====================================================================
@@ -188,7 +189,10 @@ class SmemPResource(MlaResource):
         captured_schedule: cutlass.Constexpr[bool] = False,
     ) -> None:
         """Initialize pipeline state and CTA-wide P-order barriers."""
-        super().initialize_runtime_state_internal(context, captured_schedule)
+        if cutlass.const_expr(RESOURCE_INIT_TAKES_CAPTURED_SCHEDULE):
+            super().initialize_runtime_state_internal(context, captured_schedule)
+        else:
+            super().initialize_runtime_state_internal(context)
         self.init_smem_state_from_context(context)
         if cutlass.const_expr(
             self.owns_order_p01_alloc

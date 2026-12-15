@@ -32,6 +32,11 @@ class _ObservedRaggedPrefillWrapper(fp.BatchPrefillWithRaggedKVCacheWrapper):
 class _ObservedDecodeWrapper(fd.BatchDecodeWithPagedKVCacheWrapper):
     def __setattr__(self, name, value):
         if self.__dict__.get("observe_writes", False):
+            # _keep_route_on_failure restores saved route fields via setattr on
+            # exception; allow identity-preserving no-op restores while still
+            # failing on any actual state mutation.
+            if name in self.__dict__ and self.__dict__[name] is value:
+                return
             raise _PlanCommitReached(name)
         super().__setattr__(name, value)
 
@@ -115,8 +120,14 @@ def _make_decode_wrapper(
         _use_cuda_graph=captured,
         _cudnn_auto=False,
         _cudnn_auto_frozen=None,
+        _use_xqa_mtp_decode=False,
+        _xqa_mtp_decode_frozen=None,
+        _cuda_graph_backend=selected
+        if captured and selected in ("fa2", "fa3")
+        else None,
         _kv_layout="HND",
         device=torch.device("cpu"),
+        _qo_indptr_buf=torch.tensor([0, 1], dtype=torch.int32),
         _paged_kv_indptr_buf=torch.tensor([0, 1], dtype=torch.int32),
         _paged_kv_indices_buf=torch.tensor([0], dtype=torch.int32),
         _paged_kv_last_page_len_buf=torch.tensor([4], dtype=torch.int32),
@@ -440,6 +451,153 @@ def test_fast_decode_plan_rejects_pos_encoding(backend, pos_encoding_mode):
         )
     assert w.__dict__.keys() == before.keys()
     assert all(w.__dict__[k] is v for k, v in before.items())
+
+
+@pytest.mark.parametrize("pos_encoding_mode", ["ALIBI", "ROPE_LLAMA"])
+def test_decode_cuda_graph_auto_freezes_fa3_and_rejects_replan_to_fa2(
+    monkeypatch, pos_encoding_mode
+):
+    seen_backends = []
+
+    class _FakeModule:
+        def plan(self, *args, **kwargs):
+            return [0]
+
+    def _fake_get_module(backend, *args):
+        seen_backends.append(backend)
+        return _FakeModule()
+
+    monkeypatch.setattr(fd, "get_compute_capability", lambda device: (9, 0))
+    monkeypatch.setattr(fd, "determine_attention_backend", lambda *a, **k: "fa3")
+    monkeypatch.setattr(fd, "get_batch_prefill_module", _fake_get_module)
+    w = _make_decode_wrapper(
+        "auto", selected="auto", use_tensor_cores=True, captured=True
+    )
+    w.__dict__["observe_writes"] = False
+    w._plan_impl(
+        torch.tensor([0, 1], dtype=torch.int32),
+        torch.tensor([7], dtype=torch.int32),
+        torch.tensor([4], dtype=torch.int32),
+        num_qo_heads=8,
+        num_kv_heads=8,
+        head_dim=64,
+        page_size=16,
+        pos_encoding_mode="NONE",
+        q_data_type=torch.float8_e4m3fn,
+        kv_data_type=torch.float8_e4m3fn,
+        o_data_type=torch.float16,
+    )
+    assert seen_backends == ["fa3"]
+    assert w._backend == "fa3"
+    assert w._cuda_graph_backend == "fa3"
+
+    # Replanning with ALIBI/ROPE_LLAMA resolves auto to fa2, which must be
+    # rejected before touching captured CUDA-graph metadata buffers.
+    monkeypatch.setattr(fd, "determine_attention_backend", lambda *a, **k: "fa2")
+    with pytest.raises(ValueError, match="CUDA graph backend 'fa3'"):
+        w._plan_impl(
+            torch.tensor([0, 1], dtype=torch.int32),
+            torch.tensor([99], dtype=torch.int32),
+            torch.tensor([12], dtype=torch.int32),
+            num_qo_heads=8,
+            num_kv_heads=8,
+            head_dim=64,
+            page_size=16,
+            pos_encoding_mode=pos_encoding_mode,
+            q_data_type=torch.float16,
+        )
+    assert w._backend == "fa3"
+    assert w._cuda_graph_backend == "fa3"
+    assert w._paged_kv_indices_buf.tolist() == [7]
+    assert w._paged_kv_last_page_len_buf.tolist() == [4]
+
+
+def test_decode_auto_replan_from_fa3_to_fa2_updates_qo_indptr_for_mtp(monkeypatch):
+    seen_backends = []
+
+    class _FakeModule:
+        def plan(self, *args, **kwargs):
+            return [0]
+
+    def _fake_get_module(backend, *args):
+        seen_backends.append(backend)
+        return _FakeModule()
+
+    monkeypatch.setattr(fd, "get_compute_capability", lambda device: (9, 0))
+    monkeypatch.setattr(fd, "get_batch_prefill_module", _fake_get_module)
+    w = _make_decode_wrapper(
+        "auto", selected="fa3", use_tensor_cores=True, captured=False
+    )
+    w.__dict__["observe_writes"] = False
+    w._plan_impl(
+        torch.tensor([0, 1], dtype=torch.int32),
+        torch.tensor([0], dtype=torch.int32),
+        torch.tensor([4], dtype=torch.int32),
+        num_qo_heads=8,
+        num_kv_heads=8,
+        head_dim=64,
+        page_size=16,
+        q_len_per_req=2,
+        pos_encoding_mode="NONE",
+        q_data_type=torch.float16,
+    )
+    assert seen_backends == ["fa2"]
+    assert w._backend == "fa2"
+    assert w._qo_indptr_buf.tolist() == [0, 2]
+
+
+def test_decode_cuda_graph_auto_q_len_per_req_updates_qo_indptr(monkeypatch):
+    seen_backends = []
+
+    class _FakeModule:
+        def plan(self, *args, **kwargs):
+            return [0]
+
+    def _fake_get_module(backend, *args):
+        seen_backends.append(backend)
+        return _FakeModule()
+
+    monkeypatch.setattr(fd, "get_compute_capability", lambda device: (9, 0))
+    monkeypatch.setattr(fd, "get_batch_prefill_module", _fake_get_module)
+    w = _make_decode_wrapper(
+        "auto", selected="fa3", use_tensor_cores=True, captured=True
+    )
+    w.__dict__["_cuda_graph_backend"] = None
+    w.__dict__["observe_writes"] = False
+    w._plan_impl(
+        torch.tensor([0, 1], dtype=torch.int32),
+        torch.tensor([0], dtype=torch.int32),
+        torch.tensor([4], dtype=torch.int32),
+        num_qo_heads=8,
+        num_kv_heads=8,
+        head_dim=64,
+        page_size=16,
+        q_len_per_req=2,
+        pos_encoding_mode="NONE",
+        q_data_type=torch.float16,
+    )
+    assert seen_backends == ["fa2"]
+    assert w._backend == "fa2"
+    assert w._cuda_graph_backend == "fa2"
+    assert w._qo_indptr_buf.tolist() == [0, 2]
+
+
+@pytest.mark.parametrize("pos_encoding_mode", [0, None, "INVALID"])
+def test_decode_batch_invariant_delegates_pos_encoding_mode(pos_encoding_mode):
+    seen = []
+
+    class _FakeBatchInvariant:
+        def refuse(self, **kwargs):
+            pass
+
+        def plan(self, **kwargs):
+            seen.append(kwargs["pos_encoding_mode"])
+
+    w = _make_decode_wrapper("auto", use_tensor_cores=True)
+    w.__dict__["_batch_invariant"] = _FakeBatchInvariant()
+    w.__dict__["observe_writes"] = False
+    _plan_decode(w, pos_encoding_mode)
+    assert seen == [pos_encoding_mode]
 
 
 def test_no_cuda_initialization():

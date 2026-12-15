@@ -34,7 +34,8 @@
         "FLASHINFER_CXX_LAUNCHER": "sccache",
         "FLASHINFER_NVCC_LAUNCHER": "sccache",
         "SCCACHE_DIR": "/home/devuser/.cache/sccache",
-        "SCCACHE_CACHE_SIZE": "20G"
+        "SCCACHE_CACHE_SIZE": "20G",
+        "FLASHINFER_SCAN_REPO_URL": "${localEnv:FLASHINFER_SCAN_REPO_URL}"
     },
     "remoteUser": "devuser"
 }

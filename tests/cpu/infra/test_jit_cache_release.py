@@ -75,14 +75,14 @@ def test_provider_release_matrices_are_explicit(cuda_config_module):
     shim_matrix = cuda_config_module.build_jit_cache_shim_matrix(config)
 
     assert "jit_cache_wheel_format" not in config
-    assert len(provider_matrix) == 42
-    assert len(shim_matrix) == 6
+    assert len(provider_matrix) == 58
+    assert len(shim_matrix) == 8
     assert all(entry["provider_tag"].startswith("sm") for entry in provider_matrix)
     assert {
         (entry["cuda_label"], entry["cpu_architecture"])
         for entry in provider_matrix
         if entry["provider_tag"] == "sm121a"
-    } == {("cu130", "aarch64"), ("cu134", "aarch64")}
+    } == {("cu130", "aarch64"), ("cu134", "aarch64"), ("cu135", "aarch64")}
     assert all(entry["provider_tag"] != "sm86" for entry in provider_matrix)
 
 

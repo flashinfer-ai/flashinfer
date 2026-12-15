@@ -27,15 +27,23 @@ import warnings
 import pytest
 import torch
 
+# Version strings are unreliable (internal builds report 0.x), so detect the
+# task-scheduling API the PrimTS kernels need instead.
 pytest.importorskip(
-    "cutlass",
-    minversion="4.7.0",
-    reason="PrimTS attention tests require nvidia-cutlass-dsl==4.7.0",
+    "cutlass.experimental.task_scheduling",
+    reason="PrimTS attention tests require nvidia-cutlass-dsl>=4.7.0",
 )
 
 import cutlass
 import cutlass.cute as cute
-from cutlass import BFloat16, Float16, Float4E2M1FN, Float8E4M3FN, Int32
+from cutlass import (
+    BFloat16,
+    Float16,
+    Float4E2M1FN,
+    Float8E4M3FN,
+    Float8E8M0FNU,
+    Int32,
+)
 from cutlass.cute.runtime import make_ptr
 from cutlass import utils as cutlass_utils
 from cutlass.experimental.task_scheduling.memory import SmemAllocation
@@ -95,8 +103,14 @@ from flashinfer.attention.prims_ts.variants.decode.kernel.schedule import (
     build_decode_gen_schedule,
 )
 from flashinfer.attention.prims_ts.variants.decode.kernel.kernel import (
+    decode_acquires_at_entry,
+    decode_defers_split_pruning,
     decode_min_blocks_per_mp,
+    q_seq_bounds_reads_memory,
     build_decode_task_manager,
+)
+from flashinfer.attention.prims_ts.variants.decode.kernel.device.q_rows import (
+    UniformQueryOffsets,
 )
 from flashinfer.attention.prims_ts.variants.decode.kernel.device.kv_tile_idx import (
     runtime_last_valid_page_idx,
@@ -110,6 +124,14 @@ from flashinfer.decode import (
     validate_q_token_kv_block_sparse_group_size as validate_prims_ts_q_token_kv_block_sparse_group_size,
 )
 from flashinfer.utils import is_sm100a_supported
+from tests.attention.test_helpers.quant_output import (
+    assert_mxfp8_matches_quantized,
+    assert_mxfp8_output,
+    mxfp8_reference_quantize,
+    swizzled_scale_rows,
+    unswizzle_mxfp8_scales,
+    written_scale_mask,
+)
 
 
 _DECODE_MODULES = (decode_package, decode_launch, decode_plan, decode_validation)
@@ -288,6 +310,185 @@ def test_q_token_kv_block_sparse_recommendation_rejects_invalid_recipe(kwargs):
         suggest_prims_ts_q_token_kv_block_sparse_group_size(
             1, 4, 2051, 12, 1, 148, **kwargs
         )
+
+
+@pytest.mark.parametrize(
+    ("batch", "seq_len_q", "num_qo_heads", "num_kv_heads"),
+    (
+        # 152 requests of 8 tokens, 16 Q heads per KV head, 152 SMs: the BF16
+        # coverage rule returns G8, 128 Q rows per KV head.
+        (152, 8, 16, 1),
+        (1, 8, 64, 1),
+        (64, 8, 12, 1),
+        (16, 3, 96, 2),
+        (2, 8, 8, 1),
+    ),
+)
+def test_q_token_kv_block_sparse_recommendation_for_fp8_kv_is_accepted_by_planning(
+    monkeypatch, batch: int, seq_len_q: int, num_qo_heads: int, num_kv_heads: int
+) -> None:
+    """The group suggested for BF16 Q over E4M3 K/V is one planning accepts."""
+    _mock_decode_hardware(monkeypatch)
+    heads_q_per_kv = num_qo_heads // num_kv_heads
+
+    group = suggest_prims_ts_q_token_kv_block_sparse_group_size(
+        batch,
+        seq_len_q,
+        2048,
+        num_qo_heads,
+        num_kv_heads,
+        152,
+        kv_dtype=torch.float8_e4m3fn,
+    )
+
+    assert 1 <= group <= min(8, seq_len_q)
+    assert group * heads_q_per_kv <= 64
+    spec = _resolve_q_token_kv_block_sparse_policy_for_test(
+        monkeypatch,
+        batch_size=batch,
+        num_qo_heads=num_qo_heads,
+        num_kv_heads=num_kv_heads,
+        group_size=group,
+        max_kv_len=2048,
+        kv_dtype="float8_e4m3fn",
+    )
+    assert spec.config.use_keeps_mma_ab
+    assert spec.config.tile_size_q == 64
+
+
+def test_q_token_kv_block_sparse_recommendation_for_fp8_kv_stays_within_64_q_rows(
+    monkeypatch,
+) -> None:
+    """Without ``kv_dtype`` the BF16 rule suggests a group E4M3 K/V refuses."""
+    _mock_decode_hardware(monkeypatch)
+    arguments = (152, 8, 2048, 16, 1, 152)
+
+    bf16_group = suggest_prims_ts_q_token_kv_block_sparse_group_size(*arguments)
+    fp8_kv_group = suggest_prims_ts_q_token_kv_block_sparse_group_size(
+        *arguments, kv_dtype=torch.float8_e4m3fn
+    )
+
+    assert bf16_group == 8
+    assert fp8_kv_group == 4
+    assert bf16_group == suggest_prims_ts_q_token_kv_block_sparse_group_size(
+        *arguments, kv_dtype=torch.bfloat16
+    )
+    with pytest.raises(ValueError, match="at most 64 Q rows per KV head"):
+        _resolve_q_token_kv_block_sparse_policy_for_test(
+            monkeypatch,
+            batch_size=152,
+            num_qo_heads=16,
+            group_size=bf16_group,
+            max_kv_len=2048,
+            kv_dtype="float8_e4m3fn",
+        )
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    (
+        pytest.param(
+            {"kv_dtype": torch.float8_e4m3fn, "head_dim": 128},
+            "only with head_dim=256, fixed queries",
+            id="fp8-kv-d128",
+        ),
+        pytest.param(
+            {"kv_dtype": torch.float8_e4m3fn, "packed_query": True},
+            "got head_dim=256, packed queries",
+            id="fp8-kv-packed",
+        ),
+        pytest.param(
+            {"kv_dtype": torch.float8_e4m3fn, "num_qo_heads": 65},
+            "65 Q heads per KV head",
+            id="fp8-kv-65-heads",
+        ),
+        pytest.param(
+            {"kv_dtype": torch.float8_e4m3fn, "q_dtype": torch.float16},
+            "kv_dtype must be None, q_dtype, or float8_e4m3fn with bfloat16",
+            id="fp16-q-fp8-kv",
+        ),
+        pytest.param(
+            {"kv_dtype": torch.bfloat16, "q_dtype": torch.float8_e4m3fn},
+            "kv_dtype must be None, q_dtype, or float8_e4m3fn with bfloat16",
+            id="fp8-q-bf16-kv",
+        ),
+        pytest.param(
+            {"kv_dtype": torch.float8_e4m3fn, "nvfp4_kv": True},
+            "kv_dtype must be None with nvfp4_kv=True",
+            id="fp8-kv-with-nvfp4",
+        ),
+        pytest.param(
+            {"kv_dtype": torch.bfloat16, "nvfp4_kv": True},
+            "kv_dtype must be None with nvfp4_kv=True",
+            id="bf16-kv-with-nvfp4",
+        ),
+        pytest.param(
+            {"kv_dtype": torch.uint8, "nvfp4_kv": True},
+            "kv_dtype must be None with nvfp4_kv=True",
+            id="uint8-kv-with-nvfp4",
+        ),
+        pytest.param(
+            {"kv_dtype": torch.uint8},
+            "kv_dtype must be None, q_dtype, or float8_e4m3fn with bfloat16",
+            id="uint8-kv",
+        ),
+        pytest.param(
+            {"kv_dtype": "float8_e4m3fn"},
+            "kv_dtype must be None, q_dtype, or float8_e4m3fn with bfloat16",
+            id="kv-dtype-string",
+        ),
+    ),
+)
+def test_q_token_kv_block_sparse_recommendation_rejects_unplannable_kv_dtype(
+    kwargs: dict[str, object], message: str
+) -> None:
+    arguments: dict[str, object] = {"num_qo_heads": 12, **kwargs}
+    num_qo_heads = arguments.pop("num_qo_heads")
+    with pytest.raises(ValueError, match=message):
+        suggest_prims_ts_q_token_kv_block_sparse_group_size(
+            8, 4, 2048, num_qo_heads, 1, 152, **arguments
+        )
+
+
+@pytest.mark.parametrize("head_dim", (128, 256))
+@pytest.mark.parametrize(
+    "q_dtype", (torch.float16, torch.bfloat16, torch.float8_e4m3fn)
+)
+def test_q_token_kv_block_sparse_recommendation_takes_kv_dtype_equal_to_q_dtype_as_default(
+    q_dtype: torch.dtype, head_dim: int
+) -> None:
+    """``kv_dtype=q_dtype`` gives the ``kv_dtype=None`` suggestion for every Q dtype."""
+    arguments = (152, 8, 2048, 16, 1, 152)
+    assert suggest_prims_ts_q_token_kv_block_sparse_group_size(
+        *arguments, head_dim=head_dim, q_dtype=q_dtype, kv_dtype=q_dtype
+    ) == suggest_prims_ts_q_token_kv_block_sparse_group_size(
+        *arguments, head_dim=head_dim, q_dtype=q_dtype
+    )
+
+
+def test_q_token_kv_block_sparse_latency_rule_honours_max_tile_size_q() -> None:
+    """The NVFP4 latency rule keeps every candidate within ``max_tile_size_q``."""
+    from flashinfer.attention.prims_ts.variants.q_token_kv_block_sparse_metadata.selection import (
+        suggest_sparse_group,
+    )
+
+    arguments = dict(
+        batch_size=1,
+        seq_len_q=4096,
+        selected_kv_tokens=2051,
+        heads_q_per_kv=16,
+        num_kv_heads=1,
+        multi_processor_count=152,
+        head_dim=256,
+        q_dtype_key="bfloat16",
+        split_kv=True,
+        nvfp4_kv=True,
+        kv_tokens=4096,
+        packed_query=True,
+    )
+    # 16 Q rows per KV head leave room for one query token only.
+    assert suggest_sparse_group(**arguments) > 1
+    assert suggest_sparse_group(**arguments, max_tile_size_q=16) == 1
 
 
 @pytest.mark.parametrize(
@@ -1665,6 +1866,7 @@ def _plan_case(
     kv_scale_factors=None,
     dynamic_kv: bool = True,
     lse_mode: str = "none",
+    out_scale_dtype: Optional[torch.dtype] = None,
 ):
     wrapper = BatchDecodePagedTSWrapper(kv_layout="HND")
     seq_len_q = 1 if case.q.ndim == 3 else int(case.q.shape[1])
@@ -1690,6 +1892,7 @@ def _plan_case(
         k_dtype=case.k_cache.dtype,
         v_dtype=case.v_cache.dtype,
         out_dtype=case.out_dtype,
+        out_scale_dtype=out_scale_dtype,
         mask_type=case.mask_type,
         window_left=case.window_left,
         max_q_len=seq_len_q if max_q_len is None else max_q_len,
@@ -2733,7 +2936,12 @@ def test_attention_ts_decode_wrapper_has_compile_oriented_contract() -> None:
         "workspace_buffer",
         "max_kv_len",
         "validate",
+        "out_scale",
+        "enable_pdl",
     )
+    one_shot_parameters = inspect.signature(batch_decode_with_paged_kv_cache).parameters
+    assert one_shot_parameters["out_scale"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert one_shot_parameters["out_scale"].default is None
     assert tuple(inspect.signature(BatchDecodePagedTSWrapper.__init__).parameters) == (
         "self",
         "kv_layout",
@@ -2766,7 +2974,12 @@ def test_attention_ts_decode_wrapper_has_compile_oriented_contract() -> None:
         "initialize_workspace",
         "softmax_scale",
         "output_scale",
+        "out_scale_dtype",
+        "enable_pdl",
     )
+    plan_parameters = inspect.signature(BatchDecodePagedTSWrapper.plan).parameters
+    assert plan_parameters["out_scale_dtype"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert plan_parameters["out_scale_dtype"].default is None
     run_parameters = inspect.signature(BatchDecodePagedTSWrapper.run).parameters
     assert tuple(run_parameters) == (
         "self",
@@ -2781,11 +2994,14 @@ def test_attention_ts_decode_wrapper_has_compile_oriented_contract() -> None:
         "max_q_len",
         "max_kv_len",
         "out",
+        "out_scale",
         "lse",
         "return_lse",
         "attention_sinks",
         "validate",
     )
+    assert run_parameters["out_scale"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert run_parameters["out_scale"].default is None
     assert run_parameters["validate"].kind is inspect.Parameter.KEYWORD_ONLY
     assert run_parameters["validate"].default is True
 
@@ -2804,7 +3020,6 @@ _FORBIDDEN_DECODE_TUNING_PARAMETERS = frozenset(
         "autotuner",
         "config",
         "enable_clc",
-        "enable_pdl",
         "fixed_split_size",
         "groups_tokens_heads_q",
         "kv_stages",
@@ -2871,6 +3086,11 @@ def test_attention_ts_decode_public_surfaces_have_no_internal_tuning_knobs() -> 
                 assert parameter.default is True
                 assert parameter.annotation in (bool, "bool")
                 continue
+            if parameter.name == "enable_pdl":
+                # The FlashInfer-wide PDL switch, resolved at planning.
+                assert parameter.kind is inspect.Parameter.KEYWORD_ONLY
+                assert parameter.default is None
+                continue
             if parameter.kind is inspect.Parameter.VAR_KEYWORD:
                 violations.append(f"{surface.__qualname__}.**{parameter.name}")
                 continue
@@ -2893,6 +3113,202 @@ def test_attention_ts_decode_public_surfaces_have_no_internal_tuning_knobs() -> 
                 violations.append(f"{surface.__qualname__}.{parameter.name}")
 
     assert violations == []
+
+
+@pytest.mark.parametrize(
+    ("split_kv_mode", "num_heads_q", "persistent", "expected_pdl"),
+    (
+        ("disabled", 8, False, True),
+        ("disabled", 8, True, True),
+        ("gmem_reduction_with_separate_kernel", 16, False, True),
+        ("gmem_reduction", 8, False, False),
+        ("cluster_smem_reduction", 8, False, False),
+    ),
+)
+def test_attention_ts_decode_pdl_never_changes_the_launch(
+    split_kv_mode: str, num_heads_q: int, persistent: bool, expected_pdl: bool
+) -> None:
+    """PDL is resolved after launch selection and only where it is supported."""
+
+    def make(use_pdl: bool):
+        args = {"fixed_seqlen": True, "use_pdl": use_pdl}
+        if persistent:
+            args["use_persistent_scheduler"] = True
+        splits_kv = 1 if split_kv_mode == "disabled" else 4
+        return make_decode_config(
+            headdim=128,
+            args=args,
+            seq_len_q=1,
+            seq_len_kv=8192,
+            batch_size=1,
+            num_heads_q=num_heads_q,
+            num_heads_kv=1,
+            q_dtype=BFloat16,
+            k_dtype=BFloat16,
+            v_dtype=BFloat16,
+            o_dtype=BFloat16,
+            qkv_layout="pagedKv",
+            num_tokens_per_page=32,
+            split_kv_mode=split_kv_mode,
+            splits_kv=splits_kv,
+            max_splits_kv=splits_kv if splits_kv > 1 else None,
+            mask_type="dense",
+            auto_tuner=False,
+        )
+
+    without_pdl = make(False)
+    with_pdl = make(True)
+    assert not without_pdl.use_pdl
+    assert with_pdl.use_pdl is expected_pdl
+    assert with_pdl.supports_pdl is expected_pdl
+    assert replace(with_pdl, use_pdl=False) == without_pdl
+
+
+@pytest.mark.parametrize(
+    ("batch_size", "num_heads_q", "seq_len_q", "seq_len_kv", "launch", "expected_pdl"),
+    (
+        (1, 64, 1, 8192, "separate_reducer", True),
+        (1, 8, 2, 65536, "fused_reducer", False),
+        (1, 8, 1, 8192, "cluster", False),
+        # Split-KV clears the persistent scheduler, so automatic persistence
+        # is a direct launch.
+        (256, 8, 1, 8192, "persistent", True),
+    ),
+    ids=("separate_reducer", "fused_reducer", "cluster", "persistent"),
+)
+def test_attention_ts_decode_pdl_never_changes_the_auto_launch(
+    monkeypatch: pytest.MonkeyPatch,
+    batch_size: int,
+    num_heads_q: int,
+    seq_len_q: int,
+    seq_len_kv: int,
+    launch: str,
+    expected_pdl: bool,
+) -> None:
+    """Automatic selection resolves the same launch with and without PDL."""
+    from contextlib import nullcontext
+
+    _mock_decode_hardware(monkeypatch)
+    monkeypatch.setattr(torch.cuda, "device", lambda *_args, **_kwargs: nullcontext())
+    _patch_decode_config(
+        monkeypatch,
+        "get_max_active_clusters_for_cluster_size",
+        lambda cluster_size: 152 // cluster_size,
+    )
+
+    def resolve(use_pdl: bool):
+        return resolve_decode_launch_spec.__wrapped__(
+            0,
+            batch_size,
+            num_heads_q,
+            1,
+            128,
+            32,
+            seq_len_kv,
+            seq_len_q,
+            "bfloat16",
+            "bfloat16",
+            "bfloat16",
+            "bfloat16",
+            "HND",
+            "dense",
+            False,
+            -1,
+            use_pdl=use_pdl,
+        )
+
+    without_pdl = resolve(False)
+    with_pdl = resolve(True)
+    cfg = with_pdl.config
+    if not cfg.use_split_kv:
+        selected = "persistent" if cfg.use_persistent_scheduler else "direct"
+    elif cfg.use_cluster_smem_reduction:
+        selected = "cluster"
+    elif cfg.use_separate_reduction_kernel:
+        selected = "separate_reducer"
+    else:
+        selected = "fused_reducer"
+    assert selected == launch
+    assert not without_pdl.config.use_pdl
+    assert cfg.use_pdl is expected_pdl
+    assert cfg.supports_pdl is expected_pdl
+    assert replace(with_pdl, config=replace(cfg, use_pdl=False)) == without_pdl
+
+
+_STATIC_SPLIT = {"use_split_kv": True, "splits_kv": 4, "max_splits_kv": 4}
+
+
+@pytest.mark.parametrize(
+    ("launch_args", "expected_pdl"),
+    (
+        ({}, True),
+        ({"use_persistent_scheduler": True}, True),
+        ({**_STATIC_SPLIT, "use_separate_reduction_kernel": True}, True),
+        (_STATIC_SPLIT, False),
+        ({**_STATIC_SPLIT, "use_cluster_smem_reduction": True}, False),
+    ),
+    ids=("direct", "persistent", "separate_reducer", "fused_reducer", "cluster"),
+)
+def test_attention_ts_decode_static_config_resolves_pdl(
+    monkeypatch: pytest.MonkeyPatch,
+    launch_args: dict[str, object],
+    expected_pdl: bool,
+) -> None:
+    """The shape-less constructor applies the same effective PDL rule, and a
+    requested PDL that the launch cannot keep is logged at debug level."""
+    from flashinfer.jit import core as jit_core
+
+    messages: list[str] = []
+    monkeypatch.setattr(
+        jit_core.logger, "debug", lambda msg, *args: messages.append(str(msg))
+    )
+
+    without_pdl = make_decode_config(headdim=128, args={**launch_args})
+    assert not any("without PDL" in message for message in messages)
+    with_pdl = make_decode_config(headdim=128, args={**launch_args, "use_pdl": True})
+    assert not without_pdl.use_pdl
+    assert with_pdl.supports_pdl is expected_pdl
+    assert with_pdl.use_pdl is expected_pdl
+    assert replace(with_pdl, use_pdl=False) == without_pdl
+    assert any("without PDL" in message for message in messages) is not expected_pdl
+
+
+def test_attention_ts_decode_entry_acquire_follows_query_offset_reads() -> None:
+    """A PDL decode CTA acquires at entry only before its tile predicate loads
+    query offsets or Q-tile-pruning KV lengths; a split launch that skips that
+    acquire prunes its runtime split prefix after the later one."""
+
+    offsets = make_ptr(Int32, 16, cute.AddressSpace.gmem, assumed_align=4)
+    uniform = UniformQueryOffsets(4)
+    packed = FmhaDecodeConfig(use_variable_seqlens_q=True)
+    assert q_seq_bounds_reads_memory(packed, offsets)
+    assert not q_seq_bounds_reads_memory(packed, uniform)
+    assert not q_seq_bounds_reads_memory(FmhaDecodeConfig(), offsets)
+
+    pdl = FmhaDecodeConfig(use_variable_seqlens_q=True, use_pdl=True)
+    assert decode_acquires_at_entry(pdl, offsets, False)
+    assert decode_acquires_at_entry(pdl, uniform, True)
+    # Uniform query offsets and no KV-length tile pruning (static lengths, or
+    # the QToken route): nothing to read before resource setup, so the acquire
+    # waits until after it.
+    assert not decode_acquires_at_entry(pdl, uniform, False)
+    assert not decode_acquires_at_entry(packed, offsets, True)
+
+    split = FmhaDecodeConfig(use_pdl=True, use_split_kv=True)
+    packed_split = FmhaDecodeConfig(
+        use_variable_seqlens_q=True, use_pdl=True, use_split_kv=True
+    )
+    # Runtime KV lengths without an entry acquire: prune after the acquire.
+    assert decode_defers_split_pruning(split, uniform, False, True)
+    # An entry acquire (pruning KV lengths or packed offsets) already covers it.
+    assert not decode_defers_split_pruning(split, uniform, True, True)
+    assert not decode_defers_split_pruning(packed_split, offsets, False, True)
+    # Static KV lengths, no split, or no PDL: nothing to defer.
+    assert not decode_defers_split_pruning(split, uniform, False, False)
+    assert not decode_defers_split_pruning(pdl, uniform, False, True)
+    assert not decode_defers_split_pruning(
+        FmhaDecodeConfig(use_split_kv=True), uniform, False, True
+    )
 
 
 def test_attention_ts_decode_bound_wrapper_trace_uses_plan_state():
@@ -3264,6 +3680,7 @@ def test_attention_ts_decode_prepared_dynamic_block_table_eager_and_graph() -> N
     assert (
         plan.run(
             dynamic_q,
+            packed_cache,
             out=eager_out,
             softmax_scale=case.softmax_scale,
             output_scale=case.output_scale,
@@ -3278,6 +3695,7 @@ def test_attention_ts_decode_prepared_dynamic_block_table_eager_and_graph() -> N
     with torch.cuda.graph(graph):
         captured = plan.run(
             dynamic_q,
+            packed_cache,
             out=graph_out,
             softmax_scale=case.softmax_scale,
             output_scale=case.output_scale,
@@ -3291,6 +3709,7 @@ def test_attention_ts_decode_prepared_dynamic_block_table_eager_and_graph() -> N
     with pytest.raises(ValueError, match="query must preserve"):
         plan.run(
             dynamic_q[:4],
+            packed_cache,
             out=graph_out,
             softmax_scale=case.softmax_scale,
             output_scale=case.output_scale,
@@ -3603,6 +4022,7 @@ def test_attention_ts_decode_grouped_keeps_split_reduction(
         )
         result = plan.run(
             case.q,
+            packed_cache,
             out=prepared_output,
             softmax_scale=case.softmax_scale,
             output_scale=case.output_scale,
@@ -3805,6 +4225,7 @@ def test_attention_ts_decode_q4_keeps_kv128_d256_page_membership(
         )
         plan.run(
             case.q,
+            packed_cache,
             out=prepared_output,
             softmax_scale=case.softmax_scale,
             output_scale=case.output_scale,
@@ -4833,7 +5254,9 @@ def _check_workspace_and_graph(
     def run_plan():
         return plan.run(
             case.q,
+            case.paged_kv_cache,
             out=explicit_out,
+            kv_scale_factors=kv_scale_factors,
             softmax_scale=case.softmax_scale,
             output_scale=case.output_scale,
         )
@@ -5308,11 +5731,13 @@ def test_attention_ts_decode_one_shot_forwards_split_kv(
         workspace_buffer=None if workspace_mode == "owned" else workspace,
         max_kv_len=32,
         validate=workspace_mode != "trusted",
+        enable_pdl=False,
     )
 
     assert output is wrapper.run.return_value
     wrapper.plan.assert_called_once()
     assert wrapper.plan.call_args.kwargs["head_dim"] == 64
+    assert wrapper.plan.call_args.kwargs["enable_pdl"] is False
     assert wrapper.run.call_args.kwargs["kv_scale_factors"] is kv_scale_factors
     assert wrapper.plan.call_args.kwargs["split_kv"] is split_kv
     assert wrapper.plan.call_args.kwargs["k_dtype"] is cache.dtype
@@ -5357,6 +5782,7 @@ def test_attention_ts_decode_run_validate_false_skips_explicit_checks(
             "output_scale": 1.0,
             "planned_seq_lens_kv_host": None,
             "planned_seq_lens_kv_device": None,
+            "out_scale_dtype": None,
         },
     )()
     runtime = object()
@@ -6546,6 +6972,7 @@ def _resolve_q_token_kv_block_sparse_policy_for_test(
     max_kv_len: int = 2051,
     qkv_dtype: str = "bfloat16",
     out_dtype: str = "bfloat16",
+    kv_dtype: str | None = None,
     packed_query: bool = False,
     head_dim: int = 256,
     page_size: int = 4,
@@ -6553,10 +6980,16 @@ def _resolve_q_token_kv_block_sparse_policy_for_test(
     window_left: int = -1,
     split_kv: bool = True,
 ):
-    """Resolve QToken-KvBlock-Sparse-Attention policy without requiring a CUDA device in host tests."""
+    """Resolve QToken-KvBlock-Sparse-Attention policy without requiring a CUDA device in host tests.
+
+    ``kv_dtype`` overrides the K/V storage dtype key (``qkv_dtype`` names Q
+    and, by default, K/V).
+    """
 
     from contextlib import nullcontext
 
+    if kv_dtype is None:
+        kv_dtype = qkv_dtype
     _patch_decode_config(
         monkeypatch,
         "get_max_active_clusters_for_cluster_size",
@@ -6575,8 +7008,8 @@ def _resolve_q_token_kv_block_sparse_policy_for_test(
             max_kv_len,
             group_size,
             qkv_dtype,
-            qkv_dtype,
-            qkv_dtype,
+            kv_dtype,
+            kv_dtype,
             out_dtype,
             "HND",
             mask_type,
@@ -6704,6 +7137,54 @@ def test_attention_ts_decode_q_token_kv_block_sparse_policy_is_structural(
             "matching output",
             id="mismatched-output-dtype",
         ),
+        pytest.param(
+            {
+                "qkv_dtype": "float16",
+                "kv_dtype": "float8_e4m3fn",
+                "out_dtype": "float16",
+            },
+            "BF16 Q with FP8 E4M3 K/V",
+            id="fp16-q-fp8-kv",
+        ),
+        pytest.param(
+            {
+                "qkv_dtype": "bfloat16",
+                "kv_dtype": "float8_e4m3fn",
+                "out_dtype": "float16",
+            },
+            "BF16 Q with FP8 E4M3 K/V",
+            id="bf16-q-fp8-kv-fp16-out",
+        ),
+        pytest.param(
+            {"qkv_dtype": "float8_e4m3fn", "kv_dtype": "bfloat16"},
+            "BF16 Q with FP8 E4M3 K/V",
+            id="fp8-q-bf16-kv",
+        ),
+        pytest.param(
+            {"qkv_dtype": "bfloat16", "kv_dtype": "float8_e4m3fn", "head_dim": 128},
+            "only with head_dim=256",
+            id="fp8-kv-d128",
+        ),
+        pytest.param(
+            {
+                "qkv_dtype": "bfloat16",
+                "kv_dtype": "float8_e4m3fn",
+                "packed_query": True,
+            },
+            "only for fixed queries with at most 64 Q rows",
+            id="fp8-kv-packed",
+        ),
+        pytest.param(
+            {
+                "qkv_dtype": "bfloat16",
+                "kv_dtype": "float8_e4m3fn",
+                "num_qo_heads": 65,
+                "num_kv_heads": 1,
+                "group_size": 1,
+            },
+            "at most 64 Q rows per KV head",
+            id="fp8-kv-65-rows",
+        ),
     ),
 )
 def test_attention_ts_decode_q_token_kv_block_sparse_rejects_unsupported_contracts(
@@ -6716,6 +7197,76 @@ def test_attention_ts_decode_q_token_kv_block_sparse_rejects_unsupported_contrac
 
     with pytest.raises(ValueError, match=message):
         _resolve_q_token_kv_block_sparse_policy_for_test(monkeypatch, **overrides)
+
+
+@pytest.mark.parametrize(
+    (
+        "batch_size",
+        "num_qo_heads",
+        "num_kv_heads",
+        "expected_splits",
+        "expected_persistent",
+    ),
+    (
+        (64, 3, 1, 2, False),
+        (128, 12, 1, 1, False),
+        (256, 6, 1, 1, True),
+        (64, 24, 2, 1, False),
+        # 32 and 64 Q rows per KV head fill the Q64 tile; 65 and more are refused.
+        (16, 32, 1, 9, False),
+        (8, 64, 1, 16, False),
+    ),
+)
+def test_attention_ts_decode_q_token_kv_block_sparse_fp8_kv_bf16_q_takes_keeps_transform(
+    monkeypatch,
+    batch_size: int,
+    num_qo_heads: int,
+    num_kv_heads: int,
+    expected_splits: int,
+    expected_persistent: bool,
+) -> None:
+    """BF16 Q over E4M3 K/V resolves to the one-instance Keeps band transform.
+
+    The raw E4M3 ring stages 128-channel bands (16 KB), TransformKvTask expands
+    each into one BF16 D128-band ring stage, and both MMAs run BF16 with FP32
+    accumulation (the BF16 route's arithmetic on the exactly expanded cache).
+    """
+    _mock_decode_hardware(monkeypatch)
+
+    spec = _resolve_q_token_kv_block_sparse_policy_for_test(
+        monkeypatch,
+        batch_size=batch_size,
+        num_qo_heads=num_qo_heads,
+        num_kv_heads=num_kv_heads,
+        group_size=1,
+        max_kv_len=2051,
+        qkv_dtype="bfloat16",
+        kv_dtype="float8_e4m3fn",
+        out_dtype="bfloat16",
+        page_size=4,
+        split_kv=True,
+    )
+    cfg = spec.config
+    assert cfg.use_q_token_kv_block_sparse_route and cfg.use_keeps_mma_ab
+    assert cfg.tile_size_q == 64 and cfg.tile_size_kv == 128
+    assert cfg.num_insts_kv == 1 and cfg.o_stages == 1
+    assert cfg.use_transform_kv and cfg.use_fp8_kv and not cfg.use_nvfp4_kv
+    assert cfg.uses_keeps_transformed_kv and not cfg.store_transformed_kv_in_tmem
+    assert not cfg.uses_nvfp4_raw_register_capture
+    assert cfg.qk_dtype == cfg.pv_dtype == cutlass.BFloat16
+    assert cfg.head_dim_per_stage_kv == 128 and cfg.raw_kv_head_dim_stage == 128
+    assert cfg.num_raw_kv_head_dim_stages == cfg.num_head_dim_stages_kv == 2
+    assert cfg.smem_kv_tile_bytes == 128 * 128
+    assert cfg.smem_transformed_kv_tile_bytes == 128 * 128 * 2
+    assert cfg.transformed_kv_stages == 2 and cfg.kv_stages == 3
+    assert cfg.transform_kv_warp_idx == 16 and cfg.transform_kv_num_warps == 8
+    assert cfg.load_warp_idx == 8 and cfg.load_num_warps == 4
+    assert cfg.splits_kv == expected_splits
+    assert cfg.use_persistent_scheduler is expected_persistent
+    # The rings have the plain BF16 D128-band Keeps geometry.
+    ring_cfg = cfg.keeps_transformed_kv_ring_cfg
+    assert ring_cfg.k_dtype == ring_cfg.v_dtype == cutlass.BFloat16
+    assert ring_cfg.smem_k_tile_bytes == 128 * 128 * 2
 
 
 def test_attention_ts_decode_fixed_storage_subpages_do_not_infer_q_token_kv_block_sparse(
@@ -6879,8 +7430,31 @@ def test_attention_ts_decode_split_workspace_is_plan_invariant(monkeypatch) -> N
                         128,
                     )
                 specs.append(spec)
-        # FP8 page-4 subpage plans always split with the separate reducer.
-        # At batch 160 / Hkv 2, their 320 counters exceed the reserve but still plan.
+        # FP8 page-4 subpage plans always split with the separate reducer;
+        # standalone reducers never touch split_kv_counter, so batch 160 / Hkv 2
+        # keeps counter_shape=(1, 1, 1) and the same tail layout as other plans.
+        fp8_subpage_spec = decode_launch.resolve_decode_launch_spec(
+            0,
+            160,
+            16,
+            2,
+            128,
+            4,
+            4096,
+            1,
+            "float8_e4m3fn",
+            "float8_e4m3fn",
+            "float8_e4m3fn",
+            "bfloat16",
+            "HND",
+            "causal",
+            False,
+            -1,
+            16,
+        )
+        assert fp8_subpage_spec.config.use_separate_reduction_kernel
+        assert fp8_subpage_spec.scratch_shapes[2] == (1, 1, 1)
+        specs.append(fp8_subpage_spec)
         assert (
             decode_module.get_prims_ts_batch_decode_workspace_size(
                 batch_size=160,
@@ -6909,22 +7483,43 @@ def test_attention_ts_decode_split_workspace_is_plan_invariant(monkeypatch) -> N
     layouts = [
         decode_launch.make_decode_workspace_layout(
             spec.scratch_shapes,
-            torch.float16,
+            torch.bfloat16 if spec is fp8_subpage_spec else torch.float16,
             use_separate_reduction_kernel=spec.config.use_separate_reduction_kernel,
             use_split_kv=spec.config.use_split_kv,
             scratch_reserve=spec.scratch_reserve,
         )
         for spec in specs
     ]
-    buffer = torch.zeros(
-        max(layout.total_bytes for layout in layouts), dtype=torch.uint8
+    buffer = torch.full(
+        (max(layout.total_bytes for layout in layouts),), 0x5A, dtype=torch.uint8
     )
     views = [decode_launch.bind_decode_workspace(buffer, layout) for layout in layouts]
+    assert len({view.cu_seqlens_q.data_ptr() for view in views}) == 1
+    assert len({view.attention_sinks.data_ptr() for view in views}) == 1
     assert len({view.split_kv_counter.data_ptr() for view in views}) == 1
+    assert len({view.route_order_counter.data_ptr() for view in views}) == 1
+    state_slices = [
+        decode_launch.decode_workspace_state_slice(buffer, layout) for layout in layouts
+    ]
+    assert len({(s.data_ptr(), s.numel()) for s in state_slices}) == 1
+    state_slices[0].zero_()
+    for view in views:
+        for state_tensor in (
+            view.cu_seqlens_q,
+            view.attention_sinks,
+            view.split_kv_counter,
+            view.route_order_counter,
+        ):
+            assert not torch.any(state_tensor)
     state_begin = min(
         tensor.data_ptr()
         for view in views
-        for tensor in (view.split_kv_counter, view.cu_seqlens_q, view.attention_sinks)
+        for tensor in (
+            view.split_kv_counter,
+            view.cu_seqlens_q,
+            view.attention_sinks,
+            view.route_order_counter,
+        )
     )
     for view in views:
         for partial in (view.partial_o, view.partial_stats):
@@ -10659,11 +11254,14 @@ def test_decode_global_scales_graph_and_prepared(monkeypatch):
         )
         prepared_graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(prepared_graph):
-            prepared.run(q, out=out, validate=False)
+            prepared.run(q, (k, v), out=out, validate=False)
         for scale in scales.values():
             scale.mul_(0.5)
         prepared_graph.replay()
         check(0.09375, 0.5625)
+        # The checked run rejects per-run K/V that differ from the prepared ones.
+        with pytest.raises(ValueError, match="prepared dtype"):
+            prepared.run(q, (k, v.half()), out=out)
     finally:
         resolve_decode_launch_spec.cache_clear()
 
@@ -11321,3 +11919,540 @@ def test_attention_ts_decode_fp8_q128_streamed_swaps_causal(
     )
     assert policy["mma_variant"] == "swaps_mma_ab"
     assert (policy["tile_size_q"], policy["num_insts_kv"]) == (128, 1)
+
+
+# ---------------------------------------------------------------------------
+# MXFP8 output
+# ---------------------------------------------------------------------------
+
+_E8M0 = torch.float8_e8m0fnu
+
+
+def _mxfp8_carrier(qkv_dtype: torch.dtype) -> torch.dtype:
+    """The 16-bit output plan that an MXFP8-output plan shares."""
+    return torch.float16 if qkv_dtype == torch.float16 else torch.bfloat16
+
+
+def _mxfp8_relative_l2(qkv_dtype: torch.dtype) -> float:
+    return 0.1 if qkv_dtype == _FP8 else 0.05
+
+
+@pytest.mark.parametrize(
+    (
+        "case_kwargs",
+        "expected_policy",
+        "correction_pattern",
+        "exercise_all_paths",
+    ),
+    _FMHA_CASES,
+)
+@_REQUIRES_PRIMTS_GPU
+def test_attention_ts_decode_mxfp8_output(
+    case_kwargs,
+    expected_policy,
+    correction_pattern,
+    exercise_all_paths,
+):
+    """MXFP8 output keeps its 16-bit plan and quantizes every final store.
+
+    The rows cover Swaps and Keeps tiles, KV256, direct and CLC launches, and
+    the fused, cluster and standalone split-KV reducers.
+    """
+    del correction_pattern, exercise_all_paths
+    carrier = _mxfp8_carrier(case_kwargs["qkv_dtype"])
+    case = _make_decode_case(device="cuda", **{**case_kwargs, "out_dtype": carrier})
+    max_kv_len = max(case_kwargs["kv_lens"])
+    outputs = {}
+    policies = {}
+    for out_dtype, out_scale_dtype in ((carrier, None), (_FP8, _E8M0)):
+        wrapper = _plan_case(
+            replace(case, out_dtype=out_dtype),
+            max_kv_len=max_kv_len,
+            out_scale_dtype=out_scale_dtype,
+        )
+        policies[out_scale_dtype] = dict(wrapper.policy)
+        outputs[out_scale_dtype] = _run_case(wrapper, case)
+    assert policies[_E8M0] == policies[None]
+    # The expected policies belong to each case's own output dtype. MXFP8
+    # plans its 16-bit carrier, which can select differently (an FP8- or
+    # FP16-output case under a BF16 carrier), so the exact B200 policy
+    # applies only when the two dtypes match.
+    _assert_auto_policy(
+        policies[_E8M0],
+        expected_policy if case_kwargs["out_dtype"] == carrier else {},
+        device=case.q.device,
+    )
+
+    out, out_scale = outputs[_E8M0]
+    assert out.dtype == _FP8 and out.shape == case.q.shape
+    assert out_scale.dtype == _E8M0
+    assert_mxfp8_output(
+        out,
+        out_scale,
+        case.reference_real,
+        max_relative_l2=_mxfp8_relative_l2(case_kwargs["qkv_dtype"]),
+    )
+    assert_mxfp8_matches_quantized(out, out_scale, outputs[None])
+
+
+@_REQUIRES_PRIMTS_GPU
+def test_attention_ts_decode_mxfp8_output_public_paths():
+    """Packed Q, caller buffers, the one-shot API with a uint8 scale buffer,
+    workspace sizing, graph replay and inactive requests follow the MXFP8
+    output contract."""
+    case = _make_decode_case(
+        kv_lens=(700, 650, 811, 900),
+        num_qo_heads=32,
+        num_kv_heads=4,
+        head_dim=128,
+        seq_len_q=3,
+        page_size=32,
+        qkv_dtype=torch.bfloat16,
+        out_dtype=torch.bfloat16,
+        cache_form="tuple",
+        mask_type="causal",
+        device="cuda",
+        seed=20261109,
+    )
+    case, qo_indptr = _pack_decode_case(case, (3, 1, 2, 3))
+    total_q = int(case.q.shape[0])
+    scale_cols = 32 * 128 // 32
+    padded_scales = (total_q + 127) // 128 * 128 * scale_cols
+    wrapper = BatchDecodePagedTSWrapper(kv_layout="HND")
+    wrapper.plan(
+        case.q.device,
+        4,
+        32,
+        4,
+        128,
+        32,
+        900,
+        packed_query=True,
+        max_q_len=3,
+        q_dtype=torch.bfloat16,
+        out_dtype=_FP8,
+        out_scale_dtype=_E8M0,
+        mask_type="causal",
+        lse_mode="base2",
+    )
+    out = torch.empty(case.q.shape, dtype=_FP8, device="cuda")
+    out_scale_bytes = torch.full(
+        (padded_scales,), 0xEE, dtype=torch.uint8, device="cuda"
+    )
+    out_scale = out_scale_bytes.view(_E8M0)
+    result = wrapper.run(
+        case.q,
+        case.paged_kv_cache,
+        case.seq_lens_kv,
+        case.block_tables,
+        qo_indptr=qo_indptr,
+        out=out,
+        out_scale=out_scale,
+        return_lse=True,
+    )
+    assert len(result) == 3
+    assert result[0] is out and result[1] is out_scale
+    assert_mxfp8_output(out, out_scale, case.reference_real, max_relative_l2=0.05)
+    padding = ~written_scale_mask(total_q, scale_cols, out_scale.device)
+    assert bool((out_scale_bytes[padding] == 0xEE).all())
+
+    # Workspace sizing follows the 16-bit carrier plan.
+    sizing = dict(
+        qo_indptr=qo_indptr,
+        max_q_len=3,
+        q_dtype=torch.bfloat16,
+        mask_type="causal",
+        device=case.q.device,
+    )
+    workspace_size = get_prims_ts_batch_decode_workspace_size(
+        4, 32, 4, 128, 32, 900, out_dtype=_FP8, out_scale_dtype=torch.uint8, **sizing
+    )
+    assert workspace_size == get_prims_ts_batch_decode_workspace_size(
+        4, 32, 4, 128, 32, 900, out_dtype=torch.bfloat16, **sizing
+    )
+    workspace = torch.zeros(workspace_size, dtype=torch.int8, device="cuda")
+    one_shot_out = torch.empty_like(out)
+    one_shot_scale = torch.empty_like(out_scale_bytes)
+
+    # The one-shot API infers E4M3 data from the uint8 (MXFP8) scale buffer.
+    def one_shot():
+        return batch_decode_with_paged_kv_cache(
+            case.q,
+            case.paged_kv_cache,
+            case.block_tables,
+            case.seq_lens_kv,
+            qo_indptr=qo_indptr,
+            max_q_len=3,
+            max_kv_len=900,
+            mask_type="causal",
+            workspace_buffer=workspace,
+            out=one_shot_out,
+            out_scale=one_shot_scale,
+            validate=False,
+        )
+
+    result = one_shot()
+    assert result[0] is one_shot_out and result[1] is one_shot_scale
+    assert torch.equal(one_shot_out.view(torch.uint8), out.view(torch.uint8))
+    assert torch.equal(one_shot_scale[~padding], out_scale_bytes[~padding])
+
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        one_shot()
+    one_shot_out.view(torch.uint8).fill_(0x7F)
+    one_shot_scale.fill_(0)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(one_shot_out.view(torch.uint8), out.view(torch.uint8))
+    assert torch.equal(one_shot_scale[~padding], out_scale_bytes[~padding])
+
+    # Inactive requests leave their output rows and scale bytes untouched.
+    case.seq_lens_kv[1] = 0
+    one_shot_out.view(torch.uint8).fill_(0x7F)
+    one_shot_scale.fill_(0xEE)
+    graph.replay()
+    torch.cuda.synchronize()
+    begin, end = int(qo_indptr[1]), int(qo_indptr[2])
+    out_bytes = one_shot_out.view(torch.uint8)
+    assert bool((out_bytes[begin:end] == 0x7F).all())
+    assert torch.equal(out_bytes[:begin], out.view(torch.uint8)[:begin])
+    assert torch.equal(out_bytes[end:], out.view(torch.uint8)[end:])
+    scale_rows = swizzled_scale_rows(total_q, scale_cols, out_scale.device)
+    inactive_scales = (scale_rows >= begin) & (scale_rows < end)
+    active_scales = (scale_rows >= 0) & ~inactive_scales
+    assert bool((one_shot_scale[inactive_scales] == 0xEE).all())
+    assert torch.equal(one_shot_scale[active_scales], out_scale_bytes[active_scales])
+
+
+@_REQUIRES_PRIMTS_GPU
+def test_attention_ts_decode_mxfp8_output_contract():
+    """MXFP8 output accepts every 16-bit-output input mix and rejects misuse."""
+    for q_dtype, kv_dtype in (
+        (torch.float16, torch.float16),
+        (torch.bfloat16, torch.bfloat16),
+        (torch.bfloat16, _FP8),
+        (_FP8, _FP8),
+    ):
+        for scale_dtype in (_E8M0, torch.uint8):
+            validate_dtype_pair(q_dtype, kv_dtype, kv_dtype, _FP8, scale_dtype)
+    with pytest.raises(NotImplementedError):
+        validate_dtype_pair(torch.float16, torch.bfloat16, torch.bfloat16, _FP8, _E8M0)
+    with pytest.raises(NotImplementedError, match="unsupported quantized output"):
+        validate_dtype_pair(
+            torch.bfloat16, torch.bfloat16, torch.bfloat16, torch.bfloat16, _E8M0
+        )
+
+    case = _make_decode_case(
+        kv_lens=(256, 200),
+        num_qo_heads=8,
+        num_kv_heads=1,
+        head_dim=128,
+        seq_len_q=1,
+        page_size=32,
+        qkv_dtype=torch.bfloat16,
+        out_dtype=torch.bfloat16,
+        cache_form="combined",
+        mask_type="dense",
+        device="cuda",
+        seed=7,
+    )
+    wrapper = _plan_case(case, max_kv_len=256)
+    with pytest.raises(ValueError, match="out_scale belongs to quantized-output plans"):
+        wrapper.run(
+            case.q,
+            case.paged_kv_cache,
+            case.seq_lens_kv,
+            case.block_tables,
+            out_scale=torch.empty(512, dtype=_E8M0, device="cuda"),
+        )
+    wrapper = _plan_case(
+        replace(case, out_dtype=_FP8), max_kv_len=256, out_scale_dtype=_E8M0
+    )
+    with pytest.raises(ValueError, match="swizzled"):
+        wrapper.run(
+            case.q,
+            case.paged_kv_cache,
+            case.seq_lens_kv,
+            case.block_tables,
+            out_scale=torch.empty(64, dtype=_E8M0, device="cuda"),
+        )
+    with pytest.raises(ValueError, match="planned scale dtype"):
+        wrapper.run(
+            case.q,
+            case.paged_kv_cache,
+            case.seq_lens_kv,
+            case.block_tables,
+            out_scale=torch.empty(512, dtype=torch.uint8, device="cuda"),
+        )
+    with pytest.raises(ValueError, match="dtype"):
+        wrapper.run(
+            case.q,
+            case.paged_kv_cache,
+            case.seq_lens_kv,
+            case.block_tables,
+            out=torch.empty_like(case.q),
+        )
+
+    # fi_trace has no schema for the scale output yet; it must refuse rather
+    # than describe a quantized call as a plain 16-bit output.
+    from flashinfer.fi_trace import fi_trace
+
+    scales = torch.empty(512, dtype=_E8M0, device="cuda")
+    with pytest.raises(NotImplementedError, match="quantized decode outputs"):
+        fi_trace(
+            wrapper.run,
+            q=case.q,
+            paged_kv_cache=case.paged_kv_cache,
+            seq_lens_kv=case.seq_lens_kv,
+            block_tables=case.block_tables,
+            out_scale=scales,
+        )
+    with pytest.raises(NotImplementedError, match="quantized decode outputs"):
+        fi_trace(
+            batch_decode_with_paged_kv_cache,
+            q=case.q,
+            paged_kv_cache=case.paged_kv_cache,
+            block_tables=case.block_tables,
+            seq_lens_kv=case.seq_lens_kv,
+            out_scale=scales,
+        )
+
+
+def _mxfp8_scale_buffer(tokens: int, cols: int) -> torch.Tensor:
+    """A 128x4 swizzled MXFP8 scale buffer, padding filled with 0xEE."""
+    rows = (tokens + 127) // 128 * 128
+    padded_cols = (cols // 32 + 3) // 4 * 4
+    return torch.full(
+        (rows * padded_cols,), 0xEE, dtype=torch.uint8, device="cuda"
+    ).view(_E8M0)
+
+
+@_REQUIRES_PRIMTS_GPU
+@pytest.mark.parametrize(
+    "head_dim,tile_size_q,seq_len_q,seq_len_kv,heads_q_per_kv,split_kv_mode,page_size",
+    (
+        # Direct Q48+ Swaps tails drain O in 128-column bands
+        # (``copy_swaps_o_band``); a quantized output quantizes there.
+        (128, 48, 6, 65, 8, "disabled", 64),
+        (256, 64, 6, 65, 16, "disabled", 64),
+        (128, 128, 12, 769, 8, "disabled", 64),
+        # Split Q48 partials quantize in the standalone reducer.
+        (128, 48, 7, 769, 8, "gmem_reduction_with_separate_kernel", 64),
+    ),
+)
+def test_attention_ts_decode_mxfp8_output_large_tile_size_q(
+    monkeypatch,
+    head_dim: int,
+    tile_size_q: int,
+    seq_len_q: int,
+    seq_len_kv: int,
+    heads_q_per_kv: int,
+    split_kv_mode: str,
+    page_size: int,
+) -> None:
+    """MXFP8 output of Q48+ NVFP4 Swaps tiles, with a large output_scale."""
+    split = split_kv_mode != "disabled"
+    cfg = make_decode_config(
+        headdim=head_dim,
+        args={
+            "use_keeps_mma_ab": False,
+            "groups_tokens_heads_q": True,
+            "tile_size_q": tile_size_q,
+            "use_persistent_scheduler": False,
+        },
+        seq_len_q=seq_len_q,
+        seq_len_kv=seq_len_kv,
+        batch_size=2,
+        num_heads_q=heads_q_per_kv,
+        num_heads_kv=1,
+        q_dtype=Float8E4M3FN,
+        k_dtype=Float4E2M1FN,
+        v_dtype=Float4E2M1FN,
+        o_dtype=Float8E4M3FN,
+        out_sf_dtype=Float8E8M0FNU,
+        qkv_layout="pagedKv",
+        num_tokens_per_page=page_size,
+        mask_type="causal",
+        split_kv_mode=split_kv_mode,
+        splits_kv=2 if split else -1,
+        max_splits_kv=2 if split else None,
+        auto_tuner=False,
+        split_kv=split,
+    )
+    assert cfg.quant_output is not None and cfg.tile_size_q == tile_size_q
+    spec = decode_launch.decode_launch_spec_from_config(
+        cfg,
+        batch_size=2,
+        num_qo_heads=heads_q_per_kv,
+        num_kv_heads=1,
+        head_dim=head_dim,
+        seq_len_q=seq_len_q,
+        max_active_clusters=fmha_decode_config.get_max_active_clusters_for_cluster_size(
+            1
+        ),
+    )
+    _patch_decode(
+        monkeypatch, "resolve_decode_launch_spec", lambda *_args, **_kwargs: spec
+    )
+    case, scale_factors = _make_mixed_precision_decode_case(
+        batch_size=2,
+        seq_len_kv=seq_len_kv,
+        num_qo_heads=heads_q_per_kv,
+        num_kv_heads=1,
+        head_dim=head_dim,
+        seq_len_q=seq_len_q,
+        page_size=page_size,
+        q_dtype=_FP8,
+        kv_dtype=torch.uint8,
+        out_dtype=torch.bfloat16,
+        device="cuda",
+        seed=6979,
+        splits_kv=cfg.splits_kv,
+        num_insts_kv=cfg.num_insts_kv,
+        q_tokens_per_cta=cfg.q_tokens_per_cta,
+        mask_type="causal",
+    )
+    wrapper = _plan_case(
+        replace(case, out_dtype=_FP8),
+        max_kv_len=seq_len_kv,
+        kv_scale_factors=scale_factors,
+        out_scale_dtype=_E8M0,
+    )
+    # The case's reference is unscaled (output_scale=1); a scale beyond the
+    # FP16 range checks that O is quantized before any 16-bit narrowing.
+    output_scale = 1000.0
+    out = torch.full(case.q.shape, 0.0, device="cuda").to(_FP8)
+    tokens = case.q.numel() // (heads_q_per_kv * head_dim)
+    out_scale = _mxfp8_scale_buffer(tokens, heads_q_per_kv * head_dim)
+    wrapper.run(
+        case.q,
+        case.paged_kv_cache,
+        case.seq_lens_kv,
+        case.block_tables,
+        softmax_scale=case.softmax_scale,
+        output_scale=output_scale,
+        kv_scale_factors=scale_factors,
+        out=out,
+        out_scale=out_scale,
+    )
+    assert_mxfp8_output(
+        out,
+        out_scale,
+        case.reference_real * output_scale,
+        max_relative_l2=_mxfp8_relative_l2(_FP8),
+    )
+    padding = ~written_scale_mask(tokens, heads_q_per_kv * head_dim // 32, "cuda")
+    assert bool((out_scale.view(torch.uint8)[padding] == 0xEE).all())
+
+
+@_REQUIRES_PRIMTS_GPU
+@pytest.mark.parametrize("regime", ("overflow", "underflow"))
+@pytest.mark.parametrize(
+    "qkv_dtype", (torch.float16, torch.bfloat16), ids=("fp16", "bf16")
+)
+@pytest.mark.parametrize(
+    "tile_size_q,split_kv_mode",
+    (
+        (8, "disabled"),
+        (16, "disabled"),
+        (16, "gmem_reduction_with_separate_kernel"),
+    ),
+    ids=("swaps8-direct", "swaps16-direct", "swaps16-separate"),
+)
+def test_attention_ts_decode_mxfp8_output_scale_beyond_carrier(
+    monkeypatch,
+    regime: str,
+    qkv_dtype: torch.dtype,
+    tile_size_q: int,
+    split_kv_mode: str,
+) -> None:
+    """The block scale follows the FP32 output, not its 16-bit carrier.
+
+    FP16 spans only 2^-24..65504, so O must not pass through it on either
+    side of ``output_scale``. Every output equals one exact value:
+
+    - overflow: V = 1 and ``output_scale`` = 1e5, past the FP16 maximum. The
+      recipe stores exponent byte 127 + 16 - 8 = 135 and E4M3 code 384
+      (1e5 / 2**8 = 390.6 rounds to 384).
+    - underflow: Q = 0 makes softmax uniform over 4096 tokens, and V = 2^-14
+      at one token gives O = 2^-26, below FP16's flush point 2^-25. With
+      ``output_scale`` = 2^20 the output is 2^-6, so exponent byte
+      127 - 6 - 8 = 113 and E4M3 code 256.
+    """
+    original = decode_selection.make_decode_config
+    split = split_kv_mode != "disabled"
+
+    def configured(*args, **kwargs):
+        profile = dict(
+            use_keeps_mma_ab=False,
+            tile_size_q=tile_size_q,
+            tile_size_kv=128,
+            use_persistent_scheduler=False,
+        )
+        kwargs["args"] = (kwargs["args"], profile) if kwargs.get("args") else profile
+        kwargs.update(split_kv_mode=split_kv_mode, auto_tuner=False)
+        if split:
+            kwargs.update(splits_kv=2, max_splits_kv=2)
+        return original(*args, **kwargs)
+
+    _patch_decode_config(monkeypatch, "make_decode_config", configured)
+    decode_launch.resolve_decode_launch_spec.cache_clear()
+    try:
+        kv_lens = (1024, 777) if regime == "overflow" else (4096, 4096)
+        case = _make_decode_case(
+            kv_lens=kv_lens,
+            num_qo_heads=tile_size_q,
+            num_kv_heads=1,
+            head_dim=128,
+            seq_len_q=1,
+            page_size=32,
+            qkv_dtype=qkv_dtype,
+            out_dtype=qkv_dtype,
+            cache_form="tuple",
+            mask_type="dense",
+            device="cuda",
+            seed=11,
+        )
+        if regime == "overflow":
+            output_scale, expected_value, expected_byte = 1e5, 1e5, 135
+            case.paged_kv_cache[1].fill_(1.0)
+        else:
+            output_scale, expected_value, expected_byte = 2.0**20, 2.0**-6, 113
+            case.q.zero_()
+            v_cache = case.paged_kv_cache[1]
+            v_cache.zero_()
+            # V = 2^-14 at each request's first token (HND: [page, h, slot, d]).
+            for batch in range(2):
+                v_cache[int(case.block_tables[batch, 0]), :, 0, :] = 2.0**-14
+        wrapper = _plan_case(
+            replace(case, out_dtype=_FP8),
+            max_kv_len=max(kv_lens),
+            out_scale_dtype=_E8M0,
+        )
+        config = wrapper.plan_state.config
+        assert config.tile_size_q == tile_size_q
+        assert config.use_separate_reduction_kernel is split
+        cols = tile_size_q * 128
+        out = torch.zeros(case.q.shape, device="cuda").to(_FP8)
+        out_scale = _mxfp8_scale_buffer(2, cols)
+        wrapper.run(
+            case.q,
+            case.paged_kv_cache,
+            case.seq_lens_kv,
+            case.block_tables,
+            output_scale=output_scale,
+            out=out,
+            out_scale=out_scale,
+        )
+        expected_data, expected_exponents = mxfp8_reference_quantize(
+            torch.full((2, cols), expected_value, device="cuda")
+        )
+        assert int(expected_exponents.unique().item()) == expected_byte
+        exponents = unswizzle_mxfp8_scales(out_scale, 2, cols // 32)
+        assert torch.equal(exponents, expected_exponents)
+        assert torch.equal(
+            out.view(2, cols).view(torch.uint8), expected_data.view(torch.uint8)
+        )
+    finally:
+        decode_launch.resolve_decode_launch_spec.cache_clear()

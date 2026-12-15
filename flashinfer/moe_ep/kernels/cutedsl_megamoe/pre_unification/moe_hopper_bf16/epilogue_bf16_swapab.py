@@ -14,7 +14,8 @@ import cutlass.utils as utils
 import cutlass.pipeline as pipeline
 import cutlass.utils.hopper_helpers as sm90_utils
 
-from cutlass.cutlass_dsl import Int64
+from cutlass.cutlass_dsl import Int32, Int64, T, dsl_user_op
+from cutlass._mlir.dialects import llvm
 
 from ..comm.flag_batch import GpuReleaseFlagBatchTracker
 from ..comm.ptx_helpers import red_add_relaxed_sys_v2_bf16x2
@@ -44,6 +45,75 @@ SwapABTileMChoices = (128, 256)
 SwapABTokenTileNChoices = (8, 16, 32, 64, 128)
 WarpThreadCount = 32
 EpiWarpCount = 4
+Fc2RowSubtileTokens = 16
+Fc2RowLineBytes = 128
+Fc2RowBankGroupBytes = 16
+Fc2RowGroupTokens = 8
+Fc2RowGroupRowBytes = 256
+Fc2RowStageBusyBit = 1 << 30
+
+
+@dsl_user_op
+def stmatrix_x4_trans_b16(smem_addr, r0, r1, r2, r3, *, loc=None, ip=None) -> None:
+    """``stmatrix.x4.trans`` of four 8x8 b16 matrices (all lanes of the warp)."""
+    llvm.inline_asm(
+        None,
+        [
+            smem_addr.ir_value(loc=loc, ip=ip),
+            r0.ir_value(loc=loc, ip=ip),
+            r1.ir_value(loc=loc, ip=ip),
+            r2.ir_value(loc=loc, ip=ip),
+            r3.ir_value(loc=loc, ip=ip),
+        ],
+        "stmatrix.sync.aligned.x4.trans.m8n8.shared.b16 [$0], {$1, $2, $3, $4};",
+        "r,r,r,r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def opaque_copy_b32(value: Int32, *, loc=None, ip=None) -> Int32:
+    """``value`` behind a ``mov`` kept inside the task loop."""
+    return Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [value.ir_value(loc=loc, ip=ip)],
+            "mov.b32 $0, $1;",
+            "=r,r",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def lds_stg_128b(smem_addr, gmem_addr, *, loc=None, ip=None) -> None:
+    """Copy 16 bytes between 16-byte aligned shared and global addresses."""
+    llvm.inline_asm(
+        None,
+        [
+            smem_addr.ir_value(loc=loc, ip=ip),
+            gmem_addr.ir_value(loc=loc, ip=ip),
+        ],
+        "{\n"
+        "  .reg .b32 q0, q1, q2, q3;\n"
+        "  ld.shared.v4.b32 {q0, q1, q2, q3}, [$0];\n"
+        "  st.global.v4.b32 [$1], {q0, q1, q2, q3};\n"
+        "}",
+        "r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
 
 # =============================================================================
 # SwapABBf16GluEpilogue
@@ -216,6 +286,8 @@ class SwapABBf16GluEpilogue:
         # server and the epilogue only R2S-stages + hands off (keeps the
         # drain/consume overlap while hoisting publication).
         self._fc1_store_offload = fc1_store_offload
+        self._fc2_row_stores = False
+        self._fc2_row_group8 = False
         if isinstance(epi_flag_batch, tuple):
             self._epi_fc1_batch = max(1, epi_flag_batch[0])
             self._epi_fc2_batch = max(1, epi_flag_batch[1])
@@ -232,6 +304,18 @@ class SwapABBf16GluEpilogue:
     @property
     def epi_tile(self) -> Tuple[int, int]:
         return self._epi_tile
+
+    @property
+    def _fc2_row_group_passes(self) -> int:
+        if not self._fc2_row_group8:
+            return 0
+        return self._token_tile_n // Fc2RowGroupTokens
+
+    @property
+    def _fc2_row_subtile_passes(self) -> int:
+        if self._fc2_row_group8:
+            return 0
+        return self._token_tile_n // Fc2RowSubtileTokens
 
     @property
     def subtile_cnt(self) -> int:
@@ -799,6 +883,201 @@ class SwapABBf16GluEpilogue:
                 )
 
     @cute.jit
+    def _run_fc2_row_subtile_swapab(
+        self,
+        work_tile_info,
+        subtile: cutlass.Constexpr,
+        accumulators: cute.Tensor,
+        n_half,
+        valid_hidden,
+        pool_token_base,
+        local_warp_idx: int,
+        lane,
+        token_comm_args,
+        stage_addr,
+        row_bar,
+    ) -> None:
+        """FC2 row store: 16 tokens x 128 hidden columns of this warpgroup."""
+        valid_tokens = work_tile_info.valid_tokens_in_cta_tile
+        hidden_base = (
+            work_tile_info.tile_m_idx * cutlass.Int32(self._raw_cta_tile_m)
+            + cutlass.Int32(n_half * self._wg_raw_tile_m)
+        )
+        tile_bytes = Fc2RowSubtileTokens * Fc2RowLineBytes
+
+        lane_lo3 = lane & cutlass.Int32(7)
+        st_row = (lane >> cutlass.Int32(4)) * cutlass.Int32(8) + lane_lo3
+        st_col = (
+            cutlass.Int32(local_warp_idx * 2)
+            + ((lane >> cutlass.Int32(3)) & cutlass.Int32(1))
+        )
+        st_addr = (
+            stage_addr
+            + st_row * cutlass.Int32(Fc2RowLineBytes)
+            + ((st_col ^ lane_lo3) & cutlass.Int32(7))
+            * cutlass.Int32(Fc2RowBankGroupBytes)
+        )
+        pair_layout = cute.make_layout(4)
+        for m_sub in cutlass.range_constexpr(2):
+            words = cute.make_rmem_tensor(4, cutlass.Uint32)
+            for group_sel in cutlass.range_constexpr(2):
+                accum_base = (
+                    m_sub * self._accum_regs_per_m64
+                    + (2 * subtile + group_sel) * 4
+                )
+                r_fp32 = cute.make_rmem_tensor(pair_layout.shape, self.acc_dtype)
+                for i in cutlass.range_constexpr(4):
+                    r_fp32[i] = accumulators[accum_base + i]
+                r_bf16 = cute.make_rmem_tensor(pair_layout.shape, cutlass.BFloat16)
+                r_bf16.store(r_fp32.load().to(cutlass.BFloat16))
+                r_u32 = cute.recast_tensor(r_bf16, cutlass.Uint32)
+                words[2 * group_sel] = r_u32[0]
+                words[2 * group_sel + 1] = r_u32[1]
+            stmatrix_x4_trans_b16(
+                st_addr + cutlass.Int32(m_sub * tile_bytes),
+                cutlass.Uint32(words[0]),
+                cutlass.Uint32(words[1]),
+                cutlass.Uint32(words[2]),
+                cutlass.Uint32(words[3]),
+            )
+
+        row_bar.arrive_and_wait()
+
+        ld_row = (
+            cutlass.Int32(local_warp_idx * 4) + (lane >> cutlass.Int32(3))
+        )
+        ld_chunk = lane_lo3
+        token = cutlass.Int32(subtile * Fc2RowSubtileTokens) + ld_row
+        hidden = hidden_base + ld_chunk * cutlass.Int32(8)
+        ld_addr = (
+            stage_addr
+            + ld_row * cutlass.Int32(Fc2RowLineBytes)
+            + ((ld_chunk ^ ld_row) & cutlass.Int32(7))
+            * cutlass.Int32(Fc2RowBankGroupBytes)
+        )
+        if token < valid_tokens:
+            metadata_u32 = cute.recast_tensor(
+                token_comm_args.token_src_metadata, cutlass.Uint32,
+            )
+            fc2_output_dest = Fc2OutputDest(
+                tensor=token_comm_args.combine_output,
+                metadata=metadata_u32,
+                peer_rank_ptr_mapper=token_comm_args.peer_rank_ptr_mapper,
+                reduce_topk_in_kernel=False,
+                row_addresses=getattr(token_comm_args, "rank_row_addresses", None),
+            )
+            dest_row = fc2_output_dest.resolve_token_row(
+                pool_token_base + token
+            )
+            dest_addr = (
+                dest_row.iterator.toint()
+                + cutlass.Int64(hidden) * cutlass.Int64(2)
+            )
+            for m_sub in cutlass.range_constexpr(2):
+                if hidden + cutlass.Int32(m_sub * 64 + 7) < valid_hidden:
+                    lds_stg_128b(
+                        ld_addr + cutlass.Int32(m_sub * tile_bytes),
+                        dest_addr + cutlass.Int64(m_sub * Fc2RowLineBytes),
+                    )
+
+    @cute.jit
+    def _run_fc2_row_group_swapab(
+        self,
+        work_tile_info,
+        group: cutlass.Constexpr,
+        accumulators: cute.Tensor,
+        n_half,
+        valid_hidden,
+        pool_token_base,
+        local_warp_idx: int,
+        lane,
+        token_comm_args,
+        stage_addr,
+        row_bar,
+    ) -> None:
+        """FC2 row store at 2048-byte stage: 8 tokens x 128 hidden columns."""
+        valid_tokens = work_tile_info.valid_tokens_in_cta_tile
+        hidden_base = (
+            work_tile_info.tile_m_idx * cutlass.Int32(self._raw_cta_tile_m)
+            + cutlass.Int32(n_half * self._wg_raw_tile_m)
+        )
+        ld_row = (
+            cutlass.Int32(local_warp_idx * 2) + (lane >> cutlass.Int32(4))
+        )
+        ld_chunk = lane & cutlass.Int32(15)
+        token = cutlass.Int32(group * Fc2RowGroupTokens) + ld_row
+        hidden = hidden_base + ld_chunk * cutlass.Int32(8)
+        dest_addr = cutlass.Int64(0)
+        if token < valid_tokens:
+            metadata_u32 = cute.recast_tensor(
+                token_comm_args.token_src_metadata, cutlass.Uint32,
+            )
+            fc2_output_dest = Fc2OutputDest(
+                tensor=token_comm_args.combine_output,
+                metadata=metadata_u32,
+                peer_rank_ptr_mapper=token_comm_args.peer_rank_ptr_mapper,
+                reduce_topk_in_kernel=False,
+                row_addresses=getattr(token_comm_args, "rank_row_addresses", None),
+            )
+            dest_row = fc2_output_dest.resolve_token_row(
+                pool_token_base + token
+            )
+            dest_addr = (
+                dest_row.iterator.toint()
+                + cutlass.Int64(hidden) * cutlass.Int64(2)
+            )
+
+        lane_lo3 = lane & cutlass.Int32(7)
+        st_chunk = (
+            (lane >> cutlass.Int32(4)) * cutlass.Int32(8)
+            + cutlass.Int32(local_warp_idx * 2)
+            + ((lane >> cutlass.Int32(3)) & cutlass.Int32(1))
+        )
+        st_addr = (
+            stage_addr
+            + lane_lo3 * cutlass.Int32(Fc2RowGroupRowBytes)
+            + (
+                (st_chunk & cutlass.Int32(8))
+                | ((st_chunk ^ lane_lo3) & cutlass.Int32(7))
+            )
+            * cutlass.Int32(Fc2RowBankGroupBytes)
+        )
+        pair_layout = cute.make_layout(4)
+        words = cute.make_rmem_tensor(4, cutlass.Uint32)
+        for m_sub in cutlass.range_constexpr(2):
+            accum_base = m_sub * self._accum_regs_per_m64 + group * 4
+            r_fp32 = cute.make_rmem_tensor(pair_layout.shape, self.acc_dtype)
+            for i in cutlass.range_constexpr(4):
+                r_fp32[i] = accumulators[accum_base + i]
+            r_bf16 = cute.make_rmem_tensor(pair_layout.shape, cutlass.BFloat16)
+            r_bf16.store(r_fp32.load().to(cutlass.BFloat16))
+            r_u32 = cute.recast_tensor(r_bf16, cutlass.Uint32)
+            words[2 * m_sub] = r_u32[0]
+            words[2 * m_sub + 1] = r_u32[1]
+        stmatrix_x4_trans_b16(
+            st_addr,
+            cutlass.Uint32(words[0]),
+            cutlass.Uint32(words[1]),
+            cutlass.Uint32(words[2]),
+            cutlass.Uint32(words[3]),
+        )
+
+        row_bar.arrive_and_wait()
+
+        ld_addr = (
+            stage_addr
+            + ld_row * cutlass.Int32(Fc2RowGroupRowBytes)
+            + (
+                (ld_chunk & cutlass.Int32(8))
+                | ((ld_chunk ^ ld_row) & cutlass.Int32(7))
+            )
+            * cutlass.Int32(Fc2RowBankGroupBytes)
+        )
+        if token < valid_tokens:
+            if hidden + cutlass.Int32(7) < valid_hidden:
+                lds_stg_128b(ld_addr, dest_addr)
+
+    @cute.jit
     def _run_fc2_epilogue(
         self,
         work_tile_info,
@@ -811,6 +1090,9 @@ class SwapABBf16GluEpilogue:
         tidx,
         _iket_active,
         token_comm_args=None,
+        fc2_row_stage_buffer=None,
+        fc2_row_empty_mbar_ptr=None,
+        fc2_row_phase_word=None,
     ) -> None:
         """Run the FC2 epilogue and store one swap-AB accumulator tile."""
         real_fc2_output, _ = sched_ext.get_gmem_tensor(
@@ -829,7 +1111,62 @@ class SwapABBf16GluEpilogue:
             work_tile_info.cumulative_data_physical_row + token_tile_base
         )
 
-        for token_group in cutlass.range_constexpr(self._token_group_count):
+        fc2_token_groups = self._token_group_count
+        if cutlass.const_expr(self._fc2_row_stores):
+            fc2_token_groups = 0
+            if cutlass.const_expr(fc2_row_phase_word is not None):
+                if (
+                    fc2_row_phase_word & cutlass.Int32(Fc2RowStageBusyBit)
+                ) != cutlass.Int32(0):
+                    cute.arch.mbarrier_wait(
+                        fc2_row_empty_mbar_ptr,
+                        fc2_row_phase_word & cutlass.Int32(1),
+                    )
+            stage_addr = (
+                fc2_row_stage_buffer.iterator.toint()
+                + cutlass.Int32(n_half) * cutlass.Int32(self.bytes_per_stage)
+            )
+            row_bar = pipeline.NamedBarrier(
+                barrier_id=self._fc1_store_sync_bar_id + n_half,
+                num_threads=EpiWarpCount * WarpThreadCount,
+            )
+            row_args = dict(
+                work_tile_info=work_tile_info,
+                accumulators=accumulators,
+                n_half=n_half,
+                valid_hidden=valid_hidden,
+                pool_token_base=pool_token_base,
+                local_warp_idx=local_warp_idx,
+                lane=(
+                    opaque_copy_b32(cutlass.Int32(tidx))
+                    & cutlass.Int32(WarpThreadCount - 1)
+                ),
+                token_comm_args=token_comm_args,
+                stage_addr=stage_addr,
+                row_bar=row_bar,
+            )
+            for group in cutlass.range_constexpr(self._fc2_row_group_passes):
+                if cutlass.const_expr(group == 0):
+                    self._run_fc2_row_group_swapab(group=group, **row_args)
+                else:
+                    if (
+                        cutlass.Int32(group * Fc2RowGroupTokens)
+                        < work_tile_info.valid_tokens_in_cta_tile
+                    ):
+                        row_bar.arrive_and_wait()
+                        self._run_fc2_row_group_swapab(group=group, **row_args)
+            for subtile in cutlass.range_constexpr(self._fc2_row_subtile_passes):
+                if cutlass.const_expr(subtile == 0):
+                    self._run_fc2_row_subtile_swapab(subtile=subtile, **row_args)
+                else:
+                    if (
+                        cutlass.Int32(subtile * Fc2RowSubtileTokens)
+                        < work_tile_info.valid_tokens_in_cta_tile
+                    ):
+                        row_bar.arrive_and_wait()
+                        self._run_fc2_row_subtile_swapab(subtile=subtile, **row_args)
+
+        for token_group in cutlass.range_constexpr(fc2_token_groups):
             self._run_fc2_token_group_swapab(
                 work_tile_info=work_tile_info,
                 token_group=token_group,
@@ -954,6 +1291,9 @@ class SwapABBf16GluEpilogue:
         epi_wg_order_barrier,
         epi_wg_order_state,
         token_comm_args=None,
+        fc2_row_stage_buffer=None,
+        fc2_row_empty_mbar_ptr=None,
+        fc2_row_phase_word=None,
     ):
         if cutlass.const_expr(self._pingpong_order):
             if _iket_active:
@@ -999,6 +1339,9 @@ class SwapABBf16GluEpilogue:
             tidx=tidx,
             _iket_active=_iket_active,
             token_comm_args=token_comm_args,
+            fc2_row_stage_buffer=fc2_row_stage_buffer,
+            fc2_row_empty_mbar_ptr=fc2_row_empty_mbar_ptr,
+            fc2_row_phase_word=fc2_row_phase_word,
         )
         return ab_consumer_state, math_wg_order_state, epi_wg_order_state
 
@@ -1345,7 +1688,17 @@ class SwapABBf16GluEpilogue:
                         fc1_offload_full_mbar_ptr=fc1_offload_full_mbar_ptr,
                         fc1_offload_mbox=fc1_offload_mbox,
                     )
+                if cutlass.const_expr(self._fc2_row_stores and self._fc1_store_offload):
+                    fc1_off_phase = fc1_off_phase | cutlass.Int32(Fc2RowStageBusyBit)
             else:
+                fc2_row_kw = {}
+                if cutlass.const_expr(self._fc2_row_stores):
+                    fc2_row_kw["fc2_row_stage_buffer"] = smem_fc1_output_buffer
+                    if cutlass.const_expr(self._fc1_store_offload):
+                        fc2_row_kw["fc2_row_empty_mbar_ptr"] = (
+                            fc1_offload_empty_mbar_ptr + warpgroup_idx
+                        )
+                        fc2_row_kw["fc2_row_phase_word"] = fc1_off_phase
                 if cutlass.const_expr(self._wgmma_fragment_count == 1):
                     (
                         ab_consumer_state,
@@ -1374,6 +1727,7 @@ class SwapABBf16GluEpilogue:
                         math_wg_order_state=math_wg_order_state,
                         epi_wg_order_barrier=epi_wg_order_barrier,
                         epi_wg_order_state=epi_wg_order_state,
+                        **fc2_row_kw,
                     )
                 elif n_half == cutlass.Int32(0):
                     (
@@ -1403,6 +1757,7 @@ class SwapABBf16GluEpilogue:
                         math_wg_order_state=math_wg_order_state,
                         epi_wg_order_barrier=epi_wg_order_barrier,
                         epi_wg_order_state=epi_wg_order_state,
+                        **fc2_row_kw,
                     )
                 else:
                     (
@@ -1432,7 +1787,10 @@ class SwapABBf16GluEpilogue:
                         math_wg_order_state=math_wg_order_state,
                         epi_wg_order_barrier=epi_wg_order_barrier,
                         epi_wg_order_state=epi_wg_order_state,
+                        **fc2_row_kw,
                     )
+                if cutlass.const_expr(self._fc2_row_stores and self._fc1_store_offload):
+                    fc1_off_phase = fc1_off_phase & cutlass.Int32(Fc2RowStageBusyBit - 1)
             # Matches the selected swapab_fc1/fc2_task_* range above.
             if _iket_active:
                 iket.range_pop()

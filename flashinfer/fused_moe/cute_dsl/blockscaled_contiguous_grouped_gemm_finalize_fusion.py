@@ -228,6 +228,7 @@ def _get_compiled_finalize_kernel(
     num_store_warps: int = 0,
     swizzle_size: int = 1,
     use_l2_hints: bool = False,
+    unit_token_scales: bool = False,
 ):
     """Get or compile the grouped GEMM with finalize fusion kernel.
 
@@ -269,6 +270,8 @@ def _get_compiled_finalize_kernel(
         num_store_warps,
         swizzle_size,
         use_l2_hints,
+        # Constant router scale 1.0 (default False builds the unchanged kernel).
+        bool(unit_token_scales),
     )
 
     if cache_key not in _finalize_kernel_cache:
@@ -320,6 +323,7 @@ def _get_compiled_finalize_kernel(
                 num_store_warps=num_store_warps,
                 swizzle_size=swizzle_size,
                 use_l2_hints=use_l2_hints,
+                unit_token_scales=unit_token_scales,
             )
             wrapper_fn = gemm_bw.wrapper
 
@@ -401,6 +405,7 @@ def blockscaled_contiguous_grouped_gemm_finalize_fusion(
     num_store_warps: int = 0,
     swizzle_size: int = 1,
     use_l2_hints: bool = False,
+    unit_token_scales: bool = False,
 ) -> torch.Tensor:
     """Blockscaled contiguous grouped GEMM for MoE GEMM2 workloads.
 
@@ -441,6 +446,10 @@ def blockscaled_contiguous_grouped_gemm_finalize_fusion(
              a caller-provided output with twice the shard's output width.
         use_fused_finalize: Use atomic fused finalize; otherwise write expanded
              rows for deterministic reduction. Default: True.
+        unit_token_scales: All router scales are 1 (pre-FC2 routing): the
+             kernel uses the constant 1.0 and never reads
+             ``token_final_scales`` (any float32 tensor of the right shape may
+             be passed). Blackwell only. Default: False.
 
     Returns:
         out: Output tensor with dtype out_dtype. The shape is ``(seq_len, n)``
@@ -524,6 +533,8 @@ def blockscaled_contiguous_grouped_gemm_finalize_fusion(
     # Check compute capability
     major, minor = get_compute_capability(a.device)
     is_rubin = mma_tiler is not None and mma_inst_shape is not None
+    if is_rubin and unit_token_scales:
+        raise NotImplementedError("unit_token_scales is Blackwell (SM100/SM103) only")
     if major != 10:
         raise ValueError(
             f"Blockscaled contiguous grouped GEMM with finalize fusion requires SM10x family. "
@@ -763,6 +774,7 @@ def blockscaled_contiguous_grouped_gemm_finalize_fusion(
         num_store_warps=num_store_warps,
         swizzle_size=swizzle_size,
         use_l2_hints=use_l2_hints,
+        unit_token_scales=unit_token_scales,
     )
 
     # Execute kernel with runtime parameters.

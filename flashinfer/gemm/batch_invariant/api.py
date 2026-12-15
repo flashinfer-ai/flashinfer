@@ -99,6 +99,10 @@ _ALIGN = 8  # bf16 / fp16 elements per 16 bytes
 _ALIGN_FP8 = 16  # fp8 elements per 16 bytes
 _SF_BLOCK = 32  # elements per UE8M0 block scale of the MXFP8 classes: K is a whole number of blocks
 _ALIGN_BYTES = 16  # the operand base alignment the kernels assume (TMA)
+#: The e2m1 weight's base alignment in the SM100 / SM103 mixed class, whose TMA reads it through the unpacking format
+#: (``CU_TENSOR_MAP_DATA_TYPE_16U4_ALIGN16B``: ``cuTensorMapEncodeTiled`` requires a 32-byte-aligned global address; at
+#: 16 mod 32 the B200 faults with ``misaligned address``). The SM107 class reads the packed weight: 16 bytes.
+_UNPACKED_E2M1_ALIGN_BYTES = 32
 FP8_FMT_OF_DTYPE = {torch.float8_e4m3fn: "e4m3", torch.float8_e5m2: "e5m2"}
 OUT_FMT_OF_DTYPE = {torch.bfloat16: "bf16", torch.float16: "f16", torch.float32: "f32"}
 #: The fp8 classes' output dtypes: ``bmm_fp8``'s bf16 / fp16; fp32 on the one-product entry exposes the chain's input for tests.
@@ -342,14 +346,18 @@ def _aligned_rows(a: torch.Tensor, M: int, K: int, align: int) -> torch.Tensor:
 
 
 def _check_base(
-    t: torch.Tensor, name: str, cls: str, what: Optional[str] = None
+    t: torch.Tensor,
+    name: str,
+    cls: str,
+    what: Optional[str] = None,
+    align: int = _ALIGN_BYTES,
 ) -> None:
     """The operand base alignment the kernels assume (TMA): a placement check, not numerics."""
-    if t.data_ptr() % _ALIGN_BYTES:
+    if t.data_ptr() % align:
         raise unsupported(
             cls,
-            f"{name} at a base address that is not 16-byte aligned",
-            f"a 16-byte-aligned {what or name}",
+            f"{name} at a base address that is not {align}-byte aligned",
+            f"a {align}-byte-aligned {what or name}",
         )
 
 
@@ -1739,7 +1747,8 @@ def mm_mxfp8_mxfp4_batch_invariant(
     ``mxfp4_quantize``'s row-major packed ``(N, K / 2)`` weight, the scales the quantizers' 1-D swizzled uint8 buffers, ``alpha``
     the caller's 1-element fp32 tensor (one ``mul.rn``, once, after the whole fold; None: 1.0), ``out_dtype`` bf16 / fp16 (fp32
     exposes the fp32 chain input for tests). On SM100 / SM103 the instruction reads the e2m1 weight through the TMA's unpacking
-    format over whole 64-byte runs of the row, so that class takes K in multiples of 128 (the row itself, not a padded step);
+    format over whole 64-byte runs of the row, so that class takes K in multiples of 128 (the row itself, not a padded step)
+    and a weight at a 32-byte-aligned address (the unpacking format's address alignment);
     the SM107 class takes K in multiples of 32 with the zero-filled tail of the other MX classes (its padded scales are read
     from the buffers' padding, which must be finite, as the quantizers write it). ``config``, ``chunks`` and ``workspace`` as in
     :func:`mm_bf16_batch_invariant`; ``in_fmt`` forces the class (tests). ``enable_pdl=None`` follows the device
@@ -1755,6 +1764,14 @@ def mm_mxfp8_mxfp4_batch_invariant(
         enable_pdl = device_support_pdl(a.device)
     in_fmt = mxfp4w8a_format_for(a.device, in_fmt)
     cls = f"gemm.{in_fmt}"
+    if in_fmt == "mxfp4w8a":
+        _check_base(
+            b,
+            "B",
+            cls,
+            "B (the SM100 / SM103 instruction reads the e2m1 weight through the TMA's unpacking format)",
+            align=_UNPACKED_E2M1_ALIGN_BYTES,
+        )
     gran = k_granule(in_fmt)
     if K % gran:
         raise unsupported(

@@ -344,6 +344,10 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
                 "router_smem_limit_bytes": utils.get_smem_capacity_in_bytes(self.architecture),
                 # Architecture setting, not a knob: sm_107 has the mixed-precision fma.f32x2.bf16x2.
                 "dedup_mixed_precision_fma": True,
+                # Sizes and pool records travel as LL words wherever the token comm supports it (its
+                # ll_route_exchange_blockers): token_in pulls a token as soon as its record lands, without the
+                # routers' system fences and the metadata_ready round trip.
+                "ll_route_exchange": True,
             }
         )
         # One top-level assignment on purpose: tests/test_dlb_contracts.py replays the constructor's
@@ -882,6 +886,8 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
             + ("_dedupout128" if self.combine_dedup else "")
             + bi_suffix
             + self._shared_name_suffix()
+            # The LL route exchange changes the router protocol and the workspace layout (tail-reset LL regions).
+            + ("_llroutes_v2" if self.token_comm.ll_route_exchange else "")
             # The tmp buffer is a third pointer operand, an ABI change: it keys the compiled kernel and its AOT symbol.
             + ("_tmpbuf_v1" if self.separate_tmp_buffer else "")
         )
@@ -1817,6 +1823,9 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
                     iket.range_pop()
                 finalize_barrier.arrive_and_wait()
                 iket.range_push("mega.tail_reset")
+                if cutlass.const_expr(self.token_comm.ll_route_exchange):
+                    # Incoming records can finish before our router has used its push table.
+                    cute.arch.griddepcontrol_wait()
                 self.token_comm.reset_tail()
                 iket.range_pop()
             elif cutlass.const_expr(self.token_back_mode in ("standalone_warps", "hybrid_warps")):

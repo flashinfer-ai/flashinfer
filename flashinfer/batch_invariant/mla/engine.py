@@ -521,7 +521,8 @@ class SparseMLAPlan:
                     "out and lse in memory no other argument of the call occupies",
                 )
         if contents and rows:
-            if torch.cuda.is_current_stream_capturing():
+            # The caller's capture can also forbid a host read on another device.
+            if torch.cuda.is_current_stream_capturing() or capturing(dev):
                 raise RuntimeError(
                     f"{name}: list validation reads the list on the host and cannot run during CUDA graph capture "
                     "(validate=False, or FLASHINFER_VALIDATE_INPUTS unset)"

@@ -20,6 +20,7 @@ from cutlass.experimental.task_scheduling.task import Task
 from ......device.schedule import page_offsets_produce
 from ......device.stage import WorkStage
 from ...device.schedule import runtime_work_tile_skip_if, work_tile_schedule_loop
+from ......device.task import runtime_domain_end
 from .common import MlaDecodeTask
 
 
@@ -55,7 +56,7 @@ def create_load_page_offsets_task(
                 page_offsets_produce(
                     smem_page_offsets, "load_k0", section=WorkStage.Head
                 )
-                with domain_loop(0, domain, 1):
+                with domain_loop(0, runtime_domain_end(domain), 1):
                     page_offsets_produce(
                         smem_page_offsets, "load_k0", section=WorkStage.Loop
                     )
@@ -71,7 +72,7 @@ def create_load_page_offsets_task(
                 page_offsets_produce(
                     smem_page_offsets, "load_k0", section=WorkStage.Head
                 )
-                with domain_loop(0, domain, 1):
+                with domain_loop(0, runtime_domain_end(domain), 1):
                     page_offsets_produce(
                         smem_page_offsets, "load_k1", section=WorkStage.Loop
                     )
@@ -89,7 +90,7 @@ def create_load_page_offsets_task(
                     smem_page_offsets, "load_k1", section=WorkStage.Head
                 )
 
-                with domain_loop(0, domain, 1):
+                with domain_loop(0, runtime_domain_end(domain), 1):
                     page_offsets_produce(
                         smem_page_offsets, "load_k0", section=WorkStage.Loop
                     )

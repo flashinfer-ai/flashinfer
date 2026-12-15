@@ -3,13 +3,42 @@
 """The delegate behind ``batch_invariant=True`` on ``BatchDecodeWithPagedKVCacheWrapper``, ``BatchPrefillWithPagedKVCacheWrapper`` and
 ``BatchPrefillWithRaggedKVCacheWrapper``: the wrappers' ``plan`` / ``run`` hand their arguments here, the class's typed checks raise
 :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError` for everything the class does not cover (nothing falls back), and the
-engine (``engine.plan_attention`` / ``engine.run_attention``) runs the kernels. One class per head dim and mask mode: under the causal
-class a token's output bits depend on its KV position, its head and the window alone; under the non-causal class (``causal=False`` on
-the prefill wrappers, ``is_causal=False`` with ``q_len_per_req > 1`` on the decode wrapper) on its request's key count and its head
-alone. The three wrappers compute the same bits for the same token of the same class.
+engine (``engine.plan_attention`` / ``engine.run_attention``) runs the kernels. One class per head dim, mask mode and KV cache format:
+under the causal class a token's output bits depend on its KV position, its head and the window alone; under the non-causal class
+(``causal=False`` on the prefill wrappers, ``is_causal=False`` with ``q_len_per_req > 1`` on the decode wrapper) on its request's key
+count and its head alone; for the low-bit KV classes also on their scales (below). The three wrappers compute the same bits for the
+same token of the same class.
 Chunked prefill: under the causal class a request cut into chunks (each later chunk over the keys cached so far) reproduces the
 one-shot bits; under the non-causal class only query chunks planned over the request's full key set do -- a chunk run while the
 KV is still growing is that chunk's view of the keys present at the time, and a different ``kv_len`` is a different term.
+
+The fp8-KV classes take ``plan(kv_data_type=torch.float8_e4m3fn | torch.float8_e5m2)`` with bf16 queries and output, and at
+``run()`` the caches of that dtype with FlashInfer's ``k_scale`` / ``v_scale`` (Python numbers, or 1-element tensors: a device
+tensor is read back once per tensor version, ``neutral.resolve_scale``) in the chain the specification states (``spec.py``): ``c = fp32(sm_scale * k_scale * log2 e)`` and one
+``mul.rn`` by ``v_scale`` before the output rounding. The NVFP4-KV class ``attention.nvfp4kv`` takes ``plan(kv_data_type=torch.uint8)``
+(FlashInfer's packed NVFP4 cache, ``head_dim // 2`` bytes per row) and at ``run()`` the ``kv_cache_sf`` block scales in the wrappers'
+forms (a ``(k_sf, v_sf)`` tuple, or the single 5-D tensor of the paged wrappers; e4m3 bytes, ``head_dim // 16`` per row) with the
+same two per-tensor scales. The K block scales are linear; the V block scales are in the layout ``plan(v_sf_swizzled=)``
+states -- ``False`` (the default): linear, what ``nvfp4_quantize_append_paged_kv_cache`` writes; ``True``: the 4-token swizzle
+trtllm-gen reads, which serving engines write for it. The layout cannot be detected from the tensors: a cache read in the
+other layout gives wrong values with no error, so the caller must state it.
+
+The token-head-scale classes ``attention.e4m3kv_th`` / ``attention.e5m2kv_th`` take ``plan(kv_data_type=<fp8>,
+use_token_head_sf=True)`` and at ``run()`` ``kv_cache_sf=(k_sf, v_sf)``: float32 tensors of the cache's shape minus the head dim,
+one scale per (token, KV head), with any strides (e.g. views into an inline slot tensor). K and V stay the exactly widened fp8
+values and each scale enters once per key (``spec.py``): the score of key ``j`` is ``mul.rn(S_j, k_sf_j)`` before the softmax
+step, and the PV operand of key ``j`` is ``cvt.rn.bf16(mul.rn(p_j, v_sf_j))`` while the normaliser adds the unscaled ``p_j``; no
+scale enters ``c`` or the epilogue. The scale values are inputs and are not inspected: zero, negative, tiny and huge scales
+follow the two multiplies; the classes are stated for finite scales on visible keys (a non-finite one gives what the
+arithmetic gives, as a non-finite K / V does), and the scales of masked keys -- past a request's length, outside the window,
+junk pages -- reach no output.
+
+Unit scales (``neutral.py``): the query and the output are unscaled bf16 in every class, so ``q_scale`` / ``o_scale`` are accepted
+at ``None`` or exactly ``1.0`` (what a serving engine passes on every call) and refused at any other value; ``k_scale`` /
+``v_scale`` follow the same rule for a bf16 KV cache and for the token-head-scale classes (whose scales are the per-key
+tensors: a unit per-tensor scale multiplies nothing), and are operands of the per-tensor low-bit KV classes. Every scale is
+a Python number or a one-element floating-point tensor; a device tensor is read back once per tensor version, not per
+``run()``, and a ``run()`` captured into a CUDA graph must have seen it before the capture (``neutral.resolve_scale``).
 
 ``run(..., return_lse=True)`` also returns the class's LSE member (``spec.lse_term``): fp32, ``(total_q, num_qo_heads)``, base 2,
 or -- on the prefill wrappers -- base e (``lse_base="ln"``, the declared in-kernel multiply by ``fp32(ln 2)``) and the
@@ -67,8 +96,11 @@ as it was. The mask buffer may not share bytes with the wrapper's page-table buf
 For the same reason the planner takes no summary of the mask: every row block spans its request's whole key range and a tile
 without a visible key of a row is that row's null step -- the eager plan's bits, with more null steps where an eager plan
 would have trimmed leading or trailing tiles (a mask with a window folded into it; not the verify mask, whose rows all see
-the prefix). The capacity is the buffer's size in that layout -- per request ``q_len`` rows of ``16 * ceil(kv_len / 128)``
-bytes, rounded up to 64 bytes, from a 64-byte boundary of the buffer; beyond it ``plan()`` raises ``ValueError`` --, the
+the prefix). Each row block's first visible key, below which the row body zeroes V (a NaN left in a freed page there would
+otherwise reach the output through a masked key's +0 weight), is computed on the device from the packed mask and written into
+the unit table after its copy: the eager plan's bound, with no readback. The capacity is the buffer's size in that layout --
+per request ``q_len`` rows of ``16 * ceil(kv_len / 128)`` bytes, rounded up to 64 bytes, from a 64-byte boundary of the
+buffer; beyond it ``plan()`` raises ``ValueError`` --, the
 buffer's content after a plan is that layout (not ``segment_packbits`` output) and ``mask_indptr_buf`` is accepted and not
 written. Wrappers may share one mask buffer as they may share a workspace: a replay must follow its own wrapper's plan.
 ``packed_custom_mask`` is refused under ``use_cuda_graph=True``. A replay has the bits of an eager masked call on the same
@@ -80,6 +112,20 @@ and the unit table is built at the first ``run()`` that brings a given range ten
 ranges per call; the tables are kept, so the layers of one forward pass plan once). That wrapper plans with ``causal=False`` by
 contract (it owns its mask): the kind, not the flag, selects the ranged class, never the non-causal one.
 That readback makes its ``run()`` an eager call: capturing it in a CUDA graph raises.
+
+The LSE member and the sink member exist for every low-bit-KV class as well, in both mask modes and on the three wrappers,
+with the same arguments and checks. Both read a row's final ``(m, l)``: the per-tensor key scale is inside ``c`` (and the
+token-head key scales inside the scores), so the LSE is that of the scaled scores and the sink logit is compared with the
+scaled row maximum; no value scale enters ``(m, l)``, so the LSE does not depend on ``v_scale`` or on the per-key value scales,
+and a sink (a key of zero value) adds to the denominator alone -- the per-tensor value scale multiplies the output once after
+the sink's normaliser. The receipts take the cache format
+(``fingerprint(<wrapper>, head_dim=..., causal=..., kv_dtype=..., lse_base=... | sinks=True)``:
+``attn-<kv>-d<D>-[nc-][sink-]lse-<base>-...``, ``attn-<kv>-d<D>-[nc-]sink-...``). An ``lse`` buffer must also be disjoint from
+the scale tensors (``kv_cache_sf``), and the scale tensors from the output and from the float workspace buffer (a launch
+stores output rows and split-KV partials while other CTAs still read scales): an overlap raises.
+
+A low-bit KV cache is refused with a custom mask and on the ranges wrapper (``plan()``): the classes whose rows' keys are
+data are bf16-KV classes, with or without per-(token, head) scales, eager and under ``use_cuda_graph=True``.
 
 CUDA graphs: capture ``run()`` after ``plan()``; a replay reproduces the planned batch (the descriptor table and the launch grid are
 the plan's), and a new ``plan()`` needs a new capture -- unless the wrapper is the decode wrapper built with
@@ -141,7 +187,24 @@ Call shapes of serving engines: an engine passes one argument list on every ``pl
 a feature is off. The arguments the class does not consume are accepted at the values that ask for nothing (``neutral.py``
 states the rule of each: unit ``q_scale`` / ``k_scale`` / ``v_scale`` / ``o_scale``, ``seq_lens`` / ``seq_lens_q`` /
 ``block_tables`` that restate the CSR metadata, ``fixed_split_size``, ``disable_split_kv``) and refused at every other value;
-none of them changes an output bit.
+none of them changes an output bit. The rules are the same for every KV cache format; ``k_scale`` / ``v_scale`` are operands
+of the per-tensor low-bit KV classes and unit-only for the others (above).
+
+The low-bit KV classes under ``use_cuda_graph=True`` (the paged decode and prefill wrappers; the ragged wrapper refuses the
+flag for every class): every class runs on the fixed launch, with the same contract and capacities. The kernels of a low-bit
+cache are the row body's for every geometry (their fixed-launch variants read the unit and group counts from the counts
+table like the bf16 ones; the conversion stage walks the same units), so a replay's bits are those of an eager call of the
+same class on the same batch. Frozen with the mask mode at the first plan: the KV cache dtype, ``use_token_head_sf`` and
+``v_sf_swizzled`` (they select the captured kernels; ``fast_decode_plan``, which has no argument for the last two, keeps
+them). Scales:
+
+* the NVFP4 block scales and the token-head scale tensors of ``kv_cache_sf`` are operands the captured kernels read in
+  place, like the cache: the tensors of the capture are those of every replay, and a replay reads their current contents;
+* the per-tensor ``k_scale`` / ``v_scale`` reach the kernels as launch constants (the key scale inside the softmax constant
+  ``c``, the value scale as the epilogue's multiplier), which a captured graph holds. They are frozen at the wrapper's first
+  ``run()``: a later ``run()`` with another value raises, since a replay could not follow it. A device-tensor scale is read
+  once per tensor version and never inside a capture (``neutral.resolve_scale``: a tensor the wrapper has not seen before
+  the capture raises there); writing a new value into the tensor after the capture does not reach a replay.
 """
 
 from __future__ import annotations
@@ -160,22 +223,65 @@ from .spec import (
     MASK_KEY_RANGES,
     MASK_KEY_SET,
     MASK_NON_CAUSAL,
+    TH_KV_FMTS,
     mask_mode_of_causal,
     scale_log2,
 )
+from .spec import class_name as _class_name
 
 CLASS = "attention.bf16"
 #: unit tables a ranged delegate keeps per plan() (one per distinct range tensor and window pair; the oldest is dropped first)
 RANGE_PLANS_KEPT = 8
+#: The KV cache dtypes of the attention classes: bf16 (the bf16 class), the two fp8 formats (the fp8-KV classes).
+KV_DTYPES = {
+    torch.bfloat16: "bf16",
+    torch.float8_e4m3fn: "e4m3",
+    torch.float8_e5m2: "e5m2",
+    torch.uint8: "nvfp4",  # FlashInfer's packed NVFP4 KV cache (block scales in kv_cache_sf)
+}
+if hasattr(torch, "float4_e2m1fn_x2"):
+    KV_DTYPES[torch.float4_e2m1fn_x2] = "nvfp4"
+_SF_BLOCK = 16
 #: The compute capabilities the class is stated and tested for: SM100 (B200), SM103 (B300), SM107 (Rubin).
 ATTENTION_ARCHS = ((10, 0), (10, 3), (10, 7))
 _MAX_PAGE = 128
 
 
-def _dtype(x) -> torch.dtype:
+#: The name of the family in a typed error raised before the KV cache format (hence the class) of a plan is known.
+FAMILY = "attention"
+
+
+def _per_tensor(kv_fmt: str) -> bool:
+    """Whether the format's class takes the per-tensor ``k_scale`` / ``v_scale`` as operands (a low-bit class without
+    per-(token, head) scales)."""
+    return kv_fmt != "bf16" and kv_fmt not in TH_KV_FMTS
+
+
+def _plan_scale_log2(sm_scale: float) -> float:
+    """``scale_log2(sm_scale)``, or ``inf`` beyond the binary32 range: a per-tensor low-bit class may plan such a scale,
+    since it forms its constant with ``k_scale`` at ``run()``."""
+    try:
+        return scale_log2(sm_scale)
+    except OverflowError:
+        return math.inf
+
+
+def _dtype(x, name: str, cls: str) -> torch.dtype:
+    """A ``plan()`` dtype argument (a ``torch.dtype``, a torch dtype name, or None for bf16); anything that does not name a torch
+    dtype raises the typed error of ``cls``."""
     from ...utils import canonicalize_torch_dtype
 
-    return canonicalize_torch_dtype(x) if x is not None else torch.bfloat16
+    if x is None:
+        return torch.bfloat16
+    try:
+        dt = canonicalize_torch_dtype(x)
+    except (AttributeError, TypeError):
+        dt = None
+    if not isinstance(dt, torch.dtype):
+        raise unsupported(
+            cls, f"{name} {x!r}", "a torch.dtype or the name of one (e.g. torch.uint8)"
+        )
+    return dt
 
 
 class BatchInvariantAttention:
@@ -198,6 +304,7 @@ class BatchInvariantAttention:
     _mask_buffer: Optional[torch.Tensor] = None
     _mask_indptr_buffer: Optional[torch.Tensor] = None
     _masked: bool = False
+    _frozen_scales: Optional[Tuple[float, float]] = None
 
     def __init__(
         self,
@@ -259,6 +366,9 @@ class BatchInvariantAttention:
         # kind "ranges": the planned batch's host metadata and the unit tables built from it per (ranges, windows)
         self._range_meta: Optional[dict] = None
         self._range_plans: Dict[tuple, engine._Planned] = {}
+        self._kv_fmt = "bf16"  # the planned KV cache format (spec.KV_FMTS): the class the plan belongs to
+        self._kv_dtype = torch.bfloat16
+        self._v_sf_swizzled = False  # the planned layout of an NVFP4 cache's V block scales (engine.check_v_sf_layout)
         # use_cuda_graph=True (decode): the caller's persistent page-table buffers, the fixed launch of the first plan and
         # what the first run() asked for
         self.graph = bool(use_cuda_graph)
@@ -266,6 +376,9 @@ class BatchInvariantAttention:
         self._fixed = None
         self._frozen_plan = None
         self._frozen_run = None
+        # the softmax constant and the value scale of the first run() of a per-tensor low-bit KV plan (launch constants of
+        # the captured kernels)
+        self._frozen_scales = None
         self._has_sinks = (
             None  # the sinks declaration of a use_cuda_graph=True wrapper's plans
         )
@@ -430,6 +543,12 @@ class BatchInvariantAttention:
                 self._PLAN_ARGS_OUTSIDE_THE_CLASS.get(name, "the class's own inputs"),
             )
 
+    def check_dtype_args(self, **dtypes) -> None:
+        """The wrappers call this with their ``plan()`` dtype arguments (``name=value``) before they canonicalize them: a value that
+        names no torch dtype (a string such as ``"nvfp4"``) raises the typed error instead of the lookup's ``AttributeError``."""
+        for name, value in dtypes.items():
+            _dtype(value, name, FAMILY)
+
     def workspace_bytes(
         self,
         qo_indptr: Optional[torch.Tensor],
@@ -445,6 +564,7 @@ class BatchInvariantAttention:
         causal: bool = True,
         masked: bool = False,
         packed: bool = False,
+        kv_data_type=None,
     ) -> int:
         """The wrappers' ``workspace_size``: the float workspace bytes the split-KV plan of this batch needs (0 when every unit is
         fused; a smaller buffer makes ``plan()`` fall back to fused units, which cost parallelism, never bits). ``causal`` and
@@ -453,7 +573,9 @@ class BatchInvariantAttention:
         is not read), else ``causal`` selects the causal or the non-causal class. Kind ``"ranges"`` (always the ``key_ranges``
         mode): the ranges arrive at ``run()``, so the size is that of the batch whose every token's range is its request's whole
         key range -- an upper bound for any ranges (the unit count does not depend on them and every split group's chunks are at
-        most these)."""
+        most these).
+        ``kv_data_type``: the KV cache dtype the batch will be planned with (``None``: bf16); the low-bit classes plan with
+        their own default configuration."""
         D = self._check_head_dim(head_dim)
         self._check_heads(num_qo_heads, num_kv_heads)
         page_size = self._check_page_size(page_size)
@@ -492,6 +614,8 @@ class BatchInvariantAttention:
                 torch.tensor(q_lens, dtype=torch.int64, device="cpu"),
             )
             ranges = torch.stack((torch.zeros_like(hi), hi), dim=1)
+        # every low-bit format plans with the same configuration; a dtype the classes do not take is plan()'s to refuse
+        kv_fmt = KV_DTYPES.get(_dtype(kv_data_type, "kv_data_type", FAMILY), "bf16")
         return engine.workspace_bytes(
             qo_host,
             kv_host,
@@ -501,7 +625,7 @@ class BatchInvariantAttention:
             D,
             page_size,
             window_left,
-            engine.default_config(D=D),
+            engine.default_config(D=D, kv_fmt=kv_fmt),
             self.device,
             ragged=self.kind == "ragged",
             mask_mode=mask_mode,
@@ -733,11 +857,22 @@ class BatchInvariantAttention:
         block_tables: Optional[torch.Tensor] = None,
         kv_indptr_host: Optional[torch.Tensor] = None,
         fast: bool = False,
+        keep_format: bool = False,
+        v_sf_swizzled: bool = False,
         has_sinks: Optional[bool] = None,
     ) -> None:
         """The wrappers' ``plan`` arguments; every input outside the class raises before any work. ``has_sinks`` declares
         whether every ``run()`` of this plan is given sinks (``True`` / ``False``: a run that departs from it raises);
         ``None`` leaves the choice to each run.
+
+        ``v_sf_swizzled`` (the NVFP4-KV class on the paged wrappers) states the layout of the V block scales ``run()`` will be
+        given, which the bytes cannot tell: ``False`` is the linear layout ``nvfp4_quantize_append_paged_kv_cache`` writes,
+        ``True`` the 4-token swizzle trtllm-gen reads (``engine.check_v_sf_layout``). The K block scales are linear either way.
+        The layout is an address of the same scale bytes: the class, its terms and its fingerprint do not depend on it.
+        ``keep_format``: a replan that cannot restate ``use_token_head_sf`` / ``v_sf_swizzled``
+        (``flashinfer.decode.fast_decode_plan`` has neither argument) keeps those of the wrapper's last plan, as it keeps the
+        mask mode, and the two arguments are not read; the KV cache dtype is an argument of that function and is restated.
+        The wrappers' own ``plan()`` never sets it: there the two arguments are bools and anything else raises.
 
         Arguments the class does not consume, at the values serving engines pass on every call (``neutral.py``):
         ``fixed_split_size`` of ``None`` / ``-1`` or any positive size is accepted and not used (the chunk length is a class
@@ -746,9 +881,13 @@ class BatchInvariantAttention:
         ``block_tables`` must list the pages of the CSR triple -- host tensors are compared on the host, and the block-table
         comparison shares the one readback of the page-index bounds.
 
-        ``fast`` (``flashinfer.decode.fast_decode_plan``): the replan of a ``use_cuda_graph=True`` wrapper without device
-        readbacks -- ``kv_indptr_host`` is the host copy of ``kv_indptr`` when given, every last-page length is 1 at page
-        size 1 (as that function assumes), and the page indices are not range-checked."""
+        ``fast`` (``flashinfer.decode.fast_decode_plan``): the replan of a ``use_cuda_graph=True`` wrapper. The page indices
+        are not range-checked, and what the replan reads from the device depends on where the other metadata is.
+        ``kv_indptr`` on the device is copied to the host at every page size unless ``kv_indptr_host``, its host copy, is
+        given. ``kv_last_page_len`` on the device is copied to the host from page size 2 up, with or without
+        ``kv_indptr_host``, and is not read at page size 1 (a request's key count is its page count, as that function
+        assumes); ``kv_last_page_len`` on the host is read at every page size. The replan is free of device readbacks with
+        ``kv_indptr_host`` given and either page size 1 or ``kv_last_page_len`` on the host."""
         D = self._check_head_dim(head_dim_qk)
         if head_dim_vo is not None and int(head_dim_vo) != D:
             raise unsupported(
@@ -758,16 +897,27 @@ class BatchInvariantAttention:
             )
         self._check_heads(num_qo_heads, num_kv_heads)
         g = num_qo_heads // num_kv_heads
+        # the KV cache format selects the class; until it is known the typed errors name the family
+        kv_dtype = _dtype(kv_data_type, "kv_data_type", FAMILY)
+        if kv_dtype not in KV_DTYPES:
+            raise unsupported(
+                FAMILY,
+                f"kv_data_type {kv_dtype}",
+                "a bf16, float8_e4m3fn, float8_e5m2 or uint8 (packed NVFP4) KV cache",
+            )
+        kv_fmt = KV_DTYPES[kv_dtype]
+        if kv_fmt == "nvfp4":
+            kv_dtype = torch.uint8  # the packed cache's storage dtype (a float4_e2m1fn_x2 cache is viewed as its bytes)
+        cls = _class_name(kv_fmt)
         for name, dt in (
             ("q_data_type", q_data_type),
-            ("kv_data_type", kv_data_type),
             ("o_data_type", o_data_type),
         ):
-            if _dtype(dt) != torch.bfloat16:
+            if _dtype(dt, name, cls) != torch.bfloat16:
                 raise unsupported(
-                    CLASS,
-                    f"{name} {_dtype(dt)}",
-                    "bf16 queries, keys, values and output",
+                    cls,
+                    f"{name} {_dtype(dt, name, cls)}",
+                    "bf16 queries and output (the KV cache may be bf16, float8_e4m3fn, float8_e5m2 or packed NVFP4)",
                 )
         page_size = self._check_page_size(page_size)
         masked = custom_mask is not None or packed_custom_mask is not None
@@ -785,6 +935,21 @@ class BatchInvariantAttention:
                 f"window_left {window_left} at plan()",
                 "the windows of run(causal_window_left=..., range_window_left=...)",
             )
+        if keep_format:
+            use_token_head_sf = self._kv_fmt in TH_KV_FMTS
+            v_sf_swizzled = self._v_sf_swizzled
+        try:
+            engine.check_v_sf_layout(
+                v_sf_swizzled, kv_fmt, self.kind == "ragged", page_size
+            )
+        except ValueError as e:
+            raise unsupported(
+                cls,
+                f"v_sf_swizzled={v_sf_swizzled!r}",
+                "False (linear V block scales, the layout nvfp4_quantize_append_paged_kv_cache writes) for every class, or "
+                "True (the 4-token swizzle of trtllm-gen) for a packed NVFP4 cache on the paged wrappers with a page size "
+                f"that is a multiple of {engine.V_SF_SWIZZLE_TOKENS} ({e})",
+            ) from None
         if logits_soft_cap is not None and logits_soft_cap > 0:
             raise unsupported(
                 CLASS, f"logits_soft_cap {logits_soft_cap}", "no logits soft cap"
@@ -805,11 +970,31 @@ class BatchInvariantAttention:
             )
         neutral.check_split_request(CLASS, fixed_split_size, disable_split_kv)
         if use_token_head_sf:
-            raise unsupported(CLASS, "use_token_head_sf", "unscaled bf16 K / V")
+            if kv_fmt + "th" not in TH_KV_FMTS:
+                raise unsupported(
+                    cls,
+                    f"use_token_head_sf with kv_data_type {kv_dtype}",
+                    "per-(token, head) scales over a float8_e4m3fn or float8_e5m2 KV cache",
+                )
+            kv_fmt += "th"
+            cls = _class_name(kv_fmt)
         if causal is None:
             # a replan that does not restate the mask mode (``fast_decode_plan`` has no such argument): the last plan's stays
             causal = self._causal
         mask_mode, window_left = self._check_mask_mode(causal, window_left, masked)
+        if kv_fmt != "bf16" and mask_mode in (MASK_KEY_RANGES, MASK_KEY_SET):
+            raise unsupported(
+                cls,
+                (
+                    "bidirectional ranges"
+                    if mask_mode == MASK_KEY_RANGES
+                    else "a custom mask"
+                )
+                + f" with a {kv_dtype} KV cache"
+                + (" and per-(token, head) scales" if kv_fmt in TH_KV_FMTS else ""),
+                "a bf16 KV cache with a custom mask or bidirectional ranges (the classes whose rows' keys are data are "
+                "bf16-KV classes), or this cache under the causal or the non-causal class",
+            )
         if has_sinks and mask_mode in (MASK_KEY_RANGES, MASK_KEY_SET):
             raise unsupported(
                 CLASS,
@@ -820,18 +1005,18 @@ class BatchInvariantAttention:
                 "no sinks (the classes whose rows' keys are data have no sink member)",
             )
         if sm_scale is not None:
-            ok = math.isfinite(float(sm_scale)) and float(sm_scale) > 0.0
-            if ok:
-                try:
-                    ok = scale_log2(float(sm_scale)) != 0.0
-                except OverflowError:
-                    ok = False
-            if not ok:
+            try:
+                if _per_tensor(kv_fmt):
+                    # the class's constant is formed with k_scale: run() checks it, when the scale is known
+                    engine.check_sm_scale_operand(sm_scale)
+                else:
+                    engine.check_sm_scale(sm_scale, None if kv_fmt == "bf16" else 1.0)
+            except (ValueError, TypeError):
                 raise unsupported(
                     CLASS,
                     f"sm_scale {sm_scale}",
                     "a positive finite sm_scale whose log2 scale is a nonzero binary32 number",
-                )
+                ) from None
         if self.kind == "decode":
             if q_len_per_req < 1:
                 raise unsupported(
@@ -972,7 +1157,9 @@ class BatchInvariantAttention:
                     "a paged plan without kv_indices / kv_last_page_len",
                     "the paged KV CSR triple",
                 )
-            if fast and page_size == 1:
+            if fast and page_size == 1 and kv_last_page_len.device.type != "cpu":
+                # a fast replan reads nothing back from the device: with one-key pages a request's key count is its page
+                # count (a request without keys has no page); last-page lengths given on the host are read below
                 last_host = torch.ones(kv_spans.numel(), dtype=torch.int64)
             else:
                 last_host = kv_last_page_len.to("cpu", non_blocking=False).to(
@@ -1116,11 +1303,12 @@ class BatchInvariantAttention:
                     str(e),
                     "a custom_mask of sum(q_len * kv_len) elements, or its segment_packbits(bitorder='little') bytes",
                 ) from None
-        config = engine.default_config(D=D)
+        config = engine.default_config(D=D, kv_fmt=kv_fmt)
         if (
             D in engine.Q2_DEFAULT_DIMS
             and self.kind != "decode"
             and g >= engine.Q2_DEFAULT_MIN_GROUP[D]
+            and kv_fmt == "bf16"
         ):
             from dataclasses import replace
 
@@ -1160,6 +1348,10 @@ class BatchInvariantAttention:
                     has_sinks,
                     mask_mode=mask_mode,
                     key_mask=custom_mask if masked else None,
+                    kv_fmt=kv_fmt,
+                    kv_dtype=kv_dtype,
+                    v_sf_swizzled=v_sf_swizzled,
+                    cls=cls,
                 )
             self._masked = masked
             return
@@ -1199,6 +1391,7 @@ class BatchInvariantAttention:
                 causal=mask_mode != MASK_NON_CAUSAL,
                 key_sets=key_sets,
                 has_sinks=has_sinks,
+                kv_fmt=kv_fmt,
             )
         # the kernels read the page table on the device as int32 (CPU metadata, as the other wrappers accept, is staged here) from
         # snapshots: kv_indptr's is the plan's own (engine.plan_attention: the descriptor table holds its offsets; kind "ranges"
@@ -1223,13 +1416,17 @@ class BatchInvariantAttention:
         self._max_page = max_page
         self._total_kv = int(kv_indptr_host[-1]) if kv_indptr_host.numel() else 0
         self._sm_scale = float(sm_scale) if sm_scale is not None else 1.0 / math.sqrt(D)
-        self._scale_log2 = scale_log2(self._sm_scale)
+        self._scale_log2 = _plan_scale_log2(self._sm_scale)
         self._window_left = int(window_left)
         self._causal = mask_mode != MASK_NON_CAUSAL
         self._total_q = int(qo_host[-1].item()) if qo_host.numel() else 0
         self._heads = (num_qo_heads, num_kv_heads, D)
         self._page = page_size
         self._masked = masked
+        self._kv_fmt = kv_fmt
+        self._kv_dtype = kv_dtype
+        self._v_sf_swizzled = v_sf_swizzled
+        self.CLASS = cls  # the planned class names the typed errors from here on
 
     def _check_graph_mask(
         self,
@@ -1299,16 +1496,19 @@ class BatchInvariantAttention:
         key_sets: Optional[engine.KeySets] = None,
         ranges: Optional[torch.Tensor] = None,
         has_sinks: Optional[bool] = None,
+        kv_fmt: str = "bf16",
     ) -> Tuple[engine._Planned, engine.AttnConfig]:
         """The engine's plan in the wrapper's workspace, and the configuration it was built with. ``key_sets`` (the ``key_set``
         mode) or ``ranges`` (the ``key_ranges`` mode) select what a row sees; neither: the causal mode, or with
-        ``causal=False`` the non-causal mode (``engine.plan_attention``)."""
+        ``causal=False`` the non-causal mode (``engine.plan_attention``). ``kv_fmt``: the planned KV cache format."""
         # the visibility data of the two modes whose keys are data; the other two plans state nothing here
         visibility: Dict[str, Any] = {
             name: data
             for name, data in (("key_sets", key_sets), ("ranges", ranges))
             if data is not None
         }
+        # the bf16 class's plan reaches the engine with the bf16 class's arguments; a low-bit class adds its cache format
+        fmt_kw: Dict[str, Any] = {} if kv_fmt == "bf16" else {"kv_fmt": kv_fmt}
         try:
             planned = engine.plan_attention(
                 qo_host,
@@ -1327,6 +1527,7 @@ class BatchInvariantAttention:
                 has_sinks=has_sinks,
                 null_requests=self.kind == "decode",
                 **visibility,
+                **fmt_kw,
             )
         except engine.WorkspaceTooSmall:
             # the planner's split units need more partials space than the caller's workspace holds: plan fused units instead (every unit
@@ -1352,6 +1553,7 @@ class BatchInvariantAttention:
                     has_sinks=has_sinks,
                     null_requests=self.kind == "decode",
                     **visibility,
+                    **fmt_kw,
                 )
             except engine.WorkspaceTooSmall as e:
                 raise unsupported(
@@ -1385,16 +1587,33 @@ class BatchInvariantAttention:
         *,
         mask_mode: str,
         key_mask: Optional[torch.Tensor] = None,
+        kv_fmt: str = "bf16",
+        kv_dtype: torch.dtype = torch.bfloat16,
+        v_sf_swizzled: bool = False,
+        cls: str = CLASS,
     ) -> None:
         """The plan of a ``use_cuda_graph=True`` wrapper: the first builds the fixed launch, every one is written into its
         tables and the wrapper's page-table buffers (``engine.FixedLaunch``), after the frozen options are checked. A prefill
         wrapper's kernel knobs (the paired placement, the ring) are those of the first plan; its row capacity is
-        ``max_total_num_rows`` or, without it, the first plan's row count."""
+        ``max_total_num_rows`` or, without it, the first plan's row count. ``kv_fmt`` (with its cache dtype and the planned
+        class's name ``cls``) and ``v_sf_swizzled`` select the captured kernels like the mask mode and are frozen with it."""
         assert self._kv_buffers is not None
         indptr_buf, indices_buf, last_buf = self._kv_buffers
-        c = scale_log2(sm_scale)
-        # the mask mode is frozen with the rest: it selects the captured kernels (the body and the fixup of that class)
-        frozen = (Hq, Hkv, D, page, window_left, c, mask_mode)
+        c = _plan_scale_log2(sm_scale)
+        # the mask mode is frozen with the rest: it selects the captured kernels (the body and the fixup of that class), as do
+        # the KV cache format and the layout of an NVFP4 cache's V block scales
+        frozen = (
+            Hq,
+            Hkv,
+            D,
+            page,
+            window_left,
+            # a per-tensor class forms its constant with k_scale at run(): its plan is identified by sm_scale itself
+            sm_scale if _per_tensor(kv_fmt) else c,
+            mask_mode,
+            kv_fmt,
+            bool(v_sf_swizzled),
+        )
         if self._frozen_plan is not None and frozen != self._frozen_plan:
             names = (
                 "num_qo_heads",
@@ -1404,6 +1623,8 @@ class BatchInvariantAttention:
                 "window_left",
                 "sm_scale (its binary32 log2 scale)",
                 "causal (the mask mode)",
+                "kv_data_type / use_token_head_sf (the KV cache format)",
+                "v_sf_swizzled",
             )
             changed = ", ".join(
                 f"{n} {new} after {old}"
@@ -1411,7 +1632,7 @@ class BatchInvariantAttention:
                 if new != old
             )
             raise unsupported(
-                CLASS,
+                cls,
                 f"a plan() of a use_cuda_graph=True wrapper with {changed}",
                 "the options of the wrapper's first plan (a captured graph holds them); only the KV lengths and the page "
                 "table may change",
@@ -1421,13 +1642,13 @@ class BatchInvariantAttention:
         if has_sinks is not None:
             if self._has_sinks is not None and bool(has_sinks) != self._has_sinks:
                 raise unsupported(
-                    CLASS,
+                    cls,
                     f"a plan() of a use_cuda_graph=True wrapper with has_sinks={has_sinks} after has_sinks={self._has_sinks}",
                     "the sinks declaration of the wrapper's first plan (a captured graph holds the kernels it selects)",
                 )
             if self._frozen_run is not None and self._frozen_run[2] != bool(has_sinks):
                 raise unsupported(
-                    CLASS,
+                    cls,
                     f"has_sinks={has_sinks} on a use_cuda_graph=True wrapper whose first run() was "
                     + ("with" if self._frozen_run[2] else "without")
                     + " sinks",
@@ -1454,12 +1675,14 @@ class BatchInvariantAttention:
                 kv_indptr=indptr_buf,
                 mask_mode=mask_mode,
                 key_buffer=self._mask_buffer if key_mask is not None else None,
+                kv_fmt=kv_fmt,
             )
         else:
             from dataclasses import replace
 
             # the kernel is the first plan's; the unit kind is this plan's
             config = replace(fixed.config, split_policy=config.split_policy)
+        fmt_kw: Dict[str, Any] = {} if kv_fmt == "bf16" else {"kv_fmt": kv_fmt}
         planned = engine.plan_attention(
             qo_host,
             kv_indptr_host,
@@ -1475,6 +1698,7 @@ class BatchInvariantAttention:
             non_blocking=non_blocking,
             has_sinks=self._has_sinks if has_sinks is None else bool(has_sinks),
             key_mask=key_mask,
+            **fmt_kw,
         )
         # the captured kernels read the page table from the wrapper's buffers: refreshed here unless the caller's tensors are
         # those buffers
@@ -1507,6 +1731,10 @@ class BatchInvariantAttention:
         self._total_q = total_q
         self._heads = (Hq, Hkv, D)
         self._page = page
+        self._kv_fmt = kv_fmt
+        self._kv_dtype = kv_dtype
+        self._v_sf_swizzled = v_sf_swizzled
+        self.CLASS = cls  # the planned class names the typed errors from here on
         self._frozen_plan = frozen
 
     def validate_forward_options(
@@ -1528,15 +1756,25 @@ class BatchInvariantAttention:
             sm_scale if sm_scale is not None else 1.0 / math.sqrt(self._heads[2])
         )
         try:
-            c = engine.check_sm_scale(effective_scale)
+            if _per_tensor(self._kv_fmt):
+                c = _plan_scale_log2(engine.check_sm_scale_operand(effective_scale))
+            else:
+                c = engine.check_sm_scale(
+                    effective_scale, None if self._kv_fmt == "bf16" else 1.0
+                )
         except ValueError:
             raise unsupported(
                 CLASS,
                 f"sm_scale {sm_scale}",
                 "a positive finite sm_scale whose log2 scale is a nonzero binary32 number",
             ) from None
-        # The kernel consumes a binary32 log2 scale, not the caller's Python float.
-        if c != self._scale_log2:
+        # The kernel consumes a binary32 log2 scale, not the caller's Python float; a per-tensor class forms it with
+        # k_scale at run(), from the planned sm_scale itself.
+        if (
+            effective_scale != self._sm_scale
+            if _per_tensor(self._kv_fmt)
+            else c != self._scale_log2
+        ):
             raise unsupported(
                 CLASS,
                 f"sm_scale {effective_scale} at forward() after planning {self._sm_scale}",
@@ -1602,7 +1840,7 @@ class BatchInvariantAttention:
         likewise asks for nothing."""
         if self._planned is None:
             raise RuntimeError("plan() must be called before run()")
-        self._refuse_run_options(
+        k_scale, v_scale = self._refuse_run_options(
             has_sinks=self._planned.has_sinks,
             return_lse=return_lse,
             lse_base=lse_base,
@@ -1635,6 +1873,9 @@ class BatchInvariantAttention:
             kv_indptr=self._kv_indptr,
             config=self._config,
             enable_pdl=enable_pdl,
+            kv_cache_sf=kv_cache_sf,
+            k_scale=k_scale,
+            v_scale=v_scale,
         )
 
     def _refuse_run_options(
@@ -1650,9 +1891,10 @@ class BatchInvariantAttention:
         skip_softmax_threshold_scale_factor=None,
         use_fp16_softmax: Optional[bool] = None,
         uses_spcompress: Optional[bool] = None,
-    ) -> None:
+    ) -> Tuple[float, float]:
         """The ``run()`` options outside the class: any of them set raises the typed error. ``has_sinks``: the plan's sinks
-        declaration."""
+        declaration. Returns the per-tensor ``(k_scale, v_scale)`` of ``scales`` as numbers (1.0 for a class without them)."""
+        cls = self.CLASS
         if sinks is not None and (self.kind == "ranges" or self._masked):
             raise unsupported(
                 CLASS,
@@ -1665,7 +1907,7 @@ class BatchInvariantAttention:
         mismatch = engine.sinks_declaration_mismatch(has_sinks, sinks)
         if mismatch is not None:
             raise unsupported(
-                CLASS,
+                cls,
                 mismatch,
                 "the same sinks choice at every run() of the plan (a new plan() changes the declaration)",
             )
@@ -1678,19 +1920,48 @@ class BatchInvariantAttention:
         if return_lse:
             if lse_base not in LSE_BASES:
                 raise unsupported(
-                    CLASS, f"lse_base {lse_base!r}", 'lse_base "log2" or "ln"'
+                    cls, f"lse_base {lse_base!r}", 'lse_base "log2" or "ln"'
                 )
             if lse_layout not in ("NH", "HN"):
                 raise unsupported(
-                    CLASS, f"lse_layout {lse_layout!r}", 'lse_layout "NH" or "HN"'
+                    cls, f"lse_layout {lse_layout!r}", 'lse_layout "NH" or "HN"'
                 )
-        neutral.check_unit_scales(CLASS, scales)
-        if kv_cache_sf is not None:
-            raise unsupported(CLASS, "a scaled (fp8 / fp4) KV cache", "a bf16 KV cache")
+        lowbit = self._kv_fmt != "bf16"
+        th = self._kv_fmt in TH_KV_FMTS
+        # the query and the output are unscaled bf16 for every class, K / V for a bf16 cache: a scale of None or exactly 1.0 is
+        # that operand (serving engines pass 1.0 on every call), any other value is refused; the per-tensor low-bit KV classes
+        # take the K / V scales as operands; the token-head-scale classes have their scales per key, so a per-tensor K / V
+        # scale is unit-only there too
+        neutral.check_unit_scales(
+            cls, scales, free=("k_scale", "v_scale") if lowbit and not th else ()
+        )
+        k_scale = self._scalar(scales[1] if len(scales) > 1 else None, "k_scale", cls)
+        v_scale = self._scalar(scales[2] if len(scales) > 2 else None, "v_scale", cls)
+        fp4 = self._kv_fmt == "nvfp4"
+        if kv_cache_sf is not None and not (fp4 or th):
+            raise unsupported(
+                cls,
+                "kv_cache_sf on a plan without scale tensors",
+                "a bf16 KV cache, an fp8 KV cache with the per-tensor k_scale / v_scale, an fp8 KV cache planned with "
+                "use_token_head_sf=True, or an NVFP4 cache (kv_data_type uint8)",
+            )
+        if th and (not isinstance(kv_cache_sf, (tuple, list)) or len(kv_cache_sf) != 2):
+            raise unsupported(
+                cls,
+                "a use_token_head_sf plan without kv_cache_sf=(k_sf, v_sf)",
+                "the (k_sf, v_sf) tuple of float32 per-(token, head) scales with the cache",
+            )
+        if fp4 and kv_cache_sf is None:
+            raise unsupported(
+                cls,
+                "an NVFP4 KV cache without kv_cache_sf",
+                "the (k_sf, v_sf) e4m3 block scales (one per 16 elements of the head dim) with the cache",
+            )
         if skip_softmax_threshold_scale_factor is not None:
             raise unsupported(
                 CLASS, "skip_softmax_threshold_scale_factor", "the full softmax"
             )
+        return k_scale, v_scale
 
     def _launch(
         self,
@@ -1709,8 +1980,17 @@ class BatchInvariantAttention:
         kv_indptr: torch.Tensor,
         config: engine.AttnConfig,
         enable_pdl: Optional[bool],
+        kv_cache_sf=None,
+        k_scale: float = 1.0,
+        v_scale: float = 1.0,
     ):
-        """Check ``run()``'s tensors against ``planned`` and launch it: ``out``, or ``(out, lse)`` with ``return_lse``."""
+        """Check ``run()``'s tensors against ``planned`` and launch it: ``out``, or ``(out, lse)`` with ``return_lse``.
+        ``kv_cache_sf`` and the per-tensor ``k_scale`` / ``v_scale`` are the planned low-bit class's (``_refuse_run_options``
+        has checked which of them the class takes)."""
+        cls = self.CLASS
+        lowbit = self._kv_fmt != "bf16"
+        th = self._kv_fmt in TH_KV_FMTS
+        fp4 = self._kv_fmt == "nvfp4"
         Hq, Hkv, D = self._heads
         # the caller's tensor: the kernels may run on a reshaped or packed copy of it
         q_source = q
@@ -1732,14 +2012,22 @@ class BatchInvariantAttention:
             raise unsupported(
                 CLASS, f"{q.shape[0]} query rows", f"the planned {self._total_q}"
             )
+        if fp4:  # a float4_e2m1fn_x2 cache is the same bytes
+            k, v = (
+                t.view(torch.uint8) if KV_DTYPES.get(t.dtype) == "nvfp4" else t
+                for t in (k, v)
+            )
         if (
             q.dtype != torch.bfloat16
-            or k.dtype != torch.bfloat16
-            or v.dtype != torch.bfloat16
+            or k.dtype != self._kv_dtype
+            or v.dtype != self._kv_dtype
         ):
             raise unsupported(
-                CLASS, f"dtypes ({q.dtype}, {k.dtype}, {v.dtype})", "bf16 q, k and v"
+                cls,
+                f"dtypes ({q.dtype}, {k.dtype}, {v.dtype})",
+                f"bf16 q and the planned {self._kv_dtype} k and v",
             )
+        W = D // 2 if fp4 else D  # the cache row: D elements, or D / 2 packed bytes
         if (
             q.device != self.device
             or k.device != self.device
@@ -1756,16 +2044,16 @@ class BatchInvariantAttention:
         for name, t in (("k", k), ("v", v)):
             if self.kind == "ragged":
                 ok = t.dim() == 3 and (
-                    tuple(t.shape[1:]) == (Hkv, D)
+                    tuple(t.shape[1:]) == (Hkv, W)
                     if nhd
-                    else (t.shape[0] == Hkv and t.shape[2] == D)
+                    else (t.shape[0] == Hkv and t.shape[2] == W)
                 )
-                want = f"(total_kv, {Hkv}, {D})" if nhd else f"({Hkv}, total_kv, {D})"
+                want = f"(total_kv, {Hkv}, {W})" if nhd else f"({Hkv}, total_kv, {W})"
                 if ok and (t.shape[0] if nhd else t.shape[1]) < self._total_kv:
                     ok = False
                     want += f" with at least the planned {self._total_kv} tokens"
             else:
-                inner = (self._page, Hkv, D) if nhd else (Hkv, self._page, D)
+                inner = (self._page, Hkv, W) if nhd else (Hkv, self._page, W)
                 ok = t.dim() == 4 and tuple(t.shape[1:]) == inner
                 want = f"(num_pages, {', '.join(map(str, inner))})"
                 if ok and t.shape[0] <= self._max_page:
@@ -1774,9 +2062,12 @@ class BatchInvariantAttention:
             if ok and t.stride(-1) != 1:
                 ok = False
                 want += " with a unit stride along the head dim (the kernels are compiled for it)"
-            if ok and (t.data_ptr() % 16 or any(s % 8 for s in t.stride()[:-1])):
+            if ok and (
+                t.data_ptr() % 16
+                or any(s % (16 // t.element_size()) for s in t.stride()[:-1])
+            ):
                 ok = False
-                want += " 16-byte aligned (base address and outer strides: the TMA descriptors)"
+                want += " 16-byte aligned (base address and outer strides: the TMA descriptors and the 16-byte loads)"
             if not ok:
                 raise unsupported(
                     CLASS,
@@ -1808,13 +2099,13 @@ class BatchInvariantAttention:
             )
         elif engine._output_overlaps_kv(out, k, v):
             raise unsupported(
-                CLASS,
+                cls,
                 "an output that aliases the KV cache",
                 "an output byte span disjoint from the KV caches (CTAs store rows while others still read pages)",
             )
         elif engine._overlaps_any(out, storage):
             raise unsupported(
-                CLASS,
+                cls,
                 "an output that aliases the float workspace buffer",
                 "an output byte span disjoint from the workspace (the launch stores its split-KV partials there)",
             )
@@ -1826,13 +2117,59 @@ class BatchInvariantAttention:
                 "an output that aliases the plan's tables, the page-index table or the custom mask buffer",
                 "an output byte span disjoint from them (CTAs store rows while others still read the tables and the key bits)",
             )
+        k_sf = v_sf = None
+        if fp4:
+            k_sf, v_sf = self._block_scales(kv_cache_sf, k, v, D, cls)
+            if engine._output_overlaps_kv(out, k_sf, v_sf):
+                raise unsupported(
+                    cls,
+                    "an output that aliases the NVFP4 block scales",
+                    "an output byte span disjoint from kv_cache_sf (CTAs store rows while others still read scales)",
+                )
+        if th:
+            k_sf, v_sf = kv_cache_sf
+            try:
+                engine.check_token_head_scales(k_sf, v_sf, k, v, out)
+            except ValueError as e:
+                raise unsupported(
+                    cls,
+                    f"kv_cache_sf of this form ({e})",
+                    "float32 (k_sf, v_sf) on the wrapper's device, each of its cache's shape minus the head dim, disjoint "
+                    "from out",
+                ) from None
+        if engine.scales_overlap_storage(storage, k_sf, v_sf):
+            raise unsupported(
+                cls,
+                "kv_cache_sf that aliases the float workspace buffer",
+                "scale tensors disjoint from the workspace (the launch stores its split-KV partials there while CTAs read "
+                "the scales)",
+            )
+        c, vs = self._scale_log2, 1.0
+        if lowbit and not th:
+            # the fp8-KV chain: the key scale inside the one log2 constant (formed in double, rounded once), the value scale as the
+            # epilogue's binary32 multiplier
+            try:
+                c = engine.check_sm_scale(self._sm_scale, k_scale)
+                vs = engine.check_v_scale(v_scale)
+            except ValueError as e:
+                raise unsupported(
+                    cls,
+                    f"k_scale {k_scale} / v_scale {v_scale}",
+                    "a positive k_scale within the binary32 range whose log2 scale with sm_scale is a normal binary32 number, "
+                    f"and a finite v_scale that is nonzero in binary32 ({e})",
+                ) from None
         lse_nh = None
         if return_lse:
             nh_shape = (q.shape[0], Hq)
             if lse is not None:
                 shape = nh_shape if lse_layout == "NH" else nh_shape[::-1]
                 # the page table a run reads is the plan's own copy (plan() snapshots kv_indptr and kv_indices)
-                tables = (self._kv_indices, *engine.plan_tables(planned))
+                # and the scale tensors of a low-bit cache are operands the kernels read
+                tables = (
+                    self._kv_indices,
+                    *engine.plan_tables(planned),
+                    *(s for s in (k_sf, v_sf) if s is not None),
+                )
                 bad = engine.check_lse_buffer(
                     lse,
                     q,
@@ -1846,7 +2183,7 @@ class BatchInvariantAttention:
                 )
                 if bad is not None:
                     raise unsupported(
-                        CLASS,
+                        cls,
                         f"an lse buffer {bad}",
                         f"a contiguous fp32 {shape} buffer on {self.device} that aliases neither q, out, the KV cache nor the float workspace buffer",
                     )
@@ -1869,16 +2206,44 @@ class BatchInvariantAttention:
                     f"{self._frozen_run}",
                     "the LSE mode and the presence of sinks of the wrapper's first run() (they select the captured kernels)",
                 )
+            if (
+                lowbit
+                and not th
+                and self._frozen_scales is not None
+                and (c, vs) != self._frozen_scales
+            ):
+                # the kernels take the softmax constant (the key scale inside it) and the value scale as launch arguments: a
+                # captured graph holds the values of its capture, and a replay cannot follow another scale
+                raise unsupported(
+                    cls,
+                    f"run() of a use_cuda_graph=True wrapper with k_scale {k_scale} / v_scale {v_scale} (the softmax "
+                    f"constant and the value scale {(c, vs)}) after a first run() with {self._frozen_scales}",
+                    "the k_scale / v_scale of the wrapper's first run(): they are launch constants of the captured kernels, "
+                    "which a replay cannot change (build another wrapper for a cache with other per-tensor scales)",
+                )
         if sinks is not None:
             # the HN layout's copy writes the caller's buffer after the launch
             written = (out, lse_nh, lse if return_lse else None, *storage)
             bad = engine.check_sinks(sinks, Hq, self.device, written)
             if bad is not None:
                 raise unsupported(
-                    CLASS,
+                    cls,
                     f"sinks {bad}",
                     f"a contiguous fp32 ({Hq},) tensor of per-head sink logits on {self.device} that aliases neither out, lse nor the float workspace buffer",
                 )
+        # the bf16 class's launch reaches the engine with the bf16 class's arguments; a low-bit class adds its cache format,
+        # its value scale and its scale tensors
+        lowbit_kw = (
+            dict(
+                kv_fmt=self._kv_fmt,
+                vs=vs,
+                k_sf=k_sf,
+                v_sf=v_sf,
+                v_sf_swizzled=self._v_sf_swizzled,
+            )
+            if lowbit
+            else {}
+        )
         if self.graph and self._frozen_run is None:
             # frozen once every check has passed: a refused first run() leaves the wrapper as it was
             self._frozen_run = asked
@@ -1894,7 +2259,7 @@ class BatchInvariantAttention:
             v,
             kv_indptr,
             self._kv_indices,
-            self._scale_log2,
+            c,
             window_left,
             self.kv_layout,
             out,
@@ -1904,7 +2269,18 @@ class BatchInvariantAttention:
             lse=lse_nh,
             lse_mode=engine.LSE_MODES[lse_base] if return_lse else 0,
             sinks=sinks,
+            **lowbit_kw,
         )
+        if (
+            self.graph
+            and lowbit
+            and not th
+            and self._frozen_scales is None
+            and q.shape[0]
+        ):
+            # the launch constants of the kernels a capture holds: frozen by the first launch that was issued (an empty
+            # query issues none)
+            self._frozen_scales = (c, vs)
         if not return_lse:
             return out
         if lse_layout == "NH":
@@ -1961,7 +2337,7 @@ class BatchInvariantAttention:
                 "capturing run() of the ranges wrapper in a CUDA graph",
                 "an eager run() (it reads the range tensor back to the host to build the work units)",
             )
-        self._refuse_run_options(
+        k_scale, v_scale = self._refuse_run_options(
             has_sinks=None,
             return_lse=return_lse,
             lse_base=lse_base,
@@ -2018,4 +2394,71 @@ class BatchInvariantAttention:
             kv_indptr=planned.kv_indptr,
             config=planned.config,
             enable_pdl=enable_pdl,
+            kv_cache_sf=kv_cache_sf,
+            k_scale=k_scale,
+            v_scale=v_scale,
         )
+
+    def _block_scales(self, kv_cache_sf, k, v, D: int, cls: str):
+        """The NVFP4-KV class's ``kv_cache_sf`` in the wrappers' forms -- a ``(k_sf, v_sf)`` tuple of tensors of the cache's
+        leading dimensions with ``D / 16`` scales per row, or one packed tensor with K and V scales on dim 1 (4-D for ragged,
+        5-D for paged) -- as two byte tensors (e4m3 or uint8 storage)."""
+        from ...utils import _unpack_paged_kv_cache
+
+        try:
+            if self.kind == "ragged" and isinstance(kv_cache_sf, torch.Tensor):
+                if kv_cache_sf.ndim != 4 or kv_cache_sf.size(1) != 2:
+                    raise ValueError(
+                        "expected a 4-D ragged scale tensor with K and V on dim 1"
+                    )
+                kv_cache_sf = kv_cache_sf.unbind(dim=1)
+            if isinstance(kv_cache_sf, (tuple, list)) and len(kv_cache_sf) != 2:
+                raise ValueError("two scale tensors")
+            if self.kind == "ragged":
+                k_sf, v_sf = kv_cache_sf
+            else:
+                k_sf, v_sf = _unpack_paged_kv_cache(
+                    tuple(kv_cache_sf)
+                    if isinstance(kv_cache_sf, list)
+                    else kv_cache_sf,
+                    self.kv_layout,
+                )
+        except (ValueError, KeyError, TypeError) as e:
+            raise unsupported(
+                cls,
+                f"kv_cache_sf of this form ({e})",
+                "a (k_sf, v_sf) tuple of block-scale tensors or a packed scale tensor with K and V on dim 1",
+            ) from None
+        out = []
+        for name, sf, cache in (("k_sf", k_sf, k), ("v_sf", v_sf, v)):
+            if not isinstance(sf, torch.Tensor) or sf.dtype not in (
+                torch.float8_e4m3fn,
+                torch.uint8,
+            ):
+                raise unsupported(
+                    cls,
+                    f"{name} of dtype {getattr(sf, 'dtype', type(sf).__name__)}",
+                    "e4m3 (float8_e4m3fn or uint8 bytes) block scales",
+                )
+            if (
+                sf.device != self.device
+                or sf.dim() != cache.dim()
+                or tuple(sf.shape[:-1]) != tuple(cache.shape[:-1])
+                or sf.shape[-1] != D // _SF_BLOCK
+                or sf.stride(-1) != 1
+            ):
+                raise unsupported(
+                    cls,
+                    f"{name} of shape {tuple(sf.shape)} (strides {tuple(sf.stride())}) on {sf.device} for a cache of shape "
+                    f"{tuple(cache.shape)}",
+                    f"the cache's leading dimensions with {D // _SF_BLOCK} unit-stride block scales per row, on the wrapper's device",
+                )
+            out.append(sf.view(torch.uint8))
+        return out[0], out[1]
+
+    @staticmethod
+    def _scalar(x, name: str, cls: str) -> float:
+        """A per-tensor scale as FlashInfer's wrappers take it: None (1.0), a Python number, or a 1-element floating-point tensor
+        (a device tensor is read back once per tensor version and must be known before a CUDA-graph capture:
+        ``neutral.resolve_scale``)."""
+        return neutral.scale_value(x, name, cls)
