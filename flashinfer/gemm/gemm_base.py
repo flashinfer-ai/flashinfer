@@ -9928,6 +9928,12 @@ def _cudnn_gemm_fp4(
 ):
     _check_cudnn_availability()
 
+    if out is not None and not out.is_contiguous():
+        raise ValueError(
+            "mm_fp4 with backend='cudnn' requires contiguous out when cuDNN < 9.23.1 "
+            "or when falling back to default tactic=-1."
+        )
+
     # the fp4 cudnn graph will be shared for both mm and bmm, so
     # here we need to get the 3d shape and stride including the
     # batch dimension for both input and block scale tensors.
@@ -10280,6 +10286,17 @@ def _cudnn_gemm_fp4_requirement(
 ):
     if use_8x4_sf_layout:
         raise ValueError("Only TRTLLM FP4 GEMM supports 8x4 scale factor layout.")
+
+    if (
+        out is not None
+        and not out.is_contiguous()
+        and not _is_cudnn_override_shape_available()
+    ):
+        if backend == "cudnn":
+            raise ValueError(
+                "mm_fp4 with backend='cudnn' requires contiguous out when cuDNN < 9.23.1."
+            )
+        return False
 
     if not _cudnn_available_or_raise_for_backend(backend):
         return False
@@ -12117,6 +12134,8 @@ def mm_fp4(
 
     out: Optional[torch.Tensor]
         Out tensor, shape (m, n), bf16 or fp16, defaults to ``None``.
+        Must be contiguous for ``backend="cudnn"`` when the cuDNN override-shape
+        path is unavailable (cuDNN < 9.23.1); ``backend="auto"`` then skips cuDNN.
 
     block_size: int
         Block size for FP4 quantization, only 16 and 32 are supported. 16 in case of nvfp4 quantization. 32 in case of mxfp4 quantization.
