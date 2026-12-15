@@ -4509,8 +4509,8 @@ def get_gemm_sm120_module_cutlass_fp4():
         "cutlass_fp4_gemm_sm120",
         is_stream_k_tactic=is_stream_k_tactic,
     )
-    gemm_module.fp4_gemm_128x128x128_dp_tactic = (
-        lambda: module.fp4_gemm_128x128x128_dp_tactic()
+    gemm_module.fp4_gemm_128x128x128_dp_tactic = lambda: (
+        module.fp4_gemm_128x128x128_dp_tactic()
     )
     return gemm_module
 
@@ -4801,7 +4801,7 @@ def tgv_gemm_sm100(
             bias,
         ]
         runners = [runner]
-        tuning_config = TuningConfig()
+        tuning_config = _CUTEDSL_LOW_LATENCY_TUNING_CONFIG
         dtype_str = f"{a.dtype}_{b.dtype}_{a_descale.dtype}"
     else:
         _require_tma_bf16_k_alignment("TGV", a.shape[1])
@@ -7779,7 +7779,10 @@ def mm_fp8(
             None,
         ]
         runner, tactic = AutoTuner.get().choose_one(
-            "mm_fp8_cutedsl_low_latency", [runner], TuningConfig(), inputs
+            "mm_fp8_cutedsl_low_latency",
+            [runner],
+            _CUTEDSL_LOW_LATENCY_TUNING_CONFIG,
+            inputs,
         )
         runner(inputs=inputs, tactic=tactic)
     elif runner_names:
@@ -10502,6 +10505,28 @@ def _b12x_gemm_fp4_requirement(
 _CUTEDSL_LOW_LATENCY_BLOCK_SCALED_KERNEL_CACHE: dict[tuple, Callable] = {}
 
 
+# These kernels run a few microseconds, so single-launch samples tie at timer
+# resolution and the first of the tied tactics wins. As mm_mxfp8 does, time a
+# chain of 16 cold-L2 launches, each on its own lane of the weights and scales.
+def _cutedsl_low_latency_chain_timing(
+    config: TuningConfig, b_index: int, b_descale_index: int
+) -> TuningConfig:
+    return replace(
+        config,
+        use_cuda_graph=True,
+        use_cold_l2_graph_replay=True,
+        use_cold_l2_cache=True,
+        cold_chain_launches=16,
+        profile_arena_input_indices=(b_index, b_descale_index),
+    )
+
+
+# mm_fp8 and the blockscaled TGV path pass (b, a, b_descale, ...).
+_CUTEDSL_LOW_LATENCY_TUNING_CONFIG = _cutedsl_low_latency_chain_timing(
+    TuningConfig(), 0, 2
+)
+
+
 @functools.lru_cache(maxsize=64)
 def _cutedsl_low_latency_blockscaled_gemm_runner(
     sm_version: int,
@@ -12274,6 +12299,8 @@ def mm_fp4(
         tuning_config = _MM_FP4_TUNING_CONFIG_8x4
     else:
         tuning_config = _MM_FP4_TUNING_CONFIG_128x4
+    if list(backends) == ["cutedsl_low_latency"]:
+        tuning_config = _cutedsl_low_latency_chain_timing(tuning_config, 1, 3)
 
     backend_to_runner_factory = {
         "cudnn": lambda: _cudnn_gemm_fp4_runner(tuning_config),
