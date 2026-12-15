@@ -2524,9 +2524,9 @@ class TestCuteDslMoeW4A16:
             k=intermediate_size,
             num_tokens=num_tokens,
         )
-        # Ultra-low token counts (<= 4) and short-K low-latency decode tiles
-        # (route_tile < 64 and k_tiles <= 3) stay static to avoid counter
-        # acquisition and atomic overhead.
+        # Ultra-low token counts (<= 4), single-K-tile GEMMs (k_tiles <= 1),
+        # and short-K low-latency decode tiles (route_tile < 64 and k_tiles <= 3)
+        # stay static to avoid counter acquisition and atomic overhead.
         assert not _uses_dynamic_scheduler(
             m=hidden_size,
             n=route_slots,
@@ -2539,6 +2539,22 @@ class TestCuteDslMoeW4A16:
             m=hidden_size,
             n=route_slots,
             tactic=gemm_tactic,
+            max_active_clusters=max_active_clusters,
+            k=512,
+            num_tokens=num_tokens,
+        )
+        assert not _uses_dynamic_scheduler(
+            m=hidden_size,
+            n=route_slots,
+            tactic=((256, 64, 256), (2, 1), True),
+            max_active_clusters=max_active_clusters,
+            k=256,
+            num_tokens=num_tokens,
+        )
+        assert not _uses_dynamic_scheduler(
+            m=hidden_size,
+            n=route_slots,
+            tactic=((256, 128, 256), (2, 1), True),
             max_active_clusters=max_active_clusters,
             k=256,
             num_tokens=num_tokens,

@@ -59,6 +59,18 @@ class _W4A16Workspace:
 
 
 _kernel_cache: Dict[Tuple, object] = {}
+_gated_weight_group_size_cache: Dict[Tuple[Optional[int], bool], int] = {}
+
+
+def _get_gated_weight_group_size(device: torch.device, swap_ab: bool) -> int:
+    key = (device.index, swap_ab)
+    group_size = _gated_weight_group_size_cache.get(key)
+    if group_size is None:
+        from flashinfer.fused_moe.prepare import _cute_dsl_gated_weight_group_size
+
+        group_size = _cute_dsl_gated_weight_group_size(device, swap_ab)
+        _gated_weight_group_size_cache[key] = group_size
+    return group_size
 
 
 def _uses_dynamic_scheduler(
@@ -71,17 +83,18 @@ def _uses_dynamic_scheduler(
 ) -> bool:
     """Select exact-bound dynamic counter scheduling for multi-wave GEMMs.
 
-    Matches Swap-AB's static gating: skip dynamic scheduling at ultra-low token
-    counts (<= 4, where active experts have ~1 token each) and on short-K
-    low-latency decode tiles (route_tile < 64 and k_tiles <= 3), where MMA
-    finishes faster than the atomic claim / DSMEM broadcast round-trip.
+    Skip dynamic scheduling at ultra-low token counts (<= 4, where active
+    experts have ~1 token each), on single-K-tile GEMMs (k_tiles <= 1, where
+    there is no multi-stage K-loop to hide atomic claim / DSMEM broadcast
+    latency), and on short-K low-latency decode tiles (route_tile < 64 and
+    k_tiles <= 3).
     """
     (mma_tiler_m, route_tile, mma_tiler_k), cluster_shape_mn, _ = tactic
     if num_tokens is not None and num_tokens <= 4:
         return False
-    if k is not None and route_tile < 64:
+    if k is not None:
         k_tiles = (k + mma_tiler_k - 1) // mma_tiler_k
-        if k_tiles <= 3:
+        if k_tiles <= 1 or (route_tile < 64 and k_tiles <= 3):
             return False
     cta_group_size = 2 if mma_tiler_m == 256 else 1
     cta_tile_m = mma_tiler_m // cta_group_size
@@ -259,12 +272,9 @@ def _prepare_sched_counter(
     k: int,
     num_tokens: int,
     tactic: W4A16GemmTactic,
+    max_active_clusters: int,
     slot: int,
-) -> Tuple[bool, int, Optional[torch.Tensor], Optional[torch.cuda.Event]]:
-    cluster_shape_mn = tactic[1]
-    max_active_clusters = get_max_active_clusters(
-        cluster_shape_mn[0] * cluster_shape_mn[1], device
-    )
+) -> Tuple[bool, Optional[torch.Tensor], Optional[torch.cuda.Event]]:
     use_dynamic = _uses_dynamic_scheduler(
         m=m,
         n=n,
@@ -274,9 +284,9 @@ def _prepare_sched_counter(
         max_active_clusters=max_active_clusters,
     )
     if not use_dynamic:
-        return False, max_active_clusters, None, None
+        return False, None, None
     counter, event = _acquire_sched_counter(device, slot=slot)
-    return True, max_active_clusters, counter, event
+    return True, counter, event
 
 
 def _run_grouped_gemm(
@@ -310,11 +320,7 @@ def _run_grouped_gemm(
     gated_weight_group_size: Optional[int] = None,
 ) -> None:
     if gated_weight_group_size is None:
-        from flashinfer.fused_moe.prepare import _cute_dsl_gated_weight_group_size
-
-        gated_weight_group_size = _cute_dsl_gated_weight_group_size(
-            weight.device, swap_ab
-        )
+        gated_weight_group_size = _get_gated_weight_group_size(weight.device, swap_ab)
     m = int(weight.size(1))
     k = int(weight.size(2)) * 2
     n = int(output.size(0)) if gather_input else int(activations.size(0))
@@ -429,7 +435,12 @@ def _run_grouped_gemm(
         else 0
     )
 
-    def _launch() -> None:
+    dev_idx = weight.device.index
+    prev_dev = torch.cuda.current_device()
+    switch_dev = dev_idx is not None and dev_idx != prev_dev
+    if switch_dev:
+        torch.cuda.set_device(dev_idx)
+    try:
         stream = current_cuda_stream()
         compiled = _get_compiled_kernel(
             num_local_experts,
@@ -484,13 +495,9 @@ def _run_grouped_gemm(
         )
         if sched_counter_event is not None:
             sched_counter_event.record(torch.cuda.current_stream(weight.device))
-
-    dev_idx = weight.device.index
-    if dev_idx is not None and dev_idx != torch.cuda.current_device():
-        with torch.cuda.device(dev_idx):
-            _launch()
-    else:
-        _launch()
+    finally:
+        if switch_dev:
+            torch.cuda.set_device(prev_dev)
 
 
 def launch_w4a16_moe(
@@ -547,37 +554,36 @@ def launch_w4a16_moe(
         intermediate_size,
         route_tile,
     )
-    from flashinfer.fused_moe.prepare import _cute_dsl_gated_weight_group_size
-
-    gated_weight_group_size = _cute_dsl_gated_weight_group_size(x.device, swap_ab)
+    dev_idx = x.device.index
+    gated_weight_group_size = _get_gated_weight_group_size(x.device, swap_ab)
     num_tokens = int(x.size(0))
     route_slots = int(workspace.intermediate.size(0))
-    (
-        gemm1_use_dynamic,
-        gemm1_max_active_clusters,
-        gemm1_sched_counter,
-        gemm1_sched_event,
-    ) = _prepare_sched_counter(
+    gemm1_cluster_size = gemm1_tactic[1][0] * gemm1_tactic[1][1]
+    gemm2_cluster_size = gemm2_tactic[1][0] * gemm2_tactic[1][1]
+    gemm1_max_active_clusters = get_max_active_clusters(gemm1_cluster_size, dev_idx)
+    gemm2_max_active_clusters = (
+        gemm1_max_active_clusters
+        if gemm2_cluster_size == gemm1_cluster_size
+        else get_max_active_clusters(gemm2_cluster_size, dev_idx)
+    )
+    gemm1_use_dynamic, gemm1_sched_counter, gemm1_sched_event = _prepare_sched_counter(
         x.device,
         int(w1_weight.size(1)),
         route_slots,
         int(w1_weight.size(2)) * 2,
         num_tokens,
         gemm1_tactic,
+        gemm1_max_active_clusters,
         slot=0,
     )
-    (
-        gemm2_use_dynamic,
-        gemm2_max_active_clusters,
-        gemm2_sched_counter,
-        gemm2_sched_event,
-    ) = _prepare_sched_counter(
+    gemm2_use_dynamic, gemm2_sched_counter, gemm2_sched_event = _prepare_sched_counter(
         x.device,
         int(w2_weight.size(1)),
         route_slots,
         intermediate_size,
         num_tokens,
         gemm2_tactic,
+        gemm2_max_active_clusters,
         slot=1,
     )
 

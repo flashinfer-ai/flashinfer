@@ -335,10 +335,15 @@ def _retire_per_thread_sched_counter(
             _retired_sched_counters.append((counter, event))
 
 
-def _is_stream_capturing(device: torch.device, dev_idx: Optional[int] = None) -> bool:
+def _is_stream_capturing(
+    device: torch.device,
+    dev_idx: Optional[int] = None,
+    cur_dev: Optional[int] = None,
+) -> bool:
     if not torch.cuda.is_available():
         return False
-    cur_dev = torch.cuda.current_device()
+    if cur_dev is None:
+        cur_dev = torch.cuda.current_device()
     if dev_idx is None:
         dev_idx = device.index if device.index is not None else cur_dev
     if dev_idx == cur_dev:
@@ -503,14 +508,14 @@ def acquire_sched_counter(
     CU_STREAM_PER_THREAD (0x2), counters are bound to thread lifetime via
     ``threading.local`` and retired via completion events on thread exit.
     """
-    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-    if _is_stream_capturing(device, dev_idx):
+    cur_dev = torch.cuda.current_device()
+    dev_idx = device.index if device.index is not None else cur_dev
+    if _is_stream_capturing(device, dev_idx, cur_dev):
         return _pop_capture_counter(device, dev_idx), None
     if _retired_sched_counters:
         with _sched_counter_lock:
             _reap_retired_sched_counters_locked()
-    current_stream = torch.cuda.current_stream(device)
-    stream_id = current_stream.cuda_stream
+    stream_id = torch._C._cuda_getCurrentRawStream(dev_idx)
     if stream_id == 2:
         by_dev_slot: Optional[Dict[Tuple[int, int], _PerThreadSchedCounter]] = getattr(
             _sched_per_thread, "counters", None
@@ -523,7 +528,7 @@ def acquire_sched_counter(
         if entry is None:
             counter = torch.zeros((2,), dtype=torch.int32, device=device)
             event = torch.cuda.Event()
-            event.record(current_stream)
+            event.record(torch.cuda.current_stream(device))
             entry = _PerThreadSchedCounter(counter, event)
             finalizer = weakref.finalize(
                 entry, _retire_per_thread_sched_counter, counter, event
