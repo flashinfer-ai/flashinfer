@@ -858,6 +858,20 @@ def test_pdl_launch_is_default_and_env_disables(monkeypatch):
     assert entries == ["pdl", "plain", "pdl"]
 
 
+def test_pdl_launch_mode_is_part_of_the_tuning_cache_key(monkeypatch):
+    """The launch mode changes the kernel on some routes, so tuning results
+    recorded in one mode are keyed apart from the other."""
+    runner = specialized.SpecializedMxfp8SmallMRunner(False)
+    a, b, a_sf, b_sf = _cpu_mxfp8_args()
+    out = torch.empty(1, dtype=torch.bfloat16)
+    inputs = [a, b, a_sf, b_sf, None, out, None]
+    pdl = runner.get_cache_key_extras(inputs)
+    monkeypatch.setenv(_PDL_DISABLE_ENV, "1")
+    plain = runner.get_cache_key_extras(inputs)
+    assert pdl[:3] == plain[:3] == (a.dtype, b.dtype, out.dtype)
+    assert pdl[3] is True and plain[3] is False
+
+
 def _pdl_chain_step(x, w1, w1_sf, w2, w2_sf, sync):
     """x [M, K0] -> quantize -> (M, N1, K0) route -> quantize -> (M, N2, N1)
     route. The quantizer is a PDL kernel that releases

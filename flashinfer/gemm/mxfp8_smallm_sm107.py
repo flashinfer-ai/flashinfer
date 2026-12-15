@@ -413,8 +413,10 @@ class SpecializedMxfp8SmallMRunner(TunableRunner):
         self._use_8x4_sf_layout = use_8x4_sf_layout
 
     def get_cache_key_extras(self, inputs) -> tuple:
+        # The launch mode selects a different kernel on some routes, so a
+        # measurement taken in one mode must not be reused in the other.
         a, b, _, _, _, out, _ = inputs
-        return (a.dtype, b.dtype, out.dtype)
+        return (a.dtype, b.dtype, out.dtype, pdl_launch_enabled())
 
     def _eligible(self, inputs) -> bool:
         a, b, a_descale, b_descale, _, out, _ = inputs
