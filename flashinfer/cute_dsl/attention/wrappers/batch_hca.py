@@ -224,7 +224,6 @@ def _kernel_source_files() -> Tuple[str, ...]:
 @functools.cache
 def _compile_hca_kernel(
     page_size_compressed: int,
-    q_len: int,
     is_causal: bool,
     is_persistent: bool,
     workspace_is_empty: bool,
@@ -256,7 +255,6 @@ def _compile_hca_kernel(
         is_var_seq=True,
         is_var_split_kv=False,
         is_causal=is_causal,
-        seq_len_q=q_len,
         hca_compress_ratio=128,
     )
     (
@@ -283,7 +281,6 @@ def _compile_hca_kernel(
         make_kernel_name(
             "hca",
             page_size_compressed,
-            q_len,
             is_causal,
             is_persistent,
             workspace_is_empty,
@@ -659,7 +656,6 @@ def cute_dsl_hca_decode(
     with torch.cuda.device(query.device):
         compiled_kernel = _compile_hca_kernel(
             page_size_compressed,
-            q_len,
             is_causal,
             is_persistent,
             workspace_size == 0,
