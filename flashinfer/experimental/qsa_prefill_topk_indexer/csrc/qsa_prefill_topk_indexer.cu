@@ -835,6 +835,13 @@ LaunchPlan MakePlan(int64_t rows64, int64_t max_row_keys) {
 std::mutex g_attr_mu;
 std::unordered_set<int> g_attr_devices;
 
+// Raises on a failed CUDA runtime call or kernel launch, so the Python entry
+// point neither counts the call as dispatched nor returns the output.
+void CheckCuda(cudaError_t status, const char* what) {
+  TVM_FFI_ICHECK(status == cudaSuccess)
+      << "qsa_prefill_topk_indexer: " << what << " failed: " << cudaGetErrorString(status);
+}
+
 }  // namespace
 
 // Bytes of caller-provided scratch a call with these shapes needs (0 when no
@@ -861,10 +868,18 @@ void Run(TensorView q, TensorView compressed_keys, TensorView row_starts, Tensor
   cudaStream_t stream =
       static_cast<cudaStream_t>(TVMFFIEnvGetStream(kDLCUDA, selected.device().device_id));
   {
+    // A device is recorded only after the opt-in succeeds, so a failed setup
+    // is retried by the next call instead of being skipped.
     std::lock_guard<std::mutex> lock(g_attr_mu);
-    if (g_attr_devices.insert(selected.device().device_id).second) {
-      cudaFuncSetAttribute(qsa_score<128>, cudaFuncAttributeMaxDynamicSharedMemorySize, SHBYTES);
-      cudaFuncSetAttribute(qsa_score<256>, cudaFuncAttributeMaxDynamicSharedMemorySize, SHBYTES);
+    const int device_id = selected.device().device_id;
+    if (g_attr_devices.count(device_id) == 0) {
+      CheckCuda(cudaFuncSetAttribute(qsa_score<128>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                     SHBYTES),
+                "cudaFuncSetAttribute(qsa_score<128>)");
+      CheckCuda(cudaFuncSetAttribute(qsa_score<256>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                     SHBYTES),
+                "cudaFuncSetAttribute(qsa_score<256>)");
+      g_attr_devices.insert(device_id);
     }
   }
 
@@ -878,6 +893,9 @@ void Run(TensorView q, TensorView compressed_keys, TensorView row_starts, Tensor
         (const __nv_bfloat16*)q.data_ptr(), (const __nv_bfloat16*)compressed_keys.data_ptr(),
         (const int*)row_starts.data_ptr(), (const int*)row_ends.data_ptr(), cand, cnts, rows, nkeys,
         rowTiles, nsplit, sample_z);
+    // A rejected launch leaves the candidate counts unwritten: stop before the
+    // final kernel reads them.
+    CheckCuda(cudaGetLastError(), "qsa_score launch");
   }
   if ((rows < 800 || (rows < 900 && nsplit >= 8)) && mrk > TOPK)
     qsa_final_cta<256><<<rows, 256, 0, stream>>>((const int*)row_starts.data_ptr(),
@@ -894,6 +912,7 @@ void Run(TensorView q, TensorView compressed_keys, TensorView row_starts, Tensor
         (const int*)row_starts.data_ptr(), (const int*)row_ends.data_ptr(),
         (const int64_t*)query_positions.data_ptr(), cand, cnts, (int32_t*)selected.data_ptr(), rows,
         nsplit);
+  CheckCuda(cudaGetLastError(), "final selection launch");
 }
 
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(run, Run);

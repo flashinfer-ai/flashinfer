@@ -49,8 +49,9 @@ backend selection.
 - Supported device: SM107 only. `"specialized"` is the only implementation of
   this contract in FlashInfer. A call it does not serve raises
   `NotImplementedError`, with the reason recorded in
-  `flashinfer.qsa.qsa_prefill_topk_indexer_fallback_reasons`; the caller keeps
-  its own implementation for those calls.
+  `flashinfer.qsa.qsa_prefill_topk_indexer_fallback_reasons` (the most recent
+  64 reasons are kept); the caller keeps its own implementation for those
+  calls.
 - `backend="auto"` dispatches the kernel only inside the gate where it was
   measured faster than the serving path's existing indexer, both eagerly and
   under CUDA-graph replay: `max_row_keys <= 512`, or at least 512 rows known to

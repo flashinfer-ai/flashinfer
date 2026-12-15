@@ -3,6 +3,7 @@
 
 """Packed BF16 query sparse attention through cuDNN Frontend."""
 
+import collections
 import functools
 import importlib
 from typing import Optional
@@ -57,10 +58,15 @@ QSA_PREFILL_INDEXER_DTYPES = (torch.bfloat16, torch.float8_e4m3fn)
 # contract in FlashInfer, "auto" routes to it only inside its measured gate,
 # and a call that is not served raises NotImplementedError with the reason
 # recorded. FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1 guarantees the
-# specialized kernel is never dispatched.
+# specialized kernel is never dispatched. A call outside the "auto" gate is an
+# ordinary serving event, so only the most recent reasons are kept; every
+# raised NotImplementedError still carries its own reason.
 QSA_PREFILL_TOPK_INDEXER_BACKENDS = ("auto", "specialized")
+QSA_PREFILL_TOPK_INDEXER_FALLBACK_HISTORY = 64
 qsa_prefill_topk_indexer_dispatch_stats: dict = {"specialized": 0}
-qsa_prefill_topk_indexer_fallback_reasons: list = []
+qsa_prefill_topk_indexer_fallback_reasons: collections.deque = collections.deque(
+    maxlen=QSA_PREFILL_TOPK_INDEXER_FALLBACK_HISTORY
+)
 
 
 @functools.cache
@@ -581,7 +587,8 @@ def qsa_prefill_topk_indexer(
         other devices, or with ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1``
         the call raises ``NotImplementedError`` (FlashInfer has no other
         implementation of this contract) and the reason is appended to
-        ``flashinfer.qsa.qsa_prefill_topk_indexer_fallback_reasons``.
+        ``flashinfer.qsa.qsa_prefill_topk_indexer_fallback_reasons`` (a
+        bounded history of the most recent 64 reasons).
         ``"specialized"`` runs the kernel for every call it can execute
         correctly, regardless of the performance gate, and is never replaced
         by another backend.

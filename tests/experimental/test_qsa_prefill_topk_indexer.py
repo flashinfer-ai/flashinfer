@@ -15,6 +15,7 @@ from flashinfer.qsa import (
     QSA_INDEXER_NUM_HEADS,
     QSA_PREFILL_INDEXER_WIDTH,
 )
+from flashinfer.utils import get_compute_capability
 
 CR = QSA_INDEXER_BLOCK_SIZE
 BLOCK_TOPK = QSA_INDEXER_BLOCK_TOPK
@@ -23,7 +24,10 @@ WIDTH = QSA_PREFILL_INDEXER_WIDTH
 # many float32 ulps of the row's score scale (sum_h |q_h| * max |key|).
 TOL_ULPS = 16.0
 
-SM107 = torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 7)
+SM107 = torch.cuda.is_available() and get_compute_capability(torch.device("cuda")) == (
+    10,
+    7,
+)
 pytestmark = pytest.mark.skipif(not SM107, reason="requires SM107 (Rubin)")
 
 
@@ -191,23 +195,37 @@ def test_inputs_not_modified():
         assert torch.equal(before.view(torch.uint8), after.view(torch.uint8))
 
 
-def test_ties_are_valid_and_repeatable():
-    """Identical keys: every visible block of a row scores the same. Any 512
-    distinct blocks are valid; the choice must be repeatable."""
+def assert_lowest_blocks_selected(out, row_starts, row_ends):
+    """Every row holds exactly its ``min(n, 512)`` lowest block indices, the
+    documented choice when all of its visible blocks score the same."""
+    kept = (row_ends - row_starts).clamp(max=BLOCK_TOPK).long()
+    slot = torch.arange(BLOCK_TOPK, device=out.device).expand(out.shape[0], -1)
+    valid = slot < kept[:, None]
+    blocks = torch.div(out[:, : BLOCK_TOPK * CR : CR], CR, rounding_mode="floor")
+    got = torch.where(valid, blocks.long(), BLOCK_TOPK).sort(dim=1).values
+    assert torch.equal(got, torch.where(valid, slot, BLOCK_TOPK))
+
+
+def test_ties_keep_lower_block_indices_and_are_repeatable():
+    """Identical keys: every visible block of a row scores the same, so the
+    lower block indices are kept, and the output is repeatable."""
     inp = list(make_inputs((0,), (2600,), seed=3))
     inp[1] = inp[1][:1].expand_as(inp[1]).contiguous()
     out = qsa_prefill_topk_indexer(*inp, backend="specialized")
     check_selection(out, *inp[:6])
+    assert_lowest_blocks_selected(out, inp[2], inp[3])
     assert torch.equal(out, qsa_prefill_topk_indexer(*inp, backend="specialized"))
 
 
 def test_zero_scores():
-    """relu-sum scores that are exactly zero still give a valid selection."""
+    """relu-sum scores that are exactly zero tie on every block, so the lower
+    block indices are kept."""
     inp = list(make_inputs((0,), (2404,), seed=11))
     inp[0] = (-inp[0].float().abs()).to(torch.bfloat16)
     inp[1] = inp[1].float().abs().to(torch.bfloat16)
     out = qsa_prefill_topk_indexer(*inp, backend="specialized")
     check_selection(out, *inp[:6])
+    assert_lowest_blocks_selected(out, inp[2], inp[3])
 
 
 FP8 = torch.float8_e4m3fn
@@ -270,6 +288,18 @@ def test_fp8_cuda_graph_replay_and_unaligned_view():
     graph.replay()
     torch.cuda.synchronize()
     assert torch.equal(out, eager)
+
+
+def test_fp8_rows_within_budget_skip_widening():
+    """With no row above 512 visible blocks nothing is scored, so FP8 inputs
+    are passed through unwidened (a storage-offset view included) and the
+    output is the reference's."""
+    fp8, wide = to_fp8(make_inputs((0, 1000), (2051, 1051), seed=35))
+    assert fp8[6] <= BLOCK_TOPK
+    flat = torch.zeros(fp8[1].numel() + 1, dtype=FP8, device="cuda")
+    fp8[1] = flat[1:].view_as(fp8[1]).copy_(fp8[1])
+    out = qsa_prefill_topk_indexer(*fp8, backend="specialized")
+    assert torch.equal(out, ref_qsa_prefill_topk_indexer(*wide))
 
 
 def test_mixed_dtypes_are_rejected():
@@ -352,13 +382,29 @@ def test_kill_switch_never_dispatches(monkeypatch):
 
     inp = make_inputs((0,), (64,), seed=9)
     monkeypatch.setenv("FLASHINFER_SPECIALIZED_KERNEL_DISABLE", "1")
-    reasons = len(qsa_mod.qsa_prefill_topk_indexer_fallback_reasons)
+    reasons = qsa_mod.qsa_prefill_topk_indexer_fallback_reasons
+    reasons.clear()
     stats = qsa_mod.qsa_prefill_topk_indexer_dispatch_stats["specialized"]
     for backend in ("auto", "specialized"):
         with pytest.raises(NotImplementedError, match="DISABLE"):
             qsa_prefill_topk_indexer(*inp, backend=backend)
-    assert len(qsa_mod.qsa_prefill_topk_indexer_fallback_reasons) == reasons + 2
+    assert len(reasons) == 2 and all("DISABLE" in r for r in reasons)
     assert qsa_mod.qsa_prefill_topk_indexer_dispatch_stats["specialized"] == stats
+
+
+def test_fallback_history_is_bounded(monkeypatch):
+    """Refusals are an ordinary serving event: only the most recent reasons are
+    retained, while every raised error still carries its own reason."""
+    from flashinfer import qsa as qsa_mod
+
+    inp = make_inputs((0,), (64,), seed=9)
+    monkeypatch.setenv("FLASHINFER_SPECIALIZED_KERNEL_DISABLE", "1")
+    reasons = qsa_mod.qsa_prefill_topk_indexer_fallback_reasons
+    limit = qsa_mod.QSA_PREFILL_TOPK_INDEXER_FALLBACK_HISTORY
+    for _ in range(limit + 8):
+        with pytest.raises(NotImplementedError, match="DISABLE"):
+            qsa_prefill_topk_indexer(*inp)
+    assert len(reasons) == limit
 
 
 def test_dispatch_stats_recorded():
@@ -411,11 +457,12 @@ def test_auto_gate():
     check_selection(out, *wide[:6])
 
     inp = make_inputs((30000,), (64,), seed=22)
-    reasons = len(qsa_mod.qsa_prefill_topk_indexer_fallback_reasons)
+    reasons = qsa_mod.qsa_prefill_topk_indexer_fallback_reasons
+    reasons.clear()
     before = stats["specialized"]
     with pytest.raises(NotImplementedError, match="auto gate"):
         qsa_prefill_topk_indexer(*inp)
-    assert len(qsa_mod.qsa_prefill_topk_indexer_fallback_reasons) == reasons + 1
+    assert len(reasons) == 1 and "auto gate" in reasons[0]
     assert stats["specialized"] == before
     out = qsa_prefill_topk_indexer(*inp, backend="specialized")
     check_selection(out, *inp[:6])

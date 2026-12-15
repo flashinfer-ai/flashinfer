@@ -12,6 +12,7 @@ from typing import Optional
 
 import torch
 
+from ...qsa import QSA_INDEXER_BLOCK_TOPK
 from ...utils import (
     get_compute_capability,
     register_custom_op,
@@ -172,10 +173,12 @@ def run(
     max_row_keys: int,
 ) -> None:
     module = _get_qsa_prefill_topk_indexer_module()
-    if q.dtype == torch.float8_e4m3fn:
+    if q.dtype == torch.float8_e4m3fn and max_row_keys > QSA_INDEXER_BLOCK_TOPK:
         # FP8 indexer caches: widen to the kernel's BF16 operands. The cast is
         # exact (every e4m3 value is a BF16 value), runs on the caller's
-        # stream, and is captured by a CUDA graph like the kernel itself.
+        # stream, and is captured by a CUDA graph like the kernel itself. When
+        # no row sees more than 512 blocks nothing is scored and the kernel
+        # reads neither tensor, so they are passed through as they are.
         q = q.to(torch.bfloat16)
         compressed_keys = compressed_keys.to(torch.bfloat16)
     # Candidate-list workspace, sized from the shapes alone. It is allocated
