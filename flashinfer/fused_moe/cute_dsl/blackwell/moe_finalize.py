@@ -468,7 +468,8 @@ def moe_unpermute(
         effective_pdl,
         input_is_expanded,
     )
-    with torch.cuda.device(output.device):
+
+    def _launch() -> None:
         stream = current_cuda_stream()
         pointers = (
             make_ptr(
@@ -509,3 +510,10 @@ def moe_unpermute(
             compiled = cute.compile(kernel, *pointers, num_tokens, stream)
             _kernel_cache[cache_key] = compiled
         compiled(*pointers, num_tokens, stream)
+
+    dev_idx = output.device.index
+    if dev_idx is not None and dev_idx != torch.cuda.current_device():
+        with torch.cuda.device(dev_idx):
+            _launch()
+    else:
+        _launch()

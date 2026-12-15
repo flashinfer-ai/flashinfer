@@ -335,11 +335,13 @@ def _retire_per_thread_sched_counter(
             _retired_sched_counters.append((counter, event))
 
 
-def _is_stream_capturing(device: torch.device) -> bool:
+def _is_stream_capturing(device: torch.device, dev_idx: Optional[int] = None) -> bool:
     if not torch.cuda.is_available():
         return False
-    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-    if dev_idx == torch.cuda.current_device():
+    cur_dev = torch.cuda.current_device()
+    if dev_idx is None:
+        dev_idx = device.index if device.index is not None else cur_dev
+    if dev_idx == cur_dev:
         return torch.cuda.is_current_stream_capturing()
     with torch.cuda.device(dev_idx):
         return torch.cuda.is_current_stream_capturing()
@@ -380,6 +382,14 @@ def _current_capture_id(device: torch.device, dev_idx: int) -> Optional[int]:
 
 def _ensure_capture_pool(device: torch.device, dev_idx: int) -> None:
     """Keep pre-zeroed exclusive counter slots ready outside graph capture."""
+    pool = _sched_capture_pools.get(dev_idx)
+    if (
+        pool is not None
+        and pool.remaining >= _SCHED_CAPTURE_POOL_REFILL
+        and not pool.capture_fallbacks
+        and not pool.pending_chunks
+    ):
+        return
     tid = threading.get_ident()
     with _sched_counter_lock:
         pool = _sched_capture_pools.get(dev_idx)
@@ -494,7 +504,7 @@ def acquire_sched_counter(
     ``threading.local`` and retired via completion events on thread exit.
     """
     dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-    if _is_stream_capturing(device):
+    if _is_stream_capturing(device, dev_idx):
         return _pop_capture_counter(device, dev_idx), None
     if _retired_sched_counters:
         with _sched_counter_lock:

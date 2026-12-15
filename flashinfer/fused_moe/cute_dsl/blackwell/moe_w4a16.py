@@ -66,9 +66,23 @@ def _uses_dynamic_scheduler(
     n: int,
     tactic: W4A16GemmTactic,
     max_active_clusters: int,
+    k: Optional[int] = None,
+    num_tokens: Optional[int] = None,
 ) -> bool:
-    """Select exact-bound dynamic counter scheduling for multi-wave GEMMs."""
-    (mma_tiler_m, route_tile, _), cluster_shape_mn, _ = tactic
+    """Select exact-bound dynamic counter scheduling for multi-wave GEMMs.
+
+    Matches Swap-AB's static gating: skip dynamic scheduling at ultra-low token
+    counts (<= 4, where active experts have ~1 token each) and on short-K
+    low-latency decode tiles (route_tile < 64 and k_tiles <= 3), where MMA
+    finishes faster than the atomic claim / DSMEM broadcast round-trip.
+    """
+    (mma_tiler_m, route_tile, mma_tiler_k), cluster_shape_mn, _ = tactic
+    if num_tokens is not None and num_tokens <= 4:
+        return False
+    if k is not None and route_tile < 64:
+        k_tiles = (k + mma_tiler_k - 1) // mma_tiler_k
+        if k_tiles <= 3:
+            return False
     cta_group_size = 2 if mma_tiler_m == 256 else 1
     cta_tile_m = mma_tiler_m // cta_group_size
     num_ctas_m = (m + cta_tile_m - 1) // cta_tile_m
@@ -148,20 +162,12 @@ def _get_compiled_kernel(
     raster_along_m: bool,
     gated_weight_group_size: int,
     gather_input: bool,
-    pdl_wait_sched_counter: bool = True,
 ):
     mma_tiler_m, route_tile, mma_tiler_k = mma_tiler_mnk
     use_2cta_instrs = mma_tiler_m == 256
     cta_tile_m = mma_tiler_m // (2 if use_2cta_instrs else 1)
     m_cluster_aligned = m > 0 and m % (cta_tile_m * cluster_shape_mn[0]) == 0
     transform_fragment_size = 128
-    effective_pdl_wait_sched_counter = (
-        pdl_wait_sched_counter
-        and use_dynamic_scheduler
-        and enable_pdl
-        and not gather_input
-        and route_tile < 64
-    )
     cache_key = (
         num_local_experts,
         m,
@@ -189,7 +195,6 @@ def _get_compiled_kernel(
         permuted_idx_to_expanded_idx_ptr is not None,
         token_final_scales_ptr is not None,
         sched_counter_ptr is not None,
-        effective_pdl_wait_sched_counter,
     )
     compiled = _kernel_cache.get(cache_key)
     if compiled is None:
@@ -216,7 +221,6 @@ def _get_compiled_kernel(
             gated_weight_group_size=gated_weight_group_size,
             gather_input=gather_input,
             gather_top_k=top_k if gather_input else 1,
-            pdl_wait_sched_counter=effective_pdl_wait_sched_counter,
         )
         compiled = cute.compile(
             kernel.wrapper,
@@ -252,6 +256,8 @@ def _prepare_sched_counter(
     device: torch.device,
     m: int,
     n: int,
+    k: int,
+    num_tokens: int,
     tactic: W4A16GemmTactic,
     slot: int,
 ) -> Tuple[bool, int, Optional[torch.Tensor], Optional[torch.cuda.Event]]:
@@ -262,6 +268,8 @@ def _prepare_sched_counter(
     use_dynamic = _uses_dynamic_scheduler(
         m=m,
         n=n,
+        k=k,
+        num_tokens=num_tokens,
         tactic=tactic,
         max_active_clusters=max_active_clusters,
     )
@@ -297,13 +305,16 @@ def _run_grouped_gemm(
     gather_top_k: int = 1,
     sched_counter: Optional[torch.Tensor] = None,
     sched_counter_event: Optional[torch.cuda.Event] = None,
-    pdl_wait_sched_counter: bool = True,
     use_dynamic_scheduler: Optional[bool] = None,
     max_active_clusters: Optional[int] = None,
+    gated_weight_group_size: Optional[int] = None,
 ) -> None:
-    from flashinfer.fused_moe.prepare import _cute_dsl_gated_weight_group_size
+    if gated_weight_group_size is None:
+        from flashinfer.fused_moe.prepare import _cute_dsl_gated_weight_group_size
 
-    gated_weight_group_size = _cute_dsl_gated_weight_group_size(weight.device, swap_ab)
+        gated_weight_group_size = _cute_dsl_gated_weight_group_size(
+            weight.device, swap_ab
+        )
     m = int(weight.size(1))
     k = int(weight.size(2)) * 2
     n = int(output.size(0)) if gather_input else int(activations.size(0))
@@ -316,6 +327,8 @@ def _run_grouped_gemm(
         use_dynamic_scheduler = _uses_dynamic_scheduler(
             m=m,
             n=n,
+            k=k,
+            num_tokens=int(activations.size(0)) if gather_input else None,
             tactic=tactic,
             max_active_clusters=max_active_clusters,
         )
@@ -415,7 +428,8 @@ def _run_grouped_gemm(
         if token_final_scales is not None
         else 0
     )
-    with torch.cuda.device(weight.device):
+
+    def _launch() -> None:
         stream = current_cuda_stream()
         compiled = _get_compiled_kernel(
             num_local_experts,
@@ -451,7 +465,6 @@ def _run_grouped_gemm(
             raster_along_m,
             gated_weight_group_size,
             gather_input,
-            pdl_wait_sched_counter,
         )
         compiled(
             weight_ptr,
@@ -471,6 +484,13 @@ def _run_grouped_gemm(
         )
         if sched_counter_event is not None:
             sched_counter_event.record(torch.cuda.current_stream(weight.device))
+
+    dev_idx = weight.device.index
+    if dev_idx is not None and dev_idx != torch.cuda.current_device():
+        with torch.cuda.device(dev_idx):
+            _launch()
+    else:
+        _launch()
 
 
 def launch_w4a16_moe(
@@ -527,6 +547,10 @@ def launch_w4a16_moe(
         intermediate_size,
         route_tile,
     )
+    from flashinfer.fused_moe.prepare import _cute_dsl_gated_weight_group_size
+
+    gated_weight_group_size = _cute_dsl_gated_weight_group_size(x.device, swap_ab)
+    num_tokens = int(x.size(0))
     route_slots = int(workspace.intermediate.size(0))
     (
         gemm1_use_dynamic,
@@ -534,7 +558,13 @@ def launch_w4a16_moe(
         gemm1_sched_counter,
         gemm1_sched_event,
     ) = _prepare_sched_counter(
-        x.device, int(w1_weight.size(1)), route_slots, gemm1_tactic, slot=0
+        x.device,
+        int(w1_weight.size(1)),
+        route_slots,
+        int(w1_weight.size(2)) * 2,
+        num_tokens,
+        gemm1_tactic,
+        slot=0,
     )
     (
         gemm2_use_dynamic,
@@ -542,7 +572,13 @@ def launch_w4a16_moe(
         gemm2_sched_counter,
         gemm2_sched_event,
     ) = _prepare_sched_counter(
-        x.device, int(w2_weight.size(1)), route_slots, gemm2_tactic, slot=1
+        x.device,
+        int(w2_weight.size(1)),
+        route_slots,
+        intermediate_size,
+        num_tokens,
+        gemm2_tactic,
+        slot=1,
     )
 
     (
@@ -593,6 +629,7 @@ def launch_w4a16_moe(
         sched_counter_event=gemm1_sched_event,
         use_dynamic_scheduler=gemm1_use_dynamic,
         max_active_clusters=gemm1_max_active_clusters,
+        gated_weight_group_size=gated_weight_group_size,
     )
     gemm2_output = moe_output if use_fused_finalize else hidden_workspace
     if use_fused_finalize:
@@ -625,12 +662,9 @@ def launch_w4a16_moe(
         gather_top_k=1,
         sched_counter=gemm2_sched_counter,
         sched_counter_event=gemm2_sched_event,
-        # FC1 calls griddepcontrol_wait() before signaling FC2, so any prior
-        # FC2 invocation has already completed and reset slot 1 before this
-        # grid launches. Low-latency FC2 can safely prefetch past Wave 0.
-        pdl_wait_sched_counter=False,
         use_dynamic_scheduler=gemm2_use_dynamic,
         max_active_clusters=gemm2_max_active_clusters,
+        gated_weight_group_size=gated_weight_group_size,
     )
     if not use_fused_finalize:
         moe_unpermute(
