@@ -129,6 +129,8 @@ prims_ts_decode_mla_one_shot_h128_d_qk576_ckv512_kpe64_ps32_sq4.json
 prims_ts_decode_mla_one_shot_h128_d_qk576_ckv512_kpe64_ps32_sq4_scales_tf.json
 prims_ts_decode_mla_one_shot_cp8_i128_h128_d_qk576_ckv512_kpe64_ps32_sq4.json
 prims_ts_decode_mla_wrapper_causal_maxq4_maxk2048_h128_d_qk576_ckv512_kpe64_ps32_sq4.json
+prims_ts_q_token_kv_block_sparse_packed_shared_bf16_q_bf16_kv_h32_kv4_d128_ps32_topk16.json
+prims_ts_q_token_kv_block_sparse_wrapper_packed_shared_bf16_q_bf16_kv_h32_kv4_d128_ps32_topk16_kb4_maxk2048_g4.json
 mm_bf16_fp4_cudnn_N2048_K7168_block_size16.json
 mm_bf16_fp4_cute_dsl_N2048_K7168_block_size16.json
 mm_bf16_fp4_cute_dsl_native_sf1d_N256_K1024_K_packed512_block_size16_SF_dim_016384.json
@@ -3191,6 +3193,93 @@ for _pts_semantic_PS in (32, 4):
                 workspace_buffer=_pts_workspace,
             )
             _pts_wrapper.run(_pts_q, _pts_cache, _pts_seq_lens, _pts_block_tables)
+
+
+# PrimTS QToken-KvBlock-Sparse-Attention: packed one-shot and reusable wrapper
+# public surfaces (SM100/SM103/SM107).
+with contextlib.suppress(Exception):
+    _qt_B, _qt_total_q = 2, 8
+    _qt_Hq, _qt_Hkv, _qt_D, _qt_PS = 32, 4, 128, 32
+    _qt_topk, _qt_max_kv, _qt_G, _qt_kb = 16, 2048, 4, 4
+    _qt_pages_per_req = _qt_max_kv // _qt_PS
+    _qt_num_pages = _qt_B * _qt_pages_per_req
+    _qt_q = torch.randn(_qt_total_q, _qt_Hq, _qt_D, dtype=torch.bfloat16, device=device)
+    _qt_k = torch.zeros(
+        _qt_num_pages, _qt_Hkv, _qt_PS, _qt_D, dtype=torch.bfloat16, device=device
+    )
+    _qt_v = torch.zeros_like(_qt_k)
+    for _qt_req in range(_qt_B):
+        _qt_page = _qt_req * _qt_pages_per_req
+        _qt_k[_qt_page, :, :4, :] = torch.randn(
+            _qt_Hkv, 4, _qt_D, dtype=torch.bfloat16, device=device
+        )
+        _qt_v[_qt_page, :, :4, :] = torch.randn(
+            _qt_Hkv, 4, _qt_D, dtype=torch.bfloat16, device=device
+        )
+    _qt_block_table = torch.arange(
+        _qt_num_pages, dtype=torch.int32, device=device
+    ).view(_qt_B, _qt_pages_per_req)
+    _qt_indexer_block_ids = torch.zeros(
+        _qt_total_q, _qt_topk, dtype=torch.int32, device=device
+    )
+    _qt_token_to_request = torch.tensor(
+        [0, 0, 0, 0, 1, 1, 1, 1], dtype=torch.int32, device=device
+    )
+    _qt_query_positions = torch.tensor(
+        [0, 1, 2, 3, 0, 1, 2, 3], dtype=torch.int32, device=device
+    )
+    _qt_qo_indptr = torch.tensor([0, 4, 8], dtype=torch.int32, device=device)
+    _qt_ws_size = flashinfer.get_q_token_kv_block_sparse_workspace_size(
+        _qt_q,
+        _qt_k,
+        _qt_block_table,
+        block_topk=_qt_topk,
+        max_seq_len_kv=_qt_max_kv,
+        qo_indptr=_qt_qo_indptr,
+        group_size=_qt_G,
+        kv_block_size=_qt_kb,
+    )
+    _qt_workspace = torch.zeros(_qt_ws_size, dtype=torch.int8, device=device)
+    flashinfer.q_token_kv_block_sparse_attention_with_paged_kv_cache(
+        _qt_q,
+        (_qt_k, _qt_v),
+        _qt_block_table,
+        _qt_indexer_block_ids,
+        _qt_token_to_request,
+        _qt_query_positions,
+        _qt_workspace,
+        max_seq_len_kv=_qt_max_kv,
+        group_size=_qt_G,
+        kv_block_size=_qt_kb,
+        qo_indptr=_qt_qo_indptr,
+    )
+    _qt_wrapper = flashinfer.QTokenKvBlockSparsePagedTSWrapper()
+    _qt_wrapper.plan(
+        _qt_qo_indptr.numel() - 1,
+        _qt_Hq,
+        _qt_Hkv,
+        _qt_D,
+        _qt_kb,
+        _qt_PS,
+        _qt_topk,
+        _qt_max_kv,
+        device=_qt_q.device,
+        workspace_buffer=_qt_workspace,
+        packed_query=True,
+        group_size=_qt_G,
+        q_dtype=_qt_q.dtype,
+        kv_dtype=_qt_k.dtype,
+        out_dtype=_qt_q.dtype,
+    )
+    _qt_wrapper.run(
+        _qt_q,
+        (_qt_k, _qt_v),
+        _qt_block_table,
+        _qt_indexer_block_ids,
+        _qt_token_to_request,
+        _qt_query_positions,
+        qo_indptr=_qt_qo_indptr,
+    )
 
 
 # PrimTS MLA decode: the same causal SQ4 contract through all three public

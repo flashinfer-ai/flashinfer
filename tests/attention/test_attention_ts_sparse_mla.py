@@ -7,6 +7,7 @@ The test-only preparer adapts vLLM's page-stride mapping and stable compaction
 (0aee727ff6131a1b647941186ceef8f4777bdac2); native Q/KV are never repacked.
 """
 
+import dataclasses
 import functools
 from unittest.mock import patch
 import weakref
@@ -22,8 +23,11 @@ from flashinfer.attention.prims_ts.variants.mla_decode.kernel import (
 )
 
 pytest.importorskip("cutlass", minversion="4.7.0")
-triton = pytest.importorskip("triton")
-import triton.language as tl
+try:
+    import triton
+    import triton.language as tl
+except ImportError:  # only the page-slot preparer below needs Triton
+    triton = None
 from flashinfer.attention.prims_ts import (
     BatchSparseMLADecodePagedTSWrapper,
     MLAAttentionTuning,
@@ -137,35 +141,39 @@ def _reference(
 
 
 # Preparation: convert physical page slots into compact storage-row lists.
-@triton.jit
-def _map_indices(
-    indices,
-    lengths,
-    out,
-    counts,
-    STRIDE: tl.constexpr,
-    K: tl.constexpr,
-    PAGE: tl.constexpr,
-    PAGE_ROWS: tl.constexpr,
-    HAS_LENGTH: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    row = tl.program_id(0)
-    col = tl.arange(0, BLOCK)
-    length = tl.load(lengths + row) if HAS_LENGTH else K
-    token = tl.load(indices + row * STRIDE + col, col < K, -1)
-    valid = (col < K) & (col < length) & (token >= 0)
-    destination = tl.cumsum(valid.to(tl.int32)) - valid.to(tl.int32)
-    storage_row = token // PAGE * PAGE_ROWS + token % PAGE
-    tl.store(out + row * K + destination, storage_row, valid)
-    count = tl.sum(valid.to(tl.int32))
-    tl.store(counts + row, count)
-    tl.store(out + row * K + col, -1, (col >= count) & (col < K))
+if triton is not None:
+
+    @triton.jit
+    def _map_indices(
+        indices,
+        lengths,
+        out,
+        counts,
+        STRIDE: tl.constexpr,
+        K: tl.constexpr,
+        PAGE: tl.constexpr,
+        PAGE_ROWS: tl.constexpr,
+        HAS_LENGTH: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        col = tl.arange(0, BLOCK)
+        length = tl.load(lengths + row) if HAS_LENGTH else K
+        token = tl.load(indices + row * STRIDE + col, col < K, -1)
+        valid = (col < K) & (col < length) & (token >= 0)
+        destination = tl.cumsum(valid.to(tl.int32)) - valid.to(tl.int32)
+        storage_row = token // PAGE * PAGE_ROWS + token % PAGE
+        tl.store(out + row * K + destination, storage_row, valid)
+        count = tl.sum(valid.to(tl.int32))
+        tl.store(counts + row, count)
+        tl.store(out + row * K + col, -1, (col >= count) & (col < K))
 
 
 def map_sparse_indices(
     indices, lengths, *, page_size, page_stride_rows, out=None, counts=None
 ):
+    if triton is None:
+        pytest.skip("the page-slot preparer requires Triton")
     rows, width = indices.shape
     if out is None:
         out = torch.empty_like(indices, memory_format=torch.contiguous_format)
@@ -283,19 +291,29 @@ def _dequant_output(output, scales, block_size):
         (128, 1, 16, 513, 128, "ue8m0", False),
         (32, 1, 32, 513, 32, "ue8m0", False),
         (32, 1, 32, 513, 128, "fp32", False),
+        # H64 on the padded 2CTA tile: heads 64..127 are inactive rows of the
+        # fused-output epilogue (FP8 Q).
+        (32, 1, 64, 513, 128, "fp32", False),
         (1, 1, 16, 513, 128, "ue8m0", False),
         (1, 1, 8, 8193, 32, "fp32", False),
         (2, 2, 24, 513, 32, "ue8m0", True),
         (1, 3, 64, 129, 128, "ue8m0", False),
         (1, 1, 128, 2049, 128, "fp32", False),
+        # Capacity 1152 at one and eight rows (the M64 split grid).
+        (1, 1, 128, 1024, 128, "fp32", False),
+        (8, 1, 128, 1024, 32, "ue8m0", False),
         # T == G and T != G, T > 1: token-major and group-major differ here.
         (16, 1, 128, 513, 128, "ue8m0", False),
         (5, 1, 128, 513, 32, "fp32", False),
         (5, 1, 16, 513, 128, "ue8m0", False),
-        # Short lists on the H128 2CTA schedule (capacity 256), fused output.
+        # Short lists (capacity 256), fused output: 80-row plans keep the
+        # staged output tile; 1025-row plans store from registers on SM103/SM107
+        # (token-flattened ones on SM107 only).
         (80, 1, 128, 64, 128, "fp32", False),
         (80, 1, 128, 64, 32, "ue8m0", False),
-        (1, 161, 128, 64, 128, "fp32", False),
+        (1, 1025, 128, 64, 128, "fp32", False),
+        (1, 1025, 128, 64, 32, "ue8m0", False),
+        (1025, 1, 128, 64, 128, "fp32", False),
         (1, 161, 64, 513, 32, "ue8m0", False),
         # Packed multiwave queries reuse the quantized output's shared stages.
         (2, 81, 128, 513, 32, "fp32", True),
@@ -350,8 +368,15 @@ def test_rope_quant_graph(
         kv_scale=0.5 if dtype == torch.float8_e4m3fn else 1.0,
         output_scale=0.75,
     )
-    positions = (torch.arange(rows, device="cuda", dtype=torch.int32) * 3 + 19).view(
-        shape[:-2]
+    # Positions past the run's last token must never be read: an out-of-range
+    # sentinel follows the live positions, so such a read (for example an
+    # off-by-one in the row mapping) faults instead of passing silently.
+    position_storage = torch.full(
+        (rows + 1,), 1 << 30, device="cuda", dtype=torch.int32
+    )
+    positions = position_storage[:rows].view(shape[:-2])
+    positions.copy_(
+        (torch.arange(rows, device="cuda", dtype=torch.int32) * 3 + 19).view(shape[:-2])
     )
     theta = torch.randn(rows * 3 + 64, 32, device="cuda")
     # Vectorized RoPE loads must honor the public 16-byte alignment contract.
@@ -478,6 +503,129 @@ def test_rope_quant_graph(
     assert torch.count_nonzero(actual[:, 0]) == 0
     if rows > 1:
         assert torch.count_nonzero(actual[0]) == 0
+
+
+@pytest.mark.parametrize(
+    "batch,queries,topk,block,fmt,output_scale",
+    [
+        # 1025 rows at capacity 256 with 128-value blocks, FP32 and UE8M0
+        # scales (the configuration the planner folds on SM107).
+        (1, 1025, 64, 128, "fp32", 1.0),
+        (1, 1025, 64, 128, "ue8m0", 1.0),
+        # A huge output scale on an all-zero row overflows the folded
+        # multiplier; the quantizer must fall back to the unfolded order.
+        (1, 1025, 64, 128, "fp32", 1e37),
+    ],
+)
+def test_rope_quant_fold_matches_unfolded(
+    batch, queries, topk, block, fmt, output_scale, monkeypatch
+):
+    """Folding the row normalization into the quantizer keeps every block scale.
+
+    The planner folds only on SM107; forcing both settings covers the folded
+    epilogue on every SM10x device. UE8M0 scales are powers of two, so the
+    folded data is bitwise equal; FP32 scales may move a byte by one code.
+    """
+    tune = mla_sparse.tune_native_fp8_2cta_schedule
+    torch.manual_seed(511)
+    heads, extra_topk = 128, 128
+    rows = batch * queries
+    q = (torch.randn(batch, queries, heads, 512, device="cuda") * 0.5).to(
+        torch.float8_e4m3fn
+    )
+    kv = (torch.randn(1024, 1, 512, device="cuda") * 0.5).to(torch.float8_e4m3fn)
+    extra = (torch.randn(256, 1, 512, device="cuda") * 0.5).to(torch.float8_e4m3fn)
+    indices = torch.randint(1024, (rows, topk), device="cuda", dtype=torch.int32)
+    extra_indices = torch.randint(
+        256, (rows, extra_topk), device="cuda", dtype=torch.int32
+    )
+    lengths = torch.full((rows,), topk, device="cuda", dtype=torch.int32)
+    extra_lengths = torch.full((rows,), extra_topk, device="cuda", dtype=torch.int32)
+    lengths[0], extra_lengths[0] = 0, 0
+    # Row 1 attends to one all-zero KV row only: its output is exactly zero.
+    kv[0].zero_()
+    indices[1, 0], lengths[1], extra_lengths[1] = 0, 1, 0
+    positions = (torch.arange(rows, device="cuda", dtype=torch.int32) * 3 + 19).view(
+        batch, queries
+    )
+    theta = torch.randn(rows * 3 + 64, 32, device="cuda")
+    cos_sin = torch.cat((theta.cos(), theta.sin()), -1).contiguous()
+
+    forced_plans = []
+
+    def run(fold):
+        def forced(profile, **kwargs):
+            tuned = tune(profile, **kwargs)
+            if (
+                tuned.family == "2cta"
+                and tuned.split_kv == 1
+                and kwargs["fused_output_quant"]
+                and kwargs["q_is_fp8"]
+            ):
+                tuned = dataclasses.replace(tuned, fold_output_norm=fold)
+                forced_plans.append(fold)
+            return tuned
+
+        monkeypatch.setattr(mla_sparse, "tune_native_fp8_2cta_schedule", forced)
+        wrapper = BatchSparseMLADecodePagedTSWrapper()
+        wrapper.plan(
+            "cuda",
+            batch,
+            heads,
+            max_topk=topk,
+            max_extra_topk=extra_topk,
+            max_q_len=queries,
+            q_dtype=torch.float8_e4m3fn,
+            output_quant_block_size=block,
+            out_scale_format=fmt,
+            num_output_groups=heads // 8,
+        )
+        metadata = prepare_sparse_mla_indices(
+            wrapper,
+            q,
+            kv,
+            indices,
+            lengths,
+            extra_kv_cache=extra,
+            extra_indices=extra_indices,
+            extra_lengths=extra_lengths,
+        )
+        output, scales = wrapper.run(
+            q,
+            kv,
+            **metadata,
+            extra_kv_cache=extra,
+            token_positions=positions,
+            cos_sin_cache=cos_sin,
+            softmax_scale=512**-0.5,
+            output_scale=output_scale,
+        )[:2]
+        # Premise of the comparison: the forced setting reached the kernel.
+        kernel = wrapper.state["compile_spec"].kernel
+        assert kernel.make_config().fold_output_norm is fold
+        return output.clone(), scales.clone()
+
+    ref_output, ref_scales = run(False)
+    output, scales = run(True)
+    # The empty row and the all-zero row stay exactly zero (no NaN from
+    # 0 * inf).
+    for result in (ref_output, output):
+        assert not torch.any(result[:2].view(torch.uint8) & 0x7F)
+    # Both runs planned the H128 2CTA fused-output kernel, so the flag applied.
+    assert False in forced_plans and True in forced_plans
+    # The public scale view is strided; compare the stored values bitwise.
+    assert torch.equal(
+        scales.contiguous().view(torch.uint8), ref_scales.contiguous().view(torch.uint8)
+    )
+    codes = output.view(torch.uint8).to(torch.int16)
+    ref_codes = ref_output.view(torch.uint8).to(torch.int16)
+    if fmt == "ue8m0":
+        assert torch.equal(codes, ref_codes)
+    else:
+        # Same sign; at most one E4M3 code apart (sign-magnitude encoding).
+        assert torch.equal(codes >> 7, ref_codes >> 7)
+        assert int(((codes & 127) - (ref_codes & 127)).abs().max()) <= 1
+        assert float((codes != ref_codes).float().mean()) < 1e-4
 
 
 def _plan_with_deferred_compilation(wrapper, *args, **kwargs):
@@ -728,6 +876,10 @@ def test_rope_quant_plan_options():
         pytest.param(1, 0, 64, 513, True, False, True, id="multiwave-prefill"),
         pytest.param(0, 4, 128, 2049, True, False, True, id="multiwave-decode"),
         pytest.param(0, 1, 128, 1025, True, False, True, id="two-cta-wave"),
+        # Long decode lists with holes: softmax also reads the offset ring.
+        pytest.param(
+            0, 1, 128, 1025, True, False, False, id="two-cta-wave-holes-decode"
+        ),
         # Mid-grid H64 rows on one padded 2CTA cluster per row.
         pytest.param(32, 1, 64, 513, True, False, True, id="h64-two-cta-mid"),
         pytest.param(16, 4, 64, 1025, True, False, False, id="h64-two-cta-mid-holes"),
@@ -738,10 +890,29 @@ def test_rope_quant_plan_options():
         pytest.param(0, 1, 128, 64, True, False, True, id="short-two-cta-decode"),
         pytest.param(1, 0, 128, 64, True, False, True, id="short-two-cta-prefill"),
         pytest.param(0, 1, 128, 256, True, False, True, id="short-two-cta-384"),
+        # Short lists below one 2CTA wave: one 2CTA cluster per row.
+        pytest.param(64, 1, 128, 64, True, False, True, id="short-two-cta-one-wave"),
+        pytest.param(
+            64, 1, 128, 256, True, False, True, id="short-two-cta-one-wave-384"
+        ),
         pytest.param(1, 3, 8, 8193, True, False, False, id="long-split-reduction"),
+        # Lists of nine KV tiles (capacity 1152) at one and eight rows: the M64
+        # split grid with four V partitions, and retained K tiles with holes.
+        pytest.param(1, 1, 128, 1024, True, False, True, id="mid-list-one-row"),
+        pytest.param(8, 1, 128, 1024, True, False, False, id="mid-list-eight-rows"),
     ],
 )
-def test_native_graph(dtype, batch, queries, heads, topk, extra, packed, prefix):
+def test_native_graph(
+    dtype,
+    batch,
+    queries,
+    heads,
+    topk,
+    extra,
+    packed,
+    prefix,
+    late_max=False,
+):
     # Scale throughput cases with hardware, without asserting exact
     # tiles, split counts, register budgets or private policy identities.
     sms = torch.cuda.get_device_properties(0).multi_processor_count
@@ -756,6 +927,11 @@ def test_native_graph(dtype, batch, queries, heads, topk, extra, packed, prefix)
     a_storage[:, 32] = torch.nan
     b_storage[:, 16] = torch.nan
     a, b = a_storage[:, :32], b_storage[:, :16]
+    if late_max:
+        # The first extra KV tile raises every row max, forcing correction
+        # before either D256 panel can reuse its TMEM accumulator.
+        q[..., 0] = 16
+        b[..., 0] = 32
     ka, kb = (128, topk) if extra else (topk, 0)
     ai = (torch.arange(ka, device="cuda", dtype=torch.int32) % 128).repeat(rows, 1)
     bi = (
@@ -765,9 +941,11 @@ def test_native_graph(dtype, batch, queries, heads, topk, extra, packed, prefix)
     )
     al = torch.full((rows,), ka, device="cuda", dtype=torch.int32)
     bl = torch.full((rows,), kb, device="cuda", dtype=torch.int32) if extra else None
-    al[0] = 0
-    if extra:
-        bl[0] = 0
+    if rows > 1:
+        # An empty first row; a single-row plan keeps its lists.
+        al[0] = 0
+        if extra:
+            bl[0] = 0
     attention_sinks = torch.randn(heads, device="cuda")
     attention_sinks[0], attention_sinks[1] = torch.inf, -torch.inf
     kv_scale = 0.75 if dtype == torch.float8_e4m3fn else 1.0
@@ -871,11 +1049,13 @@ def test_native_graph(dtype, batch, queries, heads, topk, extra, packed, prefix)
     # empty row, and empty the last row. Preparation refreshes stable buffers.
     ai.copy_(ai.flip(-1))
     ai[:, 5::17] = -1
-    al[0], al[-1] = 1, 0
+    if rows > 1:
+        al[0], al[-1] = 1, 0
     if extra:
         bi.copy_(bi.flip(-1))
         bi[:, 3::11] = -1
-        bl[0], bl[-1] = 1, 0
+        if rows > 1:
+            bl[0], bl[-1] = 1, 0
     graph.replay()
     torch.cuda.synchronize()
     check()
@@ -909,8 +1089,10 @@ def test_native_graph(dtype, batch, queries, heads, topk, extra, packed, prefix)
             validate=False,
             **invalid_scales,
         )
-    assert torch.count_nonzero(out.reshape(rows, heads, 512)[-1]) == 0
-    assert torch.isneginf(lse.reshape(rows, heads)[-1]).all()
+    if rows > 1:
+        # The replay emptied the last row (a single row keeps its lists).
+        assert torch.count_nonzero(out.reshape(rows, heads, 512)[-1]) == 0
+        assert torch.isneginf(lse.reshape(rows, heads)[-1]).all()
     if packed:
         if extra:
             for name in ("indices", "lengths", "extra_indices", "extra_lengths"):
@@ -953,6 +1135,16 @@ def test_native_graph(dtype, batch, queries, heads, topk, extra, packed, prefix)
             **scales,
         )
         assert empty.numel() == empty_lse.numel() == 0
+
+
+@pytest.mark.parametrize("batch,topk", [(16, 1024), (24, 128)])
+def test_dv_panel_graph(batch, topk):
+    # One-wave BF16-output rows at capacity 1152 and 256 (two D256 output
+    # panels per row on SM100): the first extra KV tile raises every row max,
+    # so correction must finish before a panel reuses its TMEM accumulator.
+    test_native_graph(
+        torch.float8_e4m3fn, batch, 1, 128, topk, True, False, False, late_max=True
+    )
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
@@ -2986,3 +3178,442 @@ def test_sparse_mla_global_scales_graph_replay(monkeypatch):
     graph.replay()
     check(changed)
     torch.cuda.synchronize()
+
+
+# Row-persistent schedule (kernel/row_persistent/): SM107 sm_107a, 96 heads, D576 E4M3,
+# an explicit softmax_rescale_threshold_log2 and launches of at least its row threshold.
+def _row_persistent_target():
+    if get_compute_capability(torch.device("cuda")) != (10, 7):
+        return False
+    from flashinfer.attention.prims_ts.common.hardware import (
+        is_sm107a_compile_target,
+    )
+
+    return is_sm107a_compile_target()
+
+
+_REQUIRES_ROW_PERSISTENT = pytest.mark.skipif(
+    not torch.cuda.is_available() or not _row_persistent_target(),
+    reason="the row-persistent schedule requires SM107 and an sm_107a CuTe DSL target",
+)
+
+
+@pytest.fixture
+def row_persistent_launches(monkeypatch):
+    """Record the row count of every row-persistent launch."""
+    calls = []
+    original = mla_launch.launch_mla_row_persistent
+
+    def counting(*args, **kwargs):
+        calls.append(kwargs["rows"])
+        return original(*args, **kwargs)
+
+    _patch_mla(monkeypatch, "launch_mla_row_persistent", counting)
+    return calls
+
+
+@pytest.fixture
+def any_row_count(monkeypatch):
+    """Let plans of any row count use the row-persistent schedule."""
+    monkeypatch.setattr(
+        sparse_policy, "resolve_row_persistent_min_rows", lambda *args: 1
+    )
+
+
+def _row_persistent_plan(rows, topk, threshold=4.0, **kwargs):
+    """Plan ``rows`` packed query rows (one batch) for the row-persistent schedule."""
+    w = BatchSparseMLADecodePagedTSWrapper()
+    w.plan(
+        torch.device("cuda"),
+        1,
+        96,
+        max_topk=topk,
+        max_q_len=rows,
+        packed_query=True,
+        q_dtype=torch.float8_e4m3fn,
+        tuning=MLAAttentionTuning(softmax_rescale_threshold_log2=threshold),
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        **kwargs,
+    )
+    return w
+
+
+def _check_row_persistent(q, pool, indices, lengths, out, threshold, **kwargs):
+    ref, _, bound = _reference(
+        q,
+        pool.reshape(-1, 1, 576),
+        None,
+        indices,
+        lengths=lengths,
+        p_scale=448.0 * 2.0**-threshold,
+        **kwargs,
+    )
+    assert torch.isfinite(out.float()).all()
+    assert ((out.double() - ref).abs() <= bound).all()
+
+
+@_REQUIRES_ROW_PERSISTENT
+@pytest.mark.parametrize(
+    "rows,topk,holes,layout",
+    [
+        pytest.param(3, 513, 0.2, "flat", id="ragged"),
+        pytest.param(1, 128, 0.0, "flat", id="one-row"),
+        pytest.param(40, 2048, 0.3, "nhd3", id="topk2048"),
+        pytest.param(5, 513, 0.2, "hnd4", id="hnd4"),
+        pytest.param(5, 513, 0.2, "padded3", id="padded-page-stride"),
+    ],
+)
+def test_row_persistent_graph(
+    rows, topk, holes, layout, any_row_count, row_persistent_launches
+):
+    """Eager and graph-replayed launches match the oracle on every page layout, with
+    live routes and ragged and empty rows."""
+    q, kv, indices, lengths = _d576_inputs(rows, 96, topk, holes, pool=4096)
+    q = q.view(rows, 96, 576)
+    reference_pool = kv
+    views = {
+        "flat": (kv, "NHD"),
+        "nhd3": (kv.view(-1, 64, 576), "NHD"),
+        "hnd4": (kv.view(-1, 1, 64, 576), "HND"),
+    }
+    if layout == "padded3":
+        storage = torch.empty(
+            kv.shape[0] // 64, 65, 576, dtype=kv.dtype, device=kv.device
+        )
+        storage[:, :64].copy_(kv.view(-1, 64, 576))
+        views[layout] = (storage[:, :64], "NHD")
+        indices = torch.where(indices < 0, -1, indices // 64 * 65 + indices % 64)
+        reference_pool = storage.view(-1, 576)
+    pool, kv_layout = views[layout]
+    w = _row_persistent_plan(rows, topk, kv_layout=kv_layout)
+    offsets = torch.tensor([0, rows], device="cuda", dtype=torch.int32)
+    out = torch.empty(rows, 96, 512, device="cuda", dtype=torch.bfloat16)
+
+    def run(checked=False):
+        w.run(
+            q,
+            pool,
+            indices,
+            lengths,
+            qo_indptr=offsets,
+            softmax_scale=_D576_SCALE,
+            out=out,
+            validate=checked,
+        )
+
+    run(checked=True)
+    assert row_persistent_launches == [rows]
+    _check_row_persistent(
+        q, reference_pool, indices, lengths, out, 4.0, softmax_scale=_D576_SCALE
+    )
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    indices.copy_(indices.flip(-1))
+    lengths[0] = topk
+    lengths[1:] = torch.randint(0, topk + 1, (rows - 1,), device="cuda")
+    graph.replay()
+    first = out.clone()
+    graph.replay()
+    assert torch.equal(out.view(torch.int16), first.view(torch.int16))
+    _check_row_persistent(
+        q, reference_pool, indices, lengths, out, 4.0, softmax_scale=_D576_SCALE
+    )
+
+
+@_REQUIRES_ROW_PERSISTENT
+@pytest.mark.parametrize("threshold", [4.0, 8.0])
+def test_row_persistent_rescale_threshold(threshold, any_row_count):
+    """Row maxima that rise by threshold - 2 keep the anchor, larger rises rescale O^T:
+    in the middle of a row, on its last tile, and on two consecutive tiles.
+
+    softmax_scale = ln 2 makes one logit unit one binade; each row has four 64-key tiles.
+    """
+    torch.manual_seed(11)
+    t, jump = threshold, 10.0  # E4M3 represents every level below
+    levels = (
+        (0, t - 2, t - 2, t - 2),
+        (0, t - 2 + jump, t - 2 + jump, t - 2 + jump),
+        (0, 0, 0, t - 2 + jump),
+        (0, t - 2 + jump, t - 2 + 2 * jump, t - 2 + 2 * jump),
+    )
+    rows, topk = len(levels), 256
+    capacity = 513  # the plan capacity shared with the other row-persistent tests
+    q = torch.randn(rows, 96, 576, device="cuda") * 0.1
+    q[..., 0] = 1
+    q[..., 512:] = 0
+    kv = torch.randn(rows * topk, 576, device="cuda") * 0.1
+    for r, row_levels in enumerate(levels):
+        for tile, level in enumerate(row_levels):
+            start = r * topk + tile * 64
+            kv[start : start + 64, 0] = level
+    q, kv = q.to(torch.float8_e4m3fn), kv.to(torch.float8_e4m3fn)
+    indices = torch.full((rows, capacity), -1, device="cuda", dtype=torch.int32)
+    indices[:, :topk] = torch.arange(rows * topk, device="cuda").view(rows, -1)
+    lengths = torch.full((rows,), topk, device="cuda", dtype=torch.int32)
+    softmax_scale = 0.6931471805599453
+    w = _row_persistent_plan(rows, capacity, threshold)
+    assert w.state["row_persistent"] is not None
+    offsets = torch.tensor([0, rows], device="cuda", dtype=torch.int32)
+    out = w.run(q, kv, indices, lengths, qo_indptr=offsets, softmax_scale=softmax_scale)
+    _check_row_persistent(
+        q, kv, indices, lengths, out, threshold, softmax_scale=softmax_scale
+    )
+
+
+@_REQUIRES_ROW_PERSISTENT
+def test_row_persistent_short_rows(row_persistent_launches):
+    """Rows of 0-2 tiles let softmax finish a row before the epilogue reads the previous
+    row's normalization; repeated launches stay exact and identical. About twelve rows
+    per CTA wrap the eight-entry row-id ring."""
+    sms = torch.cuda.get_device_properties(0).multi_processor_count
+    rows, topk = 12 * sms + 5, 128
+    q, kv, indices, lengths = _d576_inputs(rows, 96, topk, 0.1, pool=4096)
+    q = q.view(rows, 96, 576)
+    lengths = torch.randint(0, topk + 1, (rows,), device="cuda", dtype=torch.int32)
+    w = _row_persistent_plan(rows, topk)
+    offsets = torch.tensor([0, rows], device="cuda", dtype=torch.int32)
+    out = torch.empty(rows, 96, 512, device="cuda", dtype=torch.bfloat16)
+    kwargs = dict(qo_indptr=offsets, softmax_scale=_D576_SCALE, out=out)
+    w.run(q, kv, indices, lengths, **kwargs)
+    first = out.clone()
+    for _ in range(3):
+        w.run(q, kv, indices, lengths, validate=False, **kwargs)
+        assert torch.equal(out.view(torch.int16), first.view(torch.int16))
+    assert row_persistent_launches == [rows] * 4
+    sample = torch.arange(0, rows, 7, device="cuda")
+    _check_row_persistent(
+        q[sample],
+        kv,
+        indices[sample],
+        lengths[sample],
+        out[sample],
+        4.0,
+        softmax_scale=_D576_SCALE,
+    )
+
+
+@_REQUIRES_ROW_PERSISTENT
+def test_row_persistent_takeover_graph(row_persistent_launches):
+    """About twelve rows per CTA through CLC take-over: multi-tile rows with corrections,
+    tail tiles (top-k 513), holes and empty rows, eagerly and in graph replays with
+    changed routes."""
+    sms = torch.cuda.get_device_properties(0).multi_processor_count
+    rows, topk = 12 * sms + 5, 513
+    q, kv, indices, lengths = _d576_inputs(rows, 96, topk, 0.1, pool=8192, seed=3)
+    # Channel 0 of every head scores pool rows 8190 / 8191 at +64 / +128 over the rest
+    # (softmax_scale 1/16): every third row moves anchors on tile 1 (about 4.5 binades over
+    # the first tile's maximum, so most heads but not all) and again on tile 4 (about 5.8),
+    # each an O^T correction.
+    q = q.float().view(rows, 96, 576)
+    q[..., 0] = 1
+    q = q.to(torch.float8_e4m3fn)
+    kv[8190, 0], kv[8191, 0] = 64, 128
+    g = torch.Generator(device="cuda").manual_seed(5)
+    lengths = torch.randint(
+        0, topk + 1, (rows,), device="cuda", dtype=torch.int32, generator=g
+    )
+    lengths[1::50] = 0
+    lengths[::3] = topk
+    indices[::3, 64], indices[::3, 4 * 64] = 8190, 8191
+    w = _row_persistent_plan(rows, topk)
+    offsets = torch.tensor([0, rows], device="cuda", dtype=torch.int32)
+    out = torch.empty(rows, 96, 512, device="cuda", dtype=torch.bfloat16)
+
+    def run(checked=False):
+        w.run(
+            q,
+            kv,
+            indices,
+            lengths,
+            qo_indptr=offsets,
+            softmax_scale=_D576_SCALE,
+            out=out,
+            validate=checked,
+        )
+
+    sample = torch.arange(0, rows, 11, device="cuda")
+
+    def check():
+        _check_row_persistent(
+            q[sample],
+            kv,
+            indices[sample],
+            lengths[sample],
+            out[sample],
+            4.0,
+            softmax_scale=_D576_SCALE,
+        )
+
+    run(checked=True)
+    assert row_persistent_launches == [rows]
+    check()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    for step in range(2):
+        indices.copy_(indices.roll(1 + step, dims=0))
+        lengths.copy_(lengths.roll(7))
+        graph.replay()
+        first = out.clone()
+        graph.replay()
+        assert torch.equal(out.view(torch.int16), first.view(torch.int16))
+        check()
+
+
+@_REQUIRES_ROW_PERSISTENT
+def test_row_persistent_dispatch(row_persistent_launches):
+    """One plan serves small launches, caller-LSE launches and tiny output scales with
+    the split-KV schedules, and launches from the row threshold with the row-persistent
+    one; graphs captured on both sides replay in turn."""
+    sms = torch.cuda.get_device_properties(0).multi_processor_count
+    capacity, topk = (
+        sparse_policy.resolve_row_persistent_min_rows(sms, 513) + 16,
+        513,
+    )
+    q, kv, indices, lengths = _d576_inputs(capacity, 96, topk, 0.1, pool=4096)
+    q = q.view(capacity, 96, 576)
+    w = _row_persistent_plan(capacity, topk)
+    graphs, outs = [], []
+    for rows in (16, capacity):
+        offsets = torch.tensor([0, rows], device="cuda", dtype=torch.int32)
+        out = torch.empty(rows, 96, 512, device="cuda", dtype=torch.bfloat16)
+
+        def run(rows=rows, offsets=offsets, out=out):
+            w.run(
+                q[:rows],
+                kv,
+                indices[:rows],
+                lengths[:rows],
+                qo_indptr=offsets,
+                softmax_scale=_D576_SCALE,
+                out=out,
+                validate=False,
+            )
+
+        run()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            run()
+        graphs.append(graph)
+        outs.append(out)
+    assert row_persistent_launches == [capacity, capacity]
+    for step in range(4):
+        if step == 2:
+            q.copy_((q.float() * 0.75).to(torch.float8_e4m3fn))
+            lengths.copy_(lengths.roll(5))
+        graphs[step % 2].replay()
+        graphs[(step + 1) % 2].replay()
+        for rows, out in zip((16, capacity), outs, strict=True):
+            _check_row_persistent(
+                q[:rows],
+                kv,
+                indices[:rows],
+                lengths[:rows],
+                out,
+                4.0,
+                softmax_scale=_D576_SCALE,
+            )
+    row_persistent_launches.clear()
+    offsets = torch.tensor([0, capacity], device="cuda", dtype=torch.int32)
+    lse = torch.empty(capacity, 96, device="cuda", dtype=torch.float32)
+    w.run(
+        q, kv, indices, lengths, qo_indptr=offsets, softmax_scale=_D576_SCALE, lse=lse
+    )
+    tiny = w.run(
+        q,
+        kv,
+        indices,
+        lengths,
+        qo_indptr=offsets,
+        softmax_scale=_D576_SCALE,
+        output_scale=2.0**-140,
+    )
+    assert row_persistent_launches == []
+    assert torch.isfinite(tiny.float()).all()
+
+
+@_REQUIRES_ROW_PERSISTENT
+def test_row_persistent_extreme_scales(any_row_count):
+    """A 2**24 score scale keeps one live key at weight one (anchors are kept in
+    dot-product units)."""
+    q = torch.ones(1, 96, 576, device="cuda")
+    # Heads 0 and 1 score +578 and -578 against pool row 0.
+    q[0, 0, 0] = 3
+    q[0, 1] = -q[0, 0]
+    q = q.to(torch.float8_e4m3fn)
+    pool = torch.ones(2, 576, device="cuda").to(torch.float8_e4m3fn)
+    indices = torch.full((1, 128), -1, dtype=torch.int32, device="cuda")
+    indices[0, 64] = 0
+    lengths = torch.tensor([128], dtype=torch.int32, device="cuda")
+    offsets = torch.tensor([0, 1], device="cuda", dtype=torch.int32)
+    w = _row_persistent_plan(1, 128)
+    out = w.run(
+        q,
+        pool,
+        indices,
+        lengths,
+        qo_indptr=offsets,
+        softmax_scale=2.0**24,
+        output_scale=1.0,
+    )
+    torch.testing.assert_close(
+        out.float(), torch.ones_like(out.float()), rtol=0, atol=0
+    )
+
+
+@_REQUIRES_ROW_PERSISTENT
+def test_row_persistent_pdl_late_inputs(any_row_count):
+    """With PDL, every launch reads Q, indices and lengths only after its dependency wait.
+
+    A predecessor releases the kernel at entry, poisons Q (NaN), the indices (-1) and
+    the lengths (0), and restores them about a millisecond later.
+    """
+    if not _pdl_window_is_open():
+        pytest.skip("PDL dependents do not overlap their predecessor on this setup")
+    rows, topk = 40, 513
+    q, kv, indices, lengths = _d576_inputs(rows, 96, topk, 0.2, pool=4096)
+    q = q.view(rows, 96, 576)
+    w = _row_persistent_plan(rows, topk, enable_pdl=True)
+    compiled = w.state["row_persistent_compiled"]
+    predecessor = _pdl_predecessor()
+
+    def late(*args):
+        # Positional ABI: Q, pool, indices, lengths, out, softmax scale, output scale.
+        poisons = ((args[0], 0xFF), (args[2], 0xFF), (args[3], 0))
+        regions = [(_byte_span(t), value) for t, value in poisons]
+        saved = [region.clone() for region, _ in regions]
+        for region, value in regions:
+            region.fill_(value)
+        predecessor.restore_late(
+            [region for region, _ in regions], saved, _PDL_SPIN_CYCLES
+        )
+        return compiled(*args)
+
+    w.state["row_persistent_compiled"] = late
+    offsets = torch.tensor([0, rows], device="cuda", dtype=torch.int32)
+    out = torch.empty(rows, 96, 512, device="cuda", dtype=torch.bfloat16)
+
+    def run():
+        w.run(
+            q,
+            kv,
+            indices,
+            lengths,
+            qo_indptr=offsets,
+            softmax_scale=_D576_SCALE,
+            out=out,
+            validate=False,
+        )
+
+    run()
+    torch.cuda.synchronize()
+    _check_row_persistent(q, kv, indices, lengths, out, 4.0, softmax_scale=_D576_SCALE)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    out.zero_()
+    graph.replay()
+    torch.cuda.synchronize()
+    _check_row_persistent(q, kv, indices, lengths, out, 4.0, softmax_scale=_D576_SCALE)

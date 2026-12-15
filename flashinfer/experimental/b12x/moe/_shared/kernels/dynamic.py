@@ -86,7 +86,7 @@ from b12x._lib.intrinsics import (
     atomic_add_shared_i32,
     mxfp8_mma_m16n8k32_f32_e4m3,
     mxfp8_mma_m16n8k32_f32_e2m1,
-    nrv2_fp4_word,
+    prq2_fp4_word,
     store_shared_u32_complete,
     quantize_block_fp4,
     quantize_block_fp4_fast,
@@ -126,7 +126,7 @@ from b12x.moe._shared.kernels.activations import (
     GELU_TANH,
     GELU_TANH_CUBIC,
     GELU_TANH_SIGMOID_SCALE,
-    NRV2_A4_ACTIVATIONS,
+    PRQ2_A4_ACTIVATIONS,
     SITU,
     SITU_DEFAULT_BETA,
     SITU_DEFAULT_LINEAR_BETA,
@@ -836,10 +836,10 @@ class MoEDynamicKernelBackend:
         separate_w13_halves: bool = False,
         quant_recipe: str = "nvfp4",
         nvfp4_inline_scales: bool = False,
-        nrv2: bool = False,
-        nrv2_w2_g64: bool = False,
-        nrv2_i_tail: bool = False,
-        nrv_w2s: bool = False,
+        prq2: bool = False,
+        prq2_w2_g64: bool = False,
+        prq2_i_tail: bool = False,
+        prq_w2s: bool = False,
         fp32_atomic_output: bool = False,
         w4a8_repacked: bool = False,
         w4a8_n64_repacked: bool = False,
@@ -872,40 +872,40 @@ class MoEDynamicKernelBackend:
             or deterministic_output
         ):
             raise ValueError("FP32 atomic output requires monolithic NVFP4 ReLU2")
-        self.nrv2 = bool(nrv2)
-        # NRV2 FC2 with one scale per 64 weights (nrv2_r128_w2g64), and I % 128
+        self.prq2 = bool(prq2)
+        # PRQ2 FC2 with one scale per 64 weights (prq2_r128_w2g64), and I % 128
         # == 64 (Gemma 4 I 704): FC1 reads separate up and gate row views of I
         # rows (TMA zero-fills the tail tile; its scales are staged as zero),
         # FC2 reads two G64 scales per K128 slice.
-        self.nrv2_w2_g64 = bool(nrv2_w2_g64)
+        self.prq2_w2_g64 = bool(prq2_w2_g64)
         # W2-s A4 prefill (unstaged tile): each SFB byte |g| becomes T_G[|g|] with
         # G = alpha[E + e] (FC1) / down_alpha[E + e] (FC2), the G row of the
-        # alpha's A4 global block (fused_moe._impl.nrv_a4_global_block).
-        self.nrv_w2s = bool(nrv_w2s)
-        if self.nrv_w2s and not self.nrv2:
-            raise ValueError("W2-s scales require NRV2 weights")
-        self.nrv2_i_tail = bool(nrv2_i_tail)
-        if (self.nrv2_w2_g64 or self.nrv2_i_tail) and not self.nrv2:
-            raise ValueError("NRV2 FC2 G64 and the I tail require NRV2 weights")
+        # alpha's A4 global block (fused_moe._impl.prq_a4_global_block).
+        self.prq_w2s = bool(prq_w2s)
+        if self.prq_w2s and not self.prq2:
+            raise ValueError("W2-s scales require PRQ2 weights")
+        self.prq2_i_tail = bool(prq2_i_tail)
+        if (self.prq2_w2_g64 or self.prq2_i_tail) and not self.prq2:
+            raise ValueError("PRQ2 FC2 G64 and the I tail require PRQ2 weights")
         # P2 G32/G16 (staged phases only) read the I tail as K64 units without FC2 G64.
-        if self.nrv2_i_tail and (
-            not (self.nrv2_w2_g64 or materialize_intermediate)
+        if self.prq2_i_tail and (
+            not (self.prq2_w2_g64 or materialize_intermediate)
             or activation not in ("silu", GELU_TANH)
         ):
             raise ValueError(
-                "The NRV2 I tail requires gated experts with FC2 G64 (or the staged phases)"
+                "The PRQ2 I tail requires gated experts with FC2 G64 (or the staged phases)"
             )
-        if self.nrv2 and (
+        if self.prq2 and (
             quant_recipe != "nvfp4"
-            or activation not in NRV2_A4_ACTIVATIONS
+            or activation not in PRQ2_A4_ACTIVATIONS
             or swap_ab
             or nvfp4_inline_scales
         ):
-            raise ValueError("NRV2 A4 requires NVFP4 ReLU2, SiLU, or GELU-tanh staging")
+            raise ValueError("PRQ2 A4 requires NVFP4 ReLU2, SiLU, or GELU-tanh staging")
         if activation == GELU_TANH and (quant_recipe != "nvfp4" or nvfp4_inline_scales):
             raise ValueError("GELU-tanh dynamic MoE requires NVFP4 A4 staging")
-        if self.nrv2 and mma_tiler_mn[1] != 128:
-            raise ValueError("NRV2 A4 requires N128 weight tiles")
+        if self.prq2 and mma_tiler_mn[1] != 128:
+            raise ValueError("PRQ2 A4 requires N128 weight tiles")
         if quant_recipe not in {
             "nvfp4",
             "w4a8_mx",
@@ -1186,13 +1186,13 @@ class MoEDynamicKernelBackend:
                 # for nvfp4 splits, so self.activation is always the kernel's
                 # supported specialization here.
                 activation=self.activation,
-                nrv2=self.nrv2,
+                prq2=self.prq2,
                 swiglu_limit=swiglu_limit,
             )
             self.materialized_phase2_kernel = Nvfp4MaterializedPhase2Kernel(
                 source_tile_m=materialized_source_tile_m,
                 deterministic_output=bool(deterministic_output),
-                nrv2=self.nrv2,
+                prq2=self.prq2,
             )
         else:
             self.materialized_phase1_kernel = W4A8MaterializedPhase1Kernel(
@@ -1279,7 +1279,7 @@ class MoEDynamicKernelBackend:
                     and (
                         not deterministic_output
                         # Fixed-order route sum at the gated staged scope of
-                        # fused_moe._tuning._NRV2_GATED_STAGED_SHAPES.
+                        # fused_moe._tuning._PRQ2_GATED_STAGED_SHAPES.
                         or self.num_topk in (6, 8, 10)
                     )
                 )
@@ -1288,7 +1288,7 @@ class MoEDynamicKernelBackend:
                     and not self.is_gated
                     and deterministic_output
                     # Nemotron-H shapes at top-k 9 and top-k 22: the staged scope of
-                    # fused_moe._tuning._NRV2_STAGED_PREFILL_TOP_K.
+                    # fused_moe._tuning._PRQ2_STAGED_PREFILL_TOP_K.
                     and self.num_topk in (9, 22)
                 )
             )
@@ -1381,17 +1381,17 @@ class MoEDynamicKernelBackend:
         # FC2 stays in the normal orientation, so FC1 builds its own tiled_mma.
         self.swap_ab = bool(swap_ab) and self.is_gated
         self.separate_w13_halves = bool(separate_w13_halves) and self.is_gated
-        if self.nrv2 and (self.separate_w13_halves or self.sf_vec_size != 16):
-            # NRV2 stages one up-first FC1 plane with G128/G64 scales over K128
+        if self.prq2 and (self.separate_w13_halves or self.sf_vec_size != 16):
+            # PRQ2 stages one up-first FC1 plane with G128/G64 scales over K128
             # tiles; split gate/up TMA boxes and 32-wide scale vectors differ.
             raise ValueError(
-                "NRV2 dynamic MoE needs sf_vec_size=16 and joint w13 halves"
+                "PRQ2 dynamic MoE needs sf_vec_size=16 and joint w13 halves"
             )
         if self.separate_w13_halves and self.swap_ab:
             raise ValueError("separate_w13_halves and swap_ab are mutually exclusive")
         self.w4a4_fc1_fused = bool(
             quant_recipe == "nvfp4"
-            and not self.nrv2
+            and not self.prq2
             and self.is_gated
             and not self.swap_ab
             and not self.separate_w13_halves
@@ -1802,8 +1802,8 @@ class MoEDynamicKernelBackend:
             self.sf_vec_size,
             self.tiled_mma,
         )
-        if self.nrv2:
-            self.nrv2_seed_smem_staged = cute.make_layout(
+        if self.prq2:
+            self.prq2_seed_smem_staged = cute.make_layout(
                 (self.tile_shape_mnk[1], self.tile_shape_mnk[2] // 16, self.ab_stage),
                 stride=(
                     self.tile_shape_mnk[2] // 16,
@@ -2650,7 +2650,7 @@ class MoEDynamicKernelBackend:
             )
 
     @cute.jit
-    def _stage_nrv2_scales(
+    def _stage_prq2_scales(
         self,
         signed_scales,
         target,
@@ -2676,7 +2676,7 @@ class MoEDynamicKernelBackend:
         store_shared_u32_complete(word, target_address + lane * Int32(4), barrier)
 
     @cute.jit
-    def _stage_nrv2_scale_rows(
+    def _stage_prq2_scale_rows(
         self,
         signed_scales,
         target,
@@ -2712,7 +2712,7 @@ class MoEDynamicKernelBackend:
         store_shared_u32_complete(word, target_address + lane * Int32(4), barrier)
 
     @cute.jit
-    def _nrv2_scale_fragment(self, words, data_shape):
+    def _prq2_scale_fragment(self, words, data_shape):
         raw = cute.recast_tensor(words, cutlass.Float8E4M3FN)
         physical = cute.make_layout((4, data_shape[1], data_shape[2]))
         repeated = cute.make_layout((16, 4), stride=(0, 1))
@@ -2721,7 +2721,7 @@ class MoEDynamicKernelBackend:
         )
 
     @cute.jit
-    def _load_nrv2_b_fragment(
+    def _load_prq2_b_fragment(
         self,
         fragment,
         coordinates,
@@ -2751,7 +2751,7 @@ class MoEDynamicKernelBackend:
             else:
                 scale = metadata[row, stage].to(Uint32)
             scale_words[rr] = (scale & Uint32(127)) * Uint32(0x01010101)
-            if cutlass.const_expr(self.nrv_w2s):
+            if cutlass.const_expr(self.prq_w2s):
                 scale_words[rr] = Uint32(
                     ld_shared_u8(w2s_lut + Int32(scale & Uint32(127)))
                 ) * Uint32(0x01010101)
@@ -2759,7 +2759,7 @@ class MoEDynamicKernelBackend:
                 vc = cute.idx2crd(ww * 8, coordinates.shape[0])
                 row, local_k = coordinates[vc, rc]
                 seed = seeds[row, local_k // 8, stage].to(Uint32)
-                words[cute.idx2crd(ww, words.shape[0]), rc] = nrv2_fp4_word(seed, scale)
+                words[cute.idx2crd(ww, words.shape[0]), rc] = prq2_fp4_word(seed, scale)
 
     @cute.jit
     def __call__(
@@ -2917,7 +2917,7 @@ class MoEDynamicKernelBackend:
             1,
             internal_type=cutlass.Int16,
         )
-        if cutlass.const_expr(self.nrv2):
+        if cutlass.const_expr(self.prq2):
             compact_w13 = cute.make_tensor(
                 cute.recast_ptr(b_w13.iterator, dtype=cutlass.Uint32),
                 cute.make_layout(
@@ -2929,7 +2929,7 @@ class MoEDynamicKernelBackend:
                     ),
                 ),
             )
-            if cutlass.const_expr(self.nrv2_i_tail):
+            if cutlass.const_expr(self.prq2_i_tail):
                 # Up rows [0, I) and gate rows [I, 2I) as two views of I rows, so
                 # that the last 128-row tile of each is TMA zero-filled past I.
                 half_rows = b_w13.shape[0] // 2
@@ -2960,10 +2960,10 @@ class MoEDynamicKernelBackend:
             )
         # Single TMA descriptor over FC1 weights. Gated activation packs
         # [up, gate] across N; relu2 uses a single FC1 slice.
-        if cutlass.const_expr(self.nrv2):
+        if cutlass.const_expr(self.prq2):
             tma_b_w13, gB_w13 = self._dense_cls._make_tma_atoms_and_tensors(
                 compact_w13,
-                self.nrv2_seed_smem_staged,
+                self.prq2_seed_smem_staged,
                 (self.tile_shape_mnk[1], self.tile_shape_mnk[2] // 16),
                 1,
             )
@@ -2990,10 +2990,10 @@ class MoEDynamicKernelBackend:
             1,
             internal_type=cutlass.Int16,
         )
-        if cutlass.const_expr(self.nrv2_i_tail):
+        if cutlass.const_expr(self.prq2_i_tail):
             tma_b_w13_gate, gB_w13_gate = self._dense_cls._make_tma_atoms_and_tensors(
                 compact_w13_gate,
-                self.nrv2_seed_smem_staged,
+                self.prq2_seed_smem_staged,
                 (self.tile_shape_mnk[1], self.tile_shape_mnk[2] // 16),
                 1,
             )
@@ -3030,10 +3030,10 @@ class MoEDynamicKernelBackend:
             b_down_sf_shape, self.sf_vec_size
         )
         sfb_down_tensor = cute.make_tensor(sfb_down_ptr, sfb_down_layout)
-        if cutlass.const_expr(self.nrv2):
+        if cutlass.const_expr(self.prq2):
             tma_b_down, gB_down = self._dense_cls._make_tma_atoms_and_tensors(
                 compact_down,
-                self.nrv2_seed_smem_staged,
+                self.prq2_seed_smem_staged,
                 (self.tile_shape_mnk[1], self.tile_shape_mnk[2] // 16),
                 1,
             )
@@ -3427,7 +3427,7 @@ class MoEDynamicKernelBackend:
             if cutlass.const_expr(self.separate_w13_halves):
                 cpasync.prefetch_descriptor(tma_b_w13_gate)
                 cpasync.prefetch_descriptor(tma_sfb_w13_gate)
-            if cutlass.const_expr(self.nrv2_i_tail):
+            if cutlass.const_expr(self.prq2_i_tail):
                 cpasync.prefetch_descriptor(tma_b_w13_gate)
             cpasync.prefetch_descriptor(tma_b_down)
             if cutlass.const_expr(not self.nvfp4_inline_scales):
@@ -3440,7 +3440,7 @@ class MoEDynamicKernelBackend:
         b_smem_one = cute.slice_(b_smem_staged, (None, None, 0))
         sfa_smem_one = cute.slice_(sfa_smem_staged, (None, None, 0))
         sfb_smem_one = cute.slice_(sfb_smem_staged, (None, None, 0))
-        if cutlass.const_expr(self.nrv2):
+        if cutlass.const_expr(self.prq2):
             b_stage_tma_bytes = self.tile_shape_mnk[1] * self.tile_shape_mnk[2] // 4
         elif cutlass.const_expr(self.is_w6a8):
             # B's TMA transaction covers only the packed staging tile (96
@@ -3452,7 +3452,7 @@ class MoEDynamicKernelBackend:
             b_stage_tma_bytes = cute.size_in_bytes(self.b_dtype, b_smem_one)
         sfb_transfer_bytes = (
             self.tile_shape_mnk[1]
-            if self.nrv2
+            if self.prq2
             else 704
             if self.nvfp4_inline_scales
             else cute.size_in_bytes(self.sf_dtype, sfb_smem_one)
@@ -3464,7 +3464,7 @@ class MoEDynamicKernelBackend:
             + sfb_transfer_bytes
         )
         phase2_tma_copy_bytes = b_stage_tma_bytes + sfb_transfer_bytes
-        if cutlass.const_expr(self.nrv2_w2_g64):
+        if cutlass.const_expr(self.prq2_w2_g64):
             # FC2 stages a second G64 scale byte per row.
             phase2_tma_copy_bytes = phase2_tma_copy_bytes + self.tile_shape_mnk[1]
         # swap_ab with a mid-atom gate base loads a second weight atom (atom-hi)
@@ -3547,7 +3547,7 @@ class MoEDynamicKernelBackend:
             ]
             # W2-s T_G tables (FC1, FC2) of the current task.
             w2s_lut: cute.struct.Align[
-                cute.struct.MemRange[cutlass.Uint8, 256 if self.nrv_w2s else 16],
+                cute.struct.MemRange[cutlass.Uint8, 256 if self.prq_w2s else 16],
                 16,
             ]
             reduce_scratch: cute.struct.MemRange[cutlass.Float32, 5]
@@ -3602,8 +3602,8 @@ class MoEDynamicKernelBackend:
         sB_up = storage.sB_up.get_tensor(
             b_smem_staged.outer, swizzle=b_smem_staged.inner
         )
-        if cutlass.const_expr(self.nrv2):
-            nrv2_seeds = cute.make_tensor(
+        if cutlass.const_expr(self.prq2):
+            prq2_seeds = cute.make_tensor(
                 cute.recast_ptr(storage.sB.data_ptr(), dtype=cutlass.Uint32),
                 cute.make_layout(
                     (
@@ -3618,26 +3618,26 @@ class MoEDynamicKernelBackend:
                     ),
                 ),
             )
-            nrv2_scales = cute.make_tensor(
+            prq2_scales = cute.make_tensor(
                 cute.recast_ptr(storage.sSFB.data_ptr(), dtype=cutlass.Uint8),
                 cute.make_layout((128, self.ab_stage), stride=(1, 1024)),
             )
             # FC2 G64: two 128-byte scale sets per stage (K 0..63, K 64..127).
-            nrv2_scales_g64 = cute.make_tensor(
+            prq2_scales_g64 = cute.make_tensor(
                 cute.recast_ptr(storage.sSFB.data_ptr(), dtype=cutlass.Uint8),
                 cute.make_layout((256, self.ab_stage), stride=(1, 1024)),
             )
             # Gated FC1 stages its up tiles in the separate up buffers.
-            nrv2_seeds_up = nrv2_seeds
-            nrv2_scales_up = nrv2_scales
+            prq2_seeds_up = prq2_seeds
+            prq2_scales_up = prq2_scales
             if cutlass.const_expr(self.is_gated):
-                nrv2_seeds_up = cute.make_tensor(
+                prq2_seeds_up = cute.make_tensor(
                     cute.recast_ptr(storage.sB_up.data_ptr(), dtype=cutlass.Uint32),
-                    nrv2_seeds.layout,
+                    prq2_seeds.layout,
                 )
-                nrv2_scales_up = cute.make_tensor(
+                prq2_scales_up = cute.make_tensor(
                     cute.recast_ptr(storage.sSFB_up.data_ptr(), dtype=cutlass.Uint8),
-                    nrv2_scales.layout,
+                    prq2_scales.layout,
                 )
         if cutlass.const_expr(self.is_w6a8):
             # Packed FP6 TMA destinations ALIASED into sB / sB_up storage
@@ -4899,7 +4899,7 @@ class MoEDynamicKernelBackend:
         # W13 is packed as [up, gate] across the concatenated N dimension.
         # Up tiles: N-indices 0..gate_tile_cnt-1
         # Gate tiles: N-indices gate_tile_cnt..2*gate_tile_cnt-1
-        if cutlass.const_expr(self.nrv2):
+        if cutlass.const_expr(self.prq2):
             gB_w13_tiled = cute.local_tile(
                 mB_w13,
                 (self.tile_shape_mnk[1], self.tile_shape_mnk[2] // 16),
@@ -4919,7 +4919,7 @@ class MoEDynamicKernelBackend:
                 cute.slice_(self.tile_shape_mnk, (0, None, None)),
                 (None, None, None),
             )
-        if cutlass.const_expr(self.nrv2_i_tail):
+        if cutlass.const_expr(self.prq2_i_tail):
             gB_w13_gate_tiled = cute.local_tile(
                 mB_w13_gate,
                 (self.tile_shape_mnk[1], self.tile_shape_mnk[2] // 16),
@@ -4987,12 +4987,12 @@ class MoEDynamicKernelBackend:
         # Single w13 TMA partition (gate+up concatenated). With packed FP6 the
         # TMA destination is the plain packed staging tile aliased into the
         # bottom of each sB / sB_up stage (expanded in place in the mainloop).
-        if cutlass.const_expr(self.nrv2):
+        if cutlass.const_expr(self.prq2):
             tBsB_w13, tBgB_w13 = cpasync.tma_partition(
                 tma_b_w13,
                 b_cta_crd,
                 b_cta_layout,
-                cute.group_modes(nrv2_seeds, 0, 2),
+                cute.group_modes(prq2_seeds, 0, 2),
                 cute.group_modes(gB_w13_tiled, 0, 2),
             )
             tBsB_w13_up = tBsB_w13
@@ -5001,7 +5001,7 @@ class MoEDynamicKernelBackend:
                     tma_b_w13,
                     b_cta_crd,
                     b_cta_layout,
-                    cute.group_modes(nrv2_seeds_up, 0, 2),
+                    cute.group_modes(prq2_seeds_up, 0, 2),
                     cute.group_modes(gB_w13_tiled, 0, 2),
                 )
         elif cutlass.const_expr(self.is_w6a8):
@@ -5048,12 +5048,12 @@ class MoEDynamicKernelBackend:
             cute.group_modes(sSFB_up, 0, 2),
             cute.group_modes(gSFB_w13_tiled, 0, 2),
         )
-        if cutlass.const_expr(self.nrv2_i_tail):
+        if cutlass.const_expr(self.prq2_i_tail):
             tBsB_w13_gate, tBgB_w13_gate = cpasync.tma_partition(
                 tma_b_w13_gate,
                 b_cta_crd,
                 b_cta_layout,
-                cute.group_modes(nrv2_seeds, 0, 2),
+                cute.group_modes(prq2_seeds, 0, 2),
                 cute.group_modes(gB_w13_gate_tiled, 0, 2),
             )
             tBsSFB_w13_gate, tBgSFB_w13_gate = tBsSFB_w13, tBgSFB_w13
@@ -5083,7 +5083,7 @@ class MoEDynamicKernelBackend:
         tBgSFB_w13_gate = cute.filter_zeros(tBgSFB_w13_gate)
 
         # B_down TMA partitions
-        if cutlass.const_expr(self.nrv2):
+        if cutlass.const_expr(self.prq2):
             gB_down = cute.local_tile(
                 mB_down,
                 (self.tile_shape_mnk[1], self.tile_shape_mnk[2] // 16),
@@ -5106,12 +5106,12 @@ class MoEDynamicKernelBackend:
             cute.slice_(self.tile_shape_mnk, (0, None, None)),
             (None, None, None),
         )
-        if cutlass.const_expr(self.nrv2):
+        if cutlass.const_expr(self.prq2):
             tBsB_down, tBgB_down = cpasync.tma_partition(
                 tma_b_down,
                 b_cta_crd,
                 b_cta_layout,
-                cute.group_modes(nrv2_seeds, 0, 2),
+                cute.group_modes(prq2_seeds, 0, 2),
                 cute.group_modes(gB_down, 0, 2),
             )
             tBsB_down_up = tBsB_down
@@ -5193,20 +5193,20 @@ class MoEDynamicKernelBackend:
             )
         tCsB = thr_mma.partition_B(sB)
         tCrB = tiled_mma.make_fragment_B(tCsB[None, None, None, 0])
-        if cutlass.const_expr(self.nrv2):
-            nrv2_b_coordinates = thr_mma.partition_B(
+        if cutlass.const_expr(self.prq2):
+            prq2_b_coordinates = thr_mma.partition_B(
                 cute.make_identity_tensor(
                     (self.tile_shape_mnk[1], self.tile_shape_mnk[2])
                 )
             )
-            nrv2_scale_words = cute.make_rmem_tensor(
+            prq2_scale_words = cute.make_rmem_tensor(
                 (
-                    cute.size(nrv2_b_coordinates, mode=[1]),
-                    cute.size(nrv2_b_coordinates, mode=[2]),
+                    cute.size(prq2_b_coordinates, mode=[1]),
+                    cute.size(prq2_b_coordinates, mode=[2]),
                 ),
                 Uint32,
             )
-            tCrSFB = self._nrv2_scale_fragment(nrv2_scale_words, tCrB.shape)
+            tCrSFB = self._prq2_scale_fragment(prq2_scale_words, tCrB.shape)
         else:
             tCrSFB = self._dense_cls._partition_fragment_SFB(
                 self, sSFB[None, None, 0], thr_mma, tidx
@@ -5227,7 +5227,7 @@ class MoEDynamicKernelBackend:
         # Gated FC1 packs [up, gate] across N; relu2 has a single FC1 pass.
         intermediate_tile_cnt = cute.size(gB_w13_tiled, mode=[2])
         gate_tile_cnt = intermediate_tile_cnt
-        if self.is_gated and not self.separate_w13_halves and not self.nrv2_i_tail:
+        if self.is_gated and not self.separate_w13_halves and not self.prq2_i_tail:
             gate_tile_cnt = intermediate_tile_cnt // Int32(2)
         output_tile_cnt = cute.size(gB_down, mode=[2])
         phase1_output_tile_cnt = output_tile_cnt
@@ -5319,7 +5319,7 @@ class MoEDynamicKernelBackend:
         # the generic SFB copy fragment.  With a four-warp N atom that generic
         # copy cannot be retiled to the raw-MMA fragment, so avoid asking CuTe
         # to form an unused (and invalid) mapping.
-        if cutlass.const_expr(self.is_w4a8 or self.nrv2):
+        if cutlass.const_expr(self.is_w4a8 or self.prq2):
             crSFB = tCrSFB
         else:
             crSFB = thr_ld_SFB.retile(tCrSFB)
@@ -5761,10 +5761,10 @@ class MoEDynamicKernelBackend:
                 # shared memory, built once per task by the MMA warps.
                 w2s_lut13 = Int32(0)
                 w2s_lut2 = Int32(0)
-                if cutlass.const_expr(self.nrv_w2s):
+                if cutlass.const_expr(self.prq_w2s):
                     w2s_lut13 = ctrl_base_addr + Int32(Storage._offsets["w2s_lut"])
                     w2s_lut2 = w2s_lut13 + Int32(128)
-                    # G sits one block of E after the alpha (nrv_a4_global_block).
+                    # G sits one block of E after the alpha (prq_a4_global_block).
                     w2s_six_g13 = cutlass.Float32(6.0) * alpha[
                         task_expert_idx + Int32(alpha.shape[0])
                     ].to(cutlass.Float32)
@@ -6107,8 +6107,8 @@ class MoEDynamicKernelBackend:
                                                 tCrB_sw[None, _nt, _kb],
                                                 sw_gate[None, _mt, _nt, _s],
                                             )
-                            if cutlass.const_expr(self.nrv2):
-                                # NRV seed/scale smem reads (generic proxy) before the TMA refill.
+                            if cutlass.const_expr(self.prq2):
+                                # PRQ seed/scale smem reads (generic proxy) before the TMA refill.
                                 cute.arch.fence_proxy("async.shared", space="cta")
                                 cute.arch.sync_warp()  # one arriving lane per warp
                             ml_pipeline.consumer_release(cons_state)
@@ -6189,8 +6189,8 @@ class MoEDynamicKernelBackend:
                                                 tCrB_sw[None, _nt, _kb],
                                                 sw_up[None, _mt, _nt, _s],
                                             )
-                            if cutlass.const_expr(self.nrv2):
-                                # NRV seed/scale smem reads (generic proxy) before the TMA refill.
+                            if cutlass.const_expr(self.prq2):
+                                # PRQ seed/scale smem reads (generic proxy) before the TMA refill.
                                 cute.arch.fence_proxy("async.shared", space="cta")
                                 cute.arch.sync_warp()  # one arriving lane per warp
                             up_pipeline.consumer_release(up_cons_state)
@@ -7502,13 +7502,13 @@ class MoEDynamicKernelBackend:
                                 csA_p[None, None, 0],
                                 crA[None, None, 0],
                             )
-                        if cutlass.const_expr(self.nrv2):
-                            self._load_nrv2_b_fragment(
+                        if cutlass.const_expr(self.prq2):
+                            self._load_prq2_b_fragment(
                                 tCrB[None, None, 0],
-                                nrv2_b_coordinates[None, None, 0],
-                                nrv2_scale_words[None, 0],
-                                nrv2_seeds,
-                                nrv2_scales,
+                                prq2_b_coordinates[None, None, 0],
+                                prq2_scale_words[None, 0],
+                                prq2_seeds,
+                                prq2_scales,
                                 cons_state.index,
                                 w2s_lut=w2s_lut13,
                             )
@@ -7532,7 +7532,7 @@ class MoEDynamicKernelBackend:
                                 fz_csSFA_p[None, None, 0],
                                 fz_crSFA[None, None, 0],
                             )
-                        if cutlass.const_expr(not self.nrv2):
+                        if cutlass.const_expr(not self.prq2):
                             cute.copy(
                                 smem_copy_SFB,
                                 fz_csSFB_p[None, None, 0],
@@ -7562,8 +7562,8 @@ class MoEDynamicKernelBackend:
                                     else k_block_idx + 1
                                 )
                                 if k_block_idx == num_k_blocks - 1:
-                                    if cutlass.const_expr(self.nrv2):
-                                        # NRV seed/scale smem reads (generic proxy) before the TMA refill.
+                                    if cutlass.const_expr(self.prq2):
+                                        # PRQ seed/scale smem reads (generic proxy) before the TMA refill.
                                         cute.arch.fence_proxy(
                                             "async.shared", space="cta"
                                         )
@@ -7695,13 +7695,13 @@ class MoEDynamicKernelBackend:
                                         None, None, k_next if self.is_w6a8 else 0
                                     ],
                                 )
-                                if cutlass.const_expr(self.nrv2):
-                                    self._load_nrv2_b_fragment(
+                                if cutlass.const_expr(self.prq2):
+                                    self._load_prq2_b_fragment(
                                         tCrB[None, None, k_next],
-                                        nrv2_b_coordinates[None, None, k_next],
-                                        nrv2_scale_words[None, k_next],
-                                        nrv2_seeds,
-                                        nrv2_scales,
+                                        prq2_b_coordinates[None, None, k_next],
+                                        prq2_scale_words[None, k_next],
+                                        prq2_seeds,
+                                        prq2_scales,
                                         cons_state.index,
                                         w2s_lut=w2s_lut13,
                                     )
@@ -7730,7 +7730,7 @@ class MoEDynamicKernelBackend:
                                         None, None, k_next if self.is_w6a8 else 0
                                     ],
                                 )
-                                if cutlass.const_expr(not self.nrv2):
+                                if cutlass.const_expr(not self.prq2):
                                     cute.copy(
                                         smem_copy_SFB,
                                         fz_csSFB_cur[None, None, k_next],
@@ -7749,8 +7749,8 @@ class MoEDynamicKernelBackend:
                                 else k_block_idx + 1
                             )
                             if k_block_idx == num_k_blocks - 1:
-                                if cutlass.const_expr(self.nrv2):
-                                    # NRV seed/scale smem reads (generic proxy) before the TMA refill.
+                                if cutlass.const_expr(self.prq2):
+                                    # PRQ seed/scale smem reads (generic proxy) before the TMA refill.
                                     cute.arch.fence_proxy("async.shared", space="cta")
                                     cute.arch.sync_warp()  # one arriving lane per warp
                                 ml_pipeline.consumer_release(cons_state)
@@ -7770,13 +7770,13 @@ class MoEDynamicKernelBackend:
                                         fz_csSFA_p[None, None, k_next],
                                         fz_crSFA[None, None, k_next],
                                     )
-                                if cutlass.const_expr(self.nrv2):
-                                    self._load_nrv2_b_fragment(
+                                if cutlass.const_expr(self.prq2):
+                                    self._load_prq2_b_fragment(
                                         tCrB[None, None, k_next],
-                                        nrv2_b_coordinates[None, None, k_next],
-                                        nrv2_scale_words[None, k_next],
-                                        nrv2_seeds,
-                                        nrv2_scales,
+                                        prq2_b_coordinates[None, None, k_next],
+                                        prq2_scale_words[None, k_next],
+                                        prq2_seeds,
+                                        prq2_scales,
                                         cons_state.index,
                                         w2s_lut=w2s_lut13,
                                     )
@@ -7792,7 +7792,7 @@ class MoEDynamicKernelBackend:
                                         csB_up_p[None, None, k_next],
                                         crB_up_fused[None, None, k_next],
                                     )
-                                if cutlass.const_expr(not self.nrv2):
+                                if cutlass.const_expr(not self.prq2):
                                     cute.copy(
                                         smem_copy_SFB,
                                         fz_csSFB_p[None, None, k_next],
@@ -7909,13 +7909,13 @@ class MoEDynamicKernelBackend:
                             cute.copy(
                                 smem_copy_A, csA_p[None, None, 0], crA[None, None, 0]
                             )
-                            if cutlass.const_expr(self.nrv2):
-                                self._load_nrv2_b_fragment(
+                            if cutlass.const_expr(self.prq2):
+                                self._load_prq2_b_fragment(
                                     tCrB[None, None, 0],
-                                    nrv2_b_coordinates[None, None, 0],
-                                    nrv2_scale_words[None, 0],
-                                    nrv2_seeds_up,
-                                    nrv2_scales_up,
+                                    prq2_b_coordinates[None, None, 0],
+                                    prq2_scale_words[None, 0],
+                                    prq2_seeds_up,
+                                    prq2_scales_up,
                                     up_cons_state.index,
                                     w2s_lut=w2s_lut13,
                                 )
@@ -7932,7 +7932,7 @@ class MoEDynamicKernelBackend:
                                 fz_csSFA_p[None, None, 0],
                                 fz_crSFA[None, None, 0],
                             )
-                            if cutlass.const_expr(not self.nrv2):
+                            if cutlass.const_expr(not self.prq2):
                                 cute.copy(
                                     smem_copy_SFB,
                                     fz_csSFB_p[None, None, 0],
@@ -7953,8 +7953,8 @@ class MoEDynamicKernelBackend:
                                         else k_block_idx + 1
                                     )
                                     if k_block_idx == num_k_blocks - 1:
-                                        if cutlass.const_expr(self.nrv2):
-                                            # NRV seed/scale smem reads (generic proxy) before the TMA refill.
+                                        if cutlass.const_expr(self.prq2):
+                                            # PRQ seed/scale smem reads (generic proxy) before the TMA refill.
                                             cute.arch.fence_proxy(
                                                 "async.shared", space="cta"
                                             )
@@ -8041,13 +8041,13 @@ class MoEDynamicKernelBackend:
                                         csA_p[None, None, k_next],
                                         crA[None, None, k_next],
                                     )
-                                    if cutlass.const_expr(self.nrv2):
-                                        self._load_nrv2_b_fragment(
+                                    if cutlass.const_expr(self.prq2):
+                                        self._load_prq2_b_fragment(
                                             tCrB[None, None, k_next],
-                                            nrv2_b_coordinates[None, None, k_next],
-                                            nrv2_scale_words[None, k_next],
-                                            nrv2_seeds_up,
-                                            nrv2_scales_up,
+                                            prq2_b_coordinates[None, None, k_next],
+                                            prq2_scale_words[None, k_next],
+                                            prq2_seeds_up,
+                                            prq2_scales_up,
                                             up_cons_state.index,
                                             w2s_lut=w2s_lut13,
                                         )
@@ -8062,7 +8062,7 @@ class MoEDynamicKernelBackend:
                                         fz_csSFA_p[None, None, k_next],
                                         fz_crSFA[None, None, k_next],
                                     )
-                                    if cutlass.const_expr(not self.nrv2):
+                                    if cutlass.const_expr(not self.prq2):
                                         cute.copy(
                                             smem_copy_SFB,
                                             fz_csSFB_p[None, None, k_next],
@@ -8075,8 +8075,8 @@ class MoEDynamicKernelBackend:
                                     else k_block_idx + 1
                                 )
                                 if k_block_idx == num_k_blocks - 1:
-                                    if cutlass.const_expr(self.nrv2):
-                                        # NRV seed/scale smem reads (generic proxy) before the TMA refill.
+                                    if cutlass.const_expr(self.prq2):
+                                        # PRQ seed/scale smem reads (generic proxy) before the TMA refill.
                                         cute.arch.fence_proxy(
                                             "async.shared", space="cta"
                                         )
@@ -8089,13 +8089,13 @@ class MoEDynamicKernelBackend:
                                         csA_p[None, None, k_next],
                                         crA[None, None, k_next],
                                     )
-                                    if cutlass.const_expr(self.nrv2):
-                                        self._load_nrv2_b_fragment(
+                                    if cutlass.const_expr(self.prq2):
+                                        self._load_prq2_b_fragment(
                                             tCrB[None, None, k_next],
-                                            nrv2_b_coordinates[None, None, k_next],
-                                            nrv2_scale_words[None, k_next],
-                                            nrv2_seeds_up,
-                                            nrv2_scales_up,
+                                            prq2_b_coordinates[None, None, k_next],
+                                            prq2_scale_words[None, k_next],
+                                            prq2_seeds_up,
+                                            prq2_scales_up,
                                             up_cons_state.index,
                                             w2s_lut=w2s_lut13,
                                         )
@@ -8110,7 +8110,7 @@ class MoEDynamicKernelBackend:
                                         fz_csSFA_p[None, None, k_next],
                                         fz_crSFA[None, None, k_next],
                                     )
-                                    if cutlass.const_expr(not self.nrv2):
+                                    if cutlass.const_expr(not self.prq2):
                                         cute.copy(
                                             smem_copy_SFB,
                                             fz_csSFB_p[None, None, k_next],
@@ -8576,17 +8576,17 @@ class MoEDynamicKernelBackend:
                             ]
 
                             # Only load B-side (B_down changes per output tile; A is hoisted)
-                            if cutlass.const_expr(self.nrv2):
-                                self._load_nrv2_b_fragment(
+                            if cutlass.const_expr(self.prq2):
+                                self._load_prq2_b_fragment(
                                     tCrB[None, None, 0],
-                                    nrv2_b_coordinates[None, None, 0],
-                                    nrv2_scale_words[None, 0],
-                                    nrv2_seeds,
-                                    nrv2_scales_g64
-                                    if self.nrv2_w2_g64
-                                    else nrv2_scales,
+                                    prq2_b_coordinates[None, None, 0],
+                                    prq2_scale_words[None, 0],
+                                    prq2_seeds,
+                                    prq2_scales_g64
+                                    if self.prq2_w2_g64
+                                    else prq2_scales,
                                     phase2_cons_state.index,
-                                    g64=self.nrv2_w2_g64,
+                                    g64=self.prq2_w2_g64,
                                     w2s_lut=w2s_lut2,
                                 )
                             else:
@@ -8597,7 +8597,7 @@ class MoEDynamicKernelBackend:
                                 )
                             f2 = cute.filter_zeros(csSFB_phase2)
                             f4 = cute.filter_zeros(crSFB)
-                            if cutlass.const_expr(not self.nrv2):
+                            if cutlass.const_expr(not self.prq2):
                                 cute.copy(
                                     smem_copy_SFB, f2[None, None, 0], f4[None, None, 0]
                                 )
@@ -8921,8 +8921,8 @@ class MoEDynamicKernelBackend:
                                     else k_block_idx + 1
                                 )
                                 if k_block_idx == num_k_blocks - 1:
-                                    if cutlass.const_expr(self.nrv2):
-                                        # NRV seed/scale smem reads (generic proxy) before the TMA refill.
+                                    if cutlass.const_expr(self.prq2):
+                                        # PRQ seed/scale smem reads (generic proxy) before the TMA refill.
                                         cute.arch.fence_proxy(
                                             "async.shared", space="cta"
                                         )
@@ -8931,17 +8931,17 @@ class MoEDynamicKernelBackend:
                                     phase2_cons_state.advance()
                                 if k_next > 0:
                                     # Only B-side for next k-block (A already in registers)
-                                    if cutlass.const_expr(self.nrv2):
-                                        self._load_nrv2_b_fragment(
+                                    if cutlass.const_expr(self.prq2):
+                                        self._load_prq2_b_fragment(
                                             tCrB[None, None, k_next],
-                                            nrv2_b_coordinates[None, None, k_next],
-                                            nrv2_scale_words[None, k_next],
-                                            nrv2_seeds,
-                                            nrv2_scales_g64
-                                            if self.nrv2_w2_g64
-                                            else nrv2_scales,
+                                            prq2_b_coordinates[None, None, k_next],
+                                            prq2_scale_words[None, k_next],
+                                            prq2_seeds,
+                                            prq2_scales_g64
+                                            if self.prq2_w2_g64
+                                            else prq2_scales,
                                             phase2_cons_state.index,
-                                            g64=self.nrv2_w2_g64,
+                                            g64=self.prq2_w2_g64,
                                             w2s_lut=w2s_lut2,
                                         )
                                     else:
@@ -8952,7 +8952,7 @@ class MoEDynamicKernelBackend:
                                         )
                                     f2 = cute.filter_zeros(csSFB_phase2)
                                     f4 = cute.filter_zeros(crSFB)
-                                    if cutlass.const_expr(not self.nrv2):
+                                    if cutlass.const_expr(not self.prq2):
                                         cute.copy(
                                             smem_copy_SFB,
                                             f2[None, None, k_next],
@@ -9355,7 +9355,7 @@ class MoEDynamicKernelBackend:
                     if (
                         self.is_gated
                         and not self.separate_w13_halves
-                        and not self.nrv2_i_tail
+                        and not self.prq2_i_tail
                     ):
                         gate_slice_idx = intermediate_slice + gate_tile_cnt
                     if cutlass.const_expr(self.swap_ab):
@@ -9363,7 +9363,7 @@ class MoEDynamicKernelBackend:
                         # (n//128 + slice); the consumer reads the gate's 32-int
                         # subs from it at within-atom offset gate_lo_sub.
                         gate_slice_idx = intermediate_slice + Int32(gate_lo_off)
-                    if cutlass.const_expr(self.nrv2_i_tail):
+                    if cutlass.const_expr(self.prq2_i_tail):
                         tBgB_w13_gate_nk = tBgB_w13_gate[
                             (None, intermediate_slice, None, task_expert_idx)
                         ]
@@ -10349,7 +10349,7 @@ class MoEDynamicKernelBackend:
                                     w4a8_pend_epoch,
                                 )
                         w4a8_pend_epoch = Int32(0)
-                    if cutlass.const_expr(self.separate_w13_halves or self.nrv2_i_tail):
+                    if cutlass.const_expr(self.separate_w13_halves or self.prq2_i_tail):
                         gate_tma_b = tma_b_w13_gate
                         gate_tma_sfb = tma_sfb_w13_gate
                         gate_tBsB = tBsB_w13_gate
@@ -10384,7 +10384,7 @@ class MoEDynamicKernelBackend:
                         unroll=1 if self.nvfp4_inline_scales else 4,
                     ):
                         ml_pipeline.producer_acquire(prod_state)
-                        if cutlass.const_expr(self.nrv2):
+                        if cutlass.const_expr(self.prq2):
                             # Order the consumers' generic smem accesses before the TMA refill.
                             cute.arch.fence_proxy("async.shared", space="cta")
                         cute.copy(
@@ -10399,7 +10399,7 @@ class MoEDynamicKernelBackend:
                             tAsSFA[(None, prod_state.index)],
                             tma_bar_ptr=ml_pipeline.producer_get_barrier(prod_state),
                         )
-                        if cutlass.const_expr(self.nrv2):
+                        if cutlass.const_expr(self.prq2):
                             cute.copy(
                                 gate_tma_b,
                                 tBgB_w13_gate_nk[None, k_tile],
@@ -10408,11 +10408,11 @@ class MoEDynamicKernelBackend:
                                     prod_state
                                 ),
                             )
-                            if cutlass.const_expr(self.nrv2_i_tail):
+                            if cutlass.const_expr(self.prq2_i_tail):
                                 half_rows = Int32(b_w13_u32.shape[0] // 2)
-                                self._stage_nrv2_scale_rows(
+                                self._stage_prq2_scale_rows(
                                     compressed_w13,
-                                    nrv2_scales,
+                                    prq2_scales,
                                     task_expert_idx,
                                     half_rows + intermediate_slice * Int32(128),
                                     half_rows - intermediate_slice * Int32(128),
@@ -10425,9 +10425,9 @@ class MoEDynamicKernelBackend:
                                     0,
                                 )
                             else:
-                                self._stage_nrv2_scales(
+                                self._stage_prq2_scales(
                                     compressed_w13,
-                                    nrv2_scales,
+                                    prq2_scales,
                                     task_expert_idx,
                                     gate_slice_idx,
                                     k_tile,
@@ -10510,7 +10510,7 @@ class MoEDynamicKernelBackend:
                         prod_state.advance()
                         if cutlass.const_expr(self.w4a4_fc1_fused):
                             up_pipeline.producer_acquire(up_prod_state)
-                            if cutlass.const_expr(self.nrv2):
+                            if cutlass.const_expr(self.prq2):
                                 # Order the consumers' generic smem accesses before the TMA refill.
                                 cute.arch.fence_proxy("async.shared", space="cta")
                             cute.copy(
@@ -10568,7 +10568,7 @@ class MoEDynamicKernelBackend:
                             unroll=1 if self.nvfp4_inline_scales else 4,
                         ):
                             up_pipeline.producer_acquire(up_prod_state)
-                            if cutlass.const_expr(self.nrv2):
+                            if cutlass.const_expr(self.prq2):
                                 # Order the consumers' generic smem accesses before the TMA refill.
                                 cute.arch.fence_proxy("async.shared", space="cta")
                             cute.copy(
@@ -10595,10 +10595,10 @@ class MoEDynamicKernelBackend:
                                     up_prod_state
                                 ),
                             )
-                            if cutlass.const_expr(self.nrv2_i_tail):
-                                self._stage_nrv2_scale_rows(
+                            if cutlass.const_expr(self.prq2_i_tail):
+                                self._stage_prq2_scale_rows(
                                     compressed_w13,
-                                    nrv2_scales_up,
+                                    prq2_scales_up,
                                     task_expert_idx,
                                     intermediate_slice * Int32(128),
                                     Int32(b_w13_u32.shape[0] // 2)
@@ -10611,10 +10611,10 @@ class MoEDynamicKernelBackend:
                                     up_pipeline.producer_get_barrier(up_prod_state),
                                     0,
                                 )
-                            elif cutlass.const_expr(self.nrv2):
-                                self._stage_nrv2_scales(
+                            elif cutlass.const_expr(self.prq2):
+                                self._stage_prq2_scales(
                                     compressed_w13,
-                                    nrv2_scales_up,
+                                    prq2_scales_up,
                                     task_expert_idx,
                                     intermediate_slice,
                                     k_tile,
@@ -10672,10 +10672,10 @@ class MoEDynamicKernelBackend:
                         unroll=1 if self.nvfp4_inline_scales else 4,
                     ):
                         phase2_pipeline.producer_acquire(phase2_prod_state)
-                        if cutlass.const_expr(self.nrv2):
+                        if cutlass.const_expr(self.prq2):
                             # Order the consumers' generic smem accesses before the TMA refill.
                             cute.arch.fence_proxy("async.shared", space="cta")
-                        if cutlass.const_expr(self.nrv2):
+                        if cutlass.const_expr(self.prq2):
                             cute.copy(
                                 tma_b_down,
                                 tBgB_down[
@@ -10689,7 +10689,7 @@ class MoEDynamicKernelBackend:
                                     phase2_prod_state
                                 ),
                             )
-                            if cutlass.const_expr(self.nrv2_w2_g64):
+                            if cutlass.const_expr(self.prq2_w2_g64):
                                 # G64: groups 2s and 2s + 1 of the K128 slice s; a
                                 # half last slice (I % 128 == 64) re-reads the row's
                                 # last group for K 64..127, where the activation is 0.
@@ -10700,9 +10700,9 @@ class MoEDynamicKernelBackend:
                                 if second_group > down_groups - Int32(1):
                                     second_group = down_groups - Int32(1)
                                 for g64_set in cutlass.range_constexpr(2):
-                                    self._stage_nrv2_scale_rows(
+                                    self._stage_prq2_scale_rows(
                                         compressed_down,
-                                        nrv2_scales,
+                                        prq2_scales,
                                         task_expert_idx,
                                         output_tile_idx * Int32(128),
                                         Int32(128),
@@ -10719,9 +10719,9 @@ class MoEDynamicKernelBackend:
                                         128 * g64_set,
                                     )
                             else:
-                                self._stage_nrv2_scales(
+                                self._stage_prq2_scales(
                                     compressed_down,
-                                    nrv2_scales,
+                                    prq2_scales,
                                     task_expert_idx,
                                     output_tile_idx,
                                     intermediate_slice,

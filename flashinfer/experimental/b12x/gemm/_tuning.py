@@ -96,7 +96,7 @@ def validate_query(query):
     counts = (query.batch, query.max_rows, query.in_features, query.out_features)
     if any(type(value) is not int or value <= 0 for value in counts):
         raise ValueError("dense GEMM shape coordinates must be positive integers")
-    # NVFP4 (and NRV A4, which plans as NVFP4) takes K % 64: TMA zero-fills
+    # NVFP4 (and PRQ A4, which plans as NVFP4) takes K % 64: TMA zero-fills
     # the activations and weight scales of a partial last K tile.
     alignment = (
         256 if query.recipe == "mxfp4" else 64 if query.recipe == "nvfp4" else 128

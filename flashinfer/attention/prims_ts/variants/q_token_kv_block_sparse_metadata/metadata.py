@@ -624,7 +624,7 @@ def build_plan_metadata(
     validate_wide_metadata_fits(
         group_size, max_seq_len_kv, sparse_block_size, block_indices.device.index
     )
-    metadata_module = get_metadata_module()
+    metadata_module = resolve_metadata_module_for_device(block_indices.device)
     if packed_query:
         metadata_module.run_packed(
             block_indices,
@@ -698,6 +698,23 @@ def get_metadata_module() -> Any:
     from .....jit import gen_prims_ts_q_token_kv_block_sparse_metadata_module
 
     return gen_prims_ts_q_token_kv_block_sparse_metadata_module().build_and_load()
+
+
+def resolve_metadata_module_for_device(device: torch.device | int) -> Any:
+    """Return the concrete native metadata module for ``device``.
+
+    On homogeneous hosts ``get_metadata_module()`` already returns the native
+    TVM-FFI module directly. On mixed-GPU hosts where ``_HeterogeneousAOTModule``
+    is returned, resolving once at plan time binds the concrete ``PackedFunc``
+    with no per-launch Python dispatch and triggers any fallback before capture.
+    """
+
+    module = get_metadata_module()
+    resolver = getattr(module, "_resolve_for_current_device", None)
+    if resolver is None:
+        return module
+    with torch.cuda.device(device):
+        return resolver()
 
 
 def get_max_workspace_size(
@@ -826,9 +843,10 @@ def get_max_workspace_size(
                     max_smem = torch.cuda.get_device_properties(
                         device_index
                     ).shared_memory_per_block_optin
-                needed = wide_metadata_smem_bytes(
-                    group, max_seq_len_kv, sparse_block_size
-                )
+                with torch.cuda.device(device_index):
+                    needed = wide_metadata_smem_bytes(
+                        group, max_seq_len_kv, sparse_block_size
+                    )
                 if needed < 0 or needed > max_smem:
                     continue
             candidate_groups.append(group)
@@ -1559,7 +1577,7 @@ def prepare_metadata_plan(
         block_table_token_capacity=block_table.shape[1] * storage_page_size,
     )
     enable_pdl = resolve_enable_pdl(enable_pdl, block_indices.device)
-    metadata_module = get_metadata_module()
+    metadata_module = resolve_metadata_module_for_device(block_indices.device)
     if query_major_memberships:
         metadata_run = (
             metadata_module.run_packed_query_major
@@ -1930,7 +1948,8 @@ def validate_wide_metadata_fits(
     """
     if group_size <= 8:
         return
-    needed = wide_metadata_smem_bytes(group_size, max_seq_len_kv, sparse_block_size)
+    with torch.cuda.device(device_index):
+        needed = wide_metadata_smem_bytes(group_size, max_seq_len_kv, sparse_block_size)
     available = torch.cuda.get_device_properties(
         device_index
     ).shared_memory_per_block_optin

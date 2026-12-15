@@ -51,7 +51,7 @@ class OperandEncoding(_StringEnum):
     IQ2_XS = "iq2_xs"
     IQ2_XXS = "iq2_xxs"
     Q8_0 = "q8_0"
-    NRV2 = "nrv2"
+    PRQ2 = "prq2"
     MXFP8_E4M3 = "mxfp8_e4m3"
 
 
@@ -60,12 +60,12 @@ class ScaleEncoding(_StringEnum):
     IQ2_XS = "iq2_xs"
     IQ2_XXS = "iq2_xxs"
     Q8_0 = "q8_0"
-    NRV2_G16 = "nrv2_g16"
-    NRV2_G32 = "nrv2_g32"
-    NRV2_G64 = "nrv2_g64"
-    NRV2_G128 = "nrv2_g128"
+    PRQ2_G16 = "prq2_g16"
+    PRQ2_G32 = "prq2_g32"
+    PRQ2_G64 = "prq2_g64"
+    PRQ2_G128 = "prq2_g128"
     # FC1 G128, FC2 G64 (row-major A4 planes only).
-    NRV2_G128_W2G64 = "nrv2_g128_w2g64"
+    PRQ2_G128_W2G64 = "prq2_g128_w2g64"
     E4M3_K32 = "e4m3_k32"
     E8M0_K32 = "e8m0_k32"
     E8M0_K32_X_E4M3_K16_RESIDUAL = "e8m0_k32_x_e4m3_k16_residual"
@@ -123,7 +123,7 @@ class PreparedWeightLayout(_StringEnum):
     IQ2_XS_COMPACT = "iq2_xs_compact"
     IQ2_XXS_COMPACT = "iq2_xxs_compact"
     Q8_0_COMPACT = "q8_0_compact"
-    NRV2_COMPACT = "nrv2_compact"
+    PRQ2_COMPACT = "prq2_compact"
     MMA_VIEW = "mma_view"
     MMA_PACKED = "mma_packed"
     QMMA_REPACKED = "qmma_repacked"
@@ -148,7 +148,7 @@ class WeightPreparationTransform(_StringEnum):
     W4A16_IQ2_XS = "w4a16_iq2_xs"
     W4A16_IQ2_XXS = "w4a16_iq2_xxs"
     W4A16_Q8_0 = "w4a16_q8_0"
-    W4A16_NRV2 = "w4a16_nrv2"
+    W4A16_PRQ2 = "w4a16_prq2"
     W4A8_QMMA = "w4a8_qmma"
     W4A8_TRELLIS = "w4a8_trellis"
     W6A8_MXFP6 = "w6a8_mxfp6"
@@ -190,12 +190,12 @@ _SOURCE_FORMATS = {
     "iq2_xs",
     "iq2_xxs",
     "q8_0",
-    "nrv2",
+    "prq2",
     "exl3",
 }
 _TRELLIS_SOURCE_FORMATS = frozenset({"b12x_trellis", "exl3"})
 _SOURCES_BY_QUANT_MODE = {
-    "nvfp4": frozenset({"modelopt_nvfp4", "nrv2"}),
+    "nvfp4": frozenset({"modelopt_nvfp4", "prq2"}),
     "w4a8_nvfp4": frozenset({"modelopt_nvfp4"}),
     "w4a8_mx": frozenset({"fp4_e8m0_k32", "exl3"}),
     # The packed MX-FP6 source is exclusive to the w6a8_mx recipe.
@@ -208,7 +208,7 @@ _SOURCES_BY_QUANT_MODE = {
             "iq2_xs",
             "iq2_xxs",
             "q8_0",
-            "nrv2",
+            "prq2",
             "exl3",
         }
     ),
@@ -332,15 +332,15 @@ class MoEWeightPreparationPlan:
     # compact W4A8 launch within the inline capacity rebuilds its scale words;
     # larger capacities expand into scratch before execution.
     w4a8_csf_inline: bool = False
-    # NRV seed codec of NRV2-format sources (b12x._lib.nrv_codec): "p2", "p1" or "p3".
-    nrv_codec: str = "p2"
-    # P1 seed codebook of codec p1 (b12x._lib.nrv_codec.P1_CODEBOOKS); it is
-    # part of the P1 row scale format (nrv1_r128 = dual32, nrv1_knuth64_r128, ...).
+    # PRQ seed codec of PRQ2-format sources (b12x._lib.prq_codec): "p2", "p1" or "p3".
+    prq_codec: str = "p2"
+    # P1 seed codebook of codec p1 (b12x._lib.prq_codec.P1_CODEBOOKS); it is
+    # part of the P1 row scale format (prq1_r128 = dual32, prq1_knuth64_r128, ...).
     p1_codebook: str = "dual32"
-    # NRV A4 prefill with W2-s block scales (NRV2Weights.w13/w2_prefill_global).
-    nrv_w2s: bool = False
-    # NRV A4 prefill with static activation scales (NRV2Weights.w13/w2_input_scale).
-    nrv_static_input: bool = False
+    # PRQ A4 prefill with W2-s block scales (PRQ2Weights.w13/w2_prefill_global).
+    prq_w2s: bool = False
+    # PRQ A4 prefill with static activation scales (PRQ2Weights.w13/w2_input_scale).
+    prq_static_input: bool = False
 
     def __post_init__(self) -> None:
         specs = tuple(self.specs)
@@ -570,7 +570,7 @@ class MoEWeightPreparationPlan:
     def w4a16_weight_layout(self) -> str | None:
         if any(
             WeightPreparationTransform("w4a16_" + codec) in self.transforms
-            for codec in (*BLOCK_CODECS, "nrv2")
+            for codec in (*BLOCK_CODECS, "prq2")
         ):
             return self.specs[0].source_format
         if WeightPreparationTransform.W4A16_TRELLIS in self.transforms:
@@ -597,37 +597,37 @@ class MoEWeightPreparationPlan:
             return None
         if self.w4a16_compressed_scales:
             return "e4m3_k16_csf"
-        if self.specs[0].source_format == "nrv2" and "nvfp4" in self.quant_modes:
+        if self.specs[0].source_format == "prq2" and "nvfp4" in self.quant_modes:
             # A4 plans (with or without an A16 cutoff) use the row-major A4
             # planes; the A16 route reads them too (no paired-row copy).
-            w2g64 = self.specs[0].source_weight_scale is ScaleEncoding.NRV2_G128_W2G64
+            w2g64 = self.specs[0].source_weight_scale is ScaleEncoding.PRQ2_G128_W2G64
             # P3 G32/G16 (P3_B32/B16): row planes with one scale per 32/16 weights.
-            if self.nrv_codec == "p3" and self.specs[0].source_weight_scale in {
-                ScaleEncoding.NRV2_G32,
-                ScaleEncoding.NRV2_G16,
+            if self.prq_codec == "p3" and self.specs[0].source_weight_scale in {
+                ScaleEncoding.PRQ2_G32,
+                ScaleEncoding.PRQ2_G16,
             }:
                 return self.specs[0].source_weight_scale.value.replace(
-                    "nrv2_g", "nrv3_r"
+                    "prq2_g", "prq3_r"
                 )
-            # P1 (any codebook): nrv1[_<codebook>]_r128[_w2g64], _r32 or _r16 row
+            # P1 (any codebook): prq1[_<codebook>]_r128[_w2g64], _r32 or _r16 row
             # planes (P1_B32/B16 at FC1 and FC2 G32/G16).
-            if self.nrv_codec == "p1":
-                small = {ScaleEncoding.NRV2_G32: 32, ScaleEncoding.NRV2_G16: 16}
+            if self.prq_codec == "p1":
+                small = {ScaleEncoding.PRQ2_G32: 32, ScaleEncoding.PRQ2_G16: 16}
                 group = small.get(self.specs[0].source_weight_scale, 128)
-                from b12x._lib.nrv_codec import p1_rows_scale_format
+                from b12x._lib.prq_codec import p1_rows_scale_format
 
                 return p1_rows_scale_format(self.p1_codebook, w2g64, group)
-            if self.nrv_codec == "p3":
-                return "nrv3_r128_w2g64" if w2g64 else "nrv3_r128"
+            if self.prq_codec == "p3":
+                return "prq3_r128_w2g64" if w2g64 else "prq3_r128"
             # P2 G32/G16 (P2_B32/B16): row planes with one scale per 32/16 weights.
             if self.specs[0].source_weight_scale in {
-                ScaleEncoding.NRV2_G32,
-                ScaleEncoding.NRV2_G16,
+                ScaleEncoding.PRQ2_G32,
+                ScaleEncoding.PRQ2_G16,
             }:
                 return self.specs[0].source_weight_scale.value.replace("_g", "_r")
             if w2g64:
-                return "nrv2_r128_w2g64"
-            return "nrv2_r128"
+                return "prq2_r128_w2g64"
+            return "prq2_r128"
         return self.specs[0].source_weight_scale.value
 
     def required_weight_layout(self, quant_mode: str) -> PreparedWeightLayout | None:
@@ -643,12 +643,12 @@ class MoEWeightPreparationPlan:
             raise ValueError(
                 f"quant_mode={quant_mode!r} is absent from this preparation plan"
             )
-        if quant_mode == "nvfp4" and self.specs[0].source_format == "nrv2":
-            return PreparedWeightLayout.NRV2_COMPACT
+        if quant_mode == "nvfp4" and self.specs[0].source_format == "prq2":
+            return PreparedWeightLayout.PRQ2_COMPACT
         if quant_mode == "w4a16":
             if any(
                 WeightPreparationTransform("w4a16_" + codec) in self.transforms
-                for codec in (*BLOCK_CODECS, "nrv2")
+                for codec in (*BLOCK_CODECS, "prq2")
             ):
                 return PreparedWeightLayout(self.specs[0].source_format + "_compact")
             if WeightPreparationTransform.W4A16_TRELLIS in self.transforms:
@@ -768,19 +768,19 @@ class MoEExecutionPlan:
         }
 
 
-def _nrv2_k2_alignment(spec) -> int:
-    """Required I (FC2 K) alignment of an NRV2 A4 spec: 64 (the A4 kernels, and the
+def _prq2_k2_alignment(spec) -> int:
+    """Required I (FC2 K) alignment of a PRQ2 A4 spec: 64 (the A4 kernels, and the
     A16 route of an A4 plan, read K64 slices; G128 FC2 rows with I % 128 == 64
     have a partial last group and run in the fused W4A16 loop). A pure A16 plan on
-    the paired layout still needs I % 128 (prepare_nrv2_moe_weights)."""
+    the paired layout still needs I % 128 (prepare_prq2_moe_weights)."""
     del spec
     return 64
 
 
-def _nrv2_h_alignment(spec) -> int:
+def _prq2_h_alignment(spec) -> int:
     """Required H alignment: FC2 G64 runs A16 on N256 FC2 tiles (H % 256). H is
     also the FC2 N, and the A4 FC2 tiles are 128 wide, so H % 128 otherwise."""
-    return 256 if spec.source_weight_scale is ScaleEncoding.NRV2_G128_W2G64 else 128
+    return 256 if spec.source_weight_scale is ScaleEncoding.PRQ2_G128_W2G64 else 128
 
 
 def make_moe_spec(
@@ -791,8 +791,8 @@ def make_moe_spec(
     io_dtype: str,
     w13_layout: str,
     apply_router_weight_on_input: bool = False,
-    nrv2_group_size: int | None = None,
-    nrv2_w2_group_size: int | None = None,
+    prq2_group_size: int | None = None,
+    prq2_w2_group_size: int | None = None,
 ) -> MoESpec:
     """Build the canonical numeric contract for a normalized public request."""
 
@@ -803,17 +803,17 @@ def make_moe_spec(
         quant_mode=quant_mode,
     )
 
-    if source_format == "nrv2":
-        group = 128 if nrv2_group_size is None else nrv2_group_size
-        from b12x._lib.nrv_codec import NRV_GROUP_SIZES
+    if source_format == "prq2":
+        group = 128 if prq2_group_size is None else prq2_group_size
+        from b12x._lib.prq_codec import PRQ_GROUP_SIZES
 
-        if type(group) is not int or group not in NRV_GROUP_SIZES:
-            raise ValueError("NRV2 scale group must be 16, 32, 64, or 128")
-        w2_group = group if nrv2_w2_group_size is None else nrv2_w2_group_size
+        if type(group) is not int or group not in PRQ_GROUP_SIZES:
+            raise ValueError("PRQ2 scale group must be 16, 32, 64, or 128")
+        w2_group = group if prq2_w2_group_size is None else prq2_w2_group_size
         if w2_group != group and (group, w2_group) != (128, 64):
-            raise ValueError("NRV2 FC2 scale group must equal G, or be 64 with G128")
+            raise ValueError("PRQ2 FC2 scale group must equal G, or be 64 with G128")
         source_scale = ScaleEncoding(
-            f"nrv2_g{group}" + ("" if w2_group == group else f"_w2g{w2_group}")
+            f"prq2_g{group}" + ("" if w2_group == group else f"_w2g{w2_group}")
         )
     elif source_format in BLOCK_CODECS:
         source_scale = ScaleEncoding(source_format)
@@ -851,7 +851,7 @@ def make_moe_spec(
         activation_scale=activation_scale,
         weight_encoding=(
             OperandEncoding(source_format)
-            if source_format in (*BLOCK_CODECS, "nrv2")
+            if source_format in (*BLOCK_CODECS, "prq2")
             else OperandEncoding.FP6_E2M3
             if quant_mode == "w6a8_mx"
             else OperandEncoding.MXFP8_E4M3
@@ -917,7 +917,7 @@ def plan_moe_weight_preparation(
         PreparedWeightLayout.IQ2_XS_COMPACT,
         PreparedWeightLayout.IQ2_XXS_COMPACT,
         PreparedWeightLayout.Q8_0_COMPACT,
-        PreparedWeightLayout.NRV2_COMPACT,
+        PreparedWeightLayout.PRQ2_COMPACT,
     }:
         raise ValueError(
             "W4A16 preparation requires source_native, mma_packed, or "
@@ -929,7 +929,7 @@ def plan_moe_weight_preparation(
     ):
         raise ValueError("trellis_native layout requires a trellis source format")
 
-    for codec in (*BLOCK_CODECS, "nrv2"):
+    for codec in (*BLOCK_CODECS, "prq2"):
         if (
             requested_w4a16_layout is PreparedWeightLayout(codec + "_compact")
             and source_format != codec
@@ -941,59 +941,59 @@ def plan_moe_weight_preparation(
     transforms: set[WeightPreparationTransform] = set()
     weight_layouts: set[PreparedWeightLayout] = set()
     scale_layouts: set[PreparedScaleLayout] = set()
-    source_recipe_selected = source_format != "nrv2" and bool(
+    source_recipe_selected = source_format != "prq2" and bool(
         {"nvfp4", "w4a8_nvfp4"} & {spec.quant_mode for spec in normalized_specs}
     )
-    # The A16 route of an NRV2 A4 plan reads the A4 row planes (I % 64 suffices).
-    nrv2_row_planes = source_format == "nrv2" and any(
+    # The A16 route of a PRQ2 A4 plan reads the A4 row planes (I % 64 suffices).
+    prq2_row_planes = source_format == "prq2" and any(
         spec.quant_mode == "nvfp4" for spec in normalized_specs
     )
     for spec in normalized_specs:
         if spec.source_format != source_format:
             raise ValueError("all preparation specs must share one source format")
-        if spec.quant_mode == "nvfp4" and source_format == "nrv2":
+        if spec.quant_mode == "nvfp4" and source_format == "prq2":
             if (
                 spec.io_dtype != "bfloat16"
                 or spec.activation not in {"relu2", "silu", "gelu_tanh"}
                 or spec.source_weight_scale
                 not in {
-                    ScaleEncoding.NRV2_G128,
-                    ScaleEncoding.NRV2_G128_W2G64,
-                    ScaleEncoding.NRV2_G32,
-                    ScaleEncoding.NRV2_G16,
+                    ScaleEncoding.PRQ2_G128,
+                    ScaleEncoding.PRQ2_G128_W2G64,
+                    ScaleEncoding.PRQ2_G32,
+                    ScaleEncoding.PRQ2_G16,
                 }
             ):
                 raise ValueError(
-                    "NRV2 A4 requires BF16 I/O, ReLU², SiLU, or GELU-tanh, and G128 "
+                    "PRQ2 A4 requires BF16 I/O, ReLU², SiLU, or GELU-tanh, and G128 "
                     "(or G32/G16)"
                 )
             # The A4 paths run the I % 128 == 64 tail only for gated FC1 (the
             # fused loop has no N-tile tail; the dynamic kernel takes the tail
             # for gated activations only), so ReLU2 keeps I % 128.
             k2_alignment = (
-                128 if spec.activation == "relu2" else _nrv2_k2_alignment(spec)
+                128 if spec.activation == "relu2" else _prq2_k2_alignment(spec)
             )
             if (
-                hidden_size % _nrv2_h_alignment(spec)
+                hidden_size % _prq2_h_alignment(spec)
                 or intermediate_size % k2_alignment
             ):
                 raise ValueError(
-                    "NRV2 A4 requires H divisible by 128 and I by 64 (FC2 G64: H by 256; ReLU2: I divisible by 128)"
+                    "PRQ2 A4 requires H divisible by 128 and I by 64 (FC2 G64: H by 256; ReLU2: I divisible by 128)"
                 )
             # At I = 64 the G64 and G128 FC2 scales have the same single group, so
             # the dynamic launch cannot tell FC2 G64 from G128.
             if (
                 spec.source_weight_scale
                 in {
-                    ScaleEncoding.NRV2_G128_W2G64,
-                    ScaleEncoding.NRV2_G32,
-                    ScaleEncoding.NRV2_G16,
+                    ScaleEncoding.PRQ2_G128_W2G64,
+                    ScaleEncoding.PRQ2_G32,
+                    ScaleEncoding.PRQ2_G16,
                 }
                 and intermediate_size < 128
             ):
-                raise ValueError("NRV2 FC2 scale groups 64, 32 and 16 require I >= 128")
-            transforms.add(WeightPreparationTransform.W4A16_NRV2)
-            weight_layouts.add(PreparedWeightLayout.NRV2_COMPACT)
+                raise ValueError("PRQ2 FC2 scale groups 64, 32 and 16 require I >= 128")
+            transforms.add(WeightPreparationTransform.W4A16_PRQ2)
+            weight_layouts.add(PreparedWeightLayout.PRQ2_COMPACT)
             scale_layouts.add(PreparedScaleLayout.RUNTIME_ALPHA)
             continue
         if spec.quant_mode in {"nvfp4", "w4a8_nvfp4"}:
@@ -1104,39 +1104,39 @@ def plan_moe_weight_preparation(
             )
             continue
         if spec.quant_mode == "w4a16":
-            if source_format == "nrv2":
+            if source_format == "prq2":
                 if spec.io_dtype != "bfloat16" or spec.activation not in {
                     "relu2",
                     "silu",
                     "gelu_tanh",
                 }:
                     raise ValueError(
-                        "NRV2 requires BF16 A16 with ReLU², SiLU, or GELU-tanh"
+                        "PRQ2 requires BF16 A16 with ReLU², SiLU, or GELU-tanh"
                     )
                 # A16 plans keep the K128 rules of the paired layout; the A16
                 # route of an A4 plan (row planes) and FC2 G64 / G32 / G16 take
                 # I % 64 (FC2 G64: H % 256).
                 if hidden_size % (
                     256
-                    if spec.source_weight_scale is ScaleEncoding.NRV2_G128_W2G64
+                    if spec.source_weight_scale is ScaleEncoding.PRQ2_G128_W2G64
                     else 128
                 ) or intermediate_size % (
                     # Row planes (A4 plans and their A16 route) take I % 64.
                     # Pure A16 plans use paired planes: I % 128 for every scale
                     # group (G128, G32, G16) and FC2 G64 needs A4 planes anyway.
-                    64 if nrv2_row_planes else 128
+                    64 if prq2_row_planes else 128
                 ):
                     raise ValueError(
-                        "NRV2 requires H/I divisible by 128 (A4 row planes and their "
+                        "PRQ2 requires H/I divisible by 128 (A4 row planes and their "
                         "A16 route: I by 64; FC2 G64: H by 256)"
                     )
                 if requested_w4a16_layout not in {
                     None,
-                    PreparedWeightLayout.NRV2_COMPACT,
+                    PreparedWeightLayout.PRQ2_COMPACT,
                 }:
-                    raise ValueError("NRV2 requires nrv2_compact packing")
-                transforms.add(WeightPreparationTransform.W4A16_NRV2)
-                weight_layouts.add(PreparedWeightLayout.NRV2_COMPACT)
+                    raise ValueError("PRQ2 requires prq2_compact packing")
+                transforms.add(WeightPreparationTransform.W4A16_PRQ2)
+                weight_layouts.add(PreparedWeightLayout.PRQ2_COMPACT)
                 scale_layouts.add(PreparedScaleLayout.MMA_PACKED)
                 continue
             if source_format in BLOCK_CODECS:
@@ -1231,7 +1231,7 @@ def plan_moe_weight_preparation(
         WeightPreparationTransform.W4A16_NATIVE in transforms
         or any(
             WeightPreparationTransform("w4a16_" + codec) in transforms
-            for codec in (*BLOCK_CODECS, "nrv2")
+            for codec in (*BLOCK_CODECS, "prq2")
         )
         or WeightPreparationTransform.W4A16_TRELLIS in transforms
         or WeightPreparationTransform.W4A8_TRELLIS in transforms

@@ -23,8 +23,8 @@ SUPPORTED_MOE_ACTIVATIONS = frozenset(
 )
 GATED_MOE_ACTIVATIONS = frozenset({"silu", SITU, SWIGLUOAI_UNINTERLEAVE, GELU_TANH})
 # Activations of the NVFP4 A4 kernels (micro, dynamic, staged phases) that also
-# read NRV2 weights. GELU_TANH runs only in these A4 kernels.
-NRV2_A4_ACTIVATIONS = frozenset({"relu2", "silu", GELU_TANH})
+# read PRQ2 weights. GELU_TANH runs only in these A4 kernels.
+PRQ2_A4_ACTIVATIONS = frozenset({"relu2", "silu", GELU_TANH})
 
 
 def normalize_moe_activation(activation: str) -> str:

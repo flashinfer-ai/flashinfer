@@ -13,7 +13,7 @@ import torch
 from .._shared.execution import MoEWeightPreparationPlan
 from .._shared.kernels.activations import (
     GELU_TANH,
-    NRV2_A4_ACTIVATIONS,
+    PRQ2_A4_ACTIVATIONS,
     is_gated_moe_activation,
 )
 from ._impl import (
@@ -21,7 +21,7 @@ from ._impl import (
     prepare_b12x_fp4_moe_weights,
     prepare_b12x_trellis_v2_weights,
     prepare_b12x_iq2_xs_weights,
-    prepare_b12x_nrv2_weights,
+    prepare_b12x_prq2_weights,
     prepare_b12x_x4t_weights,
 )
 from .config import TrellisConfig
@@ -33,7 +33,7 @@ from .weights import (
     PackedWeights,
     Mxfp4CsfWeights,
     IQ2XSWeights,
-    NRV2Weights,
+    PRQ2Weights,
     PreparedExperts,
     PreparedWeightFormat,
     ScaleEncoding,
@@ -134,8 +134,8 @@ def _packed_recipe(source: PackedSource, mode: ActivationMode) -> str:
             raise ValueError(f"{source_format} weights require A8 activations")
         return "w4a16"
     if mode is ActivationMode.A4:
-        if source_format not in {"modelopt_nvfp4", "nrv2"}:
-            raise ValueError("A4 activations require ModelOpt NVFP4 or NRV2 weights")
+        if source_format not in {"modelopt_nvfp4", "prq2"}:
+            raise ValueError("A4 activations require ModelOpt NVFP4 or PRQ2 weights")
         return "nvfp4"
     try:
         return {
@@ -213,7 +213,7 @@ def _prepared_format(
     else:
         weights = (
             WeightEncoding(source.format.value)
-            if source.format.value in (*BLOCK_CODECS, "nrv2")
+            if source.format.value in (*BLOCK_CODECS, "prq2")
             else WeightEncoding.FP6_E2M3
             if source.format.value == "mxfp6_e2m3"
             else WeightEncoding.FP8_E4M3
@@ -222,7 +222,7 @@ def _prepared_format(
         )
         scales = ScaleEncoding(
             plan.specs[0].source_weight_scale.value
-            if source.format.value == "nrv2"
+            if source.format.value == "prq2"
             else plan.specs[0].weight_scale.value
         )
     return PreparedWeightFormat(
@@ -257,8 +257,8 @@ def plan_weights(
     if activation.nonlinearity == GELU_TANH and not (
         isinstance(source, PackedSource)
         and (
-            # NRV2: the A4 kernels and the W4A16 (A16) kernel implement GELU-tanh.
-            source.format.value == "nrv2"
+            # PRQ2: the A4 kernels and the W4A16 (A16) kernel implement GELU-tanh.
+            source.format.value == "prq2"
             # IQ2_XS/IQ2_XXS/Q8_0: the W4A16 (A16) kernel.
             or (
                 source.format.value in BLOCK_CODECS
@@ -273,7 +273,7 @@ def plan_weights(
         )
     ):
         raise ValueError(
-            "GELU-tanh requires NRV2 weights, block-codec (IQ2) weights with A16, "
+            "GELU-tanh requires PRQ2 weights, block-codec (IQ2) weights with A16, "
             "or ModelOpt NVFP4 weights"
         )
     if (
@@ -297,75 +297,75 @@ def plan_weights(
             "% 64 == 0, and hidden_size % 128 == 0 when intermediate_size % 128 != 0"
         )
     if isinstance(source, PackedSource):
-        if source.format.value == "nrv2" and (
+        if source.format.value == "prq2" and (
             activation.mode not in {ActivationMode.A16, ActivationMode.A4}
             or activation.io_dtype is not torch.bfloat16
-            or activation.nonlinearity not in NRV2_A4_ACTIVATIONS
+            or activation.nonlinearity not in PRQ2_A4_ACTIVATIONS
             or (
                 is_gated_moe_activation(activation.nonlinearity)
                 and source.w13_layout.value != "w13"
             )
         ):
             raise ValueError(
-                "NRV2 requires explicit A16/A4 with BF16 I/O and ReLU², or SiLU/GELU-tanh "
+                "PRQ2 requires explicit A16/A4 with BF16 I/O and ReLU², or SiLU/GELU-tanh "
                 "with up-first (w13) FC1 rows"
             )
         if (
-            source.format.value == "nrv2"
+            source.format.value == "prq2"
             and activation.mode is ActivationMode.A4
-            and source.nrv2_group_size != 128
+            and source.prq2_group_size != 128
             and not (
-                source.nrv_codec in (None, "p2") and source.nrv2_group_size in (16, 32)
+                source.prq_codec in (None, "p2") and source.prq2_group_size in (16, 32)
             )
-            and not (source.nrv_codec == "p3" and source.nrv2_group_size in (16, 32))
-            # P1 A4 also runs G32/G16 (P1_B32/B16; scale formats nrv1_r32/nrv1_r16).
-            and not (source.nrv_codec == "p1" and source.nrv2_group_size in (16, 32))
+            and not (source.prq_codec == "p3" and source.prq2_group_size in (16, 32))
+            # P1 A4 also runs G32/G16 (P1_B32/B16; scale formats prq1_r32/prq1_r16).
+            and not (source.prq_codec == "p1" and source.prq2_group_size in (16, 32))
         ):
-            # P2 A4 also runs G32/G16 (P2_B32/B16; scale formats nrv2_r32/nrv2_r16).
-            raise ValueError("NRV2 A4 requires G128, or G32/G16 for P1, P2 and P3")
+            # P2 A4 also runs G32/G16 (P2_B32/B16; scale formats prq2_r32/prq2_r16).
+            raise ValueError("PRQ2 A4 requires G128, or G32/G16 for P1, P2 and P3")
 
         if (
-            source.format.value == "nrv2"
-            and source.nrv_codec in ("p1", "p3")
+            source.format.value == "prq2"
+            and source.prq_codec in ("p1", "p3")
             and (
                 activation.mode is not ActivationMode.A4
                 or (
-                    source.nrv2_group_size != 128
+                    source.prq2_group_size != 128
                     and not (
-                        source.nrv_codec in ("p1", "p3")
-                        and source.nrv2_group_size in (16, 32)
+                        source.prq_codec in ("p1", "p3")
+                        and source.prq2_group_size in (16, 32)
                     )
                 )
             )
         ):
-            # P1 (NRV1) and P3 (NRV3) kernels read the row-major A4 planes only:
+            # P1 (PRQ1) and P3 (PRQ3) kernels read the row-major A4 planes only:
             # A4 prefill and the A16 cutoff (a16_max_tokens) on the same planes;
-            # FC1 G128, FC2 G128 or G64 (Gemma 4 I 704, as NRV2).
+            # FC1 G128, FC2 G128 or G64 (Gemma 4 I 704, as PRQ2).
             raise ValueError(
-                f"NRV codec {source.nrv_codec!r} requires A4 mode with FC1 G128, G32 or G16"
+                f"PRQ codec {source.prq_codec!r} requires A4 mode with FC1 G128, G32 or G16"
             )
         if (
-            source.format.value == "nrv2"
-            and source.nrv2_w2_group_size != source.nrv2_group_size
+            source.format.value == "prq2"
+            and source.prq2_w2_group_size != source.prq2_group_size
             and activation.mode is not ActivationMode.A4
         ):
             # Only the row-major A4 planes (A4 kernels and their A16 route)
             # read a G64 FC2; the paired W2A16 layout keeps one group.
             raise ValueError(
-                "NRV2 FC2 G64 requires A4 mode (A16 runs on the A4 planes)"
+                "PRQ2 FC2 G64 requires A4 mode (A16 runs on the A4 planes)"
             )
         automatic = activation.mode is ActivationMode.AUTO
         if activation.a16_max_tokens and (
-            source.format.value not in {"modelopt_nvfp4", "nrv2"}
+            source.format.value not in {"modelopt_nvfp4", "prq2"}
             or activation.io_dtype is not torch.bfloat16
             or (
-                source.format.value == "nrv2"
+                source.format.value == "prq2"
                 and activation.mode is not ActivationMode.A4
             )
         ):
             raise ValueError(
                 "A16 token cutoff requires BF16 inputs and ModelOpt NVFP4 "
-                "or NRV2 A4 weights"
+                "or PRQ2 A4 weights"
             )
         if automatic and (
             source.format.value != "modelopt_nvfp4"
@@ -387,10 +387,10 @@ def plan_weights(
         recipe = _packed_recipe(
             source, ActivationMode.A4 if automatic else activation.mode
         )
-        # NRV2 A4 plans always retain the W4A16 route: it serves A16 at
-        # N <= a16_max_tokens and the fused NRV2 A4 loop, on the one set of planes.
+        # PRQ2 A4 plans always retain the W4A16 route: it serves A16 at
+        # N <= a16_max_tokens and the fused PRQ2 A4 loop, on the one set of planes.
         shared_a16 = (
-            activation.a16_max_tokens > 0 or source.format.value == "nrv2"
+            activation.a16_max_tokens > 0 or source.format.value == "prq2"
         ) and recipe != "w4a16"
         requested_layout = None
         if automatic:
@@ -402,7 +402,7 @@ def plan_weights(
                 WeightPacking.IQ2_XS_COMPACT,
                 WeightPacking.IQ2_XXS_COMPACT,
                 WeightPacking.Q8_0_COMPACT,
-                WeightPacking.NRV2_COMPACT,
+                WeightPacking.PRQ2_COMPACT,
             }:
                 raise ValueError(
                     "A16 preparation requires source_native or mma_packed packing"
@@ -424,16 +424,16 @@ def plan_weights(
             intermediate_size=geometry.intermediate_size,
             w13_layout=(
                 "w13"
-                if shared_a16 and source.format.value != "nrv2"
+                if shared_a16 and source.format.value != "prq2"
                 else source.w13_layout.value
             ),
             w4a16_layout=requested_layout,
-            nrv2_group_size=source.nrv2_group_size,
-            nrv2_w2_group_size=source.nrv2_w2_group_size,
-            nrv_codec=source.nrv_codec or "p2",
+            prq2_group_size=source.prq2_group_size,
+            prq2_w2_group_size=source.prq2_w2_group_size,
+            prq_codec=source.prq_codec or "p2",
             p1_codebook=source.p1_codebook or "dual32",
-            nrv_w2s=bool(source.nrv_w2s),
-            nrv_static_input=bool(source.nrv_static_input),
+            prq_w2s=bool(source.prq_w2s),
+            prq_static_input=bool(source.prq_static_input),
         )
     elif isinstance(source, TrellisSource):
         config = source.config
@@ -518,7 +518,7 @@ def prepare_weights(
     weights: PackedWeights
     | TrellisWeights
     | IQ2XSWeights
-    | NRV2Weights
+    | PRQ2Weights
     | Mxfp4CsfWeights
     | Nvfp4CsfWeights,
     device: torch.device | str | None = None,
@@ -873,15 +873,15 @@ def prepare_weights(
                 plan=plan, _impl=replace(prepared._impl, mxfp4_csf=decoder)
             )
         prepared = prepare_b12x_x4t_weights(plan=plan._impl, weights=weights)
-    elif isinstance(plan.source, PackedSource) and plan.source.format.value == "nrv2":
-        if not isinstance(weights, NRV2Weights):
-            raise TypeError("NRV2 preparation requires NRV2Weights")
-        prepared = prepare_b12x_nrv2_weights(
+    elif isinstance(plan.source, PackedSource) and plan.source.format.value == "prq2":
+        if not isinstance(weights, PRQ2Weights):
+            raise TypeError("PRQ2 preparation requires PRQ2Weights")
+        prepared = prepare_b12x_prq2_weights(
             plan=plan._impl,
             weights=weights,
-            group_size=plan.source.nrv2_group_size,
-            w2_group_size=plan.source.nrv2_w2_group_size,
-            codec=plan.source.nrv_codec,
+            group_size=plan.source.prq2_group_size,
+            w2_group_size=plan.source.prq2_w2_group_size,
+            codec=plan.source.prq_codec,
             p1_codebook=plan.source.p1_codebook or "dual32",
         )
     elif (

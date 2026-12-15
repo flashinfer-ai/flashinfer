@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import TypeAlias
 
-from ..._lib.nrv_codec import NRV_CODECS, NRV_GROUP_SIZES, p1_codec, p1_default_codebook
+from ..._lib.prq_codec import PRQ_CODECS, PRQ_GROUP_SIZES, p1_codec, p1_default_codebook
 from .._shared.trellis_codebooks import validate_codebook_bits
 from .config import RateGranularity, TrellisConfig
 
@@ -22,7 +22,7 @@ class PackedSourceFormat(str, Enum):
     IQ2_XS = "iq2_xs"
     IQ2_XXS = "iq2_xxs"
     Q8_0 = "q8_0"
-    NRV2 = "nrv2"
+    PRQ2 = "prq2"
 
 
 class W13Layout(str, Enum):
@@ -38,35 +38,35 @@ class PackedSource:
 
     format: PackedSourceFormat
     w13_layout: W13Layout = W13Layout.W13
-    nrv2_group_size: int | None = None
-    # NRV seed codec (b12x._lib.nrv_codec): "p2" (default), "p1" or "p3".
-    nrv_codec: str | None = None
-    # FC2 (down) scale group of NRV2 A4 planes when it differs from FC1:
-    # 64 with nrv2_group_size 128 (Gemma 4: FC2 K = I = 704 = 11 x 64).
-    nrv2_w2_group_size: int | None = None
-    # P1 seed codebook (b12x._lib.nrv_codec.P1_CODEBOOKS): "dual32" (default),
+    prq2_group_size: int | None = None
+    # PRQ seed codec (b12x._lib.prq_codec): "p2" (default), "p1" or "p3".
+    prq_codec: str | None = None
+    # FC2 (down) scale group of PRQ2 A4 planes when it differs from FC1:
+    # 64 with prq2_group_size 128 (Gemma 4: FC2 K = I = 704 = 11 x 64).
+    prq2_w2_group_size: int | None = None
+    # P1 seed codebook (b12x._lib.prq_codec.P1_CODEBOOKS): "dual32" (default),
     # "lcg64" or "knuth64"; a compile-time choice per MoE layer. None resolves to
-    # the default (test override B12X_NRV1_PRNG); codecs p2/p3 keep None.
+    # the default (test override B12X_PRQ1_PRNG); codecs p2/p3 keep None.
     p1_codebook: str | None = None
-    # W2-s A4 prefill scales (b12x._lib.nrv_codec.w2s_scale_table): the weights
-    # carry per-expert prefill globals (NRV2Weights.w13/w2_prefill_global).
-    nrv_w2s: bool = False
-    # Static A4 activation scales (NRV2Weights.w13/w2_input_scale): the A4
+    # W2-s A4 prefill scales (b12x._lib.prq_codec.w2s_scale_table): the weights
+    # carry per-expert prefill globals (PRQ2Weights.w13/w2_prefill_global).
+    prq_w2s: bool = False
+    # Static A4 activation scales (PRQ2Weights.w13/w2_input_scale): the A4
     # quantizer multipliers are 1 / input_scale instead of 1.
-    nrv_static_input: bool = False
+    prq_static_input: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "format", PackedSourceFormat(self.format))
         object.__setattr__(self, "w13_layout", W13Layout(self.w13_layout))
-        if self.format is PackedSourceFormat.NRV2:
-            group = 128 if self.nrv2_group_size is None else self.nrv2_group_size
-            if type(group) is not int or group not in NRV_GROUP_SIZES:
-                raise ValueError("NRV2 scale group must be 16, 32, 64, or 128")
-            object.__setattr__(self, "nrv2_group_size", group)
-            codec = "p2" if self.nrv_codec is None else self.nrv_codec
-            if codec not in NRV_CODECS:
-                raise ValueError(f"NRV codec must be one of {sorted(NRV_CODECS)}")
-            object.__setattr__(self, "nrv_codec", codec)
+        if self.format is PackedSourceFormat.PRQ2:
+            group = 128 if self.prq2_group_size is None else self.prq2_group_size
+            if type(group) is not int or group not in PRQ_GROUP_SIZES:
+                raise ValueError("PRQ2 scale group must be 16, 32, 64, or 128")
+            object.__setattr__(self, "prq2_group_size", group)
+            codec = "p2" if self.prq_codec is None else self.prq_codec
+            if codec not in PRQ_CODECS:
+                raise ValueError(f"PRQ codec must be one of {sorted(PRQ_CODECS)}")
+            object.__setattr__(self, "prq_codec", codec)
             if codec == "p1":
                 book = (
                     p1_default_codebook()
@@ -76,27 +76,27 @@ class PackedSource:
                 p1_codec(book)
                 object.__setattr__(self, "p1_codebook", book)
             elif self.p1_codebook is not None:
-                raise ValueError("p1_codebook requires NRV codec p1")
+                raise ValueError("p1_codebook requires PRQ codec p1")
             w2_group = (
-                group if self.nrv2_w2_group_size is None else self.nrv2_w2_group_size
+                group if self.prq2_w2_group_size is None else self.prq2_w2_group_size
             )
             if type(w2_group) is not int or (
                 w2_group != group and (group, w2_group) != (128, 64)
             ):
                 raise ValueError(
-                    "NRV2 FC2 scale group must equal the FC1 group, or be 64 with G128"
+                    "PRQ2 FC2 scale group must equal the FC1 group, or be 64 with G128"
                 )
-            object.__setattr__(self, "nrv2_w2_group_size", w2_group)
+            object.__setattr__(self, "prq2_w2_group_size", w2_group)
         elif (
-            self.nrv2_group_size is not None
-            or self.nrv2_w2_group_size is not None
-            or self.nrv_codec is not None
+            self.prq2_group_size is not None
+            or self.prq2_w2_group_size is not None
+            or self.prq_codec is not None
             or self.p1_codebook is not None
-            or self.nrv_w2s
-            or self.nrv_static_input
+            or self.prq_w2s
+            or self.prq_static_input
         ):
             raise ValueError(
-                "nrv2_group_size requires NRV2 weights (so do nrv2_w2_group_size and nrv_codec)"
+                "prq2_group_size requires PRQ2 weights (so do prq2_w2_group_size and prq_codec)"
             )
 
 

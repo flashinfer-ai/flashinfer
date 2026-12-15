@@ -307,14 +307,14 @@ def _execute_nvfp4_input(
     if declaration is None:
         raise ValueError("NVFP4-input packed execution requires a prepared plan")
     state = require_prepared(declaration, "gemm.blockscaled_precision", values.device)
-    if values.shape[0] == 0:
-        # No rows: a hybrid plan would resolve 0 rows to A16. Use the A4 state;
+    if hasattr(state, "resolve_rows"):
+        # The activation is already NVFP4, so only an A4 state can run it. A
+        # hybrid plan resolves M <= a16_max_tokens (and M == 0) to A16: use the
+        # exact A4 child of M if there is one, else the A4 capacity state.
         # run_prequantized validates every input and returns at M == 0.
-        state = getattr(state, "capacity", state)
-    else:
-        resolve = getattr(state, "resolve_rows", None)
-        if resolve is not None:
-            state = resolve(values.shape[0])
+        exact = state.exact.get(values.shape[0] if values.ndim else None)
+        quantized = exact is not None and exact.config.mode == "quantized"
+        state = exact if quantized else state.capacity
     if not hasattr(state, "run_prequantized"):
         raise ValueError("this plan does not accept a prequantized activation")
     return state.run_prequantized(
@@ -514,8 +514,8 @@ def linear_nvfp4_input(
     stream=None,
     weight_global=None,
 ):
-    """Packed NRV A4 GEMM on a producer-quantized NVFP4 activation (see run_prequantized).
-    ``weight_global``: the W2-s alpha [G, G, T_G] of the weight (BlockQuantLinearWeight.w2s_alpha).
+    """Packed PRQ A4 GEMM on a producer-quantized NVFP4 activation (see run_prequantized).
+    ``weight_global``: the W2-s alpha [G, G, T_G] or the scale_2 [1] of the weight.
 
     With ``out`` the result is written in place and ``out`` is returned; the plan
     must be prepared with a provided output, as for ``linear``.

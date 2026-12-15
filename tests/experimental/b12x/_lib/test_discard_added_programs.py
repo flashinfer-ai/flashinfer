@@ -74,7 +74,9 @@ def test_failed_first_use_preparation_keeps_earlier_programs_and_graphs():
             torch.float8_e4m3fn
         )
         return blockscaled.pack_weight(
-            seeds.to(torch.uint16).to(device), scales.to(device), recipe="nrv2"
+            seeds.to(torch.uint16).to(device).view(torch.uint8),
+            scales.to(device),
+            recipe="prq2",
         )
 
     def plan_for(x, w):

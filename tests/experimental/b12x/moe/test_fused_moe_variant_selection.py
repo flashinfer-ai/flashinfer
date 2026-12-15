@@ -769,7 +769,7 @@ def test_relu2_direct_query_rejects_unvalidated_scope(change):
         **{
             "activation": "relu2",
             "quant_mode": "nvfp4",
-            "source_format": "nrv2",
+            "source_format": "prq2",
             "io_dtype": "bfloat16",
             "num_tokens": 1,
             "top_k": 9,
@@ -804,13 +804,13 @@ def test_legacy_explicit_relu2_direct_validates_full_query(
 
     weight_plan = moe.plan_weights(
         quant_modes=("nvfp4",),
-        source_format="nrv2",
+        source_format="prq2",
         activation="relu2",
         params_dtype=torch.bfloat16,
         num_experts=240,
         hidden_size=hidden,
         intermediate_size=2048,
-        nrv2_group_size=128,
+        prq2_group_size=128,
     )
     config = moe.MoeDecodeConfig(
         backend="dynamic",
@@ -841,7 +841,7 @@ def test_direct_candidate_shapes_share_one_scope(monkeypatch):
     from b12x.moe.fused_moe import _impl
     from b12x.moe.fused_moe._tuning import (
         MoeDecodeConfig,
-        _NRV2_M1_DIRECT_SHAPES,
+        _PRQ2_M1_DIRECT_SHAPES,
         _validate_relu2_direct_scope,
     )
 
@@ -855,11 +855,11 @@ def test_direct_candidate_shapes_share_one_scope(monkeypatch):
         dynamic_route_mode="direct",
         nvfp4_share_input=True,
     )
-    for experts, intermediate in _NRV2_M1_DIRECT_SHAPES:
+    for experts, intermediate in _PRQ2_M1_DIRECT_SHAPES:
         query = SimpleNamespace(
             activation="relu2",
             quant_mode="nvfp4",
-            source_format="nrv2",
+            source_format="prq2",
             io_dtype="bfloat16",
             num_tokens=1,
             top_k=9,
@@ -898,13 +898,13 @@ def test_direct_candidate_shapes_share_one_scope(monkeypatch):
             )
 
 
-def _nrv_a4_query(scale_format, **change):
+def _prq_a4_query(scale_format, **change):
     return SimpleNamespace(
         **{
             "activation": "relu2",
             "quant_mode": "nvfp4",
             "quant_modes": ("nvfp4", "w4a16"),
-            "source_format": "nrv2",
+            "source_format": "prq2",
             "io_dtype": "bfloat16",
             "num_tokens": 1,
             "top_k": 9,
@@ -921,9 +921,9 @@ def _nrv_a4_query(scale_format, **change):
     )
 
 
-@pytest.mark.parametrize("scale_format", ["nrv1_r128", "nrv3_r128", "nrv2_r32"])
+@pytest.mark.parametrize("scale_format", ["prq1_r128", "prq3_r128", "prq2_r32"])
 @pytest.mark.parametrize("backend", ["micro", "dynamic"])
-def test_staged_only_nrv_formats_reject_micro_and_unstaged_dynamic(
+def test_staged_only_prq_formats_reject_micro_and_unstaged_dynamic(
     scale_format, backend
 ):
     """P1, P3 and P2 G32/G16 run A4 only in the fused loop or the staged phases."""
@@ -937,32 +937,32 @@ def test_staged_only_nrv_formats_reject_micro_and_unstaged_dynamic(
         dynamic_route_mode="grouped" if backend == "dynamic" else None,
     )
     with pytest.raises(ValueError, match="fused W4A16"):
-        validate_moe_decode_config(_nrv_a4_query(scale_format), config, None)
+        validate_moe_decode_config(_prq_a4_query(scale_format), config, None)
 
 
-@pytest.mark.parametrize("scale_format", ["nrv1_r128", "nrv3_r128", "nrv2_r16"])
-def test_staged_only_nrv_formats_keep_fused_loop_without_staged_phases(scale_format):
+@pytest.mark.parametrize("scale_format", ["prq1_r128", "prq3_r128", "prq2_r16"])
+def test_staged_only_prq_formats_keep_fused_loop_without_staged_phases(scale_format):
     """N512 top-k 9 over 256 experts passes the 15-routes M16 limit; without the
     staged phases (deterministic_output=False) the fused loop is the only A4 kernel."""
-    from b12x.moe.fused_moe._impl import _nrv2_a4_fused_block
+    from b12x.moe.fused_moe._impl import _prq2_a4_fused_block
 
-    query = _nrv_a4_query(scale_format, num_tokens=512, routed_rows=512 * 9)
-    assert _nrv2_a4_fused_block(query) == 16
+    query = _prq_a4_query(scale_format, num_tokens=512, routed_rows=512 * 9)
+    assert _prq2_a4_fused_block(query) == 16
     # Above the fused loop's capacity no A4 kernel remains without staging.
-    assert _nrv2_a4_fused_block(_nrv_a4_query(scale_format, num_tokens=2048)) is None
+    assert _prq2_a4_fused_block(_prq_a4_query(scale_format, num_tokens=2048)) is None
 
 
-@pytest.mark.parametrize("scale_format", ["nrv1_r128", "nrv2_r128"])
-def test_nrv_a4_fused_loop_refuses_dynamic_down_scale(scale_format):
+@pytest.mark.parametrize("scale_format", ["prq1_r128", "prq2_r128"])
+def test_prq_a4_fused_loop_refuses_dynamic_down_scale(scale_format):
     """The fused loop quantizes the FC2 input with one global scale: with
     B12X_ENABLE_DYNAMIC_DOWN_SCALE=1 it is neither selected nor accepted."""
-    from b12x.moe.fused_moe._impl import _nrv2_a4_fused_block
+    from b12x.moe.fused_moe._impl import _prq2_a4_fused_block
     from b12x.moe.fused_moe._tuning import MoeDecodeConfig, validate_moe_decode_config
 
     controls = {"dynamic_down_scale": True}
-    query = _nrv_a4_query(scale_format, controls=controls)
-    assert _nrv2_a4_fused_block(_nrv_a4_query(scale_format)) == 8
-    assert _nrv2_a4_fused_block(query) is None
+    query = _prq_a4_query(scale_format, controls=controls)
+    assert _prq2_a4_fused_block(_prq_a4_query(scale_format)) == 8
+    assert _prq2_a4_fused_block(query) is None
     config = MoeDecodeConfig(
         backend="w4a16",
         route_planner="internal",
@@ -972,13 +972,13 @@ def test_nrv_a4_fused_loop_refuses_dynamic_down_scale(scale_format):
         validate_moe_decode_config(query, config, None)
 
 
-@pytest.mark.parametrize("scale_format", ["nrv2_r128_w2g64", "nrv1_r128", "nrv2_r32"])
-def test_micro_policy_excludes_nrv_a4_formats_it_cannot_read(scale_format):
+@pytest.mark.parametrize("scale_format", ["prq2_r128_w2g64", "prq1_r128", "prq2_r32"])
+def test_micro_policy_excludes_prq_a4_formats_it_cannot_read(scale_format):
     """The micro kernel reads only P2 seeds with G128 FC2 scales: with dynamic
     down scaling (no fused loop) the planner must pick another kernel."""
     from b12x.moe.fused_moe._impl import _policy_micro_supported
 
-    query = _nrv_a4_query(
+    query = _prq_a4_query(
         scale_format,
         num_experts=128,
         hidden_size=2816,

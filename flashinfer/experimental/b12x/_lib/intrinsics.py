@@ -6422,7 +6422,7 @@ def quantize_and_pack_16_div_rn(y_f32: cute.Tensor, scale: Float32) -> Uint64:
 
 
 @cute.jit
-def nrv2_fp4_word(seed: Uint32, signed_scale: Uint32) -> Uint32:
+def prq2_fp4_word(seed: Uint32, signed_scale: Uint32) -> Uint32:
     """Expand one seed and fold its signed scale into eight FP4 sign bits."""
     word = seed * Uint32(1664525) + Uint32(1013904223)
     sign = ((signed_scale >> Uint32(7)) & Uint32(1)) * Uint32(0x88888888)
@@ -6430,11 +6430,11 @@ def nrv2_fp4_word(seed: Uint32, signed_scale: Uint32) -> Uint32:
 
 
 @cute.jit
-def nrv3_fp4_word(container: Uint32, signed_scale: Uint32) -> Uint32:
+def prq3_fp4_word(container: Uint32, signed_scale: Uint32) -> Uint32:
     """P3: expand two 12-bit seeds (container = even | odd << 12) into eight FP4.
 
-    Each seed gives the low 16 bits of the NRV2 LCG word; PRMT 0x5410 joins
-    them (even seed in the low half). See ``nrv_codec.expand_words``.
+    Each seed gives the low 16 bits of the PRQ2 LCG word; PRMT 0x5410 joins
+    them (even seed in the low half). See ``prq_codec.expand_words``.
     """
     even = (container & Uint32(4095)) * Uint32(1664525) + Uint32(1013904223)
     odd = ((container >> Uint32(12)) & Uint32(4095)) * Uint32(1664525) + Uint32(
@@ -6445,15 +6445,15 @@ def nrv3_fp4_word(container: Uint32, signed_scale: Uint32) -> Uint32:
 
 
 @dsl_user_op
-def nrv1_lcg64(
+def prq1_lcg64(
     seed: Uint32, codebook: str, *, loc=None, ip=None
 ) -> Tuple[Uint32, Uint32]:
     """P1: 64-bit LCG of a uint16 seed as (low, high) words, 2 instructions.
 
     ``mad.wide.u32`` gives mul_lo * s + ADD (mod 2^64); ``mad.lo.u32`` adds
-    mul_hi * s to the high half. NRV1_LCG64[codebook] holds (MUL, ADD).
+    mul_hi * s to the high half. PRQ1_LCG64[codebook] holds (MUL, ADD).
     """
-    mul, add = NRV1_LCG64[codebook]
+    mul, add = PRQ1_LCG64[codebook]
     res = llvm.inline_asm(
         llvm.StructType.get_literal([T.i32(), T.i32()]),
         [Uint32(seed).ir_value(loc=loc, ip=ip)],
@@ -6482,18 +6482,18 @@ def nrv1_lcg64(
 # "dual32" (the default: low word LCG 1664525/1013904223,
 # high word LCG 1103515245/12345), "lcg64" (one 64-bit LCG) or "knuth64"
 # (the Knuth MMIX LCG,
-# ModelOpt AutoQuant checkpoints). Dense codecs name it (nrv_codec_name), MoE
+# ModelOpt AutoQuant checkpoints). Dense codecs name it (prq_codec_name), MoE
 # plans carry it (PackedSource.p1_codebook); every P1 kernel cache key holds it
-# (names: nrv_codec.P1_CODEBOOKS).
-# (MUL, ADD) of the 64-bit LCG expanders (nrv_codec.P1, nrv_codec.P1_KNUTH64).
-NRV1_LCG64 = {
+# (names: prq_codec.P1_CODEBOOKS).
+# (MUL, ADD) of the 64-bit LCG expanders (prq_codec.P1, prq_codec.P1_KNUTH64).
+PRQ1_LCG64 = {
     "lcg64": (16645251664525, 10139042231013904223),
     "knuth64": (6364136223846793005, 1442695040888963407),
 }
 
 
 @cute.jit
-def nrv1_dual32(seed: Uint32) -> Tuple[Uint32, Uint32]:
+def prq1_dual32(seed: Uint32) -> Tuple[Uint32, Uint32]:
     """P1 dual32: two 32-bit LCG words of a uint16 seed (2 IMAD), low and high."""
     lo = seed * Uint32(1664525) + Uint32(1013904223)
     hi = seed * Uint32(1103515245) + Uint32(12345)
@@ -6501,29 +6501,29 @@ def nrv1_dual32(seed: Uint32) -> Tuple[Uint32, Uint32]:
 
 
 @cute.jit
-def nrv1_seed_words(
+def prq1_seed_words(
     seed: Uint32, codebook: cutlass.Constexpr[str]
 ) -> Tuple[Uint32, Uint32]:
     """P1: the (low, high) E2M1 words of a uint16 seed with the codebook's expander."""
     if cutlass.const_expr(codebook == "dual32"):
-        lo, hi = nrv1_dual32(seed)
+        lo, hi = prq1_dual32(seed)
     else:
-        lo, hi = nrv1_lcg64(seed, codebook)
+        lo, hi = prq1_lcg64(seed, codebook)
     return lo, hi
 
 
 @cute.jit
-def nrv1_fp4_words(
+def prq1_fp4_words(
     seed: Uint32, signed_scale: Uint32, codebook: cutlass.Constexpr[str]
 ) -> Tuple[Uint32, Uint32]:
     """P1: expand one uint16 seed into sixteen FP4 (two words), sign folded."""
-    lo, hi = nrv1_seed_words(seed, codebook)
+    lo, hi = prq1_seed_words(seed, codebook)
     sign = ((signed_scale >> Uint32(7)) & Uint32(1)) * Uint32(0x88888888)
     return lo ^ sign, hi ^ sign
 
 
 @cute.jit
-def nrv1_fp4_word_sel(
+def prq1_fp4_word_sel(
     seed: Uint32, signed_scale: Uint32, odd: Uint32, codebook: cutlass.Constexpr[str]
 ) -> Uint32:
     """P1: one sign-folded E2M1 word of a seed: the low word (odd = 0) or the high
@@ -6538,7 +6538,7 @@ def nrv1_fp4_word_sel(
         add = Uint32(1013904223) ^ (Uint32(1013904223 ^ 12345) & odd)
         word = seed * mul + add
     else:
-        lo, hi = nrv1_lcg64(seed, codebook)
+        lo, hi = prq1_lcg64(seed, codebook)
         word = lo ^ ((lo ^ hi) & odd)
     return word ^ sign
 

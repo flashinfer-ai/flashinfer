@@ -32,8 +32,10 @@ New cache adopters (other CuTe-DSL op families) should replicate this
 pattern for their own name functions.
 """
 
+import ast
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeoutError
+import importlib.util
 import inspect
 import multiprocessing
 from pathlib import Path
@@ -484,6 +486,48 @@ def test_mm_fp4_kernel_name_varies_with_every_argument(param):
         assert re.fullmatch(r"[0-9A-Za-z_]+", name), name
 
 
+def _imported_kernel_sources(path, root):
+    """``flashinfer.gemm.kernels`` source files imported anywhere in ``path``."""
+    package = ".".join(path.relative_to(root).parent.parts)
+    for node in ast.walk(ast.parse(path.read_text())):
+        if isinstance(node, ast.ImportFrom):
+            base = importlib.util.resolve_name(
+                "." * node.level + (node.module or ""), package
+            )
+            names = [base, *(f"{base}.{alias.name}" for alias in node.names)]
+        elif isinstance(node, ast.Import):
+            names = [alias.name for alias in node.names]
+        else:
+            continue
+        for name in names:
+            if name.startswith("flashinfer.gemm.kernels."):
+                module = root.joinpath(*name.split("."))
+                for source in (module.with_suffix(".py"), module / "__init__.py"):
+                    if source.is_file():
+                        yield source.resolve()
+
+
+@pytest.mark.cpu_only
+def test_mm_fp4_source_fingerprint_covers_imported_kernel_modules():
+    """A kernel helper missing from the fingerprint lets a warm cache go stale."""
+    import flashinfer
+    from flashinfer.gemm.gemm_mm_fp4_cute_dsl import _blockscaled_gemm_cache_key_files
+    from flashinfer.gemm import kernels
+
+    root = Path(flashinfer.__file__).resolve().parent.parent
+    kernels_dir = Path(kernels.__file__).resolve().parent
+    sources = {Path(f).resolve() for f in _blockscaled_gemm_cache_key_files()}
+    pending = [s for s in sources if kernels_dir in s.parents]
+    seen = set(pending)
+    while pending:
+        for dep in _imported_kernel_sources(pending.pop(), root):
+            if dep not in seen:
+                seen.add(dep)
+                pending.append(dep)
+    missing = sorted(str(p.relative_to(root)) for p in seen - sources)
+    assert not missing, f"mm_fp4 source fingerprint omits {missing}"
+
+
 class _ExportedKernel:
     def __init__(self, payload):
         self.payload = payload
@@ -631,6 +675,40 @@ def test_cache_read_discards_a_replaced_generation(cute_dsl_cache, monkeypatch):
 
     monkeypatch.setattr(replacement, "_load_from_disk", invalidate_during_load)
     assert replacement.load() is replacement._compiled_kernel
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("engine_less_export", [False, True])
+def test_failed_export_does_not_retry_an_unloadable_object(
+    cute_dsl_cache, monkeypatch, engine_less_export
+):
+    """A failed export returns the in-process kernel, not the old object's error."""
+    cache = cute_dsl_cache
+    cache.JitSpecCuteDsl(
+        "shared", "a", lambda: _ExportedKernel(b"old"), "source"
+    ).compile_and_persist()
+
+    compiled = object()
+    spec = cache.JitSpecCuteDsl(
+        "shared",
+        "a",
+        lambda: compiled,
+        "source",
+        export_compile_fn=(
+            (lambda: _ExportedKernel(b"engine-less")) if engine_less_export else None
+        ),
+    )
+
+    def unloadable():
+        raise RuntimeError("corrupt cached object")
+
+    def deny_export(path):
+        raise PermissionError("read-only cache")
+
+    monkeypatch.setattr(spec, "_load_from_disk", unloadable)
+    monkeypatch.setattr(spec, "_export_object", deny_export)
+    assert spec.build_and_load() is compiled
+    assert spec.object_path.read_bytes() == b"old"
 
 
 @pytest.mark.cpu_only
@@ -839,6 +917,14 @@ def test_mm_mxfp8_kernel_name_varies_with_every_argument(param):
         assert re.fullmatch(r"[0-9A-Za-z_]+", name), name
 
 
+def test_mm_mxfp8_runtime_occupancy_name():
+    """A runtime-occupancy kernel has its own symbol-safe name, free of the SKU."""
+    dynamic = _mm_mxfp8_name(**{**MM_MXFP8_NAME_BASELINE, "max_active_clusters": None})
+    assert dynamic.endswith("_macdyn")
+    assert dynamic != _mm_mxfp8_name(**MM_MXFP8_NAME_BASELINE)
+    assert re.fullmatch(r"[0-9A-Za-z_]+", dynamic), dynamic
+
+
 def test_mm_mxfp8_source_fingerprint_covers_splitk_kernel():
     from flashinfer.gemm.kernels import dense_blockscaled_gemm_sm100_splitk
 
@@ -848,7 +934,10 @@ def test_mm_mxfp8_source_fingerprint_covers_splitk_kernel():
     )
 
 
-def test_blockscaled_compile_accepts_operation_specific_disk_cache(monkeypatch):
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_blockscaled_compile_accepts_operation_specific_disk_cache(
+    monkeypatch, dynamic
+):
     """MXFP8 can reuse the FP4 harness without reusing its cache schema."""
     from flashinfer.cute_dsl import utils as cute_dsl_utils
     from flashinfer.gemm import gemm_mm_fp4_cute_dsl
@@ -874,10 +963,11 @@ def test_blockscaled_compile_accepts_operation_specific_disk_cache(monkeypatch):
     calls = []
 
     monkeypatch.setattr(cute_dsl_utils, "get_max_active_clusters", lambda _: 17)
+    compile_kwargs = []
     monkeypatch.setattr(
         gemm_mm_fp4_cute_dsl,
         "_make_blockscaled_gemm_compile_fn",
-        lambda *args, **kwargs: compile_kernel,
+        lambda *args, **kwargs: compile_kwargs.append(kwargs) or compile_kernel,
     )
 
     def fake_build(module_name, kernel_name, compile_fn, *, extra_key_files):
@@ -906,10 +996,14 @@ def test_blockscaled_compile_accepts_operation_specific_disk_cache(monkeypatch):
             f"mxfp8_{key[-1]}_{batch}_{clusters}"
         ),
         cache_key_files_fn=lambda: extra_key_files,
+        dynamic_max_active_clusters=dynamic,
     )
 
+    # The launch still needs the device's occupancy; only the name drops it.
     assert result == ("compiled", 17)
-    assert calls == [("mm_mxfp8", "mxfp8_1_2_17", compile_kernel, extra_key_files)]
+    name = "mxfp8_1_2_None" if dynamic else "mxfp8_1_2_17"
+    assert calls == [("mm_mxfp8", name, compile_kernel, extra_key_files)]
+    assert compile_kwargs[0]["dynamic_max_active_clusters"] is dynamic
 
 
 def _mm_mxfp8_split_k_test_tactic(m, k):
@@ -980,6 +1074,7 @@ def test_mm_mxfp8_runner_routes_to_disk_cache(monkeypatch, m, n, k, tactic):
     assert kwargs["cache_module_name"] == "mm_mxfp8"
     assert kwargs["disk_kernel_name_fn"] is _mxfp8_blockscaled_kernel_disk_name
     assert kwargs["cache_key_files_fn"] is _blockscaled_mxfp8_gemm_cache_key_files
+    assert kwargs["dynamic_max_active_clusters"] is True
 
 
 MM_MXFP8_SM107_NAME_BASELINE = {
