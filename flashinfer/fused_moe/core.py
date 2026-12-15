@@ -2610,6 +2610,8 @@ def _build_trtllm_moe_namespace(module):
             use_cold_l2_cache=True,
         )
 
+        # Only the live launch may write replay IDs. Tuning buckets can exceed
+        # the caller's rows, and DA profiling also reuses runner_kwargs.
         runner_kwargs = {
             "workspace_buffer": workspace_buffer,
             "routing_bias": routing_bias,
@@ -2632,7 +2634,6 @@ def _build_trtllm_moe_namespace(module):
             "enable_pdl": enable_pdl,
             "activation_type": activation_type,
             "norm_topk_prob": norm_topk_prob,
-            "routing_replay_out": routing_replay_out,
             "num_active_tokens": num_active_tokens,
         }
         _, tactic = tuner.choose_one(
@@ -2711,6 +2712,7 @@ def _build_trtllm_moe_namespace(module):
             and do_finalize
             and gemm1_lora_delta is None
             and num_active_tokens is None
+            and routing_replay_out is None
             and 0 < num_experts <= DA_MAX_EXPERTS
         )
         if not da_eligible:
@@ -2918,7 +2920,6 @@ def _build_trtllm_moe_namespace(module):
             "enable_pdl": enable_pdl,
             "activation_type": activation_type,
             "norm_topk_prob": norm_topk_prob,
-            "routing_replay_out": routing_replay_out,
             "gemm1_clamp_limit": gemm1_clamp_limit,
         }
         _, tactic = tuner.choose_one(
@@ -2973,7 +2974,11 @@ def _build_trtllm_moe_namespace(module):
         # When do_finalize=False, the FC2 output format is determined on device based on runtime
         # expert distribution. Therefore it is not eligible for DA until we can canonicalize
         # output format. The exact launcher owns dtype, optional-operand, and top-k validation.
-        da_eligible = do_finalize and 0 < num_experts <= DA_MAX_EXPERTS
+        da_eligible = (
+            do_finalize
+            and routing_replay_out is None
+            and 0 < num_experts <= DA_MAX_EXPERTS
+        )
         if not da_eligible:
             return run_selected_tactic(tactic)
 
@@ -3168,7 +3173,6 @@ def _build_trtllm_moe_namespace(module):
             "enable_pdl": enable_pdl,
             "activation_type": activation_type,
             "norm_topk_prob": True,
-            "routing_replay_out": routing_replay_out,
             "gemm1_clamp_limit": gemm1_clamp_limit,
         }
         _, tactic = tuner.choose_one(
@@ -3237,6 +3241,7 @@ def _build_trtllm_moe_namespace(module):
                 and use_routing_scales_on_input
                 and expert_weights.dtype == torch.float32
             )
+            and routing_replay_out is None
             and 0 < num_experts <= DA_MAX_EXPERTS
         )
         if not da_eligible:
@@ -3735,7 +3740,6 @@ def _build_trtllm_moe_namespace(module):
             "enable_pdl": enable_pdl,
             "num_fused_shared_experts": num_fused_shared_experts,
             "norm_topk_prob": norm_topk_prob,
-            "routing_replay_out": routing_replay_out,
             "valid_hidden_size": valid_hidden_size,
             "valid_intermediate_size": valid_intermediate_size,
             "num_active_tokens": num_active_tokens,
@@ -3827,6 +3831,7 @@ def _build_trtllm_moe_namespace(module):
             and gemm1_lora_delta is None
             and _nfse == 0
             and num_active_tokens is None
+            and routing_replay_out is None
             and 0 < num_experts <= DA_MAX_EXPERTS
         )
         if not da_eligible:
@@ -4317,7 +4322,6 @@ def _build_trtllm_moe_namespace(module):
             "activation_type": activation_type,
             "num_fused_shared_experts": num_fused_shared_experts,
             "norm_topk_prob": norm_topk_prob,
-            "routing_replay_out": routing_replay_out,
             "valid_hidden_size": valid_hidden_size,
             "valid_intermediate_size": valid_intermediate_size,
             "localized_weights": localized_weights,
@@ -4429,6 +4433,7 @@ def _build_trtllm_moe_namespace(module):
             and gemm1_lora_delta is None
             and num_fused_shared_experts == 0
             and fc2_input_out is None
+            and routing_replay_out is None
             and 0 < num_experts <= DA_MAX_EXPERTS
             # The distribution-aware body runs the non-localized GEMMs.
             and not localized_weights
@@ -4724,7 +4729,6 @@ def _build_trtllm_moe_namespace(module):
             "do_finalize": do_finalize,
             "enable_pdl": enable_pdl,
             "norm_topk_prob": norm_topk_prob,
-            "routing_replay_out": routing_replay_out,
             "valid_hidden_size": valid_hidden_size,
             "valid_intermediate_size": valid_intermediate_size,
         }
@@ -4795,6 +4799,7 @@ def _build_trtllm_moe_namespace(module):
             and topk_ids is not None
             and do_finalize
             and gemm1_lora_delta is None
+            and routing_replay_out is None
             and 0 < num_experts <= DA_MAX_EXPERTS
         )
         if not da_eligible:
