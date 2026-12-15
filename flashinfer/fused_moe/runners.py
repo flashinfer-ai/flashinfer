@@ -12165,12 +12165,20 @@ class _CudnnGroupedGemmBlockScaleRunnerBase(_CudnnGroupedGemmRunnerBase):
     _block_scale_dtype: ClassVar[torch.dtype]
 
     def _plan_list_key(self) -> tuple:
-        # FLASHINFER_CUDNN_EXCLUDE_BAD_ENGINES decides which plans the tactic indices
-        # of the block-scale graphs cover; the key takes the setting the graph
-        # builder applies.
-        from ..grouped_mm.cudnn.core import _bad_engines_override
+        # The tactic indices number the plans left after the engine exclusion, so
+        # the key holds the engines left out of this runner's graph; settings of
+        # FLASHINFER_CUDNN_EXCLUDE_BAD_ENGINES that leave out the same engines share it.
+        import cudnn
 
-        return (_bad_engines_override(),)
+        from ..grouped_mm.cudnn.core import _block_scale_excluded_engines_at
+
+        return (
+            _block_scale_excluded_engines_at(
+                divmod(self._device_arch, 10),
+                int(cudnn.backend_version()),
+                self._x_dtype == torch.uint8,
+            ),
+        )
 
     @property
     def _hidden_states_scale_input(self) -> int:

@@ -148,17 +148,34 @@ class TestOverrideSetting:
             monkeypatch.setenv(core._CUDNN_BAD_ENGINES_ENV, env)
         assert core._bad_engines_override() == want
 
-    def test_runner_cache_key_follows_the_setting(self, monkeypatch):
-        """The block-scale runners' tactic cache key holds the setting core applies,
-        so it cannot drift from how the graph builder reads the variable."""
+    def test_runner_cache_key_is_the_left_out_engines(self, monkeypatch):
+        """The block-scale runners' tactic cache key holds the engines left out of
+        their graph: settings that leave out the same engines share tuned tactics
+        (FP4, which the table does not list), settings that differ do not."""
+        import sys
+        from types import SimpleNamespace
+
+        import torch
+
         from flashinfer.fused_moe.runners import (
             _CudnnGroupedGemmBlockScaleRunnerBase as Runner,
         )
 
-        monkeypatch.delenv(core._CUDNN_BAD_ENGINES_ENV, raising=False)
-        for setting in ("0", "1", None):
-            monkeypatch.setattr(core, "_bad_engines_override", lambda s=setting: s)
-            assert Runner._plan_list_key(None) == (setting,)
+        monkeypatch.setitem(
+            sys.modules, "cudnn", SimpleNamespace(backend_version=lambda: 92801)
+        )
+        mxfp8 = SimpleNamespace(_device_arch=100, _x_dtype=torch.float8_e4m3fn)
+        fp4 = SimpleNamespace(_device_arch=100, _x_dtype=torch.uint8)
+        keys = {}
+        for env in ("0", "1", None):
+            if env is None:
+                monkeypatch.delenv(core._CUDNN_BAD_ENGINES_ENV, raising=False)
+            else:
+                monkeypatch.setenv(core._CUDNN_BAD_ENGINES_ENV, env)
+            keys[env] = (Runner._plan_list_key(mxfp8), Runner._plan_list_key(fp4))
+        assert keys["0"] == (((),), ((),))
+        assert keys["1"] == ((("eng0",),), ((),))
+        assert keys[None] == keys["1"]
 
 
 def test_tactics_number_only_the_executable_plans(monkeypatch):

@@ -621,12 +621,26 @@ def _bad_engines_override() -> Optional[str]:
     """The effective value of ``FLASHINFER_CUDNN_EXCLUDE_BAD_ENGINES``.
 
     ``"0"`` or ``"1"``; ``None`` when it is unset or has any other value, which
-    applies the table (see :func:`_bad_engines_for`). The tactic cache keys of the
-    block-scale runners take it from here, so they change exactly when the set of
-    plans the tactic indices cover can change.
+    applies the table (see :func:`_bad_engines_for`).
     """
     value = os.environ.get(_CUDNN_BAD_ENGINES_ENV, "").strip()
     return value if value in ("0", "1") else None
+
+
+def _block_scale_excluded_engines_at(
+    compute_capability: Tuple[int, int], backend_version: int, token_is_fp4: bool
+) -> Tuple[str, ...]:
+    """:func:`_block_scale_excluded_engines` for a compute capability and cuDNN version.
+
+    The tactic cache keys of the block-scale MoE runners hold this tuple, because
+    the tactic indices number the plans left after these engines are left out.
+    """
+    return _bad_engines_for(
+        "moe_block_scale_fp4" if token_is_fp4 else "moe_block_scale_mxfp8",
+        compute_capability,
+        backend_version,
+        _bad_engines_override(),
+    )
 
 
 def _block_scale_excluded_engines(
@@ -636,11 +650,8 @@ def _block_scale_excluded_engines(
 
     ``token_is_fp4`` selects the FP4 or the MXFP8 graph; see :func:`_bad_engines_for`.
     """
-    return _bad_engines_for(
-        "moe_block_scale_fp4" if token_is_fp4 else "moe_block_scale_mxfp8",
-        get_compute_capability(device),
-        cudnn.backend_version(),
-        _bad_engines_override(),
+    return _block_scale_excluded_engines_at(
+        get_compute_capability(device), cudnn.backend_version(), token_is_fp4
     )
 
 
