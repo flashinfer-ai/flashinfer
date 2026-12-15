@@ -1829,7 +1829,11 @@ def chunk_gated_delta_rule(
         same values (vLLM's ``query_start_loc_cpu``, the prefix sums of
         SGLang's ``extend_seq_lens_cpu``). Used by ``backend="cake_gdn"``
         without CP, and on SM8x by the ``use_cp="auto"`` and V32 rules, which
-        need the exact longest sequence and keep the fused path without it.
+        take the exact longest sequence from it.  Without it the V32 rule does
+        not apply and the ``use_cp="auto"`` rule uses
+        ``ceil(total_seq_len / num_seqs)``, exact for one sequence and a lower
+        bound otherwise, so a ragged batch can miss CP but never enters it
+        wrongly.
         It is also required by the explicit experimental ``sm120_cute`` route.
         When given, the Cake
         route validates it on the host (non-decreasing, first entry ``0``,
@@ -2046,9 +2050,11 @@ def chunk_gated_delta_rule(
       ``nvidia-cutlass-dsl[cu13]>=4.4.2`` (``pip install
       flashinfer-python[cu13]``).
     - On SM8x the state may not be FP8.
-    - ``use_cp="auto"`` selects CP on compute capability 8.0 when
-      ``cu_seqlens_cpu`` gives a longest sequence of at least 8192 tokens and
-      ``num_seqs * max(num_q_heads, num_v_heads)`` is at most 16.
+    - ``use_cp="auto"`` selects CP on compute capability 8.0 when the longest
+      sequence is at least 8192 tokens and
+      ``num_seqs * max(num_q_heads, num_v_heads)`` is at most 16.  The longest
+      sequence is read from ``cu_seqlens_cpu``; without it,
+      ``ceil(total_seq_len / num_seqs)`` stands in for it.
     """
     if backend not in ("auto", "flashinfer", "cake_gdn", "cudnn", "sm120_cute"):
         raise ValueError(f"unsupported GDN backend: {backend!r}")
@@ -2499,6 +2505,15 @@ def chunk_gated_delta_rule(
             raise ValueError(
                 "max_seqlen is smaller than the longest sequence in cu_seqlens_cpu"
             )
+    # The CP rule takes ceil(total_seq_len / num_seqs) when there is no host
+    # copy: exact for one sequence, otherwise a lower bound, so the ">= 8192"
+    # test never sends a batch whose longest sequence is shorter to CP (a ragged
+    # batch can only miss it).  The V32 rule stays on the exact value.
+    sm8x_cp_max_seqlen = (
+        minimum_cp_max_seqlen
+        if _arch_major == 8 and sm8x_max_seqlen is None
+        else sm8x_max_seqlen
+    )
     cp_heuristic_matches = (
         (
             _arch_major in (9, 10, 12)
@@ -2510,7 +2525,7 @@ def chunk_gated_delta_rule(
             )
         )
         or should_use_cp_sm80_host(
-            sm8x_max_seqlen,
+            sm8x_cp_max_seqlen,
             _parallel_work,
             _device_capability,
         )
