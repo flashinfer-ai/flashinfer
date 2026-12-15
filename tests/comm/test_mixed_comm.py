@@ -1,5 +1,5 @@
+from contextlib import nullcontext
 import math
-import multiprocessing as mp
 from itertools import product
 
 import numpy as np
@@ -13,7 +13,11 @@ from flashinfer.comm.mixed_comm import (
     MixedCommOp,
     run_mixed_comm,
 )
-from tests.comm.test_helpers.distributed import gpu_cases
+from tests.comm.test_helpers.distributed import (
+    file_rendezvous,
+    gpu_cases,
+    run_processes,
+)
 
 
 def prepare_data(max_local_bs, hidden_size, world_size, dtype, device):
@@ -222,42 +226,23 @@ def test_mixed_comm(local_size, num_nodes, node_id, dist_init_method, request):
         pytest.skip(
             f"At least {local_size} local GPUs are required, but only {num_local_gpus} are available"
         )
-    mp.set_start_method("spawn", force=True)
-    process_list = []
-    for local_rank in range(local_size):
-        process = mp.Process(
-            target=_run_worker,
-            # Both dtypes share one process group; failures report the dtype.
-            args=(
-                local_rank,
-                local_size,
-                node_id,
-                num_nodes,
-                (torch.float16, torch.bfloat16),
-                request.config.getoption("--full"),
-                dist_init_method,
-            ),
-            name=f"Worker-{local_rank}",
-        )
-        process.start()
-        process_list.append(process)
-    # Poll workers and fail fast if any exits non-zero, to avoid deadlocks
-    # where peers are stuck in collectives after a worker crash.
-    failed = None
-    while any(p.is_alive() for p in process_list):
-        for idx, p in enumerate(process_list):
-            p.join(timeout=10.0)
-            if p.exitcode is not None and p.exitcode != 0 and failed is None:
-                failed = idx
-                break
-        if failed is not None:
-            for p in process_list:
-                if p.is_alive():
-                    p.terminate()
-            for p in process_list:
-                p.join(timeout=5.0)
-            break
-    if failed is not None:
-        raise RuntimeError(
-            f"Worker {failed} failed with exit code {process_list[failed].exitcode}"
+    rendezvous = (
+        file_rendezvous() if dist_init_method is None else nullcontext(dist_init_method)
+    )
+    with rendezvous as init_method:
+        run_processes(
+            _run_worker,
+            [
+                (
+                    local_rank,
+                    local_size,
+                    node_id,
+                    num_nodes,
+                    (torch.float16, torch.bfloat16),
+                    request.config.getoption("--full"),
+                    init_method,
+                )
+                for local_rank in range(local_size)
+            ],
+            timeout=7200,
         )

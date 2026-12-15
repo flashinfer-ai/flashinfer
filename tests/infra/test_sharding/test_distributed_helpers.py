@@ -74,6 +74,44 @@ def test_concurrent_file_stores_keep_real_process_groups_separate():
         list(pool.map(lambda _: group(), range(2)))
 
 
+def _check_auxiliary_stores(init_method, rank):
+    from datetime import timedelta
+
+    import torch.distributed as dist
+
+    from tests.comm.test_helpers.distributed import new_rank_tcp_store
+
+    dist.init_process_group(
+        "gloo",
+        init_method=init_method,
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=20),
+    )
+    try:
+        first = new_rank_tcp_store()
+        second = new_rank_tcp_store()
+        assert first.port != second.port
+        for store, value in ((first, b"first"), (second, b"second")):
+            if rank == 0:
+                store.set("same-key", value)
+            assert store.get("same-key") == value
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+def test_auxiliary_tcp_stores_share_bound_ports_and_isolate_keys(monkeypatch):
+    pytest.importorskip("torch")
+    monkeypatch.setenv("MASTER_ADDR", "127.0.0.1")
+    with file_rendezvous() as init_method:
+        run_processes(
+            _check_auxiliary_stores,
+            [(init_method, rank) for rank in range(2)],
+            timeout=30,
+        )
+
+
 def _record_migrated_rendezvous(world_size, rank, *arguments):
     import json
     import os
