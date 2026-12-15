@@ -22,6 +22,12 @@ def _use_tmp_jit_dir(monkeypatch, tmp_path):
     monkeypatch.setattr(cute_dsl_core, "_get_compile_arch", lambda: "sm100a")
 
 
+@pytest.fixture(autouse=True)
+def _fixed_device_limits(monkeypatch):
+    """In-process tests run GPU-free; give the key a fixed device."""
+    monkeypatch.setattr(norm_utils, "norm_device_limits", lambda: (101376, 16))
+
+
 def test_key_parts_are_exact():
     """Booleans, floats and strings each get a distinct, exact spelling."""
     assert norm_utils._norm_key_part(True) == "1"
@@ -57,6 +63,23 @@ def test_kernel_name_covers_every_config_value(monkeypatch):
     )
     assert len(set(names)) == len(variants)
     assert names[-1] == names[0]
+
+
+def test_kernel_name_covers_device_limits(monkeypatch):
+    """GPUs with a different shared-memory or cluster limit get different kernels."""
+    names = []
+    monkeypatch.setattr(
+        cute_dsl_core,
+        "build_and_load_cute_dsl_kernel",
+        lambda module, name, fn, extra_key_files: names.append(name),
+    )
+    for limits in ((101376, 16), (101376, 8), (232448, 16)):
+        monkeypatch.setattr(norm_utils, "norm_device_limits", lambda: limits)
+        norm_utils.build_and_load_norm_kernel(
+            "cute_rmsnorm", lambda: None, (__file__,), kind="rmsnorm", h=4096
+        )
+    assert len(set(names)) == 3
+    assert names[0].endswith("smem101376_maxc16")
 
 
 def test_key_files_include_shared_helpers(monkeypatch):

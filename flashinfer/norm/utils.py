@@ -691,6 +691,16 @@ def max_cluster_n(sm_version: int) -> int:
     return cap
 
 
+def norm_device_limits() -> tuple:
+    """``(shared_memory_per_block_optin, max_cluster_n)`` of the current device.
+
+    Both shape the compiled norm kernels, so they are part of the disk key.
+    """
+    device = torch.cuda.current_device()
+    smem = torch.cuda.get_device_properties(device).shared_memory_per_block_optin
+    return smem, max_cluster_n(get_sm_version(device))
+
+
 @dsl_user_op
 def get_ptr_as_int64(tensor: cute.Tensor, offset: Int64, *, loc=None, ip=None) -> Int64:
     """Get the memory address of tensor[offset] as Int64.
@@ -1181,6 +1191,7 @@ def build_and_load_norm_kernel(module_name, compile_fn, key_files, **config):
     from ..jit.core import MissingJITCacheError, logger
     from ..jit.cute_dsl_core import _compile_in_process, build_and_load_cute_dsl_kernel
 
+    config["smem"], config["maxc"] = norm_device_limits()
     kernel_name = "_".join(f"{k}{_norm_key_part(v)}" for k, v in config.items())
     compile_failed = False
 
