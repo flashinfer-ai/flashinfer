@@ -233,6 +233,11 @@ Source provenance does not imply GPU qualification on every supported device.
 Retain each measurement's source revision, workload and timing boundary when
 refreshing these records.
 
+The `pre_unification/hopper/workload.py` Swap-AB `[256, 48, 128]` Poisson-tail
+selection (`30 <= mu <= 38` and spill-free `N=48` for `I <= 1024`) is an
+in-tree change made after the export (manifest hash updated); preserve it
+across future snapshot refreshes.
+
 ## Clamped squared ReLU
 
 `activation='clamped_relu2'` selects `(16*tanh(relu(x)/16))**2` with hardware
