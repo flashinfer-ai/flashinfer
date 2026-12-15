@@ -146,6 +146,17 @@ def _rank_order_sum(local: torch.Tensor, group: dist.ProcessGroup) -> torch.Tens
     return total
 
 
+def _rms_norm(
+    residual: torch.Tensor, norm_weight: torch.Tensor, weight_bias: float, eps: float
+) -> torch.Tensor:
+    residual_f32 = residual.float()
+    return (
+        residual_f32
+        * torch.rsqrt(residual_f32.square().mean(dim=-1, keepdim=True) + eps)
+        * (norm_weight.float() + weight_bias)
+    ).to(residual.dtype)
+
+
 def _reference(
     *,
     allreduce_in: torch.Tensor,
@@ -171,13 +182,7 @@ def _reference(
         local = (local.float() + shared_expert_output.float()).to(local.dtype)
     reduced = _rank_order_sum(local, group)
     residual = (reduced.float() + residual_in.float()).to(local.dtype)
-    residual_f32 = residual.float()
-    norm = (
-        residual_f32
-        * torch.rsqrt(residual_f32.square().mean(dim=-1, keepdim=True) + eps)
-        * (norm_weight.float() + weight_bias)
-    ).to(local.dtype)
-    return residual, norm
+    return residual, _rms_norm(residual, norm_weight, weight_bias, eps)
 
 
 def _token_counts(world_size: int) -> tuple[int, ...]:
@@ -538,9 +543,15 @@ def _worker(world_size: int, rank: int, dtype: torch.dtype, init_method: str) ->
                             f"{backend} residual {label}: {text}"
                         ),
                     )
+                    # BF16 baseline rounds partial sums differently; use its own residual.
+                    norm_expected = (
+                        _rms_norm(result[0], norm_weight, weight_bias, 1e-5)
+                        if backend == "trtllm" and dtype == torch.bfloat16
+                        else norm_ref
+                    )
                     torch.testing.assert_close(
                         result[1].float(),
-                        norm_ref.float(),
+                        norm_expected.float(),
                         atol=ATOL,
                         rtol=RTOL,
                         msg=lambda text, backend=backend, label=label: (
