@@ -14,7 +14,6 @@ See the License for the specific language governing permissions and
 limitations under the License.
 """
 
-import errno
 import functools
 import hashlib
 import json
@@ -55,6 +54,19 @@ if hasattr(os, "register_at_fork"):
 def _compile_in_process(compile_fn: Callable[[], Any]) -> Any:
     with _compile_lock:
         return compile_fn()
+
+
+_cache_not_writable_logged = False
+
+
+def _warn_cache_not_writable(error: OSError) -> None:
+    global _cache_not_writable_logged
+    if not _cache_not_writable_logged:
+        _cache_not_writable_logged = True
+        logger.warning(
+            f"CuTe-DSL disk cache is not writable ({error}); compiling kernels "
+            "in process without caching them."
+        )
 
 
 def cute_dsl_cache_disabled() -> bool:
@@ -309,6 +321,10 @@ class JitSpecCuteDsl(JitSpec):
         paths = self._provider_object_paths()
         return paths[0] if paths else self.object_path
 
+    def _build_and_load_without_lock(self, error: OSError) -> Any:
+        _warn_cache_not_writable(error)
+        return _compile_in_process(self.compile_fn)
+
     def try_load(self) -> Optional[Any]:
         """A provider object, else the cached kernel iff its object and
         metadata belong to the same generation."""
@@ -345,7 +361,12 @@ class JitSpecCuteDsl(JitSpec):
             self.export_compile_fn or self.compile_fn
         )
         exported = False
-        with FileLock(self.module_lock_path, thread_local=False):
+        try:
+            module_lock = FileLock(self.module_lock_path, thread_local=False)
+            module_lock.acquire()
+        except OSError as e:
+            _warn_cache_not_writable(e)
+        else:
             try:
                 if (
                     self.module_dir.exists()
@@ -364,6 +385,8 @@ class JitSpecCuteDsl(JitSpec):
                     f"Failed to persist CuTe-DSL kernel {self.name} to "
                     f"{self.object_path}: {e}. The kernel will be recompiled next run."
                 )
+            finally:
+                module_lock.release()
         self._export_failed = not exported
 
         if self.export_compile_fn is not None:
@@ -493,8 +516,8 @@ def build_and_load_cute_dsl_kernel(
     its ``build_and_load()``. On a cache hit the kernel is reloaded from the
     exported object file without recompilation; on a miss ``compile_fn``
     runs, and the result is stored in the on-disk module directory. If the
-    lock files cannot be created (read-only ``FLASHINFER_JIT_DIR``), a miss
-    compiles in process without the disk cache.
+    cache locks cannot be taken (read-only ``FLASHINFER_JIT_DIR``), the
+    kernel is compiled in process and not cached.
 
     Parameters
     ----------
@@ -550,38 +573,4 @@ def build_and_load_cute_dsl_kernel(
         enable_tvm_ffi=enable_tvm_ffi,
         export_compile_fn=export_compile_fn,
     )
-    if os.environ.get("FLASHINFER_DISABLE_JIT"):
-        return spec.build_and_load()
-    cached = spec.try_load()
-    if cached is not None:
-        return cached
-    # A miss takes lock files under FLASHINFER_JIT_DIR/tmp; on a read-only
-    # cache compile without the disk cache instead of failing.
-    try:
-        _check_lock_paths_writable(spec)
-    except OSError as e:
-        _warn_lock_dir_unavailable(e)
-        return _compile_in_process(compile_fn)
     return spec.build_and_load()
-
-
-_lock_dir_warning_logged = False
-
-
-def _check_lock_paths_writable(spec: JitSpecCuteDsl) -> None:
-    """Raise OSError if a lock file of ``spec`` cannot be opened for writing."""
-    for path in (spec.lock_path, spec.module_lock_path):  # creates tmp/
-        target = path if path.exists() else path.parent
-        if not os.access(target, os.W_OK):
-            raise PermissionError(errno.EACCES, "Not writable", str(target))
-
-
-def _warn_lock_dir_unavailable(error: OSError) -> None:
-    global _lock_dir_warning_logged
-    if _lock_dir_warning_logged:
-        return
-    _lock_dir_warning_logged = True
-    logger.warning(
-        f"CuTe-DSL disk cache is not writable ({error}); compiling kernels "
-        "in process without caching them."
-    )

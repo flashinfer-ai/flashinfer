@@ -786,7 +786,7 @@ def read_only_jit_dir(cute_dsl_cache, monkeypatch, tmp_path):
     jit_dir.mkdir()
     monkeypatch.setattr(cache.jit_env, "FLASHINFER_JIT_DIR", jit_dir)
     monkeypatch.setattr(cache, "get_tmpdir", core.get_tmpdir)
-    monkeypatch.setattr(cache, "_lock_dir_warning_logged", False, raising=False)
+    monkeypatch.setattr(cache, "_cache_not_writable_logged", False)
     warnings = []
     monkeypatch.setattr(cache.logger, "warning", warnings.append)
     yield jit_dir, warnings
@@ -865,6 +865,33 @@ def test_compile_errors_propagate_on_read_only_cache(cute_dsl_cache, read_only_j
         cache.build_and_load_cute_dsl_kernel(
             "shared", "a", failing_compile, source_sha256="source"
         )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("lock", ["kernel", "module"])
+def test_unopenable_lock_file_compiles_in_process(
+    cute_dsl_cache, read_only_jit_dir, lock
+):
+    """A write-only (0200) lock passes os.access(W_OK) but FileLock opens it O_RDWR."""
+    cache = cute_dsl_cache
+    _, warnings = read_only_jit_dir
+    spec = cache.JitSpecCuteDsl("shared", "a", lambda: None, "source")
+    lock_path = spec.lock_path if lock == "kernel" else spec.module_lock_path
+    lock_path.touch()
+    lock_path.chmod(0o200)
+
+    compiled = []
+
+    def compile_fn():
+        compiled.append(_ExportedKernel(b"kernel"))
+        return compiled[-1]
+
+    kernel = cache.build_and_load_cute_dsl_kernel(
+        "shared", "a", compile_fn, source_sha256="source"
+    )
+    assert len(compiled) == 1 and kernel is compiled[0]
+    assert not spec.object_path.exists()
+    assert len(warnings) == 1 and "not writable" in warnings[0]
 
 
 @pytest.mark.cpu_only
