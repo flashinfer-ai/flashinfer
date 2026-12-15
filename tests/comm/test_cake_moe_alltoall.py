@@ -17,7 +17,6 @@ limitations under the License.
 from enum import IntEnum
 import itertools
 import pytest
-import pynvml
 import torch
 
 from flashinfer.fused_moe.utils import make_random_topk_ids
@@ -29,9 +28,9 @@ from tests.utils_fp8 import mxfp8_quantize_reference
 
 from flashinfer.moe_ep.backends.split.comm.cake import kernels as cake_kernels
 
-from .conftest import mnnvl_available
+from .conftest import init_nvml, mnnvl_available
 
-pynvml.nvmlInit()
+init_nvml()
 
 # The Cake kernels are built only for SM100 and SM103.
 pytestmark = pytest.mark.skipif(

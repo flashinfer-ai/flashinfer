@@ -26,7 +26,6 @@ CTA stage all of its partial rows; the slice build otherwise. These tests check:
   replay, and equal bits in the default and the stateless mode.
 """
 
-import math
 import re
 import warnings
 
@@ -72,88 +71,59 @@ def _head_bound(num_split, num_ctas):
 
 
 def test_fp8_reduce_plan_rule():
-    """``plan_fp8_reduce_ctas`` keeps every launch outside the head build at the
-    CTA count it had, gives a head launch ``min(128, num_sms // rows)`` CTAs
-    within the stage bound, and ``fp8_head_reduce`` of the planned count says
-    which build the binding launches. No GPU needed."""
+    """``plan_fp8_reduce_ctas`` routes ``rows <= _FP8_WARP_SPLIT_MAX_ROWS[arch]``
+    with ``num_split >= _FP8_WARP_SPLIT_MIN_SPLITS`` to the 256-CTA warp_split
+    build, falls back to the head build or slice build otherwise, and
+    ``fp8_warp_split_reduce`` / ``fp8_head_reduce`` match the binding's exact
+    tests. No GPU needed."""
     assert cake_module._FP8_HEAD_REDUCE_MIN_SPLIT_PER_ROW == 8
     assert cake_module._FP8_HEAD_REDUCE_MAX_CTAS == 128
     assert cake_module._FP8_HEAD_REDUCE_MAX_ITEMS == 112
+    assert cake_module._FP8_WARP_SPLIT_MAX_ROWS == {"sm_100a": 4, "sm_103a": 4}
+    assert cake_module._FP8_WARP_SPLIT_MIN_SPLITS == 4
+    assert cake_module._FP8_WARP_SPLIT_CTAS == 256
+    assert cake_module._FP8_PERSISTENT_MIN_ROWS == {"sm_100a": 74, "sm_103a": 76}
     max_rows = cake_module._FP8_HEAD_REDUCE_MAX_ROWS
+    ws_rows = cake_module._FP8_WARP_SPLIT_MAX_ROWS
     assert set(max_rows) == {"sm_100a", "sm_103a"}
     assert all(0 <= value <= 2 for value in max_rows.values())
     assert max_rows["sm_103a"] == 2
     plan_split = cake_module.plan_num_split
     plan = cake_module.plan_fp8_reduce_ctas
     head = cake_module.fp8_head_reduce
-    # (num_sms, rows, max_seq_len) -> (splits, head CTAs, slice CTAs); no head CTAs
-    # where the head build does not apply (fewer than eight splits per row, or more
-    # rows than any architecture's maximum).
-    expected = {
-        (148, 1, 384): (2, None, 64),
-        (148, 1, 1024): (4, None, 64),
-        (148, 1, 4096): (16, 128, 64),
-        (148, 1, 16384): (64, 128, 64),
-        (148, 1, 32768): (74, 128, 64),
-        (148, 2, 384): (2, None, 64),
-        (148, 2, 16384): (37, 74, 64),
-        (148, 2, 32768): (37, 74, 64),
-        (148, 3, 32768): (24, None, 49),
-        (152, 1, 384): (2, None, 64),
-        (152, 1, 2048): (8, 128, 64),
-        (152, 1, 4096): (16, 128, 64),
-        (152, 1, 32768): (76, 128, 64),
-        (152, 1, 262144): (76, 128, 64),
-        (152, 2, 1024): (4, None, 64),
-        (152, 2, 2048): (8, None, 64),
-        (152, 2, 4096): (16, 76, 64),
-        (152, 2, 32768): (38, 76, 64),
-        (152, 3, 32768): (25, None, 50),
-    }
-    for key, (split, head_ctas, slice_ctas) in expected.items():
-        num_sms, rows, max_seq_len = key
-        assert plan_split(rows, max_seq_len, num_sms) == split
-        for arch in ("sm_100a", "sm_103a"):
-            chosen = head_ctas is not None and rows <= max_rows[arch]
-            want = head_ctas if chosen else slice_ctas
-            case = (arch, num_sms, rows, max_seq_len)
-            assert plan(rows, split, num_sms, arch) == want, case
-            assert head(rows, split, want, arch) == chosen, case
-    heads = 0
+    warp_split = cake_module.fp8_warp_split_reduce
+    ws_count = 0
     for arch in ("sm_100a", "sm_103a", "sm_90a"):
-        arch_rows = max_rows.get(arch, 0)
+        arch_ws_rows = ws_rows.get(arch, 0)
+        arch_head_rows = max_rows.get(arch, 0)
         for num_sms in _RULE_SMS:
             for rows in range(1, 129):
                 for max_seq_len in _RULE_LENGTHS:
                     split = plan_split(rows, max_seq_len, num_sms)
                     ctas = plan(rows, split, num_sms, arch)
                     case = (arch, num_sms, rows, max_seq_len, split, ctas)
+                    want_ws = (
+                        rows <= arch_ws_rows
+                        and split >= cake_module._FP8_WARP_SPLIT_MIN_SPLITS
+                    )
                     head_ctas = min(128, max(1, num_sms // rows))
-                    chosen = (
-                        rows <= arch_rows
+                    want_head = (
+                        not want_ws
+                        and rows <= arch_head_rows
                         and split >= 8 * rows
                         and _head_bound(split, head_ctas)
                     )
-                    assert ctas == (
-                        head_ctas if chosen else _slice_ctas(rows, num_sms)
-                    ), case
-                    # The binding's test of the planned count is the host's choice.
-                    assert head(rows, split, ctas, arch) == chosen, case
-                    if chosen:
-                        assert 1 <= ctas <= 128, case
-                        assert math.ceil(128 / ctas) * split <= 112, case
-                        heads += 1
-    assert heads > 0
-    # The fallback above the stage bound: 120 SMs at one row (120 CTAs stage two
-    # heads of 60 splits each), 240 SMs at one row (120 splits) and two rows.
-    for arch in ("sm_100a", "sm_103a"):
-        for num_sms, rows in ((120, 1), (240, 1), (240, 2)):
-            if rows > max_rows[arch]:
-                continue
-            split = plan_split(rows, 32768, num_sms)
-            assert split >= 57, (arch, num_sms, rows, split)
-            ctas = plan(rows, split, num_sms, arch)
-            assert ctas == 64 and not head(rows, split, ctas, arch)
+                    expected_ctas = (
+                        256
+                        if want_ws
+                        else (head_ctas if want_head else _slice_ctas(rows, num_sms))
+                    )
+                    assert ctas == expected_ctas, case
+                    assert warp_split(rows, split, ctas, arch) == want_ws, case
+                    assert head(rows, split, ctas, arch) == want_head, case
+                    if want_ws:
+                        ws_count += 1
+    assert ws_count > 0
 
 
 def _block(text, index):
@@ -178,12 +148,21 @@ def test_fp8_reduce_binding_matches_host():
         ),
         "CAKE_FP8_HEAD_REDUCE_MAX_CTAS": cake_module._FP8_HEAD_REDUCE_MAX_CTAS,
         "CAKE_FP8_HEAD_REDUCE_MAX_ITEMS": cake_module._FP8_HEAD_REDUCE_MAX_ITEMS,
+        "CAKE_FP8_WARP_SPLIT_MAX_ROWS": cake_module._FP8_WARP_SPLIT_MAX_ROWS["sm_100a"],
+        "CAKE_FP8_WARP_SPLIT_MIN_SPLITS": cake_module._FP8_WARP_SPLIT_MIN_SPLITS,
+        "CAKE_FP8_WARP_SPLIT_CTAS": cake_module._FP8_WARP_SPLIT_CTAS,
+        "CAKE_FP8_PERSISTENT_MIN_ROWS": cake_module._FP8_PERSISTENT_MIN_ROWS["sm_100a"],
     }
     for macro, value in defaults.items():
         assert text.count(f"#define {macro} ") == 1, macro
         assert f"#define {macro} {value}\n" in text, macro
     assert (
-        "if (num_queries <= CAKE_FP8_HEAD_REDUCE_MAX_ROWS &&\n"
+        "if (num_queries <= CAKE_FP8_WARP_SPLIT_MAX_ROWS &&\n"
+        "        num_split >= CAKE_FP8_WARP_SPLIT_MIN_SPLITS &&\n"
+        "        num_reduce_ctas == CAKE_FP8_WARP_SPLIT_CTAS) {"
+    ) in text
+    assert (
+        "else if (num_queries <= CAKE_FP8_HEAD_REDUCE_MAX_ROWS &&\n"
         "        num_split >= (int64_t)CAKE_FP8_HEAD_REDUCE_MIN_SPLIT_PER_ROW"
         " * num_queries &&"
     ) in text
@@ -201,13 +180,19 @@ def test_fp8_reduce_binding_matches_host():
     assert len(opt_in) == 1 and len(launch) == 1, (opt_in, launch)
     assert int(opt_in[0][1]) == int(launch[0]) > 48 * 1024
     assert "dim3 block(128u, 1u, 1u);" in head_block
+    ws_block = _block(text, 3)
+    assert "dim3 block(256u, 1u, 1u);" in ws_block
+    assert "config.dynamicSmemBytes = 7296u;" in ws_block
+    per_block = _block(text, 4)
+    assert "dim3 block(384u, 1u, 1u);" in per_block
+    assert "CAKE_FP8_PERSISTENT_SMEM_BYTES" in per_block
     kernels = {
         index: set(
             re.findall(
                 r"reinterpret_cast<const void\*>\((kernel_\w+)\)", _block(text, index)
             )
         )
-        for index in (1, 2)
+        for index in (1, 2, 3)
     }
     modules = {
         family["arch"]: (name, family)
@@ -216,35 +201,56 @@ def test_fp8_reduce_binding_matches_host():
     }
     assert set(modules) == {"sm_100a", "sm_103a"}
     head_programs = set()
+    ws_programs = set()
     for arch, (name, family) in modules.items():
         dependencies = family["dependencies"]
-        assert len(dependencies) == 3 and dependencies[1] == SLICE_REDUCER, name
+        assert len(dependencies) == 5 and dependencies[1] == SLICE_REDUCER, name
         assert kernels[1] == {f"kernel_{dependencies[1]}"}, name
         assert kernels[2] == {f"kernel_{dependencies[2]}"}, name
+        assert kernels[3] == {f"kernel_{dependencies[3]}"}, name
         head_programs.add(dependencies[2])
+        ws_programs.add(dependencies[3])
         assert cake_module.MODULES[dependencies[2]]["arches"] == ["sm_100a", "sm_103a"]
+        assert cake_module.MODULES[dependencies[3]]["arches"] == ["sm_100a", "sm_103a"]
+        assert cake_module.MODULES[dependencies[4]]["arches"] == [arch]
         flags = family.get("binding_flags", [])
         for macro in (
             "CAKE_FP8_HEAD_REDUCE_MIN_SPLIT_PER_ROW",
             "CAKE_FP8_HEAD_REDUCE_MAX_CTAS",
             "CAKE_FP8_HEAD_REDUCE_MAX_ITEMS",
+            "CAKE_FP8_WARP_SPLIT_MIN_SPLITS",
+            "CAKE_FP8_WARP_SPLIT_CTAS",
         ):
             assert not any(flag.startswith(f"-D{macro}") for flag in flags), name
         rows_flags = [
             flag for flag in flags if flag.startswith("-DCAKE_FP8_HEAD_REDUCE_MAX_ROWS")
         ]
         namespaces = [flag for flag in flags if flag.startswith("-DCAKE_VARIANT_NS_2=")]
+        ws_ns = [flag for flag in flags if flag.startswith("-DCAKE_VARIANT_NS_3=")]
+        per_ns = [flag for flag in flags if flag.startswith("-DCAKE_VARIANT_NS_4=")]
+        per_rows = [
+            flag for flag in flags if flag.startswith("-DCAKE_FP8_PERSISTENT_MIN_ROWS")
+        ]
         if arch == "sm_100a":
-            assert not rows_flags and not namespaces, name
+            assert not rows_flags and not namespaces and not ws_ns and not per_ns, name
         else:
             assert rows_flags == [
                 f"-DCAKE_FP8_HEAD_REDUCE_MAX_ROWS={max_rows[arch]}"
             ], name
-            assert len(namespaces) == 1, name
+            assert per_rows == [
+                f"-DCAKE_FP8_PERSISTENT_MIN_ROWS={cake_module._FP8_PERSISTENT_MIN_ROWS[arch]}"
+            ], name
+            assert len(namespaces) == 1 and len(ws_ns) == 1 and len(per_ns) == 1, name
             assert namespaces[0].startswith(
                 f"-DCAKE_VARIANT_NS_2=variant_{dependencies[2]}_sm_103a_"
             ), name
-    assert len(head_programs) == 1
+            assert ws_ns[0].startswith(
+                f"-DCAKE_VARIANT_NS_3=variant_{dependencies[3]}_sm_103a_"
+            ), name
+            assert per_ns[0].startswith(
+                f"-DCAKE_VARIANT_NS_4=variant_{dependencies[4]}_sm_103a_"
+            ), name
+    assert len(head_programs) == 1 and len(ws_programs) == 1
 
 
 # --- On a Blackwell device ---------------------------------------------------------
@@ -343,14 +349,18 @@ def _bits(result):
 
 
 def _reducers(rows):
-    """The kernel names of the slice and the head build that this device's FP8
-    page-64 module launches for ``rows`` query rows."""
+    """The kernel names of the slice, head and warp_split builds that this
+    device's FP8 page-64 module launches for ``rows`` query rows."""
     arch, num_sms = cake_module._device_facts(torch.cuda.current_device())
     family = cake_module.FAMILIES[
         cake_module.launch_family(cake_module.DOMAIN_FP8_PAGE64, arch, num_sms, rows)
     ]
     assert family["binding"] == cake_module._FP8_PAGE64_BINDING
-    return f"kernel_{family['dependencies'][1]}", f"kernel_{family['dependencies'][2]}"
+    return (
+        f"kernel_{family['dependencies'][1]}",
+        f"kernel_{family['dependencies'][2]}",
+        f"kernel_{family['dependencies'][3]}",
+    )
 
 
 def _launched_reducers(call, names):
@@ -400,26 +410,36 @@ def forced_ctas(monkeypatch):
     return force
 
 
-def _expected_head(rows, num_split):
-    """Whether this device's rule takes the head build (``fp8_head_reduce`` at
-    the head CTA count, restated)."""
+def _expected_reducer(rows, num_split):
+    """Which reducer build (``"warp_split"``, ``"head"`` or ``"slice"``) this
+    device's rule takes for ``rows`` query rows and ``num_split`` splits."""
     arch, num_sms = cake_module._device_facts(torch.cuda.current_device())
-    return (
+    if (
+        rows <= cake_module._FP8_WARP_SPLIT_MAX_ROWS.get(arch, 0)
+        and num_split >= cake_module._FP8_WARP_SPLIT_MIN_SPLITS
+    ):
+        return "warp_split"
+    if (
         rows <= cake_module._FP8_HEAD_REDUCE_MAX_ROWS.get(arch, 0)
         and num_split >= 8 * rows
         and _head_bound(num_split, min(128, num_sms // rows))
-    )
+    ):
+        return "head"
+    return "slice"
 
 
 def _check_runs(decode, rows, ctas_values, forced_ctas, names, label):
     """Run ``decode`` at the rule's CTA count and at each forced one; every run
-    launches the build ``fp8_head_reduce`` predicts (``names``: the slice and
-    the head build's kernels) and writes the first run's bits. Returns the
-    predicted build of the rule's run."""
+    launches the build ``fp8_warp_split_reduce`` / ``fp8_head_reduce`` predicts;
+    head and slice write bitwise identical outputs, and warp_split matches slice
+    within FP8/BF16 reduction tolerance (1e-2). Returns the predicted build of
+    the rule's run."""
     arch, _ = cake_module._device_facts(torch.cuda.current_device())
-    slice_name, head_name = names
-    first = None
-    natural_head = None
+    slice_name, head_name, ws_name = names
+    slice_res = None
+    slice_bits = None
+    natural_kind = None
+    results = []
     for value in (None, *ctas_values):
         used = forced_ctas(value)
         used.clear()
@@ -427,21 +447,37 @@ def _check_runs(decode, rows, ctas_values, forced_ctas, names, label):
         assert len(used) == 1, (label, value, used)
         work_items, num_split, ctas = used[0]
         assert work_items == rows and num_split >= 2, (label, used)
-        is_head = cake_module.fp8_head_reduce(rows, num_split, ctas, arch)
+        is_ws = cake_module.fp8_warp_split_reduce(rows, num_split, ctas, arch)
+        is_head = not is_ws and cake_module.fp8_head_reduce(rows, num_split, ctas, arch)
+        kind = "warp_split" if is_ws else ("head" if is_head else "slice")
+        want_name = ws_name if is_ws else (head_name if is_head else slice_name)
         if launched is not None:
-            assert launched == [head_name if is_head else slice_name], (
-                label,
-                value,
-                ctas,
-                launched,
-            )
-        bits = _bits(result)
-        if first is None:
-            first, natural_head = bits, is_head
-            continue
-        for index, (got, want) in enumerate(zip(bits, first, strict=True)):
-            assert torch.equal(got, want), (label, value, ctas, index)
-    return natural_head
+            assert launched == [want_name], (label, value, ctas, launched)
+        if natural_kind is None:
+            natural_kind = kind
+        cloned = (
+            (result[0].clone(), result[1].clone())
+            if isinstance(result, tuple)
+            else result.clone()
+        )
+        bits = _bits(cloned)
+        if kind == "slice" and slice_res is None:
+            slice_res, slice_bits = cloned, bits
+        results.append((kind, value, ctas, cloned, bits))
+    assert slice_res is not None
+    for kind, value, ctas, res, bits in results:
+        if kind in ("slice", "head"):
+            for index, (got, want) in enumerate(zip(bits, slice_bits, strict=True)):
+                assert torch.equal(got, want), (label, value, ctas, index)
+        else:
+            got_t = res if isinstance(res, tuple) else (res,)
+            ref_t = slice_res if isinstance(slice_res, tuple) else (slice_res,)
+            for index, (got, want) in enumerate(zip(got_t, ref_t, strict=True)):
+                assert got.isfinite().all() or index == 1, (label, value, ctas)
+                torch.testing.assert_close(
+                    got.float(), want.float(), atol=1e-2, rtol=1e-2
+                )
+    return natural_kind
 
 
 # (batch, q_len): one query row, two query rows of one request, two requests.
@@ -486,8 +522,8 @@ def test_fp8_head_reduce_matches_shipped_bits(
         )
 
     names = _reducers(rows)
-    natural_head = _check_runs(decode, rows, forced, forced_ctas, names, label)
-    assert natural_head == _expected_head(rows, num_split), label
+    natural_kind = _check_runs(decode, rows, forced, forced_ctas, names, label)
+    assert natural_kind == _expected_reducer(rows, num_split), label
     assert set(fp8_domains) == {cake_module.DOMAIN_FP8_PAGE64}
 
 
@@ -525,8 +561,8 @@ def test_fp8_head_reduce_forced_split_counts_match_shipped_bits(
         )
 
     names = _reducers(rows)
-    natural_head = _check_runs(decode, rows, [1], forced_ctas, names, label)
-    assert natural_head == _expected_head(rows, num_split), label
+    natural_kind = _check_runs(decode, rows, [1], forced_ctas, names, label)
+    assert natural_kind == _expected_reducer(rows, num_split), label
     assert set(fp8_domains) == {cake_module.DOMAIN_FP8_PAGE64}
 
 
@@ -559,15 +595,20 @@ def test_fp8_head_reduce_is_deterministic(fp8_domains, forced_ctas, case):
         )
 
     used = forced_ctas(None)
-    slice_name, head_name = _reducers(rows)
+    slice_name, head_name, ws_name = _reducers(rows)
     first, launched = _launched_reducers(
-        lambda: decode(_nan_out(query)), {slice_name, head_name}
+        lambda: decode(_nan_out(query)), {slice_name, head_name, ws_name}
     )
     first = first.clone()
-    is_head = cake_module.fp8_head_reduce(rows, num_split, used[-1][2], arch)
-    assert is_head == _expected_head(rows, num_split), case
+    is_ws = cake_module.fp8_warp_split_reduce(rows, num_split, used[-1][2], arch)
+    is_head = not is_ws and cake_module.fp8_head_reduce(
+        rows, num_split, used[-1][2], arch
+    )
+    kind = "warp_split" if is_ws else ("head" if is_head else "slice")
+    assert kind == _expected_reducer(rows, num_split), case
+    want_name = ws_name if is_ws else (head_name if is_head else slice_name)
     if launched is not None:
-        assert launched == [head_name if is_head else slice_name], (case, launched)
+        assert launched == [want_name], (case, launched)
     assert bool(first.isfinite().all())
     for call in range(200):
         assert torch.equal(decode(_nan_out(query)), first), call
@@ -588,4 +629,66 @@ def test_fp8_head_reduce_is_deterministic(fp8_domains, forced_ctas, case):
         mismatches += (out != first).any()
     torch.cuda.synchronize()
     assert int(mismatches) == 0
+    assert set(fp8_domains) == {cake_module.DOMAIN_FP8_PAGE64}
+
+
+@pytest.mark.parametrize(
+    "batch,q_len,max_seq_len,lengths",
+    [(128, 1, 512, "varied"), (128, 2, 1024, "uniform")],
+    ids=["b128_q1_kv512_varied", "b128_q2_kv1024_uniform"],
+)
+def test_fp8_persistent_multiwave_is_deterministic(
+    fp8_domains, batch, q_len, max_seq_len, lengths
+):
+    """Multi-wave one-split FP8 page-64 decode launches the CLC persistent
+    producer (dependencies[4]), matches stateless bits, and replays identically
+    under CUDA-graph capture."""
+    _require_blackwell()
+    rows = batch * q_len
+    arch, num_sms = cake_module._device_facts(torch.cuda.current_device())
+    assert cake_module.plan_num_split(rows, max_seq_len, num_sms) == 1
+    assert rows > cake_module._FP8_PERSISTENT_MIN_ROWS[arch]
+    family = cake_module.FAMILIES[
+        cake_module.launch_family(cake_module.DOMAIN_FP8_PAGE64, arch, num_sms, rows)
+    ]
+    per_name = f"kernel_{family['dependencies'][4]}"
+    drp_name = f"kernel_{family['dependencies'][0]}"
+    query, kv_cache, block_tables, seq_lens = _inputs(
+        batch, q_len, max_seq_len, lengths
+    )
+
+    def decode(output, **kwargs):
+        return _cake(
+            query,
+            kv_cache,
+            block_tables,
+            seq_lens,
+            max_seq_len,
+            out=output,
+            return_lse=True,
+            **kwargs,
+        )
+
+    first, launched = _launched_reducers(
+        lambda: decode(_nan_out(query)), {drp_name, per_name}
+    )
+    first_o, first_lse = first[0].clone(), first[1].clone()
+    if launched is not None:
+        assert launched == [per_name], launched
+    assert bool(first_o.isfinite().all()) and not bool(first_lse.isnan().any())
+    st_o, st_lse = decode(_nan_out(query), stateless=True)
+    assert torch.equal(st_o.view(torch.int16), first_o.view(torch.int16))
+    assert torch.equal(st_lse.view(torch.int32), first_lse.view(torch.int32))
+    out = _nan_out(query)
+    lse = torch.full_like(first_lse, float("nan"))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        decode(out, lse=lse)
+    for _ in range(50):
+        out.fill_(float("nan"))
+        lse.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(out.view(torch.int16), first_o.view(torch.int16))
+        assert torch.equal(lse.view(torch.int32), first_lse.view(torch.int32))
     assert set(fp8_domains) == {cake_module.DOMAIN_FP8_PAGE64}

@@ -9,6 +9,15 @@ import torch.distributed as dist
 
 from flashinfer.comm.nvshmem_allreduce import NVSHMEMAllReduce
 
+# Direct script execution puts tests/comm on sys.path instead of the checkout.
+if not __package__:
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from tests.comm.test_helpers.distributed import gpu_cases
+
 logger = logging.getLogger(__name__)
 
 
@@ -96,7 +105,7 @@ def multi_process_parallel(
         )
 
 
-@pytest.mark.parametrize("world_size", [8])
+@pytest.mark.parametrize("world_size", gpu_cases([8]))
 def test_nvshmem_allreduce(world_size):
     available_gpus = torch.cuda.device_count()
     if world_size > available_gpus:

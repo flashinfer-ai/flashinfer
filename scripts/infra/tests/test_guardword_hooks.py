@@ -72,9 +72,10 @@ SCANNER_PRE_PUSH = textwrap.dedent(
 )
 
 # Stands in for curl looking up the short link: off NVIDIA's network unless a
-# test sets FAKE_LINK_TARGET.
+# test sets FAKE_LINK_TARGET, or FAKE_CURL_EXIT for another failure.
 FAKE_CURL = (
     '#!/bin/sh\necho "$@" >> "$FAKE_LOG.curl"\n'
+    '[ -z "$FAKE_CURL_EXIT" ] || exit "$FAKE_CURL_EXIT"\n'
     '[ -n "$FAKE_LINK_TARGET" ] || exit 6\nprintf %s "$FAKE_LINK_TARGET"\n'
 )
 # What the short link answers in tests; an insteadOf setting maps it to the
@@ -211,9 +212,15 @@ class GuardwordHooksTest(unittest.TestCase):
             start_new_session=True,
         )
 
-    def _hooks_on_terminal(self, *args: str) -> str:
-        """Run the script with a pseudo-terminal as its controlling terminal."""
-        env = self._env()
+    def _hooks_on_terminal(
+        self, *args: str, answers: dict[str, str] | None = None, **extra: str
+    ) -> str:
+        """Run the script with a pseudo-terminal as its controlling terminal.
+
+        Each of `answers` is typed once its prompt, the key, has been printed.
+        """
+        env = self._env(**extra)
+        pending = dict(answers or {})
         script = self._script(self.work)
         pid, fd = pty.fork()
         if pid == 0:
@@ -227,6 +234,8 @@ class GuardwordHooksTest(unittest.TestCase):
         with contextlib.suppress(OSError):
             while chunk := os.read(fd, 4096):
                 output += chunk
+                for prompt in [p for p in pending if p.encode() in output]:
+                    os.write(fd, pending.pop(prompt).encode() + b"\n")
         os.close(fd)
         os.waitpid(pid, 0)
         return output.decode(errors="replace")
@@ -536,6 +545,66 @@ class GuardwordHooksTest(unittest.TestCase):
         self._set_up()
         self.assertTrue((self.cache / "flashinfer_hooks.py").is_file())
 
+    def test_an_untrusted_link_certificate_is_named(self) -> None:
+        # As in the devcontainers, whose images lack NVIDIA's certificates.
+        self.scan_url = ""
+        untrusted = "does not trust the certificate of https://nv/flashinfer-scanner"
+        for command in (("ensure",), ("status",), ("setup", "--non-interactive")):
+            result = self._hooks(*command, FAKE_CURL_EXIT="60")
+            self.assertIn(untrusted, result.stderr, command)
+            self.assertIn("in a browser", result.stderr, command)
+            self.assertNotIn("is found through", result.stderr, command)
+        push = self._push(FAKE_CURL_EXIT="60")
+        self.assertNotEqual(push.returncode, 0)
+        self.assertIn(untrusted, push.stderr)
+        # Pasting the location at setup's prompt sets the checkout up.
+        output = self._hooks_on_terminal(
+            "setup",
+            answers={
+                "pre-commit is not installed": "n",
+                "gh auth login": "n",
+                "paste the address of the page it opens": str(self.scanner),
+            },
+            FAKE_CURL_EXIT="60",
+        )
+        self.assertIn(f"This machine {untrusted}", output)
+        self.assertIn("Guardword checks are active", output)
+        self.assertTrue((self.cache / "flashinfer_hooks.py").is_file())
+
+    def test_a_failed_tls_handshake_with_the_link_is_named(self) -> None:
+        # curl's exit code when the TLS handshake itself fails.
+        self.scan_url = ""
+        status = self._hooks("status", FAKE_CURL_EXIT="35")
+        self.assertIn(
+            "could not make a secure connection to https://nv/flashinfer-scanner",
+            status.stderr,
+        )
+        self.assertNotIn("is found through", status.stderr)
+
+    def test_an_untrusted_link_gives_unrecognized_people_a_hint(self) -> None:
+        self._git(self.work, "config", "--unset", "flashinfer.internal")
+        self.scan_url = ""
+        hint = "NVIDIA contributors: python3 scripts/infra/guardword_hooks.py setup"
+        first = self._hooks("ensure", FAKE_CURL_EXIT="60")
+        self.assertIn(hint, first.stderr)
+        self.assertFalse((self.hooks / "pre-push").exists())
+        # With the day's check, once a day.
+        self.assertEqual(self._hooks("ensure", FAKE_CURL_EXIT="60").stderr, "")
+        # Not for being off the network, as most people are.
+        (self.work / ".git" / "flashinfer-guardwords-checked").unlink()
+        self.assertNotIn(hint, self._hooks("ensure").stderr)
+
+    def test_a_project_page_address_from_a_browser_clones(self) -> None:
+        # The short link opens the project page in a browser: no .git, and
+        # perhaps a page within the project by the time it is copied.
+        page = "https://git.example.nvidia.com/team/scanner"
+        self._git(
+            self.work, "config", "--global", f"url.{self.scanner}.insteadOf", page
+        )
+        self.scan_url = f"  {page}/-/tree/main  "
+        self._set_up()
+        self.assertTrue((self.cache / "flashinfer_hooks.py").is_file())
+
     def test_the_scanners_default_branch_is_cloned(self) -> None:
         self._git(self.scanner, "checkout", "-q", "-b", "trunk")
         self._git(self.scanner, "commit", "-q", "--allow-empty", "-m", "trunk")
@@ -787,6 +856,38 @@ class GuardwordHooksTest(unittest.TestCase):
         self.assertIn("pre-commit install", self._hooks("status").stderr)
         self._git(self.work, "config", "flashinfer.guardwords.scanCommits", "false")
         self.assertIn("scanCommits is false", self._hooks("status").stderr)
+
+    def test_status_notes_when_certificate_checks_are_off(self) -> None:
+        unchecked = "git skips certificate checks for the scanner"
+        self.scan_url = ""
+        # Before setup too, which would clone without them.
+        early = self._hooks("status", GIT_SSL_NO_VERIFY="1")
+        self.assertEqual(early.returncode, 1)
+        self.assertIn(unchecked, early.stderr)
+        self.scan_url = str(self.scanner)
+        self._set_up()
+        # The checkout updates over HTTPS, whatever the variable says.
+        self._git(self.cache, "remote", "set-url", "origin", LINK_TARGET)
+        self.assertNotIn(unchecked, self._hooks("status").stderr)
+        no_verify = self._hooks("status", GIT_SSL_NO_VERIFY="1")
+        self.assertEqual(no_verify.returncode, 0, no_verify.stderr)
+        self.assertIn("GIT_SSL_NO_VERIFY is set", no_verify.stderr)
+        self._git(self.work, "config", "--global", "http.sslVerify", "false")
+        self.assertIn("http.sslVerify is false", self._hooks("status").stderr)
+        # A setting for the scanner's address wins.
+        self._git(
+            self.work, "config", "--global", f"http.{LINK_TARGET}.sslVerify", "true"
+        )
+        self.assertNotIn(unchecked, self._hooks("status").stderr)
+
+    def test_an_ssh_checkout_gets_no_note_whatever_the_variable_says(self) -> None:
+        self._set_up()
+        ssh = "git@git.example.nvidia.com:team/scanner.git"
+        self._git(self.cache, "remote", "set-url", "origin", ssh)
+        status = self._hooks(
+            "status", GIT_SSL_NO_VERIFY="1", FLASHINFER_SCAN_REPO_URL=LINK_TARGET
+        )
+        self.assertNotIn("git skips certificate checks", status.stderr)
 
     def test_status_includes_the_runner_report(self) -> None:
         self._set_up()

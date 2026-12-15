@@ -172,6 +172,11 @@ def stage_shared_inputs(tensors, workspace, *, quantize_input):
     shared = workspace.config.shared_expert
     if shared is None:
         return
+    count = tensors.num_tokens
+    staged_rows = workspace.shared_staging_rows(count)
+    if staged_rows == 0:
+        workspace._shared_staged_rows = 0
+        return
     import torch
 
     x, sf = (
@@ -188,35 +193,41 @@ def stage_shared_inputs(tensors, workspace, *, quantize_input):
         and x.shape[-1] % 128 == 0
         and shared.kind == "mxfp8_e4m3"
         and os.environ.get("FLASHINFER_MEGA_FUSED_STAGE", "1") != "0"
-        and workspace.shared_x.shape[0] <= 65_535 // 128 * 128
+        and staged_rows <= 65_535 // 128 * 128
         and workspace.shared_x.numel() <= 2**31
         and workspace.shared_x_sf.numel() <= 2**31
     ):
         stage = _shared_bf16_stager()
         if stage is not None:
-            stage(x, workspace)
+            stage(x, workspace, staged_rows)
+            workspace._shared_staged_rows = staged_rows
             return
 
     from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import (
         quantize_mxfp8_block32,
+        swizzled_flat_sf_size,
         to_blocked,
     )
 
-    if tensors.num_tokens and x.dtype == torch.bfloat16:
+    if count and x.dtype == torch.bfloat16:
         dtype = (
             torch.float8_e4m3fn if shared.kind == "mxfp8_e4m3" else torch.float8_e5m2
         )
         x, sf = quantize_mxfp8_block32(x, dtype)
-    count = tensors.num_tokens
-    # The dense shared GEMMs cover capacity, including rows outside the routed
-    # live extent. Clear those rows and every scale-padding byte on each replay.
-    workspace.shared_x.view(torch.uint8).zero_()
-    workspace.shared_x_sf_linear.view(torch.uint8).zero_()
+    data = workspace.shared_x.view(torch.uint8)
+    linear_sf = workspace.shared_x_sf_linear.view(torch.uint8)
+    blocked_sf = workspace.shared_x_sf.view(torch.uint8)
+    if staged_rows < data.shape[0]:
+        data = data[:staged_rows]
+        linear_sf = linear_sf[:staged_rows]
+        blocked_sf = blocked_sf[
+            : swizzled_flat_sf_size(staged_rows, linear_sf.shape[1])
+        ]
+    # Initialize the full consumed token tile and its blocked scale atoms.
+    data.zero_()
+    linear_sf.zero_()
     if count:
-        workspace.shared_x[:count].view(torch.uint8).copy_(x.view(torch.uint8))
-        workspace.shared_x_sf_linear[:count].view(torch.uint8).copy_(
-            sf.view(torch.uint8)
-        )
-    workspace.shared_x_sf.view(torch.uint8).copy_(
-        to_blocked(workspace.shared_x_sf_linear.view(torch.uint8))
-    )
+        data[:count].copy_(x.view(torch.uint8))
+        linear_sf[:count].copy_(sf.view(torch.uint8))
+    blocked_sf.copy_(to_blocked(linear_sf))
+    workspace._shared_staged_rows = staged_rows
