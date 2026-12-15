@@ -115,25 +115,94 @@ flag:
         --use_128x4_sf_layout --use_nvfp4 \
         --autotune
 
+Candidate Budget (``max_candidates``)
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Runners that implement :meth:`TunableRunner.rank_tactics_heuristic` (including
+the cuBLASLt and cuDNN BF16/FP8 GEMM runners, whose vendor APIs return
+candidates best-first) honor the per-``(shape, bucket)`` candidate budget. By
+default, ``FLASHINFER_AUTOTUNE_MAX_CANDIDATES`` caps profiling at ``16``
+candidates per call (split evenly across runners, preserving fallback ``-1``
+when valid). Pass ``max_candidates`` to ``autotune()`` to override the budget
+for a specific tuning region, or ``max_candidates=0`` to request an exhaustive
+full search:
+
+.. code-block:: python
+
+    # Fast startup warmup: profile at most 8 candidates per (shape, bucket)
+    with flashinfer.autotune(True, max_candidates=8):
+        model(inputs)
+
+    # Exhaustive search (retunes shortlisted cache entries)
+    with flashinfer.autotune(True, max_candidates=0):
+        model(inputs)
+
+Declarative Tactic Overrides
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Serving engines can pin specific ``(op, runner[, profile])`` tactics from an
+external JSON file without editing code or running profiling:
+
+.. code-block:: python
+
+    # Process-wide (or set FLASHINFER_TACTIC_OVERRIDES=/path/to/overrides.json)
+    AutoTuner.get().load_tactic_overrides("/path/to/overrides.json")
+
+    # Context-scoped (accepts a file path or an in-memory dict)
+    with flashinfer.autotune(True, tactic_overrides="/path/to/overrides.json"):
+        model(inputs)
+
+Override files accept both exact ``save_configs()`` cache keys and a
+declarative ``"overrides"`` list (omitting ``"profile"`` pins all shapes for
+that ``(op, runner)`` pair):
+
+.. code-block:: json
+
+    {
+      "_metadata": {"gpu": "*"},
+      "overrides": [
+        {
+          "op": "bf16_gemm",
+          "runner": "CublasltBf16GemmRunner",
+          "tactic": -1
+        }
+      ]
+    }
+
+Overrides are never written to cache files, and any pinned tactic that is
+blocklisted or fails runner revalidation falls back safely to the normal
+cache/tuning path. When ``"_metadata"`` is present, only explicitly listed
+metadata keys are checked (``"*"`` acts as a wildcard; omitted keys are
+unconstrained), while a full ``save_configs()`` file checks all environment
+fields. Note that GEMM ``"profile"`` tuples reflect ``AutoTuner``'s normalized
+keys, including ``(0,)`` placeholders for ``None``/scalar inputs and ``-1`` for
+constrained output/workspace dimensions; omit ``"profile"`` to pin an
+``(op, runner)`` pair across all shapes, or copy exact keys from
+``save_configs()`` output.
+
 Config Lookup Priority
 ----------------------
 
 When a FlashInfer operation executes, the autotuner resolves the best
 ``(runner, tactic)`` by searching these sources in order:
 
-1. **In-memory profiling cache** — results from live autotuning in the current
+1. **Declarative tactic overrides** — pinned via
+   ``autotune(tactic_overrides=...)``, ``AutoTuner.load_tactic_overrides()``,
+   or ``FLASHINFER_TACTIC_OVERRIDES`` (innermost context first; skips profiling
+   during tuning).
+2. **In-memory profiling cache** — results from live autotuning in the current
    process.
-2. **User-loaded file configs** — loaded via ``load_configs()`` or
+3. **User-loaded file configs** — loaded via ``load_configs()`` or
    ``autotune(cache=...)``.
-3. **Managed v2 store** — the FlashInfer-managed per-entry store attached by
+4. **Managed v2 store** — the FlashInfer-managed per-entry store attached by
    :func:`flashinfer.autotune_v2` (experimental), consulted when a store is
    active for the current context or attached to the process.
-4. **Bundled package configs** — legacy ``.py`` config files shipped with
+5. **Bundled package configs** — legacy ``.py`` config files shipped with
    FlashInfer (only when the ``FLASHINFER_AUTOTUNER_LOAD_FROM_FILE=1``
    environment variable is set and tuning mode is off).
-5. **Fallback tactic (−1)** — a safe default that every runner must implement.
+6. **Fallback tactic (−1)** — a safe default that every runner must implement.
 
-User-loaded file configs (level 2) are also consulted during tuning. A
+User-loaded file configs (level 3) are also consulted during tuning. A
 multi-runner tune can re-profile a loaded winner whose recorded coverage omits
 a current candidate. See `Cache Hit Behavior During Tuning`_.
 
