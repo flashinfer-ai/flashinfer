@@ -382,7 +382,7 @@ def sampler_launch_options(cfg, arch, num_sms, groups, options):
         and (cfg.sample_fixed == 0 or cfg.sample_fixed > cfg.tile_kv)
         and scale_stages == accumulator_stages
     ):
-        # SASS has LDL/STL before the accumulator and scale PHASECHK waits.
+        # Local-memory spills appear before accumulator and scale barrier waits.
         # Share the accumulator barrier and shorten the LDTM chunks.
         options.update(
             k_scale_load_role="mma",

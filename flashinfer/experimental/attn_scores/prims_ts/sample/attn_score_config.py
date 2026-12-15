@@ -19,6 +19,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+from copy import copy
 from dataclasses import InitVar, dataclass
 from typing import ClassVar
 
@@ -28,6 +29,7 @@ from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.sample_c
     sampler_reference_policy,
 )
 from flashinfer.experimental.attn_scores.prims_ts.attn_score_config import (
+    AttnScoreArch,
     AttnScoreArchitectures,
     AttnScoreConfig,
     TacticRejected,
@@ -374,6 +376,8 @@ class SampleConfigMaxCtas:
     min_tmem_columns: ClassVar[int] = 32
     # A gather warpgroup and one scheduler warp.
     threads: ClassVar[int] = (WARPS_PER_WARPGROUP + 1) * WARP_SIZE
+    # The gather4 scorer is qualified down to this 4-CTA register cap.
+    min_four_cta_registers: ClassVar[int] = 96
 
     # NOTE: must sort field names alphabetically; each must write comment under 2 lines x 100 chars.
 
@@ -440,10 +444,14 @@ class SampleConfigMaxCtas:
     # ---------------------------------------------------------------------------
     # Architecture
     # ---------------------------------------------------------------------------
+    # Target hardware capacities for register and TMEM residency checks.
+    arch: InitVar[AttnScoreArch] = AttnScoreArchitectures.default
+    # Candidate cap for the gather4 scorer, subject to a spill-free compile.
+    scorer_register_cap: int | None = dataclasses.field(init=False, default=None)
     # Per-CTA shared-memory budget the layout is validated against; not stored.
     smem_capacity: InitVar[int]
 
-    def __post_init__(self, smem_capacity):
+    def __post_init__(self, arch, smem_capacity):
         if self.sample_metadata not in ("sep", "inline"):
             raise TacticRejected("max_ctas sampler METADATA is sep or inline")
         if self.heads < 4 or self.heads % 4 or self.heads > 64:
@@ -483,6 +491,41 @@ class SampleConfigMaxCtas:
                 query_columns=self.query_columns,
             ):
                 raise TacticRejected("shared sample query and key tiles exceed SMEM")
+        if not (self.can_stage_scales and self.needs_scale_cap):
+            return
+        # Wide multi-stage drains stage scales only with four resident CTAs.
+        staged_scale_smem = (
+            (self.num_kv_stages * 128 + self.mma_n) * 128
+            + 128 * 4 * (self.gather_lookahead + 1)
+            + 1024
+        )
+        if (
+            4 * self.num_tmem_cols > arch.tmem_columns
+            or 4 * staged_scale_smem > smem_capacity
+        ):
+            return
+        granularity = arch.register_granularity
+        budget = arch.registers_per_sm // (4 * self.threads)
+        cap = budget // granularity * granularity
+        if cap >= self.min_four_cta_registers:
+            object.__setattr__(self, "scorer_register_cap", cap)
+
+    @property
+    def can_stage_scales(self):
+        return (
+            self.tma_gather and not self.request_aligned and self.gather_lookahead == 1
+        )
+
+    @property
+    def needs_scale_cap(self):
+        return self.num_umma_stages > 1 and self.mma_n > 32
+
+    def with_scorer_spill_check(self, spill_free):
+        if spill_free or self.scorer_register_cap is None:
+            return self
+        cfg = copy(self)
+        object.__setattr__(cfg, "scorer_register_cap", None)
+        return cfg
 
     @classmethod
     def tmem_allocation(cls, mma_columns, umma_stages):
@@ -645,6 +688,7 @@ class SampleConfigMaxCtas:
             "pdl",
             "sample_metadata",
             "proposal_cluster_size",
+            "scorer_register_cap",
         }
         if not self.shared_sample_bounds:
             readable.add("shared_sample_bounds")

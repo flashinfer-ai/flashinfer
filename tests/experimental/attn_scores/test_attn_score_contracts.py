@@ -52,6 +52,53 @@ ARCH = "sm_100f"
 gpu = requires_sm100f
 
 
+# A plain pipeline K1 sampler. K1 overrides apply on top of the served packaged
+# tactic, so reset every public sampler field to its default and set only the
+# fields a test is about. tma_gather is not a cell tactic field.
+PIPELINE_K1_DEFAULTS = {
+    "implementation": "pipeline",
+    "mode": "auto",
+    "proposal": "reference",
+    **dict.fromkeys(("allow_serial_accumulator", "row_aligned"), "false"),
+    "score_tile_extrema": "false",
+    **dict.fromkeys(
+        (
+            "cta_shards",
+            "ctas_per_sm",
+            "gather_bytes",
+            "gather_completion",
+            "gather_lookahead",
+            "gather_warps",
+            "kv_per_work_item",
+            "num_epi_wg",
+            "num_kv_stages",
+            "num_q_stages",
+            "num_umma_stages",
+            "pdl_prologue",
+            "pdl_trigger",
+            "proposal_cluster_size",
+            "proposal_ctas",
+            "proposal_warps",
+            "relu_alu_count",
+            "relu_alu_period",
+            "samples_per_stage",
+            "sched_mode",
+            "shared_sample_bounds",
+            "stage_unroll",
+            "tile_kv",
+            "tile_q",
+        ),
+        "null",
+    ),
+}
+
+
+def pipeline_k1(**fields):
+    """``--config`` flags for a default pipeline sampler with ``fields`` set."""
+    values = PIPELINE_K1_DEFAULTS | fields
+    return " ".join(f"--config k1.{name}={value}" for name, value in values.items())
+
+
 def run_tool(script, *args, env=None):
     result = subprocess.run(
         [sys.executable, str(TOOLS / script), *map(str, args)],
@@ -153,22 +200,25 @@ def test_probe_table_is_scoped_to_tuning(parsed_shortlists):
 
 
 def test_partial_sampler_rejects_overlapping_draws():
-    from flashinfer.experimental.attn_scores.prims_ts.attn_score_config import (
-        TacticRejected,
+    """A partial-width K1 stage binds alone; unrolling it would overlap draws."""
+    flags = shlex.split(
+        "--num-heads 8 --batch 8 --query-rows 1 --kv-len 32768 --page-size 64 "
+        "--top-k 512 --math-mode relu_fast "
+        + pipeline_k1(
+            tile_kv=128,
+            samples_per_stage=32,
+            allow_serial_accumulator="true",
+            stage_unroll="1,2",
+        )
     )
-    from flashinfer.experimental.attn_scores.prims_ts.sample.attn_score_tactics import (
-        SamplerTactic,
+    stdout = run_tool(
+        "bench_prims_ts_attn_score.py", "--preview-shape-cells", PACKAGED, *flags
     )
-    from flashinfer.experimental.attn_scores.prims_ts.sample.attn_score_sample_max_ctas_kernel import (
-        _sample_stage_width,
-    )
-
-    tactic = SamplerTactic(
-        samples_per_stage=32, stage_unroll=2, allow_serial_accumulator=True
-    )
-    with pytest.raises(TacticRejected, match="stage_unroll"):
-        _sample_stage_width(tactic, 2048, 148, 128)
-    assert _sample_stage_width(replace(tactic, stage_unroll=1), 2048, 148, 128) == 32
+    result = json.loads(stdout)
+    arms = [offer for offer in result["candidates"] if "arm" in offer]
+    assert [offer["arm"] for offer in arms] == ["A"], result["rejected"]
+    [rejected] = [offer for offer in result["rejected"] if "arm" in offer]
+    assert rejected["arm"] == "B" and "stage_unroll" in rejected["ineligible"]
 
 
 def test_reference_sampler_rejects_inherited_tactic():
@@ -1115,6 +1165,42 @@ def test_jit_cache_fills_once_across_processes_and_serves_read_only(tmp_path):
 # Event timing requires a clock sample, collected every 100 ms.
 # Allow several 100 ms clock samples per block, including on busy CI hosts.
 SMOKE_TIMING = "--min-seconds=0.5 --warmup=0 --pause-seconds=0 --replay-batch=1 --activity-replays=1"
+
+
+@gpu
+@requires_packaged_shortlist
+@pytest.mark.parametrize(
+    ("phase", "rows", "proposal"),
+    [
+        pytest.param("prefill", 128, "reference", id="prefill-load"),
+        pytest.param("prefill", 8192, "reference", id="prefill-mma"),
+        pytest.param("decode", 1, "reference", id="decode-fused"),
+        pytest.param("decode", 1, "standalone", id="decode-standalone"),
+    ],
+)
+def test_sampler_cli_proves_each_proposal(tmp_path, phase, rows, proposal):
+    """The bench proves a K1 override before and after timing, and across replay.
+
+    K4 can repair TopK even if the proposal was wrong, so prefill also checks
+    the fixed draws and thresholds against an independent sampler.
+    """
+    pytest.importorskip("cupti.cupti")
+    output = tmp_path / "sample.json"
+    gather = "--config k1.tma_gather=true" if phase == "decode" else ""
+    flags = shlex.split(
+        f"--kernel sample --preset {phase} --num-heads 8 --query-rows {rows} "
+        "--kv-len 8192 --top-k 512 --compression-ratio 4 --seed 7 --no-autotune "
+        f"{pipeline_k1(proposal=proposal)} {gather} "
+        f"{SMOKE_TIMING} --output {output}"
+    )
+    run_tool("bench_prims_ts_attn_score.py", *flags)
+    result = json.loads(output.read_text())
+    assert result["status"] == "pass" and not result["skipped"]
+    [before] = result["correctness"]["before"]["A"]
+    assert before["ok"] and before["timed_threshold_bits_equal"], before
+    assert result["correctness"]["after"]["A"]["ok"]
+    if phase == "prefill":
+        assert before["draw_reference"] != "none", before
 
 
 @gpu

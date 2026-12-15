@@ -16,13 +16,19 @@
 
 from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import Callable, Optional
+from functools import partial
+from typing import Any, Callable, Optional
 
 import cutlass
 import cutlass.cute as cute
 from cutlass import Int32
 from cutlass.cute.arch import WARP_SIZE, WARPS_PER_WARPGROUP
 from cutlass.experimental import primitives as prims
+from cutlass.experimental.task_scheduling.enums import (
+    LoopGuard,
+    OpaqueCondition,
+    ScheduleStage,
+)
 from cutlass.experimental.task_scheduling.pipeline_group import PipelineGroup
 from cutlass.experimental.task_scheduling.resources import MemoryResource
 from cutlass.experimental.task_scheduling.schedule_builder import (
@@ -38,7 +44,11 @@ from cutlass.experimental.task_scheduling.task import Task
 from flashinfer.prims_ts.pdl_resources import PdlWaitBarrier
 from .attn_score_config import AttnScoreConfig, TacticRejected
 from .gmem_meta_resources import GmemMetaResource
-from .gmem_out_resources import GmemThrowawayOutResource
+from .gmem_out_resources import (
+    GmemThrowawayOutResource,
+    _InteriorKvPublish,
+    _peel_candidate_bounds,
+)
 from .smem_k_resources import SmemKResource
 from .smem_misc_resources import AttnScoreWorkQueue
 from .smem_out_resources import (
@@ -189,8 +199,101 @@ def _assign_task_warps(
 class _ItemDomainTask(Task):
     """Iterate the KV stages in the work item."""
 
+    def __init__(self, *args, nonempty: bool = False, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.nonempty = nonempty
+
     def get_domain(self, tile_coord: cute.Coord) -> Int32:
-        return Int32(tile_coord[2]) - Int32(tile_coord[1])
+        stages = Int32(tile_coord[2]) - Int32(tile_coord[1])
+        if cutlass.const_expr(self.nonempty):
+            # The queue already excluded empty items; expose that bound to PTXAS.
+            return cutlass.max(Int32(1), stages)
+        return stages
+
+
+class _DirectDrainTask(_ItemDomainTask):
+    """Peel unchecked interior KV groups while sharing one checked prefix/tail body."""
+
+    @staticmethod
+    def _interior_entries(entries):
+        return [
+            (
+                resource,
+                stage,
+                call_id,
+                _InteriorKvPublish(label)
+                if stage == ScheduleStage.ProducerWork
+                and type(resource) is GmemThrowawayOutResource
+                else label,
+            )
+            for resource, stage, call_id, label in entries
+        ]
+
+    @staticmethod
+    def _is_unconditional_guard(guard):
+        if guard == LoopGuard.Always:
+            return True
+        if not isinstance(guard, OpaqueCondition):
+            raise TacticRejected("unsupported peeled KV loop guard")
+        return False
+
+    @cute.jit
+    def _run_stage_group(
+        self, stage, work_tile, resolved_domain, interior: cutlass.Constexpr
+    ):
+        for guard, entries in self._loop_exec_groups:
+            if cutlass.const_expr(interior):
+                entries = self._interior_entries(entries)
+            if cutlass.const_expr(self._is_unconditional_guard(guard)):
+                self._run_group_entries(entries, stage, work_tile, resolved_domain)
+            else:
+                self._run_opaque_group(
+                    guard, entries, stage, work_tile, resolved_domain
+                )
+
+    @cute.jit
+    def _run_loop_simple(self, resolved_domain, work_tile):
+        out = self.dst_resources[0]
+        uniform = cute.arch.make_warp_uniform
+        row_start, row_end = out.interior_kv()
+        row_start = uniform(Int32(row_start))
+        row_end = uniform(Int32(row_end))
+        keys_per_stage = out.cfg.blocks_per_unit * out.cfg.mma_m
+        keys_per_group = keys_per_stage * self.step
+        first = uniform(Int32(work_tile.tile_idx[1]))
+        base = first * keys_per_stage
+        end = uniform(cutlass.max(Int32(resolved_domain), Int32(0)))
+        interior_end = (
+            cutlass.min(
+                cutlass.max(row_end - base, Int32(0)) // keys_per_group,
+                end // self.step,
+            )
+            * self.step
+        )
+        interior_start = cutlass.min(
+            cute.ceil_div(cutlass.max(row_start - base, Int32(0)), keys_per_group)
+            * self.step,
+            interior_end,
+        )
+        start = Int32(self.domain_start)
+        interior_start = cutlass.max(Int32(interior_start), start)
+        interior_end = cutlass.max(Int32(interior_end), interior_start)
+        out.init_kv_pos(first + start)
+        idx = start
+        checked_limit = interior_start
+        step = Int32(self.step)
+        while idx < end:
+            while idx < checked_limit:
+                self._run_stage_group(idx, work_tile, end, False)
+                out.advance_kv_pos(self.step)
+                idx = idx + step
+                self.dummy = cutlass.Boolean(True)
+            while idx < interior_end:
+                self._run_stage_group(idx, work_tile, end, True)
+                out.advance_kv_pos(self.step)
+                idx = idx + step
+                self.dummy = cutlass.Boolean(True)
+            checked_limit = end
 
 
 # NOTE: annotate the types of all arguments and return value
@@ -224,6 +327,10 @@ def _create_tasks(
 ) -> tuple[list[Task], dict[MemoryResource, list[MemoryResource]]]:
     """Build the task list; ``accs``/``scores`` hold one resource per stream."""
 
+    nonempty_items = AttnScoreWorkQueue.guarantees_nonempty_items(cfg)
+
+    domain_task = partial(_ItemDomainTask, nonempty=nonempty_items)
+
     def stage_scope(queue: AttnScoreWorkQueue, stage: int):
         if not cfg.skips_work_item_tail or stage == 0:
             return nullcontext()
@@ -254,9 +361,6 @@ def _create_tasks(
     q_ref, w_ref = smem_q, smem_w
     if cutlass.const_expr(not cfg.split_qw_pipelines):
         q_ref, w_ref = getattr(qw_fork, smem_q.name), getattr(qw_fork, smem_w.name)
-    # CLC: the generic store task also waits on W per item (None keeps the
-    # off-state schedules unchanged; a schedule argument may not be None).
-    store_w = w_ref if cfg.clc_queue else None
     output_dependency = [pdl_wait] if pdl_wait is not None else []
 
     def output_wait(resources: tuple[MemoryResource, ...]) -> PdlWaitBarrier | None:
@@ -500,11 +604,74 @@ def _create_tasks(
             q.release()
             _work_queue_tail(queue)
 
-    def generic_math_schedule(stream: int):
+    direct = not cfg.has_store_wg and not cfg.publish_pipeline
+    staged = not cfg.has_store_wg and cfg.publish_pipeline
+    eager = cfg.tmem_ld_wait == "eager"
+    use_address = cfg.smem_weights and (cfg.has_store_wg or eager)
+    prefetch_pair = direct and hasattr(gmem_out, "prefetch_row_pair")
+
+    def drain_stage(
+        acc: TmemAccResource,
+        scales: Optional[MemoryResource],
+        out: MemoryResource,
+        weights: Any,
+        stage: int,
+        stream: int,
+    ) -> None:
+        acc.wait()
+        if cutlass.const_expr(load_scales):
+            scales.wait()
+        if cutlass.const_expr(eager):
+            fragment, stage_scales = acc.load_stage()
+            acc.fence_reads()
+            acc.release()
+        for local in range(cfg.blocks_per_epi_wg):
+            block = stage * cfg.blocks_per_unit // streams + local
+            sub = block * streams + stream
+            if cutlass.const_expr(eager):
+                if cutlass.const_expr(load_scales):
+                    stage_scales = scales.read(block=local)
+                inputs = dict(fragment=fragment, scales=stage_scales, weights=weights)
+            else:
+                scale = (
+                    scales.read(block=local)
+                    if cutlass.const_expr(load_scales)
+                    else acc.read_scale(block=local)
+                )
+                inputs = dict(
+                    acc_lanes=acc.acc_lanes(block=local), scale=scale, weights=weights
+                )
+            # A score plane spans the unroll; a publication slot holds one block.
+            if cutlass.const_expr(staged):
+                out.acquire()
+            if cutlass.const_expr(direct):
+                if cutlass.const_expr(eager):
+                    out.reduce_publish_fragment(**inputs, sub=sub, local=local)
+                else:
+                    out.reduce_publish(**inputs, sub=sub)
+            else:
+                slot = (
+                    dict(block=block)
+                    if cutlass.const_expr(cfg.has_store_wg)
+                    else dict(sub=sub)
+                )
+                if cutlass.const_expr(eager):
+                    out.reduce_store_fragment(**inputs, **slot, local=local)
+                else:
+                    out.reduce_store(**inputs, **slot)
+            if cutlass.const_expr(staged):
+                out.commit()
+        if cutlass.const_expr(load_scales):
+            scales.release()
+        if cutlass.const_expr(not eager):
+            acc.fence_reads()
+            acc.release()
+
+    def math_schedule(stream: int) -> Callable[..., Schedule]:
         @schedule
-        def stream_math_schedule(
+        def body(
             w: SmemWResource,
-            score: SmemOutResource,
+            out: MemoryResource,
             queue: AttnScoreWorkQueue,
             *resources: MemoryResource,
         ) -> None:
@@ -512,134 +679,67 @@ def _create_tasks(
             scales = resources[banks:]
             for bank in range(banks):
                 acc[bank].init_math_state()
+            if cutlass.const_expr(direct):
+                out.init_store_state()
             with work_tile_loop(queue):
+                if cutlass.const_expr(staged):
+                    out.begin_producer_tile()
+                if cutlass.const_expr(prefetch_pair):
+                    out.prefetch_row_pair()
                 w.wait()
-                # Keep W until its last reduction use completes before slot refill.
-                if cfg.smem_weights:
-                    # Shared weights are read per head group.
-                    weights = w.stage_address()
-                else:
-                    weights = w.load_weights()
+                weights = (
+                    w.stage_address()
+                    if cutlass.const_expr(use_address)
+                    else w.load_weights()
+                )
+                if cutlass.const_expr(direct):
+                    if cutlass.const_expr(prefetch_pair and not use_address):
+                        out.begin_row(weights=weights)
+                    else:
+                        out.begin_row()
                 with domain_loop(0, _ItemDomainTask.get_domain, cfg.stage_unroll):
-                    score.acquire()
+                    if cutlass.const_expr(cfg.has_store_wg):
+                        out.acquire()
                     for stage in range(cfg.stage_unroll):
-                        if cfg.stage_has_stream(stage, stream):
+                        if cutlass.const_expr(cfg.stage_has_stream(stage, stream)):
                             with stage_scope(queue, stage):
                                 bank = cfg.stage_accumulator_bank(stage)
-                                acc[bank].wait()
-                                if load_scales:
-                                    scales[bank].wait()
-                                if cfg.tmem_ld_wait == "eager":
-                                    # Free the accumulator before any math.
-                                    fragment, stage_scales = acc[bank].load_stage()
-                                    acc[bank].fence_reads()
-                                    acc[bank].release()
-                                    for block in range(cfg.blocks_per_epi_wg):
-                                        if load_scales:
-                                            stage_scales = scales[bank].read(
-                                                block=block
-                                            )
-                                        score.reduce_store_fragment(
-                                            fragment=fragment,
-                                            scales=stage_scales,
-                                            weights=weights,
-                                            block=stage * cfg.blocks_per_unit // streams
-                                            + block,
-                                            local=block,
-                                        )
-                                    if load_scales:
-                                        scales[bank].release()
-                                    continue
-                                for block in range(cfg.blocks_per_epi_wg):
-                                    if load_scales:
-                                        scale = scales[bank].read(block=block)
-                                    else:
-                                        scale = acc[bank].read_scale(block=block)
-                                    lanes = acc[bank].acc_lanes(block=block)
-                                    score.reduce_store(
-                                        acc_lanes=lanes,
-                                        scale=scale,
-                                        weights=weights,
-                                        block=stage * cfg.blocks_per_unit // streams
-                                        + block,
-                                    )
-                                if load_scales:
-                                    scales[bank].release()
-                                acc[bank].fence_reads()
-                                acc[bank].release()
-                    score.commit()
+                                drain_stage(
+                                    acc[bank],
+                                    scales[bank]
+                                    if cutlass.const_expr(load_scales)
+                                    else None,
+                                    out,
+                                    weights,
+                                    stage,
+                                    stream,
+                                )
+                    if cutlass.const_expr(cfg.has_store_wg):
+                        out.commit()
                 w.release()
+                if cutlass.const_expr(direct):
+                    out.publish_row_count()
                 _work_queue_tail(queue)
 
-        return stream_math_schedule
-
-    @schedule
-    def single_stream_math_schedule(
-        w: SmemWResource,
-        score: SmemOutResource,
-        queue: AttnScoreWorkQueue,
-        *resources: MemoryResource,
-    ) -> None:
-        acc = resources[:banks]
-        scales = resources[banks:]
-        for bank in range(banks):
-            acc[bank].init_math_state()
-        with work_tile_loop(queue):
-            w.wait()
-            if cfg.smem_weights:
-                weights = w.stage_address()
-            else:
-                weights = w.load_weights()
-            with domain_loop(0, _ItemDomainTask.get_domain, cfg.stage_unroll):
-                score.acquire()
-                for stage in range(cfg.stage_unroll):
-                    with stage_scope(queue, stage):
-                        bank = cfg.stage_accumulator_bank(stage)
-                        acc[bank].wait()
-                        if load_scales:
-                            scales[bank].wait()
-                        if cfg.tmem_ld_wait == "eager":
-                            # Free the accumulator before any math.
-                            fragment, stage_scales = acc[bank].load_stage()
-                            acc[bank].fence_reads()
-                            acc[bank].release()
-                            for block in range(cfg.blocks_per_epi_wg):
-                                if load_scales:
-                                    stage_scales = scales[bank].read(block=block)
-                                score.reduce_store_fragment(
-                                    fragment=fragment,
-                                    scales=stage_scales,
-                                    weights=weights,
-                                    block=stage * cfg.blocks_per_epi_wg + block,
-                                    local=block,
-                                )
-                            if load_scales:
-                                scales[bank].release()
-                            continue
-                        for block in range(cfg.blocks_per_epi_wg):
-                            if load_scales:
-                                scale = scales[bank].read(block=block)
-                            else:
-                                scale = acc[bank].read_scale(block=block)
-                            lanes = acc[bank].acc_lanes(block=block)
-                            score.reduce_store(
-                                acc_lanes=lanes,
-                                scale=scale,
-                                weights=weights,
-                                block=stage * cfg.blocks_per_epi_wg + block,
-                            )
-                        if load_scales:
-                            scales[bank].release()
-                        acc[bank].fence_reads()
-                        acc[bank].release()
-                score.commit()
-            w.release()
-            _work_queue_tail(queue)
+        return body
 
     peel_store_bounds = (
         isinstance(gmem_out, SmemBufferedThrowawayOutResource)
         and not cfg.precompute_store_bounds
     )
+
+    def begin_store_item(
+        out: MemoryResource, w: Optional[SmemWResource], wait: Optional[PdlWaitBarrier]
+    ) -> None:
+        if cutlass.const_expr(wait is None):
+            out.begin_item()
+        if cutlass.const_expr(cfg.clc_queue):
+            # W orders the load warp's next-item ring write before this task advances.
+            w.wait()
+            w.release()
+        if cutlass.const_expr(wait is not None):
+            acquire_output(wait)
+            out.begin_item()
 
     def append_buffered_chunks(out, score, *, full_bounds=False):
         chunks = (
@@ -669,14 +769,7 @@ def _create_tasks(
         out.init_store_state()
         wait = output_wait(dependency)
         with work_tile_loop(queue):
-            if wait is None:
-                out.begin_item()
-            if cfg.clc_queue:
-                w.wait()
-                w.release()
-            if wait is not None:
-                acquire_output(wait)
-                out.begin_item()
+            begin_store_item(out, w, wait)
             if peel_store_bounds:
                 meta.prepare_store_limits()
             with domain_loop(0, _ItemDomainTask.get_domain, cfg.stage_unroll):
@@ -764,14 +857,7 @@ def _create_tasks(
         out.init_store_state()
         wait = output_wait(resources[streams + 4 :])
         with work_tile_loop(queue):
-            if wait is None:
-                out.begin_item()
-            if cfg.clc_queue:
-                w.wait()
-                w.release()
-            if wait is not None:
-                acquire_output(wait)
-                out.begin_item()
+            begin_store_item(out, w, wait)
             if peel_store_bounds:
                 meta.prepare_store_limits()
             with domain_loop(0, _ItemDomainTask.get_domain, cfg.stage_unroll):
@@ -798,169 +884,18 @@ def _create_tasks(
         out.finish_copies()
 
     @schedule
-    def query_group_math_schedule(
-        w: SmemWResource,
-        out: GmemThrowawayOutResource,
-        queue: AttnScoreWorkQueue,
-        *resources: MemoryResource,
-    ) -> None:
-        acc = resources[:banks]
-        scales = resources[banks:]
-        for bank in range(banks):
-            acc[bank].init_math_state()
-        out.init_store_state()
-        with work_tile_loop(queue):
-            out.begin_row()
-            w.wait()
-            if cfg.tmem_ld_wait == "eager" and cfg.smem_weights:
-                weights = w.stage_address()
-            else:
-                weights = w.load_weights()
-            with domain_loop(0, _ItemDomainTask.get_domain, cfg.stage_unroll):
-                for stage in range(cfg.stage_unroll):
-                    with stage_scope(queue, stage):
-                        bank = cfg.stage_accumulator_bank(stage)
-                        acc[bank].wait()
-                        if load_scales:
-                            scales[bank].wait()
-                        if cfg.tmem_ld_wait == "eager":
-                            # Free the accumulator before any math.
-                            fragment, stage_scales = acc[bank].load_stage()
-                            acc[bank].fence_reads()
-                            acc[bank].release()
-                            for g in range(cfg.blocks_per_unit):
-                                if load_scales:
-                                    stage_scales = scales[bank].read(block=g)
-                                out.reduce_publish_fragment(
-                                    fragment=fragment,
-                                    scales=stage_scales,
-                                    weights=weights,
-                                    sub=stage * cfg.blocks_per_unit + g,
-                                    local=g,
-                                )
-                            if load_scales:
-                                scales[bank].release()
-                            continue
-                        for g in range(cfg.blocks_per_unit):
-                            if load_scales:
-                                scale = scales[bank].read(block=g)
-                            else:
-                                scale = acc[bank].read_scale(block=g)
-                            lanes = acc[bank].acc_lanes(block=g)
-                            out.reduce_publish(
-                                acc_lanes=lanes,
-                                scale=scale,
-                                weights=weights,
-                                sub=stage * cfg.blocks_per_unit + g,
-                            )
-                        if load_scales:
-                            scales[bank].release()
-                        acc[bank].fence_reads()
-                        acc[bank].release()
-            w.release()
-            out.publish_row_count()
-            _work_queue_tail(queue)
-
-    def direct_stream_schedule(stream: int) -> Callable[..., Schedule]:
-        @schedule
-        def direct_stream_math_schedule(
-            w: SmemWResource,
-            out: GmemThrowawayOutResource,
-            queue: AttnScoreWorkQueue,
-            *resources: MemoryResource,
-        ) -> None:
-            acc = resources[:banks]
-            scales = resources[banks:]
-            for bank in range(banks):
-                acc[bank].init_math_state()
-            out.init_store_state()
-            with work_tile_loop(queue):
-                out.begin_row()
-                w.wait()
-                if cfg.tmem_ld_wait == "eager" and cfg.smem_weights:
-                    weights = w.stage_address()
-                else:
-                    weights = w.load_weights()
-                with domain_loop(0, _ItemDomainTask.get_domain, cfg.stage_unroll):
-                    for stage in range(cfg.stage_unroll):
-                        if cfg.stage_has_stream(stage, stream):
-                            with stage_scope(queue, stage):
-                                bank = cfg.stage_accumulator_bank(stage)
-                                acc[bank].wait()
-                                if load_scales:
-                                    scales[bank].wait()
-                                if cfg.tmem_ld_wait == "eager":
-                                    # Free the accumulator before any math.
-                                    fragment, stage_scales = acc[bank].load_stage()
-                                    acc[bank].fence_reads()
-                                    acc[bank].release()
-                                    for block in range(cfg.blocks_per_epi_wg):
-                                        if load_scales:
-                                            stage_scales = scales[bank].read(
-                                                block=block
-                                            )
-                                        out.reduce_publish_fragment(
-                                            fragment=fragment,
-                                            scales=stage_scales,
-                                            weights=weights,
-                                            sub=(
-                                                stage * cfg.blocks_per_unit // streams
-                                                + block
-                                            )
-                                            * streams
-                                            + stream,
-                                            local=block,
-                                        )
-                                    if load_scales:
-                                        scales[bank].release()
-                                    continue
-                                for block in range(cfg.blocks_per_epi_wg):
-                                    if load_scales:
-                                        scale = scales[bank].read(block=block)
-                                    else:
-                                        scale = acc[bank].read_scale(block=block)
-                                    lanes = acc[bank].acc_lanes(block=block)
-                                    out.reduce_publish(
-                                        acc_lanes=lanes,
-                                        scale=scale,
-                                        weights=weights,
-                                        sub=(
-                                            stage * cfg.blocks_per_unit // streams
-                                            + block
-                                        )
-                                        * streams
-                                        + stream,
-                                    )
-                                if load_scales:
-                                    scales[bank].release()
-                                acc[bank].fence_reads()
-                                acc[bank].release()
-                w.release()
-                out.publish_row_count()
-                _work_queue_tail(queue)
-
-        return direct_stream_math_schedule
-
-    def _store_body(
+    def store_schedule(
         score0: SmemOutResource,
         score1: SmemOutResource,
         out: GmemThrowawayOutResource,
         queue: AttnScoreWorkQueue,
-        w: Optional[SmemWResource],
-        wait: Optional[PdlWaitBarrier],
+        *resources: MemoryResource,
     ) -> None:
+        w = resources[0] if cutlass.const_expr(cfg.clc_queue) else None
+        wait = output_wait(resources)
         out.init_store_state()
         with work_tile_loop(queue):
-            if wait is None:
-                out.begin_item()
-            if w is not None:
-                # CLC: orders the load warp's next-item ring write (before its
-                # Q/W acquire of this item) ahead of this task's advance.
-                w.wait()
-                w.release()
-            if wait is not None:
-                acquire_output(wait)
-                out.begin_item()
+            begin_store_item(out, w, wait)
             with domain_loop(0, _ItemDomainTask.get_domain, cfg.stage_unroll):
                 score0.try_wait()
                 score1.try_wait()
@@ -978,28 +913,6 @@ def _create_tasks(
         acquire_before_completion(wait)
 
     @schedule
-    def store_schedule(
-        score0: SmemOutResource,
-        score1: SmemOutResource,
-        out: GmemThrowawayOutResource,
-        queue: AttnScoreWorkQueue,
-        *dependency: PdlWaitBarrier,
-    ) -> None:
-        _store_body(score0, score1, out, queue, None, output_wait(dependency))
-
-    @schedule
-    def store_schedule_w(
-        score0: SmemOutResource,
-        score1: SmemOutResource,
-        out: GmemThrowawayOutResource,
-        queue: AttnScoreWorkQueue,
-        w: SmemWResource,
-        *dependency: PdlWaitBarrier,
-    ) -> None:
-        # CLC: the store task also waits on W per item.
-        _store_body(score0, score1, out, queue, w, output_wait(dependency))
-
-    @schedule
     def idle_schedule() -> None:
         # CLC padding warps: an empty static domain, no items, no waits.
         with domain_loop(0, 0, 1, unroll=1):
@@ -1011,90 +924,6 @@ def _create_tasks(
             with domain_loop(0, _ItemDomainTask.get_domain, cfg.stage_unroll):
                 pass
             _work_queue_tail(queue)
-
-    def pipelined_math_schedule(
-        stream: int, single_stream: bool
-    ) -> Callable[..., Schedule]:
-        @schedule
-        def body(
-            w: SmemWResource,
-            out: SmemThrowawayOutResource,
-            queue: AttnScoreWorkQueue,
-            *resources: MemoryResource,
-        ) -> None:
-            acc = resources[:banks]
-            scales = resources[banks:]
-            for bank in range(banks):
-                acc[bank].init_math_state()
-            with work_tile_loop(queue):
-                out.begin_producer_tile()
-                w.wait()
-                if cfg.tmem_ld_wait == "eager" and cfg.smem_weights:
-                    weights = w.stage_address()
-                else:
-                    weights = w.load_weights()
-                with domain_loop(0, _ItemDomainTask.get_domain, cfg.stage_unroll):
-                    for stage in range(cfg.stage_unroll):
-                        if cfg.stage_has_stream(stage, stream):
-                            with stage_scope(queue, stage):
-                                bank = cfg.stage_accumulator_bank(stage)
-                                acc[bank].wait()
-                                if load_scales:
-                                    scales[bank].wait()
-                                if cfg.tmem_ld_wait == "eager":
-                                    # Free the accumulator before any math.
-                                    fragment, stage_scales = acc[bank].load_stage()
-                                    acc[bank].fence_reads()
-                                    acc[bank].release()
-                                    for block in range(cfg.blocks_per_epi_wg):
-                                        if load_scales:
-                                            stage_scales = scales[bank].read(
-                                                block=block
-                                            )
-                                        out.acquire()
-                                        out.reduce_store_fragment(
-                                            fragment=fragment,
-                                            scales=stage_scales,
-                                            weights=weights,
-                                            sub=(
-                                                stage * cfg.blocks_per_unit // streams
-                                                + block
-                                            )
-                                            * streams
-                                            + stream,
-                                            local=block,
-                                        )
-                                        out.commit()
-                                    if load_scales:
-                                        scales[bank].release()
-                                    continue
-                                for block in range(cfg.blocks_per_epi_wg):
-                                    if load_scales:
-                                        scale = scales[bank].read(block=block)
-                                    else:
-                                        scale = acc[bank].read_scale(block=block)
-                                    lanes = acc[bank].acc_lanes(block=block)
-                                    out.acquire()
-                                    out.reduce_store(
-                                        acc_lanes=lanes,
-                                        scale=scale,
-                                        weights=weights,
-                                        sub=(
-                                            stage * cfg.blocks_per_unit // streams
-                                            + block
-                                        )
-                                        * streams
-                                        + stream,
-                                    )
-                                    out.commit()
-                                if load_scales:
-                                    scales[bank].release()
-                                acc[bank].fence_reads()
-                                acc[bank].release()
-                w.release()
-                _work_queue_tail(queue)
-
-        return body
 
     @schedule
     def pipelined_store_schedule(
@@ -1169,89 +998,44 @@ def _create_tasks(
 
     spec_regs = cfg.specialized_registers
     tasks = []
-    if cfg.publish_pipeline and not cfg.has_store_wg:
-        groups = cfg.num_epi_wg if streams > 1 else 1
-        for group in range(groups):
-            stream = group % streams
-            tasks.append(
-                _ItemDomainTask(
-                    src_resources=[smem_w, *stream_math_resources(stream), wq],
-                    dst_resources=[smem_outputs[stream]],
-                    warp_idx=warps.math[group].warp_idx,
-                    num_warps=warps.math[group].num_warps,
-                    schedule=pipelined_math_schedule(stream, streams == 1)(
-                        w_ref, smem_outputs[stream], wq, *stream_math_resources(stream)
-                    ),
-                    num_registers=cfg.math_registers,
-                    name=f"PipelineMath{group}Task",
-                )
-            )
-    elif not cfg.has_store_wg and streams > 1:
+    math_task = domain_task
+    if cfg.has_store_wg:
+        math_outputs = scores
+    elif staged:
+        math_outputs = smem_outputs
+    elif streams > 1:
         assert stream_outputs is not None and len(stream_outputs) == streams
-        for group in range(cfg.num_epi_wg):
-            stream = group % streams
-            out = stream_outputs[stream]
-            tasks.append(
-                _ItemDomainTask(
-                    src_resources=[smem_w, *stream_math_resources(stream), wq],
-                    dst_resources=[out],
-                    warp_idx=warps.math[group].warp_idx,
-                    num_warps=warps.math[group].num_warps,
-                    schedule=direct_stream_schedule(stream)(
-                        w_ref, out, wq, *stream_math_resources(stream)
-                    ),
-                    num_registers=cfg.math_registers,
-                    name=f"DirectMath{group}Task",
-                )
-            )
-    elif not cfg.has_store_wg:
-        # One task shares a loop body across the query warpgroups; each
-        # warpgroup selects its query slot at run time.
-        tasks.append(
-            _ItemDomainTask(
-                src_resources=[smem_w, *stream_math_resources(0), wq],
-                dst_resources=[gmem_out],
-                warp_idx=warps.math[0].warp_idx,
-                num_warps=warps.math[0].num_warps,
-                schedule=query_group_math_schedule(
-                    w_ref, gmem_out, wq, *stream_math_resources(0)
-                ),
-                num_registers=cfg.math_registers,
-                name="MathTask",
-            )
-        )
-    elif streams == 1:
-        tasks.append(
-            _ItemDomainTask(
-                src_resources=[smem_w, *stream_math_resources(0), wq],
-                dst_resources=[scores[0]],
-                warp_idx=warps.math[0].warp_idx,
-                num_warps=warps.math[0].num_warps,
-                schedule=single_stream_math_schedule(
-                    w_ref, scores[0], wq, *stream_math_resources(0)
-                ),
-                num_registers=cfg.math_registers,
-                name="MathTask",
-            )
-        )
+        math_outputs = stream_outputs
     else:
-        for group in range(cfg.num_epi_wg):
-            stream = group % streams
-            tasks.append(
-                _ItemDomainTask(
-                    src_resources=[smem_w, *stream_math_resources(stream), wq],
-                    dst_resources=[scores[stream]],
-                    warp_idx=warps.math[group].warp_idx,
-                    num_warps=warps.math[group].num_warps,
-                    schedule=generic_math_schedule(stream)(
-                        w_ref, scores[stream], wq, *stream_math_resources(stream)
-                    ),
-                    num_registers=cfg.math_registers,
-                    name=f"Math{group}Task",
-                )
+        math_outputs = [gmem_out]
+        if type(gmem_out) is GmemThrowawayOutResource and _peel_candidate_bounds(cfg):
+            math_task = partial(_DirectDrainTask, nonempty=nonempty_items)
+
+    for group, assignment in enumerate(warps.math):
+        stream = group % streams
+        out = math_outputs[stream]
+        resources = stream_math_resources(stream)
+        if staged:
+            name = f"PipelineMath{group}Task"
+        elif streams == 1:
+            name = "MathTask"
+        elif direct:
+            name = f"DirectMath{group}Task"
+        else:
+            name = f"Math{group}Task"
+        tasks.append(
+            math_task(
+                src_resources=[smem_w, *resources, wq],
+                dst_resources=[out],
+                warp_idx=assignment.warp_idx,
+                num_warps=assignment.num_warps,
+                schedule=math_schedule(stream)(w_ref, out, wq, *resources),
+                num_registers=cfg.math_registers,
+                name=name,
             )
+        )
     tasks += [
-        _ItemDomainTask(
+        domain_task(
             src_resources=[gmem_meta, wq],
             dst_resources=[smem_q, smem_w, *smem_kv],
             warp_idx=warps.load.warp_idx,
@@ -1267,7 +1051,7 @@ def _create_tasks(
             num_registers=spec_regs,
             name="LoadTask",
         ),
-        _ItemDomainTask(
+        domain_task(
             src_resources=[gmem_meta, smem_q, *smem_kv, wq],
             dst_resources=list(accs),
             warp_idx=warps.mma.warp_idx,
@@ -1279,7 +1063,7 @@ def _create_tasks(
     ]
     if load_scales:
         tasks.append(
-            _ItemDomainTask(
+            domain_task(
                 src_resources=[gmem_meta, wq],
                 dst_resources=scale_rings,
                 warp_idx=warps.load_sfk.warp_idx,
@@ -1289,32 +1073,22 @@ def _create_tasks(
                 name="LoadSfKTask",
             )
         )
-    if cfg.clc_queue:
-        # The padding warps take no part in the claim pipeline (they are
-        # outside its consumer group) and exit at once, as under static.
+
+    def add_padding(assignment: _TaskWarpAssignment, registers: int, name: str) -> None:
+        # Padding warps are outside the CLC consumer group.
         tasks.append(
-            _ItemDomainTask(
-                src_resources=[],
+            domain_task(
+                src_resources=[] if cfg.clc_queue else [wq],
                 dst_resources=[],
-                warp_idx=warps.padding.warp_idx,
-                num_warps=warps.padding.num_warps,
-                schedule=idle_schedule(),
-                num_registers=spec_regs,
-                name="PaddingTask",
+                warp_idx=assignment.warp_idx,
+                num_warps=assignment.num_warps,
+                schedule=idle_schedule() if cfg.clc_queue else padding_schedule(wq),
+                num_registers=registers,
+                name=name,
             )
         )
-    else:
-        tasks.append(
-            _ItemDomainTask(
-                src_resources=[wq],
-                dst_resources=[],
-                warp_idx=warps.padding.warp_idx,
-                num_warps=warps.padding.num_warps,
-                schedule=padding_schedule(wq),
-                num_registers=spec_regs,
-                name="PaddingTask",
-            )
-        )
+
+    add_padding(warps.padding, spec_regs, "PaddingTask")
     graph = {smem_q: [gmem_meta, wq], smem_w: [gmem_meta, wq]}
     for kv in smem_kv:
         graph[kv] = [gmem_meta, wq]
@@ -1324,7 +1098,7 @@ def _create_tasks(
         graph[accumulator] = [gmem_meta, smem_q, *smem_kv, wq]
     if cfg.publish_pipeline:
         tasks.append(
-            _ItemDomainTask(
+            domain_task(
                 src_resources=[smem_w, wq, *smem_outputs, *output_dependency],
                 dst_resources=[gmem_out],
                 warp_idx=warps.publish.warp_idx,
@@ -1336,110 +1110,54 @@ def _create_tasks(
                 name="GlobalPoolStoreTask",
             )
         )
-        tasks.append(
-            _ItemDomainTask(
-                src_resources=[] if cfg.clc_queue else [wq],
-                dst_resources=[],
-                warp_idx=warps.publish_padding.warp_idx,
-                num_warps=warps.publish_padding.num_warps,
-                schedule=idle_schedule() if cfg.clc_queue else padding_schedule(wq),
-                num_registers=max(64, spec_regs),
-                name="GlobalPoolPaddingTask",
+        if warps.publish_padding is not None:
+            add_padding(
+                warps.publish_padding, max(64, spec_regs), "GlobalPoolPaddingTask"
             )
-        ) if warps.publish_padding is not None else None
         graph[gmem_out] = [smem_w, wq, *smem_outputs]
-        if not cfg.has_store_wg:
-            for stream in range(streams):
-                graph[smem_outputs[stream]] = [
-                    smem_w,
-                    *stream_math_resources(stream),
-                    wq,
-                ]
-    if cfg.publish_pipeline and not cfg.has_store_wg:
-        pass
-    elif not cfg.has_store_wg and streams > 1:
-        for stream in range(streams):
-            graph[stream_outputs[stream]] = [smem_w, *stream_math_resources(stream), wq]
-    elif not cfg.has_store_wg:
-        graph[gmem_out] = [smem_w, *stream_math_resources(0), wq]
-    elif streams == 1:
-        tasks.append(
-            _ItemDomainTask(
-                src_resources=[scores[0], wq]
-                + ([smem_w] if cfg.clc_queue else [])
-                + ([gmem_meta] if peel_store_bounds else [])
-                + output_dependency,
-                dst_resources=[gmem_out],
-                warp_idx=warps.store.warp_idx,
-                num_warps=warps.store.num_warps,
-                schedule=single_stream_store_schedule(
-                    scores[0], gmem_out, wq, w_ref, gmem_meta, *output_dependency
-                ),
-                num_registers=cfg.store_registers,
-                name="StoreTask",
-            )
-        )
-        graph[scores[0]] = [smem_w, *stream_math_resources(0), wq]
-        graph[gmem_out] = [scores[0], wq] + ([smem_w] if cfg.clc_queue else [])
+    if cfg.has_store_wg:
+        store_inputs = [*scores, wq]
+        if cfg.clc_queue:
+            store_inputs.append(smem_w)
         if peel_store_bounds:
-            graph[gmem_out].append(gmem_meta)
-    elif cfg.buffered_store:
+            store_inputs.append(gmem_meta)
+        store_out = smem_outputs[0] if cfg.publish_pipeline else gmem_out
+        if streams == 1 or cfg.buffered_store:
+            store = (
+                single_stream_store_schedule
+                if streams == 1
+                else buffered_stream_store_schedule
+            )
+            store_body = store(
+                *scores, store_out, wq, w_ref, gmem_meta, *output_dependency
+            )
+        elif cfg.publish_pipeline:
+            store_body = pipelined_store_schedule(
+                *scores, store_out, wq, w_ref, *output_dependency
+            )
+        else:
+            store_body = store_schedule(
+                *scores,
+                store_out,
+                wq,
+                *([w_ref] if cfg.clc_queue else []),
+                *output_dependency,
+            )
         tasks.append(
-            _ItemDomainTask(
-                src_resources=list(scores)
-                + [wq]
-                + ([smem_w] if cfg.clc_queue else [])
-                + ([gmem_meta] if peel_store_bounds else [])
-                + output_dependency,
-                dst_resources=[gmem_out],
+            domain_task(
+                src_resources=store_inputs + output_dependency,
+                dst_resources=[store_out],
                 warp_idx=warps.store.warp_idx,
                 num_warps=warps.store.num_warps,
-                schedule=buffered_stream_store_schedule(
-                    *scores, gmem_out, wq, w_ref, gmem_meta, *output_dependency
-                ),
+                schedule=store_body,
                 num_registers=cfg.store_registers,
                 name="StoreTask",
             )
         )
-        for stream in range(streams):
-            graph[scores[stream]] = [smem_w, *stream_math_resources(stream), wq]
-        graph[gmem_out] = list(scores) + [wq] + ([smem_w] if cfg.clc_queue else [])
-        if peel_store_bounds:
-            graph[gmem_out].append(gmem_meta)
-    else:
-        tasks.append(
-            _ItemDomainTask(
-                src_resources=list(scores)
-                + [wq]
-                + ([smem_w] if cfg.clc_queue else [])
-                + output_dependency,
-                dst_resources=[smem_outputs[0]] if cfg.publish_pipeline else [gmem_out],
-                warp_idx=warps.store.warp_idx,
-                num_warps=warps.store.num_warps,
-                schedule=pipelined_store_schedule(
-                    scores[0], scores[1], smem_outputs[0], wq, w_ref, *output_dependency
-                )
-                if cfg.publish_pipeline
-                else (
-                    store_schedule_w(
-                        scores[0], scores[1], gmem_out, wq, store_w, *output_dependency
-                    )
-                    if store_w is not None
-                    else store_schedule(
-                        scores[0], scores[1], gmem_out, wq, *output_dependency
-                    )
-                ),
-                num_registers=cfg.store_registers,
-                name="StoreTask",
-            )
-        )
-        for group in range(2):
-            graph[scores[group]] = [smem_w, *stream_math_resources(group), wq]
-        graph[smem_outputs[0] if cfg.publish_pipeline else gmem_out] = [
-            scores[0],
-            scores[1],
-            wq,
-        ] + ([smem_w] if cfg.clc_queue else [])
+    for stream, output in enumerate(math_outputs):
+        graph[output] = [smem_w, *stream_math_resources(stream), wq]
+    if cfg.has_store_wg:
+        graph[store_out] = store_inputs
     if pdl_wait is not None:
         for out in (gmem_out, *(stream_outputs or ()), *(smem_outputs or ())):
             if out in graph:

@@ -93,7 +93,7 @@ def candidate_shortlist_key(*, num_heads, head_dim, math_mode, arch, top_k):
 
 SHORTLIST_FIELDS = {
     "decode": {
-        "k2_candidate": ("tile_kv", "kv_per_work_item"),
+        "k2_candidate": ("tile_q", "tile_kv", "kv_per_work_item"),
         "k1_sample": ("implementation", "proposal", "allow_serial_accumulator"),
     },
     "prefill": {
