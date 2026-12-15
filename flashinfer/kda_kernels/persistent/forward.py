@@ -204,7 +204,8 @@ def _get_compiled(
 
         tfn = build_and_load_cute_dsl_kernel(
             "kda_persistent",
-            "kda_" + hashlib.sha256(repr(key).encode()).hexdigest()[:24],
+            # key[0] is the device index: in-process only, so other GPUs hit too.
+            "kda_" + hashlib.sha256(repr(key[1:]).encode()).hexdigest()[:24],
             compile_kernel,
             extra_key_files=[str(Path(__file__)), str(Path(_k.__file__))],
         )

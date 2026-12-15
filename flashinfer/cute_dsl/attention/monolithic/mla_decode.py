@@ -40,6 +40,10 @@ from flashinfer.cute_dsl.utils import (
     get_num_sm,
     torch_to_cutlass_dtype,
 )
+from flashinfer.gdn_kernels.cute_dsl_cache_naming import make_kernel_name
+from flashinfer.jit.cute_dsl_core import build_and_load_cute_dsl_kernel
+
+_CUTE_DSL_MODULE = "cute_dsl_mla_decode_monolithic"
 
 _CUDA_GRID_Y_MAX = 65_535
 _STATIC_REDUCER_MAX_SPLITS = 48
@@ -246,6 +250,22 @@ def _check_can_implement(
         )
 
 
+def _kernel_source_files() -> Tuple[str, ...]:
+    """Source files whose content invalidates the on-disk kernel cache."""
+    import flashinfer.cute_dsl.utils as cute_dsl_utils
+
+    from . import mla_decode_fp8, mla_decode_fp16, mla_helpers, mla_reducer
+
+    return (
+        __file__,
+        mla_decode_fp16.__file__,
+        mla_decode_fp8.__file__,
+        mla_helpers.__file__,
+        mla_reducer.__file__,
+        cute_dsl_utils.__file__,
+    )
+
+
 @functools.cache
 def _get_compiled_mla_kernel(
     arch: str,
@@ -296,14 +316,15 @@ def _get_compiled_mla_kernel(
     cutlass_dtype = torch_to_cutlass_dtype(torch_dtype)
     cutlass_out_dtype = torch_to_cutlass_dtype(torch_out_dtype)
 
+    max_active_clusters = get_max_active_clusters(
+        cluster_shape_mnk[0] * cluster_shape_mnk[1]
+    )
     kernel_obj = KernelClass(
         acc_dtype=cutlass.Float32,
         lse_dtype=cutlass.Float32,
         mma_qk_tiler_mn=mma_qk_tiler_mn,
         mma_pv_tiler_mn=mma_pv_tiler_mn,
-        max_active_clusters=get_max_active_clusters(
-            cluster_shape_mnk[0] * cluster_shape_mnk[1]
-        ),
+        max_active_clusters=max_active_clusters,
         page_size=page_size,
         skip_correction_threshold=skip_correction_threshold,
         is_persistent=is_persistent,
@@ -468,27 +489,58 @@ def _get_compiled_mla_kernel(
 
     stream_fake = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
 
-    compiled_kernel = cute.compile(
-        kernel_obj,
-        q_latent_fake,
-        q_rope_fake,
-        c_latent_fake,
-        c_rope_fake,
-        page_table_fake,
-        o_fake,
-        lse_fake,
-        workspace_fake,
-        Int32(1),  # split_kv placeholder
-        cache_seqs_fake,
-        cum_seq_lens_q_fake,
-        causal_seqlens_kv_global_fake,
-        Int32(0),  # cp_rank placeholder (runtime-uniform, not a JIT key)
-        block_split_kvs_fake,
-        Float32(1.0),  # softmax_scale placeholder
-        Float32(1.0),  # output_scale placeholder
-        Float32(1.0),  # lse_scale placeholder
-        stream_fake,
-        options=f"--enable-tvm-ffi --opt-level 2 --gpu-arch {arch}",
+    # max_active_clusters is baked into the persistent grid, so it keys the
+    # artifact alongside every argument of this function.
+    kernel_name = make_kernel_name(
+        "mla",
+        arch,
+        torch_dtype,
+        torch_out_dtype,
+        page_size,
+        kv_lora_rank,
+        qk_rope_head_dim,
+        num_heads,
+        seq_len_q,
+        is_persistent,
+        is_var_seq,
+        is_var_q,
+        is_var_split_kv,
+        reducer_d_tiles,
+        reducer_max_splits,
+        skip_correction_threshold,
+        is_workspace_size_zero,
+        enable_pdl,
+        enable_dcp,
+        cp_world,
+        "mac",
+        max_active_clusters,
+    )
+    compiled_kernel = build_and_load_cute_dsl_kernel(
+        _CUTE_DSL_MODULE,
+        kernel_name,
+        lambda: cute.compile(
+            kernel_obj,
+            q_latent_fake,
+            q_rope_fake,
+            c_latent_fake,
+            c_rope_fake,
+            page_table_fake,
+            o_fake,
+            lse_fake,
+            workspace_fake,
+            Int32(1),  # split_kv placeholder
+            cache_seqs_fake,
+            cum_seq_lens_q_fake,
+            causal_seqlens_kv_global_fake,
+            Int32(0),  # cp_rank placeholder (runtime-uniform, not a JIT key)
+            block_split_kvs_fake,
+            Float32(1.0),  # softmax_scale placeholder
+            Float32(1.0),  # output_scale placeholder
+            Float32(1.0),  # lse_scale placeholder
+            stream_fake,
+            options=f"--enable-tvm-ffi --opt-level 2 --gpu-arch {arch}",
+        ),
+        extra_key_files=_kernel_source_files(),
     )
 
     return compiled_kernel

@@ -29,6 +29,8 @@ from flashinfer.cute_dsl.utils import (
 )
 
 from ..dsa.hca_fp8 import BlackwellHeavilyCompressedAttentionForwardFP8
+from ....gdn_kernels.cute_dsl_cache_naming import make_kernel_name
+from ....jit.cute_dsl_core import build_and_load_cute_dsl_kernel
 
 _HCA_HEAD_DIM = 512
 _HCA_WINDOW_CAPACITY = 128
@@ -209,6 +211,16 @@ def _make_hca_fake_tensors(
     )
 
 
+_CUTE_DSL_MODULE = "cute_dsl_hca_decode"
+
+
+def _kernel_source_files() -> Tuple[str, ...]:
+    """Source files whose content invalidates the on-disk kernel cache."""
+    from ..dsa import gather4_utils, hca_fp8, hca_helpers
+
+    return (__file__, hca_fp8.__file__, hca_helpers.__file__, gather4_utils.__file__)
+
+
 @functools.cache
 def _compile_hca_kernel(
     page_size_compressed: int,
@@ -229,14 +241,15 @@ def _compile_hca_kernel(
             "the installed CuTe DSL does not support "
             f"sm_{compute_capability[0]}{compute_capability[1]}"
         )
+    max_active_clusters = get_max_active_clusters(
+        _CLUSTER_SHAPE_MNK[0] * _CLUSTER_SHAPE_MNK[1]
+    )
     kernel = BlackwellHeavilyCompressedAttentionForwardFP8(
         acc_dtype=cutlass.Float32,
         lse_dtype=cutlass.Float32,
         mma_qk_tiler_mn=_MMA_QK_TILER_MN,
         mma_pv_tiler_mn=_MMA_PV_TILER_MN,
-        max_active_clusters=get_max_active_clusters(
-            _CLUSTER_SHAPE_MNK[0] * _CLUSTER_SHAPE_MNK[1]
-        ),
+        max_active_clusters=max_active_clusters,
         page_size_cmp=page_size_compressed,
         skip_correction_threshold=0.0,
         is_persistent=is_persistent,
@@ -264,26 +277,42 @@ def _compile_hca_kernel(
         workspace_is_empty,
     )
     stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
-    return cute.compile(
-        kernel,
-        query,
-        window_cache,
-        compressed_cache,
-        window_indices,
-        compressed_block_tables,
-        out,
-        lse,
-        workspace,
-        Int32(1),
-        hca_seq_lens,
-        None,
-        sparse_topk_lens,
-        window_valid_lens,
-        Float32(1.0),
-        Float32(1.0),
-        sinks,
-        stream,
-        options="--enable-tvm-ffi --opt-level 2",
+    # max_active_clusters is baked into the persistent grid.
+    return build_and_load_cute_dsl_kernel(
+        _CUTE_DSL_MODULE,
+        make_kernel_name(
+            "hca",
+            page_size_compressed,
+            q_len,
+            is_causal,
+            is_persistent,
+            workspace_is_empty,
+            compute_capability,
+            "mac",
+            max_active_clusters,
+        ),
+        lambda: cute.compile(
+            kernel,
+            query,
+            window_cache,
+            compressed_cache,
+            window_indices,
+            compressed_block_tables,
+            out,
+            lse,
+            workspace,
+            Int32(1),
+            hca_seq_lens,
+            None,
+            sparse_topk_lens,
+            window_valid_lens,
+            Float32(1.0),
+            Float32(1.0),
+            sinks,
+            stream,
+            options="--enable-tvm-ffi --opt-level 2",
+        ),
+        extra_key_files=_kernel_source_files(),
     )
 
 
