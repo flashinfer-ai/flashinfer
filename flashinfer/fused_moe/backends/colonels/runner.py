@@ -85,6 +85,8 @@ class ColonelsRunner(MoERunner):
             self._dtype == torch.bfloat16
             and ColonelsBf16Config.supports_logits(self.arch, routing.method)
             and self.local_experts == routing.num_experts
+            # RoutingCustomPolicy.cuh caps SigmoidBias at 1024 experts, softmax at 2048.
+            and (not self._biased_sigmoid or self.local_experts <= 1024)
             and not self.shared_experts
             and (
                 (routing.n_group, routing.topk_group) == (None, None)
