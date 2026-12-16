@@ -48,9 +48,13 @@ void mtp0_run_lse(TensorView query, TensorView kv_cache, TensorView positions,
   auto* part_o = reinterpret_cast<__nv_bfloat16*>(workspace);
   auto* part_ml = reinterpret_cast<float*>(workspace + kPartOBytes);
 
-  // Key splits: the largest power of two <= 16 that keeps R * splits within the partials.
+  // Number of key splits per row: the largest power of two <= 16 such that all R * splits CTAs
+  // are resident at once (two per SM) and fit in the partials. The kernel divides each row's
+  // valid keys (`lengths`, else all 2048) among them in chunks of whole 128-key tiles; a
+  // split with no keys contributes (max -inf, sum 0) to the combine, as before.
+  const int64_t resident = 2 * static_cast<int64_t>(SmCount(device));
   int splits = 16;
-  while (splits > 1 && R * splits > kMaxUnits) splits /= 2;
+  while (splits > 1 && (R * splits > kMaxUnits || R * splits > resident)) splits /= 2;
   const int keys_per_split = 2048 / splits;
   const float log2e = 1.4426950408889634f;
   // The stock path's arithmetic: the K and V tiles hold the cache values / 6, and P is

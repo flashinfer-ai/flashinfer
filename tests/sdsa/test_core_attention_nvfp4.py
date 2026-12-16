@@ -593,6 +593,12 @@ def _reference_lse(a, b):
         decode(48, 2, 40000),
         decode(150, 2, 16384, omega=0.9),  # one CTA per row
         decode(150, 2, 600, empty=3),  # padded rows: lse -inf, output 0
+        # fewer than 2048 valid keys with lengths: the key splits follow the valid keys (rows <= 114
+        # use several splits; the empty ones must not change the output or the LSE)
+        decode(1, 2, 300),
+        decode(48, 2, 700),
+        decode(57, 2, 1500),
+        decode(40, 2, 128 + 1),
         *PREFILL_CASES,  # sm103 prefill chunks (tcgen05 path): LSE of the group's union
     ],
     ids=_case_id,

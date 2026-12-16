@@ -360,10 +360,20 @@ kernel_kf_mtp0_cake_attn(uint8_t* __restrict__ query, uint8_t* __restrict__ kv_c
     int req = row / rows;
     int key_begin = split * keys_per_split;
     int key_count = ((keys_per_split) < (2048 - key_begin) ? (keys_per_split) : (2048 - key_begin));
-    if (lengths != nullptr) {  // valid keys come first in positions: skip the all-masked tail tiles
-        int avail = lengths[row] - key_begin;
-        avail = avail < 1 ? 1 : avail;
-        key_count = key_count < avail ? key_count : avail;
+    bool empty = false;
+    if (lengths != nullptr) {
+        // Valid keys come first in positions. Split them evenly over the splits: the chunk is
+        // ceil(len / num_splits) rounded up to whole 128-key tiles (so keys_per_split is not
+        // used here). A split past the last valid key is empty: it runs one all-masked tile
+        // and contributes (max -inf, sum 0) to the combine, as a fully masked split did before.
+        int len = lengths[row];
+        len = len < 0 ? 0 : (len > 2048 ? 2048 : len);
+        int chunk = ((len + num_splits - 1) / num_splits + 127) / 128 * 128;
+        chunk = chunk < 128 ? 128 : chunk;
+        const int kb = split * chunk;
+        empty = kb >= len;
+        key_begin = empty ? 0 : kb;
+        key_count = empty ? 1 : ((chunk) < (len - kb) ? (chunk) : (len - kb));
     }
     int num_tiles = (key_count + 127) / 128;
     int t = tid;
@@ -379,7 +389,7 @@ kernel_kf_mtp0_cake_attn(uint8_t* __restrict__ query, uint8_t* __restrict__ kv_c
         int p0 = positions[pos_base + (long long)_min_0];
         int _max_1 = ((p0) > (0) ? (p0) : (0));
         int pg0 = block_table[bt_base + (long long)(_max_1 / 64)];
-        smem_slot[t] = ((p0 >= 0 && t < key_count) ? pg0 * 64 + p0 % 64 : -1);
+        smem_slot[t] = ((p0 >= 0 && t < key_count && !empty) ? pg0 * 64 + p0 % 64 : -1);
     }
     long long q_base = (long long)row * 8192;
     #pragma unroll
