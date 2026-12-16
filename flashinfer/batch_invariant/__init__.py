@@ -1291,7 +1291,7 @@ def fingerprint(op: str, **dims) -> str:
 
     The attention wrappers take ``head_dim`` and the mask mode ``causal``: the tile and chunk grid, the online-softmax step
     and the chunk merge are functions of the head dim alone; the batch, the sequence lengths, the page size, the KV layout
-    and the configuration do not enter it, and ``BatchPrefillWithPagedKVCacheWrapper``,
+    and the configuration do not enter a class's arithmetic (the page size can select the class, below), and ``BatchPrefillWithPagedKVCacheWrapper``,
     ``BatchDecodeWithPagedKVCacheWrapper`` and ``BatchPrefillWithRaggedKVCacheWrapper`` share the fingerprint of a mode
     (their outputs for one token are the same bits). ``causal=True`` names the causal class, ``causal=False`` the non-causal
     class (prefill with ``causal=False``, decode with ``q_len_per_req > 1`` and ``is_causal=False``): every token sees its
@@ -1310,7 +1310,11 @@ def fingerprint(op: str, **dims) -> str:
     row whose visible keys (after the window) are a causal range gives the causal class's bits, and a row that sees every
     key of its request (an all-ones mask row with no window cutting it) the non-causal class's. With ``device`` on SM100 /
     SM103, where ``backend="auto"`` runs cuDNN's class, ``window_left >= 0`` (a windowed layer) and a low-bit ``kv_dtype``
-    other than per-tensor fp8, both at head_dim 256, name FlashInfer's class, which every plan of such a layer runs.
+    other than per-tensor fp8, both at head_dim 256, name FlashInfer's class, which every plan of such a layer runs; so
+    does a per-tensor fp8 cache at head_dim 256 when the layer's paged cache has pages of fewer than 8 tokens. For such a
+    per-tensor fp8 layer (no window, a cuDNN-FE whose D256 row takes fp8) the page size selects the class, so
+    ``fingerprint(..., device=..., page_size=...)`` and the ragged wrapper's ``plan(kv_page_size=...)`` take the layer's
+    page size and raise ``ValueError`` without it. FlashInfer's class takes bf16 queries and outputs only.
     ``BatchPrefillWithCausalBidirectionalRangesWrapper`` takes ``head_dim`` alone (it has one mask mode) and names the ranged
     class (``attn-bf16-d<D>-br-*``): the same tiles, chunks, softmax step and merge over the causal keys united with the token's
     bidirectional key range. The ranges and the two windows are per-call inputs like the KV position; a token without a
