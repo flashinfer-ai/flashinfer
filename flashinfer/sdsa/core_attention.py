@@ -99,8 +99,8 @@ def core_attention_nvfp4(
     positions : torch.Tensor
         int32 ``[rows, top_k]``: each row's key positions within its request
         (0 is the request's first token), distinct, valid ones first, then -1.
-        Rows with no valid key (padding) are allowed; their output is
-        unspecified.
+        Rows with no valid key (padding) are allowed. Their output is
+        unspecified unless ``lse`` is given.
     block_table : torch.Tensor
         int32 ``[batch_size, max_pages]``: each request's pages.
     workspace_buffer : torch.Tensor
@@ -124,7 +124,11 @@ def core_attention_nvfp4(
         on the query's device; every other call runs on trtllm-gen, which writes it.
     lengths : Optional[torch.Tensor]
         int32 ``[rows]``, with ``lse``: each row's count of valid keys (the first entries
-        of ``positions``). Cake skips the tiles past it.
+        of ``positions``). On sm103, Cake's ``mtp0`` divides the valid keys
+        into splits of whole 128-key tiles and skips the remaining tiles.
+        Changing split boundaries can change both the FP8 rounding of
+        probabilities relative to each split's maximum and the BF16 rounding
+        of partial outputs. Other routes ignore ``lengths``.
 
     shared_block_table : bool
         With a one-row ``block_table``: every row is its own request and all rows
@@ -532,11 +536,14 @@ def _run_trtllm_gen(
     sms = _sm_count(query.device.index)
     counters = workspace[:_COUNTER_BYTES]
     bitmap = workspace[_COUNTER_BYTES:ZEROED_WORKSPACE_BYTES].view(torch.int32)
-    trtllm_workspace = workspace[
-        ZEROED_WORKSPACE_BYTES : ZEROED_WORKSPACE_BYTES + _TRTLLM_GEN_WORKSPACE_BYTES
-    ]
-    dynamic_start = ZEROED_WORKSPACE_BYTES + _TRTLLM_GEN_WORKSPACE_BYTES
-    dynamic_bytes = workspace.numel() - dynamic_start
+    available = workspace.numel() - ZEROED_WORKSPACE_BYTES
+
+    def trtllm_bytes(n: int) -> int:
+        # Sparse decode treats each row as a one-token request. With LSE the
+        # launcher takes 256 float2 slots per head and request plus a 1 MiB
+        # guard before it uses the remaining space for split-KV partials.
+        stats = 0 if lse is None else n * num_heads * 256 * 8 + (1 << 20)
+        return _TRTLLM_GEN_WORKSPACE_BYTES + stats
 
     def fits(groups: int, group_rows: int) -> bool:
         region = min(max_keys, group_rows * top_k)
@@ -545,7 +552,7 @@ def _run_trtllm_gen(
             groups * group_rows, num_heads, sms
         )
         return (
-            need <= dynamic_bytes
+            trtllm_bytes(groups * group_rows) + need <= available
             and bitmap_need <= _BITMAP_BYTES
             and counter_need <= _COUNTER_BYTES
             and groups * group_rows <= _TRTLLM_GEN_MAX_ROWS
@@ -565,6 +572,10 @@ def _run_trtllm_gen(
     per_request_groups = -(-per_request // group_rows)
     total_groups = batch * per_request_groups
     groups_per_launch = _largest_fitting(total_groups, lambda n: fits(n, group_rows))
+    dynamic_start = ZEROED_WORKSPACE_BYTES + trtllm_bytes(
+        groups_per_launch * group_rows
+    )
+    trtllm_workspace = workspace[ZEROED_WORKSPACE_BYTES:dynamic_start]
     # A dense group converts every key below its last selected one, which beats a
     # union when its rows select more keys in all than the request holds.
     key = (
@@ -627,6 +638,10 @@ def _run_trtllm_gen(
             group_dense=group_dense[g0 : g0 + groups],
         )
         fp8_keys, fp8_values = fp8.chunk(2, dim=-1)
+        if lse is not None:
+            # Decode can skip zero-length rows, leaving stale output and
+            # softmax stats. Their padded indices point at the zero K/V row.
+            counts.clamp_min_(1)
         # compact_nvfp4_kv_cache stores the values divided by 6; the BMM scales
         # take the 6 back.
         # trtllm-gen picks its kernels by the current device's architecture.
@@ -651,6 +666,11 @@ def _run_trtllm_gen(
                     else dict(return_lse=True, lse=lse[first : first + n])
                 ),
             )
+
+    if lse is not None:
+        # The dummy key produces zero output but must have zero mass in a
+        # cross-rank merge. Valid positions always precede padding.
+        lse.masked_fill_(positions[:, :1] < 0, float("-inf"))
 
 
 def _launch_scratch_numel(groups: int, max_keys: int, fp8_rows: int) -> int:

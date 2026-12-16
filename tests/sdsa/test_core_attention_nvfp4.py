@@ -18,6 +18,7 @@ its trtllm-gen path split into groups and launches, other head counts (on
 trtllm-gen), CUDA-graph capture and the workspace contract."""
 
 import functools
+import math
 
 import pytest
 import torch
@@ -473,6 +474,44 @@ def test_trtllm_gen(case):
     assert _zeroed_head_is_zero(workspace)
 
 
+@pytest.mark.parametrize(
+    "rows,workspace_bytes",
+    [(2033, core.DEFAULT_WORKSPACE_BYTES), (2048, core.MIN_WORKSPACE_BYTES)],
+)
+def test_trtllm_gen_large_lse(rows, workspace_bytes):
+    """At 2033 rows, 32 heads need more than 128 MiB for softmax stats and the guard alone."""
+    # Force the fallback even on sm103. Zero scores and V = 6 give a cheap
+    # reference for every row, including padding and the last partial launch.
+    top_k = 1024
+    query = torch.zeros(
+        (rows, HEADS, HEAD_DIM), device="cuda", dtype=torch.float8_e4m3fn
+    )
+    cache = torch.zeros((1, 2, PAGE, 144), device="cuda", dtype=torch.uint8)
+    cache.view(-1)[V_DATA:V_SCALES] = 0x77  # two E2M1 values of 6
+    cache.view(-1)[V_SCALES:] = 0x38  # E4M3 scale 1
+    table = torch.zeros((1, 1), device="cuda", dtype=torch.int32)
+    counts = torch.arange(rows, device="cuda", dtype=torch.int32) % (PAGE + 1)
+    keys = torch.arange(top_k, device="cuda", dtype=torch.int32)
+    positions = torch.where(keys < counts[:, None], keys, -1)
+    workspace = _workspace(torch.cuda.current_device())[:workspace_bytes]
+    out = torch.full_like(query, float("nan"), dtype=torch.bfloat16)
+    lse = torch.full((rows, HEADS), float("nan"), device="cuda")
+    core_attention_nvfp4(
+        query,
+        cache,
+        positions,
+        table,
+        workspace,
+        bmm1_scale=BMM1,
+        bmm2_scale=BMM2,
+        out=out,
+        lse=lse,
+    )
+    torch.testing.assert_close(lse, counts.float().log2()[:, None].expand_as(lse))
+    assert (out == (counts > 0)[:, None, None] * 6).all()
+    assert _zeroed_head_is_zero(workspace)
+
+
 def test_trtllm_gen_sliced_cache():
     """A cache that is a view into a larger allocation (as each layer's cache is
     in vLLM) gives the same bits as a fresh one, on the trtllm-gen path and the
@@ -605,7 +644,7 @@ def _reference_lse(a, b):
 )
 @pytest.mark.parametrize("with_lengths", [False, True])
 def test_lse(case, with_lengths):
-    """``lse=`` (Cake mtp0 / sm103 prefill on 32 heads) matches the FP32 LSE; ``lengths`` only skips masked tiles."""
+    """Cake mtp0 and sm103 prefill match the FP32 reference with and without lengths."""
     target = _target_module()
     if target != "sm103":
         pytest.skip("the LSE variants are built for the sm103 mtp0 and prefill kernels")
@@ -637,6 +676,79 @@ def test_lse(case, with_lengths):
         # FP8 rounding of K and P moves the LSE by a few hundredths of a bit
         assert (got - want).abs().max() < 0.3, float((got - want).abs().max())
     assert_close(case, a, out)
+
+
+@pytest.mark.parametrize("rows,baseline", [(75, 74), (149, 148), (150, 148)])
+def test_mtp0_legacy_splits(rows, baseline):
+    """Without lengths, the 300 partial slots allow four splits through 75
+    rows and two through 150, even on a 148-SM device with only 296 resident CTAs.
+    """
+    if _target_module() != "sm103":
+        pytest.skip("sm103 mtp0 split policy")
+    a = make_inputs(decode(rows, 1, TOP_K))
+    prefix = {k: v if k == "kv_cache" else v[:baseline] for k, v in a.items()}
+    expected = _run(prefix)
+    assert torch.equal(_run(a)[:baseline], expected)
+    lse = torch.empty((rows, HEADS), device="cuda")
+    out = core_attention_nvfp4(
+        **a,
+        workspace_buffer=_workspace(torch.cuda.current_device()),
+        bmm1_scale=BMM1,
+        bmm2_scale=BMM2,
+        lse=lse,
+    )
+    assert torch.equal(out[:baseline], expected)
+
+
+def test_mtp0_length_split_rounding():
+    """Moving key 128 to a new split changes the maximum used to round FP8 probabilities."""
+    if _target_module() != "sm103":
+        pytest.skip("sm103 mtp0 length-based splits")
+    rows = 114
+    if core._sm_count(torch.cuda.current_device()) < rows:
+        pytest.skip("two length-based splits per row need at least 114 SMs")
+    lengths = torch.arange(rows, dtype=torch.int32, device="cuda") % 2 + 128
+    keys = torch.arange(TOP_K, dtype=torch.int32, device="cuda")
+    positions = torch.where(keys < lengths[:, None], keys, -1)
+    table = torch.arange(3, dtype=torch.int32, device="cuda").repeat(rows, 1)
+    query = torch.zeros((rows, HEADS, HEAD_DIM), device="cuda")
+    query[:, :, 0] = 1
+    query = query.to(torch.float8_e4m3fn)
+    cache = torch.zeros((3, 2, PAGE, 144), device="cuda", dtype=torch.uint8)
+    pages = cache.view(3, PAGE_BYTES)
+    # K[128] = -6, V[0] = -6, V[128] = 18 in channel 0. Each lies at a page start.
+    pages[2, 0], pages[2, K_SCALES] = 0x0F, 0x38
+    pages[0, V_DATA], pages[0, V_SCALES] = 0x0F, 0x38
+    pages[2, V_DATA], pages[2, V_SCALES] = 0x07, 0x44
+
+    # The last key has weight 1/3, so it cancels key 0 when present.
+    weight = (lengths > 128).float() / 3
+    denom = 128 + weight
+    expected = (-6 + 18 * weight) / denom
+    for valid in (None, lengths):
+        lse = torch.full((rows, HEADS), float("nan"), device="cuda")
+        out = core_attention_nvfp4(
+            query,
+            cache,
+            positions,
+            table,
+            _workspace(torch.cuda.current_device()),
+            bmm1_scale=math.log(3) / 6,
+            bmm2_scale=1.0,
+            lse=lse,
+            lengths=valid,
+        )
+        torch.testing.assert_close(lse, denom.log2()[:, None].expand_as(lse))
+        # In a common split E4M3 rounds 448/3 to 144. Separate splits
+        # preserve the ratio until the FP32 combine.
+        got = out[:, :, 0].float()
+        torch.testing.assert_close(
+            got,
+            expected[:, None].expand_as(got),
+            rtol=0,
+            atol=0.002 if valid is None else 1e-6,
+        )
+        assert not out[:, :, 1:].any()
 
 
 def _lse_call_inputs(a, shared):

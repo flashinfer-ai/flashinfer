@@ -17,6 +17,8 @@
 // combine kernel merges the splits' partial outputs.
 #include <cuda_bf16.h>
 
+#include <algorithm>
+
 #include "../../common.cuh"
 #include "cake_generated/attn_device.cuh"
 #include "cake_generated/combine_device.cuh"
@@ -48,13 +50,12 @@ void mtp0_run_lse(TensorView query, TensorView kv_cache, TensorView positions,
   auto* part_o = reinterpret_cast<__nv_bfloat16*>(workspace);
   auto* part_ml = reinterpret_cast<float*>(workspace + kPartOBytes);
 
-  // Number of key splits per row: the largest power of two <= 16 such that all R * splits CTAs
-  // are resident at once (two per SM) and fit in the partials. The kernel divides each row's
-  // valid keys (`lengths`, else all 2048) among them in chunks of whole 128-key tiles; a
-  // split with no keys contributes (max -inf, sum 0) to the combine, as before.
-  const int64_t resident = 2 * static_cast<int64_t>(SmCount(device));
+  // Keep the original split boundaries (and BF16 partials) without lengths.
+  // Only the length-aware path limits the grid to two CTAs per SM.
+  const int64_t limit =
+      lengths == nullptr ? kMaxUnits : std::min<int64_t>(kMaxUnits, 2 * SmCount(device));
   int splits = 16;
-  while (splits > 1 && (R * splits > kMaxUnits || R * splits > resident)) splits /= 2;
+  while (splits > 1 && R * splits > limit) splits /= 2;
   const int keys_per_split = 2048 / splits;
   const float log2e = 1.4426950408889634f;
   // The stock path's arithmetic: the K and V tiles hold the cache values / 6, and P is

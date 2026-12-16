@@ -230,8 +230,9 @@ def run_lse(
     """``mtp0`` (sm103 only) with the base-2 LSE of every (row, head) written to ``lse``
     (float32 ``[rows, 32]``; ``-inf`` for a row without keys, whose output is zero), the
     quantity decode context parallelism combines ranks with. ``lengths`` (int32 ``[rows]``,
-    optional) is each row's count of valid keys (they come first in ``positions``): the
-    kernel skips the key tiles past it, so a row of 512 keys costs about a quarter of 2048."""
+    optional) is each row's count of valid keys (they come first in ``positions``).
+    Splitting only the valid tiles can change the local maxima used to round
+    probabilities to FP8 and the partial outputs rounded to BF16."""
     _check_aligned(query, kv_cache, workspace, out)
     empty = torch.empty(0, dtype=torch.int32, device=query.device)
     module(target).run_lse(
