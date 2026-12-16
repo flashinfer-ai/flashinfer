@@ -143,9 +143,11 @@ def test_codec_table_keeps_g128_and_packs_one_byte_per_scale():
                 8,
                 unit_k // group,
             )
-            assert module.prq_metadata_shape(name, 8, 320) == (
-                8 * ((320 + group - 1) // group),
-            )
+            if group == 256:
+                with pytest.raises(ValueError, match="divisible"):
+                    module.prq_metadata_shape(name, 8, 320)
+            else:
+                assert module.prq_metadata_shape(name, 8, 320) == (8 * (320 // group),)
     assert module.dense_block_codec("prq2") == module.PRQ_DENSE_CODECS["prq2"]
     with pytest.raises(ValueError):
         module.prq_codec_name("prq2", 8)

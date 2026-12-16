@@ -46,7 +46,7 @@ def _rows_format(group):
     the default dual32, prq1_<codebook>_r{G} under the B12X_PRQ1_PRNG override."""
     from b12x._lib.prq_codec import p1_default_codebook, p1_rows_scale_format
 
-    return p1_rows_scale_format(p1_default_codebook(), False, group)
+    return p1_rows_scale_format(p1_default_codebook(), group)
 
 
 @pytest.mark.parametrize("group", [16, 32])

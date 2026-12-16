@@ -385,7 +385,6 @@ def plan_weights(
             ),
             w4a16_layout=requested_layout,
             prq2_group_size=source.prq2_group_size,
-            prq2_w2_group_size=source.prq2_w2_group_size,
             prq_codec=source.prq_codec or "p2",
             p1_codebook=source.p1_codebook or "dual32",
             prq_w2s=bool(source.prq_w2s),
@@ -836,7 +835,6 @@ def prepare_weights(
             plan=plan._impl,
             weights=weights,
             group_size=plan.source.prq2_group_size,
-            w2_group_size=plan.source.prq2_w2_group_size,
             codec=plan.source.prq_codec,
             p1_codebook=plan.source.p1_codebook or "dual32",
         )

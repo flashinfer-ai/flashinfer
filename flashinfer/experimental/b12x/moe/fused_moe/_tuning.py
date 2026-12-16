@@ -248,7 +248,6 @@ def _validate_block_moe_launch(query, config):
         _candidate_tile_fits,
         _DEFAULT_MAX_SHARED_MEM,
         _prq3_ring_max_lag,
-        _split_prq2_scale_format,
     )
     from b12x._lib.prq_codec import P3, p2_row_planes_max_stages
 
@@ -258,7 +257,6 @@ def _validate_block_moe_launch(query, config):
         2 if is_gated_moe_activation(query.activation) else 1
     )
     scale_format, p3 = _w4a16_tile_scale_format(query.w4a16_scale_format)
-    formats = _split_prq2_scale_format(scale_format)
     if p3:
         for tile_k in (tiles[0], tiles[2]):
             if tile_k not in (64, 128) or stages - 1 > _prq3_ring_max_lag(
@@ -277,9 +275,9 @@ def _validate_block_moe_launch(query, config):
                     "P2 row planes allow at most 128*4/tile_k + 1 pipeline stages "
                     "(128*4/tile_k with an odd K/64 count)"
                 )
-    for n, k, tile_k, tile_n, scale_format in (
-        (fc1_n, query.hidden_size, *tiles[:2], formats[0]),
-        (query.hidden_size, query.intermediate_size, *tiles[2:], formats[1]),
+    for n, k, tile_k, tile_n in (
+        (fc1_n, query.hidden_size, *tiles[:2]),
+        (query.hidden_size, query.intermediate_size, *tiles[2:]),
     ):
         if not _candidate_tile_fits(
             problem_n=n,
@@ -301,8 +299,8 @@ def _validate_block_moe_launch(query, config):
 
 def _w4a16_tile_scale_format(scale_format: str | None) -> tuple[str, bool]:
     """Scale format whose tile rules apply to an explicit W4A16 tile/pipeline
-    choice, and whether it is P3. P1/P3 row planes (prq1_/prq3_r128[_w2g64]) use
-    the prq2_r128[_w2g64] rules, as compile_w4a16_fused_moe maps them; P3 adds
+    choice, and whether it is P3. P1/P3 row planes (prq1_/prq3_r128) use
+    the prq2_r128 rules, as compile_w4a16_fused_moe maps them; P3 adds
     its own seed-window stage limit (_prq3_ring_max_lag)."""
     scale_format = split_p1_rows_scale_format(scale_format or "e4m3_k16")[1]
     if scale_format.startswith(("prq1_", "prq3_")):
@@ -456,7 +454,7 @@ _PRQ2_STAGED_PREFILL_TOP_K = frozenset(k for _, _, k in _PRQ2_STAGED_PREFILL_SHA
 _PRQ2_GATED_STAGED_SHAPES = frozenset(
     {
         (128, 2816, 768, 8),
-        # Gemma 4 at the true I 704 with FC2 G64.
+        # Gemma 4 at the true I 704 with G64.
         (128, 2816, 704, 8),
         (512, 2560, 640, 10),
         (384, 5120, 2304, 6),
@@ -513,21 +511,10 @@ def _validate_prq2_a4_fused(query, config) -> None:
 _PRQ_K64_SCALE_FORMATS = tuple(f for f in PRQ_ROWS_GROUPS if not f.endswith("_r128"))
 
 
-def _prq_fused_only(query) -> bool:
-    """PRQ2 A4 K tail that only the fused W4A16 loop reads: FC2 I % 128 == 64 with
-    G128 FC2 rows (a partial last G128 group)."""
-    return bool(
-        query.source_format == "prq2"
-        and query.quant_mode == "nvfp4"
-        and query.intermediate_size % 128
-        and query.w4a16_scale_format not in _PRQ_K64_SCALE_FORMATS
-    )
-
-
 def _prq_staged_only_format(query) -> bool:
-    """Only P2 with FC1 G128 can run A4 outside the fused or staged kernels."""
+    """Only P2 with G128 can run A4 outside the fused or staged kernels."""
     fmt = query.w4a16_scale_format
-    return fmt in PRQ_ROWS_GROUPS and fmt not in ("prq2_r128", "prq2_r128_w2g64")
+    return fmt in PRQ_ROWS_GROUPS and fmt != "prq2_r128"
 
 
 def _prq_staged_phases_selected(query) -> bool:
@@ -716,15 +703,14 @@ def _validate_relu2_direct_scope(query, config):
 def _w2s_backend_ok(query, config) -> bool:
     """The staged phases, the unstaged dynamic tile and the fused A4 loop map the
     block scales through T_G; the micro kernel would read |g| with the W2-s globals.
-    The unstaged dynamic tile decodes only P2 with FC1 G128 (FC2 G128 or G64)."""
+    The unstaged dynamic tile decodes only P2 with G128."""
     # getattr: validation also takes partial queries (SimpleNamespace) without W2-s.
     if not (getattr(query, "prq_w2s", False) and query.quant_mode == "nvfp4"):
         return True
     if config.backend == "w4a16":
         return True
     return config.backend == "dynamic" and bool(
-        config.nvfp4_materialize_intermediate
-        or query.w4a16_scale_format in ("prq2_r128", "prq2_r128_w2g64")
+        config.nvfp4_materialize_intermediate or query.w4a16_scale_format == "prq2_r128"
     )
 
 
@@ -741,8 +727,8 @@ def _validate_w2s_backend(query, config) -> None:
     if not _w2s_backend_ok(query, config):
         if config.backend == "dynamic":
             raise ValueError(
-                "PRQ W2-s A4 unstaged dynamic execution needs P2 with FC1 G128 and FC2 "
-                f"G128 or G64, not scale format {query.w4a16_scale_format!r}; use the "
+                "PRQ W2-s A4 unstaged dynamic execution needs P2 with G128, "
+                f"not scale format {query.w4a16_scale_format!r}; use the "
                 "staged phases or the fused W4A16 loop"
             )
         raise ValueError(
@@ -794,14 +780,6 @@ def validate_moe_decode_config(
                 "its static multiplier: unset B12X_ENABLE_DYNAMIC_DOWN_SCALE"
             )
         _validate_w2s_backend(query, config)
-        if _prq_fused_only(query) and config.backend != "w4a16":
-            # G128 FC2 with I % 128 == 64 (a partial last group): the micro,
-            # dynamic and staged kernels read whole G128 groups of K128 tiles.
-            raise ValueError(
-                "PRQ2 A4 with G128 FC2 and I % 128 == 64 runs in the fused W4A16 "
-                f"loop only (N <= {_PRQ2_A4_FUSED_MAX_TOKENS} tokens), not the "
-                f"{config.backend} kernel; use FC2 G64 for larger N"
-            )
         if (
             query.w4a16_scale_format in _PRQ_K64_SCALE_FORMATS
             and query.quant_mode == "nvfp4"

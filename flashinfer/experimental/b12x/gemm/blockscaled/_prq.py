@@ -67,18 +67,17 @@ def pack_prq2_weight(
     one per K16, P3 (``codec='prq3'``) one 12-bit seed per K4 packed as uint8
     ``[N,3K/8]`` (b12x._lib.prq_codec.pack_p3_seeds(s).view(torch.uint8)). Stored rows are retiled as
     ``[N/B, K/256, B, row_bytes]`` with row_bytes 64 (P2), 32 (P1), 96 (P3).
-    The scale shape ``[N, ceil(K/G)]`` selects the group size. G128 and G256
+    The scale shape ``[N, K/G]`` selects the group size. G128 and G256
     store full units as ``[K/256, N, 256/G]``. Smaller groups use
     ``[K/128, N, 128/G]``.
     P1 ``p1_codebook`` ("dual32", "lcg64", "knuth64"; None: dual32 or the test
     override B12X_PRQ1_PRNG) is always a codec suffix: ``'prq1_dual32'``,
     ``'prq1_g32_knuth64'``.
 
-    K needs only K % 64 == 0. With a K tail (K % 256 != 0) every block of B
+    K must be divisible by 64 and G. With a K tail (K % 256 != 0) every block of B
     rows stores its whole K256 blocks as above, then the tail as K64 units
-    ``[K%256/64, B, row_bytes/4]``. The scales are ``[N, ceil(K/G)]`` (a
-    partial last group covers the tail); the metadata stores the whole units,
-    then one partial unit ``[N, ceil((K % unit) / G)]``
+    ``[K%256/64, B, row_bytes/4]``. The scales are ``[N, K/G]``. The metadata stores the whole units,
+    then one partial unit ``[N, (K % unit) / G]``
     (b12x._lib.quant.block_codec.prq_metadata_shape). Nothing is padded.
     """
     from ._a16 import _check_tensor
@@ -107,17 +106,10 @@ def pack_prq2_weight(
     k = stored * 256 // row_bytes
     if stored * 256 % row_bytes or n % 8 or k % 64:
         raise ValueError(f"{name} dense weights require N8 and K64 alignment")
-    group = next(
-        (
-            g
-            for g in PRQ_GROUP_SIZES
-            if scales.ndim == 2 and scales.shape == (n, (k + g - 1) // g)
-        ),
-        None,
-    )
-    if group is None:
+    group = k // scales.shape[1] if scales.ndim == 2 and scales.shape[1] else 0
+    if group not in PRQ_GROUP_SIZES or k % group or scales.shape != (n, k // group):
         raise ValueError(
-            f"{name} scales must have shape [N,K/G] for G in {PRQ_GROUP_SIZES}"
+            f"{name} scales must have shape [N,K/G] with K divisible by G in {PRQ_GROUP_SIZES}"
         )
     with torch.cuda.device(seeds.device):
         if torch.cuda.is_current_stream_capturing():

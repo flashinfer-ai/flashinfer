@@ -589,9 +589,7 @@ def test_small_group_a16_decode_on_the_a4_planes(
 
     e, h, i = geometry
     if group == 128 and i % 128:
-        pytest.skip(
-            "G128 at I % 128 == 64 needs the FC2 G64 planes (covered elsewhere)"
-        )
+        pytest.skip("G128 requires I divisible by 128")
     gen = torch.Generator().manual_seed(1600 + group)
     weights = _random_p2(
         e, (1 if activation == "relu2" else 2) * i, h, i, gen, device, group

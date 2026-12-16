@@ -275,20 +275,14 @@ def test_unsuffixed_p1_dense_names_follow_the_default_codebook(monkeypatch):
 def test_moe_p1_rows_scale_formats_name_the_codebook():
     formats = prq_codec.P1_ROWS_SCALE_FORMATS
     assert formats["prq1_r128"] == ("dual32", "prq1_r128")
-    assert formats["prq1_r128_w2g64"] == ("dual32", "prq1_r128_w2g64")
     assert formats["prq1_r32"] == ("dual32", "prq1_r32")
-    assert formats["prq1_knuth64_r128_w2g64"] == ("knuth64", "prq1_r128_w2g64")
     assert formats["prq1_lcg64_r16"] == ("lcg64", "prq1_r16")
     for book in prq_codec.P1_CODEBOOKS:
         for group in (16, 32, 64, 128, 256):
-            fmt = prq_codec.p1_rows_scale_format(book, False, group)
+            fmt = prq_codec.p1_rows_scale_format(book, group)
             assert prq_codec.split_p1_rows_scale_format(fmt) == (book, f"prq1_r{group}")
-        mixed = prq_codec.p1_rows_scale_format(book, True)
-        assert formats[mixed] == (book, "prq1_r128_w2g64")
         with pytest.raises(ValueError):
-            prq_codec.p1_rows_scale_format(book, True, 32)
-        with pytest.raises(ValueError):
-            prq_codec.p1_rows_scale_format(book, False, 8)
+            prq_codec.p1_rows_scale_format(book, 8)
     assert prq_codec.split_p1_rows_scale_format("prq2_r128") == ("dual32", "prq2_r128")
     assert prq_codec.split_p1_rows_scale_format(None) == ("dual32", None)
 

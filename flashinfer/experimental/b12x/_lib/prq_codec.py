@@ -114,31 +114,26 @@ def p1_active() -> PrqCodec:
     return p1_codec(p1_default_codebook())
 
 
-# MoE row formats encode the P1 codebook and scale group. The mixed
-# r128_w2g64 layout keeps FC1 at G128 and FC2 at G64.
 _P1_ROW_PREFIXES = {
     book: "prq1" if book == "dual32" else f"prq1_{book}" for book in P1_CODEBOOKS
 }
-_ROW_GROUPS = {**{f"r{g}": g for g in PRQ_GROUP_SIZES}, "r128_w2g64": 128}
 P1_ROWS_SCALE_FORMATS = {
-    f"{prefix}_{tail}": (book, f"prq1_{tail}")
+    f"{prefix}_r{group}": (book, f"prq1_r{group}")
     for book, prefix in _P1_ROW_PREFIXES.items()
-    for tail in _ROW_GROUPS
+    for group in PRQ_GROUP_SIZES
 }
 PRQ_ROWS_GROUPS = {
-    f"{prefix}_{tail}": group
+    f"{prefix}_r{group}": group
     for prefix in (*_P1_ROW_PREFIXES.values(), "prq2", "prq3")
-    for tail, group in _ROW_GROUPS.items()
+    for group in PRQ_GROUP_SIZES
 }
 
 
-def p1_rows_scale_format(codebook: str, w2g64: bool, group_size: int = 128) -> str:
-    """MoE scale format for a P1 codebook, group, and optional G64 FC2."""
+def p1_rows_scale_format(codebook: str, group_size: int) -> str:
     p1_codec(codebook)
-    if group_size not in PRQ_GROUP_SIZES or (w2g64 and group_size != 128):
-        raise ValueError(f"no P1 row scale format for G{group_size}, w2g64={w2g64}")
-    tail = f"r{group_size}" + ("_w2g64" if w2g64 else "")
-    return f"{_P1_ROW_PREFIXES[codebook]}_{tail}"
+    if group_size not in PRQ_GROUP_SIZES:
+        raise ValueError(f"no P1 row scale format for G{group_size}")
+    return f"{_P1_ROW_PREFIXES[codebook]}_r{group_size}"
 
 
 def split_p1_rows_scale_format(scale_format: str | None) -> tuple[str, str | None]:
@@ -275,20 +270,14 @@ def decode_codes(codec: PrqCodec, seeds: torch.Tensor) -> torch.Tensor:
 def decode(
     codec: PrqCodec, seeds: torch.Tensor, scales: torch.Tensor, group_size: int
 ) -> torch.Tensor:
-    """Reference float32 weights [..., K] = E2M1(seed) * signed E4M3 scale.
-
-    ``scales`` holds ceil(K / G) groups; a partial last group covers a K tail.
-    """
+    """Reference float32 weights [..., K] = E2M1(seed) * signed E4M3 scale."""
     if group_size not in PRQ_GROUP_SIZES:
         raise ValueError(f"PRQ scale group must be one of {PRQ_GROUP_SIZES}")
     values = torch.tensor(E2M1_VALUES)[decode_codes(codec, seeds)]
     k = values.shape[-1]
-    if scales.shape[-1] != (k + group_size - 1) // group_size:
-        raise ValueError(
-            f"PRQ scales must hold ceil(K/G) = {-(-k // group_size)} groups per row"
-        )
-    expanded = scales.float().repeat_interleave(group_size, dim=-1)
-    return values * expanded[..., : values.shape[-1]]
+    if k % group_size or scales.shape[-1] != k // group_size:
+        raise ValueError("PRQ requires K divisible by G and K/G scales per row")
+    return values * scales.float().repeat_interleave(group_size, dim=-1)
 
 
 # W2-s (scale-only W2): the A4 prefill operand of a PRQ weight keeps its codes

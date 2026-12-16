@@ -130,13 +130,15 @@ def prq_metadata_shape(name: str, n: int, k: int) -> tuple:
     """Dense signed-scale metadata shape: [K/unit_k, N, unit_k/G].
 
     With a K tail (K % unit != 0, K % 64 == 0) the whole units are followed by
-    one partial unit [N, ceil((K % unit) / G)]; the metadata is then the flat
-    byte vector of N * ceil(K / G) scales (no padding).
+    one partial unit [N, (K % unit) / G]; the metadata is then the flat
+    byte vector of N * (K / G) scales (no padding).
     """
     unit_k, unit_bytes = prq_scale_unit(name)
     if k % unit_k:
         group = prq_group_size(name)
-        return (n * ((k + group - 1) // group),)
+        if k % group:
+            raise ValueError(f"PRQ requires K divisible by {group}")
+        return (n * (k // group),)
     return (k // unit_k, n, unit_bytes)
 
 

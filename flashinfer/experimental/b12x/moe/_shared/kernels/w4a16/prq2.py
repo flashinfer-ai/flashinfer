@@ -56,15 +56,14 @@ def _validate_prq2_matrix(seeds, scales, *, group_size, k_alignment=128, codec="
         raise ValueError(
             f"PRQ2 requires positive dimensions, N divisible by 16 and K by {k_alignment}"
         )
-    if group_size == 256 and k % group_size:
-        raise ValueError("PRQ G256 requires K divisible by 256")
-    # A partial last G128 group covers a K64 tail on row planes.
+    if k % group_size:
+        raise ValueError(f"PRQ G{group_size} requires K divisible by {group_size}")
     if scales.dtype != torch.float8_e4m3fn or tuple(scales.shape) != (
         e,
         n,
-        (k + group_size - 1) // group_size,
+        k // group_size,
     ):
-        raise ValueError("PRQ2 scales must be signed E4M3 [E,N,ceil(K/G)]")
+        raise ValueError("PRQ2 scales must be signed E4M3 [E,N,K/G]")
     if scales.device != seeds.device:
         raise ValueError("PRQ2 seeds and scales must share one device")
     if e4m3_has_nan(scales):
@@ -100,7 +99,6 @@ def prepare_prq2_moe_weights(
     group_size: int = 128,
     w13_layout: str = "w13",
     row_planes: bool = False,
-    w2_group_size: int | None = None,
     codec: str = "p2",
     p1_codebook: str | None = None,
     w13_weight_scale_2: torch.Tensor | None = None,
@@ -133,11 +131,6 @@ def prepare_prq2_moe_weights(
             "PRQ2 supports ReLU2 experts with w13/w31 source order, and "
             "SiLU/GELU-tanh experts with up-first (w13) FC1 rows"
         )
-    w2_group_size = group_size if w2_group_size is None else w2_group_size
-    if w2_group_size != group_size and (
-        (group_size, w2_group_size) != (128, 64) or not row_planes
-    ):
-        raise ValueError("PRQ2 FC2 G64 requires row planes with FC1 G128")
     if (
         min(hidden_size, intermediate_size, num_experts) <= 0
         or hidden_size % 128
@@ -175,7 +168,7 @@ def prepare_prq2_moe_weights(
     if row_planes:
         _validate_prq2_matrix(w13_seeds, w13_scales, group_size=group_size, codec=codec)
         _validate_prq2_matrix(
-            w2_seeds, w2_scales, group_size=w2_group_size, k_alignment=64, codec=codec
+            w2_seeds, w2_scales, group_size=group_size, k_alignment=64, codec=codec
         )
         from b12x.moe.fused_moe.weights import _aligned_prq2_a4_plane
 
@@ -191,13 +184,13 @@ def prepare_prq2_moe_weights(
         if gated:
             # Paired packing is P2 only, so the seeds are uint16 words here;
             # pack_prq2_matrix checks shapes and values of the reordered rows.
-            scale_cols = (hidden_size + group_size - 1) // group_size
+            scale_cols = hidden_size // group_size
             if w13_scales.dtype != torch.float8_e4m3fn or tuple(w13_scales.shape) != (
                 num_experts,
                 2 * intermediate_size,
                 scale_cols,
             ):
-                raise ValueError("PRQ2 scales must be signed E4M3 [E,N,ceil(K/G)]")
+                raise ValueError("PRQ2 scales must be signed E4M3 [E,N,K/G]")
             # The paired copy uses the kernel-native gate-first row order.
             i = intermediate_size
             seeds, scales = w13_seeds.view(torch.int16), w13_scales.view(torch.uint8)
@@ -210,13 +203,9 @@ def prepare_prq2_moe_weights(
     if not row_planes:
         scale_format = f"prq2_g{group_size}"
     elif p1:
-        scale_format = p1_rows_scale_format(
-            p1_codebook, w2_group_size != group_size, group_size
-        )
+        scale_format = p1_rows_scale_format(p1_codebook, group_size)
     else:
         scale_format = f"prq{codec[1:]}_r{group_size}"
-        if w2_group_size != group_size:
-            scale_format += "_w2g64"
     device = w13_seeds.device
     return PreparedW4A16MoeWeights(
         w13=q13,

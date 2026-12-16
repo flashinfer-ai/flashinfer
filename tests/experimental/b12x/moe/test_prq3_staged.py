@@ -457,17 +457,16 @@ def _require_gpu():
     return device
 
 
-def _plan(geometry, nonlinearity, w2_group=None):
+def _plan(geometry, nonlinearity, group=128):
     from b12x.moe import fused_moe as moe
 
     e, h, i = geometry
     return moe.plan_weights(
         source=moe.PackedSource(
             format="prq2",
-            prq2_group_size=128,
+            prq2_group_size=group,
             w13_layout="w13",
             prq_codec="p3",
-            prq2_w2_group_size=w2_group,
         ),
         activation=moe.ActivationSpec(
             mode="a4",
@@ -479,7 +478,7 @@ def _plan(geometry, nonlinearity, w2_group=None):
     )
 
 
-def _random_p3(e, n13, h, i, gen, device, w2_group=128):
+def _random_p3(e, n13, h, i, gen, device, group=128):
     from b12x.moe import fused_moe as moe
 
     def seeds(rows, k):
@@ -496,9 +495,9 @@ def _random_p3(e, n13, h, i, gen, device, w2_group=128):
 
     return moe.PRQ2Weights(
         w13_seeds=seeds(n13, h).view(torch.uint8),
-        w13_scales=scales(e, n13, h // 128),
+        w13_scales=scales(e, n13, h // group),
         w2_seeds=seeds(h, i).view(torch.uint8),
-        w2_scales=scales(e, h, i // w2_group),
+        w2_scales=scales(e, h, i // group),
     )
 
 
@@ -592,7 +591,7 @@ def _decoded_p3(seeds, scales):
 
 
 @pytest.mark.parametrize("tokens", [256, 512])
-def test_p3_staged_gemma4_i_704_fc2_g64(tokens):
+def test_p3_staged_gemma4_i_704_g64(tokens):
     """Gemma 4 at I 704 (phase 1 I tail, phase 2 FC2 G64 on 264-byte rows) against
     the FP32 A4 reference (the expanded NVFP4 control needs G128 and K % 128)."""
     device = _require_gpu()
@@ -604,11 +603,11 @@ def test_p3_staged_gemma4_i_704_fc2_g64(tokens):
 
     e, h, i, topk = 128, 2816, 704, 8
     gen = torch.Generator().manual_seed(7043)
-    weights = _random_p3(e, 2 * i, h, i, gen, device, w2_group=64)
+    weights = _random_p3(e, 2 * i, h, i, gen, device, group=64)
     experts = moe.prepare_weights(
-        plan=_plan((e, h, i), "gelu_tanh", w2_group=64), weights=weights
+        plan=_plan((e, h, i), "gelu_tanh", group=64), weights=weights
     )
-    assert experts.plan._impl.w4a16_scale_format == "prq3_r128_w2g64"
+    assert experts.plan._impl.w4a16_scale_format == "prq3_r64"
     x, ids, route_weights = _routes(tokens, h, e, topk, gen, device)
     x = x * 4
     _, actual = _run(experts, x, ids, route_weights)

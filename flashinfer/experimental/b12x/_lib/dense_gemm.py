@@ -2082,7 +2082,7 @@ class DenseGemmKernel:
         unit_k, unit_bytes = self.prq_unit_k, self.prq_unit_bytes
         group = self.prq_group
         full = self.prq_k // unit_k
-        partial = (self.prq_k % unit_k + group - 1) // group
+        partial = (self.prq_k % unit_k) // group
         meta = (Int64(k // unit_k) * size_n + n) * unit_bytes + (k % unit_k) // group
         if k // unit_k >= full:
             meta = (
@@ -6626,7 +6626,7 @@ class _DenseGemmLaunch:
             group = prq_group_size(self._weight_codec)
             sfb_tensor = cute.make_tensor(
                 sfb_ptr,
-                layout=cute.make_layout((self._n * ((self._k + group - 1) // group),)),
+                layout=cute.make_layout((self._n * (self._k // group),)),
             )
         elif cutlass.const_expr(self._block_fp8):
             sfa_tensor = cute.make_tensor(

@@ -77,7 +77,7 @@ class PRQGemv:
         if cutlass.const_expr(self.k % unit_k):
             full = self.k // unit_k
             if unit >= full:
-                partial = (self.k % unit_k + self.prq_group - 1) // self.prq_group
+                partial = (self.k % unit_k) // self.prq_group
                 meta = Int64(full * unit_bytes) * self.n + column * partial
         return Uint32(metadata[meta + Int64(k % unit_k // self.prq_group)])
 

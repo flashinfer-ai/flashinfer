@@ -596,140 +596,16 @@ def prq1_b_fragments(
         sfb_w[g] = (scale & Uint32(127)) * Uint32(0x01010101)
 
 
-# P1 FC2 G64 (Gemma 4 I 704): a row holds L = K/64 8-byte halves (K64 = 4 seeds =
-# one G64 scale each), so rows start only 8-byte aligned.  The windows stay
-# absolute and aligned (chunks x 16 bytes = 2 * chunks halves): row r starts at
-# half (r * L) % (2 * chunks) of its first window.  A 16-byte chunk is copied when
-# either half is inside the row (the other half may belong to a neighbor row).
-# The scales of a window (up to 2 * chunks bytes) take up to three aligned words,
-# so a slot keeps 16 scale bytes per row (PRQ1_HALF_SCALE_ROW_BYTES).
-PRQ1_HALF_SCALE_ROW_BYTES = 16
-
-
-def prq1_half_slot_bytes(chunks: int) -> int:
-    """One P1 FC2 G64 seed slot: 128 rows x chunks x 16 bytes, then 16 scale bytes per row."""
-    return 128 * 16 * chunks + 128 * PRQ1_HALF_SCALE_ROW_BYTES
-
-
 def prq1_half_max_ring(halves: int, chunks: int, slots: int) -> int:
-    """Deepest A ring for P1 FC2 G64: window w is first read at K64 slice
+    """Deepest ring for P1: window w is first read at K64 slice
     w * 2 * chunks - max_shift and is issued ring - 1 slices before that."""
     window = 2 * chunks
     max_shift = window - min(halves & -halves, window)
     return window * (slots - 1) - max_shift + 1
 
 
-@cute.jit
-def stage_prq1_seed_block_halves(
-    packed_u32: cute.Tensor,
-    signed_scales: cute.Tensor,
-    slot_base: Int32,
-    row_base: Int64,
-    halves: Int32,
-    block: Int32,
-    chunks: cutlass.Constexpr[int],
-    tid: Int32,
-):
-    """cp.async aligned window `block` of 128 P1 rows of `halves` 8-byte halves
-    (G64 scales, one per half).  (row_base * halves) % 8 must be 0 (row_base is a
-    multiple of 128).  Copies stay inside the planes: a chunk starts at or after
-    its row's window start, and a copied chunk holds a half of its row; the seed
-    plane has an even half count (rows % 128 == 0)."""
-    for i in cutlass.range_constexpr(chunks):
-        idx = tid + Int32(i * 128)
-        row = idx // Int32(chunks)
-        chunk = idx % Int32(chunks)
-        # Row-relative half of the chunk's first 8 bytes (may be -1).
-        half = (
-            block * Int32(2 * chunks)
-            + chunk * Int32(2)
-            - prq2_unit_shift(row, halves, 2 * chunks)
-        )
-        src_word = (row_base + Int64(row)) * Int64(halves * Int32(2)) + Int64(
-            half * Int32(2)
-        )
-        cp_async4_shared_global_pred(
-            slot_base + prq2_slot_offset(row, chunk, chunks),
-            get_ptr_as_int64(packed_u32, src_word),
-            (half >= Int32(-1)).to(Int32) * (half < halves).to(Int32),
-        )
-    scale_words = cute.make_tensor(
-        cute.recast_ptr(signed_scales.iterator, dtype=cutlass.Uint32),
-        cute.make_layout((1,)),
-    )
-    start = block * Int32(2 * chunks) - prq2_unit_shift(tid, halves, 2 * chunks)
-    first = cutlass.max(start, Int32(0))
-    last = cutlass.min(start + Int32(2 * chunks), halves) - Int32(1)
-    byte = (row_base + Int64(tid)) * Int64(halves) + Int64(first)
-    # Bytes from the first aligned word to the last needed scale (at most 3 + 8).
-    span = (byte & Int64(3)).to(Int32) + last - first + Int32(1)
-    word = byte >> Int64(2)
-    scale_base = (
-        slot_base + Int32(128 * 16 * chunks) + tid * Int32(PRQ1_HALF_SCALE_ROW_BYTES)
-    )
-    if last >= first:
-        cp_async_u32_shared_global(scale_base, get_ptr_as_int64(scale_words, word))
-        if span > Int32(4):
-            cp_async_u32_shared_global(
-                scale_base + Int32(4), get_ptr_as_int64(scale_words, word + Int64(1))
-            )
-        if span > Int32(8):
-            cp_async_u32_shared_global(
-                scale_base + Int32(8), get_ptr_as_int64(scale_words, word + Int64(2))
-            )
-
-
-@cute.jit
-def prq1_b_fragments_halves(
-    slots_base: Int32,
-    slots: cutlass.Constexpr[int],
-    slot_bytes: cutlass.Constexpr[int],
-    halves: Int32,
-    k64_slice: Int32,
-    chunks: cutlass.Constexpr[int],
-    warp_idx: Int32,
-    lane: Int32,
-    b_lo: cute.Tensor,
-    b_hi: cute.Tensor,
-    sfb_w: cute.Tensor,
-    codebook: cutlass.Constexpr[str],
-):
-    """P1 B fragments for stage_prq1_seed_block_halves.  K64 slice s of row r is
-    absolute half a = s + shift(r): window a // (2 * chunks), chunk (a >> 1) % chunks,
-    byte (a & 1) * 8; G64 scale group s."""
-    q = lane >> Int32(2)
-    c = lane & Int32(3)
-    odd = Uint32(0) - (c & Int32(1)).to(Uint32)
-    for g in cutlass.range_constexpr(4):
-        b_row = Int32(8) * (warp_idx * Int32(4) + Int32(g)) + q
-        shift = prq2_unit_shift(b_row, halves, 2 * chunks)
-        a = k64_slice + shift
-        window = a // Int32(2 * chunks)
-        chunk = (a >> Int32(1)) % Int32(chunks)
-        slot_base = slots_base + (window % Int32(slots)) * Int32(slot_bytes)
-        first = cutlass.max(window * Int32(2 * chunks) - shift, Int32(0))
-        scale_byte = ((b_row * halves + first) & Int32(3)) + (k64_slice - first)
-        scale = ld_shared_u8(
-            slot_base
-            + Int32(128 * 16 * chunks)
-            + b_row * Int32(PRQ1_HALF_SCALE_ROW_BYTES)
-            + scale_byte
-        ).to(Uint32)
-        seeds = (
-            slot_base
-            + prq2_slot_offset(b_row, chunk, chunks)
-            + (a & Int32(1)) * Int32(8)
-            + (c >> Int32(1)) * Int32(2)
-        )
-        b_lo[g] = prq1_fp4_word_sel(ld_shared_u16_zx(seeds), scale, odd, codebook)
-        b_hi[g] = prq1_fp4_word_sel(
-            ld_shared_u16_zx(seeds + Int32(4)), scale, odd, codebook
-        )
-        sfb_w[g] = (scale & Uint32(127)) * Uint32(0x01010101)
-
-
 # P1 row planes: rows of `halves` 8-byte halves (K64 = 4 seeds = 4 K16
-# blocks) in aligned windows of 2 * chunks halves, as stage_prq1_seed_block_halves,
+# blocks) in aligned windows of 2 * chunks halves,
 # for FC1 and FC2 (any K % 64 == 0).  A half holds 4 / g16 scale groups; a slot
 # keeps, per row, the aligned scale words that cover the window's groups
 # (prq2_small_group_row_bytes with 2 * chunks K64 units).  Rows at or past
@@ -754,7 +630,7 @@ def stage_prq1_seed_block_small_groups(
     chunks: cutlass.Constexpr[int],
     tid: Int32,
 ):
-    """stage_prq1_seed_block_halves for G = 16 * g16 and rows <
+    """Stage halves for G = 16 * g16 and rows <
     row_limit, plus the aligned scale words of row tid that hold the window's
     groups.  (row_base * halves) % (2 * chunks) and (row_base * groups) % 4 must
     be 0 (row_base a multiple of 64)."""
@@ -820,7 +696,7 @@ def prq1_b_fragments_small_groups(
     codebook: cutlass.Constexpr[str],
 ):
     """P1 B fragments for stage_prq1_seed_block_small_groups.  K64 slice s of row r
-    is absolute half a = s + shift(r) (prq1_b_fragments_halves); words c and c + 4
+    is absolute half a = s + shift(r). Words c and c + 4
     (seeds c / 2 and c / 2 + 2 of the half) take the signs of their own groups,
     and SFB holds one byte per K16 block (prq2_small_group_scales)."""
     row_bytes = prq2_small_group_row_bytes(16 * g16, 2 * chunks)

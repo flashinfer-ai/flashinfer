@@ -113,7 +113,6 @@ from ._tuning import (
     MoeDecodeQuery,
     _PRQ2_A4_FUSED_MAX_TOKENS,
     _PRQ_K64_SCALE_FORMATS,
-    _prq_fused_only,
     _prq_staged_only_format,
     _prq_staged_phases_selected,
     _PRQ2_M1_DIRECT_SHAPES,
@@ -1714,11 +1713,6 @@ def _normalize_w4a16_scale_format(scale_format: str) -> str:
         ) from exc
 
 
-_PRQ_ROWS_W2G64_SCALE_FORMATS = tuple(
-    f for f in PRQ_ROWS_GROUPS if f.endswith("_w2g64")
-)
-
-
 def _prq3_planes(
     w13: torch.Tensor, quant_mode: str, hidden: int, experts: int, rows: tuple[int, ...]
 ) -> bool:
@@ -1738,13 +1732,6 @@ def _prq2_group_size(scale_format: str) -> int:
     if scale_format in PRQ_ROWS_GROUPS:
         return PRQ_ROWS_GROUPS[scale_format]
     return int(scale_format.removeprefix("prq2_g"))
-
-
-def _prq2_w2_group_size(scale_format: str) -> int:
-    """FC2 G of a PRQ2 W2A16 scale format (64 for prq2_r128_w2g64)."""
-    if scale_format in _PRQ_ROWS_W2G64_SCALE_FORMATS:
-        return 64
-    return _prq2_group_size(scale_format)
 
 
 def _prq2_rows_scale_format(scale_format: str | None) -> bool:
@@ -3000,12 +2987,6 @@ def _prq2_a4_fused_block(query: MoeDecodeQuery) -> int | None:
     experts = int(query.num_experts)
     if tokens == 1:
         return 8
-    if _prq_fused_only(query):
-        # G128 FC2 with I % 128 == 64 (only the fused loop reads it): M8 blocks
-        # up to 128 tokens, M16 up to the loop's token limit.
-        if tokens <= _PRQ2_A4_FUSED_TOKENS[1]:
-            return 8
-        return 16 if tokens <= _PRQ2_A4_FUSED_MAX_TOKENS else None
     if _PRQ2_A4_FUSED_TOKENS[0] <= tokens <= _PRQ2_A4_FUSED_TOKENS[1]:
         # From 8 routes per expert on average (Gemma 4 N128: 128 x 8 / 128), most
         # experts need two M8 blocks; one M16 block reads their weights once
@@ -7052,7 +7033,6 @@ def plan_b12x_fp4_moe_weights(
     trellis_pair_kinds: Sequence[str] | frozenset[str] | None = None,
     intermediate_hadamard_blocks: tuple[int, int] | None = None,
     prq2_group_size: int | None = None,
-    prq2_w2_group_size: int | None = None,
     prq_codec: str = "p2",
     p1_codebook: str = "dual32",
     prq_w2s: bool = False,
@@ -7079,7 +7059,6 @@ def plan_b12x_fp4_moe_weights(
             io_dtype=str(params_dtype).removeprefix("torch."),
             w13_layout=w13_layout,
             prq2_group_size=prq2_group_size,
-            prq2_w2_group_size=prq2_w2_group_size,
         )
         for mode in modes
     )
@@ -7588,7 +7567,7 @@ def _is_prq_a4_global_block_row(alphas: torch.Tensor, num_experts: int) -> bool:
 
 
 def prepare_b12x_prq2_weights(
-    *, plan, weights, group_size, w2_group_size=None, codec="p2", p1_codebook=None
+    *, plan, weights, group_size, codec="p2", p1_codebook=None
 ) -> B12XFP4ExpertWeights:
     """Own compact PRQ2 planes through the canonical expert package."""
     from b12x.moe._shared.kernels.w4a16.prq2 import prepare_prq2_moe_weights
@@ -7604,7 +7583,6 @@ def prepare_b12x_prq2_weights(
         activation=plan.activation,
         w13_layout=plan.w13_layout,
         group_size=group_size,
-        w2_group_size=w2_group_size,
         row_planes=_prq2_rows_scale_format(plan.w4a16_scale_format),
         codec=codec,
         p1_codebook=p1_codebook,
@@ -8102,11 +8080,6 @@ def plan_tp_moe_execution(
         apply_router_weight_on_input=apply_router_weight_on_input,
         prq2_group_size=(
             _prq2_group_size(weight_plan.w4a16_scale_format)
-            if source_format == "prq2"
-            else None
-        ),
-        prq2_w2_group_size=(
-            _prq2_w2_group_size(weight_plan.w4a16_scale_format)
             if source_format == "prq2"
             else None
         ),
@@ -11808,7 +11781,6 @@ def _get_dynamic_kernel(
     nvfp4_materialize_intermediate: bool = False,
     nvfp4_inline_scales: bool = False,
     prq2: bool = False,
-    prq2_w2_g64: bool = False,
     prq1: bool = False,
     prq3: bool = False,
     prq2_group: int = 128,
@@ -11863,7 +11835,6 @@ def _get_dynamic_kernel(
     if prq2_group != 128 and (
         prq2_group not in PRQ_GROUP_SIZES
         or not prq2
-        or prq2_w2_g64
         or not nvfp4_materialize_intermediate
     ):
         raise ValueError(f"PRQ G{prq2_group} A4 requires a supported staged kernel")
@@ -11959,9 +11930,8 @@ def _get_dynamic_kernel(
         # PRQ2 reads I % 128 == 64 through separate up/gate row views instead.
         swap_ab = False
     prq2_i_tail = bool(prq2 and int(n) % 128 != 0)
-    if prq2_i_tail and not prq2_w2_g64 and prq2_group == 128:
-        # G32/G16 FC2 reads I % 128 == 64 as K64 units (set_prq2_small_groups).
-        raise ValueError("PRQ2 A4 with I % 128 != 0 requires the FC2 G64 scales")
+    if prq2 and (int(k) % prq2_group or int(n) % prq2_group):
+        raise ValueError(f"PRQ requires H and I divisible by {prq2_group}")
     dynamic_down_n = align_up(n, 32) if quant_mode == "nvfp4" and n % 32 == 16 else n
 
     # The key is also the program's compile spec, so every element is spelled
@@ -12016,7 +11986,6 @@ def _get_dynamic_kernel(
         *(("prq1_p1", str(p1_codebook)) if prq1 else ()),
         *(("prq3_p3",) if prq3 else ()),
         *((f"prq2_small_g{int(prq2_group)}",) if prq2_group != 128 else ()),
-        *(("prq2_w2g64",) if prq2_w2_g64 else ()),
         *(("prq2_i_tail",) if prq2_i_tail else ()),
         *(("nvfp4_inline_scales_v2",) if nvfp4_inline_scales else ()),
         *(("w4a8_csf_inline",) if w4a8_csf_inline else ()),
@@ -12059,8 +12028,6 @@ def _get_dynamic_kernel(
         kernel_kwargs["fp32_atomic_output"] = True
     if prq2:
         kernel_kwargs["prq2"] = True
-    if prq2_w2_g64:
-        kernel_kwargs["prq2_w2_g64"] = True
     if prq2_i_tail:
         kernel_kwargs["prq2_i_tail"] = True
     if prq_w2s and not materialize_intermediate:
@@ -12141,8 +12108,6 @@ def _get_dynamic_kernel(
             if (int(n) * (int(k) // 128)) % 4:
                 raise ValueError("the PRQ2 I tail needs I * H / 128 divisible by 4")
             kernel.materialized_phase1_kernel.set_prq2_i_tail(int(n))
-        if prq2_w2_g64:
-            kernel.materialized_phase2_kernel.set_prq2_fc2_g64(int(n) // 64)
         if prq2_group != 128 and prq3:
             # P3 G32/G16 scales (prq_staging.prq3_b_fragments_small_groups), after
             # set_prq3 and the I tail.
@@ -12771,20 +12736,10 @@ def _launch_dynamic_flat(
         )
         if w13_groups and int(k) % w13_groups == 0:
             prq2_group = int(k) // w13_groups
-    # PRQ2 FC2 G64 (prq2_r128_w2g64): the down scales hold I / 64 groups per row.
-    prq2_w2_g64 = bool(
-        prq2
-        and prq2_group == 128
-        and int(n) % 64 == 0
-        and int(n) // 64 != (int(n) + 127) // 128
-        and down_sf.numel() * down_sf.element_size() >= int(E) * int(k) * (int(n) // 64)
-    )
-    if prq2 and int(n) % 128 and not prq2_w2_g64 and prq2_group == 128:
-        raise ValueError(
-            "PRQ2 A4 with I % 128 != 0 requires the FC2 G64 scales "
-            f"(down scale bytes {down_sf.numel() * down_sf.element_size()}, "
-            f"E {int(E)}, H {int(k)}, I {int(n)}, shape {tuple(down_sf.shape)})"
-        )
+        if down_sf.numel() * down_sf.element_size() * prq2_group != int(E) * int(
+            k
+        ) * int(n):
+            raise ValueError("PRQ requires the same scale group for both projections")
     # Do not enlarge this grid beyond the measured resident count: the fused
     # kernel has a resident-grid barrier, so over-launching would deadlock.
     compiled, mac = _get_dynamic_kernel(
@@ -12804,7 +12759,6 @@ def _launch_dynamic_flat(
         nvfp4_materialize_intermediate=nvfp4_materialize_intermediate,
         nvfp4_inline_scales=nvfp4_inline_scales,
         prq2=prq2,
-        prq2_w2_g64=prq2_w2_g64,
         prq1=prq1,
         prq3=prq3,
         p1_codebook=p1_codebook,

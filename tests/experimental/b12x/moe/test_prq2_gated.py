@@ -52,38 +52,6 @@ def _expand(seeds, scales):
     return torch.cat([p for p, _ in parts]), torch.cat([s for _, s in parts])
 
 
-def pad_prq2_intermediate(w13_seeds, w13_scales, w2_seeds, w2_scales, padded):
-    """Pad a gated PRQ2 expert set from I to ``padded`` rows (offline only).
-
-    New FC1 rows get zero scales, so their up and gate outputs are exactly zero
-    and the activation output is zero. New FC2 columns read only these zeros.
-    """
-    e, two_i, h8 = w13_seeds.shape
-    i = two_i // 2
-    pad = padded - i
-    if pad < 0 or padded % 128 or i % 16:
-        raise ValueError("padding must reach a multiple of 128 from I divisible by 16")
-
-    def rows(seeds, scales):
-        seeds = torch.cat([seeds, seeds.new_zeros(e, pad, h8)], 1)
-        scales = torch.cat([scales, scales.new_zeros(e, pad, scales.shape[2])], 1)
-        return seeds, scales
-
-    up_seeds, up_scales = rows(w13_seeds[:, :i], w13_scales[:, :i])
-    gate_seeds, gate_scales = rows(w13_seeds[:, i:], w13_scales[:, i:])
-    k8 = padded // 8
-    down_seeds = w2_seeds.new_zeros(e, w2_seeds.shape[1], k8)
-    down_seeds[..., : w2_seeds.shape[2]] = w2_seeds
-    down_scales = w2_scales.new_zeros(e, w2_scales.shape[1], padded // 128)
-    down_scales[..., : w2_scales.shape[2]] = w2_scales
-    return (
-        torch.cat([up_seeds, gate_seeds], 1),
-        torch.cat([up_scales, gate_scales], 1),
-        down_seeds,
-        down_scales,
-    )
-
-
 def _reference(x, ids, probs, w13_seeds, w13_scales, w2_seeds, w2_scales, activation):
     """FP32 routed gated MoE with dequantized PRQ2 weights and BF16 inputs."""
     from tests.experimental.b12x.moe.test_prq2 import decode
@@ -393,34 +361,6 @@ def test_gelu_tanh_matches_fp32_reference(backend, tokens):
     # The A4 activation quantization alone gives about 0.15 to 0.2 here.
     assert errors["gelu_tanh"] < 0.3
     assert errors["gelu_tanh"] < 0.8 * errors["silu"]
-
-
-def test_gemma4_padding_preserves_unpadded_math():
-    """Zero-scale padding of I=704 to 768 keeps the FP32 reference unchanged."""
-    e, h, i, topk = 4, 256, 704, 2
-    from tests.experimental.b12x.moe.test_prq2 import raw_weights
-
-    up_seed, up_scale = raw_weights(e, 2 * i, h, 128)
-    full_down_seed, down_scale = raw_weights(e, h, 768, 128)
-    # An I=704 FC2 checkpoint keeps a partial last G128 group (6 scale groups).
-    down_seed = full_down_seed[..., : i // 8].contiguous()
-    padded = pad_prq2_intermediate(up_seed, up_scale, down_seed, down_scale, 768)
-    assert padded[0].shape == (e, 2 * 768, h // 8) and padded[2].shape == (e, h, 96)
-    x = torch.randn(3, h).bfloat16()
-    ids = torch.tensor([[0, 1], [2, 3], [1, 2]], dtype=torch.int32)
-    probs = torch.full((3, topk), 0.5)
-    from tests.experimental.b12x.moe.test_prq2 import decode
-
-    w13 = decode(up_seed, up_scale, 128).float()
-    w2 = decode(full_down_seed, down_scale, 128).float()[..., :i]
-    want = torch.zeros(3, h)
-    for slot in range(topk):
-        expert = ids[:, slot].long()
-        fc1 = torch.einsum("tk,tnk->tn", x.float(), w13[expert])
-        inter = (torch.nn.functional.silu(fc1[:, i:]) * fc1[:, :i]).bfloat16().float()
-        want += probs[:, slot, None] * torch.einsum("tn,thn->th", inter, w2[expert])
-    got = _reference(x, ids, probs, *padded, "silu")
-    torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-5)
 
 
 @pytest.mark.parametrize(
