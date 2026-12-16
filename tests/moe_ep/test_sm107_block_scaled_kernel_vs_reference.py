@@ -521,11 +521,10 @@ def test_sm107_knob_cache_and_candidates(monkeypatch, tmp_path):
     large = pkg.default_knobs(1024, quant_kind="nvfp4")
     assert small["mma_tiler_mnk"] == (256, 128, 256)
     assert large["mma_tiler_mnk"] == (256, 256, 256)
-    assert pkg.default_knobs(4096, quant_kind="mxfp8_e4m3")["mma_tiler_mnk"] == (
-        256,
-        256,
-        128,
-    )
+    for kind in ("mxfp8_e4m3", "mxfp8_e5m2"):
+        for tokens, tile_n in ((512, 128), (1024, 256), (4096, 256)):
+            heuristic = pkg.default_knobs(tokens, quant_kind=kind)
+            assert heuristic["mma_tiler_mnk"] == (256, tile_n, 128)
     for profile in (small, large):
         assert profile["fallback_cluster_shape_mn"] == (2, 1)
         assert profile["schedule_policy"] == ("phase_interleave", None)
