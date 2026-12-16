@@ -305,6 +305,17 @@ class _PrimsTSCandidateKernelBase:
             **cluster,
         )
 
+    def _acc_pipeline_config(self, producer, stream_threads, layout):
+        """UMMA->math accumulator ring; MMA-owned scales may add producer arrivals."""
+        return PipelineConfig.create_umma_async_pipeline_cfg(
+            num_stages=self.cfg.accumulator_stages_per_bank,
+            producer_group=producer,
+            consumer_group=pipeline.CooperativeGroup(
+                pipeline.Agent.Thread, stream_threads
+            ),
+            cta_layout_vmnk=layout,
+        )
+
     def _scale_pipeline_config(self, stream_threads, layout):
         """CTA-local TMA->async K-scale ring (used when ``k_scale_load_role='load'``)."""
         cfg = self.cfg
@@ -1004,13 +1015,8 @@ class _PrimsTSCandidateKernelBase:
         scores = []
         for bank in cutlass.range_constexpr(cfg.accumulator_banks):
             for stream in cutlass.range_constexpr(cfg.epi_wg_kv):
-                acc_cfg = PipelineConfig.create_umma_async_pipeline_cfg(
-                    num_stages=cfg.accumulator_stages_per_bank,
-                    producer_group=single_thread_group,
-                    consumer_group=pipeline.CooperativeGroup(
-                        pipeline.Agent.Thread, stream_threads
-                    ),
-                    cta_layout_vmnk=vmnk,
+                acc_cfg = self._acc_pipeline_config(
+                    single_thread_group, stream_threads, vmnk
                 )
                 sf_k.append(
                     self._make_scale_resource(

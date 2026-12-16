@@ -63,7 +63,8 @@ class SmemGatheredSfKResource(SmemSfKResource):
     @cute.jit
     def load_scale(self, stage_info: StageInfo, *, page, block: Constexpr[int] = 0):
         # The key acquire orders the exact draw positions before the MMA warp
-        # reads them. Track scale copies on the accumulator's full barrier.
+        # reads them. Each lane's copies count toward the accumulator's full
+        # barrier, so math cannot read a scale before it lands.
         lane = cute.arch.lane_idx()
         group = Int32(stage_info.work_tile.tile_idx[0])
         stage = self._stage(stage_info, Float32, block)
@@ -73,7 +74,7 @@ class SmemGatheredSfKResource(SmemSfKResource):
             prims.cp_async_shared_global(
                 stage.data_ptr(row), self.scales.iterator + physical, 4, "ca"
             )
-        prims.cp_async_mbarrier_arrive(stage_info.barrier)
+        prims.cp_async_mbarrier_arrive(stage_info.barrier, noinc=True)
 
     @producer_work
     @cute.jit

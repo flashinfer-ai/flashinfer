@@ -160,6 +160,13 @@ class PrefillSampleKernel(PrimsTSFP8MQASelectiveLogitsKernel):
             producer_op=pipeline.PipelineOp.AsyncThread,
         )
 
+    def _acc_pipeline_config(self, producer, stream_threads, layout):
+        if not self.cfg.uses_separate_scale_pipeline:
+            # One scale load per stage (mma_m == tile_kv): each MMA-warp lane
+            # adds one arrival once its copies land.
+            producer = pipeline.CooperativeGroup(pipeline.Agent.Thread, 1 + WARP_SIZE)
+        return super()._acc_pipeline_config(producer, stream_threads, layout)
+
     def _scale_pipeline_config(self, stream_threads, layout):
         return PipelineConfig.create_async_async_pipeline_cfg(
             num_stages=self.cfg.scale_stages_per_bank,
