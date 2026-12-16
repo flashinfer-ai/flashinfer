@@ -488,7 +488,7 @@ class _CublasltGemmRunner(TunableRunner):
         inputs: List[torch.Tensor],
         profile: OptimizationProfile,
     ) -> List[tuple]:
-        return self._get_algos_and_identities(inputs)[0]
+        return self._get_algos(inputs)
 
 
 @functools.cache
