@@ -20,6 +20,10 @@ WORKFLOWS = Path(__file__).resolve().parents[3] / ".github/workflows"
 REPO = "flashinfer-ai/flashinfer"
 HEAD, MERGE, BASE, TREE = (character * 40 for character in "1234")
 
+requires_posix_bash = pytest.mark.skipif(
+    sys.platform == "win32", reason="runs bash steps of the CI workflows"
+)
+
 
 def workflow(name):
     return yaml.safe_load((WORKFLOWS / name).read_text())
@@ -82,6 +86,7 @@ def test_runner_jobs_depend_on_trusted_admission_and_source():
         )
 
 
+@requires_posix_bash
 @pytest.mark.parametrize("job", ["test", "spec-lint"])
 def test_cleanup_removes_only_containers_mounted_to_this_workspace(tmp_path, job):
     workspace = tmp_path / "checkout"
@@ -217,6 +222,7 @@ print(subprocess.check_output(["jq", "-c", sys.argv[sys.argv.index("--jq") + 1]]
     return check
 
 
+@requires_posix_bash
 def test_summary_identifies_lint_failure_when_tests_pass(check_results):
     summary = check_results(
         [("CPU Unittest", "success"), ("Targeted Unittest (H100)", "success")]
@@ -239,10 +245,12 @@ def test_summary_identifies_lint_failure_when_tests_pass(check_results):
         )
 
 
+@requires_posix_bash
 def test_summary_reports_lint_without_test_lanes(check_results):
     assert "Provider spec lint: 1 failure" in check_results([])
 
 
+@requires_posix_bash
 @pytest.mark.parametrize("aggregate", ["success", "failure"])
 def test_diagnostics_unavailable_does_not_change_required_verdict(
     check_results, aggregate
@@ -681,6 +689,7 @@ def test_partial_rerun_uses_latest_authorized_source_without_caching_while_activ
     assert history.source(run_record(result="success", attempt=2)) == SOURCE
 
 
+@requires_posix_bash
 @pytest.mark.parametrize(
     "ref,expected",
     [("refs/heads/main", 0), ("refs/heads/feature", 1), ("refs/tags/main", 1)],

@@ -20,7 +20,8 @@ All shapes are symbolic, so the kernels are keyed only by flags. Shipped: the
 state layouts of ``recurrent_kda(backend="cute-dsl")`` and
 ``RecurrentKDAPrefillWrapper`` (pooled state with indices, plain in/out state,
 no state), with and without prefix-cache checkpoints, both state dtypes and
-both beta layouts, for the default route and gate lower bound -5.
+both beta layouts, for the default route. The gate lower bound is a runtime
+argument, so one kernel serves every bound.
 """
 
 import itertools
@@ -28,7 +29,6 @@ import itertools
 from ..jit.cute_dsl_aot import CuteDslAOTOperation
 
 _ARCHS = frozenset({"sm100a", "sm103a"})
-_GATE_LOWER_BOUNDS = (-5.0,)
 # (has_state_in, has_state_out, has_state_indices)
 _STATE_LAYOUTS = (
     (True, True, True),
@@ -49,20 +49,18 @@ def _configs(arch: str) -> dict:
     for state_dtype, (s_in, s_out, s_idx), (
         ckpt,
         ckpt_idx,
-    ), strided, lb in itertools.product(
+    ), strided in itertools.product(
         ("Float32", "BFloat16"),
         _STATE_LAYOUTS,
         _CHECKPOINTS,
         (False, True),
-        _GATE_LOWER_BOUNDS,
     ):
-        config = (state_dtype, s_in, s_out, ckpt, s_idx, ckpt_idx, strided, lb)
+        config = (state_dtype, s_in, s_out, ckpt, s_idx, ckpt_idx, strided)
         name = _unified_kernel_name(
             cutlass.BFloat16,
             getattr(cutlass, state_dtype),
             cutlass.BFloat16,
             True,
-            lb,
             s_in,
             s_out,
             ckpt,
@@ -84,13 +82,12 @@ def make_kda_spec(config):
     from ..jit.cute_dsl_core import JitSpecCuteDsl
     from . import kda_chunked_bt16
 
-    state_dtype, s_in, s_out, ckpt, s_idx, ckpt_idx, strided, lb = config
+    state_dtype, s_in, s_out, ckpt, s_idx, ckpt_idx, strided = config
     name, compile_fn = kda_chunked_bt16._unified_spec_args(
         cutlass.BFloat16,
         getattr(cutlass, state_dtype),
         cutlass.BFloat16,
         True,
-        lb,
         s_in,
         s_out,
         ckpt,

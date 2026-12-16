@@ -470,6 +470,14 @@ tactic (default 10; some operations set their own through
 noisy but does not make near-ties reproducible. It is not part of the cache
 identity either, so set it before tuning into a fresh file.
 
+TensorRT-LLM-gen MoE operations spend most of their tuning time running the
+kernels being measured. They therefore use one untimed warmup per tactic
+(``TuningConfig.profile_warmup``) instead of three, and stop sampling early
+(``TuningConfig.early_stop_ratio``): after three samples, a tactic whose median
+is more than 1.1 times the fastest time measured so far for the same shape
+reports that median and skips its remaining samples. Tactics within that
+margin always receive the full sample budget.
+
 To keep compilation out of tuning, run the workload once with autotuning off
 before entering ``autotune(True)``, so that each operation's modules are compiled
 and loaded first (each tactic's own kernels still load in its untimed warmup

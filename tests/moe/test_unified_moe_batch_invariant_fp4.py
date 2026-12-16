@@ -5,7 +5,7 @@ W4A4 classes ``moe.nvfp4.<act>`` and the static-intermediate class) and MXFP4 x 
 typed activation.
 
 The tests are bit comparisons against the class composed from its own pieces (the routing on the CPU, the pair's quantizer
-class reference, the dense batch-invariant ``mm_fp4`` per expert at the part's instruction class, the CPU chains on the SFU
+class reference, a dense FP32-output FP4 GEMM per expert at the part's instruction class, the CPU chains on the SFU
 tables, the CPU combine): the layer for every activation, the swapped decode body at every token tile, the two packings and
 the pre-quantized pack forms, the three routing input modes, batch / permutation / sub-batch invariance, every tactic, the
 error contract, dropped slots; the NVFP4 pair also its fused quantizers, the static class, the per-tensor pack and the long-K
@@ -56,6 +56,7 @@ from flashinfer.tllm_enums import RoutingMethodType
 
 # the activations the suite covers (every typed activation of the layer, the parameterised ones once more with scalars that
 # move every branch): the bf16 backend's list, each its own class of either pair
+from tests.gemm.blockscaled_reference import dense_blockscaled_reference
 from tests.moe.test_unified_moe_batch_invariant import (  # noqa: E402
     ACTIVATION_IDS,
     ACTIVATIONS,
@@ -1073,24 +1074,6 @@ def _reference_route(logits: torch.Tensor, k: int, method):
     return R.route_cpu(logits.cpu(), k, S.METHOD_OF_FLASHINFER[method])
 
 
-def _dense_fp4(pair, a4, sf, w, wsf, in_fmt):
-    """The dense batch-invariant fp4 GEMM (``mm_fp4``'s class of the pair, the instruction class pinned) with the fp32 output
-    (a unit alpha for NVFP4): the raw accumulators of the class."""
-    from flashinfer.gemm.batch_invariant.api import mm_fp4_batch_invariant
-
-    return mm_fp4_batch_invariant(
-        a4,
-        w.t(),
-        sf,
-        wsf,
-        torch.ones(1, device=a4.device) if pair.scaled else None,
-        torch.float32,
-        block_size=pair.block,
-        use_nvfp4=pair.scaled,
-        in_fmt=in_fmt,
-    )
-
-
 def _quantized(x: torch.Tensor, check: bool = True, pair=NVFP4):
     """The pair's quantization of the activations on the device (``(x4, sf, pts)``, ``pts`` None for the MX pair), checked
     against the quantizer class's reference (and, for MX, the public ``mxfp4_quantize(..., batch_invariant=True)`` entry)."""
@@ -1136,9 +1119,9 @@ def _quantized(x: torch.Tensor, check: bool = True, pair=NVFP4):
 
 def _reference_ffn(x_q, ids, weights, W: MoEWeightsFp4, act, in_fmts, gs_inv=None):
     """The class composed from its own pieces, independently of the fused op: the (given) quantized rows, per expert the dense
-    batch-invariant ``mm_fp4`` of the pair on the expert's rows (the instruction class pinned, fp32), the CPU GEMM1 chain of the
+    FP4 GEMM of the pair on the expert's rows (the instruction class pinned, fp32), the CPU GEMM1 chain of the
     activation (the W4A4 chain with the row scale, or the bf16 chain on the raw MX accumulators), the quantizer class's reference
-    on the bf16 intermediate rows, ``mm_fp4`` per expert for GEMM2 with the CPU GEMM2 chain, the CPU slot-order combine. Bit for
+    on the bf16 intermediate rows, the same dense GEMM per expert for GEMM2 with the CPU GEMM2 chain, the CPU slot-order combine. Bit for
     bit what the fused op must produce."""
     from flashinfer.fused_moe.batch_invariant import reference as R
     from flashinfer.fused_moe.batch_invariant.blocks.epilogue import GROUP
@@ -1171,13 +1154,12 @@ def _reference_ffn(x_q, ids, weights, W: MoEWeightsFp4, act, in_fmts, gs_inv=Non
         if tok.numel() == 0:
             continue
         rows = tok.to(dev)
-        acc1 = _dense_fp4(
-            pair,
+        acc1 = dense_blockscaled_reference(
             x4[rows].contiguous(),
+            W.w1[e].t(),
             _swizzle(pair, sf_rows[tok], tok.numel(), H).to(dev),
-            W.w1[e],
             W.w1_sf[e],
-            in_fmts[0],
+            in_fmt=in_fmts[0],
         ).cpu()
         if act.gated:
             u = acc1.view(-1, I // GROUP, 2, GROUP)[:, :, 0, :].reshape(-1, I)
@@ -1198,8 +1180,12 @@ def _reference_ffn(x_q, ids, weights, W: MoEWeightsFp4, act, in_fmts, gs_inv=Non
                 else RM.mx_act_cpu(acc1, act.act, act.params)
             )
             a4, a_sf, _ = quantize_mx_reference(a, MX_FORMAT, DEFAULT_RULE, "128x4")
-        acc2 = _dense_fp4(
-            pair, a4.to(dev), a_sf.reshape(-1).to(dev), W.w2[e], W.w2_sf[e], in_fmts[1]
+        acc2 = dense_blockscaled_reference(
+            a4.to(dev),
+            W.w2[e].t(),
+            a_sf.reshape(-1).to(dev),
+            W.w2_sf[e],
+            in_fmt=in_fmts[1],
         ).cpu()
         if pair.scaled:
             y[tok, slot] = RQ.w4a4_gemm2_cpu(
@@ -1248,8 +1234,8 @@ def test_prepared_weights_are_the_quantizer_class():
 @pytest.mark.parametrize("act", ACTIVATIONS, ids=ACTIVATION_IDS)
 def test_layer_matches_the_class_composition(pair, act):
     """The layer (from logits, bf16 activations) == the class's routing on the CPU, the pair's quantization (== the quantizer's
-    reference), the dense batch-invariant ``mm_fp4`` per expert with the CPU chain of the activation, the quantizer's reference
-    on the intermediate, ``mm_fp4`` + the CPU GEMM2 chain, the CPU combine: bit for bit, for every activation of the layer, at
+    reference), a dense FP32-output FP4 GEMM per expert with the CPU chain of the activation, the quantizer's reference
+    on the intermediate, the dense GEMM with the CPU GEMM2 chain, the CPU combine: bit for bit, for every activation of the layer, at
     the instruction class the part runs."""
     from flashinfer.fused_moe.batch_invariant.spec import activation_of
 
@@ -1272,7 +1258,7 @@ def test_layer_matches_the_class_composition(pair, act):
 def test_swapped_body_equals_the_dense_class_per_expert_at_every_token_tile(pair):
     """The swapped decode body (weights on the MMA's M side, the dense packing's token rows as a narrow N tile, their scale
     factors gathered from the padded positions): at every token tile (8 / 16 / 32) its fp32 accumulators == the dense
-    batch-invariant ``mm_fp4`` of the pair on the group's rows per expert, and the GEMM1 chains (the gated chain, the ungated
+    FP4 GEMM of the pair on the group's rows per expert, and the GEMM1 chains (the gated chain, the ungated
     smoke chain, the NVFP4 per-column token scale) and the GEMM2 chain == the CPU chains of those accumulators. Groups spanning
     several token tiles (uneven loads), one-row groups (T = 1), empty groups, E = 256, N not a multiple of 128; rows past the
     live rows are never stored; a swapped record needs the dense packing."""
@@ -1341,13 +1327,12 @@ def test_swapped_body_equals_the_dense_class_per_expert_at_every_token_tile(pair
         for e, c in enumerate(counts):
             if c:
                 rows = tok[off[e] : off[e + 1]]
-                ref32[off[e] : off[e + 1]] = _dense_fp4(
-                    pair,
+                ref32[off[e] : off[e + 1]] = dense_blockscaled_reference(
                     x4[rows.cuda()].contiguous(),
+                    W.w1[e].t(),
                     _swizzle(pair, sf_rows[rows], rows.numel(), K).cuda(),
-                    W.w1[e],
                     W.w1_sf[e],
-                    in1,
+                    in_fmt=in1,
                 ).cpu()
                 if pair.scaled:
                     alpha_rows[off[e] : off[e + 1]] = W.w1_alpha[e].item()

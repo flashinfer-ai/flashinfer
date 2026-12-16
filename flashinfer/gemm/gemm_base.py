@@ -16,6 +16,7 @@ limitations under the License.
 
 import functools
 from collections import Counter, OrderedDict
+from contextlib import nullcontext
 from contextvars import ContextVar
 import logging
 import os
@@ -252,6 +253,7 @@ _CUBLASLT_TACTIC_REMATERIALIZED: "Counter[tuple]" = Counter()
 _CUBLASLT_REMATERIALIZE_WARNED: set = set()
 _CUBLASLT_ALGO_FORMAT = "8Q"
 _CUBLASLT_ALGO_CACHE_MAX = 256
+_CUBLASLT_ALGO_IDENTITY_FIELDS = 10
 
 
 class _CublasltAlgoCache:
@@ -264,20 +266,22 @@ class _CublasltAlgoCache:
     """
 
     def __init__(self, max_entries: int = _CUBLASLT_ALGO_CACHE_MAX):
-        self._entries: "OrderedDict[tuple, List[tuple]]" = OrderedDict()
+        self._entries: "OrderedDict[tuple, tuple[List[tuple], dict]]" = OrderedDict()
         self._lock = threading.Lock()
         self._max_entries = max_entries
 
-    def get(self, key: tuple) -> Optional[List[tuple]]:
+    def get(self, key: tuple) -> Optional[tuple[List[tuple], dict]]:
         with self._lock:
             cached = self._entries.get(key)
             if cached is not None:
                 self._entries.move_to_end(key)
             return cached
 
-    def put(self, key: tuple, tactics: List[tuple]) -> None:
+    def put(self, key: tuple, tactics: List[tuple], identities=None) -> None:
         with self._lock:
-            self._entries[key] = tactics
+            # Publish descriptors and identities as one immutable snapshot.
+            identity_map = identities or {}
+            self._entries[key] = (tactics, identity_map)
             if len(self._entries) > self._max_entries:
                 self._entries.popitem(last=False)
 
@@ -407,14 +411,18 @@ def get_gemm_module():
             def validate_tactic(self, inputs: List[torch.Tensor], tactic) -> bool:
                 return tactic == -1 or _is_cublaslt_algo_tactic(tactic)
 
-            def _get_algos(self, inputs) -> List[tuple]:
-                # Enumerate at the bucketed M that keys the tuned tactic, so the
-                # candidates are the same for every M of the bucket.
+            def _get_algos_and_identities(
+                self, inputs, *, algo_m=None
+            ) -> tuple[List[tuple], dict]:
+                # Keep the descriptor/identity snapshot local to this lookup: a
+                # runner can be shared across problems and serving threads.
+                # Map either the runtime M or the winner's profile M to
+                # the same bucket used to enumerate its tuned tactics.
                 a, b, scale_a, scale_b, out, workspace_buffer = inputs[:6]
                 bias = self._bias(inputs)
                 bucket_m = AutoTuner.get().get_effective_map_to_tuning_buckets(
                     _FP8_GEMM_SM100_TUNING_CONFIG
-                )(a.shape[-2])
+                )(a.shape[-2] if algo_m is None else algo_m)
                 key = (
                     _cublaslt_device_key(a.device),
                     a.shape[0],
@@ -430,6 +438,11 @@ def get_gemm_module():
                 cached = algo_cache.get(key)
                 if cached is not None:
                     return cached
+                identity_buf = torch.empty(
+                    _CUBLASLT_MAX_ALGOS * _CUBLASLT_ALGO_IDENTITY_FIELDS,
+                    dtype=torch.int64,
+                    device="cpu",
+                )
                 algo_buf = torch.empty(
                     _CUBLASLT_MAX_ALGOS * _CUBLASLT_ALGO_BYTES,
                     dtype=torch.uint8,
@@ -443,19 +456,100 @@ def get_gemm_module():
                     scale_b,
                     workspace_buffer,
                     algo_buf,
+                    identity_buf,
                     bucket_m,
                     bias,
                 )
+                if count < 0:
+                    raise RuntimeError(
+                        f"cuBLASLt FP8 algorithm attribute {-count - 1001} is unavailable"
+                    )
                 tactics = _cublaslt_algos_to_tactics(algo_buf, count)
-                algo_cache.put(key, tactics)
-                return tactics
+                identities = (
+                    identity_buf[: count * _CUBLASLT_ALGO_IDENTITY_FIELDS]
+                    .view(-1, _CUBLASLT_ALGO_IDENTITY_FIELDS)
+                    .tolist()
+                )
+                unique_tactics = []
+                identity_cache = {}
+                seen_identities = set()
+                for descriptor, identity in zip(tactics, identities, strict=True):
+                    identity = tuple(identity)
+                    if identity in seen_identities:
+                        continue
+                    seen_identities.add(identity)
+                    unique_tactics.append(descriptor)
+                    identity_cache[descriptor] = identity
+                algo_cache.put(key, unique_tactics, identity_cache)
+                return unique_tactics, identity_cache
+
+            def _get_algos(self, inputs) -> List[tuple]:
+                return self._get_algos_and_identities(inputs)[0]
+
+            def get_tactic_identity(self, inputs, tactic, *, algo_m=None):
+                if tactic == -1 or not _is_cublaslt_algo_tactic(tactic):
+                    return tactic
+                _, identity_cache = self._get_algos_and_identities(
+                    inputs, algo_m=algo_m
+                )
+                if tactic in identity_cache:
+                    return ("cublasLt", identity_cache[tactic])
+                identity_buf = torch.empty(
+                    _CUBLASLT_ALGO_IDENTITY_FIELDS, dtype=torch.int64, device="cpu"
+                )
+                status = module.bmm_fp8_get_algo_identity(
+                    _cublaslt_algo_tensor(tactic),
+                    identity_buf,
+                    inputs[5].numel() * inputs[5].element_size(),
+                )
+                if status < 0:
+                    raise RuntimeError(
+                        f"cuBLASLt FP8 algorithm attribute {-status - 1001} is unavailable"
+                    )
+                return ("cublasLt", tuple(identity_buf.tolist()))
+
+            def can_resolve_tactic(self, inputs, tactic):
+                return not torch.cuda.is_current_stream_capturing()
+
+            def _local_descriptor(self, inputs, identity, *, algo_m=None):
+                _, identity_cache = self._get_algos_and_identities(
+                    inputs, algo_m=algo_m
+                )
+                for descriptor, candidate_identity in identity_cache.items():
+                    if candidate_identity == identity:
+                        return descriptor
+                raise ValueError("Persisted cuBLASLt FP8 tactic is unavailable")
+
+            def resolve_tactic(self, inputs, tactic):
+                if tactic == -1:
+                    return tactic
+                if _is_cublaslt_algo_tactic(tactic):
+                    return self._local_descriptor(
+                        inputs, self.get_tactic_identity(inputs, tactic)[1]
+                    )
+                return self._local_descriptor(inputs, tuple(tactic))
+
+            def resolve_tactic_for_profile(self, inputs, tactic, profile):
+                if profile is None:
+                    return self.resolve_tactic(inputs, tactic)
+                if tactic == -1:
+                    return tactic
+                # The winner key belongs to this profile's bucket, which may
+                # differ from the runtime M used by the current call.
+                algo_m = profile.get_opt_shapes()[0][-2]
+                if _is_cublaslt_algo_tactic(tactic):
+                    identity = self.get_tactic_identity(inputs, tactic, algo_m=algo_m)[
+                        1
+                    ]
+                    return self._local_descriptor(inputs, identity, algo_m=algo_m)
+                return self._local_descriptor(inputs, tuple(tactic), algo_m=algo_m)
 
             def get_valid_tactics(
                 self,
                 inputs: List[torch.Tensor],
                 profile: OptimizationProfile,
             ) -> List[tuple]:
-                return self._get_algos(inputs)
+                return self._get_algos_and_identities(inputs)[0]
 
             def forward(
                 self,
@@ -532,16 +626,23 @@ def get_gemm_module():
     # Register the module
     _gemm_module = SimpleNamespace(
         cublas_fp8_gemm_runner=functools.lru_cache(maxsize=64)(cublas_fp8_gemm_runner),
+        bmm_fp8_get_algos=module.bmm_fp8_get_algos,
         cutlass_segment_gemm=cutlass_segment_gemm,
     )
 
     return _gemm_module
 
 
+def _is_contiguous_a_column_major_b(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Whether A is contiguous and B is column-major (B.T contiguous): the
+    layout GEMM kernels that read both operands from their base pointers need."""
+    return a.is_contiguous() and b.transpose(-2, -1).is_contiguous()
+
+
 def _require_contiguous_a_column_major_b(
     a: torch.Tensor, b: torch.Tensor, backend: str
 ) -> None:
-    if not a.is_contiguous() or not b.transpose(-2, -1).is_contiguous():
+    if not _is_contiguous_a_column_major_b(a, b):
         raise ValueError(
             f"The {backend} backend requires a contiguous A and a column-major B "
             "(B.T contiguous)."
@@ -1153,14 +1254,12 @@ def mm_bf16(
         backends (requires ``backend="auto"`` and bf16 output): a
         row of the output is bit-identical whatever the number of rows, the
         row's position in the batch or the configuration chosen, and the
-        result is deterministic. Under autotuning the class's top
-        configurations for the shape are profiled; all of them compute the
-        same bits. ``b`` may be the row-major ``(k, n)`` tensor or the
-        transpose of a row-major ``(n, k)`` weight. A bf16 ``bias`` of shape
-        ``(n,)`` is added once, in fp32, to the fully reduced accumulator
-        before the single rounding to bf16 (a biased call is a different
-        specification: ``flashinfer.batch_invariant.fingerprint("mm_bf16", N=,
-        K=, bias=True)``). Unsupported inputs raise
+        result is deterministic. This mode requires a cuDNN Frontend with
+        the ``BATCH_INVARIANT`` numerical note. cuDNN selects the execution plan, including
+        inside ``flashinfer.autotune()``. ``b`` may be the row-major ``(k, n)``
+        tensor or the transpose of a row-major ``(n, k)`` weight. A bf16
+        ``bias`` of shape ``(n,)`` is added once, in fp32, to the fully reduced
+        accumulator before the single rounding to bf16. Unsupported inputs raise
         :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`
         instead of falling back. See ``flashinfer/batch_invariant/README.md``.
         Defaults to ``False``.
@@ -3277,7 +3376,7 @@ def get_mm_bf16_cublaslt_module():
                 )
                 cached = algo_cache.get(key)
                 if cached is not None:
-                    return cached
+                    return cached[0]
                 algo_buf = torch.empty(
                     _CUBLASLT_MAX_ALGOS * _CUBLASLT_ALGO_BYTES,
                     dtype=torch.uint8,
@@ -4509,8 +4608,8 @@ def get_gemm_sm120_module_cutlass_fp4():
         "cutlass_fp4_gemm_sm120",
         is_stream_k_tactic=is_stream_k_tactic,
     )
-    gemm_module.fp4_gemm_128x128x128_dp_tactic = (
-        lambda: module.fp4_gemm_128x128x128_dp_tactic()
+    gemm_module.fp4_gemm_128x128x128_dp_tactic = lambda: (
+        module.fp4_gemm_128x128x128_dp_tactic()
     )
     return gemm_module
 
@@ -4801,7 +4900,7 @@ def tgv_gemm_sm100(
             bias,
         ]
         runners = [runner]
-        tuning_config = TuningConfig()
+        tuning_config = _CUTEDSL_LOW_LATENCY_TUNING_CONFIG
         dtype_str = f"{a.dtype}_{b.dtype}_{a_descale.dtype}"
     else:
         _require_tma_bf16_k_alignment("TGV", a.shape[1])
@@ -5665,6 +5764,9 @@ def clear_cudnn_graph_cache() -> None:
         build_cudnn_bf16_fp4_graph_override_shape,
     )
 
+    from .batch_invariant.cudnn_gemm import clear_bf16_layouts
+
+    clear_bf16_layouts()
     _cudnn_override_all_plans.clear()
     cached_builders = (
         build_cudnn_bf16_fp4_graph,
@@ -5767,18 +5869,24 @@ def build_cudnn_gemm_fp4_graph(
     alpha_is_not_none,
     use_nvfp4,
     tactic=-1,
+    *,
+    b_type=None,
+    batch_invariant: bool = False,
+    enable_pdl: bool = False,
 ):
     _check_cudnn_availability()
 
-    stream = torch.cuda.current_stream(device)
-    with cudnn.graph(_get_cudnn_handle(device, stream)) as (graph, _):
+    with cudnn.graph(_cudnn_graph_handle(device, batch_invariant)) as (graph, _):
         scale_type = cudnn.data_type.FP8_E4M3 if use_nvfp4 else cudnn.data_type.FP8_E8M0
 
         a_cudnn_tensor = graph.tensor(
             name="a", dim=a_shape, stride=a_stride, data_type=ab_type
         )
         b_cudnn_tensor = graph.tensor(
-            name="b", dim=b_shape, stride=b_stride, data_type=ab_type
+            name="b",
+            dim=b_shape,
+            stride=b_stride,
+            data_type=ab_type if b_type is None else b_type,
         )
         block_descale_a_cudnn_tensor = graph.tensor(
             name="block_descale_a",
@@ -5814,6 +5922,7 @@ def build_cudnn_gemm_fp4_graph(
             dequant_b_tensor,
             compute_data_type=cudnn.data_type.FLOAT,
             name="gemm",
+            **({"enable_pdl": True} if enable_pdl else {}),
         )
         c_tensor.set_data_type(cudnn.data_type.FLOAT)
 
@@ -5842,6 +5951,9 @@ def build_cudnn_gemm_fp4_graph(
         block_descale_b_cudnn_tensor.set_uid(UIDs.BLOCK_DESCALE_B_UID.value)
         c_final_cudnn_tensor.set_uid(UIDs.O_UID.value)
 
+        if batch_invariant:
+            _finalize_batch_invariant_graph(graph)
+            return graph
         _finalize_cudnn_graph_for_tactic(
             graph,
             tactic,
@@ -6454,11 +6566,13 @@ def build_cudnn_gemm_fp8_graph(
     o_type,
     device,
     tactic=-1,
+    *,
+    batch_invariant: bool = False,
+    out_stride=None,
 ):
     _check_cudnn_availability()
 
-    stream = torch.cuda.current_stream(device)
-    with cudnn.graph(_get_cudnn_handle(device, stream)) as (graph, _):
+    with cudnn.graph(_cudnn_graph_handle(device, batch_invariant)) as (graph, _):
         a_cudnn_tensor = graph.tensor(
             name="a", dim=a_shape, stride=a_stride, data_type=a_type
         )
@@ -6484,22 +6598,41 @@ def build_cudnn_gemm_fp8_graph(
             compute_data_type=cudnn.data_type.FLOAT,
         )
         c_cudnn_tensor.set_name("c").set_data_type(cudnn.data_type.FLOAT)
-        c_after_scale_a_cudnn_tensor = graph.mul(
-            name="scale_mul_a",
-            a=c_cudnn_tensor,
-            b=a_scale_cudnn_tensor,
-            compute_data_type=cudnn.data_type.FLOAT,
-        )
-        c_after_scale_b_cudnn_tensor = graph.mul(
-            name="scale_mul_b",
-            a=c_after_scale_a_cudnn_tensor,
-            b=b_scale_cudnn_tensor,
-            compute_data_type=cudnn.data_type.FLOAT,
-        )
+        if batch_invariant:
+            # The batch-invariant class forms A_scale * B_scale once, then
+            # applies it to the accumulator: (A @ B) * (sa * sb).
+            scale_cudnn_tensor = graph.mul(
+                name="scale_product",
+                a=a_scale_cudnn_tensor,
+                b=b_scale_cudnn_tensor,
+                compute_data_type=cudnn.data_type.FLOAT,
+            )
+            scale_cudnn_tensor.set_data_type(cudnn.data_type.FLOAT)
+            c_after_scale_b_cudnn_tensor = graph.mul(
+                name="scale_mul",
+                a=c_cudnn_tensor,
+                b=scale_cudnn_tensor,
+                compute_data_type=cudnn.data_type.FLOAT,
+            )
+        else:
+            c_after_scale_a_cudnn_tensor = graph.mul(
+                name="scale_mul_a",
+                a=c_cudnn_tensor,
+                b=a_scale_cudnn_tensor,
+                compute_data_type=cudnn.data_type.FLOAT,
+            )
+            c_after_scale_b_cudnn_tensor = graph.mul(
+                name="scale_mul_b",
+                a=c_after_scale_a_cudnn_tensor,
+                b=b_scale_cudnn_tensor,
+                compute_data_type=cudnn.data_type.FLOAT,
+            )
 
         c_after_scale_b_cudnn_tensor.set_name("c_final").set_output(True).set_data_type(
             o_type
         )
+        if out_stride is not None:
+            c_after_scale_b_cudnn_tensor.set_stride(out_stride)
 
         a_cudnn_tensor.set_uid(UIDs.A_UID.value)
         b_cudnn_tensor.set_uid(UIDs.B_UID.value)
@@ -6507,6 +6640,9 @@ def build_cudnn_gemm_fp8_graph(
         b_scale_cudnn_tensor.set_uid(UIDs.B_SCALE_UID.value)
         c_after_scale_b_cudnn_tensor.set_uid(UIDs.O_UID.value)
 
+        if batch_invariant:
+            _finalize_batch_invariant_graph(graph)
+            return graph
         _finalize_cudnn_graph_for_tactic(
             graph, tactic, [cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK]
         )
@@ -6910,11 +7046,12 @@ def build_cudnn_gemm_bf16_graph(
     bias_shape,
     bias_stride,
     tactic=-1,
+    *,
+    batch_invariant: bool = False,
 ):
     _check_cudnn_availability()
 
-    stream = torch.cuda.current_stream(device)
-    with cudnn.graph(_get_cudnn_handle(device, stream)) as (graph, _):
+    with cudnn.graph(_cudnn_graph_handle(device, batch_invariant)) as (graph, _):
         a_cudnn_tensor = graph.tensor(
             name="a", dim=a_shape, stride=a_stride, data_type=cudnn.data_type.BFLOAT16
         )
@@ -6951,11 +7088,104 @@ def build_cudnn_gemm_bf16_graph(
         b_cudnn_tensor.set_uid(UIDs.B_UID.value)
         c_final_cudnn_tensor.set_uid(UIDs.O_UID.value)
 
+        if batch_invariant:
+            _finalize_batch_invariant_graph(graph)
+            return graph
         _finalize_cudnn_graph_for_tactic(
             graph, tactic, [cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK]
         )
-
         return graph
+
+
+def _cudnn_graph_handle(device, batch_invariant):
+    # The batch-invariant engine runs on the caller's current stream on its build
+    # device. A handle-less graph avoids sharing a mutable handle across callers.
+    if batch_invariant:
+        # This path bypasses the cache setup in _get_cudnn_handle.
+        _configure_cudnn_compiled_cache()
+        return None
+    return _get_cudnn_handle(device, torch.cuda.current_stream(device))
+
+
+def _finalize_batch_invariant_graph(graph):
+    graph.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+    _finalize_cudnn_graph_for_tactic(
+        graph, -1, [cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK]
+    )
+    graph._fi_bi_workspace_size = graph.get_workspace_size()
+
+
+def _batch_invariant_plan_error(cls, reason):
+    from ..batch_invariant.support import BatchInvariantUnsupportedError
+
+    return BatchInvariantUnsupportedError(
+        f"batch_invariant=True for {cls} requires a supported cuDNN batch-invariant GEMM plan: {reason}"
+    )
+
+
+def _require_cudnn_batch_invariant(cls):
+    if not CUDNN_AVAILABLE or not hasattr(
+        getattr(cudnn, "numerical_note", None), "BATCH_INVARIANT"
+    ):
+        raise _batch_invariant_plan_error(
+            cls, "the installed cuDNN Frontend lacks the BATCH_INVARIANT numerical note"
+        )
+
+
+def _batch_invariant_device(device):
+    return (
+        nullcontext()
+        if device.index == torch.cuda.current_device()
+        else torch.cuda.device(device)
+    )
+
+
+def _used_workspace(workspace, graph):
+    # The plan writes only this prefix; the caller may keep reads in the tail.
+    n = -(-graph._fi_bi_workspace_size // workspace.element_size())
+    return workspace.reshape(-1)[:n]
+
+
+def _execute_cudnn_batch_invariant(
+    graph, buffers, uids, out, workspace, cls, original_a=None, *, extra_reads=()
+):
+    # Each capture owns its scratch, including when two captures later
+    # replay concurrently. Ordinary allocations use the current stream.
+    size = graph._fi_bi_workspace_size
+    if size and workspace is None:
+        workspace = torch.empty(size, dtype=torch.uint8, device=out.device)
+    elif size:
+        if (
+            not isinstance(workspace, torch.Tensor)
+            or workspace.device != out.device
+            or workspace.dtype != torch.float32
+            or not workspace.is_contiguous()
+            or workspace.nbytes < size
+            or workspace.data_ptr() % 16
+        ):
+            from ..batch_invariant.support import unsupported
+
+            raise unsupported(
+                cls,
+                "the given workspace",
+                f"a contiguous, 16-byte-aligned fp32 tensor on A's device of at least {size // 4} elements",
+            )
+    else:
+        workspace = None
+    if original_a is not None or extra_reads:
+        # The plan sees materialized A rows and the declared prefix of each
+        # swizzled scale. Include the original buffers in the alias check.
+        from .batch_invariant.api import _require_disjoint
+
+        writes = [(out, "the output")]
+        if workspace is not None:
+            writes.append((_used_workspace(workspace, graph), "the workspace"))
+        if original_a is not None:
+            extra_reads = (*extra_reads, (original_a, "A"))
+        _require_disjoint(cls, writes, extra_reads)
+    _retain_cudnn_graph_if_capturing(graph)
+    graph.execute(buffers, workspace, tensor_uids=uids)
+    return out
 
 
 def execute_cudnn_gemm_bf16_graph(graph, a, b, bias, c_final, workspace, tactic=-1):
@@ -7779,7 +8009,10 @@ def mm_fp8(
             None,
         ]
         runner, tactic = AutoTuner.get().choose_one(
-            "mm_fp8_cutedsl_low_latency", [runner], TuningConfig(), inputs
+            "mm_fp8_cutedsl_low_latency",
+            [runner],
+            _CUTEDSL_LOW_LATENCY_TUNING_CONFIG,
+            inputs,
         )
         runner(inputs=inputs, tactic=tactic)
     elif runner_names:
@@ -9661,6 +9894,10 @@ def mm_mxfp8(
           ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1`` (read at call time)
           disables the kernel: ``"auto"`` keeps the stock path, explicit
           ``backend="specialized"`` raises.
+          The kernel is launched as a programmatic-dependent-launch kernel,
+          like the CuTe-DSL kernels;
+          ``FLASHINFER_MXFP8_SMALLM_SM107_PDL_DISABLE=1`` (read at call time)
+          restores the plain launch.
         - The ``"cake"`` backend runs the generated sm_107a MXFP8 decode programs
           (``flashinfer.gemm.cake_mxfp8_decode_gemm``): float16 output only,
           ``a`` contiguous ``(m, k)``, ``b`` the transpose of a contiguous
@@ -9713,11 +9950,11 @@ def mm_mxfp8(
         backends (requires ``backend="auto"``, the 128x4 swizzled scale layout
         and bf16 / fp16 output): a row of the output is bit-identical whatever
         the number of rows, the row's position in the batch or the
-        configuration chosen, and the result is deterministic. Under autotuning
-        the class's top configurations for the shape are profiled; all of them
-        compute the same bits. ``b`` must be the transpose of a row-major
-        ``(n, k)`` weight (the block-scaled instruction takes K-major operands
-        only). The class is the architecture's (the SM107 instruction folds 64
+        configuration chosen, and the result is deterministic. cuDNN selects the
+        batch-invariant plan directly, including inside FlashInfer autotuning. ``b`` must be
+        the transpose of a row-major ``(n, k)`` weight (the block-scaled
+        instruction takes K-major operands only). The class is the architecture's
+        (the SM107 instruction folds 64
         elements per step, the SM100 / SM103 one 32), so the specification is
         ``flashinfer.batch_invariant.fingerprint("mm_mxfp8", N=, K=, out_dtype=,
         arch=)``. Unsupported inputs raise
@@ -10350,8 +10587,8 @@ def _trtllm_gemm_fp4_requirement(
 
 @supported_compute_capability([100, 103, 107, 110, 120, 121])
 def _cutlass_gemm_fp4_requirement(
-    a: torch.Tensor,  # unused
-    b: torch.Tensor,  # unused
+    a: torch.Tensor,
+    b: torch.Tensor,
     a_descale: torch.Tensor,  # unused
     b_descale: torch.Tensor,  # unused
     alpha: Optional[torch.Tensor] = None,  # unused
@@ -10359,9 +10596,7 @@ def _cutlass_gemm_fp4_requirement(
     out: Optional[torch.Tensor] = None,
     block_size: int = 16,  # unused
     use_8x4_sf_layout: bool = False,
-    backend: Literal[
-        "cudnn", "trtllm", "cutlass", "cute-dsl", "b12x", "auto"
-    ] = "auto",  # unused
+    backend: Literal["cudnn", "trtllm", "cutlass", "cute-dsl", "b12x", "auto"] = "auto",
     use_nvfp4: bool = True,
     enable_pdl: bool = True,  # unused
     batch_invariant: bool = False,  # unused
@@ -10373,6 +10608,15 @@ def _cutlass_gemm_fp4_requirement(
     if out is not None and not out.is_contiguous():
         raise ValueError(
             "The CUTLASS FP4 GEMM backend requires a contiguous output tensor."
+        )
+    # The binding refuses a strided a or b (b.T) on every arch. Report it here so
+    # backend="auto" moves on to a backend that serves the view.
+    if not _is_contiguous_a_column_major_b(a, b):
+        if backend != "cutlass":
+            return False
+        raise ValueError(
+            "The CUTLASS FP4 GEMM backend requires a contiguous (M, K) tensor "
+            "and a column-major (K, N) tensor."
         )
     return True
 
@@ -10423,6 +10667,16 @@ def _cute_dsl_gemm_fp4_requirement(
         if backend != "cute-dsl":
             return False
         raise ValueError(f"CuTe-DSL FP4 GEMM requires N % 8 == 0, got n={b.shape[1]}")
+    # The kernels read a and b through their base pointers as a compact (m, k)
+    # matrix and a compact column-major (k, n) matrix, so a strided view would
+    # be read as the wrong elements.
+    if not _is_contiguous_a_column_major_b(a, b):
+        if backend != "cute-dsl":
+            return False
+        raise ValueError(
+            "CuTe-DSL FP4 GEMM requires a contiguous (M, K) tensor and a "
+            "column-major (K, N) tensor."
+        )
     if _is_per_token_alpha(alpha):
         major, minor = get_compute_capability(a.device)
         if major * 10 + minor not in _CUTE_DSL_PER_TOKEN_ALPHA_CCS:
@@ -10560,6 +10814,28 @@ def _cutedsl_low_latency_shortlist(
         key=lambda t: (rank[t[1]], t[3]),
     )
     return [default, *kept][:budget]
+
+
+# These kernels run a few microseconds, so single-launch samples tie at timer
+# resolution and the first of the tied tactics wins. As mm_mxfp8 does, time a
+# chain of 16 cold-L2 launches, each on its own lane of the weights and scales.
+def _cutedsl_low_latency_chain_timing(
+    config: TuningConfig, b_index: int, b_descale_index: int
+) -> TuningConfig:
+    return replace(
+        config,
+        use_cuda_graph=True,
+        use_cold_l2_graph_replay=True,
+        use_cold_l2_cache=True,
+        cold_chain_launches=16,
+        profile_arena_input_indices=(b_index, b_descale_index),
+    )
+
+
+# mm_fp8 and the blockscaled TGV path pass (b, a, b_descale, ...).
+_CUTEDSL_LOW_LATENCY_TUNING_CONFIG = _cutedsl_low_latency_chain_timing(
+    TuningConfig(), 0, 2
+)
 
 
 @functools.lru_cache(maxsize=64)
@@ -12247,9 +12523,8 @@ def mm_fp4(
         128x4 swizzled scale layout, a scalar ``alpha`` and bf16 / fp16
         output): a row of the output is bit-identical whatever the number of
         rows, the row's position in the batch or the configuration chosen, and
-        the result is deterministic. Under autotuning the class is profiled
-        like a backend; any tactic computes the class. The receipt of the
-        specification: ``flashinfer.batch_invariant.fingerprint("mm_fp4", N=,
+        the result is deterministic. cuDNN selects the batch-invariant plan directly.
+        The specification is ``flashinfer.batch_invariant.fingerprint("mm_fp4", N=,
         K=, out_dtype=, use_nvfp4=, arch=)``. Unsupported inputs raise
         :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`
         instead of falling back. See ``flashinfer/batch_invariant/README.md``.
@@ -12305,6 +12580,10 @@ def mm_fp4(
             device=a.device,
             dtype=out_dtype,
         )
+    # An empty batch has nothing to compute, and the kernels cannot be
+    # launched on it (the CuTe-DSL one dies with SIGFPE).
+    if a.shape[0] == 0:
+        return out
 
     workspace_buffer = _get_stream_cache_buf(
         "mm_fp4_workspace", DEFAULT_WORKSPACE_SIZE, a.device
@@ -12354,6 +12633,8 @@ def mm_fp4(
         tuning_config = _MM_FP4_TUNING_CONFIG_8x4
     else:
         tuning_config = _MM_FP4_TUNING_CONFIG_128x4
+    if list(backends) == ["cutedsl_low_latency"]:
+        tuning_config = _cutedsl_low_latency_chain_timing(tuning_config, 1, 3)
 
     backend_to_runner_factory = {
         "cudnn": lambda: _cudnn_gemm_fp4_runner(tuning_config),
@@ -12698,14 +12979,11 @@ def bmm_fp8(
     batch_invariant: bool
         ``True`` runs the batch-invariant fp8 GEMM class in place of the
         backends (requires ``backend="auto"``, A and B of one fp8 dtype, bf16
-        or fp16 output): every batch element is one launch of the class, so a
-        row's bits are identical whatever the number of rows, the row's
-        position, the batch size, the element's position in the batch or the
-        configuration chosen, and the result is deterministic.
+        or fp16 output): a row's bits are identical whatever the number of
+        rows, the row's position, the batch size, the element's position in
+        the batch or the configuration chosen, and the result is deterministic.
         ``A_scale * B_scale`` is formed once on the device and applied after
-        the fold. Under autotuning the class's top configurations for the
-        shape are profiled; all of them compute the same bits. Unsupported
-        inputs raise
+        the fold. cuDNN selects the batch-invariant plan directly. Unsupported inputs raise
         :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`
         instead of falling back. See ``flashinfer/batch_invariant/README.md``.
         Defaults to ``False``.
@@ -15425,6 +15703,8 @@ def build_cudnn_gemm_mxfp8_graph(
     o_type,  # cudnn.data_type, BF16 or FP16
     device,
     tactic=-1,
+    *,
+    batch_invariant: bool = False,
 ):
     if len(a_shape) != 3:
         raise ValueError(f"A shape must be 3D, got {a_shape}")
@@ -15472,8 +15752,7 @@ def build_cudnn_gemm_mxfp8_graph(
     # MXFP8 uses FP8_E8M0 for scale data
     scale_type = cudnn.data_type.FP8_E8M0
 
-    stream = torch.cuda.current_stream(device)
-    with cudnn.graph(_get_cudnn_handle(device, stream)) as (graph, _):
+    with cudnn.graph(_cudnn_graph_handle(device, batch_invariant)) as (graph, _):
         a_cudnn_tensor = graph.tensor(
             name="a",
             dim=tuple(a_shape),  # [b, m, k]
@@ -15536,6 +15815,9 @@ def build_cudnn_gemm_mxfp8_graph(
         block_descale_b_cudnn_tensor.set_uid(UIDs.BLOCK_DESCALE_B_UID.value)
         c_final_cudnn_tensor.set_uid(UIDs.O_UID.value)
 
+        if batch_invariant:
+            _finalize_batch_invariant_graph(graph)
+            return graph
         _finalize_cudnn_graph_for_tactic(
             graph, tactic, [cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK]
         )

@@ -24,9 +24,12 @@ from flashinfer.autotune_cache import (
 )
 from flashinfer.autotuner import (
     AutoTuner,
+    TunableRunner,
     TuningConfig,
     autotune,
 )
+
+from flashinfer.autotuner.autotuner import OptimizationProfile, StaticDim
 
 from .utils import DummyRunner, reset_autotuner
 
@@ -44,6 +47,11 @@ def _fresh_process():
     tuner._managed_stores.clear()
     tuner._managed_decoded.clear()
     return tuner
+
+
+@pytest.fixture(autouse=True)
+def cpu_cuda_capture_guard(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
 
 
 @pytest.fixture
@@ -106,6 +114,176 @@ def test_tuning_publishes_one_entry_per_op(cache_root, monkeypatch):
 
     # Atomic publication leaves no temp files behind.
     assert list(cache_root.glob("v2/*/entries/*.tmp")) == []
+
+
+def test_memory_hit_returns_the_descriptor_checked_by_the_blocklist(
+    cache_root, monkeypatch
+):
+    allowed = (9, "allowed-local")
+    blocked = (10, "blocked-local")
+    resolutions = iter((allowed, blocked))
+
+    class LocalDescriptorRunner(DummyRunner):
+        def can_resolve_tactic(self, inputs, tactic):
+            return tactic == 1
+
+        def resolve_tactic(self, inputs, tactic):
+            return next(resolutions)
+
+    tuner = AutoTuner.get()
+    runner = LocalDescriptorRunner((1,))
+    inputs = [torch.zeros(8, 16)]
+    key = tuner._get_cache_key(_OP, runner, ((8, 16),), _CONFIG, ())
+    tuner.profiling_cache[key] = (1, None)
+    monkeypatch.setattr(
+        tuner._blocklist, "is_blocked", lambda op, name, t: t == blocked
+    )
+
+    assert tuner.choose_one(_OP, [runner], _CONFIG, inputs)[1] == allowed
+    assert tuner.profiling_cache[key][0] == 1
+
+
+def test_resolved_descriptor_is_blocklisted_in_every_cache_source(
+    cache_root, monkeypatch
+):
+    monkeypatch.setattr(AutoTuner.get()._blocklist, "is_blocked", lambda *args: False)
+
+    class LocalDescriptorRunner(TunableRunner):
+        def can_resolve_tactic(self, inputs, tactic):
+            return tactic == 1
+
+        def resolve_tactic(self, inputs, tactic):
+            assert tactic == 1
+            return (9, "rank-local")
+
+        def get_valid_tactics(self, inputs, profile):
+            return [1]
+
+        def forward(self, inputs, tactic=-1, **kwargs):
+            return inputs[0]
+
+    def choose():
+        return AutoTuner.get().choose_one(
+            _OP, [LocalDescriptorRunner()], _CONFIG, inputs
+        )[1]
+
+    def set_blocklist(enabled):
+        AutoTuner.get()._blocklist.is_blocked = (
+            lambda op, runner, tactic: enabled and tactic == (9, "rank-local")
+        )
+
+    inputs = [torch.zeros(8, 16)]
+    _install_fake_profile(monkeypatch, times={1: 1.0})
+    with autotune_v2():
+        assert choose() == (9, "rank-local")
+
+    # A promoted winner must not bypass the resolved-descriptor check.
+    set_blocklist(False)
+    assert choose() == (9, "rank-local")
+    set_blocklist(True)
+    assert choose() == -1
+
+    _fresh_process()
+    with autotune_v2(mode="replay"):
+        set_blocklist(False)
+        assert choose() == (9, "rank-local")
+        set_blocklist(True)
+        assert choose() == -1
+
+    # save_configs exports _file_configs/profiling_cache, not managed winners.
+    # Inject the real persisted form through the public legacy-file loader.
+    key = AutoTuner._get_cache_key(
+        _OP, LocalDescriptorRunner(), ((8, 16),), _CONFIG, ()
+    )
+    (cache_root / "legacy.json").write_text(
+        json.dumps({key.file_key: ["LocalDescriptorRunner", 1]})
+    )
+    _fresh_process()
+    AutoTuner.get().load_configs(str(cache_root / "legacy.json"))
+    set_blocklist(False)
+    assert choose() == (9, "rank-local")
+    set_blocklist(True)
+    assert choose() == -1
+
+
+def test_managed_hit_retains_resolved_local_descriptor(cache_root, monkeypatch):
+    remapping = False
+    resolved_profiles = []
+
+    class LocalDescriptorRunner(TunableRunner):
+        def can_resolve_tactic(self, inputs, tactic):
+            return remapping
+
+        def resolve_tactic(self, inputs, tactic):
+            assert tactic in (1, (9, "rank-local"))
+            return (9, "rank-local")
+
+        def resolve_tactic_for_profile(self, inputs, tactic, profile):
+            resolved_profiles.append(profile)
+            return self.resolve_tactic(inputs, tactic)
+
+        def get_valid_tactics(self, inputs, profile):
+            return [1]
+
+        def forward(self, inputs, tactic=-1, **kwargs):
+            return inputs[0]
+
+    _install_fake_profile(monkeypatch, times={1: 1.0})
+    inputs = [torch.zeros(8, 16)]
+    with autotune_v2():
+        _, tactic = AutoTuner.get().choose_one(
+            _OP, [LocalDescriptorRunner()], _CONFIG, inputs
+        )
+    assert tactic == 1
+    remapping = True
+
+    profile = OptimizationProfile([[StaticDim(8), StaticDim(16)]], [None])
+    for _ in range(2):
+        _fresh_process()
+        with autotune_v2(mode="replay"):
+            hit, _, tactic, _ = AutoTuner.get().search_cache(
+                _OP,
+                [LocalDescriptorRunner()],
+                profile.get_opt_shapes(),
+                _CONFIG,
+                inputs,
+                validation_profile=profile,
+            )
+        assert hit
+        assert tactic == (9, "rank-local")
+        assert all(hit.tactic == 1 for hit in AutoTuner.get()._managed_decoded.values())
+    assert resolved_profiles == [profile, profile]
+    entry = json.loads(_entry_files(cache_root)[0].read_text())
+    assert entry["tactic"] == 1
+    AutoTuner.get().save_configs(str(cache_root / "legacy.json"))
+
+    # The persisted descriptor and its local execution form have distinct
+    # blocklist identities; a hit must not bypass the latter.
+    AutoTuner.get()._blocklist.is_blocked = lambda op, runner, tactic: tactic == (
+        9,
+        "rank-local",
+    )
+    _fresh_process()
+    AutoTuner.get()._blocklist.is_blocked = lambda op, runner, tactic: tactic == (
+        9,
+        "rank-local",
+    )
+    with autotune_v2(mode="replay"):
+        _, tactic = AutoTuner.get().choose_one(
+            _OP, [LocalDescriptorRunner()], _CONFIG, inputs
+        )
+    assert tactic == -1
+
+    _fresh_process()
+    AutoTuner.get().load_configs(str(cache_root / "legacy.json"))
+    AutoTuner.get()._blocklist.is_blocked = lambda op, runner, tactic: tactic == (
+        9,
+        "rank-local",
+    )
+    _, tactic = AutoTuner.get().choose_one(
+        _OP, [LocalDescriptorRunner()], _CONFIG, inputs
+    )
+    assert tactic == -1
 
 
 def test_fresh_process_reuses_entry_without_profiling(cache_root, monkeypatch):
@@ -200,6 +378,38 @@ def test_environment_hash_isolates_entries(cache_root, monkeypatch):
         AutoTuner.get().choose_one(_OP, [DummyRunner()], _CONFIG, [torch.zeros(8, 16)])
     assert len(list(cache_root.glob("v2/*"))) == 2
     assert len(_entry_files(cache_root)) == 2
+
+
+def test_empty_environment_names_the_environments_it_cannot_reuse(
+    cache_root, monkeypatch
+):
+    _tune_once(monkeypatch, times={0: 3.0, 1: 1.0, 2: 2.0})
+    (manifest_file,) = cache_root.glob("v2/*/manifest.json")
+    old = json.loads(manifest_file.read_text())
+    old_meta = {k: v for k, v in old.items() if k != "cache_schema"}
+    warnings = []
+    monkeypatch.setattr(autotune_cache_module.logger, "warning", warnings.append)
+
+    # The same deployment after an upgrade: one warning per process.
+    monkeypatch.setattr(
+        "flashinfer.autotuner._collect_metadata",
+        lambda: old_meta | {"flashinfer_version": "99.0.0"},
+    )
+    _fresh_process()
+    for _ in range(2):
+        with autotune_v2(mode="replay"):
+            pass
+    (warning,) = (w for w in warnings if "not reused" in w)
+    assert "1 entries from 1 other environment(s)" in warning
+    assert f"flashinfer_version: {old['flashinfer_version']} -> 99.0.0" in warning
+
+    # A store that has its own entries says nothing.
+    warnings.clear()
+    monkeypatch.setattr("flashinfer.autotuner._collect_metadata", lambda: old_meta)
+    _fresh_process()
+    with autotune_v2(mode="replay"):
+        pass
+    assert not [w for w in warnings if "not reused" in w]
 
 
 def test_compound_tuple_tactic_roundtrip(cache_root, monkeypatch):

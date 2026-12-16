@@ -12,6 +12,10 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
+requires_posix_bash = pytest.mark.skipif(
+    sys.platform == "win32", reason="runs Linux CI bash scripts"
+)
+
 
 def _copy_entrypoint(entrypoint: Path) -> None:
     shutil.copy(REPO_ROOT / "scripts" / "infra" / "task_run_unit_tests.sh", entrypoint)
@@ -54,6 +58,7 @@ def test_hangs():
     assert "Timeout" in output
 
 
+@requires_posix_bash
 @pytest.mark.parametrize(
     ("required", "expected_code", "expected_level"),
     [("false", 0, "WARNING"), ("true", 1, "ERROR")],
@@ -94,6 +99,7 @@ def test_missing_precompiled_kernels_follow_explicit_policy(
     assert f"{expected_level}: flashinfer-jit-cache wheel not found" in output
 
 
+@requires_posix_bash
 @pytest.mark.parametrize(
     ("required", "jit_arch", "expected_code", "expected_message"),
     [
@@ -149,6 +155,7 @@ def test_precompiled_kernel_policy_rejects_invalid_configuration(
     assert expected_message in output
 
 
+@requires_posix_bash
 def test_optional_precompiled_policy_warns_without_jit_arch(tmp_path: Path) -> None:
     env = os.environ.copy()
     env.update(
@@ -182,6 +189,7 @@ def test_optional_precompiled_policy_warns_without_jit_arch(tmp_path: Path) -> N
     assert "using JIT compilation" in output
 
 
+@requires_posix_bash
 @pytest.mark.parametrize(
     ("python_code", "shell_code"),
     [(0, 0), (1, 1), (2, 0), (3, 3)],
@@ -232,6 +240,7 @@ raise SystemExit(code)
     assert result.stdout.rstrip().endswith("==========================================")
 
 
+@requires_posix_bash
 def test_shell_start_time_cannot_be_overridden_by_caller(tmp_path: Path) -> None:
     scripts = tmp_path / "scripts"
     scripts.mkdir()
@@ -276,6 +285,7 @@ raise SystemExit(0)
     assert float(effective.rsplit(" ", 1)[1]) > 1
 
 
+@requires_posix_bash
 def test_shell_prints_fallback_summary_for_argument_preflight_error(
     tmp_path: Path,
 ) -> None:
@@ -308,6 +318,7 @@ def test_shell_prints_fallback_summary_for_argument_preflight_error(
     assert result.stdout.rstrip().endswith("==========================================")
 
 
+@requires_posix_bash
 def test_shell_prints_fallback_summary_for_dependency_setup_failure(
     tmp_path: Path,
 ) -> None:
@@ -393,6 +404,7 @@ def _stage_cuda13_entrypoint(
     return entrypoint, env, modules / "nvidia" / "nccl" / "lib"
 
 
+@requires_posix_bash
 @pytest.mark.parametrize(
     ("test_path", "installs"),
     [
@@ -427,6 +439,7 @@ def test_shell_installs_moe_ep_stack_only_for_moe_ep_paths(
     assert (tmp_path / "installer-ran").exists() == installs
 
 
+@requires_posix_bash
 @pytest.mark.parametrize("library_path", [None, "", "/existing/lib"])
 def test_shell_passes_nccl_wheel_library_to_test_runner(
     tmp_path: Path, library_path: str | None
@@ -462,6 +475,7 @@ def test_shell_passes_nccl_wheel_library_to_test_runner(
     assert "runner received NCCL library path" in result.stdout
 
 
+@requires_posix_bash
 def test_shell_preserves_abnormal_runner_exit_and_prints_fallback_summary(
     tmp_path: Path,
 ) -> None:
@@ -492,6 +506,7 @@ def test_shell_preserves_abnormal_runner_exit_and_prints_fallback_summary(
     assert "phase=python-runner" in result.stdout
 
 
+@requires_posix_bash
 def test_shell_prints_fallback_summary_for_catchable_signal(tmp_path: Path) -> None:
     scripts = tmp_path / "scripts"
     scripts.mkdir()

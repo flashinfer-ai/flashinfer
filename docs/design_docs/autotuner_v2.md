@@ -196,7 +196,10 @@ non-default `MeasurementPolicy` fields. v1 compares those fields at load time an
 mismatched file wholesale; v2 *hashes* them into the directory name instead.
 
 That difference matters more than it looks. Under v1, a changed environment means the file is
-unusable and `save_configs` refuses to write back to it — the user must pick a new path.
+unusable and `save_configs` refuses to write back to it — the user must pick a new path. The
+exception is an upgrade (same GPU, software versions only newer): the file can never be served
+again, so `save_configs` replaces it rather than leaving a fixed cache path to re-tune on every
+start.
 Under v2 a changed environment is simply a different directory: nothing to invalidate manually,
 old generations stay on disk, and downgrading finds its own entries intact. Invalidation is
 therefore structural, not procedural.
@@ -204,7 +207,9 @@ therefore structural, not procedural.
 **Autotune caches do not persist across FlashInfer versions**, and never have —
 `flashinfer_version` is in v1's metadata and in v2's manifest, so a patch bump alone retires
 every entry. This is intentional: paying the tuning cost once after an upgrade is cheaper than
-maintaining a migration path for data that is, by construction, an optimization.
+maintaining a migration path for data that is, by construction, an optimization. To make that
+cost visible, attaching a store that has no entries while other environment directories under
+the same root do logs one warning naming the fields that differ.
 
 ### 2.4 Concurrency and crash safety
 

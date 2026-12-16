@@ -8,7 +8,8 @@ relevant to your change:
 - [Compiler and CI caches](#compiler-caches)
 - [New operations and tracing](#adding-a-new-operation)
 - [Precompiled packages](#building-precompiled-packages)
-- [Build implementation and dependencies](#build-implementation)
+- [Build implementation](#build-implementation)
+- [Bindings and dependencies](#bindings-and-dependencies)
 
 ## Compilation and workspace paths
 
@@ -47,12 +48,25 @@ from `csrc/`; render Jinja only for needed specialization and use
 
 ## Module caching
 
-`@functools.cache` retains loaded modules in Python; the file cache under
-`~/.cache/flashinfer/` retains compiled artifacts. nvcc freshness relies on
+The JIT workspace is `<cache root>/<version>/<arch>/`, with `generated/` for
+generated sources and `cached_ops/` for compiled modules. The default cache root
+is `~/.cache/flashinfer/` on Linux and macOS and `%SYSTEMDRIVE%\_fij_<tag>` on
+Windows, where `<tag>` identifies the user.
+Inspect generated sources and `build.ninja` when diagnosing builds. For cold-build
+comparisons, point `FLASHINFER_WORKSPACE_BASE` (Linux and macOS) or
+`FLASHINFER_CACHE_DIR` (Windows) to a fresh directory. Start a new process in
+an environment without matching AOT artifacts, including installed jit-cache
+providers, because those artifacts can be loaded from outside the workspace.
+Also isolate any caches the backend or compiler maintains outside the workspace.
+For the sparse CuTe-DSL backends, including `vsa_sm100_blk128`, set
+`FLASH_ATTENTION_CUTE_DSL_CACHE_ENABLED=0` or point
+`FLASH_ATTENTION_CUTE_DSL_CACHE_DIR` to a fresh directory if measuring with
+that disk cache enabled. Set these variables before importing FlashInfer.
+
+`@functools.cache` retains loaded modules in Python. nvcc freshness relies on
 Ninja dependency/timestamp checks, not source-content hashes. Replacing a source
 with an older timestamp can therefore reuse a stale object. CuTe-DSL uses source
-hashes as described below. Set `FLASHINFER_WORKSPACE_BASE` to change the cache
-base; remove `~/.cache/flashinfer/` to clear the default cache.
+hashes as described below.
 
 ### CuTe-DSL artifacts and invalidation
 
@@ -101,6 +115,10 @@ PrimTS sparse MLA decode kernels specialize on the GPU, so
 compute capability, occupancy) and per model (heads, rows) without a GPU; a SKU
 missing from its table JITs as before. The module lives outside `prims_ts/`
 because every source there is part of those kernels' key.
+The fused KDA decode and DSV4 HCA decode runtimes build their kernel name and
+compile closure through the same helper the export uses (`_kernel_spec_args`,
+`_hca_kernel_spec_args`), so a registered form and the runtime lookup cannot
+drift apart; HCA bakes the 2-CTA occupancy, so it ships for 148-SM parts only.
 
 ### Source-key coverage
 

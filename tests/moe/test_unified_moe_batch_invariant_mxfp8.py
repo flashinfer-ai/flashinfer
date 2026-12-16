@@ -8,8 +8,8 @@ the dense batch-invariant MXFP8 GEMM class of the part (SM107: the K = 64 instru
 
 The class has exact CPU models of everything but the block-scaled step (the routing, the chain on the fp32 accumulators,
 the quantizer, the slot-order combine), so the tests are bit comparisons: the layer's output against the class's own
-composition (the routing on the CPU, the padded permutation, the dense batch-invariant ``mm_mxfp8`` per expert, the CPU
-chain, the quantizer's CPU reference on the intermediate, the dense ``mm_mxfp8`` again, the CPU combine) for every
+composition (the routing on the CPU, the padded permutation, the independent MXFP8 GEMM reference per expert, the CPU
+chain, the quantizer's CPU reference on the intermediate, the GEMM reference again, the CPU combine) for every
 activation, run-to-run determinism including CUDA-graph replay, batch / permutation / sub-batch / hot-expert invariance,
 agreement of every tactic the autotuner may pick, the three routing input modes giving the same bits, the error contract
 (an unsupported configuration raises before any kernel runs), zero tokens, the largest expert count, and the plausibility
@@ -26,6 +26,8 @@ import os
 
 import pytest
 import torch
+
+from tests.gemm.blockscaled_reference import dense_blockscaled_reference
 
 from flashinfer import batch_invariant as bi
 from flashinfer.fused_moe import (
@@ -973,11 +975,9 @@ def _quant_ref(x: torch.Tensor):
 
 
 def _reference_ffn(xq, xsf, ids, weights, w1, w2, act):
-    """The class composed from its own pieces on the quantized activation pack: the padded permutation of the class, the
-    scatter by indexing (the padding rows unspecified), GEMM1 as the dense batch-invariant MXFP8 GEMM (``mm_mxfp8_batch_invariant``, what ``mm_mxfp8(..., batch_invariant=True)``
-    runs; the fp32 output the oracle needs, the instruction class pinned: the same fold) per expert, the CPU chain ``act`` on those accumulators, the quantizer's CPU reference on the
-    bf16 intermediate, GEMM2 as the dense ``mm_mxfp8`` (bf16 out) per expert, the CPU slot-order combine. Bit for bit what the
-    fused op must produce."""
+    """Compose the per-expert MX GEMM reference with the padded permutation, CPU activation,
+    intermediate MXFP8 quantization and slot-order combine. GEMM1 retains FP32 for the
+    activation and GEMM2 rounds to BF16 before the combine."""
     from flashinfer.fused_moe.batch_invariant import reference as R
     from flashinfer.fused_moe.batch_invariant.api import interleave_fc1
     from flashinfer.fused_moe.batch_invariant.api_mxfp8 import (
@@ -985,7 +985,6 @@ def _reference_ffn(xq, xsf, ids, weights, w1, w2, act):
         mx_class_of,
         permute_plan_padded,
     )
-    from flashinfer.gemm.batch_invariant.api import mm_mxfp8_batch_invariant
     from flashinfer.fused_moe.batch_invariant.blocks.epilogue import GROUP
     from flashinfer.gemm.batch_invariant.schedule import chunks_for
 
@@ -1033,7 +1032,7 @@ def _reference_ffn(xq, xsf, ids, weights, w1, w2, act):
         if not c:
             continue
         lo, hi = off[e], off[e] + c
-        acc = mm_mxfp8_batch_invariant(
+        acc = dense_blockscaled_reference(
             x_perm[lo:hi].view(torch.float8_e4m3fn),
             W.w1[e].t(),
             _swizzle(sf_perm[lo:hi], H),
@@ -1055,7 +1054,7 @@ def _reference_ffn(xq, xsf, ids, weights, w1, w2, act):
         pk, sfr = _quant_ref(
             a[lo:hi]
         )  # the quantizer class on the materialised bf16 rows (the declared second pass)
-        y[lo:hi] = mm_mxfp8_batch_invariant(
+        y[lo:hi] = dense_blockscaled_reference(
             pk.view(torch.float8_e4m3fn).cuda(),
             W.w2[e].t(),
             _swizzle(sfr.cuda(), I),
@@ -1200,8 +1199,8 @@ def test_activation_pack_is_the_quantizer_class_and_other_producers_packs_are_ta
 
 @needs_device
 def test_instruction_class_is_the_parts_and_the_grouped_kernel_is_the_dense_class():
-    """The runner's instruction class is the part's (`mx_class_for`); the grouped kernel equals the dense batch-invariant
-    ``mm_mxfp8`` per expert on the raw fp32 accumulators for several records (unaligned group starts, empty groups); where the
+    """The runner's instruction class is the part's (`mx_class_for`); the grouped kernel equals the independent dense
+    GEMM reference per expert on the raw fp32 accumulators for several records (unaligned group starts, empty groups); where the
     part has both instructions (SM107) the two classes are distinct on the accumulators and both reachable by name."""
     from flashinfer.fused_moe.batch_invariant.api_mxfp8 import (
         MoEWeightsMXFP8,
@@ -1213,7 +1212,6 @@ def test_instruction_class_is_the_parts_and_the_grouped_kernel_is_the_dense_clas
     from flashinfer.gemm.batch_invariant.generator import Knobs
     from flashinfer.gemm.batch_invariant.heuristic import family_of
     from flashinfer.gemm.batch_invariant.schedule import mx_class_for
-    import flashinfer
 
     dev = torch.device("cuda")
     cc = torch.cuda.get_device_capability(dev)
@@ -1271,15 +1269,13 @@ def test_instruction_class_is_the_parts_and_the_grouped_kernel_is_the_dense_clas
         for e, c in enumerate(counts):
             if c:
                 lo, hi = off[e], off[e] + c
-                ref[lo:hi] = (
-                    flashinfer.gemm.batch_invariant.api.mm_mxfp8_batch_invariant(
-                        a8[lo:hi].view(torch.float8_e4m3fn),
-                        W.w1[e].t(),
-                        _swizzle(sfr[lo:hi], K),
-                        W.w1_sf[e],
-                        out_dtype=torch.float32,
-                        in_fmt=fmt_,
-                    )
+                ref[lo:hi] = dense_blockscaled_reference(
+                    a8[lo:hi].view(torch.float8_e4m3fn),
+                    W.w1[e].t(),
+                    _swizzle(sfr[lo:hi], K),
+                    W.w1_sf[e],
+                    out_dtype=torch.float32,
+                    in_fmt=fmt_,
                 )
         return ref.cpu()
 
@@ -1677,7 +1673,6 @@ def test_every_record_computes_the_class_at_long_k_on_every_instruction_class_of
         swapped_knobs_mx,
     )
     from flashinfer.gemm.batch_invariant.generator import Knobs
-    import flashinfer
 
     dev = torch.device("cuda")
     cc = torch.cuda.get_device_capability(dev)
@@ -1729,15 +1724,13 @@ def test_every_record_computes_the_class_at_long_k_on_every_instruction_class_of
             for e, c in enumerate(counts):
                 if c:
                     lo, hi = off[e], off[e] + c
-                    ref[lo:hi] = (
-                        flashinfer.gemm.batch_invariant.api.mm_mxfp8_batch_invariant(
-                            xq[lo:hi],
-                            W.w1[e].t(),
-                            _swizzle(xsf[lo:hi], K),
-                            W.w1_sf[e],
-                            out_dtype=torch.float32,
-                            in_fmt=fmt,
-                        )
+                    ref[lo:hi] = dense_blockscaled_reference(
+                        xq[lo:hi],
+                        W.w1[e].t(),
+                        _swizzle(xsf[lo:hi], K),
+                        W.w1_sf[e],
+                        out_dtype=torch.float32,
+                        in_fmt=fmt,
                     )
             ref = ref.cpu()
             for cfg in padded:
@@ -1798,8 +1791,8 @@ def test_every_record_computes_the_class_at_long_k_on_every_instruction_class_of
 @needs_device
 def test_swapped_body_equals_the_dense_class_per_expert_at_every_token_tile():
     """The swapped decode body (the weights on the MMA's M side, the group's tokens an 8 / 16 / 32-row token tile of the dense
-    packing, their scale factors gathered from the padded positions): its fp32 accumulators equal the dense batch-invariant
-    ``mm_mxfp8`` per expert for both instruction classes where the part has both, the bf16 chains equal the padded body's,
+    packing, their scale factors gathered from the padded positions): its fp32 accumulators equal the independent
+    dense GEMM reference per expert for both instruction classes where the part has both, the bf16 chains equal the padded body's,
     and the fused requantization in the transposed orientation (the block amax gathered across lanes, the gated chain's
     block across two warps) equals the quantizer class's CPU reference on the bf16-rounded chain: codes on the dense rows,
     scale bytes at the padded positions. Groups spanning several token tiles, one-row groups, empty groups, a K of one
@@ -1820,7 +1813,6 @@ def test_swapped_body_equals_the_dense_class_per_expert_at_every_token_tile():
         swapped_knobs_mx,
     )
     from flashinfer.fused_moe.batch_invariant.spec import activation_of
-    import flashinfer
 
     dev = torch.device("cuda")
     cc = torch.cuda.get_device_capability(dev)
@@ -1876,15 +1868,13 @@ def test_swapped_body_equals_the_dense_class_per_expert_at_every_token_tile():
                 if c:
                     lo, hi = off[e], off[e] + c
                     for ref, w in ((ref32, W), (ref32u, Wu)):
-                        ref[lo:hi] = (
-                            flashinfer.gemm.batch_invariant.api.mm_mxfp8_batch_invariant(
-                                xq[lo:hi],
-                                w.w1[e].t(),
-                                _swizzle(xsf[lo:hi], K),
-                                w.w1_sf[e],
-                                out_dtype=torch.float32,
-                                in_fmt=fmt,
-                            )
+                        ref[lo:hi] = dense_blockscaled_reference(
+                            xq[lo:hi],
+                            w.w1[e].t(),
+                            _swizzle(xsf[lo:hi], K),
+                            w.w1_sf[e],
+                            out_dtype=torch.float32,
+                            in_fmt=fmt,
                         )
             gg = lambda w, cfg, chain: grouped_gemm_mxfp8(  # noqa: E731
                 a_dense.view(torch.float8_e4m3fn),
