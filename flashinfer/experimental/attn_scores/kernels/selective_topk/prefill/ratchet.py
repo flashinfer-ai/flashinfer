@@ -905,13 +905,9 @@ class RatchetTopK:
         )
         assert h32_k2048_tm_env in (0, 1, 4, 8)
         h32_k2048_tm = (
-            (
-                h32_k2048_tm_env
-                if h32_k2048_tm_env > 0
-                else (8 if use_h32_k2048_st else 1)
-            )
-            if not self.use_smem_compact
-            else 1
+            h32_k2048_tm_env
+            if h32_k2048_tm_env > 0
+            else (8 if use_h32_k2048_st else 1)
         )
         use_fp4_st = (not self.use_smem_compact) and _env_flag(
             "FLASHINFER_RATCHET_FP4_SUPERTILE", True
@@ -1094,7 +1090,7 @@ class RatchetTopK:
 
         fp8_splits = (
             1
-            if (not is_mxfp4 and heads == 32 and self.h32_splits1)
+            if (not is_mxfp4 and heads == 32 and self.h32_splits1 and not self.use_smem_compact)
             else (2 if (not is_mxfp4 and heads == 32 and n >= 32 * top_k) else 1)
         )
         num_banks = 8 if (is_mxfp4 or fp8_splits == 2) else 4
@@ -1570,11 +1566,11 @@ class RatchetTopK:
                 .lower()
             )
             is_mx_euclid = phase4a_metric == "euclid"
-            # With V5D Dual-Group Probe (2.74ms/768t = 1.39x faster than Dense!), compacting BOTH W3+W4
-            # on 5-wave 1M contexts (93.75% of N) saves an extra -0.7ms (~1.14x E2E on L20!), while
-            # 512K contexts (wave_ranges[-2][1]=320 < 512) automatically stay W4-only with conditional graph!
+            # On 4-wave 1M contexts (w0=32 -> W0..W2 = 816 prefix tiles, W3 = 3280 tiles = 80.1% of N),
+            # W3-only compaction uses all 816 prefix tiles for a ~0.9% survival probe AND enables the
+            # conditional CUDA Graph node! Compact W_{last-1}+W_{last} only when >= 5 waves.
             compact_w2 = (
-                len(self.waves) >= 4
+                len(self.waves) >= 5
                 and self.wave_ranges[-2][1] >= 512
                 and os.environ.get("FLASHINFER_RATCHET_MXFP4_COMPACT_W2", "1") != "0"
             )
@@ -2933,14 +2929,29 @@ class RatchetTopK:
                 )
 
             tile_mult_final = self.final_tile_mult if (len(self.waves) - 1 >= self.supertile_from_wave) else 1
-            smem_tiles_final = self.final_max_smem_tiles if tile_mult_final == 8 else max_smem_tiles
-            final_chunks = self.final_wave_chunks if len(self.final_wave_chunks) > 1 else [self.waves[-1]]
-
-            if heads == 32 and self.compact_w3_chunks >= 2:
-                # Partition only the compact arm. Dense fallback retains its original tile order and launch.
-                physical_tiles = self.waves[-1].sort(dim=1).values
-                final_chunks = [part.clone(memory_format=torch.contiguous_format) for part in physical_tiles.tensor_split(min(self.compact_w3_chunks, physical_tiles.shape[1]), dim=1)
-                                if part.shape[1]]
+            smem_tiles_final = self.final_max_smem_tiles if tile_mult_final > 1 else max_smem_tiles
+            # For H=32 K=2048, Dense fallback retains fast super-tile W_{last} (tile_mult=4 -> 1.00x bypass),
+            # while Probe+Gather expand those exact tiles to tile_mult=1 (256-key granularity)!
+            compact_tm_final = 1 if (heads == 32 and tile_mult_final > 1) else tile_mult_final
+            if heads == 32 and tile_mult_final > 1:
+                _st_offs = torch.arange(tile_mult_final, device=self.dev, dtype=torch.int32)
+                _h32_tiles_256 = (self.waves[-1].unsqueeze(-1) * tile_mult_final + _st_offs).reshape(1, -1)
+                if self.compact_w3_chunks >= 2:
+                    physical_tiles = _h32_tiles_256.sort(dim=1).values
+                    final_chunks = [
+                        part.clone(memory_format=torch.contiguous_format)
+                        for part in physical_tiles.tensor_split(min(self.compact_w3_chunks, physical_tiles.shape[1]), dim=1)
+                        if part.shape[1]
+                    ]
+                else:
+                    final_chunks = [_h32_tiles_256.contiguous()]
+            else:
+                final_chunks = self.final_wave_chunks if len(self.final_wave_chunks) > 1 else [self.waves[-1]]
+                if heads == 32 and self.compact_w3_chunks >= 2:
+                    # Partition only the compact arm. Dense fallback retains its original tile order and launch.
+                    physical_tiles = self.waves[-1].sort(dim=1).values
+                    final_chunks = [part.clone(memory_format=torch.contiguous_format) for part in physical_tiles.tensor_split(min(self.compact_w3_chunks, physical_tiles.shape[1]), dim=1)
+                                    if part.shape[1]]
             compact_smem_tiles = smem_tiles_final
             if heads == 32:
                 longest_chunk = max(ch.shape[1] for ch in final_chunks)
@@ -2990,7 +3001,7 @@ class RatchetTopK:
                     use_relu_trick=use_relu_trick,
                     weights_prepared=use_relu_trick,
                     pdl=self.pdl,
-                    tile_mult=tile_mult_final,
+                    tile_mult=compact_tm_final,
                     resume_cursor=True,
                 )
                 k2_compact_resume_fn = k2_compact_fn if len(final_chunks) > 1 else None
@@ -3062,7 +3073,7 @@ class RatchetTopK:
                     else 1
                 )
                 max_chunk_keys = max(
-                    max(ch.shape[1] for ch in final_chunks) * 256 * tile_mult_final,
+                    max(ch.shape[1] for ch in final_chunks) * 256 * compact_tm_final,
                     (self.waves[w2_wi].shape[1] * 256 * w2_tm) if compact_w2 else 0,
                 )
                 bank_align = num_surv_banks * 128
@@ -3079,7 +3090,7 @@ class RatchetTopK:
                     # One warp owns at most 32 keys from each 128-key tile in its split.
                     def bank_bound(entries, tile_mult):
                         return ((entries + probe_splits - 1) // probe_splits) * (64 * tile_mult)
-                    max_bank = bank_bound(max(ch.shape[1] for ch in final_chunks), tile_mult_final)
+                    max_bank = bank_bound(max(ch.shape[1] for ch in final_chunks), compact_tm_final)
                     if compact_w2:
                         max_bank = max(max_bank, bank_bound(self.waves[w2_wi].shape[1], w2_tm))
                     surv_cap = num_surv_banks * ((max_bank + 127) // 128 * 128)
@@ -3117,7 +3128,7 @@ class RatchetTopK:
                         splits=probe_splits,
                         use_relu_trick=use_relu_trick,
                         pdl=self.pdl,
-                        tile_mult=tile_mult_final,
+                        tile_mult=compact_tm_final,
                     )
                     k2_probe_l2_fn = compile_fp8_probe_filter(
                         num_heads=heads,
@@ -3129,7 +3140,7 @@ class RatchetTopK:
                         splits=probe_splits,
                         use_relu_trick=use_relu_trick,
                         pdl=self.pdl,
-                        tile_mult=tile_mult_final,
+                        tile_mult=compact_tm_final,
                     )
                 else:
                     k2_probe_fn = compile_fp8_probe_filter(
@@ -3141,7 +3152,7 @@ class RatchetTopK:
                         splits=probe_splits,
                         use_relu_trick=use_relu_trick,
                         pdl=self.pdl,
-                        tile_mult=tile_mult_final,
+                        tile_mult=compact_tm_final,
                     )
                     k2_probe_l1_fn = None
                     k2_probe_l2_fn = None
@@ -3157,7 +3168,7 @@ class RatchetTopK:
                     use_relu_trick=use_relu_trick,
                     weights_prepared=use_relu_trick,
                     pdl=self.pdl,
-                    tile_mult=tile_mult_final,
+                    tile_mult=compact_tm_final,
                     resume_cursor=True,
                 )
                 k2_gather_resume_fn = k2_gather_fn if len(final_chunks) > 1 else None
@@ -3337,14 +3348,14 @@ class RatchetTopK:
                     small_fns = tuple(compile_fp8_probe_filter(
                         num_heads=32, probe_slots=small_slots, num_neg_dirs=l, union_eight=gather_eight,
                         max_smem_tiles=compact_smem_tiles, sms=sms,splits=probe_splits,
-                        use_relu_trick=use_relu_trick,pdl=self.pdl,tile_mult=tile_mult_final) for l in (1,2))
+                        use_relu_trick=use_relu_trick,pdl=self.pdl,tile_mult=compact_tm_final) for l in (1,2))
                     small_gather = {}
                     if gather_eight:
                         sg_fn = compile_fp8_compact_gather_k2(
                             num_heads=32,output_splits=splits,paired_queries=True,init_cursor=init_c,
                             strict_gt=True,max_smem_tiles=compact_smem_tiles,cand_cols=cols_filt,sms=sms,
                             num_surv_banks=num_surv_banks,gather_mode=gather_mode,use_relu_trick=use_relu_trick,
-                            weights_prepared=use_relu_trick,pdl=self.pdl,tile_mult=tile_mult_final,resume_cursor=True)
+                            weights_prepared=use_relu_trick,pdl=self.pdl,tile_mult=compact_tm_final,resume_cursor=True)
                         small_gather[False] = sg_fn
                         if len(final_chunks) > 1:
                             small_gather[True] = sg_fn
@@ -3566,6 +3577,8 @@ class RatchetTopK:
                 self._compact_d_gate_w2_stats = d_gate_w2_stats
                 self._compact_d_gate_w3_l1 = d_gate_w3_l1
                 self._compact_d_gate_w3_l2 = d_gate_w3_l2
+                self._compact_final_chunks = final_chunks
+                self._compact_tm_final = compact_tm_final
                 self._compact_owners = (
                     q_fp8, k_fp8, w_2d, wf_compact, k_norm_buf, k_sn_buf, q_probe_buf, w_probe_buf,
                     guard_buf, scratch_buf, coeff_buf, d_gate_mode, d_gate_w2,
@@ -3573,7 +3586,7 @@ class RatchetTopK:
                     d_gate_stats, d_gate_w2_stats, tmp_stats_l1, tmp_stats_l2,
                     samp_ids_buf, gate_row_ids_buf, w1_tiles_256, w2_tiles_256, qp_u8_2d, wp_1d,
                     surv_ids_buf, surv_cnt_buf, next_qb_buf,
-                    *p4a_owners, *wide_owners,
+                    *final_chunks, *p4a_owners, *wide_owners,
                 )
 
                 w3_q, w3_w = qp_u8_2d, wp_1d

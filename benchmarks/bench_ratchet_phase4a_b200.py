@@ -147,7 +147,7 @@ def _gate_diagnostics(engine: RatchetTopK) -> Tuple[int, float, float, int]:
     if gate_mode != 0 and hasattr(engine, "_compact_surv_cnt"):
         surv_sum = int(engine._compact_surv_cnt.sum().item())
         last_chunks = getattr(engine, "_compact_final_chunks", getattr(engine, "final_wave_chunks", [engine.waves[-1]]))
-        tm = getattr(engine, "final_tile_mult", 1)
+        tm = getattr(engine, "_compact_tm_final", getattr(engine, "final_tile_mult", 1))
         last_ch_keys = int(last_chunks[-1].shape[1]) * 256 * tm
         ng = engine.output.shape[0] // 4
         p_real = (surv_sum / float(max(1, ng * last_ch_keys))) * 100.0

@@ -142,9 +142,12 @@ def _native_dense_equivalence(engine, base, compact, starts, ends, different_row
         args[-6] = torch.full_like(args[-6], -float("inf"))
         args[-5] = torch.zeros_like(args[-5])
         args[-4] = torch.empty_like(args[-4])
+        init_c_rescore = top // engine.num_banks
         for tile, rows in rescore.items():
             args[-3] = torch.tensor([[tile]], dtype=torch.int32, device=base.device)
             args[-5].zero_()
+            # W1_K2 uses resume_cursor=True (418b2caf1): initialize bank headers before every tile!
+            args[-4][:, :engine.num_banks].fill_(init_c_rescore)
             stage.compiled_fn(*args, **stage.arguments.kwargs)
             for row, keys in rows.items():
                 found = _bank_scores(args[-4][row].tolist(), engine.num_banks, keys, top // engine.num_banks)
