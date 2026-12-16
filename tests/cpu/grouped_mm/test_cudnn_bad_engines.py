@@ -151,7 +151,8 @@ class TestOverrideSetting:
     def test_runner_cache_key_is_the_left_out_engines(self, monkeypatch):
         """The block-scale runners' tactic cache key holds the engines left out of
         their graph: settings that leave out the same engines share tuned tactics
-        (FP4, which the table does not list), settings that differ do not."""
+        (FP4, which the table does not list), settings that differ do not. With
+        nothing left out the key adds nothing, as before the exclusion existed."""
         import sys
         from types import SimpleNamespace
 
@@ -173,8 +174,8 @@ class TestOverrideSetting:
             else:
                 monkeypatch.setenv(core._CUDNN_BAD_ENGINES_ENV, env)
             keys[env] = (Runner._plan_list_key(mxfp8), Runner._plan_list_key(fp4))
-        assert keys["0"] == (((),), ((),))
-        assert keys["1"] == ((("eng0",),), ((),))
+        assert keys["0"] == ((), ())
+        assert keys["1"] == ((("eng0",),), ())
         assert keys[None] == keys["1"]
 
 

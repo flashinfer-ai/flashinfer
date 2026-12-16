@@ -12168,17 +12168,18 @@ class _CudnnGroupedGemmBlockScaleRunnerBase(_CudnnGroupedGemmRunnerBase):
         # The tactic indices number the plans left after the engine exclusion, so
         # the key holds the engines left out of this runner's graph; settings of
         # FLASHINFER_CUDNN_EXCLUDE_BAD_ENGINES that leave out the same engines share it.
+        # With nothing left out the indices are the ones before the exclusion
+        # existed, and so is the key: tactics saved then are still found.
         import cudnn
 
         from ..grouped_mm.cudnn.core import _block_scale_excluded_engines_at
 
-        return (
-            _block_scale_excluded_engines_at(
-                divmod(self._device_arch, 10),
-                int(cudnn.backend_version()),
-                self._x_dtype == torch.uint8,
-            ),
+        excluded = _block_scale_excluded_engines_at(
+            divmod(self._device_arch, 10),
+            int(cudnn.backend_version()),
+            self._x_dtype == torch.uint8,
         )
+        return (excluded,) if excluded else ()
 
     @property
     def _hidden_states_scale_input(self) -> int:
