@@ -22,7 +22,7 @@ from flashinfer.utils import (
 )
 from packaging.version import Version
 
-from flashinfer.cute_dsl import is_cute_dsl_available
+from flashinfer.cute_dsl import is_cute_dsl_arch_supported, is_cute_dsl_available
 from flashinfer.jit.cpp_ext import get_cuda_version, is_cuda_version_at_least
 from flashinfer.gemm.gemm_base import (
     CUDNN_FP4_MXFP4_SM120_CUDNN_VERSION_ERROR,
@@ -999,20 +999,25 @@ def _expect_cudnn_scale_error(
 ):
     a_fp4, a_sf, b_fp4, b_sf = _quantized_fp4_operands(m, n, k, use_nvfp4)
     out = torch.empty([m, n], device="cuda", dtype=torch.bfloat16)
+
+    def run(a_descale, b_descale):
+        mm_fp4(
+            a_fp4,
+            b_fp4.T,
+            a_descale,
+            b_descale,
+            None,
+            torch.bfloat16,
+            out,
+            block_size=16 if use_nvfp4 else 32,
+            backend="cudnn",
+            use_nvfp4=use_nvfp4,
+        )
+
+    # The documented scales first, so the skips below fire only when cuDNN FP4
+    # cannot run here, never on the error under test.
     try:
-        with pytest.raises(ValueError, match=match):
-            mm_fp4(
-                a_fp4,
-                b_fp4.T,
-                make_a_scale(a_sf),
-                make_b_scale(b_sf),
-                None,
-                torch.bfloat16,
-                out,
-                block_size=16 if use_nvfp4 else 32,
-                backend="cudnn",
-                use_nvfp4=use_nvfp4,
-            )
+        run(a_sf, b_sf.T)
     except (BackendSupportedError, LibraryError) as e:
         pytest.skip(f"cudnn fp4 backend unavailable here: {e}")
     except RuntimeError as e:
@@ -1021,6 +1026,8 @@ def _expect_cudnn_scale_error(
         if "FP4 requires" in str(e) or "cuDNN is not available" in str(e):
             pytest.skip(f"cudnn fp4 backend unavailable here: {e}")
         raise
+    with pytest.raises(ValueError, match=match):
+        run(make_a_scale(a_sf), make_b_scale(b_sf))
 
 
 # Regression anchors: the cuDNN path derives its block-scale descriptors from the
@@ -1190,6 +1197,12 @@ def _byte_order_case(backend, fp4_type):
         and not is_cute_dsl_available()
     ):
         pytest.skip("Please `pip install nvidia-cutlass-dsl`")
+    if backend in (
+        "cute-dsl",
+        "cutedsl_low_latency",
+        "b12x",
+    ) and not is_cute_dsl_arch_supported(*cc):
+        pytest.skip(f"the installed CuTe DSL cannot target SM{cc[0]}{cc[1]}")
     min_cuda = "12.9" if fp4_type == "nvfp4" else "13.0"
     if backend == "b12x" and get_cuda_version() < Version(min_cuda):
         pytest.skip(f"b12x {fp4_type} FP4 GEMM requires CUDA {min_cuda}+.")
@@ -1288,16 +1301,23 @@ def test_mm_fp4_auto_declines_transposed_block_scale_copy(backend, fp4_type):
         "cute-dsl": _cute_dsl_gemm_fp4_requirement,
         "cutedsl_low_latency": _cutedsl_low_latency_gemm_fp4_requirement,
     }[backend]
-    assert not requirement(
-        case["a_fp4"],
-        case["b_fp4"].T,
-        case["a_sf"],
-        case["b_sf"].T.contiguous(),
-        case["alpha"],
-        block_size=case["block_size"],
-        backend="auto",
-        use_nvfp4=case["use_nvfp4"],
-    )
+
+    def accepts(b_descale):
+        return requirement(
+            case["a_fp4"],
+            case["b_fp4"].T,
+            case["a_sf"],
+            b_descale,
+            case["alpha"],
+            block_size=case["block_size"],
+            backend="auto",
+            use_nvfp4=case["use_nvfp4"],
+        )
+
+    # the same call with the documented B scales is accepted, so the False
+    # below comes from the copy alone
+    assert accepts(case["b_sf"].T) is True
+    assert accepts(case["b_sf"].T.contiguous()) is False
 
 
 _SHORT_BLOCK_SCALES = {
@@ -1404,16 +1424,22 @@ def test_mm_fp4_rejects_short_block_scales(backend, fp4_type, form):
         "cutedsl_low_latency": _cutedsl_low_latency_gemm_fp4_requirement,
     }[backend]
     if not own_check:
-        assert not requirement(
-            case["a_fp4"],
-            case["b_fp4"].T,
-            a_descale,
-            b_descale,
-            case["alpha"],
-            block_size=case["block_size"],
-            backend="auto",
-            use_nvfp4=case["use_nvfp4"],
-        )
+
+        def accepts(a_scales, b_scales):
+            return requirement(
+                case["a_fp4"],
+                case["b_fp4"].T,
+                a_scales,
+                b_scales,
+                case["alpha"],
+                block_size=case["block_size"],
+                backend="auto",
+                use_nvfp4=case["use_nvfp4"],
+            )
+
+        # the documented scales are accepted, so the False comes from the short tensor
+        assert accepts(case["a_sf"], case["b_sf"].T) is True
+        assert accepts(a_descale, b_descale) is False
 
 
 def test_mm_fp4_cudnn_rejects_short_3d_block_scales():
@@ -1454,6 +1480,8 @@ def test_mm_fp4_auto_declines_short_3d_block_scales():
     """In auto mode every requirement check declines the short 3-D tensor, cuDNN's
     included. The call raises instead of running a backend past the tensor's end."""
     case = _byte_order_case("cutlass", "nvfp4")
+    # auto finds a backend for the documented scales
+    _run_byte_order_case(case, "auto", case["a_sf"], case["b_sf"].T)
     a_short_3d = case["a_sf"][:8].clone().reshape(1, 8, case["a_sf"].shape[1])
     with pytest.raises(BackendSupportedError, match="No suitable auto backends"):
         _run_byte_order_case(case, "auto", a_short_3d, case["b_sf"].T)
@@ -1463,6 +1491,8 @@ def test_mm_fp4_auto_raises_on_short_block_scales():
     """The 2-D tensor one row short, in auto mode, end to end: no backend accepts
     it and the call raises."""
     case = _byte_order_case("cutlass", "nvfp4")
+    # auto finds a backend for the documented scales
+    _run_byte_order_case(case, "auto", case["a_sf"], case["b_sf"].T)
     a_short = case["a_sf"][:-1].clone()
     with pytest.raises(BackendSupportedError, match="No suitable auto backends"):
         _run_byte_order_case(case, "auto", a_short, case["b_sf"].T)
@@ -1479,16 +1509,17 @@ def test_mm_fp4_auto_raises_on_linear_scales():
     one = torch.tensor(1.0, device="cuda")
     a = torch.randn([m, k], device="cuda", dtype=torch.bfloat16)
     b = torch.randn([n, k], device="cuda", dtype=torch.bfloat16)
-    a_fp4, _ = nvfp4_quantize(a, one, sfLayout=SfLayout.layout_128x4)
+    a_fp4, a_sf = nvfp4_quantize(a, one, sfLayout=SfLayout.layout_128x4)
     b_fp4, b_sf = nvfp4_quantize(b, one, sfLayout=SfLayout.layout_128x4)
     _, a_linear = nvfp4_quantize(a, one, sfLayout=SfLayout.layout_linear)
     assert tuple(a_linear.shape) == (120, 32)
     out = torch.empty([m, n], device="cuda", dtype=torch.bfloat16)
-    with pytest.raises(BackendSupportedError, match="No suitable auto backends"):
+
+    def run(a_descale):
         mm_fp4(
             a_fp4,
             b_fp4.T,
-            a_linear,
+            a_descale,
             b_sf.T,
             one,
             torch.bfloat16,
@@ -1497,6 +1528,11 @@ def test_mm_fp4_auto_raises_on_linear_scales():
             backend="auto",
             use_nvfp4=True,
         )
+
+    # auto finds a backend for the 128x4 scales of the same A
+    run(a_sf)
+    with pytest.raises(BackendSupportedError, match="No suitable auto backends"):
+        run(a_linear)
 
 
 @pytest.mark.parametrize("backend, fp4_type", _BYTE_ORDER_BACKENDS)
