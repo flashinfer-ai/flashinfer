@@ -30,7 +30,7 @@ The optional `arch` defaults to the current CUDA device. Pass it explicitly when
 Bitwise equality is the acceptance criterion of every test of the mode (`tests/gemm/test_batch_invariant_mm_bf16.py`, `tests/gemm/test_batch_invariant_bmm_fp8.py`, `tests/gemm/test_batch_invariant_gemm_fp8_blockscale.py`, `tests/gemm/test_batch_invariant_mm_mxfp8.py`, `tests/gemm/test_batch_invariant_mm_fp4.py`,
 `tests/gemm/test_batch_invariant_mm_mxfp8_mxfp4.py`, `tests/moe/test_unified_moe_batch_invariant.py`,
 `tests/attention/test_batch_invariant_attention.py`, `tests/attention/test_batch_invariant_attention_lowbit_kv.py`,
-`tests/attention/test_batch_invariant_attention_token_head_sf.py`,
+`tests/attention/test_batch_invariant_attention_token_head_sf.py`, `tests/norm/test_batch_invariant_rmsnorm.py`,
 `tests/batch_invariant/test_lean.py`).
 
 The SM100/SM103/SM107 BF16 MegaMoE class additionally has an ordered arithmetic spec at
@@ -323,8 +323,31 @@ frontend serves is probed, not read from its version; a refusal raises `BatchInv
 engine's reason and, for the per-head views of a fused projection and for `out` being `input`, the frontend version
 that serves them.
 
-`tests/norm/test_batch_invariant_rmsnorm.py` checks the class bit for bit against an exact model of it, across batches,
-across CUDA-graph replay at a row count never run eagerly, and with and without PDL.
+What is established and how. Every step of the class is a correctly rounded binary32 operation (`fma.rn`, `add.rn`,
+`mul.rn`, `sqrt.rn`, `rcp.rn`; no approximate instruction), so its bits are a property of the specification, and the
+exact model in `tests/norm/test_batch_invariant_rmsnorm.py` reproduces them bit for bit on the CPU's FP64 arithmetic.
+The receipt still names the cuDNN Frontend and CuTe DSL versions: they choose the kernel that computes the class. In
+`tests/norm/test_batch_invariant_rmsnorm.py`, on adversarial rows (wide exponents, outliers, zeros of both signs,
+subnormals):
+
+- the class: BF16, FP16 and FP32 rows against the exact model, and an accuracy yardstick against the regular kernel;
+- R1: repeated calls, and CUDA-graph replay captured on a side stream or at a row count never run eagerly;
+- R2: every prefix of an 8192-row batch, a row among other rows, permutations and sub-batches;
+- R3: the row counts above span the engine's placements, and rows of 16384, 32768 and 131072 elements (a short launch
+  of wide rows, or a row of more than 65536 elements, spreads a row over a thread-block cluster) match the exact model at
+  every row count;
+- R4: 2-D rows, slices of wider rows and packed `[tokens, heads, hidden]` views; an FP32 `out` rounded to BF16 against
+  a BF16 `out`; a weight against its exact FP32 widening; and, where the frontend serves them, the per-head views of a
+  fused QKV projection and `out` being `input`.
+
+`tests/trace/test_rmsnorm_reference_correctness.py` checks the class against the `rmsnorm` trace template's reference
+at the regular kernel's tolerance, and `benchmarks/flashinfer_benchmark.py --routine rmsnorm --backends batch_invariant
+--refcheck` checks it bit for bit against the same rows alone, in a sub-batch and under a permutation.
+`tests/cpu/norm/test_batch_invariant_rmsnorm_registry.py` checks the registry entry and the receipt without a device.
+The cuDNN Frontend repository carries a Lean model of the engine's reduction orders
+(`test/python/norm/batch_invariant/lean/`, in its releases after 1.35.1): every placement the kernel admits folds the
+class's sum of squares in the class order. `benchmarks/bench_batch_invariant_rmsnorm.py` measures the host time of an
+eager call against the regular kernel.
 
 ## Quantization
 

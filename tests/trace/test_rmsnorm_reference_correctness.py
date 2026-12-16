@@ -26,3 +26,46 @@ def test_rmsnorm_reference_correctness(shape_kwargs):
     _check(rmsnorm_trace, ref, api, atol=1e-3, rtol=1e-3)
     if torch.cuda.is_available():
         torch.cuda.synchronize()
+
+
+def _batch_invariant_class_runs_here() -> bool:
+    if not torch.cuda.is_available():
+        return False
+    import flashinfer.batch_invariant as bi
+    from flashinfer.norm.batch_invariant import ARCHS
+
+    if not bi.is_supported_device(torch.device("cuda"), ARCHS):
+        return False
+    try:
+        bi.fingerprint("rmsnorm", hidden=128, dtype=torch.bfloat16)
+    except bi.BatchInvariantUnsupportedError:
+        return False
+    return True
+
+
+@pytest.mark.skipif(
+    not _batch_invariant_class_runs_here(),
+    reason="the batch-invariant RMSNorm class runs on SM100 / SM103 / SM107 with nvidia-cudnn-frontend >= 1.34",
+)
+@pytest.mark.parametrize(
+    "shape_kwargs",
+    [
+        dict(batch_size=8, hidden_size=256),
+        dict(batch_size=3, hidden_size=320),
+        dict(batch_size=37, hidden_size=4096),
+    ],
+)
+def test_rmsnorm_batch_invariant_reference_correctness(shape_kwargs):
+    """``rmsnorm(batch_invariant=True)`` against the template's reference, at the regular kernel's tolerance."""
+    import flashinfer
+    from flashinfer.trace.templates.norm import rmsnorm_trace
+
+    inputs = rmsnorm_trace.init(**shape_kwargs)
+    _assert_finite(inputs["input"], inputs["weight"])
+    api = flashinfer.rmsnorm(
+        inputs["input"], inputs["weight"], eps=1e-6, batch_invariant=True
+    )
+    ref = rmsnorm_trace.reference(inputs["input"], inputs["weight"])
+    _assert_finite(api, ref)
+    _check(rmsnorm_trace, ref, api, atol=1e-3, rtol=1e-3)
+    torch.cuda.synchronize()

@@ -24,6 +24,7 @@ from flashinfer.testing.utils import bench_gpu_time
 
 from .flashinfer_benchmark_utils import (
     blank_unused_mode_columns,
+    check_batch_invariance,
     dtype_str_to_torch_dtype,
     get_device,
     print_perf_metrics,
@@ -475,6 +476,21 @@ def testRmsnorm(args):
                         raise AssertionError(
                             f"[ERROR] Backend {tested_backends[i]} output mismatch with {num_different_elements} elements"
                         )
+
+    if run_refcheck and "batch_invariant" in outputs:
+        # Bitwise: the same rows (tokens) alone / in a sub-batch / permuted give the same bits.
+        def run_rows(rows):
+            return run_backend(
+                "batch_invariant", input_tensor.index_select(0, rows), weight
+            )
+
+        check_batch_invariance(
+            "rmsnorm/batch_invariant",
+            run_rows,
+            batch_size,
+            outputs["batch_invariant"],
+            verbose=args.verbose,
+        )
 
     for backend in backends:
         if len(backend_times[backend]) > 0:
