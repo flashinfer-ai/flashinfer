@@ -80,9 +80,9 @@ _NVFP4_KV = (torch.uint8,) + (
     (torch.float4_e2m1fn_x2,) if hasattr(torch, "float4_e2m1fn_x2") else ()
 )
 _FP8_HEAD_DIMS = (64, 128)
-# the right bound of a masked plan's window band: past any KV position, so the band cuts only on the left (a fixed value,
-# so one graph serves every plan)
-_MASKED_BAND_RIGHT = 1 << 30
+# the right bound of a masked plan's window band: past any KV position, so the band cuts only on the left; below 2^30, the
+# band arithmetic's limit, and fixed, so one graph serves every plan
+_MASKED_BAND_RIGHT = 1 << 29
 # kv_fmt of a plan: "half" (the dtype of Q), "fp8", "nvfp4" or "th" (fp8 with per-(token, KV head) scales)
 _SCALED_FMTS = ("nvfp4", "th")  # formats with kv_cache_sf tensors
 
