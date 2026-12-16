@@ -409,6 +409,17 @@ class Rules:
         not full."""
         return True
 
+    def gate_up_pair_table(self):
+        """Where the down GEMM does not run over the pair table itself (``down_pairs`` false: the first routes per
+        expert of the gate/up pairs' range), the w256 gate/up over the pair table (``GroupedGemm(pair_table)``: each
+        expert's 128-row blocks two by two, the rows padded to 128 as without the pairs) instead of rows padded to 256:
+        yes. The down GEMM then keeps the plan it has without the gate/up pairs instead of skipping the empty halves of
+        the 256-row padding in a static order: the whole call 2-12% faster in short bursts there and up to 5% at the
+        power limit (level in a few cells; per-token and per-tensor, both finalize settings). Where the down runs over
+        the table the padding costs it nothing, and the table's lookups made the gate/up up to 3% slower at
+        H = 4096."""
+        return True
+
     def k128(self, long):
         """MMAs of K 128 (``GroupedGemm(k128)``): none."""
         return False

@@ -755,7 +755,12 @@ class CuteMoE:
             and rules.down_pairs(m, T, H, self.I, self.E_total, self.fused_finalize)
             and not (die_w2 and not dr.long_down(H, two))
         )
-        pad = 2 * bm if two else bm
+        # w256 over the pair table (Rules.gate_up_pair_table): the rows padded to 128 as without the pairs (each pair
+        # an expert's 128-row blocks two by two, ScatterChunks(pairs)), so that a down GEMM not over the pair table
+        # itself keeps its plan (rows padded to 256 make it skip their empty halves in a static order); where the down
+        # runs over the table, the rows padded to 256 cost it nothing and the gate/up enumerates its pairs directly
+        tbl = w256 and not dpair and rules.gate_up_pair_table()
+        pad = 2 * bm if two and not tbl else bm
         rows = cdiv(m * T + E * (pad - 1), pad) * pad
         mb = token_bucket(m, self.max_tokens)
         g.update(
@@ -763,6 +768,9 @@ class CuteMoE:
             long=long,
             two=two,
             w256=w256,
+            tbl=tbl,
+            # the rows padded to 256 (the gate/up pairs without their table): the down GEMM skips the empty halves
+            two_rows=pad == 2 * bm,
             dpair=dpair,
             die_w1=die_w1,
             die_w2=die_w2,
@@ -781,7 +789,11 @@ class CuteMoE:
         weights, and where the die rules change the geometry (``DieRules.changes_geometry``) the split layout's too
         (``_geometry(local)``: the grouped path where the direct one would read the split layout)."""
         sz = self._sizes_of(m, ORDINARY)
-        if self.die_rules is not None and self.die_rules.changes_geometry:
+        # (SM100 / SM103: by die the gate/up pairs stay token-major, their rows padded to 256, also where the ordinary
+        # weights' pairs pad to 128 over their table)
+        if self.die_rules is not None and (
+            self.die_rules.changes_geometry or self.rules.gate_up_pair_table()
+        ):
             for k, v in self._sizes_of(m, WeightLayout(True, True, True, True)).items():
                 sz[k] = max(sz.get(k, 0), v)
         return sz
@@ -829,7 +841,7 @@ class CuteMoE:
             rtok=rows * 4 if fused else 0,
             rwt=rows * 4 if fused else 0,
             # the down GEMM's pair tiles (count, then each pair's first block; at most tiles of them)
-            pairs=(tiles + 1) * 4 if g["dpair"] else 0,
+            pairs=(tiles + 1) * 4 if g["dpair"] or g["tbl"] else 0,
         )
         return sz
 
@@ -1206,7 +1218,9 @@ class CuteMoE:
             else dummy,
             eroute=ws.view("eroute", (E * g["mb"],), i32) if c.ns else dummy,
             tbase=ws.view("tbase", (tiles,), i32) if c.place else dummy,
-            pairs=ws.view("pairs", (tiles + 1,), i32) if g["dpair"] else dummy,
+            pairs=ws.view("pairs", (tiles + 1,), i32)
+            if g["dpair"] or g["tbl"]
+            else dummy,
             ecount=ws.view("ecount", (E,), i32) if c.ranked else dummy,
             # long batches: the gate/up gathers the input rows by token (GroupedGemm x_gather) and ScatterChunks writes
             # each row's token (Int32, in q) instead of copying the FP4 row
@@ -1303,7 +1317,7 @@ class CuteMoE:
                 fused=fused,
                 base=base,
                 row_scales=self.row_scales,
-                pairs=g["dpair"],
+                pairs=g["dpair"] or g["tbl"],
                 totals_first=atomic_offsets(m, long),
                 block_scales=g["w256"],
             )
@@ -1430,6 +1444,8 @@ class CuteMoE:
             # the K loop has at least 8 stages of K 512 (gate_up_4th_stage)
             gu = gu._replace(stages=4)
         gu_ev = weight_evict("GU", m, H // 512 if gu.block_k == 512 else 0, long, bm)
+        if g["tbl"]:
+            gu_ev = False  # (the pair table's tiles: no next-row-block expert at hand)
         # per-tensor input: the gate/up loads no row scales (unit_a_gs), except without Scatter (route_rows): there the
         # per-token kernel reads unit row scales (self._ones), the one compiled for per-token input. Its epilogue
         # without the row-scale loads made cohere-nmc1.0 / qwen3.6-35b M=8-32 0.5-2% slower (the per-tensor A/B)
@@ -1453,6 +1469,7 @@ class CuteMoE:
             zero_rows=H if zero_rows else 0,
             place_experts=E if place else 0,
             token_major=long and not g["w256"],
+            pair_table=g["tbl"],
             unit_a_gs=unit_gs,
             # SelectExperts' atomic totals, read by ScatterChunks: zero for the next call
             clear=E if atomic_offsets(m, long) else 0,
@@ -1538,6 +1555,8 @@ class CuteMoE:
             tok=v.eroute if ns else v.q if long else v.sf if sf_gather == 1 else None,
             osf=v.sf2,
             tb=self._tokens_arg(m) if zero_rows else v.tbase if place else None,
+            # w256 over the pair table: the pairs' count, then the table
+            count=v.pairs if g["tbl"] else None,
             inv=(_arg("out", I32, 4) if fused else _ptr(v.inverse, I32, 4))
             if ns or zero_rows
             else None,
@@ -1554,7 +1573,8 @@ class CuteMoE:
         down GEMMs with PDL (``_long_down_pdl``)."""
         E, H, T, k2 = self.E, self.H, self.topk, self.I
         m, g, rules, dr = b.m, b.g, self.rules, self.die_rules
-        bm, long, two = g["bm"], g["long"], g["two"]
+        # (two: the rows padded to 256 for the gate/up's pairs, whose empty halves the down skips)
+        bm, long, two = g["bm"], g["long"], g["two_rows"]
         fused, pdl, ns = self.fused_finalize, c.pdl, c.ns
         # non-gated shapes with 256 not dividing I (e.g. Nemotron 3 Super): the down GEMM's K tiles of 512 / 256, the
         # last one past I filled with zeros by the TMA (GroupedGemm k_tail)
@@ -1810,7 +1830,12 @@ class CuteMoE:
         the down loads the weights of its first stages; its tiles come from ScatterChunks, which completed before the
         gate/up started. The gate/up's last tiles leave SMs idle, whose down CTAs then start."""
         g = b.g
-        if not g["long"] or g["two"] or g["dpair"] or not self.rules.long_pdl(self.H):
+        if (
+            not g["long"]
+            or g["two_rows"]
+            or g["dpair"]
+            or not self.rules.long_pdl(self.H)
+        ):
             return False
         return self.fused_finalize or not two_cta_down(
             b.m, self.topk, self.H, self.I, self.E
