@@ -245,15 +245,30 @@ def test_sm103_default_hidden_tail(activation):
     ],
 )
 def test_routing_from_logits(m, variant, dtype, enable_pdl):
-    if _arch() != 103:
-        pytest.skip("Blackwell tactic")
-    e, k = 128, 8
     tactic = ColonelsTactic(
         variant=variant,
         block_n=0 if "gmem" in variant else 64,
         stages=2 if variant == "bf16_gemv" else 1,
     )
-    layer, act, pack, _, source = _case(tactic, m=m, h=512, local=e, k=k)
+    _check_logits_replay(tactic, m, dtype, enable_pdl, SwiGLU(), 256)
+
+
+@pytest.mark.parametrize("activation", [ReLU2(), ClampedReLU2(0.7)])
+@pytest.mark.parametrize(
+    "tactic", [t for t in get_colonels_tactics(103, activation=ReLU2()) if t.is_paired]
+)
+def test_non_gated_pair(tactic, activation):
+    # A partial final split and changing expert counts exercise both stripe counts.
+    _check_logits_replay(tactic, 8, torch.float32, None, activation, 1152)
+
+
+def _check_logits_replay(tactic, m, dtype, enable_pdl, activation, intermediate):
+    if _arch() != 103:
+        pytest.skip("Blackwell tactic")
+    e, k = 128, 8
+    layer, act, pack, _, source = _case(
+        tactic, activation, m=m, h=512, local=e, k=k, i=intermediate
+    )
     method = (
         RoutingMethodType.RenormalizeNaive
         if dtype == torch.bfloat16
@@ -298,7 +313,7 @@ def test_routing_from_logits(m, variant, dtype, enable_pdl):
         torch.testing.assert_close(projected, actual, rtol=0, atol=0)
         scores, ids = logits.topk(k, dim=-1)
         weights = scores.float().softmax(-1).bfloat16().float()
-        expected = _reference(act.hidden_states_q, *source, ids, weights, SwiGLU())
+        expected = _reference(act.hidden_states_q, *source, ids, weights, activation)
         torch.testing.assert_close(actual, expected, rtol=0.05, atol=0.002)
 
 
@@ -531,10 +546,13 @@ def test_catalogue_shared_activations(arch, activation):
     assert all(config["gated"] == activation.is_gated for config in configs)
     tactics = get_colonels_tactics(arch, activation=activation)
     paired = {t for t in tactics if t.is_paired}
-    if arch == 103 and activation.is_gated:
-        assert len(paired) == 6
+    if arch == 103:
+        assert len(paired) == (6 if activation.is_gated else 5)
         assert {(t.block_m, t.block_n) for t in paired} == {
-            (bm, bn) for bm in (8, 64, 128) for bn in (128, 256)
+            (bm, bn)
+            for bm in (8, 64, 128)
+            for bn in (128, 256)
+            if activation.is_gated or (bm, bn) != (128, 256)
         }
         assert all(t.clusters == 2 and t.red_store == (t.block_m != 8) for t in paired)
     else:
@@ -1019,4 +1037,5 @@ def test_tile_geometry():
     assert paired.supports_shape(384, 512, True)
     assert not paired.supports_shape(384, 384, True)
     assert not paired.supports_shape(384, 576, True)
-    assert not paired.supports_shape(384, 512, False)
+    assert paired.supports_shape(384, 512, False)
+    assert not paired.supports_shape(384, 384, False)

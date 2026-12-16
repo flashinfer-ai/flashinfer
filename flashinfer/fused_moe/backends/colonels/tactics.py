@@ -73,9 +73,7 @@ class ColonelsTactic:
         )
 
     def supports_shape(self, hidden_size, intermediate_size, gated):
-        if self.is_paired and (
-            not gated or intermediate_size < 512 or intermediate_size % 128
-        ):
+        if self.is_paired and (intermediate_size < 512 or intermediate_size % 128):
             return False
         n = intermediate_size * (2 if gated else 1)
         alignment = (

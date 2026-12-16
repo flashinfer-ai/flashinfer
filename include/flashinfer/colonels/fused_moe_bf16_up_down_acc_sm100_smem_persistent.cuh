@@ -43,8 +43,7 @@ struct constants {
   // A pair splits columns between two independent 1-CTA MMAs. BM256 uses a 2-CTA MMA.
   static constexpr bool PAIR = CTA_GROUP == 1 && CLUSTER_SIZE == 2;
   static constexpr int CLUSTERS = PAIR ? CLUSTER_SIZE : CTA_GROUP;
-  static_assert(!PAIR ||
-                ((BLOCK_N == 128 || BLOCK_N == 256) && ACTIVATION == moe_activation::Kind::SWIGLU));
+  static_assert(!PAIR || BLOCK_N == 128 || BLOCK_N == 256);
   static_assert(!PAIR || (BM == 8 ? EPILOGUE_WARPS == 4 : RED_STORE));
   static constexpr int MMA_THREADS = BM == 8 ? 64 : WN * 32;
   // Spread gather4 requests across eight warps (two for BM8) to reduce issue serialization.
@@ -392,7 +391,7 @@ __global__ __cluster_dims__(C::CLUSTERS, 1, 1)
 
             smem_stage++;
           }
-          // Separate completion barriers let SwiGLU trail UP by either tile.
+          // Separate completion barriers let the activation trail UP by either tile.
           tcgen05_commit<C::CTA_GROUP>(__cvta_generic_to_shared(c_to_e_bar + epilogue_stage));
           epilogue_stage++;
         }
@@ -414,7 +413,7 @@ __global__ __cluster_dims__(C::CLUSTERS, 1, 1)
             }
 
             // The first DOWN accumulator wait already covers the penultimate UP tile.
-            // Only wait for the final SwiGLU tile when its input columns are needed.
+            // Only wait for the final activation tile when its input columns are needed.
             // Check once: this barrier is reused by later DOWN epilogues.
 
             static_assert((C::MMA_N_UP / C::UD_RATIO) % C::BK2 == 0);
@@ -540,7 +539,7 @@ __global__ __cluster_dims__(C::CLUSTERS, 1, 1)
             }
           }
         }
-        // Publish SwiGLU and finish TMEM reads before releasing this slot.
+        // Publish the activation and finish TMEM reads before releasing this slot.
         cuda::ptx::fence_proxy_async(cuda::ptx::space_shared);
         if (stripes == 2 && n_off + C::MMA_N_UP == up_start + up_cols) {
           // Only warp zero writes BM8. Larger tiles need all epilogue warps

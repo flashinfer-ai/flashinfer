@@ -153,10 +153,19 @@ def kernel_config_permutations(
             {**config, "clusters": 2 if config["block_m"] == 256 else 1}
             for config in configs
         ]
-        # Paired kernels use MAX_STAGES. Direct reductions leave more shared
-        # memory for the larger activation tiles on BM64 and BM128.
-        for bm, depths in ((8, (6, 6)), (64, (4, 4)), (128, (3, 2))):
-            for bn, stages in zip((128, 256), depths, strict=True):
+        # PAIR uses MAX_STAGES. Non-gated activations occupy twice the shared
+        # memory, so BM128/BN256 cannot fit even one stage.
+        for bm, bn, gated_stages, ungated_stages in (
+            (8, 128, 6, 6),
+            (8, 256, 6, 6),
+            (64, 128, 4, 4),
+            (64, 256, 4, 2),
+            (128, 128, 3, 2),
+            (128, 256, 2, 0),
+        ):
+            for gated, stages in ((True, gated_stages), (False, ungated_stages)):
+                if not stages:
+                    continue
                 configs.append(
                     {
                         "block_m": bm,
@@ -165,7 +174,7 @@ def kernel_config_permutations(
                         **({"stages": stages} if include_stages else {}),
                         "red_store": bm != 8,
                         "clusters": 2,
-                        "gated": True,
+                        "gated": gated,
                     }
                 )
     if gmem:
