@@ -7,7 +7,7 @@ CUDA and CuTe DSL imports are deferred until the backend is used.
 from __future__ import annotations
 
 import dataclasses
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable
 
 import torch
 
@@ -178,9 +178,12 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
             intermediate_size=self._kernel_config.intermediate_size,
             hidden_size=fleet_params.token_hidden_size,
         )
-        return self._place_by_die(
-            prepare_shared_weights(self._kernel_config, weights, routed, fleet_params)
+        prepared = prepare_shared_weights(
+            self._kernel_config, weights, routed, fleet_params
         )
+        if self._kernel_config.die_aware == "off":
+            return prepared
+        return self._agree(lambda: self._place(prepared))
 
     def prepare_transformed_weights(
         self,
@@ -194,9 +197,14 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
         standard-layout weights, wherever they reside, are copied into the
         placement."""
         mode = self._kernel_config.die_aware
-        if mode != "off":
-            from .weights import placed_by_die
+        if mode == "off":
+            self.validate_transformed_weights(
+                transformed_weights, bootstrap, fleet_params
+            )
+            return transformed_weights
+        from .weights import placed_by_die
 
+        def prepare() -> TransformedMegaWeights:
             experts = fleet_params.num_experts // self.ep_world_size
             if placed_by_die(transformed_weights, mode, experts):
                 self.validate_transformed_weights(
@@ -204,8 +212,12 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
                 )
                 self._note_placed(transformed_weights)
                 return transformed_weights
-        self.validate_transformed_weights(transformed_weights, bootstrap, fleet_params)
-        return self._place_by_die(transformed_weights)
+            self.validate_transformed_weights(
+                transformed_weights, bootstrap, fleet_params
+            )
+            return self._place(transformed_weights)
+
+        return self._agree(prepare)
 
     def release_weights(self) -> None:
         """Weights placed by die are driver memory: release the mappings whose
@@ -223,16 +235,31 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
             t.device.index for pair in transformed for t in pair if t.is_cuda
         )
 
-    def _place_by_die(
-        self, transformed: TransformedMegaWeights
-    ) -> TransformedMegaWeights:
-        if self._kernel_config.die_aware == "off":
-            return transformed
+    def _place(self, transformed: TransformedMegaWeights) -> TransformedMegaWeights:
+        """Copies of ``transformed`` placed by die, on the devices noted first, so
+        that ``release_weights()`` also releases what was placed when this or
+        another rank's preparation fails."""
         from .weights import place_weights_by_die
 
-        placed = place_weights_by_die(transformed, self._kernel_config.die_aware)
-        self._note_placed(placed)
-        return placed
+        self._note_placed(transformed)
+        return place_weights_by_die(transformed, self._kernel_config.die_aware)
+
+    def _agree(
+        self, prepare: Callable[[], TransformedMegaWeights]
+    ) -> TransformedMegaWeights:
+        """Run a die-aware weight preparation on every rank together (the
+        layer's constructor is a collective step): if it fails on any rank
+        (e.g. no locality-domain memory left on one device), every rank raises
+        here, before any continues into the collective setup alone, and the
+        ranks that succeeded drop what they placed."""
+        from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import comm
+
+        return comm.prepare_local(
+            prepare,
+            self.ep_world_size,
+            self.ep_comm_group if self.ep_world_size > 1 else None,
+            phase="die_aware weight preparation",
+        )
 
     def validate_transformed_weights(
         self,

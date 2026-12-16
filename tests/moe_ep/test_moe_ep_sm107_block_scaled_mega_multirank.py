@@ -1407,32 +1407,36 @@ def test_sm107_nvfp4_die_aware_copies_the_other_forms_placement(monkeypatch):
 def test_sm107_nvfp4_die_aware_failed_construction_releases_its_resources(
     monkeypatch,
 ):
-    """A constructor that fails after taking its runtime reference (here the
-    placement finds no locality-domain memory for its third tensor) returns the
-    reference, and the two tensors it had placed are released at once."""
+    """A die placement that fails on one rank only (rank 0 finds no
+    locality-domain memory for its third tensor) fails the construction on
+    every rank: the ranks agree on the preparation before any continues alone.
+    Each rank returns its runtime reference, and the tensors placed (rank 0's
+    first two, the other ranks' four) are released at once."""
     from flashinfer import locality_domain
     from flashinfer.moe_ep.core.runtime import bootstrap as runtime_state
-    from flashinfer.moe_ep.core.validation.common import MoEEpConfigError
 
     case = _die_aware_case(monkeypatch)
     cfg = _die_aware_config("on")
     runtime = _die_aware_runtime(case.bootstrap, cfg)
     split_empty, calls = locality_domain.split_empty, []
 
-    def third_fails(first, second, device=None):
+    def third_fails_on_rank_0(first, second, device=None):
         calls.append(device)
-        return None if len(calls) == 3 else split_empty(first, second, device)
+        if case.rank == 0 and len(calls) == 3:
+            return None
+        return split_empty(first, second, device)
 
     try:
         references = runtime_state._STATE.ref_count
-        monkeypatch.setattr(locality_domain, "split_empty", third_fails)
+        monkeypatch.setattr(locality_domain, "split_empty", third_fails_on_rank_0)
         _assert_raises_on_every_rank(
-            MoEEpConfigError,
+            RuntimeError,
+            "die_aware weight preparation failed on EP ranks.*"
             "memory in two locality domains",
             lambda: _die_aware_layer(case, cfg, auto_bootstrap=True),
         )
         _assert_on_every_rank(
-            len(calls) == 3
+            len(calls) == (3 if case.rank == 0 else 4)
             and runtime_state._STATE.ref_count == references
             and not _queued_mappings(),
             (len(calls), runtime_state._STATE.ref_count, references),
