@@ -213,8 +213,9 @@ def parse_norm_args(line, parser):
         required=False,
         nargs="+",
         default=["cuda"],
-        choices=["cuda", "cute-dsl"],
-        help="Backend to test. Default: cuda. Use cute-dsl for FP4 quantization.",
+        choices=["cuda", "cute-dsl", "batch_invariant"],
+        help="Backend to test. Default: cuda. Use cute-dsl for FP4 quantization; batch_invariant runs "
+        "rmsnorm(batch_invariant=True), the cuDNN Frontend's batch-invariant class (rmsnorm only).",
     )
     # FP4 quantization specific arguments (for rmsnorm_fp4quant, add_rmsnorm_fp4quant)
     parser.add_argument(
@@ -415,6 +416,14 @@ def testRmsnorm(args):
         if backend == "cute-dsl":
             return flashinfer.rmsnorm(
                 input_tensor, weight, eps=eps, enable_pdl=enable_pdl
+            )
+        elif backend == "batch_invariant":
+            return flashinfer.rmsnorm(
+                input_tensor,
+                weight,
+                eps=eps,
+                enable_pdl=enable_pdl,
+                batch_invariant=True,
             )
         else:
             raise ValueError(f"Unsupported backend: {backend}")

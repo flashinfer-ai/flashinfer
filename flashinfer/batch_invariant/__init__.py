@@ -1451,9 +1451,11 @@ from .quantization.classes import register as _register_quantization  # noqa: E4
 from .sampling.classes import register as _register_sampling  # noqa: E402
 
 from .mla.classes import register as _register_mla  # noqa: E402
+from .norm.classes import register as _register_norm  # noqa: E402
 
 _register_quantization(CLASSES, ClassInfo)
 _register_sampling(CLASSES, ClassInfo)
 _register_gdn(CLASSES, ClassInfo)
 _register_kda(CLASSES, ClassInfo)
 _register_mla(CLASSES, ClassInfo)
+_register_norm(CLASSES, ClassInfo)

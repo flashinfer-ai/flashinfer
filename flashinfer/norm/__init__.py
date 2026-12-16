@@ -1309,6 +1309,7 @@ def rmsnorm(
     enable_pdl: Optional[bool] = None,
     *,
     backend: str = "auto",
+    batch_invariant: bool = False,
 ) -> torch.Tensor:
     r"""Root mean square normalization.
 
@@ -1356,6 +1357,16 @@ def rmsnorm(
         the specialized kernel (``"auto"`` keeps the incumbent path,
         explicit ``"specialized"`` raises); ``FLASHINFER_SM90_SERVE_RMSNORM=0``
         is a deprecated kill alias kept for one release.
+    batch_invariant: bool
+        ``True`` runs the cuDNN Frontend's batch-invariant RMSNorm class
+        (``nvidia-cudnn-frontend >= 1.34``, SM100 / SM103 / SM107; see
+        ``flashinfer/batch_invariant/README.md``): a row's output depends only
+        on the row, ``weight``, ``eps``, the hidden size and the dtypes, never on
+        the number of rows, the row's position or the other rows, and the result
+        is deterministic. Its bits may differ from the regular backends' in the
+        last place. Requires ``backend="auto"``. Unsupported inputs raise
+        :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`
+        instead of falling back. Defaults to ``False``.
 
     Returns
     -------
@@ -1368,8 +1379,18 @@ def rmsnorm(
             f"{backend!r}; an explicitly selected backend is never silently "
             "swapped"
         )
+    if batch_invariant and backend != "auto":
+        raise ValueError(
+            f"rmsnorm(batch_invariant=True) requires backend='auto', got {backend!r}: "
+            "the batch-invariant class replaces the backends"
+        )
     if out is None:
         out = torch.empty_like(input)
+    if batch_invariant:
+        from .batch_invariant import rmsnorm as _bi_rmsnorm
+
+        _bi_rmsnorm(input, weight, eps, out, enable_pdl)
+        return out
     _rmsnorm_impl(out, input, weight, eps, enable_pdl, backend)
     return out
 
