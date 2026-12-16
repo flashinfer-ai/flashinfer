@@ -14,13 +14,18 @@
 
 """Online shortlist selection with persistent ``autotune_v2`` winners.
 
-Public prefill and decode callers time the complete chain, including recovery.
+Prefill ranks K1 through K3. Decode prefers CUPTI spans for a later layer
+including recovery, after each candidate publishes its own step metadata.
 Eager calls reuse cached winners and fall back to the offline entry on a miss.
 
-The caller owns the tuning context. For cold-L2 CUDA graph device spans use
-``autotune_v2`` with ``MeasurementPolicy(execution_mode="cuda_graph",
-cold_l2=True, _timer="cupti")`` before caller graph capture. Leaving
-``cold_l2`` unset uses the standard hot-L2 default.
+The caller owns the tuning context. By default, ``PrimsTsAttnScoreRunner``
+profiles shortlisted chains under a CUDA graph with cold L2 and a short
+pre-warm so multi-kernel launch overhead and cold GPU clocks do not skew
+tactic ranking. Callers may override the policy via ``autotune_v2`` with an
+explicit ``MeasurementPolicy`` (for example ``MeasurementPolicy(
+execution_mode="cuda_graph", cold_l2=True, _timer="cupti")``) before caller
+graph capture, or pass a custom ``tuning_config`` (as prefill does for
+sustained hot-L2 graph timing).
 
 The zero-size key tensor has no dynamic dimensions. Explicit key extras
 carry workload buckets and, for prefill chains, the caller contract and
@@ -32,6 +37,7 @@ from __future__ import annotations
 import hashlib
 import os
 from pathlib import Path
+import time
 
 import torch
 
@@ -92,7 +98,10 @@ def _fill_profile_fp8(keys, generator):
 class PrimsTsAttnScoreRunner(TunableRunner):
     """Compile and run the shortlisted public chains under the caller's tuner."""
 
-    tuning_config = TuningConfig()
+    tuning_config = TuningConfig(
+        use_cuda_graph=True,
+        use_cold_l2_cache=True,
+    )
     cache_version = "prims-ts-attn-score-v3"
 
     def __init__(
@@ -105,6 +114,8 @@ class PrimsTsAttnScoreRunner(TunableRunner):
         tactic_keys=None,
         tactic_indices=None,
         capture_owned=False,
+        tuning_config=None,
+        warmup_seconds=0.5,
     ):
         self.operation_name = operation
         self.tactics = tactics
@@ -112,9 +123,13 @@ class PrimsTsAttnScoreRunner(TunableRunner):
             tuple(range(len(tactics))) if tactic_indices is None else tactic_indices
         )
         self.tactic_keys = tactic_keys
+        self.profile_observations = {}
         self.prepare = prepare
         self.context = context
         self.capture_owned = capture_owned
+        if tuning_config is not None:
+            self.tuning_config = tuning_config
+        self.warmup_seconds = warmup_seconds
         self._prepared = {}
         self._captured = set()
 
@@ -163,10 +178,75 @@ class PrimsTsAttnScoreRunner(TunableRunner):
             self._prepared[index] = self.prepare(index)
         return self._prepared[index]
 
+    def _prewarm(self, device, call):
+        from flashinfer.autotuner import AutoTuner
+        from flashinfer.autotuner._graph_timing import profile_graph_pool
+        from flashinfer.jit.core import MissingJITCacheError
+        from flashinfer.tllm_utils import delay_kernel, get_trtllm_utils_module
+
+        tuner = AutoTuner.get()
+        policy = tuner._effective_measure_policy
+        config = (
+            self.tuning_config
+            if policy is None
+            else tuner._apply_measure_policy(self.tuning_config, policy)
+        )
+        use_graph = config.use_cuda_graph
+        delayed_events = (
+            not config.requests_cupti(policy)
+            and (policy is None or policy.timer != "events_no_delay")
+            and (
+                config.use_cold_l2_cache
+                or not (use_graph and config.use_cuda_graph_individual_timing)
+            )
+            and (
+                tuner._CUDA_GRAPH_DELAY_MICRO_SECS
+                if use_graph
+                else tuner.stream_delay_micro_secs
+            )
+            > 0
+        )
+        with torch.cuda.device(device):
+            if delayed_events:
+                try:
+                    get_trtllm_utils_module()
+                    delay_kernel(1)
+                except MissingJITCacheError:
+                    return False
+            call()
+            torch.cuda.synchronize(device)
+            deadline = time.perf_counter() + self.warmup_seconds
+            if use_graph:
+                repeat = max(8, config.profiling_repeat or 8)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, pool=profile_graph_pool()):
+                    for _ in range(repeat):
+                        call()
+                call = graph.replay
+            try:
+                while time.perf_counter() < deadline:
+                    call()
+                    torch.cuda.synchronize(device)
+            finally:
+                if use_graph:
+                    del call, graph
+            return use_graph
+
     def precompile_tactics(self, inputs, tactics, profile, **kwargs):
         indices = list(dict.fromkeys(max(index, 0) for index in tactics))
         for index in _node_rank_rotated(indices):
             self._call(index)
+        if (
+            self.warmup_seconds > 0.0
+            and len(indices) > 1
+            and inputs
+            and isinstance(inputs[0], torch.Tensor)
+            and inputs[0].is_cuda
+            and self._prewarm(inputs[0].device, self._prepared[indices[0]])
+            and self.capture_owned
+        ):
+            del self._prepared[indices[0]]
+            self._call(indices[0])
         return True
 
     def forward(self, inputs, tactic=-1, do_preparation=False, **kwargs):

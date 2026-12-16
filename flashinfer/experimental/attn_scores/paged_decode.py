@@ -93,6 +93,8 @@ def _check_tensor(name, tensor, device, dtype):
 
 
 def _capacity_tuning_inputs(inputs, max_keys):
+    if isinstance(inputs.weights, float):
+        inputs = replace(inputs, weights=128**-0.5)
     lengths = torch.full_like(inputs.seq_lens, max_keys)
     if torch.equal(inputs.seq_lens, lengths):
         return replace(inputs, seq_lens=lengths)
@@ -104,13 +106,31 @@ def _capacity_tuning_inputs(inputs, max_keys):
     pages_per_row = (max_keys + page_size - 1) // page_size
     batch, table_width = block_table.shape
     num_pages = batch * pages_per_row
+    device = inputs.pages.device
+    needed = num_pages * inputs.pages[0].nbytes
+    free, total = torch.cuda.mem_get_info(device)
+    allocated = torch.cuda.memory_allocated(device)
+    # The allocator can reuse cached blocks that CUDA counts as occupied.
+    available = free + torch.cuda.memory_reserved(device) - allocated
+    limit = torch.cuda.get_per_process_memory_fraction(device) * total
+    message = (
+        f"Decode tuning pool requires {needed} bytes for batch={batch}, "
+        f"max_keys={max_keys}"
+    )
+    if needed > min(available, limit - allocated):
+        raise RuntimeError(message)
+    try:
+        pages = inputs.pages.new_empty((num_pages, *inputs.pages.shape[1:]))
+    except torch.cuda.OutOfMemoryError as exc:
+        # A concurrent allocation or fragmentation can invalidate the estimate.
+        # The autotuner otherwise treats OOM as a request for the default tactic.
+        raise RuntimeError(message) from exc
     # Preserve the caller's table stride. Only the capacity prefix is live.
     columns = torch.arange(
         table_width, dtype=block_table.dtype, device=block_table.device
     ).clamp_max_(pages_per_row - 1)
     offsets = torch.arange(batch, dtype=block_table.dtype, device=block_table.device)
     table = offsets[:, None] * pages_per_row + columns
-    pages = inputs.pages.new_empty((num_pages, *inputs.pages.shape[1:]))
     payload = pages.view(num_pages, -1)
     key_bytes = pages.shape[1] * 128
     from flashinfer.experimental.attn_scores.prims_ts.runner import _fill_profile_fp8
@@ -122,19 +142,11 @@ def _capacity_tuning_inputs(inputs, max_keys):
 
 
 def _layer_runner(workspace):
-    """Time a trial's per-layer chain; only its first call publishes bounds.
-
-    Later calls skip the step's METADATA/BALANCE, or K1's inline bounds.
-    """
-    published = False
-
-    def run():
-        nonlocal published
-        output = workspace.run(step_metadata=not published)
-        published = True
-        return output
-
-    return run
+    """Publish this trial's bounds and schedule before any timed capture."""
+    # A step shares one plan across layers. Only the first use of this
+    # workspace publishes; the remaining layers reuse its bounds.
+    workspace.run(step_metadata=True)
+    return lambda: workspace.run(step_metadata=False)
 
 
 class PagedSelectiveTopK:
@@ -573,7 +585,7 @@ class PagedSelectiveTopK:
         if capturing and (bound is not None or geometry not in self._tactic_selected):
             return bound
 
-        from flashinfer.autotuner import AutoTuner
+        from flashinfer.autotuner import AutoTuner, TuningConfig
 
         tuner = AutoTuner.get()
         if bound is not None and not tuner.is_tuning_mode:
@@ -605,6 +617,13 @@ class PagedSelectiveTopK:
                 tactic_keys=tactic_keys,
                 tactic_indices=indices,
                 capture_owned=True,
+                # Decode reads layer-specific pages directly. Q and the new
+                # keys are fresh, but attention and MLP work separates reads
+                # of the same history. Use CUPTI to isolate one cold graph
+                # call without including the flush or warming those pages.
+                tuning_config=TuningConfig(
+                    use_cuda_graph=True, use_cold_l2_cache=True, prefer_cupti=True
+                ),
             )
             index = runner.choose_index(tuner, self.device)
         self._tactic_selected[geometry] = index
@@ -679,7 +698,7 @@ class PagedSelectiveTopK:
         if len(offers) > 1:
             choices = decode_shortlist(shape, max_tile_q=offers[0].k2.tile_q)
             tactic_keys = tuple((index, offer_key(choices[index])) for index in indices)
-            context = (shape.tuning_key(), decode_winner_source_digest())
+            context = (shape.tuning_key(), decode_winner_source_digest(), "layer_cupti")
             options = (self.deterministic, self.sort, self.return_topk_scores)
             if any(options):
                 context = (*context, options)

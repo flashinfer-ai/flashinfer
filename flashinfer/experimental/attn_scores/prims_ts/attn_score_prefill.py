@@ -102,6 +102,43 @@ def select_prefill_candidate(engine, choice):
         bind_rows()
 
 
+def _prefill_tuning_config(rows, keys, key, num_choices):
+    from flashinfer.autotuner import TuningConfig
+
+    # Chunked prefill projects Q and gathers the live K prefix (history
+    # included) into dense buffers just before scoring. Don't flush those
+    # writes. Time repeated graph calls with events to amortize host launches.
+    est_ms = max(0.10, (2 * rows * keys * key.num_heads * key.head_dim) / 2.56e12)
+    replays = 2
+    per_tactic_ms = min(80.0, 1800.0 / num_choices)
+    repeat = max(10, min(128, int(round(per_tactic_ms / (2 * replays * est_ms)))))
+    return TuningConfig(
+        use_cuda_graph=True,
+        cuda_graph_profile_replays=replays,
+        profiling_repeat=repeat,
+    )
+
+
+def _trial_counts(engine, choice, candidate):
+    """Read the private admission state after K3, before K1 reuses the arena."""
+    args = candidate.arguments.args
+    # K2 encodes bank overflow using the actual writer spans (including raster
+    # offsets). For pooled publication K3 publishes the same negative sentinel.
+    overflow = engine.counts < 0
+    # A deterministic selector can zero the total for tie recovery. Only a
+    # shortfall in the raw cursors on a nontrivial row is an underfill.
+    if choice.publication == "pooled":
+        cursors = args[5][:, 1:]
+    else:
+        cursors = args[3][:, : choice.raw_segments]
+    visible = args[6] - args[8]
+    underfill = (cursors.sum(dim=1) < engine.top_k) & (visible > engine.top_k)
+    over, under, tiles = torch.stack(
+        (overflow.sum(), (underfill & ~overflow).sum(), engine.recovery_queue[0])
+    ).tolist()
+    return dict(overflow=over, underfill=under, recovery_tiles=tiles)
+
+
 def _select_prefill_offer(engine, *, lookup_only):
     from .runner import PrimsTsAttnScoreRunner
 
@@ -128,12 +165,24 @@ def _select_prefill_offer(engine, *, lookup_only):
                 assert tuple(plan.key() for plan in trial_choices) == tuple(
                     plan.key() for plan in choices
                 ), "capacity profile changed prefill tactic keys"
-            chain, _ = _prepare_prefill_chain(trial, trial_choices[index])
+                engine._prefill_tuning_receipt = {"trials": runner.profile_observations}
+            plan = trial_choices[index]
+            chain, _ = _prepare_prefill_chain(trial, plan)
+            stages = dict(chain)
+            sample, candidate, select = (stages[name] for name in ("K1", "K2", "K3"))
 
             def launch():
-                for _, stage in chain:
-                    stage.run()
+                sample.run()
+                candidate.run()
+                select.run()
 
+            # Serving runs K4, but its recovery queue depends on the live
+            # chunk's scores. A synthetic capacity trial cannot predict that
+            # work. Record it outside the graph and rank on K1-K3 alone.
+            launch()
+            runner.profile_observations[runner.tactic_indices[index]] = _trial_counts(
+                trial, plan, candidate
+            )
             return launch
 
         runner = PrimsTsAttnScoreRunner(
@@ -147,10 +196,14 @@ def _select_prefill_offer(engine, *, lookup_only):
                 keys,
                 *engine._candidate_context,
                 "max-keys",
+                "k1-k3",
             ),
             tactic_indices=tuple(
                 getattr(engine, "_table_candidate_indices", {}).get(plan, index)
                 for index, plan in enumerate(choices)
+            ),
+            tuning_config=_prefill_tuning_config(
+                rows, keys, engine._candidate_key, len(choices)
             ),
         )
         try:
@@ -163,7 +216,7 @@ def _select_prefill_offer(engine, *, lookup_only):
 
 
 def run_prefill_candidate(engine, *, lookup_only=False):
-    """Select a joint sampler and candidate plan with recovery included in tuning."""
+    """Run the selected serving chain, including recovery regardless of tuning."""
     if not torch.cuda.is_current_stream_capturing() and engine._candidate_choices:
         _select_prefill_offer(engine, lookup_only=lookup_only)
     for _, stage in engine.stages:

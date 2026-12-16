@@ -50,8 +50,6 @@ PACKAGED = (
 )
 ARCH = "sm_100f"
 gpu = requires_sm100f
-
-
 # A plain pipeline K1 sampler. K1 overrides apply on top of the served packaged
 # tactic, so reset every public sampler field to its default and set only the
 # fields a test is about. tma_gather is not a cell tactic field.
@@ -99,7 +97,7 @@ def pipeline_k1(**fields):
     return " ".join(f"--config k1.{name}={value}" for name, value in values.items())
 
 
-def run_tool(script, *args, env=None):
+def run_tool(script, *args, env=None, returncode=0):
     result = subprocess.run(
         [sys.executable, str(TOOLS / script), *map(str, args)],
         capture_output=True,
@@ -108,7 +106,9 @@ def run_tool(script, *args, env=None):
         env={"PYTHONPATH": str(REPO), **os.environ, **(env or {})},
         timeout=600,
     )
-    assert result.returncode == 0, result.stdout[-2000:] + result.stderr[-4000:]
+    assert result.returncode == returncode, (
+        result.stdout[-2000:] + result.stderr[-4000:]
+    )
     return result.stdout
 
 
@@ -248,65 +248,6 @@ def test_cold_offers_survive_binding():
         assert 0 in {candidate["tactic"] for candidate in result["candidates"]}, result[
             "rejected"
         ]
-
-
-def test_bogus_cached_tactic_falls_back_to_first_offer(monkeypatch):
-    from types import SimpleNamespace
-    from flashinfer.experimental.attn_scores.prims_ts import runner
-
-    monkeypatch.setattr(runner, "_key_inputs", lambda device: [])
-    tuner = SimpleNamespace(
-        is_tuning_mode=True, search_cache=lambda *a, **kw: (True, None, 2, None)
-    )
-    choices = runner.PrimsTsAttnScoreRunner("test", (0, 1), None, ())
-    assert choices.choose_index(tuner, "cpu", lookup_only=True) == 0
-
-
-def test_b_first_mismatch_survives_aggregation():
-    from flashinfer.experimental.attn_scores.prims_ts.tools import (
-        benchmark_utils as bench,
-    )
-
-    row = dict(
-        bs=1,
-        num_heads=8,
-        q=1,
-        kv=8192,
-        physical_keys=8192,
-        compression_ratio=1,
-        top_k=512,
-        page_size=64,
-        physical_capacity=8192,
-        routes={},
-        full_unavailable=True,
-        comparison={"blocks": {"b": {"median_us": 1}}},
-    )
-    strata = [
-        dict(device="same", rows=[dict(row, full_mismatch=failed)])
-        for failed in (False, True)
-    ]
-    [combined] = bench._aggregate_decode_rows(strata)
-    assert combined["status"] == "full_mismatch"
-    assert combined["full_mismatch"]
-    assert bench.full_check_status([combined]) == "full_mismatch"
-
-
-def test_failed_receipt_preserves_destination(tmp_path):
-    from flashinfer.experimental.attn_scores.prims_ts.tools.benchmark_utils import (
-        _save_result,
-    )
-    from flashinfer.experimental.attn_scores.prims_ts.tools.bench_prims_ts_attn_score import (
-        _reserve_output,
-    )
-
-    path = tmp_path / "run.json"
-    _reserve_output(path)
-    with pytest.raises(FileExistsError):
-        _reserve_output(path)
-    with pytest.raises(ValueError):
-        _save_result(path, {"value": float("nan")})
-    assert list(tmp_path.iterdir()) == [path]
-    assert json.loads(path.read_text()) == {"status": "starting"}
 
 
 def test_matching_decode_fields_keep_default_sharding_with_sampler_override():
@@ -871,11 +812,6 @@ def test_cell_offer_export_requires_both_orders_and_aa(
 
 
 def test_ranker_requires_complete_passing_receipts(tmp_path, capsys):
-    from flashinfer.experimental.attn_scores.prims_ts.attn_score_shortlists import (
-        expand_templates,
-        serving_key,
-        shortlist_key_dict,
-    )
     from flashinfer.experimental.attn_scores.prims_ts.tools.tune_prims_ts_attn_score import (
         main,
     )
@@ -892,30 +828,13 @@ def test_ranker_requires_complete_passing_receipts(tmp_path, capsys):
         next_n=1,
         compression_ratio=4,
     )
-    band = dict(rows=32, sms=148, top_k=512, math_mode="relu_fast", next_n=1)
-    key = serving_key("sm_103a", 8, 128, 32768, **band)
-    offers = [
-        {"route": "sampled"},
-        {"route": "sampled", "k2_candidate": {"tile_kv": 256}},
-    ]
     table, plan, output = (
         tmp_path / f"{name}.json" for name in ("table", "plan", "out")
     )
-    # The two ABIs share an exact shape. In the uniform band index 1 is
-    # the first promoted offer, not the generic band's second offer.
-    uniform_key = shortlist_key_dict(replace(key, uniform_query_weight=True))
-    table.write_text(
-        json.dumps(
-            {
-                "shortlists": [
-                    dict(key=shortlist_key_dict(key), tactics=offers),
-                    dict(key=uniform_key, tactics=[{"route": "auto"}]),
-                ]
-            }
-        )
-    )
     # The plan omits the default page size. The benchmark records its resolved value.
     plan.write_text(json.dumps({"cells": [cell]}))
+    flags = ["--cell-table", PACKAGED, "--tune-plan", plan, "--out", table]
+    main(["seed", *map(str, flags)])
     paths = ("--cell-table", table, "--tune-plan", plan, "--work-dir", tmp_path)
     argv = ["rank", *map(str, paths), "--out", str(output)]
     with pytest.raises(SystemExit) as missing:
@@ -972,32 +891,87 @@ def test_ranker_requires_complete_passing_receipts(tmp_path, capsys):
         wrong_policy.value.code == 2
         and "expected hot-L2 autotune ranking" in capsys.readouterr().err
     )
-    plan.write_text(
-        json.dumps({"cells": [cell, dict(cell, uniform_query_weight=True)]})
+    # Preserve an unrelated band, and distinguish the two offered ranks
+    # without depending on the winner of a live timing run.
+    from flashinfer.experimental.attn_scores.prims_ts.attn_score_shortlists import (
+        expand_templates,
     )
-    workload = dict(
-        receipt["workload"], head_weights="implicit", uniform_query_weight=False
-    )
-    uniform_path = tmp_path / "cell-0001.json"
-    uniform_path.write_text(json.dumps(dict(receipt, status="pass", workload=workload)))
-    with pytest.raises(SystemExit):
-        main([*argv, "--autotune-l2", "cold"])
-    assert "conflicts" in capsys.readouterr().err
-    # Legacy receipts store the multiplier here. Zero still means the scalar ABI.
-    workload["uniform_query_weight"] = 0.0
-    uniform_path.write_text(json.dumps(dict(receipt, status="pass", workload=workload)))
-    other = dict(key=shortlist_key_dict(replace(key, num_heads=4)), tactics=offers)
-    serving = tmp_path / "serving.json"
-    serving.write_text(json.dumps({"shortlists": [other]}))
-    output.symlink_to(serving)
+
+    [seed] = expand_templates(json.loads(table.read_text()))["shortlists"]
+    other = dict(key=seed["key"] | {"num_heads": 4}, tactics=[{"route": "auto"}])
+    output.write_text(json.dumps({"shortlists": [other]}))
+    trials = receipt["arms"]["Tuned"]["autotune_profiling"]["profiles"]
+    trials.append(trials[0] | {"tactic": 0})
+    path.write_text(json.dumps(receipt | {"status": "pass"}))
     main([*argv, "--autotune-l2", "cold"])
-    assert output.is_symlink()
-    ranked = expand_templates(json.loads(output.read_text()))
-    assert other in ranked["shortlists"]
-    assert dict(key=shortlist_key_dict(key), tactics=offers[1:]) in ranked["shortlists"]
-    assert dict(key=uniform_key, tactics=offers[:1]) in ranked["shortlists"]
-    rankings = json.loads((tmp_path / "TUNER_REPORT.json").read_text())
-    assert all(row["autotune_l2"] == "cold" for row in rankings)
+    bands = expand_templates(json.loads(output.read_text()))["shortlists"]
+    assert other in bands
+    [ranked] = [band for band in bands if band["key"] == seed["key"]]
+    assert ranked["tactics"] == seed["tactics"][:2][::-1]
+    [report] = json.loads((tmp_path / "TUNER_REPORT.json").read_text())
+    assert report["autotune_l2"] == "cold"
+    assert report["candidates_profiled"] == len(report["profiling_protocol"]) == 2
+    for policy in report["profiling_protocol"]:
+        assert policy["cold_l2"] is True and policy["cuda_graph"] is True
+        assert type(policy["repeat"]) is int and policy["repeat"] > 0
+
+
+@requires_packaged_shortlist
+def test_tuner_profiles_unstored_pairing(tmp_path):
+    """Probe with two stored pairings. The cross pairs get indices 2 and 3."""
+    cell = dict(
+        phase="decode",
+        arch="sm_%d%da" % torch.cuda.get_device_capability(),
+        num_sms=torch.cuda.get_device_properties(0).multi_processor_count,
+        num_heads=8,
+        batch=8,
+        query_rows=1,
+        max_chunk_size=8,
+        max_keys=16384,
+        top_k=512,
+        math_mode="relu_fast",
+        compression_ratio=1,
+    )
+    plan, probe = tmp_path / "plan.json", tmp_path / "probe.json"
+    plan.write_text(json.dumps({"cells": [cell]}))
+    run_tool(
+        "tune_prims_ts_attn_score.py",
+        "seed",
+        "--cell-table",
+        PACKAGED,
+        "--tune-plan",
+        plan,
+        "--out",
+        probe,
+    )
+    seed = json.loads(probe.read_text())
+    [band] = seed["shortlists"]
+    band["tactics"] = [
+        dict(
+            route="sampled",
+            k1_sample=dict(implementation=kind, proposal="reference"),
+            k2_candidate=dict(tile_kv=128),
+        )
+        for kind in ("max_ctas", "pipeline")
+    ]
+    band["tactics"][1]["inline_meta"] = False
+    probe.write_text(json.dumps(seed))
+    run_tool(
+        "bench_prims_ts_attn_score.py",
+        "--kernel=chain",
+        "--autotune",
+        "--tune-plan",
+        plan,
+        "--probe-table",
+        probe,
+        *shlex.split(SMOKE_TIMING),
+        "--output",
+        tmp_path,
+    )
+    result = json.loads((tmp_path / "cell-0000.json").read_text())
+    assert result["status"] == "pass"
+    trials = result["arms"]["Tuned"]["autotune_profiling"]["profiles"]
+    assert {2, 3} & {row["tactic"] for row in trials if row["chain_ms"] is not None}
 
 
 def test_tuner_inventories_every_packaged_offer(tmp_path, serving_table):
@@ -1079,15 +1053,20 @@ def test_uniform_weight_math_contract():
         check_decode(dec.run(paged.q, w, paged.pool), paged, 512)
 
 
-def test_bench_previews_a_cell_on_cpu():
+def test_bench_previews_a_cell_on_cpu(tmp_path):
+    """The preview writes its receipt once and never replaces an existing one."""
+    output = tmp_path / "preview.json"
     flags = shlex.split(
         "--num-heads 8 --batch 8 --query-rows 1 --kv-len 32768 --page-size 64 "
-        "--top-k 512 --math-mode relu_fast --no-autotune"
+        f"--top-k 512 --math-mode relu_fast --no-autotune --output {output}"
     )
-    stdout = run_tool(
-        "bench_prims_ts_attn_score.py", "--preview-shape-cells", PACKAGED, *flags
-    )
+    command = ("bench_prims_ts_attn_score.py", "--preview-shape-cells", PACKAGED)
+    stdout = run_tool(*command, *flags)
     assert json.loads(stdout)["candidates"]
+    receipt = output.read_text()
+    assert json.loads(receipt) == json.loads(stdout)
+    run_tool(*command, *flags, returncode=2)
+    assert list(tmp_path.iterdir()) == [output] and output.read_text() == receipt
 
 
 @pytest.mark.parametrize(

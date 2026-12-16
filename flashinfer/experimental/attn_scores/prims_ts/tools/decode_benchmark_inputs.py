@@ -507,6 +507,8 @@ def _build_decode_public_route(
         return lambda: binding.run(step_metadata=False)
 
     def prepare_layer_capture():
+        # Unlike prefill plan(), the first paged run publishes the step's
+        # bounds. Prime this binding before capturing a layer that reuses them.
         capture = prepare_graph()
         layer = layer_call(getattr(capture.owner, "_last_workspace", None))
         return replace(capture, launch=layer) if layer is not None else capture
