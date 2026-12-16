@@ -80,8 +80,9 @@ _NVFP4_KV = (torch.uint8,) + (
     (torch.float4_e2m1fn_x2,) if hasattr(torch, "float4_e2m1fn_x2") else ()
 )
 _FP8_HEAD_DIMS = (64, 128)
-# the right bound of a masked plan's window band: past any KV length, so the band cuts only on the left
-_MASKED_BAND_RIGHT = 1 << 20
+# the right bound of a masked plan's window band: past any KV position, so the band cuts only on the left (a fixed value,
+# so one graph serves every plan)
+_MASKED_BAND_RIGHT = 1 << 30
 # kv_fmt of a plan: "half" (the dtype of Q), "fp8", "nvfp4" or "th" (fp8 with per-(token, KV head) scales)
 _SCALED_FMTS = ("nvfp4", "th")  # formats with kv_cache_sf tensors
 
@@ -1631,7 +1632,9 @@ class CudnnBatchInvariantAttention:
         if p["window"] < 0:
             return {}
         band = {"diagonal_band_left_bound": p["window"] + 1}
-        if p.get("masked", False):
+        if p.get(
+            "masked", False
+        ):  # planned non-causal: no use_causal_mask_bottom_right
             band["diagonal_alignment"] = cudnn.diagonal_alignment.BOTTOM_RIGHT
             band["diagonal_band_right_bound"] = _MASKED_BAND_RIGHT
         return band
