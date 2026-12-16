@@ -288,7 +288,10 @@ def get_deepgemm_artifact_path() -> str:
 
 
 def hash_to_hex(s: str) -> str:
-    md5 = hashlib.md5()
+    # A name for a prebuilt cubin, not a security use. Keep md5 so the names
+    # still match the published cubins; usedforsecurity=False lets it run on
+    # FIPS-enabled hosts, where hashlib.md5() raises ValueError without it.
+    md5 = hashlib.md5(usedforsecurity=False)
     md5.update(s.encode("utf-8"))
     return md5.hexdigest()[0:12]
 
