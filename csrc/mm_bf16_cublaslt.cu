@@ -51,13 +51,15 @@ const __nv_bfloat16* get_bias_ptr(const ffi::Optional<TensorView>& bias, int64_t
 
 }  // namespace
 
-// Serialize the heuristic algorithms for the problem with mat1's N, K and bias, but
-// algo_m rows, into a CPU uint8 tensor.
+// Serialize the heuristic algorithms and their canonical configurations for the problem with
+// mat1's N, K and bias, but algo_m rows.
 // algo_buffer: CPU uint8 tensor of size >= kMaxAlgorithms * kAlgoBytes.
+// identity_buffer: CPU int64 tensor of size >= max_algos * kAlgoIdentityFields.
 // Returns number of algorithms written.
 int64_t mm_bf16_cublaslt_get_algos(TensorView mat1, TensorView mat2, ffi::Optional<TensorView> bias,
                                    TensorView out, TensorView workspace_buffer,
-                                   int64_t cublas_handle, TensorView algo_buffer, int64_t algo_m) {
+                                   int64_t cublas_handle, TensorView algo_buffer,
+                                   TensorView identity_buffer, int64_t algo_m) {
   CHECK_CUDA(mat1);
   CHECK_CUDA(mat2);
   CHECK_CUDA(out);
@@ -68,6 +70,12 @@ int64_t mm_bf16_cublaslt_get_algos(TensorView mat1, TensorView mat2, ffi::Option
   CHECK_DIM(2, out);
   CHECK_CPU(algo_buffer);
   CHECK_CONTIGUOUS(algo_buffer);
+  CHECK_CPU(identity_buffer);
+  CHECK_CONTIGUOUS(identity_buffer);
+  TVM_FFI_ICHECK_EQ(identity_buffer.dtype().code, kDLInt);
+  TVM_FFI_ICHECK_EQ(identity_buffer.dtype().bits, 64);
+  TVM_FFI_ICHECK_EQ(algo_buffer.dtype().code, kDLUInt);
+  TVM_FFI_ICHECK_EQ(algo_buffer.dtype().bits, 8);
   CHECK_CUDA(workspace_buffer);
 
   int64_t m = mat1.size(0);
@@ -79,17 +87,43 @@ int64_t mm_bf16_cublaslt_get_algos(TensorView mat1, TensorView mat2, ffi::Option
   TVM_FFI_ICHECK_EQ(out.size(0), m) << "out M dimension mismatch";
   TVM_FFI_ICHECK_EQ(out.size(1), n) << "out N dimension mismatch";
   TVM_FFI_ICHECK_GT(algo_m, 0) << "algo_m must be positive";
+  const int max_algos = static_cast<int>(algo_buffer.numel() * get_element_size(algo_buffer) /
+                                         flashinfer::mm_bf16_cublaslt::kAlgoBytes);
+  TVM_FFI_ICHECK_GT(max_algos, 0) << "algo_buffer must hold at least one descriptor";
+  TVM_FFI_ICHECK_GE(identity_buffer.numel(), static_cast<int64_t>(max_algos) *
+                                                 flashinfer::mm_bf16_cublaslt::kAlgoIdentityFields)
+      << "identity_buffer must hold max_algos * kAlgoIdentityFields elements";
   cudaDataType_t d_type = get_d_type(out.dtype());
   const auto* bias_ptr = get_bias_ptr(bias, n);
 
   ffi::CUDADeviceGuard device_guard(mat1.device().device_id);
   auto lt_handle = reinterpret_cast<cublasLtHandle_t>(cublas_handle);
-  int max_algos = static_cast<int>(algo_buffer.numel() * get_element_size(algo_buffer) /
-                                   flashinfer::mm_bf16_cublaslt::kAlgoBytes);
   return static_cast<int64_t>(flashinfer::mm_bf16_cublaslt::get_algorithms(
       static_cast<int>(algo_m), static_cast<int>(n), static_cast<int>(k), d_type, bias_ptr,
       workspace_buffer.numel() * get_element_size(workspace_buffer), lt_handle,
-      algo_buffer.data_ptr(), max_algos));
+      algo_buffer.data_ptr(), max_algos, static_cast<int64_t*>(identity_buffer.data_ptr())));
+}
+
+// Read the canonical configuration of one persisted descriptor. No GPU work is launched.
+int64_t mm_bf16_cublaslt_get_algo_identity(TensorView algo_buffer, TensorView identity_buffer,
+                                           int64_t workspace_size_in_bytes) {
+  CHECK_CPU(algo_buffer);
+  CHECK_CONTIGUOUS(algo_buffer);
+  CHECK_CPU(identity_buffer);
+  CHECK_CONTIGUOUS(identity_buffer);
+  TVM_FFI_ICHECK_EQ(algo_buffer.dtype().code, kDLUInt);
+  TVM_FFI_ICHECK_EQ(algo_buffer.dtype().bits, 8);
+  TVM_FFI_ICHECK_EQ(identity_buffer.dtype().code, kDLInt);
+  TVM_FFI_ICHECK_EQ(identity_buffer.dtype().bits, 64);
+  TVM_FFI_ICHECK_EQ(algo_buffer.numel() * get_element_size(algo_buffer),
+                    static_cast<int64_t>(flashinfer::mm_bf16_cublaslt::kAlgoBytes));
+  TVM_FFI_ICHECK_EQ(identity_buffer.numel() * get_element_size(identity_buffer),
+                    flashinfer::mm_bf16_cublaslt::kAlgoIdentityFields * sizeof(int64_t));
+  auto* identity = static_cast<int64_t*>(identity_buffer.data_ptr());
+  return flashinfer::bmm_fp8::get_algo_identity(algo_buffer.data_ptr(), workspace_size_in_bytes,
+                                                identity)
+             ? 0
+             : identity[0] - 1000;
 }
 
 // Run the matmul with algo_desc, a CPU uint8 tensor of kAlgoBytes holding a serialized
@@ -149,5 +183,7 @@ int64_t mm_bf16_cublaslt_run_with_descriptor(TensorView mat1, TensorView mat2,
 }
 
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(mm_bf16_cublaslt_get_algos, mm_bf16_cublaslt_get_algos);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(mm_bf16_cublaslt_get_algo_identity,
+                              mm_bf16_cublaslt_get_algo_identity);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(mm_bf16_cublaslt_run_with_descriptor,
                               mm_bf16_cublaslt_run_with_descriptor);
