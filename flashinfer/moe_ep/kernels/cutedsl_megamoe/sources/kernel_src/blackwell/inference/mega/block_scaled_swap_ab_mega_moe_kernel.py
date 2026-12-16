@@ -1459,18 +1459,23 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
                     topk_indices=topk_indices,
                 )
             else:
-                self._topk_reduce(
-                    pre_reduced_activation,
-                    pre_reduced_activation_sf,
-                    output_activation,
-                    reduce_scores,
-                    stream,
-                    remote_partials=combine_landing,
-                    message_index=combine_message_index,
-                    topk_indices=topk_indices,
-                    local_rank=local_rank,
-                    shared_term=shared_output if cutlass.const_expr(self.reduce_shared_output) else None,
-                )
+                output_activation, run_reduce = self._bound_reduce_rows(output_activation, shared_execution_rows)
+                if run_reduce:
+                    self._topk_reduce(
+                        pre_reduced_activation,
+                        pre_reduced_activation_sf,
+                        output_activation,
+                        reduce_scores,
+                        stream,
+                        remote_partials=combine_landing,
+                        message_index=combine_message_index,
+                        topk_indices=topk_indices,
+                        local_rank=local_rank,
+                        shared_term=shared_output if cutlass.const_expr(self.reduce_shared_output) else None,
+                    )
+                elif cutlass.const_expr(shared_execution_rows is not None):
+                    # Keep the tail-ordered dependency on ranks with no local rows.
+                    self._wait_for_fc12_tail().launch(grid=[1, 1, 1], block=[32, 1, 1], stream=stream, use_pdl=True)
 
     @cute.kernel
     def _kernel(

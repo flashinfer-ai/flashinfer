@@ -84,6 +84,23 @@ class SharedExpertKernelMixin:
             scheduler._shared_execution_rows = shared_execution_rows
             scheduler._shared_execution_blocks = ceil_div(shared_execution_rows, Int32(scheduler._shared_tile_n))
 
+    @cute.jit
+    def _bound_reduce_rows(self, output_activation: cute.Tensor, shared_execution_rows: Optional[Int32]):
+        """The reduce output limited to the live rows, and whether any row is left to reduce."""
+        run_reduce = True
+        if cutlass.const_expr(shared_execution_rows is not None):
+            output_rows = cutlass.min(Int32(output_activation.shape[0]), shared_execution_rows)
+            output_activation = cute.make_tensor(
+                output_activation.iterator,
+                cute.make_layout((output_rows, self.hidden_size), stride=output_activation.stride),
+            )
+            run_reduce = output_rows > Int32(0)
+        return output_activation, run_reduce
+
+    @cute.kernel
+    def _wait_for_fc12_tail(self):
+        cute.arch.griddepcontrol_wait()
+
     @staticmethod
     def check_shared_dims(shared: dict) -> None:
         """Raise unless the shared kind is an mxfp8 kind and the shared GEMM sizes are positive static ints in whole SF

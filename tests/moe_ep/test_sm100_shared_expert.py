@@ -597,7 +597,8 @@ def test_shared_expert_runs_live_rows_only(launch, monkeypatch):
     output matches the routed reference and, with every route masked, the
     shared FFN alone. Shared output rows past the last live token tile keep a
     sentinel written before the launch, which a capacity-wide shared pass
-    would overwrite.
+    would overwrite, and so do output rows past the staged ones, which a
+    capacity-wide reduce would overwrite.
     """
     _require_blackwell()
     from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe import sources as pkg
@@ -675,6 +676,7 @@ def test_shared_expert_runs_live_rows_only(launch, monkeypatch):
                 if masked:
                     tensors.topk_ids.fill_(-1)
                 workspace.shared_output.fill_(sentinel)
+                workspace.output_activation.fill_(sentinel)
                 output = layer.forward(tensors)
                 torch.cuda.synchronize()
                 indices, expected = pkg.sampled_reference(
@@ -688,6 +690,9 @@ def test_shared_expert_runs_live_rows_only(launch, monkeypatch):
                 untouched = worst(
                     (workspace.shared_output[live_end:].float() != sentinel).sum()
                 )
+                unreduced = worst(
+                    (workspace.output_activation[rows:].float() != sentinel).sum()
+                )
                 written = worst(
                     (workspace.shared_output[:rows].float() == sentinel)
                     .all(dim=-1)
@@ -697,10 +702,11 @@ def test_shared_expert_runs_live_rows_only(launch, monkeypatch):
                     reference >= 0.025
                     or (masked and alone >= 1e-3)
                     or untouched != 0
+                    or unreduced != 0
                     or written != 0
                 ):
                     failures.append(
-                        (rows, masked, reference, alone, untouched, written)
+                        (rows, masked, reference, alone, untouched, unreduced, written)
                     )
     finally:
         layer.destroy()

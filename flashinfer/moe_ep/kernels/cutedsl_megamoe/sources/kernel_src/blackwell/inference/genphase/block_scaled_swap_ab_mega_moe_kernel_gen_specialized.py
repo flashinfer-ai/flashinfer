@@ -1316,15 +1316,20 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
         )
         if cutlass.const_expr(not self.reduce_topk_in_kernel):
             reduce_scores = None if cutlass.const_expr(self.apply_topk_at_fc1) else topk_scores
-            self._topk_reduce(
-                pre_reduced_activation,
-                None,
-                output_activation,
-                reduce_scores,
-                stream,
-                topk_indices=topk_indices,
-                shared_term=shared_output if cutlass.const_expr(self.reduce_shared_output) else None,
-            )
+            output_activation, run_reduce = self._bound_reduce_rows(output_activation, shared_execution_rows)
+            if run_reduce:
+                self._topk_reduce(
+                    pre_reduced_activation,
+                    None,
+                    output_activation,
+                    reduce_scores,
+                    stream,
+                    topk_indices=topk_indices,
+                    shared_term=shared_output if cutlass.const_expr(self.reduce_shared_output) else None,
+                )
+            elif cutlass.const_expr(shared_execution_rows is not None):
+                # Keep the tail-ordered dependency on ranks with no local rows.
+                self._wait_for_fc12_tail().launch(grid=[1, 1, 1], block=[32, 1, 1], stream=stream, use_pdl=True)
 
     @property
     def lazy_comm_waits(self) -> bool:
