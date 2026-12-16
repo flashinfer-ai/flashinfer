@@ -1,11 +1,6 @@
 # Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
-"""The dispatcher of the batch-invariant GEMM classes: a ranking heuristic over the class's configuration space.
-
-For a shape, layout, format and part it orders the records of the enumerated space by a per-tile roofline estimate
-(SM-cycles of the launch) and `schedule.default_config` takes the first; `schedule.rank_topk` hands the first ``k`` to
-FlashInfer's autotuner. Nothing here reaches the bits: every record of the space computes the class (R3), the heuristic
-only orders them, so it may be as rough as it is.
+"""GEMM cost model used by grouped MoE and the standalone GEMM Lean cases.
 
 The estimate uses the part's numbers (SM count, co-resident cluster capacity per cluster size, L2 size, the dense bf16
 MMA rate per SM, the L2 -> SMEM and HBM bandwidths per SM; the capacity and the L2 size are the device's own once the
@@ -191,7 +186,7 @@ def decode_sane(
     guard leaves out the 16-wide tile because its 16-byte B box wastes the TMA's transactions; ``narrow_tiles`` admits it
     for the block-scale class, whose decode block is bounded by the per-block accumulator hand-off (`estimate_cycles`),
     not by the box, so the narrowest tile that still fits the part in one wave streams the weight through the most CTAs.
-    Records outside the guard stay members of the space (the autotuner may still reach them)."""
+    Records outside the guard remain in the configuration space used by the conformance model."""
     if M > DECODE_M:
         return True
     if swapped:
@@ -278,9 +273,12 @@ def estimate_cycles(
     out_bytes: int = 2,
     c: Optional[Dict[str, float]] = None,
     nominal: bool = False,
+    epi_tile_cycles: float = 0.0,
 ) -> float:
     """SM-cycles of the launch for record ``k`` at the shape: waves of CTA tiles over the part's co-resident cluster
-    capacity, each the slower of its MMA and its L2 -> SMEM traffic per k-step plus a floor, bounded below by the shared
+    capacity, each the slower of its MMA and its L2 -> SMEM traffic per k-step plus a floor -- and no shorter than
+    ``epi_tile_cycles``, a caller's per-tile epilogue work (the accumulator stages overlap a tile's epilogue with the next
+    tile's mainloop, so a tile costs the longer of the two; 0 for the dense bodies) -- bounded below by the shared
     L2 fabric and by the operands' HBM bytes, plus the stall of the bytes the scheduler's tile order fetches again
     (`hbm_traffic`) beyond what the body's duration streams unnoticed, the epilogue and (workspace split) the fixup;
     raster, swizzle and 2-CTA adjustments multiply. ``b_major`` does not enter the estimate (the narrow-tile cost is
@@ -368,7 +366,7 @@ def estimate_cycles(
             )
             + p["step_floor"]
         )
-    body = waves * ksteps * step
+    body = waves * max(ksteps * step, epi_tile_cycles)
     active = ctas_m * n_tiles * items * k.cluster_k
     l2_total = (
         active
@@ -513,19 +511,24 @@ def rank(
 # the memos built on a ranking (`schedule.default_config`'s pick, `schedule.rank_topk`'s list) are cleared with it, so a
 # device's registered numbers invalidate them the way they invalidate the rankings
 _RANK_DEPENDENT_CACHES: List[Callable[[], None]] = []
+_RANK_CLEAR_OBSERVERS: List[Callable[[], None]] = []
 _rank_cache_clear = rank.cache_clear
 
 
 def clear_rank_cache() -> None:
-    """Forget every cached ranking and every memo built on one."""
+    """Forget every cached ranking and every memo built on one, then run the observers: whatever an observer marks (a
+    generation counter) changes only once nothing from before the clear can be read."""
     _rank_cache_clear()
     for clear in _RANK_DEPENDENT_CACHES:
         clear()
+    for seen in _RANK_CLEAR_OBSERVERS:
+        seen()
 
 
-def on_rank_cache_clear(clear: Callable[[], None]) -> None:
-    """Register a memo's ``cache_clear`` to run whenever the rankings are forgotten (``rank.cache_clear()`` included)."""
-    _RANK_DEPENDENT_CACHES.append(clear)
+def on_rank_cache_clear(clear: Callable[[], None], after: bool = False) -> None:
+    """Register a memo's ``cache_clear`` to run whenever the rankings are forgotten (``rank.cache_clear()`` included).
+    ``after``: an observer, run once every memo is cleared, whatever the order the modules registered in."""
+    (_RANK_CLEAR_OBSERVERS if after else _RANK_DEPENDENT_CACHES).append(clear)
 
 
 rank.cache_clear = clear_rank_cache  # type: ignore[method-assign]

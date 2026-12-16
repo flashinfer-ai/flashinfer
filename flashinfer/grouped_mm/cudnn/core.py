@@ -30,7 +30,11 @@ from ...gemm.gemm_base import (
     _get_real_fp4_shape_from_packed_uint8,
     _retain_cudnn_graph_if_capturing,
 )
-from ...utils import _get_stream_cache_buf, get_compute_capability
+from ...utils import (
+    _get_stream_cache_buf,
+    _configure_cudnn_compiled_cache,
+    get_compute_capability,
+)
 
 # ---------------------------------------------------------------------------
 # Optional cuDNN import
@@ -151,6 +155,7 @@ def _get_handle(device: torch.device):
     key = (device.type, device.index)
     if key not in _cudnn_handles:
         _check_cudnn()
+        _configure_cudnn_compiled_cache()
         _cudnn_handles[key] = cudnn.create_handle()
     stream = torch.cuda.current_stream(device).cuda_stream
     cudnn.set_stream(handle=_cudnn_handles[key], stream=stream)

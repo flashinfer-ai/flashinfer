@@ -232,28 +232,99 @@ def _rank_mm_fp4_autotune_tactics(valid_tactics, m, n, real_k, sm_count, max_tac
     return sorted(valid_tactics, key=score, reverse=True)[:max_tactics]
 
 
-def _rank_mm_mxfp8_autotune_tactics(valid_tactics, m, n, real_k, sm_count, max_tactics):
-    """Optional bounded search; keep all low-M split-K candidates.
+# Per-tile cost of one persistent-kernel wave on SM100/SM103 MXFP8:
+# K * ns_per_k + fixed_us, least-squares fit over every tactic of a cold-L2
+# CUPTI sweep on B300. Only the ratios between tiles matter.
+# Bump when _rank_mm_mxfp8_autotune_tactics orders differently: it is part of
+# the tactic cache key, so cached shortlist winners retune once.
+_MM_MXFP8_RANK_POLICY = "wave-fit-v1"
 
-    The shared score was calibrated for FP4. MXFP8 uses the full search by
-    default until target-GPU comparisons establish a suitable candidate budget.
+_MM_MXFP8_TILE_WAVE_COST = {
+    # (tile_m, tile_n): (ns per K element, fixed us)
+    (128, 8): (0.941, 2.36),
+    (128, 16): (0.921, 2.87),
+    (128, 32): (1.052, 2.78),
+    (128, 64): (1.306, 0.62),
+    (128, 128): (1.798, 1.15),
+    (128, 192): (2.295, 1.59),
+    (128, 256): (2.911, 2.30),
+    (256, 64): (1.179, 0.64),
+    (256, 128): (1.577, 1.09),
+    (256, 192): (2.079, 1.47),
+    (256, 256): (2.639, 2.12),
+}
+# Cluster shapes tried per (tile, swap_ab), most often fastest first.
+_MM_MXFP8_CLUSTER_ORDER = {128: ((1, 1), (1, 2)), 256: ((2, 1), (2, 2))}
+# Up to this M the swap-AB narrow tiles (kernel N = M) are listed first.
+_MM_MXFP8_NARROW_MAX_M = 32
+_MM_MXFP8_NARROW_TILES = 3
+_MM_MXFP8_PREFETCH_MIN_K = 8192
+
+
+def _mm_mxfp8_wave_count(m, n, sm_count, tile, cluster, swap_ab):
+    tile_m, tile_n = tile
+    prob_m, prob_n = (n, m) if swap_ab else (m, n)
+    ctas_m = -(-prob_m // tile_m) * (2 if tile_m == 256 else 1)
+    ctas_n = -(-prob_n // tile_n)
+    ctas = (
+        -(-ctas_m // cluster[0]) * cluster[0] * (-(-ctas_n // cluster[1]) * cluster[1])
+    )
+    return -(-ctas // sm_count)
+
+
+def _rank_mm_mxfp8_autotune_tactics(valid_tactics, m, n, real_k, sm_count, max_tactics):
+    """Return at most ``max_tactics`` of ``valid_tactics`` worth profiling.
+
+    0 keeps the full search. Every split-K tactic is kept. Persistent tactics
+    are grouped by (tile, swap_ab) and the groups ranked by the modeled time
+    waves * (K * ns_per_k + fixed) from ``_MM_MXFP8_TILE_WAVE_COST``; each group
+    contributes its preferred cluster shapes, plus the prefetch variants at long
+    K. Up to M = 32 the narrowest swap-AB tiles covering M come first.
     """
     if max_tactics == 0 or len(valid_tactics) <= max_tactics:
         return valid_tactics
     split_k = [t for t in valid_tactics if t[-1] > 1]
-    persistent = [t for t in valid_tactics if t[-1] == 1]
+    persistent = {t for t in valid_tactics if t[-1] == 1}
     if max_tactics < len(split_k) + 1:
         raise ValueError(
             "MXFP8 tactic budget must retain split-K and at least one persistent tactic"
         )
-    ranked = sorted(
-        persistent,
-        key=lambda t: _score_block_scaled_tactic(
-            m, n, real_k, sm_count, t[0], t[1], t[2]
-        ),
-        reverse=True,
-    )
-    return ranked[: max_tactics - len(split_k)] + split_k
+    prefetch = (False, True) if real_k >= _MM_MXFP8_PREFETCH_MIN_K else (False,)
+
+    def group_cost(group):
+        tile, swap_ab = group
+        if tile not in _MM_MXFP8_TILE_WAVE_COST:
+            return float("inf")
+        ns_per_k, fixed_us = _MM_MXFP8_TILE_WAVE_COST[tile]
+        waves = _mm_mxfp8_wave_count(
+            m, n, sm_count, tile, _MM_MXFP8_CLUSTER_ORDER[tile[0]][0], swap_ab
+        )
+        return waves * (real_k * ns_per_k * 1e-3 + fixed_us)
+
+    groups = sorted({(t[0], t[2]) for t in persistent}, key=group_cost)
+    if m <= _MM_MXFP8_NARROW_MAX_M:
+        narrow = sorted(
+            {
+                tile
+                for tile, swap_ab in groups
+                if swap_ab and tile[0] == 128 and tile[1] <= 64
+            },
+            key=lambda tile: (tile[1] < min(m, 64), tile[1]),
+        )[:_MM_MXFP8_NARROW_TILES]
+        groups = [(tile, True) for tile in narrow] + [
+            g for g in groups if g not in {(tile, True) for tile in narrow}
+        ]
+    shortlist = list(split_k)
+    for tile, swap_ab in groups:
+        for cluster in _MM_MXFP8_CLUSTER_ORDER.get(tile[0], ()):
+            for use_prefetch in prefetch:
+                tactic = (tile, cluster, swap_ab, use_prefetch, 1)
+                if tactic in persistent and tactic not in shortlist:
+                    shortlist.append(tactic)
+    # Tactics outside the modeled groups (other clusters) only fill a budget
+    # the groups leave unused.
+    shortlist += [t for t in valid_tactics if t[-1] == 1 and t not in shortlist]
+    return shortlist[:max_tactics]
 
 
 def _select_sm100_mm_fp4_cute_dsl_tactic(m, n, real_k, sm_count, sf_vec_size):

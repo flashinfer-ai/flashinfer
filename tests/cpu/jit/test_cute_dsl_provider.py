@@ -1,0 +1,335 @@
+"""CuTe-DSL kernels served from jit-cache providers (no GPU, no CuTe compile)."""
+
+import json
+from pathlib import Path
+
+import pytest
+
+from flashinfer.jit import cute_dsl_aot, cute_dsl_core
+from flashinfer.jit import env as jit_env
+
+
+class _ExportedKernel:
+    def __init__(self, payload):
+        self.payload = payload
+
+    def export_to_c(self, path, function_name):
+        Path(path).write_bytes(self.payload)
+
+
+@pytest.fixture
+def cache(monkeypatch, tmp_path):
+    monkeypatch.setattr(jit_env, "FLASHINFER_JIT_DIR", tmp_path / "jit")
+    monkeypatch.setattr(cute_dsl_core, "get_tmpdir", lambda: tmp_path)
+    monkeypatch.setattr(
+        cute_dsl_core.JitSpecCuteDsl,
+        "_load_object",
+        lambda spec, path: Path(path).read_bytes(),
+    )
+    monkeypatch.setattr(jit_env, "FLASHINFER_AOT_PROVIDERS", ())
+    monkeypatch.setenv("CUTE_DSL_ARCH", "sm_103a")
+    monkeypatch.delenv("FLASHINFER_CUTE_DSL_DISABLE_CACHE", raising=False)
+    monkeypatch.delenv("FLASHINFER_DISABLE_JIT", raising=False)
+    cute_dsl_core._read_provider_meta.cache_clear()
+    return tmp_path
+
+
+def _spec(name="k0", payload=b"provider", source="src"):
+    return cute_dsl_core.JitSpecCuteDsl(
+        "fam", name, lambda: _ExportedKernel(payload), source
+    )
+
+
+def _install_provider(monkeypatch, root, specs, *, arch="sm103a", meta=None):
+    """Lay out a provider the way compile_and_package_cute_dsl does."""
+    module_dir = root / specs[0].module_dir_name
+    module_dir.mkdir(parents=True)
+    for spec in specs:
+        (module_dir / spec.object_path.name).write_bytes(b"provider")
+    (module_dir / "meta.json").write_text(json.dumps(meta or specs[0].provider_meta))
+    provider = jit_env.AOTProvider(
+        provider_id=arch,
+        distribution="flashinfer-jit-cache-" + arch,
+        version="0",
+        jit_cache_dir=root,
+        cuda_architectures=frozenset({arch}),
+        modules=frozenset({module_dir.name}),
+    )
+    monkeypatch.setattr(jit_env, "FLASHINFER_AOT_PROVIDERS", (provider,))
+    cute_dsl_core._read_provider_meta.cache_clear()
+    return module_dir
+
+
+@pytest.mark.cpu_only
+def test_provider_hit_does_not_compile(cache, monkeypatch):
+    module_dir = _install_provider(monkeypatch, cache / "provider", [_spec()])
+    spec = cute_dsl_core.JitSpecCuteDsl(
+        "fam", "k0", lambda: pytest.fail("compiled despite provider"), "src"
+    )
+    assert spec.is_compiled
+    assert spec.build_and_load() == b"provider"
+    assert spec.get_library_path() == module_dir / "k0.o"
+    assert not (cache / "jit").exists(), "provider hit wrote to the JIT dir"
+
+
+@pytest.mark.cpu_only
+def test_provider_hit_with_jit_disabled(cache, monkeypatch):
+    _install_provider(monkeypatch, cache / "provider", [_spec()])
+    monkeypatch.setenv("FLASHINFER_DISABLE_JIT", "1")
+    assert _spec(payload=b"jit").build_and_load() == b"provider"
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "case",
+    ["other_kernel", "other_source", "other_arch", "other_dsl", "tvm_ffi_off"],
+)
+def test_provider_miss_falls_back_to_jit(cache, monkeypatch, case):
+    provider_spec = _spec()
+    meta = dict(provider_spec.provider_meta)
+    arch = "sm103a"
+    kwargs = {}
+    if case == "other_kernel":
+        kwargs["name"] = "k1"
+    elif case == "other_source":
+        kwargs["source"] = "changed"
+    elif case == "other_arch":
+        arch = "sm100a"
+    elif case == "other_dsl":
+        meta["cute_dsl_provider_version"] = "nvidia-cutlass-dsl==0.0.0"
+    _install_provider(
+        monkeypatch, cache / "provider", [provider_spec], arch=arch, meta=meta
+    )
+    if case == "tvm_ffi_off":
+        spec = cute_dsl_core.JitSpecCuteDsl(
+            "fam", "k0", None, "src", enable_tvm_ffi=False
+        )
+        # A different export format names a different module directory meta.
+        assert spec.provider_meta != provider_spec.provider_meta
+        return
+    spec = _spec(payload=b"jit", **kwargs)
+    assert not spec.is_compiled
+    assert spec.build_and_load() == b"jit"
+    assert spec.object_path.is_file()
+
+
+@pytest.mark.cpu_only
+def test_unloadable_provider_object_falls_back_to_jit(cache, monkeypatch):
+    provider_root = cache / "provider"
+    _install_provider(monkeypatch, provider_root, [_spec()])
+
+    def load(spec, path):
+        if Path(path).is_relative_to(provider_root):
+            raise OSError("corrupt object")
+        return Path(path).read_bytes()
+
+    monkeypatch.setattr(cute_dsl_core.JitSpecCuteDsl, "_load_object", load)
+    assert _spec(payload=b"jit").build_and_load() == b"jit"
+
+
+@pytest.mark.cpu_only
+def test_provider_meta_ignores_torch_and_python(cache, monkeypatch):
+    spec = _spec()
+    assert "cute_dsl_version" in spec.expected_meta
+    assert "cute_dsl_version" not in spec.provider_meta
+    version = spec.provider_meta["cute_dsl_provider_version"]
+    assert "torch" not in version and "cpython" not in version
+    assert spec.provider_meta["arch"] == spec.expected_meta["arch"] == "sm103a"
+
+
+@pytest.mark.cpu_only
+def test_source_hash_is_relocatable(tmp_path, monkeypatch):
+    from flashinfer.jit import _cute_dsl_source as source
+
+    package = tmp_path / "a" / "flashinfer"
+    other = tmp_path / "b" / "flashinfer"
+    for root in (package, other):
+        (root / "kernels").mkdir(parents=True)
+        (root / "kernels" / "k.py").write_text("x = 1\n")
+    monkeypatch.delenv("FLASHINFER_CUTE_DSL_STRICT_CACHE_KEY", raising=False)
+    monkeypatch.setattr(source, "_PACKAGE_DIR", package)
+    first = source._hash_source_files((str(package / "kernels" / "k.py"),))
+    monkeypatch.setattr(source, "_PACKAGE_DIR", other)
+    assert source._hash_source_files((str(other / "kernels" / "k.py"),)) == first
+    (other / "kernels" / "k.py").write_text("x = 2\n")
+    assert source._hash_source_files((str(other / "kernels" / "k.py"),)) != first
+
+
+def make_fake_spec(config):
+    name, payload = config
+    return cute_dsl_core.JitSpecCuteDsl(
+        "fam", name, lambda: _ExportedKernel(payload.encode()), "src"
+    )
+
+
+def _fake_configs(arch):
+    return {"k0": ("k0", "zero"), "k1": ("k1", "one")}
+
+
+@pytest.mark.cpu_only
+def test_package_then_serve(cache, monkeypatch):
+    operation = cute_dsl_aot.CuteDslAOTOperation(
+        "fam", frozenset({"sm103a"}), _fake_configs, make_fake_spec
+    )
+    out = cache / "provider"
+    summary = cute_dsl_aot.compile_and_package_cute_dsl(
+        "sm103a", out, [operation], workers=1
+    )
+    assert summary == {"fam_sm103a_cute_dsl": 2}
+    module_dir = out / "fam_sm103a_cute_dsl"
+    assert json.loads((module_dir / "meta.json").read_text()) == (
+        make_fake_spec(("k0", "")).provider_meta
+    )
+    # Serve from the packaged provider with an empty JIT dir.
+    monkeypatch.setattr(jit_env, "FLASHINFER_JIT_DIR", cache / "fresh")
+    provider = jit_env.AOTProvider(
+        "sm103a", "d", "0", out, frozenset({"sm103a"}), frozenset({module_dir.name})
+    )
+    monkeypatch.setattr(jit_env, "FLASHINFER_AOT_PROVIDERS", (provider,))
+    cute_dsl_core._read_provider_meta.cache_clear()
+    for name, payload in (("k0", b"zero"), ("k1", b"one")):
+        spec = cute_dsl_core.JitSpecCuteDsl(
+            "fam", name, lambda: pytest.fail("compiled"), "src"
+        )
+        assert spec.build_and_load() == payload
+    assert not (cache / "fresh").exists()
+
+
+@pytest.mark.cpu_only
+def test_registered_operations_enumerate_without_gpu():
+    pytest.importorskip("cutlass")
+    for operation in cute_dsl_aot.get_aot_operations():
+        for arch in operation.architectures:
+            configs = operation.configs(arch)
+            assert configs, (operation.module_name, arch)
+            for name in configs:
+                assert cute_dsl_core.sanitize_symbol_name(name) == name
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("sm_count", [148, 160])
+def test_mm_mxfp8_provider_covers_runner_tactics(monkeypatch, sm_count):
+    """Every kernel mm_mxfp8's cute-dsl runner can launch (bf16 out, PDL) is
+    packaged, under the name and source hash the runtime looks up."""
+    pytest.importorskip("cutlass")
+    import types
+
+    import torch
+
+    from flashinfer.gemm import gemm_base
+    from flashinfer.gemm.gemm_mm_fp4_cute_dsl import (
+        _blockscaled_mxfp8_gemm_cache_key_files,
+        _mm_mxfp8_cache_key,
+        _mxfp8_blockscaled_kernel_disk_name,
+    )
+    from flashinfer.gemm.gemm_mm_mxfp8_cute_dsl_aot import (
+        MM_MXFP8_CUTE_DSL_AOT_OPERATION as operation,
+    )
+
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda *a, **k: types.SimpleNamespace(
+            multi_processor_count=sm_count, major=10, minor=3
+        ),
+    )
+    configs = operation.configs("sm103a")
+    runner = gemm_base._cute_dsl_gemm_mxfp8_runner(10, 3, True, torch.bfloat16)
+    requested = set()
+    # DeepSeek-V4.1-Flash dense shapes at TP8 plus odd and large extents.
+    for n, k in ((1536, 5120), (4096, 1280), (5120, 4096), (512, 8192), (24576, 7168)):
+        for m in (1, 3, 8, 16, 17, 32, 64, 200, 1024, 16384):
+            a = torch.empty((m, k), device="meta")
+            b = torch.empty((k, n), device="meta")
+            out = torch.empty((m, n), device="meta")
+            inputs = [a, b, None, None, torch.bfloat16, out, None]
+            tactics = runner.get_valid_tactics(inputs, None)
+            if m <= 32:  # the untuned low-M fallback
+                tactics.append(
+                    (
+                        (128, 8 if m <= 8 else 16 if m <= 16 else 32),
+                        (1, 1),
+                        True,
+                        False,
+                        1,
+                    )
+                )
+            for tile, cluster, swap, prefetch, slices in tactics:
+                key = _mm_mxfp8_cache_key(
+                    32, tile, cluster, swap, prefetch, True, torch.bfloat16, slices
+                )
+                requested.add(_mxfp8_blockscaled_kernel_disk_name(key, 1, None))
+    assert requested <= set(configs), sorted(requested - set(configs))[:5]
+
+    spec = operation.make_spec(next(iter(configs.values())))
+    assert spec.expected_meta["source_sha256"] == cute_dsl_core._hash_source_files(
+        _blockscaled_mxfp8_gemm_cache_key_files()
+    )
+    assert spec.kernel_name.endswith("_macdyn")
+
+
+@pytest.mark.cpu_only
+def test_bf16_form_list_is_current():
+    """The generated form list matches the runners' current tactic lists."""
+    pytest.importorskip("cutlass")
+    import importlib.util
+    import sys
+
+    path = (
+        Path(__file__).resolve().parents[3]
+        / "scripts"
+        / "gen_cute_dsl_aot_bf16_forms.py"
+    )
+    spec = importlib.util.spec_from_file_location("_gen_bf16_forms", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    import torch
+
+    saved = {
+        name: getattr(torch.cuda, name)
+        for name in (
+            "get_device_properties",
+            "get_device_capability",
+            "device",
+            "current_device",
+        )
+    }
+    try:
+        spec.loader.exec_module(module)
+        assert module.current() == module.generate(), (
+            "rerun scripts/gen_cute_dsl_aot_bf16_forms.py"
+        )
+    finally:
+        for name, value in saved.items():
+            setattr(torch.cuda, name, value)
+        sys.modules.pop(spec.name, None)
+
+
+@pytest.mark.cpu_only
+def test_sparse_mla_row_plans_mirror_prepare():
+    from flashinfer.attention.prims_ts_mla_decode_aot import _row_plans
+
+    plans = list(_row_plans(16384))
+    assert plans[:2] == [(1, 1, False), (2, 1, False)]
+    assert plans[1023] == (1024, 1, False)
+    assert plans[1024:] == [(1, cap, True) for cap in (2048, 4096, 8192, 16384)]
+    assert list(_row_plans(240))[-1] == (240, 1, False)
+    assert list(_row_plans(3000))[-1] == (1, 4096, True)
+
+
+@pytest.mark.cpu_only
+def test_sparse_mla_configs_are_planned_per_sku_without_gpu():
+    pytest.importorskip("cutlass")
+    import torch
+
+    from flashinfer.attention import prims_ts_mla_decode_aot as aot
+
+    capability = torch.cuda.get_device_capability
+    for arch, skus in aot.SKUS.items():
+        configs = aot._configs(arch)
+        prefixes = {f"main_sm{cc[0]}{cc[1]}_" for _, cc, _ in skus}
+        assert configs and all(n.startswith(tuple(prefixes)) for n in configs)
+        # Every head count of every case contributes its own kernels.
+        heads = {cfg[2].num_qo_heads for cfg in configs.values()}
+        assert heads == {h for h, _ in aot.CASES}
+    assert torch.cuda.get_device_capability is capability

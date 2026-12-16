@@ -33,7 +33,9 @@ def sampled_reference(
     """
     cfg = symm_buffer.config
     count = min(sample_size, num_tokens)
-    indices = torch.linspace(0, max(num_tokens - 1, 0), count, device="cuda").long()
+    indices = torch.linspace(
+        0, max(num_tokens - 1, 0), count, device="cuda", dtype=torch.float32
+    ).long()
     local = [
         torch.zeros(
             (sample_size, *t.shape[1:]), dtype=torch.uint8, device=t.device
@@ -95,6 +97,7 @@ def sampled_reference(
             apply_routing_weights_before_fc2=(cfg.apply_routing_weights_before_fc2),
             weight_scales_are_swizzled=True,
             return_fp32=True,
+            activation=cfg.activation,
             situ_beta=cfg.situ_beta,
             situ_linear_beta=cfg.situ_linear_beta,
             swiglu_alpha=getattr(cfg, "swiglu_alpha", None),

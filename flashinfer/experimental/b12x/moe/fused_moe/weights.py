@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
 
 import torch
 
@@ -28,6 +28,7 @@ class WeightEncoding(str, Enum):
     IQ2_XS = "iq2_xs"
     IQ2_XXS = "iq2_xxs"
     Q8_0 = "q8_0"
+    PRQ2 = "prq2"
 
 
 class ScaleEncoding(str, Enum):
@@ -41,6 +42,11 @@ class ScaleEncoding(str, Enum):
     IQ2_XS = "iq2_xs"
     IQ2_XXS = "iq2_xxs"
     Q8_0 = "q8_0"
+    PRQ2_G16 = "prq2_g16"
+    PRQ2_G32 = "prq2_g32"
+    PRQ2_G64 = "prq2_g64"
+    PRQ2_G128 = "prq2_g128"
+    PRQ2_G128_W2G64 = "prq2_g128_w2g64"
 
 
 class WeightPacking(str, Enum):
@@ -54,6 +60,7 @@ class WeightPacking(str, Enum):
     IQ2_XS_COMPACT = "iq2_xs_compact"
     IQ2_XXS_COMPACT = "iq2_xxs_compact"
     Q8_0_COMPACT = "q8_0_compact"
+    PRQ2_COMPACT = "prq2_compact"
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -153,6 +160,91 @@ class BlockQuantWeights:
 
 
 IQ2XSWeights = BlockQuantWeights
+
+
+def _aligned_prq2_a4_plane(tensor: torch.Tensor) -> torch.Tensor:
+    """Retain aligned, exactly sized owned storage or copy a compact A4 plane.
+
+    A view into a larger buffer (for example a prefix of a checkpoint blob) is
+    copied, so the prepared plane does not keep that whole buffer alive.
+    """
+    if (
+        not tensor.is_contiguous()
+        or tensor.storage_offset() != 0
+        or tensor.data_ptr() % 16 != 0
+        or tensor.untyped_storage().nbytes() != tensor.numel() * tensor.element_size()
+    ):
+        return tensor.clone(memory_format=torch.contiguous_format)
+    return tensor
+
+
+@dataclass(frozen=True)
+class PRQ2Weights:
+    """Compact PRQ2 seeds and signed E4M3 scales for both expert projections.
+
+    Seeds are uint8 bytes of the little-endian seed words: uint8[E,N,K/4] (P2),
+    uint8[E,N,K/8] (P1) or uint8[E,N,3K/8] (P3, prq_codec.pack_p3_seeds(s).view(torch.uint8)).
+    Scales use E4M3[E,N,ceil(K/G)],
+    where PackedSource declares G. Preparation preserves signed scale values.
+    """
+
+    w13_seeds: torch.Tensor
+    w13_scales: torch.Tensor
+    w2_seeds: torch.Tensor
+    w2_scales: torch.Tensor
+    # W2-s A4 prefill: per-expert FP32 globals [E] (G = A_w / 2688,
+    # b12x._lib.prq_codec.w2s_global), or None (block scale |g|, global 1).
+    w13_prefill_global: Optional[torch.Tensor] = None
+    w2_prefill_global: Optional[torch.Tensor] = None
+    # Static A4 activation scales: one FP32 value per projection, in the
+    # checkpoint convention of ModelOpt (input_scale = A_x / 2688; the kernels
+    # quantize with the multiplier 1 / input_scale), or None (multiplier 1).
+    # This is NOT the PackedWeights.input_scale convention, which takes the
+    # multiplier itself (2688 / A_x). The A16 decode ignores them.
+    w13_input_scale: Optional[torch.Tensor] = None
+    w2_input_scale: Optional[torch.Tensor] = None
+    # Per-tensor FP32 weight scale_2 (as ModelOpt NVFP4), [E] or one value; None: 1.
+    w13_weight_scale_2: Optional[torch.Tensor] = None
+    w2_weight_scale_2: Optional[torch.Tensor] = None
+
+    def __post_init__(self) -> None:
+        if (self.w13_prefill_global is None) != (self.w2_prefill_global is None):
+            raise ValueError("PRQ2Weights needs both prefill globals or neither")
+        if (self.w13_input_scale is None) != (self.w2_input_scale is None):
+            raise ValueError("PRQ2Weights needs both input scales or neither")
+        for name in ("w13_input_scale", "w2_input_scale"):
+            value = getattr(self, name)
+            if value is not None and (
+                not isinstance(value, torch.Tensor)
+                or value.dtype != torch.float32
+                or value.numel() != 1
+            ):
+                raise TypeError(f"PRQ2Weights.{name} must be one float32 value")
+        from b12x._lib.prq_codec import seed_bytes_error, weight_scale_2_error
+
+        for name in ("w13_seeds", "w2_seeds", "w13_scales", "w2_scales"):
+            tensor = getattr(self, name)
+            if name.endswith("seeds"):
+                error = seed_bytes_error(f"PRQ2Weights.{name}", "[E,N,bytes]", tensor)
+            elif (
+                not isinstance(tensor, torch.Tensor)
+                or tensor.dtype != torch.float8_e4m3fn
+            ):
+                error = f"PRQ2Weights.{name} must be a torch.float8_e4m3fn tensor"
+            else:
+                error = None
+            if error:
+                raise TypeError(error)
+            if tensor.ndim != 3:
+                raise ValueError(f"PRQ2Weights.{name} must have three dimensions")
+        counts = (1, self.w13_seeds.shape[0])
+        for name in ("w13_weight_scale_2", "w2_weight_scale_2"):
+            value = getattr(self, name)
+            error = value is not None and weight_scale_2_error(
+                f"PRQ2Weights.{name.removesuffix('_weight_scale_2')}", value, counts
+            )
+            if error:
+                raise TypeError(error)
 
 
 @dataclass(frozen=True)
@@ -301,6 +393,7 @@ __all__ = [
     "PackedWeights",
     "IQ2XSWeights",
     "BlockQuantWeights",
+    "PRQ2Weights",
     "PreparedExperts",
     "PreparedWeightFormat",
     "ScaleEncoding",
