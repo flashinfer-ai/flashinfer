@@ -8137,8 +8137,8 @@ class BatchPrefillWithRaggedKVCacheWrapper:
         uniform_q_len: Optional[int] = None,
         use_token_head_sf: bool = False,
         *,
-        has_sinks: Optional[bool] = None,
         kv_page_size: Optional[int] = None,
+        has_sinks: Optional[bool] = None,
     ) -> None:
         r"""Plan batch prefill/append attention on Ragged KV-Cache for given problem specification.
 

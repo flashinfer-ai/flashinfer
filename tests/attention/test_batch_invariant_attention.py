@@ -522,8 +522,10 @@ def test_fingerprint_is_a_function_of_the_head_dim(op):
             WRAPPERS[0], head_dim=D
         )  # one class for the three wrappers
     assert bi.class_name(op) == "attention.bf16"
+    # the page size is not a dimension of a class's term: it can only select the class (cuDNN's, with a device)
+    assert bi.fingerprint(op, head_dim=128, causal=True, page_size=16) == fps[128]
     with pytest.raises(TypeError):
-        bi.fingerprint(op, head_dim=128, causal=True, page_size=16)
+        bi.fingerprint(op, head_dim=128, causal=True, kv_layout="HND")
 
 
 @pytest.mark.parametrize("op", WRAPPERS)
