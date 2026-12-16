@@ -74,6 +74,7 @@ _CAPACITY_SCHEDULE_CONFIGS = tuple(
     (config_cls, tile_k, combine_dtype, in_kernel_reduce)
     for config_cls, tile_k in (
         (Sm107_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig, 128),
+        (Sm107_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig, 128),
         (Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig, 256),
     )
     for combine_dtype, in_kernel_reduce in (
@@ -134,6 +135,7 @@ def test_inference_defaults_match_cache_miss(
         (config_cls, overrides)
         for config_cls in (
             Sm107_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig,
+            Sm107_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig,
             Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig,
         )
         for overrides in (
@@ -172,22 +174,20 @@ class TestSm107BlockScaledConfig:
         cfg = _config(Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig)
         assert cfg.kernel_name == "sm107_nvfp4_nvfp4_bf16_cutedsl"
         assert cfg.gate_up_clamp is None
-        self._check_shared_defaults(cfg, launch=(None, None, None, None))
+        self._check_shared_defaults(cfg)
 
     @staticmethod
-    def _check_shared_defaults(
-        cfg, launch=(("grouped", None), "grid_stride", False, (4, 2))
-    ) -> None:
-        schedule_policy, work_id_mode, fc2_use_bulk, epi_flag_batches = launch
+    def _check_shared_defaults(cfg) -> None:
         assert cfg.fast_math is True
         assert cfg.in_kernel_fc2_reduce is False
         assert cfg.token_back_mode == "epi_warps"
         assert cfg.apply_routing_weights_before_fc2 is True
-        assert cfg.schedule_policy == schedule_policy
-        assert cfg.work_id_mode == work_id_mode
-        assert cfg.fc2_use_bulk is fc2_use_bulk
+        # Omitted launch controls stay unset until the backend resolves them.
+        assert cfg.schedule_policy is None
+        assert cfg.work_id_mode is None
+        assert cfg.fc2_use_bulk is None
         assert cfg.fc2_tma_stages is None
-        assert cfg.epi_flag_batches == epi_flag_batches
+        assert cfg.epi_flag_batches is None
         assert cfg.token_in_flag_batch == 1
         assert cfg.mma_tiler_mnk is None
         assert cfg.cluster_shape_mn is None

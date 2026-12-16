@@ -6,15 +6,8 @@ from dataclasses import dataclass, field
 from typing import Literal, Optional, Tuple
 
 from flashinfer.moe_ep._compat import deprecated_aliases
+from ..mxfp8_mxfp8_bf16_cutedsl.config import _MANUAL_LAUNCH_DEFAULTS
 from ..shared_expert import Sm107SharedExpertConfig, validate_feature_config
-
-
-_MANUAL_LAUNCH_DEFAULTS = {
-    "schedule_policy": ("grouped", None),
-    "work_id_mode": "grid_stride",
-    "fc2_use_bulk": False,
-    "epi_flag_batches": (4, 2),
-}
 
 
 @deprecated_aliases(apply_topk_in_fc1="apply_routing_weights_before_fc2")
