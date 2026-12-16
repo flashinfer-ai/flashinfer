@@ -26,6 +26,7 @@ import flashinfer.attention.prims_ts.variants.decode as decode_package
 import flashinfer.attention.prims_ts.variants.decode.launch as decode_launch
 import flashinfer.attention.prims_ts.variants.decode.plan as decode_plan
 import flashinfer.attention.prims_ts.variants.decode.validation as decode_validation
+from flashinfer.attention.prims_ts import AttentionTuning
 from flashinfer.attention.prims_ts.variants.q_token_kv_block_sparse_metadata import (
     QTokenKvBlockSparsePagedTSWrapper,
     get_q_token_kv_block_sparse_max_workspace_size,
@@ -45,6 +46,7 @@ from flashinfer.decode import (
     suggest_q_token_kv_block_sparse_group_size as suggest_prims_ts_q_token_kv_block_sparse_group_size,
     validate_q_token_kv_block_sparse_group_size,
 )
+from flashinfer.utils import get_compute_capability
 from tests.attention.test_helpers.test_helpers import tensor_at_unmapped_boundary
 
 
@@ -338,6 +340,7 @@ def test_q_token_kv_block_sparse_wrapper_matches_plan_run_grammar() -> None:
         "group_size",
         "packed_query",
         "split_kv",
+        "partial_o_dtype",
         "share_pattern_across_kv_heads",
         "count_current_block_in_topk",
         "balanced_scheduler",
@@ -348,7 +351,10 @@ def test_q_token_kv_block_sparse_wrapper_matches_plan_run_grammar() -> None:
         "sm_scale",
         "v_scale",
         "enable_pdl",
+        "tuning",
     )
+    assert plan_parameters["tuning"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert plan_parameters["tuning"].default is None
     run_parameters = inspect.signature(QTokenKvBlockSparsePagedTSWrapper.run).parameters
     assert tuple(run_parameters) == (
         "self",
@@ -6928,13 +6934,26 @@ def test_nvfp4_prims_split_cap_and_non_nvfp4_policy() -> None:
 
 @_REQUIRES_PRIMS_TS_ATTENTION
 @pytest.mark.parametrize(
-    ("case_name", "heads_q_per_kv", "num_kv_heads", "fixed_seqlens", "split_kv"),
     (
-        ("fixed-seqlens-g1", 16, 2, True, True),
-        ("packed-g1-h32-split", 32, 1, False, True),
-        ("packed-g1-h12-split", 12, 1, False, True),
+        "case_name",
+        "heads_q_per_kv",
+        "num_kv_heads",
+        "fixed_seqlens",
+        "split_kv",
+        "threshold",
     ),
-    ids=("fixed-seqlens-g1", "packed-g1-h32-split", "packed-g1-h12-split"),
+    (
+        ("fixed-seqlens-g1", 16, 2, True, True, None),
+        ("fixed-seqlens-g1-t16", 16, 2, True, True, 16.0),
+        ("packed-g1-h32-split", 32, 1, False, True, None),
+        ("packed-g1-h12-split", 12, 1, False, True, None),
+    ),
+    ids=(
+        "fixed-seqlens-g1",
+        "fixed-seqlens-g1-t16",
+        "packed-g1-h32-split",
+        "packed-g1-h12-split",
+    ),
 )
 def test_nvfp4_prims_direct_q1_fixed_seqlens_and_wide_head_groups(
     case_name: str,
@@ -6942,6 +6961,7 @@ def test_nvfp4_prims_direct_q1_fixed_seqlens_and_wide_head_groups(
     num_kv_heads: int,
     fixed_seqlens: bool,
     split_kv: bool,
+    threshold: float | None,
 ) -> None:
     """Validate direct-G1 NVFP4 fixed-seqlens, 32-head Q64, and 12-head DSMEM split reduction."""
     _ = case_name
@@ -7035,6 +7055,9 @@ def test_nvfp4_prims_direct_q1_fixed_seqlens_and_wide_head_groups(
         qo_indptr=qo_indptr,
         seq_lens=seq_lens,
         split_kv=split_kv,
+        tuning=None
+        if threshold is None
+        else AttentionTuning(softmax_rescale_threshold_log2=threshold),
     )
 
     keys, values = (
@@ -7616,3 +7639,395 @@ def test_q_token_kv_block_sparse_scalar_max_workspace_and_shared_tail() -> None:
             assert meta_end <= state_begin
             for partial in (v.partial_o, v.partial_stats):
                 assert partial.data_ptr() + partial.nbytes <= state_begin
+
+
+def test_qtoken_precision_planning(monkeypatch):
+    """Inspect the real planner and both cache keys without a CUDA launch."""
+    from contextlib import nullcontext
+
+    from flashinfer.attention.prims_ts.variants.decode.kernel import config
+    from flashinfer.attention.prims_ts.variants.q_token_kv_block_sparse_metadata import (
+        prims,
+    )
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (10, 3))
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    monkeypatch.setattr(
+        config, "get_max_active_clusters_for_cluster_size", lambda size: 152
+    )
+    monkeypatch.setattr(decode_launch, "get_device_sm_count", lambda device: 148)
+    monkeypatch.setattr("flashinfer.utils.get_device_sm_count", lambda device: 148)
+    # Avoid retaining a mock-device plan in the process-wide policy cache.
+    resolve = decode_launch.resolve_decode_launch_spec.__wrapped__
+    kwargs = dict(
+        device_index=0,
+        batch_size=2,
+        num_qo_heads=16,
+        num_kv_heads=2,
+        head_dim=256,
+        page_size=4,
+        max_kv_len=2052,
+        seq_len_q=1,
+        q_dtype_key="bfloat16",
+        k_dtype_key="float4_e2m1fn",
+        v_dtype_key="float4_e2m1fn",
+        out_dtype_key="bfloat16",
+        kv_layout="HND",
+        mask_type="causal",
+        packed_query=False,
+        window_left=-1,
+        storage_page_size=64,
+        use_q_token_kv_block_sparse_route=True,
+    )
+    plain = resolve(**kwargs)
+    wide = resolve(**kwargs, fp32_partial_o=True)
+    assert not plain.config.fp32_partial_o
+    assert wide.config.fp32_partial_o and not wide.config.runtime_split_kv
+    assert not decode_launch.uses_nvfp4_prims_scratch(wide.config, 256)
+    assert "fp32_partial_o" not in dict(plain.config.compile_signature())
+    assert dict(wide.config.compile_signature())["fp32_partial_o"]
+    cs = decode_launch.make_decode_compile_spec(
+        wide,
+        device_index=0,
+        num_qo_heads=16,
+        num_kv_heads=2,
+        head_dim=256,
+        page_size=4,
+        q_dtype_key="bfloat16",
+        k_dtype_key="float4_e2m1fn",
+        v_dtype_key="float4_e2m1fn",
+        out_dtype_key="bfloat16",
+    )
+    assert not prims.supports_nvfp4_prims(cs, wide.config)
+    assert dict(decode_launch.decode_reducer_compile_spec(cs).config_items)[
+        "fp32_partial_o"
+    ]
+    # Changing the anchor affects the producer, not normalized BF16 PV
+    # partials. The intermediate storage type still distinguishes reducers.
+    default_cfg = wide.config
+    exact = dataclasses.replace(default_cfg, softmax_rescale_threshold_log2=0.0)
+    deferred = dataclasses.replace(default_cfg, softmax_rescale_threshold_log2=8.0)
+    assert exact.compile_signature() == default_cfg.compile_signature()
+    assert deferred.compile_signature() != exact.compile_signature()
+    deferred_cs = dataclasses.replace(
+        cs,
+        config_items=tuple(
+            dict(cs.config_items, softmax_rescale_threshold_log2=8.0).items()
+        ),
+    )
+    assert deferred_cs != cs
+    assert decode_launch.decode_reducer_compile_spec(
+        deferred_cs
+    ) == decode_launch.decode_reducer_compile_spec(cs)
+    narrow_cs = dataclasses.replace(
+        cs,
+        config_items=tuple((k, v) for k, v in cs.config_items if k != "fp32_partial_o"),
+    )
+    assert decode_launch.decode_reducer_compile_spec(
+        narrow_cs
+    ) != decode_launch.decode_reducer_compile_spec(cs)
+    # FP8 PV's sink LSE includes the P quantization scale.
+    from cutlass import Float8E4M3FN
+
+    fp8_items = dict(
+        narrow_cs.config_items,
+        q_dtype=Float8E4M3FN,
+        use_attention_sinks=True,
+        softmax_rescale_threshold_log2=8.0,
+    )
+    fp8_cs = dataclasses.replace(deferred_cs, config_items=tuple(fp8_items.items()))
+    assert (
+        dict(decode_launch.decode_reducer_compile_spec(fp8_cs).config_items)[
+            "softmax_rescale_threshold_log2"
+        ]
+        == 8.0
+    )
+    assert (
+        prims.make_nvfp4_prims_config(cs, plain.config).softmax_rescale_threshold_log2
+        == 0.0
+    )
+    for override in (
+        {"seq_len_q": 8},
+        {"split_kv": False},
+        {"num_kv_heads": 1},
+        {"storage_page_size": 16},
+        {"packed_query": True},
+        {"share_pattern_across_kv_heads": False},
+    ):
+        with pytest.raises(ValueError, match="partial_o_dtype"):
+            resolve(**(kwargs | override), fp32_partial_o=True)
+
+    for flag, default in (("partial_o_dtype", None), ("tuning", None)):
+        for op in (
+            QTokenKvBlockSparsePagedTSWrapper.plan,
+            q_token_kv_block_sparse_attention_with_paged_kv_cache,
+        ):
+            assert inspect.signature(op).parameters[flag].default is default
+
+
+def test_qtoken_partial_dtype_validation():
+    from flashinfer.attention.prims_ts.common.tensors import use_fp32_partials
+
+    assert not use_fp32_partials(None)
+    assert use_fp32_partials(torch.float32)
+    with pytest.raises(TypeError, match="partial_o_dtype"):
+        use_fp32_partials(True)
+    with pytest.raises(ValueError, match="partial_o_dtype"):
+        use_fp32_partials(torch.float16)
+
+
+def test_qtoken_partial_storage_does_not_change_stats():
+    args = (((2, 2, 16, 8, 256), (2, 2, 16, 8), (1, 1, 1)), torch.bfloat16)
+    opts = dict(use_separate_reduction_kernel=True, use_split_kv=True)
+    regular = decode_launch.make_decode_workspace_layout(*args, **opts)
+    wide = decode_launch.make_decode_workspace_layout(
+        *args, **opts, fp32_partial_o=True
+    )
+    assert wide.partial_o.dtype == torch.float32
+    assert regular.partial_o.dtype == torch.bfloat16
+    assert wide.partial_stats.dtype == regular.partial_stats.dtype == torch.float32
+    assert wide.total_bytes - regular.total_bytes == 2 * 2 * 16 * 8 * 256 * 2
+    with pytest.raises(ValueError, match="separate reduction"):
+        decode_launch.make_decode_workspace_layout(
+            *args, use_separate_reduction_kernel=False, fp32_partial_o=True
+        )
+
+
+@_REQUIRES_PRIMS_TS_ATTENTION
+@pytest.mark.parametrize(
+    ("group", "split", "mixed_strides", "pages"),
+    [
+        (1, True, False, 33),
+        (1, True, True, 33),
+        (1, False, False, 33),
+        (8, False, True, 33),
+        (1, True, False, 8),
+    ],
+)
+def test_qtoken_nvfp4_precision_graph(group, split, mixed_strides, pages):
+    """Retain the planned ABI while the physical page order changes."""
+    if get_compute_capability(torch.device("cuda")) != (10, 3):
+        pytest.skip("FP32 partial output requires SM103")
+    rng = torch.Generator(device="cuda").manual_seed(97)
+    shape = (pages, 2, 64)
+    topk = min(512, pages * 16)
+    k, v = [
+        torch.randint(
+            0, 256, (*shape, 128), generator=rng, device="cuda", dtype=torch.uint8
+        )
+        for _ in range(2)
+    ]
+    ks, vs = [
+        (torch.rand((*shape, 16), generator=rng, device="cuda") * 0.15 + 0.05).to(
+            torch.float8_e4m3fn
+        )
+        for _ in range(2)
+    ]
+    if mixed_strides:
+        k, v, ks = (x.transpose(1, 2).contiguous().transpose(1, 2) for x in (k, v, ks))
+    sf = (ks, _interleave_v_scale_factors(vs))
+    rows = 2 * group
+    q = torch.randn((rows, 16, 256), generator=rng, device="cuda", dtype=torch.bfloat16)
+    indptr = None
+    if group == 1:
+        q = q.view(2, 1, 1, 16, 256)
+    else:
+        indptr = torch.tensor([0, group, rows], device="cuda", dtype=torch.int32)
+    table = torch.arange(pages, device="cuda", dtype=torch.int32).repeat(2, 1)
+    indices = torch.arange(topk, device="cuda", dtype=torch.int32).repeat(rows, 1)
+    requests = torch.zeros(rows, dtype=torch.int32, device="cuda")
+    lengths = [2048, 2050] if group == 1 else list(range(2049 - rows, 2049))
+    if pages == 8:
+        lengths = [512, 512]
+    positions = torch.tensor(lengths, dtype=torch.int32, device="cuda") - 1
+    fixed_lengths = None
+    if group == 1 and not mixed_strides:
+        fixed_lengths = positions + 1
+        requests, positions = None, None
+    out = torch.empty_like(q)
+    wrapper = QTokenKvBlockSparsePagedTSWrapper()
+    opts = dict(
+        block_topk=topk,
+        max_seq_len_kv=pages * 64,
+        group_size=group,
+        split_kv=split,
+        partial_o_dtype=torch.float32 if split else None,
+    )
+    size = get_q_token_kv_block_sparse_workspace_size(
+        q, k, table, qo_indptr=indptr, **opts
+    )
+    assert size == get_q_token_kv_block_sparse_workspace_size(
+        2,
+        16,
+        2,
+        256,
+        64,
+        device=q.device,
+        q_dtype=q.dtype,
+        kv_dtype=k.dtype,
+        packed_query=group > 1,
+        **opts,
+    )
+    if split:
+        assert size <= get_q_token_kv_block_sparse_max_workspace_size(
+            2,
+            2,
+            16,
+            2,
+            256,
+            64,
+            block_topk=topk,
+            max_seq_len_kv=pages * 64,
+            q_dtype=q.dtype,
+            kv_dtype=k.dtype,
+            packed_query=False,
+            group_sizes=(1,),
+            split_kv=True,
+            partial_o_dtype=torch.float32,
+            device=q.device,
+        )
+    mem = torch.zeros(size, dtype=torch.uint8, device="cuda")
+    wrapper.plan(
+        2,
+        16,
+        2,
+        256,
+        4,
+        64,
+        device=q.device,
+        workspace_buffer=mem,
+        q_dtype=q.dtype,
+        kv_dtype=k.dtype,
+        packed_query=group > 1,
+        **opts,
+    )
+
+    def run():
+        return wrapper.run(
+            q,
+            (k, v),
+            table,
+            indices,
+            requests,
+            positions,
+            kv_scale_factors=sf,
+            seq_lens=fixed_lengths,
+            qo_indptr=indptr,
+            out=out,
+        )
+
+    def check():
+        cache = []
+        for payload, scales in ((k, ks), (v, vs)):
+            pages = dequantize_nvfp4_reference(payload, scales)[table[0].long()]
+            cache.append(pages.transpose(1, 2).reshape(-1, 2, 256).double())
+        for i, n in enumerate(lengths):
+            keys, values = (x[:n].repeat_interleave(8, dim=1) for x in cache)
+            logits = (
+                torch.einsum("hd,nhd->hn", q.view(rows, 16, 256)[i].double(), keys) / 16
+            )
+            ref = torch.einsum("hn,nhd->hd", logits.softmax(-1), values)
+            assert torch.linalg.vector_norm(
+                out.view(rows, 16, 256)[i].double() - ref
+            ) < 0.01 * torch.linalg.vector_norm(ref)
+
+    run()
+    plan = wrapper.prepared_plan.attention_plan
+    assert (plan.compiled_reducer is not None) == split
+    if split:
+        part = plan.workspace.partial_o
+        if pages == 8:
+            assert part.shape[2] == plan.requested_splits == 4
+        assert part.dtype == plan.workspace.partial_stats.dtype == torch.float32
+        # Poison unused slots so only published rows can demonstrate FP32 precision.
+        part.fill_(float("nan"))
+        plan.workspace.partial_stats.fill_(float("nan"))
+        run()
+        active = plan.workspace.partial_stats.isfinite()
+        assert active[:, :, :2].all()
+        live = part[active]
+        assert live.isfinite().all()
+        assert (live != live.bfloat16().float()).any()
+    check()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    table.copy_(table.flip(1))
+    if pages == 8:
+        # The plan keeps four partials. Replay with fewer live KV tiles
+        # on both rows so stale data cannot leak through the compact reducer.
+        lengths[:] = [128, 256]
+        indices[0, 32:] = -1
+        indices[1, 64:] = -1
+        fixed_lengths.copy_(torch.tensor(lengths, device=q.device, dtype=torch.int32))
+    graph.replay()
+    check()
+
+
+@_REQUIRES_PRIMS_TS_ATTENTION
+def test_qtoken_nvfp4_late_maximum_below_margin():
+    """Cancellation makes rounding before vs after a late rebase observable."""
+    if get_compute_capability(torch.device("cuda")) != (10, 3):
+        pytest.skip("Requires SM103 QToken attention")
+    # With the default 1/16 scale the two scores differ by 0.69140625.
+    # exp(delta) rounds to 2 in BF16. With a deferred anchor V=-2 and
+    # V=+1 cancel. Rebasing scales the earlier numerator in FP32 instead.
+    q = torch.zeros((2, 1, 1, 16, 256), dtype=torch.bfloat16, device="cuda")
+    q[..., 0] = 11.0625
+    k = torch.zeros((8, 2, 64, 128), device="cuda", dtype=torch.uint8)
+    k[4:, :, :, 0] = 0x02
+    v = torch.full_like(k, 0xCC)
+    v[4:] = 0x22
+    sf = torch.ones((8, 2, 64, 16), device="cuda").to(torch.float8_e4m3fn)
+    pages = torch.arange(8, device="cuda", dtype=torch.int32)
+    # Reverse the second row so one row sees the larger score last.
+    table = torch.stack((pages, pages.flip(0)))
+    selected = torch.arange(128, dtype=torch.int32, device="cuda").repeat(2, 1)
+    lengths = torch.full((2,), 512, dtype=torch.int32, device="cuda")
+    opts = dict(block_topk=128, max_seq_len_kv=512, group_size=1, split_kv=False)
+    size = get_q_token_kv_block_sparse_workspace_size(q, k, table, **opts)
+
+    def compute(threshold):
+        wrapper = QTokenKvBlockSparsePagedTSWrapper()
+        wrapper.plan(
+            2,
+            16,
+            2,
+            256,
+            4,
+            64,
+            device=q.device,
+            q_dtype=q.dtype,
+            kv_dtype=k.dtype,
+            workspace_buffer=torch.empty(size, dtype=torch.uint8, device=q.device),
+            tuning=None
+            if threshold is None
+            else AttentionTuning(softmax_rescale_threshold_log2=threshold),
+            **opts,
+        )
+        out = torch.empty_like(q)
+        wrapper.run(
+            q,
+            (k, v),
+            table,
+            selected,
+            None,
+            None,
+            seq_lens=lengths,
+            kv_scale_factors=(sf, _interleave_v_scale_factors(sf)),
+            out=out,
+        )
+        assert wrapper.prepared_plan.attention_plan.compiled_reducer is None
+        return out.float()
+
+    default, strict, deferred = compute(None), compute(0.0), compute(8.0)
+    assert torch.equal(default, strict)
+    assert torch.isfinite(strict).all() and torch.isfinite(deferred).all()
+    assert deferred.abs().max() < 1e-4
+    exact = (math.exp(11.0625 / 16) - 2) / (math.exp(11.0625 / 16) + 1)
+    # Reverse traversal may swap the two rows. All heads and channels of
+    # the late-maximum row must see the correction, not just one element.
+    lo, hi = strict.view(2, -1).sort(dim=0).values
+    torch.testing.assert_close(lo, torch.full_like(lo, exact), rtol=0, atol=1e-4)
+    assert hi.abs().max() < 1e-4
+    assert (deferred - strict).abs().max() > 5e-4

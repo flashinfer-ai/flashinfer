@@ -857,6 +857,7 @@ def test_attention_ts_context_paged_wrapper_exposes_compile_oriented_contract() 
         "has_q_offset",
         "paged_v_tail_is_zero",
         "enable_pdl",
+        "tuning",
     )
     assert all(
         parameter.kind is inspect.Parameter.KEYWORD_ONLY
@@ -892,6 +893,7 @@ def test_attention_ts_context_paged_wrapper_exposes_compile_oriented_contract() 
     assert plan_parameters["has_q_offset"].default is True
     assert plan_parameters["paged_v_tail_is_zero"].default is False
     assert plan_parameters["enable_pdl"].default is None
+    assert plan_parameters["tuning"].default is None
     assert not hasattr(BatchPrefillPagedTSWrapper, "plan_live")
     assert not hasattr(context_module, "PlanSpec")
     assert not hasattr(context_module, "PlanHints")
@@ -958,8 +960,10 @@ def test_attention_ts_context_contiguous_wrapper_exposes_compile_oriented_contra
         "has_q_offset",
         "enable_pdl",
         "workspace_buffer",
+        "tuning",
     )
     assert plan_parameters["workspace_buffer"].default is None
+    assert plan_parameters["tuning"].default is None
     assert all(
         parameter.kind is inspect.Parameter.KEYWORD_ONLY
         for name, parameter in plan_parameters.items()
@@ -1123,6 +1127,7 @@ def test_attention_ts_context_paged_one_shot_exposes_fixed_table_contract() -> N
         "attention_sinks": None,
         "lse_mode": "base2",
         "enable_pdl": None,
+        "tuning": None,
     }
 
     assert tuple(parameters) == (*required_parameters, *keyword_only_defaults)

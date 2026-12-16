@@ -31,16 +31,19 @@ pytest.importorskip(
 )
 
 from flashinfer.attention.prims_ts import (
+    AttentionTuning,
     BlockSparseTSWrapper,
     SageAttentionConfig,
     SageAttentionParams,
     block_sparse_attention,
 )
+from flashinfer.attention.prims_ts.common.tuning import (
+    DEFAULT_SOFTMAX_RESCALE_THRESHOLD_LOG2,
+)
 from flashinfer.attention.prims_ts.variants.block_sparse import config as sparse_config
 from flashinfer.attention.prims_ts.variants.sage.config import validate_sage_recipe
 from flashinfer.attention.prims_ts.variants.decode.kernel.device.constants import (
     E4M3_MAX,
-    SOFTMAX_RESCALE_THRESHOLD_LOG2,
 )
 from flashinfer.attention.prims_ts.variants.sage.layout import SageQSection
 
@@ -87,7 +90,7 @@ class _SageCase:
     qk_dtype: torch.dtype = _FP8
     out_dtype: torch.dtype = torch.bfloat16
     sage: SageAttentionConfig = SageAttentionConfig()
-    softmax_rescale_threshold_log2: float = SOFTMAX_RESCALE_THRESHOLD_LOG2
+    softmax_rescale_threshold_log2: float = DEFAULT_SOFTMAX_RESCALE_THRESHOLD_LOG2
     mask_type: str = "dense"
     persistent: bool = False
     # "dense" plans use_block_sparse=False; "exact" and "proxy" route blocks.
@@ -164,11 +167,11 @@ _DENSE_CASES = (
         sage=SageAttentionConfig(q_block_size=4, k_block_size=1),
         persistent=True,
     ),
-    # A zero threshold keeps exact KV256 anchors and P at the full E4M3 range.
+    # An explicit threshold of 8 binades exercises maximum E4M3 deferred anchors.
     _SageCase(
-        "kv256_fp8_k16_exact_anchors_persistent",
+        "kv256_fp8_k16_deferred_anchors_persistent",
         **_KV256,
-        softmax_rescale_threshold_log2=0.0,
+        softmax_rescale_threshold_log2=8.0,
         persistent=True,
     ),
     # Two Q heads per KV head and 32-token Q blocks keep the Q64 tile, which
@@ -654,7 +657,7 @@ def test_sage_matches_dequantized_reference(case: _SageCase) -> None:
             # and a ragged last Q tile; 4-token K and 16-token Q blocks with a
             # V mean; Q128 tiles of eight Q heads per KV head.
             "kv256_fp8_k1_one_shot",
-            "kv256_fp8_k16_exact_anchors_persistent",
+            "kv256_fp8_k16_deferred_anchors_persistent",
             "kv256_fp8_k16_q2_two_heads_ragged",
             "kv256_int8_k4_q16_mean_causal_persistent",
             "q128_int8_k1_q4_persistent",
@@ -778,6 +781,15 @@ def test_int8_qk_plans_only_on_sm100(monkeypatch: pytest.MonkeyPatch) -> None:
             ValueError,
             "softmax_rescale_threshold_log2",
             id="rescale-threshold-above-8",
+        ),
+        pytest.param(
+            {
+                "softmax_rescale_threshold_log2": 1.0,
+                "tuning": AttentionTuning(softmax_rescale_threshold_log2=1.0),
+            },
+            ValueError,
+            "not both",
+            id="both-tuning-and-legacy-threshold",
         ),
         pytest.param(
             {"q_block_size": 8, "kv_block_size": 8},

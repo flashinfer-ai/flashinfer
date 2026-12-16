@@ -2075,8 +2075,8 @@ def test_block_sparse_keeps_rescale_threshold_gpu_edges(
     """Exercise one deferred anchor, one re-anchor, and an all-masked replay."""
 
     # The two KV instructions own alternating routes. Instruction 0 therefore
-    # observes route maxima 0 -> 7.5log2 -> 9log2: the default threshold defers
-    # once, then re-anchors; threshold 0 re-anchors on both rises.
+    # observes route maxima 0 -> 7.5log2 -> 9log2: threshold 8 defers once, then
+    # re-anchors; the default threshold 0 re-anchors on both rises.
     route_scores = (
         0.0,
         0.0,
