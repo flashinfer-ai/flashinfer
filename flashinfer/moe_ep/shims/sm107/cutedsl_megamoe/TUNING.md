@@ -212,7 +212,7 @@ and a dictionary overrides fields. `knobs="auto"` also permits collective
 tuning during a FlashInfer `autotune_v2()` warmup. It uses the same candidates
 and sampled numerical checks as the offline tuner.
 
-Distributed NVFP4, MXFP8 and MXFP8 × MXFP4 SwiGLU inference uses the
+Distributed NVFP4, MXFP8, MXFP4 and MXFP8 × MXFP4 SwiGLU inference uses the
 cache-miss schedule when launch controls are omitted, with BF16, NVFP4 or
 MXFP8 combine. It uses 4×1 preferred clusters with a 2×1 fallback and runs
 without a cache lookup. With `in_kernel_fc2_reduce=True` it uses the same

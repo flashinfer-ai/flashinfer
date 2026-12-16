@@ -73,6 +73,7 @@ def _config(config_cls, **overrides):
 _CAPACITY_SCHEDULE_CONFIGS = tuple(
     (config_cls, tile_k, combine_dtype, in_kernel_reduce)
     for config_cls, tile_k in (
+        (Sm107_Mxfp4_Mxfp4_Bf16_Cutedsl_MegaMoeConfig, 256),
         (Sm107_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig, 128),
         (Sm107_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig, 128),
         (Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig, 256),
@@ -134,6 +135,7 @@ def test_inference_defaults_match_cache_miss(
     [
         (config_cls, overrides)
         for config_cls in (
+            Sm107_Mxfp4_Mxfp4_Bf16_Cutedsl_MegaMoeConfig,
             Sm107_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig,
             Sm107_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig,
             Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig,

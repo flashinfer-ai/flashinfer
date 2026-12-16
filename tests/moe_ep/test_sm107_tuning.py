@@ -230,8 +230,7 @@ def test_benchmark_default_config_preserves_standard_settings(
     assert cfg.activation == "swiglu" and cfg.gate_up_clamp is None
     assert cfg.apply_routing_weights_before_fc2 is True
     assert cfg.knobs is None
-    expected_bulk = False if kind == "mxfp4" else None
-    assert cfg.fc2_use_bulk is expected_bulk
+    assert cfg.fc2_use_bulk is None
     assert cfg.use_tanh_sigmoid is False and cfg.epilogue_warpgroups == 1
 
 
