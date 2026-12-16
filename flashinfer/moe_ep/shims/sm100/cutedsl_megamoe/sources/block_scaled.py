@@ -1080,6 +1080,19 @@ class BlockScaledSymmBuffer:
     def staged_tokens(self) -> Optional[int]:
         return self._staged_tokens
 
+    def shared_staging_rows(self, num_tokens: int) -> int:
+        """Leading rows of the shared input buffers that a launch on ``num_tokens`` rows reads.
+
+        A kernel that takes the live row count runs whole token tiles up to that
+        count. Rounding to the widest token tile of any launch keeps the staged
+        extent valid when tuning replaces the kernel after the inputs are staged.
+        """
+        capacity = self.shared_x.shape[0]
+        if not getattr(self.kernel, "supports_shared_execution_rows", False):
+            return capacity
+        tile_rows = max(256, self.config.resolved_mma_tiler_mnk[1])
+        return min(capacity, -(-int(num_tokens) // tile_rows) * tile_rows)
+
     def _peer_mapper(self):
         from flashinfer.moe_ep.kernels.cutedsl_megamoe.sources.communication.nvlink_domain.symmetric_buffer import (
             SymmetricBufferHost,

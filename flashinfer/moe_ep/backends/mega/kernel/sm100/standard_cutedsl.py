@@ -883,16 +883,23 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
         if self._config.shared_expert is not None:
             from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources.kernel_helpers import (
                 quantize_mxfp8_block32,
+                swizzled_flat_sf_size,
                 to_blocked,
             )
 
-            stage_shared_inputs(
-                t,
-                workspace,
-                quantize_input=quantize_input,
-                quantize=quantize_mxfp8_block32,
-                block_scales=to_blocked,
-            )
+            # The fused shared FFN reads whole token tiles up to the live rows,
+            # so only those rows of the capacity-sized buffers are staged.
+            staged_rows = workspace.shared_staging_rows(n)
+            if staged_rows:
+                stage_shared_inputs(
+                    t,
+                    workspace,
+                    quantize_input=quantize_input,
+                    quantize=quantize_mxfp8_block32,
+                    block_scales=to_blocked,
+                    staged_rows=staged_rows,
+                    blocked_scale_size=swizzled_flat_sf_size,
+                )
         workspace.note_staged_tokens(n)
         if (
             self.supports_unfinalized_output

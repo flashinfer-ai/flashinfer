@@ -1060,11 +1060,12 @@ dimensions. Standard inference returns tokens through the epilogue warps and
 otherwise accepts the routed-only launches, including N256 tiles and 4x1
 clusters with a 2x1 fallback, so its tuning candidates are the routed-only
 ones. GenPhase requires uniform clusters and keeps its 1024-row capacity limit
-and grouped or phase-interleave schedules. Both variants run the shared FFN
-and the top-k reduce on the rows staged for the launch, so a workspace with
-more capacity than live rows does not pay for the unused rows and leaves the
-output rows past the staged ones unwritten; a CUDA graph keeps the row count
-it was captured with.
+and grouped or phase-interleave schedules. Both variants stage the shared
+input, run the shared FFN and run the top-k reduce on the rows of the launch
+only, so a workspace with more capacity than live rows does not pay for the
+unused rows. Shared input rows past the live rows rounded up to 256 and output
+rows past the live rows keep their previous contents; a CUDA graph keeps the
+row count it was captured with.
 
 ## Sharing scratch between MegaMoE workspaces
 

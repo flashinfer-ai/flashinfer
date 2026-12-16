@@ -20,6 +20,7 @@ from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources.block_scaled import (
 )
 from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources.kernel_helpers import (
     quantize_mxfp8_block32,
+    swizzled_flat_sf_size,
 )
 
 
@@ -677,6 +678,14 @@ def test_shared_expert_runs_live_rows_only(launch, monkeypatch):
                     tensors.topk_ids.fill_(-1)
                 workspace.shared_output.fill_(sentinel)
                 workspace.output_activation.fill_(sentinel)
+                # NaN bytes in the rows that are not staged must not reach a live row.
+                staged = workspace.shared_staging_rows(rows)
+                assert rows <= staged < capacity
+                workspace.shared_x[staged:].view(torch.uint8).fill_(0x7F)
+                scale_columns = workspace.shared_x_sf_linear.shape[1]
+                workspace.shared_x_sf.view(torch.uint8)[
+                    swizzled_flat_sf_size(staged, scale_columns) :
+                ].fill_(0xFF)
                 output = layer.forward(tensors)
                 torch.cuda.synchronize()
                 indices, expected = pkg.sampled_reference(
