@@ -285,7 +285,7 @@ def fingerprint(
         raise unsupported(
             CLASS,
             "a missing cuDNN-FE (or one without the BATCH_INVARIANT note)",
-            "nvidia-cudnn-frontend >= 1.35",
+            "nvidia-cudnn-frontend >= 1.36",
         )
     dt = torch.bfloat16 if dtype is None else canonicalize_torch_dtype(dtype)
     if dt not in _DTYPES:
@@ -460,7 +460,7 @@ class CudnnBatchInvariantAttention:
             raise unsupported(
                 CLASS,
                 "a missing cuDNN-FE (or one without the BATCH_INVARIANT note)",
-                "nvidia-cudnn-frontend >= 1.35",
+                "nvidia-cudnn-frontend >= 1.36",
             )
         cc = compute_capability(self.device)
         if cc not in ARCHS:
