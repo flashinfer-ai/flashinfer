@@ -339,7 +339,7 @@
     "sources/kernel_src/blackwell/inference/genphase/block_scaled_swap_ab_fc12_epilogue.py": "56bc31c32ea3ceba527b5835864c704cfc2613dd37603c14a331af9e7bdad7c2",
     "sources/kernel_src/blackwell/inference/genphase/block_scaled_swap_ab_fc12_extension.py": "0c9ea8eaad3258b5f887abed28181abfb4601b32cbc7fbcc059560dd8b1e4980",
     "sources/kernel_src/blackwell/inference/genphase/block_scaled_swap_ab_fc12_mainloop_gen_specialized.py": "cbe232efbe7d8a9a2483c1aa989a300db1c1327a247e1412b62128e4579249d5",
-    "sources/kernel_src/blackwell/inference/genphase/block_scaled_swap_ab_mega_moe_kernel_gen_specialized.py": "5e33534c8514cab26c9a240878addb3bfafaee9d689717bd7beffba405d6578f",
+    "sources/kernel_src/blackwell/inference/genphase/block_scaled_swap_ab_mega_moe_kernel_gen_specialized.py": "c5436ef93b9c55d3fcc7c6090210b52e44abf33d738c9a78c4c14a92de734427",
     "sources/kernel_src/blackwell/inference/genphase/dynamic_mainloop.py": "2edc1b9004b0d636837884e9732062b0005121379fffb3f3ffd3f621200e06d1",
     "sources/kernel_src/blackwell/inference/genphase/genphase_tail.py": "78543228cdc063d52224e3c3237c1ef9ffa2fc1299703a7b4f406ec026e3c925",
     "sources/kernel_src/blackwell/inference/genphase/shared_expert_helper.py": "6a393203193c4a4e81c57c7a58a3c842da77198c9beb80296c5093feaebdf984",

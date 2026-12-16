@@ -289,11 +289,11 @@ and the preferred and fallback shared token atoms in the Standard mainloop's
 `run_tma_b`. Epilogues that leave the flag off, GenPhase included, compile the
 previous loops.
 
-The shared Standard kernel also takes the live row count as the trailing
-`shared_execution_rows` launch scalar and limits the shared FC1 and FC2 tiles
-to those rows. Retain `takes_shared_execution_rows`,
+The shared Standard and GenPhase kernels also take the live row count as the
+trailing `shared_execution_rows` launch scalar and limit the shared FC1 and
+FC2 tiles to those rows. Retain `takes_shared_execution_rows`,
 `_clamp_shared_execution_rows` and `_bind_shared_execution_rows` in
-`shared_expert_helper.py`, and in the Standard kernel file the scalar in
-`__call__`, `_kernel`, the AOT fake arguments and defaults, and the
-`_sharedrows` name suffix. Verify both the shared and routed-only kernels
+`shared_expert_helper.py`, and in both kernel files the scalar in `__call__`
+(after `tmp_buffer` in the split GenPhase entry), `_launch`, `_kernel`, the
+AOT fake arguments and defaults, and the `_sharedrows` name suffix. Verify both the shared and routed-only kernels
 before updating their manifest hashes.

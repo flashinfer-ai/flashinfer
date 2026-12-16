@@ -589,9 +589,9 @@ def test_standard_shared_expert_wide_launch_detects_wrong_shared_weight(
 
 
 @pytest.mark.arch_blackwell
-@pytest.mark.parametrize("launch", ["default", "n256-mixed"])
-def test_standard_shared_expert_runs_live_rows_only(launch, monkeypatch):
-    """Standard runs the shared FFN on the staged rows of a larger workspace.
+@pytest.mark.parametrize("launch", ["default", "n256-mixed", "genphase"])
+def test_shared_expert_runs_live_rows_only(launch, monkeypatch):
+    """The kernel runs the shared FFN on the staged rows of a larger workspace.
 
     One layer with capacity 1,024 takes 733, 17, 300 and 1 rows in turn. Each
     output matches the routed reference and, with every route masked, the
@@ -611,7 +611,8 @@ def test_standard_shared_expert_runs_live_rows_only(launch, monkeypatch):
     monkeypatch.setenv("FLASHINFER_MOE_EP_KNOB_CACHE", "off")
     capacity, experts, top_k, hidden, intermediate = 1024, 8 * world, 3, 384, 256
     knobs = None
-    if launch != "default":
+    variant = "genphase" if launch == "genphase" else "inference"
+    if launch == "n256-mixed":
         knobs = dict(_WIDE_STANDARD_KNOBS[launch], token_back_mode="epi_warps")
 
     def weight(*shape):
@@ -643,7 +644,7 @@ def test_standard_shared_expert_runs_live_rows_only(launch, monkeypatch):
                 kind="mxfp8_e4m3",
                 intermediate_size=intermediate,
                 top_k=top_k,
-                kernel_variant="inference",
+                kernel_variant=variant,
                 knobs=knobs,
                 shared_expert=moe_ep.Sm100SharedExpertConfig(intermediate),
             ),
