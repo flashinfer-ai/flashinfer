@@ -14,7 +14,7 @@ def state_merge(o, m, d, other_o, other_m, other_d):
 
 @triton.jit
 def state_normalize(o, m, d):
-    o = tl.where(d <= 0.0, 0.0, o / d)
+    o = tl.where(d <= 0.0, o * 0.0, o / d)
     return o, m, d
 
 
