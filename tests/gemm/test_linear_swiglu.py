@@ -5,6 +5,7 @@ import torch.nn.functional as F
 from flashinfer import autotune
 from flashinfer.autotuner import AutoTuner
 from flashinfer.gemm import linear_swiglu
+from flashinfer.gemm.gemm_base import _check_cudnn_plan_build_not_capturing
 from flashinfer.utils import BackendSupportedError, get_compute_capability
 
 import flashinfer.gemm.gated_mlp as ls
@@ -31,8 +32,26 @@ def _skip_unless(backend: str) -> None:
 @pytest.fixture(autouse=True)
 def _clean_tuner():
     AutoTuner.get().clear_cache()
+    ls._CUDNN_DECLINED.clear()
     yield
     AutoTuner.get().clear_cache()
+    ls._CUDNN_DECLINED.clear()
+
+
+def _record_runners(monkeypatch, pick=None):
+    """Record the runner classes each choose_one sees; optionally force a pick."""
+    calls = []
+    choose_one = AutoTuner.choose_one
+
+    def recording(self, op, runners, *args, **kwargs):
+        calls.append([type(r).__name__ for r in runners])
+        if pick is not None:
+            names = [type(r).__name__ for r in runners]
+            return runners[names.index(pick)], -1
+        return choose_one(self, op, runners, *args, **kwargs)
+
+    monkeypatch.setattr(AutoTuner, "choose_one", recording)
+    return calls
 
 
 def _inputs(m, h, i, bias=False, seed=0):
@@ -213,3 +232,129 @@ def test_linear_swiglu_capture_without_warmup_refuses():
     graph = torch.cuda.CUDAGraph()
     with pytest.raises(ls.CudnnCaptureUnsafeError), torch.cuda.graph(graph):
         linear_swiglu(x, w, out=out, backend="cudnn")
+
+
+@pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("m", [2, 1024])
+@pytest.mark.parametrize("layout", ["padded", "misaligned"])
+def test_linear_swiglu_out_view_keeps_neighbours(layout, m, out_dtype):
+    h, i = 256, 128
+    x, w, _ = _inputs(m, h, i)
+    ref = _reference(x, w, None)
+    sentinel = 7.0
+    for backend in ["auto", "torch", "cudnn"]:
+        if backend == "cudnn" and not _cudnn_ok():
+            continue
+        if layout == "padded":
+            buf = torch.full((m, 2 * i), sentinel, device="cuda", dtype=out_dtype)
+            out = buf[:, :i]
+        else:
+            buf = torch.full((m * i + 1,), sentinel, device="cuda", dtype=out_dtype)
+            out = buf[1:].view(m, i)
+        if backend == "cudnn":
+            with pytest.raises(ValueError, match="contiguous out|aligned out"):
+                linear_swiglu(x, w, out=out, out_dtype=out_dtype, backend=backend)
+            continue
+        linear_swiglu(x, w, out=out, out_dtype=out_dtype, backend=backend)
+        _check(out, ref)
+        if layout == "padded":
+            assert (buf[:, i:] == sentinel).all()
+        else:
+            assert buf[0].item() == sentinel
+
+
+@pytest.mark.parametrize("backend", ["auto", "cudnn", "torch"])
+def test_linear_swiglu_zero_width(backend):
+    _skip_unless(backend)
+    x = torch.randn(2, 128, device="cuda", dtype=torch.bfloat16)
+    w = torch.empty(0, 128, device="cuda", dtype=torch.bfloat16)
+    assert linear_swiglu(x, w, backend=backend).shape == (2, 0)
+    # H = 0: the product is 0, so the output is silu(b_gate) * b_up.
+    x0 = torch.empty(4, 0, device="cuda", dtype=torch.bfloat16)
+    w0 = torch.empty(2 * 64, 0, device="cuda", dtype=torch.bfloat16)
+    b0 = torch.randn(2 * 64, device="cuda", dtype=torch.bfloat16)
+    if backend == "cudnn":
+        with pytest.raises(ValueError, match="H > 0"):
+            linear_swiglu(x0, w0, b0, backend=backend)
+        return
+    _check(linear_swiglu(x0, w0, b0, backend=backend), _reference(x0, w0, b0))
+
+
+def test_linear_swiglu_auto_choice_is_per_call(monkeypatch):
+    """A concurrent call that rewrites the decorator's shared backend list
+    mid-call must not change this call's backends."""
+    _skip_unless("cudnn")
+    m, h, i = ls._UNTUNED_CUDNN_MIN_TOKENS, 1024, 1536
+    x, w, _ = _inputs(m, h, i)
+    w_padded = torch.zeros(2 * i, 2 * h, device="cuda", dtype=torch.bfloat16)
+    w_padded[:, :h] = w
+    w_padded = w_padded[:, :h]  # row pitch 2H: cuDNN declines it
+    calls = _record_runners(monkeypatch)
+    get_buf = ls._get_stream_cache_buf
+    interleaved = []
+
+    def other_call_first(*args, **kwargs):
+        if not interleaved:
+            interleaved.append(True)
+            linear_swiglu(x, w)  # contiguous: puts cuDNN first
+            assert linear_swiglu.suitable_auto_backends == ["cudnn", "torch"]
+        return get_buf(*args, **kwargs)
+
+    monkeypatch.setattr(ls, "_get_stream_cache_buf", other_call_first)
+    _check(linear_swiglu(x, w_padded), _reference(x, w, None))
+    assert calls == [
+        ["_CudnnLinearSwigluRunner", "_TorchLinearSwigluRunner"],
+        ["_TorchLinearSwigluRunner"],
+    ]
+
+
+def test_linear_swiglu_decline_falls_back_when_cudnn_is_second(monkeypatch):
+    _skip_unless("cudnn")
+
+    def declined(**kwargs):
+        raise ls.cudnn.cudnnGraphNotSupportedError("declined for the test")
+
+    monkeypatch.setattr(ls, "_build_cudnn_linear_swiglu_graph", declined)
+    # Small M lists torch first; a tuned cuDNN winner is the second runner.
+    calls = _record_runners(monkeypatch, pick="_CudnnLinearSwigluRunner")
+    x, w, _ = _inputs(16, 1024, 1536)
+    _check(linear_swiglu(x, w), _reference(x, w, None))
+    assert calls == [["_TorchLinearSwigluRunner", "_CudnnLinearSwigluRunner"]]
+
+
+def test_linear_swiglu_decline_then_capture(monkeypatch):
+    _skip_unless("cudnn")
+
+    def declined(**kwargs):
+        # Like the real build: refuse under capture before cuDNN can decline.
+        _check_cudnn_plan_build_not_capturing("GEMM")
+        raise ls.cudnn.cudnnGraphNotSupportedError("declined for the test")
+
+    monkeypatch.setattr(ls, "_build_cudnn_linear_swiglu_graph", declined)
+    m = ls._UNTUNED_CUDNN_MIN_TOKENS
+    x, w, _ = _inputs(m, 1024, 1536)
+    out = torch.empty(m, 1536, device="cuda", dtype=torch.bfloat16)
+    linear_swiglu(x, w, out=out)  # warm-up: cuDNN declines, torch runs
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        linear_swiglu(x, w, out=out)
+    x.copy_(_inputs(m, 1024, 1536, seed=3)[0])
+    out.zero_()
+    graph.replay()
+    torch.cuda.synchronize()
+    _check(out, _reference(x, w, None))
+
+
+def test_linear_swiglu_runner_cache_keys_separate_dtypes():
+    x, w, b = _inputs(8, 1024, 1536, bias=True)
+    ws = torch.empty(1, device="cuda", dtype=torch.uint8)
+    for runner in (ls._torch_runner(False), ls._cudnn_runner(False)):
+        keys = {
+            runner.get_cache_key_extras(
+                [x, w, bias, torch.empty(8, 1536, device="cuda", dtype=dt), ws]
+            )
+            for dt in (torch.bfloat16, torch.float32)
+            for bias in (None, b)
+        }
+        assert len(keys) == 4

@@ -50,6 +50,7 @@ from ..trace.templates.gemm import linear_swiglu_trace
 from ..utils import (
     _get_stream_cache_buf,
     backend_requirement,
+    get_compute_capability,
     supported_compute_capability,
 )
 from .gemm_base import (
@@ -330,10 +331,18 @@ def _cudnn_linear_swiglu_requirement(
             f"The cuDNN linear_swiglu backend needs cuDNN >= 9.14 "
             f"(backend version {_CUDNN_MIN_BACKEND_VERSION}), found {cudnn.backend_version()}."
         )
+    if x.shape[1] == 0:
+        raise ValueError("The cuDNN linear_swiglu backend needs H > 0.")
     for name, t in (("x", x), ("w_gate_up", w_gate_up), ("bias", bias), ("out", out)):
-        if t is not None and not t.is_contiguous():
+        if t is None:
+            continue
+        if not t.is_contiguous():
             raise ValueError(
                 f"The cuDNN linear_swiglu backend needs a contiguous {name}."
+            )
+        if t.data_ptr() % 16:
+            raise ValueError(
+                f"The cuDNN linear_swiglu backend needs a 16-byte-aligned {name}."
             )
     return True
 
@@ -351,6 +360,10 @@ class _TorchLinearSwigluRunner(TunableRunner):
     def __init__(self, pdl: bool):
         super().__init__()
         self._pdl = pdl
+
+    def get_cache_key_extras(self, inputs: List[torch.Tensor]) -> tuple:
+        _, _, bias, out, _ = inputs
+        return (out.dtype, bias is not None)
 
     def get_valid_tactics(
         self, inputs: List[torch.Tensor], profile: OptimizationProfile
@@ -370,7 +383,11 @@ class _TorchLinearSwigluRunner(TunableRunner):
         x, w_gate_up, bias, out, _ = inputs
         y = F.linear(x, w_gate_up, bias)
         if out.dtype == y.dtype:
-            silu_and_mul(y, out=out, enable_pdl=self._pdl)
+            # silu_and_mul writes a dense [M, I] with 16-byte vector stores.
+            if out.is_contiguous() and out.data_ptr() % 16 == 0:
+                silu_and_mul(y, out=out, enable_pdl=self._pdl)
+            else:
+                out.copy_(silu_and_mul(y, enable_pdl=self._pdl))
         else:
             i = out.shape[1]
             torch.mul(F.silu(y[:, :i].float()), y[:, i:].float(), out=out)
@@ -467,6 +484,44 @@ def _heuristic_linear_swiglu(suitable_backends, x, *args, **kwargs):
     return names
 
 
+# Graph signatures cuDNN declined at run time under "auto", so a later call
+# (e.g. under CUDA graph capture, where no plan can be built) skips cuDNN.
+_CUDNN_DECLINED: set = set()
+
+
+def _cudnn_signature(x, w_gate_up, bias, out_dtype) -> tuple:
+    m = x.shape[0]
+    if _is_cudnn_override_shape_available():
+        m = _effective_cache_m(_LINEAR_SWIGLU_TUNING_CONFIG, m)
+    return (x.device, m, x.shape[1], w_gate_up.shape[0], out_dtype, bias is not None)
+
+
+def _auto_backend_names(x, w_gate_up, bias, out, out_dtype, pdl) -> List[str]:
+    # Derived from this call's operands: @backend_requirement keeps its list on
+    # the shared wrapper, where a concurrent call can replace it.
+    major, minor = get_compute_capability(x.device)
+    names = []
+    for name, impl in _IMPLS.items():
+        if not linear_swiglu.is_backend_supported(name, major * 10 + minor):
+            continue
+        try:
+            if impl.requirement(
+                x, w_gate_up, bias, out=out, out_dtype=out_dtype, pdl=pdl
+            ):
+                names.append(name)
+        except ValueError:
+            continue
+    names = _heuristic_linear_swiglu(names, x)
+    if (
+        len(names) > 1
+        and "cudnn" in names
+        and _CUDNN_DECLINED
+        and _cudnn_signature(x, w_gate_up, bias, out_dtype) in _CUDNN_DECLINED
+    ):
+        names.remove("cudnn")
+    return names
+
+
 @backend_requirement(
     {name: impl.requirement for name, impl in _IMPLS.items()},
     common_check=_check_linear_swiglu_problem,
@@ -500,15 +555,18 @@ def linear_swiglu(
         Optional ``[2I]`` bfloat16 bias, gate half first, added before the activation.
 
     out: Optional[torch.Tensor]
-        ``[M, I]`` output of dtype ``out_dtype``; allocated when not given.
+        ``[M, I]`` output of dtype ``out_dtype``; allocated when not given. It
+        may be a strided or unaligned view: ``"cudnn"`` then declines the call
+        and ``"torch"`` writes through a temporary.
 
     out_dtype: torch.dtype
         ``torch.bfloat16`` (default), ``torch.float16`` or ``torch.float32``.
 
     backend: Literal["cudnn", "torch", "auto"]
         ``"cudnn"`` runs both GEMMs and the activation as one cuDNN kernel
-        (SM100/SM103, cuDNN >= 9.14, contiguous operands). The gate and up
-        accumulators stay in fp32 and only the output is rounded.
+        (SM100/SM103, cuDNN >= 9.14, contiguous 16-byte-aligned operands).
+        The gate and up accumulators stay in fp32 and only the output is
+        rounded.
         ``"torch"`` runs the unfused reference: one cuBLAS GEMM to a bfloat16
         ``[M, 2I]`` tensor, then :func:`~flashinfer.activation.silu_and_mul`
         (any architecture).
@@ -516,7 +574,9 @@ def linear_swiglu(
         below, falling back to the other when the first declines the call;
         under :func:`flashinfer.autotune` the accepting backends and cuDNN's
         plans compete per M bucket. If the cuDNN graph is declined at
-        run time, ``"auto"`` runs ``"torch"`` instead, while ``"cudnn"`` raises.
+        run time, ``"auto"`` runs ``"torch"`` instead and keeps doing so for
+        that shape (and M bucket), so warm-up then CUDA graph capture works,
+        while ``"cudnn"`` raises.
 
     pdl: bool
         Programmatic Dependent Launch for the ``"torch"`` backend's activation
@@ -542,17 +602,16 @@ def linear_swiglu(
     >>> flashinfer.gemm.linear_swiglu(x, w_gate_up).shape
     torch.Size([16, 11008])
     """
+    if backend == "auto":
+        names = _auto_backend_names(x, w_gate_up, bias, out, out_dtype, pdl)
+    else:
+        names = [backend]
     if out is None:
         out = torch.empty(
             (x.shape[0], w_gate_up.shape[0] // 2), device=x.device, dtype=out_dtype
         )
-    if x.shape[0] == 0:
+    if out.numel() == 0:
         return out
-
-    if backend == "auto":
-        names = linear_swiglu.suitable_auto_backends
-    else:
-        names = [backend]
     runners = [_IMPLS[name].runner(bool(pdl)) for name in names]
     # Stateless cuDNN scratch, stream-ordered: share mm_bf16's buffer rather
     # than holding another one per stream.
@@ -573,6 +632,8 @@ def linear_swiglu(
         fallback = [name for name in names if name != "cudnn"]
         if not fallback:
             raise
+        if isinstance(exc, cudnn.cudnnGraphNotSupportedError):
+            _CUDNN_DECLINED.add(_cudnn_signature(x, w_gate_up, bias, out.dtype))
         logger.debug(
             "linear_swiglu: cuDNN declined %s; running %s (%s)",
             tuple(x.shape),

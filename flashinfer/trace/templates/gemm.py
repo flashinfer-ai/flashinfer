@@ -317,7 +317,13 @@ linear_swiglu_trace = TraceTemplate(
         "bias": Tensor(["gate_up_size"], param="bias", optional=True),
     },
     outputs={
-        "out": Tensor(["num_tokens", "intermediate_size"], dtype_from="x"),
+        "out": Tensor(
+            ["num_tokens", "intermediate_size"],
+            param="out",
+            dtype="bfloat16",
+            dtype_from="out",
+            dtype_from_scalar="out_dtype",
+        ),
     },
     constraints=["gate_up_size == 2 * intermediate_size"],
     tags=["status:verified", "fused"],
