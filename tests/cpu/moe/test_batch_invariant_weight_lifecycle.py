@@ -1,0 +1,646 @@
+# Copyright (c) 2026 by FlashInfer team.
+# SPDX-License-Identifier: Apache-2.0
+"""CPU unit tests for batch-invariant MoE weight lifecycle APIs:
+- ``BACKEND_KEY`` on all five ``BatchInvariant*Config`` classes
+- ``prepare_weights`` / ``prepare_quantized_weights`` flags (``inplace``, ``gate_first``, ``prepared``, ``out``)
+- ``BatchInvariantFp8BlockConfig.prepare_quantized_weights`` (DeepSeekFp8-128/32 & MXFP8)
+- Symmetric ``restore_weights`` (including 128x4 swizzled scale unswizzling & padding truncation)
+"""
+
+from __future__ import annotations
+
+import pytest
+import torch
+
+from flashinfer.fused_moe import (
+    BatchInvariantBf16Config,
+    BatchInvariantFp4Config,
+    BatchInvariantFp8BlockConfig,
+    BatchInvariantFp8PerTensorConfig,
+    BatchInvariantW4A16Config,
+    MoEWeightPack,
+    QuantConfig,
+    QuantFormat,
+    ReLU2,
+)
+from flashinfer.fused_moe.batch_invariant.runner import BatchInvariantMoeRunner
+from flashinfer.fused_moe.batch_invariant.runner_fp4 import BatchInvariantFp4Runner
+from flashinfer.fused_moe.batch_invariant.runner_fp8 import (
+    BatchInvariantFp8PerTensorRunner,
+)
+from flashinfer.fused_moe.batch_invariant.runner_fp8_block import (
+    BatchInvariantFp8BlockRunner,
+)
+from flashinfer.fused_moe.batch_invariant.runner_w4a16 import (
+    BatchInvariantW4A16Runner,
+)
+
+
+def _swap_halves(w: torch.Tensor) -> torch.Tensor:
+    half = w.shape[1] // 2
+    return torch.cat([w[:, half:], w[:, :half]], dim=1).contiguous()
+
+
+def _rand_e4m3(shape: tuple[int, ...], seed: int) -> torch.Tensor:
+    g = torch.Generator().manual_seed(seed)
+    return torch.randn(shape, generator=g, dtype=torch.bfloat16).to(torch.float8_e4m3fn)
+
+
+# ----------------------------------------------------------------------------- BACKEND_KEY
+
+
+def test_backend_keys_match_runners_and_weight_pack():
+    pairs = [
+        (BatchInvariantBf16Config, BatchInvariantMoeRunner),
+        (BatchInvariantFp8BlockConfig, BatchInvariantFp8BlockRunner),
+        (BatchInvariantFp8PerTensorConfig, BatchInvariantFp8PerTensorRunner),
+        (BatchInvariantFp4Config, BatchInvariantFp4Runner),
+        (BatchInvariantW4A16Config, BatchInvariantW4A16Runner),
+    ]
+    for cfg_cls, runner_cls in pairs:
+        assert runner_cls.backend_key == cfg_cls.BACKEND_KEY
+        pack = MoEWeightPack()
+        sentinel = {"dummy": 1}
+        pack.prepare_for(cfg_cls.BACKEND_KEY, sentinel)
+        assert pack.get_view(runner_cls.backend_key) is sentinel
+
+
+# ----------------------------------------------------------------------------- BF16
+
+
+@pytest.mark.parametrize("gate_first", [False, True])
+def test_bf16_prepare_inplace_prepared_and_restore(gate_first: bool):
+    E, I, H = 4, 32, 64
+    g = torch.Generator().manual_seed(10 + int(gate_first))
+    w1_up_gate = torch.randn(E, 2 * I, H, generator=g, dtype=torch.bfloat16)
+    w2 = torch.randn(E, H, I, generator=g, dtype=torch.bfloat16)
+    w1_in = _swap_halves(w1_up_gate) if gate_first else w1_up_gate.clone()
+
+    ref_view = BatchInvariantBf16Config.prepare_weights(w1_up_gate, w2)
+    out_view = BatchInvariantBf16Config.prepare_weights(
+        w1_in.clone(), w2, gate_first=gate_first
+    )
+    assert torch.equal(out_view["w1i"], ref_view["w1i"])
+    assert torch.equal(out_view["w2"], w2)
+
+    w1_ip = w1_in.clone()
+    ptr_before = w1_ip.data_ptr()
+    ip_view = BatchInvariantBf16Config.prepare_weights(
+        w1_ip, w2, inplace=True, gate_first=gate_first
+    )
+    assert ip_view["w1i"].data_ptr() == ptr_before
+    assert w1_ip.data_ptr() == ptr_before
+    assert torch.equal(ip_view["w1i"], ref_view["w1i"])
+
+    # prepared=True aliases already-interleaved storage with no re-permutation
+    prep_view = BatchInvariantBf16Config.prepare_weights(w1_ip, w2, prepared=True)
+    assert prep_view["w1i"].data_ptr() == ptr_before
+    assert prep_view["w2"].data_ptr() == w2.data_ptr()
+    assert torch.equal(prep_view["w1i"], ref_view["w1i"])
+
+    # out-of-place restore
+    restored_oop = BatchInvariantBf16Config.restore_weights(
+        w1_ip, inplace=False, gate_first=gate_first
+    )
+    assert restored_oop.data_ptr() != ptr_before
+    assert torch.equal(restored_oop, w1_in)
+
+    # in-place restore preserves data_ptr and recovers original order bit-for-bit
+    restored_ip = BatchInvariantBf16Config.restore_weights(
+        w1_ip, inplace=True, gate_first=gate_first
+    )
+    assert restored_ip.data_ptr() == ptr_before
+    assert torch.equal(w1_ip, w1_in)
+
+
+def test_bf16_ungated_and_mutually_exclusive_flags():
+    E, I, H = 2, 16, 32
+    w1 = torch.randn(E, I, H, dtype=torch.bfloat16)
+    w2 = torch.randn(E, H, I, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        BatchInvariantBf16Config.prepare_weights(w1, w2, inplace=True, prepared=True)
+
+    ptr = w1.data_ptr()
+    view = BatchInvariantBf16Config.prepare_weights(
+        w1, w2, activation=ReLU2(), inplace=True, gate_first=True
+    )
+    assert view["w1i"].data_ptr() == ptr
+    assert not view["gated"]
+    restored = BatchInvariantBf16Config.restore_weights(
+        w1, activation=ReLU2(), inplace=True, gate_first=True
+    )
+    assert restored.data_ptr() == ptr
+
+
+# ----------------------------------------------------------------------------- FP8 Per-Tensor
+
+
+@pytest.mark.parametrize("gate_first", [False, True])
+def test_fp8_per_tensor_lifecycle_and_out_buffer_reuse(gate_first: bool):
+    E, I, H = 4, 32, 64
+    w1_up_gate = _rand_e4m3((E, 2 * I, H), seed=21)
+    w2 = _rand_e4m3((E, H, I), seed=22)
+    w1_in = _swap_halves(w1_up_gate) if gate_first else w1_up_gate.clone()
+    s_w1 = torch.linspace(0.5, 1.5, E, dtype=torch.float32)
+    s_w2 = torch.linspace(0.25, 1.25, E, dtype=torch.float32)
+    s_x = torch.tensor([0.5], dtype=torch.float32)
+    s_inter = torch.tensor([0.25], dtype=torch.float32)
+
+    ref_view = BatchInvariantFp8PerTensorConfig.prepare_quantized_weights(
+        w1_up_gate, s_w1, w2, s_w2, w1_input_scale=s_x, w2_input_scale=s_inter
+    )
+
+    w1_ip = w1_in.clone()
+    ptr_w1 = w1_ip.data_ptr()
+    v1 = BatchInvariantFp8PerTensorConfig.prepare_quantized_weights(
+        w1_ip,
+        s_w1,
+        w2,
+        s_w2,
+        w1_input_scale=s_x,
+        w2_input_scale=s_inter,
+        inplace=True,
+        gate_first=gate_first,
+    )
+    assert v1["w1q"].data_ptr() == ptr_w1
+    assert torch.equal(v1["w1q"].view(torch.uint8), ref_view["w1q"].view(torch.uint8))
+
+    # Reload new scales into existing view buffers via out=v1 (CUDA graph / memory_saver safe)
+    scale_keys = ("s_w1", "s_w2", "s_x", "s_inter", "m_x", "m_inter")
+    ptrs_before = {k: v1[k].data_ptr() for k in scale_keys}
+    new_s_w1 = s_w1 * 2.0
+    new_s_w2 = s_w2 * 3.0
+    new_s_x = torch.tensor([2.0], dtype=torch.float32)
+    new_s_inter = torch.tensor([4.0], dtype=torch.float32)
+    v2 = BatchInvariantFp8PerTensorConfig.prepare_quantized_weights(
+        w1_ip,
+        new_s_w1,
+        w2,
+        new_s_w2,
+        w1_input_scale=new_s_x,
+        w2_input_scale=new_s_inter,
+        prepared=True,
+        out=v1,
+    )
+    for k in scale_keys:
+        assert v2[k].data_ptr() == ptrs_before[k], f"{k} changed address"
+    assert torch.equal(v2["s_w1"], new_s_w1)
+    assert torch.equal(v2["m_x"], torch.tensor([0.5], dtype=torch.float32))
+    assert torch.equal(v2["m_inter"], torch.tensor([0.25], dtype=torch.float32))
+    assert v2["w1q"].data_ptr() == ptr_w1
+
+    # Restore w1 in-place back to original order
+    BatchInvariantFp8PerTensorConfig.restore_weights(
+        w1_ip, inplace=True, gate_first=gate_first
+    )
+    assert w1_ip.data_ptr() == ptr_w1
+    assert torch.equal(w1_ip.view(torch.uint8), w1_in.view(torch.uint8))
+
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        BatchInvariantFp8PerTensorConfig.prepare_quantized_weights(
+            w1_ip,
+            s_w1,
+            w2,
+            s_w2,
+            w1_input_scale=s_x,
+            w2_input_scale=s_inter,
+            inplace=True,
+            prepared=True,
+        )
+
+
+# ----------------------------------------------------------------------------- FP8 Block (DeepSeekFp8 & MXFP8)
+
+
+@pytest.mark.parametrize("block", [128, 32])
+@pytest.mark.parametrize("gate_first", [False, True])
+def test_fp8_block_deepseek_prepare_quantized_and_restore(block: int, gate_first: bool):
+    E, I, H = 2, 128, 128
+    quant = QuantConfig(
+        weight=QuantFormat.DeepSeekFp8, activation=QuantFormat.DeepSeekFp8
+    )
+    w1_up_gate = _rand_e4m3((E, 2 * I, H), seed=30 + block)
+    w2 = _rand_e4m3((E, H, I), seed=31 + block)
+    g = torch.Generator().manual_seed(32 + block)
+    s1_up_gate = torch.rand(E, (2 * I) // block, H // block, generator=g) + 0.1
+    s2 = torch.rand(E, H // block, I // block, generator=g) + 0.1
+
+    w1_in = _swap_halves(w1_up_gate) if gate_first else w1_up_gate.clone()
+    s1_in = _swap_halves(s1_up_gate) if gate_first else s1_up_gate.clone()
+
+    ref = BatchInvariantFp8BlockConfig.prepare_quantized_weights(
+        w1_up_gate, s1_up_gate, w2, s2, quant=quant
+    )
+    assert ref["quant"] == "deepseek_fp8"
+    assert ref["deepseek_fp8_block_size"] == block
+
+    w1_ip = w1_in.clone()
+    s1_ip = s1_in.clone()
+    ptr_w1, ptr_s1 = w1_ip.data_ptr(), s1_ip.data_ptr()
+    v1 = BatchInvariantFp8BlockConfig.prepare_quantized_weights(
+        w1_ip,
+        s1_ip,
+        w2,
+        s2,
+        quant=quant,
+        deepseek_fp8_block_size=block,
+        inplace=True,
+        gate_first=gate_first,
+    )
+    assert v1["w1"].data_ptr() == ptr_w1
+    assert v1["w1_sf"].data_ptr() == ptr_s1
+    assert torch.equal(v1["w1"].view(torch.uint8), ref["w1"].view(torch.uint8))
+    assert torch.equal(v1["w1_sf"], ref["w1_sf"])
+    assert torch.equal(v1["w2_sf"], s2)
+
+    # prepared=True + out=v1 keeps every pointer fixed
+    s1_new = s1_ip * 2.0
+    s2_new = s2 * 3.0
+    ptr_s2 = v1["w2_sf"].data_ptr()
+    v2 = BatchInvariantFp8BlockConfig.prepare_quantized_weights(
+        w1_ip, s1_new, w2, s2_new, quant=quant, prepared=True, out=v1
+    )
+    assert v2["w1"].data_ptr() == ptr_w1
+    assert v2["w1_sf"].data_ptr() == ptr_s1
+    assert v2["w2_sf"].data_ptr() == ptr_s2
+    assert torch.equal(v2["w2_sf"], s2_new)
+
+    # Restore back to canonical order (with original s1_ip values restored first)
+    s1_ip.copy_(ref["w1_sf"])
+    w1_rest, s1_rest = BatchInvariantFp8BlockConfig.restore_weights(
+        w1_ip,
+        quant=quant,
+        w1_block_scale=s1_ip,
+        inplace=True,
+        gate_first=gate_first,
+    )
+    assert w1_rest.data_ptr() == ptr_w1
+    assert s1_rest.data_ptr() == ptr_s1
+    assert torch.equal(w1_rest.view(torch.uint8), w1_in.view(torch.uint8))
+    assert torch.equal(s1_rest, s1_in)
+
+
+@pytest.mark.parametrize("I,H", [(64, 96), (128, 128)])
+@pytest.mark.parametrize("gate_first", [False, True])
+def test_fp8_block_mxfp8_prepare_quantized_swizzle_out_and_restore(
+    I: int, H: int, gate_first: bool
+):
+    """Covers both padded (H=96, I=64 -> 128x4 swizzle expands storage) and exact shapes."""
+    E = 3
+    quant = QuantConfig(weight=QuantFormat.MXFP8, activation=QuantFormat.MXFP8)
+    w1_up_gate = _rand_e4m3((E, 2 * I, H), seed=40 + I)
+    w2 = _rand_e4m3((E, H, I), seed=41 + H)
+    g = torch.Generator().manual_seed(42 + I + H)
+    s1_up_gate = torch.randint(
+        1, 250, (E, 2 * I, H // 32), generator=g, dtype=torch.uint8
+    )
+    s2 = torch.randint(1, 250, (E, H, I // 32), generator=g, dtype=torch.uint8)
+
+    w1_in = _swap_halves(w1_up_gate) if gate_first else w1_up_gate.clone()
+    s1_in = _swap_halves(s1_up_gate) if gate_first else s1_up_gate.clone()
+
+    ref = BatchInvariantFp8BlockConfig.prepare_quantized_weights(
+        w1_up_gate, s1_up_gate, w2, s2, quant=quant
+    )
+    assert ref["quant"] == "mxfp8"
+
+    w1_ip = w1_in.clone()
+    ptr_w1 = w1_ip.data_ptr()
+    v1 = BatchInvariantFp8BlockConfig.prepare_quantized_weights(
+        w1_ip, s1_in, w2, s2, quant=quant, inplace=True, gate_first=gate_first
+    )
+    assert v1["w1"].data_ptr() == ptr_w1
+    assert torch.equal(v1["w1"].view(torch.uint8), ref["w1"].view(torch.uint8))
+    assert torch.equal(v1["w1_sf"], ref["w1_sf"])
+    assert torch.equal(v1["w2_sf"], ref["w2_sf"])
+
+    # prepared=True accepts already-interleaved w1 and 128x4 swizzled scales zero-copy
+    v_prep = BatchInvariantFp8BlockConfig.prepare_quantized_weights(
+        v1["w1"], v1["w1_sf"], v1["w2"], v1["w2_sf"], quant=quant, prepared=True
+    )
+    assert v_prep["w1"].data_ptr() == ptr_w1
+    assert v_prep["w1_sf"].data_ptr() == v1["w1_sf"].data_ptr()
+    assert v_prep["w2_sf"].data_ptr() == v1["w2_sf"].data_ptr()
+
+    # out=v1 rewrites swizzled scale buffers in place with new linear scales
+    ptr_sf1, ptr_sf2 = v1["w1_sf"].data_ptr(), v1["w2_sf"].data_ptr()
+    s1_mod = ((s1_in.to(torch.int32) + 7) % 250 + 1).to(torch.uint8)
+    s2_mod = ((s2.to(torch.int32) + 11) % 250 + 1).to(torch.uint8)
+    v_out = BatchInvariantFp8BlockConfig.prepare_quantized_weights(
+        w1_in.clone(), s1_mod, w2, s2_mod, quant=quant, gate_first=gate_first, out=v1
+    )
+    assert v_out["w1_sf"].data_ptr() == ptr_sf1
+    assert v_out["w2_sf"].data_ptr() == ptr_sf2
+
+    # restore_weights unswizzles + truncates 128x4 padding back to exact linear shape!
+    w1_r, s1_r, s2_r = BatchInvariantFp8BlockConfig.restore_weights(
+        w1_ip,
+        quant=quant,
+        w1_block_scale=v_out["w1_sf"],
+        w2_block_scale=v_out["w2_sf"],
+        hidden_size=H,
+        intermediate_size=I,
+        inplace=True,
+        gate_first=gate_first,
+    )
+    assert w1_r.data_ptr() == ptr_w1
+    assert torch.equal(w1_r.view(torch.uint8), w1_in.view(torch.uint8))
+    assert s1_r.shape == s1_mod.shape
+    assert s2_r.shape == s2_mod.shape
+    assert torch.equal(s1_r, s1_mod)
+    assert torch.equal(s2_r, s2_mod)
+
+
+# ----------------------------------------------------------------------------- FP4 (NVFP4 / MXFP4 / MXFP4xMXFP8)
+
+
+@pytest.mark.parametrize(
+    "quant,intermediate,block,I,H",
+    [
+        (None, "per_token", 16, 64, 96),
+        (None, "static", 16, 64, 96),
+        (
+            QuantConfig(weight=QuantFormat.MXFP4, activation=QuantFormat.MXFP4),
+            "per_token",
+            32,
+            64,
+            96,
+        ),
+        (
+            QuantConfig(weight=QuantFormat.MXFP4, activation=QuantFormat.MXFP8),
+            "per_token",
+            32,
+            128,
+            128,
+        ),
+    ],
+)
+@pytest.mark.parametrize("gate_first", [False, True])
+def test_fp4_lifecycle_out_and_restore(
+    quant, intermediate: str, block: int, I: int, H: int, gate_first: bool
+):
+    E = 3
+    is_nvfp4 = quant is None
+    g = torch.Generator().manual_seed(60 + block + int(gate_first))
+    w1_up_gate = torch.randint(
+        0, 256, (E, 2 * I, H // 2), generator=g, dtype=torch.uint8
+    )
+    w2 = torch.randint(0, 256, (E, H, I // 2), generator=g, dtype=torch.uint8)
+    s1_up_gate = torch.randint(
+        1, 200, (E, 2 * I, H // block), generator=g, dtype=torch.uint8
+    )
+    s2 = torch.randint(1, 200, (E, H, I // block), generator=g, dtype=torch.uint8)
+    w1_in = _swap_halves(w1_up_gate) if gate_first else w1_up_gate.clone()
+    s1_in = _swap_halves(s1_up_gate) if gate_first else s1_up_gate.clone()
+
+    extra = {}
+    if is_nvfp4:
+        extra["w1_global_scale"] = torch.linspace(0.5, 1.5, E, dtype=torch.float32)
+        extra["w2_global_scale"] = torch.linspace(0.25, 0.75, E, dtype=torch.float32)
+        if intermediate == "static":
+            extra["intermediate_scales"] = torch.linspace(
+                1.0, 2.0, E, dtype=torch.float32
+            )
+
+    ref = BatchInvariantFp4Config.prepare_quantized_weights(
+        w1_up_gate,
+        s1_up_gate,
+        w2,
+        s2,
+        quant=quant,
+        intermediate=intermediate,
+        **extra,
+    )
+
+    w1_ip = w1_in.clone()
+    ptr_w1 = w1_ip.data_ptr()
+    v1 = BatchInvariantFp4Config.prepare_quantized_weights(
+        w1_ip,
+        s1_in,
+        w2,
+        s2,
+        quant=quant,
+        intermediate=intermediate,
+        inplace=True,
+        gate_first=gate_first,
+        **extra,
+    )
+    assert v1["gemm1_weights"].data_ptr() == ptr_w1
+    assert torch.equal(v1["gemm1_weights"], ref["gemm1_weights"])
+    assert torch.equal(v1["gemm1_weights_scale"], ref["gemm1_weights_scale"])
+    assert torch.equal(v1["gemm2_weights_scale"], ref["gemm2_weights_scale"])
+
+    # prepared=True aliases already-prepared weights & 128x4 swizzled scales zero-copy
+    v_prep = BatchInvariantFp4Config.prepare_quantized_weights(
+        v1["gemm1_weights"],
+        v1["gemm1_weights_scale"],
+        v1["gemm2_weights"],
+        v1["gemm2_weights_scale"],
+        quant=quant,
+        intermediate=intermediate,
+        prepared=True,
+        **extra,
+    )
+    assert v_prep["gemm1_weights"].data_ptr() == ptr_w1
+    assert (
+        v_prep["gemm1_weights_scale"].data_ptr() == v1["gemm1_weights_scale"].data_ptr()
+    )
+
+    # out=v1 refreshes swizzled scales and NVFP4 derived scalars in place (CUDA graph safe)
+    tracked = ["gemm1_weights_scale", "gemm2_weights_scale"]
+    if is_nvfp4:
+        tracked.extend(["gemm1_alpha", "gemm2_alpha"])
+        if intermediate == "static":
+            tracked.extend(["intermediate_scale", "intermediate_inv_scale"])
+    ptrs = {k: v1[k].data_ptr() for k in tracked}
+
+    s1_mod = ((s1_in.to(torch.int32) + 5) % 200 + 1).to(torch.uint8)
+    s2_mod = ((s2.to(torch.int32) + 9) % 200 + 1).to(torch.uint8)
+    extra_mod = dict(extra)
+    if is_nvfp4:
+        extra_mod["w1_global_scale"] = extra["w1_global_scale"] * 2.0
+        extra_mod["w2_global_scale"] = extra["w2_global_scale"] * 4.0
+        if intermediate == "static":
+            extra_mod["intermediate_scales"] = torch.full(
+                (E,), 4.0, dtype=torch.float32
+            )
+
+    v2 = BatchInvariantFp4Config.prepare_quantized_weights(
+        w1_in.clone(),
+        s1_mod,
+        w2,
+        s2_mod,
+        quant=quant,
+        intermediate=intermediate,
+        gate_first=gate_first,
+        out=v1,
+        **extra_mod,
+    )
+    for k in tracked:
+        assert v2[k].data_ptr() == ptrs[k], f"{k} changed address"
+    if is_nvfp4 and intermediate == "static":
+        assert torch.allclose(v2["intermediate_inv_scale"], torch.full((E,), 0.25))
+
+    # restore_weights recovers exact linear scales (even for non-128-multiple H=96, I=64) & original w1
+    w1_r, s1_r, s2_r = BatchInvariantFp4Config.restore_weights(
+        w1_ip,
+        quant=quant,
+        w1_block_scale=v2["gemm1_weights_scale"],
+        w2_block_scale=v2["gemm2_weights_scale"],
+        hidden_size=H,
+        intermediate_size=I,
+        inplace=True,
+        gate_first=gate_first,
+    )
+    assert w1_r.data_ptr() == ptr_w1
+    assert torch.equal(w1_r, w1_in)
+    assert s1_r.shape == s1_mod.shape and torch.equal(s1_r, s1_mod)
+    assert s2_r.shape == s2_mod.shape and torch.equal(s2_r, s2_mod)
+
+
+# ----------------------------------------------------------------------------- W4A16
+
+
+@pytest.mark.parametrize("gate_first", [False, True])
+def test_w4a16_lifecycle_out_and_restore(gate_first: bool):
+    E, I, H = 2, 128, 128
+    g = torch.Generator().manual_seed(80 + int(gate_first))
+    w1_up_gate = torch.randint(
+        0, 256, (E, 2 * I, H // 2), generator=g, dtype=torch.uint8
+    )
+    w2 = torch.randint(0, 256, (E, H, I // 2), generator=g, dtype=torch.uint8)
+    s1_up_gate = torch.randint(
+        1, 200, (E, 2 * I, H // 32), generator=g, dtype=torch.uint8
+    )
+    s2 = torch.randint(1, 200, (E, H, I // 32), generator=g, dtype=torch.uint8)
+    w1_in = _swap_halves(w1_up_gate) if gate_first else w1_up_gate.clone()
+    s1_in = _swap_halves(s1_up_gate) if gate_first else s1_up_gate.clone()
+
+    ref = BatchInvariantW4A16Config.prepare_quantized_weights(
+        w1_up_gate, s1_up_gate, w2, s2
+    )
+
+    w1_ip = w1_in.clone()
+    ptr_w1 = w1_ip.data_ptr()
+    v1 = BatchInvariantW4A16Config.prepare_quantized_weights(
+        w1_ip, s1_in, w2, s2, inplace=True, gate_first=gate_first
+    )
+    assert v1["w1i"].data_ptr() == ptr_w1
+    assert torch.equal(v1["w1i"], ref["w1i"])
+    assert torch.equal(v1["s1t"], ref["s1t"])
+    assert torch.equal(v1["s2t"], ref["s2t"])
+
+    # prepared=True accepts already-interleaved w1 and k-tile-major int32 scales zero-copy
+    v_prep = BatchInvariantW4A16Config.prepare_quantized_weights(
+        v1["w1i"], v1["s1t"], v1["w2"], v1["s2t"], prepared=True
+    )
+    assert v_prep["w1i"].data_ptr() == ptr_w1
+    assert v_prep["s1t"].data_ptr() == v1["s1t"].data_ptr()
+    assert v_prep["s2t"].data_ptr() == v1["s2t"].data_ptr()
+
+    # out=v1 refreshes s1t/s2t in place
+    ptr_s1t, ptr_s2t = v1["s1t"].data_ptr(), v1["s2t"].data_ptr()
+    s1_mod = ((s1_in.to(torch.int32) + 3) % 200 + 1).to(torch.uint8)
+    s2_mod = ((s2.to(torch.int32) + 7) % 200 + 1).to(torch.uint8)
+    v2 = BatchInvariantW4A16Config.prepare_quantized_weights(
+        w1_in.clone(), s1_mod, w2, s2_mod, gate_first=gate_first, out=v1
+    )
+    assert v2["s1t"].data_ptr() == ptr_s1t
+    assert v2["s2t"].data_ptr() == ptr_s2t
+
+    # restore_weights restores packed w1 and converts k-tile-major int32 scales back to row-major uint8
+    w1_r, s1_r, s2_r = BatchInvariantW4A16Config.restore_weights(
+        w1_ip,
+        w1_block_scale=v2["s1t"],
+        w2_block_scale=v2["s2t"],
+        inplace=True,
+        gate_first=gate_first,
+    )
+    assert w1_r.data_ptr() == ptr_w1
+    assert torch.equal(w1_r, w1_in)
+    assert s1_r.dtype == torch.uint8 and torch.equal(s1_r, s1_mod)
+    assert s2_r.dtype == torch.uint8 and torch.equal(s2_r, s2_mod)
+
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        BatchInvariantW4A16Config.prepare_quantized_weights(
+            w1_ip, s1_in, w2, s2, inplace=True, prepared=True
+        )
+
+
+def test_validation_errors_and_float8_scale_dtypes():
+    # Non-contiguous w1 rejected before mutation when inplace=True
+    w1_nc = torch.randn(2, 64, 32, dtype=torch.bfloat16).transpose(1, 2)
+    w2 = torch.randn(2, 64, 16, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="contiguous"):
+        BatchInvariantBf16Config.prepare_weights(w1_nc, w2, inplace=True)
+
+    # DeepSeekFp8 block-size mismatch & non-finite scale rejection
+    E, I, H = 2, 128, 128
+    q_ds = QuantConfig(
+        weight=QuantFormat.DeepSeekFp8, activation=QuantFormat.DeepSeekFp8
+    )
+    w1_fp8 = _rand_e4m3((E, 2 * I, H), seed=91)
+    w2_fp8 = _rand_e4m3((E, H, I), seed=92)
+    s1 = torch.ones(E, 2 * I // 128, H // 128, dtype=torch.float32)
+    s2 = torch.ones(E, H // 128, I // 128, dtype=torch.float32)
+    with pytest.raises(ValueError, match="does not match"):
+        BatchInvariantFp8BlockConfig.prepare_quantized_weights(
+            w1_fp8, s1, w2_fp8, s2, quant=q_ds, deepseek_fp8_block_size=32
+        )
+    s1_bad = s1.clone()
+    s1_bad[0, 0, 0] = float("nan")
+    with pytest.raises(ValueError, match="finite positive"):
+        BatchInvariantFp8BlockConfig.prepare_quantized_weights(
+            w1_fp8, s1_bad, w2_fp8, s2, quant=q_ds
+        )
+
+    # MXFP8 refuses non-128 deepseek_fp8_block_size
+    q_mx = QuantConfig(weight=QuantFormat.MXFP8, activation=QuantFormat.MXFP8)
+    s1_mx = torch.ones(E, 2 * I, H // 32, dtype=torch.uint8)
+    s2_mx = torch.ones(E, H, I // 32, dtype=torch.uint8)
+    with pytest.raises(ValueError, match="DeepSeekFp8 pair only"):
+        BatchInvariantFp8BlockConfig.prepare_quantized_weights(
+            w1_fp8, s1_mx, w2_fp8, s2_mx, quant=q_mx, deepseek_fp8_block_size=32
+        )
+
+    # Mismatched out buffer shape raises ValueError
+    v_ds = BatchInvariantFp8BlockConfig.prepare_quantized_weights(
+        w1_fp8, s1, w2_fp8, s2, quant=q_ds
+    )
+    bad_out = dict(v_ds)
+    bad_out["w1_sf"] = torch.ones(E, 1, 1, dtype=torch.float32)
+    with pytest.raises(ValueError, match="out\\['w1_sf'\\]"):
+        BatchInvariantFp8BlockConfig.prepare_quantized_weights(
+            w1_fp8, s1, w2_fp8, s2, quant=q_ds, out=bad_out
+        )
+
+    # NVFP4 with float8_e4m3fn linear scales round-trips dtype & values through restore_weights
+    w1_fp4 = torch.randint(0, 256, (E, 2 * I, H // 2), dtype=torch.uint8)
+    w2_fp4 = torch.randint(0, 256, (E, H, I // 2), dtype=torch.uint8)
+    s1_e4m3 = torch.randint(1, 120, (E, 2 * I, H // 16), dtype=torch.uint8).view(
+        torch.float8_e4m3fn
+    )
+    s2_e4m3 = torch.randint(1, 120, (E, H, I // 16), dtype=torch.uint8).view(
+        torch.float8_e4m3fn
+    )
+    gs = torch.ones(E, dtype=torch.float32)
+    v_fp4 = BatchInvariantFp4Config.prepare_quantized_weights(
+        w1_fp4,
+        s1_e4m3,
+        w2_fp4,
+        s2_e4m3,
+        w1_global_scale=gs,
+        w2_global_scale=gs,
+        gate_first=True,
+    )
+    _, s1_r, s2_r = BatchInvariantFp4Config.restore_weights(
+        v_fp4["gemm1_weights"],
+        w1_block_scale=v_fp4["gemm1_weights_scale"].view(torch.float8_e4m3fn),
+        w2_block_scale=v_fp4["gemm2_weights_scale"].view(torch.float8_e4m3fn),
+        inplace=False,
+        gate_first=True,
+    )
+    assert s1_r.dtype == torch.float8_e4m3fn
+    assert s2_r.dtype == torch.float8_e4m3fn
+    assert torch.equal(s1_r.view(torch.uint8), s1_e4m3.view(torch.uint8))
+    assert torch.equal(s2_r.view(torch.uint8), s2_e4m3.view(torch.uint8))
