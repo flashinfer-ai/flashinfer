@@ -11846,7 +11846,9 @@ def _b12x_gemm_fp4_runner(
                 use_tma_store is not False and n % (128 // c_cutlass_dtype.width) == 0
             )
 
-            kernel_a, kernel_b = a, b.T
+            # The compiled signature expects bytes for both packed FP4 dtypes.
+            kernel_a = a if a.dtype == torch.uint8 else a.view(torch.uint8)
+            kernel_b = b.T if b.dtype == torch.uint8 else b.T.view(torch.uint8)
             kernel_a_sf, kernel_b_sf = a_descale, b_descale.T
 
             sf_m = (m + 127) // 128

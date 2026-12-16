@@ -262,6 +262,28 @@ def test_mm_fp4_b12x_rejects_strided_views(monkeypatch, operand):
         check(**args, backend="b12x")
 
 
+def test_mm_fp4_b12x_native_operands():
+    if not hasattr(torch, "float4_e2m1fn_x2") or not (
+        is_sm12x_supported(torch.device("cuda"))
+        and version_at_least(torch.version.cuda, "12.9")
+    ):
+        pytest.skip("Requires native FP4, SM120/SM121 and CUDA 12.9+.")
+
+    # Each packed byte holds two E2M1 values: 0x22 gives ones, 0x44 gives twos.
+    a = torch.full((128, 64), 0x22, device="cuda", dtype=torch.uint8)
+    b = torch.full_like(a, 0x44)
+    sf = torch.ones((128, 8), device="cuda").to(torch.float8_e4m3fn)
+    out = mm_fp4(
+        a.view(torch.float4_e2m1fn_x2),
+        b.view(torch.float4_e2m1fn_x2).T,
+        sf,
+        sf.T,
+        torch.ones(1, device="cuda"),
+        backend="b12x",
+    )
+    assert torch.all(out == 256)
+
+
 # Regression (#3560): b12x must accept ragged K (real floor K%32==0, not tile_k=128).
 # K=192 (packed_k=96) is the shape #3560 broke; both auto_tuning values hit distinct paths.
 @pytest.mark.parametrize("k", [96, 192])
