@@ -197,9 +197,8 @@ def check_static_support(
 
     Checks architecture (when ``arch is not None``) and every configuration rule
     that does not depend on a live CUDA device or CuTe-DSL runtime. Called by
-    both ``BatchInvariant*Config.unsupported_reason`` / ``supported`` and each
-    backend runner's ``_check_support`` so static rules have a single source of
-    truth.
+    both ``BatchInvariant*Config.supported`` and each backend runner's
+    ``_check_support`` so static rules have a single source of truth.
 
     Raises ``BatchInvariantUnsupportedError``, ``NotImplementedError``, or
     ``ValueError`` when unsupported.
@@ -378,18 +377,26 @@ def check_static_support(
         )
 
 
-def unsupported_reason(
+def is_statically_supported(
     backend: str,
     arch: int,
     config: Optional[Any] = None,
     *,
     intermediate: Optional[str] = None,
-) -> Optional[str]:
-    """Return a human-readable refusal reason if ``(arch, config)`` is unsupported, else ``None``."""
+    raise_on_unsupported: bool = False,
+) -> bool:
+    """Return ``True`` if ``(arch, config)`` is statically supported on CPU.
+
+    When ``raise_on_unsupported=True``, re-raises the underlying refusal error
+    (``BatchInvariantUnsupportedError``, ``NotImplementedError``, or ``ValueError``)
+    instead of returning ``False``.
+    """
     from ...batch_invariant.support import BatchInvariantUnsupportedError
 
     try:
         check_static_support(backend, arch, config, intermediate=intermediate)
-    except (BatchInvariantUnsupportedError, NotImplementedError, ValueError) as exc:
-        return str(exc)
-    return None
+    except (BatchInvariantUnsupportedError, NotImplementedError, ValueError):
+        if raise_on_unsupported:
+            raise
+        return False
+    return True

@@ -3990,17 +3990,22 @@ class BatchInvariantBf16Config:
     """
 
     @classmethod
-    def unsupported_reason(
-        cls, arch: int, config: Optional["MoEConfig"] = None
-    ) -> Optional[str]:
-        """Return a reason string if ``(arch, config)`` is statically unsupported on CPU, else ``None``."""
-        from .batch_invariant.static_support import unsupported_reason
+    def supported(
+        cls,
+        arch: int,
+        config: Optional["MoEConfig"] = None,
+        *,
+        raise_on_unsupported: bool = False,
+    ) -> bool:
+        """Return ``True`` if ``arch`` (and optional ``config``) is statically supported on CPU.
 
-        return unsupported_reason("bf16", arch, config)
+        Pass ``raise_on_unsupported=True`` to raise the underlying refusal error with details.
+        """
+        from .batch_invariant.static_support import is_statically_supported
 
-    @classmethod
-    def supported(cls, arch: int, config: Optional["MoEConfig"] = None) -> bool:
-        return cls.unsupported_reason(arch, config) is None
+        return is_statically_supported(
+            "bf16", arch, config, raise_on_unsupported=raise_on_unsupported
+        )
 
     @staticmethod
     def prepare_weights(
@@ -4145,17 +4150,22 @@ class BatchInvariantFp8BlockConfig:
     """
 
     @classmethod
-    def unsupported_reason(
-        cls, arch: int, config: Optional["MoEConfig"] = None
-    ) -> Optional[str]:
-        """Return a reason string if ``(arch, config)`` is statically unsupported on CPU, else ``None``."""
-        from .batch_invariant.static_support import unsupported_reason
+    def supported(
+        cls,
+        arch: int,
+        config: Optional["MoEConfig"] = None,
+        *,
+        raise_on_unsupported: bool = False,
+    ) -> bool:
+        """Return ``True`` if ``arch`` (and optional ``config``) is statically supported on CPU.
 
-        return unsupported_reason("fp8_block", arch, config)
+        Pass ``raise_on_unsupported=True`` to raise the underlying refusal error with details.
+        """
+        from .batch_invariant.static_support import is_statically_supported
 
-    @classmethod
-    def supported(cls, arch: int, config: Optional["MoEConfig"] = None) -> bool:
-        return cls.unsupported_reason(arch, config) is None
+        return is_statically_supported(
+            "fp8_block", arch, config, raise_on_unsupported=raise_on_unsupported
+        )
 
     @staticmethod
     def prepare_weights(
@@ -4366,17 +4376,22 @@ class BatchInvariantFp8PerTensorConfig:
     """
 
     @classmethod
-    def unsupported_reason(
-        cls, arch: int, config: Optional["MoEConfig"] = None
-    ) -> Optional[str]:
-        """Return a reason string if ``(arch, config)`` is statically unsupported on CPU, else ``None``."""
-        from .batch_invariant.static_support import unsupported_reason
+    def supported(
+        cls,
+        arch: int,
+        config: Optional["MoEConfig"] = None,
+        *,
+        raise_on_unsupported: bool = False,
+    ) -> bool:
+        """Return ``True`` if ``arch`` (and optional ``config``) is statically supported on CPU.
 
-        return unsupported_reason("fp8_per_tensor", arch, config)
+        Pass ``raise_on_unsupported=True`` to raise the underlying refusal error with details.
+        """
+        from .batch_invariant.static_support import is_statically_supported
 
-    @classmethod
-    def supported(cls, arch: int, config: Optional["MoEConfig"] = None) -> bool:
-        return cls.unsupported_reason(arch, config) is None
+        return is_statically_supported(
+            "fp8_per_tensor", arch, config, raise_on_unsupported=raise_on_unsupported
+        )
 
     @staticmethod
     def prepare_weights(
@@ -4658,35 +4673,30 @@ class BatchInvariantFp4Config:
             )
 
     @_ClassOrInstanceMethod
-    def unsupported_reason(
-        cls_or_self,
-        arch: int,
-        config: Optional["MoEConfig"] = None,
-        *,
-        intermediate: Optional[str] = None,
-    ) -> Optional[str]:
-        """Return a reason string if ``(arch, config)`` is statically unsupported on CPU, else ``None``.
-
-        When called on an instance (e.g. ``BatchInvariantFp4Config(intermediate="static").unsupported_reason(...)``),
-        defaults ``intermediate`` to ``self.intermediate``.
-        """
-        from .batch_invariant.static_support import unsupported_reason
-
-        if intermediate is None and isinstance(cls_or_self, BatchInvariantFp4Config):
-            intermediate = cls_or_self.intermediate
-        return unsupported_reason("fp4", arch, config, intermediate=intermediate)
-
-    @_ClassOrInstanceMethod
     def supported(
         cls_or_self,
         arch: int,
         config: Optional["MoEConfig"] = None,
         *,
         intermediate: Optional[str] = None,
+        raise_on_unsupported: bool = False,
     ) -> bool:
-        return (
-            cls_or_self.unsupported_reason(arch, config, intermediate=intermediate)
-            is None
+        """Return ``True`` if ``arch`` (and optional ``config``) is statically supported on CPU.
+
+        * When called on an instance (e.g. ``BatchInvariantFp4Config(intermediate="static").supported(...)``),
+          defaults ``intermediate`` to ``self.intermediate``.
+        * Pass ``raise_on_unsupported=True`` to raise the underlying refusal error with details.
+        """
+        from .batch_invariant.static_support import is_statically_supported
+
+        if intermediate is None and isinstance(cls_or_self, BatchInvariantFp4Config):
+            intermediate = cls_or_self.intermediate
+        return is_statically_supported(
+            "fp4",
+            arch,
+            config,
+            intermediate=intermediate,
+            raise_on_unsupported=raise_on_unsupported,
         )
 
     @staticmethod
@@ -4914,17 +4924,22 @@ class BatchInvariantW4A16Config:
     """
 
     @classmethod
-    def unsupported_reason(
-        cls, arch: int, config: Optional["MoEConfig"] = None
-    ) -> Optional[str]:
-        """Return a reason string if ``(arch, config)`` is statically unsupported on CPU, else ``None``."""
-        from .batch_invariant.static_support import unsupported_reason
+    def supported(
+        cls,
+        arch: int,
+        config: Optional["MoEConfig"] = None,
+        *,
+        raise_on_unsupported: bool = False,
+    ) -> bool:
+        """Return ``True`` if ``arch`` (and optional ``config``) is statically supported on CPU.
 
-        return unsupported_reason("w4a16", arch, config)
+        Pass ``raise_on_unsupported=True`` to raise the underlying refusal error with details.
+        """
+        from .batch_invariant.static_support import is_statically_supported
 
-    @classmethod
-    def supported(cls, arch: int, config: Optional["MoEConfig"] = None) -> bool:
-        return cls.unsupported_reason(arch, config) is None
+        return is_statically_supported(
+            "w4a16", arch, config, raise_on_unsupported=raise_on_unsupported
+        )
 
     @staticmethod
     def prepare_weights(

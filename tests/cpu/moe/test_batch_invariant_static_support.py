@@ -104,14 +104,15 @@ class TestArchOnlyBackwardCompat:
     @pytest.mark.parametrize("arch", [100, 103, 107])
     def test_supported_archs(self, cfg_cls, arch):
         assert cfg_cls.supported(arch) is True
-        assert cfg_cls.unsupported_reason(arch) is None
+        assert cfg_cls.supported(arch, raise_on_unsupported=True) is True
+        assert not hasattr(cfg_cls, "unsupported_reason")
 
     @pytest.mark.parametrize("cfg_cls", ALL_BI_CONFIGS)
     @pytest.mark.parametrize("arch", [80, 90, 120])
     def test_unsupported_archs(self, cfg_cls, arch):
         assert cfg_cls.supported(arch) is False
-        reason = cfg_cls.unsupported_reason(arch)
-        assert reason is not None and f"sm_{arch}" in reason
+        with pytest.raises(BatchInvariantUnsupportedError, match=f"sm_{arch}"):
+            cfg_cls.supported(arch, raise_on_unsupported=True)
 
 
 class TestStaticConfigChecks:
@@ -126,7 +127,7 @@ class TestStaticConfigChecks:
             do_finalize=False,
         )
         assert BatchInvariantBf16Config.supported(100, ok)
-        assert BatchInvariantBf16Config.unsupported_reason(100, ok) is None
+        assert BatchInvariantBf16Config.supported(100, ok, raise_on_unsupported=True)
 
         bad_h = _cfg(
             quant=QuantConfig(weight=QuantFormat.BF16, activation=QuantFormat.BF16),
@@ -135,9 +136,8 @@ class TestStaticConfigChecks:
             hidden_size=516,
         )
         assert not BatchInvariantBf16Config.supported(100, bad_h)
-        assert "hidden_size 516" in (
-            BatchInvariantBf16Config.unsupported_reason(100, bad_h) or ""
-        )
+        with pytest.raises(BatchInvariantUnsupportedError, match="hidden_size 516"):
+            BatchInvariantBf16Config.supported(100, bad_h, raise_on_unsupported=True)
 
         # hidden_size=None skips H validation
         none_h = _cfg(
@@ -185,9 +185,10 @@ class TestStaticConfigChecks:
             local_expert_offset=4,
             local_num_experts=4,
         )
-        assert "expert-parallel" in (
-            BatchInvariantFp8PerTensorConfig.unsupported_reason(100, ep) or ""
-        )
+        with pytest.raises(BatchInvariantUnsupportedError, match="expert-parallel"):
+            BatchInvariantFp8PerTensorConfig.supported(
+                100, ep, raise_on_unsupported=True
+            )
 
         # do_finalize=False rejected
         unfin = _cfg(
@@ -195,9 +196,10 @@ class TestStaticConfigChecks:
             backend_cfg=BatchInvariantFp8PerTensorConfig(),
             do_finalize=False,
         )
-        assert "do_finalize=False" in (
-            BatchInvariantFp8PerTensorConfig.unsupported_reason(100, unfin) or ""
-        )
+        with pytest.raises(BatchInvariantUnsupportedError, match="do_finalize=False"):
+            BatchInvariantFp8PerTensorConfig.supported(
+                100, unfin, raise_on_unsupported=True
+            )
 
     def test_fp8_block_mxfp8_and_deepseek_rules(self):
         q_mx = QuantConfig(weight=QuantFormat.MXFP8, activation=QuantFormat.MXFP8)
@@ -220,9 +222,10 @@ class TestStaticConfigChecks:
             intermediate_size=128,
             hidden_size=16384,
         )
-        assert "one chunk" in (
-            BatchInvariantFp8BlockConfig.unsupported_reason(100, ksplit) or ""
-        )
+        with pytest.raises(BatchInvariantUnsupportedError, match="one chunk"):
+            BatchInvariantFp8BlockConfig.supported(
+                100, ksplit, raise_on_unsupported=True
+            )
 
         # DeepSeekFp8 requires % 128
         assert BatchInvariantFp8BlockConfig.supported(
@@ -250,9 +253,12 @@ class TestStaticConfigChecks:
                 ),
                 backend_cfg=BatchInvariantFp8BlockConfig(),
             )
-            assert "swizzled_scale_factors" in (
-                BatchInvariantFp8BlockConfig.unsupported_reason(100, swiz) or ""
-            )
+            with pytest.raises(
+                BatchInvariantUnsupportedError, match="swizzled_scale_factors"
+            ):
+                BatchInvariantFp8BlockConfig.supported(
+                    100, swiz, raise_on_unsupported=True
+                )
 
     def test_fp4_rules_including_mixed_arch_granule(self):
         q_nv = QuantConfig(weight=QuantFormat.NVFP4, activation=QuantFormat.NVFP4)
@@ -310,9 +316,8 @@ class TestStaticConfigChecks:
             hidden_size=16384,
             activation=ReLU2(),
         )
-        assert "K-split" in (
-            BatchInvariantFp4Config.unsupported_reason(100, nv_ksplit) or ""
-        )
+        with pytest.raises(BatchInvariantUnsupportedError, match="K-split"):
+            BatchInvariantFp4Config.supported(100, nv_ksplit, raise_on_unsupported=True)
 
     def test_w4a16_rules(self):
         q = QuantConfig(weight=QuantFormat.MXFP4, activation=QuantFormat.BF16)
@@ -349,16 +354,16 @@ class TestStaticConfigChecks:
         too_many_e = _cfg(
             quant=q, backend_cfg=BatchInvariantBf16Config(), num_experts=1025, top_k=2
         )
-        assert "1024" in (
-            BatchInvariantBf16Config.unsupported_reason(100, too_many_e) or ""
-        )
+        with pytest.raises(BatchInvariantUnsupportedError, match="1024"):
+            BatchInvariantBf16Config.supported(
+                100, too_many_e, raise_on_unsupported=True
+            )
 
         bad_k = _cfg(
             quant=q, backend_cfg=BatchInvariantBf16Config(), num_experts=32, top_k=17
         )
-        assert "top_k" in (
-            BatchInvariantBf16Config.unsupported_reason(100, bad_k) or ""
-        )
+        with pytest.raises(BatchInvariantUnsupportedError, match="top_k"):
+            BatchInvariantBf16Config.supported(100, bad_k, raise_on_unsupported=True)
 
         shared = _cfg(
             quant=q,
@@ -366,9 +371,8 @@ class TestStaticConfigChecks:
             routing_method=RoutingMethodType.DeepSeekV3,
             num_fused_shared_experts=1,
         )
-        assert "shared experts" in (
-            BatchInvariantBf16Config.unsupported_reason(100, shared) or ""
-        )
+        with pytest.raises(NotImplementedError, match="shared experts"):
+            BatchInvariantBf16Config.supported(100, shared, raise_on_unsupported=True)
 
 
 class TestRunnerReusesStaticChecks:
@@ -450,10 +454,10 @@ class TestRunnerReusesStaticChecks:
             local_expert_offset=4,
             local_num_experts=4,
         )
-        reason_fp4 = BatchInvariantFp4Config.unsupported_reason(100, cfg_fp4)
-        assert reason_fp4 is not None
-        assert "does not serve" in reason_fp4
-        assert "expert-parallel" not in reason_fp4
+        with pytest.raises(BatchInvariantUnsupportedError) as e_static:
+            BatchInvariantFp4Config.supported(100, cfg_fp4, raise_on_unsupported=True)
+        assert "does not serve" in str(e_static.value)
+        assert "expert-parallel" not in str(e_static.value)
 
         runner = BatchInvariantFp4Runner(cfg_fp4, torch.device("cpu"))
         with pytest.raises(BatchInvariantUnsupportedError) as e:
@@ -462,11 +466,12 @@ class TestRunnerReusesStaticChecks:
             e.value
         )
 
-        reason_fp8b = BatchInvariantFp8BlockConfig.unsupported_reason(
-            100,
-            _cfg(quant=w4a16, backend_cfg=BatchInvariantFp8BlockConfig()),
-        )
-        assert reason_fp8b is not None and "serves" in reason_fp8b
+        with pytest.raises(BatchInvariantUnsupportedError, match="serves"):
+            BatchInvariantFp8BlockConfig.supported(
+                100,
+                _cfg(quant=w4a16, backend_cfg=BatchInvariantFp8BlockConfig()),
+                raise_on_unsupported=True,
+            )
 
     def test_fp4_mixed_arch_none_defers_arch_dependent_ksplit_check(self):
         from flashinfer.fused_moe.batch_invariant.static_support import (
@@ -514,7 +519,8 @@ class TestRunnerReusesStaticChecks:
         assert BatchInvariantFp4Config.supported(100, cfg)
         static_inst = BatchInvariantFp4Config(intermediate="static")
         assert not static_inst.supported(100, cfg)
-        assert "static" in (static_inst.unsupported_reason(100, cfg) or "")
+        with pytest.raises(BatchInvariantUnsupportedError, match="static"):
+            static_inst.supported(100, cfg, raise_on_unsupported=True)
 
     def test_jit_source_closure_excludes_host_static_support_and_runners(self):
         import os
