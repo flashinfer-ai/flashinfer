@@ -16,7 +16,7 @@ import cutlass.pipeline as pipeline
 from cutlass.cute.nvgpu import cpasync
 import cutlass.utils.hopper_helpers as sm90_utils
 
-from cutlass.cutlass_dsl import Int32, Int64, T, dsl_user_op
+from cutlass.cutlass_dsl import Int64, dsl_user_op
 from cutlass._mlir.dialects import llvm
 
 from ..comm.flag_batch import GpuReleaseFlagBatchTracker
@@ -29,14 +29,17 @@ from ..common.moe_utils import fmax
 from cutlass.cute.typing import Float32
 from .epilogue_fp8_common import (
     Fc2OutputDest,
-    bfly_transpose4_u32,
     clamp_and_swiglu_sm90,
     consume_initial_pingpong_work,
     consume_next_pingpong_work,
+    lds_stg_128b,
+    opaque_copy_b32,
     pack_f32x2_to_bf16x2,
     stg_128b_bf16x8,
     stg_fc1_block_scale_row,
+    stmatrix_x4_trans_b16,
     tma_store_fc1_output,
+    transpose_token_group_bf16x8,
 )
 
 Fc1EpilogueStoreTileN = 64
@@ -106,78 +109,6 @@ def _red_or_release_gpu_b64(counter_ptr, value, *, loc=None, ip=None):
     )
 
 
-@dsl_user_op
-def stmatrix_x4_trans_b16(smem_addr, r0, r1, r2, r3, *, loc=None, ip=None) -> None:
-    """``stmatrix.x4.trans`` of four 8x8 b16 matrices (all lanes of the warp).
-
-    Column ``j`` of matrix ``k`` (the WGMMA accumulator fragment in register
-    ``k``) becomes the 16 contiguous bytes at the 16-byte aligned shared address
-    lane ``8 * k + j`` passes in ``smem_addr``.
-    """
-    llvm.inline_asm(
-        None,
-        [
-            smem_addr.ir_value(loc=loc, ip=ip),
-            r0.ir_value(loc=loc, ip=ip),
-            r1.ir_value(loc=loc, ip=ip),
-            r2.ir_value(loc=loc, ip=ip),
-            r3.ir_value(loc=loc, ip=ip),
-        ],
-        "stmatrix.sync.aligned.x4.trans.m8n8.shared.b16 [$0], {$1, $2, $3, $4};",
-        "r,r,r,r,r",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-
-
-@dsl_user_op
-def opaque_copy_b32(value: Int32, *, loc=None, ip=None) -> Int32:
-    """``value`` behind a ``mov`` the optimizer treats as having side effects.
-
-    Keeps a thread-invariant address derived from it from being hoisted out of
-    the task loop, where it would hold a register across the FC1 tasks.
-    """
-    return Int32(
-        llvm.inline_asm(
-            T.i32(),
-            [value.ir_value(loc=loc, ip=ip)],
-            "mov.b32 $0, $1;",
-            "=r,r",
-            has_side_effects=True,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def lds_stg_128b(smem_addr, gmem_addr, *, loc=None, ip=None) -> None:
-    """Copy 16 bytes between 16-byte aligned shared and global addresses."""
-    llvm.inline_asm(
-        None,
-        [
-            smem_addr.ir_value(loc=loc, ip=ip),
-            gmem_addr.ir_value(loc=loc, ip=ip),
-        ],
-        "{\n"
-        "  .reg .b32 q0, q1, q2, q3;\n"
-        "  ld.shared.v4.b32 {q0, q1, q2, q3}, [$0];\n"
-        "  st.global.v4.b32 [$1], {q0, q1, q2, q3};\n"
-        "}",
-        "r,l",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-
-
 
 if SwapABBlockwiseFc1GroupChunks not in SwapABBlockwiseFc1GroupChunkChoices:
     raise ValueError(
@@ -228,58 +159,6 @@ Fc2RowGroupRowBytes = 256
 # store stage to the store server and has not waited for it since. The low
 # bits keep counting FC1 tasks (parity = phase of the empty barrier).
 Fc2RowStageBusyBit = 1 << 30
-
-
-@cute.jit
-def transpose_token_group_bf16x8(r_pack: cute.Tensor, lane_group):
-    """Redistribute one swap-AB token group so every lane holds 8 consecutive
-    output columns of one row.
-
-    ``r_pack[2*v + b]`` is value ``v = 2*m_sub + token_sel`` at column
-    ``lane_group + 8*b``.  After two 32-bit butterfly levels (lane xor 16 / 8)
-    and a 16-bit exchange (xor 4) the lane holds columns ``[bit0*8, bit0*8+8)``
-    of value ``v = 2*bit2 + bit1`` (lane_group bits), low half first, for one
-    16-byte store at column ``bit2*64 + local_warp*16 + bit0*8`` of token
-    ``token0 + bit1``.  All 32 lanes must execute this."""
-    w_u32 = cute.recast_tensor(r_pack, cutlass.Uint32)
-    w0 = cutlass.Uint32(w_u32[0])
-    w1 = cutlass.Uint32(w_u32[1])
-    w2 = cutlass.Uint32(w_u32[2])
-    w3 = cutlass.Uint32(w_u32[3])
-
-    lane_group_bit2_set = (lane_group & cutlass.Int32(4)) != cutlass.Int32(0)
-    lane_group_bit1_set = (lane_group & cutlass.Int32(2)) != cutlass.Int32(0)
-    lane_group_bit0_set = (lane_group & cutlass.Int32(1)) != cutlass.Int32(0)
-
-    # 32-bit levels on lane_group bits 2 / 1 (lane xor 16 / 8): the lane then
-    # holds the (b=0, b=1) column pairs of the four lane groups sharing bit 0.
-    y0, y1, y2, y3 = bfly_transpose4_u32(
-        w0, w1, w2, w3, lane_group_bit2_set, lane_group_bit1_set, 16, 8,
-    )
-
-    # 16-bit level on lane_group bit 0 (xor 4): even groups keep the low halves,
-    # odd groups the high halves.  prmt selectors (nibble i = source byte of
-    # {b,a}): 0x5410 (a.lo,b.lo) 0x7632 (a.hi,b.hi) 0x7610 (a.lo,b.hi)
-    # 0x3254 (b.lo,a.hi) 0x3276 (b.hi,a.hi).
-    sel_send = (
-        cutlass.Uint32(0x5410) if lane_group_bit0_set else cutlass.Uint32(0x7632)
-    )
-    v0 = cutlass.Uint32(cute.arch.prmt(y0, y1, sel_send))
-    v1 = cutlass.Uint32(cute.arch.prmt(y2, y3, sel_send))
-    p0 = cute.arch.shuffle_sync_bfly(v0, 4)
-    p1 = cute.arch.shuffle_sync_bfly(v1, 4)
-    # Word j = (column 2j, 2j+1): even groups (mine, partner), odd (partner, mine).
-    sel_a = (
-        cutlass.Uint32(0x3254) if lane_group_bit0_set else cutlass.Uint32(0x5410)
-    )
-    sel_b = (
-        cutlass.Uint32(0x3276) if lane_group_bit0_set else cutlass.Uint32(0x7610)
-    )
-    o0 = cutlass.Uint32(cute.arch.prmt(y0, p0, sel_a))
-    o1 = cutlass.Uint32(cute.arch.prmt(y1, p0, sel_b))
-    o2 = cutlass.Uint32(cute.arch.prmt(y2, p1, sel_a))
-    o3 = cutlass.Uint32(cute.arch.prmt(y3, p1, sel_b))
-    return o0, o1, o2, o3
 
 
 # =============================================================================
