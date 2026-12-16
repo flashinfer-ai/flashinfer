@@ -58,6 +58,15 @@ def _sliced_routes(
     return topk_ids, topk_weights
 
 
+def _patch_fused_stage(monkeypatch, replacement):
+    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe import pre_unification
+
+    # Stagers can import the launcher directly or through the adapter re-export.
+    launcher = importlib.import_module(pre_unification.fused_quant_stage.__module__)
+    monkeypatch.setattr(launcher, "fused_quant_stage", replacement)
+    monkeypatch.setattr(pre_unification, "fused_quant_stage", replacement)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize(("module_path", "quant_kind", "sf_vec"), _STAGING_MODULES)
 @pytest.mark.parametrize(
@@ -77,21 +86,13 @@ def test_4byte_aligned_routes_take_fused_stage(
 ) -> None:
     monkeypatch.setenv("FLASHINFER_MEGA_FUSED_STAGE", "1")
     staging_mod = importlib.import_module(module_path)
-    pre_unif = importlib.import_module(
-        "flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification"
-    )
-    quant_mod = importlib.import_module(
-        "flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification.quant_stage"
-    )
 
     calls: list[tuple[int, int]] = []
 
     def _spy_fused_quant_stage(hidden_states, topk_ids, topk_weights, *args, **kwargs):
         calls.append((topk_ids.data_ptr(), topk_weights.data_ptr()))
 
-    monkeypatch.setattr(quant_mod, "fused_quant_stage", _spy_fused_quant_stage)
-    if hasattr(pre_unif, "fused_quant_stage"):
-        monkeypatch.setattr(pre_unif, "fused_quant_stage", _spy_fused_quant_stage)
+    _patch_fused_stage(monkeypatch, _spy_fused_quant_stage)
 
     hidden = 256
     hidden_states = torch.randn(1, hidden, device="cuda", dtype=torch.bfloat16)
@@ -139,20 +140,13 @@ def test_2byte_aligned_bf16_weights_fall_back_to_torch_stage(
 ) -> None:
     monkeypatch.setenv("FLASHINFER_MEGA_FUSED_STAGE", "1")
     staging_mod = importlib.import_module(module_path)
-    pre_unif = importlib.import_module(
-        "flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification"
-    )
-    quant_mod = importlib.import_module(
-        "flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification.quant_stage"
-    )
 
     def _forbid_fused(*args, **kwargs):
         raise AssertionError(
             "fused_quant_stage must not be called for 2B-aligned weights"
         )
 
-    monkeypatch.setattr(quant_mod, "fused_quant_stage", _forbid_fused)
-    monkeypatch.setattr(pre_unif, "fused_quant_stage", _forbid_fused)
+    _patch_fused_stage(monkeypatch, _forbid_fused)
 
     hidden = 256
     top_k = 5  # 5 * 2B = 10B stride => slice [1] has data_ptr() % 4 == 2
@@ -219,12 +213,60 @@ def test_batch_invariant_layout_accepts_4byte_and_rejects_2byte_routes(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_eplb_fused_routing_alignment(monkeypatch):
+    from flashinfer.moe_ep import (
+        EplbRouting,
+        FleetParams,
+        MoEEpConfigError,
+        MoEEpTensors,
+        Sm100_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig,
+    )
+    from flashinfer.moe_ep.backends.mega.kernel.sm100.standard_cutedsl import (
+        StandardMxfp8Backend,
+    )
+
+    monkeypatch.setenv("FLASHINFER_MEGA_FUSED_STAGE", "1")
+    fleet = FleetParams(num_experts=32, max_tokens_per_rank=1, token_hidden_size=256)
+    routing = EplbRouting(
+        logical_to_physical_map=torch.arange(32, device="cuda").reshape(32, 1),
+        logical_replica_count=torch.ones(32, device="cuda", dtype=torch.int32),
+        expert_load=torch.zeros(32, device="cuda", dtype=torch.int32),
+        should_record=torch.tensor(False, device="cuda"),
+        num_unpadded_tokens=torch.tensor(1, device="cuda", dtype=torch.int32),
+    )
+    hidden = torch.randn(1, 256, device="cuda", dtype=torch.bfloat16)
+
+    def validate(top_k, mod16, dtype, mod4):
+        backend = StandardMxfp8Backend(
+            Sm100_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig(
+                intermediate_size=1024, top_k=top_k
+            )
+        )
+        ids, scores = _sliced_routes(
+            top_k, weight_dtype=dtype, expected_mod16=mod16, expected_mod4=mod4
+        )
+        backend.validate_eplb_routing(
+            MoEEpTensors(hidden_states=hidden, topk_ids=ids, topk_weights=scores),
+            fleet,
+            routing,
+            quantize_input=True,
+        )
+
+    validate(6, 8, torch.float32, 0)
+    validate(5, 4, torch.float32, 0)
+    with pytest.raises(MoEEpConfigError, match="fused BF16 staging layout"):
+        validate(5, 4, torch.bfloat16, 2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize(("top_k", "expected_mod16"), [(6, 8), (5, 4)])
 def test_fused_quant_stage_executes_with_4byte_aligned_routes(
     top_k: int, expected_mod16: int
 ) -> None:
     from flashinfer.cute_dsl.availability import is_cute_dsl_available
 
+    if torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("fused NVFP4 staging requires SM10x")
     if not is_cute_dsl_available():
         pytest.skip("nvidia-cutlass-dsl is not available.")
     from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification.quant_stage import (
@@ -236,8 +278,10 @@ def test_fused_quant_stage_executes_with_4byte_aligned_routes(
     topk_ids, topk_weights = _sliced_routes(
         top_k, expected_mod16=expected_mod16, expected_mod4=0
     )
-    x_out = torch.empty((2, hidden // 2), device="cuda", dtype=torch.uint8)
-    x_sf = torch.empty((2, hidden // 16), device="cuda", dtype=torch.uint8)
+    x_out = torch.empty((2, hidden // 2), device="cuda", dtype=torch.uint8).view(
+        torch.float4_e2m1fn_x2
+    )
+    x_sf = torch.empty((2, hidden // 16), device="cuda", dtype=torch.float8_e4m3fn)
     topk_idx_out = torch.full((2, top_k), -1, device="cuda", dtype=torch.int32)
     topk_weights_out = torch.zeros((2, top_k), device="cuda", dtype=torch.float32)
 
