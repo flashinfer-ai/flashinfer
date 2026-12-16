@@ -228,45 +228,77 @@ class _WinnerSourceDict(dict):
 
     Every mutating method advances ``_winner_sources_generation`` after the
     change, so a scan memoized at a generation reflects all entries until the
-    generation moves. Reads are the plain ``dict`` methods.
+    generation moves. When ``unsaved_file_keys`` is given, mutations also track
+    which ``file_key`` entries have been written since the last save. Reads are
+    the plain ``dict`` methods.
     """
 
-    __slots__ = ()
+    __slots__ = ("_unsaved_file_keys",)
+
+    def __init__(self, unsaved_file_keys: set[str] | None = None):
+        super().__init__()
+        self._unsaved_file_keys = unsaved_file_keys
+
+    def _track_file_key(self, key, *, add: bool) -> None:
+        if self._unsaved_file_keys is None:
+            return
+        file_key = getattr(key, "file_key", None)
+        if file_key is not None:
+            if add:
+                self._unsaved_file_keys.add(file_key)
+            else:
+                self._unsaved_file_keys.discard(file_key)
 
     def __setitem__(self, key, value):
         super().__setitem__(key, value)
+        self._track_file_key(key, add=True)
         _advance_winner_sources_generation()
 
     def __delitem__(self, key):
         super().__delitem__(key)
+        self._track_file_key(key, add=False)
         _advance_winner_sources_generation()
 
     def __ior__(self, other):  # type: ignore[misc]
         result = super().__ior__(other)
+        for key in other:
+            self._track_file_key(key, add=True)
         _advance_winner_sources_generation()
         return result
 
     def clear(self):
         super().clear()
+        if self._unsaved_file_keys is not None:
+            self._unsaved_file_keys.clear()
         _advance_winner_sources_generation()
 
     def pop(self, *args):
+        existed = bool(args) and args[0] in self
         result = super().pop(*args)
+        if existed:
+            self._track_file_key(args[0], add=False)
         _advance_winner_sources_generation()
         return result
 
     def popitem(self):
         result = super().popitem()
+        self._track_file_key(result[0], add=False)
         _advance_winner_sources_generation()
         return result
 
     def setdefault(self, key, default=None):
+        existed = key in self
         result = super().setdefault(key, default)
+        if not existed:
+            self._track_file_key(key, add=True)
         _advance_winner_sources_generation()
         return result
 
     def update(self, *args, **kwargs):
-        super().update(*args, **kwargs)
+        items = dict(*args, **kwargs)
+        super().update(items)
+        for key in items:
+            self._track_file_key(key, add=True)
         _advance_winner_sources_generation()
 
 
@@ -2370,9 +2402,10 @@ class AutoTuner:
         self.repeat = repeat
         self.warmup = warmup
         self.stream_delay_micro_secs = stream_delay_micro_secs
+        self._unsaved_tuned_file_keys: set[str] = set()
         self.profiling_cache: dict[
             ProfilingCacheKey, tuple[Any, OptimizationProfile | None]
-        ] = _WinnerSourceDict()
+        ] = _WinnerSourceDict(self._unsaved_tuned_file_keys)
         # Ranked shortlists are process-local. Persisted configs retain the
         # selected winner; a later tuning session rebuilds the shortlist when
         # compound refinement needs more than one candidate. Each shortlist is
@@ -3219,9 +3252,16 @@ class AutoTuner:
             if (
                 self._file_configs or self._blocklisted_file_keys
             ) and not self._isolate_legacy_configs:
+                rejected_file_keys = self._rejected_file_keys.get(winner_identity)
                 for r_id, cache_key, stored_key in persisted_keys():
                     file_key = stored_key.file_key
-                    if file_key in excluded_file_keys:
+                    if file_key in excluded_file_keys or (
+                        rejected_file_keys
+                        and (
+                            file_key in rejected_file_keys
+                            or cache_key.file_key in rejected_file_keys
+                        )
+                    ):
                         continue
                     if file_key in self._file_configs:
                         if (
@@ -4620,6 +4660,8 @@ class AutoTuner:
         rejected = self._rejected_file_keys.get(identity)
         if rejected is not None:
             rejected.discard(key.file_key)
+        if identity is None:
+            self._invalidated_file_keys.discard(key.file_key)
         candidate_keys = None
         if profiling_candidates is not None:
             self._profiling_cache_candidates[(identity, key)] = profiling_candidates
@@ -5875,6 +5917,7 @@ class AutoTuner:
             namespaced_records = copy.deepcopy(self._namespaced_records)
             dirty_namespaces = frozenset(self._dirty_namespaces)
             invalidated_file_keys = frozenset(self._invalidated_file_keys)
+            unsaved_tuned_file_keys = frozenset(self._unsaved_tuned_file_keys)
             loaded_here = dict(self._loaded_file_entries.get(os.path.abspath(path), {}))
             blocklisted_file_keys = frozenset(self._blocklisted_file_keys)
 
@@ -5888,15 +5931,21 @@ class AutoTuner:
 
             num_previous = len(configs)
 
-            # Overlay in-memory profiling results (take priority over loaded configs)
-            tuned_file_keys: set[str] = set()
+            # Overlay in-memory profiling results: unsaved results take priority
+            # over loaded configs; already-saved results fill missing keys without
+            # clobbering fresher loaded entries or re-writing blocklisted tactics.
             for cache_key, cache_value in self.profiling_cache.items():
                 tactic, _ = cache_value
 
                 # Use hash-free key including extras so runner specific parameters
                 # are preserved across save or load.
                 file_key = cache_key.file_key
-                tuned_file_keys.add(file_key)
+                if self._blocklist.is_blocked(
+                    cache_key.custom_op, cache_key.runner_class_name, tactic
+                ):
+                    continue
+                if file_key not in unsaved_tuned_file_keys and file_key in configs:
+                    continue
 
                 # Store runner class name (not positional index) for robustness
                 tactic_json = _tactic_to_json(tactic)
@@ -5923,6 +5972,7 @@ class AutoTuner:
         abs_path = os.path.abspath(path)
         original_metadata = None
         disk_generation: str | None = None
+        written_entries: dict[str, Any] = dict(configs)
         try:
             with open(abs_path, "r") as f:
                 disk_configs = json.load(f)
@@ -5982,21 +6032,25 @@ class AutoTuner:
                         stale[file_key] = (value[0], _json_to_tactic(value[1]))
                 for file_key in self._blocklisted_keys_in(stale, stale):
                     disk_configs.pop(file_key, None)
+                written_entries = {}
                 for file_key, value in configs.items():
                     # Another writer saved this key here since this process
-                    # loaded it from this file: keep that entry.
+                    # loaded or last saved it in this file: keep that entry.
                     seen = loaded_here.get(file_key)
                     if (
-                        file_key not in tuned_file_keys
+                        file_key not in unsaved_tuned_file_keys
                         and seen is not None
                         and disk_configs.get(file_key, seen) != seen
                     ):
                         continue
                     disk_configs[file_key] = value
+                    written_entries[file_key] = value
                 configs = disk_configs
                 original_metadata = disk_meta
                 if isinstance(disk_namespaced_records, dict):
-                    disk_namespaced_records.update(namespaced_records)
+                    for ns in dirty_namespaces:
+                        if ns in namespaced_records:
+                            disk_namespaced_records[ns] = namespaced_records[ns]
                     namespaced_records = disk_namespaced_records
             # else: the on-disk entries were tuned in an environment the
             # writer could not identify ("unknown") — drop them and replace
@@ -6056,11 +6110,15 @@ class AutoTuner:
                 os.unlink(tmp_path)
             raise
 
+        normalized_written = json.loads(json.dumps(written_entries))
         with self._lock:
+            saved_here = self._loaded_file_entries.setdefault(abs_path, {})
+            saved_here.update(normalized_written)
             # Only clear dirty if no new results arrived during the save.
             if self._dirty_seq == seq_at_snapshot:
                 self._dirty = False
                 self._dirty_namespaces.difference_update(dirty_namespaces)
+                self._unsaved_tuned_file_keys.difference_update(unsaved_tuned_file_keys)
             self._observed_cache_generations[abs_path] = new_generation
 
         logger.info(
@@ -6196,7 +6254,10 @@ class AutoTuner:
                 raise ValueError("Autotuner namespaced records must be a JSON object")
             self._namespaced_records = copy.deepcopy(namespaced_records)
             self._dirty_namespaces.clear()
+            rejected_file_keys = self._rejected_file_keys.get(None, ())
             for key, value in configs.items():
+                if key in self._invalidated_file_keys or key in rejected_file_keys:
+                    continue
                 runner_name = value[0]
                 tactic = _json_to_tactic(value[1])
                 if (
@@ -6238,7 +6299,7 @@ class AutoTuner:
 
         logger.info(
             f"[Autotuner]: Loaded "
-            f"{len(configs) - skipped_legacy_cudnn_tactics - dropped_blocklisted} "
+            f"{len(loaded_keys) - dropped_blocklisted} "
             f"configs from {path}"
         )
         return True
@@ -6426,6 +6487,7 @@ class AutoTuner:
             self._profiling_cache_candidates.clear()
             self._file_configs.clear()
             self._loaded_file_entries.clear()
+            self._unsaved_tuned_file_keys.clear()
             self._file_config_policies.clear()
             self._file_config_selections.clear()
             self._invalidated_file_keys.clear()
