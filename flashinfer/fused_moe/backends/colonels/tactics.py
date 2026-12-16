@@ -76,13 +76,8 @@ class ColonelsTactic:
         if self.is_paired and (intermediate_size < 512 or intermediate_size % 128):
             return False
         n = intermediate_size * (2 if gated else 1)
-        alignment = (
-            256
-            if self.variant.startswith("w8a8")
-            else 64
-            if self.variant == "bf16_gemv"
-            else 128
-        )
+        fp8 = self.variant.startswith("w8a8")
+        alignment = 256 if fp8 else 64 if self.variant == "bf16_gemv" else 128
         n_alignment = (
             16
             if self.variant == "bf16_gemv"
@@ -99,7 +94,9 @@ class ColonelsTactic:
                 self.variant != "bf16_gemv"
                 or self.down_block_n <= max(64, intermediate_size)
             )
-            and supports_shape(self.kernel_config(), hidden_size, n)
+            and supports_shape(
+                self.kernel_config(), hidden_size, n, fp8=fp8, gated=gated
+            )
         )
 
     def compilation_parameters(self):

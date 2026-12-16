@@ -582,6 +582,22 @@ def test_catalogue_has_all_families():
     }
 
 
+def test_hopper_gemm_shared_memory():
+    bf16 = ColonelsTactic(variant="bf16", block_m=40, warp_n=8, stages=3)
+    assert bf16 in get_colonels_tactics(90)
+    assert replace(bf16, block_m=48) not in get_colonels_tactics(90)
+    assert bf16 not in get_colonels_tactics(90, activation=ReLU2())
+
+    # These tiles fit at small K, but their FP8 scales grow with K.
+    for tactic in (
+        ColonelsTactic(variant="w8a8", block_m=96, block_n=32, warp_n=8, stages=5),
+        ColonelsTactic(variant="w8a8_persistent", block_m=112, warp_n=8, stages=2),
+    ):
+        assert tactic in get_colonels_tactics(90, fp8=True)
+        assert tactic.supports_shape(768, 256, True)
+        assert not tactic.supports_shape(4096, 256, True)
+
+
 @pytest.mark.parametrize("arch", [90, 103])
 @pytest.mark.parametrize("activation", [SwiGLU(), ReLU2(), ClampedReLU2(0.7)])
 def test_catalogue_shared_activations(arch, activation):
@@ -687,7 +703,7 @@ def test_arbitrary_expert_map_and_multiple_packs():
 
 def _fp8_case(tactic, m=9):
     _, act, _, reference, source = _case(
-        ColonelsTactic(variant="bf16", warp_n=8, stages=3), m=m
+        ColonelsTactic(variant="bf16", warp_n=8, stages=2), m=m
     )
     backend = ColonelsFp8BlockConfig(tactics=(tactic,))
     weights = backend.prepare_weights(

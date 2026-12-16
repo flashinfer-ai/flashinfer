@@ -18,6 +18,7 @@ FUSED_MOE_VARIANTS = (
 )
 
 GEMV_MAX_BATCH_SIZE = 16
+SM90_MAX_SMEM = 227 * 1024
 
 # The two projections are compiled independently and paired at launch.
 GEMV_UP_TILES = (
@@ -45,6 +46,45 @@ GEMV_DOWN_TILES = (
 KernelArgs = dict[str, int | bool]
 
 
+def _sm90_gemm_fits(
+    config: KernelArgs, *, fp8: bool, gated: bool, k: int | None = None
+) -> bool:
+    bm = config["block_m"]
+    tile_n = config["block_n"] * config["warp_n"]
+    stages = config["stages"]
+    persistent = config["persistent"]
+    bk = 128 if fp8 else 64
+
+    # Persistent kernels must consume a DOWN stage before reusing routing weights.
+    # At catalogue creation use the smallest legal K, since FP8 scales grow with K.
+    min_k = 2 * bk * (stages + 1 if persistent else 1)
+    if k is None:
+        k = min_k
+    elif k < min_k:
+        return False
+
+    # Match the SM90 launchers' single-buffer fallback. UP and DOWN overlap
+    # in shared memory, and both BF16 and FP8 stage 128 bytes per K tile row.
+    up_factor = 2 if gated else 1
+    weights = stages * tile_n * 128 * 2 // up_factor
+    up = stages * bm * 128
+    down = bm * (tile_n // up_factor) * (1 if fp8 else 2)
+    down += bm * (2 * bk + 8) * 2  # padded BF16 output
+    prefix = (2 * stages + persistent) * 8 + bm * 4  # barriers and routing weights
+    if fp8:
+        up_scales = (bm + tile_n // 128) * (k // 128) * 4
+        down_scales = (tile_n // 256) * (k // 128) * 4
+        if persistent:
+            prefix += 8 + up_scales  # topk_scales is 16-byte aligned
+            down += max(down_scales, bm * 4)
+        else:
+            prefix += down_scales
+            up += up_scales
+
+    overlay = (prefix + 1023) // 1024 * 1024
+    return overlay + weights + max(up, down) <= SM90_MAX_SMEM
+
+
 def get_fused_moe_configs(
     arch: Literal[90, 103],
     dtype: Literal["bf16", "fp8"],
@@ -62,9 +102,10 @@ def get_fused_moe_configs(
     Pass each dictionary directly as the wrapper's ``config`` argument. It
     includes the flags selecting persistent, SM100, SMEM/GMEM variants.
     GEMV uses a separate wrapper and routing inputs, so it is not included.
-    Enumeration does not compile kernels or inspect the current GPU. K/N
-    divisibility, shared memory and compiled-kernel availability still need
-    checking before launch. GMEM also needs a scratchpad supplied to the wrapper.
+    Enumeration does not compile kernels or inspect the current GPU. On SM90
+    it excludes tiles that exceed shared memory even at the smallest legal K.
+    Shape and resource checks still apply before launch. GMEM also needs a
+    scratchpad supplied to the wrapper.
     No heuristic pruning is applied.
     """
     # The shared API imports ColonelsTactic, which imports this catalogue.
@@ -98,6 +139,10 @@ def get_fused_moe_configs(
         configs.extend(
             {**args, **flags} for args in _kernel_arg_permutations(kernel, gated=gated)
         )
+    if arch == 90:
+        configs = [
+            c for c in configs if _sm90_gemm_fits(c, fp8=dtype == "fp8", gated=gated)
+        ]
     return configs
 
 
@@ -222,7 +267,9 @@ def _kernel_arg_permutations(
     return configs
 
 
-def supports_shape(config: KernelArgs, k: int, n: int) -> bool:
+def supports_shape(
+    config: KernelArgs, k: int, n: int, *, fp8: bool, gated: bool
+) -> bool:
     if config.get("gemv", False):
         # GEMV's block_n is the whole UP tile; warp_n partitions it into warps.
         return (
@@ -240,4 +287,8 @@ def supports_shape(config: KernelArgs, k: int, n: int) -> bool:
     tile_n = config["block_n"] * config["warp_n"]
     if config.get("sm100", False):
         return tile_n <= (n + 255) // 256 * 256
-    return n >= tile_n and n % tile_n == 0
+    return (
+        n >= tile_n
+        and n % tile_n == 0
+        and _sm90_gemm_fits(config, fp8=fp8, gated=gated, k=k)
+    )
