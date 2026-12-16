@@ -258,6 +258,75 @@ mm_bf16_trace = TraceTemplate(
 )
 
 
+@torch.no_grad()
+def _linear_swiglu_reference(x, w_gate_up, bias=None):
+    """silu(gate) * up of y = x @ w_gate_up^T (+ bias), gate = y[:, :I], in fp32."""
+    y = x.float() @ w_gate_up.float().T
+    if bias is not None:
+        y = y + bias.float()
+    i = y.shape[-1] // 2
+    return torch.nn.functional.silu(y[:, :i]) * y[:, i:]
+
+
+def _linear_swiglu_init(
+    *,
+    num_tokens: int,
+    hidden_size: int = 4096,
+    gate_up_size: int = 2 * 11008,
+    intermediate_size: int = 0,
+    device: str = "cuda",
+    seed: int = 0,
+):
+    """Build inputs for ``flashinfer.gemm.linear_swiglu`` (default: LLaMA-2-7B MLP)."""
+    del intermediate_size  # derived from gate_up_size
+    torch.manual_seed(seed)
+    x = torch.randn(num_tokens, hidden_size, dtype=torch.bfloat16, device=device)
+    w_gate_up = torch.randn(
+        gate_up_size, hidden_size, dtype=torch.bfloat16, device=device
+    ) / math.sqrt(hidden_size)
+    return {"x": x, "w_gate_up": w_gate_up}
+
+
+cast(Any, _linear_swiglu_init)._trace_init_const_axes = ("hidden_size", "gate_up_size")
+
+
+linear_swiglu_trace = TraceTemplate(
+    op_type="gemm_bf16",
+    name_prefix="linear_swiglu",
+    description=(
+        "Gated MLP FC1: silu(x @ W_gate^T + b_gate) * (x @ W_up^T + b_up), with "
+        "w_gate_up = [W_gate; W_up] in nn.Linear layout."
+    ),
+    axes={
+        "num_tokens": Var(),
+        "hidden_size": Const(abbrev="h"),
+        "gate_up_size": Const(
+            abbrev="gu", description="Rows of w_gate_up (2 * intermediate size)."
+        ),
+        "intermediate_size": Var(
+            description="Output width, derived as gate_up_size // 2."
+        ),
+    },
+    inputs={
+        "x": Tensor(["num_tokens", "hidden_size"], param="x"),
+        "w_gate_up": Tensor(
+            ["gate_up_size", "hidden_size"],
+            param="w_gate_up",
+            description="Gate rows [0, I) then up rows [I, 2I), row-major.",
+        ),
+        "bias": Tensor(["gate_up_size"], param="bias", optional=True),
+    },
+    outputs={
+        "out": Tensor(["num_tokens", "intermediate_size"], dtype_from="x"),
+    },
+    constraints=["gate_up_size == 2 * intermediate_size"],
+    tags=["status:verified", "fused"],
+    reference=_linear_swiglu_reference,
+    check=_gemm_check,
+    init=_linear_swiglu_init,
+)
+
+
 def _mm_tf32_init(
     *,
     M: int,

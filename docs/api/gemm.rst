@@ -215,6 +215,14 @@ Grouped GEMM (Ampere/Hopper)
 
     .. automethod:: __init__
 
+Gated MLP
+---------
+
+.. autosummary::
+    :toctree: ../generated
+
+    linear_swiglu
+
 PrimsTS dense FP8 and NVFP4 GEMM (SM100, SM103, SM107)
 ------------------------------------------------------
 

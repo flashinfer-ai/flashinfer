@@ -1,0 +1,211 @@
+import pytest
+import torch
+import torch.nn.functional as F
+
+from flashinfer import autotune
+from flashinfer.autotuner import AutoTuner
+from flashinfer.gemm import linear_swiglu
+from flashinfer.utils import BackendSupportedError, get_compute_capability
+
+import flashinfer.gemm.gated_mlp as ls
+
+
+def _cc() -> int:
+    major, minor = get_compute_capability(torch.device("cuda"))
+    return major * 10 + minor
+
+
+def _cudnn_ok() -> bool:
+    return (
+        ls.CUDNN_AVAILABLE
+        and linear_swiglu.is_backend_supported("cudnn", _cc())
+        and ls.cudnn.backend_version() >= ls._CUDNN_MIN_BACKEND_VERSION
+    )
+
+
+def _skip_unless(backend: str) -> None:
+    if backend == "cudnn" and not _cudnn_ok():
+        pytest.skip("cuDNN linear_swiglu needs SM100/SM103 and cuDNN >= 9.14")
+
+
+@pytest.fixture(autouse=True)
+def _clean_tuner():
+    AutoTuner.get().clear_cache()
+    yield
+    AutoTuner.get().clear_cache()
+
+
+def _inputs(m, h, i, bias=False, seed=0):
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    x = torch.randn(m, h, device="cuda", dtype=torch.bfloat16, generator=g)
+    w = torch.randn(2 * i, h, device="cuda", dtype=torch.bfloat16, generator=g) / h**0.5
+    b = (
+        torch.randn(2 * i, device="cuda", dtype=torch.bfloat16, generator=g)
+        if bias
+        else None
+    )
+    return x, w, b
+
+
+def _reference(x, w, b):
+    y = x.float() @ w.float().t()
+    if b is not None:
+        y = y + b.float()
+    i = y.shape[1] // 2
+    return F.silu(y[:, :i]) * y[:, i:]
+
+
+def _check(out, ref):
+    # bf16 output rounding plus, for "torch", the bf16 round trip of x @ W^T.
+    rel = ((out.float() - ref).norm() / ref.norm().clamp_min(1e-6)).item()
+    assert rel < 1e-2, rel
+    torch.testing.assert_close(out.float(), ref, atol=6e-2, rtol=6e-2)
+
+
+@pytest.mark.parametrize("backend", ["auto", "cudnn", "torch"])
+@pytest.mark.parametrize("m", [1, 7, 128, 4096])
+@pytest.mark.parametrize("h,i", [(1024, 1536), (2048, 2816), (1000, 1004)])
+def test_linear_swiglu_numerics(backend, m, h, i):
+    _skip_unless(backend)
+    x, w, _ = _inputs(m, h, i)
+    out = linear_swiglu(x, w, backend=backend)
+    assert out.shape == (m, i) and out.dtype == torch.bfloat16
+    _check(out, _reference(x, w, None))
+
+
+@pytest.mark.parametrize("backend", ["auto", "cudnn", "torch"])
+@pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize("bias", [False, True])
+def test_linear_swiglu_bias_out_dtype(backend, out_dtype, bias):
+    _skip_unless(backend)
+    x, w, b = _inputs(96, 1024, 1536, bias=bias)
+    out = torch.empty(96, 1536, device="cuda", dtype=out_dtype)
+    res = linear_swiglu(x, w, b, out=out, out_dtype=out_dtype, backend=backend)
+    assert res is out
+    _check(out, _reference(x, w, b))
+
+
+def test_linear_swiglu_cudnn_matches_fp32_closer_than_unfused():
+    # The fused graph keeps gate/up in fp32; only the output is rounded.
+    _skip_unless("cudnn")
+    x, w, _ = _inputs(256, 2048, 2816)
+    ref = _reference(x, w, None)
+    err = {
+        be: ((linear_swiglu(x, w, backend=be).float() - ref).norm() / ref.norm()).item()
+        for be in ("cudnn", "torch")
+    }
+    assert err["cudnn"] < err["torch"], err
+
+
+def test_linear_swiglu_auto_prefers_cudnn_untuned():
+    x, w, _ = _inputs(32, 1024, 1536)
+    linear_swiglu(x, w)
+    expected = ["cudnn", "torch"] if _cudnn_ok() else ["torch"]
+    assert linear_swiglu.suitable_auto_backends == expected
+
+
+def test_linear_swiglu_non_contiguous_weight():
+    x, w, _ = _inputs(64, 1024, 1536)
+    w_strided = torch.empty(2 * 1536, 2048, device="cuda", dtype=torch.bfloat16)[
+        :, :1024
+    ].copy_(w)
+    ref = _reference(x, w, None)
+    _check(linear_swiglu(x, w_strided, backend="torch"), ref)
+    _check(linear_swiglu(x, w_strided), ref)
+    if _cudnn_ok():
+        assert linear_swiglu.suitable_auto_backends == ["torch"]
+        with pytest.raises(ValueError, match="contiguous w_gate_up"):
+            linear_swiglu(x, w_strided, backend="cudnn")
+
+
+def test_linear_swiglu_cudnn_declines_old_backend(monkeypatch):
+    _skip_unless("cudnn")
+    monkeypatch.setattr(ls.cudnn, "backend_version", lambda: 91200)
+    x, w, _ = _inputs(16, 1024, 1536)
+    with pytest.raises(ValueError, match="cuDNN >= 9.14"):
+        linear_swiglu(x, w, backend="cudnn")
+    _check(linear_swiglu(x, w), _reference(x, w, None))
+    assert linear_swiglu.suitable_auto_backends == ["torch"]
+
+
+def test_linear_swiglu_cudnn_unsupported_arch_raises():
+    if not ls.CUDNN_AVAILABLE or linear_swiglu.is_backend_supported("cudnn", _cc()):
+        pytest.skip("needs cuDNN on an architecture the cuDNN backend does not serve")
+    x, w, _ = _inputs(16, 1024, 1536)
+    with pytest.raises(BackendSupportedError):
+        linear_swiglu(x, w, backend="cudnn")
+    _check(linear_swiglu(x, w), _reference(x, w, None))
+
+
+def test_linear_swiglu_runtime_decline_falls_back(monkeypatch):
+    _skip_unless("cudnn")
+
+    def declined(**kwargs):
+        raise ls.cudnn.cudnnGraphNotSupportedError("declined for the test")
+
+    monkeypatch.setattr(ls, "_build_cudnn_linear_swiglu_graph", declined)
+    x, w, _ = _inputs(16, 1024, 1536)
+    _check(linear_swiglu(x, w), _reference(x, w, None))
+    with pytest.raises(ls.cudnn.cudnnGraphNotSupportedError):
+        linear_swiglu(x, w, backend="cudnn")
+
+
+def test_linear_swiglu_bad_inputs():
+    x, w, _ = _inputs(16, 1024, 1536)
+    with pytest.raises(ValueError, match=r"\[2I, H\]"):
+        linear_swiglu(x, w[:, :512])
+    with pytest.raises(ValueError, match="bfloat16"):
+        linear_swiglu(x.half(), w.half())
+    with pytest.raises(ValueError, match="bias"):
+        linear_swiglu(x, w, torch.zeros(1536, device="cuda", dtype=torch.bfloat16))
+    with pytest.raises(ValueError, match="out"):
+        linear_swiglu(x, w, out=torch.empty(16, 1536, device="cuda"))
+
+
+def test_linear_swiglu_empty_m():
+    x, w, _ = _inputs(0, 1024, 1536)
+    assert linear_swiglu(x, w).shape == (0, 1536)
+
+
+@pytest.mark.parametrize("backend", ["auto", "cudnn"])
+def test_linear_swiglu_autotune_round_trip(backend):
+    _skip_unless(backend)
+    x, w, b = _inputs(200, 1024, 1536, bias=True)
+    ref = _reference(x, w, b)
+    with autotune(True):
+        tuned = linear_swiglu(x, w, b, backend=backend)
+    _check(tuned, ref)
+    # Later calls in the same and another M bucket reuse or fall back cleanly.
+    _check(linear_swiglu(x, w, b, backend=backend), ref)
+    x2, _, _ = _inputs(3000, 1024, 1536, seed=1)
+    _check(linear_swiglu(x2, w, b, backend=backend), _reference(x2, w, b))
+
+
+@pytest.mark.parametrize("backend", ["auto", "cudnn", "torch"])
+@pytest.mark.parametrize("tuned", [False, True])
+def test_linear_swiglu_cuda_graph_replay(backend, tuned):
+    _skip_unless(backend)
+    x, w, b = _inputs(48, 1024, 1536, bias=True)
+    out = torch.empty(48, 1536, device="cuda", dtype=torch.bfloat16)
+    with autotune(tuned):
+        linear_swiglu(x, w, b, out=out, backend=backend)  # warm-up builds the plan
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        linear_swiglu(x, w, b, out=out, backend=backend)
+    for seed in (1, 2):
+        x_new, _, _ = _inputs(48, 1024, 1536, seed=seed)
+        x.copy_(x_new)
+        out.zero_()
+        graph.replay()
+        torch.cuda.synchronize()
+        _check(out, _reference(x, w, b))
+
+
+def test_linear_swiglu_capture_without_warmup_refuses():
+    _skip_unless("cudnn")
+    x, w, _ = _inputs(40, 1032, 1544)
+    out = torch.empty(40, 1544, device="cuda", dtype=torch.bfloat16)
+    graph = torch.cuda.CUDAGraph()
+    with pytest.raises(ls.CudnnCaptureUnsafeError), torch.cuda.graph(graph):
+        linear_swiglu(x, w, out=out, backend="cudnn")

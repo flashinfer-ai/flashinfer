@@ -87,6 +87,7 @@ _TRACE_REGISTRATION_MODULES = (
     "flashinfer.gdn_paged",
     "flashinfer.gdn_prefill",
     "flashinfer.gemm.fp4_gelu",
+    "flashinfer.gemm.gated_mlp",
     "flashinfer.gemm.gemm_base",
     "flashinfer.gemm.gemm_bf16_fp4",
     "flashinfer.gemm.gemm_bf16_fp4_gather",
