@@ -161,6 +161,23 @@ def test_merge_states_kernel_preserves_nan_lse():
     assert torch.isnan(v_merged).all()
     assert torch.isnan(s_merged).all()
 
+    # NaN value with -inf LSE (d == 0) should also preserve NaN in v_merged.
+    v_nan = torch.full_like(v, float("nan"))
+    s_neginf = torch.full_like(s, -float("inf"))
+    merge_states_kernel[(seq_len,)](
+        v_nan,
+        s_neginf,
+        v_merged,
+        s_merged,
+        num_states,
+        num_heads,
+        head_dim,
+        bdx=head_dim,
+        bdy=num_heads,
+    )
+    assert torch.isnan(v_merged).all()
+    assert torch.isneginf(s_merged).all()
+
 
 def test_variable_length_merge_states_kernel_large_negative_neginf_and_empty():
     from flashinfer.triton.kernels.cascade import variable_length_merge_states_kernel
