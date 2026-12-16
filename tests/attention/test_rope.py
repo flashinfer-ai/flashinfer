@@ -684,11 +684,20 @@ def _rope_quantize_by_lane_args(call):
     if not names:
         pytest.skip("torch.profiler captured no device events")
     # RopeQuantizeKernel<interleave, by_lane, vec_size, bdx, DType, IdType, QuantType>
-    return [
+    by_lane = [
         name.split("RopeQuantizeKernel<", 1)[1].split(",")[1].strip()
         for name in names
         if "RopeQuantizeKernel<" in name
     ]
+    # the same kernel where the profiler reports the mangled name (Windows): the two
+    # bool template arguments follow the kernel name as Lb0E (false) or Lb1E (true)
+    mangled = "18RopeQuantizeKernelI"
+    by_lane += [
+        {"Lb0E": "false", "Lb1E": "true"}[name.split(mangled, 1)[1][4:8]]
+        for name in names
+        if mangled in name
+    ]
+    return by_lane
 
 
 @pytest.mark.parametrize("num_tokens", [1, 32])

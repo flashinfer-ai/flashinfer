@@ -87,21 +87,83 @@ def pairwise_product_cases(
             for right_axis in range(left_axis + 1, len(axis_values))
         }
 
-    candidates = sorted(candidate_indices)
+    # Build each candidate's pair set once; the greedy loop below rescans every
+    # candidate per pick, and rebuilding these sets dominated collection time.
+    candidates = [
+        (candidate, covered_pairs(candidate)) for candidate in sorted(candidate_indices)
+    ]
     selected = []
     while required_pairs:
-        best = max(
-            candidates,
-            key=lambda candidate: len(covered_pairs(candidate) & required_pairs),
+        best_index = max(
+            range(len(candidates)),
+            key=lambda index: len(candidates[index][1] & required_pairs),
         )
+        best, best_pairs = candidates.pop(best_index)
         selected.append(best)
-        required_pairs.difference_update(covered_pairs(best))
-        candidates.remove(best)
+        required_pairs.difference_update(best_pairs)
 
     return tuple(
         tuple(axis_values[axis][value] for axis, value in enumerate(candidate))
         for candidate in selected
     )
+
+
+def valid_pairwise_product_cases(
+    is_valid: Callable[[tuple[Any, ...]], bool],
+    required: Sequence[Sequence[Any]] = (),
+) -> Callable[[Sequence[Iterable[Any]]], tuple[tuple[Any, ...], ...]]:
+    """Pairwise cases restricted to rows ``is_valid`` accepts, plus ``required``.
+
+    Rows the test would skip are dropped. Every value pair that some valid row
+    contains is still covered, by adding the first valid row with that pair.
+    """
+
+    def select(axes: Sequence[Iterable[Any]]) -> tuple[tuple[Any, ...], ...]:
+        axis_values = tuple(tuple(axis) for axis in axes)
+        rows = [row for row in pairwise_product_cases(axis_values) if is_valid(row)]
+        for case in map(tuple, required):
+            if not is_valid(case):
+                raise ValueError(f"required case {case!r} is not valid")
+            if case not in rows:
+                rows.append(case)
+
+        num_axes = len(axis_values)
+
+        # Track coverage by value index so unhashable values (dicts, lists) work.
+        def index_of(axis, value):
+            values = axis_values[axis]
+            for index, candidate in enumerate(values):
+                if candidate is value:
+                    return index
+            return values.index(value)
+
+        def pairs(row):
+            indices = [index_of(axis, value) for axis, value in enumerate(row)]
+            return {
+                (i, indices[i], j, indices[j])
+                for i in range(num_axes)
+                for j in range(i + 1, num_axes)
+            }
+
+        covered = set().union(*map(pairs, rows))
+        for i in range(num_axes):
+            for j in range(i + 1, num_axes):
+                for left, right in product(
+                    range(len(axis_values[i])), range(len(axis_values[j]))
+                ):
+                    if (i, left, j, right) in covered:
+                        continue
+                    others = [
+                        (axis[left],) if k == i else (axis[right],) if k == j else axis
+                        for k, axis in enumerate(axis_values)
+                    ]
+                    row = next((row for row in product(*others) if is_valid(row)), None)
+                    if row is not None:
+                        rows.append(row)
+                        covered |= pairs(row)
+        return tuple(rows)
+
+    return select
 
 
 def parametrize_product(
@@ -171,19 +233,9 @@ def parametrize_product(
 
 
 def pytest_addoption(parser):
-    import argparse
-    import contextlib
+    from scripts.infra.test_sharding.pytest_options import register_full_option
 
-    with contextlib.suppress(argparse.ArgumentError):
-        parser.getgroup("flashinfer").addoption(
-            "--full",
-            # The sharding plugin also registers --full; pytest>=9.2 rejects a
-            # second option mapping to the same dest unless it is explicit.
-            dest="full",
-            action="store_true",
-            default=False,
-            help="run full parameter matrices instead of regular subsets",
-        )
+    register_full_option(parser)
 
 
 def pytest_generate_tests(metafunc):

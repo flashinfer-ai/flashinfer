@@ -1,5 +1,6 @@
 import hashlib
 import importlib.util
+import json
 import os
 import platform
 import subprocess
@@ -78,6 +79,7 @@ def provider_validation_module():
     validation_path = (
         Path(__file__).resolve().parents[3]
         / "scripts"
+        / "infra"
         / "jit_cache_provider_validation.py"
     )
     module_name = "_test_jit_cache_provider_validation"
@@ -334,32 +336,42 @@ def test_aot_provider_discovery_skips_incompatible_provider(
 
 
 @pytest.mark.cpu_only
-def test_aot_provider_discovery_ignores_mismatched_shim(monkeypatch, caplog):
-    """A stale shim must not break the import that replaces it (#5886)."""
+@pytest.mark.parametrize(
+    ("source_version", "shim_version"),
+    [
+        ("0.7.0.post1", "0.7.0+cu130"),
+        ("0.0.0+unknown", "0.7.0+cu130"),
+        ("0.0.0+unknown", "0.0.0+unknown"),
+    ],
+)
+def test_aot_provider_discovery_ignores_unverified_shim(
+    monkeypatch, caplog, source_version, shim_version
+):
     monkeypatch.delenv("FLASHINFER_DISABLE_VERSION_CHECK", raising=False)
-    monkeypatch.setattr(jit_env, "flashinfer_version", "0.7.0.post1")
+    monkeypatch.setattr(jit_env, "flashinfer_version", source_version)
     monkeypatch.setattr(jit_env, "has_flashinfer_jit_cache", lambda: True)
 
     def get_jit_cache_providers():
-        raise AssertionError("a mismatched shim must not be queried")
+        pytest.fail("provider discovery queried an unverified shim")
 
     shim = SimpleNamespace(
-        __version__="0.7.0+cu130",
+        __version__=shim_version,
         get_jit_cache_providers=get_jit_cache_providers,
     )
     monkeypatch.setitem(sys.modules, "flashinfer_jit_cache", shim)
 
     assert jit_env._get_aot_providers() == ()
     assert "Ignoring incompatible flashinfer-jit-cache package" in caplog.text
-    assert "flashinfer download-kernels" in caplog.text
+    assert "kernels will be JIT-compiled instead" in caplog.text
 
 
 @pytest.mark.cpu_only
-def test_aot_provider_discovery_uses_mismatched_shim_when_check_disabled(
-    monkeypatch, tmp_path
+@pytest.mark.parametrize("source_version", ["0.7.0.post1", "0.0.0+unknown"])
+def test_aot_provider_discovery_uses_unverified_shim_when_check_disabled(
+    monkeypatch, tmp_path, source_version
 ):
     monkeypatch.setenv("FLASHINFER_DISABLE_VERSION_CHECK", "1")
-    monkeypatch.setattr(jit_env, "flashinfer_version", "0.7.0.post1")
+    monkeypatch.setattr(jit_env, "flashinfer_version", source_version)
     monkeypatch.setattr(jit_env, "has_flashinfer_jit_cache", lambda: True)
     stale_provider = SimpleNamespace(
         provider_id="sm90a",
@@ -408,7 +420,10 @@ def test_aot_provider_discovery_skips_different_cuda_release(
 @pytest.mark.cpu_only
 def test_jit_cache_build_setup_preserves_indexes_and_cleans_constraint(tmp_path):
     common_script = (
-        Path(__file__).resolve().parents[3] / "scripts" / "jit_cache_build_common.sh"
+        Path(__file__).resolve().parents[3]
+        / "scripts"
+        / "infra"
+        / "jit_cache_build_common.sh"
     )
     fake_python = tmp_path / "python"
     fake_python.write_text(
@@ -445,7 +460,7 @@ test "${{PIP_BUILD_CONSTRAINT}}" = /tmp/original-build-constraint
 def _sccache_free_env():
     """Return os.environ without the sccache state of an enclosing CI lane.
 
-    The GPU lanes run pytest under scripts/run_with_test_sccache.sh, which
+    The GPU lanes run pytest under scripts/infra/run_with_test_sccache.sh, which
     exports the real cache prefix, stats directory, launchers and AWS keys.
     Shell tests that inherit them write into the lane's stats directory (and,
     with a real sccache on PATH, could reach its server).
@@ -464,7 +479,10 @@ def test_sccache_setup_uses_server_side_compilation(tmp_path, monkeypatch):
     lane_stats_dir = tmp_path / "lane-stats"
     monkeypatch.setenv("SCCACHE_STATS_DIR", str(lane_stats_dir))
     common_script = (
-        Path(__file__).resolve().parents[3] / "scripts" / "jit_cache_build_common.sh"
+        Path(__file__).resolve().parents[3]
+        / "scripts"
+        / "infra"
+        / "jit_cache_build_common.sh"
     )
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
@@ -499,7 +517,10 @@ def test_sccache_setup_rapids_nvcc_impl(tmp_path):
     """FLASHINFER_SCCACHE_NVCC_IMPL=rapids runs the fork under its own key prefix,
     caches nvcc with it and leaves host C++ uncached."""
     common_script = (
-        Path(__file__).resolve().parents[3] / "scripts" / "jit_cache_build_common.sh"
+        Path(__file__).resolve().parents[3]
+        / "scripts"
+        / "infra"
+        / "jit_cache_build_common.sh"
     )
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
@@ -553,7 +574,10 @@ collect_sccache_stats
 @pytest.mark.parametrize("arch", ["x86_64", "aarch64"])
 def test_install_rapids_sccache_passes_pinned_checksum(arch):
     common_script = (
-        Path(__file__).resolve().parents[3] / "scripts" / "jit_cache_build_common.sh"
+        Path(__file__).resolve().parents[3]
+        / "scripts"
+        / "infra"
+        / "jit_cache_build_common.sh"
     )
     script = f"""
 set -euo pipefail
@@ -588,7 +612,10 @@ def _run_install_released_sccache(tmp_path, *, corrupt):
     """Install a fake fork release through install_released_sccache, serving the
     archive from a stubbed curl and pinning its real checksum."""
     common_script = (
-        Path(__file__).resolve().parents[3] / "scripts" / "jit_cache_build_common.sh"
+        Path(__file__).resolve().parents[3]
+        / "scripts"
+        / "infra"
+        / "jit_cache_build_common.sh"
     )
     package = "sccache-v0.18.0-rapids.8-x86_64-unknown-linux-musl"
     staging = tmp_path / "staging" / package
@@ -649,7 +676,10 @@ def test_install_released_sccache_stops_on_checksum_mismatch(tmp_path):
 @pytest.mark.cpu_only
 def test_sccache_setup_rejects_unknown_nvcc_impl(tmp_path):
     common_script = (
-        Path(__file__).resolve().parents[3] / "scripts" / "jit_cache_build_common.sh"
+        Path(__file__).resolve().parents[3]
+        / "scripts"
+        / "infra"
+        / "jit_cache_build_common.sh"
     )
     script = f"""
 source "{common_script}"
@@ -753,7 +783,10 @@ def _write_test_sccache_fakes(
 
 def _run_with_test_sccache(tmp_path, child, env):
     wrapper = (
-        Path(__file__).resolve().parents[3] / "scripts" / "run_with_test_sccache.sh"
+        Path(__file__).resolve().parents[3]
+        / "scripts"
+        / "infra"
+        / "run_with_test_sccache.sh"
     )
     return subprocess.run(
         ["bash", str(wrapper), str(child), "--workers-per-gpu", "2"],
@@ -889,7 +922,10 @@ def test_sccache_setup_failure_preserves_status_and_clears_state(
         stop_server_status=stop_server_status,
     )
     common_script = (
-        Path(__file__).resolve().parents[3] / "scripts" / "jit_cache_build_common.sh"
+        Path(__file__).resolve().parents[3]
+        / "scripts"
+        / "infra"
+        / "jit_cache_build_common.sh"
     )
     env["SCCACHE_BUCKET"] = "test-bucket"
     script = f"""
@@ -1388,7 +1424,10 @@ def _run_bounded_parallel(
 ):
     """Run the pool with a fake build that logs start/end and sleeps briefly."""
     common_script = (
-        Path(__file__).resolve().parents[3] / "scripts" / "jit_cache_build_common.sh"
+        Path(__file__).resolve().parents[3]
+        / "scripts"
+        / "infra"
+        / "jit_cache_build_common.sh"
     )
     log = tmp_path / "events.log"
     script = f"""
@@ -1488,6 +1527,7 @@ def test_aot_script_overlaps_providers_in_private_package_copies():
     text = (
         Path(__file__).resolve().parents[3]
         / "scripts"
+        / "infra"
         / "task_test_jit_cache_package_build_import.sh"
     ).read_text()
     subprocess.run(
@@ -1497,6 +1537,7 @@ def test_aot_script_overlaps_providers_in_private_package_copies():
             str(
                 Path(__file__).resolve().parents[3]
                 / "scripts"
+                / "infra"
                 / "task_test_jit_cache_package_build_import.sh"
             ),
         ],
@@ -1515,3 +1556,67 @@ def test_aot_script_overlaps_providers_in_private_package_copies():
     ) in registration
     assert "BUILD_ARCHITECTURE_LIST" not in text
     assert "AOT_PROVIDER_CONCURRENCY > MAX_JOBS" in text
+
+
+def _cute_dsl_provider_wheel(tmp_path, validation, *, meta=None, manifest_extra=()):
+    provider = "sm103a"
+    prefix = f"flashinfer_jit_cache/providers/{provider}"
+    module = f"bf16_gemm_direct_{provider}_cute_dsl"
+    meta = meta or {
+        "arch": provider,
+        "cute_dsl_provider_version": "nvidia-cutlass-dsl==4.8.0",
+        "source_sha256": "0" * 64,
+    }
+    manifest = {
+        "schema_version": 1,
+        "provider_id": provider,
+        "distribution": f"flashinfer-jit-cache-{provider}",
+        "version": "0.7.8+cu130",
+        "cuda_architectures": [provider],
+        "modules": sorted(["sampling", module, *manifest_extra]),
+    }
+    files = {
+        f"{prefix}/manifest.json": json.dumps(manifest),
+        f"{prefix}/jit_cache/sampling/sampling.so": "so",
+        f"{prefix}/jit_cache/{module}/k0.o": "o",
+        f"{prefix}/jit_cache/{module}/meta.json": json.dumps(meta),
+    }
+    wheel_path = tmp_path / "provider.whl"
+    with zipfile.ZipFile(wheel_path, "w") as archive:
+        for name, data in files.items():
+            archive.writestr(name, data)
+    return validation.Wheel(
+        path=wheel_path,
+        distribution=f"flashinfer-jit-cache-{provider}",
+        version="0.7.8+cu130",
+        requirements=(),
+        contents=tuple(sorted(files)),
+        metadata_path="provider.dist-info/METADATA",
+    )
+
+
+def test_provider_validation_accepts_cute_dsl_modules(
+    tmp_path, provider_validation_module
+):
+    validation = provider_validation_module
+    wheel = _cute_dsl_provider_wheel(tmp_path, validation)
+    with pytest.raises(ValueError, match="entry point"):
+        # Module checks pass; the synthetic wheel has no entry points file.
+        validation.validate_provider(wheel, "sm103a", "0.7.8+cu130")
+
+
+@pytest.mark.parametrize("case", ["wrong_arch", "unlisted"])
+def test_provider_validation_rejects_bad_cute_dsl_modules(
+    tmp_path, provider_validation_module, case
+):
+    validation = provider_validation_module
+    if case == "wrong_arch":
+        wheel = _cute_dsl_provider_wheel(
+            tmp_path, validation, meta={"arch": "sm100a", "source_sha256": "x"}
+        )
+        match = "Invalid CuTe-DSL provider metadata"
+    else:
+        wheel = _cute_dsl_provider_wheel(tmp_path, validation, manifest_extra=["gone"])
+        match = "manifest modules"
+    with pytest.raises(ValueError, match=match):
+        validation.validate_provider(wheel, "sm103a", "0.7.8+cu130")

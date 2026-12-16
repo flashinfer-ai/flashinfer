@@ -532,6 +532,105 @@ class TestEndToEnd:
             os.unlink(tmp_path)
 
 
+class CudnnFakeRunner(FakeRunnerA):
+    """A runner whose integer tactics load_configs skips as legacy cuDNN ones."""
+
+
+class TestSaveKeepsAnotherWritersEntry:
+    """Another process may save a key to the same file after this process
+    loaded it from there. This process's later save keeps that entry."""
+
+    PROFILE = ((10, 20),)
+
+    def teardown_method(self):
+        AutoTuner._instance = None
+
+    @staticmethod
+    def _process():
+        AutoTuner._instance = None
+        return AutoTuner.get()
+
+    def _key(self, op, runner=None):
+        return AutoTuner._get_cache_key(
+            op, runner or FakeRunnerA(), self.PROFILE, _TUNING_CONFIG
+        ).file_key
+
+    def _save(self, tuner, path, op=None, tactic=None, runner=None):
+        if op is not None:
+            _populate_cache(tuner, runner or FakeRunnerA(), op, self.PROFILE, tactic)
+        tuner.save_configs(path)
+
+    @staticmethod
+    def _saved(path):
+        with open(path) as f:
+            return {k: v[1] for k, v in _config_entries(json.load(f)).items()}
+
+    @pytest.mark.cpu_only
+    def test_loaded_entry_does_not_replace_a_newer_one(self, tmp_path):
+        path = str(tmp_path / "cache.json")
+        self._save(self._process(), path, "op1", 1)
+        loader = self._process()
+        assert loader.load_configs(path)
+        self._save(self._process(), path, "op1", 2)
+        self._save(loader, path, "op2", 5)
+        assert self._saved(path) == {self._key("op1"): 2, self._key("op2"): 5}
+
+    @pytest.mark.cpu_only
+    def test_loaded_entry_fills_a_missing_key(self, tmp_path):
+        path = str(tmp_path / "cache.json")
+        self._save(self._process(), path, "op1", 1)
+        loader = self._process()
+        assert loader.load_configs(path)
+        os.unlink(path)
+        self._save(loader, path, "op2", 5)
+        assert self._saved(path) == {self._key("op1"): 1, self._key("op2"): 5}
+
+    @pytest.mark.cpu_only
+    def test_loaded_entry_replaces_an_entry_it_did_not_load(self, tmp_path):
+        """Saved to another file, a loaded entry replaces that file's entry."""
+        path, other = str(tmp_path / "cache.json"), str(tmp_path / "other.json")
+        self._save(self._process(), path, "op1", 1)
+        self._save(self._process(), other, "op1", 5)
+        loader = self._process()
+        assert loader.load_configs(path)
+        self._save(loader, other)
+        assert self._saved(other) == {self._key("op1"): 1}
+
+    @pytest.mark.cpu_only
+    def test_loaded_entry_replaces_a_listed_entry(self, tmp_path, monkeypatch):
+        """An entry this process's tactics blocklist lists is not kept over
+        the entry this process loaded, also when it loaded that entry from
+        another file after dropping the listed one."""
+        path, other = str(tmp_path / "cache.json"), str(tmp_path / "other.json")
+        self._save(self._process(), path, "op1", 1)
+        self._save(self._process(), other, "op1", 2)
+        listing = tmp_path / "blocklist.json"
+        listing.write_text(json.dumps({"invalid_tactics": {"op1::FakeRunnerA": [1]}}))
+        monkeypatch.setenv("FLASHINFER_TACTICS_BLOCKLIST", str(listing))
+        loader = self._process()
+        assert loader.load_configs(path)  # drops op1 = 1
+        assert loader.load_configs(other)  # loads op1 = 2
+        self._save(loader, path, "op2", 5)
+        assert self._saved(path) == {self._key("op1"): 2, self._key("op2"): 5}
+
+    @pytest.mark.cpu_only
+    def test_loaded_entry_replaces_a_legacy_cudnn_entry(self, tmp_path):
+        """load_configs skips a legacy cuDNN integer tactic, so the entry this
+        process loaded for the key replaces it."""
+        path, other = str(tmp_path / "cache.json"), str(tmp_path / "other.json")
+        runner = CudnnFakeRunner()
+        self._save(self._process(), path, "op1", 7, runner)
+        self._save(self._process(), other, "op1", (0, 2), runner)
+        loader = self._process()
+        loader.load_configs(path)  # skips op1 = 7
+        assert loader.load_configs(other)  # loads op1 = (0, 2)
+        self._save(loader, path, "op2", 5)
+        assert self._saved(path) == {
+            self._key("op1", runner): [0, 2],
+            self._key("op2"): 5,
+        }
+
+
 # ---------------------------------------------------------------------------
 # Tests: file cache key collision (reproduces GitHub issue #3363)
 # ---------------------------------------------------------------------------
@@ -1174,6 +1273,44 @@ class TestClassifyMetadataMismatches:
         assert hard == {} and set(soft) == set(_FAKE_META)
 
 
+class TestSoftwareUpgrade:
+    @pytest.mark.cpu_only
+    @pytest.mark.parametrize(
+        "hard, expected",
+        [
+            ({"flashinfer_version": ("0.7.3", "0.7.8")}, True),
+            ({"cudnn_version": ("92000", "92900")}, True),
+            # A non-version fingerprint changes alongside an upgrade.
+            (
+                {
+                    "flashinfer_version": ("0.7.3", "0.7.8"),
+                    "cutlass_dsl_version": ("dsl==4.8.0", "dsl==4.9.0"),
+                },
+                True,
+            ),
+            ({"cutlass_dsl_version": ("dsl==4.8.0", "dsl==4.9.0")}, False),
+            ({"flashinfer_version": ("0.7.8", "0.7.3")}, False),
+            (
+                {
+                    "flashinfer_version": ("0.7.3", "0.7.8"),
+                    "cudnn_version": ("92900", "92000"),
+                },
+                False,
+            ),
+            (
+                {
+                    "flashinfer_version": ("0.7.3", "0.7.8"),
+                    "gpu": ("NVIDIA H100", "NVIDIA B200"),
+                },
+                False,
+            ),
+            ({}, False),
+        ],
+    )
+    def test_classification(self, hard, expected):
+        assert autotuner_module._is_software_upgrade(hard) is expected
+
+
 class TestMetadataCompatibility:
     def setup_method(self):
         AutoTuner._instance = None
@@ -1234,10 +1371,19 @@ class TestMetadataCompatibility:
             assert len(tuner2._file_configs) == 1
 
     @pytest.mark.cpu_only
-    def test_hard_mismatch_rejected_on_load_and_never_overwritten(self):
+    @pytest.mark.parametrize(
+        "conflict",
+        [
+            {"cudnn_version": "92200"},  # newer than the current stack
+            {"flashinfer_version": "0.7.0", "cudnn_version": "91900"},
+            {"gpu": "NVIDIA H100"},
+            {"gpu": "NVIDIA H100", "flashinfer_version": "0.6.0"},
+        ],
+    )
+    def test_hard_mismatch_rejected_on_load_and_never_overwritten(self, conflict):
         with tempfile.TemporaryDirectory() as tmp_dir:
             path = os.path.join(tmp_dir, "configs.json")
-            saved_meta = dict(_FAKE_META, cudnn_version="91900")
+            saved_meta = dict(_FAKE_META, **conflict)
             _write_cache_file(path, saved_meta)
 
             assert self.tuner.load_configs(path) is False
@@ -1250,6 +1396,60 @@ class TestMetadataCompatibility:
             assert data[_METADATA_KEY] == saved_meta
             assert _OLD_KEY in data
             assert len(_config_entries(data)) == 1
+
+    @pytest.mark.cpu_only
+    @pytest.mark.parametrize(
+        "older",
+        [
+            {"flashinfer_version": "0.6.12"},
+            {"flashinfer_version": "0.6.13rc1", "cudnn_version": "92000"},
+            {"cudnn_frontend_version": "1.14.0"},
+        ],
+    )
+    def test_upgrade_rejected_on_load_then_replaced_on_save(self, older):
+        """A file this deployment wrote before an upgrade is never served
+        again; replacing it stops every later boot from re-tuning."""
+        handler = _RecordingHandler()
+        autotuner_module.logger.addHandler(handler)
+        try:
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                path = os.path.join(tmp_dir, "configs.json")
+                _write_cache_file(path, dict(_FAKE_META, **older))
+
+                assert self.tuner.load_configs(path) is False
+                assert self.tuner._file_configs == {}
+
+                self._populate_new_entry()
+                self.tuner.save_configs(path)
+
+                data = _read_cache_file(path)
+                assert data[_METADATA_KEY] == _FAKE_META
+                assert _OLD_KEY not in data
+                assert len(_config_entries(data)) == 1
+
+                AutoTuner._instance = None
+                assert AutoTuner.get().load_configs(path) is True
+        finally:
+            autotuner_module.logger.removeHandler(handler)
+        (warning,) = (r for r in handler.records if r.levelno == logging.WARNING)
+        assert "Ignoring all 1 cached configs" in warning.getMessage()
+        assert "next save replaces the file" in warning.getMessage()
+
+    @pytest.mark.cpu_only
+    def test_autotune_context_replaces_cache_after_upgrade(self):
+        """With a fixed cache path, the run after an upgrade tunes once and
+        the run after that is served from the file again."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            path = os.path.join(tmp_dir, "configs.json")
+            _write_cache_file(path, dict(_FAKE_META, flashinfer_version="0.6.12"))
+
+            with autotune(True, cache=path):
+                self._populate_new_entry()
+
+            AutoTuner._instance = None
+            tuner2 = AutoTuner.get()
+            with autotune(False, cache=path):
+                assert len(tuner2._file_configs) == 1
 
     @pytest.mark.cpu_only
     def test_missing_metadata_key_is_healed_on_save(self):

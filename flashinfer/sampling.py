@@ -25,6 +25,9 @@ from .api_logging import flashinfer_api
 from .jit.cake_blackwell_softmax import gen_blackwell_softmax_module
 from .jit.sampling import gen_sampling_module
 from .topk import _get_row_states_buffer
+from ._top_p_renorm_specialized import (
+    top_p_renorm_probs_specialized as _top_p_renorm_probs_specialized,
+)
 from .trace.templates.sampling import (
     chain_speculative_sampling_trace,
     log_probs_trace,
@@ -32,6 +35,7 @@ from .trace.templates.sampling import (
     min_p_sampling_trace,
     sampling_from_logits_trace,
     sampling_from_probs_trace,
+    softcap_sampling_from_logits_trace,
     softmax_trace_dispatch,
     top_k_mask_logits_trace,
     top_k_renorm_probs_trace,
@@ -43,10 +47,12 @@ from .trace.templates.sampling import (
 )
 from .utils import (
     _get_cache_buf,
+    backend_requirement,
     device_support_pdl,
     get_default_generators,
     register_custom_op,
     register_fake_op,
+    supported_compute_capability,
 )
 
 
@@ -67,10 +73,24 @@ def get_seed_and_offset(
     """
     if generator is None:
         generator = get_default_generators(device)
-    # Serialize FlashInfer reservations: get_state/set_state alone do not
+    # Serialize FlashInfer reservations: the generator accessors alone do not
     # make the read-modify-write atomic. A shared lock avoids retaining
     # caller-owned generators in a per-generator lock cache.
     with _rng_state_lock:
+        # Scalar access avoids allocating and unpacking CPU state tensors, but
+        # PyTorch disallows get_offset/set_offset during CUDA graph capture.
+        if not torch.cuda.is_current_stream_capturing():
+            offset = generator.get_offset()
+            next_offset = offset + (increment + 3) // 4 * 4
+            # Keep the state-tensor path's signed-offset/overflow behavior at
+            # the int64 boundaries, including leaving state intact on overflow.
+            if offset < 1 << 63 and 0 <= next_offset < 1 << 63:
+                seed = generator.initial_seed()
+                # Match the state tensor's signed int64 representation.
+                if seed >= 1 << 63:
+                    seed -= 1 << 64
+                generator.set_offset(next_offset)
+                return seed, offset
         state = generator.get_state()
         seed, offset = map(int, state.view(torch.int64))
         # Reserve this call's range, leaving the generator at the next unused offset.
@@ -963,6 +983,7 @@ def softmax(
     *,
     batch_invariant: bool = False,
     out_dtype: Optional[torch.dtype] = None,
+    out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     r"""Fused GPU kernel for `online safe softmax <https://arxiv.org/abs/1805.02867>`_ with temperature scaling.
 
@@ -970,11 +991,16 @@ def softmax(
     Parameters
     ----------
     logits : torch.Tensor
-        Two-dimensional CUDA tensor of logits.
+        Two-dimensional CUDA tensor of logits. With ``batch_invariant=True``,
+        leading batch dimensions are also supported, e.g. three-dimensional logits.
     temperature: Optional[Union[torch.Tensor, float]]
-        Either a scalar or a tensor of shape ``(batch_size,)``, representing the temperature for temperature scaling.
+        Either a scalar or a tensor of shape ``(batch_size,)`` for two-dimensional logits.
+        With ``batch_invariant=True`` and additional leading dimensions, a per-row
+        temperature tensor has shape ``(M,)`` with
+        ``M = logits.numel() // logits.shape[-1]``, or ``logits.shape[:-1]``;
+        a length-one tensor applies to all rows.
         If a scalar, the same temperature is used for all requests.
-        If a tensor, each request has its own temperature. The tensor must be on
+        A per-row tensor gives each row its own temperature. The tensor must be on
         the same CUDA device as ``logits`` and have dtype float16, bfloat16,
         float32, or float64.
     enable_pdl : Optional[bool]
@@ -1007,6 +1033,12 @@ def softmax(
         Only with ``batch_invariant=True``: ``None`` (default) returns the input dtype; ``torch.float32``
         returns the probabilities before the class's output conversion, which for a 16-bit input are the
         fp32 input's class bit for bit (the samplers' ``softmax(dtype=torch.float32)`` without the copy).
+    out : Optional[torch.Tensor]
+        Only with ``batch_invariant=True``: a caller-owned output buffer of the output dtype and ``logits.shape``
+        (contiguous, 16-byte aligned), written in place and returned, so nothing is allocated (CUDA graphs on
+        caller-owned buffers, a framework's persistent structures). A buffer that does not fit is refused with
+        ``ValueError``, never copied.
+
     Returns
     -------
     probs : torch.Tensor
@@ -1041,7 +1073,7 @@ def softmax(
         from .batch_invariant.sampling.api import softmax_batch_invariant
 
         return softmax_batch_invariant(
-            logits, temperature, enable_pdl, out_dtype=out_dtype
+            logits, temperature, enable_pdl, out_dtype=out_dtype, out=out
         )
 
     maybe_temperature_arr, temperature_val, temperature_is_none = (
@@ -1050,6 +1082,10 @@ def softmax(
     if out_dtype is not None:
         raise ValueError(
             "out_dtype is a parameter of the batch-invariant class (batch_invariant=True)"
+        )
+    if out is not None:
+        raise ValueError(
+            "out is available under batch_invariant=True only (the operator's kernel allocates its output)"
         )
     workspace_buffer = _get_cache_buf("softmax_workspace", 1024 * 1024, logits.device)
 
@@ -1089,9 +1125,17 @@ def log_probs(
     return_lse: bool = False,
     enable_pdl: Optional[bool] = None,
     batch_invariant: bool = False,
+    out: Optional[torch.Tensor] = None,
+    lse_out: Optional[torch.Tensor] = None,
+    top_k: Optional[Union[int, torch.Tensor]] = None,
+    top_p: Optional[Union[float, torch.Tensor]] = None,
+    min_p: Optional[Union[float, torch.Tensor]] = None,
+    filter_apply_order: str = "top_k_first",
 ):
-    r"""The log-probability of one token per row under ``softmax(logits / temperature)``, with a batch-invariant
-    dataflow: the teacher-forced score of a sampled token (a trainer re-scoring a rollout) and the returned
+    r"""The log-probability of one token per row under ``softmax(logits / temperature)``.
+
+    With ``batch_invariant=True``, the dataflow is batch-invariant: the teacher-forced score of a sampled
+    token (a trainer re-scoring a rollout) and the returned
     log-probability of a decode step (an inference engine) are the same bits whatever the batch, its padding,
     the row's position or the SM count, and run-to-run deterministic.
 
@@ -1127,6 +1171,24 @@ def log_probs(
         guarantees above). ``False`` (the default) runs the operator's regular kernel for this entry, which
         today is the same class: a future release may route it to a faster kernel without the invariance
         contract, so callers that need the contract pass ``True`` explicitly.
+    out : Optional[torch.Tensor]
+        A caller-owned buffer for ``logp`` (float32, the token ids' shape, contiguous), written in place and
+        returned; nothing is allocated for it.
+    lse_out : Optional[torch.Tensor]
+        With ``return_lse=True``: a caller-owned buffer for ``lse`` (float32, ``logits.shape[:-1]``, contiguous).
+    top_k : Optional[Union[torch.Tensor, int]]
+        With ``batch_invariant=True`` only (the default path refuses it). The sampler's top-k, a scalar or one value
+        per row as ``top_k_top_p_sampling_from_logits`` takes it. With any of ``top_k`` / ``top_p`` / ``min_p`` the
+        returned value is the token's log-probability under the sampler's kept-set distribution -- bit for bit the
+        ``kept_logp`` the truncated samplers return for the token they drew -- ``-inf`` for a token outside the kept
+        set, NaN for an id outside ``[0, vocab_size)`` or a row with nothing kept; one id per row, ``return_lse``
+        refused.
+    top_p : Optional[Union[torch.Tensor, float]]
+        The sampler's top-p, a scalar or one value per row; see ``top_k``.
+    min_p : Optional[Union[torch.Tensor, float]]
+        The sampler's min-p, a scalar or one value per row; see ``top_k``.
+    filter_apply_order : str
+        ``"top_k_first"`` (default) or ``"joint"``, as for ``top_k_top_p_sampling_from_logits``; read only with a filter.
 
     Returns
     -------
@@ -1161,10 +1223,26 @@ def log_probs(
     # batch_invariant=False routes to the operator's regular kernel for this entry, which today is the same class
     if not logits.is_cuda:
         raise ValueError(f"logits must be a CUDA tensor, got device={logits.device}")
+    filtered = top_k is not None or top_p is not None or min_p is not None
+    if filtered and not batch_invariant:
+        raise ValueError(
+            "top_k / top_p / min_p on log_probs give the log-probability under the sampler's kept set, a batch-invariant "
+            "mode entry: pass batch_invariant=True"
+        )
     from .batch_invariant.sampling.api import log_probs_batch_invariant
 
     return log_probs_batch_invariant(
-        logits, token_ids, temperature, enable_pdl, return_lse=return_lse
+        logits,
+        token_ids,
+        temperature,
+        enable_pdl,
+        return_lse=return_lse,
+        out=out,
+        lse_out=lse_out,
+        top_k=top_k,
+        top_p=top_p,
+        min_p=min_p,
+        filter_apply_order=filter_apply_order,
     )
 
 
@@ -1175,8 +1253,10 @@ def log_softmax(
     *,
     enable_pdl: Optional[bool] = None,
     batch_invariant: bool = False,
+    out_dtype: Optional[torch.dtype] = None,
+    out: Optional[torch.Tensor] = None,
 ):
-    r"""The log-softmax row of ``logits / temperature`` in fp32, with a batch-invariant dataflow: the row every
+    r"""The log-softmax row of ``logits / temperature`` in fp32 (or in the input's 16-bit dtype with ``out_dtype``), with a batch-invariant dataflow: the row every
     deterministic sampling path forms before gathering a token's log-probability (the top-k log-probabilities, the
     ranks, the full-row consumers), the same bits whatever the batch, its padding, the row's position or the SM count,
     and run-to-run deterministic.
@@ -1208,11 +1288,23 @@ def log_softmax(
         guarantees above). ``False`` (the default) runs the operator's regular kernel for this entry, which
         today is the same class: a future release may route it to a faster kernel without the invariance
         contract, so callers that need the contract pass ``True`` explicitly.
+    out_dtype : Optional[torch.dtype]
+        ``None`` (default) or ``torch.float32``: the fp32 row. The input's own 16-bit dtype (``torch.bfloat16`` for
+        bfloat16 logits, ``torch.float16`` for float16 logits): the same fp32 row converted once (round to nearest
+        even) to it -- bit for bit ``log_softmax(logits, temperature).to(logits.dtype)`` without the fp32 round trip,
+        the shape of ``aten::_log_softmax`` on 16-bit inputs that the trainers' batch-invariant modes override. A
+        different member of the class with its own receipt: ``fingerprint("log_softmax", N=, dtype=, temperature=,
+        out_dtype=)``. Any other dtype raises :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`.
+    out : Optional[torch.Tensor]
+        A caller-owned output buffer of the output dtype and ``logits.shape`` (contiguous, 16-byte aligned), written
+        in place and returned, so no output is allocated: a trainer re-scoring rows in chunks reuses one buffer instead
+        of allocating batch x vocabulary floats per chunk. A buffer that does not fit is refused, never copied.
 
     Returns
     -------
     logprobs : torch.Tensor
-        float32 tensor of shape ``logits.shape`` with the natural log-probabilities of every element.
+        float32 tensor of shape ``logits.shape`` with the natural log-probabilities of every element (the input dtype
+        with ``out_dtype`` set to it).
 
     Raises
     ------
@@ -1224,7 +1316,9 @@ def log_softmax(
         raise ValueError(f"logits must be a CUDA tensor, got device={logits.device}")
     from .batch_invariant.sampling.api import log_softmax_batch_invariant
 
-    return log_softmax_batch_invariant(logits, temperature, enable_pdl)
+    return log_softmax_batch_invariant(
+        logits, temperature, enable_pdl, out_dtype=out_dtype, out=out
+    )
 
 
 @flashinfer_api(trace=sampling_from_logits_trace)
@@ -1236,9 +1330,24 @@ def sampling_from_logits(
     check_nan: bool = False,
     seed: Optional[Union[int, torch.Tensor]] = None,
     offset: Optional[Union[int, torch.Tensor]] = None,
-) -> torch.Tensor:
+    *,
+    batch_invariant: bool = False,
+    temperature: Optional[Union[torch.Tensor, float]] = None,
+    return_logprob: bool = False,
+    out: Optional[torch.Tensor] = None,
+    logprob_out: Optional[torch.Tensor] = None,
+) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
     r"""Fused GPU kernel for category sampling from logits. It's equivalent to sampling
     from the probabilities obtained by applying softmax to :attr:`logits`.
+
+    With ``batch_invariant=True`` the draw is the batch-invariant class ``sample.icdf.v1``
+    (``flashinfer/batch_invariant/README.md``): the inverse CDF over the canonical sum tree of the
+    row's weights ``e_j = ex2.approx.ftz((x_j - m) log2(e))`` (the class ``lse.row`` behind
+    :func:`log_probs`, so the drawn token's log-probability under :func:`log_probs` is the
+    log of the probability it was drawn with), read at the fp32 uniform of a request-keyed stream: the row's
+    key is ``(seed, offset)`` and the token is a function of the row's values, its seed and its
+    offset alone -- never of its slot in the batch, the batch size or the configuration. The
+    fingerprint is ``flashinfer.batch_invariant.fingerprint("sampling_from_logits", N=, dtype=)``.
 
     Parameters
     ----------
@@ -1271,7 +1380,8 @@ def sampling_from_logits(
 
         The output row index also feeds the Philox subsequence: moving the same seed
         and offset to a different batch slot changes the RNG stream, so per-row seeds
-        do not make sampling invariant to batch position.
+        do not make sampling invariant to batch position (the default path; under
+        ``batch_invariant=True`` the key alone decides the stream, see below).
 
         Warning: If you provide seed and offset explicitly, you are responsible for updating
         their values between calls to ensure different random samples. Common approaches include:
@@ -1288,12 +1398,52 @@ def sampling_from_logits(
         Warning: If you provide seed and offset explicitly, you are responsible for updating
         their values between calls to ensure different random samples. The offset should be
         incremented based on the number of random values consumed by the operation.
+    batch_invariant : bool
+        ``False`` (default): the operator's kernel above, unchanged. ``True``: the batch-invariant
+        class ``sample.icdf.v1`` over the ``lse.row`` weights of the logits (bf16 / f16 / fp32 logits of
+        shape ``(..., vocabulary)``, any vocabulary up to 2^21, beyond it only where the row's alignment
+        admits a configuration within the class's share bound; SM100 / SM103 / SM107). The RNG is the
+        class's slot-free stream: the per-row ``seed`` / ``offset`` tensors as given, one key per output
+        row (a request's own pair); a scalar, a length-one tensor or the pair reserved from ``generator``
+        exactly as the default path reserves it serves a single row, and with more rows raises
+        ``ValueError`` (a shared key would draw every row at the same uniform). The uniform is
+        Philox4x32-10 on the key ``mix64(seed ^ mix64(offset))`` at counter 0, so the same row with the
+        same key draws the same token at any batch position, in any batch -- and the uniforms are not
+        those of the default path for any slot. ``deterministic`` is ignored (the class is deterministic
+        by construction); ``check_nan`` is the same host check; ``indices`` is the gather (an index
+        outside the source rows makes its output row invalid: token ``-1``). Anything the class does
+        not cover raises
+        :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError` instead of falling back.
+    temperature : Optional[Union[torch.Tensor, float]]
+        Only with ``batch_invariant=True`` (``ValueError`` otherwise: the operator's kernel takes none). ``None`` (no
+        scaling), a positive scalar, or a tensor with one positive value per output row (float16 / bfloat16 / float32 /
+        float64, the last rounded to float32) of shape ``(batch_size,)``, applied inside the class's chain
+        (``c = log2(e) / temperature``) exactly as :func:`softmax` and :func:`log_probs` apply it, so the draw is from
+        ``softmax(logits / temperature)`` and the returned log-probability is that distribution's. A scalar is
+        validated on the host; a tensor's values are not (a ``0`` yields an invalid row). ``temperature=1.0`` forms the
+        same scale bits as ``None`` (``div.rn(log2(e), 1)``), so the tokens agree, but the receipt differs: whether a
+        temperature enters the scale is a dimension of the fingerprint, as for :func:`softmax`.
+    return_logprob : bool
+        Only with ``batch_invariant=True``. Also return the drawn token's natural log-probability under the full
+        distribution at the given temperature (fp32, shape ``(batch_size,)``, NaN for an invalid row): bit for bit
+        :func:`log_probs` ``(logits, samples, temperature)`` -- the value a trainer re-scoring the token computes, so
+        the rollout's and the trainer's log-probabilities are the same bits with no second pass over the row.
+    out : Optional[torch.Tensor]
+        Only with ``batch_invariant=True``: a caller-owned buffer for ``samples`` -- int32 of shape ``(batch_size,)``
+        (the kernel's own output), or int64 with int64 ``indices`` (filled by a cast from the kernel's int32 tokens,
+        the dtype contract above) -- written in place and returned, so no output is allocated. Refused, never copied, when
+        it does not fit.
+    logprob_out : Optional[torch.Tensor]
+        Only with ``batch_invariant=True``: a caller-owned float32 buffer of shape ``(batch_size,)`` for the
+        log-probability (it implies ``return_logprob=True``), written in place and returned.
 
     Returns
     -------
-    samples: torch.Tensor
+    samples : Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]
         Sampled categories, shape (batch_size,). It's equivalent to sampling from
-        :attr:`logits` after applying softmax.
+        :attr:`logits` after applying softmax. Under ``batch_invariant=True`` a row whose weights do
+        not sum to a positive finite number (a row of ``-inf`` logits, or with a NaN) draws ``-1``, and with
+        ``return_logprob`` the pair ``(samples, logp)`` is returned.
 
     Examples
     --------
@@ -1315,6 +1465,32 @@ def sampling_from_logits(
     if check_nan:
         if torch.any(torch.isnan(logits)):
             raise ValueError("Input logits contains NaN.")
+    if batch_invariant:
+        from .batch_invariant.sampling.draw_api import (
+            sampling_from_logits_batch_invariant,
+        )
+
+        return sampling_from_logits_batch_invariant(
+            logits,
+            indices,
+            generator,
+            seed,
+            offset,
+            temperature=temperature,
+            return_logprob=return_logprob,
+            out=out,
+            logprob_out=logprob_out,
+        )
+    if (
+        temperature is not None
+        or return_logprob
+        or out is not None
+        or logprob_out is not None
+    ):
+        raise ValueError(
+            "temperature, return_logprob, out and logprob_out are available under batch_invariant=True only (the "
+            "operator's kernel takes none of them and allocates its output)"
+        )
     return get_sampling_module().sampling_from_logits(
         logits, indices, deterministic, generator, seed, offset
     )
@@ -1330,8 +1506,19 @@ def sampling_from_probs(
     seed: Optional[Union[int, torch.Tensor]] = None,
     offset: Optional[Union[int, torch.Tensor]] = None,
     return_valid: bool = False,
+    *,
+    batch_invariant: bool = False,
+    out: Optional[torch.Tensor] = None,
 ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
     r"""Fused GPU kernel for category sampling from probabilities.
+
+    With ``batch_invariant=True`` the draw is the batch-invariant class ``sample.icdf.v1``
+    (``flashinfer/batch_invariant/README.md``): the inverse CDF over the canonical sum tree of the
+    row's weights (the row class's fixed ``add.rn`` tree over the vocabulary), read at the fp32
+    uniform of a request-keyed stream: the row's key is ``(seed, offset)`` and the token is a function
+    of the row's values, its seed and its offset alone -- never of its slot in the batch, the batch
+    size or the configuration. The fingerprint is
+    ``flashinfer.batch_invariant.fingerprint("sampling_from_probs", N=, dtype=)``.
 
     Parameters
     ----------
@@ -1363,7 +1550,8 @@ def sampling_from_probs(
 
         The output row index also feeds the Philox subsequence: moving the same seed
         and offset to a different batch slot changes the RNG stream, so per-row seeds
-        do not make sampling invariant to batch position.
+        do not make sampling invariant to batch position (the default path; under
+        ``batch_invariant=True`` the key alone decides the stream, see below).
 
         Warning: If you provide seed and offset explicitly, you are responsible for updating
         their values between calls to ensure different random samples. Common approaches include:
@@ -1384,6 +1572,28 @@ def sampling_from_probs(
         When ``True``, the kernel returns an additional boolean mask
         indicating which rows had a valid (non-degenerate) distribution.
         Defaults to ``False``.
+    batch_invariant : bool
+        ``False`` (default): the operator's kernel above, unchanged. ``True``: the batch-invariant
+        class ``sample.icdf.v1`` over the given weights (bf16 / f16 / fp32 probabilities or
+        unnormalised weights ``>= 0`` of shape ``(..., vocabulary)``, any vocabulary up to 2^21, beyond
+        it only where the row's alignment admits a configuration within the class's share bound;
+        SM100 / SM103 / SM107). The RNG is the class's slot-free stream: the per-row ``seed`` /
+        ``offset`` tensors as given, one key per output row (a request's own pair); a scalar, a
+        length-one tensor or the pair reserved from ``generator`` exactly as the default path reserves
+        it serves a single row, and with more rows raises ``ValueError`` (a shared key would draw every
+        row at the same uniform). The uniform is Philox4x32-10 on the key ``mix64(seed ^ mix64(offset))``
+        at counter 0, so the same row with the same key draws the same token at any batch position, in
+        any batch -- and the uniforms are not those of the default path for any slot. ``deterministic``
+        is ignored (the class is deterministic by construction); ``check_nan`` is the same host check;
+        ``indices`` is the gather (an index outside the source rows makes its output row invalid);
+        ``return_valid`` returns the class's validity (``False``, and the token ``-1``, where the
+        row's weights do not sum to a positive finite number). Anything the class does not cover
+        raises :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError` instead of
+        falling back.
+    out : Optional[torch.Tensor]
+        Only with ``batch_invariant=True``: a caller-owned buffer for ``samples`` -- int32 of shape ``(batch_size,)``,
+        or int64 with int64 ``indices`` (filled by a cast from the kernel's int32 tokens) -- written in place and
+        returned, so no output is allocated. Refused, never copied, when it does not fit.
 
     Returns
     -------
@@ -1415,11 +1625,26 @@ def sampling_from_probs(
 
     Note
     ----
-    This function expects float32 inputs, and the output is int32 unless ``indices`` is provided, in which case the output has the same dtype as ``indices``.
+    The default path expects float32 inputs. With ``batch_invariant=True``, inputs may
+    be bfloat16, float16, or float32 probabilities or unnormalised weights.
+    The output is int32 unless ``indices`` is provided, in which case the output has the same dtype as ``indices``
+    when ``out`` is not supplied. With ``batch_invariant=True`` and ``out`` supplied, the output has ``out.dtype``.
     """
     if check_nan:
         if torch.any(torch.isnan(probs)):
             raise ValueError("Input probs contains NaN.")
+    if batch_invariant:
+        from .batch_invariant.sampling.draw_api import (
+            sampling_from_probs_batch_invariant,
+        )
+
+        return sampling_from_probs_batch_invariant(
+            probs, indices, generator, seed, offset, return_valid, out=out
+        )
+    if out is not None:
+        raise ValueError(
+            "out is available under batch_invariant=True only (the operator's kernel allocates its output)"
+        )
     return get_sampling_module().sampling_from_probs(
         probs,
         indices,
@@ -1442,10 +1667,21 @@ def top_p_sampling_from_probs(
     seed: Optional[Union[int, torch.Tensor]] = None,
     offset: Optional[Union[int, torch.Tensor]] = None,
     return_valid: bool = False,
+    *,
+    batch_invariant: bool = False,
+    out: Optional[torch.Tensor] = None,
 ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
     r"""Fused GPU kernel for top-p (nucleus) sampling from probabilities.
     This operator implements GPU-based rejection sampling without explicit sorting.
     Check the `blog post <https://flashinfer.ai/2025/03/10/sampling.html>`_ for more details.
+
+    With ``batch_invariant=True`` the kept set is the batch-invariant class ``support.row.v1`` and the draw over
+    it the class ``sample.icdf.v1`` (``flashinfer/batch_invariant/README.md``): the kept set is the smallest
+    upward-closed set of weights whose declared fixed-point mass reaches ``top_p`` of the row's canonical sum (ties
+    at the cut kept), the token the inverse CDF over the canonical sum tree of the kept weights at the fp32 uniform
+    of a request-keyed stream -- the row's key is ``(seed, offset)`` and the token is a function of the row's
+    values, ``top_p``, its seed and its offset alone, never of its slot in the batch, the batch size or the
+    configuration. The receipt is ``flashinfer.batch_invariant.fingerprint("top_p_sampling_from_probs", N=, dtype=)``.
 
     The multiple rounds of rejection sampling are implemented in a single CUDA kernel,
     which is more efficient than the naive implementation that launches a series of kernels.
@@ -1506,6 +1742,23 @@ def top_p_sampling_from_probs(
         When ``True``, the kernel returns an additional boolean mask
         indicating which rows had a valid (non-degenerate) distribution
         after the renormalization step.  Defaults to ``False``.
+    batch_invariant : bool
+        ``False`` (default): the operator's kernel above, unchanged. ``True``: the batch-invariant classes (bf16 / f16 / fp32 probabilities or unnormalised weights ``>= 0``
+        of shape ``(..., vocabulary)``; ``top_p`` a float or an fp32 tensor of one value or one per row; ``seed`` / ``offset`` one key per output row -- int64 / uint64
+        tensors of length ``batch_size``, or a scalar, a length-one tensor or the pair reserved from ``generator``
+        for a single row (a key shared by several rows raises ``ValueError``); SM100 / SM103 / SM107): the token is
+        drawn from the kept set's renormalised distribution at the row's key, ``-1`` (and ``valid`` False) for a row whose kept
+        weights do not sum to a positive finite number (nothing kept, no positive weight, a non-finite row; ``top_k <= 0``
+        keeps nothing under the flag where the operator's kernel treats it as no filter -- the engines map their disabled
+        sentinels to the vocabulary size (vLLM, Megatron-LM) or ``1 << 30`` (SGLang) before the call) or whose
+        index lies outside the source rows. ``deterministic`` is ignored (the classes are deterministic by
+        construction). Anything the classes do not cover raises
+        :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError` instead of falling back.
+    out : Optional[torch.Tensor]
+        Only with ``batch_invariant=True``: a caller-owned buffer for ``samples`` -- int32 of shape ``(batch_size,)``
+        (the kernel's own output), or int64 with int64 ``indices`` (filled by a cast from the kernel's int32 tokens,
+        the dtype contract) -- written in place and returned, so no output is allocated (a Python-scalar filter is broadcast into a per-row tensor each call; per-row int32 / float32 tensors avoid it) (CUDA graphs on caller-owned
+        buffers, a framework's persistent structures). Refused with ``ValueError``, never copied, when it does not fit.
 
     Returns
     -------
@@ -1551,6 +1804,18 @@ def top_p_sampling_from_probs(
     if check_nan:
         if torch.any(torch.isnan(probs)):
             raise ValueError("Input probs contains NaN.")
+    if batch_invariant:
+        from .batch_invariant.sampling.draw_support_api import (
+            top_p_sampling_from_probs_batch_invariant,
+        )
+
+        return top_p_sampling_from_probs_batch_invariant(
+            probs, top_p, indices, generator, seed, offset, return_valid, out=out
+        )
+    if out is not None:
+        raise ValueError(
+            "out is available under batch_invariant=True only (the operator's kernel allocates its output)"
+        )
     return get_sampling_module().top_p_sampling_from_probs(
         probs,
         indices,
@@ -1574,10 +1839,21 @@ def top_k_sampling_from_probs(
     seed: Optional[Union[int, torch.Tensor]] = None,
     offset: Optional[Union[int, torch.Tensor]] = None,
     return_valid: bool = False,
+    *,
+    batch_invariant: bool = False,
+    out: Optional[torch.Tensor] = None,
 ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
     r"""Fused GPU kernel for top-k sampling from probabilities.
     This operator implements GPU-based rejection sampling without explicit sorting.
     Check the `blog post <https://flashinfer.ai/2025/03/10/sampling.html>`_ for more details.
+
+    With ``batch_invariant=True`` the kept set is the batch-invariant class ``support.row.v1`` and the draw over
+    it the class ``sample.icdf.v1`` (``flashinfer/batch_invariant/README.md``): the threshold is the k-th largest
+    weight (an exact radix selection over the weights' bit patterns, ties at the cut kept), the token the inverse
+    CDF over the canonical sum tree of the kept weights at the fp32 uniform of a request-keyed stream -- the row's
+    key is ``(seed, offset)`` and the token is a function of the row's values, ``top_k``, its seed and its offset
+    alone, never of its slot in the batch, the batch size or the configuration. The receipt is
+    ``flashinfer.batch_invariant.fingerprint("top_k_sampling_from_probs", N=, dtype=)``.
 
     The multiple rounds of rejection sampling are implemented in a single CUDA kernel,
     which is more efficient than the naive implementation that launches a series of kernels.
@@ -1638,6 +1914,21 @@ def top_k_sampling_from_probs(
         When ``True``, the kernel returns an additional boolean mask
         indicating which rows had a valid (non-degenerate) distribution
         after the renormalization step.  Defaults to ``False``.
+    batch_invariant : bool
+        ``False`` (default): the operator's kernel above, unchanged. ``True``: the batch-invariant classes (bf16 / f16 / fp32 probabilities or unnormalised weights ``>= 0``
+        of shape ``(..., vocabulary)``; ``top_k`` an int or an int32 / int64 tensor of one value or one per row; ``seed`` / ``offset`` one key per output row -- int64 / uint64
+        tensors of length ``batch_size``, or a scalar, a length-one tensor or the pair reserved from ``generator``
+        for a single row (a key shared by several rows raises ``ValueError``); SM100 / SM103 / SM107): the token is
+        drawn from the kept set's renormalised distribution at the row's key, ``-1`` (and ``valid`` False) for a row whose kept
+        weights do not sum to a positive finite number (nothing kept, no positive weight, a non-finite row) or whose
+        index lies outside the source rows. ``deterministic`` is ignored (the classes are deterministic by
+        construction). Anything the classes do not cover raises
+        :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError` instead of falling back.
+    out : Optional[torch.Tensor]
+        Only with ``batch_invariant=True``: a caller-owned buffer for ``samples`` -- int32 of shape ``(batch_size,)``
+        (the kernel's own output), or int64 with int64 ``indices`` (filled by a cast from the kernel's int32 tokens,
+        the dtype contract) -- written in place and returned, so nothing is allocated (CUDA graphs on caller-owned
+        buffers, a framework's persistent structures). Refused with ``ValueError``, never copied, when it does not fit.
 
     Returns
     -------
@@ -1682,6 +1973,18 @@ def top_k_sampling_from_probs(
     if check_nan:
         if torch.any(torch.isnan(probs)):
             raise ValueError("Input probs contains NaN.")
+    if batch_invariant:
+        from .batch_invariant.sampling.draw_support_api import (
+            top_k_sampling_from_probs_batch_invariant,
+        )
+
+        return top_k_sampling_from_probs_batch_invariant(
+            probs, top_k, indices, generator, seed, offset, return_valid, out=out
+        )
+    if out is not None:
+        raise ValueError(
+            "out is available under batch_invariant=True only (the operator's kernel allocates its output)"
+        )
     return get_sampling_module().top_k_sampling_from_probs(
         probs,
         indices,
@@ -1705,8 +2008,19 @@ def min_p_sampling_from_probs(
     seed: Optional[Union[int, torch.Tensor]] = None,
     offset: Optional[Union[int, torch.Tensor]] = None,
     return_valid: bool = False,
+    *,
+    batch_invariant: bool = False,
+    out: Optional[torch.Tensor] = None,
 ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
     r"""Fused GPU kernel for `min_p sampling <https://arxiv.org/abs/2407.01082>`_ from probabilities.
+
+    With ``batch_invariant=True`` the kept set is the batch-invariant class ``support.row.v1`` and the draw over
+    it the class ``sample.icdf.v1`` (``flashinfer/batch_invariant/README.md``): the kept set is
+    ``{j : p_j >= mul(p_max, min_p)}`` with ``p_max`` the row's ``max`` tree, the token the inverse CDF over the
+    canonical sum tree of the kept weights at the fp32 uniform of a request-keyed stream -- the row's key is
+    ``(seed, offset)`` and the token is a function of the row's values, ``min_p``, its seed and its offset alone,
+    never of its slot in the batch, the batch size or the configuration. The receipt is
+    ``flashinfer.batch_invariant.fingerprint("min_p_sampling_from_probs", N=, dtype=)``.
 
     this operator implements GPU-based rejection sampling without explicit sorting.
     Check the `blog post <https://flashinfer.ai/2025/03/10/sampling.html>`_ for more details.
@@ -1770,6 +2084,21 @@ def min_p_sampling_from_probs(
         When ``True``, the kernel returns an additional boolean mask
         indicating which rows had a valid (non-degenerate) distribution
         after the renormalization step.  Defaults to ``False``.
+    batch_invariant : bool
+        ``False`` (default): the operator's kernel above, unchanged. ``True``: the batch-invariant classes (bf16 / f16 / fp32 probabilities or unnormalised weights ``>= 0``
+        of shape ``(..., vocabulary)``; ``min_p`` a float or an fp32 tensor of one value or one per row; ``seed`` / ``offset`` one key per output row -- int64 / uint64
+        tensors of length ``batch_size``, or a scalar, a length-one tensor or the pair reserved from ``generator``
+        for a single row (a key shared by several rows raises ``ValueError``); SM100 / SM103 / SM107): the token is
+        drawn from the kept set's renormalised distribution at the row's key, ``-1`` (and ``valid`` False) for a row whose kept
+        weights do not sum to a positive finite number (nothing kept, no positive weight, a non-finite row) or whose
+        index lies outside the source rows. ``deterministic`` is ignored (the classes are deterministic by
+        construction). Anything the classes do not cover raises
+        :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError` instead of falling back.
+    out : Optional[torch.Tensor]
+        Only with ``batch_invariant=True``: a caller-owned buffer for ``samples`` -- int32 of shape ``(batch_size,)``
+        (the kernel's own output), or int64 with int64 ``indices`` (filled by a cast from the kernel's int32 tokens,
+        the dtype contract) -- written in place and returned, so nothing is allocated (CUDA graphs on caller-owned
+        buffers, a framework's persistent structures). Refused with ``ValueError``, never copied, when it does not fit.
 
     Returns
     -------
@@ -1809,6 +2138,18 @@ def min_p_sampling_from_probs(
     if check_nan:
         if torch.any(torch.isnan(probs)):
             raise ValueError("Input probs contains NaN.")
+    if batch_invariant:
+        from .batch_invariant.sampling.draw_support_api import (
+            min_p_sampling_from_probs_batch_invariant,
+        )
+
+        return min_p_sampling_from_probs_batch_invariant(
+            probs, min_p, indices, generator, seed, offset, return_valid, out=out
+        )
+    if out is not None:
+        raise ValueError(
+            "out is available under batch_invariant=True only (the operator's kernel allocates its output)"
+        )
     return get_sampling_module().min_p_sampling_from_probs(
         probs,
         indices,
@@ -1954,8 +2295,26 @@ def top_k_top_p_sampling_from_logits(
     seed: Optional[Union[int, torch.Tensor]] = None,
     offset: Optional[Union[int, torch.Tensor]] = None,
     top_k_max: Optional[int] = None,
-) -> torch.Tensor:
+    *,
+    batch_invariant: bool = False,
+    temperature: Optional[Union[torch.Tensor, float]] = None,
+    return_logprob: bool = False,
+    return_kept_logprob: bool = False,
+    out: Optional[torch.Tensor] = None,
+    logprob_out: Optional[torch.Tensor] = None,
+    kept_logprob_out: Optional[torch.Tensor] = None,
+) -> Union[torch.Tensor, Tuple[torch.Tensor, ...]]:
     r"""Fused GPU kernel for top-k and top-p sampling from pre-softmax logits.
+
+    With ``batch_invariant=True`` the kept set is the batch-invariant class ``support.row.v1`` over the ``lse.row``
+    weights ``e_j = ex2((x_j - m) log2(e))`` of the row and the draw over it the class ``sample.icdf.v1``
+    (``flashinfer/batch_invariant/README.md``), without materialising the probabilities: the top-k cut then the
+    top-p cut on the kept mass (``filter_apply_order="top_k_first"``) or both cuts on the whole row (``"joint"``),
+    ties kept, one kernel either way; the token the inverse CDF over the canonical sum tree of the kept weights at
+    the fp32 uniform of a request-keyed stream -- the row's key is ``(seed, offset)`` and the token is a function
+    of the row's values, the two parameters, its seed and its offset alone, never of its slot in the batch, the
+    batch size or the configuration. The receipt is
+    ``flashinfer.batch_invariant.fingerprint("top_k_top_p_sampling_from_logits", N=, dtype=[, filter_apply_order=])``.
 
     this operator implements GPU-based rejection sampling without explicit sorting.
     Check the `blog post <https://flashinfer.ai/2025/03/10/sampling.html>`_ for more details.
@@ -2029,11 +2388,53 @@ def top_k_top_p_sampling_from_logits(
         ``"top_k_first"``, ``top_k_max <= 256`` and ``num_classes >= 65536``,
         where rows above it (including "no top-k" rows) sample with ``top_k = top_k_max``.
         Otherwise ignored. Default is ``None``.
+    batch_invariant : bool
+        ``False`` (default): the operator's kernel above, unchanged. ``True``: the batch-invariant classes (bf16 / f16 / fp32 logits
+        of shape ``(..., vocabulary)``; ``top_k`` / ``top_p`` scalars or tensors of one value or one per row, both orders; ``seed`` / ``offset`` one key per output row -- int64 / uint64
+        tensors of length ``batch_size``, or a scalar, a length-one tensor or the pair reserved from ``generator``
+        for a single row (a key shared by several rows raises ``ValueError``); SM100 / SM103 / SM107): the token is
+        drawn from the kept set's renormalised distribution at the row's key, ``-1`` (the row invalid) for a row whose kept
+        weights do not sum to a positive finite number (nothing kept, no positive weight, a non-finite row; ``top_k <= 0``
+        keeps nothing under the flag where the operator's kernel treats it as no filter -- the engines map their disabled
+        sentinels to the vocabulary size (vLLM, Megatron-LM) or ``1 << 30`` (SGLang) before the call) or whose
+        index lies outside the source rows. ``deterministic`` is ignored (the classes are deterministic by
+        construction), and so is ``top_k_max`` (one kernel, no fast path). Anything the classes do not cover raises
+        :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError` instead of falling back.
+    temperature : Optional[Union[torch.Tensor, float]]
+        Only with ``batch_invariant=True`` (``ValueError`` otherwise: the operator's kernel takes none). ``None`` (no
+        scaling), a positive scalar, or a tensor with one positive value per row (float16 / bfloat16 / float32 / float64,
+        the last rounded to float32) of shape ``logits.shape[:-1]`` or ``(rows,)`` -- one value per OUTPUT row, so
+        ``indices.shape`` when ``indices`` is given (the filters, by contrast, are one per source row there) -- applied
+        inside the class's chain
+        (``c = log2(e) / temperature``) exactly as :func:`softmax` and :func:`log_probs` apply it: the kept set, the draw
+        and the returned log-probability are those of ``softmax(logits / temperature)``. A scalar is validated on the
+        host; a tensor's values are not (a ``0`` yields an invalid row).
+    return_logprob : bool
+        Only with ``batch_invariant=True``. Also return the drawn token's natural log-probability under the **full**
+        distribution at the given temperature (fp32, the samples' shape, NaN for an invalid row): bit for bit
+        :func:`log_probs` ``(logits, samples, temperature)``, never renormalised over the kept set -- the value a trainer
+        re-scoring the token computes, so the rollout's and the trainer's log-probabilities are the same bits.
+    return_kept_logprob : bool
+        Only with ``batch_invariant=True``. Also return the drawn token's natural log-probability renormalised over the
+        kept set, ``ln(e_t / mass)`` (fp32, the samples' shape, NaN for an invalid row): the probability the token was
+        actually drawn with (the processed log-probability of the engines' filtered modes).
+    out : Optional[torch.Tensor]
+        Only with ``batch_invariant=True``: a caller-owned buffer for ``samples`` -- int32 of shape ``(batch_size,)``
+        (the kernel's own output), or int64 with int64 ``indices`` (filled by a cast from the kernel's int32 tokens,
+        the dtype contract) -- written in place and returned, so no output is allocated (a Python-scalar filter is broadcast into a per-row tensor each call; per-row int32 / float32 tensors avoid it) (CUDA graphs on caller-owned
+        buffers, a framework's persistent structures). Refused with ``ValueError``, never copied, when it does not fit.
+    logprob_out : Optional[torch.Tensor]
+        Only with ``batch_invariant=True``: a caller-owned float32 buffer of shape ``(batch_size,)`` for the
+        full-distribution log-probability (it implies ``return_logprob=True``), written in place and returned.
+    kept_logprob_out : Optional[torch.Tensor]
+        Only with ``batch_invariant=True``: the same for the kept set's log-probability (it implies
+        ``return_kept_logprob=True``).
 
     Returns
     -------
     samples: torch.Tensor
-        Sampled categories, shape ``(batch_size,)``.
+        Sampled categories, shape ``(batch_size,)``. Under ``batch_invariant=True`` with ``return_logprob`` and / or
+        ``return_kept_logprob`` the tuple ``(samples[, logp][, kept_logp])``.
 
     Examples
     --------
@@ -2073,6 +2474,42 @@ def top_k_top_p_sampling_from_logits(
     top_k_mask_logits
     top_p_sampling_from_probs
     """
+    if batch_invariant:
+        if check_nan:
+            if torch.any(torch.isnan(logits)):
+                raise ValueError("Input logits contains NaN.")
+        from .batch_invariant.sampling.draw_support_api import (
+            top_k_top_p_sampling_from_logits_batch_invariant,
+        )
+
+        return top_k_top_p_sampling_from_logits_batch_invariant(
+            logits,
+            top_k,
+            top_p,
+            indices,
+            filter_apply_order,
+            generator,
+            seed,
+            offset,
+            temperature=temperature,
+            return_logprob=return_logprob,
+            return_kept_logprob=return_kept_logprob,
+            out=out,
+            logprob_out=logprob_out,
+            kept_logprob_out=kept_logprob_out,
+        )
+    if (
+        temperature is not None
+        or return_logprob
+        or return_kept_logprob
+        or out is not None
+        or logprob_out is not None
+        or kept_logprob_out is not None
+    ):
+        raise ValueError(
+            "temperature, return_logprob, return_kept_logprob and the out buffers are available under "
+            "batch_invariant=True only (the operator's kernel takes none of them and allocates its output)"
+        )
     if filter_apply_order == "top_k_first":
         if _top_k_first_fast_path_applicable(logits, top_k, indices, top_k_max):
             return _top_k_first_fast_path(
@@ -2133,8 +2570,20 @@ def top_k_top_p_sampling_from_probs(
     offset: Optional[Union[int, torch.Tensor]] = None,
     return_valid: bool = False,
     top_k_max: Optional[int] = None,
+    *,
+    batch_invariant: bool = False,
+    out: Optional[torch.Tensor] = None,
 ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
     r"""Fused GPU kernel for top-k and top-p sampling from probabilities.
+
+    With ``batch_invariant=True`` the kept set is the batch-invariant class ``support.row.v1`` and the draw over
+    it the class ``sample.icdf.v1`` (``flashinfer/batch_invariant/README.md``): the top-k cut then the top-p cut
+    on the kept mass (``filter_apply_order="top_k_first"``) or both cuts on the whole row (``"joint"``), ties
+    kept, one kernel either way; the token the inverse CDF over the canonical sum tree of the kept weights at the
+    fp32 uniform of a request-keyed stream -- the row's key is ``(seed, offset)`` and the token is a function of
+    the row's values, the two parameters, its seed and its offset alone, never of its slot in the batch, the batch
+    size or the configuration. The receipt is
+    ``flashinfer.batch_invariant.fingerprint("top_k_top_p_sampling_from_probs", N=, dtype=[, filter_apply_order=])``.
 
     this operator implements GPU-based rejection sampling without explicit sorting.
     Check the `blog post <https://flashinfer.ai/2025/03/10/sampling.html>`_ for more details.
@@ -2212,6 +2661,23 @@ def top_k_top_p_sampling_from_probs(
         ``"top_k_first"``, ``top_k_max <= 256`` and ``num_classes >= 65536``,
         where rows above it (including "no top-k" rows) sample with ``top_k = top_k_max``.
         Otherwise ignored. Default is ``None``.
+    batch_invariant : bool
+        ``False`` (default): the operator's kernel above, unchanged. ``True``: the batch-invariant classes (bf16 / f16 / fp32 probabilities or unnormalised weights ``>= 0``
+        of shape ``(..., vocabulary)``; ``top_k`` / ``top_p`` scalars or tensors of one value or one per row, both orders; ``seed`` / ``offset`` one key per output row -- int64 / uint64
+        tensors of length ``batch_size``, or a scalar, a length-one tensor or the pair reserved from ``generator``
+        for a single row (a key shared by several rows raises ``ValueError``); SM100 / SM103 / SM107): the token is
+        drawn from the kept set's renormalised distribution at the row's key, ``-1`` (and ``valid`` False) for a row whose kept
+        weights do not sum to a positive finite number (nothing kept, no positive weight, a non-finite row; ``top_k <= 0``
+        keeps nothing under the flag where the operator's kernel treats it as no filter -- the engines map their disabled
+        sentinels to the vocabulary size (vLLM, Megatron-LM) or ``1 << 30`` (SGLang) before the call) or whose
+        index lies outside the source rows. ``deterministic`` is ignored (the classes are deterministic by
+        construction), and so is ``top_k_max`` (one kernel, no fast path). Anything the classes do not cover raises
+        :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError` instead of falling back.
+    out : Optional[torch.Tensor]
+        Only with ``batch_invariant=True``: a caller-owned buffer for ``samples`` -- int32 of shape ``(batch_size,)``
+        (the kernel's own output), or int64 with int64 ``indices`` (filled by a cast from the kernel's int32 tokens,
+        the dtype contract) -- written in place and returned, so no output is allocated (a Python-scalar filter is broadcast into a per-row tensor each call; per-row int32 / float32 tensors avoid it) (CUDA graphs on caller-owned
+        buffers, a framework's persistent structures). Refused with ``ValueError``, never copied, when it does not fit.
 
     Returns
     -------
@@ -2255,6 +2721,30 @@ def top_k_top_p_sampling_from_probs(
     top_p_renorm_probs
     top_k_mask_logits
     """
+    if batch_invariant:
+        if check_nan:
+            if torch.any(torch.isnan(probs)):
+                raise ValueError("Input probs contains NaN.")
+        from .batch_invariant.sampling.draw_support_api import (
+            top_k_top_p_sampling_from_probs_batch_invariant,
+        )
+
+        return top_k_top_p_sampling_from_probs_batch_invariant(
+            probs,
+            top_k,
+            top_p,
+            indices,
+            filter_apply_order,
+            generator,
+            seed,
+            offset,
+            return_valid,
+            out=out,
+        )
+    if out is not None:
+        raise ValueError(
+            "out is available under batch_invariant=True only (the operator's kernel allocates its output)"
+        )
     if filter_apply_order == "top_k_first":
         if _top_k_first_fast_path_applicable(probs, top_k, indices, top_k_max):
             return _top_k_first_fast_path(
@@ -2360,12 +2850,28 @@ def top_p_renorm_probs(
     This combination of ``top_p_renorm_probs`` and ``sampling_from_probs`` should be equivalent to
     ``top_p_sampling_from_probs``.
 
+    On compute capability 10.3 (B300 / GB300), float32 ``probs`` with a per-row float32 ``top_p``
+    tensor and ``is_deterministic=False`` are served by a single-launch thread-block-cluster
+    kernel for the ``(batch_size, vocab_size)`` rows listed in
+    ``top_p_renorm_probs_specialized_workloads.json``. It applies the same rule with 64-bit
+    fixed-point masses: each entry is a whole number of units of ``2**-q`` of the row's scale,
+    exact for entries of at least ``2**-35`` of the row's mass and rounded to the nearest unit
+    below that, so the masses lie within ``V / 2`` units of the exact ones (``V`` is
+    ``vocab_size``; below ``2**-41`` of the row's mass for ``V <= 2**18``). The kept set is what
+    exact arithmetic keeps unless a prefix mass lies within that bound of the target; AIR's
+    float32 sums may keep different entries where a prefix mass lies within float32 rounding of
+    the target. A NaN entry is never kept. Every other call takes the AIR top-p kernels;
+    ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1`` (read on every call) forces them.
+
     See Also
     --------
     top_p_sampling_from_probs
     sampling_from_probs
     top_k_renorm_probs
     """
+    specialized = _top_p_renorm_probs_specialized(probs, top_p, is_deterministic)
+    if specialized is not None:
+        return specialized
     batch_size = probs.size(0)
     vocab_size = probs.size(1)
     # Workspace size for AIR Top-P radix algorithm.
@@ -2681,3 +3187,136 @@ def chain_speculative_sampling(
         offset,
     )
     return output_token_ids, output_accepted_token_num, output_emitted_draft_token_num
+
+
+@supported_compute_capability([90, 100, 103])
+def _check_softcap_sampling_from_logits(
+    logits: torch.Tensor,
+    temperature: torch.Tensor,
+    seed: Union[int, torch.Tensor],
+    softcap: float,
+    out: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+) -> bool:
+    """Common check of :func:`softcap_sampling_from_logits`: the compute capability gate
+    (this decorator) and the argument checks of the kernels, imported on first use."""
+    from .cute_dsl.softcap_sampling.checks import check_softcap_sampling_from_logits
+
+    return check_softcap_sampling_from_logits(logits, temperature, seed, softcap, out)
+
+
+@backend_requirement({}, common_check=_check_softcap_sampling_from_logits)
+@flashinfer_api(trace=softcap_sampling_from_logits_trace)
+def softcap_sampling_from_logits(
+    logits: torch.Tensor,
+    temperature: torch.Tensor,
+    seed: Union[int, torch.Tensor],
+    softcap: float,
+    *,
+    out: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    r"""Fused final-logit softcap, softmax statistics and Gumbel-max sampling of every row.
+
+    Built for diffusion-LM decoding (e.g. DiffusionGemma), which samples every canvas position
+    of every request each step and feeds the probabilities into a self-conditioning matmul.
+    For each row ``r`` of ``logits`` (``R`` rows, ``V`` columns), with
+    ``t = temperature[r // (R // temperature.numel())]``, ``inv = 1 / max(t, 1e-10)`` and all
+    math in FP32:
+
+    1. ``x = tanh(logits[r] / softcap) * softcap``.
+    2. ``argmax[r]``: the argmax of ``x``; ties go to the lowest index.
+    3. ``probs[r] = bf16(softmax(x * inv))``, rounded to BF16 once.
+    4. ``entropy[r]``: the entropy (in nats) of ``softmax(x * inv)``.
+    5. ``sample[r] = argmax(x * inv + g)``: a Gumbel-max draw from ``softmax(x * inv)``; ties
+       go to the lowest index, and for ``t == 0`` the noise is off, so
+       ``sample[r] == argmax[r]``.
+
+    ``inv`` is ``1 / t`` for every ``t >= 1e-10``; below that (including ``t == 0``, greedy)
+    all three outputs use ``t = 1e-10``, i.e. the limit distribution over the maxima of ``x``.
+
+    The Gumbel noise is ``g = -log(-log(max(u, 1e-20)))``, where ``u`` comes from
+    Philox4x32-10 with key ``(seed, 0)``. One Philox call serves four consecutive columns:
+    column ``c`` of row ``r`` uses output word ``(r * V + c) & 3`` of the call at counter
+    ``((r * V + c) >> 2, 0, 0, 0)`` (low word first). Each word is turned into a uniform the
+    way Triton's ``tl.uint_to_uniform_float`` does it. The stream is
+    ``tl.philox(seed, (r * V + c) >> 2, 0, 0, 0)``, so a Triton kernel draws the same samples.
+
+    There is no top-k / top-p filtering and no fallback: the API runs CuTe-DSL kernels for
+    compute capability 9.0, 10.0 and 10.3 and raises on any call they cannot serve. Callers
+    keep their own sampler for those.
+
+    Parameters
+    ----------
+    logits : torch.Tensor
+        BF16 ``[R, 262144]`` (the Gemma vocabulary), contiguous and 16-byte aligned, on a
+        compute capability 9.0, 10.0 or 10.3 device (H100 / H200, B200, B300), with
+        ``R <= 65535``.
+    temperature : torch.Tensor
+        Contiguous FP32 ``[N]`` with ``N`` dividing ``R``: rows ``[i * R / N, (i + 1) * R / N)``
+        use ``temperature[i]`` (``N = R`` gives one temperature per row). Values must be finite
+        and non-negative.
+    seed : Union[int, torch.Tensor]
+        Philox key: an ``int`` in ``[0, 2**32)``, or a contiguous 1-D int64 tensor on the
+        logits' device whose element 0 is read on the device (its low 32 bits are the key),
+        which makes a CUDA-graph replay draw fresh noise after the tensor is updated in place.
+    softcap : float
+        The softcap, in ``[2**-16, 64]`` (Gemma uses 30).
+    out : Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]
+        Preallocated contiguous ``(argmax int64 [R], sample int64 [R], entropy float32 [R],
+        probs bfloat16 [R, V])`` on the logits' device, ``probs`` 16-byte aligned, overlapping
+        neither each other nor the inputs. Allocated when ``None``.
+
+    Returns
+    -------
+    Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+        ``(argmax, sample, entropy, probs)``.
+
+    Raises
+    ------
+    BackendSupportedError
+        On a device other than compute capability 9.0, 10.0 or 10.3.
+    ValueError
+        On arguments outside the ones above.
+    RuntimeError
+        Without the ``nvidia-cutlass-dsl`` package, or when the kernels are not compiled yet
+        and the stream is capturing a CUDA graph. An int seed and a tensor seed use different
+        kernels, so before capturing, make one eager call with at least one row on each device,
+        with the seed form the capture will use (an int64 tensor seed if the graph takes one).
+
+    Notes
+    -----
+    The kernels use fast-math (``tanh.approx``, ``ex2.approx``, ``lg2.approx``) and
+    fixed-order reductions: their results are bitwise reproducible for the same inputs, row
+    count and device. Against an FP32 evaluation they agree to within two BF16 ulps per
+    probability (probabilities below ``2**-126`` flush to zero), about 5e-4 in entropy, and on
+    ``argmax`` / ``sample`` except at FP32 near-ties.
+
+    Results are not batch invariant: whether a row is reduced by a cooperative row group or
+    by a helper CTA depends on ``R`` and the SM count, so the same row can round differently
+    in batches of different sizes.
+
+    Launches run on the current CUDA stream without host synchronization and may be captured
+    in a CUDA graph. The main kernel is a cooperative launch of one 1024-thread CTA per SM (up
+    to ``8 * floor(#SMs / 8)`` CTAs) and exchanges row partials through a small workspace that
+    every launch leaves zeroed. Eager calls on one stream are ordered and share that stream's
+    workspace. Each call captured in a CUDA graph gets its own workspace from the graph's
+    memory pool, zeroed by a captured memset on every replay, so graphs captured on one stream
+    may be replayed in any order, or concurrently on different streams.
+
+    ``skip_check=True`` skips both the argument checks and the compute capability gate. The
+    caller must then guarantee a supported device and arguments the checks would accept. See
+    ``flashinfer/cute_dsl/softcap_sampling/README.md``.
+    """
+    from .cute_dsl.softcap_sampling import launch
+
+    rows, vocab = logits.shape
+    if out is None:
+        dev = logits.device
+        out = (
+            torch.empty(rows, dtype=torch.int64, device=dev),
+            torch.empty(rows, dtype=torch.int64, device=dev),
+            torch.empty(rows, dtype=torch.float32, device=dev),
+            torch.empty(rows, vocab, dtype=torch.bfloat16, device=dev),
+        )
+    if rows:
+        launch.run(logits, temperature, seed, float(softcap), *out)
+    return tuple(out)

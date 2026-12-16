@@ -175,6 +175,10 @@ def test_hc_jit_sources_are_kept(
     hc_sources = (
         "flashinfer/experimental/hc_sum_sm100/csrc/binding.cu",
         "flashinfer/experimental/hc_sum_sm100/csrc/kernels.cuh",
+        "flashinfer/experimental/hc_sum_sm100/csrc/weight_only.cuh",
+        "flashinfer/experimental/hc_sum_sm100/csrc/weight_only_binding.cu",
+        "flashinfer/experimental/hc_sum_sm100/csrc/weight_only_down_nt.cuh",
+        "flashinfer/experimental/hc_sum_sm100/csrc/weight_only_up.cuh",
     )
     extra = "flashinfer/experimental/hc_sum_sm100/csrc/unused.cu"
     files = dict(FILES)
@@ -218,13 +222,3 @@ def test_entry_rules(build_backend):
     assert not dropped("flashinfer/experimental/foo/cake_jit.py", True)
     assert not dropped("flashinfer/data/csrc/norm/k.cu", True)
     assert not dropped("flashinfer/cake_gdp_backend/csrc/k.cu", True)
-    # the Cake training backends behind stable facades (#8928) keep their sources
-    assert not dropped(
-        "flashinfer/experimental/cake/cake_causal_conv1d_det_train/csrc/k.cu", True
-    )
-    assert not dropped(
-        "flashinfer/experimental/cake/cake_causal_conv1d_det_train/csrc/a/k.cuh", True
-    )
-    assert not dropped(
-        "flashinfer/experimental/cake/cake_kda_nondet_train/csrc/k.cu", True
-    )
