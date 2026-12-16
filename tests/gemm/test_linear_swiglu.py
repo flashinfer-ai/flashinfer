@@ -97,10 +97,14 @@ def test_linear_swiglu_cudnn_matches_fp32_closer_than_unfused():
     assert err["cudnn"] < err["torch"], err
 
 
-def test_linear_swiglu_auto_prefers_cudnn_untuned():
-    x, w, _ = _inputs(32, 1024, 1536)
-    linear_swiglu(x, w)
-    expected = ["cudnn", "torch"] if _cudnn_ok() else ["torch"]
+@pytest.mark.parametrize("large", [False, True])
+def test_linear_swiglu_auto_order_untuned(large):
+    m = ls._UNTUNED_CUDNN_MIN_TOKENS if large else 32
+    x, w, _ = _inputs(m, 1024, 1536)
+    _check(linear_swiglu(x, w), _reference(x, w, None))
+    expected = ["torch"]
+    if _cudnn_ok():
+        expected = ["cudnn", "torch"] if large else ["torch", "cudnn"]
     assert linear_swiglu.suitable_auto_backends == expected
 
 
@@ -144,7 +148,7 @@ def test_linear_swiglu_runtime_decline_falls_back(monkeypatch):
         raise ls.cudnn.cudnnGraphNotSupportedError("declined for the test")
 
     monkeypatch.setattr(ls, "_build_cudnn_linear_swiglu_graph", declined)
-    x, w, _ = _inputs(16, 1024, 1536)
+    x, w, _ = _inputs(ls._UNTUNED_CUDNN_MIN_TOKENS, 1024, 1536)
     _check(linear_swiglu(x, w), _reference(x, w, None))
     with pytest.raises(ls.cudnn.cudnnGraphNotSupportedError):
         linear_swiglu(x, w, backend="cudnn")

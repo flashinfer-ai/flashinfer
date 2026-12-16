@@ -82,6 +82,10 @@ _CUDNN_MIN_BACKEND_VERSION = 91400
 
 _OUT_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
+# Untuned "auto" puts cuBLAS + silu_and_mul first below this many tokens: the
+# default cuDNN plan trails it there on B200 (PR #10986 has the table).
+_UNTUNED_CUDNN_MIN_TOKENS = 1024
+
 # inputs: x, w_gate_up, bias, out, workspace
 _LINEAR_SWIGLU_TUNING_CONFIG = TuningConfig(
     use_cuda_graph=True,
@@ -404,7 +408,7 @@ class _Impl:
     runner: Callable[[bool], TunableRunner]
 
 
-# Order is the untuned "auto" preference.
+# Order is the untuned "auto" preference from _UNTUNED_CUDNN_MIN_TOKENS up.
 _IMPLS: Dict[str, _Impl] = {
     "cudnn": _Impl(_cudnn_linear_swiglu_requirement, _cudnn_runner),
     "torch": _Impl(_torch_linear_swiglu_requirement, _torch_runner),
@@ -455,8 +459,12 @@ def _check_linear_swiglu_problem(
     return True
 
 
-def _heuristic_linear_swiglu(suitable_backends, *args, **kwargs):
-    return [name for name in _IMPLS if name in suitable_backends]
+def _heuristic_linear_swiglu(suitable_backends, x, *args, **kwargs):
+    names = [name for name in _IMPLS if name in suitable_backends]
+    if x.shape[0] < _UNTUNED_CUDNN_MIN_TOKENS and "torch" in names:
+        names.remove("torch")
+        names.insert(0, "torch")
+    return names
 
 
 @backend_requirement(
@@ -504,9 +512,10 @@ def linear_swiglu(
         ``"torch"`` runs the unfused reference: one cuBLAS GEMM to a bfloat16
         ``[M, 2I]`` tensor, then :func:`~flashinfer.activation.silu_and_mul`
         (any architecture).
-        ``"auto"`` (default) runs the first of ``cudnn``, ``torch`` that accepts
-        the call; under :func:`flashinfer.autotune` the accepting backends and
-        cuDNN's plans compete per M bucket. If the cuDNN graph is declined at
+        ``"auto"`` (default) runs ``cudnn`` from 1024 tokens up and ``torch``
+        below, falling back to the other when the first declines the call;
+        under :func:`flashinfer.autotune` the accepting backends and cuDNN's
+        plans compete per M bucket. If the cuDNN graph is declined at
         run time, ``"auto"`` runs ``"torch"`` instead, while ``"cudnn"`` raises.
 
     pdl: bool
@@ -561,7 +570,7 @@ def linear_swiglu(
     except Exception as exc:
         if backend != "auto" or not isinstance(runner, _CudnnLinearSwigluRunner):
             raise
-        fallback = names[names.index("cudnn") + 1 :]
+        fallback = [name for name in names if name != "cudnn"]
         if not fallback:
             raise
         logger.debug(
