@@ -1093,6 +1093,32 @@ def test_mm_fp4_cudnn_rejects_relaid_out_a_descale(use_nvfp4):
     )
 
 
+@pytest.mark.parametrize(
+    "make_a_scale, make_b_scale",
+    [
+        (lambda a_sf: a_sf, lambda b_sf: b_sf.T.contiguous().unsqueeze(0)),
+        (lambda a_sf: a_sf.T.contiguous().T.unsqueeze(0), lambda b_sf: b_sf.T),
+    ],
+    ids=["b_copy", "a_copy"],
+)
+@pytest.mark.parametrize("use_nvfp4", [False, True])
+def test_mm_fp4_cudnn_rejects_batch_of_one_scale_copy(
+    use_nvfp4, make_a_scale, make_b_scale
+):
+    """A 3-D scale tensor with a batch of one is checked as its 2-D matrix."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is required")
+    _expect_cudnn_scale_error(
+        128,
+        256,
+        512,
+        use_nvfp4,
+        make_b_scale=make_b_scale,
+        match="byte order",
+        make_a_scale=make_a_scale,
+    )
+
+
 @pytest.mark.parametrize("use_nvfp4", [False, True])
 def test_mm_fp4_cudnn_auto_declines_untransposed_b_descale(use_nvfp4):
     # With backend="auto" the cuDNN requirement returns False for a scale tensor
@@ -1155,6 +1181,8 @@ _BLOCK_SCALE_VIEWS = {
     "a_transposed_view": lambda a_sf, b_sf: (a_sf.T, b_sf.T),
     "a_reshaped_to_one_row": lambda a_sf, b_sf: (a_sf.reshape(1, -1), b_sf.T),
     "b_reshaped_to_one_row": lambda a_sf, b_sf: (a_sf, b_sf.reshape(1, -1)),
+    "a_batch_of_one": lambda a_sf, b_sf: (a_sf.unsqueeze(0), b_sf.T),
+    "b_batch_of_one": lambda a_sf, b_sf: (a_sf, b_sf.T.unsqueeze(0)),
 }
 _BLOCK_SCALE_TRANSPOSED_COPIES = {
     "b_contiguous_transpose": lambda a_sf, b_sf: (a_sf, b_sf.T.contiguous()),
@@ -1167,6 +1195,19 @@ _BLOCK_SCALE_TRANSPOSED_COPIES = {
         b_sf.T,
     ),
     "a_contiguous_transpose": lambda a_sf, b_sf: (a_sf.T.contiguous(), b_sf.T),
+    # a batch of one is checked as its matrix
+    "a_contiguous_transpose_batch_of_one": lambda a_sf, b_sf: (
+        a_sf.T.contiguous().unsqueeze(0),
+        b_sf.T,
+    ),
+    "b_contiguous_transpose_batch_of_one": lambda a_sf, b_sf: (
+        a_sf,
+        b_sf.T.contiguous().unsqueeze(0),
+    ),
+    "b_contiguous_transpose_transposed_back_batch_of_one": lambda a_sf, b_sf: (
+        a_sf,
+        b_sf.T.contiguous().T.unsqueeze(0),
+    ),
     # B is checked even when A's scales are passed flattened
     "b_contiguous_transpose_with_flat_a": lambda a_sf, b_sf: (
         a_sf.reshape(-1),
@@ -1443,8 +1484,7 @@ def test_mm_fp4_rejects_short_block_scales(backend, fp4_type, form):
 
 
 def test_mm_fp4_cudnn_rejects_short_3d_block_scales():
-    """cuDNN's shape check only looks at 2-D tensors and would let a short 3-D scale
-    tensor through. cuDNN would then read past its end and return wrong values
+    """cuDNN reads a short 3-D scale tensor past its end and returns wrong values
     with no error. _fp4_short_scale_problem, the storage check, rejects the tensor
     first."""
     if not torch.cuda.is_available():

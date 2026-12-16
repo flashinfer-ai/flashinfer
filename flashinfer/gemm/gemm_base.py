@@ -10615,10 +10615,10 @@ def _fp4_scale_byte_order_problem(
 ) -> Optional[str]:
     """Describe a 128x4 block-scale tensor that is a transposed copy of the quantizer output.
 
-    The CUTLASS, b12x and TRT-LLM backends, and CuTe DSL on SM100 (its SM12x path
-    checks shape and stride itself), read the scale tensors' bytes from the data
-    pointer in the order fp4 quantization writes them; shape and strides do not
-    change what they read. So any tensor over the quantizer's bytes gives the
+    The CUTLASS, b12x and TRT-LLM backends, and CuTe DSL on SM100, read the scale
+    tensors' bytes from the data pointer in the order fp4 quantization writes
+    them. Shape and strides do not change what they read. (The SM12x CuTe DSL path
+    checks shape and stride itself.) So any tensor over the quantizer's bytes gives the
     documented result: A's scales as returned, the transpose of B's, a view of
     either, or a reshape to another shape. A copy that holds the same values in a
     different byte order gives a wrong result. Shape and strides identify two such
@@ -10626,9 +10626,10 @@ def _fp4_scale_byte_order_problem(
     r)`` tensor (a contiguous copy of the transpose) and an ``(r, c)`` tensor with
     transposed strides (that copy transposed back). The quantizer output reshaped to
     ``(c, r)`` looks the same as the first copy and is rejected too. This check
-    looks only at 2-D shapes and strides; other layouts, 3-D tensors included,
-    are left to the backend. A's scales are checked only when ``a_is_128x4``;
-    TRT-LLM can take them in its 8x4 layout.
+    looks only at 2-D shapes and strides. A 3-D tensor with a batch of one is
+    checked as its 2-D matrix; other layouts are left to the backend. A's scales
+    are checked only when ``a_is_128x4``; TRT-LLM can take them in its 8x4
+    layout.
 
     The storage check ``_fp4_short_scale_check`` runs first. It rejects a scale
     tensor with fewer bytes behind its data pointer than the backend reads,
@@ -10656,15 +10657,22 @@ def _fp4_scale_byte_order_problem(
     )
     if short is not None:
         return short
+    # a backend reads a (1, r, c) tensor's bytes as it reads its (r, c) matrix
+    a_matrix = (
+        a_descale[0] if a_descale.dim() == 3 and a_descale.shape[0] == 1 else a_descale
+    )
+    b_matrix = (
+        b_descale[0] if b_descale.dim() == 3 and b_descale.shape[0] == 1 else b_descale
+    )
     problems = []
-    if a_is_128x4 and _fp4_transposed_copy(a_descale, sf_m, sf_k):
+    if a_is_128x4 and _fp4_transposed_copy(a_matrix, sf_m, sf_k):
         problems.append(
             "a_descale must hold the block scales in the order fp4 quantization of A "
             "writes them; pass them as returned. Got shape "
             f"{tuple(a_descale.shape)} with stride {tuple(a_descale.stride())}, the "
             "layout a transposed copy of the scales has."
         )
-    if _fp4_transposed_copy(b_descale, sf_n, sf_k):
+    if _fp4_transposed_copy(b_matrix, sf_n, sf_k):
         problems.append(
             "b_descale must hold the block scales in the order fp4 quantization of B "
             "writes them; pass the transpose of the (n, k // block_size) quantizer "
@@ -10736,9 +10744,10 @@ def _cudnn_gemm_fp4_requirement(
 
     # cuDNN reads the scale bytes at the data pointer as a 128x4 layout. A linear
     # 2-D array or a short 3-D tensor holds fewer bytes than that, so cuDNN reads
-    # past its end and gives wrong values with no error. cuDNN's 2-D shape check
-    # below cannot catch the 3-D case. The storage check _fp4_short_scale_problem
-    # runs before that shape check and catches the short 3-D tensor. It also
+    # past its end and gives wrong values with no error. The shape check below
+    # looks only at 2-D tensors and 3-D tensors with a batch of one. The storage
+    # check _fp4_short_scale_problem runs before it and catches a short tensor of
+    # any rank. It also
     # catches linear scales whose buffer holds fewer bytes than the 128x4
     # block-scale layout reads. At k = 512 a row holds 512 / 16 = 32 one-byte
     # scales. At m = 120 nvfp4_quantize's linear scales hold 120 x 32 = 3840
@@ -10758,21 +10767,33 @@ def _cudnn_gemm_fp4_requirement(
     # the transposed view of the quantizer's (n, k // block_size) output. The
     # untransposed B tensor (wrong shape) and a re-laid-out copy of either
     # (right shape, wrong byte order) are not rejected by cuDNN and give wrong
-    # results or fault the device. Each 2-D scale tensor is checked on its own.
+    # results or fault the device. Each 2-D scale tensor is checked on its own,
+    # and a 3-D tensor with a batch of one as its 2-D matrix: cuDNN builds the
+    # same descriptor for both.
     if a.dim() == 2:
         m, k, n = a.shape[0], a.shape[1] * 2, b.shape[1]
         sf_m, sf_n, sf_k = _calculate_block_scale_dims(m, n, k, block_size)
-        a_bad_shape = a_descale.dim() == 2 and tuple(a_descale.shape) != (sf_m, sf_k)
-        a_bad_order = (
-            a_descale.dim() == 2
-            and not a_bad_shape
-            and tuple(a_descale.stride()) != (sf_k, 1)
+        a_matrix = (
+            a_descale[0]
+            if a_descale.dim() == 3 and a_descale.shape[0] == 1
+            else a_descale
         )
-        b_bad_shape = b_descale.dim() == 2 and tuple(b_descale.shape) != (sf_k, sf_n)
+        b_matrix = (
+            b_descale[0]
+            if b_descale.dim() == 3 and b_descale.shape[0] == 1
+            else b_descale
+        )
+        a_bad_shape = a_matrix.dim() == 2 and tuple(a_matrix.shape) != (sf_m, sf_k)
+        a_bad_order = (
+            a_matrix.dim() == 2
+            and not a_bad_shape
+            and tuple(a_matrix.stride()) != (sf_k, 1)
+        )
+        b_bad_shape = b_matrix.dim() == 2 and tuple(b_matrix.shape) != (sf_k, sf_n)
         b_bad_order = (
-            b_descale.dim() == 2
+            b_matrix.dim() == 2
             and not b_bad_shape
-            and tuple(b_descale.stride()) != (1, sf_k)
+            and tuple(b_matrix.stride()) != (1, sf_k)
         )
         if a_bad_shape or a_bad_order or b_bad_shape or b_bad_order:
             if backend != "cudnn":
@@ -10792,7 +10813,7 @@ def _cudnn_gemm_fp4_requirement(
                     "cuDNN FP4 GEMM reads a_descale in the byte order that fp4 "
                     "quantization of A writes, so a_descale must be those scales "
                     f"as returned, with stride {(sf_k, 1)}; got stride "
-                    f"{tuple(a_descale.stride())}. Pass the quantized scales "
+                    f"{tuple(a_matrix.stride())}. Pass the quantized scales "
                     "unchanged, not a re-laid-out copy."
                 )
             if b_bad_order:
@@ -10800,7 +10821,7 @@ def _cudnn_gemm_fp4_requirement(
                     "cuDNN FP4 GEMM reads b_descale in the byte order that fp4 "
                     "quantization of B (n, k) writes, so b_descale must be the "
                     f"transposed view of those scales, with stride {(1, sf_k)}; got "
-                    f"stride {tuple(b_descale.stride())}. Pass the transpose of the "
+                    f"stride {tuple(b_matrix.stride())}. Pass the transpose of the "
                     "quantizer output as a view (that output's .T)."
                 )
             raise ValueError(" ".join(problems))
