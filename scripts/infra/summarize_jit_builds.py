@@ -24,11 +24,20 @@ def load_records(path: Path) -> list:
         for line in f:
             try:
                 record = json.loads(line)
-                # Logs written before timing events were added contain only builds.
-                if record.get("event", "build") == "build":
-                    records.append(record)
             except json.JSONDecodeError:
-                continue  # a process killed mid-write leaves a partial line
+                # A short append can leave a prefix without its newline. The
+                # writer emits flat objects with "event" first, so try only
+                # the last record boundary, never arbitrary braces in names.
+                start = line.rfind('{"event":', 1)
+                if start < 0:
+                    continue
+                try:
+                    record = json.loads(line[start:])
+                except json.JSONDecodeError:
+                    continue
+            # Logs written before timing events were added contain only builds.
+            if record.get("event", "build") == "build":
+                records.append(record)
     return records
 
 

@@ -504,6 +504,20 @@ def _load_summarizer():
 
 
 @pytest.mark.cpu_only
+def test_summary_recovers_build_after_short_event_write(tmp_path, monkeypatch):
+    log = tmp_path / "builds.jsonl"
+    monkeypatch.setenv("FLASHINFER_JIT_BUILD_LOG", str(log))
+    jit_core._record_jit_event("cubin_load", "cached", 0.1)
+    event = log.read_bytes()
+    log.unlink()
+    jit_core._record_jit_build("nvcc", "braces {in} name", 2.0)
+    build = log.read_bytes()
+    # A short append can stop at any byte, including just before the newline.
+    log.write_bytes(b"".join(event[:i] + build for i in range(len(event))))
+    assert _load_summarizer().load_records(log) == [json.loads(build)] * len(event)
+
+
+@pytest.mark.cpu_only
 def test_summary_totals_by_toolchain(tmp_path):
     log = tmp_path / "builds.jsonl"
     rows = [
