@@ -1070,20 +1070,35 @@ class ScatterChunks:
                     )
 
 
+def _store_scale_group(rows, dst, g):
+    """BlockScales: column group g's four 16-byte chunks (the lane's rows l + 32 j) into the scale blocks 4 g .. 4 g + 3
+    (plain Python: emits the stores where it is called)."""
+    for i in range(4):
+        r = cute.make_rmem_tensor((4,), Uint32)
+        for j in range(4):
+            r[j] = rows[j][i]
+        st_v4(dst + (4 * g + i) * 512, r.load().ir_value())
+
+
 class BlockScales:
     """Long batches with the gate/up as weight-major CTA pairs (``GroupedGemm`` w256): the routed rows' activation block
     scales in the 128x4 layout of each 128-row block (row r's scale word j at r / 128 * (K / 64 * 512) + j * 512 +
     r % 32 * 16 + r % 128 / 32 * 4, the MMA's scale layout), which the gate/up then copies per stage with one bulk copy
-    per block. CTA b takes row block b (blocks past the row count exit): thread (warp g, lane l) loads 16 bytes (scale
-    words 4 g .. 4 g + 3) of rows l + 32 j (j < 4) from the input by the rows' tokens (``ScatterChunks``' Int32 per row;
-    padding rows' stale tokens clamped into [0, tokens)) and stores the 16-byte chunks l of the scale blocks 4 g + w
-    (w < 4): each warp writes 4 x 512 contiguous bytes. (ScatterChunks writing this layout itself, per routed row four
-    bytes into each block, cost about 2% of the call.)"""
+    per block. CTA b takes row block b (blocks at or past the padded row count, ``count_ptr``, exit). The K / 256
+    column groups (16 bytes, scale words 4 g .. 4 g + 3, of each row) are spread over ``warps`` warps: warp w takes the
+    groups w, w + warps, ...; for each, lane l loads the group's 16 bytes of rows l + 32 j (j < 4) from the input by the
+    rows' tokens (``ScatterChunks``' Int32 per row; padding rows' stale tokens clamped into [0, tokens)) and stores the
+    16-byte chunks l of the scale blocks 4 g + i (i < 4), 4 x 512 contiguous bytes per group. A warp issues all its
+    loads before its stores. 16 warps: at H = 4096-8192 as fast as or faster than 8 or 32 (one group per warp, 32
+    warps at H = 8192, was 13% slower). ScatterChunks writing this layout itself, per routed row four bytes into each
+    block, made the call about 2% slower at the test shapes' CTA-pair batches."""
 
-    def __init__(self, k):
-        assert k % 256 == 0 and k // 256 <= 32, f"BlockScales: hidden {k}"
+    def __init__(self, k, warps=16):
+        assert k % 256 == 0, f"BlockScales: hidden {k}"
         self.k = k
-        self.threads = 32 * (k // 256)
+        self.groups = k // 256
+        self.warps = min(self.groups, warps)
+        self.threads = 32 * self.warps
 
     @cute.jit
     def __call__(
@@ -1109,16 +1124,19 @@ class BlockScales:
         sf_out: cute.Pointer,
         tokens: Int32,
     ):
-        K = self.k
+        K, G, W = self.k, self.groups, self.warps
+        NI = (
+            G + W - 1
+        ) // W  # groups per warp (the last round partial where W does not divide G)
         b, _, _ = cute.arch.block_idx()
         t, _, _ = cute.arch.thread_idx()
         lane = t % 32
-        g = t // 32
+        w0 = t // 32
         count = cute.arch.load(
             cute.make_ptr(Int32, count_ptr.toint(), GMEM, assumed_align=4), Int32
         )
-        if b < count:
-            vals = []
+        if b * 128 < count:
+            srcs = []
             for j in cutlass.range_constexpr(4):
                 tok = cute.arch.load(
                     cute.make_ptr(
@@ -1130,18 +1148,23 @@ class BlockScales:
                     Int32,
                 )
                 tok = cutlass.max(cutlass.min(tok, tokens - 1), Int32(0))
-                v = cute.TensorSSA(
-                    ld_v4(sf_in.toint() + Int64(tok) * (K // 16) + g * 16), (4,), Uint32
-                )
-                vals.append([v[e] for e in range(4)])
-            for w in cutlass.range_constexpr(4):
-                r = cute.make_rmem_tensor((4,), Uint32)
+                srcs.append(sf_in.toint() + Int64(tok) * (K // 16))
+            vals = []
+            for it in cutlass.range_constexpr(NI):
+                # (a partial round reloads the last group: the same bytes, stored below only by its own warp)
+                g = w0 + W * it
+                if cutlass.const_expr(G % W != 0 and it == NI - 1):
+                    g = cutlass.min(g, Int32(G - 1))
+                row = []
                 for j in cutlass.range_constexpr(4):
-                    r[j] = vals[j][w]
-                st_v4(
-                    sf_out.toint()
-                    + Int64(b) * (K // 64 * 512)
-                    + (4 * g + w) * 512
-                    + lane * 16,
-                    r.load().ir_value(),
-                )
+                    v = cute.TensorSSA(ld_v4(srcs[j] + g * 16), (4,), Uint32)
+                    row.append([v[e] for e in range(4)])
+                vals.append(row)
+            for it in cutlass.range_constexpr(NI):
+                g = w0 + W * it
+                dst = sf_out.toint() + Int64(b) * (K // 64 * 512) + lane * 16
+                if cutlass.const_expr(G % W != 0 and it == NI - 1):
+                    if g < G:
+                        _store_scale_group(vals[it], dst, g)
+                else:
+                    _store_scale_group(vals[it], dst, g)
