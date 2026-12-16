@@ -59,7 +59,7 @@ def _run(activation, tokens, *, h, i, w2_group, a4, block=8):
         num_experts=e,
         activation=activation,
         group_size=128,
-        activation_mode="a4",
+        row_planes=True,
         w2_group_size=w2_group,
     )
     buffers = make_w4a16_packed_buffers(

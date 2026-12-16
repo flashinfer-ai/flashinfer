@@ -82,7 +82,7 @@ def _check_fused_case(activation, tokens, *, i, w2_group, block=8):
         num_experts=e,
         activation=activation,
         group_size=128,
-        activation_mode="a4",
+        row_planes=True,
         w2_group_size=w2_group,
     )
     buffers = make_w4a16_packed_buffers(
@@ -180,7 +180,7 @@ def test_single_token_a4_runs_on_the_launch_stream_in_preallocated_ids():
         num_experts=e,
         activation="relu2",
         group_size=128,
-        activation_mode="a4",
+        row_planes=True,
     )
     x = (torch.randn(1, h, device=device) * 0.125).bfloat16()
     ids = torch.tensor([[2, e, 0]], device=device, dtype=torch.int32)  # e: dropped

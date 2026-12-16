@@ -50,14 +50,14 @@ def _rows_format(group):
 
 
 @pytest.mark.parametrize("group", [16, 32])
-def test_p1_plans_admit_small_groups_and_reject_a16_mode(group):
+def test_p1_plans_admit_small_groups_in_both_modes(group):
     pytest.importorskip("cuda.bindings")  # b12x.moe.fused_moe imports the CUDA driver
     plan = _plan((2, 256, 256), "relu2", group, cutoff=8)._impl
     assert plan.w4a16_scale_format == _rows_format(group)
     # Gated I % 128 == 64 (Gemma 4 I 704 class) is admitted.
     _plan((2, 256, 192), "gelu_tanh", group)
-    with pytest.raises(ValueError, match="A4 mode"):
-        _plan((2, 256, 256), "relu2", group, mode="a16")
+    a16 = _plan((2, 256, 256), "relu2", group, mode="a16")._impl
+    assert a16.w4a16_scale_format == _rows_format(group)
 
 
 @pytest.mark.parametrize("group", [16, 32])

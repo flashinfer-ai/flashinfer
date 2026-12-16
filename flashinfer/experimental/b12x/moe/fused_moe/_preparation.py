@@ -250,6 +250,10 @@ def _weight_payload(experts: PreparedExperts) -> dict[str, object]:
     w4a16_layout = (
         plan.required_weight_layout("w4a16") if "w4a16" in plan.quant_modes else None
     )
+    # PRQ2_COMPACT covers both paired and native rows. Preserve the
+    # caller's packing choice when the compiler reconstructs the plan.
+    if plan.source_format == "prq2":
+        w4a16_layout = experts.plan.prepared_format.packing
     return {
         "quant_modes": tuple(plan.quant_modes),
         "source_format": plan.source_format,

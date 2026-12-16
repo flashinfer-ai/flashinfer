@@ -55,11 +55,17 @@ def test_a16_only_plan_keeps_the_paired_format(group):
     assert plan.w4a16_scale_format == f"prq2_g{group}"
 
 
-def test_g256_requires_a4_mode():
-    with pytest.raises(ValueError, match="A4 mode"):
-        plan_moe_weight_preparation(
-            _spec("w4a16", 256), num_experts=2, hidden_size=256, intermediate_size=256
-        )
+@pytest.mark.parametrize("codec", ["p1", "p2", "p3"])
+def test_g256_a16_uses_row_planes(codec):
+    plan = plan_moe_weight_preparation(
+        _spec("w4a16", 256),
+        num_experts=2,
+        hidden_size=256,
+        intermediate_size=256,
+        prq_codec=codec,
+    )
+    assert plan.quant_modes == {"w4a16"}
+    assert plan.w4a16_scale_format == f"prq{codec[1]}_r256"
 
 
 def test_gated_a4_small_groups_admit_i_64_but_relu2_keeps_i_128():

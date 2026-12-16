@@ -54,16 +54,9 @@ def test_p1_plans_select_prq1_r128(monkeypatch):
     assert plan.prq_codec == "p1"
 
 
-@pytest.mark.parametrize(
-    "kwargs,match",
-    [
-        (dict(mode="a16"), "A4 mode"),
-        (dict(group=256), "divisible by 256"),
-    ],
-)
-def test_p1_rejects_unsupported_plans(kwargs, match):
-    with pytest.raises(ValueError, match=match):
-        _plan(0, (2, 128, 256), **kwargs)
+def test_p1_rejects_incomplete_g256():
+    with pytest.raises(ValueError, match="divisible by 256"):
+        _plan(0, (2, 128, 256), group=256)
 
 
 def _decoded_p1(seeds, scales, book=None):
@@ -454,7 +447,7 @@ def test_direct_p1_preparation_resolves_an_omitted_codebook(monkeypatch):
         intermediate_size=i,
         num_experts=e,
         activation="relu2",
-        activation_mode="a4",
+        row_planes=True,
         codec="p1",
     )
     monkeypatch.setenv("B12X_PRQ1_PRNG", "lcg64")

@@ -329,7 +329,7 @@ def test_gated_a16_on_the_a4_planes_meets_the_bf16_bound(activation):
             assert delta > 0.05, f"GELU-tanh output is close to SiLU: {delta.item()}"
 
 
-def test_fc2_g64_plans_admit_i_704_on_the_a4_planes_only():
+def test_fc2_g64_plans_admit_i_704_in_both_modes():
     geometry = (4, 2816, 704)
     for cutoff in (0, 128):
         plan = _plan(
@@ -346,8 +346,8 @@ def test_fc2_g64_plans_admit_i_704_on_the_a4_planes_only():
     # The I % 128 == 64 tail runs for gated FC1 only: ReLU2 keeps I % 128.
     with pytest.raises(ValueError, match="divisible by 128"):
         _plan(0, geometry=(4, 256, 192), nonlinearity="relu2", w2_group=64)
-    with pytest.raises(ValueError, match="A4 mode"):
-        _plan(0, mode="a16", geometry=geometry, nonlinearity="gelu_tanh", w2_group=64)
+    a16 = _plan(0, mode="a16", geometry=geometry, nonlinearity="gelu_tanh", w2_group=64)
+    assert a16._impl.w4a16_scale_format == "prq2_r128_w2g64"
     # I = 64: one FC2 scale group, the same bytes as G128.
     with pytest.raises(ValueError, match="I >= 128"):
         _plan(0, geometry=(4, 256, 64), nonlinearity="gelu_tanh", w2_group=64)

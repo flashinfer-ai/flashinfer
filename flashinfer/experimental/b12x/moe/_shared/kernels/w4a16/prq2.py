@@ -99,7 +99,7 @@ def prepare_prq2_moe_weights(
     activation: str,
     group_size: int = 128,
     w13_layout: str = "w13",
-    activation_mode: str = "a16",
+    row_planes: bool = False,
     w2_group_size: int | None = None,
     codec: str = "p2",
     p1_codebook: str | None = None,
@@ -108,27 +108,10 @@ def prepare_prq2_moe_weights(
 ) -> PreparedW4A16MoeWeights:
     """Prepare PRQ2 experts without expanding the weight matrices.
 
-    ReLU2 experts use w13/w31 source order. Gated SiLU and GELU-tanh experts use
-    up-first FC1 rows ``[up, gate]`` (``w13``), seeds uint8 [E,2I,H/4]. A4 keeps those rows
-    in place (the W2A16 kernel rotates them); the A16 paired copy is gate-first.
-    ``w2_group_size`` 64 (A4 only, with G128) gives FC2 one scale per 64 weights
-    and admits I divisible by 64 (scale format prq2_r128_w2g64).
-    Seeds are uint8 bytes of the little-endian seed words (P2 uint8[E,N,K/4]).
-    ``codec`` "p1" (PRQ1, b12x._lib.prq_codec.P1) takes seeds uint8[E,N,K/8]
-    (one seed per 16 weights, seed codebook ``p1_codebook``: dual32, lcg64 or
-    knuth64; None = the default codebook, prq_codec.p1_default_codebook), A4 planes, FC1 G128 (scale format prq1_r128[_w2g64] for dual32,
-    prq1_<codebook>_r128[_w2g64] otherwise) or G32/G16 (below); its planes are
-    kept as int16 views.
-    ``codec`` "p3" (PRQ3, b12x._lib.prq_codec.P3) takes packed 12-bit seeds
-    uint8[E,N,3K/8] (pack_p3_seeds: 8 seeds in 12 bytes per 32 weights), A4
-    planes, FC1 G128 (scale format prq3_r128[_w2g64]); planes stay int32 and
-    are told apart from P2 by their seed columns (3K/32, not K/16).
-    All three codecs support row-major G16/G32/G64/G128/G256 scales, shared by
-    the A4 and A16 execution paths.
-    A4 planes take I % 64 with every FC2 group: G128 FC2 rows with I % 128 == 64
-    have a partial last group (scales [E,H,ceil(I/128)]) and run only in the fused
-    W4A16 loop. H stays % 128 (it is also the FC2 N of the 128-wide A4 tiles).
-    The A16 paired planes keep H/I % 128.
+    Native rows keep the source order, including up-first gated FC1 rows.
+    All codecs support this layout for A16 and A4. Gated FC2 admits K64 tails.
+    Only P2 with matching groups up to G128 supports paired rows. This layout
+    uses gate-first order and requires H and I divisible by 128.
     ``w13_weight_scale_2`` / ``w2_weight_scale_2``: optional FP32 weight scale_2,
     ``[E]`` or one value, that become the per-expert global scales (None: 1).
     """
@@ -137,8 +120,8 @@ def prepare_prq2_moe_weights(
     p1 = codec == "p1"
     if p1 and p1_codebook is None:
         p1_codebook = p1_default_codebook()
-    if codec != "p2" and activation_mode != "a4":
-        raise ValueError(f"PRQ codec {codec!r} requires A4 row planes")
+    if codec != "p2" and not row_planes:
+        raise ValueError(f"PRQ codec {codec!r} requires row planes")
     nc = PRQ_CODECS[codec]
     gated = activation in {"silu", "gelu_tanh"}
     if (
@@ -152,14 +135,14 @@ def prepare_prq2_moe_weights(
         )
     w2_group_size = group_size if w2_group_size is None else w2_group_size
     if w2_group_size != group_size and (
-        (group_size, w2_group_size) != (128, 64) or activation_mode != "a4"
+        (group_size, w2_group_size) != (128, 64) or not row_planes
     ):
-        raise ValueError("PRQ2 FC2 G64 requires A4 planes with FC1 G128")
+        raise ValueError("PRQ2 FC2 G64 requires row planes with FC1 G128")
     if (
         min(hidden_size, intermediate_size, num_experts) <= 0
         or hidden_size % 128
-        # Gated A4 admits I % 64 (FC1 N = 2I); ReLU2 FC1 N = I needs 128-row tiles.
-        or intermediate_size % (64 if activation_mode == "a4" and gated else 128)
+        # Gated row packing admits I % 64 (FC1 N = 2I); ReLU2 FC1 N = I needs 128-row tiles.
+        or intermediate_size % (64 if row_planes and gated else 128)
     ):
         raise ValueError(
             "PRQ2 fused MoE requires positive geometry and H/I divisible by 128"
@@ -189,9 +172,7 @@ def prepare_prq2_moe_weights(
     word = torch.int32 if codec == "p3" else torch.uint16
     # A non-contiguous or unaligned byte tensor gets one dense, aligned copy.
     w13_seeds, w2_seeds = (seed_words(s, word) for s in (w13_seeds, w2_seeds))
-    if activation_mode not in {"a16", "a4"}:
-        raise ValueError("PRQ2 activation_mode must be a16 or a4")
-    if activation_mode == "a4":
+    if row_planes:
         _validate_prq2_matrix(w13_seeds, w13_scales, group_size=group_size, codec=codec)
         _validate_prq2_matrix(
             w2_seeds, w2_scales, group_size=w2_group_size, k_alignment=64, codec=codec
@@ -208,7 +189,7 @@ def prepare_prq2_moe_weights(
         s2 = _aligned_prq2_a4_plane(w2_scales).view(torch.uint8)
     else:
         if gated:
-            # A16 is P2 only, so the seeds are uint16 words here;
+            # Paired packing is P2 only, so the seeds are uint16 words here;
             # pack_prq2_matrix checks shapes and values of the reordered rows.
             scale_cols = (hidden_size + group_size - 1) // group_size
             if w13_scales.dtype != torch.float8_e4m3fn or tuple(w13_scales.shape) != (
@@ -226,7 +207,7 @@ def prepare_prq2_moe_weights(
             )
         q13, s13 = pack_prq2_matrix(w13_seeds, w13_scales, group_size=group_size)
         q2, s2 = pack_prq2_matrix(w2_seeds, w2_scales, group_size=group_size)
-    if activation_mode == "a16":
+    if not row_planes:
         scale_format = f"prq2_g{group_size}"
     elif p1:
         scale_format = p1_rows_scale_format(
@@ -255,6 +236,5 @@ def prepare_prq2_moe_weights(
         source_format="prq2",
         w13_layout="packed",
         weight_layout="prq2",
-        # A4 planes stay row-major; A16 M1 reads them in place (prq2_r128).
         scale_format=scale_format,
     )

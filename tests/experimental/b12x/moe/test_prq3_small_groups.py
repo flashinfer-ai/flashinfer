@@ -69,11 +69,8 @@ def test_p3_public_plan_admits_small_groups_with_an_a16_cutoff(group):
     assert plan.w4a16_scale_format == f"prq3_r{group}" and plan.prq_codec == "p3"
     gemma = _public_plan(group, "gelu_tanh", (2, 2816, 704))._impl
     assert gemma.w4a16_scale_format == f"prq3_r{group}"
-
-
-def test_p3_small_group_requires_a4_mode():
-    with pytest.raises(ValueError, match="A4 mode"):
-        _public_plan(group=32, mode="a16", cutoff=0)
+    a16 = _public_plan(group=group, mode="a16", cutoff=0)._impl
+    assert a16.w4a16_scale_format == f"prq3_r{group}"
 
 
 # --- staged phases: copy, ring and decode model -------------------------------------

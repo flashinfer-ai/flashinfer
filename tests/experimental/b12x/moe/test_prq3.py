@@ -55,13 +55,9 @@ def test_p3_plans_select_prq3_r128():
     assert g64.w4a16_scale_format == "prq3_r128_w2g64"
 
 
-@pytest.mark.parametrize(
-    "kwargs,match",
-    [(dict(mode="a16"), "A4 mode"), (dict(group=256), "divisible by 256")],
-)
-def test_p3_rejects_unsupported_plans(kwargs, match):
-    with pytest.raises(ValueError, match=match):
-        _plan(0, (2, 128, 256), **kwargs)
+def test_p3_rejects_incomplete_g256():
+    with pytest.raises(ValueError, match="divisible by 256"):
+        _plan(0, (2, 128, 256), group=256)
 
 
 def _random_p3(e, n13, h, i, gen, device, w2_group=128):

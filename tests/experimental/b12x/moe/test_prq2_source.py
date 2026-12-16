@@ -79,7 +79,7 @@ def test_group_changes_plan_identity_and_is_not_applied_to_other_formats():
     "activation,dtype", [("situ", "bfloat16"), ("relu2", "float16")]
 )
 def test_unsupported_arithmetic_is_rejected(activation, dtype):
-    with pytest.raises(ValueError, match="BF16 A16"):
+    with pytest.raises(ValueError, match="BF16"):
         plan_moe_weight_preparation(
             _spec(activation=activation, dtype=dtype),
             num_experts=2,
@@ -156,12 +156,18 @@ def test_public_execution_preserves_scale_group(group, tokens, monkeypatch):
     _check_public_execution(group, tokens, monkeypatch)
 
 
+@pytest.mark.usefixtures("ieee_fp32_matmul")
+def test_a16_native_rows_survive_launch_planning(monkeypatch):
+    _check_public_execution(128, 1, monkeypatch, packing="source_native")
+
+
 def _check_public_execution(
     group,
     tokens,
     monkeypatch,
     *,
     config=None,
+    packing=None,
     geometry=(4, 256, 384, 2),
     distinct_routes=False,
 ):
@@ -180,6 +186,7 @@ def _check_public_execution(
     up_seed, up_scale = [x.to(device) for x in raw_weights(e, i, h, group)]
     down_seed, down_scale = [x.to(device) for x in raw_weights(e, h, i, group)]
     weight_plan = moe.plan_weights(
+        constraints=moe.WeightPlanConstraints(required_packing=packing),
         source=moe.PackedSource(format="prq2", prq2_group_size=group),
         activation=moe.ActivationSpec(
             mode="a16", nonlinearity="relu2", io_dtype=torch.bfloat16
@@ -241,7 +248,8 @@ def _check_public_execution(
         session.prepare((request,))
         state = require_prepared(request.plan, "moe.decode")
         state = state.variants[tokens] if hasattr(state, "variants") else state
-        assert state.scratch.caps.w4a16_scale_format == f"prq2_g{group}"
+        expected_format = f"prq2_r{group}" if packing else f"prq2_g{group}"
+        assert state.scratch.caps.w4a16_scale_format == expected_format
         if config is not None:
             assert state.config.to_dict() == config.to_dict()
         scratch = allocate(state)
@@ -294,13 +302,14 @@ def test_public_plan_rejects_activation_quantization(mode):
         )
 
 
-def test_a16_only_small_groups_need_i_divisible_by_128():
+def test_only_paired_small_groups_need_i_divisible_by_128():
     """Pure A16 G32/G16 plans use paired planes (I % 128); I % 64 is for row planes."""
     from b12x.moe import fused_moe as moe
 
-    def plan(mode, i):
+    def plan(mode, i, packing=None):
         return moe.plan_weights(
             source=moe.PackedSource(format="prq2", prq2_group_size=32),
+            constraints=moe.WeightPlanConstraints(required_packing=packing),
             activation=moe.ActivationSpec(
                 mode=mode, nonlinearity="silu", io_dtype=torch.bfloat16
             ),
@@ -312,6 +321,7 @@ def test_a16_only_small_groups_need_i_divisible_by_128():
     with pytest.raises(ValueError, match="divisible by 128"):
         plan("a16", 192)
     plan("a16", 256)
+    assert plan("a16", 192, "source_native")._impl.w4a16_scale_format == "prq2_r32"
     plan("a4", 192)  # A4 row planes take I % 64 (gated)
 
 

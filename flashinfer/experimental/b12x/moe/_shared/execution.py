@@ -598,9 +598,10 @@ class MoEWeightPreparationPlan:
             return None
         if self.w4a16_compressed_scales:
             return "e4m3_k16_csf"
-        if self.specs[0].source_format == "prq2" and "nvfp4" in self.quant_modes:
-            # A4 plans (with or without an A16 cutoff) use the row-major A4
-            # planes; the A16 route reads them too (no paired-row copy).
+        if (
+            self.specs[0].source_format == "prq2"
+            and PreparedWeightLayout.SOURCE_NATIVE in self.weight_layouts
+        ):
             w2g64 = self.specs[0].source_weight_scale is ScaleEncoding.PRQ2_G128_W2G64
             encoding = self.specs[0].source_weight_scale.value
             group = 128 if w2g64 else int(encoding.removeprefix("prq2_g"))
@@ -845,6 +846,7 @@ def plan_moe_weight_preparation(
     hidden_size: int,
     intermediate_size: int,
     w4a16_layout: PreparedWeightLayout | str | None = None,
+    prq_codec: str = "p2",
     trellis_bits: int | None = None,
     trellis_tile_config: tuple[int, int, int, int] | None = None,
     intermediate_hadamard: bool | None = None,
@@ -917,19 +919,22 @@ def plan_moe_weight_preparation(
     source_recipe_selected = source_format != "prq2" and bool(
         {"nvfp4", "w4a8_nvfp4"} & {spec.quant_mode for spec in normalized_specs}
     )
-    # The A16 route of a PRQ2 A4 plan reads the A4 row planes (I % 64 suffices).
-    prq2_row_planes = source_format == "prq2" and any(
-        spec.quant_mode == "nvfp4" for spec in normalized_specs
+    # Only uniform P2 through G128 supports paired rows. Native rows can
+    # share the same seed and scale storage across A16 and A4 plans.
+    prq2_row_planes = source_format == "prq2" and (
+        prq_codec != "p2"
+        or requested_w4a16_layout is PreparedWeightLayout.SOURCE_NATIVE
+        or normalized_specs[0].source_weight_scale
+        in {ScaleEncoding.PRQ2_G256, ScaleEncoding.PRQ2_G128_W2G64}
+        or any(spec.quant_mode == "nvfp4" for spec in normalized_specs)
     )
     for spec in normalized_specs:
         if spec.source_format != source_format:
             raise ValueError("all preparation specs must share one source format")
         if spec.source_weight_scale is ScaleEncoding.PRQ2_G256:
-            if not prq2_row_planes:
-                raise ValueError("PRQ G256 requires A4 mode with optional A16 decode")
             if hidden_size % 256 or intermediate_size % 256:
                 raise ValueError("PRQ G256 requires H and I divisible by 256")
-        if spec.quant_mode == "nvfp4" and source_format == "prq2":
+        if spec.quant_mode in {"nvfp4", "w4a16"} and source_format == "prq2":
             if (
                 spec.io_dtype != "bfloat16"
                 or spec.activation not in {"relu2", "silu", "gelu_tanh"}
@@ -944,18 +949,15 @@ def plan_moe_weight_preparation(
                 }
             ):
                 raise ValueError(
-                    "PRQ2 A4 requires BF16 I/O, ReLU², SiLU, or GELU-tanh, and a supported PRQ scale group"
+                    "PRQ2 requires BF16 I/O, ReLU², SiLU, or GELU-tanh, and a supported PRQ scale group"
                 )
-            # The A4 paths run the I % 128 == 64 tail only for gated FC1 (the
-            # fused loop has no N-tile tail; the dynamic kernel takes the tail
-            # for gated activations only), so ReLU2 keeps I % 128.
-            k2_alignment = 128 if spec.activation == "relu2" else 64
+            k2_alignment = 64 if prq2_row_planes and spec.activation != "relu2" else 128
             if (
                 hidden_size % _prq2_h_alignment(spec)
                 or intermediate_size % k2_alignment
             ):
                 raise ValueError(
-                    "PRQ2 A4 requires H divisible by 128 and I by 64 (FC2 G64: H by 256; ReLU2: I divisible by 128)"
+                    "PRQ2 requires H/I divisible by 128 (gated row planes: I by 64; FC2 G64: H by 256)"
                 )
             # At I = 64 the G64 and G128 FC2 scales have the same single group, so
             # the dynamic launch cannot tell FC2 G64 from G128.
@@ -969,9 +971,21 @@ def plan_moe_weight_preparation(
                 and intermediate_size < 128
             ):
                 raise ValueError("PRQ2 FC2 scale groups 64, 32 and 16 require I >= 128")
+            if requested_w4a16_layout not in {
+                None,
+                PreparedWeightLayout.PRQ2_COMPACT,
+                PreparedWeightLayout.SOURCE_NATIVE,
+            }:
+                raise ValueError("PRQ2 requires prq2_compact or source_native packing")
             transforms.add(WeightPreparationTransform.W4A16_PRQ2)
             weight_layouts.add(PreparedWeightLayout.PRQ2_COMPACT)
-            scale_layouts.add(PreparedScaleLayout.RUNTIME_ALPHA)
+            if prq2_row_planes:
+                weight_layouts.add(PreparedWeightLayout.SOURCE_NATIVE)
+            scale_layouts.add(
+                PreparedScaleLayout.RUNTIME_ALPHA
+                if spec.quant_mode == "nvfp4"
+                else PreparedScaleLayout.MMA_PACKED
+            )
             continue
         if spec.quant_mode in {"nvfp4", "w4a8_nvfp4"}:
             transforms.add(WeightPreparationTransform.RUNTIME_ALPHAS)
@@ -1081,34 +1095,6 @@ def plan_moe_weight_preparation(
             )
             continue
         if spec.quant_mode == "w4a16":
-            if source_format == "prq2":
-                if spec.io_dtype != "bfloat16" or spec.activation not in {
-                    "relu2",
-                    "silu",
-                    "gelu_tanh",
-                }:
-                    raise ValueError(
-                        "PRQ2 requires BF16 A16 with ReLU², SiLU, or GELU-tanh"
-                    )
-                # Paired A16 weights need K128. A4 row planes also support K64 tails.
-                k2_alignment = 64 if prq2_row_planes else 128
-                if (
-                    hidden_size % _prq2_h_alignment(spec)
-                    or intermediate_size % k2_alignment
-                ):
-                    raise ValueError(
-                        "PRQ2 requires H/I divisible by 128 (A4 row planes and their "
-                        "A16 route: I by 64; FC2 G64: H by 256)"
-                    )
-                if requested_w4a16_layout not in {
-                    None,
-                    PreparedWeightLayout.PRQ2_COMPACT,
-                }:
-                    raise ValueError("PRQ2 requires prq2_compact packing")
-                transforms.add(WeightPreparationTransform.W4A16_PRQ2)
-                weight_layouts.add(PreparedWeightLayout.PRQ2_COMPACT)
-                scale_layouts.add(PreparedScaleLayout.MMA_PACKED)
-                continue
             if source_format in BLOCK_CODECS:
                 if spec.io_dtype != "bfloat16" or spec.activation not in {
                     "silu",
@@ -1236,6 +1222,7 @@ def plan_moe_weight_preparation(
         intermediate_hadamard = False
     return MoEWeightPreparationPlan(
         specs=normalized_specs,
+        prq_codec=prq_codec,
         num_experts=num_experts,
         hidden_size=hidden_size,
         intermediate_size=intermediate_size,

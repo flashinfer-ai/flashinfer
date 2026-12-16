@@ -310,17 +310,6 @@ def plan_weights(
                 "PRQ2 requires explicit A16/A4 with BF16 I/O and ReLU², or SiLU/GELU-tanh "
                 "with up-first (w13) FC1 rows"
             )
-        if (
-            source.format.value == "prq2"
-            and activation.mode is not ActivationMode.A4
-            and (
-                source.prq_codec in ("p1", "p3")
-                or source.prq2_w2_group_size != source.prq2_group_size
-            )
-        ):
-            raise ValueError(
-                "PRQ1, PRQ3 and mixed G128/G64 require A4 mode with optional A16 decode"
-            )
         automatic = activation.mode is ActivationMode.AUTO
         if activation.a16_max_tokens and (
             source.format.value not in {"modelopt_nvfp4", "prq2"}
