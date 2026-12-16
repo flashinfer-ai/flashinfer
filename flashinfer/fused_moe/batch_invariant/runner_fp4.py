@@ -341,8 +341,9 @@ class BatchInvariantFp4Runner(MoERunner):
 
     def _check_support(self) -> None:
         from ...batch_invariant.support import compute_capability
+        from .static_support import check_static_support
 
-        S.check_static_support(
+        check_static_support(
             "fp4", arch=None, config=self.config, intermediate=self._intermediate
         )
         super()._check_support()
@@ -350,7 +351,7 @@ class BatchInvariantFp4Runner(MoERunner):
         check_device(self.device, cls, MOE_FP4_ARCHS)
         if pair.mixed:
             cc = compute_capability(self.device)
-            S.check_static_support(
+            check_static_support(
                 "fp4",
                 cc[0] * 10 + cc[1],
                 cfg,

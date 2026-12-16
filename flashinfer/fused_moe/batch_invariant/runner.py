@@ -333,7 +333,7 @@ class BatchInvariantMoeRunnerBase(MoERunner):
         """The class's rules beyond the shared ones (none for the bf16 classes)."""
 
     def _check_support(self) -> None:
-        from .spec import check_static_support
+        from .static_support import check_static_support
 
         if self.config.quant.pair not in self.supported_quant_variants:
             MoERunner._check_support(self)

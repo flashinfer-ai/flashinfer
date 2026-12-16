@@ -3994,7 +3994,7 @@ class BatchInvariantBf16Config:
         cls, arch: int, config: Optional["MoEConfig"] = None
     ) -> Optional[str]:
         """Return a reason string if ``(arch, config)`` is statically unsupported on CPU, else ``None``."""
-        from .batch_invariant.spec import unsupported_reason
+        from .batch_invariant.static_support import unsupported_reason
 
         return unsupported_reason("bf16", arch, config)
 
@@ -4149,7 +4149,7 @@ class BatchInvariantFp8BlockConfig:
         cls, arch: int, config: Optional["MoEConfig"] = None
     ) -> Optional[str]:
         """Return a reason string if ``(arch, config)`` is statically unsupported on CPU, else ``None``."""
-        from .batch_invariant.spec import unsupported_reason
+        from .batch_invariant.static_support import unsupported_reason
 
         return unsupported_reason("fp8_block", arch, config)
 
@@ -4370,7 +4370,7 @@ class BatchInvariantFp8PerTensorConfig:
         cls, arch: int, config: Optional["MoEConfig"] = None
     ) -> Optional[str]:
         """Return a reason string if ``(arch, config)`` is statically unsupported on CPU, else ``None``."""
-        from .batch_invariant.spec import unsupported_reason
+        from .batch_invariant.static_support import unsupported_reason
 
         return unsupported_reason("fp8_per_tensor", arch, config)
 
@@ -4670,7 +4670,7 @@ class BatchInvariantFp4Config:
         When called on an instance (e.g. ``BatchInvariantFp4Config(intermediate="static").unsupported_reason(...)``),
         defaults ``intermediate`` to ``self.intermediate``.
         """
-        from .batch_invariant.spec import unsupported_reason
+        from .batch_invariant.static_support import unsupported_reason
 
         if intermediate is None and isinstance(cls_or_self, BatchInvariantFp4Config):
             intermediate = cls_or_self.intermediate
@@ -4918,7 +4918,7 @@ class BatchInvariantW4A16Config:
         cls, arch: int, config: Optional["MoEConfig"] = None
     ) -> Optional[str]:
         """Return a reason string if ``(arch, config)`` is statically unsupported on CPU, else ``None``."""
-        from .batch_invariant.spec import unsupported_reason
+        from .batch_invariant.static_support import unsupported_reason
 
         return unsupported_reason("w4a16", arch, config)
 

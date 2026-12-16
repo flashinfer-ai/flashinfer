@@ -469,7 +469,9 @@ class TestRunnerReusesStaticChecks:
         assert reason_fp8b is not None and "serves" in reason_fp8b
 
     def test_fp4_mixed_arch_none_defers_arch_dependent_ksplit_check(self):
-        from flashinfer.fused_moe.batch_invariant.spec import check_static_support
+        from flashinfer.fused_moe.batch_invariant.static_support import (
+            check_static_support,
+        )
         from flashinfer.gemm.batch_invariant.schedule import chunks_for
 
         # Find a (N, H) shape legal on SM107 (mxfp4w8a_k64) that K-splits on SM100 (mxfp4w8a)
@@ -513,3 +515,14 @@ class TestRunnerReusesStaticChecks:
         static_inst = BatchInvariantFp4Config(intermediate="static")
         assert not static_inst.supported(100, cfg)
         assert "static" in (static_inst.unsupported_reason(100, cfg) or "")
+
+    def test_jit_source_closure_excludes_host_static_support_and_runners(self):
+        import os
+
+        from flashinfer.batch_invariant import jit
+
+        srcs = jit.module_sources("batch_invariant_moe")
+        names = [os.path.basename(s) for s in srcs]
+        assert "static_support.py" not in names
+        assert not any(n.startswith("runner") for n in names)
+        assert not any("fp8_" in n for n in names)
