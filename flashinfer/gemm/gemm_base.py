@@ -10617,14 +10617,15 @@ def _fp4_scale_byte_order_problem(
 
     The CUTLASS, b12x and TRT-LLM backends, and CuTe DSL on SM100, read the scale
     tensors' bytes from the data pointer in the order fp4 quantization writes
-    them. Shape and strides do not change what they read. (The SM12x CuTe DSL path
-    checks shape and stride itself.) So any tensor over the quantizer's bytes gives the
-    documented result: A's scales as returned, the transpose of B's, a view of
-    either, or a reshape to another shape. A copy that holds the same values in a
-    different byte order gives a wrong result. Shape and strides identify two such
-    copies of an ``(r, c)`` quantizer output when ``r != c``: a contiguous ``(c,
-    r)`` tensor (a contiguous copy of the transpose) and an ``(r, c)`` tensor with
-    transposed strides (that copy transposed back). The quantizer output reshaped to
+    them. The SM12x CuTe DSL path checks shape and stride itself. For the others,
+    shape and strides do not change what they read. So any tensor over the
+    quantizer's bytes gives the documented result: A's scales as returned, the
+    transpose of B's, a view of either, or a reshape to another shape. A copy
+    that holds the same values in a different byte order gives a wrong result.
+    Shape and strides identify two such copies of an ``(r, c)`` quantizer output
+    when ``r != c``. One is a contiguous ``(c, r)`` tensor, a contiguous copy of
+    the transpose. The other is an ``(r, c)`` tensor with transposed strides,
+    that copy transposed back. The quantizer output reshaped to
     ``(c, r)`` looks the same as the first copy and is rejected too. This check
     looks only at 2-D shapes and strides. A 3-D tensor with a batch of one is
     checked as its 2-D matrix; other layouts are left to the backend. A's scales
