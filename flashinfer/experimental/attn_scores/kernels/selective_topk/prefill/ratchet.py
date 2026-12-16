@@ -676,9 +676,13 @@ class RatchetTopK:
             and (m >= 16)
             and (
                 (
-                    ((nt >= 1024) if heads == 64 else (nt >= 768))
+                    (
+                        (nt >= 1024)
+                        if heads == 64
+                        else (nt >= 1536 if is_mxfp4 else nt >= 768)
+                    )
                     if m >= 8192
-                    else (nt >= 1024 if is_mxfp4 else nt >= 1280)
+                    else ((not is_mxfp4) and nt >= 1280)
                 )
                 or int(os.environ.get("FLASHINFER_RATCHET_SMEM_COMPACT_FORCE", "0") or "0") != 0
             )
@@ -1054,13 +1058,21 @@ class RatchetTopK:
             self.compact_w3_chunks = (
                 w3_chunks_n if self.wave_ranges[-1][1] > chunk_threshold else 1
             )
-            do_chunk = (
-                (not is_mxfp4)
-                and (heads == 64)
-                and len(self.waves) >= 2
-                and w3_chunks_n >= 2
-                and self.wave_ranges[-1][1] > chunk_threshold
-            )
+            if (not is_mxfp4) and (heads == 32):
+                # Dense fallback uses the same L2-resident final-wave chunks as dense J,
+                # while Probe+Gather independently partition expanded 256-key tiles via compact_w3_chunks.
+                w3_chunks_n = _default_final_wave_chunks(
+                    self.wave_ranges[-1][1], heads, False
+                )
+                do_chunk = len(self.waves) >= 2 and w3_chunks_n >= 2
+            else:
+                do_chunk = (
+                    (not is_mxfp4)
+                    and (heads == 64)
+                    and len(self.waves) >= 2
+                    and w3_chunks_n >= 2
+                    and self.wave_ranges[-1][1] > chunk_threshold
+                )
         else:
             w3_chunks_n = _default_final_wave_chunks(
                 self.wave_ranges[-1][1], heads, is_mxfp4
@@ -1095,7 +1107,13 @@ class RatchetTopK:
 
         fp8_splits = (
             1
-            if (not is_mxfp4 and heads == 32 and self.h32_splits1 and not self.use_smem_compact)
+            if (
+                not is_mxfp4
+                and heads == 32
+                and self.h32_splits1
+                and m >= 8192
+                and not self.use_smem_compact
+            )
             else (2 if (not is_mxfp4 and heads == 32 and n >= 32 * top_k) else 1)
         )
         num_banks = 8 if (is_mxfp4 or fp8_splits == 2) else 4
@@ -1103,7 +1121,7 @@ class RatchetTopK:
             if is_mxfp4:
                 bank_span = 2048 if num_banks == 4 else 1024
             elif num_banks == 8:
-                bank_span = 2304 if top_k == 2048 else (1152 if top_k == 1024 else 1024)
+                bank_span = 2560 if top_k == 2048 else (1152 if top_k == 1024 else 1024)
             else:
                 h32_k2048_span_env = int(
                     os.environ.get("FLASHINFER_RATCHET_H32_K2048_BANK_SPAN", "5120")
@@ -1977,6 +1995,7 @@ class RatchetTopK:
 
             compact_ctx = dict(
                 compact_w2=compact_w2,
+                defer_k_norm=bool(is_mx_euclid and not compact_w2),
                 w2_sorted_tiles=w2_sorted_tiles,
                 final_chunks=final_chunks,
                 wide=wide,
@@ -2092,7 +2111,8 @@ class RatchetTopK:
             self.stages.append(("npos_gate", compact_ctx["run_npos"]))
             if compact_ctx["run_metric_fit"] is not None:
                 self.stages.append(("metric_fit", compact_ctx["run_metric_fit"]))
-            self.stages.append(("k_norm", compact_ctx["run_k_norm"]))
+            if not compact_ctx["defer_k_norm"]:
+                self.stages.append(("k_norm", compact_ctx["run_k_norm"]))
         self.stages.extend([
             ("W0_K2", KernelLaunch(k2_w0_fn, testing.JitArguments(*k2_w0_args), self.buf_0)),
             ("W0_K3", KernelLaunch(k3_w0_fn, testing.JitArguments(*k3_w0_args), self.buf)),
@@ -2206,7 +2226,11 @@ class RatchetTopK:
                 self.stages.append(("w2_gate", compact_ctx["run_w2_dual_gate"]))
                 if wide is not None:
                     self.stages.append(("select_probe_width_mxfp4", wide["w2_choose"]))
+                    if compact_ctx["defer_k_norm"]:
+                        self.stages.append(("k_norm", compact_ctx["run_k_norm"]))
                     self.stages.append(("q_probe_prep_wide", wide["w2_prep"]))
+                elif compact_ctx["defer_k_norm"]:
+                    self.stages.append(("k_norm", compact_ctx["run_k_norm"]))
                 self.stages.append(("q_probe_prep_w3_full_dual", compact_ctx["run_prep_w3_full_dual"]))
                 chunks = compact_ctx["final_chunks"]
                 for ci, ch in enumerate(chunks):
@@ -2962,9 +2986,10 @@ class RatchetTopK:
                 longest_chunk = max(ch.shape[1] for ch in final_chunks)
                 compact_smem_tiles = ((longest_chunk + 31) // 32) * 32
 
+            dense_fb_chunks = self.final_wave_chunks
             k2_dense_fb_fn = _compile_fp8_ratchet_k2(
                 heads, top_k, init_c, True, smem_tiles_final, cols_filt, sms,
-                _sig((*gemm_base, self.dummy_dense, self.starts, self.ends, self._thresh_storage, self.counts_0, self.buf, self.waves[-1])),
+                _sig((*gemm_base, self.dummy_dense, self.starts, self.ends, self._thresh_storage, self.counts_0, self.buf, dense_fb_chunks[0])),
                 use_relu_trick=use_relu_trick, pdl=self.pdl, pair_queries=pair_queries,
                 flash_epi=flash_epi, splits=splits, offsets32=use_offsets32_filt,
                 tile_mult=tile_mult_final,
@@ -2987,7 +3012,9 @@ class RatchetTopK:
                 h64_epi1=self.h64_epi1,
             )
             k2_dense_fb_resume_fn = (
-                k2_dense_fb_fn if (heads != 32 and len(final_chunks) > 1) else None
+                k2_dense_fb_fn
+                if (len(dense_fb_chunks) > 1 or (heads != 32 and len(final_chunks) > 1))
+                else None
             )
 
             qp_u8_2d = q_probe_buf.view(torch.uint8).reshape(-1, 128)
@@ -3106,9 +3133,19 @@ class RatchetTopK:
                 next_qb_buf = gather_counters[-1, :1]
 
                 # Empirically calibrated SM100 two-pass cost model (v15 B200 fit):
-                # cost = s1_cost + s2_mult * p_hat + margin(0.04) < bypass_thresh(0.96)
+                # cost = s1_cost + fixed_ovh_frac + s2_mult * p_hat + margin(0.04) < bypass_thresh(0.96)
+                h32_euc_fixed_frac = 0.0
+                h32_p4a_fixed_frac = 0.0
                 if heads == 32 and use_phase4a:
-                    gate_s1_cost = {8: 0.40, 12: 0.48, 16: 0.56}.get(probe_slots, 0.56)
+                    dense_w3_ms = max(
+                        1.0, (self.wave_ranges[-1][1] / 3280.0) * 21.0 * (m / 8192.0)
+                    )
+                    h32_euc_fixed_frac = (0.45 + 0.45 * (m / 8192.0)) / dense_w3_ms
+                    h32_p4a_fixed_frac = (1.60 + 0.80 * (m / 8192.0)) / dense_w3_ms
+                    gate_s1_cost = (
+                        {8: 0.40, 12: 0.48, 16: 0.56}.get(probe_slots, 0.56)
+                        + h32_euc_fixed_frac
+                    )
                     gate_s2_mult = 6.5
                 else:
                     gate_s1_cost = {16: 0.32, 20: 0.41, 24: 0.48, 28: 0.52, 32: 0.56}.get(probe_slots, 0.41)
@@ -3384,14 +3421,15 @@ class RatchetTopK:
                             q_probe_out=small_q, w_probe_out=small_w, guard_out=guard_buf, scratch_out=scratch_buf, coeff_out=coeff_buf,
                         )
                     else:
+                        small_s1_euc = (0.40 if small_slots == 8 else 0.48) + h32_euc_fixed_frac
                         small_check = compact_stage(eval_w2_online_gate_dual_l,
                             q_fp8,w_2d,self.thresholds,self.starts,self.ends,k_fp8,ks_f,k_norm_buf,
                             samp_ids_buf,gate_row_ids_buf,w2_tiles_256,small_q,small_w,guard_buf,scratch_buf,coeff_buf,
                             d_gate_mode,small_l1,small_l2,small_mode,small_stats,tmp_stats_l1,tmp_stats_l2,
                             heads=heads,num_slots=small_slots,group_size=4,num_sample_groups=gate_sample_groups,
                             num_sample_tiles=gate_sample_tiles,count_partials=gate_partials,use_relu_trick=use_relu_trick,
-                            margin=0.04,bypass_thresh=0.96,s1_cost_l1=0.40 if small_slots==8 else 0.48,
-                            s1_cost_l2=0.40 if small_slots==8 else 0.48,s2_mult=6.5,sampled_planes=small_planes)
+                            margin=0.04,bypass_thresh=bypass_thresh,s1_cost_l1=small_s1_euc,
+                            s1_cost_l2=small_s1_euc,s2_mult=6.5,sampled_planes=small_planes)
                         small_prep = compact_stage(prepare_q_probe, q_fp8,w_2d,self.thresholds,k_fp8,ks_f,samp_ids_buf,small_l1,
                             alternate_l2_gate=small_l2,num_slots=small_slots,num_neg_dirs=1,use_relu_trick=use_relu_trick,
                             q_probe_out=small_q,w_probe_out=small_w,guard_out=guard_buf,scratch_out=scratch_buf,coeff_out=coeff_buf)
@@ -3429,6 +3467,17 @@ class RatchetTopK:
                             prefix_mask, samp_ids_buf, d_npos_p4a, fit_samples,
                             num_keys=n, top_k=top_k, banks=self.num_banks, bank_span=self.bank_span,
                         )
+                        # Tier-2 metric_fit (~1.5-2.4ms) only pays off on large 1M M>=8192 waves;
+                        # disallowing upgrade on shorter/smaller waves yields 0.00ms bypass on Kimi L3.
+                        allow_h32_p4a_upgrade = (
+                            (m >= 8192 and self.wave_ranges[-1][1] >= 3000)
+                            or _env_flag("FLASHINFER_RATCHET_H32_FORCE_UPGRADE", False)
+                        )
+                        p4a_small_s1 = (0.40 if small_slots == 8 else 0.48) + h32_p4a_fixed_frac
+                        p4a_gate_s1 = (
+                            {8: 0.40, 12: 0.48, 16: 0.56}.get(probe_slots, 0.56)
+                            + h32_p4a_fixed_frac
+                        )
                         h32_twotier = dict(
                             d_npos_p4a=d_npos_p4a,
                             d_need_p4a=d_need_p4a,
@@ -3457,6 +3506,7 @@ class RatchetTopK:
                                 d_npos_p4a, d_gate_mode, d_gate_stats,
                                 small_mode, small_l1, small_l2, large_only, d_gate_w3_l1, d_gate_w3_l2,
                                 d_need_p4a, d_p4a_seed, upgrade_phat_thresh=0.045,
+                                allow_upgrade=allow_h32_p4a_upgrade,
                             ),
                             run_small_check_p4a=compact_stage(
                                 eval_w2_online_gate_dual_l_phase4a,
@@ -3466,8 +3516,8 @@ class RatchetTopK:
                                 d_p4a_seed, p4a_sm_l1, p4a_sm_l2, p4a_sm_mode, p4a_sm_stats, tmp_stats_l1, tmp_stats_l2,
                                 heads=heads, num_slots=small_slots, group_size=4, num_sample_groups=gate_sample_groups,
                                 num_sample_tiles=gate_sample_tiles, count_partials=gate_partials, use_relu_trick=use_relu_trick,
-                                margin=0.04, bypass_thresh=bypass_thresh, s1_cost_l1=0.40 if small_slots==8 else 0.48,
-                                s1_cost_l2=0.40 if small_slots==8 else 0.48, s2_mult=6.5, sampled_planes=small_planes,
+                                margin=0.04, bypass_thresh=bypass_thresh, s1_cost_l1=p4a_small_s1,
+                                s1_cost_l2=p4a_small_s1, s2_mult=6.5, sampled_planes=small_planes,
                             ),
                             run_w2_gate_p4a=compact_stage(
                                 eval_w2_online_gate_dual_l_phase4a,
@@ -3477,8 +3527,8 @@ class RatchetTopK:
                                 d_p4a_seed, p4a_l1, p4a_l2, p4a_mode, p4a_stats, tmp_stats_l1, tmp_stats_l2,
                                 heads=heads, num_slots=probe_slots, group_size=4, num_sample_groups=gate_sample_groups,
                                 num_sample_tiles=gate_sample_tiles, count_partials=gate_partials, use_relu_trick=use_relu_trick,
-                                margin=gate_margin, bypass_thresh=bypass_thresh, s1_cost_l1=gate_s1_cost,
-                                s1_cost_l2=gate_s1_cost, s2_mult=gate_s2_mult, gate_f32_out=p4a_f32, sampled_planes=sampled_planes,
+                                margin=gate_margin, bypass_thresh=bypass_thresh, s1_cost_l1=p4a_gate_s1,
+                                s1_cost_l2=p4a_gate_s1, s2_mult=gate_s2_mult, gate_f32_out=p4a_f32, sampled_planes=sampled_planes,
                             ),
                             run_select_p4a=compact_stage(
                                 select_h32_width, p4a_sm_mode, p4a_sm_l1, p4a_sm_l2, p4a_sm_stats,
@@ -3775,6 +3825,7 @@ class RatchetTopK:
                         s2_mult_override=gate_s2_mult,
                     ),
                     final_chunks=final_chunks,
+                    dense_fb_chunks=dense_fb_chunks,
                     run_zero_surv=compact_stage(torch.Tensor.zero_, gather_counters),
                     probe_base=(kb, k_sn_buf, qp_u8_2d, wp_1d, guard_buf),
                     gather_base=(kb, ks_f, qb_2d, wf_compact),
@@ -4069,14 +4120,34 @@ class RatchetTopK:
                                 self.buf,
                             ),
                         ))
-                    if heads != 32 or ci == 0:
+                    if heads != 32:
                         self.stages.append((
                             f"W{wi}{sfx}_K2_dense_fb",
                             KernelLaunch(
                                 d_fn,
                                 testing.JitArguments(
                                     *gemm_base, self.dummy_dense, self.starts, self.ends,
-                                    self._thresh_storage, cc, self.buf, wt if heads == 32 else ch, m, n,
+                                    self._thresh_storage, cc, self.buf, ch, m, n,
+                                ),
+                                self.buf,
+                            ),
+                        ))
+                if heads == 32:
+                    fb_chunks = compact_ctx.get("dense_fb_chunks", [wt])
+                    for dci, dch in enumerate(fb_chunks):
+                        dsfx = chr(ord("a") + dci) if len(fb_chunks) > 1 else ""
+                        d_fn = (
+                            compact_ctx["k2_dense_fb_fn"]
+                            if dci == 0
+                            else compact_ctx["k2_dense_fb_resume_fn"]
+                        )
+                        self.stages.append((
+                            f"W{wi}{dsfx}_K2_dense_fb",
+                            KernelLaunch(
+                                d_fn,
+                                testing.JitArguments(
+                                    *gemm_base, self.dummy_dense, self.starts, self.ends,
+                                    self._thresh_storage, cc, self.buf, dch, m, n,
                                 ),
                                 self.buf,
                             ),
@@ -4170,6 +4241,7 @@ class RatchetTopK:
                 #   Cond 3 (Shared W3): pack + probe + gather iff either Tier 1 or Tier 2 activated!
                 idx_seed = names.index("w2_gate_seed_ids")
                 idx_euc0 = names.index("k_norm_euc")
+                idx_euc_prep = names.index("q_probe_prep_small")
                 idx_dec = names.index("decide_p4a_upgrade")
                 idx_p4a0 = names.index("metric_fit")
                 idx_w3 = names.index("w3_pack_slots")
@@ -4184,15 +4256,22 @@ class RatchetTopK:
                 tt["large_only"].zero_()
                 self._compact_d_gate_w3_l1.zero_()
                 self._compact_d_gate_w3_l2.zero_()
-                # Cond 1: Tier-1 fast Euclid (seed + k_norm + dual-L gate + full prep) iff n_pos <= 0.65
+                # Cond 1a: Tier-1 fast Euclid gate iff n_pos <= 0.65
                 graph.begin_capture_to_if_node((self._compact_d_gate_mode != 0).reshape(()))
                 try:
                     self.stages[idx_seed][1].run(candidate_k_block_ids)
-                    for _, stage in self.stages[idx_euc0:idx_dec]:
+                    for _, stage in self.stages[idx_euc0:idx_euc_prep]:
                         stage.run(candidate_k_block_ids)
                 finally:
                     graph.end_capture_to_conditional_node()
-                # 1-thread upgrade decision (sets d_need_p4a = 1 iff n_pos<=0.78 and (euc bypassed or p_hat>=4.5%))
+                # Cond 1b: Tier-1 full prep iff Euclid gate actually activated
+                graph.begin_capture_to_if_node((self._compact_d_gate_mode != 0).reshape(()))
+                try:
+                    for _, stage in self.stages[idx_euc_prep:idx_dec]:
+                        stage.run(candidate_k_block_ids)
+                finally:
+                    graph.end_capture_to_conditional_node()
+                # 1-thread upgrade decision (sets d_need_p4a = 1 iff allow_upgrade & n_pos<=0.78 & (bypass or p_hat>=4.5%))
                 self.stages[idx_dec][1].run(candidate_k_block_ids)
                 # Cond 2: Tier-2 Phase 4A (seed + metric_fit + metric k_norm + gate + prep) iff d_need_p4a != 0
                 graph.begin_capture_to_if_node((tt["d_need_p4a"] != 0).reshape(()))
@@ -4217,10 +4296,22 @@ class RatchetTopK:
                     stage.run(candidate_k_block_ids)
                 return self.output
             start = min(idx for idx, name in enumerate(names) if name.startswith("w2_gate"))
-            cond_prep = [self.stages[i][1] for i, name in enumerate(names) if name in ("metric_fit", "k_norm")]
-            for name, stage in self.stages[:start]:
+            cond_prep = [
+                self.stages[i][1]
+                for i in range(start)
+                if names[i] in ("metric_fit", "k_norm")
+            ]
+            for i, (name, stage) in enumerate(self.stages[:start]):
                 if name not in ("metric_fit", "k_norm"):
                     stage.run(candidate_k_block_ids)
+            # Split gate evaluation (Cond 1) from post-gate execution (Cond 2) so a
+            # dynamic gate bypass skips deferred k_norm, full probe prep, zero, probe, and gather!
+            gate_end = start
+            while gate_end < stop and (
+                names[gate_end].startswith("w2_gate")
+                or names[gate_end].startswith("select_probe_width")
+            ):
+                gate_end += 1
             # n_pos can bypass the complete group, even after an active replay.
             self._thresh_storage[self._dense_gate_offset:self._dense_gate_offset+1].zero_()
             self._compact_d_gate_stats[:2].zero_()
@@ -4228,12 +4319,18 @@ class RatchetTopK:
             try:
                 for pstage in cond_prep:
                     pstage.run(candidate_k_block_ids)
-                for name, stage in self.stages[start:stop]:
+                for name, stage in self.stages[start:gate_end]:
+                    stage.run(candidate_k_block_ids)
+            finally:
+                graph.end_capture_to_conditional_node()
+            graph.begin_capture_to_if_node((self._compact_d_gate_mode != 0).reshape(()))
+            try:
+                for name, stage in self.stages[gate_end:stop]:
                     if not name.endswith("_K2_dense_fb"):
                         stage.run(candidate_k_block_ids)
             finally:
                 graph.end_capture_to_conditional_node()
-            # H64 may split the final wave. Resume each dense chunk in publication order.
+            # Multi-chunk dense fallback resumes each chunk in publication order.
             for name, stage in self.stages[start:stop]:
                 if name.endswith("_K2_dense_fb"):
                     stage.run(candidate_k_block_ids)

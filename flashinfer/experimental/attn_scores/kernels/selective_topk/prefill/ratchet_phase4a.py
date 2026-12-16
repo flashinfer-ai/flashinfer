@@ -970,14 +970,19 @@ if _HAS_TRITON:
         NeedP4AOut,     # [1] int32 (output: 1 if we upgrade to Phase 4A, else 0!)
         P4AModeOut,     # [1] int32 (seed input gate for Phase 4A = 1 if upgrade else 0)
         UPGRADE_PHAT_THRESH: tl.constexpr,
+        ALLOW_UPGRADE: tl.constexpr = True,
     ):
         """1-thread on-device Two-Tier Euclid-First blind router for H=32.
 
         If fast Euclid already activates with p_hat < UPGRADE_PHAT_THRESH (e.g. 4.5% on
         Kimi L47/L91 & GLM-5.3), skips Phase 4A metric_fit/k_norm/prep completely (0.00ms overhead!).
-        Otherwise (if n_pos <= 78%), upgrades to Phase 4A (geom_mean_res + coupled_rho),
+        Otherwise (if ALLOW_UPGRADE and n_pos <= 78%), upgrades to Phase 4A (geom_mean_res + coupled_rho),
         clearing Euclid's intermediate gate flags before the Phase 4A conditional node runs.
         """
+        if not ALLOW_UPGRADE:
+            tl.store(NeedP4AOut, 0)
+            tl.store(P4AModeOut, 0)
+            return
         npos_ok = tl.load(NPosP4AGate) != 0
         euc_m = tl.load(EucMode)
         s0 = tl.load(EucStats).to(tl.float32)
@@ -1331,6 +1336,7 @@ def decide_h32_phase4a_upgrade(
     p4a_mode_out: torch.Tensor,
     *,
     upgrade_phat_thresh: float = 0.045,
+    allow_upgrade: bool = True,
 ) -> None:
     """1-thread on-device Two-Tier Euclid-First blind router for H=32 (CUDA Graph safe)."""
     _decide_h32_phase4a_upgrade_kernel[(1,)](
@@ -1338,6 +1344,7 @@ def decide_h32_phase4a_upgrade(
         euc_small_mode, euc_small_l1, euc_small_l2, euc_large_only,
         euc_w3_l1, euc_w3_l2, need_p4a_out, p4a_mode_out,
         UPGRADE_PHAT_THRESH=float(upgrade_phat_thresh),
+        ALLOW_UPGRADE=bool(allow_upgrade),
         num_warps=1,
     )
 

@@ -1437,6 +1437,7 @@ if _HAS_TRITON:
         HAS_SKIP_GATE: tl.constexpr,
         PACKED_ROWS: tl.constexpr = False,
         DUAL_PLANES: tl.constexpr = False,
+        COMPUTE_EUCLID_KNORM: tl.constexpr = False,
     ):
         """Sampled MXFP4 W2 online gate: evaluates exact Pass-1 UB on prefix W2 tiles."""
         m_raw = M_RAW
@@ -1489,9 +1490,13 @@ if _HAS_TRITON:
         )
         sfk_i32 = tl.load(SFK_ptr + kv_pos, mask=mask_k, other=0x7F7F7F7F).to(tl.int32)
         k_f32, k_nan_sf = _dequant_mxfp4_128(k_u8, sfk_i32, 128)
-        k_bf16 = tl.where((k_f32 == k_f32) & (tl.abs(k_f32) <= 1.0e38), k_f32, 0.0).to(tl.bfloat16)
+        k_f32_safe = tl.where((k_f32 == k_f32) & (tl.abs(k_f32) <= 1.0e38), k_f32, 0.0)
+        k_bf16 = k_f32_safe.to(tl.bfloat16)
 
-        knorm = tl.load(KNorm_ptr + kv_pos, mask=mask_k, other=0.0).to(tl.float32)
+        if COMPUTE_EUCLID_KNORM:
+            knorm = tl.sqrt(tl.sum(k_f32_safe * k_f32_safe, axis=1))
+        else:
+            knorm = tl.load(KNorm_ptr + kv_pos, mask=mask_k, other=0.0).to(tl.float32)
         bad_k = k_nan_sf | (knorm != knorm) | (knorm > 1.0e38)
 
         offs_s = tl.arange(0, S_PAD)
@@ -1996,6 +2001,7 @@ def eval_w2_online_gate_dual_l_mxfp4(
             NUM_NEG_DIRS=nd, BLOCK_Q_MACRO=block_q_macro, N_PADDED=n_padded,
             GROUP_SIZE=group_size, USE_RELU_TRICK=use_relu_trick,
             HAS_SKIP_GATE=has_inherit, PACKED_ROWS=packed, DUAL_PLANES=bool(num_parts),
+            COMPUTE_EUCLID_KNORM=bool(is_euclid),
             num_warps=4,
         )
 
