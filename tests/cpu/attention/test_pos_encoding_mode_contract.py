@@ -182,6 +182,14 @@ def _plan_decode(w, pos_encoding_mode):
     )
 
 
+@pytest.mark.parametrize("invalid_mode", ["INVALID", "__members__", "__class__"])
+def test_check_pos_encoding_mode_rejects_non_enum_members(invalid_mode):
+    from flashinfer.utils import _check_pos_encoding_mode_supported
+
+    with pytest.raises(KeyError, match=invalid_mode):
+        _check_pos_encoding_mode_supported("fa3", invalid_mode, "decode", ("fa3",))
+
+
 @pytest.mark.parametrize("pos_encoding_mode", ["ALIBI", "ROPE_LLAMA"])
 def test_single_prefill_fa3_rejects_pos_encoding_mode(monkeypatch, pos_encoding_mode):
     called = []

@@ -201,7 +201,7 @@ def calculate_tile_tokens_dim(
 
 
 def _check_pos_encoding_mode(pos_encoding_mode: str) -> None:
-    if not hasattr(PosEncodingMode, pos_encoding_mode):
+    if pos_encoding_mode not in PosEncodingMode.__members__:
         raise KeyError("Invalid pos_encoding_mode {}".format(pos_encoding_mode))
 
 
