@@ -1836,7 +1836,7 @@ class MegaMoETester:
                 continue
             event_time_us = self._profiler_event_cuda_time_us(event)
             matched_event_names.append(event_name)
-            if event_name.startswith(("kernel_cutlass__reduce_", "TopkReduce__reduce_")):
+            if "__reduce_" in event_name:
                 topk_time_us += event_time_us
             else:
                 mega_time_us += event_time_us

@@ -288,7 +288,7 @@
     "pre_unification/moe_nvfp4_swapab/fc1_fc2_fuse_sched.py": "ff9e7eddcb386b68ed6b3c00b482cd75c4eefb3a052e231e2a913f1ce08b2914",
     "pre_unification/moe_nvfp4_swapab/kernel_fc12.py": "13b8d685bc17dfd14cb2ec246700cb9a62bbd123447cf4c931a5753eb2c532fc",
     "pre_unification/moe_nvfp4_swapab/mega_reference.py": "4eb85cbd088315af0983cbb30b01b3c22a8bdac4459add9e3a6af80c625c7c3d",
-    "pre_unification/moe_nvfp4_swapab/mega_runner.py": "0b8daf773d81638c9b14848122627d3e94541ad409fa759aced44a11ea0d61bb",
+    "pre_unification/moe_nvfp4_swapab/mega_runner.py": "3163d240b9e5a5696dc89baae914a95c94460affe4df3d22a981ea3eb02b6252",
     "pre_unification/moe_nvfp4_swapab/megamoe_kernel.py": "25334a172fa51dfbbaddf568bfed888304115cc8138e8611de513059b9399df5",
     "pre_unification/moe_nvfp4_swapab/moe_persistent_scheduler.py": "a89510448b1b3668dd513db790aace1a420fbad5524c67147159a13b04453fc1",
     "pre_unification/moe_nvfp4_swapab/moe_utils.py": "0e4dcb042930d5f51d671bccfa2e8a5a6758bcf7ea1c5aac69197e08222bc380",

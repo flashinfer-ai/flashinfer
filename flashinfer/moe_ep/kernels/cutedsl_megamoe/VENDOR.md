@@ -120,9 +120,8 @@ the exported architectures can coexist without global `common` or `src` aliases.
 
 Retain the host profiler adaptation in `pre_unification/moe_nvfp4_swapab/`
 when refreshing this export. Both runners match the `_cutlass_` marker.
-The pipeline runner recognizes both `kernel_cutlass__reduce_` and
-`TopkReduce__reduce_` for top-k timing. The final file hashes include
-this post-export change.
+The pipeline runner uses the shared `__reduce_` substring for top-k timing.
+The final file hashes include this post-export change.
 
 Blackwell standard and GenPhase preserve FlashInfer's supported quantization
 formats, N64 GenPhase geometries, batch-invariant arithmetic and compiled
