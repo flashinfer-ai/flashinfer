@@ -522,7 +522,7 @@ void NoAuxTc(TensorView scores, TensorView bias, int64_t n_group, int64_t topk_g
     replay_ptr = reinterpret_cast<int16_t*>(replay.data_ptr());
   }
 
-  ffi::CUDADeviceGuard device_guard(scores.device());
+  ffi::CUDADeviceGuard device_guard(scores.device().device_id);
   auto stream = get_stream(scores.device());
   using namespace tensorrt_llm::kernels;
   switch (encode_dlpack_dtype(data_type)) {
