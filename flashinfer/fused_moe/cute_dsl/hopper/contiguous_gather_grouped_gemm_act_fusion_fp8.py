@@ -5,25 +5,27 @@
 # (contiguous_gather_grouped_gemm_act_fusion.py) and the NVIDIA CUTLASS CuTe-DSL
 # example examples/python/CuTeDSL/hopper/dense_gemm_persistent.py (BSD-3-Clause).
 
-"""SM90 FP8 MoE GEMM1 with fused GeGLU-tanh, and the FP8 quantization of its output
-(CuTe DSL).
+"""SM90 FP8 MoE GEMM1 with a fused gated activation, and the FP8 quantization of its
+output (CuTe DSL).
 
 For every valid row r of the ``moe_sort`` layout (token t = expanded index // topk,
 local expert e):
 
     [up, gate]  = (x[t] * x_scale[t]) @ (w1[e] * w1_scale[e][:, None]).T
-    h[r]        = gelu_tanh(gate) * up, rounded to BF16            [P, I]
+    h[r]        = act(gate) * up, rounded to BF16                  [P, I]
     a2_scale[r] = max(max(abs(h[r])) / 448, 1 / (448 * 512))
     a2[r]       = e4m3(h[r] * rcp_approx(a2_scale[r]))
 
+``act`` is gelu_tanh (``ActivationType.GegluTanh``, GeGLU-tanh) or silu
+(``ActivationType.Swiglu``, SwiGLU), a compile-time choice.
 The up and gate columns are interleaved every 32 columns. The E4M3 conversion
 rounds to nearest even and saturates. Padding rows get a2 = 0 and a2_scale = 0.
 
 FP8 WGMMA keeps its FP32 accumulator fragment across the K loop; the kernel does
 not periodically accumulate partial sums in separate FP32 registers. (For FP8
 inputs the PTX ISA documents this accumulation as more precise than half and less
-precise than single precision.) The scales are applied afterwards; the GELU's 0.5
-is folded into the up columns' scale.
+precise than single precision.) The scales are applied afterwards; for GeGLU-tanh
+the GELU's 0.5 is folded into the up columns' scale.
 
 Two kernels run back to back on one stream:
 
@@ -31,8 +33,8 @@ Two kernels run back to back on one stream:
   warp-specialized grouped GEMM on 128 x 256 accumulator tiles. Warp 0 loads the
   weight tile by TMA (multicast over a (2, 1) cluster when both M tiles belong to
   the same expert), warps 1-3 gather the token rows of x by cp.async, and two
-  consumer warpgroups run FP8 WGMMA, dequantize, apply GeGLU-tanh and store h from
-  registers.
+  consumer warpgroups run FP8 WGMMA, dequantize, apply the activation and store h
+  from registers.
 - ``Sm90Fp8PermutedRowQuantKernel``: launched with Programmatic Dependent Launch;
   every CTA waits for GEMM1 (``griddepcontrol.wait``) before it reads h, then
   quantizes part of the rows of one M tile.
@@ -60,6 +62,7 @@ from flashinfer.cute_dsl.fp4_common import (
     bfloat2_to_float2_scaled,
     fdiv_rn,
 )
+from flashinfer.tllm_enums import ActivationType
 
 from .utils import (
     gmem_i32,
@@ -67,6 +70,8 @@ from .utils import (
     make_tma_atoms_and_tensors,
     pack_bf16x2,
 )
+from ..common.kernel_utils import silu_f32
+from ..moe_utils import normalize_cute_dsl_moe_activation_type
 
 
 MOE_SORT_TILE = 128
@@ -86,6 +91,17 @@ INT32_LIMIT = 2**31
 # The row quantization holds a whole row of h in registers (up to 4 chunks per
 # thread).
 MAX_INTER = 16384
+# Gated activations of the epilogue, h = act(gate) * up.
+SUPPORTED_ACTIVATION_TYPES = (ActivationType.Swiglu, ActivationType.GegluTanh)
+
+
+def normalize_activation_type(activation_type) -> int:
+    """``activation_type`` as an int; raises ValueError unless it is one of
+    ``SUPPORTED_ACTIVATION_TYPES``."""
+    activation, _ = normalize_cute_dsl_moe_activation_type(
+        activation_type, SUPPORTED_ACTIVATION_TYPES, backend="the SM90 FP8 MoE GEMM1"
+    )
+    return int(activation)
 
 
 def _ld_global_s32(addr):
@@ -214,23 +230,28 @@ def _st_global_f32(addr, v):
 
 def _dequant_acc(acc, s_row_scale, s_col_scale, acc_row_base, acc_col_base, acc_n8):
     """Scale the accumulator in place, in FP32:
-    acc[i] *= x_scale[row] * w13_scale[col]. The up columns' scale already carries
-    the GELU's 0.5."""
+    acc[i] *= x_scale[row] * w13_scale[col]. For GeGLU-tanh the up columns' scale
+    already carries the GELU's 0.5."""
     for i in range(cute.size(acc)):
         row = acc_row_base + 8 * ((i // 2) % 2)
         col = acc_col_base + (i % 2) + 8 * ((i // 4) % acc_n8)
         acc[i] = acc[i] * s_row_scale[row] * s_col_scale[col]
 
 
-def _gelu_store(tRS_rAcc, n_subs, size_tRS_rD, tRS_rD, lane, h_row0, h_row1):
-    """Apply GeGLU-tanh to every 32-column subtile, round to BF16 and store h to
-    global memory.
+def _act_store(
+    activation_type, tRS_rAcc, n_subs, size_tRS_rD, tRS_rD, lane, h_row0, h_row1
+):
+    """Apply the gated activation to every 32-column subtile, round to BF16 and
+    store h to global memory. With gate g and up u of one h column:
 
-        h = u' * (g + g * tanh(c * (g + 0.044715 * g^3))),  c = sqrt(2 / pi)
+        GeGLU-tanh:  h = u' * (g + g * tanh(c * (g + 0.044715 * g^3)))
+        SwiGLU:      h = u * (g * rcp_approx(1 + exp(-g)))
 
-    with u' = 0.5 * u: the 0.5 is folded into the up columns' scale. This is not
-    common.kernel_utils.gelu_tanh_f32, which applies its own 0.5 and builds tanh
-    from a sigmoid.
+    GeGLU-tanh: c = sqrt(2 / pi) and u' = 0.5 * u, the 0.5 being folded into the up
+    columns' scale. This is not common.kernel_utils.gelu_tanh_f32, which applies its
+    own 0.5 and builds tanh from a sigmoid. SwiGLU is common.kernel_utils.silu_f32
+    with the fast-math exponential, as in the BF16 GEMM1; for g below about -88.7
+    exp(-g) overflows and h is a zero (the exact |h| is below 1e-36 * |u| there).
 
     Subtile s takes two consecutive 16-element chunks of the WGMMA accumulator
     fragment: the up chunk 2s and the gate chunk 2s + 1. Element
@@ -256,15 +277,18 @@ def _gelu_store(tRS_rAcc, n_subs, size_tRS_rD, tRS_rD, lane, h_row0, h_row1):
         gate_base = base + size_tRS_rD
         for v in range(size_tRS_rD):
             g = tRS_rAcc[gate_base + v]
-            t = cute.math.tanh(  # hardware approximation (one SFU instruction)
-                g
-                * (
-                    cutlass.Float32(0.7978845608028654)
-                    + cutlass.Float32(0.7978845608028654 * 0.044715) * (g * g)
-                ),
-                fastmath=True,
-            )
-            tRS_rD[v] = tRS_rAcc[base + v] * (g + g * t)
+            if activation_type == ActivationType.GegluTanh.value:
+                t = cute.math.tanh(  # hardware approximation (one SFU instruction)
+                    g
+                    * (
+                        cutlass.Float32(0.7978845608028654)
+                        + cutlass.Float32(0.7978845608028654 * 0.044715) * (g * g)
+                    ),
+                    fastmath=True,
+                )
+                tRS_rD[v] = tRS_rAcc[base + v] * (g + g * t)
+            else:
+                tRS_rD[v] = tRS_rAcc[base + v] * silu_f32(g, fastmath=True)
         for v1 in range(2):
             a = [
                 pack_bf16x2(tRS_rD[2 * v1 + 4 * j], tRS_rD[1 + 2 * v1 + 4 * j])
@@ -298,13 +322,19 @@ class Sm90Fp8GatherActFusionConfig:
     max_active_clusters: int
     # Launch GEMM1 with PDL; it waits for the kernel before it on the stream.
     enable_pdl: bool = True
+    # Gated activation of the epilogue, an int of SUPPORTED_ACTIVATION_TYPES.
+    activation_type: int = ActivationType.GegluTanh.value
 
 
 def select_config(
-    inter: int, topk: int, max_active_clusters: int, enable_pdl: bool = True
+    inter: int,
+    topk: int,
+    max_active_clusters: int,
+    enable_pdl: bool = True,
+    activation_type: int = ActivationType.GegluTanh.value,
 ) -> Sm90Fp8GatherActFusionConfig:
-    """Configuration for one call: ``last_n`` follows from I; the rest passes
-    through."""
+    """Configuration for one call: ``last_n`` follows from I, ``activation_type`` is
+    validated, and the rest passes through."""
     n = 2 * inter
     tile_n = TILE_SHAPE_MN[1]
     return Sm90Fp8GatherActFusionConfig(
@@ -312,6 +342,7 @@ def select_config(
         last_n=n - tile_n * ((n - 1) // tile_n),
         max_active_clusters=max_active_clusters,
         enable_pdl=enable_pdl,
+        activation_type=normalize_activation_type(activation_type),
     )
 
 
@@ -427,8 +458,9 @@ class Sm90Fp8ContiguousGatherGroupedGemmActFusionKernel:
         """
         tile_shape_mn = TILE_SHAPE_MN
         self.static_nkl = (n, k, num_experts)
-        # h = gelu_tanh(gate) * up: half the accumulator columns.
+        # h = act(gate) * up: half the accumulator columns.
         self.out_n_factor = 2
+        self.activation_type = normalize_activation_type(config.activation_type)
         self.acc_dtype = cutlass.Float32
         self.topk = config.topk
         self.cluster_shape_mn = CLUSTER_SHAPE_MN
@@ -1168,9 +1200,13 @@ class Sm90Fp8ContiguousGatherGroupedGemmActFusionKernel:
                         col_ok = (c < self.tile_shape_mnk[1]) & (col < n_w13)
                         safe_col = cutlass.min(col, n_w13 - 1)
                         w_s = w13_scale[(safe_col, scale_expert_idx)]
-                        # Up columns (first 32 of every 64) carry the GELU's 0.5 (exact
-                        # power-of-two scaling): h = (0.5 u) * (g + g tanh(.)).
-                        w_s = w_s * cutlass.Float32(0.5) if (c % 64) < 32 else w_s
+                        if cutlass.const_expr(
+                            self.activation_type == ActivationType.GegluTanh.value
+                        ):
+                            # GeGLU-tanh: up columns (first 32 of every 64) carry the
+                            # GELU's 0.5 (exact power-of-two scaling):
+                            # h = (0.5 u) * (g + g tanh(.)).
+                            w_s = w_s * cutlass.Float32(0.5) if (c % 64) < 32 else w_s
                         col_scale_reg[j] = w_s if col_ok else cutlass.Float32(0.0)
                     # Row scale: x_scale of the row's token; padding rows (and consumer
                     # threads past tile_m) get 0 and never index x_scale with a garbage
@@ -1243,7 +1279,8 @@ class Sm90Fp8ContiguousGatherGroupedGemmActFusionKernel:
                             self.last_n // 8,
                         )
                         if h_rows_ok != 0:
-                            _gelu_store(
+                            _act_store(
+                                self.activation_type,
                                 tRS_rAcc_last,
                                 n_subs_c_last,
                                 size_tRS_rD,
@@ -1290,7 +1327,8 @@ class Sm90Fp8ContiguousGatherGroupedGemmActFusionKernel:
                             acc_n8,
                         )
                         if h_rows_ok != 0:
-                            _gelu_store(
+                            _act_store(
+                                self.activation_type,
                                 tRS_rAcc,
                                 n_subs_c,
                                 size_tRS_rD,

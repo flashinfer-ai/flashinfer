@@ -13,8 +13,8 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
-Tests for the SM90 FP8 MoE GEMM1 (gather grouped GEMM + GeGLU-tanh + per-row FP8
-quantization of the output).
+Tests for the SM90 FP8 MoE GEMM1 (gather grouped GEMM + gated activation + per-row
+FP8 quantization of the output).
 """
 
 import importlib
@@ -23,6 +23,7 @@ import pytest
 import torch
 
 from flashinfer.cute_dsl.utils import is_cute_dsl_available
+from flashinfer.tllm_enums import ActivationType
 from flashinfer.utils import get_compute_capability
 
 cute_dsl_available = pytest.mark.skipif(
@@ -68,6 +69,14 @@ CHAIN_ATOL = CHAIN_RTOL = 2e-2
 CHAIN_MAX_REL_L2 = 1.5e-2
 # Written to the expert and row-limit entries of inactive tiles.
 INACTIVE_TILE_POISON = 2**30
+GEGLU_TANH = ActivationType.GegluTanh.value
+SWIGLU = ActivationType.Swiglu.value
+# A case without an "activation_type" entry calls the op without the argument (its
+# default, GeGLU-tanh).
+both_activations = pytest.mark.parametrize(
+    "activation_type",
+    [pytest.param(GEGLU_TANH, id="geglu_tanh"), pytest.param(SWIGLU, id="swiglu")],
+)
 
 
 @pytest.fixture(autouse=True)
@@ -113,6 +122,15 @@ def _gelu_tanh(g):
     return 0.5 * g * (1 + torch.tanh(0.7978845608028654 * (g + 0.044715 * g**3)))
 
 
+def _silu(g):
+    return g * torch.sigmoid(g)
+
+
+def _activation(case):
+    """The reference activation of a case."""
+    return _silu if case.get("activation_type", GEGLU_TANH) == SWIGLU else _gelu_tanh
+
+
 def _route(ids, weights, num_experts, top_k):
     """moe_sort's maps for ``ids``, with hostile values in the entries the op may read but
     must mask out: the token map of padding rows, and the expert and row-limit entries of
@@ -144,10 +162,19 @@ def _route(ids, weights, num_experts, top_k):
 
 
 def _build_case(
-    num_tokens, hidden, inter, num_experts, top_k, seed=0, x=None, ids=None
+    num_tokens,
+    hidden,
+    inter,
+    num_experts,
+    top_k,
+    seed=0,
+    x=None,
+    ids=None,
+    activation_type=None,
 ):
     """Route with moe_sort (random routing, or the expert ``ids`` given) and build FP8
-    inputs; see ``_route`` for the poisoned map entries."""
+    inputs; see ``_route`` for the poisoned map entries. ``activation_type`` is passed
+    to the op when given."""
     torch.manual_seed(seed)
     if x is None:
         x = torch.randn(num_tokens, hidden, device="cuda") * 1.5
@@ -166,7 +193,7 @@ def _build_case(
         )
     weights = torch.rand(num_tokens, top_k, device="cuda")
     maps, valid = _route(ids, weights, num_experts, top_k)
-    return dict(
+    case = dict(
         x8=x8,
         x_scale=x_scale,
         w1=_interleave_up_gate(w_gate_up),
@@ -180,6 +207,9 @@ def _build_case(
         top_k=top_k,
         inter=inter,
     )
+    if activation_type is not None:
+        case["activation_type"] = activation_type
+    return case
 
 
 def _run(case, a2=None, a2_scale=None):
@@ -190,6 +220,9 @@ def _run(case, a2=None, a2_scale=None):
             (permuted_m, inter), 0x7F, dtype=torch.uint8, device=device
         ).view(FP8)
         a2_scale = torch.full((permuted_m,), float("nan"), device=device)
+    activation = {}
+    if "activation_type" in case:
+        activation["activation_type"] = case["activation_type"]
     _op()(
         case["x8"],
         case["x_scale"],
@@ -199,6 +232,7 @@ def _run(case, a2=None, a2_scale=None):
         a2,
         a2_scale,
         topk=case["top_k"],
+        **activation,
     )
     return a2, a2_scale
 
@@ -217,7 +251,7 @@ def _reference(case):
         xa = case["x8"][t].float() * case["x_scale"][t, None]
         w = case["w_gate_up"][e].float() * case["s_gate_up"][e][:, None]
         v = xa @ w.T
-        h[r] = _gelu_tanh(v[:, :inter]) * v[:, inter:]
+        h[r] = _activation(case)(v[:, :inter]) * v[:, inter:]
     amax = h.to(torch.bfloat16).float().abs().amax(dim=1)
     scale = torch.where(
         case["valid"], torch.clamp(amax / FP8_MAX, min=SCALE_FLOOR), 0.0
@@ -273,9 +307,100 @@ def _check(case, a2, a2_scale):
         pytest.param(300, 1024, 352, 1, 1, id="single_expert"),
     ],
 )
-def test_matches_reference(num_tokens, hidden, inter, num_experts, top_k):
-    case = _build_case(num_tokens, hidden, inter, num_experts, top_k)
+@both_activations
+def test_matches_reference(
+    num_tokens, hidden, inter, num_experts, top_k, activation_type
+):
+    case = _build_case(
+        num_tokens, hidden, inter, num_experts, top_k, activation_type=activation_type
+    )
     _check(case, *_run(case))
+
+
+@cute_dsl_available
+@sm90_required
+def test_activation_types_give_different_results():
+    """The tolerance of _check tells the two activations apart: each result fails the
+    other activation's reference."""
+    torch.manual_seed(0)
+    # Gates of order 1, where the two activations differ by tens of percent.
+    x = torch.randn(300, 1024, device="cuda") * 6
+    for activation_type, other in ((GEGLU_TANH, SWIGLU), (SWIGLU, GEGLU_TANH)):
+        case = _build_case(300, 1024, 352, 8, 2, x=x, activation_type=activation_type)
+        a2, a2_scale = _run(case)
+        _check(case, a2, a2_scale)
+        h_other, _ = _reference(dict(case, activation_type=other))
+        valid = case["valid"]
+        deq = a2.float() * a2_scale[:, None]
+        assert _rel_l2(deq[valid], h_other[valid]) > 2 * MAX_REL_L2
+
+
+@cute_dsl_available
+@sm90_required
+def test_swiglu_h_for_negative_and_large_gates(monkeypatch):
+    """The BF16 workspace h of SwiGLU against exact gates and ups: one nonzero x element
+    per token and weights that are short binary fractions make gate and up exact in
+    FP32. Rows: small negative gates, large negative gates down to -96 (exp(-g)
+    overflows below about -88.7; the exact |h| is below 1e-36 there), gates of both
+    signs around 0, and large gates of both signs."""
+    module = importlib.import_module(OP_MODULE)
+    captured = {}
+    run_fc1 = module._run_fc1
+
+    def capturing_run_fc1(*args):
+        captured["h"] = args[-1]
+        return run_fc1(*args)
+
+    monkeypatch.setattr(module, "_run_fc1", capturing_run_fc1)
+    num_tokens, hidden, inter = 4, 1024, 128
+    col = torch.arange(inter, device="cuda")
+    gate = torch.stack(
+        [
+            -0.25 * (1 + col % 16),
+            -8.0 * (1 + col % 12),
+            0.5 * (col % 16 - 8),
+            torch.where(col % 2 == 0, 1.0, -1.0) * 8.0 * (1 + col % 8),
+        ]
+    )
+    up = torch.where(col % 3 == 0, -1.0, 1.0) * (1 + (col % 8) / 8)
+    w_gate_up = torch.zeros(1, 2 * inter, hidden, device="cuda")
+    w_gate_up[0, :inter, :num_tokens] = gate.T
+    w_gate_up[0, inter:, :num_tokens] = up[:, None]
+    w_gate_up = w_gate_up.to(FP8)
+    assert torch.equal(w_gate_up[0, :inter, :num_tokens].float(), gate.T)
+    s_gate_up = torch.ones(1, 2 * inter, device="cuda")
+    x8 = torch.zeros(num_tokens, hidden, device="cuda")
+    x8[torch.arange(num_tokens), torch.arange(num_tokens)] = 1.0
+    ids = torch.zeros(num_tokens, 1, dtype=torch.int32, device="cuda")
+    weights = torch.ones(num_tokens, 1, device="cuda")
+    maps, valid = _route(ids, weights, 1, 1)
+    case = dict(
+        x8=x8.to(FP8),
+        x_scale=torch.ones(num_tokens, device="cuda"),
+        w1=_interleave_up_gate(w_gate_up),
+        w1_scale=_interleave_up_gate(s_gate_up),
+        w_gate_up=w_gate_up,
+        s_gate_up=s_gate_up,
+        maps=maps,
+        ids=ids,
+        weights=weights,
+        valid=valid,
+        top_k=1,
+        inter=inter,
+        activation_type=SWIGLU,
+    )
+    a2, a2_scale = _run(case)
+    torch.cuda.synchronize()
+    h = captured["h"].float()
+    h_ref = (_silu(gate.double()) * up.double()).float()
+    p2e = maps[2].long()
+    for t in range(num_tokens):
+        (row,) = (valid & (p2e == t)).nonzero().flatten().tolist()
+        # One BF16 step is at most 2^-7 of the value; 1e-30 covers the gates whose exact
+        # h is far below the smallest FP8 scale.
+        bound = 2.0**-6 * h_ref[t].abs() + 1e-30
+        assert ((h[row] - h_ref[t]).abs() <= bound).all()
+    _check(case, a2, a2_scale)
 
 
 @cute_dsl_available
@@ -503,6 +628,51 @@ def test_token_count_changes_reuse_the_compiled_kernel(monkeypatch):
     assert len(module._gather_kernel_cache) == 1
 
 
+@cute_dsl_available
+@sm90_required
+def test_activation_types_alternate_in_one_process(monkeypatch):
+    """GeGLU-tanh, SwiGLU, then GeGLU-tanh again on one shape: each call matches its
+    reference, the third repeats the first bitwise, GEMM1 has one compiled kernel per
+    activation and the row quantization one in all (caches swapped for empty ones and
+    restored afterwards)."""
+    module = importlib.import_module(OP_MODULE)
+    monkeypatch.setattr(module, "_gather_kernel_cache", {})
+    monkeypatch.setattr(module, "_row_quant_cache", {})
+    results = []
+    base_case = _build_case(300, 1024, 352, 8, 2)  # one routing for all three calls
+    for activation_type in (GEGLU_TANH, SWIGLU, GEGLU_TANH):
+        case = dict(base_case, activation_type=activation_type)
+        a2, a2_scale = _run(case)
+        _check(case, a2, a2_scale)
+        results.append((a2, a2_scale))
+    assert torch.equal(results[0][0].view(torch.uint8), results[2][0].view(torch.uint8))
+    assert torch.equal(results[0][1], results[2][1])
+    assert not torch.equal(
+        results[0][0].view(torch.uint8), results[1][0].view(torch.uint8)
+    )
+    assert len(module._gather_kernel_cache) == 2
+    assert len(module._row_quant_cache) == 1
+
+
+@cute_dsl_available
+@sm90_required
+@pytest.mark.parametrize(
+    "activation_type",
+    [
+        pytest.param(ActivationType.Relu2.value, id="relu2"),
+        pytest.param(ActivationType.Silu.value, id="silu_not_gated"),
+        pytest.param(99, id="not_an_activation"),
+    ],
+)
+@pytest.mark.parametrize("empty", [False, True], ids=["with_rows", "no_rows"])
+def test_rejects_unsupported_activation_types(activation_type, empty):
+    """Also checked when there is nothing to launch."""
+    case = _empty_case(16, 0) if empty else _build_case(64, 1024, 352, 4, 2)
+    case["activation_type"] = activation_type
+    with pytest.raises(ValueError, match="(?i)activation"):
+        _run(case)
+
+
 def _record_launches(monkeypatch, module, clear_caches=False):
     """Make every kernel the op launches record (current device, stream), and every
     compile its current device; returns (compile_devices, launches). ``clear_caches``
@@ -537,7 +707,8 @@ def _record_launches(monkeypatch, module, clear_caches=False):
 
 @cute_dsl_available
 @sm90_required
-def test_cuda_graph_replay():
+@both_activations
+def test_cuda_graph_replay(activation_type):
     """One capture, three replays with new inputs and routing (active tiles high -> low
     -> high): each replay matches an eager call bitwise."""
     num_tokens, hidden, inter, num_experts, top_k = 1024, 1024, 352, 16, 2
@@ -546,12 +717,11 @@ def test_cuda_graph_replay():
         .expand(num_tokens, top_k)
         .contiguous()
     )
+    shape = (num_tokens, hidden, inter, num_experts, top_k)
     cases = [
-        _build_case(num_tokens, hidden, inter, num_experts, top_k, seed=0),
-        _build_case(
-            num_tokens, hidden, inter, num_experts, top_k, seed=1, ids=concentrated
-        ),
-        _build_case(num_tokens, hidden, inter, num_experts, top_k, seed=2),
+        _build_case(*shape, seed=0, activation_type=activation_type),
+        _build_case(*shape, seed=1, ids=concentrated, activation_type=activation_type),
+        _build_case(*shape, seed=2, activation_type=activation_type),
     ]
     # moe_sort sizes P from T, top_k and E only, so one capture serves all three
     # routings.
@@ -834,7 +1004,8 @@ def test_unsupported_reason_bounds_beyond_testable_sizes(problem, err):
 
 @cute_dsl_available
 @sm90_required
-def test_chain_with_fp8_gemm2():
+@both_activations
+def test_chain_with_fp8_gemm2(activation_type):
     """BF16 x -> per-token FP8 -> moe_sort -> this op -> FP8 GEMM2 with fused finalize,
     against an FP32 MoE reference built from the routing, the router weights and the
     un-interleaved weights; plus the GEMM2 reference fed with the actual a2 to localize
@@ -844,7 +1015,15 @@ def test_chain_with_fp8_gemm2():
     )
 
     num_tokens, hidden, inter, num_experts, top_k = 384, 1024, 352, 8, 2
-    case = _build_case(num_tokens, hidden, inter, num_experts, top_k, seed=7)
+    case = _build_case(
+        num_tokens,
+        hidden,
+        inter,
+        num_experts,
+        top_k,
+        seed=7,
+        activation_type=activation_type,
+    )
     w2 = (
         (torch.randn(num_experts, hidden, inter, device="cuda") * 2)
         .clamp_(-8, 8)
@@ -871,7 +1050,7 @@ def test_chain_with_fp8_gemm2():
         t, j = (case["ids"] == e).nonzero(as_tuple=True)
         w = case["w_gate_up"][e].float() * case["s_gate_up"][e][:, None]
         v = xa[t] @ w.T
-        h = (_gelu_tanh(v[:, :inter]) * v[:, inter:]).to(torch.bfloat16).float()
+        h = (_activation(case)(v[:, :inter]) * v[:, inter:]).to(torch.bfloat16).float()
         s = torch.clamp(h.abs().amax(dim=1) / FP8_MAX, min=SCALE_FLOOR)
         a = (h / s[:, None]).clamp(-FP8_MAX, FP8_MAX).to(FP8).float() * s[:, None]
         contribution = a @ (w2[e].float() * w2_scale[e][:, None]).T

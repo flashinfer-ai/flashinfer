@@ -13,8 +13,9 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
-Host wrapper for the SM90 FP8 MoE GEMM1: gather grouped GEMM + fused GeGLU-tanh + FP8
-quantization of the output (the A operand of the FP8 GEMM2).
+Host wrapper for the SM90 FP8 MoE GEMM1: gather grouped GEMM + fused gated activation
+(GeGLU-tanh or SwiGLU) + FP8 quantization of the output (the A operand of the FP8
+GEMM2).
 """
 
 import functools
@@ -28,6 +29,7 @@ import cutlass.cute as cute
 from cutlass.cute.runtime import make_ptr
 
 from ...cute_dsl.utils import get_max_active_clusters, get_num_sm
+from ...tllm_enums import ActivationType
 from ...utils import get_compute_capability
 from .hopper.contiguous_gather_grouped_gemm_act_fusion_fp8 import (
     CLUSTER_SHAPE_MN,
@@ -35,6 +37,7 @@ from .hopper.contiguous_gather_grouped_gemm_act_fusion_fp8 import (
     Sm90Fp8PermutedRowQuantKernel,
     Sm90Fp8ContiguousGatherGroupedGemmActFusionKernel,
     Sm90Fp8GatherActFusionConfig,
+    normalize_activation_type,
     select_config,
     unsupported_reason,
 )
@@ -138,9 +141,10 @@ def _run_fc1(
     a2,
     a2_scale,
     topk,
+    activation_type,
     h,
 ):
-    """Launch GEMM1 (FP8 gather grouped GEMM + GeGLU-tanh into the BF16 workspace ``h``
+    """Launch GEMM1 (FP8 gather grouped GEMM + activation into the BF16 workspace ``h``
     [P, I]) and the row quantization (``h`` -> ``a2``, ``a2_scale``, padding rows 0 / 0)
     back to back on x's current stream. No input checks (see the public entry); call
     with x's device current."""
@@ -160,7 +164,12 @@ def _run_fc1(
         w1_scale.data_ptr(),
     )
     gemm_dims = (orig_m, permuted_m)
-    config = select_config(inter, int(topk), _gemm1_max_active_clusters(x.device.index))
+    config = select_config(
+        inter,
+        int(topk),
+        _gemm1_max_active_clusters(x.device.index),
+        activation_type=activation_type,
+    )
     gemm_fn = _get_compiled_gather_kernel(
         config, n, k, num_local_experts, gemm_addresses, gemm_dims, stream
     )
@@ -189,11 +198,13 @@ def _check_inputs(
     a2,
     a2_scale,
     topk,
+    activation_type,
 ) -> None:
-    """Metadata checks of the public entry: types, device, dtypes, ranks, shapes,
-    contiguity, alignment, overlap."""
+    """Metadata checks of the public entry: types, activation, device, dtypes, ranks,
+    shapes, contiguity, alignment, overlap."""
     if isinstance(topk, bool) or not isinstance(topk, int) or topk < 1:
         raise ValueError(f"topk must be a positive int, got {topk!r}")
+    normalize_activation_type(activation_type)
     tensors = {
         "x": (x, torch.float8_e4m3fn, 2),
         "x_scale": (x_scale, torch.float32, 1),
@@ -281,9 +292,10 @@ def sm90_fp8_contiguous_gather_grouped_gemm_act_fusion(
     a2_scale: torch.Tensor,
     *,
     topk: int,
+    activation_type: int = ActivationType.GegluTanh.value,
 ) -> None:
-    """MoE GEMM1 on SM90 with FP8 inputs: gather grouped GEMM, GeGLU-tanh and per-row
-    FP8 quantization of the result, the A operand of the FP8 GEMM2
+    """MoE GEMM1 on SM90 with FP8 inputs: gather grouped GEMM, gated activation and
+    per-row FP8 quantization of the result, the A operand of the FP8 GEMM2
     (``sm90_fp8_contiguous_grouped_gemm_finalize_fusion``). Writes ``a2`` and
     ``a2_scale``.
 
@@ -293,12 +305,13 @@ def sm90_fp8_contiguous_gather_grouped_gemm_act_fusion(
 
         acc         = (x[t] * x_scale[t]) @ (w1_weight[e] * w1_scale[e][:, None]).T
         up, gate    = acc[64 j : 64 j + 32], acc[64 j + 32 : 64 j + 64]
-        h           = bf16(gelu_tanh(gate) * up)
+        h           = bf16(act(gate) * up)
         a2_scale[r] = max(max(|h|) / 448, 1 / (448 * 512))
         a2[r]       = e4m3(h * rcp_approx(a2_scale[r]))
 
     ``acc`` has 2I values; block ``j < I / 32`` gives columns ``32 j : 32 j + 32`` of
-    ``h``. The E4M3 conversion rounds to nearest even and saturates.
+    ``h``. ``act`` is ``gelu_tanh`` (GeGLU-tanh) or ``silu`` (SwiGLU), selected by
+    ``activation_type``. The E4M3 conversion rounds to nearest even and saturates.
 
     The first line is the algebraic form: the FP8 WGMMA accumulates
     ``x[t] @ w1_weight[e].T`` in its FP32 accumulator across the whole K loop, with
@@ -337,8 +350,12 @@ def sm90_fp8_contiguous_gather_grouped_gemm_act_fusion(
         ``[P]`` float32 output, the per-row dequantization scale of ``a2``.
     topk : int
         Routes per token (``moe_sort``'s ``top_k``).
+    activation_type : int
+        ``ActivationType.GegluTanh`` (default) or ``ActivationType.Swiglu`` (plain
+        SwiGLU: ``silu(gate) * up``).
 
-    Notes ----- Checked on every call: SM90, ``topk`` (a positive int), dtypes and
+    Notes ----- Checked on every call: SM90, ``topk`` (a positive int),
+    ``activation_type`` (one of the two values), dtypes and
     ranks, that every tensor is contiguous and on ``x``'s CUDA device, the shapes of all
     inputs with the routing maps sized for ``P`` rows, 16-byte alignment of ``x``,
     ``w1_weight`` and ``a2``, that the outputs overlap neither each other nor any input,
@@ -364,6 +381,7 @@ def sm90_fp8_contiguous_gather_grouped_gemm_act_fusion(
         a2,
         a2_scale,
         topk,
+        activation_type,
     )
     num_tokens, hidden = x.shape
     num_experts, n, _ = w1_weight.shape
@@ -396,5 +414,6 @@ def sm90_fp8_contiguous_gather_grouped_gemm_act_fusion(
             a2,
             a2_scale,
             topk,
+            activation_type,
             h,
         )
