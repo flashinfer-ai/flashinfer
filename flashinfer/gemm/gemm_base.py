@@ -9894,6 +9894,10 @@ def mm_mxfp8(
           ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1`` (read at call time)
           disables the kernel: ``"auto"`` keeps the stock path, explicit
           ``backend="specialized"`` raises.
+          The kernel is launched as a programmatic-dependent-launch kernel,
+          like the CuTe-DSL kernels;
+          ``FLASHINFER_MXFP8_SMALLM_SM107_PDL_DISABLE=1`` (read at call time)
+          restores the plain launch.
         - The ``"cake"`` backend runs the generated sm_107a MXFP8 decode programs
           (``flashinfer.gemm.cake_mxfp8_decode_gemm``): float16 output only,
           ``a`` contiguous ``(m, k)``, ``b`` the transpose of a contiguous

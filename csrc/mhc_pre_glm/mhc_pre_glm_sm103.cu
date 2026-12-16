@@ -1,8 +1,13 @@
 // Three-candidate row dispatcher for GLM mHC PRE on GB300.
 // Candidate bodies are unchanged except for removed includes/export,
-// namespace isolation, and the one-time-configuration hardening below:
+// namespace isolation, the RMS epsilon and post multiplier passed to the
+// routed kernels as launch arguments (they were compile-time constants),
+// and the one-time-configuration hardening below:
 // every cudaFuncSetAttribute/occupancy cache is per-device and published
 // only after the CUDA calls succeed, with the lock held through the calls.
+// The split-K configurations additionally run at token counts other than
+// the ones they were tuned at (partial last projection tile), and their
+// epilogue can fold in the output RMSNorm; see mhc_select_path at the end.
 #include <cooperative_groups.h>
 #include <cuda.h>
 #include <cuda_bf16.h>
@@ -13,6 +18,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <map>
 #include <mutex>
 #include <set>
@@ -47,6 +53,9 @@ static bool mhc_attr_once(const void* func, int smem_bytes, int key_salt) {
 #include "compact_small_split.cuh"
 #include "compact_t256.cuh"
 #include "frontier_small_split.cuh"
+
+// Device code of the trailing output-norm launch (mhc_out_norm_kernel).
+#include <flashinfer/mhc/mhc_pre_glm/out_norm.cuh>
 
 // BEGIN_EXACT_BODY_MID 8aca060c6ef731b99e488d5a53c6c6506e26ce0d27ab078b534fb5e8749a156d
 namespace mid_impl {
@@ -931,7 +940,7 @@ __device__ __forceinline__ void sq_acc_f32x2(uint64_t& acc, uint32_t value) {
 }
 
 template <int kSplitK, int kM, int kStages, int kThreads, int kScratchPitch = 32,
-          bool kFloat4Weights = false, bool kProgrammaticTrigger = false>
+          bool kFloat4Weights = false, bool kProgrammaticTrigger = false, bool kTail = false>
 __global__ __launch_bounds__(kThreads) void mhc_project_tma_kernel(
     const __grid_constant__ CUtensorMap res_map, const float* __restrict__ fn,
     __nv_bfloat16* __restrict__ layer_input, int split_base) {
@@ -963,7 +972,12 @@ __global__ __launch_bounds__(kThreads) void mhc_project_tma_kernel(
   const int warp = tid >> 5;
   const int lane = tid & 31;
   const int token0 = static_cast<int>(blockIdx.x) * kM;
-  const int split = static_cast<int>(blockIdx.y) + split_base;
+  // kTail instantiations serve token counts that are not a multiple of kM.
+  // Their last argument carries the token count instead of a split base
+  // (which is 0 on every launch): the tensor map zero-fills rows past the
+  // end of the residual, and the scratch stores for those rows are skipped.
+  const int tail_tokens = split_base;
+  const int split = static_cast<int>(blockIdx.y) + (kTail ? 0 : split_base);
   const int k_begin = split * kSplitSize;
   const uint32_t mma_bar_addr = tc_smem_addr(&mma_bar);
   const uint32_t tmem_slot_addr = tc_smem_addr(&tmem_slot);
@@ -1143,6 +1157,9 @@ __global__ __launch_bounds__(kThreads) void mhc_project_tma_kernel(
         const int j = lane & 7;
         const float value = transpose[j * 32 + ((row_in_warp + 4 * j) & 31)];
         const int row = warp * kRowsPerWarp + row_in_warp;
+        if constexpr (kTail) {
+          if (token0 + row >= tail_tokens) continue;
+        }
         float* scratch =
             reinterpret_cast<float*>(layer_input + static_cast<long long>(token0 + row) * kH);
         scratch[scratch_offset<kSplitK, kScratchPitch>(split, q * 8 + j)] = value;
@@ -1161,6 +1178,9 @@ __global__ __launch_bounds__(kThreads) void mhc_project_tma_kernel(
     const int r = group * 4 + (lane >> 3);
     const int row = warp + kWarps * r;
     if ((lane & 7) == 0) {
+      if constexpr (kTail) {
+        if (token0 + row >= tail_tokens) continue;
+      }
       float* scratch =
           reinterpret_cast<float*>(layer_input + static_cast<long long>(token0 + row) * kH);
       scratch[scratch_offset<kSplitK, kScratchPitch>(split, kNF)] = total;
@@ -1969,6 +1989,22 @@ __device__ __forceinline__ uint32_t fma_bf16x2(uint32_t a, uint32_t b, uint32_t 
   return result;
 }
 
+// Collapse of one packed pair of residual elements in fp32: an fmaf chain over
+// the four streams with the fp32 gates and a single rounding to bf16. The
+// packed chain above rounds the gates and every partial sum to bf16 instead.
+__device__ __forceinline__ uint32_t collapse_fp32_bf16x2(uint32_t x0, uint32_t x1, uint32_t x2,
+                                                         uint32_t x3, const float (&g)[4]) {
+  const float lo =
+      fmaf(g[3], __uint_as_float(x3 << 16),
+           fmaf(g[2], __uint_as_float(x2 << 16),
+                fmaf(g[1], __uint_as_float(x1 << 16), g[0] * __uint_as_float(x0 << 16))));
+  const float hi = fmaf(g[3], __uint_as_float(x3 & 0xffff0000u),
+                        fmaf(g[2], __uint_as_float(x2 & 0xffff0000u),
+                             fmaf(g[1], __uint_as_float(x1 & 0xffff0000u),
+                                  g[0] * __uint_as_float(x0 & 0xffff0000u))));
+  return pack_bf16x2(lo, hi);
+}
+
 __device__ __forceinline__ void sink_rownorm16(float (&m)[16]) {
 #pragma unroll
   for (int a = 0; a < 4; ++a) {
@@ -1990,12 +2026,15 @@ __device__ __forceinline__ void sink_colnorm16(float (&m)[16]) {
 }
 
 template <int kMaxThreads, int kSplitK, int kScratchPitch = kNF + 1, bool kEvictFirst = false,
-          bool kWideEvict = false, bool kScalarSink = false, bool kProgrammaticWait = false>
+          bool kWideEvict = false, bool kScalarSink = false, bool kProgrammaticWait = false,
+          bool kNorm = false, bool kFp32Collapse = false>
 __global__ __launch_bounds__(kMaxThreads, kMaxThreads == 288 ? 2 : 4) void mhc_tf32_epilogue_kernel(
     const __nv_bfloat16* __restrict__ residual, const float* __restrict__ hc_scale,
     const float* __restrict__ hc_base, float* __restrict__ post_mix, float* __restrict__ comb,
-    __nv_bfloat16* __restrict__ layer_input, int tokens) {
+    __nv_bfloat16* __restrict__ layer_input, int tokens, float rms_eps, float post_mult,
+    const __nv_bfloat16* __restrict__ norm_weight, float norm_eps) {
   static_assert(!kWideEvict || kEvictFirst);
+  static_assert(!kNorm || kMaxThreads == 128 || kMaxThreads == 160);
   const int token = static_cast<int>(blockIdx.x);
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
@@ -2033,7 +2072,47 @@ __global__ __launch_bounds__(kMaxThreads, kMaxThreads == 288 ? 2 : 4) void mhc_t
   uint4 wide_first_x1;
   uint4 wide_first_x2;
   uint4 wide_first_x3;
-  if constexpr ((kMaxThreads == 128 || kMaxThreads == 160) && kSplitK >= 64 && !kEvictFirst) {
+  // kNorm instantiations (output RMSNorm fused into the collapse) keep each
+  // worker thread's collapsed vectors in registers until the row's square
+  // sum is known, so they use one worker loop for every configuration and
+  // their own early first-vector load below instead of the per-configuration
+  // ones.
+  uint64_t* norm_bar_ptr = nullptr;
+  float* norm_sq_ptr = nullptr;
+  uint4 norm_first_x0;
+  uint4 norm_first_x1;
+  uint4 norm_first_x2;
+  uint4 norm_first_x3;
+  if constexpr (kNorm) {
+    __shared__ __align__(8) uint64_t norm_bar;
+    __shared__ float norm_sq[kMaxThreads / 32];
+    norm_bar_ptr = &norm_bar;
+    norm_sq_ptr = norm_sq;
+    if (tid == 0) {
+      // One arrival per worker warp; the barrier is first used after the
+      // CTA barriers below.
+      asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(tc_smem_addr(&norm_bar)),
+                   "n"(kMaxThreads / 32 - 1)
+                   : "memory");
+      asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+    }
+    if (warp > 0) {
+      const int first_h2 = 8 * (tid - 32);
+      if constexpr (kEvictFirst) {
+        norm_first_x0 = load_global_evict_first_u128(x + first_h2, evict_first_policy);
+        norm_first_x1 = load_global_evict_first_u128(x + kH + first_h2, evict_first_policy);
+        norm_first_x2 = load_global_evict_first_u128(x + 2 * kH + first_h2, evict_first_policy);
+        norm_first_x3 = load_global_evict_first_u128(x + 3 * kH + first_h2, evict_first_policy);
+      } else {
+        norm_first_x0 = *reinterpret_cast<const uint4*>(x + first_h2);
+        norm_first_x1 = *reinterpret_cast<const uint4*>(x + kH + first_h2);
+        norm_first_x2 = *reinterpret_cast<const uint4*>(x + 2 * kH + first_h2);
+        norm_first_x3 = *reinterpret_cast<const uint4*>(x + 3 * kH + first_h2);
+      }
+    }
+  }
+  if constexpr (!kNorm && (kMaxThreads == 128 || kMaxThreads == 160) && kSplitK >= 64 &&
+                !kEvictFirst) {
     if (warp > 0) {
       const int first_h2 = 8 * (tid - 32);
       wide_first_x0 = *reinterpret_cast<const uint4*>(x + first_h2);
@@ -2135,7 +2214,7 @@ __global__ __launch_bounds__(kMaxThreads, kMaxThreads == 288 ? 2 : 4) void mhc_t
   uint2 t2048_first_x1;
   uint2 t2048_first_x2;
   uint2 t2048_first_x3;
-  if constexpr (kMaxThreads == 128 && kSplitK == 32 && !kEvictFirst) {
+  if constexpr (!kNorm && kMaxThreads == 128 && kSplitK == 32 && !kEvictFirst) {
     if (warp > 0) {
       const int first_h2 = 4 * (tid - 32);
       t2048_first_x0 = *reinterpret_cast<const uint2*>(x + first_h2);
@@ -2149,7 +2228,7 @@ __global__ __launch_bounds__(kMaxThreads, kMaxThreads == 288 ? 2 : 4) void mhc_t
   uint4 t4096_first_x1;
   uint4 t4096_first_x2;
   uint4 t4096_first_x3;
-  if constexpr (kMaxThreads == 128 && kSplitK == 16 && kEvictFirst && !kWideEvict) {
+  if constexpr (!kNorm && kMaxThreads == 128 && kSplitK == 16 && kEvictFirst && !kWideEvict) {
     if (warp > 0) {
       const int first_h2 = 8 * (tid - 32);
       t4096_first_x0 = load_global_evict_first_u128(x + first_h2, evict_first_policy);
@@ -2163,7 +2242,7 @@ __global__ __launch_bounds__(kMaxThreads, kMaxThreads == 288 ? 2 : 4) void mhc_t
   uint64_t twide_first_x1_lo, twide_first_x1_hi;
   uint64_t twide_first_x2_lo, twide_first_x2_hi;
   uint64_t twide_first_x3_lo, twide_first_x3_hi;
-  if constexpr (kMaxThreads == 128 && kEvictFirst && kWideEvict) {
+  if constexpr (!kNorm && kMaxThreads == 128 && kEvictFirst && kWideEvict) {
     if (warp > 0) {
       const int first_h2 = 8 * (tid - 32);
       twide_first_x0_lo = load_global_evict_first_u64(x + first_h2, evict_first_policy);
@@ -2195,7 +2274,7 @@ __global__ __launch_bounds__(kMaxThreads, kMaxThreads == 288 ? 2 : 4) void mhc_t
   if (warp == 0) {
     constexpr unsigned kMask = 0xffffffffu;
     const float sqsum = __shfl_sync(kMask, reduced, kNF);
-    const float inv_rms = rsqrtf(sqsum * (1.0f / static_cast<float>(kK)) + kEps);
+    const float inv_rms = rsqrtf(sqsum * (1.0f / static_cast<float>(kK)) + rms_eps);
     const float logit = lane < kNF ? reduced * inv_rms : 0.0f;
     const float sc0 = __shfl_sync(kMask, sc_reg, 0);
     const float sc1 = __shfl_sync(kMask, sc_reg, 1);
@@ -2207,7 +2286,7 @@ __global__ __launch_bounds__(kMaxThreads, kMaxThreads == 288 ? 2 : 4) void mhc_t
                     kMaxThreads == 288)
         pre_packed[lane] = pack_bf16x2(gate, gate);
     } else if (lane < 8) {
-      post_mix[token * 4 + lane - 4] = sigmoidf_fast(fmaf(logit, sc1, ba_reg));
+      post_mix[token * 4 + lane - 4] = sigmoidf_fast(fmaf(logit, sc1, ba_reg)) * post_mult;
     }
     const int source_lane = lane < 16 ? lane + 8 : 0;
     const float comb_logit = __shfl_sync(kMask, logit, source_lane);
@@ -2262,7 +2341,109 @@ __global__ __launch_bounds__(kMaxThreads, kMaxThreads == 288 ? 2 : 4) void mhc_t
     auto* y2 = reinterpret_cast<__nv_bfloat162*>(layer_input + static_cast<long long>(token) * kH);
     const int worker = tid - 32;
     constexpr int worker_threads = kMaxThreads - 32;
-    if constexpr (kMaxThreads == 128 && kSplitK == 32 && !kEvictFirst) {
+    // kFp32Collapse: the branches below that collapse with the packed bf16
+    // chain use collapse_fp32_bf16x2 on these gates instead.
+    float gate_f[4];
+    if constexpr (kFp32Collapse) {
+      gate_f[0] = pre[0];
+      gate_f[1] = pre[1];
+      gate_f[2] = pre[2];
+      gate_f[3] = pre[3];
+    }
+    if constexpr (kNorm) {
+      // layer_input[t] = bf16(c * rsqrt(mean(c^2) + norm_eps) * weight), with c
+      // the bf16 collapse the other instantiations store, read as fp32.
+      union Bf16x8 {
+        uint4 packed;
+        uint32_t raw[4];
+        __nv_bfloat162 pairs[4];
+      };
+      constexpr int kVecs = kH / 8;
+      constexpr int kVecsPerThread = (kVecs + worker_threads - 1) / worker_threads;
+      const uint32_t gate0 = pre_packed[0];
+      const uint32_t gate1 = pre_packed[1];
+      const uint32_t gate2 = pre_packed[2];
+      const uint32_t gate3 = pre_packed[3];
+      Bf16x8 held[kVecsPerThread];
+      float sq = 0.0f;
+#pragma unroll
+      for (int q = 0; q < kVecsPerThread; ++q) {
+        const int vec = worker + q * worker_threads;
+        if (vec < kVecs) {
+          const int h2 = vec * 8;
+          Bf16x8 x0, x1, x2v, x3;
+          if (q == 0) {
+            x0.packed = norm_first_x0;
+            x1.packed = norm_first_x1;
+            x2v.packed = norm_first_x2;
+            x3.packed = norm_first_x3;
+          } else if constexpr (kEvictFirst) {
+            x0.packed = load_global_evict_first_u128(x + h2, evict_first_policy);
+            x1.packed = load_global_evict_first_u128(x + kH + h2, evict_first_policy);
+            x2v.packed = load_global_evict_first_u128(x + 2 * kH + h2, evict_first_policy);
+            x3.packed = load_global_evict_first_u128(x + 3 * kH + h2, evict_first_policy);
+          } else {
+            x0.packed = *reinterpret_cast<const uint4*>(x + h2);
+            x1.packed = *reinterpret_cast<const uint4*>(x + kH + h2);
+            x2v.packed = *reinterpret_cast<const uint4*>(x + 2 * kH + h2);
+            x3.packed = *reinterpret_cast<const uint4*>(x + 3 * kH + h2);
+          }
+          if constexpr (kFp32Collapse) {
+#pragma unroll
+            for (int half = 0; half < 4; ++half)
+              held[q].raw[half] = collapse_fp32_bf16x2(x0.raw[half], x1.raw[half], x2v.raw[half],
+                                                       x3.raw[half], gate_f);
+          } else {
+#pragma unroll
+            for (int half = 0; half < 4; ++half) {
+              uint32_t result = fma_bf16x2(x0.raw[half], gate0, 0u);
+              result = fma_bf16x2(x1.raw[half], gate1, result);
+              result = fma_bf16x2(x2v.raw[half], gate2, result);
+              held[q].raw[half] = fma_bf16x2(x3.raw[half], gate3, result);
+            }
+          }
+#pragma unroll
+          for (int half = 0; half < 4; ++half) {
+            const float2 c = __bfloat1622float2(held[q].pairs[half]);
+            sq = fmaf(c.x, c.x, sq);
+            sq = fmaf(c.y, c.y, sq);
+          }
+        }
+      }
+#pragma unroll
+      for (int offset = 16; offset > 0; offset >>= 1)
+        sq += __shfl_xor_sync(0xffffffffu, sq, offset);
+      // Worker-warp-only barrier: warp 0 is still in the Sinkhorn chain.
+      const uint32_t norm_bar_addr = tc_smem_addr(norm_bar_ptr);
+      if (lane == 0) {
+        norm_sq_ptr[warp - 1] = sq;
+        asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(norm_bar_addr) : "memory");
+      }
+      tc_wait_mbar(norm_bar_addr, 0);
+      float row_sq = 0.0f;
+#pragma unroll
+      for (int w = 0; w < kMaxThreads / 32 - 1; ++w) row_sq += norm_sq_ptr[w];
+      const float norm_scale = rsqrtf(row_sq * (1.0f / static_cast<float>(kH)) + norm_eps);
+#pragma unroll
+      for (int q = 0; q < kVecsPerThread; ++q) {
+        const int vec = worker + q * worker_threads;
+        if (vec < kVecs) {
+          Bf16x8 wv, out;
+          wv.packed = *reinterpret_cast<const uint4*>(norm_weight + vec * 8);
+#pragma unroll
+          for (int half = 0; half < 4; ++half) {
+            const float2 c = __bfloat1622float2(held[q].pairs[half]);
+            const float2 w = __bfloat1622float2(wv.pairs[half]);
+            out.pairs[half] = __floats2bfloat162_rn(c.x * norm_scale * w.x, c.y * norm_scale * w.y);
+          }
+          if constexpr (kWideEvict) {
+            store_global_evict_first_u128(y2 + vec * 4, out.packed, evict_first_policy);
+          } else {
+            *reinterpret_cast<uint4*>(y2 + vec * 4) = out.packed;
+          }
+        }
+      }
+    } else if constexpr (kMaxThreads == 128 && kSplitK == 32 && !kEvictFirst) {
       union Bf16x4 {
         uint2 packed;
         __nv_bfloat162 pairs[2];
@@ -2325,12 +2506,19 @@ __global__ __launch_bounds__(kMaxThreads, kMaxThreads == 288 ? 2 : 4) void mhc_t
         x1.packed = wide_first_x1;
         x2v.packed = wide_first_x2;
         x3.packed = wide_first_x3;
+        if constexpr (kFp32Collapse) {
 #pragma unroll
-        for (int half = 0; half < 4; ++half) {
-          uint32_t result = fma_bf16x2(x0.raw[half], gate0, 0u);
-          result = fma_bf16x2(x1.raw[half], gate1, result);
-          result = fma_bf16x2(x2v.raw[half], gate2, result);
-          out.raw[half] = fma_bf16x2(x3.raw[half], gate3, result);
+          for (int half = 0; half < 4; ++half)
+            out.raw[half] = collapse_fp32_bf16x2(x0.raw[half], x1.raw[half], x2v.raw[half],
+                                                 x3.raw[half], gate_f);
+        } else {
+#pragma unroll
+          for (int half = 0; half < 4; ++half) {
+            uint32_t result = fma_bf16x2(x0.raw[half], gate0, 0u);
+            result = fma_bf16x2(x1.raw[half], gate1, result);
+            result = fma_bf16x2(x2v.raw[half], gate2, result);
+            out.raw[half] = fma_bf16x2(x3.raw[half], gate3, result);
+          }
         }
         *reinterpret_cast<uint4*>(y2 + 4 * worker) = out.packed;
       }
@@ -2343,7 +2531,12 @@ __global__ __launch_bounds__(kMaxThreads, kMaxThreads == 288 ? 2 : 4) void mhc_t
         x2v.packed = *reinterpret_cast<const uint4*>(x + 2 * kH + h2);
         x3.packed = *reinterpret_cast<const uint4*>(x + 3 * kH + h2);
         Bf16x8 out;
-        if constexpr (kMaxThreads == 160) {
+        if constexpr (kFp32Collapse) {
+#pragma unroll
+          for (int half = 0; half < 4; ++half)
+            out.raw[half] = collapse_fp32_bf16x2(x0.raw[half], x1.raw[half], x2v.raw[half],
+                                                 x3.raw[half], gate_f);
+        } else if constexpr (kMaxThreads == 160) {
           uint32_t accum[4];
 #pragma unroll
           for (int half = 0; half < 4; ++half) accum[half] = fma_bf16x2(x0.raw[half], gate0, 0u);
@@ -2385,12 +2578,19 @@ __global__ __launch_bounds__(kMaxThreads, kMaxThreads == 288 ? 2 : 4) void mhc_t
         x2v.packed = *reinterpret_cast<const uint4*>(x + 2 * kH + h2);
         x3.packed = *reinterpret_cast<const uint4*>(x + 3 * kH + h2);
         Bf16x8 out;
+        if constexpr (kFp32Collapse) {
 #pragma unroll
-        for (int half = 0; half < 4; ++half) {
-          uint32_t result = fma_bf16x2(x0.raw[half], gate0, 0u);
-          result = fma_bf16x2(x1.raw[half], gate1, result);
-          result = fma_bf16x2(x2v.raw[half], gate2, result);
-          out.raw[half] = fma_bf16x2(x3.raw[half], gate3, result);
+          for (int half = 0; half < 4; ++half)
+            out.raw[half] = collapse_fp32_bf16x2(x0.raw[half], x1.raw[half], x2v.raw[half],
+                                                 x3.raw[half], gate_f);
+        } else {
+#pragma unroll
+          for (int half = 0; half < 4; ++half) {
+            uint32_t result = fma_bf16x2(x0.raw[half], gate0, 0u);
+            result = fma_bf16x2(x1.raw[half], gate1, result);
+            result = fma_bf16x2(x2v.raw[half], gate2, result);
+            out.raw[half] = fma_bf16x2(x3.raw[half], gate3, result);
+          }
         }
         *reinterpret_cast<uint4*>(y2 + pair) = out.packed;
       }
@@ -2410,18 +2610,25 @@ __global__ __launch_bounds__(kMaxThreads, kMaxThreads == 288 ? 2 : 4) void mhc_t
         x1.packed = t4096_first_x1;
         x2v.packed = t4096_first_x2;
         x3.packed = t4096_first_x3;
-        uint32_t accum[4];
+        if constexpr (kFp32Collapse) {
 #pragma unroll
-        for (int half = 0; half < 4; ++half) accum[half] = fma_bf16x2(x0.raw[half], gate0, 0u);
+          for (int half = 0; half < 4; ++half)
+            out.raw[half] = collapse_fp32_bf16x2(x0.raw[half], x1.raw[half], x2v.raw[half],
+                                                 x3.raw[half], gate_f);
+        } else {
+          uint32_t accum[4];
 #pragma unroll
-        for (int half = 0; half < 4; ++half)
-          accum[half] = fma_bf16x2(x1.raw[half], gate1, accum[half]);
+          for (int half = 0; half < 4; ++half) accum[half] = fma_bf16x2(x0.raw[half], gate0, 0u);
 #pragma unroll
-        for (int half = 0; half < 4; ++half)
-          accum[half] = fma_bf16x2(x2v.raw[half], gate2, accum[half]);
+          for (int half = 0; half < 4; ++half)
+            accum[half] = fma_bf16x2(x1.raw[half], gate1, accum[half]);
 #pragma unroll
-        for (int half = 0; half < 4; ++half)
-          out.raw[half] = fma_bf16x2(x3.raw[half], gate3, accum[half]);
+          for (int half = 0; half < 4; ++half)
+            accum[half] = fma_bf16x2(x2v.raw[half], gate2, accum[half]);
+#pragma unroll
+          for (int half = 0; half < 4; ++half)
+            out.raw[half] = fma_bf16x2(x3.raw[half], gate3, accum[half]);
+        }
         *reinterpret_cast<uint4*>(y2 + first_pair) = out.packed;
       }
 #pragma unroll 2
@@ -2433,18 +2640,25 @@ __global__ __launch_bounds__(kMaxThreads, kMaxThreads == 288 ? 2 : 4) void mhc_t
         x2v.packed = load_global_evict_first_u128(x + 2 * kH + h2, evict_first_policy);
         x3.packed = load_global_evict_first_u128(x + 3 * kH + h2, evict_first_policy);
         Bf16x8 out;
-        uint32_t accum[4];
+        if constexpr (kFp32Collapse) {
 #pragma unroll
-        for (int half = 0; half < 4; ++half) accum[half] = fma_bf16x2(x0.raw[half], gate0, 0u);
+          for (int half = 0; half < 4; ++half)
+            out.raw[half] = collapse_fp32_bf16x2(x0.raw[half], x1.raw[half], x2v.raw[half],
+                                                 x3.raw[half], gate_f);
+        } else {
+          uint32_t accum[4];
 #pragma unroll
-        for (int half = 0; half < 4; ++half)
-          accum[half] = fma_bf16x2(x1.raw[half], gate1, accum[half]);
+          for (int half = 0; half < 4; ++half) accum[half] = fma_bf16x2(x0.raw[half], gate0, 0u);
 #pragma unroll
-        for (int half = 0; half < 4; ++half)
-          accum[half] = fma_bf16x2(x2v.raw[half], gate2, accum[half]);
+          for (int half = 0; half < 4; ++half)
+            accum[half] = fma_bf16x2(x1.raw[half], gate1, accum[half]);
 #pragma unroll
-        for (int half = 0; half < 4; ++half)
-          out.raw[half] = fma_bf16x2(x3.raw[half], gate3, accum[half]);
+          for (int half = 0; half < 4; ++half)
+            accum[half] = fma_bf16x2(x2v.raw[half], gate2, accum[half]);
+#pragma unroll
+          for (int half = 0; half < 4; ++half)
+            out.raw[half] = fma_bf16x2(x3.raw[half], gate3, accum[half]);
+        }
         *reinterpret_cast<uint4*>(y2 + pair) = out.packed;
       }
     } else if constexpr (kWideEvict) {
@@ -2468,12 +2682,19 @@ __global__ __launch_bounds__(kMaxThreads, kMaxThreads == 288 ? 2 : 4) void mhc_t
         x2v.halves[1] = twide_first_x2_hi;
         x3.halves[0] = twide_first_x3_lo;
         x3.halves[1] = twide_first_x3_hi;
+        if constexpr (kFp32Collapse) {
 #pragma unroll
-        for (int half = 0; half < 4; ++half) {
-          uint32_t result = fma_bf16x2(x0.raw[half], gate0, 0u);
-          result = fma_bf16x2(x1.raw[half], gate1, result);
-          result = fma_bf16x2(x2v.raw[half], gate2, result);
-          out.raw[half] = fma_bf16x2(x3.raw[half], gate3, result);
+          for (int half = 0; half < 4; ++half)
+            out.raw[half] = collapse_fp32_bf16x2(x0.raw[half], x1.raw[half], x2v.raw[half],
+                                                 x3.raw[half], gate_f);
+        } else {
+#pragma unroll
+          for (int half = 0; half < 4; ++half) {
+            uint32_t result = fma_bf16x2(x0.raw[half], gate0, 0u);
+            result = fma_bf16x2(x1.raw[half], gate1, result);
+            result = fma_bf16x2(x2v.raw[half], gate2, result);
+            out.raw[half] = fma_bf16x2(x3.raw[half], gate3, result);
+          }
         }
         store_global_evict_first_u128(y2 + first_pair, out.packed, evict_first_policy);
       }
@@ -2490,12 +2711,19 @@ __global__ __launch_bounds__(kMaxThreads, kMaxThreads == 288 ? 2 : 4) void mhc_t
         x3.halves[0] = load_global_evict_first_u64(x + 3 * kH + h2, evict_first_policy);
         x3.halves[1] = load_global_evict_first_u64(x + 3 * kH + h2 + 4, evict_first_policy);
         Bf16x8 out;
+        if constexpr (kFp32Collapse) {
 #pragma unroll
-        for (int half = 0; half < 4; ++half) {
-          uint32_t result = fma_bf16x2(x0.raw[half], gate0, 0u);
-          result = fma_bf16x2(x1.raw[half], gate1, result);
-          result = fma_bf16x2(x2v.raw[half], gate2, result);
-          out.raw[half] = fma_bf16x2(x3.raw[half], gate3, result);
+          for (int half = 0; half < 4; ++half)
+            out.raw[half] = collapse_fp32_bf16x2(x0.raw[half], x1.raw[half], x2v.raw[half],
+                                                 x3.raw[half], gate_f);
+        } else {
+#pragma unroll
+          for (int half = 0; half < 4; ++half) {
+            uint32_t result = fma_bf16x2(x0.raw[half], gate0, 0u);
+            result = fma_bf16x2(x1.raw[half], gate1, result);
+            result = fma_bf16x2(x2v.raw[half], gate2, result);
+            out.raw[half] = fma_bf16x2(x3.raw[half], gate3, result);
+          }
         }
         store_global_evict_first_u128(y2 + pair, out.packed, evict_first_policy);
       }
@@ -3027,10 +3255,12 @@ static void launch_proj_pipe(int tokens, const __nv_bfloat16* res, const float* 
 }
 
 template <int kMaxThreads, int kSplitK, int kScratchPitch = kNF + 1, bool kEvictFirst = false,
-          bool kWideEvict = false, bool kScalarSink = false>
+          bool kWideEvict = false, bool kScalarSink = false, bool kNorm = false,
+          bool kFp32Collapse = false>
 static void launch_epilogue_pdl(int tokens, const __nv_bfloat16* residual, const float* scale,
                                 const float* base, float* post, float* comb, __nv_bfloat16* layer,
-                                cudaStream_t stream) {
+                                cudaStream_t stream, float rms_eps, float post_mult,
+                                const __nv_bfloat16* norm_weight = nullptr, float norm_eps = 0.0f) {
   cudaLaunchConfig_t config = {};
   config.gridDim = dim3(tokens, 1, 1);
   config.blockDim = dim3(kMaxThreads, 1, 1);
@@ -3043,13 +3273,15 @@ static void launch_epilogue_pdl(int tokens, const __nv_bfloat16* residual, const
   config.numAttrs = 1;
   cudaLaunchKernelEx(&config,
                      mhc_tf32_epilogue_kernel<kMaxThreads, kSplitK, kScratchPitch, kEvictFirst,
-                                              kWideEvict, kScalarSink, true>,
-                     residual, scale, base, post, comb, layer, tokens);
+                                              kWideEvict, kScalarSink, true, kNorm, kFp32Collapse>,
+                     residual, scale, base, post, comb, layer, tokens, rms_eps, post_mult,
+                     norm_weight, norm_eps);
 }
 
 static void launch_pipe(int tokens, const __nv_bfloat16* residual_p, const float* fn_p,
                         const float* scale_p, const float* base_p, float* post_p, float* comb_p,
-                        __nv_bfloat16* layer_p, cudaStream_t stream) {
+                        __nv_bfloat16* layer_p, cudaStream_t stream, float rms_eps,
+                        float post_mult) {
   if (tokens == 256) {
     constexpr int kTcgenSmemBytes = 4 * (64 + 24) * 128;
     mhc_attr_once((const void*)mhc_project_tcgen_kernel<64, 64, 256, false, true, 256, false, false,
@@ -3058,8 +3290,8 @@ static void launch_pipe(int tokens, const __nv_bfloat16* residual_p, const float
     mhc_project_tcgen_kernel<64, 64, 256, false, true, 256, false, false, false, true, true, 25,
                              true><<<dim3(tokens / 64, 64), 256, kTcgenSmemBytes, stream>>>(
         residual_p, fn_p, layer_p, tokens);
-    launch_epilogue_pdl<160, 64, 25, false, false, true>(tokens, residual_p, scale_p, base_p,
-                                                         post_p, comb_p, layer_p, stream);
+    launch_epilogue_pdl<160, 64, 25, false, false, true>(
+        tokens, residual_p, scale_p, base_p, post_p, comb_p, layer_p, stream, rms_eps, post_mult);
   } else if (tokens == 512) {
     constexpr int kTcgenSmemBytes = 4 * (64 + 24) * 128;
     mhc_attr_once((const void*)mhc_project_tcgen_kernel<64, 64, 256, false, true, 256, false, false,
@@ -3068,38 +3300,185 @@ static void launch_pipe(int tokens, const __nv_bfloat16* residual_p, const float
     mhc_project_tcgen_kernel<64, 64, 256, false, true, 256, false, false, false, false, true, 24,
                              true><<<dim3(tokens / 64, 64), 256, kTcgenSmemBytes, stream>>>(
         residual_p, fn_p, layer_p, tokens);
-    launch_epilogue_pdl<160, 64, 24, false, false, true>(tokens, residual_p, scale_p, base_p,
-                                                         post_p, comb_p, layer_p, stream);
+    launch_epilogue_pdl<160, 64, 24, false, false, true>(
+        tokens, residual_p, scale_p, base_p, post_p, comb_p, layer_p, stream, rms_eps, post_mult);
   } else if (tokens == 1024) {
     launch_proj_pipe<64, 128, 2, 64, 128, 24, true, true, true, true>(tokens, residual_p, fn_p,
                                                                       layer_p, stream);
-    launch_epilogue_pdl<160, 64, 24, false, false, true>(tokens, residual_p, scale_p, base_p,
-                                                         post_p, comb_p, layer_p, stream);
+    launch_epilogue_pdl<160, 64, 24, false, false, true>(
+        tokens, residual_p, scale_p, base_p, post_p, comb_p, layer_p, stream, rms_eps, post_mult);
   } else if (tokens == 2048) {
     launch_proj_pipe<32, 128, 2, 64, 128, 24, true, true, true, true>(tokens, residual_p, fn_p,
                                                                       layer_p, stream);
     launch_epilogue_pdl<128, 32, 24>(tokens, residual_p, scale_p, base_p, post_p, comb_p, layer_p,
-                                     stream);
+                                     stream, rms_eps, post_mult);
   } else if (tokens == 4096) {
     launch_proj_tma<16, 128, 2, 128, 24, true, true>(tokens, residual_p, fn_p, layer_p, stream);
     launch_epilogue_pdl<128, 16, 24, true>(tokens, residual_p, scale_p, base_p, post_p, comb_p,
-                                           layer_p, stream);
+                                           layer_p, stream, rms_eps, post_mult);
   } else if (tokens == 8192) {
     launch_proj_tma<8, 128, 2, 128, 24, true, true>(tokens, residual_p, fn_p, layer_p, stream);
     launch_epilogue_pdl<128, 8, 24, true, true>(tokens, residual_p, scale_p, base_p, post_p, comb_p,
-                                                layer_p, stream);
+                                                layer_p, stream, rms_eps, post_mult);
   } else {
     launch_proj_tma<4, 128, 2, 256, 25, false, true>(tokens, residual_p, fn_p, layer_p, stream);
     launch_epilogue_pdl<128, 4, 25, true, true>(tokens, residual_p, scale_p, base_p, post_p, comb_p,
-                                                layer_p, stream);
+                                                layer_p, stream, rms_eps, post_mult);
   }
+}
+
+template <int kSplitK, int kM, int kStages, int kThreads, int kScratchPitch, bool kFloat4Weights>
+static bool launch_proj_tma_tail(int tokens, const __nv_bfloat16* res, const float* fnp,
+                                 __nv_bfloat16* lip, cudaStream_t stream) {
+  constexpr int kSmem = kStages * (kM + kNF) * 128;
+  alignas(64) CUtensorMap res_map;
+  if (!encode_residual_map(&res_map, res, tokens, kM)) return false;
+  mhc_project_tma_kernel<kSplitK, kM, kStages, kThreads, kScratchPitch, kFloat4Weights, true, true>
+      <<<dim3((tokens + kM - 1) / kM, kSplitK), kThreads, kSmem, stream>>>(res_map, fnp, lip,
+                                                                           tokens);
+  return true;
+}
+
+template <bool kFullM, bool kPipelineTmemLoad, int kScratchPitch, int kSalt>
+static void launch_proj_tcgen64(int tokens, const __nv_bfloat16* res, const float* fnp,
+                                __nv_bfloat16* lip, cudaStream_t stream) {
+  constexpr int kTcgenSmemBytes = 4 * (64 + 24) * 128;
+  mhc_attr_once(
+      (const void*)mhc_project_tcgen_kernel<64, 64, 256, false, kFullM, 256, false, false, false,
+                                            kPipelineTmemLoad, true, kScratchPitch, true>,
+      kTcgenSmemBytes, kSalt);
+  mhc_project_tcgen_kernel<64, 64, 256, false, kFullM, 256, false, false, false, kPipelineTmemLoad,
+                           true, kScratchPitch, true>
+      <<<dim3((tokens + 63) / 64, 64), 256, kTcgenSmemBytes, stream>>>(res, fnp, lip, tokens);
+}
+
+template <int kMaxThreads, int kSplitK, int kScratchPitch, bool kEvictFirst, bool kWideEvict,
+          bool kScalarSink>
+static void launch_epilogue_any(int tokens, const __nv_bfloat16* residual, const float* scale,
+                                const float* base, float* post, float* comb, __nv_bfloat16* layer,
+                                cudaStream_t stream, float rms_eps, float post_mult,
+                                const __nv_bfloat16* norm_weight, float norm_eps,
+                                bool fp32_collapse) {
+  if (norm_weight != nullptr) {
+    if (fp32_collapse)
+      launch_epilogue_pdl<kMaxThreads, kSplitK, kScratchPitch, kEvictFirst, kWideEvict, kScalarSink,
+                          true, true>(tokens, residual, scale, base, post, comb, layer, stream,
+                                      rms_eps, post_mult, norm_weight, norm_eps);
+    else
+      launch_epilogue_pdl<kMaxThreads, kSplitK, kScratchPitch, kEvictFirst, kWideEvict, kScalarSink,
+                          true>(tokens, residual, scale, base, post, comb, layer, stream, rms_eps,
+                                post_mult, norm_weight, norm_eps);
+  } else if (fp32_collapse) {
+    launch_epilogue_pdl<kMaxThreads, kSplitK, kScratchPitch, kEvictFirst, kWideEvict, kScalarSink,
+                        false, true>(tokens, residual, scale, base, post, comb, layer, stream,
+                                     rms_eps, post_mult);
+  } else {
+    launch_epilogue_pdl<kMaxThreads, kSplitK, kScratchPitch, kEvictFirst, kWideEvict, kScalarSink>(
+        tokens, residual, scale, base, post, comb, layer, stream, rms_eps, post_mult);
+  }
+}
+
+// Launch configuration `cfg` (0..6: the configurations tuned at 256, 512,
+// 1024, 2048, 4096, 8192 and 16384 tokens) at any token count. A token count
+// that is a multiple of the configuration's projection tile runs the tuned
+// projection kernel on a different grid; any other count runs a projection
+// instantiation that handles a partial last tile. `fp32_collapse` selects the
+// epilogue that forms layer_input in fp32 with one rounding instead of the
+// packed bf16 chain (see mhc_fp32_collapse). Returns false, having launched
+// nothing, when the partial-tile instantiation cannot be set up.
+static bool launch_bucketed(int cfg, int tokens, const __nv_bfloat16* residual_p, const float* fn_p,
+                            const float* scale_p, const float* base_p, float* post_p, float* comb_p,
+                            __nv_bfloat16* layer_p, cudaStream_t stream, float rms_eps,
+                            float post_mult, const __nv_bfloat16* norm_p, float norm_eps,
+                            bool fp32_collapse) {
+  const bool full64 = tokens % 64 == 0;
+  const bool full128 = tokens % 128 == 0;
+#define MHC_EPI(FP32, ...)                                                                       \
+  launch_epilogue_any<__VA_ARGS__>(tokens, residual_p, scale_p, base_p, post_p, comb_p, layer_p, \
+                                   stream, rms_eps, post_mult, norm_p, norm_eps, FP32)
+  switch (cfg) {
+    case 0:
+      if (full64)
+        launch_proj_tcgen64<true, true, 25, 2>(tokens, residual_p, fn_p, layer_p, stream);
+      else
+        launch_proj_tcgen64<false, true, 25, 4>(tokens, residual_p, fn_p, layer_p, stream);
+      MHC_EPI(fp32_collapse, 160, 64, 25, false, false, true);
+      return true;
+    case 1:
+      if (full64)
+        launch_proj_tcgen64<true, false, 24, 3>(tokens, residual_p, fn_p, layer_p, stream);
+      else
+        launch_proj_tcgen64<false, false, 24, 5>(tokens, residual_p, fn_p, layer_p, stream);
+      MHC_EPI(fp32_collapse, 160, 64, 24, false, false, true);
+      return true;
+    case 2:
+      if (full128)
+        launch_proj_pipe<64, 128, 2, 64, 128, 24, true, true, true, true>(tokens, residual_p, fn_p,
+                                                                          layer_p, stream);
+      else if (!launch_proj_tma_tail<64, 128, 2, 128, 24, true>(tokens, residual_p, fn_p, layer_p,
+                                                                stream))
+        return false;
+      MHC_EPI(fp32_collapse, 160, 64, 24, false, false, true);
+      return true;
+    case 3:
+      if (full128)
+        launch_proj_pipe<32, 128, 2, 64, 128, 24, true, true, true, true>(tokens, residual_p, fn_p,
+                                                                          layer_p, stream);
+      else if (!launch_proj_tma_tail<32, 128, 2, 128, 24, true>(tokens, residual_p, fn_p, layer_p,
+                                                                stream))
+        return false;
+      // This epilogue already collapses in fp32, and runs without the norm
+      // folded in.
+      MHC_EPI(false, 128, 32, 24, false, false, false);
+      return true;
+    case 4:
+      if (full128)
+        launch_proj_tma<16, 128, 2, 128, 24, true, true>(tokens, residual_p, fn_p, layer_p, stream);
+      else if (!launch_proj_tma_tail<16, 128, 2, 128, 24, true>(tokens, residual_p, fn_p, layer_p,
+                                                                stream))
+        return false;
+      MHC_EPI(fp32_collapse, 128, 16, 24, true, false, false);
+      return true;
+    case 5:
+      if (full128)
+        launch_proj_tma<8, 128, 2, 128, 24, true, true>(tokens, residual_p, fn_p, layer_p, stream);
+      else if (!launch_proj_tma_tail<8, 128, 2, 128, 24, true>(tokens, residual_p, fn_p, layer_p,
+                                                               stream))
+        return false;
+      MHC_EPI(fp32_collapse, 128, 8, 24, true, true, false);
+      return true;
+    default:
+      if (full128)
+        launch_proj_tma<4, 128, 2, 256, 25, false, true>(tokens, residual_p, fn_p, layer_p, stream);
+      else if (!launch_proj_tma_tail<4, 128, 2, 256, 25, false>(tokens, residual_p, fn_p, layer_p,
+                                                                stream))
+        return false;
+      MHC_EPI(fp32_collapse, 128, 4, 25, true, true, false);
+      return true;
+  }
+#undef MHC_EPI
 }
 
 }  // namespace
 
+bool RunBucketed(int cfg, ffi::TensorView residual, ffi::TensorView fn, ffi::TensorView hc_scale,
+                 ffi::TensorView hc_base, ffi::TensorView post_mix, ffi::TensorView comb,
+                 ffi::TensorView layer_input, float rms_eps, float post_mult,
+                 const __nv_bfloat16* norm_p, float norm_eps, bool fp32_collapse) {
+  cudaStream_t stream =
+      static_cast<cudaStream_t>(TVMFFIEnvGetStream(kDLCUDA, residual.device().device_id));
+  return launch_bucketed(
+      cfg, static_cast<int>(residual.size(0)),
+      static_cast<const __nv_bfloat16*>(residual.data_ptr()),
+      static_cast<const float*>(fn.data_ptr()), static_cast<const float*>(hc_scale.data_ptr()),
+      static_cast<const float*>(hc_base.data_ptr()), static_cast<float*>(post_mix.data_ptr()),
+      static_cast<float*>(comb.data_ptr()), static_cast<__nv_bfloat16*>(layer_input.data_ptr()),
+      stream, rms_eps, post_mult, norm_p, norm_eps, fp32_collapse);
+}
+
 void Run(ffi::TensorView residual, ffi::TensorView fn, ffi::TensorView hc_scale,
          ffi::TensorView hc_base, ffi::TensorView post_mix, ffi::TensorView comb,
-         ffi::TensorView layer_input) {
+         ffi::TensorView layer_input, float rms_eps, float post_mult) {
   const int tokens = static_cast<int>(residual.size(0));
   cudaStream_t stream =
       static_cast<cudaStream_t>(TVMFFIEnvGetStream(kDLCUDA, residual.device().device_id));
@@ -3112,33 +3491,39 @@ void Run(ffi::TensorView residual, ffi::TensorView fn, ffi::TensorView hc_scale,
   auto* layer_p = static_cast<__nv_bfloat16*>(layer_input.data_ptr());
   if (tokens == 256 || tokens == 512 || tokens == 1024 || tokens == 2048 || tokens == 4096 ||
       tokens == 8192 || tokens == 16384) {
-    launch_pipe(tokens, residual_p, fn_p, scale_p, base_p, post_p, comb_p, layer_p, stream);
+    launch_pipe(tokens, residual_p, fn_p, scale_p, base_p, post_p, comb_p, layer_p, stream, rms_eps,
+                post_mult);
   } else {
     if (tokens <= 256) {
       mhc_project_bf16_m64_kernel<64>
           <<<dim3((tokens + 63) / 64, 64), 256, 0, stream>>>(residual_p, fn_p, layer_p, tokens);
-      mhc_tf32_epilogue_kernel<128, 64><<<tokens, 128, 0, stream>>>(
-          residual_p, scale_p, base_p, post_p, comb_p, layer_p, tokens);
+      mhc_tf32_epilogue_kernel<128, 64>
+          <<<tokens, 128, 0, stream>>>(residual_p, scale_p, base_p, post_p, comb_p, layer_p, tokens,
+                                       rms_eps, post_mult, nullptr, 0.0f);
     } else if (tokens <= 512) {
       mhc_project_bf16_m64_kernel<32>
           <<<dim3((tokens + 63) / 64, 32), 256, 0, stream>>>(residual_p, fn_p, layer_p, tokens);
-      mhc_tf32_epilogue_kernel<128, 32><<<tokens, 128, 0, stream>>>(
-          residual_p, scale_p, base_p, post_p, comb_p, layer_p, tokens);
+      mhc_tf32_epilogue_kernel<128, 32>
+          <<<tokens, 128, 0, stream>>>(residual_p, scale_p, base_p, post_p, comb_p, layer_p, tokens,
+                                       rms_eps, post_mult, nullptr, 0.0f);
     } else if (tokens <= 1024) {
       mhc_project_bf16_m64_kernel<16>
           <<<dim3((tokens + 63) / 64, 16), 256, 0, stream>>>(residual_p, fn_p, layer_p, tokens);
-      mhc_tf32_epilogue_kernel<128, 16><<<tokens, 128, 0, stream>>>(
-          residual_p, scale_p, base_p, post_p, comb_p, layer_p, tokens);
+      mhc_tf32_epilogue_kernel<128, 16>
+          <<<tokens, 128, 0, stream>>>(residual_p, scale_p, base_p, post_p, comb_p, layer_p, tokens,
+                                       rms_eps, post_mult, nullptr, 0.0f);
     } else if (tokens <= 2048) {
       mhc_project_bf16_m64_kernel<8>
           <<<dim3((tokens + 63) / 64, 8), 256, 0, stream>>>(residual_p, fn_p, layer_p, tokens);
-      mhc_tf32_epilogue_kernel<128, 8><<<tokens, 128, 0, stream>>>(residual_p, scale_p, base_p,
-                                                                   post_p, comb_p, layer_p, tokens);
+      mhc_tf32_epilogue_kernel<128, 8>
+          <<<tokens, 128, 0, stream>>>(residual_p, scale_p, base_p, post_p, comb_p, layer_p, tokens,
+                                       rms_eps, post_mult, nullptr, 0.0f);
     } else {
       mhc_project_bf16_m64_kernel<4>
           <<<dim3((tokens + 63) / 64, 4), 256, 0, stream>>>(residual_p, fn_p, layer_p, tokens);
-      mhc_tf32_epilogue_kernel<128, 4><<<tokens, 128, 0, stream>>>(residual_p, scale_p, base_p,
-                                                                   post_p, comb_p, layer_p, tokens);
+      mhc_tf32_epilogue_kernel<128, 4>
+          <<<tokens, 128, 0, stream>>>(residual_p, scale_p, base_p, post_p, comb_p, layer_p, tokens,
+                                       rms_eps, post_mult, nullptr, 0.0f);
     }
   }
 }
@@ -3147,20 +3532,103 @@ void Run(ffi::TensorView residual, ffi::TensorView fn, ffi::TensorView hc_scale,
 
 namespace ffi = tvm::ffi;
 
+// Launch policy for a token count T, measured on GB300 at the GLM-5.3
+// geometry. `path` is kPathCompact / kPathSplit for the two persistent
+// kernels or 0..6 for the split-K configurations tuned at 256, 512, 1024,
+// 2048, 4096, 8192 and 16384 tokens; each of those runs at any T (see
+// launch_bucketed), so cost is smooth in T instead of dropping to the
+// generic kernels off the tuned counts. `fuse_norm` says whether the output
+// norm is folded into the epilogue or runs as a trailing launch: folding
+// wins except behind the two epilogues that keep few vectors per thread.
+// `packed` asks for the dedicated packed-chain kernels where they exist
+// (see mhc_packed_collapse_requested); it only changes the path at T = 128,
+// whose dedicated kernel is a separate persistent kernel.
+constexpr int kPathCompact = -1;
+constexpr int kPathSplit = -2;
+
+struct MhcPath {
+  int path;
+  bool fuse_norm;
+};
+
+static MhcPath mhc_select_path(int T, bool has_norm, bool packed) {
+  if (has_norm) {
+    if (T <= 16) return {kPathCompact, false};
+    if (T <= 256) return {0, true};
+    if (T <= 576) return {1, true};
+    if (T <= 1216) return {2, true};
+    if (T <= 2048) return {3, false};
+    if (T <= 6016) return {4, false};
+    if (T <= 12160) return {5, true};
+    return {6, true};
+  }
+  if (T <= 112) return {kPathCompact, false};
+  if (T == 128 && packed) return {kPathSplit, false};
+  if (T <= 256) return {0, false};
+  if (T <= 512) return {1, false};
+  if (T < 1024) return {T % 128 == 0 ? 2 : 1, false};
+  if (T <= 1152) return {2, false};
+  if (T < 1472) return {T % 128 == 0 ? 2 : 3, false};
+  if (T <= 2048) return {3, false};
+  if (T <= 5888) return {4, false};
+  if (T <= 12160) return {5, false};
+  return {6, false};
+}
+
+// layer_input is formed in fp32 (fmaf chain over the four streams, one
+// rounding to bf16) at every token count, with or without the output norm.
+// The kernels dedicated to a token count (T in 1, 2, 4, ..., 64, 128 and the
+// powers of two up to 16384 except 2048) can instead use a packed bf16 chain,
+// which rounds the gates and each partial sum to bf16. It is up to 13% faster
+// there and differs from the correctly rounded result on about a third of
+// the elements, on a few by several bf16 steps. It is used only without the
+// norm and only when FLASHINFER_MHC_PRE_PACKED_COLLAPSE=1 is set in the
+// environment (read at each call).
+static bool mhc_packed_collapse_requested() {
+  const char* v = std::getenv("FLASHINFER_MHC_PRE_PACKED_COLLAPSE");
+  return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
+
+static bool mhc_fp32_collapse(int T, bool has_norm, bool packed) {
+  if (has_norm || !packed) return true;
+  return !(T == 256 || T == 512 || T == 1024 || T == 2048 || T == 4096 || T == 8192 || T == 16384);
+}
+
 void Run(ffi::TensorView residual, ffi::TensorView fn, ffi::TensorView hc_scale,
          ffi::TensorView hc_base, ffi::TensorView post_mix, ffi::TensorView comb,
-         ffi::TensorView layer_input) {
+         ffi::TensorView layer_input, double rms_eps_arg, double post_mult_arg,
+         ffi::Optional<ffi::TensorView> norm_weight, double norm_eps) {
   ffi::CUDADeviceGuard device_guard(residual.device().device_id);
   (void)cudaGetLastError();  // clear stale state; launch status checked below
   const int T = static_cast<int>(residual.shape()[0]);
-  if (T == 256) {
-    mid_impl::Run(residual, fn, hc_scale, hc_base, post_mix, comb, layer_input);
-  } else if (T <= 64) {
-    persistent_compact::Run(residual, fn, hc_scale, hc_base, post_mix, comb, layer_input);
-  } else if (T == 128) {
-    persistent_split::Run(residual, fn, hc_scale, hc_base, post_mix, comb, layer_input);
+  const float rms_eps = static_cast<float>(rms_eps_arg);
+  const float post_mult = static_cast<float>(post_mult_arg);
+  const bool has_norm = norm_weight.has_value();
+  const __nv_bfloat16* norm_p =
+      has_norm ? static_cast<const __nv_bfloat16*>(norm_weight.value().data_ptr()) : nullptr;
+  const bool packed = !has_norm && mhc_packed_collapse_requested();
+  const MhcPath sel = mhc_select_path(T, has_norm, packed);
+  bool norm_done = false;
+  if (sel.path == kPathCompact) {
+    persistent_compact::Run(residual, fn, hc_scale, hc_base, post_mix, comb, layer_input, rms_eps,
+                            post_mult, !packed);
+  } else if (sel.path == kPathSplit) {
+    persistent_split::Run(residual, fn, hc_scale, hc_base, post_mix, comb, layer_input, rms_eps,
+                          post_mult);
+  } else if (mid_impl::RunBucketed(sel.path, residual, fn, hc_scale, hc_base, post_mix, comb,
+                                   layer_input, rms_eps, post_mult,
+                                   sel.fuse_norm ? norm_p : nullptr, static_cast<float>(norm_eps),
+                                   mhc_fp32_collapse(T, has_norm, packed))) {
+    norm_done = sel.fuse_norm;
   } else {
-    mid_impl::Run(residual, fn, hc_scale, hc_base, post_mix, comb, layer_input);
+    // The partial-tile projection could not be set up: generic kernels.
+    mid_impl::Run(residual, fn, hc_scale, hc_base, post_mix, comb, layer_input, rms_eps, post_mult);
+  }
+  if (has_norm && !norm_done && T > 0) {
+    cudaStream_t stream =
+        static_cast<cudaStream_t>(TVMFFIEnvGetStream(kDLCUDA, residual.device().device_id));
+    mhc_out_norm_kernel<<<T, 128, 0, stream>>>(static_cast<__nv_bfloat16*>(layer_input.data_ptr()),
+                                               norm_p, static_cast<float>(norm_eps));
   }
   const cudaError_t launch_rc = cudaGetLastError();
   if (launch_rc != cudaSuccess) {
@@ -3169,4 +3637,12 @@ void Run(ffi::TensorView residual, ffi::TensorView fn, ffi::TensorView hc_scale,
   }
 }
 
+// Test hook, not part of the Python API: plan the compact kernel with at most
+// `cap` resident clusters (0 restores the device's occupancy), so tests can
+// run it with several tiles per cluster.
+void SetCompactClusterCapForTesting(int64_t cap) {
+  persistent_compact::cluster_cap_for_testing().store(cap > 0 ? static_cast<int>(cap) : 0);
+}
+
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(run, Run);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(set_compact_cluster_cap_for_testing, SetCompactClusterCapForTesting);
