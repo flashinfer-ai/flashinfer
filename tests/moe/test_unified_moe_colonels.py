@@ -179,7 +179,7 @@ def _bf16_tactic(variant, activation):
         if variant in ("bf16", "bf16_persistent") and not activation.is_gated
         else 64,
         warp_n=8 if arch == 90 and variant != "bf16_gemv" else 4,
-        stages=2 if variant == "bf16_gemv" else 1,
+        stages=2,
     )
 
 
@@ -257,7 +257,7 @@ def test_routing_from_logits(m, variant, dtype, enable_pdl):
         block_m=96 if hopper_gemm else 64,
         warp_n=8 if hopper_gemm else 4,
         block_n=0 if "gmem" in variant else 64,
-        stages=2 if variant == "bf16_gemv" else 1,
+        stages=2,
     )
     _check_logits_replay(tactic, m, dtype, enable_pdl, SwiGLU(), 256)
 
@@ -571,6 +571,7 @@ def test_catalogue_has_all_families():
             assert {t.clusters for t in gemms} == {1, 2, 4}
             assert all(t.epilogue_warps == 4 for t in gemms if t.block_m == 8)
     fp8_tactics = get_colonels_tactics(90, fp8=True)
+    assert min(t.stages for t in fp8_tactics) == 2
     assert (
         len(fp8_tactics)
         == len(set(fp8_tactics))
@@ -603,6 +604,7 @@ def test_hopper_gemm_shared_memory():
 def test_catalogue_shared_activations(arch, activation):
     configs = get_fused_moe_configs(arch, "bf16", activation)
     assert configs
+    assert min(c["stages"] for c in configs) == (2 if arch == 90 else 1)
     assert all(config["gated"] == activation.is_gated for config in configs)
     tactics = get_colonels_tactics(arch, activation=activation)
     paired = {t for t in tactics if t.is_paired}

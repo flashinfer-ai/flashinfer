@@ -103,10 +103,10 @@ def get_fused_moe_configs(
     includes the flags selecting persistent, SM100, SMEM/GMEM variants.
     GEMV uses a separate wrapper and routing inputs, so it is not included.
     Enumeration does not compile kernels or inspect the current GPU. On SM90
-    it excludes tiles that exceed shared memory even at the smallest legal K.
+    it starts at two stages and excludes tiles that exceed shared memory
+    even at the smallest legal K.
     Shape and resource checks still apply before launch. GMEM also needs a
     scratchpad supplied to the wrapper.
-    No heuristic pruning is applied.
     """
     # The shared API imports ColonelsTactic, which imports this catalogue.
     from .activations import activation_kind
@@ -176,6 +176,7 @@ def kernel_config_permutations(
         tiles = [(32, 8), (64, 8)] if persistent else [(32, 8), (64, 8), (64, 4)]
         block_ms = tuple(range(16, 129, 16) if persistent else range(8, 129, 8))
 
+    min_stages = 1 if sm100 else 2
     max_stages = {8: 6, 256: 7} if sm100 else {}
     configs: list[KernelArgs] = [
         {
@@ -185,7 +186,11 @@ def kernel_config_permutations(
             **({"stages": stages} if include_stages else {}),
         }
         for (bn, wn), bm in product(tiles, block_ms)
-        for stages in (range(1, max_stages.get(bm, 5) + 1) if include_stages else (1,))
+        for stages in (
+            range(min_stages, max_stages.get(bm, 5) + 1)
+            if include_stages
+            else (min_stages,)
+        )
     ]
     if kernel == "w8a8_persistent" or sm100:
         configs = [
