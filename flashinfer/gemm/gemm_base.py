@@ -10625,6 +10625,21 @@ def _b12x_gemm_fp4_requirement(
         if backend != "b12x":
             return False
         raise ValueError("b12x FP4 GEMM requires a contiguous output tensor.")
+    # A contiguous slice can start at a misaligned storage offset. Match the
+    # compact tensor and scale pointer declarations in _compile_block_scaled_gemm.
+    if (
+        a.data_ptr() % 32
+        or b.data_ptr() % 32
+        or a_descale.data_ptr() % 16
+        or b_descale.data_ptr() % 16
+        or (out is not None and out.data_ptr() % 16)
+    ):
+        if backend != "b12x":
+            return False
+        raise ValueError(
+            "b12x FP4 GEMM requires 32-byte alignment for a and b "
+            "and 16-byte alignment for scales and output."
+        )
     _check_cute_dsl_availability()
     return True
 
@@ -12261,6 +12276,36 @@ _BMM_MXFP8_CUDNN_TUNING_CONFIG = TuningConfig(
 )
 
 
+# Keep the full candidate order for tuning. The decorator's diagnostic
+# attribute is shared and can change between selection and runner construction.
+_fp4_auto_choices = ContextVar("fp4_auto_choices", default=None)
+
+
+def _select_fp4_auto_backends(*args, **kwargs):
+    choices = _heuristic_func_mm_fp4(*args, **kwargs)
+    _fp4_auto_choices.set(tuple(choices))
+    return choices
+
+
+def _scope_fp4_auto_choices(fn):
+    @functools.wraps(fn)
+    def scoped(*args, **kwargs):
+        backend = args[9] if len(args) > 9 else kwargs.get("backend", "auto")
+        if backend != "auto" or kwargs.get("batch_invariant", False):
+            return fn(*args, **kwargs)
+        # Auto always needs a fresh selection, even with skip_check=True.
+        kwargs.pop("skip_check", None)
+        token = _fp4_auto_choices.set(None)
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _fp4_auto_choices.reset(token)
+
+    scoped.__dict__ = fn.__dict__
+    return scoped
+
+
+@_scope_fp4_auto_choices
 @backend_requirement(
     {
         "cudnn": _cudnn_gemm_fp4_requirement,
@@ -12272,7 +12317,7 @@ _BMM_MXFP8_CUDNN_TUNING_CONFIG = TuningConfig(
         "cake": cake_mm_fp4_requirement,
     },
     common_check=_check_mm_fp4_problem_size,
-    heuristic_func=_heuristic_func_mm_fp4,  # result stored in mm_fp4.suitable_auto_backends
+    heuristic_func=_select_fp4_auto_backends,
     bypass=_batch_invariant_requested,
 )
 @flashinfer_api(trace=mm_fp4_trace, pdl_static=("b", "b_descale"))
@@ -12399,7 +12444,9 @@ def mm_fp4(
     Notes
     -----
     The ``"b12x"`` backend requires contiguous ``a`` and ``b.T`` and packed
-    scale buffers without gaps. ``"auto"`` skips b12x for other layouts.
+    scale buffers without gaps. The starting addresses of ``a`` and ``b`` must
+    be 32-byte aligned, and scales and output must be 16-byte aligned.
+    ``"auto"`` skips b12x for other layouts, even with ``skip_check=True``.
     When the cudnn/cutlass backend is used, both a and b should use the 128x4 scale factor layout: nvfp4_quantize(..., do_shuffle=False) when use_nvfp4=True, or mxfp4_quantize(...) when use_nvfp4=False.
     When trtllm backend is used, b must be quantized with 128x4 layout and `do_shuffle=True`. a can be quantized with either 128x4 or 8x4 layout (controlled by `use_8x4_sf_layout`) and `do_shuffle=False`.
     When cute_dsl backend is used, both a and b should be quantized with 128x4 scale factor layout:
@@ -12456,7 +12503,9 @@ def mm_fp4(
 
     # Auto-select the best backend
     if backend == "auto":
-        backends = mm_fp4.suitable_auto_backends
+        backends = _fp4_auto_choices.get()
+        if not backends:
+            raise ValueError("No auto backend resolved for this mm_fp4 call")
     else:
         backends = [backend]
 

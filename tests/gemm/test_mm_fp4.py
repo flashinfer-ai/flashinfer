@@ -233,7 +233,8 @@ def test_mm_fp4_sm121_auto_order(monkeypatch):
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("operand", ["a", "b", "a_descale", "b_descale", "out"])
-def test_mm_fp4_b12x_rejects_strided_views(monkeypatch, operand):
+@pytest.mark.parametrize("misaligned", [False, True])
+def test_mm_fp4_b12x_rejects_invalid_views(monkeypatch, operand, misaligned):
     from flashinfer.gemm import gemm_base
 
     monkeypatch.setattr(
@@ -253,12 +254,18 @@ def test_mm_fp4_b12x_rejects_strided_views(monkeypatch, operand):
     assert check(**args, backend="auto")
 
     x = args[operand]
-    if operand in ("b", "b_descale"):
+    if misaligned:
+        # A and B can be 16-byte aligned but miss the compiled 32-byte contract.
+        offset = 16 if operand in ("a", "b") else 1
+        args[operand] = x.new_empty(x.numel() + offset).as_strided(
+            x.shape, x.stride(), offset
+        )
+    elif operand in ("b", "b_descale"):
         args[operand] = x.new_empty((128, 2 * x.size(0)))[:, : x.size(0)].T
     else:
         args[operand] = x.new_empty((128, 2 * x.size(1)))[:, : x.size(1)]
     assert not check(**args, backend="auto")
-    with pytest.raises(ValueError, match="contiguous"):
+    with pytest.raises(ValueError, match="align" if misaligned else "contiguous"):
         check(**args, backend="b12x")
 
 
