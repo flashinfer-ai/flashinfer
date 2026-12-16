@@ -1940,6 +1940,66 @@ def test_auto_d256_per_tensor_fp8_kv_plans_on_cudnn_class(
     )
 
 
+@pytest.mark.parametrize("page", [1, 2, 4, 8, 16])
+def test_auto_d256_per_tensor_fp8_kv_class_follows_page_size(
+    page, real_routing, monkeypatch
+):
+    """SM100 / SM103: a per-tensor fp8 layer at head_dim 256 with pages of fewer than 8 tokens, which cuDNN's D256 row does
+    not plan, runs FlashInfer's class in every plan under ``backend="auto"``; with 8 or more it runs cuDNN's. At one page
+    size, prefill, chunked prefill, decode and multi-token decode give one set of bits, those of the expected class forced,
+    under its receipt."""
+    from flashinfer.attention.batch_invariant import wrappers
+    from flashinfer.batch_invariant import fingerprint
+
+    _skip_unless_auto_fallback()
+    if not cudnn_class.sm100_fp8_kv_d256(torch.cuda.get_device_capability()):
+        pytest.skip("this cuDNN-FE's D256 batch-invariant row takes no fp8 K / V")
+    d, dtype, kv_dtype = 256, torch.bfloat16, torch.float8_e4m3fn
+    on_cudnn = page >= 8
+    reqs = _problem(d, dtype, kv_dtype=kv_dtype)
+    kw = dict(page=page, k_scale=0.75, v_scale=1.25)
+    full = _full(LENGTHS)
+    tail = lambda k: [(r, n - k, n) for r, n in enumerate(LENGTHS)]  # noqa: E731
+    reference = _run("prefill", reqs, full, d, dtype, **kw)
+    phases = {
+        "chunked prefill": _run(
+            "prefill",
+            reqs,
+            [(r, n // 2, n) for r, n in enumerate(LENGTHS)],
+            d,
+            dtype,
+            **kw,
+        ),
+        "decode": _run("decode", reqs, tail(1), d, dtype, **kw),
+        "decode batch reversed": _run("decode", reqs, tail(1)[::-1], d, dtype, **kw),
+        "multi-token decode": _run("decode", reqs, tail(3), d, dtype, **kw),
+    }
+    for label, rows in phases.items():
+        _assert_same(reference, rows, label)
+    for op in (
+        "BatchDecodeWithPagedKVCacheWrapper",
+        "BatchPrefillWithPagedKVCacheWrapper",
+    ):
+        receipt = fingerprint(
+            op,
+            head_dim=d,
+            causal=True,
+            device=torch.device("cuda"),
+            kv_dtype=kv_dtype,
+            page_size=page,
+        )
+        assert receipt.startswith("attn-cudnn-") == on_cudnn, (op, page, receipt)
+    if on_cudnn:
+        monkeypatch.setattr(wrappers, "ATTENTION_ARCHS", ())
+    else:
+        monkeypatch.setattr(wrappers, "AUTO_CUDNN_ARCHS", ())
+    _assert_same(
+        reference,
+        _run("prefill", reqs, full, d, dtype, **kw),
+        "cuDNN's class" if on_cudnn else "FlashInfer's class",
+    )
+
+
 def test_ragged_hnd_matches_nhd():
     """The ragged wrapper with head-major K / V (``kv_layout="HND"``) stores the bits of the token-major layout."""
     d, dtype = 128, torch.bfloat16

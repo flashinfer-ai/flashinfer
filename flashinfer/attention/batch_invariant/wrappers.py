@@ -2509,13 +2509,20 @@ def _low_bit_kv_fmt(kv_dtype, use_token_head_sf: bool = False) -> Optional[str]:
 
 
 def auto_keeps_flashinfer_class(
-    cc, head_dim, kv_fmt: Optional[str], masked: bool, window_left
+    cc,
+    head_dim,
+    kv_fmt: Optional[str],
+    masked: bool,
+    window_left,
+    page_size: Optional[int] = None,
 ) -> bool:
     """Whether ``backend="auto"`` on an ``AUTO_CUDNN_ARCHS`` architecture plans a layer on FlashInfer's class instead of
     cuDNN's: a windowed layer (``window_left >= 0``) at head_dim 256, where cuDNN's class does not yet serve a window with a
     custom mask, so every plan of the layer, its masked verify plans included, stays on FlashInfer's class; and a low-bit
     KV cache (``kv_fmt``, ``_low_bit_kv_fmt``) at head_dim 256 other than per-tensor fp8 (NVFP4, per-(token, KV head)
-    fp8), or per-tensor fp8 on a cuDNN-FE whose D256 row does not take it. The rule reads facts fixed per layer (window, KV format, head dim), never the batch or the mask, so a layer's prefill, chunked prefill, verify and decode
+    fp8), or per-tensor fp8 on a cuDNN-FE whose D256 row does not take it or with pages of fewer than 8 tokens
+    (``page_size``; ``None`` for the ragged wrapper, which has no pages). The rule reads facts fixed per layer (window, KV
+    format, head dim, page size), never the batch or the mask, so a layer's prefill, chunked prefill, verify and decode
     plans all run one class."""
     from . import cudnn as cudnn_class
 
@@ -2526,7 +2533,11 @@ def auto_keeps_flashinfer_class(
         return True
     if kv_fmt is None:
         return False
-    return not (kv_fmt in ("e4m3", "e5m2") and cudnn_class.sm100_fp8_kv_d256(cc))
+    return not (
+        kv_fmt in ("e4m3", "e5m2")
+        and cudnn_class.sm100_fp8_kv_d256(cc)
+        and (page_size is None or int(page_size) >= 8)
+    )
 
 
 class AutoBatchInvariantAttention:
@@ -2570,7 +2581,7 @@ class AutoBatchInvariantAttention:
         return self._flashinfer
 
     def _keeps_flashinfer(
-        self, head_dim, kv_data_type, use_token_head_sf, masked, window_left
+        self, head_dim, kv_data_type, use_token_head_sf, masked, window_left, page_size
     ) -> bool:
         return auto_keeps_flashinfer_class(
             self._cc,
@@ -2578,6 +2589,7 @@ class AutoBatchInvariantAttention:
             _low_bit_kv_fmt(kv_data_type, use_token_head_sf),
             masked,
             window_left,
+            None if self._args[2] == "ragged" else page_size,
         )
 
     def plan(self, **kw) -> None:
@@ -2594,11 +2606,12 @@ class AutoBatchInvariantAttention:
             th,
             masked,
             kw.get("window_left", -1),
+            kw.get("page_size"),
         )
         if fast and keep != isinstance(self.delegate, BatchInvariantAttention):
             raise unsupported(
                 FAMILY,
-                "a fast replan (fast_decode_plan) whose window, head dim or KV format moves the layer to "
+                "a fast replan (fast_decode_plan) whose window, head dim, KV format or page size moves the layer to "
                 + ("FlashInfer's" if keep else "cuDNN's")
                 + " batch-invariant class",
                 "plan() for a layer configuration of another class",
@@ -2608,7 +2621,7 @@ class AutoBatchInvariantAttention:
             raise unsupported(
                 FAMILY,
                 "a plan() of a use_cuda_graph=True wrapper on another batch-invariant class than its first plan() "
-                f"({'FlashInfer' if keep else 'cuDNN'}'s, for this window, KV format and head dim)",
+                f"({'FlashInfer' if keep else 'cuDNN'}'s, for this window, KV format, head dim and page size)",
                 "one window declaration, KV format and head dim per use_cuda_graph=True wrapper",
             )
         # the active delegate changes only once its plan succeeds: a refused plan leaves the last good plan in force
@@ -2637,7 +2650,9 @@ class AutoBatchInvariantAttention:
     ) -> int:
         # the wrappers' workspace query has no use_token_head_sf: size for FlashInfer's class if either value keeps it there
         keep = any(
-            self._keeps_flashinfer(head_dim, kv_data_type, th, masked, window_left)
+            self._keeps_flashinfer(
+                head_dim, kv_data_type, th, masked, window_left, page_size
+            )
             for th in (False, True)
         )
         delegate: Any = self._flashinfer_class() if keep else self._cudnn

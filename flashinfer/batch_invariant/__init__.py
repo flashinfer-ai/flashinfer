@@ -133,6 +133,7 @@ def _attention_fingerprint(
     device=None,
     dtype=None,
     window_left: int = -1,
+    page_size: Optional[int] = None,
 ) -> str:
     """The attention class at ``head_dim`` under a mask mode and a KV cache format; ``causal=None`` is the causal class (the
     decode wrapper's ``is_causal=None``), never a truth value. ``custom_mask=True`` names the explicit-key-set class a
@@ -146,7 +147,8 @@ def _attention_fingerprint(
     # FlashInfer's class, independent of the machine: a caller that may run on such an architecture passes its device.
     # ``dtype`` is the Q / K / V / O dtype, which only cuDNN's class takes other than bf16
     # on SM100 / SM103 a windowed layer (``window_left >= 0``) at head_dim 256 and an NVFP4 or per-(token, KV head) fp8
-    # KV cache at head_dim 256 run FlashInfer's class (``auto_keeps_flashinfer_class``)
+    # KV cache at head_dim 256, and a per-tensor fp8 one with pages of fewer than 8 tokens (``page_size``; omitted: 8 or
+    # more), run FlashInfer's class (``auto_keeps_flashinfer_class``)
     from ..attention.batch_invariant import cudnn as cudnn_class
     from ..attention.batch_invariant.wrappers import (
         _low_bit_kv_fmt,
@@ -164,6 +166,7 @@ def _attention_fingerprint(
             _low_bit_kv_fmt(kv_dtype, use_token_head_sf),
             custom_mask,
             window_left,
+            page_size,
         )
     ):
         return cudnn_class.fingerprint(
@@ -1065,6 +1068,7 @@ CLASSES: Dict[str, ClassInfo] = {
             "device",
             "dtype",
             "window_left",
+            "page_size",
         ),
     ),
     # a prefill plan with a custom mask runs the explicit-key-set class (`custom_mask=True`): a token's output depends on its own
@@ -1083,6 +1087,7 @@ CLASSES: Dict[str, ClassInfo] = {
             "device",
             "dtype",
             "window_left",
+            "page_size",
         ),
         note=_PREFILL_CAUSAL_NOTE,
         waived=(("custom_mask", "causal"),),
