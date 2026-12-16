@@ -38,11 +38,55 @@ class ClassInfo(NamedTuple):
     waived: tuple = ()
 
 
-def _mm_bf16_fingerprint(N: int, K: int, bias: bool = False) -> str:
-    from ..gemm.batch_invariant.schedule import chunks_for
-    from ..gemm.batch_invariant.spec import spec_fingerprint
+def _dist_version(name: str) -> str:
+    from importlib import metadata
 
-    return spec_fingerprint(K, "bf16", chunks_for(N, K), bias=bool(bias))
+    try:
+        return metadata.version(name)
+    except metadata.PackageNotFoundError:
+        return "none"
+
+
+def _cudnn_gemm_receipt(op: str, cls: str, tag: str, N: int, K: int, arch) -> str:
+    """The receipt of cuDNN's batch-invariant GEMM plan, which serves these classes:
+    ``gemm-cudnn-<tag>-sm<cc>-<digest>``. The digest covers the class, its numerical note and engine, the architecture,
+    the formats, the weight shape, the cuDNN-FE version and the CuTe DSL version it compiles with; M and the plan cuDNN
+    picks do not enter it (they do not change the bits). The rule of the cuDNN attention class's receipt."""
+    import hashlib
+
+    try:
+        import cudnn
+    except ImportError:
+        cudnn = None
+    if not hasattr(getattr(cudnn, "numerical_note", None), "BATCH_INVARIANT"):
+        from .support import unsupported
+
+        raise unsupported(
+            cls,
+            "a missing cuDNN-FE (or one without the BATCH_INVARIANT note)",
+            "nvidia-cudnn-frontend >= 1.34",
+        )
+    family = _mx_family(arch, op)
+    ident = "|".join(
+        (
+            cls,
+            "BATCH_INVARIANT",
+            "batch_invariant_gemm",
+            family,
+            tag,
+            f"N={int(N)}",
+            f"K={int(K)}",
+            f"cudnn-frontend {cudnn.__version__}",
+            f"nvidia-cutlass-dsl {_dist_version('nvidia-cutlass-dsl')}",
+        )
+    )
+    digest = hashlib.sha256(ident.encode()).hexdigest()[:16]
+    return f"gemm-cudnn-{tag}-{family.replace('_', '')}-{digest}"
+
+
+def _mm_bf16_fingerprint(N: int, K: int, bias: bool = False, arch=None) -> str:
+    tag = "bf16-bias" if bias else "bf16"
+    return _cudnn_gemm_receipt("mm_bf16", "gemm.bf16", tag, N, K, arch)
 
 
 def _fp8_fmt(dtype: Union[torch.dtype, str]) -> str:
@@ -76,13 +120,14 @@ def _out_fmt(dtype: Union[torch.dtype, str], op: str = "bmm_fp8") -> str:
 
 
 def _bmm_fp8_fingerprint(
-    N: int, K: int, dtype: Union[torch.dtype, str], out_dtype: Union[torch.dtype, str]
+    N: int,
+    K: int,
+    dtype: Union[torch.dtype, str],
+    out_dtype: Union[torch.dtype, str],
+    arch=None,
 ) -> str:
-    from ..gemm.batch_invariant.schedule import chunks_for
-    from ..gemm.batch_invariant.spec import spec_fingerprint
-
-    fmt = _fp8_fmt(dtype)
-    return spec_fingerprint(K, _out_fmt(out_dtype), chunks_for(N, K, fmt), fmt)
+    tag = f"{_fp8_fmt(dtype)}-{_out_fmt(out_dtype)}"
+    return _cudnn_gemm_receipt("bmm_fp8", "gemm.fp8", tag, N, K, arch)
 
 
 def _gemm_fp8_nt_groupwise_fingerprint(
@@ -216,12 +261,15 @@ def _mx_family(arch, op: str = "mm_mxfp8") -> str:
         if not torch.cuda.is_available():
             raise ValueError(
                 f"fingerprint({op!r}) needs arch= (an architecture family 'sm_100' / 'sm_103' / 'sm_107', a compute "
-                "capability or a device) when no CUDA device is available: the block-scaled class is the architecture's"
+                "capability or a device) when no CUDA device is available: the class is the architecture's"
             )
         arch = torch.device("cuda", torch.cuda.current_device())
     if isinstance(arch, torch.device):
         from .support import compute_capability
 
+        # The capability cache needs a concrete key when the current GPU changes.
+        if arch.type == "cuda" and arch.index is None:
+            arch = torch.device("cuda", torch.cuda.current_device())
         return family_of(compute_capability(arch))
     if isinstance(arch, str):
         if arch not in PART_TABLE:
@@ -235,13 +283,8 @@ def _mx_family(arch, op: str = "mm_mxfp8") -> str:
 def _mm_mxfp8_fingerprint(
     N: int, K: int, out_dtype: Union[torch.dtype, str], arch=None
 ) -> str:
-    from ..gemm.batch_invariant.schedule import chunks_for, mx_class_for
-    from ..gemm.batch_invariant.spec import spec_fingerprint
-
-    fmt = mx_class_for("mxfp8", _mx_family(arch))
-    return spec_fingerprint(
-        K, _out_fmt(out_dtype, "mm_mxfp8"), chunks_for(N, K, fmt), fmt
-    )
+    tag = f"mxfp8-{_out_fmt(out_dtype, 'mm_mxfp8')}"
+    return _cudnn_gemm_receipt("mm_mxfp8", "gemm.mxfp8", tag, N, K, arch)
 
 
 def _mm_fp4_fingerprint(
@@ -251,23 +294,19 @@ def _mm_fp4_fingerprint(
     use_nvfp4: bool = True,
     arch=None,
 ) -> str:
-    from ..gemm.batch_invariant.schedule import chunks_for, fp4_class_for, mx_class_for
-    from ..gemm.batch_invariant.spec import spec_fingerprint
-
-    family = _mx_family(arch, "mm_fp4")
-    fmt = fp4_class_for(N, K, family) if use_nvfp4 else mx_class_for("mxfp4", family)
-    return spec_fingerprint(
-        K, _out_fmt(out_dtype, "mm_fp4"), chunks_for(N, K, fmt), fmt
-    )
+    fmt = "nvfp4" if use_nvfp4 else "mxfp4"
+    tag = f"{fmt}-{_out_fmt(out_dtype, 'mm_fp4')}"
+    return _cudnn_gemm_receipt("mm_fp4", "gemm.fp4", tag, N, K, arch)
 
 
 def _mm_mxfp4w8a_fingerprint(
     N: int, K: int, out_dtype: Union[torch.dtype, str], arch=None
 ) -> str:
-    from ..gemm.batch_invariant.schedule import chunks_for, mx_class_for
-    from ..gemm.batch_invariant.spec import k_granule, spec_fingerprint
+    from ..gemm.batch_invariant.schedule import mx_class_for
+    from ..gemm.batch_invariant.spec import k_granule
 
-    fmt = mx_class_for("mxfp4w8a", _mx_family(arch, "mm_mxfp8_mxfp4"))
+    family = _mx_family(arch, "mm_mxfp8_mxfp4")
+    fmt = mx_class_for("mxfp4w8a", family)
     if N <= 0 or K <= 0:
         raise ValueError(
             f"fingerprint('mm_mxfp8_mxfp4'): N {N} and K {K} must be positive"
@@ -281,9 +320,8 @@ def _mm_mxfp4w8a_fingerprint(
         raise ValueError(
             f"fingerprint('mm_mxfp8_mxfp4'): N {N} must be a multiple of 8"
         )
-    return spec_fingerprint(
-        K, _out_fmt(out_dtype, "mm_mxfp8_mxfp4"), chunks_for(N, K, fmt), fmt
-    )
+    tag = f"mxfp4w8a-{_out_fmt(out_dtype, 'mm_mxfp8_mxfp4')}"
+    return _cudnn_gemm_receipt("mm_mxfp8_mxfp4", "gemm.mxfp4w8a", tag, N, K, family)
 
 
 def _moe_class_terms(
@@ -404,6 +442,45 @@ def _moe_bf16_fingerprint(
     return spec.spec_fingerprint(
         H, I, top_k, num_experts, rm, "bf16", name, params, gated
     )
+
+
+def _moe_w4a16_fingerprint(
+    H: int,
+    I: int,
+    top_k: int,
+    num_experts: int,
+    method: object = "Renormalize",
+    act: object = "swiglu",
+    params: Sequence[Optional[float]] = (),
+    gated: Optional[bool] = None,
+    n_group: Optional[int] = None,
+    topk_group: Optional[int] = None,
+) -> str:
+    """The W4A16 MoE classes behind ``MoELayer`` with ``BatchInvariantW4A16Config`` (MXFP4 expert weights x bf16
+    activations): the bf16 classes on the exactly decoded weights, so the dimensions of :func:`_moe_class_terms` under the
+    same bounds and no architecture dimension (the chains are exact and the fold is the bf16 class's ``mma16``), ``H`` and
+    ``I`` multiples of 128 (whole 128-element decode stages)."""
+    from flashinfer.fused_moe.batch_invariant.spec_w4a16 import K_ALIGN
+    from flashinfer.fused_moe.batch_invariant.spec_w4a16 import spec_fingerprint_w4a16
+
+    for dim, value in (("H", H), ("I", I)):
+        if value <= 0 or value % K_ALIGN:
+            raise ValueError(
+                f"fingerprint('fused_moe_w4a16'): {dim} {value} must be a positive multiple of {K_ALIGN} "
+                "(whole 128-element decode stages of the MXFP4 weight)"
+            )
+    rm, name, params, gated = _moe_class_terms(
+        "fused_moe_w4a16",
+        top_k,
+        num_experts,
+        method,
+        act,
+        params,
+        gated,
+        n_group,
+        topk_group,
+    )
+    return spec_fingerprint_w4a16(H, I, top_k, num_experts, rm, name, params, gated)
 
 
 def _moe_fp8_fingerprint(
@@ -890,6 +967,14 @@ CLASSES: Dict[str, ClassInfo] = {
         _moe_bf16_fingerprint,
         ("method", "act", "params", "gated", "n_group", "topk_group"),
     ),
+    # the unified MoE layer with `BatchInvariantW4A16Config` (MXFP4 weights x bf16 activations): the bf16 classes on the
+    # exactly decoded weights, the bf16 classes' dimensions (no architecture dimension: exact chains, the bf16 fold)
+    "fused_moe_w4a16": ClassInfo(
+        "moe.w4a16",
+        ("H", "I", "top_k", "num_experts"),
+        _moe_w4a16_fingerprint,
+        ("method", "act", "params", "gated", "n_group", "topk_group"),
+    ),
     "megamoe_bf16": ClassInfo(
         "megamoe.bf16",
         ("hidden", "intermediate", "top_k", "num_experts"),
@@ -959,11 +1044,18 @@ CLASSES: Dict[str, ClassInfo] = {
         )
         for kind in ("w4a16", "w8a16_e4m3", "w8a16_e5m2")
     },
-    "mm_bf16": ClassInfo("gemm.bf16", ("N", "K"), _mm_bf16_fingerprint, ("bias",)),
-    # the fp8 input dtype is a dimension: e4m3 and e5m2 are two classes (gemm.e4m3.*, gemm.e5m2.*) of one API; the output
-    # dtype (bf16 / fp16) is the chain's conversion; the batch is not a dimension (every element is one launch of the class)
+    # mm_bf16, bmm_fp8, mm_mxfp8, mm_fp4 and mm_mxfp8_mxfp4 run cuDNN's batch-invariant plan: their receipt is
+    # cuDNN's (`_cudnn_gemm_receipt`), named per architecture (`arch` defaults to the current CUDA device's)
+    "mm_bf16": ClassInfo(
+        "gemm.bf16", ("N", "K"), _mm_bf16_fingerprint, ("bias", "arch")
+    ),
+    # the fp8 input dtype is a dimension (e4m3 and e5m2 are two classes of one API); the output dtype (bf16 / fp16) is
+    # the chain's conversion; the batch is not a dimension
     "bmm_fp8": ClassInfo(
-        "gemm.fp8", ("N", "K", "dtype", "out_dtype"), _bmm_fp8_fingerprint
+        "gemm.fp8",
+        ("N", "K", "dtype", "out_dtype"),
+        _bmm_fp8_fingerprint,
+        ("arch",),
     ),
     # the block-scale fp8 class (DeepSeek-style 1x128 / 128x128 fp32 scales applied once per 128-element K block): K and the
     # output dtype are its dimensions (N enters neither the fold nor a chunk rule: the class has no split variant)
@@ -1156,35 +1248,22 @@ def fingerprint(op: str, **dims) -> str:
     staging uses the normal-scale floor. Packed/scaled operands are the main
     boundary; input staging is a separate component.
 
-    ``mm_bf16`` takes the weight shape ``N, K``: the K steps of the fold and the chunk count (a function of the
-    weight shape alone) are the specification; M, the configuration and the weight's layout do not enter it. The
-    optional ``bias=True`` names the biased specification (the bias added once in fp32 to the reduced accumulator
-    before the single rounding); without it, the unbiased one.
-    ``bmm_fp8`` takes ``N, K``, the fp8 input ``dtype`` (``torch.float8_e4m3fn`` or ``torch.float8_e5m2``) and the
-    output ``out_dtype`` (bf16 / fp16): the 32-wide fp8 step, the chain's ``mul.rn`` by the device product of the two
-    per-tensor scales and its conversion are the specification; the scales' values, like the operands, are inputs, and
-    the batch is not a dimension (every element is one launch of the class).
+    The five cuDNN GEMMs return ``gemm-cudnn-<tag>-sm<cc>-<digest>``. Their receipts cover the weight shape
+    ``N, K``, the class and formats, the architecture, and the cuDNN Frontend and CuTe DSL versions. The batch size,
+    row count, scale values and selected execution plan do not enter the digest. The optional ``arch`` defaults to
+    the current CUDA device. Pass an architecture name (``"sm_100"``, ``"sm_103"`` or ``"sm_107"``), a compute
+    capability or a ``torch.device`` to select it explicitly.
+
+    * ``mm_bf16`` accepts ``bias=True`` for the biased epilogue.
+    * ``bmm_fp8`` requires the input ``dtype`` (``torch.float8_e4m3fn`` or ``torch.float8_e5m2``) and ``out_dtype``
+      (bf16 / fp16).
+    * ``mm_mxfp8``, ``mm_fp4`` and ``mm_mxfp8_mxfp4`` require ``out_dtype`` (bf16 / fp16). For ``mm_fp4``,
+      ``use_nvfp4=True`` (the default) selects NVFP4 and ``False`` selects MXFP4.
+
     ``gemm_fp8_nt_groupwise`` takes ``K`` and ``out_dtype`` (bf16 / fp16): the block-scale class ``gemm.e4m3.kblock128``
     (e4m3 operands, fp32 scales per 1x128 block of A and per 128x128 block of B) folds each 128-element K block with the
     32-wide fp8 step from +0 and the block partials in block order with ``fma.rn(mul.rn(s_a, s_b), P, acc)``; the scales'
     values, like the operands, are inputs, and N enters nothing (no split variant).
-
-    ``mm_mxfp8`` takes ``N, K`` and ``out_dtype`` (bf16 / fp16), and optionally ``arch`` (an architecture family
-    ``"sm_100"`` / ``"sm_103"`` / ``"sm_107"``, a compute capability or a device; the current CUDA device by default):
-    the block-scaled step of that architecture's instruction (32 e4m3 elements with one UE8M0 scale per row on SM100 /
-    SM103, 64 with two on SM107: two classes, ``gemm.mxfp8.*`` and ``gemm.mxfp8.*64``), the chunk count of the weight
-    shape and the conversion are the specification; the block scales, like the operands, are inputs.
-    ``mm_fp4`` takes ``N, K`` and ``out_dtype``, and optionally ``use_nvfp4`` (True by default: the NVFP4 classes with
-    one e4m3 scale per 16 elements, ``gemm.nvfp4.*``; False: the MXFP4 classes with one UE8M0 scale per 32,
-    ``gemm.mxfp4.*``) and ``arch`` as for ``mm_mxfp8``: the SM107 instruction folds 128 elements per step
-    (``gemm.mxfp4.*128`` on SM107; ``gemm.nvfp4.*128`` on SM107 for the weight shapes its chunk rule leaves unsplit,
-    ``gemm.nvfp4.*`` otherwise), the chunk count, the chain's ``mul.rn`` by the caller's alpha and the conversion are
-    the specification; the alpha's value and the block scales are inputs.
-    ``mm_mxfp8_mxfp4`` takes ``N, K`` and ``out_dtype``, and optionally ``arch`` as for ``mm_mxfp8``: the mixed-operand
-    block-scaled step of that architecture's instruction (e4m3 activations against e2m1 weights, 32 elements per step on
-    SM100 / SM103, 64 on SM107: ``gemm.mxfp4w8a.*`` and ``gemm.mxfp4w8a.*64``), the mixed classes' chunk count of the
-    weight shape, the chain's ``mul.rn`` by the caller's alpha and the conversion are the specification; the API's
-    ``batch_invariant`` flag does not enter it (both values run the class).
 
     ``chunk_gated_delta_rule`` takes no dimension: the class ``gdn.bf16.c64`` is the native SM100 / SM103 / SM107 chunked GDN
     prefill kernel without context parallelism (64-token chunks, fp32 state, log-domain gates and the Q / K l2-norm)
@@ -1260,24 +1339,26 @@ def fingerprint(op: str, **dims) -> str:
     schedule, those sources and the installed ``nvidia-cutlass-dsl`` version. The head count, the list width, the batch
     and the call shape (prefill, chunk, decode, multi-token) are not dimensions.
 
-    >>> fingerprint("mm_bf16", N=4096, K=4096)  # doctest: +SKIP
-    'gemm-bf16-kfold-...'
-    >>> fingerprint("mm_bf16", N=4096, K=4096, bias=True)  # doctest: +SKIP
-    'gemm-bf16-kfold-bias-...'
+    >>> fingerprint("mm_bf16", N=4096, K=4096, arch="sm_100")  # doctest: +SKIP
+    'gemm-cudnn-bf16-sm100-...'
+    >>> fingerprint("mm_bf16", N=4096, K=4096, bias=True, arch="sm_100")  # doctest: +SKIP
+    'gemm-cudnn-bf16-bias-sm100-...'
     >>> fingerprint("BatchPrefillWithPagedKVCacheWrapper", head_dim=128, causal=True)  # doctest: +SKIP
     'attn-bf16-d128-...'
     >>> fingerprint("BatchPrefillWithPagedKVCacheWrapper", head_dim=128, causal=False)  # doctest: +SKIP
     'attn-bf16-d128-nc-...'
     >>> fingerprint("BatchDecodeWithPagedKVCacheWrapper", head_dim=128)  # doctest: +SKIP
     'attn-bf16-d128-...'
-    >>> fingerprint("bmm_fp8", N=4096, K=4096, dtype=torch.float8_e4m3fn, out_dtype=torch.bfloat16)  # doctest: +SKIP
-    'gemm-e4m3-kfold-scaled-...'
+    >>> fingerprint("bmm_fp8", N=4096, K=4096, dtype=torch.float8_e4m3fn, out_dtype=torch.bfloat16, arch="sm_100")  # doctest: +SKIP
+    'gemm-cudnn-e4m3-bf16-sm100-...'
     >>> fingerprint("gemm_fp8_nt_groupwise", K=7168, out_dtype=torch.bfloat16)  # doctest: +SKIP
     'gemm-e4m3-kblock128-...'
     >>> fingerprint("mm_mxfp8", N=4096, K=4096, out_dtype=torch.bfloat16, arch="sm_107")  # doctest: +SKIP
-    'gemm-mxfp8-k64-kfold-...'
+    'gemm-cudnn-mxfp8-bf16-sm107-...'
     >>> fingerprint("mm_fp4", N=4096, K=4096, out_dtype=torch.bfloat16, arch="sm_100")  # doctest: +SKIP
-    'gemm-nvfp4-kfold-...'
+    'gemm-cudnn-nvfp4-bf16-sm100-...'
+    >>> fingerprint("mm_mxfp8_mxfp4", N=4096, K=4096, out_dtype=torch.bfloat16, arch="sm_100")  # doctest: +SKIP
+    'gemm-cudnn-mxfp4w8a-bf16-sm100-...'
     >>> fingerprint("BatchDecodeWithPagedKVCacheWrapper", head_dim=128, kv_dtype=torch.float8_e4m3fn)  # doctest: +SKIP
     'attn-e4m3kv-d128-...'
     >>> fingerprint("BatchDecodeWithPagedKVCacheWrapper", head_dim=128, kv_dtype=torch.float8_e4m3fn, use_token_head_sf=True)  # doctest: +SKIP

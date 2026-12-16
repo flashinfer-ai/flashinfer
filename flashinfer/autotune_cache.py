@@ -761,6 +761,44 @@ def _resolve_managed_store(
         return store
 
 
+def _warn_other_environments(store) -> None:
+    """Say why an empty store re-tunes when the root holds other environments.
+
+    After an upgrade the new environment hash starts empty while the old
+    directory keeps its entries; without this, the minutes of re-tuning on
+    the next start have no visible cause.
+    """
+    others = []
+    for env_dir in (store.root / _SCHEMA).glob("*/"):
+        if env_dir.name == store.env_hash:
+            continue
+        try:
+            with open(env_dir / "manifest.json", encoding="utf-8") as f:
+                manifest = json.load(f)
+            entries = sum(1 for _ in (env_dir / "entries").glob("*.json"))
+            mtime = (env_dir / "entries").stat().st_mtime
+        except (OSError, ValueError):
+            continue
+        if entries and isinstance(manifest, dict):
+            others.append((mtime, entries, manifest))
+    if not others:
+        return
+    _, _, latest = max(others, key=lambda o: o[0])
+    diff = ", ".join(
+        f"{k}: {latest.get(k)} -> {v}"
+        for k, v in sorted(store.manifest.items())
+        if latest.get(k) != v
+    )
+    logger.warning(
+        f"[Autotuner]: Managed autotune cache {store.root} has no entries for "
+        f"this environment; {sum(o[1] for o in others)} entries from "
+        f"{len(others)} other environment(s) are not reused (most recent "
+        f"differs in {diff or 'measurement policy'}). Operations are tuned "
+        f"again on first use; stale environment directories under "
+        f"{store.root / _SCHEMA} can be deleted."
+    )
+
+
 def _hydrate_from_store(tuner, store) -> None:
     """Populate the tuner's decoded-hit memo from *store*, once per identity.
 
@@ -806,6 +844,8 @@ def _hydrate_from_store(tuner, store) -> None:
                 f"entries into memory"
                 + (f" ({skipped} not preloadable, served lazily)" if skipped else "")
             )
+        else:
+            _warn_other_environments(store)
     except Exception as e:  # never let a cache optimisation break serving
         logger.warning(
             f"[Autotuner]: Managed cache preload skipped ({e}); entries will "

@@ -936,13 +936,152 @@ def test_two_stage_gemm2_pin_preserves_gemm1_shortlist_and_winner(tuner_env):
         ):
             tuner.choose_one("two_stage_compound", [parent], cfg, inp)
 
-        # Prior GEMM1 shortlist/winner under max_candidates=16 must still hit
-        # without re-profiling.
+        # Check GEMM1's cached winner independently via lookup-only first, then
+        # verify prior shortlist and parent winner still hit without profiling.
         profiled.clear()
+        with autotune(False):
+            assert tuner.choose_one("two_stage_gemm1", [inner], cfg, inp) == (inner, 0)
         with autotune(True, max_candidates=16):
             tuner.rank_tactics("two_stage_gemm1", [inner], cfg, inp, k=k1)
             tuner.choose_one("two_stage_compound", [parent], cfg, inp)
         assert profiled == []
+
+
+def test_multibucket_later_profile_stage_pin_preserves_earlier_bucket(tuner_env):
+    tuner, profiled = tuner_env
+    inner = _RankedRunner([0, 1, 2])
+    stage_cfg = TuningConfig()
+    parent_cfg = TuningConfig(
+        dynamic_tensor_specs=(
+            DynamicTensorSpec(
+                input_idx=(0,),
+                dim_idx=(0,),
+                gen_tuning_buckets=(4, 8),
+                map_to_tuning_buckets=make_bucket_mapper((4, 8)),
+            ),
+        )
+    )
+
+    class _DynamicTwoStageRunner(TunableRunner):
+        def get_valid_tactics(self, inputs, profile):
+            g1 = tuner.rank_tactics("mb_gemm1", [inner], stage_cfg, inputs, k=2)
+            g2 = tuner.rank_tactics("mb_gemm2", [inner], stage_cfg, inputs, k=2)
+            return [(a, b) for a in g1 for b in g2]
+
+        def forward(self, inputs, tactic=-1, **kwargs):
+            return inputs[0]
+
+    parent = _DynamicTwoStageRunner()
+    inp4 = [torch.zeros(4, 8)]
+
+    with autotune(True, max_candidates=16):
+        assert tuner.choose_one("mb_compound", [parent], parent_cfg, inp4)[0] is parent
+
+    # Pin GEMM2 ONLY on the second bucket [[8, 8]]. When bucket 2 rejects the
+    # pin, bucket 1's prior capped GEMM1 shortlist/winner and parent winner
+    # must stay completely intact.
+    gemm2_bucket8_pin = {
+        "overrides": [
+            {
+                "op": "mb_gemm2",
+                "runner": "_RankedRunner",
+                "profile": [[8, 8]],
+                "tactic": 2,
+            }
+        ]
+    }
+    with (
+        pytest.raises(ValueError, match="mb_gemm2.*mb_compound"),
+        autotune(True, max_candidates=0, tactic_overrides=gemm2_bucket8_pin),
+    ):
+        tuner.choose_one("mb_compound", [parent], parent_cfg, inp4)
+
+    profiled.clear()
+    with autotune(False):
+        assert tuner.choose_one("mb_gemm1", [inner], stage_cfg, inp4) == (inner, 0)
+    with autotune(True, max_candidates=16):
+        assert tuner.rank_tactics("mb_gemm1", [inner], stage_cfg, inp4, k=2) == [0, 1]
+        assert tuner.choose_one("mb_compound", [parent], parent_cfg, inp4)[0] is parent
+    assert profiled == []
+
+
+def test_deferred_stage_winner_validates_against_actual_inputs(tuner_env):
+    tuner, _ = tuner_env
+    stage_cfg = TuningConfig(
+        dynamic_tensor_specs=(
+            DynamicTensorSpec(
+                input_idx=(0,),
+                dim_idx=(0,),
+                gen_tuning_buckets=(8,),
+                map_to_tuning_buckets=lambda x: 8,
+            ),
+        )
+    )
+    parent_cfg = TuningConfig()
+
+    class _RowEightOnlyRunner(TunableRunner):
+        def get_valid_tactics(self, inputs, profile):
+            return [0]
+
+        def validate_tactic(self, inputs, tactic):
+            return tactic == -1 or (inputs is not None and inputs[0].shape[0] == 8)
+
+        def forward(self, inputs, tactic=-1, **kwargs):
+            return inputs[0]
+
+    inner = _RowEightOnlyRunner()
+    observed_stage: list[list[int]] = []
+
+    class _ParentK1Runner(TunableRunner):
+        def get_valid_tactics(self, inputs, profile):
+            g1 = tuner.rank_tactics("val_stage_k1", [inner], stage_cfg, inputs, k=1)
+            observed_stage.append(list(g1))
+            return [(t, 0) for t in g1]
+
+        def forward(self, inputs, tactic=-1, **kwargs):
+            return inputs[0]
+
+    parent = _ParentK1Runner()
+    unrelated_pin = {
+        "overrides": [{"op": "other_op", "runner": "_RankedRunner", "tactic": 0}]
+    }
+    inp7 = [torch.zeros(7, 8)]
+    with autotune(True, tactic_overrides=unrelated_pin):
+        tuner.choose_one("val_compound_k1", [parent], parent_cfg, inp7)
+    # Tactic 0 won on synthesized bucket (8, 8) but fails validate_tactic on
+    # actual inputs (7, 8), so nested k=1 stage must reject it -> fallback [-1].
+    assert observed_stage == [[-1]]
+
+
+def test_deferred_stage_commit_preserves_stage_time_policy(tuner_env):
+    tuner, profiled = tuner_env
+    inner = _RankedRunner([0, 1, 2], ranked=[0, 1, 2])
+    cfg = TuningConfig()
+    inp = [torch.zeros(4, 8)]
+
+    class _InnerCappedCompoundRunner(TunableRunner):
+        def get_valid_tactics(self, inputs, profile):
+            with autotune(True, max_candidates=1):
+                g1 = tuner.rank_tactics("pol_stage_gemm1", [inner], cfg, inputs, k=2)
+            return [(t, 0) for t in g1]
+
+        def forward(self, inputs, tactic=-1, **kwargs):
+            return inputs[0]
+
+    parent = _InnerCappedCompoundRunner()
+    unrelated_pin = {
+        "overrides": [{"op": "other_op", "runner": "_RankedRunner", "tactic": 0}]
+    }
+    with autotune(True, max_candidates=0, tactic_overrides=unrelated_pin):
+        tuner.choose_one("pol_compound", [parent], cfg, inp)
+
+    # The inner stage was measured under max_candidates=1 (shortlist policy),
+    # NOT the outer max_candidates=0 (full policy), so a later full-search
+    # choose_one must re-tune all 3 tactics instead of reusing the capped entry.
+    profiled.clear()
+    with autotune(True, max_candidates=0):
+        tuner.choose_one("pol_stage_gemm1", [inner], cfg, inp)
+    assert len(profiled) == 3
 
 
 class _DistSimpleRunner(TunableRunner):

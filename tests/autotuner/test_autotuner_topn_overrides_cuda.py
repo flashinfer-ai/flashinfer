@@ -193,17 +193,22 @@ def test_gemm_runners_max_candidates_pruning_and_accuracy(
         assert len(tuner.profiling_cache) >= 1
         _check_accuracy(out_full, ref, min_cos)
 
-        # Pruned top-2 search (max_candidates=2)
+        # Capped search (max_candidates=2): cuDNN runners implement
+        # rank_tactics_heuristic and truncate best-first, whereas
+        # cuBLAS/cuBLASLt keep their small (~8-algo) heuristic list intact.
         tuner.clear_cache()
         profiled.clear()
         with autotune(True, tuning_buckets=(128,), max_candidates=2):
             out_pruned = run()
         pruned_tactics = [tac for _, tac in profiled]
-        assert 1 <= len(pruned_tactics) <= 2
         assert len(tuner.profiling_cache) >= 1
-        assert pruned_tactics == full_tactics[: len(pruned_tactics)]
-        if len(full_tactics) > 2:
-            assert len(pruned_tactics) < len(full_tactics)
+        if backend == "cudnn":
+            assert 1 <= len(pruned_tactics) <= 2
+            assert pruned_tactics == full_tactics[: len(pruned_tactics)]
+            if len(full_tactics) > 2:
+                assert len(pruned_tactics) < len(full_tactics)
+        else:
+            assert pruned_tactics == full_tactics
         _check_accuracy(out_pruned, ref, min_cos)
     finally:
         _clean_tuner()

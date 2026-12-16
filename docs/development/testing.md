@@ -1,14 +1,71 @@
 # Testing and resource scheduling
 
 Use the targeted commands in [AGENTS.md](../../AGENTS.md) for routine changes.
-This reference covers:
+This reference covers test authoring first, followed by runner behavior and
+reporting:
 
+- [Test script imports](#test-script-imports)
 - [CPU-only PR lane](#cpu-only-pr-lane)
+- [Architecture guards](#architecture-guards)
 - [Runner scheduling](#sharded-test-runner)
+  - [GPU requirements](#scheduling-and-memory)
+  - [Isolation and memory](#isolation-and-memory-constraints)
+  - [Test selection and launchers](#test-selection-and-launchers)
+  - [Single-node rendezvous](#single-node-rendezvous-and-cleanup)
+  - [Multi-node coordination](#multi-node-coordination)
+  - [Resource accounting](#resource-accounting)
+  - [MegaMoE qualification](#megamoe-batch-invariant-qualification)
+  - [GPU-group packing](#packing-independent-local-gpu-groups)
+  - [File cost estimates](#estimating-file-cost)
 - [Resource telemetry](#resource-telemetry)
 - [Collection and completion reports](#collection-and-completion-reports)
 - [MXFP8 startup benchmark](#mxfp8-startup-benchmark)
-- [Architecture guards](#architecture-guards)
+
+## Test script imports
+
+Keep standard-library imports in one group before third-party and repository
+imports. In scripts launched by path (`python tests/.../script.py` or
+`torchrun tests/.../script.py`), put path setup after that group and before
+imports of shared checkout helpers. Find the checkout by looking for the
+required helper in the script's parent directories so the setup still works
+if the script moves within the checkout.
+
+```python
+import sys
+from pathlib import Path
+
+if not __package__:
+    for checkout in Path(__file__).resolve().parents:
+        if (checkout / "tests/comm/test_helpers/distributed.py").is_file():
+            sys.path.insert(0, str(checkout))
+            break
+    else:
+        raise ImportError("Could not locate the FlashInfer checkout for this test")
+
+from tests.comm.test_helpers.distributed import file_rendezvous, run_processes
+```
+
+Import `sys` and `Path` at module scope before the guard and shared-helper
+imports.
+Keep any script-directory removal needed to avoid shadowing installed packages
+(for example `nccl_ep` / `nixl_ep`) before importing those packages. Preserve
+intentional environment configuration before affected imports and keep optional,
+GPU-dependent, or worker-only imports at their required execution point.
+
+Check both path and module startup from outside the checkout with `PYTHONPATH`
+unset, supplying the checkout on `sys.path` for module execution. For GPU entry
+points, the startup/import prefix can be checked separately without running GPU
+work. The CPU regression in
+`tests/infra/test_sharding/test_distributed_helpers.py` exercises the actual path
+setup and shared imports this way. It excludes `tests/experimental/` so stable
+checks remain independent of experimental scripts. Plain pytest collection can
+hide an incorrect standalone path because the checkout may already be on
+`sys.path`.
+
+Ruff's general import sorting (`I`) is disabled in `pyproject.toml`, and `E402`
+is ignored to allow required startup setup. Passing the default pre-commit hooks
+does not establish correct import grouping or startup order; review these
+explicitly instead of blindly sorting across setup statements.
 
 ## CPU-only PR lane
 
@@ -16,6 +73,64 @@ Every public run that executes tests also runs all of `tests/cpu` in the
 "CPU Unittest" lane on a CPU runner, regardless of selected targets. These tests
 must not require a GPU; GPU lanes exclude them. Docs-only PRs run no tests, and
 `workflow_dispatch` with `skip_gpu` also drops the CPU lane.
+
+## Architecture guards
+
+FlashInfer supports NVIDIA SM75, SM80, SM86, SM89, SM90, SM100, SM103, SM110,
+SM120, and SM121. Support varies by operation and backend.
+
+Use `flashinfer.utils.get_compute_capability(device)` for `(major, minor)`
+checks and the feature helpers for architecture-specific kernels:
+`is_sm90a_supported`, `is_sm100a_supported`, `is_sm100f_supported`,
+`is_sm110a_supported`, `is_sm120a_supported`, `is_sm120f_supported`, and
+`is_sm121a_supported`.
+
+Common architecture checks for specific kernel paths:
+
+| Kernel path | Architecture requirement | Guard |
+| --- | --- | --- |
+| FlashAttention-3 | SM90a, CUDA 12.3+ | `is_sm90a_supported(device)` |
+| SM100a MLA attention | SM100a, CUDA 12.8+ | `is_sm100a_supported(device)` |
+| FP8 GEMM hardware support | SM89+ | `get_compute_capability(device) >= (8, 9)` |
+
+These checks do not replace an API's backend-support checks or its dtype and
+shape requirements.
+
+The H100 CI lane requires external FlashAttention-3. Its x86-64 CUDA 12.9 image
+builds the Hopper package from upstream commit `203b9b3` (FA3 PR #1851), which
+provides the public `return_attn_probs`/LSE API used by parallel attention.
+The v2.8.3 release tags lack that API. Image validation checks both entrypoints;
+GPU parallel-attention tests validate their output and LSE behavior. Missing FA3
+remains a test failure on supported hardware, including with older images.
+
+For example, guard a Hopper-specific test with:
+
+```python
+import pytest
+import torch
+
+from flashinfer.utils import is_sm90a_supported
+
+
+def test_hopper_attention():
+    if not is_sm90a_supported(torch.device("cuda")):
+        pytest.skip("Requires SM90a")
+    # Test the operation here.
+```
+
+APIs decorated with `@backend_requirement` expose
+`is_compute_capability_supported(cc)` and `is_backend_supported(backend, cc)`.
+`cc` is an integer, `major * 10 + minor` (e.g. `90`), not the tuple returned by
+`get_compute_capability`. Without `cc`, `is_backend_supported` only reports
+whether the backend name is registered, not whether it runs on the current GPU;
+pass `cc` in architecture guards. Use these checks rather than assuming all
+backends support an architecture. Self-validating modes that
+replace backend selection, such as `batch_invariant=True` in `mm_bf16`,
+`bmm_fp8`, `mm_mxfp8`, and `mm_fp4`, use the decorator's `bypass=` predicate;
+see the kernel tutorial.
+
+Choose problem sizes that avoid OOM; the OOM handling in `tests/conftest.py`
+is a fallback, not a sizing policy.
 
 ## Sharded test runner
 
@@ -76,6 +191,8 @@ explicit one-GPU declaration also prevents sharing on that GPU. A declaration
 exceeding the allocation is reported as unavailable coverage; a capable declared
 case that skips for insufficient GPUs or a missing launcher fails.
 
+### Isolation and memory constraints
+
 Isolation markers continue to apply to the whole source file:
 
 - `node_exclusive`: run alone across this allocation after parallel work. It
@@ -84,11 +201,13 @@ Isolation markers continue to apply to the whole source file:
 - `host_memory_heavy`: prioritize and serialize this source with other host-heavy
   work, while lighter work may overlap. This does not increase GPU visibility.
 
-The default worker count gives one worker per GPU. Sharing remains explicit:
+Sharing remains explicit:
 `--workers-per-gpu 2` (including the current H100 workflow) or a total `--workers`
 count greater than the allocation allows ordinary workers to share a device.
 Reservations are local to this coordinator, not host-wide locks against other
 jobs. Never widen the runner's allocation mask to obtain more GPUs.
+
+### Test selection and launchers
 
 Direct pytest accepts `--gpu-resources-mode all|single|multi` to select cases
 using the same declarations. This only selects cases; it does not start ranks.
@@ -126,6 +245,8 @@ prefixes are replaced by the marker's declared rank count. Every expected rank m
 complete results; per-rank XML is retained and the logical verdict includes the
 worst rank outcome. Batch metadata records the declaration and assigned mask.
 
+### Single-node rendezvous and cleanup
+
 For single-node self-spawning tests, use
 `tests.comm.test_helpers.distributed.file_rendezvous` and `run_processes`.
 The private FileStore path lives until all ranks stop; failures and timeouts
@@ -133,6 +254,8 @@ terminate and reap peers. Do not select a TCPStore port by binding and closing
 a temporary socket. Multi-node groups require a reachable, retained store and
 cannot use a node-local file path. The migrated single-node communication suites
 use this helper; legacy unmarked tests still need a separate rendezvous audit.
+
+### Multi-node coordination
 
 The multi-node wrapper discovers declarations permitting the current node
 count. CI launches one Slurm task per host and the executor joins those ranks;
@@ -159,6 +282,8 @@ exchange, including installation skew between ranks (default 1800 seconds).
 `UNIT_TEST_TIMEOUT_SECONDS` bounds each rank's complete run. Both local and
 cross-node reports retain the actual selected cases and outcomes.
 
+### Resource accounting
+
 Host/GPU reservations are acquired together and cover setup through cleanup.
 Blocked units stay queued; workers can run other work or steal from another
 queue. GPU-exclusive work can drain one GPU without holding the host-heavy slot
@@ -175,108 +300,6 @@ wall times with matching scope and cache conditions.
 Capacity reports include the host-heavy/node-exclusive serial floor, but use
 worker counts without topology or measured memory capacity. Treat their GPU
 contention estimates as optimistic.
-
-## Resource telemetry
-
-Allocation telemetry defaults to a 5-second interval (`RESOURCE_MONITOR_INTERVAL`);
-per-batch sampling defaults to 2 seconds (`MEMORY_MONITOR_INTERVAL`).
-`resource_monitor.py` separates sampling, CSV persistence, and aggregation;
-allocation/batch monitors share `scripts/infra/test_sharding/host_cpu.py` readers.
-Unavailable per-process GPU memory stays unknown and marks source summaries
-partial; `memory_summary.csv` leaves maxima blank without valid observations.
-Host rows flush before GPU queries, whose costs appear in `sampler.csv`.
-Nested runners reuse samplers only while the exported owner PID lives.
-Attribute namespace-relative cgroup paths only with membership evidence.
-
-## Collection and completion reports
-
-Public CI uploads collection stdout/stderr and best-effort JIT prewarm warnings
-from `junit/collection-*/*.log`. Separate directories preserve concurrent and
-previous attempts' diagnostics; collection metadata remains temporary.
-
-Set `UNIT_TEST_RUN_STATUS_DIR` to a fresh directory unique to each
-communication-test wrapper and container/rank to enable completion reports.
-`test_run_status.sh` records pytest invocations; `test_run_status.py` atomically
-writes `script-result.json` with schema version 1, `complete`, `exit_code`,
-`tests_executed`, and `infrastructure_errors`. A pytest plugin records execution,
-collection, and internal errors inside each MPI/torchrun worker. Launcher exit
-1 alone does not prove an assertion failure.
-
-Cache publication requires every local worker rank to finish and at least one
-test to execute. Completed assertion failures remain eligible; crashes, timeouts,
-and unfinished invocations do not. Unsetting the variable disables reports,
-while missing JUnit output and file timeouts still fail the wrapper. The CPU
-coordinator suite covers this contract without GPUs.
-
-## MXFP8 startup benchmark
-
-Run `python benchmarks/bench_mxfp8_startup.py --output-dir /path/to/new/results` on
-B200/B300 to compare persistence disabled, serial/parallel disk-cache population,
-fresh-process disk hits, and saved tuning winners. The benchmark isolates caches
-and checks results after CUDA graph replay. Default shapes exercise the
-SM100-family persistent/split-K runner; see
-[cache scope and layers](../design_docs/cute_dsl_kernel_cache.md).
-
-MXFP8 precompile workers use a dedicated interpreter entry point. They do not
-rerun application scripts or require callers to add a `__main__` guard.
-
-## Architecture guards
-
-FlashInfer supports NVIDIA SM75, SM80, SM86, SM89, SM90, SM100, SM103, SM110,
-SM120, and SM121. Support varies by operation and backend.
-
-Use `flashinfer.utils.get_compute_capability(device)` for `(major, minor)`
-checks and the feature helpers for architecture-specific kernels:
-`is_sm90a_supported`, `is_sm100a_supported`, `is_sm100f_supported`,
-`is_sm110a_supported`, `is_sm120a_supported`, `is_sm120f_supported`, and
-`is_sm121a_supported`.
-
-Common architecture checks for specific kernel paths:
-
-| Kernel path | Architecture requirement | Guard |
-| --- | --- | --- |
-| FlashAttention-3 | SM90a, CUDA 12.3+ | `is_sm90a_supported(device)` |
-| SM100a MLA attention | SM100a, CUDA 12.8+ | `is_sm100a_supported(device)` |
-| FP8 GEMM hardware support | SM89+ | `get_compute_capability(device) >= (8, 9)` |
-
-These checks do not replace an API's backend-support checks or its dtype and
-shape requirements.
-
-The H100 CI lane requires external FlashAttention-3. Its x86-64 CUDA 12.9 image
-builds the Hopper package from upstream commit `203b9b3` (FA3 PR #1851), which
-provides the public `return_attn_probs`/LSE API used by parallel attention.
-The v2.8.3 release tags lack that API. Image validation checks both entrypoints;
-GPU parallel-attention tests validate their output and LSE behavior. Missing FA3
-remains a test failure on supported hardware, including with older images.
-
-For example, guard a Hopper-specific test with:
-
-```python
-import pytest
-import torch
-
-from flashinfer.utils import is_sm90a_supported
-
-
-def test_hopper_attention():
-    if not is_sm90a_supported(torch.device("cuda")):
-        pytest.skip("Requires SM90a")
-    # Test the operation here.
-```
-
-APIs decorated with `@backend_requirement` expose
-`is_compute_capability_supported(cc)` and `is_backend_supported(backend, cc)`.
-`cc` is an integer, `major * 10 + minor` (e.g. `90`), not the tuple returned by
-`get_compute_capability`. Without `cc`, `is_backend_supported` only reports
-whether the backend name is registered, not whether it runs on the current GPU;
-pass `cc` in architecture guards. Use these checks rather than assuming all
-backends support an architecture. Self-validating modes that
-replace backend selection, such as `batch_invariant=True` in `mm_bf16`,
-`bmm_fp8`, `mm_mxfp8`, and `mm_fp4`, use the decorator's `bypass=` predicate;
-see the kernel tutorial.
-
-Choose problem sizes that avoid OOM; the OOM handling in `tests/conftest.py`
-is a fallback, not a sizing policy.
 
 ### MegaMoE batch-invariant qualification
 
@@ -332,6 +355,8 @@ batch uses torchrun, forces one group worker so independently launched tests
 cannot share a fixed rendezvous.
 Multi-node placement and coordination are unchanged.
 
+### Estimating file cost
+
 Run the file-cost helper from the repository root to estimate the cost of a
 test file on an eight-GPU allocation.
 
@@ -355,3 +380,47 @@ settings, since it cannot rule out torchrun before collection. These estimates g
 placement only: pytest and the native executor still determine actual cases,
 resource eligibility and scheduling. Mixed-resource files and changing parameter
 matrices can make static costs approximate; they are not throughput guarantees.
+
+## Resource telemetry
+
+Allocation telemetry defaults to a 5-second interval (`RESOURCE_MONITOR_INTERVAL`);
+per-batch sampling defaults to 2 seconds (`MEMORY_MONITOR_INTERVAL`).
+`resource_monitor.py` separates sampling, CSV persistence, and aggregation;
+allocation/batch monitors share `scripts/infra/test_sharding/host_cpu.py` readers.
+Unavailable per-process GPU memory stays unknown and marks source summaries
+partial; `memory_summary.csv` leaves maxima blank without valid observations.
+Host rows flush before GPU queries, whose costs appear in `sampler.csv`.
+Nested runners reuse samplers only while the exported owner PID lives.
+Attribute namespace-relative cgroup paths only with membership evidence.
+
+## Collection and completion reports
+
+Public CI uploads collection stdout/stderr and best-effort JIT prewarm warnings
+from `junit/collection-*/*.log`. Separate directories preserve concurrent and
+previous attempts' diagnostics; collection metadata remains temporary.
+
+Set `UNIT_TEST_RUN_STATUS_DIR` to a fresh directory unique to each
+communication-test wrapper and container/rank to enable completion reports.
+`test_run_status.sh` records pytest invocations; `test_run_status.py` atomically
+writes `script-result.json` with schema version 1, `complete`, `exit_code`,
+`tests_executed`, and `infrastructure_errors`. A pytest plugin records execution,
+collection, and internal errors inside each MPI/torchrun worker. Launcher exit
+1 alone does not prove an assertion failure.
+
+Cache publication requires every local worker rank to finish and at least one
+test to execute. Completed assertion failures remain eligible; crashes, timeouts,
+and unfinished invocations do not. Unsetting the variable disables reports,
+while missing JUnit output and file timeouts still fail the wrapper. The CPU
+coordinator suite covers this contract without GPUs.
+
+## MXFP8 startup benchmark
+
+Run `python benchmarks/bench_mxfp8_startup.py --output-dir /path/to/new/results` on
+B200/B300 to compare persistence disabled, serial/parallel disk-cache population,
+fresh-process disk hits, and saved tuning winners. The benchmark isolates caches
+and checks results after CUDA graph replay. Default shapes exercise the
+SM100-family persistent/split-K runner; see
+[cache scope and layers](../design_docs/cute_dsl_kernel_cache.md).
+
+MXFP8 precompile workers use a dedicated interpreter entry point. They do not
+rerun application scripts or require callers to add a `__main__` guard.

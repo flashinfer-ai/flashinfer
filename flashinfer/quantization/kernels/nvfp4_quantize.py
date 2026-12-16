@@ -2964,34 +2964,35 @@ def nvfp4_quantize_cute_dsl(
 
         scale_output_size = padded_m * padded_sf_cols
 
-        kernel_fn, rows_per_block = _get_compiled_kernel_nvfp4_tma(
-            dtype_key,
-            k,
-            sf_layout,
-            enable_pdl,
-            disable_fp4_quant_fast_math,
-            global_scale_is_tensor,
-        )
+        with torch.cuda.device(input.device):
+            kernel_fn, rows_per_block = _get_compiled_kernel_nvfp4_tma(
+                dtype_key,
+                k,
+                sf_layout,
+                enable_pdl,
+                disable_fp4_quant_fast_math,
+                global_scale_is_tensor,
+            )
 
-        # Match CUDA TMA kernel: grid = min(row_tiles, SM_count * 2)
-        tma_target_grid = num_sm * 2
-        num_blocks = min(
-            (padded_m + rows_per_block - 1) // rows_per_block, tma_target_grid
-        )
+            # Match CUDA TMA kernel: grid = min(row_tiles, SM_count * 2)
+            tma_target_grid = num_sm * 2
+            num_blocks = min(
+                (padded_m + rows_per_block - 1) // rows_per_block, tma_target_grid
+            )
 
-        fp4_output, scale_output = _nvfp4_outputs(
-            out, m, k, scale_output_size, input.device
-        )
+            fp4_output, scale_output = _nvfp4_outputs(
+                out, m, k, scale_output_size, input.device
+            )
 
-        kernel_fn(
-            input,
-            fp4_output,
-            scale_output,
-            m,
-            padded_m,
-            num_blocks,
-            global_scale_arg,
-        )
+            kernel_fn(
+                input,
+                fp4_output,
+                scale_output,
+                m,
+                padded_m,
+                num_blocks,
+                global_scale_arg,
+            )
 
         if sf_layout == SF_LAYOUT_LINEAR:
             scale_output = scale_output[: m * num_sf_blocks_per_row]
@@ -3004,113 +3005,113 @@ def nvfp4_quantize_cute_dsl(
         return fp4_output, scale_output
 
     # Non-TMA path: dual-path dispatch
-    # Get or compile kernel (device-independent)
-    kernel_fn, block_unit = _get_compiled_kernel_nvfp4(
-        dtype_key,
-        k,
-        sf_layout,
-        enable_pdl,
-        disable_fp4_quant_fast_math,
-        nvfp4_4over6_config,
-        global_scale_is_tensor=global_scale_is_tensor,
-        # SM107 only: FP8 input keeps two strided SF blocks per thread. Gated on
-        # the dtype here so FP16/BF16 do not compile a duplicate (identical)
-        # kernel under the "_fp8pair" cache name.
-        pair_fp8_blocks=is_sm107 and input.dtype == torch.float8_e4m3fn,
-    )
-
-    blocks_per_sm = _BLOCKS_PER_SM
-    if m * k >= 1 << 20 and is_sm107:
-        # Rubin cold-L2 sweeps: two persistent CTAs per SM beat four for the
-        # vector kernels at every layout and input dtype (up to 8% for FP8
-        # input); one is clearly worse. Small inputs keep the default.
-        blocks_per_sm = 2
-    target_grid = num_sm * blocks_per_sm
-
-    if sf_layout == SF_LAYOUT_LINEAR:
-        padded_m = m
-        padded_sf_cols = num_sf_blocks_per_row
-        total_sf_blocks = m * num_sf_blocks_per_row
-        scale_output_size = total_sf_blocks
-
-        sf_blocks_per_tb = block_unit
-        num_blocks = min(
-            (total_sf_blocks + sf_blocks_per_tb - 1) // sf_blocks_per_tb,
-            target_grid,
+    with torch.cuda.device(input.device):
+        kernel_fn, block_unit = _get_compiled_kernel_nvfp4(
+            dtype_key,
+            k,
+            sf_layout,
+            enable_pdl,
+            disable_fp4_quant_fast_math,
+            nvfp4_4over6_config,
+            global_scale_is_tensor=global_scale_is_tensor,
+            # SM107 only: FP8 input keeps two strided SF blocks per thread. Gated on
+            # the dtype here so FP16/BF16 do not compile a duplicate (identical)
+            # kernel under the "_fp8pair" cache name.
+            pair_fp8_blocks=is_sm107 and input.dtype == torch.float8_e4m3fn,
         )
 
-        fp4_output, scale_output = _nvfp4_outputs(
-            out, m, k, scale_output_size, input.device
-        )
+        blocks_per_sm = _BLOCKS_PER_SM
+        if m * k >= 1 << 20 and is_sm107:
+            # Rubin cold-L2 sweeps: two persistent CTAs per SM beat four for the
+            # vector kernels at every layout and input dtype (up to 8% for FP8
+            # input); one is clearly worse. Small inputs keep the default.
+            blocks_per_sm = 2
+        target_grid = num_sm * blocks_per_sm
 
-        kernel_fn(
-            input,
-            fp4_output,
-            scale_output,
-            m,
-            total_sf_blocks,
-            num_blocks,
-            global_scale_arg,
-        )
-    else:
-        if sf_layout == SF_LAYOUT_8x4:
-            row_tile_size = 8
-        else:
-            row_tile_size = ROW_TILE_SIZE  # 128
-        padded_m = ((m + row_tile_size - 1) // row_tile_size) * row_tile_size
-        padded_sf_cols = ((num_sf_blocks_per_row + 3) // 4) * 4
-        scale_output_size = padded_m * padded_sf_cols
+        if sf_layout == SF_LAYOUT_LINEAR:
+            padded_m = m
+            padded_sf_cols = num_sf_blocks_per_row
+            total_sf_blocks = m * num_sf_blocks_per_row
+            scale_output_size = total_sf_blocks
 
-        fp4_output, scale_output = _nvfp4_outputs(
-            out, m, k, scale_output_size, input.device
-        )
-
-        use_tile = (
-            is_sm107
-            and sf_layout == SF_LAYOUT_128x4
-            and _use_sm107_tile128x4(m, k, input.element_size())
-        )
-        if use_tile:
-            # SM107 only: 128-row tiles with shared-memory-staged scales on the
-            # vector path (TMA, when eligible, was chosen above).
-            tile_fn, col_tiles = _get_compiled_kernel_nvfp4_tile128x4(
-                dtype_key,
-                k,
-                enable_pdl,
-                disable_fp4_quant_fast_math,
-                nvfp4_4over6_config,
-                global_scale_is_tensor,
-                _TILE128X4_COL_GROUPS,
-            )
+            sf_blocks_per_tb = block_unit
             num_blocks = min(
-                (padded_m // ROW_TILE_SIZE) * col_tiles,
-                num_sm * _TILE128X4_BLOCKS_PER_SM,
-            )
-            tile_fn(
-                input,
-                fp4_output,
-                scale_output,
-                m,
-                padded_m,
-                num_blocks,
-                global_scale_arg,
-            )
-        else:
-            rows_per_block = block_unit
-            num_blocks = min(
-                (padded_m + rows_per_block - 1) // rows_per_block,
+                (total_sf_blocks + sf_blocks_per_tb - 1) // sf_blocks_per_tb,
                 target_grid,
             )
+
+            fp4_output, scale_output = _nvfp4_outputs(
+                out, m, k, scale_output_size, input.device
+            )
+
             kernel_fn(
                 input,
                 fp4_output,
                 scale_output,
                 m,
-                padded_m,
+                total_sf_blocks,
                 num_blocks,
                 global_scale_arg,
-                input[0],
             )
+        else:
+            if sf_layout == SF_LAYOUT_8x4:
+                row_tile_size = 8
+            else:
+                row_tile_size = ROW_TILE_SIZE  # 128
+            padded_m = ((m + row_tile_size - 1) // row_tile_size) * row_tile_size
+            padded_sf_cols = ((num_sf_blocks_per_row + 3) // 4) * 4
+            scale_output_size = padded_m * padded_sf_cols
+
+            fp4_output, scale_output = _nvfp4_outputs(
+                out, m, k, scale_output_size, input.device
+            )
+
+            use_tile = (
+                is_sm107
+                and sf_layout == SF_LAYOUT_128x4
+                and _use_sm107_tile128x4(m, k, input.element_size())
+            )
+            if use_tile:
+                # SM107 only: 128-row tiles with shared-memory-staged scales on the
+                # vector path (TMA, when eligible, was chosen above).
+                tile_fn, col_tiles = _get_compiled_kernel_nvfp4_tile128x4(
+                    dtype_key,
+                    k,
+                    enable_pdl,
+                    disable_fp4_quant_fast_math,
+                    nvfp4_4over6_config,
+                    global_scale_is_tensor,
+                    _TILE128X4_COL_GROUPS,
+                )
+                num_blocks = min(
+                    (padded_m // ROW_TILE_SIZE) * col_tiles,
+                    num_sm * _TILE128X4_BLOCKS_PER_SM,
+                )
+                tile_fn(
+                    input,
+                    fp4_output,
+                    scale_output,
+                    m,
+                    padded_m,
+                    num_blocks,
+                    global_scale_arg,
+                )
+            else:
+                rows_per_block = block_unit
+                num_blocks = min(
+                    (padded_m + rows_per_block - 1) // rows_per_block,
+                    target_grid,
+                )
+                kernel_fn(
+                    input,
+                    fp4_output,
+                    scale_output,
+                    m,
+                    padded_m,
+                    num_blocks,
+                    global_scale_arg,
+                    input[0],
+                )
 
     # Reshape using padded_sf_cols: for swizzled layouts the buffer includes
     # column padding; for linear layout padded_sf_cols == num_sf_blocks_per_row.
@@ -3631,40 +3632,40 @@ def nvfp4_quantize_per_token_cute_dsl(
         (padded_m + rows_per_cta - 1) // rows_per_cta,
         get_device_sm_count(input.device) * max(1, target_threads_per_sm // threads),
     )
-    kernel_fn = _get_compiled_kernel_nvfp4_per_token(
-        dtype_key,
-        k,
-        sf_layout,
-        enable_pdl,
-        disable_fp4_quant_fast_math,
-        nvfp4_4over6_config,
-        fold_out_scale,
-        threads=threads,
-        has_valid_rows=valid_rows is not None,
-        rows_per_group=group_rows,
-        sf_rows_per_group=scale_group_rows,
-        threads_per_row=threads_per_row,
-    )
-
     fp4_output = torch.empty(m, k // 2, dtype=torch.uint8, device=input.device)
     scale_output = torch.empty(
         scale_rows * padded_sf_cols, dtype=torch.uint8, device=input.device
     )
     per_token_scale = torch.empty(m, dtype=torch.float32, device=input.device)
 
-    kernel_fn(
-        input,
-        fp4_output,
-        scale_output,
-        per_token_scale,
-        m,
-        padded_m,
-        global_scale_inv_tensor,
-        out_scale if fold_out_scale else global_scale_inv_tensor,
-        num_blocks,
-        valid_rows,
-        row_limits,
-    )
+    with torch.cuda.device(input.device):
+        kernel_fn = _get_compiled_kernel_nvfp4_per_token(
+            dtype_key,
+            k,
+            sf_layout,
+            enable_pdl,
+            disable_fp4_quant_fast_math,
+            nvfp4_4over6_config,
+            fold_out_scale,
+            threads=threads,
+            has_valid_rows=valid_rows is not None,
+            rows_per_group=group_rows,
+            sf_rows_per_group=scale_group_rows,
+            threads_per_row=threads_per_row,
+        )
+        kernel_fn(
+            input,
+            fp4_output,
+            scale_output,
+            per_token_scale,
+            m,
+            padded_m,
+            global_scale_inv_tensor,
+            out_scale if fold_out_scale else global_scale_inv_tensor,
+            num_blocks,
+            valid_rows,
+            row_limits,
+        )
 
     scale_output = scale_output.reshape(-1, padded_sf_cols)
     return fp4_output, scale_output, per_token_scale

@@ -119,8 +119,9 @@ Candidate Budget (``max_candidates``)
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 Runners that implement :meth:`TunableRunner.rank_tactics_heuristic` (including
-the cuBLASLt and cuDNN BF16/FP8 GEMM runners, whose vendor APIs return
-candidates best-first) honor the per-``(shape, bucket)`` candidate budget. By
+the cuDNN BF16/FP8 GEMM runners, whose vendor APIs return candidates
+best-first; cuBLAS/cuBLASLt keep their full small heuristic list) honor the
+per-``(shape, bucket)`` candidate budget. By
 default, ``FLASHINFER_AUTOTUNE_MAX_CANDIDATES`` caps profiling at ``16``
 candidates per call (split evenly across runners, preserving fallback ``-1``
 when valid). Pass ``max_candidates`` to ``autotune()`` to override the budget
