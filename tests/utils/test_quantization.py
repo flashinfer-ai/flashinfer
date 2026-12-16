@@ -83,6 +83,39 @@ def test_segment_packbits_input_dtype(dtype, bitorder):
     assert indptr.cpu().tolist() == expected_indptr
 
 
+def test_segment_packbits_empty_batch():
+    x = torch.empty(0, dtype=torch.bool, device="cuda")
+    indptr = torch.tensor([0], dtype=torch.int32, device="cuda")
+    y, new_indptr = flashinfer.segment_packbits(x, indptr, bitorder="big")
+    assert y.numel() == 0
+    assert new_indptr.tolist() == [0]
+
+
+@pytest.mark.parametrize("bitorder", ["big", "little"])
+def test_segment_packbits_exceeds_int32_elements(bitorder):
+    # Regression test: segments with > INT32_MAX elements previously overflowed
+    # int32 indptr truncation and CUB BlockLoad's int valid_items parameter.
+    n = (1 << 31) + 256
+    free_mem, _ = torch.cuda.mem_get_info()
+    # Needs ~2.15 GiB for bool input + ~268 MiB for packed output + headroom.
+    if free_mem < 4 * (1 << 30):
+        pytest.skip("requires at least 4 GiB free GPU memory")
+    x = torch.ones(n, dtype=torch.bool, device="cuda")
+    x[0] = False
+    x[-1] = False
+    indptr = torch.tensor([0, n], dtype=torch.int64, device="cuda")
+    y, new_indptr = flashinfer.segment_packbits(x, indptr, bitorder=bitorder)
+    assert new_indptr.dtype == torch.int64
+    assert new_indptr.tolist() == [0, (n + 7) // 8]
+    expected_first = 0x7F if bitorder == "big" else 0xFE
+    expected_last = 0xFE if bitorder == "big" else 0x7F
+    assert y[0].item() == expected_first
+    assert y[1].item() == 0xFF
+    assert y[-2].item() == 0xFF
+    assert y[-1].item() == expected_last
+    assert torch.all(y[1:-1] == 0xFF).item()
+
+
 if __name__ == "__main__":
     test_packbits(999999, "big")
     test_segment_packbits(77, "little")

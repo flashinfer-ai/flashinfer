@@ -125,16 +125,26 @@ def segment_packbits(
     --------
     packbits
     """
-    seglen = indptr[1:] - indptr[:-1]
+    indptr_i64 = indptr.to(torch.int64)
+    seglen = indptr_i64[1:] - indptr_i64[:-1]
     packed_len = (seglen + 7) // 8
-    indptr_new = torch.zeros(len(indptr), dtype=indptr.dtype, device=indptr.device)
+    indptr_new = torch.zeros(len(indptr_i64), dtype=torch.int64, device=indptr.device)
     indptr_new[1:] = torch.cumsum(packed_len, 0)
-    output_nnzs = indptr_new[-1].item()
+    output_nnzs = int(indptr_new[-1].item())
+
+    int32_max = torch.iinfo(torch.int32).max
+    input_nnzs = int(indptr_i64[-1].item()) if len(indptr_i64) > 0 else 0
+    target_indptr_dtype = (
+        torch.int64
+        if input_nnzs > int32_max or output_nnzs > int32_max
+        else torch.int32
+    )
 
     device = x.device
     x = x.to(torch.bool)
-    indptr = indptr.to(torch.int32)
-    indptr_new = indptr_new.to(torch.int32)
+    indptr = indptr_i64.to(target_indptr_dtype)
+    indptr_new = indptr_new.to(target_indptr_dtype)
     y = torch.empty(output_nnzs, dtype=torch.uint8, device=device)
-    get_quantization_module().segment_packbits(x, indptr, indptr_new, bitorder, y)
+    if len(indptr) > 1:
+        get_quantization_module().segment_packbits(x, indptr, indptr_new, bitorder, y)
     return y, indptr_new

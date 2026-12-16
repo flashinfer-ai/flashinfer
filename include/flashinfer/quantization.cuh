@@ -244,11 +244,17 @@ __global__ void SegmentPackBitsKernel(bool* input, uint8_t* output, IdType* inpu
   bool input_vec[8];
   typedef cub::BlockLoad<bool, 256, 8, cub::BLOCK_LOAD_VECTORIZE> BlockLoad;
   __shared__ typename BlockLoad::TempStorage temp_storage;
-  int64_t num_elements = input_indptr[bx + 1] - input_indptr[bx];
-  for (uint32_t start_offset = 0; start_offset < num_elements; start_offset += 8 * blockDim.x) {
+  int64_t input_base = static_cast<int64_t>(input_indptr[bx]);
+  int64_t output_base = static_cast<int64_t>(output_indptr[bx]);
+  int64_t num_elements = static_cast<int64_t>(input_indptr[bx + 1]) - input_base;
+  for (int64_t start_offset = 0; start_offset < num_elements; start_offset += 8 * blockDim.x) {
     uint8_t ret = 0;
+    // Clamp valid_items to INT32_MAX because cub::BlockLoad::Load takes int.
+    int64_t remaining = num_elements - start_offset;
+    int block_items_end =
+        (remaining > INT32_MAX) ? INT32_MAX : static_cast<int>(remaining);
     BlockLoad(temp_storage)
-        .Load(input + input_indptr[bx] + start_offset, input_vec, num_elements - start_offset,
+        .Load(input + input_base + start_offset, input_vec, block_items_end,
               /*default=*/0);
 
     if constexpr (BITORDER == BitOrder::kBig) {
@@ -259,7 +265,7 @@ __global__ void SegmentPackBitsKernel(bool* input, uint8_t* output, IdType* inpu
             (input_vec[3] << 3) | (input_vec[2] << 2) | (input_vec[1] << 1) | input_vec[0];
     }
     if (start_offset + tx * 8 < num_elements)
-      output[output_indptr[bx] + start_offset / 8 + tx] = ret;
+      output[output_base + start_offset / 8 + tx] = ret;
   }
 }
 
@@ -279,6 +285,9 @@ template <typename IdType>
 cudaError_t SegmentPackBits(bool* input, uint8_t* output, IdType* input_indptr,
                             IdType* output_indptr, uint32_t batch_size, BitOrder bitorder,
                             cudaStream_t stream) {
+  if (batch_size == 0) {
+    return cudaSuccess;
+  }
   DISPATCH_BITORDER(bitorder, BITORDER, {
     auto kernel = SegmentPackBitsKernel<BITORDER, IdType>;
     const dim3 nthrs(256);
