@@ -50,8 +50,7 @@ def test_cutoff_selects_prq2_r128_on_the_a4_layout(cutoff):
     layout = hybrid.required_weight_layout("nvfp4")
     assert layout is PreparedWeightLayout.PRQ2_COMPACT
     assert hybrid.required_weight_layout("w4a16") is layout
-    # Plain W2A16 keeps its own paired G128 format.
-    assert _plan(0, mode="a16")._impl.w4a16_scale_format == "prq2_g128"
+    assert _plan(0, mode="a16")._impl.w4a16_scale_format == hybrid.w4a16_scale_format
 
 
 def test_a16_rejects_token_cutoff():
@@ -202,8 +201,6 @@ def test_hybrid_a16_meets_the_bf16_bound_and_prefill_matches_w2a4(cutoff, token_
         route_weights = route_weights.to(device)
         plan, actual = _run(hybrid, x, ids, route_weights)
         if tokens <= cutoff:
-            # The rows kernel may use another split-K grid than the paired one,
-            # so the A16 cells use the BF16 output bound, not bit equality.
             previous = torch.backends.cuda.matmul.fp32_precision
             torch.backends.cuda.matmul.fp32_precision = "ieee"
             try:

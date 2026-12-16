@@ -47,37 +47,31 @@ def test_a4_plan_selects_prq_row_formats(group, activation):
         assert rows == f"prq{bits}_r{group}"
 
 
-@pytest.mark.parametrize("group", [16, 32])
-def test_a16_only_plan_keeps_the_paired_format(group):
-    plan = plan_moe_weight_preparation(
-        _spec("w4a16", group), num_experts=2, hidden_size=128, intermediate_size=256
-    )
-    assert plan.w4a16_scale_format == f"prq2_g{group}"
-
-
 @pytest.mark.parametrize("codec", ["p1", "p2", "p3"])
-def test_g256_a16_uses_row_planes(codec):
+@pytest.mark.parametrize("group", [16, 32, 64, 128, 256])
+def test_a16_uses_row_planes(codec, group):
     plan = plan_moe_weight_preparation(
-        _spec("w4a16", 256),
+        _spec("w4a16", group),
         num_experts=2,
         hidden_size=256,
         intermediate_size=256,
         prq_codec=codec,
     )
     assert plan.quant_modes == {"w4a16"}
-    assert plan.w4a16_scale_format == f"prq{codec[1]}_r256"
+    assert plan.w4a16_scale_format == f"prq{codec[1]}_r{group}"
 
 
-def test_gated_a4_small_groups_admit_i_64_but_relu2_keeps_i_128():
+@pytest.mark.parametrize("mode", ["w4a16", "nvfp4"])
+def test_gated_small_groups_admit_i_64_but_relu2_keeps_i_128(mode):
     plan_moe_weight_preparation(
-        _spec("nvfp4", 32, "silu"),
+        _spec(mode, 32, "silu"),
         num_experts=2,
         hidden_size=256,
         intermediate_size=192,
     )
     with pytest.raises(ValueError, match="divisible by 128"):
         plan_moe_weight_preparation(
-            _spec("nvfp4", 32, "relu2"),
+            _spec(mode, 32, "relu2"),
             num_experts=2,
             hidden_size=256,
             intermediate_size=192,

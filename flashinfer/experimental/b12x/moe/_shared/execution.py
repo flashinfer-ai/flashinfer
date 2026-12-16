@@ -598,10 +598,7 @@ class MoEWeightPreparationPlan:
             return None
         if self.w4a16_compressed_scales:
             return "e4m3_k16_csf"
-        if (
-            self.specs[0].source_format == "prq2"
-            and PreparedWeightLayout.SOURCE_NATIVE in self.weight_layouts
-        ):
+        if self.specs[0].source_format == "prq2":
             w2g64 = self.specs[0].source_weight_scale is ScaleEncoding.PRQ2_G128_W2G64
             encoding = self.specs[0].source_weight_scale.value
             group = 128 if w2g64 else int(encoding.removeprefix("prq2_g"))
@@ -919,15 +916,6 @@ def plan_moe_weight_preparation(
     source_recipe_selected = source_format != "prq2" and bool(
         {"nvfp4", "w4a8_nvfp4"} & {spec.quant_mode for spec in normalized_specs}
     )
-    # Only uniform P2 through G128 supports paired rows. Native rows can
-    # share the same seed and scale storage across A16 and A4 plans.
-    prq2_row_planes = source_format == "prq2" and (
-        prq_codec != "p2"
-        or requested_w4a16_layout is PreparedWeightLayout.SOURCE_NATIVE
-        or normalized_specs[0].source_weight_scale
-        in {ScaleEncoding.PRQ2_G256, ScaleEncoding.PRQ2_G128_W2G64}
-        or any(spec.quant_mode == "nvfp4" for spec in normalized_specs)
-    )
     for spec in normalized_specs:
         if spec.source_format != source_format:
             raise ValueError("all preparation specs must share one source format")
@@ -951,7 +939,7 @@ def plan_moe_weight_preparation(
                 raise ValueError(
                     "PRQ2 requires BF16 I/O, ReLU², SiLU, or GELU-tanh, and a supported PRQ scale group"
                 )
-            k2_alignment = 64 if prq2_row_planes and spec.activation != "relu2" else 128
+            k2_alignment = 64 if spec.activation != "relu2" else 128
             if (
                 hidden_size % _prq2_h_alignment(spec)
                 or intermediate_size % k2_alignment
@@ -979,8 +967,7 @@ def plan_moe_weight_preparation(
                 raise ValueError("PRQ2 requires prq2_compact or source_native packing")
             transforms.add(WeightPreparationTransform.W4A16_PRQ2)
             weight_layouts.add(PreparedWeightLayout.PRQ2_COMPACT)
-            if prq2_row_planes:
-                weight_layouts.add(PreparedWeightLayout.SOURCE_NATIVE)
+            weight_layouts.add(PreparedWeightLayout.SOURCE_NATIVE)
             scale_layouts.add(
                 PreparedScaleLayout.RUNTIME_ALPHA
                 if spec.quant_mode == "nvfp4"

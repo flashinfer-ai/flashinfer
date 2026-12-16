@@ -38,7 +38,7 @@ def test_source_group_reaches_compact_preparation_contract(group):
     assert spec.weight_encoding is OperandEncoding.PRQ2
     assert spec.activation_encoding is OperandEncoding.BF16
     assert spec.activation_scale is None
-    assert plan.w4a16_scale_format == f"prq2_g{group}"
+    assert plan.w4a16_scale_format == f"prq2_r{group}"
     assert plan.w4a16_weight_layout == "prq2"
     assert plan.required_weight_layout("w4a16") is PreparedWeightLayout.PRQ2_COMPACT
     assert plan.discards_source_parameters
@@ -137,7 +137,7 @@ def test_public_plan_to_prepared_owner(group):
     value = prepared._impl.representation_for("w4a16")
     assert prepared.plan is plan
     assert value.weight_layout == "prq2"
-    assert value.scale_format == f"prq2_g{group}"
+    assert value.scale_format == f"prq2_r{group}"
     assert not value.is_gated
     assert value.w13.data_ptr() == prepared._impl.w1_fp4.data_ptr()
     assert value.w13_scale.data_ptr() == prepared._impl.w1_blockscale.data_ptr()
@@ -156,18 +156,12 @@ def test_public_execution_preserves_scale_group(group, tokens, monkeypatch):
     _check_public_execution(group, tokens, monkeypatch)
 
 
-@pytest.mark.usefixtures("ieee_fp32_matmul")
-def test_a16_native_rows_survive_launch_planning(monkeypatch):
-    _check_public_execution(128, 1, monkeypatch, packing="source_native")
-
-
 def _check_public_execution(
     group,
     tokens,
     monkeypatch,
     *,
     config=None,
-    packing=None,
     geometry=(4, 256, 384, 2),
     distinct_routes=False,
 ):
@@ -186,7 +180,6 @@ def _check_public_execution(
     up_seed, up_scale = [x.to(device) for x in raw_weights(e, i, h, group)]
     down_seed, down_scale = [x.to(device) for x in raw_weights(e, h, i, group)]
     weight_plan = moe.plan_weights(
-        constraints=moe.WeightPlanConstraints(required_packing=packing),
         source=moe.PackedSource(format="prq2", prq2_group_size=group),
         activation=moe.ActivationSpec(
             mode="a16", nonlinearity="relu2", io_dtype=torch.bfloat16
@@ -248,8 +241,7 @@ def _check_public_execution(
         session.prepare((request,))
         state = require_prepared(request.plan, "moe.decode")
         state = state.variants[tokens] if hasattr(state, "variants") else state
-        expected_format = f"prq2_r{group}" if packing else f"prq2_g{group}"
-        assert state.scratch.caps.w4a16_scale_format == expected_format
+        assert state.scratch.caps.w4a16_scale_format == f"prq2_r{group}"
         if config is not None:
             assert state.config.to_dict() == config.to_dict()
         scratch = allocate(state)
@@ -302,34 +294,11 @@ def test_public_plan_rejects_activation_quantization(mode):
         )
 
 
-def test_only_paired_small_groups_need_i_divisible_by_128():
-    """Pure A16 G32/G16 plans use paired planes (I % 128); I % 64 is for row planes."""
-    from b12x.moe import fused_moe as moe
-
-    def plan(mode, i, packing=None):
-        return moe.plan_weights(
-            source=moe.PackedSource(format="prq2", prq2_group_size=32),
-            constraints=moe.WeightPlanConstraints(required_packing=packing),
-            activation=moe.ActivationSpec(
-                mode=mode, nonlinearity="silu", io_dtype=torch.bfloat16
-            ),
-            geometry=moe.MoEGeometry(
-                num_experts=2, hidden_size=2816, intermediate_size=i
-            ),
-        )
-
-    with pytest.raises(ValueError, match="divisible by 128"):
-        plan("a16", 192)
-    plan("a16", 256)
-    assert plan("a16", 192, "source_native")._impl.w4a16_scale_format == "prq2_r32"
-    plan("a4", 192)  # A4 row planes take I % 64 (gated)
-
-
 @pytest.mark.parametrize(
     "tokens,tiles,block,stages,route",
     [
         pytest.param(1, (128, 128, 128, 128), 8, 2, "direct", id="matched-decode"),
-        pytest.param(4096, (64, 256, 64, 256), 64, 4, "packed", id="matched-prefill"),
+        pytest.param(4096, (64, 256, 64, 256), 64, 2, "packed", id="matched-prefill"),
     ],
 )
 @pytest.mark.usefixtures("ieee_fp32_matmul")
