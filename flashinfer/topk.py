@@ -860,11 +860,10 @@ def is_cub_page_table_transform_beneficial(
                     return d <= 4096 or d >= 262144
                 return d <= 8192 or d >= 262144
 
-            # 16-bit rows: CUB wins the shortest rows and, from 256 rows on, again
-            # between d = 4096 and 8192
+            # 16-bit rows: CUB wins the shortest rows below 128 rows (from 128 rows
+            # on only when k == d) and, from 256 rows on, d = 4096 to 8192
             return (
-                d <= 256
-                or (num_rows < 128 and d >= 32768)
+                (num_rows < 128 and (d <= 256 or d >= 32768))
                 or (num_rows >= 256 and 4096 <= d <= 8192)
                 or d >= 65536
             )
