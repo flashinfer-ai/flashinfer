@@ -1027,6 +1027,21 @@ def test_cudnn_layer_reuse_across_token_counts(key):
         )
 
 
+@pytest.mark.parametrize("key", _BLOCK_SCALE_FAMILY_PARAMS[:1])
+def test_cudnn_layer_winner_follows_the_engine_exclusion(key, monkeypatch):
+    """The layer selects again when the engines left out change, since a cached
+    tactic indexes the plans left after the exclusion; each output is right."""
+    family = _FAMILIES[key]
+    torch.manual_seed(31)
+    case = _make_case(family, 24, 8, 2, 256, 128)
+    layer = _layer(case)
+    for setting in ("0", "1"):
+        monkeypatch.setenv("FLASHINFER_CUDNN_EXCLUDE_BAD_ENGINES", setting)
+        result = layer(case.act, case.weights)
+        _assert_matches_reference(_check_unfinalized(result, case), case)
+    assert len(layer._winners) == 2
+
+
 def _autotune_and_graph(runner, case: _Case, *, cache_name: str):
     """Tune the compound tactic, check every advertised pair, then replay a CUDA graph."""
     inputs = runner.pack_inputs(case.act, case.weights)

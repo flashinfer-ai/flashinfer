@@ -574,12 +574,19 @@ class MoELayer:
             for runner in runners
             if isinstance(runner, PrimsTsRunner)
         )
+        # A cached tactic indexes the plans a cuDNN runner offers after its engine
+        # exclusion, so the winner is keyed on the engines left out, as the tactic
+        # cache is (FLASHINFER_CUDNN_EXCLUDE_BAD_ENGINES is read on every call).
+        plan_keys: tuple[tuple, ...] = tuple(
+            getattr(runner, "_plan_list_key", tuple)() for runner in runners
+        )
         winner_key = (
             bucket,
             act_pack.hidden_states_q.shape[1],
             mode,
             eligible,
             prims_modes,
+            plan_keys,
         )
         winner = self._winners.get(winner_key)
         inputs = None
@@ -611,6 +618,7 @@ class MoELayer:
                 mode,
                 pool,
                 prims_modes,
+                plan_keys,
             )
             winner = self._winners.get(winner_key)
             if winner is not None and isinstance(
