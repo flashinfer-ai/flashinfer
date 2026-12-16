@@ -21,7 +21,11 @@ from ..fused_moe.utils import (
 )
 from ..utils import _get_stream_cache_buf, get_compute_capability, get_device_sm_count
 from .gemm_base import _check_cute_dsl_availability
-from .gemm_bf16_fp4 import _cute_dsl_uses_sm100_layout, _unswizzle_sf_128x4
+from .gemm_bf16_fp4 import (
+    _check_bf16_fp4_dense_layout,
+    _cute_dsl_uses_sm100_layout,
+    _unswizzle_sf_128x4,
+)
 
 _BF16_FP4_ALPHA_ONE_CACHE: dict = {}
 
@@ -1221,6 +1225,7 @@ def _compute_cute_dsl(
             enable_pdl,
         )
 
+    _check_bf16_fp4_dense_layout("cute-dsl", a=a, b=b, out=out)
     if b.dtype != torch.int32:
         raise TypeError(
             f"cute-dsl backend expects the packed int32 weight from "

@@ -44,7 +44,7 @@ from .gemm_base import (
     _is_cudnn_override_shape_available,
     _check_cudnn_override_shape_availability,
 )
-from .gemm_bf16_fp4 import _unswizzle_sf_128x4
+from .gemm_bf16_fp4 import _check_bf16_fp4_dense_layout, _unswizzle_sf_128x4
 
 if CUDNN_AVAILABLE:
     import cudnn
@@ -684,6 +684,7 @@ def _compute_cudnn(
     block_size: int,
 ) -> torch.Tensor:
     """cuDNN-backend compute with autotuning over the M (token) dimension."""
+    _check_bf16_fp4_dense_layout("cudnn", a=a, b=b, b_descale=b_descale, out=out)
     n = int(b.shape[0])
     k = int(b.shape[1]) * 2
     if a.shape[1] != k:
