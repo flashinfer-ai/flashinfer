@@ -199,7 +199,7 @@ jobs:
           # fetched as read-only evidence by trusted code, never executed here.
           INFERENCE_API_KEY: ${{ secrets.INFERENCE_API_KEY }}
           INFERENCE_BASE_URL: ${{ vars.INFERENCE_BASE_URL }}
-          CI_BOT_TARGET_MODEL: ${{ vars.CI_BOT_TARGET_MODEL }}
+          CI_BOT_TARGET_MODEL: 'openai/openai/eccn-gpt-6.2-sol'
           CI_BOT_TARGET_TIMEOUT_SECONDS: ${{ vars.CI_BOT_TARGET_TIMEOUT_SECONDS }}
           PR_NUMBER: ${{ github.event.issue.number }}
           COMMENT_ID: ${{ github.event.comment.id }}
