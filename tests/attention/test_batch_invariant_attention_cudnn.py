@@ -2277,11 +2277,15 @@ def test_auto_fast_graph_replan_page_one_key_counts(where, real_routing, monkeyp
     out.fill_(3.0)
     graph.replay()
     torch.cuda.synchronize()
-    keys = [300, 1 if where == "device" else 0, 129, 40]
+    # the reference keeps the replay's indptr / indices (repacking would shift later requests' pages); a device length
+    # is ignored at page 1, so its control counts request 1's page
+    ref_last = last.clone()
+    if where == "device":
+        ref_last[1] = 1
     eager = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
         _ws(), "NHD", backend="auto", batch_invariant=True
     )
-    eager.plan(*_graph_tables(keys, perm), H_Q, H_KV, d, 1, **opts)
+    eager.plan(indptr, idx, ref_last, H_Q, H_KV, d, 1, **opts)
     ref_out, ref_lse = eager.run(q, cache, return_lse=True)
     assert torch.equal(out.view(torch.int16), ref_out.view(torch.int16))
     assert torch.equal(lse.view(torch.int32), ref_lse.view(torch.int32))
@@ -2323,6 +2327,37 @@ def test_cuda_graph_prefill_refuses_rows_past_its_runs(real_routing):
         )
     w.plan(
         torch.tensor([0, 8, 24], **i32), *kv_tables, H_Q, H_KV, d, _GRAPH_PAGE, **opts
+    )
+
+
+def test_cuda_graph_prefill_rejected_run_keeps_its_row_limit(real_routing):
+    """use_cuda_graph=True paged prefill: a run() refused for its Q dtype does not lower the rows later plans may use; after
+    a full-capacity run, a plan over the whole capacity is accepted."""
+    d, dtype, B, cap = 128, torch.bfloat16, 2, 64
+    cache, perm, q = _graph_pool(d, dtype, cap)
+    i32 = dict(dtype=torch.int32, device="cuda")
+    w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+        _ws(),
+        "NHD",
+        use_cuda_graph=True,
+        qo_indptr_buf=torch.zeros(B + 1, **i32),
+        paged_kv_indptr_buf=torch.zeros(B + 1, **i32),
+        paged_kv_indices_buf=torch.zeros(_GRAPH_POOL, **i32),
+        paged_kv_last_page_len_buf=torch.zeros(B, **i32),
+        max_total_num_rows=cap,
+        backend="auto",
+        batch_invariant=True,
+    )
+    opts = dict(causal=True, q_data_type=dtype, kv_data_type=dtype)
+    kv_tables = _graph_tables([300, 129], perm)
+    w.plan(
+        torch.tensor([0, 16, 32], **i32), *kv_tables, H_Q, H_KV, d, _GRAPH_PAGE, **opts
+    )
+    with pytest.raises(BatchInvariantUnsupportedError):
+        w.run(q[:32].to(torch.float16), cache)
+    w.run(q[:cap].contiguous(), cache)
+    w.plan(
+        torch.tensor([0, 32, 64], **i32), *kv_tables, H_Q, H_KV, d, _GRAPH_PAGE, **opts
     )
 
 

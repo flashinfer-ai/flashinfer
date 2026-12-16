@@ -1454,7 +1454,6 @@ class CudnnBatchInvariantAttention:
         thd_graph = p["graph"] and not p["dense"]
         if thd_graph and q.dim() == 3 and T <= q.shape[0] <= p["rows"]:
             T = q.shape[0]
-            self._fixed["run_rows"] = min(self._fixed.get("run_rows", T), T)
         kv_dt = p["kv_dt"]
         if (
             q.shape != (T, Hq, D)
@@ -1569,6 +1568,9 @@ class CudnnBatchInvariantAttention:
             self._fixed["pool"] = min(
                 self._fixed.get("pool", k.shape[0]), k.shape[0], v.shape[0]
             )
+        if thd_graph and self._fixed is not None:
+            # committed only after a successful launch: a rejected run() leaves the bound alone
+            self._fixed["run_rows"] = min(self._fixed.get("run_rows", T), T)
         mask = p.get("null_mask")
         if mask is not None:
             # use_cuda_graph=True decode: one launch for every plan masks the rows of padded slots
