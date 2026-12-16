@@ -70,13 +70,21 @@ def _config(config_cls, **overrides):
     return config_cls(intermediate_size=1024, top_k=4, **overrides)
 
 
+_CAPACITY_SCHEDULE_CONFIGS = (
+    (Sm107_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig, 128),
+    (Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig, 256),
+)
+
+
+@pytest.mark.parametrize(("config_cls", "tile_k"), _CAPACITY_SCHEDULE_CONFIGS)
 @pytest.mark.parametrize(("capacity", "tile_n"), [(128, 128), (2048, 256)])
-def test_mixed_inference_defaults_match_cache_miss(monkeypatch, capacity, tile_n):
+def test_inference_defaults_match_cache_miss(
+    monkeypatch, config_cls, tile_k, capacity, tile_n
+):
     from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import knob_cache
 
     lookup = Mock(return_value=None)
     monkeypatch.setattr(knob_cache, "lookup_knobs", lookup)
-    config_cls = Sm107_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig
     bootstrap = BootstrapConfig(rank=0, world_size=4)
     fleet = FleetParams(16, capacity, 1024, tuning_live_tokens=32)
     backend = create_mega_kernel(_config(config_cls))
@@ -89,7 +97,7 @@ def test_mixed_inference_defaults_match_cache_miss(monkeypatch, capacity, tile_n
     assert config == cache_backend._resolved_config(fleet)
     lookup.assert_called_once()
 
-    assert config.mma_tiler_mnk == (256, tile_n, 128)
+    assert config.mma_tiler_mnk == (256, tile_n, tile_k)
     assert config.cluster_shape_mn == (4, 1)
     assert config.fallback_cluster_shape_mn == (2, 1)
     assert config.schedule_policy == ("phase_interleave", None)
@@ -98,6 +106,7 @@ def test_mixed_inference_defaults_match_cache_miss(monkeypatch, capacity, tile_n
     assert config.fc2_tma_stages == 2
 
 
+@pytest.mark.parametrize("config_cls", [c for c, _ in _CAPACITY_SCHEDULE_CONFIGS])
 @pytest.mark.parametrize(
     "overrides",
     [
@@ -109,10 +118,8 @@ def test_mixed_inference_defaults_match_cache_miss(monkeypatch, capacity, tile_n
         {"batch_invariant": True},
     ],
 )
-def test_mixed_inference_preserves_manual_defaults(overrides):
-    backend = create_mega_kernel(
-        _config(Sm107_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig, **overrides)
-    )
+def test_inference_preserves_manual_defaults(config_cls, overrides):
+    backend = create_mega_kernel(_config(config_cls, **overrides))
     backend.bind_ep_bootstrap(BootstrapConfig(rank=0, world_size=4))
     config = backend._resolved_config(FleetParams(16, 128, 1024))
     assert config.cluster_shape_mn == (2, 1)
@@ -138,19 +145,22 @@ class TestSm107BlockScaledConfig:
         cfg = _config(Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig)
         assert cfg.kernel_name == "sm107_nvfp4_nvfp4_bf16_cutedsl"
         assert cfg.gate_up_clamp is None
-        self._check_shared_defaults(cfg)
+        self._check_shared_defaults(cfg, launch=(None, None, None, None))
 
     @staticmethod
-    def _check_shared_defaults(cfg) -> None:
+    def _check_shared_defaults(
+        cfg, launch=(("grouped", None), "grid_stride", False, (4, 2))
+    ) -> None:
+        schedule_policy, work_id_mode, fc2_use_bulk, epi_flag_batches = launch
         assert cfg.fast_math is True
         assert cfg.in_kernel_fc2_reduce is False
         assert cfg.token_back_mode == "epi_warps"
         assert cfg.apply_routing_weights_before_fc2 is True
-        assert cfg.schedule_policy == ("grouped", None)
-        assert cfg.work_id_mode == "grid_stride"
-        assert cfg.fc2_use_bulk is False
+        assert cfg.schedule_policy == schedule_policy
+        assert cfg.work_id_mode == work_id_mode
+        assert cfg.fc2_use_bulk is fc2_use_bulk
         assert cfg.fc2_tma_stages is None
-        assert cfg.epi_flag_batches == (4, 2)
+        assert cfg.epi_flag_batches == epi_flag_batches
         assert cfg.token_in_flag_batch == 1
         assert cfg.mma_tiler_mnk is None
         assert cfg.cluster_shape_mn is None

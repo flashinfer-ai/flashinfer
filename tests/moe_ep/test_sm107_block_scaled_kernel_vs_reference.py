@@ -517,8 +517,8 @@ def test_sm107_knob_cache_and_candidates(monkeypatch, tmp_path):
     assert pkg.lookup_knobs(max_tokens=4096, **key) is None
 
     # --- heuristic profiles ---
-    small = pkg.default_knobs(1024, quant_kind="nvfp4")
-    large = pkg.default_knobs(4096, quant_kind="nvfp4")
+    small = pkg.default_knobs(512, quant_kind="nvfp4")
+    large = pkg.default_knobs(1024, quant_kind="nvfp4")
     assert small["mma_tiler_mnk"] == (256, 128, 256)
     assert large["mma_tiler_mnk"] == (256, 256, 256)
     assert pkg.default_knobs(4096, quant_kind="mxfp8_e4m3")["mma_tiler_mnk"] == (

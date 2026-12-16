@@ -657,6 +657,7 @@ def default_knobs(
     fallback), phase-interleave with the kernel-resolved minimum hint, atomic
     work IDs, FC2 bulk TMA stage 2, epi-warp token back, and separate top-k
     reduction.  Tile K is the kind's 2x-mode depth (2 x instruction K).
+    NVFP4 moves to the 256-wide N tile at 1024 tokens/rank.
 
     GenPhase uses uniform (4, 1) clusters and its required FC2 bulk path.
     NVFP4 combine disables the peer-facing bulk store, which cannot send FP4.
@@ -673,7 +674,8 @@ def default_knobs(
     if kernel_variant != "inference":
         raise ValueError(f"unsupported kernel_variant {kernel_variant!r}")
     tile_k = 256 if quant_kind in ("nvfp4", "mxfp4") else 128
-    tile_n = 128 if max_tokens < 2048 else 256
+    # The 128-wide N tile slows NVFP4 sharply on some shapes from 1024 tokens/rank.
+    tile_n = 128 if max_tokens < (1024 if quant_kind == "nvfp4" else 2048) else 256
     knobs = {
         "mma_tiler_mnk": (256, tile_n, tile_k),
         "cluster_shape_mn": (4, 1),
