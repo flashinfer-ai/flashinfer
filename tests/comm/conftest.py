@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import contextlib
 import os
 import sys
 
@@ -62,7 +63,6 @@ def pytest_sessionfinish(session, exitstatus):
 Shared test utilities for comm tests.
 """
 
-import contextlib
 
 import pynvml
 import torch

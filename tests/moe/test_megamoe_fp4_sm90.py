@@ -7,10 +7,17 @@ No DeepGEMM extension or checkpoint is needed.
 
 import argparse
 import datetime
+import sys
+from pathlib import Path
+
+# Path-based launchers put the script directory, not the checkout, on sys.path.
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import pytest
 import torch
 import torch.distributed as dist
+
 from tests.comm.test_helpers.distributed import file_rendezvous, gpu_cases
 
 

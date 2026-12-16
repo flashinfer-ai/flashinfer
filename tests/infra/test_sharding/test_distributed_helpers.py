@@ -200,7 +200,10 @@ def test_migrated_helpers_keep_private_stores_alive_until_ranks_finish(
         assert arguments == ["dtype", init_method, "payload"]
 
 
-def test_standalone_comm_scripts_can_import_shared_helpers_without_pythonpath(tmp_path):
+@pytest.mark.parametrize("module_mode", [False, True], ids=["path", "module"])
+def test_standalone_comm_scripts_can_import_shared_helpers_without_pythonpath(
+    tmp_path, module_mode
+):
     import ast
     import os
     import subprocess
@@ -208,7 +211,9 @@ def test_standalone_comm_scripts_can_import_shared_helpers_without_pythonpath(tm
 
     root = Path(__file__).resolve().parents[3]
     checked = []
-    for path in (root / "tests/comm").glob("test_*.py"):
+    for path in (root / "tests").rglob("*.py"):
+        if path.is_relative_to(root / "tests/experimental"):
+            continue
         source = path.read_text()
         if (
             '"__main__"' not in source
@@ -216,6 +221,12 @@ def test_standalone_comm_scripts_can_import_shared_helpers_without_pythonpath(tm
         ):
             continue
         tree = ast.parse(source)
+        if not any(
+            isinstance(node, ast.If)
+            and ast.unparse(node.test) == "__name__ == '__main__'"
+            for node in tree.body
+        ):
+            continue
         # Run the scripts' actual path setup and shared imports from an external
         # cwd, isolating this startup contract from CUDA/package dependencies.
         nodes = [
@@ -225,12 +236,30 @@ def test_standalone_comm_scripts_can_import_shared_helpers_without_pythonpath(tm
                 isinstance(node, ast.If) and ast.unparse(node.test) == "not __package__"
             )
             or (
+                isinstance(node, ast.Import)
+                and all(alias.name == "sys" for alias in node.names)
+            )
+            or (isinstance(node, ast.ImportFrom) and node.module == "pathlib")
+            or (
                 isinstance(node, ast.ImportFrom)
                 and node.module == "tests.comm.test_helpers.distributed"
             )
         ]
         startup = ast.unparse(ast.Module(body=nodes, type_ignores=[]))
-        code = f"import sys\nsys.path[0] = {str(path.parent)!r}\n__file__ = {str(path)!r}\n__package__ = None\n{startup}\nassert callable(gpu_cases)\n"
+        imports = [
+            alias.asname or alias.name
+            for node in nodes
+            if isinstance(node, ast.ImportFrom)
+            and node.module == "tests.comm.test_helpers.distributed"
+            for alias in node.names
+        ]
+        search_root = root if module_mode else path.parent
+        package = ".".join(path.relative_to(root).parent.parts) if module_mode else None
+        code = (
+            f"import sys\nsys.path[0] = {str(search_root)!r}\n"
+            f"__file__ = {str(path)!r}\n__package__ = {package!r}\n{startup}\n"
+            + "\n".join(f"assert callable({name})" for name in imports)
+        )
         env = dict(os.environ)
         env.pop("PYTHONPATH", None)
         result = subprocess.run(
@@ -245,3 +274,7 @@ def test_standalone_comm_scripts_can_import_shared_helpers_without_pythonpath(tm
         checked.append(path.name)
     assert "test_quantized_allreduce.py" in checked
     assert "test_trtllm_allreduce_fusion_pdl.py" in checked
+    assert "smoke_ft_ep.py" in checked
+    assert "smoke_nixl_ep.py" in checked
+    assert "test_megamoe_fp4_sm90.py" in checked
+    assert "test_moe_ep_sm120_w4a8_nosync_mega.py" in checked

@@ -18,10 +18,15 @@ from __future__ import annotations
 
 import argparse
 import os
+import sys
+from pathlib import Path
+
+# Support direct execution from the test directory.
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
 
 import torch
 import torch.distributed as dist
-
 from b12x.comm.pcie._dma_preparation import (
     plan as dma_plan,
     prepared_call,
@@ -29,13 +34,6 @@ from b12x.comm.pcie._dma_preparation import (
 )
 from b12x.preparation import PreparationSession
 import torch.multiprocessing as mp
-
-# Support direct execution from the test directory.
-if not __package__:
-    import sys
-    from pathlib import Path
-
-    sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
 
 from tests.comm.test_helpers.distributed import file_rendezvous
 

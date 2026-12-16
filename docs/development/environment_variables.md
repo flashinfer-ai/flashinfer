@@ -33,9 +33,14 @@ Set API logging and tensor-dump controls before importing FlashInfer.
 | `FLASHINFER_CUDA_ARCH_LIST` | Compilation targets, e.g. `8.0 9.0a` |
 | `FLASHINFER_NVCC_THREADS` | Threads per nvcc process |
 | `MAX_JOBS` | Parallel Ninja jobs |
-| `FLASHINFER_WORKSPACE_BASE` | Base for `.cache/flashinfer/` |
+| `FLASHINFER_WORKSPACE_BASE` | Base for `.cache/flashinfer/` on Linux and macOS |
+| `FLASHINFER_CACHE_DIR` | Cache root on Windows |
+| `FLASH_ATTENTION_CUTE_DSL_CACHE_ENABLED` | `1` enables the separate sparse CuTe-DSL disk cache (default `0`) |
+| `FLASH_ATTENTION_CUTE_DSL_CACHE_DIR` | Directory for the sparse CuTe-DSL disk cache when enabled |
 
 Compilation memory grows with both `MAX_JOBS` and `FLASHINFER_NVCC_THREADS`.
+For verbose optimized nvcc builds, set `FLASHINFER_JIT_VERBOSE=1` and
+`FLASHINFER_JIT_DEBUG=0`; leaving debug unset also enables debug builds.
 
 ## JIT and build toolchain
 
@@ -77,7 +82,7 @@ For wheel-build watchdogs, sccache key stability, and PR test wrappers, see
 
 | Variable | Default | Read in | Effect |
 |----------|---------|---------|--------|
-| `FLASHINFER_CUBIN_DIR` | `<FLASHINFER_WORKSPACE_BASE>/.cache/flashinfer/cubins` | `flashinfer/jit/env.py` (exposed via `flashinfer/__main__.py show-config`) | Local directory used to cache downloaded cubins. Override to share a cache between users. |
+| `FLASHINFER_CUBIN_DIR` | `<cache root>/cubins` | `flashinfer/jit/env.py` (exposed via `flashinfer/__main__.py show-config`) | Local directory used to cache downloaded cubins. Override to share a cache between users. See [module caching](jit_and_build.md#module-caching) for platform-specific roots. |
 | `FLASHINFER_CUBINS_REPOSITORY` | `https://edge.urm.nvidia.com/artifactory/sw-kernelinferencelibrary-public-generic-local` | `flashinfer/jit/cubin_loader.py` | Base URL the loader downloads cubins from. Point to a mirror for offline or air-gapped setups. |
 | `FLASHINFER_CUBIN_CHECKSUM_DISABLED` | unset | `flashinfer/jit/cubin_loader.py` | If set, skip SHA checksum verification of downloaded cubins. Debug aid only. |
 | `FLASHINFER_CUBIN_DOWNLOAD_THREADS` | `4` | `flashinfer/artifacts.py` | Thread-pool size used by `flashinfer artifacts download`. |
@@ -92,7 +97,16 @@ For wheel-build watchdogs, sccache key stability, and PR test wrappers, see
 
 ## API dumps and logging
 
-These complement `FLASHINFER_LOGLEVEL`/`FLASHINFER_LOGDEST` and are all read in `flashinfer/api_logging.py`.
+API logging defaults to off. Set `FLASHINFER_LOGLEVEL` and `FLASHINFER_LOGDEST`
+before importing FlashInfer; levels and destinations are listed in
+[common controls](#common-controls). Inputs are logged before execution.
+During CUDA graph capture, level 5 captures a statistics kernel that prints on
+each replay; statistics are skipped only when that kernel cannot run. See the
+[CUDA debugging guide](../../.claude/skills/debug-cuda-crash/SKILL.md) for a
+step-by-step workflow.
+
+The dump controls below complement `FLASHINFER_LOGLEVEL` / `FLASHINFER_LOGDEST`
+and are all read in `flashinfer/api_logging.py`.
 
 | Variable | Default | Effect |
 |----------|---------|--------|
