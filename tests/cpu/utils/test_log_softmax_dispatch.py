@@ -12,123 +12,106 @@ from flashinfer.sampling import _log_probs_regular, _log_softmax_regular
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
-def test_log_softmax_regular_numerics_and_buffers(dtype):
+def test_log_softmax_regular(dtype):
     torch.manual_seed(0)
     x = torch.randn(4, 33, dtype=dtype)
     x_orig = x.clone()
     expected = torch.log_softmax(x, dim=-1, dtype=torch.float32)
 
     out = _log_softmax_regular(x)
-    assert out.dtype == torch.float32 and out.shape == (4, 33)
-    assert torch.equal(out, expected)
+    assert out.dtype == torch.float32 and torch.equal(out, expected)
 
-    # Preallocated FP32 out= buffer (written directly in place).
     out_buf = torch.empty(4, 33, dtype=torch.float32)
-    ret_buf = _log_softmax_regular(x, out=out_buf)
-    assert ret_buf is out_buf
+    assert _log_softmax_regular(x, out=out_buf) is out_buf
     assert torch.equal(out_buf, expected)
 
-    # Scalar temperature and per-row temperature tensor (must never mutate input x).
-    out_scalar = _log_softmax_regular(x, temperature=0.7)
+    # In-place out=x (FP32 and 16-bit out_dtype).
+    x_ip = torch.randn(4, 32, dtype=dtype)
+    ref_ip = torch.log_softmax(x_ip, dim=-1, dtype=torch.float32).to(dtype)
+    out_dt = None if dtype == torch.float32 else dtype
+    assert _log_softmax_regular(x_ip, out_dtype=out_dt, out=x_ip) is x_ip
+    assert torch.equal(x_ip, ref_ip)
+
+    # Transposed 2-D and permuted 3-D logits with scalar and per-row temperatures.
+    xt = torch.randn(33, 4, dtype=dtype).t()
+    xp = torch.randn(3, 64, 2, dtype=dtype).permute(2, 0, 1)
+    temps_2d = torch.tensor([0.5, 1.0, 1.5, 2.0], dtype=dtype)
+    temps_3d = torch.tensor([[0.5, 1.0, 1.5], [2.0, 0.8, 1.2]], dtype=dtype)
+    for inp, row_t in ((x, temps_2d), (xt, temps_2d), (xp, temps_3d)):
+        inp_orig = inp.clone()
+        for t in (0.7, row_t):
+            ref = torch.log_softmax(
+                inp.float() / (t if isinstance(t, float) else t.float().unsqueeze(-1)),
+                dim=-1,
+            )
+            torch.testing.assert_close(_log_softmax_regular(inp, temperature=t), ref)
+            buf = torch.empty(inp.shape, dtype=torch.float32)
+            assert _log_softmax_regular(inp, temperature=t, out=buf) is buf
+            torch.testing.assert_close(buf, ref)
+            if dtype != torch.float32:
+                got_16 = _log_softmax_regular(inp, temperature=t, out_dtype=dtype)
+                assert got_16.dtype == dtype
+                torch.testing.assert_close(got_16, ref.to(dtype))
+        assert torch.equal(inp, inp_orig)
     assert torch.equal(x, x_orig)
-    torch.testing.assert_close(out_scalar, torch.log_softmax(x.float() / 0.7, dim=-1))
 
-    out_scalar_buf = torch.empty(4, 33, dtype=torch.float32)
-    ret_scalar_buf = _log_softmax_regular(x, temperature=0.7, out=out_scalar_buf)
-    assert ret_scalar_buf is out_scalar_buf
-    assert torch.equal(x, x_orig)
-    torch.testing.assert_close(
-        out_scalar_buf, torch.log_softmax(x.float() / 0.7, dim=-1)
-    )
-
-    x3 = torch.randn(2, 3, 64, dtype=dtype)
-    x3_orig = x3.clone()
-    temps = torch.tensor([[0.5, 1.0, 1.5], [2.0, 0.8, 1.2]], dtype=torch.float32)
-    out_3d = _log_softmax_regular(x3, temperature=temps)
-    assert torch.equal(x3, x3_orig)
-    torch.testing.assert_close(
-        out_3d,
-        torch.log_softmax(x3.float() / temps.unsqueeze(-1), dim=-1),
-    )
-
-    # Exact in-place out=x for FP32 and 16-bit out_dtype.
-    x_inplace = torch.randn(4, 32, dtype=dtype)
-    ref_inplace = torch.log_softmax(x_inplace, dim=-1, dtype=torch.float32).to(dtype)
-    ret_ip = _log_softmax_regular(
-        x_inplace,
-        out_dtype=None if dtype == torch.float32 else dtype,
-        out=x_inplace,
-    )
-    assert ret_ip is x_inplace
-    assert torch.equal(x_inplace, ref_inplace)
-
-    if dtype != torch.float32:
-        out_16 = _log_softmax_regular(x, out_dtype=dtype)
-        assert out_16.dtype == dtype
-        assert torch.equal(out_16, expected.to(dtype))
-
-        out_16_buf = torch.empty_like(x)
-        ret_16_buf = _log_softmax_regular(x, out_dtype=dtype, out=out_16_buf)
-        assert ret_16_buf is out_16_buf
-        assert torch.equal(out_16_buf, expected.to(dtype))
-
-    # Empty batch returns an empty tensor with matching shape and dtype.
-    empty = torch.empty(0, 33, dtype=dtype)
-    empty_out = _log_softmax_regular(empty)
-    assert empty_out.shape == (0, 33) and empty_out.dtype == torch.float32
+    # Empty batch.
+    assert _log_softmax_regular(torch.empty(0, 33, dtype=dtype)).shape == (0, 33)
 
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
-def test_log_probs_regular_numerics_and_buffers(dtype):
+def test_log_probs_regular(dtype):
     torch.manual_seed(1)
     x = torch.randn(4, 33, dtype=dtype)
-    x_orig = x.clone()
-    ids_1d = torch.tensor([0, 17, 32, 5], dtype=torch.int64)
-    ref_row = torch.log_softmax(x.float(), dim=-1)
-    ref_1d = ref_row.gather(-1, ids_1d.unsqueeze(-1)).squeeze(-1)
+    xt = torch.randn(33, 4, dtype=dtype).t()
+    xp = torch.randn(3, 64, 2, dtype=dtype).permute(2, 0, 1)
+    temps_2d = torch.tensor([0.5, 1.0, 1.5, 2.0], dtype=dtype)
+    temps_3d = torch.tensor([[0.5, 1.0, 1.5], [2.0, 0.8, 1.2]], dtype=dtype)
+    ids_k = torch.tensor([[1, 2], [0, 32], [4, 5], [7, 8]], dtype=torch.int32)
+    ids_3d = torch.tensor([[1, 20, 63], [0, 31, 42]], dtype=torch.int64)
 
-    got_1d = _log_probs_regular(x, ids_1d)
-    assert isinstance(got_1d, torch.Tensor)
-    assert got_1d.dtype == torch.float32 and got_1d.shape == (4,)
-    torch.testing.assert_close(got_1d, ref_1d)
+    for inp, row_t, ids in (
+        (x, temps_2d, ids_k),
+        (xt, temps_2d, ids_k),
+        (xp, temps_3d, ids_3d),
+    ):
+        inp_orig = inp.clone()
+        for t in (None, 0.7, row_t):
+            scaled = inp.float() if t is None else inp.float() / (
+                t if isinstance(t, float) else t.float().unsqueeze(-1)
+            )
+            ref_lse = torch.logsumexp(scaled, dim=-1)
+            ref_row = torch.log_softmax(scaled, dim=-1)
+            ref_lp = (
+                ref_row.gather(-1, ids.long())
+                if ids.dim() == inp.dim()
+                else ref_row.gather(-1, ids.long().unsqueeze(-1)).squeeze(-1)
+            )
+            out_buf = torch.empty(ids.shape, dtype=torch.float32)
+            lse_buf = torch.empty(inp.shape[:-1], dtype=torch.float32)
+            got_lp, got_lse = _log_probs_regular(
+                inp,
+                ids,
+                temperature=t,
+                return_lse=True,
+                out=out_buf,
+                lse_out=lse_buf,
+            )
+            assert got_lp is out_buf and got_lse is lse_buf
+            torch.testing.assert_close(got_lp, ref_lp)
+            torch.testing.assert_close(got_lse, ref_lse)
+        assert torch.equal(inp, inp_orig)
 
-    # K ids per row + return_lse + caller-owned out / lse_out + temperature.
-    ids_k = torch.tensor(
-        [[1, 2, 3], [0, 32, 10], [4, 5, 6], [7, 8, 9]], dtype=torch.int32
-    )
-    temps = torch.tensor([0.5, 1.0, 1.5, 2.0], dtype=dtype)
-    scaled_ref = x.float() / temps.float().unsqueeze(-1)
-    ref_lse = torch.logsumexp(scaled_ref, dim=-1)
-    ref_k = torch.log_softmax(scaled_ref, dim=-1).gather(-1, ids_k.long())
-
-    out_buf = torch.empty(4, 3, dtype=torch.float32)
-    lse_buf = torch.empty(4, dtype=torch.float32)
-    got_k, got_lse = _log_probs_regular(
-        x,
-        ids_k,
-        temperature=temps,
-        return_lse=True,
-        out=out_buf,
-        lse_out=lse_buf,
-    )
-    assert torch.equal(x, x_orig)
-    assert got_k is out_buf and got_lse is lse_buf
-    torch.testing.assert_close(got_k, ref_k)
-    torch.testing.assert_close(got_lse, ref_lse)
-
-    # Out-of-range token ids (< 0 or >= vocab_size) yield NaN without affecting valid ids.
+    # Out-of-range token ids yield NaN; empty batch preserves shapes.
     bad_ids = torch.tensor([-1, 3, 33, 100], dtype=torch.int64)
     got_bad = _log_probs_regular(x, bad_ids)
-    assert (
-        torch.isnan(got_bad[0]) and torch.isnan(got_bad[2]) and torch.isnan(got_bad[3])
-    )
-    assert torch.equal(got_bad[1], ref_row[1, 3])
+    assert torch.isnan(got_bad[0]) and torch.isnan(got_bad[2]) and torch.isnan(got_bad[3])
+    assert torch.equal(got_bad[1], torch.log_softmax(x.float(), dim=-1)[1, 3])
 
-    # Empty batch preserves shapes.
-    e_x = torch.empty(0, 33, dtype=dtype)
-    e_ids = torch.empty(0, 2, dtype=torch.int64)
-    e_lp, e_lse = _log_probs_regular(e_x, e_ids, return_lse=True)
+    e_lp, e_lse = _log_probs_regular(
+        torch.empty(0, 33, dtype=dtype), torch.empty(0, 2, dtype=torch.int64), return_lse=True
+    )
     assert e_lp.shape == (0, 2) and e_lse.shape == (0,)
 
 
@@ -161,132 +144,82 @@ def test_dispatch_caching_and_fallback(monkeypatch):
     cpu_ids = torch.tensor([1, 5, 12, 30], dtype=torch.int64)
 
     class _FakeCudaTensor:
-        """Minimal proxy forwarding regular ops to ``cpu_x`` while reporting ``is_cuda=True``."""
-
         is_cuda = True
         device = torch.device("cuda", 0)
         dtype = cpu_x.dtype
         shape = cpu_x.shape
 
+    import flashinfer.utils as fi_utils
+
     proxy = _FakeCudaTensor()
     probe_calls = []
 
-    def _fake_is_supported(dev, archs):
-        probe_calls.append(dev)
-        return False
+    def _clear_caches():
+        fi_sampling._get_lse_row_entries.cache_clear()
+        bi_support._is_supported_device_cached.cache_clear()
 
-    fi_sampling._get_lse_row_entries.cache_clear()
-    fi_sampling._lse_row_device_cached.cache_clear()
-    bi_support._is_supported_device_cached.cache_clear()
-
-    monkeypatch.setattr(bi_support, "is_supported_device", _fake_is_supported)
+    _clear_caches()
+    monkeypatch.setattr(
+        fi_utils,
+        "get_compute_capability",
+        lambda dev: (probe_calls.append(dev), (9, 0))[1],
+    )
     monkeypatch.setattr(
         bi_support,
         "_check_device_cached",
         lambda dev, cls, archs: (_ for _ in ()).throw(
-            bi_support.unsupported(
-                cls, "compute capability 9.0", "SM100 / SM103 / SM107"
-            )
+            bi_support.unsupported(cls, "compute capability 9.0", "SM100 / SM103 / SM107")
         ),
     )
     monkeypatch.setattr(
         fi_sampling,
         "_log_softmax_regular",
-        lambda logits,
-        temperature=None,
-        *,
-        out_dtype=None,
-        out=None: _log_softmax_regular(
+        lambda logits, temperature=None, *, out_dtype=None, out=None: _log_softmax_regular(
             cpu_x, temperature, out_dtype=out_dtype, out=out
         ),
     )
     monkeypatch.setattr(
         fi_sampling,
         "_log_probs_regular",
-        lambda logits,
-        token_ids,
-        temperature=None,
-        *,
-        return_lse=False,
-        out=None,
-        lse_out=None: _log_probs_regular(
-            cpu_x,
-            token_ids,
-            temperature,
-            return_lse=return_lse,
-            out=out,
-            lse_out=lse_out,
+        lambda logits, token_ids, temperature=None, *, return_lse=False, out=None, lse_out=None: _log_probs_regular(
+            cpu_x, token_ids, temperature, return_lse=return_lse, out=out, lse_out=lse_out
         ),
     )
 
-    # Call public APIs directly (no __wrapped__) multiple times; device check runs once.
-    got_lsm1 = flashinfer.sampling.log_softmax(proxy, temperature=0.8)
-    got_lsm2 = flashinfer.sampling.log_softmax(proxy, out_dtype=torch.bfloat16)
-    got_lp = flashinfer.sampling.log_probs(proxy, cpu_ids, temperature=0.8)
-    assert len(probe_calls) == 1
-    torch.testing.assert_close(got_lsm1, torch.log_softmax(cpu_x.float() / 0.8, dim=-1))
-    assert torch.equal(
-        got_lsm2,
-        torch.log_softmax(cpu_x, dim=-1, dtype=torch.float32).to(torch.bfloat16),
+    # Non-SM100 fallback caches the device probe; batch_invariant=True still raises.
+    torch.testing.assert_close(
+        flashinfer.sampling.log_softmax(proxy, temperature=0.8),
+        torch.log_softmax(cpu_x.float() / 0.8, dim=-1),
     )
     torch.testing.assert_close(
-        got_lp,
-        torch.log_softmax(cpu_x.float() / 0.8, dim=-1)
-        .gather(-1, cpu_ids.unsqueeze(-1))
-        .squeeze(-1),
+        flashinfer.sampling.log_probs(proxy, cpu_ids, temperature=0.8),
+        torch.log_softmax(cpu_x.float() / 0.8, dim=-1).gather(-1, cpu_ids.unsqueeze(-1)).squeeze(-1),
     )
-
-    with pytest.raises(
-        bi.BatchInvariantUnsupportedError, match="compute capability 9.0"
-    ):
+    assert len(probe_calls) == 1
+    with pytest.raises(bi.BatchInvariantUnsupportedError, match="compute capability 9.0"):
         flashinfer.sampling.log_softmax(proxy, batch_invariant=True)
-    with pytest.raises(
-        bi.BatchInvariantUnsupportedError, match="compute capability 9.0"
-    ):
+    with pytest.raises(bi.BatchInvariantUnsupportedError, match="compute capability 9.0"):
         flashinfer.sampling.log_probs(proxy, cpu_ids, batch_invariant=True)
     with pytest.raises(ValueError, match="pass batch_invariant=True"):
         flashinfer.sampling.log_probs(proxy, cpu_ids, top_k=5)
 
-    # When lse.row is device-supported (SM100) but rejects an input (e.g., odd vocab > 2^21 or bad out_dtype),
-    # batch_invariant=False falls back instead of leaking a "batch_invariant=True:" error message.
-    fi_sampling._get_lse_row_entries.cache_clear()
-    fi_sampling._lse_row_device_cached.cache_clear()
+    # SM100 supported device but input outside lse.row falls back without leaking batch_invariant=True error.
+    _clear_caches()
     monkeypatch.setattr(bi_support, "is_supported_device", lambda dev, archs: True)
-    monkeypatch.setattr(
-        bi_api,
-        "log_softmax_batch_invariant",
-        lambda *a, **kw: (_ for _ in ()).throw(
-            bi_support.unsupported(
-                "lse.row", "odd vocab > 2^21", "vocabularies up to 2^21"
-            )
-        ),
-    )
-    monkeypatch.setattr(
-        bi_api,
-        "log_probs_batch_invariant",
-        lambda *a, **kw: (_ for _ in ()).throw(
-            bi_support.unsupported(
-                "lse.row", "odd vocab > 2^21", "vocabularies up to 2^21"
-            )
-        ),
-    )
+    err = bi_support.unsupported("lse.row", "odd vocab > 2^21", "vocabularies up to 2^21")
+    monkeypatch.setattr(bi_api, "log_softmax_batch_invariant", lambda *a, **kw: (_ for _ in ()).throw(err))
+    monkeypatch.setattr(bi_api, "log_probs_batch_invariant", lambda *a, **kw: (_ for _ in ()).throw(err))
 
-    got_sm100_fb = flashinfer.sampling.log_softmax(proxy)
     assert torch.equal(
-        got_sm100_fb, torch.log_softmax(cpu_x, dim=-1, dtype=torch.float32)
+        flashinfer.sampling.log_softmax(proxy),
+        torch.log_softmax(cpu_x, dim=-1, dtype=torch.float32),
     )
-    got_lp_sm100_fb = flashinfer.sampling.log_probs(proxy, cpu_ids)
     torch.testing.assert_close(
-        got_lp_sm100_fb,
-        torch.log_softmax(cpu_x.float(), dim=-1)
-        .gather(-1, cpu_ids.unsqueeze(-1))
-        .squeeze(-1),
+        flashinfer.sampling.log_probs(proxy, cpu_ids),
+        torch.log_softmax(cpu_x.float(), dim=-1).gather(-1, cpu_ids.unsqueeze(-1)).squeeze(-1),
     )
-
     with pytest.raises(ValueError) as exc_info:
         flashinfer.sampling.log_softmax(proxy, out_dtype=torch.float16)
     assert "batch_invariant=True" not in str(exc_info.value)
 
-    fi_sampling._get_lse_row_entries.cache_clear()
-    fi_sampling._lse_row_device_cached.cache_clear()
-    bi_support._is_supported_device_cached.cache_clear()
+    _clear_caches()

@@ -1100,6 +1100,10 @@ def softmax(
     )
 
 
+_REGULAR_LOGITS_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+_REGULAR_TEMP_DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+
+
 @functools.cache
 def _get_lse_row_entries():
     from .batch_invariant.sampling.api import (
@@ -1109,7 +1113,9 @@ def _get_lse_row_entries():
     )
     from .batch_invariant.support import (
         BatchInvariantUnsupportedError,
+        check_no_overlap,
         is_supported_device,
+        out_buffer,
     )
 
     return (
@@ -1118,32 +1124,16 @@ def _get_lse_row_entries():
         log_probs_batch_invariant,
         log_softmax_batch_invariant,
         BatchInvariantUnsupportedError,
+        check_no_overlap,
+        out_buffer,
     )
-
-
-@functools.cache
-def _lse_row_device_cached(device: torch.device) -> bool:
-    archs, is_supported_fn, _, _, _ = _get_lse_row_entries()
-    return is_supported_fn(device, archs)
-
-
-def _can_use_lse_row_device(device: torch.device) -> bool:
-    if device.type == "cuda" and device.index is None:
-        device = torch.device("cuda", torch.cuda.current_device())
-    return _lse_row_device_cached(device)
 
 
 def _validate_regular_logits_and_temp(
     logits: torch.Tensor,
     temperature: Optional[Union[torch.Tensor, float]],
 ) -> Tuple[int, Tuple[int, ...], int, Optional[torch.Tensor], Optional[float]]:
-    from .batch_invariant.sampling.api import (
-        MAX_VOCAB,
-        _DTYPE_STR,
-        _TEMPERATURE_DTYPES,
-    )
-
-    if logits.dtype not in _DTYPE_STR:
+    if logits.dtype not in _REGULAR_LOGITS_DTYPES:
         raise ValueError(
             f"logits must have dtype bfloat16, float16, or float32, got {logits.dtype}"
         )
@@ -1152,7 +1142,7 @@ def _validate_regular_logits_and_temp(
             f"logits must have shape (..., vocab_size), got {logits.dim()}-D input"
         )
     vocab_size = int(logits.shape[-1])
-    if not (0 < vocab_size < MAX_VOCAB):
+    if not (0 < vocab_size < (1 << 31)):
         raise ValueError(
             f"vocab_size must satisfy 0 < vocab_size < 2^31, got {vocab_size}"
         )
@@ -1162,7 +1152,7 @@ def _validate_regular_logits_and_temp(
     temp_t: Optional[torch.Tensor] = None
     temp_scalar: Optional[float] = None
     if isinstance(temperature, torch.Tensor):
-        if temperature.dtype not in _TEMPERATURE_DTYPES:
+        if temperature.dtype not in _REGULAR_TEMP_DTYPES:
             raise ValueError(
                 f"temperature tensor must have dtype float16, bfloat16, float32, or float64, got {temperature.dtype}"
             )
@@ -1185,6 +1175,26 @@ def _validate_regular_logits_and_temp(
     return vocab_size, lead, num_rows, temp_t, temp_scalar
 
 
+def _stage_fp32_scaled(
+    logits: torch.Tensor,
+    num_rows: int,
+    vocab_size: int,
+    temp_t: Optional[torch.Tensor],
+    temp_scalar: Optional[float],
+) -> torch.Tensor:
+    """Copy ``logits`` into a contiguous FP32 staging buffer and apply ``temperature`` in place."""
+    x = (
+        logits.clone(memory_format=torch.contiguous_format)
+        if logits.dtype == torch.float32
+        else logits.to(torch.float32, memory_format=torch.contiguous_format)
+    )
+    if temp_t is not None:
+        x.view(num_rows, vocab_size).div_(temp_t.unsqueeze(-1))
+    elif temp_scalar is not None:
+        x.div_(temp_scalar)
+    return x
+
+
 def _log_probs_regular(
     logits: torch.Tensor,
     token_ids: torch.Tensor,
@@ -1195,7 +1205,7 @@ def _log_probs_regular(
     lse_out: Optional[torch.Tensor] = None,
 ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
     """Fallback FP32 log-probs path when ``batch_invariant=False`` and ``lse.row`` cannot serve the call."""
-    from .batch_invariant.support import check_no_overlap, out_buffer
+    _, _, _, _, _, check_no_overlap, out_buffer = _get_lse_row_entries()
 
     vocab_size, lead, num_rows, temp_t, temp_scalar = _validate_regular_logits_and_temp(
         logits, temperature
@@ -1241,46 +1251,36 @@ def _log_probs_regular(
         ],
         in_place=(),
     )
+    logp_res = (
+        pb
+        if pb is not None
+        else torch.empty(out_shape, dtype=torch.float32, device=logits.device)
+    )
     if num_rows == 0:
-        logp_empty = (
-            pb
-            if pb is not None
-            else torch.empty(out_shape, dtype=torch.float32, device=logits.device)
-        )
         if return_lse:
             lse_empty = (
                 lb
                 if lb is not None
                 else torch.empty(lead, dtype=torch.float32, device=logits.device)
             )
-            return logp_empty, lse_empty
-        return logp_empty
+            return logp_res, lse_empty
+        return logp_res
 
-    if temp_t is None and temp_scalar is None and not return_lse:
+    has_temp = temp_t is not None or temp_scalar is not None
+    if not has_temp and not return_lse:
         row = torch.log_softmax(logits, dim=-1, dtype=torch.float32).reshape(
             num_rows, vocab_size
         )
         lse_res: Optional[torch.Tensor] = None
     else:
-        if (
-            logits.dtype != torch.float32
-            or temp_t is not None
-            or temp_scalar is not None
-        ):
-            x2 = (
-                logits.clone()
-                if logits.dtype == torch.float32
-                else logits.to(torch.float32)
-            ).reshape(num_rows, vocab_size)
-            if temp_t is not None:
-                x2.div_(temp_t.unsqueeze(-1))
-            elif temp_scalar is not None:
-                x2.div_(temp_scalar)
-            owns_x2 = True
-        else:
-            x2 = logits.reshape(num_rows, vocab_size)
-            owns_x2 = False
-
+        owns_x2 = logits.dtype != torch.float32 or has_temp
+        x2 = (
+            _stage_fp32_scaled(logits, num_rows, vocab_size, temp_t, temp_scalar).view(
+                num_rows, vocab_size
+            )
+            if owns_x2
+            else logits.reshape(num_rows, vocab_size)
+        )
         if return_lse:
             if lb is not None:
                 torch.logsumexp(x2, dim=-1, out=lb.view(num_rows))
@@ -1289,23 +1289,16 @@ def _log_probs_regular(
                 lse_res = torch.logsumexp(x2, dim=-1).view(lead)
         else:
             lse_res = None
-
-        if owns_x2:
-            row = torch._log_softmax(x2, -1, False, out=x2)
-        else:
-            row = torch.log_softmax(x2, dim=-1, dtype=torch.float32)
+        row = (
+            torch._log_softmax(x2, -1, False, out=x2)
+            if owns_x2
+            else torch.log_softmax(x2, dim=-1, dtype=torch.float32)
+        )
 
     tok = token_ids.to(device=logits.device, dtype=torch.int64).reshape(num_rows, K)
-    invalid = (tok < 0) | (tok >= vocab_size)
-    safe_tok = tok.clamp(0, vocab_size - 1)
-    logp_res = (
-        pb
-        if pb is not None
-        else torch.empty(out_shape, dtype=torch.float32, device=logits.device)
-    )
     logp_2d = logp_res.view(num_rows, K)
-    torch.gather(row, -1, safe_tok, out=logp_2d)
-    logp_2d.masked_fill_(invalid, float("nan"))
+    torch.gather(row, -1, tok.clamp(0, vocab_size - 1), out=logp_2d)
+    logp_2d.masked_fill_((tok < 0) | (tok >= vocab_size), float("nan"))
     if return_lse:
         assert lse_res is not None
         return logp_res, lse_res
@@ -1427,23 +1420,8 @@ def log_probs(
             "top_k / top_p / min_p on log_probs give the log-probability under the sampler's kept set, a batch-invariant "
             "mode entry: pass batch_invariant=True"
         )
-    if batch_invariant:
-        _, _, log_probs_bi, _, _ = _get_lse_row_entries()
-        return log_probs_bi(
-            logits,
-            token_ids,
-            temperature,
-            enable_pdl,
-            return_lse=return_lse,
-            out=out,
-            lse_out=lse_out,
-            top_k=top_k,
-            top_p=top_p,
-            min_p=min_p,
-            filter_apply_order=filter_apply_order,
-        )
-    if _can_use_lse_row_device(logits.device):
-        _, _, log_probs_bi, _, bi_err = _get_lse_row_entries()
+    archs, is_supported, log_probs_bi, _, bi_err, _, _ = _get_lse_row_entries()
+    if batch_invariant or is_supported(logits.device, archs):
         try:
             return log_probs_bi(
                 logits,
@@ -1459,7 +1437,8 @@ def log_probs(
                 filter_apply_order=filter_apply_order,
             )
         except bi_err:
-            pass
+            if batch_invariant:
+                raise
     return _log_probs_regular(
         logits,
         token_ids,
@@ -1478,7 +1457,7 @@ def _log_softmax_regular(
     out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Fallback FP32 log-softmax path when ``batch_invariant=False`` and ``lse.row`` cannot serve the call."""
-    from .batch_invariant.support import check_no_overlap, out_buffer
+    _, _, _, _, _, check_no_overlap, out_buffer = _get_lse_row_entries()
 
     vocab_size, _, num_rows, temp_t, temp_scalar = _validate_regular_logits_and_temp(
         logits, temperature
@@ -1511,39 +1490,24 @@ def _log_softmax_regular(
             else torch.empty(logits.shape, dtype=row_dtype, device=logits.device)
         )
 
-    has_temp = temp_t is not None or temp_scalar is not None
-    if row_dtype == torch.float32:
-        if yb is not None:
-            if yb.data_ptr() != logits.data_ptr() or yb.stride() != logits.stride():
-                yb.copy_(logits)
-            if temp_t is not None:
-                yb.view(num_rows, vocab_size).div_(temp_t.unsqueeze(-1))
-            elif temp_scalar is not None:
-                yb.div_(temp_scalar)
-            return torch._log_softmax(yb, -1, False, out=yb)
-        if not has_temp:
-            return torch.log_softmax(logits, -1, dtype=torch.float32)
-        scaled = (
-            logits.clone()
-            if logits.dtype == torch.float32
-            else logits.to(torch.float32)
-        )
+    if row_dtype == torch.float32 and yb is not None:
+        if yb.data_ptr() != logits.data_ptr() or yb.stride() != logits.stride():
+            yb.copy_(logits)
         if temp_t is not None:
-            scaled.reshape(num_rows, vocab_size).div_(temp_t.unsqueeze(-1))
+            yb.view(num_rows, vocab_size).div_(temp_t.unsqueeze(-1))
         elif temp_scalar is not None:
-            scaled.div_(temp_scalar)
-        return torch._log_softmax(scaled, -1, False, out=scaled)
+            yb.div_(temp_scalar)
+        return torch._log_softmax(yb, -1, False, out=yb)
 
-    # 16-bit out_dtype == logits.dtype: compute one FP32 row and convert once to row_dtype.
-    if not has_temp:
+    if temp_t is None and temp_scalar is None:
         fp32_row = torch.log_softmax(logits, -1, dtype=torch.float32)
     else:
-        fp32_row = logits.to(torch.float32)
-        if temp_t is not None:
-            fp32_row.reshape(num_rows, vocab_size).div_(temp_t.unsqueeze(-1))
-        elif temp_scalar is not None:
-            fp32_row.div_(temp_scalar)
+        fp32_row = _stage_fp32_scaled(
+            logits, num_rows, vocab_size, temp_t, temp_scalar
+        )
         torch._log_softmax(fp32_row, -1, False, out=fp32_row)
+    if row_dtype == torch.float32:
+        return fp32_row
     if yb is not None:
         yb.copy_(fp32_row)
         return yb
@@ -1628,19 +1592,15 @@ def log_softmax(
     """
     if not logits.is_cuda:
         raise ValueError(f"logits must be a CUDA tensor, got device={logits.device}")
-    if batch_invariant:
-        _, _, _, log_softmax_bi, _ = _get_lse_row_entries()
-        return log_softmax_bi(
-            logits, temperature, enable_pdl, out_dtype=out_dtype, out=out
-        )
-    if _can_use_lse_row_device(logits.device):
-        _, _, _, log_softmax_bi, bi_err = _get_lse_row_entries()
+    archs, is_supported, _, log_softmax_bi, bi_err, _, _ = _get_lse_row_entries()
+    if batch_invariant or is_supported(logits.device, archs):
         try:
             return log_softmax_bi(
                 logits, temperature, enable_pdl, out_dtype=out_dtype, out=out
             )
         except bi_err:
-            pass
+            if batch_invariant:
+                raise
     return _log_softmax_regular(logits, temperature, out_dtype=out_dtype, out=out)
 
 
