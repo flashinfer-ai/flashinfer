@@ -467,10 +467,14 @@ def test_determinism_and_graph_replay(M, N, K, nv):
 _two_devices = (
     torch.cuda.is_available()
     and torch.cuda.device_count() >= 2
-    and all(torch.cuda.get_device_capability(i) in MM_FP4_ARCHS for i in (0, 1))
+    and all(
+        flashinfer.utils.get_compute_capability(torch.device("cuda", i)) in MM_FP4_ARCHS
+        for i in (0, 1)
+    )
 )
 
 
+@pytest.mark.gpu_resources(count=2)
 @needs_device
 @pytest.mark.skipif(
     not _two_devices, reason="needs two CUDA devices of SM100 / SM103 / SM107"
