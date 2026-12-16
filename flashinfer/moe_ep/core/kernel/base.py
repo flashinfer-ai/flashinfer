@@ -137,7 +137,6 @@ class MegaKernelBackend(ABC):
     # this capability during backend registration.  Keep the default false so
     # existing backends retain the materializing output path.
     supports_output_view: bool = False
-    supports_staging_buffers: bool = False
     # The final reduction can write a caller-owned ``t.output`` itself
     # (``forward(direct_output=True)``) and add ``output_addend`` to it.
     supports_direct_output: bool = False
@@ -503,6 +502,11 @@ class MegaKernelBackend(ABC):
     ) -> None:
         """Copy or quantize activations into workspace buffers."""
 
+    @property
+    def supports_staging_buffers(self) -> bool:
+        """Whether this configuration exposes writable staging buffers."""
+        return False
+
     def staging_buffers(
         self,
         workspace: Any,
@@ -513,8 +517,8 @@ class MegaKernelBackend(ABC):
 
         Backends that support upstream fused staging (skipping their own
         staging launch when the returned bundle is passed back to ``forward``
-        or ``stage_inputs``) set ``supports_staging_buffers = True`` and
-        override this method.
+        or ``stage_inputs``) override this method and return ``True`` from
+        ``supports_staging_buffers`` for supported configurations.
         """
         raise NotImplementedError(
             f"{type(self).__name__} does not expose workspace staging buffers"
