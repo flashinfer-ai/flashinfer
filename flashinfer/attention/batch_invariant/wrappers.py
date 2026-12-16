@@ -2511,15 +2511,20 @@ def _low_bit_kv_fmt(kv_dtype, use_token_head_sf: bool = False) -> Optional[str]:
 def auto_keeps_flashinfer_class(
     cc, head_dim, kv_fmt: Optional[str], masked: bool, window_left
 ) -> bool:
-    """Whether ``backend="auto"`` on an ``AUTO_CUDNN_ARCHS`` architecture plans a configuration on FlashInfer's class
-    instead of cuDNN's, which does not serve it: a low-bit KV cache (``kv_fmt``, ``_low_bit_kv_fmt``) at head_dim 256 other
-    than per-tensor fp8. The rule reads facts fixed per layer (KV format, head dim), so a layer's prefill, chunked prefill,
-    verify and decode plans all run one class. A custom mask with a sliding window stays refused (cuDNN's typed error): a
-    layer's masked verify plan would run FlashInfer's class while its unmasked plans run cuDNN's, whose bits differ."""
+    """Whether ``backend="auto"`` on an ``AUTO_CUDNN_ARCHS`` architecture plans a layer on FlashInfer's class instead of
+    cuDNN's: a windowed layer (``window_left >= 0``; cuDNN's class does not serve a window with a custom mask, so every
+    plan of a windowed layer stays on FlashInfer's class, its masked verify plans included), and a low-bit KV cache
+    (``kv_fmt``, ``_low_bit_kv_fmt``) at head_dim 256 other than per-tensor fp8. The rule reads facts fixed per layer
+    (window, KV format, head dim), never the batch or the mask, so a layer's prefill, chunked prefill, verify and decode
+    plans all run one class."""
     from . import cudnn as cudnn_class
 
     cc = tuple(cc)
-    if cc not in AUTO_CUDNN_ARCHS or cc not in ATTENTION_ARCHS or masked:
+    if cc not in AUTO_CUDNN_ARCHS or cc not in ATTENTION_ARCHS:
+        return False
+    if window_left is not None and int(window_left) >= 0:
+        return True
+    if masked:
         return False
     if kv_fmt is None or int(head_dim) != 256:
         return False
@@ -2597,8 +2602,8 @@ class AutoBatchInvariantAttention:
             raise unsupported(
                 FAMILY,
                 "a plan() of a use_cuda_graph=True wrapper on another batch-invariant class than its first plan() "
-                f"({'FlashInfer' if keep else 'cuDNN'}'s, for this KV format and head dim)",
-                "one KV format and head dim per use_cuda_graph=True wrapper",
+                f"({'FlashInfer' if keep else 'cuDNN'}'s, for this window, KV format and head dim)",
+                "one window declaration, KV format and head dim per use_cuda_graph=True wrapper",
             )
         # the active delegate changes only once its plan succeeds: a refused plan leaves the last good plan in force
         delegate.plan(**kw)

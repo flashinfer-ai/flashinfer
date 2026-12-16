@@ -1719,16 +1719,19 @@ def _skip_unless_auto_fallback():
         )
 
 
-def test_auto_windowed_layer_runs_one_class(real_routing):
-    """SM100 / SM103 under ``backend="auto"``: a windowed layer's prefill, chunked prefill and decode plans run one class
-    (cuDNN's) with the same bits, and a custom mask with the window is refused rather than planned on FlashInfer's class,
-    whose bits would differ from the layer's other plans."""
+@pytest.mark.parametrize("kind", ["prefill", "ragged"])
+def test_auto_windowed_layer_runs_one_class(kind, real_routing, monkeypatch):
+    """SM100 / SM103 under ``backend="auto"``: every plan of a windowed layer runs FlashInfer's class -- prefill (paged or
+    ragged), chunked prefill, decode, multi-token decode and a masked verify plan -- with one set of bits per token, those of
+    FlashInfer's class, under its receipt. A layer without a window keeps cuDNN's class."""
     from flashinfer.attention.batch_invariant import wrappers
+    from flashinfer.batch_invariant import fingerprint
 
     _skip_unless_auto_fallback()
     d, dtype, window = 128, torch.bfloat16, 300
     reqs = _problem(d, dtype)
-    reference = _run("prefill", reqs, _full(LENGTHS), d, dtype, window=window)
+    tail = lambda k: [(r, n - k, n) for r, n in enumerate(LENGTHS)]  # noqa: E731
+    reference = _run(kind, reqs, _full(LENGTHS), d, dtype, window=window)
     phases = {
         "chunked prefill": _run(
             "prefill",
@@ -1738,49 +1741,63 @@ def test_auto_windowed_layer_runs_one_class(real_routing):
             dtype,
             window=window,
         ),
-        "decode": _run(
-            "decode",
-            reqs,
-            [(r, n - 1, n) for r, n in enumerate(LENGTHS)],
-            d,
-            dtype,
-            window=window,
+        "decode": _run("decode", reqs, tail(1), d, dtype, window=window),
+        "decode reversed page 8": _run(
+            "decode", reqs, tail(1)[::-1], d, dtype, page=8, window=window
         ),
         "multi-token decode": _run(
-            "decode",
-            reqs,
-            [(r, n - 3, n) for r, n in enumerate(LENGTHS)],
-            d,
-            dtype,
-            page=32,
-            window=window,
+            "decode", reqs, tail(3), d, dtype, page=32, window=window
         ),
     }
     for label, rows in phases.items():
         _assert_same(reference, rows, label)
-    q_len, kv_lens = 6, [700, 33]
-    cache, perm, q = _graph_pool(d, dtype, q_len * len(kv_lens))
-    flat = torch.cat([m.flatten() for m in _tree_masks(q_len, kv_lens, seed=5)]).cuda()
+    unwindowed = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+        _ws(), "NHD", backend="auto", batch_invariant=True
+    )
+    _, indptr, indices, last = _paged(reqs, tail(1), 16, "NHD", d, dtype)
+    unwindowed.plan(indptr, indices, last, H_Q, H_KV, d, 16, q_data_type=dtype)
+    assert isinstance(
+        unwindowed._batch_invariant.delegate, cudnn_class.CudnnBatchInvariantAttention
+    )
+    for op in (
+        "BatchDecodeWithPagedKVCacheWrapper",
+        "BatchPrefillWithPagedKVCacheWrapper",
+    ):
+        dims = dict(head_dim=d, causal=True, device=torch.device("cuda"))
+        assert not fingerprint(op, window_left=window, **dims).startswith("attn-cudnn-")
+        assert fingerprint(op, **dims).startswith("attn-cudnn-")
+    # a masked verify plan of the windowed layer: FlashInfer's class, and a causal-pattern mask keeps the causal bits
+    q_len, kv_lens = 3, [n for n in LENGTHS if n >= 3]
+    segs = [(r, n - q_len, n) for r, n in enumerate(kv_lens)]
+    flat = torch.cat([m.flatten() for m in _causal_masks(q_len, kv_lens)]).cuda()
+    pools, indptr, indices, last = _paged(reqs, segs, 16, "NHD", d, dtype)
     w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
         _ws(), "NHD", backend="auto", batch_invariant=True
     )
-    indptr, idx, last = _graph_tables(kv_lens, perm)
     qo = torch.arange(len(kv_lens) + 1, dtype=torch.int32, device="cuda") * q_len
-    with pytest.raises(BatchInvariantUnsupportedError, match="window_left"):
-        w.plan(
-            qo,
-            indptr,
-            idx,
-            last,
-            H_Q,
-            H_KV,
-            d,
-            _GRAPH_PAGE,
-            q_data_type=dtype,
-            custom_mask=flat,
-            window_left=window,
-        )
-    assert not isinstance(w._batch_invariant.delegate, wrappers.BatchInvariantAttention)
+    w.plan(
+        qo,
+        indptr,
+        indices,
+        last,
+        H_Q,
+        H_KV,
+        d,
+        16,
+        q_data_type=dtype,
+        custom_mask=flat,
+        window_left=window,
+    )
+    assert isinstance(w._batch_invariant.delegate, wrappers.BatchInvariantAttention)
+    q = torch.cat([reqs[r][0][lo:kv] for r, lo, kv in segs])
+    out, lse = w.run(q, pools, return_lse=True)
+    _assert_same(reference, _rows(segs, out, lse), "masked verify")
+    monkeypatch.setattr(wrappers, "AUTO_CUDNN_ARCHS", ())
+    _assert_same(
+        reference,
+        _run(kind, reqs, _full(LENGTHS), d, dtype, window=window),
+        "FlashInfer's class",
+    )
 
 
 @pytest.mark.parametrize("fmt", ["nvfp4", "e4m3th", "e5m2th"])
