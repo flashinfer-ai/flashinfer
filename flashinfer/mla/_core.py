@@ -3579,6 +3579,26 @@ def _cute_dsl_max_batch_search(
     return lo
 
 
+def _mla_auto_leads_with_cute_dsl(
+    query: torch.Tensor, kv_lora_rank: int, qk_rope_head_dim: int, page_size: int
+) -> bool:
+    """Whether ``backend="auto"`` lists cute-dsl before trtllm-gen.
+
+    An untuned call runs the first candidate. Engines tune on a dummy a few KV
+    tokens long but capture decode graphs at ``max_seq_len`` = their context
+    capacity, a key that tuning never fills, so the first candidate serves every
+    captured decode step. cute-dsl measured faster there inside this envelope.
+    """
+    batch_size, q_len = query.shape[0], query.shape[1]
+    return (
+        (q_len >= 2 or batch_size <= 64)
+        and kv_lora_rank == 512
+        and qk_rope_head_dim == 64
+        and page_size == 64
+        and get_compute_capability(query.device) in ((10, 0), (10, 3))
+    )
+
+
 def _compute_mla_decode_buckets(
     workspace_buffer: torch.Tensor,
     runner_names: Sequence[str],
@@ -6698,6 +6718,10 @@ def _mla_with_kv_cache_impl(
                     runner_names.append("trtllm-gen")
                 if cute_dsl_reason is None:
                     runner_names.append("cute-dsl")
+                if len(runner_names) == 2 and _mla_auto_leads_with_cute_dsl(
+                    query, kv_lora_rank, qk_rope_head_dim, page_size
+                ):
+                    runner_names.reverse()
                 if not runner_names:
                     raise ValueError(
                         f"auto: no backend supports this configuration "
@@ -6955,6 +6979,9 @@ def _mla_with_kv_cache_impl(
                     cp_rank=cp_rank,
                 )
             )
+
+        if tuple(built_names) == ("cute-dsl", "trtllm-gen"):
+            runners.reverse()
 
         inputs = [query, block_tables, seq_lens, out]
         if sparse_mla_top_k_lens is not None:
