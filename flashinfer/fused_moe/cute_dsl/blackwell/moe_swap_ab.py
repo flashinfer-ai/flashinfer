@@ -256,7 +256,13 @@ def _run_blockscaled_gemm(
         _blockscaled_ptr(clamped_relu2_limit, cutlass.Float32, 4),
         _blockscaled_ptr(sched_counter, cutlass.Int32, 8),
     )
-    with torch.cuda.device(activation.device):
+
+    dev_idx = activation.device.index
+    prev_dev = torch.cuda.current_device()
+    switch_dev = dev_idx is not None and dev_idx != prev_dev
+    if switch_dev:
+        torch.cuda.set_device(dev_idx)
+    try:
         stream = current_cuda_stream()
         if compiled is None:
             if (
@@ -320,6 +326,9 @@ def _run_blockscaled_gemm(
         compiled(*pointers, routes, num_tokens, stream=stream)
         if sched_counter_event is not None:
             sched_counter_event.record(torch.cuda.current_stream(activation.device))
+    finally:
+        if switch_dev:
+            torch.cuda.set_device(prev_dev)
 
 
 def _check_gemm_inputs(a, b, a_dtype, b_dtype, a_per_token_scale, k_steps):
