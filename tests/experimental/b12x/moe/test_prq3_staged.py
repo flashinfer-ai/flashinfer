@@ -384,7 +384,7 @@ def test_p3_layout_choices():
 
 def test_phase_setters_keep_the_final_layout():
     """On a CuTe host: set_prq_w2s runs once, and a later K-parity call keeps the
-    ring that FC2 G64 or an odd K64 count of P2 G32/G16 needs."""
+    ring for an odd number of K64 slices."""
     pytest.importorskip("cutlass")
     from b12x.moe._shared.kernels import nvfp4_phase1 as p1
     from b12x.moe._shared.kernels import nvfp4_phase2 as p2
@@ -398,12 +398,9 @@ def test_phase_setters_keep_the_final_layout():
         with pytest.raises(RuntimeError, match="set_prq_w2s"):
             k.set_prq_w2s()
         assert k.shared_bytes == shared
-    for setup in (
-        lambda k: k.set_prq2_fc2_g64(11),
-        lambda k: k.set_prq2_small_groups(16, 11),
-    ):
+    for group in (16, 64):
         k = p2.Nvfp4MaterializedPhase2Kernel(prq2=True)
-        setup(k)
+        k.set_prq2_small_groups(group, 11)
         ring = k.prq2_max_ring
         k.set_prq2_k_parity(odd=True)
         assert k.prq2_max_ring == ring and k.stages <= ring
@@ -436,7 +433,7 @@ def test_p3_constants_match_the_kernel():
         p2_slots, p2_stages = k.prq2_slots, k.stages
         k.set_prq3(units)
         if units % 2:
-            k.set_prq2_fc2_g64(units)
+            k.set_prq3_small_groups(64)
         expect = pipeline(units, False, k.stage_bytes, p2_stages, p2_slots)
         assert (k.prq3_chunks, k.prq2_slots, k.stages, k.prq2_max_ring) == expect
         assert k.shared_bytes <= SHARED_LIMIT

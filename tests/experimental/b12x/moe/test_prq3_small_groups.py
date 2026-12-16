@@ -394,11 +394,6 @@ def test_p3_small_group_constants_match_the_kernel():
         )
         assert (k.prq3_chunks, k.prq2_slots, k.stages, k.prq2_max_ring) == expect
         assert k.shared_bytes <= SHARED_LIMIT
-    with pytest.raises(ValueError, match="FC2 G64"):
-        k = p2.Nvfp4MaterializedPhase2Kernel(prq2=True)
-        k.set_prq3(11)
-        k.set_prq2_fc2_g64(11)
-        k.set_prq3_small_groups(32)
 
 
 # --- fused A4 loop and A16: per-word groups of one aligned scale word ----------------
