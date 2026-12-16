@@ -330,20 +330,6 @@ class BatchInvariantFp4Runner(MoERunner):
             self._picks_gen = gen
         return self._picks
 
-    def _check_experts(self) -> None:
-        """The class's rule on the expert range: the EP form is not part of this backend, so a shard is refused in the
-        class's terms (before the layer's generic shard check). The pair is known here: ``_check_support`` refuses an
-        unserved pair before this check, and the ``pair`` property refuses it again for a direct caller."""
-        experts, routing = self.config.experts, self.config.routing
-        if experts.local_expert_offset or (
-            experts.local_num_experts not in (None, 0, routing.num_experts)
-        ):
-            raise unsupported(
-                self.pair.cls,
-                "expert-parallel shards (local_expert_offset / local_num_experts)",
-                "the full expert set (the class's EP form is not part of this backend)",
-            )
-
     def _mixed_class(self) -> Optional[str]:
         """The mixed pair's instruction class on the runner's device (the dense mixed class's rule per architecture family);
         None for the fp4 pairs."""

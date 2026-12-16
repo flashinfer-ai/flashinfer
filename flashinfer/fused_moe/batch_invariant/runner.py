@@ -329,20 +329,6 @@ class BatchInvariantMoeRunnerBase(MoERunner):
             self.config.routing.num_experts if n is None else n
         )
 
-    def _check_experts(self) -> None:
-        """The class's rule on the expert range: the bf16 classes compute a shard's local experts (a range inside the
-        experts); a class without the EP form refuses a shard."""
-        cfg = self.config
-        e_off, e_local = self._local_experts()
-        if not (
-            e_off >= 0 and e_local >= 1 and e_off + e_local <= cfg.routing.num_experts
-        ):
-            raise unsupported(
-                self.CLASS,
-                f"local experts [{e_off}, {e_off + e_local}) of {cfg.routing.num_experts}",
-                "a local expert range inside [0, num_experts)",
-            )
-
     def _check_support_extra(self) -> None:
         """The class's rules beyond the shared ones (none for the bf16 classes)."""
 

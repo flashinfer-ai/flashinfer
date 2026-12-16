@@ -1096,10 +1096,11 @@ def _check_static_fp4(
     config: Any,
     intermediate: Optional[str],
 ) -> None:
-    from ...batch_invariant.support import BatchInvariantUnsupportedError, unsupported
+    from ...batch_invariant.support import unsupported
     from ...gemm.batch_invariant.schedule import chunks_for
     from ..api import _UNSET, QuantFormat
     from .pair_fp4 import MXFP4, MXFP4W8A, NVFP4
+    from .runner_fp4 import unsupported_pair
 
     pairs = {
         (QuantFormat.NVFP4, QuantFormat.NVFP4): NVFP4,
@@ -1109,14 +1110,7 @@ def _check_static_fp4(
     quant = config.quant
     pair = pairs.get(quant.pair)
     if pair is None:
-        names = " or ".join(
-            f"QuantConfig(weight={w.name}, activation={a.name})" for w, a in pairs
-        )
-        raise BatchInvariantUnsupportedError(
-            f"batch_invariant=True: the fp4 MoE backend (`batch_invariant_fp4`) serves {names}, not "
-            f"weight={quant.weight.name}, activation={quant.activation.name}. The batch-invariant mode never falls back to "
-            "another kernel."
-        )
+        raise unsupported_pair(quant)
     cls = pair.cls
     if intermediate is None:
         cands = [c for c in config.backend if hasattr(c, "intermediate")]
@@ -1226,13 +1220,9 @@ def _check_static_fp4(
         _bad(f"{E} experts", f"1 <= num_experts <= {MAX_E}")
     if not 1 <= k <= min(E, MAX_TOP_K):
         _bad(f"top_k {k}", f"1 <= top_k <= min(num_experts, {MAX_TOP_K})")
-    if H is not None:
+    if H is not None and not (pair.mixed and arch is None):
         n1 = 2 * I if act.gated else I
-        fmt = (
-            in_fmt
-            if in_fmt is not None
-            else (pair.fmts[0] if pair.mixed else pair.name)
-        )
+        fmt = in_fmt if in_fmt is not None else pair.name
         if chunks_for(n1, H, fmt) != 1 or chunks_for(H, I, fmt) != 1:
             _bad(
                 "the expert weight shapes",
@@ -1264,7 +1254,7 @@ def check_static_support(
     Raises ``BatchInvariantUnsupportedError``, ``NotImplementedError``, or
     ``ValueError`` when unsupported.
     """
-    from ...batch_invariant.support import BatchInvariantUnsupportedError, unsupported
+    from ...batch_invariant.support import unsupported
     from ...gemm.batch_invariant.schedule import chunks_for
     from ..api import _UNSET, QuantFormat
 
@@ -1309,15 +1299,9 @@ def check_static_support(
             swizzle_rule = "the [hidden_size / block, num_tokens] fp32 block scales of the DeepSeek pair (swizzled_scale_factors unset or False)"
             check_k_split = False
         else:
-            names = " or ".join(
-                f"QuantConfig(weight={w.name}, activation={a.name})"
-                for w, a in (pair_mxfp8, pair_ds)
-            )
-            raise BatchInvariantUnsupportedError(
-                f"batch_invariant=True: the fp8-block MoE backend (`batch_invariant_fp8_block`) serves {names}, not "
-                f"weight={quant.weight.name}, activation={quant.activation.name}. The batch-invariant mode never falls back to "
-                "another kernel."
-            )
+            from .runner_fp8_block import unsupported_pair
+
+            raise unsupported_pair(quant)
         ep_allowed = False
         unfinalized_allowed = False
         ep_msg = (

@@ -4524,6 +4524,17 @@ class BatchInvariantFp8PerTensorConfig:
         return "BatchInvariantFp8PerTensorConfig()"
 
 
+class _ClassOrInstanceMethod:
+    """Descriptor binding to the instance when accessed on an instance, or to the class otherwise."""
+
+    def __init__(self, fn):
+        self._fn = fn
+
+    def __get__(self, obj, owner):
+        target = owner if obj is None else obj
+        return self._fn.__get__(target, owner)
+
+
 def _fp4_pair(quant: Optional["QuantConfig"]) -> Tuple[QuantFormat, QuantFormat]:
     """The quantization pair of the fp4 backend a ``quant`` selects (``None``: NVFP4 x NVFP4); an unserved pair is refused."""
     if quant is None:
@@ -4646,28 +4657,37 @@ class BatchInvariantFp4Config:
                 f"BatchInvariantFp4Config.intermediate must be 'per_token' or 'static', got {self.intermediate!r}."
             )
 
-    @classmethod
+    @_ClassOrInstanceMethod
     def unsupported_reason(
-        cls,
+        cls_or_self,
         arch: int,
         config: Optional["MoEConfig"] = None,
         *,
         intermediate: Optional[str] = None,
     ) -> Optional[str]:
-        """Return a reason string if ``(arch, config)`` is statically unsupported on CPU, else ``None``."""
+        """Return a reason string if ``(arch, config)`` is statically unsupported on CPU, else ``None``.
+
+        When called on an instance (e.g. ``BatchInvariantFp4Config(intermediate="static").unsupported_reason(...)``),
+        defaults ``intermediate`` to ``self.intermediate``.
+        """
         from .batch_invariant.spec import unsupported_reason
 
+        if intermediate is None and isinstance(cls_or_self, BatchInvariantFp4Config):
+            intermediate = cls_or_self.intermediate
         return unsupported_reason("fp4", arch, config, intermediate=intermediate)
 
-    @classmethod
+    @_ClassOrInstanceMethod
     def supported(
-        cls,
+        cls_or_self,
         arch: int,
         config: Optional["MoEConfig"] = None,
         *,
         intermediate: Optional[str] = None,
     ) -> bool:
-        return cls.unsupported_reason(arch, config, intermediate=intermediate) is None
+        return (
+            cls_or_self.unsupported_reason(arch, config, intermediate=intermediate)
+            is None
+        )
 
     @staticmethod
     def prepare_weights(

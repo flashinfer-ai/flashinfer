@@ -441,3 +441,75 @@ class TestRunnerReusesStaticChecks:
         ok_runner = runner_cls(ok_cfg, torch.device("cpu"))
         with pytest.raises(BatchInvariantUnsupportedError, match="cpu"):
             ok_runner.check_support()
+
+    def test_unserved_quant_pair_preserves_runner_error_wording(self):
+        w4a16 = QuantConfig(weight=QuantFormat.MXFP4, activation=QuantFormat.BF16)
+        cfg_fp4 = _cfg(
+            quant=w4a16,
+            backend_cfg=BatchInvariantFp4Config(),
+            local_expert_offset=4,
+            local_num_experts=4,
+        )
+        reason_fp4 = BatchInvariantFp4Config.unsupported_reason(100, cfg_fp4)
+        assert reason_fp4 is not None
+        assert "does not serve" in reason_fp4
+        assert "expert-parallel" not in reason_fp4
+
+        runner = BatchInvariantFp4Runner(cfg_fp4, torch.device("cpu"))
+        with pytest.raises(BatchInvariantUnsupportedError) as e:
+            runner.check_support()
+        assert "does not serve" in str(e.value) and "expert-parallel" not in str(
+            e.value
+        )
+
+        reason_fp8b = BatchInvariantFp8BlockConfig.unsupported_reason(
+            100,
+            _cfg(quant=w4a16, backend_cfg=BatchInvariantFp8BlockConfig()),
+        )
+        assert reason_fp8b is not None and "serves" in reason_fp8b
+
+    def test_fp4_mixed_arch_none_defers_arch_dependent_ksplit_check(self):
+        from flashinfer.fused_moe.batch_invariant.spec import check_static_support
+        from flashinfer.gemm.batch_invariant.schedule import chunks_for
+
+        # Find a (N, H) shape legal on SM107 (mxfp4w8a_k64) that K-splits on SM100 (mxfp4w8a)
+        # or is non-128-aligned (valid on SM107's 32-element granule, invalid on SM100's 128).
+        q_mix = QuantConfig(weight=QuantFormat.MXFP4, activation=QuantFormat.MXFP8)
+        # Confirm SM107 accepts (I=64, H=256) and arch=None does NOT reject it before device check
+        cfg = _cfg(
+            quant=q_mix,
+            backend_cfg=BatchInvariantFp4Config(),
+            intermediate_size=64,
+            hidden_size=256,
+        )
+        check_static_support("fp4", arch=None, config=cfg)
+        assert BatchInvariantFp4Config.supported(107, cfg)
+        assert not BatchInvariantFp4Config.supported(100, cfg)
+
+        # Also test a shape where chunks_for differs between mxfp4w8a and mxfp4w8a_k64 if one exists
+        for H in (2048, 4096, 8192, 16384):
+            for I in (128, 256, 512):
+                if (
+                    chunks_for(2 * I, H, "mxfp4w8a") > 1
+                    and chunks_for(2 * I, H, "mxfp4w8a_k64") == 1
+                    and chunks_for(H, I, "mxfp4w8a_k64") == 1
+                ):
+                    diff_cfg = _cfg(
+                        quant=q_mix,
+                        backend_cfg=BatchInvariantFp4Config(),
+                        intermediate_size=I,
+                        hidden_size=H,
+                    )
+                    check_static_support("fp4", arch=None, config=diff_cfg)
+                    assert BatchInvariantFp4Config.supported(107, diff_cfg)
+                    assert not BatchInvariantFp4Config.supported(100, diff_cfg)
+                    break
+
+    def test_fp4_instance_supported_honors_self_intermediate(self):
+        q_mx = QuantConfig(weight=QuantFormat.MXFP4, activation=QuantFormat.MXFP4)
+        # backend_cfg does NOT carry intermediate="static"; instance itself does
+        cfg = _cfg(quant=q_mx, backend_cfg=BatchInvariantFp4Config())
+        assert BatchInvariantFp4Config.supported(100, cfg)
+        static_inst = BatchInvariantFp4Config(intermediate="static")
+        assert not static_inst.supported(100, cfg)
+        assert "static" in (static_inst.unsupported_reason(100, cfg) or "")
