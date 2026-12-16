@@ -905,7 +905,7 @@ def test_ranker_requires_complete_passing_receipts(tmp_path, capsys):
         json.dumps({"cells": [cell, dict(cell, uniform_query_weight=True)]})
     )
     workload = dict(
-        receipt["workload"], head_weights="implicit", uniform_query_weight=False
+        receipt["workload"], head_weights="uniform", uniform_query_weight=False
     )
     uniform_path = tmp_path / "cell-0001.json"
     uniform_path.write_text(json.dumps(dict(receipt, status="pass", workload=workload)))
@@ -1494,7 +1494,7 @@ def test_uniform_decode_promotes_generic_offer():
 @pytest.mark.parametrize(
     "phase, kernel, stage", [("prefill", "sample", "k1"), ("decode", "candidate", "k2")]
 )
-def test_bench_cli_lists_implicit_head_weights(capsys, phase, kernel, stage):
+def test_bench_cli_lists_uniform_head_weights(capsys, phase, kernel, stage):
     from flashinfer.experimental.attn_scores.prims_ts.tools.bench_prims_ts_attn_score import (
         main,
     )
@@ -1502,7 +1502,7 @@ def test_bench_cli_lists_implicit_head_weights(capsys, phase, kernel, stage):
     main(
         shlex.split(
             f"--preset {phase} --kernel {kernel} --num-heads 32 --kv-len 8192 "
-            "--head-weights implicit --uniform-query-weight 0.25 --list-config"
+            "--head-weights uniform --uniform-query-weight 0.25 --list-config"
         )
     )
     assert any(
@@ -1656,7 +1656,7 @@ def test_prefill_cluster_offer_requires_a_full_wave(capsys):
 
     flags = shlex.split(
         "--preset prefill --kernel candidate --num-heads 64 "
-        "--kv-len 8192 --head-weights implicit --list-config"
+        "--kv-len 8192 --head-weights uniform --list-config"
     )
     main([*flags, "--query-rows", "8192"])
     listing = capsys.readouterr().out

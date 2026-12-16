@@ -658,12 +658,12 @@ def _receipt_cell(workload):
     phase = workload["phase"]
     rows = workload["batch"] * workload["query_rows"]
     # Older receipts stored the multiplier under the ABI flag's name.
-    implicit = workload.get("head_weights") == "implicit"
-    uniform = workload.get("uniform_query_weight", implicit)
+    uniform_mode = workload.get("head_weights") == "uniform"
+    uniform = workload.get("uniform_query_weight", uniform_mode)
     if "head_weights" in workload:
-        if isinstance(uniform, bool) and uniform != implicit:
+        if isinstance(uniform, bool) and uniform != uniform_mode:
             raise ValueError("receipt head_weights conflicts with uniform_query_weight")
-        uniform = implicit
+        uniform = uniform_mode
     return dict(
         uniform_query_weight=uniform,
         phase=phase,

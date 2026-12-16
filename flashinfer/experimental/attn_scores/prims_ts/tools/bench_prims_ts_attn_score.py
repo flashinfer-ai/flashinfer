@@ -963,7 +963,7 @@ def _prefill_binding(args, target, rows, keys, capacity):
         compression_ratio=_decode_compression_ratio(args),
         capacity=capacity,
         uniform_query_weight=bool(
-            getattr(args, "uniform_query_weight", _implicit_head_weights(args))
+            getattr(args, "uniform_query_weight", _uniform_query_weights(args))
         ),
     )
 
@@ -1028,7 +1028,7 @@ class ConfigResolver:
         args._auto_fields = getattr(args, "_auto_fields", set())
         if getattr(
             args, "uniform_query_weight", None
-        ) is None and _implicit_head_weights(args):
+        ) is None and _uniform_query_weights(args):
             args.uniform_query_weight = True
         for field, value in overrides.get("k2", {}).items():
             if field not in fields:
@@ -1045,11 +1045,11 @@ class ConfigResolver:
                 args.requested_kv_per_work_item = value
             if value is None:
                 args._auto_fields.add(field)
-        if getattr(args, "uniform_query_weight", False) and not _uniform_head_weights(
+        if getattr(args, "uniform_query_weight", False) and not _constant_head_weights(
             args
         ):
             raise ValueError(
-                "k2.uniform_query_weight: requires --head-weights implicit or uniform"
+                "k2.uniform_query_weight: requires --head-weights uniform or constant"
             )
 
     # -- candidate capacity ---------------------------------------------------
@@ -1681,12 +1681,12 @@ def make_problem(args):
     )
 
 
-def _implicit_head_weights(args):
-    return getattr(args, "head_weights", "random") == "implicit"
+def _uniform_query_weights(args):
+    return getattr(args, "head_weights", "random") == "uniform"
 
 
-def _uniform_head_weights(args):
-    return getattr(args, "head_weights", "random") in ("uniform", "implicit")
+def _constant_head_weights(args):
+    return getattr(args, "head_weights", "random") in ("constant", "uniform")
 
 
 def _uniform_query_weight_arg(args):
@@ -1697,16 +1697,17 @@ def _uniform_query_weight_arg(args):
         validate_uniform_query_weight,
     )
 
-    if not _uniform_head_weights(args):
+    if not _constant_head_weights(args):
         raise ValueError(
-            "--uniform-query-weight requires --head-weights implicit or uniform"
+            "--uniform-query-weight requires --head-weights uniform or constant"
         )
     return validate_uniform_query_weight(value, uniform_query_weight=True)
 
 
 def _uniform_weight_value(args):
     value = _uniform_query_weight_arg(args)
-    return 1.0 if value is None else value
+    # Default to the model's head weight 1/sqrt(D): a unit weight is unrealistic.
+    return args.head_dim**-0.5 if value is None else value
 
 
 def _load_inputs(args, cfg):
@@ -1719,7 +1720,7 @@ def _load_inputs(args, cfg):
         args.kv_len,
         args.seed,
     )
-    if _uniform_head_weights(args):
+    if _constant_head_weights(args):
         weights.fill_(_uniform_weight_value(args))
     starts = torch.zeros(rows, dtype=torch.int32, device="cuda")
     ends = torch.full_like(starts, args.kv_len)
@@ -2476,7 +2477,7 @@ class DecodeScorer(PreparedScorer):
             if shared is None
             else shared.inputs
         )
-        if shared is None and _uniform_head_weights(args):
+        if shared is None and _constant_head_weights(args):
             inputs.weights.fill_(_uniform_weight_value(args))
         rows, capacity = inputs.q.shape[0] * inputs.q.shape[1], args.capacity
         tiles = args.batch * math.ceil(args.query_rows / cfg.tile_q)
@@ -3647,7 +3648,7 @@ def cell_benchmark_preview(
         out_dtype="fp32",
         autotune=args.autotune,
         config_offers=offers,
-        uniform_query_weight=_implicit_head_weights(args),
+        uniform_query_weight=_uniform_query_weights(args),
         base_tactic=getattr(args, "base_tactic", None),
         live_plans=live_plans,
     )
@@ -4253,7 +4254,7 @@ def list_sample_config(args):
     arms = {DISPATCH: {}, **_overrides(args)}
     if args.compare_cutedsl:
         arms[REFERENCE] = {"backend": "cutedsl"}
-    if _implicit_head_weights(args):
+    if _uniform_query_weights(args):
         for label, tactic in arms.items():
             tactic.setdefault("uniform_query_weight", label != REFERENCE)
     ConfigTables(
@@ -4449,7 +4450,7 @@ class _Workload:
             self.requests = (
                 (self.q, self.weights, self.k, self.scale, end.clamp_min(0)),
             )
-        if _uniform_head_weights(args):
+        if _constant_head_weights(args):
             weights = self.decode.weights if self.decode is not None else self.weights
             weights.fill_(_uniform_weight_value(args))
         self.rows = sum(q.shape[0] for q, *_ in self.requests)
@@ -5039,7 +5040,7 @@ def validate_public_chain(args, *, gpu):
 
 def _public_owner(workload, *, reference=False, native_prefill=False, align_rows=True):
     args = workload.args
-    implicit = _implicit_head_weights(args) and not reference
+    uniform = _uniform_query_weights(args) and not reference
     common = dict(
         num_heads=args.num_heads,
         top_k=args.top_k,
@@ -5050,14 +5051,14 @@ def _public_owner(workload, *, reference=False, native_prefill=False, align_rows
         compression_ratio=args.compression_ratio,
         math_mode=args.math_mode,
     )
-    uniform_weight = _uniform_query_weight_arg(args)
-    if implicit:
+    uniform_weight = _uniform_weight_value(args) if uniform else None
+    if uniform:
         common["uniform_query_weight"] = True
     if (data := workload.decode) is not None:
         owner = FP8PagedMQATopKWrapper(page_size=args.page_size, **common)
         owner.plan(data.lengths, data.table, next_n=args.query_rows)
         return owner, functools.partial(
-            owner.run, data.q, uniform_weight if implicit else data.weights, data.pool
+            owner.run, data.q, uniform_weight if uniform else data.weights, data.pool
         )
     from flashinfer.experimental.attn_scores.selective_prefill import (
         prefill_row_alignment,
@@ -5073,7 +5074,7 @@ def _public_owner(workload, *, reference=False, native_prefill=False, align_rows
     return owner, functools.partial(
         owner.run,
         workload.q,
-        uniform_weight if implicit else workload.weights,
+        uniform_weight if uniform else workload.weights,
         workload.k,
         k_scale=workload.scale,
     )
@@ -5281,8 +5282,10 @@ def run_public_chain(args, *, table_sha256=None):
             page_size=args.page_size if workload.decode is not None else None,
             math_mode=args.math_mode,
             head_weights=getattr(args, "head_weights", "random"),
-            uniform_query_weight=_implicit_head_weights(args),
-            uniform_query_weight_value=_uniform_query_weight_arg(args),
+            uniform_query_weight=_uniform_query_weights(args),
+            uniform_query_weight_value=_uniform_weight_value(args)
+            if _constant_head_weights(args)
+            else None,
         ),
         time_graph=None if args.correctness_only else "full",
         timing_scope=None
@@ -5389,14 +5392,14 @@ def run_tune_plan(args):
         config = copy.copy(args)
         config.preset = workload["phase"]
         if workload["uniform_query_weight"]:
-            if args.head_weights == "uniform":
+            if args.head_weights == "constant":
                 raise ValueError(
-                    "--head-weights uniform conflicts with an implicit-weight tune cell"
+                    "--head-weights constant conflicts with a uniform-weight tune cell"
                 )
-            config.head_weights = "implicit"
-        elif _implicit_head_weights(args):
+            config.head_weights = "uniform"
+        elif _uniform_query_weights(args):
             raise ValueError(
-                "--head-weights implicit conflicts with an explicit-weight tune cell"
+                "--head-weights uniform conflicts with an explicit-weight tune cell"
             )
         config.batch = workload["batch"]
         config.query_rows = workload["query_rows"]
@@ -5890,17 +5893,17 @@ def parser():
     )
     workload.add_argument(
         "--head-weights",
-        choices=("random", "uniform", "implicit"),
+        choices=("random", "constant", "uniform"),
         default="random",
-        help="Head weights: explicit random weights, explicit constant, or uniform_query_weight.",
+        help="Head weights: explicit random weights, an explicit constant tensor, or uniform_query_weight.",
     )
     workload.add_argument(
         "--uniform-query-weight",
         dest="uniform_query_weight_value",
         type=float,
         default=None,
-        help="Constant head-weight multiplier for --head-weights implicit or uniform "
-        "(default: 1.0).",
+        help="Constant head-weight multiplier for --head-weights uniform or constant "
+        "(default: 1/sqrt(head_dim)).",
     )
     tuning.add_argument(
         "--autotune",
