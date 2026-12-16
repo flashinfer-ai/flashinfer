@@ -3,8 +3,8 @@
 """The cuDNN batch-invariant attention class behind ``backend="auto", batch_invariant=True`` on the paged decode, paged
 prefill and ragged prefill wrappers wherever cuDNN-FE provides it: SM90, SM120, SM121, where FlashInfer's own class has no kernel, and
 SM100 / SM103 (``wrappers.AUTO_CUDNN_ARCHS``; FlashInfer's class remains the delegate there on a cuDNN-FE without the class, and
-for the bidirectional-ranges wrapper, and plans a custom mask with a sliding window or a low-bit KV cache at head_dim 256 other
-than per-tensor fp8 on it: ``wrappers.auto_keeps_flashinfer_class``). SM107 keeps FlashInfer's class; its members below are reached by forcing the routing.
+for the bidirectional-ranges wrapper, and plans a low-bit KV cache at head_dim 256 other than per-tensor fp8 on it:
+``wrappers.auto_keeps_flashinfer_class``). SM107 keeps FlashInfer's class; its members below are reached by forcing the routing.
 
 cuDNN-FE runs the class through its graph API with the ``BATCH_INVARIANT`` numerical note (``pygraph.sdpa``; FROST engines
 ``sdpa_fwd_sm90_bi`` on SM90, ``sdpa_fwd_sm100_bi`` / ``sdpa_fwd_sm100_bi_swap`` on SM100 / SM103, ``sdpa_fwd_sm107_bi`` on

@@ -2512,16 +2512,15 @@ def auto_keeps_flashinfer_class(
     cc, head_dim, kv_fmt: Optional[str], masked: bool, window_left
 ) -> bool:
     """Whether ``backend="auto"`` on an ``AUTO_CUDNN_ARCHS`` architecture plans a configuration on FlashInfer's class
-    instead of cuDNN's, which does not serve it: a custom mask with a sliding window, or a low-bit KV cache (``kv_fmt``,
-    ``_low_bit_kv_fmt``) at head_dim 256 other than per-tensor fp8. The rule reads static facts of the configuration only,
-    never the batch, so every plan of one configuration runs one class."""
+    instead of cuDNN's, which does not serve it: a low-bit KV cache (``kv_fmt``, ``_low_bit_kv_fmt``) at head_dim 256 other
+    than per-tensor fp8. The rule reads facts fixed per layer (KV format, head dim), so a layer's prefill, chunked prefill,
+    verify and decode plans all run one class. A custom mask with a sliding window stays refused (cuDNN's typed error): a
+    layer's masked verify plan would run FlashInfer's class while its unmasked plans run cuDNN's, whose bits differ."""
     from . import cudnn as cudnn_class
 
     cc = tuple(cc)
-    if cc not in AUTO_CUDNN_ARCHS or cc not in ATTENTION_ARCHS:
+    if cc not in AUTO_CUDNN_ARCHS or cc not in ATTENTION_ARCHS or masked:
         return False
-    if masked:
-        return window_left is not None and int(window_left) >= 0
     if kv_fmt is None or int(head_dim) != 256:
         return False
     return not (kv_fmt in ("e4m3", "e5m2") and cudnn_class.sm100_fp8_kv_d256(cc))
@@ -2529,7 +2528,7 @@ def auto_keeps_flashinfer_class(
 
 class AutoBatchInvariantAttention:
     """The ``backend="auto"`` delegate on an ``AUTO_CUDNN_ARCHS`` architecture: cuDNN's class, and FlashInfer's class for the
-    configurations ``auto_keeps_flashinfer_class`` names. Each ``plan()`` selects the class; ``delegate`` is the one the
+    layer configurations ``auto_keeps_flashinfer_class`` names. Each ``plan()`` selects the class; ``delegate`` is the one the
     last plan selected. A ``use_cuda_graph=True`` wrapper keeps the class of its first plan (a captured launch belongs to
     one delegate)."""
 
@@ -2594,8 +2593,8 @@ class AutoBatchInvariantAttention:
             raise unsupported(
                 FAMILY,
                 "a plan() of a use_cuda_graph=True wrapper on another batch-invariant class than its first plan() "
-                f"({'FlashInfer' if keep else 'cuDNN'}'s, for this KV format / head dim / mask and window)",
-                "one KV format, head dim and mask / window declaration per use_cuda_graph=True wrapper",
+                f"({'FlashInfer' if keep else 'cuDNN'}'s, for this KV format and head dim)",
+                "one KV format and head dim per use_cuda_graph=True wrapper",
             )
         self.delegate = delegate
         delegate.plan(**kw)
@@ -2681,8 +2680,8 @@ def make_batch_invariant_attention(
     """The wrappers' ``batch_invariant=True`` delegate: ``backend="auto"`` selects cuDNN's class (``cudnn.py``) where
     ``routes_to_cudnn`` says so and FlashInfer's class otherwise (and for the ranges wrapper); any other backend reaches
     FlashInfer's class, which refuses it. On ``AUTO_CUDNN_ARCHS`` the delegate is ``AutoBatchInvariantAttention``, which
-    plans the configurations cuDNN's class does not serve on FlashInfer's class (``auto_keeps_flashinfer_class``). The
-    choice depends on the backend argument, the device and those static facts of a configuration, never on the batch."""
+    plans the layer configurations cuDNN's class does not serve on FlashInfer's class (``auto_keeps_flashinfer_class``). The
+    choice depends on the backend argument, the device and facts fixed per layer, never on the batch or the mask."""
     from . import cudnn as cudnn_class
 
     if kind != "ranges" and routes_to_cudnn(backend, float_workspace_buffer.device):

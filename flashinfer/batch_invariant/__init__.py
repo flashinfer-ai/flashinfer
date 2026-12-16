@@ -132,7 +132,6 @@ def _attention_fingerprint(
     use_token_head_sf: bool = False,
     device=None,
     dtype=None,
-    window_left: int = -1,
 ) -> str:
     """The attention class at ``head_dim`` under a mask mode and a KV cache format; ``causal=None`` is the causal class (the
     decode wrapper's ``is_causal=None``), never a truth value. ``custom_mask=True`` names the explicit-key-set class a
@@ -145,8 +144,8 @@ def _attention_fingerprint(
     # an architecture FlashInfer's class does not serve names cuDNN's class (``attention.cudnn``). Without it the receipt is
     # FlashInfer's class, independent of the machine: a caller that may run on such an architecture passes its device.
     # ``dtype`` is the Q / K / V / O dtype, which only cuDNN's class takes other than bf16
-    # ``window_left`` matters with ``custom_mask=True`` alone: on SM100 / SM103 a masked plan with a window runs FlashInfer's
-    # class (``auto_keeps_flashinfer_class``), as does a low-bit KV cache at head_dim 256 other than per-tensor fp8
+    # on SM100 / SM103 a low-bit KV cache at head_dim 256 other than per-tensor fp8 runs FlashInfer's class
+    # (``auto_keeps_flashinfer_class``)
     from ..attention.batch_invariant import cudnn as cudnn_class
     from ..attention.batch_invariant.wrappers import (
         _low_bit_kv_fmt,
@@ -163,7 +162,7 @@ def _attention_fingerprint(
             head_dim,
             _low_bit_kv_fmt(kv_dtype, use_token_head_sf),
             custom_mask,
-            window_left,
+            -1,
         )
     ):
         return cudnn_class.fingerprint(
@@ -1081,7 +1080,6 @@ CLASSES: Dict[str, ClassInfo] = {
             "use_token_head_sf",
             "device",
             "dtype",
-            "window_left",
         ),
         note=_PREFILL_CAUSAL_NOTE,
         waived=(("custom_mask", "causal"),),
@@ -1098,7 +1096,6 @@ CLASSES: Dict[str, ClassInfo] = {
             "use_token_head_sf",
             "device",
             "dtype",
-            "window_left",
         ),
         note=_PREFILL_CAUSAL_NOTE,
         waived=(("custom_mask", "causal"),),
@@ -1285,8 +1282,8 @@ def fingerprint(op: str, **dims) -> str:
     with a mask). The mask is data of that class, like the KV position of the causal one: one receipt covers every mask; a mask
     row whose visible keys (after the window) are a causal range gives the causal class's bits, and a row that sees every
     key of its request (an all-ones mask row with no window cutting it) the non-causal class's. With ``device`` on SM100 /
-    SM103, where ``backend="auto"`` runs cuDNN's class, ``custom_mask=True`` with ``window_left >= 0`` and a low-bit
-    ``kv_dtype`` at head_dim 256 other than per-tensor fp8 name FlashInfer's class, which those plans run.
+    SM103, where ``backend="auto"`` runs cuDNN's class, a low-bit ``kv_dtype`` at head_dim 256 other than per-tensor fp8
+    names FlashInfer's class, which every plan of such a layer runs.
     ``BatchPrefillWithCausalBidirectionalRangesWrapper`` takes ``head_dim`` alone (it has one mask mode) and names the ranged
     class (``attn-bf16-d<D>-br-*``): the same tiles, chunks, softmax step and merge over the causal keys united with the token's
     bidirectional key range. The ranges and the two windows are per-call inputs like the KV position; a token without a
