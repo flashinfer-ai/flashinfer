@@ -1869,11 +1869,11 @@ def test_custom_mask_with_window_matches_reference():
         assert torch.equal(lse1.view(torch.int32), lse[rows].view(torch.int32)), r
 
 
-@pytest.mark.parametrize("fmt", ["nvfp4", "e4m3th", "e5m2th"])
+@pytest.mark.parametrize("fmt", ["nvfp4", "e4m3th", "e5m2th", "e4m3", "e5m2"])
 def test_auto_d256_low_bit_kv_plans_on_flashinfer_class(fmt, real_routing, monkeypatch):
-    """SM100 / SM103: a layer with a low-bit KV cache at head_dim 256 other than per-tensor fp8, which cuDNN's class does
-    not serve, runs FlashInfer's class in every plan under ``backend="auto"``: prefill, chunked prefill and decode (single,
-    multi-token, reordered and alone) give the same bits, those of FlashInfer's class, under its receipt."""
+    """SM100 / SM103: a layer with any low-bit KV cache at head_dim 256, per-tensor fp8 included, runs FlashInfer's class
+    in every plan under ``backend="auto"``: prefill, chunked prefill and decode (single, multi-token, reordered and alone)
+    give the same bits, those of FlashInfer's class, under its receipt."""
     from flashinfer.attention.batch_invariant import wrappers
     from flashinfer.batch_invariant import fingerprint
 
@@ -1883,6 +1883,11 @@ def test_auto_d256_low_bit_kv_plans_on_flashinfer_class(fmt, real_routing, monke
         reqs, _ = _nvfp4_problem(d, dtype)
         sc = dict(k_scale=0.75, v_scale=1.25)
         kv = dict(kv_dtype=torch.uint8)
+    elif fmt in ("e4m3", "e5m2"):
+        kv_dtype = torch.float8_e4m3fn if fmt == "e4m3" else torch.float8_e5m2
+        reqs = _problem(d, dtype, kv_dtype=kv_dtype)
+        sc = dict(k_scale=0.75, v_scale=1.25)
+        kv = dict(kv_dtype=kv_dtype)
     else:
         kv_dtype = torch.float8_e4m3fn if fmt == "e4m3th" else torch.float8_e5m2
         reqs, _ = _th_problem(d, dtype, kv_dtype)
