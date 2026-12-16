@@ -75,7 +75,10 @@ class ColonelsRunner(MoERunner):
         self.shared_experts = config.experts.num_fused_shared_experts
         self.total_experts = self.local_experts + self.shared_experts
         self.top_k = routing.top_k + self.shared_experts
-        self._biased_sigmoid = routing.method == RoutingMethodType.DeepSeekV3
+        self._biased_sigmoid = routing.method in (
+            RoutingMethodType.DeepSeekV3,
+            RoutingMethodType.MiniMax2,
+        )
         self._route_scale = (
             routing.routed_scaling_factor
             if routing.routed_scaling_factor is not None

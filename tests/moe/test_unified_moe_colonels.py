@@ -328,16 +328,26 @@ def _check_logits_replay(tactic, m, dtype, enable_pdl, activation, intermediate)
     ],
 )
 def test_deepseek_single_group_logits(m, e, variant, dtype):
+    routing = RoutingConfig(e, 9, RoutingMethodType.DeepSeekV3, 1, 1, 2.5)
+    _check_sigmoid_bias_logits(m, variant, dtype, routing, ReLU2())
+
+
+@pytest.mark.parametrize("m,variant", [(5, "bf16_gemv"), (64, "bf16_sm100_persistent")])
+def test_minimax2_logits(m, variant):
+    routing = RoutingConfig(256, 10, RoutingMethodType.MiniMax2)
+    _check_sigmoid_bias_logits(m, variant, torch.float32, routing, SwiGLU())
+
+
+def _check_sigmoid_bias_logits(m, variant, dtype, routing, activation):
     if _arch() != 103:
         pytest.skip("Blackwell routing")
-    k = 9
+    e, k = routing.num_experts, routing.top_k
     tactic = ColonelsTactic(
         variant=variant,
         block_n=0 if "gmem" in variant else 64,
         stages=2 if variant == "bf16_gemv" else 1,
     )
-    layer, act, pack, _, _ = _case(tactic, ReLU2(), m=m, h=512, local=e, k=k)
-    routing = RoutingConfig(e, k, RoutingMethodType.DeepSeekV3, 1, 1, 2.5)
+    layer, act, pack, _, _ = _case(tactic, activation, m=m, h=512, local=e, k=k)
     layer = MoELayer(replace(layer.config, routing=routing))
     logits = torch.full((m, e), -8, device="cuda", dtype=dtype)
     # The bias promotes a low-scoring expert and displaces one of the top k.
@@ -368,7 +378,8 @@ def test_deepseek_single_group_logits(m, e, variant, dtype):
         probs = logits.float().sigmoid()
         ids = (probs + bias.float()).topk(k).indices
         w = probs.gather(1, ids)
-        w = (w * 2.5 / w.sum(-1, keepdim=True)).bfloat16().float()
+        scale = routing.routed_scaling_factor or 1.0
+        w = (w * scale / w.sum(-1, keepdim=True)).bfloat16().float()
         expected = layer(
             MoEActivationPack(act.hidden_states_q, None, ids.int(), w), pack
         )

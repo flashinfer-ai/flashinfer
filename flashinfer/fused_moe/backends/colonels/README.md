@@ -85,9 +85,10 @@ shared experts. Colonels always returns finalized output.
 On SM103, BF16 layers with all experts local accept `FromLogits` with
 contiguous BF16 or FP32 logits of shape `[tokens, num_experts]`.
 `Renormalize` and `RenormalizeNaive` compute softmax over the selected experts.
-Single-group `DeepSeekV3` also requires a contiguous BF16 or FP32
-`routing_bias` vector of length `num_experts`. Omit both group counts or set
-both to one. The router selects experts using `sigmoid(logits) + routing_bias`,
+`MiniMax2` and single-group `DeepSeekV3` require a contiguous BF16 or FP32
+`routing_bias` vector of length `num_experts` and support up to 1,024 experts.
+Omit both group counts or set both to one.
+The router selects experts using `sigmoid(logits) + routing_bias`,
 then normalizes the selected unbiased sigmoid scores and applies
 `routed_scaling_factor`. Leave the factor at one when scaling the output.
 TRT-LLM produces BF16 weights and the padded permutation together. GEMV
