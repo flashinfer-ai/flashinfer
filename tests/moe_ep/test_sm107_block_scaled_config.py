@@ -71,19 +71,21 @@ def _config(config_cls, **overrides):
 
 
 _CAPACITY_SCHEDULE_CONFIGS = (
-    (Sm107_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig, 128, "bf16"),
-    (Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig, 256, "bf16"),
-    (Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig, 256, "nvfp4"),
-    (Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig, 256, "mxfp8"),
+    (Sm107_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig, 128, "bf16", False),
+    (Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig, 256, "bf16", False),
+    (Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig, 256, "bf16", True),
+    (Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig, 256, "nvfp4", False),
+    (Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig, 256, "mxfp8", False),
 )
 
 
 @pytest.mark.parametrize(
-    ("config_cls", "tile_k", "combine_dtype"), _CAPACITY_SCHEDULE_CONFIGS
+    ("config_cls", "tile_k", "combine_dtype", "in_kernel_reduce"),
+    _CAPACITY_SCHEDULE_CONFIGS,
 )
 @pytest.mark.parametrize(("capacity", "tile_n"), [(128, 128), (2048, 256)])
 def test_inference_defaults_match_cache_miss(
-    monkeypatch, config_cls, tile_k, combine_dtype, capacity, tile_n
+    monkeypatch, config_cls, tile_k, combine_dtype, in_kernel_reduce, capacity, tile_n
 ):
     from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import knob_cache
 
@@ -91,17 +93,24 @@ def test_inference_defaults_match_cache_miss(
     monkeypatch.setattr(knob_cache, "lookup_knobs", lookup)
     bootstrap = BootstrapConfig(rank=0, world_size=4)
     fleet = FleetParams(16, capacity, 1024, tuning_live_tokens=32)
-    backend = create_mega_kernel(_config(config_cls, combine_dtype=combine_dtype))
+    options = {
+        "combine_dtype": combine_dtype,
+        "in_kernel_fc2_reduce": in_kernel_reduce,
+    }
+    backend = create_mega_kernel(_config(config_cls, **options))
     backend.bind_ep_bootstrap(bootstrap)
     config = backend._resolved_config(fleet)
     lookup.assert_not_called()
 
-    cache_backend = create_mega_kernel(
-        _config(config_cls, combine_dtype=combine_dtype, knobs="cache")
-    )
+    cache_backend = create_mega_kernel(_config(config_cls, knobs="cache", **options))
     cache_backend.bind_ep_bootstrap(bootstrap)
-    assert config == cache_backend._resolved_config(fleet)
+    # A cache miss selects separate reduction; omitted controls keep the
+    # configured reduction.
+    assert config == dataclasses.replace(
+        cache_backend._resolved_config(fleet), reduce_topk_in_kernel=in_kernel_reduce
+    )
     lookup.assert_called_once()
+    assert config.reduce_topk_in_kernel is in_kernel_reduce
 
     assert config.mma_tiler_mnk == (256, tile_n, tile_k)
     assert config.cluster_shape_mn == (4, 1)
@@ -129,7 +138,10 @@ def test_inference_defaults_match_cache_miss(
             {"batch_invariant": True},
         )
     ]
-    + [(Sm107_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig, {"combine_dtype": "nvfp4"})],
+    + [
+        (Sm107_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig, {"combine_dtype": "nvfp4"}),
+        (Sm107_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig, {"in_kernel_fc2_reduce": True}),
+    ],
 )
 def test_inference_preserves_manual_defaults(config_cls, overrides):
     backend = create_mega_kernel(_config(config_cls, **overrides))

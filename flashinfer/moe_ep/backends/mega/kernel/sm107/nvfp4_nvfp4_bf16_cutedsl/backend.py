@@ -274,7 +274,6 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
             and k.activation == "swiglu"
             and not k.batch_invariant
             and not k.combine_dedup
-            and not k.in_kernel_fc2_reduce
             and k.epilogue_warpgroups == 1
             and k.token_back_mode == "epi_warps"
             and k.token_in_flag_batch == 1
@@ -287,12 +286,15 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
         ):
             from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import default_knobs
 
-            return default_knobs(
+            knobs = default_knobs(
                 fleet_params.max_tokens_per_rank,
                 quant_kind="nvfp4",
                 kernel_variant=k.kernel_variant,
                 combine_dtype=k.combine_dtype,
             )
+            # The schedule selects separate reduction; keep the configured choice.
+            knobs["reduce_topk_in_kernel"] = k.in_kernel_fc2_reduce
+            return knobs
         return manual_defaults | self._configured_knobs(fleet_params)
 
     def _configured_knobs(self, fleet_params: FleetParams) -> dict:
