@@ -187,14 +187,7 @@ def test_shared_expert_accepts_every_variant(variant):
 
 @pytest.mark.parametrize(
     "knobs,message",
-    [
-        ({"mma_tiler_mnk": (256, 256, 128)}, "N64 or N128"),
-        ({"token_back_mode": "standalone_warps"}, "epi_warps"),
-        (
-            {"cluster_shape_mn": (4, 1), "fallback_cluster_shape_mn": (2, 1)},
-            "uniform clusters",
-        ),
-    ],
+    [({"token_back_mode": "standalone_warps"}, "epi_warps")],
 )
 def test_standard_shared_expert_rejects_unsupported_native_knobs(knobs, message):
     from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources import (
@@ -240,11 +233,15 @@ def test_standard_shared_expert_tuning_candidates_are_admissible():
         shared_expert=moe_ep.Sm100SharedExpertConfig(128),
     )
     candidates = sm100_standard_candidates(native)
-    assert candidates
+    # The fused layer searches the routed-only layer's whole space.
+    assert candidates == sm100_standard_candidates(
+        dataclasses.replace(native, shared_expert=None)
+    )
+    assert any(knobs["mma_tiler_mnk"][1] == 256 for knobs in candidates)
+    assert any(knobs["fallback_cluster_shape_mn"] == (2, 1) for knobs in candidates)
     for knobs in candidates:
-        assert knobs["mma_tiler_mnk"][1] in (64, 128)
         assert knobs["token_back_mode"] == "epi_warps"
-        assert knobs["fallback_cluster_shape_mn"] is None
+        dataclasses.replace(native, **knobs)
 
 
 @pytest.mark.parametrize("input_rows,scale_rows", [(1, 2), (2, 1)])
@@ -340,7 +337,14 @@ def _require_blackwell():
 
 
 def _run_shared_layer(
-    kind, quantize_input, variant, monkeypatch, corrupt=None, tune=False
+    kind,
+    quantize_input,
+    variant,
+    monkeypatch,
+    corrupt=None,
+    tune=False,
+    knobs=None,
+    rows=17,
 ):
     """Run the fused layer eagerly and under graph replay with masked routes.
 
@@ -355,6 +359,8 @@ def _run_shared_layer(
 
     With ``tune`` the configuration first goes through the startup search
     (``knobs="auto"``), and the checks run on a layer built from its winner.
+    ``knobs`` fixes the native launch instead, and ``rows`` sets the live rows
+    per rank.
     """
     from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe import sources as pkg
 
@@ -365,13 +371,13 @@ def _run_shared_layer(
     if world == 1:
         monkeypatch.setenv("MEGA_NO_DIST", "1")
     monkeypatch.setenv("FLASHINFER_MOE_EP_KNOB_CACHE", "off")
-    rows, experts, top_k, hidden, shared_intermediate = 17, 8 * world, 3, 384, 256
+    experts, top_k, hidden, shared_intermediate = 8 * world, 3, 384, 256
     intermediate = 256 if kind == "mxfp4_mxfp8" else 192
     options = dict(
         intermediate_size=intermediate,
         top_k=top_k,
         kernel_variant=variant,
-        knobs="auto" if tune else None,
+        knobs="auto" if tune else knobs,
         shared_expert=moe_ep.Sm100SharedExpertConfig(shared_intermediate),
     )
     if kind == "nvfp4":
@@ -430,7 +436,9 @@ def _run_shared_layer(
         return moe_ep.MoEEpLayer(
             moe_ep.BootstrapConfig(world_size=world, rank=rank),
             moe_ep.FleetParams(
-                num_experts=experts, max_tokens_per_rank=129, token_hidden_size=hidden
+                num_experts=experts,
+                max_tokens_per_rank=max(129, rows),
+                token_hidden_size=hidden,
             ),
             weights,
             backend=moe_ep.MegaConfig(megakernel=config, quantize_input=quantize_input),
@@ -514,6 +522,70 @@ def test_shared_expert_layer(kind, quantize_input, variant, monkeypatch):
     _require_blackwell()
     # The bound is nonzero because FP32 summation order differs.
     assert _run_shared_layer(kind, quantize_input, variant, monkeypatch) < 1e-3
+
+
+_WIDE_STANDARD_KNOBS = {
+    "n256-mixed": dict(
+        mma_tiler_mnk=(256, 256, 128),
+        cluster_shape_mn=(4, 1),
+        fallback_cluster_shape_mn=(2, 1),
+        schedule_policy=("phase_interleave", None),
+        work_id_mode="atomic_counter",
+        fc2_use_bulk=True,
+        fc2_tma_stages=2,
+    ),
+    "n256-uniform": dict(
+        mma_tiler_mnk=(256, 256, 128),
+        cluster_shape_mn=(2, 1),
+        schedule_policy=("grouped", None),
+        work_id_mode="grid_stride",
+    ),
+    "n128-mixed": dict(
+        mma_tiler_mnk=(256, 128, 128),
+        cluster_shape_mn=(4, 1),
+        fallback_cluster_shape_mn=(2, 1),
+        schedule_policy=("phase_interleave", None),
+        work_id_mode="atomic_counter",
+    ),
+}
+
+
+@pytest.mark.arch_blackwell
+@pytest.mark.parametrize("launch", sorted(_WIDE_STANDARD_KNOBS))
+@pytest.mark.parametrize("kind", ["nvfp4", "mxfp4_mxfp8", "mxfp8_e4m3", "mxfp8_e5m2"])
+@pytest.mark.parametrize("rows", [17, 733])
+def test_standard_shared_expert_wide_launch(kind, launch, rows, monkeypatch):
+    """Standard fuses the shared FFN at N256 and under preferred and fallback clusters.
+
+    733 rows give every routed expert and the shared expert full and partial
+    N256 tiles, so both accumulator stages and every subtile order are read.
+    """
+    _require_blackwell()
+    knobs = dict(_WIDE_STANDARD_KNOBS[launch], token_back_mode="epi_warps")
+    error = _run_shared_layer(
+        kind, True, "inference", monkeypatch, knobs=knobs, rows=rows
+    )
+    assert error < 1e-3
+
+
+@pytest.mark.arch_blackwell
+@pytest.mark.parametrize("launch", ["n256-mixed", "n256-uniform"])
+def test_standard_shared_expert_wide_launch_detects_wrong_shared_weight(
+    launch, monkeypatch
+):
+    """The N256 launches fail the reference when a shared weight is one percent off."""
+    _require_blackwell()
+    knobs = dict(_WIDE_STANDARD_KNOBS[launch], token_back_mode="epi_warps")
+    error = _run_shared_layer(
+        "mxfp8_e4m3",
+        True,
+        "inference",
+        monkeypatch,
+        corrupt="w2",
+        knobs=knobs,
+        rows=733,
+    )
+    assert error > 1e-3
 
 
 @pytest.mark.arch_blackwell

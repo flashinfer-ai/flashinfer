@@ -389,11 +389,7 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
         if kind == "nvfp4" and knobs.get("mma_tiler_mnk") == (256, 256, 256):
             knobs["mma_tiler_mnk"] = (256, 256, 128)
         if k.shared_expert is not None:
-            # The fused shared tiles need a non-overlapping N64 or N128 tile
-            # and the epilogue token-return path.
-            m, n, reduction = knobs.get("mma_tiler_mnk", (256, 128, 128))
-            if n == 256:
-                knobs["mma_tiler_mnk"] = (m, 128, reduction)
+            # The fused shared tiles return through the epilogue warps.
             knobs["token_back_mode"] = "epi_warps"
             knobs.pop("token_back_by_dispatch", None)
         if isinstance(k.knobs, dict) and not native:

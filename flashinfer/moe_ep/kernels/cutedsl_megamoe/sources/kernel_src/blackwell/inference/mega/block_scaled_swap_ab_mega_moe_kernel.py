@@ -75,11 +75,19 @@ class _StandardSharedEpilogue(SharedGatedActEpilogue):
     """The shared-capable epilogue under Standard's FC2, which loads whole scale-factor atoms."""
 
     pad_fc1_scale_factors = True
+    supports_overlapping_accumulator = True
+
+
+class _StandardSharedTargetEpilogue(SharedGatedActEpilogue):
+    """The shared target's epilogue; it follows the routed epilogue through N256's overlapping stages."""
+
+    supports_overlapping_accumulator = True
 
 
 class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
     """Compose pull dispatch, persistent FC12, token-back, and reduction."""
 
+    shared_target_epilogue_class = _StandardSharedTargetEpilogue
     fc1_output_region: ClassVar[str] = "blackwell.mega_moe.fc1_output"
     fc1_output_sf_region: ClassVar[str] = "blackwell.mega_moe.fc1_output_sf"
     fc1_done_counter_region: ClassVar[str] = "blackwell.mega_moe.fc1_done_counter"
@@ -321,8 +329,6 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
                     "Shared expert requires single-domain, non-BI Standard with separate BF16 reduction, "
                     "epi_warps, and no dedup or per-token FC1 scale."
                 )
-            if self.mixed_cga_config.is_mixed or self.mma_tiler_mnk[1] == 256:
-                raise ValueError("Shared expert requires uniform clusters and a non-overlapping N64 or N128 tile.")
         self._validate_geometry()
         self._resolve_schedule_hint()
         mma_cta_count = 2 if self.use_2cta_instrs else 1

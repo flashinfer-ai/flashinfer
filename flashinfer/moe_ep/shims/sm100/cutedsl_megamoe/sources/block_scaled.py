@@ -347,8 +347,9 @@ class BlockScaledMoeConfig:
         if (
             self.shared_expert is not None
             and self.fallback_cluster_shape_mn is not None
+            and self.kernel_variant != "inference"
         ):
-            raise ValueError("Shared fusion requires uniform clusters.")
+            raise ValueError("GenPhase shared fusion requires uniform clusters.")
         if self.token_padding_block % 64 != 0:
             raise ValueError("token_padding_block must be a multiple of 64.")
         if self.sf_padding_block % 128 != 0:

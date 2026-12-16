@@ -962,6 +962,9 @@ class SwapABGatedActEpilogue(KernelComponent):
     # Standard's FC2 reads whole scale-factor atoms of the routed FC1 output, so a Standard kernel
     # that runs this epilogue sets this to initialize the padding of a partial last atom.
     pad_fc1_scale_factors: ClassVar[bool] = False
+    # SM100 N256 keeps two accumulator stages that overlap by the scale-factor columns. An epilogue that sets this
+    # reads the overlapped subtile first and releases the accumulator before the rest of the tile.
+    supports_overlapping_accumulator: ClassVar[bool] = False
 
     # Default for subclasses with their own __init__ (local_mega): the plain combine plane. The
     # gen-phase kernel opts into the bit-inverted, self-validating plane through impl_desc.
@@ -1141,9 +1144,19 @@ class SwapABGatedActEpilogue(KernelComponent):
         self.num_tmem_alloc_cols = tmem_plan.allocation_columns
         self.num_accumulator_stages = tmem_plan.accumulator_stage_count
         self.num_accumulator_pipeline_stages = tmem_plan.accumulator_pipeline_stages
-        if tmem_plan.accumulator_stage_stride_columns != tmem_plan.accumulator_stage_columns:
-            raise ValueError("Rubin MegaMoE does not support overlapping accumulator stages.")
-        if tmem_plan.accumulator_pipeline_stages != tmem_plan.accumulator_stage_count:
+        self.overlapping_accum = tmem_plan.accumulator_stage_stride_columns != tmem_plan.accumulator_stage_columns
+        if self.overlapping_accum:
+            overlap_columns = tmem_plan.accumulator_stage_columns - tmem_plan.accumulator_stage_stride_columns
+            if (
+                not self.supports_overlapping_accumulator
+                or tmem_plan.accumulator_stage_count != 2
+                or tmem_plan.accumulator_pipeline_stages != 1
+                or not 0 < overlap_columns <= self._EpilogueTokenTileSize
+                or self.cta_tile_n < 4 * self._EpilogueTokenTileSize
+                or impl_desc.get("epilogue_warpgroups", 1) != 1
+            ):
+                raise ValueError("Rubin MegaMoE does not support overlapping accumulator stages.")
+        elif tmem_plan.accumulator_pipeline_stages != tmem_plan.accumulator_stage_count:
             raise ValueError("Rubin MegaMoE requires one pipeline stage per disjoint accumulator stage.")
         self.num_accumulator_tmem_cols = tmem_plan.accumulator_columns
         self.accumulator_shape = (self.cta_tile_m, self.cta_tile_n, tmem_plan.accumulator_stage_count)
@@ -1540,8 +1553,14 @@ class SwapABGatedActEpilogue(KernelComponent):
         )
 
         routed_ready = cutlass.Int32(0)
+        # Overlapping stages alternate by pipeline phase. Stage 0 shares its last subtile with stage 1's first, so
+        # the turn parity selects which subtile is read before the accumulator is released.
+        is_odd_turn = cutlass.Int32(1)
         while work_tile_info.is_valid_tile:
-            tmem_acc_current = tmem_acc[None, None, acc_consumer_state.index]
+            if cutlass.const_expr(self.overlapping_accum):
+                tmem_acc_current = tmem_acc[None, None, acc_consumer_state.phase]
+            else:
+                tmem_acc_current = tmem_acc[None, None, acc_consumer_state.index]
             cur_phase = work_tile_info.phase
             if cutlass.const_expr(routed_ready_flag is not None):
                 if routed_ready == cutlass.Int32(0):
@@ -1561,6 +1580,7 @@ class SwapABGatedActEpilogue(KernelComponent):
                     tmem_acc_tensor=tmem_acc_current,
                     acc_pipeline=acc_pipeline,
                     acc_consumer_state=acc_consumer_state,
+                    is_odd_turn=is_odd_turn,
                 )
             else:
                 fc2_epi(
@@ -1568,11 +1588,14 @@ class SwapABGatedActEpilogue(KernelComponent):
                     tmem_acc_tensor=tmem_acc_current,
                     acc_pipeline=acc_pipeline,
                     acc_consumer_state=acc_consumer_state,
+                    is_odd_turn=is_odd_turn,
                 )
             prev_work_tile_info = work_tile_info
             prev_is_fc1 = is_fc1
 
             acc_consumer_state.advance()
+            if cutlass.const_expr(self.overlapping_accum):
+                is_odd_turn = cutlass.Int32(1) - is_odd_turn
 
             # Shared FC1 publishes before the fetch: other CTAs' shared FC2 tiles wait on it.
             publish_before_fetch = False
@@ -1783,6 +1806,7 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
         tmem_acc_tensor: cute.Tensor,  # (cta_tile_m, cta_tile_n)
         acc_pipeline,
         acc_consumer_state,
+        is_odd_turn=None,
     ):
         is_shared = None
         if cutlass.const_expr(self.shared_target is not None):
@@ -1799,7 +1823,33 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
         acc_pipeline.consumer_wait(acc_consumer_state)
         valid_tokens = work_tile_info.valid_tokens_in_cta_tile
 
-        for subtile_idx in cutlass.range(self.subtile_cnt, unroll=1):
+        # Overlapping stages: read the subtile the next tile's accumulator overwrites, release, then read a second
+        # subtile whose columns serve as the transpose workspace of both.
+        unroll_tile_cnt = 2 if cutlass.const_expr(self.overlapping_accum) else 0
+        if cutlass.const_expr(unroll_tile_cnt > 0):
+            subtile_idx_first = (cutlass.Int32(self.subtile_cnt) - is_odd_turn) % cutlass.Int32(self.subtile_cnt)
+            subtile_idx_second = (cutlass.Int32(self.subtile_cnt + 1) - is_odd_turn) % cutlass.Int32(self.subtile_cnt)
+            preload_first = self._load_subtile_raw_acc(tmem_acc_tensor_tiled_by_epi_tile[None, None, subtile_idx_first])
+            cute.arch.fence_view_async_tmem_load()
+            acc_pipeline.consumer_release(acc_consumer_state)
+            workspace_subtile = tmem_acc_tensor_tiled_by_epi_tile[None, None, subtile_idx_second]
+            preload_second = self._load_subtile_raw_acc(workspace_subtile)
+            preload_pair = (preload_first, preload_second)
+            subtile_idx_pair = (subtile_idx_first, subtile_idx_second)
+            for i in cutlass.range_constexpr(unroll_tile_cnt):
+                if subtile_idx_pair[i] * cutlass.Int32(self._EpilogueTokenTileSize) < valid_tokens:
+                    self._whole_subtile(
+                        work_tile_info, subtile_idx_pair[i], workspace_subtile, alpha_val, norm_const, is_shared,
+                        same_kind, preload_pair[i],
+                    )
+
+        for loop_idx in cutlass.range(self.subtile_cnt - unroll_tile_cnt, unroll=1):
+            if cutlass.const_expr(self.overlapping_accum):
+                subtile_idx = (
+                    cutlass.Int32(loop_idx + unroll_tile_cnt + self.subtile_cnt) - is_odd_turn
+                ) % cutlass.Int32(self.subtile_cnt)
+            else:
+                subtile_idx = loop_idx
             if subtile_idx * cutlass.Int32(self._EpilogueTokenTileSize) < valid_tokens:
                 tmem_subtile_tensor = tmem_acc_tensor_tiled_by_epi_tile[None, None, subtile_idx]
                 if cutlass.const_expr(self.fc1_splits_token_halves):
@@ -1825,8 +1875,9 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
                         work_tile_info, subtile_idx, tmem_subtile_tensor, alpha_val, norm_const, is_shared, same_kind
                     )
 
-        cute.arch.fence_view_async_tmem_load()
-        acc_pipeline.consumer_release(acc_consumer_state)
+        if cutlass.const_expr(not self.overlapping_accum):
+            cute.arch.fence_view_async_tmem_load()
+            acc_pipeline.consumer_release(acc_consumer_state)
 
     @cute.jit
     def _whole_subtile(
@@ -1838,11 +1889,13 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
         norm_const: Optional[cutlass.Float32],
         is_shared,
         same_kind: cutlass.Constexpr,
+        preload_acc=None,
     ):
         """Activate, quantize and store one 64-token subtile; a shared tile of another kind stores through the shared
-        target."""
+        target. With ``preload_acc`` the accumulators are already in registers and ``tmem_subtile_tensor`` is only
+        the transpose workspace."""
         topk_scores = self._preload_topk_scores(work_tile_info, subtile_idx, is_shared)
-        two_token = self._subtile_activation(tmem_subtile_tensor, alpha_val)
+        two_token = self._subtile_activation(tmem_subtile_tensor, alpha_val, preload_acc)
         if cutlass.const_expr(same_kind):
             self._subtile_store(work_tile_info, subtile_idx, two_token, topk_scores, norm_const, is_shared)
         else:
@@ -1908,20 +1961,8 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
         return (score_0, score_1)
 
     @cute.jit
-    def _subtile_activation(
-        self,
-        # (intermedaite_gateup_tile, token_subtile), fundamentally (epi_tile_m, epi_tile_n)
-        tmem_subtile_tensor: cute.Tensor,
-        alpha_val: Optional[cutlass.Float32],
-    ):
-        """TMEM accumulators -> gated activation, transposed to (token, intermediate_16) per lane for two tokens."""
-        # Mapping of the transposed accumulator for orthodox NVFP4 output:
-        # (epi_tid, val_id) -> (token_idx, intermediate_down_idx)
-        # token_idx = epi_tid % 32 + val_id // 16 * 32
-        # intermediate_down_idx = val_id % 16 + epi_tid // 32 * 16
-        # Each thread holds (intermediate_down_16, token_2):(1, 16)
-
-        # Step 0: load tmem
+    def _load_subtile_raw_acc(self, tmem_subtile_tensor: cute.Tensor):
+        """Load one subtile's raw accumulators: (gate, up) of tokens 0..31, then (gate, up) of tokens 32..63."""
         gate_token_0_32 = cute.make_rmem_tensor((16,), cutlass.Float32)
         up_token_0_32 = cute.make_rmem_tensor((16,), cutlass.Float32)
         gate_token_32_64 = cute.make_rmem_tensor((16,), cutlass.Float32)
@@ -1955,6 +1996,30 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
             wrap_into_copy_standard_layout(tmem_subtile_tensor_in_first_load_view[None, 3]),
             wrap_into_copy_standard_layout(up_token_32_64),
         )
+        return (gate_token_0_32, up_token_0_32, gate_token_32_64, up_token_32_64)
+
+    @cute.jit
+    def _subtile_activation(
+        self,
+        # (intermedaite_gateup_tile, token_subtile), fundamentally (epi_tile_m, epi_tile_n)
+        tmem_subtile_tensor: cute.Tensor,
+        alpha_val: Optional[cutlass.Float32],
+        preload_acc=None,
+    ):
+        """TMEM accumulators -> gated activation, transposed to (token, intermediate_16) per lane for two tokens."""
+        # Mapping of the transposed accumulator for orthodox NVFP4 output:
+        # (epi_tid, val_id) -> (token_idx, intermediate_down_idx)
+        # token_idx = epi_tid % 32 + val_id // 16 * 32
+        # intermediate_down_idx = val_id % 16 + epi_tid // 32 * 16
+        # Each thread holds (intermediate_down_16, token_2):(1, 16)
+
+        # Step 0: load tmem, unless the caller already did; the transposes below use tmem_subtile_tensor as workspace.
+        if cutlass.const_expr(preload_acc is None):
+            gate_token_0_32, up_token_0_32, gate_token_32_64, up_token_32_64 = self._load_subtile_raw_acc(
+                tmem_subtile_tensor
+            )
+        else:
+            gate_token_0_32, up_token_0_32, gate_token_32_64, up_token_32_64 = preload_acc
 
         # Step 1: perform swiglu on the first part, interleave with the second's 32x32 tmem transpose.
         token_0_32_pre_quant_pre_trans = self.alpha_swiglu_clamp(gate_token_0_32, up_token_0_32, alpha_val)
@@ -2744,21 +2809,35 @@ class SwapABFc2Epilogue(_ImmutableAfterInit):
 
     @cute.jit
     def __call__(
-        self, work_tile_info: SwapAbFc12WorkTileInfo, tmem_acc_tensor: cute.Tensor, acc_pipeline, acc_consumer_state
+        self,
+        work_tile_info: SwapAbFc12WorkTileInfo,
+        tmem_acc_tensor: cute.Tensor,
+        acc_pipeline,
+        acc_consumer_state,
+        is_odd_turn=None,
     ):
         if cutlass.const_expr(self.shared_target is None):
-            self._run_tile(work_tile_info, tmem_acc_tensor, acc_pipeline, acc_consumer_state)
+            self._run_tile(work_tile_info, tmem_acc_tensor, acc_pipeline, acc_consumer_state, is_odd_turn)
         else:
             if work_tile_info.phase == cutlass.Int32(BlockPhase.SharedLinear2):
-                self.shared_target._run_tile(work_tile_info, tmem_acc_tensor, acc_pipeline, acc_consumer_state)
+                self.shared_target._run_tile(
+                    work_tile_info, tmem_acc_tensor, acc_pipeline, acc_consumer_state, is_odd_turn
+                )
             else:
-                self._run_tile(work_tile_info, tmem_acc_tensor, acc_pipeline, acc_consumer_state)
-        cute.arch.fence_view_async_tmem_load()
-        acc_pipeline.consumer_release(acc_consumer_state)
+                self._run_tile(work_tile_info, tmem_acc_tensor, acc_pipeline, acc_consumer_state, is_odd_turn)
+        # Overlapping stages release inside _run_tile, right after the overlapped subtile is in registers.
+        if cutlass.const_expr(not self.overlapping_accum):
+            cute.arch.fence_view_async_tmem_load()
+            acc_pipeline.consumer_release(acc_consumer_state)
 
     @cute.jit
     def _run_tile(
-        self, work_tile_info: SwapAbFc12WorkTileInfo, tmem_acc_tensor: cute.Tensor, acc_pipeline, acc_consumer_state
+        self,
+        work_tile_info: SwapAbFc12WorkTileInfo,
+        tmem_acc_tensor: cute.Tensor,
+        acc_pipeline,
+        acc_consumer_state,
+        is_odd_turn=None,
     ):
         """Store one accumulator tile through this target's router and process pipeline."""
         # subtile-irrelevant hoist: fc2 alpha scales raw fc2 accumulators before f2fp.
@@ -2779,11 +2858,26 @@ class SwapABFc2Epilogue(_ImmutableAfterInit):
         acc_pipeline.consumer_wait(acc_consumer_state, acc_ready)
         valid_tokens = work_tile_info.valid_tokens_in_cta_tile
 
-        for subtile_idx in cutlass.range(self.subtile_cnt, unroll=1):
-            if subtile_idx * cutlass.Int32(self._EpilogueTokenTileSize) < valid_tokens:
-                if cutlass.const_expr(self.two_epilogue_warpgroups and self.fc2_use_tma):
-                    # The local TMA store (the shared expert's FC2) goes by subtile parity: warpgroup g takes s % 2 == g.
-                    if subtile_idx % cutlass.Int32(2) == self.warpgroup_idx:
+        if cutlass.const_expr(self.overlapping_accum):
+            self._run_tile_overlapping(
+                work_tile_info, tmem_acc_tensor_tiled_by_epi_tile, acc_pipeline, acc_consumer_state, is_odd_turn,
+                fc2_output_router, alpha_val,
+            )
+        else:
+            for subtile_idx in cutlass.range(self.subtile_cnt, unroll=1):
+                if subtile_idx * cutlass.Int32(self._EpilogueTokenTileSize) < valid_tokens:
+                    if cutlass.const_expr(self.two_epilogue_warpgroups and self.fc2_use_tma):
+                        # The local TMA store (the shared expert's FC2) goes by subtile parity: warpgroup g takes s % 2 == g.
+                        if subtile_idx % cutlass.Int32(2) == self.warpgroup_idx:
+                            self.run_subtile(
+                                work_tile_info=work_tile_info,
+                                epilogue_iter_idx=subtile_idx,
+                                subtile_idx=subtile_idx,
+                                tmem_subtile_tensor=tmem_acc_tensor_tiled_by_epi_tile[None, None, subtile_idx],
+                                fc2_output_router=fc2_output_router,
+                                alpha_val=alpha_val,
+                            )
+                    else:
                         self.run_subtile(
                             work_tile_info=work_tile_info,
                             epilogue_iter_idx=subtile_idx,
@@ -2792,15 +2886,71 @@ class SwapABFc2Epilogue(_ImmutableAfterInit):
                             fc2_output_router=fc2_output_router,
                             alpha_val=alpha_val,
                         )
-                else:
+
+    @cute.jit
+    def _run_tile_overlapping(
+        self,
+        work_tile_info: SwapAbFc12WorkTileInfo,
+        tmem_acc_tensor_tiled_by_epi_tile: cute.Tensor,
+        acc_pipeline,
+        acc_consumer_state,
+        is_odd_turn: cutlass.Int32,
+        fc2_output_router: "Fc2OutputRouter",
+        alpha_val: Optional[cutlass.Float32],
+    ):
+        """Subtile loop for overlapping accumulator stages: the subtile the next tile overwrites is read first and
+        the accumulator is released as soon as it is in registers. ``epilogue_iter_idx`` is the visiting order, which
+        selects the staging stage; ``subtile_idx`` is the token position."""
+        valid_tokens = work_tile_info.valid_tokens_in_cta_tile
+        # A reorder that goes through TMEM needs columns this tile still owns after the release: preload a second
+        # subtile and use its columns as the workspace of both.
+        needs_workspace = self.process_pipeline.post_f2fp_reorder is not post_f2fp_reorder_identity
+        unroll_tile_cnt = 2 if cutlass.const_expr(needs_workspace) else 0
+        if cutlass.const_expr(unroll_tile_cnt > 0):
+            subtile_idx_first = (cutlass.Int32(self.subtile_cnt) - is_odd_turn) % cutlass.Int32(self.subtile_cnt)
+            subtile_idx_second = (cutlass.Int32(self.subtile_cnt + 1) - is_odd_turn) % cutlass.Int32(self.subtile_cnt)
+            preload_first = self.process_pipeline.tmem_acc_load(
+                tmem_subtile_tensor=tmem_acc_tensor_tiled_by_epi_tile[None, None, subtile_idx_first], epi=self
+            )
+            cute.arch.fence_view_async_tmem_load()
+            acc_pipeline.consumer_release(acc_consumer_state)
+            workspace_subtile = tmem_acc_tensor_tiled_by_epi_tile[None, None, subtile_idx_second]
+            preload_second = self.process_pipeline.tmem_acc_load(tmem_subtile_tensor=workspace_subtile, epi=self)
+            preload_pair = (preload_first, preload_second)
+            subtile_idx_pair = (subtile_idx_first, subtile_idx_second)
+            for i in cutlass.range_constexpr(unroll_tile_cnt):
+                if subtile_idx_pair[i] * cutlass.Int32(self._EpilogueTokenTileSize) < valid_tokens:
                     self.run_subtile(
                         work_tile_info=work_tile_info,
-                        epilogue_iter_idx=subtile_idx,
-                        subtile_idx=subtile_idx,
-                        tmem_subtile_tensor=tmem_acc_tensor_tiled_by_epi_tile[None, None, subtile_idx],
+                        epilogue_iter_idx=cutlass.Int32(i),
+                        subtile_idx=subtile_idx_pair[i],
+                        tmem_subtile_tensor=workspace_subtile,
                         fc2_output_router=fc2_output_router,
                         alpha_val=alpha_val,
+                        preload_acc=preload_pair[i],
                     )
+
+        # Without a preload the first visited subtile releases right after its load, valid or not.
+        release_pending = cutlass.Int32(1 if cutlass.const_expr(unroll_tile_cnt == 0) else 0)
+        for loop_idx in cutlass.range(self.subtile_cnt - unroll_tile_cnt, unroll=1):
+            order_idx = loop_idx + unroll_tile_cnt
+            subtile_idx = (cutlass.Int32(order_idx + self.subtile_cnt) - is_odd_turn) % cutlass.Int32(self.subtile_cnt)
+            if subtile_idx * cutlass.Int32(self._EpilogueTokenTileSize) < valid_tokens:
+                self.run_subtile(
+                    work_tile_info=work_tile_info,
+                    epilogue_iter_idx=order_idx,
+                    subtile_idx=subtile_idx,
+                    tmem_subtile_tensor=tmem_acc_tensor_tiled_by_epi_tile[None, None, subtile_idx],
+                    fc2_output_router=fc2_output_router,
+                    alpha_val=alpha_val,
+                    release_after_load=release_pending,
+                    acc_pipeline=acc_pipeline,
+                    acc_consumer_state=acc_consumer_state,
+                )
+                release_pending = cutlass.Int32(0)
+        if release_pending == cutlass.Int32(1):
+            cute.arch.fence_view_async_tmem_load()
+            acc_pipeline.consumer_release(acc_consumer_state)
 
     @cute.jit
     def run_subtile(
@@ -2812,6 +2962,10 @@ class SwapABFc2Epilogue(_ImmutableAfterInit):
         tmem_subtile_tensor: cute.Tensor,
         fc2_output_router: "Fc2OutputRouter",
         alpha_val: Optional[cutlass.Float32],
+        preload_acc=None,
+        release_after_load=None,
+        acc_pipeline=None,
+        acc_consumer_state=None,
     ):
         process_pipeline = self.process_pipeline
         token_scores = None
@@ -2847,7 +3001,14 @@ class SwapABFc2Epilogue(_ImmutableAfterInit):
                 for score_idx in cutlass.range_constexpr(score_count):
                     token_scores[score_idx] = fc2_score_tensor[score_token_base + score_idx]
         iket.range_push("fc2.tmem_load")
-        loaded = process_pipeline.tmem_acc_load(tmem_subtile_tensor=tmem_subtile_tensor, epi=self)
+        if cutlass.const_expr(preload_acc is None):
+            loaded = process_pipeline.tmem_acc_load(tmem_subtile_tensor=tmem_subtile_tensor, epi=self)
+            if cutlass.const_expr(release_after_load is not None):
+                if release_after_load == cutlass.Int32(1):
+                    cute.arch.fence_view_async_tmem_load()
+                    acc_pipeline.consumer_release(acc_consumer_state)
+        else:
+            loaded = preload_acc
         iket.range_pop()
 
         iket.range_push("fc2.f2fp_reorder")

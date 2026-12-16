@@ -276,5 +276,16 @@ readiness, tile loads, and final reduction in the Standard
 Standard FC2 loads whole four-block scale-factor atoms of the routed FC1
 output, so the shared Standard build has this epilogue initialize the padding
 when the routed intermediate size is not a multiple of four blocks. GenPhase
-builds leave it off. Verify both the shared and routed-only kernels before
-updating their manifest hashes.
+builds leave it off.
+
+The shared Standard build also runs at N256, where SM100 keeps two accumulator
+stages that overlap by the scale-factor columns, and under preferred and
+fallback clusters. Retain `supports_overlapping_accumulator` in the same
+epilogue file with the subtile order, early accumulator release and preloaded
+transpose workspace it selects in the FC1 and FC2 tile loops; the merge of
+the routed and shared overlapping TMEM plans and `shared_target_epilogue_class`
+in `sources/kernel_src/blackwell/inference/genphase/shared_expert_helper.py`;
+and the preferred and fallback shared token atoms in the Standard mainloop's
+`run_tma_b`. Epilogues that leave the flag off, GenPhase included, compile the
+previous loops. Verify both the shared and routed-only kernels before updating
+their manifest hashes.

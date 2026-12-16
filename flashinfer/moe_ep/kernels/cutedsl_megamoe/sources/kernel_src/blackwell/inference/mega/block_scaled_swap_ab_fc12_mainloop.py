@@ -1157,10 +1157,22 @@ class BlockScaledSwapAbFc12Mainloop(SharedKindMainloopMixin, KernelComponent):
         thread_mma_sfb = self.tiled_mma_sfb.get_slice(self.mma_cta_index)
 
         if cutlass.const_expr(shared_tma_params is not None):
-            shared_fc1_b_exec = make_executable_tma_atom(shared_tma_params[5])
-            shared_fc1_sfb_exec = make_executable_tma_atom(shared_tma_params[7])
-            shared_fc2_b_exec = make_executable_tma_atom(shared_tma_params[13])
-            shared_fc2_sfb_exec = make_executable_tma_atom(shared_tma_params[15])
+            # Same rule as the routed token legs: partition with the preferred atom, issue with the launched one.
+            shared_fc1_b_exec = _make_executable_tma_atom_for_cluster(shared_tma_params[5], self.is_fallback_cluster)
+            shared_fc1_sfb_exec = _make_executable_tma_atom_for_cluster(shared_tma_params[7], self.is_fallback_cluster)
+            shared_fc2_b_exec = _make_executable_tma_atom_for_cluster(shared_tma_params[13], self.is_fallback_cluster)
+            shared_fc2_sfb_exec = _make_executable_tma_atom_for_cluster(
+                shared_tma_params[15], self.is_fallback_cluster
+            )
+            shared_fc1_b_partition = shared_tma_params[5]
+            shared_fc1_sfb_partition = shared_tma_params[7]
+            shared_fc2_b_partition = shared_tma_params[13]
+            shared_fc2_sfb_partition = shared_tma_params[15]
+            if cutlass.const_expr(isinstance(shared_tma_params[5], tuple)):
+                shared_fc1_b_partition = shared_tma_params[5][0]
+                shared_fc1_sfb_partition = shared_tma_params[7][0]
+                shared_fc2_b_partition = shared_tma_params[13][0]
+                shared_fc2_sfb_partition = shared_tma_params[15][0]
             shared_expected_tx = (
                 Int32(self.shared_token_tx_count) if cutlass.const_expr(self.heterogeneous_shared) else None
             )
@@ -1182,8 +1194,8 @@ class BlockScaledSwapAbFc12Mainloop(SharedKindMainloopMixin, KernelComponent):
                         ab_pipeline_state = self._issue_tma_b_tile(
                             self.shared_tiled_mma, self.shared_tiled_mma_sfb, self.shared_mma_tiler_mnk,
                             self.shared_mma_tiler_sfb,
-                            shared_tma_params[5], shared_fc1_b_exec, shared_tma_params[4],
-                            shared_tma_params[7], shared_fc1_sfb_exec, shared_tma_params[6],
+                            shared_fc1_b_partition, shared_fc1_b_exec, shared_tma_params[4],
+                            shared_fc1_sfb_partition, shared_fc1_sfb_exec, shared_tma_params[6],
                             self.shared_b_smem_tensor, self.shared_sfb_smem_tensor, shared_kernel_extension,
                             work_tile, self.shared_fc1_k_tile_count, shared_b_layouts,
                             ab_pipeline, ab_pipeline_state, shared_expected_tx,
@@ -1198,8 +1210,8 @@ class BlockScaledSwapAbFc12Mainloop(SharedKindMainloopMixin, KernelComponent):
                         ab_pipeline_state = self._issue_tma_b_tile(
                             self.shared_tiled_mma, self.shared_tiled_mma_sfb, self.shared_mma_tiler_mnk,
                             self.shared_mma_tiler_sfb,
-                            shared_tma_params[13], shared_fc2_b_exec, shared_tma_params[12],
-                            shared_tma_params[15], shared_fc2_sfb_exec, shared_tma_params[14],
+                            shared_fc2_b_partition, shared_fc2_b_exec, shared_tma_params[12],
+                            shared_fc2_sfb_partition, shared_fc2_sfb_exec, shared_tma_params[14],
                             self.shared_b_smem_tensor, self.shared_sfb_smem_tensor, shared_kernel_extension,
                             work_tile, self.shared_fc2_k_tile_count, shared_b_layouts,
                             ab_pipeline, ab_pipeline_state, shared_expected_tx,

@@ -1054,12 +1054,13 @@ feed both branches. With prequantized routed activations in a different
 format, supply BF16 `MoEEpTensors.shared_hidden_states` or matching
 MXFP8 data with row-major E8M0 `shared_scales`.
 
-Fusion is opt-in and requires one NVLink domain, uniform clusters, default
-SwiGLU constants, separate BF16 reduction, and 128-aligned hidden and shared
-intermediate dimensions. Standard inference additionally uses N64 or N128
-tiles and the epilogue token-return path; its default and tuning candidates
-are restricted accordingly. GenPhase keeps its 1024-row capacity limit and
-grouped or phase-interleave schedules.
+Fusion is opt-in and requires one NVLink domain, default SwiGLU constants,
+separate BF16 reduction, and 128-aligned hidden and shared intermediate
+dimensions. Standard inference returns tokens through the epilogue warps and
+otherwise accepts the routed-only launches, including N256 tiles and 4x1
+clusters with a 2x1 fallback, so its tuning candidates are the routed-only
+ones. GenPhase requires uniform clusters and keeps its 1024-row capacity
+limit and grouped or phase-interleave schedules.
 
 ## Sharing scratch between MegaMoE workspaces
 
