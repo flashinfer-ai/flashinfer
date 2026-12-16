@@ -28,6 +28,9 @@
 #include <cuda/functional>
 #include <cuda/std/functional>
 #include <cuda/std/limits>
+#if CUDART_VERSION >= 12080
+#include <cuda/ptx>
+#endif
 #include <limits>
 #include <numeric>
 #include <tuple>
@@ -790,11 +793,13 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void SamplingFromLog
 
 template <uint32_t BLOCK_THREADS, BlockScanAlgorithm SCAN_ALGORITHM,
           BlockReduceAlgorithm REDUCE_ALGORITHM, uint32_t VEC_SIZE, bool DETERMINISTIC,
-          typename DType, typename IdType>
-__global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void SamplingFromProbKernel(
-    DType* probs, IdType* output, bool* valid, IdType* indices, uint32_t d, uint64_t* seed_arr,
-    uint64_t seed_val, uint64_t* offset_arr, uint64_t offset_val, uint32_t seed_stride,
-    uint32_t offset_stride) {
+          typename DType, typename IdType, typename Prefetch>
+__device__ __forceinline__ void SampleFromProbTiles(DType* probs, IdType* output, bool* valid,
+                                                    IdType* indices, uint32_t d, uint64_t* seed_arr,
+                                                    uint64_t seed_val, uint64_t* offset_arr,
+                                                    uint64_t offset_val, uint32_t seed_stride,
+                                                    uint32_t offset_stride, Prefetch prefetch) {
+  constexpr bool use_tma = !std::is_same_v<Prefetch, std::nullptr_t>;
   curandStatePhilox4_32_10_t state;
   const uint32_t bx = blockIdx.x, tx = threadIdx.x;
 
@@ -814,17 +819,29 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void SamplingFromPro
   temp_storage.sampled_id = d;
   temp_storage.last_valid_id = -1;
   int last_valid_index = -1;
+  if constexpr (use_tma) {
+    if (tx == 0) prefetch.init(bx);
+  }
   __syncthreads();
 
   vec_t<float, VEC_SIZE> probs_vec;
   float aggregate(0);
   float u = curand_uniform(&state);
 
+  const uint32_t num_tiles = ceil_div(d, BLOCK_THREADS * VEC_SIZE);
 #pragma unroll 2
-  for (uint32_t i = 0; i < ceil_div(d, BLOCK_THREADS * VEC_SIZE); ++i) {
-    probs_vec.fill(0);
-    if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
-      probs_vec.cast_load(probs + row_idx * d + i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
+  for (uint32_t i = 0; i < num_tiles; ++i) {
+    if constexpr (use_tma) {
+      // Issue before waiting so both transfers can be in flight. The final CTA barrier in
+      // DeviceSamplingFromProb protects reuse of the slot read in the previous iteration.
+      if (tx == 0 && i + 1 < num_tiles) prefetch.issue(bx, i + 1);
+      prefetch.wait(i);
+      probs_vec.cast_load(prefetch.tiles[i & 1] + tx * VEC_SIZE);
+    } else {
+      probs_vec.fill(0);
+      if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
+        probs_vec.cast_load(probs + row_idx * d + i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
+      }
     }
 
     DeviceSamplingFromProb<VEC_SIZE, BLOCK_THREADS, SCAN_ALGORITHM, REDUCE_ALGORITHM,
@@ -832,6 +849,10 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void SamplingFromPro
         i, d, [](float x) { return x > 0; }, u, probs_vec, aggregate, last_valid_index,
         &temp_storage);
     if (float(aggregate) > u) {
+      if constexpr (use_tma) {
+        // Drain the speculative copy before its shared storage goes out of scope.
+        if (i + 1 < num_tiles) prefetch.wait(i + 1);
+      }
       break;
     }
   }
@@ -854,6 +875,71 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void SamplingFromPro
     valid[bx] = true;
   }
 }
+
+template <uint32_t BLOCK_THREADS, BlockScanAlgorithm SCAN_ALGORITHM,
+          BlockReduceAlgorithm REDUCE_ALGORITHM, uint32_t VEC_SIZE, bool DETERMINISTIC,
+          typename DType, typename IdType>
+__global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void SamplingFromProbKernel(
+    DType* probs, IdType* output, bool* valid, IdType* indices, uint32_t d, uint64_t* seed_arr,
+    uint64_t seed_val, uint64_t* offset_arr, uint64_t offset_val, uint32_t seed_stride,
+    uint32_t offset_stride) {
+  SampleFromProbTiles<BLOCK_THREADS, SCAN_ALGORITHM, REDUCE_ALGORITHM, VEC_SIZE, DETERMINISTIC>(
+      probs, output, valid, indices, d, seed_arr, seed_val, offset_arr, offset_val, seed_stride,
+      offset_stride, nullptr);
+}
+
+#if CUDART_VERSION >= 12080
+struct SamplingTmaPrefetch {
+  static constexpr int kWidth = 128;
+  static constexpr int kHeight = 32;
+  static constexpr int kTileSize = kWidth * kHeight;
+
+  const CUtensorMap* map;
+  float (*tiles)[kTileSize];
+  uint64_t* ready;
+
+  __device__ void init(uint32_t row) const {
+    cuda::ptx::mbarrier_init(ready, 1);
+    cuda::ptx::mbarrier_init(ready + 1, 1);
+    cuda::ptx::fence_proxy_async(cuda::ptx::space_shared);
+    issue(row, 0);
+  }
+
+  __device__ void issue(uint32_t row, uint32_t tile) const {
+    namespace ptx = cuda::ptx;
+    const int slot = tile & 1;
+    const int32_t coords[] = {0, int32_t(tile * kHeight), int32_t(row)};
+    ptx::mbarrier_arrive_expect_tx(ptx::sem_release, ptx::scope_cta, ptx::space_shared,
+                                   ready + slot, kTileSize * sizeof(float));
+    ptx::cp_async_bulk_tensor(ptx::space_cluster, ptx::space_global, tiles[slot], map, coords,
+                              ready + slot);
+  }
+
+  __device__ void wait(uint32_t tile) const {
+    // Each barrier changes phase once per pair of tiles.
+    while (!cuda::ptx::mbarrier_try_wait_parity(ready + (tile & 1), (tile >> 1) & 1)) {
+    }
+  }
+};
+
+template <typename IdType>
+__global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(1024) void SamplingFromProbTmaKernel(
+    const __grid_constant__ CUtensorMap map, float* probs, IdType* output, bool* valid, uint32_t d,
+    uint64_t* seed_arr, uint64_t seed_val, uint64_t* offset_arr, uint64_t offset_val,
+    uint32_t seed_stride, uint32_t offset_stride) {
+#if __CUDA_ARCH__ >= 900
+  __shared__ __align__(128) float tiles[2][SamplingTmaPrefetch::kTileSize];
+  __shared__ uint64_t ready[2];
+  SamplingTmaPrefetch prefetch{&map, tiles, ready};
+#else
+  // A fat binary may include older virtual architectures.
+  auto prefetch = nullptr;
+#endif
+  SampleFromProbTiles<1024, SCAN_ALGO, REDUCE_ALGO, 4, true>(
+      probs, output, valid, static_cast<IdType*>(nullptr), d, seed_arr, seed_val, offset_arr,
+      offset_val, seed_stride, offset_stride, prefetch);
+}
+#endif
 
 template <uint32_t BLOCK_THREADS, BlockScanAlgorithm SCAN_ALGORITHM,
           BlockReduceAlgorithm REDUCE_ALGORITHM, uint32_t VEC_SIZE, bool DETERMINISTIC,
@@ -1917,6 +2003,35 @@ cudaError_t SamplingFromProb(T* probs, IdType* output, bool* valid, IdType* indi
   const uint32_t vec_size = std::gcd(16 / sizeof(T), d);
 
   auto compute_capacity = GetCudaComputeCapability();
+#if CUDART_VERSION >= 12080
+  // Amortize setup over long rows (at least 32 tiles) on SM100 and SM103.
+  // Indexed sampling can address rows outside the output batch.
+  if constexpr (std::is_same_v<T, float>) {
+    using Tile = SamplingTmaPrefetch;
+    if (compute_capacity.first == 10 &&
+        (compute_capacity.second == 0 || compute_capacity.second == 3) && deterministic &&
+        indices == nullptr && d >= 32 * Tile::kTileSize && d % Tile::kWidth == 0 &&
+        uintptr_t(probs) % 16 == 0) {
+      // Split the vocabulary axis to fit the tensor map box limit. TMA zero-fills the tail.
+      const cuuint64_t dims[] = {Tile::kWidth, d / Tile::kWidth, batch_size};
+      const cuuint64_t strides[] = {Tile::kWidth * sizeof(float), d * sizeof(float)};
+      const cuuint32_t box[] = {Tile::kWidth, Tile::kHeight, 1};
+      const cuuint32_t steps[] = {1, 1, 1};
+      CUtensorMap map{};
+      if (cuTensorMapEncodeTiled(&map, CU_TENSOR_MAP_DATA_TYPE_FLOAT32, 3, probs, dims, strides,
+                                 box, steps, CU_TENSOR_MAP_INTERLEAVE_NONE,
+                                 CU_TENSOR_MAP_SWIZZLE_NONE, CU_TENSOR_MAP_L2_PROMOTION_NONE,
+                                 CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS) {
+        constexpr uint32_t smem_size = sizeof(SamplingTempStorage<1024, SCAN_ALGO, REDUCE_ALGO>);
+        void* args[] = {&map,        &probs,       &output,       &valid,
+                        &d,          &seed_arr,    &seed_val,     &offset_arr,
+                        &offset_val, &seed_stride, &offset_stride};
+        return cudaLaunchKernel((void*)SamplingFromProbTmaKernel<IdType>, batch_size, 1024, args,
+                                smem_size, stream);
+      }
+    }
+  }
+#endif
   DISPATCH_COMPUTE_CAP_NUM_THREADS(compute_capacity, BLOCK_THREADS, {
     dim3 nblks(batch_size);
     dim3 nthrs(BLOCK_THREADS);
