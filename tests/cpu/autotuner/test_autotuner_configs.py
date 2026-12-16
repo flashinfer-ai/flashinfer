@@ -803,6 +803,43 @@ class TestSaveKeepsAnotherWritersEntry:
             tuner.save_configs(path)
             assert self._saved(path) == {self._key("op1", first): 2}
 
+    @pytest.mark.cpu_only
+    def test_second_save_keeps_a_retuned_loaded_entry(self, tmp_path):
+        path = str(tmp_path / "cache.json")
+        self._save(self._process(), path, "op1", 1)
+        tuner = self._process()
+        assert tuner.load_configs(path)
+        self._save(tuner, path, "op1", 2)  # re-tune the loaded key, then save
+        self._save(tuner, path, "op2", 5)  # a later save; no other writer
+        assert self._saved(path) == {self._key("op1"): 2, self._key("op2"): 5}
+
+    @pytest.mark.cpu_only
+    def test_retuned_loaded_entry_reaches_the_file_it_came_from(self, tmp_path):
+        path, other = str(tmp_path / "cache.json"), str(tmp_path / "other.json")
+        self._save(self._process(), path, "op1", 1)
+        tuner = self._process()
+        assert tuner.load_configs(path)
+        self._save(tuner, other, "op1", 2)  # export to another file first
+        self._save(tuner, path)
+        assert self._saved(path) == {self._key("op1"): 2}
+
+    @pytest.mark.cpu_only
+    def test_retuned_winner_is_unsaved_for_each_destination(self, tmp_path):
+        """Saving a re-tuned winner to one file does not mark it as saved to
+        the file it was loaded from, even if another writer changed it there."""
+        path, other = str(tmp_path / "cache.json"), str(tmp_path / "other.json")
+        self._save(self._process(), path, "op1", 1)
+        tuner = self._process()
+        assert tuner.load_configs(path)
+        self._save(tuner, other, "op1", 2)  # export the re-tuned winner first
+        writer = self._process()
+        assert writer.load_configs(path)
+        self._save(writer, path, "op1", 3)  # another writer changes op1 here
+        AutoTuner._instance = tuner
+        self._save(tuner, path)
+        assert self._saved(path) == {self._key("op1"): 2}
+        assert self._saved(other) == {self._key("op1"): 2}
+
 
 # ---------------------------------------------------------------------------
 # Tests: file cache key collision (reproduces GitHub issue #3363)

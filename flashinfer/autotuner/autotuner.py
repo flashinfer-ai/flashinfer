@@ -228,26 +228,28 @@ class _WinnerSourceDict(dict):
 
     Every mutating method advances ``_winner_sources_generation`` after the
     change, so a scan memoized at a generation reflects all entries until the
-    generation moves. When ``unsaved_file_keys`` is given, mutations also track
-    which ``file_key`` entries have been written since the last save. Reads are
-    the plain ``dict`` methods.
+    generation moves. When ``file_key_generations`` is given, every write also
+    stamps the entry's ``file_key`` with a new, increasing tuning generation
+    (and a removal drops it), so a save can tell which winners each cache
+    file has not received yet. Reads are the plain ``dict`` methods.
     """
 
-    __slots__ = ("_unsaved_file_keys",)
+    __slots__ = ("_file_key_generations", "_next_generation")
 
-    def __init__(self, unsaved_file_keys: set[str] | None = None):
+    def __init__(self, file_key_generations: dict[str, int] | None = None):
         super().__init__()
-        self._unsaved_file_keys = unsaved_file_keys
+        self._file_key_generations = file_key_generations
+        self._next_generation = itertools.count(1)
 
     def _track_file_key(self, key, *, add: bool) -> None:
-        if self._unsaved_file_keys is None:
+        if self._file_key_generations is None:
             return
         file_key = getattr(key, "file_key", None)
         if file_key is not None:
             if add:
-                self._unsaved_file_keys.add(file_key)
+                self._file_key_generations[file_key] = next(self._next_generation)
             else:
-                self._unsaved_file_keys.discard(file_key)
+                self._file_key_generations.pop(file_key, None)
 
     def __setitem__(self, key, value):
         super().__setitem__(key, value)
@@ -268,8 +270,8 @@ class _WinnerSourceDict(dict):
 
     def clear(self):
         super().clear()
-        if self._unsaved_file_keys is not None:
-            self._unsaved_file_keys.clear()
+        if self._file_key_generations is not None:
+            self._file_key_generations.clear()
         _advance_winner_sources_generation()
 
     def pop(self, *args):
@@ -2402,10 +2404,14 @@ class AutoTuner:
         self.repeat = repeat
         self.warmup = warmup
         self.stream_delay_micro_secs = stream_delay_micro_secs
-        self._unsaved_tuned_file_keys: set[str] = set()
+        # Tuning generation of each file_key in profiling_cache, and the
+        # generation each cache file (by absolute path) last received, so a
+        # save to one file does not mark a winner as saved to another.
+        self._tuned_file_key_generations: dict[str, int] = {}
+        self._saved_tuned_generations: dict[str, dict[str, int]] = {}
         self.profiling_cache: dict[
             ProfilingCacheKey, tuple[Any, OptimizationProfile | None]
-        ] = _WinnerSourceDict(self._unsaved_tuned_file_keys)
+        ] = _WinnerSourceDict(self._tuned_file_key_generations)
         # Ranked shortlists are process-local. Persisted configs retain the
         # selected winner; a later tuning session rebuilds the shortlist when
         # compound refinement needs more than one candidate. Each shortlist is
@@ -5917,8 +5923,16 @@ class AutoTuner:
             namespaced_records = copy.deepcopy(self._namespaced_records)
             dirty_namespaces = frozenset(self._dirty_namespaces)
             invalidated_file_keys = frozenset(self._invalidated_file_keys)
-            unsaved_tuned_file_keys = frozenset(self._unsaved_tuned_file_keys)
-            loaded_here = dict(self._loaded_file_entries.get(os.path.abspath(path), {}))
+            abs_path = os.path.abspath(path)
+            # Winners tuned since this process last saved them to this file.
+            saved_generations = self._saved_tuned_generations.get(abs_path, {})
+            unsaved_tuned_generations = {
+                file_key: generation
+                for file_key, generation in self._tuned_file_key_generations.items()
+                if generation > saved_generations.get(file_key, 0)
+            }
+            unsaved_tuned_file_keys = frozenset(unsaved_tuned_generations)
+            loaded_here = dict(self._loaded_file_entries.get(abs_path, {}))
             blocklisted_file_keys = frozenset(self._blocklisted_file_keys)
 
             # Include previously loaded file configs as a base
@@ -5933,6 +5947,9 @@ class AutoTuner:
             # Keys that were loaded before the overlay below; aliases inserted
             # by earlier iterations of the loop must not count as loaded.
             loaded_file_keys = frozenset(configs)
+            # Tuned winners that replace a loaded entry in this save, as
+            # (runner, tactic, policy, selection) for _file_configs below.
+            retuned_loaded: dict[str, tuple[str, Any, Any, Any]] = {}
 
             # Overlay in-memory profiling results: unsaved results take priority
             # over loaded configs; already-saved results fill missing keys without
@@ -5957,6 +5974,7 @@ class AutoTuner:
                 tactic_json = _tactic_to_json(tactic)
                 configs[file_key] = [cache_key.runner_class_name, tactic_json]
                 policy = self._profiling_cache_policies.get((None, cache_key))
+                selection = None
                 if policy is not None:
                     configs[file_key].append(policy)
                     # How the winner was chosen follows its policy, so that
@@ -5964,6 +5982,13 @@ class AutoTuner:
                     selection = self._profiling_cache_selections.get((None, cache_key))
                     if selection is not None:
                         configs[file_key].append(selection)
+                if file_key in loaded_file_keys:
+                    retuned_loaded[file_key] = (
+                        cache_key.runner_class_name,
+                        tactic,
+                        policy,
+                        selection,
+                    )
 
         current_meta = _collect_metadata()
 
@@ -5975,7 +6000,6 @@ class AutoTuner:
         # here, at save time, so that a file healed or replaced by another
         # process since our load_configs() call is re-evaluated against its
         # current on-disk metadata.
-        abs_path = os.path.abspath(path)
         original_metadata = None
         disk_generation: str | None = None
         written_entries: dict[str, Any] = dict(configs)
@@ -6120,11 +6144,34 @@ class AutoTuner:
         with self._lock:
             saved_here = self._loaded_file_entries.setdefault(abs_path, {})
             saved_here.update(normalized_written)
+            # This file now holds these winners; other files still need them.
+            self._saved_tuned_generations.setdefault(abs_path, {}).update(
+                unsaved_tuned_generations
+            )
+            # A loaded entry that this save replaced with a tuned winner is
+            # superseded: later saves (to any file) must not write it back.
+            for file_key, (
+                runner_name,
+                tactic,
+                policy,
+                selection,
+            ) in retuned_loaded.items():
+                if (
+                    file_key not in written_entries
+                    or file_key not in self._file_configs
+                ):
+                    continue
+                self._file_configs[file_key] = (runner_name, tactic)
+                self._file_config_policies.pop(file_key, None)
+                self._file_config_selections.pop(file_key, None)
+                if policy is not None:
+                    self._file_config_policies[file_key] = tuple(policy)
+                    if selection is not None:
+                        self._file_config_selections[file_key] = dict(selection)
             # Only clear dirty if no new results arrived during the save.
             if self._dirty_seq == seq_at_snapshot:
                 self._dirty = False
                 self._dirty_namespaces.difference_update(dirty_namespaces)
-                self._unsaved_tuned_file_keys.difference_update(unsaved_tuned_file_keys)
             self._observed_cache_generations[abs_path] = new_generation
 
         logger.info(
@@ -6493,7 +6540,8 @@ class AutoTuner:
             self._profiling_cache_candidates.clear()
             self._file_configs.clear()
             self._loaded_file_entries.clear()
-            self._unsaved_tuned_file_keys.clear()
+            self._tuned_file_key_generations.clear()
+            self._saved_tuned_generations.clear()
             self._file_config_policies.clear()
             self._file_config_selections.clear()
             self._invalidated_file_keys.clear()
