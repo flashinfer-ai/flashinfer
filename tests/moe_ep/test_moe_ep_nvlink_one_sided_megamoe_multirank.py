@@ -2632,6 +2632,9 @@ def test_workspace_layout_union(dist_not_initialized):
         ]
         assert len({id(tactic.region) for tactic in group}) == 1
         layout = group[0].region.layout
+        # Only pull dispatch needs a helper and a staging publication per source.
+        ready = layout.entry("shared", group[0].kernel.token_comm.topk_ready_region)
+        assert (ready is not None) == (protocol == "pull")
         own = [buffer_type._build_kernel(tactic.config) for tactic in group]
         for kernel in own:
             assert WorkspaceLayout.union([kernel._device_workspace.layout]) == (
@@ -2641,6 +2644,15 @@ def test_workspace_layout_union(dist_not_initialized):
             kernel._device_workspace.layout for kernel in reversed(own)
         )
         for tactic, kernel in zip(group, own, strict=True):
+            comm = tactic.kernel.token_comm
+            if protocol == "sentinel":
+                assert (
+                    comm.grid_cta_count
+                    == comm.exchange_cta_count + comm.pusher_cta_count
+                )
+                assert comm.refine_warp_count == comm.pusher_cta_count * (
+                    comm.threads_per_cta // 32
+                )
             workspace = tactic.kernel._device_workspace
             assert workspace.layout == layout
             for space in ("local", "shared"):

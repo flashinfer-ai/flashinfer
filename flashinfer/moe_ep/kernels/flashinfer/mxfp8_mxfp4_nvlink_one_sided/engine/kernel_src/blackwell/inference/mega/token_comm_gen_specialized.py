@@ -19,7 +19,7 @@ The rest runs on the target rank:
   Sentinel     the exchange CTAs turn into planners that each fold every
                source's count row, rank the experts and scatter their own
                source's routes into the index lists, then leave ("Sentinel
-               top-k inbox"); the helper and the pushers refine the landed rows,
+               top-k inbox"). The pushers refine the landed rows,
                verifying their bytes and rewriting their scale factors into the
                layout the block-scaled MMA wants
   pull         one helper CTA folds the received count rows into per-expert
@@ -131,9 +131,9 @@ both ping-pong buffers, and each exchange CTA writes this rank's whole id and
 score planes into its peer's slab with volatile 16-byte vector stores: the rows
 of the launch's largest token count over the ranks (``max_num_tokens``, the
 same on every rank; a rank's rows past its own count carry no route), so every
-planner knows every word it waits for. Before the planes it counts this
-rank's routes per local expert of the peer and sends that count row into the
-peer's count inbox. The exchange CTAs then turn
+planner knows every word it waits for. While writing the planes the exchange
+CTA counts this rank's routes per local expert of the peer, then sends the
+count row into the peer's count inbox. The exchange CTAs turn
 into W replicated planners: each one polls every source's count row and runs
 the same deterministic fold, processing order and data-row scan as every other
 planner, which give it each expert's data-row base and its own source's
@@ -141,9 +141,9 @@ segment base. Planner 0 publishes
 the sizes, the processing order and ``sizes_ready``, from which the refine
 derives the row bases itself. Every planner scatters the routes of the source
 it exchanged with and adds one to ``metadata_ready``, whose target is then W.
-No hand-off between CTAs precedes either counter, and the helper goes straight
-to the refine. The end-of-round reduce resets every inbox word once the
-round's planners are done with it.
+No hand-off between CTAs precedes either counter. The pushers refine the
+landed rows after sending their own payload. The end-of-round reduce resets
+every inbox word once the round's planners are done with it.
 
 Each route is thus counted once, on its source, as under the pull dispatch,
 and each planner reads W count rows and one plane rather than W planes. The
@@ -160,28 +160,16 @@ from one CTA and are 0 to the segment's count minus one, each once, the count
 source c sent; which route takes which offset varies from launch to launch and
 changes no output.
 
-``topk_ready`` keeps its system-scope release, one issued after the inbox
-stores, which the end-of-round reduce acquires before it resets the inbox
-(``CombineTopkReduce``). Planes observed through volatile loads order nothing,
-and this edge orders two things: a source's stores into this rank's inbox
-before this rank's reduce of the same round resets them, and that reset before
-the source's stores two rounds later, which follow, in the source's stream, its
-own reduce's acquire of this rank's ``topk_ready`` of the round in between. It
-also tells a late peer from a lost word: the planners' polls are the round's
-first wait on the peers, so they wait for a peer that has not launched for as
-long as it takes, and trap only once every source's ``topk_ready`` is set and a
-word is still missing. Nothing in the dispatch grid needs the edge, so no
-planner waits for it: the planners release their SMs at their scatter rather
-than when their sources' helpers have released.
+Buffer reuse relies on stream-ordered Sentinel rounds on every rank. Rank B
+resets its local ping buffer at the end of round r. In round r+1 it sends a
+count row to A even if it has no tokens. A's planners must see that row before
+A can start round r+2 and write B's ping buffer again.
 
-The helper CTA issues those releases, one per peer, once every exchange CTA has
-counted its inbox stores into ``inbox_sent`` (a gpu-scope release the helper
-acquires, so the chain still orders every inbox store before the peer's
-acquire). An exchange CTA that released ``topk_ready`` itself would hold its
-later gpu-scope releases as a planner, of ``sizes_ready`` and
-``metadata_ready``, until the peer had acknowledged the system-scope one, and
-both are on the main kernel's path to its first FC1 tile; the helper's own
-releases, of ``fc1_sf_ready``, come long after its system-scope ones complete.
+We assume that by the time A sees B's next count row, B's reset stores have
+reached the point where B orders local and peer writes to those locations.
+The volatile polls detect individual words and provide no system-scope
+release/acquire edge across addresses. The first count word also lets a
+planner check for late peers (see ``_poll_inbox_vectors``).
 
 Pull dispatch
 -------------
@@ -581,8 +569,8 @@ class GenphaseTokenComm(KernelComponent):
     # its own source's score plane it keeps in registers from entry to scatter.
     planner_id_vectors_per_thread: ClassVar[int] = 8
     planner_score_vectors_per_thread: ClassVar[int] = 2
-    # A planner poll that has run out of sweeps while some source has not
-    # released `topk_ready` yet sleeps this long before each further sweep.
+    # After its first sweep budget a planner sleeps between sweeps while any
+    # source's first count word still holds the sentinel.
     planner_backoff_ns: ClassVar[int] = 100_000
 
     # Symmetric regions: peers write into these through the peer pointer mapper.
@@ -660,12 +648,6 @@ class GenphaseTokenComm(KernelComponent):
         "genphase.token_comm.sentinel_layout_pad0",
         "genphase.token_comm.sentinel_layout_pad1",
     )
-    # Sentinel dispatch: exchange CTAs whose inbox stores are out, counted for the
-    # helper's ``topk_ready`` releases (see "Sentinel top-k inbox").
-    sentinel_inbox_sent_region: ClassVar[str] = (
-        "genphase.token_comm.sentinel_inbox_sent"
-    )
-
     sentinel_exchange_pad_region: ClassVar[str] = (
         "genphase.token_comm.smem.sentinel_layout_pad"
     )
@@ -1527,8 +1509,8 @@ class GenphaseTokenComm(KernelComponent):
 
     @property
     def refine_warp_count(self) -> int:
-        """Warps of the Sentinel refine: every warp of the helper and the pushers."""
-        return (1 + self.pusher_cta_count) * (self.threads_per_cta // 32)
+        """Every pusher warp verifies landing rows under the Sentinel dispatch."""
+        return self.pusher_global_warp_count
 
     def worst_case_padded_rows(self, block: int) -> int:
         """Tight bound on ``sum_e round_up(size_e, block)`` for this rank's experts.
@@ -1579,24 +1561,20 @@ class GenphaseTokenComm(KernelComponent):
 
     @property
     def helper_cta_index(self) -> int:
+        """The pull dispatch's helper follows the exchange CTAs."""
         return self.exchange_cta_count
 
     @property
     def pusher_cta_begin(self) -> int:
-        return self.exchange_cta_count + 1
+        return self.exchange_cta_count + int(self.dispatch_protocol == "pull")
 
     @property
     def grid_cta_count(self) -> int:
-        return self.exchange_cta_count + 1 + self.pusher_cta_count
+        return self.pusher_cta_begin + self.pusher_cta_count
 
     @property
     def launch_cluster_count(self) -> int:
         return ceil_div(self.grid_cta_count, self.launch_cluster_width)
-
-    @property
-    def topk_ready_target(self) -> int:
-        """One producer per source rank, so the wait target is exact."""
-        return 1
 
     @property
     def sentinel_inbox_regions(self) -> tuple:
@@ -1736,18 +1714,17 @@ class GenphaseTokenComm(KernelComponent):
                     stride=(self.fence_inbox_slab_elements, 1),
                     byte_alignment=16,
                 )
-        # Not a tail counter: each slot is cleared by the exchange of the round
-        # after the one that published it, just before that exchange's own
-        # release to the slot's writer (``_clear_previous_topk_ready``).
-        workspace.register(
-            self.topk_ready_region,
-            cutlass.Int32,
-            (self.world_size,),
-            buffer_space="shared",
-        )
         buckets = self.local_expert_bucket_count
         if self.dispatch_protocol == "pull":
-            # Rewritten whole by every source each round, so it needs no reset.
+            # Each exchange clears the previous round's slot before releasing
+            # its own signal to the slot's writer (``_clear_previous_topk_ready``).
+            workspace.register(
+                self.topk_ready_region,
+                cutlass.Int32,
+                (self.world_size,),
+                buffer_space="shared",
+            )
+            # The pull helper resets these rows after their last reader.
             workspace.register(
                 self.topk_count_inbox_region,
                 cutlass.Int32,
@@ -1842,8 +1819,8 @@ class GenphaseTokenComm(KernelComponent):
                 byte_alignment=16,
                 reset="zero_on_first_allocate",
             )
-        # Under the Sentinel dispatch two unused (rank, expert) tables pad the data
-        # regions below, and a spare word leads the readiness counters.
+        # Under the Sentinel dispatch two unused (rank, expert) tables pad the
+        # data regions below.
         sentinel_layout = self.dispatch_protocol == "sentinel"
         if sentinel_layout:
             workspace.register(
@@ -1950,14 +1927,8 @@ class GenphaseTokenComm(KernelComponent):
                 stride=(row_elements, 1),
                 byte_alignment=128,
             )
-        # The readiness counters and the first experts' `fc1_sf_ready` share
-        # 128-byte lines, which they are polled and released through. Under the
-        # pull dispatch `metadata_ready` starts a line that the refine counters
-        # and the first experts' `fc1_sf_ready` share; under the Sentinel dispatch
-        # ``inbox_sent`` leads the counters, and all of them, 16 bytes apart, share
-        # one line with the first four experts' `fc1_sf_ready`. Placements with
-        # these counters spread differently measured 1-2 us slower end to end at
-        # small batches, in a direction that depends on the dispatch.
+        # The pull dispatch starts a new 128-byte line at `metadata_ready`.
+        # Sentinel packs all the readiness counters at 16-byte intervals.
         counters = (
             self.sizes_ready_region,
             self.prefix_ready_region,
@@ -1965,8 +1936,6 @@ class GenphaseTokenComm(KernelComponent):
             self.num_sf_blocks_region,
             self.refine_work_counter_region,
         )
-        if sentinel_layout:
-            counters = (self.sentinel_inbox_sent_region,) + counters
         for region_name in counters:
             workspace.register(
                 region_name,
@@ -2030,14 +1999,10 @@ class GenphaseTokenComm(KernelComponent):
     def _plan_smem_workspace(self) -> SmemWorkspace:
         """Place the four role lifetimes on one overlay, not yet finalized.
 
-        Every CTA walks a strict subset of the roles in time order (exchange then
-        index copy then refine, exchange then planner, helper then refine or
-        walk, pusher then refine, or under the pull dispatch pusher then index
-        copy then walk), and no two roles are live at once, so the physical
-        footprint is the largest single role rather than their sum. The index
-        copy runs the helper's fold itself, so its tables sit in the helper
-        lifetime beside the fold's regions; the walk's claim table sits in the
-        refine lifetime, staged after the copy's closing barrier.
+        Under Sentinel the exchange CTAs reuse their storage for planning
+        and the pushers reuse theirs for refinement. Under pull the index
+        copy uses the helper's fold and tables, and the walk uses the refine
+        lifetime. Each CTA needs storage for only one role at a time.
         """
         warp_count = self.threads_per_cta // 32
         workspace = SmemWorkspace()
@@ -2747,24 +2712,13 @@ class GenphaseTokenComm(KernelComponent):
                     pingpong_buffer,
                     thread_idx,
                 )
-        elif linear_cta_idx == Int32(self.helper_cta_index):
-            # The planners publish everything the helper would under the Sentinel
-            # dispatch, so there it releases the peers' `topk_ready` and goes on to
-            # the refine.
-            if cutlass.const_expr(self.dispatch_protocol == "pull"):
-                self._run_helper(device_workspace, local_rank, smem_base, thread_idx)
-            if cutlass.const_expr(self.dispatch_protocol == "sentinel"):
-                self._release_inboxes_sent(
-                    device_workspace,
-                    peer_rank_ptr_mapper,
-                    local_rank,
-                    pingpong_buffer,
-                    thread_idx,
-                )
         else:
-            # Under the pull dispatch the target ranks fetch the payload, so the
-            # pusher CTAs push nothing.
-            if cutlass.const_expr(self.dispatch_protocol == "sentinel"):
+            if cutlass.const_expr(self.dispatch_protocol == "pull"):
+                if linear_cta_idx == Int32(self.helper_cta_index):
+                    self._run_helper(
+                        device_workspace, local_rank, smem_base, thread_idx
+                    )
+            else:
                 self._run_pusher(
                     device_workspace,
                     peer_rank_ptr_mapper,
@@ -3304,11 +3258,6 @@ class GenphaseTokenComm(KernelComponent):
         per-expert counts with shared-memory atomics; after a CTA barrier, it
         stores the count row into the peer's count inbox ``[source = this rank]``,
         one count per local expert bucket with padding buckets zero.
-
-        The ``inbox_sent`` add that follows covers every thread's stores through
-        the CTA barrier before it; the helper forwards it to the peer as
-        ``topk_ready``, which the receiver's end-of-round kernel acquires before
-        it resets the inbox. See "Sentinel top-k inbox" above.
         """
         iket.range_push("exchange.inbox")
         load_mbarrier = self._smem_workspace.ptr(
@@ -3415,49 +3364,7 @@ class GenphaseTokenComm(KernelComponent):
                     Uint32(row_counts[3]),
                 )
         cute.arch.sync_threads()
-        if thread_idx == Int32(0):
-            red_async_add_release_gpu_s32(
-                device_workspace.ptr(self.sentinel_inbox_sent_region), Int32(1)
-            )
         iket.range_pop()
-
-    @cute.jit
-    def _release_inboxes_sent(
-        self,
-        device_workspace: DeviceWorkspace,
-        peer_rank_ptr_mapper: SymmetricBufferDevice,
-        local_rank: Int32,
-        pingpong_buffer: Int32,
-        thread_idx: Int32,
-    ) -> None:
-        """Release ``topk_ready`` to every peer once every exchange CTA has written its inbox (Sentinel helper).
-
-        The first thread acquires ``inbox_sent`` at gpu scope once all
-        ``exchange_cta_count`` adds are in; after the CTA barrier the first lane
-        of warp ``d % warps`` releases peer d (``_release_topk_ready``), so each
-        system-scope release follows, through that acquire, every inbox store
-        of this rank.
-        """
-        warps = self.threads_per_cta // 32
-        warp_idx = cute.arch.make_warp_uniform(thread_idx // Int32(32))
-        lane_idx = thread_idx % Int32(32)
-        if thread_idx == Int32(0):
-            spin_wait(
-                device_workspace.ptr(self.sentinel_inbox_sent_region),
-                lambda value: value == Int32(self.exchange_cta_count),
-                scope="gpu",
-            )
-        cute.arch.sync_threads()
-        for release_round in cutlass.range_constexpr(ceil_div(self.world_size, warps)):
-            released = Int32(release_round * warps) + warp_idx
-            if (lane_idx == Int32(0)) & (released < Int32(self.world_size)):
-                self._release_topk_ready(
-                    device_workspace,
-                    peer_rank_ptr_mapper,
-                    local_rank,
-                    released,
-                    pingpong_buffer,
-                )
 
     @cute.jit
     def _release_topk_ready(
@@ -3470,11 +3377,8 @@ class GenphaseTokenComm(KernelComponent):
     ) -> None:
         """Add one to ``destination``'s ``topk_ready[local_rank]`` with a system-scope release.
 
-        One add per exchange CTA of this rank under the pull dispatch, one from
-        the helper under the Sentinel dispatch (``_release_inboxes_sent``), each
-        after zeroing the slot that ``destination`` writes in the other ping-pong
-        buffer (``_clear_previous_topk_ready``); the destination acquires all of
-        them.
+        Each pull exchange CTA clears the slot that ``destination`` writes in
+        the other ping-pong buffer before releasing this round's signal.
         """
         self._clear_previous_topk_ready(device_workspace, destination, pingpong_buffer)
         peer_offset = peer_rank_ptr_mapper.map(Int64(0), destination, Int64(0))
@@ -3490,9 +3394,8 @@ class GenphaseTokenComm(KernelComponent):
     ) -> None:
         """Zero this rank's ``topk_ready[peer]`` in the other ping-pong buffer.
 
-        ``peer``'s exchange CTAs (its helper under the Sentinel dispatch) are the
-        slot's only writers. Their last writes
-        there came in the previous round, and this rank acquired them in a launch
+        ``peer``'s exchange CTAs are the slot's only writers. Their last writes
+        came in the previous round, and this rank acquired them in a launch
         that completed before this one began. Their next writes there come in the
         next round, from a launch that follows the peer's acquire of the
         ``topk_ready`` release this thread issues right after the zero, so that
@@ -5391,18 +5294,15 @@ class GenphaseTokenComm(KernelComponent):
         Every word leaves the sentinel once per round, for its final value, so a
         vector none of whose words is the sentinel any more is final.
 
-        This is the round's first wait on the peers, and a peer may launch any
-        time later, so a sweep budget running out is no failure by itself. Once
-        ``POLL_SWEEP_LIMIT`` sweeps have passed, the poll acquires every source's
-        ``topk_ready`` before each further sweep and sleeps
-        ``planner_backoff_ns`` while one of them is still zero, since that
-        source may not have sent yet. Once all are set every sent word is
-        visible, and a sentinel still there a whole budget later traps.
+        Peers can launch late. After the first sweep budget, back off until
+        the first count word of each source has arrived. Even a source with
+        no tokens sends a row of zeros. Allow a full budget for any remaining
+        words because the count does not order the other stores.
         """
-        topk_ready = device_workspace.ptr(self.topk_ready_region)
+        count_inbox = device_workspace.ptr(self.topk_count_inbox_region).toint()
         pending = Int32(1)
         sweeps = Int32(0)
-        all_sent = Int32(0)
+        all_started = Int32(0)
         while pending != Int32(0):
             pending = Int32(0)
             for slot in cutlass.range_constexpr(slots):
@@ -5420,23 +5320,23 @@ class GenphaseTokenComm(KernelComponent):
             sweeps += Int32(1)
             if sweeps == Int32(sentinel_ptx.POLL_SWEEP_LIMIT):
                 if pending != Int32(0):
-                    if all_sent != Int32(0):
+                    if all_started != Int32(0):
                         cute.printf(
                             "sentinel dispatch: planner %d never received every top-k plane\n",
                             source_rank,
                         )
                         sentinel_ptx.trap()
-                    all_sent = Int32(1)
+                    all_started = Int32(1)
                     for source in cutlass.range_constexpr(self.world_size):
-                        if cute.arch.load(
-                            topk_ready + Int32(source),
-                            Int32,
-                            sem="acquire",
-                            scope="sys",
-                        ) == Int32(0):
-                            all_sent = Int32(0)
+                        first_count = count_inbox + Int64(
+                            source * self.local_expert_bucket_count * 4
+                        )
+                        if sentinel_ptx.ld_volatile_u32(first_count) == Uint32(
+                            sentinel_ptx.WORD_SENTINEL
+                        ):
+                            all_started = Int32(0)
                     sweeps = Int32(0)
-                    if all_sent == Int32(0):
+                    if all_started == Int32(0):
                         sentinel_ptx.nanosleep(Int32(self.planner_backoff_ns))
                         sweeps = Int32(sentinel_ptx.POLL_SWEEP_LIMIT - 1)
 
@@ -5700,11 +5600,10 @@ class GenphaseTokenComm(KernelComponent):
     ) -> None:
         """Verify the landed rows and write their scale factors into the layout the MMA reads (Sentinel dispatch).
 
-        Every warp of the helper and the pushers takes its share of this rank's
-        routes (``_refine_route_rows``). The route table follows from
-        ``sizes_ready`` alone (``_plan_refine_route_table``), so
-        ``metadata_ready``, which completes the gather index, gates the rows
-        only.
+        Every pusher warp takes its share of this rank's routes
+        (``_refine_route_rows``). The route table follows from ``sizes_ready``
+        alone (``_plan_refine_route_table``), so ``metadata_ready``, which
+        completes the gather index, gates the rows only.
         """
         warp_idx = cute.arch.make_warp_uniform(thread_idx // Int32(32))
         lane = thread_idx % Int32(32)
@@ -5712,11 +5611,8 @@ class GenphaseTokenComm(KernelComponent):
             device_workspace, smem_base, thread_idx
         )
         self._wait_refine_open(device_workspace, linear_cta_idx, thread_idx)
-        # The helper, which pushes nothing and reaches the refine first, holds
-        # the first refine warps, so the first routes of the processing order,
-        # the hottest expert's, do not wait for a pusher to finish its pushes.
-        refine_warp = (linear_cta_idx - Int32(self.helper_cta_index)) * Int32(
-            self.threads_per_cta // 32
+        refine_warp = (linear_cta_idx - Int32(self.pusher_cta_begin)) * Int32(
+            self.pusher_warp_count
         ) + warp_idx
         self._refine_route_rows(device_workspace, route_table, refine_warp, lane)
 

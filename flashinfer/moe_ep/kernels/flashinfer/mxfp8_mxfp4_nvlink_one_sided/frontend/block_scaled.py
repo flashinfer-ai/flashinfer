@@ -2240,6 +2240,8 @@ class BlockScaledSymmBuffer:
                     if cfg.dispatch_protocol == "pull"
                     else kernel_class.pusher_cta_count
                 )
+            if cfg.dispatch_protocol == "pull":
+                comm_ctas += 1  # The helper joins the walk.
             cluster_size = cfg.cluster_shape_mn[0] * cfg.cluster_shape_mn[1]
             head = genphase.shared_head_token_tiles(
                 window_us,
@@ -2247,7 +2249,7 @@ class BlockScaledSymmBuffer:
                 shared_intermediate=cfg.intermediate,
                 tile_rows=tile_rows,
                 token_tiles=token_tiles,
-                clusters=max(1, launch_clusters - -(-(comm_ctas + 1) // cluster_size)),
+                clusters=max(1, launch_clusters - math.ceil(comm_ctas / cluster_size)),
                 after_choice=cfg.resolved_shared_alternate_token_tile,
             )
         return head if head < token_tiles else None

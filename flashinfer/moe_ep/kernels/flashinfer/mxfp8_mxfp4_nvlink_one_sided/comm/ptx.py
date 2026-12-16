@@ -27,9 +27,9 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 
 BYTE_SENTINEL_WORD = 0xFFFFFFFF
 WORD_SENTINEL = 0xFFFFFFFF
-# Polls give up after this many sweeps (seconds of waiting) and trap with a message,
-# so a protocol bug fails loudly instead of hanging the job. A poll that can start
-# before every peer has launched counts its budget only once the peers have sent.
+# After this many sweeps, polls that can still be waiting for a peer to launch
+# back off or wait for the local main grid. A full budget with every peer known
+# to have launched traps on missing landing data or combine slots.
 POLL_SWEEP_LIMIT = 1 << 24
 
 

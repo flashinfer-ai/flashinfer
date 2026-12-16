@@ -308,8 +308,8 @@ class BlockScaledSwapAbGenphaseMoeKernel(KernelClass):
     eager_claims_before_first_fc1: ClassVar[int] = 4
 
     # Every communication CTA holds an SM that a main-kernel cluster waits for
-    # until it exits. The communication grid needs one helper and one exchange
-    # CTA per peer in addition to these pushers, which also verify landing rows.
+    # until it exits. Sentinel launches one exchange CTA per peer in addition
+    # to these pushers, which also verify landing rows.
     pusher_cta_count: ClassVar[int] = 27
     # Under the pull dispatch these CTAs fetch instead of pushing, and with the
     # helper they walk this rank's routes: as many walking CTAs as keep the

@@ -27,29 +27,25 @@ memory would otherwise take bandwidth from the reduce's reads, which bound it.
 The kernel is a programmatic dependent of the main kernel, which triggers at
 entry, so its CTAs start as soon as SMs free up. They take one of two roles:
 
-  poller CTAs        the reduce above; they never wait for the main grid, so a
-                     poller finishes as soon as its slots have landed (or, under
-                     the counter combine, every rank has signaled)
-  housekeeping CTAs  the highest block indices; they wait for the main grid,
-                     which has itself drained the communication grid, so every
-                     local FC1 read of this round's dispatch landing rows and
-                     every planner read of its top-k inbox is done, and under
-                     the counter combine for every rank's tail signal. Under the
-                     Sentinel dispatch they acquire every source's
-                     ``topk_ready``, which orders the source's inbox stores
-                     before their resets (the token comm's "Sentinel top-k
-                     inbox"), and each of their warps resets one
-                     ``(source rank, source token)`` landing row if that token
-                     routed here, and that token's top-k inbox words in any
-                     case, and their threads every source's count row; every
-                     thread clears its share of the local and counters shared
-                     by the ping-pong buffers that the round used
+  poller CTAs        sum the routes as soon as their slots have landed (or,
+                     under the counter combine, every rank has signaled)
+  housekeeping CTAs  the highest block indices. They wait for the main grid,
+                     which has itself drained the communication grid, and under
+                     the counter combine for every rank's tail signal. They
+                     reset the Sentinel dispatch inboxes and landing rows and
+                     clear the local and shared counters used by this round.
 
-A housekeeping warp reads its first row's inbox ids, and its CTA acquires the
-sources' ``topk_ready``, before it waits: an id word holds either the sentinel
-or this round's final value, so only a sentinel needs reading again afterwards,
-and every source has released its ``topk_ready`` early in its communication
-grid, so the wait is followed by stores alone.
+Every Sentinel planner has seen its source's ids and scores and every source's
+count row by the time the main grid finishes. Every local FC1 read of the
+landing rows is also done. Each housekeeping warp then resets one
+``(source rank, source token)`` landing row if the token routed here and that
+token's inbox words in any case. The warp reads its first row's ids before the
+wait. Each word holds either the sentinel or this round's final value, so only
+a sentinel needs reading again afterwards.
+
+A Sentinel poller waits for the main grid only if a slot is still missing after
+a full poll budget. Once the planners have heard from every peer, a late launch
+can no longer explain a missing slot, so a second full budget ends in a trap.
 
 Under the in-kernel top-k reduce (``reduce_slots`` off) the main kernel's FC2
 pushes sum every route into the output and no combine slots exist, so the grid
@@ -544,7 +540,6 @@ class CombineTopkReduce:
                     combine_base,
                     reduced_output,
                     topk_indices,
-                    device_workspace,
                     topk_scores,
                 )
                 item += Int32(self.poller_ctas * self.threads)
@@ -560,7 +555,6 @@ class CombineTopkReduce:
                 inbox_id = self._load_inbox_id(
                     landing_row, lane, device_workspace, rows_per_source
                 )
-                self._acquire_inbox_sources(device_workspace, thread_idx)
             entered = Uint32(0)
             if advances:
                 if thread_idx == Int32(0):
@@ -618,42 +612,6 @@ class CombineTopkReduce:
                     sentinel,
                     sentinel,
                 )
-
-    @cute.jit
-    def _acquire_inbox_sources(
-        self, device_workspace: DeviceWorkspace, thread_idx: Int32
-    ) -> None:
-        """Acquire every source's ``topk_ready`` of this round, then join the CTA (Sentinel dispatch).
-
-        Thread ``s`` acquires source ``s``'s slot at system scope; the source's
-        helper released it once every inbox store of the source into this rank
-        was out, so the CTA barrier after the acquires orders those stores
-        before every reset of this CTA's warps. The slot held zero before the
-        source's one add to it this round (``_clear_previous_topk_ready``), so
-        any other nonzero value is a count left from an earlier round.
-        """
-        comm = self.token_comm
-        for source_round in cutlass.range_constexpr(
-            (self.world_size + self.threads - 1) // self.threads
-        ):
-            source = Int32(source_round * self.threads) + thread_idx
-            if source < Int32(self.world_size):
-                ready_slot = device_workspace.ptr(comm.topk_ready_region) + source
-                ready = cute.arch.load(ready_slot, Int32, sem="acquire", scope="sys")
-                while ready == Int32(0):
-                    sentinel_ptx.nanosleep(Int32(150))
-                    ready = cute.arch.load(
-                        ready_slot, Int32, sem="acquire", scope="sys"
-                    )
-                if ready != Int32(comm.topk_ready_target):
-                    cute.printf(
-                        "sentinel dispatch: topk_ready of source %d holds %d, not %d\n",
-                        source,
-                        ready,
-                        Int32(comm.topk_ready_target),
-                    )
-                    sentinel_ptx.trap()
-        cute.arch.sync_threads()
 
     @cute.jit
     def _wait_entered_before_main(self, tickets: cute.Pointer) -> Uint32:
@@ -728,7 +686,6 @@ class CombineTopkReduce:
         combine_base: Int64,
         reduced_output: cute.Tensor,
         topk_indices: cute.Tensor,
-        device_workspace: DeviceWorkspace,
         topk_scores: Optional[cute.Tensor] = None,
     ) -> None:
         token = worker // Int32(self.hidden_tiles)
@@ -784,8 +741,7 @@ class CombineTopkReduce:
                         words[k * 4 + word] = loaded[word]
             pending = Int32(1 if self.poll_slots else 0)
             sweeps = Int32(0)
-            all_sent = Int32(0)
-            topk_ready = device_workspace.ptr(self.token_comm.topk_ready_region)
+            main_done = Int32(0)
             while pending != Int32(0):
                 pending = Int32(0)
                 for k in cutlass.range_constexpr(topk):
@@ -803,26 +759,18 @@ class CombineTopkReduce:
                 sweeps += Int32(1)
                 if sweeps == Int32(sentinel_ptx.POLL_SWEEP_LIMIT):
                     if pending != Int32(0):
-                        if all_sent != Int32(0):
+                        if main_done != Int32(0):
                             cute.printf(
                                 "sentinel combine: token %d hidden tile %d never received all routes\n",
                                 token,
                                 tile,
                             )
                             sentinel_ptx.trap()
-                        all_sent = Int32(1)
-                        for source in cutlass.range_constexpr(self.world_size):
-                            if cute.arch.load(
-                                topk_ready + Int32(source),
-                                Int32,
-                                sem="acquire",
-                                scope="sys",
-                            ) == Int32(0):
-                                all_sent = Int32(0)
+                        # Main completion implies every planner saw its peer's
+                        # inbox, even if housekeeping has reset it by now.
+                        cute.arch.griddepcontrol_wait()
+                        main_done = Int32(1)
                         sweeps = Int32(0)
-                        if all_sent == Int32(0):
-                            sentinel_ptx.nanosleep(Int32(150))
-                            sweeps = Int32(sentinel_ptx.POLL_SWEEP_LIMIT - 1)
 
             # BF16 -> FP32 is a 16-bit shift of each lane into the high half.
             accumulator = cute.make_rmem_tensor((self.hidden_per_thread,), Float32)
