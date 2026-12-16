@@ -751,7 +751,7 @@ class RatchetTopK:
             "FLASHINFER_RATCHET_CAUSAL_EXIT", True
         )
         self.use_seed_tail4 = _env_flag("FLASHINFER_RATCHET_SEED_TAIL4", True)
-        self.use_h32_k2048_interleave = (not self.use_smem_compact) and _env_flag(
+        self.use_h32_k2048_interleave = _env_flag(
             "FLASHINFER_RATCHET_H32_K2048_INTERLEAVE", True
         )
         self.use_h32_int_relu = _env_flag("FLASHINFER_RATCHET_H32_INT_RELU", False)
@@ -1612,11 +1612,9 @@ class RatchetTopK:
             w2_wi = len(self.waves) - 2
             w2_sorted_tiles = self.waves[w2_wi].sort(dim=1).values.contiguous()
             w2_tiles_256 = self.waves[w2_wi].reshape(-1).contiguous()
-            w1_tiles_256 = (
-                self.waves[len(self.waves) - 3].reshape(-1).contiguous()
-                if compact_w2
-                else w2_tiles_256
-            )
+            # Estimate W_{last-1} survival on 8 stratified out-of-sample tiles of W_{last-1}
+            # using the prefix probe rather than in-sample prefix tiles!
+            w1_tiles_256 = w2_tiles_256
             max_compact_tiles = max(
                 max(int(ch.shape[1]) for ch in final_chunks),
                 int(self.waves[w2_wi].shape[1]) if compact_w2 else 0,
@@ -1770,33 +1768,46 @@ class RatchetTopK:
                     remove_online_sf_transpose=prepare_sf, pdl=self.pdl, tile_mult=1,
                 )
             k2_gather_fn = compile_fp4_compact_gather_filter(
-                init_cursor=64, strict_gt=True, max_smem_tiles=compact_smem_tiles,
+                init_cursor=init_c, strict_gt=True, max_smem_tiles=compact_smem_tiles,
                 cand_cols=cols_filt, sms=sms, num_surv_banks=num_surv_banks,
                 use_relu_trick=use_relu_trick, weights_prepared=use_relu_trick,
-                pdl=self.pdl, tile_mult=1, resume_cursor=False, num_banks=8, output_splits=1,
+                pdl=self.pdl, tile_mult=1, resume_cursor=True, num_banks=num_banks, output_splits=1,
             )
-            k2_gather_resume_fn = (
-                compile_fp4_compact_gather_filter(
-                    init_cursor=64, strict_gt=True, max_smem_tiles=compact_smem_tiles,
-                    cand_cols=cols_filt, sms=sms, num_surv_banks=num_surv_banks,
-                    use_relu_trick=use_relu_trick, weights_prepared=use_relu_trick,
-                    pdl=self.pdl, tile_mult=1, resume_cursor=True, num_banks=8, output_splits=1,
-                )
-                if len(final_chunks) > 1
-                else None
-            )
+            k2_gather_resume_fn = k2_gather_fn if len(final_chunks) > 1 else None
             k2_dense_fb_fn = _compile_mxfp4_ratchet_k2(
-                64, True, max_smem_tiles, cols_filt, prepare_sf, sms,
+                init_c, True, max_smem_tiles, cols_filt, prepare_sf, sms,
                 _sig((*gemm_base, self.dummy_dense, self.starts, self.ends, self._thresh_storage, self.counts_0, self.buf, self.waves[-1])),
                 use_relu_trick=use_relu_trick, pdl=self.pdl,
                 dense_gate_offset=self._dense_gate_offset,
+                tile_mult=1,
+                resume_cursor=True,
+                streaming_store=self.use_fp4_streaming_store,
+                sorted_tiles=self.use_fp4_causal_exit,
+                kv_stages=self.fp4_kv_stages,
+                hoist_tiles=self.use_fp4_hoist_tiles,
+                fp4_int_mask=self.fp4_int_mask,
+                fp4_lean_pipe=self.use_fp4_lean_pipe,
+                fp4_qstages2=self.use_fp4_qstages2,
+                fp4_static_math=self.use_fp4_static_math,
+                fp4_fast_cursor=self.use_fp4_fast_cursor,
             )
             k2_w2_dense_fb_fn = (
                 _compile_mxfp4_ratchet_k2(
-                    64, True, max_smem_tiles, cols_filt, prepare_sf, sms,
+                    init_c, True, max_smem_tiles, cols_filt, prepare_sf, sms,
                     _sig((*gemm_base, self.dummy_dense, self.starts, self.ends, self._thresh_storage, self.counts_0, self.buf, self.waves[w2_wi])),
                     use_relu_trick=use_relu_trick, pdl=self.pdl,
                     dense_gate_offset=self._dense_gate_w2_offset,
+                    tile_mult=1,
+                    resume_cursor=True,
+                    streaming_store=self.use_fp4_streaming_store,
+                    sorted_tiles=self.use_fp4_causal_exit,
+                    kv_stages=self.fp4_kv_stages,
+                    hoist_tiles=self.use_fp4_hoist_tiles,
+                    fp4_int_mask=self.fp4_int_mask,
+                    fp4_lean_pipe=self.use_fp4_lean_pipe,
+                    fp4_qstages2=self.use_fp4_qstages2,
+                    fp4_static_math=self.use_fp4_static_math,
+                    fp4_fast_cursor=self.use_fp4_fast_cursor,
                 )
                 if compact_w2
                 else None
@@ -2941,21 +2952,26 @@ class RatchetTopK:
                 use_relu_trick=use_relu_trick, pdl=self.pdl, pair_queries=pair_queries,
                 flash_epi=flash_epi, splits=splits, offsets32=use_offsets32_filt,
                 tile_mult=tile_mult_final,
-                resume_cursor=False,
+                resume_cursor=True,
                 dense_gate_offset=self._dense_gate_offset,
+                streaming_store=self.use_streaming_store,
+                sorted_tiles=self.use_causal_exit,
+                interleave_queries=interleave_q,
+                h32_int_relu=self.use_h32_int_relu,
+                h32_static_loop=self.h32_static_loop,
+                h32_sms_mult=self.h32_sms_mult,
+                h64_int_relu=self.use_h64_int_relu,
+                kv_stages=self.fp8_kv_stages,
+                h64_int_mask=self.h64_int_mask,
+                h32_int_mask=self.h32_int_mask,
+                h32_qstages2=self.h32_qstages2,
+                h32_direct_sync=self.h32_direct_sync,
+                h32_static_unroll=self.h32_static_unroll,
+                h32_direct_bounds=self.h32_direct_bounds,
+                h64_epi1=self.h64_epi1,
             )
             k2_dense_fb_resume_fn = (
-                _compile_fp8_ratchet_k2(
-                    heads, top_k, init_c, True, smem_tiles_final, cols_filt, sms,
-                    _sig((*gemm_base, self.dummy_dense, self.starts, self.ends, self._thresh_storage, self.counts_0, self.buf, self.waves[-1])),
-                    use_relu_trick=use_relu_trick, pdl=self.pdl, pair_queries=pair_queries,
-                    flash_epi=flash_epi, splits=splits, offsets32=use_offsets32_filt,
-                    tile_mult=tile_mult_final,
-                    resume_cursor=True,
-                    dense_gate_offset=self._dense_gate_offset,
-                )
-                if heads != 32 and len(final_chunks) > 1
-                else None
+                k2_dense_fb_fn if (heads != 32 and len(final_chunks) > 1) else None
             )
 
             qp_u8_2d = q_probe_buf.view(torch.uint8).reshape(-1, 128)
@@ -2975,25 +2991,9 @@ class RatchetTopK:
                     weights_prepared=use_relu_trick,
                     pdl=self.pdl,
                     tile_mult=tile_mult_final,
-                    resume_cursor=False,
+                    resume_cursor=True,
                 )
-                k2_compact_resume_fn = (
-                    compile_fp8_smem_compact_k2(
-                        probe_slots=probe_slots,
-                        init_cursor=init_c,
-                        strict_gt=True,
-                        max_smem_tiles=smem_tiles_final,
-                        cand_cols=cols_filt,
-                        sms=sms,
-                        use_relu_trick=use_relu_trick,
-                        weights_prepared=use_relu_trick,
-                        pdl=self.pdl,
-                        tile_mult=tile_mult_final,
-                        resume_cursor=True,
-                    )
-                    if len(final_chunks) > 1
-                    else None
-                )
+                k2_compact_resume_fn = k2_compact_fn if len(final_chunks) > 1 else None
                 self._compact_owners = (
                     q_fp8, k_fp8, w_2d, wf_compact, k_norm_buf, q_probe_buf, w_probe_buf,
                     guard_buf, scratch_buf, coeff_buf, d_gate_mode, d_gate_stats,
@@ -3158,27 +3158,9 @@ class RatchetTopK:
                     weights_prepared=use_relu_trick,
                     pdl=self.pdl,
                     tile_mult=tile_mult_final,
-                    resume_cursor=False,
+                    resume_cursor=True,
                 )
-                k2_gather_resume_fn = (
-                    compile_fp8_compact_gather_k2(
-                        num_heads=heads, output_splits=splits,
-                        init_cursor=init_c,
-                        strict_gt=True,
-                        max_smem_tiles=compact_smem_tiles,
-                        cand_cols=cols_filt,
-                        sms=sms,
-                        num_surv_banks=num_surv_banks,
-                        gather_mode=gather_mode,
-                        use_relu_trick=use_relu_trick,
-                        weights_prepared=use_relu_trick,
-                        pdl=self.pdl,
-                        tile_mult=tile_mult_final,
-                        resume_cursor=True,
-                    )
-                    if len(final_chunks) > 1
-                    else None
-                )
+                k2_gather_resume_fn = k2_gather_fn if len(final_chunks) > 1 else None
                 k2_w2_probe_fn = None
                 k2_w2_probe_l1_fn = None
                 k2_w2_probe_l2_fn = None
@@ -3235,7 +3217,7 @@ class RatchetTopK:
                         weights_prepared=use_relu_trick,
                         pdl=self.pdl,
                         tile_mult=w2_tm,
-                        resume_cursor=False,
+                        resume_cursor=True,
                     )
                     k2_w2_dense_fb_fn = _compile_fp8_ratchet_k2(
                         heads, top_k, init_c, True, w2_smem_t, cols_filt, sms,
@@ -3243,8 +3225,23 @@ class RatchetTopK:
                         use_relu_trick=use_relu_trick, pdl=self.pdl, pair_queries=pair_queries,
                         flash_epi=flash_epi, splits=splits, offsets32=use_offsets32_filt,
                         tile_mult=w2_tm,
-                        resume_cursor=False,
+                        resume_cursor=True,
                         dense_gate_offset=self._dense_gate_w2_offset,
+                        streaming_store=self.use_streaming_store,
+                        sorted_tiles=self.use_causal_exit,
+                        interleave_queries=interleave_q,
+                        h32_int_relu=self.use_h32_int_relu,
+                        h32_static_loop=self.h32_static_loop,
+                        h32_sms_mult=self.h32_sms_mult,
+                        h64_int_relu=self.use_h64_int_relu,
+                        kv_stages=self.fp8_kv_stages,
+                        h64_int_mask=self.h64_int_mask,
+                        h32_int_mask=self.h32_int_mask,
+                        h32_qstages2=self.h32_qstages2,
+                        h32_direct_sync=self.h32_direct_sync,
+                        h32_static_unroll=self.h32_static_unroll,
+                        h32_direct_bounds=self.h32_direct_bounds,
+                        h64_epi1=self.h64_epi1,
                     )
                 gate_sample_groups = 8 if dual_l_mode and self.wave_ranges[-2][1] < 512 else 32
                 gate_row_ids_buf = build_gate_sample_row_ids(
@@ -3343,12 +3340,14 @@ class RatchetTopK:
                         use_relu_trick=use_relu_trick,pdl=self.pdl,tile_mult=tile_mult_final) for l in (1,2))
                     small_gather = {}
                     if gather_eight:
-                        for resume in ((False,True) if len(final_chunks)>1 else (False,)):
-                            small_gather[resume] = compile_fp8_compact_gather_k2(
-                                num_heads=32,output_splits=splits,paired_queries=True,init_cursor=init_c,
-                                strict_gt=True,max_smem_tiles=compact_smem_tiles,cand_cols=cols_filt,sms=sms,
-                                num_surv_banks=num_surv_banks,gather_mode=gather_mode,use_relu_trick=use_relu_trick,
-                                weights_prepared=use_relu_trick,pdl=self.pdl,tile_mult=tile_mult_final,resume_cursor=resume)
+                        sg_fn = compile_fp8_compact_gather_k2(
+                            num_heads=32,output_splits=splits,paired_queries=True,init_cursor=init_c,
+                            strict_gt=True,max_smem_tiles=compact_smem_tiles,cand_cols=cols_filt,sms=sms,
+                            num_surv_banks=num_surv_banks,gather_mode=gather_mode,use_relu_trick=use_relu_trick,
+                            weights_prepared=use_relu_trick,pdl=self.pdl,tile_mult=tile_mult_final,resume_cursor=True)
+                        small_gather[False] = sg_fn
+                        if len(final_chunks) > 1:
+                            small_gather[True] = sg_fn
                     if use_phase4a and not use_h32_twotier:
                         small_check = compact_stage(
                             eval_w2_online_gate_dual_l_phase4a,
