@@ -20,7 +20,7 @@ from typing import Any, Dict, Optional, Sequence, Tuple
 
 import torch
 
-from ...batch_invariant.quantization.layout import _offsets, num_blocks, sf_numel
+from ...batch_invariant.quantization import layout as _quant_layout
 from ...batch_invariant.support import compute_capability, unsupported
 from ...gemm.batch_invariant.schedule import chunks_for, mx_class_for
 from ...gemm.batch_invariant.heuristic import family_of
@@ -35,6 +35,7 @@ from .spec_fp8bs import VIEW_PAIR as FP8BS_VIEW_PAIR
 from .spec_mxfp8 import BLOCK as MXFP8_BLOCK
 from .spec_mxfp8 import CLASS as MXFP8_CLASS
 from .spec_mxfp8 import VIEW_PAIR as MXFP8_VIEW_PAIR
+from .spec_nvfp4 import CLASS as NV_CLASS
 from .spec_nvfp4 import INTERMEDIATES as FP4_INTERMEDIATES
 from .spec_w4a16 import K_ALIGN as W4A16_K_ALIGN
 from .spec_w4a16 import MX_BLOCK as W4A16_MX_BLOCK
@@ -261,8 +262,8 @@ def swizzle_128x4_experts(
     """Scatter linear ``[E, rows, K // block]`` scale bytes into 128x4 swizzled ``[E, sf_numel]`` uint8."""
     E = sf.shape[0]
     dev = sf.device
-    numel = sf_numel(rows, K, block, "128x4")
-    idx = _offsets(rows, K, block, "128x4", dev).reshape(-1)
+    numel = _quant_layout.sf_numel(rows, K, block, "128x4")
+    idx = _quant_layout._offsets(rows, K, block, "128x4", dev).reshape(-1)
     src = sf.view(torch.uint8).reshape(E, -1)
     if out is not None:
         if (
@@ -298,13 +299,13 @@ def unswizzle_128x4_experts(
             f"unswizzle_128x4_experts expects 2-D [E, sf_numel], got {tuple(sf_flat.shape)}"
         )
     E, got = sf_flat.shape
-    want = sf_numel(rows, K, block, "128x4")
+    want = _quant_layout.sf_numel(rows, K, block, "128x4")
     if got != want:
         raise ValueError(
             f"swizzled scale buffer has {got} bytes per expert, expected {want} for rows={rows}, K={K}, block={block}"
         )
-    idx = _offsets(rows, K, block, "128x4", sf_flat.device).reshape(-1)
-    nb = num_blocks(K, block)
+    idx = _quant_layout._offsets(rows, K, block, "128x4", sf_flat.device).reshape(-1)
+    nb = _quant_layout.num_blocks(K, block)
     return sf_flat.view(torch.uint8)[:, idx].reshape(E, rows, nb).contiguous()
 
 
@@ -459,18 +460,38 @@ def _fp8_scale_tensor(
     kind: str = "scale",
     validate: bool = True,
     clone: bool = True,
+    prepared: bool = False,
 ) -> torch.Tensor:
     cls = "moe.e4m3"
+    if isinstance(s, torch.Tensor) and not s.is_floating_point():
+        raise TypeError(f"{cls}: {name} must be a floating {kind}, got {s.dtype}")
+    if prepared:
+        if (
+            not isinstance(s, torch.Tensor)
+            or s.dtype != torch.float32
+            or s.numel() != 1
+            or _indexed_device(s.device) != _indexed_device(dev)
+            or not s.is_contiguous()
+        ):
+            raise ValueError(
+                f"{cls}: {name} with prepared=True must be a contiguous 1-element fp32 tensor on {dev}"
+            )
+        return s.reshape(1)
     if isinstance(s, torch.Tensor):
         if s.numel() != 1:
             raise ValueError(
-                f"{cls}: {name} must be a single fp32 {kind}, got shape {tuple(s.shape)}"
+                f"{cls}: {name} must be one fp32 value, got shape {tuple(s.shape)}"
             )
         t = s.reshape(1).to(device=dev, dtype=torch.float32)
         if clone:
             t = t.clone()
     else:
-        t = torch.tensor([float(s)], dtype=torch.float32, device=dev)
+        t = torch.as_tensor(s, dtype=torch.float32, device=dev)
+        if t.numel() != 1:
+            raise ValueError(
+                f"{cls}: {name} must be one fp32 value, got shape {tuple(t.shape)}"
+            )
+        t = t.reshape(1)
     if validate:
         tiny = torch.finfo(torch.float32).tiny
         v = float(t.item())
@@ -489,10 +510,27 @@ def _fp8_expert_scales(
     *,
     validate: bool = True,
     clone: bool = True,
+    prepared: bool = False,
 ) -> torch.Tensor:
     cls = "moe.e4m3"
+    if isinstance(s, torch.Tensor) and not s.is_floating_point():
+        raise TypeError(
+            f"{cls}: {name} must be floating dequantization scales, got {s.dtype}"
+        )
+    if prepared:
+        if (
+            not isinstance(s, torch.Tensor)
+            or tuple(s.shape) != (E,)
+            or s.dtype != torch.float32
+            or _indexed_device(s.device) != _indexed_device(dev)
+            or not s.is_contiguous()
+        ):
+            raise ValueError(
+                f"{cls}: {name} with prepared=True must be a contiguous fp32 tensor of shape [{E}] on {dev}"
+            )
+        return s
     v = torch.as_tensor(s, dtype=torch.float32)
-    if v.numel() != E and not (v.ndim <= 1 and v.numel() == 1):
+    if tuple(v.shape) not in ((), (1,), (E,)):
         hint = (
             ": the gate and up rows of an expert share one scale (requantize the two halves to one scale per expert first)"
             if tuple(v.shape) == (E, 2)
@@ -521,6 +559,8 @@ def prepare_fp8_per_tensor_quantized_weights(
     w1_input_scale: Any,
     w2_input_scale: Any,
     *,
+    w1_input_scale_inv: Optional[Any] = None,
+    w2_input_scale_inv: Optional[Any] = None,
     gated: bool = True,
     act: Optional[str] = None,
     params: Sequence[Optional[float]] = (),
@@ -566,10 +606,22 @@ def prepare_fp8_per_tensor_quantized_weights(
     validate = not prepared
     clone_scales = not prepared
     s_w1 = _fp8_expert_scales(
-        w1_scale, "w1_scale", E, dev, validate=validate, clone=clone_scales
+        w1_scale,
+        "w1_scale",
+        E,
+        dev,
+        validate=validate,
+        clone=clone_scales,
+        prepared=prepared,
     )
     s_w2 = _fp8_expert_scales(
-        w2_scale, "w2_scale", E, dev, validate=validate, clone=clone_scales
+        w2_scale,
+        "w2_scale",
+        E,
+        dev,
+        validate=validate,
+        clone=clone_scales,
+        prepared=prepared,
     )
     kind = "dequantization scale"
     s_x = _fp8_scale_tensor(
@@ -579,6 +631,7 @@ def prepare_fp8_per_tensor_quantized_weights(
         kind=kind,
         validate=validate,
         clone=clone_scales,
+        prepared=prepared,
     )
     s_inter = _fp8_scale_tensor(
         w2_input_scale,
@@ -587,15 +640,44 @@ def prepare_fp8_per_tensor_quantized_weights(
         kind=kind,
         validate=validate,
         clone=clone_scales,
+        prepared=prepared,
     )
-    m_x_raw = torch.reciprocal(s_x)
-    m_inter_raw = torch.reciprocal(s_inter)
-    m_x = _fp8_scale_tensor(
-        m_x_raw, "1 / w1_input_scale", dev, validate=validate, clone=False
-    )
-    m_inter = _fp8_scale_tensor(
-        m_inter_raw, "1 / w2_input_scale", dev, validate=validate, clone=False
-    )
+    if w1_input_scale_inv is not None:
+        m_x = _fp8_scale_tensor(
+            w1_input_scale_inv,
+            "w1_input_scale_inv",
+            dev,
+            kind="reciprocal scale",
+            validate=validate,
+            clone=clone_scales,
+            prepared=prepared,
+        )
+    else:
+        m_x = _fp8_scale_tensor(
+            torch.reciprocal(s_x),
+            "1 / w1_input_scale",
+            dev,
+            validate=validate,
+            clone=False,
+        )
+    if w2_input_scale_inv is not None:
+        m_inter = _fp8_scale_tensor(
+            w2_input_scale_inv,
+            "w2_input_scale_inv",
+            dev,
+            kind="reciprocal scale",
+            validate=validate,
+            clone=clone_scales,
+            prepared=prepared,
+        )
+    else:
+        m_inter = _fp8_scale_tensor(
+            torch.reciprocal(s_inter),
+            "1 / w2_input_scale",
+            dev,
+            validate=validate,
+            clone=False,
+        )
 
     s_w1 = _copy_into(s_w1, _out_tensor(out, "s_w1"), "s_w1")
     s_w2 = _copy_into(s_w2, _out_tensor(out, "s_w2"), "s_w2")
@@ -855,7 +937,7 @@ def prepare_fp8_block_quantized_weights(
                 ("w1_block_scale", w1_block_scale, N1, H),
                 ("w2_block_scale", w2_block_scale, H, I),
             ):
-                want = (E, sf_numel(rows, K, MXFP8_BLOCK, "128x4"))
+                want = (E, _quant_layout.sf_numel(rows, K, MXFP8_BLOCK, "128x4"))
                 if sf.dtype not in sf_dtypes or tuple(sf.shape) != want:
                     raise unsupported(
                         MXFP8_CLASS,
@@ -881,7 +963,7 @@ def prepare_fp8_block_quantized_weights(
                 ("w1_block_scale", w1_block_scale, N1, H),
                 ("w2_block_scale", w2_block_scale, H, I),
             ):
-                want_lin = (E, rows, num_blocks(K, MXFP8_BLOCK))
+                want_lin = (E, rows, _quant_layout.num_blocks(K, MXFP8_BLOCK))
                 if sf.dtype not in sf_dtypes or tuple(sf.shape) != want_lin:
                     raise unsupported(
                         MXFP8_CLASS,
@@ -1013,20 +1095,48 @@ def _fp4_scale_vector(
     *,
     validate: bool = True,
     clone: bool = True,
+    prepared: bool = False,
 ) -> torch.Tensor:
+    limit = (
+        f"{name}: finite, positive and normal floating multipliers of shape [{E}] "
+        f"(one per expert; one element broadcasts) on the weights' device or the host"
+    )
+    if isinstance(s, torch.Tensor):
+        if not s.is_floating_point():
+            raise TypeError(
+                f"{NV_CLASS}: {name} must be floating multipliers, got {s.dtype}"
+            )
+        if s.device.type != "cpu" and _indexed_device(s.device) != _indexed_device(dev):
+            raise unsupported(
+                NV_CLASS, f"{name} on {s.device} with weights on {dev}", limit
+            )
+    if prepared:
+        if (
+            not isinstance(s, torch.Tensor)
+            or tuple(s.shape) != (E,)
+            or s.dtype != torch.float32
+            or _indexed_device(s.device) != _indexed_device(dev)
+            or not s.is_contiguous()
+        ):
+            raise unsupported(
+                NV_CLASS,
+                f"{name} with prepared=True",
+                f"a contiguous fp32 tensor of shape [{E}] on {dev}",
+            )
+        return s
     v = torch.as_tensor(s, dtype=torch.float32)
-    if v.numel() != E and not (v.ndim <= 1 and v.numel() == 1):
-        raise ValueError(
-            f"{name} must have shape [{E}] (one fp32 scale per expert), got {tuple(v.shape)}"
-        )
+    if tuple(v.shape) not in ((), (1,), (E,)):
+        raise unsupported(NV_CLASS, f"{name} of shape {tuple(v.shape)}", limit)
     v = v.reshape(-1).expand(E).to(dev)
     if clone or not v.is_contiguous():
         v = v.clone(memory_format=torch.contiguous_format)
     if validate:
         tiny = torch.finfo(torch.float32).tiny
         if not bool(torch.isfinite(v).all()) or not bool((v >= tiny).all()):
-            raise ValueError(
-                f"{name} must be finite positive normal fp32 scales (at least {tiny:.4g})"
+            raise unsupported(
+                NV_CLASS,
+                f"{name} with non-finite, non-positive or subnormal entries",
+                limit,
             )
     return v
 
@@ -1086,6 +1196,7 @@ def prepare_fp4_quantized_weights(
     params: Sequence[Optional[float]] = (),
     intermediate: str = "per_token",
     intermediate_scales: Optional[torch.Tensor] = None,
+    intermediate_scales_inv: Optional[torch.Tensor] = None,
     device: Optional[torch.device] = None,
     inplace: bool = False,
     gate_first: bool = False,
@@ -1100,14 +1211,18 @@ def prepare_fp4_quantized_weights(
             f"intermediate must be one of {FP4_INTERMEDIATES}, not {intermediate!r}"
         )
     if not pair.scaled and (
-        intermediate != "per_token" or intermediate_scales is not None
+        intermediate != "per_token"
+        or intermediate_scales is not None
+        or intermediate_scales_inv is not None
     ):
         raise unsupported(
             pair.cls,
             f"intermediate={intermediate!r}",
             "the intermediate quantized per 32-element block by the class itself (the static class is the NVFP4 pair's)",
         )
-    if intermediate_scales is not None and intermediate != "static":
+    if (
+        intermediate_scales is not None or intermediate_scales_inv is not None
+    ) and intermediate != "static":
         raise unsupported(
             pair.cls,
             f"intermediate_scales with intermediate={intermediate!r}",
@@ -1163,14 +1278,15 @@ def prepare_fp4_quantized_weights(
             ("w1_block_scale", w1_block_scale, N1, H),
             ("w2_block_scale", w2_block_scale, H, I),
         ):
-            want = (E, rows, num_blocks(K, pair.block))
+            want = (E, rows, _quant_layout.num_blocks(K, pair.block))
             if sf.dtype not in sf_dtypes or tuple(sf.shape) != want:
                 raise unsupported(
                     pair.cls,
                     f"{name} {sf.dtype} {tuple(sf.shape)}",
                     f"the linear block scales {list(want)} of dtype "
                     + " / ".join(str(d).replace("torch.", "") for d in sf_dtypes)
-                    + f" (one scale per {pair.block} elements of a row, row-major; pass prepared=True for 128x4 swizzled buffers)",
+                    + f" (one scale per {pair.block} elements of a row, row-major; a swizzled or flattened buffer "
+                    "is not taken unless prepared=True)",
                 )
     if pair.scaled and global_scales is None:
         raise unsupported(
@@ -1196,6 +1312,7 @@ def prepare_fp4_quantized_weights(
             dev,
             validate=validate,
             clone=clone_scales,
+            prepared=prepared,
         )
         alpha2 = _fp4_scale_vector(
             global_scales[1],
@@ -1204,6 +1321,7 @@ def prepare_fp4_quantized_weights(
             dev,
             validate=validate,
             clone=clone_scales,
+            prepared=prepared,
         )
         alpha1 = _copy_into(alpha1, _out_tensor(out, "gemm1_alpha"), "gemm1_alpha")
         alpha2 = _copy_into(alpha2, _out_tensor(out, "gemm2_alpha"), "gemm2_alpha")
@@ -1218,9 +1336,21 @@ def prepare_fp4_quantized_weights(
                     dev,
                     validate=validate,
                     clone=clone_scales,
+                    prepared=prepared,
                 )
             )
-            inv_inter_src = torch.reciprocal(gs_inter_src).contiguous()
+            if intermediate_scales_inv is not None:
+                inv_inter_src = _fp4_scale_vector(
+                    intermediate_scales_inv,
+                    "intermediate_scales_inv",
+                    E,
+                    dev,
+                    validate=validate,
+                    clone=clone_scales,
+                    prepared=prepared,
+                )
+            else:
+                inv_inter_src = torch.reciprocal(gs_inter_src).contiguous()
             gs_inter = _copy_into(
                 gs_inter_src,
                 _out_tensor(out, "intermediate_scale"),

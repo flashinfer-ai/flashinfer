@@ -4345,7 +4345,13 @@ class BatchInvariantFp8BlockConfig:
         gate_first: bool = False,
     ) -> Any:
         """Inverse of ``prepare_quantized_weights``: restores interleaved ``w1`` (and optional block scales,
-        unswizzling 128x4 padded MXFP8 scales back to linear ``[E, rows, K // 32]``) to canonical layout."""
+        unswizzling 128x4 padded MXFP8 scales back to linear ``[E, rows, K // 32]``) to canonical layout.
+
+        * When ``inplace=True``, ``w1`` is restored in place (and DeepSeekFp8 block scales keep their storage).
+        * For MXFP8, 2-D 128x4 swizzled ``w1_block_scale`` / ``w2_block_scale`` change shape to 3-D linear tensors
+          and are returned as newly allocated tensors; callers passing block scales must capture and rebind the
+          returned tensors rather than discarding the return value.
+        """
         from .batch_invariant.runner_fp8_block import (
             PAIR_DEEPSEEK_FP8,
             PAIR_MXFP8,
@@ -4561,6 +4567,8 @@ class BatchInvariantFp8PerTensorConfig:
         *,
         w1_input_scale,
         w2_input_scale,
+        w1_input_scale_inv: Optional[Any] = None,
+        w2_input_scale_inv: Optional[Any] = None,
         num_local_experts: Optional[int] = None,
         hidden_size: Optional[int] = None,
         intermediate_size: Optional[int] = None,
@@ -4575,7 +4583,10 @@ class BatchInvariantFp8PerTensorConfig:
 
         * ``gate_first=True``: accepts ``[gate; up]`` row order instead of canonical ``[up; gate]``.
         * ``inplace=True``: permutes ``w1`` in its own storage (preserving ``data_ptr()``).
-        * ``prepared=True``: aliases already-interleaved ``w1`` and ``w2`` with no copy and no host-sync scale checks.
+        * ``prepared=True``: aliases already-interleaved ``w1``, ``w2``, contiguous fp32 ``[E]`` expert scales,
+          and 1-element fp32 activation scales with no copy and no host-sync checks. Pass precomputed
+          ``w1_input_scale_inv`` and ``w2_input_scale_inv`` to alias ``m_x`` / ``m_inter`` zero-copy without
+          recomputing reciprocals.
         * ``out``: optional previous view dict whose derived scale tensors (``s_w1``, ``s_w2``, ``s_x``, ``s_inter``,
           ``m_x``, ``m_inter``) are updated in place via ``.copy_()`` to preserve buffer addresses across reloads.
         """
@@ -4608,6 +4619,8 @@ class BatchInvariantFp8PerTensorConfig:
             w2_scale,
             w1_input_scale,
             w2_input_scale,
+            w1_input_scale_inv=w1_input_scale_inv,
+            w2_input_scale_inv=w2_input_scale_inv,
             gated=chain.gated,
             act=chain.act,
             params=chain.params,
@@ -4870,6 +4883,7 @@ class BatchInvariantFp4Config:
         device: Optional[torch.device] = None,
         intermediate: str = "per_token",
         intermediate_scales: Optional[torch.Tensor] = None,
+        intermediate_scales_inv: Optional[torch.Tensor] = None,
         inplace: bool = False,
         gate_first: bool = False,
         prepared: bool = False,
@@ -4880,8 +4894,10 @@ class BatchInvariantFp4Config:
         * ``gate_first=True``: accepts ``[gate; up]`` row order instead of canonical ``[up; gate]``.
         * ``inplace=True``: interleaves ``w1`` in its own storage (preserving ``data_ptr()``; note 128x4 swizzled
           block scales may be larger than linear scales when rows or K/block are not multiples of 128 / 4).
-        * ``prepared=True``: aliases already-interleaved weights and 128x4 swizzled block scales with zero copies
-          and no host-sync scale checks.
+        * ``prepared=True``: aliases already-interleaved weights, 128x4 swizzled block scales, and contiguous fp32
+          ``[E]`` global/intermediate scales with zero copies and no host-sync checks. For ``intermediate='static'``,
+          pass precomputed ``intermediate_scales_inv`` to alias ``intermediate_inv_scale`` zero-copy without
+          recomputing reciprocals.
         * ``out``: optional previous view dict whose swizzled scale buffers and NVFP4 derived scales
           (``gemm1_alpha``, ``gemm2_alpha``, ``intermediate_scale``, ``intermediate_inv_scale``) are updated in
           place to preserve buffer addresses across reloads and CUDA graphs.
@@ -4930,6 +4946,7 @@ class BatchInvariantFp4Config:
             params=chain.params,
             intermediate=intermediate,
             intermediate_scales=intermediate_scales,
+            intermediate_scales_inv=intermediate_scales_inv,
             device=device,
             inplace=inplace,
             gate_first=gate_first,
@@ -4951,7 +4968,13 @@ class BatchInvariantFp4Config:
         gate_first: bool = False,
     ) -> Any:
         """Inverse of ``prepare_quantized_weights``: restores interleaved packed ``w1`` (and optional 128x4
-        swizzled block scales back to linear ``[E, rows, K // block]``) to canonical layout."""
+        swizzled block scales back to linear ``[E, rows, K // block]``) to canonical layout.
+
+        * When ``inplace=True``, ``w1`` is restored in place.
+        * 2-D 128x4 swizzled ``w1_block_scale`` / ``w2_block_scale`` change shape to 3-D linear tensors and are
+          returned as newly allocated tensors; callers passing block scales must capture and rebind the returned
+          tensors rather than discarding the return value.
+        """
         from .batch_invariant.runner_fp4 import PAIRS
         from .batch_invariant.spec import activation_of
         from .batch_invariant.weight_layout import restore_fp4_weights
@@ -5134,7 +5157,13 @@ class BatchInvariantW4A16Config:
         gate_first: bool = False,
     ) -> Any:
         """Inverse of ``prepare_quantized_weights``: restores interleaved packed ``w1`` (and optional k-tile-major
-        ``int32`` or row-major ``uint8`` scales back to row-major ``uint8``) to canonical layout."""
+        ``int32`` or row-major ``uint8`` scales back to row-major ``uint8``) to canonical layout.
+
+        * When ``inplace=True``, ``w1`` is restored in place.
+        * Packed ``int32`` ``w1_block_scale`` / ``w2_block_scale`` change dtype and shape back to ``uint8`` and are
+          returned as newly allocated tensors; callers passing block scales must capture and rebind the returned
+          tensors rather than discarding the return value.
+        """
         from .batch_invariant.spec import activation_of
         from .batch_invariant.weight_layout import restore_w4a16_weights
 

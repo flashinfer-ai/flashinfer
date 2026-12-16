@@ -644,3 +644,193 @@ def test_validation_errors_and_float8_scale_dtypes():
     assert s2_r.dtype == torch.float8_e4m3fn
     assert torch.equal(s1_r.view(torch.uint8), s1_e4m3.view(torch.uint8))
     assert torch.equal(s2_r.view(torch.uint8), s2_e4m3.view(torch.uint8))
+
+
+def test_integer_scales_and_swizzled_error_wording_and_layout_monkeypatch(monkeypatch):
+    from flashinfer.batch_invariant.quantization import layout as q_layout
+    from flashinfer.batch_invariant.support import BatchInvariantUnsupportedError
+
+    E, I, H = 4, 32, 64
+    w1_fp8 = _rand_e4m3((E, 2 * I, H), seed=101)
+    w2_fp8 = _rand_e4m3((E, H, I), seed=102)
+    s_ok = torch.ones(E, dtype=torch.float32)
+    s_in = torch.tensor([0.5], dtype=torch.float32)
+
+    # Integer scales raise TypeError("... floating ...") in FP8 per-tensor and FP4
+    with pytest.raises(TypeError, match="floating"):
+        BatchInvariantFp8PerTensorConfig.prepare_quantized_weights(
+            w1_fp8,
+            torch.ones(E, dtype=torch.int32),
+            w2_fp8,
+            s_ok,
+            w1_input_scale=s_in,
+            w2_input_scale=s_in,
+        )
+    with pytest.raises(TypeError, match="floating"):
+        BatchInvariantFp8PerTensorConfig.prepare_quantized_weights(
+            w1_fp8,
+            s_ok,
+            w2_fp8,
+            s_ok,
+            w1_input_scale=torch.tensor([1], dtype=torch.int64),
+            w2_input_scale=s_in,
+        )
+
+    w1_fp4 = torch.randint(0, 256, (E, 2 * I, H // 2), dtype=torch.uint8)
+    w2_fp4 = torch.randint(0, 256, (E, H, I // 2), dtype=torch.uint8)
+    s1_fp4 = torch.randint(1, 120, (E, 2 * I, H // 16), dtype=torch.uint8)
+    s2_fp4 = torch.randint(1, 120, (E, H, I // 16), dtype=torch.uint8)
+    with pytest.raises(TypeError, match="floating"):
+        BatchInvariantFp4Config.prepare_quantized_weights(
+            w1_fp4,
+            s1_fp4,
+            w2_fp4,
+            s2_fp4,
+            w1_global_scale=torch.ones(E, dtype=torch.int32),
+            w2_global_scale=s_ok,
+        )
+
+    # Non-linear FP4 block scale error preserves "swizzled or flattened" wording
+    swizzled = torch.zeros(
+        E, q_layout.sf_numel(2 * I, H, 16, "128x4"), dtype=torch.uint8
+    )
+    with pytest.raises(BatchInvariantUnsupportedError, match="swizzled or flattened"):
+        BatchInvariantFp4Config.prepare_quantized_weights(
+            w1_fp4,
+            swizzled,
+            w2_fp4,
+            s2_fp4,
+            w1_global_scale=s_ok,
+            w2_global_scale=s_ok,
+        )
+
+    # Monkeypatching layout._offsets is observed by weight_layout (exception-safe inplace)
+    def fail(*args, **kwargs):
+        raise RuntimeError("simulated allocation failure")
+
+    mine = w1_fp4.clone()
+    with monkeypatch.context() as mp:
+        mp.setattr(q_layout, "_offsets", fail)
+        with pytest.raises(RuntimeError, match="simulated allocation failure"):
+            BatchInvariantFp4Config.prepare_quantized_weights(
+                mine,
+                s1_fp4,
+                w2_fp4,
+                s2_fp4,
+                w1_global_scale=s_ok,
+                w2_global_scale=s_ok,
+                inplace=True,
+            )
+    assert torch.equal(mine, w1_fp4)
+
+
+def test_prepared_true_zero_copy_inverse_scales_and_strict_shape(monkeypatch):
+    from flashinfer.batch_invariant.support import BatchInvariantUnsupportedError
+
+    E, I, H = 4, 64, 128
+
+    def no_reciprocal(*args, **kwargs):
+        raise AssertionError(
+            "torch.reciprocal must not be called when inv scales are provided"
+        )
+
+    # FP8 per-tensor: prepared=True with precomputed inv scales aliases EVERY tensor zero-copy
+    w1_fp8 = _rand_e4m3((E, 2 * I, H), seed=111)
+    w2_fp8 = _rand_e4m3((E, H, I), seed=112)
+    s_w1 = torch.linspace(0.5, 1.5, E, dtype=torch.float32)
+    s_w2 = torch.linspace(0.25, 1.25, E, dtype=torch.float32)
+    s_x = torch.tensor([0.5], dtype=torch.float32)
+    s_inter = torch.tensor([0.25], dtype=torch.float32)
+    m_x = torch.tensor([2.0], dtype=torch.float32)
+    m_inter = torch.tensor([4.0], dtype=torch.float32)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(torch, "reciprocal", no_reciprocal)
+        v_fp8 = BatchInvariantFp8PerTensorConfig.prepare_quantized_weights(
+            w1_fp8,
+            s_w1,
+            w2_fp8,
+            s_w2,
+            w1_input_scale=s_x,
+            w2_input_scale=s_inter,
+            w1_input_scale_inv=m_x,
+            w2_input_scale_inv=m_inter,
+            prepared=True,
+        )
+    assert v_fp8["w1q"].data_ptr() == w1_fp8.data_ptr()
+    assert v_fp8["w2q"].data_ptr() == w2_fp8.data_ptr()
+    assert v_fp8["s_w1"].data_ptr() == s_w1.data_ptr()
+    assert v_fp8["s_w2"].data_ptr() == s_w2.data_ptr()
+    assert v_fp8["s_x"].data_ptr() == s_x.data_ptr()
+    assert v_fp8["s_inter"].data_ptr() == s_inter.data_ptr()
+    assert v_fp8["m_x"].data_ptr() == m_x.data_ptr()
+    assert v_fp8["m_inter"].data_ptr() == m_inter.data_ptr()
+
+    # Shape [1] broadcast scale is rejected under prepared=True (no hidden clone)
+    with pytest.raises(ValueError, match="prepared=True"):
+        BatchInvariantFp8PerTensorConfig.prepare_quantized_weights(
+            w1_fp8,
+            torch.tensor([1.0], dtype=torch.float32),
+            w2_fp8,
+            s_w2,
+            w1_input_scale=s_x,
+            w2_input_scale=s_inter,
+            w1_input_scale_inv=m_x,
+            w2_input_scale_inv=m_inter,
+            prepared=True,
+        )
+
+    # NVFP4 static: prepared=True with precomputed intermediate_scales_inv aliases zero-copy
+    w1_fp4 = torch.randint(0, 256, (E, 2 * I, H // 2), dtype=torch.uint8)
+    w2_fp4 = torch.randint(0, 256, (E, H, I // 2), dtype=torch.uint8)
+    s1_lin = torch.randint(1, 120, (E, 2 * I, H // 16), dtype=torch.uint8)
+    s2_lin = torch.randint(1, 120, (E, H, I // 16), dtype=torch.uint8)
+    g1 = torch.linspace(0.5, 1.5, E, dtype=torch.float32)
+    g2 = torch.linspace(0.25, 0.75, E, dtype=torch.float32)
+    gi = torch.linspace(1.0, 2.0, E, dtype=torch.float32)
+    gi_inv = torch.reciprocal(gi).contiguous()
+
+    v_init = BatchInvariantFp4Config.prepare_quantized_weights(
+        w1_fp4,
+        s1_lin,
+        w2_fp4,
+        s2_lin,
+        w1_global_scale=g1,
+        w2_global_scale=g2,
+        intermediate="static",
+        intermediate_scales=gi,
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(torch, "reciprocal", no_reciprocal)
+        v_prep = BatchInvariantFp4Config.prepare_quantized_weights(
+            v_init["gemm1_weights"],
+            v_init["gemm1_weights_scale"],
+            v_init["gemm2_weights"],
+            v_init["gemm2_weights_scale"],
+            w1_global_scale=g1,
+            w2_global_scale=g2,
+            intermediate="static",
+            intermediate_scales=gi,
+            intermediate_scales_inv=gi_inv,
+            prepared=True,
+        )
+    assert v_prep["gemm1_weights"].data_ptr() == v_init["gemm1_weights"].data_ptr()
+    assert v_prep["gemm1_alpha"].data_ptr() == g1.data_ptr()
+    assert v_prep["gemm2_alpha"].data_ptr() == g2.data_ptr()
+    assert v_prep["intermediate_scale"].data_ptr() == gi.data_ptr()
+    assert v_prep["intermediate_inv_scale"].data_ptr() == gi_inv.data_ptr()
+
+    # Shape [1] broadcast global scale is rejected under prepared=True (no hidden clone)
+    with pytest.raises(BatchInvariantUnsupportedError, match="prepared=True"):
+        BatchInvariantFp4Config.prepare_quantized_weights(
+            v_init["gemm1_weights"],
+            v_init["gemm1_weights_scale"],
+            v_init["gemm2_weights"],
+            v_init["gemm2_weights_scale"],
+            w1_global_scale=torch.tensor([1.0], dtype=torch.float32),
+            w2_global_scale=g2,
+            intermediate="static",
+            intermediate_scales=gi,
+            intermediate_scales_inv=gi_inv,
+            prepared=True,
+        )
