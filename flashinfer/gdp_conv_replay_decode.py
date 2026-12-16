@@ -241,8 +241,9 @@ def gdp_conv_replay(
     - GDP_CONV_REPLAY_VALIDATE=1 (environment, read at import; a debugging aid) sends every call through the full host
       checks and adds checks that copy the metadata to the host (one sync per call): state_indices of live rows
       < pool and conv_state_indices < conv_state lines (>= 0), the trackers' ranges (above; hist_bank 0 / 1), distinct
-      live slots in each, and out / workspace byte ranges disjoint from every other argument. A failure raises
-      ValueError before any launch. Not for CUDA graph capture: the host copies are illegal while a stream captures.
+      live slots in each, and out / workspace byte ranges (first to last byte, the gaps of strided views included)
+      disjoint from every other argument. A failure raises ValueError before any launch. Not for CUDA graph capture:
+      the host copies are illegal while a stream captures.
     - PDL contract (enable_pdl=True, opt-in): the op may start, and read its other inputs, while its PDL predecessor
       (the kernel launched just before it on the stream, normally in_proj) still runs. Complete before that
       predecessor starts: all metadata (state_indices, conv_state_indices, ring_start, hist_len, valid_len, hist_bank,
@@ -315,7 +316,7 @@ def gdp_gated_rmsnorm(
     ----------
     x : torch.Tensor
         BF16 [rows, heads, 64] (or [rows, 64 * heads]) on the current CUDA device: unit stride over the 64 * heads
-        values, 16-B aligned base and row stride. rows * heads < 2^28.
+        values, 16-B aligned base and row stride. rows * heads < 2^28, heads < 2^25.
     z : torch.Tensor
         The gate, shaped and aligned like x (it may be the gate columns of the in_proj output).
     weight : torch.Tensor
@@ -342,9 +343,10 @@ def gdp_gated_rmsnorm(
 
     Notes
     -----
-    sm_100a / sm_103a only. Compiles on first use per head count, row strides, eps and enable_pdl (rows is a run-time
-    extent; two lane layouts by size): warm up every head count and row stride you will call before CUDA graph
-    capture.
+    sm_100a / sm_103a only. Compiles on first use per head count, row strides, eps, enable_pdl and lane layout (rows
+    is a run-time extent; rows * heads >= 98304 selects 4 lanes per head, fewer rows 8): before CUDA graph capture,
+    warm up every combination of these you will call, with a row count on each side of 98304 / heads if your row
+    counts span it.
     """
     return _op.gdp_gated_rmsnorm(x, z, weight, eps, out=out, enable_pdl=enable_pdl)
 
@@ -567,8 +569,11 @@ def gdp_conv_replay_materialize(
         int64 [L], the conv states [lines, R_c, 704 H] BF16. All layers share H, the slot count, R_c and the state
         dtype; 16-B aligned bases and strides; the tables themselves contiguous.
     src_slots, dst_slots : torch.Tensor
-        CUDA int32 [L, B], contiguous: source and destination pool slot per layer and request (conv lines use the same
-        ids).
+        CUDA int32 [L, B], contiguous: source and destination pool slot per layer and request. Each id is both the
+        pool slot and the conv-state line, so callers must keep a request's state slot and conv line equal
+        (``gdp_conv_replay``'s ``state_indices`` == ``conv_state_indices`` for that request, as vLLM and TensorRT-LLM
+        do). With independently indexed pools the published state and conv window would come from different requests
+        (not checked).
     ring_start : torch.Tensor
         CUDA int32 [B]: the request's ``ring_start`` tracker after the step's tracker commit (Mamba-2's ring_start);
         it marks history entry 0. canonical: history entry j at slot

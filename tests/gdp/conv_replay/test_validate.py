@@ -295,3 +295,12 @@ def test_gdp_gated_rmsnorm_rejects_capability(capability, monkeypatch):
     )
     with pytest.raises(ValueError, match="B200/B300 required"):
         gdp_kernels.gdp_gated_rmsnorm(x, x.clone(), weight, 1e-5)
+
+
+def test_gdp_gated_rmsnorm_rejects_huge_head_count():
+    """heads >= 2^25 raises ValueError before any device work (the kernel's column offsets are int32); meta tensors,
+    so no memory is allocated."""
+    for shape in ((1, 1 << 25, 64), (1, 64 << 25)):
+        x = torch.empty(shape, dtype=torch.bfloat16, device="meta")
+        with pytest.raises(ValueError, match="heads < 2\\^25"):
+            gdp_kernels.gdp_gated_rmsnorm(x, x, x, 1e-5)

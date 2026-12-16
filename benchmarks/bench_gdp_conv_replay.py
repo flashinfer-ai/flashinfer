@@ -230,9 +230,7 @@ def make_inputs(tokens, batch, heads, seed=0, accept_p=ACCEPT_P):
         ),
         hist_len=i32(stationary_hist_len(batch, tokens, g, accept_p)),
         valid_len=i32(torch.full((batch,), tokens)),
-        rand_seed=torch.randint(0, 2**31 - 1, (1,), generator=g, dtype=torch.int64).to(
-            dev
-        ),
+        rand_seed=torch.randint(0, 2**32, (1,), generator=g, dtype=torch.int64).to(dev),
         hist_layout=layout,
     )
     if layout == "banked":

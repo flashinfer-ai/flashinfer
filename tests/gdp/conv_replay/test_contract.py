@@ -615,17 +615,21 @@ def test_fast_path_rejects_like_full_path(tokens, batch, fused):
 @GPU
 @pytest.mark.parametrize(
     "tokens,batches,fused",
-    [(8, (1, 2, 3), True), (4, (16, 17, 18), True), (8, (64, 65, 66), False)],
+    [(8, (1, 2, 3), True), (4, (17, 18, 19), True), (8, (64, 65, 66), False)],
 )
 def test_run_time_batch(tokens, batches, fused, monkeypatch):
     """B is a run-time value of the builds: batch sizes of one dispatch row and one batch plan (fused_batch_plan /
-    gdp_batch_plan) share their builds: only the first of them compiles (if nothing built them before); every launch matches the reference, and an `out` of another
-    batch size is rejected after the shared build has run."""
-    from flashinfer.gdp_conv_replay_kernels import conv, gdp, op, pair
+    gdp_batch_plan) share their builds: the first of them builds (fresh in-process caches: compiled, or loaded from
+    the disk cache), the others build nothing; every launch matches the reference, and an `out` of another batch size
+    is rejected after the shared build has run. The batches kept are those whose plan on this GPU, with the launch's
+    `fused`, equals the first one's (the tables differ by architecture: on B300, T8 B3 H80 is in another row than
+    B1 / B2); at least two remain."""
+    from flashinfer.gdp_conv_replay_kernels import conv, gdp, host, op, pair
     from flashinfer.gdp_conv_replay_kernels import fused as fused_mod
 
     builds = []
-    for module in (conv, fused_mod, gdp, op, pair):
+    # host: pair.prepare_pair imports compile_ffi from host inside the function
+    for module in (conv, fused_mod, gdp, op, pair, host):
         if hasattr(module, "compile_ffi"):
             real = module.compile_ffi
             monkeypatch.setattr(
@@ -634,11 +638,20 @@ def test_run_time_batch(tokens, batches, fused, monkeypatch):
                 lambda *a, _real=real, **k: builds.append(k.get("cache_key"))
                 or _real(*a, **k),
             )
-    rows = {
-        repr(dispatch.select_kernels(tokens, b, 80, "cuda", hist_layout="canonical"))
-        for b in batches
-    }
-    assert len(rows) == 1 and _fused(tokens, batches[0], 80) == fused
+    monkeypatch.setattr(
+        fused_mod, "_COMPILED", {}
+    )  # the op's cached launchers check these and rebuild
+    monkeypatch.setattr(pair, "_COMPILED", {})
+
+    def plan(b):
+        return repr(
+            dispatch.select_kernels(
+                tokens, b, 80, "cuda", fused=fused, hist_layout="canonical"
+            )
+        )
+
+    batches = [b for b in batches if plan(b) == plan(batches[0])]
+    assert len(batches) >= 2, batches
     counts = []
     for i, batch in enumerate(batches):
         step = make_step(tokens, batch, seed=5300 + batch)
@@ -653,7 +666,7 @@ def test_run_time_batch(tokens, batches, fused, monkeypatch):
             )
             with pytest.raises(ValueError):
                 run(step, step.mutable(), fused=fused, out=wrong)
-    assert counts[1:] == [0] * (len(batches) - 1), counts
+    assert counts[0] >= 1 and counts[1:] == [0] * (len(batches) - 1), counts
 
 
 @GPU
@@ -831,8 +844,8 @@ def _padded_batch(step, batch):
 # (T, B): batch offsets past 2^31 elements in the separate path's q_buf / v_buf / out (T8 B27000: v_buf row 26999 at
 # element 3.3e9, q_buf 2.2e9; T4 B53000: q_buf 2.2e9, v_buf 3.3e9, out 1.1e9), and in x / ab / z rows on every path
 # (row pitch 772 H = 61760 elements: row 216000 at 1.3e10). The pair's workspace passes 2^31 bytes (a 64-bit run-time
-# extent). fused: the fused kernel instead of the separate pair; norm: with gated_norm (T8: the epilogue, T4: the
-# standalone norm kernel, as dispatched). The reference is the same requests at the end of a B600 batch: the same
+# extent). fused: the fused kernel instead of the separate pair; norm: the gated norm's placement, explicit (the
+# dispatch's choice differs by architecture), or None (no norm). The reference is the same requests at the end of a B600 batch: the same
 # dispatch row and launch options (> 128 / > 9 waves), so the same bytes. zero_inactive_out=True makes the inactive
 # output rows +0 on every path (otherwise unspecified, and the fused kernel leaves them as they were).
 @GPU
@@ -840,13 +853,13 @@ def _padded_batch(step, batch):
 @pytest.mark.parametrize(
     "tokens,batch,fused,norm",
     [
-        (8, 27000, False, False),
-        (4, 53000, False, False),
-        (8, 27000, True, False),
-        (4, 53000, True, False),
-        (8, 27000, False, True),
-        (8, 27000, True, True),
-        (4, 53000, False, True),
+        (8, 27000, False, None),
+        (4, 53000, False, None),
+        (8, 27000, True, None),
+        (4, 53000, True, None),
+        (8, 27000, False, "epilogue_lanes"),
+        (8, 27000, True, "epilogue_lanes"),
+        (4, 53000, False, "standalone"),
     ],
 )
 def test_batch_beyond_2_31(tokens, batch, fused, norm):
@@ -878,15 +891,28 @@ def test_batch_beyond_2_31(tokens, batch, fused, norm):
 
     def norm_kw(s):
         return (
-            dict(gated_norm=(s.proj[:, : 64 * s.heads], weight, 1e-5)) if norm else {}
+            dict(
+                gated_norm=(s.proj[:, : 64 * s.heads], weight, 1e-5),
+                gated_norm_placement=norm,
+            )
+            if norm
+            else {}
         )
 
     ref_step = _padded_batch(step, ref_batch)
-    assert dispatch.select_kernels(
-        tokens, ref_batch, step.heads, "cuda", fused=fused, gated_norm=norm or None
-    ) == dispatch.select_kernels(
-        tokens, batch, step.heads, "cuda", fused=fused, gated_norm=norm or None
-    )
+    plans = [
+        dispatch.select_kernels(
+            tokens,
+            b,
+            step.heads,
+            "cuda",
+            fused=fused,
+            hist_layout="canonical",
+            gated_norm=norm,
+        )
+        for b in (ref_batch, batch)
+    ]
+    assert plans[0] == plans[1] and plans[0].gated_norm == norm
     ref_bufs = step.mutable()
     out_ref = run(ref_step, ref_bufs, **kw, **norm_kw(ref_step))[ref_batch - live :]
     bufs = step.mutable()
@@ -2178,6 +2204,43 @@ def test_shared_value_without_rand_seed_raises(dtype):
         )
     torch.cuda.synchronize()
     assert all(torch.equal(before[n], bits(t)) for n, t in bufs.items())
+
+
+@GPU
+@pytest.mark.parametrize("dtype,mode", [(torch.float16, "none"), (torch.float32, None)])
+def test_unused_rand_seed_ignored(dtype, mode, monkeypatch):
+    """A rand_seed the kernels do not read (stochastic_rounding="none", or an FP32 state) is ignored, unchecked: a CPU
+    int64 [1] or a CUDA int32 [2] seed gives the bytes of rand_seed=None, on the full path and on the cached launch."""
+    from flashinfer.gdp_conv_replay_kernels import op as op_module
+
+    monkeypatch.setattr(op_module, "_LAUNCHERS", {})
+    step = make_step(4, 2, 8, seed=1, padding=False)
+    start = step.state.to(dtype)
+
+    def call(seed):
+        bufs = dict(step.mutable(), state=start.clone())
+        args = list(step.args(bufs))[:14]
+        out = gdp_kernels.gdp_conv_replay(
+            *args,
+            seed,
+            scale=SCALE,
+            hist_layout="canonical",
+            stochastic_rounding=mode,
+            zero_inactive_out=True,
+        )
+        torch.cuda.synchronize()
+        return out, bufs
+
+    ref_out, ref_bufs = call(None)
+    for seed in (
+        torch.tensor([7], dtype=torch.int64),
+        torch.tensor([7], dtype=torch.int64),
+        torch.zeros(2, dtype=torch.int32, device="cuda"),
+    ):
+        out, bufs = call(seed)
+        assert torch.equal(bits(out), bits(ref_out))
+        for n in ref_bufs:
+            assert torch.equal(bits(bufs[n]), bits(ref_bufs[n])), n
 
 
 @GPU

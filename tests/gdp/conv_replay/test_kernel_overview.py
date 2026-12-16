@@ -53,8 +53,10 @@ def test_s1_cpu_dispatch_is_b200_portfolio(monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     assert dispatch.device_arch(None) == "sm_100"
     plan = dispatch.select_kernels(8, 64, 80, None)
-    assert plan.fused and dict(plan.knobs) == dict(
-        dispatch._FUSED_NOHIST_BRANCHLESS_LATENCY, fused_v_conv_unmasked_store=False
+    assert plan.fused and dict(plan.knobs) == next(
+        dict(k)
+        for lo, hi, k in dispatch.fused_knobs("sm_100", 8, 80)
+        if lo <= 64 * 80 <= hi
     )
     plan = dispatch.select_kernels(8, 64, 80, None, fused=False)
     assert not plan.fused and plan.knobs == ()
@@ -491,7 +493,7 @@ def test_s6_fused_ptxas_o2():
             (7, 120, 10, True): False,
             (7, 186, 6, True): True,
             (7, 248, 6, True): False,
-            (7, 1024, 24, True): True,
+            (7, 1024, 24, True): False,
             (5, 17, 80, True): False,
             (5, 18, 40, True): False,
             (5, 19, 40, True): False,

@@ -124,6 +124,7 @@ SMOKE = {
     "test_contract.py::test_deterministic": {"8-16"},
     "test_contract.py::test_device_arch": ALL,
     "test_contract.py::test_shared_value_without_rand_seed_raises": ALL,
+    "test_contract.py::test_unused_rand_seed_ignored": ALL,
     "test_contract.py::test_stochastic_rounding_modes_match_forced_flag": {
         "8-4-True-dtype0"
     },

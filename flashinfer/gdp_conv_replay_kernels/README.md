@@ -45,7 +45,7 @@ g_hist = torch.empty(pool, H, 2, S, dtype=torch.float32, device="cuda")
 # new request (after prefill): ring_start = hist_len = hist_bank = 0, rows 0..2 of its line = the prompt's last 3
 # conv inputs
 # per step, before graph replay
-rand_seed = torch.randint(0, 2**31 - 1, (1,), dtype=torch.int64, device="cuda")  # fresh every step
+rand_seed = torch.randint(0, 2**32, (1,), dtype=torch.int64, device="cuda")  # fresh every step, all 32 bits
 
 # per layer: proj = in_proj(hidden), [B*T, ...] with the conv channels then the b / a logits
 out = gdp.gdp_conv_replay(
@@ -166,8 +166,9 @@ Buffers sized for T8 serve every T.
   Padding rows are neither gathered for the update nor scattered back, so no slot is written for them (with the
   default null_block_id -1, `t[-1]` would be the last pool slot, another request's). The boolean selection
   synchronizes with the host; a captured step uses the framework's own index of its live rows instead.
-- **Seed**: `rand_seed`, an int64 [1] device tensor with a fresh random value every step (e.g. `torch.randint` before
-  graph replay), selects stochastic rounding of the FP16 / BF16 checkpoint fold (`stochastic_rounding="shared_value"`);
+- **Seed**: `rand_seed`, an int64 [1] device tensor with a fresh random value in [0, 2^32) every step (e.g.
+  `torch.randint(0, 2**32, (1,), dtype=torch.int64, device="cuda")` before graph replay: a BF16 state uses all 32
+  bits), selects stochastic rounding of the FP16 / BF16 checkpoint fold (`stochastic_rounding="shared_value"`);
   without it (`rand_seed=None`, the default) the fold rounds to nearest. Pass one with an FP16 / BF16 state: stochastic
   rounding keeps the many checkpoint folds of a long decode unbiased in expectation, where round to nearest can
   accumulate a systematic error. A constant or a counter correlates the rounding across steps. `stochastic_rounding`
@@ -329,9 +330,9 @@ drafts: padding shorter drafts to a larger T build is slower than the native bui
   path (a debugging aid; without it no host check that guards memory or results is skipped) and adds the checks of
   device-resident values, with one host sync per call: `state_indices` of live rows below the pool size and
   `conv_state_indices` in [0, conv_state lines), `ring_start`, `hist_len`, `valid_len` and `hist_bank` in their
-  ranges (Contract), distinct live slots in both index vectors, and `out` / `workspace` byte ranges disjoint from every
-  other argument. A failure raises ValueError before any launch. Do not set it while capturing CUDA graphs: the
-  host copies are illegal during stream capture.
+  ranges (Contract), distinct live slots in both index vectors, and `out` / `workspace` byte ranges (first to last
+  byte, the gaps of strided views included) disjoint from every other argument. A failure raises ValueError before
+  any launch. Do not set it while capturing CUDA graphs: the host copies are illegal during stream capture.
 - **out and workspace**: `workspace` (uint8, 128-B aligned, at least
   `flashinfer.gdp_conv_replay_decode.workspace_bytes(T, B, H)` bytes, about 656 B per request, head and token; the fused
   kernel uses none) holds the separate pair's intermediates. `workspace_bytes` is a multiple of 256, so workspaces
@@ -355,7 +356,9 @@ strided view into the in_proj output), w a contiguous BF16 [64 H], eps a float >
 placement, gated_norm.py). The dispatch (`dispatch.GATED_NORM_TABLE`) runs it in the GDP / fused kernel's epilogue
 (`epilogue_lanes` or `epilogue_smem_rows`) at small item counts and as a standalone kernel (the op's PDL dependent, in
 the same host call) above; every placement gives the same bytes. `gdp_gated_rmsnorm(x, z, w, eps)` applies the same norm
-(same kernel and bytes as the standalone placement) to rows outside the op, e.g. after prefill.
+(same kernel and bytes as the standalone placement) to rows outside the op, e.g. after prefill. It compiles per head
+count, row strides, eps, `enable_pdl` and lane layout (4 lanes per head from rows x heads >= 98304, else 8): warm up
+each combination you will capture, with a row count on each side of that bound if your row counts span it.
 
 ## Prefix caching
 
@@ -365,7 +368,11 @@ into another pool slot, all layers in one call, with `gdp_conv_replay`'s `rand_s
 per-layer pointer / stride tables come from `gdp_conv_replay_materialize_tables`. It takes the same selection arrays as
 FlashInfer's Mamba-2 `replayssm_materialize` and GDN `gdn_prefix_materialize`. Call it after the step's tracker update.
 Its `hist_slots` is the history buffers' slot count as `hist_slots(T, layout)` gives it (S per bank banked, R
-canonical), and the tables accept the same banked [pool, H, 2, S, ...] buffers as the op.
+canonical), and the tables accept the same banked [pool, H, 2, S, ...] buffers as the op. Each `src_slots` /
+`dst_slots` id is both the pool slot and the conv-state line, so the materializer requires co-indexed pools: a
+request's `state_indices` and `conv_state_indices` must be equal (vLLM and TensorRT-LLM index both by one block / slot
+id). With independently indexed pools it would publish one request's state with another's conv window; this is not
+checked.
 
 ## Dispatch
 

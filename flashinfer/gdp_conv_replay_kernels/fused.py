@@ -1455,8 +1455,11 @@ def prepare_fused(x, conv_weight, conv_state, conv_state_indices, state, state_i
     """The checks and the compiled kernel of one fused launch (compiled on first use): returns (fn, tensors), and
     fn(*tensors, float(scale), int(flush_min), *norm_call_args(gated_norm)) launches it on the current torch
     stream of the tensors' device. fn is a TVM-FFI function (host.compile_ffi): it checks each call's tensors against
-    the compiled layouts itself, so a caller may reuse it for later calls with other tensors of the same layouts.
-    T = out.shape[1] (1..8) at compile time; shorter windows via valid_len.
+    the compiled layouts itself, so a caller may reuse it for later calls with other tensors of the same layouts and
+    the same batch plan. B is a run-time extent the compiled checks do not bound: fn is built for this call's
+    fused_batch_plan (CLC or one item per CTA, the 64-bit rows, ...), so a call whose B gives another plan must come
+    back through prepare_fused (as run_fused and the op do: the op's cached launches are keyed on B); fn does not
+    check it. T = out.shape[1] (1..8) at compile time; shorter windows via valid_len.
 
     x            [B*T, >= 704H] BF16 view at the in_proj V block (row stride = in_proj pitch)
     conv_state   ring [lines, R_c >= T + 2, 704H] BF16 (row of token position q at q mod R_c; x_0 at

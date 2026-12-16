@@ -148,10 +148,13 @@ def gdp_gated_rmsnorm(x: torch.Tensor, z: torch.Tensor, weight: torch.Tensor, ep
     values, 16-B aligned base and row stride (z may be the gate columns of the in_proj output). weight: BF16
     [64 * heads], contiguous, 16-B aligned. eps: a float >= 0, applied in FP32 (compiled in). out: like x, allocated
     contiguous if None; it may be x itself, but must not otherwise overlap x, z or weight, and its rows must not overlap
-    each other. rows * heads < 2^28. enable_pdl (default False,
+    each other. rows * heads < 2^28, heads < 2^25. enable_pdl (default False,
     opt-in): launch with programmatic dependent launch (the kernel reads nothing before it waits for its
-    predecessor). Compiles on first use per head count, row strides, eps and enable_pdl (rows is a run-time extent;
-    two lane layouts by size). sm_100a / sm_103a only: ValueError on any other GPU. Returns out."""
+    predecessor). Compiles on first use per head count, row strides, eps, enable_pdl and lane layout (rows is a
+    run-time extent; rows * heads >= GatedNormKernel.FOUR_LANES_FROM_ROWS = 98304 selects 4 lanes per head, fewer
+    rows 8): before CUDA graph capture, warm up every combination of these you will call, with a row count on each
+    side of 98304 / heads if your row counts span it. sm_100a / sm_103a only: ValueError on any other GPU. Returns
+    out."""
     shape = tuple(x.shape)
     if x.dim() == 3 and shape[2] == 64 and shape[1] > 0:
         heads = shape[1]
@@ -160,8 +163,9 @@ def gdp_gated_rmsnorm(x: torch.Tensor, z: torch.Tensor, weight: torch.Tensor, ep
     else:
         raise ValueError("gdp_gated_rmsnorm x must be BF16 [rows, heads, 64] or [rows, 64 * heads] with heads >= 1")
     rows = shape[0]
-    if rows * heads >= 1 << 28:
-        raise ValueError("gdp_gated_rmsnorm: rows * heads must be < 2^28")
+    # heads < 2^25: the kernel's column offsets (head * 64 + lane columns) are int32
+    if rows * heads >= 1 << 28 or heads >= 1 << 25:
+        raise ValueError("gdp_gated_rmsnorm: rows * heads must be < 2^28 and heads < 2^25")
     flat = lambda t: t if t.dim() == 2 else t.flatten(1)  # noqa: E731
 
     def ok(t):
@@ -259,11 +263,12 @@ def _validate_values(inputs, out, workspace, *, tokens, null_block_id, hist_layo
     conv_state_indices in [0, lines), each distinct across the live rows; ring_start in [0, M); hist_len in
     [0, min(16, R - T)] canonical / [0, min(16, S)] banked; valid_len in [1, T]; hist_bank 0 or 1. out and workspace:
     byte ranges disjoint from every other argument (spans first to last element, so a strided view's span includes
-    its gaps). ValueError for the first failure."""
-    def host(name):
-        return inputs[name].cpu().tolist()
-
-    indices = host("state_indices")
+    its gaps). ValueError for the first failure. The metadata vectors (int32 [B] on one device, checked by
+    _check_call) reach the host in one transfer."""
+    names = [n for n in ("state_indices", "conv_state_indices", "ring_start", "hist_len", "valid_len", "hist_bank")
+             if inputs[n] is not None]
+    values_of = dict(zip(names, torch.stack([inputs[n] for n in names]).cpu().tolist(), strict=True))
+    indices = values_of["state_indices"]
     live = [r for r, v in enumerate(indices) if v > null_block_id]
     pool, lines = inputs["state"].shape[0], inputs["conv_state"].shape[0]
     hist_top = min(16, slots - tokens) if hist_layout == "canonical" else min(16, slots)
@@ -275,7 +280,7 @@ def _validate_values(inputs, out, workspace, *, tokens, null_block_id, hist_layo
     if hist_layout == "banked":
         checks.append(("hist_bank", 0, 1, "0 or 1"))
     for name, low, high, text in checks:
-        values = indices if name == "state_indices" else host(name)
+        values = values_of[name]
         bad = [r for r in live if not low <= values[r] <= high]
         if bad:
             raise ValueError(f"GDP_CONV_REPLAY_VALIDATE: {name} of live row {bad[0]} is {values[bad[0]]}, must be "
@@ -377,8 +382,9 @@ class _Launcher:
     One launcher per route key: calls that alternate two valid layouts of one route (e.g. two state pools with different
     slot strides) take the full path each time (correct, not fast)."""
 
-    __slots__ = ("fused", "select", "caches", "diagnostic_u", "seed", "last", "out_shape", "ab_min", "ab_diff",
-                 "ab_bytes", "fn", "ints", "workspace_bytes", "gate_vec", "vec_shape", "int_dtypes", "hist_layout")
+    __slots__ = ("fused", "select", "caches", "diagnostic_u", "seed", "reads_seed", "last", "out_shape", "ab_min",
+                 "ab_diff", "ab_bytes", "fn", "ints", "workspace_bytes", "gate_vec", "vec_shape", "int_dtypes",
+                 "hist_layout")
 
     def launch(self, x, ab, conv_weight, conv_state, conv_state_indices, gate_params, state, k_hist, u_hist, g_hist,
                state_indices, ring_start, hist_len, valid_len, seed, scale, flush_min, out, hist_layout, hist_bank,
@@ -386,9 +392,10 @@ class _Launcher:
         """Launch with this call's tensors; returns out, or None when the call must take the full path instead.
         gated_norm: its z and weight are checked by the compiled function (dtype, shape, strides, alignment, device)
         like every other tensor; eps and the tuple's form are in the route key. seed: rand_seed, or None (the route key
-        holds which; None takes the launcher's unread seed word)."""
+        holds which, and with the rounding mode and state dtype whether the kernels read it; when they do not, the
+        launcher's unread seed word replaces it, unchecked, as on the full path)."""
         norm = norm_call_args(gated_norm)
-        if seed is None:
+        if seed is None or not self.reads_seed:
             seed = self.seed
         # int32 / int64 metadata exactly (the compiled checks also accept uint32 / uint64)
         if select_kernels is not self.select or self.hist_layout != hist_layout \
@@ -647,8 +654,9 @@ def gdp_conv_replay(
     - GDP_CONV_REPLAY_VALIDATE=1 (environment, read at import; a debugging aid) sends every call through the full host
       checks and adds checks that copy the metadata to the host (one sync per call): state_indices of live rows
       < pool and conv_state_indices < conv_state lines (>= 0), the trackers' ranges (above; hist_bank 0 / 1), distinct
-      live slots in each, and out / workspace byte ranges disjoint from every other argument. A failure raises
-      ValueError before any launch. Not for CUDA graph capture: the host copies are illegal while a stream captures.
+      live slots in each, and out / workspace byte ranges (first to last byte, the gaps of strided views included)
+      disjoint from every other argument. A failure raises ValueError before any launch. Not for CUDA graph capture:
+      the host copies are illegal while a stream captures.
     - PDL contract (enable_pdl=True, opt-in): the op may start, and read its other inputs, while its PDL predecessor
       (the kernel launched just before it on the stream, normally in_proj) still runs. Complete before that
       predecessor starts: all metadata (state_indices, conv_state_indices, ring_start, hist_len, valid_len, hist_bank,
@@ -765,7 +773,8 @@ def gdp_conv_replay(
     if not isinstance(state, torch.Tensor):
         raise ValueError("state must be a tensor")
     stochastic = check_rand_seed(stochastic, rand_seed, str(state.dtype).removeprefix("torch."))
-    seed = _unused_seed(x.device) if rand_seed is None else rand_seed
+    # rand_seed only when the kernels read it (stochastic): otherwise it is ignored, unchecked (docstring)
+    seed = rand_seed if stochastic else _unused_seed(x.device)
     if state.dtype == torch.float32:
         if fused:
             raise NotImplementedError(f"fused={fused!r}: a float32 state runs the separate conv -> GDP pair only "
@@ -794,7 +803,8 @@ def gdp_conv_replay(
             dict(x=x, ab=ab, conv_weight=conv_weight, conv_state=conv_state, conv_state_indices=conv_state_indices,
                  gate_params=gate_params, state=state, k_hist=k_hist, u_hist=u_hist, g_hist=g_hist,
                  state_indices=state_indices, ring_start=ring_start, hist_len=hist_len, valid_len=valid_len,
-                 rand_seed=rand_seed, hist_bank=hist_bank, gated_norm_z=None if gated_norm is None else gated_norm[0],
+                 rand_seed=seed if stochastic else None, hist_bank=hist_bank,
+                 gated_norm_z=None if gated_norm is None else gated_norm[0],
                  gated_norm_weight=None if gated_norm is None else gated_norm[1]),
             out, workspace, tokens=tokens, null_block_id=null_block_id, hist_layout=hist_layout, slots=slots,
             modulus=conv_state.shape[1] if banked else modulus)
@@ -823,6 +833,7 @@ def gdp_conv_replay(
     launcher.fused = launch_plan.fused
     launcher.diagnostic_u = diagnostic_u
     launcher.seed = seed
+    launcher.reads_seed = bool(stochastic)
     launcher.out_shape = tuple(out.shape)
     launcher.int_dtypes = tuple(t.dtype for t in metadata_words)
     launcher.ab_bytes = 2 * (NU + 1) * heads     # ab's BF16 width: it must end within x's row pitch

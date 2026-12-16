@@ -615,7 +615,11 @@ def gdp_conv_replay_materialize(
 
     Metadata (CUDA int32, contiguous):
       src_slots, dst_slots   [L, B], as Mamba-2's (GDN's [B] is the L = 1 case): source and destination pool slot per
-                             layer and request (conv lines use the same ids).
+                             layer and request. Each id is both the pool slot and the conv-state line: callers
+                             must keep a request's state slot and conv line equal (gdp_conv_replay's state_indices
+                             == conv_state_indices for that request, as vLLM and TensorRT-LLM do). With
+                             independently indexed pools the published state and conv window would come from
+                             different requests (not checked).
       ring_start             [B]: the request's `ring_start` tracker after the step's tracker commit (Mamba-2's
                              ring_start; GDN: cache_base). canonical: history entry j at slot (ring_start + j)
                              mod R (wrapping); the same cursor positions the conv ring (rows mod R_c),

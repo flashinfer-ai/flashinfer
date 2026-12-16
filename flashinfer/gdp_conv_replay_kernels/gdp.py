@@ -650,13 +650,20 @@ def prepare_gdp(q, v, log_alpha, beta, state, state_indices, out, diagnostic_u, 
                 launch_dependents=False, release_qv=False, kernel_only=False):
     """The checks and the compiled kernel of one replay GDP launch (compiled on first use): returns (fn, tensors), and
     fn(*tensors, int(flush_min)) launches it on the current torch stream of the tensors' device. fn is a TVM-FFI
-    function (host.compile_ffi) that checks each call's tensors against the compiled layouts itself. kernel_only:
+    function (host.compile_ffi) that checks each call's tensors against the compiled layouts itself; it is built for
+    this call's batch plan (gdp_batch_plan of B H: CLC, the 64-bit rows), which those checks do not cover, so a call
+    with another B must come back through prepare_gdp (as run_gdp and the op do). kernel_only:
     return (compile key, GdpReplayKernel, tensors) instead, without compiling (pair.SeparatePair builds it).
     T = q.shape[1] (1..8) at compile time; shorter windows use valid_len.
 
     q / v may be strided views (last stride 1, every other stride and the base 16-B aligned); log_alpha / beta need a
-    unit last stride and a 16-B aligned base. Every stride is part of the compile key. Options (compile-time):
-    column_inverse, inverse_packed_f32x2 (with column_inverse: packed f32x2 inverse preparation, same values),
+    unit last stride and a 16-B aligned base. Every stride is part of the compile key. Strided views spanning about
+    2^31 elements are outside this entry's contract: log_alpha / beta are indexed with 32-bit batch offsets, and V's
+    staging forms one lane base an update row past the view before carrying it back (64-bit only when v spans
+    >= 2^31 elements). The op passes its own workspace regions, contiguous and bounded by x's size (log_alpha /
+    beta stay far below 2^31 elements; v's lane bases stay below 2^31 elements whenever its span does).
+    Options (compile-time): column_inverse, inverse_packed_f32x2 (with column_inverse: packed f32x2 inverse
+    preparation, same values),
     state_evict_first (on launches of more than 2 and at most EVICT_FIRST_WAVES waves), inverse_branchless_select (with
     column_inverse: GdpStages.inverse_branchless_select, same values);
     stochastic_rounding: the checkpoint fold rounds with the shared seed (else round to nearest; FP32 state: never
