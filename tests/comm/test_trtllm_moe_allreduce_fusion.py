@@ -1,24 +1,21 @@
+import sys
+from pathlib import Path
 from typing import Any
-
-import numpy as np
-import pytest
 
 # Direct script execution puts tests/comm, rather than the checkout, on sys.path.
 if not __package__:
-    import sys
-    from pathlib import Path
-
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from tests.comm.test_helpers.distributed import gpu_cases
-from tests.comm.test_helpers.distributed import file_rendezvous, run_processes
+import numpy as np
+import pytest
 import torch
 import torch.distributed as dist
 
+from tests.comm.test_helpers.distributed import gpu_cases
+from tests.comm.test_helpers.distributed import file_rendezvous, run_processes
 import flashinfer.comm as comm
 
 pytestmark = pytest.mark.gpu_resources(count=4)
-
 
 # todo(Yingyi): add benchmark and quant test
 
