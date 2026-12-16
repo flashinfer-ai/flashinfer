@@ -2229,6 +2229,127 @@ def test_auto_fast_replan_refuses_a_class_switch(real_routing):
     )
 
 
+@pytest.mark.parametrize("where", ["host", "device"])
+def test_auto_fast_graph_replan_page_one_key_counts(where, real_routing, monkeypatch):
+    """A fast replan (fast_decode_plan) of a captured page-size-1 decode wrapper under the shipped ``auto`` routing counts
+    keys as FlashInfer's class does: last-page lengths on the device are not read at page size 1 and a request's key count
+    is its page count (one page with last-page length 0 is one key); on the host they are read (that page is no key).
+    Each replay has the bits of an eager wrapper on those key counts."""
+    monkeypatch.setattr(sys.modules[__name__], "_GRAPH_PAGE", 1)
+    d, dtype, B = 128, torch.bfloat16, 4
+    cache, perm, q = _graph_pool(d, dtype, B)
+    i32 = dict(dtype=torch.int32, device="cuda")
+    w = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+        _ws(),
+        "NHD",
+        use_cuda_graph=True,
+        paged_kv_indptr_buffer=torch.zeros(B + 1, **i32),
+        paged_kv_indices_buffer=torch.zeros(_GRAPH_POOL, **i32),
+        paged_kv_last_page_len_buffer=torch.zeros(B, **i32),
+        backend="auto",
+        batch_invariant=True,
+    )
+    opts = dict(q_data_type=dtype, kv_data_type=dtype)
+    try:
+        w.plan(*_graph_tables([300, 40, 129, 64], perm), H_Q, H_KV, d, 1, **opts)
+    except BatchInvariantUnsupportedError as e:
+        pytest.skip(f"cuDNN's class does not serve decode at page 1 here: {e}")
+    out = torch.empty_like(q)
+    lse = torch.empty(B, H_Q, dtype=torch.float32, device="cuda")
+    graph = _capture(lambda: w.run(q, cache, out=out, lse=lse, return_lse=True))
+    indptr, idx, last = _graph_tables([300, 1, 129, 40], perm)
+    last = last.clone()
+    last[1] = 0  # one page whose last-page length says no key
+    if where == "host":
+        last = last.cpu()
+    flashinfer.decode.fast_decode_plan(
+        w,
+        indptr,
+        idx,
+        last,
+        H_Q,
+        H_KV,
+        d,
+        1,
+        global_override_indptr_cpu=indptr.cpu(),
+        **opts,
+    )
+    out.fill_(3.0)
+    graph.replay()
+    torch.cuda.synchronize()
+    keys = [300, 1 if where == "device" else 0, 129, 40]
+    eager = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+        _ws(), "NHD", backend="auto", batch_invariant=True
+    )
+    eager.plan(*_graph_tables(keys, perm), H_Q, H_KV, d, 1, **opts)
+    ref_out, ref_lse = eager.run(q, cache, return_lse=True)
+    assert torch.equal(out.view(torch.int16), ref_out.view(torch.int16))
+    assert torch.equal(lse.view(torch.int32), ref_lse.view(torch.int32))
+
+
+def test_cuda_graph_prefill_refuses_rows_past_its_runs(real_routing):
+    """use_cuda_graph=True paged prefill: after a run() over 32 rows (the capture's q / out), a plan of 64 rows within the
+    wrapper's row capacity is refused before the captured tables change; a plan within the run's rows is accepted."""
+    d, dtype, B, cap = 128, torch.bfloat16, 2, 64
+    cache, perm, q = _graph_pool(d, dtype, cap)
+    i32 = dict(dtype=torch.int32, device="cuda")
+    w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+        _ws(),
+        "NHD",
+        use_cuda_graph=True,
+        qo_indptr_buf=torch.zeros(B + 1, **i32),
+        paged_kv_indptr_buf=torch.zeros(B + 1, **i32),
+        paged_kv_indices_buf=torch.zeros(_GRAPH_POOL, **i32),
+        paged_kv_last_page_len_buf=torch.zeros(B, **i32),
+        max_total_num_rows=cap,
+        backend="auto",
+        batch_invariant=True,
+    )
+    opts = dict(causal=True, q_data_type=dtype, kv_data_type=dtype)
+    kv_tables = _graph_tables([300, 129], perm)
+    w.plan(
+        torch.tensor([0, 16, 32], **i32), *kv_tables, H_Q, H_KV, d, _GRAPH_PAGE, **opts
+    )
+    w.run(q[:32].contiguous(), cache)
+    with pytest.raises(BatchInvariantUnsupportedError, match="rows"):
+        w.plan(
+            torch.tensor([0, 32, 64], **i32),
+            *kv_tables,
+            H_Q,
+            H_KV,
+            d,
+            _GRAPH_PAGE,
+            **opts,
+        )
+    w.plan(
+        torch.tensor([0, 8, 24], **i32), *kv_tables, H_Q, H_KV, d, _GRAPH_PAGE, **opts
+    )
+
+
+def test_ragged_hnd_output_aliasing_the_cache_raises():
+    """The ragged wrapper with head-major K / V refuses an output that shares bytes with the caller's K / V (not only with
+    the token-major copy it runs on)."""
+    d, dtype = 128, torch.bfloat16
+    i32 = dict(dtype=torch.int32, device="cuda")
+    k = torch.randn(H_KV, 16, d, dtype=dtype, device="cuda")
+    v = torch.randn(H_KV, 16, d, dtype=dtype, device="cuda")
+    q = torch.randn(1, H_Q, d, dtype=dtype, device="cuda")
+    w = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(
+        _ws(), "HND", backend="auto", batch_invariant=True
+    )
+    w.plan(
+        torch.tensor([0, 1], **i32),
+        torch.tensor([0, 16], **i32),
+        num_qo_heads=H_Q,
+        num_kv_heads=H_KV,
+        head_dim_qk=d,
+        causal=True,
+        q_data_type=dtype,
+    )
+    with pytest.raises(BatchInvariantUnsupportedError, match="K / V"):
+        w.run(q, k, v, out=k.view(-1)[: q.numel()].view_as(q))
+
+
 def _fe_forward(req, d, dtype):
     """cuDNN-FE's dense forward graph under the BATCH_INVARIANT note for one request (causal, bottom-right): O [1, H, S, D]
     and natural-log Stats [1, H, S, 1] -- the training forward of the class."""

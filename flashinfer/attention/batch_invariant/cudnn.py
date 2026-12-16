@@ -702,6 +702,7 @@ class CudnnBatchInvariantAttention:
         has_sinks=None,
         sizing=False,
         kv_indptr_host=None,
+        fast=False,
         **_ignored,
     ) -> None:
         """``sizing``: validate the batch as ``plan()`` would, without page indices, and keep the current plan.
@@ -943,7 +944,12 @@ class CudnnBatchInvariantAttention:
                 if count:
                     raise neutral.block_table_mismatch_error(CLASS, count)
             page = int(page_size)
-            last = kv_last_page_len.to("cpu").to(torch.int64)
+            if fast and page == 1 and kv_last_page_len.device.type != "cpu":
+                # a fast replan reads nothing back from the device: with one-key pages a request's key count is its page
+                # count (as FlashInfer's class counts it); last-page lengths given on the host are read below
+                last = torch.ones(B, dtype=torch.int64)
+            else:
+                last = kv_last_page_len.to("cpu").to(torch.int64)
             if last.numel() != B or bool(((last < 0) | (last > page)).any()):
                 raise unsupported(
                     CLASS,
@@ -1243,6 +1249,13 @@ class CudnnBatchInvariantAttention:
                 f"{total} query rows over a capacity of {f['rows']}",
                 "max_total_num_rows (or the first plan's rows) of the use_cuda_graph=True wrapper",
             )
+        if total > f.get("run_rows", total):
+            # a captured run() binds q / out / LSE of its own row count: a replay cannot reach rows past them
+            raise unsupported(
+                CLASS,
+                f"{total} query rows after a run() over {f['run_rows']} rows on a use_cuda_graph=True wrapper",
+                "at most the rows of the q / out the wrapper's runs (its capture) were given; capture at full capacity",
+            )
         pool = f.get("pool")
         if self.kind == "decode" and pool is not None and max_page >= pool:
             raise unsupported(
@@ -1441,6 +1454,7 @@ class CudnnBatchInvariantAttention:
         thd_graph = p["graph"] and not p["dense"]
         if thd_graph and q.dim() == 3 and T <= q.shape[0] <= p["rows"]:
             T = q.shape[0]
+            self._fixed["run_rows"] = min(self._fixed.get("run_rows", T), T)
         kv_dt = p["kv_dt"]
         if (
             q.shape != (T, Hq, D)
@@ -1462,7 +1476,15 @@ class CudnnBatchInvariantAttention:
                     f"a contiguous fp32 ({Hq},) tensor on {q.device}",
                 )
         if self.kind == "ragged" and self.kv_layout == "HND" and k.dim() == 3:
-            # head-major ragged K / V ([Hkv, tokens, D]) are copied token-major: the graph declares ragged offsets over tokens
+            # head-major ragged K / V ([Hkv, tokens, D]) are copied token-major: the graph declares ragged offsets over tokens.
+            # The outputs are checked against the caller's K / V here; the checks below see the copies.
+            for name, t in (("out", out), ("lse", lse if return_lse else None)):
+                if t is not None and engine._overlaps_any(t, (k, v)):
+                    raise unsupported(
+                        CLASS,
+                        f"an {name} buffer that shares bytes with K / V",
+                        "output buffers disjoint from the operands",
+                    )
             k, v = (x.transpose(0, 1).contiguous() for x in (k, v))
         self._check_kv(p, k, v)
         sf = tuple(kv_cache_sf) if fmt in _SCALED_FMTS else ()
