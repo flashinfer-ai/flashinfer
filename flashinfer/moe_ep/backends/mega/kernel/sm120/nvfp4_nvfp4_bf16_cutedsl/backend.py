@@ -44,6 +44,7 @@ def _effective_clamp(
 
 @register_mega_kernel("sm120_nvfp4_nvfp4_bf16_cutedsl")
 class Sm120Nvfp4Nvfp4CutedslMegaKernelBackend(MegaKernelBackend):
+    supports_runtime_token_bound = True
     supports_output_view = True
 
     def __init__(self, config: Sm120_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig) -> None:

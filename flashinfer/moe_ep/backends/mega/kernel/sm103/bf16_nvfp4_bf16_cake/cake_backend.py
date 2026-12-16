@@ -296,6 +296,7 @@ def _config_proposal(config: Sm103_Bf16_Nvfp4_Bf16_Cake_MegaMoeConfig) -> tuple:
 class Sm103Bf16Nvfp4Bf16CakeMegaKernelBackend(MegaKernelBackend):
     """BF16 x NVFP4 -> BF16 MegaMoE over the fused Cake program and its combine."""
 
+    supports_runtime_token_bound = True
     supports_output_view = True
     supports_live_token_tuning = False
     supports_auto_workspaces = False

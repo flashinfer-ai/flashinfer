@@ -137,6 +137,8 @@ class MegaKernelBackend(ABC):
     # this capability during backend registration.  Keep the default false so
     # existing backends retain the materializing output path.
     supports_output_view: bool = False
+    # Consume the per-call tensor bound through set_compile_tokens_per_rank.
+    supports_runtime_token_bound: bool = False
     # The final reduction can write a caller-owned ``t.output`` itself
     # (``forward(direct_output=True)``) and add ``output_addend`` to it.
     supports_direct_output: bool = False
