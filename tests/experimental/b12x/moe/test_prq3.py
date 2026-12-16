@@ -291,7 +291,7 @@ def test_p3_a16_decode_up_to_128_rows_matches_the_reference(
     gen = torch.Generator().manual_seed(4245 + tokens)
     weights = _random_p3(e, (2 if gated else 1) * i, h, i, gen, device, group=group)
     experts = moe.prepare_weights(
-        plan=_plan(128, geometry, activation if group == 128 else group),
+        plan=_plan(128, geometry, activation, group=group),
         weights=weights,
     )
     assert experts._impl.w1_fp4.data_ptr() == weights.w13_seeds.data_ptr()  # no copy
