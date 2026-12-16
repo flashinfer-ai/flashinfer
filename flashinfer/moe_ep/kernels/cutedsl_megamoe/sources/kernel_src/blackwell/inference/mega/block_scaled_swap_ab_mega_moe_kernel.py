@@ -71,6 +71,12 @@ def _internode_component():
 _aot_symbol_prefix = "blackwell_mega_moe_aot"
 
 
+class _StandardSharedEpilogue(SharedGatedActEpilogue):
+    """The shared-capable epilogue under Standard's FC2, which loads whole scale-factor atoms."""
+
+    pad_fc1_scale_factors = True
+
+
 class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
     """Compose pull dispatch, persistent FC12, token-back, and reduction."""
 
@@ -452,7 +458,7 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
         if self.shared_expert:
             # Standard's BF16 epilogue returns directly to peers in epi_warps mode. Reuse the
             # shared-capable epilogue with the plain combine plane and the same routed metadata.
-            self.epilogue = SharedGatedActEpilogue(fc12_problem_desc, resolved_impl_desc)
+            self.epilogue = _StandardSharedEpilogue(fc12_problem_desc, resolved_impl_desc)
         elif self.combine_dedup:
             self.epilogue = SwapABGatedActEpilogueDedup(fc12_problem_desc, resolved_impl_desc)
         else:

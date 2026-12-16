@@ -57,6 +57,7 @@ from .....helpers.ptx_helpers import (
     situ_pair_tanh_approx,
 )
 from .....helpers.smem_workspace import SmemRegion, SmemWorkspace
+from .....helpers.utils import round_up
 from ....function_mapping import CoordinateSpace, FunctionMapping
 from ....schedulers.fc12_mapping import BlockPhase, SwapAbFc12WorkTileInfo
 from ....schedulers.base import SchedulerConsumer
@@ -958,6 +959,10 @@ class SwapABGatedActEpilogue(KernelComponent):
     TMA store commit / drain, per-subtile dispatch) lives inside this class.
     """
 
+    # Standard's FC2 reads whole scale-factor atoms of the routed FC1 output, so a Standard kernel
+    # that runs this epilogue sets this to initialize the padding of a partial last atom.
+    pad_fc1_scale_factors: ClassVar[bool] = False
+
     # Default for subclasses with their own __init__ (local_mega): the plain combine plane. The
     # gen-phase kernel opts into the bit-inverted, self-validating plane through impl_desc.
     combine_ll_encoded: bool = False
@@ -1651,6 +1656,27 @@ def _store_fc1_scale_factor(
         fc1_output_sf[token_idx, intermediate_idx, 0] = sf
 
 
+@cute.jit
+def _pad_fc1_scale_factor(
+    fc1_output_sf: cute.Tensor,
+    intermediate_output_size,
+    sf_vec_size: cutlass.Constexpr,
+    token_idx,
+    intermediate_idx,
+):
+    """The last valid writer of a token sets the scale factors that pad its row to a whole four-block atom.
+
+    FC2 loads whole atoms, and an uninitialized MX exponent byte there can decode to NaN.
+    """
+    if intermediate_idx < intermediate_output_size:
+        if intermediate_idx + sf_vec_size >= intermediate_output_size:
+            padded_size = round_up(intermediate_output_size, 4 * sf_vec_size)
+            for slot in cutlass.range_constexpr(1, 4):
+                padding_idx = intermediate_idx + slot * sf_vec_size
+                if padding_idx < padded_size:
+                    fc1_output_sf[token_idx, padding_idx, 0] = fc1_output_sf.element_type(1.0)
+
+
 class _ImmutableAfterInit:
     """Froze at the point calling `_freeze()`"""
 
@@ -1855,6 +1881,11 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
         return (
             self.intermediate_downproj is None
             or self.intermediate_downproj % self.cluster_tile_intermediate_downproj != 0
+        )
+
+    def _pads_routed_scale_factors(self) -> bool:
+        return self.pad_fc1_scale_factors and (
+            self.intermediate_downproj is None or self.intermediate_downproj % (4 * self.sf_vec_size) != 0
         )
 
     @cute.jit
@@ -2222,6 +2253,10 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
                     fc1_output_sf[token_idx, intermediate_idx, 0] = sf_regs[0]
             else:
                 fc1_output_sf[token_idx, intermediate_idx, 0] = sf_regs[0]
+            if cutlass.const_expr(self._pads_routed_scale_factors()):
+                _pad_fc1_scale_factor(
+                    fc1_output_sf, intermediate_output_size, self.sf_vec_size, token_idx, intermediate_idx
+                )
 
         smem_thread_row = smem_tiled[(0, None), (self.lane_idx + token_col_base, self.warp_idx)]
         cute.copy(store_atom, cute.coalesce(data_regs), cute.coalesce(smem_thread_row))
@@ -2519,8 +2554,11 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
             #    signal_fc1_done's intermediate predicate).
             if stores_scale_factor:
                 routed_sf_store = (fc1_output_sf, intermediate_output_size, self._needs_intermediate_guard())
+                routed_sf_padding = (fc1_output_sf, intermediate_output_size, self.sf_vec_size)
                 if cutlass.const_expr(shared_sf_store is None):
                     _store_fc1_scale_factor(*routed_sf_store, token_idx_pair[half], intermediate_idx, sf_regs[half])
+                    if cutlass.const_expr(self._pads_routed_scale_factors()):
+                        _pad_fc1_scale_factor(*routed_sf_padding, token_idx_pair[half], intermediate_idx)
                 else:
                     if is_shared:
                         _store_fc1_scale_factor(
@@ -2530,6 +2568,8 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
                         _store_fc1_scale_factor(
                             *routed_sf_store, token_idx_pair[half], intermediate_idx, sf_regs[half]
                         )
+                        if cutlass.const_expr(self._pads_routed_scale_factors()):
+                            _pad_fc1_scale_factor(*routed_sf_padding, token_idx_pair[half], intermediate_idx)
 
             # 4) STS the quantized values into this subtile's shared output stage.
             # ((1, 16), (token_tile_size, warp_cnt)) -> (16)

@@ -270,5 +270,11 @@ readiness, tile loads, and final reduction in the Standard
 `block_scaled_swap_ab_fc12_extension.py`,
 `block_scaled_swap_ab_fc12_mainloop.py`, and
 `block_scaled_swap_ab_mega_moe_kernel.py` files under
-`sources/kernel_src/blackwell/inference/mega/`. Verify both the shared and
-routed-only kernels before updating their manifest hashes.
+`sources/kernel_src/blackwell/inference/mega/`. Also retain
+`pad_fc1_scale_factors` in
+`sources/kernel_src/blackwell/inference/genphase/block_scaled_swap_ab_fc12_epilogue.py`:
+Standard FC2 loads whole four-block scale-factor atoms of the routed FC1
+output, so the shared Standard build has this epilogue initialize the padding
+when the routed intermediate size is not a multiple of four blocks. GenPhase
+builds leave it off. Verify both the shared and routed-only kernels before
+updating their manifest hashes.
