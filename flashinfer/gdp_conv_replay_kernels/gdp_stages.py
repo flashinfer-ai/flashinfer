@@ -61,8 +61,8 @@ Attributes the kernel class sets (compile-time):
   write_diagnostic_fp32_u  also store a diagnostic FP32 copy of this step's U rows to diagnostic_u (the ring's U rows
                        are always written).
 A smem_conv kernel also supplies `_conv_kq`, `_conv_v`, `_k_published` and `_store_new_k`.
-The kernel's context dict may carry `evict_first` (EVICT_FIRST on the X-window and checkpoint TMAs) and `num_items`
-(the item count, for unified_staging's per-launch choice).
+The kernel's context dict may carry `evict_first` (EVICT_FIRST on the X-window and checkpoint TMAs) and carries
+`num_items` (the run-time item count B H). The B-derived build choices are the kernel's batch_plan.
 """
 from __future__ import annotations
 
@@ -79,7 +79,7 @@ from ._ptx import (bf16x2_hi_f32, bf16x2_lo_f32, div_full, ex2_approx, l2_discar
                    named_barrier_sync, opaque, pack_bf16x2, pack_bf16x2_rs, pack_f16x2_rs, tid_x_opaque)
 from . import gated_norm
 from .conv_math import LOG2E
-from .host import SLOTS_PER_SM, compiling_for_sm103
+from .host import compiling_for_sm103
 from .ops import assumed16, gstore, pool_get, pool_set, sel, sload, sstore, tma_copy, wide_index
 
 RING_LAYOUTS = ("canonical", "banked")
@@ -123,6 +123,10 @@ MB_BASE = 2          # the window base (banked: the history origin)
 MB_VALID_LEN = 3     # valid_len
 MB_OPAQUE_ZERO = 4   # always 0 (_item_header: loop-variant descriptor bases)
 MB_NEXT_ITEM = 5     # CLC: the claimed next item
+# The CLC item loops' exit sentinel: no next item (a failed claim). A build-time constant above every item index
+# (launches have fewer items: gdp_batch_plan / fused_batch_plan), so a CLC loop's bound ITEM_END * 8 (the cursor:
+# item << 3 | phase bits) is not the run-time item count (one-wave loops keep the run-time bound: GdpStages._loop_end).
+ITEM_END = 1 << 27
 MB_EXTRA = 6         # mailbox_words extra rows from here (fused: MB_CONV_LINE, MB_REPLAY_POS)
 MB_CONV_LINE = 6     # fused: the conv-state line
 MB_REPLAY_POS = 7    # fused: ring_start + hist_len (the conv position before CONV_POS_OFFSET)
@@ -234,6 +238,14 @@ class GdpStages:
     # Otherwise short windows take per-token X boxes and the masked solve / epilogue copy. At 1-2 waves that form is
     # faster than the one-copy form on full windows.
     short_one_copy = False
+    # The launch's batch plan (compile-time, set by the kernel class from its batch_plan argument): the build choices
+    # that depend on the item count B H, made on the host from it (fused.fused_batch_plan, gdp.gdp_batch_plan), so the
+    # compiled code takes B as a run-time value and one build serves every B with the same choices. The shared ones:
+    #   clc              CLC claims (items > resident slots); else one item per CTA
+    #   unified_staging  the unified staging bodies are compiled (unified_staging and items > SMs: CTAs share an SM)
+    #   wide_rows        the batch tensors (by name: out, diagnostic_u, z, gate_logits, q, v) spanning >= 2^31
+    #                    elements, whose row offsets are 64-bit (ops.wide_index)
+    batch_plan = {"clc": True, "unified_staging": False, "wide_rows": ()}
     # gated_norm_eps (compile-time; the op's `gated_norm`): None = off (the kernels as without the feature). A float:
     # the epilogue stores the gated RMSNorm of gated_norm.py of each query row instead of the row, with this eps
     # compiled in; the kernel then takes the gate view and the weight (ctx norm_z / norm_w).
@@ -279,7 +291,7 @@ class GdpStages:
     #                       take a constant-false predicate and an invariant source (knob fused_u_pad_constant_copy).
     k_after_inverse = False
     u_pad_literal = False
-    # Live-range forms of _math_item (fused knobs fused_v_addr / fused_flush_parity_at_wait, CuTe DSL >= 4.8 only;
+    # Live-range forms of _math_item (fused knob fused_v_addr; the fused kernel always sets flush_parity_at_wait;
     # same values). At the fused kernel's 80-register cap the DSL 4.8 compiler (NVVM 13.4) keeps values live that the
     # 4.6 one recomputed late, and ptxas spills; which form spills least depends on the knob set, so dispatch picks:
     #   v_addr_form             where the solve's V views (sV / sV_hi) take their SMEM address: "item_start" (a select
@@ -417,25 +429,30 @@ class GdpStages:
         sMailbox[MB_VALID_LEN, buf] = valid_len
 
     def _next_cursor(self, sMailbox, cursor, mailbox_buf, slot, flush, use_clc):
-        """The next loop cursor: the claimed item (mailbox word 5; CLC) or item + grid (one item per CTA), with the
-        phase bits toggled (the bit layout of the item loops' cursor: GdpReplayKernel.kernel)."""
+        """The next loop cursor: the claimed item (mailbox word 5; CLC; ITEM_END when none) or item + resident slots
+        (one item per CTA: past _loop_end), with the phase bits toggled (the bit layout of the item loops' cursor:
+        GdpReplayKernel.kernel)."""
         bits = Int32(4) | sel(slot >= self.live_min, sel(flush, 3, 1, Int32), 0, Int32)
         if use_clc:
             return ((sMailbox[MB_NEXT_ITEM, 1 - mailbox_buf] << 3) | (cursor & 7)) ^ bits
-        return (cursor + self.grid_ctas * 8) ^ bits
+        return (cursor + self.resident_slots * 8) ^ bits
 
-    def _clc_enabled(self, items):
-        """Trace time: CLC claiming is compiled in unless every item has its own resident CTA slot (items <= resident
-        slots: nothing is ever pending, so every claim would fail). items and the slot count are compile-time
-        constants (when items is a compile-time int <= resident slots); a dynamic item count always compiles CLC
-        in."""
-        # The cutoff assumes the launch has every SM to itself.
-        if self.small_batch:
-            # The small-batch path is one item per CTA; nothing to claim.
-            return False
-        if isinstance(items, int) and items <= self.resident_slots:
-            return False
-        return True
+    def _loop_end(self, use_clc):
+        """Trace time: the item loops' cursor bound, a constant, not the run-time item count. CLC: ITEM_END * 8 (a
+        failed claim's sentinel). One item per CTA: resident slots * 8 (the plan's clc is off only when items <= resident
+        slots; the next cursor, item + resident slots, is past it: the form of the per-B builds' item + items, which
+        keeps the loop; a bound the compiler sees the loop exit at drops the loop and the T8 schedule spills)."""
+        return ITEM_END * 8 if use_clc else self.resident_slots * 8
+
+    def _clc_enabled(self):
+        """Trace time: CLC claiming is compiled in unless every item has its own resident CTA slot (the batch plan's
+        clc: items <= resident slots means nothing is ever pending, so every claim would fail; the cutoff assumes the
+        launch has every SM to itself)."""
+        return bool(self.batch_plan["clc"])
+
+    def _row(self, name, tensor, index):
+        """ops.wide_index of batch tensor `name` (the batch plan's wide_rows)."""
+        return wide_index(tensor, index, name in self.batch_plan["wide_rows"])
 
     @cute.jit
     def _state_tma(self, state, operation):
@@ -949,11 +966,8 @@ class GdpStages:
 
     def _use_unified_staging(self, ctx):
         """Trace time: compile the unified staging bodies (unified_staging) only when CTAs can share an SM, i.e. when
-        the launch has more items than SMs."""
-        if not self.unified_staging:
-            return False
-        items = ctx["num_items"]
-        return (not isinstance(items, int)) or items > self.resident_slots // SLOTS_PER_SM
+        the launch has more items than SMs (the batch plan's unified_staging)."""
+        return bool(self.unified_staging and self.batch_plan["unified_staging"])
 
     @cute.jit
     def _store_state(self, sState, tma_state_store, slot, head_idx, store_ready, phase,
@@ -1385,8 +1399,7 @@ class GdpStages:
         """CLC: the next item of this CTA from the try_cancel response (issued at the top of this item; clc_phase =
         W0's clc_mbar parity), published in mailbox word 5 of the other buffer, plus its four metadata words (W0 writes
         them to the mailbox at the end of the item); with mailbox_words, also its conv-state line and conv position
-        ring_start + P (words 6, 7, written here). A value >= num_items is the exit sentinel."""
-        num_items = ctx["num_items"]
+        ring_start + P (words 6, 7, written here). ITEM_END is the exit sentinel."""
         num_heads = ctx["num_heads"]
         # A local alias: a subscript store through the ctx dict inside a dynamic `if` would make
         # the DSL yield (and rebind) every ctx entry out of that region.
@@ -1396,7 +1409,7 @@ class GdpStages:
         # sentinel.
         cute.arch.mbarrier_wait(ctx["clc_mbar"], clc_phase)
         claimed_item, _, _, is_claimed = cute.arch.clc_response(ctx["clc_resp"])
-        next_item = sel(is_claimed != 0, claimed_item, num_items, Int32)
+        next_item = sel(is_claimed != 0, claimed_item, ITEM_END, Int32)
         if lane == 0:
             sMailbox[MB_NEXT_ITEM, 1 - mailbox_buf] = next_item
         next_slot = Int32(-1)
@@ -1406,7 +1419,7 @@ class GdpStages:
         if cutlass.const_expr(self.mailbox_words):
             next_conv_line = Int32(0)
             next_replay_pos = Int32(0)
-        if next_item < num_items:
+        if next_item < ITEM_END:
             # next_item >= 0 here; the mask (as in _item_header) lets LLVM divide unsigned (no sign fix-ups).
             next_batch = (next_item & Int32(0x0FFFFFFF)) // num_heads
             next_slot = Int32(ctx["state_indices"][next_batch])
@@ -1439,18 +1452,18 @@ class GdpStages:
     @cute.jit
     def _claim_issue(self, ctx, clc_phase, lane, mailbox_buf):
         """claim_split, first half of _claim_next_item: wait for the response, publish mailbox word 5 and issue the
-        next item's metadata loads (batch clamped to a valid one; the values of a non-item are discarded later).
-        Fused only (claim_split implies the fused kernel's two extra mailbox words)."""
-        num_items = ctx["num_items"]
+        next item's metadata loads (no item: batch 0's, discarded later). Fused only (claim_split implies the fused
+        kernel's two extra mailbox words)."""
         num_heads = ctx["num_heads"]
         sMailbox = ctx["sMailbox"]
         cute.arch.mbarrier_wait(ctx["clc_mbar"], clc_phase)
         claimed_item, _, _, is_claimed = cute.arch.clc_response(ctx["clc_resp"])
-        next_item = sel(is_claimed != 0, claimed_item, num_items, Int32)
+        next_item = sel(is_claimed != 0, claimed_item, ITEM_END, Int32)
         if lane == 0:
             sMailbox[MB_NEXT_ITEM, 1 - mailbox_buf] = next_item
-        # The item index is >= 0; masked as in _item_header so the divide is unsigned.
-        next_batch = (sel(next_item < num_items, next_item, num_items - 1, Int32) & Int32(0x0FFFFFFF)) // num_heads
+        # The item index is >= 0; masked as in _item_header so the divide is unsigned. No item (ITEM_END): batch 0, a
+        # valid row whatever B (B is a run-time value; measured as fast as the last batch at T3).
+        next_batch = (sel(next_item < ITEM_END, next_item, 0, Int32) & Int32(0x0FFFFFFF)) // num_heads
         raw_slot = Int32(ctx["state_indices"][next_batch])
         raw_hist_len = Int32(ctx["hist_len"][next_batch])
         raw_base = Int32(ctx["ring_start"][next_batch])
@@ -1463,9 +1476,8 @@ class GdpStages:
     def _claim_finish(self, ctx, pending, lane, mailbox_buf):
         """claim_split, second half: _claim_next_item's results from _claim_issue's loads (same values)."""
         next_item, next_batch, raw_slot, raw_hist_len, raw_base, raw_valid_len, raw_line, raw_pos = pending
-        num_items = ctx["num_items"]
         sMailbox = ctx["sMailbox"]
-        live = next_item < num_items
+        live = next_item < ITEM_END
         next_slot = sel(live, raw_slot, Int32(-1), Int32)
         next_hist_len = sel(live, raw_hist_len, Int32(0), Int32)
         next_valid_len = sel(live, raw_valid_len, Int32(0), Int32)
@@ -1490,7 +1502,7 @@ class GdpStages:
         """A padding item (state_indices <= null_block_id) computes nothing; its T output rows are stored as +0
         (BF16), so the caller needs no zero fill of out. Math thread tid < 8 T stores 16 B: row tid // 8, segment
         tid % 8."""
-        rows = out[wide_index(out, batch_idx), None, head_idx, None]
+        rows = out[self._row("out", out, batch_idx), None, head_idx, None]
         if tid < cute.size(rows, mode=[0]) * 8:
             segment = cute.local_tile(rows[tid // 8, None], (8,), (tid % 8,))
             zeros = cute.make_rmem_tensor((4,), Uint32)
@@ -1801,10 +1813,10 @@ class GdpStages:
             token = lane // 3
             v = ctx["v"]
             self._release_line(v.iterator.toint() + Int64(cute.crd2idx(
-                (wide_index(v, batch_idx), token, head_idx, lane - 3 * token, 0), v.layout)) * 2)
+                (self._row("v", v, batch_idx), token, head_idx, lane - 3 * token, 0), v.layout)) * 2)
             if lane < self.tokens:
                 q = ctx["q"]
-                q_row = q.iterator.toint() + Int64(cute.crd2idx((wide_index(q, batch_idx), lane, head_idx, 0),
+                q_row = q.iterator.toint() + Int64(cute.crd2idx((self._row("q", q, batch_idx), lane, head_idx, 0),
                                                                  q.layout)) * 2
                 self._release_line(q_row)
                 self._release_line(q_row + Int64(128))
@@ -1815,7 +1827,7 @@ class GdpStages:
         lane t < T one bulk prefetch of its row (no data consumed)."""
         if lane < self.tokens:
             z = ctx["norm_z"]
-            prefetch_l2(Int64((z.iterator + cute.crd2idx((wide_index(z, batch_idx * self.tokens + lane),
+            prefetch_l2(Int64((z.iterator + cute.crd2idx((self._row("z", z, batch_idx * self.tokens + lane),
                                                           head_idx * 64), z.layout)).toint()), 128)
 
     @cute.jit
@@ -1839,7 +1851,7 @@ class GdpStages:
         # per-lane bases + 8 * (b // 2) rows (above the Sw<3,3,3> bits).
         row_lane = lane // 8
         lane_row0, lane_column = v_coords[0, 0, 0]
-        v_lane = v_gmem_addr + Int64(cute.crd2idx((wide_index(v, batch_idx), 0, head_idx, row_lane, lane_column),
+        v_lane = v_gmem_addr + Int64(cute.crd2idx((self._row("v", v, batch_idx), 0, head_idx, row_lane, lane_column),
                                                   v.layout)) * 2
         v_carry = Int64(cute.crd2idx((0, 1, 0, 0, 0), v.layout) - cute.crd2idx((0, 0, 0, 3, 0), v.layout)) * 2
         v_bases = [sel(row_lane >= 3 - k, v_lane + v_carry, v_lane, Int64) for k in range(3)]
@@ -2035,8 +2047,9 @@ class GdpStages:
             if lane < self.query_row and lane // 3 < valid_len:
                 if cutlass.const_expr(self.raw_gates):
                     # beta = sigmoid(b[row T batch + token, u H + head])
-                    beta_lane = gate_beta(ctx["gate_logits"][batch_idx * self.tokens + lane // 3,
-                                                             (lane % 3) * self.heads + head_idx])
+                    beta_lane = gate_beta(ctx["gate_logits"][
+                        self._row("gate_logits", ctx["gate_logits"], batch_idx * self.tokens + lane // 3),
+                        (lane % 3) * self.heads + head_idx])
                 else:
                     beta_lane = ctx["beta"][batch_idx, lane // 3, head_idx, lane % 3]
         # W0 drains Gram C from its own TMEM subpartition, forms the panel (acquiring gate_tables_ready for warp 2's
@@ -2426,7 +2439,7 @@ class GdpStages:
             # epilogue_smem_rows (gated_norm.py): gate factors at the item's start, only for live rows; SC (the history
             # Gram) is the row exchange buffer.
             norm_early = gated_norm.load_row_gates(ctx["norm_z"], ctx["norm_w"], batch_idx, head_idx, warp_idx, lane,
-                                                  self.tokens, valid_len)
+                                                  self.tokens, valid_len, "z" in self.batch_plan["wide_rows"])
         tmem_base = ctx["tmem_holding_buf"][0]
         sV = sV_hi = None
         if cutlass.const_expr(self.v_addr_form != "solve"):
@@ -2465,6 +2478,10 @@ class GdpStages:
             U.fence_before_sync()
             # Named barrier 1 (math arrives, 160 threads).
             named_barrier_arrive(NBAR_SX_READY, 160)
+            if cutlass.const_expr(getattr(self, "fused_math_refresh_tid", False)):
+                # The fused kernel's fused_math_refresh_tid: tid / lane re-read here instead of held across the conv.
+                tid = tid_x_opaque() & Int32(255)
+                lane = tid % 32
             if cutlass.const_expr(not self.w0_tables):
                 if warp_idx == 2:
                     self._gate_tables(ctx, log_alpha, history_value, batch_idx, head_idx, slot, base, hist_len,
@@ -2586,7 +2603,7 @@ class GdpStages:
                 norm = (norm_early, Int32(ctx["sHistGram"].iterator.toint()))
             else:
                 norm = gated_norm.prefetch(ctx["norm_z"], ctx["norm_w"], batch_idx, head_idx, warp_idx, lane,
-                                           self.tokens)
+                                           self.tokens, "z" in self.batch_plan["wide_rows"])
         if cutlass.const_expr(self.small_batch):
             cute.arch.mbarrier_wait(ctx["r_done"][1], phase)
         # Off the small-batch path the math warps wait h_done alone: W1 commits h_done after r_done[1] (tcgen05.commit
@@ -2607,9 +2624,9 @@ class GdpStages:
             # staging_done: named barrier 9 (math syncs, 192 threads).
             named_barrier_sync(NBAR_STAGING_DONE, 192)
         # This item's rows; the views keep the tensors' strides.
-        diagnostic_rows = ctx["diagnostic_u"][wide_index(ctx["diagnostic_u"], batch_idx), None, head_idx, None, None]
+        diagnostic_rows = ctx["diagnostic_u"][self._row("diagnostic_u", ctx["diagnostic_u"], batch_idx), None, head_idx, None, None]
         ring_rows = pool_get(ctx["u_ring"], slot, head_idx, None, None, None)
-        output_rows = ctx["out"][wide_index(ctx["out"], batch_idx), None, head_idx, None]
+        output_rows = ctx["out"][self._row("out", ctx["out"], batch_idx), None, head_idx, None]
         if cutlass.const_expr(self.v_addr_form == "solve"):
             # The V views made here from an opaque re-test of flush: from `flush` NVVM 13.4 selects the address once at
             # the item start, or threads the select into a phi across the flush drains, and keeps it live to here.
@@ -2655,7 +2672,8 @@ class GdpStages:
             elif cutlass.const_expr(self.raw_gates):
                 # log_alpha = -exp(A_log) softplus(a + dt_bias) from the in_proj logit
                 log_alpha = gate_log_alpha(
-                    ctx["gate_logits"][batch_idx * self.tokens + lane, 3 * self.heads + head_idx],
+                    ctx["gate_logits"][self._row("gate_logits", ctx["gate_logits"], batch_idx * self.tokens + lane),
+                                       3 * self.heads + head_idx],
                     ctx["gate_params"][0, head_idx], ctx["gate_params"][1, head_idx], self.g_clamp)
             else:
                 log_alpha = ctx["log_alpha"][batch_idx, lane, head_idx]

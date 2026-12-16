@@ -151,7 +151,7 @@ def _call(step, pool, **kw):
         scale=SCALE,
         zero_inactive_out=True,
         **step.layout_kwargs(),
-        **{"pdl": True, **kw},
+        **{"enable_pdl": True, **kw},
     )
 
 
@@ -574,8 +574,8 @@ def test_handoff_zero_metadata(tokens, batch, conv_rows, fused, hist_layout):
     out = gdp_kernels.gdp_conv_replay(
         *step.args(bufs),
         scale=SCALE,
-        pdl=True,
-        stochastic_rounding=None,
+        enable_pdl=True,
+        stochastic_rounding="none",
         zero_inactive_out=True,
         fused=fused,
         **step.layout_kwargs(),

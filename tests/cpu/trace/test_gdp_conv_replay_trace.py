@@ -14,6 +14,8 @@ import pytest
 import torch
 
 from flashinfer.trace.templates.gdp import (
+    _gdp_conv_replay_canonical_init,
+    _gdp_conv_replay_init,
     _gdp_gated_rmsnorm_flat_init,
     _gdp_gated_rmsnorm_init,
     _gdp_gated_rmsnorm_reference,
@@ -163,3 +165,23 @@ def test_conv_replay_canonical_inputs_gated_norm_eps():
     with_norm = template.canonical_inputs(dict(gated_norm=(weight, z, 1e-5)))
     assert with_norm["gated_norm_eps"] == 1e-5
     assert template.canonical_inputs({}).get("gated_norm_eps") is None
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("layout", ["banked", "canonical"])
+@pytest.mark.parametrize("x_width", [0, 5632, 5633, 5639, 5640])
+def test_conv_replay_init_aligns_rows(layout, x_width):
+    """The init's in_proj rows give the op 16-B aligned x rows and ab for any x_width."""
+    init = (
+        _gdp_conv_replay_init if layout == "banked" else _gdp_conv_replay_canonical_init
+    )
+    inputs = init(batch_size=2, x_width=x_width, hist_layout=layout, device="cpu")
+    x, ab = inputs["x"], inputs["ab"]
+    heads = 8
+    assert x.shape == (8, max(x_width, 704 * heads))
+    assert ab.shape == (8, 4 * heads)
+    assert ab.stride() == x.stride()
+    assert (x.stride(0) * x.element_size()) % 16 == 0
+    assert (ab.data_ptr() - x.data_ptr()) % 16 == 0
+    assert ab.data_ptr() - x.data_ptr() >= x.shape[1] * x.element_size()
+    assert ab.data_ptr() + ab.shape[1] * 2 <= x.data_ptr() + x.stride(0) * 2

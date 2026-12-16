@@ -103,7 +103,7 @@ def _run(step, bufs, meta, fused, **layout):
         meta["valid_len"],
         step.seed,
         scale=SCALE,
-        pdl=True,
+        enable_pdl=True,
         out=out,
         fused=fused,
         **layout,
@@ -792,7 +792,7 @@ def test_latency_stack_knobs_identical(tokens, batch, full_bank, monkeypatch):
         gdp_kernels.gdp_conv_replay(
             *step.args(bufs),
             scale=SCALE,
-            pdl=True,
+            enable_pdl=True,
             out=out,
             fused=True,
             **step.layout_kwargs(),

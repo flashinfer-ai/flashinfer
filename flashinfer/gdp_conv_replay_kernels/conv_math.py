@@ -90,16 +90,18 @@ def silu_pair(y0, y1, silu):
     return cute.arch.mul_packed_f32x2((y0, y1), (r0, r1))
 
 
-def conv_taps(weights, window, token, num_channels):
+def conv_taps(weights, window, token, num_channels, tap_major=1):
     """The conv of one token for num_channels channels (FP32, before SiLU). weights holds each channel's 4 BF16 taps in
     two words (channel c: weights[2c], weights[2c + 1]); window row token + j holds channel c in half c % 2 of word
-    c // 2 (rows 0..2 are the conv state, row 3 + t is token t)."""
-    y = []
-    for c in range(num_channels):
-        acc = Float32(0.0)
+    c // 2 (rows 0..2 are the conv state, row 3 + t is token t). tap_major = G > 1: the same FMAs (each channel's chain
+    in tap order, so the same outputs) emitted tap by tap across groups of G channels instead of channel by channel, so
+    G chains reach ptxas interleaved (its -O3 schedule otherwise keeps the chains one after another)."""
+    g = max(1, min(int(tap_major), num_channels))
+    y = [Float32(0.0)] * num_channels
+    for c0 in range(0, num_channels, g):
         for j in range(WIDTH):
-            acc = fma_bf16(weights[2 * c + j // 2], j % 2, window[token + j][c // 2], c % 2, acc)
-        y.append(acc)
+            for c in range(c0, min(c0 + g, num_channels)):
+                y[c] = fma_bf16(weights[2 * c + j // 2], j % 2, window[token + j][c // 2], c % 2, y[c])
     return y
 
 

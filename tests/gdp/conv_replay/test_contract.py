@@ -171,7 +171,7 @@ def test_no_pdl(tokens, batch):
     outs, states = [], []
     for pdl in (True, False):
         bufs = step.mutable()
-        outs.append(run(step, bufs, pdl=pdl, out=_zeros_out(step)))
+        outs.append(run(step, bufs, enable_pdl=pdl, out=_zeros_out(step)))
         states.append(bufs)
     assert torch.equal(bits(outs[0]), bits(outs[1]))
     for name in states[0]:
@@ -203,11 +203,13 @@ def test_pdl_off_keeps_internal_chaining(monkeypatch, fused, norm):
     )
 
     assert (
-        inspect.signature(gdp_kernels.gdp_conv_replay).parameters["pdl"].default
+        inspect.signature(gdp_kernels.gdp_conv_replay).parameters["enable_pdl"].default
         is False
     )
     assert (
-        inspect.signature(gdp_kernels.gated_rmsnorm).parameters["enable_pdl"].default
+        inspect.signature(gdp_kernels.gdp_gated_rmsnorm)
+        .parameters["enable_pdl"]
+        .default
         is False
     )
     tokens, batch = 4, 8
@@ -216,10 +218,26 @@ def test_pdl_off_keeps_internal_chaining(monkeypatch, fused, norm):
 
     def spy(real):
         def standalone(
-            tokens, heads, eps, null_block_id, pdl, launch_dependents=False, rows=0
+            tokens,
+            heads,
+            eps,
+            null_block_id,
+            pdl,
+            launch_dependents=False,
+            rows=0,
+            wide_rows=(),
         ):
             norm_calls.append((pdl, launch_dependents))
-            return real(tokens, heads, eps, null_block_id, pdl, launch_dependents, rows)
+            return real(
+                tokens,
+                heads,
+                eps,
+                null_block_id,
+                pdl,
+                launch_dependents,
+                rows,
+                wide_rows,
+            )
 
         return standalone
 
@@ -249,7 +267,14 @@ def test_pdl_off_keeps_internal_chaining(monkeypatch, fused, norm):
         ):  # (update()d per launch: drop the previous call's keys)
             module.LAST_LAUNCH.clear()
         outs.append(
-            run(step, bufs, pdl=pdl, launch_dependents=True, out=_zeros_out(step), **kw)
+            run(
+                step,
+                bufs,
+                enable_pdl=pdl,
+                launch_dependents=True,
+                out=_zeros_out(step),
+                **kw,
+            )
         )
         states.append(bufs)
         launches.append(
@@ -307,7 +332,11 @@ def test_graph_replay(tokens, batch):
 
     def call():
         gdp_kernels.gdp_conv_replay(
-            *step.args(bufs), scale=SCALE, pdl=True, hist_layout="canonical", out=out
+            *step.args(bufs),
+            scale=SCALE,
+            enable_pdl=True,
+            hist_layout="canonical",
+            out=out,
         )
 
     stream = torch.cuda.Stream()
@@ -395,8 +424,8 @@ def _chain(step, bufs, steps, **kw):
             gdp_kernels.gdp_conv_replay(
                 *call_step.args(bufs),
                 scale=SCALE,
-                stochastic_rounding=None,
-                **{"pdl": True, **kw},
+                stochastic_rounding="none",
+                **{"enable_pdl": True, **kw},
                 **call_step.layout_kwargs(),
             ).clone()
         )
@@ -502,9 +531,9 @@ def test_fast_path_rejects_like_full_path(tokens, batch, fused):
         gdp_kernels.gdp_conv_replay(
             *args,
             scale=SCALE,
-            pdl=True,
+            enable_pdl=True,
             hist_layout="canonical",
-            stochastic_rounding=None,
+            stochastic_rounding="none",
             fused=fused,
             out=_zeros_out(step),
         )
@@ -525,9 +554,9 @@ def test_fast_path_rejects_like_full_path(tokens, batch, fused):
         gdp_kernels.gdp_conv_replay(
             *args,
             scale=SCALE,
-            pdl=True,
+            enable_pdl=True,
             hist_layout="canonical",
-            stochastic_rounding=None,
+            stochastic_rounding="none",
             fused=fused,
             out=_zeros_out(step),
         )
@@ -541,9 +570,9 @@ def test_fast_path_rejects_like_full_path(tokens, batch, fused):
         gdp_kernels.gdp_conv_replay(
             *args,
             scale=SCALE,
-            pdl=True,
+            enable_pdl=True,
             hist_layout="canonical",
-            stochastic_rounding=None,
+            stochastic_rounding="none",
             fused=fused,
             out=_zeros_out(step),
         )
@@ -556,9 +585,9 @@ def test_fast_path_rejects_like_full_path(tokens, batch, fused):
         gdp_kernels.gdp_conv_replay(
             *args,
             scale=SCALE,
-            pdl=True,
+            enable_pdl=True,
             hist_layout="canonical",
-            stochastic_rounding=None,
+            stochastic_rounding="none",
             fused=fused,
             out=_zeros_out(step),
         )
@@ -581,6 +610,50 @@ def test_fast_path_rejects_like_full_path(tokens, batch, fused):
     assert torch.equal(bits(out), bits(ref_out))
     for n in ref:
         assert torch.equal(bits(bufs[n]), bits(ref[n])), n
+
+
+@GPU
+@pytest.mark.parametrize(
+    "tokens,batches,fused",
+    [(8, (1, 2, 3), True), (4, (16, 17, 18), True), (8, (64, 65, 66), False)],
+)
+def test_run_time_batch(tokens, batches, fused, monkeypatch):
+    """B is a run-time value of the builds: batch sizes of one dispatch row and one batch plan (fused_batch_plan /
+    gdp_batch_plan) share their builds: only the first of them compiles (if nothing built them before); every launch matches the reference, and an `out` of another
+    batch size is rejected after the shared build has run."""
+    from flashinfer.gdp_conv_replay_kernels import conv, gdp, op, pair
+    from flashinfer.gdp_conv_replay_kernels import fused as fused_mod
+
+    builds = []
+    for module in (conv, fused_mod, gdp, op, pair):
+        if hasattr(module, "compile_ffi"):
+            real = module.compile_ffi
+            monkeypatch.setattr(
+                module,
+                "compile_ffi",
+                lambda *a, _real=real, **k: builds.append(k.get("cache_key"))
+                or _real(*a, **k),
+            )
+    rows = {
+        repr(dispatch.select_kernels(tokens, b, 80, "cuda", hist_layout="canonical"))
+        for b in batches
+    }
+    assert len(rows) == 1 and _fused(tokens, batches[0], 80) == fused
+    counts = []
+    for i, batch in enumerate(batches):
+        step = make_step(tokens, batch, seed=5300 + batch)
+        bufs = step.mutable()
+        before = len(builds)
+        out = run(step, bufs, fused=fused, out=_zeros_out(step))
+        counts.append(len(builds) - before)
+        compare(step, bufs, out, reference(step), zero_rows=not fused)
+        if i:
+            wrong = torch.zeros(
+                (batch - 1, tokens, step.heads, 64), dtype=torch.bfloat16, device="cuda"
+            )
+            with pytest.raises(ValueError):
+                run(step, step.mutable(), fused=fused, out=wrong)
+    assert counts[1:] == [0] * (len(batches) - 1), counts
 
 
 @GPU
@@ -756,12 +829,27 @@ def _padded_batch(step, batch):
 
 
 # (T, B): batch offsets past 2^31 elements in the separate path's q_buf / v_buf / out (T8 B27000: v_buf row 26999 at
-# element 3.3e9, q_buf 2.2e9; T4 B53000: q_buf 2.2e9, v_buf 3.3e9, out 1.1e9). The reference is the same requests at
-# the end of a B600 batch: the same dispatch row and GDP launch options (> 128 / > 9 waves), so the same bytes.
+# element 3.3e9, q_buf 2.2e9; T4 B53000: q_buf 2.2e9, v_buf 3.3e9, out 1.1e9), and in x / ab / z rows on every path
+# (row pitch 772 H = 61760 elements: row 216000 at 1.3e10). The pair's workspace passes 2^31 bytes (a 64-bit run-time
+# extent). fused: the fused kernel instead of the separate pair; norm: with gated_norm (T8: the epilogue, T4: the
+# standalone norm kernel, as dispatched). The reference is the same requests at the end of a B600 batch: the same
+# dispatch row and launch options (> 128 / > 9 waves), so the same bytes. zero_inactive_out=True makes the inactive
+# output rows +0 on every path (otherwise unspecified, and the fused kernel leaves them as they were).
 @GPU
 @pytest.mark.slow
-@pytest.mark.parametrize("tokens,batch", [(8, 27000), (4, 53000)])
-def test_batch_beyond_2_31(tokens, batch):
+@pytest.mark.parametrize(
+    "tokens,batch,fused,norm",
+    [
+        (8, 27000, False, False),
+        (4, 53000, False, False),
+        (8, 27000, True, False),
+        (4, 53000, True, False),
+        (8, 27000, False, True),
+        (8, 27000, True, True),
+        (4, 53000, False, True),
+    ],
+)
+def test_batch_beyond_2_31(tokens, batch, fused, norm):
     """A huge batch of padding rows with 6 real requests at its end (short and full drafts): the real requests write
     the bytes they write at the end of a B600 batch, and every padding row's out is +0."""
     live, ref_batch = 6, 600
@@ -774,20 +862,42 @@ def test_batch_beyond_2_31(tokens, batch):
         state_indices=list(range(live)),
         pool=live,
     )
+    kw = dict(
+        fused=fused, zero_inactive_out=True
+    )  # +0 in the padding rows and the short drafts' tail tokens
+    weight = None
+    if norm:
+        g = torch.Generator(device="cuda").manual_seed(91 + tokens)
+        z = step.proj[:, : 64 * step.heads]
+        z.copy_(
+            (2.0 * torch.randn(z.shape, generator=g, device="cuda")).to(torch.bfloat16)
+        )
+        weight = (
+            1.0 + 0.5 * torch.randn(64 * step.heads, generator=g, device="cuda")
+        ).to(torch.bfloat16)
+
+    def norm_kw(s):
+        return (
+            dict(gated_norm=(s.proj[:, : 64 * s.heads], weight, 1e-5)) if norm else {}
+        )
+
     ref_step = _padded_batch(step, ref_batch)
     assert dispatch.select_kernels(
-        tokens, ref_batch, step.heads, "cuda"
-    ) == dispatch.select_kernels(tokens, batch, step.heads, "cuda")
+        tokens, ref_batch, step.heads, "cuda", fused=fused, gated_norm=norm or None
+    ) == dispatch.select_kernels(
+        tokens, batch, step.heads, "cuda", fused=fused, gated_norm=norm or None
+    )
     ref_bufs = step.mutable()
-    out_ref = run(ref_step, ref_bufs, fused=False)[ref_batch - live :]
+    out_ref = run(ref_step, ref_bufs, **kw, **norm_kw(ref_step))[ref_batch - live :]
     bufs = step.mutable()
+    big = _padded_batch(step, batch)
     out = torch.full(
         (batch, tokens, step.heads, 64),
         float("nan"),
         dtype=torch.bfloat16,
         device=step.x.device,
     )
-    out = run(_padded_batch(step, batch), bufs, fused=False, out=out)
+    out = run(big, bufs, out=out, **kw, **norm_kw(big))
     assert torch.equal(bits(out[batch - live :]), bits(out_ref))
     assert bool((_devbits(out[: batch - live]) == 0).all()), (
         "padding rows' out must be +0"
@@ -917,7 +1027,7 @@ def test_input_validation(name, edit, fused):
 def test_heads_not_multiple_of_4(tokens, heads, batch, fused):
     """H % 4 == 2 (dt_bias = gate_params[1] is 8-B but not 16-B aligned): every path runs. The separate conv's gate
     prep still takes its vector form (8-B aligned gate parameters); the scalar (load-first) form is covered by
-    test_g_clamp.test_g_clamp_load_first_gate_prep."""
+    test_lower_bound.test_lower_bound_load_first_gate_prep."""
     step = make_step(tokens, batch, heads, seed=heads * 10 + batch)
     bufs = step.mutable()
     is_fused = fused is None and _fused(tokens, batch, heads)
@@ -967,7 +1077,7 @@ def test_flush_min_edge_accepted():
     gdp_kernels.gdp_conv_replay(
         *step.args(step.mutable()),
         scale=SCALE,
-        pdl=True,
+        enable_pdl=True,
         hist_layout="canonical",
         flush_min=9,
     )
@@ -1323,7 +1433,7 @@ def test_undersized_hist_raise(tokens):
         before = {n: t.clone() for n, t in bufs.items()}
         with pytest.raises(ValueError, match="hist_slots|R_c"):
             gdp_kernels.gdp_conv_replay(
-                *step.args(bufs), scale=SCALE, pdl=True, hist_layout="canonical"
+                *step.args(bufs), scale=SCALE, enable_pdl=True, hist_layout="canonical"
             )
         for name in bufs:
             assert torch.equal(bits(bufs[name]), bits(before[name])), name
@@ -1337,7 +1447,10 @@ def test_undersized_hist_raise(tokens):
         hist_len=[0] * 4,
     )
     gdp_kernels.gdp_conv_replay(
-        *step.args(step.mutable()), scale=SCALE, pdl=True, hist_layout="canonical"
+        *step.args(step.mutable()),
+        scale=SCALE,
+        enable_pdl=True,
+        hist_layout="canonical",
     )
 
 
@@ -1367,7 +1480,7 @@ def test_oversized_hist_raise(tokens, hist_layout):
         before = {n: t.clone() for n, t in bufs.items()}
         with pytest.raises(ValueError, match="maximum"):
             gdp_kernels.gdp_conv_replay(
-                *step.args(bufs), scale=SCALE, pdl=True, **step.layout_kwargs()
+                *step.args(bufs), scale=SCALE, enable_pdl=True, **step.layout_kwargs()
             )
         for name in bufs:
             assert torch.equal(bits(bufs[name]), bits(before[name])), name
@@ -1382,7 +1495,7 @@ def test_oversized_hist_raise(tokens, hist_layout):
         hist_layout=hist_layout,
     )
     gdp_kernels.gdp_conv_replay(
-        *step.args(step.mutable()), scale=SCALE, pdl=True, **step.layout_kwargs()
+        *step.args(step.mutable()), scale=SCALE, enable_pdl=True, **step.layout_kwargs()
     )
 
 
@@ -1686,7 +1799,7 @@ def test_deterministic(tokens, batch):
         out = gdp_kernels.gdp_conv_replay(
             *step.args(bufs),
             scale=SCALE,
-            pdl=True,
+            enable_pdl=True,
             hist_layout="canonical",
             out=_zeros_out(step),
         )
@@ -1978,8 +2091,8 @@ def test_select_kernels_memo(monkeypatch):
     )(registry.plan("sm_103", 3, 64, 10, fused=False))
 
 
-# ---- stochastic_rounding modes: a str or None ("shared_value", None / "none"); anything else raises (CPU: the op and
-# the materializer check the mode before any tensor)
+# ---- stochastic_rounding modes: a str or None (None follows rand_seed, "shared_value", "none"); anything else raises
+# (CPU: the op and the materializer check the mode before any tensor)
 _BAD_MODES = [
     (True, TypeError),
     (False, TypeError),
@@ -2000,13 +2113,15 @@ def test_stochastic_rounding_rejects(mode, error):
     with pytest.raises(
         error,
         match="shared_value: one 32-bit random value per step shared by every element, from "
-        "`seed`; Philox is not supported",
+        "`rand_seed`; Philox is not supported",
     ):
         host.stochastic_rounding_enabled(mode)
-    positional = [None] * 15  # x .. seed: never reached, the mode check comes first
+    positional = [
+        None
+    ] * 15  # x .. rand_seed: never reached, the mode check comes first
     with pytest.raises(error, match="Philox is not supported"):
         gdp_kernels.gdp_conv_replay(
-            *positional, scale=SCALE, pdl=True, stochastic_rounding=mode
+            *positional, scale=SCALE, enable_pdl=True, stochastic_rounding=mode
         )
     with pytest.raises(error, match="Philox is not supported"):
         gdp_kernels.gdp_conv_replay_materialize(
@@ -2020,18 +2135,49 @@ def test_stochastic_rounding_rejects(mode, error):
 
 
 def test_stochastic_rounding_modes():
+    """None (the default) follows rand_seed: stochastic with one, to nearest without; "shared_value" needs rand_seed
+    with an FP16 / BF16 state; "none" never rounds stochastically; an FP32 state is never rounded."""
     from flashinfer.gdp_conv_replay_kernels import host
 
+    seed = object()
     assert host.stochastic_rounding_enabled("shared_value") is True
+    assert host.stochastic_rounding_enabled("shared_value", seed) is True
     assert host.stochastic_rounding_enabled("none") is False
+    assert host.stochastic_rounding_enabled("none", seed) is False
     assert host.stochastic_rounding_enabled(None) is False
+    assert host.stochastic_rounding_enabled(None, seed) is True
+    for dtype in ("float16", "bfloat16"):
+        assert host.check_rand_seed(True, seed, dtype) is True
+        assert host.check_rand_seed(False, None, dtype) is False
+        with pytest.raises(ValueError, match="needs rand_seed"):
+            host.check_rand_seed(True, None, dtype)
+    assert host.check_rand_seed(True, None, "float32") is False
+    assert host.check_rand_seed(True, seed, "float32") is False
     import inspect
 
     for fn in (gdp_kernels.gdp_conv_replay, gdp_kernels.gdp_conv_replay_materialize):
-        assert (
-            inspect.signature(fn).parameters["stochastic_rounding"].default
-            == "shared_value"
+        assert inspect.signature(fn).parameters["stochastic_rounding"].default is None
+        assert inspect.signature(fn).parameters["rand_seed"].default is None
+
+
+@GPU
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_shared_value_without_rand_seed_raises(dtype):
+    """stochastic_rounding="shared_value" without rand_seed raises ValueError for an FP16 / BF16 state, before any
+    launch and with no buffer written."""
+    step = make_step(4, 2, 8, seed=1, padding=False)
+    bufs = dict(step.mutable(), state=step.state.to(dtype))
+    args = list(step.args(bufs))[:14]
+    before = {n: bits(t.clone()) for n, t in bufs.items()}
+    with pytest.raises(ValueError, match="needs rand_seed"):
+        gdp_kernels.gdp_conv_replay(
+            *args,
+            scale=SCALE,
+            hist_layout="canonical",
+            stochastic_rounding="shared_value",
         )
+    torch.cuda.synchronize()
+    assert all(torch.equal(before[n], bits(t)) for n, t in bufs.items())
 
 
 @GPU
@@ -2048,10 +2194,10 @@ def test_stochastic_rounding_modes():
 def test_stochastic_rounding_modes_match_forced_flag(
     tokens, batch, fused, dtype, monkeypatch
 ):
-    """The rounding modes reach the kernels as their compile-time flag: "shared_value" gives the bytes of the kernels
-    run with stochastic rounding forced on, None / "none" those with it forced off (forced here by letting True /
-    False through the mode check, so bool(mode) reaches the kernels). FP32 state ignores the mode (still
-    validated)."""
+    """The rounding modes reach the kernels as their effective compile-time flag: "shared_value" and None with a
+    rand_seed give the bytes of the kernels run with stochastic rounding forced on; "none" and None without a rand_seed
+    (the default) those with it forced off (forced here by letting True / False through the mode check, so bool(mode)
+    reaches the kernels). FP32 state ignores the mode (still validated)."""
     from flashinfer.gdp_conv_replay_kernels import op as op_module
 
     monkeypatch.setattr(
@@ -2060,15 +2206,18 @@ def test_stochastic_rounding_modes_match_forced_flag(
     step = make_step(tokens, batch, seed=6100 + batch, flush_share=1.0)
     start = step.state.to(dtype)
 
-    def call(mode, check=None):
+    def call(mode, check=None, seeded=True):
         bufs = dict(step.mutable(), state=start.clone())
+        args = list(step.args(bufs))
+        if not seeded:
+            args = args[:14]  # rand_seed omitted (None)
         with monkeypatch.context() as m:
             if check is not None:
                 m.setattr(op_module, "stochastic_rounding_enabled", check)
             out = gdp_kernels.gdp_conv_replay(
-                *step.args(bufs),
+                *args,
                 scale=SCALE,
-                pdl=True,
+                enable_pdl=True,
                 hist_layout="canonical",
                 fused=fused,
                 stochastic_rounding=mode,
@@ -2077,14 +2226,23 @@ def test_stochastic_rounding_modes_match_forced_flag(
         torch.cuda.synchronize()
         return out, bufs
 
-    force = lambda mode: bool(mode)  # noqa: E731 (forces the kernel flag directly)
-    for mode, flag in (("shared_value", True), (None, False), ("none", False)):
-        out_mode, bufs_mode = call(mode)
+    force = lambda mode, rand_seed=None: bool(mode)  # noqa: E731 (forces the kernel flag directly)
+    for mode, seeded, flag in (
+        ("shared_value", True, True),
+        (None, True, True),
+        (None, False, False),
+        ("none", True, False),
+    ):
+        out_mode, bufs_mode = call(mode, seeded=seeded)
         out_forced, bufs_forced = call(flag, force)
-        assert torch.equal(bits(out_mode), bits(out_forced)), mode
+        assert torch.equal(bits(out_mode), bits(out_forced)), (mode, seeded)
         for n in bufs_mode:
-            assert torch.equal(bits(bufs_mode[n]), bits(bufs_forced[n])), (mode, n)
-    sr, rn = call("shared_value")[1]["state"], call(None)[1]["state"]
+            assert torch.equal(bits(bufs_mode[n]), bits(bufs_forced[n])), (
+                mode,
+                seeded,
+                n,
+            )
+    sr, rn = call("shared_value")[1]["state"], call("none")[1]["state"]
     if dtype == torch.float32:
         assert torch.equal(bits(sr), bits(rn)), "an FP32 state is never rounded"
     else:

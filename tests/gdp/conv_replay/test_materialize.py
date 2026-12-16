@@ -86,10 +86,10 @@ def _call(
     tables=None,
     **kw,
 ):
-    """One call; round to nearest unless the test asks for stochastic rounding (the op's default is on)."""
+    """One call; round to nearest unless the test asks for stochastic rounding."""
     tables = tables or _tables(layers)
     lay0 = layers[0]
-    kw.setdefault("stochastic_rounding", None)
+    kw.setdefault("stochastic_rounding", "none")
     gdp_kernels.gdp_conv_replay_materialize(
         *tables,
         src,
@@ -392,10 +392,10 @@ def _run_op(step, bufs, meta, bank, layout, x=None):
         meta["valid_len"],
         step.seed,
         scale=SCALE,
-        pdl=True,
+        enable_pdl=True,
         hist_layout=layout,
         hist_bank=bank if layout == "banked" else None,
-        stochastic_rounding=None,
+        stochastic_rounding="none",
     )
     torch.cuda.synchronize()
     return out
@@ -863,10 +863,8 @@ def test_input_checks():
             **dict(kw, null_block_id=-2),
         )
     with pytest.raises(
-        ValueError, match="seed"
-    ):  # stochastic rounding (default) needs it
-        call(*t, src, dst, step.ring_start, step.hist_len, active, **kw)
-    with pytest.raises(ValueError, match="seed"):
+        ValueError, match="needs rand_seed"
+    ):  # "shared_value" needs a rand_seed
         call(
             *t,
             src,
@@ -874,7 +872,17 @@ def test_input_checks():
             step.ring_start,
             step.hist_len,
             active,
-            **dict(kw, seed=step.seed.int()),
+            **dict(kw, stochastic_rounding="shared_value"),
+        )
+    with pytest.raises(ValueError, match="rand_seed must be"):
+        call(
+            *t,
+            src,
+            dst,
+            step.ring_start,
+            step.hist_len,
+            active,
+            **dict(kw, rand_seed=step.seed.int()),
         )
     with pytest.raises(ValueError, match="num_active"):
         call(
@@ -885,7 +893,7 @@ def test_input_checks():
             step.hist_len,
             active,
             torch.zeros(2, dtype=torch.int32, device="cuda"),
-            **dict(kw, stochastic_rounding=None),
+            **dict(kw, stochastic_rounding="none"),
         )
     with pytest.raises(ValueError, match="ring_start must be"):
         call(*t, src, dst, step.ring_start.tolist(), step.hist_len, active, **kw)
@@ -909,7 +917,8 @@ def test_input_checks():
             call(
                 *t, src, dst, step.ring_start, step.hist_len, active, **dict(kw, **over)
             )
-    # an FP32 state is never rounded: no seed needed there; round to nearest needs none either
+    # an FP32 state is never rounded: no rand_seed needed there, even with "shared_value"; round to nearest (the
+    # default without rand_seed, or "none") needs none either
     wide = dict(bufs, state=bufs["state"].float())
     call(
         *_tables([wide]),
@@ -918,8 +927,9 @@ def test_input_checks():
         step.ring_start,
         step.hist_len,
         _active([], 4),
-        **dict(kw, state_dtype=torch.float32),
+        **dict(kw, state_dtype=torch.float32, stochastic_rounding="shared_value"),
     )
+    call(*t, src, dst, step.ring_start, step.hist_len, _active([], 4), **kw)
     call(
         *t,
         src,
@@ -927,7 +937,7 @@ def test_input_checks():
         step.ring_start,
         step.hist_len,
         _active([], 4),
-        **dict(kw, stochastic_rounding=None),
+        **dict(kw, stochastic_rounding="none"),
     )
     with pytest.raises(ValueError, match="k_hist"):
         gdp_kernels.gdp_conv_replay_materialize_tables(
@@ -1005,12 +1015,12 @@ def test_input_checks():
 @pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
 @pytest.mark.parametrize("layout", ["banked", "canonical"])
 def test_stochastic_rounding_bits(dtype, layout):
-    """stochastic_rounding="shared_value" (the default, gdp_conv_replay's checkpoint-fold rounding):
+    """stochastic_rounding="shared_value" with a rand_seed (gdp_conv_replay's checkpoint-fold rounding):
     the published FP16 / BF16 state equals, bit for bit, cvt.rs of the unrounded fold with the seed's low 32 bits as
     every pair's rbits (even key rbits[15:0], odd key [31:16]; FP16 their 13-bit fields), as test_bf16_state checks the
     decode flush. The unrounded fold is the same call on an FP32 copy of the checkpoint (an FP32 state is never
     rounded; compiled with the 16-bit states' single FP16 A operand, fold_split off, so the arithmetic before the final
-    rounding is the same); stochastic_rounding=None must give its
+    rounding is the same); stochastic_rounding="none" must give its
     round-to-nearest bits. Two layers (one paged), three seeds (one negative, one past 2^32: only the low 32 bits
     count), every request (m = 0 copies are exact and not rounded). FP16: values whose result is FP16-subnormal are
     excluded from the exact check (cvt.rs rounds them with more dropped bits) and must be within one FP16 subnormal
@@ -1072,8 +1082,8 @@ def test_stochastic_rounding_bits(dtype, layout):
             active,
             layout=layout,
             bank=step.hist_bank,
-            stochastic_rounding="shared_value" if sr else None,
-            seed=torch.tensor([seed], dtype=torch.int64, device="cuda"),
+            stochastic_rounding="shared_value" if sr else "none",
+            rand_seed=torch.tensor([seed], dtype=torch.int64, device="cuda"),
         )
         # the oracle gate, m = 0 exact, the conv window copy and no stray write, as in every other test
         check(

@@ -1445,9 +1445,11 @@ with contextlib.suppress(Exception):
                     batch_size=8, pool_size=16, conv_lines=16, hist_layout=gdp_layout
                 )
             )
-        gdp_decode.gated_rmsnorm(**gdp_decode.gated_rmsnorm.fi_init(num_tokens=32))
-        gdp_decode.gated_rmsnorm(
-            **gdp_decode.gated_rmsnorm.fi_init(num_tokens=32, flat=True)
+        gdp_decode.gdp_gated_rmsnorm(
+            **gdp_decode.gdp_gated_rmsnorm.fi_init(num_tokens=32)
+        )
+        gdp_decode.gdp_gated_rmsnorm(
+            **gdp_decode.gdp_gated_rmsnorm.fi_init(num_tokens=32, flat=True)
         )
 
 # ── GDN decode (Qwen3-Next TP=4, qk=4/v=8/d=128) ────────────────────────────

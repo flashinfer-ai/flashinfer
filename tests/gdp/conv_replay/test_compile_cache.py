@@ -104,18 +104,17 @@ def test_entry_name_keys(monkeypatch):
     assert _name(kernel, args) == base
 
 
-def test_fused_ptxas_o2_entry(monkeypatch):
-    """A fused kernel with fused_ptxas_o2 gets "-O2" (DSL >= 4.8) and an entry of its own; on DSL < 4.8 it builds the
-    -O3 kernel, still under its own name (the knob is in the key)."""
+def test_fused_ptxas_o2_entry():
+    """A fused kernel with fused_ptxas_o2 gets "-O2" and an entry of its own (the knob is in the key)."""
     from flashinfer.gdp_conv_replay_kernels import fused
 
     make = lambda **kw: fused.FusedConvGdpKernel(
         30,
         True,
         False,
-        grid_ctas=5120,
         heads=80,
         x_pitch=61760,  # noqa
+        batch_plan=fused.fused_batch_plan(5120, 592, 7),
         conv_rows=12,
         pdl=True,
         resident_slots=592,
@@ -125,13 +124,10 @@ def test_fused_ptxas_o2_entry(monkeypatch):
     )
     on, off = make(knobs=(("fused_ptxas_o2", True),)), make()
     _, args = _rms_kernel_args()
-    for version in ((4, 6, 2), (4, 8, 0)):
-        monkeypatch.setattr(fused, "dsl_version", lambda version=version: version)
-        names = {
-            _name(k, args, ptxas=k.ptxas_options, key=("fused", ())) for k in (on, off)
-        }
-        assert len(names) == 2 and None not in names
-    monkeypatch.setattr(fused, "dsl_version", lambda: (4, 8, 0))
+    names = {
+        _name(k, args, ptxas=k.ptxas_options, key=("fused", ())) for k in (on, off)
+    }
+    assert len(names) == 2 and None not in names
     assert on.ptxas_options == "-O2"
     # same kernel object and key, only the ptxas option differs
     assert _name(on, args, ptxas="-O2", key=("fused", ())) != _name(
@@ -421,7 +417,7 @@ def _cell_outputs(cell, pkg):
             for _ in range(2)
         )
         weight = torch.randn(64 * heads, generator=g, device="cuda").to(torch.bfloat16)
-        return {"out": bits(kernels.gated_rmsnorm(x, z, weight, 1e-5))}
+        return {"out": bits(kernels.gdp_gated_rmsnorm(x, z, weight, 1e-5))}
     assert cell == "materialize"
     ring = kernels.hist_slots(tokens, "banked")  # S slots per bank
     rows = kernels.conv_state_rows(tokens)
@@ -463,7 +459,7 @@ def _cell_outputs(cell, pkg):
         state_dtype=bufs["state"].dtype,
         hist_layout="banked",
         hist_bank=step.hist_bank,
-        stochastic_rounding=None,
+        stochastic_rounding="none",
     )
     return {n: bits(t) for n, t in bufs.items()}
 

@@ -62,7 +62,7 @@ def _fp32(bufs):
 
 def run32(step, bufs, **kw):
     kw.setdefault("hist_layout", "canonical")
-    kw.setdefault("pdl", True)
+    kw.setdefault("enable_pdl", True)
     kw.setdefault(
         "zero_inactive_out", True
     )  # (the separate pair zeroes them anyway; False = unspecified)
@@ -233,7 +233,7 @@ def test_fp32_nonflush_matches_fp16_bytes(tokens, batch):
     b16 = step.mutable()
     b32 = _fp32(step.mutable())
     state32 = b32["state"].clone()
-    o16 = run32(step, b16, fused=False, stochastic_rounding=None)
+    o16 = run32(step, b16, fused=False, stochastic_rounding="none")
     o32 = run32(step, b32)
     assert torch.equal(bits(o16), bits(o32))
     for name in ("k_hist", "u_hist", "g_hist", "conv_state"):
@@ -247,7 +247,11 @@ def test_fp32_fused_not_implemented():
     before = {n: t.clone() for n, t in bufs.items()}
     with pytest.raises(NotImplementedError, match="float32"):
         gdp_kernels.gdp_conv_replay(
-            *step.args(bufs), scale=SCALE, pdl=True, fused=True, hist_layout="canonical"
+            *step.args(bufs),
+            scale=SCALE,
+            enable_pdl=True,
+            fused=True,
+            hist_layout="canonical",
         )
     for name in bufs:
         assert torch.equal(bits(bufs[name]), bits(before[name])), name
@@ -264,7 +268,7 @@ def test_fp32_bad_state_changes_nothing():
     before = {n: t.clone() for n, t in bufs.items()}
     with pytest.raises(ValueError):
         gdp_kernels.gdp_conv_replay(
-            *step.args(bufs), scale=SCALE, pdl=True, hist_layout="canonical"
+            *step.args(bufs), scale=SCALE, enable_pdl=True, hist_layout="canonical"
         )
     torch.cuda.synchronize()
     for name in bufs:
@@ -426,7 +430,11 @@ def test_fp32_graph_replay():
 
     def call():
         gdp_kernels.gdp_conv_replay(
-            *step.args(bufs), scale=SCALE, pdl=True, out=out, hist_layout="canonical"
+            *step.args(bufs),
+            scale=SCALE,
+            enable_pdl=True,
+            out=out,
+            hist_layout="canonical",
         )
 
     stream = torch.cuda.Stream()
@@ -516,7 +524,7 @@ def chain_errors(
         outs = {}
         for name, bufs in paths.items():
             kw = dict(
-                stochastic_rounding="shared_value" if PATHS[name][1] else None,
+                stochastic_rounding="shared_value" if PATHS[name][1] else "none",
                 fused=False,
             )
             outs[name] = run32(step, bufs, **kw)

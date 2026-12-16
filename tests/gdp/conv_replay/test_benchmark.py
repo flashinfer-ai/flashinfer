@@ -11,10 +11,19 @@ from pathlib import Path
 import pytest
 import torch
 
+
+def _capability():
+    """flashinfer.utils.get_compute_capability (torch's query if flashinfer is not installed)."""
+    try:
+        from flashinfer.utils import get_compute_capability
+    except ImportError:
+        return torch.cuda.get_device_capability()
+    return get_compute_capability(torch.device("cuda"))
+
+
 pytestmark = [
     pytest.mark.skipif(
-        not torch.cuda.is_available()
-        or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
+        not torch.cuda.is_available() or _capability() not in ((10, 0), (10, 3)),
         reason="needs an sm_100 / sm_103 GPU",
     ),
     pytest.mark.skipif(
@@ -71,3 +80,56 @@ def test_benchmark_runs():
     )
     assert separate[0]["path"] == "separate" and not separate[0]["plan"]["fused"]
     assert not separate[0]["plan"]["gated_norm"] and separate[0]["inproj"] == "bf16"
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("flashinfer") is None, reason="--baseline needs flashinfer"
+)
+@pytest.mark.parametrize("baseline", ["cake", "cake-snapshots"])
+def test_benchmark_baseline(baseline):
+    """--baseline: the conv + cake_gated_delta_product_mtp arms at T1 (one conv launch) and T2 (one per block)."""
+    pytest.importorskip("flashinfer.mamba")
+    bench = _bench()
+    try:
+        records = bench.main(
+            [
+                "--T",
+                "2",
+                "1",
+                "--batches",
+                "4",
+                "--heads",
+                "4",
+                "--iters",
+                "8",
+                "--draws",
+                "2",
+                "--no-gated-norm",
+                "--inproj",
+                "bf16",
+                "--timer",
+                "cupti",
+                "--baseline",
+                baseline,
+            ]
+        )
+    except RuntimeError as e:
+        # FlashInfer JIT-builds the baseline ops (causal_conv1d_update, cake) unless they are prebuilt; without a CUDA
+        # toolkit its build raises this (flashinfer.jit.cpp_ext.get_cuda_path).
+        if "Could not find nvcc" not in str(e):
+            raise
+        pytest.skip(
+            f"the baseline ops need a JIT build and no CUDA toolkit was found ({e})"
+        )
+    assert [(r["T"], r["B"]) for r in records] == [(2, 4), (1, 4)]
+    for r in records:
+        assert (
+            r["baseline"] == baseline
+            and r["baseline_includes"] == bench.BASELINE_NOTE[baseline]
+        )
+        assert (
+            r["baseline_us"] > 0
+            and r["baseline_conv_us"] > 0
+            and r["baseline_cake_us"] > 0
+        )
+        assert r["speedup"] == pytest.approx(r["baseline_us"] / r["op_us"])

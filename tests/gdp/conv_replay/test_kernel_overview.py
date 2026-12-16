@@ -320,28 +320,38 @@ def test_s4_mailbox_and_roles():
     assert not FusedConvGdpKernel.small_batch
 
 
+def _gdp(items, tokens=8, ring=32, slots=592, **kw):
+    return GdpReplayKernel(
+        ring,
+        True,
+        tokens=tokens,
+        batch_plan=gdp.gdp_batch_plan(items, slots, tokens),
+        resident_slots=slots,
+        ring_layout="banked",
+        **kw,
+    )
+
+
 def test_s4_clc_rule():
-    # S4.4: CLC is compiled in only when items exceed the resident slots (never on the small-batch path).
-    kernel = GdpReplayKernel(
-        32,
-        True,
-        tokens=8,
-        grid_ctas=5120,
-        resident_slots=592,
-        small_batch=False,
-        ring_layout="banked",
-    )
-    assert not kernel._clc_enabled(592) and kernel._clc_enabled(593)
-    small = GdpReplayKernel(
-        32,
-        True,
-        tokens=8,
-        grid_ctas=64,
-        resident_slots=592,
-        small_batch=True,
-        ring_layout="banked",
-    )
-    assert not small._clc_enabled(64)
+    # S4.4: CLC is compiled in only when items exceed the resident slots (never on the small-batch path); the choice is
+    # the host's batch plan, B itself is a run-time value.
+    assert not _gdp(592)._clc_enabled() and _gdp(593)._clc_enabled()
+    small = _gdp(64)
+    assert small.small_batch and not small._clc_enabled()
+    for items in (1, 592, 593, 1184, 1185, 2000, 10656, 10657, 50000):
+        plan = dict(fused.fused_batch_plan(items, 592, 8))
+        assert plan["clc"] == (items > 592) and plan["history_before_wait"] == (
+            items <= 2 * 592
+        )
+
+
+def test_s4_batch_plan_is_the_only_b_dependence():
+    # S4.4: the kernels hold no item count: two launches with the same batch plan build the same kernel (fingerprint).
+    a, b = _gdp(1000), _gdp(1100)
+    assert dict(gdp.gdp_batch_plan(1000, 592)) == dict(gdp.gdp_batch_plan(1100, 592))
+    assert vars(a) == vars(b)
+    fa, fb = _fused(8, 32, 12, items=3000), _fused(8, 32, 12, items=5000)
+    assert vars(fa) == vars(fb)
 
 
 # ---- Section 5: separate GDP --------------------------------------------------------------------------------------
@@ -350,34 +360,10 @@ def test_s5_separate_gdp_forms():
     assert gdp.EVICT_FIRST_WAVES == 18
     assert GdpReplayKernel.zero_inactive_out
     slots = 592
-    above = GdpReplayKernel(
-        32,
-        True,
-        tokens=8,
-        grid_ctas=2 * slots + 1,
-        resident_slots=slots,
-        small_batch=False,
-        ring_layout="banked",
-    )
-    at = GdpReplayKernel(
-        32,
-        True,
-        tokens=8,
-        grid_ctas=2 * slots,
-        resident_slots=slots,
-        small_batch=False,
-        ring_layout="banked",
-    )
+    above = _gdp(2 * slots + 1, slots=slots)
+    at = _gdp(2 * slots, slots=slots)
     assert above.short_one_copy and not at.short_one_copy
-    t4 = GdpReplayKernel(
-        24,
-        True,
-        tokens=4,
-        grid_ctas=64,
-        resident_slots=slots,
-        small_batch=True,
-        ring_layout="banked",
-    )
+    t4 = _gdp(64, tokens=4, ring=24, slots=slots)
     assert (
         t4.unified_staging
         and t4.compact_panel
@@ -387,12 +373,13 @@ def test_s5_separate_gdp_forms():
 
 
 # ---- Section 6: fused kernel ---------------------------------------------------------------------------------------
-def _fused(tokens, ring, rows, **kw):
+def _fused(tokens, ring, rows, items=5120, **kw):
+    plan = fused.fused_batch_plan(items, 592, tokens, kw.get("knobs", ()))
     return FusedConvGdpKernel(
         ring,
         True,
         False,
-        grid_ctas=5120,
+        batch_plan=plan,
         heads=80,
         x_pitch=61760,
         conv_rows=rows,
@@ -405,8 +392,8 @@ def _fused(tokens, ring, rows, **kw):
 
 
 def test_s6_fused_knobs_and_defaults():
-    # S6: 23 knobs and the defaults the page lists.
-    assert len(FusedConvGdpKernel.KNOBS) == 23
+    # S6: 29 knobs and the defaults the page lists.
+    assert len(FusedConvGdpKernel.KNOBS) == 29
     k = FusedConvGdpKernel
     assert (
         k.fused_prewait_history_max_waves,
@@ -422,6 +409,7 @@ def test_s6_fused_knobs_and_defaults():
         and frozenset({3}) == k.KQ_UNMASKED_FULL_WINDOW_OFF_T
     )
     assert k.fused_unified_history_staging is None and k.fused_v_addr == "item_start"
+    assert k.fused_kq_conv_tap_major == 1
     others = k.KNOBS - {
         "fused_prewait_history_max_waves",
         "fused_conv_engine",
@@ -430,24 +418,18 @@ def test_s6_fused_knobs_and_defaults():
         "fused_kq_conv_unmasked_full_window",
         "fused_unified_history_staging",
         "fused_v_addr",
+        "fused_kq_conv_tap_major",
     }
     assert all(getattr(k, name) is False for name in others), others
     assert k.column_inverse and k.raw_gates
 
 
-def test_s6_fused_ptxas_o2(monkeypatch):
-    # S6: fused_ptxas_o2 compiles with ptxas -O2 on CuTe DSL >= 4.8 only (older DSLs: the -O3 build). The B200 and B300
-    # tables set it in norm-off knob sets and norm-on GATED_NORM_TABLE deltas (where a 4.8 spill makes -O3 slower
-    # than -O2); norm-on rows also turn it off over a norm-off set that has it.
+def test_s6_fused_ptxas_o2():
+    # S6: fused_ptxas_o2 compiles with ptxas -O2. The B200 and B300 tables set it in norm-off knob sets and norm-on
+    # GATED_NORM_TABLE deltas (where a 4.8 spill makes -O3 slower than -O2); norm-on rows also turn it off over a
+    # norm-off set that has it.
     on, off = _fused(7, 30, 12, knobs=(("fused_ptxas_o2", True),)), _fused(7, 30, 12)
-    for version, want in (
-        ((4, 6, 2), None),
-        ((4, 7, 9), None),
-        ((4, 8, 0), "-O2"),
-        ((4, 9, 0), "-O2"),
-    ):
-        monkeypatch.setattr(fused, "dsl_version", lambda version=version: version)
-        assert on.ptxas_options == want and off.ptxas_options is None
+    assert on.ptxas_options == "-O2" and off.ptxas_options is None
     assert fused.FusedThenNorm(on, None).ptxas_options == on.ptxas_options
 
     def setting(arch):
@@ -476,14 +458,7 @@ def test_s6_fused_ptxas_o2(monkeypatch):
             if any((r[5] or {}).get("fused_ptxas_o2") for r in rows)
         }
 
-    assert setting("sm_100") == {
-        ("off", 4),
-        ("off", 7),
-        ("off", 8),
-        ("on", 5),
-        ("on", 7),
-        ("on", 8),
-    }
+    assert setting("sm_100") == {("off", 7), ("on", 4), ("on", 5), ("on", 7)}
     assert setting("sm_103") == {
         ("off", 4),
         ("off", 5),
@@ -496,38 +471,39 @@ def test_s6_fused_ptxas_o2(monkeypatch):
     # ends of knob-set groups)
     cells = {
         "sm_100": {
-            (7, 10, 40, False): True,
-            (7, 4, 80, False): True,
+            (7, 10, 40, False): False,
+            (7, 4, 80, False): False,
             (7, 3, 80, False): False,
-            (7, 1024, 24, False): True,
-            (8, 18, 20, False): True,
+            (7, 1024, 24, False): False,
+            (8, 18, 20, False): False,
             (8, 25, 40, False): False,
             (8, 18, 20, True): False,
-            (8, 25, 40, True): True,
-            (7, 28, 80, False): True,
+            (8, 25, 40, True): False,
+            (7, 28, 80, False): False,
             (7, 28, 80, True): False,
-            (7, 22, 80, True): True,
-            (7, 1, 40, True): True,
+            (7, 22, 80, True): False,
+            (7, 1, 40, True): False,
             (7, 29, 40, True): True,
             (7, 31, 40, True): False,
             (7, 7, 10, True): False,
-            (7, 8, 10, True): True,
+            (7, 8, 10, True): False,
             (7, 112, 10, True): True,
             (7, 120, 10, True): False,
             (7, 186, 6, True): True,
             (7, 248, 6, True): False,
             (7, 1024, 24, True): True,
-            (5, 17, 80, True): True,
+            (5, 17, 80, True): False,
             (5, 18, 40, True): False,
-            (5, 19, 40, True): True,
-            (5, 33, 40, True): True,
-            (4, 94, 6, False): True,
-            (4, 57, 10, False): True,
-            (4, 94, 6, True): False,
-            (7, 13, 6, False): True,
-            (7, 81, 20, True): True,
-            (5, 33, 10, True): True,
-            (5, 10, 80, True): True,
+            (5, 19, 40, True): False,
+            (5, 33, 40, True): False,
+            (4, 94, 6, False): False,
+            (4, 57, 10, False): False,
+            (4, 94, 6, True): True,
+            (4, 64, 10, True): True,
+            (7, 13, 6, False): False,
+            (7, 81, 20, True): False,
+            (5, 33, 10, True): False,
+            (5, 10, 80, True): False,
         },
         "sm_103": {
             (7, 30, 20, False): True,

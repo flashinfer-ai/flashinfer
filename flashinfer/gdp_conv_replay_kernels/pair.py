@@ -11,12 +11,15 @@ The wrapper launches the conv's and the GDP's own kernel objects, with the same 
 builds.
 
 Workspace layout (workspace_layout): q [B, T, H, 128] FP16 as the conv's q_buf [B, H, T, 128], v [B, T, H, 3, 64] FP16
-as v_buf [B, H, T, 192], log_alpha [B, T, H] FP32, beta [B, T, H, 3] FP32, each region at a 256-B aligned offset."""
+as v_buf [B, H, T, 192], log_alpha [B, T, H] FP32, beta [B, T, H, 3] FP32, each region at a 256-B aligned offset.
+
+B is a run-time value (out.shape[0]): the regions' offsets and extents are computed from it at each launch, so one build
+serves every B whose kernels' compile keys (the conv's, the GDP's batch plan, the norm's) agree."""
 from __future__ import annotations
 
 import cutlass
 import cutlass.cute as cute
-from cutlass import Float16, Float32, Int32
+from cutlass import Float16, Float32, Int32, Int64
 
 from .conv_math import DK, DV, NU
 
@@ -27,10 +30,14 @@ def _align_workspace_bytes(nbytes):
     return -(-nbytes // WORKSPACE_ALIGN) * WORKSPACE_ALIGN
 
 
+def region_bytes(tokens, heads):
+    """Bytes per request of q, v, log_alpha and beta (the workspace regions, before alignment)."""
+    return tokens * heads * DK * 2, tokens * heads * NU * DV * 2, tokens * heads * 4, tokens * heads * NU * 4
+
+
 def workspace_layout(batch_size, tokens, heads):
     """Byte offsets of q, v, log_alpha and beta in the separate pair's workspace, and its total size in bytes."""
-    sizes = (batch_size * tokens * heads * DK * 2, batch_size * tokens * heads * NU * DV * 2,
-             batch_size * tokens * heads * 4, batch_size * tokens * heads * NU * 4)
+    sizes = tuple(batch_size * n for n in region_bytes(tokens, heads))
     offsets, total = [], 0
     for size in sizes:
         offsets.append(total)
@@ -39,21 +46,27 @@ def workspace_layout(batch_size, tokens, heads):
 
 
 class SeparatePair:
-    """conv_kernel (conv.RingConvKernel) then gdp_kernel (gdp.GdpReplayKernel) for B requests, T tokens, H heads;
-    gate_vec: the conv's gate-prep form (a_log / dt_bias 8-B aligned vectors, else 4-B words)."""
+    """conv_kernel (conv.RingConvKernel) then gdp_kernel (gdp.GdpReplayKernel) for T tokens, H heads (B: run-time,
+    out.shape[0]); gate_vec: the conv's gate-prep form (a_log / dt_bias 8-B aligned vectors, else 4-B words)."""
 
-    def __init__(self, conv_kernel, gdp_kernel, batch_size, tokens, heads, gate_vec, norm_kernel=None):
+    def __init__(self, conv_kernel, gdp_kernel, tokens, heads, gate_vec, norm_kernel=None):
         self.conv_kernel, self.gdp_kernel = conv_kernel, gdp_kernel
         # gated norm: in the GDP's epilogue (gdp_kernel built with gated_norm_eps; it takes norm_z / norm_w), or
         # norm_kernel (gated_norm.GatedNormKernel) launched after the GDP (the "standalone" placement), or neither.
         self.norm_kernel = norm_kernel
-        self.batch_size, self.tokens, self.heads = batch_size, tokens, heads
+        self.tokens, self.heads = tokens, heads
         self.gate_vec = bool(gate_vec)
-        self.offsets, self.workspace_bytes = workspace_layout(batch_size, tokens, heads)
 
-    def _region(self, workspace, index, dtype, shape, stride):
-        ptr = cute.make_ptr(dtype, workspace.iterator.toint() + self.offsets[index], cute.AddressSpace.gmem,
-                            assumed_align=16)
+    def _region_offsets(self, batch_size):
+        """workspace_layout's region offsets (bytes, Int64) for the run-time batch_size (host side of the launch)."""
+        offsets, total = [], Int64(0)
+        for size in region_bytes(self.tokens, self.heads):
+            offsets.append(total)
+            total = total + ((Int64(batch_size) * size + (WORKSPACE_ALIGN - 1)) & Int64(-WORKSPACE_ALIGN))
+        return offsets
+
+    def _region(self, workspace, offset, dtype, shape, stride):
+        ptr = cute.make_ptr(dtype, workspace.iterator.toint() + offset, cute.AddressSpace.gmem, assumed_align=16)
         return cute.make_tensor(ptr, cute.make_layout(shape, stride=stride))
 
     @cute.jit
@@ -61,11 +74,13 @@ class SeparatePair:
                  valid_len, bank_words, gate_params, workspace, state, out, diagnostic_u, u_ring, g_ring, seed,
                  scale: Float32, items: Int32, heads: Int32, x_pitch: Int32, l2_prefetch_ahead: Int32, ab_offset: Int32,
                  gate_prep_ctas: Int32, flush_min: Int32, stream, norm_z=None, norm_w=None):
-        B, T, H = self.batch_size, self.tokens, self.heads
-        q = self._region(workspace, 0, Float16, (B, T, H, DK), (H * T * DK, DK, T * DK, 1))
-        v = self._region(workspace, 1, Float16, (B, T, H, NU, DV), (H * T * NU * DV, NU * DV, T * NU * DV, DV, 1))
-        log_alpha = self._region(workspace, 2, Float32, (B, T, H), (T * H, H, 1))
-        beta = self._region(workspace, 3, Float32, (B, T, H, NU), (T * H * NU, H * NU, NU, 1))
+        B, T, H = out.shape[0], self.tokens, self.heads
+        offsets = self._region_offsets(B)
+        q = self._region(workspace, offsets[0], Float16, (B, T, H, DK), (H * T * DK, DK, T * DK, 1))
+        v = self._region(workspace, offsets[1], Float16, (B, T, H, NU, DV),
+                         (H * T * NU * DV, NU * DV, T * NU * DV, DV, 1))
+        log_alpha = self._region(workspace, offsets[2], Float32, (B, T, H), (T * H, H, 1))
+        beta = self._region(workspace, offsets[3], Float32, (B, T, H, NU), (T * H * NU, H * NU, NU, 1))
 
         def ptr(t, dtype, align=16, offset=0):
             return cute.make_ptr(dtype, t.iterator.toint() + offset, cute.AddressSpace.gmem, assumed_align=align)
@@ -92,29 +107,47 @@ class SeparatePair:
 
 _COMPILED = {}      # (conv key, GDP key, tensor and norm layouts, gate_vec, norm key) -> compiled SeparatePair
 PAIR_POOL_ARGS = (3, 4, 13, 16, 17)     # conv_state, k_ring, state, u_ring, g_ring in SeparatePair's tensors
+PAIR_BATCH_ARGS = (5, 6, 7, 8, 9, 10, 14, 15)     # the [B, ...] tensors (state_indices .. bank_words, out, diagnostic_u)
+PAIR_ROW_ARGS = (0, 1)                  # the [B*T, ...] tensors: x, ab (and the norm's z)
+WORKSPACE_ARG = 12
 GATE_PARAMS_ARG = 11                    # gate_params in SeparatePair's tensors
 
 
-def prepare_pair(conv_key, conv_kernel, gdp_key, gdp_kernel, tensors, batch_size, tokens, heads, gate_vec, arch,
+def pair_view_dims(norm_count):
+    """host.run_time_views dims of SeparatePair's tensors plus the norm's (z, weight) when norm_count is 2: the pool
+    slot counts, B, B*T and the workspace size run-time."""
+    dims = [None] * (19 + norm_count)
+    for i in PAIR_POOL_ARGS:
+        dims[i] = "pool"
+    for i in PAIR_BATCH_ARGS:
+        dims[i] = "B"
+    for i in PAIR_ROW_ARGS + ((19,) if norm_count else ()):
+        dims[i] = "rows"
+    dims[WORKSPACE_ARG] = "workspace"
+    return dims
+
+
+def prepare_pair(conv_key, conv_kernel, gdp_key, gdp_kernel, tensors, tokens, heads, gate_vec, arch,
                  norm=(), norm_key=None, norm_kernel=None):
     """The compiled SeparatePair (TVM-FFI, env stream) for these kernels and tensors (SeparatePair.__call__ order;
     compiled on first use). gate_params (tensors[GATE_PARAMS_ARG]) is assumed 8-B aligned with gate_vec, else 4-B;
     every other tensor 16-B. norm: the gated norm's (z, weight), passed last (after flush_min) to the epilogue norm
-    or, with norm_kernel (its compile key norm_key), to the standalone norm kernel."""
-    from cutlass.cute.runtime import from_dlpack
-    from .host import compile_ffi, env_stream, ffi_views, layout_key, pool_ffi_view
-    # Every shape, stride and dtype, except the pool tensors' slot count (a run-time extent, host.pool_ffi_view).
-    key = (conv_key, gdp_key, tuple(layout_key(t, i in PAIR_POOL_ARGS) + (t.dtype,) for i, t in enumerate(tensors))
-           + tuple((t.shape, t.stride(), t.dtype) for t in norm), bool(gate_vec), norm_key)
+    or, with norm_kernel (its compile key norm_key), to the standalone norm kernel. The workspace must hold
+    workspace_layout(B, T, H)'s total (the op checks it)."""
+    from .host import compile_ffi, env_stream, layout_key, run_time_views
+    # Every shape, stride and dtype, except the run-time extents (host.run_time_views): the pool tensors' slot count, B
+    # (dim 0 of the [B, ...] and [B*T, ...] tensors) and the workspace size. The kernels' keys carry the B-derived
+    # choices (the conv's configuration, the GDP's batch plan, the standalone norm's lanes).
+    dims = pair_view_dims(len(norm))
+    key = (conv_key, gdp_key, tuple(layout_key(t, dims[i] is not None) + (t.dtype,)
+                                    for i, t in enumerate(tuple(tensors) + tuple(norm))), bool(gate_vec), norm_key)
     if key not in _COMPILED:
-        gate_align = 8 if gate_vec else 4
-        views = [pool_ffi_view(t) if i in PAIR_POOL_ARGS else
-                 from_dlpack(t, assumed_align=gate_align if i == GATE_PARAMS_ARG else 16, enable_tvm_ffi=True)
-                 for i, t in enumerate(tensors)]
-        _COMPILED[key] = compile_ffi(SeparatePair(conv_kernel, gdp_kernel, batch_size, tokens, heads, gate_vec,
-                                                  norm_kernel),
+        aligns = [16] * len(dims)
+        aligns[GATE_PARAMS_ARG] = 8 if gate_vec else 4
+        views = run_time_views(tuple(tensors) + tuple(norm), dims, aligns)
+        _COMPILED[key] = compile_ffi(SeparatePair(conv_kernel, gdp_kernel, tokens, heads, gate_vec, norm_kernel),
                                      # Placeholder scalars (run-time arguments; their values are not compiled in):
                                      # scale, the 6 Int32 scalars (items .. gate_prep_ctas), flush_min.
-                                     arch, *views, Float32(0.0), *(Int32(0) for _ in range(6)), Int32(9), env_stream(),
-                                     *ffi_views(norm), cache_key=("pair", key))
+                                     arch, *views[:len(tensors)], Float32(0.0), *(Int32(0) for _ in range(6)),
+                                     Int32(9), env_stream(), *views[len(tensors):], cache_key=("pair", key))
     return _COMPILED[key]

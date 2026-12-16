@@ -11,14 +11,14 @@ tcgen05 helpers).
 
 Callers import gdp_conv_replay, the sizing helpers hist_slots, conv_state_rows, ring_start_modulus and workspace_bytes,
 and the history-buffer layout names HIST_LAYOUTS / DEFAULT_HIST_LAYOUT.
-gated_rmsnorm is the op's gated RMSNorm for rows outside the op (e.g. after prefill). Prefix caching uses
+gdp_gated_rmsnorm is the op's gated RMSNorm for rows outside the op (e.g. after prefill). Prefix caching uses
 gdp_conv_replay_materialize with the tables of gdp_conv_replay_materialize_tables. The kernels need an sm_100a /
 sm_103a GPU (B200 / B300), the CUTLASS CuTe DSL and FlashInfer."""
 from .materialize import (MaterializeTables, gdp_conv_replay_materialize,
                           gdp_conv_replay_materialize_tables)
-from .op import (DEFAULT_HIST_LAYOUT, HIST_LAYOUTS, ring_start_modulus, conv_state_rows, gated_rmsnorm, gdp_conv_replay,
-                 hist_slots, workspace_bytes)
+from .op import (DEFAULT_HIST_LAYOUT, HIST_LAYOUTS, ring_start_modulus, conv_state_rows, gdp_conv_replay,
+                 gdp_gated_rmsnorm, hist_slots, workspace_bytes)
 
-__all__ = ["gdp_conv_replay", "gated_rmsnorm", "conv_state_rows", "hist_slots", "ring_start_modulus", "workspace_bytes",
-           "HIST_LAYOUTS", "DEFAULT_HIST_LAYOUT",
+__all__ = ["gdp_conv_replay", "gdp_gated_rmsnorm", "conv_state_rows", "hist_slots", "ring_start_modulus",
+           "workspace_bytes", "HIST_LAYOUTS", "DEFAULT_HIST_LAYOUT",
            "gdp_conv_replay_materialize", "gdp_conv_replay_materialize_tables", "MaterializeTables"]

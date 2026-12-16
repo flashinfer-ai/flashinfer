@@ -1,9 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""gdp_conv_replay(..., g_clamp=c): every gate's log_alpha (g) is max(g, -c) in FP32 (c = the model's decay clamp
-value, as g.clamp_min(-c)). Against the FP64 reference with the same clamp, at a c that clamps some gate values and
+"""gdp_conv_replay(..., lower_bound=-c): every gate's log_alpha (g) is max(g, -c) in FP32 (c = the model's decay
+clamp value, as g.clamp_min(-c); cake_gated_delta_product_mtp's lower_bound convention). Against the FP64 reference with the same clamp, at a c that clamps some gate values and
 not others, on the fused kernel and the separate pair, FP16 / BF16 / FP32 state; the banked layout's out equals the
-canonical one's; norm-on equals gated_rmsnorm of the clamped output; a clamp that never binds gives the unclamped
+canonical one's; norm-on equals gdp_gated_rmsnorm of the clamped output; a clamp that never binds gives the unclamped
 bytes; bad values raise. Default tier: one or two cases per family (--full: the rest)."""
 
 from __future__ import annotations
@@ -62,12 +62,12 @@ def _run(step, bufs, **kw):
         device="cuda",
     )
     kw.setdefault("hist_layout", "canonical")
-    kw.setdefault("pdl", True)
+    kw.setdefault("enable_pdl", True)
     gdp_kernels.gdp_conv_replay(
         *step.args(bufs),
         scale=SCALE,
         out=out,
-        stochastic_rounding=None,
+        stochastic_rounding="none",
         zero_inactive_out=True,
         **kw,
     )
@@ -88,12 +88,12 @@ CASES = [
 
 @GPU
 @pytest.mark.parametrize("tokens,batch,fused,dtype", CASES)
-def test_g_clamp_matches_reference(tokens, batch, fused, dtype):
+def test_lower_bound_matches_reference(tokens, batch, fused, dtype):
     step = make_step(tokens, batch, seed=8100 + tokens * 10 + batch, flush_share=0.5)
     c = _clamp_value(step)
     bufs = dict(step.mutable(), state=step.state.to(dtype))
     ref = reference(step, {"state": bufs["state"].cpu()}, g_clamp=c)
-    out = _run(step, bufs, fused=fused, g_clamp=c)
+    out = _run(step, bufs, fused=fused, lower_bound=-c)
     compare(step, bufs, out, ref, tol=TOLS[dtype])
     # the clamp changes the result (it binds somewhere)
     plain = dict(step.mutable(), state=step.state.to(dtype))
@@ -103,7 +103,7 @@ def test_g_clamp_matches_reference(tokens, batch, fused, dtype):
 
 
 @GPU
-def test_g_clamp_load_first_gate_prep():
+def test_lower_bound_load_first_gate_prep():
     """The separate pair's load-first gate-prep form (gate_params only 4-B aligned: no vector form) clamps too."""
     step = make_step(4, 64, seed=8150, flush_share=0.5)
     c = _clamp_value(step)
@@ -114,7 +114,7 @@ def test_g_clamp_load_first_gate_prep():
     step.gate_params = params
     bufs = step.mutable()
     ref = reference(step, {"state": bufs["state"].cpu()}, g_clamp=c)
-    out = _run(step, bufs, fused=False, g_clamp=c)
+    out = _run(step, bufs, fused=False, lower_bound=-c)
     compare(step, bufs, out, ref, tol=TOLS[torch.float16])
 
 
@@ -123,7 +123,7 @@ def test_g_clamp_load_first_gate_prep():
     "tokens,batch,fused",
     [(8, 16, True), pytest.param(4, 64, False, marks=pytest.mark.slow)],
 )
-def test_g_clamp_banked_matches_canonical(tokens, batch, fused):
+def test_lower_bound_banked_matches_canonical(tokens, batch, fused):
     step = make_step(tokens, batch, seed=8200 + batch)
     c = _clamp_value(step)
     rows = gdp_kernels.conv_state_rows(tokens)
@@ -144,7 +144,7 @@ def test_g_clamp_banked_matches_canonical(tokens, batch, fused):
         state=step.state.clone(),
         **to_banked(step, bank),
     )
-    out_c = _run(step, canon, fused=fused, g_clamp=c)
+    out_c = _run(step, canon, fused=fused, lower_bound=-c)
     args = list(
         step.args(
             {n: bank_hist(t) if n in HIST_NAMES else t for n, t in banked.items()}
@@ -155,14 +155,14 @@ def test_g_clamp_banked_matches_canonical(tokens, batch, fused):
     gdp_kernels.gdp_conv_replay(
         *args,
         scale=SCALE,
-        pdl=True,
+        enable_pdl=True,
         out=out_b,
-        stochastic_rounding=None,
+        stochastic_rounding="none",
         zero_inactive_out=True,
         fused=fused,
         hist_layout="banked",
         hist_bank=bank,
-        g_clamp=c,
+        lower_bound=-c,
     )
     torch.cuda.synchronize()
     assert torch.equal(bits(out_b), bits(out_c))
@@ -177,8 +177,8 @@ def test_g_clamp_banked_matches_canonical(tokens, batch, fused):
         pytest.param(8, 8, True, "epilogue_smem_rows", marks=pytest.mark.slow),
     ],
 )
-def test_g_clamp_norm_on(tokens, batch, fused, placement):
-    """Norm-on with the clamp writes gated_rmsnorm of the clamped output (every placement writes the same bytes)."""
+def test_lower_bound_norm_on(tokens, batch, fused, placement):
+    """Norm-on with the bound writes gdp_gated_rmsnorm of the clamped output (every placement writes the same bytes)."""
     step = make_step(tokens, batch, seed=8300 + batch, padding=False, short=False)
     c = _clamp_value(step)
     g = torch.Generator(device="cuda").manual_seed(5)
@@ -189,16 +189,16 @@ def test_g_clamp_norm_on(tokens, batch, fused, placement):
     weight = (1.0 + 0.5 * torch.randn(64 * heads, generator=g, device="cuda")).to(
         torch.bfloat16
     )
-    plain = _run(step, step.mutable(), fused=fused, g_clamp=c)
+    plain = _run(step, step.mutable(), fused=fused, lower_bound=-c)
     normed = _run(
         step,
         step.mutable(),
         fused=fused,
-        g_clamp=c,
+        lower_bound=-c,
         gated_norm=(z, weight, 1e-5),
         gated_norm_placement=placement,
     )
-    want = gdp_kernels.gated_rmsnorm(
+    want = gdp_kernels.gdp_gated_rmsnorm(
         plain.view(batch * tokens, heads, 64),
         z.view(batch * tokens, heads, 64),
         weight,
@@ -209,12 +209,12 @@ def test_g_clamp_norm_on(tokens, batch, fused, placement):
 
 @GPU
 @pytest.mark.parametrize("fused", [True, False])
-def test_g_clamp_not_binding_is_unclamped(fused):
-    """A clamp below every gate value (c = 1e30) computes the unclamped bytes."""
+def test_lower_bound_not_binding_is_unclamped(fused):
+    """A bound below every gate value (lower_bound = -1e30) computes the unclamped bytes."""
     step = make_step(4, 16, seed=8400)
     a, b = step.mutable(), step.mutable()
     out_none = _run(step, a, fused=fused)
-    out_big = _run(step, b, fused=fused, g_clamp=1e30)
+    out_big = _run(step, b, fused=fused, lower_bound=-1e30)
     assert torch.equal(bits(out_big), bits(out_none))
     for n in a:
         assert torch.equal(bits(a[n]), bits(b[n])), n
@@ -224,31 +224,35 @@ def test_g_clamp_not_binding_is_unclamped(fused):
     "value,error",
     [
         (True, TypeError),
-        ("1.0", TypeError),
+        ("-1.0", TypeError),
         (0, ValueError),
-        (-1.0, ValueError),
+        (1.0, ValueError),
         (math.nan, ValueError),
         (math.inf, ValueError),
         (0.0, ValueError),
-        (1e39, ValueError),
-        (10**400, ValueError),
-        (1e-40, ValueError),
-        (1e-50, ValueError),
+        (-0.0, ValueError),
+        (-1e39, ValueError),
+        (-(10**400), ValueError),
+        (-1e-40, ValueError),
+        (-1e-50, ValueError),
     ],
 )
-def test_g_clamp_rejects(value, error):
-    with pytest.raises(error, match="g_clamp"):
+def test_lower_bound_rejects(value, error):
+    with pytest.raises(error, match="lower_bound"):
         gdp_kernels.gdp_conv_replay(
-            *([None] * 15), scale=SCALE, pdl=True, g_clamp=value
+            *([None] * 15), scale=SCALE, enable_pdl=True, lower_bound=value
         )
 
 
-def test_g_clamp_accepts():
-    from flashinfer.gdp_conv_replay_kernels.host import check_g_clamp
+def test_lower_bound_accepts():
+    """lower_bound L (cake_gated_delta_product_mtp's convention) reaches the kernels as their clamp c = -L; None and
+    -inf mean no bound."""
+    from flashinfer.gdp_conv_replay_kernels.host import check_lower_bound
 
-    assert check_g_clamp(None) is None
-    assert check_g_clamp(2) == 2.0 and isinstance(check_g_clamp(2), float)
-    assert check_g_clamp(0.25) == 0.25
-    assert check_g_clamp(float.fromhex("0x1p-126")) == float.fromhex(
+    assert check_lower_bound(None) is None
+    assert check_lower_bound(-math.inf) is None
+    assert check_lower_bound(-2) == 2.0 and isinstance(check_lower_bound(-2), float)
+    assert check_lower_bound(-0.25) == 0.25
+    assert check_lower_bound(-float.fromhex("0x1p-126")) == float.fromhex(
         "0x1p-126"
     )  # FP32's smallest normal

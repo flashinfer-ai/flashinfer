@@ -60,6 +60,27 @@ kernel unless --gated-norm-placement forces one. --no-gated-norm times the op wi
 --gated-norm-compare also reports layer_sep and op_sep (op_sep timed right after op, layer_sep after layer). That arm
 runs the norm-off plan, then launches gated_norm.GatedNormKernel on its own, without PDL. Its norm-off dispatch can
 pick a different fused / separate family from the norm-on arm (dispatch.GATED_NORM_TABLE).
+
+--baseline cake (or cake-snapshots) also times, right after op and the same way (same timer, per-sample preparation,
+draws, iteration and warm-up counts), a two-op baseline built from FlashInfer ops, and reports speedup = baseline / op:
+  1. flashinfer.mamba.causal_conv1d_update on the same x view and conv weights, as a speculative multi-token update:
+     cu_seqlens = (0, T, 2 T, ..., B T), num_accepted_tokens drawn per request from the same acceptance law (rotated
+     with the draws), its own BF16 conv state [B + 1, channels, T + 2] (channel axis contiguous), the BF16 conv + SiLU
+     output written to preallocated buffers. T = 1: one launch over the 704 H channels. T > 1: one launch per channel
+     block, V [3, H, 64] | K [3, H, 128] | Q [H, 128], each into a dense buffer, so that cake reads k and v in place
+     (one launch into a [B T, 704 H] buffer makes cake copy k and v, which measured slower);
+  2. flashinfer.cake_gated_delta_product_mtp on views of the conv output and of ab (b, a), A_log / dt_bias =
+     gate_params, num_householder 3, K 128 / V 64, scale 128^-0.5, in-kernel q / k L2 norm, lower_bound None, an FP16
+     state pool [B, H, 64, 128] read at state_indices, output into a preallocated BF16 buffer. With the op's rand_seed
+     it rounds the FP16 stores stochastically (Philox bits per element; the op uses one shared value per step),
+     without one to nearest even.
+Glue: views, except that at T > 1 cake copies b out of the in_proj rows (one small elementwise kernel inside cake's
+call). Every kernel of both ops is inside the timed span.
+"cake" writes the final state back to the read slot (every token committed; the cheapest cake call). "cake-snapshots"
+also passes ssm_state_indices, writing the state after every token to its own slot of a [B T + B]-slot pool, the
+form a speculative step needs to resume from any accepted length. The baseline does not run the gated RMSNorm, the
+op's history appends (K / U / g), its replay of the P accepted history entries or its checkpoint flush; compare it
+with --no-gated-norm for the same output. base_conv and base_cake time each launch alone (same rules).
 """
 
 from __future__ import annotations
@@ -209,7 +230,9 @@ def make_inputs(tokens, batch, heads, seed=0, accept_p=ACCEPT_P):
         ),
         hist_len=i32(stationary_hist_len(batch, tokens, g, accept_p)),
         valid_len=i32(torch.full((batch,), tokens)),
-        seed=torch.randint(0, 2**31 - 1, (1,), generator=g, dtype=torch.int64).to(dev),
+        rand_seed=torch.randint(0, 2**31 - 1, (1,), generator=g, dtype=torch.int64).to(
+            dev
+        ),
         hist_layout=layout,
     )
     if layout == "banked":
@@ -403,6 +426,148 @@ def have_flashinfer_timer():
         return False
 
 
+BASELINES = ("cake", "cake-snapshots")
+BASELINE_ARMS = ("baseline", "base_conv", "base_cake")
+BASELINE_NOTE = {
+    "cake": "flashinfer.mamba.causal_conv1d_update (speculative multi-token update, own BF16 conv state "
+    "[B+1, channels, T+2]; T1: one launch, T>1: one launch each for V, K, Q into dense buffers) then "
+    "flashinfer.cake_gated_delta_product_mtp (num_householder 3, FP16 pool, final state written back to "
+    "the read slot) on views of the conv output and ab (T>1: cake copies b, one small kernel); no gated "
+    "norm, no history append / replay / checkpoint flush",
+    "cake-snapshots": "as cake, plus ssm_state_indices: the state after every token written to its own slot of a "
+    "[B T + B]-slot FP16 pool (no end-of-sequence writeback)",
+}
+
+
+def make_baseline(kind, args, tokens, batch, heads, accept_p):
+    """The --baseline arms: (dict name -> callable for "baseline" (conv then cake), "base_conv" and "base_cake";
+    prepare(i, draws, per_draw), which restores the baseline's evolved tensors and copies in accepted-count draw
+    i // per_draw; set_draw(d, draws); draw(), a fresh accepted-count draw). Every evolved tensor is the baseline's
+    own; x, ab, conv_weight, gate_params, state_indices, conv_state_indices and rand_seed are the op's (read only)."""
+    from flashinfer import cake_gated_delta_product_mtp
+    from flashinfer.mamba import causal_conv1d_update
+
+    dev, rows = "cuda", batch * tokens
+    g = torch.Generator().manual_seed(5)
+    cu_seqlens = (tokens * torch.arange(batch + 1, dtype=torch.int32)).to(dev)
+    law = torch.tensor(accepted_law(tokens, accept_p), dtype=torch.float64)
+    accepted = torch.empty(batch, dtype=torch.int32, device=dev)
+    # T > 1: one conv launch per channel block (V 192 H | K 384 H | Q 128 H), each writing a dense [B T, block]
+    # buffer. cake merges k's / v's token and Householder axes, which rows of a single [B T, 704 H] output cannot
+    # provide: it would copy k and v (measured slower). T = 1: one launch over the 704 H channels (no copy needed).
+    # Each launch has its own conv state [B + 1, channels, T + 2] with the channel axis contiguous.
+    convs, states, blocks = [], [], {}
+    split = (
+        (("v", 0, 192), ("k", 192, 576), ("q", 576, 704))
+        if tokens > 1
+        else (("all", 0, C_HEAD),)
+    )
+    for name, lo, hi in split:
+        width = (hi - lo) * heads
+        state = (
+            (0.3 * torch.randn((batch + 1, tokens + 2, width), generator=g))
+            .to(torch.bfloat16)
+            .to(dev)
+        )
+        state = state.transpose(1, 2)
+        y = torch.empty((rows, width), dtype=torch.bfloat16, device=dev)
+        convs.append(
+            (
+                args["x"][:, lo * heads : hi * heads],
+                args["conv_weight"][lo * heads : hi * heads],
+                state,
+                y,
+            )
+        )
+        states.append(state)
+        blocks[name] = y
+    if tokens == 1:
+        y = blocks["all"]
+        blocks = dict(
+            v=y[:, : 192 * heads],
+            k=y[:, 192 * heads : 576 * heads],
+            q=y[:, 576 * heads :],
+        )
+    v = blocks["v"].view(batch, tokens, 3, heads, 64)
+    k = blocks["k"].view(batch, tokens, 3, heads, 128)
+    q = blocks["q"].view(batch, tokens, heads, 128)
+    ab = args["ab"]
+    b = ab[:, : 3 * heads].view(batch, tokens, 3, heads)
+    a = ab[:, 3 * heads :].view(batch, tokens, heads)
+    out = torch.empty((batch, tokens, heads, 64), dtype=torch.bfloat16, device=dev)
+    if (
+        kind == "cake-snapshots"
+    ):  # the read slots after B T snapshot slots; row b writes slot b T + t after token t
+        pool = torch.cat(
+            [
+                torch.empty(
+                    (rows, *args["state"].shape[1:]), dtype=torch.float16, device=dev
+                ),
+                args["state"].clone(),
+            ]
+        )
+        read_slots = (rows + args["state_indices"]).to(torch.int32).contiguous()
+        scatter = torch.arange(rows, dtype=torch.int32, device=dev).view(batch, tokens)
+    else:
+        pool, read_slots, scatter = args["state"].clone(), args["state_indices"], None
+    initial = [(t, t.clone()) for t in (*states, pool)]
+    A_log, dt_bias = args["gate_params"][0], args["gate_params"][1]
+
+    def conv():
+        for x, weight, state, y in convs:
+            causal_conv1d_update(
+                x,
+                weight,
+                state,
+                args["conv_state_indices"],
+                cu_seqlens=cu_seqlens,
+                num_accepted_tokens=accepted,
+                out=y,
+            )
+
+    def cake():
+        cake_gated_delta_product_mtp(
+            q,
+            k,
+            v,
+            pool,
+            read_slots,
+            A_log,
+            a,
+            dt_bias,
+            b,
+            scale=SCALE,
+            output=out,
+            ssm_state_indices=scatter,
+            rand_seed=args.get("rand_seed"),
+            lower_bound=None,
+        )
+
+    def both():
+        conv()
+        cake()
+
+    gen = torch.Generator().manual_seed(6)
+
+    def draw():
+        return (
+            (torch.multinomial(law, batch, replacement=True, generator=gen) + 1)
+            .to(torch.int32)
+            .to(dev)
+        )
+
+    def set_draw(d, draws):
+        for t, t0 in initial:
+            t.copy_(t0)
+        accepted.copy_(draws[d])
+
+    def prepare(i, draws, per_draw):
+        set_draw(i // per_draw, draws)
+
+    accepted.copy_(draw())
+    return dict(baseline=both, base_conv=conv, base_cake=cake), prepare, set_draw, draw
+
+
 def _separate_norm(out, z, weight, args):
     """A launch of the standalone gated norm on its own (no PDL): out <- norm(out) in place."""
     from flashinfer.gdp_conv_replay_kernels import gated_norm
@@ -523,6 +688,15 @@ def main(argv=None):
         help="also time the op + a separately launched norm (layer_sep / op_sep)",
     )
     ap.add_argument(
+        "--baseline",
+        choices=BASELINES,
+        default=None,
+        help="also time a FlashInfer conv (mamba.causal_conv1d_update) followed by "
+        "cake_gated_delta_product_mtp the same way as op, and report speedup = baseline / op; "
+        "cake-snapshots also writes the state after every token (ssm_state_indices). The baseline "
+        "has no gated norm and no history replay: see the module docstring",
+    )
+    ap.add_argument(
         "--gated-norm-placement",
         choices=("epilogue_lanes", "epilogue_smem_rows", "standalone"),
         default=None,
@@ -592,8 +766,18 @@ def main(argv=None):
         else "  norm"
         + ("  layer/op with op + separate norm" if opts.gated_norm == "compare" else "")
     )
+    base_note = (
+        ""
+        if not opts.baseline
+        else f"  {'baseline':>9} {'b.conv':>8} {'b.cake':>8} {'speedup':>7}"
+    )
+    if opts.baseline:
+        print(
+            f"baseline {opts.baseline}: {BASELINE_NOTE[opts.baseline]}; speedup = baseline / op"
+        )
     print(
-        f"{'T':>2} {'B':>5} {'items':>6} {'path':>8} {'layer':>9} {'op':>9}  {'GEMM alone':>10}{norm_note}"
+        f"{'T':>2} {'B':>5} {'items':>6} {'path':>8} {'layer':>9} {'op':>9}  {'GEMM alone':>10}{base_note}"
+        f"{norm_note}"
     )
     records = []
     for tokens in opts.T:
@@ -637,7 +821,7 @@ def main(argv=None):
                     **args,
                     scale=SCALE,
                     out=out,
-                    pdl=not opts.no_pdl,
+                    enable_pdl=not opts.no_pdl,
                     fused=fused,
                     **norm_kw,
                 )
@@ -650,7 +834,11 @@ def main(argv=None):
 
             def op_then_norm():
                 gdp_kernels.gdp_conv_replay(
-                    **args, scale=SCALE, out=out, pdl=not opts.no_pdl, fused=fused
+                    **args,
+                    scale=SCALE,
+                    out=out,
+                    enable_pdl=not opts.no_pdl,
+                    fused=fused,
                 )
                 separate_norm()
 
@@ -690,6 +878,14 @@ def main(argv=None):
             arms = [("op", op)] + (
                 [("op_sep", op_then_norm)] if separate_norm is not None else []
             )
+            if opts.baseline:  # timed right after the op, with the op's warm-up rule
+                base_fns, base_prepare, base_set_draw, base_draw = make_baseline(
+                    opts.baseline, args, tokens, batch, opts.heads, accept_p
+                )
+                base_draws = [base_draw() for _ in range(opts.draws)]
+                base_fns["baseline"]()  # compile outside the captures
+                torch.cuda.synchronize()
+                arms += [(name, base_fns[name]) for name in BASELINE_ARMS]
             arms += [("layer", layer)] + (
                 [("layer_sep", layer_then_norm)] if separate_norm is not None else []
             )
@@ -704,11 +900,20 @@ def main(argv=None):
                 args["hist_len"].copy_(draws[i // per_draw])
 
             med = {}
-            for name, fn in arms:  # one block per arm, all draws; the op arms first
-                # op: as many warm-up samples as it times, so the clock settles at the op's own duty cycle
-                warmup = opts.iters if name.startswith("op") else 10
+            for (
+                name,
+                fn,
+            ) in arms:  # one block per arm, all draws; the op (and baseline) arms first
+                # op, baseline: as many warm-up samples as they time, so the clock settles at the arm's own duty cycle
+                is_base = name in BASELINE_ARMS
+                warmup = opts.iters if name.startswith("op") or is_base else 10
                 if timer == "cupti":
-                    t = cupti_bench(fn, per_draw * len(draws), warmup, prepare)
+                    prep = (
+                        (lambda i: base_prepare(i, base_draws, per_draw))
+                        if is_base
+                        else prepare
+                    )
+                    t = cupti_bench(fn, per_draw * len(draws), warmup, prep)
                     times = [
                         statistics.median(t[d * per_draw : (d + 1) * per_draw])
                         for d in range(len(draws))
@@ -716,7 +921,10 @@ def main(argv=None):
                 else:
                     times = []
                     for d, hist in enumerate(draws):
-                        args["hist_len"].copy_(hist)
+                        if is_base:
+                            base_set_draw(d, base_draws)
+                        else:
+                            args["hist_len"].copy_(hist)
                         times.append(
                             statistics.median(
                                 flashinfer_bench(fn, per_draw, warmup if d == 0 else 10)
@@ -752,6 +960,18 @@ def main(argv=None):
                 ),
                 **({k + "_us": med[k] for k in ("layer_sep", "op_sep") if k in med}),
             )
+            if opts.baseline:
+                rec.update(
+                    baseline=opts.baseline,
+                    baseline_us=med["baseline"],
+                    baseline_conv_us=med["base_conv"],
+                    baseline_cake_us=med["base_cake"],
+                    speedup=med["baseline"] / med["op"],
+                    baseline_includes=BASELINE_NOTE[opts.baseline],
+                    baseline_rounding="FP16 stores: Philox stochastic rounding (rand_seed)"
+                    if args.get("rand_seed") is not None
+                    else "FP16 stores: round to nearest even",
+                )
             records.append(rec)
             extra = (
                 ""
@@ -763,6 +983,11 @@ def main(argv=None):
                     else ""
                 )
             )
+            if opts.baseline:
+                extra = (
+                    f"  {med['baseline']:9.2f} {med['base_conv']:8.2f} {med['base_cake']:8.2f} "
+                    f"{rec['speedup']:6.2f}x"
+                ) + extra
             print(
                 f"{tokens:>2} {batch:>5} {rec['items']:>6} {rec['path']:>8} {rec['layer_us']:9.2f} "
                 f"{rec['op_us']:9.2f}  {rec['gemm_us']:10.2f}{extra}",

@@ -5,7 +5,9 @@
 workspace) and no conv kernel.
 
 Overview. grid = items (one (request, head) pair each), 192 threads. Above one wave the running CTAs claim the others
-by CLC (cluster launch control); within one wave the same loop runs one item per CTA without claims. The item loop is
+by CLC (cluster launch control); within one wave the same loop runs one item per CTA without claims. B is a run-time
+value (the grid, the loops' bound, the batch tensors' extents); the choices that depend on it (CLC, the pre-wait loads,
+EVICT_FIRST, ...) are the host's batch plan (fused_batch_plan), compiled in like the knobs. The item loop is
 the replay GDP's CLC loop (gdp.py: named barriers, mailbox, PDL placement) with an SMEM-staged conv
 (gdp_stages.GdpStages.smem_conv). T (1..8, compile-time, from out.shape[1]) sets the conv's token loops and the GDP
 stages' layouts as in the replay GDP at the same T (the compact panel at T <= 4); the SX rows of absent tokens are
@@ -72,10 +74,10 @@ from .conv_math import (C_HEAD, CONV_POS_OFFSET, DK, DV, NU, SILU_MODES, WIDTH, 
 from .gated_norm import EPILOGUE_IMPLS, standalone_kernel
 from .gdp import EVICT_FIRST_WAVES
 from .gdp_stages import (DEFAULT_FLUSH_MIN, MB_BASE, MB_CONV_LINE, MB_HIST_LEN, MB_OPAQUE_ZERO, MB_REPLAY_POS, MB_SLOT,
-                         MB_VALID_LEN, RING_LAYOUTS, GdpStages, min_ring_slots)
-from .host import (check_conv_inputs, check_gated_norm, check_gdp_tensors, compile_arch, compile_ffi, dsl_version,
-                   env_stream, ffi_views, ffi_views_pool, layout_key, norm_call_args, norm_tensors, one_slot_dense,
-                   resident_slots, slot_stride)
+                         MB_VALID_LEN, ITEM_END, RING_LAYOUTS, GdpStages, min_ring_slots)
+from .host import (SLOTS_PER_SM, check_conv_inputs, check_gated_norm, check_gdp_tensors, compile_arch, compile_ffi,
+                   env_stream, layout_key, norm_call_args, norm_tensors, one_slot_dense, resident_slots,
+                   run_time_views, slot_stride, wide_rows)
 from .ops import gload, gstore, pool_get, pool_slot, sel, sload, sstore, stage_g2s, tma_copy
 
 
@@ -164,27 +166,45 @@ class FusedConvGdpKernel(GdpStages):
     #
     # Compile options:
     # ptxas -O2 instead of the default -O3 for the whole compile (the fused kernel and, at the standalone placement,
-    # the norm kernel built with it; FusedConvGdpKernel.ptxas_options), with CuTe DSL >= PTXAS_O2_MIN_DSL only: older
-    # DSLs build the -O3 kernel either way. Same outputs: ptxas only allocates registers and schedules differently.
+    # the norm kernel built with it; FusedConvGdpKernel.ptxas_options). Same outputs: ptxas only allocates registers
+    # and schedules differently.
     # The B200 and B300 dispatch tables set it where it pays off (dispatch._PTXAS_O2; GATED_NORM_TABLE_SM100's
     # comment: where and why).
     fused_ptxas_o2 = False
-    PTXAS_O2_MIN_DSL = (4, 8)
-    # Live-range forms for the DSL 4.8 compiler (NVVM 13.4), on CuTe DSL >= LIVE_RANGE_FORMS_MIN_DSL only (older DSLs
-    # build the base form either way). Same outputs. At the 80-register cap NVVM 13.4 keeps values live that the DSL 4.6
+    # Live-range forms for the DSL 4.8 compiler (NVVM 13.4). Same outputs. At the 80-register cap NVVM 13.4 keeps values live that the DSL 4.6
     # compiler recomputed late, and ptxas spills; which form spills least (and keeps ptxas's uniform datapath) depends
     # on the knob set, so the dispatch tables choose them per cell:
     fused_k_ring_addr_per_store = False  # the K / Q conv's K-ring store addresses formed at each store from opaque
     #                                      row / offset terms (`_k_ring_store_addr`) instead of one lane base
-    fused_flush_parity_at_wait = False   # the math item's flush-count parity re-derived at its two waits
-    #                                      (GdpStages.flush_parity_at_wait)
     fused_v_addr = "item_start"          # where the solve's V views take their SMEM address: "item_start" |
     #                                      "warp_uniform" | "solve" (GdpStages.v_addr_form)
+    fused_kq_conv_tap_major = 1          # the K / Q conv's 8 per-channel FMA chains emitted tap-major in groups of this
+    #                                      many channels (conv_math.conv_taps tap_major; 1 = channel-major; same FMAs
+    #                                      and outputs): ptxas -O3 keeps channel-major chains one after another
+    #                                      (4-cycle FHFMA stalls) where -O2 interleaves them
     fused_v_weights_wait_late = False    # W1's V conv waits for its weight cp.async group (and syncs the warp)
     #                                      after the v_full wait and the first raw-row load instead of before: NVVM 13.4
     #                                      code otherwise lets ptxas issue the conv-state tap loads after that wait, so
     #                                      their latency no longer overlaps it (T2 B1)
-    LIVE_RANGE_FORMS_MIN_DSL = (4, 8)
+    # On a single wave the math warps retire exactly one item. A constant exit cursor lets the
+    # compiler fold the math loop and its phase bits. The issuer warps keep their usual loops.
+    fused_math_single_item = False
+    # For power-of-two conv-state rings, wrap tap and output rows with the low bits.
+    fused_conv_row_mask = False
+    # Banked rings: the oldest tap row is replay_pos mod R_c itself and x_0's row (and the later tap / store rows) stay
+    # unwrapped, each wrapped by one conditional subtract only where its address is formed. Same addresses and outputs.
+    # Off where the row mask applies, on canonical rings, or R_c > 2^30.
+    fused_conv_defer_wrap = False
+    # With W0's pre-wait history (fused_prewait_history_max_waves): old K still issues before the initial CTA barrier,
+    # the first checkpoint TMA after it, still before W0's PDL wait (the slot re-read from the mailbox). Same loads and
+    # outputs (the T4 masked-ring CLC case below does this without the knob).
+    fused_checkpoint_split = False
+    # The K / Q conv's partial-window token loop (valid_len < T, with the unmasked full-window path) rolled (unroll=1)
+    # next to the unrolled full-window loop. Same outputs.
+    fused_kq_conv_rolled_partial = False
+    # Multi-wave math warps re-read the thread index (opaque) after the SX-ready arrival, so tid / lane need not stay
+    # live across the K / Q conv (gdp_stages). Same outputs.
+    fused_math_refresh_tid = False
     KNOBS = frozenset({
         "fused_kq_conv_unroll", "fused_kq_conv_pingpong", "fused_kq_conv_unmasked_full_window", "fused_conv_engine",
         "fused_conv_weight_lane_offset", "fused_v_conv_32_lanes", "fused_v_conv_unmasked_store",
@@ -192,13 +212,15 @@ class FusedConvGdpKernel(GdpStages):
         "fused_prewait_history_on_math_warp", "fused_state_evict_first", "fused_next_item_tap_l2_prefetch",
         "fused_gate_tables_on_math_warp", "fused_unified_history_staging", "fused_inverse_branchless_select",
         "fused_k_ring_store_after_inverse", "fused_u_pad_constant_copy", "fused_ptxas_o2",
-        "fused_k_ring_addr_per_store", "fused_flush_parity_at_wait", "fused_v_addr",
-        "fused_v_weights_wait_late"})
+        "fused_k_ring_addr_per_store", "fused_v_addr",
+        "fused_v_weights_wait_late", "fused_kq_conv_tap_major", "fused_math_single_item",
+        "fused_conv_row_mask", "fused_conv_defer_wrap",
+        "fused_checkpoint_split", "fused_kq_conv_rolled_partial", "fused_math_refresh_tid"})
     @property
     def ptxas_options(self):
-        """The compile's extra ptxas options (host.compile_ffi): "-O2" with fused_ptxas_o2 on CuTe DSL >=
-        PTXAS_O2_MIN_DSL, else None (the DSL's default -O3)."""
-        return "-O2" if self.fused_ptxas_o2 and dsl_version() >= self.PTXAS_O2_MIN_DSL else None
+        """The compile's extra ptxas options (host.compile_ffi): "-O2" with fused_ptxas_o2, else None (the DSL's
+        default -O3)."""
+        return "-O2" if self.fused_ptxas_o2 else None
 
     # The non-flush history-Gram SC store runs on math warp 2 (GdpStages.hist_gram_warp; faster or tied at T4 and T8).
     hist_gram_warp = 2
@@ -206,7 +228,7 @@ class FusedConvGdpKernel(GdpStages):
     # larger-batch form. The fused kernel supports no other form.
     column_inverse = True
 
-    def __init__(self, ring_slots: int, stochastic_rounding: bool, write_diagnostic_fp32_u: bool, *, grid_ctas: int,
+    def __init__(self, ring_slots: int, stochastic_rounding: bool, write_diagnostic_fp32_u: bool, *, batch_plan: tuple,
                  heads: int, x_pitch: int, conv_rows: int, pdl: bool, resident_slots: int, min_blocks: int = 4,
                  zero_inactive_out: bool = False, tokens: int = 8, knobs: tuple = (), ring_layout: str = "canonical",
                  ring_start_modulus: int | None = None, state_dtype: str = "float16", silu: str = "ex2rcp",
@@ -219,9 +241,14 @@ class FusedConvGdpKernel(GdpStages):
         self.launch_dependents = bool(launch_dependents)
         # The epilogue's gated RMSNorm (GdpStages.gated_norm_eps / gated_norm_impl; None = off).
         self.gated_norm_eps = None if gated_norm_eps is None else float(gated_norm_eps)
+        # batch_plan: the launch's B-derived build choices (fused_batch_plan; GdpStages.batch_plan). B itself is a
+        # run-time value (out.shape[0]): the grid, the item loops' bound and the metadata extents.
+        self.batch_plan = dict(batch_plan)
+        assert set(self.batch_plan) == set(BATCH_PLAN_FIELDS), batch_plan
         # T8 epilogue norm on launches of >= Z_L2_MIN_ITEMS items: W1's z L2 prefetch (GdpStages.z_l2_prefetch).
-        self.z_l2_prefetch = (tokens == 8 and self.gated_norm_eps is not None and gated_norm_impl == "epilogue_lanes"
-                              and grid_ctas >= Z_L2_MIN_ITEMS)
+        self.z_l2_prefetch = bool(self.batch_plan["z_l2_prefetch"])
+        assert not self.z_l2_prefetch or (tokens == 8 and self.gated_norm_eps is not None
+                                          and gated_norm_impl == "epilogue_lanes")
         self.gated_norm_impl = gated_norm_impl
         # Padding rows: state_indices <= null_block_id (GdpStages.null_block_id).
         assert null_block_id >= -1
@@ -249,13 +276,15 @@ class FusedConvGdpKernel(GdpStages):
         assert self.fused_conv_engine in ("smem_staged", "registers"), knobs
         assert isinstance(self.fused_ptxas_o2, bool), knobs
         assert self.fused_v_addr in ("item_start", "warp_uniform", "solve"), knobs
+        assert self.fused_kq_conv_tap_major in (1, 2, 4, 8), knobs
         self.ring_slots, self.write_diagnostic_fp32_u = ring_slots, write_diagnostic_fp32_u
         # T: the GDP stages' layouts of the replay GDP at the same T (the compact panel at T <= 4).
         self.tokens = tokens
         self.compact_panel = tokens <= 4
         self.stochastic_rounding = bool(stochastic_rounding)
-        # resident_slots: the launch's resident CTA slots (its CLC and 2-wave PDL choices).
-        self.grid_ctas, self.resident_slots = grid_ctas, resident_slots
+        # resident_slots: the device's resident CTA slots (the launch_dependents last-wave test; the batch plan's CLC and
+        # PDL wave choices were made from it on the host).
+        self.resident_slots = resident_slots
         # The packed column inverse (GdpStages.inverse_packed_f32x2) at T8 only (faster on B200 at T8, slower at T4).
         self.inverse_packed_f32x2 = tokens == 8
         self.inverse_branchless_select = self.fused_inverse_branchless_select and self.column_inverse
@@ -265,12 +294,18 @@ class FusedConvGdpKernel(GdpStages):
         self.w0_builds_gate_tables = not self.fused_gate_tables_on_math_warp
         self.k_after_inverse = bool(self.fused_k_ring_store_after_inverse)
         self.u_pad_literal = bool(self.fused_u_pad_constant_copy)
-        # The live-range forms (CuTe DSL >= LIVE_RANGE_FORMS_MIN_DSL; the base forms below it).
-        forms = dsl_version() >= self.LIVE_RANGE_FORMS_MIN_DSL
-        self.k_ring_addr_per_store = forms and bool(self.fused_k_ring_addr_per_store)
-        self.flush_parity_at_wait = forms and bool(self.fused_flush_parity_at_wait)
-        self.v_addr_form = self.fused_v_addr if forms else "item_start"
-        self.v_weights_wait_late = forms and bool(self.fused_v_weights_wait_late)
+        # The live-range forms. The math item's flush-count parity is always re-derived at its two waits
+        # (GdpStages.flush_parity_at_wait; a tie or better nearly everywhere on B200 with DSL 4.8).
+        self.k_ring_addr_per_store = bool(self.fused_k_ring_addr_per_store)
+        self.flush_parity_at_wait = True
+        self.v_addr_form = self.fused_v_addr
+        self.v_weights_wait_late = bool(self.fused_v_weights_wait_late)
+        self.kq_conv_tap_major = int(self.fused_kq_conv_tap_major)
+        self.math_single_item = bool(self.fused_math_single_item)
+        self.mask_conv_rows = bool(self.fused_conv_row_mask) and (conv_rows & (conv_rows - 1)) == 0
+        # base < R_c and hist_len <= 16: replay_pos fits Int32 and its unsigned reduction below is exact.
+        self.defer_conv_wrap = (bool(self.fused_conv_defer_wrap) and not self.mask_conv_rows
+                                and self.banked and conv_rows <= 1 << 30)
         self.heads, self.x_pitch, self.conv_rows = heads, x_pitch, conv_rows
         # Pool slot strides (elements; host.slot_stride, None = dense; compile-time): the conv-state line in bytes
         # (dense: R_c * 704 H * 2) and the K ring slot for the hand-written K-ring
@@ -297,8 +332,8 @@ class FusedConvGdpKernel(GdpStages):
                                valid_len, seed, scale, flush_min, tma_state_load, tma_state_store, tma_raw_k,
                                tma_raw_q, tma_raw_v, tma_weights, tma_k_store, tiled_mma_r, tiled_mma_h,
                                tiled_mma_fold, tiled_mma_hist_gram, tiled_mma_new_gram, norm_z, norm_w).launch(
-            grid=(self.grid_ctas, 1, 1), block=(192, 1, 1), min_blocks_per_mp=self.min_blocks, stream=stream,
-            smem=None, use_pdl=self.pdl)
+            grid=(out.shape[0] * self.heads, 1, 1), block=(192, 1, 1), min_blocks_per_mp=self.min_blocks,
+            stream=stream, smem=None, use_pdl=self.pdl)
 
     # ------------------------------------------------------------------------------------------------- conv ring rows
     def _k_ring_head_addr(self, ctx, slot, head_idx):
@@ -326,13 +361,21 @@ class FusedConvGdpKernel(GdpStages):
         return k_ring_addr + Int64(ring_slot) * 768
 
     def _conv_ring_row(self, row0, offset):
-        """Row (row0 + offset) mod R_c for row0, offset in [0, R_c) (one conditional subtract)."""
+        """Row (row0 + offset) mod R_c for a sum in [0, 2 R_c)."""
         row = row0 + offset
+        if self.mask_conv_rows:
+            return row & (self.conv_rows - 1)
         return sel(row >= self.conv_rows, row - self.conv_rows, row, Int32)
 
     def _conv_row0(self, replay_pos):
-        """The conv-state row of x_0 (R_c is a compile-time constant) from replay_pos = ring_start + hist_len:
-        (replay_pos mod R_c + CONV_POS_OFFSET) mod R_c by one conditional subtract."""
+        """The x_0 origin from replay_pos = ring_start + hist_len (R_c is a compile-time constant). Deferred wrapping
+        keeps replay_pos mod R_c + CONV_POS_OFFSET until address formation; other paths return it modulo R_c."""
+        if self.mask_conv_rows:
+            row = replay_pos & (self.conv_rows - 1)
+            return (row + CONV_POS_OFFSET) & (self.conv_rows - 1)
+        if self.defer_conv_wrap:
+            # Unwrapped: the last row formed from it is <= R_c - 1 + 3 + T - 1 < 2 R_c since R_c >= T + 2.
+            return Int32(Uint32(replay_pos) % Uint32(self.conv_rows)) + CONV_POS_OFFSET
         row = replay_pos - (replay_pos // self.conv_rows) * self.conv_rows
         if CONV_POS_OFFSET:
             row = row + CONV_POS_OFFSET
@@ -341,6 +384,9 @@ class FusedConvGdpKernel(GdpStages):
 
     def _conv_tap_rows(self, row0):
         """The three tap rows (row0 - 3 + i) mod R_c, i < 3, from row0 = the row of x_0 (`_conv_row0`)."""
+        if self.defer_conv_wrap:
+            first = row0 - CONV_POS_OFFSET
+            return [first, self._conv_ring_row(first, 1), self._conv_ring_row(first, 2)]
         return [self._conv_ring_row(row0, self.conv_rows - (WIDTH - 1) + i) for i in range(WIDTH - 1)]
 
     # ------------------------------------------------------------------------------------------------- conv engines
@@ -680,6 +726,9 @@ class FusedConvGdpKernel(GdpStages):
             # A full window (valid_len == T, warp-uniform) runs the token loop without the valid_len masks.
             if valid_len == self.tokens:
                 self._conv_kq_steps(steps, True)
+            elif cutlass.const_expr(self.fused_kq_conv_rolled_partial):
+                for step in cutlass.range((self.tokens + 1) // 2, unroll=1):
+                    self._conv_kq_step(steps, False, step, None)
             else:
                 self._conv_kq_steps(steps, False)
         else:
@@ -718,7 +767,7 @@ class FusedConvGdpKernel(GdpStages):
         tap0 = 0 if cutlass.const_expr(rot is None) else 2 * rot
         dst = 2 if cutlass.const_expr(rot is None) else 2 * rot
         taps = [[window[(tap0 + tap) % 4, word] for word in range(4)] for tap in range(WIDTH)]
-        y = silu_inplace(conv_taps(weights, taps, 0, 8), self.silu)
+        y = silu_inplace(conv_taps(weights, taps, 0, 8, self.kq_conv_tap_major), self.silu)
         inv_norm = l2norm_scale(butterfly_sums(sum_squares([y], 8), (8, 4, 2, 1))[0], qk_scale)
         packed = []
         for k in cutlass.range_constexpr(4):
@@ -1009,23 +1058,29 @@ class FusedConvGdpKernel(GdpStages):
         first_item, _, _ = cute.arch.block_idx()
         warp_idx = cute.arch.make_warp_uniform(tidx // 32)
         num_heads = out.shape[2]
+        # The item count B H: a run-time value (the grid; the last-wave test; the item loops' bounds are constants:
+        # _loop_end). The choices that depend on it are the batch plan's (fused_batch_plan), made on the host.
         num_items = out.shape[0] * num_heads
         # CLC claims unless every item has its own resident CTA (one wave: the same loop, one item per CTA, no claim).
-        use_clc = self._clc_enabled(num_items)
+        use_clc = self._clc_enabled()
+        loop_end = self._loop_end(use_clc)
         # Up to fused_prewait_history_max_waves waves (default 2) W0 issues the first item's history loads (old K,
         # checkpoint) before its PDL wait; above, only its checkpoint TMA (as gdp.py).
-        history_before_wait = (isinstance(num_items, int)
-                               and num_items <= self.fused_prewait_history_max_waves * self.resident_slots)
+        history_before_wait = bool(self.batch_plan["history_before_wait"])
         # fused_prewait_history_on_math_warp (prewait_form): the first item's pre-wait old K is staged by math warp 2;
         # W0 issues the checkpoint TMA before its wait.
         prewait_form = self.fused_prewait_history_on_math_warp
         if cutlass.const_expr(prewait_form and not history_before_wait):
             prewait_form = False
+        # T4 with masked-ring CLC stages old K before the CTA barrier and the checkpoint after it.
+        # Reloading the slot shortens its live range. Both loads still precede W0's PDL wait.
+        # fused_checkpoint_split: the same split wherever W0 has pre-wait history.
+        split_checkpoint = ((bool(self.fused_checkpoint_split)
+                             or (self.tokens == 4 and self.mask_conv_rows and use_clc))
+                            and history_before_wait and not prewait_form)
         # fused_state_evict_first: EVICT_FIRST on the checkpoint TMAs ("waves": the replay GDP's rule, more than 2 and
         # at most EVICT_FIRST_WAVES waves).
-        evict_first = self.fused_state_evict_first == "always" or (
-            self.fused_state_evict_first == "waves" and isinstance(num_items, int)
-            and 2 * self.resident_slots < num_items <= EVICT_FIRST_WAVES * self.resident_slots)
+        evict_first = bool(self.batch_plan["evict_first"])
         smem_plan = self._smem_plan()
         smem, sMailbox, item_retire, tmem_holding_buf = (smem_plan[n] for n in ("smem", "sMailbox", "item_retire",
                                                                                  "tmem_holding_buf"))
@@ -1095,8 +1150,8 @@ class FusedConvGdpKernel(GdpStages):
                 cute.arch.sync_warp()
                 if first_slot >= self.live_min:
                     self._w0_loads(ctx, first_hist_len >= flush_min, first_item % num_heads, first_slot, first_base,
-                                   first_hist_len, tidx % 32)
-                if cutlass.const_expr(self.pdl):
+                                   first_hist_len, tidx % 32, split_checkpoint)
+                if cutlass.const_expr(self.pdl and not split_checkpoint):
                     cute.arch.griddepcontrol_wait()
             if tidx == 0:
                 sMailbox[MB_SLOT, 0] = first_slot
@@ -1116,9 +1171,8 @@ class FusedConvGdpKernel(GdpStages):
             if cutlass.const_expr(prewait_form):
                 if cutlass.const_expr(self.pdl):
                     cute.arch.griddepcontrol_wait()
-            if cutlass.const_expr(not history_before_wait):
-                # No pre-wait history (above fused_prewait_history_max_waves waves): only the first item's checkpoint
-                # TMA before W0's PDL wait. Its _w0_item skips it.
+            if cutlass.const_expr(not history_before_wait or split_checkpoint):
+                # Only the first checkpoint remains to issue before W0's PDL wait. Its _w0_item skips it.
                 first_state_slot = sMailbox[MB_SLOT, 0]
                 if first_state_slot >= self.live_min:
                     self._w0_loads(ctx, False, first_item % num_heads, first_state_slot, Int32(0), Int32(0), tidx % 32,
@@ -1131,7 +1185,7 @@ class FusedConvGdpKernel(GdpStages):
             cursor = first_item << 3
             previous_active = Boolean(False)
             clc_phase = Int32(0)
-            while cursor < num_items * 8:
+            while cursor < loop_end:
                 (mailbox_buf, item, head_idx, batch_idx, slot, item_hist_len, item_base, item_valid_len, tid,
                  opaque_zero, conv_line, pos) = self._item_header(sMailbox, cursor, num_heads)
                 self._maybe_launch_dependents(item, num_items)
@@ -1165,11 +1219,12 @@ class FusedConvGdpKernel(GdpStages):
                 gate_a = BFloat16(0.0)
                 if slot >= self.live_min:
                     if lane < NU * self.tokens:
-                        gate_b = gate_logits[batch_idx * self.tokens + lane // 3,
+                        gate_b = gate_logits[self._row("gate_logits", gate_logits, batch_idx * self.tokens + lane // 3),
                                              (lane % 3) * num_heads + head_idx]
                     if cutlass.const_expr(not self.fused_gate_tables_on_math_warp):
                         if lane < self.tokens:
-                            gate_a = gate_logits[batch_idx * self.tokens + lane, NU * num_heads + head_idx]
+                            gate_a = gate_logits[self._row("gate_logits", gate_logits, batch_idx * self.tokens + lane),
+                                                 NU * num_heads + head_idx]
                     if cutlass.const_expr(self.fused_first_item_early):
                         if cursor != first_item << 3:
                             self._issue_conv_weights(ctx, head_idx)
@@ -1259,7 +1314,7 @@ class FusedConvGdpKernel(GdpStages):
             if cutlass.const_expr(self.pdl):
                 cute.arch.griddepcontrol_wait()
             cursor = first_item << 3
-            while cursor < num_items * 8:
+            while cursor < loop_end:
                 (mailbox_buf, item, head_idx, batch_idx, slot, item_hist_len, item_base, item_valid_len, tid,
                  opaque_zero, conv_line, pos) = self._item_header(sMailbox, cursor, num_heads)
                 flush = item_hist_len >= flush_min
@@ -1289,27 +1344,24 @@ class FusedConvGdpKernel(GdpStages):
             # CLC launches (sm_100a builds): the SR seed word once per CTA (after the PDL wait above), not per flush
             # item. One-wave launches keep the per-item load (measured slower with the preload).
             seed_word = Uint32(seed[0]) if cutlass.const_expr(self.sr_seed_preload() and use_clc) else None
-            while cursor < num_items * 8:
+            while cursor < loop_end:
                 (mailbox_buf, item, head_idx, batch_idx, slot, item_hist_len, item_base, item_valid_len, tid,
                  opaque_zero, conv_line, pos) = self._item_header(sMailbox, cursor, num_heads)
                 flush = item_hist_len >= flush_min
                 if slot >= self.live_min:
                     phase = cursor & 1
-                    if cutlass.const_expr(self.flush_parity_at_wait):
-                        self._math_item(ctx, flush, batch_idx, head_idx, slot, item_base, item_hist_len,
-                                        item_valid_len, tid, phase, None, (conv_line, pos), seed_word=seed_word,
-                                        cursor=cursor)
-                    else:
-                        flush_phase = (cursor >> 1) & 1
-                        self._math_item(ctx, flush, batch_idx, head_idx, slot, item_base, item_hist_len,
-                                        item_valid_len, tid, phase, flush_phase, (conv_line, pos),
-                                        seed_word=seed_word)
+                    # flush_parity_at_wait (always on here): the flush-count parity comes from the cursor at its waits.
+                    self._math_item(ctx, flush, batch_idx, head_idx, slot, item_base, item_hist_len, item_valid_len,
+                                    tid, phase, None, (conv_line, pos), seed_word=seed_word, cursor=cursor)
                 else:
                     if cutlass.const_expr(self.zero_inactive_out):
                         # A padding item's output rows are stored as +0.
                         self._zero_out_rows(out, batch_idx, head_idx, tid % 128)
                 self._retire_item(item_retire, (cursor >> 2) & 1, False)
-                cursor = self._next_cursor(sMailbox, cursor, mailbox_buf, slot, flush, use_clc)
+                if cutlass.const_expr(not use_clc and self.math_single_item):
+                    cursor = Int32(loop_end + 4)
+                else:
+                    cursor = self._next_cursor(sMailbox, cursor, mailbox_buf, slot, flush, use_clc)
 
 
 class FusedThenNorm:
@@ -1330,9 +1382,58 @@ class FusedThenNorm:
         self.norm_kernel(out, norm_z, norm_w, valid_len, state_indices, stream)
 
 
+# The fused kernel's batch plan (GdpStages.batch_plan): every build choice that depends on the item count B H.
+BATCH_PLAN_FIELDS = ("clc", "evict_first", "history_before_wait", "unified_staging", "wide_rows", "z_l2_prefetch")
+
+
+def fused_batch_plan(items, slots, tokens, knobs=(), norm_impl=None, wide=()):
+    """The fused kernel's B-derived build choices for a launch of `items` = B H items on a device with `slots` resident
+    CTA slots (host.resident_slots), as ((name, value), ...) sorted (BATCH_PLAN_FIELDS): a compile-key part like the
+    knobs, so the compiled code takes B as a run-time value and launches whose plans (and everything else) agree share
+    one build. knobs: the launch's tuning knobs ((name, value), ...); norm_impl: the epilogue norm's implementation,
+    or None (no epilogue norm); wide: host.wide_rows of out, diagnostic_u, z and gate_logits (the in_proj row pitch
+    makes the gate-logit view span >= 2^31 elements at large B; its row offsets then take 64 bits).
+      clc                  items > slots: CLC claims (else one item per CTA)
+      history_before_wait  items <= fused_prewait_history_max_waves x slots: W0's pre-wait old K (module docstring, PDL)
+      evict_first          fused_state_evict_first "always", or "waves" and 2 x slots < items <= EVICT_FIRST_WAVES x slots
+      z_l2_prefetch        T8, epilogue_lanes norm, items >= Z_L2_MIN_ITEMS
+      unified_staging      the unified history staging (GdpStages.unified_staging) and items > SMs
+      wide_rows            the batch tensors spanning >= 2^31 elements (ops.wide_index)"""
+    assert 0 < items < ITEM_END, "item count out of the item loops' range (gdp_stages.ITEM_END)"
+    k = dict(knobs)
+
+    def knob(name):
+        return k.get(name, getattr(FusedConvGdpKernel, name))
+
+    unified = tokens < 8 if knob("fused_unified_history_staging") is None else bool(knob("fused_unified_history_staging"))
+    evict = knob("fused_state_evict_first")
+    plan = dict(clc=items > slots,
+                history_before_wait=items <= knob("fused_prewait_history_max_waves") * slots,
+                evict_first=evict == "always" or (evict == "waves" and 2 * slots < items <= EVICT_FIRST_WAVES * slots),
+                z_l2_prefetch=tokens == 8 and norm_impl == "epilogue_lanes" and items >= Z_L2_MIN_ITEMS,
+                unified_staging=unified and items > slots // SLOTS_PER_SM,
+                wide_rows=tuple(sorted(wide)))
+    return tuple(sorted(plan.items()))
+
+
 _COMPILED = {}
 LAST_LAUNCH = {}    # the last prepare_fused call's launch shape and options (introspection for tests; not thread-safe)
 FUSED_POOL_ARGS = (2, 7, 11, 12, 13)     # conv_state, state, k_ring, u_ring, g_ring in prepare_fused's tensors
+FUSED_BATCH_ARGS = (3, 4, 8, 9, 10, 14, 15, 16)     # the [B, ...] tensors (conv_state_indices .. valid_len)
+FUSED_ROW_ARGS = (0, 5)     # the [B*T, ...] tensors: x, gate_logits (and the norm's z)
+
+
+def fused_view_dims(norm_count):
+    """host.run_time_views dims of prepare_fused's tensors plus the norm's (z, weight) when norm_count is 2: the pool
+    slot counts, B and B*T run-time."""
+    dims = [None] * (18 + norm_count)
+    for i in FUSED_POOL_ARGS:
+        dims[i] = "pool"
+    for i in FUSED_BATCH_ARGS:
+        dims[i] = "B"
+    for i in FUSED_ROW_ARGS + ((18,) if norm_count else ()):
+        dims[i] = "rows"
+    return dims
 
 
 def run_fused(x, conv_weight, conv_state, conv_state_indices, state, state_indices, out, diagnostic_u, k_ring, u_ring,
@@ -1450,7 +1551,8 @@ def prepare_fused(x, conv_weight, conv_state, conv_state_indices, state, state_i
         if gated_norm_placement == "standalone":
             # The norm is always the fused kernel's PDL dependent (waits before reading out), whatever `pdl` is.
             norm_key, norm_kernel = standalone_kernel(tokens, heads, eps, null_block_id, True,
-                                                      launch_dependents and pdl, batch_size * tokens * heads)
+                                                      launch_dependents and pdl, batch_size * tokens * heads,
+                                                      wide_rows(out=out, z=norm[0]))
         else:
             epilogue_eps = eps
     knobs = tuple(sorted(dict(knobs or {}).items()))
@@ -1458,7 +1560,8 @@ def prepare_fused(x, conv_weight, conv_state, conv_state_indices, state, state_i
         raise ValueError(f"unknown fused-kernel knobs {sorted(set(dict(knobs)) - FusedConvGdpKernel.KNOBS)}")
     # Every tensor's strides are in the key: the views' static layouts (TMA descriptors, crd2idx) and the pool slot
     # strides (conv_state, state, k_ring, u_ring, g_ring) are compiled in. Every shape is, except the pool tensors'
-    # slot count (a run-time extent, host.pool_ffi_view).
+    # slot count and B (dim 0 of the [B, ...] and [B*T, ...] tensors): run-time extents (host.run_time_views). The
+    # choices B makes are the batch plan's (fused_batch_plan), in the key in its place.
     # The fused kernel releases its dependents early when it is the last kernel and asked to (with pdl), or when the
     # standalone norm is its dependent (always).
     trigger = (bool(pdl) and bool(launch_dependents)) or norm_key is not None
@@ -1475,17 +1578,21 @@ def prepare_fused(x, conv_weight, conv_state, conv_state_indices, state, state_i
     if null_block_id != -1:
         options["null_block_id"] = null_block_id
     if norm:
-        options["gated_norm"] = (epilogue_eps, gated_norm_impl, norm_key, tuple((t.shape, t.stride()) for t in norm))
+        options["gated_norm"] = (epilogue_eps, gated_norm_impl, norm_key)     # (z / weight layouts: below)
     if trigger:
         options["launch_dependents"] = True
     if g_clamp is not None:
         options["g_clamp"] = float(g_clamp)
-    key = (capability, stochastic_rounding, bool(write_diagnostic_fp32_u), items, bool(pdl),
-           tuple(layout_key(t, i in FUSED_POOL_ARGS) for i, t in enumerate(tensors)), bool(zero_inactive_out), slots,
-           knobs, tuple(sorted(options.items())))
+    plan = fused_batch_plan(items, slots, tokens, knobs, gated_norm_impl if epilogue_eps is not None else None,
+                            wide_rows(out=out, diagnostic_u=diagnostic_u, z=norm[0] if norm else None,
+                                      gate_logits=gate_logits))
+    dims = fused_view_dims(len(norm))
+    key = (capability, stochastic_rounding, bool(write_diagnostic_fp32_u), plan, bool(pdl),
+           tuple(layout_key(t, dims[i] is not None) for i, t in enumerate(tensors + norm)), bool(zero_inactive_out),
+           slots, knobs, tuple(sorted(options.items())))
     if key not in _COMPILED:
         kernel = FusedConvGdpKernel(k_ring.shape[2], stochastic_rounding, bool(write_diagnostic_fp32_u),
-                                    grid_ctas=items, heads=heads, x_pitch=x.stride(0), conv_rows=conv_state.shape[1],
+                                    batch_plan=plan, heads=heads, x_pitch=x.stride(0), conv_rows=conv_state.shape[1],
                                     pdl=bool(pdl), zero_inactive_out=bool(zero_inactive_out), resident_slots=slots,
                                     tokens=tokens, knobs=knobs, ring_layout=ring_layout, state_dtype=state_dtype,
                                     silu=silu, ring_start_modulus=None if ring_start_modulus is None
@@ -1496,11 +1603,12 @@ def prepare_fused(x, conv_weight, conv_state, conv_state_indices, state, state_i
                                     g_clamp=None if g_clamp is None else float(g_clamp))
         if norm_key is not None:
             kernel = FusedThenNorm(kernel, norm_kernel)
-        _COMPILED[key] = compile_ffi(kernel, compile_arch(capability), *ffi_views_pool(tensors, FUSED_POOL_ARGS),
-                                     Float32(0.0),
-                                     Int32(flush_min), env_stream(), *ffi_views(norm),
+        views = run_time_views(tensors + norm, dims)
+        _COMPILED[key] = compile_ffi(kernel, compile_arch(capability), *views[:len(tensors)], Float32(0.0),
+                                     Int32(flush_min), env_stream(), *views[len(tensors):],
                                      ptxas_options=kernel.ptxas_options, cache_key=("fused", key))
-    LAST_LAUNCH.update(tokens=tokens, items=items, pdl=bool(pdl), zero_inactive_out=bool(zero_inactive_out),
+    LAST_LAUNCH.update(tokens=tokens, items=items, batch_plan=dict(plan), pdl=bool(pdl),
+                       zero_inactive_out=bool(zero_inactive_out),
                        knobs=dict(knobs), silu=silu, gated_norm=None if not norm else (
                            "standalone" if norm_key is not None else gated_norm_impl),
                        **({"ring_layout": ring_layout} if ring_layout != "canonical" else {}))

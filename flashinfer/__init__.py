@@ -226,7 +226,7 @@ with contextlib.suppress(ImportError):
     from .gdp_conv_replay_decode import (
         gdp_conv_replay_materialize as gdp_conv_replay_materialize,
     )
-    from .gdp_conv_replay_decode import gated_rmsnorm as gated_rmsnorm
+    from .gdp_conv_replay_decode import gdp_gated_rmsnorm as gdp_gated_rmsnorm
 
 
 # The fused GDN decode step is surfaced here like the other GDN APIs; the

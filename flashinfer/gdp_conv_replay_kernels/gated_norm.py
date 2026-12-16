@@ -82,15 +82,17 @@ def _add2(a, b):
 
 
 @cute.jit
-def prefetch(z, weight, batch_idx, head_idx, warp_idx, lane, tokens: cutlass.Constexpr):
+def prefetch(z, weight, batch_idx, head_idx, warp_idx, lane, tokens: cutlass.Constexpr,
+             z_wide: cutlass.Constexpr = None):
     """This lane's gate and weight words for `normalize` (16 B each): token 4 (warp % 4) + lane // 8 (clamped to
     T - 1: lanes past the last token load a valid row and store nothing), values 8 (lane % 8) .. + 7 of head
-    head_idx. Returns (z words, w words), 4 Uint32 each."""
+    head_idx. z_wide: ops.wide_index's choice for z (None: from its static layout). Returns (z words, w words), 4
+    Uint32 each."""
     token = (warp_idx % 4) * 4 + lane // 8
     token = sel(token < tokens, token, tokens - 1, Int32)
     col = head_idx * HEAD_DIM + (lane % 8) * 8
     row = batch_idx * tokens + token
-    z_address = (z.iterator + cute.crd2idx((wide_index(z, row), col), z.layout)).toint()
+    z_address = (z.iterator + cute.crd2idx((wide_index(z, row, z_wide), col), z.layout)).toint()
     w_address = (weight.iterator + col).toint()
     return gload(z_address, 4), gload(w_address, 4)
 
@@ -159,10 +161,11 @@ def normalize(words, gated, eps: cutlass.Constexpr):
 
 
 @cute.jit
-def load_row_gates(z, weight, batch_idx, head_idx, warp_idx, lane, tokens: cutlass.Constexpr, valid_len):
+def load_row_gates(z, weight, batch_idx, head_idx, warp_idx, lane, tokens: cutlass.Constexpr, valid_len,
+                   z_wide: cutlass.Constexpr = None):
     """epilogue_smem_rows: this warp's rows' gate factors (token 4 g + warp % 4, values 2 lane, 2 lane + 1), computed
-    now, and the weight word; zero for warps / groups without a live row. Returns ([(g0, g1)] per group, weight
-    word)."""
+    now, and the weight word; zero for warps / groups without a live row (z_wide: as `prefetch`). Returns
+    ([(g0, g1)] per group, weight word)."""
     m = warp_idx % 4
     col = head_idx * HEAD_DIM + 2 * lane
     w_word = Uint32(0)
@@ -175,7 +178,7 @@ def load_row_gates(z, weight, batch_idx, head_idx, warp_idx, lane, tokens: cutla
         g1 = Float32(0.0)
         if token < tokens and token < valid_len:
             row = batch_idx * tokens + token
-            zword = gload((z.iterator + cute.crd2idx((wide_index(z, row), col), z.layout)).toint(), 1)[0]
+            zword = gload((z.iterator + cute.crd2idx((wide_index(z, row, z_wide), col), z.layout)).toint(), 1)[0]
             g0 = silu_gate(bf16x2_lo_f32(zword))
             g1 = silu_gate(bf16x2_hi_f32(zword))
         gates.append((g0, g1))
@@ -284,8 +287,11 @@ class GatedNormKernel:
     FOUR_LANES_FROM_ROWS = 98304
 
     def __init__(self, tokens: int, heads: int, eps: float, null_block_id: int, pdl: bool,
-                 launch_dependents: bool = False, lanes: int | None = None):
+                 launch_dependents: bool = False, lanes: int | None = None, wide_rows: tuple = ()):
         self.tokens, self.heads, self.eps, self.pdl = tokens, heads, float(eps), pdl
+        # B is a run-time extent (out.shape[0]); the B-derived choices are lanes (lanes_for_rows) and wide_rows (the
+        # names, "out" / "z", of the tensors spanning >= 2^31 elements: 64-bit row offsets, host.wide_rows).
+        self.wide_rows = tuple(wide_rows)
         self.launch_dependents = bool(launch_dependents and pdl)
         self.live_min = null_block_id + 1
         self.lanes = self.LANES if lanes is None else int(lanes)
@@ -321,7 +327,7 @@ class GatedNormKernel:
         if cutlass.const_expr(self.pdl):
             cute.arch.griddepcontrol_wait()
         live = in_range & (token < valid_len[batch]) & (state_indices[batch] >= self.live_min)
-        out_address = (out[wide_index(out, batch), token, head, None].iterator + j * n).toint()
+        out_address = (out[wide_index(out, batch, "out" in self.wide_rows), token, head, None].iterator + j * n).toint()
         words = cute.make_rmem_tensor((n // 2,), Uint32)
         words.fill(0)
         if in_range:        # (lanes past the last row read nothing that other lanes write in place)
@@ -330,7 +336,7 @@ class GatedNormKernel:
                 for i in cutlass.range_constexpr(4):
                     words[4 * c + i] = chunk[i]
         col = head * HEAD_DIM + j * n
-        z_address = (z.iterator + cute.crd2idx((wide_index(z, row), col), z.layout)).toint()
+        z_address = (z.iterator + cute.crd2idx((wide_index(z, row, "z" in self.wide_rows), col), z.layout)).toint()
         zw = []
         ww = []
         for c in cutlass.range_constexpr(n // 8):
@@ -350,7 +356,7 @@ class GatedNormKernel:
 
 
 _NORM_KERNELS = {}      # key -> GatedNormKernel; key = ('gated_norm_standalone', T, H, eps, null_block_id, pdl,
-#                         launch_dependents and pdl, lanes)
+#                         launch_dependents and pdl, lanes, wide_rows)
 
 
 def lanes_for_rows(rows):
@@ -358,19 +364,21 @@ def lanes_for_rows(rows):
     return 4 if rows >= GatedNormKernel.FOUR_LANES_FROM_ROWS else GatedNormKernel.LANES
 
 
-def standalone_kernel(tokens, heads, eps, null_block_id, pdl, launch_dependents=False, rows=0):
+def standalone_kernel(tokens, heads, eps, null_block_id, pdl, launch_dependents=False, rows=0, wide_rows=()):
     """(compile-key part, GatedNormKernel) of the standalone placement (built once per key; compiled as part of the
-    op's host function, fused.FusedThenNorm / pair.SeparatePair); rows = B T H picks the lanes per row."""
+    op's host function, fused.FusedThenNorm / pair.SeparatePair); its B-derived choices: rows = B T H picks the lanes
+    per row, wide_rows (host.wide_rows of out and z) the 64-bit row offsets."""
     lanes = lanes_for_rows(rows)
     key = ("gated_norm_standalone", tokens, heads, float(eps), int(null_block_id), bool(pdl),
-           bool(launch_dependents and pdl), lanes)
+           bool(launch_dependents and pdl), lanes, tuple(wide_rows))
     if key not in _NORM_KERNELS:
-        _NORM_KERNELS[key] = GatedNormKernel(tokens, heads, eps, null_block_id, pdl, launch_dependents, lanes)
+        _NORM_KERNELS[key] = GatedNormKernel(tokens, heads, eps, null_block_id, pdl, launch_dependents, lanes,
+                                             wide_rows)
     return key, _NORM_KERNELS[key]
 
 
 class GatedRmsNormKernel:
-    """op.gated_rmsnorm: the standalone placement's norm over generic rows (no replay metadata): x, z and out BF16
+    """op.gdp_gated_rmsnorm: the standalone placement's norm over generic rows (no replay metadata): x, z and out BF16
     [rows, 64 heads] (each a 2-D view with unit column stride, 16-B aligned base and row stride; rows a run-time
     extent), weight BF16 [64 heads]. Per (row, head) the same loads, lane layout (`lanes` per 64-value head, 4 from
     GatedNormKernel.FOUR_LANES_FROM_ROWS rows x heads, else 8), gate and `normalize_lanes` as GatedNormKernel, so it

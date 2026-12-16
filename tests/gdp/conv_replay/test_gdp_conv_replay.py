@@ -129,12 +129,14 @@ def _equal_where(a, b, mask):
 
 
 def run(step, bufs, **kw):
-    kw.setdefault("pdl", True)  # the serving form (the op's default is pdl=False)
+    kw.setdefault(
+        "enable_pdl", True
+    )  # the serving form (the op's default is enable_pdl=False)
     out = gdp_kernels.gdp_conv_replay(
         *step.args(bufs),
         scale=SCALE,
         hist_layout="canonical",
-        stochastic_rounding=None,
+        stochastic_rounding="none",
         **kw,
     )
     torch.cuda.synchronize()
@@ -613,16 +615,16 @@ def test_stochastic_rounding_seed():
     out_rn = gdp_kernels.gdp_conv_replay(
         *step.args(rn),
         scale=SCALE,
-        pdl=True,
+        enable_pdl=True,
         hist_layout="canonical",
-        stochastic_rounding=None,
+        stochastic_rounding="none",
     )
     out_sr = gdp_kernels.gdp_conv_replay(
-        *step.args(sr1), scale=SCALE, pdl=True, hist_layout="canonical"
+        *step.args(sr1), scale=SCALE, enable_pdl=True, hist_layout="canonical"
     )
     step.seed.add_(12345)
     gdp_kernels.gdp_conv_replay(
-        *step.args(sr2), scale=SCALE, pdl=True, hist_layout="canonical"
+        *step.args(sr2), scale=SCALE, enable_pdl=True, hist_layout="canonical"
     )
     torch.cuda.synchronize()
     state_rn, state_sr1, state_sr2 = (t["state"].float() for t in (rn, sr1, sr2))

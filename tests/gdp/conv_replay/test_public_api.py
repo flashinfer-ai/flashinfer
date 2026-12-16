@@ -18,7 +18,7 @@ from flashinfer.gdp_conv_replay_kernels import materialize, op  # noqa: E402
 
 WRAPPED = {
     "gdp_conv_replay": op.gdp_conv_replay,
-    "gated_rmsnorm": op.gated_rmsnorm,
+    "gdp_gated_rmsnorm": op.gdp_gated_rmsnorm,
     "hist_slots": op.hist_slots,
     "conv_state_rows": op.conv_state_rows,
     "ring_start_modulus": op.ring_start_modulus,
@@ -49,10 +49,30 @@ def test_wrapper_docstring_has_parameters(name):
 
 
 def test_pdl_defaults_off():
-    assert inspect.signature(api.gdp_conv_replay).parameters["pdl"].default is False
     assert (
-        inspect.signature(api.gated_rmsnorm).parameters["enable_pdl"].default is False
+        inspect.signature(api.gdp_conv_replay).parameters["enable_pdl"].default is False
     )
+    assert (
+        inspect.signature(api.gdp_gated_rmsnorm).parameters["enable_pdl"].default
+        is False
+    )
+
+
+def test_rounding_defaults():
+    """rand_seed=None rounds to nearest; stochastic_rounding=None follows rand_seed (op and materializer)."""
+    for fn in (api.gdp_conv_replay, api.gdp_conv_replay_materialize):
+        params = inspect.signature(fn).parameters
+        assert params["rand_seed"].default is None
+        assert params["stochastic_rounding"].default is None
+
+
+def test_no_old_names():
+    """The review-round renames: no top-level gated_rmsnorm, and none of the old parameter names."""
+    assert not hasattr(flashinfer, "gated_rmsnorm")
+    assert not hasattr(api, "gated_rmsnorm")
+    old = {"pdl", "seed", "g_clamp"}
+    for fn in (api.gdp_conv_replay, api.gdp_conv_replay_materialize):
+        assert not old & set(inspect.signature(fn).parameters)
 
 
 def test_op_docstring_is_the_contract():
@@ -62,7 +82,7 @@ def test_op_docstring_is_the_contract():
 def test_exports():
     for name in (
         "gdp_conv_replay",
-        "gated_rmsnorm",
+        "gdp_gated_rmsnorm",
         "gdp_conv_replay_materialize",
     ):
         assert getattr(flashinfer, name) is getattr(api, name)

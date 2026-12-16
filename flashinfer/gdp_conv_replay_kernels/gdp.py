@@ -29,7 +29,8 @@ copies, and one solve / epilogue serves every row (only the stores see valid_len
 wave launches their K window and Q rows come token by token (the boxes of tokens >= valid_len are out of bounds, so
 TMA writes zeros), and a masked copy of the solve and epilogue runs them.
 
-Launch shapes (compile-time, from B * H and the resident slots):
+Launch shapes (compile-time choices from B * H and the resident slots, made on the host: gdp_batch_plan; B itself is a
+run-time value):
   B * H <= resident slots: one item per CTA. W0 issues the history loads (old K, checkpoint) before its PDL wait and
     item 0's X right after it.
   Larger: CLC (cluster launch control) claims items. Up to 2 waves, W0 issues the first item's history loads before
@@ -52,16 +53,35 @@ from cutlass.cute.nvgpu import cpasync
 from ._umma import U
 from .gated_norm import EPILOGUE_IMPLS
 from .gdp_stages import (DEFAULT_FLUSH_MIN, MB_BASE, MB_HIST_LEN, MB_NEXT_ITEM, MB_OPAQUE_ZERO, MB_SLOT, MB_VALID_LEN,
-                         RING_LAYOUTS, STATE_DTYPES, GdpStages, min_ring_slots)
-from .host import (check_gated_norm, check_gdp_tensors, compile_arch, compile_ffi, env_stream, ffi_views,
-                   ffi_views_pool, is_aligned_strided, layout_key, norm_call_args, norm_tensors, one_slot_dense,
-                   resident_slots)
+                         ITEM_END, RING_LAYOUTS, STATE_DTYPES, GdpStages, min_ring_slots)
+from .host import (SLOTS_PER_SM, check_gated_norm, check_gdp_tensors, compile_arch, compile_ffi, env_stream,
+                   is_aligned_strided, layout_key, norm_call_args, norm_tensors, one_slot_dense, resident_slots,
+                   run_time_views, wide_rows)
 from .ops import sel, tma_copy
 
 
 # EVICT_FIRST applies on launches of more than 2 and at most this many waves of resident CTA slots: it is faster up to
 # about 17 waves and slower at 69 (B200, T8).
 EVICT_FIRST_WAVES = 18
+# The replay GDP's batch plan (GdpStages.batch_plan): every build choice that depends on the item count B H.
+BATCH_PLAN_FIELDS = ("clc", "evict_first", "history_before_wait", "short_one_copy", "unified_staging", "wide_rows")
+
+
+def gdp_batch_plan(items, slots, tokens=8, state_evict_first=False, wide=()):
+    """The replay GDP's B-derived build choices for a launch of `items` = B H items on a device with `slots` resident
+    CTA slots, as ((name, value), ...) sorted (BATCH_PLAN_FIELDS; a compile-key part, so B is a run-time value):
+      clc                  items > slots: CLC claims; else the small-batch path (one item per CTA)
+      history_before_wait  items <= 2 x slots: W0's history loads before its PDL wait (else only the checkpoint TMA)
+      evict_first          state_evict_first and 2 x slots < items <= EVICT_FIRST_WAVES x slots
+      short_one_copy       items > 2 x slots (GdpStages.short_one_copy)
+      unified_staging      T < 8 (GdpReplayKernel.unified_staging) and items > SMs
+      wide_rows            the batch tensors spanning >= 2^31 elements (ops.wide_index)"""
+    assert 0 < items < ITEM_END, "item count out of the item loops' range (gdp_stages.ITEM_END)"
+    plan = dict(clc=items > slots, history_before_wait=items <= 2 * slots,
+                evict_first=bool(state_evict_first) and 2 * slots < items <= EVICT_FIRST_WAVES * slots,
+                short_one_copy=items > 2 * slots, unified_staging=tokens < 8 and items > slots // SLOTS_PER_SM,
+                wide_rows=tuple(sorted(wide)))
+    return tuple(sorted(plan.items()))
 class GdpReplayKernel(GdpStages):
     # Output rows the kernel does not compute (padding requests, tokens >= valid_len) are stored as +0.
     zero_inactive_out = True
@@ -73,7 +93,7 @@ class GdpReplayKernel(GdpStages):
     w0_pdl_wait = False
 
     def __init__(self, ring_slots: int, stochastic_rounding: bool, write_diagnostic_fp32_u: bool = False, *,
-                 tokens: int = 8, grid_ctas: int, resident_slots: int, small_batch: bool, column_inverse: bool = False,
+                 tokens: int = 8, batch_plan: tuple, resident_slots: int, column_inverse: bool = False,
                  inverse_packed_f32x2: bool = False, state_evict_first: bool = False, min_blocks: int = 4,
                  pdl: bool = False, ring_layout: str = "canonical", ring_start_modulus: int | None = None,
                  inverse_branchless_select: bool = False, state_dtype: str = "float16", null_block_id: int = -1,
@@ -91,6 +111,12 @@ class GdpReplayKernel(GdpStages):
         if null_block_id < -1:
             raise ValueError("null_block_id: >= -1")
         self.null_block_id = null_block_id
+        # batch_plan: the launch's B-derived build choices (gdp_batch_plan; GdpStages.batch_plan). B itself is a
+        # run-time value (q.shape[0]): the grid, the item loops' bound and the batch tensors' extents.
+        self.batch_plan = dict(batch_plan)
+        assert set(self.batch_plan) == set(BATCH_PLAN_FIELDS), batch_plan
+        # small_batch: one item per resident CTA (no CLC).
+        small_batch = not self.batch_plan["clc"]
         # The epilogue's gated RMSNorm (GdpStages.gated_norm_eps / gated_norm_impl; None = off).
         self.gated_norm_eps = None if gated_norm_eps is None else float(gated_norm_eps)
         self.gated_norm_impl = gated_norm_impl
@@ -112,9 +138,9 @@ class GdpReplayKernel(GdpStages):
         self.inverse_branchless_select = inverse_branchless_select and column_inverse
         # state_evict_first takes effect on > 2- and <= EVICT_FIRST_WAVES-wave launches only.
         self.state_evict_first = state_evict_first
-        self.grid_ctas, self.resident_slots, self.small_batch = grid_ctas, resident_slots, small_batch
+        self.resident_slots, self.small_batch = resident_slots, small_batch
         # Short windows on launches of more than 2 waves: one solve / epilogue copy (GdpStages.short_one_copy).
-        self.short_one_copy = grid_ctas > 2 * resident_slots
+        self.short_one_copy = bool(self.batch_plan["short_one_copy"])
         self.min_blocks = min_blocks
         self.pdl = pdl
 
@@ -161,7 +187,7 @@ class GdpReplayKernel(GdpStages):
                     k_ring, u_ring, g_ring, hist_len, ring_start, valid_len, seed,
             flush_min, tma_state_load, tma_state_store, tma_k_window, tma_k_token, tma_q, tma_q_token,
             tiled_mma_r, tiled_mma_h, tiled_mma_fold, tiled_mma_hist_gram, tiled_mma_new_gram, norm_z, norm_w).launch(
-                grid=(self.grid_ctas, 1, 1), block=(192, 1, 1),
+                grid=(q.shape[0] * q.shape[2], 1, 1), block=(192, 1, 1),
                 min_blocks_per_mp=self.min_blocks, stream=stream, use_pdl=self.pdl)
 
     @cute.jit
@@ -261,24 +287,25 @@ class GdpReplayKernel(GdpStages):
                tiled_mma_new_gram: cute.TiledMma, norm_z, norm_w):
         tidx, _, _ = cute.arch.thread_idx()
         first_item, _, _ = cute.arch.block_idx()
-        # The launch width is a compile-time constant (part of the compile key), so the item stride costs no
-        # register.
-        item_stride = self.grid_ctas
         warp_idx = cute.arch.make_warp_uniform(tidx // 32)
         # Linear item = batch * heads + head (a request's heads are adjacent items).
         num_heads = q.shape[2]
+        # The item count B H: a run-time value (the grid; the last-wave test; the CLC loops end at ITEM_END). The
+        # choices that depend on it are the batch plan's (gdp_batch_plan), made on the host.
         num_items = q.shape[0] * num_heads
-        use_clc = self._clc_enabled(num_items)
+        # One item per CTA on the small-batch path: the next item, item + grid, does not exist.
+        item_stride = num_items
+        use_clc = self._clc_enabled()
+        loop_end = self._loop_end(use_clc)
         assert self.small_batch or use_clc, "a launch is one item per CTA or claims items by CLC"
         # history_before_wait (launches of at most 2 waves): W0 issues the first item's metadata, old-K and checkpoint
         # loads before its PDL wait; W1 and the math warps wait at their role entry.
-        history_before_wait = (not use_clc) or (isinstance(num_items, int) and num_items <= 2 * self.resident_slots)
+        history_before_wait = (not use_clc) or bool(self.batch_plan["history_before_wait"])
         # state_before_wait (more than 2 waves): every role waits after the prologue barrier, and W0 issues only the
         # first item's checkpoint TMA before its wait.
         state_before_wait = not history_before_wait
         # EVICT_FIRST on the X-window and checkpoint TMAs of > 2-wave launches of at most EVICT_FIRST_WAVES waves.
-        evict_first = self.state_evict_first and state_before_wait and isinstance(num_items, int) \
-            and num_items <= EVICT_FIRST_WAVES * self.resident_slots
+        evict_first = self.state_evict_first and state_before_wait and bool(self.batch_plan["evict_first"])
         smem_plan = self._smem_plan()
         smem, sState, sX, sMailbox, item_retire, tmem_holding_buf = (
             smem_plan[n] for n in ("smem", "sState", "sX", "sMailbox", "item_retire", "tmem_holding_buf"))
@@ -308,8 +335,7 @@ class GdpReplayKernel(GdpStages):
             ctx["norm_z"], ctx["norm_w"] = norm_z, norm_w
         if cutlass.const_expr(self.small_batch):
             # The small-batch path runs exactly one item per CTA (grid == items, no CLC).
-            assert not use_clc and isinstance(num_items, int) and num_items == self.grid_ctas, \
-                (num_items, self.grid_ctas)
+            assert not use_clc
         if warp_idx == 1:
             cute.arch.alloc_tmem(128, tmem_holding_buf)
             cute.arch.relinquish_tmem_alloc_permit()
@@ -434,7 +460,7 @@ class GdpReplayKernel(GdpStages):
                 cursor = first_item << 3
                 previous_active = Boolean(False)
                 clc_phase = Int32(0)
-                while cursor < num_items * 8:
+                while cursor < loop_end:
                     (mailbox_buf, item, head_idx, batch_idx, slot, item_hist_len, item_base, item_valid_len, tid,
                      opaque_zero) = self._item_header(sMailbox, cursor, num_heads)
                     self._maybe_launch_dependents(item, num_items)
@@ -532,7 +558,7 @@ class GdpReplayKernel(GdpStages):
                                       opaque_zero, item_base, item_hist_len, phase, flush_phase, gram_c_free_phase)
                 self._retire_item(item_retire, (cursor >> 2) & 1, False)
             else:
-                while cursor < num_items * 8:
+                while cursor < loop_end:
                     (mailbox_buf, item, head_idx, batch_idx, slot, item_hist_len, item_base, item_valid_len, tid,
                      opaque_zero) = self._item_header(sMailbox, cursor, num_heads)
                     lane = tid % 32
@@ -570,7 +596,7 @@ class GdpReplayKernel(GdpStages):
             else:
                 # The SR seed word once per CTA (after the PDL wait above), not per flush item (sm_100a builds).
                 seed_word = Uint32(seed[0]) if cutlass.const_expr(self.sr_seed_preload()) else None
-                while cursor < num_items * 8:
+                while cursor < loop_end:
                     (mailbox_buf, item, head_idx, batch_idx, slot, item_hist_len, item_base, item_valid_len, tid,
                      opaque_zero) = self._item_header(sMailbox, cursor, num_heads)
                     flush = item_hist_len >= flush_min
@@ -590,6 +616,20 @@ class GdpReplayKernel(GdpStages):
 _COMPILED = {}
 _KERNELS = {}       # compile key -> GdpReplayKernel (also built into pair.SeparatePair)
 GDP_POOL_ARGS = (4, 8, 9, 10)      # state, k_ring, u_ring, g_ring in prepare_gdp's tensors
+GDP_BATCH_ARGS = (0, 1, 2, 3, 5, 6, 7, 11, 12, 13)     # the [B, ...] tensors (q .. valid_len; not seed)
+
+
+def gdp_view_dims(norm_count):
+    """host.run_time_views dims of prepare_gdp's tensors plus the norm's (z, weight) when norm_count is 2: the pool
+    slot counts, B and the norm's B*T rows run-time."""
+    dims = [None] * (15 + norm_count)
+    for i in GDP_POOL_ARGS:
+        dims[i] = "pool"
+    for i in GDP_BATCH_ARGS:
+        dims[i] = "B"
+    if norm_count:
+        dims[15] = "rows"
+    return dims
 LAST_LAUNCH = {}    # the last prepare_gdp call's launch shape and options (introspection for tests; not thread-safe)
 
 
@@ -690,21 +730,25 @@ def prepare_gdp(q, v, log_alpha, beta, state, state_indices, out, diagnostic_u, 
         options["launch_dependents"] = True
     if release_qv and not small_batch:
         options["release_qv"] = True
-    # Every tensor's shape and strides are in the key except the pool tensors' slot count (a run-time extent).
-    key = (capability, stochastic_rounding, bool(write_diagnostic_fp32_u), grid_ctas,
-           tuple(layout_key(x, i in GDP_POOL_ARGS) for i, x in enumerate(tensors)), slots, small_batch, bool(pdl),
-           tuple(sorted(options.items()))) + tuple((t.shape, t.stride()) for t in norm)
+    # Every tensor's shape and strides are in the key except the pool tensors' slot count and B (dim 0 of the [B, ...]
+    # tensors and the norm's [B*T, ...] z): run-time extents (host.run_time_views). The choices B makes are the batch
+    # plan's (gdp_batch_plan), in the key in its place.
+    plan = gdp_batch_plan(grid_ctas, slots, tokens, state_evict_first, wide_rows(
+        q=q, v=v, out=out, diagnostic_u=diagnostic_u, z=norm[0] if norm else None))
+    dims = gdp_view_dims(len(norm))
+    key = (capability, stochastic_rounding, bool(write_diagnostic_fp32_u), plan,
+           tuple(layout_key(x, dims[i] is not None) for i, x in enumerate(tensors + norm)), slots, bool(pdl),
+           tuple(sorted(options.items())))
     if key not in _KERNELS:
         _KERNELS[key] = GdpReplayKernel(k_ring.shape[2], stochastic_rounding, bool(write_diagnostic_fp32_u),
-                                        tokens=tokens, grid_ctas=grid_ctas, resident_slots=slots,
-                                        small_batch=small_batch,
+                                        tokens=tokens, batch_plan=plan, resident_slots=slots,
                                         pdl=bool(pdl), **options)
-    LAST_LAUNCH.update(grid_ctas=grid_ctas, resident_slots=slots,
+    LAST_LAUNCH.update(grid_ctas=grid_ctas, resident_slots=slots, batch_plan=dict(plan),
                        small_batch=small_batch, pdl=bool(pdl), tokens=tokens, **options)
     if kernel_only:
         return key, _KERNELS[key], tensors
     if key not in _COMPILED:
-        _COMPILED[key] = compile_ffi(_KERNELS[key], compile_arch(capability), *ffi_views_pool(tensors, GDP_POOL_ARGS),
-                                     Int32(flush_min),
-                                     env_stream(), *ffi_views(norm), cache_key=("gdp", key))
+        views = run_time_views(tensors + norm, dims)
+        _COMPILED[key] = compile_ffi(_KERNELS[key], compile_arch(capability), *views[:len(tensors)], Int32(flush_min),
+                                     env_stream(), *views[len(tensors):], cache_key=("gdp", key))
     return _COMPILED[key], tensors

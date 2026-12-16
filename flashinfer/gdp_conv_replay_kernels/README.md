@@ -45,14 +45,14 @@ g_hist = torch.empty(pool, H, 2, S, dtype=torch.float32, device="cuda")
 # new request (after prefill): ring_start = hist_len = hist_bank = 0, rows 0..2 of its line = the prompt's last 3
 # conv inputs
 # per step, before graph replay
-seed = torch.randint(0, 2**31 - 1, (1,), dtype=torch.int64, device="cuda")   # fresh every step (stochastic rounding)
+rand_seed = torch.randint(0, 2**31 - 1, (1,), dtype=torch.int64, device="cuda")  # fresh every step
 
 # per layer: proj = in_proj(hidden), [B*T, ...] with the conv channels then the b / a logits
 out = gdp.gdp_conv_replay(
     proj[:, conv_off:conv_off + 704 * H], proj[:, ab_off:ab_off + 4 * H], conv_weight, conv_state,
     conv_state_indices, gate_params, state, k_hist, u_hist, g_hist, state_indices, ring_start, hist_len, valid_len,
-    seed, scale=128 ** -0.5, hist_bank=hist_bank,        # out: [B, T, H, 64] BF16; hist_bank: int32 [B], 0 / 1
-    pdl=True)                                            # opt-in: PDL after in_proj (Launch, PDL and host cost)
+    rand_seed, scale=128 ** -0.5, hist_bank=hist_bank,   # out: [B, T, H, 64] BF16; hist_bank: int32 [B], 0 / 1
+    enable_pdl=True)                                     # opt-in: PDL after in_proj (Launch, PDL and host cost)
 # after the step, from the accepted counts c: flush = hist_len >= 9;
 # ring_start = where(flush, (ring_start + hist_len) % M, ring_start); hist_bank ^= flush;
 # hist_len = where(flush, 0, hist_len) + c
@@ -166,9 +166,16 @@ Buffers sized for T8 serve every T.
   Padding rows are neither gathered for the update nor scattered back, so no slot is written for them (with the
   default null_block_id -1, `t[-1]` would be the last pool slot, another request's). The boolean selection
   synchronizes with the host; a captured step uses the framework's own index of its live rows instead.
-- **Seed**: stochastic rounding of the checkpoint fold (`stochastic_rounding="shared_value"`, the default) needs an
-  int64 [1] device tensor with a fresh random value every step (e.g. `torch.randint` before graph replay). A constant
-  or a counter correlates the rounding across steps. `stochastic_rounding=None` rounds to nearest.
+- **Seed**: `rand_seed`, an int64 [1] device tensor with a fresh random value every step (e.g. `torch.randint` before
+  graph replay), selects stochastic rounding of the FP16 / BF16 checkpoint fold (`stochastic_rounding="shared_value"`);
+  without it (`rand_seed=None`, the default) the fold rounds to nearest. Pass one with an FP16 / BF16 state: stochastic
+  rounding keeps the many checkpoint folds of a long decode unbiased in expectation, where round to nearest can
+  accumulate a systematic error. A constant or a counter correlates the rounding across steps. `stochastic_rounding`
+  only selects the mode: None (default) follows `rand_seed`, `"shared_value"` requires it (with an FP16 / BF16 state;
+  ValueError otherwise), `"none"` rounds to nearest and ignores it.
+- **Distinct live slots**: the live rows' `state_indices` must be distinct, and so must their `conv_state_indices`.
+  Two live rows on one slot race on its checkpoint, history buffers or conv line: the results are undefined and differ
+  from run to run. The op does not check this unless `GDP_CONV_REPLAY_VALIDATE=1` (Launch, PDL and host cost).
 - **Padding rows**: a request whose `state_indices` value is <= `null_block_id` (default -1, so the negative values;
   FlashInfer's `null_block_id` convention) is padding: nothing is read or written for it, and its `conv_state_indices`,
   `ring_start`, `hist_len` and `valid_len` are not read. A framework that pads with a reserved real slot (e.g. vLLM's
@@ -226,18 +233,18 @@ same):
 - **BF16**: runs on the separate pair and the fused kernel, same dispatch. The R MMA has no BF16 x FP16 form, so the
   GDP converts the loaded checkpoint to FP16 in shared memory. This is exact for 2^-14 <= |s| < 65504, the range an
   FP16 checkpoint must stay in anyway; the stored BF16 value is never affected. The flush fold is the FP16 one,
-  rounded once to BF16 (round to nearest, or stochastic with all 32 seed bits). One BF16 rounding is up to 2^-8
+  rounded once to BF16 (round to nearest, or stochastic with all 32 rand_seed bits). One BF16 rounding is up to 2^-8
   relative, 8x FP16's 2^-11, so a BF16 checkpoint is less precise than an FP16 one whenever the values fit FP16. It is
   also slower: the conversion sits between the checkpoint load and R, and the flush stores come from registers instead
   of a TMA store.
 - **FP32**: correctness first, separate pair only (`fused=True` raises NotImplementedError). The checkpoint stays in
   global memory as FP32 and is narrowed to FP16 only as R's MMA operand. The flush fold accumulates in FP32 and stores
-  FP32: no state rounding, seed ignored. Its history products enter the tensor-core fold as an FP16 hi / lo pair, so
-  one fold is within about 5e-7 of max |state| of the FP64 fold, and long chains stay closer to an FP64 chain than with
-  an FP16 checkpoint (the FP16 U history buffer and solve operands remain). About 2x the FP16 state's conv + GDP time.
-  Not tuned.
+  FP32: no state rounding, rand_seed ignored. Its history products enter the tensor-core fold as an FP16 hi / lo pair,
+  so one fold is within about 5e-7 of max |state| of the FP64 fold, and long chains stay closer to an FP64 chain than
+  with an FP16 checkpoint (the FP16 U history buffer and solve operands remain). About 2x the FP16 state's conv + GDP
+  time. Not tuned.
 
-Stochastic rounding (`"shared_value"`) uses one 32-bit random value per step (`seed`) shared by every element: the
+Stochastic rounding (`"shared_value"`) uses one 32-bit random value per step (`rand_seed`) shared by every element: the
 even key of a pair takes its low half-word, the odd key the high one (FP16 state: bits 0-12 and 16-28; BF16: all 32).
 Philox is not supported.
 
@@ -256,9 +263,10 @@ Philox is not supported.
   which gives 1-ulp differences in some K / Q values; the fused kernel's register conv (`fused_conv_engine="registers"`)
   runs 4 channels per lane and matches the 4-channel bytes. Every other dispatch option is a speed choice with
   byte-identical outputs.
-- **g_clamp** (optional): the model's decay clamp c, log_alpha = max(log_alpha, -c) in FP32 right after every gate
-  computation, as `g.clamp_min(-c)`. Pass the clamp here rather than clamping the `a` logit before the op: an
-  equivalent bound on `a` must be rounded to BF16 per head, so every clamped gate value would differ slightly.
+- **lower_bound** (optional): the lower bound L of the log decay, log_alpha = max(log_alpha, L) in FP32 right after
+  every gate computation, as `g.clamp_min(L)` (`cake_gated_delta_product_mtp`'s `lower_bound`; a model's decay clamp
+  c is L = -c). Pass the bound here rather than clamping the `a` logit before the op: an equivalent bound on `a` must
+  be rounded to BF16 per head, so every clamped gate value would differ slightly.
 
 ### Draft length
 
@@ -269,38 +277,47 @@ drafts: padding shorter drafts to a larger T build is slower than the native bui
 ### Launch, PDL and host cost
 
 - One conv kernel and one GDP kernel (one compiled host function launches both, `pair.py`), or
-  the fused kernel, on the current torch stream of `x`'s device. Kernels compile on first use per shape and option set
-  and stay cached: run one step of each shape during warmup, before CUDA graph capture. The calls are graph-capturable.
+  the fused kernel, on the current torch stream of `x`'s device. Kernels compile on first use and stay cached. B is a
+  run-time value of the compiled code (grid, item loops, the extents of the batch tensors), so a compile happens per
+  distinct build plan, not per B: a call compiles a new variant when T, H, the dispatch row that B * H falls in (fused
+  or separate, tuning knobs, gated-norm placement), the choices derived from B * H on the host (CLC or one item per
+  CTA, pre-wait loads, EVICT_FIRST, z L2 prefetch, unified staging, 64-bit row offsets, the separate conv's
+  configuration, the standalone norm's lanes; `KERNELS.md`, "Batch plan"), or another compiled-in parameter (history
+  layout, dtypes, strides and inner sizes, options) differs from every earlier call. Different B, H and T can
+  therefore compile different variants: during warmup run one step at every batch size and shape you will call or
+  capture, before CUDA graph capture; one batch size does not warm up the others in general. The calls are
+  graph-capturable.
   Inside FlashInfer the compiled kernels also go to FlashInfer's CuTe DSL disk cache (module `gdp_conv_replay` in
   `FLASHINFER_JIT_DIR`; `FLASHINFER_CUTE_DSL_DISABLE_CACHE=1` turns it off), so a later process loads them instead of
   compiling; an entry is keyed by everything its compile depends on (`host.py`,
   `compile_kernel`). Standalone use, or an older FlashInfer without a compatible disk-cache API, compiles the
   kernels separately in each process.
-- **`pdl=` is opt-in (default False).** `pdl=True` launches the op's first kernel as a PDL dependent of the caller's
-  kernel launched just before it, under the PDL contract below. With `pdl=False` the first kernel starts after its
+- **`enable_pdl=` is opt-in (default False).** `enable_pdl=True` launches the op's first kernel as a PDL dependent of
+  the caller's kernel launched just before it, under the PDL contract below. With `enable_pdl=False` the first kernel
+  starts after its
   predecessor completes (plain stream order, no contract). The PDL chaining between the op's own kernels (separate
   conv -> GDP, and -> the standalone gated norm) is on either way.
-- **PDL contract** (`pdl=True`): the op may start, and read its other inputs, while its PDL predecessor (the kernel
-  launched just before it on the stream, normally in_proj) still runs.
+- **PDL contract** (`enable_pdl=True`): the op may start, and read its other inputs, while its PDL predecessor (the
+  kernel launched just before it on the stream, normally in_proj) still runs.
   - Complete before the op's PDL predecessor starts: all metadata (`state_indices`, `conv_state_indices`, `ring_start`,
-    `hist_len`, `valid_len`, `hist_bank`, `seed`), the pools (`state`, `k_hist` / `u_hist` / `g_hist`,
+    `hist_len`, `valid_len`, `hist_bank`, `rand_seed`), the pools (`state`, `k_hist` / `u_hist` / `g_hist`,
     `conv_state`) and the weights (`conv_weight`, `gate_params`, the gated norm's weight).
   - The op waits (`griddepcontrol.wait`) only for the in_proj outputs: `x`, `ab`, and `z` with `gated_norm`.
   - With PDL enabled, the predecessor produces only the in_proj outputs; metadata, pool and weight writes complete
     before that predecessor starts. A metadata-writing predecessor is outside this contract unless PDL is disabled or
     those writes are synchronized before the op. The op does not detect a violation and may read stale values.
-- **PDL** (`pdl=True`, recommended in serving): every op kernel waits before it reads the in_proj outputs or another
-  op kernel's outputs. The separate conv triggers its dependents at entry (with either `pdl`), which lets the GDP
-  load the metadata, checkpoint and history buffers while the conv runs. Launch in_proj and the op back to back on one
-  stream, with nothing blocking between them (e.g. no `torch.zeros` of `out`): the op's pre-wait prologue
-  (metadata, history and conv-tap loads) then runs under the GEMM's tail. How much it overlaps depends on when the
-  GEMM triggers its dependents: cuBLAS BF16 (nvjet) triggers early, FlashInfer's CuTe DSL `mm_fp4` at CTA end, and
-  cuBLASLt NVFP4 (CUTLASS 3.x kernels) not at all, so the op then starts when the GEMM finishes.
-- **launch_dependents=True** (with `pdl=True`): the op's last kernel (fused, GDP, or the standalone gated norm) triggers
-  its dependents early (GDP / fused: from the launch's last wave; norm: after its loads), so a next kernel launched with
-  PDL (out_proj or its activation quant) starts its pre-wait prologue while the op finishes. The dependent's wait
-  still covers the op's full completion. On a B200 with an NVFP4 out_proj launched with PDL this saves 0.9-1.6 us per
-  layer, most of the layer's gain at low batch.
+- **PDL** (`enable_pdl=True`, recommended in serving): every op kernel waits before it reads the in_proj outputs or
+  another op kernel's outputs. The separate conv triggers its dependents at entry (with either `enable_pdl`), which lets
+  the GDP load the metadata, checkpoint and history buffers while the conv runs. Launch in_proj and the op back to back
+  on one stream, with nothing blocking between them (e.g. no `torch.zeros` of `out`): the op's pre-wait prologue
+  (metadata, history and conv-tap loads) then runs under the GEMM's tail. How much it overlaps depends on when the GEMM
+  triggers its dependents: cuBLAS BF16 (nvjet) triggers early, FlashInfer's CuTe DSL `mm_fp4` at CTA end, and cuBLASLt
+  NVFP4 (CUTLASS 3.x kernels) not at all, so the op then starts when the GEMM finishes.
+- **launch_dependents=True** (with `enable_pdl=True`): the op's last kernel (fused, GDP, or the standalone gated norm)
+  triggers its dependents early (GDP / fused: from the launch's last wave; norm: after its loads), so a next kernel
+  launched with PDL (out_proj or its activation quant) starts its pre-wait prologue while the op finishes. The
+  dependent's wait still covers the op's full completion. On a B200 with an NVFP4 out_proj launched with PDL this saves
+  0.9-1.6 us per layer, most of the layer's gain at low batch.
 - **Host cost of eager calls.** The first call of a form (options, shapes, strides, dtypes, device) runs every host
   check, the dispatch and the compile-cache lookup: about 120 / 210 us on a B200 (fused / separate), plus compilation
   on first use. Later calls of the same form reuse its launch through compiled TVM-FFI wrappers that check every
@@ -309,7 +326,12 @@ drafts: padding shorter drafts to a larger T build is slower than the native bui
   (separate pair), or 9 / 12 us when the caller passes a long-lived `out` and, for the separate pair, `workspace=`.
   Buffers allocated per call save nothing: the op allocates from the same torch caching allocator. Replayed CUDA
   graphs have no per-call host cost. `GDP_CONV_REPLAY_VALIDATE=1` (read at import) sends every call through the full
-  path (a debugging aid; without it no check that guards memory or results is skipped).
+  path (a debugging aid; without it no host check that guards memory or results is skipped) and adds the checks of
+  device-resident values, with one host sync per call: `state_indices` of live rows below the pool size and
+  `conv_state_indices` in [0, conv_state lines), `ring_start`, `hist_len`, `valid_len` and `hist_bank` in their
+  ranges (Contract), distinct live slots in both index vectors, and `out` / `workspace` byte ranges disjoint from every
+  other argument. A failure raises ValueError before any launch. Do not set it while capturing CUDA graphs: the
+  host copies are illegal during stream capture.
 - **out and workspace**: `workspace` (uint8, 128-B aligned, at least
   `flashinfer.gdp_conv_replay_decode.workspace_bytes(T, B, H)` bytes, about 656 B per request, head and token; the fused
   kernel uses none) holds the separate pair's intermediates. `workspace_bytes` is a multiple of 256, so workspaces
@@ -319,8 +341,8 @@ drafts: padding shorter drafts to a larger T build is slower than the native bui
   graphs replayed concurrently) each need their own. A CUDA graph captures the buffer addresses: keep a captured `out` /
   workspace alive and unmoved for the graph's lifetime.
 - **Validation**: the host checks (shapes, dtypes, strides and layouts, 16-B alignment of the pool slots, metadata,
-  seed, hist_bank, ab and out, x on the current CUDA device, compute capability, flush_min, history sizes) are the same
-  on every path and run before the first launch. A call that fails them raises and changes nothing.
+  rand_seed, hist_bank, ab and out, x on the current CUDA device, compute capability, flush_min, history sizes) are the
+  same on every path and run before the first launch. A call that fails them raises and changes nothing.
 
 ## Gated RMSNorm and the next kernel
 
@@ -332,15 +354,15 @@ strided view into the in_proj output), w a contiguous BF16 [64 H], eps a float >
 1 BF16 ulp of vLLM's Triton `RMSNormGated` on the raw output, with the same error against FP64 (one arithmetic in every
 placement, gated_norm.py). The dispatch (`dispatch.GATED_NORM_TABLE`) runs it in the GDP / fused kernel's epilogue
 (`epilogue_lanes` or `epilogue_smem_rows`) at small item counts and as a standalone kernel (the op's PDL dependent, in
-the same host call) above; every placement gives the same bytes. `gated_rmsnorm(x, z, w, eps)` applies the same norm
+the same host call) above; every placement gives the same bytes. `gdp_gated_rmsnorm(x, z, w, eps)` applies the same norm
 (same kernel and bytes as the standalone placement) to rows outside the op, e.g. after prefill.
 
 ## Prefix caching
 
 `gdp_conv_replay_materialize` (`materialize.py`) publishes a request's state at a history
 position (its checkpoint replayed through the first m history entries, folded on tcgen05) and the matching conv window
-into another pool slot, all layers in one call, with `gdp_conv_replay`'s `seed` / `stochastic_rounding`. Its per-layer
-pointer / stride tables come from `gdp_conv_replay_materialize_tables`. It takes the same selection arrays as
+into another pool slot, all layers in one call, with `gdp_conv_replay`'s `rand_seed` / `stochastic_rounding`. Its
+per-layer pointer / stride tables come from `gdp_conv_replay_materialize_tables`. It takes the same selection arrays as
 FlashInfer's Mamba-2 `replayssm_materialize` and GDN `gdn_prefix_materialize`. Call it after the step's tracker update.
 Its `hist_slots` is the history buffers' slot count as `hist_slots(T, layout)` gives it (S per bank banked, R
 canonical), and the tables accept the same banked [pool, H, 2, S, ...] buffers as the op.
@@ -427,10 +449,10 @@ The op alone ("op" of the benchmark, us) on B200 (148 SMs), single-GPU runs, fro
 python benchmarks/bench_gdp_conv_replay.py --T 8 4 2 1 --batches 1 16 64 256 --heads 80   # and --heads 20
 ```
 
-with the defaults: banked history buffers, FP16 checkpoint, stochastic rounding, PDL, the gated norm (in the
-dispatch's placement), the dispatched path ((s): the separate conv -> GDP pair, otherwise the fused kernel), hist_len
-from the stationary acceptance law (p = 0.778); CuTe DSL 4.8.0, the median of 5 runs (every cell within 1 % over the
-runs). B300 was not measured for this table.
+with the defaults: banked history buffers, FP16 checkpoint, stochastic rounding (a rand_seed per step), PDL, the gated
+norm (in the dispatch's placement), the dispatched path ((s): the separate conv -> GDP pair, otherwise the fused
+kernel), hist_len from the stationary acceptance law (p = 0.778); CuTe DSL 4.8.0, the median of 5 runs (every cell
+within 1 % over the runs). B300 was not measured for this table.
 
 | H | T | B1 | B16 | B64 | B256 |
 |---|---|---|---|---|---|
@@ -462,28 +484,31 @@ A BF16 checkpoint is the same size; an FP32 checkpoint adds 16 KiB.
 ## Tests
 
 ```
-pytest tests/gdp/conv_replay           # default tier: FP64 reference, contract edge cases, benchmark smoke test
+pytest tests/gdp/conv_replay           # default tier: a smoke set, about 4 min on one B200 from a cold JIT cache
 pytest tests/gdp/conv_replay --full    # + every dispatch row, dtype and layout variant, a 6400-slot pool (~31 GB),
-                                       #   B 27,000 / 53,000 (~45 GB), B >= 1024
+                                       #   B 27,000 / 53,000 (~45 GB), B >= 1024, the benchmark run
 ```
 
 `--full` is FlashInfer's tier option (`tests/gdp/conv_replay/conftest.py` registers it too, if nothing else has). The
-default tier runs one representative dispatch row per T and kernel path (fused / separate) on the B200 and B300 tables,
-every gated-norm placement, each state dtype, history layout and framework layout at least once per path, and every
-contract and edge case; the dispatch table check covers every table range boundary (`--full`: every batch). Cases
-outside it carry the `full` mark (`fixtures.tier`), the large ones the `slow` mark.
+default tier is a smoke set: every CPU case (argument and contract checks, the dispatch tables at every range boundary
+against an independent copy, the kernel overview) and the GPU cases of the `SMOKE` table in `tests/conftest.py`, a few
+cells per kernel path (fused, separate), history layout, gated-norm placement, state dtype and framework layout plus the
+contract checks that launch, mostly at T 8 / 4 / 1 so they share compiles. `--full` runs every case: one representative
+dispatch row per T and kernel path on the B200 and B300 tables (`fixtures.tier`; cases outside it carry the `full`
+mark), every row with the `full` cases, and the large `slow` cases.
 
-- `test_gdp_conv_replay.py`: the dispatch rows of every T (`--full`: every row) against an FP64 reference that rounds only where the op
-  stores, with padding rows, short drafts, flushing and non-flushing requests, NaN in every history slot a step must not
-  read, multi-step chains, the seed, and the fused kernel byte for byte against the separate path.
+- `test_gdp_conv_replay.py`: the dispatch rows of every T (`--full`: every row) against an FP64 reference that rounds
+  only where the op stores, with padding rows, short drafts, flushing and non-flushing requests, NaN in every history
+  slot a step must not read, multi-step chains, the rand_seed, and the fused kernel byte for byte against the separate
+  path.
 - `test_hist_layout.py`: the banked layout bit for bit against canonical over multi-step chains, T switching on one
   allocation, the fused kernel and the separate pair alternating while T changes (canonical chain against the
   reference), the hist_bank checks, and both layouts on separate buffers in one process.
 - `test_gate_prep.py`: the separate conv's log_alpha / beta bit for bit against a Triton scalar-prep kernel on every
   row, token and head (four logit profiles incl. NaN / inf / threshold values, launch configurations, graph replay),
   no writes outside them, unchanged inputs, and misaligned inputs rejected or computed identically.
-- `test_g_clamp.py`: the decay clamp on every path against the FP64 reference with the same clamp, its validation, and
-  that a clamp above every |g| gives the unclamped bytes.
+- `test_lower_bound.py`: the decay bound (`lower_bound`) on every path against the FP64 reference with the same clamp,
+  its validation, and that a bound below every g gives the unclamped bytes.
 - `test_contract.py`: edge cases (history and window edges, history wrap, head counts, PDL off, graph replay, pools and
   batches past 32-bit offsets, every input check on both paths, SiLU forms, flush_min, mixed T on one pool, padding,
   in_proj layouts, determinism) and the dispatch tables at every range boundary (`--full`: every batch) against an
@@ -494,7 +519,7 @@ outside it carry the `full` mark (`fixtures.tier`), the large ones the `slow` ma
   same bytes; a slot-stride change compiles once more.
 - `test_fp32_state.py`, `test_bf16_state.py`: the other checkpoint dtypes.
 - `test_gated_norm.py`: the gated RMSNorm against an FP64 norm of the op's output, every placement byte for byte
-  against the others, `launch_dependents`, and `gated_rmsnorm` on generic rows.
+  against the others, `launch_dependents`, and `gdp_gated_rmsnorm` on generic rows.
 - `test_materialize.py`: `gdp_conv_replay_materialize` against the FP64 replay of the history (every T, both layouts,
   three state dtypes, odd / small H, layers with paged pools, padding, in-place, 0 / 1 / 2 / all requests, op chains
   with restarts from the published slot and re-fed tokens, out-of-range prefixes skipped, Mamba-2's and GDN's
@@ -503,7 +528,7 @@ outside it carry the `full` mark (`fixtures.tier`), the large ones the `slow` ma
 - `test_compile_cache.py` (inside FlashInfer; skipped without its JIT package): the disk cache's entry keys (ptxas
   options, DSL version, arch, layouts, patched kernel classes), a later process loading every kernel without compiling,
   source changes invalidating, and cache-loaded kernels writing the bytes of in-process ones.
-- `test_benchmark.py`: a short run of the benchmark.
+- `test_benchmark.py` (`--full`): a short run of the benchmark.
 
 ## Benchmark
 
@@ -524,6 +549,16 @@ the gated RMSNorm (in whichever placement the dispatch picks; `--gated-norm-plac
 times the op without it, and `--gated-norm-compare` adds the op followed by a separately launched norm (`layer_sep` /
 `op_sep`).
 
+`--baseline cake` also times, right after the op and the same way, a baseline of two FlashInfer ops:
+`flashinfer.mamba.causal_conv1d_update` (a speculative multi-token update with its own BF16 conv state; at T > 1 one
+launch each for V, K and Q, so the next op reads k and v without a copy) followed by `cake_gated_delta_product_mtp` on
+views of the conv output and ab (FP16 state, the op's rand_seed, in-kernel q / k L2 norm, final state written back to
+its slot), and reports speedup = baseline / op. The baseline does not include the gated RMSNorm, the history appends,
+the replay of the accepted entries or the checkpoint flush: compare it with `--no-gated-norm`. `--baseline
+cake-snapshots` also writes the state after every token (`ssm_state_indices`), the form a speculative step needs to
+resume from any accepted length. On a B200 at the table's shapes the op (without the norm) is 2.6-4.1x faster than the
+baseline at T > 1 and 1.3-2.3x at T 1.
+
 ```
 python benchmarks/bench_gdp_conv_replay.py --T 8 4 2 1 --batches 1 16 64 256 --heads 80
 ```
@@ -536,7 +571,7 @@ configuration: use it to reproduce a cell or to compare two builds on the same G
 
 | path | contents |
 |---|---|
-| `op.py` | `gdp_conv_replay`, `gated_rmsnorm`, `conv_state_rows`, `hist_slots`, `ring_start_modulus`, `workspace_bytes`: the entry point and its contract |
+| `op.py` | `gdp_conv_replay`, `gdp_gated_rmsnorm`, `conv_state_rows`, `hist_slots`, `ring_start_modulus`, `workspace_bytes`: the entry point and its contract |
 | `dispatch.py` | the per-architecture tables: kernels and options per T and B * H |
 | `conv.py` | the separate conv with the gate computation |
 | `gdp.py` | the separate replay GDP |
@@ -613,8 +648,9 @@ buffers, knob sets and knobs) are in `KERNELS.md`.
 - **flush**: a step with P >= flush_min. The history is folded into the checkpoint and the step's window starts from
   the new checkpoint; its appends start a new history (banked: in the other bank).
 - **fold**: the flush's checkpoint update S' = exp(g_last) S + D x Kt, rounded to the state dtype (RN or stochastic).
-- **stochastic rounding / SR**: the fold's FP32 -> FP16 / BF16 rounding with bits from `seed`
-  (`stochastic_rounding="shared_value"`, the default). `None` / `"none"` rounds to nearest.
+- **stochastic rounding / SR**: the fold's FP32 -> FP16 / BF16 rounding with bits from `rand_seed`
+  (`stochastic_rounding="shared_value"`, the default when a `rand_seed` is given). Without `rand_seed`, or with
+  `"none"`, the fold rounds to nearest.
 - **fresh after prefill**: all-zero metadata (b = P = 0, k = 0); the conv reads taps from conv-state rows 0..2.
 - **conv position**: ring_start + hist_len + `CONV_POS_OFFSET` (3), the conv-state position of x_0; its row is that mod
   R_c.

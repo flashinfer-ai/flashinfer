@@ -33,8 +33,8 @@ from ._umma import U
 from .conv_math import C_HEAD, DK, DV, LOG2E, NU
 from .dispatch import CONV_STATE_ROWS
 from .gdp_stages import RING_LAYOUTS, STATE_DTYPES, GdpStages, _private_copy, min_ring_slots
-from .host import (SLOTS_PER_SM, compile_arch, compile_kernel, is_slot_dense, merge_banks, stochastic_rounding_enabled,
-                   stream_of)
+from .host import (SLOTS_PER_SM, check_rand_seed, compile_arch, compile_kernel, is_slot_dense, merge_banks,
+                   stochastic_rounding_enabled, stream_of)
 from .ops import gload, gmem_scalar, gstore, sstore
 
 __all__ = ["gdp_conv_replay_materialize", "gdp_conv_replay_materialize_tables", "MaterializeTables", "MAX_PREFIX"]
@@ -588,8 +588,8 @@ def gdp_conv_replay_materialize(
     hist_layout: str = "banked",
     hist_bank: torch.Tensor | None = None,
     null_block_id: int = -1,
-    seed: torch.Tensor | None = None,
-    stochastic_rounding: str | None = "shared_value",
+    rand_seed: torch.Tensor | None = None,
+    stochastic_rounding: str | None = None,
     max_ctas: int | None = None,
 ) -> None:
     """Materialize GDP replay states for prefix caching (the gdp_conv_replay counterpart of FlashInfer's Mamba-2
@@ -655,13 +655,15 @@ def gdp_conv_replay_materialize(
     m..hist_len-1 would be lost: g is cumulative from the old checkpoint, the banked origin is unchanged, and conv rows
     0..2, which may be live conv-state rows, are overwritten.
 
-    Rounding: gdp_conv_replay's checkpoint-fold options, with the same names and modes. stochastic_rounding is a str
-    or None. "shared_value" (default, as gdp_conv_replay) rounds the published FP16 / BF16 state stochastically with one
-    32-bit random value shared by every element: the 32 low bits of `seed` (CUDA int64 [1], required then; a fresh
-    value per call, e.g. the step's gdp_conv_replay seed); the even key of a pair takes the low half-word, the odd key
-    the high one (FP16: bits 0-12 and 16-28; BF16: all 32). None or "none": round to nearest, seed ignored. Philox is
-    not supported; any other value raises (TypeError if not a str or None, ValueError for an unknown string). An FP32
-    state is never rounded (seed ignored; the mode is still validated); m = 0 copies exactly.
+    Rounding: gdp_conv_replay's checkpoint-fold options, with the same names and modes. rand_seed (CUDA int64 [1], a
+    fresh value per call, e.g. the step's gdp_conv_replay rand_seed; recommended with an FP16 / BF16 state) selects
+    stochastic rounding: the published FP16 / BF16 state is rounded with one 32-bit random value shared by every
+    element, the 32 low bits of rand_seed; the even key of a pair takes the low half-word, the odd key the high one
+    (FP16: bits 0-12 and 16-28; BF16: all 32). None (default): round to nearest. stochastic_rounding is the mode
+    selector, a str or None: None (default) follows rand_seed; "shared_value" requires rand_seed with an FP16 / BF16
+    state (ValueError otherwise); "none" rounds to nearest, rand_seed ignored. Philox is not supported; any other value
+    raises (TypeError if not a str or None, ValueError for an unknown string). An FP32 state is never rounded
+    (rand_seed ignored; the mode is still validated); m = 0 copies exactly.
 
     Fold: tcgen05 MMAs of FP16 operands, K as stored and w_s U rounded once to FP16 (an FP32 state adds the FP16 lo
     part, a second pass), the decode flush's operands, with FP32 accumulation, then exp(g[m-1]) S_0 + that in FP32 and
@@ -688,7 +690,8 @@ def gdp_conv_replay_materialize(
     before capture. Device-side values are not checked (out-of-range slots or bank words are undefined behaviour).
     L * H * B must be below 2^31 (the kernel's int32 work counter; ValueError otherwise).
     """
-    sr_mode = stochastic_rounding_enabled(stochastic_rounding)     # validated for every state dtype (FP32 ignores it)
+    # validated for every state dtype (FP32 ignores it)
+    sr_mode = stochastic_rounding_enabled(stochastic_rounding, rand_seed)
     if hist_layout not in RING_LAYOUTS:
         raise ValueError(f"hist_layout: one of {RING_LAYOUTS}")
     dtype_name = str(state_dtype).removeprefix("torch.")
@@ -731,10 +734,11 @@ def gdp_conv_replay_materialize(
         _int32_vector(hist_bank, "hist_bank", batch)
     elif hist_bank is not None:
         raise ValueError("hist_bank is for hist_layout='banked' only")
-    stochastic = sr_mode and dtype_name != "float32"
-    if stochastic and (seed is None or seed.dtype != torch.int64 or tuple(seed.shape) != (1,) or not seed.is_cuda):
-        raise ValueError("stochastic_rounding=\"shared_value\" with an FP16 / BF16 state: seed must be a CUDA int64 "
-                         "[1] tensor (gdp_conv_replay's seed; stochastic_rounding=None rounds to nearest)")
+    stochastic = check_rand_seed(sr_mode, rand_seed, dtype_name)
+    seed = rand_seed
+    if stochastic and (seed.dtype != torch.int64 or tuple(seed.shape) != (1,) or not seed.is_cuda):
+        raise ValueError("rand_seed must be a CUDA int64 [1] tensor (gdp_conv_replay's rand_seed; rand_seed=None rounds "
+                         "to nearest)")
     metadata = [src_slots, dst_slots, ring_start, replay_prefix_len, active_request_indices] \
         + ([num_active] if num_active is not None else []) + ([hist_bank] if banked else []) \
         + ([seed] if stochastic else [])

@@ -136,7 +136,8 @@ dispatch.py names the flag sets its rows use (`_CONV_EARLY_TAPS`, `_CONV_NOHINT_
 
 Gate prep (`gate_prep`, always on in `gdp_conv_replay`). CTAs `[items, items + gate_prep_ctas)` compute only gates:
 one thread per (token row, chunk of PH heads), log_alpha = -exp(A_log) softplus(a + dt_bias) (with the op's
-optional decay clamp `g_clamp` = c, None by default: log_alpha = max(log_alpha, -c) in FP32) and
+optional decay bound `lower_bound` = -c, None by default: log_alpha = max(log_alpha, -c) in FP32; the kernels'
+compile-time `g_clamp` = c) and
 beta = sigmoid(b) with the fixed roundings of _ptx.py "gate math". `gate_prep_ctas` = ceil(B T ceil(H / PH) /
 threads). The vector path (PH = `GATE_PREP_HEADS` = 2: 4-B logit loads, 8-B A_log / dt_bias loads and stores) runs
 when H and the logit offset are even and A_log / dt_bias are 8-B aligned, else a load-first scalar path (also PH 2: all
@@ -290,12 +291,34 @@ barriers), bit 1 = flush-item parity (fold and store barriers, `gram_a_ready`), 
 buffer at the end of its item (`_publish_next`); the other roles read them after the retire barrier. The opaque zero
 (always 0) is added to SMEM descriptor bases so the compiler cannot hoist them out of the loop.
 
-CLC (`_clc_enabled`): compiled in when the launch has more items than resident slots (`host.resident_slots` = 4 x
-SM count). Grid = items; each CTA starts at its blockIdx. At the top of an item W0 lane 0 arms `clc_mbar` and issues
+CLC (`_clc_enabled`, the batch plan's `clc`): compiled in when the launch has more items than resident slots
+(`host.resident_slots` = 4 x SM count). Grid = items (run-time); each CTA starts at its blockIdx. At the top of an item W0 lane 0 arms `clc_mbar` and issues
 `try_cancel`. W0 reads the response in the middle of the item: the separate GDP after its loads
 (`_claim_next_item`); the fused kernel in two halves, before its new-Gram issue (`_claim_issue`) and after
 `inverse_ready` (`_claim_finish`; `claim_split`). A cancelled CTA's blockIdx is the next item; a failed cancel gives
 `num_items`, the exit sentinel. Without CLC each CTA runs one item (cursor + grid x 8 ends the loop).
+
+**Batch plan.** B is a run-time value in every kernel: the grid (B H items), the one-wave item loop's bound and the
+last-wave PDL trigger test (`num_items`; a CLC loop ends at the claim sentinel `ITEM_END`, a constant), the dim-0
+extents of the [B, ...] and [B*T, ...] tensors (`host.run_time_views`: one shared symbol per extent, which the
+compiled TVM-FFI wrapper checks across the tensors) and, in `pair.SeparatePair`, the workspace regions' offsets. Every
+build choice that depends on B is made on the host from B H and the resident slots and passed in as a compile-time
+plan (`GdpStages.batch_plan`; `fused.fused_batch_plan`, `gdp.gdp_batch_plan`), which is in the compile key in place of
+B, like a tuning knob. A compile happens per distinct (dispatch row, plan), not per B:
+
+| Choice | Fused (`fused_batch_plan`) | Separate GDP (`gdp_batch_plan`) |
+|---|---|---|
+| `clc` | items > slots | items > slots (else the small-batch path) |
+| `history_before_wait` | items <= `fused_prewait_history_max_waves` x slots | items <= 2 x slots |
+| `evict_first` | `fused_state_evict_first` "always", or "waves" and 2 x slots < items <= 18 x slots | `state_evict_first` and 2 x slots < items <= 18 x slots |
+| `short_one_copy` | - | items > 2 x slots |
+| `z_l2_prefetch` | T8, `epilogue_lanes` norm, items >= `Z_L2_MIN_ITEMS` | - |
+| `unified_staging` | the unified staging and items > SMs | T < 8 and items > SMs |
+| `wide_rows` | out / diagnostic_u / z spanning >= 2^31 elements (64-bit row offsets, `ops.wide_index`) | q / v / out / diagnostic_u / z likewise |
+
+The separate conv takes B H as a run-time argument already; its B-derived configuration (`conv.resolve_config`) is in
+its key. The standalone gated norm's B-derived choices are its lanes per row (`lanes_for_rows`) and `wide_rows`.
+Materialize and `gdp_gated_rmsnorm` have no B-derived choice.
 
 The retire (`_retire_item`) ends every item in every role, padding items included: all prior waits and async
 completions observed, then named barrier 2 (or the `item_retire` mbarrier on the small-batch path). After it every
@@ -425,7 +448,7 @@ A step flushes when P >= flush_min (default 9; P <= 8 on non-flush items, P <= 8
 | Old U staged | 32 rows of `sUW` (rows >= 3P zero-filled) | 48 rows |
 | V home | SKT rows 32.. | SKT rows 48..63 (block 2 at +6,144 B) |
 | History term | history Gram (W1, TMEM cols 96..), stored to SC as FP16; H = D x SC into cols 64.. | fold F = D x K_old over K = 48, two 64-key halves into cols 64..127 |
-| Checkpoint | read only (TMA into SS, `state_full`) | S' = exp(g_last) S + F written into SS by the math drain, rounded RN or SR (`stochastic_rounding="shared_value"`, `seed`); stored per half |
+| Checkpoint | read only (TMA into SS, `state_full`) | S' = exp(g_last) S + F written into SS by the math drain, rounded RN or SR (`stochastic_rounding="shared_value"`, `rand_seed`); stored per half |
 | Checkpoint store | none | FP16: W0 TMA store per half (barrier 7 + h); BF16 / FP32: math warps from registers |
 | R | S X^T after `state_full[h]` | S' X^T after `store_ready` half h (barrier 14 + h) |
 | Projection | exp(g_last) R + H | R |
@@ -453,12 +476,12 @@ With the op's `launch_dependents` (compile-time `GdpStages.launch_dependents`), 
 items); the GDP / fused kernel also does so whenever the standalone gated norm is its dependent. Without it (default)
 the trigger is implicit at kernel end, as in the table.
 
-The op's `pdl` (default False, opt-in) decides only how its first kernel (the separate conv or the fused kernel)
-launches: with `pdl=True` as a PDL dependent of the caller's kernel, waiting as in the table; with `pdl=False` without
-PDL and without its waits (`pdl_wait=False`), so it starts after its predecessor completes. The chaining between the
-op's own kernels does not depend on it: the separate conv always triggers at entry, and the separate GDP and the
-standalone gated norm are always launched as PDL dependents of the previous op kernel, with the waits in the table.
-The caller-facing `launch_dependents` trigger applies with `pdl=True` only.
+The op's `enable_pdl` (default False, opt-in; the kernels' `pdl`) decides only how its first kernel (the separate conv
+or the fused kernel) launches: with `enable_pdl=True` as a PDL dependent of the caller's kernel, waiting as in the
+table; with `enable_pdl=False` without PDL and without its waits (`pdl_wait=False`), so it starts after its predecessor
+completes. The chaining between the op's own kernels does not depend on it: the separate conv always triggers at entry,
+and the separate GDP and the standalone gated norm are always launched as PDL dependents of the previous op kernel, with
+the waits in the table. The caller-facing `launch_dependents` trigger applies with `enable_pdl=True` only.
 
 Everything read before a wait is not written by the predecessor kernels of the layer: metadata, weights, the
 checkpoint, the history slots of the history buffers and the conv-state tap rows. The conv writes only the append slots,
@@ -472,7 +495,7 @@ head) row, or 4 lanes from `FOUR_LANES_FROM_ROWS` (98,304) rows; issue-bound (16
 from L2), so 4 lanes per row cut the per-row instructions at large row counts. It runs the epilogue's `gate` /
 normalize code and summation tree (same bytes); rows of dead tokens and padding requests are not written.
 
-`gated_rmsnorm` (op.py) runs the same arithmetic and lane layout as `GatedRmsNormKernel` over generic rows: x, z and
+`gdp_gated_rmsnorm` (op.py) runs the same arithmetic and lane layout as `GatedRmsNormKernel` over generic rows: x, z and
 out `[rows, 64 H]` views, every row normalized (no replay metadata), out of place or in place. On the op's un-normed
 output it writes the standalone placement's bytes.
 
@@ -601,22 +624,44 @@ pool slots, waves, symbols, history layouts) are in README.md.
 - `fused_v_conv_unmasked_store`: the V conv stores dead tokens' outputs unmasked into the V home.
 - `fused_u_pad_constant_copy`: T8 non-flush old-U pad rows 24..31 by a constant-false copy.
 - `fused_v_conv_32_lanes`: W1's V conv on 32 lanes x 6 channels instead of 24 lanes x 8.
-- `fused_ptxas_o2`: ptxas -O2 instead of -O3 for the fused compile (`FusedConvGdpKernel.ptxas_options`), on CuTe
-  DSL >= 4.8 only (`PTXAS_O2_MIN_DSL`; older DSLs build the -O3 kernel). The B200 and B300 tables set it in
+- `fused_ptxas_o2`: ptxas -O2 instead of -O3 for the fused compile (`FusedConvGdpKernel.ptxas_options`). The B200 and B300 tables set it in
   norm-off knob sets (`dispatch._PTXAS_O2`) and in norm-on rows of `dispatch.GATED_NORM_TABLE_SM100` / `_SM103`,
-  where a DSL 4.8 spill makes -O3 >= 1 % slower than -O2; the comment there says where and why.
-- Live-range forms, on CuTe DSL >= 4.8 only (`LIVE_RANGE_FORMS_MIN_DSL`; older DSLs build the default form whatever the
-  knob says, so their kernels do not change). DSL 4.8's NVVM keeps some values live from where they are computed to
+  where a DSL 4.8 spill makes -O3 >= 1 % slower than -O2; the comment there says where and why. In 54 B200 rows
+  (12-15) an -O3 build with the forms below (`dispatch._FORM_*`) is at most 1 % slower at every timed cell, and those
+  rows use it instead. A re-check on the final kernels (B at run time) put 4 of the earlier
+  58 removals back on -O2; T4 norm-on H6 / H10 561-640 set -O2 too (a run-time-B spill).
+- Live-range forms. DSL 4.8's NVVM keeps some values live from where they are computed to
   where they are used, which can spill at the fused kernel's 80-register cap; these forms compute them later:
   - `fused_k_ring_addr_per_store`: W0's K-ring stores form each store's 64-bit address at the store from 32-bit parts,
     instead of one 64-bit head address kept across the token loop.
-  - `fused_flush_parity_at_wait`: the math warps derive the flush barrier parity from the item cursor at each wait,
-    instead of once at the item start.
+  - Always on (no knob): the math warps derive the flush barrier parity from the item cursor at each wait, instead
+    of once at the item start (`GdpStages.flush_parity_at_wait`).
   - `fused_v_addr`: where the math warps select the item's V home (flush or non-flush buffer): `item_start` (default),
     `warp_uniform` (at the item start, marked warp-uniform so ptxas keeps it in a uniform register) or `solve` (at the
     solve, from the history length).
   - `fused_v_weights_wait_late`: W1's V conv waits for its weight copy after the V-full barrier and its first state-row
     load, so the conv-state tap loads issue before that wait.
+  - `fused_kq_conv_tap_major` (1, 2, 4 or 8; default 1): the K / Q conv's eight per-channel 4-tap FMA chains are
+    emitted tap-major in groups of this many channels (`conv_math.conv_taps`), with the same FMAs and outputs. ptxas
+    -O3 keeps channel-major chains one after another, so every FHFMA waits on the one before it; -O2 interleaves
+    them. 1 is the channel-major kernel unchanged.
+  - `fused_math_single_item`: on a non-CLC grid of one item per CTA, the math warps exit after their item with a
+    constant cursor instead of reading the next one. ptxas -O3 then folds the math loop and keeps the global-memory
+    descriptor in a uniform register (otherwise it can sit in R, with an R2UR before each global access).
+  - `fused_conv_row_mask`: for a power-of-two conv-state ring (R_c), the tap and output rows wrap with `& (R_c - 1)`
+    instead of a conditional subtract.
+  - `fused_conv_defer_wrap` (banked rings, R_c not a power of two or the row mask off): the oldest tap row is
+    `replay_pos mod R_c` (unsigned) and x_0's row stays unwrapped (up to R_c + 2); each later tap / store row is wrapped
+    by one conditional subtract where its address is formed. Same addresses and outputs.
+  - `fused_checkpoint_split`: with W0 pre-wait history, W0 issues the first item's old K before the initial CTA
+    barrier and its checkpoint TMA after it (still before the PDL wait). Same loads and outputs.
+  - `fused_kq_conv_rolled_partial`: the K / Q conv's partial-window token loop (valid_len < T, next to the unmasked
+    full-window loop) is rolled. Same outputs.
+  - `fused_math_refresh_tid`: the math warps re-read the thread index after the SX-ready arrival instead of keeping
+    tid / lane live across the K / Q conv. Same outputs.
+  - No knob: at T4 with the row mask on a CLC grid with W0 pre-wait history, W0 issues the first item's old K before the
+    initial CTA barrier and its checkpoint TMA after it (still before the PDL wait), which keeps the global descriptor
+    uniform under ptxas -O3.
 
 ### Separate conv flags (`conv.run_conv` keywords, `dispatch._CONV_*`)
 

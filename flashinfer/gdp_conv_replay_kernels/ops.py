@@ -96,12 +96,15 @@ def gmem_scalar(dtype, address, align):
                             cute.make_layout(1))
 
 
-def wide_index(tensor, index):
+def wide_index(tensor, index, wide=None):
     """`index` as the leading coordinate of a batch tensor (its row), so that the element offsets of the tensor's
-    sub-views and crd2idx are 64-bit when they can reach 2^31: Int64 if the tensor's static layout spans >= 2^31
-    elements (cosize; batch shapes are part of every compile key), else `index` as given. Smaller batches keep Int32
-    offsets, which cannot overflow and give shorter address math. Pool tensors (run-time slot count) use pool_slot."""
-    return Int64(index) if cute.cosize(tensor.layout) >= 2 ** 31 else index
+    sub-views and crd2idx are 64-bit when they can reach 2^31: Int64 if the tensor spans >= 2^31 elements, else `index`
+    as given. Smaller batches keep Int32 offsets, which cannot overflow and give shorter address math. wide: the
+    host's choice (compile-time; host.wide_rows) for a tensor whose batch extent is a run-time value; None takes it from
+    the tensor's static layout (cosize). Pool tensors (run-time slot count) use pool_slot."""
+    if wide is None:
+        wide = cute.cosize(tensor.layout) >= 2 ** 31
+    return Int64(index) if wide else index
 
 
 def pool_slot(tensor, slot):

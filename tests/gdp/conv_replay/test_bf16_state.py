@@ -79,7 +79,7 @@ def test_bf16_step_matches_reference(tokens, batch, heads, fused):
         ).fused
     )
     out = run32(
-        step, bufs, fused=fused, stochastic_rounding=None, zero_inactive_out=True
+        step, bufs, fused=fused, stochastic_rounding="none", zero_inactive_out=True
     )
     errs = compare(step, bufs, out, ref, zero_rows=True, tol=TOL16)
     print(
@@ -140,7 +140,7 @@ def _fp32_fold(step, start, split):
 )
 def test_bf16_roundingbits(tokens, batch, fused):
     """The flushed BF16 checkpoint is the reference fold (each w_j u_j cast once to FP16, FP32 accumulation, decay x S
-    + F in FP32: _fp32_fold(split=False)) rounded: to nearest (stochastic_rounding=None), or stochastically with the
+    + F in FP32: _fp32_fold(split=False)) rounded: to nearest (stochastic_rounding="none"), or stochastically with the
     step's 32 seed bits (cvt.rs.bf16x2.f32). Round to nearest differs from the FP32 hi / lo fold's rounding in some
     values (the BF16 fold has no lo pass)."""
     step = make_step(tokens, batch, seed=9300 + tokens + batch, flush_share=0.6)
@@ -152,7 +152,10 @@ def test_bf16_roundingbits(tokens, batch, fused):
     for sr in (False, True):
         bufs = dict(step.mutable(), state=start.clone())
         run32(
-            step, bufs, fused=fused, stochastic_rounding="shared_value" if sr else None
+            step,
+            bufs,
+            fused=fused,
+            stochastic_rounding="shared_value" if sr else "none",
         )
         got = bits(bufs["state"])[flushed]
         want = _sr_bf16(v32, step.seed.item()) if sr else bits(v32.bfloat16())
@@ -190,9 +193,11 @@ def test_bf16_nonflush_matches_fp16_bytes(tokens, batch, fused):
     b16 = dict(step.mutable(), state=values.half())
     bb = dict(step.mutable(), state=values.clone())
     o16 = run32(
-        step, b16, fused=fused, stochastic_rounding=None, zero_inactive_out=True
+        step, b16, fused=fused, stochastic_rounding="none", zero_inactive_out=True
     )
-    ob = run32(step, bb, fused=fused, stochastic_rounding=None, zero_inactive_out=True)
+    ob = run32(
+        step, bb, fused=fused, stochastic_rounding="none", zero_inactive_out=True
+    )
     assert torch.equal(bits(o16), bits(ob))
     for name in ("k_hist", "u_hist", "g_hist", "conv_state"):
         assert torch.equal(bits(b16[name]), bits(bb[name])), name
@@ -207,7 +212,7 @@ def test_bf16_tokens_switch():
         torch.bfloat16,
         seed=9600,
         tol=TOL16,
-        stochastic_rounding=None,
+        stochastic_rounding="none",
         fused=None,
         zero_inactive_out=True,
     )
@@ -228,7 +233,7 @@ def test_bf16_graph_replay(fused):
         gdp_kernels.gdp_conv_replay(
             *step.args(bufs),
             scale=128**-0.5,
-            pdl=True,
+            enable_pdl=True,
             out=out,
             hist_layout="canonical",
             fused=fused,

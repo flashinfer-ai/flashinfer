@@ -15,24 +15,39 @@ from .conv_math import C_HEAD, DK, DV, WIDTH
 # loads, EVICT_FIRST) by items / resident slots.
 SLOTS_PER_SM = 4
 
-# stochastic_rounding modes of gdp_conv_replay and gdp_conv_replay_materialize (None = "none").
+# stochastic_rounding modes of gdp_conv_replay and gdp_conv_replay_materialize. None (the default) follows rand_seed:
+# "shared_value" with a rand_seed, round to nearest without one.
 STOCHASTIC_ROUNDING_MODES = ("shared_value", "none")
-_SR_SCHEME = ("shared_value: one 32-bit random value per step shared by every element, from `seed`; Philox is not "
-              "supported")
+_SR_SCHEME = ("shared_value: one 32-bit random value per step shared by every element, from `rand_seed`; Philox is "
+              "not supported")
 
 
-def stochastic_rounding_enabled(mode):
-    """The kernels' stochastic-rounding flag for a stochastic_rounding mode: "shared_value" -> True, None / "none" ->
-    False. Any other value raises (TypeError if not a str or None, ValueError for an unknown string)."""
+def stochastic_rounding_enabled(mode, rand_seed=None):
+    """The kernels' stochastic-rounding flag for a stochastic_rounding mode and rand_seed (before the state dtype is
+    known): None -> rand_seed is not None, "shared_value" -> True, "none" -> False. Any other mode raises (TypeError
+    if not a str or None, ValueError for an unknown string). check_rand_seed then requires a rand_seed for the True
+    flag with an FP16 / BF16 state."""
     if mode is None:
-        return False
+        return rand_seed is not None
     if not isinstance(mode, str):
         raise TypeError(f"stochastic_rounding must be a str or None, got {type(mode).__name__} {mode!r}; supported: "
-                        f"\"shared_value\", \"none\" or None ({_SR_SCHEME})")
+                        f"None (follow rand_seed), \"shared_value\" or \"none\" ({_SR_SCHEME})")
     if mode not in STOCHASTIC_ROUNDING_MODES:
-        raise ValueError(f"stochastic_rounding={mode!r} is not supported; supported: \"shared_value\", \"none\" or "
-                         f"None ({_SR_SCHEME})")
+        raise ValueError(f"stochastic_rounding={mode!r} is not supported; supported: None (follow rand_seed), "
+                         f"\"shared_value\" or \"none\" ({_SR_SCHEME})")
     return mode == "shared_value"
+
+
+def check_rand_seed(stochastic, rand_seed, state_dtype_name):
+    """The effective stochastic-rounding flag: False for an FP32 state (never rounded); with an FP16 / BF16 state a
+    stochastic mode needs rand_seed (ValueError: stochastic_rounding="shared_value" without rand_seed)."""
+    if state_dtype_name == "float32":
+        return False
+    if stochastic and rand_seed is None:
+        raise ValueError("stochastic_rounding=\"shared_value\" with an FP16 / BF16 state needs rand_seed (a CUDA int64 "
+                         "[1] tensor with a fresh value per step); pass rand_seed, or stochastic_rounding=None / "
+                         "\"none\" to round to nearest")
+    return bool(stochastic)
 
 
 def finite_float(value):
@@ -47,20 +62,35 @@ def finite_float(value):
     return v if abs(v) < float("inf") else None
 
 
-def check_g_clamp(g_clamp):
-    """gdp_conv_replay's g_clamp as the kernels' compile-time float: None (no clamp), or a c in FP32's normal range
-    [2^-126, FP32 max] (int or float) -> float(c), applied in FP32. A bool or any other type raises TypeError; NaN, inf,
-    c <= 0, c below 2^-126 (sub-normal in FP32) and c above FP32's range (an int too large for a float included) raise
-    ValueError."""
-    if g_clamp is None:
+_FP32_MIN_NORMAL, _FP32_MAX = float.fromhex("0x1p-126"), float.fromhex("0x1.fffffep+127")
+
+
+def check_lower_bound(lower_bound):
+    """gdp_conv_replay's lower_bound L (cake_gated_delta_product_mtp's convention: log_alpha = max(log_alpha, L)) as
+    the kernels' compile-time clamp c = -L: None or -inf (no bound) -> None, a negative L with -L in FP32's normal
+    range [2^-126, FP32 max] (int or float) -> float(-L), applied in FP32. A bool or any other type raises TypeError;
+    NaN, +inf, L >= 0, -L below 2^-126 (sub-normal in FP32) and -L above FP32's range raise ValueError."""
+    if lower_bound is None:
         return None
-    if isinstance(g_clamp, bool) or not isinstance(g_clamp, (int, float)):
-        raise TypeError(f"g_clamp must be None or a positive finite float, got {type(g_clamp).__name__} {g_clamp!r}")
-    c = finite_float(g_clamp)
-    if c is None or not (float.fromhex("0x1p-126") <= c <= float.fromhex("0x1.fffffep+127")):  # FP32 normal range
-        raise ValueError(f"g_clamp must be None or a positive finite float in FP32's normal range [2^-126, FP32 max] "
-                         f"(g = max(g, -g_clamp)), got {g_clamp!r}")
-    return c
+    if isinstance(lower_bound, bool) or not isinstance(lower_bound, (int, float)):
+        raise TypeError(f"lower_bound must be None or a negative float, got {type(lower_bound).__name__} "
+                        f"{lower_bound!r}")
+    if isinstance(lower_bound, float) and lower_bound == float("-inf"):
+        return None
+    v = finite_float(lower_bound)
+    if v is None or not _FP32_MIN_NORMAL <= -v <= _FP32_MAX:
+        raise ValueError(f"lower_bound must be None, -inf or a negative float with -lower_bound in FP32's normal range "
+                         f"[2^-126, FP32 max] (log_alpha = max(log_alpha, lower_bound)), got {lower_bound!r}")
+    return -v
+
+
+def check_flush_min(flush_min):
+    """flush_min must be an int (not a bool): the kernels compare hist_len >= flush_min as integers, so 8.5 would run
+    as 8 while the caller's tracker commit (hist_len >= 8.5) would not flush. TypeError otherwise (the range is checked
+    with the shapes)."""
+    if isinstance(flush_min, bool) or not isinstance(flush_min, int):
+        raise TypeError(f"flush_min must be an int (not a bool), got {type(flush_min).__name__} {flush_min!r}")
+    return flush_min
 
 
 def resident_slots(device):
@@ -139,30 +169,64 @@ def one_slot_dense(tensor):
     return tensor
 
 
-def layout_key(tensor, pool=False):
-    """A tensor's part of a compile key: shape and strides; for a pool tensor (conv_state, state, k_ring, u_ring,
-    g_ring) the shape without dim 0, the slot count being a run-time extent of the compiled code (pool_ffi_view)."""
-    return (tuple(tensor.shape[1:]) if pool else tuple(tensor.shape)), tuple(tensor.stride())
+def layout_key(tensor, run_time_rows=False):
+    """A tensor's part of a compile key: shape and strides; with run_time_rows (a pool tensor: conv_state, state,
+    k_ring, u_ring, g_ring; or a batch tensor: [B, ...] / [B*T, ...]) the shape without dim 0, which is a run-time
+    extent of the compiled code (run_time_views)."""
+    return (tuple(tensor.shape[1:]) if run_time_rows else tuple(tensor.shape)), tuple(tensor.stride())
+
+
+def run_time_view(tensor, extent, assumed_align=16):
+    """The compile-time view of `tensor` for a TVM-FFI build with dim 0 the run-time extent `extent` (a
+    cute.sym_int32 or sym_int64), every stride and the inner dims static. The compiled wrapper binds a symbol from the first tensor
+    that has it and checks every other tensor with the same symbol against it, plus the inner shape and every stride;
+    TMA descriptors take the extent at launch."""
+    from cutlass.cute.runtime import from_dlpack, make_fake_tensor
+    dtype = from_dlpack(tensor, assumed_align=assumed_align).element_type
+    return make_fake_tensor(dtype, (extent,) + tuple(int(n) for n in tensor.shape[1:]),
+                            tuple(int(st) for st in tensor.stride()), assumed_align=assumed_align)
 
 
 def pool_ffi_view(tensor):
-    """The compile-time view of a pool tensor for a TVM-FFI build: dim 0 (the slot count) a run-time extent
-    (sym_int32), every stride (the slot stride included) and the inner dims static, 16-B assumed alignment. The
-    compiled wrapper checks the inner shape and every stride of each call's tensor; TMA descriptors take the
-    extent at launch."""
+    """The compile-time view of a pool tensor for a TVM-FFI build: dim 0 (the slot count) a run-time extent of its own
+    (run_time_view), 16-B assumed alignment."""
     import cutlass.cute as cute
-    from cutlass.cute.runtime import from_dlpack, make_fake_tensor
-    dtype = from_dlpack(tensor, assumed_align=16).element_type
-    return make_fake_tensor(dtype, (cute.sym_int32(),) + tuple(int(n) for n in tensor.shape[1:]),
-                            tuple(int(st) for st in tensor.stride()), assumed_align=16)
+    return run_time_view(tensor, cute.sym_int32())
 
 
-def ffi_views_pool(tensors, pool_indices):
-    """ffi_views with the tensors at `pool_indices` as pool_ffi_view."""
-    views = ffi_views(tensors)
-    for i in pool_indices:
-        views[i] = pool_ffi_view(tensors[i])
+def run_time_views(tensors, dims, aligns=None):
+    """The compile-time views of `tensors` for a TVM-FFI build: dims[i] None = static (ffi_views), "pool" = a slot
+    count of its own (pool_ffi_view), any other value = a dim-0 extent shared by every tensor with that value (e.g.
+    "B" for the [B, ...] tensors, "rows" for the [B*T, ...] ones), so the compiled wrapper checks they agree;
+    "workspace" (a byte count, >= 2^31 at large B) is a 64-bit symbol, the others 32-bit. aligns: the assumed
+    alignment per tensor (default 16 B)."""
+    import cutlass.cute as cute
+    from cutlass.cute.runtime import from_dlpack
+    symbols = {}
+    views = []
+    for i, (t, dim) in enumerate(zip(tensors, dims, strict=True)):
+        align = 16 if aligns is None else aligns[i]
+        if dim is None:
+            views.append(from_dlpack(t, assumed_align=align, enable_tvm_ffi=True))
+        else:
+            extent = cute.sym_int32() if dim == "pool" else symbols.setdefault(
+                dim, cute.sym_int64() if dim == "workspace" else cute.sym_int32())
+            views.append(run_time_view(t, extent, align))
     return views
+
+
+def spans_wide(tensor):
+    """True when `tensor`'s layout spans >= 2^31 elements (its cosize: 1 + the largest element offset), the bound of
+    ops.wide_index's Int32 row offsets."""
+    if any(int(n) == 0 for n in tensor.shape):
+        return False
+    return 1 + sum((int(n) - 1) * abs(int(st)) for n, st in zip(tensor.shape, tensor.stride())) >= 2 ** 31
+
+
+def wide_rows(**tensors):
+    """The names (sorted tuple) of the given batch tensors that span >= 2^31 elements (spans_wide; None = absent): a
+    B-derived build choice (ops.wide_index), part of a batch plan."""
+    return tuple(sorted(name for name, t in tensors.items() if t is not None and spans_wide(t)))
 
 
 def check_conv_inputs(x, conv_weight, conv_state, tokens, heads):
@@ -199,6 +263,7 @@ def check_gdp_tensors(batch_size, heads, state, state_indices, out, diagnostic_u
     # flush_min + T, so flush_min <= 9 keeps it within the rings' 8 + T history slots, and flush_min + T - 1 <= 16
     # within the 16 history entries the kernels handle.
     ring_slots = k_ring.shape[2]
+    flush_min = check_flush_min(flush_min)
     if out.shape[1] != tokens or out.shape[3] != DV or ring_slots < 8 + 2 * tokens or not 1 <= flush_min <= 9 \
             or flush_min + tokens - 1 > 16:
         raise ValueError(f"requires out [B, T, H, {DV}], R >= 8 + 2T = {8 + 2 * tokens} (got {ring_slots}), "

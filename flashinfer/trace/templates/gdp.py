@@ -422,9 +422,10 @@ def _gdp_conv_replay_init(
     """Build inputs for ``flashinfer.gdp_conv_replay_decode.gdp_conv_replay``.
 
     One step of B requests with T = seq_len draft tokens each, H heads. The in_proj rows hold x (the 704*H conv
-    channels, then unused columns up to x_width) then the 4*H gate logits (b, a); requests use pool slots 0..B-1
-    with history lengths below the flush threshold, random positions and (banked) banks. hist_slots is S per bank
-    (banked) or R (canonical).
+    channels, then unused columns up to x_width) then the 4*H gate logits (b, a), which start at a 16-B aligned
+    column; the row pitch is rounded up to 16 B, so any x_width gives the op 16-B aligned rows. Requests use pool
+    slots 0..B-1 with history lengths below the flush threshold, random positions and (banked) banks. hist_slots is
+    S per bank (banked) or R (canonical). rand_seed is set, so FP16 state is stored with stochastic rounding.
     """
     del num_tokens
     torch.manual_seed(seed)
@@ -433,11 +434,13 @@ def _gdp_conv_replay_init(
     lines = max(conv_lines, B)
     conv_dim = 704 * H
     width = max(x_width, conv_dim)
+    ab_offset = -(-width // 8) * 8  # BF16 columns: 16-B aligned gate logits
+    pitch = -(-(ab_offset + 4 * H) // 8) * 8  # 16-B aligned rows
 
     def rand(*shape, dtype, s=1.0):
         return (s * torch.randn(*shape, device=device)).to(dtype)
 
-    proj = rand(B * T, width + 4 * H, dtype=torch.bfloat16, s=0.5)
+    proj = rand(B * T, pitch, dtype=torch.bfloat16, s=0.5)
     banked = hist_layout == "banked"
     slots = (pool, H, 2, hist_slots) if banked else (pool, H, hist_slots)
     if banked:
@@ -453,7 +456,7 @@ def _gdp_conv_replay_init(
     ).contiguous()
     inputs = {
         "x": proj[:, :width],
-        "ab": proj[:, width:],
+        "ab": proj[:, ab_offset : ab_offset + 4 * H],
         "conv_weight": rand(conv_dim, 4, dtype=torch.bfloat16, s=0.5),
         "conv_state": rand(lines, conv_rows, conv_dim, dtype=torch.bfloat16, s=0.5),
         "conv_state_indices": torch.arange(B, dtype=torch.int32, device=device),
@@ -466,7 +469,7 @@ def _gdp_conv_replay_init(
         "ring_start": ring_start,
         "hist_len": torch.randint(0, 9, (B,), dtype=torch.int32, device=device),
         "valid_len": torch.randint(1, T + 1, (B,), dtype=torch.int32, device=device),
-        "seed": torch.randint(0, 2**31, (1,), dtype=torch.int64, device=device),
+        "rand_seed": torch.randint(0, 2**31, (1,), dtype=torch.int64, device=device),
         "scale": 128**-0.5,
         "hist_layout": hist_layout,
     }
@@ -702,16 +705,25 @@ def _gdp_conv_replay_template(hist_layout: str, state_key: str) -> TraceTemplate
         "valid_len": Tensor(
             ["batch_size"], description="int32 valid draft tokens n (<= T)."
         ),
-        "seed": Tensor(["one"], description="int64 stochastic-rounding seed."),
+        "rand_seed": Tensor(
+            ["one"],
+            optional=True,
+            description=(
+                "int64 stochastic-rounding seed; given: FP16 / BF16 state is stored with "
+                "shared-value stochastic rounding, None: round to nearest."
+            ),
+        ),
         "scale": Scalar("float32", description="Q scale."),
         "flush_min": Scalar("int32", optional=True),
         "stochastic_rounding": Scalar(
-            "string", optional=True, description='"shared_value", "none" or None.'
+            "string",
+            optional=True,
+            description='None (follow rand_seed), "shared_value" (needs rand_seed) or "none".',
         ),
         "zero_inactive_out": Scalar("bool", optional=True),
         "fused": Scalar("bool", optional=True),
         "silu": Scalar("string", optional=True, description='"tanh" or "ex2rcp".'),
-        "pdl": Scalar("bool", optional=True),
+        "enable_pdl": Scalar("bool", optional=True),
         "hist_layout": Scalar("string", optional=True, description=f"{hist_layout!r}."),
         "null_block_id": Scalar("int32", optional=True),
         "gated_norm_z": Tensor(
@@ -737,8 +749,10 @@ def _gdp_conv_replay_template(hist_layout: str, state_key: str) -> TraceTemplate
         ),
         "gated_norm_placement": Scalar("string", optional=True),
         "launch_dependents": Scalar("bool", optional=True),
-        "g_clamp": Scalar(
-            "float32", optional=True, description="Decay clamp c (FP32)."
+        "lower_bound": Scalar(
+            "float32",
+            optional=True,
+            description="Log-decay floor (< 0): log_alpha = max(log_alpha, lower_bound).",
         ),
     }
     if banked:
@@ -931,7 +945,7 @@ def _gdp_gated_rmsnorm_canonical(namespace):
 
 
 class _GatedRmsNormTraceTemplate(TraceTemplate):
-    """gated_rmsnorm's schema in the rank of the API's result; x / z / out of another rank are recorded (and handed
+    """gdp_gated_rmsnorm's schema in the rank of the API's result; x / z / out of another rank are recorded (and handed
     to a replacement) as views in that rank."""
 
     def canonical_inputs(self, namespace):

@@ -3,7 +3,7 @@
   "description": "The GDP layer's gated RMSNorm per 64-wide head (gdp_conv_replay's gated_norm for rows outside the op): y = silu(z) x, out = y / sqrt(mean(y^2) + eps) weight; the result as [num_tokens, hidden_size]. The API takes x, z and out each in either form and returns out's form (x's without out); this definition records x and z as views in the result's form.",
   "op_type": "gated_rmsnorm",
   "tags": [
-    "fi_api:flashinfer.gdp_conv_replay_decode.gated_rmsnorm",
+    "fi_api:flashinfer.gdp_conv_replay_decode.gdp_gated_rmsnorm",
     "status:verified",
     "fused"
   ],

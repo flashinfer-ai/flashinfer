@@ -125,8 +125,31 @@ _FUSED_NOHIST_LATENCY = _FUSED_EARLY_NOHIST | _FUSED_LATENCY_STACK
 # Single-knob modifiers: KQ_UNROLL = the K / Q conv token loop fully unrolled, KQ_PINGPONG_OFF = K / Q ping-pong off.
 _KQ_UNROLL = dict(fused_kq_conv_unroll=True)
 _KQ_PINGPONG_OFF = dict(fused_kq_conv_pingpong=False)
-# PTXAS_O2 = the fused compile with ptxas -O2 on CuTe DSL >= 4.8 (fused_ptxas_o2; see GATED_NORM_TABLE_SM100's comment).
+# PTXAS_O2 = the fused compile with ptxas -O2 (fused_ptxas_o2; see GATED_NORM_TABLE_SM100's comment).
 _PTXAS_O2 = dict(fused_ptxas_o2=True)
+# Live-range forms of the fused kernel: K = fused_k_ring_addr_per_store, fused_v_addr solve / warp_uniform (S / U),
+# WL = fused_v_weights_wait_late. On in the rows where the 4.8 retune (B200, protocol A, 12-14 / 12-15) measured them
+# faster at both ends of the row and slower nowhere in it. (The flush-parity form P is always on: no knob.)
+_FORM_KU = dict(fused_k_ring_addr_per_store=True, fused_v_addr="warp_uniform")
+_FORM_KS = dict(fused_k_ring_addr_per_store=True, fused_v_addr="solve")
+_FORM_WL = dict(fused_v_weights_wait_late=True)
+# The same forms switched back off, for gated-norm rows (knob_delta) whose norm-off row has them on.
+_FORM_OFF_KS = dict(fused_k_ring_addr_per_store=False, fused_v_addr="item_start")
+# -O3 source forms that replace fused_ptxas_o2 in some B200 rows (DSL 4.8, 12-15; GATED_NORM_TABLE_SM100's comment).
+# Names: K = fused_k_ring_addr_per_store; U / S = fused_v_addr warp_uniform / solve; G2 = fused_kq_conv_tap_major
+# 2; SA = fused_math_single_item; DW = fused_conv_defer_wrap; CS = fused_checkpoint_split; RT =
+# fused_math_refresh_tid; PW2 = fused_prewait_history_max_waves 2; RP = fused_kq_conv_rolled_partial; QM =
+# fused_conv_row_mask with fused_kq_conv_unmasked_full_window off.
+_FORM_K = dict(fused_k_ring_addr_per_store=True)
+_FORM_QM = dict(fused_conv_row_mask=True, fused_kq_conv_unmasked_full_window=False)
+_FORM_KSG2SAQM = _FORM_KS | dict(fused_kq_conv_tap_major=2, fused_math_single_item=True) | _FORM_QM
+_FORM_KUSADW = _FORM_KU | dict(fused_math_single_item=True, fused_conv_defer_wrap=True)
+_FORM_KSSADW = _FORM_KS | dict(fused_math_single_item=True, fused_conv_defer_wrap=True)
+_FORM_KSG2DWRT = dict(fused_k_ring_addr_per_store=True, fused_v_addr="solve", fused_kq_conv_tap_major=2,
+                      fused_conv_defer_wrap=True, fused_math_refresh_tid=True)
+_FORM_KUG2DWCSRP = dict(fused_k_ring_addr_per_store=True, fused_v_addr="warp_uniform", fused_kq_conv_tap_major=2,
+                        fused_conv_defer_wrap=True, fused_checkpoint_split=True, fused_kq_conv_rolled_partial=True)
+_FORM_USADW = dict(fused_v_addr="warp_uniform", fused_math_single_item=True, fused_conv_defer_wrap=True)
 
 # ======================================================================================================== B200
 # B200 (sm_100): separate rows shared by every H (B * H <= max_items).
@@ -460,7 +483,7 @@ _B200_FUSED_KNOBS = {
          | dict(fused_unified_history_staging=False, fused_v_conv_32_lanes=False)),
         (561, 580, _FUSED_NOHIST_BRANCHLESS_LATENCY),
         (581, 680, _FUSED_EARLY | _FUSED_BRANCHLESS_INV
-         | dict(fused_k_ring_store_after_inverse=True, fused_unified_history_staging=False)),
+         | dict(fused_k_ring_store_after_inverse=True, fused_unified_history_staging=False) | _FORM_WL),
         (681, 720, _FUSED_EARLY_NOHIST_MATHTAB | _FUSED_BRANCHLESS_INV | _FUSED_LATENCY_STACK | _KQ_UNROLL
          | _KQ_PINGPONG_OFF | dict(fused_state_evict_first="waves", fused_next_item_tap_l2_prefetch=False)),
         (721, 960, _FUSED_NOHIST_BRANCHLESS_LATENCY | _KQ_UNROLL | _KQ_PINGPONG_OFF
@@ -486,7 +509,7 @@ _B200_FUSED_KNOBS = {
                 fused_v_conv_32_lanes=False)),
     ),
     6: (
-        (1, 160, _FUSED_NOHIST_BRANCHLESS_LATENCY | _KQ_PINGPONG_OFF),
+        (1, 160, _FUSED_NOHIST_BRANCHLESS_LATENCY | _KQ_PINGPONG_OFF | _FORM_WL),
         (161, 220, _FUSED_EARLY_NOHIST_MATHTAB | _FUSED_BRANCHLESS_INV | _FUSED_LATENCY_STACK | _KQ_UNROLL
          | _KQ_PINGPONG_OFF | dict(fused_state_evict_first="waves", fused_next_item_tap_l2_prefetch=False)),
         (221, 360, _FUSED_NOHIST_BRANCHLESS_LATENCY | _KQ_PINGPONG_OFF),
@@ -494,7 +517,7 @@ _B200_FUSED_KNOBS = {
          | _KQ_PINGPONG_OFF | dict(fused_state_evict_first="waves", fused_next_item_tap_l2_prefetch=False)),
         (401, 560, _FUSED_NOHIST_BRANCHLESS_LATENCY | _KQ_PINGPONG_OFF),
         (561, 640, _FUSED_EARLY | _FUSED_BRANCHLESS_INV | _KQ_PINGPONG_OFF
-         | dict(fused_k_ring_store_after_inverse=True, fused_unified_history_staging=False)),
+         | dict(fused_k_ring_store_after_inverse=True, fused_unified_history_staging=False) | _FORM_WL),
         (641, 5120, _FUSED_EARLY_NOHIST_MATHTAB | _FUSED_BRANCHLESS_INV | _FUSED_LATENCY_STACK | _KQ_UNROLL
          | _KQ_PINGPONG_OFF | dict(fused_state_evict_first="waves", fused_next_item_tap_l2_prefetch=False)),
         (5121, 8960, _FUSED_NOHIST_BRANCHLESS_LATENCY | _KQ_PINGPONG_OFF | dict(fused_unified_history_staging=False)),
@@ -502,12 +525,12 @@ _B200_FUSED_KNOBS = {
          | dict(fused_k_ring_store_after_inverse=False, fused_unified_history_staging=False)),
     ),
     7: (
-        (1, 40, _FUSED_NOHIST_BRANCHLESS_LATENCY | _KQ_UNROLL),
+        (1, 40, _FUSED_NOHIST_BRANCHLESS_LATENCY | _KQ_UNROLL | _FORM_KS),
         (41, 160, _FUSED_NOHIST_LATENCY),
         (161, 280, _FUSED_NOHIST_BRANCHLESS_LATENCY | _KQ_UNROLL | _KQ_PINGPONG_OFF),
         (281, 400, _FUSED_NOHIST_LATENCY | _KQ_UNROLL
-         | dict(fused_unified_history_staging=False, fused_v_conv_unmasked_store=False) | _PTXAS_O2),
-        (401, 560, _FUSED_NOHIST_BRANCHLESS_LATENCY | _KQ_UNROLL | _PTXAS_O2),
+         | dict(fused_unified_history_staging=False, fused_v_conv_unmasked_store=False) | _FORM_KUSADW),
+        (401, 560, _FUSED_NOHIST_BRANCHLESS_LATENCY | _KQ_UNROLL | _FORM_KUSADW),
         (561, 1040, _FUSED_NOHIST_LATENCY | _KQ_UNROLL
          | dict(fused_unified_history_staging=False, fused_v_conv_unmasked_store=False) | _PTXAS_O2),
         (1041, 1120, _FUSED_EARLY_HISTMATH | _FUSED_BRANCHLESS_INV | _FUSED_LATENCY_STACK | _KQ_UNROLL
@@ -520,14 +543,14 @@ _B200_FUSED_KNOBS = {
          | dict(fused_k_ring_store_after_inverse=False, fused_unified_history_staging=False,
                 fused_v_conv_32_lanes=False)),
         (2561, 8960, _FUSED_NOHIST_BRANCHLESS_LATENCY | _KQ_UNROLL | _KQ_PINGPONG_OFF
-         | dict(fused_unified_history_staging=False, fused_v_conv_32_lanes=False) | _PTXAS_O2),
+         | dict(fused_unified_history_staging=False, fused_v_conv_32_lanes=False) | _FORM_KSSADW),
         (8961, _UNBOUNDED, _FUSED_NOHIST_BRANCHLESS_LATENCY | _KQ_UNROLL | _KQ_PINGPONG_OFF
          | dict(fused_k_ring_store_after_inverse=False, fused_unified_history_staging=False,
-                fused_v_conv_32_lanes=False) | _PTXAS_O2),
+                fused_v_conv_32_lanes=False) | _FORM_KS),
     ),
     8: (
         (1, 280, _FUSED_NOHIST_BRANCHLESS_LATENCY),
-        (281, 480, _FUSED_NOHIST_LATENCY | _KQ_UNROLL | _KQ_PINGPONG_OFF | _PTXAS_O2),
+        (281, 480, _FUSED_NOHIST_LATENCY | _KQ_UNROLL | _KQ_PINGPONG_OFF | _FORM_KS),
         (481, 1160, _FUSED_NOHIST_BRANCHLESS_LATENCY),
         (1161, 2240, _FUSED_EARLY | _FUSED_BRANCHLESS_INV | _FUSED_LATENCY_STACK
          | dict(fused_v_conv_unmasked_store=False)),
@@ -599,7 +622,7 @@ _B200_FUSED_KNOBS_BY_H = {
         ),
         10: (
             (1, 40, _FUSED_EARLY_NOHIST_MATHTAB
-             | dict(fused_k_ring_store_after_inverse=True, fused_conv_weight_lane_offset=True)),
+             | dict(fused_k_ring_store_after_inverse=True, fused_conv_weight_lane_offset=True) | _FORM_WL),
             (161, 280, _FUSED_EARLY_NOHIST_MATHTAB | _FUSED_BRANCHLESS_INV | _FUSED_LATENCY_STACK
              | dict(fused_kq_conv_unmasked_full_window=True)),
             (561, 640, _FUSED_EARLY_NOHIST_MATHTAB | _FUSED_BRANCHLESS_INV | _FUSED_LATENCY_STACK
@@ -676,7 +699,7 @@ _B200_FUSED_KNOBS_BY_H = {
         ),
         10: (
             (561, 640, _FUSED_EARLY | _FUSED_BRANCHLESS_INV
-             | dict(fused_k_ring_store_after_inverse=True, fused_unified_history_staging=False) | _PTXAS_O2),
+             | dict(fused_k_ring_store_after_inverse=True, fused_unified_history_staging=False) | _FORM_QM),
             (641, 720, _FUSED_EARLY | _FUSED_BRANCHLESS_INV
              | dict(fused_k_ring_store_after_inverse=True, fused_unified_history_staging=False)),
             (1061, 1120, _FUSED_EARLY | _FUSED_BRANCHLESS_INV
@@ -750,13 +773,13 @@ _B200_FUSED_KNOBS_BY_H = {
              | dict(fused_unified_history_staging=False)),
         ),
         20: (
-            (1, 140, _FUSED_EARLY_NOHIST_MATHTAB | _FUSED_BRANCHLESS_INV | _FUSED_LATENCY_STACK),
+            (1, 140, _FUSED_EARLY_NOHIST_MATHTAB | _FUSED_BRANCHLESS_INV | _FUSED_LATENCY_STACK | _FORM_WL),
             (141, 160, _FUSED_EARLY_NOHIST_MATHTAB | _FUSED_BRANCHLESS_INV | _FUSED_LATENCY_STACK | _KQ_UNROLL
              | _KQ_PINGPONG_OFF | dict(fused_state_evict_first="waves", fused_next_item_tap_l2_prefetch=False)),
             (361, 580, _FUSED_NOHIST_BRANCHLESS_LATENCY | _KQ_PINGPONG_OFF),
         ),
         10: (
-            (1, 20, _FUSED_EARLY_NOHIST_MATHTAB | _FUSED_BRANCHLESS_INV | _FUSED_LATENCY_STACK),
+            (1, 20, _FUSED_EARLY_NOHIST_MATHTAB | _FUSED_BRANCHLESS_INV | _FUSED_LATENCY_STACK | _FORM_WL),
             (21, 140, _FUSED_EARLY_NOHIST_MATHTAB | dict(fused_first_item_early=False)),
             (141, 150, _FUSED_EARLY_NOHIST_MATHTAB | _FUSED_BRANCHLESS_INV | _FUSED_LATENCY_STACK | _KQ_UNROLL
              | _KQ_PINGPONG_OFF | dict(fused_state_evict_first="waves", fused_next_item_tap_l2_prefetch=False)),
@@ -772,50 +795,50 @@ _B200_FUSED_KNOBS_BY_H = {
         80: (
             (1, 40, _FUSED_NOHIST_LATENCY),
             (241, 560, _FUSED_NOHIST_LATENCY | _KQ_UNROLL
-             | dict(fused_unified_history_staging=False, fused_v_conv_unmasked_store=False) | _PTXAS_O2),
+             | dict(fused_unified_history_staging=False, fused_v_conv_unmasked_store=False) | _FORM_KUSADW),
             (2001, 2400, _FUSED_NOHIST_BRANCHLESS_LATENCY | _KQ_UNROLL | _KQ_PINGPONG_OFF
-             | dict(fused_next_item_tap_l2_prefetch=False) | _PTXAS_O2),
+             | dict(fused_next_item_tap_l2_prefetch=False) | _FORM_KS),
             (2561, 8960, _FUSED_NOHIST_BRANCHLESS_LATENCY | _KQ_UNROLL | _KQ_PINGPONG_OFF
              | dict(fused_k_ring_store_after_inverse=False, fused_unified_history_staging=False,
-                    fused_v_conv_32_lanes=False) | _PTXAS_O2),
+                    fused_v_conv_32_lanes=False) | _FORM_KS),
         ),
         40: (
             (1, 40, _FUSED_NOHIST_LATENCY),
             (161, 280, _FUSED_NOHIST_LATENCY | _KQ_UNROLL
-             | dict(fused_unified_history_staging=False, fused_v_conv_unmasked_store=False) | _PTXAS_O2),
+             | dict(fused_unified_history_staging=False, fused_v_conv_unmasked_store=False) | _FORM_KUSADW),
             (561, 640, _FUSED_EARLY | _FUSED_BRANCHLESS_INV | _FUSED_LATENCY_STACK | _KQ_UNROLL
              | dict(fused_v_conv_unmasked_store=False)),
             (801, 840, _FUSED_BRANCHLESS_INV | _FUSED_LATENCY_STACK | _KQ_UNROLL | dict(fused_first_item_early=True)),
             (841, 880, _FUSED_NOHIST_LATENCY | _KQ_UNROLL | _KQ_PINGPONG_OFF
-             | dict(fused_next_item_tap_l2_prefetch=False) | _PTXAS_O2),
+             | dict(fused_next_item_tap_l2_prefetch=False) | _FORM_KSSADW),
             (1001, 1160, _FUSED_EARLY_HISTMATH | _FUSED_BRANCHLESS_INV | _FUSED_LATENCY_STACK | _KQ_UNROLL
              | _KQ_PINGPONG_OFF
              | dict(fused_next_item_tap_l2_prefetch=False, fused_unified_history_staging=False,
                     fused_v_conv_32_lanes=False)),
             (1921, 2400, _FUSED_NOHIST_BRANCHLESS_LATENCY | _KQ_UNROLL | _KQ_PINGPONG_OFF
              | dict(fused_k_ring_store_after_inverse=False, fused_unified_history_staging=False,
-                    fused_v_conv_32_lanes=False) | _PTXAS_O2),
+                    fused_v_conv_32_lanes=False) | _FORM_KS),
             (5121, 8960, _FUSED_NOHIST_BRANCHLESS_LATENCY | _KQ_UNROLL | _KQ_PINGPONG_OFF
              | dict(fused_k_ring_store_after_inverse=False, fused_unified_history_staging=False,
-                    fused_v_conv_32_lanes=False) | _PTXAS_O2),
+                    fused_v_conv_32_lanes=False) | _FORM_KS),
         ),
         20: (
             (41, 160, _FUSED_NOHIST_BRANCHLESS_LATENCY | _KQ_UNROLL | _KQ_PINGPONG_OFF),
             (341, 400, _FUSED_NOHIST_BRANCHLESS_LATENCY | _KQ_UNROLL | _KQ_PINGPONG_OFF),
-            (561, 580, _FUSED_NOHIST_LATENCY | _KQ_UNROLL | dict(fused_v_conv_unmasked_store=False) | _PTXAS_O2),
+            (561, 580, _FUSED_NOHIST_LATENCY | _KQ_UNROLL | dict(fused_v_conv_unmasked_store=False) | _FORM_KSSADW),
             (1041, 1120, _FUSED_NOHIST_LATENCY | _KQ_UNROLL
              | dict(fused_unified_history_staging=False, fused_v_conv_unmasked_store=False) | _PTXAS_O2),
             (1441, 1760, _FUSED_NOHIST_BRANCHLESS_LATENCY | _KQ_UNROLL | _KQ_PINGPONG_OFF
-             | dict(fused_unified_history_staging=False, fused_v_conv_32_lanes=False) | _PTXAS_O2),
+             | dict(fused_unified_history_staging=False, fused_v_conv_32_lanes=False) | _FORM_KS),
             (2241, 2560, _FUSED_NOHIST_BRANCHLESS_LATENCY | _KQ_UNROLL | _KQ_PINGPONG_OFF
              | dict(fused_unified_history_staging=False, fused_v_conv_32_lanes=False)),
         ),
         10: (
-            (41, 80, _FUSED_NOHIST_BRANCHLESS_LATENCY | _KQ_UNROLL | _PTXAS_O2),
-            (81, 290, _FUSED_NOHIST_BRANCHLESS_LATENCY | _KQ_UNROLL | _KQ_PINGPONG_OFF),
-            (321, 400, _FUSED_NOHIST_BRANCHLESS_LATENCY | _KQ_UNROLL | _KQ_PINGPONG_OFF | _PTXAS_O2),
-            (401, 560, _FUSED_NOHIST_LATENCY | _KQ_UNROLL | dict(fused_v_conv_unmasked_store=False) | _PTXAS_O2),
-            (721, 800, _FUSED_NOHIST_BRANCHLESS_LATENCY),
+            (41, 80, _FUSED_NOHIST_BRANCHLESS_LATENCY | _KQ_UNROLL | _FORM_KUSADW),
+            (81, 290, _FUSED_NOHIST_BRANCHLESS_LATENCY | _KQ_UNROLL | _KQ_PINGPONG_OFF | _FORM_KS),
+            (321, 400, _FUSED_NOHIST_BRANCHLESS_LATENCY | _KQ_UNROLL | _KQ_PINGPONG_OFF | _FORM_KUSADW),
+            (401, 560, _FUSED_NOHIST_LATENCY | _KQ_UNROLL | dict(fused_v_conv_unmasked_store=False) | _FORM_KSSADW),
+            (721, 800, _FUSED_NOHIST_BRANCHLESS_LATENCY | _FORM_KS),
             (801, 1120, _FUSED_EARLY_HISTMATH | _FUSED_BRANCHLESS_INV | _FUSED_LATENCY_STACK | _KQ_UNROLL
              | _KQ_PINGPONG_OFF | dict(fused_unified_history_staging=False, fused_v_conv_32_lanes=False) | _PTXAS_O2),
             (2401, 2560, _FUSED_EARLY_HISTMATH | _FUSED_BRANCHLESS_INV | _FUSED_LATENCY_STACK | _KQ_PINGPONG_OFF
@@ -835,13 +858,13 @@ _B200_FUSED_KNOBS_BY_H = {
             (35841, _UNBOUNDED, _FUSED_NOHIST_BRANCHLESS_LATENCY | dict(fused_k_ring_store_after_inverse=False)),
         ),
         40: (
-            (481, 560, _FUSED_NOHIST_LATENCY | _KQ_UNROLL | _KQ_PINGPONG_OFF | _PTXAS_O2),
+            (481, 560, _FUSED_NOHIST_LATENCY | _KQ_UNROLL | _KQ_PINGPONG_OFF | _FORM_KUSADW),
             (561, 640, _FUSED_EARLY | _FUSED_BRANCHLESS_INV | _FUSED_LATENCY_STACK),
             (961, 1080, _FUSED_EARLY_NOHIST | _FUSED_BRANCHLESS_INV | _KQ_UNROLL),
             (2241, 9280, _FUSED_NOHIST_BRANCHLESS_LATENCY | dict(fused_v_conv_unmasked_store=False)),
         ),
         20: (
-            (261, 280, _FUSED_NOHIST_LATENCY | _KQ_UNROLL | _KQ_PINGPONG_OFF | _PTXAS_O2),
+            (261, 280, _FUSED_NOHIST_LATENCY | _KQ_UNROLL | _KQ_PINGPONG_OFF | _FORM_KSSADW),
             (581, 640, _FUSED_EARLY | _FUSED_BRANCHLESS_INV | _FUSED_LATENCY_STACK),
             (1121, 2240, _FUSED_EARLY_HISTMATH | _FUSED_BRANCHLESS_INV | _FUSED_LATENCY_STACK
              | dict(fused_state_evict_first="waves", fused_v_conv_unmasked_store=False)),
@@ -1408,13 +1431,33 @@ FUSED_KNOBS_LAYOUT = {
 # makes the -O3 build slower than -O2, per the B200 and B300 timing studies (B200: >= 1 % at both ends of the fused
 # range, or at one end with -O2 not slower at the others; B300: -O2 faster by >= 1 % and >= 2 SE at both ends of the
 # knob set's B range, or at one end with -O2 not slower at the other): in the norm-off knob sets marked _PTXAS_O2
-# (sm_100: T4, T7, T8; sm_103: T4, T5, T7, T8) and in the norm-on rows below whose knob delta sets it (sm_100: T5, T7,
-# T8; sm_103: T4, T7). Norm-on rows give fused_ptxas_o2 False where the study found no such win (or did not time the
+# (sm_100: T7; sm_103: T4, T5, T7, T8) and in the norm-on rows below whose knob delta sets it (sm_100: T4, T5, T7;
+# sm_103: T4, T7). Norm-on rows give fused_ptxas_o2 False where the study found no such win (or did not time the
 # norm-on knob set) at items whose norm-off knob set has it on.
+# sm_100, 12-15 (DSL 4.8, flush parity always on): 54 rows dropped fused_ptxas_o2 for an -O3 source form (pairwise
+# protocol-A timing, base + one arm, 12 seed sets: the form at most 1 % slower than -O2 at every timed cell of the row,
+# rows within 0.5-1 % confirmed by a second run). K: T5 on H80 641-880; KS: T7 off shared 8961+, T7 off H20 1441-1760,
+# T7 off H40 1921-2400, T7 off H40 5121-8960, T7 on H20 3521+, T7 on H40 5121+, T7 on H80 5121+, T7 off H80 2001-2400,
+# T5 on H40 1281-4480, T5 on H80 1281-1760, T7 on H20 1601-1760, T7 on H80 1601-1680, T7 on H80 161-240; KSG2SAQM: T5 on
+# H40 721-760; KSSADW: T7 off H10 401-560, T7 off H40 841-880, T7 off shared 2561-8960, T7 on H6 321-400, T7 on H10
+# 401-560, T7 off H20 561-580, T8 off H20 261-280, T5 on H10 241-640, T7 on H10 81-320; KU: T7 on H80 1681-1760; KUSADW:
+# T7 off H80 241-560, T7 off shared 281-400, T7 off shared 401-560, T7 on H6 193-320, T7 on H10 321-400, T7 on H10
+# 1201-1280, T7 on H10 1521-1600, T7 on H10 1681-1760, T7 on H20 41-60, T7 on H40 1-200, T7 on H40 201-240, T7 on H40
+# 1241-1280, T7 on H80 1201-1600, T7 off H10 41-80, T7 off H10 321-400, T7 off H40 161-280, T8 off H40 481-560, T7 on H6
+# 41-48, T7 on H6 49-80, T7 on H6 81-186, T7 on H6 187-192, T7 on H10 71-80, T7 on H80 1-160; QM: T4 off H10 561-640;
+# _FORM_KIS2DHRW: T7 on H6 721-800; _FORM_KSS2DHRW: T8 on H40 961-1080, T8 on H80 1041-1120; _FORM_KWS1DHRW: T7 on H20
+# 61-80; _FORM_KWS2DHRWQ: T7 on H10 561-640. The other -O2 rows keep it (their best -O3 form was more than 1 % slower at
+# a timed cell).
+# Rechecked 12-15 with B at run time (the final kernels; both ends of each row changed since the pushed tables, DSL 4.8
+# and 4.9, vs the pushed plan and the -O2 plan): back on -O2 (the -O3 form > 1 % slower at an end): T7 on H6 7-12,
+# 13-40, 1489-2560; T7 on H10 11-20, 21-30, 31-40; T7 on H20 1121-1280. Back to the pushed knob set (the new forms
+# > 0.5 % slower at an end): T5 on H40 481-600, T7 on H20 1-20, T8 off H20 581-640, T8 on H6 401-720, T8 on H10 401-560,
+# T8 on H20 621-640, T8 on H40 121-160, T8 on H80 481-1040.
+# T4 on H6 / H10 561-640 now set -O2 (their norm-off row dropped it for the QM form): with B at run time the
+# norm-on -O3 build spills (STL 3 / LDL 2) and -O2 times faster (4.8: 4.8 % at B64 H10 and B106 H6, 2.1 % at B94 H6).
 # Why fused_ptxas_o2: we tuned these tables against CuTe DSL 4.6. On 4.8 some cells got slower because of new
 # register spills in the fused kernel. Compiling it with ptxas -O2 removes those spills and recovers the time at
-# these cells, but it is slower elsewhere and on 4.6, so it is on only here, and only with DSL >= 4.8. A stopgap
-# until we optimize directly against 4.8.
+# these cells, but it is slower elsewhere, so it is on only here. A stopgap until we optimize directly against 4.8.
 # sm_100 (B200).
 GATED_NORM_TABLE_SM100 = {
     1: {
@@ -1465,7 +1508,8 @@ GATED_NORM_TABLE_SM100 = {
     },
     2: {
         6: (
-            (1, 144, 'epilogue_smem_rows', 'epilogue_smem_rows', None, {'fused_first_item_early': False}, None),
+            (1, 144, 'epilogue_smem_rows', 'epilogue_smem_rows', None,
+             {'fused_first_item_early': False, 'fused_v_weights_wait_late': False}, None),
             (145, 1248, 'epilogue_smem_rows', 'epilogue_smem_rows', None, None, None),
             (1249, 1344, 'epilogue_smem_rows', 'epilogue_smem_rows', None, {'fused_next_item_tap_l2_prefetch': False},
              None),
@@ -1487,7 +1531,8 @@ GATED_NORM_TABLE_SM100 = {
             (4321, _UNBOUNDED, 'standalone', 'epilogue_smem_rows', None, None, None),
         ),
         20: (
-            (1, 80, 'epilogue_smem_rows', 'epilogue_smem_rows', None, {'fused_first_item_early': False}, None),
+            (1, 80, 'epilogue_smem_rows', 'epilogue_smem_rows', None,
+             {'fused_first_item_early': False} | _FORM_WL, None),
             (81, 2880, 'epilogue_smem_rows', 'epilogue_smem_rows', None, None, None),
             (2881, 4640, 'epilogue_smem_rows', 'epilogue_smem_rows', False, None,
              {'conv': {'codegen_options': ('hoisted_path', 'unsigned_ring_mod', 'incremental_row_addr')}}),
@@ -1611,7 +1656,8 @@ GATED_NORM_TABLE_SM100 = {
             (145, 384, 'epilogue_lanes', 'epilogue_lanes', None, None, None),
             (385, 528, 'epilogue_smem_rows', 'epilogue_lanes', None, {'fused_state_evict_first': 'always'}, None),
             (529, 560, 'epilogue_smem_rows', 'epilogue_lanes', None, None, None),
-            (561, 640, 'epilogue_smem_rows', 'epilogue_lanes', None, {'fused_ptxas_o2': False}, None),
+            (561, 640, 'epilogue_smem_rows', 'epilogue_lanes', None,
+             {'fused_ptxas_o2': True, 'fused_conv_row_mask': False, 'fused_kq_conv_unmasked_full_window': None}, None),
             (641, 912, 'epilogue_smem_rows', 'epilogue_lanes', None, None, None),
             (913, 960, 'epilogue_smem_rows', 'epilogue_lanes', None,
              {'fused_state_evict_first': 'always', 'fused_unified_history_staging': True,
@@ -1626,7 +1672,8 @@ GATED_NORM_TABLE_SM100 = {
             (321, 400, 'epilogue_smem_rows', 'epilogue_lanes', None, {'fused_state_evict_first': 'always'}, None),
             (401, 480, 'epilogue_smem_rows', 'epilogue_lanes', None, {'fused_first_item_early': False}, None),
             (481, 560, 'epilogue_smem_rows', 'epilogue_lanes', None, None, None),
-            (561, 640, 'epilogue_smem_rows', 'epilogue_lanes', None, {'fused_ptxas_o2': False}, None),
+            (561, 640, 'epilogue_smem_rows', 'epilogue_lanes', None,
+             {'fused_ptxas_o2': True, 'fused_conv_row_mask': False, 'fused_kq_conv_unmasked_full_window': None}, None),
             (641, 880, 'epilogue_smem_rows', 'epilogue_lanes', None, None, None),
             (881, 960, 'epilogue_smem_rows', 'epilogue_lanes', None, {'fused_next_item_tap_l2_prefetch': False}, None),
             (961, 1040, 'epilogue_smem_rows', 'epilogue_smem_rows', None, None, {'conv': {'min_blocks': 8}}),
@@ -1666,7 +1713,7 @@ GATED_NORM_TABLE_SM100 = {
             (201, 480, 'epilogue_lanes', 'epilogue_lanes', None, None, None),
             (481, 600, 'epilogue_smem_rows', 'epilogue_lanes', None, None, None),
             (601, 640, 'epilogue_smem_rows', 'epilogue_lanes', None,
-             {'fused_kq_conv_unmasked_full_window': False, 'fused_next_item_tap_l2_prefetch': False}, None),
+             {'fused_kq_conv_unmasked_full_window': False, 'fused_next_item_tap_l2_prefetch': False} | _FORM_WL, None),
             (641, 920, 'epilogue_smem_rows', 'epilogue_lanes', None, None, None),
             (921, 1120, 'epilogue_smem_rows', 'epilogue_lanes', None, {'fused_next_item_tap_l2_prefetch': False}, None),
             (1121, 1200, 'epilogue_smem_rows', 'epilogue_lanes', None, None, None),
@@ -1678,7 +1725,7 @@ GATED_NORM_TABLE_SM100 = {
             (1, 160, 'epilogue_smem_rows', 'epilogue_lanes', None, {'fused_kq_conv_unmasked_full_window': False}, None),
             (161, 400, 'epilogue_smem_rows', 'epilogue_lanes', None, {'fused_gate_tables_on_math_warp': False}, None),
             (401, 480, 'epilogue_lanes', 'epilogue_lanes', None, None, None),
-            (481, 880, 'epilogue_smem_rows', 'epilogue_lanes', None, None, None),
+            (481, 880, 'epilogue_smem_rows', 'epilogue_lanes', None, _FORM_WL, None),
             (881, 960, 'epilogue_smem_rows', 'epilogue_lanes', None, {'fused_next_item_tap_l2_prefetch': False}, None),
             (961, 2560, 'epilogue_smem_rows', 'epilogue_lanes', None, None, None),
             (2561, 3840, 'epilogue_smem_rows', 'epilogue_smem_rows', None, None, None),
@@ -1710,7 +1757,7 @@ GATED_NORM_TABLE_SM100 = {
         10: (
             (1, 230, 'epilogue_lanes', 'epilogue_lanes', None, None, None),
             (231, 240, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_kq_conv_pingpong': True}, None),
-            (241, 640, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': True}, None),
+            (241, 640, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': False} | _FORM_KSSADW, None),
             (641, 720, 'epilogue_lanes', 'epilogue_lanes', None,
              {'fused_state_evict_first': 'always', 'fused_kq_conv_pingpong': None}, None),
             (721, 880, 'epilogue_smem_rows', 'epilogue_lanes', None, {'fused_state_evict_first': 'always'}, None),
@@ -1725,7 +1772,8 @@ GATED_NORM_TABLE_SM100 = {
         20: (
             (1, 140, 'epilogue_lanes', 'epilogue_lanes', None, None, None),
             (141, 160, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_unified_history_staging': False}, None),
-            (161, 640, 'epilogue_lanes', 'epilogue_lanes', None, None, None),
+            (161, 580, 'epilogue_lanes', 'epilogue_lanes', None, None, None),
+            (581, 640, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_v_weights_wait_late': False}, None),
             (641, 960, 'epilogue_smem_rows', 'epilogue_lanes', None, {'fused_state_evict_first': 'always'}, None),
             (961, 1120, 'epilogue_smem_rows', 'epilogue_lanes', False, None, None),
             (1121, 4640, 'epilogue_smem_rows', 'epilogue_lanes', None, None, None),
@@ -1749,17 +1797,17 @@ GATED_NORM_TABLE_SM100 = {
         40: (
             (1, 440, 'epilogue_lanes', 'epilogue_lanes', None, None, None),
             (441, 480, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_v_conv_32_lanes': True}, None),
-            (481, 600, 'epilogue_lanes', 'epilogue_lanes', None, None, None),
+            (481, 600, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_v_weights_wait_late': False}, None),
             (601, 640, 'epilogue_lanes', 'epilogue_lanes', None,
              {'fused_next_item_tap_l2_prefetch': True, 'fused_kq_conv_pingpong': False}, None),
             (641, 720, 'epilogue_lanes', 'epilogue_lanes', None, None, None),
-            (721, 760, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': True}, None),
+            (721, 760, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': False} | _FORM_KSG2SAQM, None),
             (761, 920, 'epilogue_lanes', 'epilogue_lanes', None, None, None),
             (921, 960, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_v_conv_32_lanes': False}, None),
             (961, 1240, 'epilogue_lanes', 'epilogue_lanes', None, None, None),
             (1241, 1280, 'epilogue_lanes', 'epilogue_lanes', None, None,
              {'conv': {'codegen_options': ('hoisted_path', 'state_rows_from_window', 'unsigned_ring_mod')}}),
-            (1281, 4480, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': True}, None),
+            (1281, 4480, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': False} | _FORM_KS, None),
             (4481, 5120, 'epilogue_lanes', 'standalone', None, None, None),
             (5121, _UNBOUNDED, 'standalone', 'standalone', None, None, None),
         ),
@@ -1768,11 +1816,11 @@ GATED_NORM_TABLE_SM100 = {
             (401, 480, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_v_conv_unmasked_store': False}, None),
             (481, 560, 'epilogue_lanes', 'epilogue_lanes', None, None, None),
             (561, 640, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_kq_conv_pingpong': False}, None),
-            (641, 880, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': True}, None),
+            (641, 880, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': False} | _FORM_K, None),
             (881, 960, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_v_conv_32_lanes': False}, None),
             (961, 1200, 'epilogue_lanes', 'epilogue_lanes', None, None, None),
             (1201, 1280, 'epilogue_lanes', 'epilogue_lanes', None, None, {'conv': {'l2_prefetch_ahead': 592}}),
-            (1281, 1760, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': True}, None),
+            (1281, 1760, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': False} | _FORM_KS, None),
             (1761, 3840, 'epilogue_lanes', 'epilogue_lanes', None, None, None),
             (3841, 6400, 'epilogue_lanes', 'standalone', None, None, None),
             (6401, 10240, 'standalone', 'standalone', None, None, None),
@@ -1783,10 +1831,16 @@ GATED_NORM_TABLE_SM100 = {
     6: {
         6: (
             (1, 18, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_first_item_early': False}, None),
-            (19, 48, 'epilogue_lanes', 'epilogue_lanes', None,
+            (19, 20, 'epilogue_lanes', 'epilogue_lanes', None,
              {'fused_conv_weight_lane_offset': True, 'fused_next_item_tap_l2_prefetch': True,
               'fused_k_ring_store_after_inverse': True, 'fused_v_conv_unmasked_store': True,
-              'fused_u_pad_constant_copy': True, 'fused_v_conv_32_lanes': True}, None),
+              'fused_u_pad_constant_copy': True, 'fused_v_conv_32_lanes': True, 'fused_v_weights_wait_late': False},
+             None),
+            (21, 48, 'epilogue_lanes', 'epilogue_lanes', None,
+             {'fused_conv_weight_lane_offset': True, 'fused_next_item_tap_l2_prefetch': True,
+              'fused_k_ring_store_after_inverse': True, 'fused_v_conv_unmasked_store': True,
+              'fused_u_pad_constant_copy': True, 'fused_v_conv_32_lanes': True},
+             None),
             (49, 138, 'epilogue_lanes', 'epilogue_lanes', None, None, None),
             (139, 144, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_first_item_early': False}, None),
             (145, 336, 'epilogue_lanes', 'epilogue_lanes', None, None, None),
@@ -1815,7 +1869,8 @@ GATED_NORM_TABLE_SM100 = {
         ),
         20: (
             (1, 80, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_first_item_early': False}, None),
-            (81, 800, 'epilogue_lanes', 'epilogue_lanes', None, None, None),
+            (81, 140, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_v_weights_wait_late': False}, None),
+            (141, 800, 'epilogue_lanes', 'epilogue_lanes', None, None, None),
             (801, 1120, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_gate_tables_on_math_warp': False}, None),
             (1121, 3200, 'epilogue_lanes', 'epilogue_lanes', False, None, None),
             (3201, _UNBOUNDED, 'standalone', 'epilogue_lanes', None, None, None),
@@ -1836,8 +1891,12 @@ GATED_NORM_TABLE_SM100 = {
             (2497, _UNBOUNDED, 'standalone', 'epilogue_lanes', None, None, None),
         ),
         40: (
-            (1, 120, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_first_item_early': False}, None),
-            (121, 920, 'epilogue_lanes', 'epilogue_lanes', None, None, None),
+            (1, 120, 'epilogue_lanes', 'epilogue_lanes', None,
+             {'fused_first_item_early': False, 'fused_v_weights_wait_late': False}, None),
+            (121, 160, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_v_weights_wait_late': False}, None),
+            (161, 560, 'epilogue_lanes', 'epilogue_lanes', None, None, None),
+            (561, 640, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_v_weights_wait_late': False}, None),
+            (641, 920, 'epilogue_lanes', 'epilogue_lanes', None, None, None),
             (921, 1160, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_gate_tables_on_math_warp': False}, None),
             (1161, 1240, 'epilogue_lanes', 'epilogue_lanes', False, None, None),
             (1241, 1280, 'epilogue_lanes', 'epilogue_lanes', False, None, {'conv': {'l2_prefetch_ahead': 592}}),
@@ -1845,173 +1904,311 @@ GATED_NORM_TABLE_SM100 = {
             (2561, _UNBOUNDED, 'standalone', 'epilogue_lanes', None, None, None),
         ),
         80: (
-            (1, 1840, 'epilogue_lanes', 'epilogue_lanes', None, None, None),
+            (1, 160, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_v_weights_wait_late': False}, None),
+            (161, 1840, 'epilogue_lanes', 'epilogue_lanes', None, None, None),
             (1841, 2560, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_state_evict_first': 'waves'}, None),
             (2561, _UNBOUNDED, 'epilogue_lanes', 'epilogue_lanes', None, None, None),
         ),
     },
     7: {
         6: (
-            (1, 6, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_kq_conv_unmasked_full_window': False}, None),
+            (1, 6, 'epilogue_lanes', 'epilogue_lanes', None,
+             {'fused_kq_conv_unmasked_full_window': False} | _FORM_OFF_KS, None),
             (7, 12, 'epilogue_lanes', 'epilogue_lanes', None,
-             {'fused_kq_conv_unroll': False, 'fused_first_item_early': False, 'fused_ptxas_o2': True}, None),
-            (13, 48, 'epilogue_lanes', 'epilogue_lanes', None,
-             {'fused_first_item_early': False, 'fused_ptxas_o2': True}, None),
-            (49, 186, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': True}, None),
+             {'fused_kq_conv_unroll': False, 'fused_first_item_early': False, 'fused_ptxas_o2': True} | _FORM_OFF_KS,
+             None),
+            (13, 40, 'epilogue_lanes', 'epilogue_lanes', None,
+             {'fused_first_item_early': False, 'fused_ptxas_o2': True} | _FORM_OFF_KS, None),
+            (41, 48, 'epilogue_lanes', 'epilogue_lanes', None,
+             {'fused_first_item_early': False, 'fused_ptxas_o2': False}, None),
+            (49, 80, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': False}, None),
+            (81, 186, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': False} | _FORM_KUSADW, None),
             (187, 192, 'epilogue_lanes', 'epilogue_lanes', None,
-             {'fused_next_item_tap_l2_prefetch': False, 'fused_ptxas_o2': True}, None),
-            (193, 1116, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': True}, None),
-            (1117, 1488, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': False}, None),
-            (1489, _UNBOUNDED, 'epilogue_lanes', 'epilogue_lanes', None,
-             {'fused_state_evict_first': 'always', 'fused_kq_conv_pingpong': None, 'fused_ptxas_o2': True}, None),
+             {'fused_next_item_tap_l2_prefetch': False, 'fused_ptxas_o2': False} | _FORM_KUSADW, None),
+            (193, 290, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': False} | _FORM_USADW, None),
+            (291, 320, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': False}, None),
+            (321, 400, 'epilogue_lanes', 'epilogue_lanes', None,
+             {'fused_ptxas_o2': False, 'fused_v_addr': 'solve'}, None),
+            (401, 560, 'epilogue_lanes', 'epilogue_lanes', None,
+             {'fused_ptxas_o2': True, 'fused_math_single_item': False, 'fused_conv_defer_wrap': False} | _FORM_KS,
+             None),
+            (561, 720, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': True} | _FORM_KS, None),
+            (721, 800, 'epilogue_lanes', 'epilogue_lanes', None,
+             {'fused_ptxas_o2': False, 'fused_v_addr': 'item_start', 'fused_kq_conv_tap_major': 2,
+              'fused_conv_defer_wrap': True, 'fused_checkpoint_split': True, 'fused_prewait_history_max_waves': 2},
+             None),
+            (801, 1116, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': True} | _FORM_KS, None),
+            (1117, 1488, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': False} | _FORM_KS, None),
+            (1489, 2560, 'epilogue_lanes', 'epilogue_lanes', None,
+             {'fused_state_evict_first': 'always', 'fused_kq_conv_pingpong': None, 'fused_ptxas_o2': True} | _FORM_KS,
+             None),
+            (2561, 8960, 'epilogue_lanes', 'epilogue_lanes', None,
+             {'fused_state_evict_first': 'always', 'fused_kq_conv_pingpong': None, 'fused_ptxas_o2': True,
+              'fused_math_single_item': False, 'fused_conv_defer_wrap': False},
+             None),
+            (8961, _UNBOUNDED, 'epilogue_lanes', 'epilogue_lanes', None,
+             {'fused_state_evict_first': 'always', 'fused_kq_conv_pingpong': None, 'fused_ptxas_o2': True} | _FORM_KS,
+             None),
         ),
         10: (
             (1, 10, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_kq_conv_unmasked_full_window': False}, None),
             (11, 20, 'epilogue_lanes', 'epilogue_lanes', None,
-             {'fused_kq_conv_unroll': False, 'fused_ptxas_o2': True}, None),
+             {'fused_kq_conv_unroll': False, 'fused_ptxas_o2': True} | _FORM_OFF_KS, None),
             (21, 30, 'epilogue_lanes', 'epilogue_lanes', None,
              {'fused_kq_conv_unroll': False, 'fused_first_item_early': False, 'fused_ptxas_o2': True}, None),
             (31, 40, 'epilogue_lanes', 'epilogue_lanes', None,
-             {'fused_first_item_early': False, 'fused_ptxas_o2': True}, None),
-            (41, 70, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': False}, None),
-            (71, 560, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': True}, None),
+             {'fused_first_item_early': False, 'fused_ptxas_o2': True} | _FORM_OFF_KS, None),
+            (41, 70, 'epilogue_lanes', 'epilogue_lanes', None,
+             {'fused_ptxas_o2': False, 'fused_math_single_item': False, 'fused_conv_defer_wrap': False} | _FORM_OFF_KS,
+             None),
+            (71, 80, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': False}, None),
+            (81, 290, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': False} | _FORM_KSSADW, None),
+            (291, 320, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': False} | _FORM_KS, None),
+            (321, 400, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': False} | _FORM_KU, None),
+            (401, 560, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': False}, None),
             (561, 640, 'epilogue_lanes', 'epilogue_lanes', None,
-             {'fused_state_evict_first': 'always', 'fused_prewait_history_max_waves': 2, 'fused_ptxas_o2': True}, None),
+             {'fused_state_evict_first': 'always', 'fused_prewait_history_max_waves': 2,
+              'fused_ptxas_o2': False} | _FORM_KUG2DWCSRP,
+             None),
             (641, 1120, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': True}, None),
             (1121, 1200, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': False}, None),
             (1201, 1280, 'epilogue_lanes', 'epilogue_lanes', None,
-             {'fused_kq_conv_pingpong': None, 'fused_ptxas_o2': True}, None),
+             {'fused_kq_conv_pingpong': None, 'fused_ptxas_o2': False} | _FORM_KUSADW, None),
             (1281, 1520, 'epilogue_lanes', 'epilogue_lanes', None, None, None),
             (1521, 1600, 'epilogue_lanes', 'epilogue_lanes', None,
-             {'fused_kq_conv_pingpong': True, 'fused_ptxas_o2': True}, None),
+             {'fused_kq_conv_pingpong': True, 'fused_ptxas_o2': False} | _FORM_KUSADW, None),
             (1601, 1680, 'epilogue_lanes', 'epilogue_lanes', None, None, None),
             (1681, 1760, 'epilogue_lanes', 'epilogue_lanes', None,
-             {'fused_state_evict_first': 'waves', 'fused_kq_conv_pingpong': True, 'fused_ptxas_o2': True}, None),
+             {'fused_state_evict_first': 'waves', 'fused_kq_conv_pingpong': True,
+              'fused_ptxas_o2': False} | _FORM_KUSADW,
+             None),
             (1761, 1840, 'epilogue_lanes', 'epilogue_lanes', False, None,
              {'conv': {'codegen_options': ('hoisted_path', 'unsigned_ring_mod', 'incremental_row_addr')}}),
             (1841, 1920, 'epilogue_lanes', 'epilogue_lanes', False, None, None),
-            (1921, 3200, 'epilogue_lanes', 'epilogue_lanes', None, None, None),
-            (3201, _UNBOUNDED, 'epilogue_lanes', 'epilogue_lanes', None,
-             {'fused_state_evict_first': 'always', 'fused_ptxas_o2': False}, None),
+            (1921, 2560, 'epilogue_lanes', 'epilogue_lanes', None, None, None),
+            (2561, 3200, 'epilogue_lanes', 'epilogue_lanes', None,
+             {'fused_ptxas_o2': True, 'fused_math_single_item': False, 'fused_conv_defer_wrap': False}, None),
+            (3201, 8960, 'epilogue_lanes', 'epilogue_lanes', None,
+             {'fused_state_evict_first': 'always', 'fused_ptxas_o2': False, 'fused_math_single_item': False,
+              'fused_conv_defer_wrap': False},
+             None),
+            (8961, _UNBOUNDED, 'epilogue_lanes', 'epilogue_lanes', None,
+             {'fused_state_evict_first': 'always', 'fused_ptxas_o2': False} | _FORM_KS, None),
         ),
         20: (
-            (1, 20, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_kq_conv_unroll': False}, None),
+            (1, 20, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_kq_conv_unroll': False} | _FORM_OFF_KS, None),
             (21, 40, 'epilogue_lanes', 'epilogue_lanes', None,
-             {'fused_first_item_early': False, 'fused_ptxas_o2': True}, None),
+             {'fused_first_item_early': False, 'fused_ptxas_o2': False}, None),
             (41, 60, 'epilogue_lanes', 'epilogue_lanes', None,
-             {'fused_kq_conv_unmasked_full_window': False, 'fused_ptxas_o2': True}, None),
+             {'fused_kq_conv_unmasked_full_window': False, 'fused_ptxas_o2': False} | _FORM_KUSADW, None),
             (61, 80, 'epilogue_lanes', 'epilogue_lanes', None,
-             {'fused_v_conv_32_lanes': False, 'fused_ptxas_o2': True}, None),
-            (81, 1120, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': True}, None),
+             {'fused_v_conv_32_lanes': False, 'fused_ptxas_o2': False} | _FORM_USADW, None),
+            (81, 280, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': True}, None),
+            (281, 340, 'epilogue_lanes', 'epilogue_lanes', None,
+             {'fused_ptxas_o2': True, 'fused_math_single_item': False, 'fused_conv_defer_wrap': False} | _FORM_OFF_KS,
+             None),
+            (341, 400, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': True}, None),
+            (401, 580, 'epilogue_lanes', 'epilogue_lanes', None,
+             {'fused_ptxas_o2': True, 'fused_math_single_item': False, 'fused_conv_defer_wrap': False} | _FORM_OFF_KS,
+             None),
+            (581, 1120, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': True}, None),
             (1121, 1280, 'epilogue_lanes', 'epilogue_lanes', None,
-             {'fused_kq_conv_pingpong': True, 'fused_ptxas_o2': True}, None),
-            (1281, 1600, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': False}, None),
+             {'fused_kq_conv_pingpong': True, 'fused_ptxas_o2': True} | _FORM_KS, None),
+            (1281, 1440, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': False}, None),
+            (1441, 1600, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': False} | _FORM_OFF_KS, None),
             (1601, 1760, 'epilogue_lanes', 'epilogue_lanes', None,
-             {'fused_state_evict_first': 'waves', 'fused_prewait_history_max_waves': 4, 'fused_ptxas_o2': True}, None),
+             {'fused_state_evict_first': 'waves', 'fused_prewait_history_max_waves': 4, 'fused_ptxas_o2': False}, None),
             (1761, 2560, 'epilogue_lanes', 'epilogue_lanes', None, None, {'conv': {'static_shape': False}}),
-            (2561, 3360, 'epilogue_lanes', 'epilogue_lanes', False, None, None),
-            (3361, 3520, 'epilogue_lanes', 'epilogue_lanes', False, None,
+            (2561, 3360, 'epilogue_lanes', 'epilogue_lanes', False,
+             {'fused_ptxas_o2': True, 'fused_math_single_item': False, 'fused_conv_defer_wrap': False}, None),
+            (3361, 3520, 'epilogue_lanes', 'epilogue_lanes', False,
+             {'fused_ptxas_o2': True, 'fused_math_single_item': False, 'fused_conv_defer_wrap': False},
              {'conv': {'conv_state_store_hint': 'evict_first'}}),
-            (3521, _UNBOUNDED, 'standalone', 'epilogue_lanes', None, {'fused_ptxas_o2': True}, None),
+            (3521, 8960, 'standalone', 'epilogue_lanes', None,
+             {'fused_ptxas_o2': False, 'fused_math_single_item': False, 'fused_conv_defer_wrap': False}, None),
+            (8961, _UNBOUNDED, 'standalone', 'epilogue_lanes', None, {'fused_ptxas_o2': False}, None),
         ),
         24: (
             (1, 24, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_kq_conv_unroll': False}, None),
             (25, 48, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_kq_conv_unmasked_full_window': False}, None),
             (49, 96, 'epilogue_lanes', 'epilogue_lanes', None,
              {'fused_v_conv_32_lanes': False, 'fused_ptxas_o2': True}, None),
-            (97, 1104, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': True}, None),
+            (97, 160, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': True}, None),
+            (161, 580, 'epilogue_lanes', 'epilogue_lanes', None,
+             {'fused_ptxas_o2': True, 'fused_math_single_item': False, 'fused_conv_defer_wrap': False} | _FORM_OFF_KS,
+             None),
+            (581, 840, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': True}, None),
+            (841, 880, 'epilogue_lanes', 'epilogue_lanes', None,
+             {'fused_ptxas_o2': True, 'fused_math_single_item': False, 'fused_conv_defer_wrap': False} | _FORM_OFF_KS,
+             None),
+            (881, 1104, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': True}, None),
             (1105, 1344, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': False}, None),
-            (1345, 1536, 'epilogue_lanes', 'epilogue_lanes', None,
+            (1345, 1440, 'epilogue_lanes', 'epilogue_lanes', None,
              {'fused_state_evict_first': 'always', 'fused_ptxas_o2': False}, None),
+            (1441, 1536, 'epilogue_lanes', 'epilogue_lanes', None,
+             {'fused_state_evict_first': 'always', 'fused_ptxas_o2': False} | _FORM_OFF_KS, None),
             (1537, 1728, 'epilogue_lanes', 'epilogue_lanes', None,
              {'fused_state_evict_first': 'always', 'fused_prewait_history_max_waves': 4,
-              'fused_prewait_history_on_math_warp': True, 'fused_ptxas_o2': True}, None),
-            (1729, 2496, 'epilogue_lanes', 'epilogue_lanes', None,
+              'fused_prewait_history_on_math_warp': True, 'fused_ptxas_o2': True} | _FORM_OFF_KS,
+             None),
+            (1729, 1760, 'epilogue_lanes', 'epilogue_lanes', None,
+             {'fused_ptxas_o2': False} | _FORM_OFF_KS, {'conv': {'static_shape': False}}),
+            (1761, 1920, 'epilogue_lanes', 'epilogue_lanes', None,
              {'fused_ptxas_o2': False}, {'conv': {'static_shape': False}}),
-            (2497, 3072, 'epilogue_lanes', 'epilogue_lanes', False, None, None),
+            (1921, 2400, 'epilogue_lanes', 'epilogue_lanes', None,
+             {'fused_ptxas_o2': False} | _FORM_OFF_KS, {'conv': {'static_shape': False}}),
+            (2401, 2496, 'epilogue_lanes', 'epilogue_lanes', None,
+             {'fused_ptxas_o2': False}, {'conv': {'static_shape': False}}),
+            (2497, 2560, 'epilogue_lanes', 'epilogue_lanes', False, None, None),
+            (2561, 3072, 'epilogue_lanes', 'epilogue_lanes', False,
+             {'fused_ptxas_o2': True, 'fused_math_single_item': False, 'fused_conv_defer_wrap': False}, None),
             (3073, 3264, 'epilogue_lanes', 'epilogue_lanes', None,
-             {'fused_state_evict_first': 'always', 'fused_ptxas_o2': False}, None),
-            (3265, _UNBOUNDED, 'standalone', 'epilogue_lanes', None, {'fused_ptxas_o2': True}, None),
+             {'fused_state_evict_first': 'always', 'fused_ptxas_o2': False, 'fused_math_single_item': False,
+              'fused_conv_defer_wrap': False},
+             None),
+            (3265, 8960, 'standalone', 'epilogue_lanes', None,
+             {'fused_ptxas_o2': True, 'fused_math_single_item': False, 'fused_conv_defer_wrap': False}, None),
+            (8961, _UNBOUNDED, 'standalone', 'epilogue_lanes', None, {'fused_ptxas_o2': True}, None),
         ),
         40: (
-            (1, 200, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': True}, None),
+            (1, 160, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': False} | _FORM_KUSADW, None),
+            (161, 200, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': False}, None),
             (201, 240, 'epilogue_lanes', 'epilogue_lanes', None,
-             {'fused_unified_history_staging': True, 'fused_ptxas_o2': True}, None),
-            (241, 1160, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': True}, None),
+             {'fused_unified_history_staging': True, 'fused_ptxas_o2': False}, None),
+            (241, 560, 'epilogue_lanes', 'epilogue_lanes', None,
+             {'fused_ptxas_o2': True, 'fused_math_single_item': False, 'fused_conv_defer_wrap': False} | _FORM_OFF_KS,
+             None),
+            (561, 840, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': True}, None),
+            (841, 880, 'epilogue_lanes', 'epilogue_lanes', None,
+             {'fused_ptxas_o2': True, 'fused_math_single_item': False, 'fused_conv_defer_wrap': False} | _FORM_OFF_KS,
+             None),
+            (881, 1160, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': True}, None),
             (1161, 1240, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': False}, None),
             (1241, 1280, 'epilogue_lanes', 'epilogue_lanes', None,
-             {'fused_kq_conv_pingpong': True, 'fused_ptxas_o2': True}, None),
-            (1281, 2240, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': False}, None),
-            (2241, 2880, 'epilogue_lanes', 'epilogue_lanes', None, None, {'conv': {'static_shape': False}}),
-            (2881, 3200, 'epilogue_lanes', 'epilogue_lanes', False, None, {'conv': {'static_shape': False}}),
-            (3201, 3520, 'epilogue_lanes', 'epilogue_lanes', False, None, {'conv': {'taps_before_pdl_wait': False}}),
-            (3521, 5120, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': False}, None),
-            (5121, _UNBOUNDED, 'standalone', 'epilogue_lanes', None, {'fused_ptxas_o2': True}, None),
+             {'fused_kq_conv_pingpong': True, 'fused_ptxas_o2': False} | _FORM_KUSADW, None),
+            (1281, 1920, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': False}, None),
+            (1921, 2240, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': False} | _FORM_OFF_KS, None),
+            (2241, 2400, 'epilogue_lanes', 'epilogue_lanes', None,
+             {'fused_ptxas_o2': True} | _FORM_OFF_KS, {'conv': {'static_shape': False}}),
+            (2401, 2560, 'epilogue_lanes', 'epilogue_lanes', None, None, {'conv': {'static_shape': False}}),
+            (2561, 2880, 'epilogue_lanes', 'epilogue_lanes', None,
+             {'fused_ptxas_o2': True, 'fused_math_single_item': False, 'fused_conv_defer_wrap': False},
+             {'conv': {'static_shape': False}}),
+            (2881, 3200, 'epilogue_lanes', 'epilogue_lanes', False,
+             {'fused_ptxas_o2': True, 'fused_math_single_item': False, 'fused_conv_defer_wrap': False},
+             {'conv': {'static_shape': False}}),
+            (3201, 3520, 'epilogue_lanes', 'epilogue_lanes', False,
+             {'fused_ptxas_o2': True, 'fused_math_single_item': False, 'fused_conv_defer_wrap': False},
+             {'conv': {'taps_before_pdl_wait': False}}),
+            (3521, 5120, 'epilogue_lanes', 'epilogue_lanes', None,
+             {'fused_ptxas_o2': False, 'fused_math_single_item': False, 'fused_conv_defer_wrap': False}, None),
+            (5121, _UNBOUNDED, 'standalone', 'epilogue_lanes', None, {'fused_ptxas_o2': False}, None),
         ),
         80: (
-            (1, 160, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': True}, None),
+            (1, 160, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': False} | _FORM_KUSADW, None),
             (161, 240, 'epilogue_lanes', 'epilogue_lanes', None,
-             {'fused_gate_tables_on_math_warp': True, 'fused_conv_weight_lane_offset': False, 'fused_ptxas_o2': True},
+             {'fused_gate_tables_on_math_warp': True, 'fused_conv_weight_lane_offset': False,
+              'fused_ptxas_o2': False} | _FORM_KS,
              None),
-            (241, 1200, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': True}, None),
+            (241, 560, 'epilogue_lanes', 'epilogue_lanes', None,
+             {'fused_ptxas_o2': True, 'fused_math_single_item': False, 'fused_conv_defer_wrap': False} | _FORM_KS,
+             None),
+            (561, 1200, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': True} | _FORM_KS, None),
             (1201, 1600, 'epilogue_lanes', 'epilogue_lanes', None,
-             {'fused_kq_conv_pingpong': None, 'fused_ptxas_o2': True}, None),
-            (1601, 1680, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': True}, None),
+             {'fused_kq_conv_pingpong': None, 'fused_ptxas_o2': False} | _FORM_KUSADW, None),
+            (1601, 1680, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': False} | _FORM_KS, None),
             (1681, 1760, 'epilogue_lanes', 'epilogue_lanes', None,
-             {'fused_kq_conv_pingpong': True, 'fused_ptxas_o2': True}, None),
+             {'fused_kq_conv_pingpong': True, 'fused_ptxas_o2': False} | _FORM_KU, None),
             (1761, 1840, 'epilogue_lanes', 'epilogue_lanes', False, None, {'conv': {'static_shape': False}}),
             (1841, 1920, 'epilogue_lanes', 'epilogue_lanes', False, None,
              {'conv': {'codegen_options': ('hoisted_path', 'state_rows_from_window', 'unsigned_ring_mod')}}),
             (1921, 2000, 'epilogue_lanes', 'epilogue_lanes', False, None, None),
-            (2001, 2080, 'epilogue_lanes', 'epilogue_lanes', False, None,
+            (2001, 2080, 'epilogue_lanes', 'epilogue_lanes', False,
+             {'fused_ptxas_o2': True} | _FORM_OFF_KS,
              {'conv': {'conv_state_store_hint': 'none', 'token_chain_group': 4,
                        'codegen_options': ('hoisted_path', 'state_rows_from_window', 'unsigned_ring_mod')}}),
-            (2081, 2160, 'epilogue_lanes', 'epilogue_lanes', False, None,
+            (2081, 2160, 'epilogue_lanes', 'epilogue_lanes', False,
+             {'fused_ptxas_o2': True} | _FORM_OFF_KS,
              {'conv': {'token_chain_group': None,
                        'codegen_options': ('hoisted_path', 'state_rows_from_window', 'unsigned_ring_mod')}}),
             (2161, 2240, 'epilogue_lanes', 'epilogue_lanes', None,
-             {'fused_unified_history_staging': False, 'fused_ptxas_o2': False}, None),
-            (2241, 2480, 'epilogue_lanes', 'epilogue_lanes', None, None, None),
+             {'fused_unified_history_staging': False, 'fused_ptxas_o2': False} | _FORM_OFF_KS, None),
+            (2241, 2400, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': True} | _FORM_OFF_KS, None),
+            (2401, 2480, 'epilogue_lanes', 'epilogue_lanes', None, None, None),
             (2481, 2560, 'epilogue_lanes', 'epilogue_lanes', None, None, {'conv': {'taps_before_pdl_wait': False}}),
-            (2561, 5120, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': False}, None),
-            (5121, _UNBOUNDED, 'standalone', 'epilogue_lanes', None, {'fused_ptxas_o2': True}, None),
+            (2561, 5120, 'epilogue_lanes', 'epilogue_lanes', None,
+             {'fused_ptxas_o2': False}, None),
+            (5121, _UNBOUNDED, 'standalone', 'epilogue_lanes', None,
+             {'fused_ptxas_o2': False, 'fused_v_addr': 'solve'}, None),
         ),
     },
     8: {
         6: (
-            (1, 720, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': False}, None),
-            (721, 768, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_state_evict_first': 'always'}, None),
-            (769, _UNBOUNDED, 'epilogue_lanes', 'epilogue_lanes', None, None, None),
+            (1, 280, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': False} | _FORM_KS, None),
+            (281, 400, 'epilogue_lanes', 'epilogue_lanes', None,
+             {'fused_ptxas_o2': False}, None),
+            (401, 720, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': False}, None),
+            (721, 768, 'epilogue_lanes', 'epilogue_lanes', None,
+             {'fused_state_evict_first': 'always'} | _FORM_KU, None),
+            (769, _UNBOUNDED, 'epilogue_lanes', 'epilogue_lanes', None, _FORM_KU, None),
         ),
         10: (
-            (1, 560, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': False}, None),
+            (1, 280, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': False} | _FORM_KS, None),
+            (281, 400, 'epilogue_lanes', 'epilogue_lanes', None,
+             {'fused_ptxas_o2': False}, None),
+            (401, 560, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': False}, None),
             (561, 640, 'epilogue_lanes', 'epilogue_lanes', None,
-             {'fused_prewait_history_max_waves': 4, 'fused_v_conv_32_lanes': False}, None),
+             {'fused_prewait_history_max_waves': 4, 'fused_v_conv_32_lanes': False} | _FORM_KU, None),
             (641, 1200, 'epilogue_lanes', 'epilogue_lanes', None, None, None),
-            (1201, 1280, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_next_item_tap_l2_prefetch': False}, None),
-            (1281, _UNBOUNDED, 'epilogue_lanes', 'epilogue_lanes', None, None, None),
+            (1201, 1280, 'epilogue_lanes', 'epilogue_lanes', None,
+             {'fused_next_item_tap_l2_prefetch': False} | _FORM_KU, None),
+            (1281, _UNBOUNDED, 'epilogue_lanes', 'epilogue_lanes', None, _FORM_KU, None),
         ),
         20: (
-            (1, 620, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': False}, None),
-            (621, 640, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_v_conv_32_lanes': False}, None),
-            (641, _UNBOUNDED, 'epilogue_lanes', 'epilogue_lanes', None, None, None),
+            (1, 260, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': False}, None),
+            (261, 280, 'epilogue_lanes', 'epilogue_lanes', None,
+             {'fused_ptxas_o2': False, 'fused_math_single_item': False, 'fused_conv_defer_wrap': False} | _FORM_OFF_KS,
+             None),
+            (281, 480, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': False} | _FORM_OFF_KS, None),
+            (481, 580, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': False}, None),
+            (581, 620, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': False} | _FORM_OFF_KS, None),
+            (621, 640, 'epilogue_lanes', 'epilogue_lanes', None,
+             {'fused_v_conv_32_lanes': False} | _FORM_OFF_KS, None),
+            (641, _UNBOUNDED, 'epilogue_lanes', 'epilogue_lanes', None, _FORM_KU, None),
         ),
         24: (
-            (1, 1344, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': False}, None),
+            (1, 260, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': False}, None),
+            (261, 280, 'epilogue_lanes', 'epilogue_lanes', None,
+             {'fused_ptxas_o2': False, 'fused_math_single_item': False, 'fused_conv_defer_wrap': False} | _FORM_OFF_KS,
+             None),
+            (281, 480, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': False}, None),
+            (481, 560, 'epilogue_lanes', 'epilogue_lanes', None,
+             {'fused_ptxas_o2': False, 'fused_math_single_item': False, 'fused_conv_defer_wrap': False} | _FORM_OFF_KS,
+             None),
+            (561, 1344, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': False}, None),
             (1345, 1536, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_next_item_tap_l2_prefetch': False}, None),
             (1537, _UNBOUNDED, 'epilogue_lanes', 'epilogue_lanes', None, None, None),
         ),
         40: (
             (1, 120, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_first_item_early': False}, None),
-            (121, 160, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_unified_history_staging': True}, None),
-            (161, 960, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': False}, None),
-            (961, 1080, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': True}, None),
-            (1081, _UNBOUNDED, 'epilogue_lanes', 'epilogue_lanes', None, None, None),
+            (121, 160, 'epilogue_lanes', 'epilogue_lanes', None,
+             {'fused_unified_history_staging': True}, None),
+            (161, 280, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': False}, None),
+            (281, 480, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': False} | _FORM_OFF_KS, None),
+            (481, 560, 'epilogue_lanes', 'epilogue_lanes', None,
+             {'fused_ptxas_o2': False, 'fused_math_single_item': False, 'fused_conv_defer_wrap': False} | _FORM_OFF_KS,
+             None),
+            (561, 960, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': False}, None),
+            (961, 1080, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': False} | _FORM_KSG2DWRT, None),
+            (1081, _UNBOUNDED, 'epilogue_lanes', 'epilogue_lanes', None, _FORM_KU, None),
         ),
         80: (
-            (1, 1040, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': False}, None),
-            (1041, 1120, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': True}, None),
-            (1121, _UNBOUNDED, 'epilogue_lanes', 'epilogue_lanes', None, None, None),
+            (1, 280, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': False} | _FORM_KS, None),
+            (281, 480, 'epilogue_lanes', 'epilogue_lanes', None,
+             {'fused_ptxas_o2': False}, None),
+            (481, 1040, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': False}, None),
+            (1041, 1120, 'epilogue_lanes', 'epilogue_lanes', None, {'fused_ptxas_o2': False} | _FORM_KSG2DWRT, None),
+            (1121, _UNBOUNDED, 'epilogue_lanes', 'epilogue_lanes', None, _FORM_KU, None),
         ),
     },
 }

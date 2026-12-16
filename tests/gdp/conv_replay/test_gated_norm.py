@@ -54,7 +54,7 @@ def _setup(tokens, batch, layout="banked", seed=0):
 
 
 def _run(step, fused, zero_inactive_out=True, out=None, **kw):
-    kw.setdefault("pdl", True)
+    kw.setdefault("enable_pdl", True)
     bufs = step.mutable()
     if out is None:
         out = torch.full(
@@ -328,7 +328,7 @@ def test_cuda_graph(tokens, batch, placement):
             out=out,
             zero_inactive_out=True,
             **step.layout_kwargs(),
-            **{"pdl": True, **kw},
+            **{"enable_pdl": True, **kw},
         )
 
     call()
@@ -415,7 +415,7 @@ def test_launch_dependents_dependent_reads_final_out(tokens, batch, fused, place
                 fused=fused,
                 launch_dependents=True,
                 **step.layout_kwargs(),
-                **{"pdl": True, **kw},
+                **{"enable_pdl": True, **kw},
             )
             fn(out.view(-1), dst.view(-1))
             torch.cuda.synchronize()
@@ -459,7 +459,7 @@ def test_null_block_id_and_no_pdl(tokens, batch, fused):
                 step,
                 fused,
                 null_block_id=0,
-                pdl=pdl,
+                enable_pdl=pdl,
                 gated_norm=(z, weight, EPS),
                 gated_norm_placement=placement,
             )
@@ -479,7 +479,7 @@ def test_null_block_id_and_no_pdl(tokens, batch, fused):
     "tokens,batch,fused", [(1, 4, True), (3, 9, False), (8, 80, True), (3, 3300, None)]
 )
 def test_gated_rmsnorm_matches_standalone(tokens, batch, fused):
-    """gdp_kernels.gated_rmsnorm on the op's un-normed output writes the standalone placement's bytes on every live row
+    """gdp_kernels.gdp_gated_rmsnorm on the op's un-normed output writes the standalone placement's bytes on every live row
     (same kernel arithmetic and lane layout; T3 B3300 H10 = 99000 rows x heads takes the 4-lane form), out of place and
     in place."""
     step, z, weight = _setup(tokens, batch)
@@ -489,11 +489,11 @@ def test_gated_rmsnorm_matches_standalone(tokens, batch, fused):
     )
     live = _live(step).cuda()
     x = plain.view(-1, HEADS, 64)
-    got = gdp_kernels.gated_rmsnorm(x, z, weight, EPS, enable_pdl=True)
+    got = gdp_kernels.gdp_gated_rmsnorm(x, z, weight, EPS, enable_pdl=True)
     assert torch.equal(bits(got.view(plain.shape)[live]), bits(normed[live]))
     inplace = plain.clone()
     assert (
-        gdp_kernels.gated_rmsnorm(
+        gdp_kernels.gdp_gated_rmsnorm(
             inplace.view(-1, HEADS, 64),
             z.view(-1, HEADS, 64),
             weight,
@@ -509,7 +509,7 @@ def test_gated_rmsnorm_matches_standalone(tokens, batch, fused):
 @GPU
 @pytest.mark.parametrize("rows,heads", [(1, 1), (7, 6), (300, 24), (2049, 80)])
 def test_gated_rmsnorm_fp64(rows, heads):
-    """gdp_kernels.gated_rmsnorm on generic rows against FP64 (the bounds of test_gated_norm), with a strided z (a
+    """gdp_kernels.gdp_gated_rmsnorm on generic rows against FP64 (the bounds of test_gated_norm), with a strided z (a
     column window of a wider buffer), the 2-D and 3-D forms; bad arguments raise ValueError."""
     g = torch.Generator(device="cuda").manual_seed(rows + heads)
     x = (0.5 * torch.randn(rows, heads, 64, generator=g, device="cuda")).to(
@@ -523,10 +523,12 @@ def test_gated_rmsnorm_fp64(rows, heads):
     weight = (1.0 + 0.5 * torch.randn(64 * heads, generator=g, device="cuda")).to(
         torch.bfloat16
     )
-    got = gdp_kernels.gated_rmsnorm(x, z, weight, EPS)
+    got = gdp_kernels.gdp_gated_rmsnorm(x, z, weight, EPS)
     assert torch.equal(
         bits(
-            gdp_kernels.gated_rmsnorm(x.view(rows, -1), z, weight, EPS).view(got.shape)
+            gdp_kernels.gdp_gated_rmsnorm(x.view(rows, -1), z, weight, EPS).view(
+                got.shape
+            )
         ),
         bits(got),
     )
@@ -547,7 +549,7 @@ def test_gated_rmsnorm_fp64(rows, heads):
     ):
         kw = dict(x=x, z=z, weight=weight, eps=EPS) | bad
         with pytest.raises(ValueError):
-            gdp_kernels.gated_rmsnorm(**kw)
+            gdp_kernels.gdp_gated_rmsnorm(**kw)
 
 
 @GPU
@@ -566,13 +568,17 @@ def test_gated_rmsnorm_rows_dynamic():
     z = (2.0 * torch.randn(512, heads, 64, generator=g, device="cuda")).to(
         torch.bfloat16
     )
-    full = gdp_kernels.gated_rmsnorm(x, z, weight, EPS)
+    full = gdp_kernels.gdp_gated_rmsnorm(x, z, weight, EPS)
     compiled = len(op._RMSNORM_COMPILED)
     for rows in (1, 7, 100, 511):
         assert torch.equal(
-            bits(gdp_kernels.gated_rmsnorm(x[:rows], z[:rows], weight, EPS)),
+            bits(gdp_kernels.gdp_gated_rmsnorm(x[:rows], z[:rows], weight, EPS)),
             bits(full[:rows]),
         )
     assert len(op._RMSNORM_COMPILED) == compiled
     empty = torch.empty(0, heads, 64, dtype=torch.bfloat16, device="cuda")
-    assert gdp_kernels.gated_rmsnorm(empty, empty, weight, EPS).shape == (0, heads, 64)
+    assert gdp_kernels.gdp_gated_rmsnorm(empty, empty, weight, EPS).shape == (
+        0,
+        heads,
+        64,
+    )

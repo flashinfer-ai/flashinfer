@@ -65,7 +65,7 @@ def _resized(bufs, extra, seed):
 def _call(step, bufs, fused, norm, z, weight, out):
     kw = dict(
         scale=SCALE,
-        pdl=True,
+        enable_pdl=True,
         fused=fused,
         zero_inactive_out=True,
         out=out,
@@ -197,7 +197,7 @@ def test_pool_resize_graph(tokens, batch, fused):
             gdp_kernels.gdp_conv_replay(
                 *step.args(bufs),
                 scale=SCALE,
-                pdl=True,
+                enable_pdl=True,
                 fused=fused,
                 zero_inactive_out=True,
                 out=out,
