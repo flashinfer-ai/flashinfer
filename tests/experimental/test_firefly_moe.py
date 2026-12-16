@@ -1128,6 +1128,8 @@ def test_firefly_gate_up_weight_major_pairs(act, fused, per_token, monkeypatch):
     outs = {}
     for w256 in (True, False):
         monkeypatch.setattr(sched.Rules, "gate_up_w256", lambda self, v=w256: v)
+        # (the workspace sizes are cached per configuration; the rule, hence the rows' padding, changed)
+        monkeypatch.setattr(fm, "_SIZES", {})
         moe = fm.CuteMoE(
             num_experts,
             top_k,
@@ -1765,6 +1767,7 @@ def test_firefly_gate_up_weight_major_pairs_wide_hidden(hidden, monkeypatch):
     outs = {}
     for w256 in (True, False):
         monkeypatch.setattr(sched.Rules, "gate_up_w256", lambda self, v=w256: v)
+        monkeypatch.setattr(fm, "_SIZES", {})  # (cached per configuration)
         moe = fm.CuteMoE(num_experts, top_k, hidden, inter, max_tokens=m)
         outs[w256] = moe(q, sf, gs, view, topk_ids=ids, topk_weights=wts)
         gate_up = _gemms(moe, m, view)[0]
