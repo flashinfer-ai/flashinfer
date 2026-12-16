@@ -1698,7 +1698,8 @@ def test_auto_routes_by_architecture(real_routing):
     ):
         w = make(_ws(), "NHD", batch_invariant=True)
         is_cudnn = isinstance(
-            w._batch_invariant, cudnn_class.CudnnBatchInvariantAttention
+            getattr(w._batch_invariant, "delegate", w._batch_invariant),
+            cudnn_class.CudnnBatchInvariantAttention,
         )
         assert is_cudnn == ((major, minor) in _CUDNN_ROUTED)
         with pytest.raises(BatchInvariantUnsupportedError, match="backend"):
@@ -1707,6 +1708,113 @@ def test_auto_routes_by_architecture(real_routing):
         "BatchDecodeWithPagedKVCacheWrapper", head_dim=128, device=torch.device("cuda")
     )
     assert here.startswith("attn-cudnn-") == ((major, minor) in _CUDNN_ROUTED)
+
+
+def _skip_unless_auto_fallback():
+    if torch.cuda.get_device_capability() not in _SM100_SM103:
+        pytest.skip(
+            "backend='auto' selects the class per configuration on SM100 / SM103"
+        )
+
+
+def _auto_masked(q, cache, perm, q_len, kv_lens, d, dtype, w=None, **kw):
+    if w is None:
+        w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+            _ws(), "NHD", backend="auto", batch_invariant=True
+        )
+    indptr, idx, last = _graph_tables(kv_lens, perm)
+    qo = torch.arange(len(kv_lens) + 1, dtype=torch.int32, device="cuda") * q_len
+    w.plan(qo, indptr, idx, last, H_Q, H_KV, d, _GRAPH_PAGE, q_data_type=dtype, **kw)
+    o, lse = w.run(q, cache, return_lse=True)
+    return w, o, lse
+
+
+def test_auto_masked_window_plans_on_flashinfer_class(real_routing, monkeypatch):
+    """SM100 / SM103: a custom mask with a sliding window, which cuDNN's class does not serve, plans on FlashInfer's class
+    under ``backend="auto"``: the bits of FlashInfer's class, a request's rows the same alone, and its receipt. The same
+    wrapper plans a mask without a window on cuDNN's class."""
+    from flashinfer.attention.batch_invariant import wrappers
+    from flashinfer.batch_invariant import fingerprint
+
+    _skip_unless_auto_fallback()
+    d, dtype, q_len, kv_lens, window = 128, torch.bfloat16, 6, [700, 33, 4096, 129], 300
+    cache, perm, q = _graph_pool(d, dtype, q_len * len(kv_lens))
+    masks = _tree_masks(q_len, kv_lens, seed=5)
+    flat = torch.cat([m.flatten() for m in masks]).cuda()
+    w, o, lse = _auto_masked(
+        q, cache, perm, q_len, kv_lens, d, dtype, custom_mask=flat, window_left=window
+    )
+    assert isinstance(w._batch_invariant.delegate, wrappers.BatchInvariantAttention)
+    indptr, _, _ = _graph_tables(kv_lens, perm)
+    for r, kv in enumerate(kv_lens):
+        rows = slice(r * q_len, (r + 1) * q_len)
+        _, o1, lse1 = _auto_masked(
+            q[rows].contiguous(),
+            cache,
+            perm[int(indptr[r]) :],
+            q_len,
+            [kv],
+            d,
+            dtype,
+            custom_mask=masks[r].flatten().cuda(),
+            window_left=window,
+        )
+        assert torch.equal(o1.view(torch.int16), o[rows].view(torch.int16)), r
+        assert torch.equal(lse1.view(torch.int32), lse[rows].view(torch.int32)), r
+    if cudnn_class.sm100_key_mask(torch.cuda.get_device_capability()):
+        _auto_masked(q, cache, perm, q_len, kv_lens, d, dtype, w=w, custom_mask=flat)
+        assert isinstance(
+            w._batch_invariant.delegate, cudnn_class.CudnnBatchInvariantAttention
+        )
+    dims = dict(head_dim=d, custom_mask=True, device=torch.device("cuda"))
+    op = "BatchPrefillWithPagedKVCacheWrapper"
+    assert not fingerprint(op, causal=True, window_left=window, **dims).startswith(
+        "attn-cudnn-"
+    )
+    monkeypatch.setattr(wrappers, "AUTO_CUDNN_ARCHS", ())
+    w_fi, o_fi, lse_fi = _auto_masked(
+        q, cache, perm, q_len, kv_lens, d, dtype, custom_mask=flat, window_left=window
+    )
+    assert isinstance(w_fi._batch_invariant, wrappers.BatchInvariantAttention)
+    assert torch.equal(o_fi.view(torch.int16), o.view(torch.int16))
+    assert torch.equal(lse_fi.view(torch.int32), lse.view(torch.int32))
+
+
+@pytest.mark.parametrize("fmt", ["nvfp4", "e4m3th", "e5m2th"])
+def test_auto_d256_low_bit_kv_plans_on_flashinfer_class(fmt, real_routing, monkeypatch):
+    """SM100 / SM103: a low-bit KV cache at head_dim 256 other than per-tensor fp8, which cuDNN's class does not serve,
+    plans on FlashInfer's class under ``backend="auto"``: one class over the wrappers and batches, the bits of FlashInfer's
+    class, and its receipt."""
+    from flashinfer.attention.batch_invariant import wrappers
+    from flashinfer.batch_invariant import fingerprint
+
+    _skip_unless_auto_fallback()
+    d, dtype = 256, torch.bfloat16
+    if fmt == "nvfp4":
+        reqs, _ = _nvfp4_problem(d, dtype)
+        sc = dict(k_scale=0.75, v_scale=1.25)
+        kv = dict(kv_dtype=torch.uint8)
+    else:
+        kv_dtype = torch.float8_e4m3fn if fmt == "e4m3th" else torch.float8_e5m2
+        reqs, _ = _th_problem(d, dtype, kv_dtype)
+        sc = {}
+        kv = dict(kv_dtype=kv_dtype, use_token_head_sf=True)
+    full = _full(LENGTHS)
+    reference = _run("prefill", reqs, full, d, dtype, **sc)
+    for label, rows in _low_bit_phases(reqs, d, dtype, **sc).items():
+        _assert_same(reference, rows, label)
+    for op in (
+        "BatchDecodeWithPagedKVCacheWrapper",
+        "BatchPrefillWithPagedKVCacheWrapper",
+    ):
+        receipt = fingerprint(
+            op, head_dim=d, causal=True, device=torch.device("cuda"), **kv
+        )
+        assert not receipt.startswith("attn-cudnn-"), (op, receipt)
+    monkeypatch.setattr(wrappers, "AUTO_CUDNN_ARCHS", ())
+    _assert_same(
+        reference, _run("prefill", reqs, full, d, dtype, **sc), "FlashInfer's class"
+    )
 
 
 def _fe_forward(req, d, dtype):
