@@ -279,9 +279,73 @@ _BARRIER_EPOCHS: dict = {}
 _BARRIER_EPOCHS_LOCK = threading.Lock()
 
 
-def _claim_split_barriers(split_barriers, launch_epochs):
-    """Track the pairing between a ``split_barriers`` storage and its
-    ``launch_epochs`` storage for the lifetime of the ``split_barriers`` storage.
+def _check_no_overlap(readonly, writable):
+    """Reject any byte-range overlap between a writable tensor (outputs,
+    ``scratch``, ``split_barriers``, ``launch_epochs``) and any other tensor.
+
+    Disjoint slices of a shared arena buffer are allowed for outputs and
+    ``scratch``; synchronization buffers still require whole-storage ownership.
+    """
+
+    def span(tensor):
+        lo = tensor.data_ptr()
+        return lo, lo + tensor.numel() * tensor.element_size()
+
+    w_spans = [(name, *span(t)) for name, t in writable]
+    r_spans = [(name, *span(t)) for name, t in readonly]
+    for i, (n1, lo1, hi1) in enumerate(w_spans):
+        for n2, lo2, hi2 in w_spans[i + 1 :]:
+            if lo1 < hi2 and lo2 < hi1:
+                raise ValueError(
+                    f"{n1} and {n2} overlap in device memory "
+                    f"([{lo1:#x}, {hi1:#x}) vs [{lo2:#x}, {hi2:#x}))"
+                )
+        for n2, lo2, hi2 in r_spans:
+            if lo1 < hi2 and lo2 < hi1:
+                raise ValueError(
+                    f"{n1} overlaps input {n2} in device memory "
+                    f"([{lo1:#x}, {hi1:#x}) vs [{lo2:#x}, {hi2:#x}))"
+                )
+
+
+def _split_barrier_key(split_barriers):
+    b_storage = split_barriers.untyped_storage()
+    b_nbytes = split_barriers.numel() * split_barriers.element_size()
+    if split_barriers.storage_offset() != 0 or b_storage.nbytes() != b_nbytes:
+        raise ValueError(
+            "split_barriers must own its whole storage (storage offset 0 and "
+            f"{split_barriers.numel()} elements spanning the storage); a sliced or "
+            f"offset view (offset {split_barriers.storage_offset()}, storage of "
+            f"{b_storage.nbytes()} bytes) is refused"
+        )
+    return b_storage, (b_storage.data_ptr(), b_nbytes, split_barriers.device.index)
+
+
+def _validate_split_barriers(split_barriers, launch_epochs):
+    """Validate ``split_barriers`` ownership and pairing compatibility without
+    recording a new claim (so a later failure in JIT compilation or scalar
+    conversion cannot poison an unused ``split_barriers`` buffer)."""
+    _b_storage, barrier_key = _split_barrier_key(split_barriers)
+    e_storage = launch_epochs.untyped_storage()
+    with _BARRIER_EPOCHS_LOCK:
+        for stale in [
+            k for k, (b_ref, _e_ref) in _BARRIER_EPOCHS.items() if b_ref() is None
+        ]:
+            del _BARRIER_EPOCHS[stale]
+        existing = _BARRIER_EPOCHS.get(barrier_key)
+        if existing is not None:
+            _b_ref, e_ref = existing
+            if e_ref() is not e_storage:
+                raise ValueError(
+                    "split_barriers is already paired with a different launch_epochs "
+                    "storage; plans sharing or reusing split_barriers must also share "
+                    "the same launch_epochs tensor"
+                )
+
+
+def _commit_split_barriers(split_barriers, launch_epochs):
+    """Record the ``(split_barriers, launch_epochs)`` storage pairing for the
+    lifetime of the ``split_barriers`` storage.
 
     Split barriers encode ``(epoch << 7) | count`` from ``launch_epochs``:
     reusing a ``split_barriers`` buffer with a different (or freshly zeroed)
@@ -293,17 +357,8 @@ def _claim_split_barriers(split_barriers, launch_epochs):
     plans while rejecting any re-pairing until ``split_barriers`` itself is
     released.
     """
-    b_storage = split_barriers.untyped_storage()
-    b_nbytes = split_barriers.numel() * split_barriers.element_size()
-    if split_barriers.storage_offset() != 0 or b_storage.nbytes() != b_nbytes:
-        raise ValueError(
-            "split_barriers must own its whole storage (storage offset 0 and "
-            f"{split_barriers.numel()} elements spanning the storage); a sliced or "
-            f"offset view (offset {split_barriers.storage_offset()}, storage of "
-            f"{b_storage.nbytes()} bytes) is refused"
-        )
+    b_storage, barrier_key = _split_barrier_key(split_barriers)
     e_storage = launch_epochs.untyped_storage()
-    barrier_key = (b_storage.data_ptr(), b_nbytes, split_barriers.device.index)
     with _BARRIER_EPOCHS_LOCK:
         for stale in [
             k for k, (b_ref, _e_ref) in _BARRIER_EPOCHS.items() if b_ref() is None
@@ -454,14 +509,52 @@ def init_sm120_plan(
     require("scratch", scratch, torch.float32, scratch_shape)
     require("split_barriers", split_barriers, torch.uint64, (SPLIT_BARRIER_WORDS,))
     require("launch_epochs", launch_epochs, torch.uint64, (sms,))
-    claim_launch_epochs(plan, launch_epochs, launch_sms)
-    _claim_split_barriers(split_barriers, launch_epochs)
+
+    readonly = [
+        ("x", x),
+        ("residual", residual),
+        ("post_mix", post_mix),
+        ("comb_res_mix", comb_res_mix),
+        ("fn", fn),
+        ("mix_scales", mix_scales),
+        ("mix_bases", mix_bases),
+        ("rmsnorm_weight", rmsnorm_weight),
+    ]
+    if shifted:
+        readonly.append(("shifted_prev_mix", shifted_prev_mix))
+    writable = [
+        ("new_residual", out["new_residual"]),
+        ("new_post_mix", out["new_post_mix"]),
+        ("new_comb_res_mix", out["new_comb_res_mix"]),
+        ("y_bf16", out["y_bf16"]),
+        ("scratch", scratch),
+        ("split_barriers", split_barriers),
+        ("launch_epochs", launch_epochs),
+    ]
+    if shifted:
+        writable.append(("new_prev_mix", out["new_prev_mix"]))
+    _check_no_overlap(readonly, writable)
+    _validate_split_barriers(split_barriers, launch_epochs)
+
+    # Convert scalars and compile/load the specialization before claiming
+    # launch_epochs / split_barriers so a failure here cannot poison unused state.
+    f_hc_norm_eps = float(hc_norm_eps)
+    f_hc_pre_eps = float(hc_pre_eps)
+    f_hc_post_scale = float(hc_post_scale)
+    f_sinkhorn_eps = float(sinkhorn_eps)
+    i_num_sinkhorn_iters = int(num_sinkhorn_iters)
+    f_rmsnorm_eps = float(rmsnorm_eps)
+    f_rmsnorm_scale = float(rmsnorm_scale)
 
     prev = shifted_prev_mix if shifted else post_mix
     new_prev = out["new_prev_mix"] if shifted else out["new_post_mix"]
     module, plan.library_path = load_sm120_program(
         hidden, shifted, producer, res_bound, use_tma=use_tma
     )
+    run_fn = module["run"]
+    claim_launch_epochs(plan, launch_epochs, launch_sms)
+    _commit_split_barriers(split_barriers, launch_epochs)
+
     plan.bindings = dict(
         x=x,
         residual=residual,
@@ -483,13 +576,13 @@ def init_sm120_plan(
         num_tokens=tokens,
         num_splits=splits,
         num_norm_parts=num_norm_parts,
-        hc_norm_eps=float(hc_norm_eps),
-        hc_pre_eps=float(hc_pre_eps),
-        hc_post_scale=float(hc_post_scale),
-        sinkhorn_eps=float(sinkhorn_eps),
-        num_sinkhorn_iters=int(num_sinkhorn_iters),
-        rmsnorm_eps=float(rmsnorm_eps),
-        rmsnorm_scale=float(rmsnorm_scale),
+        hc_norm_eps=f_hc_norm_eps,
+        hc_pre_eps=f_hc_pre_eps,
+        hc_post_scale=f_hc_post_scale,
+        sinkhorn_eps=f_sinkhorn_eps,
+        num_sinkhorn_iters=i_num_sinkhorn_iters,
+        rmsnorm_eps=f_rmsnorm_eps,
+        rmsnorm_scale=f_rmsnorm_scale,
         grid_x=launch_sms,
     )
     args = (
@@ -513,16 +606,16 @@ def init_sm120_plan(
         tokens,
         splits,
         num_norm_parts,
-        float(hc_norm_eps),
-        float(hc_pre_eps),
-        float(hc_post_scale),
-        float(sinkhorn_eps),
-        int(num_sinkhorn_iters),
-        float(rmsnorm_eps),
-        float(rmsnorm_scale),
+        f_hc_norm_eps,
+        f_hc_pre_eps,
+        f_hc_post_scale,
+        f_sinkhorn_eps,
+        i_num_sinkhorn_iters,
+        f_rmsnorm_eps,
+        f_rmsnorm_scale,
         launch_sms,
     )
-    plan._submission = (module["run"], args)
+    plan._submission = (run_fn, args)
     plan._retained = (
         module,
         x,

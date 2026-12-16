@@ -312,7 +312,7 @@ def test_sm120_mega_mhc_cuda_graph_and_epochs(hidden, shifted):
         previous = current
 
 
-def test_sm120_mega_mhc_caller_owned_buffers_and_errors():
+def test_sm120_mega_mhc_caller_owned_buffers_and_errors(monkeypatch):
     _require_sm120()
     sms = torch.cuda.get_device_properties(0).multi_processor_count
     barriers = torch.zeros(
@@ -411,6 +411,76 @@ def test_sm120_mega_mhc_caller_owned_buffers_and_errors():
     with pytest.raises(ValueError, match="16-byte aligned"):
         prepare_mega_mhc(**in1, sf_layout="bf16", out=bad_out)
 
+    # Overlapping buffers are refused (e.g., scratch aliasing split_barriers,
+    # outputs aliasing inputs or each other)
+    overlap_barriers = torch.zeros(
+        (_sm120.SPLIT_BARRIER_WORDS,), dtype=torch.uint64, device="cuda"
+    )
+    scratch_floats = _sm120.sm120_scratch_floats(1, 16)
+    with pytest.raises(ValueError, match="overlap"):
+        prepare_mega_mhc(
+            **in1,
+            sf_layout="bf16",
+            deterministic=True,
+            split_barriers=overlap_barriers,
+            scratch=overlap_barriers.view(torch.float32)[
+                524288 : 524288 + scratch_floats
+            ],
+        )
+    alias_out = {k: v.clone() for k, v in p1.outputs.items()}
+    alias_out["y_bf16"] = in1["x"]
+    with pytest.raises(ValueError, match="overlap"):
+        prepare_mega_mhc(**in1, sf_layout="bf16", out=alias_out)
+    alias_out2 = {k: v.clone() for k, v in p1.outputs.items()}
+    alias_out2["y_bf16"] = alias_out2["new_residual"][:, 0, :]
+    with pytest.raises(ValueError, match="overlap"):
+        prepare_mega_mhc(**in1, sf_layout="bf16", out=alias_out2)
+
+    # Disjoint 16-byte-aligned slices of a shared arena are permitted for scratch + outputs
+    arena = torch.empty((1 << 20,), dtype=torch.uint8, device="cuda")
+
+    def alloc_slice(offset, shape, dtype):
+        nbytes = int(torch.tensor(shape).prod().item()) * torch.empty((), dtype=dtype).element_size()
+        nbytes_aligned = (nbytes + 15) // 16 * 16
+        view = arena[offset : offset + nbytes].view(dtype).view(shape)
+        return view, offset + nbytes_aligned
+
+    off = 0
+    arena_scratch, off = alloc_slice(off, (scratch_floats,), torch.float32)
+    arena_out = {}
+    arena_out["new_residual"], off = alloc_slice(off, (1, 4, 4096), torch.bfloat16)
+    arena_out["new_post_mix"], off = alloc_slice(off, (1, 4, 1), torch.float32)
+    arena_out["new_comb_res_mix"], off = alloc_slice(off, (1, 4, 4), torch.float32)
+    arena_out["y_bf16"], off = alloc_slice(off, (1, 4096), torch.bfloat16)
+    p_arena = prepare_mega_mhc(
+        **in1,
+        sf_layout="bf16",
+        deterministic=True,
+        out=arena_out,
+        scratch=arena_scratch,
+    )
+    p_arena.run()
+    torch.cuda.synchronize()
+    _check_outputs(p_arena.outputs, _mhc_reference(in1), dup1)
+
+    # Failed preparation (e.g., module load error) must not poison unused split_barriers
+    retry_barriers = torch.zeros(
+        (_sm120.SPLIT_BARRIER_WORDS,), dtype=torch.uint64, device="cuda"
+    )
+
+    def _boom(*_args, **_kwargs):
+        raise RuntimeError("injected load failure")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(_sm120, "load_sm120_program", _boom)
+        with pytest.raises(RuntimeError, match="injected load failure"):
+            prepare_mega_mhc(**in1, sf_layout="bf16", split_barriers=retry_barriers)
+    gc.collect()
+    p_retry = prepare_mega_mhc(**in1, sf_layout="bf16", split_barriers=retry_barriers)
+    p_retry.run()
+    torch.cuda.synchronize()
+    _check_outputs(p_retry.outputs, _mhc_reference(in1), dup1)
+
     # update_fn() with no arg is a no-op; passing a new fn is refused
     p1.update_fn()
     with pytest.raises(ValueError, match="read the fn bound at plan time"):
@@ -434,3 +504,82 @@ def test_sm120_mega_mhc_caller_owned_buffers_and_errors():
             sf_layout="bf16",
             fnp=torch.empty((3, 32, 4 * 4096), dtype=torch.bfloat16, device="cuda"),
         )
+
+
+def _round_tf32_rna(t: torch.Tensor) -> torch.Tensor:
+    """Round FP32 tensor to TF32 using round-to-nearest-away (cvt.rna.tf32.f32)."""
+    u = t.contiguous().view(torch.int32).to(torch.int64) & 0xFFFFFFFF
+    # TF32 keeps top 19 bits (1 sign + 8 exp + 10 mantissa); round bit is bit 12.
+    # For normal/subnormal non-NaN values, cvt.rna adds 0x1000 and truncates low 13 bits.
+    rounded = (u + 0x1000) & ~0x1FFF
+    return rounded.to(torch.int32).view(torch.float32)
+
+
+def test_sm120_mega_mhc_h4096_tf32_precision_and_cancellation():
+    """Verify SM120a's documented single-pass TF32 projection precision on H=4096:
+    1) Typical relative L2 error vs full-precision FP32 reference is ~2e-5 (< 5e-5).
+    2) Cancellation-sensitive fn values match the TF32-rounded reference closely,
+       confirming cvt.rna.tf32.f32 rounding rather than SM100's 3-piece BF16 split."""
+    _require_sm120()
+    # 1. Realistic H=4096 normal inputs vs full-precision FP32 reference
+    inputs, duplicates = _make_inputs(200, 4096, False, seed=2026)
+    plan = prepare_mega_mhc(**inputs, sf_layout="bf16")
+    plan.run()
+    torch.cuda.synchronize()
+    ref_fp32 = _mhc_reference(inputs)
+    _check_outputs(plan.outputs, ref_fp32, duplicates)
+    for key in ("new_post_mix", "new_comb_res_mix"):
+        diff = (plan.outputs[key].float() - ref_fp32[key].float()).norm()
+        denom = ref_fp32[key].float().norm().clamp_min(1e-12)
+        assert float(diff / denom) < 5e-5, f"{key} rel L2 {float(diff / denom):.3e}"
+
+    # 2. Cancellation-sensitive fn: low-order bits below TF32 mantissa cancel to 0
+    #    after cvt.rna.tf32.f32, matching the TF32-quantized reference.
+    inputs_c, _ = _make_inputs(1, 4096, False, seed=2026)
+    inputs_c["x"].zero_()
+    inputs_c["residual"].fill_(1.0)
+    inputs_c["comb_res_mix"].copy_(torch.eye(4, device="cuda").view(1, 4, 4))
+    inputs_c["mix_scales"].fill_(0.1)
+    inputs_c["mix_bases"].zero_()
+    inputs_c["fn"].zero_()
+    inputs_c["fn"][4:8, :8192] = 2.0**-6 + 3.0 * 2.0**-19
+    inputs_c["fn"][4:8, 8192:] = -(2.0**-6)
+    plan_c = prepare_mega_mhc(**inputs_c, sf_layout="bf16")
+    plan_c.run()
+    torch.cuda.synchronize()
+    inputs_tf32 = dict(inputs_c, fn=_round_tf32_rna(inputs_c["fn"]))
+    ref_tf32 = _mhc_reference(inputs_tf32)
+    assert _calc_diff(plan_c.outputs["new_post_mix"], ref_tf32["new_post_mix"]) < 1e-6
+
+
+@pytest.mark.parametrize(
+    "tokens,hidden,shifted,deterministic",
+    (
+        (1, 4096, False, True),   # chunk TMA, 8 chunks/task (multi-chunk stage reuse)
+        (17, 5120, True, False),  # wg_k TMA, shifted exchange
+        (17, 4096, False, False), # wg_k TMA, normal exchange
+    ),
+)
+def test_sm120_mega_mhc_tma_stage_reuse_graph_replay(
+    tokens, hidden, shifted, deterministic
+):
+    """Repeated graph replays exercising multi-chunk TMA stage reuse and wg_k exchange."""
+    _require_sm120()
+    inputs, duplicates = _make_inputs(tokens, hidden, shifted, seed=31)
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        plan = prepare_mega_mhc(
+            **inputs, sf_layout="bf16", deterministic=deterministic
+        )
+        plan.run()
+    stream.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        plan.run()
+    stream.synchronize()
+    for _ in range(4):
+        with torch.cuda.stream(stream):
+            inputs["x"].add_(0.015625)
+            graph.replay()
+        stream.synchronize()
+        _check_outputs(plan.outputs, _mhc_reference(inputs), duplicates)

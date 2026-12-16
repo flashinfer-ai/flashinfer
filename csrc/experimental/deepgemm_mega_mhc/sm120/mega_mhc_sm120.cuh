@@ -257,6 +257,10 @@ __device__ __forceinline__ void fence_proxy_async_shared() {
     asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
 }
 
+__device__ __forceinline__ void mbar_arrive(u64* mbar) {
+    asm volatile("mbarrier.arrive.release.cta.shared::cta.b64 _, [%0];" :: "r"(smem_addr(mbar)) : "memory");
+}
+
 __device__ __forceinline__ void mbar_arrive_expect_tx(u64* mbar, u32 bytes) {
     asm volatile("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%0], %1;"
                  :: "r"(smem_addr(mbar)), "r"(bytes) : "memory");
@@ -283,11 +287,11 @@ __device__ __forceinline__ void tma_load_fn_3d(void* smem, u64* mbar, const Tens
 }
 
 __device__ __forceinline__ void bar_sync(int id, int num_threads) {
-    asm volatile("bar.sync %0, %1;" :: "r"(id), "r"(num_threads) : "memory");
+    asm volatile("barrier.cta.sync %0, %1;" :: "r"(id), "r"(num_threads) : "memory");
 }
 
 __device__ __forceinline__ void bar_arrive(int id, int num_threads) {
-    asm volatile("bar.arrive %0, %1;" :: "r"(id), "r"(num_threads) : "memory");
+    asm volatile("barrier.cta.arrive %0, %1;" :: "r"(id), "r"(num_threads) : "memory");
 }
 
 __device__ __forceinline__ void lds_v4_f32(const float* p, float (&v)[4]) {
@@ -706,7 +710,7 @@ struct MegaMhc {
         const int split_rem = NUM_K_BLOCKS % a.num_splits;
         float* stage_base = fn_smem + wg * (FN_STAGES * STAGE_FLOATS);
         u64* mbar_base = mbar + wg * FN_STAGES;
-        u32 phase0 = 0, phase1 = 0;
+        u32 phase0 = 0, phase1 = 0, xchg_phase = 0;
         const u64 res_pol = res_policy();
         const u64 x1_pol = policy_evict_last();
 
@@ -771,6 +775,7 @@ struct MegaMhc {
                         }
                     }
                     mma_chunk(buf, acc, stage_base + s * STAGE_FLOATS, g, t);
+                    fence_proxy_async_shared();
                 } else {
                     // fn chunk ci is in shared memory for every thread, and every warp is done with chunk ci - 1.
                     cp_async_wait_all();
@@ -795,21 +800,34 @@ struct MegaMhc {
                         sts_v4_f32(xchg + (k * 128 + tid_wg) * 4, exchange_word(acc, stats, 4 * k),
                                    exchange_word(acc, stats, 4 * k + 1), exchange_word(acc, stats, 4 * k + 2),
                                    exchange_word(acc, stats, 4 * k + 3));
-                    if constexpr (USE_TMA)
+                    if constexpr (USE_TMA) {
                         fence_proxy_async_shared();
-                    bar_arrive(WG_K_FILLED_BAR, 256);
-                    bar_sync(WG_K_READ_BAR, 256);       // WG0 has read them: the stages may be reused
+                        mbar_arrive(mbar + NUM_PRODUCER_WGS * FN_STAGES);
+                        mbar_wait(mbar + NUM_PRODUCER_WGS * FN_STAGES + 1, xchg_phase);
+                        xchg_phase ^= 1;
+                    } else {
+                        bar_arrive(WG_K_FILLED_BAR, 256);
+                        bar_sync(WG_K_READ_BAR, 256);       // WG0 has read them: the stages may be reused
+                    }
                 } else {
-                    bar_sync(WG_K_FILLED_BAR, 256);
+                    if constexpr (USE_TMA) {
+                        mbar_wait(mbar + NUM_PRODUCER_WGS * FN_STAGES, xchg_phase);
+                    } else {
+                        bar_sync(WG_K_FILLED_BAR, 256);
+                    }
 #pragma unroll
                     for (int k = 0; k < 4; ++k) {
                         float v[4];
                         lds_v4_f32(xchg + (k * 128 + tid_wg) * 4, v);
                         add_exchange(acc, stats, v, k);
                     }
-                    if constexpr (USE_TMA)
+                    if constexpr (USE_TMA) {
                         fence_proxy_async_shared();
-                    bar_arrive(WG_K_READ_BAR, 256);
+                        mbar_arrive(mbar + NUM_PRODUCER_WGS * FN_STAGES + 1);
+                        xchg_phase ^= 1;
+                    } else {
+                        bar_arrive(WG_K_READ_BAR, 256);
+                    }
                 }
                 if (wg == 0)
                     publish_split(task, m_block, row_in_block0, acc, stats, t, tid_wg, bar_id);
@@ -879,6 +897,8 @@ struct MegaMhc {
                     __syncwarp();                  // the warp's fn chunk is in shared memory
                 }
                 mma_chunk(buf, acc, stage, g, t);
+                if constexpr (USE_TMA)
+                    fence_proxy_async_shared();
                 __syncwarp();                  // every lane is done with the stage before it is reused
                 if (ci + 4 < num_chunks) {
                     if constexpr (USE_TMA) {
@@ -1289,6 +1309,10 @@ struct MegaMhc {
         if constexpr (USE_TMA) {
             if (tidx < NUM_PRODUCER_WGS * FN_STAGES)
                 mbar_init(mbar + tidx, 1);
+            if constexpr (PRODUCER == WG_K) {
+                if (tidx == NUM_PRODUCER_WGS * FN_STAGES || tidx == NUM_PRODUCER_WGS * FN_STAGES + 1)
+                    mbar_init(mbar + tidx, 128);
+            }
             fence_proxy_async_shared();
         }
         __syncthreads();
