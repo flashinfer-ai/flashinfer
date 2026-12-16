@@ -31,10 +31,10 @@ class Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig:
     input_norm_const controls BF16 input staging. Per-expert alpha tensors
     correct GEMM accumulators; fc1_norm_const scales intermediate quantization.
 
-    Distributed SwiGLU inference with BF16 combine uses a capacity-based
-    schedule when launch controls are omitted. An explicit schedule, work
-    assignment, bulk FC2 setting, epilogue flags, or fixed knob dictionary
-    keeps the manual defaults for the remaining controls.
+    Distributed SwiGLU inference with BF16 or quantized combine uses a
+    capacity-based schedule when launch controls are omitted. An explicit
+    schedule, work assignment, bulk FC2 setting, epilogue flags, or fixed knob
+    dictionary keeps the manual defaults for the remaining controls.
     """
 
     intermediate_size: int  # width after activation; FC1 N is 2*intermediate_size

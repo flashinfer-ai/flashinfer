@@ -71,15 +71,19 @@ def _config(config_cls, **overrides):
 
 
 _CAPACITY_SCHEDULE_CONFIGS = (
-    (Sm107_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig, 128),
-    (Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig, 256),
+    (Sm107_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig, 128, "bf16"),
+    (Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig, 256, "bf16"),
+    (Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig, 256, "nvfp4"),
+    (Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig, 256, "mxfp8"),
 )
 
 
-@pytest.mark.parametrize(("config_cls", "tile_k"), _CAPACITY_SCHEDULE_CONFIGS)
+@pytest.mark.parametrize(
+    ("config_cls", "tile_k", "combine_dtype"), _CAPACITY_SCHEDULE_CONFIGS
+)
 @pytest.mark.parametrize(("capacity", "tile_n"), [(128, 128), (2048, 256)])
 def test_inference_defaults_match_cache_miss(
-    monkeypatch, config_cls, tile_k, capacity, tile_n
+    monkeypatch, config_cls, tile_k, combine_dtype, capacity, tile_n
 ):
     from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import knob_cache
 
@@ -87,12 +91,14 @@ def test_inference_defaults_match_cache_miss(
     monkeypatch.setattr(knob_cache, "lookup_knobs", lookup)
     bootstrap = BootstrapConfig(rank=0, world_size=4)
     fleet = FleetParams(16, capacity, 1024, tuning_live_tokens=32)
-    backend = create_mega_kernel(_config(config_cls))
+    backend = create_mega_kernel(_config(config_cls, combine_dtype=combine_dtype))
     backend.bind_ep_bootstrap(bootstrap)
     config = backend._resolved_config(fleet)
     lookup.assert_not_called()
 
-    cache_backend = create_mega_kernel(_config(config_cls, knobs="cache"))
+    cache_backend = create_mega_kernel(
+        _config(config_cls, combine_dtype=combine_dtype, knobs="cache")
+    )
     cache_backend.bind_ep_bootstrap(bootstrap)
     assert config == cache_backend._resolved_config(fleet)
     lookup.assert_called_once()
@@ -102,21 +108,28 @@ def test_inference_defaults_match_cache_miss(
     assert config.fallback_cluster_shape_mn == (2, 1)
     assert config.schedule_policy == ("phase_interleave", None)
     assert config.work_id_mode == "atomic_counter"
-    assert config.fc2_use_bulk
-    assert config.fc2_tma_stages == 2
+    # The peer-facing bulk store cannot send packed FP4 data.
+    assert config.fc2_use_bulk is (combine_dtype != "nvfp4")
+    assert config.fc2_tma_stages == (None if combine_dtype == "nvfp4" else 2)
 
 
-@pytest.mark.parametrize("config_cls", [c for c, _ in _CAPACITY_SCHEDULE_CONFIGS])
 @pytest.mark.parametrize(
-    "overrides",
+    ("config_cls", "overrides"),
     [
-        {"schedule_policy": ("grouped", None)},
-        {"fc2_use_bulk": False},
-        {"cluster_shape_mn": (2, 1), "fallback_cluster_shape_mn": None},
-        {"knobs": {"epi_flag_batches": (2, 4)}},
-        {"combine_dtype": "nvfp4"},
-        {"batch_invariant": True},
-    ],
+        (config_cls, overrides)
+        for config_cls in (
+            Sm107_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig,
+            Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig,
+        )
+        for overrides in (
+            {"schedule_policy": ("grouped", None)},
+            {"fc2_use_bulk": False},
+            {"cluster_shape_mn": (2, 1), "fallback_cluster_shape_mn": None},
+            {"knobs": {"epi_flag_batches": (2, 4)}},
+            {"batch_invariant": True},
+        )
+    ]
+    + [(Sm107_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig, {"combine_dtype": "nvfp4"})],
 )
 def test_inference_preserves_manual_defaults(config_cls, overrides):
     backend = create_mega_kernel(_config(config_cls, **overrides))

@@ -272,7 +272,6 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
             and k.kernel_variant == "inference"
             and self.ep_world_size > 1
             and k.activation == "swiglu"
-            and k.combine_dtype == "bf16"
             and not k.batch_invariant
             and not k.combine_dedup
             and not k.in_kernel_fc2_reduce

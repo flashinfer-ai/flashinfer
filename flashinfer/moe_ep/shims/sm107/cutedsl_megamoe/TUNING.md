@@ -213,10 +213,11 @@ tuning during a FlashInfer `autotune_v2()` warmup. It uses the same candidates
 and sampled numerical checks as the offline tuner.
 
 Distributed NVFP4 and MXFP8 × MXFP4 SwiGLU inference with BF16 combine uses
-the cache-miss schedule when launch controls are omitted. It uses 4×1 preferred
-clusters with a 2×1 fallback and runs without a cache lookup. An explicit
-schedule, work assignment, bulk FC2 setting, epilogue flags, or fixed knob
-dictionary keeps the manual defaults for the remaining controls.
+the cache-miss schedule when launch controls are omitted, and so does NVFP4
+with NVFP4 or MXFP8 combine. It uses 4×1 preferred clusters with a 2×1
+fallback and runs without a cache lookup. An explicit schedule, work
+assignment, bulk FC2 setting, epilogue flags, or fixed knob dictionary keeps
+the manual defaults for the remaining controls.
 
 Automatic selection checks FlashInfer records first, then the MegaMoE cache
 file, using the same capacity/live-token buckets and numerical compatibility
