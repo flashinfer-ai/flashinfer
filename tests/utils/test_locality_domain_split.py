@@ -320,9 +320,10 @@ def test_locality_domain_rejects_non_cuda_devices():
 
 
 def test_split_empty_without_the_driver_library(monkeypatch):
-    """Without the CUDA driver library, ``split_empty`` gives None (the caller's
-    ordinary path), ``pointer_domain`` -1 and the domain count None (unknown),
-    not an OSError."""
+    """Without the CUDA driver library, ``split_empty`` gives None for a CUDA or
+    the default device (the caller's ordinary path), ``pointer_domain`` -1 and
+    the domain count None (unknown), not an OSError; a device that is not CUDA
+    is still an error."""
     from flashinfer import locality_domain as locality
 
     def no_driver():
@@ -330,6 +331,10 @@ def test_split_empty_without_the_driver_library(monkeypatch):
 
     monkeypatch.setattr(locality, "_driver", no_driver)
     assert locality.split_empty(64, 64, _cuda(0)) is None
+    assert locality.split_empty(64, 64) is None
+    for device in ("cpu", "cpu:0", torch.device("cpu", 0)):
+        with pytest.raises(locality.LocalityDomainError, match="CUDA device"):
+            locality.split_empty(64, 64, device)
     assert locality.pointer_domain(1 << 40) == -1
     assert locality._domain_count(0) is None
 

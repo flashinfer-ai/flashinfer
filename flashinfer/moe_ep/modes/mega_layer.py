@@ -171,15 +171,20 @@ class MoEEpMegaLayer(nn.Module):
             validate_bootstrap_world_size(bootstrap)
 
             if backend.transformed_weights is None:
-                validate_fleet_weights(
-                    weights,
-                    fleet_params,
-                    bootstrap.world_size,
-                    **(
-                        {"allow_shared_expert": True}
-                        if getattr(self._kernel, "supports_shared_expert", False)
-                        else {}
-                    ),
+                # with the backend's weight preparation, where that is a
+                # collective step: a rank whose pack is rejected then fails
+                # every rank instead of leaving them waiting in it
+                self._kernel.agree_on_weights(
+                    lambda: validate_fleet_weights(
+                        weights,
+                        fleet_params,
+                        bootstrap.world_size,
+                        **(
+                            {"allow_shared_expert": True}
+                            if getattr(self._kernel, "supports_shared_expert", False)
+                            else {}
+                        ),
+                    )
                 )
 
             if backend.transformed_weights is not None:

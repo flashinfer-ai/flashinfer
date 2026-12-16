@@ -159,6 +159,9 @@ class VariantBackend(MegaKernelBackend):
     def release_weights(self):
         self._fallback.release_weights()
 
+    def agree_on_weights(self, step):
+        return self._fallback.agree_on_weights(step)
+
     def prepare_transformed_weights(self, weights, bootstrap, fleet_params):
         return self._fallback.prepare_transformed_weights(
             weights, bootstrap, fleet_params

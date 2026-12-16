@@ -565,9 +565,10 @@ Pass standard-layout weights as usual: the backend copies them into the
 placement when it prepares them. Weights it already placed for the mode, in the
 mode's layout, such as another layer's `get_transformed_weights()`, are used as
 they are (one copy shared by the layers). The ranks prepare their weights
-together, as part of the layer's construction: if the preprocessing or the
-placement fails on any rank (e.g. a weight of the wrong shape, no
-locality-domain memory left), every rank raises. The layer then runs GenPhase
+together, as part of the layer's construction: if the validation of the weight
+pack, the preprocessing or the placement fails on any rank (e.g. a pack with the
+wrong expert count, a weight of the wrong shape, no locality-domain memory
+left), every rank raises. The layer then runs GenPhase
 with `schedule_policy=('decode', lead)` (a cached or explicit non-decode
 schedule is replaced by `('decode', None)`, and under `"on"` a `(4, 1)` cluster
 whose tiles do not fit the dies' halves by `(2, 1)`), so

@@ -7,7 +7,7 @@ CUDA and CuTe DSL imports are deferred until the backend is used.
 from __future__ import annotations
 
 import dataclasses
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any, Callable, TypeVar
 
 import torch
 
@@ -52,6 +52,8 @@ if TYPE_CHECKING:
     from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.block_scaled import (
         Sm107BlockScaledSymmBuffer,
     )
+
+_T = TypeVar("_T")
 
 
 @register_mega_kernel("sm107_nvfp4_nvfp4_bf16_cutedsl")
@@ -181,7 +183,7 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
     ) -> TransformedMegaWeights:
         """The kernel's layout of ``weights`` (routed, then shared). With
         ``die_aware``, preprocessing and placement are one step on every rank
-        together (:meth:`_agree`): a rank whose weights are rejected does not
+        together (:meth:`agree_on_weights`): a rank whose weights are rejected does not
         leave the others waiting."""
 
         def preprocess() -> TransformedMegaWeights:
@@ -196,7 +198,7 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
 
         if self._kernel_config.die_aware == "off":
             return preprocess()
-        return self._agree(lambda: self._place(preprocess()))
+        return self.agree_on_weights(lambda: self._place(preprocess()))
 
     def prepare_transformed_weights(
         self,
@@ -230,7 +232,7 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
             )
             return self._place(transformed_weights)
 
-        return self._agree(prepare)
+        return self.agree_on_weights(prepare)
 
     def release_weights(self) -> None:
         """Weights placed by die are driver memory: release the mappings whose
@@ -257,18 +259,20 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
         self._note_placed(transformed)
         return place_weights_by_die(transformed, self._kernel_config.die_aware)
 
-    def _agree(
-        self, prepare: Callable[[], TransformedMegaWeights]
-    ) -> TransformedMegaWeights:
-        """Run a die-aware weight preparation on every rank together (the
-        layer's constructor is a collective step): if it fails on any rank
-        (e.g. no locality-domain memory left on one device), every rank raises
-        here, before any continues into the collective setup alone, and the
-        ranks that succeeded drop what they placed."""
+    def agree_on_weights(self, step: Callable[[], _T]) -> _T:
+        """With ``die_aware``, run a step of the weight preparation (validating
+        the weight pack, preprocessing, placing) on every rank together: the
+        layer's construction is then a collective step, and if the step fails
+        on any rank (e.g. a pack with the wrong expert count, no
+        locality-domain memory left on one device), every rank raises here,
+        before any continues into the collective setup alone, and the ranks
+        that succeeded drop what they placed. Off: locally."""
+        if self._kernel_config.die_aware == "off":
+            return step()
         from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import comm
 
         return comm.prepare_local(
-            prepare,
+            step,
             self.ep_world_size,
             self.ep_comm_group if self.ep_world_size > 1 else None,
             phase="die_aware weight preparation",

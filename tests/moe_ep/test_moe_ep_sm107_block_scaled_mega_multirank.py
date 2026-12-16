@@ -1467,6 +1467,52 @@ def test_sm107_nvfp4_die_aware_failed_construction_releases_its_resources(
 
 @pytest.mark.arch_rubin
 @pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4, architecture=107)
+def test_sm107_nvfp4_die_aware_rejected_pack_stops_every_rank(monkeypatch):
+    """A weight pack rejected on one rank only (rank 0's has an expert too few)
+    fails the construction on every rank: the pack's validation joins the
+    die-aware weight preparation's agreement, so the other ranks do not wait
+    for rank 0 there. Nothing is placed, and each rank returns its runtime
+    reference."""
+    from flashinfer import locality_domain
+    from flashinfer.moe_ep.core.runtime import bootstrap as runtime_state
+
+    case = _die_aware_case(monkeypatch)
+    cfg = _die_aware_config("on")
+    runtime = _die_aware_runtime(case.bootstrap, cfg)
+    if case.rank == 0:
+        full = case.pack
+
+        def short_pack():
+            pack = full()
+            return MoEWeightPack(w13=pack.w13[1:], w2=pack.w2[1:])
+
+        case.pack = short_pack
+    split_empty, placements = locality_domain.split_empty, []
+
+    def counted(first, second, device=None):
+        placements.append(device)
+        return split_empty(first, second, device)
+
+    try:
+        references = runtime_state._STATE.ref_count
+        monkeypatch.setattr(locality_domain, "split_empty", counted)
+        _assert_raises_on_every_rank(
+            RuntimeError,
+            r"die_aware weight preparation failed on EP ranks.*w13\.shape\[0\] \(1\)",
+            lambda: _die_aware_layer(case, cfg, auto_bootstrap=True),
+        )
+        _assert_on_every_rank(
+            not placements
+            and runtime_state._STATE.ref_count == references
+            and not _queued_mappings(),
+            (len(placements), runtime_state._STATE.ref_count, references),
+        )
+    finally:
+        finalize_moe_ep_runtime(runtime)
+
+
+@pytest.mark.arch_rubin
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4, architecture=107)
 def test_sm107_nvfp4_die_aware_workspace_tuning(monkeypatch, tmp_path):
     """Workspace tuning of a die-aware layer searches GenPhase's die-aware
     knobs, for kernel_variant "auto" too (the layer runs GenPhase only), and

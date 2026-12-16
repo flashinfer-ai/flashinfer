@@ -509,6 +509,17 @@ def _index(device: torch.device | str | int | None) -> int:
     return int(_normalize_device(device).index)
 
 
+def _require_cuda(device: torch.device | str | int | None) -> None:
+    """LocalityDomainError for a ``device`` that is not CUDA, without a CUDA
+    call, so also where no CUDA driver is loaded (None and an integer name CUDA
+    devices)."""
+    if device is not None and not isinstance(device, int):
+        if torch.device(device).type != "cuda":
+            raise LocalityDomainError(
+                f"CUDA locality domains require a CUDA device, got {device}"
+            )
+
+
 def _domain_count(index: int) -> int | None:
     """The locality domains of device ``index``
     (``CU_DEVICE_ATTRIBUTE_LOCALITY_DOMAIN_COUNT``, at least 1), or None where
@@ -705,7 +716,9 @@ def split_empty(
     caller); a CUDA graph that reads it must not outlive its tensors. A failed
     allocation (the tensor's creation included) is undone; a step of that which
     fails is queued for :func:`release_deferred` with the ones after it.
-    LocalityDomainError for a ``device`` that is not CUDA."""
+    LocalityDomainError for a ``device`` that is not CUDA, also where no CUDA
+    driver is loaded."""
+    _require_cuda(device)
     try:
         cu = _driver()
     except Exception:  # noqa: BLE001 - no CUDA driver: the caller's ordinary path
@@ -808,11 +821,12 @@ def sm_die_map(device: torch.device | str | int | None = None) -> SmDieMap | Non
     ``_PROBE_MIN_RATIO`` times slower, both dies present, SM ids below
     ``SM_ID_LIMIT``); both are cached. Also None, but not cached, so that a later
     call asks again: where the domain count cannot be queried, while the
-    device's current stream captures a CUDA graph (the probe synchronizes the
-    device, so call this before a capture), or where the probe cannot run (its
-    memory cannot be allocated, or it raises). The probe's memory is released
-    before this returns (:func:`release_deferred`). LocalityDomainError for a
-    device that is not CUDA.
+    device's current stream captures a CUDA graph, or where the probe cannot
+    run (its memory cannot be allocated, or it raises). The probe's memory is
+    released before this returns (:func:`release_deferred`). The probe and that
+    release synchronize the device, so call this where no CUDA graph capture is
+    underway on the device, on any stream (only the current stream's capture
+    can be queried). LocalityDomainError for a device that is not CUDA.
     """
     idx = _index(device)
     if idx in _SM_DIE_MAPS:

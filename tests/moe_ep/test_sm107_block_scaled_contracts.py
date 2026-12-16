@@ -1336,6 +1336,38 @@ def test_die_aware_release_drains_the_placement_devices(monkeypatch):
     assert drained == [3]
 
 
+def test_die_aware_weight_steps_are_agreed_across_ranks(monkeypatch):
+    """agree_on_weights(), through which the layer also validates the weight
+    pack, runs a step locally with die_aware off and through the ranks'
+    agreement otherwise; the variant wrapper forwards it."""
+    from flashinfer.moe_ep import BootstrapConfig
+    from flashinfer.moe_ep.backends.mega.kernel.sm107.nvfp4_nvfp4_bf16_cutedsl.backend import (
+        Sm107Nvfp4BlockScaledMegaKernelBackend,
+    )
+    from flashinfer.moe_ep.backends.mega.kernel.variant_selection import (
+        VariantBackend,
+    )
+
+    agreed = []
+
+    def prepare_local(step, world_size, group, *, phase):
+        agreed.append(phase)
+        return step()
+
+    monkeypatch.setattr(comm, "prepare_local", prepare_local)
+    for mode in ("off", "on", "expert_half"):
+        backend = Sm107Nvfp4BlockScaledMegaKernelBackend(
+            _die_aware_backend_config(mode)
+        )
+        backend.bind_ep_bootstrap(
+            BootstrapConfig(rank=0, world_size=1, auto_bootstrap=False)
+        )
+        assert backend.agree_on_weights(lambda: mode) == mode
+        wrapper = SimpleNamespace(_fallback=backend)
+        assert VariantBackend.agree_on_weights(wrapper, lambda: mode) == mode
+    assert agreed == ["die_aware weight preparation"] * 4
+
+
 @pytest.mark.parametrize(
     "usable,refused",
     [(212, None), (106, "106 of 212"), (None, "cannot report")],
