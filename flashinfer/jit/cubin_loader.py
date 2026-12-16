@@ -129,10 +129,7 @@ def download_file(
             # Preserve that file's identity for readers such as the compiler.
             if expected_sha256 is not None:
                 started = time.perf_counter()
-                if (
-                    load_cubin(destination, expected_sha256, record_event=False)
-                    is not None
-                ):
+                if _read_cubin(destination, expected_sha256) is not None:
                     deferred_event = (
                         "cubin_load",
                         os.path.basename(destination),
@@ -213,7 +210,7 @@ def download_file(
         if deferred_event is not None:
             event, name, seconds, fields = deferred_event
             # FileLock.__exit__ has run before this outer finally block.
-            _record_jit_event(event, name, seconds, **fields)
+            _record_jit_event(event, name, seconds, background=True, **fields)
 
     return None
 
@@ -251,17 +248,9 @@ def verify_cubin(cubin_path: str, expected_sha256: str) -> bool:
     return True
 
 
-def load_cubin(
-    cubin_path: str, sha256: str, *, record_event: bool = True
-) -> bytes | None:
-    """
-    Load a cubin from the provided local path and
-    ensure that the sha256 signature matches.
-
-    Return its bytes (which may be empty) on success, or None on failure.
-    """
+def _read_cubin(cubin_path: str, sha256: str) -> bytes | None:
+    """Read and validate a cached cubin without emitting timing events."""
     logger.debug(f"Loading from {cubin_path}")
-    started = time.perf_counter()
     try:
         with open(cubin_path, mode="rb") as f:
             cubin = f.read()
@@ -275,9 +264,22 @@ def load_cubin(
     except Exception as e:
         logger.debug(f"Cannot read {cubin_path}: {e}")
         return None
-    if record_event:
+    return cubin
+
+
+def load_cubin(cubin_path: str, sha256: str) -> bytes | None:
+    """Load a cubin and validate its checksum.
+
+    Return its bytes (which may be empty) on success, or None on failure.
+    """
+    started = time.perf_counter()
+    cubin = _read_cubin(cubin_path, sha256)
+    if cubin is not None:
         _record_jit_event(
-            "cubin_load", os.path.basename(cubin_path), time.perf_counter() - started
+            "cubin_load",
+            os.path.basename(cubin_path),
+            time.perf_counter() - started,
+            background=True,
         )
     return cubin
 

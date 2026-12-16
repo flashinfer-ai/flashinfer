@@ -5,9 +5,10 @@ import json
 import logging
 import os
 import platform
+import queue
 import threading
 import time
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from datetime import datetime
 from pathlib import Path
 from typing import (
@@ -109,11 +110,68 @@ class FlashInferJITLogger(logging.Logger):
 logger = FlashInferJITLogger("flashinfer.jit")
 
 
-def _record_jit_event(event: str, name: str, seconds: float, **fields: Any) -> None:
-    """Append one timing event to FLASHINFER_JIT_BUILD_LOG as JSONL.
+_artifact_log_queue: queue.Queue[tuple[str, bytes]] = queue.Queue(maxsize=256)
+_artifact_log_lock = threading.Lock()
+_artifact_log_worker: threading.Thread | None = None
 
-    A single O_APPEND write keeps concurrent processes from interleaving records.
-    """
+
+def _reset_artifact_log_after_fork() -> None:
+    # The parent's worker does not survive in the child, and its locks may be held.
+    global _artifact_log_queue, _artifact_log_lock, _artifact_log_worker
+    _artifact_log_queue = queue.Queue(maxsize=256)
+    _artifact_log_lock = threading.Lock()
+    _artifact_log_worker = None
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_artifact_log_after_fork)
+
+
+def _append_jit_event(log_path: str, line: bytes) -> None:
+    # A single O_APPEND write keeps concurrent processes from interleaving records.
+    fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+    try:
+        os.write(fd, line)
+    finally:
+        os.close(fd)
+
+
+def _write_artifact_log(events: queue.Queue[tuple[str, bytes]]) -> None:
+    while True:
+        path, line = events.get()
+        try:
+            _append_jit_event(path, line)
+        except OSError:
+            # Artifact telemetry is best-effort; do not block on another log sink.
+            pass
+        finally:
+            events.task_done()
+
+
+def _enqueue_artifact_log(log_path: str, line: bytes) -> None:
+    global _artifact_log_worker
+    if _artifact_log_worker is None:
+        with _artifact_log_lock:
+            if _artifact_log_worker is None:
+                worker = threading.Thread(
+                    target=_write_artifact_log,
+                    args=(_artifact_log_queue,),
+                    name="flashinfer-artifact-log",
+                    daemon=True,
+                )
+                try:
+                    worker.start()
+                except (OSError, RuntimeError):
+                    return
+                _artifact_log_worker = worker
+    with suppress(queue.Full):
+        _artifact_log_queue.put_nowait((log_path, line))
+
+
+def _record_jit_event(
+    event: str, name: str, seconds: float, *, background: bool = False, **fields: Any
+) -> None:
+    """Record a timing event, optionally without log filesystem I/O on the caller."""
     log_path = os.environ.get("FLASHINFER_JIT_BUILD_LOG")
     if not log_path:
         return
@@ -127,12 +185,12 @@ def _record_jit_event(event: str, name: str, seconds: float, **fields: Any) -> N
             "time": round(time.time(), 3),
         }
     )
+    encoded = (line + "\n").encode()
+    if background:
+        _enqueue_artifact_log(log_path, encoded)
+        return
     try:
-        fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
-        try:
-            os.write(fd, (line + "\n").encode())
-        finally:
-            os.close(fd)
+        _append_jit_event(log_path, encoded)
     except OSError as e:
         logger.warning_once("Cannot write JIT build log %s: %s", log_path, str(e))
 
@@ -619,7 +677,12 @@ class JitSpecNvcc(JitSpec):
                         "Trying another provider or falling back to JIT build."
                     )
                     continue
-                _record_jit_event("aot_load", self.name, time.perf_counter() - started)
+                _record_jit_event(
+                    "aot_load",
+                    self.name,
+                    time.perf_counter() - started,
+                    background=True,
+                )
                 if artifact.cuda_architectures is None:
                     return module
                 loaded_modules.append((artifact, module))

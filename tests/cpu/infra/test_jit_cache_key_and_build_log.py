@@ -22,6 +22,8 @@ import hashlib
 import importlib.util
 import json
 import time
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -353,10 +355,59 @@ def test_build_log_aot_load(tmp_path, monkeypatch):
     monkeypatch.setattr(jit_core.jit_env, "get_aot_artifacts", lambda name: (artifact,))
     monkeypatch.setattr(spec, "load", lambda path: "prebuilt")
     assert spec.build_and_load() == "prebuilt"
+    jit_core._artifact_log_queue.join()
     record = json.loads(log.read_text())
     assert record["event"] == "aot_load"
     assert record["name"] == spec.name
     assert record["seconds"] >= 0
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("download", [False, True])
+def test_cubin_delivery_does_not_wait_for_timing_log(tmp_path, monkeypatch, download):
+    from flashinfer.jit import cubin_loader
+
+    log = tmp_path / "builds.jsonl"
+    monkeypatch.setenv("FLASHINFER_JIT_BUILD_LOG", str(log))
+    monkeypatch.delenv("FLASHINFER_CUBIN_CHECKSUM_DISABLED", raising=False)
+    dest = tmp_path / "kernel.cubin"
+    content = b"compiled kernel"
+    digest = hashlib.sha256(content).hexdigest()
+    entered, release = Event(), Event()
+    open_file = jit_core.os.open
+
+    def blocked_open(path, *args, **kwargs):
+        if path == str(log):
+            entered.set()
+            release.wait()
+        return open_file(path, *args, **kwargs)
+
+    monkeypatch.setattr(jit_core.os, "open", blocked_open)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            if download:
+                session = Mock()
+                session.get.return_value.content = content
+                result = pool.submit(
+                    cubin_loader.download_file,
+                    "https://example.org/kernel.cubin",
+                    str(dest),
+                    session=session,
+                    expected_sha256=digest,
+                )
+            else:
+                dest.write_bytes(content)
+                result = pool.submit(cubin_loader.load_cubin, str(dest), digest)
+            assert entered.wait(timeout=5)
+            assert not log.exists()
+            assert result.result(timeout=5) == (True if download else content)
+            assert dest.read_bytes() == content
+        finally:
+            release.set()
+            jit_core._artifact_log_queue.join()
+    assert json.loads(log.read_text())["event"] == (
+        "cubin_download" if download else "cubin_load"
+    )
 
 
 @pytest.mark.cpu_only
@@ -385,6 +436,7 @@ def test_build_log_cubin_download_and_reuse(tmp_path, monkeypatch):
             expected_sha256=hashlib.sha256(content).hexdigest(),
         )
     session.get.assert_called_once()
+    jit_core._artifact_log_queue.join()
     records = [json.loads(line) for line in log.read_text().splitlines()]
     assert [r["event"] for r in records] == ["cubin_download", "cubin_load"]
     assert records[0]["bytes"] == len(content)
