@@ -639,25 +639,34 @@ def test_lse(case, with_lengths):
     assert_close(case, a, out)
 
 
+def _lse_call_inputs(a, shared):
+    """Positions, block table and lengths of the LSE call; ``shared``: one identity table + pool slots (DCP rank call)."""
+    lengths = (a["positions"] >= 0).sum(dim=1, dtype=torch.int32)
+    if not shared:
+        return a["positions"], a["block_table"], lengths
+    pos, bt = a["positions"], a["block_table"]
+    rows_total = a["query"].shape[0]
+    req = torch.arange(rows_total, device="cuda") // (rows_total // bt.shape[0])
+    page = torch.gather(bt[req].long(), 1, (pos.clamp(min=0) // 64).long())
+    slots = (
+        torch.where(pos >= 0, page * 64 + pos % 64, pos).to(torch.int32).contiguous()
+    )
+    ident = torch.arange(a["kv_cache"].shape[0], dtype=torch.int32, device="cuda")[
+        None, :
+    ].contiguous()
+    return slots, ident, lengths
+
+
 def test_shared_block_table():
     """One shared identity table + pool slots as positions gives the per-request result (DCP rank call shape)."""
     if _target_module() != "sm103":
         pytest.skip("shared_block_table runs the sm103 mtp0 kernel")
     a = make_inputs(decode(150, 2, 600))
     rows_total = a["query"].shape[0]
-    bt, pos = a["block_table"], a["positions"]
-    req = torch.arange(rows_total, device="cuda") // (rows_total // bt.shape[0])
-    page = torch.gather(bt[req].long(), 1, (pos.clamp(min=0) // 64).long())
-    slots = (
-        torch.where(pos >= 0, page * 64 + pos % 64, pos).to(torch.int32).contiguous()
-    )
-    lengths = (pos >= 0).sum(dim=1, dtype=torch.int32)
-    ident = torch.arange(a["kv_cache"].shape[0], dtype=torch.int32, device="cuda")[
-        None, :
-    ].contiguous()
     ws = _workspace(torch.cuda.current_device())
     outs = []
-    for p, t, kw in ((pos, bt, {}), (slots, ident, {"shared_block_table": True})):
+    for shared in (False, True):
+        p, t, lengths = _lse_call_inputs(a, shared)
         out = torch.zeros_like(a["query"], dtype=torch.bfloat16)
         lse = torch.empty((rows_total, HEADS), device="cuda")
         core_attention_nvfp4(
@@ -671,10 +680,77 @@ def test_shared_block_table():
             out=out,
             lse=lse,
             lengths=lengths,
-            **kw,
+            shared_block_table=shared,
         )
         outs.append((out, lse))
     assert torch.equal(outs[0][0], outs[1][0]) and torch.equal(outs[0][1], outs[1][1])
+
+
+@pytest.mark.parametrize("shared", [False, True], ids=["per-request", "shared-table"])
+@pytest.mark.parametrize(
+    "captured, replayed",
+    [
+        (decode(1, 2, 131072), decode(1, 2, 131072)),  # key-split mtp0
+        (decode(57, 2, 1500), decode(57, 2, 1500)),  # shorter than 2048 keys
+        (decode(150, 2, 600), decode(150, 2, 600, empty=3)),  # rows turn empty
+        (decode(150, 2, 600, empty=3), decode(150, 2, 600)),  # empty rows fill up
+    ],
+    ids=["split", "short", "rows-empty", "rows-filled"],
+)
+def test_cuda_graph_lse(captured, replayed, shared):
+    """A graph captured with ``lse`` and ``lengths`` replays other lengths and padded rows to the eager bits."""
+    if _target_module() != "sm103":
+        pytest.skip("the LSE variants are built for the sm103 mtp0 kernel")
+    a = make_inputs(captured, seed=1)
+    positions, table, lengths = _lse_call_inputs(a, shared)
+    static = {"positions": positions, "block_table": table, "lengths": lengths}
+    out = torch.full_like(a["query"], float("nan"), dtype=torch.bfloat16)
+    lse = torch.full((a["query"].shape[0], HEADS), float("nan"), device="cuda")
+    workspace = _workspace(torch.cuda.current_device())
+
+    def call():
+        core_attention_nvfp4(
+            a["query"],
+            a["kv_cache"],
+            static["positions"],
+            static["block_table"],
+            workspace,
+            bmm1_scale=BMM1,
+            bmm2_scale=BMM2,
+            out=out,
+            lse=lse,
+            lengths=static["lengths"],
+            shared_block_table=shared,
+        )
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        call()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        call()
+    b = make_inputs(replayed, seed=2)
+    for name in ("query", "kv_cache"):
+        a[name].copy_(b[name])
+    for name, new in zip(
+        ("positions", "block_table", "lengths"),
+        _lse_call_inputs(b, shared),
+        strict=False,
+    ):
+        static[name].copy_(new)
+    out.fill_(float("nan"))
+    lse.fill_(float("nan"))
+    graph.replay()
+    torch.cuda.synchronize()
+    got = (out.clone(), lse.clone())
+    out.fill_(float("nan"))
+    lse.fill_(float("nan"))
+    call()
+    torch.cuda.synchronize()
+    assert not torch.isnan(got[0]).any() and not torch.isnan(got[1]).any()
+    assert torch.equal(got[0], out) and torch.equal(got[1], lse)
 
 
 @pytest.mark.parametrize(
