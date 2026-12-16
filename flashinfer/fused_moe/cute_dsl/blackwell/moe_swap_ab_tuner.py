@@ -17,6 +17,7 @@ limitations under the License.
 """Tactics for Blackwell MoE with weights on A and routed activations on B."""
 
 import itertools
+import os
 from typing import Any, List, Tuple
 
 import torch
@@ -154,4 +155,29 @@ def get_valid_swap_ab_tactics(runner, inputs: List[torch.Tensor]) -> List[Tuple]
                 return False
         return True
 
-    return [tactic for tactic in ALL_SWAP_AB_MOE_TACTICS if tactic_ok(tactic)]
+    tactics = [tactic for tactic in ALL_SWAP_AB_MOE_TACTICS if tactic_ok(tactic)]
+    if runner.quant_mode == "w4a4" and not _swap_ab_full_tactics():
+        tactics = shortlist_swap_ab_tactics(tactics) or tactics
+    return tactics
+
+
+def _swap_ab_full_tactics() -> bool:
+    """``FLASHINFER_CUTE_DSL_MOE_SWAP_AB_FULL_TACTICS=1`` profiles every legal tactic."""
+    return os.environ.get("FLASHINFER_CUTE_DSL_MOE_SWAP_AB_FULL_TACTICS", "0") == "1"
+
+
+# (FC1, FC2) K-step depths of the shortlist.
+_SHORTLIST_K_STEPS = ((4, 4), (8, 4))
+
+
+def shortlist_swap_ab_tactics(tactics: List[Tuple]) -> List[Tuple]:
+    """Keep the two largest legal routing tiles, 2-CTA FC1 and two K-step
+    pairs: at most 24 of up to 160 legal candidates per bucket."""
+    route_tiles = sorted({tactic[0] for tactic in tactics})[-2:]
+    return [
+        tactic
+        for tactic in tactics
+        if tactic[0] in route_tiles
+        and tactic[1][1][0] == 2
+        and tuple(tactic[3]) in _SHORTLIST_K_STEPS
+    ]
