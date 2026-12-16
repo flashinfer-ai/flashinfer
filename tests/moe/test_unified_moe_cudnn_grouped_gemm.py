@@ -1030,20 +1030,43 @@ def test_cudnn_layer_reuse_across_token_counts(key):
 @pytest.mark.parametrize("key", _BLOCK_SCALE_FAMILY_PARAMS[:1])
 def test_cudnn_layer_winner_follows_the_engine_exclusion(key, monkeypatch):
     """The layer selects again when the engines left out change, since a cached
-    tactic indexes the plans left after the exclusion; each output is right."""
+    tactic indexes the plans left after the exclusion; each output is right.
+
+    Both settings leave out every engine the table lists for this device, so no
+    known-bad engine runs. ``1`` also leaves out an extra entry that applies on no
+    device by default, so the two settings always leave out different engines.
+    """
+    from flashinfer.grouped_mm.cudnn import core
+
+    extra = core._BadCudnnEngine(
+        graph="moe_block_scale_mxfp8",
+        engine="test-entry-applied-only-by-the-override",
+        sm_majors=(),
+        cudnn_first_bad=0,
+        cudnn_first_fixed=None,
+        issue="https://example.invalid/test",
+    )
+    monkeypatch.setattr(core, "_BAD_CUDNN_ENGINES", (*core._BAD_CUDNN_ENGINES, extra))
     family = _FAMILIES[key]
     torch.manual_seed(31)
     case = _make_case(family, 24, 8, 2, 256, 128)
     layer = _layer(case)
-    for setting in ("0", "1"):
-        monkeypatch.setenv("FLASHINFER_CUDNN_EXCLUDE_BAD_ENGINES", setting)
-        try:
-            result = layer(case.act, case.weights)
-        except RuntimeError as err:
-            if "cuDNN offers only plans of" not in str(err):
-                raise
-            pytest.skip("every plan cuDNN offers here is a listed engine")
-        _assert_matches_reference(_check_unfinalized(result, case), case)
+    core._build_cudnn_moe_block_scale_grouped_gemm_graph.cache_clear()
+    try:
+        for setting in (None, "1"):
+            if setting is None:
+                monkeypatch.delenv(core._CUDNN_BAD_ENGINES_ENV, raising=False)
+            else:
+                monkeypatch.setenv(core._CUDNN_BAD_ENGINES_ENV, setting)
+            try:
+                result = layer(case.act, case.weights)
+            except RuntimeError as err:
+                if "cuDNN offers only plans of" not in str(err):
+                    raise
+                pytest.skip("every plan cuDNN offers here is a listed engine")
+            _assert_matches_reference(_check_unfinalized(result, case), case)
+    finally:
+        core._build_cudnn_moe_block_scale_grouped_gemm_graph.cache_clear()
     assert len(layer._winners) == 2
 
 
