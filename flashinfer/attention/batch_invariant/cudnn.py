@@ -3,8 +3,8 @@
 """The cuDNN batch-invariant attention class behind ``backend="auto", batch_invariant=True`` on the paged decode, paged
 prefill and ragged prefill wrappers wherever cuDNN-FE provides it: SM90, SM120, SM121, where FlashInfer's own class has no kernel, and
 SM100 / SM103 (``wrappers.AUTO_CUDNN_ARCHS``; FlashInfer's class remains the delegate there on a cuDNN-FE without the class, and
-for the bidirectional-ranges wrapper, and plans windowed layers and a low-bit KV cache at head_dim 256 other than
-per-tensor fp8 on it: ``wrappers.auto_keeps_flashinfer_class``). SM107 keeps FlashInfer's class; its members below are reached by forcing the routing.
+for the bidirectional-ranges wrapper, and plans windowed layers at head_dim 256 and a low-bit KV cache at head_dim 256
+other than per-tensor fp8 on it: ``wrappers.auto_keeps_flashinfer_class``). SM107 keeps FlashInfer's class; its members below are reached by forcing the routing.
 
 cuDNN-FE runs the class through its graph API with the ``BATCH_INVARIANT`` numerical note (``pygraph.sdpa``; FROST engines
 ``sdpa_fwd_sm90_bi`` on SM90, ``sdpa_fwd_sm100_bi`` / ``sdpa_fwd_sm100_bi_swap`` on SM100 / SM103, ``sdpa_fwd_sm107_bi`` on
@@ -80,6 +80,8 @@ _NVFP4_KV = (torch.uint8,) + (
     (torch.float4_e2m1fn_x2,) if hasattr(torch, "float4_e2m1fn_x2") else ()
 )
 _FP8_HEAD_DIMS = (64, 128)
+# the right bound of a masked plan's window band: past any KV length, so the band cuts only on the left
+_MASKED_BAND_RIGHT = 1 << 20
 # kv_fmt of a plan: "half" (the dtype of Q), "fp8", "nvfp4" or "th" (fp8 with per-(token, KV head) scales)
 _SCALED_FMTS = ("nvfp4", "th")  # formats with kv_cache_sf tensors
 
@@ -801,12 +803,6 @@ class CudnnBatchInvariantAttention:
                 + ("without" if masked else "with")
                 + " custom_mask_buf",
                 "a mask in every plan of a wrapper built with custom_mask_buf, and in none otherwise",
-            )
-        if masked and window_left not in (None, -1):
-            raise unsupported(
-                CLASS,
-                f"window_left {window_left} with a custom mask",
-                "a custom mask without a window (the mask names every visible key)",
             )
         if logits_soft_cap is not None and logits_soft_cap > 0:
             raise unsupported(
@@ -1627,6 +1623,19 @@ class CudnnBatchInvariantAttention:
             strides[1], strides[2] = strides[2], strides[1]
         return tuple(dims), tuple(strides)
 
+    @staticmethod
+    def _band(p, cudnn) -> dict:
+        """The window as cuDNN-FE's diagonal band. Unmasked: the bottom-right causal mask and a left bound. With a custom
+        mask the graph is non-causal (the key_mask names the keys), so the window is a bottom-right band whose right bound
+        lies past every key: a query at KV position ``i`` sees keys ``[i - window_left, ...]`` ANDed with its mask row."""
+        if p["window"] < 0:
+            return {}
+        band = {"diagonal_band_left_bound": p["window"] + 1}
+        if p.get("masked", False):
+            band["diagonal_alignment"] = cudnn.diagonal_alignment.BOTTOM_RIGHT
+            band["diagonal_band_right_bound"] = _MASKED_BAND_RIGHT
+        return band
+
     def _execute(
         self, p, q, k, v, out, stats, sinks, descales=(1.0, 1.0), sf=()
     ) -> None:
@@ -1923,7 +1932,7 @@ class CudnnBatchInvariantAttention:
             seq_len_q=nodes["seq_q"],
             seq_len_kv=nodes["seq_kv"],
             sink_token=nodes.get("sink"),
-            diagonal_band_left_bound=p["window"] + 1 if p["window"] >= 0 else None,
+            **self._band(p, cudnn),
             **paging,
         )
         ot, oh = out.stride(0), out.stride(1)

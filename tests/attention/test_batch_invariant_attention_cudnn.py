@@ -1719,16 +1719,21 @@ def _skip_unless_auto_fallback():
         )
 
 
+@pytest.mark.parametrize("d", [128, 256])
 @pytest.mark.parametrize("kind", ["prefill", "ragged"])
-def test_auto_windowed_layer_runs_one_class(kind, real_routing, monkeypatch):
-    """SM100 / SM103 under ``backend="auto"``: every plan of a windowed layer runs FlashInfer's class -- prefill (paged or
-    ragged), chunked prefill, decode, multi-token decode and a masked verify plan -- with one set of bits per token, those of
-    FlashInfer's class, under its receipt. A layer without a window keeps cuDNN's class."""
+def test_auto_windowed_layer_runs_one_class(kind, d, real_routing, monkeypatch):
+    """SM100 / SM103 under ``backend="auto"``: every plan of a windowed layer -- prefill (paged or ragged), chunked
+    prefill, decode, multi-token decode and a masked verify plan -- runs one class with one set of bits per token: cuDNN's
+    at head_dim 128 (a custom mask with the window is its key_mask ANDed with a bottom-right band), FlashInfer's at 256
+    (under its receipt, until cuDNN's class serves a window with a mask there). A layer without a window runs cuDNN's."""
     from flashinfer.attention.batch_invariant import wrappers
     from flashinfer.batch_invariant import fingerprint
 
     _skip_unless_auto_fallback()
-    d, dtype, window = 128, torch.bfloat16, 300
+    on_fi = d == 256
+    if not on_fi and not cudnn_class.sm100_key_mask(torch.cuda.get_device_capability()):
+        pytest.skip("cuDNN-FE's key_mask on SM100 / SM103")
+    dtype, window = torch.bfloat16, 300
     reqs = _problem(d, dtype)
     tail = lambda k: [(r, n - k, n) for r, n in enumerate(LENGTHS)]  # noqa: E731
     reference = _run(kind, reqs, _full(LENGTHS), d, dtype, window=window)
@@ -1751,6 +1756,16 @@ def test_auto_windowed_layer_runs_one_class(kind, real_routing, monkeypatch):
     }
     for label, rows in phases.items():
         _assert_same(reference, rows, label)
+    for r, t in [(0, 0), (0, 299), (0, 300), (0, 1099), (1, 516), (3, 2)]:
+        o_ref, _ = _reference(reqs, d, r, t, window=window)
+        torch.testing.assert_close(
+            reference[(r, t)][0].float(), o_ref, atol=2e-2, rtol=2e-2
+        )
+    want = (
+        wrappers.BatchInvariantAttention
+        if on_fi
+        else cudnn_class.CudnnBatchInvariantAttention
+    )
     unwindowed = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
         _ws(), "NHD", backend="auto", batch_invariant=True
     )
@@ -1764,9 +1779,12 @@ def test_auto_windowed_layer_runs_one_class(kind, real_routing, monkeypatch):
         "BatchPrefillWithPagedKVCacheWrapper",
     ):
         dims = dict(head_dim=d, causal=True, device=torch.device("cuda"))
-        assert not fingerprint(op, window_left=window, **dims).startswith("attn-cudnn-")
+        assert (
+            fingerprint(op, window_left=window, **dims).startswith("attn-cudnn-")
+            != on_fi
+        )
         assert fingerprint(op, **dims).startswith("attn-cudnn-")
-    # a masked verify plan of the windowed layer: FlashInfer's class, and a causal-pattern mask keeps the causal bits
+    # a masked verify plan of the windowed layer: the layer's class, and a causal-pattern mask keeps the decode bits
     q_len, kv_lens = 3, [n for n in LENGTHS if n >= 3]
     segs = [(r, n - q_len, n) for r, n in enumerate(kv_lens)]
     flat = torch.cat([m.flatten() for m in _causal_masks(q_len, kv_lens)]).cuda()
@@ -1788,16 +1806,67 @@ def test_auto_windowed_layer_runs_one_class(kind, real_routing, monkeypatch):
         custom_mask=flat,
         window_left=window,
     )
-    assert isinstance(w._batch_invariant.delegate, wrappers.BatchInvariantAttention)
+    assert isinstance(w._batch_invariant.delegate, want)
     q = torch.cat([reqs[r][0][lo:kv] for r, lo, kv in segs])
     out, lse = w.run(q, pools, return_lse=True)
     _assert_same(reference, _rows(segs, out, lse), "masked verify")
-    monkeypatch.setattr(wrappers, "AUTO_CUDNN_ARCHS", ())
-    _assert_same(
-        reference,
-        _run(kind, reqs, _full(LENGTHS), d, dtype, window=window),
-        "FlashInfer's class",
+    if on_fi:
+        monkeypatch.setattr(wrappers, "AUTO_CUDNN_ARCHS", ())
+        _assert_same(
+            reference,
+            _run(kind, reqs, _full(LENGTHS), d, dtype, window=window),
+            "FlashInfer's class",
+        )
+
+
+def test_custom_mask_with_window_matches_reference():
+    """cuDNN's class: tree masks (speculative verify) with a sliding window match an fp32 reference of the mask ANDed with
+    the window (a row at KV position i sees keys from i - window_left), and keep their bits alone and from the packed mask."""
+    if (
+        torch.cuda.get_device_capability() not in _SM100_SM103
+        or not cudnn_class.sm100_key_mask()
+    ):
+        pytest.skip("cuDNN-FE's key_mask on SM100 / SM103")
+    d, dtype, q_len, kv_lens, window = 128, torch.bfloat16, 6, [700, 33, 4096, 129], 100
+    cache, perm, q = _graph_pool(d, dtype, q_len * len(kv_lens))
+    masks = _tree_masks(q_len, kv_lens, seed=9)
+    flat = torch.cat([m.flatten() for m in masks]).cuda()
+    o, lse = _masked_prefill(
+        q, cache, perm, q_len, kv_lens, d, dtype, custom_mask=flat, window_left=window
     )
+    o_p, lse_p = _masked_prefill(
+        q,
+        cache,
+        perm,
+        q_len,
+        kv_lens,
+        d,
+        dtype,
+        packed_custom_mask=_pack_little(masks),
+        window_left=window,
+    )
+    assert torch.equal(o_p.view(torch.int16), o.view(torch.int16))
+    assert torch.equal(lse_p.view(torch.int32), lse.view(torch.int32))
+    indptr, idx, _ = _graph_tables(kv_lens, perm)
+    for r, kv in enumerate(kv_lens):
+        rows = slice(r * q_len, (r + 1) * q_len)
+        pos = torch.arange(kv - q_len, kv)[:, None]
+        banded = masks[r] & (torch.arange(kv)[None, :] >= pos - window)
+        pages = idx[int(indptr[r]) : int(indptr[r + 1])]
+        _assert_masked_reference(o[rows], q[rows], cache, pages, kv, banded)
+        o1, lse1 = _masked_prefill(
+            q[rows].contiguous(),
+            cache,
+            perm[int(indptr[r]) :],
+            q_len,
+            [kv],
+            d,
+            dtype,
+            custom_mask=masks[r].flatten().cuda(),
+            window_left=window,
+        )
+        assert torch.equal(o1.view(torch.int16), o[rows].view(torch.int16)), r
+        assert torch.equal(lse1.view(torch.int32), lse[rows].view(torch.int32)), r
 
 
 @pytest.mark.parametrize("fmt", ["nvfp4", "e4m3th", "e5m2th"])

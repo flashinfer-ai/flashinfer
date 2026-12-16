@@ -145,8 +145,8 @@ def _attention_fingerprint(
     # an architecture FlashInfer's class does not serve names cuDNN's class (``attention.cudnn``). Without it the receipt is
     # FlashInfer's class, independent of the machine: a caller that may run on such an architecture passes its device.
     # ``dtype`` is the Q / K / V / O dtype, which only cuDNN's class takes other than bf16
-    # on SM100 / SM103 a windowed layer (``window_left >= 0``) and a low-bit KV cache at head_dim 256 other than
-    # per-tensor fp8 run FlashInfer's class (``auto_keeps_flashinfer_class``)
+    # on SM100 / SM103 a windowed layer (``window_left >= 0``) at head_dim 256 and a low-bit KV cache at head_dim 256 other
+    # than per-tensor fp8 run FlashInfer's class (``auto_keeps_flashinfer_class``)
     from ..attention.batch_invariant import cudnn as cudnn_class
     from ..attention.batch_invariant.wrappers import (
         _low_bit_kv_fmt,
@@ -1287,7 +1287,7 @@ def fingerprint(op: str, **dims) -> str:
     row whose visible keys (after the window) are a causal range gives the causal class's bits, and a row that sees every
     key of its request (an all-ones mask row with no window cutting it) the non-causal class's. With ``device`` on SM100 /
     SM103, where ``backend="auto"`` runs cuDNN's class, ``window_left >= 0`` (a windowed layer) and a low-bit ``kv_dtype``
-    at head_dim 256 other than per-tensor fp8 name FlashInfer's class, which every plan of such a layer runs.
+    other than per-tensor fp8, both at head_dim 256, name FlashInfer's class, which every plan of such a layer runs.
     ``BatchPrefillWithCausalBidirectionalRangesWrapper`` takes ``head_dim`` alone (it has one mask mode) and names the ranged
     class (``attn-bf16-d<D>-br-*``): the same tiles, chunks, softmax step and merge over the causal keys united with the token's
     bidirectional key range. The ranges and the two windows are per-call inputs like the KV position; a token without a
