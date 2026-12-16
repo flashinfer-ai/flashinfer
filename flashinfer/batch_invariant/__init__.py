@@ -147,16 +147,33 @@ def _attention_fingerprint(
     # FlashInfer's class, independent of the machine: a caller that may run on such an architecture passes its device.
     # ``dtype`` is the Q / K / V / O dtype, which only cuDNN's class takes other than bf16
     # on SM100 / SM103 a windowed layer (``window_left >= 0``) at head_dim 256 and an NVFP4 or per-(token, KV head) fp8
-    # KV cache at head_dim 256, and a per-tensor fp8 one with pages of fewer than 8 tokens or an unknown page size
-    # (``page_size`` of the layer's paged cache, omitted: unknown), run FlashInfer's class (``auto_keeps_flashinfer_class``)
+    # KV cache at head_dim 256, and a per-tensor fp8 one with pages of fewer than 8 tokens (``page_size``
+    # of the layer's paged cache, required for such a layer), run FlashInfer's class (``auto_keeps_flashinfer_class``)
     from ..attention.batch_invariant import cudnn as cudnn_class
     from ..attention.batch_invariant.wrappers import (
         _low_bit_kv_fmt,
+        auto_class_needs_page_size,
         auto_keeps_flashinfer_class,
         routes_to_cudnn,
     )
     from .support import compute_capability
 
+    if (
+        page_size is None
+        and device is not None
+        and routes_to_cudnn("auto", device)
+        and auto_class_needs_page_size(
+            compute_capability(torch.device(device)),
+            head_dim,
+            _low_bit_kv_fmt(kv_dtype, use_token_head_sf),
+            custom_mask,
+            window_left,
+        )
+    ):
+        raise ValueError(
+            "fingerprint(<attention wrapper>): page_size (the layer's paged-cache page size) is required for this layer "
+            "(head_dim 256, per-tensor fp8 KV on SM100 / SM103 with device=): the class follows it"
+        )
     if (
         device is not None
         and routes_to_cudnn("auto", device)

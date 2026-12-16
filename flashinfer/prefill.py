@@ -8300,8 +8300,8 @@ class BatchPrefillWithRaggedKVCacheWrapper:
             batch-invariant class is chosen per layer, and on SM100 / SM103 a head_dim 256
             layer with a per-tensor fp8 cache runs cuDNN's class only with pages of 8 tokens
             or more, so the ragged prefill of such a layer passes its page size to run the
-            class of the layer's decode. ``None`` (unknown) runs FlashInfer's class for that
-            layer. Read nowhere else. Without ``batch_invariant=True`` a value other than
+            class of the layer's decode: such a plan without it raises ``ValueError``. Other
+            layers may omit it. Read nowhere else. Without ``batch_invariant=True`` a value other than
             ``None`` raises ``ValueError``.
         Note
         ----

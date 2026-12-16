@@ -2522,8 +2522,8 @@ def auto_keeps_flashinfer_class(
     custom mask, so every plan of the layer, its masked verify plans included, stays on FlashInfer's class; and a low-bit
     KV cache (``kv_fmt``, ``_low_bit_kv_fmt``) at head_dim 256 other than per-tensor fp8 (NVFP4, per-(token, KV head)
     fp8), or per-tensor fp8 on a cuDNN-FE whose D256 row does not take it, or whose layer's paged cache has pages of fewer
-    than 8 tokens or an unknown page size (``page_size``: the paged wrappers' own, the ragged wrapper's ``kv_page_size``;
-    ``None``, unknown, keeps FlashInfer's class). The rule reads facts fixed per layer (window, KV
+    than 8 tokens (``page_size``: the paged wrappers' own, the ragged wrapper's ``kv_page_size``, which
+    ``auto_class_needs_page_size`` makes required for such a layer). The rule reads facts fixed per layer (window, KV
     format, head dim, page size), never the batch or the mask, so a layer's prefill, chunked prefill, verify and decode
     plans all run one class."""
     from . import cudnn as cudnn_class
@@ -2541,6 +2541,16 @@ def auto_keeps_flashinfer_class(
         and page_size is not None
         and int(page_size) >= 8
     )
+
+
+def auto_class_needs_page_size(
+    cc, head_dim, kv_fmt: Optional[str], masked: bool, window_left
+) -> bool:
+    """Whether the class ``backend="auto"`` runs for this layer depends on its paged cache's page size, which a ragged plan
+    and ``fingerprint()`` must then be given: no default could match the layer's paged plans."""
+    return auto_keeps_flashinfer_class(
+        cc, head_dim, kv_fmt, masked, window_left, None
+    ) != auto_keeps_flashinfer_class(cc, head_dim, kv_fmt, masked, window_left, 8)
 
 
 class AutoBatchInvariantAttention:
@@ -2603,6 +2613,21 @@ class AutoBatchInvariantAttention:
         fast = bool(kw.get("keep_format")) and self._planned
         # fast_decode_plan keeps the last plan's KV format but names no scale mode: the rule reads the last plan's
         th = self._last_th if fast else kw.get("use_token_head_sf", False)
+        if (
+            self._args[2] == "ragged"
+            and kw.get("layer_page_size") is None
+            and auto_class_needs_page_size(
+                self._cc,
+                kw["head_dim_qk"],
+                _low_bit_kv_fmt(kw.get("kv_data_type"), th),
+                masked,
+                kw.get("window_left", -1),
+            )
+        ):
+            raise ValueError(
+                "kv_page_size is required by batch_invariant=True for this layer (head_dim 256, per-tensor fp8 KV on "
+                "SM100 / SM103): the class it runs follows the page size of the layer's paged cache"
+            )
         keep = self._keeps_flashinfer(
             kw["head_dim_qk"],
             kw.get("kv_data_type"),

@@ -1954,8 +1954,8 @@ def test_auto_d256_per_tensor_fp8_kv_class_follows_page_size(
     """SM100 / SM103: a per-tensor fp8 layer at head_dim 256 whose paged cache has pages of fewer than 8 tokens, which
     cuDNN's D256 row does not plan, runs FlashInfer's class in every plan under ``backend="auto"``; with 8 or more it runs
     cuDNN's. At one page size, ragged prefill (given the layer's ``kv_page_size``), paged prefill, chunked prefill, decode
-    and multi-token decode give one set of bits, those of the expected class forced, under its receipt; a ragged plan
-    without ``kv_page_size`` (unknown) runs FlashInfer's class."""
+    and multi-token decode give one set of output and LSE bits, those of the expected class forced, under its receipt. The
+    page size is required: a ragged plan without ``kv_page_size`` and ``fingerprint()`` without ``page_size`` raise."""
     from flashinfer.attention.batch_invariant import wrappers
     from flashinfer.batch_invariant import fingerprint
 
@@ -2000,23 +2000,20 @@ def test_auto_d256_per_tensor_fp8_kv_class_follows_page_size(
             page_size=page,
         )
         assert receipt.startswith("attn-cudnn-") == on_cudnn, (op, page, receipt)
-    unknown = _run("ragged", reqs, full, d, dtype, **sc)
-    if on_cudnn:
-        assert any(
-            not torch.equal(
-                unknown[k][0].view(torch.int16), reference[k][0].view(torch.int16)
-            )
-            for k in reference
-        ), "a ragged plan without kv_page_size ran cuDNN's class"
-    else:
-        _assert_same(reference, unknown, "ragged prefill, unknown page size")
-    assert not fingerprint(
+    with pytest.raises(ValueError, match="kv_page_size"):
+        _run("ragged", reqs, full, d, dtype, **sc)
+    for op in (
+        "BatchDecodeWithPagedKVCacheWrapper",
         "BatchPrefillWithRaggedKVCacheWrapper",
-        head_dim=d,
-        causal=True,
-        device=torch.device("cuda"),
-        kv_dtype=kv_dtype,
-    ).startswith("attn-cudnn-")
+    ):
+        with pytest.raises(ValueError, match="page_size"):
+            fingerprint(
+                op,
+                head_dim=d,
+                causal=True,
+                device=torch.device("cuda"),
+                kv_dtype=kv_dtype,
+            )
     if on_cudnn:
         monkeypatch.setattr(wrappers, "ATTENTION_ARCHS", ())
     else:
