@@ -2291,7 +2291,7 @@ def test_auto_fast_graph_replan_page_one_key_counts(where, real_routing, monkeyp
     assert torch.equal(lse.view(torch.int32), ref_lse.view(torch.int32))
 
 
-def test_cuda_graph_prefill_refuses_rows_past_its_runs(real_routing):
+def test_cuda_graph_prefill_refuses_rows_past_its_runs():
     """use_cuda_graph=True paged prefill: after a run() over 32 rows (the capture's q / out), a plan of 64 rows within the
     wrapper's row capacity is refused before the captured tables change; a plan within the run's rows is accepted."""
     d, dtype, B, cap = 128, torch.bfloat16, 2, 64
@@ -2330,7 +2330,7 @@ def test_cuda_graph_prefill_refuses_rows_past_its_runs(real_routing):
     )
 
 
-def test_cuda_graph_prefill_rejected_run_keeps_its_row_limit(real_routing):
+def test_cuda_graph_prefill_rejected_run_keeps_its_row_limit():
     """use_cuda_graph=True paged prefill: a run() refused for its Q dtype does not lower the rows later plans may use; after
     a full-capacity run, a plan over the whole capacity is accepted."""
     d, dtype, B, cap = 128, torch.bfloat16, 2, 64
