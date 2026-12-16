@@ -22,11 +22,12 @@ values and block scales with a unit global scale, no row scales). The kernel seq
   non-gated; no PDL): ``SelectExperts``
   with per-chunk counts -> ``ScanCounts`` (up to M = 4096 SelectExperts places the chunks with atomics instead,
   ``atomic_offsets``) -> ``ScatterChunks`` with in-kernel placement (row-major scales; experts
-  padded to 128 rows, 256 for CTA pairs) -> token-major gate/up ``GroupedGemm`` (block_m 128; its epilogue quantizes
-  the SwiGLU output to NVFP4 with block scales only; CTA pairs where ``two_cta_gate_up``: gated, on SM100 / SM103
-  weight-major over each pair's live rows, ``Rules.gate_up_w256``, after ``BlockScales`` has written the activation
-  block scales in the MMA's layout instead of ScatterChunks' copy) -> down (weight-major, or token-major CTA pairs over
-  ScatterChunks' pair tiles where ``down_pairs``) -> reduce.
+  padded to 128 rows, 256 for CTA pairs) -> gate/up ``GroupedGemm`` gathering its rows by token (block_m 128; its
+  epilogue quantizes the activation's output to NVFP4 with block scales only): token-major, as CTA pairs where
+  ``two_cta_gate_up``, and those pairs of a gated activation weight-major over each pair's live rows on SM100 / SM103
+  (``Rules.gate_up_w256``; not by die), after ``BlockScales`` has written the activation block scales in the MMA's
+  layout instead of ScatterChunks' copy -> down (weight-major, or token-major CTA pairs over ScatterChunks' pair tiles
+  where ``down_pairs``) -> reduce.
 
 The schedule rules are in ``schedule`` (tuned on SM100); on sm_107a (Rubin) ``schedule_sm107``'s apply on top of
 them (weight pairs in the short batches, MMAs of K 128 and other CTA-pair limits in the long batches, fewer direct-path
@@ -735,8 +736,9 @@ class CuteMoE:
         die_w2 = (
             local.w2_die and dr is not None and dr.by_die(*by_die, split=local.w2_split)
         )
-        # long batches: the token-major gate/up as CTA pairs where two_cta_gate_up, the experts padded to 256 rows;
-        # non-gated with 256 not dividing I: 1-CTA (its last N tile's rows past I, GroupedGemm n_tail, 1-CTA only)
+        # long batches: the gate/up as CTA pairs where two_cta_gate_up (token-major; weight-major below), the experts
+        # padded to 256 rows; non-gated with 256 not dividing I: 1-CTA (its last N tile's rows past I, GroupedGemm
+        # n_tail, 1-CTA only)
         two = (
             long
             and rules.two_cta_gate_up(m, T, H, N1, self.E_total, die_w1)

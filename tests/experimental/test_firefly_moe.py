@@ -1738,6 +1738,79 @@ def test_firefly_split_down_after_gate_up_pairs():
     assert torch.equal(out, moe(q, sf, gs, plain, topk_ids=ids, topk_weights=wts))
 
 
+@pytest.mark.skipif(
+    _sm107(), reason="SM100 / SM103 rules (sm_107a keeps token-major pairs)"
+)
+@pytest.mark.parametrize("hidden", [8192, 8448])
+def test_firefly_gate_up_weight_major_pairs_wide_hidden(hidden, monkeypatch):
+    """The long batches' gate/up pairs chosen by the rules themselves (E=64,
+    top_k=8, M=1536: 192 routes per expert) at the widest test hidden size and
+    past it (H = 8192, 8448: 32 and 33 column groups of BlockScales, the latter
+    not a multiple of its warps): weight-major, with the reference's values and
+    the bits of the token-major pairs (``Rules.gate_up_w256`` off)."""
+    from flashinfer.experimental.firefly import moe as fm, schedule as sched
+
+    num_experts, top_k, inter, act, m = 64, 8, 768, SwiGLU(), 1536
+    g = torch.Generator(device="cuda").manual_seed(0)
+    w1_bf, w2_bf = _bf16_experts(g, num_experts, top_k, hidden, inter)
+    view = FireflyNvfp4Config.prepare_weights(
+        w1_bf,
+        w2_bf,
+        num_local_experts=num_experts,
+        hidden_size=hidden,
+        intermediate_size=inter,
+        activation=act,
+    )
+    x_deq, q, sf, gs, ids, wts = _inputs(g, m, hidden, num_experts, top_k)
+    outs = {}
+    for w256 in (True, False):
+        monkeypatch.setattr(sched.Rules, "gate_up_w256", lambda self, v=w256: v)
+        moe = fm.CuteMoE(num_experts, top_k, hidden, inter, max_tokens=m)
+        outs[w256] = moe(q, sf, gs, view, topk_ids=ids, topk_weights=wts)
+        gate_up = _gemms(moe, m, view)[0]
+        assert gate_up.two_cta and gate_up.w256 == w256
+    w1, w2 = _dequant_experts(w1_bf), _dequant_experts(w2_bf)
+    ref = _reference(x_deq, ids, wts, w1, w2, act, inter, False)
+    assert _rel_rmse(outs[True], ref) < 0.005
+    assert torch.equal(outs[True], outs[False])
+
+
+@pytest.mark.skipif(
+    _sm107() or not torch.cuda.is_available() or not _locality_domains(),
+    reason="needs an SM100 / SM103 GPU with two locality domains (to make split weights)",
+)
+def test_firefly_split_weights_without_die_rules_long_pairs(monkeypatch):
+    """Split-layout weights copied out of their dies' memory (the layout kept,
+    the placement lost) without die rules, in a long batch whose gate/up runs as
+    CTA pairs: the weight-major pairs over the split layout (``wsplit``, not by
+    die) give the bits of the ordinary weights."""
+    from flashinfer.experimental.firefly import moe as fm, schedule_die as sdie
+
+    _require_probe()
+    num_experts, top_k, hidden, inter, act, m = 64, 8, 4096, 768, SwiGLU(), 1536
+    g = torch.Generator(device="cuda").manual_seed(0)
+    w1_bf, w2_bf = _bf16_experts(g, num_experts, top_k, hidden, inter)
+    kw = dict(
+        num_local_experts=num_experts,
+        hidden_size=hidden,
+        intermediate_size=inter,
+        activation=act,
+    )
+    plain = FireflyNvfp4Config.prepare_weights(w1_bf, w2_bf, **kw)
+    monkeypatch.setattr(sdie, "DIE_LARGE_EXPERT", 0)  # the split layout here
+    view = FireflyNvfp4Config.prepare_weights(w1_bf, w2_bf, localize="split", **kw)
+    copied = {k: v.clone() if torch.is_tensor(v) else v for k, v in view.items()}
+    moe = fm.CuteMoE(num_experts, top_k, hidden, inter, max_tokens=m)
+    moe.die_rules = None  # as where the driver reports no two locality domains
+    local = moe._weights(copied)[2]
+    assert local == (False, False, True, True)
+    _, q, sf, gs, ids, wts = _inputs(g, m, hidden, num_experts, top_k)
+    out = moe(q, sf, gs, copied, topk_ids=ids, topk_weights=wts)
+    gate_up = _gemms(moe, m, copied)[0]
+    assert gate_up.w256 and gate_up.wsplit and not gate_up.die
+    assert torch.equal(out, moe(q, sf, gs, plain, topk_ids=ids, topk_weights=wts))
+
+
 def test_firefly_check_weights_scale_views():
     """``weights.check_weights``: the weight's layout decides. An ordinary
     weight's block scales may be any view of the right size (here 4-D); a split

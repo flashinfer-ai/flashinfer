@@ -142,8 +142,9 @@ def padded_rows(m, topk, experts, tile):
 
 
 def two_cta_gate_up(m, topk, k, experts):
-    """Long batches: whether the token-major gate/up runs as CTA pairs (``GroupedGemm(two_cta=)``, 5 stages; experts
-    padded to 256 rows, the down GEMM skipping the empty 128-row halves): K = H >= 4096 and padding to 256 rows adds
+    """Long batches: whether the gate/up runs as CTA pairs (``GroupedGemm(two_cta=)``, 5 stages; experts padded to
+    256 rows, the down GEMM skipping the empty 128-row halves; token-major, or weight-major for a gated activation where
+    ``Rules.gate_up_w256``; the limits below were measured on the token-major pairs): K = H >= 4096 and padding to 256 rows adds
     at most 15% to padding to 128 for the average routes per expert rpe = M * topk / E (ceil(rpe / 256) * 256 <=
     1.15 * ceil(rpe / 128) * 128), and the expected rows padded to 256 at most GU_PAIR_PAD (from GU_PAIR_EXP_RPE routes
     per expert) or GU_PAIR_PAD_LOW (below) times those padded to 128 (``padded_rows``, evenly spread routes). The
