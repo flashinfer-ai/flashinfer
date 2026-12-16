@@ -25,8 +25,8 @@ values and block scales with a unit global scale, no row scales). The kernel seq
   padded to 128 rows, 256 for CTA pairs) -> gate/up ``GroupedGemm`` gathering its rows by token (block_m 128; its
   epilogue quantizes the activation's output to NVFP4 with block scales only): token-major, as CTA pairs where
   ``two_cta_gate_up``, and those pairs of a gated activation weight-major over each pair's live rows on SM100 / SM103
-  (``Rules.gate_up_w256``; not by die), after ``BlockScales`` has written the activation block scales in the MMA's
-  layout instead of ScatterChunks' copy -> down (weight-major, or token-major CTA pairs over ScatterChunks' pair tiles
+  (``Rules.gate_up_w256``, also where ``Rules.gate_up_w256_pairs``; by die where ``DieRules.gate_up_w256``), after
+  ``BlockScales`` has written the activation block scales in the MMA's layout instead of ScatterChunks' copy -> down (weight-major, or token-major CTA pairs over ScatterChunks' pair tiles
   where ``down_pairs``) -> reduce.
 
 The schedule rules are in ``schedule`` (tuned on SM100); on sm_107a (Rubin) ``schedule_sm107``'s apply on top of
@@ -736,9 +736,13 @@ class CuteMoE:
         die_w2 = (
             local.w2_die and dr is not None and dr.by_die(*by_die, split=local.w2_split)
         )
-        # the gated gate/up pairs weight-major over each pair's live rows (GroupedGemm w256; not by die), the
-        # activation block scales from BlockScales (Rules.gate_up_w256)
-        w256_ok = self.gated and not die_w1 and rules.gate_up_w256()
+        # the gated gate/up pairs weight-major over each pair's live rows (GroupedGemm w256; by die where
+        # DieRules.gate_up_w256), the activation block scales from BlockScales (Rules.gate_up_w256)
+        w256_ok = (
+            self.gated
+            and rules.gate_up_w256()
+            and (not die_w1 or dr.gate_up_w256(m, T, H, self.E_total))
+        )
         # long batches: the gate/up as CTA pairs where two_cta_gate_up, and weight-major also where
         # Rules.gate_up_w256_pairs (token-major otherwise), the experts padded to 256 rows; non-gated with 256 not
         # dividing I: 1-CTA (its last N tile's rows past I, GroupedGemm n_tail, 1-CTA only)
@@ -793,8 +797,8 @@ class CuteMoE:
         weights, and where the die rules change the geometry (``DieRules.changes_geometry``) the split layout's too
         (``_geometry(local)``: the grouped path where the direct one would read the split layout)."""
         sz = self._sizes_of(m, ORDINARY)
-        # (SM100 / SM103: by die the gate/up pairs stay token-major, their rows padded to 256, also where the ordinary
-        # weights' pairs pad to 128 over their table)
+        # (SM100 / SM103: by die the gate/up pairs can differ from the ordinary weights' (DieRules.gate_up_w256), so
+        # their rows padded to 256 where the ordinary weights' pad to 128 over their table, or the other way round)
         if self.die_rules is not None and (
             self.die_rules.changes_geometry or self.rules.gate_up_pair_table()
         ):
