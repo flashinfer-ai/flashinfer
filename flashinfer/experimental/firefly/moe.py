@@ -23,8 +23,10 @@ values and block scales with a unit global scale, no row scales). The kernel seq
   with per-chunk counts -> ``ScanCounts`` (up to M = 4096 SelectExperts places the chunks with atomics instead,
   ``atomic_offsets``) -> ``ScatterChunks`` with in-kernel placement (row-major scales; experts
   padded to 128 rows, 256 for CTA pairs) -> token-major gate/up ``GroupedGemm`` (block_m 128; its epilogue quantizes
-  the SwiGLU output to NVFP4 with block scales only; CTA pairs where ``two_cta_gate_up``) -> down (weight-major, or
-  token-major CTA pairs over ScatterChunks' pair tiles where ``down_pairs``) -> reduce.
+  the SwiGLU output to NVFP4 with block scales only; CTA pairs where ``two_cta_gate_up``: gated, on SM100 / SM103
+  weight-major over each pair's live rows, ``Rules.gate_up_w256``, after ``BlockScales`` has written the activation
+  block scales in the MMA's layout instead of ScatterChunks' copy) -> down (weight-major, or token-major CTA pairs over
+  ScatterChunks' pair tiles where ``down_pairs``) -> reduce.
 
 The schedule rules are in ``schedule`` (tuned on SM100); on sm_107a (Rubin) ``schedule_sm107``'s apply on top of
 them (weight pairs in the short batches, MMAs of K 128 and other CTA-pair limits in the long batches, fewer direct-path
@@ -100,7 +102,7 @@ from .placement import ScanCounts
 from .quantize import RouteInput
 from .reduce import ReduceRoutes, reduce_shape
 from .router import SelectExperts
-from .scatter import Scatter, ScatterChunks
+from .scatter import BlockScales, Scatter, ScatterChunks
 from .schedule import (
     DOWN_MMA_RPE,
     ROUTE_TOKENS,
@@ -740,6 +742,9 @@ class CuteMoE:
             and rules.two_cta_gate_up(m, T, H, N1, self.E_total, die_w1)
             and (self.gated or self.I % 256 == 0)
         )
+        # the gated gate/up pairs weight-major over each pair's live rows (GroupedGemm w256; not by die), the
+        # activation block scales from BlockScales (Rules.gate_up_w256)
+        w256 = two and self.gated and not die_w1 and rules.gate_up_w256()
         # long batches: the down GEMM as token-major CTA pairs (Rules.down_pairs); by die after a 1-CTA gate/up not
         # where DieRules.long_down says so (then fused: 1-CTA token-major; unfused: weight-major, as CTA pairs where
         # two_cta_down)
@@ -755,6 +760,7 @@ class CuteMoE:
             bm=bm,
             long=long,
             two=two,
+            w256=w256,
             dpair=dpair,
             die_w1=die_w1,
             die_w2=die_w2,
@@ -1171,8 +1177,8 @@ class CuteMoE:
                 place = 1 if bm <= 32 else 2
         ns = place == 1  # no Scatter
         # gate/up activation block scales (sf_gather_mode): the scatter's row-major copy for the long batches' token-
-        # major GEMM (its MMA's A scales, rearranged by the scale warps) and for mode 3, packed per tile for mode 0;
-        # mode 1: each row's token
+        # major GEMM (its MMA's A scales, rearranged by the scale warps; w256: BlockScales' 128x4 blocks of the same
+        # size) and for mode 3, packed per tile for mode 0; mode 1: each row's token
         sf_gather = 3 if long else 2 if ns else sf_gather_mode(m, bm, H)
         return _Choices(pdl, ranked, gu_claim, dn_claim, place, ns, sf_gather)
 
@@ -1297,6 +1303,7 @@ class CuteMoE:
                 row_scales=self.row_scales,
                 pairs=g["dpair"],
                 totals_first=atomic_offsets(m, long),
+                block_scales=g["w256"],
             )
         else:
             # about 128 CTAs (up to 8 tokens per CTA)
@@ -1341,6 +1348,21 @@ class CuteMoE:
                     [_ptr(v.pairs, I32, 4)] if long else []
                 )  # ScatterChunks: the pair tiles
                 + [I32(m)],
+                stream,
+            )
+        if long and g["w256"]:
+            # the activation block scales by row block in the 128x4 layout (one CTA per possible block)
+            self._add(
+                pl,
+                BlockScales(H),
+                [
+                    _arg("sf", U8, 16),
+                    _ptr(v.q, I32, 4),
+                    _ptr(v.count, I32),
+                    _ptr(v.sf, U8, 16),
+                    I32(m),
+                    I32(g["tiles"]),
+                ],
                 stream,
             )
 
@@ -1398,6 +1420,9 @@ class CuteMoE:
             gu = gu._replace(
                 stages=5
             )  # 2-CTA (half the weight rows per CTA): 5 stages fit
+        if g["w256"]:
+            # weight-major pairs: 128 weight rows per CTA at K 256, 5 stages
+            gu = Tiles(128, 256, 5)
         if gate_up_4th_stage(c.gu_claim, bm, gu.block_k, H):
             # a 4th stage (it fits since the SwiGLU epilogue needs no scratch) where the launch claims its tiles and
             # the K loop has at least 8 stages of K 512 (gate_up_4th_stage)
@@ -1425,7 +1450,7 @@ class CuteMoE:
             zero_out=H if ns and fused else 0,
             zero_rows=H if zero_rows else 0,
             place_experts=E if place else 0,
-            token_major=long,
+            token_major=long and not g["w256"],
             unit_a_gs=unit_gs,
             # SelectExperts' atomic totals, read by ScatterChunks: zero for the next call
             clear=E if atomic_offsets(m, long) else 0,

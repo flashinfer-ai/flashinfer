@@ -17,6 +17,10 @@ count and tile experts for the weight prefetch), so the rows and tiles are writt
 Several tokens may share a CTA (``tokens_per_cta`` groups of 64 threads): the MoE uses about 128 CTAs.
 With ``fused`` (``CuteMoE(use_fused_finalize=True)``) the scatter also stores each routed row's token and routing
 weight and zeroes the tokens' output rows, into which the down GEMM then adds the routes (``GroupedGemm(fused_out)``).
+
+``ScatterChunks`` (long batches) writes each routed row's token and copies its block scales and row scale; where the
+gate/up runs as weight-major CTA pairs, ``BlockScales`` writes the block scales instead, in the MMA's 128x4 layout per
+128-row block.
 """
 
 import cutlass
@@ -101,10 +105,11 @@ def load_row(
     TH: cutlass.Constexpr,
     rows=True,
     row_scale=True,
+    scales=True,
 ):
     """Thread tp of TH: chunks tp + TH j of the token's FP4 row (16 bytes, clamped to the last chunk), words
-    tp + TH j of its linear block scales (clamped) and its row scale (``row_scale`` False, per-tensor input: none
-    loaded, 1)."""
+    tp + TH j of its linear block scales (clamped; ``scales`` False: none) and its row scale (``row_scale`` False,
+    per-tensor input: none loaded, 1)."""
     NQ, NS = K // 32, K // 64
     qrow = q_in.toint() + Int64(token) * (K // 2)
     srow = sf_in.toint() + Int64(token) * (K // 16)
@@ -124,14 +129,22 @@ def load_row(
         if rows
         else []
     )
-    sw = [
-        ld_u32(
-            srow
-            + 4
-            * (cutlass.min(tp + TH * j, NS - 1) if (j + 1) * TH > NS else tp + TH * j)
-        )
-        for j in range((NS + TH - 1) // TH)
-    ]
+    sw = (
+        [
+            ld_u32(
+                srow
+                + 4
+                * (
+                    cutlass.min(tp + TH * j, NS - 1)
+                    if (j + 1) * TH > NS
+                    else tp + TH * j
+                )
+            )
+            for j in range((NS + TH - 1) // TH)
+        ]
+        if scales
+        else []
+    )
     if not row_scale:
         return qv, sw, Float32(1.0)
     gs = cute.arch.load(
@@ -537,16 +550,19 @@ def _chunk_store(
     gb,
     K: cutlass.Constexpr,
     row_scale: cutlass.Constexpr = True,
+    scales: cutlass.Constexpr = True,
 ):
     """ScatterChunks: the token's copies (thread tp of 64) into its routed row ``row``: the row's token (the gate/up
-    gathers the FP4 rows itself, ``GroupedGemm(x_gather)``), block scales and row scale (only with ``row_scale``)."""
+    gathers the FP4 rows itself, ``GroupedGemm(x_gather)``), block scales (only with ``scales``) and row scale (only
+    with ``row_scale``)."""
     NS = K // 64
     if tp == 0:
         cute.arch.store(
             cute.make_ptr(Int32, qb + Int64(row) * 4, GMEM, assumed_align=4),
             Int32(token),
         )
-    store_chunks(st_u32, sb + Int64(row) * (K // 16), sw, tp, 64, NS, 4)
+    if cutlass.const_expr(scales):
+        store_chunks(st_u32, sb + Int64(row) * (K // 16), sw, tp, 64, NS, 4)
     if cutlass.const_expr(row_scale):
         if tp == 0:
             cute.arch.store(
@@ -587,7 +603,11 @@ class ScatterChunks:
         row_scales=True,
         pairs=False,
         totals_first=False,
+        block_scales=False,
     ):
+        # block_scales (the gate/up as weight-major CTA pairs, GroupedGemm w256): no copy of the block scales, which
+        # BlockScales writes in the 128x4 layout after this kernel
+        self.block_scales = block_scales
         # totals_first: Partial as SelectExperts(atomic_offsets) leaves it (totals in row 0, chunk c's offsets in row
         # c + 1), else as ScanCounts does (chunk c's offsets in row c, totals in row chunks)
         self.totals_first = totals_first
@@ -782,6 +802,7 @@ class ScatterChunks:
             64,
             rows=False,
             row_scale=self.row_scales,
+            scales=not self.block_scales,
         )
         wv = Float32(0.0)
         if cutlass.const_expr(self.fused):
@@ -1034,4 +1055,93 @@ class ScatterChunks:
             for slot in cutlass.range_constexpr(T):
                 row = rows_s[p * T + slot]
                 if row >= 0:  # a skipped route has no row
-                    _chunk_store(sw, gs, row, token, tp, qb, sb, gb, K, rsc)
+                    _chunk_store(
+                        sw,
+                        gs,
+                        row,
+                        token,
+                        tp,
+                        qb,
+                        sb,
+                        gb,
+                        K,
+                        rsc,
+                        not self.block_scales,
+                    )
+
+
+class BlockScales:
+    """Long batches with the gate/up as weight-major CTA pairs (``GroupedGemm`` w256): the routed rows' activation block
+    scales in the 128x4 layout of each 128-row block (row r's scale word j at r / 128 * (K / 64 * 512) + j * 512 +
+    r % 32 * 16 + r % 128 / 32 * 4, the MMA's scale layout), which the gate/up then copies per stage with one bulk copy
+    per block. CTA b takes row block b (blocks past the row count exit): thread (warp g, lane l) loads 16 bytes (scale
+    words 4 g .. 4 g + 3) of rows l + 32 j (j < 4) from the input by the rows' tokens (``ScatterChunks``' Int32 per row;
+    padding rows' stale tokens clamped into [0, tokens)) and stores the 16-byte chunks l of the scale blocks 4 g + w
+    (w < 4): each warp writes 4 x 512 contiguous bytes. (ScatterChunks writing this layout itself, per routed row four
+    bytes into each block, cost about 2% of the call.)"""
+
+    def __init__(self, k):
+        assert k % 256 == 0 and k // 256 <= 32, f"BlockScales: hidden {k}"
+        self.k = k
+        self.threads = 32 * (k // 256)
+
+    @cute.jit
+    def __call__(
+        self,
+        sf_in: cute.Pointer,
+        rowtok: cute.Pointer,
+        count_ptr: cute.Pointer,
+        sf_out: cute.Pointer,
+        tokens: Int32,
+        blocks: Int32,
+        stream,
+    ):
+        self.kernel(sf_in, rowtok, count_ptr, sf_out, tokens).launch(
+            grid=[blocks, 1, 1], block=[self.threads, 1, 1], stream=stream
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        sf_in: cute.Pointer,
+        rowtok: cute.Pointer,
+        count_ptr: cute.Pointer,
+        sf_out: cute.Pointer,
+        tokens: Int32,
+    ):
+        K = self.k
+        b, _, _ = cute.arch.block_idx()
+        t, _, _ = cute.arch.thread_idx()
+        lane = t % 32
+        g = t // 32
+        count = cute.arch.load(
+            cute.make_ptr(Int32, count_ptr.toint(), GMEM, assumed_align=4), Int32
+        )
+        if b < count:
+            vals = []
+            for j in cutlass.range_constexpr(4):
+                tok = cute.arch.load(
+                    cute.make_ptr(
+                        Int32,
+                        rowtok.toint() + Int64(b * 128 + lane + 32 * j) * 4,
+                        GMEM,
+                        assumed_align=4,
+                    ),
+                    Int32,
+                )
+                tok = cutlass.max(cutlass.min(tok, tokens - 1), Int32(0))
+                v = cute.TensorSSA(
+                    ld_v4(sf_in.toint() + Int64(tok) * (K // 16) + g * 16), (4,), Uint32
+                )
+                vals.append([v[e] for e in range(4)])
+            for w in cutlass.range_constexpr(4):
+                r = cute.make_rmem_tensor((4,), Uint32)
+                for j in cutlass.range_constexpr(4):
+                    r[j] = vals[j][w]
+                st_v4(
+                    sf_out.toint()
+                    + Int64(b) * (K // 64 * 512)
+                    + (4 * g + w) * 512
+                    + lane * 16,
+                    r.load().ir_value(),
+                )
