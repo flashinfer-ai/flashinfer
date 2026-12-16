@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import collections
 import contextlib
+import ctypes
 import functools
 import warnings
 import weakref
@@ -399,10 +400,12 @@ def locality_domain_unsupported_reason(
 # A kernel that runs one launch over both dies, each die reading data homed in
 # its own memory, needs memory cut between the two domains in one virtual
 # address range (split_empty), the domain of an address (pointer_domain) and the
-# die of every SM (sm_die_map). The allocation and the pointer query use the
-# CUDA driver API through cuda-bindings (13.4 or newer); the probe compiles one
-# small CuTe DSL kernel on first use. They serve every GPU whose driver reports
-# two locality domains: SM107, and SM100 / SM103 parts such as B300.
+# die of every SM (sm_die_map). The allocation, the pointer query and the
+# domain count call the CUDA driver (libcuda) directly through ctypes, so that
+# they need no cuda-bindings (its locality-domain enums came only with 13.4);
+# the probe compiles one small CuTe DSL kernel on first use. They serve every
+# GPU whose driver reports two locality domains: SM107, and SM100 / SM103
+# parts such as B300.
 # Where that support is missing they give -1 or None, and the caller keeps its
 # ordinary path.
 
@@ -415,20 +418,126 @@ _PROBE_ATTEMPTS = 3
 _PROBE_MIN_RATIO = 1.2
 
 
-def _driver() -> Any:
-    from cuda.bindings import driver
+# CUDA driver values (cuda.h) of the calls below
+_DEVICE_ATTRIBUTE_LOCALITY_DOMAIN_COUNT = 149
+_POINTER_ATTRIBUTE_LOCALITY_DOMAIN_ORDINAL = 22
+_MEM_LOCATION_TYPE_DEVICE = 1
+_MEM_LOCATION_TYPE_DEVICE_LOCALITY_DOMAIN = 6
+_MEM_ALLOCATION_TYPE_PINNED = 1
+_MEM_ALLOC_GRANULARITY_RECOMMENDED = 1
+_MEM_ACCESS_FLAGS_PROT_READWRITE = 3
 
-    return driver
+
+class _MemLocation(ctypes.Structure):
+    """``CUmemLocation``; a locality-domain location packs its device and domain
+    into the bytes of ``id`` (``localized.deviceId``, then
+    ``localized.localityDomainId``)."""
+
+    _fields_ = [("type", ctypes.c_int), ("id", ctypes.c_int)]
 
 
-def _ok(result: Any) -> Any:
-    """The value of a cuda-bindings driver call, raising RuntimeError on an error."""
-    err = result[0] if isinstance(result, tuple) else result
-    if int(err) != 0:
-        raise RuntimeError(f"CUDA driver error {err}")
-    if isinstance(result, tuple):
-        return result[1] if len(result) == 2 else result[1:]
-    return None
+class _MemAllocationProp(ctypes.Structure):
+    """``CUmemAllocationProp`` (``allocFlags``: 8 bytes of flags)."""
+
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("requestedHandleTypes", ctypes.c_int),
+        ("location", _MemLocation),
+        ("win32HandleMetaData", ctypes.c_void_p),
+        ("allocFlags", ctypes.c_uint64),
+    ]
+
+
+class _MemAccessDesc(ctypes.Structure):
+    """``CUmemAccessDesc``."""
+
+    _fields_ = [("location", _MemLocation), ("flags", ctypes.c_int)]
+
+
+class _Driver:
+    """The CUDA driver calls of this module, on ``libcuda`` through ctypes: a
+    driver with locality domains can run with a cuda-bindings older than the
+    enums and the localized memory location they need, or with none. Each call
+    returns ``(CUresult, value)``, or ``(CUresult,)``, as cuda-bindings does."""
+
+    def __init__(self) -> None:
+        cu = ctypes.CDLL("libcuda.so.1")
+        p, i32, u64, size = (
+            ctypes.POINTER,
+            ctypes.c_int,
+            ctypes.c_uint64,
+            ctypes.c_size_t,
+        )
+        for name, args in {
+            "cuInit": (ctypes.c_uint,),
+            "cuDeviceGetAttribute": (p(i32), i32, i32),
+            "cuPointerGetAttribute": (p(i32), i32, u64),
+            "cuMemGetAllocationGranularity": (p(size), p(_MemAllocationProp), i32),
+            "cuMemAddressReserve": (p(u64), size, size, u64, u64),
+            "cuMemCreate": (p(u64), size, p(_MemAllocationProp), u64),
+            "cuMemMap": (u64, size, size, u64, u64),
+            "cuMemSetAccess": (u64, size, p(_MemAccessDesc), size),
+            "cuMemUnmap": (u64, size),
+            "cuMemRelease": (u64,),
+            "cuMemAddressFree": (u64, size),
+        }.items():
+            f = getattr(cu, name)
+            f.argtypes, f.restype = args, i32
+        _ok((cu.cuInit(0),))
+        self._cu = cu
+
+    def _out(self, name: str, ctype: Any, *args: Any) -> tuple:
+        value = ctype()
+        return getattr(self._cu, name)(ctypes.byref(value), *args), value.value
+
+    def cuDeviceGetAttribute(self, attribute: int, device: int) -> tuple:
+        return self._out("cuDeviceGetAttribute", ctypes.c_int, attribute, device)
+
+    def cuPointerGetAttribute(self, attribute: int, ptr: int) -> tuple:
+        return self._out("cuPointerGetAttribute", ctypes.c_int, attribute, ptr)
+
+    def cuMemGetAllocationGranularity(self, prop: _MemAllocationProp, option: int):
+        return self._out(
+            "cuMemGetAllocationGranularity", ctypes.c_size_t, ctypes.byref(prop), option
+        )
+
+    def cuMemAddressReserve(self, size: int, align: int, addr: int, flags: int):
+        return self._out(
+            "cuMemAddressReserve", ctypes.c_uint64, size, align, addr, flags
+        )
+
+    def cuMemCreate(self, size: int, prop: _MemAllocationProp, flags: int) -> tuple:
+        return self._out(
+            "cuMemCreate", ctypes.c_uint64, size, ctypes.byref(prop), flags
+        )
+
+    def cuMemMap(self, ptr: int, size: int, offset: int, handle: int, flags: int):
+        return (self._cu.cuMemMap(ptr, size, offset, handle, flags),)
+
+    def cuMemSetAccess(self, ptr: int, size: int, desc: _MemAccessDesc, count: int):
+        return (self._cu.cuMemSetAccess(ptr, size, ctypes.byref(desc), count),)
+
+    def cuMemUnmap(self, ptr: int, size: int) -> tuple:
+        return (self._cu.cuMemUnmap(ptr, size),)
+
+    def cuMemRelease(self, handle: int) -> tuple:
+        return (self._cu.cuMemRelease(handle),)
+
+    def cuMemAddressFree(self, ptr: int, size: int) -> tuple:
+        return (self._cu.cuMemAddressFree(ptr, size),)
+
+
+@functools.cache
+def _driver() -> _Driver:
+    return _Driver()
+
+
+def _ok(result: tuple) -> Any:
+    """The value of a driver call's ``(CUresult, value)`` (None for
+    ``(CUresult,)``), raising RuntimeError on an error."""
+    if result[0] != 0:
+        raise RuntimeError(f"CUDA driver error {result[0]}")
+    return result[1] if len(result) > 1 else None
 
 
 def _index(device: torch.device | str | int | None) -> int:
@@ -439,11 +548,15 @@ def _index(device: torch.device | str | int | None) -> int:
 
 
 def _domain_count(index: int) -> int:
+    """The locality domains of device ``index``
+    (``CU_DEVICE_ATTRIBUTE_LOCALITY_DOMAIN_COUNT``); 1 where the driver does not
+    report them."""
     try:
-        from .green_ctx import get_locality_domain_count
-
-        return int(get_locality_domain_count(torch.device("cuda", index)))
-    except Exception:  # noqa: BLE001 - no driver or cuda-bindings support: one domain
+        count = _driver().cuDeviceGetAttribute(
+            _DEVICE_ATTRIBUTE_LOCALITY_DOMAIN_COUNT, index
+        )
+        return max(1, int(_ok(count)))
+    except Exception:  # noqa: BLE001 - no driver support: one domain
         return 1
 
 
@@ -453,9 +566,8 @@ def pointer_domain(ptr: int) -> int:
     in one domain (ordinary allocations interleave both), or where the attribute
     cannot be read."""
     try:
-        cu = _driver()
-        attr = cu.CUpointer_attribute.CU_POINTER_ATTRIBUTE_LOCALITY_DOMAIN_ORDINAL
-        return int(_ok(cu.cuPointerGetAttribute(attr, int(ptr))))
+        attr = _POINTER_ATTRIBUTE_LOCALITY_DOMAIN_ORDINAL
+        return int(_ok(_driver().cuPointerGetAttribute(attr, int(ptr))))
     except Exception:  # noqa: BLE001
         return -1
 
@@ -599,26 +711,19 @@ class _Mapping:
         weakref.finalize(self, _free, device_index, va, size, handles)
 
 
-def _prop(device_index: int, domain: int) -> Any:
-    cu = _driver()
-    p = cu.CUmemAllocationProp()
-    p.type = cu.CUmemAllocationType.CU_MEM_ALLOCATION_TYPE_PINNED
-    p.location.type = cu.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE_LOCALITY_DOMAIN
-    p.location.localized.deviceId = device_index
-    p.location.localized.localityDomainId = domain
-    return p
+def _prop(device_index: int, domain: int) -> _MemAllocationProp:
+    """Pinned memory of device ``device_index`` homed in locality ``domain``."""
+    location = _MemLocation(
+        _MEM_LOCATION_TYPE_DEVICE_LOCALITY_DOMAIN, device_index | domain << 8
+    )
+    return _MemAllocationProp(type=_MEM_ALLOCATION_TYPE_PINNED, location=location)
 
 
 def _granularity(device_index: int) -> int:
-    cu = _driver()
-    return int(
-        _ok(
-            cu.cuMemGetAllocationGranularity(
-                _prop(device_index, 0),
-                cu.CUmemAllocationGranularity_flags.CU_MEM_ALLOC_GRANULARITY_RECOMMENDED,
-            )
-        )
+    granularity = _driver().cuMemGetAllocationGranularity(
+        _prop(device_index, 0), _MEM_ALLOC_GRANULARITY_RECOMMENDED
     )
+    return int(_ok(granularity))
 
 
 def split_empty(
@@ -641,7 +746,7 @@ def split_empty(
     fails is queued for :func:`release_deferred` with the ones after it."""
     try:
         cu = _driver()
-    except Exception:  # noqa: BLE001 - no cuda-bindings: the caller's ordinary path
+    except Exception:  # noqa: BLE001 - no CUDA driver: the caller's ordinary path
         return None
     idx = _index(device)
     handles: list = []
@@ -664,11 +769,11 @@ def split_empty(
             handles.append(h)
             _ok(cu.cuMemMap(va + start, n, 0, h, 0))
             mapped.append((va + start, n))
-        acc = cu.CUmemAccessDesc()
-        acc.location.type = cu.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE
-        acc.location.id = idx
-        acc.flags = cu.CUmemAccess_flags.CU_MEM_ACCESS_FLAGS_PROT_READWRITE
-        _ok(cu.cuMemSetAccess(va, size, [acc], 1))
+        access = _MemAccessDesc(
+            _MemLocation(_MEM_LOCATION_TYPE_DEVICE, idx),
+            _MEM_ACCESS_FLAGS_PROT_READWRITE,
+        )
+        _ok(cu.cuMemSetAccess(va, size, access, 1))
         ptr = va + off
         checks = [(ptr, 0), (ptr + first - 1, 0)] if first else []
         checks += [(ptr + first, 1), (ptr + first + second - 1, 1)] if second else []

@@ -54,14 +54,9 @@ def _index(device) -> int:
 
 
 def domain_count(device=None) -> int:
-    """The number of locality domains of ``device`` (``flashinfer.green_ctx.get_locality_domain_count``): 2 on Rubin
-    and B300, 1 when the device, driver or cuda-python (before cuda-bindings 13.4) does not expose them."""
-    try:
-        from flashinfer.green_ctx import get_locality_domain_count
-
-        return int(get_locality_domain_count(torch.device("cuda", _index(device))))
-    except Exception:  # noqa: BLE001 - no driver support: one domain
-        return 1
+    """The number of locality domains of ``device`` (``flashinfer.locality_domain``, from the driver): 2 on Rubin
+    and B300, 1 when the device or driver does not expose them."""
+    return _ld()._domain_count(_index(device))
 
 
 def supported(device=None) -> bool:

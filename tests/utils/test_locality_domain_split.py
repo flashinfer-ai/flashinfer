@@ -284,16 +284,19 @@ def test_sm_die_map_retries_a_probe_that_cannot_run(monkeypatch):
     assert locality.sm_die_map(_cuda(1)) is None and locality._SM_DIE_MAPS[1] is None
 
 
-def test_split_empty_without_driver_bindings(monkeypatch):
-    """Without cuda-bindings, ``split_empty`` gives None (the caller's ordinary
-    path), not an ImportError."""
+def test_split_empty_without_the_driver_library(monkeypatch):
+    """Without the CUDA driver library, ``split_empty`` gives None (the caller's
+    ordinary path), ``pointer_domain`` -1 and the domain count 1, not an
+    OSError."""
     from flashinfer import locality_domain as locality
 
     def no_driver():
-        raise ImportError("cuda.bindings")
+        raise OSError("libcuda.so.1: cannot open shared object file")
 
     monkeypatch.setattr(locality, "_driver", no_driver)
     assert locality.split_empty(64, 64, _cuda(0)) is None
+    assert locality.pointer_domain(1 << 40) == -1
+    assert locality._domain_count(0) == 1
 
 
 def test_split_empty_undoes_a_failed_tensor_creation(monkeypatch):
@@ -305,16 +308,6 @@ def test_split_empty_undoes_a_failed_tensor_creation(monkeypatch):
     calls = []
 
     class _Driver:
-        class CUmemAccessDesc:
-            def __init__(self):
-                self.location = type("Location", (), {})()
-
-        class CUmemLocationType:
-            CU_MEM_LOCATION_TYPE_DEVICE = 1
-
-        class CUmemAccess_flags:
-            CU_MEM_ACCESS_FLAGS_PROT_READWRITE = 3
-
         def cuMemAddressReserve(self, size, align, addr, flags):
             return (0, va)
 
@@ -406,6 +399,29 @@ def test_split_empty_placement(first, second):
     del t
     gc.collect()
     assert len(_queued(ld, idx)) == queued + 1
+    ld.release_deferred(idx)
+    assert not _queued(ld, idx)
+
+
+@pytest.mark.skipif(not _two_domains(), reason="needs a GPU with two locality domains")
+def test_locality_domain_needs_no_driver_bindings(monkeypatch):
+    """The domain count, the split allocation, the pointer query and the
+    release call the CUDA driver directly: they work where cuda-bindings cannot
+    be imported, as where it predates the locality-domain enums."""
+    import sys
+
+    from flashinfer import locality_domain as ld
+
+    for name in ("cuda.bindings", "cuda.bindings.driver"):
+        monkeypatch.setitem(sys.modules, name, None)
+    ld._driver.cache_clear()
+    idx = torch.cuda.current_device()
+    assert ld._domain_count(idx) == 2
+    t = ld.split_empty(4096, 4096, idx)
+    assert t is not None
+    assert [ld.pointer_domain(t.data_ptr() + off) for off in (0, 8191)] == [0, 1]
+    del t
+    gc.collect()
     ld.release_deferred(idx)
     assert not _queued(ld, idx)
 
