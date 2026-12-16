@@ -1119,6 +1119,52 @@ def test_mm_fp4_cudnn_rejects_batch_of_one_scale_copy(
     )
 
 
+@pytest.mark.parametrize(
+    "make_a_scale, make_b_scale",
+    [
+        (lambda a_sf: a_sf.unsqueeze(0), lambda b_sf: b_sf.T),
+        (lambda a_sf: a_sf, lambda b_sf: b_sf.T.unsqueeze(0)),
+    ],
+    ids=["a_batch_of_one", "b_batch_of_one"],
+)
+@pytest.mark.parametrize("use_nvfp4", [False, True])
+def test_mm_fp4_cudnn_keeps_batch_of_one_scale_views(
+    use_nvfp4, make_a_scale, make_b_scale
+):
+    """A batch-of-one view of the quantizer's scales passes the cuDNN check as
+    its 2-D matrix, and cuDNN gives the documented result for it."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is required")
+    m, n, k = 128, 256, 512
+    a_fp4, a_sf, b_fp4, b_sf = _quantized_fp4_operands(m, n, k, use_nvfp4)
+
+    def run(a_descale, b_descale):
+        out = torch.empty([m, n], device="cuda", dtype=torch.bfloat16)
+        mm_fp4(
+            a_fp4,
+            b_fp4.T,
+            a_descale,
+            b_descale,
+            None,
+            torch.bfloat16,
+            out,
+            block_size=16 if use_nvfp4 else 32,
+            backend="cudnn",
+            use_nvfp4=use_nvfp4,
+        )
+        return out
+
+    try:
+        reference = run(a_sf, b_sf.T)
+    except (BackendSupportedError, LibraryError) as e:
+        pytest.skip(f"cudnn fp4 backend unavailable here: {e}")
+    except RuntimeError as e:
+        if "FP4 requires" in str(e) or "cuDNN is not available" in str(e):
+            pytest.skip(f"cudnn fp4 backend unavailable here: {e}")
+        raise
+    assert torch.equal(run(make_a_scale(a_sf), make_b_scale(b_sf)), reference)
+
+
 @pytest.mark.parametrize("use_nvfp4", [False, True])
 def test_mm_fp4_cudnn_auto_declines_untransposed_b_descale(use_nvfp4):
     # With backend="auto" the cuDNN requirement returns False for a scale tensor
@@ -1183,6 +1229,8 @@ _BLOCK_SCALE_VIEWS = {
     "b_reshaped_to_one_row": lambda a_sf, b_sf: (a_sf, b_sf.reshape(1, -1)),
     "a_batch_of_one": lambda a_sf, b_sf: (a_sf.unsqueeze(0), b_sf.T),
     "b_batch_of_one": lambda a_sf, b_sf: (a_sf, b_sf.T.unsqueeze(0)),
+    "a_middle_size_one": lambda a_sf, b_sf: (a_sf.unsqueeze(1), b_sf.T),
+    "b_middle_size_one": lambda a_sf, b_sf: (a_sf, b_sf.T.unsqueeze(1)),
 }
 _BLOCK_SCALE_TRANSPOSED_COPIES = {
     "b_contiguous_transpose": lambda a_sf, b_sf: (a_sf, b_sf.T.contiguous()),
@@ -1207,6 +1255,15 @@ _BLOCK_SCALE_TRANSPOSED_COPIES = {
     "b_contiguous_transpose_transposed_back_batch_of_one": lambda a_sf, b_sf: (
         a_sf,
         b_sf.T.contiguous().T.unsqueeze(0),
+    ),
+    # and so is a size-1 dimension elsewhere
+    "a_contiguous_transpose_middle_size_one": lambda a_sf, b_sf: (
+        a_sf.T.contiguous().unsqueeze(1),
+        b_sf.T,
+    ),
+    "b_contiguous_transpose_middle_size_one": lambda a_sf, b_sf: (
+        a_sf,
+        b_sf.T.contiguous().unsqueeze(1),
     ),
     # B is checked even when A's scales are passed flattened
     "b_contiguous_transpose_with_flat_a": lambda a_sf, b_sf: (

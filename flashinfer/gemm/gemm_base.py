@@ -10566,6 +10566,19 @@ def _fp4_short_scale_check(
     return " ".join(problems) if problems else None
 
 
+def _fp4_scale_matrix(t: torch.Tensor) -> torch.Tensor:
+    # The 2-D matrix a scale tensor of another rank holds once its size-1
+    # dimensions are dropped, such as a (1, r, c) or an (r, 1, c) tensor; the
+    # tensor itself otherwise. Layout dims are at least 4, so squeeze() never
+    # drops one of them. A backend that reads the bytes at the data pointer
+    # reads such a tensor as it reads that matrix.
+    if t.dim() != 2:
+        matrix = t.squeeze()
+        if matrix.dim() == 2:
+            return matrix
+    return t
+
+
 def _fp4_transposed_copy(t: torch.Tensor, rows: int, cols: int) -> bool:
     # A contiguous (cols, rows) tensor, or a (rows, cols) tensor whose strides are
     # those of a transposed contiguous one. Layout dims are at least 4, so no size-1
@@ -10627,8 +10640,9 @@ def _fp4_scale_byte_order_problem(
     the transpose. The other is an ``(r, c)`` tensor with transposed strides,
     that copy transposed back. The quantizer output reshaped to
     ``(c, r)`` looks the same as the first copy and is rejected too. This check
-    looks only at 2-D shapes and strides. A 3-D tensor with a batch of one is
-    checked as its 2-D matrix; other layouts are left to the backend. A's scales
+    looks only at 2-D shapes and strides. A tensor of another rank whose other
+    dimensions have size 1, such as a batch of one, is checked as the 2-D matrix
+    it holds; other layouts are left to the backend. A's scales
     are checked only when ``a_is_128x4``; TRT-LLM can take them in its 8x4
     layout.
 
@@ -10658,13 +10672,8 @@ def _fp4_scale_byte_order_problem(
     )
     if short is not None:
         return short
-    # a backend reads a (1, r, c) tensor's bytes as it reads its (r, c) matrix
-    a_matrix = (
-        a_descale[0] if a_descale.dim() == 3 and a_descale.shape[0] == 1 else a_descale
-    )
-    b_matrix = (
-        b_descale[0] if b_descale.dim() == 3 and b_descale.shape[0] == 1 else b_descale
-    )
+    a_matrix = _fp4_scale_matrix(a_descale)
+    b_matrix = _fp4_scale_matrix(b_descale)
     problems = []
     if a_is_128x4 and _fp4_transposed_copy(a_matrix, sf_m, sf_k):
         problems.append(
