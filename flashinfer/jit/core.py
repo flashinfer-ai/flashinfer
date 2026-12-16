@@ -150,6 +150,12 @@ def _write_artifact_log(events: queue.Queue[tuple[str, bytes]]) -> None:
 
 def _enqueue_artifact_log(log_path: str, line: bytes) -> None:
     global _artifact_log_worker
+    # The worker may run after a chdir. Preserve symlinks and ".." in the path.
+    if not os.path.isabs(log_path):
+        try:
+            log_path = os.path.join(os.getcwd(), log_path)
+        except OSError:
+            return
     if _artifact_log_worker is None:
         with _artifact_log_lock:
             if _artifact_log_worker is None:
@@ -203,7 +209,7 @@ def _record_jit_build(toolchain: str, name: str, seconds: float) -> None:
 def _record_lock_wait(name: str, waited: float) -> None:
     # Ignore uncontended acquisitions (FileLock polls every 50 ms by default).
     if waited >= 0.05:
-        _record_jit_event("lock_wait", name, waited)
+        _record_jit_event("lock_wait", name, waited, background=True)
 
 
 def refresh_current_compilation_context() -> CompilationContext:

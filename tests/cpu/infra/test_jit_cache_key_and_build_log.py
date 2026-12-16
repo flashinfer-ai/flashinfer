@@ -327,6 +327,7 @@ def test_build_log_lock_wait(tmp_path, monkeypatch, wait, peer_built):
         spec, "try_load", Mock(side_effect=[None, "peer" if peer_built else None])
     )
     assert spec.build_and_load() == ("peer" if peer_built else "built")
+    jit_core._artifact_log_queue.join()
     if wait < 0.05:
         assert not log.exists()
         return
@@ -337,6 +338,40 @@ def test_build_log_lock_wait(tmp_path, monkeypatch, wait, peer_built):
     wait_record = records[-1]
     assert wait_record["name"] == spec.name
     assert wait_record["seconds"] == wait
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("event", ["cubin_load", "lock_wait"])
+def test_background_log_uses_submission_directory(tmp_path, monkeypatch, event):
+    other = tmp_path / "other"
+    other.mkdir()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("FLASHINFER_JIT_BUILD_LOG", "builds.jsonl")
+    entered, release = Event(), Event()
+    append = jit_core._append_jit_event
+
+    def blocked_append(path, line):
+        entered.set()
+        release.wait()
+        append(path, line)
+
+    monkeypatch.setattr(jit_core, "_append_jit_event", blocked_append)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            if event == "lock_wait":
+                result = pool.submit(jit_core._record_lock_wait, "kernel", 0.25)
+            else:
+                result = pool.submit(
+                    jit_core._record_jit_event, event, "kernel", 0.25, background=True
+                )
+            assert entered.wait(timeout=5)
+            result.result(timeout=5)
+            monkeypatch.chdir(other)
+        finally:
+            release.set()
+            jit_core._artifact_log_queue.join()
+    assert not (other / "builds.jsonl").exists()
+    assert json.loads((tmp_path / "builds.jsonl").read_text())["event"] == event
 
 
 @pytest.mark.cpu_only
