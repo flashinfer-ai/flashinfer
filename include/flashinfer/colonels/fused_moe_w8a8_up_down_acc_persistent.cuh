@@ -78,8 +78,8 @@ __launch_bounds__(WN * 32 + PRODUCER_THREADS, 1) void fused_moe_w8a8_wgmma_up_do
     const __grid_constant__ CUtensorMap tensor_map_w2, const float* __restrict__ w2_scale,
     __nv_bfloat16* __restrict__ out, const int* __restrict__ sorted_token_ids,
     const int* __restrict__ expert_ids, const int* __restrict__ num_tokens_post_padded,
-    const float* __restrict__ topk_weights, const int top_k, int M, int N, int K,
-    float scaling_factor, int* __restrict__ experts_done = nullptr) {
+    ColonelsRoutingWeights topk_weights, const int top_k, int M, int N, int K, float scaling_factor,
+    int* __restrict__ experts_done = nullptr) {
   // Hopper kernels share a fatbin with Blackwell kernels.
 #if IS_SM90A
   cudaTriggerProgrammaticLaunchCompletion();
@@ -120,7 +120,7 @@ __launch_bounds__(WN * 32 + PRODUCER_THREADS, 1) void fused_moe_w8a8_wgmma_up_do
   // Thread offset per transfer
   constexpr int TO = TB / sizeof(fp8);
   // Tokens per thread
-  constexpr int TPT = BM / 4;
+  constexpr int TPT = BM / 8;
 
   const int n_x_scales = K / 128;
 
@@ -234,10 +234,10 @@ __launch_bounds__(WN * 32 + PRODUCER_THREADS, 1) void fused_moe_w8a8_wgmma_up_do
         if (i < XS) {
           int tdest = token_ids[r * (PRODUCER_THREADS / 8) + producer_tid / 8];
           tsrc[r] = tdest / top_k;
-          if (producer_tid % 8 == 0 && tsrc[r] < M && i < XS) {
+          if (!topk_weights.narrow && producer_tid % 8 == 0 && tsrc[r] < M) {
             uint32_t smem = __cvta_generic_to_shared(
                 &topk_scales[r * (PRODUCER_THREADS / 8) + producer_tid / 8]);
-            CP_ASYNC_CG4(smem, topk_weights + tdest, 4);
+            CP_ASYNC_CG4(smem, static_cast<const float*>(topk_weights.data) + tdest, 4);
           }
         }
         i += PRODUCER_THREADS * TO;
@@ -361,10 +361,10 @@ __launch_bounds__(WN * 32 + PRODUCER_THREADS, 1) void fused_moe_w8a8_wgmma_up_do
         if (i < XS) {
           int tdest = tsrc[r];
           tsrc[r] = tdest / top_k;
-          if (producer_tid % 8 == 0 && tsrc[r] < M && i < XS) {
+          if (!topk_weights.narrow && producer_tid % 8 == 0 && tsrc[r] < M) {
             uint32_t smem = __cvta_generic_to_shared(
                 &topk_scales[r * (PRODUCER_THREADS / 8) + producer_tid / 8]);
-            CP_ASYNC_CG4(smem, topk_weights + tdest, 4);
+            CP_ASYNC_CG4(smem, static_cast<const float*>(topk_weights.data) + tdest, 4);
           }
         }
         i += PRODUCER_THREADS * TO;
@@ -551,6 +551,16 @@ __launch_bounds__(WN * 32 + PRODUCER_THREADS, 1) void fused_moe_w8a8_wgmma_up_do
       }
 
       memset(f_acc, 0, sizeof(f_acc));
+      // Overlap direct BF16 loads with UP. Producers stage FP32 weights with cp.async.
+      float routing_weights[TPT];
+      if (topk_weights.narrow) {
+        for (int t = 0; t < TPT; ++t) {
+          int row = (t / 2) * 8 + (lane_id % 4) * 2 + t % 2;
+          int route = sorted_token_ids[local_block * BM + wg_id * (BM / 2) + row];
+          routing_weights[t] = route >= 0 && route < M * top_k ? topk_weights[route] : 0.0f;
+        }
+      }
+
       for (int compute_stage = 0; compute_stage < n_stages_up; compute_stage += 1) {
         if (smem_stage == STAGES) {
           p ^= 1;
@@ -703,6 +713,15 @@ __launch_bounds__(WN * 32 + PRODUCER_THREADS, 1) void fused_moe_w8a8_wgmma_up_do
         }
       }
 
+      if (!topk_weights.narrow) {
+        for (int t = 0; t < TPT; t += 2) {
+          int token_idx = wg_id * (BM / 2) + (t / 2) * 8 + (lane_id % 4) * 2;
+          const float2 topk_w = *reinterpret_cast<const float2*>(&topk_scales[token_idx]);
+          routing_weights[t] = topk_w.x;
+          routing_weights[t + 1] = topk_w.y;
+        }
+      }
+
       constexpr int MW = BM / 2;
       constexpr int TM2 = MW / 8;
       // Down projection is split by rows so each warp group needs the
@@ -710,7 +729,6 @@ __launch_bounds__(WN * 32 + PRODUCER_THREADS, 1) void fused_moe_w8a8_wgmma_up_do
       float token_scale_down[QUANTS_TOTAL][TM2][2];
       for (int tm = 0; tm < TM2; tm++) {
         int off = wg_id * MW + tm * 8 + (lane_id % 4) * 2;
-        const float2 topk_w = *reinterpret_cast<const float2*>(&topk_scales[off]);
         for (int quant = 0; quant < QUANTS_TOTAL; quant++) {
           nv_bfloat162 qmax = nv_bfloat162(EPS, EPS);
           int wg_off = quant * warpgroups_to_cover_q;
@@ -721,8 +739,10 @@ __launch_bounds__(WN * 32 + PRODUCER_THREADS, 1) void fused_moe_w8a8_wgmma_up_do
             qmax = __hmax2(*reinterpret_cast<nv_bfloat162*>(&bmax.z), qmax);
             qmax = __hmax2(*reinterpret_cast<nv_bfloat162*>(&bmax.w), qmax);
           }
-          token_scale_down[quant][tm][0] = float(qmax.x) * fp8_max_inv * topk_w.x * scaling_factor;
-          token_scale_down[quant][tm][1] = float(qmax.y) * fp8_max_inv * topk_w.y * scaling_factor;
+          token_scale_down[quant][tm][0] =
+              float(qmax.x) * fp8_max_inv * routing_weights[tm * 2] * scaling_factor;
+          token_scale_down[quant][tm][1] =
+              float(qmax.y) * fp8_max_inv * routing_weights[tm * 2 + 1] * scaling_factor;
         }
       }
 
@@ -917,9 +937,9 @@ template <int BM, int BN, int WN, int STAGES, bool DB_STORE, bool RED_STORE>
 bool launch_fused_moe_kernel_up_down_acc_impl(
     const fp8* x, const float* x_scale, fp8* w, const float* w_scale, fp8* w2,
     const float* w2_scale, __nv_bfloat16* out, const int* sorted_token_ids, const int* expert_ids,
-    const int* num_tokens_post_padded, const float* topk_weights, const int top_k, int M, int N,
-    int K, int num_experts, int sorted_num, int block_m, float scaling_factor, bool enable_pdl,
-    cudaStream_t stream, int* experts_done = nullptr) {
+    const int* num_tokens_post_padded, ColonelsRoutingWeights topk_weights, const int top_k, int M,
+    int N, int K, int num_experts, int sorted_num, int block_m, float scaling_factor,
+    bool enable_pdl, cudaStream_t stream, int* experts_done = nullptr) {
   constexpr int BK = 128;
   constexpr int PRODUCER_THREADS = 128;
   if (K <= 0 || K % (2 * BK) || N <= 0 || N % 256 || N % (BN * WN)) return false;
@@ -1036,10 +1056,10 @@ bool launch_fused_moe_kernel_up_down_acc(const fp8* x, const float* x_scale, fp8
                                          const float* w_scale, fp8* w2, const float* w2_scale,
                                          __nv_bfloat16* out, const int* sorted_token_ids,
                                          const int* expert_ids, const int* num_tokens_post_padded,
-                                         const float* topk_weights, const int top_k, int M, int N,
-                                         int K, int num_experts, int sorted_num, int block_m,
-                                         float scaling_factor, bool enable_pdl, cudaStream_t stream,
-                                         int* experts_done = nullptr) {
+                                         ColonelsRoutingWeights topk_weights, const int top_k,
+                                         int M, int N, int K, int num_experts, int sorted_num,
+                                         int block_m, float scaling_factor, bool enable_pdl,
+                                         cudaStream_t stream, int* experts_done = nullptr) {
   if (K <= 0 || K % 256 || N <= 0 || N % 256 || N % (BN * WN)) return false;
   // Each DOWN stage covers 256 columns. One must be consumed before routing weights are reused.
   if (STAGES >= K / 256) return false;

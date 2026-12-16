@@ -712,6 +712,55 @@ def test_fp8_block(persistent):
     torch.testing.assert_close(actual, expected, rtol=0.15, atol=0.01)
 
 
+@pytest.mark.parametrize("variant", ["w8a8", "w8a8_persistent"])
+@pytest.mark.parametrize(
+    "method,dtype",
+    [
+        (RoutingMethodType.Renormalize, torch.float32),
+        (RoutingMethodType.RenormalizeNaive, torch.bfloat16),
+        (RoutingMethodType.DeepSeekV3, torch.float32),
+    ],
+)
+def test_fp8_routing_from_logits(variant, method, dtype):
+    if _arch() != 90:
+        pytest.skip("FP8 requires Hopper")
+    tactic = ColonelsTactic(variant=variant, block_m=96, warp_n=8, stages=2)
+    layer, act, pack, _, _ = _fp8_case(tactic, m=257)
+    biased = method == RoutingMethodType.DeepSeekV3
+    routing = RoutingConfig(5, 2, method, routed_scaling_factor=1.7 if biased else 1.0)
+    layer = MoELayer(replace(layer.config, routing=routing))
+    logits = torch.rand(act.num_tokens, 5, device="cuda").argsort(-1).to(dtype) - 2
+    bias = torch.tensor([0.5, 0, 0, 0, 0], device="cuda") if biased else None
+    inputs = MoEActivationPack(
+        act.hidden_states_q,
+        act.hidden_states_scale,
+        routing_input_mode=RoutingInputMode.FromLogits,
+        routing_logits=logits,
+        routing_bias=bias,
+    )
+    layer(inputs, pack)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = layer(inputs, pack)
+    for scores in (logits[:1].roll(1, dims=1), logits.clone()):
+        logits.copy_(scores)
+        graph.replay()
+        if biased:
+            probs = logits.float().sigmoid()
+            ids = (probs + bias).topk(2).indices
+            weights = probs.gather(1, ids)
+            weights = weights * 1.7 / weights.sum(-1, keepdim=True)
+        else:
+            values, ids = logits.float().topk(2)
+            weights = values.softmax(-1)
+        # Keep the FP8 math fixed and compare with independently selected routes.
+        expected = layer(
+            replace(act, topk_ids=ids.int(), topk_weights=weights.bfloat16().float()),
+            pack,
+        )
+        torch.testing.assert_close(actual, expected, rtol=0.05, atol=0.002)
+
+
 @pytest.mark.parametrize(
     "enable_pdl,m,expected_edges",
     [(None, 1, 1), (None, 9, 2), (False, 9, 0), (True, 9, 2)],

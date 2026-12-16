@@ -278,13 +278,8 @@ def launch(
     if not tactic.supports_shape(x.shape[1], w2.shape[2], activation == 0):
         return False
     gemv = tactic.variant == "bf16_gemv"
-    weight_dtypes = (
-        (torch.float32, torch.bfloat16)
-        if tactic.variant.startswith("bf16")
-        else (torch.float32,)
-    )
     if (
-        weights.dtype not in weight_dtypes
+        weights.dtype not in (torch.float32, torch.bfloat16)
         or weights.ndim != 2
         or weights.shape[0] != x.shape[0]
     ):

@@ -56,6 +56,7 @@ class ColonelsRunner(MoERunner):
     supported_routing_modes: tuple[RoutingInputMode, ...] = (
         RoutingInputMode.PackedPrecomputed,
         RoutingInputMode.UnpackedPrecomputed,
+        RoutingInputMode.FromLogits,
     )
     supports_fused_shared_experts = True
     _backend_config: ClassVar[type]
@@ -88,8 +89,7 @@ class ColonelsRunner(MoERunner):
             else 1.0
         )
         self._supports_logits = (
-            self._dtype == torch.bfloat16
-            and ColonelsBf16Config.supports_logits(self.arch, routing.method)
+            self._backend_config.supports_logits(self.arch, routing.method)
             and self.local_experts == routing.num_experts
             # RoutingCustomPolicy.cuh caps SigmoidBias at 1024 experts, softmax at 2048.
             and (not self._biased_sigmoid or self.local_experts <= 1024)
@@ -280,7 +280,11 @@ class ColonelsRunner(MoERunner):
             if not self._can_route_logits(act, view):
                 raise ValueError("Unsupported Colonels routing from logits")
             _validate_logits_inputs(act, m, self.total_experts, self.backend_key)
-            return x, act.routing_logits, x.new_empty((m, self.top_k))
+            return (
+                x,
+                act.routing_logits,
+                x.new_empty((m, self.top_k), dtype=torch.bfloat16),
+            )
 
         if act.topk_ids is None or act.topk_ids.ndim != 2:
             raise ValueError("Expected two-dimensional top-k IDs")
@@ -299,10 +303,7 @@ class ColonelsRunner(MoERunner):
             ),
             require_contiguous=True,
         )
-        weights = act.topk_weights
-        if self._dtype != torch.bfloat16:
-            weights = weights.float()
-        return x, act.topk_ids, weights
+        return x, act.topk_ids, act.topk_weights
 
     def pack_inputs(self, act, weights):
         self._require_built()
@@ -558,10 +559,6 @@ class ColonelsRunner(MoERunner):
 
 class ColonelsRunnerBF16(ColonelsRunner):
     backend_key = "colonels_bf16"
-    supported_routing_modes = (
-        *ColonelsRunner.supported_routing_modes,
-        RoutingInputMode.FromLogits,
-    )
     supported_quant_variants = ((QuantFormat.BF16, QuantFormat.BF16),)
     supported_activation_classes: ClassVar[tuple[type[ActivationConfig], ...]] = (
         SwiGLU,

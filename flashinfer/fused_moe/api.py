@@ -3882,10 +3882,10 @@ class ColonelsBf16Config:
     def supported(cls, arch: int) -> bool:
         return arch in (90, 103)
 
-    @staticmethod
-    def supports_logits(arch: int, method: RoutingMethodType) -> bool:
+    @classmethod
+    def supports_logits(cls, arch: int, method: RoutingMethodType) -> bool:
         """Whether this GPU supports local, ungrouped routing for the method."""
-        return arch in (90, 103) and method in (
+        return cls.supported(arch) and method in (
             RoutingMethodType.DeepSeekV3,
             RoutingMethodType.MiniMax2,
             RoutingMethodType.Renormalize,
@@ -3926,15 +3926,14 @@ class ColonelsBf16Config:
 
 @dataclass(frozen=True)
 class ColonelsFp8BlockConfig(ColonelsBf16Config):
-    """Hopper E4M3 W8A8, K128 activation and 128x128 weight scales."""
+    """Hopper E4M3 W8A8 with K128 activation and 128x128 weight scales.
+
+    FromLogits supports the same routing methods as ColonelsBf16Config.
+    """
 
     @classmethod
     def supported(cls, arch: int) -> bool:
         return arch == 90
-
-    @staticmethod
-    def supports_logits(arch: int, method: RoutingMethodType) -> bool:
-        return False
 
     @staticmethod
     def prepare_weights(
