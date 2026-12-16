@@ -42,6 +42,7 @@ from .config import (
 from .staging import stage_mega_moe_inputs, validate_sm107_nvfp4_forward_inputs
 from .weights import (
     TransformedMegaWeights,
+    check_die_aware_experts,
     preprocess_mega_weights,
     validate_transformed_mega_weights,
 )
@@ -153,6 +154,11 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
 
         self._ensure_ep_bootstrap(bootstrap)
         self._resolved_config(fleet_params)
+        # every weight path (preprocessed, placed here or placed before)
+        check_die_aware_experts(
+            self._kernel_config.die_aware,
+            fleet_params.num_experts // self.ep_world_size,
+        )
         validate_nvfp4_scalars(
             self._scalar_values(),
             num_local_experts=fleet_params.num_experts // self.ep_world_size,
@@ -173,17 +179,24 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
     def preprocess_weights(
         self, weights: MoEWeightPack, fleet_params: FleetParams
     ) -> TransformedMegaWeights:
-        routed = preprocess_mega_weights(
-            weights,
-            intermediate_size=self._kernel_config.intermediate_size,
-            hidden_size=fleet_params.token_hidden_size,
-        )
-        prepared = prepare_shared_weights(
-            self._kernel_config, weights, routed, fleet_params
-        )
+        """The kernel's layout of ``weights`` (routed, then shared). With
+        ``die_aware``, preprocessing and placement are one step on every rank
+        together (:meth:`_agree`): a rank whose weights are rejected does not
+        leave the others waiting."""
+
+        def preprocess() -> TransformedMegaWeights:
+            routed = preprocess_mega_weights(
+                weights,
+                intermediate_size=self._kernel_config.intermediate_size,
+                hidden_size=fleet_params.token_hidden_size,
+            )
+            return prepare_shared_weights(
+                self._kernel_config, weights, routed, fleet_params
+            )
+
         if self._kernel_config.die_aware == "off":
-            return prepared
-        return self._agree(lambda: self._place(prepared))
+            return preprocess()
+        return self._agree(lambda: self._place(preprocess()))
 
     def prepare_transformed_weights(
         self,

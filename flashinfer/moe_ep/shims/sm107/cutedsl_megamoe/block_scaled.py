@@ -28,7 +28,7 @@ from __future__ import annotations
 import dataclasses
 import math
 from functools import partial
-from typing import TYPE_CHECKING, Any, Literal, Optional, Protocol, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Literal, Optional, Protocol, Tuple
 
 import torch
 
@@ -867,25 +867,34 @@ class Sm107BlockScaledSymmBuffer:
                 "die_aware='expert_half' or 'off' there."
             )
 
-    def _check_launch_stream(self, stream) -> None:
-        """die_aware "on": the launching stream must reach every SM. The ranks
-        agree on each eager launch stream once (each rank's first eager launch
-        on a stream is a collective check, so ranks must take up their launch
-        streams in the same order), so that a rank that cannot launch stops
-        every rank before any of them launches: a peer already in the kernel
-        would wait for it (with in-kernel top-k reduction, in the cross-rank
-        barrier). Under capture nothing executes: each capture checks the
-        rank's own stream, and records no agreement."""
+    def _prepare_launch_stream(self, stream, prepare: Callable[[], None]) -> None:
+        """die_aware "on": ``prepare()`` (the launch's :meth:`prepare`; the
+        workspace's compile on its first launch), then the check that the
+        launching stream reaches every SM. The ranks agree on each eager launch
+        stream once, with that launch's preparation (each rank's first eager
+        launch on a stream is a collective step, so ranks must take up their
+        launch streams in the same order), so that a rank that cannot launch
+        stops every rank before any of them launches: a peer already in the
+        kernel would wait for it (with in-kernel top-k reduction, in the
+        cross-rank barrier). Under capture nothing executes (nor compiles):
+        each capture checks the rank's own stream, and records no agreement."""
         if torch.cuda.is_current_stream_capturing():
+            prepare()
             self._require_whole_device(stream)
             return
         if stream.cuda_stream in self._agreed_streams:
+            prepare()
             return
+
+        def agreed() -> None:
+            prepare()
+            self._require_whole_device(stream)
+
         comm.prepare_local(
-            lambda: self._require_whole_device(stream),
+            agreed,
             self.config.world_size,
             self._process_group,
-            phase="die_aware launch stream check",
+            phase="die_aware launch preparation (compile, stream check)",
         )
         self._agreed_streams.add(stream.cuda_stream)
 
@@ -1565,7 +1574,13 @@ class Sm107BlockScaledSymmBuffer:
         """Compile on first use, then launch the fused mega kernel."""
         if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
             self._tuning_state.graph_captured = True
-        self.prepare(transformed_l1, transformed_l2, output=output)
+        if self.config.die_aware == "on":
+            self._prepare_launch_stream(
+                torch.cuda.current_stream(),
+                lambda: self.prepare(transformed_l1, transformed_l2, output=output),
+            )
+        else:
+            self.prepare(transformed_l1, transformed_l2, output=output)
         if "shared_execution_rows" in self._launch_kwargs:
             from cutlass import Int32
 
@@ -1577,8 +1592,6 @@ class Sm107BlockScaledSymmBuffer:
                     else output.shape[0]
                 )
             self._launch_kwargs["shared_execution_rows"] = Int32(rows)
-        if self.config.die_aware == "on":
-            self._check_launch_stream(torch.cuda.current_stream())
         if self.config.reduce_topk_in_kernel:
             # red.add accumulation base: zero the output every launch.
             self.output_activation.zero_()

@@ -1136,7 +1136,9 @@ def test_die_aware_candidates_check_the_mode_and_the_reduce_opt_in():
 
 def test_die_aware_knob_cache_records_by_mode(tmp_path, monkeypatch):
     """Each die_aware mode has its own records of a bucket, and records made
-    before the field existed still serve "off" (and only "off")."""
+    before the field existed still serve "off" (and only "off"). Code from
+    before the field (which compares the backend revision but not die_aware)
+    neither reads nor replaces a die-aware record."""
     from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import knob_cache
 
     monkeypatch.setenv("FLASHINFER_MOE_EP_KNOB_CACHE", str(tmp_path / "knobs.json"))
@@ -1177,6 +1179,27 @@ def test_die_aware_knob_cache_records_by_mode(tmp_path, monkeypatch):
     entries = json.loads((tmp_path / "knobs.json").read_text())["entries"]
     assert len(entries) == 3
     assert [epi(m) for m in modes] == list(modes.values())
+    assert [e["backend_revision"] == knob_cache.BACKEND_REVISION for e in entries] == [
+        False,
+        False,
+        True,
+    ]
+
+    # the code from before the field
+    monkeypatch.setattr(
+        knob_cache,
+        "_KEY_FIELDS",
+        tuple(f for f in knob_cache._KEY_FIELDS if f != "die_aware"),
+    )
+    monkeypatch.setattr(
+        knob_cache, "_revision", lambda die_aware: knob_cache.BACKEND_REVISION
+    )
+    assert [epi(m) for m in modes] == [modes["off"]] * 3
+    knob_cache.write_record(knob_cache.make_record({"epi_flag_batches": (2, 2)}, **key))
+    entries = json.loads((tmp_path / "knobs.json").read_text())["entries"]
+    assert sorted(tuple(e["knobs"]["epi_flag_batches"]) for e in entries) == sorted(
+        [modes["on"], modes["expert_half"], (2, 2)]
+    )
 
 
 def test_die_aware_tuning_contract_omits_off():
@@ -1266,6 +1289,38 @@ def test_die_aware_placement_layouts():
         place_weights_by_die(((weight(640), scale()), standard[1]), "on")
 
 
+@pytest.mark.parametrize(
+    "mode,experts,refused",
+    [("expert_half", 5, True), ("expert_half", 6, False), ("on", 5, False)],
+)
+def test_die_aware_expert_half_checks_the_expert_count_at_init(
+    monkeypatch, mode, experts, refused
+):
+    """An odd local expert count is refused for "expert_half" when the layer is
+    validated, before any weights are prepared: placed here or before (reused
+    as they are), the weights then never reach a workspace that cannot run."""
+    from flashinfer.moe_ep import BootstrapConfig
+    from flashinfer.moe_ep.backends.mega.kernel.sm107.nvfp4_nvfp4_bf16_cutedsl import (
+        backend as backend_module,
+    )
+    from flashinfer.moe_ep.core.validation.common import MoEEpConfigError
+
+    monkeypatch.setattr(backend_module, "validate_mega_arch_sm107", lambda: None)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    backend = backend_module.Sm107Nvfp4BlockScaledMegaKernelBackend(
+        _die_aware_backend_config(mode)
+    )
+    bootstrap = BootstrapConfig(rank=0, world_size=1, auto_bootstrap=False)
+    fleet = FleetParams(
+        num_experts=experts, max_tokens_per_rank=128, token_hidden_size=1024
+    )
+    if refused:
+        with pytest.raises(MoEEpConfigError, match="even number of local experts"):
+            backend.validate_init(bootstrap, fleet)
+    else:
+        backend.validate_init(bootstrap, fleet)
+
+
 def test_die_aware_release_drains_the_placement_devices(monkeypatch):
     """destroy()'s release_weights() drains the queues of the devices the
     weights were placed on, whatever device is current."""
@@ -1319,9 +1374,10 @@ def test_die_aware_on_requires_a_stream_known_to_reach_every_sm(
 def test_die_aware_capture_checks_record_no_agreement(monkeypatch):
     """Only an eager launch stream the ranks agreed on is remembered: a check
     under capture is the rank's own, so it is repeated at each capture, and the
-    first eager launch on that stream still enters the collective check (on
-    every rank, whichever streams each captured on)."""
-    checked, agreed = [], []
+    first eager launch on that stream still enters the collective step (on
+    every rank, whichever streams each captured on). Every launch prepares
+    first; an eager first launch on a stream prepares inside the agreement."""
+    checked, agreed, prepared = [], [], []
     capturing = [True]
     ws = object.__new__(block_scaled.Sm107BlockScaledSymmBuffer)
     ws._agreed_streams = set()
@@ -1333,14 +1389,72 @@ def test_die_aware_capture_checks_record_no_agreement(monkeypatch):
         "_require_whole_device",
         staticmethod(checked.append),
     )
-    monkeypatch.setattr(
-        comm, "prepare_local", lambda fn, *args, **kwargs: agreed.append(fn())
-    )
+
+    def prepare_local(fn, *args, **kwargs):
+        agreed.append(len(prepared))
+        fn()
+
+    monkeypatch.setattr(comm, "prepare_local", prepare_local)
     stream = SimpleNamespace(cuda_stream=7)
-    ws._check_launch_stream(stream)
-    ws._check_launch_stream(stream)
-    assert checked == [stream, stream] and not agreed
+
+    def prepare():
+        prepared.append(stream.cuda_stream)
+
+    ws._prepare_launch_stream(stream, prepare)
+    ws._prepare_launch_stream(stream, prepare)
+    assert checked == [stream, stream] and not agreed and len(prepared) == 2
     capturing[0] = False
-    ws._check_launch_stream(stream)
-    ws._check_launch_stream(stream)
-    assert checked == [stream] * 3 and agreed == [None]
+    ws._prepare_launch_stream(stream, prepare)
+    ws._prepare_launch_stream(stream, prepare)
+    # the third launch prepared inside the agreement, the fourth outside it
+    assert checked == [stream] * 3 and agreed == [2] and len(prepared) == 4
+
+
+def test_die_aware_on_first_launch_agrees_on_its_compile(monkeypatch):
+    """A die_aware "on" workspace's first eager launch compiles inside the
+    collective step that checks its launch stream: a compile that fails on a
+    rank fails every rank there, before the stream check and the kernel, and
+    records no agreement, so every rank retries it at its next launch; later
+    launches on the agreed stream take no collective step."""
+    phases, checked, kernel = [], [], []
+    fail = [True]
+    ws = object.__new__(block_scaled.Sm107BlockScaledSymmBuffer)
+    ws._agreed_streams = set()
+    ws._process_group = None
+    ws._tuning_state = SimpleNamespace(graph_captured=False)
+    ws.config = SimpleNamespace(
+        die_aware="on", world_size=2, reduce_topk_in_kernel=True
+    )
+    ws.output_activation = torch.zeros(1)
+    ws._compiled = None
+
+    def prepare(l1, l2, *, output=None):
+        if ws._compiled is None:
+            if fail[0]:
+                raise RuntimeError("compile failed")
+            ws._compiled = lambda **kwargs: kernel.append(kwargs)
+        ws._launch_kwargs = {}
+
+    def prepare_local(fn, world_size, group, *, phase):
+        phases.append(phase)
+        fn()
+
+    stream = SimpleNamespace(cuda_stream=7)
+    ws.prepare = prepare
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: stream)
+    monkeypatch.setattr(comm, "prepare_local", prepare_local)
+    monkeypatch.setattr(
+        block_scaled.Sm107BlockScaledSymmBuffer,
+        "_require_whole_device",
+        staticmethod(checked.append),
+    )
+    with pytest.raises(RuntimeError, match="compile failed"):
+        ws.launch(None, None)
+    assert len(phases) == 1 and "compile" in phases[0]
+    assert not checked and not kernel and not ws._agreed_streams
+    fail[0] = False
+    ws.launch(None, None)
+    assert len(phases) == 2 and checked == [stream] and len(kernel) == 1
+    ws.launch(None, None)
+    assert len(phases) == 2 and checked == [stream] and len(kernel) == 2

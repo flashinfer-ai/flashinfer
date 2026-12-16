@@ -49,14 +49,14 @@ def _ld():
 
 
 def _index(device) -> int:
-    d = torch.device(device) if device is not None else torch.device("cuda")
-    return d.index if d.index is not None else torch.cuda.current_device()
+    """The CUDA ordinal of ``device`` (``flashinfer.locality_domain``'s: an error for a device that is not CUDA)."""
+    return _ld()._index(device)
 
 
 def domain_count(device=None) -> int:
     """The number of locality domains of ``device`` (``flashinfer.locality_domain``, from the driver): 2 on Rubin
-    and B300, 1 when the device or driver does not expose them."""
-    return _ld()._domain_count(_index(device))
+    and B300, 1 when the device or driver does not expose them or the query fails."""
+    return _ld()._domain_count(_index(device)) or 1
 
 
 def supported(device=None) -> bool:
@@ -129,16 +129,17 @@ _TABLES: dict = {}
 
 def sm_table(device=None) -> Optional[SmTable]:
     """The ``SmTable`` of ``device`` (``flashinfer.locality_domain.sm_die_map``, probed once per process and device);
-    None where it is not a two-domain GPU (``supported``), while the device's current stream captures a CUDA graph
-    (nothing is cached then), or where the probe does not classify every SM."""
+    None where it is not a two-domain GPU (``supported``), or where the probe does not classify every SM. Only a table
+    is cached here: ``sm_die_map`` remembers a None that holds for good (one locality domain, or a probe that ran and
+    failed to classify), and asks again after one that does not (a failed driver query, a CUDA graph capture underway
+    on the device, a probe that could not run)."""
     idx = _index(device)
     if idx in _TABLES:
         return _TABLES[idx]
     if not supported(idx):
-        _TABLES[idx] = None
         return None
     m = _ld().sm_die_map(idx)
-    if m is None:  # (not cached here: under a capture the next call probes)
+    if m is None:
         return None
     _TABLES[idx] = SmTable(m.mask(), m.counts)
     return _TABLES[idx]

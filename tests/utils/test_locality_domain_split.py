@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import gc
+import importlib.util
 import warnings
 
 import pytest
@@ -36,6 +37,18 @@ def _two_domains() -> bool:
     from flashinfer import locality_domain
 
     return locality_domain._domain_count(torch.cuda.current_device()) == 2
+
+
+def _probe_runs() -> bool:
+    """The probe's optional dependencies: the CuTe DSL (its kernel) and
+    cuda-bindings (its stream handle)."""
+    from flashinfer.cute_dsl.availability import is_cute_dsl_available
+
+    try:
+        bindings = importlib.util.find_spec("cuda.bindings.driver") is not None
+    except ImportError:
+        bindings = False
+    return bindings and is_cute_dsl_available()
 
 
 def test_locality_domain_deferred_release(monkeypatch):
@@ -270,24 +283,68 @@ def test_sm_die_map_retries_a_probe_that_cannot_run(monkeypatch):
             raise r
         return r
 
+    released: list = []
     monkeypatch.setattr(locality, "_SM_DIE_MAPS", {})
     monkeypatch.setattr(locality, "_domain_count", lambda i: 2)
     monkeypatch.setattr(locality, "_capturing", lambda i: False)
     monkeypatch.setattr(locality, "_probe", probe)
+    monkeypatch.setattr(locality, "release_deferred", released.append)
+    monkeypatch.setattr(
+        locality.torch.cuda, "device", lambda i: contextlib.nullcontext()
+    )
+    # the probe's memory is released after it, whether it ran or raised
+    assert locality.sm_die_map(_cuda(0)) is None and 0 not in locality._SM_DIE_MAPS
+    assert released == [0]
+    assert locality.sm_die_map(_cuda(0)) is table and not results
+    assert released == [0, 0]
+    assert locality.sm_die_map(_cuda(0)) is table  # cached
+    assert released == [0, 0]
+    monkeypatch.setattr(locality, "_probe", lambda i: None)
+    assert locality.sm_die_map(_cuda(1)) is None and locality._SM_DIE_MAPS[1] is None
+    assert released == [0, 0, 1]
+
+
+def test_sm_die_map_retries_a_failed_domain_query(monkeypatch):
+    """A domain count that cannot be queried is not taken for one domain: the
+    map is None for now and not cached, so a later call queries again."""
+    from flashinfer import locality_domain as locality
+
+    table = locality.SmDieMap((0, 1), (1, 1), 1.0, 2.0)
+    counts = [None, 2]
+    monkeypatch.setattr(locality, "_SM_DIE_MAPS", {})
+    monkeypatch.setattr(locality, "_domain_count", lambda i: counts.pop(0))
+    monkeypatch.setattr(locality, "_capturing", lambda i: False)
+    monkeypatch.setattr(locality, "_probe", lambda i: table)
+    monkeypatch.setattr(locality, "release_deferred", lambda device: None)
     monkeypatch.setattr(
         locality.torch.cuda, "device", lambda i: contextlib.nullcontext()
     )
     assert locality.sm_die_map(_cuda(0)) is None and 0 not in locality._SM_DIE_MAPS
-    assert locality.sm_die_map(_cuda(0)) is table and not results
-    assert locality.sm_die_map(_cuda(0)) is table  # cached
-    monkeypatch.setattr(locality, "_probe", lambda i: None)
-    assert locality.sm_die_map(_cuda(1)) is None and locality._SM_DIE_MAPS[1] is None
+    assert locality.sm_die_map(_cuda(0)) is table and not counts
+
+
+def test_locality_domain_rejects_non_cuda_devices():
+    """A device that is not CUDA is an error, not the CUDA device of its index;
+    CUDA ordinals and descriptors name their device."""
+    from flashinfer import locality_domain as locality
+
+    assert locality._index(1) == 1
+    assert locality._index("cuda:1") == 1
+    assert locality._index(_cuda(1)) == 1
+    for call in (
+        lambda d: locality.split_empty(4096, 4096, d),
+        locality.release_deferred,
+        locality.sm_die_map,
+    ):
+        for device in ("cpu", "cpu:0", torch.device("cpu", 0)):
+            with pytest.raises(locality.LocalityDomainError, match="CUDA device"):
+                call(device)
 
 
 def test_split_empty_without_the_driver_library(monkeypatch):
     """Without the CUDA driver library, ``split_empty`` gives None (the caller's
-    ordinary path), ``pointer_domain`` -1 and the domain count 1, not an
-    OSError."""
+    ordinary path), ``pointer_domain`` -1 and the domain count None (unknown),
+    not an OSError."""
     from flashinfer import locality_domain as locality
 
     def no_driver():
@@ -296,7 +353,7 @@ def test_split_empty_without_the_driver_library(monkeypatch):
     monkeypatch.setattr(locality, "_driver", no_driver)
     assert locality.split_empty(64, 64, _cuda(0)) is None
     assert locality.pointer_domain(1 << 40) == -1
-    assert locality._domain_count(0) == 1
+    assert locality._domain_count(0) is None
 
 
 def test_split_empty_undoes_a_failed_tensor_creation(monkeypatch):
@@ -427,6 +484,7 @@ def test_locality_domain_needs_no_driver_bindings(monkeypatch):
 
 
 @pytest.mark.skipif(not _two_domains(), reason="needs a GPU with two locality domains")
+@pytest.mark.skipif(not _probe_runs(), reason="needs the CuTe DSL and cuda-bindings")
 def test_sm_die_map_probe():
     """The probe classifies every SM, both dies have SMs, the other die is
     slower, and the map is cached per device."""

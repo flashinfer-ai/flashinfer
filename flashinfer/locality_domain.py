@@ -541,23 +541,23 @@ def _ok(result: tuple) -> Any:
 
 
 def _index(device: torch.device | str | int | None) -> int:
-    if isinstance(device, int):
-        return device
-    d = torch.device("cuda") if device is None else torch.device(device)
-    return d.index if d.index is not None else torch.cuda.current_device()
+    """The CUDA ordinal of ``device`` (:func:`_normalize_device`: a device that
+    is not CUDA is a LocalityDomainError, not the CUDA device of its index)."""
+    return int(_normalize_device(device).index)
 
 
-def _domain_count(index: int) -> int:
+def _domain_count(index: int) -> int | None:
     """The locality domains of device ``index``
-    (``CU_DEVICE_ATTRIBUTE_LOCALITY_DOMAIN_COUNT``); 1 where the driver does not
-    report them."""
+    (``CU_DEVICE_ATTRIBUTE_LOCALITY_DOMAIN_COUNT``, at least 1), or None where
+    the query fails (no driver library, a driver without the attribute, or
+    another driver error): unknown, not to be remembered as one domain."""
     try:
         count = _driver().cuDeviceGetAttribute(
             _DEVICE_ATTRIBUTE_LOCALITY_DOMAIN_COUNT, index
         )
         return max(1, int(_ok(count)))
-    except Exception:  # noqa: BLE001 - no driver support: one domain
-        return 1
+    except Exception:  # noqa: BLE001 - unknown for now: the caller's ordinary path
+        return None
 
 
 def pointer_domain(ptr: int) -> int:
@@ -639,7 +639,8 @@ def release_deferred(device: torch.device | str | int | None = None) -> None:
     stream captures stays queued). :func:`split_empty` calls it for its device
     first; otherwise freed allocations stay mapped until this is called. A
     mapping whose release fails goes back to the queue with its remaining steps
-    (then a warning), and the others are still released; never raises."""
+    (then a warning), and the others are still released; never raises, except
+    LocalityDomainError for a ``device`` that is not CUDA."""
     if device is not None:
         indices = [_index(device)]
     else:
@@ -743,7 +744,8 @@ def split_empty(
     :func:`release_deferred` (called first here for this device, or by the
     caller); a CUDA graph that reads it must not outlive its tensors. A failed
     allocation (the tensor's creation included) is undone; a step of that which
-    fails is queued for :func:`release_deferred` with the ones after it."""
+    fails is queued for :func:`release_deferred` with the ones after it.
+    LocalityDomainError for a ``device`` that is not CUDA."""
     try:
         cu = _driver()
     except Exception:  # noqa: BLE001 - no CUDA driver: the caller's ordinary path
@@ -844,22 +846,34 @@ def sm_die_map(device: torch.device | str | int | None = None) -> SmDieMap | Non
     probe does not classify every SM (each SM's other die at least
     ``_PROBE_MIN_RATIO`` times slower, both dies present, SM ids below
     ``SM_ID_LIMIT``); both are cached. Also None, but not cached, so that a later
-    call probes again: while the device's current stream captures a CUDA graph
-    (the probe synchronizes the device, so call this before a capture), or where
-    the probe cannot run (its memory cannot be allocated, or it raises).
+    call asks again: where the domain count cannot be queried, while the
+    device's current stream captures a CUDA graph (the probe synchronizes the
+    device, so call this before a capture), or where the probe cannot run (its
+    memory cannot be allocated, or it raises). The probe's memory is released
+    before this returns (:func:`release_deferred`). LocalityDomainError for a
+    device that is not CUDA.
     """
     idx = _index(device)
     if idx in _SM_DIE_MAPS:
         return _SM_DIE_MAPS[idx]
-    if _domain_count(idx) != _DOMAIN_COUNT:
+    count = _domain_count(idx)
+    if count is None:  # unknown for now: a later call queries again
+        return None
+    if count != _DOMAIN_COUNT:
         _SM_DIE_MAPS[idx] = None
         return None
     if _capturing(idx):
         return None
+    failed = False
     try:
         with torch.cuda.device(idx):
             result = _probe(idx)
     except Exception:  # noqa: BLE001 - no map for now: the caller's ordinary path
+        failed = True
+    # the probe's chains and L2 flush (over 128 MiB) are gone with its frame;
+    # no capture is underway on this device (checked above)
+    release_deferred(idx)
+    if failed:
         return None
     _SM_DIE_MAPS[idx] = result
     return result

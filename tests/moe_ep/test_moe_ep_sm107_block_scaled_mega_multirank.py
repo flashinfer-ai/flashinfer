@@ -1189,8 +1189,9 @@ def test_sm107_nvfp4_genphase_die_aware_matches_die_blind(
     """die_aware places the weights by die and splits GenPhase's decode work
     between the dies. It only reschedules: the outputs equal the die-blind
     decode schedule's bit for bit, eagerly over changing live counts and in
-    CUDA graph replays of new inputs; "on" with an odd number of local experts
-    too, and at cluster (2, 1) where the dies' halves of the hidden rows (768)
+    CUDA graph replays of new inputs (each replay of either layer equals the
+    die-blind layer's eager output for those inputs); "on" with an odd number
+    of local experts too, and at cluster (2, 1) where the dies' halves of the hidden rows (768)
     are no whole number of (4, 1) cluster tiles. Destroying the layers returns
     the placed weights' memory."""
     import torch.distributed as dist
@@ -1220,6 +1221,7 @@ def test_sm107_nvfp4_genphase_die_aware_matches_die_blind(
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream=torch.cuda.Stream()):
             outputs = [layer.forward(tensors) for layer in layers]
+        previous = layers[0].forward(tensors).clone()  # the capture's inputs
         for iteration in range(3):
             tensors.hidden_states.copy_(case.x * (1 + 0.2 * iteration))
             tensors.topk_ids.copy_((case.topk_ids + iteration) % NUM_EXPERTS)
@@ -1227,9 +1229,16 @@ def test_sm107_nvfp4_genphase_die_aware_matches_die_blind(
             dist.barrier()
             graph.replay()
             torch.cuda.synchronize()
+            replayed = [out.clone() for out in outputs]
+            # the die-blind layer eagerly, on the same inputs (masked routes
+            # included); its output reuses the buffer its replay wrote
+            eager = layers[0].forward(tensors).clone()
             _assert_on_every_rank(
-                torch.equal(outputs[0], outputs[1]), (die_aware, "graph", iteration)
+                all(torch.equal(out, eager) for out in replayed)
+                and not torch.equal(eager, previous),
+                (die_aware, "graph", iteration),
             )
+            previous = eager
         graph.reset()
         graph = None
         dist.barrier()
@@ -1291,6 +1300,7 @@ def test_sm107_nvfp4_die_aware_reuses_placed_weights(die_aware, monkeypatch):
         # the layer does not keep the caller's tensors
         blind = _die_aware_layer(case, _die_aware_config("off"))
         source = blind.get_transformed_weights()
+        expected = blind.forward(t).clone()
         blind.destroy()
         del blind
         layers.append(_die_aware_layer(case, cfg, transformed=source))
@@ -1303,6 +1313,10 @@ def test_sm107_nvfp4_die_aware_reuses_placed_weights(die_aware, monkeypatch):
         gc.collect()
         _assert_on_every_rank(
             all(ref() is None for ref in refs), "the caller's tensors were kept"
+        )
+        _assert_on_every_rank(
+            torch.equal(layers[2].forward(t), expected),
+            "the copied weights compute another output",
         )
 
         dist.barrier()
@@ -1366,6 +1380,12 @@ def test_sm107_nvfp4_die_aware_pooled_workspace_releases_a_destroyed_layer(
         )
         _assert_on_every_rank(
             torch.equal(kept.forward(t), expected), "the remaining layer changed"
+        )
+        # both layers hold equal weights: the bindings tell them apart
+        _assert_on_every_rank(
+            _ptrs(kept._workspace._launch_weights)
+            == _ptrs(kept.get_transformed_weights()),
+            "the workspace does not bind the remaining layer's weights",
         )
     finally:
         for layer in layers:
@@ -1570,6 +1590,14 @@ def test_sm107_nvfp4_die_aware_launch_stream_check_is_collective(reported, monke
             return launch(self, *args, **kwargs)
 
         monkeypatch.setattr(Sm107BlockScaledSymmBuffer, "launch", counted)
+        workspace = layer._workspace
+        compiled, kernel_calls = workspace._compiled, []
+
+        def counted_kernel(**kwargs):
+            kernel_calls.append(1)
+            return compiled(**kwargs)
+
+        workspace._compiled = counted_kernel
         if case.rank == 0:
             monkeypatch.setattr(die_id, "usable_sm_count", lambda stream: reported)
         side = torch.cuda.Stream()
@@ -1577,14 +1605,77 @@ def test_sm107_nvfp4_die_aware_launch_stream_check_is_collective(reported, monke
         with torch.cuda.stream(side):
             _assert_raises_on_every_rank(
                 RuntimeError,
-                "die_aware launch stream check failed",
+                "die_aware launch preparation .* failed on EP ranks",
                 lambda: layer.forward(t),
             )
         torch.cuda.synchronize()
-        # launch() entered once on every rank and refused before the kernel
-        # (the check precedes the kernel call); a rank that had launched would
-        # have stalled in the cross-rank wait instead of reaching this line
+        # launch() entered once on every rank and refused before the kernel; a
+        # rank that had launched would have stalled in the cross-rank wait
+        # instead of reaching this line
         _assert_on_every_rank(launches == [1], launches)
+        _assert_on_every_rank(not kernel_calls, "a rank called the kernel")
+    finally:
+        if layer is not None:
+            layer.destroy()
+        finalize_moe_ep_runtime(runtime)
+
+
+@pytest.mark.arch_rubin
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4, architecture=107)
+def test_sm107_nvfp4_die_aware_first_compile_failure_stops_every_rank(monkeypatch):
+    """die_aware "on" agrees on a workspace's first launch, its compile
+    included: a compile that fails on one rank fails every rank before any of
+    them launches (the others would wait for it in the cross-rank kernel), and
+    the next launch, once the compile succeeds, runs on every rank."""
+    import cutlass.cute as cute
+
+    from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.block_scaled import (
+        Sm107BlockScaledSymmBuffer,
+    )
+
+    case = _die_aware_case(monkeypatch)
+    cfg = _die_aware_config("on")
+    runtime = _die_aware_runtime(case.bootstrap, cfg)
+    layer = None
+    try:
+        layer = _die_aware_layer(case, cfg)
+        t = case.tensors()
+        kernel_calls = []
+        prepare = Sm107BlockScaledSymmBuffer.prepare
+
+        def counted_prepare(self, *args, **kwargs):
+            prepare(self, *args, **kwargs)
+            compiled = self._compiled
+            if compiled is not None and not hasattr(compiled, "counted"):
+
+                def counted(**kw):
+                    kernel_calls.append(1)
+                    return compiled(**kw)
+
+                counted.counted = True
+                self._compiled = counted
+
+        monkeypatch.setattr(Sm107BlockScaledSymmBuffer, "prepare", counted_prepare)
+        with monkeypatch.context() as patch:
+            if case.rank == 0:
+
+                def failing(*args, **kwargs):
+                    raise RuntimeError("compile failed on this rank")
+
+                patch.setattr(cute, "compile", failing)
+            _assert_raises_on_every_rank(
+                RuntimeError,
+                "die_aware launch preparation .* failed on EP ranks",
+                lambda: layer.forward(t),
+            )
+        torch.cuda.synchronize()
+        _assert_on_every_rank(not kernel_calls, "a rank called the kernel")
+        out = layer.forward(t)
+        torch.cuda.synchronize()
+        _assert_on_every_rank(
+            kernel_calls == [1] and bool(torch.count_nonzero(out)),
+            "the retried launch did not run",
+        )
     finally:
         if layer is not None:
             layer.destroy()

@@ -38,6 +38,7 @@ TransformedMegaWeights = Tuple[
 __all__ = [
     "MoEWeightPack",
     "TransformedMegaWeights",
+    "check_die_aware_experts",
     "place_weights_by_die",
     "placed_by_die",
     "preprocess_mega_weights",
@@ -151,6 +152,17 @@ def validate_transformed_mega_weights(
         validate_weight_layout(weight, scale, scale_dtype=torch.float8_e4m3fn)
 
 
+def check_die_aware_experts(die_aware: str, experts: int) -> None:
+    """``"expert_half"`` homes half of the ``experts`` local experts in each
+    die's memory: their number must be even (``"on"`` halves every expert
+    instead: any number)."""
+    if die_aware == "expert_half" and experts % 2:
+        raise MoEEpConfigError(
+            "die_aware='expert_half' needs an even number of local experts, "
+            f"got {experts}"
+        )
+
+
 def place_weights_by_die(
     transformed: TransformedMegaWeights, die_aware: str
 ) -> TransformedMegaWeights:
@@ -180,12 +192,7 @@ def place_weights_by_die(
                 f"die_aware needs dense expert-major weights, got {tuple(t.shape)} "
                 f"with strides {tuple(t.stride())}"
             )
-    if die_aware == "expert_half" and w1.shape[0] % 2:
-        # "on" halves every expert instead: any expert count
-        raise MoEEpConfigError(
-            "die_aware='expert_half' needs an even number of local experts, "
-            f"got {w1.shape[0]}"
-        )
+    check_die_aware_experts(die_aware, w1.shape[0])
     if die_aware == "on":
         for w in (w1, w2):
             e, k2, rows = w.shape
