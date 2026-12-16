@@ -2899,3 +2899,113 @@ def test_nvfp4_per_token_linear_scales_need_no_zero_fill(dtype, m, k, seed):
     got = module.nvfp4_quant_and_per_token_scale_sm100(x, 1.0, None, linear)
     for a, b in zip(got, ref, strict=True):
         assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
+
+
+@pytest.mark.parametrize("rows_per_group", [32, 48])
+@pytest.mark.parametrize("use_4over6", [False, True])
+@pytest.mark.parametrize("device", CUDA_DEVICES)
+@torch.inference_mode()
+def test_nvfp4_per_token_sf_rows_per_group_zeroes_all_inactive_rows(
+    rows_per_group: int, use_4over6: bool, device: str
+) -> None:
+    """Public sf_rows_per_group zeroes every inactive SF row inside each logical
+    group, while internal opt-in sf_zero_alignment=16 matches live rows and
+    zeroes up to the 16-row alignment boundary."""
+    dev = torch.device(device)
+    if not _is_fp4_supported(dev):
+        pytest.skip("Nvfp4 Requires compute capability >= 10 and CUDA >= 12.8")
+    if not _is_cute_dsl_available():
+        pytest.skip("CuTe-DSL not available")
+
+    from flashinfer.quantization.kernels.nvfp4_quantize import (
+        SF_LAYOUT_128x4,
+        _nvfp4_quantize_per_token_cute_dsl,
+        nvfp4_quantize_per_token_cute_dsl,
+    )
+
+    torch.manual_seed(0)
+    lives = [9, 20, 0, rows_per_group]
+    m = rows_per_group * len(lives)
+    k = 256
+    sf_rows_per_group = 128
+    padded_cols = ((k // 16 + 3) // 4) * 4
+    x = torch.randn((m, k), dtype=torch.bfloat16, device=dev)
+    gs_inv = torch.tensor([1.0], dtype=torch.float32, device=dev)
+    row_limits = torch.tensor(
+        [g * rows_per_group + lv for g, lv in enumerate(lives)],
+        dtype=torch.int32,
+        device=dev,
+    )
+    cfg = NVFP44Over6Config() if use_4over6 else None
+
+    def _row_sf_indices(phys_r: int) -> list[int]:
+        m_tile = phys_r // 128
+        row_in_tile = phys_r % 128
+        r32 = row_in_tile % 32
+        g4 = row_in_tile // 32
+        return [
+            (m_tile * (padded_cols // 4) + c // 4) * 512 + r32 * 16 + g4 * 4 + (c % 4)
+            for c in range(padded_cols)
+        ]
+
+    # Poison PyTorch's caching allocator so any skipped inactive SF write surfaces.
+    poison = torch.full(
+        (len(lives) * sf_rows_per_group * padded_cols,),
+        0xAA,
+        dtype=torch.uint8,
+        device=dev,
+    )
+    del poison
+
+    q_pub, sf_pub, pts_pub = nvfp4_quantize_per_token_cute_dsl(
+        x,
+        gs_inv,
+        sf_layout=SF_LAYOUT_128x4,
+        nvfp4_4over6=cfg,
+        row_limits=row_limits,
+        rows_per_group=rows_per_group,
+        sf_rows_per_group=sf_rows_per_group,
+    )
+    sf_pub_flat = sf_pub.reshape(-1).cpu()
+    for g, lv in enumerate(lives):
+        for r in range(lv, rows_per_group):
+            idxs = _row_sf_indices(g * sf_rows_per_group + r)
+            assert (sf_pub_flat[idxs] == 0).all(), (
+                f"stale inactive SF at group={g}, row={r} (live={lv}, rpg={rows_per_group})"
+            )
+
+    poison = torch.full(
+        (len(lives) * sf_rows_per_group * padded_cols,),
+        0xAA,
+        dtype=torch.uint8,
+        device=dev,
+    )
+    del poison
+
+    q_opt, sf_opt, pts_opt = _nvfp4_quantize_per_token_cute_dsl(
+        x,
+        gs_inv,
+        sf_layout=SF_LAYOUT_128x4,
+        nvfp4_4over6=cfg,
+        row_limits=row_limits,
+        rows_per_group=rows_per_group,
+        sf_rows_per_group=sf_rows_per_group,
+        sf_zero_alignment=16,
+    )
+    sf_opt_flat = sf_opt.reshape(-1).cpu()
+    for g, lv in enumerate(lives):
+        g_start = g * rows_per_group
+        if lv > 0:
+            assert torch.equal(
+                q_opt[g_start : g_start + lv], q_pub[g_start : g_start + lv]
+            )
+            assert torch.equal(
+                pts_opt[g_start : g_start + lv], pts_pub[g_start : g_start + lv]
+            )
+            for r in range(lv):
+                idxs = _row_sf_indices(g * sf_rows_per_group + r)
+                assert torch.equal(sf_opt_flat[idxs], sf_pub_flat[idxs])
+        zero_end = ((lv + 15) // 16) * 16
+        for r in range(lv, zero_end):
+            idxs = _row_sf_indices(g * sf_rows_per_group + r)
+            assert (sf_opt_flat[idxs] == 0).all()

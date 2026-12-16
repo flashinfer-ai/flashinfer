@@ -2513,12 +2513,51 @@ class TestCuteDslMoeW4A16:
             n=route_slots,
             tactic=gemm_tactic,
             max_active_clusters=max_active_clusters,
+            k=hidden_size,
+            num_tokens=num_tokens,
         )
         assert _uses_dynamic_scheduler(
             m=hidden_size,
             n=route_slots,
             tactic=gemm_tactic,
             max_active_clusters=max_active_clusters,
+            k=intermediate_size,
+            num_tokens=num_tokens,
+        )
+        # Ultra-low token counts (<= 4), single-K-tile GEMMs (k_tiles <= 1),
+        # and short-K low-latency decode tiles (route_tile < 64 and k_tiles <= 3)
+        # stay static to avoid counter acquisition and atomic overhead.
+        assert not _uses_dynamic_scheduler(
+            m=hidden_size,
+            n=route_slots,
+            tactic=gemm_tactic,
+            max_active_clusters=max_active_clusters,
+            k=intermediate_size,
+            num_tokens=4,
+        )
+        assert not _uses_dynamic_scheduler(
+            m=hidden_size,
+            n=route_slots,
+            tactic=gemm_tactic,
+            max_active_clusters=max_active_clusters,
+            k=512,
+            num_tokens=num_tokens,
+        )
+        assert not _uses_dynamic_scheduler(
+            m=hidden_size,
+            n=route_slots,
+            tactic=((256, 64, 256), (2, 1), True),
+            max_active_clusters=max_active_clusters,
+            k=256,
+            num_tokens=num_tokens,
+        )
+        assert not _uses_dynamic_scheduler(
+            m=hidden_size,
+            n=route_slots,
+            tactic=((256, 128, 256), (2, 1), True),
+            max_active_clusters=max_active_clusters,
+            k=256,
+            num_tokens=num_tokens,
         )
         # Single-expert sparse fixture produces 1 route tile (20 M-clusters),
         # which must fit in a single wave so graph replay tests both branches.
