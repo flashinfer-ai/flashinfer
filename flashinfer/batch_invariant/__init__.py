@@ -147,8 +147,8 @@ def _attention_fingerprint(
     # FlashInfer's class, independent of the machine: a caller that may run on such an architecture passes its device.
     # ``dtype`` is the Q / K / V / O dtype, which only cuDNN's class takes other than bf16
     # on SM100 / SM103 a windowed layer (``window_left >= 0``) at head_dim 256 and an NVFP4 or per-(token, KV head) fp8
-    # KV cache at head_dim 256, and a per-tensor fp8 one with pages of fewer than 8 tokens (``page_size``; omitted: 8 or
-    # more), run FlashInfer's class (``auto_keeps_flashinfer_class``)
+    # KV cache at head_dim 256, and a per-tensor fp8 one with pages of fewer than 8 tokens or an unknown page size
+    # (``page_size`` of the layer's paged cache, omitted: unknown), run FlashInfer's class (``auto_keeps_flashinfer_class``)
     from ..attention.batch_invariant import cudnn as cudnn_class
     from ..attention.batch_invariant.wrappers import (
         _low_bit_kv_fmt,
@@ -1105,6 +1105,7 @@ CLASSES: Dict[str, ClassInfo] = {
             "device",
             "dtype",
             "window_left",
+            "page_size",
         ),
         note=_PREFILL_CAUSAL_NOTE,
         waived=(("custom_mask", "causal"),),

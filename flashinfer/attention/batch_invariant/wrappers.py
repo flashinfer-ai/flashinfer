@@ -865,6 +865,7 @@ class BatchInvariantAttention:
         keep_format: bool = False,
         v_sf_swizzled: bool = False,
         has_sinks: Optional[bool] = None,
+        layer_page_size: Optional[int] = None,
     ) -> None:
         """The wrappers' ``plan`` arguments; every input outside the class raises before any work. ``has_sinks`` declares
         whether every ``run()`` of this plan is given sinks (``True`` / ``False``: a run that departs from it raises);
@@ -2520,8 +2521,9 @@ def auto_keeps_flashinfer_class(
     cuDNN's: a windowed layer (``window_left >= 0``) at head_dim 256, where cuDNN's class does not yet serve a window with a
     custom mask, so every plan of the layer, its masked verify plans included, stays on FlashInfer's class; and a low-bit
     KV cache (``kv_fmt``, ``_low_bit_kv_fmt``) at head_dim 256 other than per-tensor fp8 (NVFP4, per-(token, KV head)
-    fp8), or per-tensor fp8 on a cuDNN-FE whose D256 row does not take it or with pages of fewer than 8 tokens
-    (``page_size``; ``None`` for the ragged wrapper, which has no pages). The rule reads facts fixed per layer (window, KV
+    fp8), or per-tensor fp8 on a cuDNN-FE whose D256 row does not take it, or whose layer's paged cache has pages of fewer
+    than 8 tokens or an unknown page size (``page_size``: the paged wrappers' own, the ragged wrapper's ``kv_page_size``;
+    ``None``, unknown, keeps FlashInfer's class). The rule reads facts fixed per layer (window, KV
     format, head dim, page size), never the batch or the mask, so a layer's prefill, chunked prefill, verify and decode
     plans all run one class."""
     from . import cudnn as cudnn_class
@@ -2536,7 +2538,8 @@ def auto_keeps_flashinfer_class(
     return not (
         kv_fmt in ("e4m3", "e5m2")
         and cudnn_class.sm100_fp8_kv_d256(cc)
-        and (page_size is None or int(page_size) >= 8)
+        and page_size is not None
+        and int(page_size) >= 8
     )
 
 
@@ -2589,7 +2592,7 @@ class AutoBatchInvariantAttention:
             _low_bit_kv_fmt(kv_data_type, use_token_head_sf),
             masked,
             window_left,
-            None if self._args[2] == "ragged" else page_size,
+            page_size,
         )
 
     def plan(self, **kw) -> None:
@@ -2606,7 +2609,9 @@ class AutoBatchInvariantAttention:
             th,
             masked,
             kw.get("window_left", -1),
-            kw.get("page_size"),
+            kw.get("layer_page_size")
+            if self._args[2] == "ragged"
+            else kw.get("page_size"),
         )
         if fast and keep != isinstance(self.delegate, BatchInvariantAttention):
             raise unsupported(
@@ -2648,28 +2653,31 @@ class AutoBatchInvariantAttention:
         packed=False,
         kv_data_type=None,
     ) -> int:
-        # the wrappers' workspace query has no use_token_head_sf: size for FlashInfer's class if either value keeps it there
-        keep = any(
-            self._keeps_flashinfer(
-                head_dim, kv_data_type, th, masked, window_left, page_size
-            )
+        # the workspace query names no use_token_head_sf, and on the ragged wrapper no layer page size: size for every class
+        # a plan of these arguments may select
+        pages = (None, 8) if self._args[2] == "ragged" else (page_size,)
+        keeps = {
+            self._keeps_flashinfer(head_dim, kv_data_type, th, masked, window_left, p)
             for th in (False, True)
-        )
-        delegate: Any = self._flashinfer_class() if keep else self._cudnn
-        return delegate.workspace_bytes(
-            qo_indptr,
-            kv_indptr,
-            kv_last_page_len,
-            num_qo_heads,
-            num_kv_heads,
-            head_dim,
-            page_size,
-            window_left,
-            q_len_per_req,
-            causal=causal,
-            masked=masked,
-            packed=packed,
-            kv_data_type=kv_data_type,
+            for p in pages
+        }
+        return max(
+            (self._flashinfer_class() if keep else self._cudnn).workspace_bytes(
+                qo_indptr,
+                kv_indptr,
+                kv_last_page_len,
+                num_qo_heads,
+                num_kv_heads,
+                head_dim,
+                page_size,
+                window_left,
+                q_len_per_req,
+                causal=causal,
+                masked=masked,
+                packed=packed,
+                kv_data_type=kv_data_type,
+            )
+            for keep in keeps
         )
 
     def reset_workspace(self, float_workspace_buffer: torch.Tensor) -> None:

@@ -140,6 +140,7 @@ def _run(
     k_scale=None,
     v_scale=None,
     swizzle=False,
+    kv_page_size=None,
 ):
     """One wrapper over ``segments``; returns ``{(request, token): (out [H_q, d], lse [H_q])}``. The KV dtype is the
     stored K's (``_problem(kv_dtype=)``); ``k_scale`` / ``v_scale`` are the per-tensor scales of an fp8 or NVFP4 cache.
@@ -180,6 +181,7 @@ def _run(
             kv_data_type=kv_dtype,
             **common,
             **fmt,
+            **({} if kv_page_size is None else dict(kv_page_size=kv_page_size)),
         )
         if sinks is not None:
             w._sinks = sinks
@@ -1931,7 +1933,12 @@ def test_auto_d256_per_tensor_fp8_kv_plans_on_cudnn_class(
         "BatchPrefillWithPagedKVCacheWrapper",
     ):
         receipt = fingerprint(
-            op, head_dim=d, causal=True, device=torch.device("cuda"), kv_dtype=kv_dtype
+            op,
+            head_dim=d,
+            causal=True,
+            device=torch.device("cuda"),
+            kv_dtype=kv_dtype,
+            page_size=16,
         )
         assert receipt.startswith("attn-cudnn-"), (op, receipt)
     monkeypatch.setattr(wrappers, "ATTENTION_ARCHS", ())
@@ -1944,10 +1951,11 @@ def test_auto_d256_per_tensor_fp8_kv_plans_on_cudnn_class(
 def test_auto_d256_per_tensor_fp8_kv_class_follows_page_size(
     page, real_routing, monkeypatch
 ):
-    """SM100 / SM103: a per-tensor fp8 layer at head_dim 256 with pages of fewer than 8 tokens, which cuDNN's D256 row does
-    not plan, runs FlashInfer's class in every plan under ``backend="auto"``; with 8 or more it runs cuDNN's. At one page
-    size, prefill, chunked prefill, decode and multi-token decode give one set of bits, those of the expected class forced,
-    under its receipt."""
+    """SM100 / SM103: a per-tensor fp8 layer at head_dim 256 whose paged cache has pages of fewer than 8 tokens, which
+    cuDNN's D256 row does not plan, runs FlashInfer's class in every plan under ``backend="auto"``; with 8 or more it runs
+    cuDNN's. At one page size, ragged prefill (given the layer's ``kv_page_size``), paged prefill, chunked prefill, decode
+    and multi-token decode give one set of bits, those of the expected class forced, under its receipt; a ragged plan
+    without ``kv_page_size`` (unknown) runs FlashInfer's class."""
     from flashinfer.attention.batch_invariant import wrappers
     from flashinfer.batch_invariant import fingerprint
 
@@ -1961,7 +1969,9 @@ def test_auto_d256_per_tensor_fp8_kv_class_follows_page_size(
     full = _full(LENGTHS)
     tail = lambda k: [(r, n - k, n) for r, n in enumerate(LENGTHS)]  # noqa: E731
     reference = _run("prefill", reqs, full, d, dtype, **kw)
+    sc = dict(k_scale=0.75, v_scale=1.25)
     phases = {
+        "ragged prefill": _run("ragged", reqs, full, d, dtype, kv_page_size=page, **sc),
         "chunked prefill": _run(
             "prefill",
             reqs,
@@ -1979,6 +1989,7 @@ def test_auto_d256_per_tensor_fp8_kv_class_follows_page_size(
     for op in (
         "BatchDecodeWithPagedKVCacheWrapper",
         "BatchPrefillWithPagedKVCacheWrapper",
+        "BatchPrefillWithRaggedKVCacheWrapper",
     ):
         receipt = fingerprint(
             op,
@@ -1989,6 +2000,23 @@ def test_auto_d256_per_tensor_fp8_kv_class_follows_page_size(
             page_size=page,
         )
         assert receipt.startswith("attn-cudnn-") == on_cudnn, (op, page, receipt)
+    unknown = _run("ragged", reqs, full, d, dtype, **sc)
+    if on_cudnn:
+        assert any(
+            not torch.equal(
+                unknown[k][0].view(torch.int16), reference[k][0].view(torch.int16)
+            )
+            for k in reference
+        ), "a ragged plan without kv_page_size ran cuDNN's class"
+    else:
+        _assert_same(reference, unknown, "ragged prefill, unknown page size")
+    assert not fingerprint(
+        "BatchPrefillWithRaggedKVCacheWrapper",
+        head_dim=d,
+        causal=True,
+        device=torch.device("cuda"),
+        kv_dtype=kv_dtype,
+    ).startswith("attn-cudnn-")
     if on_cudnn:
         monkeypatch.setattr(wrappers, "ATTENTION_ARCHS", ())
     else:

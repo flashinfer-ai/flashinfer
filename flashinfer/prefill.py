@@ -8138,6 +8138,7 @@ class BatchPrefillWithRaggedKVCacheWrapper:
         use_token_head_sf: bool = False,
         *,
         has_sinks: Optional[bool] = None,
+        kv_page_size: Optional[int] = None,
     ) -> None:
         r"""Plan batch prefill/append attention on Ragged KV-Cache for given problem specification.
 
@@ -8293,6 +8294,15 @@ class BatchPrefillWithRaggedKVCacheWrapper:
             sinks are given. The check is made in Python at :meth:`run`, so a captured CUDA
             graph is unaffected, and a new :meth:`plan` replaces the declaration. Without
             ``batch_invariant=True`` a value other than ``None`` raises ``ValueError``.
+        kv_page_size : Optional[int]
+            Keyword-only, for ``batch_invariant=True``: the page size of the paged KV cache
+            of the layer this prefill belongs to, whose decode runs on the paged wrappers. The
+            batch-invariant class is chosen per layer, and on SM100 / SM103 a head_dim 256
+            layer with a per-tensor fp8 cache runs cuDNN's class only with pages of 8 tokens
+            or more, so the ragged prefill of such a layer passes its page size to run the
+            class of the layer's decode. ``None`` (unknown) runs FlashInfer's class for that
+            layer. Read nowhere else. Without ``batch_invariant=True`` a value other than
+            ``None`` raises ``ValueError``.
         Note
         ----
         The :meth:`plan` method should be called before any :meth:`run` or
@@ -8388,6 +8398,7 @@ class BatchPrefillWithRaggedKVCacheWrapper:
                 rope_scale=rope_scale,
                 rope_theta=rope_theta,
                 has_sinks=has_sinks,
+                layer_page_size=kv_page_size,
             )
             self._qo_indptr_last = self._batch_invariant._total_q
             self._causal = causal
@@ -8404,6 +8415,10 @@ class BatchPrefillWithRaggedKVCacheWrapper:
             self._cached_o_data_type = o_data_type
             return
         check_has_sinks_undeclared(has_sinks)
+        if kv_page_size is not None:
+            raise ValueError(
+                f"kv_page_size={kv_page_size} is only read with batch_invariant=True; without it, leave kv_page_size unset."
+            )
         if head_dim_vo is None:
             head_dim_vo = head_dim_qk
         if fixed_split_size is None:
