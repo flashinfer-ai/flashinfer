@@ -545,8 +545,10 @@ def linear_swiglu(
     else:
         names = [backend]
     runners = [_IMPLS[name].runner(bool(pdl)) for name in names]
+    # Stateless cuDNN scratch, stream-ordered: share mm_bf16's buffer rather
+    # than holding another one per stream.
     workspace = _get_stream_cache_buf(
-        "linear_swiglu_workspace", DEFAULT_WORKSPACE_SIZE, x.device
+        "mm_bf16_workspace", DEFAULT_WORKSPACE_SIZE, x.device
     )
     inputs = [x, w_gate_up, bias, out, workspace]
     runner, tactic = AutoTuner.get().choose_one(
