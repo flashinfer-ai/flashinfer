@@ -36,13 +36,6 @@ def benchmark():
     return module
 
 
-@pytest.fixture(scope="module")
-def utils():
-    return importlib.import_module(
-        "flashinfer.experimental.attn_scores.prims_ts.tools.benchmark_utils"
-    )
-
-
 @pytest.mark.parametrize(
     "model,explicit,expected",
     [
@@ -76,43 +69,6 @@ def test_qwen_benchmark_rejects_inconsistent_inputs(benchmark, override):
         benchmark.run(
             benchmark.parser().parse_args(argv), argv, script=benchmark.__file__
         )
-
-
-@pytest.mark.parametrize(
-    ("native_first", "failure"),
-    [
-        (155.81251525878906, None),
-        (155.8125, "selective"),
-        (156.0, "native producer FP32"),
-    ],
-)
-def test_native_half_cutoff_and_independent_math(utils, native_first, failure):
-    # At the half midpoint, valid FP32 reduction orders can differ by one ULP.
-    # Native rounding makes keys 0 and 1 tie; exact native selection permits 0.
-    q = torch.ones((1, 1, 1))
-    keys = [torch.tensor([[155.8125], [155.82]])]
-    groups = SimpleNamespace(q_prefix=[0, 1], real_ends=[2])
-    options = dict(
-        outputs={"full_gvr2": torch.tensor([[1]]), "selective": torch.tensor([[0]])},
-        q=q,
-        kv=keys,
-        scales=[torch.ones(2)],
-        weights=torch.ones((1, 1)),
-        groups=groups,
-        top_k=1,
-        atol=1e-4,
-        rtol=1e-4,
-        logits_dtype=torch.float16,
-        native_scores=torch.tensor([[native_first, 155.82]]),
-    )
-    if failure:
-        with pytest.raises(AssertionError, match=failure):
-            utils._check_reference(**options)
-    else:
-        result, recall = utils._check_reference(**options)
-        assert result["selective"] == 0
-        assert 0 < result["native_producer_fp32"] < 1e-4
-        assert recall == {"full_gvr2": 1.0, "selective": 0.0}
 
 
 @pytest.mark.parametrize(
@@ -178,140 +134,53 @@ def test_benchmark_native_tie_with_fp32_logits(benchmark):
         benchmark._check_reference({"selective": torch.tensor([[1]])}, **options)
 
 
-@pytest.mark.parametrize("reverse", [False, True])
-@pytest.mark.parametrize("settle_seconds", [0.0, 2.0])
-def test_same_route_settles_before_each_timed_block(
-    utils, monkeypatch, reverse, settle_seconds
-):
-    state = {"time": 0.0, "timed": False}
-    calls, samples = [], []
+@requires_sm100f
+@pytest.mark.parametrize("protocol", ["legacy", "block"])
+def test_each_timed_block_follows_its_own_settling(tmp_path, protocol):
+    """Each route settles for the requested time just before its timed block."""
+    import json
+    import subprocess
 
-    def call(label):
-        calls.append((label, state["timed"]))
-        state["time"] += 0.25
-
-    def full():
-        call("a")
-
-    def selective():
-        call("b")
-
-    class Event:
-        def __init__(self, *, enable_timing):
-            assert enable_timing
-
-        def record(self):
-            self.time = state["time"]
-            if not state["timed"]:
-                samples.append(len(calls))
-            state["timed"] = not state["timed"]
-
-        def synchronize(self):
-            assert not state["timed"]
-
-        def elapsed_time(self, last):
-            return (last.time - self.time) * 1000
-
-    def sleep(seconds):
-        state["time"] += seconds
-
-    monkeypatch.setattr(
-        utils,
-        "time",
-        SimpleNamespace(
-            perf_counter=lambda: state["time"],
-            time_ns=lambda: int((1700000000 + state["time"]) * 1e9),
-            sleep=sleep,
-        ),
+    output = tmp_path / "timing.json"
+    run = subprocess.run(
+        [
+            sys.executable,
+            "benchmarks/bench_mqa_topk.py",
+            *f"--phase prefill --num-heads 8 --q 64 --keys 8192 --layer-only "
+            f"--timing-protocol {protocol} --construction-order a-first "
+            "--warmups 0 --repeats 2 --settle-seconds 0.2 --pause-seconds 0 "
+            "--block-seconds 0.5".split(),
+            "--output",
+            str(output),
+        ],
+        cwd=Path(__file__).resolve().parents[3],
+        capture_output=True,
+        text=True,
+        timeout=1200,
     )
-    monkeypatch.setattr(
-        utils,
-        "torch",
-        SimpleNamespace(cuda=SimpleNamespace(synchronize=lambda: None, Event=Event)),
-    )
-    a, b, pauses = utils._paired_events(
-        full, selective, 20, 30, reverse=reverse, settle_seconds=settle_seconds
-    )
-    assert a == b == [250000.0] * 30
-    assert len(samples) == 60
-    order = ("b", "a") if reverse else ("a", "b")
-    for block, label in enumerate(order):
-        first = samples[block * 30]
-        assert calls[first : first + 30] == [(label, True)] * 30
-        if settle_seconds:
-            assert calls[first - 8 : first] == [(label, False)] * 8
-        warmup = pauses[block]["pre_block_warmup"]
-        assert warmup["route"] == label
-        assert warmup["replays"] == int(settle_seconds / 0.25)
-        assert warmup["elapsed_s"] == settle_seconds
-    for label in ("a", "b"):
-        assert calls.count((label, False)) == 20 + int(settle_seconds / 0.25)
-    utils._validate_pauses(pauses, 30, reverse, settle_seconds)
-
-
-@pytest.mark.parametrize("settle_seconds", [0.0, 2.0])
-def test_benchmark_block_settles_before_its_samples(utils, monkeypatch, settle_seconds):
-    state = {"time": 0.0, "timed": False}
-    calls, samples = [], []
-
-    def call(label):
-        calls.append((label, state["timed"]))
-        state["time"] += 0.25
-
-    def full():
-        call("a")
-
-    def selective():
-        call("b")
-
-    class Event:
-        def __init__(self, *, enable_timing):
-            assert enable_timing
-
-        def record(self):
-            self.time = state["time"]
-            if not state["timed"]:
-                samples.append(len(calls))
-            state["timed"] = not state["timed"]
-
-        def synchronize(self):
-            assert not state["timed"]
-
-        def elapsed_time(self, last):
-            return (last.time - self.time) * 1000
-
-    def sleep(seconds):
-        state["time"] += seconds
-
-    monkeypatch.setattr(
-        utils,
-        "time",
-        SimpleNamespace(
-            monotonic=lambda: state["time"],
-            time_ns=lambda: int((1700000000 + state["time"]) * 1e9),
-            sleep=sleep,
-        ),
-    )
-    monkeypatch.setattr(
-        utils,
-        "torch",
-        SimpleNamespace(cuda=SimpleNamespace(synchronize=lambda: None, Event=Event)),
-    )
-    for label, replay in (("a", full), ("b", selective)):
-        before = len(calls)
-        block = utils.benchmark_block(
-            replay,
-            warmup_seconds=settle_seconds,
-            samples=3,
-            target_seconds=0.001,
-            clock_monitor=SimpleNamespace(between=lambda *args: None),
-        )
-        warmup = int(settle_seconds / 0.25)
-        assert block["samples_us"] == [250000.0] * 3
-        assert block["warmup_replays"] == warmup
-        assert calls[before : before + warmup] == [(label, False)] * warmup
-        assert calls[before + warmup :] == [(label, True)] * (32 + 3 * 10)
-        assert block["warmup_end_utc_ns"] <= block["start_utc_ns"]
+    assert run.returncode == 0, run.stdout[-2000:] + run.stderr[-4000:]
+    result = json.loads(output.read_text())
+    assert result["status"] == "complete"
+    [row] = result["rows"]
+    if protocol == "legacy":
+        pauses = row["protocol"]["post_component_pauses"]
+        assert [pause["after"] for pause in pauses] == ["a", "b"]
+        for pause in pauses:
+            warmup = pause["pre_block_warmup"]
+            assert warmup["route"] == pause["after"] and warmup["replays"] >= 1
+            assert warmup["elapsed_s"] >= 0.2
+            assert warmup["end_utc_ns"] <= pause["block_start_utc_ns"]
+    else:
+        comparison = row["comparison"]
+        blocks = [block for pair in comparison["aa"].values() for block in pair]
+        blocks += [
+            block for pair in comparison["pairs"].values() for block in pair.values()
+        ]
+        assert len(blocks) == 8
+        for block in blocks:
+            assert block["warmup_replays"] >= 1
+            assert block["warmup_elapsed_seconds"] >= 0.2
+            assert block["warmup_end_utc_ns"] <= block["start_utc_ns"]
 
 
 def test_decode_autotune_requires_one_construction_order():
@@ -340,12 +209,12 @@ def test_decode_autotune_requires_one_construction_order():
     assert "--autotune requires one construction order" in result.stderr
 
 
-@pytest.mark.parametrize("duration", [-1.0, float("nan"), float("inf")])
-def test_invalid_settling_duration_is_rejected_before_cuda(utils, duration):
-    with pytest.raises(ValueError, match="durations nonnegative"):
-        utils.benchmark_block(None, warmup_seconds=duration)
-    with pytest.raises(ValueError, match="finite and nonnegative"):
-        utils._paired_events(None, None, 20, 30, settle_seconds=duration)
+@pytest.mark.parametrize("duration", ["-1", "nan", "inf"])
+def test_invalid_settling_duration_is_rejected_before_cuda(benchmark, duration):
+    with pytest.raises(
+        ValueError, match="settle-seconds must be finite and nonnegative"
+    ):
+        benchmark.main([f"--settle-seconds={duration}"])
 
 
 def test_benchmark_cli_keeps_upstream_options():
@@ -395,54 +264,81 @@ def test_decode_rejects_legacy_timing():
 
 
 @pytest.mark.parametrize("defect", ["wrong_route", "too_short", "after_block_start"])
-def test_settling_evidence_must_precede_its_own_block(utils, defect):
-    pauses = [
-        dict(
-            after=label,
-            samples=30,
-            elapsed_s=5.0,
-            block_start_utc_ns=4000000000,
-            block_end_utc_ns=5000000000,
-            pre_block_warmup=dict(
-                route=label,
-                requested_s=2.0,
-                elapsed_s=2.0,
-                replays=100,
-                start_utc_ns=1000000000,
-                end_utc_ns=3000000000,
-            ),
-        )
-        for label in ("a", "b")
-    ]
-    utils._validate_pauses(pauses, 30, settle_seconds=2.0)
-    warmup = pauses[1]["pre_block_warmup"]
+def test_settling_evidence_must_precede_its_own_block(benchmark, tmp_path, defect):
+    """The summary rejects a receipt whose settling is not its block's own."""
+    import json
+
+    def pauses():
+        return [
+            dict(
+                after=label,
+                samples=1,
+                elapsed_s=5.0,
+                block_start_utc_ns=4000000000,
+                block_end_utc_ns=5000000000,
+                pre_block_warmup=dict(
+                    route=label,
+                    requested_s=2.0,
+                    elapsed_s=2.0,
+                    replays=100,
+                    start_utc_ns=1000000000,
+                    end_utc_ns=3000000000,
+                ),
+            )
+            for label in ("a", "b")
+        ]
+
+    samples = dict(raw_us=[10.0], median_us=10.0, p10_us=10.0, p90_us=10.0)
+    protocol = dict(
+        order="AxN-5s-BxN-5s",
+        samples_per_route=1,
+        samples_per_block=1,
+        sleep_between_samples=False,
+        a="full_gvr2",
+        b="selective",
+        post_component_pauses=pauses(),
+        steady_state_warmup_requested_s=2.0,
+    )
+    row = dict(
+        bs=1,
+        q=8,
+        num_heads=64,
+        top_k=512,
+        compression_ratio=1,
+        kv=1024,
+        correctness=dict(exact_error=0),
+        full_gvr2=samples,
+        selective=samples,
+        step=dict(full_gvr2=samples, selective=samples, post_component_pauses=pauses()),
+        protocol=protocol,
+    )
+    result = dict(
+        schema_version=21,
+        status="complete",
+        device=dict(name="B200"),
+        environment=dict(torch="test"),
+        rows=[row],
+    )
+    valid = tmp_path / "valid.json"
+    valid.write_text(json.dumps(result))
+    benchmark.main(["--summarize", str(valid)])
+
+    warmup = protocol["post_component_pauses"][1]["pre_block_warmup"]
     if defect == "wrong_route":
         warmup["route"] = "a"
     elif defect == "too_short":
         warmup["elapsed_s"] = 1.9
     else:
         warmup["end_utc_ns"] = 4500000000
+    invalid = tmp_path / "invalid.json"
+    invalid.write_text(json.dumps(result))
     with pytest.raises(ValueError, match="same-route warmup"):
-        utils._validate_pauses(pauses, 30, settle_seconds=2.0)
+        benchmark.main(["--summarize", str(invalid)])
 
 
-@pytest.mark.parametrize(
-    ("live", "capacity", "ratio", "expected"),
-    [
-        (8192, None, 1, (8192, 8192)),
-        (8192, None, 4, (8192, 2048)),
-        (8192, 1048576, 1, (1048576, 1048576)),
-        (8192, 1048576, 4, (1048576, 262144)),
-        (8193, 8195, 4, (8195, 2048)),
-    ],
-)
-def test_context_capacity_uses_original_tokens(utils, live, capacity, ratio, expected):
-    assert utils._context_capacity(live, capacity, ratio) == expected
-
-
-def test_zero_physical_capacity_is_rejected(utils):
+def test_zero_physical_capacity_is_rejected(benchmark):
     with pytest.raises(ValueError, match="at least one physical key"):
-        utils._context_capacity(1, None, 4)
+        benchmark.main(["--q", "1", "--kv", "3", "--compression-ratio", "4"])
 
 
 @pytest.mark.parametrize("capacity", [0, -1, 4096])

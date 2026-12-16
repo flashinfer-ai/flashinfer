@@ -992,6 +992,8 @@ def run_row(kv_len, args):
         torch.cuda.synchronize()
         done()
         selective_graph, step_graph = torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()
+        # Prefill plans the chunk before scoring. Each layer consumes newly
+        # staged dense inputs and needs the complete result, including repair.
         with torch.cuda.graph(selective_graph):
             selective_output = layer()
         with torch.cuda.graph(step_graph):
