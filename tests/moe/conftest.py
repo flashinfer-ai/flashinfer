@@ -65,29 +65,26 @@ def observe_swap_ab_mma_plans():
     ):
         yield
         return
-    import cutlass.cute as cute
     from flashinfer.fused_moe.cute_dsl.blackwell import moe_swap_ab
     from tests.moe.test_helpers import (
         cute_dsl_moe_swap_ab_reference as reference_module,
     )
 
     configs, selected = {}, {}
-    compile_kernel = cute.compile
+    compile_kernel = moe_swap_ab._compile_blockscaled_kernel
     reference = reference_module.cute_dsl_moe_reference
 
     def record(compiled):
         phase, tile = configs[id(compiled)]
         selected[phase] = tile
 
-    def compile_observed(function, *args, **kwargs):
-        compiled = compile_kernel(function, *args, **kwargs)
-        kernel = getattr(function, "__self__", None)
-        if isinstance(kernel, moe_swap_ab.Sm100BlockScaledGroupedGemmKernel):
-            configs[id(compiled)] = (
-                kernel.scatter_output,
-                kernel.tile_k if kernel.native_mma_k == 96 else None,
-            )
-            record(compiled)
+    def compile_observed(kernel, *args, **kwargs):
+        compiled = compile_kernel(kernel, *args, **kwargs)
+        configs[id(compiled)] = (
+            kernel.scatter_output,
+            kernel.tile_k if kernel.native_mma_k == 96 else None,
+        )
+        record(compiled)
         return compiled
 
     class ObservedCache(dict):
@@ -115,7 +112,7 @@ def observe_swap_ab_mma_plans():
         return reference(**kwargs)
 
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(cute, "compile", compile_observed)
+        patch.setattr(moe_swap_ab, "_compile_blockscaled_kernel", compile_observed)
         patch.setattr(moe_swap_ab, "_blockscaled_kernel_cache", ObservedCache())
         patch.setattr(reference_module, "cute_dsl_moe_reference", reference_observed)
         yield

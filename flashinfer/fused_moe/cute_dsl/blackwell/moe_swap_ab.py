@@ -29,6 +29,8 @@ from flashinfer.cute_dsl.utils import (
     make_ptr,
     torch_to_cutlass_dtype,
 )
+from flashinfer.jit.cute_dsl_core import build_and_load_cute_dsl_kernel
+from flashinfer import tllm_enums
 from flashinfer.tllm_enums import (
     ActivationType,
     DEFAULT_SWIGLU_ALPHA,
@@ -37,16 +39,150 @@ from flashinfer.tllm_enums import (
 )
 from flashinfer.utils import get_compute_capability
 
+from .. import moe_utils as _moe_utils_module
 from ..moe_utils import (
     normalize_cute_dsl_moe_activation_type,
     validate_cute_dsl_moe_clamped_relu2_config,
     validate_cute_dsl_moe_situ_config,
 )
+from .._cache_utils import cached_source_sha256, canonical_cache_digest
+from . import (
+    custom_pipeline as _custom_pipeline_module,
+    moe_scheduler as _moe_scheduler_module,
+    moe_swap_ab_kernel as _moe_swap_ab_kernel_module,
+    utils as _blackwell_utils_module,
+)
 from .moe_scheduler import acquire_sched_counter
 from .moe_swap_ab_kernel import Sm100BlockScaledGroupedGemmKernel
 
 
+_DISK_MODULE_NAME = "blackwell_moe_swap_ab"
 _blockscaled_kernel_cache: Dict[Tuple, Any] = {}
+
+
+def _swap_ab_cache_key_files() -> Tuple[str, ...]:
+    """Source files whose content invalidates persisted Swap-AB MoE kernels."""
+    from flashinfer.fused_moe.cute_dsl.common import kernel_utils
+    from flashinfer.quantization import quantization_cute_dsl_utils
+
+    return (
+        __file__,
+        _moe_swap_ab_kernel_module.__file__,
+        _custom_pipeline_module.__file__,
+        _moe_scheduler_module.__file__,
+        _blackwell_utils_module.__file__,
+        kernel_utils.__file__,
+        quantization_cute_dsl_utils.__file__,
+        tllm_enums.__file__,
+        _moe_utils_module.__file__,
+    )
+
+
+def _swap_ab_disk_kernel_name(
+    arch_cap: Tuple[int, int],
+    mma_tiler_mn: Tuple[int, int],
+    cluster_shape_mn: Tuple[int, int],
+    output_dtype: Any,
+    activation_dtype: Any,
+    weight_dtype: Any,
+    sf_dtype: Any,
+    sf_vec_size: int,
+    native_mma_k: int,
+    generate_sfc: bool,
+    has_norm_const: bool,
+    scale_dtype: Any,
+    channels: int,
+    reduction: int,
+    experts: int,
+    max_active_clusters: int,
+    top_k: int,
+    gather_input: bool,
+    scatter_output: bool,
+    per_token_scale_is_routed: bool,
+    k_steps: Optional[int],
+    overlap_activation_accumulators: Optional[bool],
+    pdl_signal_at: str,
+    use_dynamic_scheduler: bool,
+    num_tile_info_stages: int,
+    publish_routing_before_signal: bool,
+    activation_cache_hint: int,
+    activation_type: Optional[int],
+    swiglu_alpha: float,
+    swiglu_beta: float,
+    swiglu_limit: float,
+    situ_beta: Optional[float],
+    situ_linear_beta: Optional[float],
+    use_per_token_scale: bool,
+    has_token_final_scales: bool,
+    has_clamped_relu2_limit: bool,
+    use_fused_finalize: bool,
+    enable_pdl: bool,
+) -> str:
+    """Symbol-safe on-disk kernel name encoding every Swap-AB codegen parameter."""
+    digest = canonical_cache_digest(
+        {
+            "arch_cap": arch_cap,
+            "mma_tiler_mn": mma_tiler_mn,
+            "cluster_shape_mn": cluster_shape_mn,
+            "output_dtype": output_dtype,
+            "activation_dtype": activation_dtype,
+            "weight_dtype": weight_dtype,
+            "sf_dtype": sf_dtype,
+            "sf_vec_size": sf_vec_size,
+            "native_mma_k": native_mma_k,
+            "generate_sfc": generate_sfc,
+            "has_norm_const": has_norm_const,
+            "scale_dtype": scale_dtype,
+            "channels": channels,
+            "reduction": reduction,
+            "experts": experts,
+            "max_active_clusters": max_active_clusters,
+            "top_k": top_k,
+            "gather_input": gather_input,
+            "scatter_output": scatter_output,
+            "per_token_scale_is_routed": per_token_scale_is_routed,
+            "k_steps": k_steps,
+            "overlap_activation_accumulators": overlap_activation_accumulators,
+            "pdl_signal_at": pdl_signal_at,
+            "use_dynamic_scheduler": use_dynamic_scheduler,
+            "num_tile_info_stages": num_tile_info_stages,
+            "publish_routing_before_signal": publish_routing_before_signal,
+            "activation_cache_hint": activation_cache_hint,
+            "activation_type": activation_type,
+            "swiglu_alpha": swiglu_alpha,
+            "swiglu_beta": swiglu_beta,
+            "swiglu_limit": swiglu_limit,
+            "situ_beta": situ_beta,
+            "situ_linear_beta": situ_linear_beta,
+            "use_per_token_scale": use_per_token_scale,
+            "has_token_final_scales": has_token_final_scales,
+            "has_clamped_relu2_limit": has_clamped_relu2_limit,
+            "use_fused_finalize": use_fused_finalize,
+            "enable_pdl": enable_pdl,
+        }
+    )
+    return (
+        f"sm{arch_cap[0]}{arch_cap[1]}"
+        f"_t{mma_tiler_mn[0]}x{mma_tiler_mn[1]}"
+        f"_c{cluster_shape_mn[0]}x{cluster_shape_mn[1]}_{digest}"
+    )
+
+
+def _compile_blockscaled_kernel(
+    kernel: Sm100BlockScaledGroupedGemmKernel,
+    args: Tuple[Any, ...],
+    stream: Any,
+    disk_name: str,
+) -> Any:
+    key_files = _swap_ab_cache_key_files()
+    return build_and_load_cute_dsl_kernel(
+        _DISK_MODULE_NAME,
+        disk_name,
+        lambda: cute.compile(kernel.wrapper, *args, stream=stream),
+        extra_key_files=key_files,
+        enable_tvm_ffi=False,
+        source_sha256=cached_source_sha256(key_files),
+    )
 
 
 def _blockscaled_ptr(tensor, dtype, alignment=16):
@@ -259,11 +395,8 @@ def _run_blockscaled_gemm(
     with torch.cuda.device(activation.device):
         stream = current_cuda_stream()
         if compiled is None:
-            if (
-                native_mma_k == 64
-                and sf_vec_size == 16
-                and get_compute_capability(activation.device) == (10, 3)
-            ):
+            arch_cap = get_compute_capability(activation.device)
+            if native_mma_k == 64 and sf_vec_size == 16 and arch_cap == (10, 3):
                 native_mma_k = 96
             # Short-K tiles finish MMA faster than epilogue and need multi-tile
             # scheduler lookahead to keep the operand ring full. Low-latency
@@ -312,8 +445,48 @@ def _run_blockscaled_gemm(
                 enable_pdl=enable_pdl,
                 max_active_clusters=max_active_clusters,
             )
+            disk_name = _swap_ab_disk_kernel_name(
+                arch_cap=arch_cap,
+                mma_tiler_mn=mma_tiler_mn,
+                cluster_shape_mn=cluster_shape_mn,
+                output_dtype=output_dtype,
+                activation_dtype=activation_dtype,
+                weight_dtype=weight_dtype,
+                sf_dtype=sf_dtype,
+                sf_vec_size=sf_vec_size,
+                native_mma_k=native_mma_k,
+                generate_sfc=output_sf is not None,
+                has_norm_const=norm_const is not None,
+                scale_dtype=scale_dtype,
+                channels=channels,
+                reduction=reduction,
+                experts=experts,
+                max_active_clusters=max_active_clusters,
+                top_k=top_k,
+                gather_input=gather_input,
+                scatter_output=scatter_output,
+                per_token_scale_is_routed=per_token_scale_is_routed,
+                k_steps=k_steps,
+                overlap_activation_accumulators=overlap_activation_accumulators,
+                pdl_signal_at=pdl_signal_at,
+                use_dynamic_scheduler=use_dynamic_scheduler,
+                num_tile_info_stages=num_tile_info_stages,
+                publish_routing_before_signal=publish_routing_before_signal,
+                activation_cache_hint=activation_cache_hint,
+                activation_type=activation_type,
+                swiglu_alpha=swiglu_alpha,
+                swiglu_beta=swiglu_beta,
+                swiglu_limit=swiglu_limit,
+                situ_beta=situ_beta,
+                situ_linear_beta=situ_linear_beta,
+                use_per_token_scale=per_token_scale is not None,
+                has_token_final_scales=token_final_scales is not None,
+                has_clamped_relu2_limit=clamped_relu2_limit is not None,
+                use_fused_finalize=use_fused_finalize,
+                enable_pdl=enable_pdl,
+            )
             args = (*pointers, channels, routes, reduction, experts, num_tokens)
-            compiled = cute.compile(kernel.wrapper, *args, stream=stream)
+            compiled = _compile_blockscaled_kernel(kernel, args, stream, disk_name)
             _blockscaled_kernel_cache[key] = compiled
         # Channels, reduction, and experts already specialize the cache entry.
         # Only routed capacity and token count remain runtime shape arguments.
