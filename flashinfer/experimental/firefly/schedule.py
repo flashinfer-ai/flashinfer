@@ -23,6 +23,10 @@ DOWN_PAIR_RPE = 80
 GU_PAIR_PAD = 1.12
 GU_PAIR_EXP_RPE = 192
 GU_PAIR_PAD_LOW = 1.28
+# the gated weight-major gate/up pairs (Rules.gate_up_w256_pairs): from this K = H on, wherever the expected rows padded
+# to 256 are at most GU_W256_PAIR_PAD times those padded to 128 (from 128 routes per expert)
+GU_W256_PAIR_K = 5120
+GU_W256_PAIR_PAD = 1.35
 # the long down GEMM's token-major CTA pairs' padding limits (down_pairs): expected rows paired (each expert's 128-row
 # blocks two by two) over those padded to 128; fused at I > 1024 and at 768 <= I <= 1024, unfused at 1024 < I <= 4096
 # and at I > 4096
@@ -142,18 +146,18 @@ def padded_rows(m, topk, experts, tile):
 
 
 def two_cta_gate_up(m, topk, k, experts):
-    """Long batches: whether the gate/up runs as CTA pairs (``GroupedGemm(two_cta=)``, 5 stages; experts padded to
-    256 rows, the down GEMM skipping the empty 128-row halves; token-major, or weight-major for a gated activation where
-    ``Rules.gate_up_w256``; the limits below were measured on the token-major pairs): K = H >= 4096 and padding to 256 rows adds
-    at most 15% to padding to 128 for the average routes per expert rpe = M * topk / E (ceil(rpe / 256) * 256 <=
-    1.15 * ceil(rpe / 128) * 128), and the expected rows padded to 256 at most GU_PAIR_PAD (from GU_PAIR_EXP_RPE routes
-    per expert) or GU_PAIR_PAD_LOW (below) times those padded to 128 (``padded_rows``, evenly spread routes). The
-    average misjudges an average just above or below a multiple of 256 or 128, where about half of the experts pad to
-    the next 256: at 256 routes per expert 20% more rows (the pairs 2-9% slower), at 384-390 11-13% (as fast or
-    slower), at 128-130 28-35% (1-7% slower). Below GU_PAIR_EXP_RPE the pairs gain more and stay faster to an expected
-    ratio of about 1.15-1.27 (130-138 routes per expert, the larger H the higher); at 512 (1.11) they are faster in
-    some modes and shapes, slower in others. Measured at 100-512 routes per expert on five shapes; skewed routing pads
-    more."""
+    """Long batches: whether the gate/up runs as CTA pairs (``GroupedGemm(two_cta=)``, 5 stages; experts padded to 256
+    rows, the down GEMM skipping the empty 128-row halves; token-major, or weight-major for a gated activation where
+    ``Rules.gate_up_w256``; the limits below were measured on the token-major pairs, which ``Rules.gate_up_w256_pairs``
+    widens for the weight-major ones): K = H >= 4096 and padding to 256 rows adds at most 15% to padding to 128 for the
+    average routes per expert rpe = M * topk / E (ceil(rpe / 256) * 256 <= 1.15 * ceil(rpe / 128) * 128), and the
+    expected rows padded to 256 at most GU_PAIR_PAD (from GU_PAIR_EXP_RPE routes per expert) or GU_PAIR_PAD_LOW (below)
+    times those padded to 128 (``padded_rows``, evenly spread routes). The average misjudges an average just above or
+    below a multiple of 256 or 128, where about half of the experts pad to the next 256: at 256 routes per expert 20%
+    more rows (the pairs 2-9% slower), at 384-390 11-13% (as fast or slower), at 128-130 28-35% (1-7% slower). Below
+    GU_PAIR_EXP_RPE the pairs gain more and stay faster to an expected ratio of about 1.15-1.27 (130-138 routes per
+    expert, the larger H the higher); at 512 (1.11) they are faster in some modes and shapes, slower in others. Measured
+    at 100-512 routes per expert on five shapes; skewed routing pads more."""
     rpe = m * topk / experts
     return (
         k >= 4096
@@ -408,6 +412,21 @@ class Rules:
         weight rows over the padded rows): always. The same output bits, fewer MMA columns where a pair's rows are
         not full."""
         return True
+
+    def gate_up_w256_pairs(self, m, topk, h, total_experts):
+        """Long batches, the gated gate/up where ``gate_up_w256``: CTA pairs also where ``two_cta_gate_up`` does not
+        pair (its limits were measured on the token-major pairs, whose MMAs run over the padded rows) at K = H >=
+        GU_W256_PAIR_K and expected rows padded to 256 at most GU_W256_PAIR_PAD times those padded to 128
+        (``padded_rows``; from 128 routes per expert, with no gaps at the multiples of 256 routes). Against the 1-CTA
+        token-major gate/up there (the pairs over their table where the down GEMM does not use it,
+        ``gate_up_pair_table``), at 128-864 routes per expert and H = 5120-8192 (per-token and per-tensor input, both
+        finalize settings): the whole call 0.93-1.00x the time in short bursts and 0.91-1.00x at the power limit, least
+        at exactly 256 routes per expert (DSV4.1 Flash at M = 16384 per-tensor unfused: 1.01x in short bursts, up to
+        1.03x on one GPU; level at the power limit). Forced pairs were 2-6% slower at 64-120 routes per expert; at
+        H = 4096 between 2% faster and 3% slower, at H = 2048 8-15% slower."""
+        return h >= GU_W256_PAIR_K and padded_rows(
+            m, topk, total_experts, 256
+        ) <= GU_W256_PAIR_PAD * padded_rows(m, topk, total_experts, 128)
 
     def gate_up_pair_table(self):
         """Where the down GEMM does not run over the pair table itself (``down_pairs`` false: the first routes per
