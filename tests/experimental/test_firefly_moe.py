@@ -1706,15 +1706,24 @@ def test_firefly_die_pair_rank_slots(monkeypatch):
     not torch.cuda.is_available() or not _locality_domains(),
     reason="needs a GPU with two locality domains",
 )
-def test_firefly_split_down_after_gate_up_pairs():
+@pytest.mark.parametrize("w256", [False, True], ids=["token-major", "w256"])
+def test_firefly_split_down_after_gate_up_pairs(w256, monkeypatch):
     """The split layout as the only copy (``localize=True``) where a long
-    batch's gate/up runs as CTA pairs by die and its down 1-CTA off-die over
-    the split layout (unfused, M=1536, E=64, top_k=8, H=8192, I=512: 6 MiB
-    experts): the down skips the pairs' empty row blocks in its static order
-    (no claims), with the bits of the ordinary weights."""
-    from flashinfer.experimental.firefly import moe as fm
+    batch's gate/up runs as CTA pairs by die (unfused, M=1536, E=64, top_k=8,
+    H=8192, I=512: 6 MiB experts), with the bits of the ordinary weights.
+    Token-major pairs (sm_107a; SM100 / SM103 where ``DieRules.gate_up_w256``
+    is false), their rows padded to 256: the down runs 1-CTA off-die over the
+    split layout and skips the pairs' empty row blocks in its static order (no
+    claims). Weight-major pairs (SM100 / SM103), over the pair table: the rows
+    padded to 128, the down by die."""
+    from flashinfer.experimental.firefly import moe as fm, schedule_die as sdie
 
     _require_probe()
+    if w256 and _sm107():
+        pytest.skip("sm_107a keeps token-major pairs")
+    if not w256:
+        monkeypatch.setattr(sdie.DieRules, "gate_up_w256", lambda self, *a: False)
+        monkeypatch.setattr(fm, "_SIZES", {})  # (cached per configuration)
     num_experts, top_k, hidden, inter, act, m = 64, 8, 8192, 512, SwiGLU(), 1536
     g = torch.Generator(device="cuda").manual_seed(0)
     w1_bf, w2_bf = _bf16_experts(g, num_experts, top_k, hidden, inter)
@@ -1731,9 +1740,13 @@ def test_firefly_split_down_after_gate_up_pairs():
     x_deq, q, sf, gs, ids, wts = _inputs(g, m, hidden, num_experts, top_k)
     out = moe(q, sf, gs, view, topk_ids=ids, topk_weights=wts)
     gate_up, down = _gemms(moe, m, view)
-    assert gate_up.two_cta and gate_up.die
-    assert not down.two_cta and not down.die and down.wsplit
-    assert down.skip_empty and not down.claim_tiles
+    assert gate_up.two_cta and gate_up.die and gate_up.w256 == w256
+    if w256:
+        assert gate_up.pair_table and not down.two_cta and down.die
+        assert not down.skip_empty
+    else:
+        assert not down.two_cta and not down.die and down.wsplit
+        assert down.skip_empty and not down.claim_tiles
     w1, w2 = _dequant_experts(w1_bf), _dequant_experts(w2_bf)
     ref = _reference(x_deq, ids, wts, w1, w2, act, inter, False)
     assert _rel_rmse(out, ref) < 0.005
