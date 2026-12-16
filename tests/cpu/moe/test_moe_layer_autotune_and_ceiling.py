@@ -27,6 +27,7 @@ from flashinfer.fused_moe import (
     CutlassBf16Config,
     ExecutionConfig,
     ExpertConfig,
+    MoEActivationPack,
     MoEConfig,
     MoELayer,
     QuantConfig,
@@ -379,3 +380,104 @@ def test_moe_layer_call_without_ceiling_uses_uncapped_buckets(monkeypatch):
         ValueError, match="num_tokens=65 exceeds tune_max_num_tokens=64"
     ):
         capped(_act(65), None)
+
+
+@pytest.mark.cpu_only
+def test_resolve_output_buffer_validation_and_empty_batch():
+    """``_resolve_output_buffer`` validates dtype/device/shape/contiguity/alignment,
+    exempts ``T == 0`` from alignment, and ignores ``act.output`` when ``do_finalize=False``."""
+    from flashinfer.fused_moe.batch_invariant.runner import _resolve_output_buffer
+
+    dev = torch.device("cpu")
+    x = torch.zeros(4, 16, dtype=torch.bfloat16, device=dev)
+    ids = torch.zeros(4, 2, dtype=torch.int32, device=dev)
+    wts = torch.ones(4, 2, dtype=torch.float32, device=dev)
+
+    # Default (act.output=None): allocates fresh [T, H] bf16 buffer.
+    act_none = MoEActivationPack(
+        x, None, ids, wts, routing_input_mode=RoutingInputMode.UnpackedPrecomputed
+    )
+    allocated = _resolve_output_buffer(act_none, 4, 16, dev, True, "TestRunner")
+    assert allocated.shape == (4, 16) and allocated.dtype == torch.bfloat16
+
+    # Valid caller buffer: returned verbatim.
+    out = torch.empty(4, 16, dtype=torch.bfloat16, device=dev)
+    act_ok = MoEActivationPack(
+        x,
+        None,
+        ids,
+        wts,
+        routing_input_mode=RoutingInputMode.UnpackedPrecomputed,
+        output=out,
+    )
+    assert _resolve_output_buffer(act_ok, 4, 16, dev, True, "TestRunner") is out
+
+    # do_finalize=False ignores act.output and allocates.
+    unfinalized = _resolve_output_buffer(act_ok, 4, 16, dev, False, "TestRunner")
+    assert unfinalized is not out and unfinalized.shape == (4, 16)
+
+    # Wrong dtype.
+    act_fp32 = MoEActivationPack(
+        x,
+        None,
+        ids,
+        wts,
+        routing_input_mode=RoutingInputMode.UnpackedPrecomputed,
+        output=torch.empty(4, 16, dtype=torch.float32, device=dev),
+    )
+    with pytest.raises(ValueError, match="must be bfloat16"):
+        _resolve_output_buffer(act_fp32, 4, 16, dev, True, "TestRunner")
+
+    # Wrong shape.
+    act_shape = MoEActivationPack(
+        x,
+        None,
+        ids,
+        wts,
+        routing_input_mode=RoutingInputMode.UnpackedPrecomputed,
+        output=torch.empty(4, 32, dtype=torch.bfloat16, device=dev),
+    )
+    with pytest.raises(ValueError, match="must have shape"):
+        _resolve_output_buffer(act_shape, 4, 16, dev, True, "TestRunner")
+
+    # Non-contiguous.
+    act_nc = MoEActivationPack(
+        x,
+        None,
+        ids,
+        wts,
+        routing_input_mode=RoutingInputMode.UnpackedPrecomputed,
+        output=torch.empty(16, 4, dtype=torch.bfloat16, device=dev).t(),
+    )
+    with pytest.raises(ValueError, match="must be contiguous"):
+        _resolve_output_buffer(act_nc, 4, 16, dev, True, "TestRunner")
+
+    # Misaligned (offset by 2 bytes -> not 16-byte aligned).
+    big = torch.empty(4 * 16 + 8, dtype=torch.bfloat16, device=dev)
+    misaligned = big[1 : 1 + 4 * 16].reshape(4, 16)
+    assert misaligned.data_ptr() % 16 != 0
+    act_misaligned = MoEActivationPack(
+        x,
+        None,
+        ids,
+        wts,
+        routing_input_mode=RoutingInputMode.UnpackedPrecomputed,
+        output=misaligned,
+    )
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        _resolve_output_buffer(act_misaligned, 4, 16, dev, True, "TestRunner")
+
+    # Empty batch (T == 0): returns caller buffer verbatim even if misaligned slice.
+    x0 = torch.zeros(0, 16, dtype=torch.bfloat16, device=dev)
+    ids0 = torch.zeros(0, 2, dtype=torch.int32, device=dev)
+    wts0 = torch.ones(0, 2, dtype=torch.float32, device=dev)
+    out0 = big[1:1].reshape(0, 16)
+    act0 = MoEActivationPack(
+        x0,
+        None,
+        ids0,
+        wts0,
+        routing_input_mode=RoutingInputMode.UnpackedPrecomputed,
+        output=out0,
+    )
+    assert _resolve_output_buffer(act0, 0, 16, dev, True, "TestRunner") is out0

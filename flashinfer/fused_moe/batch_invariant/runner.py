@@ -227,6 +227,36 @@ def routing_term(routing: Any, cls: str) -> Tuple[Optional[Any], bool]:
     return method, grouped_other
 
 
+def _resolve_output_buffer(
+    act: MoEActivationPack,
+    num_tokens: int,
+    hidden_size: int,
+    device: torch.device,
+    do_finalize: bool,
+    runner_name: str,
+) -> torch.Tensor:
+    """Validate and return ``act.output`` when ``do_finalize`` is True, else allocate."""
+    out = act.output if do_finalize else None
+    if out is None:
+        return torch.empty(num_tokens, hidden_size, dtype=torch.bfloat16, device=device)
+    if out.dtype != torch.bfloat16:
+        raise ValueError(f"{runner_name}: act.output must be bfloat16, got {out.dtype}")
+    if out.device != device:
+        raise ValueError(
+            f"{runner_name}: act.output must be on {device}, got {out.device}"
+        )
+    if tuple(out.shape) != (num_tokens, hidden_size):
+        raise ValueError(
+            f"{runner_name}: act.output must have shape ({num_tokens}, {hidden_size}), "
+            f"got {tuple(out.shape)}"
+        )
+    if not out.is_contiguous():
+        raise ValueError(f"{runner_name}: act.output must be contiguous")
+    if num_tokens > 0 and out.data_ptr() % 16 != 0:
+        raise ValueError(f"{runner_name}: act.output must be 16-byte aligned")
+    return out
+
+
 class _PackedInputs(list):
     """The packed inputs with the mode's weight dtype attached (the dtype the unfinalized form returns the weights in; the
     autotuner's profiling lists carry no attribute and read as fp32, the class's own weight dtype)."""
@@ -642,7 +672,14 @@ class BatchInvariantMoeRunnerBase(MoERunner):
             if wts.dtype != torch.float32:
                 wts = wts.to(torch.float32)
             wts = wts.contiguous()
-        out = torch.empty(T, x.shape[1], dtype=torch.bfloat16, device=x.device)
+        out = _resolve_output_buffer(
+            act,
+            T,
+            x.shape[1],
+            x.device,
+            self.config.finalize.do_finalize,
+            type(self).__name__,
+        )
         packed = _PackedInputs(xs + [ids, wts] + self._weight_tensors(w) + [out] + plan)
         packed.weights_dtype = weights_dtype
         packed.w_round = w_round

@@ -62,6 +62,7 @@ from .pair_fp4 import MXFP4, MXFP4W8A, NVFP4, Fp4Pair
 from .runner import (
     MOE_BF16_ARCHS,
     _PackedInputs,
+    _resolve_output_buffer,
     keep_pick,
     pick_generation,
     routing_term,
@@ -769,7 +770,14 @@ class BatchInvariantFp4Runner(MoERunner):
             if wts.dtype != torch.float32:
                 wts = wts.to(torch.float32)
             wts = wts.contiguous()
-        out = torch.empty(T, H, dtype=torch.bfloat16, device=x.device)
+        out = _resolve_output_buffer(
+            act,
+            T,
+            H,
+            x.device,
+            self.config.finalize.do_finalize,
+            type(self).__name__,
+        )
         none = _no_scales(x.device)[1]
 
         def opt(t):
