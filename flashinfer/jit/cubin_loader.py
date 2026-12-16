@@ -120,17 +120,26 @@ def download_file(
     lock_path = f"{destination}.lock"  # Lock file path
     lock = filelock.FileLock(lock_path, timeout=lock_timeout)
 
+    deferred_event: tuple[str, str, float, dict[str, int]] | None = None
     try:
         with lock:
             logger.info(f"Acquired lock for {destination}")
 
             # Another worker may have populated the cache while we waited.
             # Preserve that file's identity for readers such as the compiler.
-            if (
-                expected_sha256 is not None
-                and load_cubin(destination, expected_sha256) is not None
-            ):
-                return True
+            if expected_sha256 is not None:
+                started = time.perf_counter()
+                if (
+                    load_cubin(destination, expected_sha256, record_event=False)
+                    is not None
+                ):
+                    deferred_event = (
+                        "cubin_load",
+                        os.path.basename(destination),
+                        time.perf_counter() - started,
+                        {},
+                    )
+                    return True
 
             temp_path = f"{destination}.{uuid.uuid4().hex}.tmp"
 
@@ -161,11 +170,11 @@ def download_file(
                     # Atomic rename to prevent readers from seeing partial writes
                     os.replace(temp_path, destination)
 
-                    _record_jit_event(
+                    deferred_event = (
                         "cubin_download",
                         os.path.basename(destination),
                         time.perf_counter() - started,
-                        bytes=len(response.content),
+                        {"bytes": len(response.content)},
                     )
                     logger.info(
                         f"File downloaded successfully: {source} -> {destination}"
@@ -200,6 +209,11 @@ def download_file(
             f"Failed to acquire lock for {destination} within {lock_timeout} seconds."
         )
         return False
+    finally:
+        if deferred_event is not None:
+            event, name, seconds, fields = deferred_event
+            # FileLock.__exit__ has run before this outer finally block.
+            _record_jit_event(event, name, seconds, **fields)
 
     return None
 
@@ -237,7 +251,9 @@ def verify_cubin(cubin_path: str, expected_sha256: str) -> bool:
     return True
 
 
-def load_cubin(cubin_path: str, sha256: str) -> bytes | None:
+def load_cubin(
+    cubin_path: str, sha256: str, *, record_event: bool = True
+) -> bytes | None:
     """
     Load a cubin from the provided local path and
     ensure that the sha256 signature matches.
@@ -259,9 +275,10 @@ def load_cubin(cubin_path: str, sha256: str) -> bytes | None:
     except Exception as e:
         logger.debug(f"Cannot read {cubin_path}: {e}")
         return None
-    _record_jit_event(
-        "cubin_load", os.path.basename(cubin_path), time.perf_counter() - started
-    )
+    if record_event:
+        _record_jit_event(
+            "cubin_load", os.path.basename(cubin_path), time.perf_counter() - started
+        )
     return cubin
 
 

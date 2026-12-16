@@ -311,6 +311,16 @@ def test_build_log_lock_wait(tmp_path, monkeypatch, wait, peer_built):
     clock = Mock(wraps=time)
     clock.perf_counter.side_effect = [0.0, wait, wait, wait + 1]
     monkeypatch.setattr(jit_core, "time", clock)
+    original_record = jit_core._record_jit_event
+
+    def record_after_release(*args, **kwargs):
+        if args[0] == "lock_wait":
+            # A new lock instance can acquire only after build_and_load released its lock.
+            with jit_core.FileLock(spec.lock_path, timeout=0, thread_local=False):
+                pass
+        original_record(*args, **kwargs)
+
+    monkeypatch.setattr(jit_core, "_record_jit_event", record_after_release)
     monkeypatch.setattr(
         spec, "try_load", Mock(side_effect=[None, "peer" if peer_built else None])
     )
@@ -319,10 +329,12 @@ def test_build_log_lock_wait(tmp_path, monkeypatch, wait, peer_built):
         assert not log.exists()
         return
     records = [json.loads(line) for line in log.read_text().splitlines()]
-    assert records[0]["event"] == "lock_wait"
-    assert records[0]["name"] == spec.name
-    assert records[0]["seconds"] == wait
-    assert [r["event"] for r in records[1:]] == ([] if peer_built else ["build"])
+    assert [r["event"] for r in records] == (
+        ["lock_wait"] if peer_built else ["build", "lock_wait"]
+    )
+    wait_record = records[-1]
+    assert wait_record["name"] == spec.name
+    assert wait_record["seconds"] == wait
 
 
 @pytest.mark.cpu_only
@@ -357,6 +369,14 @@ def test_build_log_cubin_download_and_reuse(tmp_path, monkeypatch):
     content = b"compiled kernel"
     session = Mock()
     session.get.return_value.content = content
+    original_record = cubin_loader._record_jit_event
+
+    def record_after_release(*args, **kwargs):
+        # Both the download and cached-reuse events must run after lock release.
+        with cubin_loader.filelock.FileLock(f"{dest}.lock", timeout=0):
+            original_record(*args, **kwargs)
+
+    monkeypatch.setattr(cubin_loader, "_record_jit_event", record_after_release)
     for _ in range(2):
         assert cubin_loader.download_file(
             "https://example.org/kernel.cubin",

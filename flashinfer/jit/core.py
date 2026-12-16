@@ -142,8 +142,7 @@ def _record_jit_build(toolchain: str, name: str, seconds: float) -> None:
     _record_jit_event("build", name, seconds, toolchain=toolchain)
 
 
-def _record_lock_wait(name: str, started: float) -> None:
-    waited = time.perf_counter() - started
+def _record_lock_wait(name: str, waited: float) -> None:
     # Ignore uncontended acquisitions (FileLock polls every 50 ms by default).
     if waited >= 0.05:
         _record_jit_event("lock_wait", name, waited)
@@ -400,8 +399,8 @@ class JitSpec(abc.ABC):
             lock.acquire()
         except OSError as e:  # creating tmp/ or opening the lock file
             return self._build_and_load_without_lock(e)
+        waited = time.perf_counter() - started
         try:
-            _record_lock_wait(self.name, started)
             # Another process may have built the artifact while we waited.
             cached = self.try_load()
             if cached is not None:
@@ -411,6 +410,8 @@ class JitSpec(abc.ABC):
             return self.load()
         finally:
             lock.release()
+            # Telemetry must not extend the artifact lock's critical section.
+            _record_lock_wait(self.name, waited)
 
     def _build_and_load_without_lock(self, error: OSError) -> Any:
         """Called when the build lock cannot be taken, e.g. a read-only JIT dir."""
@@ -640,10 +641,16 @@ class JitSpecNvcc(JitSpec):
 
     def _build_and_load_jit_fallback(self) -> Any:
         started = time.perf_counter()
-        with FileLock(self.lock_path, thread_local=False):
-            _record_lock_wait(self.name, started)
+        lock = FileLock(self.lock_path, thread_local=False)
+        lock.acquire()
+        waited = time.perf_counter() - started
+        try:
             self._timed_build()
             return self.load()
+        finally:
+            lock.release()
+            # Telemetry must not delay a peer waiting for this artifact.
+            _record_lock_wait(self.name, waited)
 
     def build(self, verbose: Optional[bool] = None, need_lock: bool = False) -> None:
         if os.environ.get("FLASHINFER_DISABLE_JIT"):
