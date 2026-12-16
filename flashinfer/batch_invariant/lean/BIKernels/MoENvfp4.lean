@@ -65,8 +65,8 @@ the alpha. -/
 theorem scaledOutT_eq (acc s : MTerm) : scaledOutT acc s = .cvt "bf16" (.mul acc s) := rfl
 
 /-! ## The static-intermediate class `moe.nvfp4.<act>.static`: GEMM1's epilogue quantizes the fp32 gated value per 16-column block
-with the expert's static global scale `gs2[e]` by the per-tensor NVFP4 quantizer's chain (`Quant.lean`'s `sfValue` / `sfQuant` /
-`invScale` / `quantElem`, restated on `MTerm`; the Python spec pins the two restatements to one S-expression), GEMM2 carries the
+with the expert's static global scale `gs2[e]` by the per-tensor NVFP4 quantizer's chain (`quantization/nvfp4_spec.py`'s `sf_value` / `sf_quant` /
+`inv_scale` / `quant_elem`, restated on `MTerm`; the Python spec pins the two restatements to one S-expression), GEMM2 carries the
 per-expert constant `inv2[e] = div(1, gs2[e])`. -/
 
 def nvfp4CSixth : MTerm := c "0.1666666716337204"

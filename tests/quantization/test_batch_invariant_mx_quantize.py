@@ -451,10 +451,17 @@ def test_nondefault_mx_scale_rules_and_native_masked_quantize(fmt):
     """All six Lean-modeled MX ``ScaleRule`` variants delegate through ``mx_quantize`` and match ``R.quantize_mx_reference``
     byte-for-byte; native masked ``mx_quantize(..., valid=...)`` preserves dead code bytes, zeroes dead scale bytes, and
     enforces 16-byte alignment on caller ``out=`` buffers without materializing a temporary full-size input."""
-    from flashinfer.batch_invariant.quantization.lean_cases import MXQ_RULES
+    rules = (
+        (S.DEFAULT_RULE, "te"),
+        (S.OCP_FLOOR_RULE, "ocp_floor"),
+        (S.FI_CLAMP_RULE, "fi_clamp"),
+        (S.TE_FMA_RULE, "te_fma"),
+        (S.ScaleRule(norm="div"), "div"),
+        (S.ScaleRule(round="rn"), "rn"),
+    )
 
     x = adversarial_inputs(37, 128, torch.bfloat16, seed=29, block=BLOCK)
-    for rule, rname in MXQ_RULES:
+    for rule, rname in rules:
         codes, sf = mx_quantize(x, fmt, "128x4", rule=rule)
         ref_codes, ref_sf, _ = R.quantize_mx_reference(
             x, fmt, swizzled="128x4", rule=rule

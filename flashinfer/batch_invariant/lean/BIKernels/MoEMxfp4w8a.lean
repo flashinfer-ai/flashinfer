@@ -7,7 +7,7 @@ import BIKernels.MoE
 /-! # The mixed MXFP4-weight x MXFP8-activation MoE classes `moe.mxfp4w8a.<act>`
 (`flashinfer/fused_moe/batch_invariant/spec_mxfp4w8a.py`)
 
-The experts are MXFP4 (e2m1 values, one UE8M0 scale per 32-element block, by the `mxfp4.quant` class of `MXQuant.lean`),
+The experts are MXFP4 (e2m1 values, one UE8M0 scale per 32-element block, by the `mxfp4.quant` class of `quantization/mx_spec.py`),
 the activations MXFP8 (by the `mxfp8.quant` class); both operands' block scales are operands of the mixed-format
 block-scaled step, so the class has no software scale: GEMM1 is the bf16 classes' chain on the accumulators (`MoE.gluT` /
 `MoE.actElemT`) and GEMM2 the plain conversion. The grouped kernel is a placement of the dense MIXED class of the part --

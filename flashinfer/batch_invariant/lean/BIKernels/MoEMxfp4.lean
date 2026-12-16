@@ -18,7 +18,7 @@ as the NVFP4 pair's (`MoE.gluHwT` / `MoE.actElemHwT`: `ex2Approx` / `rcpApprox`,
 * `mxOutT`: GEMM2, `cvt_bf16(acc)` (the dense MX class's conversion at a unit alpha).
 
 The two block quantizations (of the input row and of the materialised bf16 intermediate) are the `mxfp4.quant` class's
-own terms (`BIKernels.MXQuant`); the class contains them by reference (the quantizer's fingerprint is part of its
+own terms (`quantization/mx_spec.py`); the class contains them by reference (the quantizer's fingerprint is part of its
 identifier). The instruction class of both expert GEMMs is the architecture family's (`mx_class_for` on the Python side):
 `expertClassesMx` states it as a function of the family alone. The grouped record spaces are the NVFP4 module's shapes
 over the dense MXFP4 space. The generated `MoEMxfp4Cases.lean` couples every definition to the Python spec node for node.
