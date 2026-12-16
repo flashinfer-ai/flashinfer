@@ -1799,7 +1799,7 @@ class MegaMoETester(NetworkTransportRuntime):
         return 0.0
 
     def _report_torch_profiler_kernel_time(self, prof, num_iters: int = 1) -> None:
-        """Gather and print per-rank ``kernel_cutlass*`` CUDA times.
+        """Gather and print per-rank CuTe DSL kernel times.
 
         ``prof.events()`` aggregates the CUDA time over all occurrences of
         each event, so when the timed region launched the pipeline
@@ -1811,11 +1811,11 @@ class MegaMoETester(NetworkTransportRuntime):
         matched_event_names = []
         for event in prof.events():
             event_name = getattr(event, "key", "")
-            if not event_name.startswith("kernel_cutlass"):
+            if "_cutlass_" not in event_name:
                 continue
             event_time_us = self._profiler_event_cuda_time_us(event)
             matched_event_names.append(event_name)
-            if event_name.startswith("kernel_cutlass_topk_reduce_"):
+            if event_name.startswith(("kernel_cutlass_topk_reduce_", "topk_reduce_")):
                 topk_time_us += event_time_us
             else:
                 mega_time_us += event_time_us
@@ -1896,17 +1896,7 @@ class MegaMoETester(NetworkTransportRuntime):
                 for rank, times in enumerate(rank_times_us):
                     print(f"    rank_{rank}: {_fmt(times[1])}")
             if not matched_event_names:
-                print("  warning: no kernel_cutlass* events matched")
-
-        # Every valid pool row is overwritten by this epoch's incremental
-        # metadata builder before K2 can consume its expert-ready word.  Do
-        # not clear the full direct-stage map between replays: the memset is
-        # unnecessary and turns rank-local launch skew into remote wait time
-        # at large token counts.
-        if fused_ops:
-            from moe_sm120_nvfp4_split.runtime.fused_fill import launch_fused_fill
-
-            launch_fused_fill(fused_ops, torch.cuda.current_stream())
+                print("  warning: no CuTe DSL kernel events matched")
 
     def _reset_before_launch(self) -> None:
         """Reset state not owned by an in-graph finalization protocol.

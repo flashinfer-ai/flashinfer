@@ -1223,7 +1223,7 @@ class MegaMoETester:
         return 0.0
 
     def _report_torch_profiler_kernel_time(self, prof, num_iters: int = 1) -> None:
-        """Gather and print per-rank ``kernel_cutlass*`` CUDA times.
+        """Gather and print per-rank CuTe DSL kernel times.
 
         ``prof.events()`` aggregates the CUDA time over all occurrences of
         each event, so when the timed region launched the pipeline
@@ -1235,11 +1235,11 @@ class MegaMoETester:
         matched_event_names = []
         for event in prof.events():
             event_name = getattr(event, "key", "")
-            if not event_name.startswith("kernel_cutlass"):
+            if "_cutlass_" not in event_name:
                 continue
             event_time_us = self._profiler_event_cuda_time_us(event)
             matched_event_names.append(event_name)
-            if event_name.startswith("kernel_cutlass_topk_reduce_"):
+            if event_name.startswith(("kernel_cutlass_topk_reduce_", "topk_reduce_")):
                 topk_time_us += event_time_us
             else:
                 mega_time_us += event_time_us
@@ -1320,7 +1320,7 @@ class MegaMoETester:
                 for rank, times in enumerate(rank_times_us):
                     print(f"    rank_{rank}: {_fmt(times[1])}")
             if not matched_event_names:
-                print("  warning: no kernel_cutlass* events matched")
+                print("  warning: no CuTe DSL kernel events matched")
 
     def _reset_local_counters(self) -> None:
         """Zero only the local flag/counter regions between back-to-back
@@ -1334,7 +1334,7 @@ class MegaMoETester:
         weights) are fully overwritten each launch and are deliberately NOT
         zeroed -- a large memset between launches desyncs the ranks and pollutes
         the steady-state entry-barrier timing.  Each region is rank-local, so
-        the async zero races nothing, and a memset is not a ``kernel_cutlass*``
+        the async zero races nothing, and a memset is not a CuTe DSL kernel
         event so it stays out of the measured time."""
         kernel = self._kernel
         if kernel is None or self.local_workspace is None:

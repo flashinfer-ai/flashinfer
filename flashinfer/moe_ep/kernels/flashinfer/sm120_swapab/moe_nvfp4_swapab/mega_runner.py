@@ -1063,7 +1063,7 @@ class MegaMoETester:
         return 0.0
 
     def _report_torch_profiler_kernel_time(self, prof, num_iters: int = 1) -> None:
-        """Gather and print per-rank ``kernel_cutlass*`` CUDA times.
+        """Gather and print per-rank CuTe DSL kernel times.
 
         ``prof.events()`` aggregates the CUDA time over all occurrences of
         each event, so when the timed region launched the pipeline
@@ -1075,11 +1075,11 @@ class MegaMoETester:
         matched_event_names = []
         for event in prof.events():
             event_name = getattr(event, "key", "")
-            if not event_name.startswith("kernel_cutlass"):
+            if "_cutlass_" not in event_name:
                 continue
             event_time_us = self._profiler_event_cuda_time_us(event)
             matched_event_names.append(event_name)
-            if event_name.startswith("kernel_cutlass__reduce_"):
+            if event_name.startswith(("kernel_cutlass__reduce_", "TopkReduce__reduce_")):
                 topk_time_us += event_time_us
             else:
                 mega_time_us += event_time_us
@@ -1160,7 +1160,7 @@ class MegaMoETester:
                 for rank, times in enumerate(rank_times_us):
                     print(f"    rank_{rank}: {_fmt(times[1])}")
             if not matched_event_names:
-                print("  warning: no kernel_cutlass* events matched")
+                print("  warning: no CuTe DSL kernel events matched")
 
     def _launch_target_kernels_with_optional_torch_profiler(
         self,
@@ -1171,7 +1171,7 @@ class MegaMoETester:
         The compiled kernel now owns the separate-kernel-reduce tail internally
         (launched on the same stream inside ``__call__``), so this is a single
         compiled-kernel call; the reduce still shows up as its own
-        ``kernel_cutlass_topk_reduce_*`` device event in the profiler.
+        top-k reduction device event in the profiler.
         """
         if self._compiled_kernel is None:
             raise RuntimeError("compiled kernel is not available")
