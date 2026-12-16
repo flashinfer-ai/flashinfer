@@ -755,6 +755,91 @@ def _prims_ts_rescale_threshold_trace(
     return _prims_ts_rescale_threshold_trace_variant(base, threshold)
 
 
+def _prims_ts_block_sparse_q_tile_size(
+    kwargs: dict[str, object],
+    *,
+    num_kv_heads: int | None,
+    use_block_sparse: bool,
+) -> int | None:
+    """Select the block-sparse Q tile size for one-shot trace normalization.
+
+    Mirrors ``resolve_plan_block_sizes`` and ``select_block_sparse_q_tile_size``
+    in ``flashinfer.attention.prims_ts.variants.block_sparse.common`` without
+    pulling the block-sparse variant stack into trace-template imports.
+    """
+    q_block_size = kwargs.get("q_block_size")
+    kv_block_size = kwargs.get("kv_block_size")
+    if not use_block_sparse:
+        if q_block_size is None:
+            q_block_size = 128
+        if kv_block_size is None:
+            kv_block_size = 128
+    if (
+        isinstance(q_block_size, bool)
+        or not isinstance(q_block_size, int)
+        or q_block_size <= 0
+    ):
+        return None
+    if (
+        isinstance(kv_block_size, bool)
+        or not isinstance(kv_block_size, int)
+        or (
+            kv_block_size not in (8, 16, 32)
+            and (kv_block_size <= 0 or kv_block_size % 64 != 0)
+        )
+    ):
+        return None
+    q = kwargs.get("q")
+    if not (isinstance(q, torch.Tensor) and q.ndim == 4) or num_kv_heads is None:
+        return None
+    num_qo_heads = int(q.shape[2])
+    if num_kv_heads <= 0 or num_qo_heads % num_kv_heads != 0:
+        return None
+    heads_q_per_kv = num_qo_heads // num_kv_heads
+    if (
+        heads_q_per_kv <= 0
+        or heads_q_per_kv > 32
+        or (heads_q_per_kv & (heads_q_per_kv - 1))
+    ):
+        return None
+    max_q_tile_size = min(
+        q_block_size * heads_q_per_kv,
+        32 if kv_block_size < 64 else 128,
+    )
+    for q_tile_size in (128, 64, 32, 16, 8):
+        if (
+            q_tile_size <= max_q_tile_size
+            and q_tile_size % heads_q_per_kv == 0
+            and q_block_size % (q_tile_size // heads_q_per_kv) == 0
+        ):
+            return q_tile_size
+    return None
+
+
+def _prims_ts_block_sparse_rescale_threshold_trace(
+    base: TraceTemplate,
+    kwargs: dict[str, object],
+    *,
+    p_dtype: object,
+    num_kv_heads: int | None,
+    use_block_sparse: bool,
+) -> TraceTemplate:
+    threshold = _prims_ts_trace_rescale_threshold(
+        kwargs,
+        p_dtype=p_dtype,
+        allow_legacy_kwarg=True,
+    )
+    if threshold != 0.0:
+        q_tile_size = _prims_ts_block_sparse_q_tile_size(
+            kwargs,
+            num_kv_heads=num_kv_heads,
+            use_block_sparse=use_block_sparse,
+        )
+        if q_tile_size is not None and q_tile_size < 64:
+            threshold = 0.0
+    return _prims_ts_rescale_threshold_trace_variant(base, threshold)
+
+
 def _make_prims_ts_block_sparse_trace(
     *,
     sparse_format: str,
@@ -913,15 +998,26 @@ def prims_ts_block_sparse_trace_dispatch(**kwargs):
     """Select a contiguous one-shot schema from its explicit mode arguments."""
 
     v = kwargs.get("v")
+    k = kwargs.get("k")
     q = kwargs.get("q")
     p_dtype = (
         v.dtype
         if isinstance(v, torch.Tensor)
         else (q.dtype if isinstance(q, torch.Tensor) else None)
     )
+    kv_tensor = (
+        k
+        if isinstance(k, torch.Tensor) and k.ndim == 4
+        else (v if isinstance(v, torch.Tensor) and v.ndim == 4 else None)
+    )
+    num_kv_heads = int(kv_tensor.shape[2]) if kv_tensor is not None else None
     if not kwargs.get("use_block_sparse", True):
-        base = _prims_ts_rescale_threshold_trace(
-            _PRIMS_TS_DENSE_TRACE, kwargs, p_dtype=p_dtype, allow_legacy_kwarg=True
+        base = _prims_ts_block_sparse_rescale_threshold_trace(
+            _PRIMS_TS_DENSE_TRACE,
+            kwargs,
+            p_dtype=p_dtype,
+            num_kv_heads=num_kv_heads,
+            use_block_sparse=False,
         )
         return _prims_ts_scale_trace(base, kwargs, names=("sm_scale", "output_scale"))
     sparse_format = kwargs.get("sparse_format", "bsr")
@@ -931,8 +1027,12 @@ def prims_ts_block_sparse_trace_dispatch(**kwargs):
         kwargs.get("share_pattern_across_kv_heads", False),
         bound=False,
     )
-    base = _prims_ts_rescale_threshold_trace(
-        base, kwargs, p_dtype=p_dtype, allow_legacy_kwarg=True
+    base = _prims_ts_block_sparse_rescale_threshold_trace(
+        base,
+        kwargs,
+        p_dtype=p_dtype,
+        num_kv_heads=num_kv_heads,
+        use_block_sparse=True,
     )
     return _prims_ts_scale_trace(base, kwargs, names=("sm_scale", "output_scale"))
 
@@ -1131,21 +1231,28 @@ def prims_ts_paged_block_sparse_trace_dispatch(**kwargs):
     q = kwargs.get("q")
     if combined:
         p_dtype = cache.dtype
+        num_kv_heads = int(cache.shape[2]) if cache.ndim == 5 else None
     elif (
         isinstance(cache, (tuple, list))
         and len(cache) == 2
         and isinstance(cache[1], torch.Tensor)
     ):
         p_dtype = cache[1].dtype
+        num_kv_heads = int(cache[1].shape[1]) if cache[1].ndim == 4 else None
     else:
         p_dtype = q.dtype if isinstance(q, torch.Tensor) else None
+        num_kv_heads = None
     base = _prims_ts_sparse_pattern_trace(
         _PRIMS_TS_PAGED_BLOCK_SPARSE_TRACES[combined],
         kwargs.get("share_pattern_across_kv_heads", False),
         bound=False,
     )
-    base = _prims_ts_rescale_threshold_trace(
-        base, kwargs, p_dtype=p_dtype, allow_legacy_kwarg=True
+    base = _prims_ts_block_sparse_rescale_threshold_trace(
+        base,
+        kwargs,
+        p_dtype=p_dtype,
+        num_kv_heads=num_kv_heads,
+        use_block_sparse=True,
     )
     return _prims_ts_scale_trace(base, kwargs, names=("sm_scale", "output_scale"))
 

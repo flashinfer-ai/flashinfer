@@ -76,6 +76,7 @@ from flashinfer.trace.templates.attention import (
     attention_ts_decode_trace_dispatch,
     prims_ts_block_sparse_trace_dispatch,
     prims_ts_decode_mla_one_shot_trace_dispatch,
+    prims_ts_paged_block_sparse_trace_dispatch,
 )
 
 
@@ -439,6 +440,94 @@ def test_prims_ts_trace_rescale_threshold():
     assert "_rescale_thr3p5" in tuned_bs.name_prefix
     assert "softmax_rescale_threshold_log2:3.5" in tuned_bs.tags
     assert tuned_bs.name_prefix == legacy_bs.name_prefix
+
+    # Block-Sparse one-shot dispatchers use the effective threshold: SwapsMmaAb
+    # profiles (q_tile_size < 64) normalize to 0.0 after P-dtype validation,
+    # while Q64/Q128 KeepsMmaAb profiles retain positive thresholds.
+    q4 = torch.empty((1, 64, 4, 128), dtype=torch.bfloat16)
+    k1 = torch.empty((1, 128, 1, 128), dtype=torch.bfloat16)
+    v1 = torch.empty((1, 128, 1, 128), dtype=torch.bfloat16)
+    for q_blk, kv_blk, dense in ((8, 64, False), (64, 32, False), (8, 64, True)):
+        swaps_trace = prims_ts_block_sparse_trace_dispatch(
+            q=q4,
+            k=k1,
+            v=v1,
+            q_block_size=q_blk,
+            kv_block_size=kv_blk,
+            use_block_sparse=not dense,
+            tuning=AttentionTuning(softmax_rescale_threshold_log2=4.0),
+        )
+        assert "_rescale_thr" not in swaps_trace.name_prefix
+        assert not any(
+            t.startswith("softmax_rescale_threshold_log2:") for t in swaps_trace.tags
+        )
+        assert "softmax_rescale_threshold_log2=" not in swaps_trace.description
+    non_div_trace = prims_ts_block_sparse_trace_dispatch(
+        q=torch.empty((1, 96, 1, 128), dtype=torch.bfloat16),
+        k=k1,
+        v=v1,
+        q_block_size=96,
+        kv_block_size=64,
+        tuning=AttentionTuning(softmax_rescale_threshold_log2=4.0),
+    )
+    assert "_rescale_thr" not in non_div_trace.name_prefix
+    for q_blk, kv_blk in ((16, 64), (32, 128)):
+        keeps_trace = prims_ts_block_sparse_trace_dispatch(
+            q=q4,
+            k=k1,
+            v=v1,
+            q_block_size=q_blk,
+            kv_block_size=kv_blk,
+            tuning=AttentionTuning(softmax_rescale_threshold_log2=4.0),
+        )
+        assert "_rescale_thr4" in keeps_trace.name_prefix
+        assert "softmax_rescale_threshold_log2:4" in keeps_trace.tags
+    with pytest.raises(ValueError, match="softmax_rescale_threshold_log2"):
+        prims_ts_block_sparse_trace_dispatch(
+            q=q4,
+            k=k1,
+            v=torch.empty((1, 128, 1, 128), dtype=torch.float8_e4m3fn),
+            q_block_size=8,
+            kv_block_size=64,
+            tuning=AttentionTuning(softmax_rescale_threshold_log2=9.0),
+        )
+
+    # Paged block-sparse one-shot dispatcher (tuple and combined KV cache).
+    tuple_cache = (
+        torch.empty((4, 1, 64, 128), dtype=torch.bfloat16),
+        torch.empty((4, 1, 64, 128), dtype=torch.bfloat16),
+    )
+    combined_cache = torch.empty((4, 2, 1, 64, 128), dtype=torch.bfloat16)
+    for paged_cache in (tuple_cache, combined_cache):
+        paged_swaps = prims_ts_paged_block_sparse_trace_dispatch(
+            q=q4,
+            paged_kv_cache=paged_cache,
+            q_block_size=8,
+            kv_block_size=64,
+            tuning=AttentionTuning(softmax_rescale_threshold_log2=4.0),
+        )
+        assert "_rescale_thr" not in paged_swaps.name_prefix
+        assert not any(
+            t.startswith("softmax_rescale_threshold_log2:") for t in paged_swaps.tags
+        )
+        assert "softmax_rescale_threshold_log2=" not in paged_swaps.description
+        paged_keeps = prims_ts_paged_block_sparse_trace_dispatch(
+            q=q4,
+            paged_kv_cache=paged_cache,
+            q_block_size=16,
+            kv_block_size=64,
+            tuning=AttentionTuning(softmax_rescale_threshold_log2=4.0),
+        )
+        assert "_rescale_thr4" in paged_keeps.name_prefix
+        assert "softmax_rescale_threshold_log2:4" in paged_keeps.tags
+    with pytest.raises(ValueError, match="softmax_rescale_threshold_log2"):
+        prims_ts_paged_block_sparse_trace_dispatch(
+            q=q4,
+            paged_kv_cache=torch.empty((4, 2, 1, 64, 128), dtype=torch.float8_e4m3fn),
+            q_block_size=8,
+            kv_block_size=64,
+            tuning=AttentionTuning(softmax_rescale_threshold_log2=9.0),
+        )
 
     # Decode & MLA: default vs positive threshold + E4M3 bound enforcement.
     k_p = torch.empty((16, 1, 32, 128), dtype=torch.bfloat16)

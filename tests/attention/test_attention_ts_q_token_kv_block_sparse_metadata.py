@@ -46,6 +46,7 @@ from flashinfer.decode import (
     suggest_q_token_kv_block_sparse_group_size as suggest_prims_ts_q_token_kv_block_sparse_group_size,
     validate_q_token_kv_block_sparse_group_size,
 )
+from flashinfer.utils import get_compute_capability
 from tests.attention.test_helpers.test_helpers import tensor_at_unmapped_boundary
 
 
@@ -7805,7 +7806,7 @@ def test_qtoken_partial_storage_does_not_change_stats():
 )
 def test_qtoken_nvfp4_precision_graph(group, split, mixed_strides, pages):
     """Retain the planned ABI while the physical page order changes."""
-    if torch.cuda.get_device_capability() != (10, 3):
+    if get_compute_capability(torch.device("cuda")) != (10, 3):
         pytest.skip("FP32 partial output requires SM103")
     rng = torch.Generator(device="cuda").manual_seed(97)
     shape = (pages, 2, 64)
@@ -7966,7 +7967,7 @@ def test_qtoken_nvfp4_precision_graph(group, split, mixed_strides, pages):
 @_REQUIRES_PRIMS_TS_ATTENTION
 def test_qtoken_nvfp4_late_maximum_below_margin():
     """Cancellation makes rounding before vs after a late rebase observable."""
-    if torch.cuda.get_device_capability() != (10, 3):
+    if get_compute_capability(torch.device("cuda")) != (10, 3):
         pytest.skip("Requires SM103 QToken attention")
     # With the default 1/16 scale the two scores differ by 0.69140625.
     # exp(delta) rounds to 2 in BF16. With a deferred anchor V=-2 and
