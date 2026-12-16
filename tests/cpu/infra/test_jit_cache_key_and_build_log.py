@@ -504,6 +504,38 @@ def _load_summarizer():
 
 
 @pytest.mark.cpu_only
+def test_short_background_write_keeps_next_build_on_its_own_line(tmp_path, monkeypatch):
+    log = tmp_path / "builds.jsonl"
+    monkeypatch.setenv("FLASHINFER_JIT_BUILD_LOG", str(log))
+    write = jit_core.os.write
+
+    def short_write(fd, data):
+        return write(fd, data[:8])
+
+    with monkeypatch.context() as patch:
+        patch.setattr(jit_core.os, "write", short_write)
+        jit_core._record_jit_event("cubin_load", "cached", 0.1, background=True)
+        jit_core._artifact_log_queue.join()
+    jit_core._record_jit_build("nvcc", "next", 2.0)
+    prefix, build = log.read_bytes().splitlines()
+    assert len(prefix) == 8
+    assert json.loads(build)["name"] == "next"
+
+
+@pytest.mark.cpu_only
+def test_zero_byte_build_write_warns_without_retry(tmp_path, monkeypatch):
+    log = tmp_path / "builds.jsonl"
+    monkeypatch.setenv("FLASHINFER_JIT_BUILD_LOG", str(log))
+    write = Mock(return_value=0)
+    warning = Mock()
+    monkeypatch.setattr(jit_core.os, "write", write)
+    monkeypatch.setattr(jit_core.logger, "warning_once", warning)
+    jit_core._record_jit_build("nvcc", "kernel", 2.0)
+    write.assert_called_once()
+    warning.assert_called_once()
+
+
+@pytest.mark.cpu_only
 def test_summary_recovers_build_after_short_event_write(tmp_path, monkeypatch):
     log = tmp_path / "builds.jsonl"
     monkeypatch.setenv("FLASHINFER_JIT_BUILD_LOG", str(log))

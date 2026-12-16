@@ -131,7 +131,13 @@ def _append_jit_event(log_path: str, line: bytes) -> None:
     # A single O_APPEND write keeps concurrent processes from interleaving records.
     fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
     try:
-        os.write(fd, line)
+        written = os.write(fd, line)
+        if 0 < written < len(line):
+            # A peer may have appended already. Only try to end the partial
+            # line, never retry the JSON suffix. The newline may be all we lost.
+            written += os.write(fd, b"\n")
+        if written != len(line):
+            raise OSError("short write to JIT build log")
     finally:
         os.close(fd)
 
