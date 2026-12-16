@@ -815,6 +815,44 @@ class TestAutotuneCache:
             os.rmdir(tmp_dir)
 
     @pytest.mark.cpu_only
+    def test_autotune_cold_cache_hint(self, tmp_path, monkeypatch):
+        """Only tuning against a missing cache file logs the persistence hint."""
+        calls = []
+        monkeypatch.setattr(autotuner_module, "_log_cold_cache_hint", calls.append)
+        cache_path = str(tmp_path / "cache.json")
+
+        with autotune(False, cache=cache_path):
+            pass
+        assert calls == []
+
+        with autotune(True, cache=cache_path):
+            pass
+        assert calls == [os.path.abspath(cache_path)]
+
+        with open(cache_path, "w") as f:
+            json.dump({}, f)
+        with autotune(True, cache=cache_path):
+            pass
+        assert len(calls) == 1
+
+    @pytest.mark.cpu_only
+    def test_autotune_v2_cold_store_hint(self, tmp_path, monkeypatch):
+        """Tuning into an empty managed store logs the hint; replay does not."""
+        from flashinfer.autotune_cache import autotune_v2
+
+        calls = []
+        monkeypatch.setattr(autotuner_module, "_log_cold_cache_hint", calls.append)
+        root = tmp_path / "store"
+
+        with autotune_v2(mode="replay", cache_root=root, cache_scope="context"):
+            pass
+        assert calls == []
+
+        with autotune_v2(cache_root=root, cache_scope="context"):
+            pass
+        assert calls == [str(root)]
+
+    @pytest.mark.cpu_only
     def test_autotune_cache_no_cache_param(self):
         """autotune() without cache= should behave as before (no file I/O)."""
         tuner = AutoTuner.get()
