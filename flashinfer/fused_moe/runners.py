@@ -12170,14 +12170,13 @@ class _CudnnGroupedGemmBlockScaleRunnerBase(_CudnnGroupedGemmRunnerBase):
         # FLASHINFER_CUDNN_EXCLUDE_BAD_ENGINES that leave out the same engines share it.
         # With nothing left out the indices are the ones before the exclusion
         # existed, and so is the key: tactics saved then are still found.
-        import cudnn
+        from ..grouped_mm.cudnn.core import (
+            _block_scale_excluded_engines,
+            _token_is_fp4,
+        )
 
-        from ..grouped_mm.cudnn.core import _block_scale_excluded_engines_at
-
-        excluded = _block_scale_excluded_engines_at(
-            divmod(self._device_arch, 10),
-            int(cudnn.backend_version()),
-            self._x_dtype == torch.uint8,
+        excluded = _block_scale_excluded_engines(
+            self.device, _token_is_fp4(self._x_dtype)
         )
         return (excluded,) if excluded else ()
 

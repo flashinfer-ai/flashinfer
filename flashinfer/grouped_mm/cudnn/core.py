@@ -627,20 +627,9 @@ def _bad_engines_override() -> Optional[str]:
     return value if value in ("0", "1") else None
 
 
-def _block_scale_excluded_engines_at(
-    compute_capability: Tuple[int, int], backend_version: int, token_is_fp4: bool
-) -> Tuple[str, ...]:
-    """:func:`_block_scale_excluded_engines` for a compute capability and cuDNN version.
-
-    The tactic cache keys of the block-scale MoE runners hold this tuple, because
-    the tactic indices number the plans left after these engines are left out.
-    """
-    return _bad_engines_for(
-        "moe_block_scale_fp4" if token_is_fp4 else "moe_block_scale_mxfp8",
-        compute_capability,
-        backend_version,
-        _bad_engines_override(),
-    )
+def _token_is_fp4(dtype: torch.dtype) -> bool:
+    """Whether block-scaled tokens of ``dtype`` take the FP4 graph (packed FP4 codes)."""
+    return dtype in (torch.uint8, torch.float4_e2m1fn_x2)
 
 
 def _block_scale_excluded_engines(
@@ -649,9 +638,14 @@ def _block_scale_excluded_engines(
     """Engines to exclude from the block-scale graph on ``device``.
 
     ``token_is_fp4`` selects the FP4 or the MXFP8 graph; see :func:`_bad_engines_for`.
+    The tactic cache keys of the block-scale MoE runners hold this tuple, because
+    the tactic indices number the plans left after these engines are left out.
     """
-    return _block_scale_excluded_engines_at(
-        get_compute_capability(device), cudnn.backend_version(), token_is_fp4
+    return _bad_engines_for(
+        "moe_block_scale_fp4" if token_is_fp4 else "moe_block_scale_mxfp8",
+        get_compute_capability(device),
+        cudnn.backend_version(),
+        _bad_engines_override(),
     )
 
 
@@ -851,7 +845,7 @@ def _cudnn_moe_block_scale_grouped_gemm_plan_count(
     token_descale_3d = a_descale.unsqueeze(0)
     weight_descale_3d = b_descale.transpose(1, 2)
     fto = _cudnn_moe_first_token_offset(m_indptr, a.shape[0])
-    token_is_fp4 = a.dtype in (torch.uint8, torch.float4_e2m1fn_x2)
+    token_is_fp4 = _token_is_fp4(a.dtype)
     if token_is_fp4:
         token_shape, token_stride = _get_real_fp4_shape_from_packed_uint8(token_3d)
         weight_shape, weight_stride = _get_real_fp4_shape_from_packed_uint8(weight_3d)

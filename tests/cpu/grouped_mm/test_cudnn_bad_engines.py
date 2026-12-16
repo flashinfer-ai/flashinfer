@@ -153,7 +153,6 @@ class TestOverrideSetting:
         their graph: settings that leave out the same engines share tuned tactics
         (FP4, which the table does not list), settings that differ do not. With
         nothing left out the key adds nothing, as before the exclusion existed."""
-        import sys
         from types import SimpleNamespace
 
         import torch
@@ -162,11 +161,13 @@ class TestOverrideSetting:
             _CudnnGroupedGemmBlockScaleRunnerBase as Runner,
         )
 
-        monkeypatch.setitem(
-            sys.modules, "cudnn", SimpleNamespace(backend_version=lambda: 92801)
+        monkeypatch.setattr(
+            core, "cudnn", SimpleNamespace(backend_version=lambda: 92801), raising=False
         )
-        mxfp8 = SimpleNamespace(_device_arch=100, _x_dtype=torch.float8_e4m3fn)
-        fp4 = SimpleNamespace(_device_arch=100, _x_dtype=torch.uint8)
+        monkeypatch.setattr(core, "get_compute_capability", lambda device: (10, 0))
+        device = torch.device("cuda", 0)
+        mxfp8 = SimpleNamespace(device=device, _x_dtype=torch.float8_e4m3fn)
+        fp4 = SimpleNamespace(device=device, _x_dtype=torch.uint8)
         keys = {}
         for env in ("0", "1", None):
             if env is None:
