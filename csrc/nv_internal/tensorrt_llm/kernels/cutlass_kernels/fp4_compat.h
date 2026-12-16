@@ -18,13 +18,19 @@
 
 #include <cuda.h>
 
+#include "flashinfer/trtllm/common/config.h"
+
 #if defined(COMPILE_HOPPER_TMA_GEMMS) || defined(COMPILE_HOPPER_TMA_GROUPED_GEMMS) || \
     defined(CUTLASS_ENABLE_GDC_FOR_SM90)
 #include "cutlass/float_subbyte.h"
 
-namespace tensorrt_llm::kernels::cutlass_kernels {
+TRTLLM_NAMESPACE_BEGIN
+
+namespace kernels::cutlass_kernels {
 using Fp4Type = cutlass::float_e2m1_t;
-}  // namespace tensorrt_llm::kernels::cutlass_kernels
+}  // namespace kernels::cutlass_kernels
+
+TRTLLM_NAMESPACE_END
 
 #else
 #if CUDA_VERSION < 12080
@@ -32,8 +38,12 @@ using Fp4Type = cutlass::float_e2m1_t;
 #endif
 #include <cuda_fp4.h>
 
-namespace tensorrt_llm::kernels::cutlass_kernels {
+TRTLLM_NAMESPACE_BEGIN
+
+namespace kernels::cutlass_kernels {
 using Fp4Type = __nv_fp4_e2m1;
-}  // namespace tensorrt_llm::kernels::cutlass_kernels
+}  // namespace kernels::cutlass_kernels
+
+TRTLLM_NAMESPACE_END
 
 #endif

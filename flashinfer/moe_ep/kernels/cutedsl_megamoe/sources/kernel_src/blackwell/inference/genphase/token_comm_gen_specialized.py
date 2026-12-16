@@ -431,6 +431,7 @@ class GenphaseTokenComm(KernelComponent):
             "token_padding_block",
             "sf_padding_block",
             "pusher_cta_count",
+            "sf_pusher_cta_count",
             "refine_participant_groups",
             "refine_output_stages",
             "smem_limit_bytes",
@@ -668,7 +669,7 @@ class GenphaseTokenComm(KernelComponent):
         return self.refine_run_count * self.refine_run_columns
 
     # Runs one refine work item covers. A block is split into column parts so that
-    # the otherwise idle groups share its serial run loop (see profiles/NOTES.md).
+    # the otherwise idle groups share its serial run loop.
     refine_item_runs: ClassVar[int] = 7
 
     @property
@@ -1265,6 +1266,7 @@ class GenphaseTokenComm(KernelComponent):
         peer_rank_ptr_mapper_host,
         device_workspace: DeviceWorkspace,
         stream: cuda.CUstream,
+        tmp_buffer: Optional[cute.Pointer] = None,
     ) -> None:
         """Launch the communication kernel ahead of the dependent main kernel."""
         if cutlass.const_expr(self.apply_topk_at_fc1 and args.topk_scores is None):
@@ -1304,6 +1306,7 @@ class GenphaseTokenComm(KernelComponent):
             local_rank,
             local_workspace,
             shared_workspace,
+            tmp_buffer,
             peer_rank_ptr_mapper_host.make_device_object(),
             device_workspace,
         ).launch(
@@ -1325,6 +1328,7 @@ class GenphaseTokenComm(KernelComponent):
         local_rank: Int32,
         local_workspace: cute.Pointer,
         shared_workspace: cute.Pointer,
+        tmp_buffer: Optional[cute.Pointer],
         peer_rank_ptr_mapper: SymmetricBufferDevice,
         device_workspace: DeviceWorkspace,
     ) -> None:
@@ -1369,7 +1373,7 @@ class GenphaseTokenComm(KernelComponent):
         storage = cutlass.utils.SmemAllocator().allocate(self._smem_workspace.storage_class())
         smem_base = storage.buffer.data_ptr()
 
-        device_workspace.assign_device_members(local_workspace, shared_workspace)
+        device_workspace.assign_device_members(local_workspace, shared_workspace, tmp_buffer)
         if cutlass.const_expr(self.pdl_first):
             # Launched as a programmatic dependent: the previous kernel on the stream (the producer of this
             # call's inputs, or the previous call's last kernel) is complete from here on.

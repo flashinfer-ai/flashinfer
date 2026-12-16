@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Prepare a GitHub bot test scope without executing PR code.
 
-The selection policy follows ci-bot/src/pytest_targets.py and Phase 3 of
-flashinfer-pr-screen. This public Actions adapter is stdlib-only and reads the
-trusted base checkout's GitHub CI routing instead of internal GitLab routing.
+This public Actions adapter is stdlib-only and reads the trusted base
+checkout's GitHub CI routing instead of internal CI routing.
 """
 
 import ast
@@ -119,6 +118,15 @@ def _public_prose(text, secrets=(), limit=500):
 
 class TargetSelectionError(Exception):
     """No automatic run is safe; an explicit maintainer scope is required."""
+
+
+class InferenceServiceError(TargetSelectionError):
+    """Model service authentication or availability failure (not a GPU verdict)."""
+
+    def __init__(self, message, *, category="service_unavailable", status_code=None):
+        super().__init__(message)
+        self.category = category
+        self.status_code = status_code
 
 
 class ManualScopeError(ValueError):
@@ -266,11 +274,28 @@ class GitHub:
     def get_repository_blob(self, repository, sha, max_bytes):
         return self._merged_source.blob(sha, max_bytes)
 
+    def get_metadata_patches(self, base_sha, head_sha):
+        if self._merged_source is None:
+            return {}
+        source = self._merged_source
+        deadline = source.deadline
+        # Recovery is optional; reserve time for required evidence and inference.
+        optional_deadline = min(
+            time.monotonic() + 10, min(deadline, self.deadline) - 60
+        )
+        if optional_deadline <= time.monotonic():
+            return {}
+        source.deadline = optional_deadline
+        try:
+            return source.metadata_patches(base_sha, head_sha)
+        finally:
+            source.deadline = deadline
+
 
 class InferenceHub:
     """Same bearer-authenticated chat-completions integration as cuDNN triage."""
 
-    def __init__(self, api_key=None, base_url=None, model=None):
+    def __init__(self, api_key=None, base_url=None, model=None, reasoning_effort=None):
         self.api_key = (
             api_key if api_key is not None else os.getenv("INFERENCE_API_KEY", "")
         )
@@ -279,6 +304,7 @@ class InferenceHub:
         ).rstrip("/")
         self.model = model or os.getenv("CI_BOT_TARGET_MODEL") or DEFAULT_MODEL
         self.deadline = None
+        self.reasoning_effort = reasoning_effort
         parsed = urlsplit(self.base_url)
         if (
             parsed.scheme != "https"
@@ -293,7 +319,9 @@ class InferenceHub:
 
     def complete(self, context, task):
         if not self.api_key:
-            raise TargetSelectionError("INFERENCE_API_KEY is not configured")
+            raise InferenceServiceError(
+                "INFERENCE_API_KEY is not configured", category="auth"
+            )
         payload = {
             "model": self.model,
             "max_tokens": 4000,
@@ -303,7 +331,11 @@ class InferenceHub:
                 {"role": "user", "content": json.dumps(context)},
             ],
         }
-        for attempt in range(3):
+        if self.reasoning_effort is not None:
+            payload["reasoning_effort"] = self.reasoning_effort
+        host = urlsplit(self.base_url).netloc
+        max_attempts = 4
+        for attempt in range(max_attempts):
             request = urllib.request.Request(
                 self.base_url + "/chat/completions",
                 data=json.dumps(payload).encode(),
@@ -332,29 +364,58 @@ class InferenceHub:
                     )
                 return result
             except urllib.error.HTTPError as error:
+                detail = ""
+                try:
+                    if error.code in (400, 401, 403):
+                        detail = error.read(2000 if error.code == 400 else 300).decode(
+                            "utf-8", "replace"
+                        )
+                except (OSError, ValueError):
+                    pass  # The HTTP status remains authoritative without a body.
+                finally:
+                    error.close()
                 if error.code == 400 and "temperature" in payload:
-                    if (
-                        "temperature"
-                        in error.read(2000).decode("utf-8", "replace").lower()
-                    ):
+                    if "temperature" in detail.lower():
                         payload.pop("temperature")
                         continue
-                if error.code not in (408, 429, 500, 502, 503, 504) or attempt == 2:
+                if error.code in (401, 403):
+                    snippet = _redact_credentials(detail, (self.api_key,))
+                    detail = (
+                        f": {' '.join(snippet.split())[:200]}"
+                        if snippet.strip()
+                        else ""
+                    )
+                    raise InferenceServiceError(
+                        f"Inference Hub auth failed (HTTP {error.code}, host={host}, model={self.model}){detail}",
+                        category="auth",
+                        status_code=error.code,
+                    ) from None
+                if error.code in (408, 429, 500, 502, 503, 504):
+                    if attempt == max_attempts - 1:
+                        raise InferenceServiceError(
+                            f"Inference Hub returned HTTP {error.code} (host={host}, model={self.model})",
+                            category="service_unavailable",
+                            status_code=error.code,
+                        ) from None
+                else:
                     raise TargetSelectionError(
                         f"Inference Hub returned HTTP {error.code}"
                     ) from None
             except (urllib.error.URLError, TimeoutError, OSError) as error:
-                if attempt == 2:
-                    raise TargetSelectionError(
-                        "Inference Hub request failed"
+                if attempt == max_attempts - 1:
+                    raise InferenceServiceError(
+                        f"Inference Hub request failed (host={host}, model={self.model})",
+                        category="service_unavailable",
                     ) from error
             except (ValueError, KeyError, IndexError, TypeError) as error:
                 raise TargetSelectionError(
                     "Inference Hub returned invalid JSON"
                 ) from error
-            if attempt < 2:
-                time.sleep(min(2**attempt, _remaining(self.deadline, 4)))
-        raise TargetSelectionError("Inference Hub retry limit reached")
+            if attempt < max_attempts - 1:
+                time.sleep(min(2 ** (attempt + 1), _remaining(self.deadline, 8)))
+        raise InferenceServiceError(
+            "Inference Hub retry limit reached", category="service_unavailable"
+        )
 
 
 def _unconditionally_skipped(source):
@@ -470,7 +531,9 @@ class PytestTargetSelector:
 
     def select(self, pr):
         if not self.inference.api_key:
-            raise TargetSelectionError("INFERENCE_API_KEY is not configured")
+            raise InferenceServiceError(
+                "INFERENCE_API_KEY is not configured", category="auth"
+            )
         deadline = time.monotonic() + self.timeout
         self.inference.deadline = deadline
         self.github.deadline = deadline
@@ -507,6 +570,34 @@ class PytestTargetSelector:
             raise TargetSelectionError(
                 "PR head or base changed during target selection; retry the command"
             )
+        if any(not item.get("patch") for item in changed):
+            try:
+                metadata_patches = self.github.get_metadata_patches(
+                    snapshot["base_sha"], snapshot["head_sha"]
+                )
+            except (
+                TargetSelectionError,
+                ValueError,
+                OSError,
+                subprocess.SubprocessError,
+            ):
+                metadata_patches = {}
+            if isinstance(metadata_patches, dict) and metadata_patches:
+                changed = [
+                    {**item, "patch": patch}
+                    if not item.get("patch")
+                    and (
+                        patch := metadata_patches.get(
+                            (
+                                item.get("status"),
+                                item.get("previous_filename"),
+                                item["filename"],
+                            )
+                        )
+                    )
+                    else item
+                    for item in changed
+                ]
         changed_paths = {item["filename"] for item in changed}
         # Generated kernel variants dominate the tree. Index tests, public Python
         # wrappers and runner scripts; always include changed files at any depth.
@@ -521,17 +612,39 @@ class PytestTargetSelector:
             and path.count("/") <= 2
             or path in ("pytest.ini", "pyproject.toml")
         )
+        secrets = (
+            os.getenv("GH_TOKEN"),
+            os.getenv("GITHUB_TOKEN"),
+            os.getenv("INFERENCE_API_KEY"),
+            self.inference.api_key,
+        )
+
         ci_files = {}
-        for path in (
-            ".github/workflows/pr-test.yml",
-            "scripts/infra/pr_checks/targeted_lane_scope.py",
-        ):
+
+        def read_routing(path):
             text = self.read_ci_file(path)
             if not text:
                 raise TargetSelectionError("CI routing evidence is unavailable")
             ci_files[path] = text
+
+        pr_test = ".github/workflows/pr-test.yml"
+        read_routing(pr_test)
+        read_routing("scripts/infra/pr_checks/targeted_lane_scope.py")
+        # Historical replay reads routing at its selected CI revision. Older
+        # monolithic workflows need no dispatcher.
+        if "# CI_BOT_PR_TEST_DISPATCH_V1:" in ci_files.get(pr_test, ""):
+            read_routing(".github/workflows/pr-test-dispatch.yml")
         candidates = [path for path in inventory if _TEST_FILE.fullmatch(path)]
         candidate_set = set(candidates)
+        # Keep evidence ordering deterministic.
+        changed = sorted(
+            changed,
+            key=lambda item: (
+                item.get("filename") or "",
+                item.get("previous_filename") or "",
+                item.get("status") or "",
+            ),
+        )
         try:
             budget = EvidenceContext(
                 pr,
@@ -546,17 +659,11 @@ class PytestTargetSelector:
             raise TargetSelectionError(str(error)) from error
         context = budget.context
         files = context["source_files"]
-        visible_paths = set(
+        # Ordinary bot commands retain their original, bounded evidence inventory.
+        readable_paths = set(
             context["inventory_at_merged_tree"]
             + context["candidate_test_files"]
             + context["configuration_files"]
-        )
-
-        secrets = (
-            os.getenv("GH_TOKEN"),
-            os.getenv("GITHUB_TOKEN"),
-            os.getenv("INFERENCE_API_KEY"),
-            self.inference.api_key,
         )
 
         def infer(task):
@@ -602,7 +709,8 @@ class PytestTargetSelector:
             inspect(path, reserve=min(50_000, MAX_CONTEXT_CHARS // 4))
 
         # Include changed test bodies before asking the model for more evidence.
-        for path in sorted(changed_paths & set(context["candidate_test_files"])):
+        changed_candidates = changed_paths & set(context["candidate_test_files"])
+        for path in sorted(changed_candidates):
             inspect(path, reserve=min(50_000, MAX_CONTEXT_CHARS // 4))
 
         evidence = infer(EVIDENCE_PROMPT)
@@ -614,7 +722,7 @@ class PytestTargetSelector:
             key=lambda path: not isinstance(path, str) or path not in candidate_set,
         ):
             if not isinstance(path, str) or (
-                path not in visible_paths and path not in ci_files
+                path not in readable_paths and path not in ci_files
             ):
                 raise TargetSelectionError(
                     "AI requested a file outside the supplied repository inventory"
@@ -624,6 +732,7 @@ class PytestTargetSelector:
                 continue
             inspect(path)
         result = infer(SELECTION_PROMPT)
+
         outcome, raw = result.get("outcome"), result.get("targets")
         if outcome not in (
             "selected",
@@ -676,17 +785,19 @@ class PytestTargetSelector:
                 raise TargetSelectionError(
                     "AI target has no inspected executable test candidate in the merged tree"
                 )
-            fields = []
-            for key in ("reason", "gpu_requirement", "ci_evidence"):
-                value = item.get(key)
-                if not isinstance(value, str) or not value.strip():
-                    raise TargetSelectionError(
-                        "AI target is missing applicability or CI execution evidence"
-                    )
-                # Reasons are public prose, never HTML/comments or notification markers.
-                fields.append(_public_prose(value, secrets))
+            fields = [
+                item.get(key) for key in ("reason", "gpu_requirement", "ci_evidence")
+            ]
+            if any(not isinstance(value, str) or not value.strip() for value in fields):
+                raise TargetSelectionError(
+                    "AI target is missing applicability or CI execution evidence"
+                )
+            # Reasons are public prose, never HTML/comments or notification markers.
+            fields = [_public_prose(value, secrets) for value in fields]
             if normalized not in [target.path for target in targets]:
                 targets.append(PytestTarget(normalized, *fields))
+        if not targets:
+            return TargetSelection([], "needs_maintainer", snapshot)
         # A directory already covers its descendant files; preserve rationale order.
         targets = [
             target

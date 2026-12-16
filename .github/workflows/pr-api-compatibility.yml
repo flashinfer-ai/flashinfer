@@ -1,0 +1,24 @@
+name: PR API Compatibility
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+
+permissions: {}
+
+jobs:
+  api:
+    if: github.event.action != 'edited' || github.event.changes.base.ref != null
+    name: Trigger API compatibility scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: pr-api-compatibility-scan-${{ github.repository }}-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    steps:
+      # Unprivileged pull_request trigger for the trusted default-branch
+      # workflow_run reporter (pr-api-compatibility-report.yml). Requires no
+      # write permissions, secrets, or PR checkout.
+      - name: Notify trusted API compatibility gate
+        run: echo "Triggering API compatibility scan"

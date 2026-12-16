@@ -160,7 +160,15 @@ def test_lean_model_matches_python_engine_and_spec():
     assert r.returncode == 0, (r.stdout + r.stderr)[-4000:]
     r = _lake("exe", "conformance", timeout=600)
     assert r.returncode == 0, r.stderr[-2000:]
-    kinds = {"gemmbias": "spec", "fp4class": "fp4class", "attn": "attn"}
+    kinds = {
+        "gemmbias": "spec",
+        "fp4class": "fp4class",
+        "attn": "attn",
+        "attnmask": "attn",
+        "attnr": "attn",
+    }
+    kinds.update({"attnlse2": "attn", "attnlseE": "attn"})
+    kinds.update({k: "attn" for k in ("attnsink", "attnsinklse2", "attnsinklseE")})
     # the block-scale fp8 class: the output at (0, 0) and at (3, 129) per (blocks, format), the promotion loop per block count
     kinds.update({"gemmfp8bs": "out", "gemmfp8bs2": "out", "gemmfp8bsloop": "loop"})
     for F in lean_cases.FORMATS:
@@ -191,7 +199,10 @@ def test_lean_model_matches_python_engine_and_spec():
             lean[("fp4class", int(N), int(K))] = bool(int(b))
         elif kind == "attn":
             _, name, sx = line.split(" ", 2)
-            lean[("attn", name)] = sx
+            assert (tag, name) not in lean, (
+                f"duplicate conformance record: {tag} {name}"
+            )
+            lean[(tag, name)] = sx
         else:
             raise AssertionError(f"unexpected conformance line: {line[:80]}")
     checked = 0
@@ -238,6 +249,22 @@ def test_lean_model_matches_python_engine_and_spec():
     for name, *_, sx in lean_cases.attn_cases():
         assert lean[("attn", name)] == sx, name
         checked += 1
+    for name, sx2, sxe in lean_cases.attn_lse_cases():
+        assert lean[("attnlse2", name)] == sx2, name
+        assert lean[("attnlseE", name)] == sxe, name
+        checked += 2
+    for name, sx, sx2, sxe in lean_cases.attn_sink_cases():
+        assert lean[("attnsink", name)] == sx, name
+        assert lean[("attnsinklse2", name)] == sx2, name
+        assert lean[("attnsinklseE", name)] == sxe, name
+        checked += 3
+    # the explicit-key-set attention class (custom masks)
+    for name, *_, sx in lean_cases.attn_mask_cases():
+        assert lean[("attnmask", name)] == sx, name
+        checked += 1
+    for name, *_, sx in lean_cases.attn_range_cases():
+        assert lean[("attnr", name)] == sx, name
+        checked += 1
     assert MMA_K_OF["bf16"] == MMA_K
     assert checked == len(lean) >= 80
 
@@ -247,7 +274,13 @@ def test_axioms_policy():
     r = _lake("exe", "axioms", timeout=600)
     assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-3000:]
     assert "0 with sorry, 0 violations" in r.stdout, r.stdout
-    n_decided = len(lean_cases.DECIDED_THEOREMS) + len(
-        lean_cases.MODULE_DECIDED_THEOREMS
+    from flashinfer.batch_invariant.quantization import lean_cases as quant_lean_cases
+
+    # the generated cases' theorems, the hand-written modules' and the quantizer's (its own generator: the 4over6
+    # error-term lists)
+    n_decided = (
+        len(lean_cases.DECIDED_THEOREMS)
+        + len(lean_cases.MODULE_DECIDED_THEOREMS)
+        + len(quant_lean_cases.decided_theorems())
     )
     assert f"{n_decided} named table theorems" in r.stdout, r.stdout

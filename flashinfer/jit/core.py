@@ -375,23 +375,34 @@ class JitSpec(abc.ABC):
         if cached is not None:
             return cached
 
-        with FileLock(self.lock_path, thread_local=False):
+        if os.environ.get("FLASHINFER_DISABLE_JIT"):
+            raise MissingJITCacheError(
+                "JIT compilation is disabled via FLASHINFER_DISABLE_JIT "
+                "environment variable, but the required module is not "
+                "found in the JIT cache. Please add the missing module "
+                "to the JIT cache build configuration.",
+                spec=self,
+            )
+
+        try:
+            lock = FileLock(self.lock_path, thread_local=False)
+            lock.acquire()
+        except OSError as e:  # creating tmp/ or opening the lock file
+            return self._build_and_load_without_lock(e)
+        try:
             # Another process may have built the artifact while we waited.
             cached = self.try_load()
             if cached is not None:
                 return cached
 
-            if os.environ.get("FLASHINFER_DISABLE_JIT"):
-                raise MissingJITCacheError(
-                    "JIT compilation is disabled via FLASHINFER_DISABLE_JIT "
-                    "environment variable, but the required module is not "
-                    "found in the JIT cache. Please add the missing module "
-                    "to the JIT cache build configuration.",
-                    spec=self,
-                )
-
             self._timed_build()
             return self.load()
+        finally:
+            lock.release()
+
+    def _build_and_load_without_lock(self, error: OSError) -> Any:
+        """Called when the build lock cannot be taken, e.g. a read-only JIT dir."""
+        raise error
 
     def _timed_build(self) -> None:
         started = time.perf_counter()

@@ -100,7 +100,7 @@ def test_token_back_chunks_fit_registered_stages(kind, hidden, mode, depth):
 
 
 @pytest.mark.arch_rubin
-@pytest.mark.gpu_2
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2, architecture=107)
 @pytest.mark.parametrize(
     "kind,hidden,depths,mode",
     [

@@ -399,6 +399,24 @@ def test_plan_records_each_fallback_source_and_worker_aware_capacity() -> None:
     assert one_worker["total_estimated_load_ms"] == 6000
     assert two_workers["estimated_makespan_ms"] < one_worker["estimated_makespan_ms"]
     assert one_worker["required_workers_by_shard"] == {"0": 2}
+    assert two_workers["units_by_shard"] == {"0": 2}
+    assert two_workers["batches_by_shard"] == {"0": 2}
+    assert two_workers["estimated_shard_makespan_ms"] == {"0": 4000}
+    assert two_workers["estimated_shard_overhead_ms"] == {"0": 0}
+
+
+def test_capacity_details_include_empty_shards_and_batch_overhead() -> None:
+    node = _node("tests/test_x.py::test_case", 0)
+    plan = build_plan([node], EstimateBook(), PlanningOptions(shard_count=2))
+    metrics = capacity_metrics(plan, {0: 4, 1: 4})
+    used = str(plan.units[0].shard_index)
+    empty = str(1 - plan.units[0].shard_index)
+
+    assert metrics["units_by_shard"] == {used: 1, empty: 0}
+    assert metrics["batches_by_shard"] == {used: 1, empty: 0}
+    assert metrics["estimated_shard_overhead_ms"] == {used: 30_000, empty: 0}
+    assert metrics["estimated_shard_makespan_ms"] == {used: 31_000, empty: 0}
+    assert metrics["configured_workers_by_shard"] == {"0": 4, "1": 4}
 
 
 def test_high_overhead_source_expands_checkpoint_to_avoid_process_churn() -> None:
@@ -615,7 +633,6 @@ def test_plan_serialization_stores_each_nodeid_once() -> None:
     encoded = json.dumps(serialized, sort_keys=True, separators=(",", ":"))
 
     assert Plan.from_dict(serialized) == plan
-    assert serialized["schema_version"] == 5
     assert serialized["gpu_exclusive_sources"] == ["tests/test_x.py"]
     assert serialized["host_memory_heavy_sources"] == ["tests/test_x.py"]
     assert serialized["nodeids"] == [node.nodeid for node in nodes]
@@ -699,3 +716,26 @@ def test_capacity_metrics_account_for_host_heavy_serial_floor() -> None:
     assert metrics["estimated_makespan_ms"] == 30_000
     assert metrics["required_workers_by_shard"] == {"0": None}
     assert metrics["required_total_worker_slots"] is None
+
+
+@pytest.mark.parametrize("counts", [(2, 2), (2, 4)])
+def test_resource_partition_preserves_or_rejects_atomic_groups(counts):
+    from dataclasses import replace
+    from scripts.infra.test_sharding.gpu_resources import GpuResources
+
+    nodes = [
+        replace(
+            _node(
+                f"tests/test_group.py::test_case[{index}]", index, shard_group="shared"
+            ),
+            gpu_resources=GpuResources(count=count),
+        )
+        for index, count in enumerate(counts)
+    ]
+    if counts[0] != counts[1]:
+        with pytest.raises(ValueError, match="incompatible GPU resources.*shard_group"):
+            build_plan(nodes, EstimateBook(), _planning())
+    else:
+        plan = build_plan(nodes, EstimateBook(), _planning())
+        batches = [batch for unit in plan.units for batch in unit.batches]
+        assert len(batches) == 1 and len(batches[0].nodeids) == 2

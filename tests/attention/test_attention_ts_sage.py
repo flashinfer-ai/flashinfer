@@ -23,25 +23,29 @@ import warnings
 import pytest
 import torch
 
+# Version strings are unreliable (internal builds report 0.x), so detect the
+# task-scheduling API the PrimTS kernels need instead.
 pytest.importorskip(
-    "cutlass",
-    minversion="4.7.0",
+    "cutlass.experimental.task_scheduling",
     reason="PrimTS attention tests require nvidia-cutlass-dsl>=4.7.0",
 )
 
 from flashinfer.attention.prims_ts import (
+    AttentionTuning,
     BlockSparseTSWrapper,
     SageAttentionConfig,
     SageAttentionParams,
     block_sparse_attention,
 )
-from flashinfer.attention.prims_ts._block_sparse import config as sparse_config
-from flashinfer.attention.prims_ts.sage.config import validate_sage_recipe
-from flashinfer.attention.prims_ts.kernels.fmha_decode.fmha_decode_constants import (
-    E4M3_MAX,
-    SOFTMAX_RESCALE_THRESHOLD_LOG2,
+from flashinfer.attention.prims_ts.common.tuning import (
+    DEFAULT_SOFTMAX_RESCALE_THRESHOLD_LOG2,
 )
-from flashinfer.attention.prims_ts.sage.layout import _SageQSection
+from flashinfer.attention.prims_ts.variants.block_sparse import config as sparse_config
+from flashinfer.attention.prims_ts.variants.sage.config import validate_sage_recipe
+from flashinfer.attention.prims_ts.variants.decode.kernel.device.constants import (
+    E4M3_MAX,
+)
+from flashinfer.attention.prims_ts.variants.sage.layout import SageQSection
 
 from tests.attention.test_attention_ts_block_sparse import (
     _HEAD_DIM,
@@ -86,7 +90,7 @@ class _SageCase:
     qk_dtype: torch.dtype = _FP8
     out_dtype: torch.dtype = torch.bfloat16
     sage: SageAttentionConfig = SageAttentionConfig()
-    softmax_rescale_threshold_log2: float = SOFTMAX_RESCALE_THRESHOLD_LOG2
+    softmax_rescale_threshold_log2: float = DEFAULT_SOFTMAX_RESCALE_THRESHOLD_LOG2
     mask_type: str = "dense"
     persistent: bool = False
     # "dense" plans use_block_sparse=False; "exact" and "proxy" route blocks.
@@ -163,11 +167,11 @@ _DENSE_CASES = (
         sage=SageAttentionConfig(q_block_size=4, k_block_size=1),
         persistent=True,
     ),
-    # A zero threshold keeps exact KV256 anchors and P at the full E4M3 range.
+    # An explicit threshold of 8 binades exercises maximum E4M3 deferred anchors.
     _SageCase(
-        "kv256_fp8_k16_exact_anchors_persistent",
+        "kv256_fp8_k16_deferred_anchors_persistent",
         **_KV256,
-        softmax_rescale_threshold_log2=0.0,
+        softmax_rescale_threshold_log2=8.0,
         persistent=True,
     ),
     # Two Q heads per KV head and 32-token Q blocks keep the Q64 tile, which
@@ -376,8 +380,8 @@ def _plan(case: _SageCase, *, max_blocks_per_row: int | None = None):
             use_proxy_routes=case.routes == "proxy",
             share_pattern_across_kv_heads=case.share_pattern_across_kv_heads,
         )
-    select_scheduler = sparse_config._select_block_sparse_scheduler
-    sparse_config._resolve_block_sparse_launch_spec.cache_clear()
+    select_scheduler = sparse_config.select_block_sparse_scheduler
+    sparse_config.resolve_block_sparse_launch_spec.cache_clear()
     try:
         with pytest.MonkeyPatch.context() as monkeypatch:
             if case.persistent:
@@ -385,7 +389,7 @@ def _plan(case: _SageCase, *, max_blocks_per_row: int | None = None):
                 # persistent scheduler; keep its Q tile and force the choice.
                 monkeypatch.setattr(
                     sparse_config,
-                    "_select_block_sparse_scheduler",
+                    "select_block_sparse_scheduler",
                     lambda **kwargs: (select_scheduler(**kwargs)[0], True),
                 )
             wrapper.plan(
@@ -409,8 +413,8 @@ def _plan(case: _SageCase, *, max_blocks_per_row: int | None = None):
                 **route_kwargs,
             )
     finally:
-        sparse_config._resolve_block_sparse_launch_spec.cache_clear()
-    policy = dict(wrapper._policy)
+        sparse_config.resolve_block_sparse_launch_spec.cache_clear()
+    policy = dict(wrapper.policy)
     assert policy["tile_size_q"] == (64 if case.kv_tile == 256 else 128)
     assert policy["tile_size_kv"] == case.kv_tile
     assert policy["scheduler"] == ("persistent" if case.persistent else "static")
@@ -653,7 +657,7 @@ def test_sage_matches_dequantized_reference(case: _SageCase) -> None:
             # and a ragged last Q tile; 4-token K and 16-token Q blocks with a
             # V mean; Q128 tiles of eight Q heads per KV head.
             "kv256_fp8_k1_one_shot",
-            "kv256_fp8_k16_exact_anchors_persistent",
+            "kv256_fp8_k16_deferred_anchors_persistent",
             "kv256_fp8_k16_q2_two_heads_ragged",
             "kv256_int8_k4_q16_mean_causal_persistent",
             "q128_int8_k1_q4_persistent",
@@ -681,7 +685,7 @@ def test_prepared_sage_scales_match_flat_scales(case: _SageCase) -> None:
     )
     wrapper.run(q, k, v, sage=params, **_routing(case, patterns, summaries, valid))
     torch.cuda.synchronize()
-    state = wrapper._plan_state
+    state = wrapper.plan_state
     layout = state.sage_scales_layout
     assert layout.q_rows.tiles > 1
     expected = reference_sage_scales(
@@ -779,6 +783,15 @@ def test_int8_qk_plans_only_on_sm100(monkeypatch: pytest.MonkeyPatch) -> None:
             id="rescale-threshold-above-8",
         ),
         pytest.param(
+            {
+                "softmax_rescale_threshold_log2": 1.0,
+                "tuning": AttentionTuning(softmax_rescale_threshold_log2=1.0),
+            },
+            ValueError,
+            "not both",
+            id="both-tuning-and-legacy-threshold",
+        ),
+        pytest.param(
             {"q_block_size": 8, "kv_block_size": 8},
             ValueError,
             "Keeps profile",
@@ -819,7 +832,7 @@ def test_sage_q_rows_round_trip(heads_interleaved: bool) -> None:
     decode that tile and row back.
     """
 
-    rows = _SageQSection(
+    rows = SageQSection(
         seq_len_q=300,
         q_block_size=2,
         heads_q_per_kv=4,
@@ -845,7 +858,7 @@ def test_sage_q_rows_pad_grouped_tiles() -> None:
     finite, and the next tile starts 128 words later.
     """
 
-    rows = _SageQSection(
+    rows = SageQSection(
         seq_len_q=40,
         q_block_size=1,
         heads_q_per_kv=7,
@@ -937,7 +950,7 @@ def _sage_decode_config(
 
     import cutlass
 
-    from flashinfer.attention.prims_ts.kernels.fmha_decode.fmha_decode_config import (
+    from flashinfer.attention.prims_ts.variants.decode.kernel.selection import (
         make_decode_config,
     )
 
@@ -1001,7 +1014,7 @@ def test_sage_decode_config_rejects_unsupported_launches(
 def _mixed_proxy_config():
     """A block-sparse proxy plan with 16-token K scales and 4-token summary scales."""
 
-    spec = sparse_config._resolve_block_sparse_launch_spec(
+    spec = sparse_config.resolve_block_sparse_launch_spec(
         device_index=0,
         batch_size=1,
         seq_len_q=128,
@@ -1025,7 +1038,7 @@ def _mixed_proxy_config():
         v_dtype_key="float8_e4m3fn",
         sage=SageAttentionConfig(k_block_size=16, k_summary_block_size=4),
     )
-    return sparse_config._make_block_sparse_config(spec.compile_key)
+    return sparse_config.make_block_sparse_config(spec.compile_key)
 
 
 @_REQUIRES_PRIMTS_GPU
@@ -1043,7 +1056,7 @@ def _mixed_proxy_config():
 def test_sage_schedule_passes_strict_validation(make_config) -> None:
     """The scale resources appear in the resource dependency graph."""
 
-    from flashinfer.attention.prims_ts.kernels.fmha_decode.fmha_decode_kernel import (
+    from flashinfer.attention.prims_ts.variants.decode.kernel.kernel import (
         build_decode_task_manager,
     )
 
