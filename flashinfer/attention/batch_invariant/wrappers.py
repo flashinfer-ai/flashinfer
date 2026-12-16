@@ -2577,6 +2577,10 @@ class AutoBatchInvariantAttention:
         )
 
     def plan(self, **kw) -> None:
+        if kw.get("keep_format") and self._planned:
+            # fast_decode_plan keeps the last plan's KV format but names no scale mode: keep that plan's class too
+            self.delegate.plan(**kw)
+            return
         masked = (
             kw.get("custom_mask") is not None
             or kw.get("packed_custom_mask") is not None
@@ -2596,8 +2600,9 @@ class AutoBatchInvariantAttention:
                 f"({'FlashInfer' if keep else 'cuDNN'}'s, for this KV format and head dim)",
                 "one KV format and head dim per use_cuda_graph=True wrapper",
             )
-        self.delegate = delegate
+        # the active delegate changes only once its plan succeeds: a refused plan leaves the last good plan in force
         delegate.plan(**kw)
+        self.delegate = delegate
         self._planned = True
 
     def workspace_bytes(

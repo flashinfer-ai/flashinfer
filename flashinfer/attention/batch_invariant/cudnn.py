@@ -444,12 +444,6 @@ class CudnnBatchInvariantAttention:
             )
         if jit_args is not None:
             raise unsupported(CLASS, "jit_args", "no JIT customisation")
-        if kind == "ragged" and kv_layout == "HND":
-            raise unsupported(
-                CLASS,
-                'kv_layout "HND" on the ragged wrapper',
-                'token-major ragged K / V ("NHD")',
-            )
         if kv_layout not in ("NHD", "HND"):
             raise unsupported(CLASS, f"kv_layout {kv_layout!r}", '"NHD" or "HND"')
         self.device = float_workspace_buffer.device
@@ -565,7 +559,11 @@ class CudnnBatchInvariantAttention:
         kv_data_type=None,
     ) -> int:
         """Refuses what ``plan()`` refuses. cuDNN sizes its workspace per graph at the first ``run()``; a smaller float
-        workspace is supplemented internally, so the size is 0."""
+        workspace is supplemented internally, so the size is 0. A low-bit cache is sized with a bf16 query (the call names
+        no query dtype)."""
+        kv_dt = (
+            None if kv_data_type is None else self._dtype(kv_data_type, "kv_data_type")
+        )
         self.plan(
             qo_indptr=qo_indptr,
             kv_indptr=kv_indptr,
@@ -580,8 +578,8 @@ class CudnnBatchInvariantAttention:
             window_left=window_left,
             logits_soft_cap=None,
             pos_encoding_mode=None,
-            q_data_type=None if kv_data_type in _FP8_KV else kv_data_type,
-            kv_data_type=kv_data_type,
+            q_data_type=None if kv_dt in _FP8_KV + _NVFP4_KV else kv_dt,
+            kv_data_type=kv_dt,
             o_data_type=None,
             sm_scale=None,
             q_len_per_req=q_len_per_req,
@@ -766,6 +764,12 @@ class CudnnBatchInvariantAttention:
         masked = custom_mask is not None or packed_custom_mask is not None
         if kv_fmt != "half":
             self._check_low_bit(kv_fmt, D, masked, bool(v_sf_swizzled), page_size)
+        if kv_fmt in _SCALED_FMTS and self.kind == "ragged" and self.kv_layout == "HND":
+            raise unsupported(
+                CLASS,
+                'a KV cache with scale tensors on the ragged wrapper with kv_layout "HND"',
+                'token-major ragged K / V ("NHD") for NVFP4 and per-(token, KV head) scales',
+            )
         elif v_sf_swizzled:
             raise unsupported(
                 CLASS,
@@ -1072,7 +1076,9 @@ class CudnnBatchInvariantAttention:
         if table is not None:
             src, valid, Bc_, Pmax = table
             t = torch.zeros(Bc_, Pmax, dtype=torch.int32, device=dev)
-            if B:
+            if (
+                B and int(kv_host[-1]) > 0
+            ):  # an all-empty batch references no page: the table stays zero
                 t[:B] = torch.where(valid, kv_indices.to(dev, torch.int64)[src], 0).to(
                     torch.int32
                 )
@@ -1164,7 +1170,11 @@ class CudnnBatchInvariantAttention:
                     "a custom mask over requests of one query length (cuDNN-FE serves key_mask over dense queries)",
                 )
             fixed["Sq"] = int(q_lens[0]) if B else 1
-        if self._fixed is None:
+        # Everything that can fail is checked and built before the first copy into the captured tables, and a first plan
+        # fixes the geometry only once it succeeds: a refused plan leaves what the captured launch reads as it was.
+        f = self._fixed
+        first = f is None
+        if first:
             Pmax = max(caps["pages"], 1)
             if self.kind == "decode" or mask is not None:
                 Bc, Sq, rows, dense = B, fixed["Sq"], B * fixed["Sq"], True
@@ -1182,7 +1192,7 @@ class CudnnBatchInvariantAttention:
                 g["key_mask"] = torch.zeros(
                     Bc, 1, Sq, -(-Pmax * fixed["page"] // 128) * 4, **i32
                 )
-            self._fixed = dict(
+            f = dict(
                 fixed,
                 Bc=Bc,
                 Sq=Sq,
@@ -1196,7 +1206,6 @@ class CudnnBatchInvariantAttention:
                 row_valid=torch.zeros(rows, dtype=torch.bool, device=dev),
                 max_page=max_page,
             )
-        f = self._fixed
         for name in fixed:
             if fixed[name] != f[name]:
                 raise unsupported(
@@ -1219,35 +1228,42 @@ class CudnnBatchInvariantAttention:
             )
         g = f["dev"]
         nb = dict(non_blocking=True)
-        g["seq_q"].view(-1).copy_(torch.where(null, 0, q_lens).to(torch.int32), **nb)
-        g["seq_kv"].view(-1).copy_(kv_lens.to(torch.int32), **nb)
-        g["q_off"].view(-1).copy_(qo_host, **nb)
+        key_words = (
+            _key_mask_words(
+                mask[0], mask[1], q_lens, kv_lens, f["Bc"], f["Sq"], f["Skv"], dev
+            )
+            if mask is not None
+            else None
+        )
         spans = kv_host[1:] - kv_host[:-1]
         n = int(kv_host[-1])
-        table = g["table"].view(B, f["Pmax"])
-        if n == 0 or B == 0:
-            table.zero_()
-        else:
+        new_table = None
+        if n and B:
             start = kv_host[:-1].to(dev, **nb)
             width = spans.to(dev, **nb)
             src = (start[:, None] + f["cols"][None, :]).clamp_(0, n - 1)
             idx = kv_indices.to(dev)[:n]
-            table.copy_(
-                torch.where(f["cols"][None, :] < width[:, None], idx[src], 0).to(
-                    torch.int32
-                )
-            )
+            new_table = torch.where(
+                f["cols"][None, :] < width[:, None], idx[src], 0
+            ).to(torch.int32)
         rows_null = torch.zeros(f["rows"], dtype=torch.bool)
         for i in torch.nonzero(null).flatten().tolist():
             rows_null[int(qo_host[i]) : int(qo_host[i + 1])] = True
-        if mask is not None:
-            g["key_mask"].copy_(
-                _key_mask_words(
-                    mask[0], mask[1], q_lens, kv_lens, f["Bc"], f["Sq"], f["Skv"], dev
-                )
-            )
+        # publish
+        g["seq_q"].view(-1).copy_(torch.where(null, 0, q_lens).to(torch.int32), **nb)
+        g["seq_kv"].view(-1).copy_(kv_lens.to(torch.int32), **nb)
+        g["q_off"].view(-1).copy_(qo_host, **nb)
+        table = g["table"].view(B, f["Pmax"])
+        if new_table is None:
+            table.zero_()
+        else:
+            table.copy_(new_table)
+        if key_words is not None:
+            g["key_mask"].copy_(key_words)
         f["null_mask"].copy_(rows_null, **nb)
         f["row_valid"].copy_(torch.arange(f["rows"]) < total, **nb)
+        if first:
+            self._fixed = f
         self._planned = dict(
             {k: f[k] for k in fixed},
             Bc=f["Bc"],
@@ -1421,6 +1437,9 @@ class CudnnBatchInvariantAttention:
                     f"sinks {err}",
                     f"a contiguous fp32 ({Hq},) tensor on {q.device}",
                 )
+        if self.kind == "ragged" and self.kv_layout == "HND" and k.dim() == 3:
+            # head-major ragged K / V ([Hkv, tokens, D]) are copied token-major: the graph declares ragged offsets over tokens
+            k, v = (x.transpose(0, 1).contiguous() for x in (k, v))
         self._check_kv(p, k, v)
         sf = tuple(kv_cache_sf) if fmt in _SCALED_FMTS else ()
         if fmt == "nvfp4":

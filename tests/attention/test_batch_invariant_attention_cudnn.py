@@ -161,10 +161,12 @@ def _run(
     )
     if kind == "ragged":
         w = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(
-            _ws(), "NHD", backend="auto", batch_invariant=True
+            _ws(), layout, backend="auto", batch_invariant=True
         )
         k = torch.cat([reqs[r][1][:kv] for r, _, kv in segments])
         v = torch.cat([reqs[r][2][:kv] for r, _, kv in segments])
+        if layout == "HND":  # head-major ragged K / V: [Hkv, tokens, D]
+            k, v = (x.transpose(0, 1).contiguous() for x in (k, v))
         kv_indptr = torch.tensor(
             [0] + list(torch.tensor([kv for *_, kv in segments]).cumsum(0)),
             dtype=torch.int32,
@@ -1816,6 +1818,227 @@ def test_auto_d256_low_bit_kv_plans_on_flashinfer_class(fmt, real_routing, monke
     _assert_same(
         reference, _run("prefill", reqs, full, d, dtype, **sc), "FlashInfer's class"
     )
+
+
+def test_ragged_hnd_matches_nhd():
+    """The ragged wrapper with head-major K / V (``kv_layout="HND"``) stores the bits of the token-major layout."""
+    d, dtype = 128, torch.bfloat16
+    reqs = _problem(d, dtype)
+    full = _full(LENGTHS)
+    _assert_same(
+        _run("ragged", reqs, full, d, dtype),
+        _run("ragged", reqs, full, d, dtype, layout="HND"),
+        "ragged HND",
+    )
+
+
+def test_all_empty_decode_batch():
+    """A decode batch whose requests have no keys (``indptr=[0, 0]``, no page indices) runs: zero output, LSE -inf."""
+    d, dtype = 128, torch.bfloat16
+    cache, perm, q = _graph_pool(d, dtype, 2)
+    w = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+        _ws(), "NHD", backend="auto", batch_invariant=True
+    )
+    i32 = dict(dtype=torch.int32, device="cuda")
+    w.plan(
+        torch.zeros(3, **i32),
+        torch.zeros(0, **i32),
+        torch.zeros(2, **i32),
+        H_Q,
+        H_KV,
+        d,
+        _GRAPH_PAGE,
+        q_data_type=dtype,
+    )
+    out, lse = w.run(q, cache, return_lse=True)
+    torch.cuda.synchronize()
+    assert bool((out == 0).all()) and bool(torch.isneginf(lse).all())
+
+
+@pytest.mark.parametrize("kv_dtype", [torch.uint8, "float8_e4m3fn"])
+def test_low_bit_workspace_sizing_names_a_half_query(kv_dtype):
+    """The wrappers' workspace query over a low-bit cache (an NVFP4 uint8 cache, an fp8 dtype string) sizes with a half
+    query: it accepts what plan() accepts."""
+    cc = torch.cuda.get_device_capability()
+    if cc not in _LOW_BIT or not cudnn_class.sm100_nvfp4_kv(cc):
+        pytest.skip("cuDNN's class takes NVFP4 and fp8 KV caches here")
+    i32 = dict(dtype=torch.int32, device="cuda")
+    w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+        _ws(), "NHD", backend="auto", batch_invariant=True
+    )
+    size, _ = w.workspace_size(
+        torch.tensor([0, 4], **i32),
+        torch.tensor([0, 1], **i32),
+        torch.tensor([0], **i32),
+        torch.tensor([4], **i32),
+        H_Q,
+        H_KV,
+        128,
+        16,
+        causal=True,
+        q_data_type=torch.bfloat16,
+        kv_data_type=kv_dtype,
+    )
+    assert size == 0
+
+
+def _graph_masked_prefill(B, width, d, dtype):
+    i32 = dict(dtype=torch.int32, device="cuda")
+    return flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+        _ws(),
+        "NHD",
+        use_cuda_graph=True,
+        qo_indptr_buf=torch.zeros(B + 1, **i32),
+        paged_kv_indptr_buf=torch.zeros(B + 1, **i32),
+        paged_kv_indices_buf=torch.zeros(_GRAPH_POOL, **i32),
+        paged_kv_last_page_len_buf=torch.zeros(B, **i32),
+        custom_mask_buf=torch.zeros(B * width * 4096, dtype=torch.uint8, device="cuda"),
+        mask_indptr_buf=torch.zeros(B + 1, **i32),
+        backend="auto",
+        batch_invariant=True,
+    )
+
+
+def test_auto_refused_graph_masked_replan_keeps_the_captured_plan(real_routing):
+    """Under the shipped ``auto`` routing, a masked replan of a captured prefill that is refused (a short mask) over a new
+    page table leaves the captured page table and mask as the last plan left them: the next replay has that plan's
+    bits, and a correct replan then takes effect."""
+    if (
+        torch.cuda.get_device_capability() not in _SM100_SM103
+        or not cudnn_class.sm100_key_mask()
+    ):
+        pytest.skip("cuDNN-FE's key_mask on SM100 / SM103")
+    d, dtype, width, kv_lens = 128, torch.bfloat16, 4, [300]
+    cache, perm, q = _graph_pool(d, dtype, width)
+    w = _graph_masked_prefill(1, width, d, dtype)
+    qo = torch.tensor([0, width], dtype=torch.int32, device="cuda")
+    masks = _tree_masks(width, kv_lens, seed=1)
+    flat = torch.cat([m.flatten() for m in masks]).cuda()
+    w.plan(
+        qo,
+        *_graph_tables(kv_lens, perm),
+        H_Q,
+        H_KV,
+        d,
+        _GRAPH_PAGE,
+        q_data_type=dtype,
+        custom_mask=flat,
+    )
+    out = torch.empty_like(q)
+    graph = _capture(lambda: w.run(q, cache, out=out))
+    graph.replay()
+    torch.cuda.synchronize()
+    good = out.clone()
+    moved = perm.roll(7)
+    with pytest.raises(BatchInvariantUnsupportedError):
+        w.plan(
+            qo,
+            *_graph_tables(kv_lens, moved),
+            H_Q,
+            H_KV,
+            d,
+            _GRAPH_PAGE,
+            q_data_type=dtype,
+            custom_mask=flat[:-1],
+        )
+    out.fill_(3.0)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(out.view(torch.int16), good.view(torch.int16))
+    w.plan(
+        qo,
+        *_graph_tables(kv_lens, moved),
+        H_Q,
+        H_KV,
+        d,
+        _GRAPH_PAGE,
+        q_data_type=dtype,
+        custom_mask=flat,
+    )
+    graph.replay()
+    torch.cuda.synchronize()
+    ref, _ = _masked_prefill(
+        q, cache, moved, width, kv_lens, d, dtype, custom_mask=flat
+    )
+    assert torch.equal(out.view(torch.int16), ref.view(torch.int16))
+
+
+def test_auto_refused_plan_keeps_the_last_good_plan(real_routing, monkeypatch):
+    """SM100 / SM103 under ``auto``: a plan refused on FlashInfer's class after a plan on cuDNN's leaves cuDNN's plan
+    active; the next run has that plan's bits."""
+    from flashinfer.attention.batch_invariant import wrappers
+
+    _skip_unless_auto_fallback()
+    d, dtype = 128, torch.bfloat16
+    reqs = _problem(d, dtype)
+    segments = _full(LENGTHS)
+    ref = _run("prefill", reqs, segments, d, dtype)
+    pools, indptr, indices, last = _paged(reqs, segments, 16, "NHD", d, dtype)
+    q = torch.cat([reqs[r][0][lo:kv] for r, lo, kv in segments])
+    qo = torch.tensor(
+        [0] + list(torch.tensor([kv - lo for _, lo, kv in segments]).cumsum(0)),
+        dtype=torch.int32,
+        device="cuda",
+    )
+    w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+        _ws(), "NHD", backend="auto", batch_invariant=True
+    )
+    w.plan(qo, indptr, indices, last, H_Q, H_KV, d, 16, causal=True, q_data_type=dtype)
+
+    def refused(self, **kw):
+        raise BatchInvariantUnsupportedError("refused (injected)")
+
+    monkeypatch.setattr(wrappers.BatchInvariantAttention, "plan", refused)
+    with pytest.raises(BatchInvariantUnsupportedError, match="injected"):
+        w.plan(
+            qo,
+            indptr,
+            indices,
+            last,
+            H_Q,
+            H_KV,
+            256,
+            16,
+            causal=True,
+            q_data_type=dtype,
+            kv_data_type=torch.uint8,
+        )
+    assert isinstance(
+        w._batch_invariant.delegate, cudnn_class.CudnnBatchInvariantAttention
+    )
+    out, lse = w.run(q, pools, return_lse=True)
+    _assert_same(ref, _rows(segments, out, lse), "after a refused plan")
+
+
+def test_auto_fast_decode_replan_keeps_the_d256_token_head_class(real_routing):
+    """SM100 / SM103 under ``auto``: fast_decode_plan after a D256 per-(token, KV head) fp8 plan keeps the planned scale
+    mode and FlashInfer's class (it names no scale mode); its bits are an eager plan's with ``use_token_head_sf=True``."""
+    from flashinfer.attention.batch_invariant import wrappers
+
+    _skip_unless_auto_fallback()
+    d, dtype, kv_dtype = 256, torch.bfloat16, torch.float8_e4m3fn
+    reqs, _ = _th_problem(d, dtype, kv_dtype)
+    tail = [(r, n - 1, n) for r, n in enumerate(LENGTHS)]
+    ref = _run("decode", reqs, tail, d, dtype)
+    pools, indptr, indices, last = _paged(reqs, tail, 16, "NHD", d, dtype, (1, 2, 3, 4))
+    q = torch.cat([reqs[r][0][lo:kv] for r, lo, kv in tail])
+    w = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+        _ws(), "NHD", backend="auto", batch_invariant=True
+    )
+    opts = dict(data_type=kv_dtype, q_data_type=dtype)
+    args = (indptr, indices, last, H_Q, H_KV, d, 16)
+    w.plan(*args, **opts, use_token_head_sf=True)
+    flashinfer.decode.fast_decode_plan(
+        w,
+        *args,
+        fixed_split_size=-1,
+        disable_split_kv=False,
+        global_override_indptr_cpu=indptr.cpu(),
+        **opts,
+    )
+    assert isinstance(w._batch_invariant.delegate, wrappers.BatchInvariantAttention)
+    out, lse = w.run(q, pools[:2], return_lse=True, kv_cache_sf=pools[2:])
+    _assert_same(ref, _rows(tail, out, lse), "fast replan")
 
 
 def _fe_forward(req, d, dtype):
