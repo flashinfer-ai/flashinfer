@@ -8,6 +8,7 @@ import torch
 
 from ....autotuner import DynamicTensorSpec, TuningConfig, is_in_profile_measurement
 from ....tllm_utils import delay_kernel
+from ....utils import resolve_enable_pdl
 from ...api import (
     ClampedReLU2,
     ColonelsBf16Config,
@@ -70,6 +71,7 @@ class ColonelsRunner(MoERunner):
             self.device = torch.device("cuda", torch.cuda.current_device())
         major, minor = torch.cuda.get_device_capability(self.device)
         self.arch = major * 10 + minor
+        self._enable_pdl = resolve_enable_pdl(config.execution.enable_pdl, self.device)
         self.kind = activation_kind(config.activation)
         routing = config.routing
         self.local_experts = config.experts.local_num_experts or routing.num_experts
@@ -195,7 +197,11 @@ class ColonelsRunner(MoERunner):
         return self._accepted_shapes[key]
 
     def _cache_key_extras(self):
-        return super()._cache_key_extras() + (self.arch, tuple(self.tactics))
+        return super()._cache_key_extras() + (
+            self.arch,
+            tuple(self.tactics),
+            self._enable_pdl,
+        )
 
     def _input_cache_key_extras(self, inputs):
         # Profiles preserve dtype even when top_k == num_experts makes shapes identical.
@@ -422,19 +428,27 @@ class ColonelsRunner(MoERunner):
         if is_in_profile_measurement() and torch.cuda.is_current_stream_capturing():
             # We run routing and output zero on 2 streams
             # in profiling this is captured into a graph
-            # and graph with two nodes start slower leading 
+            # and graph with two nodes start slower leading
             # to bad choices in autotuning
             delay_kernel(0)
         gemv = tactic.variant == "bf16_gemv"
+        # Keep the FP8 scale transpose and output clear out of the sort -> GEMM chain.
+        xs, s1, s2 = self._launch_scales(xs, s1, s2)
         clear = None
-        if tactic.variant.startswith("bf16_sm100"):
+        if not gemv and (self.arch == 103 or self._enable_pdl):
             clear = self.runtime.prepare_output_clear(out, routes, weights, routing_aux)
         if routes.dtype == torch.int32:
             ids, weights = self._routes(routes, weights, routing_aux)
             routing = (
                 (ids, self._gemv_experts, self._gemv_count)
                 if gemv
-                else workspace.sort(ids, weights, self.total_experts, tactic.block_m)
+                else workspace.sort(
+                    ids,
+                    weights,
+                    self.total_experts,
+                    tactic.block_m,
+                    enable_pdl=self._enable_pdl,
+                )
             )
         else:
             routing = workspace.route(
@@ -445,7 +459,6 @@ class ColonelsRunner(MoERunner):
                 scale=self._route_scale,
                 enable_pdl=self.config.execution.enable_pdl,
             )
-        xs, s1, s2 = self._launch_scales(xs, s1, s2)
         scratch = None
         if "gmem" in tactic.variant:
             # Keep scratch launch-local so the allocator can reuse it across
@@ -464,7 +477,7 @@ class ColonelsRunner(MoERunner):
             out,
             scratch=scratch,
             output_clear=clear,
-            enable_pdl=self.config.execution.enable_pdl,
+            enable_pdl=self._enable_pdl,
             x_scale=xs,
             w1_scale=s1,
             w2_scale=s2,

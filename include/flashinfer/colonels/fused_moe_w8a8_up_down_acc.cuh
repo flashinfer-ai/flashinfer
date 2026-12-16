@@ -76,11 +76,10 @@ __launch_bounds__(WN * 32 + PRODUCER_THREADS, 1, 1) void fused_moe_w8a8_wgmma_up
     float scaling_factor) {
   // Hopper kernels share a fatbin with Blackwell kernels.
 #if IS_SM90A
+  cudaTriggerProgrammaticLaunchCompletion();
   constexpr int CONSUMER_THREADS = WN * 32;
   constexpr int WARPGROUPS = WN / 4;
   const int32_t warpM = blockIdx.y + blockIdx.z * gridDim.y;
-  if (warpM >= num_tokens_post_padded[0] / BM) return;
-  const int exp_idx = expert_ids[warpM];
 
   // TODO should not be hardcoded
   constexpr int block_shape[2] = {128, 128};
@@ -151,6 +150,10 @@ __launch_bounds__(WN * 32 + PRODUCER_THREADS, 1, 1) void fused_moe_w8a8_wgmma_up
     }
   }
   __syncthreads();
+
+  if (warpM >= wait_for_routing(num_tokens_post_padded) / BM) return;
+  const int exp_idx = expert_ids[warpM];
+
   auto consumer_sync = [&]() { asm volatile("bar.sync 0, %0;\n" ::"n"(CONSUMER_THREADS)); };
 
   const int n_stages_up = K / block_shape[0];
@@ -569,7 +572,7 @@ bool launch_fused_moe_kernel_up_down_acc_impl(
     const fp8* x, const float* x_scale, fp8* w, const float* w_scale, fp8* w2,
     const float* w2_scale, __nv_bfloat16* out, const int* sorted_token_ids, const int* expert_ids,
     const int* num_tokens_post_padded, const float* topk_weights, const int top_k, int M, int N,
-    int K, int num_experts, int sorted_num, int block_m, float scaling_factor,
+    int K, int num_experts, int sorted_num, int block_m, float scaling_factor, bool enable_pdl,
     cudaStream_t stream) {
   constexpr int BK = 128;
   constexpr int PRODUCER_THREADS = 128;
@@ -604,9 +607,9 @@ bool launch_fused_moe_kernel_up_down_acc_impl(
     cudaDeviceGetAttribute(&max_smem_real, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
     assert(max_smem_real == SM90_MAX_SMEM);
 
-    gpuErrchk(cudaFuncSetAttribute(
-        fused_moe_w8a8_wgmma_up_down_acc_kernel<BM, BK, BN, WN, STAGES, PRODUCER_THREADS, DB_STORE>,
-        cudaFuncAttributeMaxDynamicSharedMemorySize, sMemSize));
+    auto kernel =
+        fused_moe_w8a8_wgmma_up_down_acc_kernel<BM, BK, BN, WN, STAGES, PRODUCER_THREADS, DB_STORE>;
+    gpuErrchk(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, sMemSize));
 
     constexpr int TILES_UP = BN * WN / 256;
     constexpr int TILES_DOWN = BN * WN / 256;
@@ -660,11 +663,12 @@ bool launch_fused_moe_kernel_up_down_acc_impl(
           CUtensorMapFloatOOBfill::CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
     }
 
-    fused_moe_w8a8_wgmma_up_down_acc_kernel<BM, BK, BN, WN, STAGES, PRODUCER_THREADS, DB_STORE>
-        <<<dimGrid, dimBlock, sMemSize, stream>>>(
-            x, x_scale, tensor_map_w, w_scale, tensor_map_w2, w2_scale, out, sorted_token_ids,
-            expert_ids, num_tokens_post_padded, topk_weights, top_k, M, N, K, scaling_factor);
-    gpuErrchk(cudaGetLastError());
+    auto attr = colonels_pdl_attribute(enable_pdl);
+    cudaLaunchConfig_t config{dimGrid, dimBlock, sMemSize, stream, &attr, 1};
+    gpuErrchk(cudaLaunchKernelEx(&config, kernel, x, x_scale, tensor_map_w, w_scale, tensor_map_w2,
+                                 w2_scale, out, sorted_token_ids, expert_ids,
+                                 num_tokens_post_padded, topk_weights, top_k, M, N, K,
+                                 scaling_factor));
     return true;
   }
   return false;
@@ -677,14 +681,15 @@ bool launch_fused_moe_kernel_up_down_acc(const fp8* x, const float* x_scale, fp8
                                          const int* expert_ids, const int* num_tokens_post_padded,
                                          const float* topk_weights, const int top_k, int M, int N,
                                          int K, int num_experts, int sorted_num, int block_m,
-                                         float scaling_factor, cudaStream_t stream) {
+                                         float scaling_factor, bool enable_pdl,
+                                         cudaStream_t stream) {
   if (K <= 0 || K % 256 || N <= 0 || N % 256 || N % (BN * WN)) return false;
   const smem_layout<STAGES, BM, 128, BN, WN, true> layout(K);
   auto launch = [&]<bool DB_STORE>() {
     return launch_fused_moe_kernel_up_down_acc_impl<BM, BN, WN, STAGES, DB_STORE>(
         x, x_scale, w, w_scale, w2, w2_scale, out, sorted_token_ids, expert_ids,
         num_tokens_post_padded, topk_weights, top_k, M, N, K, num_experts, sorted_num, block_m,
-        scaling_factor, stream);
+        scaling_factor, enable_pdl, stream);
   };
   if (layout.total <= SM90_MAX_SMEM) return launch.template operator()<true>();
   return launch.template operator()<false>();

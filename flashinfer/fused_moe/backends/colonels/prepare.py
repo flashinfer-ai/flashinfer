@@ -150,4 +150,5 @@ def prepare_activations(x):
     blocks = x.float().reshape(x.shape[0], x.shape[1] // 128, 128)
     scales = blocks.abs().amax(dim=-1).clamp_min(1e-4) / 448.0
     q = (blocks / scales.unsqueeze(-1)).clamp(-448, 448).reshape(x.shape)
-    return q.to(torch.float8_e4m3fn), scales.T.contiguous()
+    # Expose [H/128, M] as a view so the kernel can reuse token-major storage.
+    return q.to(torch.float8_e4m3fn), scales.T

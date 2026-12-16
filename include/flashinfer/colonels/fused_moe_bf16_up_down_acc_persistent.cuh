@@ -60,6 +60,7 @@ __launch_bounds__(WN * 32 + PRODUCER_THREADS, 1) void fused_moe_bf16_wgmma_up_do
     int* __restrict__ experts_done = nullptr) {
   // Hopper kernels share a fatbin with Blackwell kernels.
 #if IS_SM90A
+  cudaTriggerProgrammaticLaunchCompletion();
   using Activation = moe_activation::Traits<ACTIVATION>;
   constexpr int UP_FACTOR = Activation::GATED ? 2 : 1;
   constexpr int CONSUMER_THREADS = WN * 32;
@@ -69,24 +70,6 @@ __launch_bounds__(WN * 32 + PRODUCER_THREADS, 1) void fused_moe_bf16_wgmma_up_do
   const int persistent_stride = gridDim.y / SPLIT_K;
   const int k_chunk = blockIdx.y % SPLIT_K;
   const int32_t block_start = blockIdx.y / SPLIT_K;
-  const int total_tokens = num_tokens_post_padded[0];
-  const int total_blocks = total_tokens / BM + (total_tokens % BM != 0);
-
-  if constexpr (OVERLAPPED) {
-    // Dispatch doorbell. The overlapped fused allreduce spins on the
-    // experts_done flags from a different stream. If the allreduce
-    // grid is handed to the block scheduler first, its spinning blocks
-    // occupy every SM and this grid can never become resident.
-    // // The doorbell only shows the first block is resident. The rest must get
-    // SMs before the allreduce blocks. This holds only at equal stream
-    // priority. Do not give the allreduce stream a higher priority.
-    if (threadIdx.x == 0 && blockIdx.y == 0) {
-      cuda::atomic_ref<int, cuda::thread_scope_device> bell(*(experts_done + M * top_k * SPLIT_K));
-      bell.store(1, cuda::memory_order_relaxed);
-    }
-  }
-
-  if (block_start >= total_blocks) return;
 
   // TODO should not be hardcoded
   constexpr uint32_t S_BITS_UP = 3;
@@ -142,6 +125,26 @@ __launch_bounds__(WN * 32 + PRODUCER_THREADS, 1) void fused_moe_bf16_wgmma_up_do
   }
 
   __syncthreads();
+
+  const int total_tokens = wait_for_routing(num_tokens_post_padded);
+  const int total_blocks = total_tokens / BM + (total_tokens % BM != 0);
+
+  if constexpr (OVERLAPPED) {
+    // Dispatch doorbell. The overlapped fused allreduce spins on the
+    // experts_done flags from a different stream. If the allreduce
+    // grid is handed to the block scheduler first, its spinning blocks
+    // occupy every SM and this grid can never become resident.
+    // // The doorbell only shows the first block is resident. The rest must get
+    // SMs before the allreduce blocks. This holds only at equal stream
+    // priority. Do not give the allreduce stream a higher priority.
+    if (threadIdx.x == 0 && blockIdx.y == 0) {
+      cuda::atomic_ref<int, cuda::thread_scope_device> bell(*(experts_done + M * top_k * SPLIT_K));
+      bell.store(1, cuda::memory_order_relaxed);
+    }
+  }
+
+  if (block_start >= total_blocks) return;
+
   auto consumer_sync = [&]() { asm volatile("bar.sync 0, %0;\n" ::"n"(CONSUMER_THREADS)); };
   auto global_sync = [&]() {
     asm volatile("bar.sync 1, %0;\n" ::"n"(PRODUCER_THREADS + CONSUMER_THREADS));
@@ -658,8 +661,8 @@ bool launch_fused_moe_kernel_up_down_acc(
     const bf16* x, bf16* w, bf16* w2, bf16* out, const int* sorted_token_ids, const int* expert_ids,
     const int* num_tokens_post_padded, const float* topk_weights, const int top_k, int M, int N,
     int K, int num_experts, int sorted_num, int block_m, float scaling_factor,
-    typename moe_activation::Traits<ACTIVATION>::Params activation_params, cudaStream_t stream,
-    int* experts_done = nullptr) {
+    typename moe_activation::Traits<ACTIVATION>::Params activation_params, bool enable_pdl,
+    cudaStream_t stream, int* experts_done = nullptr) {
   constexpr int UP_FACTOR = moe_activation::Traits<ACTIVATION>::GATED ? 2 : 1;
   constexpr int BK = 64;
   constexpr int PRODUCER_THREADS = 128;
@@ -762,9 +765,11 @@ bool launch_fused_moe_kernel_up_down_acc(
           CUtensorMapFloatOOBfill::CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
     }
 
-    kernel<<<dimGrid, dimBlock, sMemSize, stream>>>(
-        x, tensor_map_w, tensor_map_w2, out, sorted_token_ids, expert_ids, num_tokens_post_padded,
-        topk_weights, top_k, M, N, K, scaling_factor, activation_params, experts_done);
+    auto attr = colonels_pdl_attribute(enable_pdl);
+    cudaLaunchConfig_t config{dimGrid, dimBlock, sMemSize, stream, &attr, 1};
+    gpuErrchk(cudaLaunchKernelEx(&config, kernel, x, tensor_map_w, tensor_map_w2, out,
+                                 sorted_token_ids, expert_ids, num_tokens_post_padded, topk_weights,
+                                 top_k, M, N, K, scaling_factor, activation_params, experts_done));
     return true;
   }
   return false;

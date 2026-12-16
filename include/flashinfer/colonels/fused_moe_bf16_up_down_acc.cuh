@@ -57,13 +57,12 @@ __launch_bounds__(WN * 32 + PRODUCER_THREADS, 1) void fused_moe_bf16_wgmma_up_do
     typename moe_activation::Traits<ACTIVATION>::Params activation_params) {
   // Hopper kernels share a fatbin with Blackwell kernels.
 #if IS_SM90A
+  cudaTriggerProgrammaticLaunchCompletion();
   using Activation = moe_activation::Traits<ACTIVATION>;
   constexpr int UP_FACTOR = Activation::GATED ? 2 : 1;
   constexpr int CONSUMER_THREADS = WN * 32;
   constexpr int WARPGROUPS = WN / 4;
   const int32_t warpM = blockIdx.y + blockIdx.z * gridDim.y;
-  if (warpM >= num_tokens_post_padded[0] / BM) return;
-  const int exp_idx = expert_ids[warpM];
 
   // TODO should not be hardcoded
   constexpr uint32_t S_BITS_UP = 3;
@@ -118,6 +117,10 @@ __launch_bounds__(WN * 32 + PRODUCER_THREADS, 1) void fused_moe_bf16_wgmma_up_do
   }
 
   __syncthreads();
+
+  if (warpM >= wait_for_routing(num_tokens_post_padded) / BM) return;
+  const int exp_idx = expert_ids[warpM];
+
   auto consumer_sync = [&]() { asm volatile("bar.sync 0, %0;\n" ::"n"(CONSUMER_THREADS)); };
 
   const int n_stages_up = K / BK;
@@ -418,7 +421,8 @@ bool launch_fused_moe_kernel_up_down_acc(
     const bf16* x, bf16* w, bf16* w2, bf16* out, const int* sorted_token_ids, const int* expert_ids,
     const int* num_tokens_post_padded, const float* topk_weights, const int top_k, int M, int N,
     int K, int num_experts, int sorted_num, int block_m, float scaling_factor,
-    typename moe_activation::Traits<ACTIVATION>::Params activation_params, cudaStream_t stream) {
+    typename moe_activation::Traits<ACTIVATION>::Params activation_params, bool enable_pdl,
+    cudaStream_t stream) {
   constexpr int UP_FACTOR = moe_activation::Traits<ACTIVATION>::GATED ? 2 : 1;
   constexpr int BK = 64;
   constexpr int PRODUCER_THREADS = 128;
@@ -456,10 +460,9 @@ bool launch_fused_moe_kernel_up_down_acc(
     cudaDeviceGetAttribute(&max_smem_real, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
     assert(max_smem_real == SM90_MAX_SMEM);
 
-    gpuErrchk(cudaFuncSetAttribute(
-        fused_moe_bf16_wgmma_up_down_acc_kernel<BM, BK, BN, WN, STAGES, PRODUCER_THREADS, DB_STORE,
-                                                ACTIVATION>,
-        cudaFuncAttributeMaxDynamicSharedMemorySize, sMemSize));
+    auto kernel = fused_moe_bf16_wgmma_up_down_acc_kernel<BM, BK, BN, WN, STAGES, PRODUCER_THREADS,
+                                                          DB_STORE, ACTIVATION>;
+    gpuErrchk(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, sMemSize));
 
     constexpr int TILES_UP = BN * WN / 256;
     // Create TMA descriptor for w (up projection)
@@ -517,11 +520,11 @@ bool launch_fused_moe_kernel_up_down_acc(
           CUtensorMapFloatOOBfill::CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
     }
 
-    fused_moe_bf16_wgmma_up_down_acc_kernel<BM, BK, BN, WN, STAGES, PRODUCER_THREADS, DB_STORE,
-                                            ACTIVATION><<<dimGrid, dimBlock, sMemSize, stream>>>(
-        x, tensor_map_w, tensor_map_w2, out, sorted_token_ids, expert_ids, num_tokens_post_padded,
-        topk_weights, top_k, M, N, K, scaling_factor, activation_params);
-    gpuErrchk(cudaGetLastError());
+    auto attr = colonels_pdl_attribute(enable_pdl);
+    cudaLaunchConfig_t config{dimGrid, dimBlock, sMemSize, stream, &attr, 1};
+    gpuErrchk(cudaLaunchKernelEx(&config, kernel, x, tensor_map_w, tensor_map_w2, out,
+                                 sorted_token_ids, expert_ids, num_tokens_post_padded, topk_weights,
+                                 top_k, M, N, K, scaling_factor, activation_params));
     return true;
   }
   return false;

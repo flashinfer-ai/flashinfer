@@ -673,14 +673,10 @@ def test_arbitrary_expert_map_and_multiple_packs():
         torch.testing.assert_close(actual, expected, rtol=0.05, atol=0.002)
 
 
-@pytest.mark.parametrize("persistent", [False, True])
-def test_fp8_block(persistent):
-    if _arch() != 90:
-        pytest.skip("FP8 requires Hopper")
-    tactic = ColonelsTactic(
-        variant="w8a8_persistent" if persistent else "w8a8", warp_n=8, stages=2
+def _fp8_case(tactic, m=9):
+    _, act, _, reference, source = _case(
+        ColonelsTactic(variant="bf16", warp_n=8, stages=3), m=m
     )
-    _, act, _, _, source = _case(ColonelsTactic(variant="bf16", warp_n=8, stages=3))
     backend = ColonelsFp8BlockConfig(tactics=(tactic,))
     weights = backend.prepare_weights(
         *source, num_local_experts=5, hidden_size=1024, intermediate_size=256
@@ -694,20 +690,92 @@ def test_fp8_block(persistent):
     )
     pack = MoEWeightPack()
     pack.prepare_for("colonels_fp8_block", weights)
-    output = torch.empty_like(act.hidden_states_q)
-    actual = MoELayer(config)(
-        MoEActivationPack(x, scale, act.topk_ids, act.topk_weights, output=output), pack
+    quantized = MoEActivationPack(x, scale, act.topk_ids, act.topk_weights)
+    return MoELayer(config), quantized, pack, reference, source
+
+
+@pytest.mark.parametrize("persistent", [False, True])
+def test_fp8_block(persistent):
+    if _arch() != 90:
+        pytest.skip("FP8 requires Hopper")
+    tactic = ColonelsTactic(
+        variant="w8a8_persistent" if persistent else "w8a8", warp_n=8, stages=2
     )
+    layer, act, pack, expected, _ = _fp8_case(tactic)
+    output = torch.empty_like(expected)
+    actual = layer(replace(act, output=output), pack)
     assert actual is output
-    expected = _reference(
-        act.hidden_states_q,
-        *source,
-        act.topk_ids,
-        act.topk_weights,
-        SwiGLU(),
-        factor=1.0,
-    )
     torch.testing.assert_close(actual, expected, rtol=0.15, atol=0.01)
+
+
+@pytest.mark.parametrize(
+    "enable_pdl,m,expected_edges",
+    [(None, 1, 1), (None, 9, 2), (False, 9, 0), (True, 9, 2)],
+)
+@pytest.mark.parametrize(
+    "variant",
+    [
+        "bf16",
+        "bf16_persistent",
+        "w8a8",
+        "w8a8_persistent",
+        "bf16_sm100_persistent",
+        "bf16_sm100_gmem_persistent",
+    ],
+)
+def test_precomputed_pdl_graph(variant, enable_pdl, m, expected_edges):
+    arch = _arch()
+    if ("sm100" in variant) != (arch == 103):
+        pytest.skip("Other GPU architecture")
+    from tests.moe.test_cake_warp_decode_pdl_gpu import _graph_edges
+
+    tactic = (
+        ColonelsTactic(variant=variant, block_n=0 if "gmem" in variant else 64)
+        if arch == 103
+        else ColonelsTactic(variant=variant, warp_n=8, stages=2)
+    )
+    fp8 = variant.startswith("w8a8")
+    make_case = _fp8_case if fp8 else _case
+    layer, act, pack, expected, _ = make_case(tactic, m=m)
+    config = layer.config
+    layer = MoELayer(
+        replace(config, execution=replace(config.execution, enable_pdl=enable_pdl))
+    )
+    act = replace(act, output=torch.empty_like(expected))
+    layer(act, pack)
+    inspect = hasattr(torch.cuda.CUDAGraph, "raw_cuda_graph")
+    graph = torch.cuda.CUDAGraph(keep_graph=True) if inspect else torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        # Exercise both a graph starting with sort and one with a producer.
+        ids = act.topk_ids if m == 1 else act.topk_ids + 0
+        out = layer(replace(act, topk_ids=ids), pack)
+    if inspect:
+        edges = [
+            (src, dst)
+            for src, dst, kind in _graph_edges(graph.raw_cuda_graph())
+            if kind == 1
+        ]
+        assert len(edges) == expected_edges
+        if expected_edges == 2:
+            # A transpose or memset between sort and GEMM would break the chain.
+            assert {src for src, _ in edges} & {dst for _, dst in edges}
+        graph.instantiate()
+    graph.replay()
+    torch.testing.assert_close(
+        out, expected, rtol=0.15 if fp8 else 0.05, atol=0.01 if fp8 else 0.002
+    )
+    if fp8:
+        # Replay must read updated scales and agree with the contiguous fallback.
+        act.hidden_states_scale.mul_(0.5)
+        graph.replay()
+        external = replace(
+            act, hidden_states_scale=act.hidden_states_scale.contiguous(), output=None
+        )
+        torch.testing.assert_close(out, layer(external, pack), rtol=0.05, atol=0.002)
+    act.topk_ids.fill_(-1)
+    out.fill_(float("nan"))
+    graph.replay()
+    assert torch.count_nonzero(out) == 0
 
 
 def test_fp8_preparation():
@@ -729,6 +797,8 @@ def test_fp8_preparation():
         )
     x = torch.randn(7, 256, dtype=torch.bfloat16)
     q, scale = ColonelsFp8BlockConfig.prepare_activations(x)
+    assert scale.shape == (2, 7)
+    assert scale.T.is_contiguous()
     torch.testing.assert_close(
         q.float() * scale.T.repeat_interleave(128, dim=1),
         x.float(),

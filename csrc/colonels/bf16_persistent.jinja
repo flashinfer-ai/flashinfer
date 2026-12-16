@@ -24,6 +24,7 @@ bf16_persistent::launch_fused_moe_kernel_up_down_acc<
         block_m,
         scaling_factor,
         moe_activation::make_params<moe_activation::Kind::{{ config.ACTIVATION }}>(activation_params),
+        enable_pdl,
         stream,
         experts_done
     );

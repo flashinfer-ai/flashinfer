@@ -163,9 +163,9 @@ class Workspace:
         if self.scratch is None and needs_scratch:
             self.scratch = allocate_scratch(intermediate_size, device)
 
-    def sort(self, ids, weights, num_experts, block_m):
+    def sort(self, ids, weights, num_experts, block_m, *, enable_pdl=False):
         with torch.cuda.device(ids.device):
-            return self._sort_on_device(ids, weights, num_experts, block_m)
+            return self._sort_on_device(ids, weights, num_experts, block_m, enable_pdl)
 
     def route(self, logits, weights, block_m, *, bias=None, scale=1.0, enable_pdl=None):
         # GEMV consumes the router's int16 top-k IDs, not the permutation.
@@ -206,7 +206,7 @@ class Workspace:
             )
         return (ids if ids is not None else sorted_ids), tile_experts, count
 
-    def _sort_on_device(self, ids, weights, num_experts, block_m):
+    def _sort_on_device(self, ids, weights, num_experts, block_m, enable_pdl):
         buffers = self.routing[block_m]
         result = moe_sort(
             ids,
@@ -214,6 +214,7 @@ class Workspace:
             num_experts,
             ids.shape[1],
             tile_tokens_dim=block_m,
+            enable_pdl=enable_pdl,
             padding=ids.numel(),
             **buffers,
         )
@@ -325,15 +326,11 @@ def launch(
                 tactic.weight_eviction,
                 enable_pdl,
             )
-        elif tactic.variant.startswith("bf16_sm100"):
+        else:
             if zero_output and output_clear is not None:
                 output_clear.run(out)
                 zero_output = False
             extra_args = (zero_output, enable_pdl)
-        else:
-            if zero_output:
-                out.zero_()
-            extra_args = ()
         return module.run(
             x,
             w1,
