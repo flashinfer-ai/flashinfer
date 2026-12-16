@@ -22,6 +22,8 @@ Examples::
 
     python benchmarks/bench_fp8_mqa_selective_logits.py --q 8192 --kv 8192 --num-heads 64 --top-k 512 --compression-ratio 4
     python benchmarks/bench_fp8_mqa_selective_logits.py --total-q 8192 --batch-size 4 --kv 32768 --num-heads 64 --top-k 2048
+    python benchmarks/bench_fp8_mqa_selective_logits.py --q 8192 --kv 131072 --num-heads 32 --top-k 2048 \\
+        --input-distribution model --q-full-range --math-mode native_fp16 --logits-dtype float16 --acc-dtype float16
     python benchmarks/bench_fp8_mqa_selective_logits.py --summarize results/*.json
 
 Use --output to save raw JSON. The summary runs without PyTorch or CUDA.
@@ -481,11 +483,14 @@ def _decode_mxfp4(packed, scales=None):
     return decoded
 
 
-def _model_quantize(rows, columns, *, generator, fp4):
+def _model_quantize(rows, columns, *, generator, fp4, full_range=False):
     """Standard-normal model inputs; linear MXFP4 scales use the public encoder."""
     source = torch.randn(
         (rows, columns), device="cuda", dtype=torch.float32, generator=generator
     )
+    if full_range:
+        # 448 / amax per vector (--q-full-range), the quantization FP16 accumulation needs for Q.
+        source = source * (448.0 / source.abs().amax(dim=1, keepdim=True))
     if not fp4:
         return source.to(torch.float8_e4m3fn), None
     from flashinfer.quantization.fp4_quantization import mxfp4_quantize
@@ -791,6 +796,12 @@ class _DenseGVR:
         self.layer = layer
 
 
+def _native_tolerance(fp16_acc):
+    # FP16 accumulation rounds every partial sum of a dot; on 8192-row runs its scores at
+    # the TopK boundary are within 3 FP16 ulps (0.3%) of the reference, which rounds once.
+    return 2.0**-7 if fp16_acc else 2e-3
+
+
 def _check_reference(
     outputs,
     q,
@@ -808,17 +819,25 @@ def _check_reference(
     encoding="fp8",
     deterministic=False,
     sort=False,
+    fp16_acc=False,
+    rescale_q=None,
 ):
     """Check independent FP32 math and exact native-rounded selection per row.
 
     Independent FP32 reductions can straddle a lower-precision midpoint.
     Validate the dense producer against independent math before using its
     rounded scores as the exact lower-precision selection reference.
+
+    Returns the largest TopK value error and the TopK recall per output. The recall is
+    against the FP32 scores of the Q as passed in, whatever the mode under test does to it:
+    the share of returned keys whose score reaches the k-th largest score of the row.
     """
     maximum_error = {name: 0.0 for name in outputs}
     native_dtype = {"native_fp16": torch.float16, "native_bf16": torch.bfloat16}.get(
         math_mode
     )
+    hits = {name: 0 for name in outputs}
+    returned = 0
     rounded_native = logits_dtype not in (None, torch.float32)
     if rounded_native and native_scores is not None:
         if native_scores.dtype != torch.float32:
@@ -835,6 +854,13 @@ def _check_reference(
             for first in range(qb, qe, 32):
                 stop = min(first + 32, qe)
                 query = q[first:stop].float()
+                # FP16 accumulation: the filter reads Q times 2**-9, rounded to E4M3 again (skipped for unit-scale Qwen).
+                do_rescale = fp16_acc if rescale_q is None else rescale_q
+                native_query = (
+                    (query * 2.0**-9).to(torch.float8_e4m3fn).float() * 512.0
+                    if do_rescale
+                    else query
+                )
                 weight = weights[first:stop]
                 ends = groups.real_ends[first:stop]
                 reference = torch.empty(
@@ -850,10 +876,19 @@ def _check_reference(
                     if native_reference is not None:
                         factor = (
                             512
-                            if math_mode == "native_fp16" and encoding == "fp8"
+                            if math_mode == "native_fp16"
+                            and encoding == "fp8"
+                            and not (fp16_acc and not do_rescale)
                             else 1
                         )
-                        rounded = (dots / factor).to(native_dtype).double()
+                        native_dots = (
+                            torch.einsum(
+                                "qhd,kd->qhk", native_query, key[kb:ke]
+                            ).relu_()
+                            if do_rescale
+                            else dots
+                        )
+                        rounded = (native_dots / factor).to(native_dtype).double()
                         w = (weight.float() * factor).to(native_dtype).double()
                         chains = [
                             torch.zeros(
@@ -901,6 +936,10 @@ def _check_reference(
                         )
                 for local, end in enumerate(ends):
                     count = min(top_k, end)
+                    expected_fp32 = (
+                        reference[local, :end].topk(count).values.sort().values
+                    )
+                    returned += count
                     for name, output in outputs.items():
                         indices = output[first + local, :count].long()
                         if not bool(((indices >= 0) & (indices < end)).all()):
@@ -923,6 +962,9 @@ def _check_reference(
                             raise AssertionError(
                                 f"selective: unsorted indices in row {first + local}"
                             )
+                        actual = reference[local, indices].sort().values
+                        if count:
+                            hits[name] += int((actual >= expected_fp32[0]).sum())
                         values = reference[local, :end]
                         if name != "full_gvr2" and native_reference is not None:
                             values = native_reference[local, :end]
@@ -960,14 +1002,14 @@ def _check_reference(
                             atol=0
                             if exact_native
                             else (
-                                max(atol, 2e-3)
+                                max(atol, _native_tolerance(fp16_acc))
                                 if native_reference is not None and name != "full_gvr2"
                                 else atol
                             ),
                             rtol=0
                             if exact_native
                             else (
-                                max(rtol, 2e-3)
+                                max(rtol, _native_tolerance(fp16_acc))
                                 if native_reference is not None and name != "full_gvr2"
                                 else rtol
                             ),
@@ -984,7 +1026,8 @@ def _check_reference(
                             )
     finally:
         torch.backends.cuda.matmul.allow_tf32 = previous_tf32
-    return maximum_error
+    recall = {name: hits[name] / returned if returned else 1.0 for name in outputs}
+    return maximum_error, recall
 
 
 def _compression_ratio(model_config, explicit_ratio):
@@ -1047,7 +1090,11 @@ def run_row(kv_len: int, args) -> dict:
     generator = torch.Generator(device="cuda").manual_seed(args.seed)
     if model_inputs:
         q, query_scales = _model_quantize(
-            total_rows * args.num_heads, args.head_dim, generator=generator, fp4=fp4
+            total_rows * args.num_heads,
+            args.head_dim,
+            generator=generator,
+            fp4=fp4,
+            full_range=getattr(args, "q_full_range", False),
         )
         q = q.reshape(total_rows, args.num_heads, args.head_dim // (2 if fp4 else 1))
         if fp4:
@@ -1202,6 +1249,7 @@ def run_row(kv_len: int, args) -> dict:
         head_dim=args.head_dim,
         top_k=args.top_k,
         math_mode=getattr(args, "math_mode", None),
+        acc_dtype=getattr(torch, getattr(args, "acc_dtype", "float32")),
         weights_dtype=getattr(torch, getattr(args, "weights_dtype", "float32")),
         compression_ratio=args.compression_ratio,
         max_context_length=max_context,
@@ -1262,7 +1310,12 @@ def run_row(kv_len: int, args) -> dict:
     atol, rtol = (5e-5, 1e-5) if args.q == 1 else (1e-4, 1e-4)
     if getattr(args, "exact_oracle", False):
         atol, rtol = 0.0, 0.0
-    errors = _check_reference(
+    # The H64 filter of a K buffer of at most 32 * top_k keys keeps FP32 accumulation.
+    fp16_acc = getattr(args, "acc_dtype", "float32") == "float16" and (
+        args.num_heads in (4, 32) or dense_keys.shape[0] > 32 * args.top_k
+    )
+    rescale_q = fp16_acc and model != "Qwen3.8-Flash-Next"
+    errors, _ = _check_reference(
         {"full_gvr2": full.output, "selective": selective_output},
         reference_q,
         keys,
@@ -1278,6 +1331,8 @@ def run_row(kv_len: int, args) -> dict:
         encoding=encoding,
         deterministic=deterministic,
         sort=sort,
+        fp16_acc=fp16_acc,
+        rescale_q=rescale_q,
     )
     if int(selective.error.item()) or int(selective.repair_error.item()):
         raise AssertionError("selective exact completion failed before timing")
@@ -1308,7 +1363,7 @@ def run_row(kv_len: int, args) -> dict:
         settle_seconds=args.settle_seconds,
     )
     # Check outputs from the measured replay, not only the pre-timing warmup.
-    errors_after = _check_reference(
+    errors_after, recall = _check_reference(
         {"full_gvr2": full.output, "selective": selective_output},
         reference_q,
         keys,
@@ -1324,6 +1379,8 @@ def run_row(kv_len: int, args) -> dict:
         encoding=encoding,
         deterministic=deterministic,
         sort=sort,
+        fp16_acc=fp16_acc,
+        rescale_q=rescale_q,
     )
     exact_error = int(selective.repair_error.item())
     if int(selective.error.item()):
@@ -1340,6 +1397,9 @@ def run_row(kv_len: int, args) -> dict:
         "sort": sort,
         "input_distribution": distribution,
         "math_mode": selective.math_mode,
+        "acc_dtype": str(selective.acc_dtype).split(".")[-1],
+        "filter_acc_dtype": "float16" if fp16_acc else "float32",
+        "q_full_range": bool(getattr(args, "q_full_range", False)),
         "weights_dtype": getattr(args, "weights_dtype", "float32"),
         "logits_dtype": logits_name,
         "q": args.q,
@@ -1397,7 +1457,10 @@ def run_row(kv_len: int, args) -> dict:
             "oracle_tolerances": {
                 "full_gvr2": {"atol": atol, "rtol": rtol},
                 "selective": (
-                    {"atol": max(atol, 2e-3), "rtol": max(rtol, 2e-3)}
+                    {
+                        "atol": max(atol, _native_tolerance(fp16_acc)),
+                        "rtol": max(rtol, _native_tolerance(fp16_acc)),
+                    }
                     if getattr(args, "math_mode", None)
                     in ("native_bf16", "native_fp16")
                     else {"atol": 0.0, "rtol": 0.0}
@@ -1414,6 +1477,8 @@ def run_row(kv_len: int, args) -> dict:
             "rtol": rtol,
             "max_topk_value_error_before": errors,
             "max_topk_value_error_after": errors_after,
+            # Against the FP32 scores of the Q as passed in (after the timed replay).
+            "topk_recall": recall,
             "exact_error": exact_error,
             "rows": groups.q_prefix[-1],
             "full_physical_page_mapping": "global reverse permutation; independent requests",
@@ -1488,6 +1553,21 @@ def main() -> None:
         "--math-mode",
         choices=("relu_strict", "relu_fast", "native_bf16", "native_fp16"),
         default=None,
+    )
+    parser.add_argument(
+        "--acc-dtype",
+        choices=("float32", "float16"),
+        default="float32",
+        help="QK accumulation type of the selective filter; float16 needs "
+        "--math-mode native_fp16, FP8 inputs and --logits-dtype float16. It "
+        "does not change the inputs: see --q-full-range",
+    )
+    parser.add_argument(
+        "--q-full-range",
+        action="store_true",
+        help="with --input-distribution model, scale every Q vector to 448 / amax "
+        "before quantization, the range FP16 accumulation needs for Q; applies "
+        "to every accumulation type, so both can be timed on the same inputs",
     )
     parser.add_argument(
         "--weights-dtype", choices=("float32", "bfloat16"), default="float32"
@@ -1591,6 +1671,8 @@ def main() -> None:
         args.q = args.total_q // args.batch_size
     if args.q <= 0 or args.batch_size <= 0 or args.warmups < 0:
         raise ValueError("q and batch-size must be positive; warmups nonnegative")
+    if args.q_full_range and args.input_distribution != "model":
+        raise ValueError("--q-full-range needs --input-distribution model")
     if args.num_heads not in (4, 32, 64):
         raise ValueError("selective prefill requires H4/H32/H64")
     if args.full_query_tile is not None and args.full_query_tile <= 0:

@@ -1,5 +1,3 @@
-import pytest
-
 import os
 import signal
 import subprocess
@@ -7,9 +5,15 @@ import sys
 import time
 from pathlib import Path
 
+import pytest
 
 WATCHDOG = (
     Path(__file__).parents[3] / "scripts" / "infra" / "run_with_output_watchdog.py"
+)
+
+pytestmark = pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="runs the POSIX-only CI helper run_with_output_watchdog.py",
 )
 
 

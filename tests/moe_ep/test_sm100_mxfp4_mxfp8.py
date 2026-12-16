@@ -112,9 +112,10 @@ def test_mixed_layer_replay(quantize_input, fused, early, monkeypatch):
     from flashinfer.moe_ep.backends.mega.kernel import routing_staging
 
     calls = []
-    original_quant, original_routes = (
+    original_quant, original_routes, original_packed = (
         staging_pkg.fused_quant_stage,
         routing_staging.stage_routes,
+        routing_staging.stage_packed_inputs,
     )
 
     def quant(*args, **kwargs):
@@ -125,7 +126,14 @@ def test_mixed_layer_replay(quantize_input, fused, early, monkeypatch):
         calls.append("routes")
         return original_routes(*args, **kwargs)
 
+    def packed(*args, **kwargs):
+        staged = original_packed(*args, **kwargs)
+        if staged:
+            calls.append("packed")
+        return staged
+
     monkeypatch.setattr(staging_pkg, "fused_quant_stage", quant)
+    monkeypatch.setattr(routing_staging, "stage_packed_inputs", packed)
     monkeypatch.setattr(routing_staging, "stage_routes", routes)
     capacity, hidden, intermediate, topk, local_experts = 129, 384, 256, 3, 4
     experts = local_experts * world
@@ -255,13 +263,16 @@ def test_mixed_layer_replay(quantize_input, fused, early, monkeypatch):
             current_layer.warmup(t)
             result = current_layer.forward(t, return_workspace_view=True)
             check(current_layer, t, result, q, sf)
+            calls.clear()
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
                 output = current_layer.forward(t, return_workspace_view=True)
             captures.append((graph, current_layer, t, output, q, sf))
+            if quantize:
+                assert ("quant" in calls) == fused
+            else:
+                assert ("packed" if fused else "routes") in calls
         assert layer._ensure_workspace() is peer._ensure_workspace()
-        assert ("quant" in calls) == (fused and quantize_input)
-        assert "routes" in calls
         for index in (0, 2, 1, 2, 0):
             graph, current_layer, t, output, q, sf = captures[index]
             t.topk_ids[:, 1:] = (t.topk_ids[:, 1:] + 1) % experts

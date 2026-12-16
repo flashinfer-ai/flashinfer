@@ -23,15 +23,13 @@ Uses ``gloo`` (CPU) to avoid depending on CUDA or NCCL. No GPU required.
 
 import ast
 import inspect
-import os
-import subprocess
 import sys
 import textwrap
-import time
 
 import pytest
 
 from flashinfer.autotuner import AutoTuner
+from tests.autotuner.distributed_utils import run_rank_workers
 
 
 @pytest.mark.cpu_only
@@ -286,53 +284,16 @@ def test_exception_path_does_not_deadlock_the_reduce(tmp_path):
     ``avg_time=2``; both must still reach the all-reduce and observe the mean
     ``(inf + 2) / 2 == inf``. A hung reduce is caught by the subprocess timeout.
     """
-    store_file = str(tmp_path / "gloo_rendezvous")
-    world_size = 2
-    procs = []
-    deadline = time.monotonic() + 180
-    try:
-        for rank in range(world_size):
-            env = dict(os.environ)
-            env.update(
-                RANK=str(rank), WORLD_SIZE=str(world_size), GLOO_STORE_FILE=store_file
-            )
-            procs.append(
-                subprocess.Popen(
-                    [sys.executable, "-c", _GLOO_WORKER_SRC],
-                    env=env,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                )
-            )
-
-        outputs = {}
-        for rank, p in enumerate(procs):
-            try:
-                out, _ = p.communicate(timeout=max(0, deadline - time.monotonic()))
-            except subprocess.TimeoutExpired:
-                p.kill()
-                out, _ = p.communicate()
-                raise AssertionError(
-                    f"rank {rank} did not finish (possible reduce deadlock):\n{out}"
-                ) from None
-            outputs[rank] = out
-            assert p.returncode == 0, (
-                f"rank {rank} worker failed (exit {p.returncode}):\n{out}"
-            )
-    finally:
-        for process in procs:
-            if process.poll() is None:
-                process.kill()
-        for process in procs:
-            process.communicate()
+    outputs, diagnostic = run_rank_workers(
+        tmp_path,
+        [[sys.executable, "-c", _GLOO_WORKER_SRC]] * 2,
+        timeout=180,
+        GLOO_STORE_FILE=str(tmp_path / "gloo_rendezvous"),
+    )
 
     # Both ranks reaching "OK reduced=inf" proves the failing rank did not skip
     # the reduce (else the peer would have hung and hit the timeout above).
-    for rank in range(world_size):
-        assert "OK reduced=inf" in outputs[rank], (
-            f"rank {rank} unexpected output:\n{outputs[rank]}"
-        )
+    assert all("OK reduced=inf" in output for output in outputs), diagnostic
 
 
 _PREPARATION_OOM_WORKER_SRC = r"""
@@ -438,56 +399,17 @@ finally:
 @pytest.mark.parametrize("failure_phase", ("runner", "nested_input", "nested_runner"))
 def test_preparation_memory_error_falls_back_on_every_rank(tmp_path, failure_phase):
     """A rank-local preparation OOM produces one group-wide fallback."""
-    store_file = str(tmp_path / "preparation_oom_rendezvous")
-    procs = []
-    deadline = time.monotonic() + 180
-    try:
-        for rank in range(2):
-            env = dict(os.environ)
-            env.update(
-                RANK=str(rank),
-                WORLD_SIZE="2",
-                GLOO_STORE_FILE=store_file,
-                FAILURE_PHASE=failure_phase,
-                TORCH_DISTRIBUTED_DEBUG="DETAIL",
-            )
-            procs.append(
-                subprocess.Popen(
-                    [sys.executable, "-c", _PREPARATION_OOM_WORKER_SRC],
-                    env=env,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                )
-            )
-
-        outputs = {}
-        for rank, process in enumerate(procs):
-            try:
-                output, _ = process.communicate(
-                    timeout=max(0, deadline - time.monotonic())
-                )
-            except subprocess.TimeoutExpired:
-                process.kill()
-                output, _ = process.communicate()
-                raise AssertionError(
-                    f"rank {rank} timed out during preparation OOM synchronization:\n{output}"
-                ) from None
-            outputs[rank] = output
-            assert process.returncode == 0, (
-                f"rank {rank} worker failed (exit {process.returncode}):\n{output}"
-            )
-    finally:
-        for process in procs:
-            if process.poll() is None:
-                process.kill()
-        for process in procs:
-            process.communicate()
-
-    for rank in range(2):
-        assert f"rank {rank}: fallback" in outputs[rank], (
-            f"rank {rank} unexpected output:\n{outputs[rank]}"
-        )
+    outputs, diagnostic = run_rank_workers(
+        tmp_path,
+        [[sys.executable, "-c", _PREPARATION_OOM_WORKER_SRC]] * 2,
+        timeout=180,
+        GLOO_STORE_FILE=str(tmp_path / "preparation_oom_rendezvous"),
+        FAILURE_PHASE=failure_phase,
+        TORCH_DISTRIBUTED_DEBUG="DETAIL",
+    )
+    assert all(
+        f"rank {rank}: fallback" in output for rank, output in enumerate(outputs)
+    ), diagnostic
 
 
 _CACHE_HIT_WORKER_SRC = r"""
@@ -1052,34 +974,12 @@ def test_cache_hit_disagreement_reprofiles_together(tmp_path, case, world_size):
         worker_src = _BLOCKLISTED_RECORD_WORKER_SRC
     else:
         worker_src = _CACHE_HIT_WORKER_SRC
-    processes = []
-    deadline = time.monotonic() + 120
-    try:
-        for rank in range(world_size):
-            env = dict(
-                os.environ,
-                RANK=str(rank),
-                CACHE_CASE=case,
-                WORLD_SIZE=str(world_size),
-                CASE_ROOT=str(tmp_path),
-                TORCH_DISTRIBUTED_DEBUG="DETAIL",
-            )
-            processes.append(
-                subprocess.Popen(
-                    [sys.executable, "-c", worker_src],
-                    env=env,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                )
-            )
-        for process in processes:
-            output, _ = process.communicate(timeout=max(0, deadline - time.monotonic()))
-            assert process.returncode == 0, output
-            assert "cache agreement OK" in output
-    finally:
-        for process in processes:
-            if process.poll() is None:
-                process.kill()
-        for process in processes:
-            process.communicate()
+    outputs, diagnostic = run_rank_workers(
+        tmp_path,
+        [[sys.executable, "-c", worker_src]] * world_size,
+        timeout=120,
+        CACHE_CASE=case,
+        CASE_ROOT=str(tmp_path),
+        TORCH_DISTRIBUTED_DEBUG="DETAIL",
+    )
+    assert all("cache agreement OK" in output for output in outputs), diagnostic

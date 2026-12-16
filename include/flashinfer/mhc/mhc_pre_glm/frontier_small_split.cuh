@@ -263,7 +263,7 @@ __global__ void __cluster_dims__(CLU, 1, 1) __launch_bounds__(NTH, 1)
     mhc_kernel(const __nv_bfloat16* __restrict__ res_g, const float* __restrict__ fn_g,
                const float* __restrict__ sc_g, const float* __restrict__ ba_g,
                float* __restrict__ post_g, float* __restrict__ comb_g,
-               __nv_bfloat16* __restrict__ li_g, int split_pairs) {
+               __nv_bfloat16* __restrict__ li_g, int split_pairs, float rms_eps, float post_mult) {
   extern __shared__ __align__(16) char smem[];
   __nv_bfloat16* resb = reinterpret_cast<__nv_bfloat16*>(smem);
   // T=128 dispatches exactly one tile per cluster.  Weight conversion reuses
@@ -492,7 +492,7 @@ __global__ void __cluster_dims__(CLU, 1, 1) __launch_bounds__(NTH, 1)
           v = t4[0];
         }
         const float ss = __shfl_sync(0xffffffffu, v, 24);
-        const float rsq = rsqrtf(ss * (1.0f / 16384.0f) + EPSF);
+        const float rsq = rsqrtf(ss * (1.0f / 16384.0f) + rms_eps);
         const float mix = v * rsq;
         const float bq = ba_reg;
         const float sc0 = __shfl_sync(0xffffffffu, sc_reg, 0);
@@ -504,7 +504,8 @@ __global__ void __cluster_dims__(CLU, 1, 1) __launch_bounds__(NTH, 1)
           const float p1 = __shfl_sync(0xffffffffu, pre, 1);
           const float p2 = __shfl_sync(0xffffffffu, pre, 2);
           const float p3 = __shfl_sync(0xffffffffu, pre, 3);
-          if (lane >= 4 && lane < 8) post_g[(size_t)g * 4 + (lane - 4)] = sigmoidf(mix * sc1 + bq);
+          if (lane >= 4 && lane < 8)
+            post_g[(size_t)g * 4 + (lane - 4)] = sigmoidf(mix * sc1 + bq) * post_mult;
           if (lane == 0) {
             uint32_t* packed_gateb = reinterpret_cast<uint32_t*>(gateb);
             packed_gateb[0] = cvt_bf2(p0, p0);

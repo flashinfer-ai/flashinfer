@@ -32,19 +32,23 @@ from ...common.paged_kv import (
     validate_block_table_metadata,
 )
 from ...common.scales import GlobalScale, normalize_scale, scale_types
+from ...common.tuning import AttentionTuning
 from ...common.tensors import (
     attention_dtype_key,
     resolve_cuda_device,
+    use_fp32_partials,
     validate_runtime_device,
 )
-from ...common.workspace import validate_workspace_buffer
+from ...common.workspace import get_cached_strided_offsets, validate_workspace_buffer
 from ..q_token_kv_block_sparse_metadata import selection as sparse_selection
 from flashinfer.utils import get_device_sm_count
 from .launch import (
     DecodeWorkspaceLayout,
     DecodeWorkspaceViews,
     DirectQ1CompileSpec,
+    apply_decode_softmax_rescale_threshold,
     bind_decode_workspace,
+    decode_workspace_state_slice,
     get_compiled_decode,
     make_decode_compile_spec,
     make_decode_workspace_layout,
@@ -109,6 +113,7 @@ class DecodePlanState:
     lse_mode: str = "none"
     use_attention_sinks: bool = False
     requested_splits: int = 1
+    softmax_rescale_threshold_log2: float = 0.0
     # Block-scale dtype of a quantized output, or None.
     out_scale_dtype: Optional[torch.dtype] = None
     planned_seq_lens_kv_host: Optional[tuple[int, ...]] = None
@@ -185,6 +190,7 @@ def prepare_batch_decode_plan(
     use_q_token_kv_block_sparse_route: bool = False,
     use_pdl: bool = False,
     split_kv: bool = True,
+    partial_o_dtype: Optional[torch.dtype] = None,
     direct_q1_inputs: tuple[Optional[torch.Tensor], ...] = (),
     direct_q1_max_model_len: Optional[int] = None,
     direct_q1_sparse_block_size: int = 4,
@@ -197,9 +203,14 @@ def prepare_batch_decode_plan(
     softmax_scale: Optional[GlobalScale] = None,
     output_scale: GlobalScale = 1.0,
     balanced_scheduler: Optional[bool] = None,
+    tuning: Optional[AttentionTuning] = None,
 ) -> tuple["PrimsTSBatchDecodePlan", torch.Tensor]:
     """Validate and freeze one dense-block-table PrimTS launch contract."""
 
+    if tuning is not None and not isinstance(tuning, AttentionTuning):
+        raise TypeError(
+            f"tuning must be an AttentionTuning or None, got {type(tuning).__name__}"
+        )
     lse_mode = validate_lse_mode(lse_mode)
     validate_layout(kv_layout)
     validate_mask(mask_type)
@@ -292,14 +303,12 @@ def prepare_batch_decode_plan(
         v_cache.dtype,
         out_dtype,
     )
-    k_sf_cache, v_sf_cache, k_sf_strides, v_sf_strides = (
-        normalize_paged_kv_scale_factors(
-            kv_scale_factors,
-            k_cache=k_cache,
-            logical_head_dim=head_dim,
-            interleaved=nvfp4_interleaved_kv,
-            strided_rows=use_q_token_kv_block_sparse_route,
-        )
+    k_sf_cache, v_sf_cache, _, _ = normalize_paged_kv_scale_factors(
+        kv_scale_factors,
+        k_cache=k_cache,
+        logical_head_dim=head_dim,
+        interleaved=nvfp4_interleaved_kv,
+        strided_rows=use_q_token_kv_block_sparse_route,
     )
     resolved_device, device_index = resolve_cuda_device(query.device)
     validate_runtime_device(resolved_device)
@@ -344,9 +353,18 @@ def prepare_batch_decode_plan(
         and v_cache.is_contiguous()
         and int(k_cache.shape[0]) * storage_page_size * num_kv_heads < (1 << 31)
     )
+    fp32_partial_o = use_fp32_partials(partial_o_dtype)
+    if fp32_partial_o and (nvfp4_interleaved_kv or direct_q1_sparse_block_size != 4):
+        raise ValueError(
+            "partial_o_dtype=torch.float32 requires separate scales and 4-token blocks"
+        )
     spec = resolve_decode_launch_spec(
         *policy_args,
         use_attention_sinks=use_attention_sinks,
+        fp32_partial_o=fp32_partial_o,
+    )
+    spec, softmax_rescale_threshold_log2 = apply_decode_softmax_rescale_threshold(
+        spec, tuning
     )
     if balanced_scheduler is not False and (
         use_q_token_kv_block_sparse_route
@@ -391,7 +409,7 @@ def prepare_batch_decode_plan(
             raise NotImplementedError(
                 "interleaved NVFP4 K/V requires the TMEM-transformed K/V profile"
             )
-        from .kernel.device.kv_transform import has_direct_bf16_fp4_fp8_cvt
+        from ...device.packing import has_direct_bf16_fp4_fp8_cvt
 
         # Its BF16 V transform converts E2M1x2 pairs with the direct BF16 PTX
         # conversion, which has no exact fallback before CUDA 13.2.
@@ -436,6 +454,7 @@ def prepare_batch_decode_plan(
         use_separate_reduction_kernel=spec.config.use_separate_reduction_kernel,
         use_split_kv=spec.config.use_split_kv,
         scratch_reserve=spec.scratch_reserve,
+        fp32_partial_o=spec.config.fp32_partial_o,
     )
     validate_workspace_buffer(
         workspace_buffer,
@@ -507,8 +526,13 @@ def prepare_batch_decode_plan(
         ).uses_nvfp4_scale_gather4
     ):
         flat_nvfp4_scale_num_heads = num_kv_heads
-    kv_cache_layout = (
-        detect_kv_cache_layout(
+    detected_kv_cache_layout = None
+    if (
+        use_q_token_kv_block_sparse_route
+        and spec.config.uses_keeps_transformed_kv
+        and query.dtype == torch.bfloat16
+    ):
+        detected_kv_cache_layout = detect_kv_cache_layout(
             k_cache,
             v_cache,
             k_sf_cache,
@@ -517,13 +541,7 @@ def prepare_batch_decode_plan(
             storage_page_size=storage_page_size,
             uses_scale_tensors=spec.config.uses_nvfp4_scale_tensors,
         )
-        if (
-            use_q_token_kv_block_sparse_route
-            and spec.config.uses_keeps_transformed_kv
-            and query.dtype == torch.bfloat16
-        )
-        else "HND"
-    )
+    kv_cache_layout = detected_kv_cache_layout or "HND"
     q_token_sparse_block_size = (
         direct_q1_sparse_block_size if use_q_token_kv_block_sparse_route else 4
     )
@@ -600,13 +618,17 @@ def prepare_batch_decode_plan(
                 )
     compiled_main, compiled_reducer = get_compiled_decode(compile_spec)
     workspace = bind_decode_workspace(workspace_buffer, layout)
-    # A fused split-KV launch uses a wrapping global completion counter.  The
-    # final arriving CTA restores it to zero, so initialization belongs here,
-    # once, rather than on every prepared-plan run.  The standalone reducer
-    # does not read this counter, but the same initialization is harmless and
-    # keeps one replay contract for every split policy.
-    if layout.uses_split_kv or workspace.split_kv_counter.numel() >= 64:
-        workspace.split_kv_counter.zero_()
+    # The tail control state (Q offsets, sinks, full split-KV counter reserve,
+    # route counter) is zero at rest (the last CTA of each launch restores the
+    # counters), so an eager preparation initializes the whole tail block once.
+    # Preparing inside CUDA graph capture leaves the shared state alone: it
+    # relies on an earlier eager run on this workspace, such as the capture warmup.
+    if query.device.type == "cuda":
+        with torch.cuda.device(device_index):
+            if not torch.cuda.is_current_stream_capturing():
+                decode_workspace_state_slice(workspace_buffer, layout).zero_()
+    else:
+        decode_workspace_state_slice(workspace_buffer, layout).zero_()
     from . import PrimsTSBatchDecodePlan
 
     plan = PrimsTSBatchDecodePlan(
@@ -618,21 +640,27 @@ def prepare_batch_decode_plan(
         q_dtype=query.dtype,
         out_dtype=out_dtype,
         head_dim=head_dim,
-        cache=normalized_cache,
-        k_sf_cache=k_sf_cache,
-        v_sf_cache=v_sf_cache,
-        k_sf_strides=k_sf_strides,
-        v_sf_strides=v_sf_strides,
+        kv_layout=kv_layout,
+        kv_dtype=k_cache.dtype,
+        v_dtype=v_cache.dtype,
+        kv_shape=tuple(k_cache.shape[1:]),
+        nvfp4_interleaved_kv=nvfp4_interleaved_kv,
+        strided_scale_rows=use_q_token_kv_block_sparse_route,
+        flat_kv=flat_native_kv_tma,
+        flat_kv_scales=flat_nvfp4_scale_num_heads > 0,
+        kv_cache_layout=detected_kv_cache_layout,
         seq_lens_kv=seq_lens_kv,
         qo_indptr=(
             qo_indptr
             if qo_indptr is not None
-            else torch.arange(batch_size + 1, dtype=torch.int32, device=query.device)
-            * seq_len_q
+            else get_cached_strided_offsets(
+                query.device, count=batch_size + 1, stride=seq_len_q
+            )
         ),
         block_table=block_table,
         q_token_kv_block_sparse_page_memberships=q_token_kv_block_sparse_page_memberships,
         workspace=workspace,
+        scale_placeholder=workspace.cu_seqlens_q.view(torch.uint8)[:1],
         compiled_main=compiled_main,
         compiled_reducer=compiled_reducer,
         softmax_scale=softmax_scale,
@@ -648,5 +676,6 @@ def prepare_batch_decode_plan(
         direct_model_capacity=direct_q1_max_model_len or 0,
         direct_page_capacity=max_num_pages,
         direct_fixed_query_len=direct_q1_fixed_query_len,
+        softmax_rescale_threshold_log2=softmax_rescale_threshold_log2,
     )
     return plan, out

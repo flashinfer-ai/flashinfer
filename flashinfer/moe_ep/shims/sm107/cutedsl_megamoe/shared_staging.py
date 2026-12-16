@@ -7,14 +7,14 @@ import triton
 import triton.language as tl
 
 
-@triton.jit(do_not_specialize=["live_rows", "capacity"])
+@triton.jit(do_not_specialize=["live_rows", "staged_rows"])
 def _stage_shared_bf16_kernel(
     x,
     data,
     linear_sf,
     blocked_sf,
     live_rows: tl.int32,
-    capacity: tl.int32,
+    staged_rows: tl.int32,
     HIDDEN: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
@@ -44,18 +44,17 @@ def _stage_shared_bf16_kernel(
         encoded = tl.reshape(encoded, (BLOCK,))
         sf = (exponent + 127).to(tl.uint8)
     else:
-        # Dense shared GEMMs consume capacity. Clear all padding on every
-        # launch so graphs with different live extents can share the buffers.
+        # Initialize padding for the consumed token tiles and scale atoms.
         encoded = tl.full((BLOCK,), 0, tl.uint8)
         sf = tl.full((BLOCK // 32,), 0, tl.uint8)
 
-    tl.store(data + row * HIDDEN + cols, encoded, (row < capacity) & (cols < HIDDEN))
+    tl.store(data + row * HIDDEN + cols, encoded, (row < staged_rows) & (cols < HIDDEN))
     tl.store(
         linear_sf + row * sf_width + sf_cols,
         sf,
-        (row < capacity) & (sf_cols < sf_width),
+        (row < staged_rows) & (sf_cols < sf_width),
     )
-    # The 32x4x4 scale atom, including row padding beyond capacity.
+    # The 32x4x4 scale atom, including row padding beyond the last token tile.
     offset = (
         ((row // 128) * (sf_width // 4) + sf_cols // 4) * 512
         + (row % 32) * 16
@@ -65,18 +64,18 @@ def _stage_shared_bf16_kernel(
     tl.store(blocked_sf + offset, sf, sf_cols < sf_width)
 
 
-def stage_shared_bf16(x, workspace):
+def stage_shared_bf16(x, workspace, staged_rows):
     """Write the existing data and scale buffers without temporary tensors."""
-    capacity, hidden = workspace.shared_x.shape
+    hidden = workspace.shared_x.shape[1]
     _stage_shared_bf16_kernel[
-        (triton.cdiv(hidden, 1024), triton.cdiv(capacity, 128) * 128)
+        (triton.cdiv(hidden, 1024), triton.cdiv(staged_rows, 128) * 128)
     ](
         x,
         workspace.shared_x.view(torch.uint8),
         workspace.shared_x_sf_linear.view(torch.uint8),
         workspace.shared_x_sf.view(torch.uint8),
         x.shape[0],
-        capacity,
+        staged_rows,
         hidden,
         1024,
         num_warps=4,

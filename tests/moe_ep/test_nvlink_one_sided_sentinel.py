@@ -29,6 +29,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import functools
+import socket
 import os
 import traceback
 import warnings
@@ -46,7 +47,8 @@ from flashinfer.moe_ep.backends.split.comm.nvlink_one_sided import (
     config as one_sided_config,
 )
 
-from ._mpi_launch import adopt_mpi_launch
+from tests.comm.test_helpers.distributed import connect_tcp_store, start_tcp_store
+from ._mpi_launch import adopt_mpi_launch, init_mpi_or_torchrun_process_group
 
 _DEFECT_ENV = "FLASHINFER_TEST_MOE_A2A_SENTINEL_DEFECT"
 _IDS_SENTINEL = -2004318072  # 0x88888888, the expert-id rows' sentinel word
@@ -83,7 +85,7 @@ def _group() -> SimpleNamespace:
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
     torch.cuda.set_device(local_rank)
     if not dist.is_initialized():
-        dist.init_process_group(
+        init_mpi_or_torchrun_process_group(
             backend="cpu:gloo,cuda:nccl",
             device_id=torch.device("cuda", local_rank),
             timeout=timedelta(minutes=30),
@@ -1228,16 +1230,10 @@ def _child_main(body, args, rendezvous, rank, world, device, pipe) -> None:
 
     try:
         torch.cuda.set_device(device)
-        # A child of a torchrun worker inherits TORCHELASTIC_USE_AGENT_STORE,
-        # with which a tcp:// rendezvous only connects to a store that the
-        # elastic agent hosts. The children's store is hosted by rank 0's child.
-        os.environ.pop("TORCHELASTIC_USE_AGENT_STORE", None)
+        timeout = timedelta(minutes=5)
+        store = connect_tcp_store(*rendezvous, timeout=timeout)
         dist.init_process_group(
-            "gloo",
-            init_method=rendezvous,
-            rank=rank,
-            world_size=world,
-            timeout=timedelta(minutes=5),
+            "gloo", store=store, rank=rank, world_size=world, timeout=timeout
         )
         _use_planted_defect(setattr)
         _record_protocols(setattr)
@@ -1256,7 +1252,6 @@ def _child_main(body, args, rendezvous, rank, world, device, pipe) -> None:
 def _in_child_process(body, *args, timeout=600) -> list:
     """body(*args) -> failures in a child process of every rank, with its own
     process group: a kernel that traps loses the child's CUDA context only."""
-    import socket
     import sys
 
     import torch.multiprocessing as mp
@@ -1272,11 +1267,12 @@ def _in_child_process(body, *args, timeout=600) -> list:
         sys.path.insert(0, repo_root)
 
     g = _group()
+    server = None
     rendezvous = None
     if g.rank == 0:
-        with socket.socket() as sock:
-            sock.bind(("", 0))
-            rendezvous = f"tcp://{socket.gethostname()}:{sock.getsockname()[1]}"
+        host = socket.gethostname()
+        server = start_tcp_store(host)
+        rendezvous = (host, server.port)
     rendezvous = _all_gather(rendezvous)[0]
     context = mp.get_context("spawn")
     receiver, sender = context.Pipe(duplex=False)
@@ -1295,6 +1291,7 @@ def _in_child_process(body, *args, timeout=600) -> list:
     if child.is_alive():
         child.kill()
         child.join()
+    del server  # Keep rank 0's store bound until its child exits.
     if failures is None:
         return [f"child process ended without a result, exit code {child.exitcode}"]
     return failures

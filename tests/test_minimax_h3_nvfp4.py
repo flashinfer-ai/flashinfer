@@ -395,6 +395,7 @@ def test_prepared_instances_run_on_independent_streams() -> None:
     assert torch.count_nonzero(second_sf).item() > 0
 
 
+@pytest.mark.gpu_resources(count=2)
 def test_prepared_api_runs_on_the_tensors_device_stream() -> None:
     """Tensors on a device that is not the current one launch on that device's
     current torch stream: the stages wait for the input written there and a

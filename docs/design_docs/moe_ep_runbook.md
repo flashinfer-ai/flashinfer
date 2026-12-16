@@ -750,6 +750,21 @@ v2 measurement policies select eager or graph execution, event or CUPTI timing,
 and hot or cold L2. Finalized forward timing includes staging and output
 handling. Weight preparation stays outside measurement.
 
+Frameworks that prepare fixed serving workspaces can call
+`layer.tune_workspace(tensors, capacity)` collectively in an `autotune_v2`
+context. Pass `kernel_variant="inference"` or `"genphase"` to tune one
+variant. Supply a representative batch for that capacity. FlashInfer reads a
+compatible variant and knobs before allocating workspace storage. On a miss,
+tune mode benchmarks candidates and replay mode returns `None`. For a returned
+config `winner`, create and warm the serving workspace before capture.
+
+```python
+workspace = layer.create_workspace(
+    capacity, kernel_variant=winner.kernel_variant, knobs=winner.knobs
+)
+layer.warmup(tensors, workspace=workspace)
+```
+
 Automatic handles created by `create_workspace()` have independent selection
 state. Tune before capture in the normal flow. If later selection needs to change
 a captured default workspace, the layer allocates a replacement and retains the
@@ -1137,7 +1152,7 @@ Rules, in rough order of how easily they are violated:
   to read its CUDA events, which capture forbids. Time `g.replay()` instead
   (`benchmarks/moe_ep/bench_moe_ep_fleet.py --cuda-graph` does exactly this),
   or set `stage_hook` to record external CUDA events around each stage and read
-  them after the replay (`benchmarks/moe_ep/bench_moe_ep.py`).
+  them after the replay (`benchmarks/moe_ep/bench_moe_ep_split_layer.py`).
 - **All EP ranks must run the same sequence of eager calls and replays.**
   Ordinary collective discipline, but nixl_ep makes it sharper: its Buffer
   toggles a *host-side* double-buffer index (`buffer_idx ^= 1`) on every

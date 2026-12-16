@@ -7,8 +7,12 @@
 
 import importlib.util
 import math
+import os
 import subprocess
 import sys
+import textwrap
+from itertools import product
+
 import pytest
 import torch
 
@@ -208,6 +212,100 @@ def test_selective_aligned_extent_invalid_prefix_fails_closed_on_replay():
     assert op.error.item() & 4
     assert op.repair_error.item() == 0
     assert torch.all(result == -1)
+
+
+_CACHED_RUN = """
+    import sys
+
+    import cutlass.cute as cute
+    import torch
+
+    rows, keys, path = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
+    compile_kernel, compiles = cute.compile, []
+
+
+    def counted(*args, **kwargs):
+        compiles.append(1)
+        return compile_kernel(*args, **kwargs)
+
+
+    cute.compile = counted
+    from flashinfer.attn_scores import FP8MQATopKWrapper
+
+    heads, generator = 64, torch.Generator().manual_seed(rows + keys)
+    q = torch.randn((rows, heads, 128), generator=generator).to(torch.float8_e4m3fn)
+    k = torch.randn((keys, 128), generator=generator).to(torch.float8_e4m3fn)
+    weights = torch.rand((rows, heads), generator=generator)
+    scales = torch.rand(keys, generator=generator) + 0.5
+    op = FP8MQATopKWrapper(
+        backend="cutedsl",
+        num_heads=heads,
+        top_k=512,
+        max_context_length=12288,
+        max_chunk_size=256,
+        max_batch_size=1,
+        num_keys=keys,
+        device="cuda",
+    )
+    op.plan(
+        torch.tensor([0, rows], dtype=torch.int32, device="cuda"),
+        torch.tensor([0, keys], dtype=torch.int32, device="cuda"),
+        num_query_rows=rows,
+    )
+    selected = op.run(q.cuda(), weights.cuda(), k.cuda(), k_scale=scales.cuda())
+    torch.cuda.synchronize()
+    assert op.error.item() == op.repair_error.item() == 0
+    torch.save(
+        dict(q=q, k=k, weights=weights, scales=scales, selected=selected.cpu(),
+             compiles=len(compiles)),
+        path,
+    )
+"""
+
+
+@_requires_selective_sm100
+def test_wrapper_kernels_load_from_disk_in_new_processes(tmp_path):
+    """A fresh process loads every kernel from disk, also for new Q and K extents.
+
+    Q and K rows are dynamic kernel dimensions. The selection policy and the
+    candidate arena width still follow the K extent in steps; the extents below
+    stay in one step, so they must reuse the cold process's kernels.
+    """
+    env = dict(os.environ, FLASHINFER_WORKSPACE_BASE=str(tmp_path / "workspace"))
+    for name in ("FLASHINFER_CUTE_DSL_DISABLE_CACHE", "FLASHINFER_DISABLE_JIT"):
+        env.pop(name, None)
+
+    def run(label, rows, keys):
+        path = tmp_path / f"{label}.pt"
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                textwrap.dedent(_CACHED_RUN),
+                str(rows),
+                str(keys),
+                str(path),
+            ],
+            env=env,
+            check=True,
+            timeout=1800,
+        )
+        result = torch.load(path)
+        expected = _rows(
+            result["q"].cuda(),
+            result["weights"].cuda(),
+            result["k"].cuda(),
+            result["scales"].cuda(),
+            [rows],
+            [keys],
+            1,
+        )
+        _check_selection(result["selected"].cuda(), expected, 512)
+        return result["compiles"]
+
+    assert run("cold", 256, 8192) > 0
+    assert run("hit", 256, 8192) == 0
+    assert run("new_extents", 192, 10240) == 0
 
 
 @pytest.mark.parametrize("encoding", ["fp8", "mxfp4"])
@@ -1950,6 +2048,28 @@ def test_continuous_selective_default_math_mode(encoding, expected, explicit_non
     assert wrapper.math_mode == expected
 
 
+def test_continuous_selective_acc_dtype():
+    """The wrapper validates acc_dtype with the resolved math mode and reports it."""
+    _blackwell()
+    options = dict(
+        num_heads=64,
+        top_k=2048,
+        max_context_length=1024,
+        max_chunk_size=4,
+        max_batch_size=1,
+        device="cuda",
+        logits_dtype=torch.float16,
+    )
+    assert FP8MQATopKWrapper(**options).acc_dtype == torch.float32
+    wrapper = FP8MQATopKWrapper(
+        **options, math_mode="native_fp16", acc_dtype=torch.float16
+    )
+    # The requested type: the H64 filter of a K buffer this small accumulates in FP32.
+    assert wrapper.acc_dtype == torch.float16
+    with pytest.raises(ValueError, match="acc_dtype=torch.float16 requires"):
+        FP8MQATopKWrapper(**options, acc_dtype=torch.float16)  # default math mode
+
+
 @pytest.mark.parametrize(
     "num_keys,valid", [(1024 * 1024, True), (1024 * 1024 + 1, False)]
 )
@@ -1994,7 +2114,7 @@ def _typed_model_scores(q, k, weights, mode, dtype, fp8, key_scale=None):
     else:
         dots, weights = dots.double(), weights.double()
     chains = [torch.zeros_like(dots[:, 0]) for _ in range(4)]
-    for h in range(32):
+    for h in range(q.shape[1]):
         chains[h % 4] = (
             (dots[:, h] * weights[:, h, None] + chains[h % 4])
             .to(native or torch.float32)
@@ -3828,10 +3948,13 @@ UNALIGNED_KEYS = {
     "Qwen3.8-Flash-Next": [16973, 65613],
 }
 
-# (qkv_dtype, math_mode, logits_dtype, weights_dtype)
+# (qkv_dtype, math_mode, logits_dtype, weights_dtype[, acc_dtype]); acc_dtype defaults to FP32.
 FP8_DEFAULT = ("fp8", None, torch.float32, torch.float32)
 FP8_STRICT = ("fp8", "relu_strict", torch.float32, torch.float32)
 MXFP4_NATIVE_BF16 = ("mxfp4", "native_bf16", torch.bfloat16, torch.bfloat16)
+FP16_ACC = ("fp8", "native_fp16", torch.float16, torch.bfloat16, torch.float16)
+# The wrapper's default weights type with FP16 accumulation.
+FP16_ACC_W32 = ("fp8", "native_fp16", torch.float16, torch.float32, torch.float16)
 PRECISIONS = [
     FP8_DEFAULT,
     FP8_STRICT,
@@ -3842,12 +3965,41 @@ PRECISIONS = [
     ("mxfp8", "native_bf16", torch.bfloat16, torch.bfloat16),
     ("mxfp4", None, torch.float32, torch.float32),
     MXFP4_NATIVE_BF16,
+    FP16_ACC,
 ]
 
 
+# acc_dtype=torch.float16 exists for H4 (top_k = 512, 1024 or 2048), H32 (top_k = 2048 or 512), and H64 (top_k = 2048).
+# Regular-run key count: one where the filter accumulates in FP16 (an H64 K buffer of at most 32 * top_k keys keeps FP32).
+# Kimi-K3.1-Pro is not listed: with native_fp16 it runs the GLM-5.3 kernels.
+FP16_ACC_KEYS = {
+    "DS-V3.2": 67584,
+    "GLM-5.3": 67584,
+    "GLM-5.3-Flash": 67584,
+    "DS-V4.1-Flash": 65536,
+    "Qwen3.8-Flash-Next": 65536,
+}
+# Where the filter accumulates in FP16, stated per case and not derived from the rule the kernels use.
+FP16_ACC_FILTER = {
+    ("DS-V3.2", 65536): False,
+    ("DS-V3.2", 67584): True,
+    ("GLM-5.3", 8192): True,
+    ("GLM-5.3", 67584): True,
+    ("GLM-5.3-Flash", 2048): True,
+    ("DS-V4.1-Flash", 65536): True,
+    ("Qwen3.8-Flash-Next", 16896): True,
+    ("Qwen3.8-Flash-Next", 65536): True,
+}
+
+
+def _supported(model, precision):
+    return precision[4:] != (torch.float16,) or model in FP16_ACC_KEYS
+
+
 def _precision_id(p):
-    qkv, math, logits, weights = p
-    return f"{qkv}-{math or 'default'}-{str(logits)[6:]}-w{str(weights)[6:]}"
+    qkv, math, logits, weights, *acc = p
+    acc = f"-acc{str(acc[0])[6:]}" if acc else ""
+    return f"{qkv}-{math or 'default'}-{str(logits)[6:]}-w{str(weights)[6:]}{acc}"
 
 
 def _regular_fp8(model):
@@ -3864,6 +4016,8 @@ def _cases(full):
     for model, keys in REGIME_KEYS.items():
         if full:
             for p in PRECISIONS:
+                if not _supported(model, p):
+                    continue
                 for n in keys:
                     add(model, n, p)
         else:
@@ -3872,11 +4026,21 @@ def _cases(full):
                 add(model, n, _regular_fp8(model))
             if model == "DS-V4.1-Flash":
                 add(model, 33792, MXFP4_NATIVE_BF16)
+            if model in FP16_ACC_KEYS:
+                add(model, FP16_ACC_KEYS[model], FP16_ACC)
+    for model, n in FP16_ACC_KEYS.items():
+        if full or model in ("DS-V3.2", "GLM-5.3"):
+            add(model, n, FP16_ACC_W32)
+    if not full:
+        # FP16 accumulation requested where the H64 filter keeps FP32.
+        add("DS-V3.2", 65536, FP16_ACC)
     for model, keys in UNALIGNED_KEYS.items():
         precisions = (
             [p for p in PRECISIONS if p[0] == "fp8"] if full else [_regular_fp8(model)]
         )
         for p in precisions:
+            if not _supported(model, p):
+                continue
             for n in keys if full else keys[:1]:
                 add(model, n, p, "-unaligned")
     return cases
@@ -3886,30 +4050,70 @@ _DISTRIBUTIONS = ["ramp", "ties", "constant", "negative", "hot"]
 
 
 def _distribution_cases(full):
+    def fp16(model, dist):
+        n = FP16_ACC_KEYS[model]
+        return pytest.param(
+            model,
+            n,
+            FP16_ACC,
+            dist,
+            id=f"{model}-N{n}-{_precision_id(FP16_ACC)}-{dist}",
+        )
+
     if not full:
-        return [pytest.param("DS-V3.2", 65536, "ramp", id="DS-V3.2-N65536-ramp")]
+        return [
+            pytest.param(
+                "DS-V3.2", 65536, FP8_DEFAULT, "ramp", id="DS-V3.2-N65536-ramp"
+            ),
+            fp16("DS-V3.2", "hot"),
+            fp16("GLM-5.3-Flash", "ties"),
+        ]
     cases = []
     for model, keys in REGIME_KEYS.items():
         n = keys[len(keys) // 2]
         for dist in _DISTRIBUTIONS:
             if model == "Qwen3.8-Flash-Next" and dist in ("ramp", "negative"):
                 continue  # Qwen fixes unit key scales and constant positive weights
-            cases.append(pytest.param(model, n, dist, id=f"{model}-N{n}-{dist}"))
+            cases.append(
+                pytest.param(model, n, FP8_DEFAULT, dist, id=f"{model}-N{n}-{dist}")
+            )
+    for model in FP16_ACC_KEYS:
+        for dist in _DISTRIBUTIONS:
+            if model == "Qwen3.8-Flash-Next" and dist in ("ramp", "negative"):
+                continue  # Qwen fixes unit key scales and constant positive weights
+            cases.append(fp16(model, dist))
     return cases
 
 
 def _live_extent_cases(full):
+    def fp16(model):
+        # The serving call shape: a K buffer planned for the longest context, a step
+        # with a short context and fewer query rows than the chunk.
+        n = REGIME_KEYS[model][-1]
+        live_kv = min(n * PRESETS[model][2], 65536)
+        return pytest.param(
+            model,
+            n,
+            FP16_ACC,
+            3001,
+            live_kv,
+            id=f"{model}-N{n}-{_precision_id(FP16_ACC)}-liveQ3001-liveKV{live_kv}",
+        )
+
     if not full:
         return [
             pytest.param(
                 "DS-V3.2",
                 1048576,
+                FP8_DEFAULT,
                 5000,
                 65536,
                 id="DS-V3.2-N1048576-liveQ5000-liveKV65536",
-            )
+            ),
+            fp16("DS-V3.2"),
+            fp16("GLM-5.3"),
         ]
-    cases = []
+    cases = [fp16(model) for model in FP16_ACC_KEYS]
     for model, keys in REGIME_KEYS.items():
         ratio = PRESETS[model][2]
         for n, live_q, live_kv in (
@@ -3920,6 +4124,7 @@ def _live_extent_cases(full):
                 pytest.param(
                     model,
                     n,
+                    FP8_DEFAULT,
                     live_q,
                     live_kv,
                     id=f"{model}-N{n}-liveQ{live_q}-liveKV{live_kv}",
@@ -3962,6 +4167,11 @@ def _supplied_rows_cases(full):
                 add(model, n, p, 1000)
         add(model, keys[len(keys) // 2], FP8_DEFAULT, 4096)
         add(model, keys[len(keys) // 2], PRECISIONS[7], 4096)
+    # FP16 accumulation: one TP rank's share of a chunk, and a short last chunk.
+    for model, n in FP16_ACC_KEYS.items():
+        add(model, n, FP16_ACC, 4096)
+        if full:
+            add(model, n, FP16_ACC, 1000)
     if full:
         for model, keys in UNALIGNED_KEYS.items():
             for n in keys:
@@ -3971,14 +4181,39 @@ def _supplied_rows_cases(full):
 
 def pytest_generate_tests(metafunc):
     full = bool(metafunc.config.getoption("--full", default=False))
-    if metafunc.function.__name__ == "test_selective_production_supplied_rows":
+    if metafunc.function.__name__ == "test_return_topk_scores":
+        metafunc.parametrize(
+            "model,encoding,mode,dtype,role,weight,batch,long_context",
+            _score_graph_cases(full),
+            ids=_score_graph_param_id,
+        )
+    elif metafunc.function.__name__ == "test_selective_production_supplied_rows":
         metafunc.parametrize("model,n,precision,live_q", _supplied_rows_cases(full))
     elif metafunc.function.__name__ == "test_selective_production_geometry":
         metafunc.parametrize("model,n,precision", _cases(full))
     elif metafunc.function.__name__ == "test_selective_production_score_distributions":
-        metafunc.parametrize("model,n,distribution", _distribution_cases(full))
+        metafunc.parametrize(
+            "model,n,precision,distribution", _distribution_cases(full)
+        )
     elif metafunc.function.__name__ == "test_selective_production_live_extent":
-        metafunc.parametrize("model,n,live_q,live_kv", _live_extent_cases(full))
+        metafunc.parametrize(
+            "model,n,precision,live_q,live_kv", _live_extent_cases(full)
+        )
+    elif (
+        metafunc.function.__name__
+        == "test_selective_production_fp16_acc_extreme_inputs"
+    ):
+        # Qwen3.8-Flash-Next uses unit-scale FP8 inputs (no 2**-9 Q rescale), so +-448 extreme inputs apply to the
+        # 448 / amax presets only (generic H4 +-448 is covered by test_selective_production_fp16_acc_generic_h4).
+        models = [m for m in sorted(FP16_ACC_KEYS) if m != "Qwen3.8-Flash-Next"]
+        metafunc.parametrize("model", models if full else ["DS-V3.2", "GLM-5.3-Flash"])
+    elif metafunc.function.__name__ == "test_selective_production_fp16_acc_recall":
+        metafunc.parametrize(
+            "model",
+            sorted(FP16_ACC_KEYS)
+            if full
+            else ["DS-V3.2", "GLM-5.3-Flash", "Qwen3.8-Flash-Next"],
+        )
 
 
 def _block_scale(values, scale_bytes):
@@ -3994,13 +4229,19 @@ class _Problem:
         self, model, n, precision, distribution="signed", seed=0, live_q=Q, live_kv=None
     ):
         heads, top_k, ratio = PRESETS[model]
-        qkv, math, logits, wdtype = precision
+        qkv, math, logits, wdtype, *acc = precision
+        self.acc = acc[0] if acc else torch.float32
+        # An H64 K buffer of at most 32 * top_k keys keeps FP32 accumulation.
+        self.fp16_filter = self.acc == torch.float16 and (
+            heads in (4, 32) or n > 32 * top_k
+        )
         self.model, self.heads, self.top_k, self.ratio = model, heads, top_k, ratio
         # Capacity is n physical keys (n * ratio original tokens) and Q query rows; the plan
         # may describe a shorter live context and fewer live query rows.
         self.n, self.kv = n, n * ratio
         self.live_q = live_q
         self.live_kv = self.kv if live_kv is None else live_kv
+        self.distribution = distribution
         assert self.live_q <= self.live_kv <= self.kv and 0 < self.live_q <= Q
         self.qkv, self.math, self.logits, self.wdtype = qkv, math, logits, wdtype
         self.qwen = model == "Qwen3.8-Flash-Next"
@@ -4036,6 +4277,10 @@ class _Problem:
                 k = k * 0.125
                 hot = torch.randint(0, n, (max(1, n // 4096),), device=dev, generator=g)
                 k[hot] *= 16.0  # a few keys dominate
+            if self.acc == torch.float16 and not self.qwen:
+                # Q of order 64, towards the range a 448 / amax producer fills: the filter multiplies its Q tiles by
+                # 2**-9, which would leave values of order 1 with almost no precision. Qwen skips the Q rescale.
+                q = q * 64.0
             self.q = q.to(torch.float8_e4m3fn)
             self.k = k.to(torch.float8_e4m3fn)
             if qkv == "mxfp8":
@@ -4102,6 +4347,7 @@ class _Problem:
             device="cuda",
             qkv_dtype=self.qkv,
             math_mode=self.math,
+            acc_dtype=self.acc,
             logits_dtype=self.logits,
             weights_dtype=self.wdtype,
             model_config=self.model
@@ -4123,7 +4369,11 @@ class _Problem:
         prev = torch.backends.cuda.matmul.allow_tf32
         torch.backends.cuda.matmul.allow_tf32 = False
         try:
-            dots = (self.qf[row] @ self.kf[:end].T).relu_()  # [H, end]
+            qrow = self.qf[row]
+            if self.fp16_filter and not self.qwen:
+                # The FP16-accumulating filter reads Q times 2**-9, re-rounded to E4M3 (skipped for unit-scale Qwen).
+                qrow = (qrow * 2.0**-9).to(torch.float8_e4m3fn).float() * 512.0
+            dots = (qrow @ self.kf[:end].T).relu_()  # [H, end]
         finally:
             torch.backends.cuda.matmul.allow_tf32 = prev
         w = self.weights[row].float()
@@ -4131,9 +4381,20 @@ class _Problem:
         fp32 = (dots * w[:, None]).sum(0) * scale
         # Magnitude of the summed terms bounds the rounding error of reordered sums.
         mag = (dots * w.abs()[:, None]).sum(0) * scale.abs()
-        if self.math in ("native_bf16", "native_fp16"):
+        math = self.math
+        if math in ("native_bf16", "native_fp16"):
             dt = self.logits
-            factor = 512 if (self.math == "native_fp16" and self.qkv == "fp8") else 1
+            # FP8 dots reach the FP16 head math divided by 512 (FP32 accumulators: when they are packed;
+            # FP16 accumulators: through the rescaled Q); unit-scale Qwen FP16 accumulation skips that rebalance.
+            factor = (
+                512
+                if (
+                    math == "native_fp16"
+                    and self.qkv == "fp8"
+                    and not (self.fp16_filter and self.qwen)
+                )
+                else 1
+            )
             rd = (dots / factor).to(dt).double()
             rw = (w * factor).to(dt).double()
             chains = [
@@ -4198,6 +4459,31 @@ def _check_rows(selected, problem):
         )
 
 
+def _check_fp16_acc(op, problem):
+    """A valid TopK does not show that the filter accumulated in FP16: the native_fp16
+    kernels return one too, and so does the exact recovery behind a filter that let too
+    many keys through."""
+    if problem.acc != torch.float16:
+        return
+    engine = op._capacity_plan._engine
+    assert engine.fp16_acc == problem.fp16_filter
+    expected = FP16_ACC_FILTER.get((problem.model, problem.n))
+    assert expected is None or engine.fp16_acc == expected
+    # FP16 accumulation runs on B200 and B300. On SM103 (B300), the H64 filter is
+    # compiled with --gpu-arch sm_100f to avoid a ptxas sm_103a epilogue scheduling
+    # regression while keeping identical 4-chain FP16 summation order across SM100/SM103.
+    sm103 = torch.cuda.get_device_capability() == (10, 3)
+    assert engine.filter_gpu_arch == (
+        "sm_100f" if problem.fp16_filter and problem.heads == 64 and sm103 else None
+    )
+    # The exact recovery is for the few rows the filter cannot settle; it would also hide
+    # a filter whose scores are wrong, so its share of the live rows is bounded (not for
+    # the distributions built to force recovery). One task is a block of 128 / heads rows.
+    if problem.distribution == "signed":
+        recovered_rows = int(engine.recovery_queue[0]) * (128 // problem.heads)
+        assert recovered_rows * 16 <= problem.live_q, (recovered_rows, problem.live_q)
+
+
 def _run_and_check(problem, *, replay_change=True, repeats=3):
     op = problem.wrapper()
     qo = torch.tensor([0, problem.live_q], device="cuda", dtype=torch.int32)
@@ -4211,6 +4497,8 @@ def _run_and_check(problem, *, replay_change=True, repeats=3):
     assert op.error.item() == 0 and op.repair_error.item() == 0
     _check_structure(eager, problem)
     _check_rows(eager, problem)
+    _check_fp16_acc(op, problem)
+
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         replayed = op.run(problem.q, problem.weights, problem.k, **problem.run_kwargs())
@@ -4250,20 +4538,25 @@ def test_selective_production_geometry(model, n, precision):
     _run_and_check(_Problem(model, n, precision))
 
 
-def test_selective_production_score_distributions(model, n, distribution):
+def test_selective_production_score_distributions(model, n, precision, distribution):
     """Skewed, tied, constant, all-negative and heavy-hitter scores force exact recovery paths."""
     _blackwell()
     _run_and_check(
-        _Problem(model, n, FP8_DEFAULT, distribution=distribution),
+        _Problem(model, n, precision, distribution=distribution),
         replay_change=False,
         repeats=2,
     )
 
 
-def test_selective_production_live_extent(model, n, live_q, live_kv):
-    """Check padding and KV bounds when a live step uses less than plan capacity."""
+def test_selective_production_live_extent(model, n, precision, live_q, live_kv):
+    """Capacity-planned kernels (chosen for n keys and Q rows) on a shorter live step.
+
+    Serving plans capacity for the longest context and the full chunk; a step may carry
+    fewer query rows (the last chunk) and a much shorter context. Rows beyond the live
+    query prefix must be -1; keys beyond the live context must never be selected.
+    """
     _blackwell()
-    _run_and_check(_Problem(model, n, FP8_DEFAULT, live_q=live_q, live_kv=live_kv))
+    _run_and_check(_Problem(model, n, precision, live_q=live_q, live_kv=live_kv))
 
 
 def test_selective_production_supplied_rows(model, n, precision, live_q):
@@ -4303,6 +4596,7 @@ def test_selective_production_supplied_rows(model, n, precision, live_q):
             assert k3_rows == {supplied}, (k3_rows, supplied)
         _check_structure(selected, view)
         _check_rows(selected, view)
+        _check_fp16_acc(op, problem)
         if capture:
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
@@ -6368,3 +6662,628 @@ def test_candidate_score_cache_across_capacities(mode, weight, next_rows):
             current = _compile_score.cache_info()
             assert current.misses == prior.misses and current.hits >= prior.hits + 3
         _check_short_candidate(out, q, k, w, mode, ends, blocks)
+
+
+def test_selective_production_fp16_acc_extreme_inputs(model):
+    """Every Q and K value at +-448, the E4M3 maximum: each dot is the largest any input
+    can produce, 128 * 448 * 448 in either direction, and so is every partial sum on the
+    way. FP16 accumulation still returns the TopK of the oracle."""
+    _blackwell()
+    n = FP16_ACC_KEYS[model]
+    problem = _Problem(model, n, FP16_ACC)
+    heads = problem.heads
+    g = torch.Generator(device="cuda").manual_seed(n)
+
+    def sign(*shape):
+        return torch.randint(0, 2, shape, device="cuda", generator=g).float() * 2 - 1
+
+    q = (448.0 * sign(Q, heads, 1)).expand(Q, heads, 128).contiguous()
+    k = (448.0 * sign(n, 1)).expand(n, 128).contiguous()
+    problem.q, problem.k = q.to(torch.float8_e4m3fn), k.to(torch.float8_e4m3fn)
+    problem.qf, problem.kf = problem.q.float(), problem.k.float()
+    # Small weights keep the FP16 head sums finite (that part is the head math of
+    # native_fp16, whatever the accumulators); distinct key scales order the keys.
+    w = (torch.rand((Q, heads), device="cuda", generator=g) + 1.0) * 1e-5
+    problem.weights = w.to(problem.wdtype)
+    scale = torch.linspace(0.5, 1.0, n, device="cuda")
+    scale = scale[torch.randperm(n, device="cuda", generator=g)].contiguous()
+    problem.k_scale = problem.kscale_f = scale
+    problem.oracle_cache.clear()
+    _run_and_check(problem)
+
+
+def test_selective_production_fp16_acc_recall(model):
+    """Q that fills the E4M3 range, as 448 / amax quantization leaves it (or unit-range Q
+    for Qwen3.8-Flash-Next): FP16 accumulation returns at least 99.5% of the exact TopK
+    of the sampled rows. The oracle of the other tests follows the rescaled Q, so it
+    cannot show what the rescale loses."""
+    _blackwell()
+    problem = _Problem(model, FP16_ACC_KEYS[model], FP16_ACC)
+    if not problem.qwen:
+        q = problem.qf
+        problem.q = (q * (448.0 / q.abs().amax(dim=-1, keepdim=True))).to(
+            torch.float8_e4m3fn
+        )
+        problem.qf = problem.q.float()
+    op = problem.wrapper()
+    qo = torch.tensor([0, problem.live_q], device="cuda", dtype=torch.int32)
+    kv = torch.tensor([0, problem.live_kv], device="cuda", dtype=torch.int32)
+    op.prepare_pool(problem.k, k_scale=problem.k_scale)
+    op.plan(qo, kv)
+    selected = op.run(problem.q, problem.weights, problem.k, **problem.run_kwargs())
+    torch.cuda.synchronize()
+    assert op.error.item() == 0 and op.repair_error.item() == 0
+    _check_structure(selected, problem)
+    _check_fp16_acc(op, problem)
+    recall = []
+    for row in problem.rows:
+        end = int(problem.ends[row])
+        dots = (problem.qf[row].double() @ problem.kf[:end].double().T).relu_()
+        exact = (dots * problem.weights[row].double()[:, None]).sum(0)
+        exact = exact * problem.kscale_f[:end].double()
+        top = exact.topk(problem.top_k).indices
+        recall.append(torch.isin(selected[row].long(), top).float().mean().item())
+    assert sum(recall) / len(recall) >= 0.995, recall
+
+
+@pytest.mark.parametrize(
+    "top_k,n,wdtype",
+    [
+        (512, 16384, torch.bfloat16),
+        (512, 65536, torch.float32),
+        (1024, 32768, torch.bfloat16),
+        (2048, 65536, torch.bfloat16),
+    ],
+    ids=["k512-N128", "k512-N64-wfp32", "k1024-N128", "k2048-N128"],
+)
+def test_selective_production_fp16_acc_generic_h4(top_k, n, wdtype):
+    """Generic H4 (model_config=None, per-key k_scale, learnable weights) with FP16
+    accumulation across top_k=512/1024/2048 and both N=128 and N=64 paths: rescales Q
+    by 2**-9, handles +-448 extreme inputs, and achieves >= 99.5% exact TopK recall."""
+    _blackwell()
+    dev = "cuda"
+    q_rows = 1024
+    g = torch.Generator(device=dev).manual_seed(1337 + top_k + n)
+    q = torch.randn((q_rows, 4, 128), device=dev, generator=g)
+    q = (q * (448.0 / q.abs().amax(dim=-1, keepdim=True))).to(torch.float8_e4m3fn)
+    k = torch.randn((n, 128), device=dev, generator=g).to(torch.float8_e4m3fn)
+    ks = torch.exp2(torch.randint(-3, 2, (n,), device=dev, generator=g).float())
+    w = (torch.rand((q_rows, 4), device=dev, generator=g) * 0.05 + 0.01).to(wdtype)
+
+    op = FP8MQATopKWrapper(
+        backend="cutedsl",
+        num_heads=4,
+        head_dim=128,
+        top_k=top_k,
+        math_mode="native_fp16",
+        acc_dtype=torch.float16,
+        weights_dtype=wdtype,
+        compression_ratio=1,
+        max_context_length=n,
+        max_chunk_size=q_rows,
+        max_batch_size=1,
+        device=dev,
+        num_keys=n,
+        qkv_dtype="fp8",
+        logits_dtype=torch.float16,
+    )
+    qo = torch.tensor([0, q_rows], device=dev, dtype=torch.int32)
+    kv = torch.tensor([0, n], device=dev, dtype=torch.int32)
+    op.prepare_pool(k, k_scale=ks)
+    op.plan(qo, kv)
+    selected = op.run(q, w, k, k_scale=ks).clone()
+    torch.cuda.synchronize()
+    assert op.error.item() == 0 and op.repair_error.item() == 0
+    engine = op._capacity_plan._engine
+    assert engine.fp16_acc and engine.filter_gpu_arch is None
+    assert int(engine.recovery_queue[0]) * 32 * 16 <= q_rows
+
+    qf, kf, wf, ksf = q.float(), k.float(), w.float(), ks.float()
+    recall = []
+    for row in range(0, q_rows, q_rows // 16):
+        end = n - q_rows + row + 1
+        dots = (qf[row].double() @ kf[:end].double().T).relu_()
+        exact = (dots * wf[row].double()[:, None]).sum(0) * ksf[:end].double()
+        top = exact.topk(top_k).indices
+        sel = selected[row].long()
+        assert (sel >= 0).all() and (sel < end).all() and sel.unique().numel() == top_k
+        recall.append(torch.isin(sel, top).float().mean().item())
+    assert sum(recall) / len(recall) >= 0.995, recall
+
+    # Extreme +-448 inputs on generic H4 (verifies 2**-9 Q rescale prevents FP16 overflow).
+    if top_k == 512 and n == 16384:
+
+        def _sign(*shape):
+            return torch.randint(0, 2, shape, device=dev, generator=g).float() * 2 - 1
+
+        qx = (
+            (448.0 * _sign(q_rows, 4, 1))
+            .expand(q_rows, 4, 128)
+            .to(torch.float8_e4m3fn)
+            .contiguous()
+        )
+        kx = (448.0 * _sign(n, 1)).expand(n, 128).to(torch.float8_e4m3fn).contiguous()
+        wx = ((torch.rand((q_rows, 4), device=dev, generator=g) + 1.0) * 1e-5).to(
+            wdtype
+        )
+        ksx = torch.linspace(0.5, 1.0, n, device=dev)[
+            torch.randperm(n, device=dev, generator=g)
+        ].contiguous()
+        op.prepare_pool(kx, k_scale=ksx)
+        op.plan(qo, kv)
+        selx = op.run(qx, wx, kx, k_scale=ksx).clone()
+        torch.cuda.synchronize()
+        assert op.error.item() == 0 and op.repair_error.item() == 0
+        qxf, kxf, wxf, ksxf = qx.float(), kx.float(), wx.float(), ksx.float()
+        xrecall = []
+        for row in (0, q_rows // 2, q_rows - 1):
+            end = n - q_rows + row + 1
+            s = selx[row].long()
+            assert (s >= 0).all() and (s < end).all() and s.unique().numel() == top_k
+            dots = (qxf[row].double() @ kxf[:end].double().T).relu_()
+            exact = (dots * wxf[row].double()[:, None]).sum(0) * ksxf[:end].double()
+            kth = exact.topk(top_k).values[-1]
+            # Exact-score tie-aware recall: scores reaching at least the k-th exact score.
+            xrecall.append((exact[s] >= kth - 1e-3 * kth.abs()).float().mean().item())
+        assert sum(xrecall) / len(xrecall) >= 0.995, xrecall
+
+
+def _score_graph_param_id(value):
+    if isinstance(value, torch.dtype):
+        return str(value).removeprefix("torch.")
+    if isinstance(value, bool):
+        return "long-context" if value else "small"
+    return None
+
+
+def _score_graph_cases(full):
+    if full:
+        from flashinfer.experimental.attn_scores.indexer_config import MODEL_CONFIGS
+
+        for model in MODEL_CONFIGS:
+            roles = ("ordinary",)
+            if model == "DS-V4.1-Flash":
+                roles += ("publisher", "consumer")
+            for role in roles:
+                encodings = (
+                    ("fp8", "mxfp8", "mxfp4") if role == "ordinary" else ("mxfp4",)
+                )
+                for encoding in encodings:
+                    modes = ["relu_strict", "native_bf16", "native_fp16"]
+                    if role == "ordinary" and encoding != "mxfp8":
+                        modes.append("relu_fast")
+                    for mode, dtype, weight, batch in product(
+                        modes,
+                        (torch.float16, torch.bfloat16, torch.float32),
+                        (torch.float32, torch.bfloat16),
+                        (1, 2),
+                    ):
+                        yield model, encoding, mode, dtype, role, weight, batch, False
+                yield (
+                    model,
+                    "mxfp4",
+                    "native_bf16",
+                    torch.float32,
+                    role,
+                    torch.bfloat16,
+                    2,
+                    True,
+                )
+    for model, encoding, mode, dtype, role in (
+        ("DS-V3.2", "fp8", "relu_strict", torch.float32, "ordinary"),
+        ("DS-V4-Flash", "mxfp4", "relu_fast", torch.float16, "ordinary"),
+        ("DS-V4-Pro", "mxfp4", "relu_strict", torch.bfloat16, "ordinary"),
+        ("GLM-5.3-Flash", "fp8", "native_bf16", torch.bfloat16, "ordinary"),
+        ("GLM-5.3", "fp8", "native_fp16", torch.float32, "ordinary"),
+        ("Qwen3.8-Flash-Next", "fp8", "relu_strict", torch.float16, "ordinary"),
+        ("Qwen3.8-Flash-Next", "mxfp8", "relu_strict", torch.float32, "ordinary"),
+        ("Qwen3.8-Flash-Next", "mxfp4", "relu_strict", torch.float32, "ordinary"),
+        ("Kimi-K3.1-Pro", "fp8", "relu_strict", torch.float32, "ordinary"),
+        ("DS-V4.1-Flash", "mxfp8", "native_fp16", torch.float32, "ordinary"),
+        ("DS-V4.1-Flash", "mxfp4", "native_bf16", torch.float32, "publisher"),
+        ("DS-V4.1-Flash", "mxfp4", "relu_strict", torch.float16, "consumer"),
+        ("DS-V4.1-Flash", "mxfp4", "native_bf16", torch.bfloat16, "packed_consumer"),
+        ("DS-V4.1-Flash", "mxfp4", "relu_strict", torch.float32, "det_consumer"),
+    ):
+        if full and role != "det_consumer":
+            continue
+        weight = (
+            torch.bfloat16
+            if role == "packed_consumer" or model == "GLM-5.3-Flash"
+            else torch.float32
+        )
+        for batch in (1, 2):
+            yield model, encoding, mode, dtype, role, weight, batch, False
+
+
+def test_return_topk_scores(
+    model, encoding, mode, dtype, role, weight, batch, long_context
+):
+    _check_score_graph(model, encoding, mode, dtype, role, weight, batch, long_context)
+
+
+@pytest.mark.parametrize("model", ["Qwen3.8-Flash-Next", "GLM-5.3-Flash", "DS-V3.2"])
+def test_return_scores_with_fp16_accumulation(model):
+    _check_score_graph(
+        model,
+        "fp8",
+        "native_fp16",
+        torch.float16,
+        "ordinary",
+        torch.float32,
+        batch=2,
+        long_context=True,
+        acc_dtype=torch.float16,
+    )
+
+
+def _check_score_graph(
+    model,
+    encoding,
+    mode,
+    dtype,
+    role,
+    weight,
+    batch,
+    long_context,
+    acc_dtype=torch.float32,
+):
+    _blackwell()
+    from flashinfer.experimental.attn_scores.indexer_config import MODEL_CONFIGS
+
+    torch.manual_seed(51)
+    deterministic = model in ("DS-V3.2", "GLM-5.3") or role == "det_consumer"
+    sort = model in ("DS-V3.2", "Qwen3.8-Flash-Next")
+    if role in ("packed_consumer", "det_consumer"):
+        role = "consumer"
+    heads, _, top_k, ratio = MODEL_CONFIGS[model]
+    sort = sort or (batch == 2 and role == "consumer" and not deterministic)
+    ratio = ratio if role == "ordinary" else 1
+    rows = 256 if long_context else max(16, 256 // heads)
+    keys = batch * 32768 if role == "consumer" else 4096
+    if long_context:
+        keys = batch * 65536
+
+    def integer(shape, lo, hi):
+        return torch.randint(lo, hi, shape, device="cuda")
+
+    def payload(shape):
+        if encoding == "mxfp4":
+            data = integer((*shape, 64), 0, 256).byte()
+            values = _decode_fp4(data)
+        else:
+            data = integer((*shape, 128), -3, 4).to(torch.float8_e4m3fn)
+            values = data.float()
+        if encoding == "fp8":
+            return data, None, values
+        scales = integer((*shape, 4), 124, 128).byte()
+        return data, scales, _block_scale(values, scales)
+
+    q, qs, qr = payload((rows, heads))
+    k, ks, kr = payload((keys,))
+    if ks is None:
+        ks = torch.ones(keys, device="cuda")
+        if model != "Qwen3.8-Flash-Next":
+            ks[::2] = 0.5
+    weights = torch.full((rows, heads), 0.125, device="cuda")
+    if model == "Qwen3.8-Flash-Next":
+        weights.fill_(128**-0.5)
+    elif mode != "relu_fast":
+        weights[:, ::3] = -0.25
+    weights = weights.to(weight)
+
+    def prefix(values):
+        return torch.tensor(values, dtype=torch.int32, device="cuda")
+
+    lengths = [keys // batch] * batch
+    if batch == 2 and role == "ordinary":
+        short = rows // batch if long_context else 31
+        lengths = [short, keys - short]
+    q_prefix = [r * (rows // batch) for r in range(batch + 1)]
+    op = FP8MQATopKWrapper(
+        backend="cutedsl",
+        num_heads=heads,
+        top_k=top_k,
+        compression_ratio=ratio,
+        max_context_length=keys * ratio,
+        max_chunk_size=rows,
+        max_batch_size=batch,
+        num_keys=keys,
+        device="cuda",
+        model_config=model,
+        qkv_dtype=encoding,
+        math_mode=mode,
+        logits_dtype=dtype,
+        acc_dtype=acc_dtype,
+        return_topk_scores=True,
+        deterministic=deterministic,
+        sort=sort,
+        weights_dtype=weights.dtype,
+        publish_candidate_blocks=role == "publisher",
+        candidate_capacity=2048 if role == "consumer" else 0,
+    )
+    qo = prefix(q_prefix)
+    kv = prefix([0] + [sum(lengths[: i + 1]) * ratio for i in range(batch)])
+    blocks = None
+    if role == "consumer":
+        blocks = (
+            torch.arange(2048, device="cuda", dtype=torch.int32)
+            .expand(rows, -1)
+            .contiguous()
+        )
+        blocks[:, -1] = (
+            keys // batch
+            - rows // batch
+            + torch.arange(rows, device="cuda") % (rows // batch)
+        ) // 8
+    op.prepare_pool((k, ks))
+    if acc_dtype == torch.float16:
+        assert op._capacity_plan._engine.fp16_acc
+    dest = torch.empty((rows, top_k), dtype=torch.int32, device="cuda")
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        op.plan(qo, kv, num_query_rows=rows)
+        ids, scores = op.run_scaled(
+            q if qs is None else (q, qs),
+            (k, ks),
+            weights,
+            out=dest,
+            candidate_blocks=blocks,
+        )
+    for replay in range(2):
+        if replay and role != "consumer":
+            lengths[-1] //= 2
+            kv[-1] = sum(lengths) * ratio
+        graph.replay()
+        assert ids is dest and scores.shape == ids.shape and scores.dtype == dtype
+        assert op.error.item() == 0 and op.repair_error.item() == 0
+        for r in (0, rows // 2, rows - 1):
+            request = int(batch == 2 and r >= q_prefix[1])
+            base = sum(lengths[:request])
+            visible = (
+                lengths[request] * ratio - q_prefix[request + 1] + r + 1
+            ) // ratio
+            live = ids[r] >= 0
+            assert torch.isneginf(scores[r, ~live]).all()
+            expected_keys = torch.arange(visible, device="cuda")
+            if blocks is not None:
+                allowed = (
+                    blocks[r, :, None].long() * 8 + torch.arange(8, device="cuda")
+                ).flatten()
+                expected_keys = allowed[allowed < visible]
+            winner = ids[r, live].long()
+            assert len(winner) == min(top_k, len(expected_keys))
+            assert len(winner.unique()) == len(winner)
+            if sort:
+                assert (winner[1:] > winner[:-1]).all()
+            ref = _typed_model_scores(
+                qr[r : r + 1],
+                kr[base : base + visible],
+                weights[r : r + 1],
+                mode,
+                dtype,
+                encoding == "fp8",
+                ks[base : base + visible] if encoding == "fp8" else None,
+            )[0]
+            torch.testing.assert_close(
+                scores[r, live].float(), ref[winner], atol=0, rtol=0
+            )
+            torch.testing.assert_close(
+                scores[r, live].float().sort(descending=True).values,
+                ref[expected_keys].topk(len(winner)).values,
+                atol=0,
+                rtol=0,
+            )
+        k.zero_()
+        kr.zero_()
+    if blocks is not None:
+        blocks[1, 0] = blocks[1, 1]
+        graph.replay()
+        assert op.repair_error.item() & 0x20
+        assert (ids[1] == -1).all() and torch.isneginf(scores[1]).all()
+
+
+def test_return_scores_for_short_mxfp4_rows(monkeypatch):
+    _blackwell()
+    rows, heads, keys = 16, 32, 256
+    op = FP8MQATopKWrapper(
+        backend="cutedsl",
+        max_context_length=keys * 2,
+        max_chunk_size=rows,
+        max_batch_size=1,
+        num_keys=keys,
+        num_heads=heads,
+        device="cuda",
+        top_k=512,
+        compression_ratio=2,
+        qkv_dtype="mxfp4",
+        math_mode="relu_strict",
+        logits_dtype=torch.float32,
+        return_topk_scores=True,
+    )
+
+    def full(shape, value, dtype):
+        return torch.full(shape, value, dtype=dtype, device="cuda")
+
+    q = full((rows, heads, 64), 0x77, torch.uint8)
+    k = full((keys, 64), 0x77, torch.uint8)
+    qs = full((rows, heads, 4), 51, torch.uint8)
+    ks = full((keys, 4), 51, torch.uint8)
+    ks[0].fill_(255)
+    w = full((rows, heads), 1, torch.float32)
+    qo = torch.tensor([0, rows], device="cuda", dtype=torch.int32)
+    short_qo = qo // 2
+    op.plan(short_qo, short_qo, num_query_rows=rows // 2)
+    plan = op._capacity_plan
+    assert not plan._score_ready.any()
+    plan._scores.fill_(42)
+    normal = full((keys, 4), 127, torch.uint8)
+    op.prepare_pool((k, ks))
+    assert (plan._scores[rows // 2 :] == 42).all()
+    op.plan(qo, qo)
+    from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill import (
+        selected_scores,
+    )
+
+    def fail_warmup(*args):
+        raise RuntimeError("score warmup failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(selected_scores, "bind_scores", lambda *args: (fail_warmup, ()))
+        with pytest.raises(RuntimeError, match="score warmup failed"):
+            op.prepare_pool((k, normal))
+    assert len(plan._score_bindings) == len(plan._engines) == 1
+    assert plan._k_scale is ks
+    op.prepare_pool((k, normal))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        ids, scores = op.run(q, w, k, k_scale=ks, q_scale=qs)
+        first_ids, first_scores = ids.clone(), scores.clone()
+        ids, scores = op.run(q, w, k, k_scale=normal, q_scale=qs)
+    graph.replay()
+    live = first_ids > 0
+    assert live.any()
+    assert (first_scores[live] == math.ldexp(128 * 36 * heads, -152)).all()
+    assert torch.isneginf(first_scores[~live]).all()
+    assert (scores[ids >= 0] == math.ldexp(128 * 36 * heads, -76)).all()
+    assert torch.isneginf(scores[ids < 0]).all()
+
+    ends = torch.arange(1, 9, dtype=torch.int32, device="cuda") // 2
+    starts = torch.zeros_like(ends)
+    op.plan_ranges(starts, ends)
+    ids, scores = op.run(q[:8], w[:8], k, k_scale=normal, q_scale=qs[:8])
+    assert ids.shape == scores.shape == (8, 512)
+    assert op.error.item() == 0
+    assert (scores[ids >= 0] == math.ldexp(128 * 36 * heads, -76)).all()
+    assert torch.isneginf(scores[ids < 0]).all()
+    op.plan(qo, qo - 1)
+    ids, scores = op.run(q, w, k, k_scale=normal, q_scale=qs)
+    assert op.error.item() != 0
+    assert (ids == -1).all() and torch.isneginf(scores).all()
+    empty = torch.zeros_like(qo)
+    op.plan(empty, empty, num_query_rows=0)
+    ids, scores = op.run(q[:0], w[:0], k, k_scale=normal, q_scale=qs[:0])
+    assert ids.shape == scores.shape == (0, 512)
+
+
+def test_return_scores_mixed_recovery():
+    from dataclasses import replace
+
+    _blackwell()
+    rows, keys, heads = 32, 16384, 64
+    gen = torch.Generator(device="cuda").manual_seed(17)
+    q = torch.ones(rows, heads, 128, device="cuda").to(torch.float8_e4m3fn)
+    k = torch.randint(-3, 4, (keys, 128), generator=gen, device="cuda").to(q.dtype)
+    scale = torch.ones(keys, device="cuda")
+    weights = torch.ones(rows, heads, device="cuda")
+    op = FP8MQATopKWrapper(
+        device="cuda",
+        model_config="DS-V4-Flash",
+        max_batch_size=1,
+        max_chunk_size=rows,
+        max_context_length=4 * keys,
+        num_heads=heads,
+        top_k=512,
+        compression_ratio=4,
+        num_keys=keys,
+        return_topk_scores=True,
+    )
+    qo = torch.tensor([0, rows], device="cuda", dtype=torch.int32)
+    op.plan(qo, torch.tensor([0, keys * 4], device="cuda", dtype=torch.int32))
+    op.prepare_pool((k, scale))
+    plan = op._capacity_plan
+    engine = plan._engine
+    name, sampling = engine.stages[0]
+
+    def force_miss(*args, **kwargs):
+        sampling.compiled_fn(*args, **kwargs)
+        engine.thresholds[0].fill_(1e20)
+
+    engine.stages[0] = name, replace(sampling, compiled_fn=force_miss)
+    ids, scores = op.run(q, weights, k, k_scale=scale)
+    assert engine.recovery_queue[0].item() > 0
+    assert plan._score_ready[0].item() == 0 and plan._score_ready[1:].any()
+    ref = k.float().sum(-1).relu() * heads
+    assert (ids >= 0).all()
+    torch.testing.assert_close(scores, ref[ids.long()], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("words", [0, 8])
+def test_sorted_score_permutation(words):
+    _blackwell()
+    import cutlass
+    from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.deterministic import (
+        compile_output_sort,
+    )
+
+    k = 2048
+    ids = torch.randperm(k, device="cuda", dtype=torch.int32).repeat(3, 1)
+    ids *= 19 if words else 100003
+    ids[1, ::3] = -1
+    ids[2] = -1
+    scores = torch.randn(ids.shape, dtype=torch.bfloat16, device="cuda")
+    order = torch.where(ids < 0, torch.iinfo(ids.dtype).max, ids).argsort(1)
+    expected_ids = ids.gather(1, order)
+    expected_scores = scores.gather(1, order).masked_fill(expected_ids < 0, -torch.inf)
+    compile_output_sort(k, words, cutlass.BFloat16)(ids, scores)
+    assert torch.equal(ids, expected_ids)
+    assert torch.equal(scores, expected_scores)
+
+
+def test_return_scores_select_stream_matches_k2_fp16_ranking():
+    """Streaming K3 fallback must emit K2 ranking scores directly."""
+    _blackwell()
+    rows, heads, top_k, n = 64, 4, 512, 16384
+    op = FP8MQATopKWrapper(
+        backend="cutedsl",
+        max_context_length=n,
+        max_chunk_size=rows,
+        max_batch_size=1,
+        num_keys=n,
+        device="cuda",
+        num_heads=heads,
+        head_dim=128,
+        top_k=top_k,
+        compression_ratio=1,
+        qkv_dtype="fp8",
+        math_mode="native_fp16",
+        logits_dtype=torch.float16,
+        weights_dtype=torch.float32,
+        acc_dtype=torch.float16,
+        return_topk_scores=True,
+    )
+    # K2 rescales Q by 2**-9 in E4M3FN: 2.5 -> 2.0, 3.5 -> 4.0.
+    q = torch.zeros((rows, heads, 128), device="cuda", dtype=torch.float32)
+    q[:, 0, 0] = 2.5
+    q[:, 0, 1] = 3.5
+    q[:, 0, 2] = 64.0
+    q[:, 1, 3] = 16.0
+    q = q.to(torch.float8_e4m3fn)
+    k = torch.zeros((n, 128), device="cuda", dtype=torch.float32)
+    # High max widens histogram bins so >128 candidates share the cutoff bin,
+    # forcing crossing_precounted into select_stream.
+    k[:350, 2] = 64.0
+    k[350:450, 1] = 16.0  # K2=64.0, unrescaled FP32=56.0
+    k[450:650, 0] = 30.0  # K2=60.0, unrescaled FP32=75.0
+    k[650:, 3] = 16.0
+    k = k.to(torch.float8_e4m3fn)
+    ks = torch.ones(n, device="cuda", dtype=torch.float32)
+    ks[650:] = torch.linspace(1.0, 20.0, n - 650, device="cuda")
+    w = torch.zeros((rows, heads), device="cuda", dtype=torch.float32)
+    w[:, 0] = 1.0
+    w[:, 1] = -1.0
+    op.prepare_pool(k, k_scale=ks)
+    assert op._capacity_plan._engine.fp16_acc
+    qo = torch.tensor([0, rows], dtype=torch.int32, device="cuda")
+    kv = torch.tensor([0, n], dtype=torch.int32, device="cuda")
+    op.plan(qo, kv, num_query_rows=rows)
+    ids, scores = op.run(q, w, k, k_scale=ks)
+    r = rows - 1
+    assert op._capacity_plan._engine.counts[r].item() >= top_k
+    assert op._capacity_plan._score_ready[r].item() == 1
+    row_ids, row_sc = ids[r], scores[r].float()
+    mask_a = (row_ids >= 350) & (row_ids < 450)
+    mask_b = (row_ids >= 450) & (row_ids < 650)
+    assert int(mask_a.sum().item()) == 100 and int(mask_b.sum().item()) == 62
+    assert torch.equal(row_sc[mask_a], torch.full((100,), 64.0, device="cuda"))
+    assert torch.equal(row_sc[mask_b], torch.full((62,), 60.0, device="cuda"))

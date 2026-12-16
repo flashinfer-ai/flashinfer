@@ -22,8 +22,9 @@
 #include "cutlass_extensions/gemm/collective/collective_mma_array_mixed_input.hpp"
 #include "cutlass_extensions/gemm_configs.h"
 #include "cutlass_extensions/weight_only_quant_op.h"
+#include "flashinfer/trtllm/common/config.h"
 
-namespace tensorrt_llm {
+TRTLLM_NAMESPACE_BEGIN
 namespace kernels {
 namespace cutlass_kernels_oss {
 using tensorrt_llm::kernels::cutlass_kernels::GroupedGemmInput;
@@ -52,4 +53,4 @@ void sm90_generic_mixed_moe_small_k_kernelLauncher(
 
 }  // namespace cutlass_kernels_oss
 }  // namespace kernels
-}  // namespace tensorrt_llm
+TRTLLM_NAMESPACE_END

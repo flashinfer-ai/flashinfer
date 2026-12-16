@@ -22,6 +22,7 @@ from typing import Any, Optional, Tuple, Union
 import torch
 
 from .api_logging import (
+    experimental_auto_backends_allowed,
     flashinfer_api,
     require_experimental_auto_backends,
     warn_experimental_backend_once,
@@ -2381,9 +2382,10 @@ def _qsa_sparse_paged_attention_default(
     )  # kept for the signature; the split rule does not depend on it
     device = q.device
     major = get_compute_capability(device)[0]
-    if major not in (8, 9):
+    if major not in (8, 9, 12):
         raise RuntimeError(
-            f"QSA sparse paged attention supports SM80 through SM90, got SM{major}x"
+            "QSA sparse paged attention supports SM80 through SM90 and SM12x, "
+            f"got SM{major}x"
         )
     _qsa_check(q.ndim == 3 and k_cache.ndim == 4, "q must be 3D and k_cache 4D")
     num_rows, num_qo_heads, head_dim = q.shape
@@ -2521,13 +2523,19 @@ def _qsa_sparse_paged_attention_default(
 def _qsa_auto_backend(device: torch.device) -> str:
     """The route ``backend="auto"`` takes for an NVFP4 cache: ``"default"`` on compute capability
     8.x and 9.0; ``"cake"`` on any other capability the Cake package exports a library for
-    (``cake_jit.ARCH_BY_CAPABILITY``: 10.0, 10.3, 10.7 and 12.0, capability-exact); ``"default"``
-    anywhere else, so the default implementation reports the device the way it always has (a
-    12.1 device included, until the package ships for it)."""
+    (``cake_jit.ARCH_BY_CAPABILITY``: 10.0, 10.3, 10.7 and 12.0, capability-exact), except that
+    on 12.x, which the default implementation also serves, ``"cake"`` needs the experimental
+    opt-in (``FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS=1``) and ``"default"`` is taken
+    without it; ``"default"`` anywhere else, which serves 12.1 and reports any unsupported
+    device."""
     if device.type != "cuda":
         return "default"
     capability = get_compute_capability(device)
     if capability[0] in (8, 9):
+        return "default"
+    # Without the opt-in, stable routing must not pick the experimental backend over a
+    # stable one; on 10.x no stable backend serves NVFP4, so the call reports the opt-in.
+    if capability[0] == 12 and not experimental_auto_backends_allowed():
         return "default"
     from .experimental.cake_qsa_nvfp4.cake_jit import arch_for_capability
 
@@ -2755,8 +2763,8 @@ def qsa_sparse_paged_attention(
 
     This is vLLM's ``qsa_sparse_paged_attention`` (Qwen QSA) contract: the same arguments in the
     same order, plus the block scales ``k_sf`` / ``v_sf`` of an NVFP4 cache. The default
-    implementation runs every cache format on SM80 through SM90. NVFP4 on 10.0, 10.3, 10.7 and
-    12.0 is served by the experimental Cake backend, and an FP8 cache on SM107 at the Qwen QSA
+    implementation runs every cache format on SM80 through SM90 and SM12x. NVFP4 on 10.0, 10.3,
+    10.7 and 12.0 is also served by the experimental Cake backend, and an FP8 cache on SM107 at the Qwen QSA
     TP4 geometry (6 query heads over 1 kv head, page size 64, unit scales, selection width
     2052) is served by the specialized backend (see ``backend``).
 
@@ -2793,7 +2801,7 @@ def qsa_sparse_paged_attention(
         dims. Data and scales use the layout that
         ``nvfp4_quantize_append_paged_kv_cache_with_slot_mapping`` writes.
     backend : str
-        ``"default"`` runs the default implementation (compute capability 8.x and 9.0).
+        ``"default"`` runs the default implementation (compute capability 8.x, 9.0 and 12.x).
         ``"cake"`` runs the experimental Cake kernels of
         :mod:`flashinfer.experimental.cake_qsa_nvfp4` (NVFP4 only, on the capabilities that
         package exports a library for: 12.0 on the ``mma.sync`` programs; 10.0, 10.3 and 10.7
@@ -2815,9 +2823,10 @@ def qsa_sparse_paged_attention(
         and guarantee the layout on every replay. Outside the specialized geometry,
         ``"auto"`` selects ``"default"`` for FP8 and BF16 caches. For an NVFP4 cache
         on a capability the Cake package exports, ``"auto"`` selects ``"cake"`` only when
-        ``FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS=1`` is set and raises ``RuntimeError``
-        otherwise; anywhere else it selects ``"default"``, which reports the unsupported
-        device. The Cake kernels' results agree with the default implementation within the
+        ``FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS=1`` is set; without it, ``"auto"``
+        selects ``"default"`` on 12.0 and raises ``RuntimeError`` on 10.x. Anywhere else it
+        selects ``"default"``, which serves 8.x, 9.0 and 12.x and reports any other device
+        as unsupported. The Cake kernels' results agree with the default implementation within the
         test tolerances but are not bit-identical to it. Any other value raises
         ``ValueError``.
 
@@ -2885,7 +2894,7 @@ def qsa_sparse_paged_attention(
             raise NotImplementedError(
                 "qsa_sparse_paged_attention backend='specialized' cannot serve "
                 f"this call ({reason}), and it is never silently swapped for "
-                "another backend; 'default' serves SM80 through SM90 and "
+                "another backend; 'default' serves SM80 through SM90 and SM12x, and "
                 "'cake' serves NVFP4 caches."
             )
     if backend == "specialized":
