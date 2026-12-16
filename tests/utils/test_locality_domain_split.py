@@ -15,6 +15,8 @@ import warnings
 import pytest
 import torch
 
+from tests.utils.test_helpers.locality import two_locality_domains
+
 
 def _cuda(i: int) -> torch.device:
     # explicit descriptors: an integer device needs an accelerator backend
@@ -31,14 +33,6 @@ def _queued(locality, device_index=None) -> list:
     ]
 
 
-def _two_domains() -> bool:
-    if not torch.cuda.is_available():
-        return False
-    from flashinfer import locality_domain
-
-    return locality_domain._domain_count(torch.cuda.current_device()) == 2
-
-
 def _probe_runs() -> bool:
     """The probe's optional dependencies: the CuTe DSL (its kernel) and
     cuda-bindings (its stream handle)."""
@@ -51,7 +45,62 @@ def _probe_runs() -> bool:
     return bindings and is_cute_dsl_available()
 
 
-def test_locality_domain_deferred_release(monkeypatch):
+class _FakeDriver:
+    """The driver calls of the split allocation and the release, recorded in
+    ``calls``: ``(call, handle)`` for create, map and release, ``(call,
+    address, size)`` for unmap and free, ``("reserve", size)``. A call whose
+    record is in ``failing`` raises, as a driver error does. The address range
+    reserved is ``va``; the handles created are 10, 11, ..."""
+
+    _NAMES = {"cuMemUnmap": "unmap", "cuMemAddressFree": "free"}
+
+    def __init__(self, va: int = 1 << 40):
+        self.va, self.calls, self.failing, self.syncs = va, [], set(), []
+
+    def _record(self, call: tuple) -> None:
+        self.calls.append(call)
+        if call in self.failing:
+            raise RuntimeError(f"driver error in {call}")
+
+    def out(self, name, ctype, *args):
+        if name == "cuMemAddressReserve":
+            self._record(("reserve", args[0]))
+            return self.va
+        assert name == "cuMemCreate"
+        h = 10 + sum(c[0] == "create" for c in self.calls)
+        self._record(("create", h))
+        return h
+
+    def call(self, name, *args):
+        if name == "cuMemMap":
+            self._record(("map", args[3]))
+        elif name == "cuMemRelease":
+            self._record(("release", args[0]))
+        elif name in self._NAMES:
+            self._record((self._NAMES[name], *args))
+        else:
+            assert name == "cuMemSetAccess"
+
+
+@pytest.fixture
+def fake_driver(monkeypatch):
+    """``flashinfer.locality_domain`` on a :class:`_FakeDriver`, with empty
+    release queues, no capture and device synchronizes recorded in ``syncs``."""
+    from flashinfer import locality_domain as locality
+
+    fake = _FakeDriver()
+    monkeypatch.setattr(locality, "_driver", lambda: fake)
+    monkeypatch.setattr(locality, "_DEFERRED", {})
+    monkeypatch.setattr(locality, "_capturing", lambda device_index: False)
+    monkeypatch.setattr(
+        locality.torch.cuda,
+        "synchronize",
+        lambda device=None: fake.syncs.append(device),
+    )
+    return fake
+
+
+def test_locality_domain_deferred_release(fake_driver):
     """A mapping's finalizer only queues it (no synchronize, no driver call: it
     may run while another stream captures); ``release_deferred`` releases the
     queue. One whose release fails keeps its remaining steps in the queue (with
@@ -59,28 +108,8 @@ def test_locality_domain_deferred_release(monkeypatch):
     released."""
     from flashinfer import locality_domain as locality
 
-    calls, failing = [], {11}
-
-    class _Driver:
-        def cuMemUnmap(self, va, size):
-            calls.append(("unmap", va))
-            return (0,)
-
-        def cuMemRelease(self, h):
-            calls.append(("release", h))
-            return (1,) if h in failing else (0,)
-
-        def cuMemAddressFree(self, va, size):
-            calls.append(("free", va))
-            return (0,)
-
-    syncs = []
-    monkeypatch.setattr(locality, "_driver", _Driver)
-    monkeypatch.setattr(locality, "_capturing", lambda device_index: False)
-    monkeypatch.setattr(
-        locality.torch.cuda, "synchronize", lambda device=None: syncs.append(device)
-    )
-    monkeypatch.setattr(locality, "_DEFERRED", {})
+    calls, syncs = fake_driver.calls, fake_driver.syncs
+    fake_driver.failing.add(("release", 11))
     locality._free(0, 100, 64, [10, 11])
     locality._free(0, 200, 64, [20])
     assert not calls and not syncs and [p.va for p in _queued(locality)] == [100, 200]
@@ -88,7 +117,7 @@ def test_locality_domain_deferred_release(monkeypatch):
         locality.release_deferred()
     # the second released; the first unmapped, its handle 10 released, 11 and the
     # address range left
-    assert ("free", 200) in calls and ("free", 100) not in calls
+    assert ("free", 200, 64) in calls and ("free", 100, 64) not in calls
     assert [p.va for p in _queued(locality)] == [100]
     pending = _queued(locality)[0]
     assert not pending.ranges and pending.handles == [11] and pending.reserved
@@ -98,10 +127,10 @@ def test_locality_domain_deferred_release(monkeypatch):
         warnings.simplefilter("error")
         locality.release_deferred()
     assert calls == [("release", 11)] and [p.va for p in _queued(locality)] == [100]
-    failing.clear()
+    fake_driver.failing.clear()
     calls.clear()
     locality.release_deferred()
-    assert calls == [("release", 11), ("free", 100)] and not _queued(locality)
+    assert calls == [("release", 11), ("free", 100, 64)] and not _queued(locality)
 
 
 def test_locality_domain_queue_takes_no_lock(monkeypatch):
@@ -141,34 +170,14 @@ def test_locality_domain_queue_takes_no_lock(monkeypatch):
     assert sorted(p.va for p in _queued(locality)) == [100, 300, 400]
 
 
-def test_locality_domain_release_per_device(monkeypatch):
+def test_locality_domain_release_per_device(fake_driver, monkeypatch):
     """``release_deferred(device)`` releases only that device's mappings
     (another device may be capturing); without a device, every device's. While
     one device's drain waits in its synchronize, the other device's mappings
     stay queued, where a drain of that device finds them."""
     from flashinfer import locality_domain as locality
 
-    calls, syncs = [], []
-
-    class _Driver:
-        def cuMemUnmap(self, va, size):
-            calls.append(("unmap", va))
-            return (0,)
-
-        def cuMemRelease(self, h):
-            calls.append(("release", h))
-            return (0,)
-
-        def cuMemAddressFree(self, va, size):
-            calls.append(("free", va))
-            return (0,)
-
-    monkeypatch.setattr(locality, "_driver", _Driver)
-    monkeypatch.setattr(locality, "_capturing", lambda device_index: False)
-    monkeypatch.setattr(
-        locality.torch.cuda, "synchronize", lambda device=None: syncs.append(device)
-    )
-    monkeypatch.setattr(locality, "_DEFERRED", {})
+    calls, syncs = fake_driver.calls, fake_driver.syncs
     seen_during_sync = []
 
     def synchronize(device=None):
@@ -179,67 +188,36 @@ def test_locality_domain_release_per_device(monkeypatch):
     locality._free(0, 100, 64, [10])
     locality._free(1, 200, 64, [20])
     locality.release_deferred(_cuda(1))
-    assert syncs == [1] and calls == [("unmap", 200), ("release", 20), ("free", 200)]
+    assert syncs == [1]
+    assert calls == [("unmap", 200, 64), ("release", 20), ("free", 200, 64)]
     assert seen_during_sync == [[100]]
     assert [p.va for p in _queued(locality)] == [100]
     locality.release_deferred()
     assert syncs == [1, 0] and not _queued(locality)
 
 
-def test_split_empty_undo_failure_is_queued(monkeypatch):
+def test_split_empty_undo_failure_is_queued(fake_driver, monkeypatch):
     """A failed ``split_empty`` is undone in steps (no synchronize: nothing
     used the memory); a step whose driver call fails is queued with the ones
     after it, and ``release_deferred`` finishes them without repeating the
     done ones."""
     from flashinfer import locality_domain as locality
 
-    g, va = 1 << 21, 1 << 40
-    calls, syncs, failing = [], [], {10}
-
-    class _Driver:
-        def cuMemAddressReserve(self, size, align, addr, flags):
-            calls.append(("reserve", size))
-            return (0, va)
-
-        def cuMemCreate(self, n, prop, flags):
-            h = 10 + sum(c[0] == "create" for c in calls)
-            calls.append(("create", h))
-            return (0, h)
-
-        def cuMemMap(self, a, n, offset, h, flags):
-            calls.append(("map", h))
-            return (1,) if h == 11 else (0,)  # the second part fails
-
-        def cuMemUnmap(self, a, n):
-            calls.append(("unmap", a, n))
-            return (0,)
-
-        def cuMemRelease(self, h):
-            calls.append(("release", h))
-            return (1,) if h in failing else (0,)
-
-        def cuMemAddressFree(self, a, n):
-            calls.append(("free", a, n))
-            return (0,)
-
-    monkeypatch.setattr(locality, "_driver", _Driver)
+    g, va = 1 << 21, fake_driver.va
+    calls = fake_driver.calls
+    # mapping the second part fails, then a step of the undo
+    fake_driver.failing |= {("map", 11), ("release", 10)}
     monkeypatch.setattr(locality, "_granularity", lambda device_index: g)
-    monkeypatch.setattr(locality, "_prop", lambda device_index, domain: None)
-    monkeypatch.setattr(locality, "_capturing", lambda device_index: False)
-    monkeypatch.setattr(
-        locality.torch.cuda, "synchronize", lambda device=None: syncs.append(device)
-    )
-    monkeypatch.setattr(locality, "_DEFERRED", {})
     assert locality.split_empty(g, g, _cuda(0)) is None
     made = [("reserve", 2 * g), ("create", 10), ("map", 10), ("create", 11)]
     assert calls == made + [("map", 11), ("unmap", va, g), ("release", 10)]
     (pending,) = _queued(locality, 0)
     assert not pending.ranges and pending.handles == [10, 11] and pending.reserved
     calls.clear()
-    failing.clear()
+    fake_driver.failing.clear()
     locality.release_deferred(_cuda(0))
     assert calls == [("release", 10), ("release", 11), ("free", va, 2 * g)]
-    assert not syncs and not _queued(locality)
+    assert not fake_driver.syncs and not _queued(locality)
 
 
 def test_sm_die_map_checks_capture_on_its_device(monkeypatch):
@@ -356,62 +334,30 @@ def test_split_empty_without_the_driver_library(monkeypatch):
     assert locality._domain_count(0) is None
 
 
-def test_split_empty_undoes_a_failed_tensor_creation(monkeypatch):
+def test_split_empty_undoes_a_failed_tensor_creation(fake_driver, monkeypatch):
     """A failure to create the tensor over a mapped allocation undoes the
     allocation once, and gives None; no finalizer queues it again."""
     from flashinfer import locality_domain as locality
 
-    g, va = 1 << 21, 1 << 40
-    calls = []
-
-    class _Driver:
-        def cuMemAddressReserve(self, size, align, addr, flags):
-            return (0, va)
-
-        def cuMemCreate(self, n, prop, flags):
-            h = 10 + sum(c[0] == "create" for c in calls)
-            calls.append(("create", h))
-            return (0, h)
-
-        def cuMemMap(self, a, n, offset, h, flags):
-            return (0,)
-
-        def cuMemSetAccess(self, a, n, descs, count):
-            return (0,)
-
-        def cuMemUnmap(self, a, n):
-            calls.append(("unmap", a))
-            return (0,)
-
-        def cuMemRelease(self, h):
-            calls.append(("release", h))
-            return (0,)
-
-        def cuMemAddressFree(self, a, n):
-            calls.append(("free", a))
-            return (0,)
+    g, va = 1 << 21, fake_driver.va
 
     def as_tensor(*args, **kwargs):
         raise RuntimeError("wrapping failed")
 
-    monkeypatch.setattr(locality, "_driver", _Driver)
     monkeypatch.setattr(locality, "_granularity", lambda device_index: g)
-    monkeypatch.setattr(locality, "_prop", lambda device_index, domain: None)
-    monkeypatch.setattr(locality, "_capturing", lambda device_index: False)
     monkeypatch.setattr(
         locality, "pointer_domain", lambda ptr: 0 if ptr < va + g else 1
     )
     monkeypatch.setattr(locality.torch, "as_tensor", as_tensor)
-    monkeypatch.setattr(locality, "_DEFERRED", {})
     assert locality.split_empty(g, g, _cuda(0)) is None
     gc.collect()
-    undone = [c for c in calls if c[0] != "create"]
+    undone = [c for c in fake_driver.calls if c[0] not in ("reserve", "create", "map")]
     assert undone == [
-        ("unmap", va),
-        ("unmap", va + g),
+        ("unmap", va, g),
+        ("unmap", va + g, g),
         ("release", 10),
         ("release", 11),
-        ("free", va),
+        ("free", va, 2 * g),
     ]
     assert not _queued(locality)
 
@@ -431,7 +377,9 @@ def test_sm_die_map_encodings():
     assert mask[0] == 0b100110 and mask[1] == 1 << 4 and not any(mask[2:])
 
 
-@pytest.mark.skipif(not _two_domains(), reason="needs a GPU with two locality domains")
+@pytest.mark.skipif(
+    not two_locality_domains(), reason="needs a GPU with two locality domains"
+)
 @pytest.mark.parametrize(
     "first,second", [(1, 0), (0, 5), (3 << 20, 1000), (12345, 1 << 22)]
 )
@@ -460,7 +408,9 @@ def test_split_empty_placement(first, second):
     assert not _queued(ld, idx)
 
 
-@pytest.mark.skipif(not _two_domains(), reason="needs a GPU with two locality domains")
+@pytest.mark.skipif(
+    not two_locality_domains(), reason="needs a GPU with two locality domains"
+)
 def test_locality_domain_needs_no_driver_bindings(monkeypatch):
     """The domain count, the split allocation, the pointer query and the
     release call the CUDA driver directly: they work where cuda-bindings cannot
@@ -483,7 +433,9 @@ def test_locality_domain_needs_no_driver_bindings(monkeypatch):
     assert not _queued(ld, idx)
 
 
-@pytest.mark.skipif(not _two_domains(), reason="needs a GPU with two locality domains")
+@pytest.mark.skipif(
+    not two_locality_domains(), reason="needs a GPU with two locality domains"
+)
 @pytest.mark.skipif(not _probe_runs(), reason="needs the CuTe DSL and cuda-bindings")
 def test_sm_die_map_probe():
     """The probe classifies every SM, both dies have SMs, the other die is

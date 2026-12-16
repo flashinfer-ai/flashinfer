@@ -562,44 +562,45 @@ NVFP4 backend config:
   routed the two dies get unequal work.
 
 Pass standard-layout weights as usual: the backend copies them into the
-placement when it prepares them. Weights it already placed for the mode, in
-the mode's layout, such as another layer's `get_transformed_weights()`, are used
-as they are (one copy shared by the layers). The ranks prepare their weights
+placement when it prepares them. Weights it already placed for the mode, in the
+mode's layout, such as another layer's `get_transformed_weights()`, are used as
+they are (one copy shared by the layers). The ranks prepare their weights
 together, as part of the layer's construction: if the preprocessing or the
 placement fails on any rank (e.g. a weight of the wrong shape, no
-locality-domain memory left), every rank raises. The layer then runs GenPhase with
-`schedule_policy=('decode', lead)` (a cached or explicit non-decode schedule is
-replaced by `('decode', None)`, and under `"on"` a `(4, 1)` cluster whose tiles
-do not fit the dies' halves by `(2, 1)`), so `kernel_variant="genphase"`, no shared expert
-and `batch_invariant=False` are required, and automatic tuning searches the
-decode tiles (workspace tuning searches GenPhase only, for
-`kernel_variant="auto"` too). Each CTA's die comes from
-`cute.arch.locality_domain_id`; where the CuTe DSL lacks it, from `%smid` and
-the SM-to-die table probed once per device. With separate top-k reduction (the
-default), outputs are bit-identical to the die-blind decode schedule's; the
-opt-in in-kernel reduction (`in_kernel_fc2_reduce=True`) accumulates in an
-order that varies between runs, so its outputs are not.
+locality-domain memory left), every rank raises. The layer then runs GenPhase
+with `schedule_policy=('decode', lead)` (a cached or explicit non-decode
+schedule is replaced by `('decode', None)`, and under `"on"` a `(4, 1)` cluster
+whose tiles do not fit the dies' halves by `(2, 1)`), so
+`kernel_variant="genphase"`, no shared expert and `batch_invariant=False` are
+required, and automatic tuning searches the decode tiles (workspace tuning
+searches GenPhase only, for `kernel_variant="auto"` too). Each CTA's die comes
+from `cute.arch.locality_domain_id`; where the CuTe DSL lacks it, from `%smid`
+and the SM-to-die table probed once per device. With separate top-k reduction
+(the default), outputs are bit-identical to the die-blind decode schedule's; the
+opt-in in-kernel reduction (`in_kernel_fc2_reduce=True`) accumulates in an order
+that varies between runs, so its outputs are not.
 
 Both forms launch more CTAs than the larger die has SMs, so an SM budget
-(`max_sm_count`) must leave that many; the kernel refuses a smaller one.
-`"on"` needs a resident cluster on each die, because a die never takes the
-other's FC1 work: it refuses a launching stream that cannot use every SM (a
-green context, an MPS share) or whose SM count the driver cannot report; work
-running concurrently on one die delays its launch until that work ends. The ranks agree on each launching stream at
-their first eager launch on it, with that launch's preparation (the workspace's
-compile, at its first launch): a collective step, so they must take up their
-launch streams in the same order. If any rank's stream falls short or its
-preparation fails, every rank raises before any launches. A first launch under CUDA graph capture checks the
-rank's own stream (nothing executes during capture). `"expert_half"` has no such
-requirement.
+(`max_sm_count`) must leave that many; the kernel refuses a smaller one. `"on"`
+needs a resident cluster on each die, because a die never takes the other's FC1
+work: it refuses a launching stream that cannot use every SM (a green context,
+an MPS share) or whose SM count the driver cannot report; work running
+concurrently on one die delays its launch until that work ends. The ranks agree
+on each launching stream at their first eager launch on it, with that launch's
+preparation (the workspace's compile, at its first launch): a collective step,
+so they must take up their launch streams in the same order. If any rank's
+stream falls short or its preparation fails, every rank raises before any
+launches. A first launch under CUDA graph capture checks the rank's own stream
+(nothing executes during capture). `"expert_half"` has no such requirement.
 
 The placed weights are driver memory (`flashinfer.locality_domain`), outside
 PyTorch's allocator and its statistics. `MoEEpMegaLayer.destroy()` returns the
 layer's own copy, after a device synchronize, so call it while no CUDA graph
-capture is underway on the device on any stream; memory that other references kept alive (aliases from
-`get_transformed_weights()`) returns at the next placement on the device, or
-with `flashinfer.locality_domain.release_deferred(device)` once those
-references are gone and the CUDA graphs reading them have retired.
+capture is underway on the device on any stream; memory that other references
+kept alive (aliases from `get_transformed_weights()`) returns at the next
+placement on the device, or with
+`flashinfer.locality_domain.release_deferred(device)` once those references are
+gone and the CUDA graphs reading them have retired.
 
 On DeepSeek-V3-sized experts at EP4, `"on"` ran 5-14% faster than the tuned
 GenPhase configuration from 1 to 512 tokens per rank. Placed weights slow the

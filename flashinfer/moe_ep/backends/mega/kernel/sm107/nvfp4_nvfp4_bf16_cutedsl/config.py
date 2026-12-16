@@ -83,36 +83,11 @@ class Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig:
     epilogue_warpgroups: int = 1
     shared_expert: Sm107SharedExpertConfig | None = None
     combine_dedup: bool = False
-    # Split the GenPhase work between the GPU's two dies (two locality domains,
-    # each die reading its own memory at about twice the bandwidth of the
-    # other's). "on" halves every expert's weight rows between the dies' memory
-    # (die-major) and each die's clusters claim their own half first;
-    # "expert_half" homes the first and the second half of the local experts on
-    # one die each (weights in the standard layout). The backend places the
-    # weights when it prepares them (from standard-layout weights, one copy),
-    # and the layer runs GenPhase's decode schedule, the only schedule of these
-    # forms: kernel_variant "genphase", no shared expert, not batch invariant.
-    # Placed weights slow the die-blind schedules (they read each tile from one
-    # die's memory), so the option suits layers that run GenPhase only. Weights
-    # this backend already placed for the mode, in its layout (another layer's
-    # get_transformed_weights()), are used as they are; workspace tuning
-    # searches GenPhase only. Both forms launch more CTAs than the larger die
-    # has SMs, so an SM budget (max_sm_count) must leave that many (the kernel
-    # refuses a smaller one). "on" needs a resident cluster on each die: it
-    # refuses a stream that cannot use every SM (a green context, an MPS share)
-    # or whose SM count the driver cannot report; concurrent work holding one
-    # die's SMs delays its launch until that work ends. Each rank's first eager
-    # launch on a stream is a collective check of that stream (ranks take up
-    # their launch streams in the same order); under capture the check is the
-    # rank's own.
-    # The placed weights are driver memory (flashinfer.locality_domain):
-    # MoEEpMegaLayer.destroy() returns the layer's own copy (with no CUDA graph
-    # capture underway on the device, on any stream). Memory that other
-    # references kept alive (aliases from get_transformed_weights()) returns at
-    # the next placement on the device, or with
-    # flashinfer.locality_domain.release_deferred(device), called after those
-    # references are dropped and the CUDA graphs reading them have retired (not
-    # from a finalizer).
+    # Split GenPhase decode between the GPU's two dies (locality domains):
+    # "on" halves every expert's weight rows between the dies' memory,
+    # "expert_half" homes half of the local experts on each die. The backend
+    # places the weights; placement, launch-stream and memory-release rules are
+    # in shims/sm107/cutedsl_megamoe/TUNING.md ("Die-aware decode").
     die_aware: Literal["off", "on", "expert_half"] = "off"
 
     def __post_init__(self) -> None:

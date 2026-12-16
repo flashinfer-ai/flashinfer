@@ -25,6 +25,7 @@ from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import (
     record_knobs,
 )
 from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import block_scaled, comm
+from tests.utils.test_helpers.locality import two_locality_domains
 
 
 def _config(**kw):
@@ -1220,16 +1221,8 @@ def test_die_aware_tuning_contract_omits_off():
     assert contracts["expert_half"]["die_aware"] == "expert_half"
 
 
-def _two_locality_domains() -> bool:
-    if not torch.cuda.is_available():
-        return False
-    from flashinfer.locality_domain import _domain_count
-
-    return _domain_count(torch.cuda.current_device()) == 2
-
-
 @pytest.mark.skipif(
-    not _two_locality_domains(), reason="needs a GPU with two locality domains"
+    not two_locality_domains(), reason="needs a GPU with two locality domains"
 )
 def test_die_aware_placement_layouts():
     """ "on" places any expert count (each expert's rows halved; three here)

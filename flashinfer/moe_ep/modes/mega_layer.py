@@ -148,6 +148,25 @@ class MoEEpMegaLayer(nn.Module):
                 self._kernel.runtime_requirements(bootstrap),
             )
 
+        self._weights: Optional[MoEWeightPack] = (
+            weights if backend.transformed_weights is None else None
+        )
+        self._transformed: Optional[Any] = None
+        self._default_workspace_handle: MoEEpMegaWorkspace | None = None
+        # Strong tracking is intentional: workspace create/destroy is an EP
+        # collective and therefore must never be triggered by rank-local GC.
+        # Dict insertion order gives every EP rank the same reverse-allocation
+        # collective teardown order. Automatic handles own independent storage.
+        self._workspaces: dict[int, MoEEpMegaWorkspace] = {}
+        self._retired_tuning_workspaces: list[Any] = []
+        self._preprocessing_count = 0
+        self._destroyed = False
+        self._bootstrap_validated = False
+        self._forward_signatures: dict[int, tuple[Any, ...]] = {}
+        self._staged_kernel: MegaKernelBackend | None = None
+        self._staged_workspace: Any = None
+        self._staged_transformed: Any = None
+
         try:
             validate_bootstrap_world_size(bootstrap)
 
@@ -162,25 +181,6 @@ class MoEEpMegaLayer(nn.Module):
                         else {}
                     ),
                 )
-
-            self._weights: Optional[MoEWeightPack] = (
-                weights if backend.transformed_weights is None else None
-            )
-            self._transformed: Optional[Any] = None
-            self._default_workspace_handle: MoEEpMegaWorkspace | None = None
-            # Strong tracking is intentional: workspace create/destroy is an EP
-            # collective and therefore must never be triggered by rank-local GC.
-            # Dict insertion order gives every EP rank the same reverse-allocation
-            # collective teardown order. Automatic handles own independent storage.
-            self._workspaces: dict[int, MoEEpMegaWorkspace] = {}
-            self._retired_tuning_workspaces: list[Any] = []
-            self._preprocessing_count = 0
-            self._destroyed = False
-            self._bootstrap_validated = False
-            self._forward_signatures: dict[int, tuple[Any, ...]] = {}
-            self._staged_kernel: MegaKernelBackend | None = None
-            self._staged_workspace: Any = None
-            self._staged_transformed: Any = None
 
             if backend.transformed_weights is not None:
                 self._transformed = self._kernel.prepare_transformed_weights(
