@@ -29,7 +29,7 @@ from flashinfer.fused_moe.shared.inputs import (
     unpack_trtllm_moe_output,
 )
 from flashinfer.prims_ts.moe.partition import (
-    MoePartitionResources,
+    MoePartitionHandle,
     PartitionStrategy,
     prepared_block_major_k_bytes,
     prepared_weight_layouts,
@@ -240,7 +240,7 @@ def _fp4_moe_setup(
     gemm2_bias: Optional[torch.Tensor] = None,
     routing_input_mode: int = RoutingInputMode.FromLogits,
     num_fused_shared_experts: Optional[int] = None,
-    partition_resources: Optional[MoePartitionResources] = None,
+    partition_resources: Optional[MoePartitionHandle] = None,
     partition_strategy: Optional[PartitionStrategy] = None,
 ):
     """The runner, inputs, tuning config and kwargs of the FP4 call (``partitioned``: the
@@ -720,7 +720,7 @@ def prims_ts_fp4_block_scale_moe_partitioned(
     intermediate_size: int,
     local_expert_offset: int,
     local_num_experts: int,
-    partition_resources: MoePartitionResources,
+    partition_resources: MoePartitionHandle,
     partition_strategy: PartitionStrategy,
     routed_scaling_factor: Optional[float] = None,
     routing_method_type: int = 0,
@@ -744,7 +744,8 @@ def prims_ts_fp4_block_scale_moe_partitioned(
 
     Same computation as
     :func:`~flashinfer.fused_moe.prims_ts_fp4_block_scale_moe`, split across
-    two green-context partitions on SM107 (Rubin) only.
+    either two stream partitions or one locality-aware grid on SM107 (Rubin)
+    only.
 
     Parameters
     ----------
@@ -792,8 +793,9 @@ def prims_ts_fp4_block_scale_moe_partitioned(
         Global offset of the first local expert.
     local_num_experts : int
         Number of experts resident on this device.
-    partition_resources : MoePartitionResources
-        Caller-owned green-context streams and reusable fork/join events.
+    partition_resources : MoePartitionHandle
+        Caller-owned stream or single-kernel locality resources. A handle must
+        not be used concurrently by multiple launches or graph replays.
         Construct before CUDA graph capture and keep alive for every launch
         or replay that uses it.
     partition_strategy : PartitionStrategy
@@ -1206,7 +1208,7 @@ def prims_ts_fp4_block_scale_moe_routing_tile_n(
     gemm1_beta: Optional[torch.Tensor] = None,
     gemm1_clamp_limit: Optional[torch.Tensor] = None,
     gemm2_weights: Optional[Sequence[torch.Tensor]] = None,
-    partition_resources: Optional[MoePartitionResources] = None,
+    partition_resources: Optional[MoePartitionHandle] = None,
     partition_strategy: Optional[PartitionStrategy] = None,
 ) -> Optional[int]:
     """The tile_N :func:`prims_ts_fp4_block_scale_routed_moe` (no biases) runs with the same
@@ -1242,7 +1244,7 @@ def prims_ts_fp4_block_scale_moe_routing_tile_n(
         As in :func:`prims_ts_fp4_block_scale_routed_moe`. Default ``None``.
     gemm2_weights : Optional[Sequence[torch.Tensor]]
         FC2 weight shards; required with ``partition_strategy``. Default ``None``.
-    partition_resources : Optional[MoePartitionResources]
+    partition_resources : Optional[MoePartitionHandle]
         As in :func:`prims_ts_fp4_block_scale_moe_partitioned`. Default ``None``.
     partition_strategy : Optional[PartitionStrategy]
         Query the partitioned call instead of the routed one. Default ``None``.

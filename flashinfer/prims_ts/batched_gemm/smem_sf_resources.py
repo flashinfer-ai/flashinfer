@@ -49,6 +49,7 @@ from .batched_gemm_cga import (
 )
 from .mixed_cga_ts import create_input_tma_pipeline, override_umma_atom_pipeline
 from .cache_policy import make_weight_l2_cache_hint
+from .config_types import LOCALITY_TILE_SIDE_MASK
 from .gmem_ab_resources import nonnegative_div, nonnegative_mod
 from .smem_descriptor import build_tcgen05_smem_desc
 from cutlass.experimental import primitives as prims
@@ -65,6 +66,7 @@ class SmemSfAResource(MemoryResource):
     weight_tile_idx_view: Any = None
     weight_num_token_tiles_view: Any = None
     weight_l2_cache_hint: Any = None
+    side1_tma_sfa_desc: Any = None
     smem_buf: Any = None
     _alloc_sfa: Constexpr[Optional[SmemAllocation]] = None
     desc_a_s2t_base: Constexpr[TaskLocalVariable] = TaskLocalVariable.uninitialized()
@@ -146,6 +148,11 @@ class SmemSfAResource(MemoryResource):
         sfk_block = coord_sfa_k * Int32(
             self.cfg.tile_k // sf_vec_size // TMEM_SF_PACK_SIZE_BYTES
         )
+        tma_sfa_desc = self.tma_sfa_desc
+        if cutlass.const_expr(self.cfg.uses_locality_split):
+            _, _, tile_side = stage_info.work_tile.tile_idx
+            if (tile_side & Int32(LOCALITY_TILE_SIDE_MASK)) != 0:
+                tma_sfa_desc = self.side1_tma_sfa_desc
         sfk_partition = sfk_block + tma_y_partition_offset(self.cfg, 4)
         # Each 128-row fragment retains the R128c4 layout. Y issuers
         # multicast disjoint K blocks in both fragments; both loads count
@@ -167,7 +174,7 @@ class SmemSfAResource(MemoryResource):
                     # Generated R128c4 SF TMA uses [256, 2, K/(sfBlock*4), outer/128].
                     self._tma_load(
                         stage_base,
-                        self.tma_sfa_desc,
+                        tma_sfa_desc,
                         (
                             Int32(0),
                             Int32(0),
@@ -179,7 +186,7 @@ class SmemSfAResource(MemoryResource):
                 else:
                     self._tma_load(
                         stage_base,
-                        self.tma_sfa_desc,
+                        tma_sfa_desc,
                         (Int32(0), sfk_block, (coord_sfa_mn + m_fragment)),
                         stage_info.barrier,
                     )
@@ -219,6 +226,7 @@ class SmemSfBResource(MemoryResource):
 
     cfg: Constexpr[BatchedGemmConfig]
     tma_sfb_desc: Any = None
+    side1_tma_sfb_desc: Any = None
     smem_buf: Any = None
     _alloc_sfb: Constexpr[Optional[SmemAllocation]] = None
     desc_b_s2t_base: Constexpr[TaskLocalVariable] = TaskLocalVariable.uninitialized()
@@ -297,6 +305,11 @@ class SmemSfBResource(MemoryResource):
             stage_base = stage_base.subview(
                 x_partition * Int32(self.cfg.num_bytes_sfb_per_stage // 2)
             )
+        tma_sfb_desc = self.tma_sfb_desc
+        if cutlass.const_expr(self.cfg.splits_activation_operands):
+            _, _, tile_side = stage_info.work_tile.tile_idx
+            if (tile_side & Int32(LOCALITY_TILE_SIDE_MASK)) != 0:
+                tma_sfb_desc = self.side1_tma_sfb_desc
         if prims.elect_sync():
             if cutlass.const_expr(self.cfg.uses_split_r128c4_sfb_tma_desc):
                 outer_tile = (
@@ -304,7 +317,7 @@ class SmemSfBResource(MemoryResource):
                 )
                 self._tma_load(
                     stage_base,
-                    self.tma_sfb_desc,
+                    tma_sfb_desc,
                     (Int32(0), Int32(0), sfk_block, outer_tile),
                     stage_info.barrier,
                 )
@@ -312,14 +325,14 @@ class SmemSfBResource(MemoryResource):
                 outer_tile = coord_sfb_mn * Int32((self.cfg.tile_n + 7) // 8)
                 self._tma_load(
                     stage_base,
-                    self.tma_sfb_desc,
+                    tma_sfb_desc,
                     (Int32(0), sfk_block, outer_tile),
                     stage_info.barrier,
                 )
             else:
                 self._tma_load(
                     stage_base,
-                    self.tma_sfb_desc,
+                    tma_sfb_desc,
                     (Int32(0), sfk_block, coord_sfb_mn),
                     stage_info.barrier,
                 )

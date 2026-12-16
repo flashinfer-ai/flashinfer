@@ -53,6 +53,18 @@ except ImportError:  # CUTLASS DSL 4.7
 
     SKIPPABLE = BlockCondition.Skippable
 
+try:
+    from cutlass.experimental.task_scheduling.enums import SKIPPABLE
+    from cutlass.experimental.task_scheduling.schedule_builder import (
+        ConditionalBlock,
+        DomainLoop,
+        Step,
+        WorkTileLoop,
+    )
+except ImportError:
+    # Flat-list Task runtimes (older CUTLASS DSL wheels) predate these nodes.
+    SKIPPABLE = ConditionalBlock = DomainLoop = Step = WorkTileLoop = None
+
 from flashinfer.prims_ts.batched_gemm.batched_gemm_config import (
     ActKind,
     BatchMode,
@@ -63,11 +75,13 @@ from flashinfer.prims_ts.batched_gemm.batched_gemm_config import (
     SfSmemToTmemCopy,
     TileScheduler,
     _ldgsts_sfb_producer_commit_prefetch_depth,
+    _resolved_ldgsts_sfb_producer_commit_prefetch_depth,
     compute_warp_layout,
     make_config,
     uniform_pipeline_stage_overrides,
     validate_config,
 )
+from flashinfer.prims_ts.batched_gemm.config_types import LocalitySplit
 from flashinfer.prims_ts.batched_gemm.batched_gemm_kernel import (
     _make_pipeline_configs,
     _uses_clc_exit_cluster_barrier,
@@ -78,6 +92,7 @@ from flashinfer.prims_ts.batched_gemm.batched_gemm_run import (
 from flashinfer.prims_ts.batched_gemm.tmem_c_resources import TmemCResource
 from flashinfer.prims_ts.batched_gemm.smem_misc_resources import (
     BatchedGemmWorkQueue,
+    LocalityBatchedGemmWorkQueue,
     ProxyClusterBarrierResource,
 )
 from flashinfer.prims_ts.batched_gemm.smem_sf_resources import (
@@ -88,6 +103,7 @@ from flashinfer.prims_ts.batched_gemm.batched_gemm_tasks import (
     create_copy_sfa_task,
     create_copy_sfab_task,
     create_copy_sfb_task,
+    create_dense_tma_load_task,
     create_epilogue_task,
     create_fused_gather_sfb_task,
     create_fused_load_a_sfa_task,
@@ -806,15 +822,109 @@ def _cfg(**overrides) -> SimpleNamespace:
         "padding_regs": 24,
         "use_early_exit": False,
         "weight_l2_evict_first": 0,
+        "uses_locality_split": False,
     }
     values.update(overrides)
     return SimpleNamespace(**values, warp_layout=SimpleNamespace(**values))
 
 
+def _locality_work_queue():
+    return LocalityBatchedGemmWorkQueue(
+        tile_scheduler_config=TileSchedulerConfig(
+            tile_scheduler_type=TileSchedulerType.ClcDynamicPersistent,
+            tile_scheduler_params=None,
+        ),
+        cfg=SimpleNamespace(use_early_exit=True, is_swap_ab=True),
+        locality_counter0_tensor=None,
+        locality_counter1_tensor=None,
+        name="WorkQueue",
+    )
+
+
 @pytest.mark.cpu_only
-def test_persistent_task_factories_build_captured_schedule_lists():
-    cfg = _cfg(use_early_exit=True)
-    work_queue = _work_queue()
+@pytest.mark.parametrize("localized", (False, True))
+@pytest.mark.parametrize("loader", ("a", "b", "fused_a_sfa", "dense"))
+def test_work_throttle_signals_once_before_the_k_loop(localized, loader):
+    cfg = make_config(
+        use_early_exit=1,
+        use_work_throttle=1,
+        tile_scheduler=int(TileScheduler.PERSISTENT),
+        locality_split=int(
+            LocalitySplit.WEIGHTS_OUTPUT if localized else LocalitySplit.OFF
+        ),
+    )
+    wq = _locality_work_queue() if localized else _work_queue()
+    throttle = _res("WorkThrottle")
+    factory, operands = {
+        "a": (create_load_a_task, ("A",)),
+        "b": (create_load_b_task, ("B",)),
+        "fused_a_sfa": (create_fused_load_a_sfa_task, ("A", "SfA")),
+        "dense": (create_dense_tma_load_task, ("A", "B", "SfA", "SfB")),
+    }[loader]
+    resources = [_res(prefix + op) for op in operands for prefix in ("Gmem", "Smem")]
+    task = factory(cfg, *resources, wq, 5, work_throttle=throttle)
+    loop = _work_tile_loop(task)
+    (skippable,) = (
+        node
+        for node in loop.body
+        if isinstance(node, ConditionalBlock) and node.condition is SKIPPABLE
+    )
+    k_pos = next(
+        i for i, node in enumerate(skippable.body) if isinstance(node, DomainLoop)
+    )
+    head = skippable.body[:k_pos]
+    tail = skippable.body[k_pos + 1 :]
+    assert not _stages(_steps(skippable.body[k_pos].body), throttle)
+    stages = _stages(_steps(head), throttle)
+    assert stages[-1] == ScheduleStage.ProducerCommit
+    assert stages.count(ScheduleStage.ProducerCommit) == 1
+    assert not _stages(_steps(tail), throttle)
+    assert not any(isinstance(node, ConditionalBlock) for node in head + tail)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("localized", (False, True))
+@pytest.mark.parametrize("pdl", ("off", "entry_wait", "task_wait"))
+@pytest.mark.parametrize(
+    "factory", (create_gather_task, create_load_b_task, create_load_a_task)
+)
+def test_activation_loader_pdl_trigger_placement(factory, pdl, localized):
+    cfg = _cfg(use_early_exit=True, uses_locality_split=localized)
+    queue = _locality_work_queue() if localized else _work_queue()
+    wait = PdlWaitBarrier(name="PdlWait")
+    launch = PdlLaunchBarrier(name="PdlLaunch")
+    task = factory(
+        cfg,
+        _res("Gmem"),
+        _res("Smem"),
+        queue,
+        5,
+        pdl_wait_resource=wait if pdl == "task_wait" else None,
+        pdl_launch_resource=launch if pdl != "off" else None,
+    )
+    body = _body(task)
+    tile_loop = _top_level_index(task, _work_tile_loop(task))
+    all_steps = _steps(body)
+    assert _stages(all_steps, wait) == (
+        [ScheduleStage.ConsumerWork] if pdl == "task_wait" else []
+    )
+    if pdl == "off":
+        assert not _stages(all_steps, launch)
+        return
+    assert _stages(all_steps, launch) == [ScheduleStage.ProducerWork]
+    (launch_step,) = (step for step in all_steps if step.memory_resource is launch)
+    trigger = _top_level_index(task, launch_step)
+    assert (trigger < tile_loop) == localized
+    if pdl == "task_wait":
+        (wait_step,) = (step for step in all_steps if step.memory_resource is wait)
+        assert _top_level_index(task, wait_step) < min(tile_loop, trigger)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("localized", (False, True))
+def test_persistent_task_factories_build_captured_schedule_lists(localized):
+    cfg = _cfg(use_early_exit=True, uses_locality_split=localized)
+    work_queue = _locality_work_queue() if localized else _work_queue()
     work_throttle = _res("WorkThrottle")
     pdl_wait = PdlWaitBarrier(name="PdlWait")
     pdl_launch = PdlLaunchBarrier(name="PdlLaunch")
@@ -963,23 +1073,12 @@ def test_persistent_task_factories_build_captured_schedule_lists():
     assert all(_steps(_body(task)) for task in tasks)
     assert _nodes_of_type(load_sfb, DomainLoop)[0].start == 0
 
-    load_a_body = _body(load_a)
-    load_a_loop_pos = _top_level_index(load_a, _work_tile_loop(load_a))
-    assert any(
-        step.memory_resource is pdl_wait
-        and step.schedule_stage == ScheduleStage.ConsumerWork
-        for step in _steps(load_a_body[:load_a_loop_pos])
+    expected_skip = (
+        LocalityBatchedGemmWorkQueue.should_skip_work_tile
+        if localized
+        else BatchedGemmWorkQueue.should_skip_work_tile
     )
-    assert any(
-        step.memory_resource is pdl_launch
-        and step.schedule_stage == ScheduleStage.ProducerWork
-        for step in _steps(load_a_body[load_a_loop_pos + 1 :])
-    )
-
-    assert all(
-        _work_tile_loop(task).skip_if is BatchedGemmWorkQueue.should_skip_work_tile
-        for task in tasks
-    )
+    assert all(_work_tile_loop(task).skip_if is expected_skip for task in tasks)
     assert any(
         step.label == "compute_a_coords_head" for step in _skippable_steps(load_a)
     )
@@ -1592,6 +1691,44 @@ def test_ldgsts_sfb_relay_ignores_host_prefetch_depth():
 
 
 @pytest.mark.cpu_only
+def test_ldgsts_sfb_prefetch_depth_is_resolved_from_host_k_tiles():
+    cfg = make_config(
+        umma_cta_count=2,
+        mma_m=256,
+        num_stages_smem_sfb=6,
+        route_act=int(RouteImpl.TMA),
+        route_sfs_act=int(RouteImpl.LDGSTS),
+        tile_scheduler=int(TileScheduler.PERSISTENT),
+        tile_k=256,
+        tile_n=128,
+        mma_n=16,
+        sf_layout_a=int(SfLayout.R128c4),
+        sf_layout_b=int(SfLayout.LINEAR),
+    )
+
+    assert _ldgsts_sfb_producer_commit_prefetch_depth(cfg) == 3
+    assert _resolved_ldgsts_sfb_producer_commit_prefetch_depth(cfg, num_k_tiles=1) == 1
+    with pytest.raises(ValueError, match="resolve_problem_config"):
+        _resolved_ldgsts_sfb_producer_commit_prefetch_depth(cfg)
+
+    validate_config(cfg, problem_mnk=(128, 128, 256))
+
+    assert _ldgsts_sfb_producer_commit_prefetch_depth(cfg) == 3
+    specialized = _runtime_config(cfg, 256)
+    assert _ldgsts_sfb_producer_commit_prefetch_depth(specialized) == 1
+    assert _resolved_ldgsts_sfb_producer_commit_prefetch_depth(specialized) == 1
+    SmemSfLdgstsBResource(
+        cfg=specialized,
+        pipeline_config=_make_pipeline_configs(specialized)["smem_sfb"],
+        producer_commit_prefetch_depth=(
+            _resolved_ldgsts_sfb_producer_commit_prefetch_depth(specialized)
+        ),
+        num_k_tiles=1,
+        name="SmemSfB",
+    )
+
+
+@pytest.mark.cpu_only
 def test_combined_tmem_sfab_uses_umma_producer_commit_pipeline():
     cfg = make_config(
         umma_cta_count=2,
@@ -1840,7 +1977,8 @@ def test_proxy_cluster_barrier_uses_atom_routing_only_for_multi_atom_cga(
 
 
 @pytest.mark.cpu_only
-def test_bs1_nvfp4_persistent_pdl_wait_completes_before_task_graph():
+@pytest.mark.parametrize("localized", (False, True))
+def test_bs1_nvfp4_persistent_pdl_wait_completes_before_task_graph(localized):
     from flashinfer.prims_ts.batched_gemm.batched_gemm_kernel import (
         build_batched_gemm_task_manager,
     )
@@ -1866,8 +2004,11 @@ def test_bs1_nvfp4_persistent_pdl_wait_completes_before_task_graph():
         mma_k=64,
         tile_scheduler=int(TileScheduler.PERSISTENT),
         num_stages_tmem_acc=2,
-        use_clc_fast_drain=1,
+        use_clc_fast_drain=int(not localized),
         use_work_throttle=1,
+        locality_split=int(
+            LocalitySplit.WEIGHTS_OUTPUT if localized else LocalitySplit.OFF
+        ),
         use_tma_store=1,
         use_pdl=1,
         use_early_exit=1,

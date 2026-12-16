@@ -72,6 +72,10 @@ def test_deepseek_staged_buffers_share_token_axis():
     )
     empty_indices = torch.empty(0, dtype=torch.int32, device=device)
     empty_weights = torch.empty(0, dtype=torch.bfloat16, device=device)
+    locality_counters = (
+        torch.full((64,), 0x7FFFFFFF, dtype=torch.int32, device=device),
+        torch.full((64,), 0x7FFFFFFF, dtype=torch.int32, device=device),
+    )
 
     routing_out = (
         get_trtllm_moe_sm100_module().moe_op.trtllm_moe_run_routing_fp8_block_scale(
@@ -125,8 +129,13 @@ def test_deepseek_staged_buffers_share_token_axis():
             int(Fp8QuantizationType.DeepSeekFp8),
             True,
             None,
+            *locality_counters,
         )
     )
+    torch.cuda.synchronize()
+    for counters in locality_counters:
+        assert counters[0].item() == 0
+        assert counters[32].item() == 0
     (
         _expert_weights,
         _expanded_idx_to_permuted_idx,
@@ -218,5 +227,7 @@ def test_unpartitioned_staged_routing_checks_full_weight_shape():
             [int(pair.tile_n), int(pair.moe_config_index)],
             int(ActivationType.Swiglu),
             True,
+            None,
+            None,
             None,
         )

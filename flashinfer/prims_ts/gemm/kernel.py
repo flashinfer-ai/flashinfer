@@ -775,6 +775,10 @@ class SmemAbResource(MemoryResource):
         """
         pipe = super().create_pipeline(pipeline_config)
         layout = pipeline_config.cta_layout_vmnk
+        # The layout is fixed at compile time. const_expr keeps these Python
+        # conditions out of the runtime region this runs in, where the DSL's
+        # trace-time rewriter rejects a guarded write
+        # (UNSUP_META_CONDITIONAL_WRITE).
         if cutlass.const_expr(layout is not None):
             cluster_total = 1
             for d in layout:
@@ -1028,6 +1032,10 @@ class SmemSfResource(MemoryResource):
         """Same empty-barrier consumer mask as the A/B TMA pipelines."""
         pipe = super().create_pipeline(pipeline_config)
         layout = pipeline_config.cta_layout_vmnk
+        # The layout is fixed at compile time. const_expr keeps these Python
+        # conditions out of the runtime region this runs in, where the DSL's
+        # trace-time rewriter rejects a guarded write
+        # (UNSUP_META_CONDITIONAL_WRITE).
         if cutlass.const_expr(layout is not None):
             cluster_total = 1
             for d in layout:

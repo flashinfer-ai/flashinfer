@@ -20,6 +20,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 
 _BENCHMARK = (
@@ -187,23 +188,60 @@ def test_localization_support_rejects_non_gated_activation_first(bench):
 
 
 @pytest.mark.cpu_only
+def test_single_kernel_benchmark_reports_device_count_without_sm_split(
+    bench, monkeypatch
+):
+    partition_for = bench._localized_partition.__wrapped__
+    pools = SimpleNamespace(empty=object(), pointer_domain=object(), domain_count=2)
+    monkeypatch.setattr(
+        bench, "MoeLocalizedKernelResources", lambda _: SimpleNamespace(pools=pools)
+    )
+    partition = partition_for(torch.device("cuda:0"), "backfill", "single_kernel")
+
+    assert bench._locality_metadata(partition, 212) == {
+        "locality_device_sm_count": 212,
+        "locality_domain_count": 2,
+        "locality_domain_sm_counts": None,
+        "locality_remainder_sm_count": None,
+    }
+
+
+@pytest.mark.cpu_only
+def test_stream_benchmark_reports_actual_stream_split(bench):
+    partition = SimpleNamespace(
+        domain_count=2, sm_counts=(100, 104), remainder_sm_count=8
+    )
+
+    assert bench._locality_metadata(partition, 212) == {
+        "locality_device_sm_count": 212,
+        "locality_domain_count": 2,
+        "locality_domain_sm_counts": [100, 104],
+        "locality_remainder_sm_count": 8,
+    }
+
+
+@pytest.mark.cpu_only
 def test_localized_setup_forwards_fp4_activation_parameters(bench, monkeypatch):
     monkeypatch.setitem(
         bench._LOCALIZED_OPS, ("prims_ts", "fp4"), lambda **kwargs: kwargs
     )
+    resources = {"streams": object(), "single_kernel": object()}
     monkeypatch.setattr(
         bench,
         "_localized_partition",
-        lambda device, sm_split: SimpleNamespace(resources=object()),
+        lambda device, sm_split, execution: SimpleNamespace(
+            resources=resources[execution]
+        ),
     )
     activation_parameter = object()
 
-    setup = bench._localized_setup(
+    setups = bench._localized_setup(
         batch_size=1,
         backend="prims_ts",
         family="fp4",
         strategy="tp_n_tp_n",
         sm_split="backfill",
+        executions=["streams", "single_kernel"],
         common_fn_kwargs={
             "gemm1_alpha": activation_parameter,
             "gemm1_beta": activation_parameter,
@@ -218,5 +256,40 @@ def test_localized_setup_forwards_fp4_activation_parameters(bench, monkeypatch):
         ),
     )
 
-    for name in ("gemm1_alpha", "gemm1_beta", "gemm1_clamp_limit"):
-        assert setup.fn.keywords[name] is activation_parameter
+    assert [setup.locality_execution for setup in setups] == [
+        "streams",
+        "single_kernel",
+    ]
+    for setup in setups:
+        assert (
+            setup.fn.keywords["partition_resources"]
+            is resources[setup.locality_execution]
+        )
+        for name in ("gemm1_alpha", "gemm1_beta", "gemm1_clamp_limit"):
+            assert setup.fn.keywords[name] is activation_parameter
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("custom_inputs", (False, True))
+def test_pack_topk_normalizes_and_scales_routed_inputs(
+    bench, monkeypatch, custom_inputs
+):
+    ids = torch.tensor([[3, 1]], dtype=torch.int32)
+    weights = torch.tensor([[1.0, 3.0]])
+    device = torch.device("cpu")
+    if custom_inputs:
+
+        def factory(num_tokens, top_k, num_experts, target):
+            assert (num_tokens, top_k, num_experts, target) == (1, 2, 4, device)
+            return ids, weights
+    else:
+        factory = None
+        monkeypatch.setattr(bench, "make_random_topk_ids", lambda *_: ids)
+        monkeypatch.setattr(bench.torch, "rand", lambda *_, **__: weights)
+
+    packed = bench._pack_topk(1, 2, 4, device, 2.0, routed_input_factory=factory)
+    assert torch.equal(packed >> 16, ids)
+    assert torch.equal(
+        packed.to(torch.int16).view(torch.bfloat16),
+        torch.tensor([[0.5, 1.5]], dtype=torch.bfloat16),
+    )

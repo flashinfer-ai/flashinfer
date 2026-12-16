@@ -44,7 +44,11 @@ from .batched_gemm_cga import (
     sfb_copy_uses_atom_leader,
 )
 from .mixed_cga_ts import _TS_LOWERS_STEPS, CgaTask, DenseTmaLoadTask, InputTmaTask
-from .smem_misc_resources import BatchedGemmWorkQueue, StaticBatchedGemmWorkQueue
+from .smem_misc_resources import (
+    BatchedGemmWorkQueue,
+    LocalityBatchedGemmWorkQueue,
+    StaticBatchedGemmWorkQueue,
+)
 
 Constexpr = cutlass.Constexpr
 
@@ -103,10 +107,14 @@ def _persistent_work_tile_loop(cfg, work_queue):
     if cutlass.const_expr(cfg.use_early_exit):
         # CUDA-graph early exit over-launches token CTAs.  Use skip_if to
         # skip inactive persistent work-tile iterations while preserving the
-        # WorkQueue tail that advances CLC to the next tile.
-        return work_tile_loop(
-            work_queue, skip_if=BatchedGemmWorkQueue.should_skip_work_tile
+        # WorkQueue tail that advances CLC to the next tile.  Schedule tracing
+        # passes a resource proxy, so select the queue class from cfg.
+        queue_cls = (
+            LocalityBatchedGemmWorkQueue
+            if cfg.uses_locality_split
+            else BatchedGemmWorkQueue
         )
+        return work_tile_loop(work_queue, skip_if=queue_cls.should_skip_work_tile)
     return work_tile_loop(work_queue)
 
 
@@ -157,6 +165,12 @@ def _pdl_launch_resources(pdl_launch_resource):
     return [pdl_launch_resource] if pdl_launch_resource is not None else []
 
 
+def _trigger_dependents_early(cfg: BatchedGemmConfig) -> bool:
+    # Keep the trigger after the routing producer's wait: FC2 can read routing
+    # metadata without waiting on FC1 under skip_early_exit_pdl.
+    return cfg.uses_locality_split
+
+
 def _make_task(
     cfg,
     *,
@@ -169,8 +183,9 @@ def _make_task(
     input_resources = [r for r in dst_resources if getattr(r, "mixed_cga_kind", None)]
     task_cls = CgaTask
     if input_resources:
+        # The DSL tracing rewriter crashes CPython 3.14 on star-unpacked generators.
         cga_policy = union_cga_policies(
-            *(_resource_cga_policy(cfg, r) for r in input_resources)
+            *[_resource_cga_policy(cfg, r) for r in input_resources]
         )
         # A combined task needs member gates even when its union selects ALL.
         if any(_resource_cga_policy(cfg, r) != cga_policy for r in input_resources):
@@ -240,6 +255,8 @@ def create_load_a_task(
         wq = extra[idx] if is_persistent else None
         if pdl_wait is not None:
             pdl_wait.wait_griddep()
+        if pdl_launch is not None and _trigger_dependents_early(cfg):
+            pdl_launch.launch_griddep()
         _ = gmem.init_coords_state()
         smem.init_load_state()
         with _work_tile_schedule_loop(cfg, wq):
@@ -268,7 +285,7 @@ def create_load_a_task(
                     mn_limit=mn_limit,
                 )
                 smem.commit()
-        if pdl_launch is not None:
+        if pdl_launch is not None and not _trigger_dependents_early(cfg):
             pdl_launch.launch_griddep()
 
     extra_resources = []
@@ -332,6 +349,8 @@ def create_load_b_task(
         wq = extra[idx] if is_persistent else None
         if pdl_wait is not None:
             pdl_wait.wait_griddep()
+        if pdl_launch is not None and _trigger_dependents_early(cfg):
+            pdl_launch.launch_griddep()
         _ = gmem.init_coords_state()
         smem.init_load_state()
         with _work_tile_schedule_loop(cfg, wq):
@@ -357,7 +376,7 @@ def create_load_b_task(
                     mn_limit=mn_limit,
                 )
                 smem.commit()
-        if pdl_launch is not None:
+        if pdl_launch is not None and not _trigger_dependents_early(cfg):
             pdl_launch.launch_griddep()
 
     extra_resources = []
@@ -450,6 +469,8 @@ def create_gather_task(
         wq = extra[idx] if is_persistent else None
         if pdl_wait is not None:
             pdl_wait.wait_griddep()
+        if pdl_launch is not None and _trigger_dependents_early(cfg):
+            pdl_launch.launch_griddep()
         _ = gmem.init_coords_state()
         smem.init_load_state()
         with _work_tile_schedule_loop(cfg, wq):
@@ -463,7 +484,7 @@ def create_gather_task(
                 smem.acquire()
                 _gather_smem_producer(smem, coords)
                 smem.commit()
-        if pdl_launch is not None:
+        if pdl_launch is not None and not _trigger_dependents_early(cfg):
             pdl_launch.launch_griddep()
 
     extra_resources = []
@@ -866,6 +887,8 @@ def create_fused_gather_sfb_task(
         wq = extra[idx] if is_persistent else None
         if pdl_wait is not None:
             pdl_wait.wait_griddep()
+        if pdl_launch is not None and _trigger_dependents_early(cfg):
+            pdl_launch.launch_griddep()
 
         _ = gmem_b_res.init_coords_state()
         _ = gmem_sfb_res.init_coords_state()
@@ -951,7 +974,7 @@ def create_fused_gather_sfb_task(
                     smem_sfb_res.drain_loop()
                     smem_b_res.commit()
                     smem_sfb_res.commit()
-        if pdl_launch is not None:
+        if pdl_launch is not None and not _trigger_dependents_early(cfg):
             pdl_launch.launch_griddep()
 
     extra_resources = []
@@ -1093,6 +1116,8 @@ def create_load_sfa_task(
         wq = extra[idx] if is_persistent else None
         if pdl_wait is not None:
             pdl_wait.wait_griddep()
+        if pdl_launch is not None and _trigger_dependents_early(cfg):
+            pdl_launch.launch_griddep()
         _ = gmem.init_coords_state()
         smem.init_load_state()
         with _work_tile_schedule_loop(cfg, wq):
@@ -1135,7 +1160,7 @@ def create_load_sfa_task(
                     if needs_drain:
                         smem.drain_loop()
                     smem.commit()
-        if pdl_launch is not None:
+        if pdl_launch is not None and not _trigger_dependents_early(cfg):
             pdl_launch.launch_griddep()
 
     extra_resources = []
@@ -1196,6 +1221,8 @@ def create_load_sfb_task(
         wq = extra[idx] if is_persistent else None
         if pdl_wait is not None:
             pdl_wait.wait_griddep()
+        if pdl_launch is not None and _trigger_dependents_early(cfg):
+            pdl_launch.launch_griddep()
         _ = gmem.init_coords_state()
         smem.init_load_state()
         with _work_tile_schedule_loop(cfg, wq):
@@ -1239,7 +1266,7 @@ def create_load_sfb_task(
                     if needs_drain:
                         smem.drain_loop()
                     smem.commit()
-        if pdl_launch is not None:
+        if pdl_launch is not None and not _trigger_dependents_early(cfg):
             pdl_launch.launch_griddep()
 
     extra_resources = []
@@ -2266,6 +2293,8 @@ def create_load_sfab_task(
         wq = extra[idx] if is_persistent else None
         if pdl_wait is not None:
             pdl_wait.wait_griddep()
+        if pdl_launch is not None and _trigger_dependents_early(cfg):
+            pdl_launch.launch_griddep()
         smem.init_load_state()
         with _work_tile_schedule_loop(cfg, wq):
             smem.prepare_sfab_tile()
@@ -2274,7 +2303,7 @@ def create_load_sfab_task(
                 smem.acquire()
                 smem.load_sfab_tile()
                 smem.commit()
-        if pdl_launch is not None:
+        if pdl_launch is not None and not _trigger_dependents_early(cfg):
             pdl_launch.launch_griddep()
 
     extra_resources = []
@@ -2546,6 +2575,8 @@ def create_non_swap_pair_task(
         wq = extra[idx] if is_persistent else None
         if pdl_wait is not None:
             pdl_wait.wait_griddep()
+        if pdl_launch is not None and _trigger_dependents_early(cfg):
+            pdl_launch.launch_griddep()
         _ = gmem_res.init_coords_state()
         _ = gmem_sf_res.init_coords_state()
         smem_res.init_load_state()
@@ -2592,7 +2623,7 @@ def create_non_swap_pair_task(
                 # DenseTmaLoadTask drops the shared-cursor alias's commit.
                 if not shared_cursor or _TS_LOWERS_STEPS:
                     smem_sf_res.commit()
-        if pdl_launch is not None:
+        if pdl_launch is not None and not _trigger_dependents_early(cfg):
             pdl_launch.launch_griddep()
 
     extra = [work_throttle] if has_throttle else []

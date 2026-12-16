@@ -137,6 +137,10 @@ struct DataBase {
   // Opt-in padding for mPtrPermutedIdxToExpandedIdx; unused capacity is untouched.
   bool mFillExpandedIdxPadding{false};
   int32_t mExpandedIdxPadding{0};
+  // Optional domain-local scheduler counters. The final routing kernel zeroes
+  // FC1 and FC2 at offsets 0 and 32 after its PDL wait; nullptr disables reset.
+  // Appended for the same field-offset reason as mPtrRoutingReplayOut.
+  int32_t* mPtrLocalityCounters[2]{nullptr, nullptr};
 };
 
 template <typename InputT_, typename OutputT_, int MaxNumExperts_, int MaxNumTopExperts_>
@@ -186,6 +190,9 @@ struct KernelParamsBase {
   int32_t* mPtrNumTokensPerExpert = nullptr;
   bool mFillExpandedIdxPadding = false;
   int32_t mExpandedIdxPadding = 0;
+  // Optional domain-local scheduler counters. Appended for the same
+  // field-offset reason as mPtrRoutingReplayOut.
+  int32_t* mPtrLocalityCounters[2]{nullptr, nullptr};
 
   // Public initialization function - make it a template to accept different Data types
   template <typename DataType>
@@ -208,6 +215,8 @@ struct KernelParamsBase {
     mPtrNumTokensPerExpert = data.mPtrNumTokensPerExpert;
     mFillExpandedIdxPadding = data.mFillExpandedIdxPadding;
     mExpandedIdxPadding = data.mExpandedIdxPadding;
+    mPtrLocalityCounters[0] = data.mPtrLocalityCounters[0];
+    mPtrLocalityCounters[1] = data.mPtrLocalityCounters[1];
 
     mNumTokens = data.mNumTokens;
     mPtrNumActiveTokens = data.mPtrNumActiveTokens;
