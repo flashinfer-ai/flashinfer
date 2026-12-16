@@ -365,7 +365,15 @@ def test_deepseek_single_group_logits(m, e, variant, dtype):
     _check_sigmoid_bias_logits(m, variant, dtype, routing, ReLU2())
 
 
-@pytest.mark.parametrize("m,variant", [(5, "bf16_gemv"), (64, "bf16_sm100_persistent")])
+@pytest.mark.parametrize(
+    "m,variant",
+    [
+        (5, "bf16_gemv"),
+        (64, "bf16_sm100_persistent"),
+        (64, "bf16"),
+        (64, "bf16_persistent"),
+    ],
+)
 def test_minimax2_logits(m, variant):
     routing = RoutingConfig(256, 10, RoutingMethodType.MiniMax2)
     _check_sigmoid_bias_logits(m, variant, torch.float32, routing, SwiGLU())
@@ -719,6 +727,7 @@ def test_fp8_block(persistent):
         (RoutingMethodType.Renormalize, torch.float32),
         (RoutingMethodType.RenormalizeNaive, torch.bfloat16),
         (RoutingMethodType.DeepSeekV3, torch.float32),
+        (RoutingMethodType.MiniMax2, torch.bfloat16),
     ],
 )
 def test_fp8_routing_from_logits(variant, method, dtype):
@@ -726,7 +735,7 @@ def test_fp8_routing_from_logits(variant, method, dtype):
         pytest.skip("FP8 requires Hopper")
     tactic = ColonelsTactic(variant=variant, block_m=96, warp_n=8, stages=2)
     layer, act, pack, _, _ = _fp8_case(tactic, m=257)
-    biased = method == RoutingMethodType.DeepSeekV3
+    biased = method in (RoutingMethodType.DeepSeekV3, RoutingMethodType.MiniMax2)
     routing = RoutingConfig(5, 2, method, routed_scaling_factor=1.7 if biased else 1.0)
     layer = MoELayer(replace(layer.config, routing=routing))
     logits = torch.rand(act.num_tokens, 5, device="cuda").argsort(-1).to(dtype) - 2
