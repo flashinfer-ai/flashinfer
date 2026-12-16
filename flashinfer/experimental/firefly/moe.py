@@ -736,17 +736,21 @@ class CuteMoE:
         die_w2 = (
             local.w2_die and dr is not None and dr.by_die(*by_die, split=local.w2_split)
         )
-        # long batches: the gate/up as CTA pairs where two_cta_gate_up (token-major; weight-major below), the experts
-        # padded to 256 rows; non-gated with 256 not dividing I: 1-CTA (its last N tile's rows past I, GroupedGemm
-        # n_tail, 1-CTA only)
-        two = (
-            long
-            and rules.two_cta_gate_up(m, T, H, N1, self.E_total, die_w1)
-            and (self.gated or self.I % 256 == 0)
-        )
         # the gated gate/up pairs weight-major over each pair's live rows (GroupedGemm w256; not by die), the
         # activation block scales from BlockScales (Rules.gate_up_w256)
-        w256 = two and self.gated and not die_w1 and rules.gate_up_w256()
+        w256_ok = self.gated and not die_w1 and rules.gate_up_w256()
+        # long batches: the gate/up as CTA pairs where two_cta_gate_up, and weight-major also where
+        # Rules.gate_up_w256_pairs (token-major otherwise), the experts padded to 256 rows; non-gated with 256 not
+        # dividing I: 1-CTA (its last N tile's rows past I, GroupedGemm n_tail, 1-CTA only)
+        two = (
+            long
+            and (
+                rules.two_cta_gate_up(m, T, H, N1, self.E_total, die_w1)
+                or (w256_ok and rules.gate_up_w256_pairs(m, T, H, self.E_total))
+            )
+            and (self.gated or self.I % 256 == 0)
+        )
+        w256 = two and w256_ok
         # long batches: the down GEMM as token-major CTA pairs (Rules.down_pairs); by die after a 1-CTA gate/up not
         # where DieRules.long_down says so (then fused: 1-CTA token-major; unfused: weight-major, as CTA pairs where
         # two_cta_down)
