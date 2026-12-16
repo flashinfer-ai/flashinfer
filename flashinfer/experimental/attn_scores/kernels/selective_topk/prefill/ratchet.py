@@ -804,10 +804,13 @@ class RatchetTopK:
         self.use_fp4_streaming_store = _env_flag(
             "FLASHINFER_RATCHET_FP4_STREAMING_STORE", False
         )
+        # Keep W_{last-1} (W2) at fine 256-key granularity by default: w2_tm=4/8 collapses W0+W1
+        # into 16-40 coarse contiguous blocks (26K-52K blind gaps), causing K4=11..72 recovery spikes
+        # on DS-V3.2 L30 and DS-V4.1-Flash DVC_unseen, while W3 final_tile_mult retains super-tile speed.
         fp4_w2_tm_env = int(
-            os.environ.get("FLASHINFER_RATCHET_FP4_W2_TM", "8") or "8"
+            os.environ.get("FLASHINFER_RATCHET_FP4_W2_TM", "1") or "1"
         )
-        default_fp8_w2_tm = 1 if (heads == 32 and top_k == 2048) else 4
+        default_fp8_w2_tm = 1
         w2_tm_env = int(
             os.environ.get("FLASHINFER_RATCHET_W2_TM", str(default_fp8_w2_tm))
             or str(default_fp8_w2_tm)
@@ -909,8 +912,10 @@ class RatchetTopK:
             if h32_k2048_tm_env > 0
             else (8 if use_h32_k2048_st else 1)
         )
+        # MXFP4 lean_pipe/static_math/fast_cursor already eliminates per-tile overhead at tm=1 while
+        # avoiding 2K super-tile sampling gaps (0-K4 on 15/15 DS-V4.1-Flash captures vs K4=2 on L20 DVC).
         use_fp4_st = (not self.use_smem_compact) and _env_flag(
-            "FLASHINFER_RATCHET_FP4_SUPERTILE", True
+            "FLASHINFER_RATCHET_FP4_SUPERTILE", False
         )
         req_tm = (
             h32_k2048_tm
