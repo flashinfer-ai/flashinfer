@@ -354,73 +354,31 @@ class BatchInvariantFp4Runner(MoERunner):
         return mx_class_of(self.device)
 
     def _check_support(self) -> None:
-        if self._pair is None:
-            raise unsupported_pair(self.config.quant)
-        # the class's shard refusal first, then the layer's generic rules, then the pair's
-        self._check_experts()
+        from ...batch_invariant.support import compute_capability
+
+        S.check_static_support(
+            "fp4", arch=None, config=self.config, intermediate=self._intermediate
+        )
         super()._check_support()
         cfg, pair, cls = self.config, self.pair, self.pair.cls
-        if not pair.scaled:
-            # the MX pairs carry no per-token scale and no static-intermediate class (both are the NVFP4 pair's)
-            if cfg.quant.per_token_scale:
-                raise unsupported(
-                    cls,
-                    "QuantConfig(per_token_scale=True)",
-                    "no per-token scale (the MX pairs' scales are the block scales alone)",
-                )
-            if self._intermediate != "per_token":
-                raise unsupported(
-                    cls,
-                    f"BatchInvariantFp4Config(intermediate={self._intermediate!r})",
-                    "the intermediate quantized per 32-element block by the class itself (the static class is the NVFP4 pair's)",
-                )
-        if pair.mixed and cfg.quant.swizzled_scale_factors is True:
-            # the MXFP8 pack's scales are the token-major rows: the flag names a layout the pair does not take
-            raise unsupported(
-                cls,
-                "QuantConfig(swizzled_scale_factors=True)",
-                "the token-major linear scale layout of the canonical MXFP8 pack (swizzled_scale_factors unset or False)",
-            )
         check_device(self.device, cls, MOE_FP4_ARCHS)
-        try:
-            a = self._activation()
-        except ValueError as e:
-            raise unsupported(
-                cls,
-                f"activation {cfg.activation!r}",
-                "one of the layer's typed activations",
-            ) from e
-        experts, routing = cfg.experts, cfg.routing
-        if experts.num_fused_shared_experts:
-            raise unsupported(
-                cls,
-                "fused shared experts",
-                "num_fused_shared_experts = 0 (a shared expert is one more routed slot)",
+        if pair.mixed:
+            cc = compute_capability(self.device)
+            S.check_static_support(
+                "fp4",
+                cc[0] * 10 + cc[1],
+                cfg,
+                intermediate=self._intermediate,
             )
-        # the shape rule on the dimensions the config fixes (H enters at the first call, with the full rule), at the mixed
-        # pair's instruction class of this part
-        pair.check_shape(
-            None,
-            experts.intermediate_size,
-            routing.num_experts,
-            routing.top_k,
-            a.gated,
-            in_fmt=self._mixed_class(),
-        )
+        self._activation()
         # a routing term the from-logits mode has no class for (Llama4 beyond top-1, a group shape outside the rule) is
         # refused at a from-logits call, not here: the pre-routed modes never consult it (the bf16 runner's rule)
         self._logits_refusal = None
         try:
-            self._method, self._grouped_other = routing_term(routing, cls)
+            self._method, self._grouped_other = routing_term(cfg.routing, cls)
         except BatchInvariantUnsupportedError as e:
             self._method, self._grouped_other = None, False
             self._logits_refusal = tuple(e.args)
-        if not cfg.finalize.do_finalize:
-            raise unsupported(
-                cls,
-                "do_finalize=False",
-                "do_finalize=True (the slot-order combine is part of the class)",
-            )
 
     def _build(self) -> None:
         from ...gemm.batch_invariant.api import part_of

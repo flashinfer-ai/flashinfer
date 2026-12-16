@@ -22,7 +22,6 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 
-from ...batch_invariant.support import unsupported
 from ..api import QuantFormat
 from ...batch_invariant.support import LazyNames
 from .runner import MOE_BF16_ARCHS, BatchInvariantMoeRunnerBase, keep_pick
@@ -68,6 +67,7 @@ class BatchInvariantFp8PerTensorRunner(BatchInvariantMoeRunnerBase):
     supported_quant_variants = ((QuantFormat.FP8PerTensor, QuantFormat.FP8PerTensor),)
 
     CLASS = CLASS
+    STATIC_BACKEND = "fp8_per_tensor"
     ARCHS = MOE_FP8_ARCHS
     X_DTYPE = torch.float8_e4m3fn
     ROW_ALIGN = 16
@@ -81,30 +81,6 @@ class BatchInvariantFp8PerTensorRunner(BatchInvariantMoeRunnerBase):
     # The class's EP form is not part of this backend: the layer's shard hint lists the runners by this flag, the shared
     # assertion refuses a shard, and ``_check_experts`` states the refusal in the class's terms first.
     supports_expert_parallelism = False
-
-    # ---- support ---------------------------------------------------------------------------------------------------
-    def _check_support(self) -> None:
-        self._check_experts()
-        super()._check_support()
-
-    def _check_experts(self) -> None:
-        experts, routing = self.config.experts, self.config.routing
-        if experts.local_expert_offset or (
-            experts.local_num_experts not in (None, 0, routing.num_experts)
-        ):
-            raise unsupported(
-                CLASS,
-                "expert-parallel shards (local_expert_offset / local_num_experts)",
-                "the full expert set (the class's EP form is not part of this backend)",
-            )
-
-    def _check_support_extra(self) -> None:
-        if not self.config.finalize.do_finalize:
-            raise unsupported(
-                CLASS,
-                "do_finalize=False",
-                "do_finalize=True (the slot-order combine is part of the class)",
-            )
 
     # ---- the weight view -------------------------------------------------------------------------------------------
     def _read_weights(self, view):

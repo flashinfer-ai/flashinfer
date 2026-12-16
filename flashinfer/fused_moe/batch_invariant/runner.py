@@ -278,6 +278,7 @@ class BatchInvariantMoeRunnerBase(MoERunner):
     )
 
     CLASS: str = CLASS
+    STATIC_BACKEND: str = "bf16"
     ARCHS: Tuple[Tuple[int, int], ...] = MOE_BF16_ARCHS
     X_DTYPE: torch.dtype = torch.bfloat16
     ROW_ALIGN: int = 8
@@ -346,49 +347,15 @@ class BatchInvariantMoeRunnerBase(MoERunner):
         """The class's rules beyond the shared ones (none for the bf16 classes)."""
 
     def _check_support(self) -> None:
+        from .spec import check_static_support
+
+        if self.config.quant.pair not in self.supported_quant_variants:
+            MoERunner._check_support(self)
+        check_static_support(self.STATIC_BACKEND, arch=None, config=self.config)
         MoERunner._check_support(self)
-        cfg = self.config
         check_device(self.device, self.CLASS, self.ARCHS)
-        try:
-            self._activation()
-        except ValueError as e:
-            raise unsupported(
-                self.CLASS,
-                f"activation {cfg.activation!r}",
-                "one of the layer's typed activations",
-            ) from e
-        experts = cfg.experts
-        if experts.num_fused_shared_experts:
-            raise unsupported(
-                self.CLASS,
-                "fused shared experts",
-                "num_fused_shared_experts = 0 (a shared expert is one more routed slot)",
-            )
-        self._check_experts()
-        if experts.intermediate_size % self.ROW_ALIGN or experts.intermediate_size <= 0:
-            raise unsupported(
-                self.CLASS,
-                f"intermediate_size {experts.intermediate_size}",
-                self.ROW_RULE,
-            )
-        routing = cfg.routing
-        from .spec import MAX_TOP_K
-
-        if not 1 <= routing.top_k <= min(routing.num_experts, MAX_TOP_K):
-            raise unsupported(
-                self.CLASS,
-                f"top_k {routing.top_k}",
-                f"1 <= top_k <= min(num_experts, {MAX_TOP_K})",
-            )
-        from .blocks.scheduler import MAX_E
-
-        if not 1 <= routing.num_experts <= MAX_E:
-            raise unsupported(
-                self.CLASS,
-                f"num_experts {routing.num_experts}",
-                f"1 <= num_experts <= {MAX_E}",
-            )
-        self._routing_term(routing, self.CLASS)
+        self._activation()
+        self._routing_term(self.config.routing, self.CLASS)
         self._check_support_extra()
 
     def _routing_term(self, routing: Any, cls: str) -> None:

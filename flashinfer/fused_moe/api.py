@@ -448,6 +448,11 @@ class ExpertConfig:
         routed experts, so weights have ``E + S`` rows while routing fields
         remain routed-only. Cross-field constraints are checked by
         :class:`MoEConfig`.
+    hidden_size : Optional[int]
+        Optional hidden dimension ``H`` (keyword-only). When provided, static
+        backend support checks and runner construction validate ``H`` alignment
+        and weight-shape constraints before weights or activations are seen.
+        ``None`` defers hidden-size validation to weight preparation or forward.
     """
 
     intermediate_size: int
@@ -461,12 +466,21 @@ class ExpertConfig:
     # correct. The fields above keep their current binding, so adding this
     # changes nothing for existing callers.
     _: KW_ONLY
+    hidden_size: Optional[int] = None
 
     def __post_init__(self) -> None:
         if self.num_fused_shared_experts < 0:
             raise ValueError(
                 "num_fused_shared_experts must be >= 0, got "
                 f"{self.num_fused_shared_experts}."
+            )
+        if self.hidden_size is not None and (
+            isinstance(self.hidden_size, bool)
+            or not isinstance(self.hidden_size, int)
+            or self.hidden_size <= 0
+        ):
+            raise ValueError(
+                f"hidden_size must be a positive int or None, got {self.hidden_size!r}."
             )
 
     def __repr__(self) -> str:
@@ -477,6 +491,8 @@ class ExpertConfig:
             parts.append(f"local_num_experts={self.local_num_experts!r}")
         if self.num_fused_shared_experts != 0:
             parts.append(f"num_fused_shared_experts={self.num_fused_shared_experts!r}")
+        if self.hidden_size is not None:
+            parts.append(f"hidden_size={self.hidden_size!r}")
         return f"ExpertConfig({', '.join(parts)})"
 
 
@@ -3974,8 +3990,17 @@ class BatchInvariantBf16Config:
     """
 
     @classmethod
-    def supported(cls, arch: int) -> bool:
-        return arch in (100, 103, 107)
+    def unsupported_reason(
+        cls, arch: int, config: Optional["MoEConfig"] = None
+    ) -> Optional[str]:
+        """Return a reason string if ``(arch, config)`` is statically unsupported on CPU, else ``None``."""
+        from .batch_invariant.spec import unsupported_reason
+
+        return unsupported_reason("bf16", arch, config)
+
+    @classmethod
+    def supported(cls, arch: int, config: Optional["MoEConfig"] = None) -> bool:
+        return cls.unsupported_reason(arch, config) is None
 
     @staticmethod
     def prepare_weights(
@@ -4120,8 +4145,17 @@ class BatchInvariantFp8BlockConfig:
     """
 
     @classmethod
-    def supported(cls, arch: int) -> bool:
-        return arch in (100, 103, 107)
+    def unsupported_reason(
+        cls, arch: int, config: Optional["MoEConfig"] = None
+    ) -> Optional[str]:
+        """Return a reason string if ``(arch, config)`` is statically unsupported on CPU, else ``None``."""
+        from .batch_invariant.spec import unsupported_reason
+
+        return unsupported_reason("fp8_block", arch, config)
+
+    @classmethod
+    def supported(cls, arch: int, config: Optional["MoEConfig"] = None) -> bool:
+        return cls.unsupported_reason(arch, config) is None
 
     @staticmethod
     def prepare_weights(
@@ -4332,8 +4366,17 @@ class BatchInvariantFp8PerTensorConfig:
     """
 
     @classmethod
-    def supported(cls, arch: int) -> bool:
-        return arch in (100, 103, 107)
+    def unsupported_reason(
+        cls, arch: int, config: Optional["MoEConfig"] = None
+    ) -> Optional[str]:
+        """Return a reason string if ``(arch, config)`` is statically unsupported on CPU, else ``None``."""
+        from .batch_invariant.spec import unsupported_reason
+
+        return unsupported_reason("fp8_per_tensor", arch, config)
+
+    @classmethod
+    def supported(cls, arch: int, config: Optional["MoEConfig"] = None) -> bool:
+        return cls.unsupported_reason(arch, config) is None
 
     @staticmethod
     def prepare_weights(
@@ -4604,8 +4647,27 @@ class BatchInvariantFp4Config:
             )
 
     @classmethod
-    def supported(cls, arch: int) -> bool:
-        return arch in (100, 103, 107)
+    def unsupported_reason(
+        cls,
+        arch: int,
+        config: Optional["MoEConfig"] = None,
+        *,
+        intermediate: Optional[str] = None,
+    ) -> Optional[str]:
+        """Return a reason string if ``(arch, config)`` is statically unsupported on CPU, else ``None``."""
+        from .batch_invariant.spec import unsupported_reason
+
+        return unsupported_reason("fp4", arch, config, intermediate=intermediate)
+
+    @classmethod
+    def supported(
+        cls,
+        arch: int,
+        config: Optional["MoEConfig"] = None,
+        *,
+        intermediate: Optional[str] = None,
+    ) -> bool:
+        return cls.unsupported_reason(arch, config, intermediate=intermediate) is None
 
     @staticmethod
     def prepare_weights(
@@ -4832,8 +4894,17 @@ class BatchInvariantW4A16Config:
     """
 
     @classmethod
-    def supported(cls, arch: int) -> bool:
-        return arch in (100, 103, 107)
+    def unsupported_reason(
+        cls, arch: int, config: Optional["MoEConfig"] = None
+    ) -> Optional[str]:
+        """Return a reason string if ``(arch, config)`` is statically unsupported on CPU, else ``None``."""
+        from .batch_invariant.spec import unsupported_reason
+
+        return unsupported_reason("w4a16", arch, config)
+
+    @classmethod
+    def supported(cls, arch: int, config: Optional["MoEConfig"] = None) -> bool:
+        return cls.unsupported_reason(arch, config) is None
 
     @staticmethod
     def prepare_weights(
