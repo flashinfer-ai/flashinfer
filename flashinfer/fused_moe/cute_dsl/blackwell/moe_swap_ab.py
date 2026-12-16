@@ -16,12 +16,12 @@
 
 from typing import Any, Dict, Optional, Tuple, Union
 
+import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import torch
 
 from flashinfer.cute_dsl.utils import (
-    current_cuda_stream,
     cutlass_to_torch_dtype,
     get_cutlass_dtype,
     get_max_active_clusters,
@@ -46,15 +46,19 @@ from .moe_scheduler import acquire_sched_counter
 from .moe_swap_ab_kernel import Sm100BlockScaledGroupedGemmKernel
 
 
+_CACHE_POLICIES = {
+    "normal": 0,
+    "evict_first": 0x12F0000000000000,
+    "evict_last": 0x14F0000000000000,
+}
+
 _blockscaled_kernel_cache: Dict[Tuple, Any] = {}
 
 
-def _blockscaled_ptr(tensor, dtype, alignment=16):
-    if tensor is None:
+def _blockscaled_ptr(address: Optional[int], dtype, alignment: int = 16):
+    if address is None:
         return None
-    return make_ptr(
-        dtype, tensor.data_ptr(), cute.AddressSpace.gmem, assumed_align=alignment
-    )
+    return make_ptr(dtype, address, cute.AddressSpace.gmem, assumed_align=alignment)
 
 
 def _run_blockscaled_gemm(
@@ -100,16 +104,11 @@ def _run_blockscaled_gemm(
     publish_routing_before_signal=False,
     activation_cache_policy: str = "normal",
 ):
-    cache_policies = {
-        "normal": 0,
-        "evict_first": 0x12F0000000000000,
-        "evict_last": 0x14F0000000000000,
-    }
-    if activation_cache_policy not in cache_policies:
+    activation_cache_hint = _CACHE_POLICIES.get(activation_cache_policy)
+    if activation_cache_hint is None:
         raise ValueError(
             f"Unsupported block-scaled cache policy: {activation_cache_policy!r}"
         )
-    activation_cache_hint = cache_policies[activation_cache_policy]
     if output.dtype == torch.uint8:
         output_dtype = cutlass.Float4E2M1FN
     else:
@@ -145,6 +144,53 @@ def _run_blockscaled_gemm(
         raise ValueError(
             "Unsupported split block-scaled GEMM shape, output dtype, or K steps"
         )
+
+    weight_ptr = weight.data_ptr()
+    weight_sf_ptr = weight_sf.data_ptr()
+    activation_ptr = activation.data_ptr()
+    activation_sf_ptr = activation_sf.data_ptr()
+    output_ptr = output.data_ptr()
+    output_sf_ptr = None if output_sf is None else output_sf.data_ptr()
+    alpha_ptr = alpha.data_ptr()
+    norm_const_ptr = None if norm_const is None else norm_const.data_ptr()
+    token_mapping_ptr = token_mapping.data_ptr()
+    expert_idx_ptr = expert_idx.data_ptr()
+    mn_limit_ptr = mn_limit.data_ptr()
+    num_tiles_ptr = num_tiles.data_ptr()
+    token_final_scales_ptr = (
+        None if token_final_scales is None else token_final_scales.data_ptr()
+    )
+    per_token_scale_ptr = (
+        None if per_token_scale is None else per_token_scale.data_ptr()
+    )
+    clamped_relu2_limit_ptr = (
+        None if clamped_relu2_limit is None else clamped_relu2_limit.data_ptr()
+    )
+
+    if (weight_ptr | activation_ptr | output_ptr) % 32:
+        raise ValueError("weight, activation, and output must be 32-byte aligned")
+    align16_bits = (
+        weight_sf_ptr
+        | (0 if gather_input else activation_sf_ptr)
+        | alpha_ptr
+        | token_mapping_ptr
+        | expert_idx_ptr
+        | mn_limit_ptr
+        | num_tiles_ptr
+        | (output_sf_ptr or 0)
+        | (norm_const_ptr or 0)
+        | (token_final_scales_ptr or 0)
+        | (per_token_scale_ptr or 0)
+    )
+    if align16_bits % 16:
+        raise ValueError("scale and metadata tensors must be 16-byte aligned")
+    if (gather_input and activation_sf_ptr % 4) or (
+        clamped_relu2_limit_ptr is not None and clamped_relu2_limit_ptr % 4
+    ):
+        raise ValueError(
+            "gather activation scale and clamped_relu2_limit must be 4-byte aligned"
+        )
+
     max_active_clusters = min(
         get_max_active_clusters(cta_group_size, activation.device),
         num_sms // cta_group_size,
@@ -179,8 +225,8 @@ def _run_blockscaled_gemm(
         weight_dtype,
         sf_dtype,
         sf_vec_size,
-        output_sf is not None,
-        norm_const is not None,
+        output_sf_ptr is not None,
+        norm_const_ptr is not None,
         scale_dtype,
         channels,
         reduction,
@@ -202,9 +248,9 @@ def _run_blockscaled_gemm(
         swiglu_limit,
         situ_beta,
         situ_linear_beta,
-        per_token_scale is not None,
-        token_final_scales is not None,
-        clamped_relu2_limit is not None,
+        per_token_scale_ptr is not None,
+        token_final_scales_ptr is not None,
+        clamped_relu2_limit_ptr is not None,
         use_fused_finalize,
         enable_pdl,
     )
@@ -231,34 +277,13 @@ def _run_blockscaled_gemm(
         sched_counter, sched_counter_event = acquire_sched_counter(
             activation.device, slot=0 if gather_input else 1
         )
-    pointers = (
-        _blockscaled_ptr(weight, weight_dtype, 32),
-        _blockscaled_ptr(weight_sf, sf_dtype),
-        _blockscaled_ptr(activation, activation_dtype, 32),
-        _blockscaled_ptr(activation_sf, sf_dtype, 4 if gather_input else 16),
-        _blockscaled_ptr(output, output_dtype, 32),
-        _blockscaled_ptr(
-            output_sf,
-            cutlass.Uint8
-            if output_dtype is cutlass.Float8E4M3FN
-            and sf_dtype is cutlass.Float8E8M0FNU
-            and sf_vec_size == 32
-            else sf_dtype,
-        ),
-        _blockscaled_ptr(alpha, cutlass.Float32),
-        _blockscaled_ptr(norm_const, cutlass.Float32),
-        _blockscaled_ptr(token_mapping, cutlass.Int32),
-        _blockscaled_ptr(expert_idx, cutlass.Int32),
-        _blockscaled_ptr(mn_limit, cutlass.Int32),
-        _blockscaled_ptr(num_tiles, cutlass.Int32),
-        _blockscaled_ptr(token_final_scales, scale_dtype),
-        _blockscaled_ptr(per_token_scale, cutlass.Float32),
-        _blockscaled_ptr(clamped_relu2_limit, cutlass.Float32, 4),
-        _blockscaled_ptr(sched_counter, cutlass.Int32, 8),
-    )
-    with torch.cuda.device(activation.device):
-        stream = current_cuda_stream()
-        if compiled is None:
+    sched_counter_ptr = None if sched_counter is None else sched_counter.data_ptr()
+    if sched_counter_ptr is not None and sched_counter_ptr % 8:
+        raise ValueError("scheduler counter must be 8-byte aligned")
+    current_stream = torch.cuda.current_stream(activation.device)
+    stream = current_stream.cuda_stream
+    if compiled is None:
+        with torch.cuda.device(activation.device):
             if (
                 native_mma_k == 64
                 and sf_vec_size == 16
@@ -298,7 +323,7 @@ def _run_blockscaled_gemm(
                 prefetch_weights_before_wait=enable_pdl and not gather_input,
                 publish_routing_before_signal=publish_routing_before_signal,
                 activation_cache_policy=activation_cache_hint,
-                generate_sfc=output_sf is not None,
+                generate_sfc=output_sf_ptr is not None,
                 output_dtype=output_dtype,
                 final_scale_dtype=scale_dtype,
                 top_k=top_k,
@@ -307,19 +332,95 @@ def _run_blockscaled_gemm(
                 swiglu_limit=swiglu_limit,
                 situ_beta=situ_beta,
                 situ_linear_beta=situ_linear_beta,
-                use_per_token_scale=per_token_scale is not None,
+                use_per_token_scale=per_token_scale_ptr is not None,
                 use_fused_finalize=use_fused_finalize,
                 enable_pdl=enable_pdl,
                 max_active_clusters=max_active_clusters,
             )
+            output_sf_dtype = (
+                cutlass.Uint8
+                if output_dtype is cutlass.Float8E4M3FN
+                and sf_dtype is cutlass.Float8E8M0FNU
+                and sf_vec_size == 32
+                else sf_dtype
+            )
+            pointers = (
+                _blockscaled_ptr(weight_ptr, weight_dtype, 32),
+                _blockscaled_ptr(weight_sf_ptr, sf_dtype),
+                _blockscaled_ptr(activation_ptr, activation_dtype, 32),
+                _blockscaled_ptr(
+                    activation_sf_ptr, sf_dtype, 4 if gather_input else 16
+                ),
+                _blockscaled_ptr(output_ptr, output_dtype, 32),
+                _blockscaled_ptr(output_sf_ptr, output_sf_dtype),
+                _blockscaled_ptr(alpha_ptr, cutlass.Float32),
+                _blockscaled_ptr(norm_const_ptr, cutlass.Float32),
+                _blockscaled_ptr(token_mapping_ptr, cutlass.Int32),
+                _blockscaled_ptr(expert_idx_ptr, cutlass.Int32),
+                _blockscaled_ptr(mn_limit_ptr, cutlass.Int32),
+                _blockscaled_ptr(num_tiles_ptr, cutlass.Int32),
+                _blockscaled_ptr(token_final_scales_ptr, scale_dtype),
+                _blockscaled_ptr(per_token_scale_ptr, cutlass.Float32),
+                _blockscaled_ptr(clamped_relu2_limit_ptr, cutlass.Float32, 4),
+                _blockscaled_ptr(sched_counter_ptr, cutlass.Int32, 8),
+            )
             args = (*pointers, channels, routes, reduction, experts, num_tokens)
-            compiled = cute.compile(kernel.wrapper, *args, stream=stream)
+            compiled = cute.compile(
+                kernel.wrapper,
+                *args,
+                stream=cuda.CUstream(stream),
+                options="--enable-tvm-ffi",
+            )
             _blockscaled_kernel_cache[key] = compiled
-        # Channels, reduction, and experts already specialize the cache entry.
-        # Only routed capacity and token count remain runtime shape arguments.
-        compiled(*pointers, routes, num_tokens, stream=stream)
-        if sched_counter_event is not None:
-            sched_counter_event.record(torch.cuda.current_stream(activation.device))
+    # Channels, reduction, and experts already specialize the cache entry.
+    # Only routed capacity and token count remain runtime shape arguments.
+    if torch.cuda.current_device() == activation.device.index:
+        compiled(
+            weight_ptr,
+            weight_sf_ptr,
+            activation_ptr,
+            activation_sf_ptr,
+            output_ptr,
+            output_sf_ptr,
+            alpha_ptr,
+            norm_const_ptr,
+            token_mapping_ptr,
+            expert_idx_ptr,
+            mn_limit_ptr,
+            num_tiles_ptr,
+            token_final_scales_ptr,
+            per_token_scale_ptr,
+            clamped_relu2_limit_ptr,
+            sched_counter_ptr,
+            routes,
+            num_tokens,
+            stream,
+        )
+    else:
+        with torch.cuda.device(activation.device):
+            compiled(
+                weight_ptr,
+                weight_sf_ptr,
+                activation_ptr,
+                activation_sf_ptr,
+                output_ptr,
+                output_sf_ptr,
+                alpha_ptr,
+                norm_const_ptr,
+                token_mapping_ptr,
+                expert_idx_ptr,
+                mn_limit_ptr,
+                num_tiles_ptr,
+                token_final_scales_ptr,
+                per_token_scale_ptr,
+                clamped_relu2_limit_ptr,
+                sched_counter_ptr,
+                routes,
+                num_tokens,
+                stream,
+            )
+    if sched_counter_event is not None:
+        sched_counter_event.record(current_stream)
 
 
 def _check_gemm_inputs(a, b, a_dtype, b_dtype, a_per_token_scale, k_steps):
