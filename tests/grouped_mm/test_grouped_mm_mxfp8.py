@@ -318,8 +318,8 @@ class TestGroupedMmMxfp8:
     def test_listed_engine_is_left_out(self, monkeypatch):
         """A listed engine is neither counted nor run; the other plans still run.
 
-        Adds one of this device's plan names to the table. The exclusion path then
-        runs on any GPU, not only on the setups the real entries cover.
+        Adds one of this device's plan names to the table, so the exclusion path also
+        runs on setups the real entries do not cover. Skips when no plan would be left.
         """
         from flashinfer.grouped_mm.cudnn import core
         from flashinfer.utils import get_compute_capability
