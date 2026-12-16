@@ -468,6 +468,61 @@ def test_descriptor_preparation_reuses_code_without_retaining_bindings(
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("failing_step", ["kernel", "descriptors"])
+def test_compile_failure_is_reported_without_recompiling(
+    monkeypatch, request, failing_step
+):
+    from flashinfer.prims_ts.batched_gemm import batched_gemm_run
+
+    calls = {"kernel": 0, "descriptors": 0}
+    kernel = object()
+
+    def prepare(io, stream, *, reencode_tma, prepare=None):
+        calls["descriptors"] += 1
+        if failing_step == "descriptors" and calls["descriptors"] == 1:
+            raise ValueError("injected descriptor failure")
+
+    def compile_for_launch(io, stream, *, reencode_tma):
+        calls["kernel"] += 1
+        if failing_step == "kernel":
+            raise ValueError("injected compile failure")
+        return kernel
+
+    monkeypatch.setenv("FLASHINFER_PRIMS_TS_REENCODE_TMA", "0")
+    monkeypatch.setattr(compile_cache, "_compile_target_key", lambda _io: (0, "sm107a"))
+    monkeypatch.setattr(compile_cache, "_kernel_source_sha256", lambda: "sources")
+    monkeypatch.setattr(cute_dsl_core, "cute_dsl_cache_disabled", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device", lambda _: contextlib.nullcontext())
+    monkeypatch.setattr(batched_gemm_run, "_prepare_tma_descriptors", prepare)
+    monkeypatch.setattr(batched_gemm_run, "_compile_for_launch", compile_for_launch)
+    compile_cache.clear_compiled_gemm_cache()
+    request.addfinalizer(compile_cache.clear_compiled_gemm_cache)
+
+    def get():
+        io = {"cfg": SimpleNamespace(is_rubin=False)}
+        return compile_cache.get_compiled_gemm("cfg", "fc1", io, "stream")
+
+    with pytest.raises(ValueError, match="injected"):
+        get()
+    if failing_step == "kernel":
+        # Later requests, including from precompile and each tuning bucket,
+        # fail without compiling again.
+        for _ in range(3):
+            with pytest.raises(RuntimeError, match="injected compile failure"):
+                get()
+        assert calls["kernel"] == 1
+        compile_cache.clear_compiled_gemm_cache()
+        with pytest.raises(ValueError, match="injected compile failure"):
+            get()
+        assert calls["kernel"] == 2
+    else:
+        # A failure that depends on one call's inputs is not remembered.
+        assert get() is kernel
+        assert calls["kernel"] == 1
+    assert compile_cache._COMPILING_KEY.get() is None
+
+
+@pytest.mark.cpu_only
 def test_stable_config_hash_separates_pdl_modes():
     from flashinfer.prims_ts.batched_gemm.batched_gemm_config import make_config
 

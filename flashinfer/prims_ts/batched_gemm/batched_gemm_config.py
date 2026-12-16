@@ -29,13 +29,10 @@ from flashinfer.tllm_enums import WeightLayout
 from .epilogue_schedule import normalize_epilogue_steps, resolve_preload_epilogue
 
 
-# `SmemSfLdgstsResource._tail_cp_async_wait_group` lowers the runtime
-# `cp.async.wait_group` drain for short K depths by hand-rolling one branch
-# per static `cp_async_wait_group_depth` value (depth 0/1/2).  Supporting
-# deeper prefetch windows would require either an exponentially larger
-# switch or a generic runtime helper, so cap the SFB LDGSTS
-# producer-commit prefetch window at this depth and reject anything
-# larger at resource construction time.
+# `SmemSfLdgstsResource.drain_loop` hand-rolls one `cp.async.wait_group`
+# branch per static `cp_async_wait_group_depth` value (depth 0/1/2), so cap
+# the SFB LDGSTS producer-commit prefetch window at this depth and reject
+# anything larger at resource construction time.
 MAX_PRODUCER_COMMIT_PREFETCH_DEPTH: int = 3
 
 
@@ -44,6 +41,8 @@ from .config_types import (
     RouteImpl,
     TileScheduler,
     CtaRasterOrder,
+    LocalitySplit,
+    LocalitySideSource,
     ActKind,
     BiasType,
     DType,
@@ -684,6 +683,20 @@ class BatchedGemmConfig:
     the required PDL wait before reading the active CTA count.
     """
 
+    locality_split: int = int(LocalitySplit.OFF)
+    """Per-locality-domain operand split, as a :class:`LocalitySplit` value.
+
+    Locality scheduling always splits weights and outputs. The
+    ``WEIGHTS_ACTIVATIONS_OUTPUT`` mode also splits the activation operands.
+    """
+
+    locality_side_source: int = int(LocalitySideSource.DOMAIN)
+    """Source of the locality side used by the persistent scheduler.
+
+    ``DOMAIN`` is the production path. ``SMID_PARITY`` and ``ZERO`` are
+    deterministic test-only sources.
+    """
+
     use_full_tmem_dealloc_barrier: int = 0
     """Full-CTA (vs epilogue-warpgroup-only) barrier before TMEM dealloc. ``0``/``1``.
 
@@ -1119,7 +1132,7 @@ class BatchedGemmConfig:
     """
 
     use_work_throttle: int = 1
-    """Throttle CLC work-id fetch in persistent kernels. ``0``/``1``.
+    """Throttle tile fetches in persistent kernels. ``0``/``1``.
 
     Effective only when :attr:`is_persistent` (see
     :attr:`use_work_throttle_barrier`); paces clustered loads to avoid SMEM
@@ -2650,6 +2663,16 @@ class BatchedGemmConfig:
         return self.tile_scheduler == int(TileScheduler.STATIC_PERSISTENT)
 
     @property
+    def uses_locality_split(self) -> bool:
+        """Whether one launch schedules work for two locality domains."""
+        return self.locality_split != int(LocalitySplit.OFF)
+
+    @property
+    def splits_activation_operands(self) -> bool:
+        """Whether activation and activation-SF operands are split by side."""
+        return self.locality_split == int(LocalitySplit.WEIGHTS_ACTIVATIONS_OUTPUT)
+
+    @property
     def raster_along_m(self) -> bool:
         """Whether the persistent CLC scheduler rasterizes along M."""
         return self.cta_raster_order == int(CtaRasterOrder.ALONG_M)
@@ -2664,8 +2687,8 @@ class BatchedGemmConfig:
     def use_work_throttle_barrier(self) -> bool:
         """True when the persistent work-throttle barrier is active.
 
-        Equals :attr:`is_persistent` and :attr:`use_work_throttle`; paces CLC work-id
-        fetch so loads cannot outrun the mainloop.
+        Equals :attr:`is_persistent` and :attr:`use_work_throttle`; paces tile
+        fetches so loads cannot outrun the mainloop.
         """
         return self.is_persistent and bool(self.use_work_throttle)
 
@@ -3644,6 +3667,22 @@ def _ldgsts_sfb_producer_commit_prefetch_depth(cfg: BatchedGemmConfig) -> int:
     )
 
 
+def _resolved_ldgsts_sfb_producer_commit_prefetch_depth(
+    cfg: BatchedGemmConfig, *, num_k_tiles: int | None = None
+) -> int:
+    """Return a tail-safe delayed SFB commit depth for kernel construction."""
+    depth = _ldgsts_sfb_producer_commit_prefetch_depth(cfg)
+    if cfg._problem_k is None:
+        if num_k_tiles is not None:
+            return min(depth, num_k_tiles)
+        if depth > 1:
+            raise ValueError(
+                "LDGSTS SFB prefetch depth greater than one requires a host-known K; "
+                "call resolve_problem_config before constructing the kernel"
+            )
+    return depth
+
+
 def _validate_pipeline_stage_count(cfg: BatchedGemmConfig, field_name: str) -> None:
     """Reject zero-depth pipeline rings before deriving schedule constants."""
     value = getattr(cfg, field_name)
@@ -3767,6 +3806,60 @@ def validate_config(
         raise ValueError(
             f"tile_scheduler must be STATIC, PERSISTENT or STATIC_PERSISTENT, got {cfg.tile_scheduler}"
         )
+
+    if cfg.locality_split not in (
+        int(LocalitySplit.OFF),
+        int(LocalitySplit.WEIGHTS_OUTPUT),
+        int(LocalitySplit.WEIGHTS_ACTIVATIONS_OUTPUT),
+    ):
+        raise ValueError(f"unsupported locality_split={cfg.locality_split}")
+    if cfg.locality_side_source not in (
+        int(LocalitySideSource.DOMAIN),
+        int(LocalitySideSource.SMID_PARITY),
+        int(LocalitySideSource.ZERO),
+    ):
+        raise ValueError(f"unsupported locality_side_source={cfg.locality_side_source}")
+    if cfg.uses_locality_split:
+        if not cfg.is_persistent:
+            raise ValueError("locality_split requires persistent scheduling")
+        if cfg.is_static_persistent:
+            raise ValueError(
+                "locality_split does not support static persistent scheduling"
+            )
+        if not cfg.is_swap_ab:
+            raise ValueError("locality_split requires the swap-A/B path")
+        if cfg.fallback_cluster_shape is not None:
+            raise ValueError("locality_split does not support flexible CGAs")
+        if cfg.use_clc_fast_drain:
+            raise ValueError("locality_split does not support CLC fast drain")
+        if cfg.dense_partition_tma_loads:
+            raise ValueError("locality_split does not support partitioned TMA loads")
+        # Routing publishes both the active-CTA count and scheduler counters.
+        # Early-exit PDL ordering is the readiness contract for both values.
+        if not cfg.use_early_exit:
+            raise ValueError("locality_split requires early exit")
+        if cfg.fused_finalize_top_k:
+            raise ValueError("locality_split does not support fused finalize")
+        if cfg.has_bias_m:
+            raise ValueError("locality_split does not support per-channel bias")
+        if cfg.has_per_token_sf_a:
+            raise ValueError(
+                "locality_split does not support per-channel weight scale vectors"
+            )
+        if cfg.splits_activation_operands:
+            if cfg.route_act != int(RouteImpl.NONE):
+                raise ValueError(
+                    "splitting activation operands requires route_act=NONE"
+                )
+            if cfg.sf_route != int(RouteImpl.NONE):
+                raise ValueError("splitting activation operands requires sf_route=NONE")
+            if cfg.has_activation_side_effects:
+                raise ValueError(
+                    "splitting activation operands requires a linear, "
+                    "unquantized epilogue"
+                )
+        if cfg.use_deepseek_fp8:
+            raise ValueError("locality_split does not support DeepSeek FP8 scales")
 
     if cfg.cta_raster_order not in (
         int(CtaRasterOrder.ALONG_M),
@@ -5446,6 +5539,7 @@ def compute_launch_grid(
     problem_m: int,
     problem_n: int,
     early_exit_max_token_ctas: int,
+    num_persistent_clusters: int | None = None,
 ) -> tuple[int, int, int]:
     """Compute the CUDA grid used by the BatchedGemm host launcher."""
     num_tiles_m = (problem_m + cfg.tile_m - 1) // cfg.tile_m
@@ -5470,6 +5564,22 @@ def compute_launch_grid(
                 cfg.static_persistent_clusters,
             ),
         )
+    if cfg.uses_locality_split:
+        if grid_m >= 2**16 or grid_n >= 2**16:
+            raise ValueError(
+                "locality_split packs M/N tile indices into 16 bits; "
+                f"rounded tile counts must be below 65536, got ({grid_m}, {grid_n})"
+            )
+        if num_persistent_clusters is None or num_persistent_clusters <= 0:
+            raise ValueError(
+                "locality_split requires a positive num_persistent_clusters"
+            )
+        clusters_per_side = grid_m * grid_n // (cluster_m * cluster_n)
+        return (
+            cluster_m,
+            cluster_n,
+            min(num_persistent_clusters, 2 * clusters_per_side),
+        )
     if cfg.is_persistent and not cfg.raster_along_m:
         return (
             cluster_m,
@@ -5485,6 +5595,7 @@ def validate_launch_grid(
     problem_m: int,
     problem_n: int,
     early_exit_max_token_ctas: int,
+    num_persistent_clusters: int | None = None,
 ) -> None:
     """Reject a BatchedGemm launch whose CUDA grid exceeds hardware limits."""
     grid = compute_launch_grid(
@@ -5492,6 +5603,7 @@ def validate_launch_grid(
         problem_m=problem_m,
         problem_n=problem_n,
         early_exit_max_token_ctas=early_exit_max_token_ctas,
+        num_persistent_clusters=num_persistent_clusters,
     )
     axis_names = ("x", "y", "z")
     for axis, value, limit in zip(axis_names, grid, CUDA_GRID_DIM_LIMITS, strict=True):

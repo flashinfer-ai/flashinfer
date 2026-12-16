@@ -306,7 +306,7 @@ __global__ void __launch_bounds__(KernelParams::MaxNumExperts <= 1024 ? KernelPa
       permutedIdxSize = mulTileN<int32_t>(numNonExitingCtas, params.mTileTokensDim);
     }
     params.mPtrPermutedIdxSize[0] = permutedIdxSize;
-    params.mPtrNumNonExitingCtas[0] = numNonExitingCtas;
+    writeNumNonExitingCtas(params, numNonExitingCtas);
   }
 
   for (int tokenIdx = 0; tokenIdx < numActiveTokens; tokenIdx++) {
@@ -730,7 +730,7 @@ __global__ void __launch_bounds__(KernelParams::MaxNumExperts <= 1024 ? KernelPa
         permutedIdxSize = mulTileN<int32_t>(numNonExitingCtas, params.mTileTokensDim);
       }
       params.mPtrPermutedIdxSize[0] = permutedIdxSize;
-      params.mPtrNumNonExitingCtas[0] = numNonExitingCtas;
+      writeNumNonExitingCtas(params, numNonExitingCtas);
     }
 
     if (expertThread) {
@@ -1015,7 +1015,7 @@ __global__ void routingIndicesDynBlockKernel(KernelParams params) {
       permutedIdxSize = mulTileN<int32_t>(numNonExitingCtas, params.mTileTokensDim);
     }
     params.mPtrPermutedIdxSize[0] = permutedIdxSize;
-    params.mPtrNumNonExitingCtas[0] = numNonExitingCtas;
+    writeNumNonExitingCtas(params, numNonExitingCtas);
   }
 
   // Phase 5: Permutation
@@ -1251,7 +1251,7 @@ __global__ void __launch_bounds__(SmallBatchKernelMaxThreads, 1)
       params.mPtrPermutedIdxSize[0] =
           params.mIsPow2 ? mulLog2<int32_t>(numNonExitingCtas, params.mPaddingLog2)
                          : mulTileN<int32_t>(numNonExitingCtas, params.mTileTokensDim);
-      params.mPtrNumNonExitingCtas[0] = numNonExitingCtas;
+      writeNumNonExitingCtas(params, numNonExitingCtas);
     }
   }
   __syncthreads();
@@ -1582,7 +1582,7 @@ __global__ void __launch_bounds__(SmallBatchKernelMaxThreads, 1)
       }
       if (threadIdxX == 0) {
         params.mPtrPermutedIdxSize[0] = numNonExitingCtas * tile;
-        params.mPtrNumNonExitingCtas[0] = numNonExitingCtas;
+        writeNumNonExitingCtas(params, numNonExitingCtas);
       }
     }
   }

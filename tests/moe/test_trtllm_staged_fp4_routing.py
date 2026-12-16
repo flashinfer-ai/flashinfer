@@ -97,6 +97,7 @@ def test_staged_fp4_routing_outputs(
     )
     if is_nvfp4:
         args.insert(-1, [])  # No routing metadata: run the routing kernel.
+    args.extend([None, None])  # No locality counters.
     moe_op = get_trtllm_moe_sm100_module().moe_op
     name = f"trtllm_moe_run_routing_fp4_{format_name}"
     if not allocate_gemm2_output:

@@ -10,6 +10,7 @@ or dtypes. General workflow rules are in [AGENTS.md](../../AGENTS.md).
 - [SM100 blk64 Sage FP8 and KV tails](#sm100-blk64-sage-fp8-and-kv-tails)
 - [Grouped FP8 GEMM](#grouped-fp8-gemm)
 - [SM120 specialized SSD prefill](#sm120-specialized-ssd-prefill-precision-and-allocation)
+- [Prims-TS MoE partition handles](#prims-ts-moe-partition-handles)
 - [SM90 FP4 MegaMoE](#sm90-fp4-megamoe)
 - [SM120 MXFP4 x MXFP8 MegaMoE](#sm120-mxfp4-x-mxfp8-megamoe)
 - [Prims-TS decode dtypes](#prims-ts-decode-dtypes)
@@ -436,6 +437,30 @@ device)` runs all three. The first successful submission binds the module to
 its CUDA device; other devices are refused in that process. The 128-head
 kernel is a cooperative launch of 136 blocks at one block per SM and needs
 that many SMs.
+
+## Prims-TS MoE partition handles
+
+Construct `MoePartitionResources` or `MoeLocalizedKernelResources` before CUDA
+Graph capture and keep the handle alive through every eager launch, capture and
+replay that uses it. One handle must not back overlapping launches or concurrent
+graph replays; use a distinct handle for each independently concurrent batch.
+The host launch guard serializes enqueue. For single-kernel resources, changing
+the eager caller stream also makes the new stream wait for the previously bound
+stream before reusing the shared scheduler counters.
+
+Single-kernel routing zeroes both domain-local scheduler counters after its PDL
+grid-dependency wait. FC1 performs the corresponding early-exit PDL wait before
+reading routing metadata or claiming work. FC2 may skip that wait because FC1
+waits before issuing the programmatic trigger that allows FC2 to proceed.
+
+The `DOMAIN` side source reads `%locality_domain_id` and requires CUTLASS DSL
+built with CUDA 13.5 or newer, a CUDA driver reporting
+`cuDriverGetVersion >= 13050`, and a device exposing two locality domains.
+The register reports the SM's physical domain. Domain SM counts can be unequal
+and vary between GPUs of the same SKU. Clusters claim work from their home
+domain first and then steal from the other, so the split affects locality, not
+correctness. Single-kernel tuning keys use the device-wide SM count and the
+number of domains, not the physical SM split.
 
 ## SM90 FP4 MegaMoE
 

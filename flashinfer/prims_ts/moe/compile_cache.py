@@ -30,6 +30,7 @@ import functools
 import hashlib
 import json
 import os
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, is_dataclass
 from pathlib import Path
 from typing import Any
@@ -73,14 +74,22 @@ class _CompiledGemm:
     prepare_descriptors: Any = None
 
 
-_COMPILED_GEMM_CACHE: dict[
-    tuple[str, str, str, bool, bool, int, str], _CompiledGemm
-] = {}
+_GemmKey = tuple[str, str, str, bool, bool, int, str]
+
+_COMPILED_GEMM_CACHE: dict[_GemmKey, _CompiledGemm] = {}
+# Compiles fail the same way for the same key within a process, so a failure is
+# reported again without recompiling. Only its text is kept: the exception's
+# traceback would retain the failed call's IO tensors.
+_FAILED_GEMM_COMPILES: dict[_GemmKey, str] = {}
+# Key of the GEMM being compiled. Only the kernel compile records failures:
+# descriptor preparation and the disk cache can fail for one call's inputs.
+_COMPILING_KEY: ContextVar[_GemmKey | None] = ContextVar("_COMPILING_KEY", default=None)
 
 
 def clear_compiled_gemm_cache() -> None:
     """Release process-local compiled kernels after all launches synchronize."""
     _COMPILED_GEMM_CACHE.clear()
+    _FAILED_GEMM_COMPILES.clear()
 
 
 def _compile_target_key(io: dict) -> tuple[int, str]:
@@ -225,7 +234,15 @@ def _compile_or_load(
     )
 
     def compile_fn():
-        return _compile_for_launch(io, stream, reencode_tma=reencode_tma)
+        try:
+            return _compile_for_launch(io, stream, reencode_tma=reencode_tma)
+        except MemoryError:
+            raise
+        except Exception as exc:
+            key = _COMPILING_KEY.get()
+            if key is not None:
+                _FAILED_GEMM_COMPILES[key] = f"{type(exc).__name__}: {exc}"
+            raise
 
     source_sha256 = _kernel_source_sha256()
     # ``cute.compile``, the spec's module directory and metadata, and the
@@ -292,8 +309,17 @@ def get_compiled_gemm(cfg_hash: str, fc1_or_fc2: str, io: dict, stream: Any) -> 
                 reencode_tma=reencode_tma,
             )
         return compiled.kernel
-    compiled = _compile_or_load(
-        cfg_hash, fc1_or_fc2, io, stream, device_index, reencode_tma=reencode_tma
-    )
+    if key in _FAILED_GEMM_COMPILES:
+        raise RuntimeError(
+            f"Prims-TS {fc1_or_fc2} GEMM {cfg_hash} already failed to compile "
+            f"in this process: {_FAILED_GEMM_COMPILES[key]}"
+        )
+    token = _COMPILING_KEY.set(key)
+    try:
+        compiled = _compile_or_load(
+            cfg_hash, fc1_or_fc2, io, stream, device_index, reencode_tma=reencode_tma
+        )
+    finally:
+        _COMPILING_KEY.reset(token)
     _COMPILED_GEMM_CACHE[key] = compiled
     return compiled.kernel

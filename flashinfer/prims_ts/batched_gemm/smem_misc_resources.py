@@ -20,6 +20,13 @@ from typing import Any, Optional
 import cutlass
 import cutlass.cute as cute
 import cutlass.pipeline as pipeline
+from cutlass import Int32, Int64, Uint32
+from cutlass._mlir.dialects import llvm
+from cutlass.cutlass_dsl import (
+    dsl_user_op,
+    extract_mlir_values,
+    new_from_mlir_values,
+)
 from cutlass.experimental import primitives as prims
 from cutlass.pipeline.sm100 import PipelineClcFetchAsync, PipelineTmaUmma
 
@@ -43,6 +50,11 @@ from cutlass.utils.dynamic_persistent_tile_scheduler import (
 )
 
 from .batched_gemm_config import BatchedGemmConfig
+from .config_types import (
+    LOCALITY_TILE_PLACEHOLDER,
+    LOCALITY_TILE_SIDE_MASK,
+    LocalitySideSource,
+)
 from .batched_gemm_cga import (
     active_cga_coords,
     static_queue_consumer_threads,
@@ -145,13 +157,61 @@ class MixedCgaClcDynamicPersistentTileScheduler(ClcDynamicPersistentTileSchedule
         )
 
 
+class LocalityClcDynamicPersistentTileScheduler(ClcDynamicPersistentTileScheduler):
+    """CLC-compatible scheduler state used by the locality work queue.
+
+    Besides the home side, it carries the claim operands resolved once per
+    CTA: the home and remote counter addresses and, under M rasterization,
+    the host-encoded claim-index divisor (``None`` otherwise).
+    """
+
+    _LOCALITY_FIELDS = ("home_side", "home_counter", "remote_counter", "tile_divisor")
+
+    def __init__(
+        self, *args, home_side, home_counter, remote_counter, tile_divisor, **kwargs
+    ):
+        super().__init__(*args, **kwargs)
+        self.home_side = home_side
+        self.home_counter = home_counter
+        self.remote_counter = remote_counter
+        self.tile_divisor = tile_divisor
+
+    def __extract_mlir_values__(self):
+        values = super().__extract_mlir_values__()
+        for name in self._LOCALITY_FIELDS:
+            values.extend(extract_mlir_values(getattr(self, name)))
+        return values
+
+    def __new_from_mlir_values__(self, values):
+        lengths = [
+            len(extract_mlir_values(getattr(self, name)))
+            for name in self._LOCALITY_FIELDS
+        ]
+        base_len = len(values) - sum(lengths)
+        assert base_len >= 0
+        rebuilt = super().__new_from_mlir_values__(values[:base_len])
+        # The base class owns its constructor and private state. Preserve that
+        # reconstructed object instead of duplicating its field list here.
+        rebuilt.__class__ = LocalityClcDynamicPersistentTileScheduler
+        offset = base_len
+        for name, length in zip(self._LOCALITY_FIELDS, lengths, strict=True):
+            setattr(
+                rebuilt,
+                name,
+                new_from_mlir_values(
+                    getattr(self, name), values[offset : offset + length]
+                ),
+            )
+            offset += length
+        return rebuilt
+
+
 @dataclass(kw_only=True)
 class WorkThrottleBarrierResource(MemoryResource):
-    """One-shot per-work-tile throttle before issuing the next CLC work id.
+    """One signal per work tile before the scheduler fetches the next tile.
 
-    Clustered persistent kernels use a CpAsync pipeline
-    signal from the active TMA load task to the WorkId task. This prevents the
-    scheduler warp from running ahead of the mainloop start for each work tile.
+    The load task signals at the tile head to keep the scheduler from
+    running ahead of the mainloop.
     """
 
     is_barrier: Constexpr[bool] = True
@@ -460,6 +520,250 @@ class BatchedGemmWorkQueue(WorkQueue):
                     cute.arch.issue_clc_query(mbarrier_addr, stage_response_ptr)
             assert self.tile_scheduler is not None
             self.tile_scheduler._num_tiles_executed += cutlass.Int32(1)
+
+
+@cute.jit
+def _locality_domain_id() -> cutlass.Int32:
+    return cute.arch.inline_ptx(
+        "mov.u32 {$w0}, %locality_domain_id;",
+        write_only_types=[cutlass.Int32],
+    )
+
+
+@dsl_user_op
+def _st_async_u64x2_to_peer(
+    dst, mbarrier, cta_rank, lo, hi, *, loc=None, ip=None
+) -> None:
+    """Store a 16-byte record to ``dst`` in a peer CTA and complete its mbarrier.
+
+    ``dst`` and ``mbarrier`` are local SMEM pointers; the store targets the
+    same offsets in the CTA with cluster rank ``cta_rank``.
+    """
+    # The store writes peer SMEM that the operands do not describe; prevent
+    # compiler memory accesses from moving across it.
+    llvm.inline_asm(
+        None,
+        [
+            Int32(dst.toint()).ir_value(loc=loc, ip=ip),
+            Int32(mbarrier.toint()).ir_value(loc=loc, ip=ip),
+            Int32(cta_rank).ir_value(loc=loc, ip=ip),
+            Int64(lo).ir_value(loc=loc, ip=ip),
+            Int64(hi).ir_value(loc=loc, ip=ip),
+        ],
+        "{\n"
+        ".reg .b32 remote_dst, remote_mbar;\n"
+        "mapa.shared::cluster.u32 remote_dst, $0, $2;\n"
+        "mapa.shared::cluster.u32 remote_mbar, $1, $2;\n"
+        "st.async.shared::cluster.mbarrier::complete_tx::bytes.v2.u64 "
+        "[remote_dst], {$3, $4}, [remote_mbar];\n"
+        "}",
+        "r,r,r,l,l,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _claim_counter(address, *, loc=None, ip=None) -> Int32:
+    """Relaxed GPU-scope ``atomicAdd(counter, 1)`` on a global address."""
+    return Int32(
+        llvm.inline_asm(
+            Int32.mlir_type,
+            [Int64(address).ir_value(loc=loc, ip=ip)],
+            "atom.relaxed.gpu.global.add.u32 $0, [$1], 1;",
+            "=r,l,~{memory}",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dataclass(kw_only=True)
+class LocalityBatchedGemmWorkQueue(BatchedGemmWorkQueue):
+    """Atomic home-first, then steal, persistent locality scheduler.
+
+    Each cluster claims from its home counter until it gets an out-of-range
+    index. A stolen tile's published side tells the next iteration to keep
+    stealing. Termination takes exactly one failed home claim and one failed
+    steal per cluster.
+
+    The first work tile is a placeholder because even the first real tile
+    must be claimed from the counters. Each valid response carries the
+    operand side.
+    """
+
+    locality_counter0_tensor: Any = None
+    locality_counter1_tensor: Any = None
+    # Host-encoded divisor of the M cluster count; required for M rasterization.
+    locality_tile_divisor: Any = None
+
+    def __init__(
+        self,
+        *,
+        locality_counter0_tensor,
+        locality_counter1_tensor,
+        locality_tile_divisor=None,
+        **kwargs,
+    ) -> None:
+        super().__init__(**kwargs)
+        self.locality_counter0_tensor = locality_counter0_tensor
+        self.locality_counter1_tensor = locality_counter1_tensor
+        self.locality_tile_divisor = locality_tile_divisor
+
+    def create_tile_scheduler(self):
+        params = self.tile_scheduler_config.tile_scheduler_params
+        bidx, bidy, bidz = cute.arch.block_idx()
+        cluster_m, cluster_n, _ = self.cfg.preferred_cluster_shape
+        cta_id_in_cluster = (
+            cutlass.Int32(bidx % cluster_m),
+            cutlass.Int32(bidy % cluster_n),
+            cutlass.Int32(0),
+        )
+        # Every thread of a CTA shares one SM, so each thread derives the same
+        # home side without a branch; the claiming thread is chosen later.
+        source = self.cfg.locality_side_source
+        if source == int(LocalitySideSource.SMID_PARITY):
+            home_side = cute.arch.smid() & cutlass.Int32(1)
+        elif source == int(LocalitySideSource.ZERO):
+            home_side = cutlass.Int32(0)
+        else:
+            home_side = _locality_domain_id() & cutlass.Int32(1)
+        # Resolve both counter addresses once so a claim's atomic depends only
+        # on carried registers, not on a per-claim parameter load.
+        counter0 = Int64(self.locality_counter0_tensor.iterator.toint())
+        counter1 = Int64(self.locality_counter1_tensor.iterator.toint())
+        home_counter = counter0 + (counter1 - counter0) * Int64(home_side)
+        remote_counter = counter0 + counter1 - home_counter
+        if cutlass.const_expr(self.cfg.raster_along_m):
+            assert self.locality_tile_divisor is not None
+        return LocalityClcDynamicPersistentTileScheduler(
+            params,
+            cta_id_in_cluster,
+            cutlass.Int32(0),
+            self.tile_scheduler_config.response_ptr,
+            (bidx, bidy, bidz),
+            home_side=home_side,
+            home_counter=home_counter,
+            remote_counter=remote_counter,
+            tile_divisor=self.locality_tile_divisor,
+        )
+
+    @cute.jit
+    def initial_work_tile_info(self) -> WorkTileInfo:
+        return WorkTileInfo(
+            (cutlass.Int32(0), cutlass.Int32(0), Int32(LOCALITY_TILE_PLACEHOLDER)),
+            cutlass.Boolean(True),
+        )
+
+    @cute.jit
+    def should_skip_work_tile(self, work_tile) -> bool:
+        return work_tile.tile_idx[2] == Int32(LOCALITY_TILE_PLACEHOLDER)
+
+    @cute.jit
+    def _num_active_token_clusters(self) -> cutlass.Int32:
+        if cutlass.const_expr(self.num_non_exiting_ctas_value is not None):
+            return self.num_non_exiting_ctas_value
+        view = cutlass.make_array_view(self.num_non_exiting_ctas_tensor)
+        return view.load(idx=cutlass.Int32(0), vector_size=1)[0]
+
+    @cute.jit
+    def _claim_tile(self, work_tile):
+        assert self.tile_scheduler is not None
+        scheduler = self.tile_scheduler
+        params = scheduler.params
+        home_side = scheduler.home_side
+        m_clusters = cutlass.Int32(params.problem_layout_ncluster_mnl.shape[0])
+        n_clusters = self._num_active_token_clusters()
+        total_clusters = m_clusters * n_clusters
+        # TS carries the current tile across iterations. The previous claim
+        # being a steal proves the home counter is exhausted; a mutable field
+        # updated inside the fetch step is not carried by the work-tile loop.
+        tile_l = work_tile.tile_idx[2]
+        previously_stole = (tile_l != Int32(LOCALITY_TILE_PLACEHOLDER)) & (
+            (tile_l & Int32(LOCALITY_TILE_SIDE_MASK)) != home_side
+        )
+        side = home_side ^ Int32(previously_stole)
+        counter = scheduler.home_counter
+        if previously_stole:
+            counter = scheduler.remote_counter
+        linear_idx = _claim_counter(counter)
+        if (linear_idx >= total_clusters) & ~previously_stole:
+            side = home_side ^ Int32(1)
+            linear_idx = _claim_counter(scheduler.remote_counter)
+        valid = linear_idx < total_clusters
+        cluster_m = cutlass.Int32(0)
+        cluster_n = cutlass.Int32(0)
+        if valid:
+            # A valid index is nonnegative, so unsigned division applies.
+            if cutlass.const_expr(self.cfg.raster_along_m):
+                cluster_n, cluster_m = divmod(linear_idx, scheduler.tile_divisor)
+            else:
+                # The token-cluster count is routed on device. Encoding a fast
+                # divisor costs every warp a 64-bit division before dispatch.
+                cluster_m = Int32(Uint32(linear_idx) // Uint32(n_clusters))
+                cluster_n = linear_idx - cluster_m * n_clusters
+        tile_m = cluster_m * cutlass.Int32(self.cfg.preferred_cluster_shape[0])
+        tile_n = cluster_n * cutlass.Int32(self.cfg.preferred_cluster_shape[1])
+        return tile_m, tile_n, side, valid
+
+    @cute.jit
+    def _publish_tile(self, stage_response_ptr, mbarrier_addr, packed) -> None:
+        tidx, _, _ = cute.arch.thread_idx()
+        lane_idx = tidx % cutlass.Int32(32)
+        cluster_size = cutlass.Int32(
+            self.cfg.preferred_cluster_shape[0] * self.cfg.preferred_cluster_shape[1]
+        )
+        if lane_idx < cluster_size:
+            _st_async_u64x2_to_peer(
+                stage_response_ptr,
+                mbarrier_addr,
+                lane_idx,
+                packed,
+                cutlass.Int64(0),
+            )
+
+    @cute.jit
+    def _fetch_work_tile_impl(self, stage_info: StageInfo) -> None:
+        cta_rank = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
+        if cta_rank == cutlass.Int32(0):
+            mbarrier_addr = self.pipeline.producer_get_barrier(self.producer_state)
+            response_ptr = self._get_stage_response_ptr(stage_info.stage_idx)
+            tidx, _, _ = cute.arch.thread_idx()
+            packed_hi = Int32(0)
+            packed_lo = Int32(0)
+            if tidx % Int32(32) == 0:
+                tile_m, tile_n, side, valid = self._claim_tile(stage_info.work_tile)
+                packed_hi = (tile_m << 16) | tile_n
+                packed_lo = (side << 16) | Int32(valid)
+            packed_hi = cute.arch.shuffle_sync(packed_hi, 0)
+            packed_lo = cute.arch.shuffle_sync(packed_lo, 0)
+            packed = (Int64(packed_hi) << 32) | (Int64(packed_lo) & Int64(0xFFFFFFFF))
+            self._publish_tile(response_ptr, mbarrier_addr, packed)
+
+    @cute.jit
+    def _work_tile_info_from_clc_response(self, response_ptr) -> WorkTileInfo:
+        tensor = cute.make_tensor(
+            cute.recast_ptr(response_ptr, dtype=cutlass.Int64),
+            cute.make_layout((2,), stride=(1,)),
+        )
+        cute.arch.fence_proxy("async.shared", space="cta")
+        packed = tensor.load().to_elements()[0]
+        assert self.tile_scheduler is not None
+        cta_m, cta_n, _ = self.tile_scheduler.cta_id_in_cluster
+        return WorkTileInfo(
+            (
+                cutlass.Int32((packed >> 48) & cutlass.Int64(0xFFFF)) + cta_m,
+                cutlass.Int32((packed >> 32) & cutlass.Int64(0xFFFF)) + cta_n,
+                cutlass.Int32((packed >> 16) & cutlass.Int64(0xFFFF)),
+            ),
+            cutlass.Boolean(packed & cutlass.Int64(1)),
+        )
 
 
 @dataclass(kw_only=True)
