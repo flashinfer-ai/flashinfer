@@ -145,8 +145,8 @@ def _attention_fingerprint(
     # an architecture FlashInfer's class does not serve names cuDNN's class (``attention.cudnn``). Without it the receipt is
     # FlashInfer's class, independent of the machine: a caller that may run on such an architecture passes its device.
     # ``dtype`` is the Q / K / V / O dtype, which only cuDNN's class takes other than bf16
-    # on SM100 / SM103 a windowed layer (``window_left >= 0``) at head_dim 256 and every low-bit KV cache at head_dim 256
-    # (per-tensor fp8 included) run FlashInfer's class (``auto_keeps_flashinfer_class``)
+    # on SM100 / SM103 a windowed layer (``window_left >= 0``) at head_dim 256 and an NVFP4 or per-(token, KV head) fp8
+    # KV cache at head_dim 256 run FlashInfer's class (``auto_keeps_flashinfer_class``)
     from ..attention.batch_invariant import cudnn as cudnn_class
     from ..attention.batch_invariant.wrappers import (
         _low_bit_kv_fmt,

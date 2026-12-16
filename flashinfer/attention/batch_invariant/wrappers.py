@@ -2513,15 +2513,20 @@ def auto_keeps_flashinfer_class(
 ) -> bool:
     """Whether ``backend="auto"`` on an ``AUTO_CUDNN_ARCHS`` architecture plans a layer on FlashInfer's class instead of
     cuDNN's: a windowed layer (``window_left >= 0``) at head_dim 256, where cuDNN's class does not yet serve a window with a
-    custom mask, so every plan of the layer, its masked verify plans included, stays on FlashInfer's class; and any low-bit
-    KV cache (``kv_fmt``, ``_low_bit_kv_fmt``) at head_dim 256, per-tensor fp8 included: cuDNN's class has no head_dim 256
-    low-bit decode path that is fast at small batches, and a layer may not split decode from prefill. The rule reads facts
-    fixed per layer (window, KV format, head dim), never the batch or the mask, so a layer's prefill, chunked prefill, verify and decode
+    custom mask, so every plan of the layer, its masked verify plans included, stays on FlashInfer's class; and a low-bit
+    KV cache (``kv_fmt``, ``_low_bit_kv_fmt``) at head_dim 256 other than per-tensor fp8 (NVFP4, per-(token, KV head)
+    fp8), or per-tensor fp8 on a cuDNN-FE whose D256 row does not take it. The rule reads facts fixed per layer (window, KV format, head dim), never the batch or the mask, so a layer's prefill, chunked prefill, verify and decode
     plans all run one class."""
+    from . import cudnn as cudnn_class
+
     cc = tuple(cc)
     if cc not in AUTO_CUDNN_ARCHS or cc not in ATTENTION_ARCHS or int(head_dim) != 256:
         return False
-    return (window_left is not None and int(window_left) >= 0) or kv_fmt is not None
+    if window_left is not None and int(window_left) >= 0:
+        return True
+    if kv_fmt is None:
+        return False
+    return not (kv_fmt in ("e4m3", "e5m2") and cudnn_class.sm100_fp8_kv_d256(cc))
 
 
 class AutoBatchInvariantAttention:
