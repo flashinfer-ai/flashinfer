@@ -1167,7 +1167,7 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void MinPSamplingFro
     float probs_gt_pivot[VEC_SIZE];
 #pragma unroll
     for (uint32_t j = 0; j < VEC_SIZE; ++j) {
-      probs_gt_pivot[j] = (probs_vec[j] >= pivot) ? probs_vec[j] : 0;
+      probs_gt_pivot[j] = (probs_vec[j] > 0.0f && probs_vec[j] >= pivot) ? probs_vec[j] : 0;
       threadlocal_aggregate_gt_pivot += probs_gt_pivot[j];
     }
   }
@@ -1197,8 +1197,8 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void MinPSamplingFro
 
     DeviceSamplingFromProb<VEC_SIZE, BLOCK_THREADS, SCAN_ALGORITHM, REDUCE_ALGORITHM,
                            DETERMINISTIC>(
-        i, d, [&](float x) { return x >= pivot; }, u, probs_vec, aggregate, last_valid_index,
-        &temp_storage);
+        i, d, [&](float x) { return x > 0.0f && x >= pivot; }, u, probs_vec, aggregate,
+        last_valid_index, &temp_storage);
     if (aggregate > u) {
       break;
     }

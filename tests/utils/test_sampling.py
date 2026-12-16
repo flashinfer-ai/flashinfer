@@ -4818,3 +4818,74 @@ def test_per_request_param_indexed_by_row(api, vocab_size, remap, expanded):
         else:
             # rows 0 and 2 keep their argmax alone, and row i's argmax is class i.
             assert counts[row_idx].item() == lanes, (remap, lane, counts)
+
+
+@pytest.mark.parametrize("min_p", [0.0, 0.1])
+@pytest.mark.parametrize("deterministic", [True, False])
+def test_min_p_sampling_zero_prob_rows_invalid(min_p, deterministic):
+    """All-zero rows must report valid=False instead of falling back to d - 1 (#9887)."""
+    device = "cuda:0"
+    d = 4096
+    zeros = torch.zeros(4, d, dtype=torch.float32, device=device)
+    samples, valid = flashinfer.sampling.min_p_sampling_from_probs(
+        zeros,
+        min_p=min_p,
+        deterministic=deterministic,
+        seed=42,
+        offset=0,
+        return_valid=True,
+    )
+    assert torch.equal(samples, torch.zeros_like(samples))
+    assert not bool(valid.any())
+
+    mixed = torch.zeros(2, d, dtype=torch.float32, device=device)
+    mixed[0, :16] = 1.0 / 16.0
+    samples_m, valid_m = flashinfer.sampling.min_p_sampling_from_probs(
+        mixed,
+        min_p=min_p,
+        deterministic=deterministic,
+        seed=42,
+        offset=0,
+        return_valid=True,
+    )
+    assert valid_m.tolist() == [True, False]
+    assert 0 <= samples_m[0].item() < 16
+    assert samples_m[1].item() == 0
+
+
+@pytest.mark.parametrize("deterministic", [True, False])
+def test_min_p_sampling_fallback_excludes_zero_prob_padded_tokens(deterministic):
+    """When the inverse-CDF scan falls back to last_valid_id with min_p=0, never return a zero-prob slot (#9887).
+
+    With odd d (VEC_SIZE=1), spacing tiny 2^-24 weights by 1024 puts each into its own
+    tile for every supported BLOCK_THREADS <= 1024: pass 1 accumulates them per thread
+    before reducing with probs[0]=1.0 (making q > 1.0), while pass 2 absorbs each 2^-24
+    tile sum into aggregate=1.0, forcing u in (aggregate, q] into the last_valid_id
+    fallback path.
+    """
+    device = "cuda:0"
+    d = 131073
+    probs = torch.zeros(1, d, dtype=torch.float32, device=device)
+    probs[0, 0] = 1.0
+    probs[0, 1025 : d - 1024 : 1024] = 2.0**-24
+    last_positive_id = 1025 + ((d - 1024 - 1 - 1025) // 1024) * 1024
+    assert probs[0, last_positive_id].item() > 0.0
+    assert probs[0, d - 1].item() == 0.0
+
+    indices = torch.zeros(262144, dtype=torch.int32, device=device)
+    samples, valid = flashinfer.sampling.min_p_sampling_from_probs(
+        probs,
+        min_p=0.0,
+        indices=indices,
+        deterministic=deterministic,
+        seed=42,
+        offset=0,
+        return_valid=True,
+    )
+    assert bool(valid.all())
+    assert bool((probs[0, samples.long()] > 0.0).all()), (
+        f"sampled zero-probability token(s): {torch.unique(samples[probs[0, samples.long()] == 0]).tolist()}"
+    )
+    assert bool((samples == last_positive_id).any()), (
+        "expected at least one draw to hit the last_valid_id fallback on last_positive_id"
+    )
