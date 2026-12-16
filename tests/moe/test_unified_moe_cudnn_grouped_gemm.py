@@ -1037,7 +1037,12 @@ def test_cudnn_layer_winner_follows_the_engine_exclusion(key, monkeypatch):
     layer = _layer(case)
     for setting in ("0", "1"):
         monkeypatch.setenv("FLASHINFER_CUDNN_EXCLUDE_BAD_ENGINES", setting)
-        result = layer(case.act, case.weights)
+        try:
+            result = layer(case.act, case.weights)
+        except RuntimeError as err:
+            if "cuDNN offers only plans of" not in str(err):
+                raise
+            pytest.skip("every plan cuDNN offers here is a listed engine")
         _assert_matches_reference(_check_unfinalized(result, case), case)
     assert len(layer._winners) == 2
 
