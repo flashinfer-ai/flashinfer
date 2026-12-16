@@ -68,6 +68,10 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
     def workspace_tuning_backend(self, config, kernel_variant):
         if config.kernel_variant == "genphase":
             constraints = self._genphase_constraints()
+            if kernel_variant == "inference":
+                # The Standard search takes its geometry from knobs, so clear
+                # the layer's GenPhase pins instead of carrying them over.
+                constraints = dict.fromkeys(constraints)
             if constraints:
                 config = dataclasses.replace(config, **constraints)
         if kernel_variant != "genphase":

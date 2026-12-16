@@ -247,3 +247,56 @@ def test_workspace_tuning_preserves_blackwell_genphase_schedule(
     )
     assert workspace._kernel._config.kernel_variant == "genphase"
     assert workspace._kernel._genphase_constraints()["schedule_policy"] == schedule
+
+
+@pytest.mark.arch_blackwell
+@pytest.mark.parametrize("use_knobs", [False, True], ids=["config", "knobs"])
+def test_workspace_tuning_searches_standard_on_pinned_blackwell_genphase(
+    use_knobs, monkeypatch, tmp_path
+):
+    """An inference-only request does not inherit the layer's GenPhase geometry."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in (
+        (10, 0),
+        (10, 3),
+    ):
+        pytest.skip("requires SM100/103")
+    monkeypatch.setenv("MEGA_NO_DIST", "1")
+    monkeypatch.setenv("FLASHINFER_MOE_EP_KNOB_CACHE", "off")
+    geometry = {
+        "mma_tiler_mnk": (256, 64, 128),
+        "cluster_shape_mn": (2, 1),
+        "schedule_policy": ("grouped", None),
+    }
+    config = moe_ep.Sm100_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig(
+        192,
+        3,
+        kernel_variant="genphase",
+        **({"knobs": geometry} if use_knobs else geometry),
+    )
+    torch.manual_seed(192)
+    layer = moe_ep.MoEEpLayer(
+        moe_ep.BootstrapConfig(world_size=1, rank=0),
+        moe_ep.FleetParams(
+            num_experts=8, max_tokens_per_rank=129, token_hidden_size=384
+        ),
+        moe_ep.MoEWeightPack(
+            (torch.randn(8, 384, 384, device="cuda") / 384**0.5).bfloat16(),
+            (torch.randn(8, 384, 192, device="cuda") / 192**0.5).bfloat16(),
+        ),
+        backend=moe_ep.MegaConfig(megakernel=config, quantize_input=True),
+    )
+    tensors = moe_ep.MoEEpTensors(
+        hidden_states=torch.randn(17, 384, device="cuda", dtype=torch.bfloat16),
+        topk_ids=torch.arange(17 * 3, device="cuda").view(17, 3) % 8,
+        topk_weights=torch.full((17, 3), 1 / 3, device="cuda"),
+    )
+    try:
+        # Skipping the native knob search times only the default Standard knobs.
+        with autotune_v2(
+            cache_root=str(tmp_path), skip_ops={blackwell.NATIVE_NAMESPACE}
+        ):
+            winner = layer.tune_workspace(tensors, 128, kernel_variant="inference")
+        assert winner.kernel_variant == "inference"
+        assert all(getattr(winner, name) is None for name in geometry)
+    finally:
+        layer.destroy()
