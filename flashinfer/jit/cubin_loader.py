@@ -31,7 +31,7 @@ import filelock
 if TYPE_CHECKING:
     import requests  # type: ignore[import-untyped]
 
-from .core import logger
+from .core import _record_jit_event, logger
 from .env import FLASHINFER_CUBIN_DIR
 
 # This is the storage path for the cubins, it can be replaced
@@ -149,6 +149,7 @@ def download_file(
                         os.remove(temp_path)
 
             # Handle URL downloads with exponential backoff
+            started = time.perf_counter()
             for attempt in range(retries):
                 try:
                     response = session.get(source, timeout=timeout)
@@ -160,6 +161,12 @@ def download_file(
                     # Atomic rename to prevent readers from seeing partial writes
                     os.replace(temp_path, destination)
 
+                    _record_jit_event(
+                        "cubin_download",
+                        os.path.basename(destination),
+                        time.perf_counter() - started,
+                        bytes=len(response.content),
+                    )
                     logger.info(
                         f"File downloaded successfully: {source} -> {destination}"
                     )
@@ -238,22 +245,24 @@ def load_cubin(cubin_path: str, sha256: str) -> bytes | None:
     Return its bytes (which may be empty) on success, or None on failure.
     """
     logger.debug(f"Loading from {cubin_path}")
+    started = time.perf_counter()
     try:
         with open(cubin_path, mode="rb") as f:
             cubin = f.read()
-            if os.getenv("FLASHINFER_CUBIN_CHECKSUM_DISABLED"):
-                return cubin
-            m = hashlib.sha256()
-            m.update(cubin)
-            actual_sha = m.hexdigest()
-            if sha256 == actual_sha:
-                return cubin
-            logger.warning(
-                f"sha256 mismatch (expected {sha256} actual {actual_sha}) for {cubin_path}"
-            )
+        if not os.getenv("FLASHINFER_CUBIN_CHECKSUM_DISABLED"):
+            actual_sha = hashlib.sha256(cubin).hexdigest()
+            if sha256 != actual_sha:
+                logger.warning(
+                    f"sha256 mismatch (expected {sha256} actual {actual_sha}) for {cubin_path}"
+                )
+                return None
     except Exception as e:
         logger.debug(f"Cannot read {cubin_path}: {e}")
-    return None
+        return None
+    _record_jit_event(
+        "cubin_load", os.path.basename(cubin_path), time.perf_counter() - started
+    )
+    return cubin
 
 
 def get_artifact(

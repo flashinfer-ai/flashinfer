@@ -18,9 +18,12 @@ CPU-only tests for the strict CuTe-DSL cache key
 (FLASHINFER_JIT_BUILD_LOG) that CI's persistent compile cache relies on.
 """
 
+import hashlib
 import importlib.util
 import json
+import time
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -288,9 +291,84 @@ def test_build_and_load_records_build_time(tmp_path, monkeypatch):
 
     records = [json.loads(line) for line in log.read_text().splitlines()]
     assert len(records) == 1
+    assert records[0]["event"] == "build"
     assert records[0]["toolchain"] == "fake"
     assert records[0]["name"] == "fake_module"
     assert records[0]["seconds"] >= 0
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "wait, peer_built", [(0.01, True), (0.25, True), (0.25, False)]
+)
+def test_build_log_lock_wait(tmp_path, monkeypatch, wait, peer_built):
+    log = tmp_path / "builds.jsonl"
+    monkeypatch.setenv("FLASHINFER_JIT_BUILD_LOG", str(log))
+    monkeypatch.delenv("FLASHINFER_DISABLE_JIT", raising=False)
+    spec = _FakeSpec(tmp_path)
+    # Advance only the JIT module's clock. A peer can populate the cache
+    # while we wait, or we may still need a ninja freshness check.
+    clock = Mock(wraps=time)
+    clock.perf_counter.side_effect = [0.0, wait, wait, wait + 1]
+    monkeypatch.setattr(jit_core, "time", clock)
+    monkeypatch.setattr(
+        spec, "try_load", Mock(side_effect=[None, "peer" if peer_built else None])
+    )
+    assert spec.build_and_load() == ("peer" if peer_built else "built")
+    if wait < 0.05:
+        assert not log.exists()
+        return
+    records = [json.loads(line) for line in log.read_text().splitlines()]
+    assert records[0]["event"] == "lock_wait"
+    assert records[0]["name"] == spec.name
+    assert records[0]["seconds"] == wait
+    assert [r["event"] for r in records[1:]] == ([] if peer_built else ["build"])
+
+
+@pytest.mark.cpu_only
+def test_build_log_aot_load(tmp_path, monkeypatch):
+    log = tmp_path / "builds.jsonl"
+    monkeypatch.setenv("FLASHINFER_JIT_BUILD_LOG", str(log))
+    spec = jit_core.JitSpecNvcc(
+        name="attention",
+        sources=[],
+        extra_cflags=None,
+        extra_cuda_cflags=None,
+        extra_ldflags=None,
+        extra_include_dirs=None,
+    )
+    artifact = jit_core.jit_env.AOTArtifact("provider", tmp_path / "attention.so", None)
+    monkeypatch.setattr(jit_core.jit_env, "get_aot_artifacts", lambda name: (artifact,))
+    monkeypatch.setattr(spec, "load", lambda path: "prebuilt")
+    assert spec.build_and_load() == "prebuilt"
+    record = json.loads(log.read_text())
+    assert record["event"] == "aot_load"
+    assert record["name"] == spec.name
+    assert record["seconds"] >= 0
+
+
+@pytest.mark.cpu_only
+def test_build_log_cubin_download_and_reuse(tmp_path, monkeypatch):
+    from flashinfer.jit import cubin_loader
+
+    log = tmp_path / "builds.jsonl"
+    monkeypatch.setenv("FLASHINFER_JIT_BUILD_LOG", str(log))
+    dest = str(tmp_path / "kernel.cubin")
+    content = b"compiled kernel"
+    session = Mock()
+    session.get.return_value.content = content
+    for _ in range(2):
+        assert cubin_loader.download_file(
+            "https://example.org/kernel.cubin",
+            dest,
+            session=session,
+            expected_sha256=hashlib.sha256(content).hexdigest(),
+        )
+    session.get.assert_called_once()
+    records = [json.loads(line) for line in log.read_text().splitlines()]
+    assert [r["event"] for r in records] == ["cubin_download", "cubin_load"]
+    assert records[0]["bytes"] == len(content)
+    assert all(r["name"] == "kernel.cubin" and r["seconds"] >= 0 for r in records)
 
 
 @pytest.mark.cpu_only
@@ -323,7 +401,8 @@ def test_summary_totals_by_toolchain(tmp_path):
     log = tmp_path / "builds.jsonl"
     rows = [
         {"toolchain": "nvcc", "name": "a", "seconds": 0.05},
-        {"toolchain": "nvcc", "name": "b", "seconds": 120.0},
+        {"event": "build", "toolchain": "nvcc", "name": "b", "seconds": 120.0},
+        {"event": "lock_wait", "name": "b", "seconds": 115.0},
         {"toolchain": "cute_dsl", "name": "c", "seconds": 30.0},
         {"toolchain": "cute_dsl", "name": "d", "seconds": 30.0},
     ]

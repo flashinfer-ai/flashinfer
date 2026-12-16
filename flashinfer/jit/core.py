@@ -109,20 +109,18 @@ class FlashInferJITLogger(logging.Logger):
 logger = FlashInferJITLogger("flashinfer.jit")
 
 
-def _record_jit_build(toolchain: str, name: str, seconds: float) -> None:
-    """Append one build's wall time to ``FLASHINFER_JIT_BUILD_LOG`` as JSONL.
+def _record_jit_event(event: str, name: str, seconds: float, **fields: Any) -> None:
+    """Append one timing event to FLASHINFER_JIT_BUILD_LOG as JSONL.
 
-    Lets CI attribute compile time to each toolchain. A single ``O_APPEND``
-    write of one short line keeps concurrent test processes from
-    interleaving records. Builds that find everything up to date (ninja
-    no-ops) are recorded too; their near-zero times show up as such.
+    A single O_APPEND write keeps concurrent processes from interleaving records.
     """
     log_path = os.environ.get("FLASHINFER_JIT_BUILD_LOG")
     if not log_path:
         return
     line = json.dumps(
         {
-            "toolchain": toolchain,
+            "event": event,
+            **fields,
             "name": name,
             "seconds": round(seconds, 3),
             "pid": os.getpid(),
@@ -137,6 +135,18 @@ def _record_jit_build(toolchain: str, name: str, seconds: float) -> None:
             os.close(fd)
     except OSError as e:
         logger.warning_once("Cannot write JIT build log %s: %s", log_path, str(e))
+
+
+def _record_jit_build(toolchain: str, name: str, seconds: float) -> None:
+    """Include ninja no-ops so CI can count up-to-date modules."""
+    _record_jit_event("build", name, seconds, toolchain=toolchain)
+
+
+def _record_lock_wait(name: str, started: float) -> None:
+    waited = time.perf_counter() - started
+    # Ignore uncontended acquisitions (FileLock polls every 50 ms by default).
+    if waited >= 0.05:
+        _record_jit_event("lock_wait", name, waited)
 
 
 def refresh_current_compilation_context() -> CompilationContext:
@@ -386,10 +396,12 @@ class JitSpec(abc.ABC):
 
         try:
             lock = FileLock(self.lock_path, thread_local=False)
+            started = time.perf_counter()
             lock.acquire()
         except OSError as e:  # creating tmp/ or opening the lock file
             return self._build_and_load_without_lock(e)
         try:
+            _record_lock_wait(self.name, started)
             # Another process may have built the artifact while we waited.
             cached = self.try_load()
             if cached is not None:
@@ -598,6 +610,7 @@ class JitSpecNvcc(JitSpec):
             loaded_modules = []
             for artifact in artifacts:
                 try:
+                    started = time.perf_counter()
                     module = self.load(artifact.path)
                 except Exception as e:
                     logger.warning(
@@ -605,6 +618,7 @@ class JitSpecNvcc(JitSpec):
                         "Trying another provider or falling back to JIT build."
                     )
                     continue
+                _record_jit_event("aot_load", self.name, time.perf_counter() - started)
                 if artifact.cuda_architectures is None:
                     return module
                 loaded_modules.append((artifact, module))
@@ -625,7 +639,9 @@ class JitSpecNvcc(JitSpec):
         return None
 
     def _build_and_load_jit_fallback(self) -> Any:
+        started = time.perf_counter()
         with FileLock(self.lock_path, thread_local=False):
+            _record_lock_wait(self.name, started)
             self._timed_build()
             return self.load()
 
