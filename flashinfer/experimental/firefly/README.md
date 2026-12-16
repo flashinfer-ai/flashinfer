@@ -194,8 +194,8 @@ before any capture, or it raises `RuntimeError`.
 | `schedule_die.py` | the die schedule over weights split on the dies' memory (`DieRules`: SM107's and SM100 / SM103's decisions) |
 | `router.py` | `SelectExperts`: reads the routing, counts and ranks the routes per expert |
 | `placement.py` | `ScanCounts` (long batches), L2 prefetch |
-| `scatter.py` | `Scatter`, `ScatterChunks`: row placement and copies |
-| `gemm.py` | `GroupedGemm`: the persistent, warp-specialized grouped GEMM (gate/up with the activation and NVFP4 quantization in the epilogue; down, optionally with the fused finalize) |
+| `scatter.py` | `Scatter`, `ScatterChunks`: row placement and copies; `BlockScales`: the activation block scales in the MMA's layout for the weight-major gate/up pairs |
+| `gemm.py` | `GroupedGemm`: the persistent, warp-specialized grouped GEMM (gate/up with the activation and NVFP4 quantization in the epilogue, as CTA pairs in long batches token-major or, on SM100 / SM103, weight-major over each pair's live rows; down, optionally with the fused finalize) |
 | `direct.py` | `DirectGemm`: the M <= 4 path |
 | `quantize.py` | `RouteInput` (M <= 4) |
 | `reduce.py` | `ReduceRoutes`: the unfused finalize |

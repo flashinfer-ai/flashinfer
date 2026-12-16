@@ -1080,6 +1080,77 @@ def _gemms(moe, m, weights):
     ]
 
 
+@pytest.mark.skipif(
+    _sm107(), reason="SM100 / SM103 rules (sm_107a keeps token-major pairs)"
+)
+@pytest.mark.parametrize(
+    "act,fused,per_token",
+    [
+        pytest.param(SwiGLU(), False, True, id="swiglu"),
+        pytest.param(SwiGLU(), True, True, id="swiglu-fused"),
+        pytest.param(
+            SwiGLU(alpha=1.702, beta=1.0, limit=7.0), False, True, id="swiglu-oa"
+        ),
+        pytest.param(GeGLU(), False, False, id="geglu-per-tensor"),
+    ],
+)
+def test_firefly_gate_up_weight_major_pairs(act, fused, per_token, monkeypatch):
+    """The long batches' gate/up CTA pairs weight-major over each pair's live
+    rows (``Rules.gate_up_w256``, SM100 / SM103), with the pair rule forced at
+    this small shape: the bits of the token-major pairs (unfused) and the
+    reference, at M = 1024 (SelectExperts' atomic offsets: the gate/up zeroes
+    the counts) and M = 6144 (ScanCounts), expert row counts around multiples
+    of 128 (pairs with an empty or partial second block)."""
+    from flashinfer.experimental.firefly import moe as fm, schedule as sched
+
+    monkeypatch.setattr(sched, "two_cta_gate_up", lambda *a, **k: True)
+    num_experts, top_k, hidden, inter = 32, 8, 1024, 768
+    g = torch.Generator(device="cuda").manual_seed(0)
+    w1_bf = (
+        torch.randn((num_experts, 2 * inter, hidden), generator=g, device="cuda") * 0.02
+    ).bfloat16()
+    w2_bf = (
+        torch.randn((num_experts, hidden, inter), generator=g, device="cuda") * 0.02
+    ).bfloat16()
+    view = FireflyNvfp4Config.prepare_weights(
+        w1_bf,
+        w2_bf,
+        num_local_experts=num_experts,
+        hidden_size=hidden,
+        intermediate_size=inter,
+        activation=act,
+    )
+    w1, w2 = _dequant_experts(w1_bf), _dequant_experts(w2_bf)
+    ms = (1024, 6144)
+    inputs = [
+        _inputs(g, m, hidden, num_experts, top_k, per_token=per_token) for m in ms
+    ]
+    outs = {}
+    for w256 in (True, False):
+        monkeypatch.setattr(sched.Rules, "gate_up_w256", lambda self, v=w256: v)
+        moe = fm.CuteMoE(
+            num_experts,
+            top_k,
+            hidden,
+            inter,
+            max_tokens=max(ms),
+            use_fused_finalize=fused,
+            activation=act,
+            per_token_scale=per_token,
+        )
+        for m, (x_deq, q, sf, gs, ids, wts) in zip(ms, inputs, strict=True):
+            out = moe(q, sf, gs, view, topk_ids=ids, topk_weights=wts)
+            gate_up = _gemms(moe, m, view)[0]
+            assert gate_up.two_cta and gate_up.w256 == w256, f"M={m}"
+            ref = _reference(x_deq, ids, wts, w1, w2, act, inter, False)
+            err = _rel_rmse(out, ref)
+            assert err < (0.0065 if fused else 0.005), f"M={m} w256={w256}: {err}"
+            outs[w256, m] = out
+    if not fused:
+        for m in ms:
+            assert torch.equal(outs[True, m], outs[False, m]), f"M={m}"
+
+
 def test_firefly_split_tile_matches_split_layout():
     """``locality.split_tile`` names the tile of the split layout ``[2, E, N /
     2, ...]`` that holds each tile of the ordinary layout (128- and 256-row

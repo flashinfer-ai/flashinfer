@@ -276,6 +276,11 @@ class Rules(schedule.Rules):
     # the shared memory a CTA can use (the wide down pairs fill it)
     max_cta_smem = SM107_CTA_SMEM
 
+    def gate_up_w256(self):
+        """The gate/up's CTA pairs stay token-major (with the K-128 MMAs; the weight-major pairs of SM100 are not
+        measured on sm_107a)."""
+        return False
+
     def direct_ok(self):
         """The unit direct path's limits (``direct_unit``; over the split layout ``schedule_die.DieRules.direct_ok``)."""
         return direct_unit

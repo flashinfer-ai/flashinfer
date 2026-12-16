@@ -400,6 +400,14 @@ class Rules:
         """Long batches: the down GEMM as token-major CTA pairs (``down_pairs``)."""
         return down_pairs(m, topk, i, total_experts, fused)
 
+    def gate_up_w256(self):
+        """Long batches, the gated gate/up's CTA pairs (``two_cta_gate_up``): weight-major over each pair's live rows
+        (``GroupedGemm`` w256: MMAs of 256 weight rows x the pair's live tokens rounded up to 16, the activation block
+        scales written in the MMA's layout by ``scatter.BlockScales``) instead of token-major (MMAs of 256 tokens x 256
+        weight rows over the padded rows): always. The same output bits, fewer MMA columns where a pair's rows are
+        not full."""
+        return True
+
     def k128(self, long):
         """MMAs of K 128 (``GroupedGemm(k128)``): none."""
         return False
