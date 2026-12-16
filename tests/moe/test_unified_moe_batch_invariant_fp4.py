@@ -994,12 +994,25 @@ def test_dispatcher_picks_are_members_of_the_space(pair, family, sm_count):
 def test_unsupported_device_raises_before_any_kernel(pair):
     from flashinfer.batch_invariant import BatchInvariantUnsupportedError
 
-    runner = BatchInvariantFp4Runner(
-        _config(8, 64, 256, quant=_QUANT[pair]), torch.device("cpu")
-    )
+    cfg = _config(8, 64, 256, quant=_QUANT[pair])
+    runner = BatchInvariantFp4Runner(cfg, torch.device("cpu"))
     with pytest.raises(BatchInvariantUnsupportedError) as excinfo:
         runner._check_support()
     assert pair.cls in str(excinfo.value) and "cpu" in str(excinfo.value)
+
+    bad_h = MoEConfig(
+        routing=cfg.routing,
+        quant=cfg.quant,
+        experts=ExpertConfig(intermediate_size=256, hidden_size=528),
+        activation=cfg.activation,
+        backend=cfg.backend,
+        execution=cfg.execution,
+        finalize=cfg.finalize,
+    )
+    assert BatchInvariantFp4Config.supported(100, cfg)
+    assert not BatchInvariantFp4Config.supported(100, bad_h)
+    with pytest.raises(BatchInvariantUnsupportedError, match="hidden size 528"):
+        BatchInvariantFp4Config.supported(100, bad_h, raise_on_unsupported=True)
 
 
 @pytest.mark.parametrize("_MX", (_MX, _MIXED), ids=("mxfp4", "mxfp4w8a"))

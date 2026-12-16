@@ -879,11 +879,25 @@ def test_unsupported_device_and_quant_raise_before_any_kernel():
     ``supports_quant`` is false); the pair's runner itself admits its own pair only."""
     from flashinfer.batch_invariant import BatchInvariantUnsupportedError
 
-    runner = BatchInvariantFp8BlockRunner(_config(8, 64, 256), torch.device("cpu"))
+    cfg = _config(8, 64, 256)
+    runner = BatchInvariantFp8BlockRunner(cfg, torch.device("cpu"))
     assert type(runner) is BatchInvariantMxfp8Runner
     with pytest.raises(BatchInvariantUnsupportedError) as excinfo:
         runner._check_support()
     assert "moe.mxfp8" in str(excinfo.value) and "cpu" in str(excinfo.value)
+    ksplit = MoEConfig(
+        routing=cfg.routing,
+        quant=cfg.quant,
+        experts=ExpertConfig(intermediate_size=128, hidden_size=16384),
+        activation=cfg.activation,
+        backend=cfg.backend,
+        execution=cfg.execution,
+        finalize=cfg.finalize,
+    )
+    assert BatchInvariantFp8BlockConfig.supported(100, cfg)
+    assert not BatchInvariantFp8BlockConfig.supported(100, ksplit)
+    with pytest.raises(BatchInvariantUnsupportedError, match="one chunk"):
+        BatchInvariantFp8BlockConfig.supported(100, ksplit, raise_on_unsupported=True)
     for quant in (
         QuantConfig(),
         QuantConfig(weight=QuantFormat.NVFP4, activation=QuantFormat.NVFP4),

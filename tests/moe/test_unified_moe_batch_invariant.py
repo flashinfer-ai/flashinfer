@@ -1724,10 +1724,34 @@ def test_unsupported_device_raises_before_any_kernel():
     from flashinfer.batch_invariant import BatchInvariantUnsupportedError
     from flashinfer.fused_moe.batch_invariant.runner import BatchInvariantMoeRunner
 
-    runner = BatchInvariantMoeRunner(_config(8, 64, 256), torch.device("cpu"))
+    cfg = _config(8, 64, 256)
+    runner = BatchInvariantMoeRunner(cfg, torch.device("cpu"))
     with pytest.raises(BatchInvariantUnsupportedError) as excinfo:
         runner._check_support()
     assert "moe.bf16" in str(excinfo.value) and "cpu" in str(excinfo.value)
+
+    ok_h = MoEConfig(
+        routing=cfg.routing,
+        quant=cfg.quant,
+        experts=ExpertConfig(intermediate_size=256, hidden_size=512),
+        activation=cfg.activation,
+        backend=cfg.backend,
+        execution=cfg.execution,
+        finalize=cfg.finalize,
+    )
+    bad_h = MoEConfig(
+        routing=cfg.routing,
+        quant=cfg.quant,
+        experts=ExpertConfig(intermediate_size=256, hidden_size=516),
+        activation=cfg.activation,
+        backend=cfg.backend,
+        execution=cfg.execution,
+        finalize=cfg.finalize,
+    )
+    assert BatchInvariantBf16Config.supported(100, ok_h)
+    assert not BatchInvariantBf16Config.supported(100, bad_h)
+    with pytest.raises(BatchInvariantUnsupportedError, match="hidden_size 516"):
+        BatchInvariantBf16Config.supported(100, bad_h, raise_on_unsupported=True)
 
 
 # ----------------------------------------------------------------------------- GPU
@@ -2475,6 +2499,10 @@ def test_unsupported_inputs_raise_and_nothing_falls_back():
             ),
             "local experts",
         ),
+        (
+            dict(experts=ExpertConfig(intermediate_size=I, hidden_size=H + 4)),
+            "hidden_size",
+        ),
     ):
         with pytest.raises(errors) as excinfo:
             MoELayer(
@@ -2488,6 +2516,19 @@ def test_unsupported_inputs_raise_and_nothing_falls_back():
                 device=torch.device("cuda"),
             )
         assert what in str(excinfo.value) or "moe.bf16" in str(excinfo.value), what
+    with_h_cfg = MoEConfig(
+        routing=routing,
+        quant=QuantConfig(),
+        experts=ExpertConfig(intermediate_size=I, hidden_size=H),
+        backend=BackendOptions((BatchInvariantBf16Config(),)),
+        finalize=MoEFinalizeConfig(do_finalize=True),
+    )
+    cc = torch.cuda.get_device_capability()
+    assert BatchInvariantBf16Config.supported(cc[0] * 10 + cc[1], with_h_cfg)
+    assert isinstance(
+        MoELayer(with_h_cfg, device=torch.device("cuda")).runners[0],
+        BatchInvariantMoeRunner,
+    )
     layer = _layer(k, E, I)
     x, logits, w1, w2 = _problem(8, k, H, I, E, seed=9)
     W = _weights(w1, w2)

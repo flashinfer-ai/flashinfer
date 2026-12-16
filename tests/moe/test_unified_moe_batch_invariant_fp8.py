@@ -859,10 +859,27 @@ def test_dispatcher_picks_are_members_of_the_space(family, sm_count):
 
 def test_unsupported_device_raises_before_any_kernel():
     """The runner on a CPU device fails its support check with the mode's error naming the class."""
-    runner = BatchInvariantFp8PerTensorRunner(_config(8, 64, 256), torch.device("cpu"))
+    cfg = _config(8, 64, 256)
+    runner = BatchInvariantFp8PerTensorRunner(cfg, torch.device("cpu"))
     with pytest.raises(bi.BatchInvariantUnsupportedError) as excinfo:
         runner._check_support()
     assert "moe.e4m3" in str(excinfo.value) and "cpu" in str(excinfo.value)
+
+    bad_h = MoEConfig(
+        routing=cfg.routing,
+        quant=cfg.quant,
+        experts=ExpertConfig(intermediate_size=256, hidden_size=520),
+        activation=cfg.activation,
+        backend=cfg.backend,
+        execution=cfg.execution,
+        finalize=cfg.finalize,
+    )
+    assert BatchInvariantFp8PerTensorConfig.supported(100, cfg)
+    assert not BatchInvariantFp8PerTensorConfig.supported(100, bad_h)
+    with pytest.raises(bi.BatchInvariantUnsupportedError, match="hidden_size 520"):
+        BatchInvariantFp8PerTensorConfig.supported(
+            100, bad_h, raise_on_unsupported=True
+        )
 
 
 # ----------------------------------------------------------------------------- GPU

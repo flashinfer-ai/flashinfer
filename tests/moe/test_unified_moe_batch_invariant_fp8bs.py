@@ -926,11 +926,25 @@ def test_unsupported_device_raises_before_any_kernel():
     """Constructing the backend's runner for the DeepSeek pair gives this pair's runner; on a CPU device it fails its support
     check with the mode's error naming the class. The pair's runner admits its own pair only, and ``from_trtllm_view`` takes
     the DeepSeek pair only (TRTLLM-Gen's MXFP8 view is shuffled)."""
-    runner = BatchInvariantFp8BlockRunner(_config(8, 64, 256), torch.device("cpu"))
+    cfg = _config(8, 64, 256)
+    runner = BatchInvariantFp8BlockRunner(cfg, torch.device("cpu"))
     assert type(runner) is BatchInvariantDeepSeekFp8Runner
     with pytest.raises(bi.BatchInvariantUnsupportedError) as excinfo:
         runner._check_support()
     assert "moe.e4m3bs" in str(excinfo.value) and "cpu" in str(excinfo.value)
+    bad_h = MoEConfig(
+        routing=cfg.routing,
+        quant=cfg.quant,
+        experts=ExpertConfig(intermediate_size=256, hidden_size=320),
+        activation=cfg.activation,
+        backend=cfg.backend,
+        execution=cfg.execution,
+        finalize=cfg.finalize,
+    )
+    assert BatchInvariantFp8BlockConfig.supported(100, cfg)
+    assert not BatchInvariantFp8BlockConfig.supported(100, bad_h)
+    with pytest.raises(bi.BatchInvariantUnsupportedError, match="hidden_size 320"):
+        BatchInvariantFp8BlockConfig.supported(100, bad_h, raise_on_unsupported=True)
     mxfp8 = QuantConfig(weight=QuantFormat.MXFP8, activation=QuantFormat.MXFP8)
     cfg = MoEConfig(
         routing=RoutingConfig(num_experts=64, top_k=8),

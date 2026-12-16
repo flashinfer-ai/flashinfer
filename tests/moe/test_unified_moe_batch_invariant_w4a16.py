@@ -593,7 +593,16 @@ def test_layer_backend_is_the_bf16_backend_on_the_decoded_weights():
 
 
 def _w4_layer(
-    E, k, I, act, offset=0, e_local=None, finalize=True, tune_max=1024, quant=None
+    E,
+    k,
+    I,
+    act,
+    offset=0,
+    e_local=None,
+    finalize=True,
+    tune_max=1024,
+    quant=None,
+    hidden_size=None,
 ):
     from flashinfer.fused_moe import (
         BackendOptions,
@@ -619,6 +628,7 @@ def _w4_layer(
                 intermediate_size=I,
                 local_expert_offset=offset,
                 local_num_experts=E if e_local is None else e_local,
+                hidden_size=hidden_size,
             ),
             activation=act,
             backend=BackendOptions((BatchInvariantW4A16Config(),)),
@@ -952,6 +962,9 @@ def test_unsupported_shapes_and_flags_are_refused():
     errs = NoEligibleBackend
     with pytest.raises(errs, match="multiple of 128"):
         _w4_layer(32, 8, 192, SwiGLU())
+    with pytest.raises(errs, match="hidden_size 320"):
+        _w4_layer(32, 8, 256, SwiGLU(), hidden_size=320)
+    _w4_layer(32, 8, 256, SwiGLU(), hidden_size=512)
     for flags in (dict(per_token_scale=True), dict(swizzled_scale_factors=True)):
         with pytest.raises(errs, match=next(iter(flags))):
             _w4_layer(
