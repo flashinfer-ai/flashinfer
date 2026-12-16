@@ -167,6 +167,22 @@ def test_weight_order_and_repr():
         assert eval(repr(value), vars(api)) == value
 
 
+def _bf16_tactic(variant, activation):
+    arch = _arch()
+    if variant != "bf16_gemv" and ("sm100" in variant) != (arch == 103):
+        pytest.skip("Other GPU architecture")
+    return ColonelsTactic(
+        variant=variant,
+        block_n=0
+        if "gmem" in variant
+        else 32
+        if variant in ("bf16", "bf16_persistent") and not activation.is_gated
+        else 64,
+        warp_n=8 if arch == 90 and variant != "bf16_gemv" else 4,
+        stages=2 if variant == "bf16_gemv" else 1,
+    )
+
+
 @pytest.mark.parametrize(
     "variant",
     [
@@ -179,19 +195,7 @@ def test_weight_order_and_repr():
 )
 @pytest.mark.parametrize("activation", [SwiGLU(), ReLU2(), ClampedReLU2(0.7)])
 def test_bf16_families(variant, activation):
-    arch = _arch()
-    if variant != "bf16_gemv" and ("sm100" in variant) != (arch == 103):
-        pytest.skip("Other GPU architecture")
-    tactic = ColonelsTactic(
-        variant=variant,
-        block_n=0
-        if "gmem" in variant
-        else 32
-        if variant in ("bf16", "bf16_persistent") and not activation.is_gated
-        else 64,
-        warp_n=8 if arch == 90 and variant != "bf16_gemv" else 4,
-        stages=2 if variant == "bf16_gemv" else 1,
-    )
+    tactic = _bf16_tactic(variant, activation)
     layer, act, pack, reference, _ = _case(tactic, activation)
     actual = layer(act, pack)
     torch.testing.assert_close(actual, reference, rtol=0.05, atol=0.002)
@@ -242,11 +246,16 @@ def test_sm103_default_hidden_tail(activation):
         (256, "bf16_sm100_persistent", torch.bfloat16),
         (257, "bf16_sm100_gmem_persistent", torch.float32),
         (2048, "bf16_sm100_persistent", torch.bfloat16),
+        (256, "bf16", torch.float32),
+        (257, "bf16_persistent", torch.bfloat16),
     ],
 )
 def test_routing_from_logits(m, variant, dtype, enable_pdl):
+    hopper_gemm = variant in ("bf16", "bf16_persistent")
     tactic = ColonelsTactic(
         variant=variant,
+        block_m=96 if hopper_gemm else 64,
+        warp_n=8 if hopper_gemm else 4,
         block_n=0 if "gmem" in variant else 64,
         stages=2 if variant == "bf16_gemv" else 1,
     )
@@ -284,8 +293,9 @@ def test_precomputed_pair(tactic):
 def _check_logits_replay(
     tactic, m, dtype, enable_pdl, activation, intermediate, *, k=8
 ):
-    if _arch() != 103:
-        pytest.skip("Blackwell tactic")
+    arch = _arch()
+    if tactic.variant != "bf16_gemv" and ("sm100" in tactic.variant) != (arch == 103):
+        pytest.skip("Other GPU architecture")
     e = 128
     layer, act, pack, _, source = _case(
         tactic, activation, m=m, h=512, local=e, k=k, i=intermediate
@@ -346,6 +356,8 @@ def _check_logits_replay(
         (8, 368, "bf16_sm100_persistent", torch.float32),
         (512, 432, "bf16_sm100_gmem_persistent", torch.bfloat16),
         (2048, 496, "bf16_sm100_persistent", torch.float32),
+        (256, 256, "bf16", torch.float32),
+        (512, 432, "bf16_persistent", torch.bfloat16),
     ],
 )
 def test_deepseek_single_group_logits(m, e, variant, dtype):
@@ -360,14 +372,8 @@ def test_minimax2_logits(m, variant):
 
 
 def _check_sigmoid_bias_logits(m, variant, dtype, routing, activation):
-    if _arch() != 103:
-        pytest.skip("Blackwell routing")
     e, k = routing.num_experts, routing.top_k
-    tactic = ColonelsTactic(
-        variant=variant,
-        block_n=0 if "gmem" in variant else 64,
-        stages=2 if variant == "bf16_gemv" else 1,
-    )
+    tactic = _bf16_tactic(variant, activation)
     layer, act, pack, _, _ = _case(tactic, activation, m=m, h=512, local=e, k=k)
     layer = MoELayer(replace(layer.config, routing=routing))
     logits = torch.full((m, e), -8, device="cuda", dtype=dtype)
@@ -412,9 +418,7 @@ def _check_sigmoid_bias_logits(m, variant, dtype, routing, activation):
 
 
 def test_reject_unsupported_logits():
-    if _arch() != 103:
-        pytest.skip("Blackwell tactic")
-    layer, act, pack, _, _ = _case(ColonelsTactic())
+    layer, act, pack, _, _ = _case(ColonelsTactic(variant="bf16_gemv", stages=2))
     logits = torch.randn(9, 5, device="cuda")
     act = MoEActivationPack(
         act.hidden_states_q,
@@ -895,11 +899,12 @@ def test_gmem_down_tile_reuse(intermediate):
 
 
 def test_precomputed_shared_slots_and_unpacked_weights():
-    if _arch() != 103:
-        pytest.skip("Blackwell tactic")
-    from flashinfer.fused_moe import RoutingInputMode
-
-    layer, act, pack, _, source = _case(ColonelsTactic(), shared=2)
+    tactic = (
+        ColonelsTactic()
+        if _arch() == 103
+        else ColonelsTactic(variant="bf16_persistent", warp_n=8, stages=2)
+    )
+    layer, act, pack, _, source = _case(tactic, shared=2)
     global_e = layer.config.routing.num_experts
     shared_ids = torch.arange(global_e, global_e + 2, device="cuda", dtype=torch.int32)
     ids = torch.cat((act.topk_ids, shared_ids.expand(act.num_tokens, -1)), dim=1)
@@ -913,6 +918,7 @@ def test_precomputed_shared_slots_and_unpacked_weights():
         weights.bfloat16(),
         routing_input_mode=RoutingInputMode.UnpackedPrecomputed,
     )
+    assert layer.runners[0].pack_inputs(packed, pack)[3] is packed.topk_weights
     expected = _reference(
         act.hidden_states_q,
         *source,

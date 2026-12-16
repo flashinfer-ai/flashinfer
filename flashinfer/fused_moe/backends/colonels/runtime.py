@@ -144,10 +144,7 @@ class Workspace:
         scratch=None,
     ):
         block_sizes = tuple(block_sizes)
-        # Only the logits sorter requires a power-of-two tile up to 256.
-        self._gemv_block_m = next(
-            (bm for bm in block_sizes if 0 < bm <= 256 and bm.bit_count() == 1), None
-        )
+        self._gemv_block_m = next((bm for bm in block_sizes if 0 < bm <= 256), None)
         self.routing = {}
         if block_sizes:
             # Each tactic consumes its routing outputs before the next sort.
@@ -174,7 +171,7 @@ class Workspace:
             block_m = self._gemv_block_m
             if block_m is None:
                 raise ValueError(
-                    "GEMV logits routing requires a configured power-of-two block_m in [1, 256]"
+                    "GEMV logits routing requires a configured block_m in [1, 256]"
                 )
             ids = torch.empty_like(weights, dtype=torch.int16)
         m, experts = logits.shape
@@ -283,7 +280,7 @@ def launch(
     gemv = tactic.variant == "bf16_gemv"
     weight_dtypes = (
         (torch.float32, torch.bfloat16)
-        if gemv or tactic.variant.startswith("bf16_sm100")
+        if tactic.variant.startswith("bf16")
         else (torch.float32,)
     )
     if (

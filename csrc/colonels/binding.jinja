@@ -56,7 +56,7 @@ bool run(TensorView input, TensorView w1, TensorView w2_tensor,
   {% endif %}
   TVM_FFI_ICHECK_EQ(experts.dtype(), dl_int32);
   TVM_FFI_ICHECK_EQ(padded_count.dtype(), dl_int32);
-  {% if variant.startswith('bf16_sm100') or variant == 'bf16_gemv' %}
+  {% if not fp8 %}
   TVM_FFI_ICHECK(weights.dtype() == dl_bfloat16 || weights.dtype() == dl_float32);
   {% else %}
   TVM_FFI_ICHECK_EQ(weights.dtype(), dl_float32);
@@ -120,7 +120,7 @@ bool run(TensorView input, TensorView w1, TensorView w2_tensor,
   {% endif %}
   auto expert_ids = static_cast<int*>(experts.data_ptr());
   auto num_tokens_post_padded = static_cast<int*>(padded_count.data_ptr());
-  {% if variant.startswith('bf16_sm100') or variant == 'bf16_gemv' %}
+  {% if not fp8 %}
   ColonelsRoutingWeights topk_weights{weights.data_ptr(), weights.dtype() == dl_bfloat16};
   {% else %}
   auto topk_weights = static_cast<float*>(weights.data_ptr());

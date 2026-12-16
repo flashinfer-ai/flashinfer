@@ -299,7 +299,10 @@ class ColonelsRunner(MoERunner):
             ),
             require_contiguous=True,
         )
-        return x, act.topk_ids, act.topk_weights.float()
+        weights = act.topk_weights
+        if self._dtype != torch.bfloat16:
+            weights = weights.float()
+        return x, act.topk_ids, weights
 
     def pack_inputs(self, act, weights):
         self._require_built()
@@ -403,9 +406,7 @@ class ColonelsRunner(MoERunner):
                 dtype=torch.int32,
             ).expand(ids.shape[0], -1)
             local = torch.cat((local, shared), dim=1)
-            weights = torch.cat(
-                (weights, torch.ones_like(shared, dtype=torch.float32)), dim=1
-            )
+            weights = torch.cat((weights, weights.new_ones(shared.shape)), dim=1)
         elif self.shared_experts:
             shared_id = ids - self.config.routing.num_experts
             local = torch.where(

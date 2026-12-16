@@ -487,7 +487,7 @@ void moe_sort_from_logits(TensorView logits, TensorView weights, TensorView pack
   auto const m = logits.size(0), e = logits.size(1), k = weights.size(1);
   TVM_FFI_ICHECK(m > 0 && m <= INT32_MAX && e > 0 && e <= 2048);
   TVM_FFI_ICHECK(k > 0 && k <= 32 && k <= e && weights.size(0) == m);
-  TVM_FFI_ICHECK(tile_size > 0 && tile_size <= 256 && (tile_size & (tile_size - 1)) == 0);
+  TVM_FFI_ICHECK(tile_size > 0 && tile_size <= 256);
   auto const tiles = std::min(m * k, (m * k + (tile_size - 1) * e) / tile_size);
   TVM_FFI_ICHECK_LE(tiles * tile_size, INT32_MAX);
   TVM_FFI_ICHECK_GE(sorted.numel(), tiles * tile_size);

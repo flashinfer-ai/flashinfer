@@ -82,7 +82,7 @@ other backends retain their existing DeepSeekV3 shared-expert contract.
 The sorter supports at most 32 combined routes per token and 2048 local plus
 shared experts. Colonels always returns finalized output.
 
-On SM103, BF16 layers with all experts local accept `FromLogits` with
+On SM90 and SM103, BF16 layers with all experts local accept `FromLogits` with
 contiguous BF16 or FP32 logits of shape `[tokens, num_experts]`.
 `Renormalize` and `RenormalizeNaive` compute softmax over the selected experts.
 `MiniMax2` and single-group `DeepSeekV3` require a contiguous BF16 or FP32

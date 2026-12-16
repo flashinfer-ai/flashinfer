@@ -3867,9 +3867,9 @@ class ColonelsBf16Config:
     Empty ``tactics`` searches the complete configuration catalogue. Pass entries
     from ``get_colonels_tactics(...)`` to restrict the search explicitly.
     The default search includes GEMV only for batches of at most 16 tokens.
-    On SM103, FromLogits accepts BF16 or FP32 logits for unscaled, unbiased
-    Renormalize and RenormalizeNaive, and for MiniMax2 and single-group DeepSeekV3
-    with a correction bias and optional route scale. All experts must be local,
+    FromLogits accepts BF16 or FP32 logits for unscaled, unbiased Renormalize
+    and RenormalizeNaive. It also supports MiniMax2 and single-group DeepSeekV3 with
+    a correction bias and optional route scale. All experts must be local,
     with no expert map or fused shared experts.
     Prepare weights on the target device. SM103 blocks weights in groups of 64
     columns. Down projections whose intermediate width is not a multiple of 64
@@ -3885,7 +3885,7 @@ class ColonelsBf16Config:
     @staticmethod
     def supports_logits(arch: int, method: RoutingMethodType) -> bool:
         """Whether this GPU supports local, ungrouped routing for the method."""
-        return arch == 103 and method in (
+        return arch in (90, 103) and method in (
             RoutingMethodType.DeepSeekV3,
             RoutingMethodType.MiniMax2,
             RoutingMethodType.Renormalize,
@@ -3931,6 +3931,10 @@ class ColonelsFp8BlockConfig(ColonelsBf16Config):
     @classmethod
     def supported(cls, arch: int) -> bool:
         return arch == 90
+
+    @staticmethod
+    def supports_logits(arch: int, method: RoutingMethodType) -> bool:
+        return False
 
     @staticmethod
     def prepare_weights(
