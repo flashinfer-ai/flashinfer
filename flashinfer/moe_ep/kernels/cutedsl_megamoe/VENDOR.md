@@ -287,5 +287,13 @@ the routed and shared overlapping TMEM plans and `shared_target_epilogue_class`
 in `sources/kernel_src/blackwell/inference/genphase/shared_expert_helper.py`;
 and the preferred and fallback shared token atoms in the Standard mainloop's
 `run_tma_b`. Epilogues that leave the flag off, GenPhase included, compile the
-previous loops. Verify both the shared and routed-only kernels before updating
-their manifest hashes.
+previous loops.
+
+The shared Standard kernel also takes the live row count as the trailing
+`shared_execution_rows` launch scalar and limits the shared FC1 and FC2 tiles
+to those rows. Retain `takes_shared_execution_rows`,
+`_clamp_shared_execution_rows` and `_bind_shared_execution_rows` in
+`shared_expert_helper.py`, and in the Standard kernel file the scalar in
+`__call__`, `_kernel`, the AOT fake arguments and defaults, and the
+`_sharedrows` name suffix. Verify both the shared and routed-only kernels
+before updating their manifest hashes.

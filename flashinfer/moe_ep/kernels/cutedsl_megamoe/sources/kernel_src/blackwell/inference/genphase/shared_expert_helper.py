@@ -58,6 +58,31 @@ class SharedExpertKernelMixin:
 
     # Epilogue class of the shared target; a kernel overrides it to opt into epilogue features of its own.
     shared_target_epilogue_class = SwapABGatedActEpilogue
+    # A kernel that takes the live row count as a launch scalar sets this; its shared tiles then cover the live rows
+    # of the capacity-sized shared buffers instead of every row.
+    takes_shared_execution_rows = False
+
+    @property
+    def supports_shared_execution_rows(self) -> bool:
+        return bool(self.takes_shared_execution_rows and self.shared_expert)
+
+    @cute.jit
+    def _clamp_shared_execution_rows(self, shared_execution_rows: Optional[Int32]):
+        """The launch scalar limited to [0, max_tokens_per_rank]; None stays None (every row runs)."""
+        if cutlass.const_expr(shared_execution_rows is None):
+            return None
+        if cutlass.const_expr(not self.supports_shared_execution_rows):
+            raise ValueError("shared_execution_rows requires a kernel with a row-bounded shared expert.")
+        return cutlass.max(Int32(0), cutlass.min(Int32(self.max_tokens_per_rank), shared_execution_rows))
+
+    @cute.jit
+    def _bind_shared_execution_rows(self, shared_execution_rows: Optional[Int32]) -> None:
+        """Limit the scheduler's shared FC1 and FC2 tiles to the live rows. Call after the scheduler's device
+        members are assigned and before any warp claims work."""
+        if cutlass.const_expr(shared_execution_rows is not None):
+            scheduler = self.scheduler
+            scheduler._shared_execution_rows = shared_execution_rows
+            scheduler._shared_execution_blocks = ceil_div(shared_execution_rows, Int32(scheduler._shared_tile_n))
 
     @staticmethod
     def check_shared_dims(shared: dict) -> None:

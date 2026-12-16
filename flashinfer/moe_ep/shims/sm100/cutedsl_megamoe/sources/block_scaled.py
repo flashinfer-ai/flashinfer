@@ -1108,7 +1108,7 @@ class BlockScaledSymmBuffer:
         if self._shared_weights is None:
             raise ValueError("bind shared weights before preparing shared fusion")
         fc1, fc2 = self._shared_weights
-        return dict(
+        operands = dict(
             shared_activation=_to_cute(self.shared_x),
             shared_activation_sf=_to_cute(self.shared_x_sf),
             shared_fc1_weight=_to_cute(fc1[0]),
@@ -1117,6 +1117,12 @@ class BlockScaledSymmBuffer:
             shared_fc2_weight_sf=_to_cute(fc2[1]),
             shared_output=_to_cute(self.shared_output, assumed_align=32),
         )
+        if getattr(self.kernel, "supports_shared_execution_rows", False):
+            from cutlass import Int32
+
+            # Replaced with the staged row count at every launch.
+            operands["shared_execution_rows"] = Int32(self.config.max_tokens_per_rank)
+        return operands
 
     def _runtime_kwargs(
         self,
@@ -1197,6 +1203,14 @@ class BlockScaledSymmBuffer:
         if torch.cuda.is_current_stream_capturing():
             self._tuning_state.graph_captured = True
         self.prepare(transformed_l1, transformed_l2)
+        if "shared_execution_rows" in self._launch_kwargs:
+            from cutlass import Int32
+
+            # The shared FFN runs on the staged rows only; the buffers keep the workspace capacity.
+            rows = self._staged_tokens
+            if rows is None:
+                rows = self.config.max_tokens_per_rank
+            self._launch_kwargs["shared_execution_rows"] = Int32(rows)
         if self.config.batch_invariant and getattr(
             self.config, "use_custom_finalize", False
         ):

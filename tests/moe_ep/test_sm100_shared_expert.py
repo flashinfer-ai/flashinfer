@@ -589,6 +589,124 @@ def test_standard_shared_expert_wide_launch_detects_wrong_shared_weight(
 
 
 @pytest.mark.arch_blackwell
+@pytest.mark.parametrize("launch", ["default", "n256-mixed"])
+def test_standard_shared_expert_runs_live_rows_only(launch, monkeypatch):
+    """Standard runs the shared FFN on the staged rows of a larger workspace.
+
+    One layer with capacity 1,024 takes 733, 17, 300 and 1 rows in turn. Each
+    output matches the routed reference and, with every route masked, the
+    shared FFN alone. Shared output rows past the last live token tile keep a
+    sentinel written before the launch, which a capacity-wide shared pass
+    would overwrite.
+    """
+    _require_blackwell()
+    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe import sources as pkg
+
+    rank, world = (
+        int(os.environ.get("RANK", "0")),
+        int(os.environ.get("WORLD_SIZE", "1")),
+    )
+    if world == 1:
+        monkeypatch.setenv("MEGA_NO_DIST", "1")
+    monkeypatch.setenv("FLASHINFER_MOE_EP_KNOB_CACHE", "off")
+    capacity, experts, top_k, hidden, intermediate = 1024, 8 * world, 3, 384, 256
+    knobs = None
+    if launch != "default":
+        knobs = dict(_WIDE_STANDARD_KNOBS[launch], token_back_mode="epi_warps")
+
+    def weight(*shape):
+        return (torch.randn(*shape, device="cuda") / shape[-1] ** 0.5).bfloat16()
+
+    def worst(value):
+        value = torch.tensor(float(value), device="cuda")
+        if world > 1:
+            dist.all_reduce(value, op=dist.ReduceOp.MAX)
+        return value.item()
+
+    torch.manual_seed(292)
+    shared_w13 = weight(1, 2 * intermediate, hidden)
+    shared_w2 = weight(1, hidden, intermediate)
+    torch.manual_seed(293 + rank)
+    weights = moe_ep.MoEWeightPack(
+        weight(8, 2 * intermediate, hidden),
+        weight(8, hidden, intermediate),
+        shared_expert=moe_ep.MoEWeightPack(shared_w13, shared_w2),
+    )
+    layer = moe_ep.MoEEpLayer(
+        moe_ep.BootstrapConfig(world_size=world, rank=rank),
+        moe_ep.FleetParams(
+            num_experts=experts, max_tokens_per_rank=capacity, token_hidden_size=hidden
+        ),
+        weights,
+        backend=moe_ep.MegaConfig(
+            megakernel=moe_ep.Sm100_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig(
+                kind="mxfp8_e4m3",
+                intermediate_size=intermediate,
+                top_k=top_k,
+                kernel_variant="inference",
+                knobs=knobs,
+                shared_expert=moe_ep.Sm100SharedExpertConfig(intermediate),
+            ),
+            quantize_input=True,
+        ),
+    )
+    sentinel = 12345.0
+    failures = []
+    try:
+        for step, rows in enumerate((733, 17, 300, 1)):
+            x = torch.randn(rows, hidden, device="cuda", dtype=torch.bfloat16)
+            ids = (
+                torch.arange(rows * top_k, device="cuda").view(rows, top_k) + rank * 5
+            ) % experts
+            tensors = moe_ep.MoEEpTensors(
+                hidden_states=x,
+                topk_ids=ids.clone(),
+                topk_weights=torch.full((rows, top_k), 1 / top_k, device="cuda"),
+            )
+            if step == 0:
+                layer.warmup(tensors)
+            workspace = layer._ensure_workspace()
+            assert workspace.kernel.supports_shared_execution_rows
+            tile_n = workspace.config.resolved_mma_tiler_mnk[1]
+            live_end = -(-rows // tile_n) * tile_n
+            assert live_end < capacity
+            for masked in (False, True):
+                if masked:
+                    tensors.topk_ids.fill_(-1)
+                workspace.shared_output.fill_(sentinel)
+                output = layer.forward(tensors)
+                torch.cuda.synchronize()
+                indices, expected = pkg.sampled_reference(
+                    workspace, *layer._transformed, rows, sample_size=rows
+                )
+                reference = worst(pkg.output_error(output, indices, expected))
+                shared_only = _shared_ffn(x, shared_w13, shared_w2)
+                alone = worst(
+                    (output[:rows].float() - shared_only).norm() / shared_only.norm()
+                )
+                untouched = worst(
+                    (workspace.shared_output[live_end:].float() != sentinel).sum()
+                )
+                written = worst(
+                    (workspace.shared_output[:rows].float() == sentinel)
+                    .all(dim=-1)
+                    .sum()
+                )
+                if (
+                    reference >= 0.025
+                    or (masked and alone >= 1e-3)
+                    or untouched != 0
+                    or written != 0
+                ):
+                    failures.append(
+                        (rows, masked, reference, alone, untouched, written)
+                    )
+    finally:
+        layer.destroy()
+    assert not failures, failures
+
+
+@pytest.mark.arch_blackwell
 @pytest.mark.parametrize("variant", ["genphase", "inference"])
 @pytest.mark.parametrize("corrupt", ["w13", "w2"])
 def test_shared_expert_reference_detects_wrong_shared_weight(

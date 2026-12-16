@@ -1059,8 +1059,11 @@ separate BF16 reduction, and 128-aligned hidden and shared intermediate
 dimensions. Standard inference returns tokens through the epilogue warps and
 otherwise accepts the routed-only launches, including N256 tiles and 4x1
 clusters with a 2x1 fallback, so its tuning candidates are the routed-only
-ones. GenPhase requires uniform clusters and keeps its 1024-row capacity
-limit and grouped or phase-interleave schedules.
+ones. Standard runs the shared FFN on the rows staged for the launch, so a
+workspace with more capacity than live rows does not pay for the unused rows;
+a CUDA graph keeps the row count it was captured with. GenPhase requires
+uniform clusters, keeps its 1024-row capacity limit and grouped or
+phase-interleave schedules, and runs the shared FFN over the whole capacity.
 
 ## Sharing scratch between MegaMoE workspaces
 

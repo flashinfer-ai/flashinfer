@@ -88,6 +88,7 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
     """Compose pull dispatch, persistent FC12, token-back, and reduction."""
 
     shared_target_epilogue_class = _StandardSharedTargetEpilogue
+    takes_shared_execution_rows = True
     fc1_output_region: ClassVar[str] = "blackwell.mega_moe.fc1_output"
     fc1_output_sf_region: ClassVar[str] = "blackwell.mega_moe.fc1_output_sf"
     fc1_done_counter_region: ClassVar[str] = "blackwell.mega_moe.fc1_done_counter"
@@ -827,6 +828,7 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
             + ("_diagskiptb" if self._diag_skip_token_back else "")
             + bi_suffix
             + self._shared_name_suffix()
+            + ("_sharedrows" if self.supports_shared_execution_rows else "")
         )
 
     default_dedup_poll_max_sleep_ns: ClassVar[int] = 1000
@@ -947,6 +949,8 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
             )
 
         fake_arguments.update(self._shared_fake_arguments(fake_tensor, tokens))
+        if self.supports_shared_execution_rows:
+            fake_arguments["shared_execution_rows"] = Int32(tokens)
         compiled = cute.compile[cute.EnableTVMFFI(True)](self, **fake_arguments)
         if out_path is None:
             return compiled
@@ -965,7 +969,10 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
         from cutlass.cute.runtime import load_module
 
         function = getattr(load_module(path, enable_tvm_ffi=True), self._aot_symbol_name())
-        return make_megamoe_aot_callable(function, self)
+        scalar_defaults = (
+            {"shared_execution_rows": self.max_tokens_per_rank} if self.supports_shared_execution_rows else None
+        )
+        return make_megamoe_aot_callable(function, self, scalar_defaults=scalar_defaults)
 
     def _build_mainloop_and_smem(
         self, problem_desc: ProblemDesc, resolved_impl_desc: ImplDesc
@@ -1033,8 +1040,10 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
         shared_fc2_weight: Optional[cute.Tensor] = None,
         shared_fc2_weight_sf: Optional[cute.Tensor] = None,
         shared_output: Optional[cute.Tensor] = None,
+        shared_execution_rows: Optional[Int32] = None,  # live rows in the capacity-sized shared buffers
     ) -> None:
         """Launch router, fused MegaMoE compute, and optional TopK reduce."""
+        shared_execution_rows = self._clamp_shared_execution_rows(shared_execution_rows)
         if cutlass.const_expr(self.combine_dedup):
             # TopkReduceDedup stores 256-bit rows: the caller declares 32 B (as on Rubin).
             check_reduce_operand_alignment(output_activation=output_activation)
@@ -1408,6 +1417,7 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
             shared_fc2_output_tma_atom,
             shared_fc2_output_tma_tensor,
             shared_fc2_output,
+            shared_execution_rows,
         )
         if cutlass.const_expr(self.mixed_cga_config.is_mixed):
             kernel.launch(
@@ -1511,6 +1521,7 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
         shared_fc2_output_tma_atom: Optional[cute.CopyAtom],
         shared_fc2_output_tma_tensor: Optional[cute.Tensor],
         shared_fc2_output: Optional[cute.Tensor],
+        shared_execution_rows: Optional[Int32],
     ):
         """Compose TokenComm, Scheduler, Mainloop, and Epilogue."""
         # First statement on purpose: a by-value NCCL DevComm argument must be materialized where it
@@ -1597,6 +1608,7 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
             device_workspace=self._device_workspace,
             is_fallback_cluster=is_fallback_cluster,
         )
+        self._bind_shared_execution_rows(shared_execution_rows)
         scheduler = self.scheduler
 
         fc2_spin_threshold = (intermediate_gateup + self._mainloop.cta_tile_m - 1) // self._mainloop.cta_tile_m
