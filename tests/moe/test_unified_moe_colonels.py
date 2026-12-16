@@ -262,10 +262,31 @@ def test_non_gated_pair(tactic, activation):
     _check_logits_replay(tactic, 8, torch.float32, None, activation, 1152)
 
 
-def _check_logits_replay(tactic, m, dtype, enable_pdl, activation, intermediate):
+@pytest.mark.parametrize("m,k", [(8, 10), (16, 4)])
+def test_bm8_pair_logits(m, k):
+    tactic = ColonelsTactic(block_m=8, block_n=256, stages=6, clusters=2)
+    _check_logits_replay(tactic, m, torch.float32, None, SwiGLU(), 1024, k=k)
+
+
+@pytest.mark.parametrize(
+    "tactic", [t for t in get_colonels_tactics(103) if t.is_paired]
+)
+def test_precomputed_pair(tactic):
     if _arch() != 103:
         pytest.skip("Blackwell tactic")
-    e, k = 128, 8
+    layer, act, pack, reference, _ = _case(tactic, m=17, h=512, i=1024, local=16, k=4)
+    runner = layer.runners[0]
+    valid = runner.get_valid_tactics(runner.pack_inputs(act, pack), None)
+    assert tuple(asdict(tactic).values()) in valid
+    torch.testing.assert_close(layer(act, pack), reference, rtol=0.05, atol=0.002)
+
+
+def _check_logits_replay(
+    tactic, m, dtype, enable_pdl, activation, intermediate, *, k=8
+):
+    if _arch() != 103:
+        pytest.skip("Blackwell tactic")
+    e = 128
     layer, act, pack, _, source = _case(
         tactic, activation, m=m, h=512, local=e, k=k, i=intermediate
     )

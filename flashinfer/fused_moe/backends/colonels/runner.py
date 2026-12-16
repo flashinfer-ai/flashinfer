@@ -186,15 +186,10 @@ class ColonelsRunner(MoERunner):
 
     def _accepts_shape(self, act):
         num_tokens, hidden_size = act.hidden_states_q.shape
-        from_logits = act.routing_input_mode == RoutingInputMode.FromLogits
-        key = (
-            hidden_size,
-            self._allows_gemv(num_tokens),
-            self._paired_block_ms(num_tokens, from_logits),
-        )
+        key = (hidden_size, self._allows_gemv(num_tokens))
         if key not in self._accepted_shapes:
             self._accepted_shapes[key] = any(
-                self._candidate_tactics(num_tokens, hidden_size, from_logits)
+                self._candidate_tactics(num_tokens, hidden_size)
             )
         return self._accepted_shapes[key]
 
@@ -414,8 +409,6 @@ class ColonelsRunner(MoERunner):
         return local, weights
 
     def _run(self, inputs, tactic):
-        if not self.validate_tactic(inputs, tactic):
-            return False
         with torch.cuda.device(self.device):
             return self._run_on_device(inputs, tactic)
 
@@ -476,32 +469,12 @@ class ColonelsRunner(MoERunner):
     def _allows_gemv(self, num_tokens):
         return not self.automatic_tactics or num_tokens <= GEMV_MAX_BATCH_SIZE
 
-    def _paired_block_ms(self, num_tokens, from_logits):
-        if not from_logits or not num_tokens:
-            return ()
-        if num_tokens <= 8 and num_tokens * self.top_k <= 64:
-            return (8, 64, 128)
-        return (64, 128)
-
-    def validate_tactic(self, inputs, tactic, profile=None):
-        if tactic == -1:
-            return True
-        t = tactic if isinstance(tactic, ColonelsTactic) else ColonelsTactic(*tactic)
-        if not t.is_paired:
-            return True
-        m = inputs[1].shape[0] if profile is None else profile.get_opt_shapes()[1][0]
-        return t.block_m in self._paired_block_ms(m, inputs[2].dtype != torch.int32)
-
-    validate_tactic_for_profile = validate_tactic
-
-    def _candidate_tactics(self, num_tokens, hidden_size, from_logits):
+    def _candidate_tactics(self, num_tokens, hidden_size):
         allow_gemv = self._allows_gemv(num_tokens)
-        paired_block_ms = self._paired_block_ms(num_tokens, from_logits)
         return (
             t
             for t in self.tactics
             if (allow_gemv or t.variant != "bf16_gemv")
-            and (not t.is_paired or t.block_m in paired_block_ms)
             and t.supports_shape(
                 hidden_size,
                 self.config.experts.intermediate_size,
@@ -515,7 +488,7 @@ class ColonelsRunner(MoERunner):
         if key not in self._valid:
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError("Warm Colonels before CUDA graph capture")
-            candidates = list(self._candidate_tactics(*key))
+            candidates = list(self._candidate_tactics(*inputs[1].shape))
             if key[0]:
                 self.runtime.precompile_kernels(candidates, self.kind, self.arch)
             self._valid[key] = [
@@ -541,8 +514,7 @@ class ColonelsRunner(MoERunner):
                 if num_tokens
                 else 0
             )
-            from_logits = inputs[2].dtype != torch.int32
-            key = (bucket, hidden_size, self._paired_block_ms(num_tokens, from_logits))
+            key = (bucket, hidden_size, inputs[2].dtype != torch.int32)
             cached = self._default_tactics.get(key)
             if cached is not None:
                 if self._run(inputs, cached):
@@ -550,9 +522,7 @@ class ColonelsRunner(MoERunner):
                 del self._default_tactics[key]
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError("Warm Colonels before CUDA graph capture")
-            for candidate in self._candidate_tactics(
-                num_tokens, hidden_size, from_logits
-            ):
+            for candidate in self._candidate_tactics(num_tokens, hidden_size):
                 if candidate != cached and self._run(inputs, candidate):
                     self._default_tactics[key] = candidate
                     return inputs[0]

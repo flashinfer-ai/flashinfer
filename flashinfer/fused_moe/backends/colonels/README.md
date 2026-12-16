@@ -124,20 +124,19 @@ On SM103 the persistent SMEM and GMEM kernels support 8-token tiles and
 select the producer warp count from the tile geometry.
 Regenerate saved tactics after upgrading from the older catalogue.
 
-For SM103 BF16 SwiGLU routed from logits, the autotuner also profiles adaptive
-SMEM tactics with two CTAs per cluster. They require a per-rank intermediate
-size of at least 512 divisible by 128. BM8 additionally requires 1–8 tokens
-and at most 64 routes. BM64 and BM128 support larger batches. The runner
-launches the selected tactic unchanged.
+On SM103 BF16, the autotuner considers two-CTA SMEM tactics (PAIR) at every
+batch size for both logits and precomputed routes. They require a per-rank
+intermediate size of at least 512 divisible by 128. The table lists pipeline
+stages for each activation family. Non-gated BM128/BN256 exceeds shared memory.
 
-| Block M | Stages at BN128 | Stages at BN256 | Output reduction |
-| ---: | ---: | ---: | --- |
-| 8 | 6 | 6 | Bulk |
-| 64 | 4 | 4 | Direct |
-| 128 | 3 | 2 | Direct |
+| Block M | SwiGLU BN128 | SwiGLU BN256 | Non-gated BN128 | Non-gated BN256 | Output reduction |
+| ---: | ---: | ---: | ---: | ---: | --- |
+| 8 | 6 | 6 | 6 | 6 | Bulk |
+| 64 | 4 | 4 | 4 | 2 | Direct |
+| 128 | 3 | 2 | 2 | — | Direct |
 
-On each launch or graph replay, an adaptive tactic reads the padded row count. If two
-CTAs per tile fit in one wave, they split the gate and up projection, exchange
+On each launch or graph replay, PAIR reads the padded row count. If two
+CTAs per tile fit in one wave, they split the first projection, exchange
 the activated halves in cluster shared memory and compute alternating output
 columns in groups of 256. Otherwise each CTA handles a full tile. Both paths
 use a static grid and the same split-K count, with no extra global workspace.
