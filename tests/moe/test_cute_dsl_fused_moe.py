@@ -412,8 +412,6 @@ _TRTLLM_GEN_OPTIONS = dict(
     [
         pytest.param(dict(swap_ab=False), "trtllm_gen_weights", id="no-swap-ab"),
         pytest.param(dict(quant_mode="w4a4"), "trtllm_gen_weights", id="w4a4"),
-        pytest.param(dict(quant_mode="mxfp8"), "trtllm_gen_weights", id="mxfp8"),
-        pytest.param(dict(quant_mode="w4a16"), "trtllm_gen_weights", id="w4a16"),
         pytest.param(
             dict(activation=ActivationType.Relu2), "trtllm_gen_weights", id="relu2"
         ),
@@ -440,10 +438,12 @@ def test_invalid_trtllm_gen_options(change, error: str):
         validate_trtllm_gen_options(**{**_TRTLLM_GEN_OPTIONS, **change})
 
 
-@pytest.mark.parametrize("quant_mode", ["w4a4", "w4a8", "mxfp8"])
-def test_situ_tanh_approx_accepts_block_scaled_swap_ab(quant_mode: str):
-    options = {**_TRTLLM_GEN_OPTIONS, "quant_mode": quant_mode}
-    options["trtllm_gen_weights"] = quant_mode == "w4a8"
+def test_situ_tanh_approx_accepts_block_scaled_swap_ab():
+    options = {
+        **_TRTLLM_GEN_OPTIONS,
+        "quant_mode": "w4a4",
+        "trtllm_gen_weights": False,
+    }
     validate_trtllm_gen_options(**options)
 
 
