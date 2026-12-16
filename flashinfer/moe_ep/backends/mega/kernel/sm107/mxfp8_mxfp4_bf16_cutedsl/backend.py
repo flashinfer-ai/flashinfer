@@ -53,10 +53,8 @@ class Sm107Mxfp8Mxfp4MegaKernelBackend(Sm107Mxfp8BlockScaledMegaKernelBackend):
             and config.kernel_variant == "inference"
             and self.ep_world_size > 1
             and config.activation == "swiglu"
-            and config.combine_dtype == "bf16"
             and not config.batch_invariant
             and not config.combine_dedup
-            and not config.in_kernel_fc2_reduce
             and config.epilogue_warpgroups == 1
             and config.token_back_mode == "epi_warps"
             and config.token_in_flag_batch == 1
@@ -69,12 +67,15 @@ class Sm107Mxfp8Mxfp4MegaKernelBackend(Sm107Mxfp8BlockScaledMegaKernelBackend):
         ):
             from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import default_knobs
 
-            return default_knobs(
+            knobs = default_knobs(
                 fleet_params.max_tokens_per_rank,
                 quant_kind=config.kind,
                 kernel_variant=config.kernel_variant,
                 combine_dtype=config.combine_dtype,
             )
+            # The schedule selects separate reduction; keep the configured choice.
+            knobs["reduce_topk_in_kernel"] = config.in_kernel_fc2_reduce
+            return knobs
         return manual_defaults | overrides
 
     def preprocess_weights(self, weights, fleet_params):

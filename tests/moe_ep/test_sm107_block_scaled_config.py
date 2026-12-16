@@ -70,12 +70,18 @@ def _config(config_cls, **overrides):
     return config_cls(intermediate_size=1024, top_k=4, **overrides)
 
 
-_CAPACITY_SCHEDULE_CONFIGS = (
-    (Sm107_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig, 128, "bf16", False),
-    (Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig, 256, "bf16", False),
-    (Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig, 256, "bf16", True),
-    (Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig, 256, "nvfp4", False),
-    (Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig, 256, "mxfp8", False),
+_CAPACITY_SCHEDULE_CONFIGS = tuple(
+    (config_cls, tile_k, combine_dtype, in_kernel_reduce)
+    for config_cls, tile_k in (
+        (Sm107_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig, 128),
+        (Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig, 256),
+    )
+    for combine_dtype, in_kernel_reduce in (
+        ("bf16", False),
+        ("bf16", True),
+        ("nvfp4", False),
+        ("mxfp8", False),
+    )
 )
 
 
@@ -137,10 +143,6 @@ def test_inference_defaults_match_cache_miss(
             {"knobs": {"epi_flag_batches": (2, 4)}},
             {"batch_invariant": True},
         )
-    ]
-    + [
-        (Sm107_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig, {"combine_dtype": "nvfp4"}),
-        (Sm107_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig, {"in_kernel_fc2_reduce": True}),
     ],
 )
 def test_inference_preserves_manual_defaults(config_cls, overrides):

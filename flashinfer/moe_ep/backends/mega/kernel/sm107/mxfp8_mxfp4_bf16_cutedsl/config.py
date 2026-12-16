@@ -26,8 +26,9 @@ class Sm107_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig:
     It uses E8M0 scales per 32 values and 16-row gate/up stripes. SwiGLU is the default;
     SiTU requires both positive, finite beta parameters.
 
-    Distributed SwiGLU inference with BF16 combine uses a capacity-based
-    schedule when launch controls are omitted. An explicit schedule, work
+    Distributed SwiGLU inference with BF16 or quantized combine uses a
+    capacity-based schedule when launch controls are omitted, with separate
+    or in-kernel top-k reduction as configured. An explicit schedule, work
     assignment, bulk FC2 setting, epilogue flags, or fixed knob dictionary
     keeps the manual defaults for the remaining controls.
     """
