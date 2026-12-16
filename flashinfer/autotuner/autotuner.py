@@ -5930,6 +5930,9 @@ class AutoTuner:
                         configs[file_key].append(self._file_config_selections[file_key])
 
             num_previous = len(configs)
+            # Keys that were loaded before the overlay below; aliases inserted
+            # by earlier iterations of the loop must not count as loaded.
+            loaded_file_keys = frozenset(configs)
 
             # Overlay in-memory profiling results: unsaved results take priority
             # over loaded configs; already-saved results fill missing keys without
@@ -5944,7 +5947,10 @@ class AutoTuner:
                     cache_key.custom_op, cache_key.runner_class_name, tactic
                 ):
                     continue
-                if file_key not in unsaved_tuned_file_keys and file_key in configs:
+                if (
+                    file_key not in unsaved_tuned_file_keys
+                    and file_key in loaded_file_keys
+                ):
                     continue
 
                 # Store runner class name (not positional index) for robustness

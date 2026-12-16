@@ -788,6 +788,21 @@ class TestSaveKeepsAnotherWritersEntry:
             self._key("op2", runner): 5,
         }
 
+    @pytest.mark.cpu_only
+    def test_repeated_save_keeps_profiling_alias_precedence(self, tmp_path):
+        """Two runtime keys that share a file_key (different runner_hash) pick
+        the same winner on every save: the later alias, as on the first save."""
+        path = str(tmp_path / "cache.json")
+        tuner = self._process()
+        first, second = FakeRunnerA(value=1), FakeRunnerA(value=2)
+        assert hash(first) != hash(second)
+        _populate_cache(tuner, first, "op1", self.PROFILE, 1)
+        _populate_cache(tuner, second, "op1", self.PROFILE, 2)
+        assert self._key("op1", first) == self._key("op1", second)
+        for _ in range(3):
+            tuner.save_configs(path)
+            assert self._saved(path) == {self._key("op1", first): 2}
+
 
 # ---------------------------------------------------------------------------
 # Tests: file cache key collision (reproduces GitHub issue #3363)
