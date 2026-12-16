@@ -651,7 +651,7 @@ def test_shared_expert_runs_live_rows_only(launch, monkeypatch):
             quantize_input=True,
         ),
     )
-    sentinel = 12345.0
+    sentinel = 4096.0  # exact in BF16
     failures = []
     try:
         for step, rows in enumerate((733, 17, 300, 1)):
