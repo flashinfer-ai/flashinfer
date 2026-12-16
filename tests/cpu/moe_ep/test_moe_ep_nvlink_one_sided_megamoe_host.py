@@ -612,6 +612,15 @@ def test_sm107_backend(dist_not_initialized, monkeypatch):
         assert named == hint, fields
 
 
+@pytest.mark.parametrize("config", [Config, RubinConfig])
+def test_reject_compile_token_bucket(config):
+    backend = create_mega_kernel(config(intermediate_size=INTERMEDIATE, top_k=TOPK))
+    workspace = SimpleNamespace(config=_fleet(64))
+    backend.set_compile_tokens_per_rank(workspace, None)
+    with pytest.raises(NotImplementedError, match="compile token buckets"):
+        backend.set_compile_tokens_per_rank(workspace, 32)
+
+
 def test_capture_requires_compiled_workspace():
     """The capture guard runs before staging, so nothing is recorded on failure."""
     backend = create_mega_kernel(_config())

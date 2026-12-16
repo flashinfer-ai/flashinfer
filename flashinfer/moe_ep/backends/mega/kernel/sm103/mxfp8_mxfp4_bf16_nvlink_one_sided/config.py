@@ -56,13 +56,11 @@ class Sm103_Mxfp8_Mxfp4_Bf16_NVLinkOneSided_MegaMoeConfig:
     12 MiB bound admits. Each runs the protocols ``sync_protocol`` gives its
     own capacity, with that capacity's schedule (group size, lazy claims), and
     the tactics of one protocol share that protocol's region of the
-    workspace. A call runs the first tactic whose capacity reaches its largest
-    token count over the EP ranks, ``MoEEpTensors.runtime_max_tokens_per_rank``
-    (or ``compile_tokens_per_rank`` of ``MoEEpMegaLayer.stage_inputs``), so
-    under ``"auto"`` every call runs the protocols the bound gives that count;
-    a call without the count runs the capacity's own tactic and exchanges rows
-    for the whole capacity. The count must be the same on every EP rank, call
-    after call, as the whole engine configuration must.
+    workspace. Both ``forward()`` and ``stage_inputs()`` select the first tactic
+    whose capacity covers ``MoEEpTensors.runtime_max_tokens_per_rank``. All EP
+    ranks must supply the same bound for each call. Under ``"auto"`` this
+    selects the protocols for that bound. Omitting the bound selects the
+    workspace capacity's tactic and exchanges rows for the whole capacity.
     The Sentinel dispatch stages a rank's whole top-k plane in one CTA's shared
     memory, which holds about 29,000 routes (``max_tokens_per_rank * top_k``:
     4834 tokens per rank at top-6 over 48 local experts, 1812 at top-16 over

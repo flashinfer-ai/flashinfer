@@ -2938,8 +2938,8 @@ def test_runtime_tactic_sequence(request):
     Every call draws its largest count over the ranks from ``TACTIC_MAXIMA``,
     the same on every rank, and each rank its own count up to it; each output
     matches, bit for bit, a layer of capacity equal to that call's largest count.
-    Every third call names its count through ``compile_tokens_per_rank`` of
-    ``stage_inputs`` instead of ``runtime_max_tokens_per_rank``.
+    Every third call uses explicit staging. Both paths take the bound from
+    ``MoEEpTensors.runtime_max_tokens_per_rank``.
     """
     import random
 
@@ -2969,15 +2969,12 @@ def test_runtime_tactic_sequence(request):
             if step % 3 != 2:
                 _check_against_fresh(layer, fresh, runtime_max, batch, group, label)
                 continue
-            layer.stage_inputs(
-                _tensors(batch, quantize_input=False),
-                compile_tokens_per_rank=runtime_max,
-            )
+            layer.stage_inputs(_runtime_tensors(batch, runtime_max))
             y = layer.compute_staged(output=None)[: batch.count].clone()
             _assert_all_ranks(
                 _bitwise(y, fresh.forward(runtime_max, batch)),
                 group,
-                f"{label} (compile_tokens_per_rank): the output differs from a layer "
+                f"{label} (stage_inputs): the output differs from a layer "
                 f"of capacity {runtime_max}",
             )
     finally:

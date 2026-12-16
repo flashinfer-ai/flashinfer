@@ -1674,9 +1674,6 @@ class BlockScaledSymmBuffer:
             ]
         ] = None
         self._staged_tokens: Optional[int] = None
-        # The next call's largest token count over the EP ranks where the
-        # caller names one apart from its tensors (``compile_tokens_per_rank``).
-        self.compile_tokens_per_rank: Optional[int] = None
         self._selected = self._tactics[-1]
         self._selected_max_tokens: Optional[int] = None
         self._launched = self._tactics[-1]

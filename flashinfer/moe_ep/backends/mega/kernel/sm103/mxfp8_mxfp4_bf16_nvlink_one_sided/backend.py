@@ -1,10 +1,9 @@
 """SM100 / SM103 NVLinkOneSided MegaMoE: MXFP8 activations, MXFP4 weights.
 
 Wraps ``flashinfer.moe_ep.kernels.flashinfer.mxfp8_mxfp4_nvlink_one_sided``. The
-workspace capacity, ``FleetParams.max_tokens_per_rank``, sizes the memory; each
-call's tactic follows its largest token count over the EP ranks,
-``MoEEpTensors.runtime_max_tokens_per_rank`` (or ``compile_tokens_per_rank`` of
-``MoEEpMegaLayer.stage_inputs``). A workspace holds one tactic per capacity of
+workspace capacity, ``FleetParams.max_tokens_per_rank``, sizes the memory.
+Each call selects its tactic from ``MoEEpTensors.runtime_max_tokens_per_rank``,
+the largest token count across EP ranks. A workspace holds one tactic per capacity of
 ``tactic_capacities``, whose engine configuration ``nvlink_one_sided_tiling``
 picks from that capacity, the EP size, the routing shape and ``sync_protocol``,
 with ``knobs`` overriding any of those fields but the protocols; a call runs the
@@ -373,25 +372,6 @@ class Sm103Mxfp8Mxfp4NVLinkOneSidedMegaKernelBackend(MegaKernelBackend):
             quantize_input=quantize_input,
         )
 
-    def set_compile_tokens_per_rank(
-        self,
-        workspace: Any,
-        compile_tokens_per_rank: int | None,
-    ) -> None:
-        """Take the next call's largest token count over the EP ranks from ``compile_tokens_per_rank``.
-
-        ``MoEEpMegaLayer`` sets it on every call (``None`` on ``forward``); a
-        call without it takes ``MoEEpTensors.runtime_max_tokens_per_rank``.
-        """
-        if compile_tokens_per_rank is not None and not (
-            0 <= int(compile_tokens_per_rank) <= workspace.config.max_tokens_per_rank
-        ):
-            raise MoEEpConfigError(
-                f"compile_tokens_per_rank={compile_tokens_per_rank} must be in "
-                f"[0, {workspace.config.max_tokens_per_rank}] (the workspace capacity)"
-            )
-        workspace.compile_tokens_per_rank = compile_tokens_per_rank
-
     def staging_buffers(
         self,
         workspace: Any,
@@ -487,16 +467,13 @@ class Sm103Mxfp8Mxfp4NVLinkOneSidedMegaKernelBackend(MegaKernelBackend):
     ) -> None:
         """Select the call's tactic from its largest token count over the EP ranks, then stage.
 
-        The count is ``compile_tokens_per_rank`` where the layer set one, else
-        ``t.runtime_max_tokens_per_rank``; ``None`` runs the workspace
-        capacity's tactic. It must be the same on every EP rank, at least this
-        rank's token count and at most the capacity. When ``t`` was obtained from
+        ``t.runtime_max_tokens_per_rank`` must be the same on every EP rank,
+        at least this rank's token count and at most the workspace capacity.
+        ``None`` selects the capacity's tactic. When ``t`` was obtained from
         ``staging_buffers()`` for ``workspace``, skips the staging launch after
         verifying the buffer views remain intact.
         """
-        bound = getattr(workspace, "compile_tokens_per_rank", None)
-        if bound is None:
-            bound = t.runtime_max_tokens_per_rank
+        bound = t.runtime_max_tokens_per_rank
         if bound is not None and not (
             t.num_tokens <= int(bound) <= workspace.config.max_tokens_per_rank
         ):

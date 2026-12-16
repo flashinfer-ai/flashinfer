@@ -117,12 +117,11 @@ class MoEEpMegaLayer(nn.Module):
     across replays (standard graph practice). Lazy compile/alloc/autotune
     paths raise if they would fire mid-capture instead of corrupting it.
 
-    Per-call engines: a backend may pick each call's engine from the call's
-    largest token count over the EP ranks, ``MoEEpTensors.
-    runtime_max_tokens_per_rank`` (or ``compile_tokens_per_rank`` of
-    :meth:`stage_inputs`), within the workspace's capacity. Every EP rank then
-    passes the same value for a call, call after call in the same order, as
-    for any collective; a captured graph keeps the engine of its capture.
+    NVLinkOneSided MegaMoE selects the engine for both :meth:`forward` and
+    :meth:`stage_inputs` from ``MoEEpTensors.runtime_max_tokens_per_rank``.
+    Pass the same bound on every EP rank for each call, or omit it on all
+    ranks to use the workspace capacity. A captured graph keeps the engine
+    selected at capture time.
     """
 
     def __init__(
@@ -1115,9 +1114,11 @@ class MoEEpMegaLayer(nn.Module):
     ) -> None:
         """Validate and stage one invocation without launching the kernel.
 
-        ``compile_tokens_per_rank`` selects a collective graph/kernel bucket
-        without changing the selected workspace capacity. Every EP rank must
-        use the same bucket for an invocation.
+        On backends that support it, ``compile_tokens_per_rank`` selects a
+        collective graph/kernel bucket without changing workspace capacity.
+        NVLinkOneSided MegaMoE only accepts the bound through
+        ``t.runtime_max_tokens_per_rank``. Every EP rank must use the same
+        bound for an invocation.
         """
 
         (
