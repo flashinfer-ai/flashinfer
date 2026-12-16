@@ -22,12 +22,12 @@ kernel file as it stood right before the fold, with the device helpers already
 shared through ``cake_kda_device.cuh``.
 """
 
-import pytest
-
 import hashlib
 import json
 import re
 from pathlib import Path
+
+import pytest
 
 from flashinfer.jit import cake_kda_tf32
 

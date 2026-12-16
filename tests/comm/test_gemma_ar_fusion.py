@@ -13,14 +13,16 @@ Tolerance is tighter than the big test (atol=2e-2 bf16) so a Gemma-specific
 regression that the loose 8e-1 check would miss still trips this one.
 """
 
-import pytest
+import sys
+from pathlib import Path
 
 # Direct script execution puts tests/comm, rather than the checkout, on sys.path.
 if not __package__:
-    import sys
-    from pathlib import Path
-
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+import pytest
+import torch
+import torch.distributed as dist
 
 from tests.comm.test_helpers.distributed import (
     file_rendezvous,
@@ -28,9 +30,6 @@ from tests.comm.test_helpers.distributed import (
     run_processes,
 )
 from tests.comm.test_helpers.rmsnorm import rms_norm_reference
-import torch
-import torch.distributed as dist
-
 import flashinfer.comm as comm
 from flashinfer.comm.mnnvl import TorchDistBackend
 from flashinfer.norm import gemma_fused_add_rmsnorm

@@ -1,5 +1,3 @@
-import pytest
-
 import json
 import os
 import shutil
@@ -7,6 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 
 REPO_ROOT = Path(__file__).parents[3]
 ARTIFACT_SCRIPT = (
