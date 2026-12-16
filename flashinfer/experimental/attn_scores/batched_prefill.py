@@ -58,14 +58,12 @@ class _PackedPlan(_CapacitySelectiveTopKPlan):
         if not self._align_blocks:
             return
         if self._aligned_keys is None:
-            if self._qkv_dtype != "mxfp4":
-                raise ValueError("candidate block alignment requires MXFP4 keys")
             padded = (
                 (self._num_keys + 7 * self._capacity.max_batch_size + 255) // 256 * 256
             )
             if padded >= 2**31:
                 raise ValueError("aligned candidate-block pool exceeds int32 indexing")
-            self._aligned_keys = keys.new_zeros((padded, 64))
+            self._aligned_keys = keys.new_zeros((padded, keys.shape[1]))
             self._aligned_scales = self._scales.new_zeros((padded, 4))
         args = tuple(
             from_dlpack(t)
@@ -99,7 +97,8 @@ class _PackedPlan(_CapacitySelectiveTopKPlan):
                     state.device,
                     AlignBlockKeys(
                         min(self._num_keys, self._capacity.max_context_length),
-                        bool(self._candidate_capacity),
+                        row_bytes=keys.shape[1] * keys.element_size(),
+                        direct=bool(self._candidate_capacity),
                     ),
                     args,
                     stream,

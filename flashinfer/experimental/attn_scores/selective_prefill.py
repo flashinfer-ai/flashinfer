@@ -22,7 +22,7 @@ _MAX_POOLED_KEYS = 1024 * 1024
 
 
 class _SelectiveStepInputs(_CapacityStepInputs):
-    """Stage MXFP4 scales with the same cross-alias checks as Q and weights."""
+    """Stage block scales with the same cross-alias checks as Q and weights."""
 
     def input_buffers(self):
         result = super().input_buffers()
@@ -214,11 +214,11 @@ class _CapacitySelectiveTopKPlan:
         if candidate_capacity and not (
             model_config == "DS-V4.1-Flash"
             and compression_ratio == 1
-            and qkv_dtype == "mxfp4"
+            and qkv_dtype in ("mxfp4", "mxfp8")
             and not publish_candidate_blocks
         ):
             raise ValueError(
-                "candidate consumption requires DS-V4.1-Flash MXFP4, ratio 1, without publication"
+                "candidate consumption requires DS-V4.1-Flash MXFP4 or MXFP8, ratio 1, without publication"
             )
         self._publish_candidate_blocks = publish_candidate_blocks
         from ._topk_runtime import _validate_topk_device
@@ -625,7 +625,7 @@ class _CapacitySelectiveTopKPlan:
                     bind_stage(stage) for stage in engine.sample_bounds
                 )
             engine._candidate_inputs = dict(
-                engine._candidate_inputs, k=keys, k_scale=scales
+                engine._candidate_inputs, k=keys.view(torch.uint8), k_scale=scales
             )
 
         return engine

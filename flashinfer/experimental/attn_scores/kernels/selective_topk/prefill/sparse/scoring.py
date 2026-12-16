@@ -11,7 +11,7 @@
 # Portions derived from DeepGEMM, Copyright (c) 2025 DeepSeek.
 # See flashinfer/experimental/deepgemm_fp8_gemm/DEEPGEMM_NOTICE.txt for the MIT license.
 # Include that notice when redistributing this module.
-"""Warp-specialized MXFP4 scoring over per-query blocks of eight keys."""
+"""Warp-specialized MXFP4 and MXFP8 scoring over per-query blocks of eight keys."""
 
 import cutlass
 import cutlass.cute as cute
@@ -134,6 +134,35 @@ def mma(taddr, a, b, sa, sb):
             cutlass.Uint32(0x488804A0),
         ),
     )
+
+
+@cute.jit
+def mma_mxfp8(taddr, a, b, sa, sb):
+    # SW128, K-major, 1024-byte stride between groups of eight rows.
+    ad = cutlass.Uint64((cutlass.Uint32(a) >> 4) & 0x3FFF) | cutlass.Uint64(
+        0x4000404000000000
+    )
+    bd = cutlass.Uint64((cutlass.Uint32(b) >> 4) & 0x3FFF) | cutlass.Uint64(
+        0x4000404000000000
+    )
+    # M128 N32 K32, E4M3 x E4M3. Each step selects the corresponding
+    # UE8M0 byte of both scale words (A bits 29:30, B bits 4:5).
+    for step in cutlass.range_constexpr(4):
+        instruction(
+            "{ .reg .pred p; setp.ne.u32 p, $6, 0; "
+            "tcgen05.mma.cta_group::1.kind::mxf8f6f4.block_scale "
+            "[$0], $1, $2, $3, [$4], [$5], p; }",
+            "r,l,l,r,r,r,r,~{memory}",
+            (
+                cutlass.Int32(taddr),
+                ad + step * 2,
+                bd + step * 2,
+                cutlass.Uint32(0x08880000 | (step << 29) | (step << 4)),
+                cutlass.Int32(sa),
+                cutlass.Int32(sb),
+                cutlass.Int32(step),
+            ),
+        )
 
 
 # Keep the four native-BF16 FMA chains in registers across the two TMEM loads.
@@ -308,7 +337,11 @@ def publish_typed(ptr, count_ptr, score, threshold, col, length):
 class SparseScore:
     """Persistent sampling, candidate filtering and failed-row scoring."""
 
-    def __init__(self, sms, pdl=True, stage=2, math_mode=None, weight_bytes=2):
+    def __init__(
+        self, sms, pdl=True, stage=2, math_mode=None, weight_bytes=2, row_bytes=64
+    ):
+        self.row_bytes = row_bytes
+        self.sw_mask = row_bytes // 16 - 1
         self.typed = math_mode is not None
         self.weight_bytes = weight_bytes
         self.reduce_code = (
@@ -324,7 +357,9 @@ class SparseScore:
         self.pdl = pdl
         self.stage = stage
         self.groups = {1: 2, 2: 4, 4: 5}[stage]
-        self.stages = {1: 3, 2: 3, 4: 5}[stage]
+        # MXFP8 doubles K traffic per stage. Keep the ring within the
+        # per-CTA shared memory budget, including on recovery.
+        self.stages = {1: 3, 2: 3, 4: 2 if row_bytes == 128 else 5}[stage]
         self.math_warps = 4 * self.groups
         self.threads = ((self.math_warps + 3 + self.groups + 3) // 4) * 128
         self.acc_stride = 32
@@ -337,7 +372,7 @@ class SparseScore:
         self.other_regs = 48 if stage == 4 else 24
         if self.typed:
             self.math_regs = 80
-        self.k_stride = self.groups * 8192
+        self.k_stride = self.groups * 128 * row_bytes
         self.s_stride = self.groups * 512
         self.sfq_offset = 8192 + self.stages * self.k_stride
         self.sfk_offset = self.sfq_offset + 1024
@@ -399,7 +434,9 @@ class SparseScore:
             smem=self.smem_bytes,
             stream=stream,
             use_pdl=self.pdl,
-            min_blocks_per_mp=1 if self.typed else {1: 3, 2: 2, 4: 1}[self.stage],
+            min_blocks_per_mp=1
+            if self.typed or self.row_bytes == 128
+            else {1: 3, 2: 2, 4: 1}[self.stage],
         )
 
     @cute.kernel
@@ -732,13 +769,13 @@ class SparseScore:
                         + cutlass.Uint64(row) * (32 * self.weight_bytes)
                         + lane * 16,
                     )
-                for j in cutlass.range_constexpr(4):
+                for j in cutlass.range_constexpr(self.row_bytes // 16):
                     chunk = lane + j * 32
-                    sw = (chunk & ~3) | ((chunk & 3) ^ ((chunk >> 3) & 3))
+                    sw = chunk ^ ((chunk >> 3) & self.sw_mask)
                     copy16(
                         qaddr + qi * 4096 + sw * 16,
                         cutlass.Uint64(q.iterator.toint())
-                        + cutlass.Uint64(row) * 2048
+                        + cutlass.Uint64(row) * (32 * self.row_bytes)
                         + chunk * 16,
                     )
                 instruction("fence.proxy.async.shared::cta;", "~{memory}")
@@ -750,10 +787,10 @@ class SparseScore:
                     key_offset = key_offsets[owner] if length > 0 else cutlass.Int32(0)
                 for split in cutlass.range(ns):
                     wait(kvempty + ki * 8, kp)
-                    nb = min(
-                        self.groups * 16,
-                        cute.ceil_div(length, 8) - (split + begin) * self.groups * 16,
-                    )
+                    # K1 always runs two splits. With 31 live blocks the
+                    # second would signal -1, the gather warps' exit marker.
+                    remaining = cute.ceil_div(length, 8) - (split + begin) * self.groups * 16
+                    nb = max(0, min(self.groups * 16, remaining))
                     if lane == 0:
                         store_shared(hdr + ki * 16 + 4, nb)
                         if cutlass.const_expr(request_kv is not None):
@@ -897,13 +934,15 @@ class SparseScore:
                                 instruction(
                                     "tcgen05.fence::after_thread_sync;", "~{memory}"
                                 )
-                                mma(
-                                    ta + j * self.acc_stride,
-                                    kaddr + ki * self.k_stride + j * 8192,
-                                    qaddr + qi * 4096,
-                                    ta + self.sfk_tmem + ki * self.groups * 4 + j * 4,
-                                    ta + self.sfq_tmem + qi * 4,
-                                )
+                                accum = ta + j * self.acc_stride
+                                a = kaddr + ki * self.k_stride + j * 128 * self.row_bytes
+                                b = qaddr + qi * 4096
+                                sa = ta + self.sfk_tmem + ki * self.groups * 4 + j * 4
+                                sb = ta + self.sfq_tmem + qi * 4
+                                if cutlass.const_expr(self.row_bytes == 128):
+                                    mma_mxfp8(accum, a, b, sa, sb)
+                                else:
+                                    mma(accum, a, b, sa, sb)
                                 commit(tfull + j * 8)
                             commit(kvempty + ki * 8)
                             tp = tp ^ 1
@@ -967,17 +1006,18 @@ class SparseScore:
                             for pair in cutlass.range_constexpr(0, 16, 4):
                                 bo = pair + lane // 8
                                 key = cute.arch.shuffle_sync(physical, bo)
-                                for cb in cutlass.range_constexpr(0, 32, 8):
+                                for cb in cutlass.range_constexpr(
+                                    0, self.row_bytes // 2, 8
+                                ):
                                     chunk = cb + lane % 8
-                                    sw = (chunk & ~3) | (
-                                        (chunk & 3) ^ ((chunk >> 3) & 3)
-                                    )
+                                    sw = chunk ^ ((chunk >> 3) & self.sw_mask)
                                     copy16(
                                         kaddr
                                         + ki * self.k_stride
-                                        + ((cw * 16 + bo) * 32 + sw) * 16,
+                                        + (cw * 16 + bo) * (8 * self.row_bytes)
+                                        + sw * 16,
                                         key_base
-                                        + cutlass.Uint64(key) * 64
+                                        + cutlass.Uint64(key) * self.row_bytes
                                         + chunk * 16,
                                     )
                             async_arrive(kvfull + ki * 8)
