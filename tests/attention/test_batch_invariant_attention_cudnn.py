@@ -2127,6 +2127,108 @@ def test_auto_fast_decode_replan_keeps_the_d256_token_head_class(real_routing):
     _assert_same(ref, _rows(tail, out, lse), "fast replan")
 
 
+@pytest.mark.parametrize("bad", ["rank2_indices", "rank2_host_indptr"])
+def test_malformed_page_table_replan_keeps_the_captured_plan(bad, real_routing):
+    """A replan of a captured decode wrapper with malformed page-table metadata (rank-2 kv_indices, a rank-2 host
+    kv_indptr override) over a new batch is refused before anything the captured launch reads is written: the next
+    replay has the last good plan's bits."""
+    d, dtype, B = 128, torch.bfloat16, 3
+    cache, perm, q = _graph_pool(d, dtype, B)
+    i32 = dict(dtype=torch.int32, device="cuda")
+    w = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+        _ws(),
+        "NHD",
+        use_cuda_graph=True,
+        paged_kv_indptr_buffer=torch.zeros(B + 1, **i32),
+        paged_kv_indices_buffer=torch.zeros(_GRAPH_POOL, **i32),
+        paged_kv_last_page_len_buffer=torch.zeros(B, **i32),
+        backend="auto",
+        batch_invariant=True,
+    )
+    w.plan(
+        *_graph_tables([300, 40, 129], perm),
+        H_Q,
+        H_KV,
+        d,
+        _GRAPH_PAGE,
+        q_data_type=dtype,
+    )
+    out = torch.empty_like(q)
+    graph = _capture(lambda: w.run(q, cache, out=out))
+    graph.replay()
+    torch.cuda.synchronize()
+    good = out.clone()
+    indptr, idx, last = _graph_tables([3000, 1500, 700], perm.roll(5))
+    with pytest.raises((BatchInvariantUnsupportedError, ValueError, RuntimeError)):
+        if bad == "rank2_indices":
+            w.plan(
+                indptr,
+                idx.view(-1, 1),
+                last,
+                H_Q,
+                H_KV,
+                d,
+                _GRAPH_PAGE,
+                q_data_type=dtype,
+            )
+        else:
+            flashinfer.decode.fast_decode_plan(
+                w,
+                indptr,
+                idx,
+                last,
+                H_Q,
+                H_KV,
+                d,
+                _GRAPH_PAGE,
+                q_data_type=dtype,
+                global_override_indptr_cpu=indptr.cpu().view(-1, 1),
+            )
+    out.fill_(3.0)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(out.view(torch.int16), good.view(torch.int16))
+
+
+def test_negative_ragged_kv_offset_is_refused():
+    """A ragged kv_indptr with a negative offset (whose spans are non-negative) is refused at plan()."""
+    i32 = dict(dtype=torch.int32, device="cuda")
+    w = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(
+        _ws(), "NHD", backend="auto", batch_invariant=True
+    )
+    with pytest.raises(BatchInvariantUnsupportedError, match="negative"):
+        w.plan(
+            torch.tensor([0, 2], **i32),
+            torch.tensor([-1, 1], **i32),
+            num_qo_heads=H_Q,
+            num_kv_heads=H_KV,
+            head_dim_qk=128,
+            causal=True,
+            q_data_type=torch.bfloat16,
+        )
+
+
+def test_auto_fast_replan_refuses_a_class_switch(real_routing):
+    """SM100 / SM103 under ``auto``: a fast replan (fast_decode_plan) that would move a D256 layer to the other class (a
+    window where the last plan had none) is refused instead of running the last plan's class."""
+    _skip_unless_auto_fallback()
+    d, dtype = 256, torch.bfloat16
+    cache, perm, q = _graph_pool(d, dtype, 3)
+    w = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+        _ws(), "NHD", backend="auto", batch_invariant=True
+    )
+    args = (*_graph_tables([300, 40, 129], perm), H_Q, H_KV, d, _GRAPH_PAGE)
+    w.plan(*args, q_data_type=dtype)
+    assert isinstance(
+        w._batch_invariant.delegate, cudnn_class.CudnnBatchInvariantAttention
+    )
+    with pytest.raises(BatchInvariantUnsupportedError, match="fast replan"):
+        flashinfer.decode.fast_decode_plan(w, *args, window_left=300, q_data_type=dtype)
+    assert isinstance(
+        w._batch_invariant.delegate, cudnn_class.CudnnBatchInvariantAttention
+    )
+
+
 def _fe_forward(req, d, dtype):
     """cuDNN-FE's dense forward graph under the BATCH_INVARIANT note for one request (causal, bottom-right): O [1, H, S, D]
     and natural-log Stats [1, H, S, 1] -- the training forward of the class."""

@@ -767,17 +767,17 @@ class CudnnBatchInvariantAttention:
         masked = custom_mask is not None or packed_custom_mask is not None
         if kv_fmt != "half":
             self._check_low_bit(kv_fmt, D, masked, bool(v_sf_swizzled), page_size)
-        if kv_fmt in _SCALED_FMTS and self.kind == "ragged" and self.kv_layout == "HND":
-            raise unsupported(
-                CLASS,
-                'a KV cache with scale tensors on the ragged wrapper with kv_layout "HND"',
-                'token-major ragged K / V ("NHD") for NVFP4 and per-(token, KV head) scales',
-            )
         elif v_sf_swizzled:
             raise unsupported(
                 CLASS,
                 "v_sf_swizzled=True without an NVFP4 KV cache",
                 "the V block-scale layout of an NVFP4 cache (kv_data_type uint8)",
+            )
+        if kv_fmt in _SCALED_FMTS and self.kind == "ragged" and self.kv_layout == "HND":
+            raise unsupported(
+                CLASS,
+                'a KV cache with scale tensors on the ragged wrapper with kv_layout "HND"',
+                'token-major ragged K / V ("NHD") for NVFP4 and per-(token, KV head) scales',
             )
         if masked and self.cc not in _SM100_SM103:
             raise unsupported(
@@ -837,7 +837,7 @@ class CudnnBatchInvariantAttention:
             causal = True if self._planned is None else self._planned["causal"]
         # a custom mask replaces the causal mask: it names every visible key, prefix included
         causal = bool(causal) and not masked
-        if not causal and window_left >= 0:
+        if not causal and not masked and window_left >= 0:
             raise unsupported(
                 CLASS,
                 f"window_left {window_left} with causal=False",
@@ -849,9 +849,36 @@ class CudnnBatchInvariantAttention:
                 CLASS, f"sm_scale {sm_scale}", "a positive finite sm_scale"
             )
 
+        # host metadata only, before anything is planned or written: one-dimensional page-table metadata (a host
+        # kv_indptr_host override too, of kv_indptr's length) and non-negative KV offsets
+        for name, t in (
+            ("qo_indptr", qo_indptr),
+            ("kv_indptr", kv_indptr),
+            ("kv_indptr_host", kv_indptr_host),
+            ("kv_indices", kv_indices),
+            ("kv_last_page_len", kv_last_page_len),
+        ):
+            if isinstance(t, torch.Tensor) and t.dim() != 1:
+                raise unsupported(
+                    CLASS,
+                    f"{name} of shape {tuple(t.shape)}",
+                    "one-dimensional page-table metadata",
+                )
+        if kv_indptr_host is not None and kv_indptr_host.numel() != kv_indptr.numel():
+            raise unsupported(
+                CLASS,
+                f"kv_indptr_host of {kv_indptr_host.numel()} entries with a kv_indptr of {kv_indptr.numel()}",
+                "a host copy of kv_indptr",
+            )
         kv_host = (kv_indptr_host if kv_indptr_host is not None else kv_indptr).to(
             "cpu", torch.int64
         )
+        if kv_host.numel() and int(kv_host.min()) < 0:
+            raise unsupported(
+                CLASS,
+                f"a negative kv_indptr entry ({int(kv_host.min())})",
+                "non-negative KV offsets",
+            )
         B = kv_host.numel() - 1
         max_page = -1
         if self.kind == "decode":

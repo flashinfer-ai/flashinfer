@@ -2556,6 +2556,7 @@ class AutoBatchInvariantAttention:
         )
         self._flashinfer: Optional[BatchInvariantAttention] = None
         self._planned = False
+        self._last_th = False
         self.delegate: Any = self._cudnn
 
     def _flashinfer_class(self) -> "BatchInvariantAttention":
@@ -2580,21 +2581,28 @@ class AutoBatchInvariantAttention:
         )
 
     def plan(self, **kw) -> None:
-        if kw.get("keep_format") and self._planned:
-            # fast_decode_plan keeps the last plan's KV format but names no scale mode: keep that plan's class too
-            self.delegate.plan(**kw)
-            return
         masked = (
             kw.get("custom_mask") is not None
             or kw.get("packed_custom_mask") is not None
         )
+        fast = bool(kw.get("keep_format")) and self._planned
+        # fast_decode_plan keeps the last plan's KV format but names no scale mode: the rule reads the last plan's
+        th = self._last_th if fast else kw.get("use_token_head_sf", False)
         keep = self._keeps_flashinfer(
             kw["head_dim_qk"],
             kw.get("kv_data_type"),
-            kw.get("use_token_head_sf", False),
+            th,
             masked,
             kw.get("window_left", -1),
         )
+        if fast and keep != isinstance(self.delegate, BatchInvariantAttention):
+            raise unsupported(
+                FAMILY,
+                "a fast replan (fast_decode_plan) whose window, head dim or KV format moves the layer to "
+                + ("FlashInfer's" if keep else "cuDNN's")
+                + " batch-invariant class",
+                "plan() for a layer configuration of another class",
+            )
         delegate: Any = self._flashinfer_class() if keep else self._cudnn
         if self._graph and self._planned and delegate is not self.delegate:
             raise unsupported(
@@ -2607,6 +2615,8 @@ class AutoBatchInvariantAttention:
         delegate.plan(**kw)
         self.delegate = delegate
         self._planned = True
+        if not fast:
+            self._last_th = bool(kw.get("use_token_head_sf", False))
 
     def workspace_bytes(
         self,
