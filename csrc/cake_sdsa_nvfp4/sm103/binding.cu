@@ -39,6 +39,34 @@ namespace {
 using flashinfer::sdsa_nvfp4::Kernel;
 using tvm::ffi::TensorView;
 
+// The kernels write lse densely ([rows, 32] fp32) and read lengths ([rows] int32) by row, from the
+// tensor's data pointer: a strided view, another device or the wrong type would be written or read
+// at the wrong elements.
+void CheckLse(const TensorView& query, const TensorView& lse) {
+  TVM_FFI_CHECK(lse.ndim() == 2 && lse.size(0) == query.size(0) && lse.size(1) == 32 &&
+                    flashinfer::sdsa_nvfp4::HasDtype(lse, kDLFloat, 32),
+                ValueError)
+      << "lse must be float32 [rows, 32]";
+  TVM_FFI_CHECK(
+      lse.device().device_type == kDLCUDA && lse.device().device_id == query.device().device_id,
+      ValueError)
+      << "lse must be on the query's CUDA device";
+  TVM_FFI_CHECK(lse.IsContiguous(), ValueError) << "lse must be contiguous";
+}
+
+void CheckLengths(const TensorView& query, const TensorView& lengths) {
+  if (lengths.numel() == 0) return;
+  TVM_FFI_CHECK(lengths.ndim() == 1 && lengths.size(0) == query.size(0) &&
+                    flashinfer::sdsa_nvfp4::HasDtype(lengths, kDLInt, 32),
+                ValueError)
+      << "lengths must be int32 [rows]";
+  TVM_FFI_CHECK(lengths.device().device_type == kDLCUDA &&
+                    lengths.device().device_id == query.device().device_id,
+                ValueError)
+      << "lengths must be on the query's CUDA device";
+  TVM_FFI_CHECK(lengths.IsContiguous(), ValueError) << "lengths must be contiguous";
+}
+
 const Kernel kKernels[] = {
     {mtp0_run, mtp0_workspace_bytes},
     {nullptr, nullptr},
@@ -60,10 +88,8 @@ void run_lse(TensorView query, TensorView kv_cache, TensorView positions, Tensor
              TensorView lse, TensorView lengths) {
   flashinfer::sdsa_nvfp4::CheckCall(query, kv_cache, positions, block_table, workspace, out);
   TVM_FFI_CHECK(workspace.size(0) >= mtp0_workspace_bytes(), ValueError) << "workspace too small";
-  TVM_FFI_CHECK(lse.ndim() == 2 && lse.size(0) == query.size(0) && lse.size(1) == 32 &&
-                    lse.dtype().code == kDLFloat && lse.dtype().bits == 32,
-                ValueError)
-      << "lse must be float32 [rows, 32]";
+  CheckLse(query, lse);
+  CheckLengths(query, lengths);
   if (query.size(0) == 0) return;
   flashinfer::sdsa_nvfp4::DeviceGuard guard(query.device().device_id);
   mtp0_run_lse(query, kv_cache, positions, block_table, bmm1_scale, bmm2_scale, out,
@@ -80,10 +106,7 @@ bool run_prefill_lse(TensorView query, TensorView kv_cache, TensorView positions
   flashinfer::sdsa_nvfp4::CheckCall(query, kv_cache, positions, block_table, workspace, out);
   TVM_FFI_CHECK(workspace.size(0) >= prefill_workspace_bytes(), ValueError)
       << "workspace too small";
-  TVM_FFI_CHECK(lse.ndim() == 2 && lse.size(0) == query.size(0) && lse.size(1) == 32 &&
-                    lse.dtype().code == kDLFloat && lse.dtype().bits == 32,
-                ValueError)
-      << "lse must be float32 [rows, 32]";
+  CheckLse(query, lse);
   if (query.size(0) == 0) return true;
   flashinfer::sdsa_nvfp4::DeviceGuard guard(query.device().device_id);
   return prefill_run_lse(query, kv_cache, positions, block_table, bmm1_scale, bmm2_scale, out,

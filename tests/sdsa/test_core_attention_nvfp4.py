@@ -675,3 +675,100 @@ def test_shared_block_table():
         )
         outs.append((out, lse))
     assert torch.equal(outs[0][0], outs[1][0]) and torch.equal(outs[0][1], outs[1][1])
+
+
+@pytest.mark.parametrize(
+    "shape,dtype,stride_trick",
+    [
+        ((HEADS,), torch.float32, "strided"),  # [rows, 32] view of every other column
+        ((HEADS,), torch.float16, None),
+        ((HEADS + 1,), torch.float32, None),
+    ],
+)
+def test_lse_rejected(shape, dtype, stride_trick):
+    """A strided, wrong-dtype or wrong-shape lse raises on every Cake LSE route; it is never written."""
+    if _target_module() != "sm103":
+        pytest.skip("the LSE variants are built for the sm103 mtp0 and prefill kernels")
+    for case in (decode(20, 2, 600), PREFILL_CASES[0]):
+        a = make_inputs(case)
+        rows_total = a["query"].shape[0]
+        if stride_trick:
+            lse = torch.full((rows_total, 2 * HEADS), 7.0, device="cuda")[:, ::2]
+            backing = lse
+        else:
+            lse = torch.full((rows_total, *shape), 7.0, device="cuda", dtype=dtype)
+            backing = lse
+        before = backing.clone()
+        with pytest.raises((ValueError, RuntimeError)):
+            core_attention_nvfp4(
+                a["query"],
+                a["kv_cache"],
+                a["positions"],
+                a["block_table"],
+                _workspace(torch.cuda.current_device()),
+                bmm1_scale=BMM1,
+                bmm2_scale=BMM2,
+                lse=lse,
+            )
+        torch.cuda.synchronize()
+        assert torch.equal(backing, before)
+
+
+@pytest.mark.parametrize("bad", ["dtype", "shape", "strided"])
+def test_lengths_rejected(bad):
+    if _target_module() != "sm103":
+        pytest.skip("lengths is read by the sm103 mtp0 kernel")
+    a = make_inputs(decode(20, 2, 600))
+    rows_total = a["query"].shape[0]
+    lengths = (a["positions"] >= 0).sum(dim=1, dtype=torch.int32)
+    if bad == "dtype":
+        lengths = lengths.to(torch.int64)
+    elif bad == "shape":
+        lengths = lengths[:-1].contiguous()
+    else:
+        lengths = torch.stack([lengths, lengths], dim=1)[:, 0]
+    lse = torch.empty((rows_total, HEADS), device="cuda")
+    with pytest.raises((ValueError, RuntimeError)):
+        core_attention_nvfp4(
+            a["query"],
+            a["kv_cache"],
+            a["positions"],
+            a["block_table"],
+            _workspace(torch.cuda.current_device()),
+            bmm1_scale=BMM1,
+            bmm2_scale=BMM2,
+            lse=lse,
+            lengths=lengths,
+        )
+
+
+def test_direct_lse_wrappers_reject_misaligned_out():
+    """The direct LSE wrappers apply the same 32-byte alignment check as ``cake.run``."""
+    target = _target_module()
+    if target != "sm103":
+        pytest.skip("the LSE variants are built for the sm103 mtp0 and prefill kernels")
+    ws = _workspace(torch.cuda.current_device())[core.ZEROED_WORKSPACE_BYTES :]
+    for case, wrapper in (
+        (decode(20, 2, 600), cake.run_lse),
+        (PREFILL_CASES[0], cake.run_prefill_lse),
+    ):
+        a = make_inputs(case)
+        rows_total = a["query"].shape[0]
+        flat = torch.zeros(
+            rows_total * HEADS * HEAD_DIM + 1, dtype=torch.bfloat16, device="cuda"
+        )
+        out = flat[1:].view(rows_total, HEADS, HEAD_DIM)  # 2-byte storage offset
+        lse = torch.empty((rows_total, HEADS), device="cuda")
+        with pytest.raises(ValueError, match="aligned"):
+            wrapper(
+                target,
+                a["query"],
+                a["kv_cache"],
+                a["positions"],
+                a["block_table"],
+                ws,
+                BMM1,
+                BMM2,
+                out,
+                lse,
+            )
