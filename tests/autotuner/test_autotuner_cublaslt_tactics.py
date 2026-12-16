@@ -531,15 +531,29 @@ def test_tuned_descriptor_persists(backend, tmp_path, tuner, descriptor_runs):
     assert descriptor_runs == [(1, winner)]
 
 
-def test_fp8_same_identity_different_descriptor_bytes(tuner):
+def test_fp8_same_identity_different_descriptor_bytes(tuner, monkeypatch):
     _skip_unless_backend("cublas")
     problem, runner, inputs = _runner_and_inputs("cublas", 16)
     tactics, identities = runner._get_algos_and_identities(inputs)
     assert len(identities) == len(set(identities.values()))
+    lookups = []
+    original = runner._get_algos_and_identities
+
+    def lookup(inputs, *, algo_m=None):
+        lookups.append(algo_m)
+        return original(inputs, algo_m=algo_m)
+
+    monkeypatch.setattr(runner, "_get_algos_and_identities", lookup)
+    assert tactics
+    assert runner.resolve_tactic(inputs, tactics[0]) == tactics[0]
+    assert lookups == [None]
     for tactic, identity in identities.items():
         opaque = (*tactic[:4], tactic[4] ^ (os.getpid() & 0xFFFF), *tactic[5:])
         if opaque != tactic and opaque not in identities:
             assert runner.get_tactic_identity(inputs, opaque) == ("cublasLt", identity)
+            lookups.clear()
+            assert runner.resolve_tactic(inputs, opaque) == tactic
+            assert lookups == [None]
 
 
 def test_fp8_tuned_descriptor_changed_input_graph(tuner, monkeypatch):

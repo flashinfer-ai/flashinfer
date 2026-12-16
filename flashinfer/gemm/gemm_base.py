@@ -494,6 +494,10 @@ def get_gemm_module():
                 )
                 if tactic in identity_cache:
                     return ("cublasLt", identity_cache[tactic])
+                return ("cublasLt", self._read_algo_identity(inputs, tactic))
+
+            @staticmethod
+            def _read_algo_identity(inputs, tactic):
                 identity_buf = torch.empty(
                     _CUBLASLT_ALGO_IDENTITY_FIELDS, dtype=torch.int64, device="cpu"
                 )
@@ -506,43 +510,33 @@ def get_gemm_module():
                     raise RuntimeError(
                         f"cuBLASLt FP8 algorithm attribute {-status - 1001} is unavailable"
                     )
-                return ("cublasLt", tuple(identity_buf.tolist()))
+                return tuple(identity_buf.tolist())
 
             def can_resolve_tactic(self, inputs, tactic):
                 return not torch.cuda.is_current_stream_capturing()
 
-            def _local_descriptor(self, inputs, identity, *, algo_m=None):
-                _, identity_cache = self._get_algos_and_identities(
-                    inputs, algo_m=algo_m
-                )
-                for descriptor, candidate_identity in identity_cache.items():
-                    if candidate_identity == identity:
-                        return descriptor
-                raise ValueError("Persisted cuBLASLt FP8 tactic is unavailable")
-
             def resolve_tactic(self, inputs, tactic):
-                if tactic == -1:
-                    return tactic
-                if _is_cublaslt_algo_tactic(tactic):
-                    return self._local_descriptor(
-                        inputs, self.get_tactic_identity(inputs, tactic)[1]
-                    )
-                return self._local_descriptor(inputs, tuple(tactic))
+                return self.resolve_tactic_for_profile(inputs, tactic, None)
 
             def resolve_tactic_for_profile(self, inputs, tactic, profile):
-                if profile is None:
-                    return self.resolve_tactic(inputs, tactic)
                 if tactic == -1:
                     return tactic
-                # The winner key belongs to this profile's bucket, which may
-                # differ from the runtime M used by the current call.
-                algo_m = profile.get_opt_shapes()[0][-2]
+                # Use one snapshot for both directions. A winner already in this
+                # bucket is local, even if another thread evicts the bucket next.
+                algo_m = (
+                    profile.get_opt_shapes()[0][-2] if profile is not None else None
+                )
+                _, identities = self._get_algos_and_identities(inputs, algo_m=algo_m)
                 if _is_cublaslt_algo_tactic(tactic):
-                    identity = self.get_tactic_identity(inputs, tactic, algo_m=algo_m)[
-                        1
-                    ]
-                    return self._local_descriptor(inputs, identity, algo_m=algo_m)
-                return self._local_descriptor(inputs, tuple(tactic), algo_m=algo_m)
+                    if tactic in identities:
+                        return tactic
+                    identity = self._read_algo_identity(inputs, tactic)
+                else:
+                    identity = tuple(tactic)
+                for descriptor, candidate in identities.items():
+                    if candidate == identity:
+                        return descriptor
+                raise ValueError("Persisted cuBLASLt FP8 tactic is unavailable")
 
             def get_valid_tactics(
                 self,
