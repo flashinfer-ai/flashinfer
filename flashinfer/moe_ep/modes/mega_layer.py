@@ -170,12 +170,9 @@ class MoEEpMegaLayer(nn.Module):
         try:
             validate_bootstrap_world_size(bootstrap)
 
-            if backend.transformed_weights is None:
-                # with the backend's weight preparation, where that is a
-                # collective step: a rank whose pack is rejected then fails
-                # every rank instead of leaving them waiting in it
-                self._kernel.agree_on_weights(
-                    lambda: validate_fleet_weights(
+            def validate_pack() -> None:
+                if backend.transformed_weights is None:
+                    validate_fleet_weights(
                         weights,
                         fleet_params,
                         bootstrap.world_size,
@@ -185,7 +182,13 @@ class MoEEpMegaLayer(nn.Module):
                             else {}
                         ),
                     )
-                )
+
+            # With the backend's weight preparation, where that is a collective
+            # step: a rank whose pack is rejected then fails every rank instead
+            # of leaving them waiting in it. Also with kernel-ready weights
+            # (the preparation checks those), so that the ranks issue the same
+            # collective steps whichever weight input each has.
+            self._kernel.agree_on_weights(validate_pack)
 
             if backend.transformed_weights is not None:
                 self._transformed = self._kernel.prepare_transformed_weights(

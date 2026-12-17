@@ -1338,6 +1338,46 @@ def test_sm107_nvfp4_die_aware_reuses_placed_weights(die_aware, monkeypatch):
 
 @pytest.mark.arch_rubin
 @pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4, architecture=107)
+def test_sm107_nvfp4_die_aware_mixed_weight_inputs(monkeypatch):
+    """The ranks may give a die-aware layer different weight inputs (here rank
+    0 another layer's get_transformed_weights(), the others their weight
+    packs): the construction issues the same collective steps on either input,
+    and the layer computes what the layer built from the packs alone does."""
+    import gc
+
+    import torch.distributed as dist
+
+    from flashinfer.locality_domain import release_deferred
+
+    case = _die_aware_case(monkeypatch)
+    cfg = _die_aware_config("on")
+    runtime = _die_aware_runtime(case.bootstrap, cfg)
+    layers = []
+    shared = None
+    try:
+        layers.append(_die_aware_layer(case, cfg))
+        shared = layers[0].get_transformed_weights()
+        layers.append(
+            _die_aware_layer(case, cfg, transformed=shared if case.rank == 0 else None)
+        )
+        t = case.tensors()
+        expected = layers[0].forward(t).clone()
+        _assert_on_every_rank(
+            torch.equal(layers[1].forward(t), expected),
+            "the layer of mixed weight inputs computes another output",
+        )
+    finally:
+        dist.barrier()
+        for layer in layers:
+            layer.destroy()
+        shared = None
+        gc.collect()
+        release_deferred(torch.cuda.current_device())
+        finalize_moe_ep_runtime(runtime)
+
+
+@pytest.mark.arch_rubin
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4, architecture=107)
 def test_sm107_nvfp4_die_aware_pooled_workspace_releases_a_destroyed_layer(
     monkeypatch,
 ):
