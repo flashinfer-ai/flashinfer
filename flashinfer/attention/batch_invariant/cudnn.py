@@ -151,8 +151,9 @@ def _key_mask_words(custom_mask, packed, q_lens, kv_lens, Bc, Sq, Skv, dev):
             "the concatenated (q_len, kv_len) mask of every request",
         )
     req = torch.arange(Bc * Sq) // Sq
-    live = req < B
     reqc = req.clamp(max=max(B - 1, 0))
+    # padded rows (s >= q_len under THD queries) stay zero
+    live = (req < B) & (torch.arange(Bc * Sq) % Sq < (q_lens[reqc] if B else 0))
     row_base = torch.where(
         live, base[reqc] + (torch.arange(Bc * Sq) % Sq) * kv_lens[reqc], 0
     ).to(dev, non_blocking=True)
@@ -276,6 +277,19 @@ def sm100_key_mask(cc=(10, 0)) -> bool:
     call-time error guards it."""
     caps = _bi_capabilities(tuple(cc))
     return bool(getattr(caps, "key_mask", False))
+
+
+def sm100_key_mask_thd(cc=(10, 0)) -> bool:
+    """Whether the installed cuDNN-FE's batch-invariant row of ``cc`` takes ``key_mask`` over THD (ragged) queries, i.e.
+    a custom mask over requests of different query lengths (cuDNN-FE #3413)."""
+    if not sm100_key_mask(cc):
+        return False
+    binder = getattr(getattr(_cudnn(), "_pybind_module", None), "_SdpaThdBinder", None)
+    caps = _bi_capabilities(tuple(cc))
+    return bool(
+        getattr(binder, "supports_key_mask_thd", False)
+        and getattr(caps, "key_mask_thd", False)
+    )
 
 
 def _low_bit_probe(fmt):
@@ -1070,11 +1084,11 @@ class CudnnBatchInvariantAttention:
         # Equal query lengths (decode, multi-token decode, uniform prefill) run dense-Q: the class's KV-split placements
         # serve dense queries, and every layout of the class stores the same bits.
         dense = B > 0 and int(q_lens.min()) == int(q_lens.max()) > 0
-        if masked and not dense:
+        if masked and not dense and not sm100_key_mask_thd(self.cc):
             raise unsupported(
                 CLASS,
-                "a custom mask over requests of different query lengths",
-                "a custom mask over requests of one query length (cuDNN-FE serves key_mask over dense queries)",
+                f"a custom mask over requests of different query lengths with cuDNN-FE {getattr(_cudnn(), '__version__', 'unknown')}",
+                "a custom mask over requests of one query length, or nvidia-cudnn-frontend with key_mask over THD queries (cuDNN-FE #3413)",
             )
         if self.kind == "ragged":  # Q and K / V must be all dense or all ragged
             dense = (
