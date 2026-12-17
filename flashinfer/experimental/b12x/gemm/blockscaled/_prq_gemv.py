@@ -70,28 +70,16 @@ class PRQGemv:
     @cute.jit
     def _prq_scale(self, metadata, group, column):
         """Signed E4M3 scale byte of K8 group ``group`` in output ``column``."""
-        scale = Uint32(0)
-        if cutlass.const_expr(self.k % 256):
-            # K tail: whole metadata units, then one partial unit [N, tail
-            # scales] (b12x._lib.quant.block_codec.prq_metadata_shape).
-            unit_k, unit_bytes = prq_scale_unit(self.codec)
+        unit_k, unit_bytes = prq_scale_unit(self.codec)
+        k = group * 8
+        unit = Int64(k // unit_k)
+        meta = (unit * self.n + column) * unit_bytes
+        if cutlass.const_expr(self.k % unit_k):
             full = self.k // unit_k
-            inner = Int64(group * 8 % unit_k // self.prq_group)
-            meta = (Int64(group * 8 // unit_k) * self.n + column) * unit_bytes
-            if group * 8 // unit_k >= full:
-                partial = (self.k % unit_k + self.prq_group - 1) // self.prq_group
+            if unit >= full:
+                partial = (self.k % unit_k) // self.prq_group
                 meta = Int64(full * unit_bytes) * self.n + column * partial
-            scale = Uint32(metadata[meta + inner])
-        elif cutlass.const_expr(self.prq_group == 128):
-            # G128: [K/256, N, 2], two scales per row and K256 block.
-            meta = (Int64(group // 32) * self.n + column) * 2
-            scale = Uint32(metadata[meta + Int64(group % 32 // 16)])
-        else:
-            # G32/G16: [K/128, N, 128 / G], one byte per G weights.
-            unit_bytes = 128 // self.prq_group
-            meta = (Int64(group // 16) * self.n + column) * unit_bytes
-            scale = Uint32(metadata[meta + Int64(group % 16 * 8 // self.prq_group)])
-        return scale
+        return Uint32(metadata[meta + Int64(k % unit_k // self.prq_group)])
 
     @cute.jit
     def _prq_seed_offset(self, group, column, words):
@@ -182,7 +170,6 @@ class PRQGemv:
                     offset = self._prq_seed_offset(group, column, 32) + Int64(
                         group % 32
                     )
-                    # Each K256 block has two signed E4M3 scales for G128.
                     scale = self._prq_scale(metadata, group, column)
                     word = Uint32(descriptors[offset]) * Uint32(1664525) + Uint32(
                         1013904223
