@@ -2479,10 +2479,12 @@ _attention_class: Optional[str] = None
 
 def set_attention_class(mode: Optional[str]) -> Optional[str]:
     """Select the attention class of ``backend="auto", batch_invariant=True`` for the wrappers built and the receipts named
-    from here on: ``"flashinfer"`` (FlashInfer's own class on every architecture; it refuses the ones it has no kernel for),
-    ``"auto"`` (the routing rule, ``routes_to_cudnn``) or ``None`` (the ``FLASHINFER_BI_ATTENTION_CLASS`` environment
-    variable, ``"auto"`` when unset). Process-wide, so a layer's prefill, verify and decode wrappers and ``fingerprint()``
-    name one class: set it before building them (a wrapper keeps the class it was built with). Returns the previous value."""
+    from here on: ``"flashinfer"`` (FlashInfer's own class on every architecture; it refuses the ones it has no kernel for)
+    or ``"auto"`` (the routing rule, ``routes_to_cudnn``). Precedence: a value set here overrides the
+    ``FLASHINFER_BI_ATTENTION_CLASS`` environment variable; ``None`` clears it, so the variable applies again (``"auto"``
+    when unset). One process-wide policy, read when a wrapper is built (a wrapper keeps that class; there is no per-plan
+    choice): set it before building a layer's prefill, verify and decode wrappers so they and ``fingerprint()`` name one
+    class. Returns the previous value set here."""
     global _attention_class
     if mode is not None and mode not in ATTENTION_CLASSES:
         raise ValueError(
@@ -2493,6 +2495,7 @@ def set_attention_class(mode: Optional[str]) -> Optional[str]:
 
 
 def attention_class_mode() -> str:
+    """The policy in force: ``set_attention_class``'s value, else ``FLASHINFER_BI_ATTENTION_CLASS``, else ``"auto"``."""
     mode = _attention_class or os.environ.get(ATTENTION_CLASS_ENV, "") or "auto"
     if mode not in ATTENTION_CLASSES:
         raise ValueError(f"{ATTENTION_CLASS_ENV}={mode!r}: one of {ATTENTION_CLASSES}")

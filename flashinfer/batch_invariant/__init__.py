@@ -1457,9 +1457,10 @@ ATTENTION_CUDA_GRAPH_CUSTOM_MASK_WRAPPERS = ("BatchPrefillWithPagedKVCacheWrappe
 def set_attention_class(mode: Optional[str]) -> Optional[str]:
     """Select the class of ``backend="auto", batch_invariant=True`` attention for wrappers built and receipts named from here
     on: ``"flashinfer"`` keeps FlashInfer's own class on every architecture (e.g. for mixed-length masked prefill under
-    ``use_cuda_graph=True``, which cuDNN's class declines), ``"auto"`` the routing rule, ``None`` the
-    ``FLASHINFER_BI_ATTENTION_CLASS`` environment variable (``"auto"`` when unset). Process-wide, so every wrapper of a
-    layer and ``fingerprint()`` name one class. Returns the previous value."""
+    ``use_cuda_graph=True``, which cuDNN's class declines), ``"auto"`` the routing rule. Precedence: a value set here
+    overrides the ``FLASHINFER_BI_ATTENTION_CLASS`` environment variable; ``None`` clears it, so the variable applies
+    again (``"auto"`` when unset). One process-wide policy, read when a wrapper is built (no per-plan choice), so every
+    wrapper of a layer and ``fingerprint()`` name one class. Returns the previous value set here."""
     from ..attention.batch_invariant.wrappers import set_attention_class as _set
 
     return _set(mode)

@@ -1930,7 +1930,8 @@ def attention_class():
 
 
 def test_attention_class_takes_auto_or_flashinfer(attention_class, monkeypatch):
-    """``set_attention_class`` and ``FLASHINFER_BI_ATTENTION_CLASS`` take ``"auto"`` or ``"flashinfer"``."""
+    """``set_attention_class`` and ``FLASHINFER_BI_ATTENTION_CLASS`` take ``"auto"`` or ``"flashinfer"``; the setter
+    overrides the variable and ``None`` returns to it."""
     from flashinfer.attention.batch_invariant import wrappers
 
     with pytest.raises(ValueError, match="attention class"):
@@ -1939,6 +1940,12 @@ def test_attention_class_takes_auto_or_flashinfer(attention_class, monkeypatch):
     assert not wrappers.routes_to_cudnn("auto", "cuda")
     assert attention_class("auto") is None
     assert wrappers.attention_class_mode() == "auto"
+    assert attention_class(None) == "auto"
+    assert wrappers.attention_class_mode() == "flashinfer"
+    monkeypatch.setenv(wrappers.ATTENTION_CLASS_ENV, "auto")
+    attention_class("flashinfer")
+    assert wrappers.attention_class_mode() == "flashinfer"
+    assert not wrappers.routes_to_cudnn("auto", "cuda")
     attention_class(None)
     monkeypatch.setenv(wrappers.ATTENTION_CLASS_ENV, "cudnn")
     with pytest.raises(ValueError, match=wrappers.ATTENTION_CLASS_ENV):
