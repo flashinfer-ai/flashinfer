@@ -1057,7 +1057,6 @@ def test_cudnn_layer_winner_follows_the_engine_exclusion(key, monkeypatch):
     layer = _layer(case)
 
     def run(may_skip):
-        core._build_cudnn_moe_block_scale_grouped_gemm_graph.cache_clear()
         executable.clear()
         try:
             result = layer(case.act, case.weights)
@@ -1068,6 +1067,9 @@ def test_cudnn_layer_winner_follows_the_engine_exclusion(key, monkeypatch):
         _assert_matches_reference(_check_unfinalized(result, case), case)
         return dict(executable)
 
+    # Cleared once: the second call finds the first call's graphs warm, as a
+    # serving layer would.
+    core._build_cudnn_moe_block_scale_grouped_gemm_graph.cache_clear()
     try:
         monkeypatch.delenv(core._CUDNN_BAD_ENGINES_ENV, raising=False)
         before = run(may_skip=True)
@@ -1108,6 +1110,8 @@ def test_cudnn_layer_winner_follows_the_engine_exclusion(key, monkeypatch):
         )
     finally:
         core._build_cudnn_moe_block_scale_grouped_gemm_graph.cache_clear()
+    # The changed exclusion built new graphs instead of reusing the warm ones.
+    assert after
     if removable:
         assert any(after[n] < before[n] for n in after.keys() & before.keys())
     assert len(layer._winners) == 2
