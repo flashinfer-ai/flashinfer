@@ -28,7 +28,7 @@ The optional `arch` defaults to the current CUDA device. Pass it explicitly when
 `gemm_fp8_nt_groupwise` keeps FlashInfer's kernel and its specification fingerprint based on `K` and `out_dtype`.
 
 Bitwise equality is the acceptance criterion of every test of the mode (`tests/gemm/test_batch_invariant_mm_bf16.py`, `tests/gemm/test_batch_invariant_bmm_fp8.py`, `tests/gemm/test_batch_invariant_gemm_fp8_blockscale.py`, `tests/gemm/test_batch_invariant_mm_mxfp8.py`, `tests/gemm/test_batch_invariant_mm_fp4.py`,
-`tests/gemm/test_batch_invariant_mm_mxfp8_mxfp4.py`, `tests/moe/test_unified_moe_batch_invariant.py`,
+`tests/gemm/test_batch_invariant_mm_mxfp8_mxfp4.py`, `tests/moe/test_unified_moe_batch_invariant_bf16.py`,
 `tests/attention/test_batch_invariant_attention.py`, `tests/attention/test_batch_invariant_attention_lowbit_kv.py`,
 `tests/attention/test_batch_invariant_attention_token_head_sf.py`,
 `tests/batch_invariant/test_lean.py`).
@@ -163,7 +163,7 @@ operand, the tokens as its B, the accumulator transposed; 8 / 16 / 32-token tile
 the dispatcher ranks with the grouped ones for the decode regime, and GEMM1 on a swapped record with a narrow token tile takes
 the gather form: it gathers the token rows through the plan's slots (the TMA's gather4 mode) instead of a separate gather
 launch over a permuted copy. Each is a placement of the class with its discharging test in
-`tests/moe/test_unified_moe_batch_invariant.py`: the grouped GEMMs against the dense class per expert and the CPU chain
+`tests/moe/test_unified_moe_batch_invariant_bf16.py`: the grouped GEMMs against the dense class per expert and the CPU chain
 (`test_layer_matches_the_class_composition`), every swapped record against a grouped one (`test_swapped_records_equal_the_grouped_records`),
 the gather form against the materialised path (`test_gather_form_of_the_op_equals_the_materialised_path`). The MXFP8 classes rank the grouped MX space
 and their swapped records through the same contract (`schedule_mxfp8.py`). The autotuner's

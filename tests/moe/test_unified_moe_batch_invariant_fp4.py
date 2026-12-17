@@ -57,7 +57,7 @@ from flashinfer.tllm_enums import RoutingMethodType
 # the activations the suite covers (every typed activation of the layer, the parameterised ones once more with scalars that
 # move every branch): the bf16 backend's list, each its own class of either pair
 from tests.gemm.blockscaled_reference import dense_blockscaled_reference
-from tests.moe.test_unified_moe_batch_invariant import (  # noqa: E402
+from tests.moe.test_unified_moe_batch_invariant_bf16 import (  # noqa: E402
     ACTIVATION_IDS,
     ACTIVATIONS,
 )
