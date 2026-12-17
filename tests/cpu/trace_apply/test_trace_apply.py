@@ -408,42 +408,6 @@ def test_output_arity_passthrough():
     assert isinstance(r, tuple) and r[0] is o and r[1] is lse
 
 
-@pytest.mark.cpu_only
-def test_mxfp8_dequantize_apply_routes_by_input_dtype(tmp_path):
-    fp8 = torch.zeros((2, 32), dtype=torch.float8_e4m3fn, device="cpu")
-    raw = fp8.view(torch.uint8)
-    scales = torch.full((2,), 127, dtype=torch.uint8, device="cpu")
-    fp8_name = "mxfp8_dequantize_2d_k32"
-    raw_name = "mxfp8_dequantize_2d_uint8_k32"
-    for values, name, dtype in (
-        (fp8, fp8_name, "float8_e4m3fn"),
-        (raw, raw_name, "uint8"),
-    ):
-        definition = flashinfer.mxfp8_dequantize.fi_trace(
-            input=values,
-            scale_tensor=scales,
-            is_sf_swizzled_layout=False,
-            save_dir=tmp_path,
-        )
-        assert definition["name"] == name
-        assert definition["inputs"]["input"]["dtype"] == dtype
-        assert (tmp_path / f"{name}.json").is_file()
-
-    fp8_result = torch.ones_like(fp8, dtype=torch.float32)
-    raw_result = torch.full_like(fp8_result, 2)
-    assert ta.enable_apply(
-        {fp8_name: lambda **kwargs: fp8_result, raw_name: lambda **kwargs: raw_result}
-    )
-    assert flashinfer.mxfp8_dequantize(fp8, scales, False) is fp8_result
-    assert flashinfer.mxfp8_dequantize(raw, scales, False) is raw_result
-
-    # The FP8 solution must never receive raw bytes when no uint8 solution exists.
-    assert ta.enable_apply({fp8_name: lambda **kwargs: fp8_result})
-    torch.testing.assert_close(
-        flashinfer.mxfp8_dequantize(raw, scales, False), fp8.float()
-    )
-
-
 SSD_FI_API = "flashinfer.mamba.ssd_combined.ssd_combined_fwd"
 
 

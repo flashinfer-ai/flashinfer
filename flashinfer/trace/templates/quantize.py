@@ -617,18 +617,11 @@ mxfp8_quantize_trace = TraceTemplate(
 
 
 @functools.cache
-def _mxfp8_dequantize_template(ndim: int, dtype: torch.dtype) -> TraceTemplate:
-    # Keep the original FP8 name. Trace Apply routes by name alone.
-    if dtype == torch.float8_e4m3fn:
-        suffix, input_dtype = "", "float8_e4m3fn"
-    elif dtype == torch.uint8:
-        suffix, input_dtype = "_uint8", "uint8"
-    else:
-        raise TypeError("input must contain float8_e4m3fn values or their uint8 bytes")
+def _mxfp8_dequantize_template(ndim):
     dims = [f"dim{i}" for i in range(ndim - 1)] + ["K"]
     return TraceTemplate(
         op_type="quantization",
-        name_prefix=f"mxfp8_dequantize_{ndim}d{suffix}",
+        name_prefix=f"mxfp8_dequantize_{ndim}d",
         description="Decode E4M3FN values on the CPU using one UE8M0 scale per 32 elements.",
         axes={
             **{d: Var() for d in dims[:-1]},
@@ -636,7 +629,7 @@ def _mxfp8_dequantize_template(ndim: int, dtype: torch.dtype) -> TraceTemplate:
             "num_scale_elems": Var(),
         },
         inputs={
-            "input": Tensor(dims, dtype=input_dtype),
+            "input": Tensor(dims),
             "scale_tensor": Tensor(["num_scale_elems"], dtype="uint8"),
             "is_sf_swizzled_layout": Scalar("bool", optional=True),
             "sf_swizzle_layout": Scalar("int32", optional=True),
@@ -647,14 +640,10 @@ def _mxfp8_dequantize_template(ndim: int, dtype: torch.dtype) -> TraceTemplate:
 
 
 def mxfp8_dequantize_trace(**kwargs):
-    values = kwargs["input"]
-    return _mxfp8_dequantize_template(values.ndim, values.dtype)
+    return _mxfp8_dequantize_template(kwargs["input"].ndim)
 
 
-mxfp8_dequantize_trace.templates = [  # type: ignore[attr-defined]
-    _mxfp8_dequantize_template(2, torch.float8_e4m3fn),
-    _mxfp8_dequantize_template(2, torch.uint8),
-]
+mxfp8_dequantize_trace.templates = [_mxfp8_dequantize_template(2)]  # type: ignore[attr-defined]
 
 
 # ── NVFP4 KV-cache quantize (linear block-scale layout) ──────────────────────
