@@ -1,5 +1,6 @@
 """Blackwell shared-expert configuration and weight preparation contracts."""
 
+import contextlib
 import dataclasses
 import os
 from types import SimpleNamespace
@@ -310,23 +311,27 @@ def test_shared_staging_reuses_padded_routed_scales():
     assert torch.count_nonzero(workspace.shared_x_sf[2:]) == 0
 
 
-def _e4m3_round_trip(tensor):
-    """Quantize to MXFP8 E4M3 along the last dimension and dequantize to FP32."""
-    data, scale = quantize_mxfp8_block32(tensor.float(), torch.float8_e4m3fn)
+def _mxfp8_round_trip(tensor, dtype):
+    """Quantize to MXFP8 along the last dimension and dequantize to FP32."""
+    data, scale = quantize_mxfp8_block32(tensor.float(), dtype)
     exponent = scale.view(torch.uint8).int() - 127
     return torch.ldexp(data.float(), exponent.repeat_interleave(32, dim=-1))
 
 
-def _shared_ffn(x, w13, w2):
-    """Evaluate the gate-first SwiGLU FFN with the kernel's E4M3 quantization.
+def _shared_ffn(x, w13, w2, gate_up_clamp=None, dtype=torch.float8_e4m3fn):
+    """Evaluate the gate-first SwiGLU FFN with the kernel's MXFP8 quantization.
 
-    The input, both weights and the FC1 output are quantized to E4M3, and the
-    result is rounded to BF16.
+    The input, both weights and the FC1 output are quantized to ``dtype``, and
+    the result is rounded to BF16. ``gate_up_clamp`` limits the gate from above
+    and the up projection on both sides before the activation.
     """
-    hidden = _e4m3_round_trip(x) @ _e4m3_round_trip(w13[0]).T
+    hidden = _mxfp8_round_trip(x, dtype) @ _mxfp8_round_trip(w13[0], dtype).T
     gate, up = hidden.chunk(2, dim=-1)
-    activation = _e4m3_round_trip(torch.nn.functional.silu(gate) * up)
-    return (activation @ _e4m3_round_trip(w2[0]).T).bfloat16().float()
+    if gate_up_clamp is not None:
+        gate = gate.clamp(max=gate_up_clamp)
+        up = up.clamp(min=-gate_up_clamp, max=gate_up_clamp)
+    activation = _mxfp8_round_trip(torch.nn.functional.silu(gate) * up, dtype)
+    return (activation @ _mxfp8_round_trip(w2[0], dtype).T).bfloat16().float()
 
 
 def _require_blackwell():
@@ -346,6 +351,11 @@ def _run_shared_layer(
     tune=False,
     knobs=None,
     rows=17,
+    gate_up_clamp=None,
+    reference_clamp=True,
+    tune_workspace=None,
+    shared_kind="mxfp8_e4m3",
+    shared_prequantized=False,
 ):
     """Run the fused layer eagerly and under graph replay with masked routes.
 
@@ -362,6 +372,18 @@ def _run_shared_layer(
     (``knobs="auto"``), and the checks run on a layer built from its winner.
     ``knobs`` fixes the native launch instead, and ``rows`` sets the live rows
     per rank.
+
+    ``gate_up_clamp`` configures the routed activation clamp, which the shared
+    FFN also applies. With ``reference_clamp=False`` the FFN reference leaves
+    it out, so the returned error shows whether the clamp changes the output.
+
+    ``tune_workspace`` names the ``kernel_variant`` passed to
+    ``layer.tune_workspace`` ("default" omits the argument). The checks then
+    run on a workspace created from the returned variant and knobs.
+
+    ``shared_kind`` selects the shared FFN's MXFP8 format. With
+    ``shared_prequantized`` the caller passes the shared input in that format
+    with its scales.
     """
     from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe import sources as pkg
 
@@ -379,7 +401,13 @@ def _run_shared_layer(
         top_k=top_k,
         kernel_variant=variant,
         knobs="auto" if tune else knobs,
-        shared_expert=moe_ep.Sm100SharedExpertConfig(shared_intermediate),
+        gate_up_clamp=gate_up_clamp,
+        shared_expert=moe_ep.Sm100SharedExpertConfig(
+            shared_intermediate, kind=shared_kind
+        ),
+    )
+    shared_dtype = (
+        torch.float8_e5m2 if shared_kind == "mxfp8_e5m2" else torch.float8_e4m3fn
     )
     if kind == "nvfp4":
         kernel_config = moe_ep.Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(**options)
@@ -432,6 +460,10 @@ def _run_shared_layer(
         # other routed formats need a separate shared input.
         if kind in ("nvfp4", "mxfp8_e5m2"):
             tensors.shared_hidden_states = x
+    if shared_prequantized:
+        tensors.shared_hidden_states, tensors.shared_scales = (
+            pkg.quantize_mxfp8_block32(x.float(), shared_dtype)
+        )
 
     def make_layer(config):
         return moe_ep.MoEEpLayer(
@@ -445,25 +477,29 @@ def _run_shared_layer(
             backend=moe_ep.MegaConfig(megakernel=config, quantize_input=quantize_input),
         )
 
-    if tune:
+    @contextlib.contextmanager
+    def searching():
         import flashinfer
         from flashinfer.autotune_cache import MeasurementPolicy
-
         from flashinfer.autotuner import AutoTuner
 
         # A winner left in memory by an earlier search would skip this one.
         AutoTuner.get().clear_cache()
+        with (
+            flashinfer.autotune_v2(
+                persistent_cache=False,
+                measurement_policy=MeasurementPolicy(
+                    execution_mode="cuda_graph", cold_l2=False
+                ),
+            ),
+            flashinfer.autotune(cuda_graph_profile_replays=3),
+        ):
+            yield
+
+    if tune:
         search = make_layer(kernel_config)
         try:
-            with (
-                flashinfer.autotune_v2(
-                    persistent_cache=False,
-                    measurement_policy=MeasurementPolicy(
-                        execution_mode="cuda_graph", cold_l2=False
-                    ),
-                ),
-                flashinfer.autotune(cuda_graph_profile_replays=3),
-            ):
+            with searching():
                 search.warmup(tensors)
             kernel_config = search.get_tuned_config()
         finally:
@@ -478,11 +514,36 @@ def _run_shared_layer(
     graph = None
     masked_errors = []
     try:
+        if tune_workspace is not None:
+            capacity = layer._fleet_params.max_tokens_per_rank
+            request = (
+                {}
+                if tune_workspace == "default"
+                else {"kernel_variant": tune_workspace}
+            )
+            with searching():
+                winner = layer.tune_workspace(tensors, capacity, **request)
+            assert winner.shared_expert == options["shared_expert"]
+            assert winner.gate_up_clamp == gate_up_clamp
+            assert isinstance(winner.knobs, dict)
+            if tune_workspace != "default":
+                assert winner.kernel_variant == tune_workspace
+            variant = winner.kernel_variant
+            # At the layer's capacity this handle is the default workspace.
+            layer.create_workspace(
+                capacity, kernel_variant=winner.kernel_variant, knobs=winner.knobs
+            )
         layer.warmup(tensors)
-        workspace = layer._ensure_workspace()
+        workspace = layer._resolve_workspace(None)[1]
         assert workspace.config.kernel_variant == variant
         assert workspace.kernel.shared_expert
-        shared_only = _shared_ffn(x, shared_w13, shared_w2)
+        shared_only = _shared_ffn(
+            x,
+            shared_w13,
+            shared_w2,
+            gate_up_clamp if reference_clamp else None,
+            shared_dtype,
+        )
 
         def check(output, masked):
             indices, expected = pkg.sampled_reference(
@@ -732,6 +793,231 @@ def test_shared_expert_reference_detects_wrong_shared_weight(
     _require_blackwell()
     error = _run_shared_layer("mxfp8_e4m3", True, variant, monkeypatch, corrupt=corrupt)
     assert error > 1e-3
+
+
+@pytest.mark.arch_blackwell
+@pytest.mark.parametrize("variant", ["genphase", "inference"])
+@pytest.mark.parametrize(
+    "kind,quantize_input,shared_kind,shared_prequantized",
+    [
+        ("mxfp4_mxfp8", True, "mxfp8_e5m2", False),
+        ("mxfp8_e4m3", True, "mxfp8_e5m2", True),
+        ("nvfp4", False, "mxfp8_e4m3", True),
+    ],
+)
+def test_shared_expert_formats(
+    kind, quantize_input, shared_kind, shared_prequantized, variant, monkeypatch
+):
+    """The shared FFN runs in E5M2 and reads MXFP8 rows quantized by the caller."""
+    _require_blackwell()
+    error = _run_shared_layer(
+        kind,
+        quantize_input,
+        variant,
+        monkeypatch,
+        shared_kind=shared_kind,
+        shared_prequantized=shared_prequantized,
+    )
+    assert error < 1e-3
+
+
+@pytest.mark.arch_blackwell
+@pytest.mark.parametrize("variant", ["genphase", "inference"])
+@pytest.mark.parametrize("kind", ["nvfp4", "mxfp4_mxfp8", "mxfp8_e4m3", "mxfp8_e5m2"])
+def test_shared_expert_applies_gate_up_clamp(kind, variant, monkeypatch):
+    """The shared FFN applies the routed ``gate_up_clamp``.
+
+    The clamp of 0.5 changes most shared FC1 outputs of these operands.
+    """
+    _require_blackwell()
+    error = _run_shared_layer(kind, True, variant, monkeypatch, gate_up_clamp=0.5)
+    assert error < 1e-3
+
+
+@pytest.mark.arch_blackwell
+@pytest.mark.parametrize("variant", ["genphase", "inference"])
+def test_shared_expert_reference_detects_missing_clamp(variant, monkeypatch):
+    """An FFN reference without the clamp is far from the clamped shared output."""
+    _require_blackwell()
+    error = _run_shared_layer(
+        "mxfp8_e4m3",
+        True,
+        variant,
+        monkeypatch,
+        gate_up_clamp=0.5,
+        reference_clamp=False,
+    )
+    assert error > 0.5
+
+
+@pytest.mark.arch_blackwell
+@pytest.mark.parametrize(
+    "variants",
+    [("inference",) * 3, ("genphase",) * 3, ("genphase", "inference", "inference")],
+    ids=["inference", "genphase", "mixed"],
+)
+def test_shared_expert_scratch_group(variants, monkeypatch):
+    """Workspaces that share scratch keep separate shared-expert buffers.
+
+    Three capacities of one layer are captured and replayed out of order. Every
+    output has the bits of a separately allocated workspace of the same
+    capacity and variant, and with every route masked it is the shared FFN
+    alone, under the clamp that serving configures.
+    """
+    _require_blackwell()
+    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe import sources as pkg
+
+    rank, world = (
+        int(os.environ.get("RANK", "0")),
+        int(os.environ.get("WORLD_SIZE", "1")),
+    )
+    if world == 1:
+        monkeypatch.setenv("MEGA_NO_DIST", "1")
+    monkeypatch.setenv("FLASHINFER_MOE_EP_KNOB_CACHE", "off")
+    experts, top_k, hidden, intermediate, clamp = 8 * world, 3, 384, 256, 0.5
+    capacities, live_rows = (64, 128, 256), (32, 72, 144)
+
+    def weight(*shape):
+        return (torch.randn(*shape, device="cuda") / shape[-1] ** 0.5).bfloat16()
+
+    def worst(value):
+        value = torch.tensor(float(value), device="cuda")
+        if world > 1:
+            dist.all_reduce(value, op=dist.ReduceOp.MAX)
+        return value.item()
+
+    torch.manual_seed(392)
+    shared_w13 = weight(1, 2 * intermediate, hidden)
+    shared_w2 = weight(1, hidden, intermediate)
+    torch.manual_seed(393 + rank)
+    weights = moe_ep.MoEWeightPack(
+        weight(8, 2 * intermediate, hidden),
+        weight(8, hidden, intermediate),
+        shared_expert=moe_ep.MoEWeightPack(shared_w13, shared_w2),
+    )
+
+    def make_layer():
+        return moe_ep.MoEEpLayer(
+            moe_ep.BootstrapConfig(world_size=world, rank=rank),
+            moe_ep.FleetParams(
+                num_experts=experts,
+                max_tokens_per_rank=capacities[-1],
+                token_hidden_size=hidden,
+            ),
+            weights,
+            backend=moe_ep.MegaConfig(
+                megakernel=moe_ep.Sm100_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig(
+                    kind="mxfp4_mxfp8",
+                    intermediate_size=intermediate,
+                    top_k=top_k,
+                    gate_up_clamp=clamp,
+                    shared_expert=moe_ep.Sm100SharedExpertConfig(intermediate),
+                ),
+                quantize_input=True,
+            ),
+        )
+
+    profiles = [
+        dict(max_tokens_per_rank=capacity, kernel_variant=variant)
+        for capacity, variant in zip(capacities, variants, strict=True)
+    ]
+    batches, graphs, outputs = [], [], []
+    for rows in live_rows:
+        x = torch.randn(rows, hidden, device="cuda", dtype=torch.bfloat16)
+        ids = (
+            torch.arange(rows * top_k, device="cuda").view(rows, top_k) + rank * 5
+        ) % experts
+        tensors = moe_ep.MoEEpTensors(
+            hidden_states=x,
+            topk_ids=ids.clone(),
+            topk_weights=torch.full((rows, top_k), 1 / top_k, device="cuda"),
+        )
+        batches.append((x, ids, tensors))
+    separate, grouped = make_layer(), make_layer()
+    different, routed, alone = 0.0, 0.0, 0.0
+    try:
+        baseline = [separate.create_workspace(**profile) for profile in profiles]
+        members = grouped.create_workspace_group(profiles)
+        scratch = [grouped._resolve_workspace(member)[1] for member in members]
+        assert tuple(w.config.kernel_variant for w in scratch) == variants
+        assert len({w.tmp_workspace.data_ptr() for w in scratch}) == 1
+        for name in ("shared_x", "shared_x_sf", "shared_output"):
+            assert len({getattr(w, name).data_ptr() for w in scratch}) == 3
+        for (_, _, tensors), ordinary, member in zip(
+            batches, baseline, members, strict=True
+        ):
+            separate.warmup(tensors, workspace=ordinary)
+            grouped.warmup(tensors, workspace=member)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                outputs.append(grouped.forward(tensors, workspace=member))
+            graphs.append(graph)
+        for masked in (False, True, False):
+            for _, ids, tensors in batches:
+                tensors.topk_ids.fill_(-1) if masked else tensors.topk_ids.copy_(ids)
+            expected = [
+                separate.forward(tensors, workspace=ordinary)
+                for (_, _, tensors), ordinary in zip(batches, baseline, strict=True)
+            ]
+            for index in (2, 0, 1, 2, 0):
+                graphs[index].replay()
+                torch.cuda.synchronize()
+                x, _, _ = batches[index]
+                rows = x.shape[0]
+                different = max(
+                    different, worst((outputs[index] != expected[index]).sum())
+                )
+                if masked:
+                    shared_only = _shared_ffn(x, shared_w13, shared_w2, clamp)
+                    error = (outputs[index][:rows].float() - shared_only).norm()
+                    alone = max(alone, worst(error / shared_only.norm()))
+                else:
+                    indices, reference = pkg.sampled_reference(
+                        scratch[index], *grouped._transformed, rows, sample_size=rows
+                    )
+                    routed = max(
+                        routed,
+                        worst(pkg.output_error(outputs[index], indices, reference)),
+                    )
+    finally:
+        torch.cuda.synchronize()
+        for graph in graphs:
+            graph.reset()
+        grouped.destroy()
+        separate.destroy()
+    assert different == 0
+    assert routed < 0.025
+    assert alone < 1e-3
+
+
+@pytest.mark.arch_blackwell
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2)
+@pytest.mark.parametrize("variant", ["genphase", "inference"])
+def test_shared_expert_layer_multirank(variant, monkeypatch):
+    """Under torchrun every rank adds the shared FFN to the tokens it holds."""
+    _require_blackwell()
+    if int(os.environ.get("WORLD_SIZE", "1")) < 2:
+        pytest.skip("requires torchrun with at least two ranks")
+    error = _run_shared_layer(
+        "mxfp4_mxfp8", True, variant, monkeypatch, gate_up_clamp=0.5
+    )
+    assert error < 1e-3
+
+
+@pytest.mark.arch_blackwell
+@pytest.mark.parametrize("request_variant", ["default", "inference", "genphase"])
+def test_shared_expert_workspace_tuning(request_variant, monkeypatch):
+    """``tune_workspace`` returns a fused variant and knobs for a serving workspace."""
+    _require_blackwell()
+    error = _run_shared_layer(
+        "mxfp8_e4m3",
+        True,
+        "inference",
+        monkeypatch,
+        gate_up_clamp=0.5,
+        tune_workspace=request_variant,
+    )
+    assert error < 1e-3
 
 
 @pytest.mark.arch_blackwell
