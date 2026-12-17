@@ -1056,13 +1056,13 @@ def test_cudnn_layer_winner_follows_the_engine_exclusion(key, monkeypatch):
     case = _make_case(family, 24, 8, 2, 256, 128)
     layer = _layer(case)
 
-    def run():
+    def run(may_skip):
         core._build_cudnn_moe_block_scale_grouped_gemm_graph.cache_clear()
         executable.clear()
         try:
             result = layer(case.act, case.weights)
         except RuntimeError as err:
-            if "cuDNN offers only plans of" not in str(err):
+            if not may_skip or "cuDNN offers only plans of" not in str(err):
                 raise
             pytest.skip("every plan cuDNN offers here is a listed engine")
         _assert_matches_reference(_check_unfinalized(result, case), case)
@@ -1070,7 +1070,7 @@ def test_cudnn_layer_winner_follows_the_engine_exclusion(key, monkeypatch):
 
     try:
         monkeypatch.delenv(core._CUDNN_BAD_ENGINES_ENV, raising=False)
-        before = run()
+        before = run(may_skip=True)
         candidates = sorted(
             {n for names in before for n in names if not any(e in n for e in listed)}
         )
@@ -1100,7 +1100,12 @@ def test_cudnn_layer_winner_follows_the_engine_exclusion(key, monkeypatch):
             core, "_BAD_CUDNN_ENGINES", (*core._BAD_CUDNN_ENGINES, extra)
         )
         monkeypatch.setenv(core._CUDNN_BAD_ENGINES_ENV, "1")
-        after = run()
+        # The second run may skip only where a graph offers nothing but listed
+        # engines (counted here); with a removable plan it must run.
+        after = run(
+            may_skip=not removable
+            and any(all(any(e in n for e in listed) for n in m) for m in before)
+        )
     finally:
         core._build_cudnn_moe_block_scale_grouped_gemm_graph.cache_clear()
     if removable:
