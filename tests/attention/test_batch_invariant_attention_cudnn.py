@@ -2480,6 +2480,126 @@ def test_cuda_graph_prefill_rejected_run_keeps_its_row_limit():
     )
 
 
+def test_token_head_scales_aliasing_the_workspace_raise():
+    """Split-KV decode stores its partials in the workspace while CTAs read the scales: a ``kv_cache_sf`` that shares
+    bytes with the workspace is refused before the launch, and the scales are left as they were."""
+    _skip_unless_low_bit(cudnn_class.sm100_token_head_kv, "per-(token, KV head) scales")
+    d, dtype, kv_dtype, page, pages = 128, torch.bfloat16, torch.float8_e4m3fn, 64, 128
+    i32 = dict(dtype=torch.int32, device="cuda")
+    k = torch.randn(pages, page, H_KV, d, device="cuda").to(kv_dtype)
+    v = torch.randn(pages, page, H_KV, d, device="cuda").to(kv_dtype)
+    ws = _ws()
+    k_sf = ws[: pages * page * H_KV * 4].view(torch.float32).view(pages, page, H_KV)
+    k_sf.fill_(1.0)
+    v_sf = torch.ones(pages, page, H_KV, device="cuda")
+    q = torch.randn(1, H_Q, d, dtype=dtype, device="cuda")
+    w = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+        ws, "NHD", backend="auto", batch_invariant=True
+    )
+    w.plan(
+        torch.tensor([0, pages], **i32),
+        torch.arange(pages, **i32),
+        torch.tensor([page], **i32),
+        H_Q,
+        H_KV,
+        d,
+        page,
+        data_type=kv_dtype,
+        q_data_type=dtype,
+        use_token_head_sf=True,
+    )
+    with pytest.raises(BatchInvariantUnsupportedError, match="workspace"):
+        w.run(q, (k, v), kv_cache_sf=(k_sf, v_sf))
+    torch.cuda.synchronize()
+    assert bool((k_sf == 1.0).all())
+
+
+def test_cuda_graph_decode_replans_outside_inference_mode():
+    """A use_cuda_graph=True decode wrapper built, planned and captured under ``torch.inference_mode()`` replans outside
+    it (an empty slot included): the captured tables are written in full, and each replay has the bits of an eager call."""
+    d, dtype, B = 128, torch.bfloat16, 4
+    cache, perm, q = _graph_pool(d, dtype, B)
+    i32 = dict(dtype=torch.int32, device="cuda")
+    opts = dict(q_data_type=dtype, kv_data_type=dtype)
+    with torch.inference_mode():
+        w = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+            _ws(),
+            "NHD",
+            use_cuda_graph=True,
+            paged_kv_indptr_buffer=torch.zeros(B + 1, **i32),
+            paged_kv_indices_buffer=torch.zeros(_GRAPH_POOL, **i32),
+            paged_kv_last_page_len_buffer=torch.zeros(B, **i32),
+            backend="auto",
+            batch_invariant=True,
+        )
+        w.plan(
+            *_graph_tables([300, 40, 129, 64], perm), H_Q, H_KV, d, _GRAPH_PAGE, **opts
+        )
+        out = torch.empty_like(q)
+        w.run(q, cache, out=out)
+        graph = _capture(lambda: w.run(q, cache, out=out))
+    for lens in ([129, 0, 300, 40], [300, 40, 129, 64]):
+        w.plan(*_graph_tables(lens, perm), H_Q, H_KV, d, _GRAPH_PAGE, **opts)
+        out.fill_(3.0)
+        graph.replay()
+        torch.cuda.synchronize()
+        eager = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+            _ws(), "NHD", backend="auto", batch_invariant=True
+        )
+        eager.plan(*_graph_tables(lens, perm), H_Q, H_KV, d, _GRAPH_PAGE, **opts)
+        assert torch.equal(
+            out.clone().view(torch.int16), eager.run(q, cache).view(torch.int16)
+        ), lens
+
+
+def test_cuda_graph_decode_freezes_scales_lse_and_sinks():
+    """A use_cuda_graph=True fp8 decode wrapper fixes the per-tensor scales, the LSE mode and the presence of sinks at its
+    first run(): a replay holds the captured values, so a later run() with other values raises before any launch."""
+    _skip_unless_low_bit(cudnn_class.sm100_fp8_kv, "an fp8 KV cache")
+    d, dtype, B = 128, torch.bfloat16, 4
+    cache, perm, q = _graph_pool(d, dtype, B)
+    cache = cache.to(torch.float8_e4m3fn)
+    i32 = dict(dtype=torch.int32, device="cuda")
+    w = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+        _ws(),
+        "NHD",
+        use_cuda_graph=True,
+        paged_kv_indptr_buffer=torch.zeros(B + 1, **i32),
+        paged_kv_indices_buffer=torch.zeros(_GRAPH_POOL, **i32),
+        paged_kv_last_page_len_buffer=torch.zeros(B, **i32),
+        backend="auto",
+        batch_invariant=True,
+    )
+    w.plan(
+        *_graph_tables([300, 40, 129, 64], perm),
+        H_Q,
+        H_KV,
+        d,
+        _GRAPH_PAGE,
+        q_data_type=dtype,
+        kv_data_type=torch.float8_e4m3fn,
+    )
+    out = torch.empty_like(q)
+    w.run(q, cache, out=out, k_scale=1.0, v_scale=1.0)
+    first = out.clone()
+    for change in (
+        dict(k_scale=1.0, v_scale=2.0),
+        dict(k_scale=0.5, v_scale=1.0),
+        dict(k_scale=1.0, v_scale=1.0, return_lse=True),
+        dict(
+            k_scale=1.0,
+            v_scale=1.0,
+            sinks=torch.zeros(H_Q, dtype=torch.float32, device="cuda"),
+        ),
+    ):
+        with pytest.raises(BatchInvariantUnsupportedError, match="first run"):
+            w.run(q, cache, out=out, **change)
+    torch.cuda.synchronize()
+    assert torch.equal(out.view(torch.int16), first.view(torch.int16))
+    w.run(q, cache, out=out, k_scale=1.0, v_scale=1.0)
+    assert torch.equal(out.view(torch.int16), first.view(torch.int16))
+
+
 def test_ragged_hnd_output_aliasing_the_cache_raises():
     """The ragged wrapper with head-major K / V refuses an output that shares bytes with the caller's K / V (not only with
     the token-major copy it runs on)."""

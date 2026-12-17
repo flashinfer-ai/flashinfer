@@ -1286,19 +1286,23 @@ class CudnnBatchInvariantAttention:
         rows_null = torch.zeros(f["rows"], dtype=torch.bool)
         for i in torch.nonzero(null).flatten().tolist():
             rows_null[int(qo_host[i]) : int(qo_host[i + 1])] = True
-        # publish
-        g["seq_q"].view(-1).copy_(torch.where(null, 0, q_lens).to(torch.int32), **nb)
-        g["seq_kv"].view(-1).copy_(kv_lens.to(torch.int32), **nb)
-        g["q_off"].view(-1).copy_(qo_host, **nb)
-        table = g["table"].view(B, f["Pmax"])
-        if new_table is None:
-            table.zero_()
-        else:
-            table.copy_(new_table)
-        if key_words is not None:
-            g["key_mask"].copy_(key_words)
-        f["null_mask"].copy_(rows_null, **nb)
-        f["row_valid"].copy_(torch.arange(f["rows"]) < total, **nb)
+        # publish. The captured tables may be inference tensors (built under torch.inference_mode()); under inference mode
+        # every in-place write is legal, so a replan on either side cannot stop after a partial publish
+        with torch.inference_mode():
+            g["seq_q"].view(-1).copy_(
+                torch.where(null, 0, q_lens).to(torch.int32), **nb
+            )
+            g["seq_kv"].view(-1).copy_(kv_lens.to(torch.int32), **nb)
+            g["q_off"].view(-1).copy_(qo_host, **nb)
+            table = g["table"].view(B, f["Pmax"])
+            if new_table is None:
+                table.zero_()
+            else:
+                table.copy_(new_table)
+            if key_words is not None:
+                g["key_mask"].copy_(key_words)
+            f["null_mask"].copy_(rows_null, **nb)
+            f["row_valid"].copy_(torch.arange(f["rows"]) < total, **nb)
         if first:
             self._fixed = f
         self._planned = dict(
@@ -1445,6 +1449,24 @@ class CudnnBatchInvariantAttention:
                 f"lse_base {lse_base!r} / lse_layout {lse_layout!r}",
                 'lse_base "log2" or "ln", lse_layout "NH" or "HN"',
             )
+        if self.graph:
+            # the LSE mode, the sinks and the per-tensor scales select the captured graph or are values captured with it
+            # (cuDNN-FE descales): a replay cannot follow a change, so the wrapper's first successful run() fixes them
+            asked = (
+                bool(return_lse),
+                (lse_base, lse_layout) if return_lse else None,
+                sinks is not None,
+                (k_scale, v_scale) if per_tensor else None,
+            )
+            frozen = None if self._fixed is None else self._fixed.get("run")
+            if frozen is not None and asked != frozen:
+                raise unsupported(
+                    CLASS,
+                    "run() of a use_cuda_graph=True wrapper with (return_lse, LSE base and layout, sinks given, "
+                    f"(k_scale, v_scale)) = {asked} after {frozen}",
+                    "the LSE mode, the presence of sinks and the per-tensor scales of the wrapper's first run() (build "
+                    "another wrapper for other values)",
+                )
         Hq, _Hkv, D, dt, T = p["Hq"], p["Hkv"], p["D"], p["dt"], p["total_q"]
         q_source = q
         q = q.reshape(-1, Hq, D) if q.dim() != 3 else q
@@ -1487,6 +1509,15 @@ class CudnnBatchInvariantAttention:
             k, v = (x.transpose(0, 1).contiguous() for x in (k, v))
         self._check_kv(p, k, v)
         sf = tuple(kv_cache_sf) if fmt in _SCALED_FMTS else ()
+        if sf and engine.scales_overlap_storage(
+            tuple(x for x in (self.workspace, self._own_ws) if x is not None), *sf
+        ):
+            raise unsupported(
+                CLASS,
+                "kv_cache_sf that aliases the float workspace buffer",
+                "scale tensors disjoint from the workspace (a split-KV launch stores its partials there while CTAs read "
+                "the scales)",
+            )
         if fmt == "nvfp4":
             err = engine.check_block_scales(*sf, k, v, D)
             if err is not None:
@@ -1568,6 +1599,8 @@ class CudnnBatchInvariantAttention:
             self._fixed["pool"] = min(
                 self._fixed.get("pool", k.shape[0]), k.shape[0], v.shape[0]
             )
+        if self.graph and self._fixed is not None:
+            self._fixed.setdefault("run", asked)
         if thd_graph and self._fixed is not None:
             # committed only after a successful launch: a rejected run() leaves the bound alone
             self._fixed["run_rows"] = min(self._fixed.get("run_rows", T), T)
@@ -1844,13 +1877,16 @@ class CudnnBatchInvariantAttention:
             return self._execute(p, *args)
         if staged is not None:
             rows = staged[0].shape[0]
-            staged[0].copy_(
-                out.transpose(1, 2).reshape(-1, *staged[0].shape[1:])[:rows]
-            )
-            if staged[1] is not None:
-                staged[1].copy_(
-                    stats.transpose(1, 2).reshape(-1, staged[1].shape[1])[:rows]
+            with (
+                torch.inference_mode()
+            ):  # the caller's out / lse may be inference tensors
+                staged[0].copy_(
+                    out.transpose(1, 2).reshape(-1, *staged[0].shape[1:])[:rows]
                 )
+                if staged[1] is not None:
+                    staged[1].copy_(
+                        stats.transpose(1, 2).reshape(-1, staged[1].shape[1])[:rows]
+                    )
 
     def _stage(self, q: torch.Tensor, with_stats: bool, rows: int):
         """Padded copies of q (zero rows past the batch) and padded O / Stats outputs, kept per shape."""
@@ -1865,7 +1901,8 @@ class CudnnBatchInvariantAttention:
                 else None,
             )
             self._staging[key] = buf
-        buf[0][: q.shape[0]].copy_(q)
+        with torch.inference_mode():  # the buffers may be inference tensors
+            buf[0][: q.shape[0]].copy_(q)
         return buf
 
     def _workspace(self, nbytes: int) -> torch.Tensor:
