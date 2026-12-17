@@ -54,14 +54,16 @@ TMEM columns: S^T [0,128), U^T [128,192) (then W bf16 in [128,160)),
 O1/O2 double buffered [192,448) (buffer b: O1 [192 + 128 b, +64), O2 [256 + 128 b,
 +64); the bf16 state copy read by U / O1 of chunk l lives in the O2 half of buffer
 l % 2 until O2 of chunk l, which waits mbs, overwrites it), V'^T [448,512) (then
-fV' bf16 in [448,480) and V' bf16 in [480,512)).  Lazy decay: S_true = lam * S_tmem (lam *= e_C per chunk; when
-the next lam would drop below 1e-12 the chain rescales S_tmem by it before the
-update and resets lam = 1), folded into the per-token tables.  A chunk with
+fV' bf16 in [448,480) and V' bf16 in [480,512)).  Lazy decay represents the state as
+S_true = lam * S_tmem and multiplies lam by e_C per chunk. For BF16, the chain
+folds this factor into S_tmem and resets lam to 1 below the 1e-12 threshold.  A chunk with
 e_C < 2^-40 drops the decayed state instead: no rescale, and warp 8's state
 update overwrites S_tmem (S^T = (f V'^T) K).
 
-16-bit operands ("bf16" below) follow Q/K/V: BF16 or FP16. FP16 updates stay
-in physical state units instead of being amplified by inverse lazy decay.
+16-bit operands follow Q/K/V: BF16 or FP16. For FP16, keep the lazy scale in
+[1, 2) so neither the state nor the update operand grows before conversion.
+For a scale in [0.5, 1), double the scale and halve the accumulator in the
+first state MMA. Stronger decay uses an explicit rescale when retaining state.
 States are V-first.
 
 MODE 0: whole sequences (grid (Hv, N)); optional device-side two-sequence pick.
@@ -76,6 +78,8 @@ MODE 2: contexts >= 1 from the combined start states SB, with outputs.
 
 import cutlass
 from cutlass import cute, pipeline, utils
+from cutlass._mlir.dialects import llvm
+from cutlass.cutlass_dsl import dsl_user_op
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.experimental.primitives.nvvm_wrapper import (
     MMALayout,
@@ -83,6 +87,8 @@ from cutlass.experimental.primitives.nvvm_wrapper import (
     stmatrix,
     tcgen05_fence,
 )
+
+from flashinfer.gdn_kernels._umma_helpers import f16_idesc, sdesc_mn_sw128
 
 C = 64
 D = 128
@@ -105,6 +111,46 @@ BAR_P = 6
 BAR_R = 7
 BAR_E = 4
 DROP = 2.0**-40
+
+
+@dsl_user_op
+def mma_with_half_state(state, update, key_tile, *, loc=None, ip=None):
+    """Issue the first FP16 state MMA with its FP32 accumulator scaled by 1/2."""
+    # The key tile is MN-major SW128, with 8-token atoms and 64-key halves.
+    start = (key_tile.iterator.toint() & 0x3FFFF) >> 4
+    key_desc = sdesc_mn_sw128(C * 128, 8 * 128) | cutlass.Uint64(start)
+    descriptor = f16_idesc(D, C, b_mn_major=True)
+    with cute.arch.elect_one():
+        llvm.inline_asm(
+            None,
+            [
+                state.iterator.toint().ir_value(loc=loc, ip=ip),
+                update.iterator.toint().ir_value(loc=loc, ip=ip),
+                key_desc.ir_value(loc=loc, ip=ip),
+                descriptor.ir_value(loc=loc, ip=ip),
+            ],
+            "tcgen05.mma.cta_group::1.kind::f16 [$0], [$1], $2, $3, 1, 1;",
+            "r,r,l,r",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+
+
+@cute.jit
+def accumulate_state(mma, state, update, key, key_tile, keep, halve):
+    mma.set(tcgen05.Field.ACCUMULATE, keep)
+    for k in cutlass.range_constexpr(C // 16):
+        if cutlass.const_expr(k == 0 and update.element_type is cutlass.Float16):
+            if halve:
+                mma_with_half_state(state, update[None, None, k], key_tile)
+            else:
+                cute.gemm(mma, state, update[None, None, k], key[None, None, k], state)
+        else:
+            cute.gemm(mma, state, update[None, None, k], key[None, None, k], state)
+        mma.set(tcgen05.Field.ACCUMULATE, True)
 
 
 def kmajor(dt, rows, cols, stages=None):
@@ -484,6 +530,8 @@ def tc_kernel(
     )
     sWe = smem.allocate_tensor(cutlass.Float32, cute.make_layout(C), 16)
     sFi = smem.allocate_tensor(cutlass.Float32, cute.make_layout(C), 16)
+    if cutlass.const_expr(io is cutlass.Float16):
+        sHalfState = smem.allocate_tensor(cutlass.Int32, cute.make_layout(1), 4)
     sA = smem.allocate_tensor(
         io, a_layout.outer, byte_alignment=1024, swizzle=a_layout.inner
     )
@@ -731,11 +779,6 @@ def tc_kernel(
             cute.arch.barrier_arrive(barrier_id=BAR_S, number_of_threads=160)
 
             lam = cutlass.Float32(1.0)
-            # FP16 updates stay in physical units: inverse lazy decay can
-            # overflow a representable update before its state MMA.
-            lam_min = 1.0e-12
-            if cutlass.const_expr(io is not cutlass.BFloat16):
-                lam_min = 1.0
             for cl in range(nloc):
                 st = cl % STAGES
                 ob = cl % 2
@@ -748,10 +791,22 @@ def tc_kernel(
                 # e_C < 2^-40: the decayed state e_C S is dropped (the S update
                 # overwrites it, see warp 8), so no rescale round trip on the chain.
                 resc = cutlass.Int32(0)
-                if lres < lam_min:
-                    lnext = cutlass.Float32(1.0)
-                    if sF[2 * C, st] >= DROP:
-                        resc = 1
+                if cutlass.const_expr(io is cutlass.Float16):
+                    halve = cutlass.Int32(0)
+                    if lres < 0.5:
+                        lnext = cutlass.Float32(1.0)
+                        if sF[2 * C, st] >= DROP:
+                            resc = 1
+                    elif lres < 1.0:
+                        lnext = lres * 2.0
+                        halve = 1
+                    if tid == 0:
+                        sHalfState[0] = halve
+                else:
+                    if lres < 1.0e-12:
+                        lnext = cutlass.Float32(1.0)
+                        if sF[2 * C, st] >= DROP:
+                            resc = 1
 
                 if tid < C:
                     e_t = sF[tid, st]
@@ -1041,16 +1096,10 @@ def tc_kernel(
                 fb_av = mma64v.make_fragment_B(thr64v.partition_B(sA[None, None, st]))
                 fb_m = mma64.make_fragment_B(thr64.partition_B(sM[None, None, st]))
 
-                fb_kt_lo = mma64tm.make_fragment_B(
-                    thr_tm.partition_B(
-                        cute.local_tile(sKt[None, None, st], (C, C), (0, 0))
-                    )
-                )
-                fb_kt_hi = mma64tm.make_fragment_B(
-                    thr_tm.partition_B(
-                        cute.local_tile(sKt[None, None, st], (C, C), (1, 0))
-                    )
-                )
+                kt_lo = cute.local_tile(sKt[None, None, st], (C, C), (0, 0))
+                kt_hi = cute.local_tile(sKt[None, None, st], (C, C), (1, 0))
+                fb_kt_lo = mma64tm.make_fragment_B(thr_tm.partition_B(kt_lo))
+                fb_kt_hi = mma64tm.make_fragment_B(thr_tm.partition_B(kt_hi))
                 tOc = tO_a
                 tO2c = tO2_a
                 tSbc = tSb0
@@ -1059,7 +1108,7 @@ def tc_kernel(
                     tO2c = tO2_b
                     tSbc = tSb1
                 cute.arch.mbarrier_wait(full + st, (cl // STAGES) % 2)
-                # The chain skips the rescale iff e_C < 2^-40: then S = (f V'^T) K.
+                # Strong decay drops the previous state, so the first MMA overwrites it.
                 keep_s = sF[2 * C, st] >= DROP
                 # U = S^T K^T in two key halves: [0, 64) as soon as the chain's
                 # S_lo copy is in (BAR_S), [64, 128) after the epilogue's S_hi (BAR_SH).
@@ -1114,29 +1163,18 @@ def tc_kernel(
 
                 cute.arch.barrier(barrier_id=BAR_P, number_of_threads=160)
                 tcgen05_fence("after_thread_sync")
-                mma64tm.set(tcgen05.Field.ACCUMULATE, keep_s)
-                for k in cutlass.range_constexpr(C // 16):
-                    cute.gemm(
-                        mma64tm,
-                        tS_lo,
-                        tPa[None, None, k],
-                        fb_kt_lo[None, None, k],
-                        tS_lo,
-                    )
-                    mma64tm.set(tcgen05.Field.ACCUMULATE, True)
+                halve_state = cutlass.Boolean(False)
+                if cutlass.const_expr(io is cutlass.Float16):
+                    halve_state = sHalfState[0] == 1
+                accumulate_state(
+                    mma64tm, tS_lo, tPa, fb_kt_lo, kt_lo, keep_s, halve_state
+                )
 
                 with cute.arch.elect_one():
                     tcgen05.commit(mbs)
-                mma64tm.set(tcgen05.Field.ACCUMULATE, keep_s)
-                for k in cutlass.range_constexpr(C // 16):
-                    cute.gemm(
-                        mma64tm,
-                        tS_hi,
-                        tPa[None, None, k],
-                        fb_kt_hi[None, None, k],
-                        tS_hi,
-                    )
-                    mma64tm.set(tcgen05.Field.ACCUMULATE, True)
+                accumulate_state(
+                    mma64tm, tS_hi, tPa, fb_kt_hi, kt_hi, keep_s, halve_state
+                )
                 with cute.arch.elect_one():
                     tcgen05.commit(sdone)
                 if do_out == 1:

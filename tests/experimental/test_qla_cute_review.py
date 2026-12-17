@@ -126,6 +126,40 @@ def test_fp16_update_stays_finite(first_gate):
     torch.testing.assert_close(output, expected, atol=0, rtol=0)
 
 
+def test_fp16_next_chunk_stays_finite():
+    from flashinfer.gdn_prefill import chunk_gated_delta_rule
+
+    q, k, v = sparse_inputs(128, torch.float16)
+    gate = torch.ones(128, 1, device="cuda")
+    gate[0] = 0.625
+    beta = torch.zeros_like(gate)
+    beta[63] = 1
+    v[63, 0, 0] = 40960
+    initial = torch.zeros(1, 1, 128, 128, device="cuda")
+    initial[0, 0, 0, 0] = 49152
+    offsets = torch.tensor([0, 128], device="cuda", dtype=torch.int64)
+    output, state = chunk_gated_delta_rule(
+        q,
+        k,
+        v,
+        gate,
+        beta,
+        initial_state=initial,
+        output_final_state=True,
+        cu_seqlens=offsets,
+        backend="qla_cute",
+    )
+    # The first chunk halves the accumulator and leaves a lazy scale of 1.25.
+    # The second chunk must carry the physical state of 40960 forward.
+    expected = torch.zeros_like(output)
+    expected[:63, 0, 0] = 30720 / math.sqrt(128)
+    expected[63:, 0, 0] = 40960 / math.sqrt(128)
+    expected_state = torch.zeros_like(state)
+    expected_state[0, 0, 0, 0] = 40960
+    torch.testing.assert_close(output, expected, atol=0, rtol=0.005)
+    torch.testing.assert_close(state, expected_state, atol=0.25, rtol=0)
+
+
 @pytest.mark.parametrize(
     "dtype,route",
     [
