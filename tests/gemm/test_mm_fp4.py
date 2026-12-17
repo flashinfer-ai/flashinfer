@@ -20,7 +20,10 @@ from flashinfer.utils import (
     version_at_least,
     LibraryError,
 )
-from flashinfer.gemm.gemm_base import CUDNN_FP4_MXFP4_SM120_CUDNN_VERSION_ERROR
+from flashinfer.gemm.gemm_base import (
+    CUDNN_FP4_MXFP4_SM120_CUDNN_VERSION_ERROR,
+    _MIN_B12X_CUDA_VERSION,
+)
 from flashinfer.jit.cpp_ext import is_cuda_version_at_least
 from tests.utils.test_helpers.pdl import late_store
 
@@ -457,6 +460,69 @@ def test_mm_fp4_b12x_short_k_multi_wave():
             reference.reshape(-1).float(), res.reshape(-1).float(), dim=0
         ).item()
         assert cos_sim > 0.97
+
+
+def _skip_unless_nvfp4_cute_dsl_backend(backend):
+    """Skip where mm_fp4 does not offer *backend* for NVFP4 with 128x4 scales."""
+    cc = get_compute_capability(torch.device("cuda"))
+    if not mm_fp4.is_backend_supported(backend, cc[0] * 10 + cc[1]):
+        pytest.skip(f"{backend} is not supported on SM{cc[0]}{cc[1]}")
+    # SM12x cute-dsl needs CUDA 13, read from torch.version.cuda as its runner
+    # does (and as test_mm_fp4_sm12x_cute.py skips).
+    if (
+        backend == "cute-dsl"
+        and cc[0] == 12
+        and (
+            torch.version.cuda is None
+            or not version_at_least(torch.version.cuda, "13.0")
+        )
+    ):
+        pytest.skip("SM12x cute-dsl requires CUDA 13 or newer")
+    if backend == "b12x" and not is_cuda_version_at_least(str(_MIN_B12X_CUDA_VERSION)):
+        pytest.skip(f"b12x NVFP4 backend requires CUDA {_MIN_B12X_CUDA_VERSION}+.")
+    from flashinfer.cute_dsl.availability import (
+        is_cute_dsl_arch_supported,
+        is_cute_dsl_available,
+    )
+
+    if not is_cute_dsl_available():
+        pytest.skip(f"the {backend} backend requires nvidia-cutlass-dsl")
+    if not is_cute_dsl_arch_supported(*cc):
+        pytest.skip(f"the installed CuTe DSL cannot target SM{cc[0]}{cc[1]}")
+
+
+@pytest.mark.parametrize("backend", ["cute-dsl", "b12x"])
+def test_mm_fp4_cute_dsl_without_alpha_in_cuda_graph(backend, monkeypatch):
+    # alpha=None under CUDA graphs, captured before the cached 1.0 exists. Replayed in reverse order, each
+    # graph must match the eager reference, so neither reads a 1.0 that only
+    # the other fills.
+    from flashinfer.gemm import gemm_mm_fp4_cute_dsl
+
+    _skip_unless_nvfp4_cute_dsl_backend(backend)
+    m, n, k = 128, 512, 512
+    _, _, a_fp4, a_s, b_fp4, b_s, _ = _nvfp4_operands(m, n, k)
+
+    def run(out):
+        mm_fp4(a_fp4, b_fp4.T, a_s, b_s.T, None, torch.bfloat16, out, backend=backend)
+
+    # Running the reference eagerly also compiles the kernel, which cannot
+    # happen during capture. It passes alpha=None, like the captured calls, so
+    # the autotuner picks the same tactic for both.
+    ref = torch.empty([m, n], device="cuda", dtype=torch.bfloat16)
+    run(ref)
+    monkeypatch.setattr(gemm_mm_fp4_cute_dsl, "_CUTE_DSL_ALPHA_ONE_CACHE", {})
+    outs, graphs = [], []
+    for _ in range(2):
+        out = torch.empty([m, n], device="cuda", dtype=torch.bfloat16)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            run(out)
+        outs.append(out)
+        graphs.append(graph)
+    graphs[1].replay()
+    graphs[0].replay()
+    torch.cuda.synchronize()
+    assert torch.equal(outs[1], ref) and torch.equal(outs[0], ref)
 
 
 def test_mm_fp4_cute_dsl_misaligned_n_raises():
