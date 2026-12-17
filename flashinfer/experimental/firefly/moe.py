@@ -26,8 +26,9 @@ values and block scales with a unit global scale, no row scales). The kernel seq
   epilogue quantizes the activation's output to NVFP4 with block scales only): token-major, as CTA pairs where
   ``two_cta_gate_up``, and those pairs of a gated activation weight-major over each pair's live rows on SM100 / SM103
   (``Rules.gate_up_w256``, also where ``Rules.gate_up_w256_pairs``; by die where ``DieRules.gate_up_w256``), after
-  ``BlockScales`` has written the activation block scales in the MMA's layout instead of ScatterChunks' copy -> down (weight-major, or token-major CTA pairs over ScatterChunks' pair tiles
-  where ``down_pairs``) -> reduce.
+  ``BlockScales`` has written the activation block scales in the MMA's layout instead of ScatterChunks' copy -> down
+  (weight-major, or token-major CTA pairs over ScatterChunks' pair tiles where ``down_pairs``; unfused on SM100 /
+  SM103 weight-major CTA pairs over each pair's live rows where ``Rules.down_w256``) -> reduce.
 
 The schedule rules are in ``schedule`` (tuned on SM100); on sm_107a (Rubin) ``schedule_sm107``'s apply on top of
 them (weight pairs in the short batches, MMAs of K 128 and other CTA-pair limits in the long batches, fewer direct-path
@@ -62,10 +63,11 @@ skips them (no row, weight not read, a zero row in front of ``routed`` for Reduc
 
 Per-tensor input (``per_token_scale=False``, FlashInfer's ``QuantConfig(per_token_scale=False)``): the same kernels
 with ``unit_a_gs`` / ``row_scales=False``: no row scale is loaded, copied or multiplied, except by the short batches'
-gate/up without Scatter (block_m <= 32), which keeps the per-token kernel and reads unit row scales (without its
-row-scale loads that epilogue was 0.5-2% slower at H = 2048, M = 8-32). The outputs equal those of a per-token call
-whose row scales are all 1. A calibrated activation scale is the caller's to fold into the gate/up's
-per-expert ``w1_gs``, as FlashInfer's per-tensor backends fold it into their ``w1_alpha``.
+gate/up without Scatter (block_m <= 32) and the long batches' weight-major gate/up pairs (w256), which keep the
+per-token kernel and read unit row scales (without their row-scale loads those epilogues were slower: 0.5-2% at
+H = 2048, M = 8-32; the w256 gate/up about 5%). The outputs equal those of a per-token call whose row scales are
+all 1. A calibrated activation scale is the caller's to fold into the gate/up's per-expert ``w1_gs``, as
+FlashInfer's per-tensor backends fold it into their ``w1_alpha``.
 
 Options matching FlashInfer's CuTe-DSL backend: ``activation=SiTU(...)``, ``enable_pdl=False`` (the same kernels
 launched without PDL).
@@ -403,6 +405,7 @@ class _GemmSpec(NamedTuple):
         False  # CTA pairs: token-major over the pair table, or weight-major (wm2)
     )
     wide: bool = False  # two N tiles per pair tile
+    w256: bool = False  # the weight-major variable-N pairs (Rules.down_w256)
     eroute: bool = False  # the fused down without Scatter: each row's token and weight through eroute
 
 
@@ -608,8 +611,8 @@ class CuteMoE:
         self.fused_finalize = use_fused_finalize
         self.enable_pdl = enable_pdl is not False
         # per-tensor input: the kernels take no row scales (GroupedGemm / DirectGemm unit_a_gs, Scatter /
-        # ScatterChunks / RouteInput row_scales=False). Except the gate/up without Scatter (block_m <= 32, route_rows): there the per-token kernel reads unit row
-        # scales from ``_ones`` (_queue_gate_up)
+        # ScatterChunks / RouteInput row_scales=False). Except the gate/up without Scatter (block_m <= 32, route_rows)
+        # and the w256 gate/up: there the per-token kernel reads unit row scales from ``_ones`` (_queue_gate_up)
         self.row_scales = bool(per_token_scale)
         dev = torch.device("cuda") if device is None else torch.device(device)
         # an index-less "cuda" is the current device, so the weights' devices compare equal
@@ -677,11 +680,18 @@ class CuteMoE:
         self._mtab = torch.arange(
             max_tokens + 1, dtype=torch.int32, device=self.dev
         )  # M at index M (_tokens_arg)
-        # per-tensor input: unit row scales for the gate/up without Scatter (_queue_gate_up)
+        # per-tensor input: unit row scales for the gate/up without Scatter (a token's) and the w256 gate/up (a padded
+        # routed row's: at most M * topk + E * 256 rows) (_queue_gate_up)
         self._ones = (
             None
             if self.row_scales
-            else torch.ones(max_tokens, dtype=torch.float32, device=self.dev)
+            else torch.ones(
+                max_tokens * topk + self.E * 256
+                if self.gated and self.rules.gate_up_w256()
+                else max_tokens,
+                dtype=torch.float32,
+                device=self.dev,
+            )
         )
         d = self._dummy
         self._dc = _Call(*(d,) * (len(_Call._fields) - 1), dummy=True)
@@ -755,19 +765,26 @@ class CuteMoE:
             and (self.gated or self.I % 256 == 0)
         )
         w256 = two and w256_ok
+        # long batches, unfused: the down GEMM as weight-major variable-N CTA pairs (Rules.down_w256; GroupedGemm
+        # w256), over each expert's 128-row blocks two by two (the pair table) or the gate/up pairs' 256-row padding
+        down_w256 = long and rules.down_w256(
+            m, T, self.I, self.E_total, self.fused_finalize
+        )
         # long batches: the down GEMM as token-major CTA pairs (Rules.down_pairs); by die after a 1-CTA gate/up not
         # where DieRules.long_down says so (then fused: 1-CTA token-major; unfused: weight-major, as CTA pairs where
         # two_cta_down)
         dpair = (
             long
+            and not down_w256
             and rules.down_pairs(m, T, H, self.I, self.E_total, self.fused_finalize)
             and not (die_w2 and not dr.long_down(H, two))
         )
         # w256 over the pair table (Rules.gate_up_pair_table): the rows padded to 128 as without the pairs (each pair
         # an expert's 128-row blocks two by two, ScatterChunks(pairs)), so that a down GEMM not over the pair table
         # itself keeps its plan (rows padded to 256 make it skip their empty halves in a static order); where the down
-        # runs over the table, the rows padded to 256 cost it nothing and the gate/up enumerates its pairs directly
-        tbl = w256 and not dpair and rules.gate_up_pair_table()
+        # runs over the table, or is the w256 down (which takes the 256-row pairs as they are), the rows padded to 256
+        # cost it nothing and the gate/up enumerates its pairs directly
+        tbl = w256 and not dpair and not down_w256 and rules.gate_up_pair_table()
         pad = 2 * bm if two and not tbl else bm
         rows = cdiv(m * T + E * (pad - 1), pad) * pad
         mb = token_bucket(m, self.max_tokens)
@@ -778,8 +795,13 @@ class CuteMoE:
             w256=w256,
             tbl=tbl,
             # the rows padded to 256 (the gate/up pairs without their table): the down GEMM skips the empty halves
+            # (the w256 down: pairs them as they are)
             two_rows=pad == 2 * bm,
             dpair=dpair,
+            down_w256=down_w256,
+            # the pair table (ScatterChunks(pairs)): the token-major down pairs', the gate/up's, the w256 down's over
+            # rows padded to 128
+            ptab=dpair or tbl or (down_w256 and pad == bm),
             die_w1=die_w1,
             die_w2=die_w2,
             pad=pad,
@@ -849,7 +871,7 @@ class CuteMoE:
             rtok=rows * 4 if fused else 0,
             rwt=rows * 4 if fused else 0,
             # the down GEMM's pair tiles (count, then each pair's first block; at most tiles of them)
-            pairs=(tiles + 1) * 4 if g["dpair"] or g["tbl"] else 0,
+            pairs=(tiles + 1) * 4 if g["ptab"] else 0,
         )
         return sz
 
@@ -1226,9 +1248,7 @@ class CuteMoE:
             else dummy,
             eroute=ws.view("eroute", (E * g["mb"],), i32) if c.ns else dummy,
             tbase=ws.view("tbase", (tiles,), i32) if c.place else dummy,
-            pairs=ws.view("pairs", (tiles + 1,), i32)
-            if g["dpair"] or g["tbl"]
-            else dummy,
+            pairs=ws.view("pairs", (tiles + 1,), i32) if g["ptab"] else dummy,
             ecount=ws.view("ecount", (E,), i32) if c.ranked else dummy,
             # long batches: the gate/up gathers the input rows by token (GroupedGemm x_gather) and ScatterChunks writes
             # each row's token (Int32, in q) instead of copying the FP4 row
@@ -1325,7 +1345,7 @@ class CuteMoE:
                 fused=fused,
                 base=base,
                 row_scales=self.row_scales,
-                pairs=g["dpair"] or g["tbl"],
+                pairs=g["ptab"],
                 totals_first=atomic_offsets(m, long),
                 block_scales=g["w256"],
             )
@@ -1454,10 +1474,11 @@ class CuteMoE:
         gu_ev = weight_evict("GU", m, H // 512 if gu.block_k == 512 else 0, long, bm)
         if g["tbl"]:
             gu_ev = False  # (the pair table's tiles: no next-row-block expert at hand)
-        # per-tensor input: the gate/up loads no row scales (unit_a_gs), except without Scatter (route_rows): there the
-        # per-token kernel reads unit row scales (self._ones), the one compiled for per-token input. Its epilogue
-        # without the row-scale loads made cohere-nmc1.0 / qwen3.6-35b M=8-32 0.5-2% slower (the per-tensor A/B)
-        unit_gs = not self.row_scales and not ns
+        # per-tensor input: the gate/up loads no row scales (unit_a_gs), except without Scatter (route_rows) and as
+        # w256: there the per-token kernel reads unit row scales (self._ones), the one compiled for per-token input.
+        # Their epilogues without the row-scale loads made cohere-nmc1.0 / qwen3.6-35b M=8-32 0.5-2% slower, the w256
+        # gate/up about 5% (DeepSeek V4.1 Flash at M = 16384)
+        unit_gs = not self.row_scales and not ns and not g["w256"]
         # long batches with the fused finalize: the gate/up's load warp zeroes the output (ScatterChunks' serial pass
         # did before: dsv3 M=16384 54 instead of 17 us), not its epilogue (where H is small the epilogue limits)
         zero_rows = long and fused
@@ -1534,7 +1555,7 @@ class CuteMoE:
         fused, ns, place, sf_gather = self.fused_finalize, c.ns, c.place, c.sf_gather
         gu = spec.tiles
         pl.sched = pl.sched._replace(gate_up=gu)
-        ones_gs = not self.row_scales and ns
+        ones_gs = not self.row_scales and (ns or g["w256"])
         zero_rows = long and fused
         self._grouped(
             pl,
@@ -1553,9 +1574,9 @@ class CuteMoE:
             _arg("q", FP4, 16) if long or ns else _ptr(v.q, FP4, 32),
             _arg("sf", FP8, 16) if sf_gather in (1, 2) else _ptr(v.sf, FP8, 16),
             spec.weights,
-            (_ptr(self._ones, F32) if ones_gs else _arg("gs", F32))
-            if ns
-            else _ptr(v.gs, F32),
+            _ptr(self._ones, F32)
+            if ones_gs
+            else (_arg("gs", F32) if ns else _ptr(v.gs, F32)),
             _ptr(v.q2, U8),
             self._claims(v, "gu", spec.die, two),
             tiles * cdiv(N1, gu.block_n),
@@ -1572,7 +1593,9 @@ class CuteMoE:
         )
 
     def _down_spec(self, b, c):
-        """The down GEMM's launch decisions (``_GemmSpec``). Long batches, fused or as CTA pairs (``dpair``):
+        """The down GEMM's launch decisions (``_GemmSpec``). Long batches where ``Rules.down_w256``: weight-major
+        variable-N CTA pairs (``GroupedGemm(w256=True)``), by die or ``wsplit``. Long batches, fused or as CTA pairs
+        (``dpair``):
         token-major (GroupedGemm.pick_tiles_token_major), by die (the geometry's ``die_w2``) 1-CTA at bn 256 with the
         stages of ``DieRules.long_down_smem``, on sm_107a's rules the pairs over two N tiles (wide_down_pairs: K 256, the
         most stages of sm_107a's shared memory). Else weight-major (GroupedGemm.pick_tiles; unfused long batches as CTA
@@ -1600,6 +1623,25 @@ class CuteMoE:
             and m * T >= DOWN_MMA_RPE * E
             and (bool(ktk) or (wm2 and k2 >= 4096 and k2 % 256 == 0))
         )
+        if g["down_w256"]:
+            # Long batches, unfused (Rules.down_w256): weight-major variable-N CTA pairs, K 256 x 5 stages and one
+            # accumulator (256 TMEM columns), over the pair table where the rows are padded to 128 (else the 256-row
+            # pairs as they are); by die over the split copy (static per-die pair lists), else wsplit where w2 itself
+            # is split
+            die = self._die_table(b, 1) is not None and g["die_w2"]
+            skw, wname = self._split_kw(b, 1, die)
+            kw = dict(
+                two_cta=True,
+                w256=True,
+                x_gather=True,
+                x_sf_gather=3,
+                pair_table=not two,
+                unit_a_gs=True,
+                acc_stages=1,
+                k128=rules.k128(long),
+                **skw,
+            )
+            return _GemmSpec(Tiles(128, 256, 5), kw, die, wname, 1, w256=True)
         if long and (fused or g["dpair"]):
             # Long batches, fused: token-major (128 tokens x bn weight rows per tile, one CTA per SM, tiles from
             # GroupedGemm.pick_tiles_token_major), each tile row added into its token's output row with one bulk
@@ -1761,7 +1803,22 @@ class CuteMoE:
         dn = spec.tiles
         pl.sched = pl.sched._replace(down=dn)
         op = GroupedGemm(H, k2, bm, dn.block_n, dn.block_k, dn.stages, False, **spec.kw)
-        if spec.token_major:
+        if spec.w256:
+            self._grouped(
+                pl,
+                op,
+                _ptr(v.q2, FP4, 32),
+                _ptr(v.sf2, FP8, 16),
+                spec.weights,
+                _ptr(self._dummy, F32),
+                _ptr(v.routed, BF16),
+                self._claims(v, "dn", spec.die, True),
+                tiles * cdiv(H, dn.block_n),
+                stream,
+                # the pair table where the rows are padded to 128 (else the GEMM counts the rows in use)
+                count=v.pairs if spec.kw["pair_table"] else None,
+            )
+        elif spec.token_major:
             dp = spec.pairs
             self._grouped(
                 pl,
