@@ -59,6 +59,8 @@ from .jit import (
 )
 from .page import get_seq_lens
 from .prefill import (
+    _trtllm_gen_block_table,
+    _trtllm_gen_counter,
     _trtllm_gen_paged_v,
     get_batch_prefill_jit_module,
     get_batch_prefill_module,
@@ -80,7 +82,6 @@ from .utils import (
     check_has_sinks_undeclared,
     get_alibi_slopes,
     _get_cache_alibi_slopes_buf,
-    _get_trtllm_gen_multi_ctas_kv_counter_buffer,
     _get_trtllm_gen_workspace_counter_buffer,
     _resolve_trtllm_gen_multi_ctas_kv_counter_buffer,
     get_trtllm_gen_multi_ctas_kv_counter_bytes,
@@ -2894,7 +2895,8 @@ class BatchDecodeWithPagedKVCacheWrapper:
             fixed_split_size=fixed_split_size,
             disable_split_kv=disable_split_kv,
             use_token_head_sf=use_token_head_sf,
-            user_block_tables=block_tables is not None,
+            # A captured launch cannot stage a compact copy of a strided table.
+            user_block_tables=block_tables is not None and block_tables.is_contiguous(),
         )
         cudnn_auto = not trtllm_auto and self._auto_prefers_cudnn(
             q_data_type,
@@ -3288,16 +3290,16 @@ class BatchDecodeWithPagedKVCacheWrapper:
                 self._max_kv_len = max(
                     self._max_kv_len, self._block_tables.shape[-1] * page_size
                 )
-            # Allocated once per plan and reused across run() launches. The
-            # trtllm-gen kernel self-resets the counters at the end of each
-            # launch, so no per-launch re-zeroing is needed.
-            self._trtllm_gen_multi_ctas_kv_counter_buffer = (
-                _get_trtllm_gen_multi_ctas_kv_counter_buffer(
-                    batch_size,
-                    num_qo_heads,
-                    get_device_sm_count(self.device),
-                    self.device,
-                )
+            # Reused across run() launches; the kernel self-resets the counters.
+            self._trtllm_gen_multi_ctas_kv_counter_buffer = _trtllm_gen_counter(
+                self._trtllm_gen_multi_ctas_kv_counter_buffer,
+                batch_size,
+                num_qo_heads,
+                self.device,
+                self.is_cuda_graph_enabled,
+            )
+            self._block_tables = _trtllm_gen_block_table(
+                self._block_tables, self.is_cuda_graph_enabled
             )
             required_size = len(kv_lens_arr_host)
             if (

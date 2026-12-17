@@ -614,3 +614,139 @@ def test_prefill_trtllm_gen_lse_uses_the_float_workspace():
     torch.cuda.synchronize()
     assert torch.equal(out2, out)
     assert torch.isfinite(lse).all()
+
+
+def _strided_table(table):
+    wide = torch.zeros(
+        table.shape[0], 2 * table.shape[1], dtype=table.dtype, device="cuda"
+    )
+    wide[:, ::2] = table
+    wide[:, 1::2] = 0
+    return wide[:, ::2]
+
+
+def test_decode_auto_trtllm_gen_with_a_strided_block_table():
+    hq, hk, d = 32, 8, 128
+    kv, indptr, indices, last, table = _pool([64, 64], hk, d, torch.bfloat16)
+    q = torch.randn(2, hq, d, device="cuda", dtype=torch.bfloat16)
+    _, ref = _decode(
+        "auto", q, kv, indptr, indices, last, hq, hk, d, block_tables=table
+    )
+    strided = torch.stack([table[:, 0], torch.zeros_like(table[:, 0])], 1)[:, :1]
+    assert not strided.is_contiguous()
+    w, out = _decode(
+        "auto", q, kv, indptr, indices, last, hq, hk, d, block_tables=strided
+    )
+    assert w.resolved_backend == "trtllm-gen"
+    assert torch.equal(out, ref)
+
+
+def test_decode_auto_graph_declines_trtllm_gen_for_a_strided_table():
+    hq, hk, d = 32, 8, 128
+    kv, indptr, indices, last, table = _pool([1000, 2000], hk, d, torch.bfloat16)
+    w = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+        _ws(),
+        "HND",
+        use_cuda_graph=True,
+        use_tensor_cores=True,
+        backend="auto",
+        paged_kv_indptr_buffer=indptr.cuda().clone(),
+        paged_kv_indices_buffer=torch.empty(
+            int(indptr[-1]), dtype=torch.int32, device="cuda"
+        ),
+        paged_kv_last_page_len_buffer=last.cuda().clone(),
+    )
+    w.plan(
+        indptr,
+        indices,
+        last,
+        hq,
+        hk,
+        d,
+        PAGE,
+        q_data_type=torch.bfloat16,
+        block_tables=_strided_table(table),
+    )
+    assert w.resolved_backend != "trtllm-gen"
+
+
+def test_prefill_auto_trtllm_gen_with_a_strided_block_table():
+    hq, hk, d, q_lens, kv_lens = 32, 8, 128, [512, 300], [512, 300]
+    kv, indptr, indices, last, table = _pool(kv_lens, hk, d, torch.bfloat16)
+    q = torch.randn(sum(q_lens), hq, d, device="cuda", dtype=torch.bfloat16) * 0.5
+    qo = torch.tensor([0, *torch.tensor(q_lens).cumsum(0).tolist()], dtype=torch.int32)
+    args = (q, kv, qo, indptr, indices, last)
+    _, ref = _prefill("auto", *args, table, kv_lens, hq, hk, d)
+    w, out = _prefill("auto", *args, _strided_table(table), kv_lens, hq, hk, d)
+    assert w._backend == "trtllm-gen"
+    assert torch.equal(out, ref)
+
+
+def test_decode_auto_graph_replan_keeps_the_captured_counter():
+    hq, hk, d = 32, 8, 128
+    kv, indptr, indices, last, table = _pool([1000, 2000], hk, d, torch.bfloat16)
+    w = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+        _ws(),
+        "HND",
+        use_cuda_graph=True,
+        use_tensor_cores=True,
+        backend="auto",
+        paged_kv_indptr_buffer=indptr.cuda().clone(),
+        paged_kv_indices_buffer=torch.empty(
+            int(indptr[-1]), dtype=torch.int32, device="cuda"
+        ),
+        paged_kv_last_page_len_buffer=last.cuda().clone(),
+    )
+    kw = dict(q_data_type=torch.bfloat16, block_tables=table)
+    w.plan(indptr, indices, last, hq, hk, d, PAGE, **kw)
+    assert w.resolved_backend == "trtllm-gen"
+    counter = w._trtllm_gen_multi_ctas_kv_counter_buffer.data_ptr()
+    w.plan(
+        indptr, indices, torch.tensor([1, 1], dtype=torch.int32), hq, hk, d, PAGE, **kw
+    )
+    assert w._trtllm_gen_multi_ctas_kv_counter_buffer.data_ptr() == counter
+
+
+def test_ragged_mla_auto_with_an_empty_row_skips_trtllm_gen():
+    q, k, v, _ = _mla_ragged(True)
+    w = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(_ws(), "NHD", backend="auto")
+    w.plan(
+        torch.tensor([0, 0, 64], dtype=torch.int32),
+        torch.tensor([0, 0, 64], dtype=torch.int32),
+        16,
+        16,
+        192,
+        head_dim_vo=128,
+        causal=True,
+        q_data_type=torch.bfloat16,
+    )
+    assert w._backend != "trtllm-gen"
+
+
+def test_ragged_mla_auto_rejects_sinks_set_after_plan():
+    q, k, v, wrapper = _mla_ragged(True)
+    w = wrapper("auto")
+    assert w._backend == "trtllm-gen"
+    w._sinks = torch.zeros(16, dtype=torch.float32, device="cuda")
+    with pytest.raises(NotImplementedError, match="sinks"):
+        w.run(q, k, v)
+
+
+def test_paged_auto_workspace_size_does_not_size_fa2_for_trtllm_gen():
+    hq, hk, d = 32, 8, 128
+    kv, indptr, indices, last, table = _pool([512], hk, d, torch.bfloat16)
+    w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(_ws(), "HND", backend="auto")
+    args = (
+        torch.tensor([0, 512], dtype=torch.int32),
+        indptr,
+        indices,
+        last,
+        hq,
+        hk,
+        d,
+        PAGE,
+    )
+    with pytest.raises(NotImplementedError, match="workspace_size"):
+        w.workspace_size(*args, causal=True, q_data_type=torch.bfloat16)
+    w.plan(*args, causal=True, q_data_type=torch.bfloat16)
+    assert w._backend == "trtllm-gen"
