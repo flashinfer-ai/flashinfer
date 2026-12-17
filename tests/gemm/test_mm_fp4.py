@@ -1502,6 +1502,9 @@ def test_mm_fp4_helper_rejects_scales_shorter_than_the_layout():
         :120
     ]
     assert _fp4_short_scale_problem(a120, b, linear_120, full_b, 16) is None
+    # An empty view counts as no bytes, whatever storage is behind it.
+    problem = _fp4_short_scale_problem(a, b, full_a[:0], full_b, 16)
+    assert problem is not None and "a_descale has 0 bytes" in problem
 
 
 @pytest.mark.parametrize("form", list(_SHORT_BLOCK_SCALES))

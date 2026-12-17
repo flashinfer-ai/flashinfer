@@ -10534,8 +10534,8 @@ def _fp4_short_scale_message(
 
 
 # The scale checks run on every mm_fp4 call, once per backend asked in auto mode.
-# On the passing path this one reads only the element size, storage size and
-# storage offset (the transposed-copy check reads strides); messages are built
+# On the passing path this one reads only the element count and size, storage
+# size and offset (the transposed-copy check reads strides); messages are built
 # on failure.
 def _fp4_short_scale_check(
     a: torch.Tensor,
@@ -10554,7 +10554,9 @@ def _fp4_short_scale_check(
         ("b_descale", b_descale, sf_n),
     ):
         size = t.element_size()
-        have = t.untyped_storage().nbytes() - t.storage_offset() * size
+        have = (
+            t.untyped_storage().nbytes() - t.storage_offset() * size if t.numel() else 0
+        )
         need = rows * sf_k * size
         if have < need:
             problems = problems or []
