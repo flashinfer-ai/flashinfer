@@ -738,7 +738,8 @@ def _auto_decode_prefers_trtllm_gen(
         return False
     if num_kv_heads <= 0 or num_qo_heads % num_kv_heads != 0:
         return False
-    if pos_encoding_mode != "NONE" or (logits_soft_cap or 0.0) > 0:
+    # Any nonzero cap (fa2 treats a negative one as uncapped) keeps its route.
+    if pos_encoding_mode != "NONE" or (logits_soft_cap or 0.0) != 0:
         return False
     return not (
         (fixed_split_size is not None and fixed_split_size > 0) or disable_split_kv
@@ -2214,7 +2215,8 @@ class BatchDecodeWithPagedKVCacheWrapper:
         )
         user_block_tables = block_tables is not None and block_tables.is_contiguous()
         del block_tables, rope_scale, rope_theta, sm_scale
-        backend = self._backend
+        # Resolve this request, not the previous plan's auto pick.
+        backend = "auto" if self._requested_backend == "auto" else self._backend
         batch_size = len(last_page_len)
         if logits_soft_cap is None:
             logits_soft_cap = 0.0

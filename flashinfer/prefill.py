@@ -5934,7 +5934,7 @@ class BatchPrefillWithPagedKVCacheWrapper:
 
         # Reject this during planning so an unsupported request cannot reach the
         # lower-level trtllm-gen launcher if wrapper setup changes later.
-        if self._backend == "trtllm-gen" and not causal and window_left >= 0:
+        if self._requested_backend == "trtllm-gen" and not causal and window_left >= 0:
             raise NotImplementedError(
                 "Sliding-window non-causal attention is not supported for trtllm-gen "
                 "paged KV cache. Use window_left=-1 for dense bidirectional attention."
@@ -6365,6 +6365,15 @@ class BatchPrefillWithPagedKVCacheWrapper:
                     raise ValueError(
                         f"CUDA graph backend: cannot refresh specialized plan ({reason})"
                     )
+        # Before the first live metadata write: a refused replan keeps the captured plan.
+        if self.is_cuda_graph_enabled and self._backend == "trtllm-gen":
+            _trtllm_gen_check_graph_plan(
+                block_tables,
+                self._trtllm_gen_multi_ctas_kv_counter_buffer,
+                batch_size,
+                num_qo_heads,
+                self.device,
+            )
         # fa2 derives kv lengths from the page table and never reads this
         # buffer, so skip the copy, which syncs when the host lengths are
         # pageable. A cuDNN graph retained from an earlier plan still reads it.
@@ -6404,15 +6413,6 @@ class BatchPrefillWithPagedKVCacheWrapper:
             if len(paged_kv_indices) > len(self._paged_kv_indices_buf):
                 raise ValueError(
                     "The length of paged_kv_indices exceeds the allocated buffer size."
-                )
-
-            if self._backend == "trtllm-gen":
-                _trtllm_gen_check_graph_plan(
-                    block_tables,
-                    self._trtllm_gen_multi_ctas_kv_counter_buffer,
-                    batch_size,
-                    num_qo_heads,
-                    self.device,
                 )
 
             def stage_copy(dst, src, asynchronous):

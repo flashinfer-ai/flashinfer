@@ -794,7 +794,8 @@ def test_decode_fast_replan_restages_a_strided_block_table():
     assert torch.equal(out, ref)
 
 
-def test_prefill_graph_replan_refusal_leaves_the_captured_plan():
+@pytest.mark.parametrize("change", ["q_bounds", "kv_lens"])
+def test_prefill_graph_replan_refusal_leaves_the_captured_plan(change):
     hq, hk, d, q_lens, kv_lens = 32, 8, 128, [64, 64], [1024, 1024]
     kv, indptr, indices, last, table = _pool(kv_lens, hk, d, torch.bfloat16)
     q = torch.randn(sum(q_lens), hq, d, device="cuda", dtype=torch.bfloat16) * 0.5
@@ -823,9 +824,15 @@ def test_prefill_graph_replan_refusal_leaves_the_captured_plan():
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         w.run(q, (kv[:, 0], kv[:, 1]), out=out)
+    new_kw = dict(kw)
+    new_qo = qo
+    if change == "q_bounds":
+        new_qo = torch.tensor([0, 32, 128], dtype=torch.int32)
+    else:
+        new_kw["seq_lens"] = torch.tensor([512, 1024], dtype=torch.int32)
     with pytest.raises(ValueError, match="contiguous"):
         w.plan(
-            torch.tensor([0, 32, 128], dtype=torch.int32),
+            new_qo,
             indptr,
             indices,
             last,
@@ -834,7 +841,7 @@ def test_prefill_graph_replan_refusal_leaves_the_captured_plan():
             d,
             PAGE,
             block_tables=_strided_table(table),
-            **kw,
+            **new_kw,
         )
     out.zero_()
     graph.replay()
@@ -902,3 +909,46 @@ def test_prefill_auto_cudnn_sink_fallback_reads_v_with_its_own_strides():
     out = torch.empty_like(ref)
     w.run(q, (k, v), out=out, sinks=sinks)
     assert torch.equal(out, ref)
+
+
+def test_decode_workspace_size_resolves_this_request_after_a_trtllm_gen_plan():
+    hq, hk, d = 32, 8, 128
+    kv, indptr, indices, last, _ = _pool([700, 3000], hk, d, torch.bfloat16)
+    q = torch.randn(2, hq, d, device="cuda", dtype=torch.bfloat16)
+    w, _ = _decode("auto", q, kv, indptr, indices, last, hq, hk, d)
+    assert w.resolved_backend == "trtllm-gen"
+    sizes = w.workspace_size(
+        indptr,
+        indices,
+        last,
+        hq,
+        hk,
+        d,
+        PAGE,
+        q_data_type=torch.bfloat16,
+        fixed_split_size=64,
+    )
+    assert all(n >= 0 for n in sizes)
+
+
+def test_prefill_auto_window_replan_after_a_trtllm_gen_plan():
+    hq, hk, d, kv_lens = 32, 8, 128, [1024]
+    kv, indptr, indices, last, table = _pool(kv_lens, hk, d, torch.bfloat16)
+    w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(_ws(), "HND", backend="auto")
+    qo = torch.tensor([0, 64], dtype=torch.int32)
+    args = (qo, indptr, indices, last, hq, hk, d, PAGE)
+    w.plan(*args, causal=True, q_data_type=torch.bfloat16)
+    assert w._backend == "trtllm-gen"
+    w.plan(*args, causal=False, window_left=127, q_data_type=torch.bfloat16)
+    assert w._backend != "trtllm-gen"
+
+
+def test_decode_auto_negative_soft_cap_keeps_its_route():
+    hq, hk, d = 32, 8, 128
+    kv, indptr, indices, last, _ = _pool([700, 3000], hk, d, torch.bfloat16)
+    q = torch.randn(2, hq, d, device="cuda", dtype=torch.bfloat16)
+    w, out = _decode(
+        "auto", q, kv, indptr, indices, last, hq, hk, d, logits_soft_cap=-1.0
+    )
+    assert w.resolved_backend != "trtllm-gen"
+    assert torch.isfinite(out).all()
