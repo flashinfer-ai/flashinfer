@@ -569,9 +569,9 @@ def grouped_mm_fp4(
         (``k`` is the packed width of ``a``, two FP4 values per byte)
         dtype: float8_e4m3fn or uint8.
         The tensor is the 128x4 swizzle of all ``cum_m`` token rows as one
-        matrix. ``nvfp4_quantize`` returns it flat as uint8; for NVFP4
-        (``block_size=16``) pass it viewed as float8_e4m3fn and reshaped to two
-        dimensions, e.g. ``a_sf.view(torch.float8_e4m3fn).reshape(round_up(cum_m, 128), -1)``.
+        matrix. ``nvfp4_quantize`` returns it as a 2D uint8 tensor; for NVFP4
+        (``block_size=16``) pass it viewed as float8_e4m3fn, e.g.
+        ``a_sf.view(torch.float8_e4m3fn).reshape(round_up(cum_m, 128), -1)``.
         Scales already packed per expert segment are a different layout and
         are read as this one; pass the quantizer output for all rows instead.
         Expert segments in ``m_indptr`` need not start on multiples of 128.

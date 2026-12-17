@@ -231,7 +231,8 @@ class TestGroupedMmMxfp8:
 
     @requires_cudnn_moe_block_scale
     def test_column_m_indptr_gives_the_same_output(self):
-        """An (E + 1, 1) m_indptr gives exactly the output of the (E + 1,) one."""
+        """With three experts, an (E + 1, 1) m_indptr gives exactly the output of
+        the (E + 1,) one."""
         args = self._row_scale_probe([16, 48, 64])
         flat = grouped_mm_mxfp8(*args[:5], out_dtype=torch.float32)
         column = grouped_mm_mxfp8(
