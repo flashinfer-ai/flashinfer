@@ -19,15 +19,20 @@ from flashinfer.attention.batch_invariant import cudnn as cudnn_class
 from flashinfer.batch_invariant import BatchInvariantUnsupportedError
 
 H_Q, H_KV = 8, 2
-# low-bit KV caches, custom masks and D256 are SM100 / SM103 members (SM107's and SM12x's rows serve fp16 / bf16 at D64 / D128)
-_SM100_SM103 = ((10, 0), (10, 3))
-# per-tensor fp8 KV also on SM107 (cuDNN-FE #3336)
-# NVFP4 and per-(token, KV head) scales: SM90 (cuDNN-FE #3365 / #3366), SM100, SM103
-_LOW_BIT = ((9, 0),) + _SM100_SM103
-_FP8_KV = _LOW_BIT + ((10, 7),)
-_HALF_ONLY = ((10, 7), (12, 0), (12, 1))
-# where ``backend="auto"`` runs cuDNN's class: FlashInfer's has no kernel there
-_CUDNN_ROUTED = ((9, 0), (10, 0), (10, 3), (12, 0), (12, 1))
+# custom masks and D256 are SM10x members (SM12x's rows serve fp16 / bf16 at D64 / D128); each feature is also probed
+_SM10X = ((10, 0), (10, 3), (10, 7))
+# low-bit KV caches: SM90 (cuDNN-FE #3355 / #3365 / #3366) and SM10x
+_LOW_BIT = ((9, 0),) + _SM10X
+_FP8_KV = _LOW_BIT
+_HALF_ONLY = ((12, 0), (12, 1))
+# where ``backend="auto"`` runs cuDNN's class (SM107 with a cuDNN-FE whose row serves D256 and custom masks)
+_CUDNN_ROUTED = ((9, 0), (10, 0), (10, 3), (10, 7), (12, 0), (12, 1))
+
+
+def _cudnn_routed(cc) -> bool:
+    return cc in _CUDNN_ROUTED and (cc != (10, 7) or cudnn_class.auto_class(cc))
+
+
 LENGTHS = (1100, 517, 64, 3)
 
 
@@ -353,11 +358,11 @@ def test_fp8_kv_phases_agree_and_match_reference(d, kv_dtype, dtype):
     the dequantized cache. ``k_scale`` enters the score scale; ``v_scale`` multiplies the output and not the LSE."""
     cc = torch.cuda.get_device_capability()
     if cc not in _FP8_KV:
-        pytest.skip("cuDNN's class takes an fp8 KV cache on SM100 / SM103 / SM107")
+        pytest.skip("cuDNN's class takes an fp8 KV cache on SM90 / SM10x")
     if not cudnn_class.sm100_fp8_kv(cc):
         pytest.skip("this cuDNN-FE has no fp8-KV batch-invariant SDPA")
     if d == 256 and not cudnn_class.sm100_fp8_kv_d256(cc):
-        pytest.skip("fp8 KV at head_dim 256 is SM100 / SM103 with cuDNN-FE #3466")
+        pytest.skip("fp8 KV at head_dim 256 is SM10x with cuDNN-FE #3466")
     reqs = _problem(d, dtype, kv_dtype=kv_dtype)
     sc = dict(k_scale=0.75, v_scale=1.25)
     full = _full(LENGTHS)
@@ -629,7 +634,7 @@ def test_low_bit_outside_the_class_raises(case, monkeypatch):
     """Low-bit caches outside cuDNN's class are refused with the typed error, at plan() or at run()."""
     cc = torch.cuda.get_device_capability()
     if cc not in _LOW_BIT:
-        pytest.skip("cuDNN's class takes low-bit KV caches on SM90 / SM100 / SM103")
+        pytest.skip("cuDNN's class takes low-bit KV caches on SM90 / SM10x")
     if not (cudnn_class.sm100_nvfp4_kv(cc) and cudnn_class.sm100_token_head_kv(cc)):
         pytest.skip(
             "this cuDNN-FE's batch-invariant SDPA does not serve NVFP4 / per-key scales"
@@ -648,7 +653,7 @@ def test_low_bit_outside_the_class_raises(case, monkeypatch):
     else:
         reqs, _ = _th_problem(d, dtype, torch.float8_e4m3fn, lengths=(40, 24))
     if case == "fp8_page_4_sm90" and cc != (9, 0):
-        pytest.skip("SM100 / SM103 serve low-bit KV at pages below 8")
+        pytest.skip("SM10x serve low-bit KV at pages below 8")
     if case in ("fp8_swizzle", "fp8_page_4_sm90"):
         reqs = _problem(d, dtype, lengths=(40, 24), kv_dtype=torch.float8_e4m3fn)
     i32 = dict(dtype=torch.int32, device="cuda")
@@ -708,7 +713,7 @@ def test_low_bit_fingerprints():
     the installed cuDNN-FE's row does not serve has no receipt, as plan() refuses it."""
     cc = torch.cuda.get_device_capability()
     if cc not in _LOW_BIT:
-        pytest.skip("cuDNN's class takes low-bit KV caches on SM90 / SM100 / SM103")
+        pytest.skip("cuDNN's class takes low-bit KV caches on SM90 / SM10x")
     members = (
         (None, False, True),
         (torch.float8_e4m3fn, False, cudnn_class.sm100_fp8_kv(cc)),
@@ -1455,10 +1460,10 @@ def test_cuda_graph_verify_with_a_custom_mask_follows_replans(page, width, monke
     custom_mask_buf of max_num_tokens * max_kv_len bytes and a mask indptr buffer; every step replans with new KV lengths
     and a new tree mask (the bool form or the packed form). Each replay has the bits of an eager masked wrapper."""
     if (
-        torch.cuda.get_device_capability() not in _SM100_SM103
+        torch.cuda.get_device_capability() not in _SM10X
         or not cudnn_class.sm100_key_mask()
     ):
-        pytest.skip("cuDNN-FE's key_mask on SM100 / SM103")
+        pytest.skip("cuDNN-FE's key_mask on SM10x")
     monkeypatch.setattr(sys.modules[__name__], "_GRAPH_PAGE", page)
     d, dtype, B, max_kv = 128, torch.bfloat16, 3, 4096
     cache, perm, q = _graph_pool(d, dtype, B * width)
@@ -1535,8 +1540,8 @@ def test_cuda_graph_verify_with_a_custom_mask_follows_replans(page, width, monke
 
 def test_custom_mask_on_an_older_frontend_raises(monkeypatch):
     """A cuDNN-FE without the key_mask input ignores the keyword, so the class refuses the mask before building."""
-    if torch.cuda.get_device_capability() not in _SM100_SM103:
-        pytest.skip("key_mask is served on SM100 / SM103")
+    if torch.cuda.get_device_capability() not in _SM10X:
+        pytest.skip("key_mask is served on SM10x")
     monkeypatch.setattr(cudnn_class, "sm100_key_mask", lambda *cc: False)
     d, dtype, q_len, kv_lens = 128, torch.bfloat16, 4, [64, 40]
     cache, perm, q = _graph_pool(d, dtype, q_len * len(kv_lens))
@@ -1613,8 +1618,8 @@ def test_fingerprint_names_the_class_the_wrappers_run():
 
 @pytest.mark.parametrize("cc", _HALF_ONLY)
 def test_half_only_members(cc, monkeypatch):
-    """SM107 (cuDNN-FE #3030) and SM120 / SM121 (cuDNN-FE #3337) run cuDNN's class at fp16 / bf16 D64 / D128 under their
-    own receipts, and refuse what their rows lack (D256, NVFP4 or per-(token, head) scales, fp8 except per-tensor on SM107, a custom mask) and an FE without the row;
+    """SM120 / SM121 (cuDNN-FE #3337) run cuDNN's class at fp16 / bf16 D64 / D128 under their own receipts, and refuse what
+    their rows lack (D256, low-bit KV, a custom mask) and an FE without the row;
     checked on any device by naming the architecture. The member's own plans run only with an FE carrying the row."""
     sm = f"SM{cc[0]}{cc[1]}"
     monkeypatch.setattr(cudnn_class, "compute_capability", lambda device: cc)
@@ -1690,8 +1695,8 @@ def test_half_only_members(cc, monkeypatch):
 
 
 def test_auto_routes_by_architecture(real_routing):
-    """``backend="auto"`` runs cuDNN's class on SM90, SM100, SM103, SM120 and SM121 and FlashInfer's on SM107; the mode takes
-    no other backend, so ``backend="cudnn"`` is refused."""
+    """``backend="auto"`` runs cuDNN's class on SM90, SM10x (SM107: with a cuDNN-FE whose row serves D256 and custom masks),
+    SM120 and SM121; the mode takes no other backend, so ``backend="cudnn"`` is refused."""
     from flashinfer.batch_invariant import fingerprint
 
     major, minor = torch.cuda.get_device_capability()
@@ -1705,26 +1710,54 @@ def test_auto_routes_by_architecture(real_routing):
             getattr(w._batch_invariant, "delegate", w._batch_invariant),
             cudnn_class.CudnnBatchInvariantAttention,
         )
-        assert is_cudnn == ((major, minor) in _CUDNN_ROUTED)
+        assert is_cudnn == _cudnn_routed((major, minor))
         with pytest.raises(BatchInvariantUnsupportedError, match="backend"):
             make(_ws(), "NHD", backend="cudnn", batch_invariant=True)
     here = fingerprint(
         "BatchDecodeWithPagedKVCacheWrapper", head_dim=128, device=torch.device("cuda")
     )
-    assert here.startswith("attn-cudnn-") == ((major, minor) in _CUDNN_ROUTED)
+    assert here.startswith("attn-cudnn-") == _cudnn_routed((major, minor))
 
 
 def _skip_unless_auto_fallback():
-    if torch.cuda.get_device_capability() not in _SM100_SM103:
-        pytest.skip(
-            "backend='auto' selects the class per configuration on SM100 / SM103"
-        )
+    if torch.cuda.get_device_capability() not in _SM10X:
+        pytest.skip("backend='auto' selects the class per configuration on SM10x")
+    if not _cudnn_routed(torch.cuda.get_device_capability()):
+        pytest.skip("this cuDNN-FE's SM107 row lacks head_dim 256 or key_mask")
+
+
+@pytest.mark.parametrize("d256", [True, False])
+@pytest.mark.parametrize("key_mask", [True, False])
+def test_sm107_auto_needs_d256_and_key_mask(d256, key_mask, real_routing, monkeypatch):
+    """On SM107 ``backend="auto"`` takes cuDNN's class only with a cuDNN-FE whose row serves head_dim 256 and custom masks,
+    so the layers it hands to FlashInfer's class are the configured ones, never a missing row; checked on any device."""
+    from flashinfer.attention.batch_invariant import wrappers
+    from flashinfer.batch_invariant import fingerprint
+
+    cc = (10, 7)
+    monkeypatch.setattr(wrappers, "compute_capability", lambda device: cc)
+    monkeypatch.setattr(cudnn_class, "compute_capability", lambda device: cc)
+    monkeypatch.setattr(cudnn_class, "available", lambda device: True)
+    monkeypatch.setattr(
+        cudnn_class, "_d256_capabilities", lambda cc: object() if d256 else None
+    )
+    monkeypatch.setattr(cudnn_class, "sm100_key_mask", lambda *cc: key_mask)
+    routed = d256 and key_mask
+    assert cudnn_class.auto_class(cc) == routed
+    assert wrappers.routes_to_cudnn("auto", torch.device("cuda")) == routed
+    receipt = fingerprint(
+        "BatchDecodeWithPagedKVCacheWrapper", head_dim=128, device=torch.device("cuda")
+    )
+    assert receipt.startswith("attn-cudnn-") == routed
+    if not d256:
+        with pytest.raises(BatchInvariantUnsupportedError, match="head_dim 256"):
+            cudnn_class.fingerprint(256, device=torch.device("cuda"))
 
 
 @pytest.mark.parametrize("d", [128, 256])
 @pytest.mark.parametrize("kind", ["prefill", "ragged"])
 def test_auto_windowed_layer_runs_one_class(kind, d, real_routing, monkeypatch):
-    """SM100 / SM103 under ``backend="auto"``: every plan of a windowed layer -- prefill (paged or ragged), chunked
+    """SM10x under ``backend="auto"``: every plan of a windowed layer -- prefill (paged or ragged), chunked
     prefill, decode, multi-token decode and a masked verify plan -- runs one class with one set of bits per token: cuDNN's
     at head_dim 128 (a custom mask with the window is its key_mask ANDed with a bottom-right band), FlashInfer's at 256
     (under its receipt, until cuDNN's class serves a window with a mask there). A layer without a window runs cuDNN's."""
@@ -1734,7 +1767,7 @@ def test_auto_windowed_layer_runs_one_class(kind, d, real_routing, monkeypatch):
     _skip_unless_auto_fallback()
     on_fi = d == 256
     if not on_fi and not cudnn_class.sm100_key_mask(torch.cuda.get_device_capability()):
-        pytest.skip("cuDNN-FE's key_mask on SM100 / SM103")
+        pytest.skip("cuDNN-FE's key_mask on SM10x")
     dtype, window = torch.bfloat16, 300
     reqs = _problem(d, dtype)
     tail = lambda k: [(r, n - k, n) for r, n in enumerate(LENGTHS)]  # noqa: E731
@@ -1825,10 +1858,10 @@ def test_custom_mask_with_window_matches_reference():
     """cuDNN's class: tree masks (speculative verify) with a sliding window match an fp32 reference of the mask ANDed with
     the window (a row at KV position i sees keys from i - window_left), and keep their bits alone and from the packed mask."""
     if (
-        torch.cuda.get_device_capability() not in _SM100_SM103
+        torch.cuda.get_device_capability() not in _SM10X
         or not cudnn_class.sm100_key_mask()
     ):
-        pytest.skip("cuDNN-FE's key_mask on SM100 / SM103")
+        pytest.skip("cuDNN-FE's key_mask on SM10x")
     d, dtype, q_len, kv_lens, window = 128, torch.bfloat16, 6, [700, 33, 4096, 129], 100
     cache, perm, q = _graph_pool(d, dtype, q_len * len(kv_lens))
     masks = _tree_masks(q_len, kv_lens, seed=9)
@@ -1873,7 +1906,7 @@ def test_custom_mask_with_window_matches_reference():
 
 @pytest.mark.parametrize("fmt", ["nvfp4", "e4m3th", "e5m2th"])
 def test_auto_d256_low_bit_kv_plans_on_flashinfer_class(fmt, real_routing, monkeypatch):
-    """SM100 / SM103: a layer with an NVFP4 or per-(token, KV head) fp8 KV cache at head_dim 256 runs FlashInfer's class
+    """SM10x: a layer with an NVFP4 or per-(token, KV head) fp8 KV cache at head_dim 256 runs FlashInfer's class
     in every plan under ``backend="auto"``: prefill, chunked prefill and decode (single, multi-token, reordered and alone)
     give the same bits, those of FlashInfer's class, under its receipt."""
     from flashinfer.attention.batch_invariant import wrappers
@@ -1912,7 +1945,7 @@ def test_auto_d256_low_bit_kv_plans_on_flashinfer_class(fmt, real_routing, monke
 def test_auto_d256_per_tensor_fp8_kv_plans_on_cudnn_class(
     kv_dtype, real_routing, monkeypatch
 ):
-    """SM100 / SM103 with a cuDNN-FE whose D256 row takes fp8 K / V: a layer with a per-tensor fp8 KV cache at head_dim 256
+    """SM10x with a cuDNN-FE whose D256 row takes fp8 K / V: a layer with a per-tensor fp8 KV cache at head_dim 256
     runs cuDNN's class in every plan under ``backend="auto"``: prefill, chunked prefill and decode (single, multi-token,
     reordered and alone) give the same bits, those of cuDNN's class forced, under its receipt."""
     from flashinfer.attention.batch_invariant import wrappers
@@ -1951,7 +1984,7 @@ def test_auto_d256_per_tensor_fp8_kv_plans_on_cudnn_class(
 def test_auto_d256_per_tensor_fp8_kv_class_follows_page_size(
     page, real_routing, monkeypatch
 ):
-    """SM100 / SM103: a per-tensor fp8 layer at head_dim 256 whose paged cache has pages of fewer than 8 tokens, which
+    """SM10x: a per-tensor fp8 layer at head_dim 256 whose paged cache has pages of fewer than 8 tokens, which
     cuDNN's D256 row does not plan, runs FlashInfer's class in every plan under ``backend="auto"``; with 8 or more it runs
     cuDNN's. At one page size, ragged prefill (given the layer's ``kv_page_size``), paged prefill, chunked prefill, decode
     and multi-token decode give one set of output and LSE bits, those of the expected class forced, under its receipt. The
@@ -2109,10 +2142,10 @@ def test_auto_refused_graph_masked_replan_keeps_the_captured_plan(real_routing):
     page table leaves the captured page table and mask as the last plan left them: the next replay has that plan's
     bits, and a correct replan then takes effect."""
     if (
-        torch.cuda.get_device_capability() not in _SM100_SM103
+        torch.cuda.get_device_capability() not in _SM10X
         or not cudnn_class.sm100_key_mask()
     ):
-        pytest.skip("cuDNN-FE's key_mask on SM100 / SM103")
+        pytest.skip("cuDNN-FE's key_mask on SM10x")
     d, dtype, width, kv_lens = 128, torch.bfloat16, 4, [300]
     cache, perm, q = _graph_pool(d, dtype, width)
     w = _graph_masked_prefill(1, width, d, dtype)
@@ -2169,7 +2202,7 @@ def test_auto_refused_graph_masked_replan_keeps_the_captured_plan(real_routing):
 
 
 def test_auto_refused_plan_keeps_the_last_good_plan(real_routing, monkeypatch):
-    """SM100 / SM103 under ``auto``: a plan refused on FlashInfer's class after a plan on cuDNN's leaves cuDNN's plan
+    """SM10x under ``auto``: a plan refused on FlashInfer's class after a plan on cuDNN's leaves cuDNN's plan
     active; the next run has that plan's bits."""
     from flashinfer.attention.batch_invariant import wrappers
 
@@ -2216,7 +2249,7 @@ def test_auto_refused_plan_keeps_the_last_good_plan(real_routing, monkeypatch):
 
 
 def test_auto_fast_decode_replan_keeps_the_d256_token_head_class(real_routing):
-    """SM100 / SM103 under ``auto``: fast_decode_plan after a D256 per-(token, KV head) fp8 plan keeps the planned scale
+    """SM10x under ``auto``: fast_decode_plan after a D256 per-(token, KV head) fp8 plan keeps the planned scale
     mode and FlashInfer's class (it names no scale mode); its bits are an eager plan's with ``use_token_head_sf=True``."""
     from flashinfer.attention.batch_invariant import wrappers
 
@@ -2328,7 +2361,7 @@ def test_negative_ragged_kv_offset_is_refused():
 
 
 def test_auto_fast_replan_refuses_a_class_switch(real_routing):
-    """SM100 / SM103 under ``auto``: a fast replan (fast_decode_plan) that would move a D256 layer to the other class (a
+    """SM10x under ``auto``: a fast replan (fast_decode_plan) that would move a D256 layer to the other class (a
     window where the last plan had none) is refused instead of running the last plan's class."""
     _skip_unless_auto_fallback()
     d, dtype = 256, torch.bfloat16
@@ -2521,6 +2554,7 @@ def test_cuda_graph_decode_replans_outside_inference_mode():
     cache, perm, q = _graph_pool(d, dtype, B)
     i32 = dict(dtype=torch.int32, device="cuda")
     opts = dict(q_data_type=dtype, kv_data_type=dtype)
+    out = torch.empty_like(q)
     with torch.inference_mode():
         w = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
             _ws(),
@@ -2535,7 +2569,6 @@ def test_cuda_graph_decode_replans_outside_inference_mode():
         w.plan(
             *_graph_tables([300, 40, 129, 64], perm), H_Q, H_KV, d, _GRAPH_PAGE, **opts
         )
-        out = torch.empty_like(q)
         w.run(q, cache, out=out)
         graph = _capture(lambda: w.run(q, cache, out=out))
     for lens in ([129, 0, 300, 40], [300, 40, 129, 64]):
@@ -2766,7 +2799,7 @@ def test_outside_the_class_raises(case, monkeypatch):
 def test_fp8_kv_on_an_older_frontend_raises(monkeypatch):
     """A cuDNN-FE without the fp8-KV member refuses an fp8 cache at plan time, naming what to install."""
     if torch.cuda.get_device_capability() not in _FP8_KV:
-        pytest.skip("the fp8-KV member is SM100 / SM103 / SM107 only")
+        pytest.skip("the fp8-KV member is SM90 / SM10x only")
     monkeypatch.setattr(cudnn_class, "sm100_fp8_kv", lambda *cc: False)
     i32 = dict(dtype=torch.int32, device="cuda")
     w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
@@ -2856,7 +2889,7 @@ def test_decode_request_without_pages():
 def test_head_dim_256(phase):
     d, dtype = 256, torch.bfloat16
     if torch.cuda.get_device_capability() in _HALF_ONLY:
-        pytest.skip("SM107's and SM12x's rows serve head dims 64 and 128")
+        pytest.skip("SM12x's rows serve head dims 64 and 128")
     reqs = _problem(d, dtype, lengths=(1100, 64))
     if phase == "decode":
         rows = _run("decode", reqs, [(0, 1099, 1100), (1, 63, 64)], d, dtype)
