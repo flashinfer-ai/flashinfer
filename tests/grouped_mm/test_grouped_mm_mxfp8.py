@@ -383,6 +383,7 @@ class TestGroupedMmMxfp8:
             # (cuDNN can give several indices one name).
             built = core._build_cudnn_moe_block_scale_grouped_gemm_graph
             executed = []
+            heuristic = []
 
             class RecordPlan:
                 def __init__(self, graph):
@@ -390,6 +391,10 @@ class TestGroupedMmMxfp8:
 
                 def __getattr__(self, name):
                     return getattr(self._graph, name)
+
+                def execute(self, *args, **kwargs):
+                    heuristic.append(True)
+                    return self._graph.execute(*args, **kwargs)
 
                 def execute_plan_at_index(self, pack, workspace, index, **kwargs):
                     executed.append((index, self._graph.get_plan_name_at_index(index)))
@@ -412,7 +417,9 @@ class TestGroupedMmMxfp8:
                 assert out is not None, f"tactic {tactic} did not run"
                 assert not self._rows_reading_another_scale(out, k, exps)
             assert run(expected) is None
-            # Each tactic ran its own plan, and none of them is a listed one.
+            # Tactic -1 ran the heuristic plan once; each indexed tactic ran its own
+            # plan, and none of them is a listed one.
+            assert len(heuristic) == 1
             assert len({i for i, _ in executed}) == len(executed) == expected
             listed_names = (*already, engine)
             assert not [n for _, n in executed if any(e in n for e in listed_names)]

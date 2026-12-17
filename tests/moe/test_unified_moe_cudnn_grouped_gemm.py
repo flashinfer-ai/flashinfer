@@ -1058,18 +1058,28 @@ def test_cudnn_layer_winner_follows_the_engine_exclusion(key, monkeypatch):
 
     build.cache_clear = built.cache_clear
     monkeypatch.setattr(core, "_build_cudnn_moe_block_scale_grouped_gemm_graph", build)
+    real_select = core._executable_plan_indices
+    selected = []  # (offered plan names, engines left out) of each selection
+
+    def select(plan_names, excluded):
+        selected.append((tuple(plan_names), tuple(excluded)))
+        return real_select(plan_names, excluded)
+
+    monkeypatch.setattr(core, "_executable_plan_indices", select)
     family = _FAMILIES[key]
     torch.manual_seed(31)
     case = _make_case(family, 24, 8, 2, 256, 128)
-    layer = _layer(case)
 
-    def run(may_skip):
+    def run(layer, may_skip):
         plans.clear()
+        selected.clear()
         misses = built.cache_info().misses
         try:
             result = layer(case.act, case.weights)
         except RuntimeError as err:
-            if not may_skip or "cuDNN offers only plans of" not in str(err):
+            names, excluded = selected[-1] if selected else ((), ())
+            left = [n for n in names if not any(e in n for e in excluded)]
+            if not may_skip or "cuDNN offers only plans of" not in str(err) or left:
                 raise
             pytest.skip("every plan cuDNN offers here is a listed engine")
         _assert_matches_reference(_check_unfinalized(result, case), case)
@@ -1080,8 +1090,9 @@ def test_cudnn_layer_winner_follows_the_engine_exclusion(key, monkeypatch):
     built.cache_clear()
     try:
         monkeypatch.delenv(core._CUDNN_BAD_ENGINES_ENV, raising=False)
-        before, _ = run(may_skip=True)
-        offered = [names for names, _ in before.values()]
+        # A discovery call on another layer chooses the extra entry.
+        discovered, _ = run(_layer(case), may_skip=True)
+        offered = [names for names, _ in discovered.values()]
         candidates = sorted(
             {n for names in offered for n in names if not any(e in n for e in listed)}
         )
@@ -1110,12 +1121,18 @@ def test_cudnn_layer_winner_follows_the_engine_exclusion(key, monkeypatch):
         monkeypatch.setattr(
             core, "_BAD_CUDNN_ENGINES", (*core._BAD_CUDNN_ENGINES, extra)
         )
+        # The measured layer sees one table; only the override changes between
+        # its two calls.
+        built.cache_clear()
+        layer = _layer(case)
+        before, _ = run(layer, may_skip=True)
         monkeypatch.setenv(core._CUDNN_BAD_ENGINES_ENV, "1")
         # The second run may skip only where a graph offers nothing but listed
         # engines (counted here); with a removable plan it must run.
         after, rebuilt = run(
+            layer,
             may_skip=not removable
-            and any(all(any(e in n for e in listed) for n in m) for m in offered)
+            and any(all(any(e in n for e in listed) for n in m) for m in offered),
         )
     finally:
         built.cache_clear()
