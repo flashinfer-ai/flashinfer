@@ -293,36 +293,41 @@ def test_backend_none_passes_over_a_declined_binding(fake_backend, monkeypatch):
         api.unregister_backend("picky")
 
 
-def test_backend_none_keeps_a_binding_decline_no_backend_overrides(
-    fake_backend, monkeypatch
-):
-    """When every backend that serves the step declines the call's tensors, backend=None raises that decline instead
-    of falling back to frost, before building or running a plan, cold or cached."""
+def test_backend_none_keeps_a_binding_decline_no_backend_overrides(fake_backend):
+    """A replacement frost that serves verify but declines the call's tensors: backend=None raises its decline
+    instead of returning "frost", before building or running a plan, cold or cached."""
 
     def picky(tensors):
         if tensors.get("out_bf16") is not None:
             return Qwen35GdnDecline("argument", "picky writes one output")
         return None
 
-    support = api.get_backend("fake").support_fn
+    fake, builtin = api.get_backend("fake"), api.get_backend("frost")
+    assert api.AUTO_BACKENDS[-1] == "frost"
     api.register_backend(
-        "picky", support, api.get_backend("fake").build_fn, binding_fn=picky
+        "frost", fake.support_fn, fake.build_fn, replace=True, binding_fn=picky
     )
     try:
-        monkeypatch.setattr(api, "AUTO_BACKENDS", ("picky", "frost"))
-        t = _tensors(SMALL, 3, 1, "decode")
-        q8 = torch.empty(3, 4, 16, dtype=torch.float8_e4m3fn)
-        y = torch.empty(3, 4, 16, dtype=torch.bfloat16)
-        with pytest.raises(NotImplementedError, match="picky: picky writes one output"):
-            qwen_3_5_gdn_block_decode(**t, geometry=SMALL, out=q8, out_bf16=y)
+        tv = _tensors(SMALL, 2, 4, "verify")
+        q8 = torch.empty(8, 4, 16, dtype=torch.float8_e4m3fn)
+        y = torch.empty(8, 4, 16, dtype=torch.bfloat16)
+        with pytest.raises(NotImplementedError, match="frost: picky writes one output"):
+            qwen_3_5_gdn_block_verify(**tv, geometry=SMALL, out=q8, out_bf16=y)
         assert fake_backend == []
-        qwen_3_5_gdn_block_decode(**t, geometry=SMALL, out=q8)  # caches a picky plan
-        assert [(r.spec.backend, len(r.ran)) for r in fake_backend] == [("picky", 1)]
-        with pytest.raises(NotImplementedError, match="picky: picky writes one output"):
-            qwen_3_5_gdn_block_decode(**t, geometry=SMALL, out=q8, out_bf16=y)
-        assert [(r.spec.backend, len(r.ran)) for r in fake_backend] == [("picky", 1)]
+        qwen_3_5_gdn_block_verify(**tv, geometry=SMALL, out=q8)  # caches a frost plan
+        assert [(r.spec.backend, len(r.ran)) for r in fake_backend] == [("frost", 1)]
+        with pytest.raises(NotImplementedError, match="frost: picky writes one output"):
+            qwen_3_5_gdn_block_verify(**tv, geometry=SMALL, out=q8, out_bf16=y)
+        assert [(r.spec.backend, len(r.ran)) for r in fake_backend] == [("frost", 1)]
     finally:
-        api.unregister_backend("picky")
+        api.register_backend(
+            "frost",
+            builtin.support_fn,
+            builtin.build_fn,
+            replace=True,
+            ba_input=builtin.ba_input,
+            binding_fn=builtin.binding_fn,
+        )
 
 
 def test_support_probe_with_backend_none(fake_backend, monkeypatch):
