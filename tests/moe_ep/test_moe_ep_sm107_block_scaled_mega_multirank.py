@@ -1553,6 +1553,31 @@ def test_sm107_nvfp4_die_aware_rejected_pack_stops_every_rank(monkeypatch):
 
 @pytest.mark.arch_rubin
 @pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4, architecture=107)
+def test_sm107_nvfp4_die_aware_rejected_scalars_stop_every_rank(monkeypatch):
+    """The config's NVFP4 scalars are tensors of each rank's experts, so they
+    can be rejected on one rank only (rank 0's fc1_alpha has an expert too
+    many): their validation joins the die-aware weight preparation's
+    agreement, so the construction fails on every rank, and what the other
+    ranks placed is released."""
+    case = _die_aware_case(monkeypatch)
+    experts = NUM_EXPERTS // case.world
+    fc1_alpha = torch.ones(experts + (case.rank == 0), device="cuda")
+    cfg = replace(_die_aware_config("on"), fc1_alpha=fc1_alpha)
+    runtime = _die_aware_runtime(case.bootstrap, cfg)
+    try:
+        _assert_raises_on_every_rank(
+            RuntimeError,
+            "die_aware weight preparation failed on EP ranks.*fc1_alpha must be "
+            f"a float32 vector of {experts} local experts",
+            lambda: _die_aware_layer(case, cfg),
+        )
+        _assert_on_every_rank(not _queued_mappings(), "placed memory left queued")
+    finally:
+        finalize_moe_ep_runtime(runtime)
+
+
+@pytest.mark.arch_rubin
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4, architecture=107)
 def test_sm107_nvfp4_die_aware_workspace_tuning(monkeypatch, tmp_path):
     """Workspace tuning of a die-aware layer searches GenPhase's die-aware
     knobs, for kernel_variant "auto" too (the layer runs GenPhase only), and

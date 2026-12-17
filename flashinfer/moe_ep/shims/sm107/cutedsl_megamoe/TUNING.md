@@ -566,12 +566,13 @@ placement when it prepares them. Weights it already placed for the mode, in the
 mode's layout, such as another layer's `get_transformed_weights()`, are used as
 they are (one copy shared by the layers). The ranks prepare their weights
 together, as part of the layer's construction: if the validation of the weight
-pack, the preprocessing or the placement fails on any rank (e.g. a pack with the
-wrong expert count, a weight of the wrong shape, no locality-domain memory
-left), every rank raises. The layer then runs GenPhase
-with `schedule_policy=('decode', lead)` (a cached or explicit non-decode
-schedule is replaced by `('decode', None)`, and under `"on"` a `(4, 1)` cluster
-whose tiles do not fit the dies' halves by `(2, 1)`), so
+pack or of the config's NVFP4 scalars (`fc1_alpha`, `fc2_alpha`,
+`fc1_norm_const`, tensors of each rank's experts), the preprocessing or the
+placement fails on any rank (e.g. a pack with the wrong expert count, a weight
+of the wrong shape, no locality-domain memory left), every rank raises. The
+layer then runs GenPhase with `schedule_policy=('decode', lead)` (a cached or
+explicit non-decode schedule is replaced by `('decode', None)`, and under `"on"`
+a `(4, 1)` cluster whose tiles do not fit the dies' halves by `(2, 1)`), so
 `kernel_variant="genphase"`, no shared expert and `batch_invariant=False` are
 required, and automatic tuning searches the decode tiles (workspace tuning
 searches GenPhase only, for `kernel_variant="auto"` too). Each CTA's die comes

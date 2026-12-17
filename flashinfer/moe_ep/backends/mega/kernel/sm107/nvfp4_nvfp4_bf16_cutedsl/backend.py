@@ -161,13 +161,11 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
             self._kernel_config.die_aware,
             fleet_params.num_experts // self.ep_world_size,
         )
-        validate_nvfp4_scalars(
-            self._scalar_values(),
-            num_local_experts=fleet_params.num_experts // self.ep_world_size,
-            device=torch.device("cuda", torch.cuda.current_device())
-            if torch.cuda.is_available()
-            else torch.device("cuda"),
-        )
+        if self._kernel_config.die_aware == "off":
+            self._validate_config_scalars(fleet_params)
+        # die_aware: these rank-local tensors are checked in the agreed weight
+        # preparation instead (:meth:`agree_on_weights`), so that a rank whose
+        # tensors are rejected fails every rank rather than leaving them there
         if torch.cuda.is_available():
             require_sm107_dsl()
         validate_mega_fleet_params(
@@ -198,7 +196,12 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
 
         if self._kernel_config.die_aware == "off":
             return preprocess()
-        return self.agree_on_weights(lambda: self._place(preprocess()))
+
+        def place() -> TransformedMegaWeights:
+            self._validate_config_scalars(fleet_params)
+            return self._place(preprocess())
+
+        return self.agree_on_weights(place)
 
     def prepare_transformed_weights(
         self,
@@ -220,6 +223,7 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
         from .weights import placed_by_die
 
         def prepare() -> TransformedMegaWeights:
+            self._validate_config_scalars(fleet_params)
             experts = fleet_params.num_experts // self.ep_world_size
             if placed_by_die(transformed_weights, mode, experts):
                 self.validate_transformed_weights(
@@ -261,12 +265,13 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
 
     def agree_on_weights(self, step: Callable[[], _T]) -> _T:
         """With ``die_aware``, run a step of the weight preparation (validating
-        the weight pack, preprocessing, placing) on every rank together: the
-        layer's construction is then a collective step, and if the step fails
-        on any rank (e.g. a pack with the wrong expert count, no
-        locality-domain memory left on one device), every rank raises here,
-        before any continues into the collective setup alone, and the ranks
-        that succeeded drop what they placed. Off: locally."""
+        the weight pack and the config's NVFP4 scalars, preprocessing, placing)
+        on every rank together: the layer's construction is then a collective
+        step, and if the step fails on any rank (e.g. a pack with the wrong
+        expert count, an ``fc1_alpha`` of the wrong shape, no locality-domain
+        memory left on one device), every rank raises here, before any
+        continues into the collective setup alone, and the ranks that
+        succeeded drop what they placed. Off: locally."""
         if self._kernel_config.die_aware == "off":
             return step()
         from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import comm
@@ -513,6 +518,17 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
             top_k=self._kernel_config.top_k,
             quantize_input=quantize_input,
             scales=t.scales,
+        )
+
+    def _validate_config_scalars(self, fleet_params: FleetParams) -> None:
+        """The config's NVFP4 scalars (``fc1_alpha``, ``fc2_alpha``,
+        ``fc1_norm_const``), tensors of this rank's local experts."""
+        validate_nvfp4_scalars(
+            self._scalar_values(),
+            num_local_experts=fleet_params.num_experts // self.ep_world_size,
+            device=torch.device("cuda", torch.cuda.current_device())
+            if torch.cuda.is_available()
+            else torch.device("cuda"),
         )
 
     def _scalar_values(self, t=None):
