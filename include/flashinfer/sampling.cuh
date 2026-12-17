@@ -26,9 +26,6 @@
 #include <cstring>
 #include <cub/cub.cuh>
 #include <cuda/functional>
-#if CUDART_VERSION >= 12080
-#include <cuda/ptx>
-#endif
 #include <cuda/std/functional>
 #include <cuda/std/limits>
 #include <limits>
@@ -744,13 +741,25 @@ struct LogitsArgMaxOp {
   }
 };
 
-template <uint32_t BLOCK_THREADS, BlockReduceAlgorithm REDUCE_ALGORITHM, uint32_t VEC_SIZE,
-          typename DType, typename IdType, typename Prefetch>
-__device__ __forceinline__ void SampleFromLogitsTiles(DType* logits, IdType* output,
-                                                      IdType* indices, uint32_t d,
-                                                      uint64_t philox_seed, uint64_t philox_offset,
-                                                      Prefetch prefetch) {
+template <uint32_t BLOCK_THREADS, BlockScanAlgorithm SCAN_ALGORITHM,
+          BlockReduceAlgorithm REDUCE_ALGORITHM, uint32_t VEC_SIZE, bool DETERMINISTIC,
+          typename DType, typename IdType, bool ALIGNED_OFFSET = false>
+__global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void SamplingFromLogitsKernel(
+    DType* logits, IdType* output, IdType* indices, uint32_t d, uint64_t* seed_arr,
+    uint64_t seed_val, uint64_t* offset_arr, uint64_t offset_val, uint32_t seed_stride,
+    uint32_t offset_stride) {
   const uint32_t bx = blockIdx.x, tx = threadIdx.x;
+
+  // Resolve seed/offset from tensor or scalar
+  uint64_t philox_seed = seed_arr ? seed_arr[bx * seed_stride] : seed_val;
+  uint64_t philox_offset;
+  if constexpr (ALIGNED_OFFSET) {
+    // Dispatch checked the low bits. Expose this to curand_uniform4 so the compiler
+    // can eliminate the second Philox block used for draws that span two blocks.
+    philox_offset = offset_val & ~uint64_t(3);
+  } else {
+    philox_offset = offset_arr ? offset_arr[bx * offset_stride] : offset_val;
+  }
 
   const uint32_t row_idx = indices == nullptr ? bx : indices[bx];
   // Positions are 32-bit whatever IdType is. Slots past d keep their position, so a row
@@ -760,32 +769,17 @@ __device__ __forceinline__ void SampleFromLogitsTiles(DType* logits, IdType* out
   extern __shared__ __align__(alignof(SharedMem)) uint8_t smem_sampling_logit[];
   auto& temp_storage = reinterpret_cast<SharedMem&>(smem_sampling_logit);
 
-  constexpr bool use_tma = !std::is_same_v<Prefetch, std::nullptr_t>;
-  if constexpr (use_tma) {
-    if (tx == 0) prefetch.init(bx);
-    __syncthreads();
-  }
-  const uint32_t num_tiles = ceil_div(d, BLOCK_THREADS * VEC_SIZE);
   vec_t<DType, VEC_SIZE> logits_vec;
   Candidate max_data = {-cuda::std::numeric_limits<DType>::infinity(), 0};
-  for (uint32_t i = 0; i < num_tiles; ++i) {
-    if constexpr (use_tma) {
-      if (tx == 0 && i + 1 < num_tiles) prefetch.issue(bx, i + 1);
-    } else {
-      logits_vec.fill(-cuda::std::numeric_limits<DType>::infinity());
-      if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
-        logits_vec.cast_load(logits + row_idx * d + i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
-      }
+  for (uint32_t i = 0; i < ceil_div(d, BLOCK_THREADS * VEC_SIZE); ++i) {
+    logits_vec.fill(-cuda::std::numeric_limits<DType>::infinity());
+    if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
+      logits_vec.cast_load(logits + row_idx * d + i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
     }
 
     vec_t<DType, VEC_SIZE> gumbel_noise = GenerateGumbelNoise<DType, VEC_SIZE>(
         philox_seed, philox_offset,
         static_cast<uint64_t>(bx * d + (i * BLOCK_THREADS + tx) * VEC_SIZE));
-    if constexpr (use_tma) {
-      // Gumbel generation above is independent of the pending tile.
-      prefetch.wait(i);
-      logits_vec.cast_load(prefetch.tiles[i & 1] + tx * VEC_SIZE);
-    }
 #pragma unroll
     for (uint32_t j = 0; j < VEC_SIZE; ++j) {
       const uint32_t token_idx = (i * BLOCK_THREADS + tx) * VEC_SIZE + j;
@@ -793,8 +787,6 @@ __device__ __forceinline__ void SampleFromLogitsTiles(DType* logits, IdType* out
                                         : -cuda::std::numeric_limits<DType>::infinity();
       max_data = LogitsArgMaxOp()(max_data, Candidate{value, token_idx});
     }
-    // Thread 0 may reuse this slot on the next iteration once every warp has read it.
-    if constexpr (use_tma) __syncthreads();
   }
   max_data = BlockReduce<Candidate, BLOCK_THREADS, REDUCE_ALGORITHM>(temp_storage)
                  .Reduce(max_data, LogitsArgMaxOp());
@@ -802,73 +794,6 @@ __device__ __forceinline__ void SampleFromLogitsTiles(DType* logits, IdType* out
     output[bx] = max_data.index < d ? max_data.index : 0;
   }
 }
-
-template <uint32_t BLOCK_THREADS, BlockScanAlgorithm SCAN_ALGORITHM,
-          BlockReduceAlgorithm REDUCE_ALGORITHM, uint32_t VEC_SIZE, bool DETERMINISTIC,
-          typename DType, typename IdType>
-__global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void SamplingFromLogitsKernel(
-    DType* logits, IdType* output, IdType* indices, uint32_t d, uint64_t* seed_arr,
-    uint64_t seed_val, uint64_t* offset_arr, uint64_t offset_val, uint32_t seed_stride,
-    uint32_t offset_stride) {
-  const uint32_t bx = blockIdx.x;
-  const uint64_t seed = seed_arr ? seed_arr[bx * seed_stride] : seed_val;
-  const uint64_t offset = offset_arr ? offset_arr[bx * offset_stride] : offset_val;
-  SampleFromLogitsTiles<BLOCK_THREADS, REDUCE_ALGORITHM, VEC_SIZE>(logits, output, indices, d, seed,
-                                                                   offset, nullptr);
-}
-
-#if CUDART_VERSION >= 12080
-struct LogitsTmaPrefetch {
-  static constexpr int kWidth = 128;
-  static constexpr int kHeight = 32;
-  static constexpr int kTileSize = kWidth * kHeight;
-
-  const CUtensorMap* map;
-  float (*tiles)[kTileSize];
-  uint64_t* ready;
-
-  __device__ void init(uint32_t row) const {
-    cuda::ptx::mbarrier_init(ready, 1);
-    cuda::ptx::mbarrier_init(ready + 1, 1);
-    cuda::ptx::fence_proxy_async(cuda::ptx::space_shared);
-    issue(row, 0);
-  }
-
-  __device__ void issue(uint32_t row, uint32_t tile) const {
-    namespace ptx = cuda::ptx;
-    const int slot = tile & 1;
-    const int32_t coords[] = {0, int32_t(tile * kHeight), int32_t(row)};
-    ptx::mbarrier_arrive_expect_tx(ptx::sem_release, ptx::scope_cta, ptx::space_shared,
-                                   ready + slot, kTileSize * sizeof(float));
-    ptx::cp_async_bulk_tensor(ptx::space_cluster, ptx::space_global, tiles[slot], map, coords,
-                              ready + slot);
-  }
-
-  __device__ void wait(uint32_t tile) const {
-    // Each barrier changes phase once per pair of tiles.
-    while (!cuda::ptx::mbarrier_try_wait_parity(ready + (tile & 1), (tile >> 1) & 1)) {
-    }
-  }
-};
-
-template <typename IdType>
-__global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(1024) void SamplingFromLogitsTmaKernel(
-    const __grid_constant__ CUtensorMap map, float* logits, IdType* output, uint32_t d,
-    uint64_t seed, uint64_t offset) {
-#if __CUDA_ARCH__ >= 900
-  __shared__ __align__(128) float tiles[2][LogitsTmaPrefetch::kTileSize];
-  __shared__ uint64_t ready[2];
-  LogitsTmaPrefetch prefetch{&map, tiles, ready};
-#else
-  // A fat binary may include older virtual architectures.
-  auto prefetch = nullptr;
-#endif
-  // Dispatch guarantees a whole Philox group. Make this visible to curand_uniform4
-  // so it can discard the second counter needed for a draw spanning two groups.
-  SampleFromLogitsTiles<1024, REDUCE_ALGO, 4>(logits, output, static_cast<IdType*>(nullptr), d,
-                                              seed, offset & ~uint64_t(3), prefetch);
-}
-#endif
 
 template <uint32_t BLOCK_THREADS, BlockScanAlgorithm SCAN_ALGORITHM,
           BlockReduceAlgorithm REDUCE_ALGORITHM, uint32_t VEC_SIZE, bool DETERMINISTIC,
@@ -1971,33 +1896,6 @@ cudaError_t SamplingFromLogits(T* logits, IdType* output, IdType* indices, uint3
   const uint32_t vec_size = std::gcd(16 / sizeof(T), d);
 
   auto compute_capacity = GetCudaComputeCapability();
-#if CUDART_VERSION >= 12080
-  // Amortize setup over long rows (at least 32 tiles) on SM100.
-  // Indexed sampling can address rows outside the output batch.
-  if constexpr (std::is_same_v<T, float>) {
-    using Tile = LogitsTmaPrefetch;
-    if (compute_capacity.first == 10 && compute_capacity.second == 0 && deterministic &&
-        indices == nullptr && seed_arr == nullptr && offset_arr == nullptr && offset_val % 4 == 0 &&
-        d >= 32 * Tile::kTileSize && d % Tile::kWidth == 0 && uintptr_t(logits) % 16 == 0) {
-      // Split the vocabulary axis to fit the tensor map box limit. TMA zero-fills the tail.
-      const cuuint64_t dims[] = {Tile::kWidth, d / Tile::kWidth, batch_size};
-      const cuuint64_t strides[] = {Tile::kWidth * sizeof(float), d * sizeof(float)};
-      const cuuint32_t box[] = {Tile::kWidth, Tile::kHeight, 1};
-      const cuuint32_t steps[] = {1, 1, 1};
-      CUtensorMap map{};
-      if (cuTensorMapEncodeTiled(&map, CU_TENSOR_MAP_DATA_TYPE_FLOAT32, 3, logits, dims, strides,
-                                 box, steps, CU_TENSOR_MAP_INTERLEAVE_NONE,
-                                 CU_TENSOR_MAP_SWIZZLE_NONE, CU_TENSOR_MAP_L2_PROMOTION_NONE,
-                                 CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS) {
-        constexpr uint32_t smem_size = sizeof(
-            typename BlockReduce<DataAndIndex<float, uint32_t>, 1024, REDUCE_ALGO>::TempStorage);
-        void* args[] = {&map, &logits, &output, &d, &seed_val, &offset_val};
-        return cudaLaunchKernel((void*)SamplingFromLogitsTmaKernel<IdType>, batch_size, 1024, args,
-                                smem_size, stream);
-      }
-    }
-  }
-#endif
   DISPATCH_COMPUTE_CAP_NUM_THREADS(compute_capacity, BLOCK_THREADS, {
     dim3 nblks(batch_size);
     dim3 nthrs(BLOCK_THREADS);
@@ -2010,6 +1908,12 @@ cudaError_t SamplingFromLogits(T* logits, IdType* output, IdType* indices, uint3
         vec_size, VEC_SIZE, {DISPATCH_DETERMINISTIC(deterministic, DETERMINISTIC, {
           auto kernel = SamplingFromLogitsKernel<BLOCK_THREADS, SCAN_ALGO, REDUCE_ALGO, VEC_SIZE,
                                                  DETERMINISTIC, T, IdType>;
+          if constexpr (VEC_SIZE == 4) {
+            if (offset_arr == nullptr && offset_val % 4 == 0) {
+              kernel = SamplingFromLogitsKernel<BLOCK_THREADS, SCAN_ALGO, REDUCE_ALGO, VEC_SIZE,
+                                                DETERMINISTIC, T, IdType, true>;
+            }
+          }
           FLASHINFER_CUDA_CALL(
               cudaLaunchKernel((void*)kernel, nblks, nthrs, args, smem_size, stream));
         })});
