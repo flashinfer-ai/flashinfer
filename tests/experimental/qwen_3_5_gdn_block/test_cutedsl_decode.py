@@ -216,6 +216,53 @@ def test_decode_refusals(device, ba_input):
         )
 
 
+def test_backend_none_routes_unread_bindings_to_frost(device):
+    """``backend=None`` passes over cutedsl for a binding it refuses: a conv pool in neither of its layouts (here
+    every other column of a wider pool) or a broadcast ``qkv`` row runs on frost, bitwise as ``backend="frost"``.
+    cutedsl's admission mirrors the kernel's layout rule."""
+    from flashinfer.experimental.qwen_3_5_gdn_block.backends.cutedsl import admission
+    from flashinfer.experimental.qwen_3_5_gdn_block.backends.cutedsl.gdn import (
+        conv_layout_of,
+    )
+
+    g = QWEN38_27B
+    rows = 4
+    case = make_case(rows, 1, seed=21, device=device, form="decode", g=g)
+    geometry = Qwen35GdnGeometry(**g)
+    slots, c, k1 = case.conv_state.shape
+    wide = torch.zeros(slots, c, 2 * k1, dtype=case.conv_state.dtype, device=device)
+    for conv in (case.conv_state, wide[:, :, ::2]):
+        assert (admission.binding(dict(conv_state=conv)) is None) == (
+            conv_layout_of(conv) is not None
+        )
+    variants = {
+        "strided conv": dict(conv=lambda: wide[:, :, ::2].copy_(case.conv_state)),
+        "broadcast qkv": dict(qkv=case.qkv[:1].expand(rows, -1)),
+    }
+    for name, v in variants.items():
+        results = []
+        for backend in (None, "frost"):
+            conv = v["conv"]() if "conv" in v else case.conv_state.clone()
+            ssm = case.ssm_state.clone()
+            tensors = _tensors(case, ssm, conv)
+            if "qkv" in v:
+                tensors["qkv"] = v["qkv"]
+            y = torch.empty(
+                rows,
+                g["num_v_heads"],
+                g["head_v_dim"],
+                dtype=torch.bfloat16,
+                device=device,
+            )
+            qwen_3_5_gdn_block_decode(
+                **tensors, geometry=geometry, out=y, backend=backend
+            )
+            torch.cuda.synchronize()
+            results.append((y.clone(), ssm.clone(), conv.clone()))
+        for a, b in zip(*results, strict=True):
+            assert torch.equal(a, b), name
+
+
 def test_plans_own_their_tickets(device):
     """Two plans of one geometry share the compiled kernels but not the q / k history tickets, so their runs may
     overlap on different streams."""

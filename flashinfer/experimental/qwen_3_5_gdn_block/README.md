@@ -77,8 +77,11 @@ ba_input=)` returns a `Qwen35GdnPlan` keyed by its `Qwen35GdnPlanSpec` (backend,
 geometry, device, parameter dtypes, whether b and a come precomputed). `backend=None` (the default of `prepare` and
 the entry points) takes the first of `api.AUTO_BACKENDS = ("cutedsl", "frost")` that serves the step: on a 1000 W B200
 cutedsl was faster than frost on every decode shape both serve, so it serves decode where admitted and frost serves the
-rest (verify, more than 128 rows). A call passing the deprecated `out_bf16` resolves to frost, the backend that writes
-it. A decode call with `ba` uses a `ba_input` plan
+rest (verify, more than 128 rows). A functional call without `plan=` also passes over a backend whose registered
+`binding_fn` declines its tensors: cutedsl declines the deprecated `out_bf16`, a broadcast (zero row stride) `qkv`,
+`z` or `ba`, and a conv pool in neither of its two layouts, so those calls go to frost. A plan prepared with
+`backend=None` was chosen without the tensors; if its steps pass any of these, prepare it with `backend="frost"`. A
+decode call with `ba` uses a `ba_input` plan
 (the entry point's cache picks it; an explicit `plan=` must match). `plan.run(**tensors)` checks the tensors against the spec (typed `ValueError` naming the operand),
 lets the backend specialize for them when eager, and launches on the current stream. Pass `plan=` to the entry points,
 or let them use their LRU (32 plans; `flashinfer.experimental.qwen_3_5_gdn_block.api.clear_plan_cache()` drops it).
@@ -112,7 +115,12 @@ def build_fn(spec):  # spec: api.Qwen35GdnPlanSpec
     """Called once per plan, outside capture, after support_fn admitted the spec; may compile and allocate.
     Returns a runner with prepare(inputs) and run(inputs)."""
 
-api.register_backend("my_backend", support_fn, build_fn, ba_input=False)
+def binding_fn(tensors):  # optional
+    """tensors: the call's qkv, z, ba, conv_state, out_bf16 (unchecked). A Qwen35GdnDecline for a binding the
+    runner would refuse, else None; only backend=None consults it, to pass over this backend. Cheap, no kernel
+    import, should not raise."""
+
+api.register_backend("my_backend", support_fn, build_fn, ba_input=False, binding_fn=binding_fn)
 ```
 
 The runner receives an `api.Qwen35GdnInputs` (the checked tensors of the table above; `out` always set, BF16 or FP8,

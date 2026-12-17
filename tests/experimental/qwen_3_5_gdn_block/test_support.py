@@ -218,13 +218,18 @@ def test_auto_picks_the_first_backend_that_serves(
     both_as(cc)
     g = AUTO_GEOMETRIES[geometry]
     shape = dict(requests=requests, tokens_per_request=tokens, ba_input=ba_input)
+    binding = dict(out_bf16=torch.empty(0)) if out_bf16 else None
     serving = [
         name
         for name in api.AUTO_BACKENDS
         if qwen_3_5_gdn_block_support("cuda:0", g, form, name, **shape).served
-        and (not out_bf16 or name in api._WRITES_OUT_BF16)
+        and not (
+            binding is not None
+            and api.get_backend(name).binding_fn is not None
+            and api.get_backend(name).binding_fn(binding) is not None
+        )
     ]
-    pick = api.select_backend("cuda:0", g, form, out_bf16=out_bf16, **shape)
+    pick = api.select_backend("cuda:0", g, form, binding=binding, **shape)
     # a backend that serves the step whenever one does; else frost, whose decline prepare then raises
     assert pick == (serving[0] if serving else "frost")
     if (
@@ -241,14 +246,60 @@ def test_backend_none_resolves_through_auto_backends(fake_backend, monkeypatch):
     assert [r.spec.backend for r in fake_backend] == ["fake"]
     plan = prepare_qwen_3_5_gdn_block("decode", geometry=SMALL, device=CPU, requests=3)
     assert plan.spec.backend == "fake"
-    # the deprecated out_bf16 skips backends that do not write it: here only frost, which declines SMALL
-    q8 = torch.empty(3, 4, 16, dtype=torch.float8_e4m3fn)
-    y = torch.empty(3, 4, 16, dtype=torch.bfloat16)
-    with pytest.raises(NotImplementedError, match="FROST"):
-        qwen_3_5_gdn_block_decode(**t, geometry=SMALL, out=q8, out_bf16=y)
     monkeypatch.setattr(api, "AUTO_BACKENDS", ("frost",))
     with pytest.raises(NotImplementedError, match="FROST"):
         prepare_qwen_3_5_gdn_block("decode", geometry=SMALL, device=CPU, requests=3)
+
+
+def test_backend_none_passes_over_a_declined_binding(fake_backend, monkeypatch):
+    """A functional call without a plan skips a backend whose binding_fn declines the call's tensors; an explicit
+    backend or plan does not consult binding_fn."""
+    asked = []
+
+    def picky(tensors):
+        asked.append(sorted(k for k, v in tensors.items() if v is not None))
+        if tensors.get("out_bf16") is not None:
+            return Qwen35GdnDecline("argument", "picky writes one output")
+        return None
+
+    support = api.get_backend("fake").support_fn
+    api.register_backend(
+        "picky", support, lambda spec: fake_backend[0], binding_fn=picky
+    )
+    try:
+        monkeypatch.setattr(api, "AUTO_BACKENDS", ("picky", "fake"))
+        t = _tensors(SMALL, 3, 1, "decode")
+        q8 = torch.empty(3, 4, 16, dtype=torch.float8_e4m3fn)
+        y = torch.empty(3, 4, 16, dtype=torch.bfloat16)
+        qwen_3_5_gdn_block_decode(**t, geometry=SMALL, out=q8, out_bf16=y)
+        assert [r.spec.backend for r in fake_backend] == ["fake"]
+        assert fake_backend[-1].ran[-1].out_bf16 is y
+        assert asked == [["conv_state", "out_bf16", "qkv", "z"]]
+        with pytest.raises(ValueError, match="binding_fn must be callable"):
+            api.register_backend("bad", support, lambda spec: None, binding_fn=1)
+    finally:
+        api.unregister_backend("picky")
+
+
+def test_cutedsl_binding_mirrors_the_kernel_layouts():
+    """cutedsl's binding_fn accepts the two conv pool layouts the kernel reads (gdn.conv_layout_of) and declines
+    out_bf16, a broadcast row and any other conv pool."""
+    slots, rows, c = 5, 4, 10240
+    qkv = torch.zeros(rows, c, dtype=torch.bfloat16)
+    ok = dict(qkv=qkv, z=qkv, conv_state=torch.zeros(slots, c, 3, dtype=torch.bfloat16))
+    channel_last = torch.zeros(slots, 3, c, dtype=torch.bfloat16).transpose(1, 2)
+    assert cutedsl_admission.binding(ok) is None
+    assert cutedsl_admission.binding(dict(ok, conv_state=channel_last)) is None
+    declined = {
+        "out_bf16": dict(ok, out_bf16=torch.zeros(rows, 48, 128, dtype=torch.bfloat16)),
+        "row stride": dict(ok, qkv=qkv[:1].expand(rows, -1)),
+        "conv pool": dict(
+            ok, conv_state=torch.zeros(slots, c, 6, dtype=torch.bfloat16)[:, :, ::2]
+        ),
+    }
+    for match, tensors in declined.items():
+        sup = cutedsl_admission.binding(tensors)
+        assert sup is not None and sup.kind == "argument" and match in sup.reason, sup
 
 
 # --------------------------------------------------------------------------- the registry with a fake backend
