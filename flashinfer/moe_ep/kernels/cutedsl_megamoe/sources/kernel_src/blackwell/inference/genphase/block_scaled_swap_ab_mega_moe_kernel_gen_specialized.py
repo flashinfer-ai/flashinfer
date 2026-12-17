@@ -786,7 +786,6 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
             f"abstages{self._mainloop.num_weight_ab_stages}x{self._mainloop.num_token_ab_stages}"
             + ("_dlb_v1" if self.helper_expert_count > 0 else "")
             + self._shared_name_suffix()
-            + ("_sharedrows" if self.supports_shared_execution_rows else "")
             # The shared epilogue bakes the SiTU betas and the tanh sigmoid in at codegen time, so they must key the
             # compiled kernel; only non-default values change the name, so SwiGLU kernels keep their keys.
             + (

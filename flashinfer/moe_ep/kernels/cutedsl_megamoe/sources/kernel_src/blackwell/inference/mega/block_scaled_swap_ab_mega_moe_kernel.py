@@ -817,8 +817,9 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
             # Off / SwiGLU keep the historical name so existing compiled-kernel caches stay valid.
             + ("_fc1actscale" if self.fc1_activation_per_token_scale else "")
             + (f"_act{self.gate_activation}" if self.gate_activation != "swiglu" else "")
-            # All AOT entries have the trailing shared operands in their positional ABI.
-            + "_tmpbuf_v2"
+            # Every build takes the tmp_buffer operand (None with the internode component): an ABI change, so it
+            # keys the compiled kernel and its AOT symbol.
+            + "_tmpbuf_v1"
             + ("_tanhsigmoid" if self.epilogue.use_tanh_sigmoid else "")
             + ("_dedup" if self.combine_dedup else "")
             + (f"_c{self.token_comm.order_chunk_bytes}" if self.combine_dedup else "")
@@ -828,7 +829,6 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
             + ("_diagskiptb" if self._diag_skip_token_back else "")
             + bi_suffix
             + self._shared_name_suffix()
-            + ("_sharedrows" if self.supports_shared_execution_rows else "")
         )
 
     default_dedup_poll_max_sleep_ns: ClassVar[int] = 1000

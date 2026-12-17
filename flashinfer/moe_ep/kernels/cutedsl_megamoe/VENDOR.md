@@ -294,8 +294,8 @@ trailing `shared_execution_rows` launch scalar and limit the shared FC1 and
 FC2 tiles to those rows. Retain `takes_shared_execution_rows`,
 `_clamp_shared_execution_rows` and `_bind_shared_execution_rows` in
 `shared_expert_helper.py`, and in both kernel files the scalar in `__call__`
-(after `tmp_buffer` in the split GenPhase entry), `_launch`, `_kernel`, the
-AOT fake arguments and defaults, and the `_sharedrows` name suffix. The same
+(after `tmp_buffer` in the split GenPhase entry), `_launch`, `_kernel` and the
+AOT fake arguments and defaults. The same
 scalar limits the separate top-k reduce through `_bound_reduce_rows`, with
 `_wait_for_fc12_tail` launched in its place when no row is staged. Verify both the shared and routed-only kernels
 before updating their manifest hashes.
