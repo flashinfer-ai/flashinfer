@@ -83,7 +83,7 @@ def gdn_paged_decode_slots_kernel(
     last_entry = end - 1
     write = tl.load(page_indices + last_entry, mask=has_pages, other=-1)
     # A token that opens a new page reads the previous page when one exists.
-    new_page = tl.load(last_page_len + seq, mask=has_pages, other=2) == 1
+    new_page = tl.load(last_page_len + seq, mask=valid, other=2) == 1
     has_previous = has_pages & new_page & (last_entry > start)
     previous = tl.load(page_indices + last_entry - 1, mask=has_previous, other=-1)
     read = tl.where(new_page, previous, write)
