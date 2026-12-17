@@ -440,7 +440,10 @@ def test_sm120_mega_mhc_caller_owned_buffers_and_errors(monkeypatch):
     arena = torch.empty((1 << 20,), dtype=torch.uint8, device="cuda")
 
     def alloc_slice(offset, shape, dtype):
-        nbytes = int(torch.tensor(shape).prod().item()) * torch.empty((), dtype=dtype).element_size()
+        nbytes = (
+            int(torch.tensor(shape).prod().item())
+            * torch.empty((), dtype=dtype).element_size()
+        )
         nbytes_aligned = (nbytes + 15) // 16 * 16
         view = arena[offset : offset + nbytes].view(dtype).view(shape)
         return view, offset + nbytes_aligned
@@ -555,9 +558,9 @@ def test_sm120_mega_mhc_h4096_tf32_precision_and_cancellation():
 @pytest.mark.parametrize(
     "tokens,hidden,shifted,deterministic",
     (
-        (1, 4096, False, True),   # chunk TMA, 8 chunks/task (multi-chunk stage reuse)
+        (1, 4096, False, True),  # chunk TMA, 8 chunks/task (multi-chunk stage reuse)
         (17, 5120, True, False),  # wg_k TMA, shifted exchange
-        (17, 4096, False, False), # wg_k TMA, normal exchange
+        (17, 4096, False, False),  # wg_k TMA, normal exchange
     ),
 )
 def test_sm120_mega_mhc_tma_stage_reuse_graph_replay(
@@ -568,9 +571,7 @@ def test_sm120_mega_mhc_tma_stage_reuse_graph_replay(
     inputs, duplicates = _make_inputs(tokens, hidden, shifted, seed=31)
     stream = torch.cuda.Stream()
     with torch.cuda.stream(stream):
-        plan = prepare_mega_mhc(
-            **inputs, sf_layout="bf16", deterministic=deterministic
-        )
+        plan = prepare_mega_mhc(**inputs, sf_layout="bf16", deterministic=deterministic)
         plan.run()
     stream.synchronize()
     graph = torch.cuda.CUDAGraph()
