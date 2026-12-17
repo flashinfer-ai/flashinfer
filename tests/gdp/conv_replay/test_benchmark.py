@@ -85,9 +85,10 @@ def test_benchmark_runs():
 @pytest.mark.skipif(
     importlib.util.find_spec("flashinfer") is None, reason="--baseline needs flashinfer"
 )
-@pytest.mark.parametrize("baseline", ["cake", "cake-snapshots"])
+@pytest.mark.parametrize("baseline", ["cake", "cake-snapshots", "cake-verify"])
 def test_benchmark_baseline(baseline):
-    """--baseline: the conv + cake_gated_delta_product_mtp arms at T1 (one conv launch) and T2 (one per block)."""
+    """--baseline: the conv + cake_gated_delta_product_mtp arms at T1 (one conv launch) and T2 (one per block);
+    cake-verify (with the gated norm): snapshots at T2, in place at T1, plus the standalone norm arm."""
     pytest.importorskip("flashinfer.mamba")
     bench = _bench()
     try:
@@ -104,7 +105,7 @@ def test_benchmark_baseline(baseline):
                 "8",
                 "--draws",
                 "2",
-                "--no-gated-norm",
+                *([] if baseline == "cake-verify" else ["--no-gated-norm"]),
                 "--inproj",
                 "bf16",
                 "--timer",
@@ -133,3 +134,10 @@ def test_benchmark_baseline(baseline):
             and r["baseline_cake_us"] > 0
         )
         assert r["speedup"] == pytest.approx(r["baseline_us"] / r["op_us"])
+        assert r["baseline_snapshots"] == (
+            baseline == "cake-snapshots" or (baseline == "cake-verify" and r["T"] > 1)
+        )
+        assert ("baseline_norm_us" in r) == (baseline == "cake-verify") and r.get(
+            "baseline_norm_us", 1
+        ) > 0
+        assert bool(r["plan"]["gated_norm"]) == (baseline == "cake-verify")

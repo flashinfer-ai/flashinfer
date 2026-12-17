@@ -408,43 +408,69 @@ FUSED_ITEMS_BY_H = {
 KNOBS = {
     "sm_100": {
         1: _table(
-            "1-320 NMsc+v_conv_32_lanes=F, 321-1120 NMsc+kq_conv_unmasked_full_window=T+first_item_early=F, "
-            "1121-1280 NMsc+first_item_early=F, 1281-7680 NMsc+state_evict_first=waves+first_item_early=F+"
-            "v_conv_unmasked_store=F, 7681+ NMsc+state_evict_first=waves+first_item_early=F"
+            "1-320 NMsc+v_conv_32_lanes=F, 321-1120 NMsc+kq_conv_unmasked_full_window=T+first_item_early=F+"
+            "conv_defer_wrap=T+k_ring_addr_per_store=T+kq_conv_tap_major=2+v_addr=warp_uniform, 1121-1280 NMsc+"
+            "first_item_early=F+conv_defer_wrap=T+k_ring_addr_per_store=T+math_single_item=T+v_addr=solve+"
+            "v_weights_wait_late=T, 1281-7680 NMsc+state_evict_first=waves+first_item_early=F+"
+            "v_conv_unmasked_store=F, 7681+ NMsc+state_evict_first=waves+first_item_early=F+conv_defer_wrap=T+"
+            "k_ring_addr_per_store=T+math_single_item=T+v_addr=solve+v_weights_wait_late=T"
         ),
         2: _table(
             "1-160 NMsc+v_conv_32_lanes=F, 161-640 NMsc+first_item_early=F, 641+ NMsc+"
             "kq_conv_unmasked_full_window=F+state_evict_first=waves+first_item_early=F"
         ),
         3: _table(
-            "1-200 NMsc+kq_conv_unmasked_full_window=T+first_item_early=F, 201-520 NMsc+"
-            "kq_conv_unmasked_full_window=T, 521-720 NMsc+kq_conv_unmasked_full_window=T+first_item_early=F, "
-            "721-960 NMsc+kq_conv_unmasked_full_window=T, 961-1200 Nc+kq_conv_unmasked_full_window=T+"
-            "next_item_tap_l2_prefetch=F, 1201+ NMc+kq_conv_unmasked_full_window=T+next_item_tap_l2_prefetch=F"
+            "1-200 NMsc+kq_conv_unmasked_full_window=T+first_item_early=F+conv_defer_wrap=T+"
+            "k_ring_addr_per_store=T+v_addr=solve, 201-520 NMsc+kq_conv_unmasked_full_window=T+conv_defer_wrap=T+"
+            "first_item_early=F+k_ring_addr_per_store=T+v_addr=solve, 521-720 NMsc+"
+            "kq_conv_unmasked_full_window=T+first_item_early=F+conv_defer_wrap=T+conv_row_mask=T+"
+            "k_ring_addr_per_store=T+math_single_item=T+v_addr=warp_uniform, 721-960 NMsc+"
+            "kq_conv_unmasked_full_window=T+conv_defer_wrap=T+conv_row_mask=T+first_item_early=F+"
+            "k_ring_addr_per_store=T+math_single_item=T+v_addr=warp_uniform, 961-1200 Nc+"
+            "kq_conv_unmasked_full_window=T+next_item_tap_l2_prefetch=F+conv_defer_wrap=T+"
+            "gate_tables_on_math_warp=T+k_ring_addr_per_store=T+kq_conv_tap_major=2+v_addr=warp_uniform, 1201+"
+            " NMc+kq_conv_unmasked_full_window=T+next_item_tap_l2_prefetch=F+conv_defer_wrap=T+"
+            "k_ring_addr_per_store=T+kq_conv_tap_major=2+v_addr=warp_uniform"
         ),
         4: _table(
             "1-560 NM+k_ring_store_after_inverse=T+conv_weight_lane_offset=T, 561-640 Gs+"
-            "k_ring_store_after_inverse=T+unified_history_staging=F, 641-1120 Nsc+kq_conv_pingpong=F+"
-            "kq_conv_unroll=T+unified_history_staging=F+v_conv_32_lanes=F, 1121-4080 Gs+"
-            "k_ring_store_after_inverse=T+unified_history_staging=F, 4081-8960 Nsc+kq_conv_pingpong=F+"
-            "kq_conv_unroll=T+unified_history_staging=F+v_conv_32_lanes=F, 8961+ NMsc+"
-            "unified_history_staging=F+v_conv_32_lanes=F"
+            "k_ring_store_after_inverse=T+unified_history_staging=F+checkpoint_split=T+conv_defer_wrap=T+"
+            "v_conv_32_lanes=T, 641-1120 Nsc+kq_conv_pingpong=F+kq_conv_unroll=T+unified_history_staging=F+"
+            "v_conv_32_lanes=F, 1121-4080 Gs+k_ring_store_after_inverse=T+unified_history_staging=F+"
+            "conv_row_mask=T+k_ring_addr_per_store=T+kq_conv_tap_major=2+kq_conv_unmasked_full_window=F+"
+            "math_single_item=T+v_addr=solve, 4081-8960 Nsc+kq_conv_pingpong=F+kq_conv_unroll=T+"
+            "unified_history_staging=F+v_conv_32_lanes=F+conv_defer_wrap=T+conv_row_mask=T+"
+            "gate_tables_on_math_warp=T+k_ring_addr_per_store=T+kq_conv_tap_major=2+v_addr=warp_uniform, 8961+"
+            " NMsc+unified_history_staging=F+v_conv_32_lanes=F+conv_defer_wrap=T+conv_row_mask=T+"
+            "k_ring_addr_per_store=T+kq_conv_tap_major=2+v_addr=warp_uniform"
         ),
         5: _table(
-            "1-160 NM+first_item_early=F, 161-240 NM+k_ring_store_after_inverse=T+conv_weight_lane_offset=T, "
-            "241-560 Nsc+kq_conv_pingpong=F+kq_conv_unroll=T+unified_history_staging=F+v_conv_32_lanes=F, "
-            "561-580 Nsc, 581-680 Gs+k_ring_store_after_inverse=T+unified_history_staging=F+"
-            "v_weights_wait_late=T, 681-720 NMsc+state_evict_first=waves+kq_conv_pingpong=F+kq_conv_unroll=T+"
+            "1-160 NM+first_item_early=F+conv_defer_wrap=T+k_ring_addr_per_store=T+v_addr=solve, 161-240 NM+"
+            "k_ring_store_after_inverse=T+conv_weight_lane_offset=T+conv_defer_wrap=T+first_item_early=F+"
+            "k_ring_addr_per_store=T+v_addr=solve, 241-560 Nsc+kq_conv_pingpong=F+kq_conv_unroll=T+"
+            "unified_history_staging=F+v_conv_32_lanes=F+conv_defer_wrap=T+k_ring_addr_per_store=T+"
+            "math_single_item=T+v_addr=warp_uniform, 561-580 Nsc, 581-680 Gs+k_ring_store_after_inverse=T+"
+            "unified_history_staging=F+v_weights_wait_late=T+checkpoint_split=T+conv_defer_wrap=T+"
+            "k_ring_addr_per_store=T+kq_conv_tap_major=2+next_item_tap_l2_prefetch=T+v_addr=warp_uniform, "
+            "681-720 NMsc+state_evict_first=waves+kq_conv_pingpong=F+kq_conv_unroll=T+"
             "next_item_tap_l2_prefetch=F, 721-960 Nsc+kq_conv_pingpong=F+kq_conv_unroll=T+"
-            "unified_history_staging=F+v_conv_32_lanes=F, 961-1180 Nc+next_item_tap_l2_prefetch=F, 1181-1260 Nsc+"
-            "kq_conv_pingpong=F+unified_history_staging=F+v_conv_32_lanes=F, 1261-1880 Nsc+kq_conv_pingpong=F+"
-            "kq_conv_unroll=T+next_item_tap_l2_prefetch=F+unified_history_staging=F+v_conv_32_lanes=F, "
-            "1881-3600 Nsc+kq_conv_pingpong=F+unified_history_staging=F+v_conv_32_lanes=F, 3601-6080 Nsc+"
-            "kq_conv_pingpong=F+kq_conv_unroll=T+unified_history_staging=F+v_conv_32_lanes=F, 6081-8000 Gsc+"
-            "k_ring_store_after_inverse=F+kq_conv_pingpong=F+kq_conv_unroll=T+unified_history_staging=F+"
-            "v_conv_32_lanes=F, 8001-8960 Nsc+kq_conv_pingpong=F+kq_conv_unroll=T+unified_history_staging=F+"
-            "v_conv_32_lanes=F, 8961+ Gsc+k_ring_store_after_inverse=F+kq_conv_pingpong=F+kq_conv_unroll=T+"
-            "unified_history_staging=F+v_conv_32_lanes=F"
+            "unified_history_staging=F+v_conv_32_lanes=F+conv_defer_wrap=T+k_ring_addr_per_store=T+v_addr=solve, "
+            "961-1180 Nc+next_item_tap_l2_prefetch=T+conv_defer_wrap=T+inverse_branchless_select=T+"
+            "k_ring_addr_per_store=T+kq_conv_pingpong=F+kq_conv_unroll=T+unified_history_staging=F+v_addr=solve+"
+            "v_conv_32_lanes=F, 1181-1260 Nsc+kq_conv_pingpong=F+unified_history_staging=F+v_conv_32_lanes=F+"
+            "conv_defer_wrap=T+k_ring_addr_per_store=T+kq_conv_unroll=T+next_item_tap_l2_prefetch=F+"
+            "v_addr=solve, 1261-1880 Nsc+kq_conv_pingpong=F+kq_conv_unroll=T+next_item_tap_l2_prefetch=F+"
+            "unified_history_staging=F+v_conv_32_lanes=F+conv_defer_wrap=T+k_ring_addr_per_store=T+v_addr=solve, "
+            "1881-3600 Nsc+kq_conv_pingpong=F+unified_history_staging=F+v_conv_32_lanes=F+conv_defer_wrap=T+"
+            "k_ring_addr_per_store=T+kq_conv_unroll=T+next_item_tap_l2_prefetch=F+v_addr=solve, 3601-6080 Nsc+"
+            "kq_conv_pingpong=F+kq_conv_unroll=T+unified_history_staging=F+v_conv_32_lanes=F+conv_defer_wrap=T+"
+            "k_ring_addr_per_store=T+v_addr=solve, 6081-8000 Gsc+k_ring_store_after_inverse=T+kq_conv_pingpong=F+"
+            "kq_conv_unroll=T+unified_history_staging=F+v_conv_32_lanes=F+conv_defer_wrap=T+"
+            "k_ring_addr_per_store=T+prewait_history_max_waves=0+v_addr=solve, 8001-8960 Nsc+kq_conv_pingpong=F+"
+            "kq_conv_unroll=T+unified_history_staging=F+v_conv_32_lanes=F+conv_defer_wrap=T+"
+            "k_ring_addr_per_store=T+v_addr=solve, 8961+ Gsc+k_ring_store_after_inverse=T+kq_conv_pingpong=F+"
+            "kq_conv_unroll=T+unified_history_staging=F+v_conv_32_lanes=F+conv_defer_wrap=T+"
+            "k_ring_addr_per_store=T+prewait_history_max_waves=0+v_addr=solve"
         ),
         6: _table(
             "1-160 Nsc+kq_conv_pingpong=F+v_weights_wait_late=T+conv_defer_wrap=T+gate_tables_on_math_warp=T+"
@@ -507,7 +533,8 @@ KNOBS = {
         1: _table(
             "1-560 NMsc+first_item_early=F+v_conv_32_lanes=F, 561-960 NMsc, 961-1920 NMsc+"
             "kq_conv_unmasked_full_window=F+state_evict_first=waves+first_item_early=F, 1921+ NMsc+"
-            "state_evict_first=waves"
+            "state_evict_first=waves+conv_defer_wrap=T+k_ring_addr_per_store=T+kq_conv_tap_major=2+"
+            "v_addr=warp_uniform"
         ),
         2: _table(
             "1-120 NMsc+first_item_early=F+v_conv_32_lanes=F, 121-200 NMsc+first_item_early=F, 201-240 NMsc+"
@@ -515,44 +542,70 @@ KNOBS = {
             "state_evict_first=waves+first_item_early=F"
         ),
         3: _table(
-            "1-1240 NMsc+kq_conv_unmasked_full_window=T, 1241-2240 NMsc+kq_conv_unmasked_full_window=T+"
-            "v_conv_unmasked_store=F, 2241-5280 NMsc+kq_conv_unmasked_full_window=T+state_evict_first=waves, "
-            "5281+ NMsc+kq_conv_unmasked_full_window=T"
+            "1-1240 NMsc+kq_conv_unmasked_full_window=T+conv_defer_wrap=T+k_ring_addr_per_store=T+v_addr=solve, "
+            "1241-2240 NMsc+kq_conv_unmasked_full_window=T+v_conv_unmasked_store=F+conv_defer_wrap=T+"
+            "k_ring_addr_per_store=T+next_item_tap_l2_prefetch=F+v_addr=solve, 2241-5280 NMsc+"
+            "kq_conv_unmasked_full_window=T+state_evict_first=waves+conv_defer_wrap=T+conv_row_mask=T+"
+            "k_ring_addr_per_store=T+v_addr=solve, 5281+ NMsc+kq_conv_unmasked_full_window=T+conv_defer_wrap=T+"
+            "k_ring_addr_per_store=T+v_addr=solve+v_weights_wait_late=T"
         ),
         4: _table(
-            "1-280 NM, 281-360 Nsc+v_conv_32_lanes=F, 361-580 NMsc, 581-640 Gsc+state_evict_first=waves+"
-            "unified_history_staging=F+v_conv_32_lanes=F, 641-1080 Ns+ptxas_o2=T+unified_history_staging=F, "
-            "1081-1120 Nsc+next_item_tap_l2_prefetch=F+ptxas_o2=T, 1121-5120 Gsc+state_evict_first=waves+"
-            "unified_history_staging=F+v_conv_32_lanes=F, 5121-8960 NMsc+state_evict_first=waves, 8961+ Gsc+"
+            "1-280 NM, 281-360 Nsc+v_conv_32_lanes=F+conv_row_mask=T+k_ring_addr_per_store=T+kq_conv_tap_major=2+"
+            "kq_conv_unmasked_full_window=F+math_single_item=T+v_addr=solve, 361-580 NMsc, 581-640 Gsc+"
+            "state_evict_first=waves+unified_history_staging=F+v_conv_32_lanes=F+conv_row_mask=T+"
+            "kq_conv_unmasked_full_window=F, 641-1080 Ns+unified_history_staging=F+conv_row_mask=T+"
+            "kq_conv_unmasked_full_window=F, 1081-1120 Nsc+next_item_tap_l2_prefetch=F+conv_row_mask=T+"
+            "first_item_early=F+kq_conv_unmasked_full_window=F+v_conv_32_lanes=F, 1121-5120 Gsc+"
+            "state_evict_first=waves+unified_history_staging=F+v_conv_32_lanes=F, 5121-8960 NMsc+"
+            "state_evict_first=waves+conv_defer_wrap=T+k_ring_addr_per_store=T+v_addr=warp_uniform, 8961+ Gsc+"
             "state_evict_first=waves+kq_conv_pingpong=F+gate_tables_on_math_warp=T+unified_history_staging=F+"
-            "v_conv_32_lanes=F"
+            "v_conv_32_lanes=F+conv_defer_wrap=T+first_item_early=F+k_ring_addr_per_store=T+v_addr=warp_uniform"
         ),
         5: _table(
-            "1-60 GK1sc+v_conv_32_lanes=F, 61-280 N, 281-600 Nsc, 601-640 Gsc+state_evict_first=waves+"
-            "kq_conv_pingpong=F+unified_history_staging=F+v_conv_32_lanes=F, 641-760 Nsc+ptxas_o2=T, "
-            "761-1200 NMsc+next_item_tap_l2_prefetch=F, 1201+ Gsc+state_evict_first=waves+kq_conv_pingpong=F+"
-            "unified_history_staging=F+v_conv_32_lanes=F"
+            "1-60 GK1sc+v_conv_32_lanes=F+conv_defer_wrap=T+k_ring_addr_per_store=T+math_single_item=T+"
+            "v_addr=solve, 61-280 N, 281-600 Nsc+conv_defer_wrap=T+k_ring_addr_per_store=T+math_single_item=T+"
+            "v_addr=solve, 601-640 Gsc+state_evict_first=waves+kq_conv_pingpong=F+unified_history_staging=T+"
+            "v_conv_32_lanes=F+checkpoint_split=T+conv_defer_wrap=T+k_ring_addr_per_store=T+v_addr=solve, "
+            "641-760 Nsc+conv_defer_wrap=T+k_ring_addr_per_store=T+v_addr=solve, 761-1200 NMsc+"
+            "next_item_tap_l2_prefetch=F+conv_defer_wrap=T+k_ring_addr_per_store=T+v_addr=warp_uniform+"
+            "v_conv_32_lanes=F, 1201+ Gsc+state_evict_first=waves+kq_conv_pingpong=F+unified_history_staging=F+"
+            "v_conv_32_lanes=F+conv_row_mask=T+k_ring_addr_per_store=T+kq_conv_tap_major=2+"
+            "kq_conv_unmasked_full_window=F+math_single_item=T+v_addr=solve"
         ),
         6: _table(
-            "1-10 Ns+kq_conv_pingpong=F, 11-80 N+kq_conv_pingpong=F, 81-400 Nc, 401-560 Nsc+"
-            "kq_conv_pingpong=F, 561-840 Gsc+state_evict_first=waves+kq_conv_pingpong=F+"
-            "unified_history_staging=F+v_conv_32_lanes=F, 841-960 NMsc+kq_conv_unroll=T+"
-            "next_item_tap_l2_prefetch=F, 961-1040 NMsc+state_evict_first=waves+kq_conv_pingpong=F+"
-            "kq_conv_unroll=T+next_item_tap_l2_prefetch=F, 1041-1200 NMsc+kq_conv_unroll=T+"
-            "next_item_tap_l2_prefetch=F, 1201-3200 NMsc+state_evict_first=waves+kq_conv_pingpong=F+"
-            "kq_conv_unroll=T+next_item_tap_l2_prefetch=F, 3201-4320 Gsc+state_evict_first=waves+"
-            "kq_conv_pingpong=F+unified_history_staging=F+v_conv_32_lanes=F, 4321+ NMsc+first_item_early=F"
+            "1-10 Ns+kq_conv_pingpong=F, 11-80 N+kq_conv_pingpong=F, 81-400 Nc, 401-560 Nsc+kq_conv_pingpong=F+"
+            "conv_defer_wrap=T+k_ring_addr_per_store=T+math_single_item=T+v_addr=solve, 561-840 Gsc+"
+            "state_evict_first=waves+kq_conv_pingpong=F+unified_history_staging=F+v_conv_32_lanes=F+"
+            "checkpoint_split=T+conv_defer_wrap=T+k_ring_addr_per_store=T+math_single_item=T+v_addr=solve, "
+            "841-960 NMsc+kq_conv_unroll=T+next_item_tap_l2_prefetch=F+conv_defer_wrap=T+"
+            "gate_tables_on_math_warp=F+k_ring_addr_per_store=T+v_addr=solve, 961-1040 NMsc+"
+            "state_evict_first=waves+kq_conv_pingpong=F+kq_conv_unroll=T+next_item_tap_l2_prefetch=F+"
+            "conv_defer_wrap=T+k_ring_addr_per_store=T+v_addr=solve, 1041-1200 NMsc+kq_conv_unroll=T+"
+            "next_item_tap_l2_prefetch=F+conv_defer_wrap=T+k_ring_addr_per_store=T+math_refresh_tid=T+"
+            "v_addr=solve, 1201-3200 NMsc+state_evict_first=waves+kq_conv_pingpong=F+kq_conv_unroll=T+"
+            "next_item_tap_l2_prefetch=F+conv_defer_wrap=T+k_ring_addr_per_store=T+v_addr=solve, 3201-4320 Gsc+"
+            "state_evict_first=waves+kq_conv_pingpong=F+unified_history_staging=F+v_conv_32_lanes=F+"
+            "conv_defer_wrap=T+k_ring_addr_per_store=T+kq_conv_tap_major=2+v_addr=warp_uniform, 4321+ NMsc+"
+            "first_item_early=F+conv_defer_wrap=T+k_ring_addr_per_store=T+v_addr=solve"
         ),
         7: _table(
-            "1-40 N+kq_conv_unroll=T, 41-560 Nc+kq_conv_unroll=T, 561-960 NMsc+kq_conv_pingpong=F+"
-            "kq_conv_unroll=T, 961-1280 NMsc+kq_conv_unroll=T+next_item_tap_l2_prefetch=F, 1281-2560 NMsc+"
-            "state_evict_first=waves+kq_conv_pingpong=F+kq_conv_unroll=T+next_item_tap_l2_prefetch=F, "
-            "2561-5760 NMsc+kq_conv_pingpong=F+kq_conv_unroll=T, 5761+ Nsc+kq_conv_unroll=T+"
-            "unified_history_staging=F"
+            "1-40 N+kq_conv_unroll=T+k_ring_addr_per_store=T+math_single_item=T+v_addr=solve, 41-560 Nc+"
+            "kq_conv_unroll=T+conv_defer_wrap=T+math_single_item=T, 561-960 NMsc+kq_conv_pingpong=F+"
+            "kq_conv_unroll=T+conv_defer_wrap=T+gate_tables_on_math_warp=F+k_ring_addr_per_store=T+"
+            "kq_conv_rolled_partial=T+math_single_item=T+v_addr=warp_uniform, 961-1280 NMsc+kq_conv_unroll=T+"
+            "next_item_tap_l2_prefetch=F, 1281-2560 NMsc+state_evict_first=waves+kq_conv_pingpong=F+"
+            "kq_conv_unroll=F+next_item_tap_l2_prefetch=F+conv_defer_wrap=T+gate_tables_on_math_warp=F+"
+            "k_ring_addr_per_store=T+kq_conv_rolled_partial=T+v_addr=warp_uniform, 2561-5760 NMsc+"
+            "kq_conv_pingpong=F+kq_conv_unroll=T+conv_defer_wrap=T+gate_tables_on_math_warp=F+"
+            "k_ring_addr_per_store=T+kq_conv_rolled_partial=T+v_addr=warp_uniform, 5761+ Nsc+kq_conv_unroll=T+"
+            "unified_history_staging=F+conv_defer_wrap=T+k_ring_addr_per_store=T+kq_conv_rolled_partial=T+"
+            "kq_conv_tap_major=2+v_addr=warp_uniform"
         ),
         8: _table(
-            "1-80 Nc+kq_conv_pingpong=F, 81-480 Nsc+kq_conv_unroll=T+ptxas_o2=T, 481-1160 Nsc, 1161-4320 Gsc+"
-            "state_evict_first=waves, 4321-7680 Nsc+u_pad_constant_copy=F, 7681+ Nsc+first_item_early=F"
+            "1-80 Nc+kq_conv_pingpong=F, 81-480 Nsc+kq_conv_unroll=T+ptxas_o2=T+conv_defer_wrap=T+"
+            "k_ring_addr_per_store=T+math_single_item=T+v_addr=warp_uniform, 481-1160 Nsc, 1161-4320 Gsc+"
+            "state_evict_first=waves+checkpoint_split=T+conv_defer_wrap=T+next_item_tap_l2_prefetch=F+"
+            "unified_history_staging=T, 4321-7680 Nsc+u_pad_constant_copy=F, 7681+ Nsc+first_item_early=F"
         ),
     },
 }
@@ -564,7 +617,9 @@ KNOBS_BY_H = {
                 "1281-1680 NMsc+first_item_early=F, 1681-2320 NMsc"
             ),
             40: _table(
-                "961-1120 NMsc+first_item_early=F, 3841-7680 NMsc+state_evict_first=waves+first_item_early=F"
+                "961-1120 NMsc+first_item_early=F+conv_defer_wrap=T+k_ring_addr_per_store=T+v_addr=solve, "
+                "3841-7680 NMsc+state_evict_first=waves+first_item_early=F+conv_defer_wrap=T+"
+                "k_ring_addr_per_store=T+math_single_item=T+v_addr=warp_uniform+v_weights_wait_late=T"
             ),
             20: _table(
                 "321-580 NMsc+v_conv_32_lanes=F, 581-1600 NMsc+kq_conv_unmasked_full_window=F+"
@@ -579,89 +634,145 @@ KNOBS_BY_H = {
         },
         2: {
             80: _table(
-                "81-160 NMsc+first_item_early=F, 10881-30720 Nsc+kq_conv_unmasked_full_window=T+"
-                "state_evict_first=waves+first_item_early=F+next_item_tap_l2_prefetch=F"
+                "81-160 NMsc+first_item_early=F+conv_defer_wrap=T+k_ring_addr_per_store=T+kq_conv_tap_major=2+"
+                "v_addr=warp_uniform, 10881-30720 Nsc+kq_conv_unmasked_full_window=T+state_evict_first=waves+"
+                "first_item_early=F+next_item_tap_l2_prefetch=T+conv_defer_wrap=T+gate_tables_on_math_warp=T+"
+                "k_ring_addr_per_store=T+math_single_item=T+v_addr=warp_uniform+v_weights_wait_late=T"
             ),
             40: _table(
-                "121-160 NMsc+first_item_early=F, 521-600 NMsc, 601-640 NMsc+kq_conv_unmasked_full_window=F+"
-                "state_evict_first=waves+first_item_early=F, 3201-4160 Nsc+kq_conv_unmasked_full_window=T+"
-                "state_evict_first=waves+first_item_early=F+next_item_tap_l2_prefetch=F"
+                "121-160 NMsc+first_item_early=F+conv_defer_wrap=T+k_ring_addr_per_store=T+kq_conv_tap_major=2+"
+                "v_addr=warp_uniform, 521-600 NMsc+conv_defer_wrap=T+first_item_early=F+k_ring_addr_per_store=T+"
+                "kq_conv_rolled_partial=T+kq_conv_tap_major=2+v_addr=warp_uniform, 601-640 NMsc+"
+                "kq_conv_unmasked_full_window=F+state_evict_first=waves+first_item_early=F+conv_defer_wrap=T+"
+                "k_ring_addr_per_store=T+math_single_item=T+v_addr=solve+v_weights_wait_late=T, 3201-4160 Nsc+"
+                "kq_conv_unmasked_full_window=T+state_evict_first=waves+first_item_early=F+"
+                "next_item_tap_l2_prefetch=F"
             ),
-            20: _table("161-220 NMsc+v_conv_32_lanes=F"),
+            20: _table(
+                "161-220 NMsc+v_conv_32_lanes=T+conv_defer_wrap=T+first_item_early=F+k_ring_addr_per_store=T+"
+                "kq_conv_rolled_partial=T+kq_conv_tap_major=2+v_addr=warp_uniform"
+            ),
             10: _table(
-                "1-40 NM+k_ring_store_after_inverse=T+conv_weight_lane_offset=T+v_weights_wait_late=T, "
-                "161-280 NMsc+kq_conv_unmasked_full_window=T, 561-640 NMsc+kq_conv_unmasked_full_window=F+"
-                "state_evict_first=waves+first_item_early=F"
+                "1-40 NM+k_ring_store_after_inverse=T+conv_weight_lane_offset=T+v_weights_wait_late=T+"
+                "conv_defer_wrap=T+first_item_early=F+k_ring_addr_per_store=T+kq_conv_rolled_partial=T+"
+                "kq_conv_tap_major=2+v_addr=warp_uniform+v_conv_32_lanes=T, 161-280 NMsc+"
+                "kq_conv_unmasked_full_window=T+conv_defer_wrap=T+first_item_early=F+k_ring_addr_per_store=T+"
+                "kq_conv_rolled_partial=T+kq_conv_tap_major=2+v_addr=warp_uniform, 561-640 NMsc+"
+                "kq_conv_unmasked_full_window=F+state_evict_first=waves+first_item_early=F+conv_row_mask=T"
             ),
         },
         3: {
             80: _table(
                 "1-80 GK1sc+conv_engine=registers, 201-240 NMsc+kq_conv_unmasked_full_window=T+"
-                "first_item_early=F, 481-800 NMsc+kq_conv_unmasked_full_window=T+first_item_early=F, "
-                "1121-1240 GK1sc+kq_conv_unmasked_full_window=T+first_item_early=F+gate_tables_on_math_warp=T"
+                "first_item_early=F, 481-800 NMsc+kq_conv_unmasked_full_window=T+first_item_early=F+"
+                "conv_defer_wrap=T+k_ring_addr_per_store=T+kq_conv_tap_major=2+math_single_item=T+"
+                "v_addr=warp_uniform, 1121-1240 GK1sc+kq_conv_unmasked_full_window=T+first_item_early=F+"
+                "gate_tables_on_math_warp=T+conv_defer_wrap=T+k_ring_addr_per_store=T+kq_conv_tap_major=2+"
+                "next_item_tap_l2_prefetch=F+v_addr=warp_uniform+v_weights_wait_late=T"
             ),
             40: _table(
-                "521-720 NMsc+kq_conv_unmasked_full_window=T, 1201-1240 Nc+kq_conv_unmasked_full_window=T+"
-                "next_item_tap_l2_prefetch=F"
+                "521-720 NMsc+kq_conv_unmasked_full_window=T+conv_defer_wrap=T+first_item_early=F+"
+                "k_ring_addr_per_store=T+kq_conv_pingpong=T+v_addr=solve, 1201-1240 Nc+"
+                "kq_conv_unmasked_full_window=T+next_item_tap_l2_prefetch=F"
             ),
             20: _table(
-                "121-200 NMsc+kq_conv_unmasked_full_window=T, 541-580 NMsc+kq_conv_unmasked_full_window=T, "
-                "581-620 Gs+k_ring_store_after_inverse=T+unified_history_staging=F+v_conv_32_lanes=T, "
-                "621-800 NMsc+kq_conv_unmasked_full_window=T+state_evict_first=always+first_item_early=F"
+                "121-200 NMsc+kq_conv_unmasked_full_window=F+conv_row_mask=T+first_item_early=F+"
+                "k_ring_addr_per_store=T+kq_conv_pingpong=T+kq_conv_tap_major=2+math_single_item=T+"
+                "v_addr=warp_uniform, 541-580 NMsc+kq_conv_unmasked_full_window=F+conv_row_mask=T+"
+                "first_item_early=F+k_ring_addr_per_store=T+kq_conv_pingpong=T+kq_conv_tap_major=2+"
+                "math_single_item=T+v_addr=warp_uniform, 581-620 Gs+k_ring_store_after_inverse=T+"
+                "unified_history_staging=F+v_conv_32_lanes=T+checkpoint_split=T+conv_defer_wrap=T+"
+                "k_ring_addr_per_store=T+v_addr=warp_uniform, 621-800 NMsc+kq_conv_unmasked_full_window=T+"
+                "state_evict_first=always+first_item_early=F+conv_defer_wrap=T+k_ring_addr_per_store=T+"
+                "kq_conv_tap_major=2+next_item_tap_l2_prefetch=F+v_addr=warp_uniform+v_weights_wait_late=T"
             ),
             10: _table(
-                "101-200 NMsc+kq_conv_unmasked_full_window=T, 321-520 NMsc+kq_conv_unmasked_full_window=T+"
-                "first_item_early=F"
+                "101-200 NMsc+kq_conv_unmasked_full_window=T+first_item_early=F+k_ring_addr_per_store=T+"
+                "v_addr=solve, 321-520 NMsc+kq_conv_unmasked_full_window=T+first_item_early=F+"
+                "k_ring_addr_per_store=T+v_addr=solve"
             ),
         },
         4: {
             80: _table(
-                "1-160 NM+first_item_early=F, 241-560 NMsc, 14081-30720 Nsc+unified_history_staging=F+"
-                "v_conv_32_lanes=F, 30721+ NMsc+kq_conv_pingpong=T"
+                "1-160 NM+first_item_early=F, 241-560 NMsc+conv_defer_wrap=T+k_ring_addr_per_store=T+"
+                "kq_conv_tap_major=2+v_addr=warp_uniform, 14081-30720 Nsc+unified_history_staging=F+"
+                "v_conv_32_lanes=T+conv_defer_wrap=T+gate_tables_on_math_warp=T+k_ring_addr_per_store=T+"
+                "kq_conv_tap_major=2+v_addr=warp_uniform, 30721+ NMsc+kq_conv_pingpong=T+conv_defer_wrap=T+"
+                "k_ring_addr_per_store=T+kq_conv_tap_major=2+unified_history_staging=F+v_addr=warp_uniform"
             ),
             40: _table(
-                "361-480 NMsc, 481-560 NMsc+prewait_history_on_math_warp=T, 561-680 Gsc+kq_conv_pingpong=T+"
-                "unified_history_staging=F+v_conv_32_lanes=F, 681-760 Nsc+kq_conv_pingpong=F+"
-                "unified_history_staging=F+v_conv_32_lanes=F, 1121-1160 Nsc+kq_conv_pingpong=F+"
-                "kq_conv_unroll=T+unified_history_staging=F+v_conv_32_lanes=F, 12801-14080 Nsc+"
-                "unified_history_staging=F+v_conv_32_lanes=F, 14081-17920 Nsc+kq_conv_pingpong=F+"
-                "kq_conv_unroll=T+unified_history_staging=F+v_conv_32_lanes=F, 17921+ NMsc+kq_conv_pingpong=T"
+                "361-480 NMsc+k_ring_addr_per_store=T+prewait_history_on_math_warp=T+v_addr=warp_uniform, "
+                "481-560 NMsc+prewait_history_on_math_warp=T+k_ring_addr_per_store=T+v_addr=warp_uniform, "
+                "561-680 Gsc+kq_conv_pingpong=T+unified_history_staging=F+v_conv_32_lanes=F+checkpoint_split=T+"
+                "conv_defer_wrap=T, 681-760 Nsc+kq_conv_pingpong=T+unified_history_staging=F+v_conv_32_lanes=F+"
+                "checkpoint_split=T+conv_defer_wrap=T, 1121-1160 Nsc+kq_conv_pingpong=F+kq_conv_unroll=T+"
+                "unified_history_staging=F+v_conv_32_lanes=F+conv_defer_wrap=T+first_item_early=F+"
+                "gate_tables_on_math_warp=T+k_ring_addr_per_store=T+v_addr=solve, 12801-14080 Nsc+"
+                "unified_history_staging=F+v_conv_32_lanes=F+conv_defer_wrap=T+first_item_early=F+"
+                "gate_tables_on_math_warp=T+k_ring_addr_per_store=T+v_addr=solve, 14081-17920 Nsc+"
+                "kq_conv_pingpong=F+kq_conv_unroll=T+unified_history_staging=F+v_conv_32_lanes=T+"
+                "conv_defer_wrap=T+gate_tables_on_math_warp=T+k_ring_addr_per_store=T+v_addr=solve, 17921+ NMsc+"
+                "kq_conv_pingpong=F+conv_defer_wrap=T+k_ring_addr_per_store=T+kq_conv_unroll=T+"
+                "unified_history_staging=F+v_addr=solve"
             ),
-            20: _table("521-580 Nsc+prewait_history_on_math_warp=T, 961-1140 Nsc"),
+            20: _table(
+                "521-580 Nsc+prewait_history_on_math_warp=T+conv_row_mask=T+first_item_early=F+"
+                "k_ring_addr_per_store=T+kq_conv_unmasked_full_window=F+math_single_item=T+v_addr=solve+"
+                "v_conv_32_lanes=F, 961-1140 Nsc+conv_defer_wrap=T+k_ring_addr_per_store=T+v_addr=solve+"
+                "v_weights_wait_late=T"
+            ),
             10: _table(
                 "561-640 Gs+k_ring_store_after_inverse=T+unified_history_staging=F+conv_row_mask=T+"
-                "kq_conv_unmasked_full_window=F, 641-720 Gs+k_ring_store_after_inverse=T+"
-                "unified_history_staging=F, 1061-1120 Gs+k_ring_store_after_inverse=T+"
-                "unified_history_staging=F"
+                "kq_conv_unmasked_full_window=F+checkpoint_split=T+conv_defer_wrap=T+k_ring_addr_per_store=T+"
+                "kq_conv_tap_major=2+v_addr=solve, 641-720 Gs+k_ring_store_after_inverse=T+"
+                "unified_history_staging=F+checkpoint_split=T+conv_defer_wrap=T+conv_row_mask=T+"
+                "k_ring_addr_per_store=T+kq_conv_tap_major=2+kq_conv_unmasked_full_window=F+v_addr=solve, "
+                "1061-1120 Gs+k_ring_store_after_inverse=T+unified_history_staging=F"
             ),
         },
         5: {
             80: _table(
-                "81-160 Nsc+kq_conv_pingpong=F, 241-320 NMsc+state_evict_first=waves+kq_conv_pingpong=F+"
-                "kq_conv_unroll=T+next_item_tap_l2_prefetch=F, 321-480 Nsc, 481-560 Nc, 581-720 Nsc, "
-                "721-1200 Nc+next_item_tap_l2_prefetch=F, 25601+ Nsc+kq_conv_pingpong=F+kq_conv_unroll=T+"
-                "unified_history_staging=F+v_conv_32_lanes=F"
+                "81-160 Nsc+kq_conv_pingpong=F+conv_defer_wrap=T+math_single_item=T, 241-320 NMsc+"
+                "state_evict_first=waves+kq_conv_pingpong=F+kq_conv_unroll=T+next_item_tap_l2_prefetch=T+"
+                "conv_defer_wrap=T+math_single_item=T, 321-480 Nsc+k_ring_addr_per_store=T+math_single_item=T+"
+                "v_addr=warp_uniform, 481-560 Nc+k_ring_addr_per_store=T+math_single_item=T+"
+                "v_addr=warp_uniform, 581-720 Nsc+k_ring_addr_per_store=T+math_single_item=T+"
+                "v_addr=warp_uniform, 721-1200 Nc+next_item_tap_l2_prefetch=T+conv_defer_wrap=T+"
+                "inverse_branchless_select=T+k_ring_addr_per_store=T+kq_conv_pingpong=F+kq_conv_unroll=T+"
+                "unified_history_staging=F+v_addr=solve+v_conv_32_lanes=F, 25601+ Nsc+kq_conv_pingpong=F+"
+                "kq_conv_unroll=T+unified_history_staging=F+v_conv_32_lanes=F+conv_defer_wrap=T+"
+                "k_ring_addr_per_store=T+v_addr=solve"
             ),
             40: _table(
-                "241-280 NM+k_ring_store_after_inverse=T+conv_weight_lane_offset=T, 561-580 Gs+"
-                "k_ring_store_after_inverse=T+unified_history_staging=F, 761-960 Nc+"
-                "next_item_tap_l2_prefetch=F, 1161-1180 Nsc+kq_conv_pingpong=F+unified_history_staging=F+"
-                "v_conv_32_lanes=F, 14081-17920 Nsc+kq_conv_pingpong=F+kq_conv_unroll=T+"
-                "unified_history_staging=F+v_conv_32_lanes=F"
+                "241-280 NM+k_ring_store_after_inverse=T+conv_weight_lane_offset=T+conv_defer_wrap=T+"
+                "k_ring_addr_per_store=T+v_addr=warp_uniform, 561-580 Gs+k_ring_store_after_inverse=T+"
+                "unified_history_staging=F, 761-960 Nc+next_item_tap_l2_prefetch=F, 1161-1180 Nsc+"
+                "kq_conv_pingpong=F+unified_history_staging=F+v_conv_32_lanes=F, 14081-17920 Nsc+"
+                "kq_conv_pingpong=F+kq_conv_unroll=T+unified_history_staging=F+v_conv_32_lanes=F+"
+                "conv_defer_wrap=T+k_ring_addr_per_store=T+v_addr=solve"
             ),
             20: _table(
-                "101-120 N, 121-160 NM+k_ring_store_after_inverse=T+conv_weight_lane_offset=T, 201-240 Nsc+"
-                "kq_conv_pingpong=F+kq_conv_unroll=T+unified_history_staging=F+v_conv_32_lanes=F, "
-                "501-560 Nsc, 641-1120 Nsc+kq_conv_pingpong=F+kq_conv_unroll=T+unified_history_staging=F+"
-                "v_conv_32_lanes=F"
+                "101-120 N+conv_defer_wrap=T+conv_weight_lane_offset=T+first_item_early=F+"
+                "gate_tables_on_math_warp=T+k_ring_addr_per_store=T+k_ring_store_after_inverse=T+v_addr=solve, "
+                "121-160 NM+k_ring_store_after_inverse=T+conv_weight_lane_offset=T+conv_defer_wrap=T+"
+                "first_item_early=F+k_ring_addr_per_store=T+v_addr=solve, 201-240 Nsc+kq_conv_pingpong=F+"
+                "kq_conv_unroll=T+unified_history_staging=F+v_conv_32_lanes=F+conv_defer_wrap=T+"
+                "first_item_early=F+gate_tables_on_math_warp=T+k_ring_addr_per_store=T+v_addr=solve, "
+                "501-560 Nsc+conv_defer_wrap=T+k_ring_addr_per_store=T+kq_conv_pingpong=F+kq_conv_unroll=T+"
+                "next_item_tap_l2_prefetch=F+unified_history_staging=T+v_addr=solve+v_conv_32_lanes=F, "
+                "641-1120 Nsc+kq_conv_pingpong=F+kq_conv_unroll=T+unified_history_staging=T+v_conv_32_lanes=F+"
+                "conv_defer_wrap=T+k_ring_addr_per_store=T+next_item_tap_l2_prefetch=F+v_addr=solve"
             ),
             10: _table(
-                "81-100 NM+k_ring_store_after_inverse=T+conv_weight_lane_offset=T, 151-240 Nsc+"
-                "kq_conv_pingpong=F+kq_conv_unroll=T+unified_history_staging=F+v_conv_32_lanes=F, "
-                "321-480 NMsc+state_evict_first=waves+kq_conv_pingpong=F+kq_conv_unroll=T+"
+                "81-100 NM+k_ring_store_after_inverse=T+conv_weight_lane_offset=T+conv_defer_wrap=T+"
+                "first_item_early=F+k_ring_addr_per_store=T+kq_conv_tap_major=2+v_addr=warp_uniform, "
+                "151-240 Nsc+kq_conv_pingpong=F+kq_conv_unroll=T+unified_history_staging=F+v_conv_32_lanes=F+"
+                "conv_defer_wrap=T, 321-480 NMsc+state_evict_first=waves+kq_conv_pingpong=F+kq_conv_unroll=T+"
                 "next_item_tap_l2_prefetch=F, 561-640 Gs+k_ring_store_after_inverse=T+kq_conv_pingpong=F+"
-                "unified_history_staging=F, 641-680 NMsc+state_evict_first=waves+kq_conv_pingpong=F+"
-                "kq_conv_unroll=T+next_item_tap_l2_prefetch=F"
+                "unified_history_staging=T+checkpoint_split=T+conv_defer_wrap=T+k_ring_addr_per_store=T+"
+                "kq_conv_tap_major=2+math_single_item=T+v_addr=warp_uniform, 641-680 NMsc+"
+                "state_evict_first=waves+kq_conv_pingpong=F+kq_conv_unroll=T+next_item_tap_l2_prefetch=F+"
+                "k_ring_addr_per_store=T+v_addr=solve"
             ),
         },
         6: {
@@ -827,7 +938,7 @@ KNOBS_BY_H = {
         2: {
             80: _table(
                 "81-240 NMsc+first_item_early=F, 401-560 Nc, 10881+ NMsc+kq_conv_unmasked_full_window=F+"
-                "k_ring_store_after_inverse=F"
+                "k_ring_store_after_inverse=F+conv_defer_wrap=T+k_ring_addr_per_store=T+v_addr=warp_uniform"
             ),
             40: _table(
                 "481-560 NMsc+first_item_early=F+v_conv_32_lanes=F, 561-600 NMsc"
@@ -844,147 +955,228 @@ KNOBS_BY_H = {
         },
         3: {
             80: _table(
-                "1041-1120 Ns+kq_conv_unmasked_full_window=T, 1441-1760 Gsc+kq_conv_unmasked_full_window=T"
+                "1041-1120 Ns+kq_conv_unmasked_full_window=T+conv_defer_wrap=T+k_ring_addr_per_store=T+"
+                "v_addr=solve+v_conv_32_lanes=T, 1441-1760 Gsc+kq_conv_unmasked_full_window=F+conv_row_mask=T+"
+                "k_ring_addr_per_store=T+kq_conv_pingpong=T+kq_conv_tap_major=2+math_single_item=T+"
+                "next_item_tap_l2_prefetch=F+v_addr=solve"
             ),
-            40: _table("3521-5280 NMsc+kq_conv_unmasked_full_window=T"),
+            40: _table(
+                "3521-5280 NMsc+kq_conv_unmasked_full_window=T+conv_defer_wrap=T+k_ring_addr_per_store=T+"
+                "v_addr=solve+v_weights_wait_late=T"
+            ),
             20: _table(
-                "561-580 NMsc+kq_conv_unmasked_full_window=T+first_item_early=F, 1241-1600 Gsc+"
-                "kq_conv_unmasked_full_window=T, 1601-1760 NMsc+kq_conv_unmasked_full_window=T, "
-                "5281-7680 NMsc+kq_conv_unmasked_full_window=T+state_evict_first=waves"
+                "561-580 NMsc+kq_conv_unmasked_full_window=F+first_item_early=F+conv_row_mask=T+"
+                "k_ring_addr_per_store=T+kq_conv_pingpong=T+kq_conv_tap_major=2+math_single_item=T+"
+                "v_addr=solve, 1241-1600 Gsc+kq_conv_unmasked_full_window=T+conv_defer_wrap=T+"
+                "k_ring_addr_per_store=T+next_item_tap_l2_prefetch=F+v_addr=warp_uniform, 1601-1760 NMsc+"
+                "kq_conv_unmasked_full_window=T+conv_defer_wrap=T+k_ring_addr_per_store=T+"
+                "next_item_tap_l2_prefetch=F+v_addr=solve, 5281-7680 NMsc+kq_conv_unmasked_full_window=T+"
+                "state_evict_first=waves+conv_defer_wrap=T+conv_row_mask=T+k_ring_addr_per_store=T+"
+                "v_addr=solve"
             ),
             10: _table(
                 "321-570 NMsc+kq_conv_unmasked_full_window=T+first_item_early=F, 3921-5280 NMsc+"
-                "kq_conv_unmasked_full_window=T"
+                "kq_conv_unmasked_full_window=T+checkpoint_split=T+conv_defer_wrap=T+k_ring_addr_per_store=T+"
+                "v_addr=solve+v_weights_wait_late=T"
             ),
         },
         4: {
             80: _table(
-                "1-160 NM+first_item_early=F, 241-360 NMsc, 401-960 Nsc+ptxas_o2=T, 1081-1120 Ns+ptxas_o2=T+"
-                "unified_history_staging=F, 1121-1280 Gs+ptxas_o2=T+unified_history_staging=F, "
-                "1281-5120 Gsc+ptxas_o2=T+state_evict_first=waves+unified_history_staging=F+"
-                "v_conv_32_lanes=F, 8961+ NMsc+kq_conv_pingpong=T"
+                "1-160 NM+first_item_early=F, 241-360 NMsc+conv_defer_wrap=T+k_ring_addr_per_store=T+"
+                "kq_conv_tap_major=2+v_addr=warp_uniform, 401-960 Nsc+ptxas_o2=T, 1081-1120 Ns+"
+                "unified_history_staging=F+conv_defer_wrap=T+k_ring_addr_per_store=T+v_addr=solve, 1121-1280 Gs+"
+                "ptxas_o2=T+unified_history_staging=F+conv_row_mask=T+k_ring_addr_per_store=T+"
+                "kq_conv_tap_major=2+kq_conv_unmasked_full_window=F+math_single_item=T+v_addr=solve, "
+                "1281-5120 Gsc+state_evict_first=waves+unified_history_staging=F+v_conv_32_lanes=F+"
+                "conv_row_mask=T+kq_conv_unmasked_full_window=F, 8961+ NMsc+kq_conv_pingpong=T+"
+                "conv_defer_wrap=T+k_ring_addr_per_store=T+kq_conv_tap_major=2+v_addr=warp_uniform"
             ),
             40: _table(
-                "281-360 NM, 561-600 Gsc+state_evict_first=waves+kq_conv_pingpong=F+"
-                "unified_history_staging=F+v_conv_32_lanes=F, 601-640 Ns+ptxas_o2=T+"
-                "unified_history_staging=F, 681-960 Ns+next_item_tap_l2_prefetch=T+ptxas_o2=T+"
-                "unified_history_staging=F, 1081-1160 NMsc+next_item_tap_l2_prefetch=F, 1161-5120 Gsc+"
-                "ptxas_o2=T+state_evict_first=waves+unified_history_staging=F+v_conv_32_lanes=F, 8961+ NMsc+"
-                "kq_conv_pingpong=T"
+                "281-360 NM, 561-600 Gsc+state_evict_first=waves+kq_conv_pingpong=F+unified_history_staging=F+"
+                "v_conv_32_lanes=F+conv_row_mask=T+kq_conv_unmasked_full_window=F, 601-640 Ns+"
+                "unified_history_staging=F+conv_row_mask=T+k_ring_addr_per_store=T+kq_conv_tap_major=2+"
+                "kq_conv_unmasked_full_window=F+math_single_item=T+prewait_history_max_waves=2+v_addr=solve, "
+                "681-960 Ns+next_item_tap_l2_prefetch=T+ptxas_o2=T+unified_history_staging=F+conv_defer_wrap=T+"
+                "k_ring_addr_per_store=T+kq_conv_tap_major=2+v_addr=warp_uniform, 1081-1160 NMsc+"
+                "next_item_tap_l2_prefetch=F+conv_defer_wrap=T+k_ring_addr_per_store=T+v_addr=warp_uniform, "
+                "1161-5120 Gsc+state_evict_first=waves+unified_history_staging=F+v_conv_32_lanes=F+"
+                "k_ring_addr_per_store=T+kq_conv_tap_major=2+v_addr=warp_uniform, 8961+ NMsc+kq_conv_pingpong=T+"
+                "conv_defer_wrap=T+k_ring_addr_per_store=T+kq_conv_tap_major=2+v_addr=warp_uniform"
             ),
             20: _table(
-                "361-580 Nsc+v_conv_32_lanes=F, 641-1080 Nsc+next_item_tap_l2_prefetch=F+ptxas_o2=T, "
-                "4641-8960 Gsc+state_evict_first=waves+kq_conv_pingpong=F+gate_tables_on_math_warp=T+"
-                "unified_history_staging=F+v_conv_32_lanes=F"
+                "361-580 Nsc+v_conv_32_lanes=F+conv_row_mask=T+k_ring_addr_per_store=T+kq_conv_tap_major=2+"
+                "kq_conv_unmasked_full_window=F+math_single_item=T+v_addr=solve, 641-1080 Nsc+"
+                "next_item_tap_l2_prefetch=F+conv_row_mask=T+kq_conv_unmasked_full_window=F+"
+                "prewait_history_max_waves=2+v_conv_32_lanes=F, 4641-8960 Gsc+state_evict_first=waves+"
+                "kq_conv_pingpong=F+gate_tables_on_math_warp=T+unified_history_staging=F+v_conv_32_lanes=F+"
+                "conv_defer_wrap=T+k_ring_addr_per_store=T+v_addr=solve+v_weights_wait_late=T"
             ),
             10: _table(
-                "1-30 NM+conv_weight_lane_offset=T, 321-560 GK1sc+first_item_early=F+"
-                "unified_history_staging=F, 561-580 Gsc+ptxas_o2=T+state_evict_first=waves+"
-                "unified_history_staging=F+v_conv_32_lanes=F, 581-640 Gsc+ptxas_o2=T+"
-                "state_evict_first=waves+unified_history_staging=F+v_conv_32_lanes=F, 801-960 Ns+"
-                "k_ring_store_after_inverse=T+ptxas_o2=T+unified_history_staging=F, 961-1080 Nsc+"
-                "next_item_tap_l2_prefetch=F+ptxas_o2=T, 1121-3840 Gsc+ptxas_o2=T+state_evict_first=waves+"
-                "unified_history_staging=F+v_conv_32_lanes=F, 3841-8960 Gsc+state_evict_first=waves+"
-                "kq_conv_pingpong=F+gate_tables_on_math_warp=T+unified_history_staging=F+v_conv_32_lanes=F"
+                "1-30 NM+conv_weight_lane_offset=T, 321-560 GK1sc+first_item_early=F+unified_history_staging=F+"
+                "conv_defer_wrap=T+k_ring_addr_per_store=T+v_addr=warp_uniform, 561-580 Gsc+"
+                "state_evict_first=waves+unified_history_staging=T+v_conv_32_lanes=F+checkpoint_split=T+"
+                "conv_defer_wrap=T+k_ring_addr_per_store=T+kq_conv_tap_major=2+v_addr=warp_uniform, 581-640 Gsc+"
+                "state_evict_first=waves+unified_history_staging=F+v_conv_32_lanes=F+checkpoint_split=T+"
+                "conv_defer_wrap=T+k_ring_addr_per_store=T+v_addr=solve, 801-960 Ns+"
+                "k_ring_store_after_inverse=T+unified_history_staging=T+conv_row_mask=T+k_ring_addr_per_store=T+"
+                "kq_conv_tap_major=2+kq_conv_unmasked_full_window=F+math_single_item=T+v_addr=solve, "
+                "961-1080 Nsc+next_item_tap_l2_prefetch=F+conv_row_mask=T+kq_conv_unmasked_full_window=F+"
+                "v_conv_32_lanes=F, 1121-3840 Gsc+ptxas_o2=T+state_evict_first=waves+unified_history_staging=F+"
+                "v_conv_32_lanes=F+v_weights_wait_late=T, 3841-8960 Gsc+state_evict_first=waves+"
+                "kq_conv_pingpong=F+gate_tables_on_math_warp=T+unified_history_staging=F+v_conv_32_lanes=F+"
+                "checkpoint_split=T+conv_defer_wrap=T+first_item_early=F+k_ring_addr_per_store=T+v_addr=solve"
             ),
         },
         5: {
             80: _table(
-                "1-60 N, 161-240 NM, 241-800 Nsc, 801-960 Ns+unified_history_staging=F, 961-1200 Nsc+"
-                "next_item_tap_l2_prefetch=F, 1521-1760 Ns+k_ring_store_after_inverse=T+"
-                "unified_history_staging=F"
+                "1-60 N, 161-240 NM, 241-800 Nsc+k_ring_addr_per_store=T+math_single_item=T+v_addr=solve, "
+                "801-960 Ns+unified_history_staging=F, 961-1200 Nsc+next_item_tap_l2_prefetch=F+"
+                "conv_defer_wrap=T+k_ring_addr_per_store=T+v_addr=solve, 1521-1760 Ns+"
+                "k_ring_store_after_inverse=T+unified_history_staging=F+conv_defer_wrap=T+"
+                "k_ring_addr_per_store=T+v_addr=solve"
             ),
             40: _table(
-                "41-60 N, 281-560 Nsc+ptxas_o2=T, 561-600 Gsc+state_evict_first=waves+kq_conv_pingpong=F+"
-                "unified_history_staging=F+v_conv_32_lanes=F, 1201-2560 Gsc+kq_conv_pingpong=F+"
-                "unified_history_staging=F+v_conv_32_lanes=F"
+                "41-60 N, 281-560 Nsc+conv_defer_wrap=T+k_ring_addr_per_store=T+v_addr=solve, 561-600 Gsc+"
+                "state_evict_first=waves+kq_conv_pingpong=F+unified_history_staging=F+v_conv_32_lanes=F+"
+                "checkpoint_split=T+conv_defer_wrap=T+k_ring_addr_per_store=T+v_addr=solve, 1201-2560 Gsc+"
+                "kq_conv_pingpong=F+unified_history_staging=F+v_conv_32_lanes=F+conv_defer_wrap=T+"
+                "k_ring_addr_per_store=T+v_addr=solve"
             ),
             20: _table(
-                "241-300 Nc, 601-760 NMsc+next_item_tap_l2_prefetch=F, 1121-1200 Gsc+state_evict_first=waves+"
-                "kq_conv_pingpong=F+unified_history_staging=F+v_conv_32_lanes=F"
+                "241-300 Nc+conv_defer_wrap=T+k_ring_addr_per_store=T+v_addr=solve+v_conv_32_lanes=F, "
+                "601-760 NMsc+next_item_tap_l2_prefetch=F+conv_defer_wrap=T+k_ring_addr_per_store=T+"
+                "v_addr=warp_uniform+v_conv_32_lanes=F+v_weights_wait_late=T, 1121-1200 Gsc+"
+                "state_evict_first=waves+kq_conv_pingpong=F+unified_history_staging=T+v_conv_32_lanes=F+"
+                "checkpoint_split=T+conv_defer_wrap=T+k_ring_addr_per_store=T+next_item_tap_l2_prefetch=F+"
+                "v_addr=solve"
             ),
             10: _table(
-                "61-140 NM, 141-290 Nsc+v_conv_32_lanes=F, 291-320 Nc, 321-560 GK1sc+ptxas_o2=T, "
-                "561-720 Gsc+state_evict_first=waves+kq_conv_pingpong=F+unified_history_staging=F+"
-                "v_conv_32_lanes=F, 721-760 NMsc+next_item_tap_l2_prefetch=F"
+                "61-140 NM+conv_defer_wrap=T+first_item_early=F+k_ring_addr_per_store=T+v_addr=solve, "
+                "141-290 Nsc+v_conv_32_lanes=F+conv_defer_wrap=T+math_single_item=T, 291-320 Nc, 321-560 GK1sc+"
+                "ptxas_o2=T+conv_defer_wrap=T+k_ring_addr_per_store=T+math_single_item=T+"
+                "prewait_history_max_waves=0+v_addr=warp_uniform+v_conv_32_lanes=F, 561-720 Gsc+"
+                "state_evict_first=waves+kq_conv_pingpong=F+unified_history_staging=F+v_conv_32_lanes=F, "
+                "721-760 NMsc+next_item_tap_l2_prefetch=F+conv_defer_wrap=T+k_ring_addr_per_store=T+"
+                "v_addr=warp_uniform+v_conv_32_lanes=F"
             ),
         },
         6: {
             80: _table(
                 "1-10 N+kq_conv_pingpong=F, 161-960 NMsc+kq_conv_pingpong=F+kq_conv_unroll=T, 961-1120 Nsc+"
-                "next_item_tap_l2_prefetch=F, 1121-1920 Nsc+kq_conv_pingpong=F, 1921-7680 Gsc+"
-                "state_evict_first=waves+kq_conv_pingpong=F+unified_history_staging=F+v_conv_32_lanes=F"
+                "next_item_tap_l2_prefetch=F+conv_defer_wrap=T+k_ring_addr_per_store=T+v_addr=solve, "
+                "1121-1920 Nsc+kq_conv_pingpong=F, 1921-7680 Gsc+state_evict_first=waves+kq_conv_pingpong=F+"
+                "unified_history_staging=F+v_conv_32_lanes=F+conv_defer_wrap=T+k_ring_addr_per_store=T+"
+                "v_addr=solve"
             ),
             40: _table(
                 "1-10 N+kq_conv_pingpong=F, 321-400 Nsc, 641-840 Nc+kq_conv_pingpong=F+"
-                "unified_history_staging=F, 961-1280 NMsc+kq_conv_unroll=T+next_item_tap_l2_prefetch=F, "
-                "1281-2560 NMsc+state_evict_first=waves+kq_conv_unroll=T+next_item_tap_l2_prefetch=F, "
-                "2561-3840 Nsc+state_evict_first=waves+kq_conv_pingpong=F, 3841-4320 NMsc+first_item_early=F"
+                "unified_history_staging=F, 961-1280 NMsc+kq_conv_unroll=T+next_item_tap_l2_prefetch=F+"
+                "conv_defer_wrap=T+gate_tables_on_math_warp=F+k_ring_addr_per_store=T+v_addr=solve, "
+                "1281-2560 NMsc+state_evict_first=waves+kq_conv_unroll=T+next_item_tap_l2_prefetch=F+"
+                "conv_defer_wrap=T+k_ring_addr_per_store=T+v_addr=solve+v_weights_wait_late=T, 2561-3840 Nsc+"
+                "state_evict_first=waves+kq_conv_pingpong=F, 3841-4320 NMsc+first_item_early=F+"
+                "conv_defer_wrap=T+conv_row_mask=T+k_ring_addr_per_store=T+v_addr=solve"
             ),
             20: _table(
-                "11-100 Ns+kq_conv_pingpong=F, 101-160 Nsc, 161-580 Nsc+kq_conv_pingpong=F, 581-640 Gsc+"
-                "kq_conv_pingpong=F, 641-840 NMsc+kq_conv_unroll=T+next_item_tap_l2_prefetch=F, "
-                "1041-1200 NMsc+state_evict_first=waves+kq_conv_pingpong=F+kq_conv_unroll=T+"
-                "next_item_tap_l2_prefetch=F"
+                "11-100 Ns+kq_conv_pingpong=F, 101-160 Nsc, 161-580 Nsc+kq_conv_pingpong=F+conv_defer_wrap=T+"
+                "k_ring_addr_per_store=T+v_addr=solve, 581-640 Gsc+kq_conv_pingpong=T+checkpoint_split=T+"
+                "conv_defer_wrap=T+k_ring_addr_per_store=T+unified_history_staging=F+v_addr=solve, 641-840 NMsc+"
+                "kq_conv_unroll=T+next_item_tap_l2_prefetch=T+checkpoint_split=T+conv_defer_wrap=T+"
+                "conv_row_mask=T+k_ring_addr_per_store=T+math_refresh_tid=T+prewait_history_max_waves=2+"
+                "v_addr=solve, 1041-1200 NMsc+state_evict_first=waves+kq_conv_pingpong=F+kq_conv_unroll=T+"
+                "next_item_tap_l2_prefetch=F+conv_defer_wrap=T+k_ring_addr_per_store=T+v_addr=solve"
             ),
             10: _table(
-                "11-30 GK1sc+v_conv_32_lanes=F, 31-80 Ns+kq_conv_pingpong=F, 241-320 Nsc, 321-400 NMsc+"
-                "kq_conv_unroll=T+next_item_tap_l2_prefetch=F, 641-960 NMsc+state_evict_first=waves+"
-                "kq_conv_pingpong=F+kq_conv_unroll=T+next_item_tap_l2_prefetch=F, 3201-4000 NMsc+"
-                "state_evict_first=waves+kq_conv_pingpong=F+kq_conv_unroll=T+next_item_tap_l2_prefetch=F, "
-                "4001+ NMsc"
+                "11-30 GK1sc+v_conv_32_lanes=F+conv_defer_wrap=T+k_ring_addr_per_store=T+kq_conv_tap_major=2+"
+                "math_single_item=T+v_addr=warp_uniform, 31-80 Ns+kq_conv_pingpong=F, 241-320 Nsc, 321-400 NMsc+"
+                "kq_conv_unroll=T+next_item_tap_l2_prefetch=F+conv_defer_wrap=T+k_ring_addr_per_store=T+"
+                "v_addr=solve, 641-960 NMsc+state_evict_first=waves+kq_conv_pingpong=F+kq_conv_unroll=T+"
+                "next_item_tap_l2_prefetch=F+conv_defer_wrap=T+k_ring_addr_per_store=T+v_addr=solve, "
+                "3201-4000 NMsc+state_evict_first=waves+kq_conv_pingpong=F+kq_conv_unroll=T+"
+                "next_item_tap_l2_prefetch=F+k_ring_addr_per_store=T+v_addr=solve, 4001+ NMsc+conv_defer_wrap=T+"
+                "k_ring_addr_per_store=T+v_addr=solve"
             ),
         },
         7: {
             80: _table(
-                "1-160 Nsc, 161-240 NMsc+kq_conv_pingpong=F+kq_conv_unroll=T, 241-560 Nsc+kq_conv_unroll=T+"
-                "ptxas_o2=T, 961-2000 NMsc+kq_conv_pingpong=F+kq_conv_unroll=T, 2001-2160 NMsc+"
-                "state_evict_first=waves+kq_conv_pingpong=F+kq_conv_unroll=T, 2161-2320 Nsc+"
-                "state_evict_first=waves+kq_conv_unroll=T+next_item_tap_l2_prefetch=F, 2321-2560 Nsc+"
-                "state_evict_first=waves+kq_conv_unroll=T+unified_history_staging=F, 2561-5760 Nsc+"
-                "kq_conv_unroll=T+unified_history_staging=F, 25601-35840 Nc+first_item_early=F+"
-                "kq_conv_unroll=T+unified_history_staging=F, 35841+ Nsc+first_item_early=F+kq_conv_unroll=T+"
-                "unified_history_staging=F+v_conv_32_lanes=F"
+                "1-160 Nsc+conv_defer_wrap=T+k_ring_addr_per_store=T+kq_conv_rolled_partial=T+"
+                "math_single_item=T+v_addr=warp_uniform, 161-240 NMsc+kq_conv_pingpong=F+kq_conv_unroll=T+"
+                "conv_defer_wrap=T+k_ring_addr_per_store=T+kq_conv_rolled_partial=T+math_single_item=T+"
+                "v_addr=solve, 241-560 Nsc+kq_conv_unroll=T+ptxas_o2=T, 961-2000 NMsc+kq_conv_pingpong=F+"
+                "kq_conv_unroll=T+conv_defer_wrap=T+gate_tables_on_math_warp=F+k_ring_addr_per_store=T+"
+                "kq_conv_rolled_partial=T+v_addr=warp_uniform, 2001-2160 NMsc+state_evict_first=waves+"
+                "kq_conv_pingpong=F+kq_conv_unroll=T+conv_defer_wrap=T+gate_tables_on_math_warp=F+"
+                "k_ring_addr_per_store=T+kq_conv_rolled_partial=T+v_addr=warp_uniform, 2161-2320 Nsc+"
+                "state_evict_first=waves+kq_conv_unroll=T+next_item_tap_l2_prefetch=F+conv_defer_wrap=T, "
+                "2321-2560 Nsc+state_evict_first=waves+kq_conv_unroll=T+unified_history_staging=F+"
+                "conv_defer_wrap=T+k_ring_addr_per_store=T+kq_conv_rolled_partial=T+v_addr=warp_uniform, "
+                "2561-5760 Nsc+kq_conv_unroll=T+unified_history_staging=T+conv_defer_wrap=T+"
+                "k_ring_addr_per_store=T+kq_conv_rolled_partial=T+v_addr=warp_uniform, 25601-35840 Nc+"
+                "first_item_early=F+kq_conv_unroll=T+unified_history_staging=F+conv_defer_wrap=T+"
+                "k_ring_addr_per_store=T+kq_conv_rolled_partial=T+v_addr=warp_uniform, 35841+ Nsc+"
+                "first_item_early=F+kq_conv_unroll=T+unified_history_staging=F+v_conv_32_lanes=F+"
+                "conv_defer_wrap=T+k_ring_addr_per_store=T+kq_conv_rolled_partial=T+kq_conv_tap_major=2+"
+                "v_addr=warp_uniform"
             ),
             40: _table(
-                "41-80 N+kq_conv_unroll=T, 81-160 Nsc, 161-240 Nsc+kq_conv_pingpong=F+kq_conv_unroll=T, "
-                "241-400 Nc+kq_conv_unroll=T+ptxas_o2=T, 401-560 Nsc+kq_conv_unroll=T, 561-600 Gsc+"
-                "state_evict_first=waves+kq_conv_pingpong=F+unified_history_staging=F+v_conv_32_lanes=F, "
-                "601-680 Nsc+kq_conv_unroll=T, 1081-1920 NMsc+kq_conv_pingpong=F+kq_conv_unroll=T+"
-                "next_item_tap_l2_prefetch=F, 1921-3520 NMsc+state_evict_first=waves+kq_conv_pingpong=F+"
-                "kq_conv_unroll=T, 3521-5760 Nsc+kq_conv_unroll=T+unified_history_staging=F"
+                "41-80 N+kq_conv_unroll=T+conv_defer_wrap=T+k_ring_addr_per_store=T+kq_conv_tap_major=2+"
+                "math_single_item=T+v_addr=warp_uniform, 81-160 Nsc+conv_defer_wrap=T+k_ring_addr_per_store=T+"
+                "math_single_item=T+v_addr=solve, 161-240 Nsc+kq_conv_pingpong=F+kq_conv_unroll=T, 241-400 Nc+"
+                "kq_conv_unroll=T+conv_defer_wrap=T+math_single_item=T, 401-560 Nsc+kq_conv_unroll=T+"
+                "conv_defer_wrap=T+kq_conv_tap_major=2+math_single_item=T, 561-600 Gsc+state_evict_first=waves+"
+                "kq_conv_pingpong=F+unified_history_staging=F+v_conv_32_lanes=F+checkpoint_split=T+"
+                "conv_defer_wrap=T+k_ring_addr_per_store=T+kq_conv_tap_major=2+v_addr=warp_uniform, 601-680 Nsc+"
+                "kq_conv_unroll=T+conv_defer_wrap=T+k_ring_addr_per_store=T+kq_conv_rolled_partial=T+"
+                "v_addr=solve, 1081-1920 NMsc+kq_conv_pingpong=F+kq_conv_unroll=T+next_item_tap_l2_prefetch=F, "
+                "1921-3520 NMsc+state_evict_first=waves+kq_conv_pingpong=F+kq_conv_unroll=T+conv_defer_wrap=T+"
+                "gate_tables_on_math_warp=F+k_ring_addr_per_store=T+kq_conv_rolled_partial=T+"
+                "v_addr=warp_uniform, 3521-5760 Nsc+kq_conv_unroll=T+unified_history_staging=F+"
+                "conv_defer_wrap=T+k_ring_addr_per_store=T+kq_conv_rolled_partial=T+v_addr=warp_uniform"
             ),
             20: _table(
-                "561-580 Nc+kq_conv_unroll=T, 581-640 Nsc+kq_conv_pingpong=F+kq_conv_unroll=T+ptxas_o2=T+"
-                "unified_history_staging=F, 5761-8640 Nc+first_item_early=F+kq_conv_unroll=T+"
-                "unified_history_staging=F"
+                "561-580 Nc+kq_conv_unroll=T+conv_defer_wrap=T+first_item_early=F+gate_tables_on_math_warp=T+"
+                "k_ring_addr_per_store=T+kq_conv_rolled_partial=T+v_addr=solve, 581-640 Nsc+kq_conv_pingpong=F+"
+                "kq_conv_unroll=T+unified_history_staging=F+checkpoint_split=T+conv_defer_wrap=T+"
+                "k_ring_addr_per_store=T+kq_conv_rolled_partial=T+prewait_history_max_waves=2+v_addr=solve, "
+                "5761-8640 Nc+first_item_early=F+kq_conv_unroll=T+unified_history_staging=F+conv_defer_wrap=T+"
+                "k_ring_addr_per_store=T+kq_conv_rolled_partial=T+kq_conv_tap_major=2+v_addr=warp_uniform"
             ),
             10: _table(
-                "21-40 Nc+kq_conv_unroll=T, 221-240 Nsc+kq_conv_unroll=T+ptxas_o2=T, 641-1280 NMsc+"
-                "state_evict_first=waves+kq_conv_pingpong=F+kq_conv_unroll=T+next_item_tap_l2_prefetch=F, "
-                "5761+ NMsc+kq_conv_pingpong=F+kq_conv_unroll=T"
+                "21-40 Nc+kq_conv_unroll=T+conv_defer_wrap=T+k_ring_addr_per_store=T+math_single_item=T+"
+                "v_addr=solve, 221-240 Nsc+kq_conv_unroll=T+ptxas_o2=T, 641-1280 NMsc+state_evict_first=waves+"
+                "kq_conv_pingpong=F+kq_conv_unroll=T+next_item_tap_l2_prefetch=F, 5761+ NMsc+kq_conv_pingpong=F+"
+                "kq_conv_unroll=T"
             ),
         },
         8: {
             80: _table(
-                "81-160 Nc+kq_conv_pingpong=F, 561-720 Nsc+kq_conv_pingpong=F+kq_conv_unroll=T+ptxas_o2=T, "
-                "721-880 Nc+kq_conv_pingpong=F+kq_conv_unroll=T+next_item_tap_l2_prefetch=F+ptxas_o2=T, "
-                "1121-1160 Gsc+state_evict_first=waves, 3841-4320 Nsc+u_pad_constant_copy=F"
+                "81-160 Nc+kq_conv_pingpong=F, 561-720 Nsc+kq_conv_pingpong=F+kq_conv_unroll=T+"
+                "conv_defer_wrap=T+k_ring_addr_per_store=T+kq_conv_rolled_partial=T+v_addr=warp_uniform, "
+                "721-880 Nc+kq_conv_pingpong=F+kq_conv_unroll=T+next_item_tap_l2_prefetch=F+conv_defer_wrap=T+"
+                "k_ring_addr_per_store=T+v_addr=solve, 1121-1160 Gsc+state_evict_first=waves, 3841-4320 Nsc+"
+                "u_pad_constant_copy=F"
             ),
             40: _table(
-                "81-240 Nsc+kq_conv_pingpong=F+kq_conv_unroll=T+ptxas_o2=T, 401-560 Nsc+kq_conv_pingpong=F+"
-                "kq_conv_unroll=T+ptxas_o2=T, 561-600 Gsc+state_evict_first=waves+kq_conv_pingpong=F+"
-                "unified_history_staging=F+v_conv_32_lanes=F, 601-720 Nsc+kq_conv_unroll=T+ptxas_o2=T, "
+                "81-240 Nsc+kq_conv_pingpong=F+kq_conv_unroll=T+conv_defer_wrap=T+kq_conv_rolled_partial=T+"
+                "math_single_item=T, 401-560 Nsc+kq_conv_pingpong=F+kq_conv_unroll=T+conv_defer_wrap=T+"
+                "math_single_item=T, 561-600 Gsc+state_evict_first=waves+kq_conv_pingpong=F+"
+                "unified_history_staging=F+v_conv_32_lanes=F+checkpoint_split=T+conv_defer_wrap=T+"
+                "k_ring_addr_per_store=T+v_addr=warp_uniform, 601-720 Nsc+kq_conv_unroll=T+conv_defer_wrap=T+"
+                "k_ring_addr_per_store=T+kq_conv_rolled_partial=T+kq_conv_tap_major=2+v_addr=warp_uniform, "
                 "4161-7680 Nsc+first_item_early=F"
             ),
             20: _table(
-                "41-80 Nsc+kq_conv_unroll=T+ptxas_o2=T, 481-640 Nsc+kq_conv_pingpong=F+kq_conv_unroll=T+"
-                "ptxas_o2=T+unified_history_staging=F, 1121-1160 Gsc+state_evict_first=waves, 7681+ Nsc+"
-                "u_pad_constant_copy=F"
+                "41-80 Nsc+kq_conv_unroll=T+conv_defer_wrap=T+k_ring_addr_per_store=T+math_single_item=T+"
+                "v_addr=solve+v_weights_wait_late=T, 481-640 Nsc+kq_conv_pingpong=F+kq_conv_unroll=T+"
+                "unified_history_staging=F+conv_defer_wrap=T+k_ring_addr_per_store=T+v_addr=solve, "
+                "1121-1160 Gsc+state_evict_first=waves+checkpoint_split=T+conv_defer_wrap=T+"
+                "next_item_tap_l2_prefetch=F, 7681+ Nsc+u_pad_constant_copy=F"
             ),
             10: _table(
-                "1-80 Nsc+kq_conv_unroll=T+ptxas_o2=T, 401-480 Nsc, 561-640 Gsc+state_evict_first=waves, "
-                "1161-1280 Nsc, 4321+ Gsc+state_evict_first=waves"
+                "1-80 Nsc+kq_conv_unroll=T+conv_defer_wrap=T+k_ring_addr_per_store=T+math_single_item=T+"
+                "v_addr=solve, 401-480 Nsc, 561-640 Gsc+state_evict_first=waves+checkpoint_split=T+"
+                "conv_defer_wrap=T+k_ring_addr_per_store=T+math_refresh_tid=T+math_single_item=T+"
+                "v_addr=item_start+v_weights_wait_late=T, 1161-1280 Nsc, 4321+ Gsc+state_evict_first=waves"
             ),
         },
     },

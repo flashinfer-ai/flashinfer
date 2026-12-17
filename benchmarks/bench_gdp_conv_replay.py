@@ -61,8 +61,9 @@ kernel unless --gated-norm-placement forces one. --no-gated-norm times the op wi
 runs the norm-off plan, then launches gated_norm.GatedNormKernel on its own, without PDL. Its norm-off dispatch can
 pick a different fused / separate family from the norm-on arm (dispatch.GATED_NORM_TABLE).
 
---baseline cake (or cake-snapshots) also times, right after op and the same way (same timer, per-sample preparation,
-draws, iteration and warm-up counts), a two-op baseline built from FlashInfer ops, and reports speedup = baseline / op:
+--baseline cake-verify (or cake, cake-snapshots) also times, right after op and the same way (same timer, per-sample
+preparation, draws, iteration and warm-up counts), a baseline built from FlashInfer ops (and, for cake-verify, this
+package's standalone norm kernel), and reports speedup = baseline / op:
   1. flashinfer.mamba.causal_conv1d_update on the same x view and conv weights, as a speculative multi-token update:
      cu_seqlens = (0, T, 2 T, ..., B T), num_accepted_tokens drawn per request from the same acceptance law (rotated
      with the draws), its own BF16 conv state [B + 1, channels, T + 2] (channel axis contiguous), the BF16 conv + SiLU
@@ -78,9 +79,16 @@ Glue: views, except that at T > 1 cake copies b out of the in_proj rows (one sma
 call). Every kernel of both ops is inside the timed span.
 "cake" writes the final state back to the read slot (every token committed; the cheapest cake call). "cake-snapshots"
 also passes ssm_state_indices, writing the state after every token to its own slot of a [B T + B]-slot pool, the
-form a speculative step needs to resume from any accepted length. The baseline does not run the gated RMSNorm, the
-op's history appends (K / U / g), its replay of the P accepted history entries or its checkpoint flush; compare it
-with --no-gated-norm for the same output. base_conv and base_cake time each launch alone (same rules).
+form a speculative step needs to resume from any accepted length. Neither runs the gated RMSNorm; compare them with
+--no-gated-norm for the same output.
+"cake-verify" is the like-for-like baseline of a verify step with the norm (it needs the gated norm on): the snapshot
+form at T > 1 (a verify step must be able to roll back to any accepted length) and the in-place form at T = 1 (one
+token: nothing to roll back), followed by
+  3. the gated RMSNorm on cake's output, in place, with the op's gate z and weight: this package's standalone norm
+     kernel (gated_norm.GatedNormKernel, one launch, no PDL), as a stand-in for a framework's norm kernel.
+Compare it with the op as dispatched, with the norm (the default). No baseline runs the op's history appends
+(K / U / g), its replay of the P accepted history entries or its checkpoint flush. base_conv, base_cake (and, for
+cake-verify, base_norm) time each launch alone (same rules).
 """
 
 from __future__ import annotations
@@ -424,8 +432,8 @@ def have_flashinfer_timer():
         return False
 
 
-BASELINES = ("cake", "cake-snapshots")
-BASELINE_ARMS = ("baseline", "base_conv", "base_cake")
+BASELINES = ("cake-verify", "cake", "cake-snapshots")
+BASELINE_ARMS = ("baseline", "base_conv", "base_cake", "base_norm")
 BASELINE_NOTE = {
     "cake": "flashinfer.mamba.causal_conv1d_update (speculative multi-token update, own BF16 conv state "
     "[B+1, channels, T+2]; T1: one launch, T>1: one launch each for V, K, Q into dense buffers) then "
@@ -434,14 +442,19 @@ BASELINE_NOTE = {
     "norm, no history append / replay / checkpoint flush",
     "cake-snapshots": "as cake, plus ssm_state_indices: the state after every token written to its own slot of a "
     "[B T + B]-slot FP16 pool (no end-of-sequence writeback)",
+    "cake-verify": "as cake-snapshots at T>1 and as cake (in place) at T1, then the gated RMSNorm on cake's output "
+    "(gdp_conv_replay_kernels.gated_norm standalone kernel, one launch, no PDL, the op's z and "
+    "weight); no history append / replay / checkpoint flush",
 }
 
 
-def make_baseline(kind, args, tokens, batch, heads, accept_p):
-    """The --baseline arms: (dict name -> callable for "baseline" (conv then cake), "base_conv" and "base_cake";
+def make_baseline(kind, args, tokens, batch, heads, accept_p, norm=None):
+    """The --baseline arms: (dict name -> callable for "baseline" (conv then cake, then for cake-verify the norm),
+    "base_conv", "base_cake" and (cake-verify) "base_norm";
     prepare(i, draws, per_draw), which restores the baseline's evolved tensors and copies in accepted-count draw
     i // per_draw; set_draw(d, draws); draw(), a fresh accepted-count draw). Every evolved tensor is the baseline's
-    own; x, ab, conv_weight, gate_params, state_indices, conv_state_indices and rand_seed are the op's (read only)."""
+    own; x, ab, conv_weight, gate_params, state_indices, conv_state_indices and rand_seed are the op's (read only).
+    norm: (z, weight) of the op's gated norm, for cake-verify."""
     from flashinfer import cake_gated_delta_product_mtp
     from flashinfer.mamba import causal_conv1d_update
 
@@ -493,9 +506,8 @@ def make_baseline(kind, args, tokens, batch, heads, accept_p):
     b = ab[:, : 3 * heads].view(batch, tokens, 3, heads)
     a = ab[:, 3 * heads :].view(batch, tokens, heads)
     out = torch.empty((batch, tokens, heads, 64), dtype=torch.bfloat16, device=dev)
-    if (
-        kind == "cake-snapshots"
-    ):  # the read slots after B T snapshot slots; row b writes slot b T + t after token t
+    snapshots = kind == "cake-snapshots" or (kind == "cake-verify" and tokens > 1)
+    if snapshots:  # the read slots after B T snapshot slots; row b writes slot b T + t after token t
         pool = torch.cat(
             [
                 torch.empty(
@@ -541,9 +553,15 @@ def make_baseline(kind, args, tokens, batch, heads, accept_p):
             lower_bound=None,
         )
 
+    norm_fn = (
+        _separate_norm(out, norm[0], norm[1], args) if kind == "cake-verify" else None
+    )
+
     def both():
         conv()
         cake()
+        if norm_fn is not None:
+            norm_fn()
 
     gen = torch.Generator().manual_seed(6)
 
@@ -563,7 +581,10 @@ def make_baseline(kind, args, tokens, batch, heads, accept_p):
         set_draw(i // per_draw, draws)
 
     accepted.copy_(draw())
-    return dict(baseline=both, base_conv=conv, base_cake=cake), prepare, set_draw, draw
+    arms = dict(baseline=both, base_conv=conv, base_cake=cake) | (
+        {} if norm_fn is None else dict(base_norm=norm_fn)
+    )
+    return arms, prepare, set_draw, draw
 
 
 def _separate_norm(out, z, weight, args):
@@ -691,8 +712,9 @@ def main(argv=None):
         default=None,
         help="also time a FlashInfer conv (mamba.causal_conv1d_update) followed by "
         "cake_gated_delta_product_mtp the same way as op, and report speedup = baseline / op; "
-        "cake-snapshots also writes the state after every token (ssm_state_indices). The baseline "
-        "has no gated norm and no history replay: see the module docstring",
+        "cake-snapshots also writes the state after every token (ssm_state_indices); cake-verify "
+        "(needs the gated norm) uses snapshots at T>1, in place at T1, and adds the standalone gated "
+        "norm. No baseline has the history replay: see the module docstring",
     )
     ap.add_argument(
         "--gated-norm-placement",
@@ -704,6 +726,10 @@ def main(argv=None):
     if opts.no_gated_norm and (opts.gated_norm_placement or opts.gated_norm_compare):
         ap.error(
             "--gated-norm-placement / --gated-norm-compare need the gated norm (drop --no-gated-norm)"
+        )
+    if opts.baseline == "cake-verify" and opts.no_gated_norm:
+        ap.error(
+            "--baseline cake-verify includes the gated norm (drop --no-gated-norm)"
         )
     opts.gated_norm = (
         None if opts.no_gated_norm else "compare" if opts.gated_norm_compare else "on"
@@ -767,7 +793,11 @@ def main(argv=None):
     base_note = (
         ""
         if not opts.baseline
-        else f"  {'baseline':>9} {'b.conv':>8} {'b.cake':>8} {'speedup':>7}"
+        else (
+            f"  {'baseline':>9} {'b.conv':>8} {'b.cake':>8}"
+            + (f" {'b.norm':>8}" if opts.baseline == "cake-verify" else "")
+            + f" {'speedup':>7}"
+        )
     )
     if opts.baseline:
         print(
@@ -878,12 +908,22 @@ def main(argv=None):
             )
             if opts.baseline:  # timed right after the op, with the op's warm-up rule
                 base_fns, base_prepare, base_set_draw, base_draw = make_baseline(
-                    opts.baseline, args, tokens, batch, opts.heads, accept_p
+                    opts.baseline,
+                    args,
+                    tokens,
+                    batch,
+                    opts.heads,
+                    accept_p,
+                    norm=(proj[:, : Z_HEAD * opts.heads], norm_kw["gated_norm"][1])
+                    if norm_kw
+                    else None,
                 )
                 base_draws = [base_draw() for _ in range(opts.draws)]
                 base_fns["baseline"]()  # compile outside the captures
                 torch.cuda.synchronize()
-                arms += [(name, base_fns[name]) for name in BASELINE_ARMS]
+                arms += [
+                    (name, base_fns[name]) for name in BASELINE_ARMS if name in base_fns
+                ]
             arms += [("layer", layer)] + (
                 [("layer_sep", layer_then_norm)] if separate_norm is not None else []
             )
@@ -965,6 +1005,13 @@ def main(argv=None):
                     baseline_conv_us=med["base_conv"],
                     baseline_cake_us=med["base_cake"],
                     speedup=med["baseline"] / med["op"],
+                    **(
+                        {"baseline_norm_us": med["base_norm"]}
+                        if "base_norm" in med
+                        else {}
+                    ),
+                    baseline_snapshots=opts.baseline == "cake-snapshots"
+                    or (opts.baseline == "cake-verify" and tokens > 1),
                     baseline_includes=BASELINE_NOTE[opts.baseline],
                     baseline_rounding="FP16 stores: Philox stochastic rounding (rand_seed)"
                     if args.get("rand_seed") is not None
@@ -984,7 +1031,8 @@ def main(argv=None):
             if opts.baseline:
                 extra = (
                     f"  {med['baseline']:9.2f} {med['base_conv']:8.2f} {med['base_cake']:8.2f} "
-                    f"{rec['speedup']:6.2f}x"
+                    + (f"{med['base_norm']:8.2f} " if "base_norm" in med else "")
+                    + f"{rec['speedup']:6.2f}x"
                 ) + extra
             print(
                 f"{tokens:>2} {batch:>5} {rec['items']:>6} {rec['path']:>8} {rec['layer_us']:9.2f} "

@@ -631,7 +631,9 @@ pool slots, waves, symbols, history layouts) are in README.md.
   (12-15) an -O3 build with the forms below (`dispatch._FORM_*`) is at most 1 % slower at every timed cell, and those
   rows use it instead. A re-check on the final kernels (B at run time) put 4 of the earlier
   58 removals back on -O2; T4 norm-on H6 / H10 561-640 set -O2 too (a run-time-B spill). The 12-16 B200 retune
-  (T6-T8 norm off, T7-T8 norm on) left -O2 in 4 norm-off and 20 norm-on B200 rows (3 and 35 before).
+  (T6-T8 norm off, T7-T8 norm on) left -O2 in 4 norm-off and 20 norm-on B200 rows (35 norm-on before).
+  The 12-17 B300 retune (T3-T8, some T1-T2 rows) left -O2 in 8 norm-off and 11 norm-on B300 rows (31 and 33
+  before). For T8, `dispatch.gated_norm_row` preserves the H24 norm-on choice for the H20 and H40 item ranges.
 - Live-range forms. DSL 4.8's NVVM keeps some values live from where they are computed to
   where they are used, which can spill at the fused kernel's 80-register cap; these forms compute them later:
   - `fused_k_ring_addr_per_store`: W0's K-ring stores form each store's 64-bit address at the store from 32-bit parts,

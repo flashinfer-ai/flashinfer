@@ -44,8 +44,9 @@ u_hist = torch.empty(pool, H, 2, S, 3, 64, dtype=torch.float16, device="cuda")
 g_hist = torch.empty(pool, H, 2, S, dtype=torch.float32, device="cuda")
 # new request (after prefill): ring_start = hist_len = hist_bank = 0, rows 0..2 of its line = the prompt's last 3
 # conv inputs
-# per step, before graph replay
-rand_seed = torch.randint(0, 2**32, (1,), dtype=torch.int64, device="cuda")  # fresh every step, all 32 bits
+# once, before capture; then refill in place every step, before graph replay
+rand_seed = torch.empty(1, dtype=torch.int64, device="cuda")
+rand_seed.copy_(torch.randint(0, 2**32, (1,), dtype=torch.int64, device="cuda"))  # fresh every step, all 32 bits
 
 # per layer: proj = in_proj(hidden), [B*T, ...] with the conv channels then the b / a logits
 out = gdp.gdp_conv_replay(
@@ -166,9 +167,10 @@ Buffers sized for T8 serve every T.
   Padding rows are neither gathered for the update nor scattered back, so no slot is written for them (with the
   default null_block_id -1, `t[-1]` would be the last pool slot, another request's). The boolean selection
   synchronizes with the host; a captured step uses the framework's own index of its live rows instead.
-- **Seed**: `rand_seed`, an int64 [1] device tensor with a fresh random value in [0, 2^32) every step (e.g.
-  `torch.randint(0, 2**32, (1,), dtype=torch.int64, device="cuda")` before graph replay: a BF16 state uses all 32
-  bits), selects stochastic rounding of the FP16 / BF16 checkpoint fold (`stochastic_rounding="shared_value"`);
+- **Seed**: `rand_seed`, an int64 [1] device tensor holding a fresh random value in [0, 2^32) every step (a BF16
+  state uses all 32 bits). Under CUDA graphs, allocate it once before capture and refill it in place before each
+  replay, e.g. `rand_seed.copy_(torch.randint(0, 2**32, (1,), dtype=torch.int64, device="cuda"))`: a graph reads the
+  address it captured, so a newly allocated tensor would not be seen. It selects stochastic rounding of the FP16 / BF16 checkpoint fold (`stochastic_rounding="shared_value"`);
   without it (`rand_seed=None`, the default) the fold rounds to nearest. Pass one with an FP16 / BF16 state: stochastic
   rounding keeps the many checkpoint folds of a long decode unbiased in expectation, where round to nearest can
   accumulate a systematic error. A constant or a counter correlates the rounding across steps. `stochastic_rounding`
@@ -564,7 +566,10 @@ its slot), and reports speedup = baseline / op. The baseline does not include th
 the replay of the accepted entries or the checkpoint flush: compare it with `--no-gated-norm`. `--baseline
 cake-snapshots` also writes the state after every token (`ssm_state_indices`), the form a speculative step needs to
 resume from any accepted length. On a B200 at the table's shapes the op (without the norm) is 2.6-4.1x faster than the
-baseline at T > 1 and 1.3-2.3x at T 1.
+baseline at T > 1 and 1.3-2.3x at T 1. `--baseline cake-verify` is the like-for-like baseline of a verify step with
+the norm: the snapshot form at T > 1 (a verify step must be able to roll back), the in-place form at T 1, then the
+gated RMSNorm on cake's output (this package's standalone norm kernel, standing in for a framework's norm kernel);
+compare it with the op as dispatched, with the norm.
 
 ```
 python benchmarks/bench_gdp_conv_replay.py --T 8 4 2 1 --batches 1 16 64 256 --heads 80

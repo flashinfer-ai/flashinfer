@@ -142,8 +142,9 @@ def gdp_conv_replay(
         (1 <= n <= T on active rows). All zero (with hist_bank 0) for a new request.
     rand_seed : torch.Tensor, optional
         Stochastic rounding of an FP16 / BF16 checkpoint fold: an int64 [1] device tensor holding a fresh random value
-        every step (e.g. torch.randint on the device, before graph replay; the kernels read it on the device); only the
-        low 32 bits are read. None (default): the fold rounds to nearest. Recommended with an FP16 / BF16 state:
+        every step; only the low 32 bits are read. Under CUDA graphs, allocate it once before capture and refill it in
+        place before each replay (rand_seed.copy_(torch.randint(0, 2**32, (1,), ...))): a graph reads the address it
+        captured. None (default): the fold rounds to nearest. Recommended with an FP16 / BF16 state:
         stochastic rounding keeps a long decode's many checkpoint folds unbiased in expectation, where round to nearest
         can accumulate a systematic error. Ignored with an FP32 state
         and with stochastic_rounding="none".

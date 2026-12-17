@@ -649,7 +649,8 @@ def prepare_gdp(q, v, log_alpha, beta, state, state_indices, out, diagnostic_u, 
                 inverse_branchless_select=False, null_block_id=-1, gated_norm=None, gated_norm_impl="epilogue_lanes",
                 launch_dependents=False, release_qv=False, kernel_only=False):
     """The checks and the compiled kernel of one replay GDP launch (compiled on first use): returns (fn, tensors), and
-    fn(*tensors, int(flush_min)) launches it on the current torch stream of the tensors' device. fn is a TVM-FFI
+    fn(*tensors, int(flush_min), *norm_call_args(gated_norm)) launches it on the current torch stream of the tensors'
+    device (norm_call_args gives (z, weight), or (None, None) without the gated norm). fn is a TVM-FFI
     function (host.compile_ffi) that checks each call's tensors against the compiled layouts itself; it is built for
     this call's batch plan (gdp_batch_plan of B H: CLC, the 64-bit rows), which those checks do not cover, so a call
     with another B must come back through prepare_gdp (as run_gdp and the op do). kernel_only:
