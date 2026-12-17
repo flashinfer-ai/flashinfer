@@ -158,7 +158,9 @@ class TestOverrideSetting:
         import torch
 
         from flashinfer.fused_moe.runners import (
+            CudnnGroupedGemmMxfp8Runner,
             _CudnnGroupedGemmBlockScaleRunnerBase as Runner,
+            _GroupedGemmStageRunner,
         )
 
         monkeypatch.setattr(
@@ -168,16 +170,28 @@ class TestOverrideSetting:
         device = torch.device("cuda", 0)
         mxfp8 = SimpleNamespace(device=device, _x_dtype=torch.float8_e4m3fn)
         fp4 = SimpleNamespace(device=device, _x_dtype=torch.uint8)
-        keys = {}
+        # The two key sites: the runner's tactic key and its stage runners' key.
+        runner = CudnnGroupedGemmMxfp8Runner.__new__(CudnnGroupedGemmMxfp8Runner)
+        runner.device, runner._x_dtype = device, torch.float8_e4m3fn
+        runner._cache_key_extras = lambda: ()
+        stage = _GroupedGemmStageRunner(runner, 1)
+        keys, sites = {}, {}
         for env in ("0", "1", None):
             if env is None:
                 monkeypatch.delenv(core._CUDNN_BAD_ENGINES_ENV, raising=False)
             else:
                 monkeypatch.setenv(core._CUDNN_BAD_ENGINES_ENV, env)
             keys[env] = (Runner._plan_list_key(mxfp8), Runner._plan_list_key(fp4))
+            sites[env] = (
+                runner.get_cache_key_extras([]),
+                stage.get_cache_key_extras([]),
+            )
         assert keys["0"] == ((), ())
         assert keys["1"] == ((("eng0",),), ())
         assert keys[None] == keys["1"]
+        assert sites["0"] == ((), ("stage", 1))
+        assert sites["1"] == ((("eng0",),), (("eng0",), "stage", 1))
+        assert sites[None] == sites["1"]
 
 
 def test_tactics_number_only_the_executable_plans(monkeypatch):
@@ -231,12 +245,16 @@ def test_capture_lookup_finds_the_eager_winner_of_its_pool(monkeypatch):
         RoutingInputMode,
     )
     from flashinfer.fused_moe import layer as layer_module
+    from flashinfer.autotuner import AutoTuner
+
+    capturing = [False]
 
     def runner(name, plan_key=(), eager_only=False):
         stub = SimpleNamespace(
             backend_key=name,
             supported_routing_modes=(RoutingInputMode.FromLogits,),
-            accepts=lambda act, weights: True,
+            # the specialized runner takes part only in the capture call
+            accepts=lambda act, weights: not eager_only or capturing[0],
             pack_inputs=lambda act, weights: [name],
             launch_kwargs_for=lambda inputs: {},
             tuning_config_for=lambda inputs: None,
@@ -259,16 +277,42 @@ def test_capture_lookup_finds_the_eager_winner_of_its_pool(monkeypatch):
     layer.runners = [special, cudnn_runner, plain]
     layer._tuning_runner_ids = [0, 1, 2]
     layer._last_winner_backend = None
+    # A tuner that returns the fallback tactic, as the stub in main's CPU MoE
+    # layer tests does.
+    layer.tuner = AutoTuner()
+
+    def choose_one(custom_op, runners, tuning_config, inputs, **kwargs):
+        return runners[0], -1
+
+    def search_cache(custom_op, runners, input_shapes, tuning_config, inputs=None):
+        return False, 0, -1, None
+
+    layer.tuner.choose_one = choose_one
+    layer.tuner.search_cache = search_cache
     act = SimpleNamespace(
         routing_input_mode=RoutingInputMode.FromLogits,
         num_tokens=6,
         hidden_states_q=torch.empty(6, 128),
     )
-    # An eager call whose eligible runners were (cudnn, plain) cached plain.
-    pool_keys = (cudnn_runner._plan_list_key(), plain._plan_list_key())
-    eager_key = (8, 128, act.routing_input_mode, (1, 2), (), pool_keys)
-    layer._winners = OrderedDict({eager_key: (plain, -1)})
-    monkeypatch.setattr(layer_module, "_stream_capturing", lambda device=None: True)
+    layer._winners = OrderedDict()
+    # The eager call times (cudnn, plain); plain is faster here.
+    cost = {"cudnn": 2.0, "plain": 1.0}
+    timed = []
 
+    def bench(fn, **kwargs):
+        assert not capturing[0], "a candidate was timed inside a CUDA-graph capture"
+        name = fn.__defaults__[0].backend_key
+        timed.append(name)
+        return [cost[name]]
+
+    monkeypatch.setattr("flashinfer.testing.utils.bench_gpu_time", bench)
+    monkeypatch.setattr(
+        layer_module, "_stream_capturing", lambda device=None: capturing[0]
+    )
     assert layer(act, None) == "plain"
-    assert list(layer._winners) == [eager_key]
+    eager_keys = list(layer._winners)
+    capturing[0] = True
+    # The capture call (specialized admitted, then left out of the pool) finds
+    # the eager winner of (cudnn, plain): nothing is timed or added.
+    assert layer(act, None) == "plain"
+    assert list(layer._winners) == eager_keys and timed == ["cudnn", "plain"]
