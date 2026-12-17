@@ -162,13 +162,18 @@ def serving_key(
 ):
     """Map a prepared binding to a shortlist band."""
     bound = AttnScoreBindingEnvelope
+    prefill = next_n is None
     try:
-        bound.validate_context(max_keys)
+        bound.validate_context(
+            max_keys,
+            prefill_heads=num_heads if prefill else None,
+            top_k=top_k,
+            math_mode=math_mode,
+        )
     except ValueError:
         if allow_outside:
             return None
         raise
-    prefill = next_n is None
     if (
         arch not in (*AttnScoreArchitectures.targets, "sm_100a")
         or (qkv_dtype, logits_dtype, head_dim) != ("fp8", "fp32", 128)

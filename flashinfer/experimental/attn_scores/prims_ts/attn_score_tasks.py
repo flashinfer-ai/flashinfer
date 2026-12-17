@@ -154,21 +154,14 @@ def _assign_task_warps(
     has_store_wg: bool,
     publish_pipeline: bool,
     load_sfk: bool = False,
+    q_streams: int = 1,
 ) -> _TaskWarpAssignments:
     math_groups = epi_wg_q * epi_wg_kv
-    if epi_wg_kv > 1:
-        math = tuple(
-            _TaskWarpAssignment(
-                warp_idx=WARPS_PER_WARPGROUP * group, num_warps=WARPS_PER_WARPGROUP
-            )
-            for group in range(math_groups)
-        )
-    else:
-        math = (
-            _TaskWarpAssignment(
-                warp_idx=0, num_warps=WARPS_PER_WARPGROUP * math_groups
-            ),
-        )
+    groups = math_groups if epi_wg_kv > 1 else q_streams
+    width = WARPS_PER_WARPGROUP * math_groups // groups
+    math = tuple(
+        _TaskWarpAssignment(warp_idx=i * width, num_warps=width) for i in range(groups)
+    )
     load = WARPS_PER_WARPGROUP * math_groups
     publish = load + WARPS_PER_WARPGROUP + WARPS_PER_WARPGROUP * int(has_store_wg)
     publish_padding = (-epi_wg_q) % WARPS_PER_WARPGROUP
@@ -324,6 +317,7 @@ def _create_tasks(
     stream_outputs: Optional[list[GmemThrowawayOutResource]] = None,
     smem_outputs: Optional[list[SmemThrowawayOutResource]] = None,
     pdl_wait: Optional[PdlWaitBarrier] = None,
+    proposal: Optional[MemoryResource] = None,
 ) -> tuple[list[Task], dict[MemoryResource, list[MemoryResource]]]:
     """Build the task list; ``accs``/``scores`` hold one resource per stream."""
 
@@ -340,7 +334,7 @@ def _create_tasks(
     banks = cfg.accumulator_banks
 
     def stream_accs(stream: int) -> list[TmemAccResource]:
-        return [accs[bank * streams + stream] for bank in range(banks)]
+        return [accs[bank * cfg.accumulator_streams + stream] for bank in range(banks)]
 
     load_scales = cfg.uses_separate_scale_pipeline
     interleave_scales = (
@@ -477,11 +471,10 @@ def _create_tasks(
         *rest: MemoryResource,
     ) -> None:
         kvs = rest[: cfg.kv_banks]
-        acc = rest[cfg.kv_banks : cfg.kv_banks + streams * banks]
-        queue = rest[cfg.kv_banks + streams * banks]
-        for bank in range(banks):
-            for stream in range(streams):
-                acc[bank * streams + stream].init_mma_state()
+        acc = rest[cfg.kv_banks : -1]
+        queue = rest[-1]
+        for index in range(cfg.accumulator_streams * banks):
+            acc[index].init_mma_state()
         with work_tile_loop(queue):
             q.wait()
             q_desc = q.mma_desc()
@@ -600,6 +593,13 @@ def _create_tasks(
                                 acc[
                                     cfg.stage_accumulator_bank(stage) * streams + stream
                                 ].commit()
+                        # Additional Q streams reuse this KV descriptor, but wait
+                        # for and commit their own accumulator and scale stage.
+                        for stream in range(1, cfg.epi_stream_q):
+                            acc[stream].acquire()
+                            acc[stream].load_scale(page=page, block=0)
+                            acc[stream].mma(q_desc=q_desc, kv_desc=kv_desc)
+                            acc[stream].commit()
                         kv.release()
             q.release()
             _work_queue_tail(queue)
@@ -607,8 +607,10 @@ def _create_tasks(
     direct = not cfg.has_store_wg and not cfg.publish_pipeline
     staged = not cfg.has_store_wg and cfg.publish_pipeline
     eager = cfg.tmem_ld_wait == "eager"
-    use_address = cfg.smem_weights and (cfg.has_store_wg or eager)
-    prefetch_pair = direct and hasattr(gmem_out, "prefetch_row_pair")
+    use_address = cfg.smem_weights and (cfg.has_store_wg or eager or cfg.banked_raster)
+    prefetch_pair = (
+        direct and not cfg.banked_raster and hasattr(gmem_out, "prefetch_row_pair")
+    )
 
     def drain_stage(
         acc: TmemAccResource,
@@ -679,20 +681,24 @@ def _create_tasks(
             scales = resources[banks:]
             for bank in range(banks):
                 acc[bank].init_math_state()
-            if cutlass.const_expr(direct):
+            if cutlass.const_expr(direct and not cfg.banked_raster):
                 out.init_store_state()
             with work_tile_loop(queue):
                 if cutlass.const_expr(staged):
                     out.begin_producer_tile()
                 if cutlass.const_expr(prefetch_pair):
                     out.prefetch_row_pair()
+                if cutlass.const_expr(cfg.banked_raster):
+                    out.begin_piece()
                 w.wait()
                 weights = (
                     w.stage_address()
                     if cutlass.const_expr(use_address)
                     else w.load_weights()
                 )
-                if cutlass.const_expr(direct):
+                if cutlass.const_expr(cfg.banked_raster):
+                    unit = w.checked_unit()
+                elif cutlass.const_expr(direct):
                     if cutlass.const_expr(prefetch_pair and not use_address):
                         out.begin_row(weights=weights)
                     else:
@@ -700,24 +706,38 @@ def _create_tasks(
                 with domain_loop(0, _ItemDomainTask.get_domain, cfg.stage_unroll):
                     if cutlass.const_expr(cfg.has_store_wg):
                         out.acquire()
-                    for stage in range(cfg.stage_unroll):
-                        if cutlass.const_expr(cfg.stage_has_stream(stage, stream)):
-                            with stage_scope(queue, stage):
-                                bank = cfg.stage_accumulator_bank(stage)
-                                drain_stage(
-                                    acc[bank],
-                                    scales[bank]
-                                    if cutlass.const_expr(load_scales)
-                                    else None,
-                                    out,
-                                    weights,
-                                    stage,
-                                    stream,
-                                )
+                    if cutlass.const_expr(cfg.banked_raster):
+                        acc[0].wait()
+                        scores = acc[0].drain_scores(weights=weights, unit=unit)
+                        acc[0].fence_reads()
+                        acc[0].release()
+                        exchange = resources[banks]
+                        exchange.transpose(scores=scores)
+                        out.publish_scores()
+                        exchange.finish_reads()
+                    else:
+                        for stage in range(cfg.stage_unroll):
+                            if cutlass.const_expr(cfg.stage_has_stream(stage, stream)):
+                                with stage_scope(queue, stage):
+                                    bank = cfg.stage_accumulator_bank(stage)
+                                    drain_stage(
+                                        acc[bank],
+                                        scales[bank]
+                                        if cutlass.const_expr(load_scales)
+                                        else None,
+                                        out,
+                                        weights,
+                                        stage,
+                                        stream,
+                                    )
                     if cutlass.const_expr(cfg.has_store_wg):
                         out.commit()
                 w.release()
-                if cutlass.const_expr(direct):
+                if cutlass.const_expr(cfg.banked_raster):
+                    out.publish_piece_count()
+                elif cutlass.const_expr(proposal is not None):
+                    resources[-1].finish_tile(output=gmem_out)
+                elif cutlass.const_expr(direct):
                     out.publish_row_count()
                 _work_queue_tail(queue)
 
@@ -1003,8 +1023,11 @@ def _create_tasks(
         math_outputs = scores
     elif staged:
         math_outputs = smem_outputs
-    elif streams > 1:
-        assert stream_outputs is not None and len(stream_outputs) == streams
+    elif cfg.accumulator_streams > 1:
+        assert (
+            stream_outputs is not None
+            and len(stream_outputs) == cfg.accumulator_streams
+        )
         math_outputs = stream_outputs
     else:
         math_outputs = [gmem_out]
@@ -1012,12 +1035,16 @@ def _create_tasks(
             math_task = partial(_DirectDrainTask, nonempty=nonempty_items)
 
     for group, assignment in enumerate(warps.math):
-        stream = group % streams
+        stream = group % cfg.accumulator_streams
         out = math_outputs[stream]
         resources = stream_math_resources(stream)
+        scratch = [out.exchange] if cfg.banked_raster else []
+        # A fused K1 proposal reads the completed sample plane.
+        reads = [out] if proposal is not None else []
+        writes = [proposal] if proposal is not None else []
         if staged:
             name = f"PipelineMath{group}Task"
-        elif streams == 1:
+        elif cfg.accumulator_streams == 1:
             name = "MathTask"
         elif direct:
             name = f"DirectMath{group}Task"
@@ -1025,15 +1052,21 @@ def _create_tasks(
             name = f"Math{group}Task"
         tasks.append(
             math_task(
-                src_resources=[smem_w, *resources, wq],
-                dst_resources=[out],
+                src_resources=[smem_w, *resources, wq, *scratch, *reads],
+                dst_resources=[out, *scratch, *writes],
                 warp_idx=assignment.warp_idx,
                 num_warps=assignment.num_warps,
-                schedule=math_schedule(stream)(w_ref, out, wq, *resources),
+                schedule=math_schedule(stream)(
+                    w_ref, out, wq, *resources, *scratch, *writes
+                ),
                 num_registers=cfg.math_registers,
                 name=name,
             )
         )
+    # Only the warp that loads key scales needs the page metadata.
+    mma_inputs = [smem_q, *smem_kv, wq]
+    if not load_scales:
+        mma_inputs.insert(0, gmem_meta)
     tasks += [
         domain_task(
             src_resources=[gmem_meta, wq],
@@ -1052,7 +1085,7 @@ def _create_tasks(
             name="LoadTask",
         ),
         domain_task(
-            src_resources=[gmem_meta, smem_q, *smem_kv, wq],
+            src_resources=mma_inputs,
             dst_resources=list(accs),
             warp_idx=warps.mma.warp_idx,
             num_warps=warps.mma.num_warps,
@@ -1095,7 +1128,7 @@ def _create_tasks(
     for scale_ring in scale_rings:
         graph[scale_ring] = [gmem_meta, wq]
     for accumulator in accs:
-        graph[accumulator] = [gmem_meta, smem_q, *smem_kv, wq]
+        graph[accumulator] = list(mma_inputs)
     if cfg.publish_pipeline:
         tasks.append(
             domain_task(
@@ -1155,7 +1188,13 @@ def _create_tasks(
             )
         )
     for stream, output in enumerate(math_outputs):
-        graph[output] = [smem_w, *stream_math_resources(stream), wq]
+        inputs = [smem_w, *stream_math_resources(stream), wq]
+        if cfg.banked_raster:
+            graph[output.exchange] = inputs
+            inputs = [*inputs, output.exchange]
+        graph[output] = inputs
+    if proposal is not None:
+        graph[proposal] = [gmem_out]
     if cfg.has_store_wg:
         graph[store_out] = store_inputs
     if pdl_wait is not None:

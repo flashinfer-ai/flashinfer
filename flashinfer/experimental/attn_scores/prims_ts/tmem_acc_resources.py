@@ -18,6 +18,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Optional
 
 import cutlass
+from cutlass._mlir.dialects._nvvm_enum_gen import SharedSpace
 import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64, Uint32
 from cutlass.cute.arch import WARP_SIZE
@@ -89,7 +90,7 @@ def _uniform_weight_scale(cfg, uniform_weight=None):
 
 
 def _apply_uniform_weight(cfg, total, uniform_weight):
-    if cutlass.const_expr(cfg.uniform_query_weight):
+    if cutlass.const_expr(cfg.uniform_query_weight or uniform_weight is not None):
         total *= Float32(_uniform_weight_scale(cfg, uniform_weight))
     return total
 
@@ -112,7 +113,7 @@ def _accumulate_heads(
     alu_first = alu_slot and relu_alu_head(cfg, n)
     alu_second = alu_slot and relu_alu_head(cfg, n + 2)
     fast = cfg.math_mode == "relu_fast"
-    if cutlass.const_expr(cfg.uniform_query_weight):
+    if cutlass.const_expr(cfg.uniform_query_weight or weights is None):
         first = _uniform_relu_pair(
             Float32(acc[j]), Float32(acc[j + 1]), fast, alu_first
         )
@@ -163,6 +164,8 @@ class TmemAccResource(MemoryResource):
     idesc: Any = None
     # Task-local accumulator lanes loaded for the math epilogue.
     lanes: Constexpr[TaskLocalVariable] = TaskLocalVariable.uninitialized()
+    # Independently committed group of query columns.
+    q_stream: Constexpr[int] = 0
     # Task-local KV scales loaded before their stage is released.
     scale: Constexpr[TaskLocalVariable] = TaskLocalVariable.uninitialized()
     # Eager drain: this thread's stage columns, block-major, loaded before release.
@@ -173,14 +176,22 @@ class TmemAccResource(MemoryResource):
     sf_k: Any = None
     # Base address of the tensor-memory accumulator allocation.
     tmem_base: Any = None
+    # Scalar multiplier when the accumulator drain produces final scores.
+    uniform_weight: Any = None
 
-    def __init__(self, cfg: AttnScoreConfig, sf_k, **kwargs: Any) -> None:
+    def __init__(
+        self, cfg: AttnScoreConfig, sf_k, q_stream=0, uniform_weight=None, **kwargs: Any
+    ) -> None:
         super().__init__(**kwargs)
         self.cfg = cfg
+        self.q_stream = q_stream
+        self.uniform_weight = uniform_weight
         self.sf_k = sf_k
         self._alloc = TmemAllocation(
             f"{self.name}_acc",
-            num_columns=cfg.tmem_stage_cols * cfg.accumulator_stages_per_bank,
+            num_columns=cfg.tmem_stage_cols
+            * cfg.accumulator_stages_per_bank
+            // cfg.epi_stream_q,
         )
         # Dynamic fields keep one structure across every task branch.
         self.tmem_base = Int32(0)
@@ -188,7 +199,7 @@ class TmemAccResource(MemoryResource):
             a_dtype=cutlass.Float8E4M3FN,
             b_dtype=cutlass.Float8E4M3FN,
             c_dtype=cutlass.Float32,
-            n_dim=cfg.padded_mma_n,
+            n_dim=cfg.instruction_n,
             m_dim=cfg.mma_m,
         )
         self.lanes = TaskLocalVariable(dtype=Int32, default=Int32(0))
@@ -202,7 +213,13 @@ class TmemAccResource(MemoryResource):
         self.fragment = TaskLocalVariable(
             dtype=Float32,
             default_factory=lambda: cutlass.vector.full(
-                [max(1, cfg.eager_fragment_values)], 0.0, Float32
+                [
+                    cfg.queries_per_epi_wg
+                    if cfg.epi_stream_q > 1
+                    else max(1, cfg.eager_fragment_values)
+                ],
+                0.0,
+                Float32,
             ),
         )
         self.stage_scales = TaskLocalVariable(
@@ -270,6 +287,10 @@ class TmemAccResource(MemoryResource):
             and self.cfg.tmem_ld_wait != "eager"
         ):
             prims.tcgen05_wait(kind=prims.Tcgen05Wait.LOAD)
+        if cutlass.const_expr(self.cfg.epi_stream_q > 1):
+            prims.fence_proxy(
+                kind=prims.Proxy.ASYNC_SHARED, space=SharedSpace.shared_cta
+            )
         prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
 
     @producer_work
@@ -389,7 +410,35 @@ class TmemAccResource(MemoryResource):
             + Int32(block * self.cfg.tmem_slice_cols),
             Float32,
         )
-        if cutlass.const_expr(collector_op is not None):
+        if cutlass.const_expr(self.cfg.epi_stream_q > 1):
+            # Complete every slice before the schedule commits acc and releases K.
+            # Q descriptors encode 16-byte units, TMEM offsets are FP32 columns.
+            cfg = self.cfg
+            for kb in cutlass.range_constexpr(cfg.head_dim // 32):
+                for s in cutlass.range_constexpr(cfg.mma_slices_per_stream):
+                    col = self.q_stream * cfg.stream_n + s * cfg.instruction_n
+                    target = prims.make_tmem_ptr(
+                        self.tmem_base + Int32(s * cfg.instruction_n), Float32
+                    )
+                    op = (
+                        prims.Tcgen05MMACollectorOp.FILL
+                        if cutlass.const_expr(s == 0)
+                        else prims.Tcgen05MMACollectorOp.LASTUSE
+                        if cutlass.const_expr(s == cfg.mma_slices_per_stream - 1)
+                        else prims.Tcgen05MMACollectorOp.USE
+                    )
+                    if prims.elect_sync():
+                        prims.tcgen05_mma(
+                            prims.Tcgen05MMAKind.F8F6F4,
+                            prims.CTAGroup.CTA_1,
+                            target,
+                            kv_desc + Int64(2 * kb),
+                            q_desc[kb] + Int64(col * cfg.head_dim // 16),
+                            self.idesc,
+                            cutlass.Boolean(kb != 0),
+                            collector_op=op,
+                        )
+        elif cutlass.const_expr(collector_op is not None):
             self._mma_ws_group(acc, kv_desc, q_desc, collector_op)
         else:
             for k_block in cutlass.range_constexpr(self.cfg.head_dim // 32):
@@ -453,7 +502,10 @@ class TmemAccResource(MemoryResource):
         col = self.tmem_base + stage_info.stage_idx * Int32(self.cfg.tmem_stage_cols)
         col += Int32(block * self.cfg.tmem_slice_cols)
         if cutlass.const_expr(self.cfg.epi_wg_q > 1):
-            col = col + _epi_wg_q(self.cfg) * Int32(self.cfg.cols_per_epi_wg)
+            group = _epi_wg_q(self.cfg)
+            if cutlass.const_expr(self.cfg.epi_stream_q > 1):
+                group = group % Int32(self.cfg.epi_wg_q // self.cfg.epi_stream_q)
+            col = col + group * Int32(self.cfg.cols_per_epi_wg)
         # TMEM address = (lane << 16) | column.
         return col + ((cute.arch.warp_idx() % 4) * Int32(WARP_SIZE) << 16)
 
@@ -473,6 +525,45 @@ class TmemAccResource(MemoryResource):
             else:
                 values.extend(Float32(scale[k]) for k in range(per_block))
         return cutlass.Vector.from_elements(tuple(values), Float32)
+
+    @consumer_work(returns=(fragment,))
+    @cute.jit
+    def drain_scores(self, stage_info: StageInfo, *, weights, unit):
+        prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
+        scale = self.sf_k.read_scale(stage_info, block=0, acquire=True)
+        values = cute.make_rmem_tensor(self.cfg.queries_per_epi_wg, Float32)
+
+        def collect(row, score):
+            values[row] = score
+
+        if cutlass.const_expr(self.cfg.uniform_query_weight):
+            _drain_row_chunks(
+                self.cfg, self._lanes(stage_info, 0), None, None, collect, False
+            )
+            # All queries in this lane share one key and the fast ReLU correction.
+            scale_eff = Float32(scale) * _uniform_weight_scale(
+                self.cfg, self.uniform_weight
+            )
+            for i in cutlass.range_constexpr(self.cfg.queries_per_epi_wg):
+                values[i] = Float32(values[i]) * scale_eff
+        elif unit:
+            # Checked unit tensors still halve the sum to preserve tiny key scales.
+            _drain_row_chunks(
+                self.cfg,
+                self._lanes(stage_info, 0),
+                scale,
+                None,
+                collect,
+                False,
+                uniform_weight=1.0,
+            )
+        else:
+            _drain_row_chunks(
+                self.cfg, self._lanes(stage_info, 0), scale, weights, collect, False
+            )
+        return cutlass.Vector.from_elements(
+            tuple(values[j] for j in range(self.cfg.queries_per_epi_wg)), Float32
+        )
 
     @consumer_work(returns=(fragment, stage_scales))
     @cute.jit
@@ -668,6 +759,7 @@ def _drain_row_chunks(
 ):
     """Drain fixed-width TMEM chunks; register dependencies order their uses.
 
+    With scale=None the caller applies both the uniform weight and key scale.
     Four partial sums survive chunk boundaries, retaining ascending head order.
     SASS overlaps the prefetched load with completed-row stores in chunk mode;
     stage mode defers completion until the accumulator stage's final fence.
@@ -698,8 +790,10 @@ def _drain_row_chunks(
             if cutlass.const_expr((n + 4) % cfg.num_heads == 0):
                 s0, s1, s2, s3 = sums
                 x, y = cute.arch.add_packed_f32x2((s0, s1), (s2, s3))
-                total = _apply_uniform_weight(cfg, Float32(x + y), uniform_weight)
-                score = total * Float32(scale)
+                score = Float32(x + y)
+                if cutlass.const_expr(scale is not None):
+                    total = _apply_uniform_weight(cfg, score, uniform_weight)
+                    score = total * Float32(scale)
                 if cutlass.const_expr(emit is not None):
                     emit(n // cfg.num_heads, score)
         if cutlass.const_expr(cfg.tmem_ld_wait == "chunk" and first + width < columns):

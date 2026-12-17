@@ -22,6 +22,7 @@ import sys
 import weakref
 from dataclasses import asdict, replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -947,6 +948,66 @@ def test_tuner_inventories_every_packaged_offer(tmp_path, serving_table):
     }
     # The inventory also witnesses the K1 x K2 pairings that bind.
     assert expected <= witnessed and len(witnessed) > len(expected)
+
+
+def test_bench_checks_interleaved_candidate_records():
+    from flashinfer.experimental.attn_scores.prims_ts import (
+        attn_score_prefill_binding as binding,
+    )
+    from flashinfer.experimental.attn_scores.prims_ts.attn_score_config import (
+        attn_score_arch,
+    )
+    from flashinfer.experimental.attn_scores.prims_ts.tools.bench_prims_ts_attn_score import (
+        CandidateOracle,
+    )
+
+    cfg = binding.banked_raster_config(
+        attn_score_arch((10, 3)), 4, "relu_fast", True, True
+    )
+    rows = cfg.tile_q
+    raster = binding._banked_raster(cfg, rows, 640, 2, 1)
+    offsets = torch.tensor(binding.raster_offsets(cfg, raster, 64))
+    # Five stages visit 0,4 | 3,2,1. The two CTAs split after stage 4;
+    # key 32 belongs to a different writer from key 0 in the same stage.
+    records = {0: [0, 512], 1: [32], 4: [384, 256, 128]}
+    keys = torch.zeros(640, 1)
+    values = torch.zeros(rows, 16 + 64, dtype=torch.int64)
+    for segment, ids in records.items():
+        keys[ids] = 1
+        values[:, segment] = len(ids)
+        start = 16 + int(offsets[0, segment])
+        values[:, start : start + len(ids)] = torch.tensor(ids) | (
+            0x40800000 << 32
+        )  # 4.0
+    starts = torch.zeros(rows, dtype=torch.int32)
+    oracle = CandidateOracle(
+        SimpleNamespace(query_rows=rows),
+        (
+            torch.ones(rows, 4, 1),
+            [keys],
+            torch.ones(rows, 4),
+            [torch.ones(640)],
+            starts,
+            starts + 640,
+        ),
+    )
+
+    def check():
+        oracle.check(
+            cfg,
+            [2.0] * rows,
+            values,
+            starts + 6,
+            None,
+            capacity=64,
+            offsets=offsets,
+            raster=tuple(map(tuple, raster)),
+        )
+
+    check()
+    values[:, 16:18] = values[:, [17, 16]]
+    with pytest.raises(AssertionError, match="raster order"):
+        check()
 
 
 def test_bench_previews_a_cell_on_cpu():

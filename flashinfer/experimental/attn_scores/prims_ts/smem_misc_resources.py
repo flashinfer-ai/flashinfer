@@ -518,7 +518,11 @@ class AttnScoreWorkQueue(RuntimeClusterPipelineMixin, WorkQueue):
     @staticmethod
     def guarantees_nonempty_items(cfg: AttnScoreConfig) -> bool:
         """Return whether every valid item emitted by this queue has stage_end > stage_begin."""
-        return cfg.sched == "balanced" and not cfg.prepared_sample_ranges
+        return (
+            cfg.sched == "balanced"
+            and not cfg.prepared_sample_ranges
+            and not cfg.banked_raster
+        )
 
     @cute.jit
     def _tile_in_grid(self, tile: Int32):
@@ -1272,7 +1276,36 @@ class AttnScoreWorkQueue(RuntimeClusterPipelineMixin, WorkQueue):
         raise NotImplementedError
 
     @cute.jit
+    def _raster_tile(self, col: Constexpr[int], valid) -> WorkTileInfo:
+        cta = cute.arch.block_idx()[0]
+        q = Int32(self.schedule_meta[(cta, col)])
+        begin = Int32(self.schedule_meta[(cta, col + 1)])
+        end = Int32(self.schedule_meta[(cta, col + 2)])
+        live = Int32(0)
+        valid = valid & (q >= 0)
+        if valid:
+            # Replans change live windows, never the owner of a header. Even
+            # a fully clipped piece runs its prologue and publishes zero.
+            row = q * self.cfg.tile_q + cute.arch.lane_idx()
+            limit = Int32(0)
+            for i in cutlass.range_constexpr(self.cfg.tile_q // WARP_SIZE):
+                limit = cutlass.max(limit, self.context_lens[row + i * WARP_SIZE])
+            live = self._round_stages(
+                cute.arch.warp_redux_sync(limit, "max"), self.cfg.tile_kv
+            )
+            if self.schedule_meta[(cta + 1, 0)] != q:
+                end = live
+            end = cutlass.max(begin, cutlass.min(end, live))
+        # TS carries three coordinates. Bias both bounds alike so the loop
+        # length stays end - begin and every role sees the same live extent.
+        bias = live << 16
+        return self._work_tile(q, bias + begin, bias + end, valid)
+
+    @cute.jit
     def initial_work_tile_info(self) -> WorkTileInfo:
+        if cutlass.const_expr(self.cfg.banked_raster):
+            self.cursor[0] = Int32(0)
+            return self._raster_tile(0, cutlass.Boolean(True))
         cta = Int32(cute.arch.block_idx()[0])
         if cutlass.const_expr(self.cfg.cta_shards is not None):
             q = cta // self.cfg.cta_shards
@@ -1341,6 +1374,10 @@ class AttnScoreWorkQueue(RuntimeClusterPipelineMixin, WorkQueue):
 
     @cute.jit
     def _get_and_advance_work_tile_impl(self, stage_info: StageInfo) -> WorkTileInfo:
+        if cutlass.const_expr(self.cfg.banked_raster):
+            first = self.cursor[0] == 0
+            self.cursor[0] = Int32(1)
+            return self._raster_tile(4, first)
         q = self.cursor[0]
         item = WorkTileInfo((q, Int32(0), Int32(0)), cutlass.Boolean(False))
         if cutlass.const_expr(self.cfg.cta_shards is not None):

@@ -140,11 +140,8 @@ class GmemSampleOutResource(MemoryResource):
     @producer_work
     @cute.jit
     def publish_row_count(self, stage_info: StageInfo) -> None:
-        if cutlass.const_expr(self.proposal is not None):
-            if cutlass.const_expr(self.cfg.page_size):
-                self.proposal.finish_decode_item(stage_info, self)
-            else:
-                self.proposal.finish_prefill_tile(stage_info, self)
+        # Standalone decode proposes after the scorer has finished.
+        pass
 
     @producer_work
     @cute.jit

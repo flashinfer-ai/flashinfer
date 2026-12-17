@@ -4,9 +4,10 @@
 """Bind the prefill scorer to the public workspace and selector."""
 
 from dataclasses import replace
+from itertools import accumulate
 
 import torch
-from cutlass.cute.arch import WARP_SIZE
+from cutlass.cute.arch import WARP_SIZE, WARPS_PER_WARPGROUP
 
 from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.candidate_publication import (
     candidate_records_per_row,
@@ -15,13 +16,215 @@ from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.sample_c
     sampler_reference_policy,
 )
 
-from .attn_score_config import WorkloadKey, candidate_role_registers, is_sm100_family
+from .attn_score_config import (
+    AttnScoreConfig,
+    TacticRejected,
+    WorkloadKey,
+    candidate_role_registers,
+    is_sm100_family,
+)
 from .attn_score_math import ATTN_SCORE_TILING
+from .attn_score_shortlists import serving_key, shortlist
 from .attn_score_tactics import (
     AttnScoreTactic,
     CandidatePlan,
     validate_max_partitions,
 )
+
+
+def banked_raster_config(
+    arch, heads, math_mode, pdl, uniform_query_weight=False, *, tactic=None
+):
+    """One warp-local score tile per writer, two warpgroups per Q commit."""
+    cfg = AttnScoreConfig(
+        num_heads=heads,
+        head_dim=128,
+        math_mode=math_mode,
+        pdl=pdl,
+        uniform_query_weight=uniform_query_weight,
+        banked_candidates=True,
+        causal_bounds=False,
+        page_size=0,
+        count_segment_span=WARP_SIZE,
+        split_kv="auto",
+        sched_mode="balanced",
+        schedule_has_sentinel=True,
+        tile_q=4 * 128 // heads,
+        epi_wg_kv=1,
+        epi_wg_q=4,
+        num_q_stages=1,
+        num_kv_stages=4,
+        num_umma_stages=1,
+        stage_unroll=1,
+        tmem_ld_width=16,
+        tmem_ld_wait="stage",
+        math_registers=112,
+        specialized_registers=32,
+        store_registers=None,
+        store_warpgroup=False,
+        query_interleaved=False,
+        smem_capacity=arch.smem_capacity,
+        tmem_columns=arch.tmem_columns,
+    )
+    return cfg if tactic is None else tactic.apply_to_config(cfg)
+
+
+def _banked_raster(cfg, rows, keys, ctas, compression_ratio, *, max_partitions=None):
+    """Balance nominal causal stages. The queue clips to live bounds on replay.
+
+    Each row has two (query tile, first stage, exclusive limit, bank group)
+    slots. Consecutive CTA rows determine the final owner, including at the
+    sentinel. Every CTA must therefore have a nonempty first slot.
+    """
+    if max_partitions is not None and cfg.num_count_segments > max_partitions:
+        raise TacticRejected("banked raster exceeds max_partitions")
+    if rows % cfg.tile_q:
+        raise TacticRejected("banked raster requires full query tiles")
+    if keys > 0x7FFF * cfg.tile_kv:
+        raise TacticRejected("banked raster live stages exceed the work tile encoding")
+    ends = (
+        (keys * compression_ratio - rows + i) // compression_ratio
+        if compression_ratio
+        else keys
+        for i in range(cfg.tile_q, rows + 1, cfg.tile_q)
+    )
+    stages = [max(1, (end + cfg.tile_kv - 1) // cfg.tile_kv) for end in ends]
+    prefix = list(accumulate(stages, initial=0))
+    total = prefix[-1]
+    if total < ctas:
+        raise TacticRejected("banked raster needs a stage per CTA")
+    table = []
+    q = part = 0
+    for cta in range(ctas):
+        start = cta * total // ctas
+        end = (cta + 1) * total // ctas
+        row = []
+        while start < end:
+            if len(row) == 8 or part == cfg.selector_kv_parts:
+                raise TacticRejected(
+                    "banked raster exceeds CTA or query piece capacity"
+                )
+            limit = min(end, prefix[q + 1])
+            row.extend((q, start - prefix[q], limit - prefix[q], part))
+            part += 1
+            start = limit
+            if start == prefix[q + 1]:
+                q += 1
+                part = 0
+        if len(row) == 4:
+            row.extend((-1, 0, 0, 0))
+        table.append(row)
+    table.append([q, 0, 0, 0, -1, 0, 0, 0])
+    return table
+
+
+def raster_capacity(cfg, top_k):
+    # A private cursor cannot borrow another piece's slack.
+    return cfg.num_count_segments * (2 * top_k)
+
+
+def raster_cuts(table):
+    """Exclusive logical stage limits of each query tile's planned pieces."""
+    cuts = [[] for _ in range(table[-1][0])]
+    for tile, _, end, _, next_tile, _, next_end, _ in table[:-1]:
+        cuts[tile].append(end)
+        if next_tile >= 0:
+            cuts[next_tile].append(next_end)
+    return cuts
+
+
+def raster_offsets(cfg, table, capacity):
+    """Size private writer segments by planned KV stages, not live replay lengths."""
+    cuts = raster_cuts(table)
+    segments = cfg.num_count_segments
+    writers = WARPS_PER_WARPGROUP
+    equal_share = capacity // segments
+    floor = min(128, equal_share)
+    offsets = []
+    for ends in cuts:
+        remaining = capacity // writers
+        bounds = [0]
+        start = 0
+        for piece, end in enumerate(ends):
+            # Reserve a floor for each planned piece, then apportion whole
+            # record pairs. The final piece absorbs any rounding residue.
+            pairs = (remaining - (len(ends) - piece) * floor) // 2
+            span = floor + 2 * (pairs * (end - start) // (ends[-1] - start))
+            if piece == 0:
+                # A short replay can put the entire live prefix in this piece.
+                span = max(span, equal_share)
+            for _ in range(writers):
+                bounds.append(bounds[-1] + span)
+            remaining -= span
+            start = end
+        bounds.extend([capacity] * (segments + 1 - len(bounds)))
+        offsets.append(bounds)
+    return offsets
+
+
+def raster_offer(
+    arch,
+    heads,
+    rows,
+    keys,
+    top_k,
+    math_mode,
+    sms,
+    compression_ratio,
+    pdl,
+    uniform_query_weight,
+    max_partitions=None,
+):
+    """Offer a one-wave raster only when its pieces amortize publication."""
+    if (
+        not is_sm100_family(arch.name)
+        or heads not in (4, 8)
+        or top_k != 512
+        or math_mode != "relu_fast"
+    ):
+        return None, None
+    try:
+        cfg = banked_raster_config(arch, heads, math_mode, pdl, uniform_query_weight)
+        if rows > sms * cfg.tile_q:
+            return None, None
+        table = _banked_raster(
+            cfg,
+            rows,
+            keys,
+            sms,
+            compression_ratio,
+            max_partitions=max_partitions,
+        )
+    except TacticRejected:
+        # A serving band can include partial tiles and over-split schedules.
+        return None, None
+    # Each CTA pays a Q prologue and four writer publications per piece.
+    # Count both slots but not the sentinel. A single short boundary piece
+    # need not disqualify a long raster, and replay cannot change admission.
+    pieces = stages = 0
+    for row in table[:-1]:
+        pieces += 1 + (row[4] >= 0)
+        stages += row[2] - row[1] + row[6] - row[5]
+    if stages < 160 * pieces or (heads == 8 and not uniform_query_weight):
+        # Tuning drafts can explicitly probe otherwise excluded rasters.
+        key = serving_key(
+            arch.name,
+            heads,
+            128,
+            keys,
+            rows=rows,
+            sms=sms,
+            top_k=top_k,
+            math_mode=math_mode,
+            uniform_query_weight=uniform_query_weight,
+            allow_outside=True,
+        )
+        if not any(
+            record.get("k2_candidate", {}).get("sched_mode") == "balanced"
+            for record in shortlist(key, stored=not uniform_query_weight)
+        ):
+            return None, None
+    return cfg, table
 
 
 def _candidate_tiling(heads, rows, num_sms, math_mode, arch, tactic=None):
@@ -86,6 +289,9 @@ def pooled_options(plan, heads):
 
 def work_item_length(cfg, rows, num_sms, arch, tactic=None):
     """Choose the prepared KV quantum from query geometry and wave size."""
+    if cfg.banked_raster:
+        # The table supplies both stage bounds; the launch still takes a quantum.
+        return cfg.work_item_length()
     requested = getattr(tactic, "kv_per_work_item", None)
     if requested is not None:
         return cfg.work_item_length(requested)

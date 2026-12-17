@@ -633,9 +633,37 @@ class AttnScoreConfig:
             raise TacticRejected(
                 "banked_candidates and global_pooled are mutually exclusive"
             )
+        if self.banked_raster:
+            if not (
+                self.contiguous_kv
+                and self.next_n is None
+                and self.schedule_has_sentinel
+                and not self.inline_balanced
+                and not self.packed_kv_origin
+                and self.tile_kv == self.mma_m == 128
+                and self.queries_per_epi_wg in (WARP_SIZE // 2, WARP_SIZE)
+                and self.cols_per_epi_wg == 128
+                and (self.epi_wg_q, self.epi_wg_kv) == (4, 1)
+                and not self.epi_qi
+                and not self.pad_q_collectors
+                and not self.has_store_wg
+                and not self.publish_pipeline
+                and self.math_mode == "relu_fast"
+                and self.weight_in_smem is not False
+                and self.k_scale_load_role == "mma"
+                and not self.interleave_mma_scales
+                and self.cta_shards is None
+                and not self.split_qw_pipelines
+                and self.num_q_stages == 1
+                and self.stage_unroll == self.num_umma_stages == 1
+                and self.tmem_ld_wait == "stage"
+                and self.tmem_ld_width == 16
+            ):
+                raise TacticRejected(
+                    "balanced banked publication requires the two-stream prefill layout"
+                )
         if self.banked_candidates:
-            # Banked publication: each math warp writes its own cursor into a
-            # row header of at most two KV parts.
+            # Each static split or raster piece owns four warp cursors.
             for invalid, reason in (
                 (
                     self.has_store_wg,
@@ -648,7 +676,7 @@ class AttnScoreConfig:
                     "header holds",
                 ),
                 (
-                    self.selector_kv_parts > 2,
+                    self.selector_kv_parts > 2 and not self.banked_raster,
                     f"split_kv={self.kv_splits} x epi_wg_kv={self.epi_wg_kv} KV "
                     "parts exceed the two a bank header holds",
                 ),
@@ -662,7 +690,7 @@ class AttnScoreConfig:
                     "causal_bounds=true is unsupported; set causal_bounds=false",
                 ),
                 (
-                    self.sched not in ("grid_stride", "clc"),
+                    self.sched not in ("grid_stride", "clc", "balanced"),
                     f"sched_mode={self.sched} splits rows across CTAs; banks need "
                     "whole splits (grid_stride or clc)",
                 ),
@@ -703,7 +731,8 @@ class AttnScoreConfig:
             object.__setattr__(
                 self,
                 "weight_in_smem",
-                bool(
+                self.banked_raster
+                or bool(
                     not interleave
                     and self.epi_wg_kv > 2
                     and self.has_store_wg
@@ -806,7 +835,7 @@ class AttnScoreConfig:
             raise TacticRejected(
                 "TMEM head reduction requires complete four-head groups"
             )
-        if self.padded_mma_n > 256:
+        if self.instruction_n > 256:
             raise TacticRejected("MMA N exceeds 256 columns")
         # A 16x256b load gives each lane eight columns. Whole queries keep
         # the head reduction in-lane, with four-column head chains.
@@ -883,8 +912,10 @@ class AttnScoreConfig:
             raise TacticRejected("head_dim must be 128")
         if self.page_size not in (0, 32, 64, 128):
             raise TacticRejected("page_size must be 32, 64 or 128, or 0 (contiguous)")
-        if self.sched == "balanced" and not self.global_pooled:
-            raise TacticRejected("balanced scheduling requires global_pooled")
+        if self.sched == "balanced" and not (self.global_pooled or self.banked_raster):
+            raise TacticRejected(
+                "balanced scheduling requires global_pooled or banked prefill"
+            )
         if self.sched_reverse_q is not None and self.sched == "balanced":
             raise TacticRejected("balanced scheduling does not support sched_reverse_q")
         if self.clc_stages < 2:
@@ -1080,6 +1111,12 @@ class AttnScoreConfig:
         """Banked publication reads float32 thresholds; the others read int32 FP32 bits."""
         return self.banked_candidates
 
+    @property
+    def candidate_header_words(self) -> int:
+        if self.banked_raster:
+            return self.num_count_segments
+        return 8 if self.banked_candidates or self.global_pooled else 0
+
     def candidate_buffers(
         self, rows: int, capacity: int, request_offsets: Sequence[int] = (0,)
     ) -> "CandidateBuffers":
@@ -1114,7 +1151,7 @@ class AttnScoreConfig:
             counts = (rows, 2)
         else:
             counts = (rows, 1 + self.num_count_segments)
-        header = 8 if self.banked_candidates or self.global_pooled else 0
+        header = self.candidate_header_words
         return CandidateBuffers(
             counts=counts,
             reset_reservations=self.global_pooled,
@@ -1135,6 +1172,8 @@ class AttnScoreConfig:
     @property
     def kv_page_rows(self) -> int:
         """Keys of one KV TMA box: the block, cut at page boundaries."""
+        if self.banked_raster:
+            return WARP_SIZE
         if self.contiguous_kv:
             return self.mma_m
         return min(self.page_size, self.mma_m)
@@ -1142,7 +1181,42 @@ class AttnScoreConfig:
     @property
     def scale_page_rows(self) -> int:
         """Scales of one scale TMA box: one page's, or the whole block's."""
-        return self.mma_m if self.contiguous_kv else min(self.page_size, self.mma_m)
+        return self.kv_page_rows
+
+    @property
+    def banked_raster(self) -> bool:
+        return self.banked_candidates and self.split_kv == "auto"
+
+    @property
+    def epi_stream_q(self) -> int:
+        """Independently committed Q ranges sharing one KV stage."""
+        return 2 if self.banked_raster else 1
+
+    @property
+    def accumulator_streams(self) -> int:
+        return self.epi_wg_kv * self.epi_stream_q
+
+    @property
+    def stream_n(self) -> int:
+        return self.padded_mma_n // self.epi_stream_q
+
+    @property
+    def instruction_n(self) -> int:
+        # Each warpgroup drains one slice of the shared commit.
+        return self.cols_per_epi_wg if self.epi_stream_q > 1 else self.padded_mma_n
+
+    @property
+    def mma_slices_per_stream(self) -> int:
+        return self.stream_n // self.instruction_n
+
+    @property
+    def transpose_floats(self) -> int:
+        # CTA total after head reduction, partitioned across Q streams.
+        # Four 32-key stripes x tile_q FP32 scores = 64 KiB for 128 rows,
+        # 32 KiB for 64 rows. Each warp reuses its stripe every KV stage.
+        return (
+            self.tile_q * WARPS_PER_WARPGROUP * WARP_SIZE if self.banked_raster else 0
+        )
 
     @property
     def mma_n(self) -> int:
@@ -1234,18 +1308,19 @@ class AttnScoreConfig:
         q = self.num_q_stages * ((q_bytes + 1023) // 1024 * 1024)
         w = self.resolved_num_w_stages * ((self.w_stage_bytes + 127) // 128 * 128)
         kv = self.num_kv_ring_stages * self.kv_stage_bytes
-        scales = (
-            self.epi_wg_kv * self.resolved_num_scale_stages * self.scale_stage_bytes
-        )
+        scale_stages = self.accumulator_streams * self.resolved_num_scale_stages
+        scales = scale_stages * self.scale_stage_bytes
         stages = (
             self.num_q_stages
             + self.resolved_num_w_stages
             + self.num_kv_ring_stages
-            + self.epi_wg_kv * self.num_umma_stages
+            + self.num_accumulator_slots
         )
         if self.uses_separate_scale_pipeline:
-            stages += self.epi_wg_kv * self.resolved_num_scale_stages
+            stages += scale_stages
         data = q + w + kv + scales + Int64.width // 8
+        if self.epi_stream_q > 1:
+            data += self.transpose_floats * (Float32.width // 8)
         if self.has_store_wg:
             data += (
                 self.epi_wg_kv
@@ -1278,7 +1353,7 @@ class AttnScoreConfig:
         if self.clc_queue:
             data += 16 + 4 * self.clc_stages * (Int32.width // 8)
             stages += 1 + self.clc_stages
-        if self.sched == "balanced":
+        if self.sched == "balanced" and not self.banked_raster:
             data += 8 * (Int32.width // 8)
         # The 8-byte TMEM pointer follows the aligned data regions.
         # The group allocator reserves a full/empty pair per group barrier.
@@ -1445,9 +1520,16 @@ class AttnScoreConfig:
         splits = self.selector_kv_parts if self.banked_candidates else self.kv_splits
         return splits, writers, per_warp
 
+    @staticmethod
+    def raster_kv_parts() -> int:
+        """Maximum number of pieces the host raster assigns to a Q tile."""
+        return 4
+
     @property
     def selector_kv_parts(self) -> int:
         """Private-bank selector splits, including independent KV streams."""
+        if self.banked_raster:
+            return self.raster_kv_parts()
         return (
             self.kv_splits * self.epi_wg_kv
             if self.banked_candidates
@@ -1468,7 +1550,8 @@ class AttnScoreConfig:
 
         H/D are heads/dimension; SEGS is num_count_segments, the candidate
         count segments per row that the selector reads, and the token is
-        absent for global pooled publication. T/N are pipeline-stage
+        absent for global pooled publication. A banked raster uses bare
+        ``segs`` and ``qs2`` for the two independent Q commits. T/N are pipeline-stage
         keys/padded MMA columns; M is mma_m, the physical MMA's key
         dimension. ``mws`` denotes the collector-reuse instruction selected
         by _reuse_q_collectors; otherwise the token is ``m``. Q/K/U count
@@ -1564,9 +1647,18 @@ class AttnScoreConfig:
             "indexer_cand",
             f"h{self.num_heads}",
             f"d{self.head_dim}",
-            *([] if self.global_pooled else [f"segs{self.num_count_segments}"]),
+            *(
+                []
+                if self.global_pooled
+                else [
+                    "segs"
+                    if self.epi_stream_q > 1
+                    else f"segs{self.num_count_segments}"
+                ]
+            ),
             f"t{self.tile_kv}x{self.padded_mma_n}",
-            f"{mma}{self.mma_m}x{self.padded_mma_n}",
+            f"{mma}{self.mma_m}x{self.instruction_n}",
+            *([f"qs{self.epi_stream_q}"] if self.epi_stream_q > 1 else []),
             f"q{self.num_q_stages}",
             f"kv{self.num_kv_stages}",
             f"u{self.num_umma_stages}",
@@ -1647,7 +1739,7 @@ class AttnScoreConfig:
     @property
     def num_accumulator_slots(self) -> int:
         """Independent slots across all stream rings, before banking."""
-        return self.epi_wg_kv * self.num_umma_stages
+        return self.accumulator_streams * self.num_umma_stages
 
     @property
     def accumulator_stages_per_bank(self) -> int:
@@ -2048,10 +2140,19 @@ class AttnScoreBindingEnvelope:
     prefill_query_rows = 8192
 
     @classmethod
-    def validate_context(cls, keys: int) -> None:
-        if not 1 <= keys <= cls.context_buckets[-1]:
+    def validate_context(
+        cls, keys: int, *, prefill_heads=None, top_k=None, math_mode=None
+    ) -> None:
+        limit = cls.context_buckets[-1]
+        if (
+            prefill_heads in (4, 8)
+            and top_k == 512
+            and math_mode in (None, "relu_fast")
+        ):
+            limit = 512 * 1024
+        if not 1 <= keys <= limit:
             raise TacticRejected(
-                f"PrimsTS shortlist supports 1 to {cls.context_buckets[-1]} compressed keys"
+                f"PrimsTS shortlist supports 1 to {limit} compressed keys"
             )
 
 

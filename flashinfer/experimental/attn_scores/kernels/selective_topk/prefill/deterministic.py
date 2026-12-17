@@ -338,7 +338,9 @@ class CandidateSelector:
         row_readiness=False,
         sort=True,
         local_bitmap=False,
+        raster_tile=0,
     ):
+        self.raster_tile = raster_tile
         self.local_bitmap = local_bitmap
         self.sort = sort
         self.row_readiness = row_readiness
@@ -371,7 +373,8 @@ class CandidateSelector:
         queue,
         stream: cuda.CUstream,
     ):
-        self.kernel(entries, counts, starts, ends, out, thresholds, queue).launch(
+        offsets = samples if cutlass.const_expr(self.raster_tile) else None
+        self.kernel(entries, counts, starts, ends, out, thresholds, queue, offsets).launch(
             grid=(out.shape[0], 1, 1),
             block=(256, 1, 1),
             stream=stream,
@@ -379,7 +382,7 @@ class CandidateSelector:
         )
 
     @cute.kernel
-    def kernel(self, entries, counts, starts, ends, out, thresholds, queue):
+    def kernel(self, entries, counts, starts, ends, out, thresholds, queue, offsets):
         pdl_prologue(self.pdl)
         row = cute.arch.block_idx()[0]
         tid = cute.arch.thread_idx()[0]
@@ -421,7 +424,11 @@ class CandidateSelector:
         elif count >= self.k:
             stride = cutlass.const_expr(256 // self.banks)
             bank = tid // stride
-            base = 8 + bank * ((entries.shape[1] - 8) // self.banks)
+            header = cutlass.const_expr(max(8, self.banks))
+            if cutlass.const_expr(self.raster_tile):
+                base = header + offsets[row // self.raster_tile, bank]
+            else:
+                base = header + bank * ((entries.shape[1] - header) // self.banks)
             end = base + cutlass.Int32(entries[cutlass.Int64(row), bank])
             select_entries(
                 entries,

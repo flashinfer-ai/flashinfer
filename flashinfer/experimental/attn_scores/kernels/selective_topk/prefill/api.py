@@ -102,8 +102,8 @@ class ThrowawayTopK:
     and weights are [M, H]. K1 owns the FP32 thresholds, retained samples,
     row-count reset and recovery-queue reset. K2 publishes packed scores and
     request-local indices into four banks per KV part of the int64 candidate
-    arena. Each row begins with eight header words holding the bank cursors.
-    K2 writes all eight headers for nonempty tiles, including skipped KV parts,
+    arena. Each row begins with eight header words (sixteen for the balanced
+    raster). K2 writes the headers for nonempty tiles, including skipped KV parts,
     after K1 has finished using the overlaid candidate arena. Empty-row headers
     may remain stale; selection and recovery ignore them.
     K3 consumes those banks and row counts, and K4 uses the shared arena for
@@ -647,23 +647,88 @@ class ThrowawayTopK:
         )
         if heads == 4 and self.qkv_dtype == "fp8" and (native_bf16 or native_fp16):
             self.packed = False
-        candidate_words = rows * (candidate_cols + 8) // (2 if self.packed else 1)
+        raster_cfg = None
+        offered_raster = None
+        raster_words = 0
+        header_slots = 8
+        if use_banked:
+            from flashinfer.experimental.attn_scores.prims_ts import attn_score_prefill_binding as prefill_binding
+            from flashinfer.experimental.attn_scores.prims_ts.attn_score_config import (
+                TacticRejected,
+                attn_score_arch,
+            )
+            from flashinfer.experimental.attn_scores.prims_ts.attn_score_tactics import (
+                active_tactic,
+                validate_max_partitions,
+            )
+
+            self.max_partitions = validate_max_partitions(max_partitions)
+            explicit_candidate_tactic = active_tactic()
+            candidate_arch = attn_score_arch(torch.cuda.get_device_capability(q.device))
+            supports_raster = (
+                not policy.get("packed_windows")
+                and self.qkv_dtype == "fp8"
+                and logits_dtype == torch.float32
+            )
+            if (
+                explicit_candidate_tactic is not None
+                and explicit_candidate_tactic.sched_mode == "balanced"
+            ):
+                if not supports_raster:
+                    raise TacticRejected(
+                        "banked raster requires single-request FP8 prefill with FP32 logits"
+                    )
+                raster_cfg = prefill_binding.banked_raster_config(
+                    candidate_arch, heads, math_mode, self.pdl, uniform_query_weight,
+                    tactic=explicit_candidate_tactic,
+                )
+                table = prefill_binding._banked_raster(
+                    raster_cfg, m, n, sms, compression_ratio, max_partitions=max_partitions
+                )
+                self.max_partitions = max_partitions or raster_cfg.num_count_segments
+                candidate_cols = prefill_binding.raster_capacity(raster_cfg, top_k)
+                header_slots = raster_cfg.candidate_header_words
+            elif explicit_candidate_tactic is None and supports_raster:
+                offered_raster, table = prefill_binding.raster_offer(
+                    candidate_arch, heads, m, n, top_k, math_mode, sms, compression_ratio,
+                    self.pdl, uniform_query_weight, max_partitions,
+                )
+                if offered_raster is not None:
+                    raster_words = rows * (
+                        prefill_binding.raster_capacity(offered_raster, top_k)
+                        + offered_raster.candidate_header_words
+                    )
+            if raster_cfg is not None or offered_raster is not None:
+                # Live bounds can change on replay without another table upload.
+                self._candidate_raster = starts.new_tensor(table)
+                cfg = raster_cfg or offered_raster
+                self._candidate_offsets = starts.new_tensor(
+                    prefill_binding.raster_offsets(
+                        cfg, table, prefill_binding.raster_capacity(cfg, top_k)
+                    )
+                )
+        candidate_width = candidate_cols + header_slots
+        candidate_words = rows * candidate_width // (2 if self.packed else 1)
         arena_words = max(
             candidate_words,
             qtile * words_per_recovery_row,
             rows * (sample_extent + 32) * score_bytes // 8,
         )
-        self._candidate_arena = empty((arena_words,), torch.int64)
+        # K2/K3 variants never run concurrently. Keep the incumbent row stride
+        # and K4 recovery geometry independent of the alternative arena view.
+        self._candidate_arena = empty((max(arena_words, raster_words),), torch.int64)
         self.candidates = (
             self._candidate_arena[:candidate_words]
             .view(torch.int32 if self.packed else torch.int64)
-            .view(rows, candidate_cols + 8)
+            .view(rows, candidate_width)
         )
+        if offered_raster is not None:
+            self._default_candidates = self.candidates
         if short_publisher:
             # Preserve arena capacity for K4; compact only the K2/K3 view.
             self.candidates = self._candidate_arena.view(torch.int32)[
-                : rows * (candidate_cols + 8)
-            ].view(rows, candidate_cols + 8)
+                : rows * candidate_width
+            ].view(rows, candidate_width)
         self.recovery_rows = min(
             rows, arena_words // words_per_recovery_row // qtile * qtile
         )
@@ -942,26 +1007,13 @@ class ThrowawayTopK:
             raise ValueError("max_partitions requires backend='primsts'")
         if use_banked:
             from dataclasses import replace
-            from flashinfer.experimental.attn_scores.prims_ts.attn_score_tactics import (
-                validate_max_partitions,
-            )
-
-            self.max_partitions = validate_max_partitions(max_partitions)
-            from flashinfer.experimental.attn_scores.prims_ts import attn_score_prefill_binding as prefill_binding
             from flashinfer.experimental.attn_scores.prims_ts.attn_score_shortlists import (
                 candidate_shortlist_key,
             )
             from flashinfer.experimental.attn_scores.prims_ts.attn_score_tactics import (
                 AttnScoreTactic,
-                active_tactic,
-            )
-            from flashinfer.experimental.attn_scores.prims_ts.attn_score_config import (
-                TacticRejected,
-                attn_score_arch,
             )
 
-            explicit_candidate_tactic = active_tactic()
-            candidate_arch = attn_score_arch(torch.cuda.get_device_capability(q.device))
             self._candidate_key = candidate_shortlist_key(
                 num_heads=heads,
                 head_dim=128,
@@ -991,15 +1043,21 @@ class ThrowawayTopK:
             )
             if pooled_override is not None:
                 candidate_tactic = AttnScoreTactic()
-            candidate_tile = prefill_binding.candidate_tile(
-                heads,
-                m,
-                sms,
-                math_mode=math_mode,
-                arch=candidate_arch.name,
-                tactic=candidate_tactic,
+            candidate_tile = (
+                raster_cfg.tile_q
+                if raster_cfg is not None
+                else prefill_binding.candidate_tile(
+                    heads,
+                    m,
+                    sms,
+                    math_mode=math_mode,
+                    arch=candidate_arch.name,
+                    tactic=candidate_tactic,
+                )
             )
-            if offline_plan is not None:
+            if raster_cfg is not None:
+                glm_kv_parts = raster_cfg.selector_kv_parts
+            elif offline_plan is not None:
                 glm_kv_parts = offline_plan.split_kv
             elif candidate_tactic.cluster_q not in (None, 1):
                 glm_kv_parts = 1
@@ -1011,7 +1069,9 @@ class ThrowawayTopK:
                 glm_kv_parts = min(
                     prefill_binding.kv_parts(m, candidate_tile, sms), self.max_partitions // 4
                 )
-            candidate_split_kv = glm_kv_parts
+            candidate_split_kv = (
+                raster_cfg.split_kv if raster_cfg is not None else glm_kv_parts
+            )
             if candidate_tactic.epi_wg_kv not in (None, 1):
                 # Independent direct streams each own four selector banks.
                 if (
@@ -1197,6 +1257,7 @@ class ThrowawayTopK:
                 split_kv=candidate_split_kv,
                 tile_q=candidate_tile,
                 tactic=candidate_tactic,
+                resolved_config=raster_cfg,
                 packed_kv_origin=bool(policy.get("packed_windows")),
                 uniform_query_weight=uniform_query_weight,
                 use_family_defaults=(
@@ -1371,7 +1432,7 @@ class ThrowawayTopK:
         )
         blocks_first = publisher_narrow and n <= 262144 and self.pdl
 
-        def make_selector(glm_kv_parts, candidate_split_kv):
+        def make_selector(glm_kv_parts, candidate_split_kv, select_args, raster=None):
             # Dtype-specific epilogues; every KV length uses the same device code.
             compile_selection = (
                 compile_precounted_selector
@@ -1403,13 +1464,17 @@ class ThrowawayTopK:
             self.candidate_banks = (
                 4 if compile_selection is compile_precounted_selector else 8
             )
+            values = select_args[0]
             capacity_policy = (
-                dict(candidate_cols=self.candidates.shape[1], compact_h4=sm100 and heads == 4)
+                dict(candidate_cols=values.shape[1], compact_h4=sm100 and heads == 4)
                 if compile_selection is compile_precounted_selector
                 else {}
             )
             if use_banked:
-                capacity_policy["arena_cols"] = self.candidates.shape[1]
+                capacity_policy["arena_cols"] = values.shape[1]
+                if raster is not None:
+                    self.candidate_banks = raster.num_count_segments
+                    capacity_policy["header_slots"] = raster.candidate_header_words
             if (
                 compile_selection is compile_precounted_selector
                 and policy.get("ds41")
@@ -1462,6 +1527,9 @@ class ThrowawayTopK:
                 from .deterministic import CandidateSelector
                 from .sparse.compile import compile_call
 
+                if raster is not None:
+                    # Deterministic selection does not use the sample plane.
+                    select_args = (*select_args[:6], self._candidate_offsets, *select_args[7:])
                 selector = compile_call(
                     CandidateSelector,
                     select_args,
@@ -1475,8 +1543,11 @@ class ThrowawayTopK:
                     row_readiness,
                     sort=sort,
                     local_bitmap=bool(policy.get("packed_windows")),
+                    **(dict(raster_tile=raster.tile_q) if raster is not None else {}),
                 )
             else:
+                if raster is not None:
+                    capacity_policy["raster_tile"] = raster.tile_q
                 selector = compile_selection(
                     top_k,
                     dtype,
@@ -1529,8 +1600,8 @@ class ThrowawayTopK:
                     ),
                     **(
                         dict(
-                            candidate_cols=self.candidates.shape[1],
-                            offsets32=self.candidates.numel() < 2**31,
+                            candidate_cols=values.shape[1],
+                            offsets32=values.numel() < 2**31,
                         )
                         if not shared_kv_queries
                         and (
@@ -1547,9 +1618,14 @@ class ThrowawayTopK:
                     ),
                     pdl=self.pdl,
                 )
-            return selector
+                if raster is not None:
+                    values, counts, *rest = select_args
+                    select_args = (values, (counts, self._candidate_offsets), *rest)
+            return selector, select_args
 
-        selector = make_selector(glm_kv_parts, candidate_split_kv if use_banked else 1)
+        selector, select_args = make_selector(
+            glm_kv_parts, candidate_split_kv if use_banked else 1, select_args, raster_cfg
+        )
         tuning = dict(
             max_w_in_reg=16, num_epi_subtiles=4, math_registers=208, store_registers=88
         )
@@ -1705,6 +1781,7 @@ class ThrowawayTopK:
                     capacity=candidate_cols,
                     pdl=self.pdl,
                     max_partitions=self.max_partitions,
+                    raster=offered_raster,
                     num_sms=sms,
                     incumbent=(
                         cfg,
@@ -1725,6 +1802,8 @@ class ThrowawayTopK:
                     if choice.publication != "pooled"
                 }
             if cell_choices:
+                if offered_raster is not None and max_partitions is None:
+                    self.max_partitions = offered_raster.num_count_segments
                 self._candidate_choices = tuple(cell_choices)
                 self._table_candidate_indices = {
                     choice: index for choice, (index, _) in cell_choices.items()
@@ -1850,8 +1929,8 @@ class ThrowawayTopK:
                         qtile,
                         pooled_cfg.num_count_segments,
                         pdl=self.pdl,
-                        offsets32=self.candidates.numel() < 2**31,
-                        arena_cols=self.candidates.shape[1],
+                        offsets32=select_args[0].numel() < 2**31,
+                        arena_cols=select_args[0].shape[1],
                         **(
                             {"score_dtype": _token_score_buffers[0].dtype}
                             if self.emits_scores
@@ -1861,7 +1940,7 @@ class ThrowawayTopK:
                     if self.emits_scores:
                         selected = bind_selector_scores(selected, 5)
                     selection_args = (
-                        self.candidates,
+                        select_args[0],
                         cursors,
                         self.counts,
                         starts,
@@ -1873,7 +1952,8 @@ class ThrowawayTopK:
                     )
                 else:
                     offered_cfg = offered_configs.get(choice)
-                    resolved = (
+                    raster = offered_cfg if choice.split_kv == "auto" else None
+                    resolved = raster or (
                         prefill_mixed_incumbent(
                             offered_cfg, cfg, choice.kv_per_work_item, incumbent_work_item
                         )
@@ -1905,10 +1985,12 @@ class ThrowawayTopK:
                         uniform_query_weight=uniform_query_weight,
                     )
                     self._candidate_configs[choice] = self._candidate_config
-                    selected = make_selector(choice.partitions // 4, choice.split_kv)
+                    selection_args = (arguments[3], *select_args[1:])
+                    selected, selection_args = make_selector(
+                        choice.selector_kv_parts, choice.split_kv, selection_args, raster
+                    )
                     if self.emits_scores:
                         selected = bind_selector_scores(selected, 4)
-                    selection_args = select_args
                 return [
                     (
                         "K2",

@@ -716,6 +716,8 @@ class PrefillBinding:
     math_mode: str
     # Upper bound on KV partitions of the candidate publication.
     max_partitions: int
+    # Optional second arena view for a balanced candidate.
+    raster: AttnScoreConfig | None
     # Query rows in the prefill chunk.
     rows: int
     # Selected keys per query row.
@@ -772,6 +774,18 @@ def prefill_binding_for(
         max_partitions=limit,
         uniform_query_weight=uniform_query_weight,
     )
+    raster, _ = prefill_binding.raster_offer(
+        arch,
+        heads,
+        rows,
+        keys,
+        top_k,
+        math_mode,
+        arch.num_sms,
+        compression_ratio,
+        True,
+        uniform_query_weight,
+    )
     return PrefillBinding(
         arch=arch,
         uniform_query_weight=uniform_query_weight,
@@ -782,6 +796,7 @@ def prefill_binding_for(
         math_mode=math_mode,
         capacity=capacity,
         max_partitions=limit,
+        raster=raster,
         incumbent=incumbent,
     )
 
@@ -944,6 +959,7 @@ def _prefill_table(
     capacity,
     pdl,
     max_partitions,
+    raster=None,
     qkv_dtype="fp8",
     num_sms=None,
     incumbent=None,
@@ -952,7 +968,7 @@ def _prefill_table(
     uniform_query_weight=None,
     table=None,
 ):
-    from .attn_score_shortlists import shortlist
+    from .attn_score_shortlists import chain_product, shortlist
     from .sample.attn_score_tactics import SamplerTactic
 
     num_sms = num_sms or arch.num_sms
@@ -1012,7 +1028,19 @@ def _prefill_table(
             if value is not None:
                 ratio[name] = value
         override = fields.get("kv_per_work_item")
-        if k2_matches_incumbent(base, fields):
+        if fields.get("sched_mode") == "balanced":
+            if raster is None or base.packed_kv_origin or qkv_dtype != "fp8":
+                raise TacticRejected("no balanced raster for this prefill binding")
+            tactic = AttnScoreTactic(**fields)
+            cfg = tactic.apply_to_config(raster)
+            choice = CandidatePlan(
+                split_kv=cfg.split_kv,
+                tactic=tactic,
+                kv_per_work_item=prefill_binding.work_item_length(
+                    cfg, rows, num_sms, arch.name, tactic
+                ),
+            )
+        elif k2_matches_incumbent(base, fields):
             choice, cfg = baseline_plan, base
             if override is not None:
                 choice = replace(
@@ -1040,6 +1068,10 @@ def _prefill_table(
         return replace(choice, sampler=sampler), cfg
 
     if records is None and not base.packed_kv_origin:
+        if raster is not None:
+            # Pair the geometry-derived scorer with the band's existing samplers.
+            balanced = dict(tactics[0], k2_candidate={"sched_mode": "balanced"})
+            tactics = chain_product(tactics, fallback=(balanced,))
         tactics = _append_prefill_cluster_offers(tactics, bind, rows, num_sms)
     return tactics, bind
 

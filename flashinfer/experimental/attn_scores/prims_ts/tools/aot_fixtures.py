@@ -201,8 +201,10 @@ def compile_cell_fixture(fixture):
             plan, cfg, capacity = launch
             _compile_prefill_sampler(workload, plan, tensor, weights)
             buffers = cfg.candidate_buffers(rows, capacity)
+            # Segmented K2 skips the selector's eight reserved words.
+            header = cfg.candidate_header_words if cfg.banked_raster else 8
             engine = SimpleNamespace(
-                candidates=tensor((rows, capacity + 8), torch.int64),
+                candidates=tensor((rows, capacity + header), torch.int64),
                 counts=tensor(buffers.counts),
                 thresholds=tensor((rows,), torch.float32),
                 pdl=True,
@@ -230,7 +232,14 @@ def compile_cell_fixture(fixture):
                         tactic, epi_wg_kv=plan.epi_wg_kv, store_warpgroup=False
                     )
                 resolved = None
-                if cfg.relu_alu_count:
+                if cfg.banked_raster:
+                    engine._candidate_arena = engine.candidates.flatten()
+                    engine._candidate_raster = tensor((arch.num_sms + 1, 8))
+                    engine._candidate_offsets = tensor(
+                        (rows // cfg.tile_q, cfg.num_count_segments + 1)
+                    )
+                    resolved = cfg
+                elif cfg.relu_alu_count:
                     binding = prefill_binding_for(
                         arch,
                         heads=heads,

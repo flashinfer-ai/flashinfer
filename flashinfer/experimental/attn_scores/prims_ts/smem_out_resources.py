@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Score plane (S) handed from the math warps to the store warps."""
+"""Shared score planes for warp-local transpose and math-to-store handoff."""
 
 from dataclasses import dataclass
 from typing import Any, Optional
@@ -20,7 +20,8 @@ from typing import Any, Optional
 import cutlass
 import cutlass.cute as cute
 import cutlass.pipeline as pipeline
-from cutlass import Float32, Int32, Int64
+from cutlass import Float32, Int32, Int64, Uint16
+from cutlass.cute.nvgpu import warp as nvwarp
 from cutlass._mlir.dialects._nvvm_enum_gen import SharedSpace
 from cutlass.cute.arch import WARP_SIZE, WARPS_PER_WARPGROUP
 from cutlass.cutlass_dsl import Constexpr
@@ -42,8 +43,100 @@ from .attn_score_utils import (
     _qi_row,
     _smem_stage,
     _warp_ballot_rank,
+    smem_tensor,
 )
 from .tmem_acc_resources import _reduce_rows, relu_kv_block_base
+
+
+@dataclass(kw_only=True)
+class SmemScoreTransposeResource(MemoryResource):
+    """One warp-private FP32 score tile per writer in a Q stream.
+
+    The same warp writes and reads each tile, so two warp syncs suffice
+    for visibility and reuse. No stage ring or cross-warp handoff is needed.
+    """
+
+    # One 32-key stripe per warp, after head reduction.
+    _alloc: Constexpr[SmemAllocation] = None
+    # Query rows in each stripe.
+    rows: Constexpr[int] = 0
+    # Number of consecutive math warps assigned to this stream.
+    warps: Constexpr[int] = 0
+
+    def __init__(self, cfg: AttnScoreConfig, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.rows = cfg.queries_per_epi_wg
+        self.warps = cfg.num_epi_wg * WARPS_PER_WARPGROUP // cfg.epi_stream_q
+        self._alloc = SmemAllocation(
+            self.name,
+            dtype=Float32,
+            count=cfg.transpose_floats // cfg.epi_stream_q,
+            alignment=128,
+        )
+
+    def get_smem_requirements(self) -> list:
+        return [self._alloc]
+
+    @cute.jit
+    def _tile(self, stage_info: StageInfo):
+        return smem_tensor(
+            cute.make_ptr(
+                cutlass.Uint8,
+                stage_info.context.smem_base.data_ptr(),
+                cutlass.AddressSpace.smem,
+                assumed_align=128,
+            ),
+            self._alloc,
+            Float32,
+            cute.make_layout((4, 8, self.rows, self.warps)),
+        )
+
+    @producer_work
+    @cute.jit
+    def transpose(self, stage_info: StageInfo, *, scores):
+        tile = self._tile(stage_info)
+        lane = cute.arch.lane_idx()
+        warp = cute.arch.warp_idx() % self.warps
+        rows = self.rows
+        # Word (q, k) lives at 32*q + (k ^ (4*(q % 8))). Each 128-byte
+        # row permutes aligned float4 groups and preserves their key order.
+        # Lane 8*m+r supplies the STSM address for row j+m, keys 4*r..4*r+3.
+        matrix = lane >> Int32(3)
+        atom = cute.make_copy_atom(nvwarp.StMatrix8x8x16bOp(False, 4), Uint16)
+        for j in cutlass.range_constexpr(0, rows, 4):
+            src = cute.make_rmem_tensor((4,), Float32)
+            for m in cutlass.range_constexpr(4):
+                src[m] = Float32(scores[j + m])
+            row = matrix + j
+            dst = tile[None, (lane ^ row) & 7, row, warp]
+            cute.copy(
+                atom, cute.recast_tensor(src, Uint16), cute.recast_tensor(dst, Uint16)
+            )
+        cute.arch.sync_warp()
+
+    @cute.jit
+    def load_quad(self, stage_info, group, row):
+        warp = cute.arch.warp_idx() % self.warps
+        tile = self._tile(stage_info)
+        return prims.load_ext(
+            tile[None, group, row, warp].iterator, dtype=Float32, count=4
+        )
+
+    @cute.jit
+    def load_score(self, stage_info, group, row, k):
+        # The XOR swizzle leaves the two low key bits intact.
+        words = cute.make_tensor(
+            self._tile(stage_info).iterator,
+            cute.make_layout((WARP_SIZE, self.rows, self.warps)),
+        )
+        warp = cute.arch.warp_idx() % self.warps
+        return words[(group * 4) ^ k, row, warp]
+
+    @consumer_work
+    @cute.jit
+    def finish_reads(self, stage_info: StageInfo):
+        # Wait for lanes with longer candidate lists before overwriting the tile.
+        cute.arch.sync_warp()
 
 
 @dataclass(kw_only=True)

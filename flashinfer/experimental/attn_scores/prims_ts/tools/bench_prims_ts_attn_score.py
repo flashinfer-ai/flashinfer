@@ -31,6 +31,11 @@ Quick start, from the repository root::
     # Prefill: one request, 8192 query rows, 32768 keys.
     python -m flashinfer.experimental.attn_scores.prims_ts.tools.bench_prims_ts_attn_score --preset prefill --num-heads 8
 
+    # Diagnose fixed K2 with varying weights on compressed causal windows, not autotune.
+    python -m flashinfer.experimental.attn_scores.prims_ts.tools.bench_prims_ts_attn_score --kernel candidate --preset prefill \
+        --num-heads 4 --query-rows 8192 --kv-len 131072 --top-k 512 --math-mode relu_fast \
+        --no-autotune --compression-ratio 4 --config k2.sched_mode=balanced --config k2.tile_q=128
+
     # Sweep two fields: the Dispatch baseline, then four combinations A to D;
     # one that resolves to the dispatch kernel joins Dispatch, timed once.
     python -m flashinfer.experimental.attn_scores.prims_ts.tools.bench_prims_ts_attn_score --preset decode --num-heads 8 \
@@ -376,17 +381,18 @@ def preview_cell(
             shape, max_tile_q=incumbent_offer.k2.tile_q, base=tactics
         )
     else:
-        binding = prefill_binding_for(
-            arch,
-            heads=heads,
-            rows=rows,
-            keys=keys,
-            top_k=top_k,
-            math_mode=math_mode,
-            compression_ratio=compression_ratio,
-            uniform_query_weight=uniform_query_weight,
-        )
-        tactics = prefill_offers(binding, table=parsed)
+        with use_probe_table(parsed):
+            binding = prefill_binding_for(
+                arch,
+                heads=heads,
+                rows=rows,
+                keys=keys,
+                top_k=top_k,
+                math_mode=math_mode,
+                compression_ratio=compression_ratio,
+                uniform_query_weight=uniform_query_weight,
+            )
+            tactics = prefill_offers(binding)
     records, rejected = [], []
 
     def bind(tactic, index, *, arm=None, overrides=None):
@@ -1108,6 +1114,8 @@ class ConfigResolver:
         except (ValueError, AssertionError) as error:
             raise ValueError(f"k2: {error}") from None
         if default_capacity:
+            if cfg.banked_raster:
+                args.capacity = prefill_binding.raster_capacity(cfg, args.top_k)
             # The production prefill width is a multiple of 256 records and the
             # decode default of 16 x TopK fills whole bank pairs; a config that
             # needs another multiple rounds the default up.
@@ -1226,6 +1234,19 @@ class ConfigResolver:
             }
         )
         if args.batch == 1:
+            if tactic.sched_mode == "balanced":
+                cfg = prefill_binding.banked_raster_config(
+                    target,
+                    args.num_heads,
+                    args.math_mode,
+                    True,
+                    _uniform_query_weights(args),
+                    tactic=tactic,
+                )
+                prefill_binding._banked_raster(
+                    cfg, rows, keys, target.num_sms, args.compression_ratio
+                )
+                return self._checked_config(cfg, requested), tactic
             cfg = self._prefill_cell_config(target, rows, keys, capacity)
             fixed = {
                 name: value
@@ -1459,7 +1480,7 @@ class ConfigResolver:
                 "k2.banked_candidates: paged decode publishes banked candidates "
                 "exactly when global_pooled is false"
             )
-        if not paged and cfg.sched == "balanced":
+        if not paged and cfg.sched == "balanced" and not cfg.banked_raster:
             raise ValueError(
                 "k2.sched_mode: the prefill route has no BALANCE stage; balanced "
                 "scheduling runs on paged decode"
@@ -1724,15 +1745,20 @@ def _load_inputs(args, cfg):
         weights.fill_(_uniform_weight_value(args))
     starts = torch.zeros(rows, dtype=torch.int32, device="cuda")
     ends = torch.full_like(starts, args.kv_len)
-    if cfg.causal_bounds:
-        if args.kv_len < args.query_rows:
-            raise ValueError("causal query rows must fit in the KV length")
+    if cfg.causal_bounds or args.compression_ratio is not None:
+        ratio = args.compression_ratio or 1
+        if args.kv_len * ratio < args.query_rows:
+            raise ValueError("causal query rows must fit in the context length")
         ends = (
-            torch.arange(args.query_rows, device="cuda", dtype=torch.int32)
-            + args.kv_len
-            - args.query_rows
-            + 1
-        ).repeat(args.batch)
+            (
+                torch.arange(args.query_rows, device="cuda", dtype=torch.int32)
+                + args.kv_len * ratio
+                - args.query_rows
+                + 1
+            )
+            .floor_divide_(ratio)
+            .repeat(args.batch)
+        )
     return q, keys, weights, scales, starts, ends
 
 
@@ -1868,12 +1894,28 @@ class CandidateOracle:
             inside & (scores >= self.upper[first:last, None]),
         )
 
-    def owners(self, cfg, first, last, contexts, work_item):
+    @staticmethod
+    def raster_order(cfg, keys, contexts):
+        """Invert the two even/odd shuffles in _raster_stripe for each live tile."""
+        stages = (contexts[:, None] + cfg.tile_kv - 1) // cfg.tile_kv
+        stage = keys // cfg.tile_kv
+        for _ in range(2):
+            stage = stage // 2 + (stage % 2) * ((stages + 1) // 2)
+        return stage * cfg.tile_kv + keys % cfg.tile_kv
+
+    def owners(self, cfg, first, last, contexts, work_item, cuts):
         keys = torch.arange(self.scores.shape[1], device=self.scores.device)[None, :]
         if cfg.global_pooled:
             return torch.zeros(
                 (last - first, keys.numel()), device=keys.device, dtype=torch.int64
             )
+        if cfg.banked_raster:
+            # Only the last piece extends with the live end. The other cuts
+            # stay fixed even when a replay clips a piece to zero stages.
+            logical = self.raster_order(cfg, keys, contexts[first:last])
+            tile = torch.arange(first, last, device=keys.device) // cfg.tile_q
+            piece = torch.searchsorted(cuts[tile], logical // cfg.tile_kv, right=True)
+            return 4 * piece + (keys % cfg.tile_kv) // 32
         unit = cfg.work_item_length(work_item)
         units = (contexts[first:last, None] + unit - 1) // unit
         splits = units.clamp(min=1, max=cfg.kv_splits)
@@ -1907,11 +1949,12 @@ class CandidateOracle:
             return split * 4 + keys % 4
         return split
 
-    def layout(self, cfg, capacity, work_item):
+    def layout(self, cfg, capacity, work_item, raster):
         key = (
             ("global",)
             if cfg.global_pooled
             else (
+                cfg.banked_raster,
                 cfg.num_count_segments,
                 cfg.tile_q,
                 cfg.work_item_length(work_item),
@@ -1920,6 +1963,7 @@ class CandidateOracle:
                 cfg.count_segment_span,
                 cfg.mma_m,
                 cfg.has_store_wg,
+                raster,
             )
         )
         if key not in self.layouts:
@@ -1935,33 +1979,52 @@ class CandidateOracle:
                     contexts.append(max(ends[tile : min(tile + tile_q, first + rows)]))
                 contexts = self.ends.new_tensor(contexts)
             segments = cfg.num_count_segments
+            cuts = None
+            if cfg.banked_raster:
+                cuts = self.ends.new_tensor(
+                    [
+                        ends[:-1] + [2**31 - 1] * (cfg.selector_kv_parts - len(ends))
+                        for ends in prefill_binding.raster_cuts(raster)
+                    ]
+                )
             allowed = self.ends.new_empty((len(self.ends), segments))
             required = torch.empty_like(allowed)
             for first, last in self.chunks(capacity):
                 allowed_mask, required_mask = self.masks(first, last)
-                owners = self.owners(cfg, first, last, contexts, work_item)
+                owners = self.owners(cfg, first, last, contexts, work_item, cuts)
                 for segment in range(segments):
                     own = owners == segment
                     allowed[first:last, segment] = (allowed_mask & own).sum(1)
                     required[first:last, segment] = (required_mask & own).sum(1)
-            self.layouts[key] = contexts, allowed, required
+            self.layouts[key] = contexts, allowed, required, cuts
         return self.layouts[key]
 
-    def check(self, cfg, thresholds, values, counts, work_item, *, capacity):
+    def check(
+        self,
+        cfg,
+        thresholds,
+        values,
+        counts,
+        work_item,
+        *,
+        capacity,
+        offsets=None,
+        raster=None,
+    ):
         """Check every candidate row of one replay in batches; returns row evidence.
 
         ``work_item`` is the arm's resolved K2 work-item length; arms of one
         sweep share this oracle but not their stage unroll.
         """
         self.bind(thresholds)
-        contexts, allowed_counts, required_counts = self.layout(
-            cfg, capacity, work_item
+        contexts, allowed_counts, required_counts, cuts = self.layout(
+            cfg, capacity, work_item, raster
         )
         values, counts = values[: len(thresholds)], counts[: len(thresholds)]
         segments = cfg.num_count_segments
         span = capacity // segments
         banked = not cfg.global_pooled and cfg.banked_candidates
-        header = 8 if banked or cfg.global_pooled else 0
+        header = cfg.candidate_header_words
 
         def reject(bad, message, first=0, kind="segment", owners=None):
             if bool(bad.any()):
@@ -1969,7 +2032,9 @@ class CandidateOracle:
                 row = first + position[0]
                 segment = "total" if bad.ndim == 1 else position[1]
                 if kind == "slot":
-                    segment //= span
+                    segment = int(
+                        segment_ids[position[0] if offsets is not None else 0, segment]
+                    )
                 elif kind == "key":
                     segment = int(owners[position[0], position[1]])
                 elif kind == "row":
@@ -1983,16 +2048,30 @@ class CandidateOracle:
             (raw < required_counts) | (raw > allowed_counts),
             "producer count is outside the dense range",
         )
-        stored = raw.clamp(max=span)
-        overflow = raw > span
+        limits = (
+            span if offsets is None else offsets.diff().repeat_interleave(cfg.tile_q, 0)
+        )
+        stored = raw.clamp(max=limits)
+        overflow = raw > limits
         packed = values[:, header : header + capacity]
         slots = torch.arange(capacity, device=values.device)[None, :]
-        segment_ids = torch.arange(segments, device=values.device).repeat_interleave(
-            span
-        )[None, :]
+        if offsets is None:
+            segment_ids = slots // span
         keys = self.scores.shape[1]
         for first, last in self.chunks(capacity):
-            valid = slots % span < stored[first:last].repeat_interleave(span, dim=1)
+            if offsets is None:
+                valid = slots % span < stored[first:last].repeat_interleave(span, dim=1)
+            else:
+                rows = torch.arange(first, last, device=values.device) // cfg.tile_q
+                bounds = offsets[rows].long()
+                segment_ids = (
+                    torch.searchsorted(
+                        bounds, slots.expand(last - first, -1).contiguous(), right=True
+                    )
+                    - 1
+                )
+                local = slots - bounds.gather(1, segment_ids)
+                valid = local < stored[first:last].gather(1, segment_ids)
             records = packed[first:last]
             if cfg.global_pooled:
                 for bad in (
@@ -2004,6 +2083,16 @@ class CandidateOracle:
                         bad, "pooled header or unwritten tail modified", first, "row"
                     )
             indices = records & 0xFFFFFFFF
+            if cfg.banked_raster:
+                order = self.raster_order(cfg, indices, contexts[first:last])
+                reject(
+                    valid[:, 1:]
+                    & (local[:, 1:] != 0)
+                    & (order[:, 1:] <= order[:, :-1]),
+                    "keys are not in raster order inside a segment",
+                    first,
+                    "slot",
+                )
             in_bounds = (indices >= 0) & (indices < keys)
             if cfg.global_pooled:
                 in_bounds &= (indices >= self.starts[first:last, None]) & (
@@ -2018,7 +2107,7 @@ class CandidateOracle:
             if not keys:
                 continue
             safe = indices.clamp(max=keys - 1)
-            owners = self.owners(cfg, first, last, contexts, work_item)
+            owners = self.owners(cfg, first, last, contexts, work_item, cuts)
             present = torch.zeros(
                 (last - first, keys), device=values.device, dtype=torch.int32
             )
@@ -2141,7 +2230,7 @@ def _metrics(cfg, args, starts, ends, input_bytes, output_elements, median_ms):
     }
 
 
-def _probe_writes(cfg, args, values, counts, launch):
+def _probe_writes(cfg, args, values, counts, launch, offsets=None):
     """Read a single poisoned output after timing, outside the timed interval."""
     marker32 = 0x7FA12345
     marker64 = -(1 << 63)
@@ -2149,7 +2238,7 @@ def _probe_writes(cfg, args, values, counts, launch):
     segments = cfg.num_count_segments
     span = args.capacity // segments
     if cfg.banked_candidates:
-        values[:, :8].fill_(marker64)
+        values[:, : cfg.candidate_header_words].fill_(marker64)
         counts.zero_()
     elif cfg.global_pooled:
         # Reservations accumulate from zero; the launch writes no headers.
@@ -2163,7 +2252,7 @@ def _probe_writes(cfg, args, values, counts, launch):
         observed = counts[:, 1:]
         sizes["reservations"] = (int((observed != 0).sum()), counts.element_size())
     elif cfg.banked_candidates:
-        headers = values[:, :8]
+        headers = values[:, : cfg.candidate_header_words]
         changed = headers != marker64
         record_counts = headers[:, :segments]
         observed = torch.where(record_counts == marker64, 0, record_counts)
@@ -2179,6 +2268,8 @@ def _probe_writes(cfg, args, values, counts, launch):
         sizes["segment_headers"] = (int(changed.sum()), headers.element_size())
     if bool((observed < 0).any()):
         raise RuntimeError("negative candidate count in output probe")
+    if offsets is not None:
+        span = offsets.diff().repeat_interleave(cfg.tile_q, 0)
     sizes["candidate_records"] = (
         int(observed.clamp(max=span).sum()),
         values.element_size(),
@@ -3138,12 +3229,30 @@ class CandidateScorer(PreparedScorer):
             raise ValueError(
                 "invalid FP8 tensors, FP32 scales/weights, or per-row key bounds"
             )
-        if shared is not None and cfg == shared.cfg:
+        offsets = None
+        raster = None
+        if (
+            shared is not None
+            and cfg == shared.cfg
+            and (not cfg.banked_raster or args.capacity == shared.args.capacity)
+        ):
             context, schedule, tiles, tile_count = shared.metadata
+            offsets = shared.offsets
+            raster = shared.raster
         elif cfg.banked_candidates and cfg.contiguous_kv:
             # Banked contiguous publication reads row bounds of one request.
             context, schedule, tiles = ends, starts, starts
             tile_count = math.ceil(args.query_rows / cfg.tile_q)
+            if cfg.banked_raster:
+                sms = torch.cuda.get_device_properties(q.device).multi_processor_count
+                raster = prefill_binding._banked_raster(
+                    cfg, args.query_rows, args.kv_len, sms, args.compression_ratio
+                )
+                schedule = ends.new_tensor(raster)
+                raster = tuple(map(tuple, raster))
+                offsets = ends.new_tensor(
+                    prefill_binding.raster_offsets(cfg, raster, args.capacity)
+                )
         else:
             context, schedule, tiles = _candidate_tile_inputs(cfg, args, starts, ends)
             tile_count = len(context)
@@ -3201,7 +3310,7 @@ class CandidateScorer(PreparedScorer):
             q.reshape(-1, args.head_dim, 1).view(torch.uint8),
             _uniform_weight_value(args) if cfg.uniform_query_weight else weights,
             values,
-            table,
+            offsets if cfg.banked_raster else table,
             counts,
             context,
             schedule,
@@ -3250,6 +3359,8 @@ class CandidateScorer(PreparedScorer):
             counts,
             args.kv_per_work_item,
             capacity=args.capacity,
+            offsets=offsets,
+            raster=raster,
         )
 
         self.cfg, self.values, self.counts = cfg, values, counts
@@ -3266,6 +3377,8 @@ class CandidateScorer(PreparedScorer):
         self.admission_key = admission_key
         self.kv, self.table, self.aux, self.policy = kv, table, aux, policy
         self.metadata = (context, schedule, tiles, tile_count)
+        self.offsets = offsets
+        self.raster = raster
         self.reuse_values, self.reuse_counts = reuse_values, reuse_counts
         self.first_check, self.graph = first_check, graph
         self.identity = dict(
@@ -3283,7 +3396,7 @@ class CandidateScorer(PreparedScorer):
         self.fn(*self.raw)
 
     def capture(self):
-        if self.cfg.banked_candidates:
+        if self.cfg.banked_candidates and not self.cfg.banked_raster:
             _reset_counters(self.values[:, :8])
         _reset_counters(self.counts)
         self._launch()
@@ -3300,6 +3413,8 @@ class CandidateScorer(PreparedScorer):
             self.counts,
             self.work_item,
             capacity=self.args.capacity,
+            offsets=self.offsets,
+            raster=self.raster,
         )
 
     def report(self, median_ms, samples_ms):
@@ -3319,7 +3434,10 @@ class CandidateScorer(PreparedScorer):
             ),
         }
         metadata = [("context_lens", context), ("tile_meta", tiles)]
-        if not cfg.contiguous_kv or not cfg.banked_candidates:
+        if cfg.banked_raster:
+            metadata.append(("schedule_meta", schedule))
+            metadata.append(("segment_offsets", self.offsets))
+        elif not cfg.contiguous_kv or not cfg.banked_candidates:
             metadata.append(("block_table", table))
             if cfg.epi_wg_kv > 1 or cfg.schedule_has_sentinel:
                 metadata.append(("schedule_meta", schedule))
@@ -3331,7 +3449,9 @@ class CandidateScorer(PreparedScorer):
             if ptr not in seen:
                 input_bytes[name] = tensor.numel() * tensor.element_size()
                 seen.add(ptr)
-        output_elements = _probe_writes(cfg, args, values, counts, self.graph.replay)
+        output_elements = _probe_writes(
+            cfg, args, values, counts, self.graph.replay, self.offsets
+        )
         metrics = _metrics(
             cfg,
             args,
@@ -3595,8 +3715,6 @@ def validate_args(args, *, gpu=False):
         return
     if getattr(args, "compare_cutedsl", False):
         raise ValueError("compare-cutedsl requires --kernel sample")
-    if getattr(args, "compression_ratio", None) is not None and not _decode_route(args):
-        raise ValueError("compression-ratio requires paged decode or --kernel sample")
     if _decode_compression_ratio(args) <= 0:
         raise ValueError("compression-ratio must be positive")
     combos = _arm_combos(args)
@@ -5953,7 +6071,7 @@ def parser():
     workload.add_argument(
         "--compression-ratio",
         type=int,
-        help="Original tokens per compressed key for paged decode (default: 4).",
+        help="Original tokens per compressed key for paged decode or prefill causal windows.",
     )
     tuning.add_argument(
         "--kv-per-work-item",

@@ -26,6 +26,7 @@ from cutlass.experimental.task_scheduling.resources import (
     MemoryResource,
     StageInfo,
     consumer_work,
+    producer_work,
 )
 
 from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill import (
@@ -181,6 +182,14 @@ class SmemProposalResource(MemoryResource):
         if cutlass.const_expr(self.scalars is not None):
             scalars = self.scalars_slot(smem_base)
         self.body(*self.arguments, self.histogram_slot(smem_base), scalars)
+
+    @producer_work
+    @cute.jit
+    def finish_tile(self, stage_info: StageInfo, *, output: Constexpr[Any]) -> None:
+        if cutlass.const_expr(output.cfg.page_size):
+            self.finish_decode_item(stage_info, output)
+        else:
+            self.finish_prefill_tile(stage_info, output)
 
     @cute.jit
     def finish_prefill_tile(self, stage_info, out):

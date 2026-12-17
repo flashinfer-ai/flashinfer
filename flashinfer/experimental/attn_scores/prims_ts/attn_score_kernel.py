@@ -104,6 +104,7 @@ from .smem_misc_resources import AttnScoreWorkQueue
 from .smem_out_resources import (
     SmemBufferedThrowawayOutResource,
     SmemOutResource,
+    SmemScoreTransposeResource,
     SmemThrowawayOutResource,
     ThrowawayOutLayout,
 )
@@ -342,7 +343,8 @@ class _PrimsTSCandidateKernelBase:
         return GmemThrowawayOutResource(**kwargs)
 
     def _register_output_smem(self, allocator, output):
-        pass
+        if cutlass.const_expr(output.exchange is not None):
+            allocator.add_resource(output.exchange)
 
     @property
     def static_register_cap(self) -> Optional[int]:
@@ -444,6 +446,7 @@ class _PrimsTSCandidateKernelBase:
             cfg.has_store_wg,
             cfg.publish_pipeline,
             load_sfk=cfg.uses_separate_scale_pipeline,
+            q_streams=cfg.epi_stream_q,
         )
         self.threads = self.task_warps.threads
 
@@ -478,14 +481,15 @@ class _PrimsTSCandidateKernelBase:
             weights: FP32 head weights ``[rows, num_heads]``.
             values: CANDIDATE: int64 ``[rows, capacity]`` packed candidates (FP32
                             score bits in the high word, request-local key index in
-                            the low word), segment s at ``s * segment_capacity``;
+                            the low word), fixed segments at ``s * segment_capacity``;
                             global publication instead uses eight header words
                             followed by a dense prefix of 8-byte records. Its
                             base and even row stride must be 16-byte aligned.
             block_table: int32 ``[batches, max_pages_per_request]``: physical page
                             of each request's logical page; contiguous KV: ``[batches,
                             1]``, the token offset of each request's first key (a
-                            multiple of 4).
+                            multiple of 4). The single-request banked raster needs
+                            no page lookup and takes per-tile payload boundaries here.
             index_counts: int32 ``[rows, 1 + num_count_segments]``: column
                             ``1 + s`` receives segment s's candidate count (CANDIDATE).
                             Global publication requires contiguous ``[rows, 2]``;
@@ -550,6 +554,23 @@ class _PrimsTSCandidateKernelBase:
                 "threshold dtype must be float32 for banked publication "
                 "or int32 FP32 bits for pooled publication"
             )
+        if cutlass.const_expr(cfg.epi_stream_q > 1):
+            if cutlass.const_expr(
+                schedule_meta is None
+                or cute.rank(schedule_meta.shape) != 2
+                or schedule_meta.shape[1] != 8
+                or schedule_meta.element_type != Int32
+                or cute.rank(block_table.shape) != 2
+                or block_table.shape[1] != cfg.num_count_segments + 1
+                or block_table.element_type != Int32
+                or values.element_type != cutlass.Int64
+                or values.layout.stride[1] != 1
+                or index_counts.element_type != Int32
+                or cute.rank(index_counts.shape) != 1
+            ):
+                raise TacticRejected(
+                    "two Q streams require the banked raster, segment boundaries and contiguous row totals"
+                )
         raster_columns = 8
         if cutlass.const_expr(cfg.next_n is not None and cfg.sched == "balanced"):
             tiles_per_request = (cfg.next_n + cfg.tile_q - 1) // cfg.tile_q
@@ -626,7 +647,7 @@ class _PrimsTSCandidateKernelBase:
         else:
             tma_q = ts_cuda.create_tensor_map_tiled_from_view(
                 q_view,
-                box_dims=(cfg.head_dim, cfg.padded_mma_n),
+                box_dims=(cfg.head_dim, cfg.instruction_n),
                 stride_order=(0, 1),
                 swizzle=ts_cuda.TensorMapSwizzle.s128b,
             )
@@ -643,7 +664,7 @@ class _PrimsTSCandidateKernelBase:
             )
             tma_kv = ts_cuda.create_tensor_map_tiled_from_view(
                 kv_rows,
-                box_dims=(cfg.head_dim, cfg.mma_m),
+                box_dims=(cfg.head_dim, cfg.kv_page_rows),
                 stride_order=(0, 1),
                 swizzle=ts_cuda.TensorMapSwizzle.s128b,
             )
@@ -661,7 +682,9 @@ class _PrimsTSCandidateKernelBase:
                 ),
             )
             tma_scale = ts_cuda.create_tensor_map_tiled_from_view(
-                scale_rows, box_dims=(cfg.mma_m, 1), stride_order=(0, 1)
+                scale_rows,
+                box_dims=(cfg.scale_page_rows, 1),
+                stride_order=(0, 1),
             )
         else:
             # Each page holds page_size key rows, then their FP32 scales; a
@@ -842,7 +865,9 @@ class _PrimsTSCandidateKernelBase:
         # K1 publishes this CTA's sample ranges when no METADATA schedule exists.
         inline_schedule = cutlass.const_expr(schedule_meta is None)
         cache_first_item = cutlass.const_expr(
-            cfg.sched == "balanced" or cfg.inline_balanced or inline_schedule
+            (cfg.sched == "balanced" and not cfg.banked_raster)
+            or cfg.inline_balanced
+            or inline_schedule
         )
         sampler_owns_bounds = cutlass.const_expr(isinstance(tile_meta, tuple))
         inline_shard_bounds = cutlass.const_expr(
@@ -860,8 +885,11 @@ class _PrimsTSCandidateKernelBase:
             # Output tasks acquire the sampler-owned row bounds.
             if cutlass.const_expr(cfg.pdl and wait_for_sampler_bounds):
                 wait_for_predecessor()
+        # Raster pieces publish even when clipped to zero stages. A second
+        # tile owner clearing these headers would race the piece owners.
         skip_empty_headers = cutlass.const_expr(
-            cfg.pdl and cfg.global_pooled and cfg.sched == "balanced"
+            cfg.banked_raster
+            or (cfg.pdl and cfg.global_pooled and cfg.sched == "balanced")
         )
         if cutlass.const_expr(not self.setup_before_dependency_wait):
             self._prepare_pdl_dependents(policy_values)
@@ -883,7 +911,7 @@ class _PrimsTSCandidateKernelBase:
         math_threads = WARP_SIZE * self.task_warps.math_warps
         # Each stream's accumulator/scale stage is read by its consumers:
         # one math warpgroup or all four (one row each).
-        stream_threads = 128 * cfg.epi_wg_q
+        stream_threads = 128 * cfg.epi_wg_q // cfg.epi_stream_q
         # TMA-async consumers release once per warp (CUTLASS default signaling).
         vmnk = (1, 1, 1, 1)
         q_cfg = PipelineConfig.create_tma_umma_pipeline_cfg(
@@ -1014,7 +1042,7 @@ class _PrimsTSCandidateKernelBase:
         accs = []
         scores = []
         for bank in cutlass.range_constexpr(cfg.accumulator_banks):
-            for stream in cutlass.range_constexpr(cfg.epi_wg_kv):
+            for stream in cutlass.range_constexpr(cfg.accumulator_streams):
                 acc_cfg = self._acc_pipeline_config(
                     single_thread_group, stream_threads, vmnk
                 )
@@ -1042,6 +1070,10 @@ class _PrimsTSCandidateKernelBase:
                 accs.append(
                     TmemAccResource(
                         cfg=cfg,
+                        q_stream=stream % cfg.epi_stream_q,
+                        uniform_weight=uniform_weight
+                        if cutlass.const_expr(cfg.banked_raster)
+                        else None,
                         sf_k=sf_k[-1],
                         pipeline_config=acc_cfg,
                         name=f"TmemAcc{bank}_{stream}",
@@ -1137,9 +1169,9 @@ class _PrimsTSCandidateKernelBase:
                 name="SmemBufferedOut",
             )
         stream_outputs = None
-        if cutlass.const_expr(cfg.epi_wg_kv > 1 and not cfg.has_store_wg):
+        if cutlass.const_expr(cfg.accumulator_streams > 1 and not cfg.has_store_wg):
             stream_outputs = [gmem_out]
-            for stream in cutlass.range_constexpr(1, cfg.epi_wg_kv):
+            for stream in cutlass.range_constexpr(1, cfg.accumulator_streams):
                 stream_outputs.append(
                     GmemThrowawayOutResource(
                         cfg=cfg,
@@ -1156,6 +1188,14 @@ class _PrimsTSCandidateKernelBase:
                         split_work_unit=split_work_unit,
                     )
                 )
+
+        if cutlass.const_expr(cfg.banked_raster):
+            for stream in cutlass.range_constexpr(cfg.epi_stream_q):
+                stream_outputs[stream].exchange = SmemScoreTransposeResource(
+                    cfg, name=f"Transpose{stream}"
+                )
+                stream_outputs[stream].raster = schedule_meta
+                stream_outputs[stream].segment_offsets = block_table
 
         qw_fork = None
         if cutlass.const_expr(not cfg.split_qw_pipelines):
@@ -1174,7 +1214,11 @@ class _PrimsTSCandidateKernelBase:
                 ),
             )
         smem_allocator = SmemAllocator()
-        self._register_output_smem(smem_allocator, gmem_out)
+        if cutlass.const_expr(cfg.banked_raster):
+            for output in stream_outputs:
+                self._register_output_smem(smem_allocator, output)
+        else:
+            self._register_output_smem(smem_allocator, gmem_out)
         if cutlass.const_expr(buffered_out is not None):
             smem_allocator.add_resource(buffered_out)
         if cutlass.const_expr(cfg.publish_pipeline):

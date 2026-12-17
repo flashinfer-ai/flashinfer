@@ -92,6 +92,9 @@ def select_prefill_candidate(engine, choice):
     engine.stages = stages
     engine.candidate_split_kv = choice.split_kv
     engine.glm_kv_parts = choice.selector_kv_parts
+    if hasattr(engine, "_default_candidates"):
+        engine.candidates = dict(stages)["K3"].arguments.args[0]
+        engine.candidate_banks = choice.raw_segments
     engine._candidate_plan = choice
     engine.tactic = engine._table_candidate_indices[choice]
     if hasattr(engine, "_candidate_configs"):
@@ -261,8 +264,14 @@ def build_prefill_candidate(
     arch = attn_score_arch(torch.cuda.get_device_capability(q.device))
     if arch is None:
         raise ValueError("PrimsTS candidate requires an SM10x device")
-    # Eight selector header words precede the banks.
-    capacity = engine.candidates.shape[1] - 8
+    raster = resolved_config is not None and resolved_config.banked_raster
+    values = getattr(engine, "_default_candidates", engine.candidates)
+    if raster:
+        capacity = prefill_binding.raster_capacity(resolved_config, engine.top_k)
+        width = capacity + resolved_config.candidate_header_words
+        values = engine._candidate_arena[: m * width].view(m, width)
+    else:
+        capacity = values.shape[1] - 8
     if resolved_config is None:
         kernel = prefill_candidate_kernel(
             heads,
@@ -301,10 +310,10 @@ def build_prefill_candidate(
     cfg = engine._candidate_config = kernel.cfg
     buffers = cfg.candidate_buffers(m, capacity)
     if cfg.banked_candidates:
-        values, counts, thresholds = engine.candidates, engine.counts, engine.thresholds
+        counts, thresholds = engine.counts, engine.thresholds
     else:
         # Segmented records follow the selector's eight header words.
-        values = engine.candidates[:, 8:]
+        values = values[:, 8:]
         counts = torch.empty(buffers.counts, dtype=torch.int32, device=q.device)
         thresholds = engine.thresholds.view(torch.int32)
         k_scale = k_scale.view(1, -1)
@@ -313,10 +322,10 @@ def build_prefill_candidate(
         q.view(torch.uint8).reshape(-1, cfg.head_dim, 1),
         weights,
         values,
-        starts,
+        engine._candidate_offsets if raster else starts,
         counts,
         ends if score_ends is None else score_ends,
-        starts,
+        engine._candidate_raster if raster else starts,
         starts,
         thresholds,
         k_scale,

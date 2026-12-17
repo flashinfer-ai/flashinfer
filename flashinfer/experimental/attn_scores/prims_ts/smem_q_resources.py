@@ -142,5 +142,17 @@ class SmemQResource(MemoryResource):
                         ),
                         stage_info.barrier,
                     )
+        elif cutlass.const_expr(self.cfg.epi_stream_q > 1):
+            cfg = self.cfg
+            stage = self._stage(stage_info)
+            if prims.elect_sync():
+                for i in cutlass.range_constexpr(cfg.mma_n // cfg.instruction_n):
+                    col = i * cfg.instruction_n
+                    prims.cp_async_bulk_tensor_shared_cta_global(
+                        stage.data_ptr(col * cfg.head_dim),
+                        self.tma_desc,
+                        (Int32(0), query_start * cfg.num_heads + col),
+                        stage_info.barrier,
+                    )
         else:
             self._tma(stage_info, (Int32(0), query_start * Int32(self.cfg.num_heads)))
