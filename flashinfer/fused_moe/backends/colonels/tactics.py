@@ -5,6 +5,8 @@ from .catalog import (
     FUSED_MOE_VARIANTS,
     GEMV_UP_TILES,
     GEMV_DOWN_TILES,
+    SM90_GEMM_STAGES,
+    _sm90_gemm_fits,
     get_fused_moe_configs,
     kernel_config_permutations,
     supports_shape,
@@ -99,7 +101,7 @@ class ColonelsTactic:
             )
         )
 
-    def compilation_parameters(self):
+    def compilation_parameters(self, *, gated=True):
         if self.variant == "bf16_gemv":
             return (
                 ("UP_TILES", GEMV_UP_TILES),
@@ -117,7 +119,20 @@ class ColonelsTactic:
             EPILOGUE_WARPS=self.epilogue_warps,
         )
         if not self.variant.startswith("bf16_sm100"):
-            values["STAGES"] = self.stages
+            config = self.kernel_config()
+            # Direct launches can request a depth outside the tuning catalogue.
+            depths = (
+                SM90_GEMM_STAGES if self.stages in SM90_GEMM_STAGES else (self.stages,)
+            )
+            values["STAGES"] = tuple(
+                depth
+                for depth in depths
+                if _sm90_gemm_fits(
+                    {**config, "stages": depth},
+                    fp8=self.variant.startswith("w8a8"),
+                    gated=gated,
+                )
+            )
         return tuple(sorted(values.items()))
 
 

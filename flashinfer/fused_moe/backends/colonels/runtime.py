@@ -48,7 +48,10 @@ def precompile_kernels(tactics, activation, arch):
     specs = {}
     for tactic in tactics:
         spec = gen_colonels_module(
-            tactic.variant, tactic.compilation_parameters(), activation, arch
+            tactic.variant,
+            tactic.compilation_parameters(gated=activation == 0),
+            activation,
+            arch,
         )
         if not spec.is_aot:
             specs[spec.name] = spec
@@ -78,7 +81,10 @@ def load_kernel(tactic, activation, arch):
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError("Warm the Colonels tactic before CUDA graph capture")
     return _load_module(
-        tactic.variant, tactic.compilation_parameters(), activation, arch
+        tactic.variant,
+        tactic.compilation_parameters(gated=activation == 0),
+        activation,
+        arch,
     )
 
 

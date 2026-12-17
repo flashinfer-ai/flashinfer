@@ -19,6 +19,7 @@ FUSED_MOE_VARIANTS = (
 
 GEMV_MAX_BATCH_SIZE = 16
 SM90_MAX_SMEM = 227 * 1024
+SM90_GEMM_STAGES = (2, 3, 4, 5)
 
 # The two projections are compiled independently and paired at launch.
 GEMV_UP_TILES = (
@@ -176,8 +177,8 @@ def kernel_config_permutations(
         tiles = [(32, 8), (64, 8)] if persistent else [(32, 8), (64, 8), (64, 4)]
         block_ms = tuple(range(16, 129, 16) if persistent else range(8, 129, 8))
 
-    min_stages = 1 if sm100 else 2
-    max_stages = {8: 6, 256: 7} if sm100 else {}
+    default_stages = range(1, 6) if sm100 else SM90_GEMM_STAGES
+    stages_by_m = {8: range(1, 7), 256: range(1, 8)} if sm100 else {}
     configs: list[KernelArgs] = [
         {
             "block_m": bm,
@@ -188,11 +189,7 @@ def kernel_config_permutations(
         for (bn, wn), bm in product(tiles, block_ms)
         # On Hopper, keep the eight-warp 256-column tile for larger blocks.
         if sm100 or wn != 4 or bm <= 32
-        for stages in (
-            range(min_stages, max_stages.get(bm, 5) + 1)
-            if include_stages
-            else (min_stages,)
-        )
+        for stages in (stages_by_m.get(bm, default_stages) if include_stages else (1,))
     ]
     if kernel == "w8a8_persistent" or sm100:
         configs = [

@@ -5,6 +5,18 @@
 using tvm::ffi::Optional;
 using tvm::ffi::TensorView;
 
+{% if arch == 90 and variant != 'bf16_gemv' %}
+template <typename Launch>
+bool dispatch_stages(int stages, Launch launch) {
+  switch (stages) {
+    {% for depth in config.STAGES %}
+    case {{ depth }}: return launch.template operator()<{{ depth }}>();
+    {% endfor %}
+    default: return false;
+  }
+}
+{% endif %}
+
 bool run(TensorView input, TensorView w1, TensorView w2_tensor,
          TensorView sorted, TensorView experts, TensorView padded_count,
          TensorView weights, TensorView output,

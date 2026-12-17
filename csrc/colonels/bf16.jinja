@@ -1,10 +1,11 @@
 #include "flashinfer/colonels/fused_moe_bf16_up_down_acc.cuh"
 {% include "binding.jinja" %}
-launch_fused_moe_kernel_up_down_acc<
+dispatch_stages(stages, [&]<int STAGES>() {
+  return launch_fused_moe_kernel_up_down_acc<
         {{ config.BM }},
         {{ config.BN }},
         {{ config.WN }},
-        {{ config.STAGES }},
+        STAGES,
         moe_activation::Kind::{{ config.ACTIVATION }}
     >(
         x,
@@ -27,5 +28,6 @@ launch_fused_moe_kernel_up_down_acc<
         enable_pdl,
         stream
     );
+});
 }
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(run, run);
