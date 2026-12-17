@@ -276,6 +276,11 @@ class Rules(schedule.Rules):
     # the shared memory a CTA can use (the wide down pairs fill it)
     max_cta_smem = SM107_CTA_SMEM
 
+    def bm32_rpe(self):
+        """Short batches' block_m 32 up to 22 routes per expert at M <= 1024 (SM100's BM32_RPE is not measured on
+        sm_107a)."""
+        return 22
+
     def gate_up_w256(self):
         """The gate/up's CTA pairs stay token-major (with the K-128 MMAs; the weight-major pairs of SM100 are not
         measured on sm_107a)."""
