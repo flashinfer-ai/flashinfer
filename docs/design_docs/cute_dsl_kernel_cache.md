@@ -252,18 +252,20 @@ CuTe-DSL disk cache also disables precompilation.
 the workers finish or time out, the cache lock is released and missing artifacts
 are compiled on demand. Set it to 0 to disable the timeout.
 
-`FLASHINFER_MM_MXFP8_CUTE_DSL_MAX_TACTICS=0` preserves the full search and its
-order. Positive values opt into the FP4 analytical ranking for persistent
-tactics, while retaining every eligible split-K tactic. The budget must fit
-those split-K tactics plus at least one persistent candidate. The runner
-reports its budget, including 0, through `get_tactic_cache_key()`, so changing
-it retunes entries tuned under a different budget instead of reusing their
-winners. Entries tuned before the budget was reported are retuned once when
-tuning is next enabled; serving from them is unchanged. This ranking
-needs MXFP8 workload validation before becoming a default: a startup reduction
-alone does not establish steady-state performance parity. The newer warp
-split-K runner and SM12x paths are outside this change; the SM107 low-M runner
-(M <= 32) applies the budget.
+`FLASHINFER_MM_MXFP8_CUTE_DSL_MAX_TACTICS` caps the candidates profiled per M
+bucket; the default is 12 and 0 restores the full search and its order. The
+shortlist keeps every eligible split-K tactic and ranks the persistent tactics
+by (tile, swap_ab) group with a per-tile wave-cost model
+(`_MM_MXFP8_TILE_WAVE_COST`, fitted on a B300 sweep of every tactic), adding
+each group's preferred cluster shapes, and the prefetch variants at K >= 8192.
+Up to M = 32 the narrowest swap-AB tiles covering M come first. The budget must
+fit the split-K tactics plus at least one persistent candidate. The runner
+reports its budget through `get_tactic_cache_key()`, so changing it retunes
+entries tuned under a different budget instead of reusing their winners.
+Entries tuned before the budget was reported are retuned once when tuning is
+next enabled; serving from them is unchanged. The newer warp split-K runner and
+SM12x paths are outside this change; the SM107 low-M runner (M <= 32) applies
+the budget.
 
 Use the following regression harness with a **new** output directory:
 
@@ -286,9 +288,9 @@ profiles/tactics, compilation versus profiling time, rank waits, and correctness
 ## 6. Limitations and future work
 
 - **Adoption**: persistent caching is wired into CuTe-DSL call sites including nvfp4 quantization, FP4 and SM100 MXFP8 GEMM, top-k, and SM12x MoE. The SM90 BF16/FP16 fused MoE uses direct `cute.compile` calls with module-local process caches instead. Other persistent-cache call sites should follow the pattern here: wrap the existing `cute.compile` call in a closure and name the specialization. The kernel name is the **sole per-kernel cache key** (`meta.json` guards only module-wide facts), so a name function must encode every codegen parameter — new adopters should replicate the naming tests in `tests/jit/test_cute_dsl_cache.py` (signature coverage of the kernel getters + per-argument perturbation) for their own name functions.
-- **No `JitSpecRegistry` / AOT integration**: the registry now *accepts* any `JitSpec` backend, but cute-dsl kernels do not register themselves yet (only `gen_jit_spec()` registers), so they are invisible to the `flashinfer` CLI's module listing and to `flashinfer aot` / `flashinfer-jit-cache` packaging. (`FLASHINFER_DISABLE_JIT` *is* honored — it comes free from the shared `build_and_load()` template method.) AOT support would additionally require the spec to become declarative data (a factory reference + parameters) instead of a compile closure, so specs can be enumerated and prebuilt offline; then prebuild the module directories or link them into `.so`s (see 3.1).
-- The WY HMMA kernels pass the target used by their compile options as `target_arch` and include CuTe-DSL's compiler environment key in the artifact name. When JIT is enabled, they compile in process when an override may change the target or export format, when CuTe-DSL requests diagnostic output or disables its JIT cache, or when the disk cache cannot be accessed before compilation. With `FLASHINFER_DISABLE_JIT` set, `CUTE_DSL_NO_CACHE=1` alone permits lookup of a matching FlashInfer disk artifact. ReplaySSM's UMMA backends use their process-local caches.
-- In a mixed-architecture process, `target_arch` controls artifact identity. Compilation and loading still require a target supported by the process's CuTe-DSL runtime.
-- Without `target_arch`, the cache still derives its architecture from `CUTE_DSL_ARCH` or the current CUDA device, even when a caller sets `GPUArch` at compile time (for example, KDA SM120 prefill).
+- **No `JitSpecRegistry` / AOT integration**: the registry now *accepts* any `JitSpec` backend, but cute-dsl kernels do not register themselves yet (only `gen_jit_spec()` registers), so they are invisible to the `flashinfer` CLI's module listing and to `flashinfer aot` / `flashinfer-jit-cache` packaging. (`FLASHINFER_DISABLE_JIT` *is* honored — it comes free from the shared `build_and_load()` template method. Consequently, on a cold cache with the flag set, the linear-attention kernels that compiled in process before they were persisted (KDA decode and prefill, GDN replay-MTP, GDN WY HMMA, Mamba SSD) raise `MissingJITCacheError`; an AOT-only deployment needs a warmed cache directory until CuTe-DSL artifacts ship in `flashinfer-jit-cache`.) AOT support would additionally require the spec to become declarative data (a factory reference + parameters) instead of a compile closure, so specs can be enumerated and prebuilt offline; then prebuild the module directories or link them into `.so`s (see 3.1).
+- **GDN WY HMMA keying and fallbacks**: the WY HMMA kernels pass the target used by their compile options as `target_arch` and include CuTe-DSL's compiler environment key in the artifact name. When JIT is enabled, they compile in process when an override may change the target or export format, when CuTe-DSL requests diagnostic output or disables its JIT cache, or when the disk cache cannot be accessed before compilation. With `FLASHINFER_DISABLE_JIT` set, `CUTE_DSL_NO_CACHE=1` alone permits lookup of a matching FlashInfer disk artifact.
+- **Cross-compile keying**: without `target_arch`, the arch key mirrors `CUTE_DSL_ARCH`-else-device, so a per-compile `gpu_arch` override passed through `cute.compile` options would not be reflected.
+- **Single-target-arch assumption (heterogeneous multi-GPU)**: without `target_arch`, the cache key records what `cute.compile` actually compiles for — the DSL's resolved target (`CUTE_DSL_ARCH`, else the *current* device). With `target_arch`, artifact identity follows the explicit target, though compilation and loading still require a target supported by the process's CuTe-DSL runtime. The in-process `@functools.cache` level has the same current-device assumption today, so the disk cache does not regress multi-GPU behavior.
 - **Module-granular wipes**: a single source edit recompiles every cached specialization of that module on next use. Acceptable for development (matches nvcc behavior); irrelevant for deployments with immutable packages.
 - **Portable prebuilt CuTe-DSL artifacts**: the current source hash includes absolute file paths. Shipping these kernels in `flashinfer-jit-cache` needs a portable source identity, compiler/architecture compatibility checks, and a loader for packaged artifacts; copying objects from a developer's writable cache is insufficient.

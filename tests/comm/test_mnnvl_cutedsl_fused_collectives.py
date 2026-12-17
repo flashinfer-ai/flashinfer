@@ -11,8 +11,6 @@ larger previous call and the Lamport stage rotation are both exercised.
 """
 
 import os
-import socket
-from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -39,6 +37,11 @@ from flashinfer.comm.mnnvl_cutedsl_moe_finalize import (
 from flashinfer.norm import (
     gated_residual_next_rmsnorm,
     supports_gated_residual_next_rmsnorm,
+)
+from tests.comm.test_helpers.distributed import (
+    connect_launcher_store,
+    file_rendezvous,
+    gpu_cases,
 )
 
 MAX_TOKENS = 64
@@ -68,23 +71,10 @@ FINALIZE_EXTRA_ROWS = 5
 FINALIZE_EPS = 1e-6
 
 
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("", 0))
-        return sock.getsockname()[1]
-
-
-def _init_group(local_rank: int, master_port: int | None, world_size: int) -> None:
+def _init_group(local_rank: int, init_method: str | None, world_size: int) -> None:
     torch.cuda.set_device(local_rank)
-    if master_port is None:
-        store = dist.TCPStore(
-            os.environ["MASTER_ADDR"],
-            int(os.environ["MASTER_PORT"]),
-            world_size,
-            False,
-            timeout=timedelta(seconds=180),
-        )
-        store = dist.PrefixStore(os.environ["FLASHINFER_MNNVL_FUSED_TEST_CASE"], store)
+    if init_method is None:
+        store = connect_launcher_store(os.environ["FLASHINFER_MNNVL_FUSED_TEST_CASE"])
         dist.init_process_group(
             "nccl", store=store, rank=int(os.environ["RANK"]), world_size=world_size
         )
@@ -93,7 +83,7 @@ def _init_group(local_rank: int, master_port: int | None, world_size: int) -> No
             "nccl",
             rank=local_rank,
             world_size=world_size,
-            init_method=f"tcp://127.0.0.1:{master_port}",
+            init_method=init_method,
         )
 
 
@@ -131,7 +121,8 @@ def _launch(worker, world_size: int, *args) -> None:
         return
     if torch.cuda.device_count() < world_size:
         pytest.skip(f"{world_size} GPUs are required")
-    mp.spawn(worker, args=(_free_port(), world_size, *args), nprocs=world_size)
+    with file_rendezvous() as init_method:
+        mp.spawn(worker, args=(init_method, world_size, *args), nprocs=world_size)
 
 
 def _shared_generator(seed: int) -> torch.Generator:
@@ -164,11 +155,11 @@ def _dual_norm_reference(branch, residual, alpha, beta, next_weight, post_weight
 
 def _dual_norm_worker(
     local_rank: int,
-    master_port: int | None,
+    init_method: str | None,
     world_size: int,
     with_post_weight: bool,
 ) -> None:
-    _init_group(local_rank, master_port, world_size)
+    _init_group(local_rank, init_method, world_size)
     rank = dist.get_rank()
     hidden = DUAL_NORM_HIDDEN
     shard_width = hidden // world_size
@@ -252,7 +243,7 @@ def _dual_norm_worker(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
-@pytest.mark.parametrize("world_size", [2, 4, 8])
+@pytest.mark.parametrize("world_size", gpu_cases([2, 4, 8]))
 @pytest.mark.parametrize("with_post_weight", [False, True])
 def test_all_gather_gated_residual_next_rmsnorm_accuracy(
     world_size: int, with_post_weight: bool
@@ -280,12 +271,12 @@ def _dequantize_nvfp4(
 
 def _norm_quant_worker(
     local_rank: int,
-    master_port: int | None,
+    init_method: str | None,
     world_size: int,
     hidden: int,
     gain_center: float,
 ) -> None:
-    _init_group(local_rank, master_port, world_size)
+    _init_group(local_rank, init_method, world_size)
     rank = dist.get_rank()
     shard_width = hidden // world_size
     columns = slice(rank * shard_width, (rank + 1) * shard_width)
@@ -357,7 +348,7 @@ def _norm_quant_worker(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
-@pytest.mark.parametrize("world_size", [2, 4, 8])
+@pytest.mark.parametrize("world_size", gpu_cases([2, 4, 8]))
 @pytest.mark.parametrize("hidden", [4096, 8192])
 @pytest.mark.parametrize("gain_center", [0.0, 1.0])
 def test_all_gather_rmsnorm_fp4_quantize_accuracy(
@@ -390,7 +381,7 @@ def _signed_zero_rows(m: int, hidden: int, step: int) -> torch.Tensor:
 
 def _push_plane_worker(
     local_rank: int,
-    master_port: int | None,
+    init_method: str | None,
     world_size: int,
     hidden: int,
     graph: bool,
@@ -401,7 +392,7 @@ def _push_plane_worker(
     The second user is another call of the op (3 tokens), so the number of
     calls per sequence is odd and the graph replays start on either phase.
     """
-    _init_group(local_rank, master_port, world_size)
+    _init_group(local_rank, init_method, world_size)
     rank = dist.get_rank()
     group = dist.group.WORLD
     device = torch.device("cuda", local_rank)
@@ -534,7 +525,7 @@ def _push_plane_worker(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
-@pytest.mark.parametrize("world_size", [2, 4, 8])
+@pytest.mark.parametrize("world_size", gpu_cases([2, 4, 8]))
 @pytest.mark.parametrize("hidden", [4096, 8192])
 @pytest.mark.parametrize("graph", [False, True])
 @pytest.mark.parametrize("atom_bytes", [2, 4])
@@ -570,14 +561,14 @@ def _peer_store_gemm(m: int, n: int, k: int):
 
 def _gemm_push_worker(
     local_rank: int,
-    master_port: int | None,
+    init_method: str | None,
     world_size: int,
     graph: bool,
 ) -> None:
     """A peer-store GEMM pushes the shards, ``all_gather_rmsnorm_fp4_quantize(None, ...)``
     consumes them; bitwise equal to ``all_gather_rmsnorm_fp4_quantize`` of the
     same GEMM output. The two paths alternate on one plane (4-byte atoms)."""
-    _init_group(local_rank, master_port, world_size)
+    _init_group(local_rank, init_method, world_size)
     rank = dist.get_rank()
     group = dist.group.WORLD
     device = torch.device("cuda", local_rank)
@@ -695,7 +686,7 @@ def _gemm_push_worker(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
-@pytest.mark.parametrize("world_size", [2, 4, 8])
+@pytest.mark.parametrize("world_size", gpu_cases([2, 4, 8]))
 @pytest.mark.parametrize("graph", [False, True])
 def test_all_gather_rmsnorm_fp4_quantize_gemm_push(
     world_size: int, graph: bool
@@ -849,12 +840,12 @@ def _finalize_partial(
 
 def _finalize_worker(
     local_rank: int,
-    master_port: int | None,
+    init_method: str | None,
     world_size: int,
     routing_fp32: bool,
     weight_before_norm: bool,
 ) -> None:
-    _init_group(local_rank, master_port, world_size)
+    _init_group(local_rank, init_method, world_size)
     rank = dist.get_rank()
     gain_center = 1.0
     workspace = MNNVLCuteDSLMoEFinalizeAllReduceWorkspace(
@@ -942,7 +933,7 @@ def _finalize_worker(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
-@pytest.mark.parametrize("world_size", [2, 4, 8])
+@pytest.mark.parametrize("world_size", gpu_cases([2, 4, 8]))
 @pytest.mark.parametrize("routing_fp32", [False, True])
 @pytest.mark.parametrize("weight_before_norm", [False, True])
 def test_moe_finalize_rmsnorm_allreduce_accuracy(

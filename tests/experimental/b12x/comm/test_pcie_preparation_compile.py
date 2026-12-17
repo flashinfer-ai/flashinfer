@@ -1,9 +1,9 @@
 """PCIe owner plans retain compiler identities without connecting peer GPUs."""
 
-import pytest
-import torch
 from unittest.mock import Mock
 
+import pytest
+import torch
 from b12x._lib.compile_plan import (
     compiled_program_available,
     load_programs,

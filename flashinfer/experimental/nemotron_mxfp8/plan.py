@@ -40,7 +40,7 @@ def _cute(tensor, alignment=16, static=False):
 
 @dataclass(frozen=True)
 class PackedWeights:
-    """Immutable layout descriptor; tensors must remain unchanged while plans live."""
+    """Stable packed buffers. Use refit_nemotron_mxfp8_weights to update them."""
 
     fc1: torch.Tensor
     fc1_scale: torch.Tensor
@@ -89,6 +89,19 @@ def pack_weights(fc1, fc1_scale, fc2, fc2_scale):
         fc2.transpose(1, 2).contiguous(),
         scales(fc2_scale),
     )
+
+
+@torch.inference_mode()
+def refit_weights(weights, fc1, fc1_scale, fc2, fc2_scale):
+    """Pack the replacement before writing to the live buffers."""
+    if (
+        fc1.device != weights.fc1.device
+        or fc1.transpose(1, 2).shape != weights.fc1.shape
+    ):
+        raise ValueError("Refit requires the original device and expert shape")
+    updated = pack_weights(fc1, fc1_scale, fc2, fc2_scale)
+    for name in ("fc1", "fc1_scale", "fc2", "fc2_scale"):
+        getattr(weights, name).copy_(getattr(updated, name))
 
 
 class LocalExpertPlan:

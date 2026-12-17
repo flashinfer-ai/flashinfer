@@ -387,6 +387,22 @@ class Sm90MegaMoEBf16Kernel(WholeTokenReturnMixin, RankFoldMixin, Sm90SwigluBf16
             rank_source_stripe_rows < 0 or rank_dedup != "dispatch" or deterministic or generate_c
         ):
             raise ValueError("Source striping requires non-deterministic inference with dispatch-only dedup")
+
+        # Single-node BF16 inference pull protocol (verified bit-exact):
+        # single-barrier tail, skip empty experts, live count push.
+        if (
+            self.world_size > 1
+            and not self.rank_dedup
+            and not self.generate_c
+            and not self.deterministic
+            and not self.fc2_in_kernel_topk_reduce
+        ):
+            tc = self.token_comm
+            tc.single_barrier_tail = True
+            tc.pull_skip_empty_experts = True
+            tc.push_live_counts = True
+            self._sched_group_shortcut = True
+            self._bf16_fc2_row_store = True
         if self.rank_dedup:
             if self.num_topk > 32 or self.world_size > 32:
                 raise ValueError("rank dedup requires topk and EP <= 32")

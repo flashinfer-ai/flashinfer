@@ -1201,6 +1201,7 @@ def test_prefill_warmup_custom_rows_cover_slabs_and_rungs():
         assert _host.prefill_ready(r, top_k, n // 2 + 1, width=n)
 
 
+@pytest.mark.gpu_resources(count=2)
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two CUDA devices")
 def test_prefill_absolute_indices_on_non_current_device():
     """logits on a device that is not the current one: the host re-enters

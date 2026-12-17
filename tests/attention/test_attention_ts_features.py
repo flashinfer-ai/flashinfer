@@ -78,6 +78,25 @@ print(compile_cache_key((128, WorkStage.Loop, None, True), '--opt-level 3'))
     assert keys[0] != "None"
 
 
+def test_context_compile_key_distinguishes_k_storage():
+    from flashinfer.attention.prims_ts.variants.context.geometry import (
+        ContextPlanDtypes,
+    )
+
+    fp8 = torch.float8_e4m3fn
+    mixed = ContextPlanDtypes(torch.bfloat16, fp8, fp8)
+    keys = [
+        compile_cache_key(spec, "")
+        for spec in (
+            mixed,
+            replace(mixed, k_dtype=torch.bfloat16),
+            replace(mixed, qk_dtype=fp8),
+        )
+    ]
+    assert None not in keys
+    assert len(set(keys)) == len(keys)
+
+
 def test_enum_identity_does_not_alias_an_integer():
     class Mode(enum.IntEnum):
         FIRST = 1
