@@ -1052,7 +1052,13 @@ The shared FFN uses MXFP8 on both GEMMs and contributes one BF16 row per
 live input token to the regular output reduction. BF16 hidden states can
 feed both branches. With prequantized routed activations in a different
 format, supply BF16 `MoEEpTensors.shared_hidden_states` or matching
-MXFP8 data with row-major E8M0 `shared_scales`.
+MXFP8 data with row-major E8M0 `shared_scales`. The shared FFN applies the
+routed `gate_up_clamp`.
+
+`knobs="auto"` and `tune_workspace()` keep the shared expert in every
+candidate, and a workspace created from the returned variant and knobs runs
+it. Workspaces in a `create_workspace_group()` share scratch and keep their
+own shared input and output buffers.
 
 Fusion is opt-in and requires one NVLink domain, default SwiGLU constants,
 separate BF16 reduction, and 128-aligned hidden and shared intermediate
