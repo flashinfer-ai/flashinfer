@@ -351,6 +351,12 @@ class AttnScoreTactic:
         explicit experiments.
         """
         self.validate_tuning_fields()
+        if cfg.banked_raster and (
+            self.skip_popc is not None or self.kv_per_work_item is not None
+        ):
+            raise TacticRejected(
+                "banked raster does not use skip_popc or kv_per_work_item"
+            )
         changes = {
             name: value
             for name in sorted(cfg.TACTIC_FIELDS)
@@ -504,8 +510,8 @@ class CandidatePlan:
     query_columns: Optional[int] = None
     # Optional PrimsTS sampler paired with this publication plan.
     sampler: Optional["SamplerTactic"] = None
-    # Physical KV slices; the selector supports one or two logical slices.
-    split_kv: int
+    # Physical KV slices, or "auto" for a banked raster with private piece cursors.
+    split_kv: Union[int, str]
     # Resolved launch quantum for this execution and publication geometry.
     kv_per_work_item: Optional[int] = None
     # Scheduling overrides within this plan's publication contract.
@@ -514,6 +520,15 @@ class CandidatePlan:
     def __post_init__(self):
         if self.tactic.epi_wg_kv is not None:
             raise TacticRejected("candidate stream topology belongs to the plan")
+        if self.split_kv == "auto":
+            if (
+                self.publication != "banked"
+                or self.query_columns is not None
+                or self.epi_wg_kv != 1
+                or self.tactic.sched_mode != "balanced"
+            ):
+                raise TacticRejected("automatic splits require a banked raster")
+            return
         if type(self.split_kv) is not int or type(self.epi_wg_kv) is not int:
             raise TacticRejected("candidate splits and streams must be integers")
         if self.publication == "pooled":
@@ -552,6 +567,8 @@ class CandidatePlan:
 
     @property
     def partitions(self):
+        if self.split_kv == "auto":
+            return 4 * AttnScoreConfig.raster_kv_parts()
         return (
             self.split_kv * self.epi_wg_kv * (4 if self.publication == "banked" else 1)
         )

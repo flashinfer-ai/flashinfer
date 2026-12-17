@@ -32,7 +32,7 @@ from cutlass.experimental.task_scheduling.resources import (
 )
 
 from .attn_score_config import AttnScoreConfig
-from .attn_score_utils import _smem_stage
+from .attn_score_utils import _raster_stripe, _smem_stage
 from .ts_cluster import RuntimeClusterPipelineMixin
 
 
@@ -171,7 +171,16 @@ class SmemKResource(RuntimeClusterPipelineMixin, MemoryResource):
     def load_kv(
         self, stage_info: StageInfo, *, page, block: Constexpr[int] = 0
     ) -> None:
-        if cutlass.const_expr(self.cfg.contiguous_kv):
+        if cutlass.const_expr(self.cfg.banked_raster):
+            if prims.elect_sync():
+                for stripe in cutlass.range_constexpr(4):
+                    prims.cp_async_bulk_tensor_shared_cta_global(
+                        self._box(stage_info, stripe),
+                        self.tma_desc,
+                        (Int32(0), _raster_stripe(stage_info, stripe)),
+                        stage_info.barrier,
+                    )
+        elif cutlass.const_expr(self.cfg.contiguous_kv):
             self._load_block(stage_info, (page,), 0, block)
         elif cutlass.const_expr(self.cfg.pages_per_block > 1):
             self._load_block(stage_info, page, 0, block)

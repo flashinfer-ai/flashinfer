@@ -71,6 +71,8 @@ class SmemWResource(MemoryResource):
 
     # Shared-memory allocation backing the head-weight stage ring.
     _alloc: Constexpr[Optional[SmemAllocation]] = None
+    # Warp-wide unit-weight predicate for the current query slice.
+    all_unit: Constexpr[TaskLocalVariable] = TaskLocalVariable.uninitialized()
     # Compile-time scorer topology.
     cfg: Constexpr[AttnScoreConfig] = None
     # Bytes occupied by one shared-memory head-weight stage.
@@ -95,6 +97,9 @@ class SmemWResource(MemoryResource):
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
+        self.all_unit = TaskLocalVariable(
+            dtype=cutlass.Boolean, default=cutlass.Boolean(False)
+        )
         self.cfg = cfg
         self.tma_desc = tma_desc
         self.prove_weight_uniform = prove_weight_uniform
@@ -158,6 +163,25 @@ class SmemWResource(MemoryResource):
         if cutlass.const_expr(self.cfg.epi_wg_q > 1):
             address += _epi_wg_q(self.cfg) * Int32(self.cfg.cols_per_epi_wg * 4)
         return address
+
+    @consumer_work(returns=(all_unit,))
+    @cute.jit
+    def checked_unit(self, stage_info: StageInfo):
+        if cutlass.const_expr(self.cfg.uniform_query_weight):
+            return cutlass.Boolean(False)
+        stage = self._stage(stage_info, Float32)
+        offset = (
+            _epi_wg_q(self.cfg) * self.cfg.cols_per_epi_wg + cute.arch.lane_idx() * 4
+        )
+        # An empty piece skips the drain's proxy fence before TMA reuses W.
+        unit = cutlass.Boolean(False)
+        if stage_info.work_tile.tile_idx[1] < stage_info.work_tile.tile_idx[2]:
+            values = prims.load_ext(stage.data_ptr(offset), dtype=Float32, count=4)
+            ok = cutlass.Boolean(True)
+            for h in cutlass.range_constexpr(4):
+                ok = ok & (fp32_to_i32_bits(values[h]) == Int32(0x3F800000))
+            unit = cute.arch.vote_ballot_sync(ok) == cutlass.Uint32(0xFFFFFFFF)
+        return unit
 
     @cute.jit
     def _weight(self, stage, index):

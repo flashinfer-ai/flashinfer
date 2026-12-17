@@ -41,6 +41,7 @@ from .attn_score_plans import (
     resolve_decode_offer,
     resolve_decode_plan,
 )
+from .attn_score_prefill_binding import raster_capacity
 from .attn_score_shortlists import (
     ShortlistKey,
     _shortlists,
@@ -248,6 +249,8 @@ def _prefill(target, workload, index):
     )
     resolved = resolve_prefill_plan(binding, index=index)
     plan, cfg, capacity = resolved.plan, resolved.k2, binding.capacity
+    if cfg.banked_raster:
+        capacity = raster_capacity(cfg, workload.top_k)
     static_plan = dataclasses.replace(
         plan,
         kv_per_work_item=None,

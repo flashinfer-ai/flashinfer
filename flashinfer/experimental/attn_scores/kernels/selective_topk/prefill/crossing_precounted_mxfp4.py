@@ -34,7 +34,7 @@ from .decode_queue_recovery import (
     enqueue_request,
     request_recovery_arguments,
 )
-from .bank_local_index import bank_index, emit_selected_scores, scored_output_layout, selection_index
+from .bank_local_index import bank_index, bank_start, emit_selected_scores, scored_output_layout, selection_index
 import cutlass
 import cutlass.cute as cute
 from cutlass.cute.nvgpu import cpasync
@@ -103,6 +103,8 @@ class Crossing:
         with_scores=False,
         pooled_segments=0,
         recover_failed_row=False,
+        header_slots=8,
+        raster_tile=0,
     ):
         self.with_scores = with_scores
         self.bank_local = bool(bank_local)
@@ -146,7 +148,9 @@ class Crossing:
         self.minblocks = (1536 if compact and not wide_cache else 2048) // self.threads
         self.early_metadata = compact and precounted and not wide_cache
         # Give each pooled prefix the cooperative lanes and cache of its cursor segment.
-        self.banks = pooled_segments or 8
+        self.header_slots = header_slots
+        self.raster_tile = raster_tile
+        self.banks = pooled_segments or header_slots
         self.bank_threads = self.threads // self.banks
         self.cache_items = 16 if glm_short else 12 if cache_twelve else 8
         if narrow_cache:
@@ -224,6 +228,10 @@ class Crossing:
             counts, pooled_cursors = counts
         row = cute.arch.block_idx()[0]
         tid = cute.arch.thread_idx()[0]
+        offsets = None
+        if cutlass.const_expr(self.raster_tile):
+            counts, boundaries = counts
+            offsets = boundaries[row // self.raster_tile, None]
         row_scored = cutlass.Int32(0)
         lane = cute.arch.lane_idx()
         warp = tid // 32
@@ -401,7 +409,8 @@ class Crossing:
                 else:
                     bank_count = cutlass.Int32(candidates[row, bank])
                 threshold_value = thresholds[row]
-            span = (candidates.shape[1] - 8) // self.banks
+            span = (candidates.shape[1] - self.header_slots) // self.banks
+            raster_start = offsets[bank] if cutlass.const_expr(self.raster_tile) else None
             # Each lane copies adjacent entries in a 128-bit transaction.
             # Entries beyond the cache are read from global memory.
             # The last pair may include one unused entry, but stays in its bank.
@@ -425,8 +434,8 @@ class Crossing:
                                     if cutlass.const_expr(self.offsets32)
                                     else cutlass.Int64(row) * candidates.stride[0]
                                 )
-                                + 8
-                                + bank * span
+                                + self.header_slots
+                                + bank_start(bank, span, raster_start)
                                 + offset
                             ).align(16),
                             cute.make_layout(copy_entries),
@@ -454,8 +463,8 @@ class Crossing:
                                     if cutlass.const_expr(self.offsets32)
                                     else cutlass.Int64(row) * candidates.stride[0]
                                 )
-                                + 8
-                                + bank * span
+                                + self.header_slots
+                                + bank_start(bank, span, raster_start)
                                 + offset
                             ).align(16),
                             cute.make_layout(2),
@@ -570,7 +579,9 @@ class Crossing:
                     if offset < bank_count:
                         if cutlass.const_expr(self.direct_stream):
                             # Streaming starts at bank_cache; this access cannot hit the cache.
-                            entry_buffer[j] = candidates[row, 8 + bank * span + offset]
+                            entry_buffer[j] = candidates[
+                                row, self.header_slots + bank_start(bank, span, raster_start) + offset
+                            ]
                         else:
                             if offset < self.bank_cache:
                                 entry_buffer[j] = cached[
@@ -578,7 +589,7 @@ class Crossing:
                                 ]
                             else:
                                 entry_buffer[j] = candidates[
-                                    row, 8 + bank * span + offset
+                                    row, self.header_slots + bank_start(bank, span, raster_start) + offset
                                 ]
                 for j in cutlass.range_constexpr(4):
                     offset = base + j * self.bank_threads + local
@@ -706,7 +717,9 @@ class Crossing:
                     for offset in cutlass.range(
                         stream_start + local, bank_count, self.bank_threads
                     ):
-                        entry = candidates[row, 8 + bank * span + offset]
+                        entry = candidates[
+                            row, self.header_slots + bank_start(bank, span, raster_start) + offset
+                        ]
                         score = candidate_score(entry, self.dtype, self.packed)
                         if (
                             numeric_bucket(
@@ -794,7 +807,7 @@ class Crossing:
                             if cutlass.const_expr(self.direct_stream):
                                 # Streaming starts at bank_cache; this access cannot hit the cache.
                                 entry_buffer[j] = candidates[
-                                    row, 8 + bank * span + offset
+                                    row, self.header_slots + bank_start(bank, span, raster_start) + offset
                                 ]
                             else:
                                 if offset < self.bank_cache:
@@ -803,7 +816,7 @@ class Crossing:
                                     ]
                                 else:
                                     entry_buffer[j] = candidates[
-                                        row, 8 + bank * span + offset
+                                        row, self.header_slots + bank_start(bank, span, raster_start) + offset
                                     ]
                     for j in cutlass.range_constexpr(4):
                         offset = base + j * self.bank_threads + local
@@ -953,6 +966,8 @@ class Crossing:
                         self.banks,
                         self.bank_local,
                         self.threads,
+                        self.header_slots,
+                        offsets,
                     )
                     row_scored = cutlass.Int32(1)
                 else:
@@ -1007,8 +1022,11 @@ class Crossing:
                         self.barrier_id,
                         banks=self.banks,
                         bank_local=self.bank_local,
+                        header_slots=self.header_slots,
+                        warp_uniform_counts=self.bank_threads < 32,
                         pooled_cursors=pooled_cursors,
                         scores=scores,
+                        offsets=offsets,
                     )
                     if cutlass.const_expr(self.with_scores):
                         row_scored = cutlass.Int32(1)
@@ -1027,7 +1045,7 @@ class Crossing:
 
 
 @functools.lru_cache(maxsize=128)
-@disk_cached_compile("selector_precounted_mxfp4", omit_defaults=("arena_cols",))
+@disk_cached_compile("selector_precounted_mxfp4", omit_defaults=("arena_cols", "header_slots", "raster_tile"))
 def compile_selector(
     k,
     dtype,
@@ -1055,6 +1073,8 @@ def compile_selector(
     score_dtype=None,
     request_recovery=False,
     arena_cols=0,
+    header_slots=8,
+    raster_tile=0,
 ):
     if request_recovery and qblock != 1:
         raise ValueError("request recovery requires one query row per selector CTA")
@@ -1081,6 +1101,12 @@ def compile_selector(
         tensors.append(t)
     if score_dtype is not None:
         tensors[4] = scored_output_layout(tensors[4], tensors[1], DTYPES[score_dtype])
+    if raster_tile:
+        boundaries = cute.runtime.make_fake_compact_tensor(
+            cutlass.Int32, (cute.sym_int(), header_slots + 1),
+            stride_order=(1, 0), assumed_align=16,
+        )
+        tensors[1] = (tensors[1], boundaries)
     if request_recovery:
         tensors[-1] = request_recovery_arguments(tensors[-1])
     return cute.compile(
@@ -1109,6 +1135,8 @@ def compile_selector(
             narrow_cache=narrow_cache,
             det_capacity=det_capacity,
             sort=sort,
+            header_slots=header_slots,
+            raster_tile=raster_tile,
         ),
         *tensors,
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
