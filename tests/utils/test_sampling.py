@@ -4820,10 +4820,10 @@ def test_per_request_param_indexed_by_row(api, vocab_size, remap, expanded):
             assert counts[row_idx].item() == lanes, (remap, lane, counts)
 
 
-@pytest.mark.parametrize("min_p", [0.0, 0.1])
+@pytest.mark.parametrize("min_p", [-0.1, 0.0, 0.1])
 @pytest.mark.parametrize("deterministic", [True, False])
 def test_min_p_sampling_zero_prob_rows_invalid(min_p, deterministic):
-    """All-zero rows must report valid=False instead of falling back to d - 1 (#9887)."""
+    """All-zero rows (and negative min_p) must report valid=False instead of falling back to d - 1 (#9887)."""
     device = "cuda:0"
     d = 4096
     zeros = torch.zeros(4, d, dtype=torch.float32, device=device)
@@ -4864,7 +4864,7 @@ def test_min_p_sampling_fallback_excludes_zero_prob_padded_tokens(deterministic)
     fallback path.
     """
     device = "cuda:0"
-    d = 131073
+    d = 524289
     probs = torch.zeros(1, d, dtype=torch.float32, device=device)
     probs[0, 0] = 1.0
     probs[0, 1025 : d - 1024 : 1024] = 2.0**-24
@@ -4872,7 +4872,9 @@ def test_min_p_sampling_fallback_excludes_zero_prob_padded_tokens(deterministic)
     assert probs[0, last_positive_id].item() > 0.0
     assert probs[0, d - 1].item() == 0.0
 
-    indices = torch.zeros(262144, dtype=torch.int32, device=device)
+    # 511 tiny weights of 2^-24 across 2^19 draws give ~16 expected fallback hits
+    # (P(0 hits) < 1.2e-7), so the test exercises the fallback reliably across seeds.
+    indices = torch.zeros(1 << 19, dtype=torch.int32, device=device)
     samples, valid = flashinfer.sampling.min_p_sampling_from_probs(
         probs,
         min_p=0.0,
