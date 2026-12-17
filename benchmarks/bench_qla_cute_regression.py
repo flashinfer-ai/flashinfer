@@ -202,7 +202,6 @@ def main():
     args = parser.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = False
     import flashinfer
-    from cuda.bindings import driver
 
     props = torch.cuda.get_device_properties(0)
     report = {
@@ -213,10 +212,8 @@ def main():
         if FAMILY == "qla"
         else "BatchPrefillWithRaggedKVCacheWrapper(backend='auto', causal=False)",
         "gpu": props.name,
-        "uuid": str(props.uuid),
         "sms": props.multi_processor_count,
         "cuda_runtime": torch.version.cuda,
-        "cuda_driver": driver.cuDriverGetVersion()[1],
         "torch": torch.__version__,
         "cutlass_dsl": version("nvidia-cutlass-dsl"),
         "tvm_ffi": version("apache-tvm-ffi"),

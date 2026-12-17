@@ -266,8 +266,6 @@ def test_benchmark_candidate_qualification(
 
 
 def test_regression_benchmark_pairs_samples(monkeypatch, tmp_path):
-    from cuda.bindings import driver
-
     spec = importlib.util.spec_from_file_location(
         "paired_regression_benchmark", ROOT / "benchmarks/bench_qla_cute_regression.py"
     )
@@ -280,11 +278,10 @@ def test_regression_benchmark_pairs_samples(monkeypatch, tmp_path):
     monkeypatch.setattr(runner, "reference", lambda data, spec: ())
     monkeypatch.setattr(runner, "errors", lambda actual, expected: [0.0])
     monkeypatch.setattr(runner, "version", lambda name: "13.0.0")
-    monkeypatch.setattr(driver, "cuDriverGetVersion", lambda: (0, 13000))
     monkeypatch.setattr(
         torch.backends.cuda, "matmul", SimpleNamespace(allow_tf32=False)
     )
-    props = SimpleNamespace(name="CPU test", uuid="test", multi_processor_count=148)
+    props = SimpleNamespace(name="CPU test", multi_processor_count=148)
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: props)
     executed = []
 
