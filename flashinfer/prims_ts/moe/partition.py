@@ -362,7 +362,9 @@ class MoeLocalizedKernelResources:
                 raise ValueError(
                     f"caller stream must be on {self.device}, got {stream.device}"
                 )
-            if not torch.cuda.is_current_stream_capturing():
+            with torch.cuda.stream(stream):
+                capturing = torch.cuda.is_current_stream_capturing()
+            if not capturing:
                 if self._bound_stream is not None and int(
                     self._bound_stream.cuda_stream
                 ) != int(stream.cuda_stream):

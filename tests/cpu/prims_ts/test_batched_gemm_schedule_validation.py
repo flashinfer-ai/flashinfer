@@ -3810,20 +3810,29 @@ def test_locality_claim_compiles_to_ptx(tmp_path, monkeypatch, side_source, rast
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    ("problem_m", "problem_n"),
-    ((65536 * 16, 64), (256, 65536 * 16)),
+    ("m_tiles", "token_ctas", "match"),
+    (
+        (65536, 4, "packs M/N tile indices into 16 bits"),
+        (2, 65536, "packs M/N tile indices into 16 bits"),
+        (65535, 65535, "fewer than 2\\*\\*30 clusters per side"),
+    ),
+    ids=("m_tiles", "token_ctas", "clusters_per_side"),
 )
-def test_locality_launch_rejects_tile_indices_that_do_not_fit_u16(problem_m, problem_n):
+def test_locality_launch_rejects_unrepresentable_grids(m_tiles, token_ctas, match):
     from flashinfer.prims_ts.batched_gemm.batched_gemm_config import (
         compute_launch_grid,
     )
 
-    with pytest.raises(ValueError, match="packs M/N tile indices into 16 bits"):
+    cfg = _locality_config()
+    # The cluster-count case needs 1x1 clusters to reach 2**30 per side.
+    assert cfg.preferred_cluster_shape[:2] == (1, 1)
+    # Swap-A/B early exit sizes the token axis from early_exit_max_token_ctas.
+    with pytest.raises(ValueError, match=match):
         compute_launch_grid(
-            _locality_config(),
-            problem_m=problem_m,
-            problem_n=problem_n,
-            early_exit_max_token_ctas=65536,
+            cfg,
+            problem_m=m_tiles * cfg.tile_m,
+            problem_n=64,
+            early_exit_max_token_ctas=token_ctas,
             num_persistent_clusters=1,
         )
 

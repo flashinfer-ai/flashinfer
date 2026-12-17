@@ -2664,6 +2664,15 @@ def reference_check(
             sf_activations,
         )
 
+    if (
+        cfg.uses_locality_split
+        and cfg.has_scale_factor_a
+        and not cfg.uses_mx_scale_factors
+    ):
+        # Side 1 doubles the weight scales. 0x76 (224) is the largest E4M3
+        # value whose double (448) is still finite.
+        sf_weights = sf_weights.clamp(max=0x76)
+
     # Keep the reference math and kernel launch on CUDA while allowing the
     # expensive random input construction to run on the host.
     move_memo: dict[int, torch.Tensor] = {}
@@ -4282,7 +4291,8 @@ def _build_launch_io(
     tensors alive for as long as the pointers are dereferenced.
 
     Locality-split configs also get side-1 operands that duplicate side 0 and
-    freshly zeroed scheduler counters, so the IO supports one launch only.
+    freshly zeroed scheduler counters. A launch exhausts the counters: only
+    :func:`run` resets them before each launch.
     ``locality_pools`` places each side's weights, outputs and counter in its
     locality-domain memory pool; shared activations keep the default
     allocation, as in the localized MoE path.
@@ -5417,6 +5427,19 @@ def run(executable: _BatchedGemmExecutable, tensors: dict, stream) -> None:
             f"compiled shape {executable.shape}"
         )
     _prepare_tma_descriptors(tensors, stream, reencode_tma=executable.reencode_tma)
+    counters = tensors.get("locality_counters")
+    if counters:
+        import cuda.bindings.driver as cuda_drv
+
+        # Each launch exhausts both claim counters. A memset, unlike a fill
+        # kernel, leaves profiler kernel indices unchanged.
+        memset_stream = cuda_drv.CUstream(0) if stream is None else stream
+        for counter in counters:
+            (err,) = cuda_drv.cuMemsetD32Async(
+                counter.data_ptr(), 0, counter.numel(), memset_stream
+            )
+            if err != cuda_drv.CUresult.CUDA_SUCCESS:
+                raise RuntimeError(f"locality counter reset failed: {err}")
     executable.compiled_fn(*_launch_arg_tuple(tensors, stream))
 
 

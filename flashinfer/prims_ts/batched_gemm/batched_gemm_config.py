@@ -5575,6 +5575,12 @@ def compute_launch_grid(
                 "locality_split requires a positive num_persistent_clusters"
             )
         clusters_per_side = grid_m * grid_n // (cluster_m * cluster_n)
+        # The device computes this cap with 32-bit signed arithmetic.
+        if 2 * clusters_per_side >= 2**31:
+            raise ValueError(
+                "locality_split requires fewer than 2**30 clusters per side, "
+                f"got {clusters_per_side}"
+            )
         return (
             cluster_m,
             cluster_n,
