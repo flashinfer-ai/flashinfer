@@ -209,3 +209,66 @@ def test_tactics_number_only_the_executable_plans(monkeypatch):
 
     assert plan_indices == (1, 3)
     graph.deselect_engines.assert_called_once_with(["eng0"])
+
+
+def test_capture_lookup_finds_the_eager_winner_of_its_pool(monkeypatch):
+    """Inside a CUDA-graph capture the MoE layer looks a bucket up under the
+    reduced pool it would select from. With a cuDNN runner that leaves engines
+    out, that lookup finds the winner an eager call of the same pool cached,
+    keyed on that pool's runners."""
+    from collections import OrderedDict
+    from types import SimpleNamespace
+
+    import torch
+
+    from flashinfer.fused_moe import (
+        ExpertConfig,
+        MoEConfig,
+        MoELayer,
+        QuantConfig,
+        QuantFormat,
+        RoutingConfig,
+        RoutingInputMode,
+    )
+    from flashinfer.fused_moe import layer as layer_module
+
+    def runner(name, plan_key=(), eager_only=False):
+        stub = SimpleNamespace(
+            backend_key=name,
+            supported_routing_modes=(RoutingInputMode.FromLogits,),
+            accepts=lambda act, weights: True,
+            pack_inputs=lambda act, weights: [name],
+            launch_kwargs_for=lambda inputs: {},
+            tuning_config_for=lambda inputs: None,
+            forward=lambda inputs, tactic=-1, **kwargs: name,
+            _plan_list_key=lambda: plan_key,
+        )
+        if eager_only:
+            stub.capture_requires_eager_selection = True
+        return stub
+
+    special = runner("specialized", eager_only=True)
+    cudnn_runner = runner("cudnn", plan_key=(("eng0",),))
+    plain = runner("plain")
+    layer = MoELayer.__new__(MoELayer)
+    layer.config = MoEConfig(
+        routing=RoutingConfig(num_experts=24, top_k=3),
+        quant=QuantConfig(weight=QuantFormat.BF16, activation=QuantFormat.BF16),
+        experts=ExpertConfig(intermediate_size=384),
+    )
+    layer.runners = [special, cudnn_runner, plain]
+    layer._tuning_runner_ids = [0, 1, 2]
+    layer._last_winner_backend = None
+    act = SimpleNamespace(
+        routing_input_mode=RoutingInputMode.FromLogits,
+        num_tokens=6,
+        hidden_states_q=torch.empty(6, 128),
+    )
+    # An eager call whose eligible runners were (cudnn, plain) cached plain.
+    pool_keys = (cudnn_runner._plan_list_key(), plain._plan_list_key())
+    eager_key = (8, 128, act.routing_input_mode, (1, 2), (), pool_keys)
+    layer._winners = OrderedDict({eager_key: (plain, -1)})
+    monkeypatch.setattr(layer_module, "_stream_capturing", lambda device=None: True)
+
+    assert layer(act, None) == "plain"
+    assert list(layer._winners) == [eager_key]

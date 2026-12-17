@@ -612,13 +612,17 @@ class MoELayer:
                 )
                 or eligible
             )
+            pool_keys: tuple[tuple, ...] = tuple(
+                getattr(self.runners[index], "_plan_list_key", tuple)()
+                for index in pool
+            )
             winner_key = (
                 bucket,
                 act_pack.hidden_states_q.shape[1],
                 mode,
                 pool,
                 prims_modes,
-            ) + ((plan_keys,) if any(plan_keys) else ())
+            ) + ((pool_keys,) if any(pool_keys) else ())
             winner = self._winners.get(winner_key)
             if winner is not None and isinstance(
                 cached_runner := winner[0], PrimsTsRunner
