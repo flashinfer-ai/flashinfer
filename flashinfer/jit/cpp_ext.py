@@ -56,6 +56,48 @@ def _get_glibcxx_abi_build_flags() -> List[str]:
     return glibcxx_abi_cflags
 
 
+def _cuda_lib_dirs(cuda_home: str) -> List[str]:
+    """Return existing CUDA library subdirectories under ``cuda_home``.
+
+    System CUDA toolkits ship ``lib64/``, whereas pip CUDA 13 wheels
+    (``nvidia/cu13``) and some conda layouts ship ``lib/`` only.
+    """
+    base = Path(cuda_home)
+    existing: List[str] = []
+    seen_real: set[str] = set()
+    for name in ("lib64", "lib"):
+        candidate = base / name
+        if candidate.is_dir():
+            real = os.path.realpath(candidate)
+            if real not in seen_real:
+                seen_real.add(real)
+                existing.append(name)
+    return existing or ["lib64"]
+
+
+def _resolve_cuda_shared_lib_flag(
+    cuda_home: str, libdirs: List[str], stem: str
+) -> str:
+    """Resolve ``-l{stem}`` against ``cuda_home`` for versioned-only pip wheels.
+
+    Pip CUDA wheels often ship only a versioned soname (e.g.
+    ``libcudart.so.13``) without an unversioned ``libcudart.so`` symlink.
+    When an unversioned ``lib{stem}.so`` exists, keep ``-l{stem}``; otherwise
+    link by exact filename via ``-l:<soname>`` if a versioned shared library is
+    present under ``cuda_home``.
+    """
+    candidates: List[Path] = []
+    for name in libdirs:
+        lib_dir = Path(cuda_home) / name
+        if (lib_dir / f"lib{stem}.so").is_file():
+            return f"-l{stem}"
+        candidates.extend(p for p in lib_dir.glob(f"lib{stem}.so.*") if p.is_file())
+    if not candidates:
+        return f"-l{stem}"
+    chosen = min(candidates, key=lambda p: (len(p.name), p.name))
+    return f"-l:{chosen.name}"
+
+
 @functools.cache
 def get_cuda_path() -> str:
     cuda_home = os.environ.get("CUDA_HOME") or os.environ.get("CUDA_PATH")
@@ -437,6 +479,7 @@ def generate_ninja_build_for_op(
         for source, flags in (extra_cuda_cflags_by_source or {}).items()
     }
 
+    libdirs: List[str] = []
     if is_windows:
         python_lib_path = os.path.join(sys.base_exec_prefix, "libs")
         tvm_ffi_lib_path = Path(tvm_ffi.__file__).parent / "lib"
@@ -459,10 +502,14 @@ def generate_ninja_build_for_op(
             "torch_python.lib",
         ]
     else:
-        ldflags = [
-            "-shared",
-            "-L$cuda_home/lib64",
-            "-L$cuda_home/lib64/stubs",
+        libdirs = _cuda_lib_dirs(cuda_home)
+        ldflags = ["-shared"]
+        for libdir in libdirs:
+            ldflags.append(f"-L$cuda_home/{libdir}")
+            stubs = Path(cuda_home) / libdir / "stubs"
+            if stubs.is_dir() or not (Path(cuda_home) / libdir).is_dir():
+                ldflags.append(f"-L$cuda_home/{libdir}/stubs")
+        ldflags += [
             "-lcudart",
             "-lcuda",
         ]
@@ -479,6 +526,18 @@ def generate_ninja_build_for_op(
                 ldflags.append(ldflag)
         else:
             ldflags += extra_ldflags
+
+    if not is_windows:
+        ldflags = [
+            (
+                _resolve_cuda_shared_lib_flag(cuda_home, libdirs, flag[2:])
+                if flag.startswith("-l")
+                and len(flag) > 2
+                and not flag.startswith("-l:")
+                else flag
+            )
+            for flag in ldflags
+        ]
 
     cxx = os.environ.get("CXX", "c++")
     nvcc = os.environ.get("FLASHINFER_NVCC", "$cuda_home/bin/nvcc")
