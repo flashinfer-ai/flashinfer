@@ -359,7 +359,13 @@ def recurrent_kda(
             If ``True``, apply sigmoid to ``beta`` inside the recurrent kernel.
         verify_parents (Optional[torch.Tensor]):
             State-updating spec decode only: int32 ``[N, 1+S]`` parent index of
-            each draft token for tree-structured drafts. See
+            each draft token for tree-structured drafts: token ``i`` continues
+            from the state token ``verify_parents[n, i]`` left in its slot of
+            ``ssm_state_indices``. Requires ``0 <= parent[i] < i`` for
+            ``i >= 1`` (``-1`` is valid only at index 0, unlike GDN) and distinct
+            slots within a row. With a bf16 state pool the state is rounded at
+            fork edges only, so one path can differ by about one bf16 ulp
+            between tree shapes. Pass ``None`` for a chain. See
             :func:`flashinfer.kda_kernels.recurrent_kda.run_recurrent_kda`.
         disable_state_update (bool):
             Frozen / speculative-verify mode: compute outputs for up to 16
