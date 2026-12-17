@@ -1,5 +1,3 @@
-import pytest
-
 import os
 import signal
 import subprocess
@@ -7,6 +5,7 @@ import sys
 import time
 from pathlib import Path
 
+import pytest
 
 WATCHDOG = (
     Path(__file__).parents[3] / "scripts" / "infra" / "run_with_output_watchdog.py"
@@ -85,7 +84,7 @@ def test_watchdog_diagnoses_no_output(tmp_path: Path) -> None:
             "--",
             sys.executable,
             "-c",
-            "import time; print('started'); time.sleep(30)",
+            "import time; time.sleep(30)",
         ],
         check=False,
         capture_output=True,
@@ -95,7 +94,7 @@ def test_watchdog_diagnoses_no_output(tmp_path: Path) -> None:
     )
 
     assert result.returncode == 124
-    assert result.stdout == "started\n"
+    assert result.stdout == ""
     assert "output watchdog fired" in result.stderr
     assert "===== process tree =====" in result.stderr
     assert "no_output_seconds=" in diagnostics.read_text()
@@ -104,30 +103,27 @@ def test_watchdog_diagnoses_no_output(tmp_path: Path) -> None:
 @pytest.mark.cpu_only
 def test_watchdog_kills_descendant_that_ignores_sigterm(tmp_path: Path) -> None:
     descendant_pid_file = tmp_path / "descendant.pid"
-    command = """
-import pathlib
+    descendant = """
+import os
+from pathlib import Path
 import signal
+import sys
+import time
+
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+Path(sys.argv[1]).write_text(str(os.getpid()))
+time.sleep(30)
+"""
+    command = """
 import subprocess
 import sys
 import time
 
-descendant = subprocess.Popen(
-    [
-        sys.executable,
-        "-c",
-        "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)",
-    ]
-)
-pathlib.Path(sys.argv[1]).write_text(str(descendant.pid))
-print("started", flush=True)
+subprocess.Popen([sys.executable, "-c", sys.argv[1], sys.argv[2]])
 time.sleep(30)
 """
     result = run_watchdog(
-        sys.executable,
-        "-c",
-        command,
-        str(descendant_pid_file),
-        timeout_seconds="0.2",
+        sys.executable, "-c", command, descendant, str(descendant_pid_file)
     )
 
     descendant_pid = int(descendant_pid_file.read_text())
@@ -157,7 +153,7 @@ time.sleep(30)
             sys.executable,
             str(WATCHDOG),
             "--timeout-seconds",
-            "0.2",
+            "5",
             "--term-grace-seconds",
             "0.1",
             "--diagnostics-file",

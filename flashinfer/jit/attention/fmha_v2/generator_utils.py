@@ -196,10 +196,12 @@ spec_fields = kernel_spec._fields
 
 generate_cu_trtllm = os.environ.get("GENERATE_CU_TRTLLM", "False").lower() == "true"
 
+trtllm_config = (
+    "#include <flashinfer/trtllm/common/config.h>\n" if generate_cu_trtllm else ""
+)
 ns_open = (
     r"""
-namespace tensorrt_llm
-{
+TRTLLM_NAMESPACE_BEGIN
 namespace kernels
 {
 // clang-format off
@@ -212,7 +214,7 @@ ns_close = (
     r"""
 // clang-format on
 } // namespace kernels
-} // namespace tensorrt_llm
+TRTLLM_NAMESPACE_END
 """
     if generate_cu_trtllm
     else ""
@@ -2280,8 +2282,12 @@ def get_kernel_code(kspec: kernel_spec, kname: str, lname: str) -> str | None:
         if generate_cu_trtllm
         else "using Launch_params = bert::Fused_multihead_attention_launch_params;"
     )
+    # Both config headers use TRTLLM_CONFIG_H. Select FlashInfer's ABI before
+    # the FMHA common header pulls in TensorRT-LLM's default namespace.
     include_str = (
-        '#include "../fused_multihead_attention_common.h"' if generate_cu_trtllm else ""
+        trtllm_config + '#include "../fused_multihead_attention_common.h"'
+        if generate_cu_trtllm
+        else ""
     )
     num_compute_groups_str = (
         "" if generate_cu_trtllm else "static constexpr int NUM_COMPUTE_GROUPS = 2;"
@@ -3579,7 +3585,7 @@ def get_cubin_header(
     unroll_config_v2 = ",\n".join(unroll_config_v2)  # type: ignore[assignment]
     cubins = "\n".join(cubins)  # type: ignore[assignment]
     cubin_lens = "\n".join(cubin_lens)  # type: ignore[assignment]
-    local_ns_open = ns_open
+    local_ns_open = trtllm_config + ns_open
     local_ns_close = ns_close if generate_cu_trtllm else "}"
     launcher_line = (
         """

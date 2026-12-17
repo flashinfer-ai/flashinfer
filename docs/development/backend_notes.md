@@ -5,10 +5,13 @@ or dtypes. General workflow rules are in [AGENTS.md](../../AGENTS.md).
 
 - [cuDNN linear attention](#cudnn-linear-attention)
 - [cuDNN query sparse attention](#cudnn-query-sparse-attention)
+- [Autotuner cache changes](#autotuner-cache-changes)
 - [Attention plans and CUDA graphs](#attention-plan-and-cuda-graph-lifetime)
 - [SM100 blk64 Sage FP8 and KV tails](#sm100-blk64-sage-fp8-and-kv-tails)
 - [Grouped FP8 GEMM](#grouped-fp8-gemm)
+- [SM120 specialized SSD prefill](#sm120-specialized-ssd-prefill-precision-and-allocation)
 - [SM90 FP4 MegaMoE](#sm90-fp4-megamoe)
+- [SM120 MXFP4 x MXFP8 MegaMoE](#sm120-mxfp4-x-mxfp8-megamoe)
 - [Prims-TS decode dtypes](#prims-ts-decode-dtypes)
 
 ## cuDNN linear attention
@@ -255,6 +258,41 @@ The transfer changes admission only. Existing shape-override eligibility is
 unchanged. Test actual FP16 auto execution and retained captures; matching
 predicate decisions alone does not establish runtime or performance parity.
 
+### H100 / H200 D256 paged admission
+
+The expanded NHD layout and page sizes 32/64/128 apply only to causal
+attention. Noncausal admission retains HND with page size 16; combining these
+two independently qualified extensions does not qualify their cross-product.
+
+On H100 80GB HBM3 with 132 SMs, BF16 or FP16 D256 auto may select cuDNN
+with HND or NHD KV storage and page sizes 16/32/64/128 when the native planner
+selects FA3. The existing short-query FA2 domain is
+retained. The domain covers batches 1–32, query heads 16–48, GQA groups 1/2/4/8/16,
+maximum Q 65–16384 and maximum KV at most 131072 for causal attention (32768
+for noncausal). H200 (132 SMs) shares the causal domain; noncausal admission and
+other Hopper parts (H20, H100 PCIe, H200 NVL) are not qualified. Actual positive Q/KV lengths
+must already be on CPU, satisfy Q≤KV per request, match the declared maxima,
+and use physical query offsets as the valid query lengths. Independent masks
+and device-only metadata do not extend admission. Admission also requires at
+least `2**24` actual query-key pairs across query heads. For causal attention,
+work is `Hq * sum(q_i * (2 * kv_i - q_i + 1) // 2)`; for noncausal attention,
+work is `Hq * sum(q_i * kv_i)`. Small workloads retain their native FA2/FA3
+provider. Both calculations use paired CPU lengths rather than declared maximum
+lengths and add no device readback. Custom-mask, window, sinks, split-control
+and runtime guards remain in force. This noncausal extension is H100-specific;
+Blackwell auto admission keeps its causal guard. Q, K, V and output
+must have the same BF16 or FP16 dtype; mixed precision is not admitted.
+
+The cuDNN graph uses exact H100 declarations; Blackwell's cache buckets do not
+apply. Backend and FROST remain peers behind the same public graph contract.
+A graph-mode wrapper already planned for FA2 or FA3 keeps that native provider
+and its schedule. A cuDNN-first wrapper may fall back while refreshing the
+metadata retained by its old cuDNN captures. Validate both starting orders and
+Q64/Q65 partition changes and transitions across the actual-work floor,
+including numerical output and LSE after replay. Test physical NHD strides and
+nonaligned KV lengths: page counts round up, and the final-page length must
+reflect the remaining tokens when a captured plan grows within its reservation.
+
 ## SM100 blk64 Sage FP8 and KV tails
 
 The CuTe blk64 kernel incorporates the Sage FP8 optimizations and prerequisite
@@ -406,6 +444,8 @@ For SM90 NVFP4 fused/split and MXFP4 fused MegaMoE, use
 timing and [test_megamoe_fp4_sm90.py](../../tests/moe/test_megamoe_fp4_sm90.py)
 for correctness checks.
 
+## SM120 MXFP4 x MXFP8 MegaMoE
+
 For the `moe_ep` SM120 MXFP4 x MXFP8 MegaMoE backends (`--backend cutedsl` /
 `cake`, or `nosync`: the `--fallback` backend with
 `MoEEpLayer(..., nosync=NosyncOptions())`, on the same weights and routes), use
@@ -427,38 +467,3 @@ and allocations follow storage precision.
 alias `kv_dtype`. `BlockSparseTSWrapper.plan()` instead accepts `k_data_type`,
 `v_data_type`, and the common-KV alias `kv_data_type`. Use the names for the
 specific wrapper.
-
-### H100 / H200 D256 paged admission
-
-The expanded NHD layout and page sizes 32/64/128 apply only to causal
-attention. Noncausal admission retains HND with page size 16; combining these
-two independently qualified extensions does not qualify their cross-product.
-
-On H100 80GB HBM3 with 132 SMs, BF16 or FP16 D256 auto may select cuDNN
-with HND or NHD KV storage and page sizes 16/32/64/128 when the native planner
-selects FA3. The existing short-query FA2 domain is
-retained. The domain covers batches 1–32, query heads 16–48, GQA groups 1/2/4/8/16,
-maximum Q 65–16384 and maximum KV at most 131072 for causal attention (32768
-for noncausal). H200 (132 SMs) shares the causal domain; noncausal admission and
-other Hopper parts (H20, H100 PCIe, H200 NVL) are not qualified. Actual positive Q/KV lengths
-must already be on CPU, satisfy Q≤KV per request, match the declared maxima,
-and use physical query offsets as the valid query lengths. Independent masks
-and device-only metadata do not extend admission. Admission also requires at
-least `2**24` actual query-key pairs across query heads. For causal attention,
-work is `Hq * sum(q_i * (2 * kv_i - q_i + 1) // 2)`; for noncausal attention,
-work is `Hq * sum(q_i * kv_i)`. Small workloads retain their native FA2/FA3
-provider. Both calculations use paired CPU lengths rather than declared maximum
-lengths and add no device readback. Custom-mask, window, sinks, split-control
-and runtime guards remain in force. This noncausal extension is H100-specific;
-Blackwell auto admission keeps its causal guard. Q, K, V and output
-must have the same BF16 or FP16 dtype; mixed precision is not admitted.
-
-The cuDNN graph uses exact H100 declarations; Blackwell's cache buckets do not
-apply. Backend and FROST remain peers behind the same public graph contract.
-A graph-mode wrapper already planned for FA2 or FA3 keeps that native provider
-and its schedule. A cuDNN-first wrapper may fall back while refreshing the
-metadata retained by its old cuDNN captures. Validate both starting orders and
-Q64/Q65 partition changes and transitions across the actual-work floor,
-including numerical output and LSE after replay. Test physical NHD strides and
-nonaligned KV lengths: page counts round up, and the final-page length must
-reflect the remaining tokens when a captured plan grows within its reservation.

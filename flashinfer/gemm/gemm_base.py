@@ -7779,10 +7779,11 @@ def _heuristic_func_mm_fp8(
     )
 
 
-@functools.cache
 def _fp8_unit_scale(device: torch.device) -> torch.Tensor:
-    # Device-resident 1.0 for the per-tensor FP8 runners' second scale.
-    return torch.ones(1, dtype=torch.float32, device=device)
+    # Device-resident 1.0 for the per-tensor FP8 runners' second scale, from
+    # _prepare_alpha_for_launch. Callers must not write it, and call it on the
+    # stream the runners launch on.
+    return _prepare_alpha_for_launch(None, device)
 
 
 @supported_compute_capability([80, 86, 87, 89, 100, 103, 107])
@@ -9933,6 +9934,10 @@ def mm_mxfp8(
           ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1`` (read at call time)
           disables the kernel: ``"auto"`` keeps the stock path, explicit
           ``backend="specialized"`` raises.
+          The kernel is launched as a programmatic-dependent-launch kernel,
+          like the CuTe-DSL kernels;
+          ``FLASHINFER_MXFP8_SMALLM_SM107_PDL_DISABLE=1`` (read at call time)
+          restores the plain launch.
         - The ``"cake"`` backend runs the generated sm_107a MXFP8 decode programs
           (``flashinfer.gemm.cake_mxfp8_decode_gemm``): float16 output only,
           ``a`` contiguous ``(m, k)``, ``b`` the transpose of a contiguous

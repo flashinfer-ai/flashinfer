@@ -34,7 +34,8 @@ limitations under the License.
 #   bitwise, at equal and uneven per-rank token counts (needs no deep_gemm);
 # * the switches-off kernel and every switch against the stable
 #   ``sm100_fp8_fp4_bf16_deepgemm`` backend, bitwise (when ``deep_gemm`` is
-#   installed), and fast_math=False on the small shape;
+#   installed); fast_math=False against the switches-off kernel and the torch
+#   oracle on the small shape;
 # * pre-quantized input (quantize_input=False) against in-backend quantization;
 # * the replicated layout (in-kernel all-gather) against the partitioned
 #   layout on the ``tensor_split`` slices plus an NCCL all-gather, bitwise;
@@ -185,7 +186,6 @@ def ctx(request, declared_world):
         ),
     }
     if request.param == "toy":
-        layers["nofast"] = mosca(small_t=True, fast_math=False)
         layers["prequant"] = mosca(small_t=True, quantize_input=False)
         if world == 1:
             # precompile=False is refused with more ranks. Its own num_sms, so no
@@ -327,8 +327,8 @@ def _oracle(ctx, parts, x, ids, w):
     return out.to(torch.bfloat16)
 
 
-def _check_against_oracle(ctx, layer, x, ids, w) -> tuple[bool, str]:
-    """Forward (collective), then the rank-local oracle comparison.
+def _check_against_oracle(ctx, output, x, ids, w) -> tuple[bool, str]:
+    """Compare a forward result to the rank-local oracle.
 
     A failure in the local part becomes this rank's verdict instead of an
     exception: every rank must still reach the same collectives (the verdict
@@ -336,13 +336,12 @@ def _check_against_oracle(ctx, layer, x, ids, w) -> tuple[bool, str]:
     later launches run mismatched configurations.
     """
     parts = _gathered_weights(ctx)
-    y = _fwd(layer, x, ids, w)
     try:
         ref = _oracle(ctx, parts, x, ids, w)
         if ref.numel() == 0:
-            return y.numel() == 0, "empty batch"
-        rel = ((y.float() - ref.float()).norm() / ref.float().norm()).item()
-        return bool(torch.isfinite(y).all()) and rel < 0.05, f"rel L2 {rel:.4f}"
+            return output.numel() == 0, "empty batch"
+        rel = ((output.float() - ref.float()).norm() / ref.float().norm()).item()
+        return bool(torch.isfinite(output).all()) and rel < 0.05, f"rel L2 {rel:.4f}"
     except Exception as exc:  # noqa: BLE001 - reported through the verdict
         return False, f"oracle raised {exc!r}"
 
@@ -353,14 +352,16 @@ def _check_against_oracle(ctx, layer, x, ids, w) -> tuple[bool, str]:
 def test_switches_match_the_torch_oracle(ctx, layer, tokens) -> None:
     n = _count(ctx, tokens)
     x, ids, w = _inputs(ctx, n, 10 + n + 7 * ctx["rank"])
-    ok, detail = _check_against_oracle(ctx, ctx["layers"][layer], x, ids, w)
+    output = _fwd(ctx["layers"][layer], x, ids, w)
+    ok, detail = _check_against_oracle(ctx, output, x, ids, w)
     assert _all_ok(ctx, ok), f"{layer}: {detail}"
 
 
 @pytest.mark.arch_blackwell
 def test_replicated_matches_the_torch_oracle(ctx) -> None:
     x, ids, w = _inputs(ctx, 64, 4321)  # the same batch on every rank
-    ok, detail = _check_against_oracle(ctx, ctx["layers"]["replicated"], x, ids, w)
+    output = _fwd(ctx["layers"]["replicated"], x, ids, w)
+    ok, detail = _check_against_oracle(ctx, output, x, ids, w)
     assert _all_ok(ctx, ok), detail
 
 
@@ -392,17 +393,20 @@ def test_switches_are_bitwise_equal_to_the_deepgemm_backend(ctx, tokens) -> None
 
 
 @pytest.mark.arch_blackwell
-def test_fast_math_off_matches_the_deepgemm_backend(ctx) -> None:
+def test_fast_math_off_matches_base_and_oracle(ctx) -> None:
     if ctx["shape"] != "toy":
         pytest.skip("small shape only")
-    reference = _deepgemm(ctx, fast_math=False)
+    # DeepGEMM versions differ in non-fast SwiGLU rounding (g / d vs g * (1 / d)).
+    # Check switch parity bitwise and accuracy against the independent oracle.
     x, ids, w = _inputs(ctx, 21, 77 + ctx["rank"])
-    assert _all_ok(
-        ctx,
-        torch.equal(
-            _fwd(ctx["layers"]["nofast"], x, ids, w), _fwd(reference, x, ids, w)
-        ),
-    )
+    layers = ctx["layers"]
+    layers["nofast"] = ctx["mosca"](small_t=True, fast_math=False)
+    layers["nofast_base"] = ctx["mosca"](small_t=False, fast_math=False)
+    output = _fwd(layers["nofast"], x, ids, w)
+    reference = _fwd(layers["nofast_base"], x, ids, w)
+    assert _all_ok(ctx, torch.equal(output, reference))
+    ok, detail = _check_against_oracle(ctx, output, x, ids, w)
+    assert _all_ok(ctx, ok), detail
 
 
 @pytest.mark.arch_blackwell

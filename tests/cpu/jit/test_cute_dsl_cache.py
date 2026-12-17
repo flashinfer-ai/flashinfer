@@ -38,6 +38,7 @@ from concurrent.futures import TimeoutError as FuturesTimeoutError
 import importlib.util
 import inspect
 import multiprocessing
+import os
 from pathlib import Path
 import re
 from threading import Event
@@ -153,6 +154,7 @@ def test_nvfp4_kernel_name_signature_covers_codegen_params(getter):
         pytest.param("rows_per_group", 64, id="rows_per_group"),
         pytest.param("sf_rows_per_group", 128, id="sf_rows_per_group"),
         pytest.param("threads_per_row", 16, id="threads_per_row"),
+        pytest.param("sf_zero_alignment", 16, id="sf_zero_alignment"),
     ],
 )
 def test_nvfp4_kernel_name_varies_with_every_argument(param, alternate):
@@ -172,7 +174,7 @@ def test_nvfp4_kernel_name_varies_with_every_argument(param, alternate):
 @pytest.mark.cpu_only
 def test_nvfp4_per_token_signature_and_sf_zero_alignment():
     """Verify positional compatibility of _get_compiled_kernel_nvfp4_per_token
-    and implicit 16-row SF zero alignment for routed-MoE sf_rows_per_group."""
+    and opt-in SF zero alignment (defaulting to full inactive-row zeroing)."""
     import cutlass
 
     from flashinfer.quantization.kernels.nvfp4_quantize import (
@@ -184,13 +186,25 @@ def test_nvfp4_per_token_signature_and_sf_zero_alignment():
     assert params.index("has_valid_rows") < params.index("rows_per_group")
     assert params.index("rows_per_group") < params.index("sf_rows_per_group")
     assert params.index("sf_rows_per_group") < params.index("threads_per_row")
+    assert params.index("threads_per_row") < params.index("sf_zero_alignment")
 
-    routed = NVFP4QuantizePerTokenKernel(
+    default_routed = NVFP4QuantizePerTokenKernel(
         cutlass.BFloat16, K=256, rows_per_group=64, sf_rows_per_group=128
     )
-    assert routed.sf_zero_alignment == 16
+    assert default_routed.sf_zero_alignment == 0
 
-    plain = NVFP4QuantizePerTokenKernel(cutlass.BFloat16, K=256, rows_per_group=64)
+    opt_in_routed = NVFP4QuantizePerTokenKernel(
+        cutlass.BFloat16,
+        K=256,
+        rows_per_group=64,
+        sf_rows_per_group=128,
+        sf_zero_alignment=16,
+    )
+    assert opt_in_routed.sf_zero_alignment == 16
+
+    plain = NVFP4QuantizePerTokenKernel(
+        cutlass.BFloat16, K=256, rows_per_group=64, sf_zero_alignment=16
+    )
     assert plain.sf_zero_alignment == 0
 
 
@@ -771,6 +785,126 @@ def test_same_kernel_lock_is_held_until_publication(cute_dsl_cache, monkeypatch)
         missing.build_and_load()
     assert exc.value.spec is missing
     assert spec().is_compiled and spec().build_and_load() == b"kernel"
+
+
+@pytest.fixture
+def read_only_jit_dir(cute_dsl_cache, monkeypatch, tmp_path):
+    """A JIT dir whose lock directory cannot be created or written."""
+    if os.geteuid() == 0:
+        pytest.skip("root ignores directory permissions")
+    from flashinfer.jit import core
+
+    cache = cute_dsl_cache
+    jit_dir = tmp_path / "cached_ops"
+    jit_dir.mkdir()
+    monkeypatch.setattr(cache.jit_env, "FLASHINFER_JIT_DIR", jit_dir)
+    monkeypatch.setattr(cache, "get_tmpdir", core.get_tmpdir)
+    monkeypatch.setattr(cache, "_cache_not_writable_logged", False)
+    warnings = []
+    monkeypatch.setattr(cache.logger, "warning", warnings.append)
+    yield jit_dir, warnings
+    for path in (jit_dir, jit_dir / "tmp"):
+        if path.exists():
+            path.chmod(0o755)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("tmp_exists", [False, True])
+def test_read_only_cache_compiles_in_process(
+    cute_dsl_cache, read_only_jit_dir, tmp_exists
+):
+    cache = cute_dsl_cache
+    jit_dir, warnings = read_only_jit_dir
+    if tmp_exists:
+        (jit_dir / "tmp").mkdir()
+        (jit_dir / "tmp").chmod(0o555)
+    jit_dir.chmod(0o555)
+
+    compiled = []
+
+    def compile_fn(name):
+        compiled.append(name)
+        return name
+
+    for name in ("a", "b"):
+        kernel = cache.build_and_load_cute_dsl_kernel(
+            "shared", name, lambda name=name: compile_fn(name), source_sha256="source"
+        )
+        assert kernel == name
+    assert compiled == ["a", "b"]
+    assert len(warnings) == 1 and "not writable" in warnings[0]
+    assert (jit_dir / "tmp").exists() == tmp_exists
+
+
+@pytest.mark.cpu_only
+def test_read_only_cache_keeps_hits_and_disable_jit(
+    cute_dsl_cache, read_only_jit_dir, monkeypatch
+):
+    cache = cute_dsl_cache
+    jit_dir, warnings = read_only_jit_dir
+    cache.JitSpecCuteDsl(
+        "shared", "a", lambda: _ExportedKernel(b"kernel"), "source"
+    ).compile_and_persist()
+    (jit_dir / "tmp").chmod(0o555)
+    jit_dir.chmod(0o555)
+
+    def no_compile():
+        pytest.fail("cache hit recompiled")
+
+    assert (
+        cache.build_and_load_cute_dsl_kernel(
+            "shared", "a", no_compile, source_sha256="source"
+        )
+        == b"kernel"
+    )
+    monkeypatch.setenv("FLASHINFER_DISABLE_JIT", "1")
+    with pytest.raises(cache.MissingJITCacheError):
+        cache.build_and_load_cute_dsl_kernel(
+            "shared", "b", no_compile, source_sha256="source"
+        )
+    assert warnings == []
+
+
+@pytest.mark.cpu_only
+def test_compile_errors_propagate_on_read_only_cache(cute_dsl_cache, read_only_jit_dir):
+    cache = cute_dsl_cache
+    jit_dir, _ = read_only_jit_dir
+    jit_dir.chmod(0o555)
+
+    def failing_compile():
+        raise ValueError("bad kernel")
+
+    with pytest.raises(ValueError, match="bad kernel"):
+        cache.build_and_load_cute_dsl_kernel(
+            "shared", "a", failing_compile, source_sha256="source"
+        )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("lock", ["kernel", "module"])
+def test_unopenable_lock_file_compiles_in_process(
+    cute_dsl_cache, read_only_jit_dir, lock
+):
+    """A write-only (0200) lock passes os.access(W_OK) but FileLock opens it O_RDWR."""
+    cache = cute_dsl_cache
+    _, warnings = read_only_jit_dir
+    spec = cache.JitSpecCuteDsl("shared", "a", lambda: None, "source")
+    lock_path = spec.lock_path if lock == "kernel" else spec.module_lock_path
+    lock_path.touch()
+    lock_path.chmod(0o200)
+
+    compiled = []
+
+    def compile_fn():
+        compiled.append(_ExportedKernel(b"kernel"))
+        return compiled[-1]
+
+    kernel = cache.build_and_load_cute_dsl_kernel(
+        "shared", "a", compile_fn, source_sha256="source"
+    )
+    assert len(compiled) == 1 and kernel is compiled[0]
+    assert not spec.object_path.exists()
+    assert len(warnings) == 1 and "not writable" in warnings[0]
 
 
 @pytest.mark.cpu_only

@@ -33,9 +33,14 @@ Set API logging and tensor-dump controls before importing FlashInfer.
 | `FLASHINFER_CUDA_ARCH_LIST` | Compilation targets, e.g. `8.0 9.0a` |
 | `FLASHINFER_NVCC_THREADS` | Threads per nvcc process |
 | `MAX_JOBS` | Parallel Ninja jobs |
-| `FLASHINFER_WORKSPACE_BASE` | Base for `.cache/flashinfer/` |
+| `FLASHINFER_WORKSPACE_BASE` | Base for `.cache/flashinfer/` on Linux and macOS |
+| `FLASHINFER_CACHE_DIR` | Cache root on Windows |
+| `FLASH_ATTENTION_CUTE_DSL_CACHE_ENABLED` | `1` enables the separate sparse CuTe-DSL disk cache (default `0`) |
+| `FLASH_ATTENTION_CUTE_DSL_CACHE_DIR` | Directory for the sparse CuTe-DSL disk cache when enabled |
 
 Compilation memory grows with both `MAX_JOBS` and `FLASHINFER_NVCC_THREADS`.
+For verbose optimized nvcc builds, set `FLASHINFER_JIT_VERBOSE=1` and
+`FLASHINFER_JIT_DEBUG=0`; leaving debug unset also enables debug builds.
 
 ## JIT and build toolchain
 
@@ -77,7 +82,7 @@ For wheel-build watchdogs, sccache key stability, and PR test wrappers, see
 
 | Variable | Default | Read in | Effect |
 |----------|---------|---------|--------|
-| `FLASHINFER_CUBIN_DIR` | `<FLASHINFER_WORKSPACE_BASE>/.cache/flashinfer/cubins` | `flashinfer/jit/env.py` (exposed via `flashinfer/__main__.py show-config`) | Local directory used to cache downloaded cubins. Override to share a cache between users. |
+| `FLASHINFER_CUBIN_DIR` | `<cache root>/cubins` | `flashinfer/jit/env.py` (exposed via `flashinfer/__main__.py show-config`) | Local directory used to cache downloaded cubins. Override to share a cache between users. See [module caching](jit_and_build.md#module-caching) for platform-specific roots. |
 | `FLASHINFER_CUBINS_REPOSITORY` | `https://edge.urm.nvidia.com/artifactory/sw-kernelinferencelibrary-public-generic-local` | `flashinfer/jit/cubin_loader.py` | Base URL the loader downloads cubins from. Point to a mirror for offline or air-gapped setups. |
 | `FLASHINFER_CUBIN_CHECKSUM_DISABLED` | unset | `flashinfer/jit/cubin_loader.py` | If set, skip SHA checksum verification of downloaded cubins. Debug aid only. |
 | `FLASHINFER_CUBIN_DOWNLOAD_THREADS` | `4` | `flashinfer/artifacts.py` | Thread-pool size used by `flashinfer artifacts download`. |
@@ -92,7 +97,16 @@ For wheel-build watchdogs, sccache key stability, and PR test wrappers, see
 
 ## API dumps and logging
 
-These complement `FLASHINFER_LOGLEVEL`/`FLASHINFER_LOGDEST` and are all read in `flashinfer/api_logging.py`.
+API logging defaults to off. Set `FLASHINFER_LOGLEVEL` and `FLASHINFER_LOGDEST`
+before importing FlashInfer; levels and destinations are listed in
+[common controls](#common-controls). Inputs are logged before execution.
+During CUDA graph capture, level 5 captures a statistics kernel that prints on
+each replay; statistics are skipped only when that kernel cannot run. See the
+[CUDA debugging guide](../../.claude/skills/debug-cuda-crash/SKILL.md) for a
+step-by-step workflow.
+
+The dump controls below complement `FLASHINFER_LOGLEVEL` / `FLASHINFER_LOGDEST`
+and are all read in `flashinfer/api_logging.py`.
 
 | Variable | Default | Effect |
 |----------|---------|--------|
@@ -227,6 +241,8 @@ Used by `flashinfer.trace` / `fi_trace`.
 | `FLASHINFER_NVFP4_4OVER6_ERR_USE_FAST_MATH` | unset | `flashinfer/quantization/nvfp4_quantization_utils.py`, `csrc/nv_internal/cpp/common/envUtils.cpp` | **Legacy.** `1` evaluates the 4over6 candidate error in fp16 (a packed `f16x2` dequant of each candidate) instead of exactly in fp32. Cheaper, and on near-ties it can pick the other candidate, so it is a distinct recipe rather than a pure speed knob. Same gating as `FLASHINFER_NVFP4_4OVER6_ERR_MODE`. Parameter spelling: `NVFP44Over6Config(err_use_fast_math=True)`. |
 | `FLASHINFER_NVFP4_4OVER6_E4M3_USE_256` | unset | `flashinfer/quantization/nvfp4_quantization_utils.py`, `csrc/nv_internal/cpp/common/envUtils.cpp` | **Legacy.** `1` treats 256, not the full-range 448, as the top of the E4M3 block-scale range: the per-tensor global scale becomes `256 * 6 / amax` (per-token: `1 / (256 * 6)`) and the kernel's error normalization follows. This is what keeps the 1.5x-larger `amax / 4` candidate representable — `256 * 1.5 = 384` still fits E4M3, whereas a 448-based scale would need `672` and saturate for blocks near the tensor amax. The global scale **must** be built from the same recipe (`make_nvfp4_global_scale(..., nvfp4_4over6_config=...)`); a mismatch silently rescales the whole tensor. Same gating as `FLASHINFER_NVFP4_4OVER6_ERR_MODE`. Parameter spelling: `NVFP44Over6Config(e4m3_max=256)`. |
 | `FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH` | unset | `flashinfer/quantization/kernels/nvfp4_quantize.py`, `csrc/nv_internal/cpp/common/envUtils.cpp` | `1` makes the NVFP4 quantizer derive its block/global scales with IEEE round-to-nearest arithmetic (`fdiv_rn`, `nvfp4_scale_from_amax_rn`) instead of the default fast approximate reciprocal (`rcp_approx_ftz`). Slower, but reproduces a reference implementation bit-exactly — use it when bisecting an NVFP4 accuracy mismatch. The flag is part of the CuTe-DSL specialization name (`_nofastmath` suffix), so toggling it compiles a separate kernel rather than reusing the cached one. The C++ side (`getEnvDisableFP4QuantFastMath()`) also accepts TRT-LLM's `TRTLLM_DISABLE_FP4_QUANT_FAST_MATH` as an alias. |
+| `FLASHINFER_MHC_PRE_PACKED_COLLAPSE` | unset | `csrc/mhc_pre_glm/mhc_pre_glm_sm103.cu` | `1` (exactly) lets the SM103 `mhc_pre` kernels that are dedicated to a token count form `layer_input` with the packed bf16 chain instead of the fp32 collapse, on calls without the output norm. The packed chain is up to 13% faster at those token counts and less accurate: about a third of the elements differ from the correctly rounded result, a few by several bf16 steps. Unset or any other value keeps the fp32 collapse at every token count. Read at each call. |
+| `FLASHINFER_MXFP8_SMALLM_SM107_PDL_DISABLE` | unset | `flashinfer/gemm/mxfp8_smallm_sm107.py` | `1` launches the SM107 small-M `mm_mxfp8` specialized routes as plain kernels instead of programmatic-dependent-launch (PDL) kernels. Unset or any other value keeps the PDL launch. Read at call time. Intended for A/B measurement: a plain launch between PDL kernels in a CUDA graph replays slower than the PDL launch. |
 
 ## Ulysses PCIe and RDMA transport (experimental)
 

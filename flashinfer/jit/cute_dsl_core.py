@@ -56,6 +56,19 @@ def _compile_in_process(compile_fn: Callable[[], Any]) -> Any:
         return compile_fn()
 
 
+_cache_not_writable_logged = False
+
+
+def _warn_cache_not_writable(error: OSError) -> None:
+    global _cache_not_writable_logged
+    if not _cache_not_writable_logged:
+        _cache_not_writable_logged = True
+        logger.warning(
+            f"CuTe-DSL disk cache is not writable ({error}); compiling kernels "
+            "in process without caching them."
+        )
+
+
 def cute_dsl_cache_disabled() -> bool:
     """Whether the CuTe-DSL disk cache is disabled via environment variable."""
     return os.environ.get("FLASHINFER_CUTE_DSL_DISABLE_CACHE", "0") == "1"
@@ -308,6 +321,10 @@ class JitSpecCuteDsl(JitSpec):
         paths = self._provider_object_paths()
         return paths[0] if paths else self.object_path
 
+    def _build_and_load_without_lock(self, error: OSError) -> Any:
+        _warn_cache_not_writable(error)
+        return _compile_in_process(self.compile_fn)
+
     def try_load(self) -> Optional[Any]:
         """A provider object, else the cached kernel iff its object and
         metadata belong to the same generation."""
@@ -344,7 +361,12 @@ class JitSpecCuteDsl(JitSpec):
             self.export_compile_fn or self.compile_fn
         )
         exported = False
-        with FileLock(self.module_lock_path, thread_local=False):
+        try:
+            module_lock = FileLock(self.module_lock_path, thread_local=False)
+            module_lock.acquire()
+        except OSError as e:
+            _warn_cache_not_writable(e)
+        else:
             try:
                 if (
                     self.module_dir.exists()
@@ -363,6 +385,8 @@ class JitSpecCuteDsl(JitSpec):
                     f"Failed to persist CuTe-DSL kernel {self.name} to "
                     f"{self.object_path}: {e}. The kernel will be recompiled next run."
                 )
+            finally:
+                module_lock.release()
         self._export_failed = not exported
 
         if self.export_compile_fn is not None:
@@ -491,7 +515,9 @@ def build_and_load_cute_dsl_kernel(
     Convenience wrapper constructing a :class:`JitSpecCuteDsl` and running
     its ``build_and_load()``. On a cache hit the kernel is reloaded from the
     exported object file without recompilation; on a miss ``compile_fn``
-    runs, and the result is stored in the on-disk module directory.
+    runs, and the result is stored in the on-disk module directory. If the
+    cache locks cannot be taken (read-only ``FLASHINFER_JIT_DIR``), the
+    kernel is compiled in process and not cached.
 
     Parameters
     ----------

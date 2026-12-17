@@ -7,9 +7,10 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from flashinfer import autotune, bmm_fp8
+from flashinfer import autotune, bmm_fp8, mm_fp8
 from flashinfer.gemm.gemm_base import get_gemm_module
 from flashinfer.utils import get_compute_capability
+from tests.utils.test_helpers.pdl import late_store
 from tests.utils_fp8 import to_float8
 
 
@@ -304,6 +305,65 @@ def test_bmm_fp8_bias_tuning_key() -> None:
     assert runner.get_cache_key_extras(inputs + [bias]) != runner.get_cache_key_extras(
         inputs + [bias_16]
     )
+
+
+# The fuzzer has no axis for a scale that the previous kernel is still writing, so
+# that case is anchored here. mm_fp8 runs the same CUTLASS GEMM with alpha as its
+# first scale.
+@pytest.mark.parametrize("api", ["bmm_fp8", "mm_fp8"])
+@pytest.mark.parametrize("m", [1, 128])
+def test_bmm_fp8_cutlass_pdl_waits_for_scale(m: int, api: str) -> None:
+    device = torch.device("cuda")
+    major, minor = get_compute_capability(device)
+    op = bmm_fp8 if api == "bmm_fp8" else mm_fp8
+    if not op.is_backend_supported("cutlass", major * 10 + minor):
+        pytest.skip(f"{api} has no cutlass backend on this GPU.")
+    if major == 12:
+        # SM12x runs a different CUTLASS kernel, with copy kernels before it.
+        pytest.skip("Covers the SM100-family CUTLASS FP8 GEMM only.")
+    torch.manual_seed(0)
+    n = k = 4096
+    input_fp8, input_inv_s = to_float8(
+        torch.randn([1, m, k], device=device, dtype=torch.bfloat16)
+    )
+    mat2 = torch.randn([1, n, k], device=device, dtype=torch.bfloat16)
+    if api == "bmm_fp8":
+        mat2_fp8, mat2_inv_s = to_float8(mat2.transpose(-2, -1))
+        first_scale = input_inv_s
+        expected = torch.empty([1, m, n], device=device, dtype=torch.bfloat16)
+
+        def gemm(scale: torch.Tensor, out: torch.Tensor) -> None:
+            bmm_fp8(
+                input_fp8,
+                mat2_fp8,
+                scale,
+                mat2_inv_s,
+                torch.bfloat16,
+                out,
+                backend="cutlass",
+            )
+
+    else:
+        mat2_fp8, mat2_inv_s = to_float8(mat2[0])
+        first_scale = input_inv_s * mat2_inv_s
+        expected = torch.empty([m, n], device=device, dtype=torch.bfloat16)
+
+        def gemm(scale: torch.Tensor, out: torch.Tensor) -> None:
+            mm_fp8(
+                input_fp8[0], mat2_fp8, scale, torch.bfloat16, out, backend="cutlass"
+            )
+
+    gemm(first_scale, expected)
+
+    # The scale the previous kernel is still producing, as in a dynamic-scale pipeline.
+    # No other kernel may run between that producer and the GEMM.
+    scale_value = first_scale.item()
+    scale = torch.full_like(first_scale, scale_value * 4)
+    out = torch.empty_like(expected)
+    late_store(scale, scale_value)
+    gemm(scale, out)
+
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
 
 if __name__ == "__main__":

@@ -17,11 +17,23 @@ Run with plain Python (workers are spawned here):
 import argparse
 import datetime
 import os
+import sys
 import warnings
+from pathlib import Path
+
+# Find the shared helpers when a launcher runs this script by path.
+if not __package__:
+    for checkout in Path(__file__).resolve().parents:
+        if (checkout / "tests/comm/test_helpers/distributed.py").is_file():
+            sys.path.insert(0, str(checkout))
+            break
+    else:
+        raise ImportError("Could not locate the FlashInfer checkout for this test")
 
 import pytest
 import torch
 import torch.distributed as dist
+
 from tests.comm.test_helpers.distributed import file_rendezvous, gpu_cases
 
 

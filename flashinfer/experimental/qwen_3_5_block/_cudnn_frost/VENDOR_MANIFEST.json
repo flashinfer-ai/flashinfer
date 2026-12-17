@@ -3,7 +3,7 @@
  "commit": "6b21be0e01ffe408c62399b4381d88639c06ddcd",
  "cudnn_frontend_version": "1.33.0",
  "package": "flashinfer.experimental.qwen_3_5_block._cudnn_frost",
- "generated_at": "2026-10-30T21:42:06Z",
+ "generated_at": "2026-12-04T11:11:48Z",
  "files": [
   {
    "path": "QSA/__init__.py",
@@ -1514,11 +1514,13 @@
    "path": "sdpa/fwd/kernels/sm107/decode_d256_f16.py",
    "source": "python/cudnn/sdpa/fwd/kernels/sm107/decode_d256_f16.py",
    "source_sha256": "88fa401150ca9fcbe731cf33ced71033915cbbeb2e4a3d67e63bd01258c50021",
-   "vendored_sha256": "07f6ff69d6199f16dbe22cb90a53d5ab78cbd57c440f4d26f0f9f9b717a02cf4",
+   "vendored_sha256": "b0d3f6d92563a74385974c6db12a8d837c7908eb08a2a498ef4e693b2736854e",
    "license": "MIT",
    "rewritten_imports": 11,
-   "patches": [],
-   "bytes": 70306
+   "patches": [
+    "P8"
+   ],
+   "bytes": 70724
   },
   {
    "path": "sdpa/fwd/kernels/sm107/prefill_d256_f16.py",
@@ -1829,7 +1831,7 @@
   "rewritten_imports": 640,
   "files_with_rewrites": 91,
   "string_sites": 33,
-  "patches": 35
+  "patches": 36
  },
  "dangling_imports": {
   "engines/manifest.py (string site)": [
@@ -2000,6 +2002,10 @@
   [
    "P3",
    "sdpa/fwd/engines.py"
+  ],
+  [
+   "P8",
+   "sdpa/fwd/kernels/sm107/decode_d256_f16.py"
   ]
  ]
 }

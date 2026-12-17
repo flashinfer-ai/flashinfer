@@ -213,7 +213,7 @@ class Bf16Mxfp8CutedslMegaKernelBackend(
         self, t: "MoEEpTensors", workspace: Any, *, quantize_input: bool
     ) -> None:
         del quantize_input
-        from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
+        from flashinfer.moe_ep.backends.mega.kernel.quant_stage import (
             note_staged_tokens,
         )
 
@@ -236,8 +236,8 @@ class Bf16Mxfp8CutedslMegaKernelBackend(
     ) -> torch.Tensor:
         from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
             bf16_mxfp8_mega_moe,
-            staged_tokens,
         )
+        from flashinfer.moe_ep.backends.mega.kernel.quant_stage import staged_tokens
 
         if self.supports_unfinalized_output:
             raise ValueError("finalize_mode=NONE requires compute_unfinalized()")
@@ -271,8 +271,8 @@ class Bf16Mxfp8CutedslMegaKernelBackend(
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
             MegaMoEBf16Mxfp8Inputs,
-            staged_tokens,
         )
+        from flashinfer.moe_ep.backends.mega.kernel.quant_stage import staged_tokens
 
         if not self.supports_unfinalized_output:
             raise ValueError("compute_unfinalized() requires finalize_mode=NONE")
@@ -338,13 +338,11 @@ class Bf16Mxfp8CutedslMegaKernelBackend(
     def _forget_workspace_state(self, workspace) -> None:
         # stage_inputs() memoizes the live-token count on topk_idx.data_ptr();
         # the symmetric heap reuses freed addresses, so evict before the buffer
-        # dies. sys.modules lookup (not an import): if the shim was never
-        # loaded, no memo exists and the heavy import must not happen.
-        import sys
-
-        quant_stage = sys.modules.get(
-            "flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification.quant_stage"
+        # dies.
+        from flashinfer.moe_ep.backends.mega.kernel.quant_stage import (
+            forget_staged_tokens,
         )
+
         topk_idx = getattr(workspace, "topk_idx", None)
-        if quant_stage is not None and topk_idx is not None:
-            quant_stage.forget_staged_tokens(topk_idx)
+        if topk_idx is not None:
+            forget_staged_tokens(topk_idx)

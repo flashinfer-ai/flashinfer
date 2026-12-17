@@ -1,28 +1,26 @@
+import sys
+from pathlib import Path
 from typing import Any
-
-import numpy as np
-import pytest
 
 # Direct script execution puts tests/comm, rather than the checkout, on sys.path.
 if not __package__:
-    import sys
-    from pathlib import Path
-
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+import numpy as np
+import pytest
+import torch
+import torch.distributed as dist
 
 from tests.comm.test_helpers.distributed import (
     file_rendezvous,
     gpu_cases,
     run_processes,
 )
-import torch
-import torch.distributed as dist
-
 import flashinfer.comm as comm
 from flashinfer.utils import get_compute_capability
-
 from flashinfer.comm.mnnvl import TorchDistBackend
 from tests.comm.test_helpers.rank_launch import launch_ranks
+from tests.comm.test_helpers.rmsnorm import rms_norm_reference
 from tests.infra.test_helpers.parametrize import (
     pairwise_product_cases,
     parametrize_product,
@@ -33,7 +31,6 @@ pytestmark = pytest.mark.skipif(
     or get_compute_capability(torch.device("cuda:0"))[0] not in (9, 10, 12),
     reason="trtllm_comm kernels support SM90/SM100/SM12x only",
 )
-
 
 # todo(Yingyi): add benchmark and quant test
 
@@ -1010,9 +1007,7 @@ def _ws2_torch_reference(x_all, residual, gamma, weight_bias):
     """fp32 sum -> bf16, + residual -> bf16, RMSNorm in fp32 -> bf16."""
     s = torch.stack([x.float() for x in x_all]).sum(0).to(residual.dtype)
     h = (s.float() + residual.float()).to(residual.dtype)
-    hf = h.float()
-    rstd = torch.rsqrt(hf.pow(2).mean(-1, keepdim=True) + _WS2_EPS)
-    return s, h, (hf * rstd * (weight_bias + gamma.float())).to(residual.dtype)
+    return s, h, rms_norm_reference(h, gamma, eps=_WS2_EPS, weight_bias=weight_bias)
 
 
 def _ws2_alias(aliasing, x, residual):
