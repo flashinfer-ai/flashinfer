@@ -60,6 +60,8 @@ from .jit import (
 from .page import get_seq_lens
 from .prefill import (
     _trtllm_gen_block_table,
+    _trtllm_gen_check_graph_plan,
+    _trtllm_gen_compact_io,
     _trtllm_gen_counter,
     _trtllm_gen_paged_v,
     get_batch_prefill_jit_module,
@@ -1458,6 +1460,7 @@ _PLAN_ROUTE_STATE = (
     "_use_token_head_sf",
     "_block_tables",
     "_user_block_tables",
+    "_user_block_tables_view",
     "_max_kv_len",
     "_page_size",
     "_paged_kv_indptr_buf",
@@ -2209,7 +2212,7 @@ class BatchDecodeWithPagedKVCacheWrapper:
         _check_workspace_buffer_alignment(
             self._float_workspace_buffer, "float_workspace_buffer"
         )
-        user_block_tables = block_tables is not None
+        user_block_tables = block_tables is not None and block_tables.is_contiguous()
         del block_tables, rope_scale, rope_theta, sm_scale
         backend = self._backend
         batch_size = len(last_page_len)
@@ -2951,6 +2954,14 @@ class BatchDecodeWithPagedKVCacheWrapper:
                 self._backend = "trtllm-gen"
             elif self._backend == "trtllm-gen":
                 self._backend = "auto"
+        if self.is_cuda_graph_enabled and self._backend == "trtllm-gen":
+            _trtllm_gen_check_graph_plan(
+                block_tables,
+                self._trtllm_gen_multi_ctas_kv_counter_buffer,
+                batch_size,
+                num_qo_heads,
+                self.device,
+            )
         if window_right != 0 and self._backend != "cute-dsl":
             raise NotImplementedError(
                 "BatchDecodeWithPagedKVCacheWrapper only supports window_right != 0 "
@@ -3056,6 +3067,8 @@ class BatchDecodeWithPagedKVCacheWrapper:
         self._num_kv_heads = num_kv_heads
         self._block_tables: Optional[torch.Tensor] = block_tables
         self._user_block_tables = block_tables is not None
+        # The caller's view: a staged compact copy must be rebuilt from it on replan.
+        self._user_block_tables_view = block_tables
         self._max_kv_len: Optional[int] = None
 
         use_xqa_mtp_decode = _is_xqa_mtp_decode_supported(
@@ -4010,6 +4023,7 @@ class BatchDecodeWithPagedKVCacheWrapper:
                 f"{planned_q_len}; re-plan with the matching q_len_per_req."
             )
 
+        out_dst = None
         if self._backend == "trtllm-gen":
             v_cache = _trtllm_gen_paged_v(k_cache, v_cache)
         # Convert NHD layout to HND for trtllm-gen backend
@@ -4148,6 +4162,8 @@ class BatchDecodeWithPagedKVCacheWrapper:
         else:
             out_dtype = getattr(self, "_cached_o_data_type", None) or q.dtype
             check_shape_dtype_device(out, q.shape, out_dtype, q.device, "out")
+        if self._backend == "trtllm-gen":
+            out, sinks, out_dst = _trtllm_gen_compact_io(out, sinks)
 
         if self._backend == "cute-dsl":
             if kv_cache_sf is not None:
@@ -4528,6 +4544,9 @@ class BatchDecodeWithPagedKVCacheWrapper:
             else:
                 out *= v_scale
 
+        if out_dst is not None:
+            out_dst.copy_(out)
+            out = out_dst
         return (out, lse) if return_lse else out
 
     def forward_return_lse(
@@ -6461,7 +6480,7 @@ def fast_decode_plan(
             rope_scale=rope_scale,
             rope_theta=rope_theta,
             non_blocking=non_blocking,
-            block_tables=self._block_tables
+            block_tables=getattr(self, "_user_block_tables_view", self._block_tables)
             if getattr(self, "_user_block_tables", False)
             else None,
             fixed_split_size=fixed_split_size,

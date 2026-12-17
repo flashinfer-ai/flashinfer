@@ -750,3 +750,155 @@ def test_paged_auto_workspace_size_does_not_size_fa2_for_trtllm_gen():
         w.workspace_size(*args, causal=True, q_data_type=torch.bfloat16)
     w.plan(*args, causal=True, q_data_type=torch.bfloat16)
     assert w._backend == "trtllm-gen"
+
+
+def test_decode_fast_replan_restages_a_strided_block_table():
+    hq, hk, d = 32, 8, 128
+    kv, indptr, indices, last, table = _pool([64, 64], hk, d, torch.bfloat16)
+    q = torch.randn(2, hq, d, device="cuda", dtype=torch.bfloat16)
+    wide = torch.zeros(2, 2, dtype=torch.int32, device="cuda")
+    wide[:, 0] = table[:, 0]
+    strided = wide[:, :1]
+    w, _ = _decode(
+        "auto", q, kv, indptr, indices, last, hq, hk, d, block_tables=strided
+    )
+    assert w.resolved_backend == "trtllm-gen"
+    wide[:, 0] = table[:, 0].flip(0)
+    swapped = indices.flip(0).contiguous()
+    flashinfer.decode.fast_decode_plan(
+        w,
+        indptr,
+        swapped,
+        last,
+        hq,
+        hk,
+        d,
+        PAGE,
+        q_data_type=torch.bfloat16,
+        kv_data_type=torch.bfloat16,
+        sm_scale=1 / math.sqrt(d),
+    )
+    out = w.run(q, (kv[:, 0], kv[:, 1]))
+    _, ref = _decode(
+        "trtllm-gen",
+        q,
+        kv,
+        indptr,
+        swapped,
+        last,
+        hq,
+        hk,
+        d,
+        block_tables=table.flip(0).contiguous(),
+    )
+    assert torch.equal(out, ref)
+
+
+def test_prefill_graph_replan_refusal_leaves_the_captured_plan():
+    hq, hk, d, q_lens, kv_lens = 32, 8, 128, [64, 64], [1024, 1024]
+    kv, indptr, indices, last, table = _pool(kv_lens, hk, d, torch.bfloat16)
+    q = torch.randn(sum(q_lens), hq, d, device="cuda", dtype=torch.bfloat16) * 0.5
+    qo = torch.tensor([0, 64, 128], dtype=torch.int32)
+    w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+        _ws(),
+        "HND",
+        use_cuda_graph=True,
+        qo_indptr_buf=torch.empty(3, dtype=torch.int32, device="cuda"),
+        paged_kv_indptr_buf=torch.empty(3, dtype=torch.int32, device="cuda"),
+        paged_kv_indices_buf=torch.empty(
+            int(indptr[-1]), dtype=torch.int32, device="cuda"
+        ),
+        paged_kv_last_page_len_buf=torch.empty(2, dtype=torch.int32, device="cuda"),
+        backend="trtllm-gen",
+    )
+    kw = dict(
+        causal=True,
+        q_data_type=torch.bfloat16,
+        seq_lens=torch.tensor(kv_lens, dtype=torch.int32),
+    )
+    w.plan(qo, indptr, indices, last, hq, hk, d, PAGE, block_tables=table, **kw)
+    out = torch.empty_like(q)
+    w.run(q, (kv[:, 0], kv[:, 1]), out=out)
+    ref = out.clone()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        w.run(q, (kv[:, 0], kv[:, 1]), out=out)
+    with pytest.raises(ValueError, match="contiguous"):
+        w.plan(
+            torch.tensor([0, 32, 128], dtype=torch.int32),
+            indptr,
+            indices,
+            last,
+            hq,
+            hk,
+            d,
+            PAGE,
+            block_tables=_strided_table(table),
+            **kw,
+        )
+    out.zero_()
+    graph.replay()
+    assert torch.equal(out, ref)
+
+
+def test_decode_auto_trtllm_gen_writes_a_strided_out_and_reads_expanded_sinks():
+    hq, hk, d = 64, 8, 64
+    kv, indptr, indices, last, _ = _pool([700, 3000], hk, d, torch.bfloat16)
+    q = torch.randn(2, hq, d, device="cuda", dtype=torch.bfloat16)
+    sinks = torch.full((hq,), 0.5, device="cuda")
+    w, ref = _decode("auto", q, kv, indptr, indices, last, hq, hk, d, sinks=sinks)
+    assert w.resolved_backend == "trtllm-gen"
+    backing = torch.zeros(2, 2, hq, d, device="cuda", dtype=torch.bfloat16)
+    w.run(
+        q,
+        (kv[:, 0], kv[:, 1]),
+        out=backing[:, 0],
+        sinks=torch.tensor([0.5], device="cuda").expand(hq),
+    )
+    assert torch.equal(backing[:, 0], ref)
+    assert not backing[:, 1].any()
+
+
+def test_prefill_auto_trtllm_gen_writes_a_strided_out():
+    hq, hk, d, q_lens, kv_lens = 32, 8, 128, [512, 300], [512, 300]
+    kv, indptr, indices, last, table = _pool(kv_lens, hk, d, torch.bfloat16)
+    q = torch.randn(sum(q_lens), hq, d, device="cuda", dtype=torch.bfloat16) * 0.5
+    qo = torch.tensor([0, *torch.tensor(q_lens).cumsum(0).tolist()], dtype=torch.int32)
+    w, ref = _prefill(
+        "auto", q, kv, qo, indptr, indices, last, table, kv_lens, hq, hk, d
+    )
+    assert w._backend == "trtllm-gen"
+    backing = torch.zeros(q.shape[0], 2, hq, d, device="cuda", dtype=torch.bfloat16)
+    w.run(q, (kv[:, 0], kv[:, 1]), out=backing[:, 0])
+    assert torch.equal(backing[:, 0], ref)
+    assert not backing[:, 1].any()
+
+
+def test_prefill_auto_cudnn_sink_fallback_reads_v_with_its_own_strides():
+    hq, hk, d = 64, 8, 64
+    q_lens, kv_lens = [128], [16384]
+    kv, indptr, indices, last, table = _pool(kv_lens, hk, d, torch.bfloat16)
+    q = torch.randn(sum(q_lens), hq, d, device="cuda", dtype=torch.bfloat16) * 0.5
+    qo = torch.tensor([0, 128], dtype=torch.int32)
+    sinks = torch.randn(hq, device="cuda")
+    w, ref = _prefill(
+        "auto",
+        q,
+        kv,
+        qo,
+        indptr,
+        indices,
+        last,
+        table,
+        kv_lens,
+        hq,
+        hk,
+        d,
+        sinks=sinks,
+    )
+    if w._backend != "cudnn":
+        pytest.skip("this cuDNN install does not serve the paged auto rule")
+    k, v = _strided_v(kv)
+    out = torch.empty_like(ref)
+    w.run(q, (k, v), out=out, sinks=sinks)
+    assert torch.equal(out, ref)

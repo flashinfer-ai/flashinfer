@@ -145,33 +145,50 @@ from .utils import (
 )
 
 
+def _trtllm_gen_check_graph_plan(table, counter, batch_size, num_qo_heads, device):
+    """Refusals of a captured trtllm-gen replan, checked before any live metadata write."""
+    if table is not None and not table.is_contiguous():
+        raise ValueError(
+            "trtllm-gen reads block_tables as a contiguous row-major table; a "
+            "captured plan cannot stage a copy, so pass a contiguous block_tables"
+        )
+    if counter is not None:
+        needed = get_trtllm_gen_multi_ctas_kv_counter_bytes(
+            batch_size, num_qo_heads, get_device_sm_count(device)
+        )
+        if counter.numel() * counter.element_size() < needed:
+            raise ValueError(
+                "this replan needs a larger trtllm-gen multi-CTA counter than the "
+                "captured one; use a separate wrapper"
+            )
+
+
 def _trtllm_gen_block_table(table, cuda_graph):
     """The native trtllm-gen launchers read the block table as a compact row-major table."""
     if table is None or table.is_contiguous():
         return table
     if cuda_graph:
-        raise ValueError(
-            "trtllm-gen reads block_tables as a contiguous row-major table; a "
-            "captured plan cannot stage a copy, so pass a contiguous block_tables"
-        )
+        _trtllm_gen_check_graph_plan(table, None, 0, 0, None)
     return table.contiguous()
 
 
 def _trtllm_gen_counter(old, batch_size, num_qo_heads, device, cuda_graph):
     """A captured launch keeps the counter's address: reuse it across graph replans."""
     if cuda_graph and old is not None:
-        needed = get_trtllm_gen_multi_ctas_kv_counter_bytes(
-            batch_size, num_qo_heads, get_device_sm_count(device)
-        )
-        if old.numel() * old.element_size() >= needed:
-            return old
-        raise ValueError(
-            "this replan needs a larger trtllm-gen multi-CTA counter than the "
-            "captured one; use a separate wrapper"
-        )
+        _trtllm_gen_check_graph_plan(None, old, batch_size, num_qo_heads, device)
+        return old
     return _get_trtllm_gen_multi_ctas_kv_counter_buffer(
         batch_size, num_qo_heads, get_device_sm_count(device), device
     )
+
+
+def _trtllm_gen_compact_io(out, sinks):
+    """The native launchers write ``out`` and read ``sinks`` as dense blocks from their pointers."""
+    if sinks is not None and not sinks.is_contiguous():
+        sinks = sinks.contiguous()
+    if out is not None and not out.is_contiguous():
+        return torch.empty_like(out, memory_format=torch.contiguous_format), sinks, out
+    return out, sinks, None
 
 
 def _trtllm_gen_paged_v(k_cache, v_cache):
@@ -6389,6 +6406,15 @@ class BatchPrefillWithPagedKVCacheWrapper:
                     "The length of paged_kv_indices exceeds the allocated buffer size."
                 )
 
+            if self._backend == "trtllm-gen":
+                _trtllm_gen_check_graph_plan(
+                    block_tables,
+                    self._trtllm_gen_multi_ctas_kv_counter_buffer,
+                    batch_size,
+                    num_qo_heads,
+                    self.device,
+                )
+
             def stage_copy(dst, src, asynchronous):
                 if accepted is None:
                     dst.copy_(src, non_blocking=asynchronous)
@@ -7723,8 +7749,10 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 out, q.shape[:-1] + (out_head_dim,), out_dtype, q.device, "out"
             )
 
+        out_dst = None
         if self._backend == "trtllm-gen":
             v_cache = _trtllm_gen_paged_v(k_cache, v_cache)
+            out, sinks, out_dst = _trtllm_gen_compact_io(out, sinks)
         # Convert NHD layout to HND for trtllm-gen backend
         if self._backend == "trtllm-gen" and self._kv_layout == "NHD":
             k_cache = k_cache.transpose(-3, -2)
@@ -7787,7 +7815,7 @@ class BatchPrefillWithPagedKVCacheWrapper:
             # cuDNN (gpt-oss D64 over 16K-32K caches: 1.4-2.6x).
             return trtllm_batch_context_with_kv_cache(
                 q,
-                (k_cache, v_cache),
+                (k_cache, _trtllm_gen_paged_v(k_cache, v_cache)),
                 self._float_workspace_buffer,
                 _trtllm_gen_block_table(self._block_tables, cuda_graph=False),
                 self._kv_lens_buffer[: self._batch_size],
@@ -7802,7 +7830,7 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 out=out,
                 kv_layout="HND",
                 enable_pdl=enable_pdl,
-                sinks=sinks,
+                sinks=sinks.contiguous(),
                 causal=self._causal,
                 multi_ctas_kv_counter_buffer=self._trtllm_gen_multi_ctas_kv_counter_buffer,
             )
@@ -8061,6 +8089,9 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 lse_layout,
                 lse_out,
             )
+        if out_dst is not None:
+            out_dst.copy_(out)
+            out = out_dst
         return (out, lse) if return_lse else out
 
     run_return_lse = functools.partialmethod(run, return_lse=True)
