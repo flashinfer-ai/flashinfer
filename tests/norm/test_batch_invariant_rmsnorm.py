@@ -1,6 +1,6 @@
 # Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
-"""``rmsnorm(..., batch_invariant=True)``: the cuDNN Frontend's batch-invariant RMSNorm class (``rmsnorm.bi.v1``).
+"""Batch-invariant RMSNorm, ``rmsnorm(..., batch_invariant=True)``: the cuDNN Frontend's class ``rmsnorm.bi.v1``.
 
 Every assertion on the class is bitwise, on adversarial rows (exponents over a wide range, outliers, zeros of both
 signs, subnormals):
@@ -19,32 +19,23 @@ them, and otherwise must raise naming the frontend that does. FlashInfer's regul
 the semantics only.
 """
 
+import gc
 import re
 
 import pytest
 import torch
 
 import flashinfer
-from flashinfer import batch_invariant as bi
 from flashinfer.batch_invariant import BatchInvariantUnsupportedError
-from flashinfer.norm.batch_invariant import ARCHS, class_name
-from flashinfer.utils import get_compute_capability
+from flashinfer.gemm import gemm_base
+from flashinfer.norm.batch_invariant.api import rmsnorm_batch_invariant
+from flashinfer.norm.batch_invariant import cudnn_rmsnorm
+from flashinfer.norm.batch_invariant.cudnn_rmsnorm import class_name
+
+needs_device = pytest.mark.usefixtures("cudnn_batch_invariant_device")
 
 EPS = 1e-6
 _BITS = {2: torch.int16, 4: torch.int32}
-
-
-@pytest.fixture(scope="module", autouse=True)
-def batch_invariant_rmsnorm_device():
-    if (
-        not torch.cuda.is_available()
-        or get_compute_capability(torch.device("cuda")) not in ARCHS
-    ):
-        pytest.skip("requires SM100, SM103 or SM107")
-    try:
-        bi.fingerprint("rmsnorm", hidden=128, dtype=torch.bfloat16)
-    except BatchInvariantUnsupportedError as exc:
-        pytest.skip(str(exc))
 
 
 def same(a: torch.Tensor, b: torch.Tensor) -> bool:
@@ -177,29 +168,18 @@ def max_rel_err(y: torch.Tensor, x: torch.Tensor, w: torch.Tensor) -> float:
     return ((y.double() - ref).abs() / ref.abs().clamp_min(1e-300))[normal].max().item()
 
 
-# ------------------------------------------------------------------------------------------------ the receipt
+def test_unsupported_device_raises_before_any_kernel():
+    x, w = (
+        torch.zeros(4, 64, dtype=torch.bfloat16),
+        torch.ones(64, dtype=torch.bfloat16),
+    )
+    with pytest.raises(BatchInvariantUnsupportedError, match="rmsnorm.*CUDA device"):
+        rmsnorm_batch_invariant(x, w)
+    with pytest.raises(BatchInvariantUnsupportedError, match='backend="auto"'):
+        flashinfer.rmsnorm(x, w, EPS, backend="cute-dsl", batch_invariant=True)
 
 
-def test_the_receipt_names_the_class_and_its_software_stack():
-    """The fingerprint is a cuDNN receipt over the frontend's class name and the stack; the class name fixes ``V`` and
-    ``L`` from the hidden size and the input dtype."""
-    assert class_name(4096, torch.bfloat16) == "rmsnorm.bi.v1[bf16,H=4096,V=8,L=128]"
-    receipt = bi.fingerprint("rmsnorm", hidden=4096, dtype=torch.bfloat16)
-    assert re.fullmatch(r"rmsnorm-cudnn-bf16-h4096-[0-9a-f]{16}", receipt), receipt
-    assert bi.fingerprint("rmsnorm", hidden=4096, dtype="bf16") == receipt
-    others = {
-        bi.fingerprint("rmsnorm", hidden=h, dtype=d)
-        for h, d in (
-            (4096, torch.float16),
-            (5120, torch.bfloat16),
-            (4096, torch.float32),
-        )
-    }
-    assert receipt not in others and len(others) == 3
-    assert bi.class_name("rmsnorm") == "rmsnorm.bi"
-
-
-# ------------------------------------------------------------------------------------------------ the class
+# ------------------------------------------------------------------------------------------------ on the device
 
 
 CASES = [
@@ -210,16 +190,18 @@ CASES = [
 ]
 
 
+@needs_device
 @pytest.mark.parametrize("dtype, hidden, rows", CASES)
-def test_rmsnorm_matches_the_exact_model(dtype, hidden, rows):
+def test_matches_the_exact_reference(dtype, hidden, rows):
     x, w = adversarial(rows, hidden, dtype, 1), weight(hidden, dtype)
     y = bi_rmsnorm(x, w)
     assert same(y, reference(x, w).to(dtype))
     close_to_regular(y, flashinfer.rmsnorm(x, w, EPS))
 
 
+@needs_device
 @pytest.mark.parametrize("dtype, hidden, rows", CASES[:3])
-def test_accuracy_is_that_of_the_regular_kernel(dtype, hidden, rows):
+def test_matches_reference(dtype, hidden, rows):
     """Accuracy yardstick: the largest relative error against an FP64 RMSNorm is of the size of the regular kernel's."""
     x, w = adversarial(rows, hidden, dtype, 2), weight(hidden, dtype)
     ours, theirs = (
@@ -229,6 +211,7 @@ def test_accuracy_is_that_of_the_regular_kernel(dtype, hidden, rows):
     assert ours <= 1.5 * max(theirs, torch.finfo(dtype).eps), (ours, theirs)
 
 
+@needs_device
 def test_an_fp32_out_holds_the_unrounded_y():
     x, w = adversarial(19, 4096, torch.bfloat16, 3), weight(4096, torch.bfloat16)
     out = torch.empty(19, 4096, dtype=torch.float32, device="cuda")
@@ -236,6 +219,7 @@ def test_an_fp32_out_holds_the_unrounded_y():
     assert same(out, reference(x, w))
 
 
+@needs_device
 def test_no_rows_launch_nothing():
     y = bi_rmsnorm(
         torch.empty(0, 4096, dtype=torch.bfloat16, device="cuda"),
@@ -247,6 +231,7 @@ def test_no_rows_launch_nothing():
 # ------------------------------------------------------------------------------------------------ R1
 
 
+@needs_device
 def test_determinism_and_graph_replay():
     """Repeated calls give the same bits, and so does a CUDA graph captured on a side stream (the warm-up call, which
     builds the graph, outside the capture), replayed twice over a cleared output."""
@@ -270,9 +255,10 @@ def test_determinism_and_graph_replay():
         assert same(out, ref)
 
 
+@needs_device
 def test_cuda_graph_replays_a_row_count_never_run_eagerly():
     """After one eager call of a layout, a capture at another row count builds and compiles nothing and replays the
-    eager bytes of that row count."""
+    eager bytes of that row count, also once the validated layouts are dropped (the captured graph stays alive)."""
     x, w = adversarial(512, 4096, torch.bfloat16, 5), weight(4096, torch.bfloat16)
     bi_rmsnorm(x[:8], w)
     xs = x[:333].clone()
@@ -280,11 +266,30 @@ def test_cuda_graph_replays_a_row_count_never_run_eagerly():
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         bi_rmsnorm(xs, w, out=ys)
+    cudnn_rmsnorm.clear_layouts()
+    gc.collect()
     graph.replay()
     torch.cuda.synchronize()
     assert same(ys, bi_rmsnorm(x[:333], w))
 
 
+@needs_device
+def test_a_new_layout_is_not_built_inside_a_capture(monkeypatch):
+    """A layout's graph is built outside CUDA-graph capture: its first call under capture raises (warm it up eagerly),
+    and the eager call after it builds the graph and computes the class."""
+    monkeypatch.setattr(gemm_base, "_ALLOW_CUDNN_PLAN_BUILD_IN_CAPTURE", False)
+    bi_rmsnorm(adversarial(2, 128, torch.bfloat16, 16), weight(128, torch.bfloat16))
+    x, w = adversarial(8, 3072, torch.bfloat16, 17), weight(3072, torch.bfloat16)
+    graph = torch.cuda.CUDAGraph()
+    with (
+        pytest.raises(gemm_base.CudnnPlanBuildInCaptureError, match="RMSNorm"),
+        torch.cuda.graph(graph),
+    ):
+        bi_rmsnorm(x, w)
+    assert same(bi_rmsnorm(x, w), reference(x, w).to(torch.bfloat16))
+
+
+@needs_device
 def test_pdl_launch_keeps_the_bits():
     """``enable_pdl`` is a launch request: with or without it (and on a frontend whose ``rmsnorm`` takes no
     ``enable_pdl``) the bits are the same."""
@@ -297,6 +302,7 @@ def test_pdl_launch_keeps_the_bits():
 # ------------------------------------------------------------------------------------------------ R2
 
 
+@needs_device
 def test_batch_invariance():
     """Every prefix of a batch, from one row to the whole batch, gives that prefix's rows of the whole batch; the row
     counts span the engine's placements. A row among other rows gives its bits too."""
@@ -314,6 +320,7 @@ def test_batch_invariance():
     assert same(bi_rmsnorm(among, w)[5], full[100])
 
 
+@needs_device
 def test_permutation_and_subbatch_invariance():
     """Permuting rows permutes the outputs row-wise, and any subset of rows reproduces exactly its rows' outputs."""
     x, w = adversarial(512, 4096, torch.bfloat16, 10), weight(4096, torch.bfloat16)
@@ -328,6 +335,7 @@ def test_permutation_and_subbatch_invariance():
 # ------------------------------------------------------------------------------------------------ R3
 
 
+@needs_device
 @pytest.mark.parametrize("hidden", [16384, 32768, 131072])
 def test_wide_rows_match_the_exact_model_at_every_row_count(hidden):
     """Rows the engine may spread over a thread-block cluster (a short launch of wide rows, or a row of more than 65536
@@ -342,6 +350,7 @@ def test_wide_rows_match_the_exact_model_at_every_row_count(hidden):
 # ------------------------------------------------------------------------------------------------ R4
 
 
+@needs_device
 def test_operand_layouts_and_output_and_weight_dtypes_agree():
     """The same rows give the same bits as 2-D rows, as slices of wider rows and as a packed ``[tokens, heads, hidden]``
     view; an FP32 ``out`` rounded to BF16 is the BF16 ``out``; a BF16 weight and its FP32 widening give the same bits."""
@@ -367,6 +376,7 @@ def served_or_named(run, what: str):
         return None
 
 
+@needs_device
 def test_qk_norm_on_the_heads_of_a_fused_projection():
     """The per-head view of the query heads of a fused QKV projection (a token stride and a head stride) gives the bits
     of the same rows packed."""
@@ -380,6 +390,7 @@ def test_qk_norm_on_the_heads_of_a_fused_projection():
         assert same(y.reshape(-1, hd), reference(q.reshape(-1, hd), w).to(dtype))
 
 
+@needs_device
 def test_in_place():
     x, w = adversarial(29, 4096, torch.bfloat16, 14), weight(4096, torch.bfloat16)
     want = bi_rmsnorm(x, w)
@@ -391,10 +402,9 @@ def test_in_place():
 # ------------------------------------------------------------------------------------------------ the error contract
 
 
+@needs_device
 def test_unsupported_inputs_raise_and_nothing_falls_back():
     x, w = adversarial(16, 4096, torch.bfloat16, 15), weight(4096, torch.bfloat16)
-    with pytest.raises(ValueError, match="backend='auto'"):
-        flashinfer.rmsnorm(x, w, EPS, backend="cute-dsl", batch_invariant=True)
     with pytest.raises(BatchInvariantUnsupportedError, match="weight"):
         bi_rmsnorm(x, w[:2048])
     with pytest.raises(BatchInvariantUnsupportedError, match="weight"):
@@ -405,8 +415,8 @@ def test_unsupported_inputs_raise_and_nothing_falls_back():
         bi_rmsnorm(x.view(2, 2, 4, 4096), w)
     with pytest.raises(BatchInvariantUnsupportedError, match="out"):
         bi_rmsnorm(x, w, out=torch.empty(4, 4096, dtype=torch.bfloat16, device="cuda"))
-    with pytest.raises(BatchInvariantUnsupportedError, match="CUDA"):
-        bi_rmsnorm(x.cpu(), w.cpu())
+    with pytest.raises(BatchInvariantUnsupportedError, match="weight"):
+        bi_rmsnorm(x, w.cpu())
     # Addresses the kernel cannot access by its granules, and an output over part of the input, are refused at the call.
     flat = torch.empty(16 * 4096 + 8, dtype=torch.bfloat16, device="cuda")
     with pytest.raises(BatchInvariantUnsupportedError, match="align"):

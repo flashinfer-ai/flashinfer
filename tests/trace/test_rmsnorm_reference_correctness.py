@@ -32,7 +32,7 @@ def _batch_invariant_class_runs_here() -> bool:
     if not torch.cuda.is_available():
         return False
     import flashinfer.batch_invariant as bi
-    from flashinfer.norm.batch_invariant import ARCHS
+    from flashinfer.norm.batch_invariant.api import ARCHS
 
     if not bi.is_supported_device(torch.device("cuda"), ARCHS):
         return False

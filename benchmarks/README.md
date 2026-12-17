@@ -102,6 +102,7 @@ Currently supports testing attention, gemm, fused MOE, normalization, quantizati
     - `fused_add_rmsnorm_quant` - Fused residual add + RMSNorm with FP8 quantized output.
     - `rmsnorm_fp4quant` - RMSNorm with FP4 quantized output (CuTe-DSL, Blackwell SM10.0+).
     - `add_rmsnorm_fp4quant` - Fused residual add + RMSNorm with FP4 quantized output (CuTe-DSL, Blackwell SM10.0+).
+    - Batch-invariant mode: `--backends batch_invariant` runs `rmsnorm` with `batch_invariant=True` (SM100 / SM103 / SM107). See [Batch-invariant mode](#batch-invariant-mode).
 - Quantization:
     - `mxfp8_quantize` - Quantize tensor to MxFP8 format (Blackwell SM10.0+).
     - `mxfp4_quantize` - Quantize tensor to MxFP4 format (Blackwell SM10.0+).
@@ -318,6 +319,8 @@ never on the batch size, the row's position in the batch or the kernel configura
   kernel: there `--autotune` profiles the class's top configurations (reported as `batch_invariant_autotune`).
   `--autotune` also applies to the other GEMM backends that support it.
 - `log_softmax`, `log_probs` and `mm_mxfp8_mxfp4` use `batch_invariant` as their sole benchmark backend and select it by default.
+- `rmsnorm` runs cuDNN's batch-invariant RMSNorm plan; the warm-up builds its graph, so the timed calls are the kernel's.
+  `benchmarks/bench_batch_invariant_rmsnorm.py` measures the host time of an eager call against the regular `rmsnorm`.
 
 ### Attention Flags
 | Flag                     | Description                                                                                                 |

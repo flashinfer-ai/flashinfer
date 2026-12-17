@@ -28,6 +28,7 @@ from .flashinfer_benchmark_utils import (
     dtype_str_to_torch_dtype,
     get_device,
     print_perf_metrics,
+    probe_backends,
     is_close_stats,
     filter_backends_by_compute_capability,
     warn_if_pdl_unsupported,
@@ -428,6 +429,13 @@ def testRmsnorm(args):
             )
         else:
             raise ValueError(f"Unsupported backend: {backend}")
+
+    backends = probe_backends(
+        backends, run_backend, input_tensor, weight, only=("batch_invariant",)
+    )
+    if len(backends) == 0:
+        print("[ERROR] No backends to test. Exiting.")
+        return res
 
     # Reference: PyTorch implementation of RMSNorm
     has_reference_output = False
