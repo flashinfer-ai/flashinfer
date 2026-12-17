@@ -1951,58 +1951,61 @@ def test_auto_mixed_length_masked_prefill(graph, klass, real_routing, attention_
     """A custom mask over requests of different query lengths through ``backend="auto"`` as shipped, eager and on a
     ``use_cuda_graph=True`` wrapper: served wherever FlashInfer's class is the delegate (SM107, or every architecture it
     serves under ``set_attention_class("flashinfer")``) and, eagerly, by cuDNN's class with key_mask over THD queries
-    (cuDNN-FE #3413); refused at plan() with the typed error naming the opt-out elsewhere."""
+    (cuDNN-FE #3413); refused at plan() with the typed error naming the opt-out elsewhere. A served graph wrapper is
+    captured once, replanned with other query lengths, KV lengths and mask bits, and its replay has an eager plan's bits."""
     from flashinfer.attention.batch_invariant import wrappers
 
     attention_class(klass)
     cc = torch.cuda.get_device_capability()
+    if klass == "flashinfer" and cc not in wrappers.ATTENTION_ARCHS:
+        pytest.skip("FlashInfer's class has no kernel on this architecture")
     d, dtype = 128, torch.bfloat16
-    q_lens, kv_lens = [300, 5, 130, 40], [1500, 700, 300, 2500]
-    qo_host = [0] + torch.tensor(q_lens).cumsum(0).tolist()
-    cache, perm, q = _graph_pool(d, dtype, qo_host[-1])
-    indptr, idx, last = _graph_tables(kv_lens, perm)
-    masks = [
-        _tree_masks(ql, [kv], seed=7 + r)[0]
-        for r, (ql, kv) in enumerate(zip(q_lens, kv_lens, strict=True))
+    steps = [
+        ([300, 5, 130, 40], [1500, 700, 300, 2500], 7),
+        ([120, 9, 200, 31], [900, 1300, 256, 2000], 19),
     ]
-    flat = torch.cat([m.flatten() for m in masks]).cuda()
+    rows = max(sum(ql) for ql, _, _ in steps)
+    cache, perm, q = _graph_pool(d, dtype, rows)
     i32 = dict(dtype=torch.int32, device="cuda")
-    qo = torch.tensor(qo_host, **i32)
-    if graph:
-        w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+
+    def batch(q_lens, kv_lens, seed):
+        qo_host = [0] + torch.tensor(q_lens).cumsum(0).tolist()
+        indptr, idx, last = _graph_tables(kv_lens, perm)
+        masks = [
+            _tree_masks(ql, [kv], seed=seed + r)[0]
+            for r, (ql, kv) in enumerate(zip(q_lens, kv_lens, strict=True))
+        ]
+        flat = torch.cat([m.flatten() for m in masks]).cuda()
+        return qo_host, torch.tensor(qo_host, **i32), indptr, idx, last, masks, flat
+
+    batches = [batch(*st) for st in steps]
+    B = len(steps[0][0])
+
+    def make(graph_):
+        if not graph_:
+            return flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+                _ws(), "NHD", backend="auto", batch_invariant=True
+            )
+        return flashinfer.BatchPrefillWithPagedKVCacheWrapper(
             _ws(),
             "NHD",
             use_cuda_graph=True,
-            qo_indptr_buf=torch.zeros(len(q_lens) + 1, **i32),
-            paged_kv_indptr_buf=torch.zeros(len(q_lens) + 1, **i32),
+            qo_indptr_buf=torch.zeros(B + 1, **i32),
+            paged_kv_indptr_buf=torch.zeros(B + 1, **i32),
             paged_kv_indices_buf=torch.zeros(_GRAPH_POOL, **i32),
-            paged_kv_last_page_len_buf=torch.zeros(len(q_lens), **i32),
-            custom_mask_buf=torch.zeros(flat.numel(), dtype=torch.uint8, device="cuda"),
-            mask_indptr_buf=torch.zeros(len(q_lens) + 1, **i32),
-            max_total_num_rows=qo_host[-1],
+            paged_kv_last_page_len_buf=torch.zeros(B, **i32),
+            custom_mask_buf=torch.zeros(
+                max(b[-1].numel() for b in batches), dtype=torch.uint8, device="cuda"
+            ),
+            mask_indptr_buf=torch.zeros(B + 1, **i32),
+            max_total_num_rows=rows,
             backend="auto",
             batch_invariant=True,
         )
-    else:
-        w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
-            _ws(), "NHD", backend="auto", batch_invariant=True
-        )
-    on_fi = cc in wrappers.ATTENTION_ARCHS and (
-        klass == "flashinfer" or cc not in wrappers.AUTO_CUDNN_ARCHS
-    )
-    if klass == "flashinfer" and cc not in wrappers.ATTENTION_ARCHS:
-        pytest.skip("FlashInfer's class has no kernel on this architecture")
-    assert (
-        isinstance(
-            getattr(w._batch_invariant, "delegate", w._batch_invariant),
-            cudnn_class.CudnnBatchInvariantAttention,
-        )
-        != on_fi
-    )
-    served = on_fi or (not graph and cudnn_class.sm100_key_mask_thd(cc))
 
-    def go():
-        w.plan(
+    def plan(w_, b):
+        _, qo, indptr, idx, last, _, flat = b
+        w_.plan(
             qo,
             indptr,
             idx,
@@ -2014,21 +2017,36 @@ def test_auto_mixed_length_masked_prefill(graph, klass, real_routing, attention_
             q_data_type=dtype,
             custom_mask=flat,
         )
-        return w.run(q, cache)
 
+    def check_reference(out, b, kv_lens):
+        qo_host, _, indptr, idx, _, masks, _ = b
+        for r, kv in enumerate(kv_lens):
+            rs = slice(qo_host[r], qo_host[r + 1])
+            pages = idx[int(indptr[r]) : int(indptr[r + 1])]
+            _assert_masked_reference(out[rs], q[rs], cache, pages, kv, masks[r])
+
+    w = make(graph)
+    on_fi = cc in wrappers.ATTENTION_ARCHS and (
+        klass == "flashinfer" or cc not in wrappers.AUTO_CUDNN_ARCHS
+    )
+    assert (
+        isinstance(
+            getattr(w._batch_invariant, "delegate", w._batch_invariant),
+            cudnn_class.CudnnBatchInvariantAttention,
+        )
+        != on_fi
+    )
+    served = on_fi or (not graph and cudnn_class.sm100_key_mask_thd(cc))
+    first = batches[0]
     if not served:
         sm100 = cc in ((10, 0), (10, 3))
         with pytest.raises(
             BatchInvariantUnsupportedError,
             match="set_attention_class" if sm100 else None,
         ):
-            go()
+            plan(w, first)
+            w.run(q[: first[0][-1]], cache)
         return
-    out = go().clone()
-    for r, kv in enumerate(kv_lens):
-        rows = slice(qo_host[r], qo_host[r + 1])
-        pages = idx[int(indptr[r]) : int(indptr[r + 1])]
-        _assert_masked_reference(out[rows], q[rows], cache, pages, kv, masks[r])
     if on_fi:
         from flashinfer.batch_invariant import fingerprint
 
@@ -2040,9 +2058,27 @@ def test_auto_mixed_length_masked_prefill(graph, klass, real_routing, attention_
             assert not fingerprint(
                 name, head_dim=d, device=torch.device("cuda"), **mode
             ).startswith("attn-cudnn-")
-    if graph:  # a replan replays the captured launch
-        out2 = go()
-        assert torch.equal(out2.view(torch.int16), out.view(torch.int16))
+    if not graph:
+        plan(w, first)
+        check_reference(w.run(q[: first[0][-1]], cache), first, steps[0][1])
+        return
+    # one capture, a replan with other lengths and mask bits, a replay over a poisoned output: an eager plan's bits
+    out = torch.empty(rows, H_Q, d, dtype=dtype, device="cuda")
+    plan(w, first)
+    graph_ = _capture(lambda: w.run(q, cache, out=out))
+    eager = make(False)
+    for b, (_, kv_lens, _) in zip(
+        batches[::-1] + batches, steps[::-1] + steps, strict=True
+    ):
+        n = b[0][-1]
+        plan(w, b)
+        out.fill_(float("nan"))
+        graph_.replay()
+        torch.cuda.synchronize()
+        plan(eager, b)
+        ref = eager.run(q[:n], cache)
+        assert torch.equal(out[:n].view(torch.int16), ref.view(torch.int16))
+        check_reference(out, b, kv_lens)
 
 
 @pytest.mark.parametrize("d", [128, 256])
