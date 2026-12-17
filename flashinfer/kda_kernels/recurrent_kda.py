@@ -2092,8 +2092,10 @@ def run_recurrent_kda(
             tree-structured drafts (spec mode only). Token ``i`` continues from
             the state token ``verify_parents[n, i]`` left in its checkpoint
             slot instead of from token ``i - 1``, so a fork reloads that slot.
-            Requires ``parent[i] < i`` for ``i >= 1``; the root entry may be -1
-            or 0. Committing an accepted leaf needs no extra call: pass
+            Requires ``0 <= parent[i] < i`` for ``i >= 1`` (``-1`` is valid only
+            at index 0, it is not a second root); the root entry may be -1 or 0.
+            The slots of one row of ``ssm_state_indices`` must be distinct, since
+            a fork reloads a slot an earlier token wrote. Committing an accepted leaf needs no extra call: pass
             ``num_accepted_tokens = leaf_index + 1`` on the next round. With
             ``None`` the draft is a chain. Checked on device only when
             ``FLASHINFER_VALIDATE_VERIFY_PARENTS=1``; with the check off, an
@@ -2350,6 +2352,8 @@ def run_recurrent_kda(
         sequence_heads = grid_seqs * HV
         use_one_warp = NUM_TOKENS == 1 and sequence_heads >= ONE_WARP_MIN_SEQUENCE_HEADS
         if verify_parents is not None:
+            if not isinstance(verify_parents, torch.Tensor):
+                raise TypeError("verify_parents must be a torch.Tensor")
             if verify_parents.dtype != torch.int32:
                 raise TypeError(
                     f"verify_parents must be int32, got {verify_parents.dtype}"

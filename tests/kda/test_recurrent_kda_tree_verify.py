@@ -102,7 +102,7 @@ def _reference(inp, pool0, slots, parents, n, t=T, root_state=None):
         post = {}
         for j in range(t):
             p = int(parents[i][j])
-            src = init if (j == 0 or p < 0) else post[p]
+            src = init if j == 0 else post[p]
             idx = i * t + j
             post[j], outs[idx] = _node_step(
                 src, q[idx], k[idx], v[idx], g[idx], beta[idx]
@@ -216,6 +216,69 @@ def test_commit_of_an_accepted_leaf_seeds_the_next_round(state_dtype):
     )
     tol = 3e-2 if state_dtype == torch.bfloat16 else 1e-2
     assert _rel(out2[0], ref_out) < tol
+
+
+def test_tree_round_after_commit_with_accepted_tokens():
+    n = 3
+    inp, num_slots, gen = _make_inputs(n, seed=23)
+    pool = _make_pool(num_slots, torch.float32, gen)
+    pool0 = pool.clone()
+    slots = _slots(n)
+    parents = batch_parents(TREES["topk2_depth4"], n, "cuda")
+    _run(inp, pool, slots, parents)
+    _, states = _reference(inp, pool0, slots, parents.tolist(), n)
+    leaf = torch.tensor([7, 4, 3], dtype=torch.int32, device="cuda")
+    inp2, _, _ = _make_inputs(n, seed=24)
+    parents2 = batch_parents(TREES["lopsided"], n, "cuda")
+    out2 = _run(inp2, pool, slots, parents2, num_accepted_tokens=leaf + 1)
+    root_state = [states[(i, int(leaf[i]))] for i in range(n)]
+    ref_out, ref_states = _reference(
+        inp2, pool0, slots, parents2.tolist(), n, root_state=root_state
+    )
+    assert _rel(out2[0], ref_out) < 1e-2
+    for i in range(n):
+        for j in range(T):
+            assert _rel(pool[int(slots[i, j])], ref_states[(i, j)]) < 1e-4, (i, j)
+
+
+def test_random_trees_at_t16_match_the_oracle():
+    import random
+
+    rng = random.Random(7)
+    n, t = 4, 16
+    inp, num_slots, gen = _make_inputs(n, seed=25, t=t)
+    for _ in range(3):
+        pool = _make_pool(num_slots, torch.float32, gen)
+        pool0 = pool.clone()
+        slots = _slots(n, t)
+        tree = [-1] + [rng.randrange(0, i) for i in range(1, t)]
+        parents = batch_parents(tree, n, "cuda")
+        out = _run(inp, pool, slots, parents)
+        ref_out, ref_states = _reference(inp, pool0, slots, parents.tolist(), n, t=t)
+        assert _rel(out[0], ref_out) < 1e-2, tree
+        for i in range(n):
+            for j in range(t):
+                assert _rel(pool[int(slots[i, j])], ref_states[(i, j)]) < 1e-4, tree
+
+
+def test_minus_one_below_the_root_continues_from_the_previous_token():
+    n = 2
+    inp, num_slots, gen = _make_inputs(n, seed=26)
+    pool = _make_pool(num_slots, torch.float32, gen)
+    slots = _slots(n)
+    base = [-1, 0, 1, 1, 3, 3, 5, 2]
+    marked = [-1, 0, -1, 1, 3, 3, 5, 2]
+    out_marked = _run(inp, pool.clone(), slots, batch_parents(marked, n, "cuda"))
+    out_chain_edge = _run(inp, pool.clone(), slots, batch_parents(base, n, "cuda"))
+    assert torch.equal(out_marked, out_chain_edge)
+
+
+def test_non_tensor_parents_raise_type_error():
+    n = 1
+    inp, num_slots, gen = _make_inputs(n, seed=27)
+    pool = _make_pool(num_slots, torch.float32, gen)
+    with pytest.raises(TypeError):
+        _run(inp, pool, _slots(n), list(TREES["chain"]))
 
 
 def test_padded_rows_and_inactive_nodes_stay_in_bounds():
