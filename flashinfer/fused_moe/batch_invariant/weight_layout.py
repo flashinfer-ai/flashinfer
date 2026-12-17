@@ -292,6 +292,8 @@ def _swizzle_128x4_scatter(
 ) -> torch.Tensor:
     src = sf.view(torch.uint8).reshape(E, -1)
     if out is not None:
+        if _tensors_overlap(src, out):
+            src = src.clone()
         out.zero_()
         out[:, idx] = src
         return out
@@ -402,6 +404,14 @@ def _validate_copies(
             align_cls=align_cls,
             check_host_align=check_host_align,
         )
+    for i, (_, dst_i, name_i, _) in enumerate(entries):
+        if dst_i is None:
+            continue
+        for _, dst_j, name_j, _ in entries[i + 1 :]:
+            if dst_j is not None and _tensors_overlap(dst_i, dst_j):
+                raise ValueError(
+                    f"out[{name_i!r}] and out[{name_j!r}] must not share overlapping storage"
+                )
 
 
 def _commit_copies(
@@ -409,9 +419,12 @@ def _commit_copies(
 ) -> List[torch.Tensor]:
     staged: List[torch.Tensor] = [src for src, _, _, _ in entries]
     for i, (src, dst, _, _) in enumerate(entries):
-        if dst is not None and any(
-            entries[j][1] is not None and _tensors_overlap(src, entries[j][1])
-            for j in range(i)
+        if dst is not None and (
+            (src.data_ptr() != dst.data_ptr() and _tensors_overlap(src, dst))
+            or any(
+                entries[j][1] is not None and _tensors_overlap(src, entries[j][1])
+                for j in range(i)
+            )
         ):
             staged[i] = src.clone()
     out_list: List[torch.Tensor] = []
@@ -488,7 +501,7 @@ def prepare_bf16_weights(
             f"the bf16 MoE classes take 1 to {MAX_E} experts (the plan's and the grouped GEMMs' tables), got {E}"
         )
     I = N1 // 2 if gated else N1
-    if tuple(w2.shape) != (E, H, I):
+    if tuple(w2.shape) != (E, H, I) or (gated and N1 % 2):
         raise ValueError(
             f"fc2 {tuple(w2.shape)} does not match fc1 {tuple(w1.shape)} (gated={gated})"
         )
@@ -1124,12 +1137,22 @@ def prepare_fp8_block_quantized_weights(
             _validate_swizzle_out(
                 out_s2, E, numel2, dev, align_cls=MXFP8_CLASS, name="w2_sf"
             )
+            if (
+                out_s1 is not None
+                and out_s2 is not None
+                and _tensors_overlap(out_s1, out_s2)
+            ):
+                raise ValueError(
+                    "out['w1_sf'] and out['w2_sf'] must not share overlapping storage"
+                )
             idx1 = _quant_layout._offsets(N1, H, MXFP8_BLOCK, "128x4", dev).reshape(-1)
             idx2 = _quant_layout._offsets(H, I, MXFP8_BLOCK, "128x4", dev).reshape(-1)
             s1_lin = w1_block_scale.to(dev).view(torch.uint8)
             if gated:
                 s1_lin = interleave_fc1(s1_lin, gate_first=gate_first)
             s2_lin = w2_block_scale.to(dev).view(torch.uint8)
+            if out_s1 is not None and _tensors_overlap(s2_lin, out_s1):
+                s2_lin = s2_lin.clone()
             if not inplace:
                 w1d = w1.to(dev)
                 w1v = (
@@ -1192,15 +1215,27 @@ def restore_fp8_block_weights(
     s1_out = None
     s2_out = None
     swap_s1_inplace = False
+    for sf_name, sf in (
+        ("w1_block_scale", w1_block_scale),
+        ("w2_block_scale", w2_block_scale),
+    ):
+        if sf is not None and (sf.dim() < 2 or sf.shape[0] != E):
+            raise ValueError(
+                f"{sf_name} expert count {sf.shape[0] if sf.dim() >= 1 else sf.shape} does not match w1 ({E})"
+            )
     if w1_block_scale is not None or w2_block_scale is not None:
         if pair_name == FP8BS_VIEW_PAIR:
             if w1_block_scale is not None:
                 if gated and gate_first:
                     if inplace:
-                        if w1_block_scale.dim() != 3 or w1_block_scale.shape[1] % 2:
+                        if (
+                            w1_block_scale.dim() != 3
+                            or w1_block_scale.shape[1] % 2
+                            or not w1_block_scale.is_contiguous()
+                        ):
                             raise ValueError(
-                                f"w1_block_scale must be 3-D with even N-blocks for gated restore, "
-                                f"got {tuple(w1_block_scale.shape)}"
+                                f"w1_block_scale must be contiguous 3-D with even N-blocks for gated restore, "
+                                f"got shape={tuple(w1_block_scale.shape)}, contiguous={w1_block_scale.is_contiguous()}"
                             )
                         swap_s1_inplace = True
                     else:
@@ -1590,12 +1625,22 @@ def prepare_fp4_quantized_weights(
         _validate_swizzle_out(
             out_s2, E, numel2, dev, align_cls=pair.cls, name="gemm2_weights_scale"
         )
+        if (
+            out_s1 is not None
+            and out_s2 is not None
+            and _tensors_overlap(out_s1, out_s2)
+        ):
+            raise ValueError(
+                "out['gemm1_weights_scale'] and out['gemm2_weights_scale'] must not share overlapping storage"
+            )
         idx1 = _quant_layout._offsets(N1, H, pair.block, "128x4", dev).reshape(-1)
         idx2 = _quant_layout._offsets(H, I, pair.block, "128x4", dev).reshape(-1)
         s1 = w1_block_scale.to(dev).view(torch.uint8)
         if gated:
             s1 = interleave_fc1(s1, gate_first=gate_first)
         s2 = w2_block_scale.to(dev).view(torch.uint8)
+        if out_s1 is not None and _tensors_overlap(s2, out_s1):
+            s2 = s2.clone()
         if not inplace:
             w1d = w1.to(dev)
             w1p = (
@@ -1667,6 +1712,14 @@ def restore_fp4_weights(
             f"(w1 {tuple(w1.shape)}, gated={gated})"
         )
     H, I = H_w1, I_w1
+    for sf_name, sf in (
+        ("w1_block_scale", w1_block_scale),
+        ("w2_block_scale", w2_block_scale),
+    ):
+        if sf is not None and (sf.dim() < 2 or sf.shape[0] != E):
+            raise ValueError(
+                f"{sf_name} expert count {sf.shape[0] if sf.dim() >= 1 else sf.shape} does not match w1 ({E})"
+            )
     s1_out = None
     s2_out = None
     if w1_block_scale is not None:
@@ -1732,7 +1785,7 @@ def prepare_w4a16_quantized_weights(
     I = N1 // 2 if gated else N1
     if not 1 <= E <= MAX_E:
         raise ValueError(f"the W4A16 MoE classes take 1 to {MAX_E} experts, got {E}")
-    if tuple(w2.shape) != (E, H, I // 2):
+    if tuple(w2.shape) != (E, H, I // 2) or (gated and N1 % 2):
         raise ValueError(
             f"w2 {tuple(w2.shape)} does not match w1 {tuple(w1.shape)} (gated={gated})"
         )
@@ -1850,6 +1903,15 @@ def restore_w4a16_weights(
     inplace: bool = True,
     gate_first: bool = False,
 ) -> Any:
+    E = w1.shape[0]
+    for sf_name, sf in (
+        ("w1_block_scale", w1_block_scale),
+        ("w2_block_scale", w2_block_scale),
+    ):
+        if sf is not None and (sf.dim() < 2 or sf.shape[0] != E):
+            raise ValueError(
+                f"{sf_name} expert count {sf.shape[0] if sf.dim() >= 1 else sf.shape} does not match w1 ({E})"
+            )
     s1_out = None
     s2_out = None
     uninterleave_s1_inplace = False
@@ -1861,10 +1923,14 @@ def restore_w4a16_weights(
         )
         if gated:
             if inplace and w1_block_scale.dtype != torch.int32:
-                if s1_rm.dim() != 3 or s1_rm.shape[1] % (2 * GROUP):
+                if (
+                    s1_rm.dim() != 3
+                    or s1_rm.shape[1] % (2 * GROUP)
+                    or not s1_rm.is_contiguous()
+                ):
                     raise ValueError(
-                        f"intermediate size {s1_rm.shape[1] // 2 if s1_rm.dim() == 3 else s1_rm.shape} "
-                        f"must be a multiple of {GROUP}"
+                        f"w1_block_scale must be contiguous 3-D with intermediate multiple of {GROUP}, "
+                        f"got shape={tuple(s1_rm.shape)}, contiguous={s1_rm.is_contiguous()}"
                     )
                 uninterleave_s1_inplace = True
             else:

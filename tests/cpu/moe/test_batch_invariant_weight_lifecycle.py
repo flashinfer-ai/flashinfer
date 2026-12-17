@@ -1022,3 +1022,95 @@ def test_transactional_out_prepared_guards_and_restore_safety():
             inplace=True,
         )
     assert torch.equal(v_w4["w1i"], w1_w4_before)
+
+    # 6. Odd gated FC1 rows rejected for BF16 & W4A16 even under prepared=True
+    with pytest.raises(ValueError, match="does not match"):
+        BatchInvariantBf16Config.prepare_weights(
+            torch.randn(E, 2 * I + 1, H, dtype=torch.bfloat16), w2_bf16, prepared=True
+        )
+    with pytest.raises(ValueError, match="does not match"):
+        BatchInvariantW4A16Config.prepare_quantized_weights(
+            torch.randint(0, 256, (E, 2 * I + 1, H // 2), dtype=torch.uint8),
+            torch.zeros(E, H // 128, 2 * I + 1, dtype=torch.int32),
+            w2_w4,
+            v_w4["s2t"],
+            prepared=True,
+        )
+
+    # 7. Restore rejects expert-count mismatch and non-contiguous inplace scale without mutating w1
+    with pytest.raises(ValueError, match="expert count"):
+        BatchInvariantFp8BlockConfig.restore_weights(
+            v_mx["w1"], quant=q_mx, w2_block_scale=v_mx["w2_sf"][:1], inplace=True
+        )
+    with pytest.raises(ValueError, match="expert count"):
+        BatchInvariantFp4Config.restore_weights(
+            v_fp4["gemm1_weights"],
+            quant=q_mxfp4,
+            w2_block_scale=v_fp4["gemm2_weights_scale"][:1],
+            inplace=True,
+        )
+    with pytest.raises(ValueError, match="expert count"):
+        BatchInvariantW4A16Config.restore_weights(
+            v_w4["w1i"], w2_block_scale=v_w4["s2t"][:1], inplace=True
+        )
+    s1_ds_noncontig = s1_ds.transpose(1, 2).contiguous().transpose(1, 2)
+    assert not s1_ds_noncontig.is_contiguous()
+    w1_ds_nc = w1_fp8.clone()
+    with pytest.raises(ValueError, match="contiguous"):
+        BatchInvariantFp8BlockConfig.restore_weights(
+            w1_ds_nc,
+            quant=q_ds,
+            w1_block_scale=s1_ds_noncontig,
+            inplace=True,
+            gate_first=True,
+        )
+    assert torch.equal(w1_ds_nc.view(torch.uint8), w1_fp8.view(torch.uint8))
+
+    # 8. Overlapping out destinations rejected; partial single-entry overlap & aliased swizzle out preserved
+    overlap_out = dict(v_fp8)
+    overlap_out["s_inter"] = overlap_out["s_x"]
+    with pytest.raises(ValueError, match="overlapping storage"):
+        BatchInvariantFp8PerTensorConfig.prepare_quantized_weights(
+            v_fp8["w1q"],
+            v_fp8["s_w1"],
+            v_fp8["w2q"],
+            v_fp8["s_w2"],
+            w1_input_scale=torch.tensor([0.25]),
+            w2_input_scale=torch.tensor([0.125]),
+            prepared=True,
+            out=overlap_out,
+        )
+    buf3 = torch.tensor([1.0, 2.0, 3.0], dtype=torch.float32)
+    part_out = dict(v_fp8)
+    part_out["s_w2"] = buf3[1:]
+    v_part = BatchInvariantFp8PerTensorConfig.prepare_quantized_weights(
+        v_fp8["w1q"],
+        v_fp8["s_w1"],
+        v_fp8["w2q"],
+        buf3[:2],
+        w1_input_scale=v_fp8["s_x"],
+        w2_input_scale=v_fp8["s_inter"],
+        prepared=True,
+        out=part_out,
+    )
+    assert torch.equal(v_part["s_w2"], torch.tensor([1.0, 2.0]))
+
+    s2_exact = torch.randint(1, 200, (E, H, I // 32), dtype=torch.uint8)
+    v_mx_exact = BatchInvariantFp8BlockConfig.prepare_quantized_weights(
+        w1_fp8,
+        torch.randint(1, 200, (E, 2 * I, H // 32), dtype=torch.uint8),
+        w2_fp8,
+        s2_exact,
+        quant=q_mx,
+    )
+    aliased_s2 = v_mx_exact["w2_sf"].view(E, H, I // 32)
+    aliased_s2.copy_(s2_exact)
+    v_mx_refreshed = BatchInvariantFp8BlockConfig.prepare_quantized_weights(
+        w1_fp8,
+        torch.randint(1, 200, (E, 2 * I, H // 32), dtype=torch.uint8),
+        w2_fp8,
+        aliased_s2,
+        quant=q_mx,
+        out=v_mx_exact,
+    )
+    assert int(v_mx_refreshed["w2_sf"].sum()) == int(s2_exact.sum())
