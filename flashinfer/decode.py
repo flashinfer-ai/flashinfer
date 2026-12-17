@@ -6389,6 +6389,25 @@ def fast_decode_plan(
             fixed_split_size=fixed_split_size,
             disable_split_kv=disable_split_kv,
         )
+        # trtllm-gen reads the KV lengths, block table and max_kv_len of the plan.
+        wants_trtllm_gen = (
+            self._backend == "trtllm-gen"
+            or self._auto_prefers_trtllm_gen(
+                q_dtype,
+                kv_dtype,
+                o_dtype,
+                head_dim,
+                num_qo_heads,
+                num_kv_heads,
+                page_size,
+                pos_encoding_mode,
+                logits_soft_cap,
+                fixed_split_size=fixed_split_size,
+                disable_split_kv=disable_split_kv,
+                user_block_tables=getattr(self, "_user_block_tables", False),
+            )
+        )
+        wants_cudnn = wants_cudnn or wants_trtllm_gen
     if (
         wants_cudnn
         or self._cudnn_auto

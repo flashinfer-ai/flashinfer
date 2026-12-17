@@ -440,3 +440,110 @@ def test_ragged_mla_prefill_auto_runs_trtllm_gen(causal):
     out2, lse2 = fa2.run(q, k, v, return_lse=True)
     torch.testing.assert_close(out, out2, rtol=2e-2, atol=2e-2)
     torch.testing.assert_close(lse, lse2, rtol=1e-3, atol=1e-2)
+
+
+def test_decode_fast_plan_refreshes_the_trtllm_gen_lengths():
+    hq, hk, d = 32, 8, 128
+    kv, indptr, indices, last, _ = _pool([128], hk, d, torch.bfloat16)
+    q = torch.randn(1, hq, d, device="cuda", dtype=torch.bfloat16)
+    w, _ = _decode(
+        "auto", q, kv, indptr, indices, torch.tensor([1], dtype=torch.int32), hq, hk, d
+    )
+    assert w.resolved_backend == "trtllm-gen"
+    flashinfer.decode.fast_decode_plan(
+        w,
+        indptr,
+        indices,
+        last,
+        hq,
+        hk,
+        d,
+        PAGE,
+        q_data_type=torch.bfloat16,
+        kv_data_type=torch.bfloat16,
+        sm_scale=1 / math.sqrt(d),
+    )
+    out = w.run(q, (kv[:, 0], kv[:, 1]))
+    _, ref = _decode("trtllm-gen", q, kv, indptr, indices, last, hq, hk, d)
+    assert torch.equal(out, ref)
+
+
+def test_prefill_cudnn_sinks_with_head_major_lse():
+    hq, hk, d = 64, 8, 64
+    q_lens, kv_lens = [128] * 2, [4096] * 2
+    kv, indptr, indices, last, table = _pool(kv_lens, hk, d, torch.bfloat16)
+    q = torch.randn(sum(q_lens), hq, d, device="cuda", dtype=torch.bfloat16) * 0.5
+    qo = torch.tensor([0, *torch.tensor(q_lens).cumsum(0).tolist()], dtype=torch.int32)
+    sinks = torch.randn(hq, device="cuda")
+    w, _ = _prefill(
+        "cudnn", q, kv, qo, indptr, indices, last, table, kv_lens, hq, hk, d
+    )
+    out_nh, lse_nh = w.run(q, (kv[:, 0], kv[:, 1]), sinks=sinks, return_lse=True)
+    out_hn, lse_hn = w.run(
+        q, (kv[:, 0], kv[:, 1]), sinks=sinks, return_lse=True, lse_layout="HN"
+    )
+    assert torch.equal(out_hn, out_nh)
+    assert lse_hn.shape == (hq, sum(q_lens))
+    torch.testing.assert_close(lse_hn, lse_nh.transpose(0, 1))
+
+
+def _mla_ragged(causal, hq=16, q_lens=(700, 1300), kv_lens=(700, 2600)):
+    g = torch.Generator(device="cuda").manual_seed(0)
+    q = torch.randn(
+        sum(q_lens), hq, 192, device="cuda", generator=g, dtype=torch.bfloat16
+    )
+    k = torch.randn(
+        sum(kv_lens), hq, 192, device="cuda", generator=g, dtype=torch.bfloat16
+    )
+    v = torch.randn(
+        sum(kv_lens), hq, 128, device="cuda", generator=g, dtype=torch.bfloat16
+    )
+    qo = torch.tensor([0, *torch.tensor(q_lens).cumsum(0).tolist()], dtype=torch.int32)
+    kvo = torch.tensor(
+        [0, *torch.tensor(kv_lens).cumsum(0).tolist()], dtype=torch.int32
+    )
+
+    def wrapper(backend):
+        w = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(
+            _ws(), "NHD", backend=backend
+        )
+        w.plan(
+            qo,
+            kvo,
+            hq,
+            hq,
+            192,
+            head_dim_vo=128,
+            causal=causal,
+            sm_scale=192**-0.5,
+            q_data_type=torch.bfloat16,
+        )
+        return w
+
+    return q, k, v, wrapper
+
+
+def test_ragged_mla_auto_takes_strided_queries_and_outputs():
+    q, k, v, wrapper = _mla_ragged(True)
+    w = wrapper("auto")
+    assert w._backend == "trtllm-gen"
+    ref = w.run(q, k, v)
+    backing = torch.zeros(q.shape[0], 2, *q.shape[1:], device="cuda", dtype=q.dtype)
+    backing[:, 0] = q
+    out_backing = torch.zeros(
+        ref.shape[0], 2, *ref.shape[1:], device="cuda", dtype=ref.dtype
+    )
+    w.run(backing[:, 0], k, v, out=out_backing[:, 0])
+    assert torch.equal(out_backing[:, 0], ref)
+    assert not out_backing[:, 1].any()
+
+
+def test_ragged_mla_auto_forward_honors_the_mask_override():
+    q, k, v, wrapper = _mla_ragged(True, kv_lens=(900, 2600))
+    w = wrapper("auto")
+    assert w._backend == "trtllm-gen"
+    out = w.forward(q, k, v, causal=False)
+    ref = wrapper("fa2").forward(q, k, v, causal=False)
+    torch.testing.assert_close(out, ref, rtol=2e-2, atol=2e-2)
+    with pytest.raises(ValueError, match="sliding window"):
+        w.forward(q, k, v, causal=True, window_left=128)

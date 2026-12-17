@@ -7516,6 +7516,8 @@ class BatchPrefillWithPagedKVCacheWrapper:
             and _CUDNN_NATIVE_HN_SUPPORTED
             and self._backend == "cudnn"
             and self._cudnn_plan is not None
+            # Sinks take the general cuDNN call, which stages NH.
+            and sinks is None
             and self._cudnn_plan.metadata.causal == self._causal
             and self._cudnn_plan.metadata.window_left
             == (window_left if window_left >= 0 else None)
@@ -9478,7 +9480,6 @@ class BatchPrefillWithRaggedKVCacheWrapper:
                     "batch_size": batch_size,
                     "max_q_len": int(max_qo_len),
                     "max_kv_len": int(max_seq_in_batch),
-                    "causal": causal,
                 }
             elif self._backend == "cutlass":
                 # Insert the wrapper's device at position 9 (self.device, not qo_indptr.device:
@@ -10126,8 +10127,17 @@ class BatchPrefillWithRaggedKVCacheWrapper:
             )
         if self._backend == "trtllm-gen":
             p = self._trtllm_ragged_plan
+            if window_left >= 0:
+                raise ValueError(
+                    "backend='auto' planned this ragged wrapper on trtllm-gen without "
+                    "a sliding window; re-plan with window_left to change it"
+                )
+            # The ragged launcher binds K / V strides but not Q or O strides.
+            out_dst = out
+            if not out.is_contiguous():
+                out = torch.empty_like(out, memory_format=torch.contiguous_format)
             res = trtllm_ragged_attention_deepseek(
-                query=q,
+                query=q.contiguous(),
                 key=k,
                 value=v,
                 workspace_buffer=self._float_workspace_buffer,
@@ -10145,15 +10155,18 @@ class BatchPrefillWithRaggedKVCacheWrapper:
                 cum_seq_lens_q=p["qo_indptr"],
                 cum_seq_lens_kv=p["kv_indptr"],
                 enable_pdl=enable_pdl,
-                is_causal=p["causal"],
+                # forward() may override the planned mask.
+                is_causal=self._causal,
                 return_lse=return_lse,
                 out=out,
                 lse=lse,
                 backend="trtllm-gen",
             )
+            if out_dst is not out:
+                out_dst.copy_(out)
             if isinstance(res, tuple):
-                return res[0], _finish_lse(res[1], lse_base, lse_layout, lse_out)
-            return res
+                return out_dst, _finish_lse(res[1], lse_base, lse_layout, lse_out)
+            return out_dst
         if self._backend == "cute-dsl-rubin":
             assert self._plan_info is not None
             cast("RubinPrefillPlan", self._plan_info).run_ragged(
