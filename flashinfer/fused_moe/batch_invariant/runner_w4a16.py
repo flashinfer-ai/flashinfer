@@ -5,7 +5,7 @@
 SM103 / SM107.
 
 The class is the bf16 class on the decoded weights (:mod:`.spec_w4a16`), so the runner is the bf16 runner
-(:class:`.runner.BatchInvariantMoeRunner`: bf16 activations, every routing input mode, every typed activation, the
+(:class:`.runner.BatchInvariantBf16Runner`: bf16 activations, every routing input mode, every typed activation, the
 expert-parallel shard as dropped slots, the unfinalized triple) with the MXFP4 weight view and the W4A16 op; its tactics
 are the W4A16 swapped records (the token tile by the rows per expert first, :func:`.api_w4a16._swapped_default`). Its bits
 are the bf16 backend's on ``MoEWeightsW4A16.dequantize()`` for every tactic.
@@ -19,7 +19,7 @@ import torch
 
 from ...batch_invariant.support import LazyNames, unsupported
 from ..api import QuantFormat
-from .runner import BatchInvariantMoeRunner
+from .runner import BatchInvariantBf16Runner
 from .spec_w4a16 import CLASS, K_ALIGN
 
 
@@ -49,7 +49,7 @@ def _load_names() -> Dict[str, Any]:
 _names = LazyNames(_load_names)
 
 
-class BatchInvariantW4A16Runner(BatchInvariantMoeRunner):
+class BatchInvariantW4A16Runner(BatchInvariantBf16Runner):
     """The unified layer's runner for the batch-invariant W4A16 MoE classes."""
 
     backend_key = "batch_invariant_w4a16"
