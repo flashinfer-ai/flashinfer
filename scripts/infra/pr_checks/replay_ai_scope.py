@@ -108,6 +108,7 @@ def main():
         github.get_repository_blob.side_effect = (
             lambda repo, sha, limit: with_source.blob(sha, limit)
         )
+        github.get_metadata_patches.side_effect = with_source.metadata_patches
         github.get_pr_files.return_value = changed
         github.get_pr_details.return_value = pr
         inference = Mock(api_key="offline-replay-not-a-key")

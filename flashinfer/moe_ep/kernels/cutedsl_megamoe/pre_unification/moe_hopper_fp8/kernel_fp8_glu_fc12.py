@@ -667,6 +667,11 @@ class Sm90SwigluFp8Fc12Kernel:
         """FC1-output channels per FC2-activation (h) scale (blockwise / hybrid)."""
         return self.fc2_activation_scale_k
 
+    @property
+    def fc1_rows_per_output(self) -> int:
+        """FC1 weight rows per FC1 output channel (gate and up)."""
+        return 2
+
     def _fc2_act_sf_k_tiles_per_group(self) -> int:
         """K tiles whose h scales one four-plane activation-scale TMA box carries.
 

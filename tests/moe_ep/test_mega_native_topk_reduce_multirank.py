@@ -5,7 +5,7 @@ repository root::
 
     torchrun --nproc_per_node=4 -m pytest \
         tests/moe_ep/test_mega_native_topk_reduce_multirank.py -v \
-        -m "gpu_4 and arch_blackwell"
+        -m "gpu_resources and arch_blackwell"
 
 The non-deferred CuTeDSL terminal reducer is the full-layer reference.  Both
 paths consume the same transformed NVFP4 weights, so this test isolates the
@@ -29,7 +29,10 @@ from .test_moe_ep_nvfp4_cutedsl_mega_multirank import (
 )
 
 
-pytestmark = [pytest.mark.gpu_4, pytest.mark.arch_blackwell]
+pytestmark = [
+    pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4),
+    pytest.mark.arch_blackwell,
+]
 
 _HIDDEN = 4096
 # Terminal-reducer eligibility is independent of the expert intermediate
@@ -284,7 +287,7 @@ def test_external_weighted_reduction_live_rows_and_cuda_graph(
             epilogue_via_config=True,
             apply_routing_weights_before_fc2=apply_routing_weights_before_fc2,
             finalize_mode=FinalizeMode.NONE,
-            knobs=None,
+            knobs="cache",
             kernel_name="sm100_nvfp4_nvfp4_bf16_cutedsl_legacy",
         )
     else:

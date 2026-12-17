@@ -170,9 +170,9 @@ or NIXL-only, directly:
 
 ```shell
 torchrun --nproc_per_node=4 -m pytest tests/moe_ep/test_moe_ep_layer_multirank.py -v \
-    -m "nvep and gpu_4" --backend=nixl_ep
+    -m "nvep and gpu_resources" --backend=nixl_ep
 torchrun --nproc_per_node=4 -m pytest tests/moe_ep/test_split_kernels.py -v \
-    -m "nvep and gpu_4" --backend=nixl_ep
+    -m "nvep and gpu_resources" --backend=nixl_ep
 ```
 
 **4. Host-only mock tests** (no GPU fabric / no NIXL build needed) are part of
@@ -750,6 +750,21 @@ v2 measurement policies select eager or graph execution, event or CUPTI timing,
 and hot or cold L2. Finalized forward timing includes staging and output
 handling. Weight preparation stays outside measurement.
 
+Frameworks that prepare fixed serving workspaces can call
+`layer.tune_workspace(tensors, capacity)` collectively in an `autotune_v2`
+context. Pass `kernel_variant="inference"` or `"genphase"` to tune one
+variant. Supply a representative batch for that capacity. FlashInfer reads a
+compatible variant and knobs before allocating workspace storage. On a miss,
+tune mode benchmarks candidates and replay mode returns `None`. For a returned
+config `winner`, create and warm the serving workspace before capture.
+
+```python
+workspace = layer.create_workspace(
+    capacity, kernel_variant=winner.kernel_variant, knobs=winner.knobs
+)
+layer.warmup(tensors, workspace=workspace)
+```
+
 Automatic handles created by `create_workspace()` have independent selection
 state. Tune before capture in the normal flow. If later selection needs to change
 a captured default workspace, the layer allocates a replacement and retains the
@@ -1023,6 +1038,48 @@ The raw megakernel config must be wrapped in `MegaConfig` — `MoEEpLayer` route
 `MegaConfig` → `MoEEpMegaLayer` → `create_mega_kernel(cfg)`, which looks up
 `cfg.kernel_name` in `_MEGA_KERNEL_REGISTRY`.
 
+## Blackwell shared-expert fusion
+
+The SM100 NVFP4, MXFP8, and MXFP8-activation/MXFP4-weight CuTe DSL configs
+accept `shared_expert=Sm100SharedExpertConfig(intermediate_size=...)` with
+`kernel_variant="genphase"`.
+Nest one replicated `MoEWeightPack` on each rank in the routed pack's
+`shared_expert` field. The shared FC1 and FC2 weights have shapes
+`[1, 2 * shared_intermediate, hidden]` and `[1, hidden, shared_intermediate]`.
+Pass canonical BF16 weights or MXFP8 weights with per-32 E8M0 scales.
+
+The shared FFN uses MXFP8 on both GEMMs and contributes one BF16 row per
+live input token to the regular output reduction. BF16 hidden states can
+feed both branches. With prequantized routed activations in a different
+format, supply BF16 `MoEEpTensors.shared_hidden_states` or matching
+MXFP8 data with row-major E8M0 `shared_scales`.
+
+Fusion is opt-in and requires one NVLink domain, uniform clusters, default
+SwiGLU constants, separate BF16 reduction, and 128-aligned hidden and shared
+intermediate dimensions. For startup tuning, specify
+`kernel_variant="genphase"` in `tune_workspace()` to search GenPhase knobs.
+
+## Sharing scratch between MegaMoE workspaces
+
+Create a group to share scratch between fixed CuTe DSL plans on one layer.
+Each entry takes the same arguments as `create_workspace()`. Blackwell unified
+inference and GenPhase require an EP group within one NVLink domain and the
+default separate output reduction. Rubin also supports inference and GenPhase.
+
+```python
+small, full = layer.create_workspace_group([
+    dict(max_tokens_per_rank=256, kernel_variant="genphase", knobs=small_knobs),
+    dict(max_tokens_per_rank=max_capacity, kernel_variant="inference", knobs=full_knobs),
+])
+layer.warmup(tensors, workspace=small)
+output = layer.forward(tensors, workspace=small)
+```
+
+Use the same profile order on every EP rank. The handles keep separate output,
+communication and persistent buffers. Run forwards and graph replays in order
+on one stream and retire graphs before destroying the handles they use.
+Use individual `create_workspace()` calls for independent allocations.
+
 ## Logical routes for block-scaled MegaMoE
 
 On SM100, SM103, and SM107, pass `EplbRouting` as `eplb_routing` to
@@ -1116,7 +1173,7 @@ Rules, in rough order of how easily they are violated:
   to read its CUDA events, which capture forbids. Time `g.replay()` instead
   (`benchmarks/moe_ep/bench_moe_ep_fleet.py --cuda-graph` does exactly this),
   or set `stage_hook` to record external CUDA events around each stage and read
-  them after the replay (`benchmarks/moe_ep/bench_moe_ep.py`).
+  them after the replay (`benchmarks/moe_ep/bench_moe_ep_split_layer.py`).
 - **All EP ranks must run the same sequence of eager calls and replays.**
   Ordinary collective discipline, but nixl_ep makes it sharper: its Buffer
   toggles a *host-side* double-buffer index (`buffer_idx ^= 1`) on every
@@ -1233,7 +1290,7 @@ To run just the layer graph tests (`--backend=nixl_ep` selects NIXL instead):
 ```bash
 torchrun --nproc_per_node=4 -m pytest \
     tests/moe_ep/test_split_layer_cudagraph_multirank.py \
-    -v -m "nvep and gpu_4" --backend=nccl_ep
+    -v -m "nvep and gpu_resources" --backend=nccl_ep
 ```
 
 ## Fault tolerance
@@ -1396,7 +1453,7 @@ Or directly (needs ≥4 GPUs):
 # stalled-rank pytest half — every process survives
 torchrun --nproc_per_node=4 -m pytest \
   tests/moe_ep/test_moe_ep_fault_tolerance_multirank.py -v \
-  -m "nvep and gpu_4" --backend=nccl_ep      # then --backend=nixl_ep
+  -m "nvep and gpu_resources" --backend=nccl_ep      # then --backend=nixl_ep
 
 # hard-kill half — a rank really dies, so judge by SMOKE_RESULT count, not exit code
 torchrun --nproc_per_node=4 --max-restarts=0 \

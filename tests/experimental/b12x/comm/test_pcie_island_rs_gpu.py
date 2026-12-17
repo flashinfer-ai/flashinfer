@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import os
-import socket
 
 import pytest
 import torch
@@ -16,6 +15,7 @@ from b12x.comm.pcie.pcie_allreduce import (
 )
 from b12x.comm.pcie.pcie_dcp_a2a import PCIeDCPA2APool
 from b12x.comm.pcie._island_rs_cute import HEADER_BYTES, island_rs_peers
+from tests.comm.test_helpers.distributed import file_rendezvous
 
 
 pytestmark = pytest.mark.skipif(
@@ -57,12 +57,6 @@ def _allocator_replay_state(device: torch.device) -> dict[str, int]:
     return {key: int(stats[key]) for key in keys}
 
 
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
-
-
 def _reference(inp: torch.Tensor, world_size: int) -> torch.Tensor:
     gathered = [torch.empty_like(inp) for _ in range(world_size)]
     dist.all_gather(gathered, inp)
@@ -87,12 +81,12 @@ def _assert_result(
     )
 
 
-def _worker(rank: int, world_size: int, port: int) -> None:
+def _worker(rank: int, world_size: int, init_method: str) -> None:
     torch.cuda.set_device(rank)
     device = torch.device("cuda", rank)
     dist.init_process_group(
         "nccl",
-        init_method=f"tcp://127.0.0.1:{port}",
+        init_method=init_method,
         rank=rank,
         world_size=world_size,
         device_id=device,
@@ -274,9 +268,10 @@ def test_tp16_island_reduce_scatter_eager_and_graph_correctness() -> None:
         for index in range(WORLD_SIZE)
     )
     assert actual_bus_ids == tuple(bus for island in expected_islands for bus in island)
-    mp.spawn(
-        _worker,
-        args=(WORLD_SIZE, _free_port()),
-        nprocs=WORLD_SIZE,
-        join=True,
-    )
+    with file_rendezvous() as init_method:
+        mp.spawn(
+            _worker,
+            args=(WORLD_SIZE, init_method),
+            nprocs=WORLD_SIZE,
+            join=True,
+        )

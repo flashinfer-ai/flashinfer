@@ -1,6 +1,6 @@
 # Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
-"""The batch-invariant GEMM modules' JIT disk-cache keys and build path, without a device.
+"""The batch-invariant GEMM module's JIT disk-cache keys (the block-scale fp8 class; the other GEMM classes run cuDNN plans) and build path, without a device.
 
 The key closure of every GEMM module is its kernel sources and nothing of the mode's other surfaces (an edit to the
 sampling, GDN, KDA, quantization or attention classes, or to the GEMM dispatcher, must keep every compiled GEMM object
@@ -16,37 +16,10 @@ pytestmark = pytest.mark.cpu_only
 #: Every GEMM cache module with the kernel sources its objects are built from (the compile roots, the bodies they import,
 #: the specification and generator): all of them must be in the module's key.
 GEMM_MODULES = {
-    "batch_invariant_gemm": {
-        "gemm/batch_invariant/blocks/compile.py",
-        "gemm/batch_invariant/blocks/kernel.py",
-        "gemm/batch_invariant/blocks/mainloop.py",
-        "gemm/batch_invariant/blocks/producer.py",
-        "gemm/batch_invariant/blocks/epilogue.py",
-        "gemm/batch_invariant/blocks/operands.py",
-        "gemm/batch_invariant/blocks/scheduler.py",
-        "gemm/batch_invariant/fixup.py",
-    },
-    "batch_invariant_gemm_blockscaled": {
-        "gemm/batch_invariant/blocks/compile_blockscaled.py",
-        "gemm/batch_invariant/blocks/blockscaled.py",
-        "gemm/batch_invariant/blocks/epilogue.py",
-        "gemm/batch_invariant/blocks/operands.py",
-        "gemm/batch_invariant/blocks/scheduler.py",
-    },
-    "batch_invariant_gemm_blockscaled_mixed": {
-        "gemm/batch_invariant/blocks/compile_blockscaled_mixed.py",
-        "gemm/batch_invariant/blocks/blockscaled_mx_mixed.py",
-        "gemm/batch_invariant/blocks/compile_blockscaled.py",
-        "gemm/batch_invariant/blocks/blockscaled.py",
-        "gemm/batch_invariant/blocks/epilogue.py",
-        "gemm/batch_invariant/blocks/operands.py",
-        "gemm/batch_invariant/blocks/scheduler.py",
-    },
     "batch_invariant_gemm_fp8_blockscale": {
         "gemm/batch_invariant/blocks/compile_fp8bs.py",
         "gemm/batch_invariant/blocks/blockscale_fp8.py",
         "gemm/batch_invariant/blocks/mainloop.py",
-        "gemm/batch_invariant/blocks/epilogue.py",
         "gemm/batch_invariant/blocks/operands.py",
         "gemm/batch_invariant/blocks/scheduler.py",
     },
@@ -101,7 +74,7 @@ def test_key_closure_is_the_kernel_sources(module):
 def test_package_inits_enter_the_key_unfollowed():
     """``from ....batch_invariant import jit`` names ``jit.py``; the package's ``__init__`` (which imports the mode's
     other surfaces) is in the key as a file on the way, and nothing it imports is."""
-    srcs = set(J.relative_sources("batch_invariant_gemm"))
+    srcs = set(J.relative_sources("batch_invariant_gemm_fp8_blockscale"))
     assert {"batch_invariant/__init__.py", "batch_invariant/jit.py"} <= srcs
     assert "batch_invariant/support.py" not in srcs  # imported by the __init__ only
 
@@ -160,15 +133,23 @@ def test_build_and_load_compiles_the_exported_object_without_the_engine(monkeypa
         seen.append(compile_options)
         return "compiled"
 
-    assert J.build_and_load("batch_invariant_gemm", "k", compile_fn) == "loaded"
-    assert got["files"] == tuple(
-        str(p) for p in J.module_sources("batch_invariant_gemm")
+    assert (
+        J.build_and_load("batch_invariant_gemm_fp8_blockscale", "k", compile_fn)
+        == "loaded"
     )
-    assert got["source_sha256"] == J.module_source_sha256("batch_invariant_gemm")
+    assert got["files"] == tuple(
+        str(p) for p in J.module_sources("batch_invariant_gemm_fp8_blockscale")
+    )
+    assert got["source_sha256"] == J.module_source_sha256(
+        "batch_invariant_gemm_fp8_blockscale"
+    )
     assert got["export_compile_fn"]() == "compiled" and seen == [
         {"no_jit_engine": True}
     ]
-    assert J.build_and_load("batch_invariant_gemm", "k", lambda: "compiled") == "loaded"
+    assert (
+        J.build_and_load("batch_invariant_gemm_fp8_blockscale", "k", lambda: "compiled")
+        == "loaded"
+    )
     assert got["export_compile_fn"] is None
 
 
@@ -185,9 +166,12 @@ def test_key_hash_is_computed_once_per_process(monkeypatch):
     monkeypatch.setattr(J, "_hash_source_files", counting)
     J.module_source_sha256.cache_clear()
     try:
-        hashes = {J.module_source_sha256("batch_invariant_gemm") for _ in range(8)}
+        hashes = {
+            J.module_source_sha256("batch_invariant_gemm_fp8_blockscale")
+            for _ in range(8)
+        }
         assert len(hashes) == 1 and len(calls) == 1
-        assert J.module_source_sha256("batch_invariant_gemm_blockscaled") not in hashes
+        assert J.module_source_sha256("batch_invariant_moe") not in hashes
         assert len(calls) == 2
     finally:
         J.module_source_sha256.cache_clear()
@@ -232,6 +216,7 @@ OTHER_MODULES = {
             "fused_moe/batch_invariant/blocks/epilogue_mx.py",
             "fused_moe/batch_invariant/blocks/epilogue_fp8bs.py",
             "fused_moe/batch_invariant/blocks/fp8bs_small.py",
+            "fused_moe/batch_invariant/blocks/swap_w4a16.py",
             "fused_moe/batch_invariant/route.py",
             "fused_moe/batch_invariant/route_plan.py",
             "fused_moe/batch_invariant/permute.py",
@@ -262,6 +247,39 @@ OTHER_MODULES = {
             "fused_moe/batch_invariant/schedule_fp8bs.py",
             "fused_moe/batch_invariant/runner_fp8bs.py",
             "fused_moe/batch_invariant/reference_fp8bs.py",
+            # the W4A16 classes' host modules (the weight view, the op, the runner) and the non-invariant CuTe-DSL MoE
+            # kernels, whose decode check the W4A16 body keeps its own copy of
+            "fused_moe/batch_invariant/api_w4a16.py",
+            "fused_moe/batch_invariant/runner_w4a16.py",
+            "fused_moe/batch_invariant/reference_w4a16.py",
+            "fused_moe/batch_invariant/spec_w4a16.py",
+            "fused_moe/batch_invariant/lean_cases_w4a16.py",
+            "fused_moe/cute_dsl/",
+        ),
+    ),
+    # the GDN class's step, span and stash kernels: their own sources and the mode's fp primitives
+    "batch_invariant_gdn": (
+        {
+            "batch_invariant/gdn/step.py",
+            "batch_invariant/gdn/ptx.py",
+            "batch_invariant/gdn/cute_ext.py",
+            "batch_invariant/fp_interface/cute.py",
+            "batch_invariant/fp_interface/term.py",
+            "batch_invariant/jit.py",
+            "gdn_kernels/device_target.py",
+        },
+        (
+            "batch_invariant/gdn/pool.py",
+            "batch_invariant/gdn/spec.py",
+            "batch_invariant/gdn/classes.py",
+            "batch_invariant/gdn/train.py",
+            "batch_invariant/gdn/api.py",
+            "batch_invariant/kda/",
+            "batch_invariant/sampling/",
+            "batch_invariant/quantization/",
+            "attention/",
+            "gemm/",
+            "fused_moe/",
         ),
     ),
     # the NVFP4 MoE classes' row-mapped quantizer: the quantization kernel sources and nothing of the GEMM or MoE bodies
@@ -285,6 +303,30 @@ OTHER_MODULES = {
             "fused_moe/batch_invariant/blocks/swap.py",
         ),
     ),
+    # the KDA verify's settle kernel: its own source and the step kernel's layout it imports, none of the class's host code
+    "batch_invariant_kda_verify": (
+        {
+            "batch_invariant/kda/settle_kernel.py",
+            "batch_invariant/kda/step_kernel.py",
+            "batch_invariant/kda/cute_ext.py",
+            "batch_invariant/kda/ptx.py",
+            "batch_invariant/fp_interface/cute.py",
+            "batch_invariant/jit.py",
+        },
+        (
+            "batch_invariant/kda/api.py",
+            "batch_invariant/kda/pool.py",
+            "batch_invariant/kda/classes.py",
+            "batch_invariant/kda/spec.py",
+            "batch_invariant/gdn/",
+            "batch_invariant/sampling/",
+            "batch_invariant/quantization/",
+            "kda_kernels/",
+            "attention/",
+            "gemm/",
+            "fused_moe/",
+        ),
+    ),
 }
 
 
@@ -299,3 +341,68 @@ def test_other_kernel_modules_keep_their_sources_and_drop_the_surfaces(module):
     assert not outside, outside
     host = [s for s in srcs if s in GEMM_HOST_SOURCES]
     assert not host, host
+
+
+def test_kda_settle_kernel_key_is_exactly_its_sources():
+    """Nothing but the settle kernel, the step kernel's layout it imports, their instruction sets and the packages on
+    the way keys the settle kernel's objects."""
+    assert set(J.relative_sources("batch_invariant_kda_verify")) == {
+        "batch_invariant/__init__.py",
+        "batch_invariant/fp_interface/__init__.py",
+        "batch_invariant/fp_interface/cute.py",
+        "batch_invariant/fp_interface/term.py",
+        "batch_invariant/jit.py",
+        "batch_invariant/kda/__init__.py",
+        "batch_invariant/kda/cute_ext.py",
+        "batch_invariant/kda/ptx.py",
+        "batch_invariant/kda/settle_kernel.py",
+        "batch_invariant/kda/step_kernel.py",
+    }
+
+
+def test_kda_settle_kernel_is_built_for_the_pool_devices_arch(monkeypatch):
+    """The settle kernel's name carries no architecture: the cache directory's does. So the build runs with the pool's
+    device current (the directory is keyed on the current device) and compiles for that device's architecture, once
+    per architecture."""
+    pytest.importorskip("cutlass")
+    import contextlib
+    import types
+
+    from flashinfer.batch_invariant.kda import settle_kernel as sk
+
+    archs = {"cuda:0": "sm_100a", "cuda:1": "sm_103a", "cuda:2": "sm_100a"}
+    current, built, seen = [], [], []
+
+    @contextlib.contextmanager
+    def device(dev):
+        current.append(dev)
+        try:
+            yield
+        finally:
+            current.pop()
+
+    def fake_build_and_load(module, name, compile_fn):
+        built.append((module, name, current[-1]))
+        compile_fn()
+        return object()
+
+    monkeypatch.setattr(sk, "_KERNELS", {})
+    monkeypatch.setattr(
+        sk, "gdn_device_target", lambda dev: types.SimpleNamespace(arch=archs[dev])
+    )
+    monkeypatch.setattr(sk.torch.cuda, "device", device)
+    monkeypatch.setattr(J, "build_and_load", fake_build_and_load)
+    monkeypatch.setattr(sk, "_fake", lambda *a: None)
+    monkeypatch.setattr(sk.cute.runtime, "make_fake_stream", lambda **kw: None)
+    monkeypatch.setattr(
+        sk.cute, "compile", lambda *a, options, **kw: seen.append(options)
+    )
+    fns = [sk.kernel(dev) for dev in ("cuda:0", "cuda:1", "cuda:2", "cuda:1")]
+    assert fns[2] is fns[0] and fns[3] is fns[1] and fns[1] is not fns[0]
+    assert built == [
+        ("batch_invariant_kda_verify", "settle", "cuda:0"),
+        ("batch_invariant_kda_verify", "settle", "cuda:1"),
+    ]
+    assert len(seen) == 2
+    assert "--gpu-arch sm_100a" in seen[0] and "--gpu-arch sm_103a" in seen[1]
+    assert not current

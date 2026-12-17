@@ -20,6 +20,17 @@ from pathlib import Path
 import sys
 
 
+def _bound_statements(body, module):
+    """Yield ``body``'s statements, following the ``if`` branches Python took."""
+    for child in body:
+        if isinstance(child, ast.If):
+            test = ast.Expression(child.test)
+            taken = eval(compile(test, "<python_body>", "eval"), vars(module))
+            yield from _bound_statements(child.body if taken else child.orelse, module)
+        else:
+            yield child
+
+
 def python_body(function):
     """Recover an undecorated function from source, even after DSL compilation.
 
@@ -33,7 +44,7 @@ def python_body(function):
     for name in function.__qualname__.split("."):
         node = next(
             child
-            for child in node.body
+            for child in _bound_statements(node.body, module)
             if isinstance(child, (ast.FunctionDef, ast.ClassDef)) and child.name == name
         )
     node.decorator_list = []

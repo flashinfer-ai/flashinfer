@@ -1025,9 +1025,10 @@ class TmemCResource(MemoryResource):
             kblocks_per_sub = self.cfg.deepseek_fp8_block_size // self.cfg.mma_k
             kblock_begin = k_subblock * kblocks_per_sub
             kblock_end = kblock_begin + kblocks_per_sub
-        is_first_ktile = stage_info.loop_offset == Int32(0)
         if cutlass.const_expr(first_k_tile is not None):
             is_first_ktile = cutlass.Boolean(first_k_tile)
+        else:
+            is_first_ktile = stage_info.loop_offset == Int32(0)
 
         if cutlass.const_expr(self.cfg.uses_plain_mma):
             # BF16 and plain FP8 paths: standard tcgen05_mma, no block scales.

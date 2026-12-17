@@ -29,15 +29,30 @@ Currently supports testing attention, gemm, fused MOE, normalization, quantizati
 - Attention:
     - `BatchDecodeWithPagedKVCacheWrapper` - Decode attention with paged KV cache.
         - Also supports computationally similar `cudnn_batch_decode_with_kv_cache` and `trtllm_batch_decode_with_kv_cache`.
+        - `trtllm-native` calls `trtllm_batch_decode_with_kv_cache(backend="auto")` (trtllm-gen on SM10x, XQA elsewhere; the CSV `resolved_backend` names which); `xqa` forces XQA. `cute-dsl` is the wrapper backend of that name.
         - Speculative decode is supported by setting `--s_qo > 1` (subject to backend limitations noted below).
     - `BatchPrefillWithPagedKVCacheWrapper` - Prefill attention with paged KV cache.
-        - Also supports computationally similar `cudnn_batch_prefill_with_kv_cache` and  `trtllm_batch_context_with_kv_cache`.
+        - Also supports computationally similar `cudnn_batch_prefill_with_kv_cache` and  `trtllm_batch_context_with_kv_cache` (causal and non-causal). `cute-dsl` is the wrapper's CuTe DSL backend. `batch-attention` runs `flashinfer.BatchAttention` (holistic persistent prefill/decode kernel) on the same paged batch; its fixed workspace can reject large batches, in which case it is skipped.
     - `BatchPrefillWithRaggedKVCacheWrapper` - Prefill attention with ragged KV cache.
-        - Also supports computationally similar `cudnn_batch_prefill_with_kv_cache` (cudnn-native) and  `trtllm_ragged_attention_deepseek`.
+        - Also supports computationally similar `cudnn_batch_prefill_with_kv_cache` (cudnn-native) and  `trtllm_ragged_attention_deepseek` (`trtllm-native`, and `cute-dsl` with `backend="cute-dsl"`). `auto` is the wrapper's auto selection (the CSV `resolved_backend` names the pick); `cutile` needs equal q/kv lengths.
+    - The three dense routines accept `--window_left`, `--logits_soft_cap` and `--sinks`; backends that cannot serve a requested mode are skipped rather than run without it.
+    - `append_paged_kv_cache` - KV-cache write path: `append_paged_kv_cache`, `append_paged_mla_kv_cache` (`--kv_cache_kind mla`) and their NVFP4 quantize-append variants (`--kv_dtype nvfp4`, optional `--slot_mapping`). `--s_qo` is the per-request append length and `--s_kv` the cache length after the append; reports bandwidth only.
+    - `merge_states` - cascade attention-state merge: `merge_state` for `--num_states 2`, `merge_states` for more. `--batch_size` is the token count; reports bandwidth only.
     - `BatchMLAPagedAttentionWrapper` - MLA attention proposed in DeepSeek series of models.
-        - Also supports computationally similar `trtllm_batch_decode_with_kv_cache_mla` (trtllm-native) and CuTe DSL MLA decode kernel (cute-dsl, SM100+).
-    - `trtllm_batch_decode_sparse_mla_dsv4` - DeepSeek-V4 sparse MLA using the public TRTLLM-GEN API on SM100/SM103. Supports varlen prefill-style query lengths, causal SWA and compressed-cache sparse tables, FP8/BF16 inputs, sampled FP32 reference checking, and hot-path Q-tile selector benchmarks.
-    - All four wrapper attention routines above accept `--backends prims-ts` on SM100/SM103. The standalone `trtllm_batch_decode_sparse_mla_dsv4` routine supports only `trtllm-gen`.
+        - Wrapper backends: `fa2`, `fa3`, `cutlass`, `cutile` (SM100/SM103/SM107/SM12x, BF16, `s_qo=1`), `trtllm-gen` (the wrapper's own trtllm-gen backend, SM100/SM103/SM107) and `cute-dsl-rubin-mtp` (SM107 only).
+        - Direct `trtllm_batch_decode_with_kv_cache_mla` backends: `trtllm-native` (backend="trtllm-gen"), `cute-dsl` and `auto` (pairs with `--autotune`). `prims-ts` runs the task-scheduled MLA decode.
+        - `--sparse_mla_top_k K` benchmarks token-sparse (DSA / DeepSeek-V3.2 / GLM-5) decode on `trtllm-native`/`auto`: every query row attends `K` causally visible tokens (seeded random selection); throughput counts the selected tokens and `--refcheck` checks sampled rows against an FP32 gather oracle. With `--s_qo > 1` the KV bytes are counted per query row, so sparse MTP `tb_per_sec` is not comparable with dense MTP rows.
+        - `--use_fp16_softmax` selects the SM107-only FP16-softmax trtllm-gen cubins for `trtllm-native`.
+    - `trtllm_batch_decode_sparse_mla_dsv4` - DeepSeek-V4 sparse MLA (public API) with backend `trtllm-gen` (SM100/SM103/SM107) and, for `--dsv4_layer hca`, `cute-dsl` (CuTe DSL HCA kernel, FP8; listed on SM100/SM103). Supports varlen prefill-style query lengths, causal SWA and compressed-cache sparse tables (`--dsv4_layer csa`, default) or the heavily-compressed layer (`hca`: ratio-128 pool, every row attended), FP8/BF16 inputs and sampled FP32 reference checking of every backend.
+    - `concat_mla_k` - MLA prefill key assembly `k = [k_nope | k_rope]` (fixed 128 heads, nope 128, rope 64; `num_tokens = batch_size * s_kv`, `--kv_dtype` bf16/fp16/fp8). Backend `cuda` (`backend="default"`). Reports bandwidth; `--refcheck` is a bit-exact `torch.cat` comparison.
+    - `concat_mla_kv_quant_fp8` - fused MLA context K/V pack + FP8 cast (`flashinfer.mla_kv_pack`): bf16 `[k_nope | v]` and shared `k_pe` to fp8 `key`/`value` (`--num_kv_heads` local heads, `num_tokens = batch_size * s_kv`). Backends `specialized` (SM100+) and `auto` (the CSV `resolved_backend` names the kernel that served it); a backend that would take the torch fallback is skipped. `--refcheck` is bit-exact.
+    - All four wrapper attention routines above accept `--backends prims-ts` on SM100/SM103/SM107.
+- Sparse attention / DSA indexer:
+    - `MSAProxyScore`, `MSASparseAttention`, `MSASparseDecode`, `MSAPipeline`, `MSATopKSelect` - MiniMax Sparse Attention ops (`flashinfer.msa_ops`, backend `cudsl` = the public call; `MSASparseDecode` also `trtllm-gen` = `trtllm_batch_decode_with_kv_cache(enable_block_sparse_attention=True)`).
+        - MSA paged and packed caches use 128-token pages. In causal decode with `trtllm-gen`, the selection retains all pages that intersect the query span so the two backends mask the same tokens. `trtllm-gen` is skipped if top-k cannot retain that span or if noncausal multi-token decode is requested.
+    - `paged_mqa_logits` - DSA lightning-indexer logits over a paged KV cache (`fp8_paged_mqa_logits` / `fp4_paged_mqa_logits`, `cute-dsl`). Set `--page_size` here to change the default 64-token page size.
+    - `BlockSparseAttentionWrapper` - block-sparse (VSA) attention, backends `cutile`, `vsa_sm100_blk64`, `vsa_sm120_blk64`. The default is `vsa_sm120_blk64` (Cake VSA) on SM120/SM121 and `cutile` on SM100/SM103/SM107.
+    - `top_k_varlen` - DSA indexer top-K KV selection (`radix`, `gvr`, `gvr_2`, `radix_cutlass`, `radix_filter`, `auto`); `--topk_mode prefill` (windowed `row_starts` mode) and `--page_size` (fused page-table output) are served by `gvr_2`/`auto`.
     - `BatchDecodeWithPagedKVCacheWrapper` and `BatchPrefillWithPagedKVCacheWrapper` accept `--backends cake` on SM100 for the Nemotron 3.5 Super NVFP4-KV geometry (32 query heads, 2 KV heads, head dimension 128, `--page_size 128`, FP8 Q/O).
 - GEMM:
     - `gemm_fp8_nt_groupwise` - GEMM with FP8 data types using groupwise scaling (cutlass, trtllm, cutile (K-major), cute-dsl (SM107), auto). `--input_dtype fp8_e5m2 --mat2_dtype fp8_e5m2` (both operands) and `--scale_granularity_m 128` (= `gemm_fp8_nt_blockscaled`; needs `--tile_size 128` and `m % 128 == 0`) are CUTLASS-only modes.
@@ -75,7 +90,7 @@ Currently supports testing attention, gemm, fused MOE, normalization, quantizati
     - `bgmv_moe` - Multi-LoRA BGMV shrink + expand kernels for MoE experts.
     - `moe_routing` - Standalone MoE routing kernels on the same logits: `trtllm` (`trtllm_gen_routing`, every routing method), `dsv3` (`fused_topk_deepseek`), `alphamoe` (`alphamoe_fused_router`) and `hash` (`hash_topk`, DeepSeek-V4). `--refcheck` compares each backend's expert selection with a torch reference. `deepseek_v3` needs `--n_group` and `--topk_group`.
     - `unified_moe` - Unified MoE API (`MoELayer` runners) comparison on identical inputs across the CUTLASS, cuTile, b12x, SM12x, cuDNN grouped-GEMM, TRT-LLM Gen (`trtllm`), CuTe-DSL (`cute_dsl`), Prims-TS (`prims_ts`), cuDNN Frost (`cudnn_frost`, SM107/SM120), Frost low-latency decode (`frost_low_latency`, 1-8 tokens) and Cake StepFun (`cake_stepfun`) backends. It supports BF16, NVFP4 and MXFP4 W4A4/W4A16, per-tensor FP8 W8A8/W8A16, DeepSeek block FP8 (`deepseek_fp8`), MXFP8 W8A8/W8A16, MXFP4 W4A8 and MxInt4 W4A16 with gated SwiGLU, SwiGLU-Step, GeGLU, GeGLU-Tanh, SiTU and PowLU or non-gated GELU, ReLU, SiLU, ReLU2, and Identity; filters unsupported backends at runtime; and can autotune each backend independently.
-- MOE Communication: no routine yet; standalone scripts cover it. `benchmarks/moe_ep/bench_moe_ep_comm.py` times dispatch + combine of the `flashinfer.moe_ep` communication backends (launched with `torchrun`), `benchmarks/moe_ep/bench_moe_ep.py` times one MoE layer (quantize + dispatch + expert computation + combine) per stage over the same backends, and `benchmarks/moe_ep/bench_moe_ep_fleet.py` times the layer over the Fleet/Handle transports (`nccl_ep`, `nixl_ep`), including the NCCL-EP `ep_bench` reference cases.
+- MOE Communication: no routine yet; standalone scripts cover it. `benchmarks/moe_ep/bench_moe_ep_comm.py` times dispatch + combine of the `flashinfer.moe_ep` communication backends (launched with `torchrun`), `benchmarks/moe_ep/bench_moe_ep_split_layer.py` times one MoE layer of separate kernels (quantize + dispatch + expert computation + combine) per stage over the same backends, `benchmarks/moe_ep/bench_moe_ep_mega_layer.py` times one fused MegaMoE layer (`MoEEpMegaLayer`) of any registered MegaMoE backend, and `benchmarks/moe_ep/bench_moe_ep_fleet.py` times the layer over the Fleet/Handle transports (`nccl_ep`, `nixl_ep`), including the NCCL-EP `ep_bench` reference cases.
 - AllReduce Communication:
     - `allreduce_fusion` - AllReduce fusion benchmark for multi-GPU inference. Requires `mpirun` for multi-GPU execution. Supports TRTLLM and TRTLLM MNNVL backends with multiple fusion patterns (plain allreduce, allreduce + residual + RMSNorm).
 - Norm:
@@ -288,7 +303,8 @@ The output CSV will contain detailed metrics including:
 | `--backends`             | Space-separated list of backends to test, e.g. fa2, fa2_tc, fa3, auto, cudnn, cudnn-native, cutlass, trtllm, trtllm-gen, trtllm-native, prims-ts, cake, cute-dsl, cute-dsl-prims, cublas, trtllm_low_latency, batch_invariant. (`prims_ts` aliases `prims-ts`; `auto` support is routine-dependent; `batch_invariant` is described below.)|
 
 ### Batch-invariant mode
-`--backends batch_invariant` runs the routine's operator with `batch_invariant=True` (and `backend="auto"`): the
+`--backends batch_invariant` runs the routine's operator with `batch_invariant=True` and uses `backend="auto"`
+where the operator accepts a backend argument. This selects the
 batch-invariant classes of `flashinfer.batch_invariant`, whose output bits for a row depend only on that row's inputs,
 never on the batch size, the row's position in the batch or the kernel configuration (see
 `flashinfer/batch_invariant/README.md`). It can be listed next to a routine's other backends, so one run compares it with them.
@@ -298,10 +314,10 @@ never on the batch size, the row's position in the batch or the kernel configura
   batch (run-to-run too). A mismatch is an error regardless of `--allow_output_mismatch`. For `nvfp4_quantize`, whose
   refcheck compares the backends' codes and scales bit for bit, set `FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH=1` so the
   `cuda` / `cute-dsl` backends take the exact path the class computes.
-- `--autotune` makes the GEMM classes profile their top configurations through FlashInfer's autotuner (reported as
-  `batch_invariant_autotune`); without it the class's dispatcher picks the configuration.
-- `log_softmax`, `log_probs` and `mm_mxfp8_mxfp4` have the batch-invariant class as their only kernel, so
-  `batch_invariant` is their only backend and their default.
+- cuDNN selects the batch-invariant GEMM execution plan, except for `gemm_fp8_nt_groupwise`, whose class keeps FlashInfer's
+  kernel: there `--autotune` profiles the class's top configurations (reported as `batch_invariant_autotune`).
+  `--autotune` also applies to the other GEMM backends that support it.
+- `log_softmax`, `log_probs` and `mm_mxfp8_mxfp4` use `batch_invariant` as their sole benchmark backend and select it by default.
 
 ### Attention Flags
 | Flag                     | Description                                                                                                 |
@@ -327,7 +343,17 @@ never on the batch size, the row's position in the batch or the kernel configura
 | `--compressed_topk`      | DSV4 sparse MLA only: maximum compressed-cache rows selected per query. Default: 1920.                    |
 | `--compressed_kv_len`    | DSV4 sparse MLA only: compressed-cache rows per request. Default: `ceil(s_kv / 4)`.                       |
 | `--compressed_page_size` | DSV4 sparse MLA only: compressed-cache page size. Default: 64.                                             |
-| `--kv_layout`            | DSV4 sparse MLA only: `HND` (default) or `NHD` for both KV-cache pools.                                    |
+| `--kv_layout`            | DSV4 sparse MLA and `append_paged_kv_cache` only: `HND` (default) or `NHD` for the KV-cache pools.          |
+| `--dsv4_layer`           | DSV4 sparse MLA only: `csa` (default; ratio-4 pool, `--compressed_topk` rows) or `hca` (ratio-128 pool, every row attended; enables `cute-dsl`). |
+| `--sparse_mla_top_k`     | `BatchMLAPagedAttentionWrapper` only: token-sparse MLA decode attending K selected tokens per query row (`trtllm-native`/`auto`). Default 0 (dense). |
+| `--window_left`          | Dense decode/prefill routines: left sliding-window size (`-1`, the default, disables it). Backends without window support are skipped. `tflops` and `tb_per_sec` count only the in-window keys. |
+| `--logits_soft_cap`      | Dense decode/prefill routines: logits soft-cap (`0`, the default, disables it). Served by fa2/fa3/auto (and cute-dsl paged prefill). |
+| `--sinks`                | Dense decode/prefill routines: learned per-head attention-sink logit (GPT-OSS style). fa2/fa3/auto paged prefill run it through `BatchAttentionWithAttentionSinkWrapper`. |
+| `--use_fp16_softmax`, `--uses_spcompress` | Paged/ragged prefill (and MLA `trtllm-native`), trtllm-gen backends only: SM107-only FP16-softmax / Spcomp cubins. Other devices skip the backend. |
+| `--skip_softmax_threshold_scale_factor` | Dense decode/prefill, trtllm-gen/trtllm-native (and cute-dsl decode) only. |
+| `--kv_cache_kind`        | `append_paged_kv_cache` only: `mha` (default) or `mla` (ckv/kpe rows). `--kv_dtype nvfp4` selects the NVFP4 quantize-append variant. |
+| `--slot_mapping`         | `append_paged_kv_cache --kv_cache_kind mha --kv_dtype nvfp4` only: the slot-mapping variant. |
+| `--num_states`           | `merge_states` only: attention states merged per token (default 2, which calls `merge_state`). |
 
 ### GEMM Flags
 | Flag                     | Description                                                                                                 |
@@ -344,7 +370,7 @@ never on the batch size, the row's position in the batch or the kernel configura
 | `--mat2_dtype`           | Data type for second matrix (for FP8 GEMM, e.g. `fp8_e4m3`)                                                |
 | `--use_128x4_sf_layout`  | Use 128x4 scale/format layout for FP4 GEMM (for `mm_fp4` routine)                                          |
 | `--use_nvfp4`            | Whether to use nvfp4 quantization or mxfp4 quantization, defaults to False.(for `mm_fp4` routine)          |
-| `--autotune`             | Enable autotune for supported operation (`mm_fp4`, `bmm_fp8`, `mm_fp8`, `bmm_mxfp8`, `mm_mxfp8`, `mm_bf16`, `mm_tf32`, `bmm_bf16` routines; the `batch_invariant` backend of those and of `gemm_fp8_nt_groupwise`) |
+| `--autotune`             | Enable autotune for supported operation (`mm_fp4`, `bmm_fp8`, `mm_fp8`, `bmm_mxfp8`, `mm_mxfp8`, `mm_bf16`, `mm_tf32`, `bmm_bf16` routines; the `batch_invariant` backend of `gemm_fp8_nt_groupwise`) |
 | `--bias`                 | Use bias for `mm_bf16` (Enabled for TGV backend), `tinygemm_bf16`, `mm_nvfp4_svdquant`, `fused_linear` (`linear` / `swiglu` epilogues only) |
 | `--scale_granularity_m`  | `gemm_fp8_nt_groupwise`: rows per A scale; `128` benchmarks `gemm_fp8_nt_blockscaled` (CUTLASS only)       |
 | `--expected_m`           | `masked_grouped_gemm`: requested mean valid rows per group (default `m // 2`). The CSV column records this request; the log prints the mean actually drawn |
@@ -722,7 +748,7 @@ Backend Legend:
 - cake: Cake FMHA (Blackwell SM100)
 - cuda: FlashInfer CUDA kernels
 - cute-dsl: FlashInfer CuTe-DSL kernels (Hopper SM90; Blackwell SM100+)
-- batch_invariant: FlashInfer's batch-invariant kernels (`batch_invariant=True`: a row's bits depend only on its own
+- batch_invariant: batch-invariant operators, with cuDNN execution plans for GEMM except `gemm_fp8_nt_groupwise`, which keeps FlashInfer's kernel (`batch_invariant=True`: a row's bits depend only on its own
   inputs, never on the batch size, its position or the configuration; Blackwell SM100 / SM103 / SM107; see
   `flashinfer/batch_invariant/README.md` and [Batch-invariant mode](#batch-invariant-mode))
 - cute-dsl-prims: SM120 PRIMS FP8 batch-prefill kernels. Ragged inputs use

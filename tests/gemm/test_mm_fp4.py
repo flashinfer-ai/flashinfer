@@ -20,7 +20,10 @@ from flashinfer.utils import (
     version_at_least,
     LibraryError,
 )
-from flashinfer.gemm.gemm_base import CUDNN_FP4_MXFP4_SM120_CUDNN_VERSION_ERROR
+from flashinfer.gemm.gemm_base import (
+    CUDNN_FP4_MXFP4_SM120_CUDNN_VERSION_ERROR,
+    _MIN_B12X_CUDA_VERSION,
+)
 from flashinfer.jit.cpp_ext import is_cuda_version_at_least
 from tests.utils.test_helpers.pdl import late_store
 
@@ -459,6 +462,69 @@ def test_mm_fp4_b12x_short_k_multi_wave():
         assert cos_sim > 0.97
 
 
+def _skip_unless_nvfp4_cute_dsl_backend(backend):
+    """Skip where mm_fp4 does not offer *backend* for NVFP4 with 128x4 scales."""
+    cc = get_compute_capability(torch.device("cuda"))
+    if not mm_fp4.is_backend_supported(backend, cc[0] * 10 + cc[1]):
+        pytest.skip(f"{backend} is not supported on SM{cc[0]}{cc[1]}")
+    # SM12x cute-dsl needs CUDA 13, read from torch.version.cuda as its runner
+    # does (and as test_mm_fp4_sm12x_cute.py skips).
+    if (
+        backend == "cute-dsl"
+        and cc[0] == 12
+        and (
+            torch.version.cuda is None
+            or not version_at_least(torch.version.cuda, "13.0")
+        )
+    ):
+        pytest.skip("SM12x cute-dsl requires CUDA 13 or newer")
+    if backend == "b12x" and not is_cuda_version_at_least(str(_MIN_B12X_CUDA_VERSION)):
+        pytest.skip(f"b12x NVFP4 backend requires CUDA {_MIN_B12X_CUDA_VERSION}+.")
+    from flashinfer.cute_dsl.availability import (
+        is_cute_dsl_arch_supported,
+        is_cute_dsl_available,
+    )
+
+    if not is_cute_dsl_available():
+        pytest.skip(f"the {backend} backend requires nvidia-cutlass-dsl")
+    if not is_cute_dsl_arch_supported(*cc):
+        pytest.skip(f"the installed CuTe DSL cannot target SM{cc[0]}{cc[1]}")
+
+
+@pytest.mark.parametrize("backend", ["cute-dsl", "b12x"])
+def test_mm_fp4_cute_dsl_without_alpha_in_cuda_graph(backend, monkeypatch):
+    # alpha=None under CUDA graphs, captured before the cached 1.0 exists. Replayed in reverse order, each
+    # graph must match the eager reference, so neither reads a 1.0 that only
+    # the other fills.
+    from flashinfer.gemm import gemm_mm_fp4_cute_dsl
+
+    _skip_unless_nvfp4_cute_dsl_backend(backend)
+    m, n, k = 128, 512, 512
+    _, _, a_fp4, a_s, b_fp4, b_s, _ = _nvfp4_operands(m, n, k)
+
+    def run(out):
+        mm_fp4(a_fp4, b_fp4.T, a_s, b_s.T, None, torch.bfloat16, out, backend=backend)
+
+    # Running the reference eagerly also compiles the kernel, which cannot
+    # happen during capture. It passes alpha=None, like the captured calls, so
+    # the autotuner picks the same tactic for both.
+    ref = torch.empty([m, n], device="cuda", dtype=torch.bfloat16)
+    run(ref)
+    monkeypatch.setattr(gemm_mm_fp4_cute_dsl, "_CUTE_DSL_ALPHA_ONE_CACHE", {})
+    outs, graphs = [], []
+    for _ in range(2):
+        out = torch.empty([m, n], device="cuda", dtype=torch.bfloat16)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            run(out)
+        outs.append(out)
+        graphs.append(graph)
+    graphs[1].replay()
+    graphs[0].replay()
+    torch.cuda.synchronize()
+    assert torch.equal(outs[1], ref) and torch.equal(outs[0], ref)
+
+
 def test_mm_fp4_cute_dsl_misaligned_n_raises():
     device = torch.device("cuda")
     if get_compute_capability(device)[0] != 10:
@@ -557,6 +623,93 @@ def test_mm_fp4_cute_dsl_stale_split_k_tactic_falls_back(m, tile_n):
     _run_cute_dsl_fp4_tactic(
         m, 256, 2048, "nvfp4", ((128, tile_n), (1, 1), True, False, "sm100sk", 2)
     )
+
+
+@pytest.mark.parametrize("backend", ["cute-dsl", "auto"])
+def test_mm_fp4_empty_batch_returns_empty_output(backend):
+    """m = 0 returns the empty (0, n) output; the CuTe-DSL kernel used to kill
+    the process with SIGFPE."""
+    if get_compute_capability(torch.device("cuda"))[0] != 10:
+        pytest.skip("cute_dsl backend only supports SM100/SM103 GPUs.")
+    n, k = 512, 256
+    _, _, _, _, b_fp4, b_s, alpha = _nvfp4_operands(1, n, k)
+    a_fp4 = torch.empty((0, k // 2), dtype=b_fp4.dtype, device="cuda")
+    a_s = torch.empty((0, k // 16), dtype=b_s.dtype, device="cuda")
+    res = mm_fp4(
+        a_fp4,
+        b_fp4.T,
+        a_s,
+        b_s.T,
+        alpha,
+        torch.bfloat16,
+        None,
+        block_size=16,
+        backend=backend,
+    )
+    torch.cuda.synchronize()
+    assert res.shape == (0, n) and res.dtype == torch.bfloat16
+
+
+def _row_window(x):
+    """x as the leading columns of a wider buffer (row stride x.shape[1] + 16)."""
+    buf = torch.zeros((x.shape[0], x.shape[1] + 16), dtype=torch.uint8, device=x.device)
+    buf[:, : x.shape[1]] = x.view(torch.uint8)
+    return buf[:, : x.shape[1]].view(x.dtype)
+
+
+@pytest.mark.parametrize("strided", ["a", "b"])
+def test_mm_fp4_cute_dsl_rejects_strided_inputs(strided):
+    """A row window of a, or b as the column-major view of a K-window, is
+    refused under backend="cute-dsl" and backend="cutlass", which read both as
+    compact matrices; backend="auto" serves it with a backend that takes the
+    view, or raises when none is available."""
+    if get_compute_capability(torch.device("cuda"))[0] != 10:
+        pytest.skip("cute_dsl backend only supports SM100/SM103 GPUs.")
+    m, n, k = 24, 512, 256
+    a, b, a_fp4, a_s, b_fp4, b_s, alpha = _nvfp4_operands(m, n, k)
+    if strided == "a":
+        a_fp4 = _row_window(a_fp4)
+    else:
+        b_fp4 = _row_window(b_fp4)
+    args = (a_fp4, b_fp4.T, a_s, b_s.T, alpha, torch.bfloat16, None)
+    with pytest.raises(ValueError, match=r"contiguous \(M, K\) tensor"):
+        mm_fp4(*args, block_size=16, backend="cute-dsl")
+    with pytest.raises(ValueError, match=r"contiguous \(M, K\) tensor"):
+        mm_fp4(*args, block_size=16, backend="cutlass")
+    try:
+        res = mm_fp4(*args, block_size=16, backend="auto")
+    except BackendSupportedError:
+        return  # no backend of this build takes the view (no cuDNN FP4 here)
+    cos_sim = F.cosine_similarity(
+        torch.mm(a, b.T).reshape(-1).float(), res.reshape(-1).float(), dim=0
+    ).item()
+    assert cos_sim > 0.97
+
+
+@pytest.mark.parametrize("strided", ["a", "b"])
+def test_mm_fp4_auto_per_token_alpha_rejects_strided_inputs(strided):
+    """Only cute-dsl serves a per-token alpha, so backend="auto" has no
+    backend for a strided a or b and raises instead of misreading it."""
+    _skip_unless_per_token_alpha_gpu()
+    m, n, k = 24, 512, 256
+    _, _, a_fp4, a_s, b_fp4, b_s, alpha = _nvfp4_operands(m, n, k)
+    if strided == "a":
+        a_fp4 = _row_window(a_fp4)
+    else:
+        b_fp4 = _row_window(b_fp4)
+    per_token_alpha = alpha.float().reshape(1).repeat(m)
+    with pytest.raises(BackendSupportedError, match="No suitable auto backends"):
+        mm_fp4(
+            a_fp4,
+            b_fp4.T,
+            a_s,
+            b_s.T,
+            per_token_alpha,
+            torch.bfloat16,
+            None,
+            block_size=16,
+            backend="auto",
+        )
 
 
 def _skip_unless_per_token_alpha_gpu():

@@ -315,9 +315,13 @@ install_and_verify() {
             pip install -e . -v --no-deps --no-build-isolation
         echo ""
 
-        # Verify installation
+        # Verify installation: importing FlashInfer outside the source tree
+        # fails unless the editable install works. Offline mode skips listing
+        # the cubin repository and module status, which held each shard's
+        # GPUs for a median of 52 s and up to 25 minutes. Set it through the
+        # environment: CI wrappers recognize this exact argv.
         echo "Verifying installation..."
-        (cd /tmp && python -m flashinfer show-config)
+        (cd /tmp && FLASHINFER_SHOW_CONFIG_OFFLINE=1 python -m flashinfer show-config)
         echo ""
     fi
 }
@@ -1575,8 +1579,6 @@ execute_dry_run() {
 # for multi-GPU requirements or host-memory OOM risk. Prefer narrower
 # isolation where measured workloads allow it.
 NODE_EXCLUSIVE_TEST_PATTERNS=(
-    "test_groupwise_scaled_gemm_fp8.py"
-    "test_trtllm_cutlass_fused_moe.py"
     "test_cutlass_fused_moe_reference_correctness.py"
 )
 

@@ -56,7 +56,7 @@ def isolated_deep_gemm_cache():
         shutil.rmtree(cache_dir, ignore_errors=True)
 
 
-# NOTE: ``pytest_addoption`` (--backend), ``pytest_configure`` (nvep/gpu_*/
+# NOTE: ``pytest_addoption`` (--backend), ``pytest_configure`` (nvep/gpu_resources/
 # arch_blackwell markers), and ``pytest_collection_modifyitems`` (env/GPU/arch
 # auto-skips) are intentionally defined ONLY in the root ``tests/conftest.py``.
 # Re-declaring them here triggers a duplicate-option error
@@ -153,7 +153,7 @@ def pytest_sessionfinish(session, exitstatus):
 
     NCCL cannot be re-initialized after destroy_process_group() within the
     same torchrun worker processes, so we must not destroy the process group
-    between individual tests (e.g. mega multirank runs two gpu_4 tests).
+    between individual tests (e.g. mega multirank runs two distributed tests).
     """
     import torch.distributed as dist
 

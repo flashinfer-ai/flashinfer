@@ -129,6 +129,13 @@ def evict_planning_artifacts(programs: Iterable[ProgramKey] | None = None) -> in
     return removed
 
 
+def triton_kernel_caches():
+    """(kernel_cache, key_cache) of every native Triton JIT device cache."""
+    for jit in tuple(_NATIVE_JITS):
+        for kernel_cache, key_cache, *_ in jit.device_caches.values():
+            yield kernel_cache, key_cache
+
+
 def evict_unretained_triton(keep):
     removed = 0
     for jit in tuple(_NATIVE_JITS):
