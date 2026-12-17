@@ -785,6 +785,8 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
             f"claimgate{int(self.claim_gate_on_tma_a)}_sfplain{int(self.token_comm.sf_plain_transport)}_"
             f"abstages{self._mainloop.num_weight_ab_stages}x{self._mainloop.num_token_ab_stages}"
             + ("_dlb_v1" if self.helper_expert_count > 0 else "")
+            # All AOT entries declare the trailing shared_execution_rows operand in their positional ABI.
+            + "_abi_v2"
             + self._shared_name_suffix()
             + ("_sharedrows" if self.supports_shared_execution_rows else "")
             # The shared epilogue bakes the SiTU betas and the tanh sigmoid in at codegen time, so they must key the

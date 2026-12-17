@@ -828,6 +828,8 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
             + ("_diagskiptb" if self._diag_skip_token_back else "")
             + bi_suffix
             + self._shared_name_suffix()
+            # The shared epilogue stages FC2 through the requested count even when the routed store is not bulk.
+            + (f"_sfc2tma{self.shared_epilogue.fc2_tma_stages}" if self.shared_expert else "")
             + ("_sharedrows" if self.supports_shared_execution_rows else "")
         )
 
