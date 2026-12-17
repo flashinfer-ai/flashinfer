@@ -234,6 +234,14 @@ def test_rmsnorm_sigmoid_gate_cluster_cap(monkeypatch, tokens, cap):
 
     sg = importlib.import_module("flashinfer.norm.kernels.rmsnorm_sigmoid_gate")
     monkeypatch.setattr(sg, "max_cluster_n", lambda *_: cap)
+    real = sg._get_compiled
+    seen = []
+
+    def fake(*args):
+        seen.append(args[5])
+        return real(*args)
+
+    monkeypatch.setattr(sg, "_get_compiled", fake)
     sg._device_limits.cache_clear()
     x, gate, _ = _inputs(tokens, seed=1234 + tokens)
     expected = _reference(x, gate, 1e-5)
@@ -243,4 +251,5 @@ def test_rmsnorm_sigmoid_gate_cluster_cap(monkeypatch, tokens, cap):
     finally:
         sg._device_limits.cache_clear()
 
+    assert seen[-1] == cap
     torch.testing.assert_close(x, expected, atol=ATOL, rtol=RTOL)
