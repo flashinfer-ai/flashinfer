@@ -1237,6 +1237,19 @@ class RowPersistentProfile:
     softmax_rescale_threshold_log2: float
     p_residual: bool = False
 
+    @property
+    def scaled_pv(self) -> bool:
+        return row_persistent_scaled_pv(
+            self.softmax_rescale_threshold_log2, self.p_residual
+        )
+
+
+def row_persistent_scaled_pv(
+    softmax_rescale_threshold_log2: float, p_residual: bool
+) -> bool:
+    """Exact rescaling (T = 0) with the residual: served by the block-scaled PV path."""
+    return bool(p_residual) and softmax_rescale_threshold_log2 == 0.0
+
 
 def resolve_row_persistent_min_rows(sm_count: int, max_topk: int) -> int:
     """Smallest launch, in query rows, that uses the row-persistent schedule.
@@ -1272,9 +1285,10 @@ def select_sparse_mla_row_persistent(
     """Return the plan's row-persistent profile, or ``None`` to keep the others.
 
     ``softmax_rescale_threshold_log2`` is the canonical threshold (``0.0``
-    without tuning). ``T = 0`` requests exact rescaling, which this schedule
-    would serve with an O^T correction per new row maximum, so it keeps the
-    others.
+    without tuning). ``T = 0`` requests exact rescaling: alone it keeps the
+    others (this schedule would rescale O^T per new row maximum); with
+    ``p_residual`` this schedule serves it without O^T rescales (block-scaled
+    PV, ``RowPersistentProfile.scaled_pv``).
     ``host_scales`` means host-float softmax/output scales and a unit KV scale.
     ``native_sm107_target`` means an SM107 device with an ``sm_107a`` compile target.
     """
@@ -1292,7 +1306,10 @@ def select_sparse_mla_row_persistent(
         and not has_output_quant
         and host_scales
         and softmax_rescale_threshold_log2 is not None
-        and softmax_rescale_threshold_log2 > 0.0
+        and (
+            softmax_rescale_threshold_log2 > 0
+            or (softmax_rescale_threshold_log2 == 0 and p_residual)
+        )
         and rows >= min_rows
     ):
         return None
@@ -1308,12 +1325,15 @@ def select_row_persistent_launch(
 
     It needs ``profile.min_rows`` rows, no caller LSE and a compact 16-byte aligned
     query (read by TMA). The output scale is folded into ``scale / sum``, which stays
-    a normal float unless the scale is below ``2**-126 * 512 * max_topk``.
+    a normal float unless the scale is below ``2**-126 * 512 * max_topk`` (times 2**32
+    for ``scaled_pv``, whose sum is relative to a reference up to 32 binades back).
     """
+    if profile is None:
+        return False
+    sum_range = 512.0 * profile.max_topk * (2.0**32 if profile.scaled_pv else 1.0)
     return (
-        profile is not None
-        and rows >= profile.min_rows
+        rows >= profile.min_rows
         and not has_lse
         and compact_query
-        and abs(output_scale) >= 2.0**-126 * 512.0 * profile.max_topk
+        and abs(output_scale) >= 2.0**-126 * sum_range
     )

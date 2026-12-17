@@ -67,6 +67,30 @@ def test_fp8_probability_residual_reaches_the_compile_spec():
 
 
 @pytest.mark.cpu_only
+def test_exact_rescaling_with_residual_selects_scaled_pv():
+    """T = 0 alone keeps the other schedules; with the residual this schedule serves it on
+    the block-scaled PV path, whose relative sum needs 2**32 more output-scale range."""
+    from flashinfer.attention.prims_ts.variants.mla_decode.launch import (
+        make_row_persistent_compile_spec,
+    )
+
+    exact = dict(ELIGIBLE, softmax_rescale_threshold_log2=0.0)
+    assert policy.select_sparse_mla_row_persistent(**exact) is None
+    profile = policy.select_sparse_mla_row_persistent(**exact, p_residual=True)
+    assert profile.scaled_pv and profile.softmax_rescale_threshold_log2 == 0.0
+    lazy = policy.select_sparse_mla_row_persistent(**ELIGIBLE, p_residual=True)
+    assert not lazy.scaled_pv
+    spec = make_row_persistent_compile_spec(torch.device("cuda", 0), profile, True)
+    assert spec.p_residual and spec.softmax_rescale_threshold_log2 == 0.0
+    launch = dict(rows=profile.min_rows, has_lse=False, compact_query=True)
+    assert policy.select_row_persistent_launch(profile, output_scale=2.0**-73, **launch)
+    assert not policy.select_row_persistent_launch(
+        profile, output_scale=2.0**-75, **launch
+    )
+    assert policy.select_row_persistent_launch(lazy, output_scale=2.0**-75, **launch)
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("topk", [256, 1024, 1025, 2048])
 def test_row_threshold(topk):
     """Plans select the schedule exactly from the policy's row threshold."""

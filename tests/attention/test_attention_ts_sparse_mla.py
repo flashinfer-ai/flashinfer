@@ -3256,14 +3256,18 @@ def _row_persistent_plan(rows, topk, threshold=4.0, residual=False, **kwargs):
     return w
 
 
-def _check_row_persistent(q, pool, indices, lengths, out, threshold, **kwargs):
+def _check_row_persistent(
+    q, pool, indices, lengths, out, threshold, scaled_pv=False, **kwargs
+):
+    # The scaled-PV exact path's integer anchors put the row maximum P in (224, 448].
+    p_scale = 224.0 if scaled_pv else 448.0 * 2.0**-threshold
     ref, _, bound = _reference(
         q,
         pool.reshape(-1, 1, 576),
         None,
         indices,
         lengths=lengths,
-        p_scale=448.0 * 2.0**-threshold,
+        p_scale=p_scale,
         **kwargs,
     )
     assert torch.isfinite(out.float()).all()
@@ -3437,16 +3441,19 @@ def test_row_persistent_fp8_probability_residual(
 
 
 @_REQUIRES_ROW_PERSISTENT
-def test_row_persistent_short_rows(row_persistent_launches):
+@pytest.mark.parametrize("threshold, residual", [(4.0, False), (0.0, True)])
+def test_row_persistent_short_rows(threshold, residual, row_persistent_launches):
     """Rows of 0-2 tiles let softmax finish a row before the epilogue reads the previous
     row's normalization; repeated launches stay exact and identical. About twelve rows
-    per CTA wrap the eight-entry row-id ring."""
+    per CTA wrap the eight-entry row-id ring. T = 0 with the residual is the scaled-PV
+    exact path."""
     sms = torch.cuda.get_device_properties(0).multi_processor_count
     rows, topk = 12 * sms + 5, 128
     q, kv, indices, lengths = _d576_inputs(rows, 96, topk, 0.1, pool=4096)
     q = q.view(rows, 96, 576)
     lengths = torch.randint(0, topk + 1, (rows,), device="cuda", dtype=torch.int32)
-    w = _row_persistent_plan(rows, topk)
+    w = _row_persistent_plan(rows, topk, threshold, residual=residual)
+    assert w.state["row_persistent"].scaled_pv is (threshold == 0.0)
     offsets = torch.tensor([0, rows], device="cuda", dtype=torch.int32)
     out = torch.empty(rows, 96, 512, device="cuda", dtype=torch.bfloat16)
     kwargs = dict(qo_indptr=offsets, softmax_scale=_D576_SCALE, out=out)
@@ -3463,16 +3470,65 @@ def test_row_persistent_short_rows(row_persistent_launches):
         indices[sample],
         lengths[sample],
         out[sample],
-        4.0,
+        threshold,
+        scaled_pv=residual and threshold == 0.0,
         softmax_scale=_D576_SCALE,
     )
 
 
 @_REQUIRES_ROW_PERSISTENT
-def test_row_persistent_takeover_graph(row_persistent_launches):
+@pytest.mark.parametrize("qmul", [6.0, 0.25])
+def test_row_persistent_exact_scaled_pv(qmul, any_row_count, row_persistent_launches):
+    """T = 0 with the residual: exact rescaling applied inside a block-scaled PV (no O^T
+    rescales). Its error stays within the E4M3 bound and at or below the exact path's
+    (T = 0 alone, the other schedules). Row 1 has a key aligned with head 0's query whose
+    score is about 80 (qmul 0.25) or 220 (qmul 6) binades above its first tile's maximum,
+    beyond the 32-binade reference range, so that head's reference moves (an O^T rescale);
+    row 2 starts with two fully masked tiles."""
+    torch.manual_seed(5)
+    rows, topk = 40, 2048
+    q = (torch.randn(rows, 96, 576, device="cuda") * qmul).to(torch.float8_e4m3fn)
+    pool = torch.randn(rows * topk, 576, device="cuda").to(torch.float8_e4m3fn)
+    indices = torch.stack(
+        [r * topk + torch.randperm(topk, device="cuda") for r in range(rows)]
+    ).to(torch.int32)
+    spike = int(indices[1, 1000])
+    lift = 1.0 if qmul > 1 else 8.0
+    pool[spike, :512] = (torch.sign(q[1, 0, :512].float()) * lift).to(pool.dtype)
+    pool[spike, 512:] = 0
+    indices[2, :128] = -1
+    lengths = torch.full((rows,), topk, device="cuda", dtype=torch.int32)
+    offsets = torch.tensor([0, rows], device="cuda", dtype=torch.int32)
+    ref, _, bound = _reference(
+        q,
+        pool.reshape(-1, 1, 576),
+        None,
+        indices,
+        lengths=lengths,
+        softmax_scale=_D576_SCALE,
+        p_scale=224.0,
+    )
+    w = _row_persistent_plan(rows, topk, 0.0, residual=True)
+    assert w.state["row_persistent"].scaled_pv
+    out = w.run(q, pool, indices, lengths, qo_indptr=offsets, softmax_scale=_D576_SCALE)
+    assert row_persistent_launches == [rows]
+    exact = _row_persistent_plan(rows, topk, 0.0)
+    assert exact.state["row_persistent"] is None
+    out_exact = exact.run(
+        q, pool, indices, lengths, qo_indptr=offsets, softmax_scale=_D576_SCALE
+    )
+    assert torch.isfinite(out.float()).all()
+    err = (out.double() - ref).abs()
+    assert (err <= bound).all()
+    assert err.max() <= (out_exact.double() - ref).abs().max()
+
+
+@_REQUIRES_ROW_PERSISTENT
+@pytest.mark.parametrize("threshold, residual", [(4.0, False), (0.0, True)])
+def test_row_persistent_takeover_graph(threshold, residual, row_persistent_launches):
     """About twelve rows per CTA through CLC take-over: multi-tile rows with corrections,
     tail tiles (top-k 513), holes and empty rows, eagerly and in graph replays with
-    changed routes."""
+    changed routes. T = 0 with the residual runs the anchor moves through the scaled PV."""
     sms = torch.cuda.get_device_properties(0).multi_processor_count
     rows, topk = 12 * sms + 5, 513
     q, kv, indices, lengths = _d576_inputs(rows, 96, topk, 0.1, pool=8192, seed=3)
@@ -3491,7 +3547,7 @@ def test_row_persistent_takeover_graph(row_persistent_launches):
     lengths[1::50] = 0
     lengths[::3] = topk
     indices[::3, 64], indices[::3, 4 * 64] = 8190, 8191
-    w = _row_persistent_plan(rows, topk)
+    w = _row_persistent_plan(rows, topk, threshold, residual=residual)
     offsets = torch.tensor([0, rows], device="cuda", dtype=torch.int32)
     out = torch.empty(rows, 96, 512, device="cuda", dtype=torch.bfloat16)
 
@@ -3516,7 +3572,8 @@ def test_row_persistent_takeover_graph(row_persistent_launches):
             indices[sample],
             lengths[sample],
             out[sample],
-            4.0,
+            threshold,
+            scaled_pv=residual and threshold == 0.0,
             softmax_scale=_D576_SCALE,
         )
 

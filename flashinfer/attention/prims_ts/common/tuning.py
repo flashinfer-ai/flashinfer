@@ -57,7 +57,11 @@ class AttentionTuning:
             window down by ``T``, which costs peaked rows their small
             probabilities; with the residual, ``T = 8`` keeps exact-rescale
             accuracy or better while ``O`` is rescaled only when a row maximum
-            grows by more than ``T``.
+            grows by more than ``T``. With ``T = 0`` (exact rescaling) the
+            residual also selects that schedule: it applies each rescale inside
+            a block-scaled PV MMA instead of rescaling ``O`` (integer anchors;
+            the residual is added for tiles with dominant keys), with lower
+            error than the exact path. ``T = 0`` alone keeps the other schedules.
     """
 
     softmax_rescale_threshold_log2: Optional[float] = None

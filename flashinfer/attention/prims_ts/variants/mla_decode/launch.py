@@ -357,6 +357,7 @@ def compile_mla_decode(compile_spec: MLADecodeCompileSpec):
 
 def compile_mla_row_persistent(compile_spec: RowPersistentCompileSpec):
     from .kernel.row_persistent.kernel import compile_row_persistent
+    from .kernel.sparse_selection import row_persistent_scaled_pv
 
     return compile_row_persistent(
         compile_spec.max_topk,
@@ -364,6 +365,9 @@ def compile_mla_row_persistent(compile_spec: RowPersistentCompileSpec):
         compile_spec.enable_pdl,
         ROW_PERSISTENT_COMPILE_OPTIONS,
         compile_spec.p_residual,
+        row_persistent_scaled_pv(
+            compile_spec.softmax_rescale_threshold_log2, compile_spec.p_residual
+        ),
     )
 
 
