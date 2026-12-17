@@ -1744,6 +1744,39 @@ def test_sampling(batch_size, vocab_size):
         assert torch.all(samples < vocab_size) and torch.all(samples >= 0)
 
 
+@pytest.mark.parametrize("vocab_size", [131072, 151936, 248320])
+def test_sampling_from_logits_long_rows_graph(vocab_size):
+    generator = torch.Generator(device="cuda").manual_seed(42)
+    logits = torch.randn(32, vocab_size, device="cuda", generator=generator)
+    rows = torch.arange(len(logits), device="cuda", dtype=torch.int32)
+
+    def sample(offset, indices=None):
+        return flashinfer.sampling_from_logits(
+            logits, indices=indices, deterministic=True, seed=17, offset=offset
+        )
+
+    # Identity indices select direct loads while preserving the output-row subsequence.
+    for offset in (0, 1, 2, 3, 4, (1 << 34) + 4):
+        torch.testing.assert_close(sample(offset), sample(offset, rows), rtol=0, atol=0)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        result = sample(4)
+    graph.replay()
+    torch.testing.assert_close(result, sample(4, rows), rtol=0, atol=0)
+
+    # Exercise both slots, their reuse, a tie across tiles and an all-masked row.
+    positions = torch.tensor([0, 4095, 4096, 8192, vocab_size - 1], device="cuda")
+    logits.fill_(-torch.inf)
+    logits[rows[:5], positions] = 0
+    logits[5, [0, vocab_size - 1]] = torch.inf
+    graph.replay()
+    torch.testing.assert_close(result, sample(4, rows), rtol=0, atol=0)
+    torch.testing.assert_close(result[:5], positions.int(), rtol=0, atol=0)
+    assert result[5].item() == vocab_size - 1
+    assert result[6].item() == (0 if vocab_size % 4096 else vocab_size - 1)
+
+
 @pytest.mark.parametrize("batch_size", [1, 99, 989])
 @pytest.mark.parametrize("vocab_size", [111, 32000, 128256])
 def test_sampling_from_logits(batch_size, vocab_size):
