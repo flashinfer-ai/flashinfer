@@ -1042,22 +1042,30 @@ def test_cudnn_layer_winner_follows_the_engine_exclusion(key, monkeypatch):
 
     graph = "moe_block_scale_mxfp8"
     listed = tuple(e.engine for e in core._BAD_CUDNN_ENGINES if e.graph == graph)
-    real = core._executable_plan_indices
-    executable = {}
+    built = core._build_cudnn_moe_block_scale_grouped_gemm_graph
+    plans = {}  # graph shape -> (offered plan names, executable plan count)
 
-    def record(plan_names, excluded):
-        indices = real(plan_names, excluded)
-        executable[tuple(plan_names)] = len(indices)
-        return indices
+    def build(*args, excluded_engines=(), **kwargs):
+        graph_, workspace_size, indices = built(
+            *args, excluded_engines=excluded_engines, **kwargs
+        )
+        names = tuple(
+            graph_.get_plan_name_at_index(i)
+            for i in range(graph_.get_execution_plan_count())
+        )
+        plans[(args[1:], tuple(sorted(kwargs.items())))] = (names, len(indices))
+        return graph_, workspace_size, indices
 
-    monkeypatch.setattr(core, "_executable_plan_indices", record)
+    build.cache_clear = built.cache_clear
+    monkeypatch.setattr(core, "_build_cudnn_moe_block_scale_grouped_gemm_graph", build)
     family = _FAMILIES[key]
     torch.manual_seed(31)
     case = _make_case(family, 24, 8, 2, 256, 128)
     layer = _layer(case)
 
     def run(may_skip):
-        executable.clear()
+        plans.clear()
+        misses = built.cache_info().misses
         try:
             result = layer(case.act, case.weights)
         except RuntimeError as err:
@@ -1065,16 +1073,17 @@ def test_cudnn_layer_winner_follows_the_engine_exclusion(key, monkeypatch):
                 raise
             pytest.skip("every plan cuDNN offers here is a listed engine")
         _assert_matches_reference(_check_unfinalized(result, case), case)
-        return dict(executable)
+        return dict(plans), built.cache_info().misses - misses
 
     # Cleared once: the second call finds the first call's graphs warm, as a
     # serving layer would.
-    core._build_cudnn_moe_block_scale_grouped_gemm_graph.cache_clear()
+    built.cache_clear()
     try:
         monkeypatch.delenv(core._CUDNN_BAD_ENGINES_ENV, raising=False)
-        before = run(may_skip=True)
+        before, _ = run(may_skip=True)
+        offered = [names for names, _ in before.values()]
         candidates = sorted(
-            {n for names in before for n in names if not any(e in n for e in listed)}
+            {n for names in offered for n in names if not any(e in n for e in listed)}
         )
         # Counted here, not with the selector under test: a candidate whose
         # removal leaves a plan in every graph.
@@ -1082,11 +1091,11 @@ def test_cudnn_layer_winner_follows_the_engine_exclusion(key, monkeypatch):
             c
             for c in candidates
             if all(
-                any(not any(e in n for e in (*listed, c)) for n in m) for m in before
+                any(not any(e in n for e in (*listed, c)) for n in m) for m in offered
             )
         ]
         engine = (
-            min(removable, key=lambda c: sum(c in n for m in before for n in m))
+            min(removable, key=lambda c: sum(c in n for m in offered for n in m))
             if removable
             else "test-entry-applied-only-by-the-override"
         )
@@ -1104,16 +1113,23 @@ def test_cudnn_layer_winner_follows_the_engine_exclusion(key, monkeypatch):
         monkeypatch.setenv(core._CUDNN_BAD_ENGINES_ENV, "1")
         # The second run may skip only where a graph offers nothing but listed
         # engines (counted here); with a removable plan it must run.
-        after = run(
+        after, rebuilt = run(
             may_skip=not removable
-            and any(all(any(e in n for e in listed) for n in m) for m in before)
+            and any(all(any(e in n for e in listed) for n in m) for m in offered)
         )
     finally:
-        core._build_cudnn_moe_block_scale_grouped_gemm_graph.cache_clear()
+        built.cache_clear()
     # The changed exclusion built new graphs instead of reusing the warm ones.
-    assert after
+    assert rebuilt
     if removable:
-        assert any(after[n] < before[n] for n in after.keys() & before.keys())
+        # Every graph that offered the removed plan now leaves it out.
+        hit = [k for k, (names, _) in before.items() if any(engine in n for n in names)]
+        assert hit
+        for k in hit:
+            names, count = after[k]
+            assert count == sum(
+                not any(e in n for e in (*listed, engine)) for n in names
+            )
     assert len(layer._winners) == 2
 
 
