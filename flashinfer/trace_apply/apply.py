@@ -319,6 +319,7 @@ def _make_wrapper(
     *,
     fi_api: str,
     original: Callable,
+    bind_target: Callable | None = None,
     build_namespace: Callable[[tuple, dict], dict[str, Any]],
     extractor_maps: list,
     templates: list,
@@ -339,6 +340,37 @@ def _make_wrapper(
     cache_lock = Lock()
     by_name: dict[str, _Entry | None] = {}
     template_indices = {id(template): idx for idx, template in enumerate(templates)}
+    input_params_by_template = [
+        frozenset(
+            getattr(desc, "param", None) or json_key
+            for json_key, desc in tmpl.inputs.items()
+        )
+        for tmpl in templates
+    ]
+    sig = _signature(bind_target if bind_target is not None else original)
+    var_pos_param = (
+        next(
+            (
+                pname
+                for pname, param in sig.parameters.items()
+                if param.kind == inspect.Parameter.VAR_POSITIONAL
+            ),
+            None,
+        )
+        if sig is not None
+        else None
+    )
+    scale_param_names = ("q_scale", "k_scale", "v_scale", "o_scale")
+    scale_defaults: dict[str, Any] = {}
+    if sig is not None:
+        for scale_name in scale_param_names:
+            param = sig.parameters.get(scale_name)
+            if (
+                param is not None
+                and param.default is not inspect.Parameter.empty
+                and param.default is not None
+            ):
+                scale_defaults[scale_name] = param.default
 
     @functools.wraps(original)
     def wrapper(*args, **kwargs):
@@ -372,6 +404,33 @@ def _make_wrapper(
                 return original(*args, **kwargs)
             extractor_map = extractor_maps[template_idx]
             if extractor_map is None:
+                return original(*args, **kwargs)
+            input_params = input_params_by_template[template_idx]
+            has_unmodeled_scale = False
+            for scale_name in scale_param_names:
+                if scale_name in input_params:
+                    continue
+                val = namespace.get(scale_name)
+                if val is None:
+                    continue
+                default = scale_defaults.get(scale_name)
+                if (
+                    default is not None
+                    and not isinstance(val, (bool, torch.Tensor))
+                    and val == default
+                ):
+                    continue
+                has_unmodeled_scale = True
+                break
+            if has_unmodeled_scale or (
+                var_pos_param is not None
+                and var_pos_param not in input_params
+                and any(v is not None for v in (namespace.get(var_pos_param) or ()))
+            ):
+                # A registered solution whose template omits calibration scales
+                # or extra positional args cannot represent this call, so the
+                # original kernel stands.
+                bump_stat(fi_api, "fallback_calibration_scales")
                 return original(*args, **kwargs)
             # A template may give equivalent caller inputs the one form its
             # traced definition records; the original call keeps the caller's.
@@ -786,6 +845,7 @@ def enable_apply(solutions: dict[str, Any] | None = None) -> int:
             wrapper = _make_wrapper(
                 fi_api=fi_api,
                 original=current,
+                bind_target=original,
                 build_namespace=build_ns,
                 extractor_maps=extractor_maps,
                 templates=templates,

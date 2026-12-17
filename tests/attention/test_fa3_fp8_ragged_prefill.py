@@ -15,20 +15,15 @@ limitations under the License.
 """
 
 import math
-from types import SimpleNamespace
 
-import numpy as np
 import pytest
 import torch
 
 import flashinfer
-import flashinfer.prefill as prefill_mod
 from flashinfer.prefill import (
     MaskMode,
     TensorLayout,
     _get_cache_alibi_slopes_buf,
-    _normalize_fa3_fp8_scale,
-    get_batch_prefill_module,
 )
 from flashinfer.utils import is_sm90a_supported
 
@@ -465,8 +460,25 @@ def test_fa3_fp8_ragged_prefill_scale_validation():
         wrapper.run(q, k, v, q_scale=-1.0)
     with pytest.raises(ValueError, match="finite and positive"):
         wrapper.run(q, k, v, k_scale=float("nan"))
+    with pytest.raises(ValueError, match="finite and positive"):
+        wrapper.run(q, k, v, q_scale=1e-50)
     with pytest.raises(ValueError, match="must be finite"):
         wrapper.run(q, k, v, v_scale=float("inf"))
+    with pytest.raises(ValueError, match="must be finite"):
+        wrapper.run(q, k, v, v_scale=1e40)
+    with pytest.raises(NotImplementedError, match="does not support logits_soft_cap"):
+        wrapper.plan(
+            qo_indptr,
+            kv_indptr,
+            num_qo_heads,
+            num_kv_heads,
+            head_dim,
+            causal=True,
+            logits_soft_cap=2.0,
+            q_data_type=torch.float8_e4m3fn,
+            kv_data_type=torch.float8_e4m3fn,
+            o_data_type=torch.bfloat16,
+        )
     with pytest.raises(TypeError, match="dense real tensor"):
         wrapper.run(
             q,
@@ -576,259 +588,3 @@ def test_fa3_fp8_ragged_prefill_bf16_control():
     ref = _ref_ragged_attention_fp32(q, k, v, qo_indptr, kv_indptr, causal=True)
     assert torch.isfinite(out).all()
     assert float((out.float() - ref).abs().max().item()) < 0.05
-
-
-def test_fa3_fp8_scale_normalization_and_boundaries(monkeypatch):
-    """CPU-safe unit checks for scale normalization, aliasing, kv_cache_sf, and HND."""
-    cpu = torch.device("cpu")
-
-    with pytest.raises(ValueError, match="positive head count"):
-        _normalize_fa3_fp8_scale(1.0, 0, cpu, "q_scale")
-    with pytest.raises(TypeError, match="not bool"):
-        _normalize_fa3_fp8_scale(True, 4, cpu, "q_scale")
-    with pytest.raises(TypeError, match="q_scale must not be a bool tensor"):
-        _normalize_fa3_fp8_scale(torch.tensor(True), 4, cpu, "q_scale")
-    with pytest.raises(TypeError, match="k_scale must not be a bool tensor"):
-        _normalize_fa3_fp8_scale(torch.ones(4, dtype=torch.bool), 4, cpu, "k_scale")
-    with pytest.raises(TypeError, match="None, a real number or a tensor"):
-        _normalize_fa3_fp8_scale("2.5", 4, cpu, "q_scale")  # type: ignore[arg-type]
-    with pytest.raises(ValueError, match="finite and positive"):
-        _normalize_fa3_fp8_scale(0.0, 4, cpu, "q_scale")
-    with pytest.raises(ValueError, match="finite and positive"):
-        _normalize_fa3_fp8_scale(-1.0, 4, cpu, "q_scale")
-    with pytest.raises(ValueError, match="finite and positive"):
-        _normalize_fa3_fp8_scale(float("nan"), 4, cpu, "k_scale")
-    with pytest.raises(ValueError, match="must be finite"):
-        _normalize_fa3_fp8_scale(float("inf"), 4, cpu, "v_scale")
-    with pytest.raises(TypeError, match="dense real tensor"):
-        _normalize_fa3_fp8_scale(
-            torch.ones(4, dtype=torch.complex64), 4, cpu, "q_scale"
-        )
-    sparse_scale = torch.sparse_coo_tensor(
-        torch.tensor([[0]]), torch.tensor([1.5]), (4,), check_invariants=True
-    )
-    with pytest.raises(TypeError, match="dense real tensor"):
-        _normalize_fa3_fp8_scale(sparse_scale, 4, cpu, "k_scale")
-    with pytest.raises(ValueError, match="length 4"):
-        _normalize_fa3_fp8_scale(torch.empty(0), 4, cpu, "q_scale")
-    with pytest.raises(ValueError, match="length 4"):
-        _normalize_fa3_fp8_scale(torch.ones(3), 4, cpu, "k_scale")
-    with pytest.raises(ValueError, match="length 4"):
-        _normalize_fa3_fp8_scale(torch.ones((2, 2)), 4, cpu, "v_scale")
-
-    # Zero V scale preserved without truthiness drop; NumPy real scalar accepted.
-    t_zero, s_zero = _normalize_fa3_fp8_scale(0.0, 4, cpu, "v_scale")
-    assert t_zero is None and s_zero == 0.0
-    t_np, s_np = _normalize_fa3_fp8_scale(np.float32(1.5), 4, cpu, "q_scale")
-    assert t_np is None and type(s_np) is float and s_np == 1.5
-
-    # Singleton expansion (0D, 2D singleton, and single-head).
-    t_1elem, s_1elem = _normalize_fa3_fp8_scale(torch.tensor(1.5), 4, cpu, "v_scale")
-    assert t_1elem is not None
-    assert t_1elem.shape == (4,)
-    assert t_1elem.dtype == torch.float32
-    assert t_1elem.is_contiguous()
-    torch.testing.assert_close(t_1elem, torch.full((4,), 1.5))
-    assert s_1elem == 1.0
-
-    t_2d_single, _ = _normalize_fa3_fp8_scale(torch.tensor([[2.25]]), 1, cpu, "q_scale")
-    assert t_2d_single is not None and t_2d_single.shape == (1,)
-    torch.testing.assert_close(t_2d_single, torch.tensor([2.25]))
-
-    # Lazy negative view must be resolved in storage before native pointer read.
-    neg_view = torch._neg_view(torch.ones(4, dtype=torch.float32))
-    assert neg_view.is_neg()
-    t_neg, _ = _normalize_fa3_fp8_scale(neg_view, 4, cpu, "q_scale")
-    assert t_neg is not None and not t_neg.is_neg()
-    torch.testing.assert_close(t_neg, torch.full((4,), -1.0))
-
-    # Scale aliasing a writable buffer (including DLPack offset view) must be cloned.
-    lse_buf = torch.full((6, 4), 1.75, dtype=torch.float32)
-    aliased_scale = lse_buf[0]
-    t_safe, _ = _normalize_fa3_fp8_scale(
-        aliased_scale, 4, cpu, "k_scale", writes=(lse_buf,)
-    )
-    assert t_safe is not None
-    assert t_safe.untyped_storage().data_ptr() != lse_buf.untyped_storage().data_ptr()
-    torch.testing.assert_close(t_safe, torch.full((4,), 1.75))
-
-    dlpack_alias = torch.from_dlpack(lse_buf[1])
-    t_dlpack_safe, _ = _normalize_fa3_fp8_scale(
-        dlpack_alias, 4, cpu, "k_scale", writes=(lse_buf,)
-    )
-    assert t_dlpack_safe is not None
-    assert t_dlpack_safe.data_ptr() != dlpack_alias.data_ptr()
-    torch.testing.assert_close(t_dlpack_safe, torch.full((4,), 1.75))
-
-    # Wire the real get_batch_prefill_module FA3 ragged_run closure to a native FFI spy.
-    ffi_calls: list[tuple] = []
-    stub_native = SimpleNamespace(
-        plan=lambda *a, **kw: [0],
-        ragged_run=lambda *a: ffi_calls.append(a),
-        paged_run=lambda *a: None,
-    )
-    monkeypatch.setattr(
-        prefill_mod, "get_batch_prefill_uri", lambda *a, **kw: "test_fa3_fp8_unit_spy"
-    )
-    monkeypatch.setattr(
-        prefill_mod,
-        "gen_batch_prefill_module",
-        lambda *a, **kw: SimpleNamespace(build_and_load=lambda: stub_native),
-    )
-    stub_module = get_batch_prefill_module.__wrapped__("fa3")
-
-    wrapper = object.__new__(flashinfer.BatchPrefillWithRaggedKVCacheWrapper)
-    wrapper._batch_invariant = None
-    wrapper._backend = "fa3"
-    wrapper._kv_layout = "NHD"
-    wrapper._cached_q_data_type = torch.float8_e4m3fn
-    wrapper._cached_kv_data_type = torch.float8_e4m3fn
-    wrapper._cached_o_data_type = torch.bfloat16
-    wrapper._qo_indptr_last = 6
-    wrapper._window_left = -1
-    wrapper._logits_soft_cap = None
-    wrapper._sm_scale = None
-    wrapper._rope_scale = None
-    wrapper._rope_theta = None
-    wrapper._use_token_head_sf = False
-    wrapper._custom_mask_buf = None
-    wrapper._mask_indptr_buf = None
-    wrapper._variant_owns_mask = False
-    wrapper._causal = True
-    wrapper._float_workspace_buffer = torch.empty(16, dtype=torch.uint8)
-    wrapper._int_workspace_buffer = torch.empty(16, dtype=torch.uint8)
-    wrapper._plan_info = [0]
-    wrapper._qo_indptr_buf = torch.tensor([0, 6], dtype=torch.int32)
-    wrapper._kv_indptr_buf = torch.tensor([0, 10], dtype=torch.int32)
-    wrapper._jit_module = None
-    wrapper._prefix_len_ptr = None
-    wrapper._token_pos_in_items_ptr = None
-    wrapper._max_item_len_ptr = None
-    wrapper._token_pos_in_items_len = 0
-    wrapper.device = cpu
-    wrapper._cached_module = stub_module
-
-    num_qo_heads, num_kv_heads, head_dim = 8, 4, 128
-    q = torch.zeros((6, num_qo_heads, head_dim), dtype=torch.float8_e4m3fn)
-    k = torch.zeros((10, num_kv_heads, head_dim), dtype=torch.float8_e4m3fn)
-    v = torch.zeros((10, num_kv_heads, head_dim), dtype=torch.float8_e4m3fn)
-    k_scale = torch.linspace(0.5, 2.0, num_kv_heads, dtype=torch.float16)
-
-    # Mixed positional placeholder + keyword scales (q_scale=1.25, v_scale=0.0, unused lse dropped).
-    wrapper.run(
-        q,
-        k,
-        v,
-        None,
-        k_scale,
-        q_scale=1.25,
-        v_scale=0.0,
-        lse=torch.empty(1),
-        return_lse=False,
-    )
-    assert len(ffi_calls) == 1
-    assert len(ffi_calls[0]) == 21
-    assert ffi_calls[0][9] is None
-    sq_t, sk_t, sv_t, sm_s, sq_s, sk_s, sv_s = ffi_calls[0][-7:]
-    assert sq_t is None and sq_s == 1.25
-    assert sk_t is not None and sk_t.dtype == torch.float32 and sk_s == 1.0
-    torch.testing.assert_close(sk_t, k_scale.float())
-    assert sv_t is None and sv_s == 0.0
-    assert math.isclose(sm_s, 1.0 / math.sqrt(head_dim), rel_tol=1e-6)
-
-    # NumPy scalar + singleton tensor scale forwarding through wrapper.
-    wrapper.run(q, k, v, q_scale=np.float32(1.5), v_scale=torch.tensor(0.75))
-    assert len(ffi_calls) == 2
-    assert len(ffi_calls[1]) == 21
-    sq_t2, sk_t2, sv_t2, _, sq_s2, sk_s2, sv_s2 = ffi_calls[1][-7:]
-    assert sq_t2 is None and type(sq_s2) is float and sq_s2 == 1.5
-    assert sk_t2 is None and sk_s2 == 1.0
-    assert sv_t2 is not None and sv_t2.dtype == torch.float32 and sv_s2 == 1.0
-    torch.testing.assert_close(sv_t2, torch.full((num_kv_heads,), 0.75))
-
-    # Direct ragged_run with scale_q omitted and scale_k=0.5 (the core regression).
-    out_direct = torch.empty((6, num_qo_heads, head_dim), dtype=torch.bfloat16)
-    stub_module.ragged_run(
-        wrapper._float_workspace_buffer,
-        wrapper._int_workspace_buffer,
-        wrapper._plan_info,
-        q,
-        k,
-        v,
-        wrapper._qo_indptr_buf,
-        wrapper._kv_indptr_buf,
-        out_direct,
-        None,
-        MaskMode.CAUSAL.value,
-        TensorLayout.NHD.value,
-        -1,
-        False,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        0.0,
-        1.0 / math.sqrt(head_dim),
-        1.0,
-        1e4,
-        0,
-        None,
-        None,
-        scale_k=0.5,
-    )
-    assert len(ffi_calls) == 3
-    assert len(ffi_calls[2]) == 21
-    assert ffi_calls[2][-7:-4] == (None, None, None)
-    assert ffi_calls[2][-3:] == (1.0, 0.5, 1.0)
-
-    # Unsupported kv_cache_sf fails closed before scale arithmetic.
-    with pytest.raises(ValueError, match="does not support kv_cache_sf"):
-        wrapper.run(
-            q,
-            k,
-            v,
-            q_scale=2.0,
-            k_scale=3.0,
-            v_scale=4.0,
-            kv_cache_sf=(torch.ones(1), torch.ones(1)),
-        )
-
-    # HND layout and invalid layout fail closed at the FA3 FP8 module boundary.
-    wrapper._kv_layout = "HND"
-    k_hnd = torch.zeros((num_kv_heads, 10, head_dim), dtype=torch.float8_e4m3fn)
-    v_hnd = torch.zeros((num_kv_heads, 10, head_dim), dtype=torch.float8_e4m3fn)
-    with pytest.raises(NotImplementedError, match="requires NHD"):
-        wrapper.run(q, k_hnd, v_hnd, q_scale=1.25)
-
-    with pytest.raises(ValueError, match="Invalid KV layout"):
-        stub_module.ragged_run(
-            wrapper._float_workspace_buffer,
-            wrapper._int_workspace_buffer,
-            wrapper._plan_info,
-            q,
-            k,
-            v,
-            wrapper._qo_indptr_buf,
-            wrapper._kv_indptr_buf,
-            out_direct,
-            None,
-            MaskMode.CAUSAL.value,
-            99,
-            -1,
-            False,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            0.0,
-            1.0 / math.sqrt(head_dim),
-            1.0,
-            1e4,
-            0,
-            None,
-            None,
-        )

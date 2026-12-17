@@ -21,6 +21,7 @@ import logging
 import math
 import numbers
 import os
+import struct
 from types import SimpleNamespace
 from typing import (
     TYPE_CHECKING,
@@ -230,6 +231,7 @@ def _split_scale_param(scale):
 
 
 _Scale = Optional[Union[float, int, torch.Tensor]]
+_FP32_MIN_NORMAL = struct.unpack("<f", b"\x00\x00\x80\x00")[0]
 
 
 def _normalize_fa3_fp8_scale(
@@ -252,11 +254,25 @@ def _normalize_fa3_fp8_scale(
     if isinstance(scale, bool):
         raise TypeError(f"{name} must be a real scale, not bool")
     if isinstance(scale, numbers.Real):
-        val = float(scale)
-        if name in ("q_scale", "k_scale") and (not math.isfinite(val) or val <= 0.0):
-            raise ValueError(f"{name} must be finite and positive, got {val}")
-        if not math.isfinite(val):
-            raise ValueError(f"{name} must be finite, got {val}")
+        try:
+            val = float(scale)
+            val32 = struct.unpack("<f", struct.pack("<f", val))[0]
+        except OverflowError as exc:
+            if name in ("q_scale", "k_scale"):
+                raise ValueError(
+                    f"{name} must be finite and positive in float32, got {scale}"
+                ) from exc
+            raise ValueError(f"{name} must be finite in float32, got {scale}") from exc
+        if name in ("q_scale", "k_scale") and (
+            not math.isfinite(val32) or val32 < _FP32_MIN_NORMAL
+        ):
+            raise ValueError(
+                f"{name} must be finite and positive in float32, got {val}"
+            )
+        if not math.isfinite(val32):
+            raise ValueError(f"{name} must be finite in float32, got {val}")
+        if val != 0.0 and abs(val32) < _FP32_MIN_NORMAL:
+            raise ValueError(f"{name} underflows to 0.0 in float32, got {val}")
         return None, val
     if not isinstance(scale, torch.Tensor):
         raise TypeError(f"{name} must be None, a real number or a tensor")
@@ -750,6 +766,14 @@ def get_batch_prefill_module(backend, *args):
             )
         elif is_fp8:
             # FA3 FP8: scale_q, scale_k, scale_v, sm_scale, scale_q_scalar, scale_k_scalar, scale_v_scalar
+            if not math.isfinite(logits_soft_cap) or logits_soft_cap < 0:
+                raise ValueError(
+                    f"logits_soft_cap must be finite and non-negative, got {logits_soft_cap}"
+                )
+            if logits_soft_cap > 0:
+                raise NotImplementedError(
+                    "FA3 full-FP8 ragged prefill does not support logits_soft_cap"
+                )
             if maybe_k_cache_sf is not None or maybe_v_cache_sf is not None:
                 raise ValueError(
                     "FA3 full-FP8 ragged prefill does not support kv_cache_sf"
@@ -9307,6 +9331,19 @@ class BatchPrefillWithRaggedKVCacheWrapper:
                     if upgraded is not None:
                         self._backend = upgraded
 
+            if self._backend == "fa3" and q_data_type in (
+                torch.float8_e4m3fn,
+                torch.float8_e5m2,
+            ):
+                if not math.isfinite(logits_soft_cap) or logits_soft_cap < 0:
+                    raise ValueError(
+                        f"logits_soft_cap must be finite and non-negative, got {logits_soft_cap}"
+                    )
+                if logits_soft_cap > 0:
+                    raise NotImplementedError(
+                        "FA3 full-FP8 ragged prefill does not support logits_soft_cap"
+                    )
+
             # Before the module build, which fails first for some invalid head dims.
             _check_head_dim(head_dim_qk, head_dim_vo, self._backend)
             get_module_args = (
@@ -9752,6 +9789,8 @@ class BatchPrefillWithRaggedKVCacheWrapper:
             The output tensor, if not provided, will be allocated internally.
         lse : Optional[torch.Tensor]
             The log-sum-exp of attention logits, if not provided, will be allocated internally.
+            Ignored when :attr:`return_lse` is ``False`` on full-FP8 FA3, CuTe-DSL,
+            and cuTile backends.
         return_lse : bool
             Whether to return the logsumexp of attention logits
         lse_base : str
