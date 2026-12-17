@@ -378,6 +378,31 @@ class TestGroupedMmMxfp8:
             monkeypatch.setattr(
                 core, "_BAD_CUDNN_ENGINES", (*core._BAD_CUDNN_ENGINES, entry)
             )
+            # Record the name of the plan each indexed tactic executes.
+            built = core._build_cudnn_moe_block_scale_grouped_gemm_graph
+            executed = []
+
+            class RecordPlan:
+                def __init__(self, graph):
+                    self._graph = graph
+
+                def __getattr__(self, name):
+                    return getattr(self._graph, name)
+
+                def execute_plan_at_index(self, pack, workspace, index, **kwargs):
+                    executed.append(self._graph.get_plan_name_at_index(index))
+                    return self._graph.execute_plan_at_index(
+                        pack, workspace, index, **kwargs
+                    )
+
+            def build(*args, **kwargs):
+                graph, workspace_size, indices = built(*args, **kwargs)
+                return RecordPlan(graph), workspace_size, indices
+
+            build.cache_clear = built.cache_clear
+            monkeypatch.setattr(
+                core, "_build_cudnn_moe_block_scale_grouped_gemm_graph", build
+            )
             core._build_cudnn_moe_block_scale_grouped_gemm_graph.cache_clear()
             assert count() == expected
             for tactic in [-1, *range(expected)]:
@@ -385,6 +410,9 @@ class TestGroupedMmMxfp8:
                 assert out is not None, f"tactic {tactic} did not run"
                 assert not self._rows_reading_another_scale(out, k, exps)
             assert run(expected) is None
+            # Each tactic ran its own plan, and none of them is a listed one.
+            assert len(set(executed)) == len(executed) == expected
+            assert not [n for n in executed if any(e in n for e in (*already, engine))]
         finally:
             core._build_cudnn_moe_block_scale_grouped_gemm_graph.cache_clear()
 
