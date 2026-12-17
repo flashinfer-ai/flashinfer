@@ -931,6 +931,35 @@ def test_decode_workspace_size_resolves_this_request_after_a_trtllm_gen_plan():
     assert all(n >= 0 for n in sizes)
 
 
+def test_decode_workspace_size_matches_plan_for_a_sliced_block_table():
+    hq, hk, d = 32, 8, 256
+    kv_lens = [1024] * 8
+    kv, indptr, indices, last, table = _pool(kv_lens, hk, d, torch.bfloat16)
+    wide = torch.zeros(8, 32, dtype=torch.int32, device="cuda")
+    wide[:, : table.shape[1]] = table
+    sliced = wide[:, :16]
+    w = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+        _ws(),
+        "HND",
+        use_cuda_graph=True,
+        use_tensor_cores=True,
+        backend="auto",
+        paged_kv_indptr_buffer=indptr.cuda().clone(),
+        paged_kv_indices_buffer=torch.empty(
+            int(indptr[-1]), dtype=torch.int32, device="cuda"
+        ),
+        paged_kv_last_page_len_buffer=last.cuda().clone(),
+    )
+    args = (indptr, indices, last, hq, hk, d, PAGE)
+    kw = dict(q_data_type=torch.bfloat16, block_tables=sliced)
+    w.plan(*args, **kw)
+    if w.resolved_backend in ("fa2", "fa3"):
+        assert all(n >= 0 for n in w.workspace_size(*args, **kw))
+    else:
+        with pytest.raises(NotImplementedError):
+            w.workspace_size(*args, **kw)
+
+
 def test_prefill_auto_window_replan_after_a_trtllm_gen_plan():
     hq, hk, d, kv_lens = 32, 8, 128, [1024]
     kv, indptr, indices, last, table = _pool(kv_lens, hk, d, torch.bfloat16)

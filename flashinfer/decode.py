@@ -2213,7 +2213,8 @@ class BatchDecodeWithPagedKVCacheWrapper:
         _check_workspace_buffer_alignment(
             self._float_workspace_buffer, "float_workspace_buffer"
         )
-        user_block_tables = block_tables is not None and block_tables.is_contiguous()
+        has_block_tables = block_tables is not None
+        compact_block_tables = block_tables is not None and block_tables.is_contiguous()
         del block_tables, rope_scale, rope_theta, sm_scale
         # Resolve this request, not the previous plan's auto pick.
         backend = "auto" if self._requested_backend == "auto" else self._backend
@@ -2245,7 +2246,7 @@ class BatchDecodeWithPagedKVCacheWrapper:
             logits_soft_cap,
             fixed_split_size=fixed_split_size,
             disable_split_kv=disable_split_kv,
-            user_block_tables=user_block_tables,
+            user_block_tables=compact_block_tables,
         ):
             backend = "trtllm-gen"
         elif self._auto_prefers_cudnn(
@@ -2261,7 +2262,7 @@ class BatchDecodeWithPagedKVCacheWrapper:
             window_left,
             logits_soft_cap,
             q_len_per_req,
-            user_block_tables=user_block_tables,
+            user_block_tables=has_block_tables,
             fixed_split_size=fixed_split_size,
             disable_split_kv=disable_split_kv,
         ):
