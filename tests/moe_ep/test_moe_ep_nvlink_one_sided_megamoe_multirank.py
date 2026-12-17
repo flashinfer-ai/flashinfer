@@ -1401,7 +1401,14 @@ def test_layer_vs_oracle(request, capacity, sync_protocol, knobs):
         # Zero-copy output: the view aliases the workspace's output plane and
         # equals the owned output of the same batch.
         batch = _make_batch(min(64, capacity), seed + 60)
+        packed.output_buffer.fill_(17.0)
         owned = packed.forward(_tensors(batch, quantize_input=False))
+        _assert_all_ranks(
+            owned.data_ptr() != packed.output_buffer.data_ptr()
+            and bool((packed.output_buffer == 17.0).all()),
+            group,
+            "layer-allocated output used the workspace output plane",
+        )
         view = packed.forward(
             _tensors(batch, quantize_input=False), return_workspace_view=True
         )
@@ -1412,6 +1419,36 @@ def test_layer_vs_oracle(request, capacity, sync_protocol, knobs):
             group,
             "workspace view differs from the owned output",
         )
+
+        # Caller-owned outputs take the same direct path, including the
+        # explicit request. Misaligned and strided views use the copy fallback.
+        assert packed.supports_direct_output
+        t = _tensors(batch, quantize_input=False)
+        n = batch.count
+        for pad, offset, explicit in (
+            (0, 0, False),
+            (0, 0, True),
+            (0, 1, False),
+            (8, 0, False),
+        ):
+            storage = torch.full(
+                ((n + 1) * (HIDDEN + pad) + offset,),
+                -10.0,
+                dtype=torch.bfloat16,
+                device="cuda",
+            )
+            t.output = storage[offset:].view(n + 1, HIDDEN + pad)[:, :HIDDEN]
+            packed.output_buffer.fill_(17.0)
+            y = packed.forward(t, direct_output=explicit)
+            expected = torch.full_like(owned, 17.0) if pad == offset == 0 else owned
+            _assert_all_ranks(
+                y is t.output
+                and _bitwise(y[:n], owned)
+                and bool((y[n:] == -10.0).all())
+                and _bitwise(packed.output_buffer[:n], expected),
+                group,
+                "direct output or copy fallback differs",
+            )
 
         # Six launches without host synchronization, each with a distinct
         # batch. The ping and pong buffers alternate by round, so each is reused with
@@ -1466,9 +1503,8 @@ def test_layer_vs_oracle(request, capacity, sync_protocol, knobs):
         finally:
             unwarmed.destroy()
 
-        # CUDA graphs: one captured with a caller-owned output and one through
-        # the workspace view, replayed in turn with new inputs and interleaved
-        # with eager launches of another layer on the same workspace.
+        # Alternate layer-owned, caller-owned and view captures with new inputs and
+        # eager launches of another layer on the same workspace.
         count = min(64, capacity)
         static_batch = _make_batch(count, seed + 300)
         static = _tensors(static_batch, quantize_input=False)
@@ -1485,6 +1521,9 @@ def test_layer_vs_oracle(request, capacity, sync_protocol, knobs):
         stream = torch.cuda.Stream()
         stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.graph(owned_graph, stream=stream):
+            captured_owned = packed.forward(static_view)
+        caller_graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(caller_graph, stream=stream):
             packed.forward(static)
         with torch.cuda.graph(view_graph, stream=stream):
             captured_view = packed.forward(static_view, return_workspace_view=True)
@@ -1503,9 +1542,12 @@ def test_layer_vs_oracle(request, capacity, sync_protocol, knobs):
                 eager.append(
                     (other, bf16.forward(_tensors(other, quantize_input=True)))
                 )
+            elif i == 2:
+                caller_graph.replay()
+                replays.append((batch, static.output.clone()))
             else:
                 owned_graph.replay()
-                replays.append((batch, static.output.clone()))
+                replays.append((batch, captured_owned.clone()))
         for i, (batch, y) in enumerate(replays):
             kind = "view" if i % 2 else "owned"
             _check(y, batch, weights, capacity, group, label=f"{kind} graph replay {i}")
@@ -1513,7 +1555,7 @@ def test_layer_vs_oracle(request, capacity, sync_protocol, knobs):
             _check(
                 y, batch, weights, capacity, group, label=f"eager between replays {i}"
             )
-        del owned_graph, view_graph
+        del owned_graph, caller_graph, view_graph
     finally:
         torch.cuda.synchronize()
         for layer in reversed(layers):

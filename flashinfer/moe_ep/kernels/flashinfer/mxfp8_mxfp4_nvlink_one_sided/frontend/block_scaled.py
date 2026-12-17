@@ -2404,6 +2404,8 @@ class BlockScaledSymmBuffer:
             Tuple[TransformedBlockScaledWeights, TransformedBlockScaledWeights]
         ] = None,
         num_tokens: Optional[int] = None,
+        *,
+        reduced_output: Optional[torch.Tensor] = None,
     ) -> None:
         """Compile every tactic on first use, then launch the selected tactic's fused mega kernel.
 
@@ -2413,7 +2415,8 @@ class BlockScaledSymmBuffer:
         those rows of the output. The tactic is the one ``select_tactic`` chose,
         and a launch it chose from a token count over the ranks passes that
         count, rounded up to whole 16-byte vectors of the top-k planes, as the
-        rows the Sentinel dispatch exchanges.
+        rows the Sentinel dispatch exchanges. ``reduced_output`` overrides the
+        standalone reduction target for this call only.
         """
         import cutlass
         import cutlass.cute as cute
@@ -2499,9 +2502,14 @@ class BlockScaledSymmBuffer:
                 self._pre_reduced_activation_sf.masked_fill_(
                     invalid.unsqueeze(-1), sf_byte
                 )
+        bindings = self._workspace_kwargs(tactic)
+        if reduced_output is not None:
+            # The pool owns only the workspace binding. A captured graph
+            # borrows the caller's output address until its last replay.
+            bindings = dict(bindings, output_activation=_to_cute(reduced_output))
         tactic.compiled(
             **self._launch_kwargs,
-            **self._workspace_kwargs(tactic),
+            **bindings,
             num_tokens=num_tokens,
             max_num_tokens=max_num_tokens,
         )
@@ -2718,6 +2726,8 @@ def block_scaled_mega_moe(
     (valid under stream ordering until the next launch). ``shared_weights``
     are the shared expert's (FC1, FC2) legs, required with ``shared_expert``:
     the output is then the routed experts' sum plus the shared expert's.
+    The standalone routed-only reduction writes a contiguous, 16-byte aligned
+    ``y`` directly. Other outputs are copied from the workspace.
     """
     if not fast_math:
         import warnings
@@ -2762,16 +2772,26 @@ def block_scaled_mega_moe(
     )
     _validate_shared_weight_legs(shared_weights, cfg, symm_buffer.device)
 
-    symm_buffer.launch(transformed_l1, transformed_l2, shared_weights, num_tokens)
-    out = symm_buffer.output_activation[:num_tokens]
-    if y is None:
-        if sync:
-            torch.cuda.synchronize()
-        return out
-    y[:num_tokens].copy_(out)
+    direct = (
+        y is not None
+        and num_tokens > 0
+        and cfg.shared_expert is None
+        and not cfg.reduce_topk_in_kernel
+        and y.is_contiguous()
+        and y.data_ptr() % 16 == 0
+    )
+    symm_buffer.launch(
+        transformed_l1,
+        transformed_l2,
+        shared_weights,
+        num_tokens,
+        reduced_output=y[:num_tokens] if direct else None,
+    )
+    if y is not None and not direct:
+        y[:num_tokens].copy_(symm_buffer.output_activation[:num_tokens])
     if sync:
         torch.cuda.synchronize()
-    return None
+    return symm_buffer.output_activation[:num_tokens] if y is None else None
 
 
 def block_scaled_mega_launch_thunk(

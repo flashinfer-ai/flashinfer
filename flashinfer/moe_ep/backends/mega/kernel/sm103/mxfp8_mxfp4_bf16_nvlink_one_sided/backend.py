@@ -23,6 +23,7 @@ CUDA graph, of any count, only after an eager launch.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -114,6 +115,11 @@ class Sm103Mxfp8Mxfp4NVLinkOneSidedMegaKernelBackend(MegaKernelBackend):
     ) -> None:
         super().__init__(config)
         self._kernel_config = config
+        # Shared experts reduce every capacity row. In-kernel reduction
+        # requires a symmetric output that peers can address.
+        self.supports_direct_output = (
+            config.shared_expert is None and not config.reduce_topk_in_kernel
+        )
         self._engine_configs: dict[tuple, Any] = {}
         self._knob_overrides()
 
@@ -520,8 +526,17 @@ class Sm103Mxfp8Mxfp4NVLinkOneSidedMegaKernelBackend(MegaKernelBackend):
         transformed_weights: TransformedMegaWeights,
         *,
         output: torch.Tensor | None,
+        direct_output: bool = False,
+        output_addend: torch.Tensor | None = None,
+        before_reduce: Callable[[], None] | None = None,
     ) -> torch.Tensor:
-        """Launch on the staged rows; ``output=None`` returns a workspace view."""
+        """Write eligible outputs directly, including those allocated by the layer.
+
+        The backend also accepts the layer's explicit ``direct_output=True``
+        request. Only a workspace view or a copy fallback needs the output plane.
+        """
+        if output_addend is not None or before_reduce is not None:
+            raise MoEEpConfigError("This backend does not support output_addend.")
         view = _frontend().sm100_genphase_mega_moe(
             output,
             transformed_weights[0],
