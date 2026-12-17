@@ -1218,6 +1218,11 @@ def test_host_rule_applies_the_measured_table_within_the_caps():
         (132, 8): 8,
         (108, 64): 4,
         (108, 128): 2,
+        (110, 32): 4,
+        (110, 48): 4,
+        (110, 64): 2,
+        (110, 96): 3,
+        (110, 128): 3,
         (188, 4): 16,
         (188, 8): 11,
         (188, 16): 5,
@@ -1230,16 +1235,25 @@ def test_host_rule_applies_the_measured_table_within_the_caps():
     )
     table_132 = [33, 33, 16, 8, 8, 4, 2, 1]
     table_108 = [33, 33, 27, 13, 6, 3, 4, 2]
+    table_110 = [33, 33, 27, 13, 6, 4, 2, 3]
     table_188 = [33, 33, 16, 11, 5, 3, 1, 1]
     assert [num_splits(r, 2, WIDTH, 132, "sm_90a") for r in ROWS] == table_132
     assert [num_splits(r, 2, WIDTH, 108, "sm_80") for r in ROWS] == table_108
+    assert [num_splits(r, 2, WIDTH, 110, "sm_120a") for r in ROWS] == table_110
     assert [num_splits(r, 2, WIDTH, 188, "sm_120a") for r in ROWS] == table_188
     # Away from the table's rows the formula holds; at them the entry does.
-    for sm_count, arch in ((132, "sm_90a"), (108, "sm_80"), (188, "sm_120a")):
+    for sm_count, arch in (
+        (132, "sm_90a"),
+        (108, "sm_80"),
+        (110, "sm_120a"),
+        (188, "sm_120a"),
+    ):
         for rows in ROWS:
             formula = _formula(rows, 2, WIDTH, sm_count, arch)
             want = SPLIT_OVERRIDES.get((sm_count, rows), formula)
             assert num_splits(rows, 2, WIDTH, sm_count, arch) == want, (sm_count, rows)
+    # The 110-SM override rows are the 32, 48, 64, 96 and 128 of the measured fixture.
+    assert sorted(r for sm, r in SPLIT_OVERRIDES if sm == 110) == [32, 48, 64, 96, 128]
     # No tcgen05 device's SM count is in the table: 148 and 152 SMs run the formula on every row.
     assert not any(sm_count in (148, 152) for sm_count, _rows in SPLIT_OVERRIDES)
     # The table never exceeds the tile count ...
