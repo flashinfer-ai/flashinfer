@@ -1038,6 +1038,27 @@ The raw megakernel config must be wrapped in `MegaConfig` — `MoEEpLayer` route
 `MegaConfig` → `MoEEpMegaLayer` → `create_mega_kernel(cfg)`, which looks up
 `cfg.kernel_name` in `_MEGA_KERNEL_REGISTRY`.
 
+## Blackwell shared-expert fusion
+
+The SM100 NVFP4, MXFP8, and MXFP8-activation/MXFP4-weight CuTe DSL configs
+accept `shared_expert=Sm100SharedExpertConfig(intermediate_size=...)` with
+`kernel_variant="genphase"`.
+Nest one replicated `MoEWeightPack` on each rank in the routed pack's
+`shared_expert` field. The shared FC1 and FC2 weights have shapes
+`[1, 2 * shared_intermediate, hidden]` and `[1, hidden, shared_intermediate]`.
+Pass canonical BF16 weights or MXFP8 weights with per-32 E8M0 scales.
+
+The shared FFN uses MXFP8 on both GEMMs and contributes one BF16 row per
+live input token to the regular output reduction. BF16 hidden states can
+feed both branches. With prequantized routed activations in a different
+format, supply BF16 `MoEEpTensors.shared_hidden_states` or matching
+MXFP8 data with row-major E8M0 `shared_scales`.
+
+Fusion is opt-in and requires one NVLink domain, uniform clusters, default
+SwiGLU constants, separate BF16 reduction, and 128-aligned hidden and shared
+intermediate dimensions. For startup tuning, specify
+`kernel_variant="genphase"` in `tune_workspace()` to search GenPhase knobs.
+
 ## Sharing scratch between MegaMoE workspaces
 
 Create a group to share scratch between fixed CuTe DSL plans on one layer.
@@ -1152,7 +1173,7 @@ Rules, in rough order of how easily they are violated:
   to read its CUDA events, which capture forbids. Time `g.replay()` instead
   (`benchmarks/moe_ep/bench_moe_ep_fleet.py --cuda-graph` does exactly this),
   or set `stage_hook` to record external CUDA events around each stage and read
-  them after the replay (`benchmarks/moe_ep/bench_moe_ep.py`).
+  them after the replay (`benchmarks/moe_ep/bench_moe_ep_split_layer.py`).
 - **All EP ranks must run the same sequence of eager calls and replays.**
   Ordinary collective discipline, but nixl_ep makes it sharper: its Buffer
   toggles a *host-side* double-buffer index (`buffer_idx ^= 1`) on every

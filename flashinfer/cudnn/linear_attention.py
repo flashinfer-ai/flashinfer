@@ -26,7 +26,7 @@ from typing import Optional, Union
 import torch
 
 from ..api_logging import flashinfer_api
-from ..utils import _get_cache_buf, get_device_index
+from ..utils import _get_cache_buf, _configure_cudnn_compiled_cache, get_device_index
 
 try:
     import cudnn
@@ -178,6 +178,7 @@ def _create_cudnn_handle(stream: torch.cuda.Stream):
     handle = _cudnn_handles.get(stream.device_index)
     if handle is None:
         with torch.cuda.device(stream.device_index):
+            _configure_cudnn_compiled_cache()
             handle = cudnn.create_handle()
         _cudnn_handles[stream.device_index] = handle
     cudnn.set_stream(handle, stream.cuda_stream)

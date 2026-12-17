@@ -287,7 +287,7 @@ def test_external_weighted_reduction_live_rows_and_cuda_graph(
             epilogue_via_config=True,
             apply_routing_weights_before_fc2=apply_routing_weights_before_fc2,
             finalize_mode=FinalizeMode.NONE,
-            knobs=None,
+            knobs="cache",
             kernel_name="sm100_nvfp4_nvfp4_bf16_cutedsl_legacy",
         )
     else:

@@ -32,7 +32,7 @@ from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.shared_expert import (
 )
 
 # Bump when kernel or knob semantics invalidate previous tuning results.
-BACKEND_REVISION = "sm107-block-scaled-70a6878d-runtime-v1"
+BACKEND_REVISION = "sm107-block-scaled-70a6878d-runtime-v2"
 _KEY_FIELDS = (
     "backend_revision",
     "kernel_variant",

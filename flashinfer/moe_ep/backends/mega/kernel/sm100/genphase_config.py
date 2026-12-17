@@ -105,6 +105,7 @@ class GenphaseConfigMixin(BlackwellEpTuningMixin):
             rank=self.ep_rank,
             world_size=self.ep_world_size,
             quant_kind=getattr(k, "kind", "nvfp4"),
+            shared_expert=k.shared_expert,
             gate_up_clamp=(
                 k.gate_up_clamp if k.gate_up_clamp is not None else k.activation_clamp
             ),

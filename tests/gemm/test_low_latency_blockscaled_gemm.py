@@ -235,9 +235,11 @@ def test_low_latency_blockscaled_gemm_can_implement(
 
 
 @pytest.mark.parametrize("fmt", _SUPPORTED_FORMATS)
-def test_low_latency_blockscaled_gemm_all_tactics_correctness(fmt):
+def test_low_latency_blockscaled_gemm_all_tactics_correctness(fmt, monkeypatch):
     """Every generated tactic is correct, then exercise model and edge shapes."""
     _require_supported_gpu()
+    # Full search: the autotune shortlist would hide most tactics from this sweep.
+    monkeypatch.setenv("FLASHINFER_CUTEDSL_LOW_LATENCY_MAX_TACTICS", "0")
     a_dtype, b_dtype, sf_dtype, sf_vec_size = fmt
     runner = _make_runner()
     workspace = torch.empty(32 * 1024 * 1024, dtype=torch.uint8, device="cuda")

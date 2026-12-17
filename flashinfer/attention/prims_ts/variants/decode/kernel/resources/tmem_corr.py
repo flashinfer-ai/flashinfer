@@ -1526,7 +1526,8 @@ class TmemCorrResource(DecodeGenResourceBase):
             )
             if cutlass.const_expr(cfg.num_insts_kv == 1):
                 base_addr1 = base_addr0
-            partial_dst_col_offset = col_base * Int32(2)
+            partial_bytes = 4 if cfg.fp32_partial_o else 2
+            partial_dst_col_offset = col_base * Int32(partial_bytes)
             partial_norm_scale = self.split_partial_scale(reduced_sum_0)
             # Retain the narrow fallback for low-level pointers whose base
             # does not satisfy the public workspace's 32-byte alignment.
@@ -1535,19 +1536,21 @@ class TmemCorrResource(DecodeGenResourceBase):
             store_halves = valid_output_row & (partial_misalignment != Int64(0))
             chunk_cols = min(16, output_pair_regs * 2)
             regs_o_chunk = cutlass.Array(
-                Int32, chunk_cols // 2, space=cutlass.AddressSpace.rmem
+                Float32 if cfg.fp32_partial_o else Int32,
+                chunk_cols if cfg.fp32_partial_o else chunk_cols // 2,
+                space=cutlass.AddressSpace.rmem,
             )
             partial_o_row_base = self.gmem_partial_row_offset(
                 logical_kv_idx,
                 cta_idx_kv,
                 logical_output_row_idx,
-            ) * Int64(cfg.headdim * 2)
+            ) * Int64(cfg.headdim * partial_bytes)
             for store_idx in cutlass.range_constexpr(
                 output_pair_regs * 2 // chunk_cols
             ):
                 chunk_col = store_idx * chunk_cols
                 # Load O0/O1 from the tail TMEM slots, combine with
-                # max-correction scales, then store normalized 16-bit O for
+                # max-correction scales, then store normalized O for
                 # standalone reduction or unnormalized O for fused reduction.
                 o0_vals = keeps_o_tail_tcgen05_ld(
                     cfg,
@@ -1591,7 +1594,10 @@ class TmemCorrResource(DecodeGenResourceBase):
                         partial_pair = fmul2(
                             (partial_norm_scale, partial_norm_scale), partial_pair
                         )
-                    if cutlass.const_expr(cfg.use_separate_reduction_kernel):
+                    if cutlass.const_expr(cfg.fp32_partial_o):
+                        regs_o_chunk[reg_base] = partial_pair[0]
+                        regs_o_chunk[reg_base + 1] = partial_pair[1]
+                    elif cutlass.const_expr(cfg.use_separate_reduction_kernel):
                         regs_o_chunk[chunk_idx] = self.pack_separate_partial_o_pair(
                             partial_pair[0], partial_pair[1]
                         )
@@ -1607,11 +1613,20 @@ class TmemCorrResource(DecodeGenResourceBase):
                     self.partial_o_ptr.toint()
                     + partial_o_row_base
                     + Int64(partial_dst_col_offset)
-                    + Int64(store_idx * chunk_cols * 2),
+                    + Int64(store_idx * chunk_cols * partial_bytes),
                     mem_space=1,
-                    dtype=Int32,
+                    dtype=Float32 if cfg.fp32_partial_o else Int32,
                 )
-                if cutlass.const_expr(chunk_cols == 16):
+                if cutlass.const_expr(cfg.fp32_partial_o):
+                    if valid_output_row:
+                        for frag in cutlass.range_constexpr(chunk_cols // 4):
+                            (partial_o_dst + Int32(frag * 4)).store(
+                                (regs_o_chunk.data_ptr() + Int32(frag * 4)).load(
+                                    count=4, alignment=4
+                                ),
+                                alignment=16,
+                            )
+                elif cutlass.const_expr(chunk_cols == 16):
                     if store_sectors:
                         partial_o_dst.store(
                             regs_o_chunk.data_ptr().load(count=8, alignment=4),

@@ -21,7 +21,7 @@ from datetime import timedelta
 
 import pytest
 
-from ._mpi_launch import adopt_mpi_launch
+from ._mpi_launch import adopt_mpi_launch, init_mpi_or_torchrun_process_group
 
 _PG_TIMEOUT = timedelta(minutes=60)
 _BACKENDS = ["nvlink_one_sided", "cake", "nvlink_two_sided"]
@@ -63,7 +63,7 @@ def _init_dist():
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
     torch.cuda.set_device(local_rank)
     if not dist.is_initialized():
-        dist.init_process_group(
+        init_mpi_or_torchrun_process_group(
             backend="nccl",
             device_id=torch.device(f"cuda:{local_rank}"),
             timeout=_PG_TIMEOUT,

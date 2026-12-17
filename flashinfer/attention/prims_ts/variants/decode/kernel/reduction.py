@@ -14,7 +14,7 @@
 
 """Standalone GMEM reducers for FMHA decode TS split-KV profiles.
 
-The decode kernel publishes one normalized 16-bit O vector and one FP32
+The decode kernel publishes one normalized O vector and one FP32
 log2-LSE scalar per ``(batch, kv_head, split_kv, output_row)``. Reducer threads
 own 16-byte output fragments and combine those normalized states with the
 shared log2-LSE recurrence.
@@ -157,6 +157,13 @@ def decode_gen_parallel_separate_reduction_kernel(
         )
         return
 
+    # Each thread still owns eight output values regardless of scratch width.
+    partial_bytes = FP32_BYTES if cfg.fp32_partial_o else PARTIAL_O_ELEMENT_BYTES
+    partial_regs_count = (
+        OUTPUT_VALUES_PER_THREAD
+        if cfg.fp32_partial_o
+        else PACKED_OUTPUT_REGS_PER_THREAD
+    )
     thread_idx, _, _ = cute.arch.thread_idx()
     block_idx_x, h_k_idx, b_idx = cute.arch.block_idx()
     _, grid_h_k, _ = cute.arch.grid_dim()
@@ -272,8 +279,8 @@ def decode_gen_parallel_separate_reduction_kernel(
             Float32, load_batch, space=cutlass.AddressSpace.rmem
         )
         partial_regs = cutlass.Array(
-            Int32,
-            load_batch * PACKED_OUTPUT_REGS_PER_THREAD,
+            Float32 if cfg.fp32_partial_o else Int32,
+            load_batch * partial_regs_count,
             space=cutlass.AddressSpace.rmem,
         )
         batch_width = load_batch
@@ -319,19 +326,18 @@ def decode_gen_parallel_separate_reduction_kernel(
                 partial_lse[jj] = stats_src.load()
 
                 partial_o_offset = workspace_row * Int64(
-                    cfg.headdim * PARTIAL_O_ELEMENT_BYTES
-                ) + Int64(reduce_col_idx) * Int64(PARTIAL_O_ELEMENT_BYTES)
+                    cfg.headdim * partial_bytes
+                ) + Int64(reduce_col_idx) * Int64(partial_bytes)
                 partial_o_src = cutlass.inttoptr(
                     g_partial_o.toint() + partial_o_offset,
                     mem_space=1,
-                    dtype=Int32,
+                    dtype=Float32 if cfg.fp32_partial_o else Int32,
                 )
                 loaded_partial_regs = partial_o_src.load(
-                    count=PACKED_OUTPUT_REGS_PER_THREAD,
-                    alignment=PACKED_OUTPUT_REGS_PER_THREAD * PACKED_REGISTER_BYTES,
+                    count=partial_regs_count, alignment=REDUCTION_BYTES_PER_THREAD
                 )
-                regs_base = jj * PACKED_OUTPUT_REGS_PER_THREAD
-                for reg_idx in cutlass.range_constexpr(PACKED_OUTPUT_REGS_PER_THREAD):
+                regs_base = jj * partial_regs_count
+                for reg_idx in cutlass.range_constexpr(partial_regs_count):
                     partial_regs[regs_base + reg_idx] = loaded_partial_regs[reg_idx]
 
         for jj in cutlass.range_constexpr(batch_width):
@@ -354,18 +360,21 @@ def decode_gen_parallel_separate_reduction_kernel(
             ):
                 active_split_idx = cutlass.Boolean(True)
             if valid_split_idx and active_split_idx and valid_reduce_row:
-                regs_base = jj * PACKED_OUTPUT_REGS_PER_THREAD
+                regs_base = jj * partial_regs_count
                 loaded_partial_regs = (partial_regs.data_ptr() + Int32(regs_base)).load(
-                    count=PACKED_OUTPUT_REGS_PER_THREAD,
+                    count=partial_regs_count,
                     alignment=PACKED_REGISTER_BYTES,
                 )
                 new_lse, old_weight, partial_weight = merge_log2_lse(
                     global_lse,
                     partial_lse[jj],
                 )
-                partial_vals = unpack_normalized_vec8(
-                    loaded_partial_regs, cfg.use_bf16_separate_partial_o
-                )
+                if cutlass.const_expr(cfg.fp32_partial_o):
+                    partial_vals = loaded_partial_regs
+                else:
+                    partial_vals = unpack_normalized_vec8(
+                        loaded_partial_regs, cfg.use_bf16_separate_partial_o
+                    )
                 for elem_idx in cutlass.range_constexpr(OUTPUT_VALUES_PER_THREAD):
                     output_vals[elem_idx] = (
                         output_vals[elem_idx] * old_weight
@@ -846,12 +855,19 @@ def reduce_exact_splits_body(
     """Fold every split in one 512-thread CTA over one 8 KiB output slice.
 
     ``g_partial_stats`` stores one log2-LSE scalar for each split and output
-    row. ``g_partial_o`` stores the corresponding normalized 16-bit O fragment.
+    row. ``g_partial_o`` stores the corresponding normalized O fragment.
     This body is shared by the serial reference kernel and the compact S2-S4
     production schedule. Under ``cfg.use_pdl`` it acquires the attention grid
     before its first global read and releases the following grid at its tail.
     """
 
+    # Each thread still owns eight output values regardless of scratch width.
+    partial_bytes = FP32_BYTES if cfg.fp32_partial_o else PARTIAL_O_ELEMENT_BYTES
+    partial_regs_count = (
+        OUTPUT_VALUES_PER_THREAD
+        if cfg.fp32_partial_o
+        else PACKED_OUTPUT_REGS_PER_THREAD
+    )
     thread_idx, _, _ = cute.arch.thread_idx()
     slice_idx, h_k_idx, b_idx = cute.arch.block_idx()
     _, grid_h_k, _ = cute.arch.grid_dim()
@@ -959,25 +975,27 @@ def reduce_exact_splits_body(
                 partial_lse = stats_src.load()
 
                 partial_o_offset = workspace_row * Int64(
-                    cfg.headdim * PARTIAL_O_ELEMENT_BYTES
-                ) + Int64(reduce_col_idx) * Int64(PARTIAL_O_ELEMENT_BYTES)
+                    cfg.headdim * partial_bytes
+                ) + Int64(reduce_col_idx) * Int64(partial_bytes)
                 partial_o_src = cutlass.inttoptr(
                     g_partial_o.toint() + partial_o_offset,
                     mem_space=1,
-                    dtype=Int32,
+                    dtype=Float32 if cfg.fp32_partial_o else Int32,
                 )
                 loaded_partial_regs = partial_o_src.load(
-                    count=PACKED_OUTPUT_REGS_PER_THREAD,
-                    alignment=PACKED_OUTPUT_REGS_PER_THREAD * PACKED_REGISTER_BYTES,
+                    count=partial_regs_count, alignment=REDUCTION_BYTES_PER_THREAD
                 )
 
                 new_lse, old_weight, partial_weight = merge_log2_lse(
                     global_lse,
                     partial_lse,
                 )
-                partial_vals = unpack_normalized_vec8(
-                    loaded_partial_regs, cfg.use_bf16_separate_partial_o
-                )
+                if cutlass.const_expr(cfg.fp32_partial_o):
+                    partial_vals = loaded_partial_regs
+                else:
+                    partial_vals = unpack_normalized_vec8(
+                        loaded_partial_regs, cfg.use_bf16_separate_partial_o
+                    )
                 for elem_idx in cutlass.range_constexpr(OUTPUT_VALUES_PER_THREAD):
                     output_vals[elem_idx] = (
                         output_vals[elem_idx] * old_weight

@@ -332,6 +332,11 @@ class _Pointer(Pointer):
             f"pointer must be {self._assumed_align} bytes aligned"
         )
 
+    @property
+    def address(self) -> int:
+        """Device address for a TVM-FFI launch after alignment validation."""
+        return self._pointer
+
     def size_in_bytes(self) -> int:
         return ctypes.sizeof(ctypes.c_void_p(int(self._pointer)))
 

@@ -29,10 +29,13 @@ from tests.moe.trtllm_gen_fused_moe_utils import (
     RENORMALIZE_HIDDEN_SIZES,
     RENORMALIZE_INTERMEDIATE_SIZES,
     RENORMALIZE_NUM_TOKENS,
+    RENORMALIZE_PAIRWISE,
+    RENORMALIZE_REGULAR,
     RENORMALIZE_ROUTING_CONFIGS,
     RENORMALIZE_ROUTING_LOGITS_DTYPES,
     RENORMALIZE_WEIGHT_PROCESSING,
     RENORMALIZE_ZERO_HIDDEN_STATES,
+    moe_parametrize,
     run_moe_test,
 )
 
@@ -51,15 +54,21 @@ MOE_IMPLS = [
 ]
 
 
-@pytest.mark.parametrize("zero_hidden_states", RENORMALIZE_ZERO_HIDDEN_STATES)
-@pytest.mark.parametrize("num_tokens", RENORMALIZE_NUM_TOKENS)
-@pytest.mark.parametrize("hidden_size", RENORMALIZE_HIDDEN_SIZES)
-@pytest.mark.parametrize("intermediate_size", RENORMALIZE_INTERMEDIATE_SIZES)
-@pytest.mark.parametrize("moe_impl", MOE_IMPLS)
-@pytest.mark.parametrize("routing_config", RENORMALIZE_ROUTING_CONFIGS)
-@pytest.mark.parametrize("weight_processing", RENORMALIZE_WEIGHT_PROCESSING)
-@pytest.mark.parametrize("activation_type", RENORMALIZE_ACTIVATION_TYPES)
-@pytest.mark.parametrize("routing_logits_dtype", RENORMALIZE_ROUTING_LOGITS_DTYPES)
+@moe_parametrize(
+    {
+        "zero_hidden_states": RENORMALIZE_ZERO_HIDDEN_STATES,
+        "num_tokens": RENORMALIZE_NUM_TOKENS,
+        "hidden_size": RENORMALIZE_HIDDEN_SIZES,
+        "intermediate_size": RENORMALIZE_INTERMEDIATE_SIZES,
+        "moe_impl": MOE_IMPLS,
+        "routing_config": RENORMALIZE_ROUTING_CONFIGS,
+        "weight_processing": RENORMALIZE_WEIGHT_PROCESSING,
+        "activation_type": RENORMALIZE_ACTIVATION_TYPES,
+        "routing_logits_dtype": RENORMALIZE_ROUTING_LOGITS_DTYPES,
+    },
+    regular=RENORMALIZE_REGULAR,
+    pairwise=RENORMALIZE_PAIRWISE,
+)
 def test_renormalize_routing(
     num_tokens,
     hidden_size,

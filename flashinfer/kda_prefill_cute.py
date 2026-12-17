@@ -31,6 +31,7 @@ from .kda_prefill import (
     _bind_workspace,
     _check_output_does_not_overlap_inputs,
     _identity_seq_order,
+    _supports_cute_beta_layout,
     _supports_strided_qkv,
 )
 from .utils import get_compute_capability
@@ -100,6 +101,7 @@ def _is_cute_dsl_kda_prefill_eligible(
     checkpoint_cu_starts: Optional[torch.Tensor],
     checkpoint_every_n_tokens: int,
     checkpoint_state_indices: Optional[torch.Tensor] = None,
+    allow_strided_beta: bool = False,
 ) -> bool:
     """Return whether the ported BT=16 kernel can serve this call.
 
@@ -168,9 +170,13 @@ def _is_cute_dsl_kda_prefill_eligible(
         or beta.shape[0] != batch_size
         or beta.shape[1] < token_count
         or beta.shape[2] != num_heads
-        or not beta[:, :token_count].is_contiguous()
-        or beta.data_ptr() % 16 != 0
     ):
+        return False
+    beta_view = beta[:, :token_count]
+    if beta_view.is_contiguous():
+        if beta.data_ptr() % 16 != 0:
+            return False
+    elif not allow_strided_beta or not _supports_cute_beta_layout(beta_view):
         return False
     if (
         not isinstance(A_log, torch.Tensor)
@@ -335,6 +341,7 @@ def _get_compiled_cute_dsl_kda(
     has_state_ckpt: bool,
     has_state_indices: bool,
     has_checkpoint_state_indices: bool,
+    strided_beta: bool,
 ):
     # Keep the large CuTe DSL module lazy so normal Cake and decode imports do
     # not initialize its compilation stack.
@@ -358,6 +365,7 @@ def _get_compiled_cute_dsl_kda(
         has_state_indices=has_state_indices,
         has_checkpoint_state_indices=has_checkpoint_state_indices,
         mode=mode,
+        strided_beta=strided_beta,
     )
 
 
@@ -493,6 +501,7 @@ def _run_cute_dsl_kda_prefill(
         has_state_ckpt=state_checkpoints is not None,
         has_state_indices=state_indices is not None,
         has_checkpoint_state_indices=checkpoint_state_indices is not None,
+        strided_beta=not beta.is_contiguous(),
     )
     planned_cu_chunks = (
         getattr(prefill_workspace, "_cute_dsl_cu_chunks", None)

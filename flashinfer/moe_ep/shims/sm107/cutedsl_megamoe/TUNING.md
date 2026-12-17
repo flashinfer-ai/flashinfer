@@ -498,10 +498,11 @@ the number of live tokens.
 Gather4 issuance follows the live rows in each tile, including partially
 filled tiles, while retaining matching barrier transaction counts.
 
-For N64 with `world_size > 1`, use `schedule_policy=("grouped", None)`.
-The adapter rejects multirank phase-interleave and Decode before allocation or
-compilation. `is_valid_sm107` applies the same restriction to tuner candidates.
-EP1 phase-interleave remains available.
+For N64 with `world_size > 1`, use grouped scheduling or routed Decode with a
+uniform `(4, 1)` cluster. That Decode geometry also admits MXFP8 E5M2 and
+MXFP4 activations with the tile K for their format. Multirank N64
+phase-interleave is unsupported. The same restrictions apply to tuner
+candidates. EP1 phase-interleave remains available.
 
 Retune to compare the additional candidates for your workload. The default
 kernel family remains `inference`; these candidates do not automatically
@@ -522,13 +523,13 @@ GenPhase Decode uses the atomic work allocator. It supports uniform `(4, 1)`
 and `(2, 1)` clusters at N128 and N256. In `schedule_policy=("decode", lead)`,
 set the FC1 lead to an integer from 0 to 65535 or use `None` to issue all
 FC1 tiles in a stream before its FC2 tiles. Shared experts can use Decode
-with separate BF16 reduction. Batch-invariant GenPhase and multirank N64
-use grouped scheduling.
+with separate BF16 reduction. Multirank Decode with shared experts requires
+N128 or N256. Batch-invariant GenPhase uses grouped scheduling.
 
 Select this schedule explicitly when comparing a provider integration that used
 it. Match `epi_flag_batches` too: `(1, 4)` and the default `(4, 2)` have different
 completion schedules. The automatic search tries `("decode", None)` on N128 and
-N256 in addition to grouped and phase-interleave.
+N256 in addition to grouped and phase-interleave. Select N64 Decode explicitly.
 
 Set `knobs={"genphase_pusher_ctas": (43, 24)}` to use 43 communication
 pushers, including 24 for scales. Callers of

@@ -13,6 +13,7 @@ import torch.distributed as dist
 import flashinfer.comm as comm
 from flashinfer.jit.cake_moe_finalize_comm import SMALL_TOKEN_MAX
 from tests.comm.test_helpers.distributed import gpu_cases
+from tests.comm.test_helpers.rmsnorm import rms_norm_reference
 
 
 HIDDEN_SIZE = 7168
@@ -171,13 +172,9 @@ def _reference(
         local = (local.float() + shared_expert_output.float()).to(local.dtype)
     reduced = _rank_order_sum(local, group)
     residual = (reduced.float() + residual_in.float()).to(local.dtype)
-    residual_f32 = residual.float()
-    norm = (
-        residual_f32
-        * torch.rsqrt(residual_f32.square().mean(dim=-1, keepdim=True) + eps)
-        * (norm_weight.float() + weight_bias)
-    ).to(local.dtype)
-    return residual, norm
+    return residual, rms_norm_reference(
+        residual, norm_weight, eps=eps, weight_bias=weight_bias
+    )
 
 
 def _token_counts(world_size: int) -> tuple[int, ...]:
@@ -538,9 +535,17 @@ def _worker(world_size: int, rank: int, dtype: torch.dtype, init_method: str) ->
                             f"{backend} residual {label}: {text}"
                         ),
                     )
+                    # BF16 baseline rounds partial sums differently; use its own residual.
+                    norm_expected = (
+                        rms_norm_reference(
+                            result[0], norm_weight, eps=1e-5, weight_bias=weight_bias
+                        )
+                        if backend == "trtllm" and dtype == torch.bfloat16
+                        else norm_ref
+                    )
                     torch.testing.assert_close(
                         result[1].float(),
-                        norm_ref.float(),
+                        norm_expected.float(),
                         atol=ATOL,
                         rtol=RTOL,
                         msg=lambda text, backend=backend, label=label: (
