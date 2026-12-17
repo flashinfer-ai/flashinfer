@@ -213,8 +213,15 @@ def test_workspace_tuning_preserves_blackwell_genphase_schedule(
         )
 
     monkeypatch.setattr(blackwell, "BlackwellTuningProtocol", measure)
-    with pytest.raises(RuntimeError, match="GenPhase geometry overrides"):
-        layer.tune_workspace(tensors, 128)
+    # The default search covers both variants. The pin constrains the GenPhase
+    # candidates and is left out of the Standard search.
+    selector = layer._kernel.workspace_tuning_backend(config, "auto")
+    selector.bind_ep_bootstrap(bootstrap)
+    assert selector._genphase_pins == schedule_override
+    assert selector._config.schedule_policy is None
+    assert selector._config.knobs == "auto"
+    assert selector._backend("genphase")._genphase_constraints() == schedule_override
+    assert selector._backend("inference")._config.schedule_policy is None
     cache_root = str(tmp_path / "cache")
     with autotune_v2(mode="tune", cache_root=cache_root):
         winner = layer.tune_workspace(tensors, 128, kernel_variant="genphase")
@@ -298,5 +305,27 @@ def test_workspace_tuning_searches_standard_on_pinned_blackwell_genphase(
             winner = layer.tune_workspace(tensors, 128, kernel_variant="inference")
         assert winner.kernel_variant == "inference"
         assert all(getattr(winner, name) is None for name in geometry)
+        # The winner allocates. Without knobs an inference workspace takes the
+        # Standard geometry, whichever way the layer writes its GenPhase pins.
+        layer.create_workspace(
+            128, kernel_variant=winner.kernel_variant, knobs=winner.knobs
+        )
+        standard = layer.create_workspace(64, kernel_variant="inference")
+        resolved = standard._backend_workspace.config
+        assert tuple(resolved.mma_tiler_mnk) != geometry["mma_tiler_mnk"]
+        # The default search times both variants on this layer. A GenPhase
+        # winner keeps the pins and a Standard winner has none; either allocates.
+        with autotune_v2(
+            cache_root=str(tmp_path / "both"), skip_ops={blackwell.NATIVE_NAMESPACE}
+        ):
+            either = layer.tune_workspace(tensors, 128)
+        if either.kernel_variant == "genphase":
+            assert all(either.knobs[name] == value for name, value in geometry.items())
+        else:
+            assert either.kernel_variant == "inference"
+            assert all(getattr(either, name) is None for name in geometry)
+        layer.create_workspace(
+            96, kernel_variant=either.kernel_variant, knobs=either.knobs
+        )
     finally:
         layer.destroy()

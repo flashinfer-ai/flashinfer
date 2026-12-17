@@ -65,19 +65,48 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
             return BlackwellVariantBackend(config, cls)
         return cls(config)
 
+    def workspace_override_config(self, config, overrides):
+        if (
+            config.kernel_variant == "genphase"
+            and overrides.get("kernel_variant") == "inference"
+        ):
+            # Standard takes its geometry from knobs, so clear the layer's
+            # GenPhase pins instead of carrying them over.
+            pins = dict.fromkeys(self._genphase_constraints())
+            if isinstance(config.knobs, dict):
+                # A GenPhase knob dictionary holds only those pins. Knobs the
+                # caller passes for this workspace replace the default below.
+                defaults = {f.name: f.default for f in dataclasses.fields(config)}
+                pins["knobs"] = defaults["knobs"]
+            overrides = {**pins, **overrides}
+        return super().workspace_override_config(config, overrides)
+
     def workspace_tuning_backend(self, config, kernel_variant):
+        from .variant_selection import BlackwellVariantBackend
+
         if config.kernel_variant == "genphase":
             constraints = self._genphase_constraints()
             if kernel_variant == "inference":
-                # The Standard search takes its geometry from knobs, so clear
-                # the layer's GenPhase pins instead of carrying them over.
-                constraints = dict.fromkeys(constraints)
-            if constraints:
+                config = self.workspace_override_config(
+                    config, {"kernel_variant": kernel_variant}
+                )
+            elif kernel_variant == "auto" and constraints:
+                # Search both variants: the pins constrain the GenPhase
+                # candidates and are left out of the Standard search.
+                return BlackwellVariantBackend(
+                    dataclasses.replace(
+                        config,
+                        **dict.fromkeys(constraints),
+                        kernel_variant="auto",
+                        knobs="auto",
+                    ),
+                    type(self),
+                    genphase_pins=constraints,
+                )
+            elif constraints:
                 config = dataclasses.replace(config, **constraints)
         if kernel_variant != "genphase":
             return super().workspace_tuning_backend(config, kernel_variant)
-
-        from .variant_selection import BlackwellVariantBackend
 
         return BlackwellVariantBackend(
             dataclasses.replace(config, kernel_variant="genphase", knobs="auto"),
