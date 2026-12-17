@@ -1099,8 +1099,10 @@ Tune each provider within the configurations it supports. An explicit
 eligible complete-EP implementations.
 
 For Blackwell GenPhase the alternate provider uses N128 and 4×1 clusters.
-Rubin GenPhase uses the Decode schedule. Allocate independent workspaces
-when comparing GenPhase plans across providers. Select Rubin GenPhase
+Its Rubin GenPhase runs only the Decode schedule. Rubin GenPhase on the
+existing provider defaults to the grouped schedule, so select Decode there
+as well to compare the same schedule. Allocate independent workspaces when
+comparing GenPhase plans across providers. Select Rubin GenPhase
 explicitly when applying routing weights after FC2.
 
 ## Sharing scratch between MegaMoE workspaces
