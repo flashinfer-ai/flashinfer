@@ -379,7 +379,8 @@ class TestGroupedMmMxfp8:
             monkeypatch.setattr(
                 core, "_BAD_CUDNN_ENGINES", (*core._BAD_CUDNN_ENGINES, entry)
             )
-            # Record the name of the plan each indexed tactic executes.
+            # Record the index and name of the plan each indexed tactic executes
+            # (cuDNN can give several indices one name).
             built = core._build_cudnn_moe_block_scale_grouped_gemm_graph
             executed = []
 
@@ -391,7 +392,7 @@ class TestGroupedMmMxfp8:
                     return getattr(self._graph, name)
 
                 def execute_plan_at_index(self, pack, workspace, index, **kwargs):
-                    executed.append(self._graph.get_plan_name_at_index(index))
+                    executed.append((index, self._graph.get_plan_name_at_index(index)))
                     return self._graph.execute_plan_at_index(
                         pack, workspace, index, **kwargs
                     )
@@ -412,8 +413,9 @@ class TestGroupedMmMxfp8:
                 assert not self._rows_reading_another_scale(out, k, exps)
             assert run(expected) is None
             # Each tactic ran its own plan, and none of them is a listed one.
-            assert len(set(executed)) == len(executed) == expected
-            assert not [n for n in executed if any(e in n for e in (*already, engine))]
+            assert len({i for i, _ in executed}) == len(executed) == expected
+            listed_names = (*already, engine)
+            assert not [n for _, n in executed if any(e in n for e in listed_names)]
         finally:
             core._build_cudnn_moe_block_scale_grouped_gemm_graph.cache_clear()
 
