@@ -382,8 +382,9 @@ def _run_shared_layer(
     run on a workspace created from the returned variant and knobs.
 
     ``shared_kind`` selects the shared FFN's MXFP8 format. With
-    ``shared_prequantized`` the caller passes the shared input in that format
-    with its scales.
+    ``shared_prequantized`` the caller passes a shared input drawn separately
+    from the routed rows, in that format with its scales, and the FFN
+    reference uses those rows.
     """
     from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe import sources as pkg
 
@@ -460,9 +461,13 @@ def _run_shared_layer(
         # other routed formats need a separate shared input.
         if kind in ("nvfp4", "mxfp8_e5m2"):
             tensors.shared_hidden_states = x
+    shared_x = x
     if shared_prequantized:
+        # These rows differ from the routed input, so a shared FFN that read
+        # the routed rows instead would fail the FFN reference.
+        shared_x = torch.randn(rows, hidden, device="cuda", dtype=torch.bfloat16)
         tensors.shared_hidden_states, tensors.shared_scales = (
-            pkg.quantize_mxfp8_block32(x.float(), shared_dtype)
+            pkg.quantize_mxfp8_block32(shared_x.float(), shared_dtype)
         )
 
     def make_layer(config):
@@ -538,7 +543,7 @@ def _run_shared_layer(
         assert workspace.config.kernel_variant == variant
         assert workspace.kernel.shared_expert
         shared_only = _shared_ffn(
-            x,
+            shared_x,
             shared_w13,
             shared_w2,
             gate_up_clamp if reference_clamp else None,
