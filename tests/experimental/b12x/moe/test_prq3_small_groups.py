@@ -42,31 +42,6 @@ from tests.experimental.b12x.moe.prq2_validation import drop_cached_expert_views
 # --- plan contracts ---------------------------------------------------------------
 
 
-@pytest.mark.parametrize("group", [16, 32])
-def test_p3_a4_plan_selects_the_small_group_row_format(group):
-    activation = "relu2"
-    from b12x.moe._shared.execution import make_moe_spec, plan_moe_weight_preparation
-
-    specs = [
-        make_moe_spec(
-            quant_mode=q,
-            source_format="prq2",
-            activation=activation,
-            io_dtype="bfloat16",
-            w13_layout="w13",
-            prq2_group_size=group,
-        )
-        for q in ("nvfp4", "w4a16")
-    ]
-    plan = plan_moe_weight_preparation(
-        specs, num_experts=2, hidden_size=256, intermediate_size=256
-    )
-    assert (
-        dataclasses.replace(plan, prq_codec="p3").w4a16_scale_format == f"prq3_r{group}"
-    )
-    assert plan.w4a16_scale_format == f"prq2_r{group}"  # P2 unchanged
-
-
 def _public_plan(
     group, activation="relu2", geometry=(2, 256, 256), mode="a4", cutoff=8
 ):
@@ -94,18 +69,8 @@ def test_p3_public_plan_admits_small_groups_with_an_a16_cutoff(group):
     assert plan.w4a16_scale_format == f"prq3_r{group}" and plan.prq_codec == "p3"
     gemma = _public_plan(group, "gelu_tanh", (2, 2816, 704))._impl
     assert gemma.w4a16_scale_format == f"prq3_r{group}"
-
-
-@pytest.mark.parametrize(
-    "kwargs,match",
-    [
-        (dict(group=64), "G128"),
-        (dict(group=32, mode="a16", cutoff=0), "A4 mode"),
-    ],
-)
-def test_p3_small_group_rejections_stay(kwargs, match):
-    with pytest.raises(ValueError, match=match):
-        _public_plan(**kwargs)
+    a16 = _public_plan(group=group, mode="a16", cutoff=0)._impl
+    assert a16.w4a16_scale_format == f"prq3_r{group}"
 
 
 # --- staged phases: copy, ring and decode model -------------------------------------
@@ -429,11 +394,6 @@ def test_p3_small_group_constants_match_the_kernel():
         )
         assert (k.prq3_chunks, k.prq2_slots, k.stages, k.prq2_max_ring) == expect
         assert k.shared_bytes <= SHARED_LIMIT
-    with pytest.raises(ValueError, match="FC2 G64"):
-        k = p2.Nvfp4MaterializedPhase2Kernel(prq2=True)
-        k.set_prq3(11)
-        k.set_prq2_fc2_g64(11)
-        k.set_prq3_small_groups(32)
 
 
 # --- fused A4 loop and A16: per-word groups of one aligned scale word ----------------

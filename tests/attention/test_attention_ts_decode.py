@@ -2937,11 +2937,14 @@ def test_attention_ts_decode_wrapper_has_compile_oriented_contract() -> None:
         "max_kv_len",
         "validate",
         "out_scale",
+        "tuning",
         "enable_pdl",
     )
     one_shot_parameters = inspect.signature(batch_decode_with_paged_kv_cache).parameters
     assert one_shot_parameters["out_scale"].kind is inspect.Parameter.KEYWORD_ONLY
     assert one_shot_parameters["out_scale"].default is None
+    assert one_shot_parameters["tuning"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert one_shot_parameters["tuning"].default is None
     assert tuple(inspect.signature(BatchDecodePagedTSWrapper.__init__).parameters) == (
         "self",
         "kv_layout",
@@ -2975,11 +2978,14 @@ def test_attention_ts_decode_wrapper_has_compile_oriented_contract() -> None:
         "softmax_scale",
         "output_scale",
         "out_scale_dtype",
+        "tuning",
         "enable_pdl",
     )
     plan_parameters = inspect.signature(BatchDecodePagedTSWrapper.plan).parameters
     assert plan_parameters["out_scale_dtype"].kind is inspect.Parameter.KEYWORD_ONLY
     assert plan_parameters["out_scale_dtype"].default is None
+    assert plan_parameters["tuning"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert plan_parameters["tuning"].default is None
     run_parameters = inspect.signature(BatchDecodePagedTSWrapper.run).parameters
     assert tuple(run_parameters) == (
         "self",

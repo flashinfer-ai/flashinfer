@@ -24,6 +24,10 @@ import torch
 from dataclasses import dataclass, field
 from ...common.hardware import get_max_active_clusters
 from ...common.scales import fake_scale
+from ...common.tuning import (
+    DEFAULT_SOFTMAX_RESCALE_THRESHOLD_LOG2,
+    canonicalize_softmax_rescale_threshold_log2,
+)
 from ...compile_cache import build_and_load_attention_kernel
 from .geometry import (
     two_cta_umma_geometry_eligible,
@@ -100,6 +104,19 @@ class ContextCompileSpec(ContextPlanDtypes):
     out_scale_dtype: Optional[torch.dtype] = None
     # Programmatic dependent launch with its in-kernel wait and release.
     enable_pdl: bool = False
+    softmax_rescale_threshold_log2: float = DEFAULT_SOFTMAX_RESCALE_THRESHOLD_LOG2
+
+    def __post_init__(self) -> None:
+        threshold = canonicalize_softmax_rescale_threshold_log2(
+            self.softmax_rescale_threshold_log2,
+            p_dtype=self.pv_dtype,
+        )
+        if self.vc is not None and threshold > 0.0:
+            raise ValueError(
+                "VC-Attention context plans do not support a positive "
+                "softmax_rescale_threshold_log2"
+            )
+        object.__setattr__(self, "softmax_rescale_threshold_log2", threshold)
 
 
 @dataclass(frozen=True)
@@ -131,6 +148,14 @@ class PagedContextCompileSpec(ContextPlanDtypes):
     out_scale_dtype: Optional[torch.dtype] = None
     # Programmatic dependent launch with its in-kernel wait and release.
     enable_pdl: bool = False
+    softmax_rescale_threshold_log2: float = DEFAULT_SOFTMAX_RESCALE_THRESHOLD_LOG2
+
+    def __post_init__(self) -> None:
+        threshold = canonicalize_softmax_rescale_threshold_log2(
+            self.softmax_rescale_threshold_log2,
+            p_dtype=self.pv_dtype,
+        )
+        object.__setattr__(self, "softmax_rescale_threshold_log2", threshold)
 
 
 def build_context_sage_state(
@@ -160,7 +185,7 @@ def build_context_sage_state(
     )
 
 
-@functools.cache
+@functools.lru_cache(maxsize=None, typed=True)
 def context_compile_spec(
     geometry: ContextPlanGeometry,
     *,
@@ -168,6 +193,7 @@ def context_compile_spec(
     use_attention_sinks: bool = False,
     scale_types: tuple[bool, bool] = (False, False),
     enable_pdl: bool = False,
+    softmax_rescale_threshold_log2: float = DEFAULT_SOFTMAX_RESCALE_THRESHOLD_LOG2,
 ) -> ContextCompileSpec:
     """Keep resource/precision choices static and ordinary lengths runtime."""
     fixed_seqlen = geometry.sage is not None or geometry.vc is not None
@@ -212,6 +238,7 @@ def context_compile_spec(
             context_sage_layout(geometry) if geometry.sage is not None else None
         ),
         enable_pdl=enable_pdl,
+        softmax_rescale_threshold_log2=softmax_rescale_threshold_log2,
     )
 
 
@@ -345,6 +372,7 @@ def get_compiled_context(
         # The QK8 K-scale table is sized from the K/V rows of the fixed plan.
         max_kv_len=fixed_kv_rows(max_seq_len_k, compile_spec.vc) if vc_qk8 else None,
         enable_pdl=compile_spec.enable_pdl,
+        softmax_rescale_threshold_log2=compile_spec.softmax_rescale_threshold_log2,
     )
     if vc_attention and torch.cuda.get_device_capability(device_index) == (10, 7):
         raise ValueError(
@@ -742,6 +770,7 @@ def get_compiled_paged_context(
         max_kv_len=compile_spec.max_kv_len,
         out_sf_dtype=out_sf_dtype,
         enable_pdl=compile_spec.enable_pdl,
+        softmax_rescale_threshold_log2=compile_spec.softmax_rescale_threshold_log2,
     )
     fmha.cfg.lse_mode = compile_spec.lse_mode
     fmha.cfg.use_attention_sinks = compile_spec.use_attention_sinks
@@ -928,7 +957,7 @@ def get_compiled_paged_context(
     return compiled, policy
 
 
-@functools.cache
+@functools.lru_cache(maxsize=None, typed=True)
 def paged_context_compile_spec(
     geometry: PagedContextPlanGeometry,
     *,
@@ -937,6 +966,7 @@ def paged_context_compile_spec(
     use_attention_sinks: bool = False,
     scale_types: tuple[bool, bool] = (False, False),
     enable_pdl: bool = False,
+    softmax_rescale_threshold_log2: float = DEFAULT_SOFTMAX_RESCALE_THRESHOLD_LOG2,
 ) -> PagedContextCompileSpec:
     """Build the paged compile key, including separate QK and PV dtype keys."""
     return PagedContextCompileSpec(
@@ -968,4 +998,5 @@ def paged_context_compile_spec(
         two_cta_umma=two_cta_umma,
         scheduler=resolve_paged_context_scheduler(geometry, two_cta_umma=two_cta_umma),
         enable_pdl=enable_pdl,
+        softmax_rescale_threshold_log2=softmax_rescale_threshold_log2,
     )

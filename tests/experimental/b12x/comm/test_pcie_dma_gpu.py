@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import os
-import socket
 from math import gcd
 
 import pytest
@@ -17,18 +16,13 @@ from b12x.comm.pcie._dma_preparation import (
 from b12x.comm.pcie.pcie_dma import PCIeDmaAllReduce
 from b12x.preparation import PreparationSession
 import torch.multiprocessing as mp
+from tests.comm.test_helpers.distributed import file_rendezvous, run_processes
 
 
 pytestmark = pytest.mark.skipif(
     os.getenv("B12X_RUN_PCIE_DMA_TEST") != "1",
     reason="set B12X_RUN_PCIE_DMA_TEST=1 to run PCIe ring allreduce GPU tests",
 )
-
-
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
 
 
 def _make_input(
@@ -89,11 +83,11 @@ def _prepared_mx_kernels() -> DmaKernels:
     return kernels
 
 
-def _worker(rank: int, world_size: int, port: int) -> None:
+def _worker(rank: int, world_size: int, init_method: str) -> None:
     torch.cuda.set_device(rank)
     device = torch.device(f"cuda:{rank}")
     dist.init_process_group(
-        "nccl", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=world_size
+        "nccl", init_method=init_method, rank=rank, world_size=world_size
     )
     hidden, max_rows = 6144, 512
     row_multiple = (world_size * 8) // gcd(hidden, world_size * 8)
@@ -181,12 +175,13 @@ def test_pcie_dma_all_reduce_eager_and_graph() -> None:
         pytest.skip(
             f"need {world_size} CUDA devices, found {torch.cuda.device_count()}"
         )
-    mp.spawn(_worker, args=(world_size, _free_port()), nprocs=world_size, join=True)
+    with file_rendezvous() as init_method:
+        mp.spawn(_worker, args=(world_size, init_method), nprocs=world_size, join=True)
 
 
-def _fp8_worker(rank: int, world_size: int, port: int, mode: str) -> None:
+def _fp8_worker(rank: int, world_size: int, init_method: str, mode: str) -> None:
     os.environ["B12X_PCIE_DMA_FP8"] = mode
-    _worker(rank, world_size, port)
+    _worker(rank, world_size, init_method)
 
 
 @pytest.mark.parametrize(
@@ -211,12 +206,13 @@ def test_pcie_dma_all_reduce_compressed_wire(mode: str) -> None:
         pytest.skip(
             f"need {world_size} CUDA devices, found {torch.cuda.device_count()}"
         )
-    mp.spawn(
-        _fp8_worker,
-        args=(world_size, _free_port(), mode),
-        nprocs=world_size,
-        join=True,
-    )
+    with file_rendezvous() as init_method:
+        mp.spawn(
+            _fp8_worker,
+            args=(world_size, init_method, mode),
+            nprocs=world_size,
+            join=True,
+        )
 
 
 def test_pcie_dma_mxfp8_codec_matches_cpu_reference() -> None:
@@ -332,7 +328,7 @@ def test_pcie_dma_mxfp8_quantize_is_exact_for_every_bf16_bit_pattern() -> None:
     assert torch.equal(payload.cpu(), expected_payload.repeat_interleave(32))
 
 
-def _preparation_skew_worker(rank: int, world_size: int, port: int) -> None:
+def _preparation_skew_worker(rank: int, world_size: int, init_method: str) -> None:
     import time
     from datetime import timedelta
     from b12x.comm.pcie._dma_preparation import query_from_metadata
@@ -341,7 +337,7 @@ def _preparation_skew_worker(rank: int, world_size: int, port: int) -> None:
     device = torch.device("cuda", rank)
     dist.init_process_group(
         "nccl",
-        init_method=f"tcp://127.0.0.1:{port}",
+        init_method=init_method,
         rank=rank,
         world_size=world_size,
         timeout=timedelta(seconds=45),
@@ -413,29 +409,11 @@ def _preparation_skew_worker(rank: int, world_size: int, port: int) -> None:
 
 
 def test_pcie_dma_preparation_tolerates_rank_skew_and_replays() -> None:
-    import time
-    import torch.multiprocessing as mp
-
     if not torch.cuda.is_available() or torch.cuda.device_count() < 4:
         pytest.skip("requires four CUDA devices")
-    workers = mp.spawn(
-        _preparation_skew_worker,
-        args=(4, _free_port()),
-        nprocs=4,
-        join=False,
-    )
-    finished = False
-    deadline = time.monotonic() + 60
-    try:
-        while time.monotonic() < deadline:
-            if workers.join(timeout=1):
-                finished = True
-                return
-        raise TimeoutError("DMA preparation or replay stalled with delayed ranks")
-    finally:
-        if not finished:
-            for process in workers.processes:
-                if process.is_alive():
-                    process.kill()
-            for process in workers.processes:
-                process.join(timeout=5)
+    with file_rendezvous() as init_method:
+        run_processes(
+            _preparation_skew_worker,
+            [(rank, 4, init_method) for rank in range(4)],
+            timeout=60,
+        )

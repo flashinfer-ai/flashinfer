@@ -24,7 +24,6 @@ def _plan(
     mode="a4",
     group=128,
     codec="p1",
-    w2_group=None,
     p1_codebook=None,
 ):
     e, h, i = geometry
@@ -34,7 +33,6 @@ def _plan(
             prq2_group_size=group,
             w13_layout="w13",
             prq_codec=codec,
-            prq2_w2_group_size=w2_group,
             p1_codebook=p1_codebook,
         ),
         activation=moe.ActivationSpec(
@@ -54,16 +52,9 @@ def test_p1_plans_select_prq1_r128(monkeypatch):
     assert plan.prq_codec == "p1"
 
 
-@pytest.mark.parametrize(
-    "kwargs,match",
-    [
-        (dict(mode="a16"), "A4 mode"),
-        (dict(group=64), "G128|A4 requires"),
-    ],
-)
-def test_p1_rejects_unsupported_plans(kwargs, match):
-    with pytest.raises(ValueError, match=match):
-        _plan(0, (2, 128, 256), **kwargs)
+def test_p1_rejects_incomplete_g256():
+    with pytest.raises(ValueError, match="divisible by 256"):
+        _plan(0, (2, 128, 256), group=256)
 
 
 def _decoded_p1(seeds, scales, book=None):
@@ -99,7 +90,7 @@ def _reference_p1(weights, x, ids, route_weights, i, activation, book=None):
     return out
 
 
-def _random_p1(e, n13, h, i, gen, device, w2_group=128):
+def _random_p1(e, n13, h, i, gen, device, group=128):
     def seeds(*shape):
         return torch.randint(0, 65536, shape, generator=gen).to(torch.uint16).to(device)
 
@@ -112,9 +103,9 @@ def _random_p1(e, n13, h, i, gen, device, w2_group=128):
 
     return moe.PRQ2Weights(
         w13_seeds=seeds(e, n13, h // 16).view(torch.uint8),
-        w13_scales=scales(e, n13, h // 128),
+        w13_scales=scales(e, n13, h // group),
         w2_seeds=seeds(e, h, i // 16).view(torch.uint8),
-        w2_scales=scales(e, h, i // w2_group),
+        w2_scales=scales(e, h, i // group),
     )
 
 
@@ -209,7 +200,7 @@ def test_p1_a16_and_a4_match_their_references(geometry, topk, activation, token_
             _assert_bf16_bound(actual, expected)
         else:
             # A4 against the FP32 A4 reference (NVFP4-quantized input and
-            # intermediate) with the bound of test_p1_gemma4_fc2_g64_at_i_704; the
+            # intermediate) with the bound of test_p1_gemma4_g64_at_i_704; the
             # expanded NVFP4 control is a report line (at E512/I2688 N 128 the control's
             # default path is the less accurate side: GB10 max_abs vs P1 0.00586 >
             # bound 0.00542, rel L2 0.0063).
@@ -270,8 +261,8 @@ def _a4_reference_p1(weights, x, ids, route_weights, i, activation, book=None):
 
 
 @pytest.mark.parametrize("tokens", [1, 8, 128, 256])
-def test_p1_gemma4_fc2_g64_at_i_704(tokens):
-    """Gemma 4 at the true I 704: FC1 G128, FC2 G64 (88-byte P1 rows, 8-byte row
+def test_p1_gemma4_g64_at_i_704(tokens):
+    """Gemma 4 at the true I 704: G64 (88-byte P1 rows, 8-byte row
     starts). A16 (N <= 8) meets the BF16 bound; A4 meets the NVFP4-oracle bound."""
     from b12x.testing.reference.helpers import require_b12x
 
@@ -280,13 +271,13 @@ def test_p1_gemma4_fc2_g64_at_i_704(tokens):
         pytest.skip("PRQ1 runs on SM12x")
     e, h, i, topk, activation = 128, 2816, 704, 8, "gelu_tanh"
     gen = torch.Generator().manual_seed(7041)
-    weights = _random_p1(e, 2 * i, h, i, gen, device, w2_group=64)
+    weights = _random_p1(e, 2 * i, h, i, gen, device, group=64)
     experts = moe.prepare_weights(
-        plan=_plan(8, (e, h, i), activation, w2_group=64), weights=weights
+        plan=_plan(8, (e, h, i), activation, group=64), weights=weights
     )
     book = experts.plan._impl.p1_codebook  # default codebook (B12X_PRQ1_PRNG override)
     assert experts.plan._impl.w4a16_scale_format == (
-        "prq1_r128_w2g64" if book == "dual32" else f"prq1_{book}_r128_w2g64"
+        "prq1_r64" if book == "dual32" else f"prq1_{book}_r64"
     )
     x = (torch.randn(tokens, h, generator=gen) * 0.5).bfloat16().to(device)
     ids = torch.stack(
@@ -327,16 +318,14 @@ def test_p1_codebook_plans_name_the_scale_format(monkeypatch):
         plan = _plan(8, (2, 128, 256), p1_codebook=book)._impl
         assert plan.w4a16_scale_format == fmt
         assert plan.p1_codebook == (book or "dual32")
-    plan = _plan(
-        8, (2, 256, 256), "gelu_tanh", w2_group=64, p1_codebook="knuth64"
-    )._impl
-    assert plan.w4a16_scale_format == "prq1_knuth64_r128_w2g64"
+    plan = _plan(8, (2, 256, 256), "gelu_tanh", group=64, p1_codebook="knuth64")._impl
+    assert plan.w4a16_scale_format == "prq1_knuth64_r64"
 
 
-# Gemma 4 GeGLU (I 768 G128, I 704 FC2 G64) and a ReLU2 shape at the AutoQuant
+# Gemma 4 GeGLU (I 768 G128, I 704 G64) and a ReLU2 shape at the AutoQuant
 # checkpoint's per-expert K range (H 2560, I 1280).
 @pytest.mark.parametrize(
-    "geometry,topk,activation,w2_group,token_counts",
+    "geometry,topk,activation,group,token_counts",
     [
         ((128, 2816, 768), 8, "gelu_tanh", 128, (1, 8, 128, 256)),
         ((128, 2816, 704), 8, "gelu_tanh", 64, (1, 8, 128, 256)),
@@ -344,7 +333,7 @@ def test_p1_codebook_plans_name_the_scale_format(monkeypatch):
     ],
 )
 def test_p1_codebooks_run_side_by_side_in_one_process(
-    geometry, topk, activation, w2_group, token_counts
+    geometry, topk, activation, group, token_counts
 ):
     """dual32, lcg64 and knuth64 MoE layers (same seeds and scales) in one process,
     calls interleaved: A16 (N <= 8) meets the BF16 bound and A4 (fused loop N 128,
@@ -357,13 +346,11 @@ def test_p1_codebooks_run_side_by_side_in_one_process(
     e, h, i = geometry
     gated = activation != "relu2"
     gen = torch.Generator().manual_seed(9091)
-    weights = _random_p1(
-        e, (2 if gated else 1) * i, h, i, gen, device, w2_group=w2_group
-    )
+    weights = _random_p1(e, (2 if gated else 1) * i, h, i, gen, device, group=group)
     books = ("dual32", "lcg64", "knuth64")
     experts = {
         book: moe.prepare_weights(
-            plan=_plan(8, (e, h, i), activation, w2_group=w2_group, p1_codebook=book),
+            plan=_plan(8, (e, h, i), activation, group=group, p1_codebook=book),
             weights=weights,
         )
         for book in books
@@ -454,7 +441,7 @@ def test_direct_p1_preparation_resolves_an_omitted_codebook(monkeypatch):
         intermediate_size=i,
         num_experts=e,
         activation="relu2",
-        activation_mode="a4",
+        row_planes=True,
         codec="p1",
     )
     monkeypatch.setenv("B12X_PRQ1_PRNG", "lcg64")

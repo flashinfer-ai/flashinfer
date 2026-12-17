@@ -2900,10 +2900,10 @@ def _make_tie_break_test_case(num_rows, width, k, dtype, pattern):
         expected_large = torch.arange(
             width - k, width, device=device, dtype=torch.int64
         )
-    elif pattern == "boundary_tie":
+    elif pattern in ("boundary_tie", "boundary_signed_zeros"):
         ties = 8
         if k < 2 or width < k + ties:
-            raise ValueError("boundary_tie requires k >= 2 and room for the tied group")
+            raise ValueError(f"{pattern} requires k >= 2 and room for the tied group")
         scores = torch.zeros((num_rows, width), device=device, dtype=dtype)
         scores[:, : k - 1] = torch.linspace(
             100.0, 50.0, k - 1, device=device, dtype=dtype
@@ -2912,7 +2912,16 @@ def _make_tie_break_test_case(num_rows, width, k, dtype, pattern):
         tie_positions = torch.arange(
             tie_start, tie_start + ties, device=device, dtype=torch.int64
         )
-        scores[:, tie_positions] = 10.0
+        if pattern == "boundary_tie":
+            scores[:, tie_positions] = 10.0
+        else:
+            # The tied group is zeros of both signs above a negative background.
+            # -0.0 == +0.0, so the index preference decides between them. -0.0 is
+            # at both ends of the group, where each mode's pick is, and would lose
+            # to the +0.0 entries if its sign bit ranked it lower.
+            scores[:, k - 1 :] = -1.0
+            scores[:, tie_positions] = 0.0
+            scores[:, tie_positions[[0, -1]]] = -0.0
         always_selected = torch.arange(k - 1, device=device, dtype=torch.int64)
         expected_small = torch.cat((always_selected, tie_positions[:1]))
         expected_large = torch.cat((always_selected, tie_positions[-1:]))
@@ -2943,7 +2952,9 @@ def _make_tie_break_test_case(num_rows, width, k, dtype, pattern):
     ],
 )
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32], ids=["bf16", "fp32"])
-@pytest.mark.parametrize("pattern", ["all_equal", "boundary_tie"])
+@pytest.mark.parametrize(
+    "pattern", ["all_equal", "boundary_tie", "boundary_signed_zeros"]
+)
 def test_top_k_tie_break_modes(
     algo, batch_size, vocab_size, k, dtype, pattern, set_topk_algo
 ):
@@ -2989,7 +3000,9 @@ def test_top_k_tie_break_modes(
     [1, 64],
     ids=["wide", "compact"],
 )
-@pytest.mark.parametrize("pattern", ["all_equal", "boundary_tie"])
+@pytest.mark.parametrize(
+    "pattern", ["all_equal", "boundary_tie", "boundary_signed_zeros"]
+)
 def test_top_k_tie_break_modes_transform_apis(
     algo, num_rows, max_len, k, dtype, page_size, pattern, set_topk_algo
 ):

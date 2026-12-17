@@ -310,50 +310,6 @@ def plan_weights(
                 "PRQ2 requires explicit A16/A4 with BF16 I/O and ReLU², or SiLU/GELU-tanh "
                 "with up-first (w13) FC1 rows"
             )
-        if (
-            source.format.value == "prq2"
-            and activation.mode is ActivationMode.A4
-            and source.prq2_group_size != 128
-            and not (
-                source.prq_codec in (None, "p2") and source.prq2_group_size in (16, 32)
-            )
-            and not (source.prq_codec == "p3" and source.prq2_group_size in (16, 32))
-            # P1 A4 also runs G32/G16 (P1_B32/B16; scale formats prq1_r32/prq1_r16).
-            and not (source.prq_codec == "p1" and source.prq2_group_size in (16, 32))
-        ):
-            # P2 A4 also runs G32/G16 (P2_B32/B16; scale formats prq2_r32/prq2_r16).
-            raise ValueError("PRQ2 A4 requires G128, or G32/G16 for P1, P2 and P3")
-
-        if (
-            source.format.value == "prq2"
-            and source.prq_codec in ("p1", "p3")
-            and (
-                activation.mode is not ActivationMode.A4
-                or (
-                    source.prq2_group_size != 128
-                    and not (
-                        source.prq_codec in ("p1", "p3")
-                        and source.prq2_group_size in (16, 32)
-                    )
-                )
-            )
-        ):
-            # P1 (PRQ1) and P3 (PRQ3) kernels read the row-major A4 planes only:
-            # A4 prefill and the A16 cutoff (a16_max_tokens) on the same planes;
-            # FC1 G128, FC2 G128 or G64 (Gemma 4 I 704, as PRQ2).
-            raise ValueError(
-                f"PRQ codec {source.prq_codec!r} requires A4 mode with FC1 G128, G32 or G16"
-            )
-        if (
-            source.format.value == "prq2"
-            and source.prq2_w2_group_size != source.prq2_group_size
-            and activation.mode is not ActivationMode.A4
-        ):
-            # Only the row-major A4 planes (A4 kernels and their A16 route)
-            # read a G64 FC2; the paired W2A16 layout keeps one group.
-            raise ValueError(
-                "PRQ2 FC2 G64 requires A4 mode (A16 runs on the A4 planes)"
-            )
         automatic = activation.mode is ActivationMode.AUTO
         if activation.a16_max_tokens and (
             source.format.value not in {"modelopt_nvfp4", "prq2"}
@@ -429,7 +385,6 @@ def plan_weights(
             ),
             w4a16_layout=requested_layout,
             prq2_group_size=source.prq2_group_size,
-            prq2_w2_group_size=source.prq2_w2_group_size,
             prq_codec=source.prq_codec or "p2",
             p1_codebook=source.p1_codebook or "dual32",
             prq_w2s=bool(source.prq_w2s),
@@ -880,7 +835,6 @@ def prepare_weights(
             plan=plan._impl,
             weights=weights,
             group_size=plan.source.prq2_group_size,
-            w2_group_size=plan.source.prq2_w2_group_size,
             codec=plan.source.prq_codec,
             p1_codebook=plan.source.p1_codebook or "dual32",
         )

@@ -9,7 +9,7 @@ import torch
 
 from b12x._lib.env import env_flag
 from b12x._lib.quant.block_codec import BLOCK_CODECS
-from b12x._lib.prq_codec import P1_ROWS_SCALE_FORMATS
+from b12x._lib.prq_codec import PRQ_ROWS_GROUPS
 from b12x.moe._shared.kernels.activations import (
     SUPPORTED_MOE_ACTIVATIONS,
     is_gated_moe_activation,
@@ -409,18 +409,7 @@ def plan_w4a16_buffers(
             # rounding inlined to keep this module free of the kernel import).
             (int(m) * int(hidden_size) + 1) // 2 // 64 * 64 + 64 + int(route_blocks) + 1
             if prepared.weight_layout == "prq2"
-            and getattr(prepared, "scale_format", None)
-            in (
-                "prq2_r128",
-                "prq2_r128_w2g64",
-                "prq2_r32",
-                "prq2_r16",
-                *P1_ROWS_SCALE_FORMATS,  # prq1[_<codebook>]_r128[_w2g64], _r32, _r16
-                "prq3_r128",
-                "prq3_r128_w2g64",
-                "prq3_r32",
-                "prq3_r16",
-            )  # A4 planes
+            and getattr(prepared, "scale_format", None) in PRQ_ROWS_GROUPS
             else 0,
         ),
         fc2_c_tmp_elements=packed_gemm_scratch_elements(

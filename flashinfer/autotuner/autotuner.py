@@ -30,6 +30,7 @@ from typing import (
 )
 
 import torch
+from packaging.version import InvalidVersion, Version
 
 from flashinfer.api_logging import cake_auto_candidates_enabled
 from flashinfer.autotune_cache import _ManagedCacheRecord
@@ -470,6 +471,42 @@ def _classify_metadata_mismatches(
         target = soft if saved in _INDETERMINATE_META_VALUES else hard
         target[key] = (saved, current)
     return hard, soft
+
+
+_SOFTWARE_META_KEYS = frozenset(
+    {
+        "flashinfer_version",
+        "cuda_version",
+        "cublas_version",
+        "cudnn_version",
+        "cudnn_frontend_version",
+        "cutlass_dsl_version",
+    }
+)
+
+
+def _is_software_upgrade(hard: dict[str, tuple[Any, str]]) -> bool:
+    """Whether a hard mismatch is the same deployment after an upgrade.
+
+    True when only software versions differ (same GPU), at least one of them
+    is newer now and none is older. Such a file can never be served again,
+    so a save replaces it instead of leaving it to force a re-tune on every
+    boot. A downgrade or a GPU change keeps the file (it may belong to a
+    different environment sharing the path). Values that are not PEP 440
+    versions (the CuTe-DSL fingerprint) do not decide the direction.
+    """
+    if not hard or not hard.keys() <= _SOFTWARE_META_KEYS:
+        return False
+    newer = False
+    for saved, current in hard.values():
+        try:
+            saved_v, current_v = Version(str(saved)), Version(str(current))
+        except InvalidVersion:
+            continue
+        if saved_v > current_v:
+            return False
+        newer = newer or saved_v < current_v
+    return newer
 
 
 def _format_meta_mismatches(mismatches: dict[str, tuple[Any, str]]) -> str:
@@ -5907,7 +5944,11 @@ class AutoTuner:
                 if disk_meta is not None
                 else ({}, {})
             )
-            if hard:
+            if hard and _is_software_upgrade(hard):
+                # Written by this deployment before an upgrade: replace it
+                # like an indeterminate file below.
+                soft = hard
+            elif hard:
                 # Genuine environment conflict: leave the other
                 # environment's file untouched (mirrors load_configs).
                 message = (
@@ -6049,8 +6090,11 @@ class AutoTuner:
         A skipped cache is handled in one of two ways by the next
         :meth:`save_configs` on the same path:
 
-            * the saved metadata records a **definite** conflicting value —
-              a genuine environment conflict; the file is never
+            * the saved metadata records only **older** software versions
+              on the same GPU (an upgrade) — the file is replaced with
+              freshly tuned configs, as for an indeterminate file below;
+            * the saved metadata records any other **definite** conflicting
+              value — a genuine environment conflict; the file is never
               overwritten.  Use a different cache path, or delete the file
               to re-prime it for this environment.
             * the saved metadata is **indeterminate** — ``"unknown"``
@@ -6103,13 +6147,21 @@ class AutoTuner:
             current_meta = _collect_metadata()
             hard, soft = _classify_metadata_mismatches(saved_meta, current_meta)
             if hard or soft:
-                if hard:
+                if hard and _is_software_upgrade(hard):
+                    severity = "upgrade"
+                    consequence = (
+                        "Tactics are not portable across these versions; "
+                        "operations are tuned again and the next save "
+                        "replaces the file for the current environment."
+                    )
+                elif hard:
                     severity = "hard"
                     consequence = (
                         "Results will not be saved to this file to avoid "
-                        "overwriting configs from a different environment. "
-                        "Use a different cache path for the current "
-                        "environment, or delete the file to re-prime it."
+                        "overwriting configs from a different environment, "
+                        "so every run tunes these operations again. Use a "
+                        "different cache path for the current environment, "
+                        "or delete the file to re-prime it."
                     )
                 else:
                     severity = "soft"
@@ -6122,7 +6174,7 @@ class AutoTuner:
                     f"[Autotuner]: Cache file {path} was created in a "
                     f"different environment "
                     f"({_format_meta_mismatches({**hard, **soft})}). "
-                    f"Ignoring cached configs. {consequence}"
+                    f"Ignoring all {len(configs)} cached configs. {consequence}"
                 )
                 with self._lock:
                     self._namespaced_records.clear()

@@ -16,17 +16,16 @@
 Reference implementations are adapted from TRT-LLM test scripts.
 """
 
-import pytest
 import contextlib
 import os
 import shutil
 import subprocess
 import sys
 
+import pytest
 import torch
 
 from flashinfer.utils import is_sm100a_supported
-
 
 _SM107_UNSUPPORTED_KERNEL_TESTS = frozenset(
     {

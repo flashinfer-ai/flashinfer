@@ -8,8 +8,8 @@ Rounding points follow the fused chain: each conv tap product rounded to BF16 an
 {-1, 0, 1} and ``ba_weight`` in k/256 make every FP32 partial sum exact); beta = sigmoid(b), g = -exp(A_log) *
 softplus(a + dt_bias) (threshold 20); q and k L2-normalized with eps 1e-6 on the sum of squares, q scaled by
 1/sqrt(Dk); the gated delta rule in FP64; the core output rounded to BF16; the gated RMSNorm (over Dv, of the BF16
-core output, times the weight and SiLU(z)) rounded to BF16; then FP8 E4M3 of ``normed * (1 / out_scale)`` with
-saturation.
+core output, times the weight and the output gate SiLU(z) or sigmoid(z)) rounded to BF16; then FP8 E4M3 of
+``normed * (1 / out_scale)`` with saturation.
 
 The kernels evaluate the conv SiLU with ``ex2.approx`` (a few FP32 ulps from exact), so a conv output whose exact SiLU
 lies within 2^-16 relative of a BF16 rounding midpoint could round either way. :func:`condition_conv_inputs` moves the
@@ -32,6 +32,7 @@ QWEN38_27B = dict(
     head_v_dim=128,
     conv_kernel=4,
 )
+QWEN36_35B_A3B = dict(QWEN38_27B, d_model=2048, num_v_heads=32)
 _AMBIGUOUS_REL = 2.0**-16
 _FP8_MAX = 448.0
 
@@ -97,7 +98,8 @@ def make_case(
     g=QWEN38_27B,
 ) -> Case:
     """Small-magnitude random inputs at geometry ``g``; ``requests * tokens`` rows, distinct live slots, the last
-    request (row, for decode) a padding one when there are several. ``qkv`` / ``z`` are strided views of one QKVZ
+    request (row, for decode) a padding one (slot 0) when there are several, and for decode from three rows on the
+    middle row one too (slot -1, a serving stack's pad id). ``qkv`` / ``z`` are strided views of one QKVZ
     projection output, as a serving stack holds them. ``conv_dim_first`` stores the conv pool ``[slots, C, L]``
     instead of channel-innermost ``[slots, L, C]``."""
     torch.manual_seed(seed)
@@ -124,6 +126,8 @@ def make_case(
         idx = idx.view(requests, tokens)
     if requests > 1:
         idx[-1] = 0
+    if form == "decode" and rows >= 3:
+        idx[rows // 2] = -1
     a_dt, dt_dt, w_dt = param_dtypes
     case = Case(
         qkv=qkvz[:, :c],
@@ -214,8 +218,16 @@ def _gdn_token(h, q, k, v, b, a, A_log, dt_bias, heads_per_k):
     return h, (h * q[:, None, :]).sum(-1)
 
 
-def reference(case: Case, form: str):
-    """The fused chain on ``case``: ``(out_bf16, out_fp8, ssm_state, conv_state, live_rows)`` after one step."""
+def ba_projection(case: Case) -> torch.Tensor:
+    """The BA projection ``[rows, 2 Hv]`` BF16 (b, then a): the ``ba`` a caller passes when b and a come
+    precomputed."""
+    return (case.hidden.double() @ case.ba_weight.double().T).float().bfloat16()
+
+
+def reference(case: Case, form: str, output_gate: str = "silu"):
+    """The fused chain on ``case`` with the norm's output gate ``output_gate`` (``"silu"`` or ``"sigmoid"``):
+    ``(normed_bf16, out_fp8, ssm_state, conv_state, live_rows)`` after one step."""
+    assert output_gate in ("silu", "sigmoid"), output_gate
     hv, dv, dk = case.ssm_state.shape[1:]
     hk_dk = (case.qkv.shape[1] - hv * dv) // 2
     hk = hk_dk // dk
@@ -226,7 +238,7 @@ def reference(case: Case, form: str):
     live = torch.zeros(rows, dtype=torch.bool, device=dev)
     ssm = case.ssm_state.clone()
     conv = case.conv_state.clone()
-    ba = (case.hidden.double() @ case.ba_weight.double().T).float().bfloat16().double()
+    ba = ba_projection(case).double()
     A_log, dt_bias = case.A_log.double(), case.dt_bias.double()
     w = case.norm_weight.double()
     z = case.z.double()
@@ -259,7 +271,9 @@ def reference(case: Case, form: str):
                 ssm[dst[t]] = h.float()
             core = o.float().bfloat16().double()  # [Hv, Dv]
             inv = torch.rsqrt(core.square().mean(-1, keepdim=True) + case.eps)
-            gate = z[r]
-            out[r] = (core * inv * w * gate * torch.sigmoid(gate)).float().bfloat16()
+            gate = torch.sigmoid(z[r])
+            if output_gate == "silu":
+                gate = z[r] * gate
+            out[r] = (core * inv * w * gate).float().bfloat16()
             live[r] = True
     return out, quant_fp8(out, case.out_scale), ssm, conv, live
