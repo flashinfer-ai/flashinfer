@@ -216,6 +216,7 @@ class _CapacitySelectiveTopKPlan:
         sort=False,
         backend="cutedsl",
         max_partitions=None,
+        spec=None,
         return_topk_scores=False,
     ):
         if type(sort) is not bool:
@@ -283,6 +284,9 @@ class _CapacitySelectiveTopKPlan:
                 logits_dtype=logits_dtype,
                 math_mode=math_mode,
             )
+        if spec is not None and backend != "primsts":
+            raise ValueError("spec requires PrimsTS FP8 scoring on this path")
+        self._spec = spec
         if max_partitions is not None and backend != "primsts":
             raise ValueError("max_partitions requires backend='primsts'")
         from .indexer_config import resolve_model_config, resolve_uniform_query_weight
@@ -789,6 +793,7 @@ class _CapacitySelectiveTopKPlan:
                             ),
                             backend=self._backend,
                             max_partitions=self._max_partitions,
+                            spec=self._spec,
                             _capacity_staged=True,
                             # Validate live rows/scales on replay; capacity padding is inactive.
                             _validate_numerics=False,

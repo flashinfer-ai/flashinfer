@@ -361,6 +361,7 @@ def prepare_prefill_sampler(
     arguments,
     *args,
     sampler_backend="auto",
+    sample_limit=None,
     uniform_query_weight=False,
     uniform_weight=None,
     **kwargs,
@@ -379,6 +380,8 @@ def prepare_prefill_sampler(
         sampler_backend, requested, has_sample_config=not exhaustive
     )
     if tactic is None:
+        if sample_limit is not None:
+            raise TacticRejected("max_samples requires the PrimsTS sampler")
         if uniform_query_weight:
             raise TacticRejected("uniform_query_weight requires the PrimsTS sampler")
         config = sampler_config(*args, **kwargs)
@@ -396,6 +399,10 @@ def prepare_prefill_sampler(
     cfg = _prefill_sample_config(
         arguments, attrs, uniform_query_weight=uniform_query_weight
     )
+    if sample_limit is not None:
+        cfg = dataclasses.replace(
+            cfg, sample_limit=min(sample_limit, cfg.sample_capacity)
+        )
     device = arguments[0].device
     arch = attn_score_arch(torch.cuda.get_device_capability(device))
     num_sms = torch.cuda.get_device_properties(device).multi_processor_count
@@ -479,6 +486,8 @@ class PrimsTSSampleScorer(PrimsTSFP8MQASelectiveLogitsKernel):
         self,
         *,
         sample_top_k=512,
+        sample_limit=None,
+        sample_rank_sigma=None,
         sample_next_n=1,
         sample_copy_warps=WARPS_PER_WARPGROUP,
         sample_gather_completion="wait_group",
@@ -494,6 +503,8 @@ class PrimsTSSampleScorer(PrimsTSFP8MQASelectiveLogitsKernel):
         self.sample_policy = dict(
             sample_copy_warps=sample_copy_warps,
             sample_top_k=sample_top_k,
+            sample_limit=sample_limit,
+            sample_rank_sigma=sample_rank_sigma,
             sample_next_n=sample_next_n,
             sample_capacity=kwargs["capacity"],
             sample_gather_completion=sample_gather_completion,
@@ -765,6 +776,8 @@ def prims_decode_sample_scorer(
     num_pages=None,
     inline_metadata=False,
     uniform_query_weight=False,
+    sample_limit=None,
+    sample_rank_sigma=None,
 ):
     """Resolve and validate the paged sample geometry without allocating buffers.
 
@@ -796,6 +809,8 @@ def prims_decode_sample_scorer(
             arch=arch,
             pdl=pdl,
             inline_metadata=inline_metadata,
+            sample_limit=sample_limit,
+            sample_rank_sigma=sample_rank_sigma,
             uniform_query_weight=uniform_query_weight,
         )
     validate_prims_decode_tactic(tactic)
@@ -831,6 +846,8 @@ def prims_decode_sample_scorer(
         sample_extrema=tactic.score_tile_extrema,
         sample_unit_tokens=stage_draws if stage_draws < tile_kv else None,
         sample_top_k=top_k,
+        sample_limit=sample_limit,
+        sample_rank_sigma=sample_rank_sigma,
         sample_next_n=next_n,
         num_heads=heads,
         head_dim=128,
@@ -1020,6 +1037,9 @@ def build_prims_decode_sampler(
             if extrema is not None:
                 proposal = proposal.with_extrema
         result.proposal = _compile_decode_proposal(
-            proposal, result.proposal_arguments(args), compile_stage
+            proposal,
+            result.proposal_arguments(args),
+            compile_stage,
+            scorer.cfg,
         )
     return result

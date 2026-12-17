@@ -148,11 +148,13 @@ class PagedSelectiveTopK:
         deterministic,
         sort,
         return_topk_scores,
+        spec=None,
     ):
         from flashinfer.experimental.attn_scores.prims_ts.attn_score_prefill import (
             direct_prefill_shape_supported,
         )
 
+        self._spec = spec
         self._deterministic = deterministic
         self._sort = sort
         self._return_topk_scores = return_topk_scores
@@ -442,6 +444,7 @@ class PagedSelectiveTopK:
                     uniform_query_weight=self.uniform_query_weight,
                     global_pooled=candidate_plan.dispatch.global_pooled,
                     candidate_plan=candidate_plan,
+                    spec=self._spec,
                     compression_ratio=self._compression_ratio,
                     max_batch_size=self.max_batch_size,
                     max_chunk_size=self.max_chunk_size,
@@ -674,6 +677,7 @@ class PagedSelectiveTopK:
                 ),
                 compression_ratio=self._compression_ratio,
                 alternates=True,
+                spec=self._spec,
             )
         )
         if not entries:
@@ -684,6 +688,8 @@ class PagedSelectiveTopK:
             choices = decode_shortlist(shape, max_tile_q=offers[0].k2.tile_q)
             tactic_keys = tuple((index, offer_key(choices[index])) for index in indices)
             context = (shape.tuning_key(), decode_winner_source_digest(), "layer_cupti")
+            if self._spec is not None:
+                context = (*context, ("spec", self._spec._key))
             options = (self.deterministic, self.sort, self.return_topk_scores)
             if any(options):
                 context = (*context, options)

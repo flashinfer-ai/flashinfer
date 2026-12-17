@@ -39,6 +39,10 @@ from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.selectio
     runtime_samples,
 )
 
+from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.policy_q4_128 import (
+    runtime_samples as growing_samples,
+)
+
 from .attn_score_config import AttnScoreConfig
 
 
@@ -65,8 +69,30 @@ def decode_sample_bounds(starts, ends, row: Int32, next_n: Constexpr[int]):
 
 
 @cute.jit
-def decode_sample_count(width, top_k: Constexpr[int], capacity: Constexpr[int]):
-    result = min(runtime_samples(width, top_k), Int32(capacity))
+def _visible_power_of_two(width):
+    length = max(Int32(1), width)
+    shift = 31 - Int32(cute.arch.clz(cutlass.Uint32(length)))
+    return min(max(Int32(0), width), Int32(1) << shift)
+
+
+@cute.jit
+def decode_draw_budget(
+    width, top_k: Constexpr[int], capacity, sample_limit: Constexpr = None
+):
+    count = min(runtime_samples(width, top_k), Int32(capacity))
+    if cutlass.const_expr(sample_limit is not None):
+        count = min(count, _visible_power_of_two(width))
+    return count
+
+
+@cute.jit
+def decode_sample_count(
+    width,
+    top_k: Constexpr[int],
+    capacity: Constexpr[int],
+    sample_limit: Constexpr = None,
+):
+    result = decode_draw_budget(width, top_k, capacity, sample_limit)
     if width <= 0:
         result = Int32(0)
     return result
@@ -83,6 +109,13 @@ def prefill_sample_count(cfg: Constexpr, end):
             coverage=cfg.sample_coverage,
             dsv4=cfg.sample_dsv4,
         )
+    if cutlass.const_expr(cfg.sample_limit is not None):
+        # The short-window policies reduce draws below 1024. Replace only
+        # the ceiling on the growing part of the curve.
+        if cutlass.const_expr(cfg.sample_limit > 1024):
+            if count >= 1024:
+                count = growing_samples(end, cfg.sample_top_k, cfg.sample_limit)
+        count = min(min(count, Int32(cfg.sample_limit)), _visible_power_of_two(end))
     return count
 
 

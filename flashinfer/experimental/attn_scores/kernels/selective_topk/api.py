@@ -91,6 +91,7 @@ class ThrowawayTopK:
         sort=False,
         backend="cutedsl",
         max_partitions=None,
+        spec=None,
         _capacity_staged=False,
     ):
         if type(sort) is not bool:
@@ -315,6 +316,7 @@ class ThrowawayTopK:
             sort=sort,
             backend=backend,
             max_partitions=max_partitions,
+            spec=spec,
             _capacity_staged=_capacity_staged,
         )
         self.__dict__.update(backend.__dict__)

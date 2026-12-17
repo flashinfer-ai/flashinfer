@@ -30,7 +30,6 @@ from cutlass.experimental.task_scheduling.resources import (
 )
 
 from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.selection import (
-    runtime_samples,
     score_key,
 )
 
@@ -41,6 +40,7 @@ from ..attn_score_utils import (
 from ..gmem_meta_resources import (
     decode_row_end,
     decode_sample_bounds,
+    decode_draw_budget,
     decode_sample_count,
 )
 from ..tmem_acc_resources import _drain_rows
@@ -134,7 +134,10 @@ class GmemSampleOutResource(MemoryResource):
             self.item[0] = row
             start, end = decode_sample_bounds(starts, ends, row, self.cfg.sample_next_n)
             self.row_end[0] = decode_sample_count(
-                end - start, self.cfg.sample_top_k, self.cfg.sample_capacity
+                end - start,
+                self.cfg.sample_top_k,
+                self.cfg.sample_capacity,
+                self.cfg.sample_limit,
             )
 
     @producer_work
@@ -319,6 +322,7 @@ class GmemSampleOutResource(MemoryResource):
     def publish_shared_score(
         next_n: Constexpr[int],
         top_k: Constexpr[int],
+        sample_limit: Constexpr[int | None],
         values,
         upper,
         row_bounds,
@@ -334,6 +338,7 @@ class GmemSampleOutResource(MemoryResource):
         args = (
             next_n,
             top_k,
+            sample_limit,
             values,
             upper,
             row_bounds,
@@ -361,6 +366,7 @@ class GmemSampleOutResource(MemoryResource):
     def _publish_stratified_score(
         next_n: Constexpr[int],
         top_k: Constexpr[int],
+        sample_limit: Constexpr[int | None],
         values,
         upper,
         row_bounds,
@@ -380,10 +386,7 @@ class GmemSampleOutResource(MemoryResource):
             lower, limit = starts[row], ends[row]
         width = limit - lower
         if (width > 0) & (key >= lower) & (key < limit):
-            count = min(
-                runtime_samples(width, top_k),
-                cutlass.Int32(values.shape[1]),
-            )
+            count = decode_draw_budget(width, top_k, values.shape[1], sample_limit)
             if end - start <= samples:
                 # The short request gathered every real key. Invert the
                 # reference strata to publish each row's exact draw count.

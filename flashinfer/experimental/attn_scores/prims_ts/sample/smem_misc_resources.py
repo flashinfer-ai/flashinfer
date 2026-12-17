@@ -54,6 +54,9 @@ class WorkQueue(AttnScoreWorkQueue):
             stages = (
                 prefill_sample_count(self.cfg, width) + Int32(self.cfg.tile_kv - 1)
             ) // Int32(self.cfg.tile_kv)
+            if cutlass.const_expr(self.cfg.sample_limit is not None):
+                # Even an empty tile owns the row and queue resets.
+                stages = max(Int32(1), stages)
         return stages
 
 
@@ -146,6 +149,7 @@ class RuntimeWorkQueue(DecodeWorkQueue):
             work_item_tokens=self._unit_tokens(),
             min_work_item_tokens=cfg.samples_per_work_item,
             sample_top_k=cfg.sample_top_k,
+            sample_limit=cfg.sample_limit,
             sample_capacity=cfg.sample_capacity,
             sample_grid_divisor=self.sample_parameters[6][1],
         )
@@ -166,7 +170,10 @@ class RuntimeWorkQueue(DecodeWorkQueue):
             starts, ends = self.sample_parameters[:2]
             start, end = decode_sample_bounds(starts, ends, q, self.cfg.sample_next_n)
             samples = decode_sample_count(
-                end - start, self.cfg.sample_top_k, self.cfg.sample_capacity
+                end - start,
+                self.cfg.sample_top_k,
+                self.cfg.sample_capacity,
+                self.cfg.sample_limit,
             )
             rows = self.cfg.samples_per_stage
             result = (samples + Int32(rows - 1)) // Int32(rows)

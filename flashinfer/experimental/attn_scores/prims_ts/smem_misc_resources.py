@@ -120,6 +120,7 @@ def _balanced_extent(
     num_tiles,
     tile_q: Constexpr[int],
     next_n: Constexpr[int],
+    sample_limit: Constexpr[int | None],
     sample_top_k: Constexpr[int | None],
     sample_capacity: Constexpr[int | None],
 ):
@@ -128,7 +129,9 @@ def _balanced_extent(
         if tile < num_tiles:
             starts, ends = lengths
             start, end = decode_sample_bounds(starts, ends, tile, next_n)
-            extent = decode_sample_count(end - start, sample_top_k, sample_capacity)
+            extent = decode_sample_count(
+                end - start, sample_top_k, sample_capacity, sample_limit
+            )
         return extent
     return live_tile_end(lengths, tile, num_tiles, tile_q, next_n)
 
@@ -156,6 +159,7 @@ def warp_balanced_range(
     runtime_work_units: Constexpr[bool] = False,
     tile_kv: Constexpr[int | None] = None,
     sample_top_k: Constexpr[int | None] = None,
+    sample_limit: Constexpr[int | None] = None,
     sample_capacity: Constexpr[int | None] = None,
     sample_grid_divisor=None,
 ):
@@ -199,6 +203,7 @@ def warp_balanced_range(
             num_tiles,
             tile_q,
             next_n,
+            sample_limit,
             sample_top_k,
             sample_capacity,
         )
@@ -226,6 +231,7 @@ def warp_balanced_range(
                 num_tiles,
                 tile_q,
                 next_n,
+                sample_limit,
                 sample_top_k,
                 sample_capacity,
             )
@@ -285,6 +291,7 @@ def warp_balanced_range(
                 num_tiles,
                 tile_q,
                 next_n,
+                sample_limit,
                 sample_top_k,
                 sample_capacity,
             )

@@ -396,8 +396,13 @@ class SmemProposalResource(MemoryResource):
             row = Int32(rows[entry + 1])
             start, end = decode_sample_bounds(starts, ends, row, out.cfg.sample_next_n)
             width = end - start
-            samples = decode_sample_count(width, top_k, out.cfg.sample_capacity)
-            rank = proposal_rank(width, samples, top_k, 6.0)
+            samples = decode_sample_count(
+                width,
+                out.cfg.sample_top_k,
+                out.cfg.sample_capacity,
+                out.cfg.sample_limit,
+            )
+            rank = proposal_rank(width, samples, top_k, 6.0, out.cfg.sample_rank_sigma)
             propose(
                 row,
                 tid,

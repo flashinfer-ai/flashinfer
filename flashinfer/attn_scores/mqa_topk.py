@@ -12,12 +12,115 @@
 
 from __future__ import annotations
 
+import math
 import warnings
+from dataclasses import dataclass
 from typing import Any, Literal
 
 import torch
 
 from ..api_logging import flashinfer_experimental_api
+
+
+@dataclass(frozen=True, kw_only=True)
+class ThrowawayTopKSpec:
+    """Optional controls for experimental PrimsTS FP8 TopK.
+
+    Each ``None`` retains the adaptive policy. K4 recomputes rows with too
+    few candidates or an overflow, so these controls do not relax exactness.
+
+    Parameters
+    ----------
+    max_samples : int, optional
+        Maximum K1 draws per query. Draws grow with visible keys up to
+        this cap, rounded down to a power of two. The usual prefill
+        ceiling is 1024, with model-specific exceptions. Paged decode
+        grows to 8192. Supported caps are 128 to 8192 for prefill and
+        512 to 8192 for decode. A higher cap can improve the threshold
+        estimate at the cost of sampling time and workspace.
+    sample_rank_sigma : float, optional
+        Positive safety margin for the proposal rank, typically 4.5 to
+        6.0. Explicit values below 4.5 are honored. With S draws over R
+        visible keys, K1 uses ``mu = top_k * S / max(1, R)`` and clamps
+        ``floor(mu + sigma * sqrt(mu)) + 1`` to [1, S]. Larger margins
+        generally admit more candidates, reducing underfill at the cost
+        of greater overflow risk.
+    max_candidates : int, optional
+        K2 records reserved per prefill query, excluding headers. With
+        four heads and ``top_k=512``, typical capacities range from 4096
+        to 16384 records. Long rows commonly use 9216 with static splits
+        or 16384 with balanced scheduling. The capacity must be a multiple
+        of 8, at least ``top_k`` and compatible with the selected layout.
+        Larger arenas cost more space and reduce overflow. A private
+        segment can still overflow while other segments have room.
+        Paged decode fixes its layout and rejects this override.
+    max_num_banks : int, optional
+        Positive limit on independent K2 candidate segments per query
+        row. Globally pooled decode uses one bank. With one bank per
+        writer warp, a single KV split uses four banks and two splits
+        use eight. For automatic prefill, the host counts four banks per
+        scheduled piece and checks the busiest query tile (up to 16
+        banks). A smaller cap excludes tactics. It does not shrink the
+        selected layout's reserved storage.
+    """
+
+    max_samples: int | None = None
+    sample_rank_sigma: float | None = None
+    max_candidates: int | None = None
+    max_num_banks: int | None = None
+
+    @property
+    def _sample_limit(self):
+        if self.max_samples is None:
+            return None
+        return 1 << (self.max_samples.bit_length() - 1)
+
+    @property
+    def _key(self):
+        return (
+            self.max_samples,
+            self.sample_rank_sigma,
+            self.max_candidates,
+            self.max_num_banks,
+        )
+
+
+def _validate_spec(spec, top_k, *, paged=False):
+    if spec is None:
+        return None
+    if not isinstance(spec, ThrowawayTopKSpec):
+        raise TypeError("spec must be a ThrowawayTopKSpec or None")
+    if spec == ThrowawayTopKSpec():
+        return None
+    samples, sigma, capacity, banks = spec._key
+    if banks is not None and (type(banks) is not int or banks < 1):
+        raise ValueError("max_num_banks must be a positive integer")
+    minimum = 512 if paged else 128
+    if samples is not None and (
+        type(samples) is not int or not minimum <= samples <= 8192
+    ):
+        raise ValueError(f"max_samples must be an integer in [{minimum}, 8192]")
+    # Even a one-key row must fit the signed conversion before rank clamping.
+    max_mu = 8192 * max(1, top_k)
+    if sigma is not None and not (
+        type(sigma) in (float, int)
+        and sigma >= 2**-126
+        and sigma < (2**31 - max_mu - 256) / math.sqrt(max_mu)
+    ):
+        raise ValueError(
+            "sample_rank_sigma must be positive and fit the FP32 rank calculation"
+        )
+    if capacity is not None:
+        if paged:
+            raise ValueError("max_candidates is unsupported for paged decode")
+        if type(capacity) is not int or capacity < top_k:
+            raise ValueError("max_candidates must be an integer at least top_k")
+        # Four banks at minimum, with pair-aligned records in each bank.
+        if capacity % 8:
+            raise ValueError(
+                "max_candidates must be a multiple of 8 for aligned segments"
+            )
+    return spec
 
 
 class FP8MQATopKWrapper:
@@ -124,6 +227,10 @@ class FP8MQATopKWrapper:
         Model policy matching the head geometry, TopK and compression ratio.
     publish_candidate_blocks : bool
         Publish up to 2048 block IDs per query.
+    spec : ThrowawayTopKSpec, optional
+        Sampling and candidate storage controls for ``backend="primsts"``
+        with continuous FP8 keys. For example, ``ThrowawayTopKSpec(
+        max_samples=1024, sample_rank_sigma=6.0, max_candidates=16384)``.
     candidate_capacity : int
         Set to 2048 to consume a candidate block table, or zero to disable it.
     deterministic : bool
@@ -215,6 +322,7 @@ class FP8MQATopKWrapper:
         weights_dtype: torch.dtype = torch.float32,
         model_config: str | None = None,
         publish_candidate_blocks: bool = False,
+        spec: ThrowawayTopKSpec | None = None,
         candidate_capacity: int = 0,
         deterministic: bool = False,
         sort: bool = False,
@@ -236,6 +344,14 @@ class FP8MQATopKWrapper:
             raise TypeError("uniform_query_weight must be bool or None")
         if uniform_query_weight and backend != "primsts":
             raise ValueError("uniform_query_weight requires backend='primsts'")
+
+        spec = _validate_spec(spec, top_k)
+        if spec is not None and (
+            backend != "primsts" or candidate_capacity or publish_candidate_blocks
+        ):
+            raise ValueError(
+                "spec requires backend='primsts' with continuous token TopK"
+            )
 
         options = dict(
             max_context_length=max_context_length,
@@ -287,6 +403,8 @@ class FP8MQATopKWrapper:
             from ..experimental.attn_scores import _continuous_plan_factory
 
             options["uniform_query_weight"] = uniform_query_weight
+            if spec is not None:
+                options["spec"] = spec
             self._capacity_plan = _continuous_plan_factory(backend)(
                 **options, backend=backend
             )

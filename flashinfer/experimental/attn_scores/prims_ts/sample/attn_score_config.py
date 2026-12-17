@@ -50,6 +50,10 @@ def _sample_fields(cfg):
         for field in dataclasses.fields(cfg)
         if (field.name != "uniform_query_weight" or cfg.uniform_query_weight)
         and (field.name != "cluster_q" or cfg.cluster_q != 1)
+        and (
+            field.name not in ("sample_limit", "sample_rank_sigma")
+            or getattr(cfg, field.name) is not None
+        )
     }
 
 
@@ -101,14 +105,17 @@ def _sample_name_parts(prefix, tile, query, stages, threads, *suffix, extrema):
     return parts + ["ext"] if extrema else parts
 
 
-def decode_sample_capacity(max_keys, top_k):
+def decode_sample_capacity(max_keys, top_k, spec=None):
     """Size a decode row's sample plane from its key capacity and TopK.
 
-    The plane holds ceil(32 * max_keys / top_k) draws, clamped to [512, 8192]
-    and rounded up to a power of two so draw positions divide by shifts.
+    Round ceil(32 * max_keys / top_k) up to a power of two in [512, 8192]
+    and respect the optional per-window cap.
     """
     target = max(512, min(8192, (max_keys * 32 + top_k - 1) // top_k))
-    return 1 << (target - 1).bit_length()
+    capacity = 1 << (target - 1).bit_length()
+    if spec is not None and spec.max_samples is not None:
+        return min(capacity, spec._sample_limit)
+    return capacity
 
 
 def sample_proposal_token(proposal, parts=None, cluster_size=None):
@@ -212,6 +219,8 @@ class PrefillSampleConfig(PipelineSampleConfig):
     sample_extend_short: bool
     # Fixed draw count selected by the reference policy.
     sample_fixed: int
+    # Optional power-of-two ceiling on adaptive draws.
+    sample_limit: int | None = None
     # Persistent scorer CTA slots per SM.
     sample_occupancy_multiplier: int = 2
     # Storage type of sampled scores.
@@ -287,8 +296,6 @@ class PrefillSampleConfig(PipelineSampleConfig):
             raise TacticRejected(
                 "sample flags must match the reference query-tile geometry"
             )
-        if self.sample_common_domain and self.sample_rank_sigma != 0:
-            raise TacticRejected("rank margins require per-row sample domains")
         if any(
             value < 0 or value % self.tile_kv
             for value in (self.sample_fixed, self.sample_count_override)
@@ -405,8 +412,12 @@ class SampleConfigMaxCtas:
     pdl: bool = False
     # CTAs per cluster of the histogram proposal; None runs it unclustered.
     proposal_cluster_size: int | None = None
+    # Optional power-of-two ceiling on adaptive draws.
+    sample_limit: int | None = None
     # Bounds come from METADATA ("sep") or K1 computes them ("inline").
     sample_metadata: str = "sep"
+    # Explicit proposal margin, independent of the scorer schedule.
+    sample_rank_sigma: float | None = None
     # Scorer CTAs (grid slots) that partition the sample plane.
     score_slots: int
     # Selected keys per query row.
@@ -748,8 +759,12 @@ class DecodeSampleConfig(PipelineSampleConfig):
     sample_metadata: str = "inline"
     # Query rows per request.
     sample_next_n: int = 1
+    # Optional power-of-two ceiling on adaptive draws.
+    sample_limit: int | None = None
     # Threshold proposal implementation name.
     sample_proposal_name: str = "serial"
+    # Explicit proposal margin, independent of the scorer schedule.
+    sample_rank_sigma: float | None = None
     # Emit the sample plane for a separate proposal kernel.
     sample_separate_proposal: bool = False
     # Selected keys per logical query row.

@@ -526,7 +526,13 @@ def _with_one_wave(shape, base, max_tile_q):
 
 
 def table_decode_offers(
-    shape, *, num_pages, limits=None, compression_ratio=None, alternates=False
+    shape,
+    *,
+    num_pages,
+    limits=None,
+    compression_ratio=None,
+    alternates=False,
+    spec=None,
 ):
     base = _decode_base_shortlist(shape)
     if not base:
@@ -542,7 +548,7 @@ def table_decode_offers(
     for index, tactic in enumerate(choices):
         try:
             offer, plan = bind_decode_cell_tactic(shape, tactic, incumbent, **options)
-            resolve_shape_decode(shape, plan, num_pages=num_pages)
+            resolve_shape_decode(shape, plan, num_pages=num_pages, spec=spec)
         except TacticRejected:
             # The first tactic that binds this shape serves it.
             continue
@@ -555,6 +561,8 @@ def table_decode_offers(
             return
         found.add(offer)
     if not found:
+        if spec is not None and spec.max_num_banks is not None:
+            raise TacticRejected("no decode tactic binds this shape with max_num_banks")
         raise TacticRejected("no shortlist tactic binds this decode shape")
 
 
@@ -605,7 +613,9 @@ class ResolvedDecodePlan:
         )
 
 
-def resolve_bound_decode(plan, sampler, *, rows, next_n, keys, arch, num_pages):
+def resolve_bound_decode(
+    plan, sampler, *, rows, next_n, keys, arch, num_pages, spec=None
+):
     """Bind K2, METADATA and K1 for a bound decode plan.
 
     The workspace and every CPU caller (offer filters, tuner previews and the
@@ -623,11 +633,19 @@ def resolve_bound_decode(plan, sampler, *, rows, next_n, keys, arch, num_pages):
     from .sample.attn_score_config import decode_sample_capacity
 
     k2 = plan.kernel.cfg
+    if (
+        spec is not None
+        and spec.max_num_banks is not None
+        and k2.num_count_segments > spec.max_num_banks
+    ):
+        raise TacticRejected("decode candidate segments exceed max_num_banks")
     metadata = decode_metadata_plan(plan, k2, sampler, next_n=next_n, max_keys=keys)
     if sampler is None or sampler.backend != "primsts":
+        if spec is not None:
+            raise TacticRejected("spec requires a PrimsTS decode sampler")
         return ResolvedDecodePlan(plan=plan, k2=k2, sampler=None, metadata=metadata)
     cfg, num_sms = plan.kernel.cfg, plan.kernel.num_sms
-    capacity = decode_sample_capacity(keys, plan.top_k)
+    capacity = decode_sample_capacity(keys, plan.top_k, spec)
     tactic = sampler_binding._co_resident_reference_proposal(
         sampler, capacity, plan.kernel, rows=rows, next_n=next_n, num_sms=num_sms
     )
@@ -648,6 +666,8 @@ def resolve_bound_decode(plan, sampler, *, rows, next_n, keys, arch, num_pages):
         balanced=plan.dispatch.balanced_kv or cfg.cta_shards is not None,
         num_pages=num_pages,
         inline_metadata=metadata.sampler_inline,
+        sample_limit=spec._sample_limit if spec is not None else None,
+        sample_rank_sigma=spec.sample_rank_sigma if spec is not None else None,
     )
     if (
         cfg.uniform_query_weight
@@ -683,11 +703,13 @@ def resolve_bound_decode(plan, sampler, *, rows, next_n, keys, arch, num_pages):
     )
 
 
-def resolve_shape_decode(shape, plan, *, num_pages):
+def resolve_shape_decode(shape, plan, *, num_pages, spec=None):
     """Resolve a bound plan at a benchmark or envelope shape."""
     arch = AttnScoreArchitectures.targets[shape.arch]
     size = dict(rows=shape.rows, next_n=shape.next_n, keys=shape.keys, arch=arch)
-    return resolve_bound_decode(plan, plan.sampler, num_pages=num_pages, **size)
+    return resolve_bound_decode(
+        plan, plan.sampler, num_pages=num_pages, spec=spec, **size
+    )
 
 
 def resolve_decode_plan(shape, record, incumbent, *, num_pages):
@@ -1076,7 +1098,10 @@ def _prefill_table(
     return tactics, bind
 
 
-def table_prefill_choices(arch, *, indices=None, sampler_identity=None, **options):
+def table_prefill_choices(
+    arch, *, indices=None, sampler_identity=None, spec=None, **options
+):
+    max_num_banks = spec.max_num_banks if spec is not None else None
     tactics, bind = _prefill_table(arch, **options)
     if not tactics:
         return {}
@@ -1086,6 +1111,8 @@ def table_prefill_choices(arch, *, indices=None, sampler_identity=None, **option
             continue
         try:
             choice, cfg = bind(index)
+            if not prefill_binding.fits_bank_limit(cfg, max_num_banks):
+                continue
             sampler = choice.sampler
             if sampler_identity is not None:
                 sampler = sampler_identity(sampler)
@@ -1102,6 +1129,14 @@ def table_prefill_choices(arch, *, indices=None, sampler_identity=None, **option
         )
         choices.setdefault(identity, (choice, (index, cfg)))
     if not choices and indices is None:
+        # A layout cap can rule out every table entry. The wrapper has
+        # already bound a compatible incumbent, so keep it without tuning.
+        if (
+            options.get("incumbent") is not None
+            and spec is not None
+            and (max_num_banks is not None or spec.max_candidates is not None)
+        ):
+            return {}
         raise TacticRejected("no shortlist tactic binds this prefill shape")
     return dict(choices.values())
 

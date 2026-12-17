@@ -60,7 +60,6 @@ from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.sample_p
 )
 from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.selection import (
     key_score,
-    runtime_samples,
     score_key,
 )
 from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.subset_barrier import (
@@ -88,6 +87,7 @@ from ..attn_score_utils import smem_tensor
 from ..gmem_meta_resources import (
     decode_row_end,
     decode_sample_bounds,
+    decode_draw_budget,
     decode_sample_count,
 )
 from .attn_score_config import (
@@ -456,10 +456,12 @@ class DecodeSamplerMaxCtas:
                 thresholds[row] = cutlass.Float32(float("-inf"))
                 upper[row, 258] = cutlass.Float32(float("nan"))
         else:
-            samples = min(
-                runtime_samples(width, self.cfg.top_k), cutlass.Int32(values.shape[1])
+            samples = decode_draw_budget(
+                width, self.cfg.top_k, values.shape[1], self.cfg.sample_limit
             )
-            rank = proposal_rank(width, samples, self.cfg.top_k, 6.0)
+            rank = proposal_rank(
+                width, samples, self.cfg.top_k, 6.0, self.cfg.sample_rank_sigma
+            )
             run_row_proposal(
                 SmemProposalResource(
                     name="proposal",
@@ -509,8 +511,14 @@ class DecodeSamplerMaxCtas:
             width = hi - lo
             shortest, longest = min(shortest, width), max(longest, width)
         same_draw_count = (
-            min(runtime_samples(shortest, self.cfg.top_k), capacity) == samples
-        ) & (min(runtime_samples(longest, self.cfg.top_k), capacity) == samples)
+            decode_draw_budget(
+                shortest, self.cfg.top_k, capacity, self.cfg.sample_limit
+            )
+            == samples
+        ) & (
+            decode_draw_budget(longest, self.cfg.top_k, capacity, self.cfg.sample_limit)
+            == samples
+        )
         if (end - start <= samples) | (shortest <= 0) | ~same_draw_count:
             upper = lower
         return lower, upper
@@ -527,13 +535,14 @@ class DecodeSamplerMaxCtas:
             bound_row = row + self.next_n - 1
         start, end = decode_sample_bounds(starts, ends, bound_row, self.next_n)
         width = end - start
-        samples = min(
-            runtime_samples(width, self.cfg.top_k),
-            cutlass.Int32(values.shape[1]),
+        samples = decode_draw_budget(
+            width, self.cfg.top_k, values.shape[1], self.cfg.sample_limit
         )
+        tiles = samples // self.tile[0]
+        if cutlass.const_expr(self.cfg.sample_limit is not None):
+            tiles = (samples + self.tile[0] - 1) // self.tile[0]
         if cutlass.const_expr(len(span) == 2):
             part, parts = span
-            tiles = samples // self.tile[0]
             if cutlass.const_expr(self.cfg.request_aligned):
                 if width <= samples:
                     tiles = (max(0, width) + self.tile[0] - 1) // self.tile[0]
@@ -546,7 +555,7 @@ class DecodeSamplerMaxCtas:
             )
             tile_end = cutlass.Int32(
                 min(
-                    samples // self.tile[0],
+                    tiles,
                     finish - cutlass.Int64(row) * capacity_tiles,
                 )
             )
@@ -966,6 +975,7 @@ class DecodeSamplerMaxCtas:
             rows=(first_row, row_count, span),
             single_row_span=single_row_span,
             top_k=self.cfg.top_k,
+            sample_limit=self.cfg.sample_limit,
         )
         # One task manager runs the CTA's rows: the gather warps and the MMA
         # warp each loop over them and meet at the same per-row barriers.
@@ -1128,6 +1138,8 @@ def resolve_max_ctas_sample_scorer(
     pdl=False,
     inline_metadata=False,
     uniform_query_weight=False,
+    sample_limit=None,
+    sample_rank_sigma=None,
 ):
     validate_max_ctas_tactic(tactic)
     _validate_sample_plane(capacity, "max_ctas")
@@ -1221,6 +1233,8 @@ def resolve_max_ctas_sample_scorer(
         ),
         pdl=pdl,
         sample_metadata="inline" if inline_metadata else "sep",
+        sample_limit=sample_limit,
+        sample_rank_sigma=sample_rank_sigma,
         proposal_cluster_size=tactic.proposal_cluster_size,
         **extra,
     )
@@ -1234,7 +1248,13 @@ def _sample_extrema(values):
     )
 
 
-def _compile_decode_proposal(proposal, arguments, compile_stage):
+def _compile_decode_proposal(proposal, arguments, compile_stage, cfg):
+    # Bound methods (with_extrema) share the proposal owner's cache identity.
+    owner = getattr(proposal, "__self__", proposal)
+    if cfg.sample_rank_sigma is not None:
+        owner.sample_rank_sigma = cfg.sample_rank_sigma
+    if cfg.sample_limit is not None:
+        owner.sample_limit = cfg.sample_limit
     return compile_stage(
         proposal,
         arguments,
@@ -1316,7 +1336,10 @@ def compile_max_ctas_sampler(
     if separate:
         runner.score = score
         runner.proposal = _compile_decode_proposal(
-            proposal, runner.proposal_arguments(args), compile_stage
+            proposal,
+            runner.proposal_arguments(args),
+            compile_stage,
+            cfg,
         )
     else:
         runner = score
@@ -1343,7 +1366,20 @@ def _proposal_histogram_range(minimum, maximum):
     return low, high, scale, shift
 
 
-class ParallelSampleProposal:
+class _ProposalMargin:
+    sample_rank_sigma = None
+    sample_limit = None
+
+    @property
+    def _margin_suffix(self):
+        settings = (self.sample_rank_sigma, self.sample_limit)
+        if settings == (None, None):
+            return ""
+        digest = hashlib.sha256(str(settings).encode()).hexdigest()
+        return f"_s{digest[:16]}"
+
+
+class ParallelSampleProposal(_ProposalMargin):
     """Each partial CTA reads the common range and owns disjoint sample indices.
 
     An ordered merge launch reads the completed partial histograms.
@@ -1494,9 +1530,8 @@ class ParallelSampleProposal:
     def build_histogram(self, starts, ends, values, extrema, tid, part, row, hist):
         samples = cutlass.Int32(0)
         if ends[row] > starts[row]:
-            samples = min(
-                runtime_samples(ends[row] - starts[row], self.top_k),
-                cutlass.Int32(values.shape[1]),
+            samples = decode_draw_budget(
+                ends[row] - starts[row], self.top_k, values.shape[1], self.sample_limit
             )
         minimum = cutlass.Uint32(0xFFFFFFFF)
         maximum = cutlass.Uint32(0)
@@ -1614,10 +1649,10 @@ class ParallelSampleProposal:
         audit_bins=None,
     ):
         width = ends[row] - starts[row]
-        samples = min(
-            runtime_samples(width, self.top_k), cutlass.Int32(values.shape[1])
+        samples = decode_draw_budget(
+            width, self.top_k, values.shape[1], self.sample_limit
         )
-        rank = proposal_rank(width, samples, self.top_k, 6.0)
+        rank = proposal_rank(width, samples, self.top_k, 6.0, self.sample_rank_sigma)
         high_rank = cutlass.Int32(1)
         if cutlass.const_expr(audit_bins is not None):
             if width <= 0:
@@ -1788,7 +1823,7 @@ class WideReferenceProposal(ParallelSampleProposal):
         self.score_vectors = rounds
 
     def __repr__(self):
-        return f"wide_p{self.parts}_t{self.threads}_k{self.top_k}_v{self.score_vectors}"
+        return f"wide_p{self.parts}_t{self.threads}_k{self.top_k}_v{self.score_vectors}{self._margin_suffix}"
 
     @cute.jit
     def __call__(self, starts, ends, values, upper, thresholds, cursors, stream):
@@ -1823,8 +1858,12 @@ class WideReferenceProposal(ParallelSampleProposal):
                 thresholds[row] = cutlass.Float32(float("-inf"))
                 upper[row, 258] = cutlass.Float32(float("nan"))
         else:
-            samples = min(runtime_samples(width, self.top_k), Int32(values.shape[1]))
-            rank = proposal_rank(width, samples, self.top_k, 6.0)
+            samples = decode_draw_budget(
+                width, self.top_k, values.shape[1], self.sample_limit
+            )
+            rank = proposal_rank(
+                width, samples, self.top_k, 6.0, self.sample_rank_sigma
+            )
             run_row_proposal(
                 SmemProposalResource(
                     name="wide_proposal",
@@ -2213,7 +2252,7 @@ def sample_work_item_length(tactic, *, stage_draws, stage_unroll):
 _STANDALONE_PROPOSAL_BARRIER = 1
 
 
-class StandaloneSampleProposal:
+class StandaloneSampleProposal(_ProposalMargin):
     """One row CTA consumes the score plane after the scorer's dependency edge."""
 
     def __init__(self, *, top_k):
@@ -2221,7 +2260,7 @@ class StandaloneSampleProposal:
 
     def __repr__(self):
         # CuTe includes the callable representation in its compiled symbol.
-        return f"standalone_k{self.top_k}"
+        return f"standalone_k{self.top_k}{self._margin_suffix}"
 
     @cute.jit
     def __call__(
@@ -2261,8 +2300,12 @@ class StandaloneSampleProposal:
                 thresholds[row] = Float32(float("-inf"))
                 upper[row, _SAMPLE_UPPER_HIGH_INDEX] = Float32(float("nan"))
         else:
-            samples = decode_sample_count(width, self.top_k, values.shape[1])
-            rank = proposal_rank(width, samples, self.top_k, 6.0)
+            samples = decode_sample_count(
+                width, self.top_k, values.shape[1], self.sample_limit
+            )
+            rank = proposal_rank(
+                width, samples, self.top_k, 6.0, self.sample_rank_sigma
+            )
             run_row_proposal(
                 SmemProposalResource(
                     name="proposal",

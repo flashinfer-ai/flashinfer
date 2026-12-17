@@ -114,6 +114,40 @@ def test_eager_matches_reference(backend, heads, rows, tokens, top_k, ratio):
     check_result(wrapper, indices, case, top_k)
 
 
+def test_throwaway_topk_spec():
+    from flashinfer import ThrowawayTopKSpec
+
+    case = serving_case(17)
+    for invalid in (
+        dict(max_candidates=256),
+        dict(max_candidates=513),
+        dict(sample_rank_sigma=-1.0),
+        dict(max_samples=127),
+        dict(max_samples=8193),
+        dict(max_num_banks=0),
+    ):
+        with pytest.raises(ValueError, match=next(iter(invalid))):
+            make_wrapper("primsts", case, spec=ThrowawayTopKSpec(**invalid))
+
+    with pytest.raises(ValueError, match="max_num_banks"):
+        limited = make_wrapper(
+            "primsts", case, deterministic=True, spec=ThrowawayTopKSpec(max_num_banks=3)
+        )
+        run_eager(limited, case)
+    single = make_wrapper("primsts", case, spec=ThrowawayTopKSpec(max_num_banks=4))
+    check_result(single, run_eager(single, case), case)
+
+    spec = ThrowawayTopKSpec(
+        max_samples=4096, sample_rank_sigma=6.0, max_candidates=8192
+    )
+    wrapper = make_wrapper("primsts", case, spec=spec)
+    check_result(wrapper, run_eager(wrapper, case), case)
+    graph, indices = capture_prefill(wrapper, case)
+    indices.fill_(-1)
+    graph.replay()
+    check_result(wrapper, indices, case)
+
+
 def test_fast_relu_mask_matches_mask_off_on_edge_inputs():
     """Compare public TopK output bits on NaN and subnormal-half inputs."""
     from flashinfer.experimental.attn_scores.prims_ts import AttnScoreTactic, use_tactic

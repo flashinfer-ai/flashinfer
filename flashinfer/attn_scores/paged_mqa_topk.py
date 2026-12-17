@@ -15,6 +15,7 @@ from typing import Literal
 import torch
 
 from ..api_logging import flashinfer_experimental_api
+from .mqa_topk import ThrowawayTopKSpec, _validate_spec
 
 
 class FP8PagedMQATopKWrapper:
@@ -97,6 +98,7 @@ class FP8PagedMQATopKWrapper:
         logits_dtype: torch.dtype = torch.float32,
         weights_dtype: torch.dtype = torch.float32,
         model_config: str | None = None,
+        spec: ThrowawayTopKSpec | None = None,
         page_size: int = 64,
         deterministic: bool = False,
         sort: bool = False,
@@ -140,6 +142,10 @@ class FP8PagedMQATopKWrapper:
             Maximum number of requests B per plan, from 1 to 256.
         device : torch.device or str
             CUDA device with compute capability 10.x.
+        spec : ThrowawayTopKSpec, optional
+            Limit sampled keys or K2 banks, or override the proposal margin.
+            Paged decode rejects ``max_candidates`` because dispatch fixes
+            its storage.
         page_size : int, optional
             Compressed keys per page: 32, 64 or 128. Default is 64.
         top_k : int, optional
@@ -195,6 +201,7 @@ class FP8PagedMQATopKWrapper:
                 raise TypeError(f"{name} must be a bool")
         from ..experimental.attn_scores.paged_decode import PagedSelectiveTopK
 
+        spec = _validate_spec(spec, top_k, paged=True)
         self._strategy = strategy
         self._impl = PagedSelectiveTopK(
             max_context_length=max_context_length,
@@ -212,6 +219,7 @@ class FP8PagedMQATopKWrapper:
             logits_dtype=logits_dtype,
             weights_dtype=weights_dtype,
             model_config=model_config,
+            spec=spec,
             page_size=page_size,
             deterministic=deterministic,
             sort=sort,

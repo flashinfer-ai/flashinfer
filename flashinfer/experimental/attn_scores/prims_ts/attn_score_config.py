@@ -136,6 +136,9 @@ class AttnScoreArchitectures:
 def score_config_dict(config):
     """Serialize the score policy, keeping the existing weighted cache keys."""
     values = asdict(config)
+    for name in ("sample_limit", "sample_rank_sigma"):
+        if values.get(name) is None:
+            values.pop(name, None)
     if values.get("uniform_query_weight") is False:
         del values["uniform_query_weight"]
     return values
