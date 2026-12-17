@@ -770,7 +770,8 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void SamplingFromLog
   for (uint32_t i = 0; i < ceil_div(d, BLOCK_THREADS * VEC_SIZE); ++i) {
     logits_vec.fill(-cuda::std::numeric_limits<DType>::infinity());
     if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
-      logits_vec.cast_load(logits + size_t(row_idx) * d + i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
+      logits_vec.cast_load(logits + size_t(row_idx) * d + i * BLOCK_THREADS * VEC_SIZE +
+                           tx * VEC_SIZE);
     }
 
     vec_t<DType, VEC_SIZE> gumbel_noise = GenerateGumbelNoise<DType, VEC_SIZE>(
@@ -840,7 +841,8 @@ __device__ __forceinline__ void SampleFromProbTiles(DType* probs, IdType* output
     } else {
       probs_vec.fill(0);
       if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
-        probs_vec.cast_load(probs + size_t(row_idx) * d + i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
+        probs_vec.cast_load(probs + size_t(row_idx) * d + i * BLOCK_THREADS * VEC_SIZE +
+                            tx * VEC_SIZE);
       }
     }
 
@@ -2001,8 +2003,7 @@ cudaError_t SamplingFromProb(T* probs, IdType* output, bool* valid, IdType* indi
                              uint64_t offset_val, cudaStream_t stream = 0, uint32_t seed_stride = 0,
                              uint32_t offset_stride = 0) {
   const uint32_t vec_size = std::gcd(16 / sizeof(T), d);
-  const uint32_t aligned_vec_size =
-      (uintptr_t(probs) % (vec_size * sizeof(T)) == 0) ? vec_size : 1;
+  const uint32_t aligned_vec_size = (uintptr_t(probs) % (vec_size * sizeof(T)) == 0) ? vec_size : 1;
 
   auto compute_capacity = GetCudaComputeCapability();
 #if CUDART_VERSION >= 12080
@@ -2325,7 +2326,8 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void TopPRenormProbK
     for (uint32_t i = 0; i < ceil_div(d, BLOCK_THREADS * VEC_SIZE); ++i) {
       probs_vec.fill(0);
       if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
-        probs_vec.cast_load(probs + size_t(row_idx) * d + i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
+        probs_vec.cast_load(probs + size_t(row_idx) * d + i * BLOCK_THREADS * VEC_SIZE +
+                            tx * VEC_SIZE);
       }
 
       float probs_gt_pivot_0[VEC_SIZE], probs_gt_pivot_1[VEC_SIZE];
@@ -2390,7 +2392,8 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void TopPRenormProbK
   for (uint32_t i = 0; i < ceil_div(d, BLOCK_THREADS * VEC_SIZE); ++i) {
     probs_vec.fill(0);
     if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
-      probs_vec.cast_load(probs + size_t(row_idx) * d + i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
+      probs_vec.cast_load(probs + size_t(row_idx) * d + i * BLOCK_THREADS * VEC_SIZE +
+                          tx * VEC_SIZE);
     }
 #pragma unroll
     for (uint32_t j = 0; j < VEC_SIZE; ++j) {
