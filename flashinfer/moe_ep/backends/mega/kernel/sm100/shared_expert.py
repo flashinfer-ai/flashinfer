@@ -1,10 +1,13 @@
-"""Prepared weights for the Blackwell MXFP8 shared expert."""
+"""Shared-expert configuration, weight ownership and input staging for Blackwell."""
 
 from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+from flashinfer.moe_ep.backends.mega.kernel.shared_expert import (
+    stage_shared_inputs as _stage_shared_inputs,
+)
 from flashinfer.moe_ep.config import FinalizeMode, Sm100SharedExpertConfig
 from flashinfer.moe_ep.core.validation.common import MoEEpConfigError
 from flashinfer.moe_ep.weights import MoEWeightPack, PrequantizedMoEWeights
@@ -103,3 +106,37 @@ def prepare_shared_weights(config, source, routed, fleet):
             raise MoEEpConfigError("shared weights must match the routed hidden size")
         prepared = preprocess_block_scaled_weights(pack.w13, pack.w2, **options)
     return Sm100SharedExpertWeights(routed, prepared)
+
+
+def bind_shared_weights(workspace, weights):
+    pair = weights.shared if isinstance(weights, Sm100SharedExpertWeights) else None
+    if (
+        pair is None
+        and getattr(getattr(workspace, "config", None), "shared_expert", None) is None
+    ):
+        return
+    workspace.bind_shared_weights(pair)
+
+
+def stage_shared_inputs(tensors, workspace, *, quantize_input):
+    if workspace.config.shared_expert is None:
+        return
+    # The fused shared FFN reads whole token tiles up to the live rows, so
+    # only those rows of the capacity-sized buffers are staged.
+    staged_rows = workspace.shared_staging_rows(tensors.num_tokens)
+    if staged_rows:
+        from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources.kernel_helpers import (
+            quantize_mxfp8_block32,
+            swizzled_flat_sf_size,
+            to_blocked,
+        )
+
+        _stage_shared_inputs(
+            tensors,
+            workspace,
+            quantize_input=quantize_input,
+            quantize=quantize_mxfp8_block32,
+            block_scales=to_blocked,
+            staged_rows=staged_rows,
+            blocked_scale_size=swizzled_flat_sf_size,
+        )

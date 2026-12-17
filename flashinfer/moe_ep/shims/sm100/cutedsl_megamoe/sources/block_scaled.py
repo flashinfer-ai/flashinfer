@@ -1080,6 +1080,10 @@ class BlockScaledSymmBuffer:
     def staged_tokens(self) -> Optional[int]:
         return self._staged_tokens
 
+    @property
+    def _bounds_shared_rows(self) -> bool:
+        return getattr(self.kernel, "supports_shared_execution_rows", False)
+
     def shared_staging_rows(self, num_tokens: int) -> int:
         """Leading rows of the shared input buffers that a launch on ``num_tokens`` rows reads.
 
@@ -1088,7 +1092,7 @@ class BlockScaledSymmBuffer:
         extent valid when tuning replaces the kernel after the inputs are staged.
         """
         capacity = self.shared_x.shape[0]
-        if not getattr(self.kernel, "supports_shared_execution_rows", False):
+        if not self._bounds_shared_rows:
             return capacity
         tile_rows = max(256, self.config.resolved_mma_tiler_mnk[1])
         return min(capacity, -(-int(num_tokens) // tile_rows) * tile_rows)
@@ -1130,7 +1134,7 @@ class BlockScaledSymmBuffer:
             shared_fc2_weight_sf=_to_cute(fc2[1]),
             shared_output=_to_cute(self.shared_output, assumed_align=32),
         )
-        if getattr(self.kernel, "supports_shared_execution_rows", False):
+        if self._bounds_shared_rows:
             from cutlass import Int32
 
             # Replaced with the staged row count at every launch.

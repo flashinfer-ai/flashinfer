@@ -21,13 +21,15 @@ from .....core.validation.common import (
     validate_mega_fleet_params,
 )
 from .....weights import PrequantizedMoEWeights
-from ..shared_expert import stage_shared_inputs, validate_shared_inputs
+from ..shared_expert import validate_shared_inputs
 from ..weight_validation import check_transformed_mega_weights_structure
 from .genphase_config import GenphaseConfigMixin
 from .shared_expert import (
     Sm100SharedExpertWeights,
+    bind_shared_weights,
     prepare_shared_weights,
     split_shared_weights,
+    stage_shared_inputs,
 )
 
 from .common.activation_batch_invariant import batch_invariant_numerical_metadata
@@ -880,26 +882,7 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
             )
 
             note_staged_tokens(workspace.topk_idx, n)
-        if self._config.shared_expert is not None:
-            from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources.kernel_helpers import (
-                quantize_mxfp8_block32,
-                swizzled_flat_sf_size,
-                to_blocked,
-            )
-
-            # The fused shared FFN reads whole token tiles up to the live rows,
-            # so only those rows of the capacity-sized buffers are staged.
-            staged_rows = workspace.shared_staging_rows(n)
-            if staged_rows:
-                stage_shared_inputs(
-                    t,
-                    workspace,
-                    quantize_input=quantize_input,
-                    quantize=quantize_mxfp8_block32,
-                    block_scales=to_blocked,
-                    staged_rows=staged_rows,
-                    blocked_scale_size=swizzled_flat_sf_size,
-                )
+        stage_shared_inputs(t, workspace, quantize_input=quantize_input)
         workspace.note_staged_tokens(n)
         if (
             self.supports_unfinalized_output
@@ -957,8 +940,7 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
 
         from .automatic import prepare_auto_configuration
 
-        if self._config.shared_expert is not None:
-            workspace.bind_shared_weights(transformed_weights.shared)
+        bind_shared_weights(workspace, transformed_weights)
         if self._config.knobs == "auto":
             prepare_auto_configuration(
                 self, workspace, transformed_weights, output, workspace.staged_tokens()
