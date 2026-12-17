@@ -1061,17 +1061,18 @@ it. Workspaces in a `create_workspace_group()` share scratch and keep their
 own shared input and output buffers.
 
 Fusion is opt-in and requires one NVLink domain, default SwiGLU constants,
-separate BF16 reduction, and 128-aligned hidden and shared intermediate
-dimensions. Standard inference returns tokens through the epilogue warps and
-otherwise accepts the routed-only launches, including N256 tiles and 4x1
-clusters with a 2x1 fallback, so its tuning candidates are the routed-only
-ones. GenPhase requires uniform clusters and keeps its 1024-row capacity limit
-and grouped or phase-interleave schedules. Both variants stage the shared
-input, run the shared FFN and run the top-k reduce on the rows of the launch
-only, so a workspace with more capacity than live rows does not pay for the
-unused rows. Shared input rows past the live rows rounded up to 256 and output
-rows past the live rows keep their previous contents; a CUDA graph keeps the
-row count it was captured with.
+non-batch-invariant execution, separate BF16 reduction, `finalize_mode=AUTO`
+or `DEFAULT`, no `num_valid_tokens_tensor`, and 128-aligned hidden and shared
+intermediate dimensions. Standard inference returns tokens through the
+epilogue warps and otherwise accepts the routed-only launches, including N256
+tiles and 4x1 clusters with a 2x1 fallback, so its tuning candidates are the
+routed-only ones. GenPhase requires uniform clusters and keeps its 1024-row
+capacity limit and grouped or phase-interleave schedules. Both variants run
+the shared FFN and the top-k reduce on the rows of the launch only and stage
+the shared input for those rows rounded up to 256, so a workspace with more
+capacity does not pay for the rows beyond that. Shared input rows past the
+live rows rounded up to 256 and output rows past the live rows keep their
+previous contents; a CUDA graph keeps the row count it was captured with.
 
 ## Sharing scratch between MegaMoE workspaces
 
