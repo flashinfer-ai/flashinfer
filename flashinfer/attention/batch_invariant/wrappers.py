@@ -1094,6 +1094,7 @@ class BatchInvariantAttention:
         for name, t in (
             ("qo_indptr", qo_indptr),
             ("kv_indptr", kv_indptr),
+            ("kv_indptr_host", kv_indptr_host),
             ("kv_indices", kv_indices),
             ("kv_last_page_len", kv_last_page_len),
         ):
@@ -1103,6 +1104,12 @@ class BatchInvariantAttention:
                     f"{name} of shape {tuple(t.shape)}",
                     "one-dimensional page-table metadata",
                 )
+        if kv_indptr_host is not None and kv_indptr_host.numel() != kv_indptr.numel():
+            raise unsupported(
+                CLASS,
+                f"kv_indptr_host of {kv_indptr_host.numel()} entries with a kv_indptr of {kv_indptr.numel()}",
+                "a host kv_indptr override of kv_indptr's length",
+            )
         kv_indptr_host = (
             (kv_indptr if kv_indptr_host is None else kv_indptr_host)
             .to("cpu", non_blocking=False)
