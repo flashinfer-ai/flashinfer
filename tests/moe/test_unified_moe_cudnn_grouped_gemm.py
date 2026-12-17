@@ -1125,7 +1125,16 @@ def test_cudnn_layer_winner_follows_the_engine_exclusion(key, monkeypatch):
         # its two calls.
         built.cache_clear()
         layer = _layer(case)
+        selections = []
+        preferred = layer._preferred_winner
+
+        def count_selection(*args, **kwargs):
+            selections.append(True)
+            return preferred(*args, **kwargs)
+
+        monkeypatch.setattr(layer, "_preferred_winner", count_selection)
         before, _ = run(layer, may_skip=True)
+        selected_before = len(selections)
         monkeypatch.setenv(core._CUDNN_BAD_ENGINES_ENV, "1")
         # The second run may skip only where a graph offers nothing but listed
         # engines (counted here); with a removable plan it must run.
@@ -1134,6 +1143,9 @@ def test_cudnn_layer_winner_follows_the_engine_exclusion(key, monkeypatch):
             may_skip=not removable
             and any(all(any(e in n for e in listed) for n in m) for m in offered),
         )
+        selected_after = len(selections) - selected_before
+        run(layer, may_skip=False)
+        selected_again = len(selections) - selected_before - selected_after
     finally:
         built.cache_clear()
     # The changed exclusion built new graphs instead of reusing the warm ones.
@@ -1148,6 +1160,8 @@ def test_cudnn_layer_winner_follows_the_engine_exclusion(key, monkeypatch):
                 not any(e in n for e in (*listed, engine)) for n in names
             )
     assert len(layer._winners) == 2
+    # The override made the layer select again; a repeat call reused that winner.
+    assert selected_before == 1 and selected_after == 1 and selected_again == 0
 
 
 def _autotune_and_graph(runner, case: _Case, *, cache_name: str):

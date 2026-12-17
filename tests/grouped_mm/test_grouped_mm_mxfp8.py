@@ -567,7 +567,15 @@ class TestGroupedMmMxfp8:
             )
             return grouped_mm_mxfp8(a_mxfp8, b_mxfp8, a_scale, b_scale, m_indptr)
 
-        assert torch.equal(run(200), run(cum_m))
+        full = run(cum_m)
+        assert torch.equal(run(200), full)
+        # Rows 200 to cum_m are the last expert's, as a reference over all rows says.
+        m_full = torch.tensor(starts + [cum_m], dtype=torch.int32, device="cuda")
+        ref = ref_grouped_mm(a_bf16, b_bf16, m_full, out_dtype=torch.bfloat16)
+        cos_sim = F.cosine_similarity(
+            full[200:].float().flatten(), ref[200:].float().flatten(), dim=0
+        )
+        assert cos_sim > self.MIN_SEGMENT_COS_SIM
 
     @requires_cudnn_moe_block_scale
     def test_scales_of_the_wrong_size_are_refused(self):
