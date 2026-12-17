@@ -105,7 +105,7 @@ class DecodeShape(BindingShape):
                 raise TacticRejected(f"decode shortlist {field.name} must be positive")
         if self.rows % self.next_n:
             raise TacticRejected("decode shortlist rows must fit the request layout")
-        AttnScoreBindingEnvelope.validate_context(self.keys)
+        AttnScoreBindingEnvelope.validate_context(self.keys, decode=True)
         pages = (self.keys + self.page_size - 1) // self.page_size
         if page_table_extent is not None and (
             type(page_table_extent) is not int or page_table_extent < pages

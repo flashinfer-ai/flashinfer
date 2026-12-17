@@ -214,7 +214,7 @@ class PagedSelectiveTopK:
             AttnScoreBindingEnvelope,
         )
 
-        AttnScoreBindingEnvelope.validate_context(self._max_keys)
+        AttnScoreBindingEnvelope.validate_context(self._max_keys, decode=True)
         if max_batch_size > AttnScoreBindingEnvelope.decode_batch:
             raise ValueError(
                 f"PrimsTS paged shortlist supports at most {AttnScoreBindingEnvelope.decode_batch} requests"

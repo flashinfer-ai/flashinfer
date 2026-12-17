@@ -2136,20 +2136,24 @@ class AttnScoreBindingEnvelope:
 
     context_buckets = (2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144)
     decode_batch = 256
+    decode_keys = 1 << 20
     decode_query_rows = 8
     prefill_query_rows = 8192
 
     @classmethod
     def validate_context(
-        cls, keys: int, *, prefill_heads=None, top_k=None, math_mode=None
+        cls, keys: int, *, decode=False, prefill_heads=None, top_k=None, math_mode=None
     ) -> None:
-        limit = cls.context_buckets[-1]
-        if (
+        if decode:
+            limit = cls.decode_keys
+        elif (
             prefill_heads in (4, 8)
             and top_k == 512
             and math_mode in (None, "relu_fast")
         ):
             limit = 512 * 1024
+        else:
+            limit = cls.context_buckets[-1]
         if not 1 <= keys <= limit:
             raise TacticRejected(
                 f"PrimsTS shortlist supports 1 to {limit} compressed keys"

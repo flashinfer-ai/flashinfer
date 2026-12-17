@@ -166,6 +166,7 @@ def serving_key(
     try:
         bound.validate_context(
             max_keys,
+            decode=not prefill,
             prefill_heads=num_heads if prefill else None,
             top_k=top_k,
             math_mode=math_mode,

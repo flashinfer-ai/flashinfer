@@ -547,7 +547,7 @@ def test_constructor_accepts_prefill_keywords():
     ("capacity", "message"),
     [
         ({"max_batch_size": 257}, "at most 256 requests"),
-        ({"max_context_length": 262145 * 4}, "262144 compressed keys"),
+        ({"max_context_length": 1048577 * 4}, "1048576 compressed keys"),
     ],
 )
 def test_decode_constructor_enforces_the_serving_envelope(capacity, message):
@@ -555,7 +555,7 @@ def test_decode_constructor_enforces_the_serving_envelope(capacity, message):
 
     options = dict(
         num_heads=8,
-        max_context_length=262144 * 4,
+        max_context_length=1048576 * 4,
         compression_ratio=4,
         max_batch_size=256,
         max_chunk_size=2048,

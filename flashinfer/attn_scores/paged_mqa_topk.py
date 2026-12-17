@@ -129,7 +129,8 @@ class FP8PagedMQATopKWrapper:
         max_context_length : int
             Positive context capacity in original tokens. The compressed-key
             capacity ``max_keys = max_context_length // compression_ratio``
-            must be in [1, 262144]. Kernel tile alignment can impose a
+            must be in [1, 1048576]. At compression ratio 4 this supports
+            4,194,304 original tokens. Kernel tile alignment can impose a
             tighter limit when preparing a binding.
         max_chunk_size : int
             Positive capacity for total query rows per plan, ``B * next_n``;
