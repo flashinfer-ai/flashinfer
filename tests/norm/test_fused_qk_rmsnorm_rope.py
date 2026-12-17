@@ -1104,26 +1104,37 @@ def test_error_wrong_output_dtype():
 # Calls with different RoPE settings must not affect each other
 # ---------------------------------------------------------------------------
 
+SMALL_HEADS, SMALL_HEAD_DIM = 4, 128
+SMALL_SHAPE = (2, 8, 8)  # ppf, pph, ppw
 
-def run_small_rope(qkv, base):
-    num_heads, head_dim = 4, 128
-    t_dim, h_dim, w_dim = compute_rope_dims(head_dim)
-    weight = torch.ones(num_heads * head_dim, device=qkv.device, dtype=qkv.dtype)
+
+def make_small_qkv():
+    torch.manual_seed(0)
+    seq_len = SMALL_SHAPE[0] * SMALL_SHAPE[1] * SMALL_SHAPE[2]
+    hidden = 3 * SMALL_HEADS * SMALL_HEAD_DIM
+    return torch.randn(1, seq_len, hidden, device="cuda", dtype=torch.bfloat16)
+
+
+def run_small_rope(qkv, channels=(44, 42, 42), **kwargs):
+    weight = torch.ones(
+        SMALL_HEADS * SMALL_HEAD_DIM, device=qkv.device, dtype=qkv.dtype
+    )
+    ppf, pph, ppw = SMALL_SHAPE
     return fused_qk_rmsnorm_rope(
         qkv,
         weight,
         weight,
-        ppf=2,
-        pph=8,
-        ppw=8,
-        num_frame_channels=t_dim,
-        num_height_channels=h_dim,
-        num_width_channels=w_dim,
-        num_heads_q=num_heads,
-        num_heads_k=num_heads,
-        num_heads_v=num_heads,
-        head_dim=head_dim,
-        base=base,
+        ppf=ppf,
+        pph=pph,
+        ppw=ppw,
+        num_frame_channels=channels[0],
+        num_height_channels=channels[1],
+        num_width_channels=channels[2],
+        num_heads_q=SMALL_HEADS,
+        num_heads_k=SMALL_HEADS,
+        num_heads_v=SMALL_HEADS,
+        head_dim=SMALL_HEAD_DIM,
+        **kwargs,
     )
 
 
@@ -1132,33 +1143,76 @@ def assert_same_outputs(outputs, expected):
         torch.testing.assert_close(out, ref, rtol=0, atol=0, msg=f"{name} mismatch")
 
 
-def test_cuda_graph_replay_after_call_with_other_base():
-    torch.manual_seed(0)
-    qkv = torch.randn(1, 128, 3 * 4 * 128, device="cuda", dtype=torch.bfloat16)
-    expected = run_small_rope(qkv, base=10000.0)  # also compiles the module
+YARN = {"factor": 4.0, "low": 4.0, "high": 16.0}
+
+
+# Each pair differs in one input of the frequency table.
+@pytest.mark.parametrize(
+    "setting,other",
+    [
+        pytest.param({}, {"base": 100.0}, id="base"),
+        pytest.param({}, {"channels": (48, 42, 38)}, id="frame_width_channels"),
+        pytest.param({}, {"channels": (44, 48, 36)}, id="height_width_channels"),
+        pytest.param({}, YARN, id="yarn"),
+        pytest.param(YARN, {**YARN, "factor": 2.0}, id="yarn_factor"),
+        pytest.param(YARN, {**YARN, "low": 1.0}, id="yarn_low"),
+        pytest.param(YARN, {**YARN, "high": 10.0}, id="yarn_high"),
+    ],
+)
+@pytest.mark.parametrize("interleave", [True, False])
+def test_cuda_graph_replay_after_call_with_other_setting(interleave, setting, other):
+    qkv = make_small_qkv()
+    # Also compiles the module.
+    expected = run_small_rope(qkv, interleave=interleave, **setting)
 
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        outputs = run_small_rope(qkv, base=10000.0)
-    run_small_rope(qkv, base=100.0)
+        outputs = run_small_rope(qkv, interleave=interleave, **setting)
+    other_outputs = run_small_rope(qkv, interleave=interleave, **other)
     graph.replay()
 
     assert_same_outputs(outputs, expected)
+    # The other call must have used its own frequencies, not those of `setting`.
+    assert not torch.equal(other_outputs[0], expected[0])
 
 
-def test_other_stream_while_default_stream_is_busy():
-    torch.manual_seed(0)
-    qkv = torch.randn(1, 128, 3 * 4 * 128, device="cuda", dtype=torch.bfloat16)
-    expected = run_small_rope(qkv, base=500.0)
-    run_small_rope(qkv, base=10000.0)
+def test_first_use_of_setting_while_recording_cuda_graph():
+    base = 777.0  # used by no other test, so its table is created during the recording
+    qkv = make_small_qkv()
+    run_small_rope(qkv)  # compile the module
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        outputs = run_small_rope(qkv, base=base)
+    run_small_rope(qkv)
+    graph.replay()
+
+    hidden = SMALL_HEADS * SMALL_HEAD_DIM
+    norm = nn.RMSNorm(hidden, eps=1e-6, device=qkv.device, dtype=qkv.dtype)
+    freqs_cos, freqs_sin = create_3d_rotary_embeddings(
+        1, *SMALL_SHAPE, SMALL_HEAD_DIM, qkv.device, base
+    )
+    q_ref, k_ref, _ = reference_qk_norm_rope(
+        *qkv.split(hidden, dim=-1), norm, norm, SMALL_HEADS, freqs_cos, freqs_sin
+    )
+    torch.testing.assert_close(outputs[0], q_ref, rtol=0, atol=0.1)
+    torch.testing.assert_close(outputs[1], k_ref, rtol=0, atol=0.1)
+
+
+# Each base is used by no other test, so its table is created while the default stream is busy.
+@pytest.mark.parametrize("interleave,base", [(True, 600.0), (False, 700.0)])
+def test_first_use_of_setting_while_default_stream_is_busy(interleave, base):
+    qkv = make_small_qkv()
+    run_small_rope(qkv, interleave=interleave)  # compile the module
     torch.cuda.synchronize()
 
     torch.cuda._sleep(2_000_000_000)  # keep the default stream busy
-    run_small_rope(qkv, base=500.0)
+    run_small_rope(qkv, interleave=interleave, base=base)
     stream = torch.cuda.Stream()
     with torch.cuda.stream(stream):
-        outputs = run_small_rope(qkv, base=500.0)
+        outputs = run_small_rope(qkv, interleave=interleave, base=base)
     stream.synchronize()
-
-    assert_same_outputs(outputs, expected)
     torch.cuda.synchronize()
+
+    expected = run_small_rope(qkv, interleave=interleave, base=base)
+    assert_same_outputs(outputs, expected)

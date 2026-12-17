@@ -20,12 +20,15 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
+#include <array>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cuda/std/bit>
+#include <map>
+#include <mutex>
 #include <stdexcept>
 
 namespace flashinfer {
@@ -317,22 +320,15 @@ __device__ __forceinline__ void quantize_store_fp8(float2 const* elements, __nv_
 
 constexpr int THREADS_PER_WARP = 32;
 
-// head_dim / 2 rotary frequencies. Passed to the kernel by value, so that every launch, including
-// one recorded in a CUDA graph, reads the frequencies of its own call.
-struct FreqTable {
-  float value[128];
-};
-
 template <int head_dim, bool interleave, int MAX_HEADS = 32, bool OUTPUT_FP8 = false,
           bool HAS_YARN = false>
 __global__ void fusedQKNormRopeKernel(
     __nv_bfloat16 const* qkv_in, void* q_out, void* k_out, void* v_out, int const num_heads_q,
     int const num_heads_k, int const num_heads_v, float const eps, __nv_bfloat16 const* q_weight,
-    __nv_bfloat16 const* k_weight, const __grid_constant__ FreqTable freq_table,
-    int64_t const num_tokens, IntFastDiv const seq_len, IntFastDiv const ppw,
-    IntFastDiv const pphppw, int const num_frame_channels, int const num_height_channels,
-    int const num_width_channels, float attention_factor, bool is_qk_norm, float output_quant_scale,
-    float v_quant_scale) {
+    __nv_bfloat16 const* k_weight, float const* freq_table, int64_t const num_tokens,
+    IntFastDiv const seq_len, IntFastDiv const ppw, IntFastDiv const pphppw,
+    int const num_frame_channels, int const num_height_channels, int const num_width_channels,
+    float attention_factor, bool is_qk_norm, float output_quant_scale, float v_quant_scale) {
   static_assert((head_dim & (head_dim - 1)) == 0,
                 "head_dim must be a power of 2 (required for bitwise modulo in NeoX RoPE path)");
   static_assert(
@@ -490,7 +486,7 @@ __global__ void fusedQKNormRopeKernel(
                      : dim_idx_x >= height_slice_start ? pos_id_h
                                                        : pos_id_t;
 
-        float freq_xy = freq_table.value[dim_idx_x >> 1];
+        float freq_xy = freq_table[dim_idx_x >> 1];
         float theta_xy = pos_id * freq_xy;
         float sin_xy, cos_xy;
         __sincosf(theta_xy, &sin_xy, &cos_xy);
@@ -521,7 +517,7 @@ __global__ void fusedQKNormRopeKernel(
                      : dim_idx_x >= height_slice_start ? pos_id_h
                                                        : pos_id_t;
 
-        float freq_x = freq_table.value[dim_idx_x >> 1];
+        float freq_x = freq_table[dim_idx_x >> 1];
         float theta_x = pos_id * freq_x;
         float sin_x, cos_x;
         __sincosf(theta_x, &sin_x, &cos_x);
@@ -532,7 +528,7 @@ __global__ void fusedQKNormRopeKernel(
                  : dim_idx_y >= height_slice_start ? pos_id_h
                                                    : pos_id_t;
 
-        float freq_y = freq_table.value[dim_idx_y >> 1];
+        float freq_y = freq_table[dim_idx_y >> 1];
         float theta_y = pos_id * freq_y;
         float sin_y, cos_y;
         __sincosf(theta_y, &sin_y, &cos_y);
@@ -634,8 +630,77 @@ static inline float compute_adjusted_freq_host(int half_dim_val, float base, int
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
-// Section 9: Host launcher
+// Section 9: Frequency tables + host launcher
 ////////////////////////////////////////////////////////////////////////////////////////////////////
+
+// Returns the device table with the head_dim / 2 rotary frequencies of one RoPE setting.
+//
+// Each setting gets its own table, which is complete before this function first returns it and is
+// never rewritten or freed. Kernels on any stream, and CUDA graphs replayed later, can therefore
+// keep reading it, whatever settings other calls use.
+inline float const* getFreqTable(int const head_dim, int const num_frame_channels,
+                                 int const num_height_channels, int const num_width_channels,
+                                 float const base, float const factor, float const low,
+                                 float const high) {
+  int device_id;
+  FLASHINFER_FUSED_CHECK(cudaGetDevice(&device_id) == cudaSuccess);
+
+  // Everything the table contents depend on. Floats are compared by bit pattern.
+  std::array<int, 9> const key = {device_id,
+                                  head_dim,
+                                  num_frame_channels,
+                                  num_height_channels,
+                                  num_width_channels,
+                                  cuda::std::bit_cast<int>(base),
+                                  cuda::std::bit_cast<int>(factor),
+                                  cuda::std::bit_cast<int>(low),
+                                  cuda::std::bit_cast<int>(high)};
+
+  static std::mutex mutex;
+  static std::map<std::array<int, 9>, float const*> tables;
+  std::lock_guard<std::mutex> lock(mutex);
+  auto const it = tables.find(key);
+  if (it != tables.end()) return it->second;
+
+  int const table_size = head_dim / 2;
+  FLASHINFER_FUSED_CHECK(table_size <= 128);
+  float h_freq_table[128];
+  int offset = 0;
+
+  for (int i = 0; i < num_frame_channels / 2; i++)
+    h_freq_table[offset++] =
+        compute_adjusted_freq_host(i, base, num_frame_channels, factor, low, high);
+
+  for (int i = 0; i < num_height_channels / 2; i++)
+    h_freq_table[offset++] =
+        compute_adjusted_freq_host(i, base, num_height_channels, factor, low, high);
+
+  for (int i = 0; i < num_width_channels / 2; i++)
+    h_freq_table[offset++] =
+        compute_adjusted_freq_host(i, base, num_width_channels, factor, low, high);
+
+  FLASHINFER_FUSED_CHECK(offset == table_size);
+
+  // The caller's stream may be busy, or may be recording a CUDA graph, which would defer the copy
+  // to replay. Upload on a separate stream and wait for it, so that the table is filled right now.
+  // Allocating and waiting while a graph is being recorded needs the relaxed capture mode.
+  cudaStreamCaptureMode capture_mode = cudaStreamCaptureModeRelaxed;
+  FLASHINFER_FUSED_CHECK(cudaThreadExchangeStreamCaptureMode(&capture_mode) == cudaSuccess);
+  float* table = nullptr;
+  cudaStream_t upload_stream;
+  size_t const num_bytes = table_size * sizeof(float);
+  FLASHINFER_FUSED_CHECK(cudaMalloc(&table, num_bytes) == cudaSuccess);
+  FLASHINFER_FUSED_CHECK(cudaStreamCreateWithFlags(&upload_stream, cudaStreamNonBlocking) ==
+                         cudaSuccess);
+  FLASHINFER_FUSED_CHECK(cudaMemcpyAsync(table, h_freq_table, num_bytes, cudaMemcpyHostToDevice,
+                                         upload_stream) == cudaSuccess);
+  FLASHINFER_FUSED_CHECK(cudaStreamSynchronize(upload_stream) == cudaSuccess);
+  FLASHINFER_FUSED_CHECK(cudaStreamDestroy(upload_stream) == cudaSuccess);
+  FLASHINFER_FUSED_CHECK(cudaThreadExchangeStreamCaptureMode(&capture_mode) == cudaSuccess);
+
+  tables.emplace(key, table);
+  return table;
+}
 
 inline void launchFusedQKNormRope(void const* qkv_in, void* q_out, void* k_out, void* v_out,
                                   int64_t const num_tokens, int const seq_len, int const ppf,
@@ -653,24 +718,8 @@ inline void launchFusedQKNormRope(void const* qkv_in, void* q_out, void* k_out, 
     FLASHINFER_FUSED_CHECK(attention_factor == 1.0f);
   }
 
-  int const table_size = head_dim / 2;
-  FLASHINFER_FUSED_CHECK(table_size <= 128);
-  FreqTable freq_table{};
-  int offset = 0;
-
-  for (int i = 0; i < num_frame_channels / 2; i++)
-    freq_table.value[offset++] =
-        compute_adjusted_freq_host(i, base, num_frame_channels, factor, low, high);
-
-  for (int i = 0; i < num_height_channels / 2; i++)
-    freq_table.value[offset++] =
-        compute_adjusted_freq_host(i, base, num_height_channels, factor, low, high);
-
-  for (int i = 0; i < num_width_channels / 2; i++)
-    freq_table.value[offset++] =
-        compute_adjusted_freq_host(i, base, num_width_channels, factor, low, high);
-
-  FLASHINFER_FUSED_CHECK(offset == table_size);
+  float const* const freq_table = getFreqTable(head_dim, num_frame_channels, num_height_channels,
+                                               num_width_channels, base, factor, low, high);
 
   int const maxHeads = max(max(num_heads_q, num_heads_k), num_heads_v);
   int const warpsPerBlock = maxHeads;
