@@ -501,16 +501,6 @@ def decode_shortlist(shape, *, max_tile_q=None, base=None):
     """Shortlist tactics plus the one-wave offer that decode autotuning appends."""
     if base is None:
         base = _decode_base_shortlist(shape)
-    return _with_one_wave(shape, base, max_tile_q)
-
-
-def one_wave_fits(shape, plan):
-    """An appended one-wave offer is served only if it fills at most one wave."""
-    kv_items = (shape.keys + plan.kv_per_work_item - 1) // plan.kv_per_work_item
-    return plan.query_tiles * kv_items <= shape.num_sms
-
-
-def _with_one_wave(shape, base, max_tile_q):
     if not base or not (
         geometry := _decode_one_wave_geometry(shape, max_tile_q=max_tile_q)
     ):
@@ -523,6 +513,12 @@ def _with_one_wave(shape, base, max_tile_q):
         k2.pop("tile_kv", None)
     offer["k2_candidate"] = {**k2, **geometry}
     return (*base, offer)
+
+
+def one_wave_fits(shape, plan):
+    """An appended one-wave offer is served only if it fills at most one wave."""
+    kv_items = (shape.keys + plan.kv_per_work_item - 1) // plan.kv_per_work_item
+    return plan.query_tiles * kv_items <= shape.num_sms
 
 
 def table_decode_offers(
@@ -543,7 +539,7 @@ def table_decode_offers(
     )
     # The incumbent only resolves sparse tactic fields; it is never served.
     incumbent = resolve_decode_offer(shape, **options)
-    choices = _with_one_wave(shape, base, incumbent.k2.tile_q)
+    choices = decode_shortlist(shape, base=base, max_tile_q=incumbent.k2.tile_q)
     found = set()
     for index, tactic in enumerate(choices):
         try:
@@ -780,9 +776,6 @@ def prefill_binding_for(
 ):
     """Prepare the standalone FP8 prefill dispatch at a benchmark shape."""
     capacity = capacity or prefill_binding.prefill_capacity(heads, top_k, keys)
-    limit = 4 * prefill_binding.default_split(
-        heads, rows, arch.num_sms, math_mode, arch.name
-    )
     incumbent = prefill_dispatch_config(
         heads,
         rows,
@@ -792,8 +785,6 @@ def prefill_binding_for(
         math_mode,
         arch,
         top_k,
-        compression_ratio=compression_ratio,
-        max_partitions=limit,
         uniform_query_weight=uniform_query_weight,
     )
     raster, _ = prefill_binding.raster_offer(
@@ -817,7 +808,7 @@ def prefill_binding_for(
         top_k=top_k,
         math_mode=math_mode,
         capacity=capacity,
-        max_partitions=limit,
+        max_partitions=incumbent[1].partitions,
         raster=raster,
         incumbent=incumbent,
     )
@@ -1230,43 +1221,29 @@ def prefill_dispatch_config(
     *,
     max_partitions=None,
     pdl=True,
-    batch=1,
-    compression_ratio=4,
     offline=True,
     qkv_dtype="fp8",
     uniform_query_weight=False,
 ):
     """Resolve the offline public prefill plan and its candidate configuration."""
     split = prefill_binding.default_split(heads, rows, num_sms, math_mode, arch.name)
-    limit = max_partitions or 4 * split
-    plan = prefill_binding.default_plan(split, limit)
-    if plan.publication == "pooled":
-        cfg = pooled_prefill_config(
-            plan, heads, 128, math_mode, pdl, uniform_query_weight=uniform_query_weight
-        )
-    else:
-        tactic = replace(
-            plan.tactic,
-            epi_wg_kv=plan.epi_wg_kv if plan.epi_wg_kv > 1 else None,
-            **({"store_warpgroup": False} if plan.epi_wg_kv > 1 else {}),
-        )
-        cfg = prefill_candidate_kernel(
-            heads,
-            rows,
-            num_sms,
-            capacity,
-            math_mode,
-            arch,
-            split_kv=plan.split_kv,
-            tactic=tactic,
-            pdl=pdl,
-            keys=keys,
-            top_k=top_k,
-            qkv_dtype=qkv_dtype,
-            prefer_eager=offline,
-            uniform_query_weight=uniform_query_weight,
-        ).cfg
-        plan = prefill_binding.resolved_drain(plan, cfg)
+    plan = prefill_binding.default_plan(split, max_partitions or 4 * split)
+    cfg = prefill_candidate_kernel(
+        heads,
+        rows,
+        num_sms,
+        capacity,
+        math_mode,
+        arch,
+        split_kv=plan.split_kv,
+        tactic=plan.tactic,
+        pdl=pdl,
+        keys=keys,
+        top_k=top_k,
+        qkv_dtype=qkv_dtype,
+        prefer_eager=offline,
+        uniform_query_weight=uniform_query_weight,
+    ).cfg
     return cfg, replace(
         plan,
         kv_per_work_item=prefill_binding.work_item_length(

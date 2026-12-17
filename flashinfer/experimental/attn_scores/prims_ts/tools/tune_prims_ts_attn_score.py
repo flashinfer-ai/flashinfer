@@ -42,6 +42,7 @@ if __package__ in (None, ""):
 
 from flashinfer.experimental.attn_scores.prims_ts.attn_score_shortlists import (
     SHORTLIST_FIELDS,
+    ShortlistKey,
     expand_templates,
     parse_shortlists,
     serving_key,
@@ -449,7 +450,15 @@ def append_cell_offer(
             "select a legal --cell-arm in a dry run, or supply a measured winner"
         )
     key = preview["key"]
-    cell = next((row for row in table["shortlists"] if row["key"] == key), None)
+    # Receipts may spell out uniform_query_weight=False while the table omits it.
+    try:
+        band = ShortlistKey(**key)
+        cell = next(
+            (row for row in table["shortlists"] if ShortlistKey(**row["key"]) == band),
+            None,
+        )
+    except TypeError as error:
+        raise ValueError(f"invalid shortlist key: {error}") from error
     if cell is None:
         raise ValueError(f"exploration key {key} is missing from the input table")
     candidate = candidates[arm]

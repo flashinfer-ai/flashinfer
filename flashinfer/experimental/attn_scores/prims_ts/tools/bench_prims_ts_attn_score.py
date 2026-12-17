@@ -149,6 +149,9 @@ from pathlib import Path
 import torch
 
 from flashinfer import FP8MQATopKWrapper, FP8PagedMQATopKWrapper
+from flashinfer.experimental.attn_scores.indexer_config import (
+    validate_uniform_query_weight,
+)
 from flashinfer.experimental.attn_scores.prims_ts import (
     attn_score_decode_binding as decode_binding,
     attn_score_prefill_binding as prefill_binding,
@@ -1266,7 +1269,6 @@ class ConfigResolver:
                 args.math_mode,
                 target,
                 args.top_k,
-                batch=args.batch,
                 uniform_query_weight=bool(getattr(args, "uniform_query_weight", False)),
                 offline=not any(
                     getattr(args, field.name, None) is not None
@@ -1714,10 +1716,6 @@ def _uniform_query_weight_arg(args):
     value = getattr(args, "uniform_query_weight_value", None)
     if value is None:
         return None
-    from flashinfer.experimental.attn_scores.prims_ts.attn_score_math import (
-        validate_uniform_query_weight,
-    )
-
     if not _constant_head_weights(args):
         raise ValueError(
             "--uniform-query-weight requires --head-weights uniform or constant"

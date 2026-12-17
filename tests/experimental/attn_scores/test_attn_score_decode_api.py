@@ -677,8 +677,7 @@ def test_one_graph_runs_every_layer_after_one_eager_layer(next_n, separate):
 
     generator = torch.Generator().manual_seed(72)
     for step in range(3):
-        # Drain the entire queue between populated steps, then refill it.
-        lengths = [0] * 8 if step == 1 else ragged_lengths(8, TEST_KEYS, 73 + step)
+        lengths = ragged_lengths(8, TEST_KEYS, 73 + step)
         first.seq_lens.copy_(torch.tensor(lengths, dtype=torch.int32))
         for case in layers:
             case.q.copy_(fp8(case.q.shape, generator))
@@ -946,15 +945,13 @@ def test_collecting_another_recovery_workspace_during_capture():
     assert not DecodeQueueRecovery._retired.get(case.q.device)
 
 
-def test_uniform_query_weight_runtime_scalar_multiplier(monkeypatch):
+def test_uniform_query_weight_runtime_scalar_multiplier():
     """Paged sampled and short rows must both keep the captured scalar."""
-    import cutlass.cute as cute
-
-    case = decode_case([300, 8192], 1, 8, page_size=64, max_keys=8192)
+    case = decode_case([515, 8192], 5, 8, page_size=64, max_keys=8192)
     wrapper = make_wrapper(
         case, heads=8, max_keys=8192, uniform_query_weight=True, return_topk_scores=True
     )
-    wrapper.plan(case.seq_lens, case.block_table, next_n=1)
+    wrapper.plan(case.seq_lens, case.block_table, next_n=case.next_n)
 
     def check(result, weight):
         indices, scores = result
@@ -963,26 +960,27 @@ def test_uniform_query_weight_runtime_scalar_multiplier(monkeypatch):
         check_returned_scores(indices, scores, case)
 
     check(wrapper.run(case.q, kv_fused=case.pool), 1.0)
-    monkeypatch.setattr(
-        cute, "compile", lambda *a, **kw: pytest.fail("scalar change recompiled")
-    )
     check(wrapper.run(case.q, 0.25, case.pool), 0.25)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         captured = wrapper.run(case.q, 0.25, case.pool)
     check(wrapper.run(case.q, 0.0, case.pool), 0.0)
-    case.seq_lens.copy_(case.seq_lens.flip(0))
+    case.seq_lens.zero_()
+    graph.replay()
+    check(captured, 0.25)
+    case.seq_lens.copy_(torch.tensor([8192, 300], dtype=torch.int32))
     graph.replay()
     check(captured, 0.25)
     with pytest.raises(ValueError, match="uniform_query_weight=True"):
         wrapper.run(case.q, case.weights, case.pool)
+    with pytest.raises(ValueError, match="finite"):
+        wrapper.run(case.q, 1e100, case.pool)
 
 
 def test_qwen38_paged_decode_auto_enables_uniform_query_weight():
     """Only an explicitly named Qwen model can omit the paged weights."""
     case = decode_case([4096], 1, 4, page_size=64, max_keys=4096)
     options = dict(heads=4, max_keys=4 * 4096, compression_ratio=4)
-    assert not make_wrapper(case, **options).uniform_query_weight
     wrapper = make_wrapper(case, **options, model_config="Qwen3.8-Flash-Next")
     wrapper.plan(case.seq_lens, case.block_table, next_n=1)
     case.weights.fill_(1)

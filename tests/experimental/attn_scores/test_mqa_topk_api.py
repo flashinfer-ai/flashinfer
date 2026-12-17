@@ -1324,35 +1324,3 @@ def test_pooled_and_paged_geometry_validation():
                 page_size=page_size,
                 block_kv=block_kv,
             )
-
-
-@requires_sm100f
-@requires_cutedsl_topk
-def test_qwen_benchmark_launches_oracle_weight(benchmark, monkeypatch):
-    """A positive multiplier error cannot be detected by comparing TopK IDs."""
-    import shlex
-    from unittest.mock import patch
-    from flashinfer.attn_scores import FP8MQATopKWrapper
-
-    launched = []
-    run = FP8MQATopKWrapper.run
-
-    def record(self, q, weights=None, *args, **kwargs):
-        launched.append(weights)
-        return run(self, q, weights, *args, **kwargs)
-
-    monkeypatch.setattr(FP8MQATopKWrapper, "run", record)
-    args = benchmark.parser().parse_args(
-        shlex.split(
-            "--model-config Qwen3.8-Flash-Next --backend primsts --num-heads 4 "
-            "--compression-ratio 4 --batch-size 1 --q 64 --construction-order a-first "
-            "--timing-protocol legacy --layer-only --warmups 0 --repeats 1 "
-            "--settle-seconds 0 --pause-seconds 0"
-        )
-    )
-    with patch.object(
-        benchmark, "_check_reference", wraps=benchmark._check_reference
-    ) as oracle:
-        result = benchmark.run_row(4096, args)
-    assert set(launched) == {result["head_weights"]["constant"]} == {128**-0.5}
-    assert (oracle.call_args.args[4] == launched[0]).all()

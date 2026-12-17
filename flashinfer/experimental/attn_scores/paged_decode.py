@@ -17,6 +17,12 @@ import weakref
 
 import torch
 
+from .indexer_config import (
+    resolve_model_config,
+    resolve_uniform_query_weight,
+    validate_uniform_query_weight,
+)
+
 
 @dataclass
 class _EagerBinding:
@@ -167,11 +173,6 @@ class PagedSelectiveTopK:
             raise ValueError(
                 "backend='primsts' requires head_dim 128, FP8 Q/K and FP32 weights and logits"
             )
-        from flashinfer.experimental.attn_scores.indexer_config import (
-            resolve_model_config,
-            resolve_uniform_query_weight,
-        )
-
         model_config = resolve_model_config(
             num_heads, head_dim, top_k, compression_ratio, model_config
         )
@@ -356,15 +357,13 @@ class PagedSelectiveTopK:
             q.shape
         ) != (batch, next_n, self.num_heads, 128):
             raise ValueError("q must be contiguous FP8 [B,next_n,H,128]")
-        if self.uniform_query_weight:
-            from .prims_ts.attn_score_math import validate_uniform_query_weight
-
-            weights = validate_uniform_query_weight(weights, uniform_query_weight=True)
-        elif isinstance(weights, (int, float)):
-            raise ValueError("scalar weights require uniform_query_weight=True")
-        elif not _is_contiguous_tensor(weights, self.device, torch.float32) or tuple(
-            weights.shape
-        ) != (batch, next_n, self.num_heads):
+        weights = validate_uniform_query_weight(
+            weights, uniform_query_weight=self.uniform_query_weight
+        )
+        if not self.uniform_query_weight and (
+            not _is_contiguous_tensor(weights, self.device, torch.float32)
+            or tuple(weights.shape) != (batch, next_n, self.num_heads)
+        ):
             raise ValueError("weights must be contiguous FP32 [B,next_n,H]")
         if (
             not _is_contiguous_tensor(kv_fused, self.device, torch.uint8)

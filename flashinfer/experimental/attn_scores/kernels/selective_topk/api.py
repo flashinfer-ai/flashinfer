@@ -14,6 +14,8 @@
 import torch
 import cutlass
 
+from ...indexer_config import validate_uniform_query_weight
+
 DTYPES = {
     torch.float16: cutlass.Float16,
     torch.bfloat16: cutlass.BFloat16,
@@ -25,12 +27,9 @@ DTYPES = {
 
 
 def _prefill_weights(q, weights, uniform_query_weight):
+    weights = validate_uniform_query_weight(weights, uniform_query_weight=uniform_query_weight)
     if uniform_query_weight:
-        from ...prims_ts.attn_score_math import validate_uniform_query_weight
-
-        return validate_uniform_query_weight(weights, uniform_query_weight=True), torch.float32
-    if isinstance(weights, (int, float)):
-        raise ValueError("scalar weights require uniform_query_weight=True")
+        return weights, torch.float32
     if weights is None or weights.shape != q.shape[:2] or weights.dtype not in (
         torch.float32,
         torch.bfloat16,

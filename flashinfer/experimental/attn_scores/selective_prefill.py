@@ -11,6 +11,11 @@ from functools import partial
 import torch
 
 from ...utils import get_compute_capability
+from .indexer_config import (
+    resolve_model_config,
+    resolve_uniform_query_weight,
+    validate_uniform_query_weight,
+)
 from .kernels.continuous_topk_metadata import SelectiveContinuousCapacityRefreshKernel
 
 from ._topk_capacity import (
@@ -289,8 +294,6 @@ class _CapacitySelectiveTopKPlan:
         self._spec = spec
         if max_partitions is not None and backend != "primsts":
             raise ValueError("max_partitions requires backend='primsts'")
-        from .indexer_config import resolve_model_config, resolve_uniform_query_weight
-
         model_config = resolve_model_config(
             num_heads, head_dim, top_k, compression_ratio, model_config
         )
@@ -1242,16 +1245,12 @@ class _CapacitySelectiveTopKPlan:
         q_scale=None,
         candidate_blocks=None,
     ):
+        weights = validate_uniform_query_weight(
+            weights, uniform_query_weight=self._uniform_query_weight
+        )
         uniform_weight = None
         if self._uniform_query_weight:
-            from .prims_ts.attn_score_math import validate_uniform_query_weight
-
-            uniform_weight = validate_uniform_query_weight(
-                weights, uniform_query_weight=True
-            )
-            weights = None
-        elif isinstance(weights, (int, float)):
-            raise ValueError("scalar weights require uniform_query_weight=True")
+            uniform_weight, weights = weights, None
         copies = self._state._payload_copies(q, weights)
         direct_candidates = None
         key = self._pool_key(kv_fused, k_scale)

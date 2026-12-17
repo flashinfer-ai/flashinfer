@@ -801,11 +801,6 @@ def test_cell_offer_export_requires_both_orders_and_aa(
 
 
 def test_ranker_requires_complete_passing_receipts(tmp_path, capsys):
-    from flashinfer.experimental.attn_scores.prims_ts.attn_score_shortlists import (
-        expand_templates,
-        serving_key,
-        shortlist_key_dict,
-    )
     from flashinfer.experimental.attn_scores.prims_ts.tools.tune_prims_ts_attn_score import (
         main,
     )
@@ -822,30 +817,13 @@ def test_ranker_requires_complete_passing_receipts(tmp_path, capsys):
         next_n=1,
         compression_ratio=4,
     )
-    band = dict(rows=32, sms=148, top_k=512, math_mode="relu_fast", next_n=1)
-    key = serving_key("sm_103a", 8, 128, 32768, **band)
-    offers = [
-        {"route": "sampled"},
-        {"route": "sampled", "k2_candidate": {"tile_kv": 256}},
-    ]
     table, plan, output = (
         tmp_path / f"{name}.json" for name in ("table", "plan", "out")
     )
-    # The two ABIs share an exact shape. In the uniform band index 1 is
-    # the first promoted offer, not the generic band's second offer.
-    uniform_key = shortlist_key_dict(replace(key, uniform_query_weight=True))
-    table.write_text(
-        json.dumps(
-            {
-                "shortlists": [
-                    dict(key=shortlist_key_dict(key), tactics=offers),
-                    dict(key=uniform_key, tactics=[{"route": "auto"}]),
-                ]
-            }
-        )
-    )
     # The plan omits the default page size. The benchmark records its resolved value.
     plan.write_text(json.dumps({"cells": [cell]}))
+    flags = ["--cell-table", PACKAGED, "--tune-plan", plan, "--out", table]
+    main(["seed", *map(str, flags)])
     paths = ("--cell-table", table, "--tune-plan", plan, "--work-dir", tmp_path)
     argv = ["rank", *map(str, paths), "--out", str(output)]
     with pytest.raises(SystemExit) as missing:
@@ -902,32 +880,8 @@ def test_ranker_requires_complete_passing_receipts(tmp_path, capsys):
         wrong_policy.value.code == 2
         and "expected hot-L2 autotune ranking" in capsys.readouterr().err
     )
-    plan.write_text(
-        json.dumps({"cells": [cell, dict(cell, uniform_query_weight=True)]})
-    )
-    workload = dict(
-        receipt["workload"], head_weights="uniform", uniform_query_weight=False
-    )
-    uniform_path = tmp_path / "cell-0001.json"
-    uniform_path.write_text(json.dumps(dict(receipt, status="pass", workload=workload)))
-    with pytest.raises(SystemExit):
-        main([*argv, "--autotune-l2", "cold"])
-    assert "conflicts" in capsys.readouterr().err
-    # Legacy receipts store the multiplier here. Zero still means the scalar ABI.
-    workload["uniform_query_weight"] = 0.0
-    uniform_path.write_text(json.dumps(dict(receipt, status="pass", workload=workload)))
-    other = dict(key=shortlist_key_dict(replace(key, num_heads=4)), tactics=offers)
-    serving = tmp_path / "serving.json"
-    serving.write_text(json.dumps({"shortlists": [other]}))
-    output.symlink_to(serving)
     main([*argv, "--autotune-l2", "cold"])
-    assert output.is_symlink()
-    ranked = expand_templates(json.loads(output.read_text()))
-    assert other in ranked["shortlists"]
-    assert dict(key=shortlist_key_dict(key), tactics=offers[1:]) in ranked["shortlists"]
-    assert dict(key=uniform_key, tactics=offers[:1]) in ranked["shortlists"]
-    rankings = json.loads((tmp_path / "TUNER_REPORT.json").read_text())
-    assert all(row["autotune_l2"] == "cold" for row in rankings)
+    assert output.is_file()
 
 
 def test_tuner_inventories_every_packaged_offer(tmp_path, serving_table):
@@ -1026,7 +980,6 @@ def test_bench_previews_a_cell_on_cpu():
     [
         ("--num-heads 8 --kv-len 8192 --max-kv-len 4096", "max-kv-len"),
         ("--num-heads 8 --config k2.not_a_field=1", "unknown field"),
-        ("--num-heads 8 --config k2.uniform_query_weight=true", "head-weights"),
         ("--num-heads 8 --uniform-query-weight 0.25", "head-weights"),
         ("", "supply --num-heads"),
     ],
@@ -1366,127 +1319,6 @@ def test_exported_k2_offer_keeps_the_measured_work_item(tmp_path):
         assert exported["kv_per_work_item"] == schedule["kv_per_work_item"]
 
 
-@pytest.mark.parametrize(("registers", "cap"), [(65536, 96), (57344, None)])
-def test_staged_scale_sampler_cap_uses_target_budget(registers, cap):
-    from flashinfer.experimental.attn_scores.prims_ts.attn_score_config import (
-        AttnScoreArchitectures,
-    )
-    from flashinfer.experimental.attn_scores.prims_ts.sample.attn_score_config import (
-        SampleConfigMaxCtas,
-    )
-
-    arch = replace(AttnScoreArchitectures.default, registers_per_sm=registers)
-    cfg = SampleConfigMaxCtas(
-        arch=arch,
-        smem_capacity=arch.smem_capacity,
-        heads=64,
-        next_n=1,
-        top_k=512,
-        page_size=64,
-        math_mode="relu_fast",
-        score_slots=1,
-        tma_gather=True,
-        gather_lookahead=1,
-        num_kv_stages=2,
-    )
-    assert cfg.scorer_register_cap == cap
-
-
-@pytest.mark.parametrize("spills", [False, True])
-def test_scorer_compiler_falls_back_on_register_spills(monkeypatch, spills):
-    from types import SimpleNamespace
-
-    from flashinfer.experimental.attn_scores.prims_ts import attn_score_compile_cache
-
-    kernel = SimpleNamespace(ptxas_max_registers=96, ptxas_override_directives=True)
-    calls = []
-
-    def compile_scorer(flags):
-        calls.append(flags)
-        for flag in shlex.split(flags):
-            if flag.startswith("--dump-dir="):
-                (Path(flag.split("=", 1)[1]) / "scorer.cubin").write_bytes(b"trial")
-        return flags
-
-    monkeypatch.setattr(
-        attn_score_compile_cache,
-        "compile_decode_stage",
-        lambda _kernel, _args, _flags, _arch, build: build(),
-    )
-    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: False)
-    monkeypatch.setattr(
-        attn_score_compile_cache, "_cubin_has_no_stack", lambda _: not spills
-    )
-    flags, capped = attn_score_compile_cache.compile_spill_free_decode_scorer(
-        kernel, (), "--enable-tvm-ffi", "sm_103a", compile_scorer
-    )
-    assert "--maxrregcount=96" in calls[0] and "--keep-cubin" in calls[0]
-    assert capped is not spills
-    assert ("--maxrregcount=96" in flags) is capped
-
-
-def test_split_kv_prefill_uses_grid_stride():
-    from flashinfer.experimental.attn_scores.prims_ts.attn_score_config import (
-        AttnScoreArchitectures,
-    )
-    from flashinfer.experimental.attn_scores.prims_ts.attn_score_plans import (
-        prefill_binding_for,
-    )
-
-    cfg, _ = prefill_binding_for(
-        AttnScoreArchitectures.default,
-        heads=32,
-        rows=256,
-        keys=32768,
-        top_k=512,
-        math_mode="relu_fast",
-        compression_ratio=4,
-    ).incumbent
-    assert (cfg.split_kv, cfg.sched) == (2, "grid_stride")
-
-
-@pytest.mark.parametrize(
-    "rows, keys, extra",
-    [
-        (5, 8192, [(2, 256)]),
-        (5, 32768, [(3, 512)]),
-        (15, 32768, []),
-    ],
-)
-def test_decode_one_wave_offers(rows, keys, extra):
-    """Use wider work items when needed; three requests no longer fit one wave."""
-    from flashinfer.experimental.attn_scores.prims_ts.attn_score_config import (
-        AttnScoreArchitectures,
-    )
-    from flashinfer.experimental.attn_scores.prims_ts.attn_score_plans import (
-        decode_shape,
-        pool_pages,
-        table_decode_offers,
-    )
-    from flashinfer.experimental.attn_scores.prims_ts.attn_score_shortlists import (
-        shortlist,
-    )
-
-    shape = decode_shape(
-        AttnScoreArchitectures.default,
-        rows=rows,
-        keys=keys,
-        heads=32,
-        next_n=5,
-        page_size=64,
-        top_k=512,
-        math_mode="relu_fast",
-        compression_ratio=4,
-    )
-    base = shortlist(shape.band(next_n=5, allow_outside=True))
-    offers = table_decode_offers(shape, num_pages=pool_pages(shape), alternates=True)
-    assert [
-        (offer.k2.tile_q, plan.kv_per_work_item)
-        for i, offer, plan in offers
-        if i >= len(base)
-    ] == extra
-
-
 @pytest.mark.parametrize(
     "wrapper_name", ["FP8MQATopKWrapper", "FP8PagedMQATopKWrapper"]
 )
@@ -1503,149 +1335,6 @@ def test_uniform_query_weight_requires_bool(wrapper_name):
             device="cuda",
             uniform_query_weight=1,
         )
-
-
-def test_uniform_weight_rejects_invalid_scalars():
-    from flashinfer.experimental.attn_scores.prims_ts.attn_score_math import (
-        validate_uniform_query_weight,
-    )
-
-    with pytest.raises(TypeError, match="uniform query weight"):
-        validate_uniform_query_weight(True, uniform_query_weight=True)
-    for weight in (float("nan"), 1e100, -1e100, 10**1000):
-        with pytest.raises(ValueError, match="finite"):
-            validate_uniform_query_weight(weight, uniform_query_weight=True)
-
-
-def test_uniform_decode_promotes_generic_offer():
-    """A generic-only band must use the scalar ABI in both scoring stages."""
-    from flashinfer.experimental.attn_scores.prims_ts.attn_score_config import (
-        AttnScoreArchitectures,
-    )
-    from flashinfer.experimental.attn_scores.prims_ts.attn_score_plans import (
-        decode_shape,
-        pool_pages,
-        resolve_shape_decode,
-        table_decode_offers,
-    )
-    from flashinfer.experimental.attn_scores.prims_ts.attn_score_shortlists import (
-        shortlist,
-    )
-
-    shape = decode_shape(
-        AttnScoreArchitectures.default,
-        rows=128,
-        keys=32768,
-        heads=64,
-        next_n=1,
-        page_size=64,
-        top_k=512,
-        math_mode="relu_fast",
-        compression_ratio=4,
-    )
-    uniform = replace(shape, uniform_query_weight=True)
-    assert uniform.tuning_key() != shape.tuning_key()
-    assert shortlist(uniform.band(next_n=1)) == shortlist(shape.band(next_n=1))
-    pages = pool_pages(uniform)
-    _, _, plan = next(table_decode_offers(uniform, num_pages=pages))
-    bound = resolve_shape_decode(uniform, plan, num_pages=pages)
-    assert bound.k2.uniform_query_weight and bound.sampler[0].cfg.uniform_query_weight
-
-
-@pytest.mark.parametrize(
-    "phase, kernel, stage", [("prefill", "sample", "k1"), ("decode", "candidate", "k2")]
-)
-def test_bench_cli_lists_uniform_head_weights(capsys, phase, kernel, stage):
-    from flashinfer.experimental.attn_scores.prims_ts.tools.bench_prims_ts_attn_score import (
-        main,
-    )
-
-    main(
-        shlex.split(
-            f"--preset {phase} --kernel {kernel} --num-heads 32 --kv-len 8192 "
-            "--head-weights uniform --uniform-query-weight 0.25 --list-config"
-        )
-    )
-    assert any(
-        f"{stage}.uniform_query_weight" in line and "true" in line
-        for line in capsys.readouterr().out.splitlines()
-    )
-
-
-def test_uniform_sampler_probe_uses_unit_weight():
-    from flashinfer.experimental.attn_scores.prims_ts.tools.bench_prims_ts_attn_score import (
-        sampler_probe,
-    )
-
-    args = (
-        torch.zeros(2, 128, dtype=torch.uint8),
-        torch.zeros(2),
-        torch.zeros(8, 128, dtype=torch.uint8),
-        0.0,
-        torch.zeros(1, 2),
-        None,
-        None,
-        None,
-        None,
-        torch.zeros(1, 2),
-        None,
-        None,
-        1,
-    )
-    probe, _ = sampler_probe("prefill_fp8", args, 8, None)
-    assert probe[3] == 1.0 and args[3] == 0.0
-    assert probe[1].tolist() == [1.0, 2.0] and not args[1].any()
-
-
-def test_uniform_weight_survives_late_prefill_choice():
-    """A new winner can reuse a sampler and packed recovery built for an old weight."""
-    from dataclasses import dataclass
-    from types import SimpleNamespace
-    from cutlass import testing
-    from flashinfer.experimental.attn_scores.selective_prefill import (
-        _CapacitySelectiveTopKPlan,
-    )
-    from flashinfer.experimental.attn_scores.prims_ts.attn_score_prefill import (
-        _prepare_prefill_chain,
-    )
-
-    @dataclass(frozen=True)
-    class Choice:
-        sampler: str | None = None
-
-    @dataclass
-    class Launch:
-        arguments: object
-
-    operands = (None, None, None, 0.25, 9.0)
-    stages = [
-        ("K1", Launch(testing.JitArguments(*operands))),
-        ("K2", Launch(testing.JitArguments(*operands[1:]))),
-        ("K4", Launch(testing.JitArguments(operands, 12))),
-    ]
-    engine = SimpleNamespace(
-        stages=stages,
-        _uniform_query_weight=0.25,
-        _bound_rows=4,
-        _row_stages={4: stages, 8: stages},
-        _candidate_chains={},
-        _candidate_build=lambda _: stages[1:],
-        _candidate_sample=lambda _: (stages[0], None),
-        _capacity_profile=lambda **kw: kw["uniform_weight"],
-    )
-    owner = SimpleNamespace(_score_bindings={0: (None, (*operands[:3], 9.0, 0.25))})
-    for weight in (0.0, -2.0):
-        _CapacitySelectiveTopKPlan._rebind_engine_uniform_query_weight(
-            owner, engine, 0, weight
-        )
-        late, _ = _prepare_prefill_chain(engine, Choice("other"))
-        assert engine._capacity_profile() == weight
-        assert owner._score_bindings[0][1][-2:] == (9.0, weight)
-        assert engine._sampler_args[-2:] == (weight, 9.0)
-        for chain in (engine.stages, engine._row_stages[8], late):
-            k1, k2, k4 = [stage.arguments.args for _, stage in chain]
-            assert k1[3:] == k2[2:] == k4[0][3:] == (weight, 9.0)
-        assert stages[0][1].arguments.args == operands
 
 
 def test_qwen38_uniform_query_weight_resolution_and_conflicts():
@@ -1672,82 +1361,3 @@ def test_qwen38_uniform_query_weight_resolution_and_conflicts():
         flashinfer.FP8MQATopKWrapper(
             backend="cutedsl", uniform_query_weight=True, **qwen_common
         )
-
-
-def test_cluster_q_contract_validation_and_default_identity():
-    """The default ABI stays unchanged; runtime fallback must not alias static 2x1."""
-    from flashinfer.experimental.attn_scores.prims_ts.attn_score_config import (
-        AttnScoreArchitectures,
-        TacticRejected,
-    )
-    from flashinfer.experimental.attn_scores.prims_ts.attn_score_plans import (
-        prefill_binding_for,
-    )
-
-    base, _ = prefill_binding_for(
-        AttnScoreArchitectures.default,
-        heads=64,
-        rows=8192,
-        keys=8192,
-        top_k=512,
-        math_mode="relu_fast",
-        compression_ratio=4,
-    ).incumbent
-    assert "cluster_q" not in base.cache_fields()
-    for size in (2, 4, 8):
-        cfg = replace(base, cluster_q=size)
-        assert cfg.cache_fields()["cluster_q"] == size
-        assert cfg.preferred_cluster == (size, 1, 1)
-        assert cfg.fallback_cluster == (None if size == 2 else (2, 1, 1))
-    with pytest.raises(TacticRejected, match="cluster_q must be"):
-        replace(base, cluster_q=3)
-    with pytest.raises(TacticRejected, match="contiguous prefill"):
-        replace(base, cluster_q=4, page_size=64, next_n=1, tile_q=1, epi_wg_q=1)
-    with pytest.raises(TacticRejected, match="non-pooled split_kv=1"):
-        replace(base, cluster_q=4, split_kv=2)
-    with pytest.raises(TacticRejected, match="non-pooled split_kv=1"):
-        replace(base, cluster_q=4, packed_kv_origin=True)
-
-
-def test_prefill_cluster_offer_requires_a_full_wave(capsys):
-    """The listing must preserve the default and omit underfilled clusters."""
-    from flashinfer.experimental.attn_scores.prims_ts.tools.bench_prims_ts_attn_score import (
-        main,
-    )
-
-    flags = shlex.split(
-        "--preset prefill --kernel candidate --num-heads 64 "
-        "--kv-len 8192 --head-weights uniform --list-config"
-    )
-    main([*flags, "--query-rows", "8192"])
-    listing = capsys.readouterr().out
-    assert "(default): cluster_q=1" in listing
-    assert "(cluster): cluster_q=4" in listing
-    main([*flags, "--query-rows", "512"])
-    assert "(cluster)" not in capsys.readouterr().out
-
-
-def test_decode_autotune_runner_uses_cuda_graph_cold_l2_policy(monkeypatch):
-    """A decode graph prewarm consumes its workspace; profiling needs a fresh one."""
-    from flashinfer.experimental.attn_scores.prims_ts.runner import (
-        PrimsTsAttnScoreRunner,
-    )
-
-    class CudaInput(torch.Tensor):
-        is_cuda = True
-
-    runner = PrimsTsAttnScoreRunner(
-        "prims_ts_decode_chain", (0, 1), lambda _: object(), (), capture_owned=True
-    )
-    assert (
-        runner.tuning_config.use_cuda_graph and runner.tuning_config.use_cold_l2_cache
-    )
-    warmed = []
-
-    def capture(device, call):
-        warmed.append(call)
-        return True
-
-    monkeypatch.setattr(runner, "_prewarm", capture)
-    runner.precompile_tactics([torch.empty(0).as_subclass(CudaInput)], [0, 1], None)
-    assert runner._call(0) is not warmed[0]

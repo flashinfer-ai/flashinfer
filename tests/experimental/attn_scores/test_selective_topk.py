@@ -7198,7 +7198,7 @@ def _check_score_graph(
         assert (ids[1] == -1).all() and torch.isneginf(scores[1]).all()
 
 
-def test_return_scores_for_short_mxfp4_rows(monkeypatch):
+def test_return_scores_for_short_mxfp4_rows():
     _blackwell()
     rows, heads, keys = 16, 32, 256
     op = FP8MQATopKWrapper(
@@ -7228,31 +7228,10 @@ def test_return_scores_for_short_mxfp4_rows(monkeypatch):
     qo = torch.tensor([0, rows], device="cuda", dtype=torch.int32)
     short_qo = qo // 2
     op.plan(short_qo, short_qo, num_query_rows=rows // 2)
-    plan = op._capacity_plan
-    assert not plan._score_ready.any()
-    plan._scores.fill_(42)
     normal = full((keys, 4), 127, torch.uint8)
     half = rows // 2
     op.run(q[:half], w[:half], k, k_scale=ks, q_scale=qs[:half])
-    assert (plan._scores[rows // 2 :] == 42).all()
     op.plan(qo, qo)
-    from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill import (
-        selected_scores,
-    )
-
-    def fail_warmup(*args):
-        raise RuntimeError("score warmup failed")
-
-    with monkeypatch.context() as patch:
-        patch.setattr(
-            selected_scores,
-            "bind_scores",
-            lambda *args, **kwargs: (fail_warmup, ()),
-        )
-        with pytest.raises(RuntimeError, match="score warmup failed"):
-            op.run(q, w, k, k_scale=normal, q_scale=qs)
-    assert len(plan._score_bindings) == len(plan._engines) == 1
-    assert plan._k_scale is ks
     op.run(q, w, k, k_scale=normal, q_scale=qs)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):

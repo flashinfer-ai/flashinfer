@@ -10,6 +10,8 @@
 # limitations under the License.
 """Shape contracts for automatic selective policy selection."""
 
+import torch
+
 MODEL_CONFIGS = {
     "DS-V3.2": (64, 128, 2048, 1),
     "DS-V4-Flash": (64, 128, 512, 4),
@@ -79,3 +81,23 @@ def resolve_uniform_query_weight(
     if uniform_query_weight is True and backend != "primsts":
         raise ValueError("uniform_query_weight requires backend='primsts'")
     return bool(uniform_query_weight)
+
+
+def validate_uniform_query_weight(weight, *, uniform_query_weight: bool):
+    """Validate a runtime scalar uniform head weight for uniform_query_weight."""
+    if not uniform_query_weight:
+        if isinstance(weight, (int, float)):
+            raise ValueError("scalar weights require uniform_query_weight=True")
+        return weight
+    if weight is None:
+        return 1.0
+    if isinstance(weight, torch.Tensor):
+        raise ValueError(
+            "weights must be a finite float or None with uniform_query_weight=True"
+        )
+    if isinstance(weight, bool) or not isinstance(weight, (int, float)):
+        raise TypeError("uniform query weight must be a finite float or None")
+    fp32_max = float.fromhex("0x1.fffffep127")
+    if not -fp32_max <= weight <= fp32_max:
+        raise ValueError("uniform query weight must be finite and fit in FP32")
+    return float(weight)

@@ -10,6 +10,9 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+from flashinfer.experimental.attn_scores.indexer_config import (
+    validate_uniform_query_weight,
+)
 from flashinfer.experimental.attn_scores.prims_ts import (
     attn_score_decode_binding as decode_binding,
 )
@@ -1257,8 +1260,6 @@ class DecodeSelectiveWorkspace:
         if arch is None:
             raise ValueError("backend='primsts' requires an SM10x device")
         if uniform_query_weight:
-            from .prims_ts.attn_score_math import validate_uniform_query_weight
-
             weights = validate_uniform_query_weight(weights, uniform_query_weight=True)
             inputs = replace(inputs, weights=weights)
         elif not isinstance(weights, torch.Tensor):
