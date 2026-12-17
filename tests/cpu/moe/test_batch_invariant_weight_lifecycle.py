@@ -263,6 +263,7 @@ def test_fp8_block_deepseek_prepare_quantized_and_restore(block: int, gate_first
     assert v2["w1"].data_ptr() == ptr_w1
     assert v2["w1_sf"].data_ptr() == ptr_s1
     assert v2["w2_sf"].data_ptr() == ptr_s2
+    assert torch.equal(v2["w1_sf"], s1_new)
     assert torch.equal(v2["w2_sf"], s2_new)
 
     # Restore back to canonical order (with original s1_ip values restored first)
@@ -478,8 +479,14 @@ def test_fp4_lifecycle_out_and_restore(
     )
     for k in tracked:
         assert v2[k].data_ptr() == ptrs[k], f"{k} changed address"
-    if is_nvfp4 and intermediate == "static":
-        assert torch.allclose(v2["intermediate_inv_scale"], torch.full((E,), 0.25))
+    if is_nvfp4:
+        assert torch.equal(v2["gemm1_alpha"], extra_mod["w1_global_scale"])
+        assert torch.equal(v2["gemm2_alpha"], extra_mod["w2_global_scale"])
+        if intermediate == "static":
+            assert torch.equal(
+                v2["intermediate_scale"], extra_mod["intermediate_scales"]
+            )
+            assert torch.allclose(v2["intermediate_inv_scale"], torch.full((E,), 0.25))
 
     # restore_weights recovers exact linear scales (even for non-128-multiple H=96, I=64) & original w1
     w1_r, s1_r, s2_r = BatchInvariantFp4Config.restore_weights(
@@ -834,3 +841,184 @@ def test_prepared_true_zero_copy_inverse_scales_and_strict_shape(monkeypatch):
             intermediate_scales_inv=gi_inv,
             prepared=True,
         )
+
+
+def test_transactional_out_prepared_guards_and_restore_safety():
+    """Verify transactional out= validation, prepared=True zero-copy checks, cross-slot scale overlap,
+    strict DeepSeek block size validation, restore dimension/atomicity checks, and W4A16 scale alignment."""
+    E, I, H = 2, 128, 128
+
+    # 1. prepared=True refuses non-contiguous w1 / w2 without silently copying
+    w1_bf16 = torch.randn(E, 2 * I, H, dtype=torch.bfloat16)
+    w2_bf16 = torch.randn(E, H, I, dtype=torch.bfloat16)
+    w1_noncontig = torch.randn(E, H, 2 * I, dtype=torch.bfloat16).transpose(1, 2)
+    assert not w1_noncontig.is_contiguous()
+    with pytest.raises(ValueError, match="prepared=True"):
+        BatchInvariantBf16Config.prepare_weights(
+            w1_noncontig,
+            w2_bf16,
+            prepared=True,
+        )
+    w2_noncontig = torch.randn(E, I, H, dtype=torch.bfloat16).transpose(1, 2)
+    assert not w2_noncontig.is_contiguous()
+    with pytest.raises(ValueError, match="prepared=True"):
+        BatchInvariantBf16Config.prepare_weights(w1_bf16, w2_noncontig, prepared=True)
+
+    # 2. FP8 per-tensor: invalid second out slot leaves first out slot untouched; cross-slot swap preserves values
+    w1_fp8 = _rand_e4m3((E, 2 * I, H), seed=131)
+    w2_fp8 = _rand_e4m3((E, H, I), seed=132)
+    s_w1 = torch.full((E,), 1.0, dtype=torch.float32)
+    s_w2 = torch.full((E,), 2.0, dtype=torch.float32)
+    s_x = torch.tensor([0.5], dtype=torch.float32)
+    s_inter = torch.tensor([0.25], dtype=torch.float32)
+    v_fp8 = BatchInvariantFp8PerTensorConfig.prepare_quantized_weights(
+        w1_fp8, s_w1, w2_fp8, s_w2, w1_input_scale=s_x, w2_input_scale=s_inter
+    )
+    bad_out = dict(v_fp8)
+    bad_out["s_w2"] = torch.zeros(E + 1, dtype=torch.float32)
+    with pytest.raises(ValueError, match="out\\['s_w2'\\]"):
+        BatchInvariantFp8PerTensorConfig.prepare_quantized_weights(
+            w1_fp8,
+            torch.full((E,), 9.0, dtype=torch.float32),
+            w2_fp8,
+            s_w2,
+            w1_input_scale=s_x,
+            w2_input_scale=s_inter,
+            out=bad_out,
+        )
+    assert torch.equal(v_fp8["s_w1"], s_w1)
+
+    # Cross-slot overlap: pass s_inter as w1_input_scale and s_x as w2_input_scale into out=v_fp8
+    v_swapped = BatchInvariantFp8PerTensorConfig.prepare_quantized_weights(
+        v_fp8["w1q"],
+        v_fp8["s_w1"],
+        v_fp8["w2q"],
+        v_fp8["s_w2"],
+        w1_input_scale=v_fp8["s_inter"],
+        w2_input_scale=v_fp8["s_x"],
+        prepared=True,
+        out=v_fp8,
+    )
+    assert torch.equal(v_swapped["s_x"], torch.tensor([0.25]))
+    assert torch.equal(v_swapped["m_x"], torch.tensor([4.0]))
+    assert torch.equal(v_swapped["s_inter"], torch.tensor([0.5]))
+    assert torch.equal(v_swapped["m_inter"], torch.tensor([2.0]))
+
+    # 3. DeepSeek: fractional block size rejected; bad out['w2_sf'] leaves inplace w1 & w1_block_scale untouched
+    q_ds = QuantConfig(
+        weight=QuantFormat.DeepSeekFp8, activation=QuantFormat.DeepSeekFp8
+    )
+    s1_ds = torch.full((E, (2 * I) // 32, H // 32), 0.5, dtype=torch.float32)
+    s2_ds = torch.full((E, H // 32, I // 32), 0.5, dtype=torch.float32)
+    with pytest.raises(ValueError, match="deepseek_fp8_block_size"):
+        BatchInvariantFp8BlockConfig.prepare_quantized_weights(
+            w1_fp8,
+            s1_ds,
+            w2_fp8,
+            s2_ds,
+            quant=q_ds,
+            deepseek_fp8_block_size=32.5,  # type: ignore[arg-type]
+        )
+    w1_ds_ip = w1_fp8.clone()
+    s1_ds_ip = s1_ds.clone()
+    w1_ds_before = w1_ds_ip.clone()
+    s1_ds_before = s1_ds_ip.clone()
+    bad_ds_out = {"w2_sf": torch.zeros(E, 1, 1, dtype=torch.float32)}
+    with pytest.raises(ValueError, match="out\\['w2_sf'\\]"):
+        BatchInvariantFp8BlockConfig.prepare_quantized_weights(
+            w1_ds_ip,
+            s1_ds_ip,
+            w2_fp8,
+            s2_ds,
+            quant=q_ds,
+            inplace=True,
+            gate_first=True,
+            out=bad_ds_out,
+        )
+    assert torch.equal(w1_ds_ip.view(torch.uint8), w1_ds_before.view(torch.uint8))
+    assert torch.equal(s1_ds_ip, s1_ds_before)
+
+    # 4. MXFP8 & FP4 restore_weights: reject mismatched hidden_size and preserve w1 on bad scale
+    I_pad, H_pad = 64, 96
+    q_mx = QuantConfig(weight=QuantFormat.MXFP8, activation=QuantFormat.MXFP8)
+    w1_mx = _rand_e4m3((E, 2 * I_pad, H_pad), seed=133)
+    w2_mx = _rand_e4m3((E, H_pad, I_pad), seed=134)
+    s1_mx = torch.randint(1, 200, (E, 2 * I_pad, H_pad // 32), dtype=torch.uint8)
+    s2_mx = torch.randint(1, 200, (E, H_pad, I_pad // 32), dtype=torch.uint8)
+    v_mx = BatchInvariantFp8BlockConfig.prepare_quantized_weights(
+        w1_mx, s1_mx, w2_mx, s2_mx, quant=q_mx
+    )
+    w1_mx_before = v_mx["w1"].clone()
+    with pytest.raises(ValueError, match="hidden_size"):
+        BatchInvariantFp8BlockConfig.restore_weights(
+            v_mx["w1"],
+            quant=q_mx,
+            w1_block_scale=v_mx["w1_sf"],
+            hidden_size=128,
+            inplace=True,
+        )
+    assert torch.equal(v_mx["w1"].view(torch.uint8), w1_mx_before.view(torch.uint8))
+    with pytest.raises(ValueError, match="swizzled scale buffer"):
+        BatchInvariantFp8BlockConfig.restore_weights(
+            v_mx["w1"],
+            quant=q_mx,
+            w2_block_scale=v_mx["w2_sf"][:, :-1].contiguous(),
+            inplace=True,
+        )
+    assert torch.equal(v_mx["w1"].view(torch.uint8), w1_mx_before.view(torch.uint8))
+
+    # FP4 restore dimension mismatch and bad scale atomicity
+    q_mxfp4 = QuantConfig(weight=QuantFormat.MXFP4, activation=QuantFormat.MXFP4)
+    w1_fp4 = torch.randint(0, 256, (E, 2 * I_pad, H_pad // 2), dtype=torch.uint8)
+    w2_fp4 = torch.randint(0, 256, (E, H_pad, I_pad // 2), dtype=torch.uint8)
+    s1_fp4 = torch.randint(1, 200, (E, 2 * I_pad, H_pad // 32), dtype=torch.uint8)
+    s2_fp4 = torch.randint(1, 200, (E, H_pad, I_pad // 32), dtype=torch.uint8)
+    v_fp4 = BatchInvariantFp4Config.prepare_quantized_weights(
+        w1_fp4, s1_fp4, w2_fp4, s2_fp4, quant=q_mxfp4
+    )
+    w1_fp4_before = v_fp4["gemm1_weights"].clone()
+    with pytest.raises(ValueError, match="hidden_size"):
+        BatchInvariantFp4Config.restore_weights(
+            v_fp4["gemm1_weights"],
+            quant=q_mxfp4,
+            w1_block_scale=v_fp4["gemm1_weights_scale"],
+            hidden_size=128,
+            inplace=True,
+        )
+    assert torch.equal(v_fp4["gemm1_weights"], w1_fp4_before)
+    with pytest.raises(ValueError, match="swizzled scale buffer"):
+        BatchInvariantFp4Config.restore_weights(
+            v_fp4["gemm1_weights"],
+            quant=q_mxfp4,
+            w2_block_scale=v_fp4["gemm2_weights_scale"][:, :-1].contiguous(),
+            inplace=True,
+        )
+    assert torch.equal(v_fp4["gemm1_weights"], w1_fp4_before)
+
+    # 5. W4A16: misaligned prepared scale rejected; failed restore leaves w1 untouched
+    w1_w4 = torch.randint(0, 256, (E, 2 * I, H // 2), dtype=torch.uint8)
+    w2_w4 = torch.randint(0, 256, (E, H, I // 2), dtype=torch.uint8)
+    s1_w4 = torch.randint(1, 200, (E, 2 * I, H // 32), dtype=torch.uint8)
+    s2_w4 = torch.randint(1, 200, (E, H, I // 32), dtype=torch.uint8)
+    v_w4 = BatchInvariantW4A16Config.prepare_quantized_weights(
+        w1_w4, s1_w4, w2_w4, s2_w4
+    )
+    flat_pad = torch.empty(v_w4["s1t"].numel() + 1, dtype=torch.int32)
+    misaligned_s1t = flat_pad[1:].view(v_w4["s1t"].shape)
+    assert misaligned_s1t.data_ptr() % 16 != 0
+    with pytest.raises(ValueError, match="16-byte-aligned"):
+        BatchInvariantW4A16Config.prepare_quantized_weights(
+            v_w4["w1i"],
+            misaligned_s1t,
+            v_w4["w2"],
+            v_w4["s2t"],
+            prepared=True,
+        )
+    w1_w4_before = v_w4["w1i"].clone()
+    with pytest.raises(ValueError):
+        BatchInvariantW4A16Config.restore_weights(
+            v_w4["w1i"],
+            w2_block_scale=torch.zeros(E, 2, dtype=torch.int32),
+            inplace=True,
+        )
+    assert torch.equal(v_w4["w1i"], w1_w4_before)

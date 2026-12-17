@@ -16,7 +16,7 @@ Provides:
 from __future__ import annotations
 
 from collections import OrderedDict
-from typing import Any, Dict, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
 
@@ -32,6 +32,7 @@ from .spec_fp8bs import BLOCKS as FP8BS_BLOCKS
 from .spec_fp8bs import CLASS as FP8BS_CLASS
 from .spec_fp8bs import CLASS_OF as FP8BS_CLASS_OF
 from .spec_fp8bs import VIEW_PAIR as FP8BS_VIEW_PAIR
+from .spec_fp8bs import check_block as check_fp8bs_block
 from .spec_mxfp8 import BLOCK as MXFP8_BLOCK
 from .spec_mxfp8 import CLASS as MXFP8_CLASS
 from .spec_mxfp8 import VIEW_PAIR as MXFP8_VIEW_PAIR
@@ -251,6 +252,54 @@ def swap_fc1_halves_(t: torch.Tensor) -> torch.Tensor:
     return t
 
 
+def _validate_swizzle_out(
+    out: Optional[torch.Tensor],
+    E: int,
+    numel: int,
+    dev: torch.device,
+    *,
+    align_cls: Optional[str] = None,
+    name: str = "out",
+) -> None:
+    if out is None:
+        return
+    if (
+        not isinstance(out, torch.Tensor)
+        or tuple(out.shape) != (E, numel)
+        or out.dtype != torch.uint8
+        or _indexed_device(out.device) != _indexed_device(dev)
+        or not out.is_contiguous()
+    ):
+        raise ValueError(
+            f"out buffer for 128x4 scales must be contiguous uint8 {(E, numel)} on {dev}, "
+            f"got {type(out).__name__}"
+            + (
+                f" {tuple(out.shape)} {out.dtype} on {out.device}"
+                if isinstance(out, torch.Tensor)
+                else ""
+            )
+        )
+    if align_cls is not None:
+        check_weight_base(align_cls, name, out)
+
+
+def _swizzle_128x4_scatter(
+    sf: torch.Tensor,
+    E: int,
+    numel: int,
+    idx: torch.Tensor,
+    out: Optional[torch.Tensor],
+) -> torch.Tensor:
+    src = sf.view(torch.uint8).reshape(E, -1)
+    if out is not None:
+        out.zero_()
+        out[:, idx] = src
+        return out
+    buf = torch.zeros(E, numel, dtype=torch.uint8, device=sf.device)
+    buf[:, idx] = src
+    return buf
+
+
 def swizzle_128x4_experts(
     sf: torch.Tensor,
     rows: int,
@@ -263,31 +312,9 @@ def swizzle_128x4_experts(
     E = sf.shape[0]
     dev = sf.device
     numel = _quant_layout.sf_numel(rows, K, block, "128x4")
+    _validate_swizzle_out(out, E, numel, dev)
     idx = _quant_layout._offsets(rows, K, block, "128x4", dev).reshape(-1)
-    src = sf.view(torch.uint8).reshape(E, -1)
-    if out is not None:
-        if (
-            not isinstance(out, torch.Tensor)
-            or tuple(out.shape) != (E, numel)
-            or out.dtype != torch.uint8
-            or _indexed_device(out.device) != _indexed_device(dev)
-            or not out.is_contiguous()
-        ):
-            raise ValueError(
-                f"out buffer for 128x4 scales must be contiguous uint8 {(E, numel)} on {dev}, "
-                f"got {type(out).__name__}"
-                + (
-                    f" {tuple(out.shape)} {out.dtype} on {out.device}"
-                    if isinstance(out, torch.Tensor)
-                    else ""
-                )
-            )
-        out.zero_()
-        out[:, idx] = src
-        return out
-    buf = torch.zeros(E, numel, dtype=torch.uint8, device=dev)
-    buf[:, idx] = src
-    return buf
+    return _swizzle_128x4_scatter(sf, E, numel, idx, out)
 
 
 def unswizzle_128x4_experts(
@@ -309,13 +336,40 @@ def unswizzle_128x4_experts(
     return sf_flat.view(torch.uint8)[:, idx].reshape(E, rows, nb).contiguous()
 
 
-def _copy_into(
-    src: torch.Tensor, dst: Optional[torch.Tensor], name: str
-) -> torch.Tensor:
-    """Copy ``src`` in-place into ``dst`` when provided (preserving ``data_ptr()``), else return ``src``."""
-    if dst is None:
-        return src
+def _check_prepared_tensor(
+    cls: str, name: str, t: torch.Tensor, dev: torch.device
+) -> None:
+    if _indexed_device(t.device) != _indexed_device(dev) or not t.is_contiguous():
+        raise ValueError(
+            f"{cls}: prepared=True aliases {name} with no copy: {name} must be contiguous on {dev}, "
+            f"got {t.device}, contiguous={t.is_contiguous()}"
+        )
+
+
+def _tensors_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
     if (
+        _indexed_device(a.device) != _indexed_device(b.device)
+        or a.numel() == 0
+        or b.numel() == 0
+    ):
+        return False
+    a_start = a.data_ptr()
+    a_end = a_start + a.numel() * a.element_size()
+    b_start = b.data_ptr()
+    b_end = b_start + b.numel() * b.element_size()
+    return a_start < b_end and b_start < a_end
+
+
+def _validate_copy_dst(
+    src: torch.Tensor,
+    dst: Optional[torch.Tensor],
+    name: str,
+    *,
+    align_cls: Optional[str] = None,
+    check_host_align: bool = False,
+) -> None:
+    target = src if dst is None else dst
+    if dst is not None and (
         not isinstance(dst, torch.Tensor)
         or tuple(dst.shape) != tuple(src.shape)
         or dst.dtype != src.dtype
@@ -325,8 +379,50 @@ def _copy_into(
         raise ValueError(
             f"out[{name!r}] must be contiguous {src.dtype} {tuple(src.shape)} on {src.device}"
         )
-    dst.copy_(src)
-    return dst
+    if align_cls is not None:
+        if check_host_align:
+            if target.data_ptr() % WEIGHT_BASE_ALIGN:
+                raise ValueError(
+                    f"{align_cls}: {name} must start at a {WEIGHT_BASE_ALIGN}-byte-aligned address"
+                )
+        else:
+            check_weight_base(align_cls, name, target)
+
+
+def _validate_copies(
+    entries: Sequence[Tuple[torch.Tensor, Optional[torch.Tensor], str, Optional[str]]],
+    *,
+    check_host_align: bool = False,
+) -> None:
+    for src, dst, name, align_cls in entries:
+        _validate_copy_dst(
+            src,
+            dst,
+            name,
+            align_cls=align_cls,
+            check_host_align=check_host_align,
+        )
+
+
+def _commit_copies(
+    entries: Sequence[Tuple[torch.Tensor, Optional[torch.Tensor], str, Optional[str]]],
+) -> List[torch.Tensor]:
+    staged: List[torch.Tensor] = [src for src, _, _, _ in entries]
+    for i, (src, dst, _, _) in enumerate(entries):
+        if dst is not None and any(
+            entries[j][1] is not None and _tensors_overlap(src, entries[j][1])
+            for j in range(i)
+        ):
+            staged[i] = src.clone()
+    out_list: List[torch.Tensor] = []
+    for src, (_, dst, _, _) in zip(staged, entries, strict=True):
+        if dst is None:
+            out_list.append(src)
+        else:
+            if src.data_ptr() != dst.data_ptr():
+                dst.copy_(src)
+            out_list.append(dst)
+    return out_list
 
 
 def _check_inplace_prepared(inplace: bool, prepared: bool, who: str) -> None:
@@ -401,24 +497,27 @@ def prepare_bf16_weights(
             "H and I must be multiples of 8 (16-byte-aligned bf16 operands)"
         )
     dev = w1.device if device is None else torch.device(device)
-    if inplace and (
-        _indexed_device(w1.device) != _indexed_device(dev) or not w1.is_contiguous()
-    ):
-        raise ValueError(
-            f"moe.bf16: inplace=True permutes w1 in its own storage: w1 must be contiguous on {dev}, "
-            f"got {w1.device}, contiguous={w1.is_contiguous()}"
-        )
-    w2v = w2.to(dev).contiguous()
-    check_weight_base("moe.bf16", "w2", w2v)
     if prepared:
-        w1i = w1.to(dev).contiguous()
-        check_weight_base("moe.bf16", "w1", w1i)
-    elif inplace:
+        _check_prepared_tensor("moe.bf16", "w1", w1, dev)
+        _check_prepared_tensor("moe.bf16", "w2", w2, dev)
         check_weight_base("moe.bf16", "w1", w1)
+        check_weight_base("moe.bf16", "w2", w2)
+        w1i, w2v = w1, w2
+    elif inplace:
+        if _indexed_device(w1.device) != _indexed_device(dev) or not w1.is_contiguous():
+            raise ValueError(
+                f"moe.bf16: inplace=True permutes w1 in its own storage: w1 must be contiguous on {dev}, "
+                f"got {w1.device}, contiguous={w1.is_contiguous()}"
+            )
+        check_weight_base("moe.bf16", "w1", w1)
+        w2v = w2.to(dev).contiguous()
+        check_weight_base("moe.bf16", "w2", w2v)
         if gated:
             interleave_fc1_(w1, gate_first=gate_first)
         w1i = w1
     else:
+        w2v = w2.to(dev).contiguous()
+        check_weight_base("moe.bf16", "w2", w2v)
         w1d = w1.to(dev)
         w1i = interleave_fc1(w1d, gate_first=gate_first) if gated else w1d.contiguous()
         check_weight_base("moe.bf16", "w1", w1i)
@@ -679,27 +778,37 @@ def prepare_fp8_per_tensor_quantized_weights(
             clone=False,
         )
 
-    s_w1 = _copy_into(s_w1, _out_tensor(out, "s_w1"), "s_w1")
-    s_w2 = _copy_into(s_w2, _out_tensor(out, "s_w2"), "s_w2")
-    s_x = _copy_into(s_x, _out_tensor(out, "s_x"), "s_x")
-    s_inter = _copy_into(s_inter, _out_tensor(out, "s_inter"), "s_inter")
-    m_x = _copy_into(m_x, _out_tensor(out, "m_x"), "m_x")
-    m_inter = _copy_into(m_inter, _out_tensor(out, "m_inter"), "m_inter")
+    scale_copies = [
+        (s_w1, _out_tensor(out, "s_w1"), "s_w1", None),
+        (s_w2, _out_tensor(out, "s_w2"), "s_w2", None),
+        (s_x, _out_tensor(out, "s_x"), "s_x", None),
+        (s_inter, _out_tensor(out, "s_inter"), "s_inter", None),
+        (m_x, _out_tensor(out, "m_x"), "m_x", None),
+        (m_inter, _out_tensor(out, "m_inter"), "m_inter", None),
+    ]
+    _validate_copies(scale_copies)
 
-    w2v = w2.to(dev).contiguous()
-    check_weight_base(cls, "w2", w2v)
     if prepared:
-        w1i = w1.to(dev).contiguous()
-        check_weight_base(cls, "w1", w1i)
+        _check_prepared_tensor(cls, "w1", w1, dev)
+        _check_prepared_tensor(cls, "w2", w2, dev)
+        check_weight_base(cls, "w1", w1)
+        check_weight_base(cls, "w2", w2)
+        w1i, w2v = w1, w2
     elif inplace:
         check_weight_base(cls, "w1", w1)
-        if gated:
-            interleave_fc1_(w1, gate_first=gate_first)
+        w2v = w2.to(dev).contiguous()
+        check_weight_base(cls, "w2", w2v)
         w1i = w1
     else:
+        w2v = w2.to(dev).contiguous()
+        check_weight_base(cls, "w2", w2v)
         w1d = w1.to(dev)
         w1i = interleave_fc1(w1d, gate_first=gate_first) if gated else w1d.contiguous()
         check_weight_base(cls, "w1", w1i)
+
+    s_w1, s_w2, s_x, s_inter, m_x, m_inter = _commit_copies(scale_copies)
+    if inplace and gated:
+        interleave_fc1_(w1, gate_first=gate_first)
     return _WeightView(
         {
             "w1q": w1i,
@@ -791,17 +900,16 @@ def prepare_fp8_block_quantized_weights(
                 f"{FP8BS_CLASS}: w1_block_scale {tuple(w1_block_scale.shape)} does not tile w1 {tuple(w1.shape)}"
             )
         inferred_block = N1 // w1_block_scale.shape[1]
-        block = (
-            inferred_block
-            if deepseek_fp8_block_size is None
-            else int(deepseek_fp8_block_size)
-        )
-        if block not in FP8BS_BLOCKS:
-            raise unsupported(
-                FP8BS_CLASS,
-                f"a scale block of {block} rows",
-                f"one of {FP8BS_BLOCKS} (deepseek_fp8_block_size)",
-            )
+        if deepseek_fp8_block_size is None:
+            block = inferred_block
+            if block not in FP8BS_BLOCKS:
+                raise unsupported(
+                    FP8BS_CLASS,
+                    f"a scale block of {block} rows",
+                    f"one of {FP8BS_BLOCKS} (deepseek_fp8_block_size)",
+                )
+        else:
+            block = check_fp8bs_block(deepseek_fp8_block_size)
         if block != inferred_block:
             raise ValueError(
                 f"{FP8BS_CLASS}: deepseek_fp8_block_size={block} does not match w1_block_scale implied block={inferred_block}"
@@ -827,54 +935,64 @@ def prepare_fp8_block_quantized_weights(
                 )
             if not prepared:
                 _check_fp8bs_scales_finite(sf, what, name)
-        if inplace and (
-            _indexed_device(w1.device) != _indexed_device(dev) or not w1.is_contiguous()
-        ):
-            raise ValueError(
-                f"{name}: inplace=True permutes w1 in its own storage: w1 must be contiguous on {dev}, "
-                f"got {w1.device}, contiguous={w1.is_contiguous()}"
-            )
-        w2v = w2.to(dev).contiguous()
-        check_weight_base(name, "w2", w2v)
         if prepared:
-            w1v = w1.to(dev).contiguous()
-            check_weight_base(name, "w1", w1v)
-            s1v = _copy_into(
-                w1_block_scale.to(dev).contiguous(), _out_tensor(out, "w1_sf"), "w1_sf"
-            )
-            s2v = _copy_into(
-                w2_block_scale.to(dev).contiguous(), _out_tensor(out, "w2_sf"), "w2_sf"
-            )
-        elif inplace:
+            _check_prepared_tensor(name, "w1", w1, dev)
+            _check_prepared_tensor(name, "w2", w2, dev)
+            _check_prepared_tensor(name, "w1_block_scale", w1_block_scale, dev)
+            _check_prepared_tensor(name, "w2_block_scale", w2_block_scale, dev)
             check_weight_base(name, "w1", w1)
+            check_weight_base(name, "w2", w2)
+            sf_copies = [
+                (w1_block_scale, _out_tensor(out, "w1_sf"), "w1_sf", name),
+                (w2_block_scale, _out_tensor(out, "w2_sf"), "w2_sf", name),
+            ]
+            _validate_copies(sf_copies)
+            s1v, s2v = _commit_copies(sf_copies)
+            w1v, w2v = w1, w2
+        elif inplace:
+            if (
+                _indexed_device(w1.device) != _indexed_device(dev)
+                or not w1.is_contiguous()
+            ):
+                raise ValueError(
+                    f"{name}: inplace=True permutes w1 in its own storage: w1 must be contiguous on {dev}, "
+                    f"got {w1.device}, contiguous={w1.is_contiguous()}"
+                )
+            check_weight_base(name, "w1", w1)
+            w2v = w2.to(dev).contiguous()
+            check_weight_base(name, "w2", w2v)
+            swap_s1_inplace = (
+                gated
+                and gate_first
+                and out is None
+                and _indexed_device(w1_block_scale.device) == _indexed_device(dev)
+                and w1_block_scale.is_contiguous()
+            )
+            s2_src = w2_block_scale.to(dev).contiguous()
+            if swap_s1_inplace:
+                check_weight_base(name, "w1_sf", w1_block_scale)
+                sf_copies = [(s2_src, _out_tensor(out, "w2_sf"), "w2_sf", name)]
+                _validate_copies(sf_copies)
+                (s2v,) = _commit_copies(sf_copies)
+                s1v = swap_fc1_halves_(w1_block_scale)
+            else:
+                s1_src = (
+                    swap_fc1_halves(w1_block_scale.to(dev))
+                    if (gated and gate_first)
+                    else w1_block_scale.to(dev).contiguous()
+                )
+                sf_copies = [
+                    (s1_src, _out_tensor(out, "w1_sf"), "w1_sf", name),
+                    (s2_src, _out_tensor(out, "w2_sf"), "w2_sf", name),
+                ]
+                _validate_copies(sf_copies)
+                s1v, s2v = _commit_copies(sf_copies)
             if gated:
                 interleave_fc1_(w1, gate_first=gate_first)
             w1v = w1
-            if gated and gate_first:
-                if (
-                    out is None
-                    and _indexed_device(w1_block_scale.device) == _indexed_device(dev)
-                    and w1_block_scale.is_contiguous()
-                ):
-                    s1v = swap_fc1_halves_(w1_block_scale)
-                else:
-                    s1v = _copy_into(
-                        swap_fc1_halves(w1_block_scale.to(dev)),
-                        _out_tensor(out, "w1_sf"),
-                        "w1_sf",
-                    )
-            else:
-                s1v = _copy_into(
-                    w1_block_scale.to(dev).contiguous(),
-                    _out_tensor(out, "w1_sf"),
-                    "w1_sf",
-                )
-            s2v = _copy_into(
-                w2_block_scale.to(dev).contiguous(),
-                _out_tensor(out, "w2_sf"),
-                "w2_sf",
-            )
         else:
+            w2v = w2.to(dev).contiguous()
+            check_weight_base(name, "w2", w2v)
             w1d = w1.to(dev)
             w1v = (
                 interleave_fc1(w1d, gate_first=gate_first)
@@ -886,12 +1004,13 @@ def prepare_fp8_block_quantized_weights(
             s1_src = (
                 swap_fc1_halves(s1d) if (gated and gate_first) else s1d.contiguous()
             )
-            s1v = _copy_into(s1_src, _out_tensor(out, "w1_sf"), "w1_sf")
-            s2v = _copy_into(
-                w2_block_scale.to(dev).contiguous(), _out_tensor(out, "w2_sf"), "w2_sf"
-            )
-        check_weight_base(name, "w1_sf", s1v)
-        check_weight_base(name, "w2_sf", s2v)
+            s2_src = w2_block_scale.to(dev).contiguous()
+            sf_copies = [
+                (s1_src, _out_tensor(out, "w1_sf"), "w1_sf", name),
+                (s2_src, _out_tensor(out, "w2_sf"), "w2_sf", name),
+            ]
+            _validate_copies(sf_copies)
+            s1v, s2v = _commit_copies(sf_copies)
         return _WeightView(
             {
                 "quant": FP8BS_VIEW_PAIR,
@@ -907,7 +1026,11 @@ def prepare_fp8_block_quantized_weights(
         )
 
     if pair_name == MXFP8_VIEW_PAIR:
-        if deepseek_fp8_block_size is not None and deepseek_fp8_block_size != 128:
+        if deepseek_fp8_block_size is not None and (
+            isinstance(deepseek_fp8_block_size, bool)
+            or not isinstance(deepseek_fp8_block_size, int)
+            or deepseek_fp8_block_size != 128
+        ):
             raise ValueError(
                 "deepseek_fp8_block_size is a dimension of the DeepSeekFp8 pair only"
             )
@@ -944,20 +1067,29 @@ def prepare_fp8_block_quantized_weights(
                         f"{what} {sf.dtype} {tuple(sf.shape)}",
                         f"128x4 swizzled UE8M0 scales {list(want)} when prepared=True",
                     )
-            w1v = w1.to(dev).contiguous()
-            w2v = w2.to(dev).contiguous()
-            check_weight_base(MXFP8_CLASS, "w1", w1v)
-            check_weight_base(MXFP8_CLASS, "w2", w2v)
-            s1v = _copy_into(
-                w1_block_scale.to(dev).view(torch.uint8).contiguous(),
-                _out_tensor(out, "w1_sf"),
-                "w1_sf",
-            )
-            s2v = _copy_into(
-                w2_block_scale.to(dev).view(torch.uint8).contiguous(),
-                _out_tensor(out, "w2_sf"),
-                "w2_sf",
-            )
+            _check_prepared_tensor(MXFP8_CLASS, "w1", w1, dev)
+            _check_prepared_tensor(MXFP8_CLASS, "w2", w2, dev)
+            _check_prepared_tensor(MXFP8_CLASS, "w1_block_scale", w1_block_scale, dev)
+            _check_prepared_tensor(MXFP8_CLASS, "w2_block_scale", w2_block_scale, dev)
+            check_weight_base(MXFP8_CLASS, "w1", w1)
+            check_weight_base(MXFP8_CLASS, "w2", w2)
+            sf_copies = [
+                (
+                    w1_block_scale.view(torch.uint8),
+                    _out_tensor(out, "w1_sf"),
+                    "w1_sf",
+                    MXFP8_CLASS,
+                ),
+                (
+                    w2_block_scale.view(torch.uint8),
+                    _out_tensor(out, "w2_sf"),
+                    "w2_sf",
+                    MXFP8_CLASS,
+                ),
+            ]
+            _validate_copies(sf_copies)
+            s1v, s2v = _commit_copies(sf_copies)
+            w1v, w2v = w1, w2
         else:
             for what, sf, rows, K in (
                 ("w1_block_scale", w1_block_scale, N1, H),
@@ -970,32 +1102,35 @@ def prepare_fp8_block_quantized_weights(
                         f"{what} {sf.dtype} {tuple(sf.shape)}",
                         f"linear UE8M0 scales {list(want_lin)} (row-major; pass prepared=True for 128x4 swizzled buffers)",
                     )
-            if inplace and (
-                _indexed_device(w1.device) != _indexed_device(dev)
-                or not w1.is_contiguous()
-            ):
-                raise ValueError(
-                    f"{MXFP8_CLASS}: inplace=True permutes w1 in its own storage: w1 must be contiguous on {dev}, "
-                    f"got {w1.device}, contiguous={w1.is_contiguous()}"
-                )
+            if inplace:
+                if (
+                    _indexed_device(w1.device) != _indexed_device(dev)
+                    or not w1.is_contiguous()
+                ):
+                    raise ValueError(
+                        f"{MXFP8_CLASS}: inplace=True permutes w1 in its own storage: w1 must be contiguous on {dev}, "
+                        f"got {w1.device}, contiguous={w1.is_contiguous()}"
+                    )
+                check_weight_base(MXFP8_CLASS, "w1", w1)
             w2v = w2.to(dev).contiguous()
             check_weight_base(MXFP8_CLASS, "w2", w2v)
+            numel1 = _quant_layout.sf_numel(N1, H, MXFP8_BLOCK, "128x4")
+            numel2 = _quant_layout.sf_numel(H, I, MXFP8_BLOCK, "128x4")
+            out_s1 = _out_tensor(out, "w1_sf")
+            out_s2 = _out_tensor(out, "w2_sf")
+            _validate_swizzle_out(
+                out_s1, E, numel1, dev, align_cls=MXFP8_CLASS, name="w1_sf"
+            )
+            _validate_swizzle_out(
+                out_s2, E, numel2, dev, align_cls=MXFP8_CLASS, name="w2_sf"
+            )
+            idx1 = _quant_layout._offsets(N1, H, MXFP8_BLOCK, "128x4", dev).reshape(-1)
+            idx2 = _quant_layout._offsets(H, I, MXFP8_BLOCK, "128x4", dev).reshape(-1)
             s1_lin = w1_block_scale.to(dev).view(torch.uint8)
             if gated:
                 s1_lin = interleave_fc1(s1_lin, gate_first=gate_first)
             s2_lin = w2_block_scale.to(dev).view(torch.uint8)
-            s1v = swizzle_128x4_experts(
-                s1_lin, N1, H, MXFP8_BLOCK, out=_out_tensor(out, "w1_sf")
-            )
-            s2v = swizzle_128x4_experts(
-                s2_lin, H, I, MXFP8_BLOCK, out=_out_tensor(out, "w2_sf")
-            )
-            if inplace:
-                check_weight_base(MXFP8_CLASS, "w1", w1)
-                if gated:
-                    interleave_fc1_(w1, gate_first=gate_first)
-                w1v = w1
-            else:
+            if not inplace:
                 w1d = w1.to(dev)
                 w1v = (
                     interleave_fc1(w1d, gate_first=gate_first)
@@ -1003,6 +1138,12 @@ def prepare_fp8_block_quantized_weights(
                     else w1d.contiguous()
                 )
                 check_weight_base(MXFP8_CLASS, "w1", w1v)
+            s1v = _swizzle_128x4_scatter(s1_lin, E, numel1, idx1, out_s1)
+            s2v = _swizzle_128x4_scatter(s2_lin, E, numel2, idx2, out_s2)
+            if inplace:
+                if gated:
+                    interleave_fc1_(w1, gate_first=gate_first)
+                w1v = w1
         return _WeightView(
             {
                 "quant": MXFP8_VIEW_PAIR,
@@ -1032,12 +1173,55 @@ def restore_fp8_block_weights(
     gate_first: bool = False,
 ) -> Any:
     E, N1, H_w1 = w1.shape
-    H = H_w1 if hidden_size is None else int(hidden_size)
-    I = (
-        (N1 // 2 if gated else N1)
-        if intermediate_size is None
-        else int(intermediate_size)
-    )
+    if gated and N1 % 2:
+        raise ValueError(f"gated w1 must have even N1, got {tuple(w1.shape)}")
+    I_w1 = N1 // 2 if gated else N1
+    if hidden_size is not None and int(hidden_size) != H_w1:
+        raise ValueError(
+            f"hidden_size={hidden_size} does not match w1 width {H_w1} (w1 {tuple(w1.shape)})"
+        )
+    if intermediate_size is not None and int(intermediate_size) != I_w1:
+        raise ValueError(
+            f"intermediate_size={intermediate_size} does not match w1 intermediate {I_w1} "
+            f"(w1 {tuple(w1.shape)}, gated={gated})"
+        )
+    H, I = H_w1, I_w1
+    if pair_name not in (FP8BS_VIEW_PAIR, MXFP8_VIEW_PAIR):
+        raise ValueError(f"Unknown fp8-block pair {pair_name!r}")
+
+    s1_out = None
+    s2_out = None
+    swap_s1_inplace = False
+    if w1_block_scale is not None or w2_block_scale is not None:
+        if pair_name == FP8BS_VIEW_PAIR:
+            if w1_block_scale is not None:
+                if gated and gate_first:
+                    if inplace:
+                        if w1_block_scale.dim() != 3 or w1_block_scale.shape[1] % 2:
+                            raise ValueError(
+                                f"w1_block_scale must be 3-D with even N-blocks for gated restore, "
+                                f"got {tuple(w1_block_scale.shape)}"
+                            )
+                        swap_s1_inplace = True
+                    else:
+                        s1_out = swap_fc1_halves(w1_block_scale)
+                else:
+                    s1_out = w1_block_scale if inplace else w1_block_scale.clone()
+            if w2_block_scale is not None:
+                s2_out = w2_block_scale if inplace else w2_block_scale.clone()
+        else:
+            if w1_block_scale is not None:
+                lin1 = unswizzle_128x4_experts(w1_block_scale, N1, H, MXFP8_BLOCK)
+                s1_out = (
+                    uninterleave_fc1(lin1, gate_first=gate_first) if gated else lin1
+                )
+                if w1_block_scale.dtype != torch.uint8:
+                    s1_out = s1_out.view(w1_block_scale.dtype)
+            if w2_block_scale is not None:
+                s2_out = unswizzle_128x4_experts(w2_block_scale, H, I, MXFP8_BLOCK)
+                if w2_block_scale.dtype != torch.uint8:
+                    s2_out = s2_out.view(w2_block_scale.dtype)
+
     w1_out = (
         (
             uninterleave_fc1_(w1, gate_first=gate_first)
@@ -1047,36 +1231,11 @@ def restore_fp8_block_weights(
         if gated
         else (w1 if inplace else w1.clone())
     )
+    if swap_s1_inplace:
+        assert w1_block_scale is not None
+        s1_out = swap_fc1_halves_(w1_block_scale)
     if w1_block_scale is None and w2_block_scale is None:
         return w1_out
-
-    s1_out = None
-    s2_out = None
-    if pair_name == FP8BS_VIEW_PAIR:
-        if w1_block_scale is not None:
-            if gated and gate_first:
-                s1_out = (
-                    swap_fc1_halves_(w1_block_scale)
-                    if inplace
-                    else swap_fc1_halves(w1_block_scale)
-                )
-            else:
-                s1_out = w1_block_scale if inplace else w1_block_scale.clone()
-        if w2_block_scale is not None:
-            s2_out = w2_block_scale if inplace else w2_block_scale.clone()
-    elif pair_name == MXFP8_VIEW_PAIR:
-        if w1_block_scale is not None:
-            lin1 = unswizzle_128x4_experts(w1_block_scale, N1, H, MXFP8_BLOCK)
-            s1_out = uninterleave_fc1(lin1, gate_first=gate_first) if gated else lin1
-            if w1_block_scale.dtype != torch.uint8:
-                s1_out = s1_out.view(w1_block_scale.dtype)
-        if w2_block_scale is not None:
-            s2_out = unswizzle_128x4_experts(w2_block_scale, H, I, MXFP8_BLOCK)
-            if w2_block_scale.dtype != torch.uint8:
-                s2_out = s2_out.view(w2_block_scale.dtype)
-    else:
-        raise ValueError(f"Unknown fp8-block pair {pair_name!r}")
-
     if w2_block_scale is None:
         return w1_out, s1_out
     if w1_block_scale is None:
@@ -1303,6 +1462,9 @@ def prepare_fp4_quantized_weights(
     alpha1 = alpha2 = gs_inter = inv_inter = None
     validate = not prepared
     clone_scales = not prepared
+    scale_copies: List[
+        Tuple[torch.Tensor, Optional[torch.Tensor], str, Optional[str]]
+    ] = []
     if pair.scaled:
         assert global_scales is not None
         alpha1 = _fp4_scale_vector(
@@ -1323,8 +1485,12 @@ def prepare_fp4_quantized_weights(
             clone=clone_scales,
             prepared=prepared,
         )
-        alpha1 = _copy_into(alpha1, _out_tensor(out, "gemm1_alpha"), "gemm1_alpha")
-        alpha2 = _copy_into(alpha2, _out_tensor(out, "gemm2_alpha"), "gemm2_alpha")
+        scale_copies.extend(
+            [
+                (alpha1, _out_tensor(out, "gemm1_alpha"), "gemm1_alpha", None),
+                (alpha2, _out_tensor(out, "gemm2_alpha"), "gemm2_alpha", None),
+            ]
+        )
         if intermediate == "static":
             gs_inter_src = (
                 torch.ones(E, dtype=torch.float32, device=dev)
@@ -1351,58 +1517,86 @@ def prepare_fp4_quantized_weights(
                 )
             else:
                 inv_inter_src = torch.reciprocal(gs_inter_src).contiguous()
-            gs_inter = _copy_into(
-                gs_inter_src,
-                _out_tensor(out, "intermediate_scale"),
-                "intermediate_scale",
-            )
-            inv_inter = _copy_into(
-                inv_inter_src,
-                _out_tensor(out, "intermediate_inv_scale"),
-                "intermediate_inv_scale",
+            scale_copies.extend(
+                [
+                    (
+                        gs_inter_src,
+                        _out_tensor(out, "intermediate_scale"),
+                        "intermediate_scale",
+                        None,
+                    ),
+                    (
+                        inv_inter_src,
+                        _out_tensor(out, "intermediate_inv_scale"),
+                        "intermediate_inv_scale",
+                        None,
+                    ),
+                ]
             )
 
-    if inplace and (
-        _indexed_device(w1.device) != _indexed_device(dev) or not w1.is_contiguous()
-    ):
-        raise ValueError(
-            f"{pair.cls}: inplace=True permutes w1 in its own storage: w1 must be contiguous on {dev}, got "
-            f"{w1.device}, contiguous={w1.is_contiguous()}"
-        )
     align = UNPACKED_E2M1_BASE_ALIGN if in_fmt == "mxfp4w8a" else WEIGHT_BASE_ALIGN
-    w2p = w2.to(dev).contiguous()
-    check_weight_base(pair.cls, "w2", w2p, align)
     if prepared:
-        w1p = w1.to(dev).contiguous()
-        check_weight_base(pair.cls, "w1", w1p, align)
-        w1_sf = _copy_into(
-            w1_block_scale.to(dev).view(torch.uint8).contiguous(),
-            _out_tensor(out, "gemm1_weights_scale"),
-            "gemm1_weights_scale",
+        _check_prepared_tensor(pair.cls, "w1", w1, dev)
+        _check_prepared_tensor(pair.cls, "w2", w2, dev)
+        _check_prepared_tensor(pair.cls, "w1_block_scale", w1_block_scale, dev)
+        _check_prepared_tensor(pair.cls, "w2_block_scale", w2_block_scale, dev)
+        check_weight_base(pair.cls, "w1", w1, align)
+        check_weight_base(pair.cls, "w2", w2, align)
+        scale_copies.extend(
+            [
+                (
+                    w1_block_scale.view(torch.uint8),
+                    _out_tensor(out, "gemm1_weights_scale"),
+                    "gemm1_weights_scale",
+                    pair.cls,
+                ),
+                (
+                    w2_block_scale.view(torch.uint8),
+                    _out_tensor(out, "gemm2_weights_scale"),
+                    "gemm2_weights_scale",
+                    pair.cls,
+                ),
+            ]
         )
-        w2_sf = _copy_into(
-            w2_block_scale.to(dev).view(torch.uint8).contiguous(),
-            _out_tensor(out, "gemm2_weights_scale"),
-            "gemm2_weights_scale",
-        )
+        _validate_copies(scale_copies)
+        committed = _commit_copies(scale_copies)
+        w1_sf, w2_sf = committed[-2], committed[-1]
+        if pair.scaled:
+            alpha1, alpha2 = committed[0], committed[1]
+            if intermediate == "static":
+                gs_inter, inv_inter = committed[2], committed[3]
+        w1p, w2p = w1, w2
     else:
+        if inplace:
+            if (
+                _indexed_device(w1.device) != _indexed_device(dev)
+                or not w1.is_contiguous()
+            ):
+                raise ValueError(
+                    f"{pair.cls}: inplace=True permutes w1 in its own storage: w1 must be contiguous on {dev}, got "
+                    f"{w1.device}, contiguous={w1.is_contiguous()}"
+                )
+            check_weight_base(pair.cls, "w1", w1, align)
+        w2p = w2.to(dev).contiguous()
+        check_weight_base(pair.cls, "w2", w2p, align)
+        _validate_copies(scale_copies)
+        numel1 = pair.sf_numel(N1, H)
+        numel2 = pair.sf_numel(H, I)
+        out_s1 = _out_tensor(out, "gemm1_weights_scale")
+        out_s2 = _out_tensor(out, "gemm2_weights_scale")
+        _validate_swizzle_out(
+            out_s1, E, numel1, dev, align_cls=pair.cls, name="gemm1_weights_scale"
+        )
+        _validate_swizzle_out(
+            out_s2, E, numel2, dev, align_cls=pair.cls, name="gemm2_weights_scale"
+        )
+        idx1 = _quant_layout._offsets(N1, H, pair.block, "128x4", dev).reshape(-1)
+        idx2 = _quant_layout._offsets(H, I, pair.block, "128x4", dev).reshape(-1)
         s1 = w1_block_scale.to(dev).view(torch.uint8)
         if gated:
             s1 = interleave_fc1(s1, gate_first=gate_first)
         s2 = w2_block_scale.to(dev).view(torch.uint8)
-        w1_sf = swizzle_128x4_experts(
-            s1, N1, H, pair.block, out=_out_tensor(out, "gemm1_weights_scale")
-        )
-        w2_sf = swizzle_128x4_experts(
-            s2, H, I, pair.block, out=_out_tensor(out, "gemm2_weights_scale")
-        )
-        del s1, s2
-        if inplace:
-            w1p = w1
-            check_weight_base(pair.cls, "w1", w1p, align)
-            if gated:
-                interleave_fc1_(w1p, gate_first=gate_first)
-        else:
+        if not inplace:
             w1d = w1.to(dev)
             w1p = (
                 interleave_fc1(w1d, gate_first=gate_first)
@@ -1410,6 +1604,18 @@ def prepare_fp4_quantized_weights(
                 else w1d.contiguous()
             )
             check_weight_base(pair.cls, "w1", w1p, align)
+        committed = _commit_copies(scale_copies)
+        if pair.scaled:
+            alpha1, alpha2 = committed[0], committed[1]
+            if intermediate == "static":
+                gs_inter, inv_inter = committed[2], committed[3]
+        w1_sf = _swizzle_128x4_scatter(s1, E, numel1, idx1, out_s1)
+        w2_sf = _swizzle_128x4_scatter(s2, E, numel2, idx2, out_s2)
+        del s1, s2
+        if inplace:
+            if gated:
+                interleave_fc1_(w1, gate_first=gate_first)
+            w1p = w1
 
     v: Dict[str, Any] = {
         "quant": pair.name,
@@ -1447,23 +1653,20 @@ def restore_fp4_weights(
     gate_first: bool = False,
 ) -> Any:
     E, N1, H2 = w1.shape
-    H = 2 * H2 if hidden_size is None else int(hidden_size)
-    I = (
-        (N1 // 2 if gated else N1)
-        if intermediate_size is None
-        else int(intermediate_size)
-    )
-    w1_out = (
-        (
-            uninterleave_fc1_(w1, gate_first=gate_first)
-            if inplace
-            else uninterleave_fc1(w1, gate_first=gate_first)
+    if gated and N1 % 2:
+        raise ValueError(f"gated w1 must have even N1, got {tuple(w1.shape)}")
+    H_w1 = 2 * H2
+    I_w1 = N1 // 2 if gated else N1
+    if hidden_size is not None and int(hidden_size) != H_w1:
+        raise ValueError(
+            f"hidden_size={hidden_size} does not match w1 width {H_w1} (packed w1 {tuple(w1.shape)})"
         )
-        if gated
-        else (w1 if inplace else w1.clone())
-    )
-    if w1_block_scale is None and w2_block_scale is None:
-        return w1_out
+    if intermediate_size is not None and int(intermediate_size) != I_w1:
+        raise ValueError(
+            f"intermediate_size={intermediate_size} does not match w1 intermediate {I_w1} "
+            f"(w1 {tuple(w1.shape)}, gated={gated})"
+        )
+    H, I = H_w1, I_w1
     s1_out = None
     s2_out = None
     if w1_block_scale is not None:
@@ -1475,6 +1678,17 @@ def restore_fp4_weights(
         s2_out = unswizzle_128x4_experts(w2_block_scale, H, I, pair.block)
         if w2_block_scale.dtype != torch.uint8:
             s2_out = s2_out.view(w2_block_scale.dtype)
+    w1_out = (
+        (
+            uninterleave_fc1_(w1, gate_first=gate_first)
+            if inplace
+            else uninterleave_fc1(w1, gate_first=gate_first)
+        )
+        if gated
+        else (w1 if inplace else w1.clone())
+    )
+    if w1_block_scale is None and w2_block_scale is None:
+        return w1_out
     if w2_block_scale is None:
         return w1_out, s1_out
     if w1_block_scale is None:
@@ -1527,18 +1741,7 @@ def prepare_w4a16_quantized_weights(
             f"H ({H}) and I ({I}) must be multiples of {W4A16_K_ALIGN} (whole 128-element decode stages)"
         )
     dev = w1.device if device is None else torch.device(device)
-    if inplace and (
-        _indexed_device(w1.device) != _indexed_device(dev) or not w1.is_contiguous()
-    ):
-        raise ValueError(
-            f"moe.w4a16: inplace=True permutes w1 in its own storage: w1 must be contiguous on {dev}, "
-            f"got {w1.device}, contiguous={w1.is_contiguous()}"
-        )
-    w2v = w2.to(dev).contiguous()
-    if w2v.data_ptr() % WEIGHT_BASE_ALIGN:
-        raise ValueError(
-            f"MoEWeightsW4A16.from_quantized: w2 must start at a {WEIGHT_BASE_ALIGN}-byte-aligned address"
-        )
+    align_cls = "MoEWeightsW4A16.from_quantized"
     if prepared:
         for name, st, want in (
             ("w1_block_scale", w1_block_scale, (E, H // W4A16_K_ALIGN, N1)),
@@ -1548,17 +1751,25 @@ def prepare_w4a16_quantized_weights(
                 raise ValueError(
                     f"MoEWeightsW4A16: when prepared=True, {name} must be k-tile-major int32 {want}, got {st.dtype} {tuple(st.shape)}"
                 )
-        w1v = w1.to(dev).contiguous()
-        if w1v.data_ptr() % WEIGHT_BASE_ALIGN:
+        _check_prepared_tensor("moe.w4a16", "w1", w1, dev)
+        _check_prepared_tensor("moe.w4a16", "w2", w2, dev)
+        _check_prepared_tensor("moe.w4a16", "w1_block_scale", w1_block_scale, dev)
+        _check_prepared_tensor("moe.w4a16", "w2_block_scale", w2_block_scale, dev)
+        if w1.data_ptr() % WEIGHT_BASE_ALIGN:
             raise ValueError(
-                f"MoEWeightsW4A16.from_quantized: w1 must start at a {WEIGHT_BASE_ALIGN}-byte-aligned address"
+                f"{align_cls}: w1 must start at a {WEIGHT_BASE_ALIGN}-byte-aligned address"
             )
-        s1t = _copy_into(
-            w1_block_scale.to(dev).contiguous(), _out_tensor(out, "s1t"), "s1t"
-        )
-        s2t = _copy_into(
-            w2_block_scale.to(dev).contiguous(), _out_tensor(out, "s2t"), "s2t"
-        )
+        if w2.data_ptr() % WEIGHT_BASE_ALIGN:
+            raise ValueError(
+                f"{align_cls}: w2 must start at a {WEIGHT_BASE_ALIGN}-byte-aligned address"
+            )
+        scale_copies = [
+            (w1_block_scale, _out_tensor(out, "s1t"), "s1t", align_cls),
+            (w2_block_scale, _out_tensor(out, "s2t"), "s2t", align_cls),
+        ]
+        _validate_copies(scale_copies, check_host_align=True)
+        s1t, s2t = _commit_copies(scale_copies)
+        w1v, w2v = w1, w2
     else:
         for name, sf, want in (
             ("w1_scale", w1_block_scale, (E, N1, H // W4A16_MX_BLOCK)),
@@ -1573,26 +1784,35 @@ def prepare_w4a16_quantized_weights(
                     f"scales {tuple(w1_block_scale.shape)} / {tuple(w2_block_scale.shape)} do not match the weights "
                     f"(one UE8M0 byte per {W4A16_MX_BLOCK} elements of a row)"
                 )
+        if inplace:
+            if (
+                _indexed_device(w1.device) != _indexed_device(dev)
+                or not w1.is_contiguous()
+            ):
+                raise ValueError(
+                    f"moe.w4a16: inplace=True permutes w1 in its own storage: w1 must be contiguous on {dev}, "
+                    f"got {w1.device}, contiguous={w1.is_contiguous()}"
+                )
+            if w1.data_ptr() % WEIGHT_BASE_ALIGN:
+                raise ValueError(
+                    f"{align_cls}: w1 must start at a {WEIGHT_BASE_ALIGN}-byte-aligned address"
+                )
+        w2v = w2.to(dev).contiguous()
+        if w2v.data_ptr() % WEIGHT_BASE_ALIGN:
+            raise ValueError(
+                f"{align_cls}: w2 must start at a {WEIGHT_BASE_ALIGN}-byte-aligned address"
+            )
         s1_src = w1_block_scale.to(dev)
         if gated:
             s1_src = interleave_fc1(s1_src, gate_first=gate_first)
-        s1t = _copy_into(
-            scales_ktile_major(s1_src.contiguous()), _out_tensor(out, "s1t"), "s1t"
-        )
-        s2t = _copy_into(
-            scales_ktile_major(w2_block_scale.to(dev).contiguous()),
-            _out_tensor(out, "s2t"),
-            "s2t",
-        )
-        if inplace:
-            if w1.data_ptr() % WEIGHT_BASE_ALIGN:
-                raise ValueError(
-                    f"MoEWeightsW4A16.from_quantized: w1 must start at a {WEIGHT_BASE_ALIGN}-byte-aligned address"
-                )
-            if gated:
-                interleave_fc1_(w1, gate_first=gate_first)
-            w1v = w1
-        else:
+        s1t_src = scales_ktile_major(s1_src.contiguous())
+        s2t_src = scales_ktile_major(w2_block_scale.to(dev).contiguous())
+        scale_copies = [
+            (s1t_src, _out_tensor(out, "s1t"), "s1t", align_cls),
+            (s2t_src, _out_tensor(out, "s2t"), "s2t", align_cls),
+        ]
+        _validate_copies(scale_copies, check_host_align=True)
+        if not inplace:
             w1d = w1.to(dev)
             w1v = (
                 interleave_fc1(w1d, gate_first=gate_first)
@@ -1601,8 +1821,13 @@ def prepare_w4a16_quantized_weights(
             )
             if w1v.data_ptr() % WEIGHT_BASE_ALIGN:
                 raise ValueError(
-                    f"MoEWeightsW4A16.from_quantized: w1 must start at a {WEIGHT_BASE_ALIGN}-byte-aligned address"
+                    f"{align_cls}: w1 must start at a {WEIGHT_BASE_ALIGN}-byte-aligned address"
                 )
+        s1t, s2t = _commit_copies(scale_copies)
+        if inplace:
+            if gated:
+                interleave_fc1_(w1, gate_first=gate_first)
+            w1v = w1
     return _WeightView(
         {
             "w1i": w1v,
@@ -1625,19 +1850,9 @@ def restore_w4a16_weights(
     inplace: bool = True,
     gate_first: bool = False,
 ) -> Any:
-    w1_out = (
-        (
-            uninterleave_fc1_(w1, gate_first=gate_first)
-            if inplace
-            else uninterleave_fc1(w1, gate_first=gate_first)
-        )
-        if gated
-        else (w1 if inplace else w1.clone())
-    )
-    if w1_block_scale is None and w2_block_scale is None:
-        return w1_out
     s1_out = None
     s2_out = None
+    uninterleave_s1_inplace = False
     if w1_block_scale is not None:
         s1_rm = (
             scales_row_major(w1_block_scale)
@@ -1645,11 +1860,15 @@ def restore_w4a16_weights(
             else w1_block_scale
         )
         if gated:
-            s1_out = (
-                uninterleave_fc1_(s1_rm, gate_first=gate_first)
-                if (inplace and w1_block_scale.dtype != torch.int32)
-                else uninterleave_fc1(s1_rm, gate_first=gate_first)
-            )
+            if inplace and w1_block_scale.dtype != torch.int32:
+                if s1_rm.dim() != 3 or s1_rm.shape[1] % (2 * GROUP):
+                    raise ValueError(
+                        f"intermediate size {s1_rm.shape[1] // 2 if s1_rm.dim() == 3 else s1_rm.shape} "
+                        f"must be a multiple of {GROUP}"
+                    )
+                uninterleave_s1_inplace = True
+            else:
+                s1_out = uninterleave_fc1(s1_rm, gate_first=gate_first)
         else:
             s1_out = (
                 s1_rm
@@ -1662,6 +1881,20 @@ def restore_w4a16_weights(
             if w2_block_scale.dtype == torch.int32
             else (w2_block_scale if inplace else w2_block_scale.clone())
         )
+    w1_out = (
+        (
+            uninterleave_fc1_(w1, gate_first=gate_first)
+            if inplace
+            else uninterleave_fc1(w1, gate_first=gate_first)
+        )
+        if gated
+        else (w1 if inplace else w1.clone())
+    )
+    if uninterleave_s1_inplace:
+        assert w1_block_scale is not None
+        s1_out = uninterleave_fc1_(w1_block_scale, gate_first=gate_first)
+    if w1_block_scale is None and w2_block_scale is None:
+        return w1_out
     if w2_block_scale is None:
         return w1_out, s1_out
     if w1_block_scale is None:
