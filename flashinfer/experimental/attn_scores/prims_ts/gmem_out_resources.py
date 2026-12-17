@@ -41,13 +41,18 @@ from .attn_score_math import (
 )
 from .attn_score_utils import (
     _epi_wg_q,
+    _raster_stripe,
     _store_pair_if,
     _store_u64_if,
     _warp_ballot_rank,
 )
 from .gmem_meta_resources import packed_tile_origin
 from .smem_misc_resources import AttnScoreWorkQueue
-from .smem_out_resources import ThrowawayOutLayout, WarpStagingBuffers
+from .smem_out_resources import (
+    SmemScoreTransposeResource,
+    ThrowawayOutLayout,
+    WarpStagingBuffers,
+)
 from .tmem_acc_resources import (
     _drain_rows,
     relu_kv_block_base,
@@ -155,7 +160,7 @@ def _load_aligned_row_pair(tensor, row):
 class GmemThrowawayOutResource(MemoryResource):
     """Packed candidates and per-segment counts (terminal node).
 
-    Banked candidates use an int64 ``[rows, 8 + 4 * selector_kv_parts * span]`` arena.
+    Banked candidates use an int64 ``[rows, header + 4 * selector_kv_parts * span]`` arena.
     Each logical split owns four header words and four banks of ``span``
     packed records; one split leaves the other four headers zero. The caller
     initializes the int32 row count before K2. An overflowing bank adds its
@@ -182,6 +187,8 @@ class GmemThrowawayOutResource(MemoryResource):
     context_lens: Any = None
     # Per-query publication cursors for the active work item.
     cursors: Any = None
+    # Warp-private score transpose for this Q stream.
+    exchange: Constexpr[SmemScoreTransposeResource] = None
     # Per-row candidate counts; global publication uses pooled cursor column one.
     index_counts: Any = None
     # Physical work ordinal for the active query tile and KV split.
@@ -194,6 +201,10 @@ class GmemThrowawayOutResource(MemoryResource):
     split_work_unit: Any = None
     # Sampler thresholds and recovery policy for each query row.
     policy_values: Any = None
+    # Two consecutive query pieces per CTA, followed by a sentinel.
+    raster: Any = None
+    # Exclusive prefix of writer capacities for each nominal query tile.
+    segment_offsets: Any = None
     # Task-local packed-candidate row addresses.
     row_addr: Any = None
     # Task-local final live KV position for each query row.
@@ -247,6 +258,8 @@ class GmemThrowawayOutResource(MemoryResource):
             else None
         )
         groups = cfg.num_q_groups if cfg.has_store_wg else cfg.queries_per_epi_wg
+        if cfg.banked_raster:
+            groups = 1
         rmem = cutlass.AddressSpace.rmem
         if cfg.global_pooled:
             self.bulk_issuer = cutlass.Array(cutlass.Boolean, 1, space=rmem)
@@ -276,6 +289,7 @@ class GmemThrowawayOutResource(MemoryResource):
         return (
             not self.cfg.has_store_wg
             and self.cfg.banked_candidates
+            and not self.cfg.banked_raster
             and self.cfg.kv_splits == 1
         )
 
@@ -932,7 +946,10 @@ class GmemThrowawayOutResource(MemoryResource):
         self.values[(row, segment)] = Int64(cursor)
         if cutlass.const_expr(self.cfg.selector_kv_parts == 1):
             self.values[(row, segment + 4)] = Int64(0)
-        overflow = cursor > self.seg_cap
+        capacity = (
+            self.item[1] if cutlass.const_expr(self.cfg.banked_raster) else self.seg_cap
+        )
+        overflow = cursor > capacity
         adjustment = cursor - Int32(overflow) * Int32(1 << 24)
         cute.arch.atomic_add(
             (self.index_counts.iterator + row).llvm_ptr,
@@ -977,6 +994,110 @@ class GmemThrowawayOutResource(MemoryResource):
                 else:
                     if lane == 0:
                         self.index_counts[(out_row, split_idx + 1)] = self.cursors[g]
+
+    @producer_work(work_attrs=WorkAttr.AUXILIARY)
+    @cute.jit
+    def begin_piece(self, stage_info: StageInfo) -> None:
+        cfg = self.cfg
+        q = Int32(stage_info.work_tile.tile_idx[0])
+        cta = cute.arch.block_idx()[0]
+        piece = Int32(self.raster[(cta, 3)])
+        if q != Int32(self.raster[(cta, 0)]):
+            piece = Int32(self.raster[(cta, 7)])
+        # Lanes sharing a query read the same bounds but only one owns the header.
+        rows = cfg.queries_per_epi_wg
+        lane = cute.arch.lane_idx()
+        base = q * Int32(cfg.tile_q) + _epi_wg_q(cfg) * Int32(rows)
+        row = base + (lane if cutlass.const_expr(rows == WARP_SIZE) else lane % rows)
+        warp = cute.arch.warp_idx() % Int32(WARPS_PER_WARPGROUP)
+        segment = piece * Int32(WARPS_PER_WARPGROUP) + warp
+        start = Int32(self.segment_offsets[q, segment])
+        self.item[0] = base
+        self.item[1] = Int32(self.segment_offsets[q, segment + 1]) - start
+        self.item[3] = segment
+        offset = Int64(start + Int32(cfg.num_count_segments))
+        self.row_addr[0] = self._bank_row_address(q, base, offset)
+        # Only the nominal last piece can clear unused headers. Earlier
+        # pieces can also reach the live end after a shorter replan.
+        if (self.raster[(cta + 1, 0)] != q) & (
+            cutlass.const_expr(rows == WARP_SIZE) or lane < rows
+        ):
+            for i in cutlass.range_constexpr(1, cfg.selector_kv_parts):
+                extra = segment + Int32(i * WARPS_PER_WARPGROUP)
+                if extra < Int32(cfg.num_count_segments):
+                    self.values[(row, extra)] = Int64(0)
+        self.row_thr[0] = Float32(self.policy_values[row])
+        self.row_start[0] = Int32(self.tile_meta[row])
+        self.row_end[0] = Int32(self.context_lens[row])
+        self.cursors[0] = Int32(0)
+
+    @producer_work
+    @cute.jit
+    def publish_scores(self, stage_info: StageInfo):
+        lane = cute.arch.lane_idx()
+        warp = cute.arch.warp_idx()
+        rows = self.cfg.queries_per_epi_wg
+        lo = _raster_stripe(stage_info, warp % Int32(4))
+        row = lane
+        group = lane & 7
+        if cutlass.const_expr(rows < WARP_SIZE):
+            row = lane % rows
+            # Each half-warp reads a disjoint half of the same swizzled rows.
+            first_key = lane - row
+            lo += first_key
+            group = group ^ (first_key >> 2)
+        end = self.row_end[0]
+        partial = cute.make_rmem_tensor(4, Uint32)
+        for r in cutlass.range_constexpr(4):
+            partial[r] = Uint32(0)
+        for j in cutlass.range_constexpr(0, rows, 4):
+            quad = self.exchange.load_quad(stage_info, group ^ (j // 4), row)
+            for r in cutlass.range_constexpr(4):
+                if quad[r] >= self.row_thr[0]:
+                    partial[r] = partial[r] | Uint32(1 << (j + r))
+        mask = (partial[0] | partial[1]) | (partial[2] | partial[3])
+        count = cutlass.max(Int32(0), cutlass.min(Int32(rows), end - lo))
+        if count < rows:
+            mask = mask & ((Uint32(1) << Uint32(count)) - Uint32(1))
+        first = cutlass.max(Int32(0), self.row_start[0] - lo)
+        if first >= rows:
+            mask = Uint32(0)
+        else:
+            mask = mask & (Uint32(0xFFFFFFFF) << Uint32(first))
+        cursor = self.cursors[0]
+        if cutlass.const_expr(rows < WARP_SIZE):
+            # Both lanes advance by the combined count, even on a masked tail.
+            # The upper lane appends after its partner's records.
+            hits = Int32(cute.arch.popc(mask))
+            other = cute.arch.shuffle_sync_bfly(hits, rows)
+            self.cursors[0] = cursor + hits + other
+            cursor += Int32(lane >= rows) * other
+        dest = self.row_addr[0] + Int64(row) * Int64(
+            self.values.layout.stride[0]
+        ) * Int64(8)
+        while mask != Uint32(0):
+            k = Int32(cute.arch.popc((mask & (Uint32(0) - mask)) - Uint32(1)))
+            score = self.exchange.load_score(stage_info, group, row, k)
+            _store_pair_if(
+                cursor < self.item[1],
+                cutlass.Uint64(dest) + cutlass.Uint64(Uint32(cursor)) * 8,
+                lo + k,
+                fp32_to_i32_bits(score),
+            )
+            cursor += Int32(1)
+            mask = mask & (mask - Uint32(1))
+        if cutlass.const_expr(rows == WARP_SIZE):
+            self.cursors[0] = cursor
+
+    @producer_work
+    @cute.jit
+    def publish_piece_count(self, stage_info: StageInfo) -> None:
+        lane = cute.arch.lane_idx()
+        rows = self.cfg.queries_per_epi_wg
+        if cutlass.const_expr(rows == WARP_SIZE) or lane < rows:
+            self._publish_segment_count(
+                self.item[0] + lane, self.item[3], self.cursors[0]
+            )
 
     # -- query-group math-warp publication -----------------------------------------
 

@@ -17,6 +17,13 @@ from .selection import candidate_index, candidate_score
 
 
 @cute.jit
+def bank_start(bank, span, raster_start):
+    # Hoisting the fixed-bank multiply changes eight-bank K3 SASS. Only the
+    # raster layout needs a preloaded start shared across accesses.
+    return bank * span if cutlass.const_expr(raster_start is None) else raster_start
+
+
+@cute.jit
 def bank_index(
     entry, packed: cutlass.Constexpr, bank, local: cutlass.Constexpr = False
 ):
@@ -85,6 +92,8 @@ def emit_selected_scores(
     banks: cutlass.Constexpr,
     local: cutlass.Constexpr,
     threads: cutlass.Constexpr,
+    header_slots: cutlass.Constexpr = 8,
+    offsets=None,
 ):
     staged_scores = cute.make_tensor(
         cute.recast_ptr(hist.iterator, dtype=scores.element_type), cute.make_layout(k)
@@ -96,8 +105,10 @@ def emit_selected_scores(
         entry = entries.element_type(0)
         if offset < bank_cache:
             entry = cached[bank * bank_cache + offset]
+        elif cutlass.const_expr(offsets is not None):
+            entry = entries[cutlass.Int64(row), header_slots + offsets[bank] + offset]
         else:
-            entry = entries[cutlass.Int64(row), 8 + bank * span + offset]
+            entry = entries[cutlass.Int64(row), header_slots + bank * span + offset]
         staged[pos] = bank_index(entry, packed, bank, local)
         value = candidate_score(entry, dtype, packed)
         staged_scores[pos] = scores.element_type(

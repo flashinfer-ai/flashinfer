@@ -128,6 +128,22 @@ def smem_tensor(block, allocation, dtype, layout, swizzle=None):
 
 
 @cute.jit
+def _raster_stripe(stage_info, stripe):
+    """Map a writer's logical 32-key box to the same keys for TMA and publication."""
+    start = Int32(stage_info.work_tile.tile_idx[1])
+    stage = (start & 0xFFFF) + Int32(stage_info.loop_offset)
+    live = start >> 16
+    # SASS spills across the shuffle's conditional branches. For either
+    # parity of live the second half starts at the first odd stage.
+    last = live - 1
+    odd = last | 1
+    for _ in cutlass.range_constexpr(2):
+        stage *= 2
+        stage -= ((last - stage) >> 31) & odd
+    return stage * 128 + stripe * 32
+
+
+@cute.jit
 def _epi_wg_q(cfg: Constexpr) -> Int32:
     """Q slice of this math warp's epilogue warpgroup. Warpgroups are
     numbered KV-minor: wg = warp_idx // 4, wg_kv = wg % epi_wg_kv (its

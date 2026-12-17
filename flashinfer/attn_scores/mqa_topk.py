@@ -83,8 +83,10 @@ class FP8MQATopKWrapper:
         described below. Explicit ``"primsts"`` supports H4/H8/H32/H64,
         contiguous FP8 keys with FP32 key scales, FP32 weights and logits,
         TopK 512/1024/2048, and ``relu_fast`` or ``relu_strict`` arithmetic.
-        PrimsTS accepts up to 8,192 query rows and 262,144 compressed keys;
-        larger capacities raise. Unsupported head, dtype or math contracts
+        PrimsTS accepts up to 8,192 query rows and 262,144 compressed keys.
+        Single-request H4/H8 prefill with TopK 512 and ``relu_fast`` accepts
+        up to 524,288 compressed keys. Larger capacities raise.
+        Unsupported head, dtype or math contracts
         fall back to cutedsl when supported there; construction raises if
         neither backend supports the contract.
     head_dim : int

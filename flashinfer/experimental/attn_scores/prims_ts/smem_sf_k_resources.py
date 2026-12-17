@@ -36,6 +36,7 @@ from .attn_score_config import AttnScoreConfig
 from .attn_score_utils import (
     _load_page_scales,
     _qi_row,
+    _raster_stripe,
 )
 
 
@@ -141,7 +142,18 @@ class SmemSfKResource(MemoryResource):
         block: Constexpr[int] = 0,
         expect: Constexpr[bool] = True,
     ) -> None:
-        if cutlass.const_expr(self.cfg.contiguous_kv):
+        if cutlass.const_expr(self.cfg.banked_raster):
+            stage = self._stage(stage_info, Float32)
+            if prims.elect_sync():
+                prims.mbarrier_expect_tx(stage_info.barrier, self.cfg.scale_stage_bytes)
+                for stripe in cutlass.range_constexpr(4):
+                    prims.cp_async_bulk_tensor_shared_cta_global(
+                        stage.data_ptr(stripe * WARP_SIZE),
+                        self.tma_desc,
+                        (_raster_stripe(stage_info, stripe), Int32(0)),
+                        stage_info.barrier,
+                    )
+        elif cutlass.const_expr(self.cfg.contiguous_kv):
             self._tma(stage_info, (page, Int32(0)), block, expect)
         elif cutlass.const_expr(self.cfg.pages_per_block > 1):
             _load_page_scales(

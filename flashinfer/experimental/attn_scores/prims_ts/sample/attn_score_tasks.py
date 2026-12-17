@@ -25,19 +25,6 @@ from cutlass.experimental.task_scheduling.task import Task
 from ..attn_score_tasks import _create_tasks, _ItemDomainTask, _work_queue_tail
 
 
-def _add_proposal_node(tasks, graph, out):
-    """Make the score plane's proposal a downstream node of the math tasks."""
-    proposal = out.proposal
-    if proposal is None:
-        return
-    for task in tasks:
-        if any(resource is out for resource in task.dst_resources):
-            # The math warps read the finished plane, then write the proposal.
-            task.src_resources.append(out)
-            task.dst_resources.append(proposal)
-    graph[proposal] = [out]
-
-
 def _replace_query_load_task(
     tasks, cfg, warps, metadata, queue, q, w, qw_fork, domain_step
 ):
@@ -110,6 +97,7 @@ def create_prefill_sample_tasks(
         qw_fork,
         stream_outputs,
         smem_outputs,
+        proposal=out.proposal,
     )
 
     @schedule
@@ -136,7 +124,6 @@ def create_prefill_sample_tasks(
             schedule=sample_load(metadata, queue, keys[0]),
         )
     )
-    _add_proposal_node(tasks, graph, out)
     return tasks, graph
 
 
@@ -219,6 +206,7 @@ def create_sample_tasks(
         qw_fork,
         stream_outputs,
         smem_outputs,
+        proposal=out.proposal,
     )
 
     @schedule
@@ -288,5 +276,4 @@ def create_sample_tasks(
             name="SampleGatherTask",
         )
     )
-    _add_proposal_node(tasks, graph, out)
     return tasks, graph
