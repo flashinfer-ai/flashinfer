@@ -3469,6 +3469,8 @@ def test_unsupported_inputs_raise_and_nothing_falls_back(pair):
             _logits_pack(x, logits),
             _weights(w1[:, :I].contiguous(), w2, ReLU2(), quant=quant),
         )  # the ungated chain's weights
+    with pytest.raises(BatchInvariantUnsupportedError, match="configured H"):
+        _layer(k, E, I, quant=quant, hidden_size=H * 2)(_logits_pack(x, logits), W)
     other = _MX if pair.scaled else _NVFP4
     with pytest.raises(BatchInvariantUnsupportedError, match="another pair"):
         layer(

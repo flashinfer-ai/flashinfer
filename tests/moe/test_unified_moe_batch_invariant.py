@@ -2508,6 +2508,8 @@ def test_unsupported_inputs_raise_and_nothing_falls_back():
     # the ungated weights with the gated class: refused at the call, not computed
     with pytest.raises(BatchInvariantUnsupportedError):
         layer(_logits_pack(x, logits), _weights(w1[:, :I].contiguous(), w2, ReLU2()))
+    with pytest.raises(BatchInvariantUnsupportedError, match="configured H"):
+        _layer(k, E, I, hidden_size=H * 2)(_logits_pack(x, logits), W)
     # expert groups are a parameter of the DeepSeekV3 term: with another method they are refused from logits only (with
     # pre-routed ids the group structure never enters the computation, and the output equals the ungrouped configuration's
     # on the same ids and weights); the group shape rule is checked at construction

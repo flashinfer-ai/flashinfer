@@ -607,10 +607,19 @@ class BatchInvariantFp4Runner(MoERunner):
             w.hidden_size != H
             or w.num_experts != E
             or w.intermediate_size != cfg.experts.intermediate_size
+            or (
+                cfg.experts.hidden_size is not None
+                and cfg.experts.hidden_size != w.hidden_size
+            )
         ):
+            cfg_h = (
+                f", configured H {cfg.experts.hidden_size}"
+                if cfg.experts.hidden_size is not None
+                else ""
+            )
             raise unsupported(
                 cls,
-                f"weights (E {w.num_experts}, I {w.intermediate_size}, H {w.hidden_size}) for hidden {H}, E {E}, I {cfg.experts.intermediate_size}",
+                f"weights (E {w.num_experts}, I {w.intermediate_size}, H {w.hidden_size}) for hidden {H}, E {E}, I {cfg.experts.intermediate_size}{cfg_h}",
                 "weights prepared for this configuration",
             )
         a = self._activation()

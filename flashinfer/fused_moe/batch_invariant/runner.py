@@ -490,11 +490,20 @@ class BatchInvariantMoeRunnerBase(MoERunner):
             x.shape[1] != w.hidden_size
             or w.num_experts != e_local
             or cfg.experts.intermediate_size != w.intermediate_size
+            or (
+                cfg.experts.hidden_size is not None
+                and cfg.experts.hidden_size != w.hidden_size
+            )
         ):
+            cfg_h = (
+                f", configured H {cfg.experts.hidden_size}"
+                if cfg.experts.hidden_size is not None
+                else ""
+            )
             raise unsupported(
                 cls,
                 f"weights (E {w.num_experts}, I {w.intermediate_size}, H {w.hidden_size}) for hidden {x.shape[1]}, "
-                f"local experts {e_local}, I {cfg.experts.intermediate_size}",
+                f"local experts {e_local}, I {cfg.experts.intermediate_size}{cfg_h}",
                 "weights prepared for this configuration (the local experts of a shard)",
             )
         if x.shape[1] % self.ROW_ALIGN:
