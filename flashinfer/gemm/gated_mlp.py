@@ -25,6 +25,7 @@ buffer, sized per selected cuDNN plan.
 import dataclasses
 import functools
 import logging
+import threading
 import warnings
 from enum import Enum
 from typing import Callable, Dict, List, Literal, Optional
@@ -48,6 +49,7 @@ from ..fused_moe.utils import (
 )
 from ..trace.templates.gemm import linear_swiglu_trace
 from ..utils import (
+    _configure_cudnn_compiled_cache,
     _get_stream_cache_buf,
     backend_requirement,
     get_compute_capability,
@@ -61,7 +63,6 @@ from .gemm_base import (
     _effective_cache_m,
     _finalize_cudnn_graph_for_tactic,
     _gemm_workspace_at_least,
-    _get_cudnn_handle,
     _get_cudnn_override_graph,
     _get_cudnn_override_shape_workspace_size,
     _get_cudnn_plan_index_for_tactic,
@@ -144,8 +145,27 @@ def _io_shapes_strides(m: int, h: int, i: int, has_bias: bool):
     return io
 
 
+# Graphs are built on a per-device handle of their own that is never bound to
+# a stream: binding the shared GEMM handle would move a concurrent mm_bf16
+# launch onto this caller's stream. Cached graphs keep referring to it, so it
+# lives for the process; the lock keeps builds from sharing it concurrently.
+_BUILD_HANDLES: Dict[int, int] = {}
+_BUILD_LOCK = threading.Lock()
+
+
 @functools.lru_cache(maxsize=2048)
-def _build_cudnn_linear_swiglu_graph(
+def _build_cudnn_linear_swiglu_graph(**kwargs):
+    device = kwargs["device"]
+    with _BUILD_LOCK, torch.cuda.device(device):
+        handle = _BUILD_HANDLES.get(device.index)
+        if handle is None:
+            _configure_cudnn_compiled_cache()
+            handle = _BUILD_HANDLES[device.index] = cudnn.create_handle()
+        return _new_cudnn_linear_swiglu_graph(handle, **kwargs)
+
+
+def _new_cudnn_linear_swiglu_graph(
+    handle,
     *,
     m: int,
     h: int,
@@ -159,10 +179,7 @@ def _build_cudnn_linear_swiglu_graph(
     """Build the fused graph. With ``override_shape`` ``m`` is the bucket the
     graph is built for, and each call passes its actual M."""
     bf16, fp32 = cudnn.data_type.BFLOAT16, cudnn.data_type.FLOAT
-    kwargs = dict(
-        handle=_get_cudnn_handle(device, torch.cuda.current_stream(device)),
-        compute_data_type=fp32,
-    )
+    kwargs = dict(handle=handle, compute_data_type=fp32)
     if override_shape:
         kwargs["is_override_shape_enabled"] = True
     graph = cudnn.pygraph(**kwargs)

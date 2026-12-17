@@ -459,3 +459,63 @@ def test_linear_swiglu_cudnn_checks_up_half_alignment():
     with pytest.raises(ValueError, match="aligned up half of w_gate_up"):
         linear_swiglu(x, w, backend="cudnn")
     _check(linear_swiglu(x, w), _reference(x, w, None))
+
+
+def test_linear_swiglu_cold_build_keeps_concurrent_gemm_stream(monkeypatch):
+    """Building an unseen graph on stream B must not rebind the shared GEMM
+    handle that a concurrent mm_bf16 on stream A has bound but not launched."""
+    _skip_unless("cudnn")
+    import flashinfer.gemm.gemm_base as gemm_base
+    from flashinfer import mm_bf16
+
+    g = torch.Generator(device="cuda").manual_seed(5)
+    a = torch.randn(128, 1024, device="cuda", dtype=torch.bfloat16, generator=g)
+    b = torch.randn(2048, 1024, device="cuda", dtype=torch.bfloat16, generator=g).t()
+    mm_bf16(a, b, backend="cudnn")  # warm: A only binds, looks up and launches
+    x, w, _ = _inputs(48, 1040, 1552)  # a shape no other test builds
+    ls._build_cudnn_linear_swiglu_graph.cache_clear()
+    torch.cuda.synchronize()
+
+    at_lookup, b_done = threading.Event(), threading.Event()
+    seen = {}
+    lookup = gemm_base._get_cudnn_plan_index_for_tactic
+
+    def pausing_lookup(*args, **kwargs):
+        if threading.current_thread().name == "A":
+            at_lookup.set()
+            assert b_done.wait(60), "thread B did not finish"
+            handle = gemm_base._cudnn_handles[a.device.index]
+            seen["A"] = ls.cudnn.get_stream(handle)
+        return lookup(*args, **kwargs)
+
+    monkeypatch.setattr(gemm_base, "_get_cudnn_plan_index_for_tactic", pausing_lookup)
+    streams = {"A": torch.cuda.Stream(), "B": torch.cuda.Stream()}
+    outs, errors = {}, []
+
+    def call(name):
+        try:
+            if name == "B":
+                assert at_lookup.wait(60), "thread A did not reach the plan lookup"
+            with torch.cuda.stream(streams[name]):
+                if name == "A":
+                    outs[name] = mm_bf16(a, b, backend="cudnn")
+                else:
+                    outs[name] = linear_swiglu(x, w, backend="cudnn")
+        except BaseException as exc:  # surfaced below
+            errors.append(exc)
+        finally:
+            if name == "B":
+                b_done.set()
+
+    threads = [threading.Thread(target=call, args=(n,), name=n) for n in "AB"]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(120)
+    torch.cuda.synchronize()
+    assert not errors, errors
+    assert seen == {"A": streams["A"].cuda_stream}
+    torch.testing.assert_close(
+        outs["A"].float(), a.float() @ b.float(), atol=0.5, rtol=2e-2
+    )
+    _check(outs["B"], _reference(x, w, None))
