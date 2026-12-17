@@ -1,3 +1,5 @@
+import threading
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -38,13 +40,20 @@ def _clean_tuner():
     ls._CUDNN_DECLINED.clear()
 
 
-def _record_runners(monkeypatch, pick=None):
-    """Record the runner classes each choose_one sees; optionally force a pick."""
+class _StopBeforeLaunch(Exception):
+    pass
+
+
+def _record_runners(monkeypatch, pick=None, stop_at=None):
+    """Record the runner classes each choose_one sees; optionally force a pick,
+    or raise _StopBeforeLaunch at the stop_at-th selection (1-based)."""
     calls = []
     choose_one = AutoTuner.choose_one
 
     def recording(self, op, runners, *args, **kwargs):
         calls.append([type(r).__name__ for r in runners])
+        if len(calls) == stop_at:
+            raise _StopBeforeLaunch
         if pick is not None:
             names = [type(r).__name__ for r in runners]
             return runners[names.index(pick)], -1
@@ -282,15 +291,16 @@ def test_linear_swiglu_zero_width(backend):
 
 def test_linear_swiglu_auto_choice_is_per_call(monkeypatch):
     """A concurrent call that rewrites the decorator's shared backend list
-    mid-call must not change this call's backends."""
+    while this call allocates its output must not change this call's
+    backends. The selection is recorded and nothing is launched for it."""
     _skip_unless("cudnn")
     m, h, i = ls._UNTUNED_CUDNN_MIN_TOKENS, 1024, 1536
     x, w, _ = _inputs(m, h, i)
     w_padded = torch.zeros(2 * i, 2 * h, device="cuda", dtype=torch.bfloat16)
     w_padded[:, :h] = w
     w_padded = w_padded[:, :h]  # row pitch 2H: cuDNN declines it
-    calls = _record_runners(monkeypatch)
-    get_buf = ls._get_stream_cache_buf
+    calls = _record_runners(monkeypatch, stop_at=2)
+    empty = torch.empty
     interleaved = []
 
     def other_call_first(*args, **kwargs):
@@ -298,10 +308,12 @@ def test_linear_swiglu_auto_choice_is_per_call(monkeypatch):
             interleaved.append(True)
             linear_swiglu(x, w)  # contiguous: puts cuDNN first
             assert linear_swiglu.suitable_auto_backends == ["cudnn", "torch"]
-        return get_buf(*args, **kwargs)
+        return empty(*args, **kwargs)
 
-    monkeypatch.setattr(ls, "_get_stream_cache_buf", other_call_first)
-    _check(linear_swiglu(x, w_padded), _reference(x, w, None))
+    monkeypatch.setattr(torch, "empty", other_call_first)
+    with pytest.raises(_StopBeforeLaunch):
+        linear_swiglu(x, w_padded)  # allocates out: the interleaving point
+    assert interleaved
     assert calls == [
         ["_CudnnLinearSwigluRunner", "_TorchLinearSwigluRunner"],
         ["_TorchLinearSwigluRunner"],
@@ -358,3 +370,92 @@ def test_linear_swiglu_runner_cache_keys_separate_dtypes():
             for bias in (None, b)
         }
         assert len(keys) == 4
+
+
+class _RecordingGraph:
+    """Delegates to a cuDNN graph, recording the stream each execute runs on."""
+
+    def __init__(self, graph, seen):
+        self._graph, self._seen = graph, seen
+
+    def __getattr__(self, name):
+        return getattr(self._graph, name)
+
+    def _record(self, handle):
+        self._seen[threading.current_thread().name] = ls.cudnn.get_stream(handle)
+
+    def execute(self, *args, handle, **kwargs):
+        self._record(handle)
+        return self._graph.execute(*args, handle=handle, **kwargs)
+
+    def execute_plan_at_index(self, *args, handle, **kwargs):
+        self._record(handle)
+        return self._graph.execute_plan_at_index(*args, handle=handle, **kwargs)
+
+
+def test_linear_swiglu_cudnn_launches_on_callers_stream(monkeypatch):
+    """A second thread binding its stream between this call's plan lookup and
+    execute must not move this call's launch to that stream."""
+    _skip_unless("cudnn")
+    x, w, _ = _inputs(256, 1024, 1536)
+    ref = _reference(x, w, None)
+    linear_swiglu(x, w, backend="cudnn")  # build the plan outside the race
+    torch.cuda.synchronize()
+
+    seen = {}
+    get_graph = ls._get_cudnn_override_graph
+    monkeypatch.setattr(
+        ls,
+        "_get_cudnn_override_graph",
+        lambda *a, **k: _RecordingGraph(get_graph(*a, **k), seen),
+    )
+    at_lookup, b_done = threading.Event(), threading.Event()
+    lookup = ls._get_cudnn_plan_index_for_tactic
+
+    def pausing_lookup(*args, **kwargs):
+        index = lookup(*args, **kwargs)
+        if threading.current_thread().name == "A":
+            at_lookup.set()
+            assert b_done.wait(60), "thread B did not finish"
+        return index
+
+    monkeypatch.setattr(ls, "_get_cudnn_plan_index_for_tactic", pausing_lookup)
+    streams = {"A": torch.cuda.Stream(), "B": torch.cuda.Stream()}
+    outs, errors = {}, []
+
+    def call(name):
+        try:
+            if name == "B":
+                assert at_lookup.wait(60), "thread A did not reach the plan lookup"
+            with torch.cuda.stream(streams[name]):
+                outs[name] = linear_swiglu(x, w, backend="cudnn")
+        except BaseException as exc:  # surfaced below
+            errors.append(exc)
+        finally:
+            if name == "B":
+                b_done.set()
+
+    threads = [threading.Thread(target=call, args=(n,), name=n) for n in "AB"]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(120)
+    torch.cuda.synchronize()
+    assert not errors, errors
+    assert seen == {n: s.cuda_stream for n, s in streams.items()}
+    for out in outs.values():
+        _check(out, ref)
+
+
+def test_linear_swiglu_cudnn_checks_up_half_alignment():
+    _skip_unless("cudnn")
+    # Bias up half at byte 2 * 1004 = 2008, 8 bytes off a 16-byte boundary.
+    x, w, b = _inputs(64, 1000, 1004, bias=True)
+    with pytest.raises(ValueError, match="aligned up half of bias"):
+        linear_swiglu(x, w, b, backend="cudnn")
+    _check(linear_swiglu(x, w, b), _reference(x, w, b))
+    # w_gate_up up half at byte 2 * 1001 * 1001, 2 bytes off.
+    x, w, _ = _inputs(64, 1001, 1001)
+    with pytest.raises(ValueError, match="aligned up half of w_gate_up"):
+        linear_swiglu(x, w, backend="cudnn")
+    _check(linear_swiglu(x, w), _reference(x, w, None))

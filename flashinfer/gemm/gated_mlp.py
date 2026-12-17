@@ -212,34 +212,40 @@ def _execute_cudnn_linear_swiglu_graph(
         variant_pack[_UID.B_GATE.value] = bias[:i]
         variant_pack[_UID.B_UP.value] = bias[i:]
 
-    handle = _get_cudnn_handle(x.device, torch.cuda.current_stream(x.device))
-    plan_index = _get_cudnn_plan_index_for_tactic(graph, tactic)
-    override = {}
-    if override_shape:
-        io = _io_shapes_strides(m, h, i, bias is not None)
-        override = dict(
-            override_uids=[uid.value for uid in io],
-            override_shapes=[dim for dim, _ in io.values()],
-            override_strides=[stride for _, stride in io.values()],
-        )
-        workspace_size = _get_cudnn_override_shape_workspace_size(
-            graph,
-            plan_index,
-            handle,
-            override["override_uids"],
-            override["override_shapes"],
-            override["override_strides"],
-        )
-    else:
-        workspace_size = _get_cudnn_workspace_size(graph, plan_index)
-    workspace = _gemm_workspace_at_least(workspace, workspace_size)
+    from ..cudnn.utils import get_cudnn_attention_handle
 
-    if plan_index < 0:
-        graph.execute(variant_pack, workspace, handle=handle, **override)
-    else:
-        graph.execute_plan_at_index(
-            variant_pack, workspace, plan_index, handle=handle, **override
-        )
+    # The handle is owned by this thread (and device): the shared per-device
+    # GEMM handle can be rebound to another thread's stream between the plan
+    # lookup and the launch.
+    with torch.cuda.device(x.device):
+        handle = get_cudnn_attention_handle(cudnn, device=x.device)
+        plan_index = _get_cudnn_plan_index_for_tactic(graph, tactic)
+        override = {}
+        if override_shape:
+            io = _io_shapes_strides(m, h, i, bias is not None)
+            override = dict(
+                override_uids=[uid.value for uid in io],
+                override_shapes=[dim for dim, _ in io.values()],
+                override_strides=[stride for _, stride in io.values()],
+            )
+            workspace_size = _get_cudnn_override_shape_workspace_size(
+                graph,
+                plan_index,
+                handle,
+                override["override_uids"],
+                override["override_shapes"],
+                override["override_strides"],
+            )
+        else:
+            workspace_size = _get_cudnn_workspace_size(graph, plan_index)
+        workspace = _gemm_workspace_at_least(workspace, workspace_size)
+
+        if plan_index < 0:
+            graph.execute(variant_pack, workspace, handle=handle, **override)
+        else:
+            graph.execute_plan_at_index(
+                variant_pack, workspace, plan_index, handle=handle, **override
+            )
 
 
 class _CudnnLinearSwigluRunner(TunableRunner):
@@ -333,14 +339,25 @@ def _cudnn_linear_swiglu_requirement(
         )
     if x.shape[1] == 0:
         raise ValueError("The cuDNN linear_swiglu backend needs H > 0.")
-    for name, t in (("x", x), ("w_gate_up", w_gate_up), ("bias", bias), ("out", out)):
-        if t is None:
-            continue
-        if not t.is_contiguous():
+    tensors = (("x", x), ("w_gate_up", w_gate_up), ("bias", bias), ("out", out))
+    for name, t in tensors:
+        if t is not None and not t.is_contiguous():
             raise ValueError(
                 f"The cuDNN linear_swiglu backend needs a contiguous {name}."
             )
-        if t.data_ptr() % 16:
+    # The graph binds the gate and up halves of w_gate_up and bias separately.
+    up = w_gate_up.shape[0] // 2 * w_gate_up.stride(0) * w_gate_up.element_size()
+    pointers = [(name, t.data_ptr()) for name, t in tensors if t is not None]
+    pointers.append(("up half of w_gate_up", w_gate_up.data_ptr() + up))
+    if bias is not None:
+        pointers.append(
+            (
+                "up half of bias",
+                bias.data_ptr() + bias.numel() // 2 * bias.element_size(),
+            )
+        )
+    for name, ptr in pointers:
+        if ptr % 16:
             raise ValueError(
                 f"The cuDNN linear_swiglu backend needs a 16-byte-aligned {name}."
             )
