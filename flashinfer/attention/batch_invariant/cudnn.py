@@ -306,6 +306,7 @@ def fingerprint(
     use_token_head_sf: bool = False,
     dtype=None,
     device=None,
+    ragged: bool = False,
 ) -> str:
     """The receipt of cuDNN's class: ``attn-cudnn-<dtype>-d<D>[-kv-<fmt>][-nc | -mask][-sink][-lse-<base>]-sm<cc>-<digest>``. The digest covers
     the class, its numerical note and engine family, the architecture, the head dim, the dtype, the mask mode, the members
@@ -372,6 +373,12 @@ def fingerprint(
             CLASS,
             f"head_dim {D} on SM{major}{minor}",
             f"head dims 64 or 128 on SM{major}{minor}",
+        )
+    if custom_mask and D == 256 and ragged:
+        raise unsupported(
+            CLASS,
+            "a custom mask at head_dim 256 on the ragged wrapper",
+            "head_dim 256 masks on the paged prefill wrapper",
         )
     if custom_mask and ((major, minor) not in _SM10X or kv_dt != dt):
         raise unsupported(
@@ -826,6 +833,12 @@ class CudnnBatchInvariantAttention:
                 f"a custom mask with cuDNN-FE {getattr(_cudnn(), '__version__', 'unknown')}",
                 "nvidia-cudnn-frontend with the batch-invariant key_mask (cuDNN-FE #3212)",
             )
+        if masked and D == 256 and self.kind == "ragged":
+            raise unsupported(
+                CLASS,
+                "a custom mask at head_dim 256 on the ragged wrapper",
+                "head_dim 256 masks on the paged prefill wrapper (cuDNN-FE's D256 key_mask row reads paged K / V, one query length per request)",
+            )
         if (
             self.graph
             and not sizing
@@ -1081,7 +1094,7 @@ class CudnnBatchInvariantAttention:
             raise unsupported(
                 CLASS,
                 f"a custom mask over requests of different query lengths at head_dim {D} with cuDNN-FE {getattr(_cudnn(), '__version__', 'unknown')}",
-                "a custom mask over requests of one query length, or at head dims 64 / 128 nvidia-cudnn-frontend with key_mask over THD queries (cuDNN-FE #3413)",
+                "a custom mask over requests of one query length, or at head dims 64 / 128 nvidia-cudnn-frontend with key_mask over THD queries (cuDNN-FE #3413) (or flashinfer.batch_invariant.set_attention_class('flashinfer') for FlashInfer's class)",
             )
         if self.kind == "ragged":  # Q and K / V must be all dense or all ragged
             dense = (
@@ -1230,8 +1243,8 @@ class CudnnBatchInvariantAttention:
             if B and int(q_lens.min()) != int(q_lens.max()):
                 raise unsupported(
                     CLASS,
-                    "a custom mask over requests of different query lengths",
-                    "a custom mask over requests of one query length (cuDNN-FE serves key_mask over dense queries)",
+                    "a custom mask over requests of different query lengths on a use_cuda_graph=True wrapper",
+                    "a custom mask over requests of one query length (the captured launch is dense-Q) (or flashinfer.batch_invariant.set_attention_class('flashinfer') for FlashInfer's class)",
                 )
             fixed["Sq"] = int(q_lens[0]) if B else 1
         # Everything that can fail is checked and built before the first copy into the captured tables, and a first plan

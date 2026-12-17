@@ -11,6 +11,7 @@ next to this file is the contract: the guarantee (R1-R4), the flag semantics, th
 
 from __future__ import annotations
 
+import functools
 from typing import Callable, Dict, NamedTuple, Optional, Sequence, Union
 
 import torch
@@ -134,6 +135,7 @@ def _attention_fingerprint(
     dtype=None,
     window_left: int = -1,
     page_size: Optional[int] = None,
+    ragged: bool = False,
 ) -> str:
     """The attention class at ``head_dim`` under a mask mode and a KV cache format; ``causal=None`` is the causal class (the
     decode wrapper's ``is_causal=None``), never a truth value. ``custom_mask=True`` names the explicit-key-set class a
@@ -196,6 +198,7 @@ def _attention_fingerprint(
             use_token_head_sf=use_token_head_sf,
             dtype=dtype,
             device=device,
+            ragged=ragged,
         )
     if dtype is not None and dtype not in (torch.bfloat16, "bf16", "bfloat16"):
         raise ValueError(
@@ -1112,7 +1115,7 @@ CLASSES: Dict[str, ClassInfo] = {
     "BatchPrefillWithRaggedKVCacheWrapper": ClassInfo(
         "attention.bf16",
         ("head_dim", "causal"),
-        _attention_fingerprint,
+        functools.partial(_attention_fingerprint, ragged=True),
         (
             "custom_mask",
             "lse_base",
@@ -1450,6 +1453,18 @@ ATTENTION_CUDA_GRAPH_WRAPPERS = (
 #: mask buffer, or a mask, in that mode. Engines test membership here.
 ATTENTION_CUDA_GRAPH_CUSTOM_MASK_WRAPPERS = ("BatchPrefillWithPagedKVCacheWrapper",)
 
+
+def set_attention_class(mode: Optional[str]) -> Optional[str]:
+    """Select the class of ``backend="auto", batch_invariant=True`` attention for wrappers built and receipts named from here
+    on: ``"flashinfer"`` keeps FlashInfer's own class on every architecture (e.g. for mixed-length masked prefill under
+    ``use_cuda_graph=True``, which cuDNN's class declines), ``"auto"`` the routing rule, ``None`` the
+    ``FLASHINFER_BI_ATTENTION_CLASS`` environment variable (``"auto"`` when unset). Process-wide, so every wrapper of a
+    layer and ``fingerprint()`` name one class. Returns the previous value."""
+    from ..attention.batch_invariant.wrappers import set_attention_class as _set
+
+    return _set(mode)
+
+
 __all__ = [
     "ATTENTION_CUDA_GRAPH_CUSTOM_MASK_WRAPPERS",
     "ATTENTION_CUDA_GRAPH_WRAPPERS",
@@ -1460,6 +1475,7 @@ __all__ = [
     "class_name",
     "fingerprint",
     "is_supported_device",
+    "set_attention_class",
 ]
 
 # The quantization, sampling, GDN and KDA classes register themselves here (their modules keep the mode's registry generic).

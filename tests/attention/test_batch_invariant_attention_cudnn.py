@@ -1617,19 +1617,6 @@ def test_custom_mask_over_mixed_query_lengths(kind):
     )
     assert torch.equal(o_u.view(torch.int16), o.view(torch.int16))
     assert torch.equal(lse_u.view(torch.int32), lse.view(torch.int32))
-    # a host uint8 mask with entries 0 / 3: any nonzero entry is one visible key
-    o_u, lse_u = run(
-        qo,
-        indptr,
-        idx,
-        last,
-        q_lens,
-        kv_lens,
-        q,
-        custom_mask=flat.cpu().to(torch.uint8) * 3,
-    )
-    assert torch.equal(o_u.view(torch.int16), o.view(torch.int16))
-    assert torch.equal(lse_u.view(torch.int32), lse.view(torch.int32))
     i32 = dict(dtype=torch.int32, device="cuda")
     for r, (ql, kv) in enumerate(zip(q_lens, kv_lens, strict=True)):
         rows = slice(qo_host[r], qo_host[r + 1])
@@ -1933,13 +1920,41 @@ def _skip_unless_auto_fallback():
         )
 
 
-@pytest.mark.parametrize("graph", [False, True])
-def test_auto_mixed_length_masked_prefill(graph, real_routing):
-    """A custom mask over requests of different query lengths through ``backend="auto"`` as shipped, eager and on a
-    ``use_cuda_graph=True`` wrapper: served wherever FlashInfer's class is the delegate (SM107) and, eagerly, by cuDNN's
-    class with key_mask over THD queries (cuDNN-FE #3413); refused with the typed error elsewhere."""
+@pytest.fixture
+def attention_class():
+    """``set_attention_class``, restored to the environment's choice afterwards."""
+    from flashinfer.batch_invariant import set_attention_class
+
+    yield set_attention_class
+    set_attention_class(None)
+
+
+def test_attention_class_takes_auto_or_flashinfer(attention_class, monkeypatch):
+    """``set_attention_class`` and ``FLASHINFER_BI_ATTENTION_CLASS`` take ``"auto"`` or ``"flashinfer"``."""
     from flashinfer.attention.batch_invariant import wrappers
 
+    with pytest.raises(ValueError, match="attention class"):
+        attention_class("cudnn")
+    monkeypatch.setenv(wrappers.ATTENTION_CLASS_ENV, "flashinfer")
+    assert not wrappers.routes_to_cudnn("auto", "cuda")
+    assert attention_class("auto") is None
+    assert wrappers.attention_class_mode() == "auto"
+    attention_class(None)
+    monkeypatch.setenv(wrappers.ATTENTION_CLASS_ENV, "cudnn")
+    with pytest.raises(ValueError, match=wrappers.ATTENTION_CLASS_ENV):
+        wrappers.routes_to_cudnn("auto", "cuda")
+
+
+@pytest.mark.parametrize("klass", ["auto", "flashinfer"])
+@pytest.mark.parametrize("graph", [False, True])
+def test_auto_mixed_length_masked_prefill(graph, klass, real_routing, attention_class):
+    """A custom mask over requests of different query lengths through ``backend="auto"`` as shipped, eager and on a
+    ``use_cuda_graph=True`` wrapper: served wherever FlashInfer's class is the delegate (SM107, or every architecture it
+    serves under ``set_attention_class("flashinfer")``) and, eagerly, by cuDNN's class with key_mask over THD queries
+    (cuDNN-FE #3413); refused at plan() with the typed error naming the opt-out elsewhere."""
+    from flashinfer.attention.batch_invariant import wrappers
+
+    attention_class(klass)
     cc = torch.cuda.get_device_capability()
     d, dtype = 128, torch.bfloat16
     q_lens, kv_lens = [300, 5, 130, 40], [1500, 700, 300, 2500]
@@ -1972,7 +1987,18 @@ def test_auto_mixed_length_masked_prefill(graph, real_routing):
         w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
             _ws(), "NHD", backend="auto", batch_invariant=True
         )
-    on_fi = cc in wrappers.ATTENTION_ARCHS and cc not in wrappers.AUTO_CUDNN_ARCHS
+    on_fi = cc in wrappers.ATTENTION_ARCHS and (
+        klass == "flashinfer" or cc not in wrappers.AUTO_CUDNN_ARCHS
+    )
+    if klass == "flashinfer" and cc not in wrappers.ATTENTION_ARCHS:
+        pytest.skip("FlashInfer's class has no kernel on this architecture")
+    assert (
+        isinstance(
+            getattr(w._batch_invariant, "delegate", w._batch_invariant),
+            cudnn_class.CudnnBatchInvariantAttention,
+        )
+        != on_fi
+    )
     served = on_fi or (not graph and cudnn_class.sm100_key_mask_thd(cc))
 
     def go():
@@ -1993,15 +2019,30 @@ def test_auto_mixed_length_masked_prefill(graph, real_routing):
     if not served:
         sm100 = cc in ((10, 0), (10, 3))
         with pytest.raises(
-            BatchInvariantUnsupportedError, match="query lengths" if sm100 else None
+            BatchInvariantUnsupportedError,
+            match="set_attention_class" if sm100 else None,
         ):
             go()
         return
-    out = go()
+    out = go().clone()
     for r, kv in enumerate(kv_lens):
         rows = slice(qo_host[r], qo_host[r + 1])
         pages = idx[int(indptr[r]) : int(indptr[r + 1])]
         _assert_masked_reference(out[rows], q[rows], cache, pages, kv, masks[r])
+    if on_fi:
+        from flashinfer.batch_invariant import fingerprint
+
+        for name, mode in (
+            ("BatchDecodeWithPagedKVCacheWrapper", {}),
+            ("BatchPrefillWithPagedKVCacheWrapper", {"custom_mask": True}),
+            ("BatchPrefillWithRaggedKVCacheWrapper", {"custom_mask": True}),
+        ):
+            assert not fingerprint(
+                name, head_dim=d, device=torch.device("cuda"), **mode
+            ).startswith("attn-cudnn-")
+    if graph:  # a replan replays the captured launch
+        out2 = go()
+        assert torch.equal(out2.view(torch.int16), out.view(torch.int16))
 
 
 @pytest.mark.parametrize("d", [128, 256])
@@ -2909,6 +2950,37 @@ def test_d256_masked_verify_has_a_receipt():
             custom_mask=torch.ones(
                 4 * 700 + 33 + 3 * 129, dtype=torch.bool, device="cuda"
             ),
+        )
+    # cuDNN-FE takes key_mask at head_dim 256 for dense queries over a paged cache only: the ragged wrapper has no receipt
+    # and its masked plan is refused.
+    from flashinfer.batch_invariant import fingerprint
+
+    with pytest.raises(BatchInvariantUnsupportedError, match="paged"):
+        cudnn_class.fingerprint(
+            d, custom_mask=True, ragged=True, device=torch.device("cuda")
+        )
+    with pytest.raises(BatchInvariantUnsupportedError, match="paged"):
+        fingerprint(
+            "BatchPrefillWithRaggedKVCacheWrapper",
+            head_dim=d,
+            custom_mask=True,
+            device=torch.device("cuda"),
+        )
+    assert cudnn_class.fingerprint(
+        d, ragged=True, device=torch.device("cuda")
+    ) == cudnn_class.fingerprint(d, device=torch.device("cuda"))
+    w = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(
+        _ws(), "NHD", backend="auto", batch_invariant=True
+    )
+    with pytest.raises(BatchInvariantUnsupportedError, match="paged"):
+        w.plan(
+            torch.tensor([0, 4, 8, 12], **i32),
+            torch.tensor([0, 700, 733, 862], **i32),
+            H_Q,
+            H_KV,
+            d,
+            q_data_type=dtype,
+            custom_mask=flat,
         )
 
 

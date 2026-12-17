@@ -210,6 +210,7 @@ them). Scales:
 from __future__ import annotations
 
 import math
+import os
 from typing import Any, Dict, Optional, Tuple
 
 import torch
@@ -2471,17 +2472,47 @@ class BatchInvariantAttention:
         return neutral.scale_value(x, name, cls)
 
 
+ATTENTION_CLASS_ENV = "FLASHINFER_BI_ATTENTION_CLASS"
+ATTENTION_CLASSES = ("auto", "flashinfer")
+_attention_class: Optional[str] = None
+
+
+def set_attention_class(mode: Optional[str]) -> Optional[str]:
+    """Select the attention class of ``backend="auto", batch_invariant=True`` for the wrappers built and the receipts named
+    from here on: ``"flashinfer"`` (FlashInfer's own class on every architecture; it refuses the ones it has no kernel for),
+    ``"auto"`` (the routing rule, ``routes_to_cudnn``) or ``None`` (the ``FLASHINFER_BI_ATTENTION_CLASS`` environment
+    variable, ``"auto"`` when unset). Process-wide, so a layer's prefill, verify and decode wrappers and ``fingerprint()``
+    name one class: set it before building them (a wrapper keeps the class it was built with). Returns the previous value."""
+    global _attention_class
+    if mode is not None and mode not in ATTENTION_CLASSES:
+        raise ValueError(
+            f"attention class {mode!r}: one of {ATTENTION_CLASSES} or None"
+        )
+    previous, _attention_class = _attention_class, mode
+    return previous
+
+
+def attention_class_mode() -> str:
+    mode = _attention_class or os.environ.get(ATTENTION_CLASS_ENV, "") or "auto"
+    if mode not in ATTENTION_CLASSES:
+        raise ValueError(f"{ATTENTION_CLASS_ENV}={mode!r}: one of {ATTENTION_CLASSES}")
+    return mode
+
+
 def routes_to_cudnn(backend: Optional[str], device) -> bool:
     """Whether the decode / paged prefill / ragged prefill wrappers' ``batch_invariant=True`` delegate on ``device`` is
     cuDNN's class: ``backend="auto"`` (also ``None``) on an architecture FlashInfer's class does not serve
     (``ATTENTION_ARCHS``) or one in ``AUTO_CUDNN_ARCHS``, where cuDNN-FE provides one. FlashInfer's class stays the
-    delegate there when the installed cuDNN-FE has no class for the architecture. The mode takes no other backend.
+    delegate there when the installed cuDNN-FE has no class for the architecture, and everywhere under
+    ``set_attention_class("flashinfer")``. The mode takes no other backend.
     ``fingerprint()`` names the class by the same rule; moving an architecture between the classes changes its receipt
     (a release-note item)."""
     from . import cudnn as cudnn_class
 
     device = torch.device(device)
     if backend not in ("auto", None) or device.type != "cuda":
+        return False
+    if attention_class_mode() == "flashinfer":
         return False
     cc = compute_capability(device)
     return (
