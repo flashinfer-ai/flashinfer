@@ -56,7 +56,6 @@ class BatchInvariantW4A16Runner(BatchInvariantMoeRunner):
     supported_quant_variants = ((QuantFormat.MXFP4, QuantFormat.BF16),)
 
     CLASS = CLASS
-    STATIC_BACKEND = "w4a16"
     # H and I in whole 128-element decode stages (the hidden rows' rule of the pack and the intermediate size's)
     ROW_ALIGN = K_ALIGN
     ROW_RULE = "a positive multiple of 128 (whole 128-element decode stages of the MXFP4 weight)"

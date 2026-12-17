@@ -344,7 +344,10 @@ class BatchInvariantFp4Runner(MoERunner):
         from .static_support import check_static_support
 
         check_static_support(
-            "fp4", arch=None, config=self.config, intermediate=self._intermediate
+            self.backend_key,
+            arch=None,
+            config=self.config,
+            intermediate=self._intermediate,
         )
         super()._check_support()
         cfg, pair, cls = self.config, self.pair, self.pair.cls
@@ -352,7 +355,7 @@ class BatchInvariantFp4Runner(MoERunner):
         if pair.mixed:
             cc = compute_capability(self.device)
             check_static_support(
-                "fp4",
+                self.backend_key,
                 cc[0] * 10 + cc[1],
                 cfg,
                 intermediate=self._intermediate,

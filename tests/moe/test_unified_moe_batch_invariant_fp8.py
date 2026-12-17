@@ -157,13 +157,14 @@ def _config(
     act=_SWIGLU,
     method=RoutingMethodType.Renormalize,
     tune_max: int = 4096,
+    hidden_size: int | None = None,
 ):
     return MoEConfig(
         routing=RoutingConfig(num_experts=E, top_k=k, method=method),
         quant=QuantConfig(
             weight=QuantFormat.FP8PerTensor, activation=QuantFormat.FP8PerTensor
         ),
-        experts=ExpertConfig(intermediate_size=I),
+        experts=ExpertConfig(intermediate_size=I, hidden_size=hidden_size),
         activation=act,
         backend=BackendOptions((BatchInvariantFp8PerTensorConfig(),)),
         execution=ExecutionConfig(enable_pdl=False, tune_max_num_tokens=tune_max),
@@ -172,7 +173,13 @@ def _config(
 
 
 def _layer(*args, device="cuda", **kw):
-    return MoELayer(_config(*args, **kw), device=torch.device(device))
+    cfg = _config(*args, **kw)
+    dev = torch.device(device)
+    layer = MoELayer(cfg, device=dev)
+    if dev.type == "cuda":
+        cc = torch.cuda.get_device_capability(dev)
+        assert cfg.backend.candidates[0].supported(cc[0] * 10 + cc[1], cfg)
+    return layer
 
 
 def _weights(
@@ -859,27 +866,10 @@ def test_dispatcher_picks_are_members_of_the_space(family, sm_count):
 
 def test_unsupported_device_raises_before_any_kernel():
     """The runner on a CPU device fails its support check with the mode's error naming the class."""
-    cfg = _config(8, 64, 256)
-    runner = BatchInvariantFp8PerTensorRunner(cfg, torch.device("cpu"))
+    runner = BatchInvariantFp8PerTensorRunner(_config(8, 64, 256), torch.device("cpu"))
     with pytest.raises(bi.BatchInvariantUnsupportedError) as excinfo:
         runner._check_support()
     assert "moe.e4m3" in str(excinfo.value) and "cpu" in str(excinfo.value)
-
-    bad_h = MoEConfig(
-        routing=cfg.routing,
-        quant=cfg.quant,
-        experts=ExpertConfig(intermediate_size=256, hidden_size=520),
-        activation=cfg.activation,
-        backend=cfg.backend,
-        execution=cfg.execution,
-        finalize=cfg.finalize,
-    )
-    assert BatchInvariantFp8PerTensorConfig.supported(100, cfg)
-    assert not BatchInvariantFp8PerTensorConfig.supported(100, bad_h)
-    with pytest.raises(bi.BatchInvariantUnsupportedError, match="hidden_size 520"):
-        BatchInvariantFp8PerTensorConfig.supported(
-            100, bad_h, raise_on_unsupported=True
-        )
 
 
 # ----------------------------------------------------------------------------- GPU
@@ -990,7 +980,7 @@ def test_layer_matches_the_class_composition(act):
     )
     xq = _xq(x, m_x)
     W = _weights(w1, w2, m_x, act)
-    layer = _layer(k, E, I, act)
+    layer = _layer(k, E, I, act, hidden_size=H)
     out = layer(_logits_pack(xq, logits), W)
     ids, weights = _reference_route(logits, k, RoutingMethodType.Renormalize)
     view = W.get_view(BatchInvariantFp8PerTensorRunner.backend_key)

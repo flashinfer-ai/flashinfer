@@ -278,7 +278,6 @@ class BatchInvariantMoeRunnerBase(MoERunner):
     )
 
     CLASS: str = CLASS
-    STATIC_BACKEND: str = "bf16"
     ARCHS: Tuple[Tuple[int, int], ...] = MOE_BF16_ARCHS
     X_DTYPE: torch.dtype = torch.bfloat16
     ROW_ALIGN: int = 8
@@ -335,9 +334,12 @@ class BatchInvariantMoeRunnerBase(MoERunner):
     def _check_support(self) -> None:
         from .static_support import check_static_support
 
-        if self.config.quant.pair not in self.supported_quant_variants:
-            MoERunner._check_support(self)
-        check_static_support(self.STATIC_BACKEND, arch=None, config=self.config)
+        check_static_support(
+            self.backend_key,
+            arch=None,
+            config=self.config,
+            allowed_pairs=self.supported_quant_variants,
+        )
         MoERunner._check_support(self)
         check_device(self.device, self.CLASS, self.ARCHS)
         self._activation()

@@ -4001,10 +4001,13 @@ class BatchInvariantBf16Config:
 
         Pass ``raise_on_unsupported=True`` to raise the underlying refusal error with details.
         """
-        from .batch_invariant.static_support import is_statically_supported
+        from .batch_invariant.static_support import check_static_support
 
-        return is_statically_supported(
-            "bf16", arch, config, raise_on_unsupported=raise_on_unsupported
+        return check_static_support(
+            "batch_invariant_bf16",
+            arch,
+            config,
+            raise_on_unsupported=raise_on_unsupported,
         )
 
     @staticmethod
@@ -4161,10 +4164,13 @@ class BatchInvariantFp8BlockConfig:
 
         Pass ``raise_on_unsupported=True`` to raise the underlying refusal error with details.
         """
-        from .batch_invariant.static_support import is_statically_supported
+        from .batch_invariant.static_support import check_static_support
 
-        return is_statically_supported(
-            "fp8_block", arch, config, raise_on_unsupported=raise_on_unsupported
+        return check_static_support(
+            "batch_invariant_fp8_block",
+            arch,
+            config,
+            raise_on_unsupported=raise_on_unsupported,
         )
 
     @staticmethod
@@ -4387,10 +4393,13 @@ class BatchInvariantFp8PerTensorConfig:
 
         Pass ``raise_on_unsupported=True`` to raise the underlying refusal error with details.
         """
-        from .batch_invariant.static_support import is_statically_supported
+        from .batch_invariant.static_support import check_static_support
 
-        return is_statically_supported(
-            "fp8_per_tensor", arch, config, raise_on_unsupported=raise_on_unsupported
+        return check_static_support(
+            "batch_invariant_fp8_per_tensor",
+            arch,
+            config,
+            raise_on_unsupported=raise_on_unsupported,
         )
 
     @staticmethod
@@ -4687,12 +4696,12 @@ class BatchInvariantFp4Config:
           defaults ``intermediate`` to ``self.intermediate``.
         * Pass ``raise_on_unsupported=True`` to raise the underlying refusal error with details.
         """
-        from .batch_invariant.static_support import is_statically_supported
+        from .batch_invariant.static_support import check_static_support
 
         if intermediate is None and isinstance(cls_or_self, BatchInvariantFp4Config):
             intermediate = cls_or_self.intermediate
-        return is_statically_supported(
-            "fp4",
+        return check_static_support(
+            "batch_invariant_fp4",
             arch,
             config,
             intermediate=intermediate,
@@ -4935,10 +4944,13 @@ class BatchInvariantW4A16Config:
 
         Pass ``raise_on_unsupported=True`` to raise the underlying refusal error with details.
         """
-        from .batch_invariant.static_support import is_statically_supported
+        from .batch_invariant.static_support import check_static_support
 
-        return is_statically_supported(
-            "w4a16", arch, config, raise_on_unsupported=raise_on_unsupported
+        return check_static_support(
+            "batch_invariant_w4a16",
+            arch,
+            config,
+            raise_on_unsupported=raise_on_unsupported,
         )
 
     @staticmethod

@@ -201,11 +201,12 @@ def _config(
     tune_max: int = 4096,
     quant=_NVFP4,
     backend=None,
+    hidden_size: int | None = None,
 ):
     return MoEConfig(
         routing=RoutingConfig(num_experts=E, top_k=k, method=method),
         quant=quant,
-        experts=ExpertConfig(intermediate_size=I),
+        experts=ExpertConfig(intermediate_size=I, hidden_size=hidden_size),
         activation=act,
         backend=BackendOptions((backend or BatchInvariantFp4Config(),)),
         execution=ExecutionConfig(enable_pdl=False, tune_max_num_tokens=tune_max),
@@ -214,7 +215,13 @@ def _config(
 
 
 def _layer(*args, device="cuda", **kw):
-    return MoELayer(_config(*args, **kw), device=torch.device(device))
+    cfg = _config(*args, **kw)
+    dev = torch.device(device)
+    layer = MoELayer(cfg, device=dev)
+    if dev.type == "cuda":
+        cc = torch.cuda.get_device_capability(dev)
+        assert cfg.backend.candidates[0].supported(cc[0] * 10 + cc[1], cfg)
+    return layer
 
 
 def _weights(
@@ -994,25 +1001,12 @@ def test_dispatcher_picks_are_members_of_the_space(pair, family, sm_count):
 def test_unsupported_device_raises_before_any_kernel(pair):
     from flashinfer.batch_invariant import BatchInvariantUnsupportedError
 
-    cfg = _config(8, 64, 256, quant=_QUANT[pair])
-    runner = BatchInvariantFp4Runner(cfg, torch.device("cpu"))
+    runner = BatchInvariantFp4Runner(
+        _config(8, 64, 256, quant=_QUANT[pair]), torch.device("cpu")
+    )
     with pytest.raises(BatchInvariantUnsupportedError) as excinfo:
         runner._check_support()
     assert pair.cls in str(excinfo.value) and "cpu" in str(excinfo.value)
-
-    bad_h = MoEConfig(
-        routing=cfg.routing,
-        quant=cfg.quant,
-        experts=ExpertConfig(intermediate_size=256, hidden_size=528),
-        activation=cfg.activation,
-        backend=cfg.backend,
-        execution=cfg.execution,
-        finalize=cfg.finalize,
-    )
-    assert BatchInvariantFp4Config.supported(100, cfg)
-    assert not BatchInvariantFp4Config.supported(100, bad_h)
-    with pytest.raises(BatchInvariantUnsupportedError, match="hidden size 528"):
-        BatchInvariantFp4Config.supported(100, bad_h, raise_on_unsupported=True)
 
 
 @pytest.mark.parametrize("_MX", (_MX, _MIXED), ids=("mxfp4", "mxfp4w8a"))
@@ -1255,7 +1249,7 @@ def test_layer_matches_the_class_composition(pair, act):
     T, k, H, I, E = 120, 4, 512, 256, 16
     chain = activation_of(act)
     x, logits, w1, w2 = _problem(T, k, H, I, E, seed=1, gated=chain.gated)
-    layer = _layer(k, E, I, act, quant=_QUANT[pair])
+    layer = _layer(k, E, I, act, quant=_QUANT[pair], hidden_size=H)
     W_pack = _weights(w1, w2, act, quant=_QUANT[pair])
     out = layer(_logits_pack(x, logits), W_pack)
     ids, weights = _reference_route(logits, k, RoutingMethodType.Renormalize)

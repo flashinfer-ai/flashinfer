@@ -173,9 +173,27 @@ def test_fp4_instance_intermediate_and_sm107_mixed_granule():
         intermediate_size=64,
         hidden_size=256,
     )
-    check_static_support("fp4", arch=None, config=cfg_mix)
+    check_static_support("batch_invariant_fp4", arch=None, config=cfg_mix)
     assert BatchInvariantFp4Config.supported(107, cfg_mix)
     assert not BatchInvariantFp4Config.supported(100, cfg_mix)
+
+    ksplit = _cfg(
+        quant=QuantConfig(weight=QuantFormat.MXFP8, activation=QuantFormat.MXFP8),
+        backend_cfg=BatchInvariantFp8BlockConfig(),
+        intermediate_size=128,
+        hidden_size=16384,
+    )
+    assert not BatchInvariantFp8BlockConfig.supported(100, ksplit)
+    with pytest.raises(BatchInvariantUnsupportedError, match="one chunk"):
+        BatchInvariantFp8BlockConfig.supported(100, ksplit, raise_on_unsupported=True)
+
+    # With config, arch refusal names the resolved pair class rather than the group.
+    mxfp8_ok = _cfg(
+        quant=QuantConfig(weight=QuantFormat.MXFP8, activation=QuantFormat.MXFP8),
+        backend_cfg=BatchInvariantFp8BlockConfig(),
+    )
+    with pytest.raises(BatchInvariantUnsupportedError, match="moe\\.mxfp8.*sm_90"):
+        BatchInvariantFp8BlockConfig.supported(90, mxfp8_ok, raise_on_unsupported=True)
 
 
 def test_jit_source_closure_excludes_host_static_support_and_runners():
@@ -185,3 +203,16 @@ def test_jit_source_closure_excludes_host_static_support_and_runners():
     assert "static_support.py" not in names
     assert not any(n.startswith("runner") for n in names)
     assert not any("fp8_" in n for n in names)
+
+
+def test_declarative_support_table_and_single_entrypoint():
+    from flashinfer.fused_moe.batch_invariant import static_support as ss
+
+    assert not hasattr(ss, "is_statically_supported")
+    assert len(ss.STATIC_SUPPORT_SPECS) == 8
+    table = ss.format_support_table()
+    lines = table.splitlines()
+    assert len(lines) == 2 + len(ss.STATIC_SUPPORT_SPECS)
+    for spec in ss.STATIC_SUPPORT_SPECS:
+        assert f"`{spec.config_name}`" in table
+        assert f"`{spec.quant_pair[0]}×{spec.quant_pair[1]}`" in table

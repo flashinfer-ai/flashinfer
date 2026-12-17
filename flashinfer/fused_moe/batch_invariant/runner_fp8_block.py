@@ -65,7 +65,6 @@ class BatchInvariantFp8BlockRunner(BatchInvariantMoeRunnerBase):
     # assertion refuses a shard, and ``_check_experts`` states the refusal in the backend's terms first.
     supports_expert_parallelism = False
     CLASS = "moe.fp8_block"
-    STATIC_BACKEND = "fp8_block"
 
     @classmethod
     def implementation(
@@ -129,7 +128,7 @@ class BatchInvariantFp8BlockRunner(BatchInvariantMoeRunnerBase):
 
     # ---- the backend's rules ---------------------------------------------------------------------------------------
     # Static support checks (quant pairs, EP shards, swizzled_scale_factors, shapes, do_finalize)
-    # are delegated to ``check_static_support("fp8_block", ...)`` in ``BatchInvariantMoeRunnerBase._check_support``.
+    # are delegated to ``check_static_support(self.backend_key, ...)`` in ``BatchInvariantMoeRunnerBase._check_support``.
 
 
 __all__ = [

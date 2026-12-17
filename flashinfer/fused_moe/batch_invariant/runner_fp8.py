@@ -67,7 +67,6 @@ class BatchInvariantFp8PerTensorRunner(BatchInvariantMoeRunnerBase):
     supported_quant_variants = ((QuantFormat.FP8PerTensor, QuantFormat.FP8PerTensor),)
 
     CLASS = CLASS
-    STATIC_BACKEND = "fp8_per_tensor"
     ARCHS = MOE_FP8_ARCHS
     X_DTYPE = torch.float8_e4m3fn
     ROW_ALIGN = 16

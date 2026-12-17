@@ -618,25 +618,27 @@ def _w4_layer(
     from flashinfer.fused_moe.api import QuantFormat
     from flashinfer.tllm_enums import RoutingMethodType
 
-    return MoELayer(
-        MoEConfig(
-            routing=RoutingConfig(
-                num_experts=E, top_k=k, method=RoutingMethodType.Renormalize
-            ),
-            quant=QuantConfig(weight=QuantFormat.MXFP4) if quant is None else quant,
-            experts=ExpertConfig(
-                intermediate_size=I,
-                local_expert_offset=offset,
-                local_num_experts=E if e_local is None else e_local,
-                hidden_size=hidden_size,
-            ),
-            activation=act,
-            backend=BackendOptions((BatchInvariantW4A16Config(),)),
-            execution=ExecutionConfig(enable_pdl=False, tune_max_num_tokens=tune_max),
-            finalize=MoEFinalizeConfig(do_finalize=finalize),
+    cfg = MoEConfig(
+        routing=RoutingConfig(
+            num_experts=E, top_k=k, method=RoutingMethodType.Renormalize
         ),
-        device=torch.device("cuda"),
+        quant=QuantConfig(weight=QuantFormat.MXFP4) if quant is None else quant,
+        experts=ExpertConfig(
+            intermediate_size=I,
+            local_expert_offset=offset,
+            local_num_experts=E if e_local is None else e_local,
+            hidden_size=hidden_size,
+        ),
+        activation=act,
+        backend=BackendOptions((BatchInvariantW4A16Config(),)),
+        execution=ExecutionConfig(enable_pdl=False, tune_max_num_tokens=tune_max),
+        finalize=MoEFinalizeConfig(do_finalize=finalize),
     )
+    dev = torch.device("cuda")
+    layer = MoELayer(cfg, device=dev)
+    cc = torch.cuda.get_device_capability(dev)
+    assert BatchInvariantW4A16Config.supported(cc[0] * 10 + cc[1], cfg)
+    return layer
 
 
 def _w4_pack(w1, s1, w2, s2, act):
@@ -668,7 +670,7 @@ def test_layer_forward_replays_in_a_cuda_graph(T):
     w1, s1 = _mx(E, 2 * I, H, g)
     w2, s2 = _mx(E, H, I, g)
     W = _w4_pack(w1, s1, w2, s2, act)
-    layer = _w4_layer(E, k, I, act, tune_max=max(T, 1024))
+    layer = _w4_layer(E, k, I, act, tune_max=max(T, 1024), hidden_size=H)
     x = (torch.randn(T, H, generator=g) * 0.5).to(torch.bfloat16).cuda()
     logits = torch.randn(T, E, generator=g).cuda()
     pack = MoEActivationPack(
@@ -964,7 +966,6 @@ def test_unsupported_shapes_and_flags_are_refused():
         _w4_layer(32, 8, 192, SwiGLU())
     with pytest.raises(errs, match="hidden_size 320"):
         _w4_layer(32, 8, 256, SwiGLU(), hidden_size=320)
-    _w4_layer(32, 8, 256, SwiGLU(), hidden_size=512)
     for flags in (dict(per_token_scale=True), dict(swizzled_scale_factors=True)):
         with pytest.raises(errs, match=next(iter(flags))):
             _w4_layer(
