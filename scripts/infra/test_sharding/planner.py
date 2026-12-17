@@ -15,6 +15,10 @@ from .models import ALGORITHM_VERSION, Batch, CollectedNode, Plan, PlanningOptio
 class CapacityMetrics(TypedDict):
     configured_workers_by_shard: dict[str, int]
     estimated_shard_load_ms: dict[str, int]
+    estimated_shard_makespan_ms: dict[str, int]
+    estimated_shard_overhead_ms: dict[str, int]
+    units_by_shard: dict[str, int]
+    batches_by_shard: dict[str, int]
     estimated_worker_load_ms: dict[str, list[int]]
     estimated_makespan_ms: int
     total_estimated_load_ms: int
@@ -457,8 +461,11 @@ def capacity_metrics(
 
     configured = workers_by_shard or {}
     shard_loads: dict[str, int] = {}
+    shard_makespans: dict[str, int] = {}
+    shard_overheads: dict[str, int] = {}
+    unit_counts: dict[str, int] = {}
+    batch_counts: dict[str, int] = {}
     worker_loads: dict[str, list[int]] = {}
-    makespans: list[int] = []
     required_by_shard: dict[str, int | None] = {}
     deadline_ms = deadline_seconds * 1000
     node_exclusive_sources = frozenset(
@@ -484,7 +491,12 @@ def capacity_metrics(
                 batch.source_file in host_memory_heavy_sources for batch in unit.batches
             )
         )
-        makespans.append(max(max(loads, default=0), serial_floor_ms))
+        shard_makespans[str(shard_index)] = max(max(loads, default=0), serial_floor_ms)
+        unit_counts[str(shard_index)] = len(units)
+        batch_counts[str(shard_index)] = sum(len(unit.batches) for unit in units)
+        shard_overheads[str(shard_index)] = sum(
+            batch.overhead_ms for unit in units for batch in unit.batches
+        )
         if deadline_ms <= 0:
             required_by_shard[str(shard_index)] = None
         elif not units:
@@ -527,12 +539,14 @@ def capacity_metrics(
             for index in range(plan.options.shard_count)
         },
         "estimated_shard_load_ms": shard_loads,
+        "estimated_shard_makespan_ms": shard_makespans,
+        "estimated_shard_overhead_ms": shard_overheads,
+        "units_by_shard": unit_counts,
+        "batches_by_shard": batch_counts,
         "estimated_worker_load_ms": worker_loads,
-        "estimated_makespan_ms": max(makespans, default=0),
+        "estimated_makespan_ms": max(shard_makespans.values(), default=0),
         "total_estimated_load_ms": sum(shard_loads.values()),
-        "total_estimated_overhead_ms": sum(
-            batch.overhead_ms for unit in plan.units for batch in unit.batches
-        ),
+        "total_estimated_overhead_ms": sum(shard_overheads.values()),
         "estimated_overhead_by_source_ms": dict(sorted(overhead_by_source.items())),
         "deadline_seconds": deadline_seconds,
         "required_workers_by_shard": required_by_shard,

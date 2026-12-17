@@ -619,9 +619,7 @@ GEMMA = (128, 2816, 704, 8)  # Gemma 4: I 704 = 11 K64 units (odd), gated staged
 GEMMA_PADDED = (128, 2816, 768, 8)  # Gemma 4 with I padded to 768: gated staged shape
 
 
-def _w2s_cell(
-    monkeypatch, codec, group, w2_group, geometry, topk, act, tokens, path, book=None
-):
+def _w2s_cell(monkeypatch, codec, group, geometry, topk, act, tokens, path, book=None):
     """One W2-s MoE cell: W1 and W2-s PRQ against the NVFP4 control fed with the same
     operand (W2-s: s8 = T_G[|g|], global G), on the staged phases or the fused A4
     loop or the unstaged dynamic tile. Every cell is a supported W1 configuration: an
@@ -635,14 +633,14 @@ def _w2s_cell(
         monkeypatch.setenv("B12X_PRQ1_PRNG", book)
     e, h, i = geometry
     generator = torch.Generator().manual_seed(
-        1212 + group + w2_group + len(codec) + i + len(act)
+        1212 + 2 * group + len(codec) + i + len(act)
     )
     rows = 2 * i if act != "relu2" else i
     up_seed, up_scale = (
         t.to(device) for t in _projection(codec, e, rows, h, group, generator)
     )
     down_seed, down_scale = (
-        t.to(device) for t in _projection(codec, e, h, i, w2_group, generator)
+        t.to(device) for t in _projection(codec, e, h, i, group, generator)
     )
     g13, g2 = (
         _global(up_scale, generator).to(device),
@@ -687,8 +685,6 @@ def _w2s_cell(
     one = torch.ones(1, dtype=torch.float32, device=device)
     unit = one.expand(e).contiguous()
     extra = dict(prq2_group_size=group, prq_codec=codec)
-    if w2_group != group:
-        extra["prq2_w2_group_size"] = w2_group
     if book is not None:
         extra["p1_codebook"] = book
     prq = moe.PackedSource(format="prq2", **extra)
@@ -829,15 +825,15 @@ def _report(tag, cell, result):
     },
     regular=pairwise_product_cases,  # --full: all 30 cells
 )
-def test_moe_w2s_fc2_g64(codec, book, case, path, monkeypatch):
-    """FC2 G64 (prq*_r128_w2g64: FC1 G128, FC2 one scale per K64), staged and fused."""
+def test_moe_w2s_g64(codec, book, case, path, monkeypatch):
+    """G64 on both projections, staged and fused."""
     act, geometry, topk = case
     tokens = 512 if path == "staged" else 64
     cell = f"codec={codec} book={book} act={act} geometry={geometry} path={path} tokens={tokens}"
     _report(
         "W2S-G64",
         cell,
-        _w2s_cell(monkeypatch, codec, 128, 64, geometry, topk, act, tokens, path, book),
+        _w2s_cell(monkeypatch, codec, 64, geometry, topk, act, tokens, path, book),
     )
 
 
@@ -857,7 +853,6 @@ def test_moe_w2s_gated_p1_p3_small_groups(codec, group, act, path, monkeypatch):
             monkeypatch,
             codec,
             group,
-            group,
             GEMMA_PADDED[:3],
             GEMMA_PADDED[3],
             act,
@@ -868,7 +863,6 @@ def test_moe_w2s_gated_p1_p3_small_groups(codec, group, act, path, monkeypatch):
     )
 
 
-@pytest.mark.parametrize("w2_group", [128, 64])
 @pytest.mark.parametrize(
     "case",
     [
@@ -878,17 +872,15 @@ def test_moe_w2s_gated_p1_p3_small_groups(codec, group, act, path, monkeypatch):
     ],
     ids=["silu", "gelu", "relu2"],
 )
-def test_moe_w2s_unstaged_dynamic_tile(case, w2_group, monkeypatch):
+def test_moe_w2s_unstaged_dynamic_tile(case, monkeypatch):
     """Item c: PRQ2 prefill above 128 tokens outside the staged shapes runs the
     unstaged dynamic tile, which now maps its scales through T_G."""
     act, geometry, topk = case
-    cell = f"codec=p2 w2_group={w2_group} act={act} geometry={geometry} path=dynamic tokens=256"
+    cell = f"codec=p2 group=128 act={act} geometry={geometry} path=dynamic tokens=256"
     _report(
         "W2S-DYN",
         cell,
-        _w2s_cell(
-            monkeypatch, "p2", 128, w2_group, geometry, topk, act, 256, "dynamic"
-        ),
+        _w2s_cell(monkeypatch, "p2", 128, geometry, topk, act, 256, "dynamic"),
     )
 
 
@@ -978,7 +970,7 @@ def test_w2s_kernel_tables_cover_subnormal_and_saturated_scales(tokens):
 
 def test_w2s_backend_rules():
     """Planner restrictions of W2-s A4 (_validate_w2s_backend), without a GPU: the
-    staged phases for every format, the unstaged dynamic tile only for P2 FC1 G128,
+    staged phases for every format, the unstaged dynamic tile only for P2 G128,
     never the micro kernel or input router weights; A16 queries are not restricted."""
     from types import SimpleNamespace
 
@@ -1014,8 +1006,7 @@ def test_w2s_backend_rules():
         max_active_clusters=None,
         w4a16_route_mode="packed",
     )
-    for fmt in ("prq2_r128", "prq2_r128_w2g64"):
-        _validate_w2s_backend(query(fmt), dynamic(False))  # unstaged P2 G128
+    _validate_w2s_backend(query("prq2_r128"), dynamic(False))  # unstaged P2 G128
     for fmt in ("prq2_r128", "prq1_r128", "prq3_r16", "prq2_r32"):
         _validate_w2s_backend(query(fmt), dynamic(True))  # staged phases
         _validate_w2s_backend(query(fmt), fused)  # fused A4 loop

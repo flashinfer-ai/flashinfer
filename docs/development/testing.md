@@ -137,6 +137,16 @@ is a fallback, not a sizing policy.
 Run `pytest --confcutdir=tests/infra/test_sharding tests/infra/test_sharding/` for the
 CPU-only coordinator suite.
 
+Planning writes `run-summary.json` before execution. Its `planning` section
+records sizing options, timing coverage per collected case, and source isolation
+markers. `capacity` reports per-shard unit/batch counts, worker loads, overhead
+and makespan.
+
+All durations are estimates. Provided timings may come from other hardware;
+missing provenance is unclassified. Summary capacity assumes one worker per
+shard until execution settings exist; console estimates use the CLI worker
+count. CI should report its GPU allocation separately.
+
 The default is one worker per visible GPU. H100 PR CI uses
 `--workers-per-gpu 2` (eight workers on four GPUs) and `--pack-gpu-groups`;
 other lanes keep the default.
