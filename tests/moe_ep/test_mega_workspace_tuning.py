@@ -256,6 +256,88 @@ def test_workspace_tuning_preserves_blackwell_genphase_schedule(
     assert workspace._kernel._genphase_constraints()["schedule_policy"] == schedule
 
 
+def test_workspace_tuning_replays_standard_winner_on_pinned_blackwell_genphase(
+    monkeypatch, tmp_path
+):
+    """A Standard winner of the default search on a pinned layer replays from the cache."""
+    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources import knob_cache
+
+    pins = {"schedule_policy": ("grouped", None)}
+    config = moe_ep.Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(
+        256, 2, kernel_variant="genphase", **pins
+    )
+    bootstrap = moe_ep.BootstrapConfig(world_size=1, rank=0, auto_bootstrap=False)
+    fleet = moe_ep.FleetParams(
+        num_experts=8, max_tokens_per_rank=128, token_hidden_size=512
+    )
+    tensors = moe_ep.MoEEpTensors(
+        torch.zeros((4, 512), dtype=torch.bfloat16),
+        torch.zeros((4, 2), dtype=torch.int32),
+        torch.ones((4, 2), dtype=torch.float32),
+    )
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda index: SimpleNamespace(multi_processor_count=148),
+    )
+    monkeypatch.setattr(knob_cache, "device_identity", lambda: "test-device")
+    for variant in ("genphase", "inference"):
+        monkeypatch.setattr(
+            blackwell._workspace_type(variant), "_build_kernel", lambda cfg: None
+        )
+    layer = object.__new__(moe_ep.MoEEpMegaLayer)
+    layer._kernel = create_mega_kernel(config)
+    layer._kernel.bind_ep_bootstrap(bootstrap)
+    layer._bootstrap, layer._fleet_params = bootstrap, fleet
+    layer._megakernel_config = config
+    layer._mega_config = SimpleNamespace(quantize_input=True)
+    layer._destroyed, layer._transformed = False, (object(), object())
+    backend_type = type(layer._kernel)
+    monkeypatch.setattr(backend_type, "validate_forward", Mock())
+    monkeypatch.setattr(backend_type, "stage_inputs", Mock())
+
+    def allocate(self, fleet_params):
+        return SimpleNamespace(
+            config=self._genphase_config(fleet_params)
+            if self._config.kernel_variant == "genphase"
+            else self._workspace_config(fleet_params),
+            destroy=Mock(),
+        )
+
+    monkeypatch.setattr(backend_type, "_allocate_workspace", allocate)
+
+    def measure(*args, candidates, constraints, execution_contract, **kwargs):
+        # The record the native search saves: its contract holds the layouts of
+        # the variant it measured, so only the GenPhase one carries the pins.
+        cfg = args[-1].config
+        standard = not constraints
+        assert ("genphase_constraints" in execution_contract) != standard
+        latency = 1.0 if standard else 2.0
+        record = knob_cache.make_record(
+            candidates[0], cfg, live_tokens=tensors.num_tokens, p50_us=latency
+        )
+        record["timing_boundary"] = "complete_forward"
+        record["protocol_contract"] = {
+            "kernel": knob_cache._key(cfg),
+            "execution": [execution_contract],
+        }
+        return SimpleNamespace(
+            run=lambda context: TuningResult(candidates[0]),
+            latency_us=latency,
+            selected_record=record,
+        )
+
+    monkeypatch.setattr(blackwell, "BlackwellTuningProtocol", measure)
+    cache_root = str(tmp_path / "cache")
+    with autotune_v2(mode="tune", cache_root=cache_root):
+        winner = layer.tune_workspace(tensors, 128)
+    assert winner.kernel_variant == "inference"
+    with autotune_v2(mode="replay", cache_root=cache_root):
+        assert layer.tune_workspace(tensors, 128) == winner
+
+
 @pytest.mark.arch_blackwell
 @pytest.mark.parametrize("use_knobs", [False, True], ids=["config", "knobs"])
 def test_workspace_tuning_searches_standard_on_pinned_blackwell_genphase(

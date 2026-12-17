@@ -222,16 +222,25 @@ class _VariantProtocol:
             inner = record.get("knob_record")
             if inner is not None:
                 key = contract["kernels"][variant]
+                layouts = contract["execution"]["layouts"]
+                if not self._constraints(variant):
+                    # The native search of a variant without pins recorded its
+                    # layouts without them; the outer identity keeps them.
+                    layouts = [
+                        {
+                            name: value
+                            for name, value in layout.items()
+                            if name != "genphase_constraints"
+                        }
+                        for layout in layouts
+                    ]
                 if (
                     not isinstance(inner, dict)
                     or contract["native_skipped"]
                     or any(inner.get(name) != value for name, value in key.items())
                     or inner.get("timing_boundary") != "complete_forward"
                     or inner.get("protocol_contract")
-                    != {
-                        "kernel": key,
-                        "execution": contract["execution"]["layouts"],
-                    }
+                    != {"kernel": key, "execution": layouts}
                     or inner.get("live_tokens") != max(contract["inputs"])
                     or knob_cache.allows_nondeterministic(inner) != allow_ikr
                     or knob_cache._decode(inner, configs[variant]) != knobs
