@@ -23,6 +23,13 @@ pytestmark = pytest.mark.skipif(
 PAGE = 64
 
 
+def _skip_without_cudnn_frontend():
+    try:
+        import cudnn  # noqa: F401
+    except ImportError:
+        pytest.skip("cuDNN sinks need cudnn-frontend")
+
+
 def _pool(kv_lens, hk, d, dtype, seed=0):
     g = torch.Generator(device="cuda").manual_seed(seed)
     pages = [(k + PAGE - 1) // PAGE for k in kv_lens]
@@ -310,6 +317,7 @@ def test_prefill_auto_routes_against_trtllm_gen(
 def test_prefill_sinks_on_cudnn_and_on_an_auto_cudnn_plan():
     """Explicit cuDNN takes sinks; an auto plan that picked cuDNN where trtllm-gen also
     serves runs its sink calls on trtllm-gen, bit for bit."""
+    _skip_without_cudnn_frontend()
     hq, hk, d = 64, 8, 64
     q_lens, kv_lens = [128] * 2, [16384] * 2
     kv, indptr, indices, last, table = _pool(kv_lens, hk, d, torch.bfloat16)
@@ -469,6 +477,7 @@ def test_decode_fast_plan_refreshes_the_trtllm_gen_lengths():
 
 
 def test_prefill_cudnn_sinks_with_head_major_lse():
+    _skip_without_cudnn_frontend()
     hq, hk, d = 64, 8, 64
     q_lens, kv_lens = [128] * 2, [4096] * 2
     kv, indptr, indices, last, table = _pool(kv_lens, hk, d, torch.bfloat16)
@@ -547,3 +556,61 @@ def test_ragged_mla_auto_forward_honors_the_mask_override():
     torch.testing.assert_close(out, ref, rtol=2e-2, atol=2e-2)
     with pytest.raises(ValueError, match="sliding window"):
         w.forward(q, k, v, causal=True, window_left=128)
+
+
+def _strided_v(kv):
+    """K contiguous, V a view whose token stride is twice K's."""
+    k = kv[:, 0].contiguous()
+    backing = torch.zeros(
+        *kv.shape[:1],
+        kv.shape[2],
+        2 * PAGE,
+        kv.shape[-1],
+        device="cuda",
+        dtype=kv.dtype,
+    )
+    backing[:, :, ::2] = kv[:, 1]
+    return k, backing[:, :, ::2]
+
+
+def test_decode_auto_trtllm_gen_reads_v_with_its_own_strides():
+    hq, hk, d = 32, 8, 128
+    kv, indptr, indices, last, _ = _pool([700, 3000], hk, d, torch.bfloat16)
+    q = torch.randn(2, hq, d, device="cuda", dtype=torch.bfloat16)
+    k, v = _strided_v(kv)
+    w, _ = _decode("auto", q, kv, indptr, indices, last, hq, hk, d)
+    assert w.resolved_backend == "trtllm-gen"
+    out = w.run(q, (k, v))
+    ref = w.run(q, (kv[:, 0], kv[:, 1]))
+    assert torch.equal(out, ref)
+
+
+def test_prefill_auto_trtllm_gen_reads_v_with_its_own_strides():
+    hq, hk, d, q_lens, kv_lens = 32, 8, 128, [512], [512]
+    kv, indptr, indices, last, table = _pool(kv_lens, hk, d, torch.bfloat16)
+    q = torch.randn(sum(q_lens), hq, d, device="cuda", dtype=torch.bfloat16) * 0.5
+    qo = torch.tensor([0, *torch.tensor(q_lens).cumsum(0).tolist()], dtype=torch.int32)
+    w, ref = _prefill(
+        "auto", q, kv, qo, indptr, indices, last, table, kv_lens, hq, hk, d
+    )
+    assert w._backend == "trtllm-gen"
+    k, v = _strided_v(kv)
+    out = torch.empty_like(ref)
+    w.run(q, (k, v), out=out)
+    assert torch.equal(out, ref)
+
+
+def test_prefill_trtllm_gen_lse_uses_the_float_workspace():
+    """The LSE staging lands in the float workspace that workspace_size describes."""
+    hq, hk, d = 64, 8, 64
+    q_lens, kv_lens = [1024] * 32, [2048] * 32
+    kv, indptr, indices, last, table = _pool(kv_lens, hk, d, torch.bfloat16)
+    q = torch.randn(sum(q_lens), hq, d, device="cuda", dtype=torch.bfloat16) * 0.5
+    qo = torch.tensor([0, *torch.tensor(q_lens).cumsum(0).tolist()], dtype=torch.int32)
+    w, out = _prefill(
+        "trtllm-gen", q, kv, qo, indptr, indices, last, table, kv_lens, hq, hk, d
+    )
+    out2, lse = w.run(q, (kv[:, 0], kv[:, 1]), return_lse=True)
+    torch.cuda.synchronize()
+    assert torch.equal(out2, out)
+    assert torch.isfinite(lse).all()

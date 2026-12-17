@@ -144,6 +144,17 @@ from .utils import (
 )
 
 
+def _trtllm_gen_paged_v(k_cache, v_cache):
+    """The native paged trtllm-gen launcher addresses V with K's strides."""
+    if v_cache.stride() == k_cache.stride() or v_cache.shape != k_cache.shape:
+        return v_cache
+    v = torch.empty_strided(
+        k_cache.shape, k_cache.stride(), dtype=v_cache.dtype, device=v_cache.device
+    )
+    v.copy_(v_cache)
+    return v
+
+
 def _cudnn_identity_scales(q, k, v, q_scale, k_scale, v_scale):
     # Python unit scales carry no run-time state. Tensor scales may change after
     # capture, and FP8 must retain its explicit scale bindings even for 1.0.
@@ -873,7 +884,8 @@ def get_batch_prefill_module(backend, *args):
                 q.contiguous(),  # NOTE(Siyuan): without contiguous, the result is incorrect
                 paged_k_cache,
                 paged_v_cache,
-                int_workspace_buffer,
+                # workspace_size describes the float workspace.
+                float_workspace_buffer,
                 block_tables,
                 kv_lens_buffer,
                 max_q_len,
@@ -7601,6 +7613,8 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 out, q.shape[:-1] + (out_head_dim,), out_dtype, q.device, "out"
             )
 
+        if self._backend == "trtllm-gen":
+            v_cache = _trtllm_gen_paged_v(k_cache, v_cache)
         # Convert NHD layout to HND for trtllm-gen backend
         if self._backend == "trtllm-gen" and self._kv_layout == "NHD":
             k_cache = k_cache.transpose(-3, -2)

@@ -59,6 +59,7 @@ from .jit import (
 )
 from .page import get_seq_lens
 from .prefill import (
+    _trtllm_gen_paged_v,
     get_batch_prefill_jit_module,
     get_batch_prefill_module,
     get_single_prefill_module,
@@ -4007,6 +4008,8 @@ class BatchDecodeWithPagedKVCacheWrapper:
                 f"{planned_q_len}; re-plan with the matching q_len_per_req."
             )
 
+        if self._backend == "trtllm-gen":
+            v_cache = _trtllm_gen_paged_v(k_cache, v_cache)
         # Convert NHD layout to HND for trtllm-gen backend
         if self._backend == "trtllm-gen" and self._kv_layout == "NHD":
             k_cache = k_cache.transpose(-3, -2)
