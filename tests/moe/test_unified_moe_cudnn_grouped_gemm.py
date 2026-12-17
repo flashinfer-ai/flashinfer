@@ -1079,7 +1079,12 @@ def test_cudnn_layer_winner_follows_the_engine_exclusion(key, monkeypatch):
         except RuntimeError as err:
             names, excluded = selected[-1] if selected else ((), ())
             left = [n for n in names if not any(e in n for e in excluded)]
-            if not may_skip or "cuDNN offers only plans of" not in str(err) or left:
+            if (
+                not may_skip
+                or "cuDNN offers only plans of" not in str(err)
+                or left
+                or not names
+            ):
                 raise
             pytest.skip("every plan cuDNN offers here is a listed engine")
         _assert_matches_reference(_check_unfinalized(result, case), case)
