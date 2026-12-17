@@ -75,6 +75,7 @@ from ...cute_dsl.utils import convert_sf_to_mma_layout
 from ...cute_dsl.utils import require_cute_dsl_arch as _require_cute_dsl_arch_for
 from ...quantization.kernels.nvfp4_quantize import (
     SF_LAYOUT_128x4,
+    _nvfp4_quantize_per_token_cute_dsl,
     nvfp4_quantize_per_token_cute_dsl,
 )
 from ...quantization.nvfp4_quantization_utils import (
@@ -1331,29 +1332,39 @@ def _moe_core_impl(
             **gemm1_options,
         )
     if use_per_token_activation:
-        quantizer_options = {}
         if swap_ab:
             expected_active_rows = max(
                 tile_size,
                 (num_tokens * top_k * num_local_experts) // max(num_experts, 1),
             )
-            quantizer_options = {
-                "valid_rows": total_num_padded_tokens,
-                "row_limits": tile_idx_to_mn_limit,
-                "rows_per_group": tile_size,
-                "sf_rows_per_group": (tile_size + 127) // 128 * 128,
-                "expected_rows": min(intermediate.shape[0], expected_active_rows),
-            }
-        intermediate, intermediate_sf, intermediate_per_token_scale = (
-            nvfp4_quantize_per_token_cute_dsl(
-                intermediate,
-                fc2_input_scale,
-                sf_layout=SF_LAYOUT_128x4,
-                enable_pdl=enable_pdl,
-                nvfp4_4over6=nvfp4_4over6,
-                **quantizer_options,
+            # Dynamic-N Swap-AB GEMM2 only reads scale rows up to the 16-row MMA
+            # alignment boundary inside each routed group; skip zeroing trailing
+            # unread inactive rows.
+            intermediate, intermediate_sf, intermediate_per_token_scale = (
+                _nvfp4_quantize_per_token_cute_dsl(
+                    intermediate,
+                    fc2_input_scale,
+                    sf_layout=SF_LAYOUT_128x4,
+                    enable_pdl=enable_pdl,
+                    nvfp4_4over6=nvfp4_4over6,
+                    valid_rows=total_num_padded_tokens,
+                    row_limits=tile_idx_to_mn_limit,
+                    rows_per_group=tile_size,
+                    sf_rows_per_group=(tile_size + 127) // 128 * 128,
+                    expected_rows=min(intermediate.shape[0], expected_active_rows),
+                    sf_zero_alignment=16 if tile_size % 16 == 0 else 0,
+                )
             )
-        )
+        else:
+            intermediate, intermediate_sf, intermediate_per_token_scale = (
+                nvfp4_quantize_per_token_cute_dsl(
+                    intermediate,
+                    fc2_input_scale,
+                    sf_layout=SF_LAYOUT_128x4,
+                    enable_pdl=enable_pdl,
+                    nvfp4_4over6=nvfp4_4over6,
+                )
+            )
         intermediate_sf = convert_sf_to_mma_layout(
             intermediate_sf,
             m=intermediate_sf.shape[0] if swap_ab else intermediate.shape[0],

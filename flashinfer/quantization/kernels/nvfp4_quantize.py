@@ -978,6 +978,7 @@ class NVFP4QuantizePerTokenKernel:
         rows_per_group: int = 0,
         sf_rows_per_group: int = 0,
         threads_per_row: int | None = None,
+        sf_zero_alignment: int = 0,
     ):
         self.dtype = dtype
         self.K = K
@@ -989,11 +990,22 @@ class NVFP4QuantizePerTokenKernel:
         self.sf_layout = sf_layout
         self.rows_per_group = rows_per_group
         self.sf_rows_per_group = sf_rows_per_group
-        # Routed MoE workspaces (sf_rows_per_group) are consumed by dynamic-N
-        # MMAs aligned to 16 rows; skip zeroing trailing unread inactive rows.
+        assert sf_zero_alignment == 0 or (
+            sf_zero_alignment > 0 and (sf_zero_alignment & (sf_zero_alignment - 1)) == 0
+        ), (
+            f"sf_zero_alignment must be 0 or a positive power of two, got {sf_zero_alignment}"
+        )
+        # Opt-in alignment for internal callers (e.g. routed MoE workspaces
+        # consumed by 16-row-aligned dynamic-N MMAs) that do not read inactive
+        # scale rows past the aligned boundary.
         self.sf_zero_alignment = (
-            16
-            if (sf_rows_per_group and rows_per_group > 0 and rows_per_group % 16 == 0)
+            sf_zero_alignment
+            if (
+                sf_zero_alignment > 0
+                and sf_rows_per_group
+                and rows_per_group > 0
+                and rows_per_group % sf_zero_alignment == 0
+            )
             else 0
         )
         self.sf_is_128x4 = sf_layout == SF_LAYOUT_128x4
@@ -2082,6 +2094,7 @@ def _nvfp4_kernel_name(
     rows_per_group: int = 0,
     sf_rows_per_group: int = 0,
     threads_per_row: int | None = None,
+    sf_zero_alignment: int = 0,
 ) -> str:
     """Specialization name within the nvfp4_quantize module, encoding every
     parameter that affects codegen.
@@ -2092,6 +2105,8 @@ def _nvfp4_kernel_name(
         variant += f"_rowlimits{rows_per_group}"
     if sf_rows_per_group:
         variant += f"_sfrows{sf_rows_per_group}"
+    if sf_zero_alignment:
+        variant += f"_sfz{sf_zero_alignment}"
     name = f"{variant}_{dtype_key}_k{K}_sf{sf_layout}_pdl{int(enable_pdl)}"
     if not global_scale_is_tensor:
         name += "_host_sf"
@@ -2550,6 +2565,7 @@ def _get_compiled_kernel_nvfp4_per_token(
     rows_per_group: int = 0,
     sf_rows_per_group: int = 0,
     threads_per_row: int | None = None,
+    sf_zero_alignment: int = 0,
 ) -> Callable:
     _dtype_map = {
         "float16": cutlass.Float16,
@@ -2603,6 +2619,7 @@ def _get_compiled_kernel_nvfp4_per_token(
         threads_per_row=threads_per_row,
         rows_per_group=rows_per_group,
         sf_rows_per_group=sf_rows_per_group,
+        sf_zero_alignment=sf_zero_alignment,
     )
 
     return build_and_load_cute_dsl_kernel(
@@ -2622,6 +2639,7 @@ def _get_compiled_kernel_nvfp4_per_token(
             rows_per_group=rows_per_group,
             sf_rows_per_group=sf_rows_per_group,
             threads_per_row=kernel_obj.threads_per_row,
+            sf_zero_alignment=kernel_obj.sf_zero_alignment,
         ),
         lambda: cute.compile(
             kernel_obj,
@@ -3466,11 +3484,9 @@ def nvfp4_quantize_per_token_cute_dsl(
     sf_rows_per_group : int, optional
         Physical SF row pitch for each logical row group, for routed MoE
         workspaces. Requires ``row_limits`` and the 128x4 SF layout; must be a
-        multiple of 128 at least as large as ``rows_per_group``. When
-        ``rows_per_group`` is a multiple of 16, inactive rows within each group
-        are zeroed up to the 16-row MMA alignment boundary; trailing inactive
-        rows and physical scale rows beyond each logical group are unspecified.
-        Omit to retain the contiguous SF row layout.
+        multiple of 128 at least as large as ``rows_per_group``. Physical scale
+        rows beyond each logical group are unspecified. Omit to retain the
+        contiguous SF row layout.
     expected_rows : int, optional
         Positive launch-geometry hint for the expected number of active rows
         when ``input`` is over-allocated (e.g. routed MoE workspaces with
@@ -3495,6 +3511,37 @@ def nvfp4_quantize_per_token_cute_dsl(
           ``[M]`` with dtype ``float32``, multiplied by ``out_scale`` when one
           is given.
     """
+    return _nvfp4_quantize_per_token_cute_dsl(
+        input,
+        global_scale_inv,
+        sf_layout=sf_layout,
+        enable_pdl=enable_pdl,
+        out_scale=out_scale,
+        nvfp4_4over6=nvfp4_4over6,
+        valid_rows=valid_rows,
+        row_limits=row_limits,
+        rows_per_group=rows_per_group,
+        sf_rows_per_group=sf_rows_per_group,
+        expected_rows=expected_rows,
+        sf_zero_alignment=0,
+    )
+
+
+def _nvfp4_quantize_per_token_cute_dsl(
+    input: torch.Tensor,
+    global_scale_inv: torch.Tensor,
+    sf_layout: int = SF_LAYOUT_128x4,
+    enable_pdl: bool | None = None,
+    out_scale: torch.Tensor | None = None,
+    nvfp4_4over6: Optional[NVFP44Over6Config] = _UNSET,
+    valid_rows: torch.Tensor | None = None,
+    row_limits: torch.Tensor | None = None,
+    rows_per_group: int | None = None,
+    sf_rows_per_group: int | None = None,
+    expected_rows: int | None = None,
+    sf_zero_alignment: int = 0,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Internal implementation with opt-in ``sf_zero_alignment`` for MoE callers."""
     from ...utils import device_support_pdl
 
     _valid_sf_layouts = (SF_LAYOUT_128x4, SF_LAYOUT_8x4, SF_LAYOUT_LINEAR)
@@ -3555,6 +3602,18 @@ def nvfp4_quantize_per_token_cute_dsl(
                 "a multiple of 128 at least as large as rows_per_group"
             )
         scale_group_rows = sf_rows_per_group
+    if sf_zero_alignment:
+        if (
+            type(sf_zero_alignment) is not int
+            or sf_zero_alignment <= 0
+            or (sf_zero_alignment & (sf_zero_alignment - 1)) != 0
+            or not scale_group_rows
+            or group_rows % sf_zero_alignment != 0
+        ):
+            raise ValueError(
+                "sf_zero_alignment must be 0 or a positive power of two "
+                "dividing rows_per_group when sf_rows_per_group is set"
+            )
     assert k % NVFP4_SF_VEC_SIZE == 0, (
         f"K ({k}) must be divisible by NVFP4_SF_VEC_SIZE={NVFP4_SF_VEC_SIZE}"
     )
@@ -3652,6 +3711,7 @@ def nvfp4_quantize_per_token_cute_dsl(
             rows_per_group=group_rows,
             sf_rows_per_group=scale_group_rows,
             threads_per_row=threads_per_row,
+            sf_zero_alignment=sf_zero_alignment,
         )
         kernel_fn(
             input,

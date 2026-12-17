@@ -359,10 +359,6 @@ def test_prq1_rejects_nonfinite_scale_and_unsupported_geometry():
         blockscaled.pack_weight(
             seeds.view(torch.uint8), invalid.to(scales.dtype), recipe="prq1"
         )
-    with pytest.raises(ValueError, match="G128"):
-        blockscaled.pack_weight(
-            seeds.view(torch.uint8), scales[:, :1].contiguous(), recipe="prq1"
-        )
     # K % 64 suffices (K tail, test_prq_k_tail.py); K 96 is rejected.
     with pytest.raises(ValueError, match="K64"):
         blockscaled.pack_weight(

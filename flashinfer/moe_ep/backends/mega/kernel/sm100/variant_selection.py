@@ -65,6 +65,7 @@ def _candidates(cfg, live_tokens, *, allow_nondeterministic=False, constraints=N
 
 
 class BlackwellVariantBackend(VariantBackend):
+    supports_shared_expert = True
     variant_namespace = NAMESPACE
     native_namespace = NATIVE_NAMESPACE
     _validate_context = staticmethod(validate_context)
@@ -263,6 +264,8 @@ class _VariantProtocol:
             kernel.stage_inputs(
                 self.tensors, workspace, quantize_input=owner.quantize_input
             )
+            if cfg.shared_expert is not None:
+                workspace.bind_shared_weights(self.weights.shared)
 
         try:
             _prepare_collectively(

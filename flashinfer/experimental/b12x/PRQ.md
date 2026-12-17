@@ -23,27 +23,25 @@ Seeds are uint8 bytes of the little-endian seed words of each row: `[N,K/8]` (P1
 A uint16 or int32 seed tensor is refused; `seeds.view(torch.uint8)` gives the expected bytes.
 
 The routed source is `PackedSource(format="prq2", prq2_group_size=128)` with `PRQ2Weights`.
-The routed path supports scale groups 16, 32, 64, and 128.
-Routed P1 (`prq1_r32`, `prq1_r16`) and P3 (`prq3_r32`, `prq3_r16`) rows take G32 and G16 on the A4 planes, like P2; their A16 decode runs on the same planes.
-Hidden and intermediate sizes must be divisible by 128. Gated A4 row planes also take I % 128 == 64:
-FC2 G64/G32/G16 everywhere, G128 FC2 rows (scales `[E,H,ceil(I/128)]`, a partial last group) only in the
-fused W4A16 loop, up to 1024 tokens (larger capacities fail at plan time). H % 128 == 64 is not supported
-(H is also the FC2 N of the 128-wide A4 tiles). The A16 paired planes keep H/I % 128.
-The dense recipe is `prq2`, with K divisible by 64 and N divisible by 8.
-Dense P2 (`prq2`), P1 (`prq1`) and P3 (`prq3`) take scale groups 128, 32 and 16; the scale shape `[N,ceil(K/G)]` selects the group.
+The routed path supports groups of 16, 32, 64, 128, and 256 weights.
+Use `ActivationSpec(mode="a16", ...)` for BF16 activations at every batch size.
+A16 and A4 use the same native rows for all three codecs. Both projections use the same group size. Hidden and intermediate sizes must be divisible by that group size.
+For other groups, see the routed width limits below.
+Dense weights require K divisible by 64 and the group size, and N divisible by 8.
+Dense P2 (`prq2`), P1 (`prq1`) and P3 (`prq3`) take scale groups 16, 32, 64, 128 and 256; the scale shape `[N,K/G]` selects the group.
 P1 seeds expand through one of three LCG codebooks, chosen per weight: `pack_weight(..., p1_codebook="dual32" | "lcg64" | "knuth64")`
 for dense layers and `PackedSource(p1_codebook=...)` for routed experts (`dual32` by default). The environment variable
 `B12X_PRQ1_PRNG` only changes that default for weights packed without a codebook; it is a test override, read when a weight is packed.
-G32 and G16 keep the metadata as `[K/128,N,128/G]` signed E4M3 bytes (codecs `prq2_g32`, `prq2_g16`, and so on).
+G256 stores one byte per row per K256 tile. G64, G32 and G16 keep the metadata as `[K/128,N,128/G]` signed E4M3 bytes (codecs `prq2_g32`, `prq2_g16`, and so on).
 Dense K tail (K % 256 != 0): every block of B rows (B = 128 if N % 128 == 0, else 8) stores its whole K256
 blocks as before, then the tail as K64 units `[K%256/64, B, row_bytes/4]`; the metadata stores the whole units,
-then one partial unit `[N, ceil((K % unit) / G)]` (flat bytes, no padding). K % 256 == 0 programs are unchanged.
+then one partial unit `[N, (K % unit) / G]` (flat bytes, no padding). K % 256 == 0 programs are unchanged.
 Stock B12X NVFP4 dense also takes K % 64 (unswapped TMA path).
 A16 reads one scale byte per group. A4 gives each K16 block its own SFB byte (G32 repeats a byte twice), and each FP4 word takes the sign of its group.
 The dense-only codec resolver preserves the generic block-codec registry.
 
 G128 decode uses K128/N128 tiles for the qualified M8 plan.
-Full prefill uses K64/N256 with an M64 block and four stages.
+The G128 prefill test uses K64/N256 with an M64 block and two stages.
 The K64 path retains one complete G128 scale group across adjacent K tiles.
 Other scale groups retain the previous tile restrictions.
 
@@ -60,19 +58,18 @@ Automatic SIMT tuning candidates remain limited to M1.
 
 | Path | Admits | Outside the scope |
 |---|---|---|
-| Routed experts, A16 and the A16 cutoff of A4 plans | ReLU2, SiLU, GELU-tanh; BF16 I/O; H and I divisible by 128 (FC2 G64: H by 256, I by 64; A16 cutoff of A4 plans: I by 64) | Clear error |
-| Routed experts, A4 | ReLU2, SiLU (SwiGLU), GELU-tanh (GeGLU); BF16 I/O; H divisible by 128; I by 128 (gated: by 64; G128 FC2 at I % 128 == 64: fused loop, N <= 1024); gated FC1 rows up-first (`w13`) | Clear error (H % 128 == 64 at plan_weights, capacity above 1024 at plan_execution) |
+| Routed experts, A16 and the A16 cutoff of A4 plans | ReLU2, SiLU, GELU-tanh; BF16 I/O; same width limits as routed A4 | Clear error |
+| Routed experts, A4 | ReLU2, SiLU (SwiGLU), GELU-tanh (GeGLU); BF16 I/O; H divisible by 128 and I divisible by 128 (64 for gated FC1). Both widths must also be divisible by G. Gated FC1 rows up-first (`w13`) | Clear error |
 | Gated A4 micro (M1 to M8) | Any shape the generic micro kernel admits | Packed M1 kernel: ReLU2 only |
 | Gated A4 dynamic and staged prefill | Staged phases (dynamic M128, `nvfp4_materialize_intermediate=True`, shared input) at any M, with the atomic or the fixed-order (deterministic) route sum; monolithic dynamic kernel at M16 to M128 tiles | PRQ2 runs separate gate and up passes; the fused M16/M32 gate-up pipeline is NVFP4 only |
-| W2A16 | Scale groups 16, 32, 64, 128 | Clear error |
-| W2A4 and hybrid | FC1/FC2 scale groups 128/128, 128/64, 32/32 or 16/16 (G32 and G16 for P1, P2, P3); any A16 cutoff (`a16_max_tokens`, for example 1, 8, 16 or 128) | Clear error (other group pairs) |
+| Native rows (A16, A4 and hybrid) | Matching FC1/FC2 groups of 16, 32, 64, 128 or 256 for P1, P2 and P3; any A16 cutoff (`a16_max_tokens`, for example 1, 8, 16 or 128) | Clear error (other group pairs) |
 | A4 M1 packed micro and explicit direct M1 | M1, H1024, top-k 9, the 12 top-9 pairs below (`_prq2_m1_packed_geometry`) | Generic PRQ2 micro kernel: correct, slower |
 | Staged A4 prefill | M1..M131072, H1024, the 29 (experts, intermediate) pairs below, each at its own top-k (9 or 22) (`_prq2_staged_prefill_geometry`) | Explicit request: clear error. Default policy: monolithic dynamic kernel, correct, slower. |
-| Dense (shared experts, dense layers) | P1, P2, P3 at G128, G32, G16; K divisible by 64 (K256 blocks + K64 tail units), N divisible by 8; any activation function | Clear error |
+| Dense (shared experts, dense layers) | P1, P2, P3 at G16, G32, G64, G128, G256; K divisible by 64 and G (K256 blocks + K64 tail units), N divisible by 8; any activation function | Clear error |
 
 To add a staged prefill shape, add its `(experts, intermediate, top_k)` entry to `_PRQ2_STAGED_PREFILL_SHAPES` in `moe/fused_moe/_tuning.py`.
 Outside these entries the default policy falls back to the monolithic dynamic kernel for P2 G128 only.
-P1, P3 and the G32/G16 formats have no unstaged dynamic kernel: a ReLU2 prefill above the fused-loop range
+P1, P3 and P2 groups other than G128 have no unstaged dynamic kernel: a ReLU2 prefill above the fused-loop range
 at a shape or top-k outside the list fails at plan time with a clear error.
 To add a packed M1 shape, add it to `_PRQ2_M1_DIRECT_SHAPES` in the same file.
 Each new shape needs a parity case in `tests/experimental/b12x/moe/test_prq2_source.py` and a timing check.
@@ -103,17 +100,7 @@ It also compares GELU-tanh with an FP32 reference.
 Validated routed shapes `(experts, H, I, top-k)`: Gemma 4 26B-A4B `(128, 2816, 768, 8)` GeGLU,
 an E512/I640 model `(512, 2560, 640, 10)` SwiGLU, an E384/I2304 model `(384, 5120, 2304, 6)` SwiGLU.
 
-### Gemma 4: I = 704 with FC2 G64 (no padding)
-
-`PackedSource(format="prq2", prq2_group_size=128, prq2_w2_group_size=64)` keeps FC1 at G128 and gives the routed
-FC2 (K = I) one E4M3 scale per 64 weights (2.125 bits per weight on FC2). It requires A4 mode (the A16 cutoff runs
-on the same row-major planes), H divisible by 256 and I divisible by 64, so Gemma 4 runs at the true I = 704.
-The plan scale format is `prq2_r128_w2g64` (FC1 `prq2_r128`, FC2 `prq2_r64`).
-A16 runs FC2 on K64 tiles. The fused A4 loop (N 1 to 128) stages two scale sets per K128 tile and skips the
-missing K64 slice of the last tile. Above N 128 the default is the staged phases (`(128, 2816, 704, 8)` in
-`_PRQ2_GATED_STAGED_SHAPES`): phase 1 reads the gate rows I rows after the up rows and stages zero scales for rows
-past I; phase 2 reads I / 64 K64 units with one G64 scale each. The monolithic dynamic kernel also supports FC2 G64
-(separate up and gate row views of I rows, two G64 scales per FC2 slice) but is slower. The micro kernel rejects it.
+Gemma 4 can use G64 for both projections at I = 704. G128 requires a multiple of 128.
 
 ### Gemma 4: I = 704 padded to 768 (earlier checkpoints)
 
@@ -172,7 +159,7 @@ W2-s (routed): `PackedSource(format="prq2", ..., prq_w2s=True)` with the `PRQ2We
 `w13_prefill_global` and `w2_prefill_global`, each one FP32 `G = A_w / 2688` per expert (`[E]`).
 Dense W2-s packing instead takes one `global_scale` G per weight (`pack_weight(..., global_scale=G)`).
 Routed W2-s A4 runs in the staged phases, the fused A4 loop (session plans only; tensor plans run the
-dynamic kernels) and the unstaged dynamic tile (P2 with FC1 G128 only); the micro kernel is refused.
+dynamic kernels) and the unstaged dynamic tile (P2 with G128 only); the micro kernel is refused.
 W2-s and static-scale preparations store each projection's A4 globals as one `[4, E]` block
 (alpha, G, input multiplier, next multiplier); kernels read G and the fused loop's multipliers past the alpha.
 Optional FP32 weight scale_2 (as ModelOpt NVFP4 `weight_scale_2`) multiplies the block scales in the epilogue alpha,
@@ -230,7 +217,6 @@ Captured graphs require immutable scales. Rebuild and recapture after scale muta
 ## Hybrid: A4 prefill and A16 M1 decode on one weight set
 
 An A4 plan accepts any A16 cutoff `a16_max_tokens >= 1` (the tests use 1, 8, 16 and 128).
-FC1 can use G128, or G32 and G16 for P1, P2 and P3.
 With the cutoff, the plan has the modes `nvfp4` and `w4a16` and a row scale format (`prq2_r128` at G128).
 Calls at or below the cutoff run the W2A16 tensor-core kernel directly on the row-major A4 planes
 (P2 seed pairs `int32[E,N,K/16]`, signed scales `uint8[E,N,K/G]`).
