@@ -887,7 +887,7 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
             + bi_suffix
             + self._shared_name_suffix()
             # The LL route exchange changes the router protocol and the workspace layout (tail-reset LL regions).
-            + ("_llroutes_v2" if self.token_comm.ll_route_exchange else "")
+            + ("_llroutes" if self.token_comm.ll_route_exchange else "")
             # The tmp buffer is a third pointer operand, an ABI change: it keys the compiled kernel and its AOT symbol.
             + ("_tmpbuf_v1" if self.separate_tmp_buffer else "")
         )
