@@ -52,8 +52,9 @@ def gumbel_distribution(beta):
     return gumbel_noise
 
 
+@pytest.mark.parametrize("deterministic", [False, True])
 @pytest.mark.parametrize("vocab_size", [131072, 151936, 248320])
-def test_sampling_long_rows_graph(vocab_size):
+def test_sampling_long_rows_graph(vocab_size, deterministic):
     # Identity indices keep the direct-load path as an exact reference for contiguous rows.
     probs = torch.randn(32, vocab_size, device="cuda").softmax(dim=-1)
     rows = torch.arange(len(probs), device="cuda", dtype=torch.int32)
@@ -63,13 +64,12 @@ def test_sampling_long_rows_graph(vocab_size):
         return flashinfer.sampling.sampling_from_probs(
             probs,
             indices=indices,
-            deterministic=True,
+            deterministic=deterministic,
             seed=17,
             offset=0,
             return_valid=True,
         )
 
-    expected = sample(rows)
     major, minor = torch.cuda.get_device_capability()
     is_tma_arch = major == 10 and minor in (0, 3)
 
@@ -88,19 +88,33 @@ def test_sampling_long_rows_graph(vocab_size):
         )
         return result
 
-    torch.testing.assert_close(sample_and_check_tma(sample), expected, atol=0, rtol=0)
+    if deterministic:
+        # The deterministic scan computes the same prefix in both kernels, so the
+        # identity-index direct path is an exact reference.
+        expected = sample(rows)
+        torch.testing.assert_close(
+            sample_and_check_tma(sample), expected, atol=0, rtol=0
+        )
+    else:
+        tokens, valid = sample_and_check_tma(sample)
+        assert tokens.shape == (len(probs),)
+        assert valid.all()
+        assert torch.all(tokens >= 0) and torch.all(tokens < vocab_size)
+
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         result = sample()
     sample_and_check_tma(graph.replay)
-    torch.testing.assert_close(result, expected, atol=0, rtol=0)
+    if deterministic:
+        torch.testing.assert_close(result, expected, atol=0, rtol=0)
 
     # Exercise early exit, slot reuse, the final tile, last-valid fallback and an invalid row.
     probs[:7].zero_()
     probs[rows[:5], positions] = 1.0
     probs[5, -1] = 1e-20
     graph.replay()
-    torch.testing.assert_close(result, sample(rows), atol=0, rtol=0)
+    if deterministic:
+        torch.testing.assert_close(result, sample(rows), atol=0, rtol=0)
     tokens, valid = result
     torch.testing.assert_close(tokens[:5], positions.int(), atol=0, rtol=0)
     assert tokens[5].item() == vocab_size - 1

@@ -924,7 +924,7 @@ struct SamplingTmaPrefetch {
   }
 };
 
-template <typename IdType>
+template <bool DETERMINISTIC, typename IdType>
 __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(1024) void SamplingFromProbTmaKernel(
     const __grid_constant__ CUtensorMap map, float* probs, IdType* output, bool* valid, uint32_t d,
     uint64_t* seed_arr, uint64_t seed_val, uint64_t* offset_arr, uint64_t offset_val,
@@ -937,7 +937,7 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(1024) void SamplingFromProbTmaKerne
   // A fat binary may include older virtual architectures.
   auto prefetch = nullptr;
 #endif
-  SampleFromProbTiles<1024, SCAN_ALGO, REDUCE_ALGO, 4, true>(
+  SampleFromProbTiles<1024, SCAN_ALGO, REDUCE_ALGO, 4, DETERMINISTIC>(
       probs, output, valid, static_cast<IdType*>(nullptr), d, seed_arr, seed_val, offset_arr,
       offset_val, seed_stride, offset_stride, prefetch);
 }
@@ -2012,9 +2012,8 @@ cudaError_t SamplingFromProb(T* probs, IdType* output, bool* valid, IdType* indi
   if constexpr (std::is_same_v<T, float>) {
     using Tile = SamplingTmaPrefetch;
     if (compute_capacity.first == 10 &&
-        (compute_capacity.second == 0 || compute_capacity.second == 3) && deterministic &&
-        indices == nullptr && d >= 32 * Tile::kTileSize && d % Tile::kWidth == 0 &&
-        uintptr_t(probs) % 16 == 0) {
+        (compute_capacity.second == 0 || compute_capacity.second == 3) && indices == nullptr &&
+        d >= 32 * Tile::kTileSize && d % Tile::kWidth == 0 && uintptr_t(probs) % 16 == 0) {
       // Split the vocabulary axis to fit the tensor map box limit. TMA zero-fills the tail.
       const cuuint64_t dims[] = {Tile::kWidth, d / Tile::kWidth, batch_size};
       const cuuint64_t strides[] = {Tile::kWidth * sizeof(float), d * sizeof(float)};
@@ -2029,8 +2028,10 @@ cudaError_t SamplingFromProb(T* probs, IdType* output, bool* valid, IdType* indi
         void* args[] = {&map,        &probs,       &output,       &valid,
                         &d,          &seed_arr,    &seed_val,     &offset_arr,
                         &offset_val, &seed_stride, &offset_stride};
-        return cudaLaunchKernel((void*)SamplingFromProbTmaKernel<IdType>, batch_size, 1024, args,
-                                smem_size, stream);
+        DISPATCH_DETERMINISTIC(deterministic, DETERMINISTIC, {
+          return cudaLaunchKernel((void*)SamplingFromProbTmaKernel<DETERMINISTIC, IdType>,
+                                  batch_size, 1024, args, smem_size, stream);
+        });
       }
     }
   }
