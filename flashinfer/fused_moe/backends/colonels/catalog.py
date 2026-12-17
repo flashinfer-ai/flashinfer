@@ -186,6 +186,8 @@ def kernel_config_permutations(
             **({"stages": stages} if include_stages else {}),
         }
         for (bn, wn), bm in product(tiles, block_ms)
+        # On Hopper, keep the eight-warp 256-column tile for larger blocks.
+        if sm100 or wn != 4 or bm <= 32
         for stages in (
             range(min_stages, max_stages.get(bm, 5) + 1)
             if include_stages

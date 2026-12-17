@@ -572,6 +572,7 @@ def test_catalogue_has_all_families():
             assert all(t.epilogue_warps == 4 for t in gemms if t.block_m == 8)
     fp8_tactics = get_colonels_tactics(90, fp8=True)
     assert min(t.stages for t in fp8_tactics) == 2
+    assert max(t.block_m for t in fp8_tactics if t.warp_n == 4) == 32
     assert (
         len(fp8_tactics)
         == len(set(fp8_tactics))
@@ -605,6 +606,8 @@ def test_catalogue_shared_activations(arch, activation):
     configs = get_fused_moe_configs(arch, "bf16", activation)
     assert configs
     assert min(c["stages"] for c in configs) == (2 if arch == 90 else 1)
+    if arch == 90:
+        assert max(c["block_m"] for c in configs if c["warp_n"] == 4) == 32
     assert all(config["gated"] == activation.is_gated for config in configs)
     tactics = get_colonels_tactics(arch, activation=activation)
     paired = {t for t in tactics if t.is_paired}
