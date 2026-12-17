@@ -224,3 +224,23 @@ def test_rmsnorm_sigmoid_gate_rejects_misaligned_tensors():
     assert x.is_contiguous() and x.data_ptr() % 16 != 0
     with pytest.raises(ValueError, match="contract"):
         rmsnorm_sigmoid_gate(x, gate)
+
+
+@pytest.mark.parametrize("tokens", [1, 8])
+@pytest.mark.parametrize("cap", [8, 4, 2])
+def test_rmsnorm_sigmoid_gate_cluster_cap(monkeypatch, tokens, cap):
+    _skip_unless_supported("cute")
+    import importlib
+
+    sg = importlib.import_module("flashinfer.norm.kernels.rmsnorm_sigmoid_gate")
+    monkeypatch.setattr(sg, "max_cluster_n", lambda *_: cap)
+    sg._device_limits.cache_clear()
+    x, gate, _ = _inputs(tokens, seed=1234 + tokens)
+    expected = _reference(x, gate, 1e-5)
+    try:
+        rmsnorm_sigmoid_gate(x, gate, 1e-5, backend="cute")
+        torch.cuda.synchronize()
+    finally:
+        sg._device_limits.cache_clear()
+
+    torch.testing.assert_close(x, expected, atol=ATOL, rtol=RTOL)
