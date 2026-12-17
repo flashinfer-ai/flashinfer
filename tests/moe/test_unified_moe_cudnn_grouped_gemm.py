@@ -1034,39 +1034,77 @@ def test_cudnn_layer_winner_follows_the_engine_exclusion(key, monkeypatch):
 
     Both settings leave out every engine the table lists for this device, so no
     known-bad engine runs. ``1`` also leaves out an extra entry that applies on no
-    device by default, so the two settings always leave out different engines.
+    device by default. Where another plan is left, that entry is an offered plan
+    and the second call has fewer plans. Otherwise it is a name cuDNN does not
+    offer, and only the engines left out change.
     """
     from flashinfer.grouped_mm.cudnn import core
 
-    extra = core._BadCudnnEngine(
-        graph="moe_block_scale_mxfp8",
-        engine="test-entry-applied-only-by-the-override",
-        sm_majors=(),
-        cudnn_first_bad=0,
-        cudnn_first_fixed=None,
-        issue="https://example.invalid/test",
-    )
-    monkeypatch.setattr(core, "_BAD_CUDNN_ENGINES", (*core._BAD_CUDNN_ENGINES, extra))
+    graph = "moe_block_scale_mxfp8"
+    listed = tuple(e.engine for e in core._BAD_CUDNN_ENGINES if e.graph == graph)
+    real = core._executable_plan_indices
+    executable = {}
+
+    def record(plan_names, excluded):
+        indices = real(plan_names, excluded)
+        executable[tuple(plan_names)] = len(indices)
+        return indices
+
+    monkeypatch.setattr(core, "_executable_plan_indices", record)
     family = _FAMILIES[key]
     torch.manual_seed(31)
     case = _make_case(family, 24, 8, 2, 256, 128)
     layer = _layer(case)
-    core._build_cudnn_moe_block_scale_grouped_gemm_graph.cache_clear()
+
+    def run():
+        core._build_cudnn_moe_block_scale_grouped_gemm_graph.cache_clear()
+        executable.clear()
+        try:
+            result = layer(case.act, case.weights)
+        except RuntimeError as err:
+            if "cuDNN offers only plans of" not in str(err):
+                raise
+            pytest.skip("every plan cuDNN offers here is a listed engine")
+        _assert_matches_reference(_check_unfinalized(result, case), case)
+        return dict(executable)
+
     try:
-        for setting in (None, "1"):
-            if setting is None:
-                monkeypatch.delenv(core._CUDNN_BAD_ENGINES_ENV, raising=False)
-            else:
-                monkeypatch.setenv(core._CUDNN_BAD_ENGINES_ENV, setting)
-            try:
-                result = layer(case.act, case.weights)
-            except RuntimeError as err:
-                if "cuDNN offers only plans of" not in str(err):
-                    raise
-                pytest.skip("every plan cuDNN offers here is a listed engine")
-            _assert_matches_reference(_check_unfinalized(result, case), case)
+        monkeypatch.delenv(core._CUDNN_BAD_ENGINES_ENV, raising=False)
+        before = run()
+        candidates = sorted(
+            {n for names in before for n in names if not any(e in n for e in listed)}
+        )
+        # Counted here, not with the selector under test: a candidate whose
+        # removal leaves a plan in every graph.
+        removable = [
+            c
+            for c in candidates
+            if all(
+                any(not any(e in n for e in (*listed, c)) for n in m) for m in before
+            )
+        ]
+        engine = (
+            min(removable, key=lambda c: sum(c in n for m in before for n in m))
+            if removable
+            else "test-entry-applied-only-by-the-override"
+        )
+        extra = core._BadCudnnEngine(
+            graph=graph,
+            engine=engine,
+            sm_majors=(),
+            cudnn_first_bad=0,
+            cudnn_first_fixed=None,
+            issue="https://example.invalid/test",
+        )
+        monkeypatch.setattr(
+            core, "_BAD_CUDNN_ENGINES", (*core._BAD_CUDNN_ENGINES, extra)
+        )
+        monkeypatch.setenv(core._CUDNN_BAD_ENGINES_ENV, "1")
+        after = run()
     finally:
         core._build_cudnn_moe_block_scale_grouped_gemm_graph.cache_clear()
+    if removable:
+        assert any(after[n] < before[n] for n in after.keys() & before.keys())
     assert len(layer._winners) == 2
 
 

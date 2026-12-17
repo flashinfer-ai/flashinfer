@@ -361,7 +361,10 @@ class TestGroupedMmMxfp8:
             if not candidates:
                 pytest.skip("the real entries already exclude every plan here")
             engine = min(candidates, key=lambda n: sum(n in name for name in names))
-            expected = len(real(names, (*already, engine)))
+            # Counted here, not with the selector under test.
+            expected = sum(
+                not any(e in name for e in (*already, engine)) for name in names
+            )
             if expected == 0:
                 pytest.skip(f"no plan is left once {engine!r} is listed too")
             entry = core._BadCudnnEngine(
