@@ -70,6 +70,10 @@ _FP32_BYTES = 4
 _EPILOG_THREADS = 128
 _CHUNK_VALUES = 4
 
+#: Named barrier ordering PDL launch_dependents after TMEM allocation (MMA warp + one DMA warp).
+_PDL_TMEM_READY_BARRIER_ID = 1
+_PDL_TMEM_READY_THREADS = 64
+
 #: DSMEM mailbox base alignment, in bytes.
 _MAILBOX_ALIGN_BYTES = 128
 
@@ -849,6 +853,10 @@ class SplitKDenseGemmKernel:
             if cutlass.const_expr(self.peer_store is not None):
                 # A pre-pushed consumer reads the epoch at launch: release it only after
                 # this wait, once every earlier push-plane kernel has finished.
+                cute.arch.barrier(
+                    barrier_id=_PDL_TMEM_READY_BARRIER_ID,
+                    number_of_threads=_PDL_TMEM_READY_THREADS,
+                )
                 cute.arch.griddepcontrol_launch_dependents()
 
         empty_phase = cutlass.Int32(1)
@@ -875,6 +883,10 @@ class SplitKDenseGemmKernel:
                 empty_phase = empty_phase ^ 1
 
         if cutlass.const_expr(is_a and self.use_pdl and self.peer_store is None):
+            cute.arch.barrier(
+                barrier_id=_PDL_TMEM_READY_BARRIER_ID,
+                number_of_threads=_PDL_TMEM_READY_THREADS,
+            )
             cute.arch.griddepcontrol_launch_dependents()
         if cutlass.const_expr(not is_a and self.has_bias):
             cute.arch.mbarrier_arrive(bar_tma_epilog)
@@ -915,6 +927,13 @@ class SplitKDenseGemmKernel:
         _tcgen05_fence(before=True)
         cute.arch.mbarrier_arrive(bar_tmem_alloc)
         cute.arch.relinquish_tmem_alloc_permit(is_two_cta=False)
+        if cutlass.const_expr(self.use_pdl):
+            # Ensure TMEM allocation completes before a PDL-triggered dependent
+            # CTA can co-reside on this SM and claim TMEM columns.
+            cute.arch.barrier_arrive(
+                barrier_id=_PDL_TMEM_READY_BARRIER_ID,
+                number_of_threads=_PDL_TMEM_READY_THREADS,
+            )
 
         tmem_ptr = cute.arch.retrieve_tmem_ptr(self.acc_dtype, 16, tmem_base_ptr)
         accumulator = cute.make_tensor(tmem_ptr, acc_layout)[None, None, None, 0]
