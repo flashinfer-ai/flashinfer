@@ -2,10 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """The cuDNN batch-invariant attention class behind ``backend="auto", batch_invariant=True`` on the paged decode, paged
 prefill and ragged prefill wrappers wherever cuDNN-FE provides it: SM90, SM120, SM121, where FlashInfer's own class has no kernel, and
-SM100 / SM103 / SM107 (``wrappers.AUTO_CUDNN_ARCHS``; FlashInfer's class remains the delegate there on a cuDNN-FE without the class
-(SM107: without its D256 row and key_mask, ``auto_class``), and for the bidirectional-ranges wrapper, and plans windowed layers at
+SM100 / SM103 (``wrappers.AUTO_CUDNN_ARCHS``; FlashInfer's class remains the delegate there on a cuDNN-FE without the class,
+and for the bidirectional-ranges wrapper, and plans windowed layers at
 head_dim 256, NVFP4 / per-(token, KV head) fp8 KV caches at head_dim 256 and per-tensor fp8 ones whose layer has pages below 8 tokens
-on it: ``wrappers.auto_keeps_flashinfer_class``).
+on it: ``wrappers.auto_keeps_flashinfer_class``). SM107 keeps FlashInfer's class; its members below are reached by forcing the routing.
 
 cuDNN-FE runs the class through its graph API with the ``BATCH_INVARIANT`` numerical note (``pygraph.sdpa``; FROST engines
 ``sdpa_fwd_sm90_bi`` on SM90, ``sdpa_fwd_sm100_bi`` / ``sdpa_fwd_sm100_bi_swap`` on SM100 / SM103, ``sdpa_fwd_sm107_bi`` on
@@ -124,10 +124,11 @@ _SPLIT_REFUSED: set = set()
 def _key_mask_words(custom_mask, packed, q_lens, kv_lens, Bc, Sq, Skv, dev):
     """cuDNN-FE's key_mask from FlashInfer's custom mask: int32 words (Bc, 1, Sq, W), W = ceil(Skv / 128) * 4; row (b, s)
     sees key k iff bit k % 32 of word k // 32 is set. ``custom_mask`` is the flat concatenation of each request's
-    (q_len, kv_len) boolean mask, ``packed`` its ``segment_packbits(..., bitorder="little")`` form (each request's bits
-    padded to whole bytes). Padded requests and keys past kv_len stay zero."""
+    (q_len, kv_len) mask (any nonzero entry is visible), ``packed`` its ``segment_packbits(..., bitorder="little")`` form
+    (each request's bits padded to whole bytes). Padded requests, rows past q_len and keys past kv_len stay zero."""
     W = -(-Skv // 128) * 4
     B = q_lens.numel()
+    words = torch.zeros(Bc * Sq, W, dtype=torch.int32, device=dev)
     bits_per_req = q_lens * kv_lens
     if packed is not None:
         base = (
@@ -150,29 +151,30 @@ def _key_mask_words(custom_mask, packed, q_lens, kv_lens, Bc, Sq, Skv, dev):
             f"a custom mask of {have} bits for {end} (q_len x kv_len per request)",
             "the concatenated (q_len, kv_len) mask of every request",
         )
-    req = torch.arange(Bc * Sq) // Sq
-    reqc = req.clamp(max=max(B - 1, 0))
-    # padded rows (s >= q_len under THD queries) stay zero
-    live = (req < B) & (torch.arange(Bc * Sq) % Sq < (q_lens[reqc] if B else 0))
-    row_base = torch.where(
-        live, base[reqc] + (torch.arange(Bc * Sq) % Sq) * kv_lens[reqc], 0
-    ).to(dev, non_blocking=True)
-    row_kv = torch.where(live, kv_lens[reqc], 0).to(dev, non_blocking=True)
-    k = torch.arange(W * 32, device=dev, dtype=torch.int64)
-    visible = k[None, :] < row_kv[:, None]
-    idx = torch.where(visible, row_base[:, None] + k[None, :], 0)
+    if end == 0:
+        return words.view(Bc, 1, Sq, W)
+    # live rows only, in blocks that bound the (rows, W * 32) temporaries
+    req = torch.repeat_interleave(torch.arange(B), q_lens)
+    row = torch.arange(req.numel()) - (torch.cumsum(q_lens, 0) - q_lens)[req]
+    dst = (req * Sq + row).to(dev, non_blocking=True)
+    row_base = (base[req] + row * kv_lens[req]).to(dev, non_blocking=True)
+    row_kv = kv_lens[req].to(dev, non_blocking=True)
     src = src.to(dev, non_blocking=True)
-    if packed is not None:
-        bit = (
-            src.to(torch.int64)[(idx >> 3).clamp(max=max(src.numel() - 1, 0))]
-            >> (idx & 7)
-        ) & 1
-    else:
-        bit = src[idx.clamp(max=max(src.numel() - 1, 0))].to(torch.int64)
-    bit = torch.where(visible, bit, 0)
+    src = src.to(torch.int64) if packed is not None else src.ne(0).to(torch.int64)
+    last = max(src.numel() - 1, 0)
+    k = torch.arange(W * 32, device=dev, dtype=torch.int64)
     shifts = torch.arange(32, device=dev, dtype=torch.int64)
-    words = (bit.view(Bc * Sq, W, 32) << shifts).sum(-1)
-    words = torch.where(words >= 2**31, words - 2**32, words).to(torch.int32)
+    step = max(1, (1 << 22) // (W * 32))
+    for i in range(0, req.numel(), step):
+        visible = k[None, :] < row_kv[i : i + step, None]
+        idx = torch.where(visible, row_base[i : i + step, None] + k[None, :], 0)
+        if packed is not None:
+            bit = (src[(idx >> 3).clamp(max=last)] >> (idx & 7)) & 1
+        else:
+            bit = src[idx.clamp(max=last)]
+        bit = torch.where(visible, bit, 0)
+        w = (bit.view(-1, W, 32) << shifts).sum(-1)
+        words[dst[i : i + step]] = torch.where(w >= 2**31, w - 2**32, w).to(torch.int32)
     return words.view(Bc, 1, Sq, W)
 
 
@@ -229,13 +231,6 @@ def serves_d256(cc) -> bool:
     return (
         cc not in _D256_ROWS or cc in _SM100_SM103 or _d256_capabilities(cc) is not None
     )
-
-
-def auto_class(cc) -> bool:
-    """Whether ``backend="auto"`` may take this class on ``cc``, an architecture FlashInfer's class also serves: the
-    installed cuDNN-FE's row serves head_dim 256 and custom masks there, so the layers it hands to FlashInfer's class are
-    the ones ``wrappers.auto_keeps_flashinfer_class`` names, never a missing row."""
-    return serves_d256(cc) and sm100_key_mask(cc)
 
 
 def sm100_nvfp4_kv(cc=(10, 0)) -> bool:
@@ -378,13 +373,11 @@ def fingerprint(
             f"head_dim {D} on SM{major}{minor}",
             f"head dims 64 or 128 on SM{major}{minor}",
         )
-    if custom_mask and (
-        D not in (64, 128) or (major, minor) not in _SM10X or kv_dt != dt
-    ):
+    if custom_mask and ((major, minor) not in _SM10X or kv_dt != dt):
         raise unsupported(
             CLASS,
-            f"a custom mask at head_dim {D} on SM{major}{minor} with kv_dtype {kv_dt}",
-            "a custom mask (cuDNN-FE's key_mask) at head dims 64 or 128 on SM10x over an fp16 / bf16 KV cache",
+            f"a custom mask on SM{major}{minor} with kv_dtype {kv_dt}",
+            "a custom mask (cuDNN-FE's key_mask) on SM10x over an fp16 / bf16 KV cache",
         )
     per_tensor_fp8 = (
         kv_dt in (torch.float8_e4m3fn, torch.float8_e5m2) and not use_token_head_sf
@@ -1084,11 +1077,11 @@ class CudnnBatchInvariantAttention:
         # Equal query lengths (decode, multi-token decode, uniform prefill) run dense-Q: the class's KV-split placements
         # serve dense queries, and every layout of the class stores the same bits.
         dense = B > 0 and int(q_lens.min()) == int(q_lens.max()) > 0
-        if masked and not dense and not sm100_key_mask_thd(self.cc):
+        if masked and not dense and (D == 256 or not sm100_key_mask_thd(self.cc)):
             raise unsupported(
                 CLASS,
-                f"a custom mask over requests of different query lengths with cuDNN-FE {getattr(_cudnn(), '__version__', 'unknown')}",
-                "a custom mask over requests of one query length, or nvidia-cudnn-frontend with key_mask over THD queries (cuDNN-FE #3413)",
+                f"a custom mask over requests of different query lengths at head_dim {D} with cuDNN-FE {getattr(_cudnn(), '__version__', 'unknown')}",
+                "a custom mask over requests of one query length, or at head dims 64 / 128 nvidia-cudnn-frontend with key_mask over THD queries (cuDNN-FE #3413)",
             )
         if self.kind == "ragged":  # Q and K / V must be all dense or all ragged
             dense = (
@@ -1635,48 +1628,52 @@ class CudnnBatchInvariantAttention:
             stats.zero_()  # rows past the plan's stay zero in the transposed (HN) copy
         if T:
             self._execute(p, q, k, v, out3, stats, sinks, (k_scale, v_scale), sf)
-        if self.graph and self._fixed is not None and self.kind != "ragged":
-            # after the launch: the smallest pool of the wrapper's completed runs bounds a full decode replan
-            self._fixed["pool"] = min(
-                self._fixed.get("pool", k.shape[0]), k.shape[0], v.shape[0]
-            )
-        if self.graph and self._fixed is not None:
-            self._fixed.setdefault("run", asked)
-        if thd_graph and self._fixed is not None:
-            # committed only after a successful launch: a rejected run() leaves the bound alone
-            self._fixed["run_rows"] = min(self._fixed.get("run_rows", T), T)
         mask = p.get("null_mask")
-        if mask is not None:
-            # use_cuda_graph=True decode: one launch for every plan masks the rows of padded slots
-            out3.masked_fill_(mask[:, None, None], 0)
-            if stats is not None:
-                fill = (
-                    sinks.view(1, Hq)
-                    if sinks is not None
-                    else torch.full((1, Hq), float("-inf"), device=q.device)
-                )
-                stats = torch.where(mask[:, None], fill, stats)
         rows = p["null_rows"]
-        if rows is not None:
-            # a decode request without keys: zeros, and the LSE of the sink alone (natural log here) or -inf
-            out3.index_fill_(0, rows, 0)
-            if stats is not None:
-                fill = (
-                    sinks.view(1, Hq)
-                    if sinks is not None
-                    else torch.full((1, Hq), float("-inf"), device=q.device)
+        fill = None
+        if stats is not None and (mask is not None or rows is not None):
+            fill = (
+                sinks.view(1, Hq)
+                if sinks is not None
+                else torch.full((1, Hq), float("-inf"), device=q.device)
+            )
+        if mask is not None and stats is not None:
+            stats = torch.where(mask[:, None], fill, stats)
+        if rows is not None and stats is not None:
+            # a decode request without keys: the LSE of the sink alone (natural log here) or -inf
+            stats.index_copy_(0, rows, fill.expand(rows.numel(), Hq).contiguous())
+        result = None
+        if return_lse:
+            if lse_base == "log2":
+                stats.mul_(_LOG2E)
+            result = stats if lse_layout == "NH" else stats.t().contiguous()
+        # the caller's out / lse may be inference tensors; under inference mode each write is legal on either side
+        with torch.inference_mode():
+            if mask is not None:
+                # use_cuda_graph=True decode: one launch for every plan masks the rows of padded slots
+                out3.masked_fill_(mask[:, None, None], 0)
+            if rows is not None:
+                out3.index_fill_(0, rows, 0)
+            if return_lse and lse is not None:
+                if (
+                    thd_graph and lse_layout == "NH"
+                ):  # no row beyond the plan's is written
+                    lse.copy_(torch.where(p["row_valid"][:T, None], result, lse))
+                else:
+                    lse.copy_(result.view(lse.shape))
+        # committed only once the run completed: a refused or failed run() leaves the wrapper's bounds alone
+        if self.graph and self._fixed is not None:
+            if self.kind != "ragged":
+                # the smallest pool of the wrapper's completed runs bounds a full decode replan
+                self._fixed["pool"] = min(
+                    self._fixed.get("pool", k.shape[0]), k.shape[0], v.shape[0]
                 )
-                stats.index_copy_(0, rows, fill.expand(rows.numel(), Hq).contiguous())
+            self._fixed.setdefault("run", asked)
+            if thd_graph:
+                self._fixed["run_rows"] = min(self._fixed.get("run_rows", T), T)
         if not return_lse:
             return out
-        if lse_base == "log2":
-            stats.mul_(_LOG2E)
-        result = stats if lse_layout == "NH" else stats.t().contiguous()
         if lse is not None:
-            if thd_graph and lse_layout == "NH":  # no row beyond the plan's is written
-                lse.copy_(torch.where(p["row_valid"][:T, None], result, lse))
-            else:
-                lse.copy_(result.view(lse.shape))
             result = lse
         return out, result
 

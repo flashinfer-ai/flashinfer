@@ -25,12 +25,12 @@ _SM10X = ((10, 0), (10, 3), (10, 7))
 _LOW_BIT = ((9, 0),) + _SM10X
 _FP8_KV = _LOW_BIT
 _HALF_ONLY = ((12, 0), (12, 1))
-# where ``backend="auto"`` runs cuDNN's class (SM107 with a cuDNN-FE whose row serves D256 and custom masks)
-_CUDNN_ROUTED = ((9, 0), (10, 0), (10, 3), (10, 7), (12, 0), (12, 1))
+# where ``backend="auto"`` runs cuDNN's class: SM107 keeps FlashInfer's (mixed-length masks, see wrappers.AUTO_CUDNN_ARCHS)
+_CUDNN_ROUTED = ((9, 0), (10, 0), (10, 3), (12, 0), (12, 1))
 
 
 def _cudnn_routed(cc) -> bool:
-    return cc in _CUDNN_ROUTED and (cc != (10, 7) or cudnn_class.auto_class(cc))
+    return cc in _CUDNN_ROUTED
 
 
 LENGTHS = (1100, 517, 64, 3)
@@ -1359,6 +1359,88 @@ def _pack_little(masks):
     return torch.cat(out).cuda()
 
 
+def _ref_key_words(masks, q_lens, Bc, Sq, Skv):
+    """Independent integer packing of per-request (q_len, kv_len) masks into (Bc, 1, Sq, W) int32 words."""
+    W = -(-Skv // 128) * 4
+    out = torch.zeros(Bc, Sq, W * 32, dtype=torch.bool)
+    for b, m in enumerate(masks):
+        out[b, : m.shape[0], : m.shape[1]] = m != 0
+    w = (out.view(Bc, Sq, W, 32).to(torch.int64) << torch.arange(32)).sum(-1)
+    return torch.where(w >= 2**31, w - 2**32, w).to(torch.int32).view(Bc, 1, Sq, W)
+
+
+@pytest.mark.parametrize(
+    "q_lens, kv_lens, Bc, Sq, Skv",
+    [
+        ([300, 5, 40, 0], [1500, 700, 300, 9], 4, 512, 2048),
+        (
+            [0, 0],
+            [10, 10],
+            2,
+            1,
+            128,
+        ),  # no source bit: every word zero, nothing indexed
+        ([1, 0, 3], [0, 0, 129], 4, 4, 256),
+    ],
+)
+@pytest.mark.parametrize("form", ["bool", "uint8x3", "packed"])
+def test_key_mask_words_match_an_integer_reference(q_lens, kv_lens, Bc, Sq, Skv, form):
+    """The key_mask packer against an independent packing: any nonzero unpacked entry is one visible key (a host uint8 3
+    is 0b1, never 0b11), the packed form gives the same words, and rows past q_len, keys past kv_len and padded requests
+    stay zero."""
+    g = torch.Generator().manual_seed(len(q_lens) * 7 + Sq)
+    masks = [
+        torch.rand(ql, kv, generator=g) < 0.5
+        for ql, kv in zip(q_lens, kv_lens, strict=True)
+    ]
+    ql, kl = torch.tensor(q_lens), torch.tensor(kv_lens)
+    flat = (
+        torch.cat([m.flatten() for m in masks])
+        if masks
+        else torch.zeros(0, dtype=torch.bool)
+    )
+    if form == "packed":
+        args = (
+            None,
+            _pack_little(masks)
+            if flat.numel()
+            else torch.zeros(0, dtype=torch.uint8, device="cuda"),
+        )
+    elif form == "uint8x3":
+        args = (flat.to(torch.uint8) * 3, None)
+    else:
+        args = (flat, None)
+    got = cudnn_class._key_mask_words(*args, ql, kl, Bc, Sq, Skv, torch.device("cuda"))
+    assert torch.equal(got.cpu(), _ref_key_words(masks, q_lens, Bc, Sq, Skv))
+
+
+def test_key_mask_words_bound_their_temporaries():
+    """A skewed batch (one long query over few keys, one short query over many) packs without rectangular
+    (Bc * Sq, Skv) temporaries: peak memory stays near the output words."""
+    q_lens, kv_lens = [1024] + [1] * 7, [1024, 16384] + [1] * 6
+    masks = [
+        torch.ones(q, k, dtype=torch.bool) for q, k in zip(q_lens, kv_lens, strict=True)
+    ]
+    flat = torch.cat([m.flatten() for m in masks]).cuda()
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+    before = torch.cuda.memory_allocated()
+    got = cudnn_class._key_mask_words(
+        flat,
+        None,
+        torch.tensor(q_lens),
+        torch.tensor(kv_lens),
+        8,
+        1024,
+        16384,
+        torch.device("cuda"),
+    )
+    torch.cuda.synchronize()
+    out_bytes = got.numel() * 4
+    assert torch.cuda.max_memory_allocated() - before < out_bytes + (256 << 20)
+    assert int(got[1, 0, 0].ne(0).sum()) == 16384 // 32
+
+
 def _assert_masked_reference(o, q, cache, pages, kv, mask):
     """fp32 attention of a request's rows over its pages under its (q_len, kv_len) mask."""
     d = q.shape[-1]
@@ -1522,6 +1604,32 @@ def test_custom_mask_over_mixed_query_lengths(kind):
     )
     assert torch.equal(o_p.view(torch.int16), o.view(torch.int16))
     assert torch.equal(lse_p.view(torch.int32), lse.view(torch.int32))
+    # a host uint8 mask with entries 0 / 3: any nonzero entry is one visible key
+    o_u, lse_u = run(
+        qo,
+        indptr,
+        idx,
+        last,
+        q_lens,
+        kv_lens,
+        q,
+        custom_mask=flat.cpu().to(torch.uint8) * 3,
+    )
+    assert torch.equal(o_u.view(torch.int16), o.view(torch.int16))
+    assert torch.equal(lse_u.view(torch.int32), lse.view(torch.int32))
+    # a host uint8 mask with entries 0 / 3: any nonzero entry is one visible key
+    o_u, lse_u = run(
+        qo,
+        indptr,
+        idx,
+        last,
+        q_lens,
+        kv_lens,
+        q,
+        custom_mask=flat.cpu().to(torch.uint8) * 3,
+    )
+    assert torch.equal(o_u.view(torch.int16), o.view(torch.int16))
+    assert torch.equal(lse_u.view(torch.int32), lse.view(torch.int32))
     i32 = dict(dtype=torch.int32, device="cuda")
     for r, (ql, kv) in enumerate(zip(q_lens, kv_lens, strict=True)):
         rows = slice(qo_host[r], qo_host[r + 1])
@@ -1794,8 +1902,8 @@ def test_half_only_members(cc, monkeypatch):
 
 
 def test_auto_routes_by_architecture(real_routing):
-    """``backend="auto"`` runs cuDNN's class on SM90, SM10x (SM107: with a cuDNN-FE whose row serves D256 and custom masks),
-    SM120 and SM121; the mode takes no other backend, so ``backend="cudnn"`` is refused."""
+    """``backend="auto"`` runs cuDNN's class on SM90, SM100, SM103, SM120 and SM121 and FlashInfer's on SM107; the mode takes
+    no other backend, so ``backend="cudnn"`` is refused."""
     from flashinfer.batch_invariant import fingerprint
 
     major, minor = torch.cuda.get_device_capability()
@@ -1819,38 +1927,81 @@ def test_auto_routes_by_architecture(real_routing):
 
 
 def _skip_unless_auto_fallback():
-    if torch.cuda.get_device_capability() not in _SM10X:
-        pytest.skip("backend='auto' selects the class per configuration on SM10x")
-    if not _cudnn_routed(torch.cuda.get_device_capability()):
-        pytest.skip("this cuDNN-FE's SM107 row lacks head_dim 256 or key_mask")
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+        pytest.skip(
+            "backend='auto' selects the class per configuration on SM100 / SM103"
+        )
 
 
-@pytest.mark.parametrize("d256", [True, False])
-@pytest.mark.parametrize("key_mask", [True, False])
-def test_sm107_auto_needs_d256_and_key_mask(d256, key_mask, real_routing, monkeypatch):
-    """On SM107 ``backend="auto"`` takes cuDNN's class only with a cuDNN-FE whose row serves head_dim 256 and custom masks,
-    so the layers it hands to FlashInfer's class are the configured ones, never a missing row; checked on any device."""
+@pytest.mark.parametrize("graph", [False, True])
+def test_auto_mixed_length_masked_prefill(graph, real_routing):
+    """A custom mask over requests of different query lengths through ``backend="auto"`` as shipped, eager and on a
+    ``use_cuda_graph=True`` wrapper: served wherever FlashInfer's class is the delegate (SM107) and, eagerly, by cuDNN's
+    class with key_mask over THD queries (cuDNN-FE #3413); refused with the typed error elsewhere."""
     from flashinfer.attention.batch_invariant import wrappers
-    from flashinfer.batch_invariant import fingerprint
 
-    cc = (10, 7)
-    monkeypatch.setattr(wrappers, "compute_capability", lambda device: cc)
-    monkeypatch.setattr(cudnn_class, "compute_capability", lambda device: cc)
-    monkeypatch.setattr(cudnn_class, "available", lambda device: True)
-    monkeypatch.setattr(
-        cudnn_class, "_d256_capabilities", lambda cc: object() if d256 else None
-    )
-    monkeypatch.setattr(cudnn_class, "sm100_key_mask", lambda *cc: key_mask)
-    routed = d256 and key_mask
-    assert cudnn_class.auto_class(cc) == routed
-    assert wrappers.routes_to_cudnn("auto", torch.device("cuda")) == routed
-    receipt = fingerprint(
-        "BatchDecodeWithPagedKVCacheWrapper", head_dim=128, device=torch.device("cuda")
-    )
-    assert receipt.startswith("attn-cudnn-") == routed
-    if not d256:
-        with pytest.raises(BatchInvariantUnsupportedError, match="head_dim 256"):
-            cudnn_class.fingerprint(256, device=torch.device("cuda"))
+    cc = torch.cuda.get_device_capability()
+    d, dtype = 128, torch.bfloat16
+    q_lens, kv_lens = [300, 5, 130, 40], [1500, 700, 300, 2500]
+    qo_host = [0] + torch.tensor(q_lens).cumsum(0).tolist()
+    cache, perm, q = _graph_pool(d, dtype, qo_host[-1])
+    indptr, idx, last = _graph_tables(kv_lens, perm)
+    masks = [
+        _tree_masks(ql, [kv], seed=7 + r)[0]
+        for r, (ql, kv) in enumerate(zip(q_lens, kv_lens, strict=True))
+    ]
+    flat = torch.cat([m.flatten() for m in masks]).cuda()
+    i32 = dict(dtype=torch.int32, device="cuda")
+    qo = torch.tensor(qo_host, **i32)
+    if graph:
+        w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+            _ws(),
+            "NHD",
+            use_cuda_graph=True,
+            qo_indptr_buf=torch.zeros(len(q_lens) + 1, **i32),
+            paged_kv_indptr_buf=torch.zeros(len(q_lens) + 1, **i32),
+            paged_kv_indices_buf=torch.zeros(_GRAPH_POOL, **i32),
+            paged_kv_last_page_len_buf=torch.zeros(len(q_lens), **i32),
+            custom_mask_buf=torch.zeros(flat.numel(), dtype=torch.uint8, device="cuda"),
+            mask_indptr_buf=torch.zeros(len(q_lens) + 1, **i32),
+            max_total_num_rows=qo_host[-1],
+            backend="auto",
+            batch_invariant=True,
+        )
+    else:
+        w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+            _ws(), "NHD", backend="auto", batch_invariant=True
+        )
+    on_fi = cc in wrappers.ATTENTION_ARCHS and cc not in wrappers.AUTO_CUDNN_ARCHS
+    served = on_fi or (not graph and cudnn_class.sm100_key_mask_thd(cc))
+
+    def go():
+        w.plan(
+            qo,
+            indptr,
+            idx,
+            last,
+            H_Q,
+            H_KV,
+            d,
+            _GRAPH_PAGE,
+            q_data_type=dtype,
+            custom_mask=flat,
+        )
+        return w.run(q, cache)
+
+    if not served:
+        sm100 = cc in ((10, 0), (10, 3))
+        with pytest.raises(
+            BatchInvariantUnsupportedError, match="query lengths" if sm100 else None
+        ):
+            go()
+        return
+    out = go()
+    for r, kv in enumerate(kv_lens):
+        rows = slice(qo_host[r], qo_host[r + 1])
+        pages = idx[int(indptr[r]) : int(indptr[r + 1])]
+        _assert_masked_reference(out[rows], q[rows], cache, pages, kv, masks[r])
 
 
 @pytest.mark.parametrize("d", [128, 256])
@@ -2682,6 +2833,83 @@ def test_cuda_graph_decode_replans_outside_inference_mode():
         assert torch.equal(
             out.clone().view(torch.int16), eager.run(q, cache).view(torch.int16)
         ), lens
+
+
+def test_cuda_graph_decode_writes_inference_outputs_outside_inference_mode():
+    """A use_cuda_graph=True decode run outside ``torch.inference_mode()`` into ``out`` / ``lse`` allocated inside it: the
+    padded-slot fill and the LSE copy succeed, and the run equals an eager wrapper bit for bit."""
+    d, dtype, B = 128, torch.bfloat16, 4
+    cache, perm, q = _graph_pool(d, dtype, B)
+    i32 = dict(dtype=torch.int32, device="cuda")
+    opts = dict(q_data_type=dtype, kv_data_type=dtype)
+    with torch.inference_mode():
+        out = torch.empty_like(q)
+        lse = torch.empty(B, H_Q, dtype=torch.float32, device="cuda")
+    w = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+        _ws(),
+        "NHD",
+        use_cuda_graph=True,
+        paged_kv_indptr_buffer=torch.zeros(B + 1, **i32),
+        paged_kv_indices_buffer=torch.zeros(_GRAPH_POOL, **i32),
+        paged_kv_last_page_len_buffer=torch.zeros(B, **i32),
+        backend="auto",
+        batch_invariant=True,
+    )
+    lens = [300, 0, 129, 64]
+    w.plan(*_graph_tables(lens, perm), H_Q, H_KV, d, _GRAPH_PAGE, **opts)
+    w.run(q, cache, out=out, lse=lse, return_lse=True)
+    eager = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+        _ws(), "NHD", backend="auto", batch_invariant=True
+    )
+    eager.plan(*_graph_tables(lens, perm), H_Q, H_KV, d, _GRAPH_PAGE, **opts)
+    o_e, lse_e = eager.run(q, cache, return_lse=True)
+    assert torch.equal(out.view(torch.int16), o_e.view(torch.int16))
+    assert torch.equal(lse.view(torch.int32), lse_e.view(torch.int32))
+
+
+def test_d256_masked_verify_has_a_receipt():
+    """A custom mask at head_dim 256 over requests of one query length (speculative verify) runs on cuDNN's class and has
+    its receipt; one over different query lengths is refused at plan()."""
+    cc = torch.cuda.get_device_capability()
+    if (
+        cc not in _SM10X
+        or not cudnn_class.sm100_key_mask(cc)
+        or not cudnn_class.serves_d256(cc)
+    ):
+        pytest.skip("cuDNN-FE's key_mask at head_dim 256 on SM10x")
+    d, dtype, q_len, kv_lens = 256, torch.bfloat16, 4, [700, 33, 129]
+    cache, perm, q = _graph_pool(d, dtype, q_len * len(kv_lens))
+    masks = _tree_masks(q_len, kv_lens, seed=4)
+    flat = torch.cat([m.flatten() for m in masks]).cuda()
+    o, _ = _masked_prefill(q, cache, perm, q_len, kv_lens, d, dtype, custom_mask=flat)
+    indptr, idx, last = _graph_tables(kv_lens, perm)
+    for r, kv in enumerate(kv_lens):
+        rows = slice(r * q_len, (r + 1) * q_len)
+        pages = idx[int(indptr[r]) : int(indptr[r + 1])]
+        _assert_masked_reference(o[rows], q[rows], cache, pages, kv, masks[r])
+    receipt = cudnn_class.fingerprint(d, custom_mask=True, device=torch.device("cuda"))
+    assert "-d256-mask-" in receipt and receipt != cudnn_class.fingerprint(
+        d, device=torch.device("cuda")
+    )
+    w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+        _ws(), "NHD", backend="auto", batch_invariant=True
+    )
+    i32 = dict(dtype=torch.int32, device="cuda")
+    with pytest.raises(BatchInvariantUnsupportedError, match="query lengths"):
+        w.plan(
+            torch.tensor([0, 4, 5, 8], **i32),
+            indptr,
+            idx,
+            last,
+            H_Q,
+            H_KV,
+            d,
+            _GRAPH_PAGE,
+            q_data_type=dtype,
+            custom_mask=torch.ones(
+                4 * 700 + 33 + 3 * 129, dtype=torch.bool, device="cuda"
+            ),
+        )
 
 
 def test_cuda_graph_decode_freezes_scales_lse_and_sinks():

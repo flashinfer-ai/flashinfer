@@ -244,11 +244,12 @@ if hasattr(torch, "float4_e2m1fn_x2"):
 _SF_BLOCK = 16
 #: The compute capabilities the class is stated and tested for: SM100 (B200), SM103 (B300), SM107 (Rubin).
 ATTENTION_ARCHS = ((10, 0), (10, 3), (10, 7))
-#: Architectures where ``backend="auto"`` takes cuDNN's class even though FlashInfer's class serves them, when the installed
-#: cuDNN-FE's row there serves every layer the routing hands it (``cudnn.auto_class``).
+#: Architectures where ``backend="auto"`` takes cuDNN's class even though FlashInfer's class serves them. SM107 stays on
+#: FlashInfer's class: a custom mask over requests of different query lengths has no cuDNN path there at head_dim 256 or in a
+#: use_cuda_graph=True wrapper, and no per-layer rule can route it.
 #: The bidirectional-ranges wrapper has no cuDNN counterpart and keeps FlashInfer's class on every architecture, so on these
 #: architectures a ranged row with an empty range is no longer bit-identical to the causal row of the other wrappers.
-AUTO_CUDNN_ARCHS = ((10, 0), (10, 3), (10, 7))
+AUTO_CUDNN_ARCHS = ((10, 0), (10, 3))
 _MAX_PAGE = 128
 
 
@@ -2474,8 +2475,7 @@ def routes_to_cudnn(backend: Optional[str], device) -> bool:
     """Whether the decode / paged prefill / ragged prefill wrappers' ``batch_invariant=True`` delegate on ``device`` is
     cuDNN's class: ``backend="auto"`` (also ``None``) on an architecture FlashInfer's class does not serve
     (``ATTENTION_ARCHS``) or one in ``AUTO_CUDNN_ARCHS``, where cuDNN-FE provides one. FlashInfer's class stays the
-    delegate there when the installed cuDNN-FE has no class for the architecture, or (``AUTO_CUDNN_ARCHS``) a row that
-    lacks head_dim 256 or custom masks (``cudnn.auto_class``). The mode takes no other backend.
+    delegate there when the installed cuDNN-FE has no class for the architecture. The mode takes no other backend.
     ``fingerprint()`` names the class by the same rule; moving an architecture between the classes changes its receipt
     (a release-note item)."""
     from . import cudnn as cudnn_class
@@ -2484,11 +2484,9 @@ def routes_to_cudnn(backend: Optional[str], device) -> bool:
     if backend not in ("auto", None) or device.type != "cuda":
         return False
     cc = compute_capability(device)
-    if not cudnn_class.available(device):
-        return False
-    return cc not in ATTENTION_ARCHS or (
-        cc in AUTO_CUDNN_ARCHS and cudnn_class.auto_class(cc)
-    )
+    return (
+        cc not in ATTENTION_ARCHS or cc in AUTO_CUDNN_ARCHS
+    ) and cudnn_class.available(device)
 
 
 def _low_bit_kv_fmt(kv_dtype, use_token_head_sf: bool = False) -> Optional[str]:
@@ -2629,7 +2627,7 @@ class AutoBatchInvariantAttention:
         ):
             raise ValueError(
                 "kv_page_size is required by batch_invariant=True for this layer (head_dim 256, per-tensor fp8 KV on "
-                "SM10x): the class it runs follows the page size of the layer's paged cache"
+                "SM100 / SM103): the class it runs follows the page size of the layer's paged cache"
             )
         keep = self._keeps_flashinfer(
             kw["head_dim_qk"],

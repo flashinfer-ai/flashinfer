@@ -146,7 +146,7 @@ def _attention_fingerprint(
     # an architecture FlashInfer's class does not serve names cuDNN's class (``attention.cudnn``). Without it the receipt is
     # FlashInfer's class, independent of the machine: a caller that may run on such an architecture passes its device.
     # ``dtype`` is the Q / K / V / O dtype, which only cuDNN's class takes other than bf16
-    # on SM10x a windowed layer (``window_left >= 0``) at head_dim 256 and an NVFP4 or per-(token, KV head) fp8
+    # on SM100 / SM103 a windowed layer (``window_left >= 0``) at head_dim 256 and an NVFP4 or per-(token, KV head) fp8
     # KV cache at head_dim 256, and a per-tensor fp8 one with pages of fewer than 8 tokens (``page_size``
     # of the layer's paged cache, required for such a layer), run FlashInfer's class (``auto_keeps_flashinfer_class``)
     from ..attention.batch_invariant import cudnn as cudnn_class
@@ -172,7 +172,7 @@ def _attention_fingerprint(
     ):
         raise ValueError(
             "fingerprint(<attention wrapper>): page_size (the layer's paged-cache page size) is required for this layer "
-            "(head_dim 256, per-tensor fp8 KV on SM10x with device=): the class follows it"
+            "(head_dim 256, per-tensor fp8 KV on SM100 / SM103 with device=): the class follows it"
         )
     if (
         device is not None
