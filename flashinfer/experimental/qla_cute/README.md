@@ -34,22 +34,24 @@ Numerical references, inputs, compilation and startup are outside timing.
 
 ## Gate sensitivity and performance limits
 
-Remeasured official FP16 matrix: **1.2356x geometric mean** over all 120 configurations with the original uniform gates. The same 120 shapes with synthetic near-one gates give **0.9970x**. Speedup is unmodified native FlashInfer GDN prefill latency divided by candidate latency; values below 1 mean the candidate is slower. Both sides explicitly select their backend and retain `use_cp="auto"`.
+The FP16 geometric-mean speedup over 120 official configurations is **1.2064x**. The same shapes with synthetic near-one gates reach **1.0372x**. Speedup divides unmodified native FlashInfer GDN prefill latency by candidate latency. Both backends use `use_cp="auto"`.
 
 | Shapes | Cases | Uniform gates GM | Near-one gates GM |
 |---|---:|---:|---:|
-| All official shapes | 120 | 1.2356x | 0.9970x |
-| 1 sequence | 48 | 1.4570x | 1.0654x |
-| 2–8 shorter/mixed sequences | 48 | 1.2555x | 1.0319x |
-| 8 x 8192 | 8 | 0.8957x | 0.8299x |
-| 16 x 8192 | 8 | 0.8568x | 0.8213x |
-| 32 x 8192 | 8 | 0.8308x | 0.7942x |
+| All official shapes | 120 | 1.2064x | 1.0372x |
+| 1 sequence | 48 | 1.4160x | 1.1132x |
+| 2–8 shorter or mixed sequences | 48 | 1.2220x | 1.0702x |
+| 8 × 8192 tokens | 8 | 0.8859x | 0.8608x |
+| 16 × 8192 tokens | 8 | 0.8490x | 0.8490x |
+| 32 × 8192 tokens | 8 | 0.8260x | 0.8273x |
 
-The synthetic near-one gates use `exp(-u / 1024)` with the original uniform gate draws. Both regimes use the same official shapes, other tensors, and seeds. Uniform gates permit more transition truncation. Native FlashInfer was faster on average for each group with eight or more sequences of 8192 tokens under both gate distributions. Use the per-case results to check the shapes and gate regime of your workload.
+Against the prior PR revision (`a6042450`) in a same-GPU retest, the new recurrence reached **1.0386x** with synthetic near-one gates and **0.9760x** with official uniform gates. These ratios divide the prior candidate latency by the new candidate latency.
 
-The full paired matrix includes absolute latencies, and the JSON reports retain all seven samples per side and the output and state errors. Every candidate case passed the 0.005 relative L2 limit. [Paired matrix](../../../benchmarks/results/qla_cute_gate_sensitivity.md) · [Official samples](../../../benchmarks/results/qla_cute.json) · [Near-one samples](../../../benchmarks/results/qla_cute_near_one.json)
+The synthetic near-one gates use `exp(-u / 1024)` with the original uniform draws. Both regimes use the same official shapes, other tensors, and seeds. Native FlashInfer was faster on average for each 8192-token group with 8, 16, or 32 sequences under both gate distributions.
 
-The separate BF16 log-gate regression passed 171/171 cases with 1.3370x geometric mean speedup. [BF16 results](../../../benchmarks/results/qla_cute_regression.json)
+All 240 FP16 cases passed. The maximum candidate relative L2 error across the output and final state was 0.000581. The JSON reports retain all seven samples per side. [Paired matrix](../../../benchmarks/results/qla_cute_gate_sensitivity.md) · [Official samples](../../../benchmarks/results/qla_cute.json) · [Near-one samples](../../../benchmarks/results/qla_cute_near_one.json)
+
+The prior BF16 log-gate measurement at `43b72765` passed **171/171** cases with **1.3370x** geometric-mean speedup against native FlashInfer. [BF16 results](../../../benchmarks/results/qla_cute_regression.json)
 
 ```bash
 python benchmarks/bench_qla_cute.py --output results/qla_cute.json
