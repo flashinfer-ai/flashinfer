@@ -12165,8 +12165,8 @@ class _CudnnGroupedGemmBlockScaleRunnerBase(_CudnnGroupedGemmRunnerBase):
     _block_scale_dtype: ClassVar[torch.dtype]
 
     def _plan_list_key(self) -> tuple:
-        # The tactic indices number the plans left after the engine exclusion, so
-        # the key holds the engines left out of this runner's graph; settings of
+        # The tactic indices number the plans left after the engine exclusion. So
+        # the key holds the engines left out of this runner's graph. Settings of
         # FLASHINFER_CUDNN_EXCLUDE_BAD_ENGINES that leave out the same engines share it.
         # With nothing left out the indices are the ones before the exclusion
         # existed, and so is the key: tactics saved then are still found.

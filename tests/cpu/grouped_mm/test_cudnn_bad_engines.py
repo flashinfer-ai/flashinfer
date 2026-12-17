@@ -150,8 +150,8 @@ class TestOverrideSetting:
 
     def test_runner_cache_key_is_the_left_out_engines(self, monkeypatch):
         """The block-scale runners' tactic cache key holds the engines left out of
-        their graph: settings that leave out the same engines share tuned tactics
-        (FP4, which the table does not list), settings that differ do not. With
+        their graph. Settings that leave out the same engines share tuned tactics
+        (FP4, which the table does not list); settings that differ do not. With
         nothing left out the key adds nothing, as before the exclusion existed."""
         from types import SimpleNamespace
 
@@ -196,7 +196,7 @@ class TestOverrideSetting:
 
 def test_tactics_number_only_the_executable_plans(monkeypatch):
     """The block-scale graph builder leaves the excluded engines out of the heuristic
-    choice and numbers the tactics over the remaining plans: tactic i runs plan
+    choice and numbers the tactics over the remaining plans. Tactic i runs plan
     plan_indices[i], and the tactic count is len(plan_indices)."""
     from unittest import mock
 

@@ -575,8 +575,8 @@ class MoELayer:
             if isinstance(runner, PrimsTsRunner)
         )
         # A cached tactic indexes the plans a cuDNN runner offers after its engine
-        # exclusion, so the winner is keyed on the engines left out, as the tactic
-        # cache is (FLASHINFER_CUDNN_EXCLUDE_BAD_ENGINES is read on every call). With
+        # exclusion. So the winner is keyed on the engines left out, as the tactic
+        # cache is; FLASHINFER_CUDNN_EXCLUDE_BAD_ENGINES is read on every call. With
         # no engine left out the key is the one it was before the exclusion existed.
         plan_keys: tuple[tuple, ...] = tuple(
             getattr(runner, "_plan_list_key", tuple)() for runner in runners
