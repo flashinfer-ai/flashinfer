@@ -30,6 +30,19 @@ Thank you for contributing to FlashInfer! Before we review your pull request, pl
   Suggested CI test targets (optional; paths under `tests/`, whitespace-separated — a starting
   point for `@flashinfer-bot run <targets>` / `/bot run <targets>`, reviewers may adjust): `tests/...`
 
+### 🧾 Test Coverage Requirements (self-report)
+
+<!-- What a CI lane needs, beyond the test targets, for those tests to exercise the changed
+     code path instead of skipping it. Test targets themselves go in the line above (or, for
+     experimental PRs, in the `experimental-tests` block below) — do not repeat them here.
+     Answer after each colon; write "none" / "any" where nothing special is needed. -->
+
+- GPU architecture: <!-- e.g. SM100 only; SM90 and SM100; any -->
+- CUDA Toolkit: <!-- e.g. 12.9+; cu13 only; any -->
+- Environment variables: <!-- e.g. FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS=1; none -->
+- Optional packages that must be installed for the tests to run rather than skip:
+  <!-- e.g. nvidia-cudnn-frontend>=1.32.0, cupti-python, mpi4py; none -->
+
 ## 🔬 Experimental Track
 
 <!-- Only for PRs submitted under the experimental policy (CONTRIBUTING.md → "Experimental APIs and Backends").

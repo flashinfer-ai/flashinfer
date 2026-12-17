@@ -4500,21 +4500,9 @@ def blackwell_msa_sparse_decode_attention(
     workspace: Optional[MSASparseAttentionWorkspace] = None,
     out: Optional[torch.Tensor] = None,
 ):
-    """Run sparse decode on compute capability 10.0 or 10.3.
+    """Auto-select the packed NVFP4 route or the Cake decode implementation."""
 
-    ``out``, when given, is the destination of every route and the returned
-    tensor; the routes never copy into it.  The uniform FP8 route resolves its
-    launch tier from the page-table width (``max_pages`` x 128 tokens; module
-    docstring): it reads nothing to the host, and a page table wider than the
-    longest context can resolve a slower tier.
-    """
-
-    del partial_dtype
-    specialized, nvfp4_decline_reason = _try_nvfp4_decode(
-        q,
-        k,
-        v,
-        q2k_indices,
+    options = dict(
         page_table=page_table,
         seqused_k=seqused_k,
         cu_seqlens_k=cu_seqlens_k,
@@ -4531,8 +4519,57 @@ def blackwell_msa_sparse_decode_attention(
         workspace=workspace,
         out=out,
     )
-    if specialized is not None:
-        return specialized
+    nvfp4_out, nvfp4_decline_reason = _try_nvfp4_decode(q, k, v, q2k_indices, **options)
+    if nvfp4_out is not None:
+        return nvfp4_out
+    return cake_blackwell_msa_sparse_decode_attention(
+        q,
+        k,
+        v,
+        q2k_indices,
+        partial_dtype=partial_dtype,
+        _nvfp4_decline_reason=nvfp4_decline_reason,
+        **options,
+    )
+
+
+def cake_blackwell_msa_sparse_decode_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    q2k_indices: torch.Tensor,
+    *,
+    page_table: Optional[torch.Tensor] = None,
+    seqused_k: Optional[torch.Tensor] = None,
+    cu_seqlens_k: Optional[torch.Tensor] = None,
+    seqlen_q: int = 1,
+    causal: bool = True,
+    softmax_scale: Optional[float] = None,
+    return_softmax_lse: bool = False,
+    k_scale: Optional[torch.Tensor] = None,
+    v_scale: Optional[torch.Tensor] = None,
+    k_global_scale: Optional[float] = None,
+    v_global_scale: Optional[float] = None,
+    q_offset=None,
+    partial_dtype: Optional[torch.dtype] = None,
+    force_fused: Optional[bool] = None,
+    workspace: Optional[MSASparseAttentionWorkspace] = None,
+    out: Optional[torch.Tensor] = None,
+    _nvfp4_decline_reason: Optional[str] = None,
+):
+    """Run the Cake sparse decode implementation on SM100 or SM103.
+
+    ``out``, when given, is the kernel destination and the returned tensor.
+    The uniform FP8 route selects its launch tier from the page-table width
+    (``max_pages`` x 128 tokens). It uses host metadata, so a page table wider
+    than the longest context can resolve a slower tier.
+    """
+
+    del partial_dtype
+    if k.dtype == torch.uint8 and _nvfp4_decline_reason is None:
+        raise NotImplementedError(
+            "backend='cake' does not support packed NVFP4 KV. Use backend='auto'."
+        )
     k_global_multiplier, output_scale = _validate_scale_arguments(
         q=q,
         k=k,
@@ -4542,7 +4579,7 @@ def blackwell_msa_sparse_decode_attention(
         k_global_scale=k_global_scale,
         v_global_scale=v_global_scale,
         allow_uniform_fp8=True,
-        nvfp4_decline_reason=nvfp4_decline_reason,
+        nvfp4_decline_reason=_nvfp4_decline_reason,
     )
     total_q, num_q_heads, num_kv_heads, _ = _validate_attention_tensors(
         q, k, v, q2k_indices
@@ -4811,5 +4848,6 @@ __all__ = [
     "blackwell_msa_sparse_attention",
     "blackwell_msa_sparse_decode_attention",
     "blackwell_msa_topk_select",
+    "cake_blackwell_msa_sparse_decode_attention",
     "is_blackwell_msa_device",
 ]

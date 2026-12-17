@@ -69,7 +69,7 @@ def gdn_decode_kernel_small_batch_nontranspose(
     h0_indices: cute.Tensor,
     softplus_beta: cutlass.Constexpr[float],
     softplus_threshold: cutlass.Constexpr[float],
-    scale: cutlass.Constexpr[float],
+    scale: cutlass.Float32,
     H: cutlass.Constexpr[int],
     HV: cutlass.Constexpr[int],
     use_qk_l2norm: cutlass.Constexpr[bool],
@@ -311,7 +311,7 @@ def gdn_decode_kernel_big_batch_nontranspose(
     h0_indices: cute.Tensor,
     softplus_beta: cutlass.Constexpr[float],
     softplus_threshold: cutlass.Constexpr[float],
-    scale: cutlass.Constexpr[float],
+    scale: cutlass.Float32,
     H: cutlass.Constexpr[int],
     HV: cutlass.Constexpr[int],
     use_qk_l2norm: cutlass.Constexpr[bool],
@@ -531,7 +531,7 @@ def run_gdn_decode_kernel_small_batch_nontranspose(
     o: cute.Tensor,
     softplus_beta: cutlass.Constexpr[float],
     softplus_threshold: cutlass.Constexpr[float],
-    scale: cutlass.Constexpr[float],
+    scale: cutlass.Float32,
     T: cutlass.Constexpr[int],
     H: cutlass.Constexpr[int],
     HV: cutlass.Constexpr[int],
@@ -611,7 +611,7 @@ def run_gdn_decode_kernel_big_batch_nontranspose(
     o: cute.Tensor,
     softplus_beta: cutlass.Constexpr[float],
     softplus_threshold: cutlass.Constexpr[float],
-    scale: cutlass.Constexpr[float],
+    scale: cutlass.Float32,
     T: cutlass.Constexpr[int],
     H: cutlass.Constexpr[int],
     HV: cutlass.Constexpr[int],
@@ -691,7 +691,6 @@ def _nontranspose_kernel_name(
     K: int,
     V: int,
     dtype_key: tuple,
-    scale: float,
     use_qk_l2norm: bool,
 ) -> str:
     """Specialization name within the gdn_decode_nontranspose module, encoding
@@ -705,7 +704,6 @@ def _nontranspose_kernel_name(
         K,
         V,
         dtype_key,
-        scale,
         use_qk_l2norm,
     )
 
@@ -720,7 +718,6 @@ def _get_compiled_decode_kernel_nontranspose(
     K: int,
     V: int,
     dtype_key: tuple,
-    scale: float,
     use_qk_l2norm: bool,
 ):
     """Cache compiled kernel for given configuration (nontranspose version)."""
@@ -782,7 +779,6 @@ def run_nontranspose_decode(
         K,
         V,
         dtype_key,
-        scale,
         use_qk_l2norm,
     )
     cache = _get_compiled_decode_kernel_nontranspose(*cache_key)
@@ -845,7 +841,7 @@ def run_nontranspose_decode(
                 o_tensor,
                 softplus_beta=1.0,
                 softplus_threshold=20.0,
-                scale=scale,
+                scale=scale,  # runtime Float32, not part of the key
                 T=T,
                 H=H,
                 HV=HV,
@@ -875,5 +871,6 @@ def run_nontranspose_decode(
         h0_source,
         h0_indices,
         output,
+        scale,
         stream,
     )

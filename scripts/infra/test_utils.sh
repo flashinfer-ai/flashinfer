@@ -1575,8 +1575,6 @@ execute_dry_run() {
 # for multi-GPU requirements or host-memory OOM risk. Prefer narrower
 # isolation where measured workloads allow it.
 NODE_EXCLUSIVE_TEST_PATTERNS=(
-    "test_groupwise_scaled_gemm_fp8.py"
-    "test_trtllm_cutlass_fused_moe.py"
     "test_cutlass_fused_moe_reference_correctness.py"
 )
 

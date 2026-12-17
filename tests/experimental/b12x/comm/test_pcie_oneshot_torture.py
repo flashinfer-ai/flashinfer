@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import ctypes
 import os
-import socket
 
 import pytest
 import torch
@@ -19,6 +18,7 @@ from b12x.comm.pcie._oneshot_cute import (
     _PLAIN_GRAPH_ARRIVED_OFFSET,
     _PLAIN_GRAPH_EPOCH_OFFSET,
 )
+from tests.comm.test_helpers.distributed import file_rendezvous
 
 
 pytestmark = pytest.mark.skipif(
@@ -32,12 +32,6 @@ TORTURE_MULTISTREAM_ITERS = int(
     os.getenv("B12X_PCIE_ONESHOT_TORTURE_MULTISTREAM_ITERS", "256")
 )
 TORTURE_PAYLOAD_ITERS = int(os.getenv("B12X_PCIE_ONESHOT_TORTURE_PAYLOAD_ITERS", "64"))
-
-
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
 
 
 def _assert_constant(tensor: torch.Tensor, value: float) -> None:
@@ -517,13 +511,13 @@ def _run_tp2_graph_generation_wrap(
     )
 
 
-def _graph_payload_worker(rank: int, world_size: int, port: int) -> None:
+def _graph_payload_worker(rank: int, world_size: int, init_method: str) -> None:
     os.environ["B12X_PCIE_TP2_PLAIN_REMOTE_PUSH"] = "1"
     torch.cuda.set_device(rank)
     device = torch.device(f"cuda:{rank}")
     dist.init_process_group(
         "nccl",
-        init_method=f"tcp://127.0.0.1:{port}",
+        init_method=init_method,
         rank=rank,
         world_size=world_size,
     )
@@ -546,12 +540,12 @@ def _graph_payload_worker(rank: int, world_size: int, port: int) -> None:
         dist.destroy_process_group()
 
 
-def _worker(rank: int, world_size: int, port: int) -> None:
+def _worker(rank: int, world_size: int, init_method: str) -> None:
     torch.cuda.set_device(rank)
     device = torch.device(f"cuda:{rank}")
     dist.init_process_group(
         "nccl",
-        init_method=f"tcp://127.0.0.1:{port}",
+        init_method=init_method,
         rank=rank,
         world_size=world_size,
     )
@@ -598,7 +592,8 @@ def test_pcie_oneshot_eager_graph_and_multistream_torture():
         pytest.skip("PCIe oneshot only supports world sizes 2, 4, 6, 8, and 10")
     if available < requested:
         pytest.skip(f"need {requested} CUDA devices, found {available}")
-    mp.spawn(_worker, args=(requested, _free_port()), nprocs=requested, join=True)
+    with file_rendezvous() as init_method:
+        mp.spawn(_worker, args=(requested, init_method), nprocs=requested, join=True)
 
 
 def test_tp2_graph_peer_push_preserves_payload_bits(monkeypatch: pytest.MonkeyPatch):
@@ -607,13 +602,14 @@ def test_tp2_graph_peer_push_preserves_payload_bits(monkeypatch: pytest.MonkeyPa
     if torch.cuda.device_count() < 2:
         pytest.skip("TP2 graph peer-push requires two CUDA devices")
     monkeypatch.setenv("B12X_PCIE_TP2_PLAIN_REMOTE_PUSH", "1")
-    mp.spawn(_graph_payload_worker, args=(2, _free_port()), nprocs=2, join=True)
+    with file_rendezvous() as init_method:
+        mp.spawn(_graph_payload_worker, args=(2, init_method), nprocs=2, join=True)
 
 
 def _shape_growth_wrap_worker(
     rank: int,
     world_size: int,
-    port: int,
+    init_method: str,
     dtype_name: str,
     retained_tag: int,
 ) -> None:
@@ -625,7 +621,7 @@ def _shape_growth_wrap_worker(
     device = torch.device("cuda", rank)
     dist.init_process_group(
         "nccl",
-        init_method=f"tcp://127.0.0.1:{port}",
+        init_method=init_method,
         rank=rank,
         world_size=world_size,
     )
@@ -727,9 +723,10 @@ def _shape_growth_wrap_worker(
 def test_tp2_graph_rollover_clears_unused_shape_capacity(dtype_name, retained_tag):
     if not torch.cuda.is_available() or torch.cuda.device_count() < 2:
         pytest.skip("TP2 graph peer-push requires two CUDA devices")
-    mp.spawn(
-        _shape_growth_wrap_worker,
-        args=(2, _free_port(), dtype_name, retained_tag),
-        nprocs=2,
-        join=True,
-    )
+    with file_rendezvous() as init_method:
+        mp.spawn(
+            _shape_growth_wrap_worker,
+            args=(2, init_method, dtype_name, retained_tag),
+            nprocs=2,
+            join=True,
+        )

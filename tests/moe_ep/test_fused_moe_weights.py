@@ -118,6 +118,142 @@ def test_materializes_trtllm_fp8_block_view(monkeypatch):
     assert preparer.call_args.kwargs["quant"] is cfg.quant
 
 
+def _firefly_case(monkeypatch, arch, candidates, activation=None):
+    """An NVFP4 config with ``candidates`` ("trt" / "firefly") on a device of
+    compute capability ``arch``, both backends' weight preparation mocked."""
+    import dataclasses
+    from unittest.mock import Mock
+
+    import torch
+
+    import flashinfer.utils
+    from flashinfer.fused_moe.api import (
+        BackendOptions,
+        FireflyNvfp4Config,
+        TrtllmFp4Config,
+    )
+    from flashinfer.moe_ep import MoEWeightPack
+
+    monkeypatch.setattr(flashinfer.utils, "get_compute_capability", lambda d: arch)
+    configs = {"trt": TrtllmFp4Config(), "firefly": FireflyNvfp4Config()}
+    preparers = {
+        "trt": Mock(return_value={"weight": torch.tensor([0])}),
+        "firefly": Mock(return_value={"weight": torch.tensor([1])}),
+    }
+    for name, preparer in preparers.items():
+        monkeypatch.setattr(type(configs[name]), "prepare_weights", preparer)
+    cfg = dataclasses.replace(
+        _nvfp4_moe_config(
+            num_experts=8, local_num_experts=2, offset=2, intermediate=128
+        ),
+        backend=BackendOptions(candidates=tuple(configs[n] for n in candidates)),
+    )
+    if activation is not None:
+        cfg = dataclasses.replace(cfg, activation=activation)
+    weights = MoEWeightPack(
+        w13=torch.empty(2, 256, 256, dtype=torch.bfloat16),
+        w2=torch.empty(2, 256, 128, dtype=torch.bfloat16),
+    )
+    return cfg, weights, preparers
+
+
+@pytest.mark.parametrize("case", ["situ_clamp_limit", "arch"])
+def test_firefly_view_skipped_where_moelayer_rejects_it(monkeypatch, case):
+    """A configuration Firefly does not run (SiTU with clamp_limit, an arch it
+    does not support) skips its view, so the layer falls back to TRT-LLM."""
+    from flashinfer.fused_moe.api import SiTU
+    from flashinfer.moe_ep.backends.split.kernel.fused_moe.weights import (
+        materialize_fused_moe_weights,
+    )
+
+    situ = case == "situ_clamp_limit"
+    cfg, weights, preparers = _firefly_case(
+        monkeypatch,
+        (10, 0) if situ else (9, 0),
+        ("trt", "firefly"),
+        SiTU(linear_scale=25.0, clamp_limit=1.0) if situ else None,
+    )
+    pack = materialize_fused_moe_weights(weights, cfg)
+    assert set(pack.native_views) == {"trtllm_fp4_routed"}
+    preparers["trt"].assert_called_once()
+    preparers["firefly"].assert_not_called()
+
+
+def test_firefly_only_candidate_rejected_names_the_reason(monkeypatch):
+    from flashinfer.fused_moe.api import SiTU
+    from flashinfer.moe_ep.backends.split.kernel.fused_moe.weights import (
+        materialize_fused_moe_weights,
+    )
+
+    cfg, weights, preparers = _firefly_case(
+        monkeypatch, (10, 0), ("firefly",), SiTU(linear_scale=25.0, clamp_limit=1.0)
+    )
+    with pytest.raises(ValueError, match="FireflyNvfp4Config: .*clamp_limit"):
+        materialize_fused_moe_weights(weights, cfg)
+    preparers["firefly"].assert_not_called()
+
+
+def test_firefly_preparation_errors_propagate(monkeypatch):
+    """Where Firefly is eligible, a failure to prepare its view is not swallowed."""
+    from flashinfer.moe_ep.backends.split.kernel.fused_moe.weights import (
+        materialize_fused_moe_weights,
+    )
+
+    cfg, weights, preparers = _firefly_case(monkeypatch, (10, 0), ("trt", "firefly"))
+    preparers["firefly"].side_effect = RuntimeError("preparation failed")
+    with pytest.raises(RuntimeError, match="preparation failed"):
+        materialize_fused_moe_weights(weights, cfg)
+    preparers["firefly"].assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "layout,algorithm,eligible",
+    [
+        ("EXPERT_MAJOR", "LOW_LATENCY", True),
+        ("RANK_MAJOR", "LOW_LATENCY", False),
+        ("EXPERT_MAJOR", "HIGH_THROUGHPUT", False),
+    ],
+)
+def test_split_backend_checks_firefly_on_its_compute_config(
+    monkeypatch, layout, algorithm, eligible
+):
+    """The split backend prepares the views for the configuration its compute
+    layer runs: top_k 1 where each received row is one route (expert-major,
+    low latency), the received routing's own top_k otherwise. Firefly's
+    eligibility (top_k <= 32) follows the same configuration."""
+    import dataclasses
+
+    from flashinfer.fused_moe.api import RoutingConfig
+    from flashinfer.moe_ep import FleetParams
+    from flashinfer.moe_ep.backends.split.kernel.fused_moe.backend import (
+        FusedMoeSplitKernelBackend,
+    )
+    from flashinfer.moe_ep.backends.split.kernel.fused_moe.config import (
+        FusedMoeKernelConfig,
+    )
+    from flashinfer.moe_ep.config import EpAlgorithm, EpLayout
+
+    cfg, weights, preparers = _firefly_case(monkeypatch, (10, 0), ("firefly",))
+    cfg = dataclasses.replace(cfg, routing=RoutingConfig(num_experts=64, top_k=33))
+    backend = FusedMoeSplitKernelBackend(FusedMoeKernelConfig(moe_config=cfg))
+    fleet = FleetParams(
+        num_experts=64,
+        max_tokens_per_rank=128,
+        token_hidden_size=256,
+        layout=EpLayout[layout],
+        algorithm=EpAlgorithm[algorithm],
+    )
+    assert backend._compute_config(fleet).routing.top_k == (1 if eligible else 33)
+    if eligible:
+        pack = backend.preprocess_weights(weights, fleet)
+        assert set(pack.native_views) == {"firefly_nvfp4"}
+        preparers["firefly"].assert_called_once()
+    else:
+        with pytest.raises(ValueError, match="FireflyNvfp4Config: .*topk=33"):
+            backend.preprocess_weights(weights, fleet)
+        preparers["firefly"].assert_not_called()
+
+
 def test_prequantized_weights_raise():
     import torch
 
