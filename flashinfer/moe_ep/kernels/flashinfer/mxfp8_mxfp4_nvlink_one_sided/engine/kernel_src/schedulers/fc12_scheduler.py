@@ -423,6 +423,7 @@ class BlackwellFusedFc12Scheduler(SchedulerBase):
         device_workspace: DeviceWorkspace,
         is_fallback_cluster: Optional[Boolean] = None,
         cache_token_counts: bool = False,
+        shared_tokens: Optional[Int32] = None,
     ) -> None:
         """Initialize all FC12 scheduler state rooted for one CTA lifetime.
 
@@ -497,6 +498,16 @@ class BlackwellFusedFc12Scheduler(SchedulerBase):
             self._own_die = Int32(0)
             self._exhausted_streams = Int32(0)
         if cutlass.const_expr(self.shared_expert_tiles is not None):
+            shared = self.shared_expert_tiles
+            active_tokens = Int32(shared.tokens)
+            if cutlass.const_expr(shared_tokens is not None):
+                active_tokens = cutlass.min(
+                    cutlass.max(shared_tokens, Int32(0)), Int32(shared.tokens)
+                )
+            self._shared_tokens = active_tokens
+            self._shared_token_tiles = (
+                active_tokens + Int32(shared.tile_rows - 1)
+            ) // Int32(shared.tile_rows)
             # Routed tiles of one claim stream; ``load_routed_tile_count`` fills it.
             self._routed_tiles = Int32(0)
 
@@ -529,23 +540,28 @@ class BlackwellFusedFc12Scheduler(SchedulerBase):
                 self._task_mapping_state
             )
             fc1_tiles, fc2_tiles = (
-                fc1_tiles + Int32(shared_fc1_tiles),
-                fc2_tiles + Int32(shared_fc2_tiles),
+                fc1_tiles + shared_fc1_tiles,
+                fc2_tiles + shared_fc2_tiles,
             )
         if cutlass.const_expr(self.die_local_weights):
             fc1_tiles, fc2_tiles = fc1_tiles * Int32(2), fc2_tiles * Int32(2)
         return fc1_tiles, fc2_tiles
 
-    def _shared_tile_counts(self, mapping_state) -> Tuple[int, int]:
-        """Shared FC1 and FC2 cluster tiles of one claim stream (static)."""
-        token_tiles = self.shared_expert_tiles.token_tiles
+    @property
+    def active_shared_token_tiles(self) -> Int32:
+        """Shared expert token tiles active in this launch."""
+        return self._shared_token_tiles
+
+    def _shared_tile_counts(self, mapping_state) -> Tuple[Int32, Int32]:
+        """Shared FC1 and FC2 cluster tiles of one claim stream for this launch's tokens."""
+        token_tiles = self._shared_token_tiles
         return (
-            token_tiles * mapping_state.num_fc1_intermediate_blocks,
-            token_tiles * mapping_state.num_fc2_hidden_blocks,
+            token_tiles * Int32(mapping_state.num_fc1_intermediate_blocks),
+            token_tiles * Int32(mapping_state.num_fc2_hidden_blocks),
         )
 
-    def _shared_head_tile_counts(self) -> Tuple[int, int, int, int]:
-        """Shared FC1 and FC2 tiles of the entry head and their output blocks per token tile (static).
+    def _shared_head_tile_counts(self) -> Tuple[Int32, Int32, int, int]:
+        """Shared FC1 and FC2 tiles of the entry head and their output blocks per token tile.
 
         Head tiles span every output block of a token tile; the head holds the
         FC2 tiles only where they are early, and the FC1 tiles of the token
@@ -557,17 +573,23 @@ class BlackwellFusedFc12Scheduler(SchedulerBase):
         )
         fc1_blocks = ceil_div(self.intermediate_gateup_size, cluster_tile_m)
         fc2_blocks = ceil_div(self.hidden_size, cluster_tile_m)
-        fc2_tiles = shared.token_tiles * fc2_blocks if shared.fc2_early else 0
-        head_token_tiles = shared.token_tiles - shared.streamed_token_tiles
-        return head_token_tiles * fc1_blocks, fc2_tiles, fc1_blocks, fc2_blocks
+        head_token_tiles = self._shared_token_tiles
+        if cutlass.const_expr(shared.head_token_tiles is not None):
+            head_token_tiles = cutlass.min(
+                head_token_tiles, Int32(shared.head_token_tiles)
+            )
+        fc2_tiles = Int32(0)
+        if cutlass.const_expr(shared.fc2_early):
+            fc2_tiles = self._shared_token_tiles * Int32(fc2_blocks)
+        return head_token_tiles * Int32(fc1_blocks), fc2_tiles, fc1_blocks, fc2_blocks
 
     @cute.jit
     def gen_next_shared_head_work(self) -> SchedulerWorkTileBase:
         """Claim and map one tile of a shared expert's entry head; past its end, the terminal tile.
 
-        Needs no plan: the head's tiles are static. A cluster calls it from
-        kernel entry until it returns the terminal tile, then claims from the
-        streams (``gen_next_work``).
+        Needs no plan: the head's tiles follow this launch's token count alone.
+        A cluster calls it from kernel entry until it returns the terminal tile,
+        then claims from the streams (``gen_next_work``).
         """
         if cutlass.const_expr(
             self.shared_expert_tiles is None or not self.shared_expert_tiles.entry_head
@@ -584,7 +606,7 @@ class BlackwellFusedFc12Scheduler(SchedulerBase):
             self._work_id_worker.cta_coord_in_preferred_cluster, self.is_swap_ab
         )
         work_tile = make_fc12_done_tile(self.is_swap_ab)
-        if head_id < Int32(fc1_tiles):
+        if head_id < fc1_tiles:
             work_tile = map_shared_expert_work_id(
                 head_id,
                 BlockPhase.Linear1,
@@ -592,17 +614,19 @@ class BlackwellFusedFc12Scheduler(SchedulerBase):
                 self._task_mapping_state,
                 shared,
                 fc1_blocks,
+                shared_tokens=self._shared_tokens,
             )
         else:
-            if cutlass.const_expr(fc2_tiles > 0):
-                if head_id < Int32(fc1_tiles + fc2_tiles):
+            if cutlass.const_expr(shared.fc2_early):
+                if head_id < fc1_tiles + fc2_tiles:
                     work_tile = map_shared_expert_work_id(
-                        head_id - Int32(fc1_tiles),
+                        head_id - fc1_tiles,
                         BlockPhase.Linear2,
                         cta_id_in_mapping_cluster,
                         self._task_mapping_state,
                         shared,
                         fc2_blocks,
+                        shared_tokens=self._shared_tokens,
                     )
         return work_tile
 
@@ -641,36 +665,41 @@ class BlackwellFusedFc12Scheduler(SchedulerBase):
             else:
                 if cutlass.const_expr(not shared.fc2_early):
                     tail_id = work_id - self._routed_tiles
-                    if tail_id < Int32(shared_fc2_tiles):
+                    if tail_id < shared_fc2_tiles:
                         work_tile = map_shared_expert_work_id(
                             tail_id,
                             BlockPhase.Linear2,
                             cta_id_in_mapping_cluster,
                             mapping_state,
                             shared,
+                            shared_tokens=self._shared_tokens,
                         )
             return work_tile, mapping_state, fc1_claims_needed
-        prefix_tiles = shared_fc1_tiles + (shared_fc2_tiles if shared.fc2_early else 0)
+        prefix_tiles = shared_fc1_tiles
+        if cutlass.const_expr(shared.fc2_early):
+            prefix_tiles = shared_fc1_tiles + shared_fc2_tiles
         work_tile = make_fc12_done_tile(self.is_swap_ab)
-        fc1_claims_needed = Int32(shared_fc1_tiles)
-        if work_id < Int32(shared_fc1_tiles):
+        fc1_claims_needed = shared_fc1_tiles
+        if work_id < shared_fc1_tiles:
             work_tile = map_shared_expert_work_id(
                 work_id,
                 BlockPhase.Linear1,
                 cta_id_in_mapping_cluster,
                 mapping_state,
                 shared,
+                shared_tokens=self._shared_tokens,
             )
         else:
-            routed_id = work_id - Int32(prefix_tiles)
+            routed_id = work_id - prefix_tiles
             if cutlass.const_expr(shared.fc2_early):
                 if routed_id < Int32(0):
                     work_tile = map_shared_expert_work_id(
-                        work_id - Int32(shared_fc1_tiles),
+                        work_id - shared_fc1_tiles,
                         BlockPhase.Linear2,
                         cta_id_in_mapping_cluster,
                         mapping_state,
                         shared,
+                        shared_tokens=self._shared_tokens,
                     )
                 elif routed_id < self._routed_tiles:
                     work_tile, mapping_state, fc1_claims_needed = (
@@ -693,13 +722,14 @@ class BlackwellFusedFc12Scheduler(SchedulerBase):
                     )
                 else:
                     tail_id = routed_id - self._routed_tiles
-                    if tail_id < Int32(shared_fc2_tiles):
+                    if tail_id < shared_fc2_tiles:
                         work_tile = map_shared_expert_work_id(
                             tail_id,
                             BlockPhase.Linear2,
                             cta_id_in_mapping_cluster,
                             mapping_state,
                             shared,
+                            shared_tokens=self._shared_tokens,
                         )
         return work_tile, mapping_state, fc1_claims_needed
 
@@ -710,69 +740,90 @@ class BlackwellFusedFc12Scheduler(SchedulerBase):
         """Map one claim stream's work ID where the entry head leaves shared FC1 tiles to the streams.
 
         The stream's ``S`` streamed shared FC1 tiles (its output blocks of the
-        token tiles past the head, token tile major) and its ``R`` routed tiles
-        share the positions ``[0, S * (q + 1))``, ``q = R // S``: each run of
-        ``q`` routed tiles is followed by one shared tile (all shared tiles
+        active token tiles past the head, token tile major) and its ``R`` routed
+        tiles share the positions ``[0, S * (q + 1))``, ``q = R // S``: each run
+        of ``q`` routed tiles is followed by one shared tile (all shared tiles
         first where ``q`` is zero). The other routed tiles and then the shared
-        FC2 tiles follow. Returns what ``_map_work_id_with_shared`` returns; the
-        other stream's position an FC2 tile needs is the position of the routed
-        tile that bounds its FC1 tiles, or for a shared FC2 tile the end of the
-        shared FC1 tiles.
+        FC2 tiles follow. When this launch's active token tiles all fit in the
+        entry head (``S == 0``), the stream carries only the routed tiles and
+        the trailing shared FC2 tiles. Returns what ``_map_work_id_with_shared``
+        returns; the other stream's position an FC2 tile needs is the position
+        of the routed tile that bounds its FC1 tiles, or for a shared FC2 tile
+        the end of the shared FC1 tiles.
         """
         shared = self.shared_expert_tiles
         _, shared_fc2_tiles = self._shared_tile_counts(mapping_state)
         blocks = mapping_state.num_fc1_intermediate_blocks
-        streamed = Int32(shared.streamed_token_tiles * blocks)
-        first_streamed = Int32(
-            (shared.token_tiles - shared.streamed_token_tiles) * blocks
+        head_token_tiles = cutlass.min(
+            self._shared_token_tiles, Int32(shared.head_token_tiles)
         )
-        spacing = self._routed_tiles // streamed
-        period = spacing + Int32(1)
-        streamed_end = streamed * period
+        streamed_token_tiles = self._shared_token_tiles - head_token_tiles
+        streamed = streamed_token_tiles * Int32(blocks)
+        first_streamed = head_token_tiles * Int32(blocks)
         work_tile = make_fc12_done_tile(self.is_swap_ab)
         fc1_claims_needed = Int32(0)
-        routed_id = work_id - streamed
-        is_routed = Boolean(True)
-        if work_id < streamed_end:
-            run = work_id // period
-            within = work_id - run * period
-            routed_id = run * spacing + within
-            if within == spacing:
-                is_routed = Boolean(False)
-                work_tile = map_shared_expert_work_id(
-                    first_streamed + run,
-                    BlockPhase.Linear1,
-                    cta_id_in_mapping_cluster,
-                    mapping_state,
-                    shared,
+        if streamed == Int32(0):
+            if work_id < self._routed_tiles:
+                work_tile, mapping_state, fc1_claims_needed = self._map_routed_work_id(
+                    work_id, cta_id_in_mapping_cluster, mapping_state, 0
                 )
-        if is_routed:
-            if routed_id < self._routed_tiles:
-                work_tile, mapping_state = self._map_work_id(
-                    routed_id, cta_id_in_mapping_cluster, mapping_state
-                )
-                if cutlass.const_expr(self.die_local_weights):
-                    if cutlass.const_expr(self.pipelined_groups):
-                        bound = mapping_state.cursor_state.segment_start
-                    else:
-                        bound = (
-                            mapping_state.cursor_state.current_group_fc1_subphase_end
-                        )
-                    shift = streamed
-                    if spacing > Int32(0):
-                        shift = cutlass.min(bound // spacing, streamed)
-                    fc1_claims_needed = bound + shift
             else:
-                tail_id = routed_id - self._routed_tiles
-                if tail_id < Int32(shared_fc2_tiles):
+                tail_id = work_id - self._routed_tiles
+                if tail_id < shared_fc2_tiles:
                     work_tile = map_shared_expert_work_id(
                         tail_id,
                         BlockPhase.Linear2,
                         cta_id_in_mapping_cluster,
                         mapping_state,
                         shared,
+                        shared_tokens=self._shared_tokens,
                     )
-                    fc1_claims_needed = streamed_end
+        else:
+            spacing = self._routed_tiles // streamed
+            period = spacing + Int32(1)
+            streamed_end = streamed * period
+            routed_id = work_id - streamed
+            is_routed = Boolean(True)
+            if work_id < streamed_end:
+                run = work_id // period
+                within = work_id - run * period
+                routed_id = run * spacing + within
+                if within == spacing:
+                    is_routed = Boolean(False)
+                    work_tile = map_shared_expert_work_id(
+                        first_streamed + run,
+                        BlockPhase.Linear1,
+                        cta_id_in_mapping_cluster,
+                        mapping_state,
+                        shared,
+                        shared_tokens=self._shared_tokens,
+                    )
+            if is_routed:
+                if routed_id < self._routed_tiles:
+                    work_tile, mapping_state = self._map_work_id(
+                        routed_id, cta_id_in_mapping_cluster, mapping_state
+                    )
+                    if cutlass.const_expr(self.die_local_weights):
+                        if cutlass.const_expr(self.pipelined_groups):
+                            bound = mapping_state.cursor_state.segment_start
+                        else:
+                            bound = mapping_state.cursor_state.current_group_fc1_subphase_end
+                        shift = streamed
+                        if spacing > Int32(0):
+                            shift = cutlass.min(bound // spacing, streamed)
+                        fc1_claims_needed = bound + shift
+                else:
+                    tail_id = routed_id - self._routed_tiles
+                    if tail_id < shared_fc2_tiles:
+                        work_tile = map_shared_expert_work_id(
+                            tail_id,
+                            BlockPhase.Linear2,
+                            cta_id_in_mapping_cluster,
+                            mapping_state,
+                            shared,
+                            shared_tokens=self._shared_tokens,
+                        )
+                        fc1_claims_needed = streamed_end
         return work_tile, mapping_state, fc1_claims_needed
 
     @cute.jit
@@ -781,7 +832,7 @@ class BlackwellFusedFc12Scheduler(SchedulerBase):
         routed_id: Int32,
         cta_id_in_mapping_cluster: cute.Coord,
         mapping_state,
-        prefix_tiles: int,
+        prefix_tiles: Integer,
     ):
         """A routed tile behind ``prefix_tiles`` shared tiles, and the other stream's claims its FC2 tiles need."""
         work_tile, mapping_state = self._map_work_id(
@@ -922,6 +973,8 @@ class BlackwellFusedFc12Scheduler(SchedulerBase):
                 values.extend(extract_mlir_values(field))
         if self.shared_expert_tiles is not None:
             values.extend(extract_mlir_values(self._routed_tiles))
+            values.extend(extract_mlir_values(self._shared_tokens))
+            values.extend(extract_mlir_values(self._shared_token_tiles))
         return values
 
     def _die_local_fields(self) -> Tuple:
@@ -962,6 +1015,8 @@ class BlackwellFusedFc12Scheduler(SchedulerBase):
             ) = (rebuild(field) for field in self._die_local_fields())
         if self.shared_expert_tiles is not None:
             result._routed_tiles = rebuild(self._routed_tiles)
+            result._shared_tokens = rebuild(self._shared_tokens)
+            result._shared_token_tiles = rebuild(self._shared_token_tiles)
         if value_index != len(values):
             raise ValueError(
                 f"BlackwellFusedFc12Scheduler MLIR value count mismatch: consumed {value_index}, got {len(values)}."
