@@ -1177,10 +1177,39 @@ def mxfp8_dequantize(
     is_sf_swizzled_layout: bool = True,
     sf_swizzle_layout: Optional[SfLayout] = None,
 ) -> torch.Tensor:
-    """Decode the E4M3FN values and flat uint8 block scales from :func:`mxfp8_quantize`.
+    """Dequantize the values and block scales returned by :func:`mxfp8_quantize`.
 
-    Pass the same scale layout used for quantization (128x4 by default).
-    Returns a CPU float32 tensor with the shape of the quantized input.
+    Parameters
+    ----------
+    input : torch.Tensor
+        Quantized values of shape ``[..., K]`` with dtype ``torch.float8_e4m3fn``
+        or their ``torch.uint8`` byte view. ``K`` must be a multiple of 32.
+    scale_tensor : torch.Tensor
+        Flat ``torch.uint8`` tensor containing one E8M0 scale per block of 32
+        values along the last dimension. With the leading dimensions flattened
+        into ``M`` rows, the linear layout contains ``M * (K // 32)`` scales.
+        Swizzled layouts pad the scale matrix to whole 128x4 or 8x4 tiles.
+        Use the same layout as for quantization.
+    is_sf_swizzled_layout : bool
+        Use the 128x4 swizzled layout if ``True`` (default) or the linear
+        layout if ``False``.
+    sf_swizzle_layout : SfLayout, optional
+        Explicit scale layout, one of ``SfLayout.layout_128x4``,
+        ``SfLayout.layout_8x4``, or ``SfLayout.layout_linear``. Overrides
+        ``is_sf_swizzled_layout`` when supplied. Defaults to ``None``.
+
+    Returns
+    -------
+    torch.Tensor
+        A CPU tensor of dtype ``torch.float32`` with the same shape as ``input``.
+
+    Notes
+    -----
+    This pure PyTorch implementation accepts the ``torch.float8_e4m3fn`` output
+    of :func:`mxfp8_quantize` directly, supports N-dimensional inputs and the
+    8x4 layout, and copies CUDA inputs to the CPU for decoding.
+    :func:`mxfp8_dequantize_host` requires a 2-D ``torch.uint8`` view on the CPU
+    and supports only the 128x4 and linear layouts.
     """
     if input.ndim < 1 or input.shape[-1] % 32:
         raise ValueError("input must have a last dimension divisible by 32")
