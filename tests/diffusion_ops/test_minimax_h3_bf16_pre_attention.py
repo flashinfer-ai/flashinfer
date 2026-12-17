@@ -406,13 +406,18 @@ def _rope_rows(case):
     return cache.index_select(0, positions.clamp(0, cache.shape[0] - 1))
 
 
-def _reference(case):
+def _rms_norm_reference(x, weight, eps):
+    # Keep the oracle's FP32 arithmetic and final BF16 rounding explicit:
+    # F.rms_norm can select fused implementations with different rounding.
+    value = x.float()
+    inv_rms = torch.rsqrt(value.square().mean(dim=-1, keepdim=True) + eps)
+    return (value * inv_rms * weight.float()).to(torch.bfloat16)
+
+
+def _reference_activation(case):
     eps = float(case["eps"])
-    qk_eps = eps if case.get("qk_eps") is None else float(case["qk_eps"])
     rows = case["adaln_scale"].shape[0]
-    norm = F.rms_norm(case["x"], (HIDDEN,), case["x_norm_weight"], eps=eps).to(
-        torch.bfloat16
-    )
+    norm = _rms_norm_reference(case["x"], case["x_norm_weight"], eps)
     index = case["adaln_index"].long()
     valid_index = (index >= 0) & (index < rows)
     safe_index = index.clamp(0, rows - 1)
@@ -421,19 +426,21 @@ def _reference(case):
     adaln = torch.addcmul(shift, norm, (scale + 1.0).to(torch.bfloat16)).to(
         torch.bfloat16
     )
-    adaln = torch.where(valid_index[:, None], adaln, torch.zeros_like(adaln))
+    return torch.where(valid_index[:, None], adaln, torch.zeros_like(adaln))
+
+
+def _reference(case, *, activation=None):
+    eps = float(case["eps"])
+    qk_eps = eps if case.get("qk_eps") is None else float(case["qk_eps"])
+    adaln = _reference_activation(case) if activation is None else activation
     qkv = F.linear(adaln, case["qkv_weight"]).to(torch.bfloat16)
     # Engine-resident weight rows are [qkv_kind, head, head_dim]: the projection
     # columns are [q_all | k_all | v_all].
     grouped = qkv.view(case["x"].shape[0], QKV_KINDS, NUM_HEADS, HEAD_DIM).transpose(
         1, 2
     )
-    q = F.rms_norm(
-        grouped[:, :, 0, :], (HEAD_DIM,), case["q_norm_weight"], eps=qk_eps
-    ).to(torch.bfloat16)
-    k = F.rms_norm(
-        grouped[:, :, 1, :], (HEAD_DIM,), case["k_norm_weight"], eps=qk_eps
-    ).to(torch.bfloat16)
+    q = _rms_norm_reference(grouped[:, :, 0, :], case["q_norm_weight"], qk_eps)
+    k = _rms_norm_reference(grouped[:, :, 1, :], case["k_norm_weight"], qk_eps)
     rope_rows = _rope_rows(case)
     q = _apply_rope(q, rope_rows)
     k = _apply_rope(k, rope_rows)
@@ -500,9 +507,14 @@ def _make_cuda_case(
     }
 
 
-def _run_case(case):
-    expected = _reference(case)
-    actual = minimax_h3_bf16_pre_attention(**case)
+def _check_result(case, actual, workspace):
+    # Validate stage 1 independently, then use its checked BF16 output as the
+    # projection input. Reduction-order rounding can otherwise amplify through
+    # the GEMM and RoPE, obscuring which stage actually violates its tolerance.
+    torch.testing.assert_close(
+        workspace, _reference_activation(case), atol=0.01, rtol=0.01
+    )
+    expected = _reference(case, activation=workspace)
     assert actual.data_ptr() == case["out"].data_ptr()
     torch.testing.assert_close(actual, expected, atol=0.01, rtol=0.01)
     torch.testing.assert_close(
@@ -514,8 +526,26 @@ def _run_case(case):
     return actual, expected
 
 
+def _run_case(case, *, workspace=None):
+    if workspace is None:
+        workspace = torch.empty_like(case["x"])
+    actual = minimax_h3_bf16_pre_attention(**case, workspace=workspace)
+    return _check_result(case, actual, workspace)
+
+
 def _run_correctness_shape(m: int, p: int, profile: str):
     _run_case(_make_cuda_case(m, p, profile))
+
+
+@requires_blackwell
+def test_reference_rejects_consistently_wrong_activation():
+    case = _make_cuda_case(1, 8, "all_same")
+    workspace = _reference_activation(case) + 0.25
+    # Both stages agree on the wrong activation. Reusing it without first
+    # checking stage 1 would make this incorrect result pass the oracle.
+    case["out"] = _reference(case, activation=workspace)
+    with pytest.raises(AssertionError):
+        _check_result(case, case["out"], workspace)
 
 
 @requires_blackwell
@@ -617,9 +647,8 @@ def test_blackwell_distinct_input_and_qk_eps():
 @requires_blackwell
 def test_blackwell_cuda_graph_capture():
     case = _make_cuda_case(128, 8, "production_segments")
-    expected = _reference(case)
     # Warm-up populates the identity-positions cache before capture.
-    minimax_h3_bf16_pre_attention(**case)
+    _, expected = _run_case(case)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         actual = minimax_h3_bf16_pre_attention(**case)
@@ -641,14 +670,13 @@ def test_blackwell_full_correctness(m, p, profile):
 @requires_blackwell
 def test_blackwell_explicit_workspace_matches_and_is_overwritten():
     case = _make_cuda_case(129, 8, "production_segments")
-    expected = _reference(case)
     workspace = torch.full(
         (129, HIDDEN), float("nan"), dtype=torch.bfloat16, device=_CUDA_DEVICE
     )
-    actual = minimax_h3_bf16_pre_attention(**case, workspace=workspace)
-    torch.cuda.synchronize()
-    torch.testing.assert_close(actual, expected, atol=1e-2, rtol=1e-2)
+    _, expected = _run_case(case, workspace=workspace)
     assert torch.isfinite(workspace.float()).all()
+    actual = minimax_h3_bf16_pre_attention(**case)
+    torch.testing.assert_close(actual, expected, atol=0.01, rtol=0.01)
 
 
 def test_workspace_contract_rejects_wrong_shape_and_dtype():

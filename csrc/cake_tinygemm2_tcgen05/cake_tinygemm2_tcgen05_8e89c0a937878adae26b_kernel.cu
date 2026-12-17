@@ -18,7 +18,7 @@ typedef signed char        int8_t;
 typedef unsigned char      uint8_t;
 typedef unsigned short     uint16_t;
 typedef unsigned int       uint32_t;
-#if defined(__CUDACC_RTC__)
+#if defined(__CUDACC_RTC__) || defined(_MSC_VER)
 typedef unsigned long long uint64_t;
 #else
 typedef unsigned long      uint64_t;
@@ -172,7 +172,7 @@ __device__ __forceinline__ void tcgen05_commit(int mbar_addr) {
 extern "C" {
 
 __global__ __launch_bounds__(256) void
-kernel_cake_tinygemm2_tcgen05_8e89c0a937878adae26b(const __grid_constant__ CUtensorMap W, const __grid_constant__ CUtensorMap X, __nv_bfloat16* __restrict__ out, __nv_bfloat16* __restrict__ bias, int M, int N, int K)
+kernel_cake_tinygemm2_tcgen05_8e89c0a937878adae26b(const __grid_constant__ CUtensorMap W, const __grid_constant__ CUtensorMap X, __nv_bfloat16* out, __nv_bfloat16* bias, int M, int N, int K)
 {
     const int tid = threadIdx.x;
     const int warp = make_warp_uniform(tid / 32);
@@ -379,8 +379,13 @@ kernel_cake_tinygemm2_tcgen05_8e89c0a937878adae26b(const __grid_constant__ CUten
                     if (s0m_5_0 < n_groups_m) {
                         mbarrier_wait(tma_full_addr + (mma_stage) * 8, _phase_tma_full);
                         asm volatile("tcgen05.fence::after_thread_sync;");
+#if __CUDA_ARCH__ == 1070
                         int _smem_desc_lo_0 = (((smem_a_addr) >> 4) & 0x7FFF) + (mma_stage * 2) * 512;
                         int _smem_desc_lo_1 = (((smem_b_addr) >> 4) & 0x7FFF) + (mma_stage * 2) * 256;
+#else
+                        int _smem_desc_lo_0 = (((smem_a_addr) >> 4) & 0x3FFF) + (mma_stage * 2) * 512;
+                        int _smem_desc_lo_1 = (((smem_b_addr) >> 4) & 0x3FFF) + (mma_stage * 2) * 256;
+#endif
                         asm volatile(
                     "{\n\t"
                     ".reg .pred p0, p1;\n\t"
@@ -416,8 +421,13 @@ kernel_cake_tinygemm2_tcgen05_8e89c0a937878adae26b(const __grid_constant__ CUten
                     "}\n"
                     :: "r"(_smem_desc_lo_0), "r"(_smem_desc_lo_1), "r"(tmem_acc), "r"(1) : "memory");
                         if (n_groups_m > s0m_5_0 + 1) {
+#if __CUDA_ARCH__ == 1070
                             int _smem_desc_lo_2 = (((smem_a_addr) >> 4) & 0x7FFF) + (mma_stage * 2 + 1) * 512;
                             int _smem_desc_lo_3 = (((smem_b_addr) >> 4) & 0x7FFF) + (mma_stage * 2 + 1) * 256;
+#else
+                            int _smem_desc_lo_2 = (((smem_a_addr) >> 4) & 0x3FFF) + (mma_stage * 2 + 1) * 512;
+                            int _smem_desc_lo_3 = (((smem_b_addr) >> 4) & 0x3FFF) + (mma_stage * 2 + 1) * 256;
+#endif
                             asm volatile(
                     "{\n\t"
                     ".reg .pred p0, p1;\n\t"
@@ -461,8 +471,13 @@ kernel_cake_tinygemm2_tcgen05_8e89c0a937878adae26b(const __grid_constant__ CUten
                     if (s0m_5_1 < n_groups_m) {
                         mbarrier_wait(tma_full_addr + (mma_stage) * 8, _phase_tma_full);
                         asm volatile("tcgen05.fence::after_thread_sync;");
+#if __CUDA_ARCH__ == 1070
                         int _smem_desc_lo_4 = (((smem_a_addr) >> 4) & 0x7FFF) + (mma_stage * 2) * 512;
                         int _smem_desc_lo_5 = (((smem_b_addr) >> 4) & 0x7FFF) + (mma_stage * 2) * 256;
+#else
+                        int _smem_desc_lo_4 = (((smem_a_addr) >> 4) & 0x3FFF) + (mma_stage * 2) * 512;
+                        int _smem_desc_lo_5 = (((smem_b_addr) >> 4) & 0x3FFF) + (mma_stage * 2) * 256;
+#endif
                         asm volatile(
                     "{\n\t"
                     ".reg .pred p0, p1;\n\t"
@@ -498,8 +513,13 @@ kernel_cake_tinygemm2_tcgen05_8e89c0a937878adae26b(const __grid_constant__ CUten
                     "}\n"
                     :: "r"(_smem_desc_lo_4), "r"(_smem_desc_lo_5), "r"(tmem_acc), "r"(1) : "memory");
                         if (n_groups_m > s0m_5_1 + 1) {
+#if __CUDA_ARCH__ == 1070
                             int _smem_desc_lo_6 = (((smem_a_addr) >> 4) & 0x7FFF) + (mma_stage * 2 + 1) * 512;
                             int _smem_desc_lo_7 = (((smem_b_addr) >> 4) & 0x7FFF) + (mma_stage * 2 + 1) * 256;
+#else
+                            int _smem_desc_lo_6 = (((smem_a_addr) >> 4) & 0x3FFF) + (mma_stage * 2 + 1) * 512;
+                            int _smem_desc_lo_7 = (((smem_b_addr) >> 4) & 0x3FFF) + (mma_stage * 2 + 1) * 256;
+#endif
                             asm volatile(
                     "{\n\t"
                     ".reg .pred p0, p1;\n\t"
@@ -543,8 +563,13 @@ kernel_cake_tinygemm2_tcgen05_8e89c0a937878adae26b(const __grid_constant__ CUten
                     if (s0m_5_2 < n_groups_m) {
                         mbarrier_wait(tma_full_addr + (mma_stage) * 8, _phase_tma_full);
                         asm volatile("tcgen05.fence::after_thread_sync;");
+#if __CUDA_ARCH__ == 1070
                         int _smem_desc_lo_8 = (((smem_a_addr) >> 4) & 0x7FFF) + (mma_stage * 2) * 512;
                         int _smem_desc_lo_9 = (((smem_b_addr) >> 4) & 0x7FFF) + (mma_stage * 2) * 256;
+#else
+                        int _smem_desc_lo_8 = (((smem_a_addr) >> 4) & 0x3FFF) + (mma_stage * 2) * 512;
+                        int _smem_desc_lo_9 = (((smem_b_addr) >> 4) & 0x3FFF) + (mma_stage * 2) * 256;
+#endif
                         asm volatile(
                     "{\n\t"
                     ".reg .pred p0, p1;\n\t"
@@ -580,8 +605,13 @@ kernel_cake_tinygemm2_tcgen05_8e89c0a937878adae26b(const __grid_constant__ CUten
                     "}\n"
                     :: "r"(_smem_desc_lo_8), "r"(_smem_desc_lo_9), "r"(tmem_acc), "r"(1) : "memory");
                         if (n_groups_m > s0m_5_2 + 1) {
+#if __CUDA_ARCH__ == 1070
                             int _smem_desc_lo_10 = (((smem_a_addr) >> 4) & 0x7FFF) + (mma_stage * 2 + 1) * 512;
                             int _smem_desc_lo_11 = (((smem_b_addr) >> 4) & 0x7FFF) + (mma_stage * 2 + 1) * 256;
+#else
+                            int _smem_desc_lo_10 = (((smem_a_addr) >> 4) & 0x3FFF) + (mma_stage * 2 + 1) * 512;
+                            int _smem_desc_lo_11 = (((smem_b_addr) >> 4) & 0x3FFF) + (mma_stage * 2 + 1) * 256;
+#endif
                             asm volatile(
                     "{\n\t"
                     ".reg .pred p0, p1;\n\t"
@@ -625,8 +655,13 @@ kernel_cake_tinygemm2_tcgen05_8e89c0a937878adae26b(const __grid_constant__ CUten
                     if (s0m_5_3 < n_groups_m) {
                         mbarrier_wait(tma_full_addr + (mma_stage) * 8, _phase_tma_full);
                         asm volatile("tcgen05.fence::after_thread_sync;");
+#if __CUDA_ARCH__ == 1070
                         int _smem_desc_lo_12 = (((smem_a_addr) >> 4) & 0x7FFF) + (mma_stage * 2) * 512;
                         int _smem_desc_lo_13 = (((smem_b_addr) >> 4) & 0x7FFF) + (mma_stage * 2) * 256;
+#else
+                        int _smem_desc_lo_12 = (((smem_a_addr) >> 4) & 0x3FFF) + (mma_stage * 2) * 512;
+                        int _smem_desc_lo_13 = (((smem_b_addr) >> 4) & 0x3FFF) + (mma_stage * 2) * 256;
+#endif
                         asm volatile(
                     "{\n\t"
                     ".reg .pred p0, p1;\n\t"
@@ -662,8 +697,13 @@ kernel_cake_tinygemm2_tcgen05_8e89c0a937878adae26b(const __grid_constant__ CUten
                     "}\n"
                     :: "r"(_smem_desc_lo_12), "r"(_smem_desc_lo_13), "r"(tmem_acc), "r"(1) : "memory");
                         if (n_groups_m > s0m_5_3 + 1) {
+#if __CUDA_ARCH__ == 1070
                             int _smem_desc_lo_14 = (((smem_a_addr) >> 4) & 0x7FFF) + (mma_stage * 2 + 1) * 512;
                             int _smem_desc_lo_15 = (((smem_b_addr) >> 4) & 0x7FFF) + (mma_stage * 2 + 1) * 256;
+#else
+                            int _smem_desc_lo_14 = (((smem_a_addr) >> 4) & 0x3FFF) + (mma_stage * 2 + 1) * 512;
+                            int _smem_desc_lo_15 = (((smem_b_addr) >> 4) & 0x3FFF) + (mma_stage * 2 + 1) * 256;
+#endif
                             asm volatile(
                     "{\n\t"
                     ".reg .pred p0, p1;\n\t"
@@ -737,6 +777,7 @@ kernel_cake_tinygemm2_tcgen05_8e89c0a937878adae26b(const __grid_constant__ CUten
             int col_half = lane / 16;
             int bm0_1_0 = m0_e + epi_tid % 16;
             int _min_0_2 = ((bm0_1_0) < (M - 1) ? (bm0_1_0) : (M - 1));
+            asm volatile("griddepcontrol.wait;" ::: "memory");
             float bv0_1_0 = bias[_min_0_2];
             unsigned int _phase_mma_epi_full_0 = 0;
             mbarrier_wait(mma_epi_full_addr, _phase_mma_epi_full_0);

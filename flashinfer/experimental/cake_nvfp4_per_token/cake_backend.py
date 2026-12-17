@@ -66,7 +66,7 @@ import math
 import torch
 import tvm_ffi
 
-from ...utils import get_compute_capability, get_device_sm_count
+from ...utils import _get_stream_cache_buf, get_compute_capability, get_device_sm_count
 from .cake_jit import (
     ARG_PLANS,
     KERNELS,
@@ -295,6 +295,16 @@ QUANT_ALONE_CLUSTER_SPLIT: dict[str, dict[int, tuple[tuple[int, int, int], ...]]
         28672: ((1, 8, 8), (130, 130, 4)),
     },
 }
+# The quantizer alone, row-strided bf16 rows (M >= 2, row stride != K): per architecture and
+# row width, the token-count ranges ``(low, high, fold)`` that keep one CTA per padded row
+# with the entry read instead of the plan of their contiguous copy, at the SM counts of
+# :data:`MEASURED_SM_COUNT` (paired timings of the row-strided view: at 32 tokens the split
+# ties one CTA per row on GB300, as the contiguous folded rows do above 17 tokens).
+STRIDED_ALONE_ONE_CTA: dict[str, dict[int, tuple[tuple[int, int, bool], ...]]] = {
+    "sm_103a": {
+        8192: ((18, 32, False),),
+    },
+}
 # 16-byte chunks of the last scale tile's padding one padding-cluster CTA zeroes.
 CLUSTER_SPLIT_PAD_CHUNKS = 1024
 # The quantizer alone (the quantize + GEMM chain keeps one CTA per padded row): per
@@ -476,6 +486,22 @@ def quant_alone_cluster_split(
     return quant_cluster_split(m, k, is_bf16, fold, arch)
 
 
+def strided_alone_one_cta(
+    m: int, k: int, is_bf16: bool, fold: bool, arch: str, sm_count: int
+) -> bool:
+    """True when the quantizer alone runs a row-strided bf16 view of ``(M, K)`` on ``arch``
+    one CTA per padded row with the entry read: ``M`` in a range of
+    :data:`STRIDED_ALONE_ONE_CTA` for ``K`` and the fold, at the measured SM count."""
+    return (
+        is_bf16
+        and MEASURED_SM_COUNT.get(arch) == int(sm_count)
+        and any(
+            low <= int(m) <= high and bool(fold) == folded
+            for low, high, folded in STRIDED_ALONE_ONE_CTA.get(arch, {}).get(int(k), ())
+        )
+    )
+
+
 def quant_alone_pad_chunked(
     m: int, k: int, is_bf16: bool, k_static: Optional[int], arch: str, sm_count: int
 ) -> bool:
@@ -537,8 +563,9 @@ def quant_plan(
     static-K instance for contiguous row sets of fewer than :data:`STATIC_M_LIMIT` tokens
     at a row width in :data:`STATIC_K`, one CTA per padded row (the CTAs past ``M`` zero
     the padding rows of the scale tiles).  ``x_row_stride`` (elements; ``None`` =
-    contiguous) decides between the static-K and the runtime-geometry instance, and
-    row-strided rows run one CTA per padded row with the entry out_scale read;
+    contiguous) decides between the static-K and the runtime-geometry instance; the
+    quantizer alone plans row-strided rows like their contiguous copy, and the chain's
+    quantizer runs them one CTA per padded row;
     ``alone`` selects the cluster split of the quantizer alone
     (:func:`quant_alone_cluster_split`) instead of the chain's (:func:`chain_cluster_split`,
     of the chain GEMM's weight rows ``n`` when given).
@@ -562,15 +589,20 @@ def quant_plan(
     k_static = static_k_for(k, m, x_row_stride)
     pm, cols = padded_rows(m), padded_sf_cols(k)
     grid = pm
-    # The bindings of the cluster-split, pad-chunked and ``_ru`` programs require
-    # contiguous rows: row-strided activations run one CTA per padded row.
+    # Every runtime-geometry binding takes ``x`` through its row stride (the entry
+    # functions keep rows on 32-byte boundaries).  Row-strided rows of the quantizer
+    # alone keep the cluster split, the pad-chunked program and the late out_scale read
+    # of their contiguous copy, except the rows of STRIDED_ALONE_ONE_CTA; those and the
+    # chain's quantizer run them one CTA per padded row with the entry read.
     contiguous = m == 1 or x_row_stride is None or x_row_stride == k
-    if not contiguous:
-        split = 1
-    elif alone:
+    if alone and not contiguous:
+        alone = not strided_alone_one_cta(m, k, is_bf16, fold, arch, sm_count)
+    if alone:
         split = quant_alone_cluster_split(m, k, is_bf16, fold, arch, sm_count)
-    else:
+    elif contiguous:
         split = chain_cluster_split(m, k, is_bf16, fold, arch, sm_count, n)
+    else:
+        split = 1
     if split > 1:
         share = (k // SF_VEC + split - 1) // split * SF_VEC
         threads, min_blocks = cta_config(share, m)
@@ -582,7 +614,6 @@ def quant_plan(
     pad_chunked = (
         alone
         and split == 1
-        and contiguous
         and threads == 512
         and quant_alone_pad_chunked(m, k, is_bf16, k_static, arch, sm_count)
     )
@@ -600,7 +631,7 @@ def quant_plan(
             arch,
             sm_count,
         )
-        if alone and split == 1 and not pad_chunked and contiguous
+        if alone and split == 1 and not pad_chunked
         else "entry"
     )
     plan = QuantizePlan(
@@ -2195,8 +2226,8 @@ def _quant_prepared(
     m: int, k: int, is_bf16: bool, fold: bool, device_index: int, x_row_stride: int
 ) -> tuple[QuantizePlan, Callable[..., Any], tuple[tuple[str, str], ...]]:
     """Plan, loaded FFI entry and argument plan of the quantizer launch of one shape on one device
-    (``x_row_stride`` selects the static-K or the runtime-geometry instance and keeps
-    row-strided rows on one CTA per padded row with the entry out_scale read)."""
+    (``x_row_stride`` selects the static-K or the runtime-geometry instance; row-strided
+    rows keep the plan of their contiguous copy)."""
     device = torch.device("cuda", device_index)
     arch = _device_arch(device)
     plan = quant_plan(
@@ -2306,29 +2337,35 @@ def _flat_u8_scales(sf: torch.Tensor, name: str, rows: int, cols: int) -> torch.
     return sf.reshape(-1)
 
 
-_STREAM_K_WORKSPACE: dict[int, torch.Tensor] = {}
-_STREAM_K_FLAGS: dict[tuple[int, int], torch.Tensor] = {}
-
-
 def _stream_k_workspace(
     device: torch.device, floats: int, flags: int, slices: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Per-device FP32 partial workspace and per-(device, slice count) slot flags of the
-    stream-K tail, grown on demand (never shrunk) and shared by the device's stream-K
-    launches, which the stream orders.  The flags are free-running per-launch generations
-    (every word of a tail tile advances once per launch in which the tile exists, so all
-    words of a tile share one history for a fixed slice count); grown arrays restart from
-    zero.  No per-launch initialisation and nothing is reset."""
-    index = _device_index(device)
-    ws = _STREAM_K_WORKSPACE.get(index)
-    if ws is None or ws.numel() < max(floats, 1):
-        ws = torch.empty(max(floats, 1), dtype=torch.float32, device=device)
-        _STREAM_K_WORKSPACE[index] = ws
-    fl = _STREAM_K_FLAGS.get((index, slices))
-    if fl is None or fl.numel() < max(flags, 1):
-        fl = torch.zeros(max(flags, 1), dtype=torch.uint32, device=device)
-        _STREAM_K_FLAGS[(index, slices)] = fl
-    return ws, fl
+    """FP32 partial workspace and per-slice-count slot flags of the stream-K tail.
+
+    Eager launches take them from the current CUDA stream of ``device``
+    (:func:`_get_stream_cache_buf`), grown on demand (never shrunk): launches on one
+    stream are ordered, so its stream-K launches share them; launches on different
+    streams get their own.  The flags are free-running per-launch generations (every
+    word of a tail tile advances once per launch in which the tile exists, so all words
+    of a tile share one history for a fixed slice count); grown arrays restart from zero.
+    No per-launch initialisation and nothing is reset.
+
+    Under CUDA Graph capture each launch gets its own scratch from the graph's memory
+    pool, with the zero fill of its flags recorded in the same graph ahead of the GEMM.
+    Every replay therefore starts from zeroed flags, whatever other graphs or eager
+    launches ran before it, and graphs that do not share a memory pool may replay
+    concurrently.  The zero fill adds one small kernel to each captured stream-K launch."""
+    if torch.cuda.is_current_stream_capturing():
+        return (
+            torch.empty(max(floats, 1), dtype=torch.float32, device=device),
+            torch.zeros(max(flags, 1), dtype=torch.uint32, device=device),
+        )
+    device = torch.device("cuda", _device_index(device))
+    ws = _get_stream_cache_buf("cake_nvfp4_sk_partials", 4 * max(floats, 1), device)
+    fl = _get_stream_cache_buf(
+        f"cake_nvfp4_sk_flags_{slices}", 4 * max(flags, 1), device, zero_init=True
+    )
+    return ws.view(torch.float32), fl.view(torch.uint32)
 
 
 def prepare_mm_fp4_per_token(
@@ -2349,7 +2386,12 @@ def prepare_mm_fp4_per_token(
     ``alpha [M]`` the FP32 per-token scale and ``out [M, N]`` a contiguous bf16 /
     fp16 tensor.  ``tactic`` overrides :func:`default_tactic`; without it the GEMM runs the
     program of :func:`gemm_alone_tactic` on the cells of :data:`GEMM_ALONE_EP_RULES`.  The
-    JIT module is built and loaded here, so prepare outside CUDA Graph capture."""
+    JIT module is built and loaded here, so prepare outside CUDA Graph capture.  A
+    stream-K binding holds the stream-K scratch of the stream current at prepare time
+    (:func:`_stream_k_workspace`), shared with the other stream-K bindings and eager
+    launches prepared on that stream: their launches must not run concurrently.  The
+    first prepare on a stream enqueues the zero fill of its flags there, so a launch on
+    another stream must first wait for the prepare stream (``wait_stream``)."""
     if a_fp4.dim() != 2 or a_fp4.dtype != torch.uint8 or not a_fp4.is_contiguous():
         raise ValueError("a_fp4 must be a contiguous uint8 [M, K/2] tensor")
     if b_fp4.dim() != 2 or b_fp4.dtype != torch.uint8 or not b_fp4.is_contiguous():

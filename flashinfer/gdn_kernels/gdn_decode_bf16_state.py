@@ -49,6 +49,8 @@ from cutlass.cute.runtime import from_dlpack
 
 from .device_target import gdn_compile_options, gdn_device_target, target_arch
 from .dtype_compat import as_bf16
+from . import _softplus
+from ._softplus import softplus_fp32
 from ..jit.cute_dsl_core import build_and_load_cute_dsl_kernel
 from .cute_dsl_cache_naming import make_kernel_name
 
@@ -401,21 +403,8 @@ def gdn_decode_bf16state_mtp_ilp4_kernel(
                         r_a_pre = cutlass.Float32(a[i_n, i_t_pre, i_hv])
                         r_b_pre = cutlass.Float32(b[i_n, i_t_pre, i_hv])
                         x_pre = r_a_pre + r_dt_bias
-                        beta_x_pre = softplus_beta * x_pre
-                        exp_beta_x_pre = cute.exp(beta_x_pre, fastmath=True)
-                        softplus_val_pre = (
-                            cutlass.Float32(1.0) / softplus_beta
-                        ) * cute.log(
-                            cutlass.Float32(1.0) + exp_beta_x_pre, fastmath=True
-                        )
-                        use_softplus_pre = (
-                            cutlass.Float32(1.0)
-                            if beta_x_pre <= softplus_threshold
-                            else cutlass.Float32(0.0)
-                        )
-                        softplus_x_pre = (
-                            use_softplus_pre * softplus_val_pre
-                            + (cutlass.Float32(1.0) - use_softplus_pre) * x_pre
+                        softplus_x_pre = softplus_fp32(
+                            x_pre, softplus_beta, softplus_threshold
                         )
                         r_g_value_pre = (
                             -cute.exp(r_A_log, fastmath=True) * softplus_x_pre
@@ -511,21 +500,8 @@ def gdn_decode_bf16state_mtp_ilp4_kernel(
                         r_a_val = cutlass.Float32(a[i_n, i_t, i_hv])
                         r_b_val = cutlass.Float32(b[i_n, i_t, i_hv])
                         x_val = r_a_val + r_dt_bias
-                        beta_x_val = softplus_beta * x_val
-                        exp_beta_x_val = cute.exp(beta_x_val, fastmath=True)
-                        softplus_val_v = (
-                            cutlass.Float32(1.0) / softplus_beta
-                        ) * cute.log(
-                            cutlass.Float32(1.0) + exp_beta_x_val, fastmath=True
-                        )
-                        use_softplus_v = (
-                            cutlass.Float32(1.0)
-                            if beta_x_val <= softplus_threshold
-                            else cutlass.Float32(0.0)
-                        )
-                        softplus_x_v = (
-                            use_softplus_v * softplus_val_v
-                            + (cutlass.Float32(1.0) - use_softplus_v) * x_val
+                        softplus_x_v = softplus_fp32(
+                            x_val, softplus_beta, softplus_threshold
                         )
                         r_g_value_v = -cute.exp(r_A_log, fastmath=True) * softplus_x_v
                         r_beta = cutlass.Float32(1.0) / (
@@ -570,19 +546,8 @@ def gdn_decode_bf16state_mtp_ilp4_kernel(
                     r_a_val = cutlass.Float32(a[i_n, i_t, i_hv])
                     r_b_val = cutlass.Float32(b[i_n, i_t, i_hv])
                     x_val = r_a_val + r_dt_bias
-                    beta_x_val = softplus_beta * x_val
-                    exp_beta_x_val = cute.exp(beta_x_val, fastmath=True)
-                    softplus_val_v = (cutlass.Float32(1.0) / softplus_beta) * cute.log(
-                        cutlass.Float32(1.0) + exp_beta_x_val, fastmath=True
-                    )
-                    use_softplus_v = (
-                        cutlass.Float32(1.0)
-                        if beta_x_val <= softplus_threshold
-                        else cutlass.Float32(0.0)
-                    )
-                    softplus_x_v = (
-                        use_softplus_v * softplus_val_v
-                        + (cutlass.Float32(1.0) - use_softplus_v) * x_val
+                    softplus_x_v = softplus_fp32(
+                        x_val, softplus_beta, softplus_threshold
                     )
                     r_g_value_v = -cute.exp(r_A_log, fastmath=True) * softplus_x_v
                     r_beta = cutlass.Float32(1.0) / (
@@ -933,7 +898,7 @@ def gdn_wide_vec_kernel(
     ssm_state_indices: cute.Tensor,  # [B, T] int32 - per-token pool slots (FLA-style); dummy when per_token_pool_scatter=False
     softplus_beta: cutlass.Constexpr[float],
     softplus_threshold: cutlass.Constexpr[float],
-    scale: cutlass.Constexpr[float],
+    scale: cutlass.Float32,
     HV: cutlass.Constexpr[int],
     T: cutlass.Constexpr[int],
     cache_steps: cutlass.Constexpr[int],
@@ -1229,20 +1194,7 @@ def gdn_wide_vec_kernel(
                 r_a_pre = cutlass.Float32(a[i_n, i_t_pre, i_hv])
                 r_b_pre = cutlass.Float32(b_gate[i_n, i_t_pre, i_hv])
                 x_pre = r_a_pre + r_dt_bias
-                beta_x_pre = softplus_beta * x_pre
-                exp_beta_x_pre = cute.exp(beta_x_pre, fastmath=True)
-                softplus_val_pre = (cutlass.Float32(1.0) / softplus_beta) * cute.log(
-                    cutlass.Float32(1.0) + exp_beta_x_pre, fastmath=True
-                )
-                use_softplus_pre = (
-                    cutlass.Float32(1.0)
-                    if beta_x_pre <= softplus_threshold
-                    else cutlass.Float32(0.0)
-                )
-                softplus_x_pre = (
-                    use_softplus_pre * softplus_val_pre
-                    + (cutlass.Float32(1.0) - use_softplus_pre) * x_pre
-                )
+                softplus_x_pre = softplus_fp32(x_pre, softplus_beta, softplus_threshold)
                 r_g_pre = cute.exp(
                     -cute.exp(r_A_log, fastmath=True) * softplus_x_pre, fastmath=True
                 )
@@ -2012,7 +1964,7 @@ def gdn_wide_vec_kernel_t1(
     h0_out_indices: cute.Tensor,
     softplus_beta: cutlass.Constexpr[float],
     softplus_threshold: cutlass.Constexpr[float],
-    scale: cutlass.Constexpr[float],
+    scale: cutlass.Float32,
     HV: cutlass.Constexpr[int],
     T: cutlass.Constexpr[int],
     cache_steps: cutlass.Constexpr[int],
@@ -2195,20 +2147,7 @@ def gdn_wide_vec_kernel_t1(
                 r_a_pre = cutlass.Float32(a[i_n, i_t_pre, i_hv])
                 r_b_pre = cutlass.Float32(b_gate[i_n, i_t_pre, i_hv])
                 x_pre = r_a_pre + r_dt_bias
-                beta_x_pre = softplus_beta * x_pre
-                exp_beta_x_pre = cute.exp(beta_x_pre, fastmath=True)
-                softplus_val_pre = (cutlass.Float32(1.0) / softplus_beta) * cute.log(
-                    cutlass.Float32(1.0) + exp_beta_x_pre, fastmath=True
-                )
-                use_softplus_pre = (
-                    cutlass.Float32(1.0)
-                    if beta_x_pre <= softplus_threshold
-                    else cutlass.Float32(0.0)
-                )
-                softplus_x_pre = (
-                    use_softplus_pre * softplus_val_pre
-                    + (cutlass.Float32(1.0) - use_softplus_pre) * x_pre
-                )
+                softplus_x_pre = softplus_fp32(x_pre, softplus_beta, softplus_threshold)
                 r_g_pre = cute.exp(
                     -cute.exp(r_A_log, fastmath=True) * softplus_x_pre, fastmath=True
                 )
@@ -2607,7 +2546,7 @@ def _run_wide_vec(
     ssm_state_indices: cute.Tensor,
     softplus_beta: cutlass.Constexpr[float],
     softplus_threshold: cutlass.Constexpr[float],
-    scale: cutlass.Constexpr[float],
+    scale: cutlass.Float32,
     HV: cutlass.Constexpr[int],
     T: cutlass.Constexpr[int],
     cache_steps: cutlass.Constexpr[int],
@@ -2703,7 +2642,7 @@ def _run_wide_vec_t1(
     h0_out_indices: cute.Tensor,
     softplus_beta: cutlass.Constexpr[float],
     softplus_threshold: cutlass.Constexpr[float],
-    scale: cutlass.Constexpr[float],
+    scale: cutlass.Float32,
     HV: cutlass.Constexpr[int],
     T: cutlass.Constexpr[int],
     cache_steps: cutlass.Constexpr[int],
@@ -3244,7 +3183,6 @@ def gated_delta_rule_mtp_wide_vec(
         effective_disable_final,
         cache_intermediate_states,
         use_qk_l2norm_in_kernel,
-        scale,
         softplus_beta,
         softplus_threshold,
         use_packed_fma,
@@ -3350,7 +3288,7 @@ def gated_delta_rule_mtp_wide_vec(
                     per_token_pool_scatter_flat,
                     stream,
                 ),
-                extra_key_files=(__file__,),
+                extra_key_files=(__file__, _softplus.__file__),
             ),
             # Per-B default tensors (B-dependent shapes; can't be shared
             # across batch sizes — see #L bug at cache_key without B).
@@ -3404,6 +3342,7 @@ def gated_delta_rule_mtp_wide_vec(
         output_state_indices,
         accepted_steps_arg,
         ssm_state_indices_arg,
+        scale,
         stream,
     )
     return output
@@ -3534,7 +3473,6 @@ def gated_delta_rule_t1_wide_vec(
         effective_disable_final,
         cache_intermediate_states,
         use_qk_l2norm_in_kernel,
-        scale,
         softplus_beta,
         softplus_threshold,
         use_packed_fma,
@@ -3615,7 +3553,7 @@ def gated_delta_rule_t1_wide_vec(
                     same_pool,
                     stream,
                 ),
-                extra_key_files=(__file__,),
+                extra_key_files=(__file__, _softplus.__file__),
             ),
             # Per-B default tensors (B-dependent shapes — see batch-dynamic
             # correctness note in gated_delta_rule_mtp_wide_vec).
@@ -3655,6 +3593,7 @@ def gated_delta_rule_t1_wide_vec(
         output,
         initial_state_indices,
         output_state_indices,
+        scale,
         stream,
     )
     return output
@@ -4018,7 +3957,7 @@ def gated_delta_rule_mtp(
                     per_token_pool_scatter_flat,
                     stream,
                 ),
-                extra_key_files=(__file__,),
+                extra_key_files=(__file__, _softplus.__file__),
             ),
             # Per-B default tensors (B-dependent shapes — see batch-dynamic
             # correctness note in gated_delta_rule_mtp_wide_vec).

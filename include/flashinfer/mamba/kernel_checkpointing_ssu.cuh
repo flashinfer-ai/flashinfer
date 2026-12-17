@@ -227,8 +227,9 @@ __device__ __forceinline__ void exchange_ntile_state_store_global(
   for (int p = 0; p < PAIRS_PER_PASS; ++p) {
     int const i = p * 2;
     // xor mask = 1 swaps neighbor lanes: lane 0 <-> lane 1, lane 2 <-> lane 3, ...
-    uint32_t const peer_p0 = __shfl_xor_sync(constants::MASK_ALL_LANES, my_packed[0][p], 1);
-    uint32_t const peer_p1 = __shfl_xor_sync(constants::MASK_ALL_LANES, my_packed[1][p], 1);
+    // Even lanes transmit pass1 to odd peers; odd lanes transmit pass0 to even peers.
+    uint32_t const selected = (lane & 1) ? my_packed[0][p] : my_packed[1][p];
+    uint32_t const peer = __shfl_xor_sync(constants::MASK_ALL_LANES, selected, 1);
 
     int const row = get<0>(id_part(i));
     int const col_p0 = get<1>(id_part(i)) + n_base_p0;
@@ -239,12 +240,12 @@ __device__ __forceinline__ void exchange_ntile_state_store_global(
     if ((lane & 1) == 0) {
       // Even lane: store PASS n0 — my (lower col) in low, peer in high.
       combined = static_cast<uint64_t>(my_packed[0][p]) |
-                 (static_cast<uint64_t>(peer_p0) << constants::num_bits_uint32);
+                 (static_cast<uint64_t>(peer) << constants::num_bits_uint32);
       gmem_off = row * DSTATE + col_p0;
     } else {
       // Odd lane: store PASS n1 — peer (lower col) in low, my in high.
       // STG addr = gmem[row*DSTATE + (peer's col base)] = col_p1 - 2.
-      combined = static_cast<uint64_t>(peer_p1) |
+      combined = static_cast<uint64_t>(peer) |
                  (static_cast<uint64_t>(my_packed[1][p]) << constants::num_bits_uint32);
       gmem_off = row * DSTATE + (col_p1 - 2);
     }
@@ -1331,11 +1332,12 @@ __global__ void checkpointing_ssu_kernel(CheckpointingSsuParams params) {
 
   // ── Ring head (oldest live cache row) ──
   auto const* __restrict__ ring_start_ptr = reinterpret_cast<int32_t const*>(params.ring_start);
-  int const ring_start = __ldg(&ring_start_ptr[cache_slot]);
+  int const ring_start =
+      __ldg(&ring_start_ptr[tracker_offset(cache_slot, params.ring_start_stride)]);
 
   // ── prev_num_accepted_tokens ──
   auto const* __restrict__ prev_ptr = reinterpret_cast<int32_t const*>(params.prev_num_accepted);
-  int const prev_k = prev_ptr[cache_slot];
+  int const prev_k = prev_ptr[tracker_offset(cache_slot, params.prev_num_accepted_stride)];
 
   // ── Varlen vs non-varlen prologue.  See checkpointing_ssu_kernel_8bit for
   // the rationale: `seq_len` flows downstream as a constexpr-foldable
@@ -1372,6 +1374,13 @@ __global__ void checkpointing_ssu_kernel(CheckpointingSsuParams params) {
   int64_t const dt_seq_base = outer * params.dt_stride_seq + head;
   int64_t const z_seq_base = outer * params.z_stride_seq;
   int64_t const out_seq_base = outer * params.out_stride_seq;
+
+  // ── Draft tree (TREE_MASK, JIT-stamped): each lane holds the ancestor mask of
+  // new row `lane`; the cumAdt scan and the CB_scaled mask follow it. ──
+  uint32_t tree_mask_row = 0;
+  if constexpr (TREE_MASK) {
+    tree_mask_row = load_tree_mask_row<NPREDICTED>(params, seq, lane, seq_len);
+  }
 
   // ── Per-CTA implicit checkpoint criterion (ring semantics) ──
   // When the new tokens would overflow the logical window we must checkpoint:
@@ -1416,16 +1425,16 @@ __global__ void checkpointing_ssu_kernel(CheckpointingSsuParams params) {
   // pressure leak from the unused path.
   if constexpr (ENABLE_PDL) {
     load_pre_pdl_wait_data<input_t, dt_t, state_t, NPREDICTED, MAX_WINDOW, DIM, D_PER_CTA, DSTATE,
-                           NUM_WARPS>(smem, params, lane, warp, d_tile, head, group_idx, cache_slot,
-                                      ring_start, A_val, dt_bias_val, dt_seq_base, z_seq_base,
-                                      seq_len);
-    cudaGridDependencySynchronize();
+                           NUM_WARPS, TREE_MASK>(smem, params, lane, warp, d_tile, head, group_idx,
+                                                 cache_slot, ring_start, prev_k, A_val, dt_bias_val,
+                                                 dt_seq_base, z_seq_base, seq_len, tree_mask_row);
+    gdc_wait();
     load_post_pdl_wait_data<input_t, NPREDICTED, DIM, D_PER_CTA, DSTATE>(
         smem, params, lane, warp, d_tile, head, group_idx, outer, seq_len);
   } else {
-    load_data<input_t, dt_t, state_t, NPREDICTED, MAX_WINDOW, DIM, D_PER_CTA, DSTATE, NUM_WARPS>(
-        smem, params, lane, warp, d_tile, head, group_idx, cache_slot, ring_start, A_val,
-        dt_bias_val, outer, seq_len);
+    load_data<input_t, dt_t, state_t, NPREDICTED, MAX_WINDOW, DIM, D_PER_CTA, DSTATE, NUM_WARPS,
+              TREE_MASK>(smem, params, lane, warp, d_tile, head, group_idx, cache_slot, ring_start,
+                         prev_k, A_val, dt_bias_val, outer, seq_len, tree_mask_row);
   }
 
   // old_B writeback hoisted ahead of Phase 1.  Source (smem.B) is consumed
@@ -1446,7 +1455,8 @@ __global__ void checkpointing_ssu_kernel(CheckpointingSsuParams params) {
   // buffer.  In the checkpoint path, warps 2,3 stay idle here and pick up
   // work below in `ssu_checkpoint`'s replay matmul.
   if (warp < 2) {
-    compute_CB_scaled_2warp<input_t, NPREDICTED, DSTATE>(smem, warp, lane, seq_len);
+    compute_CB_scaled_2warp<input_t, NPREDICTED, DSTATE, TREE_MASK>(smem, warp, lane, seq_len,
+                                                                    tree_mask_row);
   } else if (!must_checkpoint) {
     compute_CB_old_2warp<input_t, NPREDICTED, MAX_WINDOW, DSTATE>(smem, warp, lane, prev_k,
                                                                   seq_len);
@@ -1489,7 +1499,7 @@ __global__ void checkpointing_ssu_kernel(CheckpointingSsuParams params) {
   // below target tensors that only the next SSU step reads, not the
   // immediate downstream kernel, so we can signal before issuing them.
   if constexpr (ENABLE_PDL) {
-    cudaTriggerProgrammaticLaunchCompletion();
+    gdc_launch_dependents();
   }
 
   // ── Phase 3: Store to global memory ──

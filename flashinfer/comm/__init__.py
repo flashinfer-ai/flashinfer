@@ -19,6 +19,11 @@ from .cake_fp4_allreduce import (
 )
 from .dlpack_utils import pack_strided_memory
 from .mapping import Mapping
+from .rdma_moe_alltoall import (
+    RdmaDispatchLayout as RdmaDispatchLayout,
+    RdmaMoeAlltoAll as RdmaMoeAlltoAll,
+    RdmaMoeAlltoAllConfig as RdmaMoeAlltoAllConfig,
+)
 from .trtllm_ar import AllReduceFusionOp as AllReduceFusionOp
 from .trtllm_ar import AllReduceFusionPattern as AllReduceFusionPattern
 from .trtllm_ar import AllReduceStrategyConfig as AllReduceStrategyConfig
@@ -91,6 +96,8 @@ from .pcie_ipc_topology import (
     resolve_pcie_ipc_profile as resolve_pcie_ipc_profile,
 )
 from .ulysses import UlyssesCommunicator as UlyssesCommunicator
+from .ulysses import UlyssesQKV as UlyssesQKV
+from .ulysses import UlyssesQKVWorkspace as UlyssesQKVWorkspace
 from .ulysses import UlyssesWorkspace as UlyssesWorkspace
 from .ulysses import dispose_ulysses_a2a as dispose_ulysses_a2a
 from .ulysses import init_ulysses_a2a as init_ulysses_a2a
@@ -101,6 +108,7 @@ from .ulysses_head_chunk import (
 from .ulysses_head_chunk import (
     pack_ulysses_qkv_head_chunk as pack_ulysses_qkv_head_chunk,
 )
+
 from .ulysses_topology import ULYSSES_BACKENDS as ULYSSES_BACKENDS
 from .ulysses_topology import UlyssesBackendDecision as UlyssesBackendDecision
 from .ulysses_topology import UlyssesBackendError as UlyssesBackendError
@@ -121,6 +129,9 @@ from .trtllm_mnnvl_ar import (
     MNNVLAllReduceFusionWorkspace as MNNVLAllReduceFusionWorkspace,
 )
 from .allreduce import TRTLLMAllReduceFusionWorkspace as TRTLLMAllReduceFusionWorkspace
+from .allreduce import (
+    SpecializedAllReduceFusionWorkspace as SpecializedAllReduceFusionWorkspace,
+)
 from .allreduce import allreduce_fusion as allreduce_fusion
 from .allreduce import (
     create_allreduce_fusion_workspace as create_allreduce_fusion_workspace,

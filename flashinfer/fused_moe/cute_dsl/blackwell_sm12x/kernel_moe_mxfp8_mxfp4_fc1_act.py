@@ -588,6 +588,8 @@ def mma(
                         [tCrG[None, None, k_block], tCrSFG_frg[None, None, k_block, 0]],
                         acc_g,
                     )
+                # Generic-proxy reads of the stage before its TMA (async-proxy) refill.
+                cute.arch.fence_proxy("async.shared", space="cta")
                 cute.arch.mbarrier_arrive(a_empty + s)
                 cute.arch.mbarrier_arrive(b_empty + s)
                 if cutlass.const_expr(s == ab_stages - 1):
@@ -715,6 +717,8 @@ def mma_swap(
                         ],
                         acc_g,
                     )
+                # Generic-proxy reads of the stage before its TMA (async-proxy) refill.
+                cute.arch.fence_proxy("async.shared", space="cta")
                 cute.arch.mbarrier_arrive(a_empty + s)
                 cute.arch.mbarrier_arrive(b_empty + s)
                 if cutlass.const_expr(s == ab_stages - 1):
@@ -778,8 +782,9 @@ class CuteDslSm120MoeMxfp8Mxfp4Fc1Act:
         gW = cute.make_tensor(
             gB_e.iterator, cute.make_layout((N2, K, E), stride=(K, 1, N2 * K))
         )
-        m_padded_sf = cute.size(gSFA_u8, mode=[1])
         sf_dtype = cfg.load_sf.sf_dtype
+        # Size the packed scale extent in the TMA operand's element units.
+        m_padded_sf = cute.size(cute.recast_tensor(gSFA_u8, sf_dtype), mode=[1])
         swap = cfg.mma.swap_ab
         t_a, t_b = (gW, gA) if swap else (gA, gW)
         tok_ptr = cute.recast_ptr(gSFA_u8.iterator, dtype=sf_dtype)

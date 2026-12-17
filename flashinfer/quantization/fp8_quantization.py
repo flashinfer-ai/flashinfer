@@ -1,4 +1,5 @@
 import functools
+import os
 from types import SimpleNamespace
 from typing import Dict, Literal, Optional, Tuple
 
@@ -6,6 +7,7 @@ import torch
 import tvm_ffi
 
 from ..api_logging import flashinfer_api
+from ..cute_dsl.availability import is_cute_dsl_available
 from ..cutile import is_cuda_tile_available
 from ..trace.templates.quantize import (
     mxfp8_grouped_quantize_trace,
@@ -17,6 +19,10 @@ from ..jit.cake_grouped_mxfp8_quantize import (
     BULK_BF16 as _CAKE_GROUPED_MXFP8_BULK_BF16,
     BULK_F16 as _CAKE_GROUPED_MXFP8_BULK_F16,
     F16 as _CAKE_GROUPED_MXFP8_F16,
+    HEAD2048_BF16 as _CAKE_GROUPED_MXFP8_HEAD2048_BF16,
+    HEAD2048_F16 as _CAKE_GROUPED_MXFP8_HEAD2048_F16,
+    HEAD4096_BF16 as _CAKE_GROUPED_MXFP8_HEAD4096_BF16,
+    HEAD4096_F16 as _CAKE_GROUPED_MXFP8_HEAD4096_F16,
     TILED_BF16 as _CAKE_GROUPED_MXFP8_TILED_BF16,
     TILED_F16 as _CAKE_GROUPED_MXFP8_TILED_F16,
     TILED_K2048_BF16 as _CAKE_GROUPED_MXFP8_TILED_K2048_BF16,
@@ -28,6 +34,7 @@ from ..jit.cake_grouped_mxfp8_quantize import (
 )
 from ..jit.cake_program import CakeProgram
 from ..jit.fp8_quantization import gen_mxfp8_quantization_sm100_module
+from ..jit.quantization import gen_quantization_module
 from ..utils import (
     device_support_pdl,
     get_compute_capability,
@@ -35,6 +42,7 @@ from ..utils import (
     register_fake_op,
 )
 from ..tllm_enums import SfLayout
+from .kernels.cute_dsl import _ColdJITDuringCapture
 
 
 def _round_up(x: int, y: int) -> int:
@@ -69,10 +77,245 @@ def _to_masked_gemm_layout(
     return x_q.permute(1, 2, 0), sf
 
 
+@functools.cache
+def get_per_token_group_quant_8bit_cuda_module():
+    """Build and cache the native CUDA per-token-group quantization module."""
+    return gen_quantization_module().build_and_load()
+
+
+def _per_token_group_quant_8bit_cuda(
+    x: torch.Tensor,
+    group_size: int,
+    eps: float,
+    dst_dtype: torch.dtype,
+    column_major_scales: bool,
+    scale_tma_aligned: bool,
+    scale_ue8m0: bool,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Run the register-resident native CUDA backend."""
+    if group_size != 128:
+        raise ValueError(
+            "backend='cuda' currently requires group_size=128; "
+            "use backend='cutile' for other group sizes"
+        )
+    if x.dtype not in (torch.float16, torch.bfloat16):
+        raise TypeError(
+            f"backend='cuda' requires float16 or bfloat16 input; got {x.dtype}"
+        )
+    if not x.is_cuda:
+        raise ValueError("backend='cuda' requires a CUDA input tensor")
+    if not x.is_contiguous():
+        raise ValueError("backend='cuda' requires a contiguous input tensor")
+    if x.shape[-1] % group_size != 0:
+        raise ValueError(
+            f"the last dimension of x ({x.shape[-1]}) must be divisible by "
+            f"group_size ({group_size})"
+        )
+    if dst_dtype not in (torch.float8_e4m3fn, torch.float8_e5m2, torch.int8):
+        raise TypeError(
+            f"dst_dtype must be float8_e4m3fn, float8_e5m2, or int8; got {dst_dtype}"
+        )
+    if scale_tma_aligned or scale_ue8m0:
+        if not column_major_scales:
+            raise ValueError(
+                "scale_tma_aligned or scale_ue8m0 requires column_major_scales=True"
+            )
+
+    x_q = torch.empty_like(x, dtype=dst_dtype)
+    groups_per_row = x.shape[-1] // group_size
+
+    if column_major_scales:
+        if x.dim() != 2:
+            raise ValueError(
+                "column_major_scales is only supported for 2D inputs; "
+                f"got a {x.dim()}D input"
+            )
+        num_tokens = x.shape[0]
+        scale_stride = _round_up(num_tokens, 4) if scale_tma_aligned else num_tokens
+        x_s_storage = torch.empty(
+            (groups_per_row, scale_stride), device=x.device, dtype=torch.float32
+        )
+        x_s = x_s_storage[:, :num_tokens].t()
+    else:
+        scale_shape = x.shape[:-1] + (groups_per_row,)
+        x_s_storage = torch.empty(scale_shape, device=x.device, dtype=torch.float32)
+        x_s = x_s_storage
+        scale_stride = groups_per_row
+
+    if x.numel() == 0:
+        return x_q, x_s
+
+    get_per_token_group_quant_8bit_cuda_module().per_token_group_quant_8bit(
+        x,
+        x_q,
+        x_s_storage,
+        float(eps),
+        group_size,
+        groups_per_row,
+        scale_stride,
+        column_major_scales,
+        scale_ue8m0,
+    )
+    return x_q, x_s
+
+
+SPECIALIZED_KERNEL_DISABLE_ENV = "FLASHINFER_SPECIALIZED_KERNEL_DISABLE"
+# Deprecated alias, honored for one release; use the shared kill switch above.
+PER_TOKEN_GROUP_QUANT_CUTE_DSL_DISABLE_ENV = (
+    "FLASHINFER_DISABLE_PER_TOKEN_GROUP_QUANT_CUTE_DSL"
+)
+
+PER_TOKEN_GROUP_QUANT_BACKENDS = ("auto", "specialized", "cutile", "cuda")
+
+_ptgq_stats = {
+    "backend_dispatches": {"specialized": 0, "stock": 0},
+    "fallback_reasons": {},
+}
+
+
+def _reset_per_token_group_quant_stats() -> None:
+    global _ptgq_specialized_failed
+    _ptgq_stats["backend_dispatches"] = {"specialized": 0, "stock": 0}
+    _ptgq_stats["fallback_reasons"] = {}
+    _ptgq_specialized_failed = False
+
+
+def _ptgq_record_fallback(reason: str) -> None:
+    fr = _ptgq_stats["fallback_reasons"]
+    fr[reason] = fr.get(reason, 0) + 1
+
+
+def _ptgq_specialized_disabled() -> bool:
+    for env in (
+        SPECIALIZED_KERNEL_DISABLE_ENV,
+        PER_TOKEN_GROUP_QUANT_CUTE_DSL_DISABLE_ENV,
+    ):
+        if os.environ.get(env, "0") not in ("", "0"):
+            return True
+    return False
+
+
+# Process-level failure memo: set when the specialized kernel fails to JIT
+# or launch outside CUDA graph capture (a deterministic failure would
+# otherwise pay the compile attempt and log a traceback on every
+# ``backend="auto"`` call). Reset by _reset_per_token_group_quant_stats.
+_ptgq_specialized_failed = False
+
+
+@functools.lru_cache(maxsize=None)
+def _ptgq_sm90_device(device_index: int) -> bool:
+    """Cached per-device-index sm90 gate, tested first in the eligibility
+    check so ``backend="auto"`` callers on other architectures return after
+    one cached lookup instead of a ~µs capability query per call."""
+    return torch.cuda.get_device_capability(device_index)[0] == 9
+
+
+@functools.lru_cache(maxsize=None)
+def _ptgq_cute_dsl_runtime() -> bool:
+    """Cached probe for the optional ``nvidia-cutlass-dsl`` runtime (the
+    importability of a package does not change within a process)."""
+    try:
+        return is_cute_dsl_available()
+    except Exception:
+        # A broken optional package must demote auto to the stock route
+        # (reason runtime_unavailable), never escape past the fallback.
+        return False
+
+
+@functools.cache
+def _ptgq_specialized_dispatch_table() -> Optional[Dict]:
+    """The packaged allowlist that gates ``backend="auto"`` routing.
+
+    ``auto`` routes to the specialized kernel only when this file loads and
+    carries the expected keys; the compiled-in guards in
+    :func:`use_per_token_group_quant_specialized` stay authoritative."""
+    try:
+        import importlib.resources
+        import json
+
+        data = (
+            importlib.resources.files("flashinfer") / "ptgq_fp8_g128_sm90_dispatch.json"
+        ).read_text()
+        table = json.loads(data)
+        if not isinstance(table.get("backends"), list):
+            return None
+        if "per_token_group_quant_8bit" not in table.get("ops", {}):
+            return None
+        return table
+    except Exception:
+        return None
+
+
+def use_per_token_group_quant_specialized(
+    x: torch.Tensor,
+    group_size: int,
+    dst_dtype: torch.dtype,
+    column_major_scales: bool,
+    scale_tma_aligned: bool,
+    scale_ue8m0: bool,
+) -> Tuple[bool, str]:
+    """Whether the specialized (agent-generated CuTe-DSL) sm90 kernel
+    handles this call; returns ``(eligible, reason)``.
+
+    The specialized kernel covers exactly the default form of
+    :func:`per_token_group_quant_8bit` — 2D contiguous, 16-byte-aligned
+    bf16 CUDA input, ``group_size=128``, ``float8_e4m3fn`` output,
+    row-major fp32 scales —
+    on sm90 devices with the optional ``nvidia-cutlass-dsl`` runtime
+    installed. The option-bearing forms (``column_major_scales``,
+    ``scale_tma_aligned``, ``scale_ue8m0``), other dtypes, group sizes and
+    architectures stay on the stock paths. Setting
+    ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE`` (or, for one release, the
+    deprecated ``FLASHINFER_DISABLE_PER_TOKEN_GROUP_QUANT_CUTE_DSL``) to a
+    non-empty value other than ``0`` keeps every call on the stock paths
+    (checked per call, so it can be flipped at runtime).
+    """
+    # Cached device gate first: a ``backend="auto"`` caller on a non-sm90
+    # device returns here after one cached per-device-index lookup, paying
+    # neither the capability query nor the remaining guards.
+    if not x.is_cuda or not _ptgq_sm90_device(x.device.index):
+        return False, "device"
+    if not _ptgq_cute_dsl_runtime():
+        return False, "runtime_unavailable"
+    if _ptgq_specialized_disabled():
+        return False, "kill_switch"
+    if _ptgq_specialized_failed:
+        return False, "jit_or_launch_failure"
+    if column_major_scales or scale_tma_aligned or scale_ue8m0:
+        return False, "option_form"
+    if group_size != 128 or dst_dtype != torch.float8_e4m3fn:
+        return False, "group_or_dtype"
+    if (
+        x.dim() != 2
+        or x.dtype != torch.bfloat16
+        or not x.is_contiguous()
+        or x.numel() == 0
+        or x.shape[-1] % 128 != 0
+    ):
+        return False, "layout"
+    # The kernel reads x from its base address with 16-byte vectorized
+    # loads (ld.global.nc.v4); a contiguous offset view whose data pointer
+    # is not 16-byte aligned would fault with a misaligned address.
+    if x.data_ptr() % 16 != 0:
+        return False, "alignment"
+    return True, "ok"
+
+
 def _compute_swizzled_layout_sf_size(total_row, total_column, row_size=128):
     padded_row = (total_row + row_size - 1) // row_size * row_size
     padded_column = (total_column + 3) // 4 * 4
     return padded_row * padded_column
+
+
+def _check_mxfp8_cuda_capability(device: torch.device) -> None:
+    """Reject pre-SM100 CUDA devices while allowing the CPU host path."""
+    if device.type == "cuda":
+        major, minor = get_compute_capability(device)
+        if major < 10:
+            raise RuntimeError(
+                "mxfp8_quantize with backend='cuda' requires SM100 or newer, "
+                f"got SM{major}{minor}"
+            )
 
 
 @functools.cache
@@ -127,6 +370,7 @@ def get_mxfp8_quantization_sm100_module():
             )
             return out_val, out_sf
         else:
+            _check_mxfp8_cuda_capability(input.device)
             if enable_pdl is None:
                 enable_pdl = device_support_pdl(input.device)
             m = input.numel() // input.shape[-1]
@@ -148,6 +392,13 @@ def get_mxfp8_quantization_sm100_module():
                     f"Invalid sf_swizzle_layout value: {sf_swizzle_layout}"
                 )
             out_sf = torch.empty((out_sf_size,), dtype=torch.uint8, device=input.device)
+            if input.dtype not in (torch.float16, torch.bfloat16):
+                raise NotImplementedError(
+                    "mxfp8_quantize only supports input tensor with dtypes fp16/bf16."
+                )
+            # A zero-row input would launch a zero-sized CUDA grid.
+            if m == 0:
+                return out_val, out_sf
             module.mxfp8_quantize(
                 input,
                 out_val,
@@ -275,8 +526,10 @@ def mxfp8_quantize(
     is_sf_swizzled_layout: bool = True,
     alignment: int = 32,
     enable_pdl: Optional[bool] = None,
-    backend: Literal["cuda", "cute-dsl"] = "cuda",
+    backend: Literal["auto", "cuda", "cute-dsl"] = "auto",
     sf_swizzle_layout: Optional[SfLayout] = None,
+    *,
+    batch_invariant: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     r"""Quantize input tensor to MxFP8 format.
 
@@ -287,9 +540,10 @@ def mxfp8_quantize(
     Parameters
     ----------
     input : torch.Tensor
-        Input tensor of shape ``[M, K]`` with dtype fp16/bf16/fp8_quantized.
-        The ``"cute-dsl"`` backend additionally supports fp32 input; the
-        ``"cuda"`` backend does not.
+        Input tensor of shape ``[M, K]``. CUDA inputs support fp16/bf16.
+        The ``"cute-dsl"`` backend additionally supports fp32 CUDA inputs;
+        the ``"cuda"`` backend does not. CPU inputs with ``backend="cuda"``
+        require ``torch.float32``.
     is_sf_swizzled_layout : bool
         Whether to use the swizzled layout for scale factors.  Defaults to
         ``True``.
@@ -298,14 +552,28 @@ def mxfp8_quantize(
     enable_pdl : bool, optional
         Whether to enable Programmatic Dependent Launch.  Auto-detected
         from device capability (SM >= 9.0) when ``None``.
-    backend : {"cuda", "cute-dsl"}
+    backend : {"auto", "cuda", "cute-dsl"}
         Backend to use:
 
-        - ``"cuda"``: stable JIT-compiled CUDA kernel (default).
+        - ``"auto"`` (default): ``"cuda"``, or the batch-invariant kernel
+          under ``batch_invariant=True`` (which requires ``"auto"``).
+        - ``"cuda"``: stable JIT-compiled kernel. CUDA inputs require
+          SM100 or newer. CPU inputs use the host implementation and
+          require ``torch.float32``.
         - ``"cute-dsl"``: CuTe-DSL kernel (SM100+, **experimental**).
     sf_swizzle_layout : SfLayout, optional
         Swizzle layout for scale factors; when supplied this overrides
         ``is_sf_swizzled_layout``.
+    batch_invariant : bool
+        ``True`` runs the batch-invariant MXFP8 quantization class in place
+        of the backends (requires ``backend="auto"``): a row's bits depend on
+        its values alone, not on the batch it is quantized in, its position,
+        the configuration chosen or the SM count, and the result is
+        deterministic. The dataflow is TransformerEngine's MXFP8 chain,
+        fingerprinted as ``flashinfer.batch_invariant.fingerprint("mxfp8_quantize")``.
+        Unsupported inputs raise
+        :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`
+        instead of falling back. See ``flashinfer/batch_invariant/README.md``.
 
     Returns
     -------
@@ -315,6 +583,12 @@ def mxfp8_quantize(
         shape depends on the chosen layout and ``sf_vec_size`` (fixed at
         ``32`` here).
 
+    Raises
+    ------
+    RuntimeError
+        If ``backend="cuda"`` receives a CUDA tensor on a device older
+        than SM100.
+
     Warnings
     --------
     The ``"cute-dsl"`` backend is **experimental** and not part of the
@@ -323,15 +597,30 @@ def mxfp8_quantize(
     """
     sf_vec_size = 32
 
-    assert input.shape[-1] % sf_vec_size == 0
-    assert backend in ("cuda", "cute-dsl"), (
-        f"backend must be 'cuda' or 'cute-dsl', got '{backend}'"
-    )
-
     if sf_swizzle_layout is None:
         sf_swizzle_layout = (
             SfLayout.layout_128x4 if is_sf_swizzled_layout else SfLayout.layout_linear
         )
+    if batch_invariant:
+        if backend != "auto":
+            raise ValueError(
+                "mxfp8_quantize: batch_invariant=True requires backend='auto' "
+                f"(got backend={backend!r})"
+            )
+        from ..batch_invariant.quantization.mx_api import (
+            mxfp8_quantize_batch_invariant,
+        )
+
+        return mxfp8_quantize_batch_invariant(
+            input, sf_swizzle_layout, alignment, enable_pdl
+        )
+
+    assert input.shape[-1] % sf_vec_size == 0
+    assert backend in ("auto", "cuda", "cute-dsl"), (
+        f"backend must be 'auto', 'cuda' or 'cute-dsl', got '{backend}'"
+    )
+    if backend == "auto":
+        backend = "cuda"
 
     if backend == "cute-dsl":
         from ..cute_dsl import is_cute_dsl_available
@@ -355,6 +644,7 @@ def mxfp8_quantize(
         )
     else:
         # backend == "cuda"
+        _check_mxfp8_cuda_capability(input.device)
         if enable_pdl is None:
             enable_pdl = device_support_pdl(input.device)
         x_q, sf = get_mxfp8_quantization_sm100_module().mxfp8_quantize_sm100(
@@ -480,7 +770,7 @@ def get_mxfp8_grouped_quantization_module():
     )
 
 
-# Generated Cake programs of the grouped MXFP8 quantizer: six programs per
+# Generated Cake programs of the grouped MXFP8 quantizer: eight programs per
 # input dtype, all writing the same bytes.  Every program reads two-byte
 # elements through one bfloat16 pointer (the float16 programs widen with their
 # own conversion), so the host selects the program by dtype and shape and
@@ -492,6 +782,19 @@ def get_mxfp8_grouped_quantization_module():
 _CAKE_GROUPED_MXFP8_PROGRAMS: Dict[torch.dtype, CakeProgram] = {
     torch.bfloat16: _CAKE_GROUPED_MXFP8_BF16,
     torch.float16: _CAKE_GROUPED_MXFP8_F16,
+}
+# The head-window programs are the row-2D kernel with two L2 prefetches: the
+# first CTA warms L2 with the mask, and each CTA whose slice of the input
+# starts in the first 2 MiB (or 4 MiB) of the input warms L2 with that slice
+# as soon as it has issued its mask-word load.  The mask prefetch is a bulk
+# prefetch of the mask's address, which must be a multiple of 16 bytes.
+_CAKE_GROUPED_MXFP8_HEAD2048_PROGRAMS: Dict[torch.dtype, CakeProgram] = {
+    torch.bfloat16: _CAKE_GROUPED_MXFP8_HEAD2048_BF16,
+    torch.float16: _CAKE_GROUPED_MXFP8_HEAD2048_F16,
+}
+_CAKE_GROUPED_MXFP8_HEAD4096_PROGRAMS: Dict[torch.dtype, CakeProgram] = {
+    torch.bfloat16: _CAKE_GROUPED_MXFP8_HEAD4096_BF16,
+    torch.float16: _CAKE_GROUPED_MXFP8_HEAD4096_F16,
 }
 # The bulk kernel has the row-2D grid and copies the CTA's blocks to shared
 # memory before it reads the mask word, so the two round trips overlap.  It
@@ -544,6 +847,14 @@ _CAKE_TILED_PROGRAMS_BY_K: Dict[int, Dict[torch.dtype, CakeProgram]] = {
     4096: _CAKE_GROUPED_MXFP8_TILED_K4096_PROGRAMS,
     2048: _CAKE_GROUPED_MXFP8_TILED_K2048_PROGRAMS,
 }
+# Problems of exactly these (B, M, K) that would take the row-2D program take
+# a head-window program instead when the mask is 16-byte aligned.
+_CAKE_HEAD_PROGRAMS_BY_SHAPE: Dict[
+    Tuple[int, int, int], Dict[torch.dtype, CakeProgram]
+] = {
+    (8, 512, 2048): _CAKE_GROUPED_MXFP8_HEAD2048_PROGRAMS,
+    (64, 128, 4096): _CAKE_GROUPED_MXFP8_HEAD4096_PROGRAMS,
+}
 _CAKE_QUANT_BLOCK = 32
 # One block row per M and one grid slice per B: CUDA caps grid.y and grid.z at 65535.
 _CAKE_MAX_GRID_YZ = 65535
@@ -592,14 +903,21 @@ def is_cake_grouped_mxfp8_quantize_available(
 
 
 def cake_grouped_mxfp8_quantize_program(
-    dtype: torch.dtype, b: int, m: int, k: int, padded_k: Optional[int] = None
+    dtype: torch.dtype,
+    b: int,
+    m: int,
+    k: int,
+    padded_k: Optional[int] = None,
+    mask_aligned: bool = True,
 ) -> CakeProgram:
     """The program that quantizes ``b`` groups of ``m`` rows of ``k`` elements of
     ``dtype`` into rows of ``padded_k`` codes (default ``round_up(k, 128)``),
     chosen from the shape alone (the host never reads the mask).
 
-    The bulk and tiled programs take rows padded to ``round_up(k, 128)``; a wider
-    padded row keeps the row-2D program, whose CTAs past ``k`` read nothing.
+    The bulk, tiled and head-window programs take rows padded to
+    ``round_up(k, 128)``; a wider padded row keeps the row-2D program, whose CTAs
+    past ``k`` read nothing.  ``mask_aligned`` says whether the mask's address is
+    a multiple of 16 bytes; the head-window programs need it.
     """
     programs = (
         _CAKE_GROUPED_MXFP8_PROGRAMS,
@@ -617,6 +935,9 @@ def cake_grouped_mxfp8_quantize_program(
         return bulk
     if b * m >= _CAKE_TILED_MIN_ROWS:
         return tiled
+    head_window = _CAKE_HEAD_PROGRAMS_BY_SHAPE.get((b, m, k))
+    if head_window is not None and mask_aligned:
+        return head_window[dtype]
     return row2d
 
 
@@ -697,7 +1018,9 @@ def cake_grouped_mxfp8_quantize_launch(
             "scales must have shape [B, padded_M, padded_K / 32] with padded_M a "
             f"multiple of {_CAKE_SCALE_TILE} and >= M={m}, got {list(scales_shape)}"
         )
-    program = cake_grouped_mxfp8_quantize_program(a.dtype, b, m, k, padded_k)
+    program = cake_grouped_mxfp8_quantize_program(
+        a.dtype, b, m, k, padded_k, mask.data_ptr() % 16 == 0
+    )
     target = _cake_grouped_mxfp8_target(program, a.device)
     pm_tiles = padded_m // _CAKE_SCALE_TILE
     pk_tiles = padded_k // _CAKE_SCALE_TILE
@@ -832,7 +1155,10 @@ def mxfp8_grouped_quantize(
         aligned. A failed launch is not retried on another backend.
 
         Outputs match across backends for finite inputs, including bfloat16
-        subnormals. A zero UE8M0 scale byte produces signed-zero payloads.
+        subnormals, except in blocks whose UE8M0 scale byte is 0 (a bfloat16
+        block amax of at most ``448 * 2**-127``): ``"cake"`` quantizes those
+        with the reciprocal ``2**127``, while ``"cutile"`` and ``"cuda"``
+        write signed-zero payloads.
         ``"cuda"`` quantizes NaN and infinities to 448, as
         :func:`mxfp8_quantize` does; blocks that hold them can differ.
 
@@ -1039,7 +1365,7 @@ def per_token_group_quant_8bit(
     column_major_scales: bool = False,
     scale_tma_aligned: bool = False,
     scale_ue8m0: bool = False,
-    backend: Literal["cutile"] = "cutile",
+    backend: Literal["auto", "specialized", "cutile", "cuda"] = "auto",
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     r"""Per-token group 8-bit quantization (FP8 or INT8).
 
@@ -1068,8 +1394,39 @@ def per_token_group_quant_8bit(
     scale_ue8m0 : bool
         If ``True``, encode scales in the UE8M0 format (Blackwell / sm100+).
     backend : str
-        Implementation backend. Currently only ``"cutile"`` (the cuda.tile
-        Python backend) is supported.
+        Implementation backend, keyword ``"auto"`` by default. ``"auto"``
+        behaves exactly like the stock ``"cutile"`` route except that, on
+        sm90 with the optional ``nvidia-cutlass-dsl`` runtime installed and
+        the call in the default form (2D contiguous bf16 input,
+        ``group_size=128``, ``float8_e4m3fn`` output, row-major scales), it
+        dispatches to a specialized CuTe-DSL kernel gated by the packaged
+        allowlist ``ptgq_fp8_g128_sm90_dispatch.json``. It matches stock
+        scale rounding, but finite FP8 payloads can differ near rounding
+        boundaries. Warm the op up once before
+        CUDA graph capture: a not-yet-compiled variant cannot JIT under
+        capture, so ``"auto"`` records the stock ``cutile`` kernel into the
+        graph (fallback reason ``capturing_before_jit``) and
+        ``"specialized"`` raises. A JIT or launch failure in ``"auto"`` outside
+        capture disables the specialized path for the rest of the process, so later
+        ``"auto"`` calls skip the compile attempt. ``"specialized"``
+        requests that kernel explicitly;
+        a call it cannot serve (off-contract, kill switch, JIT or launch
+        failure) raises ``NotImplementedError`` with the refusal reason
+        (also recorded in the module's fallback stats) — an explicitly
+        selected backend never falls back; only ``"auto"`` routes around a
+        refusal. ``"cutile"`` and
+        ``"cuda"`` are never rerouted: ``"cutile"`` always runs the stock
+        cuda.tile Python backend, and ``"cuda"`` always runs the stock
+        register-resident native CUDA kernel (``group_size=128`` with
+        FP16/BF16 input). Setting ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1``
+        (or, deprecated for one release,
+        ``FLASHINFER_DISABLE_PER_TOKEN_GROUP_QUANT_CUTE_DSL=1``) disables the
+        specialized kernel: ``"auto"`` keeps the stock paths, explicit
+        ``"specialized"`` raises. The stock backends compute the scale with
+        IEEE float32 division and, for ``dst_dtype=torch.int8``, round half
+        up (``floor(x + 0.5)``); the specialized kernel computes the scale with IEEE division
+        by 448 and multiplies inputs by the correctly rounded reciprocal
+        of that scale, matching the stock scale-rounding contract.
 
     Returns
     -------
@@ -1077,6 +1434,99 @@ def per_token_group_quant_8bit(
         ``(x_q, x_s)``: the quantized tensor (same shape as ``x``) and the
         per-group scale tensor of shape ``(*x.shape[:-1], x.shape[-1] // group_size)``.
     """
+    if dst_dtype is None:
+        dst_dtype = torch.float8_e4m3fn
+
+    if backend not in PER_TOKEN_GROUP_QUANT_BACKENDS:
+        raise ValueError(
+            f"Unknown backend {backend!r}; expected one of "
+            f"{PER_TOKEN_GROUP_QUANT_BACKENDS}"
+        )
+
+    if backend in ("auto", "specialized"):
+        eligible, reason = use_per_token_group_quant_specialized(
+            x,
+            group_size,
+            dst_dtype,
+            column_major_scales,
+            scale_tma_aligned,
+            scale_ue8m0,
+        )
+        if backend == "auto" and eligible:
+            if _ptgq_specialized_dispatch_table() is None:
+                eligible, reason = False, "no_dispatch_table"
+        if eligible:
+            try:
+                from .kernels.cute_dsl.per_token_group_quant_8bit_cute_dsl import (
+                    per_token_group_quant_fp8_g128_cute_dsl,
+                )
+
+                out = per_token_group_quant_fp8_g128_cute_dsl(x, eps)
+                _ptgq_stats["backend_dispatches"]["specialized"] += 1
+                return out
+            except Exception as exc:
+                cold = isinstance(exc, _ColdJITDuringCapture)
+                reason = "capturing_before_jit" if cold else "jit_or_launch_failure"
+                if backend == "specialized":
+                    # An explicitly selected backend never falls back.
+                    _ptgq_record_fallback(reason)
+                    raise NotImplementedError(
+                        "per_token_group_quant_8bit backend='specialized' "
+                        f"failed ({reason}: {type(exc).__name__}); "
+                        "an explicitly selected backend never falls back — "
+                        "use backend='auto', 'cutile' or 'cuda'"
+                    ) from exc
+                import logging
+
+                if cold:
+                    # A not-yet-compiled variant refuses to JIT under CUDA
+                    # graph capture; the graph then records the stock cutile
+                    # kernel, under a dedicated reason so the substitution is
+                    # observable. Warm the op up once before capture to
+                    # record the specialized kernel instead.
+                    logging.getLogger(__name__).warning(
+                        "specialized per_token_group_quant_8bit variant is not "
+                        "compiled and cannot JIT under CUDA graph capture; the "
+                        "graph records the stock cutile backend (warm the op "
+                        "up once before capture to record the specialized "
+                        "kernel)"
+                    )
+                else:
+                    global _ptgq_specialized_failed
+                    with torch.cuda.device(x.device):
+                        if not torch.cuda.is_current_stream_capturing():
+                            _ptgq_specialized_failed = True
+                    logging.getLogger(__name__).warning(
+                        "specialized per_token_group_quant_8bit kernel failed; "
+                        "falling back to the stock cutile backend",
+                        exc_info=True,
+                    )
+        _ptgq_record_fallback(reason)
+        if backend == "specialized":
+            # An explicitly selected backend never falls back: refuse loudly
+            # with the reason; only "auto" routes to the stock paths.
+            raise NotImplementedError(
+                "per_token_group_quant_8bit backend='specialized' cannot "
+                f"serve this call ({reason}); an explicitly selected backend "
+                "never falls back — use backend='auto', 'cutile' or 'cuda'"
+            )
+        if reason == "capturing_before_jit":
+            # Record cuTile on the input's capturing stream even if the caller
+            # has another device current when the specialized guard unwinds.
+            with torch.cuda.device(x.device):
+                return per_token_group_quant_8bit(
+                    x,
+                    group_size,
+                    eps,
+                    dst_dtype,
+                    column_major_scales,
+                    scale_tma_aligned,
+                    scale_ue8m0,
+                    backend="cutile",
+                )
+        backend = "cutile"
+
+    _ptgq_stats["backend_dispatches"]["stock"] += 1
     if backend == "cutile":
         from .kernels.cutile.per_token_group_quant_8bit_cutile import (
             per_token_group_quant_8bit_cutile,
@@ -1092,4 +1542,58 @@ def per_token_group_quant_8bit(
             scale_ue8m0=scale_ue8m0,
         )
 
+    if backend == "cuda":
+        return _per_token_group_quant_8bit_cuda(
+            x,
+            group_size,
+            eps,
+            dst_dtype,
+            column_major_scales,
+            scale_tma_aligned,
+            scale_ue8m0,
+        )
+
     raise ValueError(f"Unsupported backend for per_token_group_quant_8bit: {backend!r}")
+
+
+def mxfp8_quantize_bshd(
+    x: torch.Tensor, backend: Literal["cuda", "cute-dsl"] = "cuda"
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Quantize a ``[B, S, H, D]`` attention operand to MXFP8 for the PrimTS
+    context kernel.
+
+    The data stays in ``[B, S, H, D]`` order, so the rows are quantized in
+    place of any transpose. The scales come back as the kernel's
+    ``[B, H, tiles, 128, 4]`` byte atoms, one per 128-token tile and head with
+    one E8M0 scale per 32 channels, in the 128x4 order of the block-scaled
+    tensor-core instruction. ``S`` is padded to whole tiles with zero scales.
+
+    Parameters
+    ----------
+    x : torch.Tensor
+        Half-precision ``[B, S, H, D]`` tensor with ``D`` a multiple of 32.
+    backend : {"cuda", "cute-dsl"}
+        Quantizer backend, as for :func:`mxfp8_quantize`.
+
+    Returns
+    -------
+    Tuple[torch.Tensor, torch.Tensor]
+        ``(data, scales)``, the ``float8_e4m3fn`` data in the input layout and
+        the ``[B, H, tiles, 128, 4]`` uint8 scale atoms.
+    """
+    batch_size, seq_len, num_heads, head_dim = x.shape
+    data, scales = mxfp8_quantize(
+        x.reshape(batch_size * seq_len * num_heads, head_dim),
+        is_sf_swizzled_layout=False,
+        backend=backend,
+    )
+    tiles = (seq_len + 127) // 128
+    scales = scales.view(batch_size, seq_len, num_heads, head_dim // 32)
+    scales = torch.nn.functional.pad(
+        scales.permute(0, 2, 1, 3), (0, 0, 0, tiles * 128 - seq_len)
+    )
+    # Row r of a tile sits at byte 16 * (r % 32) + 4 * (r // 32) + block.
+    scales = scales.reshape(batch_size, num_heads, tiles, 4, 32, head_dim // 32)
+    return data.view(x.shape), scales.permute(0, 1, 2, 4, 3, 5).reshape(
+        batch_size, num_heads, tiles, 128, 4
+    )

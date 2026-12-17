@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -17,6 +18,7 @@ from ......core.validation.common import (
     validate_mega_fleet_params,
 )
 from ......weights import MoEWeightPack
+from ..retained_automatic import RetainedBlackwellTuningMixin
 from ..common.bf16_staging import validate_bf16_forward_inputs
 from .config import Sm100_Bf16_Nvfp4_Bf16_Cutedsl_MegaMoeConfig
 from .weights import (
@@ -38,7 +40,9 @@ def _resolve_gate_up_clamp(config):
 
 
 @register_mega_kernel("sm100_bf16_nvfp4_bf16_cutedsl")
-class Bf16Nvfp4CutedslMegaKernelBackend(MegaKernelBackend):
+class Bf16Nvfp4CutedslMegaKernelBackend(
+    RetainedBlackwellTuningMixin, MegaKernelBackend
+):
     @classmethod
     def kernel_name(cls) -> str:
         return "sm100_bf16_nvfp4_bf16_cutedsl"
@@ -47,7 +51,6 @@ class Bf16Nvfp4CutedslMegaKernelBackend(MegaKernelBackend):
         super().__init__(config)
         self._kernel_config = config
         self.supports_unfinalized_output = config.finalize_mode is FinalizeMode.NONE
-        self._autotune_pending = config.knobs == "auto"
 
     def runtime_requirements(self, bootstrap: BootstrapConfig) -> frozenset[str]:
         return bf16_cutedsl_runtime_requirements(bootstrap)
@@ -57,9 +60,21 @@ class Bf16Nvfp4CutedslMegaKernelBackend(MegaKernelBackend):
     ) -> None:
         if torch.cuda.is_available():
             cc = torch.cuda.get_device_capability()
-            if cc not in ((10, 0), (10, 3)):
-                raise MoEEpArchError("W4A16 MegaMoE requires SM100 or SM103")
+            if cc not in (
+                ((10, 0), (10, 3), (10, 7))
+                if self._kernel_config.batch_invariant
+                else ((10, 0), (10, 3))
+            ):
+                raise MoEEpArchError("W4A16 MegaMoE architecture is unsupported")
         config = self._kernel_config
+        if config.batch_invariant:
+            from ..common.batch_invariant import (
+                bf16_batch_invariant_arch,
+                validate_bf16_batch_invariant_device,
+            )
+
+            validate_bf16_batch_invariant_device()
+            self._arithmetic_arch = bf16_batch_invariant_arch()
         validate_mega_fleet_params(
             fleet_params,
             bootstrap.world_size,
@@ -101,7 +116,7 @@ class Bf16Nvfp4CutedslMegaKernelBackend(MegaKernelBackend):
 
     supports_live_token_tuning = True
     _knob_cache_module = (
-        "flashinfer.moe_ep.kernel_src.sm100.cutedsl_megamoe.shim.knob_cache"
+        "flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification.knob_cache"
     )
 
     def _tuning_key(self, fleet_params: FleetParams) -> dict[str, Any]:
@@ -117,10 +132,31 @@ class Bf16Nvfp4CutedslMegaKernelBackend(MegaKernelBackend):
             enable_in_kernel_fc2_reduce=k.enable_in_kernel_fc2_reduce,
             apply_routing_weights_before_fc2=k.apply_routing_weights_before_fc2,
             use_custom_finalize=k.finalize_mode is FinalizeMode.NONE,
+            batch_invariant=k.batch_invariant,
+            batch_invariant_version=(1 if k.batch_invariant else None),
+            gate_up_clamp=_resolve_gate_up_clamp(k),
+            activation=k.activation,
+            swiglu_alpha=k.swiglu_alpha,
+            swiglu_beta=k.swiglu_beta,
+            situ_beta=k.situ_beta,
+            situ_linear_beta=k.situ_linear_beta,
+            handoff_norm=k.fc1_norm_const is not None,
+        )
+
+    def batch_invariant_fingerprint(self, fleet_params: FleetParams) -> str | None:
+        if not self._kernel_config.batch_invariant:
+            return None
+        from ..common.a16_batch_invariant import a16_batch_invariant_fingerprint
+
+        return a16_batch_invariant_fingerprint(
+            self._kernel_config,
+            hidden=fleet_params.token_hidden_size,
+            num_experts=fleet_params.num_experts,
+            arch=self._arithmetic_arch,
         )
 
     def _allocate_workspace(self, fleet_params: FleetParams) -> Any:
-        from ......cute_dsl.megamoe.bf16_nvfp4 import (
+        from flashinfer.moe_ep.kernels.flashinfer.bf16_nvfp4 import (
             get_symm_buffer_for_bf16_nvfp4_mega_moe,
         )
 
@@ -147,7 +183,22 @@ class Bf16Nvfp4CutedslMegaKernelBackend(MegaKernelBackend):
             situ_beta=config.situ_beta,
             situ_linear_beta=config.situ_linear_beta,
             knobs=self._workspace_knobs(fleet_params),
+            batch_invariant=config.batch_invariant,
         )
+        workspace._epilogue_default_ones = torch.ones_like(workspace.fc1_alpha)
+        workspace._epilogue_scalar_buffers = {
+            (1.0, 1.0): workspace._epilogue_default_ones
+        }
+        for name in ("fc1_alpha", "fc2_alpha", "fc1_norm_const"):
+            value = getattr(config, name)
+            if isinstance(value, (int, float)):
+                scalar_value = float(value)
+                if math.isfinite(scalar_value):
+                    key = (scalar_value, math.copysign(1.0, scalar_value))
+                    if key not in workspace._epilogue_scalar_buffers:
+                        workspace._epilogue_scalar_buffers[key] = torch.full_like(
+                            workspace.fc1_alpha, scalar_value
+                        )
         if config.finalize_mode is FinalizeMode.NONE:
             workspace._unfinalized_route_map = torch.arange(
                 fleet_params.max_tokens_per_rank * config.top_k,
@@ -159,6 +210,10 @@ class Bf16Nvfp4CutedslMegaKernelBackend(MegaKernelBackend):
                 if config.apply_routing_weights_before_fc2
                 else workspace.topk_weights
             )
+            if config.batch_invariant:
+                workspace._unfinalized_weights = torch.empty_like(
+                    workspace.topk_weights
+                )
         return workspace
 
     def _workspace_pool_key(self, fleet_params: FleetParams) -> Any:
@@ -172,7 +227,7 @@ class Bf16Nvfp4CutedslMegaKernelBackend(MegaKernelBackend):
             torch.cuda.current_device(),
             self.ep_rank,
             self.ep_world_size,
-            id(self.ep_comm_group),
+            id(self._ep_comm_group),
             fleet_params.num_experts,
             fleet_params.max_tokens_per_rank,
             fleet_params.token_hidden_size,
@@ -182,6 +237,8 @@ class Bf16Nvfp4CutedslMegaKernelBackend(MegaKernelBackend):
             config.apply_routing_weights_before_fc2,
             config.enable_in_kernel_fc2_reduce,
             config.finalize_mode,
+            config.batch_invariant,
+            self.batch_invariant_fingerprint(fleet_params),
             epilogue_pool_key(config.fc1_alpha),
             epilogue_pool_key(config.fc2_alpha),
             epilogue_pool_key(config.fc1_norm_const),
@@ -233,6 +290,14 @@ class Bf16Nvfp4CutedslMegaKernelBackend(MegaKernelBackend):
                 raise MoEEpConfigError(
                     f"{name} must be FP32 [local_experts] on the activation device"
                 )
+        if (
+            self._kernel_config.batch_invariant
+            and t.fc1_norm_const is not None
+            and self._kernel_config.fc1_norm_const is None
+        ):
+            raise MoEEpConfigError(
+                "BI handoff normalization must be selected when constructing the layer"
+            )
 
     def validate_capture_ready(
         self, workspace: Any, transformed_weights: TransformedMegaWeights
@@ -247,6 +312,9 @@ class Bf16Nvfp4CutedslMegaKernelBackend(MegaKernelBackend):
 
     def _forget_workspace_state(self, workspace: Any) -> None:
         workspace._staging_inputs = None
+        workspace._live_fc1_alpha = None
+        workspace._live_fc2_alpha = None
+        workspace._live_fc1_norm_const = None
         workspace._frontend._launch_inputs = None
         mega = workspace._frontend._mega
         if mega is not None:
@@ -283,20 +351,88 @@ class Bf16Nvfp4CutedslMegaKernelBackend(MegaKernelBackend):
                     "MegaMoE normalization is not warmed for CUDA graph capture; "
                     "call layer.warmup(...) with fc1_norm_const first"
                 )
+        mutable_workspace_buffers = tuple(
+            buf
+            for buf in (
+                workspace.fc1_alpha,
+                workspace.fc2_alpha,
+                workspace.fc1_norm_const,
+                workspace.x,
+                workspace.topk_idx,
+                workspace.topk_weights,
+                workspace.combine_output,
+            )
+            if buf is not None
+        )
         destinations = []
         epilogue_sources = []
-        for source, destination in (
-            (t.fc1_alpha, workspace.fc1_alpha),
-            (t.fc2_alpha, workspace.fc2_alpha),
-            (t.fc1_norm_const, workspace.fc1_norm_const),
-        ):
-            if source is not None:
-                destinations.append(destination)
-                epilogue_sources.append(source)
+        for name in ("fc1_alpha", "fc2_alpha", "fc1_norm_const"):
+            source = getattr(t, name)
+            if source is None:
+                source = getattr(self._kernel_config, name)
+            if source is None:
+                # Bind read-only ones directly (unused fc1_norm_const passes None
+                # via _use_fc1_norm_const=False) to avoid a per-forward copy launch.
+                setattr(workspace, f"_live_{name}", workspace._epilogue_default_ones)
+            elif isinstance(source, (int, float)):
+                scalar_value = float(source)
+                scalar_buffers = getattr(workspace, "_epilogue_scalar_buffers", None)
+                key = (
+                    (scalar_value, math.copysign(1.0, scalar_value))
+                    if math.isfinite(scalar_value)
+                    else None
+                )
+                cached = (
+                    scalar_buffers.get(key)
+                    if scalar_buffers is not None and key is not None
+                    else None
+                )
+                if cached is not None:
+                    # Bind an immutable scalar buffer so fallback copies into
+                    # getattr(workspace, name) (including graph replays) cannot
+                    # overwrite it.
+                    setattr(workspace, f"_live_{name}", cached)
+                elif (
+                    torch.cuda.is_available()
+                    and torch.cuda.is_current_stream_capturing()
+                ):
+                    destination = getattr(workspace, name)
+                    destination.fill_(scalar_value)
+                    setattr(workspace, f"_live_{name}", destination)
+                else:
+                    buffer = torch.full_like(getattr(workspace, name), scalar_value)
+                    if scalar_buffers is not None and key is not None:
+                        scalar_buffers[key] = buffer
+                    setattr(workspace, f"_live_{name}", buffer)
+            else:
+                destination = getattr(workspace, name)
+                if (
+                    source.device == destination.device
+                    and source.is_contiguous()
+                    and not source.is_neg()
+                    and source.dtype == destination.dtype
+                    and source.shape == destination.shape
+                    and not any(
+                        torch._C._overlaps(source, ws_buf)
+                        for ws_buf in mutable_workspace_buffers
+                    )
+                ):
+                    # Bind contiguous workspace-device FP32 scales directly so
+                    # eager forwards and captured graphs observe live values
+                    # without a copy kernel. Sources overlapping mutable
+                    # workspace buffers (epilogue or token staging/output) stay
+                    # on the ordered fallback-copy path.
+                    setattr(workspace, f"_live_{name}", source)
+                else:
+                    destinations.append(destination)
+                    epilogue_sources.append(source)
+                    setattr(workspace, f"_live_{name}", destination)
         if epilogue_sources:
-            # Workspace aliases preserve the ordering of the individual copies.
+            # Workspace aliases preserve the ordering of the individual copies,
+            # and peer/host tensors stay on copy_() rather than _foreach_copy_.
             if any(
-                torch._C._overlaps(source, destination)
+                source.device != destination.device
+                or torch._C._overlaps(source, destination)
                 for source in epilogue_sources
                 for destination in destinations
             ):
@@ -305,10 +441,12 @@ class Bf16Nvfp4CutedslMegaKernelBackend(MegaKernelBackend):
                 ):
                     destination.copy_(source)
             else:
-                # Batch the common contiguous CUDA copies into one launch.
+                # Batch fallback copies into one launch.
                 torch._foreach_copy_(destinations, epilogue_sources)
-        if t.fc1_norm_const is not None:
-            workspace._use_fc1_norm_const = True
+        workspace._use_fc1_norm_const = (
+            t.fc1_norm_const is not None
+            or self._kernel_config.fc1_norm_const is not None
+        )
         # Keep the same sources through every autotune capture and final call.
         workspace._staging_inputs = sources
 
@@ -319,32 +457,14 @@ class Bf16Nvfp4CutedslMegaKernelBackend(MegaKernelBackend):
         *,
         output: torch.Tensor,
     ) -> torch.Tensor:
-        from ......cute_dsl.megamoe.bf16_nvfp4 import bf16_nvfp4_mega_moe
+        from flashinfer.moe_ep.kernels.flashinfer.bf16_nvfp4 import bf16_nvfp4_mega_moe
 
         if self.supports_unfinalized_output:
             raise ValueError("finalize_mode=NONE requires compute_unfinalized()")
         try:
-            if self._autotune_pending:
-                from ......cute_dsl.megamoe.bf16_nvfp4 import (
-                    autotune_bf16_nvfp4_mega_moe,
-                )
-
-                self._autotune_winner = dict(
-                    autotune_bf16_nvfp4_mega_moe(
-                        output,
-                        transformed_weights[0],
-                        transformed_weights[1],
-                        workspace,
-                        num_tokens=output.shape[0],
-                        gate_up_clamp=_resolve_gate_up_clamp(self._kernel_config),
-                        process_group=(
-                            self.ep_comm_group
-                            if torch.distributed.is_initialized()
-                            else None
-                        ),
-                    )
-                )
-                self._autotune_pending = False
+            self._select_retained_knobs(
+                workspace, transformed_weights, output, output.shape[0]
+            )
             bf16_nvfp4_mega_moe(
                 output,
                 transformed_weights[0],
@@ -359,13 +479,16 @@ class Bf16Nvfp4CutedslMegaKernelBackend(MegaKernelBackend):
             return output
         finally:
             workspace._staging_inputs = None
+            workspace._live_fc1_alpha = None
+            workspace._live_fc2_alpha = None
+            workspace._live_fc1_norm_const = None
 
     def compute_unfinalized(
         self,
         workspace: Any,
         transformed_weights: TransformedMegaWeights,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        from ......cute_dsl.megamoe.bf16_nvfp4 import bf16_nvfp4_mega_moe
+        from flashinfer.moe_ep.kernels.flashinfer.bf16_nvfp4 import bf16_nvfp4_mega_moe
 
         if not self.supports_unfinalized_output:
             raise ValueError("compute_unfinalized() requires finalize_mode=NONE")
@@ -386,6 +509,17 @@ class Bf16Nvfp4CutedslMegaKernelBackend(MegaKernelBackend):
             )
             workspace._frontend._warm_staging_variants()
             assert partials is not None
+            if self._kernel_config.batch_invariant:
+                ids = workspace.topk_idx[:num_tokens]
+                valid = (ids >= 0) & (ids < workspace.num_total_experts)
+                scores = (
+                    torch.ones_like(workspace.topk_weights[:num_tokens])
+                    if self._kernel_config.apply_routing_weights_before_fc2
+                    else workspace.topk_weights[:num_tokens]
+                )
+                workspace._unfinalized_weights[:num_tokens].copy_(
+                    torch.where(valid, scores, 0.0)
+                )
             return (
                 partials.view(num_tokens * self._kernel_config.top_k, workspace.hidden),
                 workspace._unfinalized_weights[:num_tokens],
@@ -393,3 +527,6 @@ class Bf16Nvfp4CutedslMegaKernelBackend(MegaKernelBackend):
             )
         finally:
             workspace._staging_inputs = None
+            workspace._live_fc1_alpha = None
+            workspace._live_fc2_alpha = None
+            workspace._live_fc1_norm_const = None

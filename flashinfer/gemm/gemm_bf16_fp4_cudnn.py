@@ -3,6 +3,7 @@
 """cuDNN backend for the bf16 x fp4 GEMM (graph build / execute / runner)."""
 
 import functools
+import logging
 import warnings
 from typing import List, Optional, Tuple
 
@@ -15,12 +16,13 @@ from ..autotuner import (
     OptimizationProfile,
     TunableRunner,
     TuningConfig,
+    is_in_profile_measurement,
 )
 from ..fused_moe.utils import (
     get_hybrid_num_tokens_buckets,
     map_to_hybrid_bucket_uncapped,
 )
-from ..utils import _get_cache_buf, get_native_fp4_dtype
+from ..utils import _get_stream_cache_buf, get_compute_capability, get_native_fp4_dtype
 
 from .gemm_base import (
     CUDNN_AVAILABLE,
@@ -35,6 +37,7 @@ from .gemm_base import (
     _get_cudnn_plan_index_for_tactic,
     _get_cudnn_workspace_size,
     _cudnn_graph_engine_knob_tactics,
+    _retain_cudnn_graph_if_capturing,
     _finalize_cudnn_graph_for_tactic,
     _get_cudnn_override_graph,
     _torch_data_type_to_cudnn_data_type,
@@ -46,10 +49,92 @@ from .gemm_bf16_fp4 import _unswizzle_sf_128x4
 if CUDNN_AVAILABLE:
     import cudnn
 
+logger = logging.getLogger(__name__)
+
+_CUDNN_SM120_PREFER_MIN_BACKEND_VERSION = 92400
+_SM120_PREFER_MIN_M = 128
+_SM120_PREFER_MIN_MN = 512 * 1024
+
 # Sentinel "cache M" for override-shape graphs (any value works; this one
 # covers typical LLM inference shapes).  Kept local to avoid importing a
 # private constant from gemm_base.
 _OVERRIDE_SHAPE_CACHE_M = 8192
+
+
+def _should_prefer_sm120_bf16_fp4_plan(device, m: int, n: int) -> bool:
+    # The split-K and narrow-M plans can win on decode or small output grids.
+    return (
+        get_compute_capability(device) == (12, 0)
+        and cudnn.backend_version() >= _CUDNN_SM120_PREFER_MIN_BACKEND_VERSION
+        and m >= _SM120_PREFER_MIN_M
+        and m * n >= _SM120_PREFER_MIN_MN
+    )
+
+
+def _sm120_plans_to_deselect(graph) -> List[str]:
+    if not (
+        hasattr(graph, "get_execution_plan_count")
+        and hasattr(graph, "get_engine_and_knobs_at_index")
+        and hasattr(graph, "get_plan_name_at_index")
+        and hasattr(graph, "deselect_engines")
+    ):
+        return []
+
+    entries = []
+    for idx in range(graph.get_execution_plan_count()):
+        try:
+            engine_id, knobs = graph.get_engine_and_knobs_at_index(idx)
+            plan_name = graph.get_plan_name_at_index(idx)
+        except (AttributeError, RuntimeError) as exc:
+            logger.debug("Skipping cuDNN plan index %d: %s", idx, exc)
+            continue
+        entries.append((engine_id, knobs, plan_name))
+
+    if len(entries) <= 1:
+        return []
+
+    # The first backend FALLBACK plan identifies the native engine. Prefer its
+    # earliest plan so a tile choice from heuristic A can still take precedence.
+    preferred_engine_id = next(
+        (
+            engine_id
+            for engine_id, knobs, name in entries
+            if not knobs and name == f"eng{engine_id}"
+        ),
+        None,
+    )
+    if preferred_engine_id is None:
+        return []
+
+    if entries[0][0] == preferred_engine_id:
+        return []
+
+    preferred_pos = next(
+        (
+            i
+            for i, (engine_id, _, _) in enumerate(entries[1:], start=1)
+            if engine_id == preferred_engine_id
+        ),
+        None,
+    )
+    if preferred_pos is None:
+        return []
+    if any(not name.startswith("eng") for _, _, name in entries[:preferred_pos]):
+        return []
+
+    protected_names = [
+        name
+        for engine_id, knobs, name in entries[preferred_pos:]
+        if engine_id == preferred_engine_id or not knobs
+    ]
+    to_deselect = [name for _, _, name in entries[:preferred_pos]]
+    # cuDNN treats deselection tags as substrings of plan names; ensure no tag
+    # matches a retained preferred or fallback plan.
+    if any(
+        not tag or any(tag in kept for kept in protected_names) for tag in to_deselect
+    ):
+        return []
+    return to_deselect
 
 
 def _bf16_fp4_b_descale_layout(batch, n, k, block_size):
@@ -168,7 +253,14 @@ def build_cudnn_bf16_fp4_graph(
         )
 
         _finalize_cudnn_graph_for_tactic(
-            graph, tactic, [cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK]
+            graph,
+            tactic,
+            [cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK],
+            plans_to_deselect=(
+                _sm120_plans_to_deselect
+                if _should_prefer_sm120_bf16_fp4_plan(device, m, n)
+                else None
+            ),
         )
         return graph
 
@@ -236,8 +328,17 @@ def build_cudnn_bf16_fp4_graph_override_shape(
         alpha_is_not_none,
     )
 
+    # Gate on the bucketed cache_m that cuDNN heuristics rank plans for
+    # (e.g. M = 65..127 share the cache_m = 128 bucket).
     _finalize_cudnn_graph_for_tactic(
-        graph, tactic, [cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK]
+        graph,
+        tactic,
+        [cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK],
+        plans_to_deselect=(
+            _sm120_plans_to_deselect
+            if _should_prefer_sm120_bf16_fp4_plan(device, cache_m, n)
+            else None
+        ),
     )
     return graph
 
@@ -265,6 +366,7 @@ def execute_cudnn_bf16_fp4_graph(
     workspace_buffer,
     tactic=-1,
 ):
+    _retain_cudnn_graph_if_capturing(graph)
     variant_pack = _bf16_fp4_variant_pack(a, b, b_descale, alpha, out)
 
     plan_index = _get_cudnn_plan_index_for_tactic(graph, tactic)
@@ -294,6 +396,7 @@ def execute_cudnn_bf16_fp4_graph_override_shape(
     tactic=-1,
 ):
     """Execute the bf16 x fp4 graph, overriding A / output to the real M."""
+    _retain_cudnn_graph_if_capturing(graph)
     m, k = int(a.shape[0]), int(a.shape[1])
     n = int(b.shape[0])
     batch = 1
@@ -511,6 +614,11 @@ def _cudnn_bf16_fp4_runner(tuning_config):
             except CudnnCaptureUnsafeError:
                 raise
             except Exception as exc:
+                # During autotuner profiling, report the failed tactic as
+                # unsupported (marked inf) instead of silently timing
+                # tactic=-1 -- see the note in gemm_base.py (#3707 review).
+                if is_in_profile_measurement():
+                    raise
                 warnings.warn(
                     "cuDNN bf16-fp4 GEMM tactic failed; falling back to default "
                     f"tactic=-1. ({exc})",
@@ -594,7 +702,7 @@ def _compute_cudnn(
         if out.dtype != out_dtype:
             raise TypeError(f"out dtype {out.dtype} != requested out_dtype {out_dtype}")
 
-    workspace_buffer = _get_cache_buf(
+    workspace_buffer = _get_stream_cache_buf(
         "mm_bf16_fp4_workspace", DEFAULT_WORKSPACE_SIZE, a.device
     )
 

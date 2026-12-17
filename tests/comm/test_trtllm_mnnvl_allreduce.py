@@ -17,14 +17,18 @@ from flashinfer.utils import get_compute_capability
 from flashinfer.norm import rmsnorm
 
 # Test helpers
-from tests.test_helpers.comm import (
+from tests.comm.test_helpers.comm import (
     _get_rank_info_from_env,
     init_torch_distributed_from_mpi,
 )
-from tests.test_helpers.utils_fp4 import (
+from tests.quantization.test_helpers.utils_fp4 import (
     cast_from_fp4,
     recover_swizzled_scales,
     ref_fp4_quant,
+)
+from tests.infra.test_helpers.parametrize import (
+    pairwise_product_cases,
+    parametrize_product,
 )
 
 # Note: torch.distributed cleanup is handled by tests/comm/conftest.py
@@ -830,6 +834,7 @@ MNNVL_QUANT_TEST_CASES = [
     "seq_lens,pattern,strategy,dtype,hidden_size,layout_codes",
     MNNVL_QUANT_TEST_CASES,
 )
+@pytest.mark.gpu_resources(count=4, launcher="mpi", ranks=4, nodes=(1, 4))
 def test_mnnvl_allreduce_quant_unified(
     seq_lens: list[int],
     pattern: int,
@@ -960,6 +965,7 @@ def test_mnnvl_allreduce_quant_unified(
         trtllm_mnnvl_ar.MNNVLAllreduceFusionStrategy.TWOSHOT,
     ],
 )
+@pytest.mark.gpu_resources(count=4, launcher="mpi", ranks=4, nodes=(1, 4))
 def test_mnnvl_nvfp4_rejects_fp32(
     strategy: trtllm_mnnvl_ar.MNNVLAllreduceFusionStrategy,
 ):
@@ -1015,13 +1021,22 @@ def test_mnnvl_nvfp4_rejects_fp32(
 # Multi-node test:srun -A coreai_libraries_cudnn -N4 --container-image=<flashinfer_image> -J --mpi=pmix -- bash -c 'hostname && cd <path_to_flashinfer> && pip install -e . && python -m pytest tests/comm/test_trtllm_mnnvl_allreduce.py'
 
 
-@pytest.mark.parametrize(
-    "seq_lens",
-    [[1], [4], [15], [27, 11, 24, 256], [127], [998, 2048]],
+# Pairwise keeps every (seq_lens, hidden_size) pair, which selects one-shot or
+# two-shot, and every fusion x dtype kernel.
+@parametrize_product(
+    {
+        "seq_lens": [[1], [4], [15], [27, 11, 24, 256], [127], [998, 2048]],
+        "fusion": [False, True],
+        "dtype": [torch.float16, torch.bfloat16],
+        "hidden_size": [2880, 5120, 7168, 8192, 16384],
+    },
+    regular=pairwise_product_cases,
+    ids=lambda case: (
+        f"s{'_'.join(map(str, case[0]))}-{'fused' if case[1] else 'ar'}"
+        f"-{str(case[2]).removeprefix('torch.')}-h{case[3]}"
+    ),
 )
-@pytest.mark.parametrize("fusion", [False, True])
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("hidden_size", [2880, 5120, 7168, 8192, 16384])
+@pytest.mark.gpu_resources(count=4, launcher="mpi", ranks=4, nodes=(1, 4))
 def test_mnnvl_allreduce_refactored(
     monkeypatch, seq_lens: list[int], fusion: bool, dtype: torch.dtype, hidden_size: int
 ):
@@ -1043,10 +1058,20 @@ def test_mnnvl_twoshot_large_workspace_alignment(monkeypatch):
     )
 
 
-@pytest.mark.parametrize("seq_lens", [[1], [4], [15], [27, 11, 24], [127]])
-@pytest.mark.parametrize("fusion", [False, True])
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("hidden_size", [2048, 4096, 5120, 7168, 8192, 16384])
+@parametrize_product(
+    {
+        "seq_lens": [[1], [4], [15], [27, 11, 24], [127]],
+        "fusion": [False, True],
+        "dtype": [torch.float16, torch.bfloat16],
+        "hidden_size": [2048, 4096, 5120, 7168, 8192, 16384],
+    },
+    regular=pairwise_product_cases,
+    ids=lambda case: (
+        f"s{'_'.join(map(str, case[0]))}-{'fused' if case[1] else 'ar'}"
+        f"-{str(case[2]).removeprefix('torch.')}-h{case[3]}"
+    ),
+)
+@pytest.mark.gpu_resources(count=4, launcher="mpi", ranks=4, nodes=(1, 4))
 def test_mnnvl_allreduce_legacy(
     monkeypatch, seq_lens: list[int], fusion: bool, dtype: torch.dtype, hidden_size: int
 ):
@@ -1073,6 +1098,7 @@ def test_mnnvl_allreduce_legacy(
 @pytest.mark.parametrize("fusion", [False, True])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("hidden_size", [2880, 8192])
+@pytest.mark.gpu_resources(count=4, launcher="mpi", ranks=4, nodes=(1, 4))
 def test_mnnvl_allreduce_sentinel_patterns(
     monkeypatch,
     seq_lens: list[int],
@@ -1109,6 +1135,7 @@ def test_mnnvl_allreduce_sentinel_patterns(
 )
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("hidden_size", [2880, 5120, 8192])
+@pytest.mark.gpu_resources(count=4, launcher="mpi", ranks=4, nodes=(1, 4))
 def test_mnnvl_allreduce_rmsnorm_large_magnitude(
     monkeypatch,
     seq_lens: list[int],

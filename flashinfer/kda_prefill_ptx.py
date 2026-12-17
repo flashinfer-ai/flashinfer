@@ -1,3 +1,4 @@
+# Copyright 2026 Co-developed by KDA (Kernel Design Agents)
 # Copyright (c) 2026 by FlashInfer team.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -18,6 +19,7 @@ import math
 
 import torch
 
+from .kda_host_offsets import cu_seqlens_to_list, host_cu_seqlens_for
 from .kda_prefill import (
     RecurrentKDAPrefillWorkspace,
     _bind_workspace,
@@ -167,7 +169,9 @@ def _launch_ptx_kda(
     output,
     prefill_workspace,
 ):
+    """Bind or reuse a stream-owned plan and apply the public output/state contract."""
     from .kda_kernels.ptx.kda_fwd_fused import prepare_kda_forward
+    from .kda_kernels.ptx.optimized_launch import OptimizedLaunch, supports
 
     capturing = torch.cuda.is_current_stream_capturing()
     explicit = prefill_workspace is not None
@@ -194,6 +198,8 @@ def _launch_ptx_kda(
             if tensor is not None and _storage_ranges_overlap(initial_state, tensor):
                 raise ValueError("initial_state must not overlap other inputs")
     tensors = (q, k, v, g, beta, A_log, dt_bias, initial_state, cu_seqlens, out)
+    if cu_seqlens is not None:
+        host_cu_seqlens_for(cu_seqlens)
     cu_version = (
         None if cu_seqlens is None or cu_seqlens.is_inference() else cu_seqlens._version
     )
@@ -236,7 +242,7 @@ def _launch_ptx_kda(
             ):
                 offsets = entry["offsets"]
             else:
-                offsets = cu_seqlens.tolist()
+                offsets = cu_seqlens_to_list(cu_seqlens)
             if (
                 offsets[0] != 0
                 or offsets[-1] != B * T
@@ -283,7 +289,10 @@ def _launch_ptx_kda(
                     if initial_state is None
                     else initial_state
                 )
-                plan = prepare_kda_forward(
+                prepare = (
+                    OptimizedLaunch if supports(q, offsets) else prepare_kda_forward
+                )
+                plan = prepare(
                     q,
                     k,
                     v,

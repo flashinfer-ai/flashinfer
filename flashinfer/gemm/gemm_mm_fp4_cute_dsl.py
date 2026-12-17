@@ -31,6 +31,7 @@ def _blockscaled_gemm_cache_key_files() -> tuple:
         dense_blockscaled_gemm_sm100,
         dense_blockscaled_gemm_sm100_common,
         dense_blockscaled_gemm_sm103,
+        epilogue_utils,
     )
 
     return (
@@ -38,6 +39,20 @@ def _blockscaled_gemm_cache_key_files() -> tuple:
         dense_blockscaled_gemm_sm100.__file__,
         dense_blockscaled_gemm_sm100_common.__file__,
         dense_blockscaled_gemm_sm103.__file__,
+        epilogue_utils.__file__,
+    )
+
+
+def _blockscaled_mxfp8_gemm_cache_key_files() -> tuple:
+    """Source files whose content invalidates the on-disk mm_mxfp8 kernels."""
+    from . import gemm_base, gemm_mm_mxfp8_precompile
+    from .kernels import dense_blockscaled_gemm_sm100_splitk
+
+    return (
+        *_blockscaled_gemm_cache_key_files(),
+        dense_blockscaled_gemm_sm100_splitk.__file__,
+        gemm_mm_mxfp8_precompile.__file__,
+        gemm_base.__file__,
     )
 
 
@@ -59,6 +74,9 @@ def _compile_block_scaled_gemm(
     cache_module_name=None,
     device_index=None,
     per_token_alpha=None,
+    disk_kernel_name_fn=None,
+    cache_key_files_fn=None,
+    dynamic_max_active_clusters=False,
 ):
     """Compile a block-scaled GEMM kernel via CuTe DSL and cache it.
 
@@ -75,6 +93,10 @@ def _compile_block_scaled_gemm(
     For FP4 runners, ``ab_cutlass_dtype`` is ``Uint8`` because FP4 data is
     stored as uint8 in torch (2 FP4 values per byte); the kernel wrapper
     recasts from Uint8 to Float4E2M1FN internally.
+
+    With ``dynamic_max_active_clusters`` the compiled kernel takes the returned
+    ``max_active_clusters`` as its last launch argument, and its disk name does
+    not depend on the GPU, so jit-cache providers can ship it.
     """
     if device_index is None:
         device_index = torch.cuda.current_device()
@@ -102,6 +124,7 @@ def _compile_block_scaled_gemm(
         batch_size=batch_size,
         max_active_clusters=max_active_clusters,
         per_token_alpha=per_token_alpha,
+        dynamic_max_active_clusters=dynamic_max_active_clusters,
     )
 
     if cache_module_name is None:
@@ -109,11 +132,19 @@ def _compile_block_scaled_gemm(
     else:
         from ..jit.cute_dsl_core import build_and_load_cute_dsl_kernel
 
+        if disk_kernel_name_fn is None:
+            disk_kernel_name_fn = _blockscaled_kernel_disk_name
+        if cache_key_files_fn is None:
+            cache_key_files_fn = _blockscaled_gemm_cache_key_files
         compiled_gemm = build_and_load_cute_dsl_kernel(
             cache_module_name,
-            _blockscaled_kernel_disk_name(cache_key, batch_size, max_active_clusters),
+            disk_kernel_name_fn(
+                cache_key,
+                batch_size,
+                None if dynamic_max_active_clusters else max_active_clusters,
+            ),
             compile_kernel,
-            extra_key_files=_blockscaled_gemm_cache_key_files(),
+            extra_key_files=cache_key_files_fn(),
         )
 
     result = (compiled_gemm, max_active_clusters)
@@ -166,6 +197,164 @@ def _blockscaled_kernel_disk_name(cache_key, batch_size, max_active_clusters):
     )
 
 
+def _mm_mxfp8_cache_key(
+    sf_vec_size,
+    mma_tiler_mn,
+    cluster_shape_mn,
+    swap_ab,
+    use_prefetch,
+    enable_pdl,
+    out_dtype,
+    split_k_slices,
+):
+    """In-memory and on-disk specialization key for SM100 mm_mxfp8."""
+    return (
+        sf_vec_size,
+        mma_tiler_mn,
+        cluster_shape_mn,
+        swap_ab,
+        use_prefetch,
+        enable_pdl,
+        out_dtype,
+        split_k_slices,
+    )
+
+
+def _mxfp8_blockscaled_kernel_disk_name(cache_key, batch_size, max_active_clusters):
+    """On-disk kernel name encoding every SM100 mm_mxfp8 codegen parameter.
+
+    ``max_active_clusters`` None means the kernel takes it at launch.
+    """
+    (
+        sf_vec_size,
+        mma_tiler_mn,
+        cluster_shape_mn,
+        swap_ab,
+        use_prefetch,
+        enable_pdl,
+        out_dtype,
+        split_k_slices,
+    ) = cache_key
+    dtype = str(out_dtype).removeprefix("torch.")
+    return (
+        f"sf{sf_vec_size}_t{mma_tiler_mn[0]}x{mma_tiler_mn[1]}"
+        f"_c{cluster_shape_mn[0]}x{cluster_shape_mn[1]}"
+        f"_swap{int(swap_ab)}_pf{int(use_prefetch)}"
+        f"_pdl{int(enable_pdl)}_{dtype}_splitk{split_k_slices}"
+        f"_b{batch_size}_mac{'dyn' if max_active_clusters is None else max_active_clusters}"
+    )
+
+
+def _mm_mxfp8_sm107_cache_key(
+    mma_tiler_mn, cluster_shape_mn, swap_ab, mma_inst_shape_m, out_dtype
+):
+    """In-memory and on-disk specialization key for SM107 mm_mxfp8."""
+    return (mma_tiler_mn, cluster_shape_mn, swap_ab, mma_inst_shape_m, out_dtype)
+
+
+def _mxfp8_sm107_kernel_disk_name(cache_key, batch_size, max_active_clusters):
+    """On-disk kernel name encoding every SM107 mm_mxfp8 codegen parameter.
+
+    The SM107 kernel's MMA inst/tiler K are module constants, so they are
+    covered by the source fingerprint rather than the name.
+    """
+    mma_tiler_mn, cluster_shape_mn, swap_ab, mma_inst_shape_m, out_dtype = cache_key
+    dtype = str(out_dtype).removeprefix("torch.")
+    return (
+        f"t{mma_tiler_mn[0]}x{mma_tiler_mn[1]}"
+        f"_c{cluster_shape_mn[0]}x{cluster_shape_mn[1]}"
+        f"_swap{int(swap_ab)}_im{mma_inst_shape_m}_{dtype}"
+        f"_b{batch_size}_mac{max_active_clusters}"
+    )
+
+
+def _blockscaled_mxfp8_sm107_cache_key_files() -> tuple:
+    """Source files whose content invalidates the on-disk SM107 mm_mxfp8 kernels."""
+    from . import gemm_base
+    from .kernels import (
+        dense_blockscaled_gemm_sm100,
+        dense_blockscaled_gemm_sm100_common,
+        dense_blockscaled_gemm_sm107,
+        epilogue_utils,
+        utils as kernel_utils,
+    )
+
+    # Include the SM100 base, epilogue helpers, and SM107 MMA K constants.
+    return (
+        __file__,
+        dense_blockscaled_gemm_sm107.__file__,
+        dense_blockscaled_gemm_sm100.__file__,
+        dense_blockscaled_gemm_sm100_common.__file__,
+        epilogue_utils.__file__,
+        kernel_utils.__file__,
+        gemm_base.__file__,
+    )
+
+
+def _mm_mxfp8_sm120_cache_key(
+    sf_vec_size,
+    mma_tiler_mn,
+    cluster_shape_mn,
+    swap_ab,
+    use_prefetch,
+    kernel_type,
+    use_tma_store,
+    enable_pdl,
+    out_dtype,
+):
+    """In-memory and on-disk specialization key for SM120 (b12x) mm_mxfp8."""
+    return (
+        sf_vec_size,
+        mma_tiler_mn,
+        cluster_shape_mn,
+        swap_ab,
+        use_prefetch,
+        kernel_type,
+        use_tma_store,
+        enable_pdl,
+        out_dtype,
+    )
+
+
+def _mxfp8_sm120_kernel_disk_name(cache_key, batch_size, max_active_clusters):
+    """On-disk kernel name encoding every SM120 mm_mxfp8 codegen parameter."""
+    (
+        sf_vec_size,
+        mma_tiler_mn,
+        cluster_shape_mn,
+        swap_ab,
+        use_prefetch,
+        kernel_type,
+        use_tma_store,
+        enable_pdl,
+        out_dtype,
+    ) = cache_key
+    tma = "x" if use_tma_store is None else int(use_tma_store)
+    dtype = str(out_dtype).removeprefix("torch.")
+    return (
+        f"sf{sf_vec_size}_t{mma_tiler_mn[0]}x{mma_tiler_mn[1]}"
+        f"_c{cluster_shape_mn[0]}x{cluster_shape_mn[1]}"
+        f"_swap{int(swap_ab)}_pf{int(use_prefetch)}_{kernel_type}"
+        f"_tma{tma}_pdl{int(enable_pdl)}_{dtype}"
+        f"_b{batch_size}_mac{max_active_clusters}"
+    )
+
+
+def _blockscaled_mxfp8_sm120_cache_key_files() -> tuple:
+    """Source files whose content invalidates the on-disk SM120 mm_mxfp8 kernels."""
+    from ..cute_dsl import utils as cute_dsl_utils
+    from . import gemm_mm_mxfp8_cute_dsl
+    from .kernels import dense_blockscaled_gemm_sm120_b12x
+
+    # cute_dsl.utils builds the kernel's scale-factor shared-memory layouts.
+    return (
+        __file__,
+        dense_blockscaled_gemm_sm120_b12x.__file__,
+        cute_dsl_utils.__file__,
+        gemm_mm_mxfp8_cute_dsl.__file__,
+    )
+
+
 def _make_blockscaled_gemm_compile_fn(
     gemm,
     ab_cutlass_dtype,
@@ -179,12 +368,48 @@ def _make_blockscaled_gemm_compile_fn(
     batch_size,
     max_active_clusters,
     per_token_alpha=None,
+    dynamic_max_active_clusters=False,
 ):
     """Build a zero-arg closure that runs ``cute.compile`` for gemm."""
     import cutlass
     import cutlass.cute as cute
 
     from cutlass.cute.runtime import make_ptr
+
+    # The kernels type max_active_clusters as Constexpr (public classes, other
+    # callers). Only the top-level annotation decides what becomes a launch
+    # argument, so this wrapper makes it one without changing the kernels.
+    @cute.jit
+    def dynamic_occupancy_wrapper(
+        mA: cute.Tensor,
+        mB: cute.Tensor,
+        mC: cute.Tensor,
+        sf_m: cutlass.Int64,
+        sf_n: cutlass.Int64,
+        sf_k: cutlass.Int64,
+        l: cutlass.Constexpr,
+        a_sf_ptr: cute.Pointer,
+        b_sf_ptr: cute.Pointer,
+        alpha_tensor: cute.Tensor,
+        max_active_clusters: cutlass.Int32,
+        current_stream,
+        swap_ab: cutlass.Constexpr,
+    ):
+        gemm.wrapper(
+            mA,
+            mB,
+            mC,
+            sf_m,
+            sf_n,
+            sf_k,
+            l,
+            a_sf_ptr,
+            b_sf_ptr,
+            alpha_tensor,
+            max_active_clusters,
+            current_stream,
+            swap_ab,
+        )
 
     def compile_kernel():
         sym_m = cute.sym_int()
@@ -230,7 +455,7 @@ def _make_blockscaled_gemm_compile_fn(
         stream_fake = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
 
         return cute.compile(
-            gemm.wrapper,
+            dynamic_occupancy_wrapper if dynamic_max_active_clusters else gemm.wrapper,
             a_fake,
             b_fake,
             c_fake,
@@ -241,7 +466,9 @@ def _make_blockscaled_gemm_compile_fn(
             a_sf_ptr,
             b_sf_ptr,
             alpha_fake,
-            max_active_clusters,
+            cutlass.Int32(max_active_clusters)
+            if dynamic_max_active_clusters
+            else max_active_clusters,
             stream_fake,
             swap_ab,
             options="--opt-level 2 --enable-tvm-ffi",
@@ -253,18 +480,56 @@ def _make_blockscaled_gemm_compile_fn(
 _CUTE_DSL_ALPHA_ONE_CACHE: dict = {}
 
 
-def _prepare_alpha_for_launch(alpha_tensor, device):
+def _prepare_alpha_for_launch(
+    alpha_tensor: Optional[torch.Tensor], device: torch.device
+) -> torch.Tensor:
     """Prepare alpha as a 1-dim float32 device tensor with shape [1].
 
-    When *alpha_tensor* is ``None``, returns a cached ``tensor([1.0])``
-    on *device* (allocated once, reused forever).
+    When *alpha_tensor* is ``None``, returns a cached 1.0 on *device*. The
+    first such call outside CUDA graph capture creates it, and the 1.0 is
+    filled before the tensor is cached. During capture with the cache
+    still empty, it returns a new 1.0 that is not cached. Call it on the
+    stream the kernel launches on: the capture check reads the current stream.
+    The first call outside capture synchronizes its private stream, which
+    CUDA does not allow while another thread is capturing in global mode, so
+    make that call before such a capture starts. On a device that is not
+    CUDA, the first call creates and caches the 1.0 directly. The cached
+    1.0 is shared by every caller on that device, so never write to it.
+
+    A given *alpha_tensor* is converted to float32 on *device* (no copy when
+    it already is a float32 tensor on *device*) and reshaped to [1]. During
+    capture, pass it already on *device*: a copy from host memory is not
+    allowed there.
     """
     if alpha_tensor is None:
+        if device.type == "cuda" and device.index is None:
+            device = torch.device("cuda", torch.cuda.current_device())
         cached = _CUTE_DSL_ALPHA_ONE_CACHE.get(device)
+        if cached is None and device.type != "cuda":
+            # No capture or stream on other devices: create a 1.0 and cache
+            # it; setdefault returns the one cached first.
+            fresh = torch.ones(1, dtype=torch.float32, device=device)
+            return _CUTE_DSL_ALPHA_ONE_CACHE.setdefault(device, fresh)
         if cached is None:
-            cached = torch.tensor([1.0], dtype=torch.float32, device=device)
-            _CUTE_DSL_ALPHA_ONE_CACHE[device] = cached
+            # During CUDA graph capture, do not create the cached 1.0. The
+            # private-stream fill and synchronize below are not allowed there,
+            # and a fill captured instead would run only when that graph
+            # replays. Each capture records its own fill instead.
+            with torch.cuda.device(device):
+                capturing = torch.cuda.is_current_stream_capturing()
+            if capturing:
+                return torch.ones(1, dtype=torch.float32, device=device)
+            # Fill on a private stream and synchronize only that stream; the
+            # caller's stream is not synchronized. The fill completes before
+            # the tensor is cached, so a later caller that takes it from the
+            # cache sees 1.0.
+            stream = torch.cuda.Stream(device=device)
+            with torch.cuda.stream(stream):
+                fresh = torch.ones(1, dtype=torch.float32, device=device)
+            stream.synchronize()
+            cached = _CUTE_DSL_ALPHA_ONE_CACHE.setdefault(device, fresh)
         return cached
+    alpha_tensor = alpha_tensor.to(device=device, dtype=torch.float32)
     if alpha_tensor.dim() == 0:
         return alpha_tensor.unsqueeze(0)
     return alpha_tensor.reshape(1)
@@ -344,8 +609,7 @@ def _mm_fp4_precompile_worker(payload):
             compile_fn,
             _hash_source_files(tuple(payload["key_files"])),
         )
-        if not spec.is_compiled:
-            spec.compile_and_persist()
+        spec.compile_and_persist(force=False)
         return (kernel_name, None)
     except Exception as e:  # noqa: BLE001 -- reported to the parent
         return (kernel_name, f"{type(e).__name__}: {e}")
@@ -426,18 +690,29 @@ def _get_mm_fp4_cute_dsl_compile_workers() -> int:
 
 
 def _run_mm_fp4_precompile_pool(payloads) -> None:
-    """Compile mm_fp4 tactics into the on-disk cache with a subprocess pool.
+    """Compile mm_fp4 tactics with workers shared by the autotune context.
 
-    Each subprocess runs _mm_fp4_precompile_worker.
+    Each device's pool is sized on first use and released when the outermost
+    tuning-enabled context exits. Calls outside a context use a temporary pool.
     """
     from multiprocessing import get_context
 
-    num_workers = min(_get_mm_fp4_cute_dsl_compile_workers(), len(payloads))
-    logger.info(
-        f"[mm_fp4 cute-dsl] precompiling {len(payloads)} tactics "
-        f"with {num_workers} workers"
-    )
-    with get_context("spawn").Pool(num_workers) as pool:
+    from ..autotuner._resources import get_tuning_resource
+
+    logger.info(f"[mm_fp4 cute-dsl] precompiling {len(payloads)} tactics")
+
+    def make_pool():
+        num_workers = min(_get_mm_fp4_cute_dsl_compile_workers(), len(payloads))
+        logger.info(f"[mm_fp4 cute-dsl] starting {num_workers} compile workers")
+        return get_context("spawn").Pool(num_workers)
+
+    # Size once: live workers themselves lower the available host memory.
+    key = ("mm_fp4_compile_pool", payloads[0]["device_index"])
+    pool = get_tuning_resource(key, make_pool)
+    if pool is None:
+        with make_pool() as pool:
+            results = pool.map(_mm_fp4_precompile_worker, payloads)
+    else:
         results = pool.map(_mm_fp4_precompile_worker, payloads)
     for kernel_name, err in results:
         if err is not None:

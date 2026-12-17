@@ -19,7 +19,7 @@ weight-memory budget so one config never hogs the GPU (parallel-CI-friendly), pl
 larger-end shapes. Large expert counts are reached with small H/I and/or **expert-parallel shards**
 (global>local + ``local_expert_offset``, the real deployment shape), not by filling the GPU.
 
-A shared ledger (``tests/test_helpers/fuzz_ledger.py``) manages tracked
+A shared ledger (``tests/infra/test_helpers/fuzz_ledger.py``) manages tracked
 wrong-answer and crash-class findings. It is currently empty because gh #3547
 and #3957 are fixed and covered by regressions.
 
@@ -186,6 +186,7 @@ from flashinfer.fused_moe import (
     MoEWeightPack,
     RoutingInputMode,
 )
+from flashinfer.fused_moe import get_colonels_tactics
 from flashinfer.fused_moe.api import (
     # Typed activation values
     GELU,
@@ -206,6 +207,8 @@ from flashinfer.fused_moe.api import (
     CudnnGroupedGemmFp8PerTensorConfig,
     CudnnGroupedGemmMxfp8Config,
     CudnnGroupedGemmNvfp4Config,
+    ColonelsBf16Config,
+    ColonelsFp8BlockConfig,
     CutlassBf16Config,
     CutlassFp8BlockConfig,
     CutlassFp8PerTensorConfig,
@@ -246,7 +249,7 @@ from flashinfer.tllm_enums import RoutingMethodType
 from flashinfer.utils import get_compute_capability
 from tests.moe.utils import fp8_per_tensor_global_scale, fp8_per_tensor_requant_hook
 
-from tests.test_helpers.fuzz_ledger import FuzzLedger
+from tests.infra.test_helpers.fuzz_ledger import FuzzLedger
 
 NUM_TESTS = int(os.environ.get("FLASHINFER_UMOE_FUZZ_NUM_TESTS", "160"))
 # Debug knob: comma-separated backend_key allowlist (e.g. "cute_dsl") to run a
@@ -292,6 +295,8 @@ pytestmark = [
 # code. A "True" backend MUST reproduce bitwise; flip to False only with evidence (and ideally an
 # upstream note), because a deterministic->non-deterministic regression is exactly a bug to catch.
 _DETERMINISTIC = {
+    "colonels_bf16": False,  # BF16 atomic accumulation in the fused down projection
+    "colonels_fp8_block": False,  # same atomic accumulation contract
     "cutlass_bf16": True,
     "cutlass_w4a16": True,
     "trtllm_fp4_routed": True,  # bitwise-stable across reruns in calibration
@@ -304,7 +309,7 @@ _DETERMINISTIC = {
 # absent until repeated-run bitwise calibration is completed on SM90 and
 # SM120/SM121 respectively.
 
-# Known-bug ledger (shared mechanism: tests/test_helpers/fuzz_ledger.py). Two severities:
+# Known-bug ledger (shared mechanism: tests/infra/test_helpers/fuzz_ledger.py). Two severities:
 # quarantine=False entries are RUN with a tolerated wrong answer (xpass flags the fix);
 # quarantine=True entries are xfailed up front and never launch (crash / device-state class --
 # one such config poisons the CUDA context for every later test in the process).
@@ -1215,7 +1220,7 @@ _DTYPE = {
     ),
     "bf16": DTypeHandler(
         variant="bf16",
-        candidate_configs=(TrtllmBf16Config, CutlassBf16Config),
+        candidate_configs=(TrtllmBf16Config, CutlassBf16Config, ColonelsBf16Config),
         snap=_bf16_snap,
         make_act_pack=_bf16_act_pack,
         make_act_pack_logits=_bf16_act_pack_logits,
@@ -1227,7 +1232,7 @@ _DTYPE = {
     ),
     "deepseekfp8": DTypeHandler(
         variant="deepseekfp8",
-        candidate_configs=(TrtllmFp8BlockConfig,),
+        candidate_configs=(TrtllmFp8BlockConfig, ColonelsFp8BlockConfig),
         snap=_block_fp8_snap,
         make_act_pack=lambda x, ids, weights: _block_fp8_act_pack(
             x, ids, weights, variant="deepseekfp8"
@@ -2953,6 +2958,23 @@ def test_unified_moe_fuzz(cfg):
         BackendCfg
         for BackendCfg in handler.candidate_configs
         if BackendCfg in _BACKEND_RUNNERS and BackendCfg.supported(sm)
+    ]
+    activation = _activation_for(cfg)
+    # Colonels uses fixed default SwiGLU parameters and an aligned fused GEMM.
+    wired_backends = [
+        B
+        for B in wired_backends
+        if B not in (ColonelsBf16Config, ColonelsFp8BlockConfig)
+        or (
+            (
+                activation == SwiGLU()
+                or (B is ColonelsBf16Config and isinstance(activation, ReLU2))
+            )
+            and any(
+                t.supports_shape(cfg.hidden, cfg.intermediate, activation.is_gated)
+                for t in get_colonels_tactics(sm, fp8=B is ColonelsFp8BlockConfig)
+            )
+        )
     ]
     if cfg.is_fromlogits:
         # In-kernel routing restricts to FromLogits-capable backends (CuteDSL is pre-routed-only,

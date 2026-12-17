@@ -61,16 +61,33 @@
 #include "./moe_gemm_template_dispatch_tma_ws.h"
 #include "./moe_gemm_template_dispatch_tma_ws_mixed_dtype.h"
 #include "./moe_tma_warp_specialized_traits.h"
+#include "flashinfer/trtllm/common/config.h"
 #include "tensorrt_llm/common/assert.h"
 #include "tensorrt_llm/common/cudaUtils.h"
 #include "tensorrt_llm/common/logger.h"
 #include "tensorrt_llm/kernels/cutlass_kernels/cutlass_heuristic.h"
 #include "tensorrt_llm/kernels/cutlass_kernels/cutlass_type_conversion.h"
 
-namespace tensorrt_llm::kernels::cutlass_kernels_oss {
+TRTLLM_NAMESPACE_BEGIN
+
+namespace kernels::cutlass_kernels_oss {
 #if defined(ENABLE_FP4)
 using tensorrt_llm::kernels::cutlass_kernels::Fp4Type;
 #endif
+
+// MSVC workaround: Helper to force dependent type resolution.
+// MSVC has a known bug where it fails to resolve nested dependent types
+// from template aliases (C3083/C2039). By wrapping the access in a
+// dedicated struct template, MSVC is forced to fully instantiate the
+// base type before accessing its members.
+template <typename DefaultGemmGroupedType>
+struct MoeGemmKernelTraits {
+  using GemmKernel = typename DefaultGemmGroupedType::GemmKernel;
+  using Mma = typename GemmKernel::Mma;
+  using Epilogue = typename GemmKernel::Epilogue;
+  using ThreadblockSwizzle = typename GemmKernel::ThreadblockSwizzle;
+  static constexpr auto kGroupScheduleMode = GemmKernel::kGroupScheduleMode;
+};
 
 // ============================= Variable batched Gemm things ===========================
 template <typename T, typename WeightType, typename GemmOutputType, typename arch,
@@ -150,7 +167,9 @@ struct genericMoeGemmKernelLauncher {
 #endif
 
       // Finally, set up the kernel.
-      using GemmKernel_ = typename cutlass::gemm::kernel::DefaultGemmGrouped<
+      // MSVC workaround: use MoeGemmKernelTraits helper to force MSVC to fully
+      // resolve the dependent type chain before accessing nested members.
+      using DefaultGemmGroupedType_ = cutlass::gemm::kernel::DefaultGemmGrouped<
           ElementType, cutlass::layout::RowMajor, cutlass::ComplexTransform::kNone,
           MixedGemmArchTraits::ElementsPerAccessA, CutlassWeightType,
           typename MixedGemmArchTraits::LayoutB, cutlass::ComplexTransform::kNone,
@@ -158,14 +177,15 @@ struct genericMoeGemmKernelLauncher {
           ElementAccumulator, typename MixedGemmArchTraits::OperatorClass, arch, ThreadblockShape,
           WarpShape, typename MixedGemmArchTraits::InstructionShape, EpilogueOp,
           cutlass::gemm::threadblock::GemmBatchedIdentityThreadblockSwizzle, Stages,
-          cutlass::gemm::kernel::GroupScheduleMode::kDeviceOnly, TaggedOperator>::GemmKernel;
+          cutlass::gemm::kernel::GroupScheduleMode::kDeviceOnly, TaggedOperator>;
+
+      using Traits_ = MoeGemmKernelTraits<DefaultGemmGroupedType_>;
 
       using GemmKernel =
-          cutlass::gemm::kernel::MoeFCGemm<typename GemmKernel_::Mma,
-                                           typename GemmKernel_::Epilogue,
-                                           typename GemmKernel_::ThreadblockSwizzle,
+          cutlass::gemm::kernel::MoeFCGemm<typename Traits_::Mma, typename Traits_::Epilogue,
+                                           typename Traits_::ThreadblockSwizzle,
                                            arch,  // Ensure top level arch is used for dispatch
-                                           GemmKernel_::kGroupScheduleMode>;
+                                           Traits_::kGroupScheduleMode>;
 
       using GemmGrouped = cutlass::gemm::device::GemmGrouped<GemmKernel>;
 
@@ -530,9 +550,13 @@ void dispatchMoeGemmToCutlass(
   }
 }
 
-}  // namespace tensorrt_llm::kernels::cutlass_kernels_oss
+}  // namespace kernels::cutlass_kernels_oss
 
-namespace tensorrt_llm::kernels::cutlass_kernels {
+TRTLLM_NAMESPACE_END
+
+TRTLLM_NAMESPACE_BEGIN
+
+namespace kernels::cutlass_kernels {
 
 template <typename T, typename WeightType, typename OutputType, typename ScaleBiasType,
           bool IsMXFPX, Sm90Wfp4Afp8ScaleMode Sm90Wfp4Afp8Mode>
@@ -1026,7 +1050,7 @@ size_t MoeGemmRunner<T, WeightType, OutputType, ScaleBiasType, IsMXFPX,
                                   std::is_same_v<WeightType, __nv_bfloat16>)) {
         CALC_SIZE_FUSION(TmaWarpSpecializedGroupedGemmInput::EpilogueFusion::ACTIVATION);
       }
-      if (sm_ == 90) {
+      if (sm_ >= 90) {
         CALC_SIZE_FUSION(TmaWarpSpecializedGroupedGemmInput::EpilogueFusion::FINALIZE);
       }
 
@@ -1153,4 +1177,6 @@ int MoeGemmRunner<T, WeightType, OutputType, ScaleBiasType, IsMXFPX, Sm90Wfp4Afp
   return occupancy;
 }
 
-}  // namespace tensorrt_llm::kernels::cutlass_kernels
+}  // namespace kernels::cutlass_kernels
+
+TRTLLM_NAMESPACE_END

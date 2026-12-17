@@ -95,8 +95,8 @@ void CutlassGroupGemmFP8GroupwiseScaledSM120(
   CHECK_CONTIGUOUS(SFA);
   CHECK_CONTIGUOUS(SFB);
 
-  // Get max_m from SFA shape
-  int max_m = SFA.size(SFA.ndim() > 1 ? 1 : 0);
+  // Get max_m (row count) from SFA shape for MN-major layout
+  int max_m = static_cast<int>(SFA.size(SFA.ndim() > 1 ? 1 : 0) * scale_granularity_m);
 
   DISPATCH_DLPACK_INPUT_OUTPUT_DTYPE(A.dtype(), D.dtype(), c_type_in, c_type_out, [&] {
     return DISPATCH_SCALE_MAJOR_K(scale_major_mode, SCALE_MAJOR_K, [&] {
@@ -116,7 +116,10 @@ void CutlassGroupGemmFP8GroupwiseScaledSM120(
                 static_cast<float*>(SFA.data_ptr()), static_cast<float*>(SFB.data_ptr()),
                 static_cast<cutlass_t_out*>(D.data_ptr()), static_cast<int*>(m_indptr.data_ptr()),
                 max_m, n, k, num_groups, stream);
-            return status == cudaSuccess;
+            TVM_FFI_ICHECK_EQ(status, cudaSuccess)
+                << "Failed to run cutlass fp8 group gemm groupwise scaled sm120: "
+                << cudaGetErrorString(status);
+            return true;
           });
     });
   });

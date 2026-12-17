@@ -2492,6 +2492,34 @@ def prepare_cutlass_humming_weights(
     }
 
 
+def _cute_dsl_gated_weight_group_size(
+    device: torch.device, swap_ab: bool = False, pair=None
+) -> int:
+    """Resolve the gated row layout and reject unsupported swap-AB targets.
+
+    ``pair``: the (weight, activation) ``QuantFormat`` pair, given by the
+    weight preparation and the runner: SM107 takes swap-AB for NVFP4×NVFP4
+    only, so the other pairs are rejected before any weight is quantized
+    (None: the layout only, no pair check)."""
+    if not isinstance(swap_ab, bool):
+        raise TypeError("swap_ab must be a bool")
+    if not swap_ab:
+        return 64
+    arch = get_compute_capability(torch.device(device))
+    if arch in ((10, 0), (10, 3)):
+        return 16
+    if arch == (10, 7):
+        from .api import QuantFormat
+
+        if pair is None or pair == (QuantFormat.NVFP4, QuantFormat.NVFP4):
+            return 16
+        raise ValueError(
+            "CuTe DSL MoE swap_ab=True on SM107 supports NVFP4×NVFP4 only, "
+            f"got {pair[0].name}×{pair[1].name}"
+        )
+    raise ValueError("CuTe DSL MoE swap_ab=True requires SM100, SM103 or SM107")
+
+
 def _interleave_linear_and_gate(
     x: torch.Tensor, group_size: int = 64, dim: int = -1
 ) -> torch.Tensor:
@@ -2506,6 +2534,51 @@ def _interleave_linear_and_gate(
     return x
 
 
+@flashinfer_api
+def interleave_cute_dsl_moe_weights(
+    weight: torch.Tensor, block_scales: torch.Tensor, swap_ab: bool = False
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Interleave gated FC1 weights and row-major scales for split CuTe DSL MoE.
+
+    Inputs have shape ``[experts, 2 * intermediate_size, packed_k]`` and
+    ``[experts, 2 * intermediate_size, scale_k]``, with contiguous ``[up, gate]``
+    halves. ``swap_ab`` must match the execution API: False uses 64-row groups;
+    True uses 16-row groups for SM100/SM103. CPU and CUDA tensors are supported.
+    Use this before scale swizzling and MMA-layout conversion, once per
+    checkpoint load.
+
+    Returns tensors with the same shapes and dtypes. This only permutes rows;
+    it does not requantize weights or change global/input scales. It applies to
+    gated FC1 in W4A4, W4A8, W4A16 and MXFP8 modes, not FC2 or non-gated FC1.
+
+    Parameters
+    ----------
+    weight : torch.Tensor
+        Expert weights with contiguous ``[up, gate]`` halves.
+    block_scales : torch.Tensor
+        Corresponding row-major block scales on the same device as ``weight``.
+    swap_ab : bool
+        Use the 16-row swap-AB layout instead of the original 64-row layout.
+    """
+    if weight.ndim != 3 or block_scales.ndim != 3:
+        raise ValueError("Expected 3D expert weights and row-major block scales")
+    if weight.shape[:2] != block_scales.shape[:2]:
+        raise ValueError(
+            "Weights and block scales must have matching expert/row dimensions"
+        )
+    if weight.device != block_scales.device:
+        raise ValueError("Weights and block scales must be on the same device")
+    if not isinstance(swap_ab, bool):
+        raise TypeError("swap_ab must be a bool")
+    group_size = 16 if swap_ab else 64
+    if weight.shape[1] % (2 * group_size):
+        raise ValueError(f"Each up/gate half must have a multiple of {group_size} rows")
+    return (
+        _interleave_linear_and_gate(weight, group_size=group_size, dim=1),
+        _interleave_linear_and_gate(block_scales, group_size=group_size, dim=1),
+    )
+
+
 def prepare_cute_dsl_weights(
     w1_bf16: torch.Tensor,
     w2_bf16: torch.Tensor,
@@ -2517,11 +2590,16 @@ def prepare_cute_dsl_weights(
     activation=None,
     device: Optional[torch.device] = None,
     nvfp4_4over6: Optional[NVFP44Over6Config] = None,
-) -> Dict[str, torch.Tensor]:
+    swap_ab: bool = False,
+) -> Dict[str, Union[torch.Tensor, int]]:
     """Build the CuteDSL ``cute_dsl`` weight view.
 
     Gemm1 weights get the linear/gate interleave only for gated activations;
     non-gated ones (ReLU2) skip it and keep their ``[E, I, H]`` rows as-is.
+    The default preserves 64-row up/gate groups. ``swap_ab=True`` selects
+    16-row groups on SM100/SM103 (and on SM107 for NVFP4×NVFP4 only; other
+    pairs are rejected there before anything is quantized) and must match the
+    execution configuration.
     ``quant`` selects NVFP4×NVFP4, MXFP4×MXFP8, MXFP8×MXFP8, or NVFP4×BF16
     (CuTe-DSL W4A16). Starts from the same canonical bf16 expert weights as
     :func:`prepare_trtllm_fp4_weights`, so a single weight set can feed both
@@ -2535,6 +2613,8 @@ def prepare_cute_dsl_weights(
         Expert geometry.
     device : torch.device, optional
         Target device; defaults to ``w1_bf16.device``.
+    swap_ab : bool
+        Select the Blackwell activations-on-B layout; defaults to False.
     nvfp4_4over6 : NVFP44Over6Config or None
         The 4over6 recipe the runtime activation quantizer will be given.
         Selects ``fc2_input_scale`` only (``1 / (6 * e4m3_max)``, the value
@@ -2547,7 +2627,8 @@ def prepare_cute_dsl_weights(
     dict
         Keys expected by ``CuteDslRunner.pack_inputs``: ``w1_weight``,
         ``w1_weight_sf``, ``w1_alpha``, ``fc2_input_scale``, ``w2_weight``,
-        ``w2_weight_sf``, ``w2_alpha``.
+        ``w2_weight_sf``, ``w2_alpha``. Gated views also record
+        ``gated_weight_group_size`` for layout validation.
     """
     from ..cute_dsl.utils import convert_sf_to_mma_layout
     from ..fp4_quantization import fp4_quantize
@@ -2565,6 +2646,7 @@ def prepare_cute_dsl_weights(
 
     if device is None:
         device = w1_bf16.device
+    group_size = _cute_dsl_gated_weight_group_size(device, swap_ab, quant.pair)
     # Honor the documented device target (no-op if already resident); avoids
     # mixed-device ops when canonical weights are on CPU.
     w1_bf16 = w1_bf16.to(device)
@@ -2597,7 +2679,7 @@ def prepare_cute_dsl_weights(
     activation = _normalize_activation(activation)
     gemm1_rows = _gemm1_rows(intermediate_size, activation)
     w1_interleaved = (
-        _interleave_linear_and_gate(w1_bf16, group_size=64, dim=1)
+        _interleave_linear_and_gate(w1_bf16, group_size=group_size, dim=1)
         if activation.is_gated
         else w1_bf16
     )
@@ -2628,7 +2710,7 @@ def prepare_cute_dsl_weights(
     )
 
     ones = torch.ones(num_local_experts, device=device, dtype=torch.float32)
-    view = {
+    view: Dict[str, Union[torch.Tensor, int]] = {
         "w1_weight": w1_weight,
         "w1_weight_sf": w1_weight_sf,
         "w1_alpha": ones,
@@ -2636,6 +2718,8 @@ def prepare_cute_dsl_weights(
         "w2_weight_sf": w2_weight_sf,
         "w2_alpha": ones,
     }
+    if activation.is_gated:
+        view["gated_weight_group_size"] = group_size
     if not (is_mxfp4 or is_mxfp8):
         # A pinned recipe fixes the GEMM2-input scale to 1 / (6 * e4m3_max).
         # w2_bf16 is passed for its device only.
@@ -2759,6 +2843,96 @@ def prepare_b12x_nvfp4_weights(
         "w2_weight": w2_weight,
         "w2_weight_sf": w2_weight_sf,
         "w2_alpha": w2_alpha,
+    }
+
+
+def prepare_specialized_w4a16_weights(
+    w1_fp4: torch.Tensor,
+    w1_blockscale: torch.Tensor,
+    w1_global_scale: torch.Tensor,
+    w2_fp4: torch.Tensor,
+    w2_blockscale: torch.Tensor,
+    w2_global_scale: torch.Tensor,
+    *,
+    activation: str,
+    source_format: str = "modelopt",
+) -> Dict[str, Union[torch.Tensor, str]]:
+    """Build the SM120 ``specialized_w4a16`` weight view.
+
+    The specialized module's documented contract: ROW-MAJOR group-16 block
+    scales at the exact unpadded geometry (``w1_weight_sf`` is
+    ``[E, I, H/16]``, ``w2_weight_sf`` is ``[E, H, I/16]``), fixed to
+    E=128, top_k=6, H=2688, I=1856, non-gated ReLU^2. This is NOT the stock
+    b12x layout — the stock path stores scales in 128-row-padded swizzled
+    form (``[E, 1920, 168]`` for w1 at this geometry) — so the two views are
+    not interchangeable and neither runner aliases the other's.
+
+    No conversion is performed: checkpoint tensors already in the row-major
+    group-16 layout are validated and returned (the per-expert global scales
+    are normalized to FP32 alphas, with the ``compressed_tensors``
+    reciprocal convention applied). A layout mismatch raises here, at
+    preparation time, instead of at the first forward. Deliberately
+    independent of the stock CuTe-DSL machinery: the specialized backend
+    needs neither that package nor the swizzled scale cache.
+
+    Register the result with
+    ``MoEWeightPack.prepare_for("specialized_w4a16", ...)``.
+    """
+    from .specialized_moe_nvfp4_w4a16_sm120 import _C
+
+    E = int(_C["num_experts"])
+    H = int(_C["hidden_size"])
+    I = int(_C["intermediate_size"])
+    if activation != _C["activation"]:
+        raise ValueError(
+            f"the specialized W4A16 kernels serve only "
+            f"activation={_C['activation']!r}; got {activation!r}"
+        )
+    source_format = source_format.lower()
+    if source_format not in ("modelopt", "compressed_tensors"):
+        raise ValueError(
+            "the specialized W4A16 view takes source_format 'modelopt' or "
+            f"'compressed_tensors', got {source_format!r}"
+        )
+
+    def _source_global_scale(global_scale, *, source_format):
+        # Same convention as the stock path: compressed_tensors stores the
+        # reciprocal of the modelopt per-expert alpha.
+        if source_format == "compressed_tensors":
+            return (1.0 / global_scale).to(torch.float32).contiguous()
+        return global_scale.contiguous()
+
+    def _checked(name, t, shape, dtype):
+        if not isinstance(t, torch.Tensor) or t.dtype != dtype:
+            raise TypeError(f"{name} must be a {dtype} tensor")
+        if tuple(t.shape) != shape:
+            raise ValueError(
+                f"{name} must have the specialized row-major shape "
+                f"{shape} (unpadded group-16 layout; the swizzled "
+                f"128-row-padded b12x storage is a different view), got "
+                f"{tuple(t.shape)}"
+            )
+        return t.contiguous()
+
+    w1_alpha = _source_global_scale(w1_global_scale, source_format=source_format)
+    w2_alpha = _source_global_scale(w2_global_scale, source_format=source_format)
+    if tuple(w1_alpha.shape) != (E,) or tuple(w2_alpha.shape) != (E,):
+        raise ValueError(
+            f"global scales must be per-expert [{E}] tensors, got "
+            f"{tuple(w1_alpha.shape)} / {tuple(w2_alpha.shape)}"
+        )
+    return {
+        "w1_weight": _checked("w1_fp4", w1_fp4, (E, I, H // 2), torch.uint8),
+        "w1_weight_sf": _checked(
+            "w1_blockscale", w1_blockscale, (E, I, H // 16), torch.float8_e4m3fn
+        ),
+        "w1_alpha": w1_alpha.to(torch.float32).contiguous(),
+        "w2_weight": _checked("w2_fp4", w2_fp4, (E, H, I // 2), torch.uint8),
+        "w2_weight_sf": _checked(
+            "w2_blockscale", w2_blockscale, (E, H, I // 16), torch.float8_e4m3fn
+        ),
+        "w2_alpha": w2_alpha.to(torch.float32).contiguous(),
+        "scale_layout": "rowmajor_group16",
     }
 
 

@@ -18,12 +18,13 @@
 
 #include <optional>
 
+#include "flashinfer/trtllm/common/config.h"
 #include "tensorrt_llm/common/cudaTypeUtils.cuh"
 #include "tensorrt_llm/kernels/quantization.h"
 
 using namespace tensorrt_llm::common;
 
-namespace tensorrt_llm {
+TRTLLM_NAMESPACE_BEGIN
 namespace kernels {
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -434,6 +435,48 @@ __device__ __forceinline__ float compute_4over6_error_rn(float diff) {
   }
 }
 
+// Membermask for the __shfl_xor_sync butterfly among the NUM_THREADS_PER_SF
+// lanes that share one scale factor:
+// - Restricts synchronization to the aligned 2- or 4-lane SF group rather than
+//   the full warp (`0xffffffff`), which violates the CUDA warp-shuffle contract
+//   when a warp straddles a padding column boundary (`colIdx >= numColThreads`)
+//   or when `blockDim.x` is not a multiple of 32 (e.g. `invokeFP4Quantization`
+//   launching `n / 8` or `n / 16` threads).
+template <int NUM_THREADS_PER_SF>
+__device__ __forceinline__ uint32_t cvt_sf_group_shfl_mask() {
+  static_assert(NUM_THREADS_PER_SF == 2 || NUM_THREADS_PER_SF == 4, "Unsupported SF group size.");
+  constexpr uint32_t kGroupSize = static_cast<uint32_t>(NUM_THREADS_PER_SF);
+  constexpr uint32_t kGroupMask = (1U << kGroupSize) - 1U;
+  uint32_t laneId = 0;
+  asm("mov.u32 %0, %%laneid;" : "=r"(laneId));
+  return kGroupMask << (laneId & ~(kGroupSize - 1U));
+}
+
+// Butterfly max reduction across the NUM_THREADS_PER_SF lanes sharing one scale factor:
+// - Full warps (`__activemask() == 0xffffffffu`) use constant `0xffffffffu` so ptxas emits
+//   direct `SHFL.BFLY` instructions instead of the `WARPSYNC.COLLECTIVE` subgroup fallback
+//   triggered by a lane-varying `sfGroupMask`.
+// - Partial warps (`colIdx >= numColThreads` tail padding or `blockDim.x % 32 != 0`) fall back
+//   to `cvt_sf_group_shfl_mask<NUM_THREADS_PER_SF>()`.
+template <int NUM_THREADS_PER_SF, typename VecMaxT>
+__device__ __forceinline__ VecMaxT cvt_sf_group_reduce_max(VecMaxT localMax) {
+  if constexpr (NUM_THREADS_PER_SF >= 2) {
+    if (__activemask() == 0xffffffffu) {
+      localMax = cuda_max(__shfl_xor_sync(0xffffffffu, localMax, 1), localMax);
+      if constexpr (NUM_THREADS_PER_SF == 4) {
+        localMax = cuda_max(__shfl_xor_sync(0xffffffffu, localMax, 2), localMax);
+      }
+    } else {
+      uint32_t const sfGroupMask = cvt_sf_group_shfl_mask<NUM_THREADS_PER_SF>();
+      localMax = cuda_max(__shfl_xor_sync(sfGroupMask, localMax, 1), localMax);
+      if constexpr (NUM_THREADS_PER_SF == 4) {
+        localMax = cuda_max(__shfl_xor_sync(sfGroupMask, localMax, 2), localMax);
+      }
+    }
+  }
+  return localMax;
+}
+
 template <class Type, int SF_VEC_SIZE, int CVT_ELTS_PER_THREAD, bool UE8M0_SF,
           bool DISABLE_FP4_QUANT_FAST_MATH = false, typename NVFP4_4OVER6_CONFIG = std::false_type>
 __device__ std::conditional_t<CVT_ELTS_PER_THREAD == 16, uint64_t, uint32_t> cvt_warp_fp16_to_fp4(
@@ -463,12 +506,7 @@ __device__ std::conditional_t<CVT_ELTS_PER_THREAD == 16, uint64_t, uint32_t> cvt
 
   constexpr int CVT_NUM_THREADS_PER_SF = SF_VEC_SIZE / CVT_ELTS_PER_THREAD;
   // Get the absolute maximum among all 16 values (two threads for 16, four threads for 32).
-  if constexpr (CVT_NUM_THREADS_PER_SF >= 2) {
-    localMax = cuda_max(__shfl_xor_sync(uint32_t(-1), localMax, 1), localMax);
-  }
-  if constexpr (CVT_NUM_THREADS_PER_SF == 4) {
-    localMax = cuda_max(__shfl_xor_sync(uint32_t(-1), localMax, 2), localMax);
-  }
+  localMax = cvt_sf_group_reduce_max<CVT_NUM_THREADS_PER_SF>(localMax);
   // Get the final absolute maximum values.
   float vecMax = float(cuda_max(localMax.x, localMax.y));
 
@@ -502,6 +540,9 @@ __device__ std::conditional_t<CVT_ELTS_PER_THREAD == 16, uint64_t, uint32_t> cvt
     // Get the SF (max value of the vector / max value of e2m1).
     // maximum value of e2m1 = 6.0.
     // TODO: use half as compute data type.
+    // Compute this independent reciprocal before the E4M3 zero-scale check,
+    // so the scale conversion does not delay it.
+    float const reciprocalSFScaleVal = reciprocal_approximate_ftz(SFScaleVal);
     auto SFValue = SFScaleVal * (vecMax * reciprocal_approximate_ftz(6.0f));
 
     // Here SFValue is always positive, so E4M3 is the same as UE4M3.
@@ -511,9 +552,7 @@ __device__ std::conditional_t<CVT_ELTS_PER_THREAD == 16, uint64_t, uint32_t> cvt
     // Get the output scale.
     // Recipe: final_scale = reciprocal(fp32(fp8(SFValue * SFScaleVal)) * reciprocal(SFScaleVal))
     // A nonzero block can round to a zero E4M3 scale; match the CuTe zero-scale contract.
-    outputScale = fp8SFVal != 0
-                      ? reciprocal_approximate_ftz(SFValue * reciprocal_approximate_ftz(SFScaleVal))
-                      : 0.0f;
+    outputScale = fp8SFVal != 0 ? reciprocal_approximate_ftz(SFValue * reciprocalSFScaleVal) : 0.0f;
   }
 
   if constexpr (!UE8M0_SF && IsNVFP44Over6Config<NVFP4_4OVER6_CONFIG>::value) {
@@ -646,12 +685,22 @@ __device__ std::conditional_t<CVT_ELTS_PER_THREAD == 16, uint64_t, uint32_t> cvt
     }
 
     if constexpr (CVT_NUM_THREADS_PER_SF >= 2) {
-      error4 = __fadd_rn(error4, __shfl_xor_sync(uint32_t(-1), error4, 1));
-      error6 = __fadd_rn(error6, __shfl_xor_sync(uint32_t(-1), error6, 1));
-    }
-    if constexpr (CVT_NUM_THREADS_PER_SF == 4) {
-      error4 = __fadd_rn(error4, __shfl_xor_sync(uint32_t(-1), error4, 2));
-      error6 = __fadd_rn(error6, __shfl_xor_sync(uint32_t(-1), error6, 2));
+      if (__activemask() == 0xffffffffu) {
+        error4 = __fadd_rn(error4, __shfl_xor_sync(0xffffffffu, error4, 1));
+        error6 = __fadd_rn(error6, __shfl_xor_sync(0xffffffffu, error6, 1));
+        if constexpr (CVT_NUM_THREADS_PER_SF == 4) {
+          error4 = __fadd_rn(error4, __shfl_xor_sync(0xffffffffu, error4, 2));
+          error6 = __fadd_rn(error6, __shfl_xor_sync(0xffffffffu, error6, 2));
+        }
+      } else {
+        uint32_t const sfGroupMask = cvt_sf_group_shfl_mask<CVT_NUM_THREADS_PER_SF>();
+        error4 = __fadd_rn(error4, __shfl_xor_sync(sfGroupMask, error4, 1));
+        error6 = __fadd_rn(error6, __shfl_xor_sync(sfGroupMask, error6, 1));
+        if constexpr (CVT_NUM_THREADS_PER_SF == 4) {
+          error4 = __fadd_rn(error4, __shfl_xor_sync(sfGroupMask, error4, 2));
+          error6 = __fadd_rn(error6, __shfl_xor_sync(sfGroupMask, error6, 2));
+        }
+      }
     }
 
     if (error4 < error6) {
@@ -811,10 +860,8 @@ __device__ uint64_t cvt_warp_fp8_to_fp4(PackedVec<Type, CVT_ELTS_PER_THREAD>& ve
   }
 
   constexpr int CVT_NUM_THREADS_PER_SF = SF_VEC_SIZE / CVT_ELTS_PER_THREAD;
-  if constexpr (CVT_NUM_THREADS_PER_SF == 2) {
-    // For block 32, we need to reduce the local max across two threads.
-    localMax = __hmax2(__shfl_xor_sync(uint32_t(-1), localMax, 1), localMax);
-  }
+  // For block 32, reduce the local max across the two threads sharing the scale factor.
+  localMax = cvt_sf_group_reduce_max<CVT_NUM_THREADS_PER_SF>(localMax);
 
   // Get the final absolute maximum values.
   float vecMax = float(__hmax(localMax.x, localMax.y));
@@ -886,12 +933,7 @@ __device__ std::conditional_t<CVT_ELTS_PER_THREAD == 16, uint4, uint64_t> cvt_wa
 
   constexpr int CVT_NUM_THREADS_PER_SF = SF_VEC_SIZE / CVT_ELTS_PER_THREAD;
   // Get the absolute maximum among all 16 values (two threads for 16, four threads for 32).
-  if constexpr (CVT_NUM_THREADS_PER_SF >= 2) {
-    localMax = cuda_max(__shfl_xor_sync(uint32_t(-1), localMax, 1), localMax);
-  }
-  if constexpr (CVT_NUM_THREADS_PER_SF == 4) {
-    localMax = cuda_max(__shfl_xor_sync(uint32_t(-1), localMax, 2), localMax);
-  }
+  localMax = cvt_sf_group_reduce_max<CVT_NUM_THREADS_PER_SF>(localMax);
   // Get the final absolute maximum values.
   float vecMax = float(cuda_max(localMax.x, localMax.y));
 
@@ -1215,6 +1257,8 @@ struct TmaKernelTraitsTwoBytes {
   static constexpr int ROW_ITERATIONS = TMA_ROW_TILE / ROWS_PER_WARP;  // 2
   static constexpr int ELTS_PER_THREAD = 16;
   static constexpr int NUM_CONSUMER_WARPS = 8;
+  // Columns per producer step; the kernel walks n only in whole chunks.
+  static constexpr int TMA_COL_CHUNK = NUM_CONSUMER_WARPS * TMA_COL_TILE;
 
   static constexpr size_t SMEM_DATA_SIZE = NUM_STAGES * SMEM_ROWS * SMEM_COLS * sizeof(SmemType);
   static constexpr int SMEM_STAGE_SIZE = SMEM_ROWS * SMEM_COLS;
@@ -1294,6 +1338,8 @@ struct TmaKernelTraits<__nv_fp8_e4m3> {
   static constexpr int ROW_ITERATIONS = TMA_ROW_TILE / ROWS_PER_WARP;  // 2
   static constexpr int ELTS_PER_THREAD = 16;
   static constexpr int NUM_CONSUMER_WARPS = 8;
+  // Columns per producer step; the kernel walks n only in whole chunks.
+  static constexpr int TMA_COL_CHUNK = NUM_CONSUMER_WARPS * TMA_COL_TILE;
 
   static constexpr size_t SMEM_DATA_SIZE = NUM_STAGES * SMEM_ROWS * SMEM_COLS * sizeof(SmemType);
   static constexpr int SMEM_STAGE_SIZE = SMEM_ROWS * SMEM_COLS;
@@ -1349,4 +1395,4 @@ constexpr size_t get_tma_smem_size() {
 }
 
 }  // namespace kernels
-}  // namespace tensorrt_llm
+TRTLLM_NAMESPACE_END

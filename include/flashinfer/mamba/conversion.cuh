@@ -190,28 +190,22 @@ __device__ __forceinline__ uint16_t cvt_rs_f16_sw(float x, uint32_t rand13) {
   uint32_t sign = bits & 0x80000000u;
   uint32_t abs_bits = bits & 0x7FFFFFFFu;
 
-  // fp32 has 23 mantissa bits, fp16 has 10. The 13 LSBs are the remainder.
-  // Add 13-bit random noise at bits [12:0]. Carry into bit 13 → round up.
-  abs_bits += (rand13 & 0x1FFFu);
-
-  // Convert to fp16 by truncation.
-  uint32_t f32_exp = (abs_bits >> 23) & 0xFFu;
-  uint32_t f32_mantissa = abs_bits & 0x7FFFFFu;
-
-  uint16_t f16_bits;
-  if (f32_exp == 0xFF) {
-    f16_bits = (f32_mantissa != 0) ? 0x7E00u : 0x7C00u;  // NaN or Inf
-  } else if (f32_exp > 142) {                            // 127 + 15 = 142 → overflow to Inf
-    f16_bits = 0x7C00u;
-  } else if (f32_exp < 113) {  // 127 - 14 = 113 → underflow to zero
-    f16_bits = 0;
-  } else {
-    uint16_t f16_exp = static_cast<uint16_t>(f32_exp - 112);  // rebias: 127→15
-    uint16_t f16_mantissa = static_cast<uint16_t>(f32_mantissa >> 13);
-    f16_bits = (f16_exp << 10) | f16_mantissa;
+  uint32_t exp = abs_bits >> 23;
+  uint32_t mantissa = (abs_bits & 0x7FFFFFu) | 0x800000u;
+  // Express both ranges in units of 2^-13 fp16 ULPs before adding noise.
+  // Subnormals use fixed spacing 2^-24; exp < 90 cannot round up. Guard the
+  // shift so it is only evaluated in [1, 23]. Keep the common normal path
+  // in this same add-and-truncate expression instead of an early-return branch.
+  uint32_t scaled =
+      exp >= 113 ? abs_bits - (112u << 23) : (exp >= 90 ? mantissa >> (113 - exp) : 0u);
+  uint32_t f16_bits = min((scaled + (rand13 & 0x1FFFu)) >> 13, 0x7C00u);
+  // Classify the original input: noise must not turn infinity into NaN or
+  // finite overflow into NaN, nor carry a NaN payload into another exponent.
+  if (abs_bits >= 0x7F800000u) {
+    f16_bits = abs_bits > 0x7F800000u ? 0x7E00u : 0x7C00u;
   }
 
-  return static_cast<uint16_t>(sign >> 16) | f16_bits;
+  return static_cast<uint16_t>(sign >> 16) | static_cast<uint16_t>(f16_bits);
 }
 
 // Forward declaration (defined below, after cvt_rs_f16x2_f32).
@@ -307,7 +301,7 @@ __device__ __forceinline__ uint32_t bitrev16(uint32_t b) { return __brev(b) >> 1
 // Verified bitwise against HW (cvt.rs.satfinite.e4m3x4.f32 on sm_100a) across 22528
 // inputs spanning subnormal, normal, and saturation regions during the SR
 // reverse-engineering effort — see .plans/e4m3_stochastic_rounding.md.
-__device__ __forceinline__ uint8_t cvt_rs_e4m3_sw(float x, uint32_t rand16) {
+static __device__ __noinline__ uint8_t cvt_rs_e4m3_cold_generic(float x, uint32_t rand16) {
   uint32_t bits = __float_as_uint(x);
   uint32_t sign = (bits >> 31) & 1u;
   uint32_t abs_bits = bits & 0x7FFFFFFFu;
@@ -382,6 +376,24 @@ __device__ __forceinline__ uint8_t cvt_rs_e4m3_sw(float x, uint32_t rand16) {
     }
     return static_cast<uint8_t>((sign << 7) | (e4m3_exp << 3) | (int_part & 0x7u));
   }
+}
+
+__device__ __forceinline__ uint8_t cvt_rs_e4m3_sw(float x, uint32_t rand16) {
+  uint32_t bits = __float_as_uint(x);
+  uint32_t sign = (bits >> 31) & 1u;
+  uint32_t abs_bits = bits & 0x7FFFFFFFu;
+  uint32_t f32_exp = (abs_bits >> 23) & 0xFFu;
+
+  // Exact normal-binade path. Original finite exponent E in [121,254].
+  // abs_bits + (rand16<<4) <= 0x7f8fffef: no uint32 overflow.
+  // The carry increments the biased exponent exactly as the generic loop.
+  if (f32_exp >= 121u && f32_exp < 255u) {
+    uint32_t const magnitude = ((abs_bits + ((rand16 & 0xFFFFu) << 4)) >> 20) - (120u << 3);
+    uint32_t const saturated = magnitude > 126u ? 126u : magnitude;
+    return static_cast<uint8_t>((sign << 7) | saturated);
+  }
+
+  return cvt_rs_e4m3_cold_generic(x, rand16);
 }
 
 // Stochastic rounding: convert four fp32 values to packed fp8x4 e4m3 using random bits.
@@ -468,10 +480,9 @@ __device__ __forceinline__ int8_t cvt_rs_sat_s8(float x, uint32_t rand_bits) {
 
 // Stochastic rounding: convert four fp32 values to packed s8x4 using a single
 // 32-bit random integer.  Analogous to cvt_rs_e4m3x4_f32: 16-bit chunks are
-// reused via bitrev16 so each output gets 16 bits of independent randomness
-// while consuming only one shared 16-bit chunk per pair (two bitrev16'd halves
-// of a uniform 16-bit value remain uniformly distributed and statistically
-// independent).
+// reused via bitrev16 so each output gets 16 uniformly distributed bits
+// while consuming only one shared 16-bit chunk per pair. Reversing bits
+// preserves each marginal distribution, but the paired values are correlated.
 //
 // 16-bit entropy per element is far more than int8 SR requires: the rounding
 // decision compares against a fractional residual with at most ~7 bits of

@@ -18,7 +18,7 @@ typedef signed char        int8_t;
 typedef unsigned char      uint8_t;
 typedef unsigned short     uint16_t;
 typedef unsigned int       uint32_t;
-#if defined(__CUDACC_RTC__)
+#if defined(__CUDACC_RTC__) || defined(_MSC_VER)
 typedef unsigned long long uint64_t;
 #else
 typedef unsigned long      uint64_t;
@@ -47,16 +47,6 @@ __device__ __forceinline__ int make_warp_uniform(int x) {
     return result;
 }
 
-#define CAKE_INF CUDART_INF_F
-#define NUM_MAP_RING_STAGES 2
-#define SMEM_SMEM_M_OFF 1024
-#define SMEM_SMEM_M_STAGE_BYTES 32768
-#define SMEM_SMEM_M_STRIDE 32768
-#define SMEM_SMEM_CARRY_OFF 66560
-#define SMEM_SMEM_CARRY_STAGE_BYTES 8192
-#define SMEM_SMEM_CARRY_STRIDE 8192
-#define SMEM_TOTAL 74752
-#define THREADS 128
 #define LAUNCH_MIN_BLOCKS 2
 
 #include <math_constants.h>
@@ -158,15 +148,16 @@ kernel_cake_kda_prefill_1e06c9977a863d78a20d(float* __restrict__ split_state, __
 
     const int cta_rank = 0;
 
-    // Kernel setup ops
+    // Prologue
     __nv_bfloat16* smem_m = reinterpret_cast<__nv_bfloat16*>(smem_raw + 1024);
     const int smem_m_addr = smem + 1024;
     float* smem_carry = reinterpret_cast<float*>(smem_raw + 66560);
     const int smem_carry_addr = smem + 66560;
+
+    // Kernel setup ops
     asm volatile("griddepcontrol.wait;" ::: "memory");
 
-    // Mbarrier init (1 pipeline groups, 0 ordered-sequence groups, 2 barriers)
-    // Mbarriers at smem_raw[0..16)
+    // Mbarrier init (2 barriers at smem_raw[0..16))
 
     if (warp == 0) {
         uint32_t leader = elect_sync();
@@ -191,7 +182,7 @@ kernel_cake_kda_prefill_1e06c9977a863d78a20d(float* __restrict__ split_state, __
     int row0 = bid % 8 * 16 + group * 8;
     int col = warp % 2 * 64 + lane * 2;
     unsigned int tile = smem_carry_addr + (unsigned int)(group * 4096);
-    int row_offset[8];
+    alignas(8) int row_offset[8];
     row_offset[0] = row0 * 128 + col;
     row_offset[1] = (row0 + 1) * 128 + col;
     row_offset[2] = (row0 + 2) * 128 + col;
@@ -200,10 +191,10 @@ kernel_cake_kda_prefill_1e06c9977a863d78a20d(float* __restrict__ split_state, __
     row_offset[5] = (row0 + 5) * 128 + col;
     row_offset[6] = (row0 + 6) * 128 + col;
     row_offset[7] = (row0 + 7) * 128 + col;
-    float hi_reg[2];
-    float lo_reg[2];
+    alignas(8) float hi_reg[2];
+    alignas(8) float lo_reg[2];
     if (part_begin > 0) {
-        float zero[16];
+        alignas(8) float zero[16];
         zero[0] = 0.0f;
         zero[1] = 0.0f;
         zero[2] = 0.0f;
@@ -260,12 +251,12 @@ kernel_cake_kda_prefill_1e06c9977a863d78a20d(float* __restrict__ split_state, __
             if (warp == 0) {
                 if (elect_sync()) {
                     mbarrier_arrive_expect_tx(map_full_addr + (map_slot) * 8, 32768);
-                    cp_async_bulk_gmem2smem(smem_m_addr + map_slot * 32768, reinterpret_cast<const void*>(reinterpret_cast<const uint8_t*>(map_state_bf16) + ((unsigned long long)((part_begin * num_heads + task) * 16384) * (unsigned long long)2)), 32768, map_full_addr + (map_slot) * 8);
+                    cp_async_bulk_gmem2smem(smem_m_addr + map_slot * 32768, reinterpret_cast<const void*>(reinterpret_cast<const uint8_t*>(map_state_bf16) + (unsigned long long)((part_begin * num_heads + task) * 16384) * (unsigned long long)2), 32768, map_full_addr + (map_slot) * 8);
                 }
             }
         }
-        float carry_reg[16];
-        float next_state[16];
+        alignas(8) float carry_reg[16];
+        alignas(8) float next_state[16];
         {
             float2 _v2_0 = *reinterpret_cast<const float2*>(split_state + (part_begin * num_heads + task) * 16384 + row_offset[0]);
             carry_reg[0] = _v2_0.x;
@@ -382,42 +373,42 @@ kernel_cake_kda_prefill_1e06c9977a863d78a20d(float* __restrict__ split_state, __
             }
             if (write_rows != 0) {
                 long long row_start = row_starts[part];
-                long long row_index = (row_start * (long long)num_heads + (long long)task) * 16384 + (long long)row_offset[0];
+                long long row_index = (row_start * (long long)num_heads + (long long)task) * 16384ll + (long long)row_offset[0];
                 {
                     float2 _v2 = make_float2(carry_reg[0 + 0], carry_reg[0 + 1]);
                     *reinterpret_cast<float2*>(rows + row_index) = _v2;
                 }
-                long long row_index_0 = (row_start * (long long)num_heads + (long long)task) * 16384 + (long long)row_offset[1];
+                long long row_index_0 = (row_start * (long long)num_heads + (long long)task) * 16384ll + (long long)row_offset[1];
                 {
                     float2 _v2 = make_float2(carry_reg[2 + 0], carry_reg[2 + 1]);
                     *reinterpret_cast<float2*>(rows + row_index_0) = _v2;
                 }
-                long long row_index_1 = (row_start * (long long)num_heads + (long long)task) * 16384 + (long long)row_offset[2];
+                long long row_index_1 = (row_start * (long long)num_heads + (long long)task) * 16384ll + (long long)row_offset[2];
                 {
                     float2 _v2 = make_float2(carry_reg[4 + 0], carry_reg[4 + 1]);
                     *reinterpret_cast<float2*>(rows + row_index_1) = _v2;
                 }
-                long long row_index_2 = (row_start * (long long)num_heads + (long long)task) * 16384 + (long long)row_offset[3];
+                long long row_index_2 = (row_start * (long long)num_heads + (long long)task) * 16384ll + (long long)row_offset[3];
                 {
                     float2 _v2 = make_float2(carry_reg[6 + 0], carry_reg[6 + 1]);
                     *reinterpret_cast<float2*>(rows + row_index_2) = _v2;
                 }
-                long long row_index_3 = (row_start * (long long)num_heads + (long long)task) * 16384 + (long long)row_offset[4];
+                long long row_index_3 = (row_start * (long long)num_heads + (long long)task) * 16384ll + (long long)row_offset[4];
                 {
                     float2 _v2 = make_float2(carry_reg[8 + 0], carry_reg[8 + 1]);
                     *reinterpret_cast<float2*>(rows + row_index_3) = _v2;
                 }
-                long long row_index_4 = (row_start * (long long)num_heads + (long long)task) * 16384 + (long long)row_offset[5];
+                long long row_index_4 = (row_start * (long long)num_heads + (long long)task) * 16384ll + (long long)row_offset[5];
                 {
                     float2 _v2 = make_float2(carry_reg[10 + 0], carry_reg[10 + 1]);
                     *reinterpret_cast<float2*>(rows + row_index_4) = _v2;
                 }
-                long long row_index_5 = (row_start * (long long)num_heads + (long long)task) * 16384 + (long long)row_offset[6];
+                long long row_index_5 = (row_start * (long long)num_heads + (long long)task) * 16384ll + (long long)row_offset[6];
                 {
                     float2 _v2 = make_float2(carry_reg[12 + 0], carry_reg[12 + 1]);
                     *reinterpret_cast<float2*>(rows + row_index_5) = _v2;
                 }
-                long long row_index_6 = (row_start * (long long)num_heads + (long long)task) * 16384 + (long long)row_offset[7];
+                long long row_index_6 = (row_start * (long long)num_heads + (long long)task) * 16384ll + (long long)row_offset[7];
                 {
                     float2 _v2 = make_float2(carry_reg[14 + 0], carry_reg[14 + 1]);
                     *reinterpret_cast<float2*>(rows + row_index_6) = _v2;
@@ -479,19 +470,17 @@ kernel_cake_kda_prefill_1e06c9977a863d78a20d(float* __restrict__ split_state, __
                 }
                 if (warp == 0) {
                     if (elect_sync()) {
-                        unsigned int fill_slot = ((map_slot + 1 < 2) ? map_slot + 1 : (unsigned int)0);
-                        mbarrier_arrive_expect_tx(map_full_addr + (fill_slot) * 8, 32768);
-                        cp_async_bulk_gmem2smem(smem_m_addr + fill_slot * 32768, reinterpret_cast<const void*>(reinterpret_cast<const uint8_t*>(map_state_bf16) + ((unsigned long long)((part * num_heads + task) * 16384) * (unsigned long long)2)), 32768, map_full_addr + (fill_slot) * 8);
+                        mbarrier_arrive_expect_tx(map_full_addr + (((map_slot + 1 < 2) ? map_slot + 1 : (unsigned int)0)) * 8, 32768);
+                        cp_async_bulk_gmem2smem(smem_m_addr + ((map_slot + 1 < 2) ? map_slot + 1 : (unsigned int)0) * 32768, reinterpret_cast<const void*>(reinterpret_cast<const uint8_t*>(map_state_bf16) + (unsigned long long)((part * num_heads + task) * 16384) * (unsigned long long)2), 32768, map_full_addr + (((map_slot + 1 < 2) ? map_slot + 1 : (unsigned int)0)) * 8);
                     }
                 }
             }
             __syncthreads();
             mbarrier_wait(map_full_addr + (map_slot) * 8, _phase_map_full);
             unsigned int panel_base = smem_m_addr + map_slot * 32768;
-            asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
             #pragma unroll
             for (int inner = 0; inner < 128; inner++) {
-                unsigned int packed_m[1];
+                alignas(8) unsigned int packed_m[1];
                 asm volatile("ld.shared.b32 %0, [%1];" : "=r"(*reinterpret_cast<uint32_t*>(&packed_m[0])) : "r"(panel_base + (unsigned int)((inner * 128 + col) * 2)));
                 float _bf16x2_add_f32_0[2];
                 asm volatile(
@@ -503,11 +492,11 @@ kernel_cake_kda_prefill_1e06c9977a863d78a20d(float* __restrict__ split_state, __
                     "}\n"
                     : "=&f"(_bf16x2_add_f32_0[0]), "=&f"(_bf16x2_add_f32_0[1]) : "r"(packed_m[0]), "f"(0.0f), "f"(0.0f));
                 float2 map_pair = make_float2(_bf16x2_add_f32_0[0], _bf16x2_add_f32_0[1]);
-                float unit_words[4];
+                alignas(8) float unit_words[4];
                 asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                     : "=r"(*reinterpret_cast<uint32_t*>(&unit_words[0])), "=r"(*reinterpret_cast<uint32_t*>(&unit_words[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&unit_words[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&unit_words[(0) + 3]))
                     : "r"(tile + (unsigned int)((inner * 2 >> 3 << 7) + ((inner * 2 & 7 ^ inner * 2 >> 3 & 7) << 4))));
-                float unit_words_0[4];
+                alignas(8) float unit_words_0[4];
                 asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                     : "=r"(*reinterpret_cast<uint32_t*>(&unit_words_0[0])), "=r"(*reinterpret_cast<uint32_t*>(&unit_words_0[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&unit_words_0[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&unit_words_0[(0) + 3]))
                     : "r"(tile + (unsigned int)((inner * 2 + 1 >> 3 << 7) + ((inner * 2 + 1 & 7 ^ inner * 2 + 1 >> 3 & 7) << 4))));
@@ -520,6 +509,7 @@ kernel_cake_kda_prefill_1e06c9977a863d78a20d(float* __restrict__ split_state, __
                 accum[6] = fma_f32x2_rn_ftz(make_float2(unit_words_0[2], unit_words_0[2]), map_pair, accum[6]);
                 accum[7] = fma_f32x2_rn_ftz(make_float2(unit_words_0[3], unit_words_0[3]), map_pair, accum[7]);
             }
+            asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
             __syncthreads();
             map_slot += 1;
             if (map_slot == 2) { map_slot = 0; _phase_map_full ^= 1; }
@@ -542,17 +532,17 @@ kernel_cake_kda_prefill_1e06c9977a863d78a20d(float* __restrict__ split_state, __
         }
         if (write_final_state != 0) {
             int slot = final_indices[sequence];
-            long long final_index = (long long)slot * final_slot_stride + (long long)task * 16384 + (long long)row_offset[0];
+            long long final_index = (long long)slot * final_slot_stride + (long long)task * 16384ll + (long long)row_offset[0];
             if (write_final_state == 1) {
                 {
                     float2 _v2 = make_float2(carry_reg[0 + 0], carry_reg[0 + 1]);
                     *reinterpret_cast<float2*>(final_state + final_index) = _v2;
                 }
             } else {
-                float rounded[2];
+                alignas(8) float rounded[2];
                 rounded[0] = (float)(__nv_bfloat16)carry_reg[0];
                 rounded[1] = (float)(__nv_bfloat16)carry_reg[1];
-                unsigned int packed[1];
+                alignas(8) unsigned int packed[1];
                 #pragma unroll
                 for (int _lp = 0; _lp < 1; _lp++) {
                     __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(rounded[_lp*2 + 0], rounded[_lp*2+1 + 0]));
@@ -560,17 +550,17 @@ kernel_cake_kda_prefill_1e06c9977a863d78a20d(float* __restrict__ split_state, __
                 }
                 reinterpret_cast<unsigned*>(final_state_bf16 + (final_index))[0] = reinterpret_cast<unsigned*>(packed)[0];
             }
-            long long final_index_0 = (long long)slot * final_slot_stride + (long long)task * 16384 + (long long)row_offset[1];
+            long long final_index_0 = (long long)slot * final_slot_stride + (long long)task * 16384ll + (long long)row_offset[1];
             if (write_final_state == 1) {
                 {
                     float2 _v2 = make_float2(carry_reg[2 + 0], carry_reg[2 + 1]);
                     *reinterpret_cast<float2*>(final_state + final_index_0) = _v2;
                 }
             } else {
-                float rounded_1[2];
+                alignas(8) float rounded_1[2];
                 rounded_1[0] = (float)(__nv_bfloat16)carry_reg[2];
                 rounded_1[1] = (float)(__nv_bfloat16)carry_reg[3];
-                unsigned int packed_1[1];
+                alignas(8) unsigned int packed_1[1];
                 #pragma unroll
                 for (int _lp = 0; _lp < 1; _lp++) {
                     __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(rounded_1[_lp*2 + 0], rounded_1[_lp*2+1 + 0]));
@@ -578,17 +568,17 @@ kernel_cake_kda_prefill_1e06c9977a863d78a20d(float* __restrict__ split_state, __
                 }
                 reinterpret_cast<unsigned*>(final_state_bf16 + (final_index_0))[0] = reinterpret_cast<unsigned*>(packed_1)[0];
             }
-            long long final_index_1 = (long long)slot * final_slot_stride + (long long)task * 16384 + (long long)row_offset[2];
+            long long final_index_1 = (long long)slot * final_slot_stride + (long long)task * 16384ll + (long long)row_offset[2];
             if (write_final_state == 1) {
                 {
                     float2 _v2 = make_float2(carry_reg[4 + 0], carry_reg[4 + 1]);
                     *reinterpret_cast<float2*>(final_state + final_index_1) = _v2;
                 }
             } else {
-                float rounded_2[2];
+                alignas(8) float rounded_2[2];
                 rounded_2[0] = (float)(__nv_bfloat16)carry_reg[4];
                 rounded_2[1] = (float)(__nv_bfloat16)carry_reg[5];
-                unsigned int packed_2[1];
+                alignas(8) unsigned int packed_2[1];
                 #pragma unroll
                 for (int _lp = 0; _lp < 1; _lp++) {
                     __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(rounded_2[_lp*2 + 0], rounded_2[_lp*2+1 + 0]));
@@ -596,17 +586,17 @@ kernel_cake_kda_prefill_1e06c9977a863d78a20d(float* __restrict__ split_state, __
                 }
                 reinterpret_cast<unsigned*>(final_state_bf16 + (final_index_1))[0] = reinterpret_cast<unsigned*>(packed_2)[0];
             }
-            long long final_index_2 = (long long)slot * final_slot_stride + (long long)task * 16384 + (long long)row_offset[3];
+            long long final_index_2 = (long long)slot * final_slot_stride + (long long)task * 16384ll + (long long)row_offset[3];
             if (write_final_state == 1) {
                 {
                     float2 _v2 = make_float2(carry_reg[6 + 0], carry_reg[6 + 1]);
                     *reinterpret_cast<float2*>(final_state + final_index_2) = _v2;
                 }
             } else {
-                float rounded_3[2];
+                alignas(8) float rounded_3[2];
                 rounded_3[0] = (float)(__nv_bfloat16)carry_reg[6];
                 rounded_3[1] = (float)(__nv_bfloat16)carry_reg[7];
-                unsigned int packed_3[1];
+                alignas(8) unsigned int packed_3[1];
                 #pragma unroll
                 for (int _lp = 0; _lp < 1; _lp++) {
                     __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(rounded_3[_lp*2 + 0], rounded_3[_lp*2+1 + 0]));
@@ -614,17 +604,17 @@ kernel_cake_kda_prefill_1e06c9977a863d78a20d(float* __restrict__ split_state, __
                 }
                 reinterpret_cast<unsigned*>(final_state_bf16 + (final_index_2))[0] = reinterpret_cast<unsigned*>(packed_3)[0];
             }
-            long long final_index_3 = (long long)slot * final_slot_stride + (long long)task * 16384 + (long long)row_offset[4];
+            long long final_index_3 = (long long)slot * final_slot_stride + (long long)task * 16384ll + (long long)row_offset[4];
             if (write_final_state == 1) {
                 {
                     float2 _v2 = make_float2(carry_reg[8 + 0], carry_reg[8 + 1]);
                     *reinterpret_cast<float2*>(final_state + final_index_3) = _v2;
                 }
             } else {
-                float rounded_4[2];
+                alignas(8) float rounded_4[2];
                 rounded_4[0] = (float)(__nv_bfloat16)carry_reg[8];
                 rounded_4[1] = (float)(__nv_bfloat16)carry_reg[9];
-                unsigned int packed_4[1];
+                alignas(8) unsigned int packed_4[1];
                 #pragma unroll
                 for (int _lp = 0; _lp < 1; _lp++) {
                     __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(rounded_4[_lp*2 + 0], rounded_4[_lp*2+1 + 0]));
@@ -632,17 +622,17 @@ kernel_cake_kda_prefill_1e06c9977a863d78a20d(float* __restrict__ split_state, __
                 }
                 reinterpret_cast<unsigned*>(final_state_bf16 + (final_index_3))[0] = reinterpret_cast<unsigned*>(packed_4)[0];
             }
-            long long final_index_4 = (long long)slot * final_slot_stride + (long long)task * 16384 + (long long)row_offset[5];
+            long long final_index_4 = (long long)slot * final_slot_stride + (long long)task * 16384ll + (long long)row_offset[5];
             if (write_final_state == 1) {
                 {
                     float2 _v2 = make_float2(carry_reg[10 + 0], carry_reg[10 + 1]);
                     *reinterpret_cast<float2*>(final_state + final_index_4) = _v2;
                 }
             } else {
-                float rounded_5[2];
+                alignas(8) float rounded_5[2];
                 rounded_5[0] = (float)(__nv_bfloat16)carry_reg[10];
                 rounded_5[1] = (float)(__nv_bfloat16)carry_reg[11];
-                unsigned int packed_5[1];
+                alignas(8) unsigned int packed_5[1];
                 #pragma unroll
                 for (int _lp = 0; _lp < 1; _lp++) {
                     __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(rounded_5[_lp*2 + 0], rounded_5[_lp*2+1 + 0]));
@@ -650,17 +640,17 @@ kernel_cake_kda_prefill_1e06c9977a863d78a20d(float* __restrict__ split_state, __
                 }
                 reinterpret_cast<unsigned*>(final_state_bf16 + (final_index_4))[0] = reinterpret_cast<unsigned*>(packed_5)[0];
             }
-            long long final_index_5 = (long long)slot * final_slot_stride + (long long)task * 16384 + (long long)row_offset[6];
+            long long final_index_5 = (long long)slot * final_slot_stride + (long long)task * 16384ll + (long long)row_offset[6];
             if (write_final_state == 1) {
                 {
                     float2 _v2 = make_float2(carry_reg[12 + 0], carry_reg[12 + 1]);
                     *reinterpret_cast<float2*>(final_state + final_index_5) = _v2;
                 }
             } else {
-                float rounded_6[2];
+                alignas(8) float rounded_6[2];
                 rounded_6[0] = (float)(__nv_bfloat16)carry_reg[12];
                 rounded_6[1] = (float)(__nv_bfloat16)carry_reg[13];
-                unsigned int packed_6[1];
+                alignas(8) unsigned int packed_6[1];
                 #pragma unroll
                 for (int _lp = 0; _lp < 1; _lp++) {
                     __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(rounded_6[_lp*2 + 0], rounded_6[_lp*2+1 + 0]));
@@ -668,17 +658,17 @@ kernel_cake_kda_prefill_1e06c9977a863d78a20d(float* __restrict__ split_state, __
                 }
                 reinterpret_cast<unsigned*>(final_state_bf16 + (final_index_5))[0] = reinterpret_cast<unsigned*>(packed_6)[0];
             }
-            long long final_index_6 = (long long)slot * final_slot_stride + (long long)task * 16384 + (long long)row_offset[7];
+            long long final_index_6 = (long long)slot * final_slot_stride + (long long)task * 16384ll + (long long)row_offset[7];
             if (write_final_state == 1) {
                 {
                     float2 _v2 = make_float2(carry_reg[14 + 0], carry_reg[14 + 1]);
                     *reinterpret_cast<float2*>(final_state + final_index_6) = _v2;
                 }
             } else {
-                float rounded_7[2];
+                alignas(8) float rounded_7[2];
                 rounded_7[0] = (float)(__nv_bfloat16)carry_reg[14];
                 rounded_7[1] = (float)(__nv_bfloat16)carry_reg[15];
-                unsigned int packed_7[1];
+                alignas(8) unsigned int packed_7[1];
                 #pragma unroll
                 for (int _lp = 0; _lp < 1; _lp++) {
                     __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(rounded_7[_lp*2 + 0], rounded_7[_lp*2+1 + 0]));
@@ -722,42 +712,42 @@ kernel_cake_kda_prefill_1e06c9977a863d78a20d(float* __restrict__ split_state, __
             }
             if (write_rows != 0) {
                 long long row_start_1 = row_starts[part_stop - 1];
-                long long row_index_7 = (row_start_1 * (long long)num_heads + (long long)task) * 16384 + (long long)row_offset[0];
+                long long row_index_7 = (row_start_1 * (long long)num_heads + (long long)task) * 16384ll + (long long)row_offset[0];
                 {
                     float2 _v2 = make_float2(carry_reg[0 + 0], carry_reg[0 + 1]);
                     *reinterpret_cast<float2*>(rows + row_index_7) = _v2;
                 }
-                long long row_index_7_1 = (row_start_1 * (long long)num_heads + (long long)task) * 16384 + (long long)row_offset[1];
+                long long row_index_7_1 = (row_start_1 * (long long)num_heads + (long long)task) * 16384ll + (long long)row_offset[1];
                 {
                     float2 _v2 = make_float2(carry_reg[2 + 0], carry_reg[2 + 1]);
                     *reinterpret_cast<float2*>(rows + row_index_7_1) = _v2;
                 }
-                long long row_index_8 = (row_start_1 * (long long)num_heads + (long long)task) * 16384 + (long long)row_offset[2];
+                long long row_index_8 = (row_start_1 * (long long)num_heads + (long long)task) * 16384ll + (long long)row_offset[2];
                 {
                     float2 _v2 = make_float2(carry_reg[4 + 0], carry_reg[4 + 1]);
                     *reinterpret_cast<float2*>(rows + row_index_8) = _v2;
                 }
-                long long row_index_9 = (row_start_1 * (long long)num_heads + (long long)task) * 16384 + (long long)row_offset[3];
+                long long row_index_9 = (row_start_1 * (long long)num_heads + (long long)task) * 16384ll + (long long)row_offset[3];
                 {
                     float2 _v2 = make_float2(carry_reg[6 + 0], carry_reg[6 + 1]);
                     *reinterpret_cast<float2*>(rows + row_index_9) = _v2;
                 }
-                long long row_index_10 = (row_start_1 * (long long)num_heads + (long long)task) * 16384 + (long long)row_offset[4];
+                long long row_index_10 = (row_start_1 * (long long)num_heads + (long long)task) * 16384ll + (long long)row_offset[4];
                 {
                     float2 _v2 = make_float2(carry_reg[8 + 0], carry_reg[8 + 1]);
                     *reinterpret_cast<float2*>(rows + row_index_10) = _v2;
                 }
-                long long row_index_11 = (row_start_1 * (long long)num_heads + (long long)task) * 16384 + (long long)row_offset[5];
+                long long row_index_11 = (row_start_1 * (long long)num_heads + (long long)task) * 16384ll + (long long)row_offset[5];
                 {
                     float2 _v2 = make_float2(carry_reg[10 + 0], carry_reg[10 + 1]);
                     *reinterpret_cast<float2*>(rows + row_index_11) = _v2;
                 }
-                long long row_index_12 = (row_start_1 * (long long)num_heads + (long long)task) * 16384 + (long long)row_offset[6];
+                long long row_index_12 = (row_start_1 * (long long)num_heads + (long long)task) * 16384ll + (long long)row_offset[6];
                 {
                     float2 _v2 = make_float2(carry_reg[12 + 0], carry_reg[12 + 1]);
                     *reinterpret_cast<float2*>(rows + row_index_12) = _v2;
                 }
-                long long row_index_13 = (row_start_1 * (long long)num_heads + (long long)task) * 16384 + (long long)row_offset[7];
+                long long row_index_13 = (row_start_1 * (long long)num_heads + (long long)task) * 16384ll + (long long)row_offset[7];
                 {
                     float2 _v2 = make_float2(carry_reg[14 + 0], carry_reg[14 + 1]);
                     *reinterpret_cast<float2*>(rows + row_index_13) = _v2;
@@ -765,7 +755,7 @@ kernel_cake_kda_prefill_1e06c9977a863d78a20d(float* __restrict__ split_state, __
             }
         }
     } else if (write_final_state != 0) {
-        float single_state[16];
+        alignas(8) float single_state[16];
         {
             float2 _v2_24 = *reinterpret_cast<const float2*>(split_state + (part_begin * num_heads + task) * 16384 + row_offset[0]);
             single_state[0] = _v2_24.x;
@@ -807,17 +797,17 @@ kernel_cake_kda_prefill_1e06c9977a863d78a20d(float* __restrict__ split_state, __
             single_state[14 + 1] = _v2_31.y;
         }
         int slot_1 = final_indices[sequence];
-        long long final_index_7 = (long long)slot_1 * final_slot_stride + (long long)task * 16384 + (long long)row_offset[0];
+        long long final_index_7 = (long long)slot_1 * final_slot_stride + (long long)task * 16384ll + (long long)row_offset[0];
         if (write_final_state == 1) {
             {
                 float2 _v2 = make_float2(single_state[0 + 0], single_state[0 + 1]);
                 *reinterpret_cast<float2*>(final_state + final_index_7) = _v2;
             }
         } else {
-            float rounded_8[2];
+            alignas(8) float rounded_8[2];
             rounded_8[0] = (float)(__nv_bfloat16)single_state[0];
             rounded_8[1] = (float)(__nv_bfloat16)single_state[1];
-            unsigned int packed_8[1];
+            alignas(8) unsigned int packed_8[1];
             #pragma unroll
             for (int _lp = 0; _lp < 1; _lp++) {
                 __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(rounded_8[_lp*2 + 0], rounded_8[_lp*2+1 + 0]));
@@ -825,17 +815,17 @@ kernel_cake_kda_prefill_1e06c9977a863d78a20d(float* __restrict__ split_state, __
             }
             reinterpret_cast<unsigned*>(final_state_bf16 + (final_index_7))[0] = reinterpret_cast<unsigned*>(packed_8)[0];
         }
-        long long final_index_7_1 = (long long)slot_1 * final_slot_stride + (long long)task * 16384 + (long long)row_offset[1];
+        long long final_index_7_1 = (long long)slot_1 * final_slot_stride + (long long)task * 16384ll + (long long)row_offset[1];
         if (write_final_state == 1) {
             {
                 float2 _v2 = make_float2(single_state[2 + 0], single_state[2 + 1]);
                 *reinterpret_cast<float2*>(final_state + final_index_7_1) = _v2;
             }
         } else {
-            float rounded_9[2];
+            alignas(8) float rounded_9[2];
             rounded_9[0] = (float)(__nv_bfloat16)single_state[2];
             rounded_9[1] = (float)(__nv_bfloat16)single_state[3];
-            unsigned int packed_9[1];
+            alignas(8) unsigned int packed_9[1];
             #pragma unroll
             for (int _lp = 0; _lp < 1; _lp++) {
                 __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(rounded_9[_lp*2 + 0], rounded_9[_lp*2+1 + 0]));
@@ -843,17 +833,17 @@ kernel_cake_kda_prefill_1e06c9977a863d78a20d(float* __restrict__ split_state, __
             }
             reinterpret_cast<unsigned*>(final_state_bf16 + (final_index_7_1))[0] = reinterpret_cast<unsigned*>(packed_9)[0];
         }
-        long long final_index_8 = (long long)slot_1 * final_slot_stride + (long long)task * 16384 + (long long)row_offset[2];
+        long long final_index_8 = (long long)slot_1 * final_slot_stride + (long long)task * 16384ll + (long long)row_offset[2];
         if (write_final_state == 1) {
             {
                 float2 _v2 = make_float2(single_state[4 + 0], single_state[4 + 1]);
                 *reinterpret_cast<float2*>(final_state + final_index_8) = _v2;
             }
         } else {
-            float rounded_10[2];
+            alignas(8) float rounded_10[2];
             rounded_10[0] = (float)(__nv_bfloat16)single_state[4];
             rounded_10[1] = (float)(__nv_bfloat16)single_state[5];
-            unsigned int packed_10[1];
+            alignas(8) unsigned int packed_10[1];
             #pragma unroll
             for (int _lp = 0; _lp < 1; _lp++) {
                 __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(rounded_10[_lp*2 + 0], rounded_10[_lp*2+1 + 0]));
@@ -861,17 +851,17 @@ kernel_cake_kda_prefill_1e06c9977a863d78a20d(float* __restrict__ split_state, __
             }
             reinterpret_cast<unsigned*>(final_state_bf16 + (final_index_8))[0] = reinterpret_cast<unsigned*>(packed_10)[0];
         }
-        long long final_index_9 = (long long)slot_1 * final_slot_stride + (long long)task * 16384 + (long long)row_offset[3];
+        long long final_index_9 = (long long)slot_1 * final_slot_stride + (long long)task * 16384ll + (long long)row_offset[3];
         if (write_final_state == 1) {
             {
                 float2 _v2 = make_float2(single_state[6 + 0], single_state[6 + 1]);
                 *reinterpret_cast<float2*>(final_state + final_index_9) = _v2;
             }
         } else {
-            float rounded_11[2];
+            alignas(8) float rounded_11[2];
             rounded_11[0] = (float)(__nv_bfloat16)single_state[6];
             rounded_11[1] = (float)(__nv_bfloat16)single_state[7];
-            unsigned int packed_11[1];
+            alignas(8) unsigned int packed_11[1];
             #pragma unroll
             for (int _lp = 0; _lp < 1; _lp++) {
                 __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(rounded_11[_lp*2 + 0], rounded_11[_lp*2+1 + 0]));
@@ -879,17 +869,17 @@ kernel_cake_kda_prefill_1e06c9977a863d78a20d(float* __restrict__ split_state, __
             }
             reinterpret_cast<unsigned*>(final_state_bf16 + (final_index_9))[0] = reinterpret_cast<unsigned*>(packed_11)[0];
         }
-        long long final_index_10 = (long long)slot_1 * final_slot_stride + (long long)task * 16384 + (long long)row_offset[4];
+        long long final_index_10 = (long long)slot_1 * final_slot_stride + (long long)task * 16384ll + (long long)row_offset[4];
         if (write_final_state == 1) {
             {
                 float2 _v2 = make_float2(single_state[8 + 0], single_state[8 + 1]);
                 *reinterpret_cast<float2*>(final_state + final_index_10) = _v2;
             }
         } else {
-            float rounded_12[2];
+            alignas(8) float rounded_12[2];
             rounded_12[0] = (float)(__nv_bfloat16)single_state[8];
             rounded_12[1] = (float)(__nv_bfloat16)single_state[9];
-            unsigned int packed_12[1];
+            alignas(8) unsigned int packed_12[1];
             #pragma unroll
             for (int _lp = 0; _lp < 1; _lp++) {
                 __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(rounded_12[_lp*2 + 0], rounded_12[_lp*2+1 + 0]));
@@ -897,17 +887,17 @@ kernel_cake_kda_prefill_1e06c9977a863d78a20d(float* __restrict__ split_state, __
             }
             reinterpret_cast<unsigned*>(final_state_bf16 + (final_index_10))[0] = reinterpret_cast<unsigned*>(packed_12)[0];
         }
-        long long final_index_11 = (long long)slot_1 * final_slot_stride + (long long)task * 16384 + (long long)row_offset[5];
+        long long final_index_11 = (long long)slot_1 * final_slot_stride + (long long)task * 16384ll + (long long)row_offset[5];
         if (write_final_state == 1) {
             {
                 float2 _v2 = make_float2(single_state[10 + 0], single_state[10 + 1]);
                 *reinterpret_cast<float2*>(final_state + final_index_11) = _v2;
             }
         } else {
-            float rounded_13[2];
+            alignas(8) float rounded_13[2];
             rounded_13[0] = (float)(__nv_bfloat16)single_state[10];
             rounded_13[1] = (float)(__nv_bfloat16)single_state[11];
-            unsigned int packed_13[1];
+            alignas(8) unsigned int packed_13[1];
             #pragma unroll
             for (int _lp = 0; _lp < 1; _lp++) {
                 __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(rounded_13[_lp*2 + 0], rounded_13[_lp*2+1 + 0]));
@@ -915,17 +905,17 @@ kernel_cake_kda_prefill_1e06c9977a863d78a20d(float* __restrict__ split_state, __
             }
             reinterpret_cast<unsigned*>(final_state_bf16 + (final_index_11))[0] = reinterpret_cast<unsigned*>(packed_13)[0];
         }
-        long long final_index_12 = (long long)slot_1 * final_slot_stride + (long long)task * 16384 + (long long)row_offset[6];
+        long long final_index_12 = (long long)slot_1 * final_slot_stride + (long long)task * 16384ll + (long long)row_offset[6];
         if (write_final_state == 1) {
             {
                 float2 _v2 = make_float2(single_state[12 + 0], single_state[12 + 1]);
                 *reinterpret_cast<float2*>(final_state + final_index_12) = _v2;
             }
         } else {
-            float rounded_14[2];
+            alignas(8) float rounded_14[2];
             rounded_14[0] = (float)(__nv_bfloat16)single_state[12];
             rounded_14[1] = (float)(__nv_bfloat16)single_state[13];
-            unsigned int packed_14[1];
+            alignas(8) unsigned int packed_14[1];
             #pragma unroll
             for (int _lp = 0; _lp < 1; _lp++) {
                 __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(rounded_14[_lp*2 + 0], rounded_14[_lp*2+1 + 0]));
@@ -933,17 +923,17 @@ kernel_cake_kda_prefill_1e06c9977a863d78a20d(float* __restrict__ split_state, __
             }
             reinterpret_cast<unsigned*>(final_state_bf16 + (final_index_12))[0] = reinterpret_cast<unsigned*>(packed_14)[0];
         }
-        long long final_index_13 = (long long)slot_1 * final_slot_stride + (long long)task * 16384 + (long long)row_offset[7];
+        long long final_index_13 = (long long)slot_1 * final_slot_stride + (long long)task * 16384ll + (long long)row_offset[7];
         if (write_final_state == 1) {
             {
                 float2 _v2 = make_float2(single_state[14 + 0], single_state[14 + 1]);
                 *reinterpret_cast<float2*>(final_state + final_index_13) = _v2;
             }
         } else {
-            float rounded_15[2];
+            alignas(8) float rounded_15[2];
             rounded_15[0] = (float)(__nv_bfloat16)single_state[14];
             rounded_15[1] = (float)(__nv_bfloat16)single_state[15];
-            unsigned int packed_15[1];
+            alignas(8) unsigned int packed_15[1];
             #pragma unroll
             for (int _lp = 0; _lp < 1; _lp++) {
                 __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(rounded_15[_lp*2 + 0], rounded_15[_lp*2+1 + 0]));

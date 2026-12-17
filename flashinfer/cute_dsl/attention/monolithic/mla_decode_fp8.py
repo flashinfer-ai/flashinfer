@@ -403,7 +403,10 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
         self.load_k_stage = 4 if sm107 else 3
         self.load_v_stage = 4 if sm107 else 2
         self.mma_s_stage = 2
+        # The compute groups' exit drain (one producer_acquire per group) covers the
+        # last two P releases only with exactly two stages.
         self.p_mma_stage = 2
+        assert self.p_mma_stage == 2
         self.p_cor_stage = 2
         self.mma_o_stage = 2
 
@@ -1707,6 +1710,12 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
                     )
                 tile_sched.advance_to_next_work()
                 work_tile = tile_sched.get_current_work()
+            # The MMA warp releases P with an async tcgen05.commit multicast to both CTAs of the pair, so
+            # wait for the last releases before the warps exit. Both groups walk the shared P fill
+            # sequence (each skips the other's fills) and finish one fill apart: with
+            # p_mma_stage == 2 this group's acquire waits for one of the last two releases and g1's
+            # acquire for the other. A full producer_tail would wait for a fill that never comes.
+            p_mma_pipeline.producer_acquire(p_mma_producer_state)
 
         # ///////////////////////////////////////////////////////////////////////////////
         #  Compute warp — second group (g1, warps 12-15, odd k-tiles).
@@ -1800,6 +1809,8 @@ class BlackwellMultiHeadLatentAttentionForwardFP8:
                     )
                 tile_sched.advance_to_next_work()
                 work_tile = tile_sched.get_current_work()
+            # See the g0 exit above: g1's single acquire covers the other of the last two P releases.
+            p_mma_pipeline.producer_acquire(p_mma_producer_state)
             # NOTE: g1 skips p_cor_pipeline.producer_tail — g0 already does it.
 
         # ///////////////////////////////////////////////////////////////////////////////
