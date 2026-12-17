@@ -643,9 +643,13 @@ class JitSpecNvcc(JitSpec):
             FileLock(self.lock_path, thread_local=False) if need_lock else nullcontext()
         )
         with lock:
-            is_cold_build = not self.jit_library_path.exists()
+            has_cache = (
+                self.jit_library_path.exists()
+                or (self.build_dir / ".ninja_log").exists()
+            )
             self.write_ninja()
-            if is_cold_build:
+            on_rebuild = None
+            if not has_cache:
                 logger.info_once(
                     "Building JIT module %s; this can take several minutes on "
                     "first use.",
@@ -659,7 +663,11 @@ class JitSpecNvcc(JitSpec):
                         "this version; they are served from "
                         "https://flashinfer.ai/whl/cuXYZ (e.g. cu130), not PyPI."
                     )
-            run_ninja(self.build_dir, self.ninja_path, verbose)
+            elif logger.isEnabledFor(logging.INFO):
+                on_rebuild = functools.partial(
+                    logger.info, "Rebuilding JIT module %s\n%s", self.name
+                )
+            run_ninja(self.build_dir, self.ninja_path, verbose, on_rebuild=on_rebuild)
 
     def load(self, so_path: Optional[Path] = None):
         module = tvm_ffi.load_module(str(so_path or self.jit_library_path))
