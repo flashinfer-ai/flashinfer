@@ -574,8 +574,8 @@ def _executable_plan_indices(
 ) -> Tuple[int, ...]:
     """Indices of the plans whose name contains none of ``excluded_engines``.
 
-    Same rule as the frontend's ``deselect_engines`` (name substring), so the
-    indices left are exactly the ones ``execute_plan_at_index`` accepts.
+    Same rule as the frontend's ``deselect_engines`` (name substring), so no
+    index left names an engine that the heuristic choice leaves out.
     """
     return tuple(
         index
