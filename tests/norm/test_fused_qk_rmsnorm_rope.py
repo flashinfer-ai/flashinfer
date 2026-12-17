@@ -1100,6 +1100,31 @@ def test_error_wrong_output_dtype():
         )
 
 
+@pytest.mark.parametrize(
+    "channels", [(-256, 128, 256), (128, -256, 256), (256, 128, -256)]
+)
+def test_error_negative_channels(channels):
+    device = torch.device("cuda")
+    qkv = torch.randn(1, 4, 3 * 128, dtype=torch.bfloat16, device=device)
+    w = torch.ones(128, dtype=torch.bfloat16, device=device)
+    with pytest.raises(ValueError, match="non-negative"):
+        fused_qk_rmsnorm_rope(
+            qkv,
+            w,
+            w,
+            ppf=1,
+            pph=2,
+            ppw=2,
+            num_frame_channels=channels[0],
+            num_height_channels=channels[1],
+            num_width_channels=channels[2],
+            num_heads_q=1,
+            num_heads_k=1,
+            num_heads_v=1,
+            head_dim=128,
+        )
+
+
 # ---------------------------------------------------------------------------
 # Calls with different RoPE settings must not affect each other
 # ---------------------------------------------------------------------------
