@@ -238,3 +238,128 @@ def test_shared_staging_reuses_padded_routed_scales():
     )
     assert torch.equal(workspace.shared_x_sf[:2], scales[:, :4])
     assert torch.count_nonzero(workspace.shared_x_sf[2:]) == 0
+
+
+def _e4m3_round_trip(tensor):
+    """Quantize to MXFP8 E4M3 along the last dimension and dequantize to FP32."""
+    data, scale = quantize_mxfp8_block32(tensor.float(), torch.float8_e4m3fn)
+    exponent = scale.view(torch.uint8).int() - 127
+    return torch.ldexp(data.float(), exponent.repeat_interleave(32, dim=-1))
+
+
+def _shared_ffn(x, w13, w2):
+    """Evaluate the gate-first SwiGLU FFN with the kernel's E4M3 quantization.
+
+    The input, both weights and the FC1 output are quantized to E4M3, and the
+    result is rounded to BF16.
+    """
+    hidden = _e4m3_round_trip(x) @ _e4m3_round_trip(w13[0]).T
+    gate, up = hidden.chunk(2, dim=-1)
+    activation = _e4m3_round_trip(torch.nn.functional.silu(gate) * up)
+    return (activation @ _e4m3_round_trip(w2[0]).T).bfloat16().float()
+
+
+@pytest.mark.arch_blackwell
+@pytest.mark.parametrize("kind", ["nvfp4", "mxfp4_mxfp8", "mxfp8_e4m3", "mxfp8_e5m2"])
+@pytest.mark.parametrize("quantize_input", [True, False])
+def test_genphase_shared_expert_layer(kind, quantize_input, monkeypatch):
+    """The fused layer adds the shared FFN to routed, masked and replayed rows."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in (
+        (10, 0),
+        (10, 3),
+    ):
+        pytest.skip("requires SM100/103")
+    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe import sources as pkg
+
+    monkeypatch.setenv("MEGA_NO_DIST", "1")
+    monkeypatch.setenv("FLASHINFER_MOE_EP_KNOB_CACHE", "off")
+    rows, experts, top_k, hidden, shared_intermediate = 17, 8, 3, 384, 256
+    intermediate = 256 if kind == "mxfp4_mxfp8" else 192
+    options = dict(
+        intermediate_size=intermediate,
+        top_k=top_k,
+        kernel_variant="genphase",
+        shared_expert=moe_ep.Sm100SharedExpertConfig(shared_intermediate),
+    )
+    if kind == "nvfp4":
+        kernel_config = moe_ep.Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(**options)
+    else:
+        kernel_config = moe_ep.Sm100_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig(
+            kind=kind, **options
+        )
+
+    def weight(*shape):
+        return (torch.randn(*shape, device="cuda") / shape[-1] ** 0.5).bfloat16()
+
+    torch.manual_seed(192)
+    x = torch.randn(rows, hidden, device="cuda", dtype=torch.bfloat16)
+    ids = torch.arange(rows * top_k, device="cuda").view(rows, top_k) % experts
+    shared_w13 = weight(1, 2 * shared_intermediate, hidden)
+    shared_w2 = weight(1, hidden, shared_intermediate)
+    weights = moe_ep.MoEWeightPack(
+        weight(experts, 2 * intermediate, hidden),
+        weight(experts, hidden, intermediate),
+        shared_expert=moe_ep.MoEWeightPack(shared_w13, shared_w2),
+    )
+    layer = moe_ep.MoEEpLayer(
+        moe_ep.BootstrapConfig(world_size=1, rank=0),
+        moe_ep.FleetParams(
+            num_experts=experts, max_tokens_per_rank=129, token_hidden_size=hidden
+        ),
+        weights,
+        backend=moe_ep.MegaConfig(
+            megakernel=kernel_config, quantize_input=quantize_input
+        ),
+    )
+    tensors = moe_ep.MoEEpTensors(
+        hidden_states=x,
+        topk_ids=ids.clone(),
+        topk_weights=torch.full((rows, top_k), 1 / top_k, device="cuda"),
+    )
+    graph = None
+    try:
+        if not quantize_input:
+            if kind == "nvfp4":
+                tensors.hidden_states, tensors.scales = pkg.quantize_nvfp4_block16(
+                    x.float()
+                )
+            else:
+                tensors.hidden_states, tensors.scales = pkg.quantize_mxfp8_block32(
+                    x.float(),
+                    torch.float8_e5m2 if kind == "mxfp8_e5m2" else torch.float8_e4m3fn,
+                )
+            # E4M3 routed activations also feed the E4M3 shared expert; the
+            # other routed formats need a separate shared input.
+            if kind in ("nvfp4", "mxfp8_e5m2"):
+                tensors.shared_hidden_states = x
+        layer.warmup(tensors)
+        workspace = layer._ensure_workspace()
+        shared_only = _shared_ffn(x, shared_w13, shared_w2)
+
+        def check(output, masked):
+            indices, expected = pkg.sampled_reference(
+                workspace, *layer._transformed, rows, sample_size=rows
+            )
+            assert pkg.output_error(output, indices, expected) < 0.025
+            if masked:
+                # With every route masked the output is the shared FFN alone.
+                # The reference quantizes in the test, so it checks the staged
+                # input and weights without the workspace or sampled oracle.
+                # The bound is nonzero because FP32 summation order differs.
+                error = (output[:rows].float() - shared_only).norm()
+                assert float(error / shared_only.norm()) < 1e-3
+
+        check(layer.forward(tensors), False)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            output = layer.forward(tensors, return_workspace_view=True)
+        for masked in (True, False, True, False):
+            tensors.topk_ids.fill_(-1) if masked else tensors.topk_ids.copy_(ids)
+            for _ in range(3):
+                graph.replay()
+            torch.cuda.synchronize()
+            check(output, masked)
+    finally:
+        if graph is not None:
+            graph.reset()
+        layer.destroy()
