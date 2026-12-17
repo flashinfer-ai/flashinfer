@@ -410,6 +410,13 @@ def test_fa3_fp8_ragged_plan_rejects_logits_soft_cap(monkeypatch):
             query=lambda: True,
         )
 
+    real_empty = torch.empty
+
+    def cpu_empty(*args, **kwargs):
+        kwargs.pop("pin_memory", None)
+        return real_empty(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", cpu_empty)
     monkeypatch.setattr(torch.cuda, "device", lambda device: contextlib.nullcontext())
     monkeypatch.setattr(torch.cuda, "Event", dummy_event)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
@@ -456,6 +463,32 @@ def test_fa3_fp8_ragged_plan_rejects_logits_soft_cap(monkeypatch):
                 kv_data_type=torch.float8_e4m3fn,
                 o_data_type=torch.bfloat16,
             )
+    assert len(module_calls) == 0
+
+    # CUDA-graph mode: a rejected soft-cap plan must not commit _max_total_num_rows.
+    wrapper_graph = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(
+        ws,
+        "NHD",
+        use_cuda_graph=True,
+        qo_indptr_buf=torch.zeros(2, dtype=torch.int32),
+        kv_indptr_buf=torch.zeros(2, dtype=torch.int32),
+        backend="fa3",
+    )
+    assert wrapper_graph._max_total_num_rows is None
+    with pytest.raises(NotImplementedError, match="does not support logits_soft_cap"):
+        wrapper_graph.plan(
+            qo_indptr,
+            kv_indptr,
+            num_qo_heads=8,
+            num_kv_heads=4,
+            head_dim_qk=128,
+            causal=True,
+            logits_soft_cap=2.0,
+            q_data_type=torch.float8_e4m3fn,
+            kv_data_type=torch.float8_e4m3fn,
+            o_data_type=torch.bfloat16,
+        )
+    assert wrapper_graph._max_total_num_rows is None
     assert len(module_calls) == 0
 
     # Auto backend resolving to FA3 on SM90a must also reject positive logits_soft_cap for FP8.

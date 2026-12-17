@@ -8896,6 +8896,34 @@ class BatchPrefillWithRaggedKVCacheWrapper:
                 "'cudnn'/'fa2' if you need to re-plan"
             )
 
+        if (
+            self._jit_module is None
+            and q_data_type in (torch.float8_e4m3fn, torch.float8_e5m2)
+            and (not math.isfinite(logits_soft_cap) or logits_soft_cap != 0.0)
+        ):
+            # Reject unsupported soft-cap before updating cached plan state or
+            # CUDA-graph capacity/buffers so a refused plan leaves state intact.
+            resolved_backend = self._backend
+            if self._requested_backend == "auto" and not use_token_head_sf:
+                resolved_backend = determine_attention_backend(
+                    self.device,
+                    PosEncodingMode[pos_encoding_mode].value,
+                    use_fp16_qk_reduction,
+                    custom_mask is not None or packed_custom_mask is not None,
+                    q_data_type,
+                    kv_data_type,
+                    head_dim_qk=head_dim_qk,
+                    head_dim_vo=head_dim_vo,
+                )
+            if resolved_backend == "fa3":
+                if not math.isfinite(logits_soft_cap) or logits_soft_cap < 0:
+                    raise ValueError(
+                        f"logits_soft_cap must be finite and non-negative, got {logits_soft_cap}"
+                    )
+                raise NotImplementedError(
+                    "FA3 full-FP8 ragged prefill does not support logits_soft_cap"
+                )
+
         self._qo_indptr_last = int(qo_indptr_host[-1])
         total_num_rows = self._qo_indptr_last
 
@@ -9330,19 +9358,6 @@ class BatchPrefillWithRaggedKVCacheWrapper:
                     )
                     if upgraded is not None:
                         self._backend = upgraded
-
-            if self._backend == "fa3" and q_data_type in (
-                torch.float8_e4m3fn,
-                torch.float8_e5m2,
-            ):
-                if not math.isfinite(logits_soft_cap) or logits_soft_cap < 0:
-                    raise ValueError(
-                        f"logits_soft_cap must be finite and non-negative, got {logits_soft_cap}"
-                    )
-                if logits_soft_cap > 0:
-                    raise NotImplementedError(
-                        "FA3 full-FP8 ragged prefill does not support logits_soft_cap"
-                    )
 
             # Before the module build, which fails first for some invalid head dims.
             _check_head_dim(head_dim_qk, head_dim_vo, self._backend)
