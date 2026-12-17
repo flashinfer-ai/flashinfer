@@ -146,7 +146,10 @@ def test_busy_lock_retries_when_the_holder_unlinks_the_path(echo_workers):
 
 
 _STAND_IN_KERNEL = """
+import os
 from pathlib import Path
+
+from flashinfer.jit import core
 
 
 class Kernel:
@@ -156,12 +159,19 @@ class Kernel:
 
 def builder():
     return Kernel
+
+
+def dying_builder():
+    record = core._record_jit_build
+    core._record_jit_build = lambda *build: (record(*build), os._exit(1))
+    return Kernel
 """
 
 
 def test_worker_builds_reach_the_callers_listeners(tmp_path, monkeypatch):
     """The thread that tunes reports the workers' builds, as logged: when the
-    kernels it waits for are done, and on leaving the context for the others."""
+    kernels it waits for are done, even if a worker died before its reply, and on
+    leaving the context for the others."""
     (tmp_path / "stand_in_kernel.py").write_text(_STAND_IN_KERNEL)
     monkeypatch.syspath_prepend(tmp_path)
     log = tmp_path / "builds.jsonl"
@@ -201,6 +211,7 @@ def test_worker_builds_reach_the_callers_listeners(tmp_path, monkeypatch):
     try:
         with autotune(True):
             _, waited = payloads("a0", "a1")
+            waited[1]["builder"] = "stand_in_kernel:dying_builder"
             pre.precompile_bf16_cute_dsl_tactics(waited, "cuda:0")
             assert len(events) == 2
             specs, background = payloads("b0", "b1")

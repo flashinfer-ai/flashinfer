@@ -161,7 +161,8 @@ def _worker_main() -> None:
     from ..jit.core import add_build_listener
 
     _exit_with_parent()
-    with os.fdopen(int(os.environ[_WORKER_ENV]), "wb") as results:
+    # Unbuffered: a worker killed before its reply has sent the build it made.
+    with os.fdopen(int(os.environ[_WORKER_ENV]), "wb", buffering=0) as results:
         add_build_listener(lambda build: pickle.dump(build, results))
         while True:
             try:
@@ -169,7 +170,6 @@ def _worker_main() -> None:
             except EOFError:
                 return
             pickle.dump(_bf16_cute_dsl_precompile_worker(payload), results)
-            results.flush()
 
 
 def _remove_export_temporaries(payload: dict, pid: int) -> None:
