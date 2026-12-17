@@ -6,7 +6,8 @@ from ...api import ActivationConfig
 
 import torch
 
-from ....autotuner import DynamicTensorSpec, TuningConfig
+from ....autotuner import DynamicTensorSpec, TuningConfig, is_in_profile_measurement
+from ....tllm_utils import delay_kernel
 from ...api import (
     ClampedReLU2,
     ColonelsBf16Config,
@@ -418,6 +419,12 @@ class ColonelsRunner(MoERunner):
             out.zero_()
             return True
         workspace = self._workspace(*x.shape)
+        if is_in_profile_measurement() and torch.cuda.is_current_stream_capturing():
+            # We run routing and output zero on 2 streams
+            # in profiling this is captured into a graph
+            # and graph with two nodes start slower leading 
+            # to bad choices in autotuning
+            delay_kernel(0)
         gemv = tactic.variant == "bf16_gemv"
         clear = None
         if tactic.variant.startswith("bf16_sm100"):
