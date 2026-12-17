@@ -1,0 +1,39 @@
+.. _apiqsa_native:
+
+flashinfer.qsa_native
+=====================
+
+Native QSA kernels for compute capabilities 7.5 through 9.x, identified by
+``qsa_native_arch_supported``. Float16 and FP8 E4M3 inputs use tensor-core
+MMA on every supported device; bfloat16 and FP8/low-precision inputs use
+native BF16 tensor-core MMA when the compiled target provides it and scalar
+CUDA-core FP32-accumulation fallbacks otherwise. They cover capabilities
+without a dedicated QSA implementation for the requested contract, and are
+exposed through :func:`flashinfer.sparse.qsa_sparse_paged_attention`.
+
+The sparse paged attention kernel computes gated GQA attention over FP8 E4M3,
+float16 or bfloat16 paged KV caches with float16, bfloat16 or FP8 E4M3 queries
+and matching float16/bfloat16 gate/output. Float8 E4M3 may be combined with
+float16 or bfloat16, but float16 and bfloat16 inputs cannot be mixed within a
+call. Its ``logical_indices`` is int32
+``[rows, selection_width + 1]`` whose last column holds each row's valid token
+count. ``out`` defaults to the gate dtype. The paged MQA indexer logits kernels
+compute ``sum_h relu(q . k)`` over a float16 or bfloat16 paged KV cache for
+decode and packed prefill.
+
+Supported devices are identified by ``qsa_native_arch_supported``; newer
+capabilities keep FlashInfer's dedicated QSA implementations and are rejected
+here. Calls on unsupported devices raise ``RuntimeError``. Call :func:`warmup_qsa_native` to compile and
+load the module before CUDA graph capture. It does not pre-run per-shape
+launches; split-K scratch is allocated on each launch, so run each shape once
+eagerly before capturing graphs.
+
+.. currentmodule:: flashinfer.qsa_native
+
+.. autosummary::
+    :toctree: ../generated
+
+    qsa_sparse_paged_attention
+    qsa_paged_mqa_logits
+    qsa_paged_mqa_prefill_logits
+    warmup_qsa_native

@@ -115,6 +115,7 @@ _TRACE_REGISTRATION_MODULES = (
     "flashinfer.pod",
     "flashinfer.prefill",
     "flashinfer.qsa",
+    "flashinfer.qsa_native",
     "flashinfer.quantization.fp4_quantization",
     "flashinfer.quantization.fp8_quantization",
     "flashinfer.rope",
