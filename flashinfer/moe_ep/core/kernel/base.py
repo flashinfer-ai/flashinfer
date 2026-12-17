@@ -502,6 +502,28 @@ class MegaKernelBackend(ABC):
     ) -> None:
         """Copy or quantize activations into workspace buffers."""
 
+    @property
+    def supports_staging_buffers(self) -> bool:
+        """Whether this configuration exposes writable staging buffers."""
+        return False
+
+    def staging_buffers(
+        self,
+        workspace: Any,
+        num_tokens: int,
+        runtime_max_tokens_per_rank: int | None = None,
+    ) -> "MoEEpTensors":
+        """Return writable workspace staging views packaged as ``MoEEpTensors``.
+
+        Backends that support upstream fused staging (skipping their own
+        staging launch when the returned bundle is passed back to ``forward``
+        or ``stage_inputs``) override this method and return ``True`` from
+        ``supports_staging_buffers`` for supported configurations.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__} does not expose workspace staging buffers"
+        )
+
     def validate_eplb_routing(
         self,
         t: MoEEpTensors,
