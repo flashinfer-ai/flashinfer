@@ -311,6 +311,7 @@ def _mm_mxfp8_sm120_cache_key(
     use_tma_store,
     enable_pdl,
     out_dtype,
+    raster_along_m,
 ):
     """In-memory and on-disk specialization key for SM120 (b12x) mm_mxfp8."""
     return (
@@ -323,6 +324,7 @@ def _mm_mxfp8_sm120_cache_key(
         use_tma_store,
         enable_pdl,
         out_dtype,
+        raster_along_m,
     )
 
 
@@ -338,6 +340,7 @@ def _mxfp8_sm120_kernel_disk_name(cache_key, batch_size, max_active_clusters):
         use_tma_store,
         enable_pdl,
         out_dtype,
+        raster_along_m,
     ) = cache_key
     tma = "x" if use_tma_store is None else int(use_tma_store)
     dtype = str(out_dtype).removeprefix("torch.")
@@ -346,6 +349,7 @@ def _mxfp8_sm120_kernel_disk_name(cache_key, batch_size, max_active_clusters):
         f"_c{cluster_shape_mn[0]}x{cluster_shape_mn[1]}"
         f"_swap{int(swap_ab)}_pf{int(use_prefetch)}_{kernel_type}"
         f"_tma{tma}_pdl{int(enable_pdl)}_{dtype}"
+        f"_rm{int(raster_along_m)}"
         f"_b{batch_size}_mac{max_active_clusters}"
     )
 

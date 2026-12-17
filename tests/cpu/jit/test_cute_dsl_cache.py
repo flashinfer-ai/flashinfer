@@ -1295,6 +1295,7 @@ MM_MXFP8_SM120_NAME_BASELINE = {
     "use_tma_store": None,
     "enable_pdl": False,
     "out_dtype": torch.bfloat16,
+    "raster_along_m": True,
     "batch_size": 1,
     "max_active_clusters": 1,
 }
@@ -1308,6 +1309,7 @@ MM_MXFP8_SM120_NAME_PERTURBED = {
     "use_tma_store": True,
     "enable_pdl": True,
     "out_dtype": torch.float16,
+    "raster_along_m": False,
     "batch_size": 2,
     "max_active_clusters": 2,
 }

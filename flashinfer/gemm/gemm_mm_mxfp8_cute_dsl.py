@@ -250,6 +250,8 @@ def _b12x_gemm_mxfp8_runner(
             sf_n = (n + 127) // 128
             sf_k = (real_k // sf_vec_size + 3) // 4
 
+            raster_along_m = m < n
+
             cache_key = _mm_mxfp8_sm120_cache_key(
                 sf_vec_size,
                 mma_tiler_mn,
@@ -260,6 +262,7 @@ def _b12x_gemm_mxfp8_runner(
                 use_tma_store,
                 enable_pdl,
                 out_dtype,
+                raster_along_m,
             )
 
             make_kernel = lambda: Sm120B12xBlockScaledDenseGemmKernel(
@@ -272,6 +275,7 @@ def _b12x_gemm_mxfp8_runner(
                 enable_pdl=enable_pdl,
                 swap_ab=swap_ab,
                 use_tma_store=use_tma_store,
+                raster_along_m=raster_along_m,
             )
 
             # swap_ab is applied inside the kernel, so the public C tensor

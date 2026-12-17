@@ -136,6 +136,7 @@ class _DenseGemmPlan:
     mma_tiler_mn: Tuple[int, int]
     load_path: Literal["tma", "cpasync"]
     swap_ab: bool
+    raster_along_m: bool = True
 
 
 # @dsl_user_op on PersistentTileSchedulerParams.__init__ can rename attributes
@@ -258,6 +259,7 @@ class DenseGemmKernel:
         swap_ab: bool = False,
         enable_iket: bool = False,
         use_tma_store: bool = True,
+        raster_along_m: bool = True,
     ):
         self.acc_dtype = cutlass.Float32
         self.sf_vec_size = sf_vec_size
@@ -288,6 +290,10 @@ class DenseGemmKernel:
         self.load_path = load_path
         self.swap_ab = swap_ab
         self.use_tma_store = use_tma_store
+        # Tile traversal order: True walks along M (the historical default),
+        # False walks along N.  It affects which operand a wave re-reads, so the
+        # host plan picks it from M and N (see _select_default_dense_gemm_plan).
+        self.raster_along_m = raster_along_m
         if not use_tma_store and split_k_slices != 1:
             raise ValueError("Non-TMA output stores require split_k_slices=1")
         # IKET is a compile-time diagnostic. Every marker is guarded with
@@ -617,6 +623,7 @@ class DenseGemmKernel:
             max_active_clusters,
             self.direct_one_m_tile_scheduler,
             self.split_k_slices,
+            self.raster_along_m,
         )
 
         @cute.struct
@@ -2815,13 +2822,14 @@ class DenseGemmKernel:
         max_active_clusters,
         direct_one_m_tile_scheduler: bool,
         split_k_slices: int,
+        raster_along_m: bool = True,
     ) -> tuple:
         c_shape = cute.slice_(tile_shape_mnk, (None, None, 0))
         gc = cute.zipped_divide(c, tiler=c_shape)
         num_ctas_mnl = gc[(0, (None, None, None))].shape
         cluster_shape_mnl = (1, 1, 1)
         tile_sched_params = utils.PersistentTileSchedulerParams(
-            num_ctas_mnl, cluster_shape_mnl
+            num_ctas_mnl, cluster_shape_mnl, raster_along_m=raster_along_m
         )
         if cutlass.const_expr(split_k_slices > 1):
             grid = (1, split_k_slices, num_ctas_mnl[1])
@@ -3163,6 +3171,10 @@ def _select_default_dense_gemm_plan(
         mma_tiler_mn=tile,
         load_path="tma",
         swap_ab=(not is_mxfp8 and tile[1] < 64),
+        # Walking along M re-reads A (M x K) once per N tile; walking along N
+        # re-reads B (N x K) once per M tile.  Walk along N when B is the
+        # smaller operand (M >= N), otherwise keep the M walk.
+        raster_along_m=(m < n),
     )
 
 
