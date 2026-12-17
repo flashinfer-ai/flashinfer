@@ -29,7 +29,12 @@ Correctness (both sides, informational for native): output and final state relat
 test tree (baseline/flashinfer/tests/gdn/reference_delta_rule.py) on the same FP16 inputs.
 
 Usage: python benchmarks/bench_qla_cute.py --output results/qla_cute.json [--heads 0,3] [--seqs 5,10]
+       [--gate-regime official|near-one]
        [--only-candidate] (default: every case)
+
+The near-one sensitivity matrix retains every official shape and RNG draw, then
+sets alpha = exp(-u / 1024), using the official uniform gate draws u. This is a
+synthetic slow-decay workload, not model-derived gates.
 """
 
 import argparse
@@ -37,6 +42,7 @@ import hashlib
 import importlib.util
 import json
 import statistics
+import subprocess
 import sys
 import time
 import traceback
@@ -128,6 +134,9 @@ def main():
     parser.add_argument("--heads", help="comma-separated HEAD_CONFIGS indices")
     parser.add_argument("--seqs", help="comma-separated SEQ_CONFIGS indices")
     parser.add_argument("--only-candidate", action="store_true")
+    parser.add_argument(
+        "--gate-regime", choices=("official", "near-one"), default="official"
+    )
     args = parser.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = False
     sys.path.insert(0, str(ROOT))
@@ -152,9 +161,43 @@ def main():
     report = {
         "matrix": "bench_gdn_prefill.py HEAD_CONFIGS x SEQ_CONFIGS (8 x 15 = 120)",
         "source_sha256": hashlib.sha256(SOURCE.read_bytes()).hexdigest(),
-        "flashinfer_commit": "c15d50bcb39317db9d71ad658131693b67b24183",
+        "reference_commit": "c15d50bcb39317db9d71ad658131693b67b24183",
+        "measured_commit": subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True
+        ).strip(),
+        "measured_source_dirty": bool(
+            subprocess.check_output(
+                [
+                    "git",
+                    "status",
+                    "--porcelain",
+                    "--untracked-files=no",
+                    "--",
+                    "flashinfer",
+                    "benchmarks/bench_qla_cute.py",
+                ],
+                cwd=ROOT,
+                text=True,
+            ).strip()
+        ),
+        "measured_source_sha256": {
+            str(path.relative_to(ROOT)): hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in sorted(
+                [Path(__file__), ROOT / "flashinfer/gdn_prefill.py"]
+                + list((ROOT / "flashinfer/experimental/qla_cute").glob("*.py"))
+            )
+        },
+        "command": ["python", str(Path(__file__).relative_to(ROOT)), *sys.argv[1:]],
+        "gate_regime": args.gate_regime,
+        "gate_distribution": (
+            "uniform(0, 1), clamped to FP32 tiny; official RNG construction"
+            if args.gate_regime == "official"
+            else "exp(-u / 1024), u from official uniform draws; synthetic near-one gates"
+        ),
         "flashinfer_import": str(Path(flashinfer.__file__).relative_to(ROOT)),
         "gpu": torch.cuda.get_device_name(),
+        "torch_version": torch.__version__,
+        "cuda_version": torch.version.cuda,
         "baseline": "flashinfer.gdn_prefill.chunk_gated_delta_rule(backend='flashinfer', use_cp='auto')",
         "candidate": "chunk_gated_delta_rule(backend='qla_cute')",
         "contract": "FP16 Q/K/V (unnormalized Q, normalized K), linear FP32 gates, activated FP32 beta, int64 offsets, scale=None, FP32 V-first initial state, output_final_state=True, no output buffers; identical positional call on both sides",
@@ -195,6 +238,8 @@ def main():
                 q, k, v, g, beta, h0, cu, max_seqlen = make_inputs(
                     endpoints, h_qk, h_v, d
                 )
+                if args.gate_regime == "near-one":
+                    g = torch.exp(-g / 1024)
                 lengths = [
                     b - a
                     for a, b in zip(

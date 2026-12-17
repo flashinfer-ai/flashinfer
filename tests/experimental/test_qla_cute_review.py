@@ -69,6 +69,33 @@ def test_large_log_gate_preserves_local_decay(dtype, first_gate):
     torch.testing.assert_close(state, expected_state, atol=1e-4, rtol=0.005)
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("gate_domain", ["linear", "log"])
+def test_nan_gate_propagates(dtype, gate_domain):
+    from flashinfer.gdn_prefill import chunk_gated_delta_rule
+
+    q, k, v = sparse_inputs(2560, dtype)
+    v[:, :, 0] = 1
+    gate = torch.full((2560, 1), 1.0 if gate_domain == "linear" else 0.0, device="cuda")
+    gate[32] = float("nan")
+    beta = torch.full_like(gate, 0.5)
+    offsets = torch.tensor([0, 2560], device="cuda", dtype=torch.int64)
+    for backend in ("flashinfer", "qla_cute"):
+        output, state = chunk_gated_delta_rule(
+            q,
+            k,
+            v,
+            gate,
+            beta,
+            output_final_state=True,
+            cu_seqlens=offsets,
+            gate_domain=gate_domain,
+            backend=backend,
+        )
+        assert not torch.isfinite(output).all(), backend
+        assert not torch.isfinite(state).all(), backend
+
+
 @pytest.mark.parametrize("first_gate", [1.0 / 32, 1.0])
 def test_fp16_update_stays_finite(first_gate):
     from flashinfer.gdn_prefill import chunk_gated_delta_rule
@@ -99,16 +126,31 @@ def test_fp16_update_stays_finite(first_gate):
     torch.testing.assert_close(output, expected, atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(
+    "dtype,route",
+    [
+        (torch.float16, "tcgen05"),
+        (torch.bfloat16, "tcgen05"),
+        (torch.bfloat16, "mma_sync"),
+    ],
+)
 @pytest.mark.parametrize("has_initial", [False, True])
 @pytest.mark.parametrize("caller_buffer", [False, True])
 @pytest.mark.parametrize("empty_first", [False, True])
-def test_cp_empty_final_state(dtype, has_initial, caller_buffer, empty_first):
+def test_cp_empty_final_state(dtype, has_initial, caller_buffer, empty_first, route):
     from flashinfer.gdn_prefill import chunk_gated_delta_rule
-    from flashinfer.experimental.qla_cute.kernel import tc_context_length
+    from flashinfer.experimental.qla_cute.kernel import (
+        context_length,
+        tc_context_length,
+    )
 
     tokens, hq, hv = 20480, 1, 2
-    assert tc_context_length(tokens, 2, hv, hq) > 0
+    if route == "mma_sync":
+        tokens, hv = 12800, 8
+        assert tc_context_length(tokens, 2, hv, hq) == 0
+        assert context_length(tokens, 2, hv) > 0
+    else:
+        assert tc_context_length(tokens, 2, hv, hq) > 0
     q = torch.zeros(tokens, hq, 128, device="cuda", dtype=dtype)
     k = q.clone()
     v = torch.zeros(tokens, hv, 128, device="cuda", dtype=dtype)

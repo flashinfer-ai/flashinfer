@@ -308,6 +308,16 @@ def recur_kernel(
             if near == 0:
                 active = 0
 
+    if cutlass.const_expr(MODE == 1):
+        # Pass 1 owns empty final-state rows; the other contexts stay inactive.
+        if nch_all == 0 and jctx == 0 and kind == 0:
+            base = ((seq * HV + h) * D + vbase) * D
+            for i in range(tid, 16 * W * D, NT):
+                value = cutlass.Float32(0.0)
+                if cutlass.const_expr(HAS_H):
+                    value = H0[base + i]
+                FIN[base + i] = value
+
     sRed = smem.allocate_tensor(cutlass.Float32, cute.make_layout(2 * W + 1), 16)
     if cutlass.const_expr(MODE == 1):
         if active == 1:

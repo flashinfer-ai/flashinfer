@@ -232,8 +232,12 @@ def gates_warp(
         kmul = 1.0
     # Decays below exp2(-256) already round to zero in FP32. Bound each
     # log2 gate before scanning so a huge prefix cannot erase local decay.
-    g0 = cute.arch.fmax(g0 * kmul, -256.0)
-    g1 = cute.arch.fmax(g1 * kmul, -256.0)
+    g0 = g0 * kmul
+    g1 = g1 * kmul
+    if g0 < -256.0:
+        g0 = cutlass.Float32(-256.0)
+    if g1 < -256.0:
+        g1 = cutlass.Float32(-256.0)
     kmul = 1.0
     pair = g0 + g1
     incl = pair
