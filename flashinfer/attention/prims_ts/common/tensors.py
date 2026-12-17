@@ -22,6 +22,16 @@ MAX_INT32 = 2**31 - 1
 SUPPORTED_COMPUTE_CAPABILITIES = ((10, 0), (10, 3), (10, 7))
 
 
+def use_fp32_partials(partial_o_dtype: Optional[torch.dtype]) -> bool:
+    if partial_o_dtype is None:
+        return False
+    if not isinstance(partial_o_dtype, torch.dtype):
+        raise TypeError("partial_o_dtype must be a torch.dtype or None")
+    if partial_o_dtype != torch.float32:
+        raise ValueError("partial_o_dtype supports only torch.float32 or None")
+    return True
+
+
 def attention_dtype_key(dtype: torch.dtype) -> str:
     if not isinstance(dtype, torch.dtype):
         raise TypeError("attention-ts dtypes must be torch.dtype values")
@@ -30,6 +40,8 @@ def attention_dtype_key(dtype: torch.dtype) -> str:
         torch.bfloat16: "bfloat16",
         torch.float8_e4m3fn: "float8_e4m3fn",
         torch.uint8: "float4_e2m1fn",
+        # Block-scale dtype of a quantized output (common/quant_output.py).
+        torch.float8_e8m0fnu: "float8_e8m0fnu",
     }
     try:
         return keys[dtype]
@@ -67,6 +79,7 @@ def cutlass_dtype(dtype_key: str):
         "float8_e4m3fn": cutlass.Float8E4M3FN,
         "float4_e2m1fn": cutlass.Float4E2M1FN,
         "int8": cutlass.Int8,
+        "float8_e8m0fnu": cutlass.Float8E8M0FNU,
     }[dtype_key]
 
 

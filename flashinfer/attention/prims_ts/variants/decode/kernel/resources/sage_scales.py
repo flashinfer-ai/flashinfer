@@ -73,6 +73,7 @@ from ....sage.kernel.index import (
 )
 from ....sage.layout import FLOAT4_WORDS, SAGE_ATOM_TOKENS, SageKSection
 from .....device.stage import WorkStage
+from .....device.task import consumer_work_stage
 from ..config import FmhaDecodeConfig
 from ..device.constants import KV_KIND_K
 from .common import DecodeGenResourceBase
@@ -248,7 +249,7 @@ class SageKScalesResource(DecodeGenResourceBase):
     @cute.jit
     def open_stage(self, stage_info: StageInfo) -> Int32:
         """Publish the waited stage's shared-memory offset for the passes that read it."""
-        return Int32(self.alloc.offset) + Int32(self.consumer_work_stage) * Int32(
+        return Int32(self.alloc.offset) + Int32(consumer_work_stage(self)) * Int32(
             self.tile_words * 4
         )
 

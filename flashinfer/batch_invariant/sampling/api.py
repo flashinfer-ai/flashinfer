@@ -183,7 +183,7 @@ def lse_row(
     ``"lse"`` (fp32 per row) and ``"logp"`` (fp32:
     the log-probability of ``token_ids``, one id per row of shape ``logits.shape[:-1]`` or ``K`` ids per row of shape
     ``logits.shape[:-1] + (K,)``, NaN for an id outside ``[0, N)``). Bitwise identical for every ``config`` in
-    :func:`schedule.all_valid_configs`, every batch composition and every ``sm_count``. ``out`` (the row output),
+    :func:`schedule.lse_valid_configs`, every batch composition and every ``sm_count``. ``out`` (the row output),
     ``lse_out`` and ``logp_out`` are caller-owned buffers written in place and returned as given (``support.out_buffer``:
     the output dtype and shape, contiguous, the row output 16-byte aligned); without them the outputs are allocated."""
     from .kernel import get_compiled_kernel, k_slots_for

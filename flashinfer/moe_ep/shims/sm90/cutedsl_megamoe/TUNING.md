@@ -1021,6 +1021,75 @@ drop-parity bench (compute max-rank µs) plus the kernel repo's
   (no spills); FP4 on H200 0.5-2% faster than inline stores and within
   +-1% of the pre-port kernel.
 
+### EP8 & internode EP16 FP8 blockwise heuristic alignment (2026-12-01)
+
+Same-node 2-round reversed A/B on 2 x 8 H100 80GB HBM3 (1980 MHz, 400G NDR IB,
+`bench_moe_ep_sm90_mega_internode.py --scale-mode blockwise`, warmup=3, iters=20,
+4 EP8 runs and 2 EP16 runs per arm, max-rank median µs):
+
+* **Wide EP8 blockwise (`h >= 4096, mu >= 32` in `workload.py`).**  Native
+  `M64N256` with `cga=(2,1,1)`, `tail_split_pairs=True`, and `group_hint=None`
+  (one-wave grouping): DeepSeek-V4 Pro EP8 T256 `1800.0 -> 1256.8 µs` (-30.2%,
+  eliminating swap-AB weight re-reads), T512 `1359.8 -> 1318.4` (-3.0%),
+  T1024 `1922.1 -> 1756.6` (-8.6%), T2048 `2974.2 -> 2471.4` (-16.9%),
+  T4096 `4786.9 -> 4429.6` (-7.5%), T8192 `8485.7 -> 8157.8` (-3.9%);
+  T8-128 and T16384-32768 unchanged (within ±0.9%).
+* **Narrow EP8 blockwise (`h < 4096, mu >= 128` in `workload.py`).**  Native
+  `M64N256` with `cga=(1,1,1)` and `group_hint=None`: Qwen3.8 Flash Next EP8
+  T1024 `501.3 -> 455.5 µs` (-9.1%), T2048 `870.0 -> 803.7` (-7.6%),
+  T4096 `1713.1 -> 1509.0` (-11.9%), T8192 `3303.3 -> 3015.3` (-8.7%),
+  T16384 `5934.7 -> 5855.2` (-1.3%), T32768 `12914.2 -> 12494.8` (-3.2%).
+* **Internode non-DSV4 blockwise (`select_heuristic_config` in `heuristic_config.py`).**
+  Previously fell back to the 4-rank DSV4 table (small swap-AB tiles at
+  T32/128/256 and `reuse_dispatch_warps` at T16384/32768 disabling GIN early
+  return). Now scales by `mu` on `epi_warps`: `mu >= 32` uses `_EP16_BW_LARGE`,
+  `12 < mu < 32` uses swap `256x32 cga=(2,1,1)`, `4 < mu <= 12` uses swap
+  `256x16 cga=(1,1,1)` (matching DSV4 EP16 T16/32 and avoiding a +3.4% T16
+  cluster overhead), `mu <= 4` uses swap `256x16 cga=(2,1,1)`.  Qwen3.8 Flash
+  Next EP16: T32 `223.4 -> 213.0 µs` (-4.6%), T128 `307.6 -> 262.8` (-14.6%),
+  T256 `349.4 -> 305.5` (-12.6%), T512 `432.4 -> 421.8` (-2.4%),
+  T1024 `828.3 -> 757.6` (-8.5%), T2048 `1307.8 -> 1235.8` (-5.5%),
+  T4096 `2217.8 -> 2156.4` (-2.8%), T8192 `4115.1 -> 3977.1` (-3.4%),
+  T16384 `10462.9 -> 7704.4` (-26.4%), T32768 `21109.2 -> 14867.7` (-29.6%).
+  DeepSeek-V4 Pro EP16 is untouched (no-op gate across T8-16384 within ±0.8%).
+* **8 x H200 EP8 cross-check (2-round reversed same-node A/B, no thermal
+  throttling).**  DeepSeek-V4 Pro EP8: T256 `1249.8 -> 935.1 µs` (-25.2%),
+  T2048 `2292.0 -> 2208.8` (-3.6%), T512/4096/8192/16384 within -0.9%..+0.5%,
+  T1024 `1390.4 -> 1426.0` (+2.6%).  Qwen3.8 Flash Next EP8: T1024
+  `546.0 -> 496.0 µs` (-9.2%), T2048 `913.6 -> 842.3` (-7.8%), T4096
+  `1745.1 -> 1538.7` (-11.8%), T8192 `3362.0 -> 3015.2` (-10.3%), T16384
+  `5915.7 -> 5808.7` (-1.8%), T32768 `12742.9 -> 12247.4` (-3.9%).
+* **Internode `dispatch_pull_gin` pass-direct indexing, per-pass release flush,
+  and 4-deep pipelined ring pull (2026-12-02, 2 x 8 H100 NDR IB).**
+  Pass-direct indexing eliminates 3x wasted `Pull.ChooseToken` scans across
+  the 3 pull passes and per-pass `flag_tracker.fire()` flushes pass0/pass1
+  tail tiles immediately; for narrow rows (`hidden_bytes <= 4096` from
+  `T >= 512`), a 4-deep TMA token+SF pull ring with lane-queued weight LDGs
+  shares SMEM with `ret_buffer` (zero SMEM increase).  Validated with 21/21
+  internode bitwise+oracle tests passing.  Qwen3.8 Flash Next EP16 vs the
+  post-heuristic baseline: T128 `268.5 -> 253.9 µs` (-5.5%, d1), T256
+  `317.2 -> 304.0` (-4.2%, d1), T512 `430.7 -> 408.5` (-5.2%, d4), T1024
+  `776.9 -> 723.6` (-6.9%), T2048 `1253.5 -> 1142.8` (-8.8%), T4096
+  `2174.7 -> 1974.2` (-9.2%), T8192 `4009.6 -> 3637.5` (-9.3%), T16384
+  `7694.9 -> 6990.0` (-9.2%), T32768 `14889.3 -> 13637.2` (-8.4%, now +9.1%
+  over EP8).
+* **Payload-gated early return, shape-aware return phases / `seg0` prefix, and
+  parallel-prefetch `InternodeTopkReduce` (2026-12-02, 2 x 8 H100 NDR IB,
+  2-round reversed same-node A/B, 27/27 internode bitwise+oracle tests).**
+  Gate `early_return` on >= 8 MiB of BF16 return payload (disabling it at
+  narrow H=2560 T=1024 where the 5.2 MiB return is faster in tail), use
+  1-phase early return with `seg0 = E/2` for wide H>4096 at T=2048..4096 and
+  `seg0 = 0` for narrow H<=4096 at T>=2048, and issue all hitting local +
+  remote 16-byte loads upfront in parallel (`ldg_b128_pred`) inside
+  `InternodeTopkReduce` while preserving bit-exact I11 accumulation order.
+  Qwen3.8 Flash Next EP16 vs `6d1a255d0`: T1024 `702.0 -> 626.1 µs` (-10.8%),
+  T2048 `1114.2 -> 1076.6` (-3.4%), T4096 `1938.4 -> 1856.7` (-4.2%), T8192
+  `3596.0 -> 3435.2` (-4.5%), T16384 `6929.5 -> 6587.2` (-4.9%), T32768
+  `13580.4 -> 12988.3` (-4.4%, now **+4.7%** over EP8; **-38.5%** cumulative
+  vs `38ef288ec`).  DeepSeek-V4 Pro EP16: T2048 `2874.9 -> 2814.5 µs` (-2.1%),
+  T4096 `4682.8 -> 4659.0` (-0.5%), T8192 `8549.8 -> 8525.3` (-0.3%), all
+  other buckets within ±0.4%.
+
 ## Next levers
 
 1. **Fused staging kernel** — port the SM100 tree's single-launch
@@ -1431,17 +1500,55 @@ values it was verified with:
   dispatch warps without `dedup_dispatch` or 4 dispatch warps with it;
 - M256 N32 K128 tile with the FC1 store offload: one CTA per cluster, 2 or 4
   dispatch warps, no `dedup_dispatch`;
+- M256 N32 K256 tile with the FC1 store offload: one CTA per cluster, 1 or 2
+  dispatch warps, no `dedup_dispatch`;
 - M256 N80 K256 tile: two CTAs per cluster, folded producer warps (one
-  dispatch warp, no FC1 store offload), no `dedup_dispatch`; NVFP4 only with
-  `nvfp4_fc1_k256_overlap` off and without the scale ring.
+  dispatch warp, no FC1 store offload), no `dedup_dispatch`.
+
+NVFP4 builds it on the K256 tiles only with `nvfp4_fc1_k256_overlap` off and
+without the scale ring.
 
 On any other layout or option value the kernel is unchanged. The effective
 tactic reports the field as requested, not whether the kernel built the row
 store: its normalized form carries `fc2_row_store: false` only after an
 explicit opt-out, so applying or caching an effective tactic never changes the
-request. No default table or tuning candidate names the field, so their
-identities and the cache provenance are unchanged; cached tactics and the
-per-bucket defaults below were measured with the per-token-group stores.
+request. The two EP4 defaults on the M256 N32 K256 tile (129..256 tokens, MXFP4
+and NVFP4) carry `fc2_row_store: false`, so admitting that tile does not change
+their kernels; the other October per-bucket defaults below were also measured
+with the per-token-group stores.
+
+The decode-form fields are optional like the pull fields above (omitted at
+their default) and leave every output byte unchanged. A kernel layout that
+cannot take a field is built without it; the effective tactic reports these
+fields as requested.
+
+| field | default | effect |
+|---|---|---|
+| `solo_dispatch_preamble` | `false` | CTA 0 alone prepares the dispatch, pushes the counts and passes the first NVLink barrier; the other CTAs wait at a one-sided gate, so the launch does not need every SM at its start. Workspaces up to 64 tokens and at most 13 preparation passes, `ceil(capacity / ((32 // top_k) * active_dispatch_warps))` (top-10 with one dispatch warp: up to 39 tokens); not with `warpgroup_reg_budget`. |
+| `early_cta_exit` | `false` | Every CTA but CTA 0 returns after its roles; CTA 0 runs the cross-rank tail. Workspaces up to 128 tokens. |
+| `warpgroup_reg_budget` | `null` | `[math, producers, dispatch]` registers per thread of the unfolded layout (e.g. `[184, 96, 48]`; multiples of 8, math 128..256, the others 24..128, `8 * math + 4 * producers + 4 * dispatch <= 2048`) in place of the fitted warpgroup plan, with the FC1 store offload as requested; `null` keeps the fitted plan. |
+| `k128_mainloop_prefetch` | `true` | Load the next K128 stage while the current WGMMAs run (N64 / N72 / N80 tiles); off in the Qwen3.8 8192-token entry, as measured. With `warpgroup_reg_budget` it is built up to 1024 tokens per rank only. |
+| `skip_empty_epilogue` | `false` | Skip FC1 store chunks of a task without a valid token (MXFP4, K128 tiles). |
+| `dispatch_choose_unroll` | `-1` | `0`: the row choose of the serial pull is one run-time loop. |
+| `dispatch_count_loop` | `false` | The count push of CTA 0 is one run-time loop. Built only on the non-zero count push (not with `dedup_dispatch`) and when that push takes 2 to 31 passes, `ceil(experts / (32 * active_dispatch_warps))` over the experts of all ranks. |
+| `tail_width_select` | `false` | A task whose valid tokens fit 8 or 16 runs FC1 and FC2 with that WGMMA token width (MXFP4, M256 N32 K128 tile). |
+| `dispatch_count_exchange` | `false` | The send-count atomics of the dispatch preparation are issued back to back instead of one per store. Workspaces up to 64 tokens, N8 / N16 / N32 tiles, not with the solo preamble. |
+
+The solo preamble, the early exit and the count exchange need more than one
+rank on one node, the unfolded layout with the FC1 store offload, one
+scheduler stage, the serial dispatch pull on the full pull buffer, epilogue
+token-back without `dedup_dispatch`, grouped token-back or tail pairs, and
+static load balance with a 2x1 cluster or `atomic_counter` with a 1x1 cluster.
+
+The MXFP4 / NVFP4 kernels use, wherever the layout takes each part: one
+NVLink barrier in the kernel tail (more than one rank on one node; CTA 0
+clears the shared count prefix before it signals), lane-parallel reads of the
+expert counts by the scheduler and, up to 64 experts per rank with pull batch
+1, by the dispatch pull, and a count push that writes only non-zero counts (not
+with `dedup_dispatch`). Every MXFP4 / NVFP4 kernel therefore differs from the
+previous version (`MXFP4_OPTIMIZATION_VERSION` v5: both tuning caches
+re-tune); all ranks of a fleet run the same FlashInfer build, as before. FP8
+kernels are unchanged.
 
 Untuned launches use per-bucket defaults measured on H200 with
 block-permutation routing in October 2026
@@ -1479,6 +1586,37 @@ the same row rule as MXFP4. Against their N64 tiles that measured 0.61x at
 at 8192, 16384 and 32768 tokens (N80); capacities with equal tile counts,
 such as 2048 and 4096 tokens, keep N64. The tail-pair candidates are still
 derived from the legacy table.
+
+`_FUSED_DEFAULTS` has three more tables, selected in November 2026 in 8 x H200
+serving runs (they are registered under the block-permutation profile), for
+Qwen3.8 (2560 / 640 / 512 experts / top-10), DeepSeek-V4-Pro (7168 / 3072 /
+384 / top-6) and DeepSeek-V4-Flash (4096 / 2048 / 256 / top-6) at 8 ranks.
+They yield to the shared FP4 defaults: a workspace in a bucket those serve
+(DeepSeek-V4-Pro at 8 ranks: 65..128 tokens) takes the shared entry, for MXFP4
+and NVFP4.
+Their keys are the workspace capacities they ran at, not the token buckets: a
+workspace takes the entry of the smallest key at or above its capacity, and
+`MoEEpMegaLayer.default_workspace_capacities` returns the keys. A capacity
+above the largest key (512 for DeepSeek-V4-Pro, 8192 for the other two) takes
+that key's entry; the entries were tuned at the keys, not above them. NVFP4
+takes the same entries with lockstep scales (`NVFP4_EP8_OVERRIDES` lists the
+differences) at `nvfp4_kperm=64`, its default; with another K order it does
+not take them and `default_workspace_capacities` returns `None`. NV autotuning
+does not measure them, so a winner it caches replaces them.
+The DeepSeek-V4-Pro 512 entry sets `compact_pull_buffer`, and NVFP4 sets
+`nvfp4_lut_replicas` to 1 in the three DeepSeek-V4-Pro entries (H200 kernel
+timing in December 2026, same output bytes).
+
+NVFP4 uses one LUT replica at capacities 32, 48, 160, and 8192 for Qwen3.8
+and at capacities 8, 32, 48, and 128 for DeepSeek-V4-Flash. Both models use
+two replicas at capacity 1024. At capacity 8192, DeepSeek-V4-Flash uses
+the compact pull buffer and four LUT replicas.
+
+With `dedup_dispatch` (the Qwen3.8 8192 entry, and any tactic that names it)
+the MXFP4 / NVFP4 kernels interleave an expert's pool rows across the source
+ranks (stripe width 1), build the route table on all dispatch warps and store
+the scale words lane-parallel (same output bytes); the INT4 kernels keep the
+serial form.
 
 Online `knobs="auto"` and offline `flashinfer.moe_ep.tune` use the same
 `hopper_mxfp4_candidates` list. The default public scorer takes

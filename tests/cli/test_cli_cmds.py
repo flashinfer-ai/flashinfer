@@ -25,6 +25,7 @@ from packaging.version import Version
 import pytest
 
 from flashinfer.artifacts import ArtifactPath
+from flashinfer.__main__ import _find_uv
 
 from .cli_cmd_helpers import (
     _test_cmd_helper,
@@ -60,7 +61,7 @@ def _write_shim_metadata(target_dir, metadata=_SHIM_METADATA):
 
 @pytest.fixture(autouse=True)
 def _default_pip_installer(monkeypatch):
-    monkeypatch.setattr("flashinfer.__main__.which", lambda _name: None)
+    monkeypatch.setattr("flashinfer.__main__._find_uv", lambda: None)
     monkeypatch.setattr("flashinfer.__main__.find_spec", lambda _name: object())
 
 
@@ -90,9 +91,7 @@ def test_pip_install_cmd_selects_installer_without_execution(
     monkeypatch.setattr(
         main, "find_spec", lambda _name: object() if pip_available else None
     )
-    monkeypatch.setattr(
-        main, "which", lambda _name: "/tools/uv" if uv_available else None
-    )
+    monkeypatch.setattr(main, "_find_uv", lambda: "/tools/uv" if uv_available else None)
 
     def fail_run(*_args, **_kwargs):
         pytest.fail("Installer discovery must not execute subprocesses")
@@ -148,7 +147,7 @@ def test_get_available_jit_cache_provider_tags_failure_output(
 
     import flashinfer.__main__ as main
 
-    monkeypatch.setattr(main, "which", lambda _name: "/tools/uv")
+    monkeypatch.setattr(main, "_find_uv", lambda: "/tools/uv")
     monkeypatch.setattr(main, "find_spec", lambda _name: None)
     monkeypatch.setattr(
         main.subprocess,
@@ -171,40 +170,92 @@ def test_get_available_jit_cache_provider_tags_failure_output(
     assert message.endswith(suffix)
 
 
-@pytest.mark.parametrize(
-    "args",
-    [
-        ["install-cubin-wheel"],
-        ["install-jit-cache-wheel", "--cuda-version", "13.4"],
-        ["install-jit-cache-wheel", "--cuda-version", "13.4", "--sm", "sm80"],
-        ["download-kernels", "--cuda-version", "13.4"],
-        ["download-kernels", "--cuda-version", "13.4", "--sm", "sm80"],
-    ],
-)
+def _installer_cli_args():
+    """Every mode of every command that installs packages, so a new command or
+    mode is covered without being added here."""
+    from flashinfer.__main__ import cli
+
+    for name, command in sorted(cli.commands.items()):
+        params = {param.name: param for param in command.params}
+        if "dry_run" not in params:
+            continue
+        args = [name]
+        if "cuda_version" in params:
+            args += ["--cuda-version", "13.4"]
+        yield args
+        if "mode" in params:
+            yield from (args + ["--mode", mode] for mode in params["mode"].type.choices)
+        if "sm_architectures" in params:
+            yield args + ["--sm", "sm80"]
+
+
+@pytest.mark.parametrize("args", list(_installer_cli_args()), ids=" ".join)
 def test_installer_commands_use_uv_without_pip(monkeypatch, args):
-    """Every install subprocess must go through the selected installer, so uv
+    """Every subprocess must go through the selected installer, so uv
     environments without pip keep working."""
     import flashinfer.__main__ as main
 
     monkeypatch.setattr(main, "__version__", "0.4.1")
-    monkeypatch.setattr(main, "which", lambda _name: "/tools/uv")
+    monkeypatch.setattr(main, "_find_uv", lambda: "/tools/uv")
     monkeypatch.setattr(main, "find_spec", lambda _name: None)
+    monkeypatch.setattr(
+        main.current_compilation_context, "TARGET_CUDA_ARCHS", {(8, "0")}
+    )
     recorded = []
 
-    def mock_run(cmd, **_kwargs):
-        recorded.append(cmd)
-        if "--target" in cmd:
-            _write_shim_metadata(cmd[cmd.index("--target") + 1])
-        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+    class RecordingPopen:
+        """Every subprocess API starts a Popen."""
 
-    monkeypatch.setattr(main.subprocess, "run", mock_run)
+        def __init__(self, cmd, **_kwargs):
+            recorded.append(list(cmd))
+            if "--target" in cmd:
+                _write_shim_metadata(cmd[cmd.index("--target") + 1])
+            self.args, self.returncode = cmd, 0
+
+        def communicate(self, *_args, **_kwargs):
+            return "", ""
+
+        def poll(self):
+            return 0
+
+        wait = poll
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            pass
+
+    monkeypatch.setattr(subprocess, "Popen", RecordingPopen)
 
     _test_cmd_helper(args)
 
     uv_prefix = ["/tools/uv", "pip", "install", "--python", sys.executable]
     assert recorded
-    assert all(cmd[:5] == uv_prefix for cmd in recorded)
-    assert any("--target" in cmd for cmd in recorded) == ("--sm" in args)
+    assert all(cmd[:5] == uv_prefix for cmd in recorded), recorded
+    minimal = "--sm" in args or "minimal" in args
+    assert any("--target" in cmd for cmd in recorded) == minimal
+
+
+@pytest.mark.parametrize("location", ["UV", "scripts", "PATH", None])
+def test_find_uv_outside_activated_environment(monkeypatch, tmp_path, location):
+    """`uv run` exports uv as UV and `pip install uv` puts it in the
+    environment's scripts directory, neither of which is on PATH unless the
+    environment is activated. A stale UV is ignored."""
+    import flashinfer.__main__ as main
+
+    uv = tmp_path / str(location) / "uv"
+    uv.parent.mkdir()
+    uv.write_text("#!/bin/sh\n")
+    uv.chmod(0o755)
+    empty = str(tmp_path / "empty")
+    monkeypatch.setenv("UV", str(uv) if location == "UV" else empty)
+    monkeypatch.setenv("PATH", str(uv.parent) if location == "PATH" else empty)
+    scripts = str(uv.parent) if location == "scripts" else empty
+    monkeypatch.setattr(main.sysconfig, "get_path", lambda _name: scripts)
+
+    # The autouse fixture replaces main._find_uv, so call the original.
+    assert _find_uv() == (str(uv) if location else None)
 
 
 def test_pip_install_cmd_does_not_import_pip(monkeypatch, tmp_path):
@@ -217,7 +268,7 @@ def test_pip_install_cmd_does_not_import_pip(monkeypatch, tmp_path):
     monkeypatch.delitem(sys.modules, "pip", raising=False)
     monkeypatch.setattr(main, "find_spec", importlib.util.find_spec)
     monkeypatch.setattr(main.sys, "prefix", str(tmp_path))
-    monkeypatch.setattr(main, "which", lambda _name: "/tools/uv")
+    monkeypatch.setattr(main, "_find_uv", lambda: "/tools/uv")
 
     assert main._get_pip_install_cmd() == [sys.executable, "-m", "pip", "install"]
     assert "pip" not in sys.modules
@@ -580,7 +631,7 @@ def test_get_available_jit_cache_provider_tags_installs_only_shim(monkeypatch):
 def test_get_available_jit_cache_provider_tags_nightly_and_uv_target(monkeypatch):
     import flashinfer.__main__ as flashinfer_main
 
-    monkeypatch.setattr("flashinfer.__main__.which", lambda _name: "/usr/bin/uv")
+    monkeypatch.setattr("flashinfer.__main__._find_uv", lambda: "/usr/bin/uv")
     monkeypatch.setattr("flashinfer.__main__.find_spec", lambda _name: None)
     recorded = {}
 

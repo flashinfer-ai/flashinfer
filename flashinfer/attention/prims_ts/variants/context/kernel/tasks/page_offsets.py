@@ -21,6 +21,7 @@ from cutlass.experimental.task_scheduling.task import Task
 from ..resources.gmem_qkv import GmemQKVResource
 from ..resources.smem_kv import SmemPageOffsetsKvResource
 from .common import (
+    ContextTask,
     captured_loop_bounds,
     packed_context_skip_predicate,
     schedule_with_work_queue,
@@ -34,7 +35,7 @@ def create_page_offsets_task(
     gmem_qkv: GmemQKVResource,
     smem_page_offsets_kv: SmemPageOffsetsKvResource,
     work_queue: WorkQueue | None,
-    task_class: type[Task] = Task,
+    task_class: type[Task] = ContextTask,
     num_registers: int = 32,
     smem_page_offsets_v: SmemPageOffsetsKvResource | None = None,
     **task_kwargs: Any,

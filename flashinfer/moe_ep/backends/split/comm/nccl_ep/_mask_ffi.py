@@ -76,7 +76,9 @@ def _resolve_libnccl_ep() -> ctypes.CDLL | None:
         main = ctypes.CDLL(None)
         main.ncclEpMaskQuery  # noqa: B018 - presence probe
         return main
-    except (OSError, AttributeError):
+    except (OSError, AttributeError, TypeError):
+        # ctypes.CDLL(None) opens the running process only on POSIX; on Windows
+        # it raises TypeError, and the lookup in step 2 decides.
         pass
 
     # 2. Ask nccl.ep itself, then fall back to its package layout, then to

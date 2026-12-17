@@ -20,7 +20,7 @@ from ..comm.flag_batch import GpuReleaseFlagBatchTracker
 from ..comm.ptx_helpers import red_add_relaxed_sys_v2_bf16x2
 from ..comm.ptx_helpers import red_add_release_gpu_s32
 from ..moe_nvfp4_swapab.fc1_fc2_fuse_sched import BlockPhase
-from ..common.megamoe_constants import Fp8Fc2ActivationScaleK, Fp8GateUpInterleave, Fp8E4M3RcpLimit
+from ..common.megamoe_constants import Fp8Fc2ActivationScaleK, Fp8E4M3RcpLimit
 
 from ..common.moe_utils import fmax
 from cutlass.cute.typing import Float32
@@ -38,8 +38,12 @@ from .epilogue_fp8_common import (
 
 Fc1EpilogueStoreTileN = 64
 SwapABTileMChoices = (128, 256)
-# The 8-token tile uses wgmma m64n8k32 without partial N groups.
-SwapABTokenTileNChoices = (8, 16, 32, 64, 128)
+# Dense FP8 WGMMA supports every multiple of eight through 256. Keep a
+# literal tuple so the host sweep can discover choices without importing CUDA.
+SwapABTokenTileNChoices = (
+    8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128,
+    136, 144, 152, 160, 168, 176, 184, 192, 200, 208, 216, 224, 232, 240, 248, 256,
+)
 SwapABBlockwiseFc1GroupChunkChoices = (1, 2, 4, 8)
 SwapABBlockwiseFc1GroupChunks = int(
     '1'
@@ -168,6 +172,12 @@ class SwapABFp8GluEpilogue:
         self._atom_thr_size = 1
         self._raw_cta_tile_m = mma_tiler_mnk[0]
         self._token_tile_n = mma_tiler_mnk[1]
+        # N104 inference uses a CTA-uniform empty-chunk path. Valid rows keep
+        # the original SwiGLU, amax, scale and FP8 rounding sequence.
+        self._skip_invalid_fc1_chunks = (
+            fp8_scale_mode == "blockwise" and not generate_c
+            and self._token_tile_n == 104
+        )
         if len(epilogue_warp_ids) % EpiWarpCount != 0:
             raise ValueError(
                 "Swap-AB epilogue warp count must be a multiple of one "
@@ -577,6 +587,7 @@ class SwapABFp8GluEpilogue:
                 r_gate[dst + 1] = accumulators[src + 1]
                 r_up[dst + 0] = accumulators[src + 2]
                 r_up[dst + 1] = accumulators[src + 3]
+
             if cutlass.const_expr(self._generate_c):
                 thread_in_warp = tidx % WarpThreadCount
                 token0 = (
@@ -997,55 +1008,127 @@ class SwapABFp8GluEpilogue:
         for chunk_idx in cutlass.range_constexpr(
             self._blockwise_fc1_group_chunks
         ):
-            r_swiglu = cute.make_rmem_tensor(value_layout.shape, self.acc_dtype)
-            self._fill_fc1_swiglu_chunk_swapab_blockwise(
-                chunk_idx=chunk_idx,
-                accumulators=accumulators,
-                r_swiglu=r_swiglu,
-                tidx=tidx,
-                c_ctx=c_ctx,
-            )
-            self._apply_fc1_topk_chunk_swapab(
-                chunk_idx=chunk_idx,
-                tidx=tidx,
-                r_swiglu=r_swiglu,
-                real_topk_scores=real_topk_scores,
-                token_tile_base=token_tile_base,
-            )
-            self._publish_fc1_amax_chunk_swapab_blockwise(
-                chunk_idx=chunk_idx,
-                n_half=storage_group_idx,
-                local_warp_idx=local_warp_idx,
-                tidx=tidx,
-                r_swiglu=r_swiglu,
-                smem_fc1_amax=smem_fc1_amax,
-            )
+            if cutlass.const_expr(
+                self._skip_invalid_fc1_chunks and not self._generate_c
+            ):
+                if cutlass.Int32(chunk_idx * groups_per_chunk * 8) < work_tile_info.valid_tokens_in_cta_tile:
+                    r_swiglu = cute.make_rmem_tensor(value_layout.shape, self.acc_dtype)
+                    self._fill_fc1_swiglu_chunk_swapab_blockwise(
+                        chunk_idx=chunk_idx,
+                        accumulators=accumulators,
+                        r_swiglu=r_swiglu,
+                        tidx=tidx,
+                        c_ctx=c_ctx,
+                    )
+                    self._apply_fc1_topk_chunk_swapab(
+                        chunk_idx=chunk_idx,
+                        tidx=tidx,
+                        r_swiglu=r_swiglu,
+                        real_topk_scores=real_topk_scores,
+                        token_tile_base=token_tile_base,
+                    )
+                    self._publish_fc1_amax_chunk_swapab_blockwise(
+                        chunk_idx=chunk_idx,
+                        n_half=storage_group_idx,
+                        local_warp_idx=local_warp_idx,
+                        tidx=tidx,
+                        r_swiglu=r_swiglu,
+                        smem_fc1_amax=smem_fc1_amax,
+                    )
 
-            cute.arch.fence_proxy("async.shared", space="cta")
-            amax_bar.arrive_and_wait()
+                    cute.arch.fence_proxy("async.shared", space="cta")
+                    amax_bar.arrive_and_wait()
 
-            r_scale = cute.make_rmem_tensor(scale_layout.shape, cutlass.Float32)
-            self._finalize_fc1_scale_chunk_swapab_blockwise(
-                work_tile_info=work_tile_info,
-                chunk_idx=chunk_idx,
-                n_half=storage_group_idx,
-                local_warp_idx=local_warp_idx,
-                tidx=tidx,
-                smem_fc1_amax=smem_fc1_amax,
-                gmem_fc1_output_sf=gmem_fc1_output_sf,
-                r_scale=r_scale,
-                scale_epsilon=scale_epsilon,
-                global_token_base=global_token_base,
-                scale_col_idx=scale_col_idx,
-            )
-            self._quantize_store_fc1_chunk_swapab_blockwise(
-                chunk_idx=chunk_idx,
-                local_warp_idx=local_warp_idx,
-                tidx=tidx,
-                r_swiglu=r_swiglu,
-                r_scale=r_scale,
-                sC_stage=sC_stage,
-            )
+                    r_scale = cute.make_rmem_tensor(scale_layout.shape, cutlass.Float32)
+                    self._finalize_fc1_scale_chunk_swapab_blockwise(
+                        work_tile_info=work_tile_info,
+                        chunk_idx=chunk_idx,
+                        n_half=storage_group_idx,
+                        local_warp_idx=local_warp_idx,
+                        tidx=tidx,
+                        smem_fc1_amax=smem_fc1_amax,
+                        gmem_fc1_output_sf=gmem_fc1_output_sf,
+                        r_scale=r_scale,
+                        scale_epsilon=scale_epsilon,
+                        global_token_base=global_token_base,
+                        scale_col_idx=scale_col_idx,
+                    )
+                    self._quantize_store_fc1_chunk_swapab_blockwise(
+                        chunk_idx=chunk_idx,
+                        local_warp_idx=local_warp_idx,
+                        tidx=tidx,
+                        r_swiglu=r_swiglu,
+                        r_scale=r_scale,
+                        sC_stage=sC_stage,
+                    )
+                else:
+                    # The entire CTA skips the amax barrier for empty chunks;
+                    # zero the staged payload before the unchanged TMA store.
+                    r_zero = cute.make_rmem_tensor((4,), self.acc_dtype)
+                    r_zero.fill(0.0)
+                    lane_mod_zero = tidx % WarpThreadCount % 4
+                    lane_group_zero = tidx % WarpThreadCount // 4
+                    for zero_group in cutlass.range_constexpr(groups_per_chunk):
+                        token0_zero = (
+                            cutlass.Int32((chunk_idx * groups_per_chunk + zero_group) * 8)
+                            + lane_mod_zero * cutlass.Int32(2)
+                        )
+                        self._quantize_store_fc1_pair_swapab(
+                            values=r_zero, sC_stage=sC_stage,
+                            token0=token0_zero, token1=token0_zero + cutlass.Int32(1),
+                            local_warp_idx=local_warp_idx,
+                            lane_group=lane_group_zero,
+                        )
+            else:
+                r_swiglu = cute.make_rmem_tensor(value_layout.shape, self.acc_dtype)
+                self._fill_fc1_swiglu_chunk_swapab_blockwise(
+                    chunk_idx=chunk_idx,
+                    accumulators=accumulators,
+                    r_swiglu=r_swiglu,
+                    tidx=tidx,
+                    c_ctx=c_ctx,
+                )
+                self._apply_fc1_topk_chunk_swapab(
+                    chunk_idx=chunk_idx,
+                    tidx=tidx,
+                    r_swiglu=r_swiglu,
+                    real_topk_scores=real_topk_scores,
+                    token_tile_base=token_tile_base,
+                )
+                self._publish_fc1_amax_chunk_swapab_blockwise(
+                    chunk_idx=chunk_idx,
+                    n_half=storage_group_idx,
+                    local_warp_idx=local_warp_idx,
+                    tidx=tidx,
+                    r_swiglu=r_swiglu,
+                    smem_fc1_amax=smem_fc1_amax,
+                )
+
+                cute.arch.fence_proxy("async.shared", space="cta")
+                amax_bar.arrive_and_wait()
+
+                r_scale = cute.make_rmem_tensor(scale_layout.shape, cutlass.Float32)
+                self._finalize_fc1_scale_chunk_swapab_blockwise(
+                    work_tile_info=work_tile_info,
+                    chunk_idx=chunk_idx,
+                    n_half=storage_group_idx,
+                    local_warp_idx=local_warp_idx,
+                    tidx=tidx,
+                    smem_fc1_amax=smem_fc1_amax,
+                    gmem_fc1_output_sf=gmem_fc1_output_sf,
+                    r_scale=r_scale,
+                    scale_epsilon=scale_epsilon,
+                    global_token_base=global_token_base,
+                    scale_col_idx=scale_col_idx,
+                )
+                self._quantize_store_fc1_chunk_swapab_blockwise(
+                    chunk_idx=chunk_idx,
+                    local_warp_idx=local_warp_idx,
+                    tidx=tidx,
+                    r_swiglu=r_swiglu,
+                    r_scale=r_scale,
+                    sC_stage=sC_stage,
+                )
         if _iket_active:
             iket.range_pop()  # swapab_fc1_epi_m{token_tile_n}n64_bw
 
@@ -1166,7 +1249,8 @@ class SwapABFp8GluEpilogue:
             + cutlass.Int32(n_half * self._wg_raw_tile_m)
         )
         use_mega_dest = cutlass.const_expr(
-            token_comm_args is not None and not self._token_back_by_dispatch
+            token_comm_args is not None and (not self._token_back_by_dispatch
+                                             or getattr(token_comm_args, "rank_row_addresses", None) is not None)
         )
         if cutlass.const_expr(use_mega_dest and self._fc2_in_kernel_topk_reduce):
             metadata_u32 = cute.recast_tensor(
@@ -1252,6 +1336,7 @@ class SwapABFp8GluEpilogue:
                 metadata=metadata_u32,
                 peer_rank_ptr_mapper=token_comm_args.peer_rank_ptr_mapper,
                 reduce_topk_in_kernel=False,
+                row_addresses=getattr(token_comm_args, "rank_row_addresses", None),
             )
             pair_layout = cute.make_layout(4)
             for m_sub in cutlass.range_constexpr(2):

@@ -642,6 +642,13 @@ class MoERunner(TunableRunner):
     # Set to True only by runners that thread QuantConfig.nvfp4_4over6 into
     # their activation quantizer instead of letting it read the environment.
     supports_nvfp4_4over6: ClassVar[bool] = False
+    # Set to True only by a backend whose ``accepts`` admits exactly the calls
+    # where it was measured faster than every other backend, such as a backend
+    # of kernels specialized for one served configuration. Outside
+    # ``flashinfer.autotune(True)``, ``MoELayer`` then takes it, when it
+    # accepts a call, without timing it against the other eligible backends;
+    # under autotune it is timed like any candidate.
+    prefer_when_accepted: ClassVar[bool] = False
 
     config: MoEConfig
 
@@ -5380,7 +5387,9 @@ class CuteDslRunner(MoERunner):
         if self.swap_ab and hasattr(self, "device"):
             from .prepare import _cute_dsl_gated_weight_group_size
 
-            _cute_dsl_gated_weight_group_size(self.device, self.swap_ab)
+            _cute_dsl_gated_weight_group_size(
+                self.device, self.swap_ab, self.config.quant.pair
+            )
         if self.config.quant.swizzled_scale_factors is True:
             raise NotImplementedError(
                 f"{type(self).__name__} consumes only the linear activation "
@@ -5870,7 +5879,9 @@ class FireflyNvfp4Runner(MoERunner):
     ) -> List[torch.Tensor]:
         """Inputs: hidden_states_q, hidden_states_scale, per_token_scale (None
         for per-tensor activations), topk_ids, topk_weights, the six view
-        tensors (w1, w1_sf, w1_gs, w2, w2_sf, w2_gs) and the BF16 output
+        tensors (w1, w1_sf, w1_gs, w2, w2_sf, w2_gs), the view's split copies
+        (w1d, w1d_sf, w2d, w2d_sf; None without, see
+        ``FireflyNvfp4Config.prepare_weights(localize=)``) and the BF16 output
         buffer."""
         self._require_built()
         self._validate_pack_contract(act)
@@ -5918,6 +5929,10 @@ class FireflyNvfp4Runner(MoERunner):
             v["w2"],
             v["w2_sf"],
             v["w2_gs"],
+            v.get("w1d"),
+            v.get("w1d_sf"),
+            v.get("w2d"),
+            v.get("w2d_sf"),
             out,
         ]
 
@@ -8216,7 +8231,10 @@ class PrimsTsRunner(_TrtllmRunnerBase):
         self._inner: Any = None
 
     def _cache_key_extras(self) -> tuple:
-        extras = super()._cache_key_extras()
+        # PDL changes the compiled GEMMs (use_pdl, skip_early_exit_pdl) and the
+        # launch overlap the tactics are timed under, so PDL-on and PDL-off
+        # layers are tuned separately.
+        extras = super()._cache_key_extras() + (bool(self._enable_pdl),)
         if self._is_rubin_nvfp4():
             extras += (self.config.finalize.use_fused_finalize,)
         return (*extras, get_compute_capability(self.device))
