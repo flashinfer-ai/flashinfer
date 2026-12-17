@@ -1073,12 +1073,71 @@ def test_mm_fp4_sm_budget_shrinks_grid(backend):
         # Tuning compiles through the precompile pool as well as in-process;
         # both must build budgeted kernels.
         run(tune=True)
+    # SMs a kernel can occupy: clusters x blocks per cluster (key[1][2]).
     budget_entries = [
-        mac
+        mac * key[1][2][0] * key[1][2][1]
         for cache in caches
         for key, (_, mac) in cache.items()
         if len(key) == 3 and key[2] == budget
     ]
-    assert budget_entries and all(mac <= budget for mac in budget_entries)
-    assert max(mac for cache in caches for _, mac in cache.values()) > budget
+    assert budget_entries and all(sms <= budget for sms in budget_entries)
+    assert (
+        max(
+            mac * key[1][2][0] * key[1][2][1]
+            for cache in caches
+            for key, (_, mac) in cache.items()
+        )
+        > budget
+    )
     torch.testing.assert_close(budgeted, full, rtol=0, atol=0)
+
+
+def test_mm_fp4_sm_budget_skips_oversized_split_k():
+    """Untuned, this decode shape takes four-way cluster split-K (9 weight tiles
+    x 4 = 36 blocks). Split-K launches one cluster per tile, so under a smaller
+    budget the persistent kernel must run instead."""
+    from flashinfer.autotuner import AutoTuner
+    from flashinfer.gemm import gemm_base
+
+    if get_compute_capability(torch.device("cuda")) not in ((10, 0), (10, 3)):
+        pytest.skip("cute-dsl FP4 split-K runs on SM100/SM103.")
+    m, n, k, budget = 1, 1152, 16384, 16
+    _, _, a_fp4, a_s, b_fp4, b_s, alpha = _nvfp4_operands(m, n, k)
+    cache = gemm_base._CUTE_DSL_MM_FP4_KERNEL_CACHE
+
+    def run():
+        AutoTuner.get().clear_cache()
+        return mm_fp4(
+            a_fp4,
+            b_fp4.T,
+            a_s,
+            b_s.T,
+            alpha,
+            torch.bfloat16,
+            None,
+            block_size=16,
+            use_8x4_sf_layout=False,
+            backend="cute-dsl",
+            use_nvfp4=True,
+        )
+
+    def kernel_types(budgeted):
+        # key[1] is the mm_fp4 cache key; [5] its kernel_type
+        return {
+            key[1][5]
+            for key in cache
+            if (len(key) == 3 and key[2] == budget) == budgeted
+        }
+
+    full = run()
+    assert gemm_base._SM100_SPLITK_KERNEL_TYPE in kernel_types(False)
+    with sm_budget(budget):
+        budgeted = run()
+    assert kernel_types(True) and (
+        gemm_base._SM100_SPLITK_KERNEL_TYPE not in kernel_types(True)
+    )
+    # A different kernel sums K in another order, so compare by direction.
+    cos = torch.nn.functional.cosine_similarity(
+        budgeted.float().flatten(), full.float().flatten(), dim=0
+    )
+    assert cos > 0.999, cos

@@ -288,12 +288,13 @@ def get_max_active_clusters(
     )
 
 
-def get_budgeted_max_active_clusters(cluster_size: int) -> int:
-    """:func:`get_max_active_clusters`, capped by :func:`flashinfer.sm_budget`."""
-    from ..utils import get_sm_budget
+def get_budgeted_max_active_clusters(cluster_size: int, budget: Optional[int]) -> int:
+    """:func:`get_max_active_clusters`, capped by an SM budget (None: no cap).
 
+    Callers pass the budget they read once for the whole kernel lookup, so the
+    cache key and the grid size cannot see two different budgets.
+    """
     clusters = get_max_active_clusters(cluster_size)
-    budget = get_sm_budget()
     if budget is None:
         return clusters
     if budget < cluster_size:
