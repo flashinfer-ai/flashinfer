@@ -222,6 +222,7 @@ class _CapacitySelectiveTopKPlan:
         sort=False,
         backend="cutedsl",
         max_partitions=None,
+        spec=None,
         return_topk_scores=False,
     ):
         if type(sort) is not bool:
@@ -289,6 +290,9 @@ class _CapacitySelectiveTopKPlan:
                 logits_dtype=logits_dtype,
                 math_mode=math_mode,
             )
+        if spec is not None and backend != "primsts":
+            raise ValueError("spec requires PrimsTS FP8 scoring on this path")
+        self._spec = spec
         if max_partitions is not None and backend != "primsts":
             raise ValueError("max_partitions requires backend='primsts'")
         model_config = resolve_model_config(
@@ -343,12 +347,7 @@ class _CapacitySelectiveTopKPlan:
                 AttnScoreBindingEnvelope,
             )
 
-            AttnScoreBindingEnvelope.validate_context(
-                physical,
-                prefill_heads=num_heads if max_batch_size == 1 else None,
-                top_k=top_k,
-                math_mode=math_mode,
-            )
+            AttnScoreBindingEnvelope.validate_context(physical)
             if max_chunk_size > AttnScoreBindingEnvelope.prefill_query_rows:
                 raise ValueError(
                     f"PrimsTS prefill shortlist supports at most {AttnScoreBindingEnvelope.prefill_query_rows} query rows"
@@ -794,6 +793,7 @@ class _CapacitySelectiveTopKPlan:
                             ),
                             backend=self._backend,
                             max_partitions=self._max_partitions,
+                            spec=self._spec,
                             _capacity_staged=True,
                             # Validate live rows/scales on replay; capacity padding is inactive.
                             _validate_numerics=False,

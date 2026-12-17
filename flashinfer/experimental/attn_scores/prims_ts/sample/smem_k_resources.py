@@ -178,7 +178,15 @@ class SmemGatheredKResource(SmemKResource):
         physical = sample_key(
             self.cfg, position, group, lower, upper, starts, ends, rows
         )
-        self.positions[group, position] = physical
+        if cutlass.const_expr(self.cfg.sample_limit is not None):
+            last = min((group + 1) * self.cfg.tile_q, rows) - 1
+            width = upper if self.cfg.sample_common_domain else upper - starts[last]
+            published = physical
+            if position >= prefill_sample_count(self.cfg, width):
+                published = Int32(-1)
+            self.positions[group, position] = published
+        else:
+            self.positions[group, position] = physical
         shared = self._stage(stage_info)
         gather_sample_warp(
             self.gather_atom,
@@ -264,7 +272,9 @@ def sample_key(cfg: Constexpr, position, group, lower, upper, starts, ends, rows
             Int32(0) if cfg.sample_common_domain else group,
             lower,
             upper,
-            prefill_sample_count(cfg, width) // Int32(128) * Int32(128),
+            max(Int32(1), prefill_sample_count(cfg, width))
+            if cutlass.const_expr(cfg.sample_limit is not None)
+            else prefill_sample_count(cfg, width) // Int32(128) * Int32(128),
             cfg.sample_fixed,
         )
     else:
@@ -278,7 +288,9 @@ def sample_key(cfg: Constexpr, position, group, lower, upper, starts, ends, rows
             seed,
             lower,
             upper,
-            individual_samples(width, cfg.sample_top_k),
+            max(Int32(1), prefill_sample_count(cfg, width))
+            if cutlass.const_expr(cfg.sample_limit is not None)
+            else individual_samples(width, cfg.sample_top_k),
         )
     return key
 
@@ -320,7 +332,7 @@ def sample_coordinates(
             metadata[0], metadata[1], row, cfg.sample_next_n
         )
         samples = decode_sample_count(
-            end - start, cfg.sample_top_k, cfg.sample_capacity
+            end - start, cfg.sample_top_k, cfg.sample_capacity, cfg.sample_limit
         )
     else:
         start, end, samples = (

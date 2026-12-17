@@ -136,6 +136,9 @@ class AttnScoreArchitectures:
 def score_config_dict(config):
     """Serialize the score policy, keeping the existing weighted cache keys."""
     values = asdict(config)
+    for name in ("sample_limit", "sample_rank_sigma"):
+        if values.get(name) is None:
+            values.pop(name, None)
     if values.get("uniform_query_weight") is False:
         del values["uniform_query_weight"]
     return values
@@ -2134,25 +2137,17 @@ def decode_load_bounded_work_unit(
 class AttnScoreBindingEnvelope:
     """Supported serving capacities for the PrimsTS shortlist."""
 
-    context_buckets = (2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144)
+    max_keys = 1 << 20
     decode_batch = 256
     decode_query_rows = 8
     prefill_query_rows = 8192
 
     @classmethod
-    def validate_context(
-        cls, keys: int, *, prefill_heads=None, top_k=None, math_mode=None
-    ) -> None:
-        limit = cls.context_buckets[-1]
-        if (
-            prefill_heads in (4, 8)
-            and top_k == 512
-            and math_mode in (None, "relu_fast")
-        ):
-            limit = 512 * 1024
-        if not 1 <= keys <= limit:
+    def validate_context(cls, keys: int) -> None:
+        """Prefill and decode share one compressed-key limit."""
+        if not 1 <= keys <= cls.max_keys:
             raise TacticRejected(
-                f"PrimsTS shortlist supports 1 to {limit} compressed keys"
+                f"PrimsTS shortlist supports 1 to {cls.max_keys} compressed keys"
             )
 
 

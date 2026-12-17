@@ -57,6 +57,7 @@ class TmemSampleAccResource(TmemAccResource):
     rows: Any = None
     # Row-aligned CTAs: the one row's span, derived before the role split.
     single_row_span: Any = None
+    sample_limit: Any = None
     top_k: Any = None
 
     # The preallocated rings have their own task schedules.
@@ -79,6 +80,7 @@ class TmemSampleAccResource(TmemAccResource):
         GmemSampleOutResource.publish_shared_score(
             self.keys.owner.next_n,
             self.top_k,
+            self.sample_limit,
             self.keys.operands[8],
             self.keys.operands[9],
             self.row_bounds,

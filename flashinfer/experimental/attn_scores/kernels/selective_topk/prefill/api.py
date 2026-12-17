@@ -147,6 +147,7 @@ class ThrowawayTopK:
         sort=False,
         backend="cutedsl",
         max_partitions=None,
+        spec=None,
         _capacity_staged=False,
     ):
         self.deterministic = deterministic
@@ -608,9 +609,22 @@ class ThrowawayTopK:
         # A zero-based common domain would sample other requests in a packed pool.
         if policy.get("packed_windows"):
             sampling["pro_common_domain"] = False
+        sample_limit = spec._sample_limit if spec is not None else None
+        self._max_candidates = spec.max_candidates if spec is not None else None
+        max_num_banks = spec.max_num_banks if spec is not None else None
+        if sample_limit is not None:
+            # Preserve short-window reductions as ceilings. A replay may
+            # have fewer visible keys than the prepared window.
+            reduced = sampling["count_override"] or sampling["fixed_samples"]
+            if reduced:
+                sample_limit = min(sample_limit, reduced)
+            sampling["count_override"] = sampling["fixed_samples"] = 0
+        if spec is not None and spec.sample_rank_sigma is not None:
+            sampling["rank_sigma"] = float(spec.sample_rank_sigma)
         fixed_count = sampling["count_override"] or sampling["fixed_samples"]
         sample_domain = n if sampling["pro_common_domain"] else window_rows
-        sample_target = max(256, min(2048, (sample_domain * 4 + top_k - 1) // top_k))
+        target = (sample_domain * 4 + top_k - 1) // top_k
+        sample_target = max(256, min((sample_limit or 4096) // 2, target))
         if (
             m >= 8192
             and heads == 4
@@ -628,6 +642,10 @@ class ThrowawayTopK:
         ):
             candidate_cols = min(candidate_cols, 19 * top_k // 2)
         sample_extent = max(fixed_count, (1 << (sample_target - 1).bit_length()) * 2)
+        if sample_limit is not None:
+            sample_extent = min(sample_extent, sample_limit)
+        if self._max_candidates is not None:
+            candidate_cols = self._max_candidates
         # Public indices remain int32. Only compact K2/K3 payloads use index16.
         self.packed = (
             (
@@ -683,29 +701,31 @@ class ThrowawayTopK:
                     tactic=explicit_candidate_tactic,
                 )
                 table = prefill_binding._banked_raster(
-                    raster_cfg, m, n, sms, compression_ratio, max_partitions=max_partitions
+                    raster_cfg, m, n, sms, compression_ratio,
+                    max_partitions=max_partitions, max_num_banks=max_num_banks,
                 )
                 self.max_partitions = max_partitions or raster_cfg.num_count_segments
-                candidate_cols = prefill_binding.raster_capacity(raster_cfg, top_k)
-                header_slots = raster_cfg.candidate_header_words
             elif explicit_candidate_tactic is None and supports_raster:
                 offered_raster, table = prefill_binding.raster_offer(
                     candidate_arch, heads, m, n, top_k, math_mode, sms, compression_ratio,
                     self.pdl, uniform_query_weight, max_partitions,
+                    max_num_banks=max_num_banks,
                 )
-                if offered_raster is not None:
-                    raster_words = rows * (
-                        prefill_binding.raster_capacity(offered_raster, top_k)
-                        + offered_raster.candidate_header_words
-                    )
+                if (offered_raster is not None and self._max_candidates is not None
+                        and candidate_cols % offered_raster.capacity_multiple):
+                    offered_raster = None
             if raster_cfg is not None or offered_raster is not None:
+                cfg = raster_cfg or offered_raster
+                # K2 writers and K3 must use the same row extent as the arena.
+                raster_cols = prefill_binding.raster_capacity(cfg, top_k, self._max_candidates)
+                if raster_cfg is not None:
+                    candidate_cols, header_slots = raster_cols, cfg.candidate_header_words
+                else:
+                    raster_words = rows * (raster_cols + cfg.candidate_header_words)
                 # Live bounds can change on replay without another table upload.
                 self._candidate_raster = starts.new_tensor(table)
-                cfg = raster_cfg or offered_raster
                 self._candidate_offsets = starts.new_tensor(
-                    prefill_binding.raster_offsets(
-                        cfg, table, prefill_binding.raster_capacity(cfg, top_k)
-                    )
+                    prefill_binding.raster_offsets(cfg, table, raster_cols)
                 )
         candidate_width = candidate_cols + header_slots
         candidate_words = rows * candidate_width // (2 if self.packed else 1)
@@ -1024,12 +1044,19 @@ class ThrowawayTopK:
             default_split = prefill_binding.default_split(
                 heads, m, sms, math_mode, candidate_arch.name
             )
+            # The incumbent must itself bind before we can build the shortlist.
+            if self._max_candidates is not None and candidate_cols % (8 * default_split):
+                default_split = 1
             self.max_partitions = self.max_partitions or 4 * default_split
             offline_plan = None
             if explicit_candidate_tactic is None:
                 offline_plan = prefill_binding.default_plan(
                     default_split, self.max_partitions
                 )
+                if max_num_banks is not None and offline_plan.raw_segments > max_num_banks:
+                    # Use the smallest banked seed. Only a pooled offer may
+                    # fit a tighter cap, so check the fallback after filtering.
+                    offline_plan = prefill_binding.default_plan(1, self.max_partitions)
                 candidate_tactic = replace(
                     offline_plan.tactic,
                     epi_wg_kv=offline_plan.epi_wg_kv
@@ -1138,6 +1165,7 @@ class ThrowawayTopK:
                 *self._sampler_build.args,
                 uniform_query_weight=uniform_query_weight,
                 uniform_weight=self._uniform_query_weight,
+                sample_limit=sample_limit,
                 **self._sampler_build.keywords,
             )
             self.sampler_tactic = prepared_sampler.tactic
@@ -1779,6 +1807,7 @@ class ThrowawayTopK:
                     top_k=top_k,
                     math_mode=math_mode,
                     capacity=candidate_cols,
+                    spec=spec,
                     pdl=self.pdl,
                     max_partitions=self.max_partitions,
                     raster=offered_raster,
@@ -1801,6 +1830,9 @@ class ThrowawayTopK:
                     for choice, value in cell_choices.items()
                     if choice.publication != "pooled"
                 }
+            if (not cell_choices and pooled_override is None
+                    and not prefill_binding.fits_bank_limit(cfg, max_num_banks)):
+                raise TacticRejected("no prefill candidate layout fits max_num_banks")
             if cell_choices:
                 if offered_raster is not None and max_partitions is None:
                     self.max_partitions = offered_raster.num_count_segments
@@ -1830,6 +1862,7 @@ class ThrowawayTopK:
                     _validate_numerics=False,
                     backend=backend,
                     max_partitions=max_partitions,
+                    spec=spec,
                     deterministic=deterministic,
                     sort=sort,
                     **(
@@ -1851,6 +1884,7 @@ class ThrowawayTopK:
                 *(("return-topk-scores", str(_token_score_buffers[0].dtype))
                   if self.emits_scores else ()),
                 ("deterministic", deterministic, "sort", sort),
+                *((("spec", spec._key),) if spec is not None else ()),
             )
             # Every candidate chain ends with the output sort, bound to the full output.
             sort_stages = (
@@ -1909,6 +1943,8 @@ class ThrowawayTopK:
                         self.pdl,
                         uniform_query_weight=uniform_query_weight,
                     )
+                    if not prefill_binding.fits_bank_limit(pooled_cfg, max_num_banks):
+                        raise TacticRejected("pooled candidate segments exceed max_num_banks")
                     compiled, arguments, cursors = build_pooled_prefill_candidate(
                         self,
                         q,

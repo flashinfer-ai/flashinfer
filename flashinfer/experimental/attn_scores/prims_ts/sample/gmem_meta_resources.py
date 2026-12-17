@@ -55,7 +55,10 @@ class GmemGatheredMetaResource(GmemMetaResource):
         starts, ends = self.sample_bounds_data
         start, end = decode_sample_bounds(starts, ends, row, self.cfg.sample_next_n)
         samples = decode_sample_count(
-            end - start, self.cfg.sample_top_k, self.cfg.sample_capacity
+            end - start,
+            self.cfg.sample_top_k,
+            self.cfg.sample_capacity,
+            self.cfg.sample_limit,
         )
         return cutlass.Vector.from_elements((start, end, samples), Int32)
 

@@ -69,7 +69,9 @@ def banked_raster_config(
     return cfg if tactic is None else tactic.apply_to_config(cfg)
 
 
-def _banked_raster(cfg, rows, keys, ctas, compression_ratio, *, max_partitions=None):
+def _banked_raster(
+    cfg, rows, keys, ctas, compression_ratio, *, max_partitions=None, max_num_banks=None
+):
     """Balance nominal causal stages. The queue clips to live bounds on replay.
 
     Each row has two (query tile, first stage, exclusive limit, bank group)
@@ -93,6 +95,12 @@ def _banked_raster(cfg, rows, keys, ctas, compression_ratio, *, max_partitions=N
     total = prefix[-1]
     if total < ctas:
         raise TacticRejected("banked raster needs a stage per CTA")
+    # K2 assigns consecutive segments to each piece's writer warps.
+    # The selector reserves space for all pieces, including unused ones.
+    piece_limit = None
+    if max_num_banks is not None:
+        segments_per_piece = cfg.num_count_segments // cfg.selector_kv_parts
+        piece_limit = max_num_banks // segments_per_piece
     table = []
     q = part = 0
     for cta in range(ctas):
@@ -100,6 +108,8 @@ def _banked_raster(cfg, rows, keys, ctas, compression_ratio, *, max_partitions=N
         end = (cta + 1) * total // ctas
         row = []
         while start < end:
+            if piece_limit is not None and part >= piece_limit:
+                raise TacticRejected("balanced raster exceeds max_num_banks")
             if len(row) == 8 or part == cfg.selector_kv_parts:
                 raise TacticRejected(
                     "banked raster exceeds CTA or query piece capacity"
@@ -118,7 +128,22 @@ def _banked_raster(cfg, rows, keys, ctas, compression_ratio, *, max_partitions=N
     return table
 
 
-def raster_capacity(cfg, top_k):
+def fits_bank_limit(cfg, max_num_banks):
+    """Raster bank usage was checked while assigning pieces on the host."""
+    return (
+        max_num_banks is None
+        or cfg.banked_raster
+        or cfg.num_count_segments <= max_num_banks
+    )
+
+
+def raster_capacity(cfg, top_k, max_candidates=None):
+    if max_candidates is not None:
+        if max_candidates % cfg.capacity_multiple:
+            raise TacticRejected(
+                f"max_candidates must be a multiple of {cfg.capacity_multiple} for this raster"
+            )
+        return max_candidates
     # A private cursor cannot borrow another piece's slack.
     return cfg.num_count_segments * (2 * top_k)
 
@@ -174,6 +199,8 @@ def raster_offer(
     pdl,
     uniform_query_weight,
     max_partitions=None,
+    *,
+    max_num_banks=None,
 ):
     """Offer a one-wave raster only when its pieces amortize publication."""
     if (
@@ -194,6 +221,7 @@ def raster_offer(
             sms,
             compression_ratio,
             max_partitions=max_partitions,
+            max_num_banks=max_num_banks,
         )
     except TacticRejected:
         # A serving band can include partial tiles and over-split schedules.

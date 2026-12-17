@@ -7,6 +7,8 @@ optionally capture and replay) and checks the returned indices against an
 FP32 reference, the error bits, or the resolved backend.
 """
 
+import subprocess
+import sys
 import weakref
 from dataclasses import replace
 
@@ -112,6 +114,40 @@ def test_eager_matches_reference(backend, heads, rows, tokens, top_k, ratio):
     check_result(wrapper, indices, case, top_k)
 
 
+def test_throwaway_topk_spec():
+    from flashinfer import ThrowawayTopKSpec
+
+    case = serving_case(17)
+    for invalid in (
+        dict(max_candidates=256),
+        dict(max_candidates=513),
+        dict(sample_rank_sigma=-1.0),
+        dict(max_samples=127),
+        dict(max_samples=8193),
+        dict(max_num_banks=0),
+    ):
+        with pytest.raises(ValueError, match=next(iter(invalid))):
+            make_wrapper("primsts", case, spec=ThrowawayTopKSpec(**invalid))
+
+    with pytest.raises(ValueError, match="max_num_banks"):
+        limited = make_wrapper(
+            "primsts", case, deterministic=True, spec=ThrowawayTopKSpec(max_num_banks=3)
+        )
+        run_eager(limited, case)
+    single = make_wrapper("primsts", case, spec=ThrowawayTopKSpec(max_num_banks=4))
+    check_result(single, run_eager(single, case), case)
+
+    spec = ThrowawayTopKSpec(
+        max_samples=4096, sample_rank_sigma=6.0, max_candidates=8192
+    )
+    wrapper = make_wrapper("primsts", case, spec=spec)
+    check_result(wrapper, run_eager(wrapper, case), case)
+    graph, indices = capture_prefill(wrapper, case)
+    indices.fill_(-1)
+    graph.replay()
+    check_result(wrapper, indices, case)
+
+
 def test_fast_relu_mask_matches_mask_off_on_edge_inputs():
     """Compare public TopK output bits on NaN and subnormal-half inputs."""
     from flashinfer.experimental.attn_scores.prims_ts import AttnScoreTactic, use_tactic
@@ -197,6 +233,42 @@ def test_mixed_relu_returns_topk_scores(heads, compressed_keys, period, slot_per
         rtol=1e-4,
         atol=1e-4,
     )
+
+
+@pytest.mark.parametrize(
+    ("heads", "top_k", "math_mode"), [(4, 512, "relu_fast"), (64, 2048, "relu_strict")]
+)
+def test_million_key_prefill_matches_reference(heads, top_k, math_mode):
+    """Prefill serves the same 1,048,576 compressed keys as paged decode."""
+    rows, ratio = 384, 4
+    tokens = (1 << 20) * ratio
+    case = prefill_case(rows, tokens, heads, seed=heads, compression_ratio=ratio)
+    wrapper = make_wrapper(
+        "primsts", case, top_k=top_k, math_mode=math_mode, return_topk_scores=True
+    )
+    indices, scores = run_eager(wrapper, case)
+    assert wrapper.resolved_backend == "primsts"
+    assert wrapper.error.item() == wrapper.repair_error.item() == 0
+
+    selected_rows = [0, rows // 2, rows - 1]
+    expected = reference_scores(
+        case.q.float()[selected_rows],
+        case.weights[selected_rows],
+        case.keys,
+        case.key_scales,
+    )
+    selected = indices[selected_rows].cpu()
+    assert_topk_rows(selected, expected, case.visible(tokens)[selected_rows], top_k)
+    torch.testing.assert_close(
+        scores[selected_rows].cpu(),
+        expected.gather(1, selected.long()),
+        rtol=1e-4,
+        atol=1e-4,
+    )
+
+    over = replace(case, kv_indptr=case.kv_indptr + ratio)
+    with pytest.raises(ValueError, match="1048576 compressed keys"):
+        make_wrapper("primsts", over, top_k=top_k, math_mode=math_mode)
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
@@ -776,6 +848,110 @@ def test_prefill_replay_stress():
         graph.replay()
         torch.cuda.synchronize()
         check_result(wrapper, indices, case, live_tokens=live)
+
+
+def test_balanced_clipped_piece_recovery():
+    """A blocked device wait cannot be interrupted by a Python alarm."""
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from tests.experimental.attn_scores.test_attn_score_prefill_api "
+            "import balanced_replay_probe; balanced_replay_probe()",
+        ],
+        check=True,
+        timeout=600,
+    )
+
+
+def balanced_replay_probe():
+    from flashinfer import ThrowawayTopKSpec
+    from flashinfer.experimental.attn_scores.prims_ts import AttnScoreTactic, use_tactic
+
+    case = prefill_case(8192, 32768, 4, compression_ratio=4)
+    case.q.fill_(1)
+    case.keys.fill_(1)
+    case.weights.fill_(1)
+    keys = torch.arange(len(case.keys), device="cuda")
+    # Concentrate the high scores in one writer. On the short replay row
+    # 5375 sees 2112 keys: 544 hits in one piece, more than its bank holds.
+    case.key_scales.fill_(1)
+    case.key_scales[keys % 128 < 32] = 2
+    case.key_scales[(keys >= 4096) & (keys % 128 < 32)] = 3
+    with use_tactic(AttnScoreTactic(sched_mode="balanced", tile_q=128)):
+        wrapper = make_wrapper(
+            "primsts",
+            case,
+            math_mode="relu_fast",
+            deterministic=True,
+            sort=True,
+            return_topk_scores=True,
+            spec=ThrowawayTopKSpec(
+                max_samples=1024,
+                sample_rank_sigma=0.25,
+                max_candidates=512,
+                max_num_banks=16,
+            ),
+        )
+
+        run_eager(wrapper, case)
+        graph, (indices, scores) = capture_prefill(wrapper, case)
+
+    # The short replay clips the trailing piece of a two-tile CTA to
+    # zero KV stages while its next query tile still has work.
+    for live in (8192, 2816, 8192):
+        tokens = live * case.compression_ratio
+        case.kv_indptr[-1] = tokens
+        indices.fill_(-1)
+        scores.fill_(float("nan"))
+        graph.replay()
+        status = wrapper.error.item(), wrapper.repair_error.item()
+        assert status == (0, 0), (live, status)
+        # Four unit-weight heads of 128 ones give exact scores. Break
+        # ties by lower key ID before sorting the selected IDs for output.
+        visible = case.visible(tokens).to(keys.device)
+        ref = 512 * case.key_scales[:live]
+        masked = ref.masked_fill(keys[:live] >= visible[:, None], -torch.inf)
+        ranked = masked.argsort(descending=True, stable=True)
+        expected = ranked[:, :512].sort().values
+        assert torch.equal(indices, expected.int()), live
+        assert torch.equal(scores, ref[expected]), live
+
+
+def test_uniform_cutoff_is_schedule_independent():
+    """A one-ULP difference at rank 512 must not depend on K2 or recovery."""
+    from flashinfer import ThrowawayTopKSpec
+    from flashinfer.experimental.attn_scores.prims_ts import AttnScoreTactic, use_tactic
+
+    case = prefill_case(8192, 32768, 4, compression_ratio=4)
+    case.q.fill_(1)
+    case.keys.fill_(3)
+    # These adjacent scales tie only if the key scale and weight round
+    # together. Weighting the sum first would discard key 2044.
+    case.key_scales.fill_(0.25)
+    case.key_scales[::4] = 0.75 + 3 * 2**-24
+    case.key_scales[:2044:4] = torch.linspace(1, 2, 511, device="cuda")
+    case.key_scales[2044] = 0.75 + 2 * 2**-24
+    ids = torch.arange(0, 2048, 4, dtype=torch.int32, device="cuda")
+    weight = 128**-0.5
+    scores = 1536 * (case.key_scales[ids] * weight)
+    for schedule in ("grid_stride", "balanced"):
+        for capacity in (16384, 512):
+            with use_tactic(AttnScoreTactic(sched_mode=schedule)):
+                wrapper = make_wrapper(
+                    "primsts",
+                    case,
+                    math_mode="relu_fast",
+                    uniform_query_weight=True,
+                    deterministic=True,
+                    sort=True,
+                    return_topk_scores=True,
+                    spec=ThrowawayTopKSpec(max_candidates=capacity),
+                )
+                indices, actual = run_eager(wrapper, replace(case, weights=weight))
+            assert wrapper.error.item() == wrapper.repair_error.item() == 0
+            assert torch.equal(indices, ids.expand_as(indices)), (schedule, capacity)
+            assert torch.equal(actual, scores.expand_as(actual)), (schedule, capacity)
 
 
 def test_uniform_query_weight_runtime_scalar_multiplier():
