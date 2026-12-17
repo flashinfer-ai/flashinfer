@@ -267,7 +267,9 @@ def build_prefill_candidate(
     raster = resolved_config is not None and resolved_config.banked_raster
     values = getattr(engine, "_default_candidates", engine.candidates)
     if raster:
-        capacity = prefill_binding.raster_capacity(resolved_config, engine.top_k)
+        capacity = prefill_binding.raster_capacity(
+            resolved_config, engine.top_k, getattr(engine, "_max_candidates", None)
+        )
         width = capacity + resolved_config.candidate_header_words
         values = engine._candidate_arena[: m * width].view(m, width)
     else:

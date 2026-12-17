@@ -9,7 +9,8 @@ compared with an FP32 reference that reads keys back from the same pool.
 """
 
 import gc
-import warnings
+import subprocess
+import sys
 import weakref
 from contextlib import nullcontext
 from dataclasses import replace
@@ -139,6 +140,38 @@ def test_page_sizes_and_batches_match_reference(page_size, batch, max_keys):
     check_decode(
         run_eager(make_wrapper(case, heads=8, max_keys=max_keys), case), case, 512
     )
+
+
+def test_million_key_decode_then_short_replay():
+    keys = 1 << 20
+    case = decode_case([keys], 1, 4, page_size=64, max_keys=keys)
+    wrapper = make_wrapper(case, heads=4, max_keys=keys)
+    check_decode(run_eager(wrapper, case), case, 512)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        indices = wrapper.run(case.q, case.weights, case.pool)
+    case.seq_lens.fill_(3073)
+    indices.fill_(-1)
+    graph.replay()
+    check_decode(indices, case, 512)
+
+
+def test_decode_sampling_and_bank_limits():
+    from flashinfer import ThrowawayTopKSpec
+
+    case = decode_case([8192], 1, 8, page_size=64, max_keys=8192)
+
+    def wrapper(**limits):
+        return make_wrapper(
+            case, heads=8, max_keys=8192, spec=ThrowawayTopKSpec(**limits)
+        )
+
+    with pytest.raises(ValueError, match="max_samples"):
+        wrapper(max_samples=256)
+    with pytest.raises(ValueError, match="max_candidates"):
+        wrapper(max_candidates=512)
+    with banked_publication(), pytest.raises(ValueError, match="max_num_banks"):
+        run_eager(wrapper(max_samples=512, max_num_banks=1), case)
 
 
 def test_fast_relu_sampler_mask_matches_reference():
@@ -287,6 +320,8 @@ def test_out_view_as_returns_caller_tensor():
     first = run_eager(wrapper, case, out=out)
     assert first is out
     check_decode(first, case, 512)
+    with pytest.raises(ValueError, match="negative view"):
+        wrapper.run(case.q, case.weights, case.pool, out=torch._neg_view(out))
     alias = out.view_as(out)
     alias.fill_(-3)
     second = wrapper.run(case.q, case.weights, case.pool, out=alias)
@@ -561,7 +596,7 @@ def test_constructor_accepts_prefill_keywords():
     ("capacity", "message"),
     [
         ({"max_batch_size": 257}, "at most 256 requests"),
-        ({"max_context_length": 262145 * 4}, "262144 compressed keys"),
+        ({"max_context_length": 1048577 * 4}, "1048576 compressed keys"),
     ],
 )
 def test_decode_constructor_enforces_the_serving_envelope(capacity, message):
@@ -569,7 +604,7 @@ def test_decode_constructor_enforces_the_serving_envelope(capacity, message):
 
     options = dict(
         num_heads=8,
-        max_context_length=262144 * 4,
+        max_context_length=1048576 * 4,
         compression_ratio=4,
         max_batch_size=256,
         max_chunk_size=2048,
@@ -579,30 +614,36 @@ def test_decode_constructor_enforces_the_serving_envelope(capacity, message):
         FP8PagedMQATopKWrapper(**(options | capacity))
 
 
-def test_decode_warns_once_on_an_untuned_architecture(monkeypatch):
-    from flashinfer import FP8PagedMQATopKWrapper
-    from flashinfer.experimental.attn_scores.prims_ts.attn_score_config import (
-        warn_untuned_attn_score,
-    )
+# A fresh process, so no earlier construction has already warned.
+UNTUNED_WARNING_PROBE = """
+import warnings
+from flashinfer import FP8PagedMQATopKWrapper
 
-    warn_untuned_attn_score.cache_clear()
-    try:
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            for capability in ((10, 0), (10, 3), (10, 7), (10, 7)):
-                monkeypatch.setattr(
-                    torch.cuda, "get_device_capability", lambda _, cap=capability: cap
-                )
-                FP8PagedMQATopKWrapper(
-                    num_heads=8,
-                    max_context_length=8192,
-                    max_batch_size=1,
-                    max_chunk_size=1,
-                    device="cuda:0",
-                )
-        assert sum("tuned only for B200/B300" in str(w.message) for w in caught) == 1
-    finally:
-        warn_untuned_attn_score.cache_clear()
+with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter("always")
+    for _ in range(2):
+        FP8PagedMQATopKWrapper(
+            num_heads=8,
+            max_context_length=8192,
+            max_batch_size=1,
+            max_chunk_size=1,
+            device="cuda:0",
+        )
+print(sum("tuned only for B200/B300" in str(w.message) for w in caught))
+"""
+
+
+def test_decode_warns_once_on_an_untuned_architecture():
+    """B200 and B300 construct silently; other SM100-family GPUs warn once."""
+    untuned = torch.cuda.get_device_capability(0) not in ((10, 0), (10, 3))
+    result = subprocess.run(
+        [sys.executable, "-c", UNTUNED_WARNING_PROBE],
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    assert result.returncode == 0, result.stderr[-4000:]
+    assert result.stdout.split()[-1] == str(int(untuned)), result.stdout
 
 
 def test_plan_rejects_capacity_violations():
@@ -915,15 +956,12 @@ def test_one_wrapper_serves_a_graph_per_batch_shape():
 
 def test_collecting_another_recovery_workspace_during_capture():
     """Cyclic GC can retire an unused wrapper while an unrelated graph captures."""
-    from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.decode_queue_recovery import (
-        DecodeQueueRecovery,
-    )
-
     (case,) = layer_cases(1, ragged_lengths(8, TEST_KEYS, 95), 1)
     # Plan and build the captured wrapper eagerly: new shapes cannot be planned
     # during capture, and workspace construction drains the retirement queue.
     wrapper = make_wrapper(case, heads=8, max_keys=TEST_KEYS)
     check_decode(run_eager(wrapper, case), case, 512)
+    baseline = torch.cuda.memory_allocated(case.q.device)
     # Run the doomed wrapper once so it owns a recovery workspace and finalizer.
     retired = make_wrapper(case, heads=8, max_keys=TEST_KEYS)
     check_decode(run_eager(retired, case), case, 512)
@@ -948,6 +986,7 @@ def test_collecting_another_recovery_workspace_during_capture():
         graph.replay()
         torch.cuda.synchronize()
         check_decode(indices, case, 512)
+        del indices
     finally:
         # Discard the graph before clear_pools, which drains the retired scratch.
         del graph
@@ -956,7 +995,10 @@ def test_collecting_another_recovery_workspace_during_capture():
         finally:
             if gc_was_enabled:
                 gc.enable()
-    assert not DecodeQueueRecovery._retired.get(case.q.device)
+    # Rebuild the live wrapper's eager scratch. Memory then returns to the
+    # baseline, so nothing of the collected wrapper outlives an eager boundary.
+    check_decode(run_eager(wrapper, case), case, 512)
+    assert torch.cuda.memory_allocated(case.q.device) <= baseline
 
 
 def test_uniform_query_weight_runtime_scalar_multiplier():

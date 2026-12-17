@@ -1,117 +1,204 @@
-# PrimsTS attention-score tools
+# Benchmark the experimental PrimsTS TopK wrappers
 
-Offline tools for measuring, tuning and packaging the PrimsTS attention-score
-kernels behind `FP8MQATopKWrapper(backend="primsts")` (prefill) and
-`FP8PagedMQATopKWrapper` (decode). Serving never imports this package.
-
-Run every command from the repository root with FlashInfer installed in
-editable mode. GPU runs need an SM100 or SM103 device; commands marked "CPU"
-run with `CUDA_VISIBLE_DEVICES=''`.
-
-Public wrappers follow the caller's `autotune_v2` measurement policy. The
-standard policy leaves L2 hot. Use `MeasurementPolicy(cold_l2=True)` to flush
-L2 before each tuning sample. Explicit policy fields are part of the persisted
-autotune cache identity. Use the same policy when replaying a stored winner.
-
-The benchmark's `--autotune-l2 {hot,cold}` defaults to `hot` and records the
-policy in each ranking receipt. The flag affects tactic selection. The
-post-selection benchmark uses its own configured timing protocol. The
-tuner's `rank --autotune-l2 {hot,cold}` also defaults to `hot` and checks
-that the input receipts use the requested policy.
+Run from the FlashInfer repository root with a matching development
+installation, CUDA, CuTe DSL and CUPTI Python bindings. GPU examples need
+a supported Blackwell GPU. See the [tuning guide](../SKILL.md) for wrapper
+inputs and `ThrowawayTopKSpec`. Start with the public benchmark, not a
+single stage: selection and exact recovery can change the result of a
+performance comparison.
 
 ## Examples
 
-Preview a K2 (candidate scorer) sweep without a GPU or a compile (CPU):
+### Run one shape
+
+Use `--keys` for **compressed keys** or `--kv` for **original tokens**,
+not both. `--q` counts queries per request. Match the serving compression
+ratio, batch, head count, weights and TopK. These examples compare the
+public selective path with a dense scorer followed by TopK. For a quick
+look, print one run order: Full + GVRv2 (A), then PrimsTS (B).
+
+```bash
+python benchmarks/bench_mqa_topk.py --phase prefill --backend primsts \
+  --num-heads 8 --batch-size 1 --q 256 --keys 8192 --top-k 512 \
+  --compression-ratio 4 --autotune --exact-oracle \
+  --construction-order a-first --timing-protocol natural
+
+python benchmarks/bench_mqa_topk.py --phase decode --backend primsts \
+  --num-heads 8 --batch-size 8 --q 1 --keys 8192 --top-k 512 \
+  --compression-ratio 4 --autotune \
+  --construction-order a-first --timing-protocol natural
+```
+
+The report starts with `Natural order; fixed timer, one block per arm.`
+It shows absolute times in microseconds and the ratio of baseline time
+to candidate time. For qualification, use `--timing-protocol block` to
+measure baseline variation and check for order effects. Summarize only
+the baseline-first measurements. To check initialization separately, use
+`--construction-order b-first` in a fresh process. This changes which
+route is built first, not the timing protocol.
+For decode revision comparisons the benchmark also accepts
+`--a-tree` and `--b-tree` pointing at two local checkouts. Use separate
+JIT and autotune caches, and let each revision tune itself.
+
+### Compare the default and tuned chains
+
+Use `--compare-top` to time the first legal tactic (`Top`) and then the
+autotuned winner (`Tuned`) on the same inputs. Without this flag, an
+autotuned chain run measures only `Tuned`. Both include recovery.
 
 ```bash
 python -m flashinfer.experimental.attn_scores.prims_ts.tools.bench_prims_ts_attn_score \
-  --preset decode --num-heads 8 \
-  --config k2.tile_kv=128,256 --kv-per-work-item=512 --list-config
+  --preset prefill --kernel chain --num-heads 8 --query-rows 256 \
+  --kv-len 8192 --top-k 512 --autotune --autotune-l2 hot --compare-top
 ```
 
-Time that sweep on a GPU. `Dispatch` is the baseline; arms A, B, ... follow
-the cartesian product of the `--config` lists. A run ends with `BENCH_PASS`:
+Here `--kv-len` counts compressed keys. The stage tool's `--autotune-l2`
+sets the **ranking** policy, not the timer after selection. Use `hot` for
+prefill and `cold` for decode. The following check compares the default
+decode chain with a dense reference without timing it. Before replay, the
+tool fills candidate buffers with invalid values to expose stale results:
 
 ```bash
 python -m flashinfer.experimental.attn_scores.prims_ts.tools.bench_prims_ts_attn_score \
-  --preset decode --num-heads 8 \
-  --config k2.tile_kv=128,256 --kv-per-work-item=512
+  --preset decode --kernel chain --num-heads 8 --kv-len 8192 \
+  --no-autotune --correctness-only
 ```
 
-Time the K1 sampler through threshold publication:
+### Isolate a stage
+
+Preview candidate scorer (K2) configurations on CPU before compiling.
+`Dispatch` is the baseline. Comma-separated values create alternatives
+in command-line order. Check the resolved fields and skipped combinations:
+two requests can resolve to the same kernel.
+
+```bash
+CUDA_VISIBLE_DEVICES='' python -m flashinfer.experimental.attn_scores.prims_ts.tools.bench_prims_ts_attn_score \
+  --preset decode --kernel candidate --num-heads 8 --kv-len 8192 \
+  --config k2.interleave_mma_scales=true,false --autotune-l2 cold --list-config
+```
+
+Remove `CUDA_VISIBLE_DEVICES=''` and `--list-config` to run the sweep on
+a GPU. For the sampler (K1), measure through threshold publication. In
+decode this includes metadata and schedule preparation, so the result is
+not a later-layer time.
 
 ```bash
 python -m flashinfer.experimental.attn_scores.prims_ts.tools.bench_prims_ts_attn_score \
-  --kernel sample --preset decode --num-heads 8 --config k1.num_umma_stages=2
+  --preset decode --kernel sample --num-heads 8 --kv-len 8192 \
+  --autotune-l2 cold --activities required
 ```
 
-Time the whole public chain (K1 to K4) after autotuning, against the band's
-top offer on the same inputs:
+Use `--config k1.FIELD=VALUE` for sampler changes. Add `--list-config`
+to preview a stage or chain command on CPU. A preview cannot predict the
+device's autotuned winner. Overlapping stage durations do not add up to
+layer latency; confirm any gain with the public wrapper.
+
+### Try a shortlist change
+
+First check that a new tactic is valid for the target group of workloads
+(the band). This CPU dry run prints the first variant (`--cell-arm A`) without
+changing the [packaged table](../prims_ts_attn_score_configs.json):
 
 ```bash
-python -m flashinfer.experimental.attn_scores.prims_ts.tools.bench_prims_ts_attn_score \
-  --kernel chain --preset decode --batch 8 --query-rows 5 --num-heads 8 \
-  --kv-len 4096 --compare-top --activities required
-```
-
-Check the top offer of every planned band for correctness with tuning off:
-
-```bash
-python -m flashinfer.experimental.attn_scores.prims_ts.tools.bench_prims_ts_attn_score \
-  --kernel chain --no-autotune --correctness-only --tune-plan PLAN.json --output results/correctness
-```
-
-Benchmark the probe bands in isolation. Ranking merges the measured bands into the
-existing serving table and preserves all other bands.
-
-```bash
-tuner=flashinfer/experimental/attn_scores/prims_ts/tools/tune_prims_ts_attn_score.py
 table=flashinfer/experimental/attn_scores/prims_ts/prims_ts_attn_score_configs.json
-probe=$(mktemp)
-python "$tuner" seed --cell-table "$table" --tune-plan PLAN.json --out "$probe"
-python -m flashinfer.experimental.attn_scores.prims_ts.tools.bench_prims_ts_attn_score \
-  --kernel chain --autotune --autotune-l2 hot --tune-plan PLAN.json --probe-table "$probe" --output results/shortlists
-python "$tuner" rank --cell-table "$probe" \
-  --tune-plan PLAN.json --autotune-l2 hot --work-dir results/shortlists --out "$table"
+work=$(mktemp -d)
+CUDA_VISIBLE_DEVICES='' python -m flashinfer.experimental.attn_scores.prims_ts.tools.bench_prims_ts_attn_score \
+  --preset prefill --num-heads 8 --kv-len 8192 --config k2.skip_popc=true \
+  --preview-shape-cells "$table" --output "$work/preview.json"
+CUDA_VISIBLE_DEVICES='' python -m flashinfer.experimental.attn_scores.prims_ts.tools.tune_prims_ts_attn_score \
+  write-concrete-cells --cell-table "$table" --cell-result "$work/preview.json" \
+  --cell-arm A --dry-run
 ```
 
-The tuner writes one template per architecture, phase and stage block, such as
-`sm100f.decode.k1_sample`: the block that shortens the table most, or the most
-common block when none does. A block that has every template field stores
-`"_template"` plus the fields it overrides, for example
-`{"_template": "sm100f.decode.k1_sample", "proposal": "parallel_histogram"}`.
-Fields a block leaves unset resolve at bind time. A hand-written template may
-inherit another template.
+A preview is not evidence of a speedup. For a measured draft, remove
+`CUDA_VISIBLE_DEVICES=''` from the benchmark command, replace
+`--preview-shape-cells` with `--explore-shape-cells` and add
+`--autotune --timing-protocol block`. Use a fresh output file and pass it
+as `--cell-result` to `write-concrete-cells`. Replace `--dry-run` with
+`--work-dir "$work"` to write the draft if the tactic qualifies.
+The exporter checks the input table digest and applies its own timing and
+A/A limits before writing `SHORTLISTS.json`. Review the draft rather than
+replacing the packaged table with a single sweep result.
 
-Compile one representative launch of every packaged offer after a table or
-kernel change (CPU). Add `--aot-specs PATH` to also write the inventory:
+For a band sweep, `--tune-plan` takes a JSON object with a `cells` array
+of exact workloads. See `normalize_workload` and `run_tune_plan` in the
+[benchmark](bench_prims_ts_attn_score.py) for the fields and defaults.
+Give `seed` the draft `--cell-table`, the plan and a separate `--out`
+probe table. This gives workloads that borrow a neighboring band's tactics
+their own entries. Benchmark the same `--tune-plan` with `--kernel chain`,
+`--autotune`, `--probe-table` and a fresh `--output` directory. Run `rank` with the
+same plan, the probe as `--cell-table`, that directory as `--work-dir`
+and the same `--autotune-l2` policy. Point `--out` at a copy of the full
+table so unmeasured bands survive. [Qualify the resulting shortlist](../SKILL.md#add-a-tactic-to-the-shortlist)
+through the public wrappers.
+
+After a table or kernel change, resolve the representative compile
+fixtures on CPU. Add `--aot-build-jobs` with a worker count to compile
+them as well. Resolving fixtures alone does not test execution.
 
 ```bash
-CUDA_VISIBLE_DEVICES='' CUTE_DSL_ARCH=sm_103a python -m \
-  flashinfer.experimental.attn_scores.prims_ts.tools.tune_prims_ts_attn_score aot \
-  --gpu-arch sm_103a --aot-build-jobs 8
+work=$(mktemp -d)
+CUDA_VISIBLE_DEVICES='' python -m flashinfer.experimental.attn_scores.prims_ts.tools.tune_prims_ts_attn_score \
+  aot --gpu-arch sm_103a --aot-specs "$work/fixtures.json"
 ```
+
+## Interpret the measurements
+
+1. Warm up the exact shapes outside graph capture. Report compilation,
+   autotune profiling and steady-state latency separately. Keep clocks,
+   device, data and allocation conditions matched. Record the GPU model
+   and both absolute latencies, not just a ratio.
+2. Report per-step setup separately from per-layer execution. Prefill
+   tuning ranks sampling, scoring and selection with a warm GPU cache.
+   Synthetic rows cannot predict recovery. Time the complete warm serving
+   call on live inputs, including any recovery and requested output work.
+3. Decode tuning includes recovery but amortizes first-layer publication.
+   To reproduce this objective, prime each wrapper with its own first
+   call. Before **each** later-layer replay, read a buffer three times
+   the size of the GPU's L2 cache and wait for the read to finish. Keep
+   this flush outside the CUPTI span from first kernel start to last kernel end.
+   A back-to-back replay block is not a cold measurement. Do not label
+   the benchmark's default block time as cold just because tuning was cold.
+4. Run the baseline twice (A/A). Record the spread without discarding runs.
+   Accumulate at least 100 ms of device time per block, not wall time.
+   Report only the baseline-first order: give the two median latencies and
+   percent time saved, `100 * (1 - candidate / baseline)`. Reverse the order to
+   check sensitivity. Flag a regression only if the candidate takes over
+   1% longer in both orders.
+5. Check every row against exact dense FP32 TopK before trusting timing.
+   Recall is the number of matching keys divided by the smaller of TopK
+   and the visible length. Credit equal-score cutoff swaps, not duplicates
+   or out-of-range keys. For an empty row require only `-1`. Repeat after
+   changing the live lengths and replaying the graph.
 
 ## Modules
 
-| Module | Entry point | Purpose |
-|---|---|---|
-| `bench_prims_ts_attn_score.py` | CLI | Time K2 (`--kernel candidate`, default), K1 (`--kernel sample`) or the public chain (`--kernel chain`), with correctness checks against a dense FP32 reference. Standalone K1 and K2 timing and oracle checks, plus the autotuned public chain against its top offer. Shared sweep arms, timing protocol, compile-cache lookups and stage reports. |
-| `benchmarks/bench_mqa_topk.py` | CLI | Public comparison with Full + GVRv2. Decode also compares tactic overrides (`--a-config`/`--b-config`) or source trees (`--a-tree`/`--b-tree`) and records compiled-cubin identity. |
-| `tune_prims_ts_attn_score.py` | CLI | Seed, rank and rewrite shortlist tables (`seed`, `rank`, `format`), compile a fixture per offer (`aot`) and summarize sweep records (`shortlist --metric k1\|k2`). |
-| `decode_benchmark_inputs.py` | library | Synthetic paged decode inputs, the native Full scorer control, public decode routes and checks, and the decode row runner. |
-| `benchmark_utils.py` | library | Shared timing records, GPU clocks, comparator checks, the prefill Full + GVRv2 control and reference, logging, report rendering and construction-order strata. |
-| `aot_fixtures.py` | library | Compiles the tuner's launch fixtures in a CPU process. |
+| Module | Purpose |
+| --- | --- |
+| [bench_mqa_topk.py](../../../../../benchmarks/bench_mqa_topk.py) | Compare public wrappers with Full + GVRv2. Decode also supports tactic overrides and comparisons between checkouts. |
+| [bench_prims_ts_attn_score.py](bench_prims_ts_attn_score.py) | Preview and measure the candidate scorer (`candidate`, the default), sampler (`sample`) or public wrapper (`chain`). |
+| [tune_prims_ts_attn_score.py](tune_prims_ts_attn_score.py) | Summarize stage sweeps, append tactics, seed and rank bands, format tables and generate compile fixtures. |
+| [decode_benchmark_inputs.py](decode_benchmark_inputs.py) | Build paged inputs and decode routes, check the results and run each comparison. |
+| [benchmark_utils.py](benchmark_utils.py) | Share timers, correctness checks, prefill controls and report formatting. |
+| [aot_fixtures.py](aot_fixtures.py) | Compile representative launches on CPU without a GPU. |
 
-Each CLI prints its full option list with `--help`. To compare the public
-wrappers end to end with Full + GVRv2, see
-[benchmarks/README_mqa_topk.md](../../../../benchmarks/README_mqa_topk.md).
+See the [benchmark reference](../../../../../benchmarks/README_mqa_topk.md)
+for input generation and output formats. Each CLI accepts `--help`.
 
-## Decode METADATA offers
+## Decode METADATA tactics
 
-Each decode offer can store `"inline_meta": false` alongside its stage blocks to
-use separate METADATA. Omit the field to use the default layout. The binder
-resolves the K2 geometry as it would with the field absent, then applies the
-METADATA layout and checks that it fits. Generated pairings keep this choice
-with `k2_candidate`. Use `--config k2.inline_balanced=false` to explore this layout
-in the benchmark. The tuner writes it as `inline_meta` when storing the offer.
+Decode needs request bounds and a work schedule. Preview the candidate
+scorer (K2) with separate metadata preparation instead of inline preparation:
+
+```bash
+CUDA_VISIBLE_DEVICES='' python -m flashinfer.experimental.attn_scores.prims_ts.tools.bench_prims_ts_attn_score \
+  --preset decode --kernel candidate --num-heads 8 --kv-len 8192 \
+  --config k2.inline_balanced=false --autotune-l2 cold --list-config
+```
+
+In the shortlist, store `"inline_meta": false` **beside** `k2_candidate`,
+not `inline_balanced` inside it. Omit `inline_meta` for the default layout.
+The binder resolves K2 geometry first, then applies the metadata choice
+and checks that it fits. Generated K1 and K2 pairings keep this choice
+with K2. Compare first and later layers separately: the first publishes
+the schedule, while later layers reuse it.

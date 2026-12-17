@@ -1207,6 +1207,7 @@ class DecodeSelectiveWorkspace:
         max_batch_size=None,
         max_chunk_size=None,
         candidate_plan=None,
+        spec=None,
         compression_ratio=1,
         out=None,
         deterministic=False,
@@ -1314,7 +1315,7 @@ class DecodeSelectiveWorkspace:
         # K2, METADATA and K1 come from the resolver the tuner and AOT use.
         size = dict(rows=rows, next_n=next_n, keys=max_keys, arch=arch)
         resolved = resolve_bound_decode(
-            plan, self.sampler_tactic, num_pages=pages.shape[0], **size
+            plan, self.sampler_tactic, num_pages=pages.shape[0], spec=spec, **size
         )
         if resolved.k2 is not candidate.cfg:
             candidate = copy(candidate)
@@ -1355,7 +1356,7 @@ class DecodeSelectiveWorkspace:
             else counts
         )
         queue = torch.zeros(rows + 2, device=device, dtype=torch.int32)
-        sample_capacity = decode_sample_capacity(max_keys, top_k)
+        sample_capacity = decode_sample_capacity(max_keys, top_k, spec)
         values = torch.empty(
             (rows, sample_capacity), device=device, dtype=torch.float32
         )

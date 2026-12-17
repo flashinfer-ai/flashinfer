@@ -14,9 +14,12 @@ import cutlass.cute as cute
 
 
 @cute.jit
-def proposal_rank(width, samples, k: cutlass.Constexpr, sigma: cutlass.Constexpr):
+def proposal_rank(
+    width, samples, k: cutlass.Constexpr, sigma: cutlass.Constexpr,
+    override: cutlass.Constexpr = None,
+):
     # A larger rank lowers the threshold. K4 recovers rows that still have fewer than K candidates.
     mu = cutlass.Float32(k * samples) / cutlass.Float32(max(1, width))
-    margin = cutlass.Float32(max(sigma, 4.5))
+    margin = cutlass.Float32(max(sigma, 4.5) if override is None else override)
     rank = cutlass.Int32(mu + margin * cute.math.sqrt(mu)) + 1
     return min(samples, max(cutlass.Int32(1), rank))

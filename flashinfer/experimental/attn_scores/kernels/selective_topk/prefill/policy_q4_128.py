@@ -16,9 +16,9 @@ import cutlass.cute as cute
 
 
 @cute.jit
-def runtime_samples(length, k: cutlass.Constexpr = 2048):
+def runtime_samples(length, k: cutlass.Constexpr = 2048, ceiling: cutlass.Constexpr = 4096):
     target = max(
-        cutlass.Int32(256), min(cutlass.Int32(2048), (length * 4 + k - 1) // k)
+        cutlass.Int32(256), min(cutlass.Int32(ceiling // 2), (length * 4 + k - 1) // k)
     )
     if cutlass.const_expr(k == 2048):
         if length <= 8 * k:

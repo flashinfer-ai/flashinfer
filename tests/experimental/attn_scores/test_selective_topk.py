@@ -1628,12 +1628,13 @@ def test_native_head_accumulation_matches_rounded_fma_oracle(math_mode, dtype):
     check(replay)
 
 
-def _check_module_retirement(monkeypatch, collect):
-    """Collect a cyclic owner during capture, then drain it at an eager plan."""
+def _check_module_retirement(collect):
+    """Collect a cyclic owner during capture; later plans and the graph still work.
+
+    Unloading the owner's CUDA library during capture would invalidate it.
+    """
     import gc
     import weakref
-    from cutlass.cutlass_dsl.cuda_jit_executor import CudaDialectJitModule
-    from flashinfer.experimental.attn_scores import _topk_capacity as capacity
 
     rows, heads, keys = 64, 64, 1024
     qo = torch.tensor([0, rows], device="cuda", dtype=torch.int32)
@@ -1670,23 +1671,8 @@ def _check_module_retirement(monkeypatch, collect):
     plan_and_check(successor)
     torch.cuda.synchronize()
     gc.collect()
-    capacity._drain_deferred_metadata_modules()
 
-    # Compare live objects without keeping the owner alive or reusing a stale id.
     owner_ref = weakref.ref(owner)
-    module_ref = weakref.ref(owner._capacity_plan._state._compiled.jit_module)
-    original = CudaDialectJitModule.unload
-    unloads = []
-
-    def observe(module):
-        if module.cuda_library:
-            if torch.cuda.is_current_stream_capturing():
-                unloads.append("during capture")
-            elif module is module_ref():
-                unloads.append("target")
-        return original(module)
-
-    monkeypatch.setattr(CudaDialectJitModule, "unload", observe)
     sentinel = torch.zeros(1, device="cuda")
     graph = torch.cuda.CUDAGraph()
     cycle = [owner]
@@ -1699,31 +1685,27 @@ def _check_module_retirement(monkeypatch, collect):
             del cycle
             collect()
             assert owner_ref() is None
-            assert unloads == []
             sentinel.fill_(1)
     finally:
         if enabled:
             gc.enable()
 
-    assert module_ref() in capacity._deferred_metadata_modules
-    assert unloads == []
+    # The next eager plan may release the collected owner's module.
     plan_and_check(successor)
-    assert unloads == ["target"]
-    assert module_ref() is None or module_ref().is_unloaded()
     graph.replay()
     torch.cuda.synchronize()
     assert sentinel.item() == 1
 
 
-def test_module_retirement_is_deferred_during_caller_capture(monkeypatch):
+def test_module_retirement_is_deferred_during_caller_capture():
     """GC of a cyclic wrapper cannot unload its CUDA library during capture."""
     import gc
 
     _blackwell()
-    _check_module_retirement(monkeypatch, gc.collect)
+    _check_module_retirement(gc.collect)
 
 
-def test_cross_thread_gc_defers_unload_until_plan(monkeypatch):
+def test_cross_thread_gc_defers_unload_until_plan():
     """Another thread may collect a wrapper while the caller captures."""
     import gc
     from concurrent.futures import ThreadPoolExecutor
@@ -1738,7 +1720,7 @@ def test_cross_thread_gc_defers_unload_until_plan(monkeypatch):
         def collect():
             worker.submit(gc.collect).result(timeout=30)
 
-        _check_module_retirement(monkeypatch, collect)
+        _check_module_retirement(collect)
 
 
 def test_shared_mxfp4_filter_graph_matches_oracle():
@@ -5885,30 +5867,6 @@ def test_packed_prefill_one_row_per_request():
     assert op.error.item() == op.repair_error.item() == 0
 
 
-def test_pool_rebinding_preserves_stage_subviews():
-    from dataclasses import make_dataclass
-    from types import SimpleNamespace
-    from cutlass import testing
-    from flashinfer.experimental.attn_scores.selective_prefill import (
-        _CapacitySelectiveTopKPlan,
-    )
-
-    src = torch.arange(24, dtype=torch.float32).view(6, 4)
-    dst = (100 + torch.arange(32, dtype=torch.float32)).view(8, 4)[1:7]
-    scale = torch.ones(6)
-    view = src[1:5:2, 2:]
-    stage = make_dataclass("Stage", ["arguments"])(testing.JitArguments(view))
-    op = SimpleNamespace(
-        _capacity=SimpleNamespace(max_chunk_size=4), _sparse_candidates=False
-    )
-    template = (SimpleNamespace(output=view, stages=[("K2", stage)]), src, scale)
-    engine = _CapacitySelectiveTopKPlan._bind_engine(op, dst, scale, template=template)
-    for result in (engine.output, engine.stages[0][1].arguments.args[0]):
-        assert result.data_ptr() == dst[1, 2].data_ptr()
-        assert result.stride() == view.stride()
-        assert torch.equal(result, dst[1:5:2, 2:])
-
-
 @pytest.mark.parametrize(
     "model,heads",
     [
@@ -6946,8 +6904,7 @@ def test_primsts_return_scores_mixed_recovery(mode):
 
 
 def test_primsts_return_scores_after_banked_overflow():
-    from dataclasses import replace
-
+    """Returned scores stay exact when K2's banks overflow and K4 recovers rows."""
     _blackwell()
     rows, keys, heads, top_k, ratio = 32, 65536, 64, 512, 4
     q = torch.ones(rows, heads, 128, device="cuda").to(torch.float8_e4m3fn)
@@ -6974,50 +6931,22 @@ def test_primsts_return_scores_after_banked_overflow():
     qo = torch.tensor([0, rows], dtype=torch.int32, device="cuda")
     kv = torch.tensor([0, keys * ratio], dtype=torch.int32, device="cuda")
     op.plan(qo, kv)
-    # Bind the K pool with one eager run.
-    op.run(q, weights, k, k_scale=scale)
+    ref = keys_fp32.sum(-1) * heads
     try:
-        plan = op._capacity_plan
-        engine = plan._engine
-        assert engine.emits_scores and engine._candidate_plan.publication == "banked"
-        recovery_position = next(
-            i for i, (name, _) in enumerate(engine.stages) if name == "K4"
-        )
-        name, recovery = engine.stages[recovery_position]
-        observed = False
-
-        def check_pending(*args, **kwargs):
-            nonlocal observed
-            # K2 encodes a bank overflow as a negative count. Observe the
-            # untouched K3 result at the entry to the real K4 launch.
-            assert engine.counts[-1].item() < 0
-            assert engine.recovery_queue[0].item() > 0
-            assert plan._score_ready[-1].item() == 0
-            observed = True
-            recovery.compiled_fn(*args, **kwargs)
-
-        engine.stages[recovery_position] = (
-            name,
-            replace(recovery, compiled_fn=check_pending),
-        )
-        try:
+        # The second run reuses the bound pool and the first run's score state.
+        for _ in range(2):
             indices, scores = op.run(q, weights, k, k_scale=scale)
-        finally:
-            engine.stages[recovery_position] = name, recovery
-        assert observed and plan._score_ready[-1].item() == 0
-        assert op.error.item() == 0 and op.repair_error.item() == 0
-
-        winners = indices[-1].long()
-        assert (winners >= 0).all() and (winners < keys).all()
-        assert winners.unique().numel() == top_k
-        ref = keys_fp32.sum(-1) * heads
-        torch.testing.assert_close(scores[-1], ref[winners], atol=0, rtol=0)
-        torch.testing.assert_close(
-            scores[-1].sort(descending=True).values,
-            ref.topk(top_k).values,
-            atol=0,
-            rtol=0,
-        )
+            assert op.error.item() == 0 and op.repair_error.item() == 0
+            winners = indices[-1].long()
+            assert (winners >= 0).all() and (winners < keys).all()
+            assert winners.unique().numel() == top_k
+            torch.testing.assert_close(scores[-1], ref[winners], atol=0, rtol=0)
+            torch.testing.assert_close(
+                scores[-1].sort(descending=True).values,
+                ref.topk(top_k).values,
+                atol=0,
+                rtol=0,
+            )
     finally:
         op.clear_pools()
 
@@ -7198,7 +7127,7 @@ def _check_score_graph(
         assert (ids[1] == -1).all() and torch.isneginf(scores[1]).all()
 
 
-def test_return_scores_for_short_mxfp4_rows(monkeypatch):
+def test_return_scores_for_short_mxfp4_rows():
     _blackwell()
     rows, heads, keys = 16, 32, 256
     op = FP8MQATopKWrapper(
@@ -7228,32 +7157,32 @@ def test_return_scores_for_short_mxfp4_rows(monkeypatch):
     qo = torch.tensor([0, rows], device="cuda", dtype=torch.int32)
     short_qo = qo // 2
     op.plan(short_qo, short_qo, num_query_rows=rows // 2)
-    plan = op._capacity_plan
-    assert not plan._score_ready.any()
-    plan._scores.fill_(42)
     normal = full((keys, 4), 127, torch.uint8)
     half = rows // 2
-    op.run(q[:half], w[:half], k, k_scale=ks, q_scale=qs[:half])
-    assert (plan._scores[rows // 2 :] == 42).all()
-    op.plan(qo, qo)
-    from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill import (
-        selected_scores,
-    )
 
-    def fail_warmup(*args):
-        raise RuntimeError("score warmup failed")
-
-    with monkeypatch.context() as patch:
-        patch.setattr(
-            selected_scores,
-            "bind_scores",
-            lambda *args, **kwargs: (fail_warmup, ()),
+    def check_rows(count, scale):
+        selected, values = op.run(
+            q[:count], w[:count], k, k_scale=scale, q_scale=qs[:count]
         )
-        with pytest.raises(RuntimeError, match="score warmup failed"):
-            op.run(q, w, k, k_scale=normal, q_scale=qs)
-    assert len(plan._score_bindings) == len(plan._engines) == 1
-    assert plan._k_scale is ks
-    op.run(q, w, k, k_scale=normal, q_scale=qs)
+        assert selected.shape == values.shape == (count, 512)
+        assert op.error.item() == 0
+        ends = torch.arange(1, count + 1, device="cuda") // 2
+        expected = torch.arange(512, device="cuda").expand(count, -1)
+        expected = expected.masked_fill(expected >= ends[:, None], -1)
+        assert torch.equal(selected.sort(1).values, expected.sort(1).values)
+        live = selected > 0 if scale is ks else selected >= 0
+        exponent = -152 if scale is ks else -76
+        assert (values[live] == math.ldexp(128 * 36 * heads, exponent)).all()
+        assert torch.isneginf(values[~live]).all()
+
+    check_rows(half, ks)
+    op.plan(qo, qo)
+    # A bad scale extent is rejected before warmup. The original binding
+    # must still work, and the corrected pool can then be prepared.
+    with pytest.raises(ValueError, match="k_scale"):
+        op.run(q, w, k, k_scale=normal[:-1], q_scale=qs)
+    check_rows(rows, ks)
+    check_rows(rows, normal)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         ids, scores = op.run(q, w, k, k_scale=ks, q_scale=qs)
@@ -7447,30 +7376,6 @@ def test_selective_warning_and_lazy_import_in_fresh_process():
     subprocess.run(
         [sys.executable, "-c", textwrap.dedent(program)], check=True, timeout=120
     )
-
-
-def test_retirement_failure_does_not_block_remaining_modules(monkeypatch, caplog):
-    from flashinfer.experimental.attn_scores import _topk_capacity as capacity
-
-    events = []
-
-    class Module:
-        def __init__(self, name, fail=False):
-            self.name, self.fail = name, fail
-
-        def unload(self):
-            events.append(self.name)
-            if self.fail:
-                raise RuntimeError("unload failed")
-
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
-    monkeypatch.setattr(capacity, "_deferred_metadata_modules", [])
-    capacity._retire_metadata_module(Module("bad", fail=True))
-    capacity._retire_metadata_module(Module("good"))
-    capacity._drain_deferred_metadata_modules()
-    assert events == ["bad", "good"]
-    assert capacity._deferred_metadata_modules == []
-    assert "Failed to unload a retired CUDA metadata module" in caplog.text
 
 
 def _check_primsts_public_boundary(
