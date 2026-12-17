@@ -1062,11 +1062,12 @@ own shared input and output buffers.
 
 Fusion is opt-in and requires one NVLink domain, default SwiGLU constants,
 non-batch-invariant execution, separate BF16 reduction, `finalize_mode=AUTO`
-or `DEFAULT`, no `num_valid_tokens_tensor`, and 128-aligned hidden and shared
-intermediate dimensions. Standard inference returns tokens through the
-epilogue warps and otherwise accepts the routed-only launches, including N256
-tiles and 4x1 clusters with a 2x1 fallback, so its tuning candidates are the
-routed-only ones. GenPhase requires uniform clusters and keeps its 1024-row
+or `DEFAULT`, no `num_valid_tokens_tensor`, no per-token FC1 scales, and
+128-aligned hidden and shared intermediate dimensions. Standard inference
+returns tokens through the epilogue warps and otherwise accepts the
+routed-only launches, including N256 tiles and 4x1 clusters with a 2x1
+fallback, so its tuning candidates are the routed-only ones. GenPhase
+requires uniform clusters and keeps its 1024-row
 capacity limit and grouped schedule. Both variants run
 the shared FFN and the top-k reduce on the rows of the launch only and stage
 the shared input for those rows rounded up to 256, so a workspace with more
