@@ -537,6 +537,85 @@ def test_fp8_groupwise_gemm_small_batch_size(m, n, k, scale_major_mode, backend)
     torch.testing.assert_close(c, ref_c, atol=1e-2, rtol=1e-2)
 
 
+def _sm120_repeat_mismatch_report(
+    reference, repeat, m, n, k, scale_major_mode, limit=8
+):
+    """Describe how `repeat` differs from `reference`, so a rare mismatch is actionable.
+
+    `(repeat != reference).any()` keeps only that one repeat differed, and that is the one
+    datum that cannot separate a scale-load race (a whole 128x128 tile off by a scale) from
+    a rounding or environment event (one element, one ulp) from an epilogue store that read
+    a partially updated staging buffer (a swizzle-shaped set of 16-byte atoms). The count,
+    the tile coordinates and both values do separate them, so keep them in the failure.
+    """
+    diff = repeat != reference
+    count = int(diff.sum().item())
+    report = {
+        "count": count,
+        "of": m * n,
+        "shape": [m, n, k],
+        "scale_major_mode": scale_major_mode,
+        "elements": [],
+    }
+    if count == 0:
+        return report
+    flat = diff.view(-1).nonzero().flatten()[:limit]
+    rows = (flat // n).tolist()
+    cols = (flat % n).tolist()
+    ref = reference.view(-1)[flat].float().tolist()
+    got = repeat.view(-1)[flat].float().tolist()
+    for row, col, ref_value, repeat_value in zip(rows, cols, ref, got):
+        report["elements"].append(
+            {
+                "row": row,
+                "col": col,
+                "tile_mn": [row // 128, col // 128],
+                "reference": ref_value,
+                "repeat": repeat_value,
+                "delta": repeat_value - ref_value,
+            }
+        )
+    report["tiles"] = [
+        list(tile)
+        for tile in sorted({tuple(item["tile_mn"]) for item in report["elements"]})
+    ]
+    print(
+        f"\nSM120 repeat mismatch: {count} of {m * n} elements differ"
+        f" (scale_major_mode={scale_major_mode}); first: {report['elements'][0]}"
+    )
+    return report
+
+
+def _count_mismatched_repeats(
+    reference, num_repeats, launch, m, n, k, scale_major_mode
+):
+    """Repeats that differ bitwise from `reference`, with the first one described.
+
+    The counting loop keeps its original shape -- one device-side reduction per repeat and
+    no host sync -- because a per-repeat sync would change the timing that a rare race
+    depends on. Only when a repeat did differ is the loop replayed with the diagnostic
+    armed, so a flake leaves evidence instead of a bare count.
+    """
+    num_mismatched_repeats = torch.zeros((), dtype=torch.int64, device="cuda")
+    for _ in range(num_repeats):
+        num_mismatched_repeats += (launch() != reference).any()
+    if num_mismatched_repeats.item():
+        for _ in range(num_repeats):
+            repeat = launch()
+            if (repeat != reference).any():
+                _sm120_repeat_mismatch_report(
+                    reference, repeat, m, n, k, scale_major_mode
+                )
+                break
+        else:
+            print(
+                f"\nSM120 repeat mismatch: {int(num_mismatched_repeats.item())} of"
+                f" {num_repeats} repeats differed and the diagnostic replay did not"
+                " reproduce one, so the count is all this run can report."
+            )
+    return num_mismatched_repeats
+
+
 # The tile choice depends on (m, n) through the wave count; pairwise keeps every
 # (m, n) pair and alternates the scale layout.
 @parametrize_product(
@@ -590,9 +669,10 @@ def test_fp8_groupwise_gemm_sm120_tile_selection(m, n, scale_major_mode):
     )
     torch.testing.assert_close(c, ref_c, atol=1e-2, rtol=1e-2)
 
-    num_mismatched_repeats = torch.zeros((), dtype=torch.int64, device="cuda")
-    for _ in range(num_repeats):
-        c_repeat = gemm_fp8_nt_groupwise(
+    num_mismatched_repeats = _count_mismatched_repeats(
+        c,
+        num_repeats,
+        lambda: gemm_fp8_nt_groupwise(
             a_fp8,
             b_fp8,
             a_scale,
@@ -600,8 +680,12 @@ def test_fp8_groupwise_gemm_sm120_tile_selection(m, n, scale_major_mode):
             scale_major_mode,
             out_dtype=out_dtype,
             backend="cutlass",
-        )
-        num_mismatched_repeats += (c_repeat != c).any()
+        ),
+        m,
+        n,
+        k,
+        scale_major_mode,
+    )
     assert num_mismatched_repeats.item() == 0
 
 
@@ -682,9 +766,10 @@ def test_fp8_groupwise_gemm_sm120_swap_ab_two_wave(
     )
     torch.testing.assert_close(c, ref_c, atol=1e-2, rtol=1e-2)
 
-    num_mismatched_repeats = torch.zeros((), dtype=torch.int64, device="cuda")
-    for _ in range(num_repeats):
-        c_repeat = gemm_fp8_nt_groupwise(
+    num_mismatched_repeats = _count_mismatched_repeats(
+        c,
+        num_repeats,
+        lambda: gemm_fp8_nt_groupwise(
             a_fp8,
             b_fp8,
             a_scale,
@@ -692,8 +777,12 @@ def test_fp8_groupwise_gemm_sm120_swap_ab_two_wave(
             scale_major_mode,
             out_dtype=out_dtype,
             backend="cutlass",
-        )
-        num_mismatched_repeats += (c_repeat != c).any()
+        ),
+        m,
+        n,
+        k,
+        scale_major_mode,
+    )
     assert num_mismatched_repeats.item() == 0
 
 
