@@ -1067,7 +1067,7 @@ intermediate dimensions. Standard inference returns tokens through the
 epilogue warps and otherwise accepts the routed-only launches, including N256
 tiles and 4x1 clusters with a 2x1 fallback, so its tuning candidates are the
 routed-only ones. GenPhase requires uniform clusters and keeps its 1024-row
-capacity limit and grouped or phase-interleave schedules. Both variants run
+capacity limit and grouped schedule. Both variants run
 the shared FFN and the top-k reduce on the rows of the launch only and stage
 the shared input for those rows rounded up to 256, so a workspace with more
 capacity does not pay for the rows beyond that. Shared input rows past the
