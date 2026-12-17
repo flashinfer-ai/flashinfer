@@ -1154,10 +1154,17 @@ def test_mm_fp4_cudnn_keeps_batch_of_one_scale_views(
         )
         return out
 
+    # Skip only where cuDNN FP4 cannot run (the GPU and cuDNN version checks of
+    # _test_mm_fp4), so any other failure of the documented call fails the test.
+    capability = get_compute_capability(torch.device(device="cuda"))
+    if not mm_fp4.is_backend_supported("cudnn", capability[0] * 10 + capability[1]):
+        pytest.skip("cudnn fp4 backend is not supported on this GPU")
     try:
         reference = run(a_sf, b_sf.T)
-    except (BackendSupportedError, LibraryError) as e:
-        pytest.skip(f"cudnn fp4 backend unavailable here: {e}")
+    except LibraryError as e:
+        if str(e) == CUDNN_FP4_MXFP4_SM120_CUDNN_VERSION_ERROR:
+            pytest.skip(str(e))
+        raise
     except RuntimeError as e:
         if "FP4 requires" in str(e) or "cuDNN is not available" in str(e):
             pytest.skip(f"cudnn fp4 backend unavailable here: {e}")
