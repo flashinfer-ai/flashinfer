@@ -416,12 +416,19 @@ def canonicalize_torch_dtype(dtype: Union[torch.dtype, str]) -> torch.dtype:
 
 @functools.cache
 def get_device_properties(device: torch.device):
+    from .external_cuda import get_external_cuda_runtime
+
+    runtime = get_external_cuda_runtime(device)
+    if runtime is not None:
+        return runtime.get_device_properties(device)
     return torch.cuda.get_device_properties(device)
 
 
 @functools.cache
 def get_compute_capability(device: torch.device) -> Tuple[int, int]:
-    if device.type != "cuda":
+    from .external_cuda import get_external_cuda_runtime
+
+    if device.type != "cuda" and get_external_cuda_runtime(device) is None:
         raise ValueError("device must be a cuda device")
     properties = get_device_properties(device)
     return properties.major, properties.minor
