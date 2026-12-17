@@ -11,6 +11,9 @@ SORT_CHUNK = 8192  # routes from which routing counts and places chunks (no PDL)
 ROUTE_TOKENS = 16  # tokens per routing CTA / counting chunk on long batches
 # long batches up to this M: the chunks' offsets from atomics in SelectExperts, no ScanCounts (atomic_offsets)
 ATOMIC_OFFSETS_M = 4096
+# short batches of a gated activation at M <= 1024: routes per expert up to which the token tile is 32 rather than 64
+# (select_schedule's bm32_rpe; Rules.bm32_rpe)
+BM32_RPE = 26
 # routes per expert from which a long batch's unfused down GEMM is bound by its MMAs rather than by the weights' DRAM
 # traffic: from here it takes K 256 tiles with a K tail or as CTA pairs with a K loop of at least 8 stages of K 512
 # (I >= 4096), and runs as CTA pairs at H < 4096 or I < 2048 (two_cta_down; at H < 2048 from twice as many)
@@ -278,6 +281,7 @@ def select_schedule(
     sms,
     sm_smem,
     direct_ok=None,
+    bm32_rpe=22,
 ):
     """The schedule of a batch of ``m`` tokens (n = 2 I, k = H): the direct or grouped path, block_m and the gate/up's
     tiles. The grouped gate/up takes 4 stages at block_m <= 32 (M <= 256 at E <= 16 topk; one CTA per SM, 189-206 KB
@@ -352,12 +356,10 @@ def select_schedule(
     else:
         if experts:
             rpe = m * topk / experts  # routes per expert
-            # token tile 16 up to 10 routes per expert, 32 up to 22 at M <= 1024 and 16 beyond (non-gated, ReLU2: 24):
-            # at 16-22 routes per expert block_m 32 is 2-6% faster than 64 where M <= 1024 (at 22 1-5%); at 24 still on
-            # four of the five gated shapes with M <= 1024 there but up to 2% slower on one (I = 4096), and from 26 64
-            # is faster at the power limit; beyond M = 1024 (topk 6, E = 384) the gate/up has no evict_first there and
-            # 32 is 1% slower
-            r32 = (22 if m <= 1024 else 16) if gated else 24
+            # token tile 16 up to 10 routes per expert, 32 up to bm32_rpe (Rules.bm32_rpe) at M <= 1024 and 16 beyond
+            # (non-gated, ReLU2: 24): at 16-22 routes per expert block_m 32 is 2-6% faster than 64 where M <= 1024;
+            # beyond M = 1024 (topk 6, E = 384) the gate/up has no evict_first there and 32 is 1% slower
+            r32 = (bm32_rpe if m <= 1024 else 16) if gated else 24
             bm = min(
                 bm, 16 if rpe <= 10 else 32 if rpe <= r32 else 64 if rpe <= 64 else 128
             )
@@ -398,6 +400,15 @@ class Rules:
     def direct_ok(self):
         """``select_schedule(direct_ok=)``: no limit beyond ``direct_unit_stages``."""
         return None
+
+    def bm32_rpe(self):
+        """``select_schedule(bm32_rpe=)``: short batches of a gated activation at M <= 1024 take block_m 32 up to
+        BM32_RPE routes per expert, beyond them 64. Against 22 routes per expert, where 64 used to start: 0.96-0.99x
+        the time from just above 22 to 26 routes per expert, the most at about 24 (DeepSeek V3 at M = 768, 0.97x),
+        per-token and per-tensor input, both finalize settings, in short bursts and at the power limit (Muse-Spark,
+        I = 4096: up to 1.002x there). At 28 Muse-Spark is 2% slower at the power limit, at 30-32 every shape with 64
+        is faster."""
+        return BM32_RPE
 
     def two_cta_gate_up(self, m, topk, h, n1, total_experts, die):
         """Long batches: the token-major gate/up as CTA pairs (``two_cta_gate_up``)."""

@@ -731,6 +731,7 @@ class CuteMoE:
             sms=self.sms,
             sm_smem=self.sm_bytes,
             direct_ok=direct_ok,
+            bm32_rpe=rules.bm32_rpe(),
         )
         g = dict(s=s, routes=m * T)
         if s.direct:
