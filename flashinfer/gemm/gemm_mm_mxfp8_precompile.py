@@ -180,16 +180,18 @@ def precompile_mm_mxfp8_tactics(
             payloads = {}
             for tile, cluster, swap, prefetch, slices in tactics:
                 kernel_m, kernel_n = (n, m) if swap else (m, n)
-                clc_options = [
-                    _mm_mxfp8_use_clc_scheduler(
-                        tile,
-                        cluster,
-                        kernel_m,
-                        kernel_n,
-                        slices,
-                        get_max_active_clusters(cluster[0] * cluster[1]),
-                    )
-                ]
+                # Autotune buckets round M up, so a smaller M in this bucket
+                # may run the static kernel: compile it even when M picks CLC.
+                clc_options = [False]
+                if _mm_mxfp8_use_clc_scheduler(
+                    tile,
+                    cluster,
+                    kernel_m,
+                    kernel_n,
+                    slices,
+                    get_max_active_clusters(cluster[0] * cluster[1]),
+                ):
+                    clc_options.append(True)
                 for clc in clc_options:
                     key = _mm_mxfp8_cache_key(
                         32,

@@ -1316,15 +1316,17 @@ def test_mm_mxfp8_cute_dsl_clc_scheduler_from_ten_waves():
     assert not use_clc((128, 128), (1, 1), 128, 128 * 65536)
 
 
-def test_mm_mxfp8_cute_dsl_clc_scheduler_matches_static(monkeypatch):
-    """Compare both schedulers for every valid persistent tactic on a multi-wave GEMM."""
+@pytest.mark.parametrize("m", [8192, 8, 32])
+def test_mm_mxfp8_cute_dsl_clc_scheduler_matches_static(monkeypatch, m):
+    """Compare both schedulers for every valid persistent tactic: all tile and
+    cluster shapes on a multi-wave GEMM, and the narrow swap-AB tiles at small M."""
     _skip_if_unsupported("cute-dsl")
     cc = get_compute_capability(torch.device("cuda"))
     if cc not in ((10, 0), (10, 3)):
         pytest.skip("the CLC scheduler is part of the SM100/SM103 runner")
     monkeypatch.delenv("FLASHINFER_MM_MXFP8_CUTE_DSL_MAX_TACTICS", raising=False)
     monkeypatch.setattr(gemm_base, "_CUTE_DSL_MM_MXFP8_KERNEL_CACHE", {})
-    m, n, k = 8192, 3072, 1024
+    n, k = 3072, 1024
     input = torch.randn([m, k], device="cuda", dtype=torch.bfloat16)
     mat2 = torch.randn([n, k], device="cuda", dtype=torch.bfloat16)
     input_mxfp8, mat2_mxfp8, input_descale, mat2_descale = _prepare_mxfp8_tensors(
@@ -1344,8 +1346,12 @@ def test_mm_mxfp8_cute_dsl_clc_scheduler_matches_static(monkeypatch):
     tactics = [
         t for t in runner.get_valid_tactics([*inputs, static, None], None) if t[-1] == 1
     ]
-    assert any(t[1] != (1, 1) for t in tactics)
-    assert any(t[0][0] == 256 for t in tactics)
+    if m > 32:
+        assert any(t[1] != (1, 1) for t in tactics)
+        assert any(t[0][0] == 256 for t in tactics)
+    else:
+        # The warp split-K runner's untuned fallback: persistent, N tile = M.
+        tactics.append(((128, m), (1, 1), True, False, 1))
     for tactic in tactics:
         for out, use_clc in ((static, False), (clc, True)):
             out.fill_(float("nan"))
@@ -1357,4 +1363,4 @@ def test_mm_mxfp8_cute_dsl_clc_scheduler_matches_static(monkeypatch):
             runner([*inputs, out, None], tactic=tactic)
         _assert_cosine_similarity(reference, static, context=str(tactic))
         assert torch.equal(static.view(torch.int16), clc.view(torch.int16)), tactic
-    assert len(gemm_base._CUTE_DSL_MM_MXFP8_KERNEL_CACHE) == 2 * len(tactics)
+    assert len(gemm_base._CUTE_DSL_MM_MXFP8_KERNEL_CACHE) == 2 * len(set(tactics))

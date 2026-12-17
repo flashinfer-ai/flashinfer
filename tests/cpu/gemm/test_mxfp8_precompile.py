@@ -250,11 +250,12 @@ def test_preparation_compiles_clc_kernel_from_ten_waves(cpu_cache, monkeypatch):
         lambda payloads, workers: pools.append(payloads),
     )
     # Four N tiles per M tile and 148 active clusters: 370 M tiles fill ten waves.
+    # A smaller M in the same autotune bucket runs static, so both are compiled.
     prepare([PERSISTENT, SPLITK], m=369 * 128)
     prepare([PERSISTENT, SPLITK], m=370 * 128)
     assert [sorted(p["cache_key"][-2:] for p in payloads) for payloads in pools] == [
         [(1, False), (2, False)],
-        [(1, True), (2, False)],
+        [(1, False), (1, True), (2, False)],
     ]
     assert any("_clc1_" in p["kernel_name"] for p in pools[1])
 
