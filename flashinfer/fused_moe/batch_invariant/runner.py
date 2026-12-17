@@ -328,67 +328,22 @@ class BatchInvariantMoeRunnerBase(MoERunner):
             self.config.routing.num_experts if n is None else n
         )
 
-    def _check_experts(self) -> None:
-        """The class's rule on the expert range: the bf16 classes compute a shard's local experts (a range inside the
-        experts); a class without the EP form refuses a shard."""
-        cfg = self.config
-        e_off, e_local = self._local_experts()
-        if not (
-            e_off >= 0 and e_local >= 1 and e_off + e_local <= cfg.routing.num_experts
-        ):
-            raise unsupported(
-                self.CLASS,
-                f"local experts [{e_off}, {e_off + e_local}) of {cfg.routing.num_experts}",
-                "a local expert range inside [0, num_experts)",
-            )
-
     def _check_support_extra(self) -> None:
         """The class's rules beyond the shared ones (none for the bf16 classes)."""
 
     def _check_support(self) -> None:
+        from .static_support import check_static_support
+
+        check_static_support(
+            self.backend_key,
+            arch=None,
+            config=self.config,
+            allowed_pairs=self.supported_quant_variants,
+        )
         MoERunner._check_support(self)
-        cfg = self.config
         check_device(self.device, self.CLASS, self.ARCHS)
-        try:
-            self._activation()
-        except ValueError as e:
-            raise unsupported(
-                self.CLASS,
-                f"activation {cfg.activation!r}",
-                "one of the layer's typed activations",
-            ) from e
-        experts = cfg.experts
-        if experts.num_fused_shared_experts:
-            raise unsupported(
-                self.CLASS,
-                "fused shared experts",
-                "num_fused_shared_experts = 0 (a shared expert is one more routed slot)",
-            )
-        self._check_experts()
-        if experts.intermediate_size % self.ROW_ALIGN or experts.intermediate_size <= 0:
-            raise unsupported(
-                self.CLASS,
-                f"intermediate_size {experts.intermediate_size}",
-                self.ROW_RULE,
-            )
-        routing = cfg.routing
-        from .spec import MAX_TOP_K
-
-        if not 1 <= routing.top_k <= min(routing.num_experts, MAX_TOP_K):
-            raise unsupported(
-                self.CLASS,
-                f"top_k {routing.top_k}",
-                f"1 <= top_k <= min(num_experts, {MAX_TOP_K})",
-            )
-        from .blocks.scheduler import MAX_E
-
-        if not 1 <= routing.num_experts <= MAX_E:
-            raise unsupported(
-                self.CLASS,
-                f"num_experts {routing.num_experts}",
-                f"1 <= num_experts <= {MAX_E}",
-            )
-        self._routing_term(routing, self.CLASS)
+        self._activation()
+        self._routing_term(self.config.routing, self.CLASS)
         self._check_support_extra()
 
     def _routing_term(self, routing: Any, cls: str) -> None:
@@ -535,11 +490,20 @@ class BatchInvariantMoeRunnerBase(MoERunner):
             x.shape[1] != w.hidden_size
             or w.num_experts != e_local
             or cfg.experts.intermediate_size != w.intermediate_size
+            or (
+                cfg.experts.hidden_size is not None
+                and cfg.experts.hidden_size != w.hidden_size
+            )
         ):
+            cfg_h = (
+                f", configured H {cfg.experts.hidden_size}"
+                if cfg.experts.hidden_size is not None
+                else ""
+            )
             raise unsupported(
                 cls,
                 f"weights (E {w.num_experts}, I {w.intermediate_size}, H {w.hidden_size}) for hidden {x.shape[1]}, "
-                f"local experts {e_local}, I {cfg.experts.intermediate_size}",
+                f"local experts {e_local}, I {cfg.experts.intermediate_size}{cfg_h}",
                 "weights prepared for this configuration (the local experts of a shard)",
             )
         if x.shape[1] % self.ROW_ALIGN:
