@@ -225,7 +225,7 @@ class HCSumPlan:
             Contiguous BF16/FP16 residual ``[T,4*H]`` matching this plan.
         out_sum : torch.Tensor, optional
             FP32 ``[T,4]`` destination, disjoint from residual and all weights.
-            Omit to allocate; use32-byte alignment for the small-T consumer.
+            Omit to allocate.
 
         Returns
         -------
@@ -277,14 +277,7 @@ class HCSumPlan:
         if ws.deterministic:
             specs.append((ws.partial_sums, (rows, 4, 10), torch.float32))
         inputs = [residual, self.packed_down, self.up, self.norm, self.up_padded]
-        _tensor(
-            sums,
-            (rows, 4),
-            torch.float32,
-            device,
-            "sum_sq",
-            32 if rows <= 24 else 16,
-        )
+        _tensor(sums, (rows, 4), torch.float32, device, "sum_sq")
         inputs.append(sums)
         for i, (tensor, shape, dt) in enumerate(specs):
             _tensor(tensor, shape, dt, device, "workspace", 32)
@@ -308,8 +301,7 @@ class HCSumPlan:
         residual : torch.Tensor
             Contiguous current residual ``[T,4*H]`` matching the prepared weights.
         sum_sq : torch.Tensor
-            Read-only FP32 sums ``[T,4]``;32-byte aligned for T<=24,
-            otherwise16-byte aligned.
+            Read-only, contiguous FP32 sums ``[T,4]`` with a 16-byte-aligned base.
         workspace : HCWorkspace
             This plan's workspace for T, distinct from still-live invocations.
 

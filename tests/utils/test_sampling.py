@@ -3723,6 +3723,7 @@ def test_top_p_renorm_probs_specialized_capture_before_jit(
     )
 
 
+@pytest.mark.gpu_resources(count=2)
 def test_top_p_renorm_probs_specialized_capture_on_another_device(
     top_p_specialized_enabled, monkeypatch
 ):

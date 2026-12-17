@@ -286,12 +286,12 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
             unsigned int g_cur = 0;
             unsigned int ab_cur = 0;
             unsigned int qk_cur = 0;
-            float state[64] = {0};
-            float q_state[32] = {0};
-            float ks[32] = {0};
+            alignas(8) float state[64] = {0};
+            alignas(8) float q_state[32] = {0};
+            alignas(8) float ks[32] = {0};
             int warp_id_in_role = warp - 0;
             int pr_t = warp_id_in_role * 32 + lane;
-            unsigned int pr_zero[4];
+            alignas(8) unsigned int pr_zero[4];
             pr_zero[0] = 0;
             pr_zero[1] = 0;
             pr_zero[2] = 0;
@@ -302,7 +302,7 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
             }
             asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
             asm volatile("barrier.sync 2, 128;" ::: "memory");
-            unsigned int prime_a[16];
+            alignas(8) unsigned int prime_a[16];
             prime_a[0] = 0;
             prime_a[1] = 0;
             prime_a[2] = 0;
@@ -322,7 +322,7 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
             int pz_t = warp_id_in_role * 32 + lane;
             int pz_row = pz_t / 4;
             int pz_col = 32 + (pz_t & 3) * 8;
-            unsigned int pz_zero[4];
+            alignas(8) unsigned int pz_zero[4];
             pz_zero[0] = 0;
             pz_zero[1] = 0;
             pz_zero[2] = 0;
@@ -516,7 +516,7 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                     int s_is_tail = bp_is_tail;
                     mbarrier_wait(alpha_full_addr + (g_cur) * 8, _phase_alpha_full);
                     mbarrier_wait(beta_full_addr + (g_cur) * 8, _phase_alpha_full);
-                    unsigned int s_img[32];
+                    alignas(8) unsigned int s_img[32];
                     #pragma unroll
                     for (int _lp = 0; _lp < 32; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(state[_lp*2 + 0], state[_lp*2+1 + 0]));
@@ -562,7 +562,7 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                             int obt_mtx = lane / 8;
                             int obt_row = lane & 7;
                             mbarrier_wait(o_empty_addr, _phase_o_empty);
-                            unsigned int obt_img[16];
+                            alignas(8) unsigned int obt_img[16];
                             #pragma unroll
                             for (int _lp = 0; _lp < 16; _lp++) {
                                 __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(q_state[_lp*2 + 0], q_state[_lp*2+1 + 0]));
@@ -1001,7 +1001,7 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                     }
                     mbarrier_wait(load_v_full_addr + (v_cur) * 8, _phase_load_v_full);
                     unsigned int v_base = smem_v_addr + v_cur * 8192;
-                    unsigned int vraw[16];
+                    alignas(8) unsigned int vraw[16];
                     #pragma unroll
                     for (int nn = 0; nn < 4; nn++) {
                         int m_row = (2 * nn + s_ldm_i_off) * 8 + s_row_in_mtx;
@@ -1010,7 +1010,7 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                             : "r"(v_base + (unsigned int)(m_row * 128 + s_ldm_v0 * 2 ^ (m_row * 128 + s_ldm_v0 * 2 >> 7 & 7) << 4))
                             : "memory");
                     }
-                    float cp16[16];
+                    alignas(8) float cp16[16];
                     #pragma unroll
                     for (int i = 0; i < 8; i++) {
                         #pragma unroll
@@ -1018,7 +1018,7 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                             cp16[2 * i + e] = smem_gate[s_gb + 64 + i * 8 + s_quad * 2 + e];
                         }
                     }
-                    float vf[32];
+                    alignas(8) float vf[32];
                     #pragma unroll
                     for (int _pair = 0; _pair < 16; _pair++) {
                         (&vf[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(vraw[_pair]) << 16);
@@ -1032,13 +1032,13 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                     for (int j_2 = 0; j_2 < 32; j_2++) {
                         ks[j_2] = ks[j_2] * cp16[j_2 / 4 * 2 + (j_2 & 1)];
                     }
-                    unsigned int ks_img[16];
+                    alignas(8) unsigned int ks_img[16];
                     #pragma unroll
                     for (int _lp = 0; _lp < 16; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(ks[_lp*2 + 0], ks[_lp*2+1 + 0]));
                         ks_img[_lp] = *(uint32_t*)&_bf2;
                     }
-                    unsigned int y_img[16];
+                    alignas(8) unsigned int y_img[16];
                     #pragma unroll
                     for (int w = 0; w < 16; w++) {
                         uint32_t y_w;
@@ -1048,7 +1048,7 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                     asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
                     mbarrier_arrive(v_empty_addr + (v_cur) * 8);
                     float gamma = smem_gate[s_gb + 64 + 63];
-                    float bpair[16];
+                    alignas(8) float bpair[16];
                     #pragma unroll
                     for (int i_1 = 0; i_1 < 8; i_1++) {
                         #pragma unroll
@@ -1059,8 +1059,8 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                     mbarrier_wait(ab_ready_addr + (ab_cur) * 8, _phase_ab_ready);
                     unsigned int s_tile_inv = smem_ab_addr + ab_cur * 8192;
                     int s_thread = s_warp * 32 + lane;
-                    unsigned int s_x21[8];
-                    unsigned int s_pw[16];
+                    alignas(8) unsigned int s_x21[8];
+                    alignas(8) unsigned int s_pw[16];
                     int s_prow = lane % 16;
                     int s_pcol = lane / 16 * 8;
                     unsigned int s_abase = smem_abo_addr + ab_cur * 8192;
@@ -1068,9 +1068,9 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                         int f64_y = s_warp & 1;
                         int f64_lane_row = lane % 16;
                         int f64_lane_col = lane / 16 * 8;
-                        unsigned int f64_d[4];
-                        unsigned int f64_c[4];
-                        float f64_dc_acc[16];
+                        alignas(8) unsigned int f64_d[4];
+                        alignas(8) unsigned int f64_c[4];
+                        alignas(8) float f64_dc_acc[16];
                         f64_dc_acc[0] = 0.0f;
                         f64_dc_acc[1] = 0.0f;
                         f64_dc_acc[2] = 0.0f;
@@ -1118,15 +1118,15 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                         for (int _ls = 0; _ls < 16; _ls++) {
                             f64_dc_acc[_ls] = f64_dc_acc[_ls] * -1.0f;
                         }
-                        unsigned int f64_dc_f16[8];
+                        alignas(8) unsigned int f64_dc_f16[8];
                         #pragma unroll
                         for (int _lp = 0; _lp < 8; _lp++) {
                             __half2 _h2 = __float22half2_rn(make_float2(f64_dc_acc[_lp*2 + 0], f64_dc_acc[_lp*2+1 + 0]));
                             f64_dc_f16[_lp] = *(uint32_t*)&_h2;
                         }
-                        unsigned int f64_a[8];
-                        float f64_out0_acc[8];
-                        float f64_out1_acc[8];
+                        alignas(8) unsigned int f64_a[8];
+                        alignas(8) float f64_out0_acc[8];
+                        alignas(8) float f64_out1_acc[8];
                         f64_out0_acc[0] = 0.0f;
                         f64_out1_acc[0] = 0.0f;
                         f64_out0_acc[1] = 0.0f;
@@ -1143,8 +1143,8 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                         f64_out1_acc[6] = 0.0f;
                         f64_out0_acc[7] = 0.0f;
                         f64_out1_acc[7] = 0.0f;
-                        unsigned int f64_dc_lo[4];
-                        unsigned int f64_dc_hi[4];
+                        alignas(8) unsigned int f64_dc_lo[4];
+                        alignas(8) unsigned int f64_dc_hi[4];
                         f64_dc_lo[0] = f64_dc_f16[0];
                         f64_dc_hi[0] = f64_dc_f16[4];
                         f64_dc_lo[1] = f64_dc_f16[1];
@@ -1191,8 +1191,8 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                         asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
                             : "+f"(f64_out1_acc[4]), "+f"(f64_out1_acc[(4) + 1]), "+f"(f64_out1_acc[(4) + 2]), "+f"(f64_out1_acc[(4) + 3])
                             : "r"(f64_dc_hi[0]), "r"(f64_dc_hi[1]), "r"(f64_dc_hi[2]), "r"(f64_dc_hi[3]), "r"(f64_a[6]), "r"(f64_a[(6) + 1]));
-                        unsigned int f64_out0_f16[4];
-                        unsigned int f64_out1_f16[4];
+                        alignas(8) unsigned int f64_out0_f16[4];
+                        alignas(8) unsigned int f64_out1_f16[4];
                         #pragma unroll
                         for (int _lp = 0; _lp < 4; _lp++) {
                             __half2 _h2 = __float22half2_rn(make_float2(f64_out0_acc[_lp*2 + 0], f64_out0_acc[_lp*2+1 + 0]));
@@ -1227,8 +1227,8 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                         int pq_scol = (lane & 16) / 2;
                         #pragma unroll
                         for (int gn = 0; gn < 2; gn++) {
-                            float pq_vals[8];
-                            unsigned int pq_blk[4];
+                            alignas(8) float pq_vals[8];
+                            alignas(8) unsigned int pq_blk[4];
                             #pragma unroll
                             for (int w_1 = 0; w_1 < 4; w_1++) {
                                 pq_blk[w_1] = s_pw[gn * 4 + w_1];
@@ -1245,7 +1245,7 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                                 pq_vals[word * 2 + 1] = (float)hi_f16;
                             }
                             int pq_c0 = gn * 16 + (lane & 3) * 2;
-                            float pq_out[8];
+                            alignas(8) float pq_out[8];
                             pq_out[0] = ((pq_r0 > pq_c0) ? pq_vals[0] * bpair[gn * 4] : 0.0f);
                             pq_out[1] = ((pq_r0 > pq_c0 + 1) ? pq_vals[1] * bpair[gn * 4 + 1] : 0.0f);
                             pq_out[2] = ((pq_r1 > pq_c0) ? pq_vals[2] * bpair[gn * 4] : 0.0f);
@@ -1254,7 +1254,7 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                             pq_out[5] = ((pq_r0 > pq_c0 + 9) ? pq_vals[5] * bpair[gn * 4 + 3] : 0.0f);
                             pq_out[6] = ((pq_r1 > pq_c0 + 8) ? pq_vals[6] * bpair[gn * 4 + 2] : 0.0f);
                             pq_out[7] = ((pq_r1 > pq_c0 + 9) ? pq_vals[7] * bpair[gn * 4 + 3] : 0.0f);
-                            unsigned int pq_packed[4];
+                            alignas(8) unsigned int pq_packed[4];
                             #pragma unroll
                             for (int _lp = 0; _lp < 4; _lp++) {
                                 __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(pq_out[_lp*2 + 0], pq_out[_lp*2+1 + 0]));
@@ -1279,8 +1279,8 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                         int pq_scol_1 = (lane & 16) / 2;
                         #pragma unroll
                         for (int gn_2 = 0; gn_2 < 2; gn_2++) {
-                            float pq_vals_1[8];
-                            unsigned int pq_blk_1[4];
+                            alignas(8) float pq_vals_1[8];
+                            alignas(8) unsigned int pq_blk_1[4];
                             #pragma unroll
                             for (int w_2 = 0; w_2 < 4; w_2++) {
                                 pq_blk_1[w_2] = s_pw[gn_2 * 4 + w_2];
@@ -1297,7 +1297,7 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                                 pq_vals_1[word_1 * 2 + 1] = (float)hi_f16_1;
                             }
                             int pq_c0_1 = gn_2 * 16 + (lane & 3) * 2;
-                            float pq_out_1[8];
+                            alignas(8) float pq_out_1[8];
                             pq_out_1[0] = ((pq_r0_1 > pq_c0_1) ? pq_vals_1[0] * bpair[gn_2 * 4] : 0.0f);
                             pq_out_1[1] = ((pq_r0_1 > pq_c0_1 + 1) ? pq_vals_1[1] * bpair[gn_2 * 4 + 1] : 0.0f);
                             pq_out_1[2] = ((pq_r1_1 > pq_c0_1) ? pq_vals_1[2] * bpair[gn_2 * 4] : 0.0f);
@@ -1306,7 +1306,7 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                             pq_out_1[5] = ((pq_r0_1 > pq_c0_1 + 9) ? pq_vals_1[5] * bpair[gn_2 * 4 + 3] : 0.0f);
                             pq_out_1[6] = ((pq_r1_1 > pq_c0_1 + 8) ? pq_vals_1[6] * bpair[gn_2 * 4 + 2] : 0.0f);
                             pq_out_1[7] = ((pq_r1_1 > pq_c0_1 + 9) ? pq_vals_1[7] * bpair[gn_2 * 4 + 3] : 0.0f);
-                            unsigned int pq_packed_1[4];
+                            alignas(8) unsigned int pq_packed_1[4];
                             #pragma unroll
                             for (int _lp = 0; _lp < 4; _lp++) {
                                 __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(pq_out_1[_lp*2 + 0], pq_out_1[_lp*2+1 + 0]));
@@ -1330,8 +1330,8 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                         int pq_scol_0 = (lane & 16) / 2;
                         #pragma unroll
                         for (int gn_4 = 2; gn_4 < 4; gn_4++) {
-                            float pq_vals_2[8];
-                            unsigned int pq_blk_2[4];
+                            alignas(8) float pq_vals_2[8];
+                            alignas(8) unsigned int pq_blk_2[4];
                             #pragma unroll
                             for (int w_3 = 0; w_3 < 4; w_3++) {
                                 pq_blk_2[w_3] = s_pw[gn_4 * 4 + w_3];
@@ -1348,7 +1348,7 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                                 pq_vals_2[word_2 * 2 + 1] = (float)hi_f16_2;
                             }
                             int pq_c0_2 = gn_4 * 16 + (lane & 3) * 2;
-                            float pq_out_2[8];
+                            alignas(8) float pq_out_2[8];
                             pq_out_2[0] = ((pq_r0_0 > pq_c0_2) ? pq_vals_2[0] * bpair[gn_4 * 4] : 0.0f);
                             pq_out_2[1] = ((pq_r0_0 > pq_c0_2 + 1) ? pq_vals_2[1] * bpair[gn_4 * 4 + 1] : 0.0f);
                             pq_out_2[2] = ((pq_r1_0 > pq_c0_2) ? pq_vals_2[2] * bpair[gn_4 * 4] : 0.0f);
@@ -1357,7 +1357,7 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                             pq_out_2[5] = ((pq_r0_0 > pq_c0_2 + 9) ? pq_vals_2[5] * bpair[gn_4 * 4 + 3] : 0.0f);
                             pq_out_2[6] = ((pq_r1_0 > pq_c0_2 + 8) ? pq_vals_2[6] * bpair[gn_4 * 4 + 2] : 0.0f);
                             pq_out_2[7] = ((pq_r1_0 > pq_c0_2 + 9) ? pq_vals_2[7] * bpair[gn_4 * 4 + 3] : 0.0f);
-                            unsigned int pq_packed_2[4];
+                            alignas(8) unsigned int pq_packed_2[4];
                             #pragma unroll
                             for (int _lp = 0; _lp < 4; _lp++) {
                                 __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(pq_out_2[_lp*2 + 0], pq_out_2[_lp*2+1 + 0]));
@@ -1601,7 +1601,7 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                     asm volatile("" : "+f"(ks[31]) :: "memory");
                     asm volatile("wgmma.wait_group.sync.aligned 0;" ::: "memory");
                     mbarrier_arrive(ab_empty_addr + (ab_cur) * 8);
-                    float dpair[16];
+                    alignas(8) float dpair[16];
                     #pragma unroll
                     for (int i_2 = 0; i_2 < 8; i_2++) {
                         #pragma unroll
@@ -1613,7 +1613,7 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                     for (int j_3 = 0; j_3 < 32; j_3++) {
                         ks[j_3] = ks[j_3] + bpair[j_3 / 4 * 2 + (j_3 & 1)] * vf[j_3];
                     }
-                    unsigned int nv_img[16];
+                    alignas(8) unsigned int nv_img[16];
                     #pragma unroll
                     for (int _lp = 0; _lp < 16; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(ks[_lp*2 + 0], ks[_lp*2+1 + 0]));
@@ -1623,14 +1623,14 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                     for (int j_4 = 0; j_4 < 32; j_4++) {
                         ks[j_4] = ks[j_4] * dpair[j_4 / 4 * 2 + (j_4 & 1)];
                     }
-                    unsigned int du_img[16];
+                    alignas(8) unsigned int du_img[16];
                     #pragma unroll
                     for (int _lp = 0; _lp < 16; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(ks[_lp*2 + 0], ks[_lp*2+1 + 0]));
                         du_img[_lp] = *(uint32_t*)&_bf2;
                     }
-                    unsigned int du_lo[16];
-                    float du_hi_f[32];
+                    alignas(8) unsigned int du_lo[16];
+                    alignas(8) float du_hi_f[32];
                     #pragma unroll
                     for (int _pair = 0; _pair < 16; _pair++) {
                         (&du_hi_f[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(du_img[_pair]) << 16);
@@ -1962,7 +1962,7 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                     int obt_mtx_1 = lane / 8;
                     int obt_row_1 = lane & 7;
                     mbarrier_wait(o_empty_addr, _phase_o_empty);
-                    unsigned int obt_img_1[16];
+                    alignas(8) unsigned int obt_img_1[16];
                     #pragma unroll
                     for (int _lp = 0; _lp < 16; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(q_state[_lp*2 + 0], q_state[_lp*2+1 + 0]));
@@ -2138,10 +2138,10 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
             unsigned int kk_cur = 0;
             unsigned int kk_prev = 0;
             unsigned int qk_cur_1 = 0;
-            float acc_kk[32] = {0};
-            float acc_qk[32] = {0};
-            float kk_hold[32] = {0};
-            float qk_hold[32] = {0};
+            alignas(8) float acc_kk[32] = {0};
+            alignas(8) float acc_qk[32] = {0};
+            alignas(8) float kk_hold[32] = {0};
+            alignas(8) float qk_hold[32] = {0};
             int ag = 0;
             uint32_t smid_a;
             asm volatile("mov.u32 %0, %%smid;" : "=r"(smid_a));
@@ -2419,7 +2419,7 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                         }
                         mbarrier_wait(alpha_full_addr + (g_cur_1) * 8, _phase_alpha_full_1);
                         mbarrier_wait(beta_full_addr + (g_cur_1) * 8, _phase_alpha_full_1);
-                        float cs16[16];
+                        alignas(8) float cs16[16];
                         #pragma unroll
                         for (int i_3 = 0; i_3 < 8; i_3++) {
                             #pragma unroll
@@ -2433,7 +2433,7 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                         float ctr1 = smem_gate[a_gb + 192 + qrow1];
                         int rr0 = qrow0 * num_householder + num_householder - 1 - bp_roff_1;
                         int rr1 = qrow1 * num_householder + num_householder - 1 - bp_roff_1;
-                        float qmask[32];
+                        alignas(8) float qmask[32];
                         #pragma unroll
                         for (int j_6 = 0; j_6 < 32; j_6++) {
                             int col = j_6 / 4 * 8 + a_quad * 2 + (j_6 & 1);
@@ -2451,12 +2451,12 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                         int stsm_col = (lane & 16) / 2;
                         #pragma unroll
                         for (int rep = 0; rep < 4; rep++) {
-                            float scaled[8];
+                            alignas(8) float scaled[8];
                             #pragma unroll
                             for (int q = 0; q < 8; q++) {
                                 scaled[q] = acc_qk[rep * 8 + q] * qmask[rep * 8 + q];
                             }
-                            unsigned int words[4];
+                            alignas(8) unsigned int words[4];
                             #pragma unroll
                             for (int _lp = 0; _lp < 4; _lp++) {
                                 __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(scaled[_lp*2 + 0], scaled[_lp*2+1 + 0]));
@@ -2482,7 +2482,7 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                         int seed_col = lane / 16 * 8;
                         #pragma unroll
                         for (int gn_5 = 0; gn_5 < 4; gn_5++) {
-                            float seed[8];
+                            alignas(8) float seed[8];
                             #pragma unroll
                             for (int q_1 = 0; q_1 < 8; q_1++) {
                                 int sj = gn_5 * 8 + q_1;
@@ -2495,7 +2495,7 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                                 float sfac = _exp2_10 * sbeta;
                                 seed[q_1] = ((srow > scol) ? acc_kk[sj] * sfac : 0.0f);
                             }
-                            unsigned int packed[4];
+                            alignas(8) unsigned int packed[4];
                             #pragma unroll
                             for (int _lp = 0; _lp < 4; _lp++) {
                                 __half2 _h2 = __float22half2_rn(make_float2(seed[_lp*2 + 0], seed[_lp*2+1 + 0]));
@@ -2511,8 +2511,8 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                             int diag_block = (a_row_base + (lane & 15)) / 8;
                             int lane_in_diag = lane & 7;
                             int diag_col_base = diag_block * 8;
-                            float inv_row[8];
-                            unsigned int words_1[4];
+                            alignas(8) float inv_row[8];
+                            alignas(8) unsigned int words_1[4];
                             asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                                 : "=r"(*reinterpret_cast<uint32_t*>(&words_1[0])), "=r"(*reinterpret_cast<uint32_t*>(&words_1[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&words_1[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&words_1[(0) + 3]))
                                 : "r"(a_tile_inv + (unsigned int)(diag_col_base / 8 * 1024 + (a_row_base + (lane & 15)) * 16 + diag_col_base % 8 * 2)));
@@ -2551,7 +2551,7 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                                     inv_row[src_row] = row_scale;
                                 }
                             }
-                            unsigned int words_0[4];
+                            alignas(8) unsigned int words_0[4];
                             #pragma unroll
                             for (int _lp = 0; _lp < 4; _lp++) {
                                 __half2 _h2 = __float22half2_rn(make_float2(inv_row[_lp*2 + 0], inv_row[_lp*2+1 + 0]));
@@ -2565,13 +2565,13 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                         __syncwarp();
                         if (a_has_i != 0) {
                             int inv16_row = lane & 7;
-                            unsigned int d_frag[2];
-                            unsigned int c_frag[1];
-                            float dc_acc[4];
-                            unsigned int dc_f16[2];
-                            unsigned int a_frag[1];
-                            float out_acc[4];
-                            unsigned int out_f16[2];
+                            alignas(8) unsigned int d_frag[2];
+                            alignas(8) unsigned int c_frag[1];
+                            alignas(8) float dc_acc[4];
+                            alignas(8) unsigned int dc_f16[2];
+                            alignas(8) unsigned int a_frag[1];
+                            alignas(8) float out_acc[4];
+                            alignas(8) unsigned int out_f16[2];
                             asm volatile("ldmatrix.sync.aligned.m8n8.x1.shared.b16 {%0}, [%1];\n"
                                 : "=r"(d_frag[0])
                                 : "r"(a_tile_inv + (unsigned int)((a_warp * 16 + 8) / 8 * 1024 + (a_warp * 16 + 8 + inv16_row) * 16 + (a_warp * 16 + 8) % 8 * 2))
@@ -2773,13 +2773,13 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                             if (a_thread < 64) {
                                 int lane_row_0 = lane % 16;
                                 int blk = a_thread / 32 * 32;
-                                unsigned int d_frag_1[4];
-                                unsigned int c_frag_2[4];
-                                float dc_acc_3[8];
-                                unsigned int dc_f16_4[4];
-                                unsigned int a_frag_5[4];
-                                float out_acc_6[8];
-                                unsigned int out_f16_7[4];
+                                alignas(8) unsigned int d_frag_1[4];
+                                alignas(8) unsigned int c_frag_2[4];
+                                alignas(8) float dc_acc_3[8];
+                                alignas(8) unsigned int dc_f16_4[4];
+                                alignas(8) unsigned int a_frag_5[4];
+                                alignas(8) float out_acc_6[8];
+                                alignas(8) unsigned int out_f16_7[4];
                                 #pragma unroll
                                 for (int rep_1 = 0; rep_1 < 2; rep_1++) {
                                     asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];\n"
@@ -2942,7 +2942,7 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                         }
                         mbarrier_wait(alpha_full_addr + (g_cur_1) * 8, _phase_alpha_full_1);
                         mbarrier_wait(beta_full_addr + (g_cur_1) * 8, _phase_alpha_full_1);
-                        float cs16_1[16];
+                        alignas(8) float cs16_1[16];
                         #pragma unroll
                         for (int i_4 = 0; i_4 < 8; i_4++) {
                             #pragma unroll
@@ -2956,7 +2956,7 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                         float ctr1_1 = smem_gate[a_gb_1 + 192 + qrow1_1];
                         int rr0_1 = qrow0_1 * num_householder + num_householder - 1 - bp_roff_2;
                         int rr1_1 = qrow1_1 * num_householder + num_householder - 1 - bp_roff_2;
-                        float qmask_1[32];
+                        alignas(8) float qmask_1[32];
                         #pragma unroll
                         for (int j_7 = 0; j_7 < 32; j_7++) {
                             int col_1 = j_7 / 4 * 8 + a_quad * 2 + (j_7 & 1);
@@ -2974,12 +2974,12 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                         int stsm_col_1 = (lane & 16) / 2;
                         #pragma unroll
                         for (int rep_4 = 0; rep_4 < 4; rep_4++) {
-                            float scaled_1[8];
+                            alignas(8) float scaled_1[8];
                             #pragma unroll
                             for (int q_2 = 0; q_2 < 8; q_2++) {
                                 scaled_1[q_2] = acc_qk[rep_4 * 8 + q_2] * qmask_1[rep_4 * 8 + q_2];
                             }
-                            unsigned int words_2[4];
+                            alignas(8) unsigned int words_2[4];
                             #pragma unroll
                             for (int _lp = 0; _lp < 4; _lp++) {
                                 __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(scaled_1[_lp*2 + 0], scaled_1[_lp*2+1 + 0]));
@@ -3005,7 +3005,7 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                         int seed_col_1 = lane / 16 * 8;
                         #pragma unroll
                         for (int gn_6 = 0; gn_6 < 4; gn_6++) {
-                            float seed_1[8];
+                            alignas(8) float seed_1[8];
                             #pragma unroll
                             for (int q_3 = 0; q_3 < 8; q_3++) {
                                 int sj_1 = gn_6 * 8 + q_3;
@@ -3018,7 +3018,7 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                                 float sfac_1 = _exp2_25 * sbeta_1;
                                 seed_1[q_3] = ((srow_1 > scol_1) ? acc_kk[sj_1] * sfac_1 : 0.0f);
                             }
-                            unsigned int packed_1[4];
+                            alignas(8) unsigned int packed_1[4];
                             #pragma unroll
                             for (int _lp = 0; _lp < 4; _lp++) {
                                 __half2 _h2 = __float22half2_rn(make_float2(seed_1[_lp*2 + 0], seed_1[_lp*2+1 + 0]));
@@ -3034,8 +3034,8 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                             int diag_block_1 = (a_row_base + (lane & 15)) / 8;
                             int lane_in_diag_1 = lane & 7;
                             int diag_col_base_1 = diag_block_1 * 8;
-                            float inv_row_1[8];
-                            unsigned int words_3[4];
+                            alignas(8) float inv_row_1[8];
+                            alignas(8) unsigned int words_3[4];
                             asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                                 : "=r"(*reinterpret_cast<uint32_t*>(&words_3[0])), "=r"(*reinterpret_cast<uint32_t*>(&words_3[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&words_3[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&words_3[(0) + 3]))
                                 : "r"(a_tile_inv_1 + (unsigned int)(diag_col_base_1 / 8 * 1024 + (a_row_base + (lane & 15)) * 16 + diag_col_base_1 % 8 * 2)));
@@ -3074,7 +3074,7 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                                     inv_row_1[src_row_1] = row_scale_1;
                                 }
                             }
-                            unsigned int words_0_1[4];
+                            alignas(8) unsigned int words_0_1[4];
                             #pragma unroll
                             for (int _lp = 0; _lp < 4; _lp++) {
                                 __half2 _h2 = __float22half2_rn(make_float2(inv_row_1[_lp*2 + 0], inv_row_1[_lp*2+1 + 0]));
@@ -3088,13 +3088,13 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                         __syncwarp();
                         if (a_has_i_1 != 0) {
                             int inv16_row_1 = lane & 7;
-                            unsigned int d_frag_2[2];
-                            unsigned int c_frag_1[1];
-                            float dc_acc_1[4];
-                            unsigned int dc_f16_1[2];
-                            unsigned int a_frag_1[1];
-                            float out_acc_1[4];
-                            unsigned int out_f16_1[2];
+                            alignas(8) unsigned int d_frag_2[2];
+                            alignas(8) unsigned int c_frag_1[1];
+                            alignas(8) float dc_acc_1[4];
+                            alignas(8) unsigned int dc_f16_1[2];
+                            alignas(8) unsigned int a_frag_1[1];
+                            alignas(8) float out_acc_1[4];
+                            alignas(8) unsigned int out_f16_1[2];
                             asm volatile("ldmatrix.sync.aligned.m8n8.x1.shared.b16 {%0}, [%1];\n"
                                 : "=r"(d_frag_2[0])
                                 : "r"(a_tile_inv_1 + (unsigned int)((a_warp * 16 + 8) / 8 * 1024 + (a_warp * 16 + 8 + inv16_row_1) * 16 + (a_warp * 16 + 8) % 8 * 2))
@@ -3142,13 +3142,13 @@ kernel_cake_gdp_0de8fd0ee57885709a1c(const __grid_constant__ CUtensorMap Q, cons
                             if (a_thread < 64) {
                                 int lane_row_0_1 = lane % 16;
                                 int blk_1 = a_thread / 32 * 32;
-                                unsigned int d_frag_1_1[4];
-                                unsigned int c_frag_2_1[4];
-                                float dc_acc_3_1[8];
-                                unsigned int dc_f16_4_1[4];
-                                unsigned int a_frag_5_1[4];
-                                float out_acc_6_1[8];
-                                unsigned int out_f16_7_1[4];
+                                alignas(8) unsigned int d_frag_1_1[4];
+                                alignas(8) unsigned int c_frag_2_1[4];
+                                alignas(8) float dc_acc_3_1[8];
+                                alignas(8) unsigned int dc_f16_4_1[4];
+                                alignas(8) unsigned int a_frag_5_1[4];
+                                alignas(8) float out_acc_6_1[8];
+                                alignas(8) unsigned int out_f16_7_1[4];
                                 #pragma unroll
                                 for (int rep_5 = 0; rep_5 < 2; rep_5++) {
                                     asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];\n"

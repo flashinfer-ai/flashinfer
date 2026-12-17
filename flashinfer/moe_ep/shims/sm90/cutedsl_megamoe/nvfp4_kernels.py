@@ -28,6 +28,8 @@ from cutlass._mlir.dialects import llvm
 import cutlass.utils.hopper_helpers as sm90_utils
 
 from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.moe_hopper_fp8.kernel_mxfp4_fp8_glu_fc12_swapab import (
+    FC2_ROW_K256_TILE,
+    FC2_ROW_N32_K256_TILE,
     Sm90SwapABSwigluMxfp4Fp8Fc12Kernel,
 )
 from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.moe_nvfp4_swapab.fc1_fc2_fuse_sched import (
@@ -341,6 +343,21 @@ class Sm90SwapABSwigluNvfp4Fp8Fc12Kernel(Sm90SwapABSwigluMxfp4Fp8Fc12Kernel):
         num_ab_stage = self.nvfp4_smem_budget["num_ab_stage"]
         return 1, num_ab_stage, num_sched_stages
 
+    # FC2 row store (the MXFP4 kernel's epilogue and FC1 store stage)
+
+    def fc2_row_store_blocker(self):
+        """The MXFP4 allow-list; the K256 tiles only with the default FC1
+        schedule (no conversion overlap, lockstep scale slots)."""
+        why = super().fc2_row_store_blocker()
+        if (
+            why is None
+            and tuple(int(v) for v in self.mma_tiler_mnk)
+            in (FC2_ROW_K256_TILE, FC2_ROW_N32_K256_TILE)
+            and (self.nvfp4_fc1_k256_overlap or self._weight_sf_decoupled())
+        ):
+            return "unsupported NVFP4 FC1 K256 schedule on a K256 tile"
+        return why
+
     # ------------------------------------------------------------------
     # LDSM -> PRMT -> RS WGMMA consumer
     # ------------------------------------------------------------------
@@ -607,6 +624,9 @@ class Sm90SwapABSwigluNvfp4Fp8Fc12Kernel(Sm90SwapABSwigluMxfp4Fp8Fc12Kernel):
                 scale_plane=cutlass.Int32(0),
                 tidx=tidx,
             )
+            # Order the scale loads above before the async-proxy refill.
+            cute.arch.fence_proxy("async.shared", space="cta")
+            cute.arch.sync_warp()
             if cutlass.const_expr(not self._weight_sf_decoupled()):
                 weight_sf_pipeline.consumer_release(release_state)
             ab_pipeline.consumer_release(release_state)
@@ -632,6 +652,7 @@ class Sm90MegaMoESwapABNvfp4Fp8Kernel(
         *args,
         mxfp4_fc2_tail_n8=False,
         mxfp4_fc1_ready_mode="tile",
+        mxfp4_fc2_row_store=False,
         nvfp4_fc1_k256_overlap=False,
         nvfp4_conversion=NVFP4_DEFAULT_CONVERSION,
         **kwargs,
@@ -642,6 +663,51 @@ class Sm90MegaMoESwapABNvfp4Fp8Kernel(
             *args,
             mxfp4_fc2_tail_n8=mxfp4_fc2_tail_n8,
             mxfp4_fc1_ready_mode=mxfp4_fc1_ready_mode,
+            mxfp4_fc2_row_store=mxfp4_fc2_row_store,
+            **kwargs,
+        )
+        if not isinstance(nvfp4_fc1_k256_overlap, bool):
+            raise ValueError("nvfp4_fc1_k256_overlap must be a bool")
+        if nvfp4_fc1_k256_overlap and (
+            self.fp8_scale_mode != "mxfp4_hybrid"
+            or self.mma_tiler[2] != 256
+            or self.pingpong
+        ):
+            raise ValueError("NVFP4 FC1 overlap requires hybrid K256 without pingpong")
+        self.nvfp4_fc1_k256_overlap = nvfp4_fc1_k256_overlap
+        if self.fp8_scale_mode != "mxfp4_hybrid":
+            raise NotImplementedError("NVFP4 requires fp8_scale_mode='mxfp4_hybrid'")
+        self.nvfp4_conversion = nvfp4_conversion
+
+
+from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.moe_hopper_fp8.push_megamoe_kernel_fp8 import (  # noqa: E402
+    Sm90MegaMoESwapABMxfp4Fp8PushKernel,
+)
+
+
+class Sm90MegaMoESwapABNvfp4Fp8PushKernel(
+    Sm90MegaMoESwapABMxfp4Fp8PushKernel,
+    Sm90SwapABSwigluNvfp4Fp8Fc12Kernel,
+):
+    """Hopper SM90 packed NVFP4-weight x FP8-activation Swap-AB Push MegaMoE."""
+
+    def __init__(
+        self,
+        *args,
+        mxfp4_fc2_tail_n8: bool = False,
+        mxfp4_fc1_ready_mode: str = "tile",
+        mxfp4_fc2_row_store: bool = False,
+        nvfp4_fc1_k256_overlap: bool = False,
+        nvfp4_conversion: Nvfp4ConversionLayout = NVFP4_DEFAULT_CONVERSION,
+        **kwargs,
+    ) -> None:
+        if not isinstance(nvfp4_conversion, Nvfp4ConversionLayout):
+            raise ValueError("nvfp4_conversion must be an Nvfp4ConversionLayout")
+        super().__init__(
+            *args,
+            mxfp4_fc2_tail_n8=mxfp4_fc2_tail_n8,
+            mxfp4_fc1_ready_mode=mxfp4_fc1_ready_mode,
+            mxfp4_fc2_row_store=mxfp4_fc2_row_store,
             **kwargs,
         )
         if not isinstance(nvfp4_fc1_k256_overlap, bool):
