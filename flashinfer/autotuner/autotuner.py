@@ -3333,6 +3333,14 @@ class AutoTuner:
             and self._winner_cache_identity() is not None
         )
 
+    def _winner_cache_for(self, identity: tuple | None) -> dict:
+        if identity is None:
+            return self.profiling_cache
+        part = self._winner_partitions.get(identity)
+        if part is None:
+            part = self._winner_partitions[identity] = _WinnerSourceDict()
+        return part
+
     def _winner_cache(self) -> dict:
         """In-memory winner-cache partition for the active MEASUREMENT identity.
 
@@ -3354,13 +3362,7 @@ class AutoTuner:
         in legacy memory — and switching ``cache_root`` repopulates instead
         of silently reusing the old root's winners.
         """
-        key = self._winner_cache_identity()
-        if key is None:
-            return self.profiling_cache
-        part = self._winner_partitions.get(key)
-        if part is None:
-            part = self._winner_partitions[key] = _WinnerSourceDict()
-        return part
+        return self._winner_cache_for(self._winner_cache_identity())
 
     def _winner_cache_identity(self) -> tuple | None:
         store = self._active_managed_store
@@ -3370,12 +3372,18 @@ class AutoTuner:
         fields = tuple(sorted(policy.manifest_fields().items())) if policy else ()
         return ("__policy__", *fields) if fields else None
 
-    def _ranked_cache(self) -> dict:
-        """Shortlists share the winner's store/policy ownership."""
-        identity = self._winner_cache_identity()
+    def _capture_cache_target(self) -> tuple[tuple | None, Any]:
+        """Capture active cache partition identity and managed store for deferred commits."""
+        return self._winner_cache_identity(), self._active_managed_store
+
+    def _ranked_cache_for(self, identity: tuple | None) -> dict:
         if identity is None:
             return self._ranked_tactics_cache
         return self._ranked_tactics_partitions.setdefault(identity, {})
+
+    def _ranked_cache(self) -> dict:
+        """Shortlists share the winner's store/policy ownership."""
+        return self._ranked_cache_for(self._winner_cache_identity())
 
     def _get_skip_ops_stack(self) -> list[frozenset[str]]:
         """Return the per-thread skip_ops stack, creating it on first access."""
@@ -4529,8 +4537,66 @@ class AutoTuner:
             discovery_stage_commits: list[Callable[[], None]] | None = (
                 [] if own_stage_commits else enclosing_stage_commits
             )
+            stage_cache_target = self._capture_cache_target()
             deferred_winners: dict[ProfilingCacheKey, tuple[int, Any]] = {}
             deferred_discarded: set[ProfilingCacheKey] = set()
+
+            def _retire_on_distributed_oom(
+                profile: OptimizationProfile,
+                *,
+                include_current: bool,
+                profile_inputs: list[Any] | None = None,
+                precomputed_keys: Sequence[ProfilingCacheKey] | None = None,
+            ) -> None:
+                if _tune_process_group is None:
+                    return
+                if own_stage_commits and discovery_stage_commits:
+                    for commit in discovery_stage_commits:
+                        commit()
+                    discovery_stage_commits.clear()
+                    deferred_winners.clear()
+                    deferred_discarded.clear()
+                if not include_current:
+                    return
+                if enclosing_stage_commits is not None:
+                    keys = (
+                        precomputed_keys
+                        if precomputed_keys is not None
+                        else self._profile_cache_keys(
+                            custom_op,
+                            runners,
+                            profile.get_opt_shapes(),
+                            tuning_config,
+                            inputs,
+                            profile_inputs=profile_inputs,
+                        )
+                    )
+                    enclosing_stage_commits.append(
+                        functools.partial(
+                            self._discard_profile_cache,
+                            custom_op,
+                            runners,
+                            profile.get_opt_shapes(),
+                            tuning_config,
+                            None,
+                            precomputed_keys=keys,
+                            cache_target=stage_cache_target,
+                        )
+                    )
+                else:
+                    self._discard_profile_cache(
+                        custom_op,
+                        runners,
+                        profile.get_opt_shapes(),
+                        tuning_config,
+                        None if precomputed_keys is not None else inputs,
+                        profile_inputs=(
+                            None if precomputed_keys is not None else profile_inputs
+                        ),
+                        precomputed_keys=precomputed_keys,
+                        cache_target=stage_cache_target,
+                    )
+
             pbar = None
             runner_id = None
             tactic = None
@@ -4626,17 +4692,7 @@ class AutoTuner:
                             phase=("inputs", custom_op, _step),
                             error=input_error,
                         ):
-                            if (
-                                _tune_process_group is not None
-                                and enclosing_stage_commits is None
-                            ):
-                                self._discard_profile_cache(
-                                    custom_op,
-                                    runners,
-                                    p.get_opt_shapes(),
-                                    tuning_config,
-                                    inputs,
-                                )
+                            _retire_on_distributed_oom(p, include_current=True)
                             tensors = None
                             prepared_input_batches = None
                             torch.cuda.empty_cache()
@@ -4729,18 +4785,9 @@ class AutoTuner:
                                 identity_runner=(r, tensors),
                                 selection_kind="candidates",
                             ):
-                                if (
-                                    _tune_process_group is not None
-                                    and discovery_stage_commits is None
-                                ):
-                                    self._discard_profile_cache(
-                                        custom_op,
-                                        runners,
-                                        p.get_opt_shapes(),
-                                        tuning_config,
-                                        inputs,
-                                        profile_inputs=tensors,
-                                    )
+                                _retire_on_distributed_oom(
+                                    p, include_current=True, profile_inputs=tensors
+                                )
                                 tensors = None
                                 prepared_input_batches = None
                                 torch.cuda.empty_cache()
@@ -4817,6 +4864,11 @@ class AutoTuner:
                                 identity_runner=(r, tensors),
                                 selection_kind="candidates",
                             ):
+                                _retire_on_distributed_oom(
+                                    p,
+                                    include_current=discovery_stage_commits is not None,
+                                    precomputed_keys=step_discard_keys,
+                                )
                                 tensors = None
                                 prepared_input_batches = None
                                 torch.cuda.empty_cache()
@@ -4858,6 +4910,11 @@ class AutoTuner:
                                 phase=("runner_prepared", custom_op, _step, r_id),
                                 error=runner_error,
                             ):
+                                _retire_on_distributed_oom(
+                                    p,
+                                    include_current=discovery_stage_commits is not None,
+                                    precomputed_keys=step_discard_keys,
+                                )
                                 tensors = None
                                 prepared_input_batches = None
                                 torch.cuda.empty_cache()
@@ -5037,6 +5094,7 @@ class AutoTuner:
                                             tuning_config,
                                             None,
                                             precomputed_keys=step_discard_keys,
+                                            cache_target=stage_cache_target,
                                         )
                                     )
                                 # Leave the comparison eligible for a later retry.
@@ -5082,6 +5140,7 @@ class AutoTuner:
                                         None,
                                         precomputed_keys=combined_keys,
                                         republish_key=cache_key.file_key,
+                                        cache_target=stage_cache_target,
                                     )
                                 )
                                 discovery_stage_commits.append(
@@ -5094,6 +5153,7 @@ class AutoTuner:
                                         selection_rec,
                                         profiling_candidates=profiling_candidates,
                                         profiling_policy=stage_policy,
+                                        cache_target=stage_cache_target,
                                     )
                                 )
                                 if _tune_process_group is None:
@@ -5113,6 +5173,7 @@ class AutoTuner:
                                             tuning_config,
                                             None,
                                             precomputed_keys=clear_keys,
+                                            cache_target=stage_cache_target,
                                         )
                                     )
                                 deferred_winners[cache_key] = (runner_id, tactic)
@@ -5164,6 +5225,7 @@ class AutoTuner:
                                     tuning_config,
                                     None,
                                     precomputed_keys=step_discard_keys,
+                                    cache_target=stage_cache_target,
                                 )
                             )
 
@@ -5325,6 +5387,7 @@ class AutoTuner:
                                 None,
                                 precomputed_keys=final_discard_keys,
                                 record_group_rejection=True,
+                                cache_target=stage_cache_target,
                             )
                         )
                     else:
@@ -5350,6 +5413,7 @@ class AutoTuner:
                             tuning_config,
                             None,
                             precomputed_keys=final_clear_keys,
+                            cache_target=stage_cache_target,
                         )
                     )
                 else:
@@ -5395,8 +5459,12 @@ class AutoTuner:
         inputs,
         *,
         precomputed_keys: Sequence[ProfilingCacheKey] | None = None,
+        cache_target: tuple[tuple | None, Any] | None = None,
     ) -> None:
-        rejected = self._rejected_file_keys.get(self._winner_cache_identity())
+        identity = (
+            self._winner_cache_identity() if cache_target is None else cache_target[0]
+        )
+        rejected = self._rejected_file_keys.get(identity)
         if not rejected:
             return
         if precomputed_keys is not None:
@@ -5438,6 +5506,7 @@ class AutoTuner:
         precomputed_keys: Sequence[ProfilingCacheKey] | None = None,
         republish_key: str | None = None,
         record_group_rejection: bool = False,
+        cache_target: tuple[tuple | None, Any] | None = None,
     ) -> None:
         """Retire old winners and shortlists within the active identity.
 
@@ -5450,10 +5519,11 @@ class AutoTuner:
         process may have published since. A successful retune overwrites it
         through publish.
         """
-        winners = self._winner_cache()
-        ranked = self._ranked_cache()
-        identity = self._winner_cache_identity()
-        store = self._active_managed_store
+        identity, store = (
+            self._capture_cache_target() if cache_target is None else cache_target
+        )
+        winners = self._winner_cache_for(identity)
+        ranked = self._ranked_cache_for(identity)
         keep = self._keep_listed_record(custom_op) if store is not None else None
         rejected_file_keys: set[str] = set()
         # Older runners may include exact dimensions in their extras.
@@ -5608,6 +5678,7 @@ class AutoTuner:
         *,
         profiling_candidates: _ProfilingCandidates | None = None,
         profiling_policy: tuple[tuple[str, str], ...] | None = None,
+        cache_target: tuple[tuple | None, Any] | None = None,
     ) -> None:
         """Publish a winner and its provenance through one ownership path."""
         policy = (
@@ -5615,8 +5686,10 @@ class AutoTuner:
             if profiling_policy is None
             else profiling_policy
         )
-        identity = self._winner_cache_identity()
-        self._winner_cache()[key] = (tactic, profile)
+        identity, store = (
+            self._capture_cache_target() if cache_target is None else cache_target
+        )
+        self._winner_cache_for(identity)[key] = (tactic, profile)
         self._profiling_cache_policies[(identity, key)] = policy
         rejected = self._rejected_file_keys.get(identity)
         if rejected is not None:
@@ -5630,7 +5703,6 @@ class AutoTuner:
         self._profiling_cache_selections[(identity, key)] = selection
         self._dirty = True
         self._dirty_seq += 1
-        store = self._active_managed_store
         if store is not None:
             store.publish(
                 key.file_key,
@@ -5718,6 +5790,7 @@ class AutoTuner:
             tactic_key = None
             cache_key: ProfilingCacheKey | None = None
             override_hit: tuple[int, str, Any, str] | None = None
+            override_plan: tuple[str, Any] | None = None
             try:
                 input_shapes = tuple(self._get_input_sizes(inputs))
                 profiles = self._generate_optimization_profiles(tuning_config, inputs)
@@ -5775,6 +5848,11 @@ class AutoTuner:
                                 f"'{outer_op}'. Pin the outer op '{outer_op}' "
                                 f"with its compound tactic instead."
                             )
+                        if _tune_process_group is not None:
+                            override_plan = (
+                                override_hit[1],
+                                runner.get_tactic_identity(inputs, override_hit[2]),
+                            )
 
             except (_TuningGroupError, _StickyCudaError):
                 raise
@@ -5785,22 +5863,15 @@ class AutoTuner:
 
             _check_tuning_group_phase(
                 ("ranking_profile", custom_op),
-                (
-                    self._profiling_policy(tuning_config),
-                    (
-                        override_hit[1],
-                        runner.get_tactic_identity(inputs, override_hit[2]),
-                    )
-                    if override_hit is not None
-                    else None,
-                ),
+                (self._profiling_policy(tuning_config), override_plan),
                 plan_error,
             )
             assert cache_key is not None
             # A shortlist is reused only for the same measurement policy and
             # the same declared tactic pool (see get_tactic_cache_key).
             shortlist_identity = (self._profiling_policy(tuning_config), tactic_key)
-            ranked_cache = self._ranked_cache()
+            stage_cache_target = self._capture_cache_target()
+            ranked_cache = self._ranked_cache_for(stage_cache_target[0])
             if override_hit is not None:
                 local_hit = True
                 hit_shortlist: tuple[Any, ...] = (override_hit[2],)
@@ -5912,6 +5983,14 @@ class AutoTuner:
                 identity_runner=(runner, tensors),
                 selection_kind="candidates",
             ):
+                if (
+                    _tune_process_group is not None
+                    and own_stage_commits
+                    and discovery_stage_commits
+                ):
+                    for commit in discovery_stage_commits:
+                        commit()
+                    discovery_stage_commits.clear()
                 ranked_cache.pop(cache_key, None)
                 if _tune_process_group is not None:
                     self._discard_profile_cache(
@@ -5921,6 +6000,7 @@ class AutoTuner:
                         tuning_config,
                         inputs,
                         profile_inputs=tensors,
+                        cache_target=stage_cache_target,
                     )
                 tensors = None
                 raise MemoryError("OOM during tactic-ranking candidate preparation")
@@ -5980,6 +6060,18 @@ class AutoTuner:
                 phase=("ranking_prepared", custom_op),
                 error=runner_error,
             ):
+                if enclosing_stage_commits is not None:
+                    ranked_cache.pop(stage_retire_key, None)
+                    if _tune_process_group is not None:
+                        self._discard_profile_cache(
+                            custom_op,
+                            runners,
+                            profile.get_opt_shapes(),
+                            tuning_config,
+                            None,
+                            precomputed_keys=stage_discard_keys,
+                            cache_target=stage_cache_target,
+                        )
                 tensors = None
                 raise MemoryError("OOM during tactic-ranking runner preparation")
 
@@ -5998,6 +6090,7 @@ class AutoTuner:
                                 tuning_config,
                                 None,
                                 precomputed_keys=stage_discard_keys,
+                                cache_target=stage_cache_target,
                             )
                         )
                 return [-1]
@@ -6036,6 +6129,7 @@ class AutoTuner:
                                 tuning_config,
                                 None,
                                 precomputed_keys=stage_discard_keys,
+                                cache_target=stage_cache_target,
                             )
                         )
                 return [-1]
@@ -6086,6 +6180,7 @@ class AutoTuner:
                         None,
                         precomputed_keys=combined_keys,
                         republish_key=cache_key.file_key,
+                        cache_target=stage_cache_target,
                     )
                 )
                 enclosing_stage_commits.append(
@@ -6098,6 +6193,7 @@ class AutoTuner:
                         selection_rec,
                         profiling_candidates=profiling_candidates,
                         profiling_policy=stage_policy,
+                        cache_target=stage_cache_target,
                     )
                 )
                 enclosing_stage_commits.append(

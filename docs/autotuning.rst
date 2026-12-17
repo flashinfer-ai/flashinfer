@@ -121,21 +121,25 @@ Candidate Budget (``max_candidates``)
 Runners that implement :meth:`TunableRunner.rank_tactics_heuristic` (including
 the cuDNN BF16/FP8 GEMM runners, whose vendor APIs return candidates
 best-first; cuBLAS/cuBLASLt keep their full small heuristic list) honor the
-per-``(shape, bucket)`` candidate budget. By
-default, ``FLASHINFER_AUTOTUNE_MAX_CANDIDATES`` caps profiling at ``16``
-candidates per call (split evenly across runners, preserving fallback ``-1``
-when valid). Pass ``max_candidates`` to ``autotune()`` to override the budget
-for a specific tuning region, or ``max_candidates=0`` to remove the candidate
-cap (note that exhaustive MoE search also requires
+per-``(shape, bucket)`` candidate budget. By default,
+``FLASHINFER_AUTOTUNE_MAX_CANDIDATES`` sets a target budget of ``16``
+candidates per call distributed across nonempty runners: each runner that opts
+into heuristic ranking profiles up to ``ceil(max_candidates / active_runners)``
+tactics, plus fallback ``-1`` when valid (so total profiled tactics can exceed
+``max_candidates`` due to rounding, fallback inclusion, or unranked runners
+that profile their full lists). Pass ``max_candidates`` to ``autotune()`` to
+override the budget for a specific tuning region, or ``max_candidates=0`` to
+remove the candidate budget (note that exhaustive MoE search also requires
 ``moe_search_strategy="exhaustive"``):
 
 .. code-block:: python
 
-    # Fast startup warmup: profile at most 8 candidates per (shape, bucket)
+    # Fast startup warmup: target 8 candidates per (shape, bucket) across
+    # nonempty runners (ceil(8 / active_runners) per ranked runner, plus -1)
     with flashinfer.autotune(True, max_candidates=8):
         model(inputs)
 
-    # Remove the candidate cap (retunes shortlisted cache entries; add
+    # Remove the candidate budget (retunes shortlisted cache entries; add
     # moe_search_strategy="exhaustive" for exhaustive MoE search)
     with flashinfer.autotune(True, max_candidates=0):
         model(inputs)

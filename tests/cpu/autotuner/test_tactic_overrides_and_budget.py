@@ -1084,6 +1084,221 @@ def test_deferred_stage_commit_preserves_stage_time_policy(tuner_env):
     assert len(profiled) == 3
 
 
+def test_deferred_stage_commits_preserve_stage_cache_identity(
+    tuner_env, monkeypatch, tmp_path
+):
+    """Deferred child commits must write to the child's cache partition/store,
+    never leaking persistent_cache=False or scoped-store winners into an ambient store.
+    """
+    from flashinfer.autotune_cache import autotune_v2, autotune_v2_reload
+
+    tuner, _ = tuner_env
+    monkeypatch.setattr(
+        AutoTuner,
+        "_profile_single_kernel",
+        lambda self, r, inputs, tactic, cfg, **kw: (
+            1.0 if tactic in (0, (0, 0)) else 2.0
+        ),
+    )
+
+    inner = _RankedRunner([0, 1])
+    cfg = TuningConfig(use_cold_l2_cache=False)
+    inp = [torch.zeros(4, 8)]
+    ambient_root = tmp_path / "ambient_store"
+    scoped_root = tmp_path / "scoped_store"
+
+    # Attach an ambient managed store (cache_scope="process").
+    with autotune_v2(mode="replay", cache_root=str(ambient_root)):
+        pass
+    assert tuner._managed_cache is not None
+
+    class _MixedScopeCompoundRunner(TunableRunner):
+        def get_valid_tactics(self, inputs, profile):
+            with autotune_v2(persistent_cache=False):
+                ranked = tuner.rank_tactics("child_mem_rank", [inner], cfg, inputs, k=2)
+                _, chosen = tuner.choose_one("child_mem_choose", [inner], cfg, inputs)
+            with autotune_v2(cache_root=str(scoped_root), cache_scope="context"):
+                tuner.choose_one("child_scoped_choose", [inner], cfg, inputs)
+            return [(t, chosen) for t in ranked]
+
+        def forward(self, inputs, tactic=-1, **kwargs):
+            return inputs[0]
+
+    parent = _MixedScopeCompoundRunner()
+    unrelated_pin = {
+        "overrides": [{"op": "other_op", "runner": "_RankedRunner", "tactic": 1}]
+    }
+    # Outer v1 autotune() activates staging while the ambient store is active.
+    with autotune(True, tactic_overrides=unrelated_pin):
+        assert tuner.choose_one("outer_ambient_op", [parent], cfg, inp) == (
+            parent,
+            (0, 0),
+        )
+
+    # The memory-only children must live in the memory-only partition, NOT the
+    # ambient store, and the scoped child must live only in scoped_root.
+    with autotune_v2(mode="replay", persistent_cache=False):
+        assert tuner.choose_one("child_mem_rank", [inner], cfg, inp) == (inner, 0)
+        assert tuner.choose_one("child_mem_choose", [inner], cfg, inp) == (inner, 0)
+
+    autotune_v2_reload()
+    with autotune_v2(mode="replay", cache_root=str(ambient_root)):
+        assert tuner.choose_one("outer_ambient_op", [parent], cfg, inp) == (
+            parent,
+            (0, 0),
+        )
+        assert tuner.choose_one("child_mem_rank", [inner], cfg, inp) == (inner, -1)
+        assert tuner.choose_one("child_mem_choose", [inner], cfg, inp) == (inner, -1)
+        assert tuner.choose_one("child_scoped_choose", [inner], cfg, inp) == (inner, -1)
+
+    with autotune_v2(mode="replay", cache_root=str(scoped_root), cache_scope="context"):
+        assert tuner.choose_one("child_scoped_choose", [inner], cfg, inp) == (inner, 0)
+
+
+class _DistOomRunner(TunableRunner):
+    def __init__(self, oom_stage: str | None = None):
+        self.oom_stage = oom_stage
+
+    def get_valid_tactics(self, inputs, profile):
+        if self.oom_stage == "candidates":
+            raise MemoryError("simulated candidate OOM")
+        return [0, 1, 2]
+
+    def rank_tactics_heuristic(self, inputs, profile, tactics):
+        if self.oom_stage == "budget":
+            raise MemoryError("simulated budget OOM")
+        return tactics
+
+    def forward(self, inputs, tactic=-1, do_preparation=False, **kwargs):
+        if do_preparation and self.oom_stage == "prepare":
+            raise MemoryError("simulated runner preparation OOM")
+        return inputs[0]
+
+
+class _DistFailingIdentityRunner(TunableRunner):
+    def __init__(self, fail_identity: bool = False):
+        self._fail_identity = fail_identity
+
+    def get_valid_tactics(self, inputs, profile):
+        return [0, 1]
+
+    def get_tactic_identity(self, inputs, tactic):
+        if self._fail_identity:
+            raise RuntimeError("simulated identity lookup failure")
+        return tactic
+
+    def forward(self, inputs, tactic=-1, **kwargs):
+        return inputs[0]
+
+
+def _dist_oom_retire_and_identity_error_worker(
+    rank: int, world: int, init_method: str, root_str: str
+):
+    import datetime
+    import os
+    from pathlib import Path
+    import torch.distributed as dist
+
+    from flashinfer.autotune_cache import autotune_v2, autotune_v2_reload
+    from flashinfer.autotuner import set_autotune_process_group
+    from flashinfer.autotuner.autotuner import _TuningGroupError
+
+    os.environ["FLASHINFER_AUTOTUNER_LOAD_FROM_FILE"] = "0"
+    root = Path(root_str)
+    torch.cuda.is_current_stream_capturing = lambda: False
+
+    def profile(self, runner, inputs, tactic, tuning_config, **kwargs):
+        # Seed divergent winners per rank when tuning locally without a group.
+        preferred = 0 if rank == 0 else 1
+        return 1.0 if tactic == preferred else 2.0
+
+    AutoTuner._profile_single_kernel = profile
+    dist.init_process_group(
+        "gloo",
+        init_method=init_method,
+        rank=rank,
+        world_size=world,
+        timeout=datetime.timedelta(seconds=30),
+    )
+    try:
+        tuner = AutoTuner.get()
+        tuner.clear_cache()
+        cfg = TuningConfig(use_cold_l2_cache=False)
+        inp = [torch.zeros(4, 8)]
+        rank_cache = root / f"rank{rank}_cache"
+        oom_cases = [
+            ("oom_cand_op", "candidates"),
+            ("oom_budget_op", "budget"),
+            ("oom_prep_op", "prepare"),
+        ]
+
+        # 1. Seed each rank's separate managed store with a different cached winner.
+        seed_runner = _DistOomRunner(oom_stage=None)
+        with autotune_v2(cache_root=rank_cache, max_candidates=2):
+            for op_name, _ in oom_cases:
+                assert tuner.choose_one(op_name, [seed_runner], cfg, inp) == (
+                    seed_runner,
+                    0 if rank == 0 else 1,
+                )
+        dist.barrier()
+
+        # 2. Enter distributed tuning with an unrelated override (activating
+        #    stage commits) and trigger rank-1 MemoryError in each prep phase.
+        set_autotune_process_group(dist.group.WORLD)
+        unrelated_pin = {
+            "overrides": [
+                {"op": "unrelated_op", "runner": "_DistOomRunner", "tactic": 0}
+            ]
+        }
+        for op_name, stage in oom_cases:
+            runner = _DistOomRunner(oom_stage=stage if rank == 1 else None)
+            with autotune_v2(
+                cache_root=rank_cache, max_candidates=2, tactic_overrides=unrelated_pin
+            ):
+                assert tuner.choose_one(op_name, [runner], cfg, inp) == (runner, -1)
+
+        # 3. After clearing the group and reloading stores, the group-rejected
+        #    winners must stay retired and never replay.
+        dist.barrier()
+        set_autotune_process_group(None)
+        autotune_v2_reload()
+        replay_runner = _DistOomRunner(oom_stage=None)
+        with autotune_v2(mode="replay", cache_root=rank_cache):
+            for op_name, _ in oom_cases:
+                assert tuner.choose_one(op_name, [replay_runner], cfg, inp) == (
+                    replay_runner,
+                    -1,
+                )
+
+        # 4. In rank_tactics, a rank-local get_tactic_identity failure on an
+        #    override must report via plan_error so peers fail cleanly instead of hanging.
+        dist.barrier()
+        set_autotune_process_group(dist.group.WORLD)
+        id_runner = _DistFailingIdentityRunner(fail_identity=(rank == 1))
+        id_override = {
+            "overrides": [
+                {
+                    "op": "dist_bad_id_rank_op",
+                    "runner": "_DistFailingIdentityRunner",
+                    "tactic": 1,
+                }
+            ]
+        }
+        failed = False
+        try:
+            with autotune_v2(cache_root=rank_cache, tactic_overrides=id_override):
+                tuner.rank_tactics("dist_bad_id_rank_op", [id_runner], cfg, inp, k=2)
+        except _TuningGroupError:
+            failed = True
+        assert failed, (
+            f"rank {rank}: expected _TuningGroupError on override identity failure"
+        )
+        dist.barrier()
+    finally:
+        set_autotune_process_group(None)
+        dist.destroy_process_group()
+
+
 class _DistSimpleRunner(TunableRunner):
     def get_valid_tactics(self, inputs, profile):
         return [0, 1]
@@ -1452,6 +1667,17 @@ def test_distributed_rejected_stage_pin_preserves_shared_winner(tmp_path):
     with file_rendezvous() as init_method:
         run_processes(
             _dist_compound_stage_pin_worker,
+            [(rank, 2, init_method, str(tmp_path)) for rank in range(2)],
+            timeout=120,
+        )
+
+
+def test_distributed_oom_retirement_and_rank_override_identity_error(tmp_path):
+    from tests.comm.test_helpers.distributed import file_rendezvous, run_processes
+
+    with file_rendezvous() as init_method:
+        run_processes(
+            _dist_oom_retire_and_identity_error_worker,
             [(rank, 2, init_method, str(tmp_path)) for rank in range(2)],
             timeout=120,
         )
