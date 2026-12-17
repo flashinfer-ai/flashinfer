@@ -19,6 +19,7 @@ import functools
 import json
 import logging
 import math
+import numbers
 import os
 from types import SimpleNamespace
 from typing import (
@@ -226,6 +227,58 @@ def _split_scale_param(scale):
         return scale, 1.0
     else:
         return None, float(scale)
+
+
+_Scale = Optional[Union[float, int, torch.Tensor]]
+
+
+def _normalize_fa3_fp8_scale(
+    scale: Union[_Scale, numbers.Real],
+    num_heads: int,
+    device: torch.device,
+    name: str,
+    *,
+    writes: Tuple[Optional[torch.Tensor], ...] = (),
+) -> Tuple[Optional[torch.Tensor], float]:
+    """Convert tensor scales to contiguous FP32 on the query device.
+
+    Expand singleton tensors without reading their value in Python. Inference only;
+    gradients through attention or calibration scales are unsupported.
+    """
+    if num_heads <= 0:
+        raise ValueError(f"{name} requires a positive head count")
+    if scale is None:
+        return None, 1.0
+    if isinstance(scale, bool):
+        raise TypeError(f"{name} must be a real scale, not bool")
+    if isinstance(scale, numbers.Real):
+        val = float(scale)
+        if name in ("q_scale", "k_scale") and (not math.isfinite(val) or val <= 0.0):
+            raise ValueError(f"{name} must be finite and positive, got {val}")
+        if not math.isfinite(val):
+            raise ValueError(f"{name} must be finite, got {val}")
+        return None, val
+    if not isinstance(scale, torch.Tensor):
+        raise TypeError(f"{name} must be None, a real number or a tensor")
+    if scale.dtype == torch.bool:
+        raise TypeError(f"{name} must not be a bool tensor")
+    if scale.layout != torch.strided or scale.is_complex() or scale.is_quantized:
+        raise TypeError(f"{name} must be a dense real tensor")
+    if scale.numel() != 1 and scale.shape != (num_heads,):
+        raise ValueError(f"{name} needs one value or a vector of length {num_heads}")
+    t = scale.resolve_neg().to(device=device, dtype=torch.float32)
+    t = t.reshape(-1).expand(num_heads).contiguous()
+    lo = t.data_ptr()
+    hi = lo + t.numel() * t.element_size()
+    for w in writes:
+        if w is None or w.device != t.device or w.numel() == 0:
+            continue
+        storage = w.untyped_storage()
+        start = storage.data_ptr()
+        if lo < start + storage.nbytes() and start < hi:
+            t = t.clone()
+            break
+    return t, 1.0
 
 
 @functools.cache
@@ -658,12 +711,12 @@ def get_batch_prefill_module(backend, *args):
         token_pos_in_items_len: int,
         maybe_k_cache_sf: Optional[torch.Tensor] = None,
         maybe_v_cache_sf: Optional[torch.Tensor] = None,
-        scale_q: Optional[torch.Tensor] = None,
-        scale_k: Optional[torch.Tensor] = None,
-        scale_v: Optional[torch.Tensor] = None,
+        scale_q: _Scale = None,
+        scale_k: _Scale = None,
+        scale_v: _Scale = None,
     ) -> None:
-        # Check if FP8 by presence of scale tensors
-        is_fp8 = scale_q is not None
+        # Match paged_run: dispatch FA3 FP8 strictly by query dtype (not scale_q presence)
+        is_fp8 = backend == "fa3" and is_float8(q)
 
         if backend == "fa2":
             ragged_run_func(
@@ -697,9 +750,40 @@ def get_batch_prefill_module(backend, *args):
             )
         elif is_fp8:
             # FA3 FP8: scale_q, scale_k, scale_v, sm_scale, scale_q_scalar, scale_k_scalar, scale_v_scalar
-            scale_q_tensor, scale_q_scalar = _split_scale_param(scale_q)
-            scale_k_tensor, scale_k_scalar = _split_scale_param(scale_k)
-            scale_v_tensor, scale_v_scalar = _split_scale_param(scale_v)
+            if maybe_k_cache_sf is not None or maybe_v_cache_sf is not None:
+                raise ValueError(
+                    "FA3 full-FP8 ragged prefill does not support kv_cache_sf"
+                )
+            if layout not in (TensorLayout.NHD.value, TensorLayout.HND.value):
+                raise ValueError("Invalid KV layout")
+            if layout == TensorLayout.HND.value:
+                raise NotImplementedError("FA3 FP8 ragged prefill requires NHD")
+            if q.ndim != 3 or k.ndim != 3 or v.ndim != 3:
+                raise ValueError(
+                    f"Expected 3D Q/K/V tensors for FA3 FP8 ragged prefill, got shapes "
+                    f"{tuple(q.shape)}, {tuple(k.shape)}, {tuple(v.shape)}"
+                )
+            num_qo_heads = q.shape[1]
+            num_kv_heads = k.shape[1]
+            if (
+                num_qo_heads <= 0
+                or num_kv_heads <= 0
+                or num_qo_heads % num_kv_heads != 0
+            ):
+                raise ValueError(
+                    f"Invalid head counts for FA3 FP8 ragged prefill: "
+                    f"num_qo_heads={num_qo_heads}, num_kv_heads={num_kv_heads}"
+                )
+            writes = (o, maybe_lse, float_workspace_buffer, int_workspace_buffer)
+            scale_q_tensor, scale_q_scalar = _normalize_fa3_fp8_scale(
+                scale_q, num_qo_heads, q.device, "q_scale", writes=writes
+            )
+            scale_k_tensor, scale_k_scalar = _normalize_fa3_fp8_scale(
+                scale_k, num_kv_heads, q.device, "k_scale", writes=writes
+            )
+            scale_v_tensor, scale_v_scalar = _normalize_fa3_fp8_scale(
+                scale_v, num_kv_heads, q.device, "v_scale", writes=writes
+            )
             ragged_run_func(
                 float_workspace_buffer,
                 int_workspace_buffer,
@@ -783,6 +867,9 @@ def get_batch_prefill_module(backend, *args):
         token_pos_in_items_len: int,
         maybe_k_cache_sf: Optional[torch.Tensor] = None,
         maybe_v_cache_sf: Optional[torch.Tensor] = None,
+        scale_q: _Scale = None,
+        scale_k: _Scale = None,
+        scale_v: _Scale = None,
     ) -> None:
         pass
 
@@ -9574,6 +9661,10 @@ class BatchPrefillWithRaggedKVCacheWrapper:
         k: torch.Tensor,
         v: torch.Tensor,
         *args,
+        q_scale: _Scale = None,
+        k_scale: _Scale = None,
+        v_scale: _Scale = None,
+        o_scale: Optional[float] = None,
         out: Optional[torch.Tensor] = None,
         lse: Optional[torch.Tensor] = None,
         return_lse: Literal[False] = False,
@@ -9592,6 +9683,10 @@ class BatchPrefillWithRaggedKVCacheWrapper:
         k: torch.Tensor,
         v: torch.Tensor,
         *args,
+        q_scale: _Scale = None,
+        k_scale: _Scale = None,
+        v_scale: _Scale = None,
+        o_scale: Optional[float] = None,
         out: Optional[torch.Tensor] = None,
         lse: Optional[torch.Tensor] = None,
         return_lse: Literal[True] = True,
@@ -9610,9 +9705,9 @@ class BatchPrefillWithRaggedKVCacheWrapper:
         k: torch.Tensor,
         v: torch.Tensor,
         *args,
-        q_scale: Optional[float] = None,
-        k_scale: Optional[float] = None,
-        v_scale: Optional[float] = None,
+        q_scale: _Scale = None,
+        k_scale: _Scale = None,
+        v_scale: _Scale = None,
         o_scale: Optional[float] = None,
         out: Optional[torch.Tensor] = None,
         lse: Optional[torch.Tensor] = None,
@@ -9642,12 +9737,15 @@ class BatchPrefillWithRaggedKVCacheWrapper:
             The value tensor, shape: ``[kv_indptr[-1], num_kv_heads, head_dim_vo]``
         *args
             Additional arguments for the custom kernel.
-        q_scale: Optional[float]
+        q_scale: Optional[Union[float, int, torch.Tensor]]
             The calibration scale of fp8 query, if not provided, will be set to ``1.0``.
-        k_scale: Optional[float]
+            For full-FP8 FA3, Q uses one value per query head and a single value broadcasts.
+        k_scale: Optional[Union[float, int, torch.Tensor]]
             The calibration scale of fp8 or nvfp4 key, if not provided, will be set to ``1.0``.
-        v_scale: Optional[float]
+            For full-FP8 FA3, K uses one value per KV head and a single value broadcasts.
+        v_scale: Optional[Union[float, int, torch.Tensor]]
             The calibration scale of fp8 or nvfp4 value, if not provided, will be set to ``1.0``.
+            For full-FP8 FA3, V uses one value per KV head and a single value broadcasts.
         o_scale: Optional[float]
             The calibration scale of output, if not provided, will be set to ``1.0``.
         out : Optional[torch.Tensor]
@@ -9753,6 +9851,13 @@ class BatchPrefillWithRaggedKVCacheWrapper:
             logits_soft_cap = 0.0
         if sm_scale is None:
             sm_scale = 1.0 / math.sqrt(q.size(-1))
+        if (
+            self._backend == "fa3"
+            and self._jit_module is None
+            and is_float8(q)
+            and kv_cache_sf is not None
+        ):
+            raise ValueError("FA3 full-FP8 ragged prefill does not support kv_cache_sf")
         # FA2/FA3 with a 16-bit query consumes unscaled FP8 KV values.
         # Full-FP8 and other backends handle their scales separately.
         apply_kv_scales = kv_cache_sf is not None or (
@@ -10285,6 +10390,14 @@ class BatchPrefillWithRaggedKVCacheWrapper:
             else:
                 mask_mode = MaskMode.NON_CAUSAL.value
 
+        if (
+            self._backend == "fa3"
+            and self._jit_module is None
+            and is_float8(q)
+            and not return_lse
+        ):
+            lse = None
+
         run_args = [
             self._float_workspace_buffer,
             self._int_workspace_buffer,
@@ -10331,9 +10444,27 @@ class BatchPrefillWithRaggedKVCacheWrapper:
                 k_sf,
                 v_sf,
             ]
-            # For FP8, append scale tensors
+            # For FP8, forward q_scale/k_scale/v_scale (with legacy positional *args fallback)
             if is_float8(q):
-                run_args.extend(list(args))  # scale_q, scale_k, scale_v
+                if len(args) > 3:
+                    raise ValueError(
+                        f"Expected at most 3 positional FP8 scale arguments "
+                        f"(q_scale, k_scale, v_scale), got {len(args)}"
+                    )
+                kw_scales = [
+                    ("q_scale", q_scale),
+                    ("k_scale", k_scale),
+                    ("v_scale", v_scale),
+                ]
+                resolved_scales = []
+                for idx, (kw_name, kw_val) in enumerate(kw_scales):
+                    pos_val = args[idx] if idx < len(args) else None
+                    if pos_val is not None and kw_val is not None:
+                        raise ValueError(
+                            f"Duplicate FP8 scale argument for {kw_name!r}"
+                        )
+                    resolved_scales.append(pos_val if pos_val is not None else kw_val)
+                run_args.extend(resolved_scales)
 
         assert self._cached_module is not None, "cached module is not initialized"
         self._cached_module.ragged_run(*run_args)
