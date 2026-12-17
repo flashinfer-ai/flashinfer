@@ -23,10 +23,12 @@ DOWN_PAIR_RPE = 80
 GU_PAIR_PAD = 1.12
 GU_PAIR_EXP_RPE = 192
 GU_PAIR_PAD_LOW = 1.28
-# the gated weight-major gate/up pairs (Rules.gate_up_w256_pairs): from this K = H on, wherever the expected rows padded
-# to 256 are at most GU_W256_PAIR_PAD times those padded to 128 (from 128 routes per expert)
+# the weight-major variable-N CTA pairs (w256): the gated gate/up's (Rules.gate_up_w256_pairs) from this K = H on, and
+# the unfused down GEMM's (Rules.down_w256) from this K = I on, wherever the expected rows padded to 256 are at most
+# W256_PAIR_PAD times those padded to 128 (from 128 routes per expert)
 GU_W256_PAIR_K = 5120
-GU_W256_PAIR_PAD = 1.35
+DOWN_W256_K = 1024
+W256_PAIR_PAD = 1.35
 # the long down GEMM's token-major CTA pairs' padding limits (down_pairs): expected rows paired (each expert's 128-row
 # blocks two by two) over those padded to 128; fused at I > 1024 and at 768 <= I <= 1024, unfused at 1024 < I <= 4096
 # and at I > 4096
@@ -416,17 +418,42 @@ class Rules:
     def gate_up_w256_pairs(self, m, topk, h, total_experts):
         """Long batches, the gated gate/up where ``gate_up_w256``: CTA pairs also where ``two_cta_gate_up`` does not
         pair (its limits were measured on the token-major pairs, whose MMAs run over the padded rows) at K = H >=
-        GU_W256_PAIR_K and expected rows padded to 256 at most GU_W256_PAIR_PAD times those padded to 128
+        GU_W256_PAIR_K and expected rows padded to 256 at most W256_PAIR_PAD times those padded to 128
         (``padded_rows``; from 128 routes per expert, with no gaps at the multiples of 256 routes). Against the 1-CTA
         token-major gate/up there (the pairs over their table where the down GEMM does not use it,
         ``gate_up_pair_table``), at 128-864 routes per expert and H = 5120-8192 (per-token and per-tensor input, both
         finalize settings): the whole call 0.93-1.00x the time in short bursts and 0.91-1.00x at the power limit, least
-        at exactly 256 routes per expert (DSV4.1 Flash at M = 16384 per-tensor unfused: 1.01x in short bursts, up to
-        1.03x on one GPU; level at the power limit). Forced pairs were 2-6% slower at 64-120 routes per expert; at
-        H = 4096 between 2% faster and 3% slower, at H = 2048 8-15% slower."""
+        at about 256 routes per expert, where about half of the experts add a pair of a few rows and the static
+        assignment of the pairs' tiles varies most with the routing (DSV4.1 Flash at M = 16384, per-tensor unfused:
+        0.97-1.00x since the w256 gate/up reads unit row scales, 1.01-1.04x in short bursts before). Forced pairs were
+        2-6% slower at 64-120 routes per expert; at H = 4096 between 2% faster and 3% slower, at H = 2048 8-15%
+        slower."""
         return h >= GU_W256_PAIR_K and padded_rows(
             m, topk, total_experts, 256
-        ) <= GU_W256_PAIR_PAD * padded_rows(m, topk, total_experts, 128)
+        ) <= W256_PAIR_PAD * padded_rows(m, topk, total_experts, 128)
+
+    def down_w256(self, m, topk, i, total_experts, fused):
+        """Long batches, the unfused down GEMM as weight-major variable-N CTA pairs (``GroupedGemm(w256=True)``: MMAs of
+        256 weight rows x the live rows of an expert's two 128-row blocks rounded up to 16, the intermediate's rows
+        read by row, scalar BF16 stores into the routed rows; over the pair table where the rows are padded to 128,
+        the 256-row pairs directly where the gate/up pairs padded them to 256): at K = I >= DOWN_W256_K, a multiple of
+        256, and expected rows padded to 256 at most W256_PAIR_PAD times those padded to 128 (from 128 routes per
+        expert), also by die. In place of the 1-CTA, the weight-major and the token-major pair down GEMMs, the whole
+        call 0.96-1.01x the time in short bursts and 0.94-1.01x at the power limit on the six shapes it applies to
+        (ordinary weights, per-token and per-tensor input; Nemotron 3 Ultra at M = 6144, about 264 routes per expert
+        and a nearly empty last pair, 1.01x at the power limit), by die over the split layout 0.96-1.02x / 0.94-1.00x
+        (DeepSeek V3 at M = 10240: 1.02x in short bursts, 0.99x at the power limit). Below 128 routes per expert
+        (one 128-row block per expert, so a pair rarely holds two) 0.97-1.02x / 0.98-1.02x, the slowest at I >= 4096;
+        at I = 512-768 (the K loop two or three stages long) up to 5% slower. With the fused finalize the weight-major
+        tile's rows would each need a transpose through shared memory and their own bulk reduction: 1.4-1.6x the time
+        of the token-major down GEMM, so not then."""
+        return (
+            not fused
+            and i >= DOWN_W256_K
+            and i % 256 == 0
+            and padded_rows(m, topk, total_experts, 256)
+            <= W256_PAIR_PAD * padded_rows(m, topk, total_experts, 128)
+        )
 
     def gate_up_pair_table(self):
         """Where the down GEMM does not run over the pair table itself (``down_pairs`` false: the first routes per

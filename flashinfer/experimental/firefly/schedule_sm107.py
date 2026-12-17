@@ -281,6 +281,11 @@ class Rules(schedule.Rules):
         measured on sm_107a)."""
         return False
 
+    def down_w256(self, m, topk, i, total_experts, fused):
+        """The long batches' down GEMM keeps sm_107a's forms (the weight-major variable-N pairs of SM100 are not
+        measured on sm_107a)."""
+        return False
+
     def direct_ok(self):
         """The unit direct path's limits (``direct_unit``; over the split layout ``schedule_die.DieRules.direct_ok``)."""
         return direct_unit

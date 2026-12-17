@@ -1551,8 +1551,9 @@ def test_firefly_die_rules_sm100(fused, monkeypatch):
     """SM100 / SM103 with two locality domains (``schedule_die.DieRules``):
     over split copies (``localize="copy"``) the direct path and the short
     batches read the ordinary weights and the long batches run both GEMMs by
-    die (1-CTA; with the CTA-pair rules forced the gate/up pairs and the
-    token-major pair down, unfused also the weight-major pair down); a
+    die (unfused the down GEMM as w256 pairs, ``Rules.down_w256``; with the
+    CTA-pair rules forced the gate/up pairs and the token-major pair down,
+    unfused also the weight-major pair down and the w256 down); a
     non-gated gate/up over the split layout runs by die below
     ``DIE_GU_NONGATED_RPE`` routes per expert and off-die from there. The
     outputs are the ordinary weights' bits (unfused) and match the
@@ -1611,14 +1612,18 @@ def test_firefly_die_rules_sm100(fused, monkeypatch):
     ops = check(moe, view, plain, 2048, *args)  # a long batch: by die
     assert not moe.plan(2048, torch.float32, moe._weights(view)[2]).sched.launch_pdl
     assert len(ops) == 2 and all(op.die and op.wsplit for op in ops)
-    # the long batch's CTA pairs by die (pair rules forced)
-    cases = [("pairs", True, True, False)]
+    # the long batch's CTA pairs by die (pair rules forced; unfused also the w256 down)
+    cases = [("pairs", True, True, False, False)]
     if not fused:
-        cases.append(("wm2", False, False, True))
-    for name, gu2, dp, wm2 in cases:
+        cases += [
+            ("wm2", False, False, True, False),
+            ("w256", True, False, False, True),
+        ]
+    for name, gu2, dp, wm2, dw in cases:
         monkeypatch.setattr(sched, "two_cta_gate_up", lambda *a, v=gu2, **k: v)
         monkeypatch.setattr(sched, "down_pairs", lambda *a, v=dp, **k: v)
         monkeypatch.setattr(fm, "two_cta_down", lambda *a, v=wm2, **k: v)
+        monkeypatch.setattr(sched.Rules, "down_w256", lambda self, *a, v=dw: v)
         monkeypatch.setattr(fm, "_SIZES", {})  # the workspace of the forced schedule
         mo = fm.CuteMoE(
             num_experts, top_k, hidden, inter, max_tokens=2048, use_fused_finalize=fused
@@ -1626,6 +1631,7 @@ def test_firefly_die_rules_sm100(fused, monkeypatch):
         gate_up, down = check(mo, view, plain, 2048, *args)
         assert gate_up.die and gate_up.two_cta == gu2, name
         assert down.die and down.two_cta and down.token_major == dp, name
+        assert down.w256 == dw, name
     monkeypatch.undo()
     # non-gated (ReLU2) over the split layout: 64 routes per expert by die, 128 off-die
     monkeypatch.setattr(sdie, "DIE_LARGE_EXPERT", 0)
@@ -1745,12 +1751,132 @@ def test_firefly_split_down_after_gate_up_pairs(w256, monkeypatch):
         assert gate_up.pair_table and not down.two_cta and down.die
         assert not down.skip_empty
     else:
+        assert gate_up.token_major
         assert not down.two_cta and not down.die and down.wsplit
         assert down.skip_empty and not down.claim_tiles
     w1, w2 = _dequant_experts(w1_bf), _dequant_experts(w2_bf)
     ref = _reference(x_deq, ids, wts, w1, w2, act, inter, False)
     assert _rel_rmse(out, ref) < 0.005
     assert torch.equal(out, moe(q, sf, gs, plain, topk_ids=ids, topk_weights=wts))
+
+
+@pytest.mark.skipif(
+    _sm107(), reason="SM100 / SM103 rules (sm_107a keeps its down GEMMs)"
+)
+@pytest.mark.parametrize(
+    "hidden,num_experts,m,table",
+    [
+        pytest.param(2048, 64, 1536, True, id="1cta-gate-up"),
+        pytest.param(5120, 32, 1024, False, id="w256-gate-up"),
+    ],
+)
+@pytest.mark.parametrize("per_token", [True, False], ids=["per-token", "per-tensor"])
+def test_firefly_down_weight_major_pairs(
+    hidden, num_experts, m, table, per_token, monkeypatch
+):
+    """The long batches' unfused down GEMM as weight-major variable-N CTA pairs
+    (``Rules.down_w256``, ``GroupedGemm(w256=True)``; top_k=8, I=1024): over the
+    pair table after a 1-CTA gate/up (rows padded to 128, 192 routes per expert),
+    over the 256-row pairs as they are after the w256 gate/up pairs (H=5120, 256
+    routes per expert). The reference's values, and the bits of the down GEMM the
+    rules give without it."""
+    from flashinfer.experimental.firefly import moe as fm, schedule as sched
+
+    top_k, inter, act = 8, 1024, SwiGLU()
+    g = torch.Generator(device="cuda").manual_seed(0)
+    w1_bf, w2_bf = _bf16_experts(g, num_experts, top_k, hidden, inter)
+    view = FireflyNvfp4Config.prepare_weights(
+        w1_bf,
+        w2_bf,
+        num_local_experts=num_experts,
+        hidden_size=hidden,
+        intermediate_size=inter,
+        activation=act,
+    )
+    x_deq, q, sf, gs, ids, wts = _inputs(
+        g, m, hidden, num_experts, top_k, per_token=per_token
+    )
+    outs = {}
+    for w256 in (True, False):
+        if not w256:
+            monkeypatch.setattr(sched.Rules, "down_w256", lambda self, *a: False)
+        monkeypatch.setattr(fm, "_SIZES", {})  # (cached per configuration)
+        moe = fm.CuteMoE(
+            num_experts, top_k, hidden, inter, max_tokens=m, per_token_scale=per_token
+        )
+        outs[w256] = moe(q, sf, gs, view, topk_ids=ids, topk_weights=wts)
+        down = _gemms(moe, m, view)[1]
+        assert down.w256 == w256
+        if w256:
+            assert down.x_rows and down.pair_table == table
+    w1, w2 = _dequant_experts(w1_bf), _dequant_experts(w2_bf)
+    ref = _reference(x_deq, ids, wts, w1, w2, act, inter, False)
+    assert _rel_rmse(outs[True], ref) < 0.005
+    assert torch.equal(outs[True], outs[False])
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not _locality_domains(),
+    reason="needs a GPU with two locality domains",
+)
+def test_firefly_layouts_alternate_on_one_object():
+    """One ``CuteMoE`` (as ``shared_moe`` gives the layers of a shape) called
+    in turn with the ordinary weights, the split layout on the dies' memory,
+    split copies next to the ordinary weights and split weights cloned off the
+    dies' memory (unfused, M=1824, E=64, top_k=8, H=4096, I=1024: 6 MiB
+    experts, about 228 routes per expert), and with every route invalid: each
+    call gives the bits of a fresh object over the ordinary weights (zeros for
+    the invalid routes). The layouts' plans differ: on SM100 / SM103 the
+    ordinary weights' gate/up pairs run weight-major (w256) while by die the
+    nearly full pairs stay token-major (``DieRules.gate_up_w256``), and the
+    down GEMM runs as w256 pairs over both (by die over the split layout);
+    the shared workspace serves both."""
+    from flashinfer.experimental.firefly import moe as fm
+
+    _require_probe()
+    num_experts, top_k, hidden, inter, act, m = 64, 8, 4096, 1024, SwiGLU(), 1824
+    g = torch.Generator(device="cuda").manual_seed(0)
+    w1_bf, w2_bf = _bf16_experts(g, num_experts, top_k, hidden, inter)
+    kw = dict(
+        num_local_experts=num_experts,
+        hidden_size=hidden,
+        intermediate_size=inter,
+        activation=act,
+    )
+    plain = FireflyNvfp4Config.prepare_weights(w1_bf, w2_bf, **kw)
+    split = FireflyNvfp4Config.prepare_weights(w1_bf, w2_bf, localize=True, **kw)
+    copy = FireflyNvfp4Config.prepare_weights(w1_bf, w2_bf, localize="copy", **kw)
+    cloned = {k: v.clone() if torch.is_tensor(v) else v for k, v in split.items()}
+    x_deq, q, sf, gs, ids, wts = _inputs(g, m, hidden, num_experts, top_k)
+    invalid = torch.full_like(ids, num_experts)
+    want = fm.CuteMoE(num_experts, top_k, hidden, inter, max_tokens=m)(
+        q, sf, gs, plain, topk_ids=ids, topk_weights=wts
+    )
+    w1, w2 = _dequant_experts(w1_bf), _dequant_experts(w2_bf)
+    ref = _reference(x_deq, ids, wts, w1, w2, act, inter, False)
+    assert _rel_rmse(want, ref) < 0.005
+    moe = fm.CuteMoE(num_experts, top_k, hidden, inter, max_tokens=m)
+    for weights, route in (
+        (plain, ids),
+        (split, ids),
+        (copy, ids),
+        (cloned, ids),
+        (split, invalid),
+        (plain, invalid),
+        (split, ids),
+        (plain, ids),
+    ):
+        out = moe(q, sf, gs, weights, topk_ids=route, topk_weights=wts)
+        if route is invalid:
+            assert not out.any()
+        else:
+            assert torch.equal(out, want)
+    if not _sm107():
+        gate_up, down = _gemms(moe, m, plain)
+        assert gate_up.w256 and not gate_up.die and down.w256 and not down.die
+        gate_up, down = _gemms(moe, m, split)
+        assert gate_up.two_cta and gate_up.token_major and gate_up.die
+        assert down.w256 and down.die
 
 
 @pytest.mark.skipif(
