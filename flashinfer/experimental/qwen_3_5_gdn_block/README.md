@@ -79,8 +79,11 @@ the entry points) takes the first of `api.AUTO_BACKENDS = ("cutedsl", "frost")` 
 cutedsl was faster than frost on every decode shape both serve, so it serves decode where admitted and frost serves the
 rest (verify, more than 128 rows). A functional call without `plan=` also passes over a backend whose registered
 `binding_fn` declines its tensors: cutedsl declines the deprecated `out_bf16`, a broadcast (zero row stride) `qkv`,
-`z` or `ba`, and a conv pool in neither of its two layouts, so those calls go to frost. A plan prepared with
-`backend=None` was chosen without the tensors; if its steps pass any of these, prepare it with `backend="frost"`. A
+`z` or `ba`, and a conv pool in neither of its two layouts, so those calls go to frost. When every backend that
+serves the step declines the tensors, the call raises `NotImplementedError` naming each decline (no plan is built or
+reused). A plan prepared with `backend=None` was chosen without the tensors; if its steps pass any of these, prepare
+it with `backend="frost"`. `qwen_3_5_gdn_block_support(..., backend=None)` reports the backend `backend=None` picks
+for a step, without the tensors. A
 decode call with `ba` uses a `ba_input` plan
 (the entry point's cache picks it; an explicit `plan=` must match). `plan.run(**tensors)` checks the tensors against the spec (typed `ValueError` naming the operand),
 lets the backend specialize for them when eager, and launches on the current stream. Pass `plan=` to the entry points,

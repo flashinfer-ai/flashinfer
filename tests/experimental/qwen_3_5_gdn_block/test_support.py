@@ -229,9 +229,21 @@ def test_auto_picks_the_first_backend_that_serves(
             and api.get_backend(name).binding_fn(binding) is not None
         )
     ]
+    static = [
+        name
+        for name in api.AUTO_BACKENDS
+        if qwen_3_5_gdn_block_support("cuda:0", g, form, name, **shape).served
+    ]
+    if static and not serving:  # each backend that serves the step declines the tensors
+        with pytest.raises(NotImplementedError, match="no backend serves"):
+            api.select_backend("cuda:0", g, form, binding=binding, **shape)
+        return
     pick = api.select_backend("cuda:0", g, form, binding=binding, **shape)
     # a backend that serves the step whenever one does; else frost, whose decline prepare then raises
     assert pick == (serving[0] if serving else "frost")
+    probe = qwen_3_5_gdn_block_support("cuda:0", g, form, None, **shape)
+    assert probe.backend == (static[0] if static else "frost")
+    assert probe.served == bool(static)
     if (
         pick == "cutedsl"
     ):  # never outside cutedsl's envelope, nor for a call that also wants out_bf16
@@ -279,6 +291,50 @@ def test_backend_none_passes_over_a_declined_binding(fake_backend, monkeypatch):
             api.register_backend("bad", support, lambda spec: None, binding_fn=1)
     finally:
         api.unregister_backend("picky")
+
+
+def test_backend_none_keeps_a_binding_decline_no_backend_overrides(
+    fake_backend, monkeypatch
+):
+    """When every backend that serves the step declines the call's tensors, backend=None raises that decline instead
+    of falling back to frost, before building or running a plan, cold or cached."""
+
+    def picky(tensors):
+        if tensors.get("out_bf16") is not None:
+            return Qwen35GdnDecline("argument", "picky writes one output")
+        return None
+
+    support = api.get_backend("fake").support_fn
+    api.register_backend(
+        "picky", support, api.get_backend("fake").build_fn, binding_fn=picky
+    )
+    try:
+        monkeypatch.setattr(api, "AUTO_BACKENDS", ("picky", "frost"))
+        t = _tensors(SMALL, 3, 1, "decode")
+        q8 = torch.empty(3, 4, 16, dtype=torch.float8_e4m3fn)
+        y = torch.empty(3, 4, 16, dtype=torch.bfloat16)
+        with pytest.raises(NotImplementedError, match="picky: picky writes one output"):
+            qwen_3_5_gdn_block_decode(**t, geometry=SMALL, out=q8, out_bf16=y)
+        assert fake_backend == []
+        qwen_3_5_gdn_block_decode(**t, geometry=SMALL, out=q8)  # caches a picky plan
+        assert [(r.spec.backend, len(r.ran)) for r in fake_backend] == [("picky", 1)]
+        with pytest.raises(NotImplementedError, match="picky: picky writes one output"):
+            qwen_3_5_gdn_block_decode(**t, geometry=SMALL, out=q8, out_bf16=y)
+        assert [(r.spec.backend, len(r.ran)) for r in fake_backend] == [("picky", 1)]
+    finally:
+        api.unregister_backend("picky")
+
+
+def test_support_probe_with_backend_none(fake_backend, monkeypatch):
+    """backend=None probes the backend the functional calls and prepare(backend=None) pick for the step."""
+    monkeypatch.setattr(api, "AUTO_BACKENDS", ("frost", "fake"))
+    sup = qwen_3_5_gdn_block_support(CPU, SMALL, "decode", None, requests=3)
+    assert sup.served and sup.backend == "fake"
+    plan = prepare_qwen_3_5_gdn_block("decode", geometry=SMALL, device=CPU, requests=3)
+    assert plan.spec.backend == sup.backend
+    monkeypatch.setattr(api, "AUTO_BACKENDS", ("frost",))
+    sup = qwen_3_5_gdn_block_support(CPU, SMALL, "decode", None)
+    assert not sup.served and sup.backend == "frost"
 
 
 def test_cutedsl_binding_mirrors_the_kernel_layouts():
@@ -668,6 +724,8 @@ import torch
 g = q.Qwen35GdnGeometry(d_model=5120, num_v_heads=48, num_k_heads=16, head_k_dim=128, head_v_dim=128, conv_kernel=4)
 sup = q.qwen_3_5_gdn_block_support(torch.device("cpu"), g, "verify")
 assert not sup.served and sup.kind == "device", sup
+sup = q.qwen_3_5_gdn_block_support(torch.device("cpu"), g, "decode", None)
+assert not sup.served and sup.backend == "frost" and sup.kind == "device", sup
 loaded = {k for k in sys.modules if k.startswith("flashinfer.experimental.qwen_3_5_gdn_block")}
 for heavy in ("runner", "gdn", "gdn_verify"):
     assert f"flashinfer.experimental.qwen_3_5_gdn_block.backends.frost.{heavy}" not in loaded, sorted(loaded)

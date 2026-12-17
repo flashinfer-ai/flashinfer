@@ -76,7 +76,7 @@ def qwen_3_5_gdn_block_support(
     device,
     geometry: "Qwen35GdnGeometry",
     form: str,
-    backend: str = "frost",
+    backend: Optional[str] = "frost",
     *,
     requests: Optional[int] = None,
     tokens_per_request: Optional[int] = None,
@@ -93,8 +93,9 @@ def qwen_3_5_gdn_block_support(
         The sub-layer's shape at this tensor-parallel rank.
     form : str
         ``"decode"`` or ``"verify"``.
-    backend : str
-        A registered backend name (``"frost"`` is built in).
+    backend : Optional[str]
+        A registered backend name (``"frost"`` is built in), or ``None`` for the backend a call or plan with
+        ``backend=None`` picks for this step (returned as ``backend``); a call's tensors can still move it elsewhere.
     requests, tokens_per_request : Optional[int]
         The step shape, when the caller wants it judged too (``tokens_per_request`` is 1 for decode).
     ba_input : bool

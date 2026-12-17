@@ -229,28 +229,33 @@ def select_backend(
 ) -> str:
     """The backend ``backend=None`` resolves to: the first of :data:`AUTO_BACKENDS` that is registered, serves the
     step and (given a call's ``binding`` tensors) does not decline them, else ``"frost"`` (whose decline then names
-    what is missing)."""
+    what is missing). ``NotImplementedError`` when every backend that serves the step declines the binding."""
+    refused = []
     for name in AUTO_BACKENDS:
         entry = get_backend(name)
-        if entry is None or (
-            binding is not None
-            and entry.binding_fn is not None
-            and entry.binding_fn(binding) is not None
+        if entry is None or check_decline(
+            device,
+            geometry,
+            form,
+            name,
+            requests=requests,
+            tokens_per_request=tokens_per_request,
+            ba_input=ba_input,
         ):
             continue
-        if (
-            check_decline(
-                device,
-                geometry,
-                form,
-                name,
-                requests=requests,
-                tokens_per_request=tokens_per_request,
-                ba_input=ba_input,
-            )
-            is None
-        ):
+        decline = (
+            entry.binding_fn(binding)
+            if binding is not None and entry.binding_fn is not None
+            else None
+        )
+        if decline is None:
             return name
+        refused.append(f"{name}: {decline.reason}")
+    if refused:
+        raise NotImplementedError(
+            f"qwen_3_5_gdn_block (backend=None, {form}): no backend serves this call's tensors; "
+            + "; ".join(refused)
+        )
     return "frost"
 
 
