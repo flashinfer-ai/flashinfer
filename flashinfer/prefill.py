@@ -4570,8 +4570,12 @@ class BatchPrefillWithPagedKVCacheWrapper:
         self._kv_lens_buffer = torch.empty(
             (32768,), dtype=torch.int32, device=self.device
         )
+        # The batch-invariant class keeps its plan in its own buffers and never reads the integer workspace.
+        int_workspace_bytes = (
+            0 if self._batch_invariant is not None else 8 * 1024 * 1024
+        )
         self._int_workspace_buffer = torch.empty(
-            (8 * 1024 * 1024,), dtype=torch.uint8, device=self.device
+            (int_workspace_bytes,), dtype=torch.uint8, device=self.device
         )
         # Double-buffer pinned host memory to avoid CPU-GPU write-after-read races (issue #6533)
         self._pin_memory_int_workspace_buffers = [
@@ -4735,7 +4739,9 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 ev.synchronize()
         self._pin_memory_int_workspace_buffers = [
             torch.empty(
-                self._int_workspace_buffer.shape,
+                (0,)
+                if self._batch_invariant is not None
+                else int_workspace_buffer.shape,
                 dtype=self._int_workspace_buffer.dtype,
                 device="cpu",
                 pin_memory=True,
@@ -8120,8 +8126,12 @@ class BatchPrefillWithRaggedKVCacheWrapper:
         self._kv_layout = kv_layout
         self._float_workspace_buffer = float_workspace_buffer
         self.device = float_workspace_buffer.device
+        # The batch-invariant class keeps its plan in its own buffers and never reads the integer workspace.
+        int_workspace_bytes = (
+            0 if self._batch_invariant is not None else 8 * 1024 * 1024
+        )
         self._int_workspace_buffer = torch.empty(
-            (8 * 1024 * 1024,), dtype=torch.uint8, device=self.device
+            (int_workspace_bytes,), dtype=torch.uint8, device=self.device
         )
         # Double-buffer pinned host memory to avoid CPU-GPU write-after-read races (issue #6533)
         self._pin_memory_int_workspace_buffers = [
@@ -8290,7 +8300,9 @@ class BatchPrefillWithRaggedKVCacheWrapper:
                 ev.synchronize()
         self._pin_memory_int_workspace_buffers = [
             torch.empty(
-                self._int_workspace_buffer.shape,
+                (0,)
+                if self._batch_invariant is not None
+                else int_workspace_buffer.shape,
                 dtype=self._int_workspace_buffer.dtype,
                 device="cpu",
                 pin_memory=True,
