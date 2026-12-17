@@ -140,7 +140,7 @@ class ArtifactPath:
 
     # The trtllm-gen packages below are single-package, multi-architecture: one
     # publish carries the Blackwell (sm100f/sm103a) and Rubin (sm107a) cubins.
-    TRTLLM_GEN_FMHA: str = "7cf1436ea1671b3e1dafb1a8f8db275d67a16efd/fmha/trtllm-gen/"
+    TRTLLM_GEN_FMHA: str = "63ed86f6127eb4a74ac02d226ef14cc3e0f2bf09/fmha/trtllm-gen/"
     TRTLLM_GEN_BMM: str = (
         "7cf1436ea1671b3e1dafb1a8f8db275d67a16efd/batched_gemm-533ed87-4d954ad/"
     )
@@ -167,7 +167,7 @@ class CheckSumHash:
     """
 
     TRTLLM_GEN_FMHA: str = (
-        "9aa23fd33a133ac5accbe44164174c4f5c632844ba7675673930f128ff906639"
+        "86d8546a8d2621e5792aa978b1dbea15b76249b23358dbc3ac12a7f7b430a1cb"
     )
     TRTLLM_GEN_BMM: str = (
         "22686666be2fb6e8aa681e460bee0b0626b6b77f1d26f50e4c67113418c8d0c4"
