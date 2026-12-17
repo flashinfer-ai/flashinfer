@@ -12,11 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
 from types import SimpleNamespace
 
 import pytest
 import torch
 
+from flashinfer.fused_moe.shared.inputs import MoeRunnerInputs
 from flashinfer.prims_ts.moe.config_mapper import (
     PrimsTsConfigSpec,
     PrimsTsGemmPair,
@@ -25,6 +27,8 @@ from flashinfer.prims_ts.moe.config_mapper import (
 )
 from flashinfer.prims_ts.moe.partition import MoeLocalizedKernelResources
 from flashinfer.prims_ts.moe.runner import (
+    PrimsTsMxfp4Mxfp8MoERunner,
+    PrimsTsPartitionedMxfp4Mxfp8MoERunner,
     _PartitionedPrimsTsRunnerMixin,
     _PrimsTsMoERunnerMixin,
     _locality_counter_views,
@@ -254,3 +258,34 @@ def test_partition_resource_type_must_match_runner_topology():
             num_tokens=0,
             kwargs={},
         )
+
+
+@pytest.mark.cpu_only
+def test_partitioned_mxfp4_mxfp8_precompile_runs_under_launch_guard(monkeypatch):
+    runner = object.__new__(PrimsTsPartitionedMxfp4Mxfp8MoERunner)
+    runner._partition_strategy = "tp_n_tp_k"
+    runner._localized = True
+    resources = object.__new__(MoeLocalizedKernelResources)
+    guard = []
+
+    @contextlib.contextmanager
+    def launch_guard(stream):
+        guard.append("enter")
+        yield
+        guard.append("exit")
+
+    resources.launch_guard = launch_guard
+    calls = []
+
+    def forward(self, inputs, tactic=-1, **kwargs):
+        calls.append((tactic, kwargs.get("_prims_ts_compile_only"), list(guard)))
+
+    monkeypatch.setattr(PrimsTsMxfp4Mxfp8MoERunner, "forward", forward)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda *args, **kwargs: None)
+    inputs = [torch.empty(1)] * len(MoeRunnerInputs._FIELDS)
+
+    assert runner.precompile_tactics(
+        inputs, [[1, 2]], None, partition_resources=resources
+    )
+    assert calls == [([1, 2], True, ["enter"])]
+    assert guard == ["enter", "exit"]

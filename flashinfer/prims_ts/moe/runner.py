@@ -2492,6 +2492,10 @@ class PrimsTsMxfp4Mxfp8MoERunner(_PrimsTsMoERunnerMixin, TunableRunner):
         profile: OptimizationProfile,
         **kwargs,
     ) -> bool:
+        if self._is_partitioned:
+            # The per-GEMM path below builds single-partition IO and runs
+            # routing outside a localized handle's launch guard.
+            return super().precompile_tactics(inputs, tactics, profile, **kwargs)
         del profile
         moe_inputs = MoeRunnerInputs.from_list(inputs)
         hidden_states = moe_inputs.hidden_states
