@@ -27,6 +27,16 @@ suppress these progress messages. This setting is independent of the API
 logging variables described below. Prebuilt and local JIT cache hits remain
 silent.
 
+To get the duration of JIT builds in Python, register a listener. Of the
+builds that ``FLASHINFER_JIT_BUILD_LOG`` records, it receives those of this
+process and of the subprocesses it starts to precompile kernels at run time:
+
+.. code-block:: python
+
+    from flashinfer.jit import add_build_listener
+
+    add_build_listener(lambda event: print(event.toolchain, event.name, event.seconds))
+
 Logging Levels
 --------------
 

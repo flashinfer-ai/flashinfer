@@ -1,6 +1,8 @@
 """Precompile SM100-family MXFP8 tactics into the CuTe-DSL disk cache."""
 
+import contextlib
 import hashlib
+import io
 import logging
 import math
 import os
@@ -93,7 +95,12 @@ def _mm_mxfp8_precompile_worker(payload):
         return name, f"{type(exc).__name__}: {exc}"
 
 
-def _mm_mxfp8_precompile_main():
+def _mm_mxfp8_precompile_main(builds_fd):
+    from ..jit.core import add_build_listener
+
+    # Unbuffered: a worker stopped by the timeout has sent its finished builds.
+    builds = os.fdopen(builds_fd, "wb", buffering=0)
+    add_build_listener(lambda build: pickle.dump(build, builds))
     for payload in pickle.load(sys.stdin.buffer):
         name, error = _mm_mxfp8_precompile_worker(payload)
         if error is not None:
@@ -113,33 +120,60 @@ def _get_mm_mxfp8_compile_timeout():
     return timeout or None
 
 
-def _run_mm_mxfp8_precompile_chunk(payloads):
+def _run_mm_mxfp8_precompile_chunk(payloads, builds):
+    """Compile ``payloads`` in one worker; append the builds it made to ``builds``."""
     # A spawn Pool reexecutes the application's __main__ while the parent holds
     # the cache lock. An unguarded calling script then deadlocks on that lock.
     # Start a dedicated interpreter entry point and preserve the caller's import
     # paths so editable/source installs load the same FlashInfer implementation.
+    # The worker's stdout carries its builds; what it prints goes to stderr.
     entry = (
-        "import pickle, sys; sys.path = pickle.load(sys.stdin.buffer); "
+        "import os, pickle, sys; builds_fd = os.dup(1); os.dup2(2, 1); "
+        "sys.path = pickle.load(sys.stdin.buffer); "
         "from flashinfer.gemm.gemm_mm_mxfp8_precompile "
-        "import _mm_mxfp8_precompile_main; _mm_mxfp8_precompile_main()"
+        "import _mm_mxfp8_precompile_main; _mm_mxfp8_precompile_main(builds_fd)"
     )
-    subprocess.run(
-        [sys.executable, "-c", entry],
-        input=pickle.dumps(sys.path) + pickle.dumps(payloads),
-        check=True,
-        timeout=_get_mm_mxfp8_compile_timeout(),
-    )
+    output = None
+    try:
+        output = subprocess.run(
+            [sys.executable, "-c", entry],
+            input=pickle.dumps(sys.path) + pickle.dumps(payloads),
+            stdout=subprocess.PIPE,
+            check=True,
+            timeout=_get_mm_mxfp8_compile_timeout(),
+        ).stdout
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        output = exc.stdout
+        raise
+    finally:
+        stream = io.BytesIO(output or b"")
+        # Unreadable output only loses the timings.
+        with contextlib.suppress(Exception):
+            while True:
+                builds.append(pickle.load(stream))
 
 
 def _run_mm_mxfp8_precompile_pool(payloads, workers):
+    from ..jit.core import _notify_build_listeners
+
     logger.info(
         "[mm_mxfp8 cute-dsl] precompiling %d tactics with %d workers",
         len(payloads),
         workers,
     )
     chunks = [payloads[i::workers] for i in range(min(workers, len(payloads)))]
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        list(pool.map(_run_mm_mxfp8_precompile_chunk, chunks))
+    builds: list = []
+    try:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            list(
+                pool.map(
+                    lambda chunk: _run_mm_mxfp8_precompile_chunk(chunk, builds), chunks
+                )
+            )
+    finally:
+        # Not from the pool's threads: this one may hold a lock a listener takes.
+        for build in builds:
+            _notify_build_listeners(build)
 
 
 def precompile_mm_mxfp8_tactics(

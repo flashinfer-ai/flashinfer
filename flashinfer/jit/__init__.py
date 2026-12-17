@@ -64,6 +64,9 @@ from .core import JitSpecNvcc as JitSpecNvcc
 from .cute_dsl_core import JitSpecCuteDsl as JitSpecCuteDsl
 from .core import JitSpecStatus as JitSpecStatus
 from .core import JitSpecRegistry as JitSpecRegistry
+from .core import JitBuildEvent as JitBuildEvent
+from .core import add_build_listener as add_build_listener
+from .core import remove_build_listener as remove_build_listener
 from .core import jit_spec_registry as jit_spec_registry
 from .core import build_jit_specs as build_jit_specs
 from .core import clear_cache_dir as clear_cache_dir

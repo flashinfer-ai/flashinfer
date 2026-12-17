@@ -1,13 +1,18 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
 
+import json
 import multiprocessing
+import sys
+import threading
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 from flashinfer import autotune
 from flashinfer.gemm import gemm_mm_fp4_cute_dsl as fp4
+from flashinfer.jit import add_build_listener, remove_build_listener
 
 pytestmark = pytest.mark.cpu_only
 
@@ -33,7 +38,7 @@ def pools(monkeypatch):
         def map(self, function, payloads):
             assert not self.closed
             self.batches.append(payloads)
-            return [(p["kernel_name"], None) for p in payloads]
+            return [(p["kernel_name"], None, []) for p in payloads]
 
     monkeypatch.setattr(
         multiprocessing, "get_context", lambda method: SimpleNamespace(Pool=Pool)
@@ -133,3 +138,52 @@ def test_replay_context_does_not_extend_tuning_worker_lifetime(pools):
             fp4._run_mm_fp4_precompile_pool(payloads())
             assert not pools[0].closed
         assert pools[0].closed
+
+
+def test_worker_builds_reach_the_callers_listeners(tmp_path, monkeypatch):
+    """A worker compiles real kernels, two per Pool.map chunk; the parent reports
+    each once, as logged, and the worker does not call the listeners that the
+    reexecuted ``__main__`` added there."""
+    pytest.importorskip("cutlass")
+    log = tmp_path / "builds.jsonl"
+    monkeypatch.setenv("FLASHINFER_JIT_BUILD_LOG", str(log))
+    monkeypatch.setenv("FLASHINFER_WORKSPACE_BASE", str(tmp_path))
+    monkeypatch.setenv("CUTE_DSL_ARCH", "sm_100a")
+    monkeypatch.setenv("FLASHINFER_MM_FP4_CUTE_DSL_COMPILE_WORKERS", "1")
+    tactic = ((128, 128), (1, 1), False, False, "sm100", None)
+    payload = {
+        "cache_key": fp4._mm_fp4_cache_key(16, tactic, False, torch.bfloat16),
+        "max_active_clusters": 1,
+        "sf_m": 1,
+        "sf_n": 1,
+        "sf_k": 1,
+        "batch_size": 1,
+        "key_files": [],
+        "device_index": -1,  # a no-op in torch.cuda.set_device
+    }
+    heard = tmp_path / "heard_in_worker"
+    script = tmp_path / "script.py"
+    script.write_text(
+        "from flashinfer.jit import add_build_listener\n"
+        f"add_build_listener(lambda e: open({str(heard)!r}, 'w'))\n"
+    )
+    main = SimpleNamespace(__spec__=None, __file__=str(script))
+    monkeypatch.setitem(sys.modules, "__main__", main)
+    events = []
+
+    def listener(e):
+        thread = threading.current_thread()
+        events.append((e.name, e.pid, round(e.end_time, 3), thread))
+
+    add_build_listener(listener)
+    try:
+        fp4._run_mm_fp4_precompile_pool(
+            [dict(payload, kernel_name=f"probe{i}") for i in range(5)]
+        )
+    finally:
+        remove_build_listener(listener)
+    records = map(json.loads, log.read_text().splitlines())
+    thread = threading.current_thread()
+    assert events == [(r["name"], r["pid"], r["time"], thread) for r in records]
+    assert len(events) == 5
+    assert not heard.exists()
