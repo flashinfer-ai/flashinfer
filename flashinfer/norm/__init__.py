@@ -1375,16 +1375,17 @@ def rmsnorm(
     output: torch.Tensor
         Normalized tensor, 2D shape (batch_size, hidden_size) or 3D shape (batch_size, num_heads, hidden_size).
     """
+    if batch_invariant:
+        # Before the backend check: any backend other than "auto" raises the class's typed error.
+        from .batch_invariant.api import rmsnorm_batch_invariant
+
+        return rmsnorm_batch_invariant(input, weight, eps, out, enable_pdl, backend)
     if backend != "auto" and backend not in RMSNORM_BACKENDS:
         raise ValueError(
             f"rmsnorm supports backend in {RMSNORM_BACKENDS}, got "
             f"{backend!r}; an explicitly selected backend is never silently "
             "swapped"
         )
-    if batch_invariant:
-        from .batch_invariant.api import rmsnorm_batch_invariant
-
-        return rmsnorm_batch_invariant(input, weight, eps, out, enable_pdl, backend)
     if out is None:
         out = torch.empty_like(input)
     _rmsnorm_impl(out, input, weight, eps, enable_pdl, backend)

@@ -8,14 +8,12 @@ the dtypes: FP32 arithmetic with round-to-nearest-even and no flush to zero, wit
 by the hidden size and the input dtype. ``cudnn_rmsnorm.class_name`` names the class of a row
 (``rmsnorm.bi.v1[bf16,H=4096,V=8,L=128]``).
 
-What the installed frontend serves (probed by :mod:`.cudnn_rmsnorm`, not read from its version):
-
-- ``nvidia-cudnn-frontend >= 1.34``: rows at one row stride (2-D rows, slices of wider rows, and ``[tokens, heads,
-  hidden]`` views whose heads continue the token), into an ``out`` disjoint from ``input``.
-- ``>= 1.35``: also the per-head views of a fused QKV projection (rows at a token stride and a head stride), and
-  ``out`` being ``input`` (in place).
-- A frontend whose ``rmsnorm`` takes ``enable_pdl`` launches with programmatic dependent launch as ``enable_pdl``
-  asks; an older one launches plainly. The bits are the same either way.
+The layouts the class serves are rows at one row stride (2-D rows, slices of wider rows, and ``[tokens, heads,
+hidden]`` views whose heads continue the token), into an ``out`` disjoint from ``input``. Other layouts, such as the
+per-head views of a fused QKV projection or ``out`` being ``input``, run where the installed frontend's engine accepts
+them and otherwise raise :class:`~flashinfer.batch_invariant.BatchInvariantUnsupportedError` with the engine's reason.
+A frontend whose ``rmsnorm`` takes ``enable_pdl`` launches with programmatic dependent launch as ``enable_pdl`` asks;
+one that does not launches plainly. The bits are the same either way.
 """
 
 from __future__ import annotations
@@ -85,8 +83,8 @@ def rmsnorm_batch_invariant(
     ``(rows, hidden)`` or ``(tokens, heads, hidden)``.
 
     The rows may be slices of wider rows (any row stride of whole granules). ``out`` has the shape of ``input`` and any
-    of the three dtypes; it may be ``input`` itself (in place) where the frontend serves that (module docstring). What
-    the class does not serve raises :class:`~flashinfer.batch_invariant.BatchInvariantUnsupportedError`."""
+    of the three dtypes. What the class does not serve (module docstring) raises
+    :class:`~flashinfer.batch_invariant.BatchInvariantUnsupportedError`."""
     require_auto(backend)
     if out is None:
         out = torch.empty_like(input)

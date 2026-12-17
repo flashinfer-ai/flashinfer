@@ -14,9 +14,9 @@ signs, subnormals):
 - R4: the operand layouts the API takes (2-D rows, slices of wider rows, packed ``[tokens, heads, hidden]``), an FP32
   ``out`` against a 16-bit one, and a weight against its exact FP32 widening.
 
-The per-head views of a fused projection and ``out`` being ``input`` are checked where the installed frontend serves
-them, and otherwise must raise naming the frontend that does. FlashInfer's regular kernels are a tolerance check of
-the semantics only.
+The per-head views of a fused projection and ``out`` being ``input`` are checked bit for bit where the installed engine
+accepts them, and otherwise must raise ``BatchInvariantUnsupportedError``. FlashInfer's regular kernels are a tolerance
+check of the semantics only.
 """
 
 import gc
@@ -175,8 +175,10 @@ def test_unsupported_device_raises_before_any_kernel():
     )
     with pytest.raises(BatchInvariantUnsupportedError, match="rmsnorm.*CUDA device"):
         rmsnorm_batch_invariant(x, w)
-    with pytest.raises(BatchInvariantUnsupportedError, match='backend="auto"'):
-        flashinfer.rmsnorm(x, w, EPS, backend="cute-dsl", batch_invariant=True)
+    # A named backend, known or not, raises the class's typed error before any other check.
+    for backend in ("cute-dsl", "cudnn", "no-such-backend"):
+        with pytest.raises(BatchInvariantUnsupportedError, match='backend="auto"'):
+            flashinfer.rmsnorm(x, w, EPS, backend=backend, batch_invariant=True)
 
 
 # ------------------------------------------------------------------------------------------------ on the device
@@ -290,6 +292,35 @@ def test_a_new_layout_is_not_built_inside_a_capture(monkeypatch):
 
 
 @needs_device
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two GPUs")
+def test_a_capture_on_the_operands_gpu_is_seen_from_another_gpu(monkeypatch):
+    """A capture on the operands' GPU refuses a graph build even while another GPU is current, and the eager call after
+    it builds the graph and computes the class. The capture stream is GPU 1's own: ``torch.cuda.graph`` otherwise reuses
+    a process-wide stream created on whichever GPU was current at its first use."""
+    from flashinfer.norm.batch_invariant.api import ARCHS
+    from flashinfer.utils import get_compute_capability
+
+    dev = torch.device("cuda", 1)
+    if get_compute_capability(dev) not in ARCHS:
+        pytest.skip("requires SM100, SM103 or SM107 on GPU 1")
+    monkeypatch.setattr(gemm_base, "_ALLOW_CUDNN_PLAN_BUILD_IN_CAPTURE", False)
+    x, w = (
+        adversarial(4, 2304, torch.bfloat16, 19).to(dev),
+        weight(2304, torch.bfloat16).to(dev),
+    )
+    with torch.cuda.device(dev):
+        bi_rmsnorm(x[:, :64].contiguous(), w[:64].contiguous())  # another layout
+        graph = torch.cuda.CUDAGraph()
+        with (
+            pytest.raises(gemm_base.CudnnPlanBuildInCaptureError, match="RMSNorm"),
+            torch.cuda.graph(graph, stream=torch.cuda.Stream(dev)),
+            torch.cuda.device(0),
+        ):
+            bi_rmsnorm(x, w)
+    assert same(bi_rmsnorm(x, w), reference(x, w).to(torch.bfloat16))
+
+
+@needs_device
 def test_pdl_launch_keeps_the_bits():
     """``enable_pdl`` is a launch request: with or without it (and on a frontend whose ``rmsnorm`` takes no
     ``enable_pdl``) the bits are the same."""
@@ -299,12 +330,24 @@ def test_pdl_launch_keeps_the_bits():
         assert same(bi_rmsnorm(x, w, enable_pdl=pdl), plain)
 
 
+@needs_device
+def test_a_fresh_epsilon_under_a_cuda_default_device():
+    """Epsilon stays a host scalar under a CUDA default device, for that call and every later call with the same
+    epsilon."""
+    x, w = adversarial(3, 128, torch.bfloat16, 18), weight(128, torch.bfloat16)
+    eps = 3.25e-6  # no other test uses it: the call below is its first
+    with torch.device("cuda"):
+        y = flashinfer.rmsnorm(x, w, eps, batch_invariant=True)
+    assert same(flashinfer.rmsnorm(x, w, eps, batch_invariant=True), y)
+    close_to_regular(y, flashinfer.rmsnorm(x, w, eps))
+
+
 # ------------------------------------------------------------------------------------------------ R2
 
 
 @needs_device
 def test_batch_invariance():
-    """Every prefix of a batch, from one row to the whole batch, gives that prefix's rows of the whole batch; the row
+    """Prefixes of ten lengths, from one row to the whole 8192-row batch, give those rows of the whole batch; the row
     counts span the engine's placements. A row among other rows gives its bits too."""
     x, w = adversarial(8192, 4096, torch.bfloat16, 7), weight(4096, torch.bfloat16)
     full = bi_rmsnorm(x, w)
@@ -337,9 +380,9 @@ def test_permutation_and_subbatch_invariance():
 
 @needs_device
 @pytest.mark.parametrize("hidden", [16384, 32768, 131072])
-def test_wide_rows_match_the_exact_model_at_every_row_count(hidden):
+def test_wide_rows_match_the_exact_model_and_their_prefixes(hidden):
     """Rows the engine may spread over a thread-block cluster (a short launch of wide rows, or a row of more than 65536
-    elements) compute the class at every row count."""
+    elements): three rows match the exact model, and prefixes of 1, 2, 3 and 16 rows match the 64-row batch."""
     x, w = adversarial(64, hidden, torch.bfloat16, 11), weight(hidden, torch.bfloat16)
     full = bi_rmsnorm(x, w)
     assert same(full[:3], reference(x[:3], w).to(torch.bfloat16))
@@ -366,13 +409,12 @@ def test_operand_layouts_and_output_and_weight_dtypes_agree():
     assert same(bi_rmsnorm(x, w.float()), y)
 
 
-def served_or_named(run, what: str):
-    """``run()``'s result where the installed frontend serves ``what``; otherwise its error must name the frontend
-    that does (and None is returned)."""
+def served_or_declined(run):
+    """``run()``'s result where the installed engine accepts the call; otherwise None, the call having raised
+    ``BatchInvariantUnsupportedError`` (any other error fails the test)."""
     try:
         return run()
-    except BatchInvariantUnsupportedError as exc:
-        assert "nvidia-cudnn-frontend >= 1.35" in str(exc), (what, str(exc))
+    except BatchInvariantUnsupportedError:
         return None
 
 
@@ -384,7 +426,7 @@ def test_qk_norm_on_the_heads_of_a_fused_projection():
     fused = adversarial(tokens, (heads + 4) * hd, dtype, 13)
     q = fused[:, : heads * hd].view(tokens, heads, hd)
     w = weight(hd, dtype)
-    y = served_or_named(lambda: bi_rmsnorm(q, w), "per-head views")
+    y = served_or_declined(lambda: bi_rmsnorm(q, w))
     if y is not None:
         assert same(y, bi_rmsnorm(q.contiguous(), w))
         assert same(y.reshape(-1, hd), reference(q.reshape(-1, hd), w).to(dtype))
@@ -395,7 +437,7 @@ def test_in_place():
     x, w = adversarial(29, 4096, torch.bfloat16, 14), weight(4096, torch.bfloat16)
     want = bi_rmsnorm(x, w)
     xb = x.clone()
-    if served_or_named(lambda: bi_rmsnorm(xb, w, out=xb), "in place") is not None:
+    if served_or_declined(lambda: bi_rmsnorm(xb, w, out=xb)) is not None:
         assert same(xb, want)
 
 

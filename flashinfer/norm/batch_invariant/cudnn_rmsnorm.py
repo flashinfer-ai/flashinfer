@@ -32,14 +32,11 @@ _MIN_FRONTEND = "nvidia-cudnn-frontend >= 1.34 (the batch_invariant_rmsnorm engi
 
 # Operand uids, in the order a call binds them.
 _X, _W, _EPS, _Y = range(1, 5)
-#: What a declined call adds to the frontend's reason, for the layouts a newer frontend serves.
-_HEADS_HINT = "; nvidia-cudnn-frontend >= 1.35 serves the per-head views of a fused projection (rows at a token and a head stride)"
-_IN_PLACE_HINT = "; nvidia-cudnn-frontend >= 1.35 serves out being input (in place)"
 
 
-def _plan_error(reason: object, hint: str = "") -> BatchInvariantUnsupportedError:
+def _plan_error(reason: object) -> BatchInvariantUnsupportedError:
     return BatchInvariantUnsupportedError(
-        f"batch_invariant=True for {CLASS} requires a supported cuDNN batch-invariant RMSNorm plan: {reason}{hint}"
+        f"batch_invariant=True for {CLASS} requires a supported cuDNN batch-invariant RMSNorm plan: {reason}"
     )
 
 
@@ -134,7 +131,6 @@ def _graph(spec: _Spec):
     """The override-shape graph of ``spec``, declared for one token. With ``heads > 1`` the declared token stride does
     not continue the heads, so the engine compiles that head count; every call overrides the row axes."""
     cudnn = frontend()
-    gemm_base._check_cudnn_plan_build_not_capturing("RMSNorm")
     _configure_cudnn_compiled_cache()
     fp32 = cudnn.data_type.FLOAT
     hidden, heads = spec.hidden, spec.heads
@@ -144,54 +140,54 @@ def _graph(spec: _Spec):
         dims, strides = [1, heads, hidden], [(heads + 1) * hidden, hidden, 1]
     ones = [1] * spec.rank
     # A handle-less graph runs on the caller's current stream on its build device, as the cuDNN GEMMs' graphs do.
-    with (
-        gemm_base._batch_invariant_device(spec.device),
-        cudnn.graph(
+    with gemm_base._batch_invariant_device(spec.device):
+        # With the build device current, the check reads the stream the build would run on.
+        gemm_base._check_cudnn_plan_build_not_capturing("RMSNorm")
+        with cudnn.graph(
             None,
             intermediate_data_type=fp32,
             compute_data_type=fp32,
             is_override_shape_enabled=True,
-        ) as (graph, _),
-    ):
-        x = graph.tensor(
-            dim=dims,
-            stride=strides,
-            data_type=_cudnn_type(cudnn, spec.x_dtype),
-            uid=_X,
-            name="input",
-        )
-        w = graph.tensor(
-            dim=ones[:-1] + [hidden],
-            stride=[hidden] * (spec.rank - 1) + [1],
-            data_type=_cudnn_type(cudnn, spec.w_dtype),
-            uid=_W,
-            name="weight",
-        )
-        eps = graph.tensor(
-            dim=ones,
-            stride=ones,
-            data_type=fp32,
-            is_pass_by_value=True,
-            uid=_EPS,
-            name="eps",
-        )
-        pdl = dict(enable_pdl=True) if spec.pdl else {}
-        y, _ = graph.rmsnorm(
-            norm_forward_phase=cudnn.norm_forward_phase.INFERENCE,
-            input=x,
-            scale=w,
-            bias=None,
-            epsilon=eps,
-            **pdl,
-        )
-        y.set_output(True).set_data_type(_cudnn_type(cudnn, spec.y_dtype)).set_dim(
-            dims
-        ).set_stride(strides).set_uid(_Y)
-        graph.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
-        try:
-            graph.build([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
-        except (cudnn.cudnnGraphNotSupportedError, NotImplementedError) as exc:
-            raise _plan_error(exc, _HEADS_HINT if heads > 1 else "") from exc
+        ) as (graph, _):
+            x = graph.tensor(
+                dim=dims,
+                stride=strides,
+                data_type=_cudnn_type(cudnn, spec.x_dtype),
+                uid=_X,
+                name="input",
+            )
+            w = graph.tensor(
+                dim=ones[:-1] + [hidden],
+                stride=[hidden] * (spec.rank - 1) + [1],
+                data_type=_cudnn_type(cudnn, spec.w_dtype),
+                uid=_W,
+                name="weight",
+            )
+            eps = graph.tensor(
+                dim=ones,
+                stride=ones,
+                data_type=fp32,
+                is_pass_by_value=True,
+                uid=_EPS,
+                name="eps",
+            )
+            pdl = dict(enable_pdl=True) if spec.pdl else {}
+            y, _ = graph.rmsnorm(
+                norm_forward_phase=cudnn.norm_forward_phase.INFERENCE,
+                input=x,
+                scale=w,
+                bias=None,
+                epsilon=eps,
+                **pdl,
+            )
+            y.set_output(True).set_data_type(_cudnn_type(cudnn, spec.y_dtype)).set_dim(
+                dims
+            ).set_stride(strides).set_uid(_Y)
+            graph.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+            try:
+                graph.build([cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK])
+            except (cudnn.cudnnGraphNotSupportedError, NotImplementedError) as exc:
+                raise _plan_error(exc) from exc
     engine = graph.selected_engine
     if engine is None or engine.name != ENGINE:
         raise _plan_error(
@@ -202,8 +198,9 @@ def _graph(spec: _Spec):
 
 @functools.lru_cache(maxsize=64)
 def _epsilon(eps: float) -> torch.Tensor:
-    # The engine reads the host scalar at every launch; a captured launch keeps the value it read.
-    return torch.full((1,), eps, dtype=torch.float32)
+    # A host tensor whatever the default device: the engine reads the scalar on the host at every launch, and a
+    # captured launch keeps the value it read.
+    return torch.full((1,), eps, dtype=torch.float32, device="cpu")
 
 
 def _row_heads(t: torch.Tensor) -> int:
@@ -230,15 +227,13 @@ def _pdl(enable_pdl: Optional[bool], device: torch.device) -> bool:
 
 
 class _Call(NamedTuple):
-    """A prepared execute: the graph, the uids of its buffers in call order, its override lists, and what a decline at
-    execute adds to the frontend's reason."""
+    """A prepared execute: the graph, the uids of its buffers in call order, and its override lists."""
 
     graph: Any  # a built cudnn.pygraph
     uids: tuple
     override_uids: list
     override_shapes: list
     override_strides: list
-    hint: str = ""
 
 
 #: A call with no rows: nothing to launch.
@@ -286,7 +281,6 @@ def _prepare(
         [_X, _Y],
         [list(input.shape), list(out.shape)],
         [list(input.stride()), list(out.stride())],
-        _HEADS_HINT if heads > 1 else "",
     )
 
 
@@ -321,7 +315,4 @@ def rmsnorm(
             )
         except ValueError as exc:
             # Layouts, alignment and overlaps of the actual operands are checked by the engine at execute.
-            in_place = out.data_ptr() == input.data_ptr()
-            raise _plan_error(
-                exc, call.hint + (_IN_PLACE_HINT if in_place else "")
-            ) from exc
+            raise _plan_error(exc) from exc
