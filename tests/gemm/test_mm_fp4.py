@@ -1217,6 +1217,91 @@ def test_mm_fp4_sm8x_split_k_tactics(res_dtype):
     torch.testing.assert_close(run((64, 16)), run((64, 16)), rtol=0, atol=0)
 
 
+def _gemm_ow_launches(fn) -> int:
+    """The SM8x dense GEMM's kernel launches in one call of ``fn``."""
+    from torch.profiler import ProfilerActivity, profile
+
+    torch.cuda.synchronize()
+    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+        fn()
+        torch.cuda.synchronize()
+    return sum(
+        "gemm_ow" in e.name
+        for e in prof.events()
+        if e.device_type == torch.autograd.DeviceType.CUDA
+    )
+
+
+def test_mm_fp4_sm8x_n_sliced_launches():
+    """SM8x: weights past half the L2 run R 64 as one launch a slice of N, each slice
+    resident across the row tiles; the result agrees with the row tile 16 tactic (not sliced)."""
+    device = torch.device("cuda")
+    if get_compute_capability(device)[0] != 8:
+        pytest.skip("The SM8x dense GEMM runs on SM8x only.")
+    from flashinfer.gemm.fp4_dense_sm8x import Sm8xMmFp4Runner
+
+    l2 = torch.cuda.get_device_properties(device).L2_cache_size
+    m, k = 1024, 2048  # 16 row tiles of 64, where the slices apply
+    scratch = torch.full((40 << 20,), 0xFF, dtype=torch.uint8, device=device)
+    sliced = False
+    # the weights' bytes (0.5625 a weight) over the L2
+    for weight_l2 in (1.2, 2.0, 2.8):
+        n = -(-int(weight_l2 * l2 / (0.5625 * k)) // 128) * 128
+        _, _, a_fp4, a_s, b_fp4, b_s, alpha = _nvfp4_operands(m, n, k)
+
+        def run(tactic):
+            out = torch.empty([m, n], device=device, dtype=torch.bfloat16)
+            inputs = [a_fp4, b_fp4.T, a_s, b_s.T, alpha, torch.bfloat16, out, 16]
+            Sm8xMmFp4Runner(False, False)(inputs + [True, scratch], tactic=tactic)
+            return out
+
+        out = run(64)
+        launches = _gemm_ow_launches(lambda: run(64))
+        # no match at all is a kernel renamed or a profiler trace lost, not an unsliced launch
+        assert launches >= 1, "the profiler saw no gemm_ow launch"
+        sliced |= launches > 1
+        torch.testing.assert_close(out.float(), run(16).float(), rtol=2e-2, atol=5e-1)
+    if not sliced:
+        pytest.skip("No N slice applies on this device's L2 and SM count.")
+
+
+@pytest.mark.parametrize("split", [-2, -3])
+def test_mm_fp4_sm8x_grouped_split_k(split):
+    """SM8x: the grouped split-K tactics (-2: the last wave's tiles, -3: all tiles one group),
+    where their window applies, agree with the row tile 16 tactic."""
+    device = torch.device("cuda")
+    if get_compute_capability(device)[0] != 8:
+        pytest.skip("The SM8x dense GEMM runs on SM8x only.")
+    from flashinfer.gemm.fp4_dense_sm8x import Sm8xMmFp4Runner, _grouped_split
+
+    k = 2048
+    shape = next(
+        (
+            (m, n)
+            for n in range(1024, 8193, 128)
+            for m in range(256, 4097, 64)
+            if _grouped_split(device, m, n, k, split) == split
+        ),
+        None,
+    )
+    if shape is None:
+        pytest.skip("No shape in the window of this split on this device.")
+    m, n = shape
+    _, _, a_fp4, a_s, b_fp4, b_s, alpha = _nvfp4_operands(m, n, k)
+    scratch = torch.full((256 << 20,), 0xFF, dtype=torch.uint8, device=device)
+
+    def run(tactic):
+        out = torch.empty([m, n], device=device, dtype=torch.bfloat16)
+        inputs = [a_fp4, b_fp4.T, a_s, b_s.T, alpha, torch.bfloat16, out, 16]
+        Sm8xMmFp4Runner(False, False)(inputs + [True, scratch], tactic=tactic)
+        return out
+
+    out = run((64, split))
+    torch.testing.assert_close(out.float(), run(16).float(), rtol=2e-2, atol=5e-1)
+    # a rerun on the same scratch: the arrival counts the last run left are reset
+    torch.testing.assert_close(run((64, split)), out, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("res_dtype", [torch.bfloat16, torch.float16])
 def test_sm8x_mm_fp4_quantize_a_matches_mm_fp4(res_dtype):
     """SM8x: quantizing ``a`` in the dense prep matches nvfp4_quantize then mm_fp4."""

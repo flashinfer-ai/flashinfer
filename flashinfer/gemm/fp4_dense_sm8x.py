@@ -578,6 +578,34 @@ def _run_fp4(
 
 
 _FP4_SPLITS = tuple(range(2, 17))
+_R64_CTA_SMEM = 80896  # a gemm_ow R 64 CTA's shared memory with the driver's 1 KiB
+
+
+def _r64_resident(device: torch.device) -> int:
+    """The CTAs of a gemm_ow R 64 kernel resident at once (the launch's P)."""
+    smem = torch.cuda.get_device_properties(device).shared_memory_per_multiprocessor
+    return get_device_sm_count(device) * min(2, smem // _R64_CTA_SMEM)
+
+
+def _last_wave(tiles: int, resident: int) -> int:
+    """The tiles after whole waves of ``resident`` (one tile a CTA): in 1 .. resident."""
+    return tiles - (tiles - 1) // resident * resident
+
+
+def _grouped_split(device: torch.device, m: int, n: int, k: int, split: int) -> int:
+    """``split`` -2, -3 at the M's own tiles: a tactic tuned at a bucket's M can meet fewer
+    tiles, under its window of over half the resident CTAs (-2: the last wave's, after whole
+    waves of all; -3: up to twice all), where a tile would span over 3 CTAs. The base split 2
+    below the window, 1 above."""
+    resident = _r64_resident(device)
+    tiles = -(-m // 64) * -(-n // 128)
+    window = _last_wave(tiles, resident) if split == -2 else tiles
+    if resident // 2 < window <= (resident if split == -2 else 2 * resident) and (
+        resident * tiles * (k // 128) + resident
+        <= 2**31 - 1  # the kernel's int k-step indices
+    ):
+        return split
+    return 2 if tiles <= resident // 2 else 1
 
 
 def _tactics(device: torch.device, m: int, k: int, n: int, splittable) -> List:
@@ -585,12 +613,32 @@ def _tactics(device: torch.device, m: int, k: int, n: int, splittable) -> List:
     whose CTAs fit 8 per SM."""
     tactics: List = [8, 16, 32, 64]
     if splittable and k % 128 == 0 and m != 0:
-        ctas = 8 * get_device_sm_count(device)
+        sms = get_device_sm_count(device)
         for r in (8, 16, 32, 64):
             tiles = -(-m // r) * -(-n // 128)
             tactics += [
-                (r, s) for s in _FP4_SPLITS if s <= k // 128 and tiles * s <= ctas
+                (r, s) for s in _FP4_SPLITS if s <= k // 128 and tiles * s <= 8 * sms
             ]
+        # the grouped splits of R 64 (split -2: groups of tiles of the last wave of all resident CTAs,
+        # the whole waves before it a tile a CTA; -3: all tiles one group, up to twice all, a tile on
+        # at most 2 CTAs): the (last wave's) tiles over half the resident CTAs
+        resident = _r64_resident(device)
+        tiles = -(-m // 64) * -(-n // 128)
+        if k >= 256 and resident * tiles * (k // 128) + resident <= 2**31 - 1:
+            last = _last_wave(tiles, resident)
+            # -2 on 2 CTAs an SM (an A100) at K 5120, the one K measured: the last wave's idle
+            # share (1 - last / resident) over 0.039 (200 / 5120) of a wave for each whole wave
+            # before it; any other K or a 1 CTA an SM keeps every -2 that has a window
+            pays = (
+                resident != 2 * sms
+                or k != 5120
+                or (
+                    (resident - last) * 5120
+                    > 200 * resident * ((tiles - 1) // resident)
+                )
+            )
+            tactics += [(64, -2)] * (resident // 2 < last and pays)
+            tactics += [(64, -3)] * (resident // 2 < tiles <= 2 * resident)
     return tactics
 
 
@@ -642,6 +690,14 @@ class Sm8xMmFp4Runner(TunableRunner):
         if tactic is None or tactic == -1:
             tactic = 64
         r, split = (tactic, 1) if isinstance(tactic, int) else tuple(tactic)
+        if split < 0:
+            split = _grouped_split(
+                a.device,
+                int(a.shape[0]),
+                int(b.shape[1]),
+                2 * int(a.shape[1]),
+                split,
+            )
         _run_fp4(
             a,
             b,
@@ -788,6 +844,20 @@ def _quantize_a_module(dtype: torch.dtype, f16_acc: bool, nvfp4_4over6_config):
     ).build_and_load()
 
 
+_ACT_BUDGET_BYTES = (
+    128 << 20
+)  # the BF16 activation one ``mm_fp4`` call of a 16-bit ``a`` restores
+
+
+def _act_rows(m: int, k: int) -> int:
+    """The rows of a call: all ``m`` within the budget, else equal chunks of whole 64-row tiles."""
+    rows = max(64, _ACT_BUDGET_BYTES // (2 * k) // 64 * 64)
+    if m <= rows:
+        return m
+    chunks = -(-m // rows)
+    return round_up(-(-m // chunks), 64)
+
+
 class Sm8xMmFp4QuantizeARunner(Sm8xMmFp4Runner):
     """``Sm8xMmFp4Runner`` on ``[a, b, a_global_scale, b_descale, alpha, out_dtype, out]`` with
     ``a`` 16-bit ``[M, K]`` (the output's type), quantized by the prep; ``f16_acc``: each k128
@@ -810,7 +880,11 @@ class Sm8xMmFp4QuantizeARunner(Sm8xMmFp4Runner):
     def get_valid_tactics(self, inputs, profile: OptimizationProfile) -> List:
         a, b = inputs[0], inputs[1]
         return _tactics(
-            a.device, int(a.shape[0]), int(a.shape[1]), int(b.shape[1]), True
+            a.device,
+            int(a.shape[0]),
+            2 * int(b.shape[0]),
+            int(b.shape[1]),
+            True,
         )
 
     def forward(self, inputs, tactic=-1, do_preparation=False, **kwargs):
@@ -818,9 +892,32 @@ class Sm8xMmFp4QuantizeARunner(Sm8xMmFp4Runner):
         if tactic is None or tactic == -1:
             tactic = 64
         r, split = (tactic, 1) if isinstance(tactic, int) else tuple(tactic)
+        m, k = int(a.shape[0]), 2 * int(b.shape[0])
+        if split < 0:
+            split = _grouped_split(a.device, m, int(b.shape[1]), k, split)
         module = _quantize_a_module(out.dtype, self.f16_acc, self.nvfp4_4over6_config)
-        if not module.mm_fp4(a, b, gs, b_descale, alpha, out, r, 0, False, split, None):
-            raise RuntimeError("sm8x_mm_fp4_quantize_a: operands not taken")
+        # the restored activation is a scratch of M x K x 2 bytes: past the budget, row chunks
+        # reuse it (a split over K, at the few tiles of a small M, keeps its one call)
+        rows = _act_rows(m, k) if split == 1 else m
+        # the per-token alpha is read as a flat buffer of M floats ([M], [M, 1] or [1, M])
+        row_alpha = alpha.reshape(-1) if alpha.numel() > 1 else None
+        for r0 in range(0, m, rows):
+            r1 = min(m, r0 + rows)
+            chunk_alpha = row_alpha[r0:r1] if row_alpha is not None else alpha
+            if not module.mm_fp4(
+                a[r0:r1],
+                b,
+                gs,
+                b_descale,
+                chunk_alpha,
+                out[r0:r1],
+                r,
+                0,
+                False,
+                split,
+                None,
+            ):
+                raise RuntimeError("sm8x_mm_fp4_quantize_a: operands not taken")
         return out
 
     __call__ = forward
@@ -835,6 +932,13 @@ def _quantize_a_tuning(per_token_alpha: bool) -> TuningConfig:
     rows = (6, 4) if per_token_alpha else (6,)  # out, and a per-token alpha
     return replace(
         _MM_FP4_TUNING_CONFIG_128x4,
+        # Rank the candidates from a cold L2 over a chain of 16 launches per sample,
+        # each on its own lane of the weights and their scales, so that the event
+        # resolution and the launch latency do not hide the few-microsecond gaps
+        # between split-K candidates at small M (as for the BF16 and TF32 GEMMs).
+        use_cold_l2_graph_replay=True,
+        cold_chain_launches=16,
+        profile_arena_input_indices=(1, 3),  # b, b_descale
         constraint_specs=tuple(
             ConstraintSpec(i, 0, lambda shapes: shapes[0][0]) for i in rows
         ),
@@ -857,6 +961,12 @@ def sm8x_mm_fp4_quantize_a(
     that sums it in FP16, which loses products below FP16's subnormal range."""
     nvfp4_4over6_config = resolve_nvfp4_4over6(nvfp4_4over6)
     m, n = int(a.shape[0]), int(b.shape[1])
+    k = 2 * int(b.shape[0])
+    if k % 32 or int(a.shape[1]) % 16 or not 0 <= k - int(a.shape[1]) < 32:
+        raise ValueError(
+            "a [M, K] needs K % 16 == 0 and b [K_pad / 2, N], K_pad = K rounded up to 32 "
+            f"with the pad zero: a K={int(a.shape[1])}, b K_pad={k}"
+        )
     out = torch.empty((m, n), dtype=a.dtype, device=a.device)
     if m == 0:
         return out
