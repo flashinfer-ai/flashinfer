@@ -123,6 +123,13 @@ The SM90 BF16 fused MoE GEMMs (`sm90_moe_gemm1`, `sm90_moe_gemm2`) take
 `top_k` and the cluster occupancy at launch, so their sm90a forms cover every
 tactic the autotuner can pick for the packaged activations, independent of
 model shape and SM count.
+The Blackwell chunked GDN prefill (`gdn_kernels/gdn_prefill_aot.py`) ships
+sm100a, sm103a, sm107a and sm110a: vLLM's warmup and serving forms (indexed
+state pool with and without write rows and checkpoints, plus the packed fp32
+call) per (key heads, value heads) of the listed models and TP sizes. Its SM
+count is a launch argument, and every call compiles from fake tensors through
+`_prefill_spec_args`, the closure the export uses. The context-parallel route
+(`gdn_delta_rule_dsl_*`) is not shipped yet.
 
 ### Source-key coverage
 

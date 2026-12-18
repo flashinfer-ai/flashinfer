@@ -60,6 +60,7 @@ def get_aot_operations() -> tuple:
     from ..cute_dsl.attention.monolithic.mla_decode_aot import MLA_MONO_AOT_OPERATIONS
     from ..cute_dsl.attention.wrappers.batch_hca_aot import HCA_DECODE_AOT_OPERATIONS
     from ..fused_moe.cute_dsl.sm90_moe_aot import SM90_MOE_AOT_OPERATIONS
+    from ..gdn_kernels.gdn_prefill_aot import GDN_PREFILL_AOT_OPERATIONS
     from ..gemm.gemm_mm_fp4_cute_dsl_aot import MM_FP4_CUTE_DSL_AOT_OPERATION
     from ..gemm.gemm_mm_mxfp8_cute_dsl_aot import MM_MXFP8_CUTE_DSL_AOT_OPERATION
     from ..kda_kernels.fused_kda_decode_aot import FUSED_KDA_DECODE_AOT_OPERATIONS
@@ -75,6 +76,7 @@ def get_aot_operations() -> tuple:
         *FUSED_KDA_DECODE_AOT_OPERATIONS,
         *HCA_DECODE_AOT_OPERATIONS,
         *SM90_MOE_AOT_OPERATIONS,
+        *GDN_PREFILL_AOT_OPERATIONS,
     )
 
 
