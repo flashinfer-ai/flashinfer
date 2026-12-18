@@ -989,7 +989,10 @@ __global__ void generalLayerNorm(T const* input, Tw const* gemma, Tw const* beta
     mean = mean / hidden_dim;
     s_mean = mean;
     if constexpr (USE_DIFF_OF_SQUARES) {
-      variance = (variance / hidden_dim) - (mean * mean);  // Var[x] = E[x²] - E[x]²
+      // E[x²] - E[x]² can go slightly negative from catastrophic cancellation
+      // (e.g. large constant inputs with FMA contraction); clamp before rsqrtf
+      // so s_variance stays finite instead of poisoning the row with NaN.
+      variance = fmaxf((variance / hidden_dim) - (mean * mean), 0.0f);  // Var[x] = E[x²] - E[x]²
       s_variance = rsqrtf(variance + eps);
     }
   }
