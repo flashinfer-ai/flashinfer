@@ -291,10 +291,20 @@ def test_bf16_finalized_output_is_written_in_place(dtype):
     result = layer(MoEActivationPack(x, None, ids, scores, output=layer_output), pack)
     assert result.data_ptr() == layer_output.data_ptr()
     assert torch.equal(result, reference)
-    for bad in (output.float(), output[:1], output.t().contiguous().t(), x):
-        with pytest.raises(ValueError, match="output"):
+    for bad in (output.float(), output[:1], output.t().contiguous().t()):
+        with pytest.raises(ValueError, match="16-byte aligned"):
             runner.pack_inputs(
                 MoEActivationPack(x, None, ids, scores, output=bad), pack
+            )
+    view = pack.get_view("frost_low_latency")
+    for alias in (
+        x,
+        view["w1_weight"][0, : x.shape[0]],
+        view["w2_weight"].view(-1)[: x.numel()].view_as(x),
+    ):
+        with pytest.raises(ValueError, match="overlap"):
+            runner.pack_inputs(
+                MoEActivationPack(x, None, ids, scores, output=alias), pack
             )
     raw = FrostLowLatencyRunner(
         replace(cfg, finalize=MoEFinalizeConfig(do_finalize=False)), x.device

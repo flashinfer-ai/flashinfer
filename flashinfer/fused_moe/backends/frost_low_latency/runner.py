@@ -836,10 +836,17 @@ class FrostLowLatencyRunner(MoERunner):
                 f"[{t}, {h}] tensor on {x.device}"
             )
         elif any(
-            _overlaps(output, value) for value in (x, act.topk_ids, act.topk_weights)
+            _overlaps(output, value)
+            for value in (
+                x,
+                act.topk_ids,
+                act.topk_weights,
+                view["w1_weight"],
+                view["w2_weight"],
+            )
         ):
             raise ValueError(
-                "output must not overlap the activations or routing inputs"
+                "output must not overlap the activations, routing inputs or weights"
             )
         return [
             x,
