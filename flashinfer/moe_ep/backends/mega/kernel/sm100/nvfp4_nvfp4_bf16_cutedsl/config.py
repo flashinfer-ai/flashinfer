@@ -7,7 +7,13 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal, Optional
 
 from flashinfer.moe_ep._compat import deprecated_aliases, legacy_finalize
-from flashinfer.moe_ep.config import FinalizeMode, validate_finalize_mode
+from flashinfer.moe_ep.config import (
+    FinalizeMode,
+    Sm100SharedExpertConfig,
+    validate_finalize_mode,
+)
+
+from ..shared_expert import validate_shared_config
 
 if TYPE_CHECKING:
     import torch
@@ -34,6 +40,9 @@ class Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig:
     ``kernel_variant="genphase"`` selects decoding with separate BF16
     finalization and a K256/N128/CGA4 Gather4 tile. It supports standard SwiGLU
     and early or late routing weights, without per-token FC1 scales.
+
+    Set ``kernel_variant="auto", knobs="auto"`` to compare standard and
+    GenPhase complete forwards during warmup.
 
     ``kernel_name="sm100_nvfp4_nvfp4_bf16_cutedsl_legacy"`` retains the older
     implementation and its tuning cache. Its knobs use the legacy scheduler
@@ -81,13 +90,13 @@ class Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig:
     # dequantized fc1 output before the clamp / gated activation, so callers
     # that quantize ``x_t / s_t`` to NVFP4 recover the per-token range in-kernel.
     enable_fc1_activation_per_token_scale: bool = False
-    # None looks up compatible offline tuning, then falls back to the capacity
-    # heuristic; a dictionary supplies explicit knobs.
-    # "auto" searches inside autotune_v2() for the sources-backed implementation
-    # and on the first forward for the legacy implementation.
+    # None uses configured fields and built-in defaults without cache lookup.
+    # "cache" uses compatible offline tuning, then the capacity heuristic;
+    # a dictionary supplies explicit knobs.
+    # "auto" replays compatible v2 results and searches inside autotune_v2().
     knobs: dict | str | None = None
     # GenPhase is available through the unsuffixed selector.
-    kernel_variant: Literal["inference", "genphase"] = field(
+    kernel_variant: Literal["inference", "genphase", "auto"] = field(
         default="inference", kw_only=True
     )
     mma_tiler_mnk: tuple[int, int, int] | None = field(default=None, kw_only=True)
@@ -100,7 +109,10 @@ class Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig:
     # selector requires fixed/offline-tuned knobs for this mode.
     finalize_mode: FinalizeMode = FinalizeMode.AUTO
 
+    shared_expert: Sm100SharedExpertConfig | None = field(default=None, kw_only=True)
+
     def __post_init__(self) -> None:
+        validate_shared_config(self)
         if type(self.batch_invariant) is not bool:
             raise ValueError("batch_invariant must be a bool.")
         if self.batch_invariant:

@@ -27,11 +27,17 @@ Run standalone:
 
 import argparse
 import os
+import sys
 import tempfile
+from pathlib import Path
 
 # Suppress NCCL watchdog timeout during Triton JIT compilation
 os.environ.setdefault("TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC", "1800")
 os.environ.setdefault("TORCH_NCCL_ENABLE_MONITORING", "0")
+
+# Direct script execution puts tests/comm, rather than the checkout, on sys.path.
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import pytest
 import torch
@@ -41,6 +47,7 @@ import torch.multiprocessing as mp
 
 from flashinfer.comm import quantized_all_reduce
 from flashinfer.utils import get_compute_capability
+from tests.comm.test_helpers.distributed import gpu_cases
 
 
 def _supported_world_size() -> int:
@@ -208,8 +215,8 @@ def run_benchmark(rank: int, world_size: int, init_method: str):
     dist.destroy_process_group()
 
 
-def _spawn_distributed_test(fn):
-    world_size = _supported_world_size()
+def _spawn_distributed_test(fn, world_size=None):
+    world_size = world_size or _supported_world_size()
     # This file is single-node spawn-managed; use a file store to avoid
     # unrelated TCP port collisions. Multi-node launches need a different
     # rendezvous method.
@@ -226,8 +233,9 @@ def _spawn_distributed_test(fn):
     get_compute_capability(torch.device("cuda:0"))[0] < 9,
     reason="Requires SM90+ (Hopper or later)",
 )
-def test_quantized_allreduce_correctness():
-    _spawn_distributed_test(run_correctness)
+@pytest.mark.parametrize("world_size", gpu_cases([2, 4, 8]))
+def test_quantized_allreduce_correctness(world_size):
+    _spawn_distributed_test(run_correctness, world_size)
 
 
 @pytest.mark.skipif(
@@ -238,8 +246,9 @@ def test_quantized_allreduce_correctness():
     get_compute_capability(torch.device("cuda:0"))[0] < 9,
     reason="Requires SM90+ (Hopper or later)",
 )
-def test_quantized_allreduce_scale_groups():
-    _spawn_distributed_test(run_scale_group_sweep)
+@pytest.mark.parametrize("world_size", gpu_cases([2, 4, 8]))
+def test_quantized_allreduce_scale_groups(world_size):
+    _spawn_distributed_test(run_scale_group_sweep, world_size)
 
 
 @pytest.mark.skipif(
@@ -250,9 +259,10 @@ def test_quantized_allreduce_scale_groups():
     get_compute_capability(torch.device("cuda:0"))[0] < 9,
     reason="Requires SM90+ (Hopper or later)",
 )
-def test_quantized_allreduce_edge_cases():
+@pytest.mark.parametrize("world_size", gpu_cases([2, 4, 8]))
+def test_quantized_allreduce_edge_cases(world_size):
     """Test edge cases: small tensors, exact block boundaries."""
-    _spawn_distributed_test(run_edge_cases)
+    _spawn_distributed_test(run_edge_cases, world_size)
 
 
 if __name__ == "__main__":

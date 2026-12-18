@@ -172,6 +172,9 @@ class TensorAbi:
     def ndim(self) -> int:
         return len(self.shape)
 
+    def dim(self) -> int:
+        return self.ndim
+
     def is_contiguous(self) -> bool:
         return self.contiguous
 

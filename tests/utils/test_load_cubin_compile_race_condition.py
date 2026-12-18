@@ -16,9 +16,10 @@ limitations under the License.
 
 import os
 import tempfile
-import pytest
-from pathlib import Path
 from multiprocessing import Pool
+from pathlib import Path
+
+import pytest
 
 
 def worker_process(temp_dir):

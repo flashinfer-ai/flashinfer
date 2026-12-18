@@ -19,6 +19,7 @@ from cutlass.experimental.task_scheduling.resources import MemoryResource, WorkQ
 from cutlass.experimental.task_scheduling.schedule_builder import domain_loop
 from cutlass.experimental.task_scheduling.task import Task
 from ..config import FmhaDecodeConfig
+from .....device.task import runtime_domain_end
 from .common import (
     DecodeGenTask,
     TaskKwarg,
@@ -285,7 +286,7 @@ def softmax_schedule_body(
     )
     if cutlass.const_expr(preloads_memberships):
         page_membership_arr = tmem_s.load_first_page_memberships()
-    with domain_loop(0, domain, 1, unroll=1) as d:
+    with domain_loop(0, runtime_domain_end(domain), 1, unroll=1) as d:
         if use_sparse:
             # Consume the independent metadata stream first so its SMEM
             # loads and release can overlap the subsequent score wait.

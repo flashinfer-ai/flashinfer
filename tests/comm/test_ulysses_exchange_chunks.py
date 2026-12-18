@@ -11,6 +11,7 @@ from tests.comm.test_ulysses_communicator import (
 )
 
 from tests.comm.test_helpers.ulysses import forbid_ipc_and_jit
+from tests.comm.test_helpers.distributed import gpu_cases
 
 
 def _exchange_body(rank, world, group, backend):
@@ -49,7 +50,8 @@ def _exchange_body(rank, world, group, backend):
 
 
 @pytest.mark.parametrize(
-    "world_size,backend", [(2, "nccl"), (4, "nccl"), (8, "nccl"), (2, "nvlink")]
+    "world_size,backend",
+    gpu_cases([(2, "nccl"), (4, "nccl"), (8, "nccl"), (2, "nvlink")], index=0),
 )
 def test_exchange_chunks_matches_independent_oracle(world_size, backend):
     if torch.cuda.device_count() < world_size:

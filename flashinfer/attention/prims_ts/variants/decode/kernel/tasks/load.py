@@ -20,6 +20,7 @@ from cutlass.experimental.task_scheduling.schedule_builder import domain_loop, s
 from cutlass.experimental.task_scheduling.task import Task
 from ..config import FmhaDecodeConfig
 from ..device.constants import KV_INST0, KV_INST1, KV_KIND_K, KV_KIND_V
+from .....device.task import runtime_domain_end
 from .common import (
     DecodeGenTask,
     TaskKwarg,
@@ -233,7 +234,7 @@ def create_load_task(
             loop_labels = ("load_v0", "load_k0", "load_v1", "load_k1")
         else:
             loop_labels = ("load_k0", "load_v0", "load_k1", "load_v1")
-        with domain_loop(0, domain, 1, unroll=1):
+        with domain_loop(0, runtime_domain_end(domain), 1, unroll=1):
             # Generic V-first profiles consume their retained route before the
             # matching K label replaces it. Each route goes to its Softmax
             # consumer right after its own K issue instead of waiting for the
@@ -402,7 +403,7 @@ def create_load_task_one_inst_qkv(
             page_offsets_consume(smem_page_offsets)
         load_tile(smem_k, "load_k0", WorkStage.Head)
 
-        with domain_loop(0, domain, 1, unroll=1):
+        with domain_loop(0, runtime_domain_end(domain), 1, unroll=1):
             load_tile(smem_k, "load_k0", WorkStage.Loop)
             load_tile(smem_v, "load_v0", WorkStage.Loop)
 
@@ -679,7 +680,7 @@ def create_load_task_split_kv(
             if smem_k is not None
         }
 
-        with domain_loop(0, domain, 1, unroll=1):
+        with domain_loop(0, runtime_domain_end(domain), 1, unroll=1):
             # V consumes the retained route before the next K overwrites it.
             # Each route goes to its Softmax consumer right after its own K
             # issue instead of waiting for the other instance's loads.

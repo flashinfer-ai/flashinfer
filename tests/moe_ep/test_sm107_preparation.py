@@ -658,9 +658,7 @@ def test_mxfp8_fused_staging_finite_bf16(monkeypatch, kind):
 
 @pytest.mark.parametrize("kind", ["mxfp8_e4m3", "mxfp8_e5m2"])
 def test_mxfp8_fused_staging_keeps_scale_policies_separate(kind):
-    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
-        fused_quant_stage,
-    )
+    from flashinfer.moe_ep.backends.mega.kernel.quant_stage import fused_quant_stage
 
     dtype = torch.float8_e4m3fn if kind == "mxfp8_e4m3" else torch.float8_e5m2
     x = torch.zeros(8, 512, device="cuda", dtype=torch.bfloat16)
@@ -735,9 +733,7 @@ def test_shared_route_staging_keeps_score_policies_separate(id_dtype, ffi):
 
 @pytest.mark.parametrize("id_dtype", [torch.int32, torch.int64])
 def test_shared_staging_keeps_default_score_policy(id_dtype):
-    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
-        fused_quant_stage,
-    )
+    from flashinfer.moe_ep.backends.mega.kernel.quant_stage import fused_quant_stage
 
     x = torch.ones(8, 512, device="cuda", dtype=torch.bfloat16)
     ids = torch.tensor([0, -1, -1, -1], device="cuda", dtype=id_dtype).repeat(8, 1)
@@ -867,7 +863,7 @@ def test_quantized_staging_graph_masks_dirty_tail(
 @pytest.mark.parametrize("check_routes", [None, "0", "1"])
 def test_fused_staging_routing_check_policy(monkeypatch, kind, check_routes):
     from unittest.mock import Mock
-    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe import pre_unification as shared
+    from flashinfer.moe_ep.backends.mega.kernel import quant_stage as shared
     from flashinfer.moe_ep.backends.mega.kernel.sm107.mxfp8_mxfp8_bf16_cutedsl.staging import (
         stage_mega_moe_inputs as stage_mx,
     )

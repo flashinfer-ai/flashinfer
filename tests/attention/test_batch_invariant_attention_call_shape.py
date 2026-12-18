@@ -156,6 +156,59 @@ def test_device_scale_tensors_are_read_once_per_version(monkeypatch):
     assert len(reads) == before
 
 
+def test_scale_version_of_an_inference_tensor():
+    """A tensor created under ``torch.inference_mode()`` has no version counter (reading ``_version`` raises): the key of
+    a remembered scale is ``None`` for it, and the counter for every other tensor."""
+    with torch.inference_mode():
+        frozen = torch.ones(1)
+    assert frozen.is_inference()
+    with pytest.raises(RuntimeError):
+        _ = frozen._version
+    assert neutral._scale_version(frozen) is None
+    plain = torch.ones(1)
+    before = neutral._scale_version(plain)
+    assert isinstance(before, int)
+    plain.mul_(2.0)
+    assert neutral._scale_version(plain) == before + 1
+
+
+@needs_device
+def test_device_scale_tensors_created_under_inference_mode(monkeypatch):
+    """Serving engines run under ``torch.inference_mode()`` and pass scales as device tensors: such a tensor is accepted,
+    read back once for the tensor object and served from memory afterwards, inside and outside inference mode and
+    inside a CUDA-graph capture; a non-unit one is refused; the entry goes with the tensor."""
+    reads = []
+    read = neutral._read_device_scale
+    monkeypatch.setattr(
+        neutral, "_read_device_scale", lambda t: reads.append(1) or read(t)
+    )
+    dev = torch.device("cuda")
+    with torch.inference_mode():
+        one = torch.ones((), device=dev)
+        half = torch.full((1,), 0.5, device=dev)
+        for _ in range(3):
+            neutral.check_unit_scales(CLASS, (one, one, None, one))
+        assert len(reads) == 1
+        with pytest.raises(Unsupported, match="q_scale=0.5"):
+            neutral.check_unit_scales(CLASS, (half,))
+        assert neutral.resolve_scale(CLASS, "k_scale", half) == 0.5
+        assert len(reads) == 2
+    assert one.is_inference()
+    # the same object outside inference mode: still served from memory
+    neutral.check_unit_scales(CLASS, (one,))
+    assert neutral.resolve_scale(CLASS, "v_scale", one) == 1.0
+    assert len(reads) == 2
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        neutral.check_unit_scales(CLASS, (one,))
+        torch.zeros(1, device=dev).add_(1)
+    assert len(reads) == 2
+    key = id(half)
+    assert key in neutral._DEVICE_SCALES
+    del half
+    assert key not in neutral._DEVICE_SCALES
+
+
 @needs_device
 @pytest.mark.parametrize("kind", ["decode", "paged", "ragged"])
 def test_wrappers_accept_device_unit_scales(kind, monkeypatch):
@@ -197,6 +250,124 @@ def test_wrappers_accept_device_unit_scales(kind, monkeypatch):
     with pytest.raises(Unsupported, match="v_scale=2.0"):
         w.run(*args, **scales)
     assert len(reads) == 4
+
+
+@needs_device
+@pytest.mark.parametrize("kind", ["decode", "paged", "ragged"])
+def test_wrappers_hold_no_integer_workspace(kind):
+    """The class plans in its own buffers, so a batch-invariant wrapper allocates no integer workspace on the device and no
+    pinned copy of one, at construction and after ``reset_workspace_buffer``; the regular wrappers keep theirs."""
+    pr = Problem([3, 1, 40], [700, 37, 40], 32, 8, 128, 16, seed=5)
+    dev = pr.device
+    kw = dict(q_data_type=torch.bfloat16, kv_data_type=torch.bfloat16)
+    cls = {
+        "decode": flashinfer.BatchDecodeWithPagedKVCacheWrapper,
+        "paged": flashinfer.BatchPrefillWithPagedKVCacheWrapper,
+        "ragged": flashinfer.BatchPrefillWithRaggedKVCacheWrapper,
+    }[kind]
+
+    def plan_and_run(w):
+        if kind == "decode":
+            w.plan(pr.kv_indptr, pr.kv_indices, pr.kv_last, 32, 8, 128, 16, **kw)
+            return bits(w.run(pr.q[:3].contiguous(), pr.cache("NHD"))).clone()
+        if kind == "paged":
+            w.plan(pr.qo_indptr, pr.kv_indptr, pr.kv_indices, pr.kv_last, 32, 8, 128, 16, causal=True, **kw)  # fmt: skip
+            return bits(w.run(pr.q, pr.cache("NHD"))).clone()
+        w.plan(pr.qo_indptr, pr.kv_indptr_rag, 32, 8, 128, causal=True, **kw)
+        return bits(w.run(pr.q, *pr.ragged("NHD"))).clone()
+
+    def pinned_bytes(w):
+        pinned = getattr(w, "_pin_memory_int_workspace_buffers", None)
+        return sum(b.nbytes for b in pinned or [w._pin_memory_int_workspace_buffer])
+
+    w = cls(workspace(dev), "NHD", batch_invariant=True)
+    assert w._int_workspace_buffer.nbytes == 0 and pinned_bytes(w) == 0
+    ref = plan_and_run(w)
+
+    w.reset_workspace_buffer(
+        workspace(dev), torch.empty(1 << 20, dtype=torch.uint8, device=dev)
+    )
+    assert pinned_bytes(w) == 0
+    assert torch.equal(plan_and_run(w), ref)
+
+    regular = cls(workspace(dev), "NHD")
+    assert regular._int_workspace_buffer.nbytes > 0 and pinned_bytes(regular) > 0
+
+
+@needs_device
+@pytest.mark.parametrize("kind", ["decode", "paged"])
+@pytest.mark.parametrize("graph", [False, True])
+def test_wrappers_under_inference_mode_accept_device_unit_scales(
+    kind, graph, monkeypatch
+):
+    """A wrapper built, planned and run entirely under ``torch.inference_mode()``, eager and with
+    ``use_cuda_graph=True``, with unit scales as device tensors created in that mode: the bits of the call without
+    scales (under graphs, of the replay of a capture made with them), one readback per scale tensor, and the caller's
+    tensors as they were."""
+    reads = []
+    read = neutral._read_device_scale
+    monkeypatch.setattr(
+        neutral, "_read_device_scale", lambda t: reads.append(1) or read(t)
+    )
+    pr = Problem([3, 1, 40], [700, 37, 40], 32, 8, 128, 16, seed=6)
+    dev = pr.device
+    kw = dict(q_data_type=torch.bfloat16, kv_data_type=torch.bfloat16)
+    cache = pr.cache("NHD")
+
+    def buf(n):
+        return torch.zeros(n, dtype=torch.int32, device=dev)
+
+    def make():
+        ws = workspace(dev)
+        if kind == "decode":
+            buffers = dict(
+                use_cuda_graph=True,
+                paged_kv_indptr_buffer=buf(4),
+                paged_kv_indices_buffer=buf(pr.kv_indices.numel()),
+                paged_kv_last_page_len_buffer=buf(3),
+            )
+            w = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+                ws, "NHD", batch_invariant=True, **(buffers if graph else {})
+            )
+            w.plan(pr.kv_indptr, pr.kv_indices, pr.kv_last, 32, 8, 128, 16, **kw)
+            return w, pr.q[:3].contiguous()
+        buffers = dict(
+            use_cuda_graph=True,
+            qo_indptr_buf=buf(4),
+            paged_kv_indptr_buf=buf(4),
+            paged_kv_indices_buf=buf(pr.kv_indices.numel()),
+            paged_kv_last_page_len_buf=buf(3),
+            max_total_num_rows=pr.q.shape[0],
+        )
+        w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+            ws, "NHD", batch_invariant=True, **(buffers if graph else {})
+        )
+        w.plan(pr.qo_indptr, pr.kv_indptr, pr.kv_indices, pr.kv_last, 32, 8, 128, 16, causal=True, **kw)  # fmt: skip
+        return w, pr.q
+
+    with torch.inference_mode():
+        w, q = make()
+        ref = bits(w.run(q, cache)).clone()
+        names = ("q_scale", "k_scale", "v_scale")
+        scales = {n: torch.ones((), device=dev) for n in names}
+        assert all(t.is_inference() for t in scales.values())
+        w, q = make()
+        out = torch.empty_like(q)
+        w.run(q, cache, out=out, **scales)  # resolves the scales, ahead of any capture
+        assert torch.equal(bits(out), ref) and len(reads) == 3
+        if graph:
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g):
+                w.run(q, cache, out=out, **scales)
+            out.fill_(3.0)
+            g.replay()
+            torch.cuda.synchronize()
+        else:
+            out.fill_(3.0)
+            w.run(q, cache, out=out, **scales)
+        assert torch.equal(bits(out), ref)
+        assert len(reads) == 3
+        assert all(float(t) == 1.0 for t in scales.values())
 
 
 @pytest.mark.parametrize(

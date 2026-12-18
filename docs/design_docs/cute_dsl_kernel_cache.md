@@ -252,18 +252,20 @@ CuTe-DSL disk cache also disables precompilation.
 the workers finish or time out, the cache lock is released and missing artifacts
 are compiled on demand. Set it to 0 to disable the timeout.
 
-`FLASHINFER_MM_MXFP8_CUTE_DSL_MAX_TACTICS=0` preserves the full search and its
-order. Positive values opt into the FP4 analytical ranking for persistent
-tactics, while retaining every eligible split-K tactic. The budget must fit
-those split-K tactics plus at least one persistent candidate. The runner
-reports its budget, including 0, through `get_tactic_cache_key()`, so changing
-it retunes entries tuned under a different budget instead of reusing their
-winners. Entries tuned before the budget was reported are retuned once when
-tuning is next enabled; serving from them is unchanged. This ranking
-needs MXFP8 workload validation before becoming a default: a startup reduction
-alone does not establish steady-state performance parity. The newer warp
-split-K runner and SM12x paths are outside this change; the SM107 low-M runner
-(M <= 32) applies the budget.
+`FLASHINFER_MM_MXFP8_CUTE_DSL_MAX_TACTICS` caps the candidates profiled per M
+bucket; the default is 12 and 0 restores the full search and its order. The
+shortlist keeps every eligible split-K tactic and ranks the persistent tactics
+by (tile, swap_ab) group with a per-tile wave-cost model
+(`_MM_MXFP8_TILE_WAVE_COST`, fitted on a B300 sweep of every tactic), adding
+each group's preferred cluster shapes, and the prefetch variants at K >= 8192.
+Up to M = 32 the narrowest swap-AB tiles covering M come first. The budget must
+fit the split-K tactics plus at least one persistent candidate. The runner
+reports its budget through `get_tactic_cache_key()`, so changing it retunes
+entries tuned under a different budget instead of reusing their winners.
+Entries tuned before the budget was reported are retuned once when tuning is
+next enabled; serving from them is unchanged. The newer warp split-K runner and
+SM12x paths are outside this change; the SM107 low-M runner (M <= 32) applies
+the budget.
 
 Use the following regression harness with a **new** output directory:
 
@@ -286,7 +288,7 @@ profiles/tactics, compilation versus profiling time, rank waits, and correctness
 ## 6. Limitations and future work
 
 - **Adoption**: persistent caching is wired into CuTe-DSL call sites including nvfp4 quantization, FP4 and SM100 MXFP8 GEMM, top-k, and SM12x MoE. The SM90 BF16/FP16 fused MoE uses direct `cute.compile` calls with module-local process caches instead. Other persistent-cache call sites should follow the pattern here: wrap the existing `cute.compile` call in a closure and name the specialization. The kernel name is the **sole per-kernel cache key** (`meta.json` guards only module-wide facts), so a name function must encode every codegen parameter — new adopters should replicate the naming tests in `tests/jit/test_cute_dsl_cache.py` (signature coverage of the kernel getters + per-argument perturbation) for their own name functions.
-- **No `JitSpecRegistry` / AOT integration**: the registry now *accepts* any `JitSpec` backend, but cute-dsl kernels do not register themselves yet (only `gen_jit_spec()` registers), so they are invisible to the `flashinfer` CLI's module listing and to `flashinfer aot` / `flashinfer-jit-cache` packaging. (`FLASHINFER_DISABLE_JIT` *is* honored — it comes free from the shared `build_and_load()` template method.) AOT support would additionally require the spec to become declarative data (a factory reference + parameters) instead of a compile closure, so specs can be enumerated and prebuilt offline; then prebuild the module directories or link them into `.so`s (see 3.1).
+- **No `JitSpecRegistry` / AOT integration**: the registry now *accepts* any `JitSpec` backend, but cute-dsl kernels do not register themselves yet (only `gen_jit_spec()` registers), so they are invisible to the `flashinfer` CLI's module listing and to `flashinfer aot` / `flashinfer-jit-cache` packaging. (`FLASHINFER_DISABLE_JIT` *is* honored — it comes free from the shared `build_and_load()` template method. Consequently, on a cold cache with the flag set, the linear-attention kernels that compiled in process before they were persisted (KDA decode and prefill, GDN replay-MTP, Mamba SSD) raise `MissingJITCacheError`; an AOT-only deployment needs a warmed cache directory until CuTe-DSL artifacts ship in `flashinfer-jit-cache`.) AOT support would additionally require the spec to become declarative data (a factory reference + parameters) instead of a compile closure, so specs can be enumerated and prebuilt offline; then prebuild the module directories or link them into `.so`s (see 3.1).
 - **Cross-compile keying**: the arch key mirrors `CUTE_DSL_ARCH`-else-device, but a per-compile `gpu_arch` override passed through `cute.compile` options would not be reflected. No current call site does this.
 - **Single-target-arch assumption (heterogeneous multi-GPU)**: the cache key records what `cute.compile` actually compiles for — the DSL's resolved target (`CUTE_DSL_ARCH`, else the *current* device). Compiling for a non-current device in a mixed-arch process is not supported: it would require steering the compilation itself (per-compile `gpu_arch`) together with the key, not just parameterizing the key. The in-process `@functools.cache` level has the same current-device assumption today, so the disk cache does not regress multi-GPU behavior.
 - **Module-granular wipes**: a single source edit recompiles every cached specialization of that module on next use. Acceptable for development (matches nvcc behavior); irrelevant for deployments with immutable packages.
