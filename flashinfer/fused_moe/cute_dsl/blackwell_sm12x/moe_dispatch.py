@@ -3995,7 +3995,10 @@ def _get_cached_workspace(
     if cached is not None and _is_cuda_graph_capturing():
         # This workspace may be baked into the graph being captured; pin it
         # so a later capacity growth cannot free its buffers mid-replay.
-        if cached not in _GRAPH_PINNED_WORKSPACES:
+        # Compare by identity: workspace dataclasses generate __eq__, which
+        # would compare tensor fields and force a device sync (or raise on a
+        # multi-element tensor) for a distinct workspace of equal geometry.
+        if not any(pinned is cached for pinned in _GRAPH_PINNED_WORKSPACES):
             _GRAPH_PINNED_WORKSPACES.append(cached)
 
     if cached is not None:

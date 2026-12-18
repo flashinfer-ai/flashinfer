@@ -649,13 +649,16 @@ class W4A16GemmKernel:
         self.scale_format = scale_format
         self.scale_format_e8m0_k32 = scale_format == "e8m0_k32"
         # k32 scale cadence (two K16 rows share one scale group). Shared by the
-        # native E8M0 K/32 path and the NF3 e4m3-style K/32 path; the scale
-        # DECODE stays keyed on scale_format_e8m0_k32 (e4m3_k32 uses the e4m3
-        # decode arm). The arms compensate differently: the E8M0 arm folds its
-        # launch-side global compensation here via _E8M0_K32_FP16_GLOBAL_
-        # COMPENSATION (2**7) / _E8M0_K32_BF16_GLOBAL_COMPENSATION (2**119),
-        # while the e4m3 arm's 2**116 is already folded into the global_scale
-        # tensor the checkpoint ships.
+        # native E8M0 K/32 path and the e4m3-style K/32 paths (NF3 and ModelOpt);
+        # the scale DECODE stays keyed on scale_format_e8m0_k32 (e4m3_k32 uses
+        # the e4m3 decode arm). The arms compensate differently: the E8M0 arm
+        # folds its launch-side global compensation here via
+        # _E8M0_K32_FP16_GLOBAL_COMPENSATION (2**7) /
+        # _E8M0_K32_BF16_GLOBAL_COMPENSATION (2**119). The e4m3 arm applies no
+        # launch-side factor: NF3 checkpoints ship the 2**116 compensation
+        # folded into global_scale, while ModelOpt preparation (K/16 and
+        # modelopt_e4m3_k32) folds the compensation into global_scale through
+        # _process_nvfp4_packed_global_scale.
         self.scale_k32 = scale_format in ("e8m0_k32", "e4m3_k32")
         # NF3 codebook prmt pools (host-computed compile-time constants injected
         # into the device dequant). Only consumed by the nf3_2p1 path; cheap to
