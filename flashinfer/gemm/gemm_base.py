@@ -11390,7 +11390,15 @@ def _cute_dsl_gemm_fp4_runner(
         """
 
         def get_cache_key_extras(self, inputs: List[torch.Tensor]) -> tuple:
-            return sm_budget_cache_key()
+            _, _, _, _, alpha, _, _, block_size, _, _ = inputs
+            return (
+                str(out_dtype),
+                block_size,
+                use_nvfp4,
+                enable_pdl,
+                alpha is not None,
+                *sm_budget_cache_key(),
+            )
 
         def get_valid_tactics(
             self,
@@ -11951,7 +11959,15 @@ def _b12x_gemm_fp4_runner(
         """
 
         def get_cache_key_extras(self, inputs: List[torch.Tensor]) -> tuple:
-            return sm_budget_cache_key()
+            _, _, _, _, alpha, _, _, block_size, _, _ = inputs
+            return (
+                str(out_dtype),
+                block_size,
+                use_nvfp4,
+                enable_pdl,
+                alpha is not None,
+                *sm_budget_cache_key(),
+            )
 
         def get_valid_tactics(
             self,
