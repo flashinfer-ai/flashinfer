@@ -9,10 +9,10 @@ finalize's order of adds varies):
   shared memory at block_m <= 32 and before its weight pairs from M = 2 (``short_down_smem``), the gate/up
   at block_m 16 without weight pairs 8 stages of K 256 (``gate_up_k256``; gated shapes by die keep K 512);
 - long batches: MMAs of K 128 (``k128_mmas``), their own CTA-pair limits (``two_cta_gate_up``, by die fewer;
-  ``down_pairs``), the token-major down pairs over two N tiles (``wide_down_pairs``), the 1-CTA gate/up's weights
-  without the 256 B L2 promotion (``gate_up_weight_l2_256``), the non-gated gate/up's worker-warp registers
-  (``gate_up_worker_regs``), the gate/up -> down boundary with PDL where the down is 1-CTA, at H above 1024
-  (``long_pdl``);
+  ``down_pairs``), variable-N weight-major pairs (``Rules.w256``), the token-major down pairs over two N tiles
+  (``wide_down_pairs``), the 1-CTA gate/up's weights without the 256 B L2 promotion (``gate_up_weight_l2_256``),
+  the non-gated gate/up's worker-warp registers (``gate_up_worker_regs``), the gate/up -> down boundary with PDL where
+  the down is 1-CTA, at H above 1024 (``long_pdl``);
 - the unit direct GEMMs keep only the batches whose CTAs fit them well (``direct_unit``).
 
 The GEMMs by die over weights split on the dies' memory follow ``schedule_die`` (sm_107a's and SM100 / SM103's).
@@ -50,6 +50,9 @@ GU_PAIR_PAD_SMALL = 1.05
 GU_PAIR_DIE_RPE = 144
 DOWN_PAIR_PAD = 1.36
 DOWN_PAIR_PAD_HIGH_RPE = 1.25
+# The unfused down's tighter padding limit begins here. Keep one 16-row MMA step in reserve below 256.
+DOWN_PAIR_HIGH_RPE = 288
+W256_LOW_RPE = 240
 
 
 def two_cta_gate_up(m, topk, h, n1, experts, die=False):
@@ -86,7 +89,9 @@ def down_pairs(m, topk, h, i, experts, fused):
     if i <= 1024 or not (fused or h >= 4096):
         return False
     limit = (
-        DOWN_PAIR_PAD if fused or m * topk < 288 * experts else DOWN_PAIR_PAD_HIGH_RPE
+        DOWN_PAIR_PAD
+        if fused or m * topk < DOWN_PAIR_HIGH_RPE * experts
+        else DOWN_PAIR_PAD_HIGH_RPE
     )
     return padded_rows(m, topk, experts, 256) <= limit * padded_rows(
         m, topk, experts, 128
@@ -276,20 +281,45 @@ class Rules(schedule.Rules):
     # the shared memory a CTA can use (the wide down pairs fill it)
     max_cta_smem = SM107_CTA_SMEM
 
-    def bm32_rpe(self):
-        """Short batches' block_m 32 up to 22 routes per expert at M <= 1024 (SM100's BM32_RPE is not measured on
-        sm_107a)."""
-        return 22
+    def bm32_rpe(self, i):
+        """Gated short batches at M <= 1024. With I through 2048, gathering the inputs in the gate/up instead of
+        scattering them pays up to 24 routes per expert. At I = 4096 the fused path already loses ground there."""
+        return 24 if i <= 2048 else 22
 
-    def gate_up_w256(self):
-        """The gate/up's CTA pairs stay token-major (with the K-128 MMAs; the weight-major pairs of SM100 are not
-        measured on sm_107a)."""
-        return False
-
-    def down_w256(self, m, topk, i, total_experts, fused):
-        """The long batches' down GEMM keeps sm_107a's forms (the weight-major variable-N pairs of SM100 are not
-        measured on sm_107a)."""
-        return False
+    def w256(
+        self,
+        m,
+        topk,
+        h,
+        i,
+        total_experts,
+        *,
+        two,
+        gated,
+        fused,
+        die_w1,
+        die_w2,
+        die_rules,
+    ):
+        """Variable-N weight-major pairs only where the gate/up already pairs. At low fill the unfused down can
+        save the wide token-major pairs' padded MMAs. Stay below the nearly full pairs, where the wide pairs'
+        activation reuse wins, especially at H = 8192. Above 256 use the unfused down's padding limit for both
+        finalize modes. Where it would skip empty halves, use variable N instead, also in the gated gate/up if
+        both layers run by die. The fused down keeps its token-major stores."""
+        if not two or i < 2048 or i % 256 or h < 2048 or h % 1024:
+            return False, False
+        routes = m * topk
+        if h >= 4096 and routes >= DOWN_PAIR_HIGH_RPE * total_experts:
+            if not self.down_pairs(m, topk, h, i, total_experts, False):
+                return gated and die_w1 and die_w2, not fused
+        elif (
+            not fused
+            and not die_w2
+            and h < 8192
+            and routes <= W256_LOW_RPE * total_experts
+        ):
+            return False, self.down_pairs(m, topk, h, i, total_experts, False)
+        return False, False
 
     def direct_ok(self):
         """The unit direct path's limits (``direct_unit``; over the split layout ``schedule_die.DieRules.direct_ok``)."""

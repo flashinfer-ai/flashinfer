@@ -24,11 +24,10 @@ values and block scales with a unit global scale, no row scales). The kernel seq
   ``atomic_offsets``) -> ``ScatterChunks`` with in-kernel placement (row-major scales; experts
   padded to 128 rows, 256 for CTA pairs) -> gate/up ``GroupedGemm`` gathering its rows by token (block_m 128; its
   epilogue quantizes the activation's output to NVFP4 with block scales only): token-major, as CTA pairs where
-  ``two_cta_gate_up``, and those pairs of a gated activation weight-major over each pair's live rows on SM100 / SM103
-  (``Rules.gate_up_w256``, also where ``Rules.gate_up_w256_pairs``; by die where ``DieRules.gate_up_w256``), after
+  ``two_cta_gate_up``, or weight-major pairs over the live rows of a gated activation (``Rules.w256``) after
   ``BlockScales`` has written the activation block scales in the MMA's layout instead of ScatterChunks' copy -> down
-  (weight-major, or token-major CTA pairs over ScatterChunks' pair tiles where ``down_pairs``; unfused on SM100 /
-  SM103 weight-major CTA pairs over each pair's live rows where ``Rules.down_w256``) -> reduce.
+  (weight-major, or token-major CTA pairs over ScatterChunks' pair tiles where ``down_pairs``; unfused also
+  weight-major CTA pairs over each pair's live rows where ``Rules.w256``) -> reduce.
 
 The schedule rules are in ``schedule`` (tuned on SM100); on sm_107a (Rubin) ``schedule_sm107``'s apply on top of
 them (weight pairs in the short batches, MMAs of K 128 and other CTA-pair limits in the long batches, fewer direct-path
@@ -405,7 +404,7 @@ class _GemmSpec(NamedTuple):
         False  # CTA pairs: token-major over the pair table, or weight-major (wm2)
     )
     wide: bool = False  # two N tiles per pair tile
-    w256: bool = False  # the weight-major variable-N pairs (Rules.down_w256)
+    w256: bool = False  # the weight-major variable-N pairs (Rules.w256)
     eroute: bool = False  # the fused down without Scatter: each row's token and weight through eroute
 
 
@@ -686,9 +685,7 @@ class CuteMoE:
             None
             if self.row_scales
             else torch.ones(
-                max_tokens * topk + self.E * 256
-                if self.gated and self.rules.gate_up_w256()
-                else max_tokens,
+                max_tokens * topk + self.E * 256 if self.gated else max_tokens,
                 dtype=torch.float32,
                 device=self.dev,
             )
@@ -731,7 +728,7 @@ class CuteMoE:
             sms=self.sms,
             sm_smem=self.sm_bytes,
             direct_ok=direct_ok,
-            bm32_rpe=rules.bm32_rpe(),
+            bm32_rpe=rules.bm32_rpe(self.I),
         )
         g = dict(s=s, routes=m * T)
         if s.direct:
@@ -747,30 +744,30 @@ class CuteMoE:
         die_w2 = (
             local.w2_die and dr is not None and dr.by_die(*by_die, split=local.w2_split)
         )
-        # the gated gate/up pairs weight-major over each pair's live rows (GroupedGemm w256; by die where
-        # DieRules.gate_up_w256), the activation block scales from BlockScales (Rules.gate_up_w256)
-        w256_ok = (
-            self.gated
-            and rules.gate_up_w256()
-            and (not die_w1 or dr.gate_up_w256(m, T, H, self.E_total))
-        )
-        # long batches: the gate/up as CTA pairs where two_cta_gate_up, and weight-major also where
-        # Rules.gate_up_w256_pairs (token-major otherwise), the experts padded to 256 rows; non-gated with 256 not
-        # dividing I: 1-CTA (its last N tile's rows past I, GroupedGemm n_tail, 1-CTA only)
+        # Long batches: the gate/up as CTA pairs, except for a non-gated tail (GroupedGemm n_tail is 1-CTA only).
+        # Rules.w256 selects weight-major variable-N pairs for either GEMM. For the gated gate/up they can also
+        # extend the pair range and take their activation block scales from BlockScales.
         two = (
             long
-            and (
-                rules.two_cta_gate_up(m, T, H, N1, self.E_total, die_w1)
-                or (w256_ok and rules.gate_up_w256_pairs(m, T, H, self.E_total))
-            )
             and (self.gated or self.I % 256 == 0)
+            and rules.two_cta_gate_up(m, T, H, N1, self.E_total, die_w1)
         )
-        w256 = two and w256_ok
-        # long batches, unfused: the down GEMM as weight-major variable-N CTA pairs (Rules.down_w256; GroupedGemm
-        # w256), over each expert's 128-row blocks two by two (the pair table) or the gate/up pairs' 256-row padding
-        down_w256 = long and rules.down_w256(
-            m, T, self.I, self.E_total, self.fused_finalize
-        )
+        w256 = down_w256 = False
+        if long:
+            w256, down_w256 = rules.w256(
+                m,
+                T,
+                H,
+                self.I,
+                self.E_total,
+                two=two,
+                gated=self.gated,
+                fused=self.fused_finalize,
+                die_w1=die_w1,
+                die_w2=die_w2,
+                die_rules=dr,
+            )
+            two = two or w256
         # long batches: the down GEMM as token-major CTA pairs (Rules.down_pairs); by die after a 1-CTA gate/up not
         # where DieRules.long_down says so (then fused: 1-CTA token-major; unfused: weight-major, as CTA pairs where
         # two_cta_down)
@@ -1594,7 +1591,7 @@ class CuteMoE:
         )
 
     def _down_spec(self, b, c):
-        """The down GEMM's launch decisions (``_GemmSpec``). Long batches where ``Rules.down_w256``: weight-major
+        """The down GEMM's launch decisions (``_GemmSpec``). Long batches where ``Rules.w256``: weight-major
         variable-N CTA pairs (``GroupedGemm(w256=True)``), by die or ``wsplit``. Long batches, fused or as CTA pairs
         (``dpair``):
         token-major (GroupedGemm.pick_tiles_token_major), by die (the geometry's ``die_w2``) 1-CTA at bn 256 with the
@@ -1625,7 +1622,7 @@ class CuteMoE:
             and (bool(ktk) or (wm2 and k2 >= 4096 and k2 % 256 == 0))
         )
         if g["down_w256"]:
-            # Long batches, unfused (Rules.down_w256): weight-major variable-N CTA pairs, K 256 x 5 stages and one
+            # Long batches, unfused (Rules.w256): weight-major variable-N CTA pairs, K 256 x 5 stages and one
             # accumulator (256 TMEM columns), over the pair table where the rows are padded to 128 (else the 256-row
             # pairs as they are); by die over the split copy (static per-die pair lists), else wsplit where w2 itself
             # is split
@@ -1891,8 +1888,8 @@ class CuteMoE:
     def _long_down_pdl(self, b):
         """Long batches: whether the down GEMM launches with PDL after the gate/up, which then triggers its dependents
         at its start (``GroupedGemm(trigger_early)``; the long batches launch nothing else with PDL): where
-        ``rules.long_pdl`` and the down is 1-CTA, i.e. not as CTA pairs (``down_pairs``, unfused ``two_cta_down``) and
-        not after the gate/up's CTA pairs (it skips their padding's empty row blocks, ``skip_empty``). Before its wait
+        ``rules.long_pdl`` and the down is 1-CTA without empty row blocks to skip. With 128-row padding the w256
+        down still runs as CTA pairs over the pair table, independently of ``two_cta_down``. Before its wait
         the down loads the weights of its first stages; its tiles come from ScatterChunks, which completed before the
         gate/up started. The gate/up's last tiles leave SMs idle, whose down CTAs then start."""
         g = b.g
@@ -1900,6 +1897,7 @@ class CuteMoE:
             not g["long"]
             or g["two_rows"]
             or g["dpair"]
+            or g["down_w256"]
             or not self.rules.long_pdl(self.H)
         ):
             return False

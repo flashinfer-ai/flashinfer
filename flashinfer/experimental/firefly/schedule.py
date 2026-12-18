@@ -401,7 +401,7 @@ class Rules:
         """``select_schedule(direct_ok=)``: no limit beyond ``direct_unit_stages``."""
         return None
 
-    def bm32_rpe(self):
+    def bm32_rpe(self, i):
         """``select_schedule(bm32_rpe=)``: short batches of a gated activation at M <= 1024 take block_m 32 up to
         BM32_RPE routes per expert, beyond them 64. Against 22 routes per expert, where 64 used to start: 0.96-0.99x
         the time from just above 22 to 26 routes per expert, the most at about 24 (DeepSeek V3 at M = 768, 0.97x),
@@ -417,6 +417,31 @@ class Rules:
     def down_pairs(self, m, topk, h, i, total_experts, fused):
         """Long batches: the down GEMM as token-major CTA pairs (``down_pairs``)."""
         return down_pairs(m, topk, i, total_experts, fused)
+
+    def w256(
+        self,
+        m,
+        topk,
+        h,
+        i,
+        total_experts,
+        *,
+        two,
+        gated,
+        fused,
+        die_w1,
+        die_w2,
+        die_rules,
+    ):
+        """Which GEMMs use variable-N weight-major pairs (gate/up, down). On SM100 / SM103 the gate/up can
+        also pair beyond the token-major pairs' range (two), and the down decides independently."""
+        gate_up = (
+            gated
+            and self.gate_up_w256()
+            and (not die_w1 or die_rules.gate_up_w256(m, topk, h, total_experts))
+            and (two or self.gate_up_w256_pairs(m, topk, h, total_experts))
+        )
+        return gate_up, self.down_w256(m, topk, i, total_experts, fused)
 
     def gate_up_w256(self):
         """Long batches, the gated gate/up's CTA pairs (``two_cta_gate_up``): weight-major over each pair's live rows
