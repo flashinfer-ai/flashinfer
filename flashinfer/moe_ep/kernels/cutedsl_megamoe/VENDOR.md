@@ -100,9 +100,21 @@ consumes the replica tables.
 Apply the selective Rubin Decode update after the retained integration
 patches, including the [clamped squared ReLU changes](#clamped-squared-relu).
 The update changes Gather-B padding and GenPhase pusher counts and adds proxy
-fences to the shared NVLink transport. Check the five input files against
+fences to the shared NVLink transport. Check its five input files against
 `selective_base_file_hashes` before applying the update. The `files` entries
 record the final package hashes.
+
+Apply the selective kernel update of 2026-12-18 after it. The update changes
+the Blackwell and Rubin inference kernels, the NVLink token communication, the
+FC1/FC2 schedulers, the top-k reducer and the Hopper BF16 and FP8 kernels, and
+adds the adaptive dispatch route, dedicated communication CTAs, optional
+per-expert operand checks and the Hopper BF16 dispatch. Its input files are
+the other entries of `selective_base_file_hashes`. Three parts of the source
+are left out. Training and backward-pass code is not vendored. The Rubin
+GenPhase kernel keeps the grouped and phase-interleaved schedules, which the
+SM107 adapter still selects; the source has Decode only. The Hopper heuristic
+tables keep the token-bucket fallback for callers that pass only a token
+count; the source requires every model dimension.
 
 Verify every Python file against the manifest and reject missing or extra
 files. The exporter, provider patches and release patch are maintained with
@@ -270,13 +282,12 @@ readiness, tile loads, and final reduction in the Standard
 `block_scaled_swap_ab_fc12_extension.py`,
 `block_scaled_swap_ab_fc12_mainloop.py`, and
 `block_scaled_swap_ab_mega_moe_kernel.py` files under
-`sources/kernel_src/blackwell/inference/mega/`. Also retain
-`pad_fc1_scale_factors` in
-`sources/kernel_src/blackwell/inference/genphase/block_scaled_swap_ab_fc12_epilogue.py`:
-Standard FC2 loads whole four-block scale-factor atoms of the routed FC1
-output, so the shared Standard build has this epilogue initialize the padding
-when the routed intermediate size is not a multiple of four blocks. GenPhase
-builds leave it off.
+`sources/kernel_src/blackwell/inference/mega/`. FC2 loads whole four-block
+scale-factor atoms of the FC1 output. The source initializes that padding
+itself: the Blackwell and Rubin FC1 epilogues call `store_fc1_scale_factor`
+from `sources/helpers/dsl_helpers.py` when `fc1_sf_needs_padding` reports that
+the intermediate size is not a multiple of four blocks, so no FlashInfer
+change is retained for it.
 
 The shared Standard build also runs at N256, where SM100 keeps two accumulator
 stages that overlap by the scale-factor columns, and under preferred and

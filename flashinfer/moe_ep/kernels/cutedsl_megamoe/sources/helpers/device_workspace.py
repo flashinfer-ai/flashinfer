@@ -381,6 +381,31 @@ class DeviceWorkspace:
         return cute.make_tensor(self.ptr(name), cute.make_layout(region.shape, stride=self._stride[name]))
 
     @cute.jit
+    def element_ptr(self, name: str, index: Int32) -> cute.Pointer:
+        """Pointer to element ``index`` of a one-dimensional region, formed from the buffer base where it is used.
+
+        ``ptr(name) + index`` shares base + offset with every other use of the region, and the compiler may hold
+        that sum in registers from the kernel entry to the last use. Here the region offset joins the index
+        first, so a warp role that is short of registers needs only the buffer base, a kernel argument.
+        """
+        region = self._region_by_name[name]
+        if cutlass.const_expr(len(region.shape) != 1):
+            raise ValueError(f"element_ptr needs a one-dimensional region, {name!r} has shape {region.shape}.")
+        element_bytes = region.dtype.width // 8
+        byte_index = Int64(index) * Int64(element_bytes) + Int64(self._offset[name])
+        address = self._base[region.buffer_space].toint() + byte_index
+        return cute.make_ptr(region.dtype, address, AddressSpace.gmem, assumed_align=element_bytes)
+
+    @cute.jit
+    def byte_address(self, name: str, byte_index: Int64) -> Int64:
+        """Address of byte ``byte_index`` of a region, formed from the buffer base where it is used.
+
+        As element_ptr, for a region that is addressed by rows: the region offset joins the byte index first.
+        """
+        region = self._region_by_name[name]
+        return self._base[region.buffer_space].toint() + (byte_index + Int64(self._offset[name]))
+
+    @cute.jit
     def reset_tail(self, tid: Int32, total_threads: int) -> None:
         self.reset_tail_space("local", tid, total_threads)
         self.reset_tail_space("shared", tid, total_threads)

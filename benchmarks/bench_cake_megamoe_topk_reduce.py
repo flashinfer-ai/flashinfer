@@ -74,7 +74,7 @@ _RUBIN_CUTEDSL_SOURCE = (
     "flashinfer/moe_ep/kernels/cutedsl_megamoe/sources/helpers/topk_reduce.py"
 )
 _RUBIN_CUTEDSL_SOURCE_SHA256 = (
-    "d9d0012cda2a27086c2997556ef0183428a3c56add7cf537de2c2eac87f8e43f"
+    "aeedd877390c3fc0719d412997be22533d6dcc250a70b0863ea23832039abf12"
 )
 
 

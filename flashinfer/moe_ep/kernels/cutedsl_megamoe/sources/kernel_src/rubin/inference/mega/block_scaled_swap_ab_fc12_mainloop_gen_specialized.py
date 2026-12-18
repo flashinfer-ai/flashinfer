@@ -61,6 +61,15 @@ from .block_scaled_swap_ab_fc12_extension import BlockScaledSwapAbFc12Extension
 from .shared_expert_mainloop import SharedKindMainloopMixin
 from .tma_gather import sm107_tma_gather4_load
 from ....blackwell.custom_mix_cga_helpers import bind_executable_tma_load_fields, make_executable_tma_atom_or_pair
+from cutlass._mlir import ir as _mlir_ir
+import cutlass._mlir.dialects.cute_nvgpu as _cute_nvgpu_ir
+
+@cute.jit
+def _with_cache_policy(atom: cute.CopyAtom, policy: cutlass.Int64) -> cute.CopyAtom:
+    """Set the L2 cache policy on an executable TMA load atom (matching Blackwell genphase)."""
+    attr = _mlir_ir.Attribute.parse("#cute_nvgpu.atom_copy_field_tmaload<cache_policy>")
+    value = _cute_nvgpu_ir.atom_set_value(atom._trait.value, attr, policy.ir_value())
+    return cute.CopyAtom(atom.op, atom._trait.__class__(value))
 
 
 def _bind_tma_issue(exec_atom: cute.CopyAtom, tma_barrier: cute.Pointer, mcast_mask) -> cute.CopyAtom:
@@ -113,10 +122,12 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
     #
     # Six leaves the weights nine stages, two more than the shared plan's seven
     # and one short of what the 128 tile gets. The trade runs the other way too:
-    # five would give the weights ten, four eleven, three thirteen.
-    # The token operand is read from L2.
+    # five would give the weights ten, four eleven, three thirteen. Six is where
+    # profiling put it -- the token operand is read out of L2, so a handful of
+    # stages covers its latency, but not as few as the L2 latency alone suggests.
     asymmetric_token_stages: ClassVar[int] = 6
-    # Token tile width that uses separate token and weight stage counts.
+    # The token tile this specialization applies to. At 128 the shared plan
+    # already reaches 93% of DRAM peak and is left alone.
     asymmetric_token_tile: ClassVar[int] = 256
 
     @classmethod
@@ -143,6 +154,7 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
             "mainloop_smem_budget_bytes": int,
             "num_accumulator_consumer_warps_per_cta": int,
             "sf_padding_block": int,
+            "weight_evict": OptionalRequirement(Optional[str]),
         }
 
     def __init__(self, problem_desc: ProblemDesc, impl_desc: ImplDesc) -> None:
@@ -160,6 +172,9 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
         self.activation_divisor = 1 if problem_desc.get("gate_activation") == "clamped_relu2" else 2
         self._parse_shared_problem(problem_desc)
         self.sf_padding_block = impl_desc["sf_padding_block"]
+        self.weight_evict = impl_desc.get("weight_evict") or "normal"
+        if self.weight_evict not in ("normal", "first", "adaptive"):
+            raise ValueError(f"weight_evict must be normal/first/adaptive, got {self.weight_evict!r}.")
         self.mma_instruction_mnk = impl_desc["mma_instruction_mnk"]
         self.mma_tiler_mnk = impl_desc["mma_tiler_mnk"]
         self.use_2cta_instrs = impl_desc["use_2cta_instrs"]
@@ -168,6 +183,8 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
         self.tmem_plan = impl_desc["tmem_plan"]
         self.mainloop_smem_budget_bytes = impl_desc["mainloop_smem_budget_bytes"]
         self.num_accumulator_consumer_warps_per_cta = impl_desc["num_accumulator_consumer_warps_per_cta"]
+        if self.num_accumulator_consumer_warps_per_cta > 4:
+            self.fc1_gather_sync_barrier_id = 9
 
         self.architecture = "sm_107"
         self.mma_cta_count = 2 if self.use_2cta_instrs else 1
@@ -177,6 +194,7 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
 
         self.cta_tile_m = self.mma_tiler_mnk[0] // self.mma_cta_count
         self.cta_tile_n = self.mma_tiler_mnk[1]
+        self.token_slot_stride = 256 if self.cta_tile_n == 192 else self.cta_tile_n
         self.mma_tile_k = self.mma_tiler_mnk[2]
         tmem_plan = self.tmem_plan
         self.num_sfa_tmem_cols = tmem_plan.sfa_columns
@@ -235,14 +253,15 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
 
         self._configure_shared_kind()
 
-        # Other token tile widths use the shared stage plan.
-        self.uses_asymmetric_ab_stages = self.cta_tile_n == self.asymmetric_token_tile
+        # Only the 256-wide token tile is specialized: at 128 the shared plan
+        # already reaches 93% of DRAM peak, so it stays byte-for-byte as it was.
+        self.uses_asymmetric_ab_stages = self.cta_tile_n >= 192
         # Decode MMA reads only a 16-row-aligned valid token window. Keep the
         # allocated layout, but omit padding-row B transfers in the qualified
         # N64 geometry and register their exact completion bytes per stage.
         self.dynamic_gather = (
             self.mma_tiler_mnk == self.n64_decode_tile
-            and self.cluster_shape_mn == (4, 1)
+            and self.cluster_shape_mn in ((2, 1), (4, 1))
             and self.use_2cta_instrs
             and not self.uses_asymmetric_ab_stages
         )
@@ -365,16 +384,13 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
         # makes one B row a 128-byte swizzle atom (128 for 8-bit tokens, 256 for 4-bit),
         # two-CTA MMA, cluster 4x1 (two gather warps, B multicast across both CTA pairs). The
         # (2, 1) decode cluster keeps the N128 / N256 tiles.
-        if self.mma_tiler_mnk[1] == 64 and not (
-            self.cluster_shape_mn == (4, 1)
-            or (self.cluster_shape_mn == (2, 1) and self.quant_kind == QuantKind.mxfp8_e4m3)
-        ):
-            raise ValueError(f"GenPhase N64 runs on 4x1 clusters, got {self.cluster_shape_mn}.")
+        if self.mma_tiler_mnk[1] == 64 and self.cluster_shape_mn not in ((2, 1), (4, 1)):
+            raise ValueError(f"GenPhase N64 runs on 2x1 or 4x1 clusters, got {self.cluster_shape_mn}.")
         if self.mma_tiler_mnk[1] == 64 and not (self.mma_tiler_mnk == self.n64_decode_tile and self.use_2cta_instrs):
             raise ValueError(
                 f"GenPhase N64 requires tile {self.n64_decode_tile} for {self.quant_kind.value} with two-CTA MMA."
             )
-        if self.mma_tiler_mnk[1] not in (64, 128, 256):
+        if self.mma_tiler_mnk[1] not in (64, 128, 192, 256):
             raise ValueError("Rubin Genphase MegaMoE supports tile N in (64, 128, 256).")
         if self.mma_tiler_mnk[2] % self.instruction_k != 0:
             raise ValueError("mma_tiler K must be divisible by instruction K.")
@@ -1148,8 +1164,13 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
         ab_pipeline: pipeline.PipelineAsync,
         ab_pipeline_state: pipeline.PipelineState,
         expected_tx: Optional[Int32] = None,
+        progress_mbarrier=None,
+        claim_gate_k_tile: Optional[Int32] = None,
     ) -> pipeline.PipelineState:
-        """Load one tile's A/SFA k tiles; ``kind`` bundles MMA, tiler, template views, SMEM tensors and extension."""
+        """Load one tile's A/SFA k tiles; ``kind`` bundles MMA, tiler, template views, SMEM tensors and extension.
+
+        With ``claim_gate_k_tile``, TMA-A arrives on ``progress_mbarrier`` (the scheduler warp's claim gate) right
+        before it loads that k tile of the unit."""
         (
             tiled_mma,
             mma_tiler_mnk,
@@ -1191,22 +1212,42 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
 
         empty_status = ab_pipeline.producer_try_acquire(ab_pipeline_state)
         for k_tile_idx in cutlass.range(k_tile_count, unroll=1):
+            if cutlass.const_expr(progress_mbarrier is not None and claim_gate_k_tile is not None):
+                if k_tile_idx == claim_gate_k_tile:
+                    with cute.arch.elect_one():
+                        cute.arch.mbarrier_arrive(progress_mbarrier)
             ab_pipeline.producer_acquire(ab_pipeline_state, empty_status, expected_tx=expected_tx)
             tma_barrier = ab_pipeline.producer_get_barrier(ab_pipeline_state)
             stage_index = ab_pipeline_state.index
             ab_pipeline_state.advance()
             if k_tile_idx + 1 < k_tile_count:
                 empty_status = ab_pipeline.producer_try_acquire(ab_pipeline_state)
-            cute.copy(
-                _bind_tma_issue(a_exec_atom, tma_barrier, multicast_mask),
-                global_a_slice[(None, k_tile_idx)],
-                partitioned_smem_a[(None, stage_index)],
-            )
-            cute.copy(
-                _bind_tma_issue(sfa_exec_atom, tma_barrier, multicast_mask),
-                global_sfa_slice[(None, k_tile_idx)],
-                partitioned_smem_sfa[(None, stage_index)],
-            )
+            if cutlass.const_expr(self.weight_evict != "normal"):
+                evict_pol = cutlass.Int64(0x12F0000000000000)
+                if cutlass.const_expr(self.weight_evict == "adaptive"):
+                    if work_tile.valid_tokens_in_cta_tile >= Int32(self.cta_tile_n):
+                        evict_pol = cutlass.Int64(0x1000000000000000)
+                cute.copy(
+                    _with_cache_policy(_bind_tma_issue(a_exec_atom, tma_barrier, multicast_mask), evict_pol),
+                    global_a_slice[(None, k_tile_idx)],
+                    partitioned_smem_a[(None, stage_index)],
+                )
+                cute.copy(
+                    _with_cache_policy(_bind_tma_issue(sfa_exec_atom, tma_barrier, multicast_mask), evict_pol),
+                    global_sfa_slice[(None, k_tile_idx)],
+                    partitioned_smem_sfa[(None, stage_index)],
+                )
+            else:
+                cute.copy(
+                    _bind_tma_issue(a_exec_atom, tma_barrier, multicast_mask),
+                    global_a_slice[(None, k_tile_idx)],
+                    partitioned_smem_a[(None, stage_index)],
+                )
+                cute.copy(
+                    _bind_tma_issue(sfa_exec_atom, tma_barrier, multicast_mask),
+                    global_sfa_slice[(None, k_tile_idx)],
+                    partitioned_smem_sfa[(None, stage_index)],
+                )
         return ab_pipeline_state
 
     @cute.jit
@@ -1227,6 +1268,7 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
         kernel_extension: BlockScaledSwapAbFc12Extension,
         trigger_dependents_when_drained: bool = False,
         progress_mbarrier=None,
+        late_claim_gate_k_tiles: Optional[Tuple[int, int]] = None,
         shared_fc1_tma_a_tensor: Optional[cute.Tensor] = None,
         shared_fc1_tma_a_atom: Optional[cute.CopyAtom] = None,
         shared_fc1_tma_sfa_tensor: Optional[cute.Tensor] = None,
@@ -1281,8 +1323,12 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
         routed_shared_sfa = None if self.heterogeneous_shared else shared_fc1_sfa_exec_atom
         routed_shared_sfa2 = None if self.heterogeneous_shared else shared_fc2_sfa_exec_atom
 
+        # The claim gate: TMA-A arrives on progress_mbarrier once per unit. By default right after it takes the unit
+        # (Done included). With late_claim_gate_k_tiles = (FC1, FC2), an FC1 / FC2 unit arrives right before it loads
+        # the k tile that many k tiles before its end (0: before its first k tile), and Done does not arrive.
+        late_claim_gate = progress_mbarrier is not None and late_claim_gate_k_tiles is not None
         work_tile = sched_consumer.consume_work()
-        if cutlass.const_expr(progress_mbarrier is not None):
+        if cutlass.const_expr(progress_mbarrier is not None and not late_claim_gate):
             with cute.arch.elect_one():
                 cute.arch.mbarrier_arrive(progress_mbarrier)
         while work_tile.is_valid_tile:
@@ -1293,6 +1339,14 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
             else:
                 iket.range_push("tma_weight_fc2")
             k_tile_count = self._phase_k_tile_count(phase)
+            claim_gate_k_tile = None
+            if cutlass.const_expr(late_claim_gate):
+                claim_gate_k_tile = Int32(0)
+                k_tiles_before_end = Int32(late_claim_gate_k_tiles[1])
+                if self._is_fc1_gemm(phase):
+                    k_tiles_before_end = Int32(late_claim_gate_k_tiles[0])
+                if k_tiles_before_end > Int32(0):
+                    claim_gate_k_tile = cutlass.max(k_tile_count - k_tiles_before_end, Int32(0))
             if cutlass.const_expr(self.heterogeneous_shared):
                 if self._is_shared_phase(phase):
                     shared_kind = (
@@ -1317,6 +1371,8 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
                         ab_pipeline,
                         ab_pipeline_state,
                         Int32(self.shared_weight_tx_count),
+                        progress_mbarrier=progress_mbarrier if late_claim_gate else None,
+                        claim_gate_k_tile=claim_gate_k_tile,
                     )
                 else:
                     ab_pipeline_state = self._issue_tma_a_tile(
@@ -1329,6 +1385,8 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
                         k_tile_count,
                         ab_pipeline,
                         ab_pipeline_state,
+                        progress_mbarrier=progress_mbarrier if late_claim_gate else None,
+                        claim_gate_k_tile=claim_gate_k_tile,
                     )
             else:
                 ab_pipeline_state = self._issue_tma_a_tile(
@@ -1343,10 +1401,12 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
                     k_tile_count,
                     ab_pipeline,
                     ab_pipeline_state,
+                    progress_mbarrier=progress_mbarrier if late_claim_gate else None,
+                    claim_gate_k_tile=claim_gate_k_tile,
                 )
             iket.range_pop()
             work_tile = sched_consumer.consume_work()
-            if cutlass.const_expr(progress_mbarrier is not None):
+            if cutlass.const_expr(progress_mbarrier is not None and not late_claim_gate):
                 with cute.arch.elect_one():
                     cute.arch.mbarrier_arrive(progress_mbarrier)
 
@@ -1391,6 +1451,8 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
         thread_mma_sfb = tiled_mma_sfb.get_slice(self.mma_cta_index)
         real_b, _ = kernel_extension.get_gmem_tensor("b", template_b_tensor, work_tile)
         real_sfb, _ = kernel_extension.get_gmem_tensor("sfb", template_sfb_tensor, work_tile)
+        if cutlass.const_expr(self.cta_tile_n == 192 and is_fc1 is not None):
+            real_b = cute.domain_offset((work_tile.tile_n_idx * Int32(64), 0, 0), real_b)
         if cutlass.const_expr(self.use_2cta_instrs and not self.batch_invariant):
             if not self.is_leader_cta:
                 load_shift = dynamic_mainloop.compute_non_leader_cta_load_shift(
@@ -1563,9 +1625,12 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
                 # Refined scale factors are counted per expert; the peek bit tracks token readiness, not this pool.
                 expert_idx = work_tile.expert_idx
                 # The refine publishes one count per column part of each block.
-                expert_sf_blocks = ceil_div(expert_sizes[expert_idx], Int32(self.sf_padding_block)) * Int32(
-                    fc1_sf_parts_per_block
-                )
+                if cutlass.const_expr(self.cta_tile_n == 192):
+                    expert_sf_blocks = ceil_div(expert_sizes[expert_idx], Int32(192)) * Int32(2 * fc1_sf_parts_per_block)
+                else:
+                    expert_sf_blocks = ceil_div(expert_sizes[expert_idx], Int32(self.sf_padding_block)) * Int32(
+                        fc1_sf_parts_per_block
+                    )
                 spin_wait(fc1_sf_ready_pointer + expert_idx, lambda value: value == expert_sf_blocks, scope="gpu")
             else:
                 # FC2 waits for its token block's FC1 tiles, shared FC2 for the shared ones; shared FC1 has no wait.
@@ -1725,7 +1790,7 @@ class BlockScaledSwapAbFc12MainloopGenSpecialized(SharedKindMainloopMixin, Kerne
                         wait_ready(routed_metadata_ready_flag)
                         iket.range_pop()
                         routed_inputs_ready = Int32(1)
-                tile_pool_base = work_tile.cumulative_data_physical_row + work_tile.tile_n_idx * Int32(self.cta_tile_n)
+                tile_pool_base = work_tile.cumulative_data_physical_row + work_tile.tile_n_idx * Int32(self.token_slot_stride)
                 # The MMA issues a dynamic instruction N, so under two-CTA
                 # instructions the pair splits that runtime extent rather than the
                 # static tile: the non-leader's local row zero is the midpoint of
