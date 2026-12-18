@@ -14,12 +14,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 """
 
-import contextlib
-import dataclasses
-import enum
 import functools
 import hashlib
-import inspect
 import json
 import os
 import re
@@ -578,103 +574,3 @@ def build_and_load_cute_dsl_kernel(
         export_compile_fn=export_compile_fn,
     )
     return spec.build_and_load()
-
-
-def _key_value(value: Any) -> Any:
-    """A process-independent rendering of one kernel-key component."""
-    if value is None or type(value) in (bool, int, float, str):
-        return value
-    if isinstance(value, enum.Enum):
-        return (type(value).__module__, type(value).__qualname__, value.name)
-    if isinstance(value, type):
-        return (value.__module__, value.__qualname__)
-    if dataclasses.is_dataclass(value):
-        return (
-            type(value).__module__,
-            type(value).__qualname__,
-            tuple(
-                (field.name, _key_value(getattr(value, field.name)))
-                for field in dataclasses.fields(value)
-            ),
-        )
-    if isinstance(value, (tuple, list)):
-        return tuple(_key_value(item) for item in value)
-    import torch
-
-    if isinstance(value, torch.dtype):
-        return str(value)
-    raise TypeError(
-        f"no stable CuTe-DSL kernel-key rendering for {type(value).__qualname__}"
-    )
-
-
-def cute_dsl_kernel_name(prefix: str, key: Any) -> str:
-    """On-disk kernel name for ``key``: ``prefix`` and a digest of its rendering.
-
-    ``key`` may hold None, bools, ints, floats, strings, enums, types (e.g.
-    CuTe-DSL dtypes), torch dtypes, dataclasses and tuples/lists of these;
-    anything else raises ``TypeError`` rather than being weakened into a name
-    that two kernels could share.
-    """
-    digest = hashlib.sha256(repr(_key_value(key)).encode()).hexdigest()
-    return f"{prefix}_{digest[:40]}"
-
-
-def cute_dsl_disk_cached(
-    module_name: str,
-    key_files: Sequence[str],
-    *,
-    enable_tvm_ffi: bool = True,
-) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
-    """Persist the CuTe-DSL kernels a compile function returns.
-
-    For a compile function memoized with ``functools.cache``, whose arguments
-    therefore already determine the kernel it compiles: they name the kernel
-    in the disk cache, which keys the source in ``key_files`` as
-    ``build_and_load_cute_dsl_kernel`` does. An argument named
-    ``device_index`` selects the device the kernel is compiled under (and so
-    the compile target); only that device's compute capability enters the
-    name. Arguments without a stable rendering (see ``cute_dsl_kernel_name``)
-    bypass the disk cache.
-
-    ``enable_tvm_ffi`` states how the function compiles (see
-    :class:`JitSpecCuteDsl`). Put ``functools.cache`` outside this decorator.
-    """
-
-    def decorator(compile_fn: Callable[..., Any]) -> Callable[..., Any]:
-        signature = inspect.signature(compile_fn)
-
-        @functools.wraps(compile_fn)
-        def wrapper(*args: Any, **kwargs: Any) -> Any:
-            bound = signature.bind(*args, **kwargs)
-            bound.apply_defaults()
-            key = dict(bound.arguments)
-            device_index = key.pop("device_index", None)
-            if device_index is None:
-                device = contextlib.nullcontext()
-            else:
-                import torch
-
-                device = torch.cuda.device(device_index)
-                key["device_index"] = torch.cuda.get_device_capability(device_index)
-            with device:
-                try:
-                    kernel_name = cute_dsl_kernel_name(
-                        compile_fn.__name__, tuple(key.items())
-                    )
-                except TypeError as e:
-                    logger.warning(
-                        f"CuTe-DSL disk cache bypassed for {module_name}: {e}"
-                    )
-                    return compile_fn(*args, **kwargs)
-                return build_and_load_cute_dsl_kernel(
-                    module_name,
-                    kernel_name,
-                    lambda: compile_fn(*args, **kwargs),
-                    key_files,
-                    enable_tvm_ffi=enable_tvm_ffi,
-                )
-
-        return wrapper
-
-    return decorator

@@ -11176,33 +11176,38 @@ def _cutedsl_low_latency_blockscaled_gemm_runner(
                     use_scale=scale_tensor is not None,
                     use_bias=bias_tensor is not None,
                 )
-                from ..jit.cute_dsl_core import (
-                    build_and_load_cute_dsl_kernel,
-                    cute_dsl_kernel_name,
-                )
+                from ..gdn_kernels.cute_dsl_cache_naming import make_kernel_name
+                from ..jit.cute_dsl_core import build_and_load_cute_dsl_kernel
                 from .kernels.cute_dsl import low_latency_blockscaled_gemm
 
-                # cache_key[0] is the device, whose compile target the
-                # module directory keys; the bias pointer's alignment is its
-                # element size, which c_cutlass_dtype determines.
-                compiled_gemm = build_and_load_cute_dsl_kernel(
-                    "gemm_low_latency_blockscaled",
-                    cute_dsl_kernel_name("gemm", cache_key[1:]),
-                    lambda: cute.compile(
-                        gemm,
-                        fake_a_ptr,
-                        fake_sfa_ptr,
-                        fake_b_ptr,
-                        fake_sfb_ptr,
-                        fake_c_ptr,
-                        fake_scale_ptr,
-                        fake_bias_ptr,
-                        dummy_mnkl,
-                        make_fake_stream(),
-                    ),
-                    (low_latency_blockscaled_gemm.__file__, __file__),
-                    enable_tvm_ffi=False,
-                )
+                # The on-disk name is the rest of cache_key: its device
+                # (cache_key[0]) only selects the compile target, which the
+                # module directory keys. The bias pointer's alignment is its
+                # element size, which c_cutlass_dtype determines. Persisted as
+                # a plain object file (no TVM-FFI): the kernel is launched
+                # with CuTe pointers, which the reloaded function accepts.
+                with torch.cuda.device(a.device):
+                    compiled_gemm = build_and_load_cute_dsl_kernel(
+                        "gemm_low_latency_blockscaled",
+                        make_kernel_name("gemm", *cache_key[1:]),
+                        lambda: cute.compile(
+                            gemm,
+                            fake_a_ptr,
+                            fake_sfa_ptr,
+                            fake_b_ptr,
+                            fake_sfb_ptr,
+                            fake_c_ptr,
+                            fake_scale_ptr,
+                            fake_bias_ptr,
+                            dummy_mnkl,
+                            make_fake_stream(),
+                        ),
+                        extra_key_files=(
+                            low_latency_blockscaled_gemm.__file__,
+                            __file__,
+                        ),
+                        enable_tvm_ffi=False,
+                    )
                 _CUTEDSL_LOW_LATENCY_BLOCK_SCALED_KERNEL_CACHE[cache_key] = (
                     compiled_gemm
                 )
