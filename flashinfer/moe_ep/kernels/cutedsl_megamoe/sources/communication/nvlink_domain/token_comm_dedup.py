@@ -974,6 +974,9 @@ class _DedupMetadataPushRouter(KernelComponent):
                     smallest = size_matrix[Int32(0), min_expert]
                     for min_rank in cutlass.range_constexpr(1, self.world_size):
                         smallest = cutlass.min(smallest, size_matrix[Int32(min_rank), min_expert])
+                    if cutlass.const_expr(self.ll_route_exchange):
+                        # The matrix holds LL words (count + 1), which only the HELPER's copy has decoded.
+                        smallest = smallest - Int32(1)
                     min_source_count[min_expert] = smallest
         cute.arch.sync_threads()
         start_count = Int32(0)
@@ -1030,6 +1033,8 @@ class _DedupMetadataPushRouter(KernelComponent):
                     for ring_position in cutlass.range_constexpr(self.world_size):
                         source_rank = (destination_rank + Int32(ring_position)) % Int32(self.world_size)
                         source_count = size_matrix[source_rank, expert]
+                        if cutlass.const_expr(self.ll_route_exchange):
+                            source_count = source_count - Int32(1)  # LL word (count + 1)
                         before_round = cutlass.min(source_count, round_begin)
                         ahead_of_local = Int32(Int32(ring_position) < local_ring_position)
                         destination_position = (

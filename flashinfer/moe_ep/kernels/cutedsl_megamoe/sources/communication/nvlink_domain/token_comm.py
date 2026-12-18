@@ -160,10 +160,7 @@ def _copy_atom(dtype, num_bits_per_copy: int):
     return cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), dtype, num_bits_per_copy=num_bits_per_copy)
 
 
-# FlashInfer keeps the interleave of source ranks in the token pool off by default; the source's default is
-# 128. With the interleave on, the Rubin Standard kernel hangs at four ranks (VENDOR.md). An implementation
-# description that gives pool_source_interleave still gets it.
-DEFAULT_POOL_SOURCE_INTERLEAVE: int = 0
+DEFAULT_POOL_SOURCE_INTERLEAVE: int = 128
 
 
 class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
@@ -1022,6 +1019,9 @@ class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
                     smallest = size_matrix[Int32(0), min_expert]
                     for min_rank in cutlass.range_constexpr(1, self.world_size):
                         smallest = cutlass.min(smallest, size_matrix[Int32(min_rank), min_expert])
+                    if cutlass.const_expr(self.ll_route_exchange):
+                        # The matrix holds LL words (count + 1), which only the HELPER's copy has decoded.
+                        smallest = smallest - Int32(1)
                     min_source_count[min_expert] = smallest
         cute.arch.sync_threads()
         source_metadata = self._device_workspace.ptr(self.sorted_metadata_region)
@@ -1086,6 +1086,8 @@ class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
                         for ring_position in cutlass.range_constexpr(self.ranks_per_node):
                             source_rank = (destination_rank + Int32(ring_position)) % Int32(self.ranks_per_node)
                             source_count = size_matrix[source_rank, expert]
+                            if cutlass.const_expr(self.ll_route_exchange):
+                                source_count = source_count - Int32(1)  # LL word (count + 1)
                             before_round = cutlass.min(source_count, round_begin)
                             ahead_of_local = Int32(Int32(ring_position) < local_ring_position)
                             destination_position = (

@@ -130,12 +130,20 @@ check; the source combines both into one range check.
 
 The source interleaves the source ranks inside each expert of the token pool
 by default (`DEFAULT_POOL_SOURCE_INTERLEAVE = 128` in
-`sources/communication/nvlink_domain/token_comm.py`). FlashInfer sets that
-default to 0, which is the behaviour before this update. With the interleave
-on, the Rubin Standard kernel hangs at four ranks in
+`sources/communication/nvlink_domain/token_comm.py`), and FlashInfer keeps
+that default. The push CTA computes the interleaved position of a record from
+every source's route count for the expert. With the ready-tagged route
+exchange described under
+[Retained integration changes](#retained-integration-changes) those counts
+arrive as `count + 1`, so the push CTA subtracts 1 before it uses them, in
+`token_comm.py` and `token_comm_dedup.py`. This is an in-tree change made
+after the export (manifest hashes updated); preserve it across future
+snapshot refreshes. Without it, the records of an expert that receives routes
+from another rank are placed one row too far for each source ahead in the
+ring, and the reader waits on the rows left unwritten. After a refresh, run
 `tests/moe_ep/test_moe_ep_sm107_block_scaled_mega_multirank.py` and
-`tests/moe_ep/test_sm107_shared_expert.py`. An implementation description
-that gives `pool_source_interleave` still gets the interleave.
+`tests/moe_ep/test_sm107_shared_expert.py` at four ranks on Rubin: the Rubin
+Standard kernel hung in both with the interleave on before this change.
 
 Verify every Python file against the manifest and reject missing or extra
 files. The exporter, provider patches and release patch are maintained with
@@ -169,7 +177,10 @@ communication settings and separate compiled identities.
 
 Rubin inference can use ready-tagged route records for fused dispatch within
 one NVLink domain. With this exchange, each activation pull waits on its own
-record. Staged dispatch, dedicated communication CTAs, and deduplicated
+record, and each rank publishes its per-expert route counts as `count + 1`,
+so a zero word reads as not yet arrived. Every reader of those words
+subtracts 1: the helper CTA, the route total of the push CTA and its source
+interleave. Staged dispatch, dedicated communication CTAs, and deduplicated
 epilogue-tail combine use the fenced protocol.
 Apply the route-exchange patch from the source export records and check the
 four updated file hashes when refreshing the package.
