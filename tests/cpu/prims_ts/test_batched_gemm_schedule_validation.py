@@ -3638,12 +3638,10 @@ def test_runner_cli_failed_reference_check_returns_nonzero(monkeypatch):
             True,
             4,
         ),
-        (["--benchmark", "--locality-pools"], True, None),
     ),
     ids=(
         "locality_split_benchmark",
         "locality_split_benchmark_pools",
-        "benchmark_pools",
     ),
 )
 def test_runner_cli_locality_benchmark_and_pools(
@@ -3674,7 +3672,63 @@ def test_runner_cli_locality_pools_requires_profile_or_benchmark():
     import flashinfer.prims_ts.batched_gemm.batched_gemm_run as batched_gemm_run
 
     with pytest.raises(SystemExit):
-        batched_gemm_run.main(["--locality-pools"])
+        batched_gemm_run.main(
+            ["--locality-split", "weights_output", "--locality-pools"]
+        )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("mode", ("--benchmark", "--profile"))
+def test_runner_cli_locality_pools_requires_locality_split(monkeypatch, mode):
+    import flashinfer.prims_ts.batched_gemm.batched_gemm_run as batched_gemm_run
+
+    def unexpected(**kwargs):
+        raise AssertionError("--locality-pools without a split must not launch")
+
+    for name in ("reference_check", "benchmark", "profile"):
+        monkeypatch.setattr(batched_gemm_run, name, unexpected)
+
+    with pytest.raises(SystemExit):
+        batched_gemm_run.main([mode, "--locality-pools"])
+
+
+@pytest.mark.cpu_only
+def test_flops_formula_counts_both_locality_sides():
+    from flashinfer.prims_ts.batched_gemm.batched_gemm_run import FLOPS_FORMULA
+    from flashinfer.prims_ts.batched_gemm.config_types import LocalitySplit
+
+    shape = dict(num_tokens=64, top_k=2, problem_n=256, problem_k=512)
+    single = FLOPS_FORMULA(**shape)
+    assert single == 2.0 * 64 * 2 * 256 * 512
+    assert FLOPS_FORMULA(**shape, locality_split=int(LocalitySplit.OFF)) == single
+    for split in (
+        LocalitySplit.WEIGHTS_OUTPUT,
+        LocalitySplit.WEIGHTS_ACTIVATIONS_OUTPUT,
+    ):
+        assert FLOPS_FORMULA(**shape, locality_split=int(split)) == 2 * single
+
+
+@pytest.mark.cpu_only
+def test_auto_scale_c_budgets_peak_multiple():
+    from types import SimpleNamespace
+
+    from flashinfer.prims_ts.batched_gemm.batched_gemm_config import ActKind, DType
+    from flashinfer.prims_ts.batched_gemm.batched_gemm_run import _resolve_scale_c
+
+    cfg = SimpleNamespace(
+        dtype_c=int(DType.E2M1),
+        uses_global_scales=True,
+        is_bf16_mma=False,
+        has_cast_a=False,
+        is_fp8_mma=False,
+        act_kind=int(ActKind.RELU2),
+        has_gemm1_clamp_limit=False,
+    )
+    kwargs = dict(cfg=cfg, in_hidden=4096, scale_gate_value=1.0)
+    base = _resolve_scale_c(None, **kwargs)
+    assert base < 1.0
+    assert _resolve_scale_c(None, **kwargs, peak_multiple=4.0) == base / 4
+    assert _resolve_scale_c(0.5, **kwargs, peak_multiple=4.0) == 0.5
 
 
 @pytest.mark.cpu_only

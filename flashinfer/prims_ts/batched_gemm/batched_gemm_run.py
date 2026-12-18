@@ -899,9 +899,18 @@ def _auto_scale_c_applies(cfg) -> bool:
 
 
 def _resolve_scale_c(
-    scale_c_value, *, cfg, in_hidden: int, scale_gate_value: float
+    scale_c_value,
+    *,
+    cfg,
+    in_hidden: int,
+    scale_gate_value: float,
+    peak_multiple: float = 1.0,
 ) -> float:
-    """Choose a power-of-two output scale that avoids NVFP4 saturation."""
+    """Choose a power-of-two output scale that avoids NVFP4 saturation.
+
+    ``peak_multiple`` scales the predicted peak for outputs that are a known
+    multiple of the generated data's output.
+    """
     if scale_c_value is not None:
         return float(scale_c_value)
     if not _auto_scale_c_applies(cfg):
@@ -918,6 +927,7 @@ def _resolve_scale_c(
         predicted_peak = 48.0 * scale_gate_value**2 * variance
     else:
         predicted_peak = 12.0 * abs(scale_gate_value) * variance
+    predicted_peak *= peak_multiple
     target = 0.75 * _NVFP4_OUTPUT_MAX
     if predicted_peak <= target:
         return 1.0
@@ -2322,6 +2332,9 @@ def reference_check(
         cfg=cfg,
         in_hidden=in_hidden,
         scale_gate_value=scale_gate_value,
+        # Locality checks admit only linear and RELU2 outputs, and only RELU2
+        # is auto-scaled: side 1's doubled block scales give it 4x the output.
+        peak_multiple=4.0 if cfg.uses_locality_split else 1.0,
     )
 
     _validate_swap_ab_out_hidden(cfg, out_hidden)
@@ -2792,6 +2805,9 @@ def reference_check(
     c_touched = None
     sf_c_touched = None
     sf_c_guard = None
+    # Whole C / SF-C allocations when the views below exclude their guards.
+    c_alloc = None
+    sf_c_alloc = None
     if cfg.has_output_block_scaling:
         c_numel = _quantized_c_numel(cfg, c_pitch, logical_output_n)
         c_guard_bytes = (
@@ -2823,6 +2839,7 @@ def reference_check(
             device=device,
         )
         output_guard_value = _C_STRIDE_SENTINEL_U8
+        c_alloc, sf_c_alloc = c_storage, sf_c_torch
         c_guard = c_storage[c_numel:]
         c_guard.fill_(output_guard_value)
         c_storage = c_storage[:c_numel]
@@ -3210,6 +3227,8 @@ def reference_check(
     side1_c_torch = None
     side1_c_storage = None
     side1_sf_c_torch = None
+    side1_c_guard = None
+    side1_sf_c_guard = None
     side1_output_scale = None
     if cfg.uses_locality_split:
         # Side 1 gets its own output buffer and weights whose output is a known
@@ -3264,12 +3283,22 @@ def reference_check(
                     "locality activation-split checks require BF16 or "
                     "block-scaled activations"
                 )
-        side1_c_storage = c_storage.clone()
-        if c_torch is not None:
-            side1_c_torch = side1_c_storage.as_strided(
-                c_torch.size(), c_torch.stride(), c_torch.storage_offset()
-            )
-        side1_sf_c_torch = sf_c_torch.clone()
+        # Clone whole allocations so side 1 keeps side 0's guards and stride
+        # sentinels. Each allocation starts at storage offset 0, so its views'
+        # offsets carry over to the clone.
+        side1_c_alloc = (c_storage if c_alloc is None else c_alloc).clone()
+        side1_sf_c_alloc = (sf_c_torch if sf_c_alloc is None else sf_c_alloc).clone()
+
+        def side1_view(view, alloc):
+            if view is None:
+                return None
+            return alloc.as_strided(view.size(), view.stride(), view.storage_offset())
+
+        side1_c_storage = side1_view(c_storage, side1_c_alloc)
+        side1_c_torch = side1_view(c_torch, side1_c_alloc)
+        side1_c_guard = side1_view(c_guard, side1_c_alloc)
+        side1_sf_c_torch = side1_view(sf_c_torch, side1_sf_c_alloc)
+        side1_sf_c_guard = side1_view(sf_c_guard, side1_sf_c_alloc)
         locality_counters = torch.zeros(2, dtype=torch.int32, device=device)
         if cfg.has_output_block_scaling or cfg.uses_fp8_output:
             side1_c_dp = make_ptr(
@@ -3626,6 +3655,16 @@ def reference_check(
             return diagnostics, c_logical.detach().clone()
         return diagnostics
 
+    # (C, SF-C, C guard, SF-C guard) per side; side 1 shares side 0's layout.
+    guarded_sides = [(c_storage, sf_c_torch, c_guard, sf_c_guard)]
+    if side1_c_storage is not None:
+        guarded_sides.append(
+            (side1_c_storage, side1_sf_c_torch, side1_c_guard, side1_sf_c_guard)
+        )
+
+    def side_suffix(side):
+        return f" on locality side {side}" if len(guarded_sides) > 1 else ""
+
     if c_row_stride:
         if c_touched is None:
             c_touched = torch.zeros_like(c_storage, dtype=torch.bool)
@@ -3640,31 +3679,36 @@ def reference_check(
             if cfg.has_output_block_scaling or cfg.uses_fp8_output
             else _C_STRIDE_SENTINEL_F
         )
-        if (c_storage.reshape(-1)[~c_touched] != expect).any().item():
-            print("Strided output wrote outside its partition")
-            return _return_diagnostics(
-                False, reason="strided output wrote outside its partition"
-            )
-        if (
-            sf_c_touched is not None
-            and (sf_c_torch.reshape(-1)[~sf_c_touched] != _C_STRIDE_SENTINEL_U8)
-            .any()
-            .item()
-        ):
-            print("Strided SF output wrote outside its partition")
-            return _return_diagnostics(
-                False, reason="strided scale output wrote outside its partition"
-            )
+        for side, (storage, sf, _, _) in enumerate(guarded_sides):
+            where = side_suffix(side)
+            if (storage.reshape(-1)[~c_touched] != expect).any().item():
+                print(f"Strided output wrote outside its partition{where}")
+                return _return_diagnostics(
+                    False, reason=f"strided output wrote outside its partition{where}"
+                )
+            if (
+                sf_c_touched is not None
+                and (sf.reshape(-1)[~sf_c_touched] != _C_STRIDE_SENTINEL_U8)
+                .any()
+                .item()
+            ):
+                print(f"Strided SF output wrote outside its partition{where}")
+                return _return_diagnostics(
+                    False,
+                    reason=f"strided scale output wrote outside its partition{where}",
+                )
 
     if output_guard_elements > 0:
-        guard_changed = (c_guard != output_guard_value).any().item()
-        if sf_c_guard is not None:
-            guard_changed |= (sf_c_guard != output_guard_value).any().item()
-        print(f"Output guard changed: {guard_changed}")
-        if guard_changed:
-            return _return_diagnostics(
-                False, reason="output or scale guard was modified"
-            )
+        for side, (_, _, guard, sf_guard) in enumerate(guarded_sides):
+            where = side_suffix(side)
+            guard_changed = (guard != output_guard_value).any().item()
+            if sf_guard is not None:
+                guard_changed |= (sf_guard != output_guard_value).any().item()
+            print(f"Output guard changed{where}: {guard_changed}")
+            if guard_changed:
+                return _return_diagnostics(
+                    False, reason=f"output or scale guard was modified{where}"
+                )
 
     # Routed MoE kernels are only required to write rows/columns that map to
     # real tokens. Expert padding remains outside the observable output, so do
@@ -4347,8 +4391,9 @@ def _build_launch_io(
     freshly zeroed scheduler counters. A launch exhausts the counters: only
     :func:`run` resets them before each launch.
     ``locality_pools`` places each side's weights, outputs and counter in its
-    locality-domain memory pool; shared activations keep the default
-    allocation, as in the localized MoE path.
+    locality-domain memory pool, plus its activations when the config splits
+    them; shared activations keep the default allocation, as in the localized
+    MoE path. It requires a locality-split config.
     """
     cfg_overrides = _resolve_runtime_sm_arch(cfg_overrides)
     launch_early_exit_max_token_ctas = resolve_early_exit_max_token_ctas(
@@ -4366,6 +4411,8 @@ def _build_launch_io(
         )
     if cfg.dense_single_expert and (num_experts != 1 or top_k != 1):
         raise ValueError("dense_single_expert requires num_experts=top_k=1")
+    if locality_pools and not cfg.uses_locality_split:
+        raise ValueError("locality_pools requires a locality-split config")
 
     torch.manual_seed(seed)
     device = input_device
@@ -5519,18 +5566,21 @@ def FLOPS_FORMULA(
     problem_k=None,
     tile_n=None,
     tile_k=None,
+    locality_split=int(LocalitySplit.OFF),
     **_,
 ) -> float:
     """MoE batched-GEMM FLOPs: each of ``top_k`` routed token copies does an
     ``N x K`` matmul (2 FLOPs per MAC). ``N`` (out_hidden) already spans the
     gate+up halves for gated activations, so this counts the full MMA work.
+    Locality-split launches compute both sides, as in :func:`benchmark`.
     """
     n = problem_n if problem_n is not None else tile_n
     k = problem_k if problem_k is not None else tile_k
     if n is None or k is None:
         return float("nan")
     routed_tokens = num_tokens * top_k
-    return 2.0 * routed_tokens * n * k
+    sides = 1 if int(locality_split) == int(LocalitySplit.OFF) else 2
+    return sides * 2.0 * routed_tokens * n * k
 
 
 def benchmark_compiled(
@@ -6398,7 +6448,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "Allocate each side's weights, outputs and counter in its "
-            "locality-domain memory pool; activations stay striped."
+            "locality-domain memory pool. Activations also go to each side's "
+            "pool with --locality-split weights_activations_output; otherwise "
+            "they stay striped. Requires --locality-split."
         ),
     )
     parser.add_argument(
@@ -6494,6 +6546,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--profile cannot be combined with --benchmark or --validate-only")
     if args.locality_pools and not (args.profile or args.benchmark):
         parser.error("--locality-pools requires --profile or --benchmark")
+    if args.locality_pools and args.locality_split == "off":
+        parser.error("--locality-pools requires --locality-split")
     overrides = _parse_overrides(args)
     input_device = "cpu" if args.host_input_gen else "cuda"
 
