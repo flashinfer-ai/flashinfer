@@ -11,11 +11,7 @@ checks them against the snapshot's ``_exports``.
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import NamedTuple
-
-SNAPSHOT_PACKAGE = "flashinfer.moe_ep.kernels.cutedsl_internal"
-SNAPSHOT_ROOT = Path(__file__).resolve().parents[1] / "kernels" / "cutedsl_internal"
 
 
 class InternalKernel(NamedTuple):
