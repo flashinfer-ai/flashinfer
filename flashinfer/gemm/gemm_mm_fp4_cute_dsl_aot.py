@@ -14,20 +14,21 @@ See the License for the specific language governing permissions and
 limitations under the License.
 """
 
-"""jit-cache provider operation for ``mm_fp4(backend="cute-dsl")`` (SM100).
+"""jit-cache provider operation for ``mm_fp4(backend="cute-dsl")``.
 
-The SM100 persistent and cluster split-K kernels key on the tactic and the L2
-policy only (M/N/K and the occupancy are launch arguments), so the forms are
-the tactics the runner launches, untuned or autotuned, for the public model
-shapes in ``scripts/gen_cute_dsl_aot_fp4_forms.py``. Packaged: NVFP4, bf16
-output, scalar alpha, PDL. Other forms still compile on demand.
+The kernels key on the tactic and the L2 policy only (M/N/K and the occupancy
+are launch arguments), so the forms are the tactics the runner launches,
+untuned or autotuned, for the public model shapes in
+``scripts/gen_cute_dsl_aot_fp4_forms.py``: the SM100 persistent and cluster
+split-K kernels, plus on SM107 the SM103 and SM107 kernels. Packaged:
+NVFP4, bf16 output, scalar alpha, PDL. Other forms still compile on demand.
 """
 
 import functools
 
 from ..jit.cute_dsl_aot import CuteDslAOTOperation
 
-_ARCHS = frozenset({"sm100a", "sm103a"})
+_ARCHS = frozenset({"sm100a", "sm103a", "sm107a"})
 
 
 @functools.cache

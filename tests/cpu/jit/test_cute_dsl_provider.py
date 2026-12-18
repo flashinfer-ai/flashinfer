@@ -277,13 +277,24 @@ def test_mm_mxfp8_provider_covers_runner_tactics(monkeypatch, sm_count):
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("arch,cc", [("sm100a", (10, 0)), ("sm103a", (10, 3))])
-@pytest.mark.parametrize("sm_count", [148, 160])
+@pytest.mark.parametrize(
+    "arch,cc,sm_count",
+    [
+        ("sm100a", (10, 0), 148),
+        ("sm100a", (10, 0), 160),
+        ("sm103a", (10, 3), 148),
+        ("sm103a", (10, 3), 160),
+        ("sm107a", (10, 7), 160),
+        ("sm107a", (10, 7), 224),
+    ],
+)
 def test_mm_fp4_provider_covers_runner_tactics(monkeypatch, arch, cc, sm_count):
     """For model shapes in the table, every kernel mm_fp4's cute-dsl runner
     launches untuned or profiles (NVFP4, bf16 out, PDL, scalar alpha) is
     packaged, under the name and source hash the runtime looks up."""
     pytest.importorskip("cutlass")
+    if arch == "sm107a":
+        pytest.importorskip("cutlass.utils.rubin_helpers")
     import types
 
     import torch
@@ -314,6 +325,8 @@ def test_mm_fp4_provider_covers_runner_tactics(monkeypatch, arch, cc, sm_count):
     requested = set()
 
     def request(tactic, m):
+        if tactic[4] == "sm103" and tactic[5] is False:
+            return  # not shipped: needs a CuTe DSL with CopyStgOp
         key = _mm_fp4_cache_key(
             16,
             tactic,
@@ -327,23 +340,24 @@ def test_mm_fp4_provider_covers_runner_tactics(monkeypatch, arch, cc, sm_count):
     # Llama-3.1-70B TP8 and Qwen3-235B-A22B TP8 attention.
     for n, k in ((1280, 8192), (8192, 1024), (7168, 8192), (8192, 3584), (1280, 4096)):
         for m in (1, 3, 8, 16, 17, 32, 64, 200, 1024, 4096):
-            a = torch.empty((m, k // 2), dtype=torch.uint8, device="meta")
-            b = torch.empty((k // 2, n), dtype=torch.uint8, device="meta")
-            out = torch.empty((m, n), dtype=torch.bfloat16, device="meta")
-            alpha = torch.empty((1,), device="meta")
-            inputs = [a, b, None, None, alpha, None, out, None, None, None]
-            for tactic in runner.get_valid_tactics(inputs, None):
-                request(tactic, m)
+            # The autotuner enumerates tactics on inputs at the bucket's M.
+            if m in (1, 8, 16, 32, 64, 1024, 4096):
+                a = torch.empty((m, k // 2), dtype=torch.uint8, device="meta")
+                b = torch.empty((k // 2, n), dtype=torch.uint8, device="meta")
+                out = torch.empty((m, n), dtype=torch.bfloat16, device="meta")
+                alpha = torch.empty((1,), device="meta")
+                inputs = [a, b, None, None, alpha, None, out, None, None, None]
+                for tactic in runner.get_valid_tactics(inputs, None):
+                    request(tactic, m)
             request(
-                gemm_base._select_sm100_mm_fp4_splitk_tactic(
-                    m, n, k, sm_count, True, cc[1]
-                )
-                or gemm_base._select_sm100_mm_fp4_cute_dsl_tactic(
-                    m, n, k, sm_count, 16
+                gemm_base._select_mm_fp4_cute_dsl_untuned_tactic(
+                    m, n, k, sm_count, cc[1], True, True, arch == "sm107a"
                 ),
                 m,
             )
     assert requested <= set(configs), sorted(requested - set(configs))[:5]
+    if arch == "sm107a":
+        assert {"sm103", "sm107"} <= {name.split("_")[5] for name in requested}
 
     spec = operation.make_spec(next(iter(configs.values())))
     assert spec.expected_meta["source_sha256"] == cute_dsl_core._hash_source_files(
