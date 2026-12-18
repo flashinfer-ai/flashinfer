@@ -25,7 +25,6 @@ from .bank import build_bank
 SUPPORTED_COMPUTE_CAPABILITY = (10, 0)
 MAX_K = 64
 MAX_BATCH_SIZE = 128
-ROUTES = ("selective", "full")
 
 
 class TopKHeadResult(NamedTuple):
@@ -117,7 +116,7 @@ class SelectiveTopKHead:
         self._live = buffer(dtype=torch.int32)
         self._err = buffer(dtype=torch.int32)
         self._fell_back = buffer(dtype=torch.bool)
-        self._route: Optional[str] = None
+        self._all_rows = False
 
         # Triton builds the TMA descriptor of ``rescore`` in memory it requests
         # per launch. Under CUDA graph capture the request is served from the
@@ -126,13 +125,12 @@ class SelectiveTopKHead:
             size, dtype=torch.int8, device=device
         )
         self._screen = ScreenGemm(self._bank.codes, self._hidden, self._screen_out)
-        # Compile every kernel variant now: a first call inside CUDA graph
-        # capture must not compile.
+        # Compile the kernels of ``run`` now, because a first call inside CUDA
+        # graph capture must not compile.
         self._live.fill_(max_batch_size)
         no_penalty = buffer(1, vocab).expand(max_batch_size, vocab)
         for penalty in (None, no_penalty):
-            for route in ROUTES:
-                self._launch(route, penalty)
+            self._launch(penalty)
         torch.cuda.synchronize(device)
 
     @property
@@ -155,7 +153,6 @@ class SelectiveTopKHead:
         penalty: Optional[torch.Tensor] = None,
         *,
         live_rows: Optional[Union[int, torch.Tensor]] = None,
-        route: str = "selective",
     ) -> TopKHeadResult:
         """Return the ordered top-k scores and token ids of each live row.
 
@@ -164,15 +161,12 @@ class SelectiveTopKHead:
         hidden : torch.Tensor
             ``[max_batch_size, D]`` BF16, contiguous, on the head's device.
         penalty : Optional[torch.Tensor]
-            ``[max_batch_size, V]`` FP32 added to the scores. No entry may be
-            positive on the selective route.
+            ``[max_batch_size, V]`` FP32 added to the scores. No entry of a
+            live row may be positive.
         live_rows : Optional[Union[int, torch.Tensor]]
             Number of leading rows of ``hidden`` that hold real requests.
             Defaults to all rows. Pass a 0-dim int32 CUDA tensor to change the
             count between replays of a captured graph.
-        route : str
-            ``"selective"`` rescoring only the rows the screen keeps, or
-            ``"full"`` rescoring every row.
 
         Returns
         -------
@@ -181,10 +175,30 @@ class SelectiveTopKHead:
             next call overwrites. They have ``live_rows`` rows when it is an
             integer and ``max_batch_size`` rows otherwise. Ties are ordered by
             ascending token id. When ``fell_back`` is true the values and ids
-            are not valid and the caller reruns with ``route="full"``.
+            are not valid and the caller reruns on the dense head
+            (:func:`flashinfer.gemm.dense_topk_head`).
         """
-        if route not in ROUTES:
-            raise ValueError(f"route must be one of {ROUTES}, got {route!r}")
+        return self._run(hidden, penalty, live_rows, all_rows=False)
+
+    def _run_all_rows(
+        self,
+        hidden: torch.Tensor,
+        penalty: Optional[torch.Tensor] = None,
+        *,
+        live_rows: Optional[Union[int, torch.Tensor]] = None,
+    ) -> TopKHeadResult:
+        """The reference the tests compare ``run`` with. It rescores every
+        vocabulary row, costs several times the dense head and compiles on
+        first use."""
+        return self._run(hidden, penalty, live_rows, all_rows=True)
+
+    def _run(
+        self,
+        hidden: torch.Tensor,
+        penalty: Optional[torch.Tensor],
+        live_rows: Optional[Union[int, torch.Tensor]],
+        all_rows: bool,
+    ) -> TopKHeadResult:
         rows, depth = self.max_batch_size, self.hidden_size
         if (
             hidden.dtype != torch.bfloat16
@@ -217,16 +231,16 @@ class SelectiveTopKHead:
             self._live.fill_(live_rows)
             shown = live_rows
         self._hidden[:rows].copy_(hidden)
-        self._launch(route, penalty)
+        self._launch(penalty, all_rows)
         return TopKHeadResult(self._values[:shown], self._ids[:shown], self._fell_back)
 
-    def _launch(self, route: str, penalty: Optional[torch.Tensor]) -> None:
+    def _launch(self, penalty: Optional[torch.Tensor], all_rows: bool = False) -> None:
         kn, tr = self._kernels, self._triton
         m, v, d, k = self._m, self.vocab_size, self.hidden_size, self.k
         has_penalty = penalty is not None
         pen = penalty if has_penalty else self._cutoff
         pen_stride = penalty.stride(0) if has_penalty else 0
-        full = route == "full"
+        full = all_rows
         groups, capw = self._groups, self.max_candidates
         if not full:
             kn.hidden_norm[(m,)](
@@ -326,7 +340,7 @@ class SelectiveTopKHead:
             num_warps=4,
         )
         torch.ne(self._err, 0, out=self._fell_back)
-        self._route = route
+        self._all_rows = all_rows
 
     def _kth_cutoff(self, source: torch.Tensor, tiles: int, reset: bool) -> None:
         kn, tr = self._kernels, self._triton
@@ -336,7 +350,7 @@ class SelectiveTopKHead:
             self._count,
             self._err,
             self._live,
-            self._m,
+            self.max_batch_size,
             tiles,
             tr.next_power_of_2(tiles),
             self.k,
@@ -356,7 +370,7 @@ class SelectiveTopKHead:
         """
         kn = self._kernels
         error = int(self._err)
-        if self._route == "full":
+        if self._all_rows:
             counts = [self.vocab_size] * self._groups
         else:
             counts = [
@@ -364,7 +378,6 @@ class SelectiveTopKHead:
             ]
         tiles = sum(-(-c // kn.RESCORE_ROWS) for c in counts)
         return {
-            "route": self._route,
             "rows_kept": sum(counts),
             "tiles": tiles,
             "waves": -(-tiles // self._programs),

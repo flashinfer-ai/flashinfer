@@ -1,7 +1,7 @@
 """Selective vocabulary head on SM100: ordered top-k scores without scoring every token."""
 
 import torch
-from flashinfer.gemm import selective_topk_head
+from flashinfer.gemm import dense_topk_head, selective_topk_head
 from flashinfer.sampling import top_p_sampling_from_probs
 
 vocab, hidden_size, rows, k = 65536, 1024, 16, 20
@@ -14,11 +14,12 @@ hidden = (weight[targets].float() * 40 + noise).to(torch.bfloat16)
 
 # Quantizes the weight to INT8 and compiles the kernels; do this once at model load.
 head = selective_topk_head(weight, k, rows)
+# The head to rerun on when the selective result is not valid (see the README).
+dense = dense_topk_head(weight, k, rows)
 
 result = head.run(hidden)
 if bool(result.fell_back):
-    # The selective result is not valid (see the README); score every row.
-    result = head.run(hidden, route="full")
+    result = dense.run(hidden)
 values, ids = result.values, result.ids  # FP32 [rows, k] descending, int64 [rows, k]
 print(head.stats())
 

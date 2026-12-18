@@ -42,9 +42,9 @@ def selective_topk_head(
     The returned head computes, for each row of a BF16 hidden-state batch, the
     ``k`` largest entries of ``hidden @ weight.T`` and their token ids. An INT8
     copy of ``weight`` gives an interval around every score; only the rows whose
-    interval can reach the top ``k`` are rescored in BF16. The result equals the
-    head's own full route (``route="full"``), which rescores every row with the
-    same kernel, in score bits, token ids and order.
+    interval can reach the top ``k`` are rescored in BF16. The result has the
+    score bits, token ids and order that the head's BF16 rescoring kernel gives
+    when it scores every vocabulary row.
 
     Parameters
     ----------
@@ -58,15 +58,16 @@ def selective_topk_head(
         Rows of every hidden-state batch passed to ``run``, at most 128. A
         batch may hold fewer live rows (``live_rows``).
     max_candidates : Optional[int]
-        Longest list of rows a group of 32 hidden states may rescore on the
-        selective route. A call that needs more sets ``fell_back``. Defaults to
-        ``V``, which never cuts a list.
+        Longest list of rows a group of 32 hidden states may rescore. A call
+        that needs more sets ``fell_back``. Defaults to ``V``, which never cuts
+        a list.
 
     Returns
     -------
     SelectiveTopKHead
-        ``head.run(hidden, penalty=None, *, live_rows=None, route="selective")``
-        returns ``(values, ids, fell_back)``. See
+        ``head.run(hidden, penalty=None, *, live_rows=None)`` returns
+        ``(values, ids, fell_back)``. When ``fell_back`` is true the caller
+        reruns on :func:`dense_topk_head`. See
         ``flashinfer/experimental/selective_refinement/README.md``.
     """
     _check_arguments(weight, k, max_batch_size)
@@ -88,8 +89,8 @@ def dense_topk_head(
     The returned head runs a full BF16 projection ``hidden @ weight.T`` and then
     a grouped top-k: the largest score of each group of 16 consecutive tokens,
     the best groups by ``flashinfer.top_k``, and a sort of the tokens in those
-    groups. Its output has the layout of :func:`selective_topk_head`, so it can
-    stand in for that head.
+    groups. Its output has the layout of :func:`selective_topk_head`, and a
+    caller reruns on it when that head sets ``fell_back``.
 
     Parameters
     ----------

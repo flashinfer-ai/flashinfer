@@ -1,6 +1,6 @@
 # Selective refinement: vocabulary heads that return the top k (SM100, experimental)
 
-Status: experimental API and experimental backend, JIT-only. Not part of automatic routing.
+Status: experimental API and experimental backend, JIT-only.
 
 `flashinfer.gemm.selective_topk_head` prepares a vocabulary head that returns, for each row of a
 BF16 hidden-state batch, the `k` largest entries of `hidden @ weight.T` with their token ids, in
@@ -9,9 +9,9 @@ interval around every score, and only the rows whose interval can reach the top 
 again in BF16.
 
 `flashinfer.gemm.dense_topk_head` prepares a dense head with the same output: a full
-BF16 projection followed by a grouped top-k. It is the comparison point for the selective head
-and a head for inputs on which the screen keeps most of the vocabulary. It is described under
-[The dense head](#the-dense-head).
+BF16 projection followed by a grouped top-k. A caller reruns on it when the selective head sets
+its fallback flag, and uses it alone for inputs on which the screen keeps most of the vocabulary.
+It is described under [The dense head](#the-dense-head).
 
 ```
 screen   = INT8 codes (per-row scale) x BF16 hidden       one GEMM over the whole vocabulary
@@ -40,25 +40,25 @@ variable. Triton and CuTe DSL (`nvidia-cutlass-dsl`) must be installed.
 
 ```python
 import torch
-from flashinfer.gemm import selective_topk_head
+from flashinfer.gemm import selective_topk_head, dense_topk_head
 
 # weight: BF16 [V, D] output embedding on an SM100 GPU.
 head = selective_topk_head(weight, k=20, max_batch_size=96)  # quantizes and compiles
+dense = dense_topk_head(weight, k=20, max_batch_size=96)     # the head to rerun on
 
-result = head.run(hidden)                    # hidden: BF16 [96, D]
+result = head.run(hidden, penalty)           # BF16 [96, D] hidden, optional penalty
 if bool(result.fell_back):
-    result = head.run(hidden, route="full")  # same kernel over every vocabulary row
+    result = dense.run(hidden, penalty)      # full BF16 projection, then top-k
 values, ids = result.values, result.ids      # FP32 [96, 20] descending, int64 [96, 20]
 ```
 
-`head.run(hidden, penalty=None, *, live_rows=None, route="selective")`:
+`head.run(hidden, penalty=None, *, live_rows=None)`:
 
 - `penalty` is an FP32 `[max_batch_size, V]` tensor added to the scores before selection, for
-  logit bias or banned tokens (`-inf`). On the selective route no entry may be positive.
+  logit bias or banned tokens (`-inf`). No entry of a live row may be positive.
 - `live_rows` is the number of leading rows that hold requests. The other rows are padding: their
   content is ignored and their outputs are not meaningful. An integer trims the returned views; a
   0-dim int32 CUDA tensor returns all rows and can change between replays of a CUDA graph.
-- `route="full"` scores every vocabulary row with the rescoring kernel.
 
 The returned `values` and `ids` are views of buffers the head owns, overwritten by the next call.
 A call allocates nothing after construction, so it can be captured in a CUDA graph; the fallback
@@ -68,13 +68,14 @@ result.
 
 ## What "exact" covers
 
-The selective route returns the same score bits, token ids and order as `route="full"` of the
-same head. Both routes score a token with the same kernel code, and the intervals are built so
+The selective head returns the score bits, token ids and order that its BF16 rescoring kernel
+gives when it scores every vocabulary row. The intervals are built so
 that a row outside them cannot be among the `k` best: the error bound covers the INT8
 quantization residual, the FP32 accumulation of both GEMMs and the BF16 rounding of the screen
 output, each rounded outward. Ties are ordered by ascending token id, including a tie at
 position `k`. `tests/experimental/test_selective_refinement.py` checks the interval arithmetic on
-the CPU and the equality of the two routes on the GPU.
+the CPU and, on the GPU, compares the selective result with the same scoring kernel run over
+every vocabulary row.
 
 Equality with a dense BF16 projection is a measured property that the module does not
 guarantee. A dense GEMM accumulates in a different order, so a score can differ by one BF16 step. On the test inputs the top-k scores and
@@ -83,21 +84,24 @@ one BF16 step and print the number of differing entries.
 
 ## The fallback flag
 
-`fell_back` is true when the selective result is not valid:
+`fell_back` is true when the selective result is not valid. There are four conditions:
 
-- a group of 32 hidden rows needs more than `max_candidates` vocabulary rows (the default,
-  `V`, never triggers this);
-- `penalty` has a positive entry;
-- `live_rows` is outside `[1, max_batch_size]`;
-- a live row has fewer than `k` finite scores.
+1. A group of 32 hidden rows needs more than `max_candidates` vocabulary rows. This cannot
+   happen with the default `max_candidates = V`.
+2. `penalty` has a positive entry in a live row.
+3. A `live_rows` tensor holds a count outside `[1, max_batch_size]`. An integer `live_rows`
+   outside that range raises `ValueError`.
+4. A live row has fewer than `k` scores other than `-inf` and NaN.
 
-The caller then reruns with `route="full"`, which accepts positive penalties. The last two
-conditions are input errors and set the flag on the full route too. Nothing switches routes
-automatically.
+For conditions 1 and 2 the caller runs the dense head on the same `hidden` and `penalty`. The
+dense head accepts a penalty of either sign. Its scores come from a dense GEMM and can differ
+from the selective head's by one BF16 step (see [What "exact" covers](#what-exact-covers)).
 
-`route="full"` is a reference and costs several times a dense head (see
-[Measurements](#measurements)). A caller that needs a valid top-k and can accept scores from a
-different GEMM reruns on the dense head instead.
+Conditions 3 and 4 are input errors, and the dense head does not report them. It has no
+`live_rows` argument and returns all `max_batch_size` rows, so for condition 3 the caller
+corrects its count and reads the rows that hold requests. For condition 4 the dense head
+returns `k` entries for the row without raising or setting a flag, and the entries after the
+last finite score are `-inf`. Its scores must not be NaN.
 
 ## The dense head
 
@@ -146,7 +150,7 @@ the same dimensions (`head.workspace_bytes`, 197 MB at 96 rows for that vocabula
 - Construction quantizes the weight and compiles the kernels (tens of seconds on a cold cache),
   so it belongs to model load.
 - How many rows the screen keeps depends on how peaked the scores are. On flat scores it keeps
-  most of the vocabulary and the selective route costs more than the full route.
+  most of the vocabulary and the selective head costs more than the dense head.
 
 ## Package layout
 
@@ -180,15 +184,14 @@ has 480 samples: 4 batches, 6 rounds, 20 samples.
 | BF16 `F.linear`, then `flashinfer.top_k` with default arguments (unordered result) | 424.4 | 418.6 | 431.7 |
 | Dense head, `projection="torch"` | 383.2 | 377.5 | 393.2 |
 | Selective head | 315.5 | 311.1 | 320.2 |
-| Selective head, `route="full"` | 1567.4 | 1561.5 | 2087.2 |
 
 The dense head with `projection="deep_gemm"` was not timed: DeepGEMM was not installed in the
 environment of this run.
 
 On these inputs the selective head rescored 5,016 to 8,390 (group, token) pairs per call out of
 744,960 (3 groups of 32 rows, 248,320 tokens), in one round of rescoring programs, and never set
-`fell_back`. Its output was equal to `route="full"` in bits, and all 7,680 scores and ids of the
-selective head and of the dense head were equal to `F.linear` followed by a stable sort.
+`fell_back`. All 7,680 scores and ids of the selective head and of the dense head were equal to
+`F.linear` followed by a stable sort.
 
 ## Ownership and graduation
 

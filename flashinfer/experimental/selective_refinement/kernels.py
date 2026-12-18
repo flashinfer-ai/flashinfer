@@ -15,7 +15,7 @@ limitations under the License.
 
 Triton kernels of the selective vocabulary head.
 
-Selective route, in launch order:
+``run``, in launch order:
 
 1. ``hidden_norm``: one outward-rounded L2 norm per hidden state.
 2. the INT8 screen GEMM (``screen.py``).
@@ -29,13 +29,15 @@ Selective route, in launch order:
 6. ``rescore``: BF16 scores of the listed rows in 64-row tiles.
 7. ``select_topk``: the ordered top k of the rescored rows.
 
-The full route runs ``rescore`` over every vocabulary row, takes the cutoff
-from the per-tile maxima of the exact scores and ends in ``select_topk``. Both
-routes compute a score with the same tile shape and accumulation order.
+The reference of the tests (``_run_all_rows``) runs ``rescore`` over every
+vocabulary row, takes the cutoff from the per-tile maxima of the exact scores
+and ends in ``select_topk``. It computes a score with the same tile size and
+accumulation order as ``run``.
 
 Error bits written to ``ERR``: 1 a row list is longer than its capacity,
-2 the live count is outside [1, M], 4 a live row has fewer than k finite
-scores at or above its cutoff, 8 a penalty is positive.
+2 the live count is outside [1, max_batch_size], 4 a live row has fewer than
+k scores at or above its cutoff that are neither -inf nor NaN, 8 a penalty of
+a live row is positive.
 
 The dense head (``dense.py``) uses ``group_maxima`` and ``expand_groups`` on
 the logits of a dense projection.
@@ -62,8 +64,8 @@ ERR_PENALTY = 8
 
 @triton.jit
 def hidden_norm(H, HN, ERR, D: tl.constexpr, X: tl.constexpr):
-    """HN[row] = ||H[row]|| rounded outward. First launch of the selective
-    route, so program 0 also clears the error bits of the previous call."""
+    """HN[row] = ||H[row]|| rounded outward. First launch of ``run``, so
+    program 0 also clears the error bits of the previous call."""
     row = tl.program_id(0)
     k = tl.arange(0, X)
     h = tl.load(H + row * D + k, k < D, 0).to(tl.float64)
@@ -143,7 +145,7 @@ def kth_cutoff(
     COUNT,
     ERR,
     LIVE,
-    M: tl.constexpr,
+    LIVE_MAX: tl.constexpr,
     NVT: tl.constexpr,
     X: tl.constexpr,
     K: tl.constexpr,
@@ -153,8 +155,9 @@ def kth_cutoff(
 ):
     """CUT[row] = k-th largest of THR[row, :NVT], counted with multiplicity.
 
-    Program 0 checks the live count and, with RESET, clears the row-list
-    counts, so the selective route needs no separate reset launch.
+    Program 0 checks the live count, which must be in [1, LIVE_MAX], and,
+    with RESET, clears the row-list counts, so ``run`` needs no separate
+    reset launch.
     """
     row = tl.program_id(0)
     i = tl.arange(0, X)
@@ -163,7 +166,7 @@ def kth_cutoff(
     tl.store(CUT + row, tl.max(tl.where(i == K - 1, xs, -float("inf")), 0))
     if row == 0:
         live = tl.load(LIVE)
-        tl.atomic_or(ERR, tl.where((live < 1) | (live > M), 2, 0))
+        tl.atomic_or(ERR, tl.where((live < 1) | (live > LIVE_MAX), 2, 0))
         if RESET:
             t = tl.arange(0, XT)
             tl.store(COUNT + t, tl.zeros((XT,), tl.int32), t < NT)
@@ -237,12 +240,12 @@ def rescore(
 
     ``row_p`` is WORK[q // BH, p], or p itself when FULL. The G programs share
     the tasks (one task = BR rows of one group) round-robin. FULL also writes
-    the maximum of every task to TMAX for the cutoff of the full route.
+    the maximum of every task to TMAX for the cutoff of the reference.
     """
     pid = tl.program_id(0)
     s_ix = tl.arange(0, XS)
     if FULL:
-        # First launch of the full route: clear the previous call's error bits.
+        # First launch of the reference, so clear the previous call's error bits.
         if pid == 0:
             tl.store(ERR, 0)
         cnt = tl.where(s_ix < NS, V, 0)

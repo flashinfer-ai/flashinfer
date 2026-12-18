@@ -14,8 +14,6 @@ top-k scores and token ids of each row:
                        ``deep_gemm`` is installed.
 ``selective``          ``selective_topk_head``: INT8 screen, then BF16 rescoring
                        of the rows the screen keeps.
-``selective, full``    The selective head with ``route="full"``: its rescoring
-                       kernel over every vocabulary row.
 
 Each arm is captured in a CUDA graph and timed by ``bench_gpu_time``. With
 ``cupti-python`` installed a sample is the GPU time of one replay, from the start
@@ -149,7 +147,6 @@ def make_arms(head, dense_heads, weight, hidden, k):
     if "deep_gemm" in dense_heads:
         arms["deepgemm + grouped"] = lambda: dense_heads["deep_gemm"].run(hidden)
     arms["selective"] = lambda: head.run(hidden)
-    arms["selective, full"] = lambda: head.run(hidden, route="full")
     return arms
 
 
@@ -162,11 +159,6 @@ def check_outputs(head, dense_heads, weight, hidden, k):
     selective = head.run(hidden)
     values, ids = selective.values.clone(), selective.ids.clone()
     stats = head.stats()
-    full = head.run(hidden, route="full")
-    stats["equal_to_full_route"] = bool(
-        torch.equal(values.view(torch.int32), full.values.view(torch.int32))
-        and torch.equal(ids, full.ids)
-    )
     logits = F.linear(hidden, weight).float()
     ref_values, ref_ids = torch.sort(logits, dim=1, descending=True, stable=True)
     ref_values, ref_ids = ref_values[:, :k], ref_ids[:, :k]

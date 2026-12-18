@@ -19,9 +19,9 @@ the selective head (flashinfer.gemm.selective_topk_head) and the dense head
 
 The interval arithmetic and the argument checks run on the CPU. The kernel
 tests need an SM100 GPU with Triton and CuTe DSL installed. The reference of
-the selective route is the head's own full route, which rescores every
-vocabulary row with the same kernel: score bits, token ids and order must be
-equal. The comparison with the dense path (BF16 ``F.linear`` and
+the selective head is its own rescoring kernel run over every vocabulary row
+(``_run_all_rows``): score bits, token ids and order must be equal. The
+comparison with the dense path (BF16 ``F.linear`` and
 ``flashinfer.top_k``) uses a tolerance of one BF16 step because the two
 accumulate in a different order, and prints how many scores differ in bits.
 
@@ -242,12 +242,12 @@ def head32():
         (248320, 4096, 96, 20),
     ],
 )
-def test_selective_equals_full_route(vocab, depth, rows, k):
+def test_selective_equals_all_rows_reference(vocab, depth, rows, k):
     weight, hidden = _inputs(vocab, depth, rows, seed=rows)
     head = selective_topk_head(weight, k, rows)
     selective = _snapshot(head.run(hidden))
     kept = head.stats()["rows_kept"]
-    full = _snapshot(head.run(hidden, route="full"))
+    full = _snapshot(head._run_all_rows(hidden))
     assert not selective[2] and not full[2]
     assert selective[0].shape == (rows, k) and selective[1].shape == (rows, k)
     _assert_same(selective, full)
@@ -283,12 +283,12 @@ def test_matches_flashinfer_top_k_on_dense_logits(head32):
 def test_padding_rows_do_not_change_live_rows(head32):
     head, weight, hidden = head32
     live = 19
-    expected = _snapshot(head.run(hidden, route="full"))
+    expected = _snapshot(head._run_all_rows(hidden))
     dirty = hidden.clone()
     dirty[live:] = float("nan")
     dirty[-1] = 1.0e4
-    for route in ("selective", "full"):
-        got = _snapshot(head.run(dirty, live_rows=live, route=route))
+    for run in (head.run, head._run_all_rows):
+        got = _snapshot(run(dirty, live_rows=live))
         assert not got[2]
         assert got[0].shape[0] == live
         _assert_same(got, (expected[0][:live], expected[1][:live]))
@@ -311,7 +311,7 @@ def test_penalty_is_added_before_selection(head32):
     penalty.scatter_(1, plain[1][:, :3], float("-inf"))
     penalty.scatter_(1, plain[1][:, 3:6], -0.75)
     selective = _snapshot(head.run(hidden, penalty))
-    full = _snapshot(head.run(hidden, penalty, route="full"))
+    full = _snapshot(head._run_all_rows(hidden, penalty))
     assert not selective[2] and not full[2]
     _assert_same(selective, full)
     _assert_ordered(*selective[:2])
@@ -343,7 +343,7 @@ def test_ties_are_ordered_by_token_id():
         weight[token] = weight[edge]
     head = selective_topk_head(weight, k, 8)
     selective = _snapshot(head.run(hidden))
-    full = _snapshot(head.run(hidden, route="full"))
+    full = _snapshot(head._run_all_rows(hidden))
     assert not selective[2] and not full[2]
     _assert_same(selective, full)
     _assert_ordered(*selective[:2])
@@ -367,10 +367,11 @@ def test_ties_are_ordered_by_token_id():
 
 
 @requires_sm100
-def test_fallback_flag_and_full_route():
+def test_fallback_flag_and_dense_rerun():
     k, rows = 20, 32
     weight, hidden = _inputs(VOCAB, DEPTH, rows, seed=5)
     reference = selective_topk_head(weight, k, rows)
+    dense = dense_topk_head(weight, k, rows, projection="torch")
     expected = _snapshot(reference.run(hidden))
     assert not expected[2]
 
@@ -382,21 +383,34 @@ def test_fallback_flag_and_full_route():
     flat = torch.zeros_like(hidden)
     assert _snapshot(small.run(flat))[2]
     assert small.stats()["error_bits"] & ERR_CAPACITY
-    recovered = _snapshot(small.run(flat, route="full"))
+    recovered = _snapshot(small._run_all_rows(flat))
     assert not recovered[2]
     _assert_same(recovered, _snapshot(reference.run(flat)))
+    # The rerun on the dense head gives the same tokens.
+    rerun = _snapshot(dense.run(flat))
+    assert not rerun[2]
+    assert bool((rerun[0] == 0).all())
+    assert torch.equal(rerun[1], recovered[1])
     # The flag clears on the next call that needs no fallback.
     again = _snapshot(small.run(hidden))
     assert not again[2]
     _assert_same(again, expected)
 
-    # A positive penalty invalidates the upper limits of the screen. The full
-    # route accepts it.
+    # A positive penalty invalidates the upper limits of the screen. The dense
+    # head and the all-rows reference accept it.
     penalty = torch.zeros(rows, VOCAB, device="cuda")
     penalty[:, 7] = 5.0
     assert _snapshot(reference.run(hidden, penalty))[2]
     assert reference.stats()["error_bits"] & ERR_POSITIVE_PENALTY
-    full = _snapshot(reference.run(hidden, penalty, route="full"))
+    _assert_equals_dense(
+        _snapshot(dense.run(hidden, penalty)),
+        hidden,
+        weight,
+        k,
+        penalty,
+        "positive penalty",
+    )
+    full = _snapshot(reference._run_all_rows(hidden, penalty))
     assert not full[2]
     _assert_ordered(*full[:2])
     _assert_close_to_dense(full, hidden, weight, k, penalty, "positive penalty")
@@ -406,14 +420,25 @@ def test_fallback_flag_and_full_route():
         live = torch.tensor(count, dtype=torch.int32, device="cuda")
         assert _snapshot(reference.run(hidden, live_rows=live))[2]
         assert reference.stats()["error_bits"] & ERR_LIVE_ROWS
+    # The limit is max_batch_size, also in a head that pads its batch to a
+    # multiple of 8 rows.
+    odd = selective_topk_head(weight, k, rows - 2)
+    live = torch.tensor(rows - 1, dtype=torch.int32, device="cuda")
+    assert _snapshot(odd.run(hidden[: rows - 2].contiguous(), live_rows=live))[2]
+    assert odd.stats()["error_bits"] & ERR_LIVE_ROWS
 
     # Fewer than k finite scores in a row.
     penalty = torch.full((rows, VOCAB), float("-inf"), device="cuda")
     penalty[:, : k - 1] = 0.0
-    for route in ("selective", "full"):
-        assert _snapshot(reference.run(hidden, penalty, route=route))[2]
+    for run in (reference.run, reference._run_all_rows):
+        assert _snapshot(run(hidden, penalty))[2]
         assert reference.stats()["error_bits"] & ERR_TOO_FEW
     assert not _snapshot(reference.run(hidden))[2]
+    # The dense head sets no flag for this input. The row ends in -inf scores.
+    short = _snapshot(dense.run(hidden, penalty))
+    assert not short[2]
+    assert bool(torch.isfinite(short[0][:, : k - 1]).all())
+    assert bool((short[0][:, k - 1] == float("-inf")).all())
 
 
 @requires_sm100
@@ -433,7 +458,7 @@ def test_cuda_graph_replay_with_new_inputs():
         live.fill_(count)
         graph.replay()
         got = _snapshot(captured)
-        expected = _snapshot(eager.run(fresh, live_rows=count, route="full"))
+        expected = _snapshot(eager._run_all_rows(fresh, live_rows=count))
         assert not got[2]
         _assert_same((got[0][:count], got[1][:count]), expected)
     # The fallback flag is produced inside the graph and clears on the next
@@ -463,8 +488,8 @@ def test_head_rejects_bad_arguments(head32):
         head.run(hidden.float())
     with pytest.raises(ValueError, match="penalty must be"):
         head.run(hidden, torch.zeros(32, VOCAB, device="cuda", dtype=torch.float64))
-    with pytest.raises(ValueError, match="route"):
-        head.run(hidden, route="dense")
+    with pytest.raises(TypeError, match="route"):
+        head.run(hidden, route="full")
     for count in (0, 33):
         with pytest.raises(ValueError, match="live_rows"):
             head.run(hidden, live_rows=count)
