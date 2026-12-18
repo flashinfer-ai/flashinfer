@@ -201,3 +201,36 @@ def test_tinygemm_bf16_accepts_aligned_slices_and_k(monkeypatch, input_features)
     out = raw_out[8:].view(M, N)
     assert a.data_ptr() % 16 == 0 and w.data_ptr() % 16 == 0
     assert routergemm._tinygemm_bf16_shape_checks(a, w, out, None, False) is True
+
+
+def test_tinygemm_bf16_sm100_small_k_bias_falls_back_to_reference(monkeypatch):
+    """SM100 tinygemm2_sm100 requires K >= 64; smaller K multiples of 8 fall back."""
+    import flashinfer.gemm.routergemm as rg
+
+    calls = []
+
+    class _FakeMod:
+        def __init__(self, tag):
+            self.tag = tag
+
+        def tinygemm2_op(self, *args):
+            calls.append((self.tag, "ref"))
+
+        def tinygemm2_sm100_op(self, *args):
+            calls.append((self.tag, "sm100"))
+
+    monkeypatch.setattr(rg, "_tinygemm2_wgmma_program", lambda *a, **k: None)
+    monkeypatch.setattr(rg, "_tinygemm2_tcgen05_program", lambda *a, **k: None)
+    monkeypatch.setattr("flashinfer.utils.get_compute_capability", lambda dev: (10, 0))
+    monkeypatch.setattr(rg, "_use_tinygemm2_sm100", lambda dev: True)
+    monkeypatch.setattr(rg, "get_tinygemm2_module", lambda: _FakeMod("ref"))
+    monkeypatch.setattr(rg, "get_tinygemm2_sm100_module", lambda: _FakeMod("sm100"))
+
+    for k, expected in [(8, ("ref", "ref")), (64, ("sm100", "sm100"))]:
+        calls.clear()
+        inp = torch.empty((1, k), dtype=torch.bfloat16, device="cuda")
+        wt = torch.empty((16, k), dtype=torch.bfloat16, device="cuda")
+        out = torch.empty((1, 16), dtype=torch.bfloat16, device="cuda")
+        bias = torch.empty((16,), dtype=torch.bfloat16, device="cuda")
+        rg.tinygemm_bf16(inp, wt, out, bias)
+        assert calls == [expected]

@@ -2890,8 +2890,8 @@ def tinygemm_bf16(
     Requires SM90+ (Hopper or newer).  Raises ``ValueError`` if tensor
     dimensions, dtypes, or alignment constraints are violated.
 
-    On SM100/SM103 (B200/B300 class) devices the bias path dispatches to
-    ``tinygemm2_sm100`` — generated variants of the same kernel with
+    On SM100/SM103 (B200/B300 class) devices the bias path (for
+    ``input_features >= 64``) dispatches to ``tinygemm2_sm100`` — generated variants of the same kernel with
     bit-identical outputs and lower latency (see
     ``csrc/tinygemm2_sm100.cu``).  Set ``FLASHINFER_DISABLE_TINYGEMM2_SM100=1``
     to force the reference implementation everywhere.
@@ -2914,7 +2914,7 @@ def tinygemm_bf16(
         _tinygemm_bf16_cake(program, input, weight, bias, out, backend="cake")
     elif bias is None:
         get_tinygemm2_module().tinygemm2_nobias_op(input, weight, out, use_pdl)
-    elif _use_tinygemm2_sm100(input.device):
+    elif input.shape[1] >= 64 and _use_tinygemm2_sm100(input.device):
         get_tinygemm2_sm100_module().tinygemm2_sm100_op(
             input, weight, bias, out, use_pdl
         )
