@@ -6,7 +6,8 @@ Light imports only: the operators import this module on every call with ``batch_
 from __future__ import annotations
 
 import functools
-from typing import Any, Callable, Dict, Iterable, Tuple
+import re
+from typing import Any, Callable, Dict, Iterable, Optional, Tuple
 
 import torch
 
@@ -57,6 +58,37 @@ def unsupported(
         "The batch-invariant mode never falls back to another kernel; call without batch_invariant=True to use "
         "the regular backends."
     )
+
+
+#: The oldest cuDNN Frontend (major, minor) a batch-invariant call may run: the version that serves every class
+#: FlashInfer hands to cuDNN (the fp32-weight TF32 class, per-tensor fp8 on SM90, the 1x128 / 128x128 block-scaled
+#: e4m3 class at every M).
+CUDNN_FRONTEND_MIN_VERSION = (1, 36)
+CUDNN_FRONTEND_REQUIREMENT = "nvidia-cudnn-frontend >= 1.36"
+
+
+@functools.lru_cache(maxsize=None)
+def _release(version: str) -> Optional[Tuple[int, int]]:
+    # The (major, minor) prefix only: development and pre-release builds of 1.36 (1.36.0.dev..., 1.36.0rc1) pass.
+    m = re.match(r"\s*v?(\d+)\.(\d+)", version)
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def require_cudnn_frontend(class_name: str, cudnn_module: Any) -> None:
+    """Raise :class:`BatchInvariantUnsupportedError` unless ``cudnn_module`` (the imported ``cudnn`` package, or None when
+    it is not importable) reports a version of at least :data:`CUDNN_FRONTEND_MIN_VERSION`. Every batch-invariant call
+    into cuDNN Frontend passes this gate before it builds or runs a graph."""
+    version = getattr(cudnn_module, "__version__", None)
+    release = _release(version) if isinstance(version, str) else None
+    if release is not None and release >= CUDNN_FRONTEND_MIN_VERSION:
+        return
+    if cudnn_module is None:
+        what = "an environment without cuDNN Frontend"
+    elif release is None:
+        what = f"a cuDNN Frontend of unknown version ({version!r})"
+    else:
+        what = f"cuDNN Frontend {version}"
+    raise unsupported(class_name, what, CUDNN_FRONTEND_REQUIREMENT)
 
 
 def compute_capability(device: torch.device) -> Tuple[int, int]:
