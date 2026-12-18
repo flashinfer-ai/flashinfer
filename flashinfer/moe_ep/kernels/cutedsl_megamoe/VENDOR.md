@@ -116,6 +116,13 @@ SM107 adapter still selects; the source has Decode only. The Hopper heuristic
 tables keep the token-bucket fallback for callers that pass only a token
 count; the source requires every model dimension.
 
+Two argument checks keep FlashInfer's wording because tests match their
+messages. `_MetadataPushRouter` raises "Routing metadata supports at most ..."
+before it calls the source's `TokenSrcMetadata.validate_routing_capacity`. The
+Blackwell GenPhase `GenphaseTokenComm` raises "pusher_cta_count must exceed
+..." and leaves a non-positive `sf_pusher_cta_count` to the positive-field
+check; the source combines both into one range check.
+
 Verify every Python file against the manifest and reject missing or extra
 files. The exporter, provider patches and release patch are maintained with
 the source export records and are not included in this package. Make kernel

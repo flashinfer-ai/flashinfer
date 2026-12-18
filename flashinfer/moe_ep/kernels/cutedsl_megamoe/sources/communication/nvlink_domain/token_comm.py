@@ -327,6 +327,11 @@ class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
             value = getattr(self, field_name)
             if value <= 0:
                 raise ValueError(f"{field_name} must be positive, got {value}.")
+        if self.world_size > TokenSrcMetadata.MAX_RANKS or self.topk > TokenSrcMetadata.MAX_TOPK:
+            raise ValueError(
+                f"Routing metadata supports at most {TokenSrcMetadata.MAX_RANKS} ranks "
+                f"and {TokenSrcMetadata.MAX_TOPK} routes per token."
+            )
         TokenSrcMetadata.validate_routing_capacity(
             world_size=self.world_size, topk=self.topk, max_tokens_per_rank=self.max_tokens_per_rank
         )

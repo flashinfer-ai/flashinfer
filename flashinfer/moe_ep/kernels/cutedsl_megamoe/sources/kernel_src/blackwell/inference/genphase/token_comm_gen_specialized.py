@@ -425,13 +425,9 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
         self.token_padding_block = impl_desc["token_padding_block"]
         self.sf_padding_block = impl_desc["sf_padding_block"]
         self.pusher_cta_count = impl_desc["pusher_cta_count"]
-        if not 0 < self.sf_pusher_cta_count < self.pusher_cta_count:
-            # The first sf_pusher_cta_count pushers carry the scale factors and the rest the data: with either
-            # role empty its ready flag never reaches its target (or, at zero, is not waited on at all).
-            raise ValueError(
-                f"GenPhase needs 0 < sf_pusher_cta_count < pusher_cta_count, got {self.sf_pusher_cta_count} "
-                f"scale-factor pushers of {self.pusher_cta_count}."
-            )
+        if self.pusher_cta_count <= self.sf_pusher_cta_count:
+            # The first sf_pusher_cta_count pushers carry the scale factors; at least one more pushes data.
+            raise ValueError(f"pusher_cta_count must exceed {self.sf_pusher_cta_count}, got {self.pusher_cta_count}.")
         self.refine_participant_groups = impl_desc["refine_participant_groups"]
         self.refine_output_stages = impl_desc["refine_output_stages"]
         self.smem_limit_bytes = impl_desc.get("smem_limit_bytes", self.default_smem_limit_bytes)
