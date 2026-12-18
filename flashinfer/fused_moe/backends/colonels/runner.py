@@ -9,6 +9,7 @@ import torch
 
 from ....autotuner import DynamicTensorSpec, TuningConfig, is_in_profile_measurement
 from ....tllm_utils import delay_kernel
+from ....utils import ceil_div, get_device_sm_count
 from ...api import (
     ClampedReLU2,
     ColonelsBf16Config,
@@ -496,13 +497,44 @@ class ColonelsRunner(MoERunner):
             )
         )
 
+    def _tuning_candidates(self, num_tokens, hidden_size):
+        candidates = self._candidate_tactics(num_tokens, hidden_size)
+        # Four-CTA GMEM can win on large prefills even across multiple waves.
+        if (
+            not self.automatic_tactics
+            or num_tokens > 256
+            or get_device_sm_count(self.device) != 152
+        ):
+            return list(candidates)
+
+        routes = num_tokens * self.config.routing.top_k
+        active = min(self.local_experts, routes)
+
+        def max_tiles(bm):
+            # The first route opens a tile. Each additional tile costs BM
+            # routes, with at most one route per token to any expert.
+            extra = min((routes - active) // bm, active * ((num_tokens - 1) // bm))
+            return active + extra + self.shared_experts * ceil_div(num_tokens, bm)
+
+        # On a 152-SM GB300, cluster placement limits four-CTA GMEM to 36
+        # tiles per wave. Keep it when even one CTA per tile could spill.
+        return [
+            t
+            for t in candidates
+            if not (
+                t.variant == "bf16_sm100_gmem_persistent"
+                and t.clusters == 4
+                and 36 < max_tiles(t.block_m) <= 152
+            )
+        ]
+
     def get_valid_tactics(self, inputs, profile):
         self._require_built()
         key = (*inputs[1].shape, inputs[2].dtype != torch.int32)
         if key not in self._valid:
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError("Warm Colonels before CUDA graph capture")
-            candidates = list(self._candidate_tactics(*inputs[1].shape))
+            candidates = self._tuning_candidates(*inputs[1].shape)
             if key[0]:
                 self.runtime.precompile_kernels(candidates, self.kind, self.arch)
             self._valid[key] = [
