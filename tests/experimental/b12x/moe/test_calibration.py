@@ -307,3 +307,62 @@ def test_route_collector_is_cuda_graph_replay_safe() -> None:
     assert buffers.tokens_routed.cpu().tolist() == [2, 4, 2]
     assert buffers.sample_cursor.item() == 4
     assert paired_ready[:4].cpu().tolist() == [1, 1, 1, 1]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_route_collector_ignores_int64_ids_beyond_int32() -> None:
+    """Routing statistics read int64 ids at their stored width: 1 << 32 and
+    (1 << 32) + 1 are not counted as experts 0 and 1, like -1."""
+
+    def collect(topk_ids: torch.Tensor) -> RouteInputBuffers:
+        x = torch.arange(8, dtype=torch.bfloat16, device="cuda").reshape(2, 4)
+        buffers = RouteInputBuffers(
+            enabled=torch.ones(1, dtype=torch.int32, device="cuda"),
+            epoch_counter=_zeros(1, dtype=torch.int64),
+            epoch=_zeros(1, dtype=torch.int64),
+            tokens_routed=_zeros(3, dtype=torch.int64),
+            gate_sum=_zeros(3, dtype=torch.float64),
+            gate_sq_sum=_zeros(3, dtype=torch.float64),
+            input_sq_sum=_zeros(3, 4, dtype=torch.float32),
+            input_weight_sum=_zeros(3, dtype=torch.float64),
+            input_count=_zeros(3, dtype=torch.int64),
+            sample_cursor=_zeros(1, dtype=torch.int64),
+            sample_dropped=_zeros(1, dtype=torch.int64),
+            sample_slots=torch.full((2,), -1, dtype=torch.int32, device="cuda"),
+            sample_values=_zeros(8, 4, dtype=torch.bfloat16),
+            sample_weight=_zeros(8, dtype=torch.float32),
+            sample_observation=_zeros(8, dtype=torch.int64),
+            sample_experts=_zeros(8, 2, dtype=torch.int32),
+            sample_gates=_zeros(8, 2, dtype=torch.float32),
+            sample_split=_zeros(8, dtype=torch.int8),
+        )
+        collect_route_input(
+            x,
+            torch.full((2, 2), 0.5, dtype=torch.float32, device="cuda"),
+            topk_ids,
+            torch.zeros(2, dtype=torch.bool, device="cuda"),
+            buffers,
+            num_experts=3,
+            expert_begin=0,
+            expert_end=3,
+            moment_sample_rate=1,
+            hessian_sample_rate=1,
+            validation_modulus=16,
+            collect_routing=True,
+        )
+        torch.cuda.synchronize()
+        return buffers
+
+    beyond = torch.tensor([[2, 1 << 32], [(1 << 32) + 1, 1]], device="cuda")
+    dropped = torch.tensor([[2, -1], [-1, 1]], device="cuda")
+    got, want = collect(beyond), collect(dropped)
+    assert got.tokens_routed.tolist() == want.tokens_routed.tolist() == [0, 1, 1]
+    for name in ("gate_sum", "input_sq_sum", "input_count"):
+        assert torch.equal(getattr(got, name), getattr(want, name)), name
+    # Sample slots come from an atomic cursor: compare the sampled ids per token.
+    assert torch.equal(got.sample_slots >= 0, want.sample_slots >= 0)
+    taken = (want.sample_slots >= 0).nonzero().flatten()
+    assert torch.equal(
+        got.sample_experts[got.sample_slots[taken].long()],
+        want.sample_experts[want.sample_slots[taken].long()],
+    )

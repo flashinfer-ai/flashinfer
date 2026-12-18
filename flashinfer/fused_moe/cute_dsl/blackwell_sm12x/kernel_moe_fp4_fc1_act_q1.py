@@ -195,6 +195,8 @@ def gather_a_sfa(
                     )
                     cute.copy(g2s_sfa, source, target)
         cute.arch.cp_async_mbarrier_arrive_noinc(a_full + stage)
+        # One cp.async group per stage, so copies into a reused stage never share a group.
+        cute.arch.cp_async_commit_group()
         stage += 1
         if stage == ab_stages:
             stage = cutlass.Int32(0)
@@ -605,6 +607,8 @@ def mma(
         cute.gemm(tiledmma, acc, [tCrA, tCrSFA_frg], [tCrB, tCrSFB_frg], acc)
         if cutlass.const_expr(gated):
             cute.gemm(tiledmma, acc_up, [tCrA, tCrSFA_frg], [tCrG, tCrSFG_frg], acc_up)
+        # Generic-proxy reads of the stage before its TMA (async-proxy) refill.
+        cute.arch.fence_proxy("async.shared", space="cta")
         cute.arch.mbarrier_arrive(a_empty + stage)
         cute.arch.mbarrier_arrive(b_empty + stage)
         stage += 1
@@ -1060,6 +1064,10 @@ class CuteDslSm120MoeNvfp4Fc1ActQ1:
                             wphase,
                         )
                     tile = cons.get_next_tile(sWork, sfull, sempty)
+                # Retire this warp's own cp.async copies before it exits: they complete only through
+                # cp.async.mbarrier.arrive.noinc, and exiting with copies in flight is undefined in PTX.
+                cute.arch.cp_async_commit_group()
+                cute.arch.cp_async_wait_group(0)
 
             if warp_idx == self.load_warp_1:
                 wstage, wphase = i32(0), i32(1)

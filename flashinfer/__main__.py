@@ -23,6 +23,7 @@ import re
 from shutil import which
 import subprocess
 import sys
+import sysconfig
 import tempfile
 
 import click
@@ -307,8 +308,20 @@ def _build_jit_cache_index_url(cuda_index_label: str, nightly: bool) -> str:
     return f"{base_url}/{cuda_index_label}"
 
 
+def _find_uv() -> str | None:
+    """Find uv where it may be when this environment has no pip. `uv run`
+    exports its own path as UV, and `pip install uv` puts it in the
+    environment's scripts directory, which is only on PATH when activated."""
+    candidates = (
+        os.environ.get("UV"),
+        which("uv", path=sysconfig.get_path("scripts")),
+        which("uv"),
+    )
+    return next((uv for uv in candidates if uv and which(uv)), None)
+
+
 def _get_pip_install_cmd() -> list[str]:
-    uv = which("uv")
+    uv = _find_uv()
     if uv is not None:
         try:
             config = (Path(sys.prefix) / "pyvenv.cfg").read_text(encoding="utf-8")
@@ -592,9 +605,30 @@ def collect_env_cmd(as_json):
         click.echo(format_report(report))
 
 
+def _count_local_cubins() -> int:
+    """Count the kernel binaries in FLASHINFER_CUBIN_DIR without any download."""
+    return sum(
+        1
+        for _, _, names in os.walk(FLASHINFER_CUBIN_DIR)
+        for name in names
+        if name.endswith((".cubin", ".so"))
+    )
+
+
 @cli.command("show-config")
-def show_config_cmd():
+@click.option(
+    "--offline",
+    is_flag=True,
+    help=(
+        "Report local state only: count the cubins already in "
+        "FLASHINFER_CUBIN_DIR instead of listing the cubin repository, and "
+        "skip module registration, which can download kernel headers. "
+        "FLASHINFER_SHOW_CONFIG_OFFLINE=1 does the same."
+    ),
+)
+def show_config_cmd(offline):
     """Show configuration"""
+    offline = offline or os.environ.get("FLASHINFER_SHOW_CONFIG_OFFLINE", "0") == "1"
 
     click.secho("=== Version Info ===", fg="yellow")
     click.secho("FlashInfer version:", fg="magenta", nl=False)
@@ -659,15 +693,26 @@ def show_config_cmd():
     # Section: Downloaded Cubins
     click.secho("=== Downloaded Cubins ===", fg="yellow")
 
-    status = get_artifacts_status()
-    num_downloaded = sum(1 for _, exists in status if exists)
-    total_cubins = len(status)
+    if offline:
+        click.secho(
+            f"{_count_local_cubins()} cubins in {FLASHINFER_CUBIN_DIR}"
+            " (offline: repository not listed)",
+            fg="cyan",
+        )
+    else:
+        status = get_artifacts_status()
+        num_downloaded = sum(1 for _, exists in status if exists)
+        total_cubins = len(status)
 
-    click.secho(f"Downloaded {num_downloaded}/{total_cubins} cubins", fg="cyan")
+        click.secho(f"Downloaded {num_downloaded}/{total_cubins} cubins", fg="cyan")
     click.secho("", fg="white")
 
     # Section: Module Status
     click.secho("=== Module Status ===", fg="yellow")
+
+    if offline:
+        click.secho("Skipped (offline)", fg="cyan")
+        return
 
     module_statuses = _ensure_modules_registered()
     if module_statuses:

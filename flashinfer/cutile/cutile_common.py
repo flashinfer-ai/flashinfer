@@ -87,6 +87,25 @@ def _tileiras_supports_arch(tileiras_path: str, sm_arch: str) -> bool:
         return True  # assume supported if we can't check
 
 
+def _tile_arch_supported(tileiras_path, major: int, minor: int) -> bool:
+    if not _tileiras_supports_arch(tileiras_path, f"sm_{major}{minor}"):
+        return False
+    # cuda.tile also compiles through NVRTC; an NVRTC older than the device arch
+    # fails at launch with "invalid value for --gpu-architecture" even when
+    # tileiras itself is fine.
+    try:
+        from cuda.bindings import nvrtc as _nvrtc
+
+        err, num_archs = _nvrtc.nvrtcGetNumSupportedArchs()
+        if int(err) == 0 and num_archs > 0:
+            err, archs = _nvrtc.nvrtcGetSupportedArchs()
+            if int(err) == 0 and (major * 10 + minor) not in list(archs):
+                return False
+    except Exception:
+        pass  # bindings missing/too old — fall through to tileiras verdict
+    return True
+
+
 def is_cuda_tile_available(device=None) -> bool:
     """Return True iff cuTile kernels can actually JIT-compile in this env.
 
@@ -140,37 +159,32 @@ def is_cuda_tile_available(device=None) -> bool:
 
         if torch.cuda.is_available():
             if torch.cuda.is_initialized():
-                major, minor = torch.cuda.get_device_capability(device)
+                candidates = [torch.cuda.get_device_capability(device)]
             else:
                 # torch.cuda.get_device_capability would create a CUDA context
                 # here (#4889); NVML reports the same capability without one.
-                from ..compilation_context import get_visible_device_capabilities
+                from ..compilation_context import (
+                    get_visible_device_capabilities,
+                    get_visible_device_capabilities_by_ordinal,
+                )
 
                 if isinstance(device, str):
                     device = torch.device(device)
                 idx = (
                     device.index if isinstance(device, torch.device) else device
                 ) or 0
-                caps = get_visible_device_capabilities()
-                if idx >= len(caps):
+                caps = get_visible_device_capabilities_by_ordinal()
+                if caps is None:
+                    # Mixed GPUs in an order only CUDA knows: whichever one
+                    # `device` is, every GPU must pass.
+                    candidates = sorted(set(get_visible_device_capabilities()))
+                elif idx >= len(caps):
                     return False
-                major, minor = caps[idx]
-            sm_arch = f"sm_{major}{minor}"
-            if not _tileiras_supports_arch(tileiras_path, sm_arch):
-                return False
-            # cuda.tile also compiles through NVRTC; an NVRTC older than the
-            # device arch fails at launch with "invalid value for
-            # --gpu-architecture" even when tileiras itself is fine.
-            try:
-                from cuda.bindings import nvrtc as _nvrtc
-
-                err, num_archs = _nvrtc.nvrtcGetNumSupportedArchs()
-                if int(err) == 0 and num_archs > 0:
-                    err, archs = _nvrtc.nvrtcGetSupportedArchs()
-                    if int(err) == 0 and (major * 10 + minor) not in list(archs):
-                        return False
-            except Exception:
-                pass  # bindings missing/too old — fall through to tileiras verdict
+                else:
+                    candidates = [caps[idx]]
+            for major, minor in candidates:
+                if not _tile_arch_supported(tileiras_path, major, minor):
+                    return False
     except Exception:
         pass  # no torch or no GPU — skip arch check, let the caller decide
 

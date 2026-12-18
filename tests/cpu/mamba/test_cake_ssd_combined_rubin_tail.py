@@ -2,10 +2,10 @@
 pair program and the per-capability chunk-parallel workspace cap
 (CAKE-2549 round 9, Round A; measured on R200, Hecate lease 799171)."""
 
-import pytest
-
 import importlib
 import math
+
+import pytest
 
 
 def _module():

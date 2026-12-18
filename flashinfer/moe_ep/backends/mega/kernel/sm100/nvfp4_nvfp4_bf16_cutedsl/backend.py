@@ -382,7 +382,7 @@ class Nvfp4CutedslMegaKernelBackend(RetainedBlackwellTuningMixin, MegaKernelBack
             capacity = workspace.x.shape[0]
             if num_tokens < capacity:
                 workspace.topk_idx[num_tokens:capacity].fill_(-1)
-            from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
+            from flashinfer.moe_ep.backends.mega.kernel.quant_stage import (
                 note_staged_tokens,
             )
 
@@ -555,9 +555,7 @@ class Nvfp4CutedslMegaKernelBackend(RetainedBlackwellTuningMixin, MegaKernelBack
         *,
         output: torch.Tensor | None,
     ) -> torch.Tensor:
-        from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
-            staged_tokens,
-        )
+        from flashinfer.moe_ep.backends.mega.kernel.quant_stage import staged_tokens
 
         if self.supports_unfinalized_output:
             raise ValueError("finalize_mode=NONE requires compute_unfinalized()")
@@ -619,9 +617,7 @@ class Nvfp4CutedslMegaKernelBackend(RetainedBlackwellTuningMixin, MegaKernelBack
         workspace: Any,
         transformed_weights: TransformedMegaWeights,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
-            staged_tokens,
-        )
+        from flashinfer.moe_ep.backends.mega.kernel.quant_stage import staged_tokens
 
         if not self.supports_unfinalized_output:
             raise ValueError("compute_unfinalized() requires finalize_mode=NONE")
@@ -706,11 +702,10 @@ class Nvfp4CutedslMegaKernelBackend(RetainedBlackwellTuningMixin, MegaKernelBack
     def _forget_workspace_state(self, workspace) -> None:
         # The fused-stage memo is process-global and keys on
         # topk_idx.data_ptr(); evict only before the final physical free.
-        import sys
-
-        quant_stage = sys.modules.get(
-            "flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification.quant_stage"
+        from flashinfer.moe_ep.backends.mega.kernel.quant_stage import (
+            forget_staged_tokens,
         )
+
         topk_idx = getattr(workspace, "topk_idx", None)
-        if quant_stage is not None and topk_idx is not None:
-            quant_stage.forget_staged_tokens(topk_idx)
+        if topk_idx is not None:
+            forget_staged_tokens(topk_idx)

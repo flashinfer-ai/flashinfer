@@ -142,6 +142,42 @@ def test_kda_state_update_with_supported_or_declined_overwrite(
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("state", ["none", "fp32", "bf16", "fp32_pool"])
+def test_kda_in_kernel_gate_requires_lower_bound(monkeypatch, adapter, state):
+    def no_graph(*args, **kwargs):
+        pytest.fail("an unbounded in-kernel gate reached the cuDNN graph")
+
+    monkeypatch.setattr(adapter, "_create_la_graph", no_graph)
+    q = torch.ones(7, 2, 8)
+    kwargs = {}
+    initial_state = None
+    if state == "fp32_pool":
+        initial_state = torch.full((3, 2, 8, 8), 0.5)
+        kwargs["state_indices"] = torch.tensor([1], dtype=torch.int32)
+    elif state != "none":
+        dtype = torch.float32 if state == "fp32" else torch.bfloat16
+        initial_state = torch.full((1, 2, 8, 8), 0.5, dtype=dtype)
+    seed = None if initial_state is None else initial_state.clone()
+    with pytest.raises(ValueError, match="lower_bound"):
+        adapter.cudnn_recurrent_kda(
+            q,
+            q,
+            q,
+            q,
+            torch.ones(7, 2),
+            A_log=torch.zeros(2),
+            dt_bias=torch.zeros(2, 8),
+            initial_state=initial_state,
+            use_gate_in_kernel=True,
+            lower_bound=None,
+            cu_seqlens=torch.tensor([0, 7], dtype=torch.int32),
+            **kwargs,
+        )
+    if initial_state is not None:
+        assert torch.equal(initial_state, seed)
+
+
+@pytest.mark.cpu_only
 def test_kda_does_not_hide_an_unexpected_graph_build_failure(monkeypatch, adapter):
     def invalid_graph(*args, **kwargs):
         raise ValueError("invalid graph descriptor")

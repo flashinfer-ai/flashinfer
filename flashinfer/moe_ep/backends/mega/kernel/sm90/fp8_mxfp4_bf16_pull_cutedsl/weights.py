@@ -23,6 +23,21 @@ HUMMING_FOLD_M = 64
 HUMMING_FOLD_K = 128
 MXFP4_GATE_UP_INTERLEAVE = 8
 MXFP4_SETUP_EXPERT_CHUNK = 4
+MXFP4_FC1_ACTIVATIONS = ("swiglu", "relu2")
+# ReLU^2 forms one FC2 activation scale per epilogue warpgroup (128 channels;
+# kernel constant Relu2Fc2ActivationScaleK).
+RELU2_FC2_ACT_SCALE_K = 128
+
+
+def fc1_rows(intermediate_size: int, fc1_activation: str = "swiglu") -> int:
+    """FC1 weight rows: gate+up for SwiGLU, one row per channel for ReLU^2."""
+    if fc1_activation not in MXFP4_FC1_ACTIVATIONS:
+        raise ValueError(
+            f"fc1_activation must be one of {MXFP4_FC1_ACTIVATIONS}; "
+            f"got {fc1_activation!r}"
+        )
+    return intermediate_size if fc1_activation == "relu2" else 2 * intermediate_size
+
 
 # Kernel-ready leg:
 #   (packed_weight_K_major, folded_offset, unit_activation_placeholder,
@@ -81,6 +96,7 @@ def _validate_raw_prequantized_weights(
     *,
     intermediate_size: int,
     hidden_size: int,
+    fc1_activation: str = "swiglu",
 ) -> int:
     """Validate the canonical raw packed MXFP4/E8M0 production ABI."""
     import torch
@@ -124,11 +140,12 @@ def _validate_raw_prequantized_weights(
     num_experts = int(weights.w13.shape[0])
     if num_experts <= 0:
         raise MoEEpConfigError("raw MXFP4 weights must contain at least one expert")
+    w13_rows = fc1_rows(intermediate_size, fc1_activation)
     expected = {
-        "w13": (num_experts, 2 * intermediate_size, hidden_size // 2),
+        "w13": (num_experts, w13_rows, hidden_size // 2),
         "w13_scale": (
             num_experts,
-            2 * intermediate_size,
+            w13_rows,
             hidden_size // HUMMING_GROUP_SIZE,
         ),
         "w2": (num_experts, hidden_size, intermediate_size // 2),
@@ -256,14 +273,20 @@ def preprocess_mega_weights(
     hidden_size: int,
     humming_max_range: int = HUMMING_MAX_EXP_RANGE,
     expert_chunk_size: int = MXFP4_SETUP_EXPERT_CHUNK,
+    fc1_activation: str = "swiglu",
 ) -> TransformedMegaWeights:
-    """Raw canonical MXFP4/E8M0 -> kernel-ready Humming four-slot ABI."""
+    """Raw canonical MXFP4/E8M0 -> kernel-ready Humming four-slot ABI.
+
+    ``fc1_activation="relu2"``: ``w13`` holds ``intermediate_size`` non-gated
+    rows, kept in natural order (no gate/up interleave).
+    """
     import torch
 
     num_experts = _validate_raw_prequantized_weights(
         weights,
         intermediate_size=intermediate_size,
         hidden_size=hidden_size,
+        fc1_activation=fc1_activation,
     )
     assert isinstance(weights, PrequantizedMoEWeights)
 
@@ -272,7 +295,9 @@ def preprocess_mega_weights(
         weights.w13_scale,
         max_range=humming_max_range,
         expert_chunk_size=expert_chunk_size,
-        gate_up_intermediate_size=intermediate_size,
+        gate_up_intermediate_size=(
+            None if fc1_activation == "relu2" else intermediate_size
+        ),
     )
     fc2_processed, fc2_offset, fc2_residual = _preprocess_humming_leg_chunked(
         weights.w2,
@@ -307,6 +332,7 @@ def preprocess_mega_weights(
         hidden_size=hidden_size,
         world_size=1,
         num_experts=num_experts,
+        fc1_activation=fc1_activation,
     )
     return transformed
 
@@ -332,6 +358,7 @@ def validate_transformed_mega_weights(
     hidden_size: int,
     world_size: int,
     num_experts: int,
+    fc1_activation: str = "swiglu",
 ) -> None:
     """Validate kernel-ready packed-K weights and Humming metadata."""
     import torch
@@ -354,13 +381,14 @@ def validate_transformed_mega_weights(
         )
     _check_leg_structure(transformed)
     local_experts = num_experts // world_size
+    w13_rows = fc1_rows(intermediate_size, fc1_activation)
     expected = (
         (
             "fc1",
-            (local_experts, hidden_size // 2, 2 * intermediate_size),
+            (local_experts, hidden_size // 2, w13_rows),
             (
                 local_experts,
-                (2 * intermediate_size) // HUMMING_FOLD_M,
+                w13_rows // HUMMING_FOLD_M,
                 hidden_size // HUMMING_FOLD_K,
                 16,
                 16,
@@ -452,7 +480,9 @@ __all__ = [
     "HUMMING_MAX_EXP_RANGE",
     "MXFP4_GATE_UP_INTERLEAVE",
     "MXFP4_SETUP_EXPERT_CHUNK",
+    "RELU2_FC2_ACT_SCALE_K",
     "TransformedMegaWeights",
+    "fc1_rows",
     "preprocess_mega_weights",
     "validate_transformed_mega_weights",
 ]

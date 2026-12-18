@@ -47,7 +47,8 @@
 --routine mm_fp4 --m 512 --n 1024 --k 7168 --out_dtype bfloat16 --backends cudnn cutlass trtllm --use_128x4_sf_layout --use_nvfp4 --autotune --refcheck -vv --generate_repro_command
 
 ## Batch-invariant GEMMs (batch_invariant=True; SM100 / SM103 / SM107). --refcheck also checks the batch_invariant backend bit for bit
-## against the same rows computed alone, in a sub-batch and under a permutation; --autotune profiles the class's top configurations.
+## against the same rows computed alone, in a sub-batch and under a permutation. Among batch_invariant GEMMs, only
+## gemm_fp8_nt_groupwise uses --autotune. In the mm_bf16 example, --autotune tunes the other supported backends.
 --routine mm_bf16 --m 1024 --n 4096 --k 4096 --out_dtype bfloat16 --backends cudnn cutlass batch_invariant --refcheck -vv --generate_repro_command --case_tag "mm_bf16_batch_invariant"
 --routine mm_bf16 --m 1024 --n 4096 --k 4096 --out_dtype bfloat16 --backends cudnn cutlass batch_invariant --autotune --refcheck -vv --generate_repro_command --case_tag "mm_bf16_batch_invariant_autotune"
 --routine bmm_fp8 --batch_size 1 --m 64 --n 4096 --k 4096 --input_dtype fp8_e4m3 --mat2_dtype fp8_e4m3 --out_dtype bfloat16 --backends cudnn cublas cutlass batch_invariant --refcheck -vv --generate_repro_command --case_tag "bmm_fp8_batch_invariant"

@@ -375,7 +375,7 @@ def test_rubin_bi_staging_uses_logical_sf_view_of_padded_native_workspace(monkey
     from flashinfer.moe_ep.backends.mega.kernel.sm107.nvfp4_nvfp4_bf16_cutedsl import (
         staging,
     )
-    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe import pre_unification as shim
+    from flashinfer.moe_ep.backends.mega.kernel import quant_stage
 
     class CudaMetadataTensor(torch.Tensor):
         @property
@@ -400,9 +400,11 @@ def test_rubin_bi_staging_uses_logical_sf_view_of_padded_native_workspace(monkey
     monkeypatch.setenv("FLASHINFER_MEGA_FUSED_STAGE", "0")
     monkeypatch.setenv("FLASHINFER_SM107_MEGA_CHECK_ROUTES", "0")
     monkeypatch.setattr(
-        shim, "fused_quant_stage", lambda *args, **kwargs: calls.append((args, kwargs))
+        quant_stage,
+        "fused_quant_stage",
+        lambda *args, **kwargs: calls.append((args, kwargs)),
     )
-    monkeypatch.setattr(shim, "note_staged_tokens", lambda *args: None)
+    monkeypatch.setattr(quant_stage, "note_staged_tokens", lambda *args: None)
     assert (
         staging.stage_mega_moe_inputs(
             x,

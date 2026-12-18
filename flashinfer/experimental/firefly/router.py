@@ -29,8 +29,6 @@ from .gemm import use_pdl
 from .scatter import zero_row
 
 GMEM = cute.AddressSpace.gmem
-NEG_INF = float("-inf")
-INT_MAX = 0x7FFFFFFF
 
 
 ROUTE_WEIGHT_DTYPES = (

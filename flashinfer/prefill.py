@@ -49,6 +49,9 @@ from .cudnn.prefill import (
     _cudnn_single_token_gqa_ragged_stats_broken,
     _cudnn_supports_direct_seqlens,
     _cudnn_supports_paged_token_offsets,
+    _cudnn_supports_device_split_count,
+    cudnn_class_batch,
+    _cudnn_has_hopper_d256_prefill_engine,
     _cudnn_supports_paged_auto,
     _cudnn_supports_paged_auto_head_dim,
     CudnnPrefillGraph,
@@ -56,6 +59,8 @@ from .cudnn.prefill import (
     _CudnnPrefillPlan,
     _cudnn_prefill_preparation_ready,
     _request_cudnn_prefill_preparation,
+    _OVERRIDE_CACHE_BATCH,
+    _ragged_one_wave_declaration,
     _reuse_cudnn_prefill_preparation,
     background_builds_enabled as _cudnn_background_builds_enabled,
 )
@@ -108,10 +113,12 @@ from .utils import (
     _check_head_dim,
     _check_kv_layout,
     _check_pos_encoding_mode,
+    _check_trtllm_gen_fmha_io,
     _check_workspace_buffer_alignment,
     _get_cache_alibi_slopes_buf,
     _get_cache_buf,
     _get_trtllm_gen_multi_ctas_kv_counter_buffer,
+    get_trtllm_gen_multi_ctas_kv_counter_bytes,
     _resolve_trtllm_gen_multi_ctas_kv_counter_buffer,
     _should_use_fmha_v2_sm120,
     _unpack_paged_kv_cache,
@@ -139,6 +146,63 @@ from .utils import (
     round_up,
     check_trtllm_gen_sm107_only_feature,
 )
+
+
+def _trtllm_gen_check_graph_plan(table, counter, batch_size, num_qo_heads, device):
+    """Refusals of a captured trtllm-gen replan, checked before any live metadata write."""
+    if table is not None and not table.is_contiguous():
+        raise ValueError(
+            "trtllm-gen reads block_tables as a contiguous row-major table; a "
+            "captured plan cannot stage a copy, so pass a contiguous block_tables"
+        )
+    if counter is not None:
+        needed = get_trtllm_gen_multi_ctas_kv_counter_bytes(
+            batch_size, num_qo_heads, get_device_sm_count(device)
+        )
+        if counter.numel() * counter.element_size() < needed:
+            raise ValueError(
+                "this replan needs a larger trtllm-gen multi-CTA counter than the "
+                "captured one; use a separate wrapper"
+            )
+
+
+def _trtllm_gen_block_table(table, cuda_graph):
+    """The native trtllm-gen launchers read the block table as a compact row-major table."""
+    if table is None or table.is_contiguous():
+        return table
+    if cuda_graph:
+        _trtllm_gen_check_graph_plan(table, None, 0, 0, None)
+    return table.contiguous()
+
+
+def _trtllm_gen_counter(old, batch_size, num_qo_heads, device, cuda_graph):
+    """A captured launch keeps the counter's address: reuse it across graph replans."""
+    if cuda_graph and old is not None:
+        _trtllm_gen_check_graph_plan(None, old, batch_size, num_qo_heads, device)
+        return old
+    return _get_trtllm_gen_multi_ctas_kv_counter_buffer(
+        batch_size, num_qo_heads, get_device_sm_count(device), device
+    )
+
+
+def _trtllm_gen_compact_io(out, sinks):
+    """The native launchers write ``out`` and read ``sinks`` as dense blocks from their pointers."""
+    if sinks is not None and not sinks.is_contiguous():
+        sinks = sinks.contiguous()
+    if out is not None and not out.is_contiguous():
+        return torch.empty_like(out, memory_format=torch.contiguous_format), sinks, out
+    return out, sinks, None
+
+
+def _trtllm_gen_paged_v(k_cache, v_cache):
+    """The native paged trtllm-gen launcher addresses V with K's strides."""
+    if v_cache.stride() == k_cache.stride() or v_cache.shape != k_cache.shape:
+        return v_cache
+    v = torch.empty_strided(
+        k_cache.shape, k_cache.stride(), dtype=v_cache.dtype, device=v_cache.device
+    )
+    v.copy_(v_cache)
+    return v
 
 
 def _cudnn_identity_scales(q, k, v, q_scale, k_scale, v_scale):
@@ -870,7 +934,8 @@ def get_batch_prefill_module(backend, *args):
                 q.contiguous(),  # NOTE(Siyuan): without contiguous, the result is incorrect
                 paged_k_cache,
                 paged_v_cache,
-                int_workspace_buffer,
+                # workspace_size describes the float workspace.
+                float_workspace_buffer,
                 block_tables,
                 kv_lens_buffer,
                 max_q_len,
@@ -3698,7 +3763,12 @@ def _hopper_paged_auto_cudnn(
     seq_lens_q=None,
     causal=True,
 ):
-    """H100 D256 admission after the native planner has selected FA3."""
+    """H100 / H200 D256 admission after the native planner has selected FA3 or FA2.
+
+    Batches whose requests are all <= 64 tokens (planned on FA2) need a group of
+    4 or more and a longest request of 32 tokens: below either, cuDNN's
+    short-row plan loses to FA2.
+    """
     if not (
         layout in ("HND", "NHD")
         # The extra storage layouts were qualified only for causal attention.
@@ -3707,13 +3777,15 @@ def _hopper_paged_auto_cudnn(
         and q_dtype in (torch.float16, torch.bfloat16)
         and head_dim_qk == head_dim_vo == 256
         and 1 <= batch <= 32
-        and 16 <= hq <= 48
+        and 8 <= hq <= 48
         and hk > 0
         and hq % hk == 0
         and hq // hk in (1, 2, 4, 8, 16)
         and page_size in (16, 32, 64, 128)
-        and 65 <= max_q <= 16384
-        and max_q <= max_kv <= 32768
+        and 1 <= max_q <= 16384
+        and (max_q > 64 or (causal and hq // hk >= 4 and max_q >= 32))
+        # Keys beyond 32768 and the H200 were qualified only for causal attention.
+        and max_q <= max_kv <= (131072 if causal else 32768)
         and qo_indptr_host.device.type == "cpu"
         and kv_lens is not None
         and kv_lens.device.type == "cpu"
@@ -3739,15 +3811,26 @@ def _hopper_paged_auto_cudnn(
         q * (2 * kv - q + 1) // 2 if causal else q * kv
         for q, kv in zip(queries, lengths, strict=True)
     )
-    if paired_work < 1 << 24:
+    if paired_work < 1 << 22:
         return False
     # The short-query FA2 domain is deliberately retained. Do not transfer
-    # H100 measurements to H20, PCIe H100, or other Hopper devices.
+    # H100 / H200 measurements to H20, PCIe H100, H200 NVL, or other Hopper devices.
     return (
         get_compute_capability(device) == (9, 0)
         and get_device_sm_count(device) == 132
-        and get_device_name(device) == "NVIDIA H100 80GB HBM3"
+        and (
+            get_device_name(device) == "NVIDIA H100 80GB HBM3"
+            or (causal and get_device_name(device) == "NVIDIA H200")
+        )
         and _cudnn_supports_paged_auto()
+        and _cudnn_has_hopper_d256_prefill_engine()
+    )
+
+
+def _fa2_planned_paged_auto_cudnn(*args, causal=True):
+    """FA2-planned plans: Blackwell's rule, or Hopper's for its short batches (<= 64 tokens)."""
+    return _blackwell_paged_auto_cudnn(*args) or _hopper_paged_auto_cudnn(
+        *args, causal=causal
     )
 
 
@@ -3771,6 +3854,8 @@ def _blackwell_ragged_auto_trtllm_gen(
     has_multi_item_scoring,
     has_sinks,
     cuda_graph_enabled,
+    has_independent_lengths=False,
+    has_empty_rows=False,
 ):
     """Ragged DeepSeek MLA prefill (192 / 128) on B200 / B300: trtllm-gen, the kernel
     ``trtllm_ragged_attention_deepseek`` runs, ahead of cuDNN and CUTLASS.
@@ -3795,6 +3880,11 @@ def _blackwell_ragged_auto_trtllm_gen(
         and not has_multi_item_scoring
         and not has_sinks
         and not cuda_graph_enabled
+        # trtllm-gen reads lengths from the indptrs; logical lengths or V / O
+        # offsets apart from them stay on the backends that bind them.
+        and not has_independent_lengths
+        # The ragged kernel's output for an empty Q or KV row is undefined.
+        and not has_empty_rows
     )
 
 
@@ -3841,6 +3931,17 @@ def _blackwell_paged_auto_trtllm_gen(
     )
 
 
+def _short_queries_fit_cudnn(head_dim, batch, max_q):
+    """B200 / B300 short-query classes where cuDNN measured ahead of FA2 (see ``_blackwell_paged_auto_cudnn``)."""
+    if max_q < 16:
+        return False
+    if head_dim == 256:
+        return max_q >= 32
+    if head_dim == 64:
+        return batch <= 16 or max_q >= 32
+    return batch <= 16 or max_q > 64
+
+
 def _blackwell_paged_auto_cudnn(
     device,
     layout,
@@ -3861,12 +3962,20 @@ def _blackwell_paged_auto_cudnn(
     seq_lens_q=None,
     versus_trtllm_gen=False,
 ):
-    """Causal paged prefill on B200 / B300: cuDNN once the attended work amortizes its launch.
+    """Causal paged prefill on B200 / B300 / Rubin: cuDNN once the attended work amortizes its launch.
 
-    Short-query batches (every request <= 128 tokens) reach cuDNN only with an
-    HND cache, a power-of-two group, at most 64 requests and a 2K-32K cache
-    (D128: 2K or more). Elsewhere cuDNN's short-row plans do not pack or split
-    and lose to FA2.
+    Short-query batches (every request <= 128 tokens) reach cuDNN on B200 / B300
+    only with a power-of-two group, at most 64 requests and a cache of 4K or
+    more (2K with a group of 8 or more at D >= 128; 32K at most with an NHD
+    cache, which has no short-row plan). Their longest request needs 16 tokens
+    (32 at D256, and at D64 past 16 requests); past 16 requests D128 needs more
+    than 64, where cuDNN's unsplit short-row plan loses to FA2. Rubin's
+    short-row plans do not pack or split yet, so Rubin keeps them on FA2.
+
+    Pages of 1 / 2 / 4 / 8 keys reach cuDNN on B200 / B300 for bf16 D128 chunks
+    longer than 128 tokens with 4Mi or more attended pairs: FA2 gathers such
+    pages at a fraction of its page-16 speed while cuDNN's paged plans do not.
+    Everything else at these pages stays on FA2 (unmeasured or slower).
     """
     if not (
         layout in ("HND", "NHD")
@@ -3874,7 +3983,7 @@ def _blackwell_paged_auto_cudnn(
         and q_dtype in (torch.bfloat16, torch.float16)
         and head_dim_qk == head_dim_vo
         and head_dim_qk in (64, 128, 256)
-        and page_size in (16, 32, 64)
+        and page_size in (1, 2, 4, 8, 16, 32, 64)
         and batch > 0
         and 8 <= hq <= 64
         and hk > 0
@@ -3914,7 +4023,18 @@ def _blackwell_paged_auto_cudnn(
         work = hq * total_q * max_kv
         longest = max_kv
         fresh = all(q == max_kv for q in queries)
+    cc = get_compute_capability(device)
     short = max(queries) <= 128
+    if page_size < 16:
+        # Measured guards only: the shared floor and arch list below may widen.
+        return (
+            not short
+            and head_dim_qk == 128
+            and q_dtype == torch.bfloat16
+            and work >= 4 * 1024 * 1024
+            and cc in ((10, 0), (10, 3))
+            and _cudnn_supports_paged_auto_head_dim(head_dim_qk)
+        )
     group = hq // hk
     if versus_trtllm_gen and not (
         # Where trtllm-gen also serves the plan, cuDNN must beat it (see
@@ -3925,16 +4045,17 @@ def _blackwell_paged_auto_cudnn(
     ):
         return False
     if short and not (
-        layout == "HND"
+        cc != (10, 7)
         and group & (group - 1) == 0
         and batch <= 64
-        and longest >= 2048
-        and (head_dim_qk == 128 or longest <= 32768)
+        and (longest >= 4096 or (longest >= 2048 and group >= 8 and head_dim_qk >= 128))
+        and (layout == "HND" or longest <= 32768)
+        and _short_queries_fit_cudnn(head_dim_qk, batch, max(queries))
     ):
         return False
     return (
-        work >= 4 * 1024 * 1024
-        and get_compute_capability(device) in ((10, 0), (10, 3))
+        work >= 2 * 1024 * 1024
+        and cc in ((10, 0), (10, 3), (10, 7))
         and _cudnn_supports_paged_auto_head_dim(head_dim_qk)
     )
 
@@ -3993,6 +4114,13 @@ _RAGGED_AUTO_ORDER_ENV = "FLASHINFER_RAGGED_AUTO_BACKEND_ORDER"
 
 # (head_dim_qk, head_dim_vo) pairs validated against FA2 on the cuDNN path.
 _CUDNN_RAGGED_AUTO_HEAD_DIMS = frozenset({(128, 128), (192, 128), (256, 256)})
+# SM100 / SM103 / SM107, bf16 causal: cuDNN ran D64 at 0.50-0.60x FA2 and
+# 0.63-0.77x CUTLASS, D512 at 0.45-0.52x FA2. Frontend kernels serve D64, and
+# D512 on SM107 / SM120; SM100 / SM103 D512 uses a backend engine that leads FA2
+# from cuDNN 9.24 (#10755 follow-up).
+_CUDNN_RAGGED_AUTO_WIDE_HEAD_DIMS = frozenset({(64, 64), (512, 512)})
+# SM120 takes only D512 (0.48x FA2); D64-D256 measure at parity with FA2.
+_CUDNN_RAGGED_AUTO_SM12X_HEAD_DIMS = frozenset({(512, 512)})
 
 # (head_dim_qk, head_dim_vo) pairs `auto` may route to CUTLASS. `DISPATCH_head_dim`
 # in csrc/fmha_cutlass_sm100.cu accepts exactly (192,128), (128,128) and (64,64);
@@ -4122,8 +4250,17 @@ def _blackwell_ragged_auto_upgrade(
     needs_window_or_sinks = window_left >= 0 or has_sinks
     for backend in _blackwell_ragged_auto_order(head_dim_qk, head_dim_vo):
         if backend == "cudnn":
+            dims = (head_dim_qk, head_dim_vo)
             if (
-                is_sm100a_supported(device)
+                (
+                    is_sm100a_supported(device)
+                    and (
+                        dims in _CUDNN_RAGGED_AUTO_HEAD_DIMS
+                        or dims in _CUDNN_RAGGED_AUTO_WIDE_HEAD_DIMS
+                    )
+                    or get_compute_capability(device) == (12, 0)
+                    and dims in _CUDNN_RAGGED_AUTO_SM12X_HEAD_DIMS
+                )
                 # fp16 / bf16 only. cuDNN itself does fp8 (`sdpa_fp8`), and the
                 # wrapper's cuDNN branch now normalises scalar scales so an fp8
                 # call reaches it intact -- but `auto` still stays away: the fp8
@@ -4133,7 +4270,6 @@ def _blackwell_ragged_auto_upgrade(
                 # only asked for "auto". Explicit `backend="cudnn"` works.
                 and q_data_type in (torch.float16, torch.bfloat16)
                 and _cudnn_supports_direct_seqlens(q_data_type)
-                and (head_dim_qk, head_dim_vo) in _CUDNN_RAGGED_AUTO_HEAD_DIMS
                 # cuDNN reads the indptrs as int32. plan() can re-dtype them
                 # eagerly, but not buffers already registered with a captured
                 # graph, where it raises instead -- so in that case cuDNN
@@ -4287,6 +4423,29 @@ class BatchPrefillWithPagedKVCacheWrapper:
     #: the kind of the ``batch_invariant=True`` delegate (``attention.batch_invariant.wrappers``); a subclass with its own
     #: batch-invariant class names its kind here
     _BATCH_INVARIANT_KIND = "prefill"
+
+    def _cudnn_reserved_rows(
+        self,
+        batch_size: int,
+        num_qo_heads: int,
+        num_kv_heads: int,
+        head_dim_qk: int,
+        head_dim_vo: int,
+    ) -> int:
+        """Rows a CUDA-graph wrapper's owned cuDNN buffers hold: every short-chunk
+        class its fixed batch can reach, so no replan moves a captured pointer."""
+        if not (
+            self.is_cuda_graph_enabled
+            and head_dim_qk == head_dim_vo == 128
+            and get_compute_capability(self.device) in ((10, 0), (10, 3))
+            and _cudnn_supports_device_split_count()
+        ):
+            return batch_size
+        sms = get_device_sm_count(self.device)
+        return max(
+            cudnn_class_batch(batch_size, q_bound, num_qo_heads, num_kv_heads, sms)
+            for q_bound in (64, 128)
+        )
 
     @flashinfer_api
     def __init__(
@@ -4672,6 +4831,8 @@ class BatchPrefillWithPagedKVCacheWrapper:
         self._cudnn_plan: Optional[_CudnnPrefillPlan] = None
         self._cudnn_paged_bounds: Optional[Tuple[int, int]] = None
         self._cudnn_qo_indptr_buffer: Optional[torch.Tensor] = None
+        self._cudnn_class_qo_indptr: Optional[torch.Tensor] = None
+        self._cudnn_qo_offsets: Optional[torch.Tensor] = None
         # cuDNN < 9.27, single-token GQA batch with zero-length requests: the
         # packed LSE cannot be served (NVBug 6783545); run() refuses it.
         self._cudnn_lse_unservable = False
@@ -4752,6 +4913,58 @@ class BatchPrefillWithPagedKVCacheWrapper:
         self._pin_memory_int_workspace_buffer = self._pin_memory_int_workspace_buffers[
             0
         ]
+
+    def _paged_auto_trtllm_gen_serves(
+        self,
+        *,
+        causal,
+        window_left,
+        pos_encoding_mode,
+        use_fp16_qk_reduction,
+        has_custom_mask,
+        logits_soft_cap,
+        has_multi_item_scoring,
+        fixed_split_size,
+        disable_split_kv,
+        seq_lens_q,
+        q_data_type,
+        kv_data_type,
+        o_data_type,
+        head_dim_qk,
+        head_dim_vo,
+        num_qo_heads,
+        num_kv_heads,
+        page_size,
+    ) -> bool:
+        """Whether trtllm-gen serves an auto plan that resolved to fa2 (plan() and workspace_size())."""
+        return (
+            # A captured trtllm-gen launch bakes max_q_len / max_kv_len and the
+            # wrapper-built block table of its plan.
+            not self.is_cuda_graph_enabled
+            and self._kv_layout == "HND"
+            and (causal or window_left == -1)
+            and pos_encoding_mode == "NONE"
+            and not use_fp16_qk_reduction
+            and not has_custom_mask
+            and not self._variant_owns_mask
+            and logits_soft_cap == 0
+            and not has_multi_item_scoring
+            and fixed_split_size == -1
+            and not disable_split_kv
+            # trtllm-gen takes query lengths from qo_indptr only.
+            and seq_lens_q is None
+            and _blackwell_paged_auto_trtllm_gen(
+                self.device,
+                q_data_type,
+                kv_data_type,
+                o_data_type,
+                head_dim_qk,
+                head_dim_vo,
+                num_qo_heads,
+                num_kv_heads,
+                page_size,
+            )
+        )
 
     def _determine_auto_backend(
         self,
@@ -4998,6 +5211,11 @@ class BatchPrefillWithPagedKVCacheWrapper:
         _check_workspace_buffer_alignment(
             self._float_workspace_buffer, "float_workspace_buffer"
         )
+        has_multi_item_scoring = (
+            prefix_len_ptr is not None
+            or token_pos_in_items_ptr is not None
+            or max_item_len_ptr is not None
+        )
         del (
             block_tables,
             max_item_len_ptr,
@@ -5176,6 +5394,32 @@ class BatchPrefillWithPagedKVCacheWrapper:
                     head_dim_qk,
                     head_dim_vo,
                 )
+                if backend == "fa2" and self._paged_auto_trtllm_gen_serves(
+                    causal=causal,
+                    window_left=window_left,
+                    pos_encoding_mode=pos_encoding_mode,
+                    use_fp16_qk_reduction=use_fp16_qk_reduction,
+                    has_custom_mask=use_custom_mask,
+                    logits_soft_cap=logits_soft_cap,
+                    has_multi_item_scoring=has_multi_item_scoring,
+                    fixed_split_size=fixed_split_size,
+                    disable_split_kv=disable_split_kv,
+                    seq_lens_q=seq_lens_q,
+                    q_data_type=q_data_type,
+                    kv_data_type=kv_data_type,
+                    o_data_type=o_data_type,
+                    head_dim_qk=head_dim_qk,
+                    head_dim_vo=head_dim_vo,
+                    num_qo_heads=num_qo_heads,
+                    num_kv_heads=num_kv_heads,
+                    page_size=page_size,
+                ):
+                    # plan() runs trtllm-gen or cuDNN here; neither has a size query.
+                    raise NotImplementedError(
+                        "workspace_size is not available for this backend='auto' "
+                        "plan: plan() selects trtllm-gen or cuDNN, which have no "
+                        "size query"
+                    )
             # Re-check once "auto" has resolved to a concrete backend, before the
             # module build.
             _check_head_dim(head_dim_qk, head_dim_vo, backend)
@@ -5693,7 +5937,7 @@ class BatchPrefillWithPagedKVCacheWrapper:
 
         # Reject this during planning so an unsupported request cannot reach the
         # lower-level trtllm-gen launcher if wrapper setup changes later.
-        if self._backend == "trtllm-gen" and not causal and window_left >= 0:
+        if self._requested_backend == "trtllm-gen" and not causal and window_left >= 0:
             raise NotImplementedError(
                 "Sliding-window non-causal attention is not supported for trtllm-gen "
                 "paged KV cache. Use window_left=-1 for dense bidirectional attention."
@@ -5768,32 +6012,28 @@ class BatchPrefillWithPagedKVCacheWrapper:
             planned_backend = auto_backend
             trtllm_gen_serves = (
                 planned_backend == "fa2"
-                # A captured trtllm-gen launch bakes max_q_len / max_kv_len and the
-                # wrapper-built block table of its plan.
-                and not self.is_cuda_graph_enabled
-                and self._kv_layout == "HND"
-                and (causal or window_left == -1)
-                and pos_encoding_mode == "NONE"
-                and not use_fp16_qk_reduction
-                and custom_mask is None
-                and packed_custom_mask is None
-                and not self._variant_owns_mask
-                and logits_soft_cap == 0
-                and prefix_len_ptr is None
-                and token_pos_in_items_ptr is None
-                and max_item_len_ptr is None
-                and fixed_split_size == -1
-                and not disable_split_kv
-                and _blackwell_paged_auto_trtllm_gen(
-                    self.device,
-                    q_data_type,
-                    kv_data_type,
-                    o_data_type,
-                    head_dim_qk,
-                    head_dim_vo,
-                    num_qo_heads,
-                    num_kv_heads,
-                    page_size,
+                and self._paged_auto_trtllm_gen_serves(
+                    causal=causal,
+                    window_left=window_left,
+                    pos_encoding_mode=pos_encoding_mode,
+                    use_fp16_qk_reduction=use_fp16_qk_reduction,
+                    has_custom_mask=custom_mask is not None
+                    or packed_custom_mask is not None,
+                    logits_soft_cap=logits_soft_cap,
+                    has_multi_item_scoring=prefix_len_ptr is not None
+                    or token_pos_in_items_ptr is not None
+                    or max_item_len_ptr is not None,
+                    fixed_split_size=fixed_split_size,
+                    disable_split_kv=disable_split_kv,
+                    seq_lens_q=seq_lens_q,
+                    q_data_type=q_data_type,
+                    kv_data_type=kv_data_type,
+                    o_data_type=o_data_type,
+                    head_dim_qk=head_dim_qk,
+                    head_dim_vo=head_dim_vo,
+                    num_qo_heads=num_qo_heads,
+                    num_kv_heads=num_kv_heads,
+                    page_size=page_size,
                 )
             )
             cudnn_admission: Callable[..., bool]
@@ -5806,7 +6046,9 @@ class BatchPrefillWithPagedKVCacheWrapper:
                     _blackwell_paged_auto_cudnn, versus_trtllm_gen=True
                 )
             else:
-                cudnn_admission = _blackwell_paged_auto_cudnn
+                cudnn_admission = functools.partial(
+                    _fa2_planned_paged_auto_cudnn, causal=causal
+                )
             if (
                 planned_backend in ("fa2", "fa3")
                 # A retained native capture also needs its generated schedule
@@ -5832,13 +6074,15 @@ class BatchPrefillWithPagedKVCacheWrapper:
                     not self.is_cuda_graph_enabled
                     or self._qo_indptr_buf.dtype == torch.int32
                 )
-                # A captured wrapper without caller block tables owns one row per
-                # request, as wide as the padded reserved-index capacity or the
-                # declared KV bucket, whichever is larger.
+                # A captured wrapper without caller block tables owns a row per
+                # reserved class row, as wide as the padded reserved-index
+                # capacity or the declared KV bucket, whichever is larger.
                 and (
                     not self.is_cuda_graph_enabled
                     or block_tables is not None
-                    or batch_size
+                    or self._cudnn_reserved_rows(
+                        batch_size, num_qo_heads, num_kv_heads, head_dim_qk, head_dim_vo
+                    )
                     * max(
                         1
                         << max(self._paged_kv_indices_buf.numel() - 1, 0).bit_length(),
@@ -6008,21 +6252,21 @@ class BatchPrefillWithPagedKVCacheWrapper:
             self._trtllm_gen_kv_indptr = paged_kv_indptr.to(
                 self.device, dtype=torch.int32, non_blocking=non_blocking
             )
-            self._trtllm_gen_multi_ctas_kv_counter_buffer = (
-                _get_trtllm_gen_multi_ctas_kv_counter_buffer(
-                    batch_size,
-                    num_qo_heads,
-                    get_device_sm_count(self.device),
-                    self.device,
-                )
+            self._trtllm_gen_multi_ctas_kv_counter_buffer = _trtllm_gen_counter(
+                self._trtllm_gen_multi_ctas_kv_counter_buffer,
+                batch_size,
+                num_qo_heads,
+                self.device,
+                self.is_cuda_graph_enabled,
             )
 
         self._cudnn_paged_bounds = None
-        if (
+        paged_auto = (
             self._requested_backend == "auto"
             and self._backend == "cudnn"
             and get_compute_capability(self.device) in ((10, 0), (10, 3))
-        ):
+        )
+        if paged_auto:
             # Actual per-request lengths still drive masking and addressing.
             # Stable declared bounds and table capacity avoid a graph per step.
             # These buckets are qualified for Blackwell; Hopper keeps the exact
@@ -6031,15 +6275,41 @@ class BatchPrefillWithPagedKVCacheWrapper:
             # Rounding whole powers of two can hide an underfilled grid.
             q_tile = 128 // (num_qo_heads // num_kv_heads)
             bounds = (
-                # Preserve the short-query occupancy class instead of declaring
-                # Q64 as Q128. Larger classes retain the existing tile buckets.
-                64
+                # Short-Q classes 16 / 32 / 64: cuDNN sizes the packed GQA grid
+                # from the declared Q, so Q64 for a 16-token chunk runs up to
+                # 3.4x slower, and a declared Q below 16 selects a far slower plan.
+                max(16, 1 << (int(self._max_q_len) - 1).bit_length())
                 if self._max_q_len <= 64
                 else max(128, ((int(self._max_q_len) + q_tile - 1) // q_tile) * q_tile),
                 1 << (int(self._max_kv_len) - 1).bit_length(),
             )
             if block_tables is None or block_tables.shape[1] * page_size >= bounds[1]:
                 self._cudnn_paged_bounds = bounds
+        # Short-chunk classes share one graph per class batch (padded rows are
+        # empty). Caller-owned tables keep exact batches. Owned buffers hold
+        # cudnn_rows: under CUDA graphs, every class this fixed batch can reach,
+        # reserved even by a caller-owned plan, so no replan moves a captured
+        # pointer.
+        cudnn_batch = cudnn_rows = batch_size
+        if (
+            paged_auto
+            and head_dim_qk == head_dim_vo == 128
+            and _cudnn_supports_device_split_count()
+        ):
+            if self._cudnn_paged_bounds is not None and block_tables is None:
+                cudnn_batch = cudnn_class_batch(
+                    batch_size,
+                    self._cudnn_paged_bounds[0],
+                    num_qo_heads,
+                    num_kv_heads,
+                    get_device_sm_count(self.device),
+                )
+            cudnn_rows = max(
+                cudnn_batch,
+                self._cudnn_reserved_rows(
+                    batch_size, num_qo_heads, num_kv_heads, head_dim_qk, head_dim_vo
+                ),
+            )
 
         # Resolve auto before staging backend-specific metadata. A cuDNN call
         # with explicit maxima and device lengths retains its no-readback path.
@@ -6100,6 +6370,15 @@ class BatchPrefillWithPagedKVCacheWrapper:
                     raise ValueError(
                         f"CUDA graph backend: cannot refresh specialized plan ({reason})"
                     )
+        # Before the first live metadata write: a refused replan keeps the captured plan.
+        if self.is_cuda_graph_enabled and self._backend == "trtllm-gen":
+            _trtllm_gen_check_graph_plan(
+                block_tables,
+                self._trtllm_gen_multi_ctas_kv_counter_buffer,
+                batch_size,
+                num_qo_heads,
+                self.device,
+            )
         # fa2 derives kv lengths from the page table and never reads this
         # buffer, so skip the copy, which syncs when the host lengths are
         # pageable. A cuDNN graph retained from an earlier plan still reads it.
@@ -6386,15 +6665,16 @@ class BatchPrefillWithPagedKVCacheWrapper:
 
         self._block_tables = block_tables
         if self._backend == "trtllm-gen":
-            # Allocated once per plan and reused across run() launches; the
-            # trtllm-gen kernel self-resets the counters after each launch.
-            self._trtllm_gen_multi_ctas_kv_counter_buffer = (
-                _get_trtllm_gen_multi_ctas_kv_counter_buffer(
-                    batch_size,
-                    num_qo_heads,
-                    get_device_sm_count(self.device),
-                    self.device,
-                )
+            self._block_tables = _trtllm_gen_block_table(
+                block_tables, self.is_cuda_graph_enabled
+            )
+            # Reused across run() launches; the kernel self-resets the counters.
+            self._trtllm_gen_multi_ctas_kv_counter_buffer = _trtllm_gen_counter(
+                self._trtllm_gen_multi_ctas_kv_counter_buffer,
+                batch_size,
+                num_qo_heads,
+                self.device,
+                self.is_cuda_graph_enabled,
             )
             if logits_soft_cap != 0.0:
                 raise ValueError(
@@ -6611,15 +6891,22 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 self._kv_lens_buffer[:batch_size].copy_(
                     kv_lengths, non_blocking=non_blocking
                 )
-            self._seq_lens_kv = self._kv_lens_buffer[:batch_size].view(
-                batch_size, 1, 1, 1
+            if cudnn_rows > self._kv_lens_buffer.shape[0]:
+                grown = torch.empty(cudnn_rows, dtype=torch.int32, device=self.device)
+                grown[:batch_size].copy_(self._kv_lens_buffer[:batch_size])
+                self._kv_lens_buffer = grown
+            self._kv_lens_buffer[batch_size:cudnn_rows].zero_()
+            self._seq_lens_kv = self._kv_lens_buffer[:cudnn_batch].view(
+                cudnn_batch, 1, 1, 1
             )
             if (
                 self._cudnn_q_lens_buffer is None
-                or self._cudnn_q_lens_buffer.shape[0] < batch_size
+                or self._cudnn_q_lens_buffer.shape[0] < cudnn_rows
             ):
+                if self.is_cuda_graph_enabled and self._cudnn_q_lens_buffer is not None:
+                    raise ValueError("captured cuDNN query lengths cannot grow")
                 self._cudnn_q_lens_buffer = torch.empty(
-                    batch_size, dtype=torch.int32, device=self.device
+                    cudnn_rows, dtype=torch.int32, device=self.device
                 )
             q_lengths = (
                 seq_lens_q.flatten()
@@ -6629,8 +6916,39 @@ class BatchPrefillWithPagedKVCacheWrapper:
             self._cudnn_q_lens_buffer[:batch_size].copy_(
                 q_lengths, non_blocking=non_blocking
             )
-            self._seq_lens_q = self._cudnn_q_lens_buffer[:batch_size].view(
-                batch_size, 1, 1, 1
+            self._cudnn_q_lens_buffer[batch_size:].zero_()
+            self._seq_lens_q = self._cudnn_q_lens_buffer[:cudnn_batch].view(
+                cudnn_batch, 1, 1, 1
+            )
+            # Padded rows of a class graph start and end at the live total. A
+            # retained capture may hold any class, so every padded entry is set.
+            padded = self._cudnn_class_qo_indptr
+            if cudnn_rows > batch_size and (
+                padded is None or padded.shape[0] < cudnn_rows + 1
+            ):
+                if self.is_cuda_graph_enabled and padded is not None:
+                    raise ValueError("captured cuDNN class offsets cannot grow")
+                padded = self._cudnn_class_qo_indptr = torch.empty(
+                    cudnn_rows + 1, dtype=torch.int32, device=self.device
+                )
+            # Eager plans drop a class buffer they no longer use; a CUDA-graph
+            # wrapper keeps refreshing it for the captures that hold it.
+            if padded is not None and (
+                cudnn_rows > batch_size or self.is_cuda_graph_enabled
+            ):
+                padded[: batch_size + 1].copy_(
+                    self._qo_indptr_buf[: batch_size + 1], non_blocking=non_blocking
+                )
+                padded[batch_size + 1 :].copy_(
+                    self._qo_indptr_buf[batch_size].expand(
+                        padded.shape[0] - batch_size - 1
+                    ),
+                    non_blocking=non_blocking,
+                )
+            self._cudnn_qo_offsets = (
+                padded[: cudnn_batch + 1]
+                if cudnn_batch > batch_size
+                else self._qo_indptr_buf
             )
             # Retained-metadata maintenance refreshes an owned table that an
             # earlier capture may hold, but only a cuDNN plan creates one.
@@ -6661,15 +6979,16 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 old_table = self._cudnn_block_tables
                 if (
                     old_table is None
-                    or old_table.shape[0] != batch_size
+                    or old_table.shape[0] < cudnn_rows
                     or old_table.shape[1] < max_pages
                 ):
                     if self.is_cuda_graph_enabled and old_table is not None:
                         raise ValueError(
                             "captured cuDNN block table cannot grow; supply a fixed block_tables buffer"
                         )
+                    # Rows only grow: a declaration binds a row view of the table.
                     self._cudnn_block_tables = torch.empty(
-                        (batch_size, max_pages), dtype=torch.int32, device=self.device
+                        (cudnn_rows, max_pages), dtype=torch.int32, device=self.device
                     )
                 self._block_tables = _build_block_tables_from_paged_kv_indices(
                     page_indptr_host,
@@ -6677,16 +6996,18 @@ class BatchPrefillWithPagedKVCacheWrapper:
                     batch_size,
                     self.device,
                     out=self._cudnn_block_tables,
-                )
+                )[:cudnn_batch]
             elif self.is_cuda_graph_enabled and self._cudnn_block_tables is not None:
                 # Earlier captures retain the owned table's pointer and row
                 # stride even when this plan binds a caller-owned table.
                 retained = self._cudnn_block_tables
+                rows = block_tables.shape[0]
                 width = min(retained.shape[1], block_tables.shape[1])
-                retained[:, :width].copy_(
+                retained[:rows, :width].copy_(
                     block_tables[:, :width], non_blocking=non_blocking
                 )
-                retained[:, width:].zero_()
+                retained[:rows, width:].zero_()
+                retained[rows:].zero_()
             if self._backend == "cudnn":
                 previous_cudnn_plan = self._cudnn_plan
                 self._cudnn_plan = None
@@ -6700,6 +7021,7 @@ class BatchPrefillWithPagedKVCacheWrapper:
                         self._max_q_len,
                         self._max_kv_len,
                     )
+                    qo_offsets = self._cudnn_qo_offsets
                     metadata = _PrefillMetadata(
                         graph_q,
                         graph_kv,
@@ -6710,10 +7032,13 @@ class BatchPrefillWithPagedKVCacheWrapper:
                         actual_seq_lens_q=self._seq_lens_q,
                         actual_seq_lens_kv=self._seq_lens_kv,
                         block_tables=self._block_tables,
-                        batch_offsets_q=self._qo_indptr_buf,
-                        batch_offsets_o=self._qo_indptr_buf,
-                        batch_offsets_stats=self._qo_indptr_buf,
-                        max_total_num_rows=self._max_total_num_rows,
+                        batch_offsets_q=qo_offsets,
+                        batch_offsets_o=qo_offsets,
+                        batch_offsets_stats=qo_offsets,
+                        # A class graph is shared across fixed-batch wrappers.
+                        max_total_num_rows=None
+                        if cudnn_batch > batch_size
+                        else self._max_total_num_rows,
                         _bounded_paged=self._cudnn_paged_bounds is not None,
                     ).resolve_from_plan(
                         q_data_type,
@@ -6856,6 +7181,37 @@ class BatchPrefillWithPagedKVCacheWrapper:
         self._rope_scale = rope_scale
         self._rope_theta = rope_theta
         return self.run(q, paged_kv_cache, k_scale=k_scale, v_scale=v_scale)
+
+    def _run_cudnn_plan_on_trtllm_gen(
+        self, q, k_cache, v_cache, out, sinks, sm_scale, window_left, enable_pdl
+    ):
+        """Run a cuDNN plan that trtllm-gen also serves on trtllm-gen; ``sinks`` may be None."""
+        out, sinks, out_dst = _trtllm_gen_compact_io(out, sinks)
+        result = trtllm_batch_context_with_kv_cache(
+            q,
+            (k_cache, _trtllm_gen_paged_v(k_cache, v_cache)),
+            self._float_workspace_buffer,
+            _trtllm_gen_block_table(self._block_tables, cuda_graph=False),
+            self._kv_lens_buffer[: self._batch_size],
+            self._max_q_len,
+            self._max_kv_len,
+            sm_scale,
+            1.0,
+            self._batch_size,
+            self._qo_indptr_buf,
+            self._trtllm_gen_kv_indptr,
+            window_left=window_left,
+            out=out,
+            kv_layout="HND",
+            enable_pdl=enable_pdl,
+            sinks=sinks,
+            causal=self._causal,
+            multi_ctas_kv_counter_buffer=self._trtllm_gen_multi_ctas_kv_counter_buffer,
+        )
+        if out_dst is not None:
+            out_dst.copy_(result)
+            return out_dst
+        return result
 
     @overload
     def run(
@@ -7386,6 +7742,8 @@ class BatchPrefillWithPagedKVCacheWrapper:
             and _CUDNN_NATIVE_HN_SUPPORTED
             and self._backend == "cudnn"
             and self._cudnn_plan is not None
+            # Sinks take the general cuDNN call, which stages NH.
+            and sinks is None
             and self._cudnn_plan.metadata.causal == self._causal
             and self._cudnn_plan.metadata.window_left
             == (window_left if window_left >= 0 else None)
@@ -7469,6 +7827,10 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 out, q.shape[:-1] + (out_head_dim,), out_dtype, q.device, "out"
             )
 
+        out_dst = None
+        if self._backend == "trtllm-gen":
+            v_cache = _trtllm_gen_paged_v(k_cache, v_cache)
+            out, sinks, out_dst = _trtllm_gen_compact_io(out, sinks)
         # Convert NHD layout to HND for trtllm-gen backend
         if self._backend == "trtllm-gen" and self._kv_layout == "NHD":
             k_cache = k_cache.transpose(-3, -2)
@@ -7534,26 +7896,8 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 )
             )
         ):
-            return trtllm_batch_context_with_kv_cache(
-                q,
-                (k_cache, v_cache),
-                self._float_workspace_buffer,
-                self._block_tables,
-                self._kv_lens_buffer[: self._batch_size],
-                self._max_q_len,
-                self._max_kv_len,
-                sm_scale,
-                1.0,
-                self._batch_size,
-                self._qo_indptr_buf,
-                self._trtllm_gen_kv_indptr,
-                window_left=window_left,
-                out=out,
-                kv_layout="HND",
-                enable_pdl=enable_pdl,
-                sinks=sinks,
-                causal=self._causal,
-                multi_ctas_kv_counter_buffer=self._trtllm_gen_multi_ctas_kv_counter_buffer,
+            return self._run_cudnn_plan_on_trtllm_gen(
+                q, k_cache, v_cache, out, sinks, sm_scale, window_left, enable_pdl
             )
         if self._backend == "cudnn":
             # The cuDNN graph declares dense output and Stats strides.
@@ -7649,8 +7993,8 @@ class BatchPrefillWithPagedKVCacheWrapper:
                     q_scale=q_scale,
                     k_scale=k_scale,
                     v_scale=v_scale,
-                    batch_offsets_q=self._qo_indptr_buf,
-                    batch_offsets_stats=self._qo_indptr_buf if return_lse else None,
+                    batch_offsets_q=self._cudnn_qo_offsets,
+                    batch_offsets_stats=self._cudnn_qo_offsets if return_lse else None,
                     batch_offsets_units="tokens",
                     window_left=window_left if window_left >= 0 else None,
                     sinks=sinks,
@@ -7810,6 +8154,9 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 lse_layout,
                 lse_out,
             )
+        if out_dst is not None:
+            out_dst.copy_(out)
+            out = out_dst
         return (out, lse) if return_lse else out
 
     run_return_lse = functools.partialmethod(run, return_lse=True)
@@ -8256,23 +8603,69 @@ class BatchPrefillWithRaggedKVCacheWrapper:
         # cuDNN < 9.27, single-token GQA batch with zero-length requests: the
         # packed LSE cannot be served (NVBug 6783545); run() refuses it.
         self._cudnn_lse_unservable = False
-        self._cudnn_cpu_indptr_buffers: list[Optional[torch.Tensor]] = [None, None]
+        self._cudnn_owned_buffers: dict[int, torch.Tensor] = {}
+        self._cudnn_retired_buffers: list[torch.Tensor] = []
+        self._cudnn_one_wave_buffers: dict[int, tuple[torch.Tensor, ...]] = {}
         self._cudnn_mask_buffers: Optional[tuple[torch.Tensor, ...]] = None
         self._cudnn_mask_buffers_flat: tuple[torch.Tensor, ...] = ()
+
+    def _cudnn_owned_buffer(self, key, numel, dtype=torch.int32):
+        """First `numel` elements of a wrapper-owned buffer. Outgrown storage is
+        retired, not freed: a capture taken before the replan still reads it.
+        Power-of-two capacity bounds the retired buffers to a few per key."""
+        buffer = self._cudnn_owned_buffers.get(key)
+        if buffer is None or buffer.numel() < numel or buffer.dtype != dtype:
+            if buffer is not None:
+                self._cudnn_retired_buffers.append(buffer)
+            buffer = torch.empty(
+                1 << (numel - 1).bit_length(), device=self.device, dtype=dtype
+            )
+            self._cudnn_owned_buffers[key] = buffer
+        return buffer[:numel]
 
     def _stage_cudnn_indptr(self, source, index, non_blocking):
         if source.device.type != "cpu":
             return source.to(self.device, non_blocking=non_blocking)
-        buffer = self._cudnn_cpu_indptr_buffers[index]
-        if (
-            buffer is None
-            or buffer.shape != source.shape
-            or buffer.dtype != source.dtype
-        ):
-            buffer = torch.empty(source.shape, device=self.device, dtype=source.dtype)
-            self._cudnn_cpu_indptr_buffers[index] = buffer
+        buffer = self._cudnn_owned_buffer(index, source.numel(), source.dtype).view(
+            source.shape
+        )
         buffer.copy_(source, non_blocking=non_blocking)
         return buffer
+
+    def _stage_cudnn_one_wave(self, create):
+        """Owned origins and per-request lengths, one set per batch size and
+        kept for the wrapper's lifetime. Every plan() rewrites the set of its
+        batch, whichever metadata or backend it selects, so a retained capture
+        reads one consistent plan and its storage is never released."""
+        batch = self._qo_indptr_buf.shape[0] - 1
+        buffers = self._cudnn_one_wave_buffers.get(batch)
+        if buffers is None:
+            if not create:
+                return None
+            buffers = tuple(
+                torch.empty(n, device=self.device, dtype=torch.int32)
+                for n in (batch + 1,) * 4 + (batch,) * 2
+            )
+            self._cudnn_one_wave_buffers[batch] = buffers
+        # O/V get their own buffers even when they alias Q/KV, so a capture
+        # bound to explicit O/V origins sees a later aliased plan too.
+        sources = (
+            self._qo_indptr_buf,
+            self._kv_indptr_buf,
+            self._o_indptr_buf,
+            self._v_indptr_buf,
+        )
+        for buffer, source in zip(buffers[:4], sources, strict=True):
+            buffer.copy_(source)
+        for buffer, explicit, offsets in (
+            (buffers[4], self._seq_lens_q, buffers[0]),
+            (buffers[5], self._seq_lens_kv, buffers[1]),
+        ):
+            if explicit is None:
+                torch.sub(offsets[1:], offsets[:-1], out=buffer)
+            else:
+                buffer.copy_(explicit.reshape(-1))
+        return buffers
 
     @property
     def is_cuda_graph_enabled(self) -> bool:
@@ -9211,6 +9604,14 @@ class BatchPrefillWithRaggedKVCacheWrapper:
                     ),
                     has_sinks=getattr(self, "_sinks", None) is not None,
                     cuda_graph_enabled=self.is_cuda_graph_enabled,
+                    has_independent_lengths=any(
+                        t is not None
+                        for t in (seq_lens, seq_lens_q, v_indptr, o_indptr)
+                    ),
+                    has_empty_rows=bool(
+                        (kv_indptr_host.diff() == 0).any()
+                        or (qo_indptr_host.diff() == 0).any()
+                    ),
                 ):
                     self._backend = "trtllm-gen"
                 elif self._backend == "fa2":
@@ -9303,7 +9704,6 @@ class BatchPrefillWithRaggedKVCacheWrapper:
                     "batch_size": batch_size,
                     "max_q_len": int(max_qo_len),
                     "max_kv_len": int(max_seq_in_batch),
-                    "causal": causal,
                 }
             elif self._backend == "cutlass":
                 # Insert the wrapper's device at position 9 (self.device, not qo_indptr.device:
@@ -9357,6 +9757,7 @@ class BatchPrefillWithRaggedKVCacheWrapper:
             if self._backend == "cudnn":
                 self._seq_lens_q, self._seq_lens_kv = self._cudnn_mask_buffers
 
+        one_wave_staged = False
         if self._backend == "cudnn":
             if not _CUDNN_GRAPH_AVAILABLE and (
                 window_left >= 0 or getattr(self, "_sinks", None) is not None
@@ -9410,23 +9811,72 @@ class BatchPrefillWithRaggedKVCacheWrapper:
                     if o_data_type in (torch.float8_e4m3fn, torch.float8_e5m2)
                     else o_data_type
                 )
-                metadata = _PrefillMetadata(
+
+                def cudnn_metadata(seq_lens_q, seq_lens_kv, max_seq_q, max_seq_kv):
+                    return _PrefillMetadata(
+                        max_seq_q,
+                        max_seq_kv,
+                        causal,
+                        True,
+                        o_data_type=cudnn_out_dtype,
+                        actual_seq_lens_q=seq_lens_q,
+                        actual_seq_lens_kv=seq_lens_kv,
+                        batch_offsets_q=self._qo_indptr_buf,
+                        batch_offsets_o=self._o_indptr_buf,
+                        batch_offsets_k=self._kv_indptr_buf,
+                        batch_offsets_v=self._v_indptr_buf,
+                        batch_offsets_stats=self._cudnn_stats_offsets,
+                        max_total_num_rows=self._max_total_num_rows,
+                    ).resolve_from_plan(
+                        q_data_type,
+                        num_qo_heads,
+                        num_kv_heads,
+                        head_dim_qk,
+                        head_dim_vo,
+                    )
+
+                metadata = cudnn_metadata(
+                    self._seq_lens_q,
+                    self._seq_lens_kv,
                     self._max_token_per_sequence,
                     self._max_sequence_kv,
-                    causal,
-                    True,
-                    o_data_type=cudnn_out_dtype,
-                    actual_seq_lens_q=self._seq_lens_q,
-                    actual_seq_lens_kv=self._seq_lens_kv,
-                    batch_offsets_q=self._qo_indptr_buf,
-                    batch_offsets_o=self._o_indptr_buf,
-                    batch_offsets_k=self._kv_indptr_buf,
-                    batch_offsets_v=self._v_indptr_buf,
-                    batch_offsets_stats=self._cudnn_stats_offsets,
-                    max_total_num_rows=self._max_total_num_rows,
-                ).resolve_from_plan(
-                    q_data_type, num_qo_heads, num_kv_heads, head_dim_qk, head_dim_vo
                 )
+                one_wave = (
+                    _ragged_one_wave_declaration(
+                        batch_size,
+                        num_qo_heads,
+                        self._max_token_per_sequence,
+                        self._max_sequence_kv,
+                        self.device,
+                    )
+                    if self._seq_lens_q is None
+                    and self._seq_lens_kv is None
+                    and q_data_type in (torch.float16, torch.bfloat16)
+                    else None
+                )
+                if one_wave is not None:
+                    # The broad envelope runs cuDNN's split-KV plans unsplit;
+                    # bounded envelopes keep their own split launch.
+                    envelope = metadata.override_shape_from_plan(q_data_type, True)
+                    if envelope is not None and envelope[0] < _OVERRIDE_CACHE_BATCH:
+                        one_wave = None
+                one_wave_staged = True
+                staged = self._stage_cudnn_one_wave(create=one_wave is not None)
+                if one_wave is not None:
+                    assert staged is not None
+                    (
+                        self._qo_indptr_buf,
+                        self._kv_indptr_buf,
+                        self._o_indptr_buf,
+                        self._v_indptr_buf,
+                    ) = staged[:4]
+                    self._cudnn_stats_offsets = self._qo_indptr_buf
+                    metadata = cudnn_metadata(
+                        staged[4].view(-1, 1, 1, 1),
+                        staged[5].view(-1, 1, 1, 1),
+                        one_wave[0],
+                        one_wave[1],
+                    )
                 self._cudnn_lse_unservable = not (
                     metadata.bind_single_token_stats_unragged(
                         total_num_rows, num_qo_heads, num_kv_heads
@@ -9435,6 +9885,10 @@ class BatchPrefillWithRaggedKVCacheWrapper:
                 self._cudnn_plan = _CudnnPrefillPlan.prepare(
                     metadata, q_data_type, self.device, previous_cudnn_plan
                 )
+        if not one_wave_staged and self._cudnn_one_wave_buffers:
+            # Not refreshed above (auto chose another backend): an earlier
+            # one-wave capture may still be live.
+            self._stage_cudnn_one_wave(create=False)
 
         if self._backend == "cutlass":
             # In CUDA-graph mode only the first plan reaches here: a re-plan is
@@ -9897,8 +10351,23 @@ class BatchPrefillWithRaggedKVCacheWrapper:
             )
         if self._backend == "trtllm-gen":
             p = self._trtllm_ragged_plan
+            if getattr(self, "_sinks", None) is not None:
+                raise NotImplementedError(
+                    "attention sinks were set on the wrapper (_sinks) after "
+                    "backend='auto' planned trtllm-gen without sinks; set them "
+                    "before plan()"
+                )
+            if window_left >= 0:
+                raise ValueError(
+                    "backend='auto' planned this ragged wrapper on trtllm-gen without "
+                    "a sliding window; re-plan with window_left to change it"
+                )
+            # The ragged launcher binds K / V strides but not Q or O strides.
+            out_dst = out
+            if not out.is_contiguous():
+                out = torch.empty_like(out, memory_format=torch.contiguous_format)
             res = trtllm_ragged_attention_deepseek(
-                query=q,
+                query=q.contiguous(),
                 key=k,
                 value=v,
                 workspace_buffer=self._float_workspace_buffer,
@@ -9916,15 +10385,18 @@ class BatchPrefillWithRaggedKVCacheWrapper:
                 cum_seq_lens_q=p["qo_indptr"],
                 cum_seq_lens_kv=p["kv_indptr"],
                 enable_pdl=enable_pdl,
-                is_causal=p["causal"],
+                # forward() may override the planned mask.
+                is_causal=self._causal,
                 return_lse=return_lse,
                 out=out,
                 lse=lse,
                 backend="trtllm-gen",
             )
+            if out_dst is not out:
+                out_dst.copy_(out)
             if isinstance(res, tuple):
-                return res[0], _finish_lse(res[1], lse_base, lse_layout, lse_out)
-            return res
+                return out_dst, _finish_lse(res[1], lse_base, lse_layout, lse_out)
+            return out_dst
         if self._backend == "cute-dsl-rubin":
             assert self._plan_info is not None
             cast("RubinPrefillPlan", self._plan_info).run_ragged(
@@ -11699,26 +12171,26 @@ def trtllm_batch_context_with_kv_cache(
     workspace_buffer : torch.Tensor
         Workspace used for trtllm-gen softmax stats/scratch.
     block_tables : torch.Tensor
-        Page table of kv cache.
+        Page table of kv cache. Must be contiguous for the ``trtllm-gen`` backend.
         When ``uses_shared_paged_kv_idx`` is True (default): shape ``[batch_size, max_num_pages_per_seq]``.
         When ``uses_shared_paged_kv_idx`` is False: shape ``[batch_size, 2, max_num_pages_per_seq]``
         where dim 1 distinguishes K (0) and V (1) page indices.
     seq_lens : torch.Tensor
-        A uint32 1D tensor indicating the kv sequence length of each prompt. shape: ``[batch_size]``
+        A uint32 1D tensor indicating the kv sequence length of each prompt. shape: ``[batch_size]``. Must be contiguous for the ``trtllm-gen`` backend.
     max_q_len : int
         max sequence length for query
     max_kv_len : int
         max sequence length for kv_cache
     bmm1_scale : Union[float, torch.Tensor]
         Fused scale for bmm1 input.
-        When using the trtllm-gen backend, it can be a torch.Tensor with dtype torch.float32.
+        When using the trtllm-gen backend, it can be a torch.Tensor with dtype torch.float32 on the device of ``query``.
     bmm2_scale : Union[float, torch.Tensor]
         fused scale for bmm2 input.
-        when using trtllm-gen backend, it can be a torch.Tensor with dtype torch.float32.
+        when using trtllm-gen backend, it can be a torch.Tensor with dtype torch.float32 on the device of ``query``.
     batch_size : int
         batch size
     cum_seq_lens_q : torch.Tensor
-        cumulative sequence length for query. shape: ``[batch_size + 1]``
+        cumulative sequence length for query. shape: ``[batch_size + 1]``. Must be contiguous for the ``trtllm-gen`` backend.
     cum_seq_lens_kv : torch.Tensor
         cumulative sequence length for kv_cache. shape: ``[batch_size + 1]``
     window_left : int = -1
@@ -11743,6 +12215,7 @@ def trtllm_batch_context_with_kv_cache(
         define the complete attention mask and the ``causal`` flag is ignored.
     out : Optional[Union[torch.Tensor, FP4Tensor]] = None
         output tensor, if not provided, will be allocated with ``out_dtype``, if ``out_dtype`` is not provided, will use the type of ``query``.
+        With the ``trtllm-gen`` backend it must be contiguous; the output allocated when it is not provided is contiguous whatever the strides of ``query``.
     out_dtype : Optional[Union[torch.dtype, str]] = None
         output dtype, if not provided, will use the type of ``out``. For nvfp4, use string ``nvfp4``.
     o_sf_scale : Optional[float] = None
@@ -11759,7 +12232,7 @@ def trtllm_batch_context_with_kv_cache(
         tensors to convert them to HND layout. This incurs extra memory allocation and
         data copy overhead. Use ``HND`` for better performance.
     sinks : Optional[List[torch.Tensor]] = None
-        additional value per head in the denominator of the softmax.
+        additional value per head in the denominator of the softmax. Must be contiguous for the ``trtllm-gen`` backend.
     kv_cache_sf : Optional[Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]] = None
         Per-block scale factors for NVFP4 KV cache. Accepts the same formats as
         ``kv_cache``:
@@ -12024,7 +12497,12 @@ def trtllm_batch_context_with_kv_cache(
         o_sf_start_index = 0
         if out_dtype is None:
             out_dtype = out.dtype if out is not None else query.dtype
-        out = out if out is not None else torch.empty_like(query, dtype=out_dtype)
+        if out is None:
+            if backend == "cake":
+                out = torch.empty_like(query, dtype=out_dtype)
+            else:
+                # The kernel writes a packed output even for a permuted query.
+                out = torch.empty(query.shape, dtype=out_dtype, device=query.device)
         if out_dtype not in (query.dtype, torch.float16, torch.bfloat16):
             raise ValueError(f"Unsupported out_dtype: {out_dtype}")
         check_shape_dtype_device(out, query.shape, out_dtype, query.device, "out")
@@ -12041,6 +12519,20 @@ def trtllm_batch_context_with_kv_cache(
     if isinstance(bmm2_scale, torch.Tensor):
         assert bmm2_scale.dtype == torch.float32
     _check_block_tables_shape(block_tables, uses_shared_paged_kv_idx)
+    if backend != "cake":
+        _check_trtllm_gen_fmha_io(
+            query.device,
+            (
+                ("out", out),
+                ("out_scale_factor", out_scale_factor),
+                ("workspace_buffer", workspace_buffer),
+                ("block_tables", block_tables),
+                ("seq_lens", seq_lens),
+                ("cum_seq_lens_q", cum_seq_lens_q),
+                ("sinks", sinks),
+            ),
+            (("bmm1_scale", bmm1_scale), ("bmm2_scale", bmm2_scale)),
+        )
     workspace_size = workspace_buffer.numel() * workspace_buffer.element_size()
 
     num_qo_heads = query.size(1)
@@ -13457,4 +13949,99 @@ def minimax_h3_varlen_nvfp4_attention(
         out=out,
         cu_seqlens_host=cu_seqlens_host,
         backend="cake",
+    )
+
+
+@flashinfer_api
+def deco_fp8_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    causal: bool = False,
+    kv_layout: Literal["NHD", "HND"] = "NHD",
+    softmax_scale: Optional[float] = None,
+    rank: Optional[int] = None,
+    v_smooth: Literal["head", "block"] = "head",
+    cu_seqlens_q: Optional[torch.Tensor] = None,
+    cu_seqlens_kv: Optional[torch.Tensor] = None,
+    max_seqlen_q: Optional[int] = None,
+    max_seqlen_kv: Optional[int] = None,
+    workspace_buffer: Optional[torch.Tensor] = None,
+    out: Optional[torch.Tensor] = None,
+    b_rot: Optional[torch.Tensor] = None,
+    backend: Literal["auto", "cake"] = "auto",
+) -> torch.Tensor:
+    """Single-pass block-scaled FP8 DeCo-Attention forward pass.
+
+    Applies online Hadamard rotation, E4M3 quantization, and configurable
+    rank-``r`` principal residual compensation to BF16 ``q``, ``k``, ``v`` and
+    returns BF16 attention output.  Supports ``head_dim`` in ``{64, 128}``,
+    MHA/GQA, cross-attention (``S_q != S_kv``), bottom-right causal masking,
+    dense ``NHD``/``HND`` layouts, and ragged varlen (``cu_seqlens_q`` /
+    ``cu_seqlens_kv``) across SM90, SM100, SM103, and SM107.
+
+    Parameters
+    ----------
+    q, k, v : torch.Tensor
+        Contiguous BF16 CUDA tensors in ``NHD`` ``[B, S, H, D]``, ``HND``
+        ``[B, H, S, D]``, or varlen ``[total, H, D]``.
+    causal : bool
+        Apply bottom-right causal masking.
+    kv_layout : str
+        ``"NHD"`` (default) or ``"HND"`` for 4-D dense inputs.
+    softmax_scale : Optional[float]
+        Attention logit scale; defaults to ``1 / sqrt(head_dim)``.
+    rank : Optional[int]
+        DeCo compensation rank: ``0``, ``16``, or ``32`` on SM90/SM100/SM103
+        (default ``16``); ``0`` or ``32`` on SM107 (default ``32``).
+    v_smooth : str
+        Value smoothing granularity: ``"head"`` (all targets) or ``"block"``
+        (all targets with ``rank in (16, 32)``).
+    cu_seqlens_q, cu_seqlens_kv : Optional[torch.Tensor]
+        Int32 ``[B + 1]`` cumulative sequence lengths for ragged varlen inputs.
+    max_seqlen_q, max_seqlen_kv : Optional[int]
+        Maximum sequence lengths across the batch for varlen inputs.
+    workspace_buffer : Optional[torch.Tensor]
+        Optional caller-owned 128-byte aligned uint8 CUDA workspace sized with
+        :func:`flashinfer.deco_fp8_attention_workspace_bytes`.
+    out : Optional[torch.Tensor]
+        Optional caller-owned BF16 output tensor matching ``q``.
+    b_rot : Optional[torch.Tensor]
+        Optional precomputed contiguous FP32 CUDA basis tensor of shape
+        ``[B * H_kv, head_dim, rank]`` on the same device as ``q`` (requires
+        ``rank > 0``). When supplied, Stage 3 basis estimation is skipped.
+        Note that :attr:`DecoFP8AttentionRunner.b_rot` is a view into the
+        runner's workspace; clone it before reusing the workspace across
+        uncached runs or different shapes.
+    backend : str
+        ``"auto"`` or ``"cake"``.
+
+    Returns
+    -------
+    torch.Tensor
+        BF16 attention output with the same shape and layout as ``q``.
+    """
+    if backend not in ("auto", "cake"):
+        raise ValueError(
+            f"deco_fp8_attention supports backend in ('auto', 'cake'), got {backend!r}"
+        )
+    from . import cake_deco_fp8_attention
+
+    return cake_deco_fp8_attention.deco_fp8_attention_launch(
+        q,
+        k,
+        v,
+        causal=causal,
+        kv_layout=kv_layout,
+        softmax_scale=softmax_scale,
+        rank=rank,
+        v_smooth=v_smooth,
+        cu_seqlens_q=cu_seqlens_q,
+        cu_seqlens_kv=cu_seqlens_kv,
+        max_seqlen_q=max_seqlen_q,
+        max_seqlen_kv=max_seqlen_kv,
+        workspace_buffer=workspace_buffer,
+        out=out,
+        b_rot=b_rot,
     )
