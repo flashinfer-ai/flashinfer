@@ -443,19 +443,21 @@ def test_firefly_skipped_routes_and_expert_parallelism(fused, per_token):
 
 @pytest.mark.parametrize("per_token", PER_TOKEN)
 @pytest.mark.parametrize(
-    "hidden,inter,ms",
+    "hidden,inter,top_k,ms",
     [
-        pytest.param(1024, 512, (2, 48), id="per-token-mid-and-grouped"),
+        pytest.param(1024, 512, 4, (2, 48), id="per-token-mid-and-grouped"),
         # Both GEMMs refill exactly one slot after their prologues.
-        pytest.param(1536, 1280, (1,), id="direct-one-refill"),
+        pytest.param(1536, 1280, 4, (1,), id="direct-one-refill"),
         # 16 K tiles in gate/up and 12 in down. Both stage rings wrap more
         # than once, and their last tiles use different slots.
-        pytest.param(4096, 3072, (1,), id="direct-stage-reuse"),
+        pytest.param(4096, 3072, 4, (1,), id="direct-stage-reuse"),
+        # 640 down CTAs use compact activation scales on SM100 and SM103.
+        pytest.param(8192, 2048, 10, (1,), id="direct-compact-down"),
     ],
 )
-def test_firefly_cuda_graph_replay(per_token, hidden, inter, ms):
+def test_firefly_cuda_graph_replay(per_token, hidden, inter, top_k, ms):
     """A graph captured after the first call replays new inputs correctly."""
-    num_experts, top_k, act = 16, 4, SwiGLU()
+    num_experts, act = 16, SwiGLU()
     g, pack, w1, w2 = _setup(num_experts, top_k, hidden, inter, act)
     for m in ms:
         layer = _layer(num_experts, top_k, inter, act, m, per_token=per_token)
@@ -471,8 +473,15 @@ def test_firefly_cuda_graph_replay(per_token, hidden, inter, ms):
         )
         layer(act_pack, pack)  # plans and compiles outside the capture
         if m <= 4:
-            plan = layer.runners[0]._moes[hidden].plan(m, wts.dtype)
-            assert plan.sched.direct
+            moe = layer.runners[0]._moes[hidden]
+            plan = moe.plan(m, wts.dtype)
+            if top_k == 10:
+                # The compact case targets a specific range of CTA counts per SM.
+                if not _sm107() and moe.sms in (148, 152):
+                    assert plan.sched.direct and plan.sched.down.stages == 2
+                    assert plan.desc_of["dn"][0].compact_sf
+            else:
+                assert plan.sched.direct
         torch.cuda.synchronize()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
@@ -490,6 +499,37 @@ def test_firefly_cuda_graph_replay(per_token, hidden, inter, ms):
                 x_deq, ids, wts, w1, w2, act, inter, _mid_per_token(layer, m, hidden)
             )
             assert _rel_rmse(out, ref) < 0.005
+
+
+@pytest.mark.parametrize("sms", [148, 152])
+def test_firefly_direct_gate_up_stages(sms):
+    """Keep the existing direct dispatch limits when using a shallower gate/up."""
+    from flashinfer.experimental.firefly.schedule import direct_unit_stages
+
+    def stages(inter, hidden=4096, m=1):
+        return direct_unit_stages(m, 2 * inter, 8, hidden, sms, 228 * 1024)
+
+    # Three, then four resident CTAs per SM. The latter needs two stages.
+    assert stages(3328) == 3  # 416 CTAs
+    assert stages(4096) == 2  # 512 CTAs
+    assert stages(5120) == 0  # 640 CTAs exceed the direct limit
+    assert stages(4096, hidden=5120) == 0  # down needs a second wave
+    assert stages(2048, hidden=2048, m=2) == 0  # same CTA counts, two tokens
+
+
+@pytest.mark.parametrize("sms", [148, 152])
+def test_firefly_direct_down_compact_scales(sms):
+    """Spend the fifth slot only on a short tail of a single token."""
+    from flashinfer.experimental.firefly.schedule import compact_direct_down
+
+    def compact(top_k, hidden, inter=2048, m=1):
+        return compact_direct_down(m, 2 * inter, top_k, hidden, sms, 228 * 1024)
+
+    assert compact(10, 8192)  # 640 CTAs
+    assert not compact(8, 9216)  # 576 CTAs already fit
+    assert not compact(10, 9472)  # 740 CTAs leave too little headroom
+    assert not compact(10, 8192, inter=768)
+    assert not compact(10, 8192, m=2)
 
 
 def test_firefly_config():
