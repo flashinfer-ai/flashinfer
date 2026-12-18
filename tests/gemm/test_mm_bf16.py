@@ -832,6 +832,9 @@ def test_mm_bf16_auto_pdl(monkeypatch, winner, bias, pdl):
     for it. Whichever candidate wins, TGV, TinyGEMM and CuTeDSL launch with
     PDL, the others without it."""
     _skip_unless_runnable(winner)
+    # Full search lists every backend; the default auto list on SM100/SM103
+    # leaves out CUTLASS and TinyGEMM.
+    monkeypatch.setenv("FLASHINFER_AUTOTUNE_MAX_CANDIDATES", "0")
     launches = _record_pdl_launches(monkeypatch, winner)
     choose_one = AutoTuner.choose_one
     selections = []
@@ -857,6 +860,42 @@ def test_mm_bf16_auto_pdl(monkeypatch, winner, bias, pdl):
     if _EXPLICIT_PDL_TRUE[winner] == "pdl":
         assert launches == [bool(pdl)]
     torch.testing.assert_close(out, reference, rtol=2e-2, atol=5e-2)
+
+
+@pytest.mark.parametrize("full_search", [False, True])
+def test_mm_bf16_auto_candidates_sm100(monkeypatch, full_search):
+    """On SM100/SM103 auto tuning skips CUTLASS and TinyGEMM and profiles the
+    TGV auto shortlist; full search profiles every backend and TGV tactic."""
+    _skip_unless_runnable("tgv")
+    if get_compute_capability(torch.device("cuda")) not in ((10, 0), (10, 3)):
+        pytest.skip("auto shortlist is SM100/SM103 only")
+    from flashinfer.gemm.kernels import tgv_gemm_cute_ext as tgv
+
+    monkeypatch.setenv(
+        "FLASHINFER_AUTOTUNE_MAX_CANDIDATES", "0" if full_search else "16"
+    )
+    monkeypatch.setattr(AutoTuner, "_instance", AutoTuner())
+    profiled = []
+
+    def fake_profile(self, runner, inputs, tactic, *args, **kwargs):
+        profiled.append((_runner_backend(runner), tactic))
+        return 1.0
+
+    monkeypatch.setattr(AutoTuner, "_profile_single_kernel", fake_profile)
+    a, b, _, reference = _pdl_problem()
+    with autotune(True):
+        out = mm_bf16(a, b, backend="auto")
+    torch.testing.assert_close(out, reference, rtol=2e-2, atol=5e-2)
+
+    backends = {backend for backend, _ in profiled}
+    tgv_tactics = {t for backend, t in profiled if backend == "tgv" and t != -1}
+    dev = torch.device("cuda")
+    if full_search:
+        assert {"cutlass", "tinygemm"} <= backends, backends
+        assert tgv_tactics == set(tgv.get_tgv_cute_ext_valid_tactics(dev))
+    else:
+        assert not backends & {"cutlass", "tinygemm"}, backends
+        assert tgv_tactics == set(tgv.get_tgv_cute_ext_auto_tactics(dev))
 
 
 def test_mm_bf16_pdl_tunes_under_its_own_op(monkeypatch):

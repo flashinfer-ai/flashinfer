@@ -789,7 +789,7 @@ def test_launch_ranks_stops_started_ranks_when_a_start_fails(monkeypatch):
             self.exitcode = None
 
         def start(self):
-            if self.name == "rank1":
+            if self.name == "rank-1":
                 raise OSError("injected start failure")
             self.alive = True
             events.append(("start", self.name))
@@ -808,15 +808,19 @@ def test_launch_ranks_stops_started_ranks_when_a_start_fails(monkeypatch):
         def join(self, timeout=None):
             events.append(("join", self.name))
 
+        def close(self):
+            events.append(("close", self.name))
+
     monkeypatch.setattr(
         mp, "get_context", lambda method: SimpleNamespace(Process=_Proc)
     )
     with pytest.raises(OSError, match="injected start failure"):
-        launch_ranks(lambda *args: None, lambda rank, port: (rank, port))
+        launch_ranks(lambda *args: None, lambda rank, init_method: (rank, init_method))
     assert events == [
-        ("start", "rank0"),
-        ("terminate", "rank0"),
-        ("join", "rank0"),
+        ("start", "rank-0"),
+        ("terminate", "rank-0"),
+        ("join", "rank-0"),
+        ("close", "rank-0"),
     ]
 
 

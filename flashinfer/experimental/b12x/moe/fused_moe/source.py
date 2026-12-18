@@ -41,9 +41,6 @@ class PackedSource:
     prq2_group_size: int | None = None
     # PRQ seed codec (b12x._lib.prq_codec): "p2" (default), "p1" or "p3".
     prq_codec: str | None = None
-    # FC2 (down) scale group of PRQ2 A4 planes when it differs from FC1:
-    # 64 with prq2_group_size 128 (Gemma 4: FC2 K = I = 704 = 11 x 64).
-    prq2_w2_group_size: int | None = None
     # P1 seed codebook (b12x._lib.prq_codec.P1_CODEBOOKS): "dual32" (default),
     # "lcg64" or "knuth64"; a compile-time choice per MoE layer. None resolves to
     # the default (test override B12X_PRQ1_PRNG); codecs p2/p3 keep None.
@@ -61,7 +58,7 @@ class PackedSource:
         if self.format is PackedSourceFormat.PRQ2:
             group = 128 if self.prq2_group_size is None else self.prq2_group_size
             if type(group) is not int or group not in PRQ_GROUP_SIZES:
-                raise ValueError("PRQ2 scale group must be 16, 32, 64, or 128")
+                raise ValueError("PRQ2 scale group must be 16, 32, 64, 128, or 256")
             object.__setattr__(self, "prq2_group_size", group)
             codec = "p2" if self.prq_codec is None else self.prq_codec
             if codec not in PRQ_CODECS:
@@ -77,26 +74,15 @@ class PackedSource:
                 object.__setattr__(self, "p1_codebook", book)
             elif self.p1_codebook is not None:
                 raise ValueError("p1_codebook requires PRQ codec p1")
-            w2_group = (
-                group if self.prq2_w2_group_size is None else self.prq2_w2_group_size
-            )
-            if type(w2_group) is not int or (
-                w2_group != group and (group, w2_group) != (128, 64)
-            ):
-                raise ValueError(
-                    "PRQ2 FC2 scale group must equal the FC1 group, or be 64 with G128"
-                )
-            object.__setattr__(self, "prq2_w2_group_size", w2_group)
         elif (
             self.prq2_group_size is not None
-            or self.prq2_w2_group_size is not None
             or self.prq_codec is not None
             or self.p1_codebook is not None
             or self.prq_w2s
             or self.prq_static_input
         ):
             raise ValueError(
-                "prq2_group_size requires PRQ2 weights (so do prq2_w2_group_size and prq_codec)"
+                "prq2_group_size requires PRQ2 weights (so does prq_codec)"
             )
 
 

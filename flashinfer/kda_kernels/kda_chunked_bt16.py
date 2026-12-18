@@ -204,7 +204,7 @@ def mul_b16x2_input_dtype(
 def safe_gate_log2_increment_prehalved(
     half_scaled_gate: cutlass.Float32,
     SAFE_GATE: cutlass.Constexpr,
-    GATE_SCALE_LOG2: cutlass.Constexpr,
+    GATE_SCALE_LOG2: cutlass.Float32,
 ) -> cutlass.Float32:
     """Apply the safe-gate transform after folding its exact half scales."""
 
@@ -1559,7 +1559,7 @@ def cg0_materialize_decay_operands(
     input_dtype: cutlass.Constexpr,
     gate_dtype: cutlass.Constexpr,
     SAFE_GATE: cutlass.Constexpr,
-    GATE_SCALE_LOG2: cutlass.Constexpr,
+    GATE_SCALE_LOG2: cutlass.Float32,
     FULL_CHUNKS: cutlass.Constexpr,
     cg0_group_id,
     cg0_local_warp,
@@ -4688,7 +4688,7 @@ def kernel(
     checkpoint_state_indices: cute.Tensor | None,
     checkpoint_stride_chunks: cutlass.Int32,
     SAFE_GATE: cutlass.Constexpr,
-    GATE_SCALE_LOG2: cutlass.Constexpr,
+    GATE_SCALE_LOG2: cutlass.Float32,
     gate_dtype: cutlass.Constexpr,
     strided_beta: cutlass.Constexpr,
 ) -> None:
@@ -6173,7 +6173,7 @@ def host(
     checkpoint_state_indices: cute.Tensor | None,
     checkpoint_stride_chunks: cutlass.Int32,
     SAFE_GATE: cutlass.Constexpr,
-    GATE_SCALE_LOG2: cutlass.Constexpr,
+    GATE_SCALE_LOG2: cutlass.Float32,
     THREADS: cutlass.Constexpr,
     gate_dtype: cutlass.Constexpr,
     strided_beta: cutlass.Constexpr,
@@ -6849,7 +6849,7 @@ def host_prep(
     head_base: cutlass.Int32,
     launch_heads: cutlass.Int32,
     SAFE_GATE: cutlass.Constexpr,
-    GATE_SCALE_LOG2: cutlass.Constexpr,
+    GATE_SCALE_LOG2: cutlass.Float32,
     THREADS: cutlass.Constexpr,
     gate_dtype: cutlass.Constexpr,
 ) -> None:
@@ -7239,7 +7239,7 @@ def cg0_materialize_prep_operands(
     input_dtype: cutlass.Constexpr,
     gate_dtype: cutlass.Constexpr,
     SAFE_GATE: cutlass.Constexpr,
-    GATE_SCALE_LOG2: cutlass.Constexpr,
+    GATE_SCALE_LOG2: cutlass.Float32,
     cg0_local_warp,
     lane,
 ) -> None:
@@ -7771,7 +7771,7 @@ def kernel_prep(
     chunks_per_cta: cutlass.Int32,
     head_base: cutlass.Int32,
     SAFE_GATE: cutlass.Constexpr,
-    GATE_SCALE_LOG2: cutlass.Constexpr,
+    GATE_SCALE_LOG2: cutlass.Float32,
     gate_dtype: cutlass.Constexpr,
 ) -> None:
     """kernel 1: per-chunk-tile factor prep (4-warp CTA, no rings).
@@ -9630,11 +9630,11 @@ def host_unified(
     prep_num_ctas: cutlass.Int32,
     prep_cpc: cutlass.Int32,
     scale: cutlass.Float32,
+    GATE_SCALE_LOG2: cutlass.Float32,
     state_ckpt: cute.Tensor | None,
     cu_ckpts: cute.Tensor | None,
     checkpoint_state_indices: cute.Tensor | None,
     SAFE_GATE: cutlass.Constexpr,
-    GATE_SCALE_LOG2: cutlass.Constexpr,
     THREADS: cutlass.Constexpr,
     MODE: cutlass.Constexpr,
     gate_dtype: cutlass.Constexpr,
@@ -10016,6 +10016,7 @@ def _make_call(unified: Callable, spec: dict) -> CompiledKDA:
         spec.get("has_checkpoint_state_indices", False),
     )
     built_strided_beta = spec.get("strided_beta", False)
+    gate_scale_log2 = spec["gate_lower_bound"] * LOG2_E
 
     def call(
         q,
@@ -10279,6 +10280,7 @@ def _make_call(unified: Callable, spec: dict) -> CompiledKDA:
                 1,
                 1,
                 scale,
+                gate_scale_log2,
                 state_ckpt,
                 cu_ckpts_arg,
                 checkpoint_state_indices,
@@ -10352,6 +10354,7 @@ def _make_call(unified: Callable, spec: dict) -> CompiledKDA:
             num_ctas,
             cpc,
             scale,
+            gate_scale_log2,
             state_ckpt,
             cu_ckpts_arg,
             checkpoint_state_indices,
@@ -10384,7 +10387,6 @@ def _unified_kernel_name(
     state_dtype,
     gate_dtype,
     safe_gate,
-    gate_lower_bound,
     has_state_in,
     has_state_out,
     has_state_ckpt,
@@ -10399,7 +10401,6 @@ def _unified_kernel_name(
         state_dtype,
         gate_dtype,
         safe_gate,
-        gate_lower_bound,
         has_state_in,
         has_state_out,
         has_state_ckpt,
@@ -10407,6 +10408,108 @@ def _unified_kernel_name(
         has_checkpoint_state_indices,
         mode,
         strided_beta,
+    )
+
+
+def _unified_spec_args(
+    dtype,
+    state_dtype,
+    gate_dtype,
+    safe_gate,
+    has_state_in,
+    has_state_out,
+    has_state_ckpt,
+    has_state_indices,
+    has_checkpoint_state_indices,
+    mode,
+    strided_beta,
+):
+    """``(kernel_name, compile_fn)`` of the unified kernel, shared with the
+    jit-cache provider build. The gate lower bound is a runtime argument."""
+    fakes, fckpt, fcuk, fcheckpoint_state_indices = _unified_fakes(
+        dtype,
+        state_dtype,
+        has_state_in,
+        has_state_out,
+        has_state_ckpt,
+        has_state_indices,
+        has_checkpoint_state_indices,
+        gate_dtype,
+        strided_beta,
+    )
+
+    def compile_unified():
+        return cute.compile(
+            host_unified,
+            *fakes,
+            make_fake_stream(),
+            0,  # seq_route
+            0,  # sm_count
+            0,  # checkpoint_stride_chunks
+            0,  # prep_num_ctas
+            0,  # prep_cpc
+            DEFAULT_SCALE,
+            DEFAULT_GATE_LOWER_BOUND * LOG2_E,  # runtime gate scale placeholder
+            fckpt,
+            fcuk,
+            fcheckpoint_state_indices,
+            safe_gate,
+            THREADS_PER_CTA,
+            mode,  # MODE constexpr (route specialization)
+            gate_dtype,  # gate ABI dtype constexpr (32-bit vs 16-bit gate path)
+            strided_beta,
+            options="--enable-tvm-ffi",
+        )
+
+    name = _unified_kernel_name(
+        dtype,
+        state_dtype,
+        gate_dtype,
+        safe_gate,
+        has_state_in,
+        has_state_out,
+        has_state_ckpt,
+        has_state_indices,
+        has_checkpoint_state_indices,
+        mode,
+        strided_beta,
+    )
+    return name, compile_unified
+
+
+@lru_cache(maxsize=None)
+def _build_unified(
+    dtype: type,
+    state_dtype: type,
+    gate_dtype: type,
+    safe_gate: bool,
+    has_state_in: bool,
+    has_state_out: bool,
+    has_state_ckpt: bool,
+    has_state_indices: bool,
+    has_checkpoint_state_indices: bool,
+    mode,
+    strided_beta: bool,
+):
+    """Build the one `host_unified` object shared by every gate lower bound."""
+    kernel_name, compile_unified = _unified_spec_args(
+        dtype,
+        state_dtype,
+        gate_dtype,
+        safe_gate,
+        has_state_in,
+        has_state_out,
+        has_state_ckpt,
+        has_state_indices,
+        has_checkpoint_state_indices,
+        mode,
+        strided_beta,
+    )
+    return build_and_load_cute_dsl_kernel(
+        "kda_chunked_bt16",
+        kernel_name,
+        compile_unified,
+        (os.path.realpath(__file__),),
     )
 
 
@@ -10455,61 +10558,18 @@ def compile(  # noqa: A001
         mode = None
     if mode not in (None, "engine", "decomp"):
         raise ValueError(f"Unknown mode: {mode}")
-    gate_scale_log2 = gate_lower_bound * LOG2_E
-
-    fakes, fckpt, fcuk, fcheckpoint_state_indices = _unified_fakes(
+    unified = _build_unified(
         dtype,
         state_dtype,
+        gate_dtype,
+        safe_gate,
         has_state_in,
         has_state_out,
         has_state_ckpt,
         has_state_indices,
         has_checkpoint_state_indices,
-        gate_dtype,
+        mode,
         strided_beta,
-    )
-
-    def compile_unified():
-        return cute.compile(
-            host_unified,
-            *fakes,
-            make_fake_stream(),
-            0,  # seq_route
-            0,  # sm_count
-            0,  # checkpoint_stride_chunks
-            0,  # prep_num_ctas
-            0,  # prep_cpc
-            DEFAULT_SCALE,
-            fckpt,
-            fcuk,
-            fcheckpoint_state_indices,
-            safe_gate,
-            gate_scale_log2,
-            THREADS_PER_CTA,
-            mode,  # MODE constexpr (route specialization)
-            gate_dtype,  # gate ABI dtype constexpr (32-bit vs 16-bit gate path)
-            strided_beta,
-            options="--enable-tvm-ffi",
-        )
-
-    unified = build_and_load_cute_dsl_kernel(
-        "kda_chunked_bt16",
-        _unified_kernel_name(
-            dtype,
-            state_dtype,
-            gate_dtype,
-            safe_gate,
-            gate_lower_bound,
-            has_state_in,
-            has_state_out,
-            has_state_ckpt,
-            has_state_indices,
-            has_checkpoint_state_indices,
-            mode,
-            strided_beta,
-        ),
-        compile_unified,
-        (os.path.realpath(__file__),),
     )
     fn = _make_call(
         unified,

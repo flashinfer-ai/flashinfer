@@ -69,3 +69,6 @@ lean_exe moemxfp4conformance where
 
 lean_exe moemxfp4w8aconformance where
   root := `MoEMxfp4w8aMain
+
+lean_exe moew4a16conformance where
+  root := `MoEW4a16Main

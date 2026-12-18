@@ -274,7 +274,7 @@ def resolve_sparse_d576_reload_plan(
         explicit_split_kv=None,
         explicit_persistent=None,
         mask_type="dense",
-        softmax_rescale_threshold_log2=0.0 if threshold is None else threshold,
+        softmax_rescale_threshold_log2=threshold,
     )
     # Preserve the sparse wrapper's natural-log LSE contract.
     kernel.lse_base_on_e = True
@@ -352,7 +352,7 @@ def resolve_sparse_mla_plan(
     Scale operands affect only whether the row-persistent schedule is selected (it
     takes host-float scales); they do not affect geometry or workspace sizing.
     """
-    # Imported here: the public MLAAttentionTuning type is defined in __init__.
+    # Imported here: tuning_rescale_threshold wraps common.tuning in __init__.
     from . import tuning_rescale_threshold
     import cutlass
     from flashinfer.attention.prims_ts.variants.mla_decode.kernel.latency_1cta.config import (
@@ -410,11 +410,9 @@ def resolve_sparse_mla_plan(
     )
     if kv_layout not in ("NHD", "HND"):
         raise ValueError("kv_layout must be NHD or HND")
-    softmax_rescale_threshold_log2 = tuning_rescale_threshold(tuning)
-    if softmax_rescale_threshold_log2 is not None:
-        softmax_rescale_threshold_log2 = validate_softmax_rescale_threshold_log2(
-            softmax_rescale_threshold_log2, q_dtype=q_dtype
-        )
+    softmax_rescale_threshold_log2 = validate_softmax_rescale_threshold_log2(
+        tuning_rescale_threshold(tuning), q_dtype=q_dtype
+    )
     max_rows = batch_size * max_q_len
     capacity = max(
         256,
@@ -501,12 +499,7 @@ def resolve_sparse_mla_plan(
             assume_valid_prefix=assume_valid_prefix,
             threshold=softmax_rescale_threshold_log2,
         )
-    kernel_threshold = 0.0
-    if softmax_rescale_threshold_log2 is not None:
-        # An explicit threshold replaces the schedule's fixed six-binade
-        # deferral; zero restores exact maxima for every schedule.
-        profile = replace(profile, defer_max_update=False)
-        kernel_threshold = softmax_rescale_threshold_log2
+    kernel_threshold = softmax_rescale_threshold_log2
     family, tile = profile.family, profile.tile_size_q
     splits, head_dim_ctas = profile.split_kv, profile.head_dim_ctas
     dtype_name = "bf16" if q_dtype == torch.bfloat16 else "e4m3"
@@ -614,7 +607,7 @@ def resolve_sparse_mla_plan(
         use_attention_sinks=use_attention_sinks,
         return_lse=return_lse,
         has_output_quant=output_quant is not None,
-        rescale_threshold=softmax_rescale_threshold_log2,
+        softmax_rescale_threshold_log2=softmax_rescale_threshold_log2,
         host_scales=not any(
             isinstance(scale, torch.Tensor)
             for scale in (softmax_scale, output_scale, kv_cache_scale)

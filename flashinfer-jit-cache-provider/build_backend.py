@@ -83,7 +83,11 @@ def _write_provider_manifest(jit_cache_dir: Path) -> None:
         module_dir.name
         for module_dir in jit_cache_dir.iterdir()
         if module_dir.is_dir()
-        and (module_dir / jit_env.jit_library_name(module_dir.name)).is_file()
+        and (
+            (module_dir / jit_env.jit_library_name(module_dir.name)).is_file()
+            # CuTe-DSL modules: per-kernel objects plus the module's meta.json.
+            or ((module_dir / "meta.json").is_file() and any(module_dir.glob("*.o")))
+        )
     )
     cudnn_frontend = (jit_cache_dir / "cudnn_frontend").is_dir()
     if not modules and not cudnn_frontend:
@@ -120,6 +124,12 @@ def _build_aot_modules(verbose: bool = True) -> None:
         verbose=verbose,
         skip_prebuilt=False,
     )
+    if os.environ.get("FLASHINFER_JIT_CACHE_CUTE_DSL", "1") == "1":
+        from flashinfer.jit import env as jit_env
+        from flashinfer.jit.cute_dsl_aot import compile_and_package_cute_dsl
+
+        jit_env.FLASHINFER_JIT_DIR = build_dir / "cute_dsl"
+        compile_and_package_cute_dsl(config.provider_tag, jit_cache_dir)
     _stage_cudnn_frontend_bundle(jit_cache_dir)
     _write_provider_manifest(jit_cache_dir)
 

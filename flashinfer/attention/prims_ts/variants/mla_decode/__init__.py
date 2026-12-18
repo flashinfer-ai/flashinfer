@@ -46,6 +46,10 @@ from flashinfer.trace.templates.attention import (
 )
 
 
+from ...common.tuning import (
+    AttentionTuning,
+    MLAAttentionTuning,
+)
 from ...common.attention_args import (
     prepare_lse,
     validate_lse_mode,
@@ -324,7 +328,7 @@ class BatchSparseMLADecodePagedTSWrapper:
         output_quant_block_size=None,
         out_scale_format="ue8m0",
         num_output_groups=None,
-        tuning=None,
+        tuning: Optional[AttentionTuning] = None,
         kv_lora_rank=512,
         softmax_scale: GlobalScale | None = None,
         output_scale: GlobalScale = 1.0,
@@ -403,15 +407,13 @@ class BatchSparseMLADecodePagedTSWrapper:
         MXFP8; FP32 scales use unrounded amax/448. Both use an amax floor of
         1e-4. A block never crosses a head boundary.
 
-        ``tuning`` (an :class:`MLAAttentionTuning`) has the meaning of
-        :meth:`BatchMLADecodePagedTSWrapper.plan`; its
+        ``tuning`` (an :class:`AttentionTuning` / :class:`MLAAttentionTuning`)
+        has the meaning of :meth:`BatchMLADecodePagedTSWrapper.plan`; its
         ``softmax_rescale_threshold_log2`` takes 0 to 8 binades for E4M3 and
-        0 to 32 for BF16. ``None`` (default) keeps each schedule's own
-        behavior: some BF16 schedules keep the row anchor while a K tile
-        raises it by at most 6 binades, and all others rescale on every new
-        maximum. An explicit value applies to every schedule; ``0.0``
-        disables the skip (slower than ``None`` on the deferred BF16
-        schedules), and a positive value T also quantizes E4M3 P at
+        0 to 32 for BF16. ``None`` (default) and ``0.0`` keep exact online-
+        softmax rescaling on every schedule. A positive value T allows
+        eligible schedules to skip ``O`` rescales while a K tile raises a row
+        maximum by at most T binades and quantizes E4M3 P at
         ``448 * 2**-T`` instead of 448, with the precision cost described
         there.
 
@@ -422,12 +424,14 @@ class BatchSparseMLADecodePagedTSWrapper:
 
         On SM107 with an ``sm_107a`` compile target, plans with 96 heads, D576
         E4M3 Q, a native E4M3 pool, ``max_topk <= 2048``, host-float scales, no
-        extra pool, sinks, LSE or output quantization, and an explicit
-        ``softmax_rescale_threshold_log2`` T > 0 also compile the row-persistent
-        schedule, with the numerics T requests from the other schedules (T binades
-        of anchor headroom, E4M3 P at ``448 * 2**-T``). ``run()`` uses it for
-        launches of at least its row threshold
-        (``kernel/sparse_selection.py``) with compact, 16-byte aligned Q, no
+        extra pool, sinks, LSE or output quantization, planned row capacity
+        ``batch_size * max_q_len`` of at least the row-persistent threshold
+        (``resolve_row_persistent_min_rows`` in ``kernel/sparse_selection.py``),
+        and an explicit ``softmax_rescale_threshold_log2`` T > 0 also compile
+        the row-persistent schedule, with the numerics T requests from the
+        other schedules (T binades of anchor headroom, E4M3 P at
+        ``448 * 2**-T``). ``run()`` uses it for live launches of at least that
+        row threshold with compact, 16-byte aligned Q, no
         caller ``lse`` and an output scale of at least ``2**-126 * 512 * max_topk``;
         other launches keep the split-KV schedules. ``tuning=None`` plans are
         unaffected.
@@ -1177,21 +1181,6 @@ class BatchSparseMLADecodePagedTSWrapper:
         return indices, lengths
 
 
-@dataclass(frozen=True)
-class MLAAttentionTuning:
-    """Compile-time tuning of one PrimTS MLA attention plan.
-
-    It applies to every query length the MLA wrappers serve, context
-    (multi-token Q) as well as generation. ``softmax_rescale_threshold_log2``
-    is in binades. ``None`` keeps the entry point's default: exact rescale for
-    dense, and each schedule's existing deferral for sparse. An explicit
-    value, including ``0.0``, is compiled into the kernel; see
-    :meth:`BatchMLADecodePagedTSWrapper.plan`.
-    """
-
-    softmax_rescale_threshold_log2: Optional[float] = None
-
-
 class BatchMLADecodePagedTSWrapper:
     """Reusable paged MLA with eager planning and automatic runtime splits.
 
@@ -1935,7 +1924,7 @@ def batch_sparse_mla_decode_with_paged_kv_cache(
     token_positions=None,
     cos_sin_cache=None,
     out_scale=None,
-    tuning=None,
+    tuning: Optional[AttentionTuning] = None,
     enable_pdl: Optional[bool] = None,
 ):
     """Eager plan-and-run helper using separate source indices and lengths.
@@ -2225,10 +2214,11 @@ def precompile_prims_ts_sparse_mla_decode(
 
     Plans every batch size with ``compile=False`` (other arguments as in
     ``BatchSparseMLADecodePagedTSWrapper.plan``), keeps the distinct
-    specializations missing from the CuTe-DSL disk cache, and compiles them
-    in GPU-less worker processes (the BF16 GEMM precompile pool). Later
-    ``plan()`` calls then load from disk. Batch sizes often share a kernel:
-    only the KV/V split schedule chosen from the row count is specialized.
+    specializations missing from the CuTe-DSL disk cache (including any
+    eligible row-persistent kernel), and compiles them in GPU-less worker
+    processes (the BF16 GEMM precompile pool). Later ``plan()`` calls then load
+    from disk. Batch sizes often share a kernel: only the KV/V split schedule
+    chosen from the row count (and row-persistent eligibility) is specialized.
 
     Processes sharing one cache (``FLASHINFER_WORKSPACE_BASE``), e.g. the TP
     ranks of a host, compile one at a time: the first compiles everything,
@@ -2253,12 +2243,16 @@ def precompile_prims_ts_sparse_mla_decode(
     if plan_kwargs.pop("compile", False):
         raise ValueError("precompile plans with compile=False")
     specs = []
+    row_persistent_specs = []
     for batch_size in dict.fromkeys(batch_sizes):
         wrapper = BatchSparseMLADecodePagedTSWrapper()
         wrapper.plan(device, batch_size, num_qo_heads, compile=False, **plan_kwargs)
         specs.append(wrapper.state["compile_spec"])
+        row_spec = wrapper.state.get("row_persistent_spec")
+        if row_spec is not None:
+            row_persistent_specs.append(row_spec)
         device = wrapper.state["device"]
-    if not specs:
+    if not specs and not row_persistent_specs:
         return 0
 
     def make_payloads():
@@ -2273,6 +2267,18 @@ def precompile_prims_ts_sparse_mla_decode(
                     "flashinfer.attention.prims_ts.variants.mla_decode.launch:"
                     "mla_decode_compile_fn",
                     (spec,),
+                )
+                if payload is not None:
+                    payloads.setdefault(payload["kernel_name"], payload)
+            for row_spec in row_persistent_specs:
+                payload = attention_kernel_payload(
+                    "mla_decode",
+                    "row_persistent",
+                    row_spec,
+                    ROW_PERSISTENT_COMPILE_OPTIONS,
+                    "flashinfer.attention.prims_ts.variants.mla_decode.launch:"
+                    "mla_row_persistent_compile_fn",
+                    (row_spec,),
                 )
                 if payload is not None:
                     payloads.setdefault(payload["kernel_name"], payload)
@@ -2294,13 +2300,15 @@ def precompile_prims_ts_sparse_mla_decode(
 def tuning_rescale_threshold(tuning: object) -> Optional[float]:
     if tuning is None:
         return None
-    if not isinstance(tuning, MLAAttentionTuning):
-        raise TypeError("tuning must be an MLAAttentionTuning or None")
+    if not isinstance(tuning, AttentionTuning):
+        raise TypeError("tuning must be an AttentionTuning or None")
     return tuning.softmax_rescale_threshold_log2
 
 
 __all__ = [
+    "AttentionTuning",
     "BatchMLADecodePagedTSWrapper",
+    "MLAAttentionTuning",
     "batch_mla_decode_with_paged_kv_cache",
     "get_prims_ts_batch_mla_decode_max_workspace_size",
     "get_prims_ts_batch_mla_decode_workspace_size",

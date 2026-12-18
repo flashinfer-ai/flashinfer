@@ -271,7 +271,8 @@ __global__ void __cluster_dims__(CLU, 1, 1) __launch_bounds__(NTH, 1)
     mhc_kernel(const __nv_bfloat16* __restrict__ res_g, const float* __restrict__ fn_g,
                const float* __restrict__ sc_g, const float* __restrict__ ba_g,
                float* __restrict__ post_g, float* __restrict__ comb_g,
-               __nv_bfloat16* __restrict__ li_g, int T_arg, int ntiles_arg, int NC_arg) {
+               __nv_bfloat16* __restrict__ li_g, int T_arg, int ntiles_arg, int NC_arg,
+               float rms_eps, float post_mult) {
   constexpr int TT = TILE_T;
   constexpr bool EXACT = EXACT_T > 0;
   constexpr bool FULL_EXACT = EXACT && (EXACT_T % TILE_T == 0);
@@ -537,6 +538,13 @@ __global__ void __cluster_dims__(CLU, 1, 1) __launch_bounds__(NTH, 1)
     }
     __syncthreads();
 
+    // A cluster that owns more than one tile ended the previous tile with a
+    // relaxed arrival and no wait. Complete that phase before this tile
+    // arrives again: a second arrival inside a phase a peer has not reached
+    // yet would let the publish barrier below open early. The wait sits after
+    // this tile's local projection so its latency overlaps the MMA work.
+    if (it > 0) cluster_wait();
+
     // --------- reduce over warps into this CTA's published buffer -------
     float* acct = accs + (SPLIT ? 0 : (it & 1)) * (TT * ACCW);
     if constexpr (PUSH_OWNERS) {
@@ -604,7 +612,7 @@ __global__ void __cluster_dims__(CLU, 1, 1) __launch_bounds__(NTH, 1)
           v = t4[0];
         }
         const float ss = __shfl_sync(0xffffffffu, v, 24);
-        const float rsq = rsqrtf(ss * (1.0f / 16384.0f) + EPSF);
+        const float rsq = rsqrtf(ss * (1.0f / 16384.0f) + rms_eps);
         const float mix = v * rsq;
         const float bq = ba_reg;
         const float sc0 = __shfl_sync(0xffffffffu, sc_reg, 0);
@@ -616,7 +624,8 @@ __global__ void __cluster_dims__(CLU, 1, 1) __launch_bounds__(NTH, 1)
           const float p1 = __shfl_sync(0xffffffffu, pre, 1);
           const float p2 = __shfl_sync(0xffffffffu, pre, 2);
           const float p3 = __shfl_sync(0xffffffffu, pre, 3);
-          if (lane >= 4 && lane < 8) post_g[(size_t)g * 4 + (lane - 4)] = sigmoidf(mix * sc1 + bq);
+          if (lane >= 4 && lane < 8)
+            post_g[(size_t)g * 4 + (lane - 4)] = sigmoidf(mix * sc1 + bq) * post_mult;
           if (lane == 0) {
             if constexpr (PACKED_GATES) {
               uint32_t* packed_gateb = reinterpret_cast<uint32_t*>(gateb);

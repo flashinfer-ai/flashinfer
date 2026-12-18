@@ -9,6 +9,7 @@ from b12x._lib.quant.block_codec import (
     PRQ_DENSE_CODECS as _PRQ_DENSE_CODECS,
     dense_block_codec as _dense_block_codec,
     prq_family,
+    prq_group_size,
     prq_p1_codebook,
 )
 
@@ -151,12 +152,12 @@ def _validate_query(query, device):
     if query.recipe in DENSE_BLOCK_CODECS:
         if query.in_features != query.padded_in_features or query.in_features % (
             # PRQ stores a K tail as K64 units after the whole K256 blocks.
-            64
+            max(64, prq_group_size(query.recipe))
             if query.recipe in PRQ_RECIPES
             else dense_block_codec(query.recipe).block_weights
         ):
             raise ValueError(
-                "PRQ requires unpadded K divisible by 64"
+                "PRQ requires unpadded K divisible by 64 and the scale group"
                 if query.recipe in PRQ_RECIPES
                 else "IQ2_XS requires unpadded K divisible by 256"
             )

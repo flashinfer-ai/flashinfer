@@ -279,8 +279,8 @@ class Nvfp4MaterializedPhase1Kernel:
         set_prq2_i_tail); the slots and A stages are chosen again for the larger
         slot (prq3_small_group_pipeline from the P2 base layout)."""
         self._check_layout_open()
-        if not self.prq3 or int(group_size) not in (16, 32):
-            raise ValueError("P3 G32/G16 scales need set_prq3 and G 16 or 32")
+        if not self.prq3 or int(group_size) not in (16, 32, 64, 256):
+            raise ValueError("P3 scales need set_prq3 and G16, G32, G64 or G256")
         self.prq3_small_g16 = int(group_size) // 16
         _, slots, stages = _prq2_pipeline(self.is_gated, self.tile_m, phase=1)
         self.prq3_chunks, self.prq2_slots, self.stages, self.prq2_max_ring = (
@@ -312,8 +312,15 @@ class Nvfp4MaterializedPhase1Kernel:
         set_prq2_k_parity (and set_prq2_i_tail).  A stages drop until the layout
         fits PRQ3_SHARED_LIMIT (the largest P2 phase layout)."""
         self._check_layout_open()
-        if not self.prq2 or self.prq1 or self.prq3 or int(group_size) not in (16, 32):
-            raise ValueError("G32/G16 scales need the P2 phase pipeline and G 16 or 32")
+        if (
+            not self.prq2
+            or self.prq1
+            or self.prq3
+            or int(group_size) not in (16, 32, 64, 256)
+        ):
+            raise ValueError(
+                "scales need the P2 phase pipeline and G16, G32, G64 or G256"
+            )
         self.prq2_small_g16 = int(group_size) // 16
         self.prq2_slot_bytes = prq2_small_group_slot_bytes(
             self.prq2_chunks, int(group_size)
@@ -342,9 +349,9 @@ class Nvfp4MaterializedPhase1Kernel:
         after set_prq1, set_prq2_k_parity and set_prq2_i_tail.  A stages drop
         until the layout fits PRQ3_SHARED_LIMIT."""
         self._check_layout_open()
-        if not self.prq1 or self.prq3 or int(group_size) not in (16, 32):
+        if not self.prq1 or self.prq3 or int(group_size) not in (16, 32, 64, 256):
             raise ValueError(
-                "P1 G32/G16 scales need the P1 phase pipeline and G 16 or 32"
+                "P1 scales need the P1 phase pipeline and G16, G32, G64 or G256"
             )
         self.prq1_small_g16 = int(group_size) // 16
         if self.is_gated:

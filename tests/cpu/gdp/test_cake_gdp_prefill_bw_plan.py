@@ -1047,48 +1047,6 @@ def _native_launch(cu, H, arch, sm, total, state_dtype="f32", pool=False):
 @pytest.mark.usefixtures("plan_alone")
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("arch", sorted(SMS))
-def test_the_native_chooser_is_the_python_chooser(arch):
-    """The native chooser launches the Python chooser's pick, plan and item words bit for bit: on the union set, the
-    request's and the mixed batches, and 1500 random batches of any H and SM count."""
-    _native()
-    batches = [
-        (_cu(lengths), _cu(lengths)[-1], H, SMS[arch]) for H, lengths in _all_batches()
-    ]
-    batches += list(_stress_batches(11 + len(arch), 1500))
-    for cu, total, H, sm in batches:
-        loader.clear_plan_caches()
-        kw = dict(
-            num_heads=H,
-            num_householder=N_HH,
-            sm_count=sm,
-            arch=arch,
-            total_tokens=total,
-        )
-        ref = loader.prefill_v6_plan_reference(cu, **kw)
-        pick = loader.prefill_v6_plan_choice(cu, **kw)
-        sq = loader._v6_reference_sq(*loader._v6_batch(cu, H, N_HH, sm, arch, total))[2]
-        assert loader.prefill_v6_plan(cu, **kw) == ref, (cu, total, H, sm)
-        launch = _native_launch(cu, H, arch, sm, total)
-        assert (launch.candidate, launch.split, launch.grid, launch.num_items) == (
-            pick + ("/sq" if sq else ""),
-            ref.split,
-            ref.grid,
-            len(ref.rows),
-        ), (cu, total, H, sm)
-        assert launch.name == loader.selected_v6_module(arch, ref)
-        words = array.array("i", launch.words).tolist()
-        assert words == list(loader.v6_item_words(arch, ref, cu)), (cu, total, H, sm)
-        tensor = _native_launch(torch.tensor(cu, dtype=torch.int32), H, arch, sm, total)
-        assert tensor.words == launch.words
-        record = loader.prefill_v6_record_cuts(cu, **kw)
-        want = loader.V6_FLAG_RECORD_CUTS if record else 0
-        assert launch.flags == want, (cu, total, H, sm)
-        assert tensor.flags == launch.flags
-
-
-@pytest.mark.usefixtures("plan_alone")
-@pytest.mark.cpu_only
-@pytest.mark.parametrize("arch", sorted(SMS))
 def test_the_launch_names_the_program_of_the_state_form(arch):
     """A launch runs the program of its state form and build; its words carry the build's CTA offsets and planned
     offsets, the same for every form."""

@@ -649,6 +649,10 @@ class MoERunner(TunableRunner):
     # accepts a call, without timing it against the other eligible backends;
     # under autotune it is timed like any candidate.
     prefer_when_accepted: ClassVar[bool] = False
+    # Cleared by backends whose kernels allocate no fixed-capacity
+    # token-ceiling workspace and can run with
+    # ``ExecutionConfig(tune_max_num_tokens=None)``.
+    requires_max_tokens_ceiling: ClassVar[bool] = True
 
     config: MoEConfig
 
@@ -750,6 +754,7 @@ class MoERunner(TunableRunner):
         self._assert_expert_parallelism_supported()
         self._assert_nvfp4_4over6_supported()
         self._assert_per_token_scale_supported()
+        self._assert_max_tokens_ceiling_supported()
         self._check_activation_parameters()
 
     def _check_activation_parameters(self) -> None:
@@ -786,6 +791,17 @@ class MoERunner(TunableRunner):
         if self.config.quant.per_token_scale and not self.supports_per_token_scale:
             raise NotImplementedError(
                 f"{type(self).__name__} does not support per_token_scale=True."
+            )
+
+    def _assert_max_tokens_ceiling_supported(self) -> None:
+        """Reject ``tune_max_num_tokens=None`` on backends that need a ceiling."""
+        if (
+            self.config.execution.tune_max_num_tokens is None
+            and self.requires_max_tokens_ceiling
+        ):
+            raise ValueError(
+                f"{type(self).__name__} requires ExecutionConfig.tune_max_num_tokens "
+                "to be a positive int, got None."
             )
 
     def _validate_pack_contract(self, act: MoEActivationPack) -> None:

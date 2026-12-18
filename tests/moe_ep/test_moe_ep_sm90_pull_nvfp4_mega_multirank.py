@@ -19,6 +19,8 @@ import os
 
 import pytest
 
+from tests.infra.test_helpers.parametrize import parametrize_product
+
 
 pytestmark = [
     pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4),
@@ -328,28 +330,28 @@ def _factory_conversion_knobs():
     }
 
 
-@pytest.mark.parametrize(
-    "conversion_layout,fc2_act_scale_k",
-    [
-        ("fallback", 64),
-        ("fallback", 128),
-        ("factory", 64),
-        ("factory", 128),
-        ("sf2-r1", 64),
-        ("sf0-n72", 64),
-        ("sf0-n80", 64),
-        ("sf0-k128-n80", 64),
+_PUBLIC_EP4_CASES = {
+    "fallback": ("fallback", 64),
+    "fallback-h128": ("fallback", 128),
+    "factory": ("factory", 64),
+    "factory-h128": ("factory", 128),
+    "sf2-r1": ("sf2-r1", 64),
+    "sf0-n72": ("sf0-n72", 64),
+    "sf0-n80": ("sf0-n80", 64),
+    "sf0-k128-n80": ("sf0-k128-n80", 64),
+}
+_PUBLIC_EP4_IDS = {case: name for name, case in _PUBLIC_EP4_CASES.items()}
+
+
+# Each case spawns four ranks. The regular lane runs each conversion layout
+# and FC2 scale block once; sf0-k128-n80 covers the N80 tail of sf0-n80.
+@parametrize_product(
+    {"conversion_layout,fc2_act_scale_k": list(_PUBLIC_EP4_CASES.values())},
+    regular=[
+        (_PUBLIC_EP4_CASES[name],)
+        for name in ("fallback", "factory-h128", "sf2-r1", "sf0-n72", "sf0-k128-n80")
     ],
-    ids=[
-        "fallback",
-        "fallback-h128",
-        "factory",
-        "factory-h128",
-        "sf2-r1",
-        "sf0-n72",
-        "sf0-n80",
-        "sf0-k128-n80",
-    ],
+    ids=lambda case: _PUBLIC_EP4_IDS[case[0]],
 )
 def test_sm90_nvfp4_public_ep4_matches_raw_weight_oracles(
     conversion_layout, fc2_act_scale_k

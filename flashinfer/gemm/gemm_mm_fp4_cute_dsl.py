@@ -56,6 +56,13 @@ def _blockscaled_mxfp8_gemm_cache_key_files() -> tuple:
     )
 
 
+def _block_scaled_kernel_cache_key(device_index, cache_key, budget):
+    """In-memory kernel cache key; carries the SM budget, which sets the grid size."""
+    if budget is None:
+        return (device_index, cache_key)
+    return (device_index, cache_key, budget)
+
+
 def _compile_block_scaled_gemm(
     cache,
     cache_key,
@@ -76,6 +83,7 @@ def _compile_block_scaled_gemm(
     per_token_alpha=None,
     disk_kernel_name_fn=None,
     cache_key_files_fn=None,
+    dynamic_max_active_clusters=False,
 ):
     """Compile a block-scaled GEMM kernel via CuTe DSL and cache it.
 
@@ -92,19 +100,26 @@ def _compile_block_scaled_gemm(
     For FP4 runners, ``ab_cutlass_dtype`` is ``Uint8`` because FP4 data is
     stored as uint8 in torch (2 FP4 values per byte); the kernel wrapper
     recasts from Uint8 to Float4E2M1FN internally.
+
+    With ``dynamic_max_active_clusters`` the compiled kernel takes the returned
+    ``max_active_clusters`` as its last launch argument, and its disk name does
+    not depend on the GPU, so jit-cache providers can ship it.
     """
     if device_index is None:
         device_index = torch.cuda.current_device()
-    mem_key = (device_index, cache_key)
+    from ..utils import get_sm_budget
+
+    budget = get_sm_budget()
+    mem_key = _block_scaled_kernel_cache_key(device_index, cache_key, budget)
     if mem_key in cache:
         return cache[mem_key]
 
-    from flashinfer.cute_dsl.utils import get_max_active_clusters
+    from flashinfer.cute_dsl.utils import get_budgeted_max_active_clusters
 
     gemm = make_gemm_kernel()
 
     launch_cluster_size = cluster_shape_mn[0] * cluster_shape_mn[1] * cluster_shape_k
-    max_active_clusters = get_max_active_clusters(launch_cluster_size)
+    max_active_clusters = get_budgeted_max_active_clusters(launch_cluster_size, budget)
 
     compile_kernel = _make_blockscaled_gemm_compile_fn(
         gemm,
@@ -119,6 +134,7 @@ def _compile_block_scaled_gemm(
         batch_size=batch_size,
         max_active_clusters=max_active_clusters,
         per_token_alpha=per_token_alpha,
+        dynamic_max_active_clusters=dynamic_max_active_clusters,
     )
 
     if cache_module_name is None:
@@ -132,7 +148,11 @@ def _compile_block_scaled_gemm(
             cache_key_files_fn = _blockscaled_gemm_cache_key_files
         compiled_gemm = build_and_load_cute_dsl_kernel(
             cache_module_name,
-            disk_kernel_name_fn(cache_key, batch_size, max_active_clusters),
+            disk_kernel_name_fn(
+                cache_key,
+                batch_size,
+                None if dynamic_max_active_clusters else max_active_clusters,
+            ),
             compile_kernel,
             extra_key_files=cache_key_files_fn(),
         )
@@ -211,7 +231,10 @@ def _mm_mxfp8_cache_key(
 
 
 def _mxfp8_blockscaled_kernel_disk_name(cache_key, batch_size, max_active_clusters):
-    """On-disk kernel name encoding every SM100 mm_mxfp8 codegen parameter."""
+    """On-disk kernel name encoding every SM100 mm_mxfp8 codegen parameter.
+
+    ``max_active_clusters`` None means the kernel takes it at launch.
+    """
     (
         sf_vec_size,
         mma_tiler_mn,
@@ -228,7 +251,7 @@ def _mxfp8_blockscaled_kernel_disk_name(cache_key, batch_size, max_active_cluste
         f"_c{cluster_shape_mn[0]}x{cluster_shape_mn[1]}"
         f"_swap{int(swap_ab)}_pf{int(use_prefetch)}"
         f"_pdl{int(enable_pdl)}_{dtype}_splitk{split_k_slices}"
-        f"_b{batch_size}_mac{max_active_clusters}"
+        f"_b{batch_size}_mac{'dyn' if max_active_clusters is None else max_active_clusters}"
     )
 
 
@@ -355,12 +378,48 @@ def _make_blockscaled_gemm_compile_fn(
     batch_size,
     max_active_clusters,
     per_token_alpha=None,
+    dynamic_max_active_clusters=False,
 ):
     """Build a zero-arg closure that runs ``cute.compile`` for gemm."""
     import cutlass
     import cutlass.cute as cute
 
     from cutlass.cute.runtime import make_ptr
+
+    # The kernels type max_active_clusters as Constexpr (public classes, other
+    # callers). Only the top-level annotation decides what becomes a launch
+    # argument, so this wrapper makes it one without changing the kernels.
+    @cute.jit
+    def dynamic_occupancy_wrapper(
+        mA: cute.Tensor,
+        mB: cute.Tensor,
+        mC: cute.Tensor,
+        sf_m: cutlass.Int64,
+        sf_n: cutlass.Int64,
+        sf_k: cutlass.Int64,
+        l: cutlass.Constexpr,
+        a_sf_ptr: cute.Pointer,
+        b_sf_ptr: cute.Pointer,
+        alpha_tensor: cute.Tensor,
+        max_active_clusters: cutlass.Int32,
+        current_stream,
+        swap_ab: cutlass.Constexpr,
+    ):
+        gemm.wrapper(
+            mA,
+            mB,
+            mC,
+            sf_m,
+            sf_n,
+            sf_k,
+            l,
+            a_sf_ptr,
+            b_sf_ptr,
+            alpha_tensor,
+            max_active_clusters,
+            current_stream,
+            swap_ab,
+        )
 
     def compile_kernel():
         sym_m = cute.sym_int()
@@ -406,7 +465,7 @@ def _make_blockscaled_gemm_compile_fn(
         stream_fake = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
 
         return cute.compile(
-            gemm.wrapper,
+            dynamic_occupancy_wrapper if dynamic_max_active_clusters else gemm.wrapper,
             a_fake,
             b_fake,
             c_fake,
@@ -417,7 +476,9 @@ def _make_blockscaled_gemm_compile_fn(
             a_sf_ptr,
             b_sf_ptr,
             alpha_fake,
-            max_active_clusters,
+            cutlass.Int32(max_active_clusters)
+            if dynamic_max_active_clusters
+            else max_active_clusters,
             stream_fake,
             swap_ab,
             options="--opt-level 2 --enable-tvm-ffi",
@@ -429,18 +490,56 @@ def _make_blockscaled_gemm_compile_fn(
 _CUTE_DSL_ALPHA_ONE_CACHE: dict = {}
 
 
-def _prepare_alpha_for_launch(alpha_tensor, device):
+def _prepare_alpha_for_launch(
+    alpha_tensor: Optional[torch.Tensor], device: torch.device
+) -> torch.Tensor:
     """Prepare alpha as a 1-dim float32 device tensor with shape [1].
 
-    When *alpha_tensor* is ``None``, returns a cached ``tensor([1.0])``
-    on *device* (allocated once, reused forever).
+    When *alpha_tensor* is ``None``, returns a cached 1.0 on *device*. The
+    first such call outside CUDA graph capture creates it, and the 1.0 is
+    filled before the tensor is cached. During capture with the cache
+    still empty, it returns a new 1.0 that is not cached. Call it on the
+    stream the kernel launches on: the capture check reads the current stream.
+    The first call outside capture synchronizes its private stream, which
+    CUDA does not allow while another thread is capturing in global mode, so
+    make that call before such a capture starts. On a device that is not
+    CUDA, the first call creates and caches the 1.0 directly. The cached
+    1.0 is shared by every caller on that device, so never write to it.
+
+    A given *alpha_tensor* is converted to float32 on *device* (no copy when
+    it already is a float32 tensor on *device*) and reshaped to [1]. During
+    capture, pass it already on *device*: a copy from host memory is not
+    allowed there.
     """
     if alpha_tensor is None:
+        if device.type == "cuda" and device.index is None:
+            device = torch.device("cuda", torch.cuda.current_device())
         cached = _CUTE_DSL_ALPHA_ONE_CACHE.get(device)
+        if cached is None and device.type != "cuda":
+            # No capture or stream on other devices: create a 1.0 and cache
+            # it; setdefault returns the one cached first.
+            fresh = torch.ones(1, dtype=torch.float32, device=device)
+            return _CUTE_DSL_ALPHA_ONE_CACHE.setdefault(device, fresh)
         if cached is None:
-            cached = torch.tensor([1.0], dtype=torch.float32, device=device)
-            _CUTE_DSL_ALPHA_ONE_CACHE[device] = cached
+            # During CUDA graph capture, do not create the cached 1.0. The
+            # private-stream fill and synchronize below are not allowed there,
+            # and a fill captured instead would run only when that graph
+            # replays. Each capture records its own fill instead.
+            with torch.cuda.device(device):
+                capturing = torch.cuda.is_current_stream_capturing()
+            if capturing:
+                return torch.ones(1, dtype=torch.float32, device=device)
+            # Fill on a private stream and synchronize only that stream; the
+            # caller's stream is not synchronized. The fill completes before
+            # the tensor is cached, so a later caller that takes it from the
+            # cache sees 1.0.
+            stream = torch.cuda.Stream(device=device)
+            with torch.cuda.stream(stream):
+                fresh = torch.ones(1, dtype=torch.float32, device=device)
+            stream.synchronize()
+            cached = _CUTE_DSL_ALPHA_ONE_CACHE.setdefault(device, fresh)
         return cached
+    alpha_tensor = alpha_tensor.to(device=device, dtype=torch.float32)
     if alpha_tensor.dim() == 0:
         return alpha_tensor.unsqueeze(0)
     return alpha_tensor.reshape(1)
@@ -726,8 +825,11 @@ def precompile_mm_fp4_tactics(
     if _get_mm_fp4_cute_dsl_compile_workers() <= 1:
         return
 
-    from flashinfer.cute_dsl.utils import get_max_active_clusters
+    from flashinfer.cute_dsl.utils import get_budgeted_max_active_clusters
 
+    from ..utils import get_sm_budget
+
+    budget = get_sm_budget()
     sf_vec_size = 16 if use_nvfp4 else 32
     device_index = get_device_index(device)
     key_files = _blockscaled_gemm_cache_key_files()
@@ -746,6 +848,9 @@ def precompile_mm_fp4_tactics(
         ) = tactic
         if kernel_type != "sm100":
             continue
+        cluster_size = cluster_shape_mn[0] * cluster_shape_mn[1]
+        if budget is not None and cluster_size > budget:
+            continue  # cannot launch under the budget; forward raises if picked
         cache_key = _mm_fp4_cache_key(
             sf_vec_size,
             tactic,
@@ -754,12 +859,16 @@ def precompile_mm_fp4_tactics(
             per_token_alpha_mode(per_token_alpha, swap_ab),
             mm_fp4_l2_policy(m, mma_tiler_mn, swap_ab, kernel_type),
         )
-        if (device_index, cache_key) in kernel_cache:
+        if (
+            _block_scaled_kernel_cache_key(device_index, cache_key, budget)
+            in kernel_cache
+        ):
             continue
 
-        cluster_size = cluster_shape_mn[0] * cluster_shape_mn[1]
         if cluster_size not in max_clusters_cache:
-            max_clusters_cache[cluster_size] = get_max_active_clusters(cluster_size)
+            max_clusters_cache[cluster_size] = get_budgeted_max_active_clusters(
+                cluster_size, budget
+            )
         mac = max_clusters_cache[cluster_size]
         kernel_name = _blockscaled_kernel_disk_name(cache_key, 1, mac)
         spec = JitSpecCuteDsl("mm_fp4", kernel_name, lambda: None, source_sha256)

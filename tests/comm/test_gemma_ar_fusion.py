@@ -13,23 +13,23 @@ Tolerance is tighter than the big test (atol=2e-2 bf16) so a Gemma-specific
 regression that the loose 8e-1 check would miss still trips this one.
 """
 
-import pytest
+import sys
+from pathlib import Path
 
 # Direct script execution puts tests/comm, rather than the checkout, on sys.path.
 if not __package__:
-    import sys
-    from pathlib import Path
-
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+import pytest
+import torch
+import torch.distributed as dist
 
 from tests.comm.test_helpers.distributed import (
     file_rendezvous,
     gpu_cases,
     run_processes,
 )
-import torch
-import torch.distributed as dist
-
+from tests.comm.test_helpers.rmsnorm import rms_norm_reference
 import flashinfer.comm as comm
 from flashinfer.comm.mnnvl import TorchDistBackend
 from flashinfer.norm import gemma_fused_add_rmsnorm
@@ -91,15 +91,14 @@ def _run_gemma_worker(world_size, rank, init_method):
         )
         torch.cuda.synchronize()
 
-        # ---- Reference A: hand-rolled FP32 RMSNorm --------------------------
+        # ---- Reference A: PyTorch FP32 RMSNorm --------------------------
         ar_clone = input_shard.clone()
         dist.all_reduce(ar_clone, group=group)
         pre_fp32 = ar_clone.to(torch.float32) + residual_in.to(torch.float32)
-        var = pre_fp32.pow(2).mean(dim=-1, keepdim=True)
-        normed_fp32 = pre_fp32 * torch.rsqrt(var + rms_eps)
-        normed_fp32 = normed_fp32 * (weight_bias + rms_gamma.to(torch.float32))
         ref_resid = pre_fp32.to(dtype)
-        ref_norm = normed_fp32.to(dtype)
+        ref_norm = rms_norm_reference(
+            pre_fp32, rms_gamma, eps=rms_eps, weight_bias=weight_bias
+        ).to(dtype)
 
         # ---- Reference B: gemma_fused_add_rmsnorm on post-AR tensor ---------
         # AR done manually then handed to the standalone Gemma kernel:

@@ -799,7 +799,6 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
             + "_llparity"
             + bi_suffix
             + self._shared_name_suffix()
-            + ("_sharedrows" if self.supports_shared_execution_rows else "")
             + ("_shareddiesplit" if self.shared_die_split else "")
             # The shared epilogue bakes the SiTU betas and the tanh sigmoid in at codegen time, so they must key the
             # compiled kernel; only non-default values change the name, so SwiGLU kernels keep their keys.
@@ -913,8 +912,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
         return out_path
 
     def _aot_symbol_name(self) -> str:
-        # The AOT ABI includes the optional shared row scalar even without Decode.
-        identity = hashlib.sha256(f"{self.name()}_rowsarg".encode()).hexdigest()[:16]
+        identity = hashlib.sha256(self.name().encode()).hexdigest()[:16]
         return f"{_aot_symbol_prefix}_{identity}"
 
     def load_compiled(self, path: str):

@@ -251,7 +251,8 @@ class MegaMoEBf16Mxfp8Frontend:
         )
 
     def _compile_key(self) -> tuple:
-        return dataclasses.astuple(self._config)
+        # rank is excluded: the kernel takes it at run time (SymBufferHost.rank_idx).
+        return dataclasses.astuple(dataclasses.replace(self._config, rank=0))
 
     def _validate(self, inputs: MegaMoEBf16Mxfp8Inputs, num_tokens: int) -> None:
         c = self.config
