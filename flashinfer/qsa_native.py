@@ -182,6 +182,35 @@ def _check_no_aliased_rows(tensor: torch.Tensor, name: str) -> None:
         ),
         f"{name} must not alias rows through a zero stride",
     )
+    if tensor.ndim < 2:
+        return
+    width = tensor.shape[-1] if tensor.shape[-1] > 1 else 1
+    active = [
+        (size, abs(stride))
+        for size, stride in zip(tensor.shape[:-1], tensor.stride()[:-1], strict=True)
+        if size > 1
+    ]
+    if not active:
+        return
+    if len(active) > 2:
+        raise ValueError(f"{name} has too many strided outer dimensions")
+    if any(stride < width for _, stride in active):
+        raise ValueError(f"{name} must not have overlapping logical elements")
+    if len(active) == 1:
+        return
+    (size_a, stride_a), (size_b, stride_b) = active
+    if size_a > size_b:
+        size_a, stride_a, size_b, stride_b = size_b, stride_b, size_a, stride_a
+    # Adjacent slots in the iterated dimension are at least width apart.
+    # Check whether any slot of the other dimension lands closer than width.
+    for index in range(1, size_a):
+        target = index * stride_a
+        quotient, remainder = divmod(target, stride_b)
+        if 2 * remainder >= stride_b:
+            quotient += 1
+        other = min(max(quotient, 1), size_b - 1)
+        if abs(target - other * stride_b) < width:
+            raise ValueError(f"{name} must not have overlapping logical elements")
 
 
 def _q_format(dtype: torch.dtype) -> int:
@@ -297,7 +326,7 @@ def qsa_sparse_paged_attention(
     out : torch.Tensor, optional
         Optional output matching ``q`` in shape, ``output_gate`` in dtype
         (float16 or bfloat16), and on the same device. A new tensor is
-        allocated when omitted. Must not alias rows through a zero stride.
+        allocated when omitted. Must not have internally overlapping elements.
     k_scale : float, optional
         Score scale for FP8 caches; required with ``v_scale`` when the cache
         dtype is float8_e4m3fn. Ignored and forced to 1.0 for 16-bit caches.
@@ -468,7 +497,7 @@ def qsa_paged_mqa_logits(
         FP32 ``[num_rows, logits_width]`` output with
         ``logits_width >= table_width * page_size`` and a unit last stride when
         its last dimension exceeds one. Written in place and returned; must not
-        alias rows through a zero stride.
+        have internally overlapping elements.
     decode_query_len : int
         Number of decode queries per request; must be at least 1 and satisfy
         ``num_rows == num_requests * decode_query_len``.
@@ -597,7 +626,7 @@ def qsa_paged_mqa_prefill_logits(
     logits : torch.Tensor
         FP32 ``[num_queries, logits_width]`` output with a unit last stride
         when its last dimension exceeds one. Written in place and returned;
-        must not alias rows through a zero stride.
+        must not have internally overlapping elements.
     max_query_len : int
         Upper bound on the per-request query length used to size the launch
         grid; must be at least 1.

@@ -11,7 +11,9 @@ constants, deterministic ramps/alternating signs, one-hot queries, and all
 finite e4m3fn codes so a layout bug cannot hide behind Gaussian data.
 """
 
+import ctypes
 import math
+import os
 
 import pytest
 import torch
@@ -43,6 +45,43 @@ _FP8_NAN_CODES = torch.cat(
         torch.tensor([0x7F, 0xFF], dtype=torch.uint8),  # e4m3fn NaN encodings
     ]
 )
+
+
+class _DLPackVersion(ctypes.Structure):
+    _fields_ = [("major", ctypes.c_uint32), ("minor", ctypes.c_uint32)]
+
+
+class _DLPackExchangeAPIHeader(ctypes.Structure):
+    _fields_ = [("version", _DLPackVersion), ("prev_api", ctypes.c_void_p)]
+
+
+class _DLPackExchangeAPI(ctypes.Structure):
+    _fields_ = [
+        ("header", _DLPackExchangeAPIHeader),
+        ("managed_tensor_allocator", ctypes.c_void_p),
+    ]
+
+
+def _dlpack_managed_tensor_allocator_available():
+    if os.environ.get("TVM_FFI_SKIP_DLPACK_C_EXCHANGE_API", "0") == "1":
+        return False
+    capsule = getattr(torch.Tensor, "__dlpack_c_exchange_api__", None)
+    if capsule is None:
+        return False
+    get_pointer = ctypes.pythonapi.PyCapsule_GetPointer
+    get_pointer.restype = ctypes.c_void_p
+    get_pointer.argtypes = [ctypes.py_object, ctypes.c_char_p]
+    pointer = get_pointer(capsule, b"dlpack_exchange_api")
+    if not pointer:
+        return False
+    api = ctypes.cast(pointer, ctypes.POINTER(_DLPackExchangeAPI)).contents
+    return bool(api.managed_tensor_allocator)
+
+
+def _require_splitk_allocator():
+    assert _dlpack_managed_tensor_allocator_available(), (
+        "split-K merge tests require an enabled DLPack managed tensor allocator"
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -330,12 +369,9 @@ def _call_attention(case, out=None, gate_override=None):
     )
 
 
-def _direct_attention_call(case, entry, *, v_cache=None, num_splits=1):
+def _run_attention_into(case, entry, out, *, v_cache=None, num_splits=1):
     if v_cache is None:
         v_cache = case["v_cache"]
-    out = torch.zeros(
-        case["out"].shape, dtype=case["out"].dtype, device=case["out"].device
-    )
     getattr(get_qsa_native_module(), entry)(
         case["q"],
         case["k_cache"],
@@ -352,6 +388,15 @@ def _direct_attention_call(case, entry, *, v_cache=None, num_splits=1):
         qsa_native_mod._out_format(out.dtype),
         num_splits,
     )
+
+
+def _direct_attention_call(case, entry, *, v_cache=None, num_splits=1):
+    if num_splits > 1:
+        _require_splitk_allocator()
+    out = torch.zeros(
+        case["out"].shape, dtype=case["out"].dtype, device=case["out"].device
+    )
+    _run_attention_into(case, entry, out, v_cache=v_cache, num_splits=num_splits)
     return out
 
 
@@ -1240,6 +1285,8 @@ def test_attention_explicit_split_k(num_splits):
         v_scale=1.75,
         seed=31,
     )
+    if num_splits > 1:
+        _require_splitk_allocator()
     case["out"].zero_()
     ref = _attention_reference(case)
     mod = get_qsa_native_module()
@@ -1278,6 +1325,8 @@ def test_attention_bfloat16_explicit_split_k(num_splits):
         valid_counts=[137, 64],
         seed=31,
     )
+    if num_splits > 1:
+        _require_splitk_allocator()
     case["out"].zero_()
     ref = _attention_reference(case)
     mod = get_qsa_native_module()
@@ -2496,6 +2545,26 @@ def test_alignment_ignores_unused_singleton_strides():
         qsa_native_mod._check_no_aliased_rows(aliased_zero_stride, "out")
 
 
+@pytest.mark.cpu_only
+def test_writable_layout_overlap_validation():
+    storage = torch.empty(8192, dtype=torch.float32)
+    qsa_native_mod._check_no_aliased_rows(
+        torch.as_strided(storage, (2, 16), (20, 1)), "logits"
+    )
+    qsa_native_mod._check_no_aliased_rows(
+        torch.as_strided(storage, (2, 2, 256), (640, 320, 1)), "out"
+    )
+    for shape, strides in (
+        ((2, 16), (8, 1)),
+        ((2, 1, 256), (128, 256, 1)),
+        ((2, 2, 256), (640, 480, 1)),
+    ):
+        with pytest.raises(ValueError, match="overlap"):
+            qsa_native_mod._check_no_aliased_rows(
+                torch.as_strided(storage, shape, strides), "output"
+            )
+
+
 def test_public_apis_accept_singleton_last_dim_with_non_unit_stride():
     attn = _make_attention_case(
         torch.float16,
@@ -2514,7 +2583,6 @@ def test_public_apis_accept_singleton_last_dim_with_non_unit_stride():
     bt_storage[0] = 0
     attn["block_table"] = torch.as_strided(bt_storage, (1, 1), (4, 3))
     attn["table_width"] = 1
-    attn["logical_indices"].zero_()
     attn["logical_indices"][0, :17] = torch.arange(
         17, dtype=torch.int32, device=_DEVICE
     )
@@ -2669,6 +2737,164 @@ def test_writable_outputs_reject_zero_stride_aliasing():
             0,
             0,
         )
+
+
+def test_writable_outputs_reject_nonzero_stride_overlap():
+    mod = get_qsa_native_module()
+
+    attn = _make_attention_case(
+        torch.float16,
+        torch.float16,
+        torch.float16,
+        "discrete",
+        layout="vllm",
+        rows=2,
+        q_heads=8,
+        kv_heads=1,
+        topk=17,
+        valid_counts=[17, 17],
+        seed=120,
+    )
+    overlap_out = torch.as_strided(
+        torch.empty(8192, dtype=torch.float16, device=_DEVICE),
+        attn["out"].shape,
+        (640, 512, 1),
+    )
+    with pytest.raises(ValueError, match="overlap"):
+        _call_attention(attn, out=overlap_out)
+    with pytest.raises(ValueError, match="overlap"):
+        mod.run(
+            attn["q"],
+            attn["k_cache"],
+            attn["v_cache"],
+            attn["logical_indices"],
+            attn["block_table"],
+            attn["token_to_req"],
+            attn["gate"],
+            overlap_out,
+            attn["k_scale"] * math.log2(math.e) / math.sqrt(attn["head_dim"]),
+            attn["v_scale"],
+            0,
+            0,
+            0,
+            1,
+        )
+
+    idx = _make_indexer_case(
+        torch.float16,
+        "discrete",
+        num_requests=2,
+        decode_query_len=3,
+        heads=4,
+        seed=121,
+    )
+    rows, columns = idx["logits"].shape
+    overlap_logits = torch.as_strided(
+        torch.empty(rows * columns, dtype=torch.float32, device=_DEVICE),
+        (rows, columns),
+        (columns // 2, 1),
+    )
+    with pytest.raises(ValueError, match="overlap"):
+        qsa_paged_mqa_logits(
+            idx["q"],
+            idx["k_cache"],
+            idx["page_table"],
+            idx["visible"],
+            overlap_logits,
+            idx["decode_query_len"],
+        )
+    with pytest.raises(ValueError, match="overlap"):
+        mod.logits(
+            idx["q"],
+            idx["k_cache"],
+            idx["page_table"],
+            idx["visible"],
+            overlap_logits,
+            idx["decode_query_len"],
+            0,
+            0,
+        )
+
+    pf = _make_prefill_case(torch.float16, "discrete", query_lens=(2,), seed=122)
+    pf_rows, pf_columns = pf["logits"].shape
+    overlap_pf_logits = torch.as_strided(
+        torch.empty(pf_rows * pf_columns, dtype=torch.float32, device=_DEVICE),
+        (pf_rows, pf_columns),
+        (pf_columns // 2, 1),
+    )
+    with pytest.raises(ValueError, match="overlap"):
+        qsa_paged_mqa_prefill_logits(
+            pf["q"],
+            pf["k_cache"],
+            pf["page_table"],
+            pf["query_start_loc"],
+            pf["visible"],
+            overlap_pf_logits,
+            pf["max_query_len"],
+            pf["query_offset"],
+            pf["num_queries"],
+        )
+    with pytest.raises(ValueError, match="overlap"):
+        mod.prefill_logits(
+            pf["q"],
+            pf["k_cache"],
+            pf["page_table"],
+            pf["query_start_loc"],
+            pf["visible"],
+            overlap_pf_logits,
+            pf["max_query_len"],
+            pf["query_offset"],
+            pf["num_queries"],
+            0,
+            0,
+        )
+
+
+@pytest.mark.parametrize("entry", ["run", "run_scalar"])
+def test_attention_no_allocator_fallback_non_default_stream_and_graph(
+    monkeypatch, entry
+):
+    case = _make_attention_case(
+        torch.float16,
+        torch.float16,
+        torch.float16,
+        "discrete",
+        layout="vllm",
+        rows=2,
+        q_heads=8,
+        kv_heads=1,
+        topk=137,
+        valid_counts=[137, 90],
+        seed=119,
+    )
+    monkeypatch.delattr(torch.Tensor, "__dlpack_c_exchange_api__")
+    assert not _dlpack_managed_tensor_allocator_available()
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        eager_out = torch.zeros_like(case["out"])
+        _run_attention_into(case, entry, eager_out, num_splits=2)
+    torch.cuda.current_stream().wait_stream(stream)
+    torch.cuda.synchronize()
+    ref = _attention_reference(case)
+    _attention_close(eager_out.float().cpu(), ref, torch.float16)
+
+    captured = torch.zeros_like(case["out"])
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        _run_attention_into(case, entry, captured, num_splits=2)
+    graph.replay()
+    torch.cuda.synchronize()
+    _attention_close(captured.float().cpu(), ref, torch.float16)
+
+    case["logical_indices"][:, case["topk"]] = torch.tensor(
+        [33, 17], dtype=torch.int32, device=_DEVICE
+    )
+    graph.replay()
+    torch.cuda.synchronize()
+    updated_ref = _attention_reference(case)
+    _attention_close(captured.float().cpu(), updated_ref, torch.float16)
 
 
 @pytest.mark.parametrize(
@@ -2962,6 +3188,30 @@ def test_qsa_native_sparse_paged_attention_trace_definitions():
     assert "backend" not in definition["inputs"]
     assert "k_sf" not in definition["inputs"]
     assert "v_sf" not in definition["inputs"]
+
+
+@pytest.mark.cpu_only
+def test_qsa_native_fp16_trace_fixture_matches_example():
+    import json
+    from pathlib import Path
+
+    definition = qsa_native_mod.qsa_sparse_paged_attention.fi_trace(
+        q=torch.empty(4, 12, 256, dtype=torch.float16),
+        k_cache=torch.empty(8, 16, 1, 256, dtype=torch.float16),
+        v_cache=torch.empty(8, 16, 1, 256, dtype=torch.float16),
+        logical_indices=torch.empty(4, 65, dtype=torch.int32),
+        block_table=torch.empty(1, 8, dtype=torch.int32),
+        token_to_req=torch.empty(4, dtype=torch.int32),
+        use_prefill_config=False,
+        output_gate=torch.empty(4, 12, 256, dtype=torch.float16),
+    )
+    fixture = (
+        Path(__file__).resolve().parents[1]
+        / "trace"
+        / "fi_trace_out"
+        / "qsa_native_sparse_paged_attention_fp16_h12_kv1_d256_ps16.json"
+    )
+    assert json.loads(fixture.read_text()) == definition
 
 
 @pytest.mark.cpu_only

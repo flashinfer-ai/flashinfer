@@ -33,14 +33,24 @@ def test_nvcc_parallelism_flags_ignore_sccache_launcher(monkeypatch):
 
 
 @pytest.mark.cpu_only
-def test_jit_uses_size_optimized_fatbin_compression(monkeypatch):
+@pytest.mark.parametrize("supports_size_compression", [False, True])
+def test_jit_uses_size_optimized_fatbin_compression(
+    monkeypatch, supports_size_compression
+):
     monkeypatch.setattr(core, "check_cuda_arch", lambda: None)
     monkeypatch.setattr(core, "get_nvcc_parallelism_flags", lambda: ["--threads=1"])
+    monkeypatch.setattr(
+        core,
+        "is_cuda_version_at_least",
+        lambda version: supports_size_compression and version == "12.8",
+    )
 
     spec = core.gen_jit_spec(name="test_module", sources=[])
 
     assert "-Xfatbin=-compress-all" in spec.extra_cuda_cflags
-    assert "--compress-mode=size" in spec.extra_cuda_cflags
+    assert (
+        "--compress-mode=size" in spec.extra_cuda_cflags
+    ) is supports_size_compression
 
 
 @pytest.mark.cpu_only

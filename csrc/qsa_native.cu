@@ -18,6 +18,7 @@
 #include <flashinfer/attention/qsa_native.cuh>
 #include <limits>
 #include <numeric>
+#include <utility>
 
 #include "tvm_ffi_utils.h"
 
@@ -84,6 +85,46 @@ void check_no_aliased_rows(const TensorView& tensor, const char* name) {
   for (int i = 0; i < tensor.ndim(); ++i) {
     TVM_FFI_CHECK(tensor.size(i) <= 1 || tensor.strides()[i] != 0, ValueError)
         << name << " must not alias rows through a zero stride";
+  }
+  if (tensor.ndim() < 2) return;
+  const int last = tensor.ndim() - 1;
+  const int64_t width = tensor.size(last) > 1 ? tensor.size(last) : 1;
+  int64_t sizes[2] = {0, 0};
+  int64_t strides[2] = {0, 0};
+  int active = 0;
+  for (int i = 0; i < last; ++i) {
+    if (tensor.size(i) <= 1) continue;
+    int64_t stride = tensor.strides()[i];
+    if (stride < 0) stride = -stride;
+    TVM_FFI_CHECK(active < 2, ValueError) << name << " has too many strided outer dimensions";
+    sizes[active] = tensor.size(i);
+    strides[active] = stride;
+    ++active;
+  }
+  if (active == 0) return;
+  auto reject = [name]() {
+    TVM_FFI_CHECK(false, ValueError) << name << " must not have overlapping logical elements";
+  };
+  for (int i = 0; i < active; ++i) {
+    if (strides[i] < width) reject();
+  }
+  if (active == 1) return;
+  int64_t first_n = sizes[0], first_s = strides[0];
+  int64_t second_n = sizes[1], second_s = strides[1];
+  if (first_n > second_n) {
+    std::swap(first_n, second_n);
+    std::swap(first_s, second_s);
+  }
+  // Adjacent slots in the iterated dimension are at least width apart.
+  // Check whether any slot of the other dimension lands closer than width.
+  for (int64_t i = 1; i < first_n; ++i) {
+    const int64_t target = i * first_s;
+    int64_t quotient = target / second_s;
+    if (2 * (target % second_s) >= second_s) ++quotient;
+    int64_t other = quotient < 1 ? 1 : quotient;
+    if (other > second_n - 1) other = second_n - 1;
+    const int64_t diff = target - other * second_s;
+    if (diff > -width && diff < width) reject();
   }
 }
 

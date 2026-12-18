@@ -1750,6 +1750,7 @@ def detect_sm_capabilities():
         ),
         "sm80": has_any_sm8x and cuda_version >= Version("11.0"),
         # qsa_native includes cuda_fp8.h, which requires CUDA >= 11.8.
+        # gen_jit_spec only enables --compress-mode=size on CUDA >= 12.8.
         "qsa_native": any(
             qsa_native_arch_supported(major, minor)
             for major, minor in compilation_context.TARGET_CUDA_ARCHS
