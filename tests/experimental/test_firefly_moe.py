@@ -443,11 +443,11 @@ def test_firefly_skipped_routes_and_expert_parallelism(fused, per_token):
 
 @pytest.mark.parametrize("per_token", PER_TOKEN)
 @pytest.mark.parametrize("fused", [False, True], ids=["unfused", "fused"])
-@pytest.mark.parametrize("hidden", [512, 4352])
-def test_firefly_direct_input_routing(fused, per_token, hidden):
+@pytest.mark.parametrize("hidden,inter", [(512, 1024), (4352, 1024), (2048, 768)])
+def test_firefly_direct_input_routing(fused, per_token, hidden, inter):
     """Rebind inputs for a partial first or second load, with a nonzero
     expert offset and a token without any local routes."""
-    m, top_k, inter, act = 3, 4, 1024, SwiGLU()
+    m, top_k, act = 3, 4, SwiGLU()
     offset, local = 4, 8
     g, pack, w1, w2 = _setup(local, top_k, hidden, inter, act)
     layer = _layer(
@@ -470,10 +470,13 @@ def test_firefly_direct_input_routing(fused, per_token, hidden):
         ids[1] = torch.tensor([3, 4, 11, 12], device=ids.device)
         out = layer(_act_pack(q, sf, gs, ids, wts), pack)
         plan = layer.runners[0]._moes[hidden].plan(m, dtype)
-        if not _sm107():
-            assert plan.sched.direct and plan.desc_of["gu"][0].inline_input
-            assert len(plan.launches) == (2 if fused else 3)
-        ref = _reference(x, ids, wts, w1, w2, act, inter, False, offset=offset)
+        inline = inter == 1024 or _sm107()
+        assert plan.sched.direct and plan.mid_unit == (inter == 1024)
+        assert plan.desc_of["gu"][0].inline_input == inline
+        assert len(plan.launches) == (2 if fused else 3) + int(not inline)
+        ref = _reference(
+            x, ids, wts, w1, w2, act, inter, not plan.mid_unit, offset=offset
+        )
         assert out[0].count_nonzero() == 0
         assert _rel_rmse(out, ref) < (0.0065 if fused else 0.005)
 
@@ -523,9 +526,7 @@ def test_firefly_cuda_graph_replay(per_token, hidden, inter, top_k, ms):
                 assert plan.sched.direct
             if plan.sched.direct:
                 gu, a, sf_a, _, _ = plan.desc_of["gu"]
-                inline = (
-                    not _sm107() and not plan.sched.fuse_quantization and hidden <= 8192
-                )
+                inline = hidden <= 8192 and (_sm107() or plan.mid_unit)
                 assert gu.inline_input == inline
                 assert (a is None) == (sf_a is None) == inline
                 assert len(plan.launches) == (3 if inline else 4)
@@ -584,17 +585,20 @@ def test_firefly_direct_shared_memory():
     from flashinfer.experimental.firefly import moe as fm
 
     props = torch.cuda.get_device_properties(torch.cuda.current_device())
-    if _sm107() or props.multi_processor_count not in (148, 152):
-        pytest.skip("Direct stage boundaries for 148 or 152 Blackwell SMs")
+    sms = (212,) if _sm107() else (148, 152)
+    if props.multi_processor_count not in sms:
+        pytest.skip("Direct stage boundaries for 148, 152 or 212 SMs")
 
-    # Small intermediate, ordinary TMA, widest two-stage inline input,
-    # and compact down. Compiling plans requires no expert weights.
-    for hidden, inter, top_k in (
-        (2048, 768, 8),
-        (8448, 2048, 8),
-        (8192, 8192, 4),
-        (8192, 2048, 10),
-    ):
+    # Compile plans without expert weights. Check both input paths and a
+    # regular three-stage down on SM107, where compact scales stay off.
+    cases = [(2048, 768, 8), (8448, 2048, 8)]
+    if _sm107():
+        cases.extend(
+            [(512, 1024, 4), (8192, 512, 8), (8192, 2048, 8), (7680, 1536, 15)]
+        )
+    else:
+        cases.extend([(8192, 8192, 4), (8192, 2048, 10)])
+    for hidden, inter, top_k in cases:
         plan = fm.CuteMoE(16, top_k, hidden, inter, max_tokens=1).plan(1)
         assert plan.sched.direct
         # A cache hit reuses the original compiled op and its Storage. This
@@ -606,10 +610,12 @@ def test_firefly_direct_shared_memory():
             for fn, _ in plan.launches
             if isinstance(compiled[id(fn)], fm.DirectGemm)
         ]
-        assert gu.inline_input == (hidden == 8192)
+        assert gu.inline_input == (hidden <= 8192 and (_sm107() or plan.mid_unit))
         assert dn.compact_sf == (top_k == 10)
         if inter == 8192:
             assert gu.stages == 2
+        if top_k == 15:
+            assert dn.stages == 3
         for op in (gu, dn):
             stage_bytes = 21504 if op.compact_sf else 22528
             # Include the driver's 1 KiB per CTA in the occupancy budget.
