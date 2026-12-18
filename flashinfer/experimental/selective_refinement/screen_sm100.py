@@ -26,7 +26,7 @@
 # OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-"""SM100 mixed-input GEMM used as the INT8 screen of ``linear_topk``.
+"""SM100 mixed-input GEMM used as the INT8 screen of ``selective_refinement``.
 
 ``MixedInputGemmKernel`` is the CuTe DSL mixed-input GEMM example of CUTLASS
 (``examples/python/CuTeDSL/blackwell/mixed_input_gemm/mixed_input_gemm.py`` at

@@ -13,13 +13,13 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
-Tests of the vocabulary heads of flashinfer.experimental.linear_topk: the
-selective head (flashinfer.gemm.prepare_linear_topk) and the dense head
-(flashinfer.gemm.prepare_dense_linear_topk).
+Tests of the vocabulary heads of flashinfer.experimental.selective_refinement:
+the selective head (flashinfer.gemm.selective_refinement_head) and the dense
+head (flashinfer.gemm.dense_topk_head).
 
 The interval arithmetic and the argument checks run on the CPU. The kernel
 tests need an SM100 GPU with Triton and CuTe DSL installed. The reference of
-the selective route is the plan's own full route, which rescores every
+the selective route is the head's own full route, which rescores every
 vocabulary row with the same kernel: score bits, token ids and order must be
 equal. The comparison with the dense path (BF16 ``F.linear`` and
 ``flashinfer.top_k``) uses a tolerance of one BF16 step because the two
@@ -39,13 +39,13 @@ import torch
 import torch.nn.functional as F
 
 import flashinfer
-from flashinfer.experimental.linear_topk.bank import (
+from flashinfer.experimental.selective_refinement.bank import (
     SCALE_LIMIT,
     build_bank,
     hidden_norm_reference,
     interval_reference,
 )
-from flashinfer.gemm import prepare_dense_linear_topk, prepare_linear_topk
+from flashinfer.gemm import dense_topk_head, selective_refinement_head
 
 pytestmark = pytest.mark.filterwarnings(
     "ignore::flashinfer.api_logging.ExperimentalWarning"
@@ -199,21 +199,21 @@ def test_build_bank_rejects_unsupported_weight():
 @pytest.mark.cpu_only
 def test_prepare_rejects_bad_arguments_before_loading_kernels():
     weight = torch.zeros(4096, 128, dtype=torch.bfloat16)
-    assert prepare_linear_topk.is_experimental
+    assert selective_refinement_head.is_experimental
     with pytest.raises(ValueError, match="2-D"):
-        prepare_linear_topk(weight[0], 4, 8)
+        selective_refinement_head(weight[0], 4, 8)
     with pytest.raises(ValueError, match="BF16"):
-        prepare_linear_topk(weight.float(), 4, 8)
+        selective_refinement_head(weight.float(), 4, 8)
     with pytest.raises(ValueError, match="contiguous"):
-        prepare_linear_topk(weight[:, ::2], 4, 8)
+        selective_refinement_head(weight[:, ::2], 4, 8)
     for k in (0, 65, True, 4.0):
         with pytest.raises(ValueError, match="k must be"):
-            prepare_linear_topk(weight, k, 8)
+            selective_refinement_head(weight, k, 8)
     for rows in (0, 129, 8.0):
         with pytest.raises(ValueError, match="max_batch_size"):
-            prepare_linear_topk(weight, 4, rows)
+            selective_refinement_head(weight, 4, rows)
     with pytest.raises(ValueError, match="CUDA"):
-        prepare_linear_topk(weight, 4, 8)
+        selective_refinement_head(weight, 4, 8)
 
 
 # ---------------------------------------------------------------------------
@@ -224,10 +224,10 @@ VOCAB, DEPTH = 32768, 512
 
 
 @pytest.fixture(scope="module")
-def plan32():
-    """Plan for 32 rows and k = 20 with its inputs, shared by several tests."""
+def head32():
+    """Head for 32 rows and k = 20 with its inputs, shared by several tests."""
     weight, hidden = _inputs(VOCAB, DEPTH, 32, seed=3)
-    return prepare_linear_topk(weight, 20, 32), weight, hidden
+    return selective_refinement_head(weight, 20, 32), weight, hidden
 
 
 @requires_sm100
@@ -244,28 +244,28 @@ def plan32():
 )
 def test_selective_equals_full_route(vocab, depth, rows, k):
     weight, hidden = _inputs(vocab, depth, rows, seed=rows)
-    plan = prepare_linear_topk(weight, k, rows)
-    selective = _snapshot(plan.run(hidden))
-    kept = plan.stats()["rows_kept"]
-    full = _snapshot(plan.run(hidden, route="full"))
+    head = selective_refinement_head(weight, k, rows)
+    selective = _snapshot(head.run(hidden))
+    kept = head.stats()["rows_kept"]
+    full = _snapshot(head.run(hidden, route="full"))
     assert not selective[2] and not full[2]
     assert selective[0].shape == (rows, k) and selective[1].shape == (rows, k)
     _assert_same(selective, full)
     _assert_ordered(*selective[:2])
-    assert kept < plan.stats()["rows_kept"]  # the screen dropped rows
+    assert kept < head.stats()["rows_kept"]  # the screen dropped rows
     _assert_close_to_dense(
         selective, hidden, weight, k, label=f"V={vocab} D={depth} rows={rows} k={k}"
     )
 
 
 @requires_sm100
-def test_matches_flashinfer_top_k_on_dense_logits(plan32):
-    plan, weight, hidden = plan32
-    got = _snapshot(plan.run(hidden))
+def test_matches_flashinfer_top_k_on_dense_logits(head32):
+    head, weight, hidden = head32
+    got = _snapshot(head.run(hidden))
     logits = F.linear(hidden, weight).float()
     values, ids = flashinfer.top_k(
         logits,
-        plan.k,
+        head.k,
         sorted=True,
         deterministic=True,
         tie_break=flashinfer.topk.TopKTieBreak.SMALL,
@@ -280,20 +280,20 @@ def test_matches_flashinfer_top_k_on_dense_logits(plan32):
 
 
 @requires_sm100
-def test_padding_rows_do_not_change_live_rows(plan32):
-    plan, weight, hidden = plan32
+def test_padding_rows_do_not_change_live_rows(head32):
+    head, weight, hidden = head32
     live = 19
-    expected = _snapshot(plan.run(hidden, route="full"))
+    expected = _snapshot(head.run(hidden, route="full"))
     dirty = hidden.clone()
     dirty[live:] = float("nan")
     dirty[-1] = 1.0e4
     for route in ("selective", "full"):
-        got = _snapshot(plan.run(dirty, live_rows=live, route=route))
+        got = _snapshot(head.run(dirty, live_rows=live, route=route))
         assert not got[2]
         assert got[0].shape[0] == live
         _assert_same(got, (expected[0][:live], expected[1][:live]))
     count = torch.tensor(live, dtype=torch.int32, device="cuda")
-    got = _snapshot(plan.run(dirty, live_rows=count))
+    got = _snapshot(head.run(dirty, live_rows=count))
     assert not got[2] and got[0].shape[0] == 32
     _assert_same(
         (got[0][:live], got[1][:live]), (expected[0][:live], expected[1][:live])
@@ -303,27 +303,27 @@ def test_padding_rows_do_not_change_live_rows(plan32):
 
 
 @requires_sm100
-def test_penalty_is_added_before_selection(plan32):
-    plan, weight, hidden = plan32
-    plain = _snapshot(plan.run(hidden))
+def test_penalty_is_added_before_selection(head32):
+    head, weight, hidden = head32
+    plain = _snapshot(head.run(hidden))
     penalty = torch.zeros(32, VOCAB, device="cuda")
     # Ban the three best tokens of every row and lower the next three.
     penalty.scatter_(1, plain[1][:, :3], float("-inf"))
     penalty.scatter_(1, plain[1][:, 3:6], -0.75)
-    selective = _snapshot(plan.run(hidden, penalty))
-    full = _snapshot(plan.run(hidden, penalty, route="full"))
+    selective = _snapshot(head.run(hidden, penalty))
+    full = _snapshot(head.run(hidden, penalty, route="full"))
     assert not selective[2] and not full[2]
     _assert_same(selective, full)
     _assert_ordered(*selective[:2])
     banned = (selective[1][:, :, None] == plain[1][:, None, :3]).any()
     assert not bool(banned)
-    _assert_close_to_dense(selective, hidden, weight, plan.k, penalty, "with penalty")
+    _assert_close_to_dense(selective, hidden, weight, head.k, penalty, "with penalty")
     # One penalty row shared by the batch (row stride 0) gives the same result
     # as its materialized copy.
     shared = torch.zeros(1, VOCAB, device="cuda")
     shared[0, plain[1][0, :4]] = -2.0
-    expanded = _snapshot(plan.run(hidden, shared.expand(32, VOCAB)))
-    copied = _snapshot(plan.run(hidden, shared.repeat(32, 1)))
+    expanded = _snapshot(head.run(hidden, shared.expand(32, VOCAB)))
+    copied = _snapshot(head.run(hidden, shared.repeat(32, 1)))
     assert not expanded[2]
     _assert_same(expanded, copied)
 
@@ -341,9 +341,9 @@ def test_ties_are_ordered_by_token_id():
     weight[outside[1]] = weight[inside]
     for token in outside[2:]:
         weight[token] = weight[edge]
-    plan = prepare_linear_topk(weight, k, 8)
-    selective = _snapshot(plan.run(hidden))
-    full = _snapshot(plan.run(hidden, route="full"))
+    head = selective_refinement_head(weight, k, 8)
+    selective = _snapshot(head.run(hidden))
+    full = _snapshot(head.run(hidden, route="full"))
     assert not selective[2] and not full[2]
     _assert_same(selective, full)
     _assert_ordered(*selective[:2])
@@ -360,7 +360,7 @@ def test_ties_are_ordered_by_token_id():
     assert 0 < sum(token in row for token in edge_group) < len(edge_group)
 
     # Zero hidden states make every score equal: the result is tokens 0..k-1.
-    flat = _snapshot(plan.run(torch.zeros_like(hidden)))
+    flat = _snapshot(head.run(torch.zeros_like(hidden)))
     assert not flat[2]
     assert bool((flat[0] == 0).all())
     assert torch.equal(flat[1], torch.arange(k, device="cuda").expand(8, k))
@@ -370,13 +370,13 @@ def test_ties_are_ordered_by_token_id():
 def test_fallback_flag_and_full_route():
     k, rows = 20, 32
     weight, hidden = _inputs(VOCAB, DEPTH, rows, seed=5)
-    reference = prepare_linear_topk(weight, k, rows)
+    reference = selective_refinement_head(weight, k, rows)
     expected = _snapshot(reference.run(hidden))
     assert not expected[2]
 
     # A row list longer than max_candidates: every score is equal, so the
     # screen keeps the whole vocabulary.
-    small = prepare_linear_topk(weight, k, rows, max_candidates=VOCAB // 2)
+    small = selective_refinement_head(weight, k, rows, max_candidates=VOCAB // 2)
     assert not _snapshot(small.run(hidden))[2]
     _assert_same(_snapshot(small.run(hidden)), expected)
     flat = torch.zeros_like(hidden)
@@ -420,13 +420,13 @@ def test_fallback_flag_and_full_route():
 def test_cuda_graph_replay_with_new_inputs():
     k, rows = 20, 48
     weight, hidden = _inputs(VOCAB, DEPTH, rows, seed=6)
-    eager = prepare_linear_topk(weight, k, rows)
-    plan = prepare_linear_topk(weight, k, rows, max_candidates=VOCAB // 2)
+    eager = selective_refinement_head(weight, k, rows)
+    head = selective_refinement_head(weight, k, rows, max_candidates=VOCAB // 2)
     staged = hidden.clone()
     live = torch.tensor(rows, dtype=torch.int32, device="cuda")
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        captured = plan.run(staged, live_rows=live)
+        captured = head.run(staged, live_rows=live)
     for step, count in enumerate((rows, 17, 33, 1)):
         fresh = _hidden(weight, rows, seed=100 + step)
         staged.copy_(fresh)
@@ -449,27 +449,27 @@ def test_cuda_graph_replay_with_new_inputs():
 
 
 @requires_sm100
-def test_plan_rejects_bad_arguments(plan32):
-    plan, weight, hidden = plan32
+def test_head_rejects_bad_arguments(head32):
+    head, weight, hidden = head32
     with pytest.raises(ValueError, match="multiple of 128"):
-        prepare_linear_topk(weight[:, :200].contiguous(), 20, 8)
+        selective_refinement_head(weight[:, :200].contiguous(), 20, 8)
     with pytest.raises(ValueError, match="too small"):
-        prepare_linear_topk(weight[:2000], 20, 8)
+        selective_refinement_head(weight[:2000], 20, 8)
     with pytest.raises(ValueError, match="max_candidates"):
-        prepare_linear_topk(weight, 20, 8, max_candidates=10)
+        selective_refinement_head(weight, 20, 8, max_candidates=10)
     with pytest.raises(ValueError, match="hidden must be"):
-        plan.run(hidden[:8])
+        head.run(hidden[:8])
     with pytest.raises(ValueError, match="hidden must be"):
-        plan.run(hidden.float())
+        head.run(hidden.float())
     with pytest.raises(ValueError, match="penalty must be"):
-        plan.run(hidden, torch.zeros(32, VOCAB, device="cuda", dtype=torch.float64))
+        head.run(hidden, torch.zeros(32, VOCAB, device="cuda", dtype=torch.float64))
     with pytest.raises(ValueError, match="route"):
-        plan.run(hidden, route="dense")
+        head.run(hidden, route="dense")
     for count in (0, 33):
         with pytest.raises(ValueError, match="live_rows"):
-            plan.run(hidden, live_rows=count)
-    assert plan.memory_bytes == VOCAB * (DEPTH + 8)
-    assert plan.workspace_bytes > 0
+            head.run(hidden, live_rows=count)
+    assert head.memory_bytes == VOCAB * (DEPTH + 8)
+    assert head.workspace_bytes > 0
 
 
 # ---------------------------------------------------------------------------
@@ -513,9 +513,9 @@ def _assert_equals_dense(got, hidden, weight, k, penalty=None, label=""):
 )
 def test_dense_head_equals_projection_and_top_k(vocab, rows, k):
     weight, hidden = _inputs(vocab, DEPTH, rows, seed=40 + k)
-    plan = prepare_dense_linear_topk(weight, k, rows, projection="torch")
-    assert plan.projection == "torch"
-    got = _snapshot(plan.run(hidden))
+    head = dense_topk_head(weight, k, rows, projection="torch")
+    assert head.projection == "torch"
+    got = _snapshot(head.run(hidden))
     assert got[0].shape == (rows, k) and got[1].shape == (rows, k)
     _assert_equals_dense(got, hidden, weight, k, label=f"V={vocab} rows={rows} k={k}")
 
@@ -537,8 +537,8 @@ def test_dense_head_ties_inside_and_across_groups(k):
     copies = [int(t) for t in order[4 * k :: 997][:6]]
     for token in copies:
         weight[token] = weight[edge]
-    plan = prepare_dense_linear_topk(weight, k, rows, projection="torch")
-    got = _snapshot(plan.run(hidden))
+    head = dense_topk_head(weight, k, rows, projection="torch")
+    got = _snapshot(head.run(hidden))
     _assert_equals_dense(got, hidden, weight, k, label=f"ties k={k}")
     row = got[1][0].tolist()
     tied = sorted([edge] + copies)
@@ -546,7 +546,7 @@ def test_dense_head_ties_inside_and_across_groups(k):
     assert [token in row for token in tied] == [True] + [False] * 6
 
     # Every score equal: every group maximum ties, and the result is 0..k-1.
-    flat = _snapshot(plan.run(torch.zeros_like(hidden)))
+    flat = _snapshot(head.run(torch.zeros_like(hidden)))
     assert bool((flat[0] == 0).all())
     assert torch.equal(flat[1], torch.arange(k, device="cuda").expand(rows, k))
 
@@ -555,18 +555,18 @@ def test_dense_head_ties_inside_and_across_groups(k):
 def test_dense_head_penalty():
     k, rows = 20, 32
     weight, hidden = _inputs(VOCAB, DEPTH, rows, seed=61)
-    plan = prepare_dense_linear_topk(weight, k, rows, projection="torch")
-    plain = _snapshot(plan.run(hidden))
+    head = dense_topk_head(weight, k, rows, projection="torch")
+    plain = _snapshot(head.run(hidden))
     penalty = torch.zeros(rows, VOCAB, device="cuda")
     penalty.scatter_(1, plain[1][:, :3], float("-inf"))
     penalty.scatter_(1, plain[1][:, 3:6], -0.75)
     penalty[:, 7] = 5.0
-    got = _snapshot(plan.run(hidden, penalty))
+    got = _snapshot(head.run(hidden, penalty))
     _assert_equals_dense(got, hidden, weight, k, penalty, "with penalty")
     assert not bool((got[1][:, :, None] == plain[1][:, None, :3]).any())
     shared = torch.zeros(1, VOCAB, device="cuda")
     shared[0, plain[1][0, :4]] = -2.0
-    expanded = _snapshot(plan.run(hidden, shared.expand(rows, VOCAB)))
+    expanded = _snapshot(head.run(hidden, shared.expand(rows, VOCAB)))
     _assert_equals_dense(
         expanded, hidden, weight, k, shared.repeat(rows, 1), "shared penalty row"
     )
@@ -576,11 +576,11 @@ def test_dense_head_penalty():
 def test_dense_head_cuda_graph_replay():
     k, rows = 20, 48
     weight, hidden = _inputs(VOCAB, DEPTH, rows, seed=62)
-    plan = prepare_dense_linear_topk(weight, k, rows, projection="torch")
+    head = dense_topk_head(weight, k, rows, projection="torch")
     staged = hidden.clone()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        captured = plan.run(staged)
+        captured = head.run(staged)
     for step in range(3):
         fresh = _hidden(weight, rows, seed=200 + step)
         staged.copy_(fresh)
@@ -599,12 +599,12 @@ def test_dense_head_with_deep_gemm_projection():
     pytest.importorskip("deep_gemm")
     k, rows = 20, 96
     weight, hidden = _inputs(VOCAB, DEPTH, rows, seed=63)
-    plan = prepare_dense_linear_topk(weight, k, rows, projection="deep_gemm")
-    assert plan.projection == "deep_gemm"
-    assert prepare_dense_linear_topk(weight, k, rows).projection == "deep_gemm"
-    got = _snapshot(plan.run(hidden))
+    head = dense_topk_head(weight, k, rows, projection="deep_gemm")
+    assert head.projection == "deep_gemm"
+    assert dense_topk_head(weight, k, rows).projection == "deep_gemm"
+    got = _snapshot(head.run(hidden))
     # The grouped top-k is exact on the logits DeepGEMM wrote.
-    values, ids = torch.sort(plan._logits.float(), dim=1, descending=True, stable=True)
+    values, ids = torch.sort(head._logits.float(), dim=1, descending=True, stable=True)
     assert torch.equal(got[0], values[:, :k])
     assert torch.equal(got[1], ids[:, :k])
     # DeepGEMM may round a logit differently from F.linear. The assertion
@@ -616,15 +616,15 @@ def test_dense_head_with_deep_gemm_projection():
 def test_dense_head_rejects_bad_arguments():
     weight, hidden = _inputs(VOCAB, DEPTH, 8, seed=64)
     with pytest.raises(ValueError, match="projection"):
-        prepare_dense_linear_topk(weight, 20, 8, projection="cublas")
+        dense_topk_head(weight, 20, 8, projection="cublas")
     with pytest.raises(ValueError, match="too small"):
-        prepare_dense_linear_topk(weight[:500], 20, 8)
+        dense_topk_head(weight[:500], 20, 8)
     if importlib.util.find_spec("deep_gemm") is None:
         with pytest.raises(RuntimeError, match="DeepGEMM"):
-            prepare_dense_linear_topk(weight, 20, 8, projection="deep_gemm")
-        assert prepare_dense_linear_topk(weight, 20, 8).projection == "torch"
-    plan = prepare_dense_linear_topk(weight, 20, 8, projection="torch")
+            dense_topk_head(weight, 20, 8, projection="deep_gemm")
+        assert dense_topk_head(weight, 20, 8).projection == "torch"
+    head = dense_topk_head(weight, 20, 8, projection="torch")
     with pytest.raises(ValueError, match="hidden must be"):
-        plan.run(hidden[:4])
+        head.run(hidden[:4])
     with pytest.raises(ValueError, match="penalty must be"):
-        plan.run(hidden, torch.zeros(8, VOCAB, device="cuda", dtype=torch.float64))
+        head.run(hidden, torch.zeros(8, VOCAB, device="cuda", dtype=torch.float64))

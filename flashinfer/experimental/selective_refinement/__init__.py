@@ -15,12 +15,12 @@ limitations under the License.
 
 Experimental vocabulary heads for SM100 that return the ordered top-k of
 ``hidden @ weight.T``: a selective head that does not score every token
-(``flashinfer.gemm.prepare_linear_topk``) and a dense head with a grouped top-k
-(``flashinfer.gemm.prepare_dense_linear_topk``). See README.md in this
+(``flashinfer.gemm.selective_refinement_head``) and a dense head with a
+grouped top-k (``flashinfer.gemm.dense_topk_head``). See README.md in this
 directory.
 """
 
-from .api import LinearTopKPlan, LinearTopKResult
-from .dense import DenseLinearTopKPlan
+from .api import SelectiveRefinementHead, TopKHeadResult
+from .dense import DenseTopKHead
 
-__all__ = ["DenseLinearTopKPlan", "LinearTopKPlan", "LinearTopKResult"]
+__all__ = ["DenseTopKHead", "SelectiveRefinementHead", "TopKHeadResult"]

@@ -76,8 +76,10 @@ from .kimi_k3_fp8_projection import (
 from .kimi_k3_fp8_projection import (
     prepare_kimi_k3_fp8_projection_weights as prepare_kimi_k3_fp8_projection_weights,
 )
-from .linear_topk import prepare_dense_linear_topk as prepare_dense_linear_topk
-from .linear_topk import prepare_linear_topk as prepare_linear_topk
+from .selective_refinement import dense_topk_head as dense_topk_head
+from .selective_refinement import (
+    selective_refinement_head as selective_refinement_head,
+)
 
 from .gemm_bf16_fp4 import (
     mm_bf16_fp4 as mm_bf16_fp4,
@@ -233,8 +235,8 @@ __all__ = (
         "kimi_k3_fp8_projection_launcher",
         "prepare_kimi_k3_fp8_projection",
         "prepare_kimi_k3_fp8_projection_weights",
-        "prepare_dense_linear_topk",
-        "prepare_linear_topk",
+        "dense_topk_head",
+        "selective_refinement_head",
         "fp8_blockscale_gemm_sm90",
         "fp8_blockscale_gemm",
         "FP8_BLOCKSCALE_GEMM_BACKENDS",

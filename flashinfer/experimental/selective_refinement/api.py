@@ -13,7 +13,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
-Prepared plan of the selective vocabulary head. See README.md.
+The selective refinement vocabulary head. See README.md.
 """
 
 from typing import NamedTuple, Optional, Union
@@ -28,17 +28,17 @@ MAX_BATCH_SIZE = 128
 ROUTES = ("selective", "full")
 
 
-class LinearTopKResult(NamedTuple):
+class TopKHeadResult(NamedTuple):
     values: torch.Tensor  # [rows, k] float32, descending
     ids: torch.Tensor  # [rows, k] int64
     fell_back: torch.Tensor  # 0-dim bool on the GPU
 
 
-class LinearTopKPlan:
+class SelectiveRefinementHead:
     """Ordered top-k of ``hidden @ weight.T`` without scoring every token.
 
-    Built by :func:`flashinfer.gemm.prepare_linear_topk`. The plan owns the
-    INT8 codes of ``weight``, the compiled kernels and every buffer a call
+    Built by :func:`flashinfer.gemm.selective_refinement_head`. The head owns
+    the INT8 codes of ``weight``, the compiled kernels and every buffer a call
     writes, so ``run`` allocates nothing and can be captured in a CUDA graph.
     It keeps a reference to ``weight``; the caller must not modify it.
     """
@@ -59,7 +59,8 @@ class LinearTopKPlan:
         capability = torch.cuda.get_device_capability(device)
         if capability != SUPPORTED_COMPUTE_CAPABILITY:
             raise RuntimeError(
-                f"linear_topk supports SM100 only, got compute capability {capability}"
+                "selective_refinement supports SM100 only, "
+                f"got compute capability {capability}"
             )
         vocab, depth = weight.shape
         if depth % kernels.DEPTH_TILE:
@@ -155,13 +156,13 @@ class LinearTopKPlan:
         *,
         live_rows: Optional[Union[int, torch.Tensor]] = None,
         route: str = "selective",
-    ) -> LinearTopKResult:
+    ) -> TopKHeadResult:
         """Return the ordered top-k scores and token ids of each live row.
 
         Parameters
         ----------
         hidden : torch.Tensor
-            ``[max_batch_size, D]`` BF16, contiguous, on the plan's device.
+            ``[max_batch_size, D]`` BF16, contiguous, on the head's device.
         penalty : Optional[torch.Tensor]
             ``[max_batch_size, V]`` FP32 added to the scores. No entry may be
             positive on the selective route.
@@ -175,8 +176,8 @@ class LinearTopKPlan:
 
         Returns
         -------
-        LinearTopKResult
-            ``values`` and ``ids`` are views of buffers the plan owns and the
+        TopKHeadResult
+            ``values`` and ``ids`` are views of buffers the head owns and the
             next call overwrites. They have ``live_rows`` rows when it is an
             integer and ``max_batch_size`` rows otherwise. Ties are ordered by
             ascending token id. When ``fell_back`` is true the values and ids
@@ -217,9 +218,7 @@ class LinearTopKPlan:
             shown = live_rows
         self._hidden[:rows].copy_(hidden)
         self._launch(route, penalty)
-        return LinearTopKResult(
-            self._values[:shown], self._ids[:shown], self._fell_back
-        )
+        return TopKHeadResult(self._values[:shown], self._ids[:shown], self._fell_back)
 
     def _launch(self, route: str, penalty: Optional[torch.Tensor]) -> None:
         kn, tr = self._kernels, self._triton

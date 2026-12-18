@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Time the vocabulary heads of ``flashinfer.experimental.linear_topk``.
+"""Time the vocabulary heads of ``flashinfer.experimental.selective_refinement``.
 
 Every arm starts from one BF16 hidden-state batch on the GPU and ends with the
 top-k scores and token ids of each row:
@@ -8,13 +8,13 @@ top-k scores and token ids of each row:
                        ``sorted=True, deterministic=True``.
 ``linear + top_k raw`` BF16 ``F.linear``, then ``flashinfer.top_k`` with its
                        default arguments. The k results are not ordered.
-``linear + grouped``   ``prepare_dense_linear_topk(projection="torch")``: the
-                       same GEMM, then the grouped top-k.
-``deepgemm + grouped`` ``prepare_dense_linear_topk(projection="deep_gemm")``.
-                       Present when ``deep_gemm`` is installed.
-``selective``          ``prepare_linear_topk``: INT8 screen, then BF16 rescoring
-                       of the rows the screen keeps.
-``selective, full``    The selective plan with ``route="full"``: its rescoring
+``linear + grouped``   ``dense_topk_head(projection="torch")``: the same GEMM,
+                       then the grouped top-k.
+``deepgemm + grouped`` ``dense_topk_head(projection="deep_gemm")``. Present when
+                       ``deep_gemm`` is installed.
+``selective``          ``selective_refinement_head``: INT8 screen, then BF16
+                       rescoring of the rows the screen keeps.
+``selective, full``    The selective head with ``route="full"``: its rescoring
                        kernel over every vocabulary row.
 
 Each arm is captured in a CUDA graph and timed by ``bench_gpu_time``. With
@@ -23,20 +23,20 @@ of its first kernel to the end of its last, with the L2 cache flushed before
 each replay. Without it a sample is the CUDA-event time of one replay divided by
 the number of calls in the graph, which includes launch gaps and depends on the
 host load. The arms run in rounds, and each round starts from a different arm.
-Compilation, plan construction and input capture are outside the timed region.
+Compilation, head construction and input capture are outside the timed region.
 
 Inputs come from one of three places::
 
     # Output embedding and decode-step hidden states of a Hugging Face
     # checkpoint (needs transformers): one batch per generated token.
-    python benchmarks/experimental/bench_linear_topk.py --model <path or id> \
+    python benchmarks/experimental/bench_selective_refinement.py --model <path or id> \
         --save-inputs inputs.pt
 
     # The file written by --save-inputs, without loading the model again.
-    python benchmarks/experimental/bench_linear_topk.py --inputs inputs.pt
+    python benchmarks/experimental/bench_selective_refinement.py --inputs inputs.pt
 
     # Random weights and hidden states of a given shape.
-    python benchmarks/experimental/bench_linear_topk.py --synthetic 248320 4096
+    python benchmarks/experimental/bench_selective_refinement.py --synthetic 248320 4096
 
 Take timings on an otherwise idle GPU.
 """
@@ -50,7 +50,7 @@ import torch
 import torch.nn.functional as F
 
 import flashinfer
-from flashinfer.gemm import prepare_dense_linear_topk, prepare_linear_topk
+from flashinfer.gemm import dense_topk_head, selective_refinement_head
 from flashinfer.testing import bench_gpu_time
 
 TOPICS = (
@@ -138,31 +138,31 @@ def synthetic_inputs(vocab, depth, rows, batches, device):
     return weight, hidden
 
 
-def make_arms(plan, dense_plans, weight, hidden, k):
+def make_arms(head, dense_heads, weight, hidden, k):
     arms = {
         "linear + top_k": lambda: flashinfer.top_k(
             F.linear(hidden, weight), k, sorted=True, deterministic=True
         ),
         "linear + top_k raw": lambda: flashinfer.top_k(F.linear(hidden, weight), k),
-        "linear + grouped": lambda: dense_plans["torch"].run(hidden),
+        "linear + grouped": lambda: dense_heads["torch"].run(hidden),
     }
-    if "deep_gemm" in dense_plans:
-        arms["deepgemm + grouped"] = lambda: dense_plans["deep_gemm"].run(hidden)
-    arms["selective"] = lambda: plan.run(hidden)
-    arms["selective, full"] = lambda: plan.run(hidden, route="full")
+    if "deep_gemm" in dense_heads:
+        arms["deepgemm + grouped"] = lambda: dense_heads["deep_gemm"].run(hidden)
+    arms["selective"] = lambda: head.run(hidden)
+    arms["selective, full"] = lambda: head.run(hidden, route="full")
     return arms
 
 
-def check_outputs(plan, dense_plans, weight, hidden, k):
+def check_outputs(head, dense_heads, weight, hidden, k):
     """Compare the heads on one batch and return the counters of the selective call.
 
     The reference is BF16 ``F.linear`` followed by a stable sort, which orders
     equal scores by token id.
     """
-    selective = plan.run(hidden)
+    selective = head.run(hidden)
     values, ids = selective.values.clone(), selective.ids.clone()
-    stats = plan.stats()
-    full = plan.run(hidden, route="full")
+    stats = head.stats()
+    full = head.run(hidden, route="full")
     stats["equal_to_full_route"] = bool(
         torch.equal(values.view(torch.int32), full.values.view(torch.int32))
         and torch.equal(ids, full.ids)
@@ -172,7 +172,7 @@ def check_outputs(plan, dense_plans, weight, hidden, k):
     ref_values, ref_ids = ref_values[:, :k], ref_ids[:, :k]
     stats["scores_differing_from_reference"] = int((values != ref_values).sum())
     stats["ids_differing_from_reference"] = int((ids != ref_ids).sum())
-    for name, dense in dense_plans.items():
+    for name, dense in dense_heads.items():
         got = dense.run(hidden)
         stats[f"{name}_grouped_scores_differing"] = int(
             (got.values != ref_values).sum()
@@ -220,19 +220,17 @@ def main():
     )
 
     use_cupti = importlib.util.find_spec("cupti") is not None
-    plan = prepare_linear_topk(weight, args.k, rows)
-    dense_plans = {
-        "torch": prepare_dense_linear_topk(weight, args.k, rows, projection="torch")
-    }
+    head = selective_refinement_head(weight, args.k, rows)
+    dense_heads = {"torch": dense_topk_head(weight, args.k, rows, projection="torch")}
     if importlib.util.find_spec("deep_gemm") is not None:
-        dense_plans["deep_gemm"] = prepare_dense_linear_topk(
+        dense_heads["deep_gemm"] = dense_topk_head(
             weight, args.k, rows, projection="deep_gemm"
         )
     samples, counters = {}, []
     for index in range(batches):
         batch = hidden[index].contiguous()
-        counters.append(check_outputs(plan, dense_plans, weight, batch, args.k))
-        arms = make_arms(plan, dense_plans, weight, batch, args.k)
+        counters.append(check_outputs(head, dense_heads, weight, batch, args.k))
+        arms = make_arms(head, dense_heads, weight, batch, args.k)
         names = list(arms)
         for round_index in range(args.rounds):
             shift = (index + round_index) % len(names)

@@ -37,13 +37,13 @@ from typing import Optional
 import torch
 
 from ...topk import TopKTieBreak, top_k
-from .api import SUPPORTED_COMPUTE_CAPABILITY, LinearTopKResult
+from .api import SUPPORTED_COMPUTE_CAPABILITY, TopKHeadResult
 
 PROJECTIONS = ("auto", "torch", "deep_gemm")
 
 
 def _project_torch(hidden: torch.Tensor, weight: torch.Tensor, out: torch.Tensor):
-    # The cuBLAS GEMM that F.linear(hidden, weight) runs, into a buffer the plan
+    # The cuBLAS GEMM that F.linear(hidden, weight) runs, into a buffer the head
     # owns.
     torch.mm(hidden, weight.t(), out=out)
 
@@ -54,10 +54,10 @@ def _project_deep_gemm(hidden: torch.Tensor, weight: torch.Tensor, out: torch.Te
     deep_gemm.bf16_gemm_nt(hidden, weight, out)
 
 
-class DenseLinearTopKPlan:
+class DenseTopKHead:
     """Ordered top-k of ``hidden @ weight.T`` from a full BF16 projection.
 
-    Built by :func:`flashinfer.gemm.prepare_dense_linear_topk`. ``projection``
+    Built by :func:`flashinfer.gemm.dense_topk_head`. ``projection``
     names the GEMM that ran: ``"deep_gemm"`` (DeepGEMM's ``bf16_gemm_nt``) or
     ``"torch"`` (the cuBLAS GEMM of ``F.linear``).
     """
@@ -77,7 +77,8 @@ class DenseLinearTopKPlan:
         capability = torch.cuda.get_device_capability(device)
         if capability != SUPPORTED_COMPUTE_CAPABILITY:
             raise RuntimeError(
-                f"linear_topk supports SM100 only, got compute capability {capability}"
+                "selective_refinement supports SM100 only, "
+                f"got compute capability {capability}"
             )
         if projection not in PROJECTIONS:
             raise ValueError(
@@ -128,21 +129,21 @@ class DenseLinearTopKPlan:
 
     def run(
         self, hidden: torch.Tensor, penalty: Optional[torch.Tensor] = None
-    ) -> LinearTopKResult:
+    ) -> TopKHeadResult:
         """Return the ordered top-k scores and token ids of every row.
 
         Parameters
         ----------
         hidden : torch.Tensor
-            ``[max_batch_size, D]`` BF16, contiguous, on the plan's device.
+            ``[max_batch_size, D]`` BF16, contiguous, on the head's device.
         penalty : Optional[torch.Tensor]
             ``[max_batch_size, V]`` FP32 added to the logits, of either sign.
 
         Returns
         -------
-        LinearTopKResult
+        TopKHeadResult
             ``values`` (FP32, descending) and ``ids`` (int64) are views of
-            buffers the plan owns and the next call overwrites. Ties are
+            buffers the head owns and the next call overwrites. Ties are
             ordered by ascending token id. ``fell_back`` is always false: this
             head has no condition under which its result is not valid. Scores
             must not be NaN.
@@ -205,4 +206,4 @@ class DenseLinearTopKPlan:
             num_warps=4,
             enable_fp_fusion=False,
         )
-        return LinearTopKResult(self._values, self._ids, self._fell_back)
+        return TopKHeadResult(self._values, self._ids, self._fell_back)

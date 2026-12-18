@@ -1,7 +1,7 @@
 """Selective vocabulary head on SM100: ordered top-k scores without scoring every token."""
 
 import torch
-from flashinfer.gemm import prepare_linear_topk
+from flashinfer.gemm import selective_refinement_head
 from flashinfer.sampling import top_p_sampling_from_probs
 
 vocab, hidden_size, rows, k = 65536, 1024, 16, 20
@@ -13,14 +13,14 @@ noise = torch.randn(rows, hidden_size, device="cuda")
 hidden = (weight[targets].float() * 40 + noise).to(torch.bfloat16)
 
 # Quantizes the weight to INT8 and compiles the kernels; do this once at model load.
-plan = prepare_linear_topk(weight, k, rows)
+head = selective_refinement_head(weight, k, rows)
 
-result = plan.run(hidden)
+result = head.run(hidden)
 if bool(result.fell_back):
     # The selective result is not valid (see the README); score every row.
-    result = plan.run(hidden, route="full")
+    result = head.run(hidden, route="full")
 values, ids = result.values, result.ids  # FP32 [rows, k] descending, int64 [rows, k]
-print(plan.stats())
+print(head.stats())
 
 # Sample one token per row from the k scores with temperature and top-p.
 probs = torch.softmax(values / 0.8, dim=-1)
