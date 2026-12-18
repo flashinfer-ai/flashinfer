@@ -1,5 +1,6 @@
 """Unit tests for CUDA library directory and versioned soname resolution in cpp_ext."""
 
+import shlex
 from pathlib import Path
 
 import pytest
@@ -11,6 +12,7 @@ def _generate_linux_ninja(
     monkeypatch: pytest.MonkeyPatch,
     cuda_home: Path,
     extra_ldflags=None,
+    env_extra_ldflags: str | None = None,
 ) -> str:
     monkeypatch.setattr(cpp_ext, "is_windows", False)
     monkeypatch.setattr(cpp_ext, "get_cuda_path", lambda: str(cuda_home))
@@ -18,7 +20,10 @@ def _generate_linux_ninja(
     monkeypatch.setattr(cpp_ext, "build_cflags", lambda *args, **kwargs: [])
     monkeypatch.setattr(cpp_ext, "build_common_cuda_flags", lambda *args, **kwargs: [])
     monkeypatch.setattr(cpp_ext, "build_cuda_cflags", lambda *args, **kwargs: [])
-    monkeypatch.delenv("FLASHINFER_EXTRA_LDFLAGS", raising=False)
+    if env_extra_ldflags is None:
+        monkeypatch.delenv("FLASHINFER_EXTRA_LDFLAGS", raising=False)
+    else:
+        monkeypatch.setenv("FLASHINFER_EXTRA_LDFLAGS", env_extra_ldflags)
     return cpp_ext.generate_ninja_build_for_op(
         name="test_op",
         sources=[Path("dummy.cu")],
@@ -150,3 +155,184 @@ def test_dangling_unversioned_symlink_falls_back_to_versioned_soname(
         cpp_ext._resolve_cuda_shared_lib_flag(str(tmp_path), ["lib"], "cudart")
         == "-l:libcudart.so.13"
     )
+
+
+def test_extra_ldflags_search_path_preserves_unversioned_lib(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cuda_home = tmp_path / "cuda"
+    lib_dir = cuda_home / "lib"
+    lib_dir.mkdir(parents=True)
+    (lib_dir / "libcudart.so.13").touch()
+    (lib_dir / "libnvrtc.so.13").touch()
+
+    custom_dir = tmp_path / "custom"
+    custom_dir.mkdir()
+    (custom_dir / "libnvrtc.so").touch()
+
+    for extra_ldflags in (
+        [f"-L{custom_dir}", "-lnvrtc"],
+        ["-lnvrtc", f"-L{custom_dir}"],
+    ):
+        ninja_text = _generate_linux_ninja(
+            monkeypatch, cuda_home, extra_ldflags=extra_ldflags
+        )
+        ldflags = _extract_ldflags(ninja_text)
+        assert "-lnvrtc" in ldflags
+        assert "-l:libnvrtc.so.13" not in ldflags
+        assert "-l:libcudart.so.13" in ldflags
+
+
+def test_env_extra_ldflags_search_path_preserves_unversioned_lib(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cuda_home = tmp_path / "cuda"
+    lib_dir = cuda_home / "lib"
+    lib_dir.mkdir(parents=True)
+    (lib_dir / "libcudart.so.13").touch()
+    (lib_dir / "libnvrtc.so.13").touch()
+
+    custom_dir = tmp_path / "custom"
+    custom_dir.mkdir()
+    (custom_dir / "libnvrtc.so").touch()
+    quoted_custom = shlex.quote(custom_dir.as_posix())
+
+    ninja_text = _generate_linux_ninja(
+        monkeypatch,
+        cuda_home,
+        env_extra_ldflags=f"-L {quoted_custom} -lnvrtc",
+    )
+    ldflags = _extract_ldflags(ninja_text)
+    assert "-lnvrtc" in ldflags
+    assert "-l:libnvrtc.so.13" not in ldflags
+    assert "-l:libcudart.so.13" in ldflags
+
+    ninja_text_split = _generate_linux_ninja(
+        monkeypatch,
+        cuda_home,
+        extra_ldflags=["-lnvrtc"],
+        env_extra_ldflags=f"-L{quoted_custom}",
+    )
+    ldflags_split = _extract_ldflags(ninja_text_split)
+    assert "-lnvrtc" in ldflags_split
+    assert "-l:libnvrtc.so.13" not in ldflags_split
+    assert "-l:libcudart.so.13" in ldflags_split
+
+
+@pytest.mark.parametrize(
+    "search_flags_factory",
+    [
+        lambda d: [f"-Wl,-L,{d}"],
+        lambda d: [f"-Wl,-rpath,{d},-L{d}"],
+        lambda d: [f"--library-path={d}"],
+        lambda d: ["--library-path", str(d)],
+        lambda d: ["-Xlinker", "-L", "-Xlinker", str(d)],
+    ],
+)
+def test_extra_search_path_flag_variants_preserve_unversioned_lib(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    search_flags_factory,
+) -> None:
+    cuda_home = tmp_path / "cuda"
+    lib_dir = cuda_home / "lib"
+    lib_dir.mkdir(parents=True)
+    (lib_dir / "libnvrtc.so.13").touch()
+
+    custom_dir = tmp_path / "custom"
+    custom_dir.mkdir()
+    (custom_dir / "libnvrtc.so").touch()
+
+    ninja_text = _generate_linux_ninja(
+        monkeypatch,
+        cuda_home,
+        extra_ldflags=[*search_flags_factory(custom_dir), "-lnvrtc"],
+    )
+    ldflags = _extract_ldflags(ninja_text)
+    assert "-lnvrtc" in ldflags
+    assert "-l:libnvrtc.so.13" not in ldflags
+
+
+def test_extra_search_path_without_matching_lib_still_uses_versioned_soname(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cuda_home = tmp_path / "cuda"
+    lib_dir = cuda_home / "lib"
+    lib_dir.mkdir(parents=True)
+    (lib_dir / "libnvrtc.so.13").touch()
+
+    empty_dir = tmp_path / "empty_custom"
+    empty_dir.mkdir()
+
+    ninja_text = _generate_linux_ninja(
+        monkeypatch,
+        cuda_home,
+        extra_ldflags=[f"-L{empty_dir}", "-lnvrtc"],
+    )
+    ldflags = _extract_ldflags(ninja_text)
+    assert "-l:libnvrtc.so.13" in ldflags
+    assert "-lnvrtc" not in ldflags
+
+
+def test_static_archive_in_extra_search_path_preserves_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cuda_home = tmp_path / "cuda"
+    lib_dir = cuda_home / "lib"
+    lib_dir.mkdir(parents=True)
+    (lib_dir / "libnvrtc.so.13").touch()
+
+    custom_dir = tmp_path / "custom_static"
+    custom_dir.mkdir()
+    (custom_dir / "libnvrtc.a").touch()
+
+    ninja_text = _generate_linux_ninja(
+        monkeypatch,
+        cuda_home,
+        extra_ldflags=[f"-L{custom_dir}", "-lnvrtc"],
+    )
+    ldflags = _extract_ldflags(ninja_text)
+    assert "-lnvrtc" in ldflags
+    assert "-l:libnvrtc.so.13" not in ldflags
+
+
+def test_separate_dash_l_flag_respects_search_paths_and_versioned_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cuda_home = tmp_path / "cuda"
+    lib_dir = cuda_home / "lib"
+    lib_dir.mkdir(parents=True)
+    (lib_dir / "libnvrtc.so.13").touch()
+
+    ninja_fallback = _generate_linux_ninja(
+        monkeypatch, cuda_home, extra_ldflags=["-l", "nvrtc"]
+    )
+    ldflags_fallback = _extract_ldflags(ninja_fallback)
+    assert "-l:libnvrtc.so.13" in ldflags_fallback
+    assert "-l" not in ldflags_fallback
+
+    custom_dir = tmp_path / "custom"
+    custom_dir.mkdir()
+    (custom_dir / "libnvrtc.so").touch()
+    ninja_custom = _generate_linux_ninja(
+        monkeypatch, cuda_home, extra_ldflags=[f"-L{custom_dir}", "-l", "nvrtc"]
+    )
+    ldflags_custom = _extract_ldflags(ninja_custom)
+    assert "-l:libnvrtc.so.13" not in ldflags_custom
+    idx = ldflags_custom.index("-l")
+    assert ldflags_custom[idx + 1] == "nvrtc"
+
+
+def test_stubs_unversioned_lib_preserved_over_versioned_lib_in_cuda_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lib_dir = tmp_path / "lib"
+    stubs_dir = lib_dir / "stubs"
+    stubs_dir.mkdir(parents=True)
+    (lib_dir / "libcuda.so.1").touch()
+    (stubs_dir / "libcuda.so").touch()
+
+    ninja_text = _generate_linux_ninja(monkeypatch, tmp_path)
+    ldflags = _extract_ldflags(ninja_text)
+    assert "-lcuda" in ldflags
+    assert "-l:libcuda.so.1" not in ldflags

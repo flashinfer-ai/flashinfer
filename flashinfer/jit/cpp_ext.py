@@ -75,27 +75,144 @@ def _cuda_lib_dirs(cuda_home: str) -> List[str]:
     return existing or ["lib64"]
 
 
+_NINJA_CUDA_HOME_RE = re.compile(r"\$\$|\$ |\$\{cuda_home\}|\$cuda_home\b")
+
+
+def _extract_library_search_dirs(ldflags: List[str], cuda_home: str) -> List[Path]:
+    """Extract effective ``-L`` library search directories from Linux linker flags."""
+
+    def _expand_ninja_vars(raw: str) -> str:
+        def _replace(match: re.Match[str]) -> str:
+            token = match.group(0)
+            if token == "$$":
+                return "$"
+            if token == "$ ":
+                return " "
+            return cuda_home
+
+        return _NINJA_CUDA_HOME_RE.sub(_replace, raw)
+
+    def _add_dir(raw: str) -> None:
+        cleaned = raw.lstrip()
+        if cleaned:
+            dirs.append(Path(_expand_ninja_vars(cleaned)))
+
+    dirs: List[Path] = []
+    i = 0
+    while i < len(ldflags):
+        flag = ldflags[i]
+        if flag in ("-L", "--library-path") and i + 1 < len(ldflags):
+            _add_dir(ldflags[i + 1])
+            i += 2
+            continue
+        if flag.startswith("-L") and len(flag) > 2:
+            _add_dir(flag[2:])
+        elif flag.startswith("--library-path="):
+            _add_dir(flag.removeprefix("--library-path="))
+        elif flag == "-Xlinker" and i + 1 < len(ldflags):
+            arg = ldflags[i + 1]
+            if (
+                arg in ("-L", "--library-path")
+                and i + 3 < len(ldflags)
+                and ldflags[i + 2] == "-Xlinker"
+            ):
+                _add_dir(ldflags[i + 3])
+                i += 4
+                continue
+            if arg.startswith("-L") and len(arg) > 2:
+                _add_dir(arg[2:])
+            elif arg.startswith("--library-path="):
+                _add_dir(arg.removeprefix("--library-path="))
+            i += 2
+            continue
+        elif flag.startswith("-Wl,"):
+            parts = flag[4:].split(",")
+            j = 0
+            while j < len(parts):
+                part = parts[j]
+                if part in ("-L", "--library-path") and j + 1 < len(parts):
+                    _add_dir(parts[j + 1])
+                    j += 2
+                    continue
+                if part.startswith("-L") and len(part) > 2:
+                    _add_dir(part[2:])
+                elif part.startswith("--library-path="):
+                    _add_dir(part.removeprefix("--library-path="))
+                j += 1
+        i += 1
+    return dirs
+
+
 def _resolve_cuda_shared_lib_flag(
-    cuda_home: str, libdirs: List[str], stem: str
+    cuda_home: str,
+    libdirs: List[str],
+    stem: str,
+    search_dirs: Optional[List[Path]] = None,
 ) -> str:
     """Resolve ``-l{stem}`` against ``cuda_home`` for versioned-only pip wheels.
 
     Pip CUDA wheels often ship only a versioned soname (e.g.
     ``libcudart.so.13``) without an unversioned ``libcudart.so`` symlink.
-    When an unversioned ``lib{stem}.so`` exists, keep ``-l{stem}``; otherwise
+    When an unversioned library (``lib{stem}.so`` or ``lib{stem}.a``) exists
+    in any effective ``-L`` search directory, keep ``-l{stem}`` so the linker's
+    search order (including user-supplied ``-L`` paths) is preserved; otherwise
     link by exact filename via ``-l:<soname>`` if a versioned shared library is
     present under ``cuda_home``.
     """
-    candidates: List[Path] = []
-    for name in libdirs:
-        lib_dir = Path(cuda_home) / name
-        if (lib_dir / f"lib{stem}.so").is_file():
+    cuda_dirs = [Path(cuda_home) / name for name in libdirs]
+    effective_dirs = list(dict.fromkeys([*cuda_dirs, *(search_dirs or ())]))
+    for search_dir in effective_dirs:
+        if (search_dir / f"lib{stem}.so").is_file() or (
+            search_dir / f"lib{stem}.a"
+        ).is_file():
             return f"-l{stem}"
+
+    candidates: List[Path] = []
+    for lib_dir in cuda_dirs:
         candidates.extend(p for p in lib_dir.glob(f"lib{stem}.so.*") if p.is_file())
     if not candidates:
         return f"-l{stem}"
     chosen = min(candidates, key=lambda p: (len(p.name), p.name))
     return f"-l:{chosen.name}"
+
+
+def _resolve_linux_ldflags(
+    ldflags: List[str], cuda_home: str, libdirs: List[str]
+) -> List[str]:
+    search_dirs = _extract_library_search_dirs(ldflags, cuda_home)
+    resolved_ldflags: List[str] = []
+    i = 0
+    while i < len(ldflags):
+        flag = ldflags[i]
+        if flag in ("-Xlinker", "-L", "--library-path") and i + 1 < len(ldflags):
+            resolved_ldflags.extend((flag, ldflags[i + 1]))
+            i += 2
+            continue
+        if (
+            flag == "-l"
+            and i + 1 < len(ldflags)
+            and ldflags[i + 1]
+            and not ldflags[i + 1].startswith((":", "-"))
+        ):
+            resolved = _resolve_cuda_shared_lib_flag(
+                cuda_home, libdirs, ldflags[i + 1], search_dirs=search_dirs
+            )
+            if resolved == f"-l{ldflags[i + 1]}":
+                resolved_ldflags.extend((flag, ldflags[i + 1]))
+            else:
+                resolved_ldflags.append(resolved)
+            i += 2
+            continue
+        if flag.startswith("-l") and len(flag) > 2 and not flag.startswith("-l:"):
+            resolved_ldflags.append(
+                _resolve_cuda_shared_lib_flag(
+                    cuda_home, libdirs, flag[2:], search_dirs=search_dirs
+                )
+            )
+        else:
+            resolved_ldflags.append(flag)
+        i += 1
+    return resolved_ldflags
 
 
 @functools.cache
@@ -528,16 +645,7 @@ def generate_ninja_build_for_op(
             ldflags += extra_ldflags
 
     if not is_windows:
-        ldflags = [
-            (
-                _resolve_cuda_shared_lib_flag(cuda_home, libdirs, flag[2:])
-                if flag.startswith("-l")
-                and len(flag) > 2
-                and not flag.startswith("-l:")
-                else flag
-            )
-            for flag in ldflags
-        ]
+        ldflags = _resolve_linux_ldflags(ldflags, cuda_home, libdirs)
 
     cxx = os.environ.get("CXX", "c++")
     nvcc = os.environ.get("FLASHINFER_NVCC", "$cuda_home/bin/nvcc")
