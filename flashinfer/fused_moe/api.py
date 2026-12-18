@@ -5154,7 +5154,7 @@ class BatchInvariantFp4Config:
 class BatchInvariantW4A16Config:
     """The batch-invariant W4A16 MoE backend: MXFP4 expert weights (e2m1 codes, one UE8M0 scale per 32 elements of a row) x
     bf16 activations (``QuantConfig(weight=QuantFormat.MXFP4)``), the classes ``moe.w4a16.<act>``, on SM100 / SM103 / SM107.
-    Floating weight quantization and execution require cuDNN Frontend with the ``mxfp4_bf16`` recipe.
+    Floating weight quantization and execution use the ``mxfp4_bf16`` recipe in cuDNN Frontend 1.36.0 or later.
     Named explicitly in ``BackendOptions``; never a default candidate.
 
     The class is the bf16 class on the exactly decoded weights (``e2m1 * 2^(s - 127)`` is a bf16 value for every scale
@@ -5268,11 +5268,16 @@ class BatchInvariantW4A16Config:
         from .batch_invariant.weight_layout import prepare_w4a16_quantized_weights
 
         chain = activation_of(activation if activation is not None else SwiGLU())
-        if any(t.dim() != 3 for t in (w1, w1_block_scale, w2, w2_block_scale)):
+        tensors = (w1, w1_block_scale, w2, w2_block_scale)
+        if any(t.dim() != 3 for t in tensors):
             raise TypeError(
                 "BatchInvariantW4A16Config.prepare_quantized_weights takes w1 [E, N1, H / 2], w1_block_scale [E, N1, H / 32], "
                 "w2 [E, H, I / 2] and w2_block_scale [E, H, I / 32]"
             )
+        # Check before device transfers can materialize a negative view or an
+        # in-place layout conversion can modify the checkpoint.
+        if any(t.is_neg() for t in tensors):
+            raise ValueError("W4A16 codes and block scales must not be negative views")
         E, N1, HB = w1.shape
         for name, given, actual in (
             ("num_local_experts", num_local_experts, E),

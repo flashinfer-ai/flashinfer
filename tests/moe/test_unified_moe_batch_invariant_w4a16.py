@@ -8,6 +8,7 @@ import io
 import weakref
 from functools import wraps
 
+import numpy as np
 import pytest
 import torch
 
@@ -57,16 +58,6 @@ pytestmark = pytest.mark.skipif(
 # Kimi-K3 routed experts: hidden 3584, intermediate 3072, top-16 of 896 (112 per rank at EP8), SiTU (4, 25)
 KIMI = dict(H=3584, I=3072, k=16, E=112)
 SITU_KIMI = SiTU(gate_scale=4.0, linear_scale=25.0)
-
-
-@pytest.fixture(scope="module", autouse=True)
-def require_cudnn_w4a16():
-    # FlashInfer also supports older frontends that predate this optional recipe.
-    pytest.importorskip(
-        "cudnn.moe.batch_invariant.api_w4a16",
-        reason="requires cuDNN Frontend with the mxfp4_bf16 MoE recipe",
-        exc_type=ModuleNotFoundError,
-    )
 
 
 def bits(t: torch.Tensor) -> torch.Tensor:
@@ -260,6 +251,18 @@ def test_gate_first_and_reusable_checkpoints_match_cudnn_packing():
         weights.prepare_for(config.BACKEND_KEY, view)
         results.append(bits(layer(ap, weights)))
     assert torch.equal(*results)
+
+    # Refresh the scale buffers of a cuDNN-prepared view through FlashInfer's
+    # lifecycle API. The next launch on the original pack must see the new bytes.
+    weights = MoEWeightPack({})
+    weights.prepare_for(config.BACKEND_KEY, packed)
+    updated = config.prepare_quantized_weights(w1, s1 + 1, w2, s2 + 1, out=packed)
+    for name in ("s1t", "s2t"):
+        assert updated[name].data_ptr() == packed[name].data_ptr()
+    fresh = _w4_pack(w1, s1 + 1, w2, s2 + 1, SwiGLU())
+    got = bits(layer(ap, weights))
+    assert torch.equal(got, bits(layer(ap, fresh)))
+    assert not torch.equal(got, results[0])
 
 
 @pytest.mark.parametrize(
@@ -704,6 +707,22 @@ def test_caller_output_buffer():
         output=ref[:0],
     )
     assert layer(empty, weights) is empty.output
+
+
+def test_inference_output_and_integral_routing_config():
+    layer, weights, pack, _ = _w4_logits_case(5, 2, 256, 128, 8, seed=113)
+    ref = layer(pack, weights)
+    routing = RoutingConfig(
+        num_experts=np.int64(8), top_k=np.int64(2), method=RoutingMethodType.Renormalize
+    )
+    numeric = _layer(8, 2, 128, SwiGLU(), routing=routing)
+    with torch.inference_mode():
+        buffer = torch.empty_like(ref)
+    for output in (buffer, torch.empty_like(ref, requires_grad=True)):
+        pack.output = output
+        got = numeric(pack, weights)
+        assert got is pack.output
+        assert torch.equal(bits(got), bits(ref))
 
 
 def test_prepared_weight_cache_tracks_changes_and_releases_storage(monkeypatch):

@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import operator
 from typing import Any, List
 
 import torch
@@ -33,7 +34,7 @@ def _load_cudnn():
             raise ImportError("cuDNN MoE operators or weight views are unavailable")
     except (ImportError, AttributeError) as exc:
         raise ImportError(
-            "BatchInvariantW4A16Config requires cuDNN Frontend with the "
+            "BatchInvariantW4A16Config requires cuDNN Frontend >= 1.36.0 with the "
             "batch-invariant mxfp4_bf16 MoE recipe"
         ) from exc
     # These handle-less ops still use the cuDNN Frontend compiled-kernel cache.
@@ -161,7 +162,7 @@ class BatchInvariantW4A16Runner(BatchInvariantBf16Runner):
         if mode is RoutingInputMode.FromLogits:
             routing = dict(
                 routing_logits=inputs[start],
-                top_k=self.config.routing.top_k,
+                top_k=operator.index(self.config.routing.top_k),
                 routing_method=self._method.name,
                 routing_bias=inputs[start + 1] if self._method.bias else None,
                 routing_scale=self._scale_tensor() if self._method.scaled else None,
@@ -183,12 +184,16 @@ class BatchInvariantW4A16Runner(BatchInvariantBf16Runner):
             w,
             batch_invariant=True,
             local_expert_offset=self._local_experts()[0],
-            num_experts=self.config.routing.num_experts,
+            num_experts=operator.index(self.config.routing.num_experts),
             finalize=finalize,
             **routing,
         )
         if not finalize:
             return list(result)
-        # The cuDNN forward allocates its result. Only copy for an explicit output buffer.
         out = result["output"]
-        return inputs[-1].copy_(out) if has_output else out
+        if not has_output:
+            return out
+        # cuDNN allocates its result. The caller's buffer may have been created
+        # in inference mode even when the current call is outside it.
+        with torch.inference_mode():
+            return inputs[-1].copy_(out)

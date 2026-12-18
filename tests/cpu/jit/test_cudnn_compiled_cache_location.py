@@ -43,9 +43,6 @@ def test_batch_invariant_gemm_configures_cache_without_a_handle(monkeypatch, cal
 def test_batch_invariant_w4a16_moe_configures_cache_without_a_handle(
     monkeypatch, calls
 ):
-    pytest.importorskip(
-        "cudnn.moe.batch_invariant.api_w4a16", exc_type=ModuleNotFoundError
-    )
     from flashinfer.fused_moe.batch_invariant import runner_w4a16
 
     monkeypatch.delenv("CUDNN_FRONTEND_COMPILED_CACHE", raising=False)

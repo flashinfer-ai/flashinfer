@@ -4,8 +4,9 @@ activation and combine. Checkpoint preparation and the bitwise output check run 
 The default is the Kimi-K3 expert shape (H 3584, I 3072, top-16, SiTU 4 / 25).
 
 Each forward is captured in a CUDA graph and timed by ``bench_gpu_time(enable_cupti=True, use_cuda_graph=True,
-cold_l2_cache=True)``: the L2 is flushed before each replay, a replay's time is the CUPTI span from its first kernel's start
-to its last kernel's end. Both backends are compiled and run once before any timing, then timed in ABBA blocks (bf16,
+cold_l2_cache=True)``. With ``cupti-python>=13``, L2 is flushed before each replay and timing spans the first
+kernel's start to the last kernel's end. The CUDA event fallback does not flush L2 for these captured inputs.
+Both backends are compiled and run once before any timing, then timed in ABBA blocks (bf16,
 w4a16, w4a16, bf16; ``--repeat`` replays each), so a clock or temperature drift during a shape lands on both backends; the
 figure is the median of a backend's replays over its two blocks. ``--raw`` writes every replay with its block position.
 

@@ -67,6 +67,42 @@ def test_quantized_checkpoint_preserves_cpu_scale_bytes(intermediate):
     assert torch.equal(words[0, -1, 7], s2[0, 7, -4:])
 
 
+@pytest.mark.parametrize("bad", ["w2", "s1", "out"])
+def test_negative_views_are_rejected_before_inplace_writes(bad):
+    w1 = torch.arange(256, dtype=torch.uint8).view(1, 256, 1).expand(1, 256, 64).clone()
+    w2 = torch.zeros(1, 128, 64, dtype=torch.uint8)
+    s1 = torch.full((1, 256, 4), 127, dtype=torch.uint8)
+    s2 = torch.full((1, 128, 4), 127, dtype=torch.uint8)
+    out = dict(
+        s1t=torch.zeros(1, 1, 256, dtype=torch.int32),
+        s2t=torch.zeros(1, 1, 128, dtype=torch.int32),
+    )
+    original = w1.clone()
+    if bad == "w2":
+        w2 = torch._neg_view(w2)
+    elif bad == "s1":
+        s1 = torch._neg_view(s1)
+    else:
+        out["s2t"] = torch._neg_view(out["s2t"])
+    with pytest.raises(ValueError, match="negative views"):
+        BatchInvariantW4A16Config.prepare_quantized_weights(
+            w1, s1, w2, s2, inplace=True, out=out
+        )
+    assert torch.equal(w1, original)
+    assert all(t.count_nonzero() == 0 for t in out.values())
+
+
+@pytest.mark.parametrize("h,i", [(0, 128), (128, 0)])
+def test_checkpoint_requires_nonempty_widths(h, i):
+    with pytest.raises(ValueError, match="positive multiples of 128"):
+        BatchInvariantW4A16Config.prepare_quantized_weights(
+            torch.empty(1, 2 * i, h // 2, dtype=torch.uint8),
+            torch.empty(1, 2 * i, h // 32, dtype=torch.uint8),
+            torch.empty(1, h, i // 2, dtype=torch.uint8),
+            torch.empty(1, h, i // 32, dtype=torch.uint8),
+        )
+
+
 def test_receipt_names_the_bf16_class_and_the_decode():
     """``fingerprint("fused_moe_w4a16", ...)``: the bf16 classes' dimensions under their bounds plus the 128-element decode
     stage of H and I; distinct from the bf16 class's receipt (another input: the stored MXFP4 weights), no architecture
@@ -129,7 +165,7 @@ def test_w4a16_requires_cudnn_moe_at_preparation(monkeypatch, frontend):
         torch.zeros(1, 128, 4, dtype=torch.uint8),
     )
     assert view["s1t"].shape == (1, 1, 256)
-    with pytest.raises(ImportError, match="cuDNN Frontend"):
+    with pytest.raises(ImportError, match=r"cuDNN Frontend >= 1\.36\.0"):
         BatchInvariantW4A16Config.prepare_weights(
             torch.zeros(1, 256, 128, dtype=torch.bfloat16),
             torch.zeros(1, 128, 128, dtype=torch.bfloat16),

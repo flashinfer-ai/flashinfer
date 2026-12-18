@@ -1003,7 +1003,7 @@ tells that layout from a token-major `[num_tokens, H / block]` tensor by its sha
 `num_tokens = H / block`, where the two shapes are one, a transposed tensor cannot be detected and is read as the pair's
 layout: pass the scales as `prepare_activations` produced them.
 
-The batch-invariant W4A16 backend requires cuDNN Frontend with support for the `mxfp4_bf16` MoE recipe.
+The batch-invariant W4A16 backend uses the `mxfp4_bf16` MoE recipe in cuDNN Frontend 1.36.0 or later.
 Select `BatchInvariantW4A16Config` explicitly in `BackendOptions` with `QuantConfig(weight=QuantFormat.MXFP4)`.
 `prepare_weights` and the default CUDA path of `prepare_quantized_weights` use
 `cudnn.ops.moe_prepare_weights(..., recipe="mxfp4_bf16", batch_invariant=True)`. FlashInfer's layout
@@ -1017,8 +1017,9 @@ If they start on different devices, FlashInfer first moves both to the target. P
 stay on the CPU by default. Pass `device` to pack codes and scales from different devices together.
 
 Both `H` and `I` must be multiples of 128. For floating weights, quantization also limits each width to 65,536.
-Preparation can reuse contiguous packed FC2 codes and ungated FC1 codes. Keep these buffers 16-byte aligned
-and unchanged while the layer uses them. For gated activations, supply `w1` in FlashInfer's canonical order
+Preparation can reuse contiguous packed FC2 codes and ungated FC1 codes. All four prepared tensors must be
+contiguous, 16-byte aligned and on the same device. These rules also apply when replacing a tensor in a
+weight view. For gated activations, supply `w1` in FlashInfer's canonical order
 (up rows followed by gate rows) or pass `gate_first=True` for gate rows first. For floating inputs this
 requires a temporary copy of FC1. The prepared weights use 4.25 bits per element. Both GEMMs decode the packed values in the
 kernel. The result matches `BatchInvariantBf16Config` on the decoded weights bit for bit across routing modes
