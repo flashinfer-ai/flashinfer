@@ -124,8 +124,8 @@ __global__ void __launch_bounds__(kThreads) zx_probe_kernel(Args a) {
   // With five CTAs per head, a slow prefix reaching the first cut can
   // serialize the first two pieces. Test the end of that prefix directly.
   const int length = a.start[7] - a.start[0] + a.win;
-  const bool prefix = a.slow_run == 3 && gridDim.x == 8 && a.csr_words == 201 &&
-                      length >= 14337 && length <= 32768 && a.win == 64;
+  const bool prefix = a.slow_run == 3 && gridDim.x == 8 && a.csr_words == 201 && length >= 14337 &&
+                      length <= 32768 && a.win == 64;
   if (prefix && rank == 1) start = a.start[0] + length / 5 - a.win;
 #endif
   const bool live = r < R;
