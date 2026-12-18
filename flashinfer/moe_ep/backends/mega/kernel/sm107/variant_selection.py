@@ -9,6 +9,9 @@ from copy import deepcopy
 from typing import TYPE_CHECKING
 
 from flashinfer.autotuner import TuningContext, TuningResult
+from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.tuning_measurement import (
+    measurement_settings,
+)
 from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.tuning_protocol import (
     NAMESPACE as NATIVE_NAMESPACE,
 )
@@ -55,6 +58,7 @@ class RubinVariantBackend(VariantBackend):
     variant_namespace = NAMESPACE
     native_namespace = NATIVE_NAMESPACE
     _validate_context = staticmethod(validate_context)
+    _measurement_settings = staticmethod(measurement_settings)
 
     def _protocol(
         self, workspace, weights, output, *, install_winner=True, kernel_variant="auto"
@@ -243,7 +247,6 @@ class _VariantProtocol:
             return False
 
     def run(self, context: TuningContext):
-        from .....core.tuning_measurement import measurement_settings
         from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.tuning_protocol import (
             NAMESPACE as NATIVE_NAMESPACE,
             RubinTuningProtocol,

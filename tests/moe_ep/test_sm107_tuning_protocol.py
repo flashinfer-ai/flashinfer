@@ -425,6 +425,19 @@ def test_pending_capture_freezes_workspace(state, monkeypatch):
     state.sweep.assert_not_called()
 
 
+@pytest.mark.parametrize("replays", [None, 3])
+def test_native_timing_replays_captured_candidates(state, replays):
+    with autotune(True, cuda_graph_profile_replays=replays):
+        state.run()
+    assert state.sweep.call_args.kwargs["measurement"] == {
+        "cuda_graph_profile_replays": replays or 1,
+        "calls_per_sample": 8,
+        "warmup_iters": 8,
+        "cold_l2": False,
+        "timer": "native_events",
+    }
+
+
 def test_explicit_search_preserves_attached_measurement_policy(state):
     from flashinfer.autotune_cache import MeasurementPolicy
 
@@ -912,8 +925,14 @@ def test_measurement_policy_reuse_is_isolated(state, mode, cold):
         settings = state.sweep.call_args.kwargs["measurement"]
         assert settings["cold_l2"] is cold
         assert settings["cuda_graph_profile_replays"] == (
-            1 if mode == "cuda_graph" else None
+            None if mode == "eager" else 1
         )
+        # Only native timing batches launches in one graph; a flush precedes
+        # every launch, so cold L2 keeps one launch per graph.
+        assert settings.get("calls_per_sample") == (
+            (1 if cold else 8) if mode == "auto" else None
+        )
+        assert settings.get("warmup_iters") == (8 if mode == "auto" else None)
         assert (
             settings["timer"]
             == {
