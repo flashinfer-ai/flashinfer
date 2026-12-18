@@ -255,11 +255,19 @@ def test_mm_mxfp8_provider_covers_runner_tactics(monkeypatch, sm_count):
                     )
                 )
             for tile, cluster, swap, prefetch, slices in tactics:
+                clc = gemm_base._mm_mxfp8_use_clc_scheduler(
+                    tile,
+                    cluster,
+                    *((n, m) if swap else (m, n)),
+                    slices,
+                    sm_count // (cluster[0] * cluster[1]),
+                )
                 key = _mm_mxfp8_cache_key(
-                    32, tile, cluster, swap, prefetch, True, torch.bfloat16, slices
+                    32, tile, cluster, swap, prefetch, True, torch.bfloat16, slices, clc
                 )
                 requested.add(_mxfp8_blockscaled_kernel_disk_name(key, 1, None))
     assert requested <= set(configs), sorted(requested - set(configs))[:5]
+    assert any("_clc1_" in name for name in requested)
 
     spec = operation.make_spec(next(iter(configs.values())))
     assert spec.expected_meta["source_sha256"] == cute_dsl_core._hash_source_files(
