@@ -83,7 +83,7 @@ def _host_offsets(cu_seqlens: torch.Tensor, cu_seqlens_cpu):
 
 def _chunk_meta_lists(lengths, chunk_size: int):
     """Host-side chunk lists: (sequence, chunk) pairs and per-sequence offsets."""
-    indices = []
+    indices: list[tuple[int, int]] = []
     offsets = [0]
     for seq, length in enumerate(lengths):
         n_chunks = (length + chunk_size - 1) // chunk_size
