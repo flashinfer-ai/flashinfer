@@ -92,7 +92,7 @@ def test_grouped_rows_match_canonical_bits_for_every_tactic(
     runner = _runner(_config(dtype, 6, 3, intermediate, tokens))
     act = MoEActivationPack(x, None, ids, scores)
     a, b = runner.pack_inputs(act, canonical), runner.pack_inputs(act, grouped)
-    assert (a[9], b[9]) == (0, group)
+    assert (len(a), b[9]) == (9, group)
     assert runner.get_cache_key_extras(a) == runner._cache_key_extras()
     assert runner.get_cache_key_extras(b) != runner.get_cache_key_extras(a)
     assert runner.get_valid_tactics(b, None) == FMA_TACTICS
@@ -172,7 +172,7 @@ def test_grouped_view_validation():
     whole = runner.pack_inputs(
         act, _pack(dict(canonical, gated_weight_group_size=intermediate))
     )
-    assert whole[9] == 0
+    assert len(whole) == 9
 
 
 def test_grouped_rows_replay_in_cuda_graph():

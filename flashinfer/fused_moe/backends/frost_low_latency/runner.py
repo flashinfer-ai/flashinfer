@@ -288,7 +288,8 @@ class FrostLowLatencyRunner(MoERunner):
         )
 
     def _gate_group(self, inputs):
-        # Shape-only probes pass a partial list; those read canonical rows.
+        # Only grouped packs carry a tenth input; canonical packs and
+        # shape-only probes read canonical rows.
         if (
             self.config.quant.weight in (QuantFormat.BF16, QuantFormat.FP16)
             and len(inputs) > 9
@@ -833,7 +834,7 @@ class FrostLowLatencyRunner(MoERunner):
         def empty(shape, element_type):
             return torch.empty(shape, device=x.device, dtype=element_type)
 
-        return [
+        inputs = [
             x,
             ids,
             scores,
@@ -843,8 +844,12 @@ class FrostLowLatencyRunner(MoERunner):
             empty((t * k, h), output_dtype),
             empty((t, h), output_dtype),
             narrow,
-            gate_group,
         ]
+        # The tuner keys on every input, so canonical packs keep nine inputs
+        # and still match previously saved tuning entries.
+        if gate_group:
+            inputs.append(gate_group)
+        return inputs
 
     def forward(self, inputs, tactic=-1, do_preparation=False, **kwargs):
         self._require_built()
