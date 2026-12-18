@@ -68,6 +68,9 @@ class ThrowawayTopK:
         _request_kv=None,
         deterministic=False,
         sort=False,
+        backend="cutedsl",
+        max_partitions=None,
+        _capacity_staged=False,
     ):
         if type(sort) is not bool:
             raise TypeError("sort must be bool")
@@ -75,6 +78,8 @@ class ThrowawayTopK:
             raise TypeError("deterministic must be bool")
         self.requested_logits_dtype = logits_dtype
         self.pdl = bool(pdl)
+        if backend not in ("cutedsl", "primsts"):
+            raise ValueError("unsupported prefill backend")
         if phase != "prefill":
             raise ValueError("only prefill is supported")
         if top_k not in (512, 1024, 2048):
@@ -93,14 +98,8 @@ class ThrowawayTopK:
         if self.qkv_dtype == "mxfp4" and k.dtype not in (torch.int8, torch.uint8):
             raise ValueError("MXFP4 K must contain packed bytes")
         width = 64 if self.qkv_dtype == "mxfp4" else 128
-        if (
-            q.ndim != 3
-            or q.shape[1] not in (4, 32, 64)
-            or q.shape[2] != width
-            or k.ndim != 2
-            or k.shape[1] != width
-        ):
-            raise ValueError("requires H4/H32/H64 prefill, D128 inputs")
+        if q.ndim != 3 or q.shape[2] != width or k.ndim != 2 or k.shape[1] != width:
+            raise ValueError("unsupported prefill shape")
         max_keys = (
             2**31 - 1 if (_filter_config or {}).get("packed_windows") else 1048576
         )
@@ -115,6 +114,17 @@ class ThrowawayTopK:
             torch.bfloat16,
         ):
             raise ValueError("FP32 or BF16 weights [M,H] required")
+        from ..._selective_math_policy import resolve_prefill_backend
+
+        backend = resolve_prefill_backend(
+            backend,
+            num_heads=q.shape[1],
+            head_dim=128,
+            qkv_dtype=self.qkv_dtype,
+            weights_dtype=weights.dtype,
+            logits_dtype=logits_dtype,
+            math_mode=math_mode,
+        )
         for bounds in (starts, ends):
             if bounds.shape != (q.shape[0],) or bounds.dtype != torch.int32:
                 raise ValueError("INT32 [M] bounds required")
@@ -284,6 +294,9 @@ class ThrowawayTopK:
             _request_kv=_request_kv,
             deterministic=deterministic,
             sort=sort,
+            backend=backend,
+            max_partitions=max_partitions,
+            _capacity_staged=_capacity_staged,
         )
         self.__dict__.update(backend.__dict__)
         self.effective_logits_dtype = (
@@ -296,7 +309,7 @@ class ThrowawayTopK:
 
         PrefillTopK.prepare_live_bounds(self, *args)
 
-    def run(self, candidate_k_block_ids=None):
+    def run(self, candidate_k_block_ids=None, *, _lookup_only=False):
         from .prefill.api import ThrowawayTopK as PrefillTopK
 
-        return PrefillTopK.run(self, candidate_k_block_ids)
+        return PrefillTopK.run(self, candidate_k_block_ids, _lookup_only=_lookup_only)

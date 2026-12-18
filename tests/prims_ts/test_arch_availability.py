@@ -22,7 +22,7 @@ def test_prims_ts_arch_availability_uses_native_target_probe(
         return native_target_available
 
     monkeypatch.setattr(
-        "flashinfer.cute_dsl.utils.is_cute_dsl_arch_supported",
+        "flashinfer.cute_dsl.availability.is_cute_dsl_arch_supported",
         fake_arch_supported,
     )
 

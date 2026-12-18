@@ -79,10 +79,9 @@ class _HostHintValidation:
         if self.batches is None:
             return
         b = self.batches
-        torch.ne(
-            state.qo_indptr[: b + 1], self.prefix[: b + 1], out=self.q_bad[: b + 1]
-        )
-        torch.sub(state.kv_indptr[1 : b + 1], state.kv_indptr[:b], out=self.lengths[:b])
+        qo_indptr, kv_indptr = state.step_prefixes
+        torch.ne(qo_indptr[: b + 1], self.prefix[: b + 1], out=self.q_bad[: b + 1])
+        torch.sub(kv_indptr[1 : b + 1], kv_indptr[:b], out=self.lengths[:b])
         torch.gt(self.lengths[:b], self.bounds[:b], out=self.kv_bad[:b])
         torch.any(self.q_bad[: b + 1], out=self.bad.view(()))
         torch.any(self.kv_bad[:b], out=self.other_bad.view(()))
