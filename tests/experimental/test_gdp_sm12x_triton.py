@@ -409,6 +409,37 @@ def test_invalid_slot_ignores_nan_pool_rows():
     assert torch.equal(state, torch.full_like(state, -7.0))
 
 
+def test_subnormal_decay_gate_preserved():
+    # A positive FP32 subnormal decay gate (1e-40) must not be clamped to a
+    # normal value: 1e35 * 1e-40 = 1e-5, while a 1e-30 clamp would leave 1e5.
+    device = torch.device("cuda:0")
+    H, Kk, Vv = 2, 128, 64
+    gen = torch.Generator(device=device).manual_seed(3)
+    q = torch.nn.functional.normalize(
+        torch.randn(1, H, Kk, device=device, generator=gen), dim=-1, eps=0.0
+    ).to(torch.bfloat16)
+    k = torch.zeros(1, H, Kk, device=device, dtype=torch.bfloat16)
+    v = torch.zeros(1, H, Vv, device=device, dtype=torch.bfloat16)
+    g = torch.full((1, H), 1e-40, device=device, dtype=torch.float32)
+    init = torch.full((1, H, Vv, Kk), 1e35, device=device, dtype=torch.float32)
+    cu = torch.tensor([0, 1], device=device, dtype=torch.int32)
+    out, state = chunk_gated_delta_product(
+        q,
+        k,
+        v,
+        g=g,
+        beta=None,
+        num_householder=1,
+        initial_state=init,
+        output_final_state=True,
+        cu_seqlens=cu,
+        backend="triton_sm12x",
+    )
+    ref_out, ref_state = _reference(q, k, v, g, None, 1, (1,), initial_state=init)
+    _assert_close(out, ref_out, O_ATOL, O_RTOL, "subnormal-gate output")
+    _assert_close(state, ref_state, S_ATOL, S_RTOL, "subnormal-gate state")
+
+
 def test_zero_width_key_rejected():
     device = torch.device("cuda:0")
     T_len, H, n, V = 4, 2, 3, 64

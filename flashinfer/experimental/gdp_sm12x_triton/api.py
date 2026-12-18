@@ -306,9 +306,10 @@ def chunk_gated_delta_product(
     if g is None:
         g_log = torch.zeros((T, H), dtype=torch.float32, device=device)
     else:
-        g_log = torch.log(
-            g.to(torch.float32).contiguous().clamp_min(torch.finfo(torch.float32).tiny)
-        ).contiguous()
+        # ``g`` is linear-space alpha in (0, 1]; keep every positive value as
+        # supplied (including FP32 subnormals) and only take its log.  Values
+        # outside the contract (<= 0) are not silently substituted.
+        g_log = torch.log(g.to(torch.float32).contiguous()).contiguous()
     if beta is None:
         beta_f = torch.ones((T * n, H), dtype=torch.float32, device=device)
     else:
