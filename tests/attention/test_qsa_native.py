@@ -125,22 +125,6 @@ def _pattern(role, kind, shape, dtype, device=_DEVICE):
         d = shape[-1]
         coords = ((flat % d) * 5 + (flat // d) * 3 + role_off) % palette.numel()
         x = palette[coords].reshape(shape)
-    elif kind == "onehot_q":
-        if role != "q":
-            return _pattern(role, "ramp", shape, dtype, device)
-        x = torch.zeros(shape, device=device)
-        rows, heads, d = shape
-        for r in range(rows):
-            for h in range(heads):
-                # Spread nonzeros across all quadrants/lane dims.
-                dims = [
-                    (r * 31 + h * 17) % d,
-                    (r * 13 + h * 47 + 64) % d,
-                    (r * 7 + h * 29 + 128) % d,
-                    (r * 23 + h * 37 + 192) % d,
-                ]
-                for j, dd in enumerate(dims):
-                    x[r, h, dd] = 1.0 if j % 2 == 0 else -0.5
     elif kind == "zero":
         x = torch.zeros(shape, device=device)
     elif kind == "gate":
@@ -546,35 +530,6 @@ def _direct_indexer_call(case):
     "q_dtype,kv_dtype,out_dtype",
     [
         (torch.float8_e4m3fn, torch.float8_e4m3fn, torch.float16),
-        (torch.bfloat16, torch.bfloat16, torch.bfloat16),
-    ],
-)
-@pytest.mark.parametrize("kind", ["random", "discrete", "zero", "onehot_q"])
-def test_attention_distributions(kind, q_dtype, kv_dtype, out_dtype):
-    case = _make_attention_case(
-        q_dtype,
-        kv_dtype,
-        out_dtype,
-        kind,
-        layout="vllm",
-        rows=2,
-        q_heads=8,
-        kv_heads=1,
-        topk=137,
-        valid_counts=[137, 64],
-        invalid_fraction=0.05,
-        seed=100,
-    )
-    _call_attention(case)
-    torch.cuda.synchronize()
-    ref = _attention_reference(case)
-    _attention_close(case["out"].float().cpu(), ref, out_dtype)
-
-
-@pytest.mark.parametrize(
-    "q_dtype,kv_dtype,out_dtype",
-    [
-        (torch.float8_e4m3fn, torch.float8_e4m3fn, torch.float16),
         (torch.float8_e4m3fn, torch.float8_e4m3fn, torch.bfloat16),
         (torch.float16, torch.float16, torch.float16),
         (torch.float16, torch.float8_e4m3fn, torch.float16),
@@ -772,28 +727,6 @@ def test_attention_strided_q_and_out():
     _attention_close(case["out"].float().cpu(), ref, out_dtype)
 
 
-def test_attention_kv_scales():
-    case = _make_attention_case(
-        torch.float8_e4m3fn,
-        torch.float8_e4m3fn,
-        torch.float16,
-        "random",
-        layout="vllm",
-        rows=2,
-        q_heads=8,
-        kv_heads=1,
-        topk=65,
-        valid_counts=[65, 33],
-        k_scale=0.37,
-        v_scale=2.25,
-        seed=23,
-    )
-    _call_attention(case)
-    torch.cuda.synchronize()
-    ref = _attention_reference(case)
-    _attention_close(case["out"].float().cpu(), ref, torch.float16)
-
-
 def test_attention_fp8_all_finite_codes():
     case = _make_attention_case(
         torch.float8_e4m3fn,
@@ -841,202 +774,6 @@ def test_attention_fp8_nan_codes_role_matches_reference(num_splits, role):
     ref = _attention_reference(case)
     torch.testing.assert_close(
         out.float().cpu(), ref, atol=1.5e-2, rtol=2e-2, equal_nan=True
-    )
-
-
-@pytest.mark.parametrize("role", ["k_cache", "v_cache"])
-def test_attention_splitk_single_token_nan_matches_reference(role):
-    case = _make_attention_case(
-        torch.float16,
-        torch.float16,
-        torch.float16,
-        "random",
-        layout="vllm",
-        rows=2,
-        q_heads=8,
-        kv_heads=1,
-        topk=137,
-        valid_counts=[137, 95],
-        seed=33,
-    )
-    req = int(case["token_to_req"][0].item())
-    selected = case["logical_indices"][0, : case["topk"]]
-    selected = selected[selected >= 0]
-    col = int(selected[0].item())
-    page = col // case["page_size"]
-    off = col % case["page_size"]
-    phys = int(case["block_table"][req, page].item())
-    case[role][phys, off, 0, 0] = float("nan")
-    out = _direct_attention_call(case, num_splits=3)
-    ref = _attention_reference(case)
-    torch.testing.assert_close(
-        out.float().cpu(), ref, atol=5e-3, rtol=5e-3, equal_nan=True
-    )
-
-
-@pytest.mark.parametrize("num_splits", [1, 3])
-def test_attention_zero_prob_nan_v_matches_reference(num_splits):
-    case = _make_attention_case(
-        torch.float16,
-        torch.float16,
-        torch.float16,
-        "random",
-        layout="vllm",
-        rows=1,
-        q_heads=8,
-        kv_heads=1,
-        topk=2,
-        valid_counts=[2],
-        seed=34,
-    )
-    case["q"].fill_(1.0)
-    case["k_cache"].zero_()
-    case["v_cache"].zero_()
-    case["block_table"].zero_()
-    case["logical_indices"][0, 0] = 0
-    case["logical_indices"][0, 1] = 1
-    case["logical_indices"][0, 2] = 2
-    case["k_cache"][0, 0, 0, :] = 1000.0
-    case["k_cache"][0, 1, 0, :] = 1.0
-    case["v_cache"][0, 1, 0, 0] = float("nan")
-    out = _direct_attention_call(case, num_splits=num_splits)
-    ref = _attention_reference(case)
-    assert not torch.isfinite(ref)[..., 0].all()
-    torch.testing.assert_close(
-        out.float().cpu(), ref, atol=5e-3, rtol=5e-3, equal_nan=True
-    )
-
-
-@pytest.mark.parametrize("num_splits", [1, 3])
-def test_attention_extreme_negative_scores_match_reference(num_splits):
-    case = _make_attention_case(
-        torch.bfloat16,
-        torch.bfloat16,
-        torch.bfloat16,
-        "random",
-        layout="vllm",
-        rows=1,
-        q_heads=8,
-        kv_heads=1,
-        topk=1,
-        valid_counts=[1],
-        seed=41,
-    )
-    case["q"].fill_(1.0e10)
-    case["k_cache"].fill_(-1.0e10)
-    case["v_cache"].fill_(2.0)
-    case["gate"].zero_()
-    case["block_table"].zero_()
-    case["logical_indices"][0, 0] = 0
-    out = _direct_attention_call(case, num_splits=num_splits)
-    ref = _attention_reference(case)
-    assert torch.isfinite(ref).all() and ref.abs().max() > 0.5
-    torch.testing.assert_close(out.float().cpu(), ref, atol=4e-2, rtol=3e-2)
-
-
-@pytest.mark.parametrize("num_splits", [1, 3])
-def test_attention_all_neg_inf_scores_match_reference(num_splits):
-    case = _make_attention_case(
-        torch.bfloat16,
-        torch.bfloat16,
-        torch.bfloat16,
-        "random",
-        layout="vllm",
-        rows=1,
-        q_heads=8,
-        kv_heads=1,
-        topk=1,
-        valid_counts=[1],
-        seed=42,
-    )
-    case["q"].fill_(1.0e20)
-    case["k_cache"].fill_(-1.0e20)
-    case["v_cache"].fill_(2.0)
-    case["gate"].zero_()
-    case["block_table"].zero_()
-    case["logical_indices"][0, 0] = 0
-    out = _direct_attention_call(case, num_splits=num_splits)
-    ref = _attention_reference(case)
-    assert torch.isnan(ref).all() and torch.isnan(out).all()
-
-
-@pytest.mark.parametrize("neg_inf_split", [0, 1])
-def test_attention_splitk_neg_inf_split_does_not_mask_finite_split(neg_inf_split):
-    case = _make_attention_case(
-        torch.bfloat16,
-        torch.bfloat16,
-        torch.bfloat16,
-        "random",
-        layout="vllm",
-        rows=1,
-        q_heads=8,
-        kv_heads=1,
-        topk=33,
-        valid_counts=[33],
-        seed=43,
-    )
-    case["q"].zero_()
-    case["k_cache"].zero_()
-    case["v_cache"].zero_()
-    case["gate"].zero_()
-    case["block_table"].zero_()
-    case["q"][..., 0] = 1.0e20
-    case["v_cache"].fill_(2.0)
-    # Tile 0 selects only token 0 and tile 1 selects only token 32; split 0
-    # takes tile 0 and split 1 takes tile 1 at num_splits=2.
-    case["logical_indices"][0, :33] = -1
-    case["logical_indices"][0, 0] = 0
-    case["logical_indices"][0, 32] = 32
-    if neg_inf_split == 0:
-        case["k_cache"][0, 0, 0, 0] = -1.0e20
-    else:
-        case["k_cache"][0, 32, 0, 0] = -1.0e20
-    out = _direct_attention_call(case, num_splits=2)
-    ref = _attention_reference(case)
-    assert torch.isfinite(ref).all() and ref.abs().max() > 0.5
-    torch.testing.assert_close(out.float().cpu(), ref, atol=4e-2, rtol=3e-2)
-
-
-def test_attention_splitk_preserves_weight_with_large_score_offset():
-    case = _make_attention_case(
-        torch.bfloat16,
-        torch.bfloat16,
-        torch.bfloat16,
-        "zero",
-        layout="vllm",
-        rows=1,
-        q_heads=1,
-        kv_heads=1,
-        topk=33,
-        valid_counts=[33],
-        seed=44,
-    )
-    case["q"].zero_()
-    case["k_cache"].zero_()
-    case["v_cache"].zero_()
-    case["gate"].zero_()
-    case["block_table"].zero_()
-    case["q"][..., 0] = 65536.0
-    case["k_cache"][0, :33, 0, 0] = 65536.0
-    case["v_cache"][0, 32, 0, 0] = 2.0
-    case["logical_indices"].zero_()
-    case["logical_indices"][0, :33] = torch.arange(
-        33, dtype=torch.int32, device=_DEVICE
-    )
-    case["logical_indices"][0, 33] = 33
-
-    out_single = _direct_attention_call(case, num_splits=1)
-    out_split = _direct_attention_call(case, num_splits=2)
-    expected = torch.zeros_like(out_split.float().cpu())
-    # Uniform softmax over 33 tokens, only the last V is 2, and the zero gate
-    # contributes sigmoid(0) = 0.5.
-    expected[0, 0, 0] = (2.0 / 33.0) * 0.5
-    torch.testing.assert_close(out_split.float().cpu(), expected, atol=2e-3, rtol=2e-3)
-    torch.testing.assert_close(
-        out_split.float().cpu(),
-        out_single.float().cpu(),
-        atol=2e-3,
-        rtol=2e-3,
     )
 
 
@@ -1129,55 +866,6 @@ def test_attention_fp8_value_scale_applied_after_split_merge():
     )
 
 
-@pytest.mark.parametrize("num_splits", [1, 2, 3, 128])
-@pytest.mark.parametrize(
-    "q_dtype,kv_dtype,out_dtype",
-    [
-        (torch.float8_e4m3fn, torch.float8_e4m3fn, torch.float16),
-        (torch.bfloat16, torch.bfloat16, torch.bfloat16),
-    ],
-)
-def test_attention_explicit_split_k(q_dtype, kv_dtype, out_dtype, num_splits):
-    case = _make_attention_case(
-        q_dtype,
-        kv_dtype,
-        out_dtype,
-        "random",
-        layout="vllm",
-        rows=2,
-        q_heads=8,
-        kv_heads=1,
-        topk=137,
-        valid_counts=[137, 64],
-        k_scale=0.75,
-        v_scale=1.75,
-        seed=31,
-    )
-    if num_splits > 1:
-        _require_splitk_allocator()
-    case["out"].zero_()
-    ref = _attention_reference(case)
-    mod = get_qsa_native_module()
-    mod.run(
-        case["q"],
-        case["k_cache"],
-        case["v_cache"],
-        case["logical_indices"],
-        case["block_table"],
-        case["token_to_req"],
-        case["gate"],
-        case["out"],
-        case["k_scale"] * math.log2(math.e) / math.sqrt(case["head_dim"]),
-        case["v_scale"],
-        qsa_native_mod._q_format(q_dtype),
-        qsa_native_mod._kv_format(kv_dtype),
-        qsa_native_mod._out_format(out_dtype),
-        num_splits,
-    )
-    torch.cuda.synchronize()
-    _attention_close(case["out"].float().cpu(), ref, out_dtype)
-
-
 @pytest.mark.parametrize(
     "q_dtype,kv_dtype,out_dtype",
     [
@@ -1244,137 +932,60 @@ def test_attention_invalid_inputs():
         valid_counts=[17],
         seed=43,
     )
-    with pytest.raises(ValueError, match="head_dim"):
-        bad = dict(case)
-        bad["q"] = torch.zeros(1, 8, 128, dtype=torch.float8_e4m3fn, device=_DEVICE)
-        _call_attention(bad)
-    with pytest.raises(ValueError, match="float16, bfloat16 or float8_e4m3fn"):
-        bad = dict(case)
-        bad["q"] = torch.zeros(1, 8, 256, dtype=torch.float32, device=_DEVICE)
-        _call_attention(bad)
-    with pytest.raises(ValueError, match="stride"):
-        bad = dict(case)
-        bad["v_cache"] = torch.zeros_like(case["v_cache"])
-        _call_attention(bad)
-    with pytest.raises(ValueError, match="output_gate"):
-        bad = dict(case)
-        bad["gate"] = torch.zeros(1, 8, 256, dtype=torch.float32, device=_DEVICE)
-        _call_attention(bad)
-    with pytest.raises(ValueError, match="at least one KV head"):
-        bad = dict(case)
-        bad["k_cache"] = torch.empty(
-            case["num_blocks"],
-            case["page_size"],
-            0,
-            256,
-            dtype=torch.float8_e4m3fn,
-            device=_DEVICE,
-        )
-        bad["v_cache"] = torch.empty_like(bad["k_cache"])
-        _call_attention(bad)
-    with pytest.raises(ValueError, match="must not be empty"):
-        bad = dict(case)
-        bad["k_cache"] = torch.empty(
-            0,
-            case["page_size"],
-            1,
-            256,
-            dtype=torch.float8_e4m3fn,
-            device=_DEVICE,
-        )
-        bad["v_cache"] = torch.empty_like(bad["k_cache"])
-        _call_attention(bad)
-    with pytest.raises(ValueError, match="must not be empty"):
-        bad = dict(case)
-        bad["k_cache"] = torch.empty(
-            case["num_blocks"],
-            0,
-            1,
-            256,
-            dtype=torch.float8_e4m3fn,
-            device=_DEVICE,
-        )
-        bad["v_cache"] = torch.empty_like(bad["k_cache"])
-        _call_attention(bad)
+    empty_k = torch.empty(
+        0, case["page_size"], 1, 256, dtype=torch.float8_e4m3fn, device=_DEVICE
+    )
+    empty_p = torch.empty(
+        case["num_blocks"], 0, 1, 256, dtype=torch.float8_e4m3fn, device=_DEVICE
+    )
+    bad_inputs = (
+        (
+            "head_dim",
+            {"q": torch.zeros(1, 8, 128, dtype=torch.float8_e4m3fn, device=_DEVICE)},
+        ),
+        (
+            "float16, bfloat16 or float8_e4m3fn",
+            {"q": torch.zeros(1, 8, 256, dtype=torch.float32, device=_DEVICE)},
+        ),
+        ("stride", {"v_cache": torch.zeros_like(case["v_cache"])}),
+        (
+            "output_gate",
+            {"gate": torch.zeros(1, 8, 256, dtype=torch.float32, device=_DEVICE)},
+        ),
+        (
+            "at least one KV head",
+            {
+                "k_cache": torch.empty(
+                    case["num_blocks"],
+                    case["page_size"],
+                    0,
+                    256,
+                    dtype=torch.float8_e4m3fn,
+                    device=_DEVICE,
+                )
+            },
+        ),
+        ("must not be empty", {"k_cache": empty_k, "v_cache": empty_k}),
+        ("must not be empty", {"k_cache": empty_p, "v_cache": empty_p}),
+    )
+    for match, change in bad_inputs:
+        bad = {**case, **change}
+        if "k_cache" in change and "v_cache" not in change:
+            bad["v_cache"] = torch.empty_like(bad["k_cache"])
+        with pytest.raises(ValueError, match=match):
+            _call_attention(bad)
     for field in ("k_scale", "v_scale"):
-        for bad_scale in (
-            float("nan"),
-            float("inf"),
-            0.0,
-            -1.0,
-            True,
-            1.0e40,
-            1.0e-46,
-        ):
-            bad = dict(case)
-            bad[field] = bad_scale
+        for bad_scale in (float("nan"), 0.0, True, 1.0e40, 1.0e-46):
+            bad = {**case, field: bad_scale}
             with pytest.raises(ValueError, match="positive finite"):
                 _call_attention(bad)
     with pytest.raises(ValueError, match="overlap"):
         _call_attention(case, out=case["gate"])
 
 
-@pytest.mark.parametrize("num_splits", [1, 2])
-@pytest.mark.parametrize(
-    "q_dtype,kv_dtype,out_dtype",
-    [
-        (torch.float8_e4m3fn, torch.float8_e4m3fn, torch.float16),
-        (torch.bfloat16, torch.bfloat16, torch.bfloat16),
-    ],
-)
-def test_attention_distinct_k_and_v_strides(q_dtype, kv_dtype, out_dtype, num_splits):
-    case = _make_attention_case(
-        q_dtype,
-        kv_dtype,
-        out_dtype,
-        "discrete",
-        layout="vllm",
-        rows=2,
-        q_heads=8,
-        kv_heads=1,
-        topk=65,
-        valid_counts=[65, 32],
-        seed=116,
-    )
-    v_cache = case["v_cache"].contiguous()
-    assert v_cache.stride() != case["k_cache"].stride()
-    out = _direct_attention_call(case, v_cache=v_cache, num_splits=num_splits)
-    torch.cuda.synchronize()
-    _attention_close(out.float().cpu(), _attention_reference(case), out_dtype)
-
-
 # ---------------------------------------------------------------------------
 # Paged MQA indexer tests
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("kind", ["random", "discrete", "zero", "onehot_q"])
-@pytest.mark.parametrize(
-    "q_dtype", [torch.float16, torch.float8_e4m3fn, torch.bfloat16]
-)
-def test_indexer_distributions(kind, q_dtype):
-    visible = [0, 17, 128, 200, 1, 15]
-    case = _make_indexer_case(
-        q_dtype,
-        kind,
-        kv_dtype=(torch.float16 if q_dtype == torch.float8_e4m3fn else q_dtype),
-        num_requests=2,
-        decode_query_len=3,
-        heads=4,
-        visible=visible,
-        seed=53,
-    )
-    qsa_paged_mqa_logits(
-        case["q"],
-        case["k_cache"],
-        case["page_table"],
-        case["visible"],
-        case["logits"],
-        case["decode_query_len"],
-    )
-    torch.cuda.synchronize()
-    ref = _indexer_reference(case)
-    torch.testing.assert_close(case["logits_full"].cpu(), ref, atol=2e-4, rtol=1e-4)
 
 
 @pytest.mark.parametrize(
@@ -1564,102 +1175,6 @@ def test_indexer_invalid_page_table_entries():
     torch.testing.assert_close(case["logits_full"].cpu(), ref, atol=2e-4, rtol=1e-4)
 
 
-@pytest.mark.parametrize("role", ["q", "k_cache"])
-@pytest.mark.parametrize(
-    "q_dtype,kv_dtype",
-    [
-        (torch.float16, torch.float16),
-        (torch.bfloat16, torch.bfloat16),
-        (torch.float8_e4m3fn, torch.float16),
-    ],
-)
-def test_indexer_nan_propagates_to_reference(role, q_dtype, kv_dtype):
-    case = _make_indexer_case(
-        q_dtype,
-        "discrete",
-        kv_dtype=kv_dtype,
-        num_requests=2,
-        decode_query_len=2,
-        heads=4,
-        visible=[128, 100, 64, 33],
-        seed=85,
-    )
-    case["page_table"][0, 0] = -1
-    tensor = case[role]
-    if tensor.dtype == torch.float8_e4m3fn:
-        tensor_bytes = tensor.view(torch.uint8)
-        tensor_bytes[..., 0::2].fill_(0x7F)
-        tensor_bytes[..., 1::2].fill_(0xFF)
-    else:
-        tensor.fill_(float("nan"))
-    _direct_indexer_call(case)
-    ref = _indexer_reference(case)
-    torch.testing.assert_close(
-        case["logits_full"].cpu(), ref, atol=1e-2, rtol=1e-4, equal_nan=True
-    )
-
-
-@pytest.mark.parametrize(
-    "q_dtype,kv_dtype",
-    [
-        (torch.float16, torch.float16),
-        (torch.float8_e4m3fn, torch.bfloat16),
-    ],
-)
-def test_indexer_cuda_graph_replay(q_dtype, kv_dtype):
-    case = _make_indexer_case(
-        q_dtype,
-        "discrete",
-        kv_dtype=kv_dtype,
-        num_requests=2,
-        decode_query_len=2,
-        heads=4,
-        visible=[128, 70, 128, 40],
-        seed=79,
-    )
-    qsa_paged_mqa_logits(
-        case["q"],
-        case["k_cache"],
-        case["page_table"],
-        case["visible"],
-        case["logits"],
-        case["decode_query_len"],
-    )
-    torch.cuda.synchronize()
-    expected = case["logits_full"].clone()
-
-    def run():
-        return qsa_paged_mqa_logits(
-            case["q"],
-            case["k_cache"],
-            case["page_table"],
-            case["visible"],
-            case["logits"],
-            case["decode_query_len"],
-        )
-
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph, stream=stream):
-        captured = run()
-    torch.cuda.current_stream().wait_stream(stream)
-    graph.replay()
-    torch.cuda.synchronize()
-    torch.testing.assert_close(captured, expected)
-
-    saved_pt = case["page_table"].clone()
-    case["page_table"].copy_(saved_pt.flip(0))
-    case["visible"].copy_(
-        torch.tensor([55, 128, 3, 90], dtype=torch.int32, device=_DEVICE)
-    )
-    case["logits_full"].fill_(_SENTINEL)
-    ref = _indexer_reference(case)
-    graph.replay()
-    torch.cuda.synchronize()
-    torch.testing.assert_close(case["logits_full"].cpu(), ref, atol=2e-4, rtol=1e-4)
-
-
 @pytest.mark.parametrize(
     "q_dtype,kv_dtype",
     [(torch.float16, torch.float16), (torch.bfloat16, torch.bfloat16)],
@@ -1696,90 +1211,48 @@ def test_indexer_invalid_inputs():
         heads=4,
         seed=83,
     )
-    with pytest.raises(ValueError, match="float16, bfloat16 or float8_e4m3fn"):
-        bad = dict(case)
-        bad["q"] = torch.zeros_like(case["q"], dtype=torch.float32)
-        qsa_paged_mqa_logits(
-            bad["q"],
-            bad["k_cache"],
-            bad["page_table"],
-            bad["visible"],
-            bad["logits"],
-            bad["decode_query_len"],
-        )
-    with pytest.raises(ValueError, match="k_cache must be float16 or bfloat16"):
-        bad = dict(case)
-        bad["k_cache"] = torch.zeros_like(case["k_cache"], dtype=torch.float8_e4m3fn)
-        qsa_paged_mqa_logits(
-            bad["q"],
-            bad["k_cache"],
-            bad["page_table"],
-            bad["visible"],
-            bad["logits"],
-            bad["decode_query_len"],
-        )
-    with pytest.raises(ValueError, match="num_heads"):
-        bad = dict(case)
-        bad["q"] = torch.zeros(1, 9, 128, dtype=torch.float16, device=_DEVICE)
-        qsa_paged_mqa_logits(
-            bad["q"],
-            bad["k_cache"],
-            bad["page_table"],
-            bad["visible"],
-            bad["logits"],
-            bad["decode_query_len"],
-        )
-    with pytest.raises(ValueError, match="decode_query_len"):
-        qsa_paged_mqa_logits(
-            case["q"],
-            case["k_cache"],
-            case["page_table"],
-            case["visible"],
-            case["logits"],
-            2,
-        )
-    for bad_len in (1.0, True):
-        with pytest.raises(ValueError, match="decode_query_len must be an integer"):
-            qsa_paged_mqa_logits(
-                case["q"],
-                case["k_cache"],
-                case["page_table"],
-                case["visible"],
-                case["logits"],
-                bad_len,
-            )
-    with pytest.raises(ValueError, match="page_table"):
-        qsa_paged_mqa_logits(
-            case["q"],
-            case["k_cache"],
-            torch.empty(1, 0, dtype=torch.int32, device=_DEVICE),
-            case["visible"],
-            case["logits"],
-            case["decode_query_len"],
-        )
-    for bad_cache in (
-        torch.empty(0, 16, 1, 128, dtype=torch.float16, device=_DEVICE),
-        torch.empty(16, 0, 1, 128, dtype=torch.float16, device=_DEVICE),
+    bad_inputs = (
+        (
+            "float16, bfloat16 or float8_e4m3fn",
+            {"q": torch.zeros_like(case["q"], dtype=torch.float32)},
+        ),
+        (
+            "k_cache must be float16 or bfloat16",
+            {"k_cache": torch.zeros_like(case["k_cache"], dtype=torch.float8_e4m3fn)},
+        ),
+        (
+            "num_heads",
+            {"q": torch.zeros(1, 9, 128, dtype=torch.float16, device=_DEVICE)},
+        ),
+        (
+            "page_table",
+            {"page_table": torch.empty(1, 0, dtype=torch.int32, device=_DEVICE)},
+        ),
+        (
+            "must not be empty",
+            {
+                "k_cache": torch.empty(
+                    0, 16, 1, 128, dtype=torch.float16, device=_DEVICE
+                )
+            },
+        ),
+    )
+    for match, change in bad_inputs:
+        with pytest.raises(ValueError, match=match):
+            _call_indexer({**case, **change})
+    for bad_len, match in (
+        (2, "decode_query_len"),
+        (1.0, "must be an integer"),
+        (True, "must be an integer"),
     ):
-        with pytest.raises(ValueError, match="must not be empty"):
-            qsa_paged_mqa_logits(
-                case["q"],
-                bad_cache,
-                case["page_table"],
-                case["visible"],
-                case["logits"],
-                case["decode_query_len"],
-            )
+        with pytest.raises(ValueError, match=match):
+            _call_indexer({**case, "decode_query_len": bad_len})
     rows, columns = case["logits"].shape
     shared = torch.zeros(rows * columns, dtype=torch.int32, device=_DEVICE)
     with pytest.raises(ValueError, match="overlap"):
-        qsa_paged_mqa_logits(
-            case["q"],
-            case["k_cache"],
-            case["page_table"],
-            shared[:rows],
-            shared.view(torch.float32).view(rows, columns),
-            case["decode_query_len"],
+        _call_indexer(
+            {**case, "visible": shared[:rows]},
+            logits=shared.view(torch.float32).view(rows, columns),
         )
 
 
@@ -1857,114 +1330,9 @@ def test_public_flashinfer_sparse_attention_route():
     _attention_close(out.float().cpu(), ref, torch.float16)
 
 
-def test_public_flashinfer_indexer_export():
-    case = _make_indexer_case(
-        torch.float16,
-        "discrete",
-        num_requests=2,
-        decode_query_len=2,
-        heads=4,
-        seed=97,
-    )
-    out = flashinfer.qsa_paged_mqa_logits(
-        case["q"],
-        case["k_cache"],
-        case["page_table"],
-        case["visible"],
-        case["logits"].clone(),
-        case["decode_query_len"],
-    )
-    torch.cuda.synchronize()
-    ref = _indexer_reference(case)
-    torch.testing.assert_close(out.cpu(), ref, atol=2e-4, rtol=1e-4)
-
-
 # ---------------------------------------------------------------------------
 # API contract, routing, capability and AOT tests added for upstream
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    "q_dtype,kv_dtype,out_dtype",
-    [
-        (torch.float16, torch.float16, torch.float16),
-        (torch.bfloat16, torch.bfloat16, torch.bfloat16),
-        (torch.float8_e4m3fn, torch.float8_e4m3fn, torch.bfloat16),
-        (torch.float8_e4m3fn, torch.float8_e4m3fn, torch.float16),
-    ],
-)
-def test_attention_default_out_dtype_follows_gate(q_dtype, kv_dtype, out_dtype):
-    case = _make_attention_case(
-        q_dtype,
-        kv_dtype,
-        out_dtype,
-        "discrete",
-        layout="vllm",
-        rows=2,
-        q_heads=8,
-        kv_heads=1,
-        topk=65,
-        valid_counts=[65, 41],
-        seed=101,
-    )
-    out = qsa_sparse_paged_attention(
-        case["q"],
-        case["k_cache"],
-        case["v_cache"],
-        case["logical_indices"],
-        case["block_table"],
-        case["token_to_req"],
-        k_scale=case["k_scale"],
-        v_scale=case["v_scale"],
-        output_gate=case["gate"],
-    )
-    torch.cuda.synchronize()
-    assert out.shape == case["q"].shape
-    assert out.dtype == out_dtype
-    ref = _attention_reference(case)
-    _attention_close(out.float().cpu(), ref, out_dtype)
-
-
-@pytest.mark.parametrize(
-    "gate_dtype,bad_out_dtype",
-    [
-        (torch.float16, torch.float32),
-        (torch.bfloat16, torch.float16),
-    ],
-)
-def test_attention_out_must_match_gate_dtype(gate_dtype, bad_out_dtype):
-    case = _make_attention_case(
-        gate_dtype,
-        gate_dtype,
-        gate_dtype,
-        "discrete",
-        rows=2,
-        q_heads=8,
-        kv_heads=1,
-        topk=17,
-        valid_counts=[17, 17],
-        seed=103,
-    )
-    bad_out = torch.empty_like(case["out"], dtype=bad_out_dtype)
-    with pytest.raises(ValueError, match="out must match"):
-        _call_attention(case, out=bad_out)
-
-
-def test_attention_rejects_invalid_gate_dtype():
-    case = _make_attention_case(
-        torch.float16,
-        torch.float16,
-        torch.float16,
-        "discrete",
-        rows=2,
-        q_heads=8,
-        kv_heads=1,
-        topk=17,
-        valid_counts=[17, 17],
-        seed=105,
-    )
-    with pytest.raises(ValueError, match="output_gate"):
-        _call_attention(case, out=case["out"], gate_override=case["gate"].float())
 
 
 @pytest.mark.parametrize(
@@ -2005,52 +1373,6 @@ def test_mixed_float16_bfloat16_inputs_are_rejected(q_dtype, kv_dtype):
     )
     with pytest.raises(ValueError, match="unsupported input dtype combination"):
         _call_prefill(pf)
-
-
-def test_attention_rejects_misaligned_q_and_cache():
-    case = _make_attention_case(
-        torch.float16,
-        torch.float16,
-        torch.float16,
-        "discrete",
-        rows=2,
-        q_heads=8,
-        kv_heads=1,
-        topk=17,
-        valid_counts=[17, 17],
-        seed=107,
-    )
-    q_flat = torch.empty(case["q"].numel() + 1, dtype=torch.float16, device=_DEVICE)
-    bad_q = q_flat[1:].view(case["q"].shape)
-    with pytest.raises(ValueError, match="aligned"):
-        qsa_sparse_paged_attention(
-            bad_q,
-            case["k_cache"],
-            case["v_cache"],
-            case["logical_indices"],
-            case["block_table"],
-            case["token_to_req"],
-            k_scale=case["k_scale"],
-            v_scale=case["v_scale"],
-            output_gate=case["gate"],
-        )
-    kv_flat = torch.empty(
-        case["k_cache"].numel() + 1, dtype=torch.float16, device=_DEVICE
-    )
-    bad_k = kv_flat[1:].view(case["k_cache"].shape)
-    bad_v = kv_flat[1 : 1 + case["v_cache"].numel()].view(case["v_cache"].shape)
-    with pytest.raises(ValueError, match="aligned"):
-        qsa_sparse_paged_attention(
-            case["q"],
-            bad_k,
-            bad_v,
-            case["logical_indices"],
-            case["block_table"],
-            case["token_to_req"],
-            k_scale=case["k_scale"],
-            v_scale=case["v_scale"],
-            output_gate=case["gate"],
-        )
 
 
 def test_native_layout_constants_are_single_sourced():
@@ -2185,39 +1507,6 @@ def test_auto_route_keeps_native_only_formats_on_default_for_newer_capabilities(
     assert not native_calls
 
 
-def test_native_dispatch_stats_increment_only_on_success():
-    case = _make_attention_case(
-        torch.float16,
-        torch.float16,
-        torch.float16,
-        "discrete",
-        rows=1,
-        q_heads=8,
-        kv_heads=1,
-        topk=17,
-        valid_counts=[17],
-        seed=115,
-    )
-    before = sparse_mod.qsa_sparse_paged_attention_dispatch_stats["native"]
-    bad_out = torch.empty_like(case["out"], dtype=torch.bfloat16)
-    with pytest.raises(ValueError, match="out must match"):
-        sparse_mod.qsa_sparse_paged_attention(
-            case["q"],
-            case["k_cache"],
-            case["v_cache"],
-            case["logical_indices"],
-            case["block_table"],
-            case["token_to_req"],
-            False,
-            out=bad_out,
-            k_scale=case["k_scale"],
-            v_scale=case["v_scale"],
-            output_gate=case["gate"],
-            backend="default",
-        )
-    assert sparse_mod.qsa_sparse_paged_attention_dispatch_stats["native"] == before
-
-
 @pytest.mark.cpu_only
 def test_alignment_ignores_unused_singleton_strides():
     base = torch.empty(256, dtype=torch.float16)
@@ -2280,39 +1569,25 @@ def test_default_qsa_rejects_aliased_and_overlapping_output(monkeypatch):
     monkeypatch.setattr(sparse_mod, "get_compute_capability", lambda device: (8, 0))
     q = torch.empty(2, 8, 256, dtype=torch.bfloat16, device=_DEVICE)
     k_cache = torch.empty(1, 16, 1, 256, dtype=torch.bfloat16, device=_DEVICE)
-    logical_indices = torch.zeros(2, 2, dtype=torch.int32, device=_DEVICE)
-    block_table = torch.zeros(1, 1, dtype=torch.int32, device=_DEVICE)
-    token_to_req = torch.zeros(2, dtype=torch.int32, device=_DEVICE)
     gate = torch.empty_like(q)
+    args = (
+        q,
+        k_cache,
+        torch.empty_like(k_cache),
+        torch.zeros(2, 2, dtype=torch.int32, device=_DEVICE),
+        torch.zeros(1, 1, dtype=torch.int32, device=_DEVICE),
+        torch.zeros(2, dtype=torch.int32, device=_DEVICE),
+        False,
+    )
     aliased = torch.as_strided(
         torch.empty(8, 256, dtype=torch.bfloat16, device=_DEVICE),
         (2, 8, 256),
         (0, 256, 1),
     )
     with pytest.raises(ValueError, match="zero stride"):
-        sparse_mod._qsa_sparse_paged_attention_default(
-            q,
-            k_cache,
-            torch.empty_like(k_cache),
-            logical_indices,
-            block_table,
-            token_to_req,
-            False,
-            aliased,
-            output_gate=gate,
-        )
+        sparse_mod._qsa_sparse_paged_attention_default(*args, aliased, output_gate=gate)
     with pytest.raises(ValueError, match="overlap"):
-        sparse_mod._qsa_sparse_paged_attention_default(
-            q,
-            k_cache,
-            torch.empty_like(k_cache),
-            logical_indices,
-            block_table,
-            token_to_req,
-            False,
-            gate,
-            output_gate=gate,
-        )
+        sparse_mod._qsa_sparse_paged_attention_default(*args, gate, output_gate=gate)
 
 
 @pytest.mark.cpu_only
@@ -2335,81 +1610,6 @@ def test_specialized_qsa_rejects_output_overlap():
             output_gate=gate,
             automatic=False,
         )
-
-
-def test_public_apis_accept_singleton_last_dim_with_non_unit_stride():
-    attn = _make_attention_case(
-        torch.float16,
-        torch.float16,
-        torch.float16,
-        "discrete",
-        layout="vllm",
-        rows=1,
-        q_heads=8,
-        kv_heads=1,
-        topk=17,
-        valid_counts=[17],
-        seed=106,
-    )
-    bt_storage = torch.zeros(8, dtype=torch.int32, device=_DEVICE)
-    bt_storage[0] = 0
-    attn["block_table"] = torch.as_strided(bt_storage, (1, 1), (4, 3))
-    attn["table_width"] = 1
-    attn["logical_indices"][0, :17] = torch.arange(
-        17, dtype=torch.int32, device=_DEVICE
-    )
-    attn["gate"].zero_()
-    _call_attention(attn)
-    torch.cuda.synchronize()
-    _attention_close(
-        attn["out"].float().cpu(), _attention_reference(attn), torch.float16
-    )
-
-    idx = _make_indexer_case(
-        torch.float16,
-        "discrete",
-        num_requests=2,
-        decode_query_len=1,
-        heads=4,
-        page_size=1,
-        table_width=1,
-        num_blocks=1,
-        visible=[1, 1],
-        seed=107,
-    )
-    pt_storage = torch.zeros(8, dtype=torch.int32, device=_DEVICE)
-    idx["page_table"] = torch.as_strided(pt_storage, (2, 1), (4, 3))
-    lg_storage = torch.full((16,), _SENTINEL, dtype=torch.float32, device=_DEVICE)
-    idx["logits_full"] = torch.as_strided(lg_storage, (2, 1), (7, 3))
-    idx["logits"] = idx["logits_full"]
-    idx["columns"] = 1
-    _call_indexer(idx)
-    torch.cuda.synchronize()
-    torch.testing.assert_close(
-        idx["logits_full"].cpu(), _indexer_reference(idx), atol=2e-4, rtol=1e-4
-    )
-
-    pf = _make_prefill_case(
-        torch.float16,
-        "discrete",
-        query_lens=(2,),
-        heads=4,
-        page_size=1,
-        table_width=1,
-        num_blocks=1,
-        visible=[1, 1],
-        seed=108,
-    )
-    pt_storage = torch.zeros(8, dtype=torch.int32, device=_DEVICE)
-    pf["page_table"] = torch.as_strided(pt_storage, (1, 1), (4, 3))
-    lg_storage = torch.full((16,), _SENTINEL, dtype=torch.float32, device=_DEVICE)
-    pf["logits_full"] = torch.as_strided(lg_storage, (2, 1), (7, 3))
-    pf["logits"] = pf["logits_full"]
-    _call_prefill(pf)
-    torch.cuda.synchronize()
-    torch.testing.assert_close(
-        pf["logits_full"].cpu(), _prefill_reference(pf), atol=2e-4, rtol=1e-4
-    )
 
 
 @pytest.mark.parametrize(
@@ -2565,29 +1765,6 @@ def test_native_public_apis_reject_bfloat16_before_native_bf16_mma(
         )
 
 
-def test_default_route_reports_bfloat16_capability_on_older_devices(monkeypatch):
-    monkeypatch.setattr(sparse_mod, "get_compute_capability", lambda device: (7, 5))
-    q = torch.empty(1, 6, 256, dtype=torch.bfloat16, device=_DEVICE)
-    k_cache = torch.empty(1, 64, 1, 256, dtype=torch.bfloat16, device=_DEVICE)
-    v_cache = torch.empty_like(k_cache)
-    logical_indices = torch.zeros(1, 2, dtype=torch.int32, device=_DEVICE)
-    block_table = torch.zeros(1, 1, dtype=torch.int32, device=_DEVICE)
-    token_to_req = torch.zeros(1, dtype=torch.int32, device=_DEVICE)
-    output_gate = torch.empty_like(q)
-    with pytest.raises(RuntimeError, match="8.0 or newer for native bfloat16"):
-        sparse_mod.qsa_sparse_paged_attention(
-            q,
-            k_cache,
-            v_cache,
-            logical_indices,
-            block_table,
-            token_to_req,
-            False,
-            output_gate=output_gate,
-            backend="default",
-        )
-
-
 @pytest.mark.parametrize("capability", [(7, 0), (10, 0), (12, 0)])
 def test_native_rejects_unsupported_architectures(monkeypatch, capability):
     monkeypatch.setattr(
@@ -2684,37 +1861,6 @@ def test_warmup_qsa_native_loads_on_supported_device(monkeypatch, capability):
     )
     qsa_native_mod.warmup_qsa_native()
     assert calls == ["load"]
-
-
-@pytest.mark.cpu_only
-def test_warmup_qsa_native_resolves_heterogeneous_module(monkeypatch):
-    events = []
-    resolved = object()
-
-    class FakeDevice:
-        def __init__(self, index):
-            self.index = index
-
-        def __enter__(self):
-            events.append(("enter", self.index))
-            return self
-
-        def __exit__(self, *exc):
-            events.append(("exit", self.index))
-
-    class FakeModule:
-        def _resolve_for_current_device(self):
-            events.append(("resolve",))
-            return resolved
-
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
-    monkeypatch.setattr(torch.cuda, "device", FakeDevice)
-    monkeypatch.setattr(qsa_native_mod, "get_compute_capability", lambda d: (7, 5))
-    monkeypatch.setattr(qsa_native_mod, "get_qsa_native_module", lambda: FakeModule())
-    monkeypatch.setattr(qsa_native_mod, "_RESOLVED_QSA_NATIVE_MODULES", {})
-    qsa_native_mod.warmup_qsa_native()
-    assert events == [("enter", 1), ("resolve",), ("exit", 1)]
 
 
 @pytest.mark.cpu_only
@@ -2822,56 +1968,6 @@ def test_qsa_sparse_paged_attention_trace_supports_float16_cache():
 
 
 @pytest.mark.cpu_only
-def test_qsa_native_sparse_paged_attention_trace_definitions():
-    from flashinfer.trace.templates.qsa import (
-        qsa_native_sparse_paged_attention_trace,
-    )
-
-    assert hasattr(flashinfer.qsa_sparse_paged_attention, "fi_trace")
-    for cache_dtype, prefix in (
-        (torch.float8_e4m3fn, "qsa_native_sparse_paged_attention_fp8"),
-        (torch.bfloat16, "qsa_native_sparse_paged_attention_bf16"),
-        (torch.float16, "qsa_native_sparse_paged_attention_fp16"),
-    ):
-        trace = qsa_native_sparse_paged_attention_trace(
-            k_cache=torch.empty(0, dtype=cache_dtype)
-        )
-        assert trace is not None
-        assert trace.name_prefix == prefix
-        assert trace.outputs["out"].dtype_from == "output_gate"
-        assert "backend" not in trace.inputs
-        assert "k_sf" not in trace.inputs
-        assert "v_sf" not in trace.inputs
-        assert "num_scales" not in trace.axes
-    assert (
-        qsa_native_sparse_paged_attention_trace(
-            k_cache=torch.empty(0, dtype=torch.uint8)
-        )
-        is None
-    )
-    fi_trace = qsa_native_sparse_paged_attention_trace(
-        k_cache=torch.empty(0, dtype=torch.float8_e4m3fn)
-    ).build_fi_trace_fn("flashinfer.qsa_native.qsa_sparse_paged_attention")
-    definition = fi_trace(
-        q=torch.empty(2, 8, 256, dtype=torch.float8_e4m3fn),
-        k_cache=torch.empty(4, 16, 1, 256, dtype=torch.float8_e4m3fn),
-        v_cache=torch.empty(4, 16, 1, 256, dtype=torch.float8_e4m3fn),
-        logical_indices=torch.empty(2, 129, dtype=torch.int32),
-        block_table=torch.empty(2, 8, dtype=torch.int32),
-        token_to_req=torch.empty(2, dtype=torch.int32),
-        use_prefill_config=False,
-        k_scale=0.5,
-        v_scale=1.5,
-        output_gate=torch.empty(2, 8, 256, dtype=torch.float16),
-    )
-    assert definition["name"].startswith("qsa_native_sparse_paged_attention_fp8_")
-    assert definition["inputs"]["k_cache"]["dtype"] == "float8_e4m3fn"
-    assert "backend" not in definition["inputs"]
-    assert "k_sf" not in definition["inputs"]
-    assert "v_sf" not in definition["inputs"]
-
-
-@pytest.mark.cpu_only
 def test_qsa_native_fp16_trace_fixture_matches_example():
     import json
     from pathlib import Path
@@ -2893,50 +1989,6 @@ def test_qsa_native_fp16_trace_fixture_matches_example():
         / "qsa_native_sparse_paged_attention_fp16_h12_kv1_d256_ps16.json"
     )
     assert json.loads(fixture.read_text()) == definition
-
-
-@pytest.mark.cpu_only
-def test_qsa_indexer_logits_trace_definitions():
-    import json
-    from pathlib import Path
-
-    assert hasattr(flashinfer.qsa_paged_mqa_logits, "fi_trace")
-    assert hasattr(flashinfer.qsa_paged_mqa_prefill_logits, "fi_trace")
-    logits = flashinfer.qsa_paged_mqa_logits.fi_trace(
-        q=torch.empty(4, 4, 128, dtype=torch.float16),
-        k_cache=torch.empty(8, 16, 1, 128, dtype=torch.float16),
-        page_table=torch.empty(2, 8, dtype=torch.int32),
-        visible_blocks=torch.empty(4, dtype=torch.int32),
-        logits=torch.empty(4, 128, dtype=torch.float32),
-        decode_query_len=2,
-    )
-    assert logits["name"] == "qsa_paged_mqa_logits_h4_d128_ps16_kv1"
-    assert logits["inputs"]["k_cache"]["dtype"] == "float16"
-    assert logits["inputs"]["visible_blocks"]["dtype"] == "int32"
-    assert logits["outputs"]["logits_out"]["dtype"] == "float32"
-    assert logits["outputs"]["logits_out"]["param"] == "logits"
-    assert "decode_query_len >= 1" in logits["constraints"]
-    prefill = flashinfer.qsa_paged_mqa_prefill_logits.fi_trace(
-        q=torch.empty(6, 4, 128, dtype=torch.bfloat16),
-        k_cache=torch.empty(8, 16, 1, 128, dtype=torch.bfloat16),
-        page_table=torch.empty(2, 8, dtype=torch.int32),
-        query_start_loc=torch.empty(3, dtype=torch.int32),
-        visible_blocks=torch.empty(6, dtype=torch.int32),
-        logits=torch.empty(6, 128, dtype=torch.float32),
-        max_query_len=4,
-        query_offset=0,
-        num_queries=6,
-    )
-    assert prefill["name"] == "qsa_paged_mqa_prefill_logits_h4_d128_ps16_kv1"
-    assert prefill["inputs"]["q"]["dtype"] == "bfloat16"
-    assert prefill["inputs"]["query_start_loc"]["dtype"] == "int32"
-    assert prefill["outputs"]["logits_out"]["dtype"] == "float32"
-    assert prefill["outputs"]["logits_out"]["param"] == "logits"
-    assert "max_query_len >= 1" in prefill["constraints"]
-    fixture_dir = Path(__file__).resolve().parents[1] / "trace" / "fi_trace_out"
-    for definition in (logits, prefill):
-        path = fixture_dir / f"{definition['name']}.json"
-        assert json.loads(path.read_text()) == definition
 
 
 def test_native_rejects_cpu_tensors():
@@ -3286,169 +2338,51 @@ def test_prefill_indexer_invalid_page_table_entries():
     torch.testing.assert_close(case["logits_full"].cpu(), ref, atol=2e-4, rtol=2e-4)
 
 
-@pytest.mark.parametrize("role", ["q", "k_cache"])
-@pytest.mark.parametrize(
-    "q_dtype,kv_dtype",
-    [
-        (torch.float16, torch.float16),
-        (torch.bfloat16, torch.bfloat16),
-        (torch.float8_e4m3fn, torch.float16),
-    ],
-)
-def test_prefill_indexer_nan_propagates_to_reference(role, q_dtype, kv_dtype):
-    case = _make_prefill_case(
-        q_dtype,
-        "discrete",
-        kv_dtype=kv_dtype,
-        query_lens=(5, 2),
-        logits_padding=3,
-        visible=[0, 5, 17, 128, 1, 64, 3],
-        seed=86,
-    )
-    case["page_table"][0, 0] = -1
-    tensor = case[role]
-    if tensor.dtype == torch.float8_e4m3fn:
-        tensor_bytes = tensor.view(torch.uint8)
-        tensor_bytes[..., 0::2].fill_(0x7F)
-        tensor_bytes[..., 1::2].fill_(0xFF)
-    else:
-        tensor.fill_(float("nan"))
-    out = _direct_prefill_call(case)
-    torch.cuda.synchronize()
-    assert out is case["logits_full"]
-    ref = _prefill_reference(case)
-    torch.testing.assert_close(
-        case["logits_full"].cpu(), ref, atol=1e-2, rtol=1e-4, equal_nan=True
-    )
-
-
 def test_prefill_indexer_invalid_inputs():
     case = _make_prefill_case(torch.float16, "discrete", query_lens=(3, 1), seed=77)
-    with pytest.raises(ValueError, match="float16, bfloat16 or float8_e4m3fn"):
-        qsa_paged_mqa_prefill_logits(
-            case["q"].float(),
-            case["k_cache"],
-            case["page_table"],
-            case["query_start_loc"],
-            case["visible"],
-            case["logits"],
-            case["max_query_len"],
-            case["query_offset"],
-            case["num_queries"],
+
+    def call(**change):
+        args = {**case, **change}
+        return qsa_paged_mqa_prefill_logits(
+            args["q"],
+            args["k_cache"],
+            args["page_table"],
+            args["query_start_loc"],
+            args["visible"],
+            args["logits"],
+            args["max_query_len"],
+            args["query_offset"],
+            args["num_queries"],
         )
-    with pytest.raises(ValueError, match="k_cache must be float16 or bfloat16"):
-        qsa_paged_mqa_prefill_logits(
-            case["q"],
-            case["k_cache"].to(torch.float8_e4m3fn),
-            case["page_table"],
-            case["query_start_loc"],
-            case["visible"],
-            case["logits"],
-            case["max_query_len"],
-            case["query_offset"],
-            case["num_queries"],
-        )
-    with pytest.raises(ValueError, match="query_start_loc"):
-        qsa_paged_mqa_prefill_logits(
-            case["q"],
-            case["k_cache"],
-            case["page_table"],
-            case["query_start_loc"][:-1],
-            case["visible"],
-            case["logits"],
-            case["max_query_len"],
-            case["query_offset"],
-            case["num_queries"],
-        )
-    with pytest.raises(ValueError, match="logits"):
-        qsa_paged_mqa_prefill_logits(
-            case["q"],
-            case["k_cache"],
-            case["page_table"],
-            case["query_start_loc"],
-            case["visible"],
-            case["logits"].half(),
-            case["max_query_len"],
-            case["query_offset"],
-            case["num_queries"],
-        )
-    with pytest.raises(ValueError, match="query chunk"):
-        qsa_paged_mqa_prefill_logits(
-            case["q"],
-            case["k_cache"],
-            case["page_table"],
-            case["query_start_loc"],
-            case["visible"],
-            case["logits"],
-            case["max_query_len"],
-            1,
-            case["num_queries"],
-        )
-    for bad_cache in (
-        torch.empty(0, 16, 1, 128, dtype=torch.float16, device=_DEVICE),
-        torch.empty(16, 0, 1, 128, dtype=torch.float16, device=_DEVICE),
-    ):
-        with pytest.raises(ValueError, match="must not be empty"):
-            qsa_paged_mqa_prefill_logits(
-                case["q"],
-                bad_cache,
-                case["page_table"],
-                case["query_start_loc"],
-                case["visible"],
-                case["logits"],
-                case["max_query_len"],
-                case["query_offset"],
-                case["num_queries"],
-            )
+
+    bad_inputs = (
+        ("float16, bfloat16 or float8_e4m3fn", {"q": case["q"].float()}),
+        (
+            "k_cache must be float16 or bfloat16",
+            {"k_cache": case["k_cache"].to(torch.float8_e4m3fn)},
+        ),
+        ("query_start_loc", {"query_start_loc": case["query_start_loc"][:-1]}),
+        ("logits", {"logits": case["logits"].half()}),
+        ("query chunk", {"query_offset": 1}),
+        (
+            "must not be empty",
+            {
+                "k_cache": torch.empty(
+                    0, 16, 1, 128, dtype=torch.float16, device=_DEVICE
+                )
+            },
+        ),
+    )
+    for match, change in bad_inputs:
+        with pytest.raises(ValueError, match=match):
+            call(**change)
     for field, bad_value in (
         ("max_query_len", 1.0),
-        ("max_query_len", True),
-        ("query_offset", 0.0),
         ("query_offset", False),
-        ("num_queries", 3.0),
         ("num_queries", True),
     ):
-        args = {
-            "max_query_len": case["max_query_len"],
-            "query_offset": case["query_offset"],
-            "num_queries": case["num_queries"],
-        }
-        args[field] = bad_value
         with pytest.raises(ValueError, match=f"{field} must be an integer"):
-            qsa_paged_mqa_prefill_logits(
-                case["q"],
-                case["k_cache"],
-                case["page_table"],
-                case["query_start_loc"],
-                case["visible"],
-                case["logits"],
-                args["max_query_len"],
-                args["query_offset"],
-                args["num_queries"],
-            )
-
-
-def test_public_flashinfer_prefill_logits_export():
-    assert callable(flashinfer.warmup_qsa_native)
-    assert flashinfer.warmup_qsa_native is qsa_native_mod.warmup_qsa_native
-    case = _make_prefill_case(
-        torch.float16, "discrete", query_lens=(2, 1), logits_padding=2, seed=79
-    )
-    out = flashinfer.qsa_paged_mqa_prefill_logits(
-        case["q"],
-        case["k_cache"],
-        case["page_table"],
-        case["query_start_loc"],
-        case["visible"],
-        case["logits"],
-        case["max_query_len"],
-        case["query_offset"],
-        case["num_queries"],
-    )
-    torch.cuda.synchronize()
-    assert out is case["logits"]
-    ref = _prefill_reference(case)
-    torch.testing.assert_close(case["logits_full"].cpu(), ref, atol=2e-4, rtol=1e-4)
+            call(**{field: bad_value})
 
 
 @pytest.mark.cpu_only

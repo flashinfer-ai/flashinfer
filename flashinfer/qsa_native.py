@@ -125,6 +125,13 @@ def _check(condition: bool, message: str) -> None:
         raise ValueError(message)
 
 
+def _check_int32_range(*values: int) -> None:
+    _check(
+        max(values) <= _INT32_MAX,
+        "QSA dimensions exceed the int32 kernel range",
+    )
+
+
 def _check_compatible_input_dtypes(
     tensors: tuple[torch.Tensor, ...], op_name: str
 ) -> None:
@@ -388,19 +395,14 @@ def _check_indexer_common(
         and visible_blocks.is_contiguous(),
         "visible_blocks must be contiguous int32 [num_rows]",
     )
-    columns = page_table.shape[1] * page_size
-    _check(
-        max(
-            num_rows,
-            num_heads,
-            num_blocks,
-            page_size,
-            page_table.shape[0],
-            page_table.shape[1],
-            columns,
-        )
-        <= _INT32_MAX,
-        "indexer dimensions exceed the int32 kernel range",
+    _check_int32_range(
+        num_rows,
+        num_heads,
+        num_blocks,
+        page_size,
+        page_table.shape[0],
+        page_table.shape[1],
+        page_table.shape[1] * page_size,
     )
     return num_rows, num_heads, page_size, page_table.shape[0]
 
@@ -589,19 +591,15 @@ def qsa_sparse_paged_attention(
         and token_to_req.is_contiguous(),
         "token_to_req must be contiguous int32 [rows]",
     )
-    _check(
-        max(
-            num_rows,
-            num_qo_heads,
-            num_kv_heads,
-            num_blocks,
-            page_size,
-            block_table.shape[0],
-            block_table.shape[1],
-            logical_indices.shape[1] - 1,
-        )
-        <= _INT32_MAX,
-        "QSA attention dimensions exceed the int32 kernel range",
+    _check_int32_range(
+        num_rows,
+        num_qo_heads,
+        num_kv_heads,
+        num_blocks,
+        page_size,
+        block_table.shape[0],
+        block_table.shape[1],
+        logical_indices.shape[1] - 1,
     )
     if k_cache.dtype in (torch.float16, torch.bfloat16):
         k_scale = v_scale = 1.0

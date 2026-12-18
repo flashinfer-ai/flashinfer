@@ -287,7 +287,9 @@ void QsaNativePagedMqaLogitsRun(TensorView q, TensorView k_cache, TensorView pag
   LogitsParams p{};
   fill_indexer_params(p, q, k_cache, page_table, visible, logits);
   p.decode_query_len = static_cast<int>(decode_query_len);
-  p.num_tiles = (p.columns + qsa_native::kIndexerTileCols - 1) / qsa_native::kIndexerTileCols;
+  p.num_tiles =
+      static_cast<int>((static_cast<int64_t>(p.columns) + qsa_native::kIndexerTileCols - 1) /
+                       qsa_native::kIndexerTileCols);
 
   ffi::CUDADeviceGuard device_guard(q.device().device_id);
   const cudaError_t status = qsa_native::LaunchPagedMqaLogits(
