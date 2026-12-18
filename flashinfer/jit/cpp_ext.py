@@ -75,11 +75,22 @@ def _cuda_lib_dirs(cuda_home: str) -> List[str]:
     return existing or ["lib64"]
 
 
+_SAFE_LIB_STEM_RE = re.compile(r"^[A-Za-z0-9_.+-]+$")
+_VERSIONED_SO_SUFFIX_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)*$")
 _NINJA_CUDA_HOME_RE = re.compile(r"\$\$|\$ |\$\{cuda_home\}|\$cuda_home\b")
 
 
-def _extract_library_search_dirs(ldflags: List[str], cuda_home: str) -> List[Path]:
-    """Extract effective ``-L`` library search directories from Linux linker flags."""
+def _extract_library_search_dirs(
+    ldflags: List[str],
+    cuda_home: str,
+    link_workdir: Optional[Path] = None,
+) -> List[Path]:
+    """Extract effective ``-L`` library search directories from Linux linker flags.
+
+    Relative ``-L`` entries are resolved against ``link_workdir`` (the working
+    directory where Ninja runs the link step) rather than the Python process's
+    current working directory.
+    """
 
     def _expand_ninja_vars(raw: str) -> str:
         def _replace(match: re.Match[str]) -> str:
@@ -94,8 +105,14 @@ def _extract_library_search_dirs(ldflags: List[str], cuda_home: str) -> List[Pat
 
     def _add_dir(raw: str) -> None:
         cleaned = raw.lstrip()
-        if cleaned:
-            dirs.append(Path(_expand_ninja_vars(cleaned)))
+        if not cleaned:
+            return
+        path = Path(_expand_ninja_vars(cleaned))
+        if not path.is_absolute():
+            if link_workdir is None:
+                return
+            path = link_workdir / path
+        dirs.append(path)
 
     dirs: List[Path] = []
     i = 0
@@ -159,6 +176,9 @@ def _resolve_cuda_shared_lib_flag(
     link by exact filename via ``-l:<soname>`` if a versioned shared library is
     present under ``cuda_home``.
     """
+    if not _SAFE_LIB_STEM_RE.fullmatch(stem):
+        return f"-l{stem}"
+
     cuda_dirs = [Path(cuda_home) / name for name in libdirs]
     effective_dirs = list(dict.fromkeys([*cuda_dirs, *(search_dirs or ())]))
     for search_dir in effective_dirs:
@@ -167,9 +187,16 @@ def _resolve_cuda_shared_lib_flag(
         ).is_file():
             return f"-l{stem}"
 
+    prefix = f"lib{stem}.so."
     candidates: List[Path] = []
     for lib_dir in cuda_dirs:
-        candidates.extend(p for p in lib_dir.glob(f"lib{stem}.so.*") if p.is_file())
+        for path in lib_dir.glob(f"{prefix}*"):
+            if (
+                path.is_file()
+                and path.name.startswith(prefix)
+                and _VERSIONED_SO_SUFFIX_RE.fullmatch(path.name.removeprefix(prefix))
+            ):
+                candidates.append(path)
     if not candidates:
         return f"-l{stem}"
     chosen = min(candidates, key=lambda p: (len(p.name), p.name))
@@ -177,9 +204,14 @@ def _resolve_cuda_shared_lib_flag(
 
 
 def _resolve_linux_ldflags(
-    ldflags: List[str], cuda_home: str, libdirs: List[str]
+    ldflags: List[str],
+    cuda_home: str,
+    libdirs: List[str],
+    link_workdir: Optional[Path] = None,
 ) -> List[str]:
-    search_dirs = _extract_library_search_dirs(ldflags, cuda_home)
+    search_dirs = _extract_library_search_dirs(
+        ldflags, cuda_home, link_workdir=link_workdir
+    )
     resolved_ldflags: List[str] = []
     i = 0
     while i < len(ldflags):
@@ -644,8 +676,11 @@ def generate_ninja_build_for_op(
         else:
             ldflags += extra_ldflags
 
+    output_dir = jit_env.FLASHINFER_JIT_DIR / name
     if not is_windows:
-        ldflags = _resolve_linux_ldflags(ldflags, cuda_home, libdirs)
+        ldflags = _resolve_linux_ldflags(
+            ldflags, cuda_home, libdirs, link_workdir=output_dir
+        )
 
     cxx = os.environ.get("CXX", "c++")
     nvcc = os.environ.get("FLASHINFER_NVCC", "$cuda_home/bin/nvcc")
@@ -654,7 +689,6 @@ def generate_ninja_build_for_op(
     # Compiler launchers (e.g., sccache, ccache) — empty string when unset
     cxx_launcher = os.environ.get("FLASHINFER_CXX_LAUNCHER", "")
     nvcc_launcher = os.environ.get("FLASHINFER_NVCC_LAUNCHER", "")
-    output_dir = jit_env.FLASHINFER_JIT_DIR / name
 
     if is_windows:
         link_rsp = str((output_dir / "link.rsp").resolve()).replace(":\\", "$:\\")

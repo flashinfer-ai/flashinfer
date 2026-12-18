@@ -336,3 +336,70 @@ def test_stubs_unversioned_lib_preserved_over_versioned_lib_in_cuda_dir(
     ldflags = _extract_ldflags(ninja_text)
     assert "-lcuda" in ldflags
     assert "-l:libcuda.so.1" not in ldflags
+
+
+def test_relative_search_path_resolves_against_link_workdir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cuda_home = tmp_path / "cuda"
+    lib_dir = cuda_home / "lib"
+    lib_dir.mkdir(parents=True)
+    (lib_dir / "libnvrtc.so.13").touch()
+
+    jit_root = tmp_path / "jit_cache"
+    monkeypatch.setattr(cpp_ext.jit_env, "FLASHINFER_JIT_DIR", jit_root)
+
+    # A relative -L path existing only in Python CWD is not visible when Ninja
+    # runs in the module build directory, so fallback to versioned soname must
+    # still happen.
+    cwd_dir = tmp_path / "python_cwd"
+    (cwd_dir / "rel_libs").mkdir(parents=True)
+    (cwd_dir / "rel_libs" / "libnvrtc.so").touch()
+    monkeypatch.chdir(cwd_dir)
+
+    ninja_cwd_only = _generate_linux_ninja(
+        monkeypatch, cuda_home, extra_ldflags=["-Lrel_libs", "-lnvrtc"]
+    )
+    ldflags_cwd_only = _extract_ldflags(ninja_cwd_only)
+    assert "-l:libnvrtc.so.13" in ldflags_cwd_only
+    assert "-lnvrtc" not in ldflags_cwd_only
+
+    # When the relative -L path exists under the module link working directory,
+    # preserve the original -lnvrtc flag.
+    link_rel = jit_root / "test_op" / "rel_libs"
+    link_rel.mkdir(parents=True)
+    (link_rel / "libnvrtc.so").touch()
+
+    ninja_link_dir = _generate_linux_ninja(
+        monkeypatch, cuda_home, extra_ldflags=["-Lrel_libs", "-lnvrtc"]
+    )
+    ldflags_link_dir = _extract_ldflags(ninja_link_dir)
+    assert "-lnvrtc" in ldflags_link_dir
+    assert "-l:libnvrtc.so.13" not in ldflags_link_dir
+
+
+def test_non_numeric_and_unsafe_versioned_soname_entries_are_ignored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cuda_home = tmp_path / "cuda"
+    lib_dir = cuda_home / "lib"
+    lib_dir.mkdir(parents=True)
+    (lib_dir / "libnvrtc.so.a").touch()
+    (lib_dir / "libnvrtc.so.bak").touch()
+    (lib_dir / "libnvrtc.so.13;echo").touch()
+    (lib_dir / "libnvrtc.so.$var").touch()
+
+    ninja_no_valid = _generate_linux_ninja(
+        monkeypatch, cuda_home, extra_ldflags=["-lnvrtc"]
+    )
+    ldflags_no_valid = _extract_ldflags(ninja_no_valid)
+    assert "-lnvrtc" in ldflags_no_valid
+    assert not any(flag.startswith("-l:libnvrtc.so.") for flag in ldflags_no_valid)
+
+    (lib_dir / "libnvrtc.so.13").touch()
+    ninja_with_valid = _generate_linux_ninja(
+        monkeypatch, cuda_home, extra_ldflags=["-lnvrtc"]
+    )
+    ldflags_with_valid = _extract_ldflags(ninja_with_valid)
+    assert "-l:libnvrtc.so.13" in ldflags_with_valid
+    assert "-lnvrtc" not in ldflags_with_valid
