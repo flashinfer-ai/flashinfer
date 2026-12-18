@@ -92,6 +92,7 @@ def _bf16_persistent_reference_check(routing, **overrides):
 
     kwargs = _bf16_persistent_kwargs(routing, **overrides)
     kwargs.setdefault("repeat_launches", 3)
+    kwargs.setdefault("output_guard_elements", 256)
     return reference_check(**kwargs)
 
 
@@ -210,6 +211,7 @@ def test_mxfp4_locality_side1_scale_and_quantized_output(
         top_k=1,
         routing="uniform",
         repeat_launches=2,
+        output_guard_elements=256,
         problem_n=128,
         problem_k=256,
         batch_mode=int(BatchMode.BATCH_N),
