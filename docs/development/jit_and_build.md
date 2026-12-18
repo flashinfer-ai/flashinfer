@@ -129,6 +129,13 @@ only: the speculative-decoding verify forms for a contiguous state pool, per
 B = 1..256. On that path the runtime compiles from fake tensors through
 `_mtp_kernel_spec_args`, the closure the export uses; the strided 4-D pool,
 per-token scatter and ReplaySSM paths keep compiling from the live tensors.
+The Blackwell chunked GDN prefill (`gdn_kernels/gdn_prefill_aot.py`) ships
+sm100a, sm103a, sm107a and sm110a: vLLM's warmup and serving forms (indexed
+state pool with and without write rows and checkpoints, plus the packed fp32
+call) per (key heads, value heads) of the listed models and TP sizes. Its SM
+count is a launch argument, and every call compiles from fake tensors through
+`_prefill_spec_args`, the closure the export uses. The context-parallel route
+(`gdn_delta_rule_dsl_*`) is not shipped yet.
 
 ### Source-key coverage
 
