@@ -1185,67 +1185,45 @@ class Sm90SwapABSwigluMxfp4Fp8Fc12Kernel(
     def fc2_row_store_blocker(self) -> Optional[str]:
         """Why this mega kernel keeps its FC2 token-back stores, or ``None``.
 
-        An allow-list. The row store borrows the math warpgroup's FC1 store
-        stage, so a layout is admitted only where that stage is known to be
-        idle and large enough during FC2 tasks, and only with the option
-        values it was verified with. On the K128 tiles the FC1 store server
-        drains the stage and the epilogue waits for it. On the K256 N80 tile
-        the producer warps are folded, so there is no server: the stage is
-        read only by the TMA store that ends an FC1 task, and the issuing
-        lane waits for that read before the task boundary barrier.
+        Checks the true hardware invariants for staging FC2 rows through
+        shared memory: SwiGLU M256 non-pingpong single-node combine where one
+        8- or 16-token pass fits either the idle FC1 store stage or a zero-
+        stage-loss dedicated 2048 B/WG SMEM buffer.
         """
+        if not self.enable_token_comm:
+            return "standalone FC12 (no token_comm)"
         if self.fp8_scale_mode != "mxfp4_hybrid":
             return "fp8_scale_mode other than mxfp4_hybrid"
-        if not self.has_in_kernel_dispatch_warps:
-            return "push dispatch"
         if getattr(self, "fc1_activation", "swiglu") != "swiglu":
             return "non-gated FC1 (wider FC1 store stage, not verified)"
+        if getattr(self, "enable_nccl_gin", False):
+            return "internode NCCL GIN"
+        if getattr(getattr(self, "combine_format", None), "is_quantized", False):
+            return "quantized combine format"
+        if self.pingpong:
+            return "pingpong schedule"
         if (
             self.token_back_by_dispatch
             or self.fc2_in_kernel_topk_reduce
             or self.tail_split_pairs
             or self.dedup_combine
+            or getattr(self, "grouped_token_back", False)
+            or getattr(self, "whole_token_return", False)
         ):
             return "unsupported FC2 token-back form"
         tile = tuple(int(v) for v in self.mma_tiler_mnk)
-        cluster = tuple(int(v) for v in self.cluster_shape_mn)
-        warps = int(self.token_comm.active_dispatch_warps)
-        # rank_dedup="dispatch" is the former dedup_dispatch (bit-exact).
-        dedup = bool(self.rank_dedup)
-        if tile == (256, 64, MXFP4_K_TILE):
-            admitted = (
-                self.fc1_store_offload
-                and cluster == (1, 1)
-                and (warps, dedup) in FC2_ROW_N64_DISPATCH
-            )
-        elif tile == FC2_ROW_N32_TILE:
-            admitted = (
-                self.fc1_store_offload
-                and cluster == (1, 1)
-                and warps in (2, 4)
-                and not dedup
-            )
-        elif tile == FC2_ROW_N32_K256_TILE:
-            admitted = (
-                self.fc1_store_offload
-                and cluster == (1, 1)
-                and warps in (1, 2)
-                and not dedup
-            )
-        elif tile == FC2_ROW_K256_TILE:
-            admitted = self.fold_producer_warps and cluster == (2, 1) and not dedup
-        else:
+        if tile[0] != 256:
             return f"unsupported tile {tile}"
-        if not admitted:
-            return f"unsupported cluster shape or dispatch layout on tile {tile}"
+        if self.static_expert_shape is None:
+            return "dynamic expert shape"
         hidden = int(self.static_expert_shape[2])
-        if hidden <= 0 or hidden % (tile[0] * cluster[0]):
-            return "hidden is not a whole number of 256-column CTA clusters"
-        # One pass (8 tokens on N32, else 16, x 128 columns x BF16) must fit the
-        # borrowed stage.
-        pass_bytes = (8 if tile[1] == 32 else 16) * 128 * 2
-        if self.epilogue.bytes_per_stage < pass_bytes:
-            return "FC1 store stage smaller than one row pass"
+        if hidden <= 0 or hidden % 128 != 0:
+            return "hidden must be a multiple of 128"
+        if (
+            self.epilogue.bytes_per_stage < 2048
+            and not getattr(self, "_fc2_row_dedicated_smem_fits", False)
+        ):
+            return "FC1 store stage smaller than one 8-token row pass"
         return None
 
     def _fc2_row_store_apply(self) -> None:
@@ -1254,8 +1232,14 @@ class Sm90SwapABSwigluMxfp4Fp8Fc12Kernel(
             return
         if self.fc2_row_store_blocker() is not None:
             return
+        tile_n = int(self.mma_tiler_mnk[1])
         self.epilogue._fc2_row_stores = True
-        self.epilogue._fc2_row_group8 = int(self.mma_tiler_mnk[1]) == 32
+        self.epilogue._fc2_row_dedicated_smem = self.epilogue.bytes_per_stage < 2048
+        self.epilogue._fc2_row_group8 = (
+            tile_n % 16 != 0
+            or self.epilogue._fc2_row_dedicated_smem
+            or self.epilogue.bytes_per_stage < 4096
+        )
 
     @cute.jit
     def _mma_mxfp4_hybrid_fc1_k256(
