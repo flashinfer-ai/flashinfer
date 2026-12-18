@@ -3056,13 +3056,8 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
                 #
 
                 expert_idx = mma_tile_coord_mnl[2]
-                alpha_val = alpha[expert_idx]
-                if cutlass.const_expr(self.use_a_per_token_scale):
-                    # One epilogue thread per TMEM lane = one tile row; padding rows keep the expert alpha.
-                    permuted_row = tile_info[0] * self.cta_tile_shape_mnk[0] + epi_tidx
-                    if permuted_row < tile_info[4]:
-                        expanded_idx = token_id_mapping_tensor[permuted_row]
-                        alpha_val = alpha_val * a_per_token_scale[expanded_idx // self.topk]
+                expert_alpha = alpha[expert_idx]
+                alpha_val = expert_alpha
 
                 #
                 # Slice to per mma tile index
@@ -3126,6 +3121,18 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
                 out_n_subtile_cnt = acc_n_subtile_cnt // 2 if self.is_gated else acc_n_subtile_cnt
 
                 for epi_m_idx in cutlass.range(epi_m_cnt):
+                    if cutlass.const_expr(self.use_a_per_token_scale):
+                        # One epilogue thread per TMEM lane = one row of this 128-row M subtile
+                        # (a 256-row B-reuse tile has two); padding rows keep the expert alpha.
+                        alpha_val = expert_alpha
+                        permuted_row = (
+                            tile_info[0] * self.cta_tile_shape_mnk[0]
+                            + epi_m_idx * self.epi_tile[0]
+                            + epi_tidx
+                        )
+                        if permuted_row < tile_info[4]:
+                            expanded_idx = token_id_mapping_tensor[permuted_row]
+                            alpha_val = expert_alpha * a_per_token_scale[expanded_idx // self.topk]
                     for out_n_idx in cutlass.range(out_n_subtile_cnt):
                         # Map output N subtile → acc N subtile. Each
                         # interleave block of 2*gate_offset subtiles is
