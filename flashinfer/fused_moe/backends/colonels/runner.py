@@ -1,3 +1,4 @@
+import math
 from dataclasses import asdict
 from functools import partial
 from typing import ClassVar
@@ -35,14 +36,16 @@ def _tuning_logits(shape, dtype, device, *, source):
     ):
         return source
 
-    # Vary the share of variance due to common expert preferences from
-    # nearly independent to nearly identical routes within one timed batch.
+    # Draw expert popularity once per batch. Exponential weights normalized
+    # across experts follow Dirichlet(1). Independent Gumbel noise per token
+    # gives weighted top-k sampling without replacement.
     generator = torch.Generator(device=device).manual_seed(0)
-    noise = torch.randn(shape, device=device, dtype=torch.float32, generator=generator)
-    bias = torch.randn(experts, device=device, dtype=torch.float32, generator=generator)
-    order = torch.randperm(tokens, device=device, generator=generator)
-    share = (order.float().unsqueeze(1) + 0.5) / tokens
-    return noise.mul_((1 - share).sqrt()).addcmul_(bias, share.sqrt()).to(dtype)
+    popularity = torch.empty(experts, device=device, dtype=torch.float32)
+    noise = torch.empty(shape, device=device, dtype=torch.float32)
+    popularity.exponential_(generator=generator)
+    noise.exponential_(generator=generator)
+    # The log ratio is logistic. Keep unit variance for biased routing.
+    return (popularity / noise).log_().mul_(math.sqrt(3) / math.pi).to(dtype)
 
 
 class _Inputs(list):
@@ -351,9 +354,13 @@ class ColonelsRunner(MoERunner):
         if act.routing_input_mode == RoutingInputMode.FromLogits:
             # Consecutive layers read different expert weights during decode.
             tuning.use_cold_l2_cache = True
-            tuning.tensor_initializers = (
-                (2, partial(_tuning_logits, source=routing_input)),
-            )
+
+            # Profiles are deep-copied. A closure preserves the identity of
+            # real logits without cloning the source for every bucket.
+            def init_logits(shape, dtype, device):
+                return _tuning_logits(shape, dtype, device, source=routing_input)
+
+            tuning.tensor_initializers = ((2, init_logits),)
         else:
             tuning.inputs_pre_hook = partial(
                 self._prepare_tuning_inputs,
