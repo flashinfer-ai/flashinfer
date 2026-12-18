@@ -15,6 +15,7 @@ limitations under the License.
 """
 
 import contextlib
+import contextvars
 import os
 import logging
 import functools
@@ -1061,6 +1062,78 @@ def round_up(x: int, y: int) -> int:
 @functools.cache
 def get_device_sm_count(device: torch.device) -> int:
     return get_device_properties(device).multi_processor_count
+
+
+# Two layers, so a budget reaches every thread that launches kernels:
+# - the process default (set_sm_budget) is seen by all threads, including
+#   threads started later, such as vLLM's dual-batch-overlap workers;
+# - the scoped budget (sm_budget) is per thread / per asyncio task, so one
+#   thread's block never leaks into another thread's launches.
+# The effective budget is the smaller of the two.
+_default_sm_budget: Optional[int] = None
+_scoped_sm_budget: "contextvars.ContextVar[Optional[int]]" = contextvars.ContextVar(
+    "flashinfer_sm_budget", default=None
+)
+
+
+def _check_sm_budget(num_sms: int) -> None:
+    if num_sms < 1:
+        raise ValueError(f"SM budget must be positive, got {num_sms}")
+
+
+def set_sm_budget(num_sms: Optional[int]) -> None:
+    """Set the process-wide SM budget for persistent kernels; None clears it.
+
+    Applies to every thread, including threads started later. Use it when the
+    SMs held back are reserved for the life of the process, for example for a
+    communication kernel that runs beside every GEMM. See :func:`sm_budget`.
+    """
+    global _default_sm_budget
+    if num_sms is not None:
+        _check_sm_budget(num_sms)
+    _default_sm_budget = num_sms
+
+
+@contextlib.contextmanager
+def sm_budget(num_sms: int):
+    """Cap the SMs that persistent kernels launched inside the block may use.
+
+    A static persistent kernel fixes each cluster's work at launch, so a kernel
+    on another stream that holds a few SMs delays it until those SMs free up.
+    Under a budget, kernels that honor it size their grid to ``num_sms`` SMs and
+    leave the rest free. Nested budgets keep the smaller value. The budget is
+    part of the compile and autotune cache keys, so each budget gets its own
+    kernels and tactics, and a CUDA graph keeps the budget it was captured with.
+
+    The block applies to the current thread (and asyncio task) only. Threads
+    started inside it do not inherit it; for a budget every thread should see,
+    use :func:`set_sm_budget`. The effective budget is the smaller of the two.
+
+    Honored by the CuTe-DSL ``mm_mxfp8`` and ``mm_fp4`` backends.
+    """
+    _check_sm_budget(num_sms)
+    previous = _scoped_sm_budget.get()
+    token = _scoped_sm_budget.set(
+        num_sms if previous is None else min(previous, num_sms)
+    )
+    try:
+        yield
+    finally:
+        _scoped_sm_budget.reset(token)
+
+
+def get_sm_budget() -> Optional[int]:
+    """The effective SM budget for the calling thread, or None when unset."""
+    budgets = [
+        b for b in (_default_sm_budget, _scoped_sm_budget.get()) if b is not None
+    ]
+    return min(budgets) if budgets else None
+
+
+def sm_budget_cache_key() -> tuple:
+    """Autotune cache-key extras for runners that honor :func:`sm_budget`."""
+    budget = get_sm_budget()
+    return () if budget is None else (("num_sms", budget),)
 
 
 @functools.cache

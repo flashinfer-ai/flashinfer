@@ -290,11 +290,12 @@ def _config(
     act=_SWIGLU,
     method=RoutingMethodType.Renormalize,
     tune_max: int = 4096,
+    hidden_size: int | None = None,
 ):
     cfg = MoEConfig(
         routing=RoutingConfig(num_experts=E, top_k=k, method=method),
         quant=QuantConfig(),
-        experts=ExpertConfig(intermediate_size=I),
+        experts=ExpertConfig(intermediate_size=I, hidden_size=hidden_size),
         activation=act,
         backend=BackendOptions((BatchInvariantBf16Config(),)),
         execution=ExecutionConfig(enable_pdl=False, tune_max_num_tokens=tune_max),
@@ -304,7 +305,13 @@ def _config(
 
 
 def _layer(*args, device="cuda", **kw):
-    return MoELayer(_config(*args, **kw), device=torch.device(device))
+    cfg = _config(*args, **kw)
+    dev = torch.device(device)
+    layer = MoELayer(cfg, device=dev)
+    if dev.type == "cuda":
+        cc = torch.cuda.get_device_capability(dev)
+        assert cfg.backend.candidates[0].supported(cc[0] * 10 + cc[1], cfg)
+    return layer
 
 
 def _weights(w1: torch.Tensor, w2: torch.Tensor, act=_SWIGLU) -> MoEWeightPack:
@@ -1822,7 +1829,7 @@ def test_layer_matches_the_class_composition(act):
     x, logits, w1, w2 = _problem(
         T, k, H, I, E, seed=1, gated=chain.gated, adversarial=True
     )
-    layer = _layer(k, E, I, act)
+    layer = _layer(k, E, I, act, hidden_size=H)
     out = layer(_logits_pack(x, logits), _weights(w1, w2, act))
     ids, weights = _reference_route(logits, k, RoutingMethodType.Renormalize)
     ref = _reference_ffn(x, ids.cuda(), weights.cuda(), w1, w2, chain)
@@ -2475,6 +2482,10 @@ def test_unsupported_inputs_raise_and_nothing_falls_back():
             ),
             "local experts",
         ),
+        (
+            dict(experts=ExpertConfig(intermediate_size=I, hidden_size=H + 4)),
+            "hidden_size",
+        ),
     ):
         with pytest.raises(errors) as excinfo:
             MoELayer(
@@ -2497,6 +2508,8 @@ def test_unsupported_inputs_raise_and_nothing_falls_back():
     # the ungated weights with the gated class: refused at the call, not computed
     with pytest.raises(BatchInvariantUnsupportedError):
         layer(_logits_pack(x, logits), _weights(w1[:, :I].contiguous(), w2, ReLU2()))
+    with pytest.raises(BatchInvariantUnsupportedError, match="configured H"):
+        _layer(k, E, I, hidden_size=H * 2)(_logits_pack(x, logits), W)
     # expert groups are a parameter of the DeepSeekV3 term: with another method they are refused from logits only (with
     # pre-routed ids the group structure never enters the computation, and the output equals the ungrouped configuration's
     # on the same ids and weights); the group shape rule is checked at construction

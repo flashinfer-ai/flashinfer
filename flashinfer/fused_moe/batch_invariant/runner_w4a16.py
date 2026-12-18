@@ -62,23 +62,6 @@ class BatchInvariantW4A16Runner(BatchInvariantMoeRunner):
     TACTIC_TAG = "moe.w4a16-v2"  # v2: the W4A16 swapped records at every token count (the wide token tiles)
     N_WEIGHT_TENSORS = 4
 
-    def _check_support_extra(self) -> None:
-        """bf16 activations carry no scale, and the weight scales are the checkpoint's row-major bytes: the two flags
-        that name other layouts are refused rather than ignored."""
-        quant = self.config.quant
-        if quant.per_token_scale:
-            raise unsupported(
-                self.CLASS,
-                "QuantConfig(per_token_scale=True)",
-                "no activation scale (bf16 activations)",
-            )
-        if quant.swizzled_scale_factors is True:
-            raise unsupported(
-                self.CLASS,
-                "QuantConfig(swizzled_scale_factors=True)",
-                "the row-major UE8M0 weight scales of prepare_weights / prepare_quantized_weights (the flag unset or False)",
-            )
-
     def _act_tensors(self, act) -> List[torch.Tensor]:
         """The bf16 rows, refused at a storage offset that is not a multiple of 16 bytes (the gather's vector loads), as
         ``fused_moe_w4a16`` refuses them (the mxfp8 and fp4 runners' rule)."""

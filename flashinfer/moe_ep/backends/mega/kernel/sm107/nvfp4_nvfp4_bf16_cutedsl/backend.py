@@ -33,7 +33,10 @@ from ..shared_expert import (
     stage_shared_inputs,
     validate_shared_inputs,
 )
-from .config import Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig
+from .config import (
+    _MANUAL_LAUNCH_DEFAULTS,
+    Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig,
+)
 from .staging import stage_mega_moe_inputs, validate_sm107_nvfp4_forward_inputs
 from .weights import (
     TransformedMegaWeights,
@@ -257,6 +260,44 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
         )
 
     def _knob_overrides(self, fleet_params: FleetParams) -> dict:
+        """Resolve the launch controls that override the configured fields."""
+        k = self._kernel_config
+        manual_defaults = {
+            name: value
+            for name, value in _MANUAL_LAUNCH_DEFAULTS.items()
+            if getattr(k, name) is None
+        }
+        if (
+            k.knobs is None
+            and k.kernel_variant == "inference"
+            and self.ep_world_size > 1
+            and k.activation == "swiglu"
+            and not k.batch_invariant
+            and not k.combine_dedup
+            and k.epilogue_warpgroups == 1
+            and k.token_back_mode == "epi_warps"
+            and k.token_in_flag_batch == 1
+            and k.max_sm_count is None
+            and k.mma_tiler_mnk is None
+            and k.cluster_shape_mn is None
+            and k.fallback_cluster_shape_mn is None
+            and k.fc2_tma_stages is None
+            and manual_defaults == _MANUAL_LAUNCH_DEFAULTS
+        ):
+            from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import default_knobs
+
+            knobs = default_knobs(
+                fleet_params.max_tokens_per_rank,
+                quant_kind="nvfp4",
+                kernel_variant=k.kernel_variant,
+                combine_dtype=k.combine_dtype,
+            )
+            # The schedule selects separate reduction; keep the configured choice.
+            knobs["reduce_topk_in_kernel"] = k.in_kernel_fc2_reduce
+            return knobs
+        return manual_defaults | self._configured_knobs(fleet_params)
+
+    def _configured_knobs(self, fleet_params: FleetParams) -> dict:
         """Resolve fixed overrides or the automatic workspace's initial heuristic."""
         from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import KNOB_KEYS
 

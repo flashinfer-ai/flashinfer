@@ -288,6 +288,22 @@ def get_max_active_clusters(
     )
 
 
+def get_budgeted_max_active_clusters(cluster_size: int, budget: Optional[int]) -> int:
+    """:func:`get_max_active_clusters`, capped by an SM budget (None: no cap).
+
+    Callers pass the budget they read once for the whole kernel lookup, so the
+    cache key and the grid size cannot see two different budgets.
+    """
+    clusters = get_max_active_clusters(cluster_size)
+    if budget is None:
+        return clusters
+    if budget < cluster_size:
+        raise ValueError(
+            f"SM budget {budget} is smaller than one {cluster_size}-CTA cluster"
+        )
+    return min(clusters, budget // cluster_size)
+
+
 # WAR for CuTeDSL make_ptr implementation for flashinfer
 class _Pointer(Pointer):
     """Runtime representation of a pointer that can inter-operate with
