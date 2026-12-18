@@ -587,7 +587,9 @@ def _sweep_sm107_block_scaled_mega_moe(
                 timed_iters,
                 measurement
                 or {
-                    "cuda_graph_profile_replays": None,
+                    "cuda_graph_profile_replays": 1,
+                    "calls_per_sample": 8,
+                    "warmup_iters": 8,
                     "cold_l2": False,
                     "timer": "native_events",
                 },
