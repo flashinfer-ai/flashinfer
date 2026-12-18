@@ -1126,8 +1126,11 @@ class GroupedQueryAttentionDecodePaged:
                 cute.arch.sync_warp()
                 cute.arch.cp_async_commit_group()
 
-                # Load page indices
+                # Load page indices. cp_async_wait_group covers only this lane's copies;
+                # sync_warp makes every lane's page index visible to the whole warp (and,
+                # through tma_order_k_nbar, to the V warp's read of the same stage).
                 cute.arch.cp_async_wait_group(1)
+                cute.arch.sync_warp()
                 rPT = sPT[None, pt_index].load().reshape((pages_m, tiles_sm))
                 pt_index = pt_index_next
 

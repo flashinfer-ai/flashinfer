@@ -7,6 +7,7 @@ committed; a kernel missed by several builders at once is compiled and written o
 decorator names a kernel after the compile function's arguments. Threads stand in for processes: each FileLock
 opens its own descriptor, so they exclude each other as processes do. The compiles are stubs."""
 
+import contextlib
 import threading
 import time
 from pathlib import Path
@@ -67,7 +68,11 @@ def _build_concurrently(specs):
     return results
 
 
-def test_kernels_of_one_module_compile_concurrently_and_all_commit(jit_dir):
+def test_kernels_of_one_module_compile_concurrently_and_all_commit(
+    jit_dir, monkeypatch
+):
+    # The in-process compile lock serializes threads; processes do not share it.
+    monkeypatch.setattr(cute_dsl_core, "_compile_lock", contextlib.nullcontext())
     log = []
     specs = [
         cute_dsl_core.JitSpecCuteDsl("mod", tag, _slow_compile(tag, log), "sha")

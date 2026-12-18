@@ -1,24 +1,31 @@
 from __future__ import annotations
 
 import csv
+import errno
 import io
 import json
 import os
+import socket
 import subprocess
 import sys
 import threading
 import time
+import uuid
+import xml.etree.ElementTree as ET
 from collections import Counter
-from contextlib import suppress
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TextIO
 
+from .distributed import launch_command, merge_rank_artifacts
+from .gpu_resources import architecture_environment
 from .host_cpu import (
     read_host_cpu_times as _read_host_cpu_times,
     host_cpu_percentages as _host_cpu_percentages,
 )
-from .io import atomic_write_json, atomic_write_text
+from .io import atomic_write_json, atomic_write_xml, atomic_write_text
 from .junit import annotate_batch_xml, validate_batch_xml
 from .models import Batch, Unit
 from .processes import start_process_group, terminate_process_group
@@ -53,6 +60,8 @@ class BatchExecutionRequest:
     device: str | None
     monitor_memory: bool
     memory_interval: float
+    gpu_capacity: int | None = None
+    rendezvous_port: int | None = None
     pytest_command_prefix: tuple[str, ...] = ()
     abort_event: threading.Event | None = None
 
@@ -62,6 +71,8 @@ class _BatchProgress:
     completed: int = 0
     current_nodeid: str | None = None
     current_started_at: float | None = None
+    # Unlike current_nodeid, finish() does not clear this.
+    last_started_nodeid: str | None = None
     last_function: str | None = None
     outcomes: Counter[str] = field(default_factory=Counter)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
@@ -71,6 +82,7 @@ class _BatchProgress:
         with self._lock:
             self.current_nodeid = nodeid
             self.current_started_at = started_at
+            self.last_started_nodeid = nodeid
             should_print = function != self.last_function
             if should_print:
                 self.last_function = function
@@ -87,6 +99,10 @@ class _BatchProgress:
     def current(self) -> tuple[str | None, float | None, int]:
         with self._lock:
             return self.current_nodeid, self.current_started_at, self.completed
+
+    def last_started(self) -> str | None:
+        with self._lock:
+            return self.last_started_nodeid
 
     def totals(self) -> tuple[int, Counter[str]]:
         with self._lock:
@@ -419,6 +435,7 @@ class _BatchArtifacts:
     temporary_results: Path
     temporary_telemetry: Path
     log: Path
+    rank_directory: Path
 
     @property
     def final_results(self) -> Path:
@@ -445,6 +462,8 @@ class _ProcessOutcome:
     output_error: str
     samples: tuple[_ResourceSample, ...]
     progress: _BatchProgress
+    # Byte offset in the batch log where this execution's output begins.
+    log_offset: int = 0
 
 
 def _batch_artifacts(request: BatchExecutionRequest) -> _BatchArtifacts:
@@ -459,17 +478,14 @@ def _batch_artifacts(request: BatchExecutionRequest) -> _BatchArtifacts:
         temporary_results=_temporary(directory / f"{batch_id}.results.json"),
         temporary_telemetry=_temporary(directory / f"{batch_id}.telemetry.json"),
         log=directory / f"{batch_id}.log",
+        rank_directory=directory / f"{batch_id}.ranks-{uuid.uuid4().hex}",
     )
 
 
 def _pytest_command(
     request: BatchExecutionRequest, artifacts: _BatchArtifacts
 ) -> list[str]:
-    return [
-        *request.pytest_command_prefix,
-        sys.executable,
-        "-m",
-        "pytest",
+    arguments = [
         f"--rootdir={request.pytest_root}",
         "--continue-on-collection-errors",
         "-p",
@@ -478,8 +494,22 @@ def _pytest_command(
         f"--flashinfer-result-json={artifacts.temporary_results}",
         f"--flashinfer-telemetry-json={artifacts.temporary_telemetry}",
         f"--junitxml={artifacts.temporary_xml}",
+        # pytest's default capture holds a test's output until the test
+        # reports, so a test that ends the process (a native exit()) loses it.
+        # tee-sys also writes it to the batch log as it is printed, and still
+        # attaches Python output to failure reports. Writes to the file
+        # descriptors, from native code, go straight to the log.
+        "--capture=tee-sys",
         request.batch.source_file,
     ]
+
+    resources = request.batch.gpu_resources
+    if resources is not None and resources.launcher != "self":
+        return launch_command(
+            resources, arguments, rendezvous_port=request.rendezvous_port
+        )
+    prefix = () if resources is not None else request.pytest_command_prefix
+    return [*prefix, sys.executable, "-m", "pytest", *arguments]
 
 
 def _worker_master_port(worker_index: int) -> str:
@@ -491,6 +521,32 @@ def _worker_master_port(worker_index: int) -> str:
     return str(port)
 
 
+@contextmanager
+def reserve_master_port_block() -> Iterator[int]:
+    """Lease a local block across packed coordinators sharing a network namespace.
+
+    A listening guard just outside the usable block provides a kernel-backed
+    lease without relying on shared container filesystems. Probe the usable
+    ports too, so existing services are excluded. Explicit user ports bypass it.
+    """
+    width = _MASTER_PORT_STRIDE
+    for base in range(_DEFAULT_MASTER_PORT, _MAX_TCP_PORT - width + 1, width + 1):
+        with socket.socket() as guard:
+            try:
+                guard.bind(("127.0.0.1", base + width))
+                guard.listen(1)
+                for port in range(base, base + width):
+                    with socket.socket() as probe:
+                        probe.bind(("0.0.0.0", port))
+            except OSError as error:
+                if error.errno in {errno.EADDRINUSE, errno.EACCES}:
+                    continue
+                raise
+            yield base
+            return
+    raise RuntimeError("no available local rendezvous port block")
+
+
 def _pytest_environment(request: BatchExecutionRequest) -> dict[str, str]:
     env = os.environ.copy()
     pythonpath = env.get("PYTHONPATH")
@@ -499,11 +555,22 @@ def _pytest_environment(request: BatchExecutionRequest) -> dict[str, str]:
         if pythonpath
         else str(request.repo_root)
     )
+    # os._exit() and a native exit() skip flushing Python's stdout buffer, so
+    # without this, output the test printed just before exiting is lost.
+    env.setdefault("PYTHONUNBUFFERED", "1")
     if request.device is not None:
         env["CUDA_VISIBLE_DEVICES"] = request.device
+    if request.gpu_capacity is not None:
+        env["FLASHINFER_GPU_CAPACITY"] = str(request.gpu_capacity)
+    resources = request.batch.gpu_resources
+    if resources is not None:
+        env.update(architecture_environment(resources.architecture))
+        env["FLASHINFER_TEST_LAUNCHER"] = resources.launcher
     # Isolate each concurrent worker's rendezvous and sibling TCPStore ports.
     # Preserve explicit launcher configuration.
-    if "MASTER_PORT" not in env:
+    if request.rendezvous_port is not None:
+        env["MASTER_PORT"] = str(request.rendezvous_port)
+    elif "MASTER_PORT" not in env:
         env["MASTER_PORT"] = _worker_master_port(request.worker_index)
     return env
 
@@ -515,6 +582,7 @@ def _run_pytest(
 ) -> _ProcessOutcome:
     launched_at = time.time()
     environment = _pytest_environment(request)
+    environment["FLASHINFER_RANK_ARTIFACT_DIR"] = str(artifacts.rank_directory)
     samples: list[_ResourceSample] = []
     stop_monitor = threading.Event()
     monitor: threading.Thread | None = None
@@ -531,6 +599,9 @@ def _run_pytest(
         f"master_port={environment['MASTER_PORT']}"
     )
     with artifacts.log.open("a", encoding="utf-8") as log:
+        # The log keeps earlier executions of this batch; remember where this
+        # one starts so a failure tail cannot show their output.
+        log_offset = log.tell()
         log.write(f"command: {' '.join(command)}\n")
         log.flush()
         process = start_process_group(
@@ -634,6 +705,7 @@ def _run_pytest(
         output_error="; ".join(output_errors),
         samples=tuple(samples),
         progress=progress,
+        log_offset=log_offset,
     )
 
 
@@ -682,6 +754,38 @@ def _resource_csv(samples: tuple[_ResourceSample, ...]) -> str:
     return resource_stream.getvalue()
 
 
+_LOG_TAIL_LINES = 40
+_LOG_TAIL_BYTES = 16384
+
+
+def _print_log_tail(
+    request: BatchExecutionRequest, artifacts: _BatchArtifacts, outcome: _ProcessOutcome
+) -> None:
+    """Print the end of this execution's batch log so the job trace holds the cause.
+
+    The batch log lives in the job's JUnit directory, which is not always
+    retained; the console line is. Reads a bounded snapshot of what is on disk
+    now and never reads before this execution's starting offset.
+    """
+    try:
+        with artifacts.log.open("rb") as log:
+            log.seek(0, os.SEEK_END)
+            end = log.tell()
+            log.seek(max(outcome.log_offset, end - _LOG_TAIL_BYTES))
+            tail = log.read(_LOG_TAIL_BYTES).decode("utf-8", errors="replace")
+    except OSError as error:
+        write_console(
+            f"PYTEST LOG TAIL worker={request.worker_index} batch={request.batch.id} "
+            f"unavailable: {type(error).__name__}: {error}"
+        )
+        return
+    lines = tail.splitlines()[-_LOG_TAIL_LINES:]
+    write_console(
+        f"PYTEST LOG TAIL worker={request.worker_index} batch={request.batch.id} "
+        f"source={request.batch.source_file} lines={len(lines)}\n" + "\n".join(lines)
+    )
+
+
 def _timeout_result(
     request: BatchExecutionRequest,
     artifacts: _BatchArtifacts,
@@ -705,7 +809,7 @@ def _timeout_result(
 def _promote_batch_artifacts(
     request: BatchExecutionRequest,
     artifacts: _BatchArtifacts,
-    outcome: _ProcessOutcome,
+    outcome: _ProcessOutcome | None,
 ) -> None:
     batch = request.batch
     unit = request.unit
@@ -720,7 +824,7 @@ def _promote_batch_artifacts(
             "synthetic": "false",
         },
     )
-    if artifacts.temporary_telemetry.exists():
+    if outcome is not None and artifacts.temporary_telemetry.exists():
         try:
             telemetry = json.loads(
                 artifacts.temporary_telemetry.read_text(encoding="utf-8")
@@ -750,11 +854,21 @@ def _promote_batch_artifacts(
             "batch_id": batch.id,
             "unit_id": unit.id,
             "shard_index": unit.shard_index,
-            "pytest_exit_code": outcome.returncode,
-            "launched_at": outcome.launched_at,
-            "exited_at": outcome.exited_at,
+            "pytest_exit_code": outcome.returncode if outcome is not None else 0,
+            "launched_at": outcome.launched_at if outcome is not None else None,
+            "exited_at": outcome.exited_at if outcome is not None else None,
             "synthetic": False,
             "monitor_memory": request.monitor_memory,
+            "gpu_resources": request.batch.gpu_resources.to_dict()
+            if request.batch.gpu_resources
+            else None,
+            "assigned_devices": request.device,
+            "allocation_gpu_count": request.gpu_capacity,
+            "rank_artifacts": str(artifacts.rank_directory)
+            if outcome is not None
+            and request.batch.gpu_resources
+            and request.batch.gpu_resources.launcher != "self"
+            else None,
         },
     )
     artifacts.selection.unlink(missing_ok=True)
@@ -763,9 +877,47 @@ def _promote_batch_artifacts(
 def execute_batch(request: BatchExecutionRequest) -> BatchExecution:
     artifacts = _batch_artifacts(request)
     atomic_write_json(artifacts.selection, list(request.batch.nodeids))
+    resources = request.batch.gpu_resources
+    if (
+        resources is not None
+        and request.gpu_capacity is not None
+        and resources.count > request.gpu_capacity
+    ):
+        reason = f"GPU allocation unavailable: requires {resources.count}, allocation has {request.gpu_capacity}"
+        root = ET.Element("testsuites")
+        suite = ET.SubElement(
+            root,
+            "testsuite",
+            tests=str(len(request.batch.nodeids)),
+            skipped=str(len(request.batch.nodeids)),
+        )
+        results = []
+        for nodeid in request.batch.nodeids:
+            case = ET.SubElement(
+                suite,
+                "testcase",
+                classname=request.batch.source_file,
+                name=nodeid.split("::")[-1],
+                time="0",
+            )
+            props = ET.SubElement(case, "properties")
+            ET.SubElement(props, "property", name="pytest_nodeid", value=nodeid)
+            ET.SubElement(props, "property", name="synthetic", value="false")
+            ET.SubElement(case, "skipped", message=reason)
+            results.append(
+                dict(nodeid=nodeid, outcome="skipped", duration=0, diagnostic=reason)
+            )
+        atomic_write_xml(artifacts.temporary_xml, root)
+        atomic_write_json(
+            artifacts.temporary_results, dict(schema_version=1, results=results)
+        )
+        _promote_batch_artifacts(request, artifacts, None)
+        write_console(reason)
+        return BatchExecution("finalized")
     outcome = _run_pytest(request, artifacts, _pytest_command(request, artifacts))
     if outcome.output_error:
         _discard_temporary_artifacts(*artifacts.temporary)
+        _print_log_tail(request, artifacts, outcome)
         return BatchExecution("infrastructure", outcome.output_error)
     if outcome.aborted:
         _discard_temporary_artifacts(*artifacts.temporary)
@@ -778,16 +930,40 @@ def execute_batch(request: BatchExecutionRequest) -> BatchExecution:
         return _timeout_result(request, artifacts, outcome)
     if outcome.returncode not in {0, 1}:
         _discard_temporary_artifacts(*artifacts.temporary)
+        _print_log_tail(request, artifacts, outcome)
         return BatchExecution(
             "infrastructure",
             f"pytest exited with infrastructure exit code {outcome.returncode}; "
             f"log={artifacts.log}",
         )
+    resources = request.batch.gpu_resources
+    if resources is not None and resources.launcher != "self":
+        try:
+            merge_rank_artifacts(
+                artifacts.temporary_xml,
+                artifacts.temporary_results,
+                artifacts.temporary_telemetry,
+                resources.ranks,
+                request.batch.nodeids,
+                artifacts.rank_directory,
+            )
+        except (OSError, ValueError, KeyError, ET.ParseError) as error:
+            return BatchExecution(
+                "infrastructure",
+                f"incomplete distributed results: {error}; log={artifacts.log}",
+            )
     if not artifacts.temporary_xml.exists():
+        # pytest writes JUnit XML at session end, so a process that exits 0 or 1
+        # without it ended before then: a native library called exit(), or
+        # os._exit() ran. Report the exit code and the last node that started,
+        # and print the log tail, which carries the native error message.
+        last_nodeid = outcome.progress.last_started()
         _discard_temporary_artifacts(*artifacts.temporary)
+        _print_log_tail(request, artifacts, outcome)
         return BatchExecution(
             "infrastructure",
-            f"pytest did not produce JUnit XML; log={artifacts.log}",
+            f"pytest did not produce JUnit XML (exit code {outcome.returncode}; "
+            f"last started node={last_nodeid or 'unknown'}); log={artifacts.log}",
         )
     validation = validate_batch_xml(artifacts.temporary_xml, request.batch.nodeids)
     if not validation.valid:

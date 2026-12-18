@@ -70,7 +70,7 @@ def _github_path_regex(pattern: str) -> "re.Pattern[str]":
         "flashinfer/jit/fused_moe.py",
         "flashinfer/aot.py",
         "flashinfer/artifacts.py",
-        "flashinfer/moe_ep/kernel_src/sm90/cake_bf16_megamoe/shim/cake_jit.py",
+        "flashinfer/moe_ep/shims/sm90/cake_bf16/cake_jit.py",
         "ci/docker-tags.yml",
         "ci/cuda-versions.json",
         f"scripts/infra/{AOT_SCRIPT}",
@@ -89,8 +89,8 @@ def test_seed_ignores_unrelated_changes(path):
 
 
 def test_seed_matches_pr_aot_lanes():
-    seed_jobs = _workflow("aot-cache-seed.yml")["jobs"]
-    pr_test = (REPO_ROOT / ".github" / "workflows" / "pr-test.yml").read_text(
+    seed_jobs = _workflow("aot-cache-seed-build.yml")["jobs"]
+    pr_test = (REPO_ROOT / ".github" / "workflows" / "pr-test-dispatch.yml").read_text(
         encoding="utf-8"
     )
 
@@ -114,7 +114,7 @@ def test_seed_matches_pr_aot_lanes():
 
 
 def test_seed_builds_with_write_credentials_and_skips_lint():
-    steps = _workflow("aot-cache-seed.yml")["jobs"]["seed"]["steps"]
+    steps = _workflow("aot-cache-seed-build.yml")["jobs"]["seed"]["steps"]
     seed = next(s for s in steps if s.get("name") == "Seed AOT sccache")
 
     assert (
@@ -131,8 +131,8 @@ def test_seed_builds_with_write_credentials_and_skips_lint():
 
 
 def test_seed_only_runs_in_the_upstream_repository():
-    setup = _workflow("aot-cache-seed.yml")["jobs"]["setup"]
-    assert setup["if"] == "github.repository == 'flashinfer-ai/flashinfer'"
+    seed = _workflow("aot-cache-seed.yml")["jobs"]["seed"]
+    assert seed["if"] == "github.repository == 'flashinfer-ai/flashinfer'"
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="runs a bash fragment")

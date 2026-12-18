@@ -4,10 +4,16 @@ import ctypes
 import os
 import subprocess
 import sys
+from pathlib import Path
+
+# torchrun executes this file directly, with tests/utils on sys.path.
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import pytest
 import torch
 import torch.distributed as dist
+from tests.comm.test_helpers.distributed import gpu_cases
 
 import flashinfer.comm as comm
 from flashinfer.comm import CudaRTLibrary
@@ -23,6 +29,7 @@ def _run_ipc_test():
 
     cudart = CudaRTLibrary()
     cudart.cudaSetDevice(rank)
+    torch.cuda.set_device(rank)
 
     buffer_size_in_bytes = 1024
     byte_value = rank
@@ -65,7 +72,7 @@ def _run_ipc_test():
 # -------------------------------
 # Pytest Entrypoint (main test)
 # -------------------------------
-@pytest.mark.parametrize("world_size", [2, 4])
+@pytest.mark.parametrize("world_size", gpu_cases([2, 4]))
 def test_ipc_distributed(world_size):
     available_gpus = torch.cuda.device_count()
     if world_size > available_gpus:
@@ -76,8 +83,6 @@ def test_ipc_distributed(world_size):
     script = os.path.abspath(__file__)
     result = subprocess.run(
         ["torchrun", f"--nproc_per_node={world_size}", script, "--run_ipc_test"],
-        stdout=sys.stdout,
-        stderr=sys.stderr,
     )
     assert result.returncode == 0
 

@@ -590,8 +590,7 @@ def test_fused_kda_decode_compile_abi_orders_flags_and_metadata(monkeypatch):
                 for conv_dim_first in (False, True):
                     module._get_compiled_kernel(
                         state_dtype,
-                        -5.0,
-                        1e-5,
+                        True,
                         packed_t1=packed_t1,
                         conv_dim_first=conv_dim_first,
                     )
@@ -599,11 +598,10 @@ def test_fused_kda_decode_compile_abi_orders_flags_and_metadata(monkeypatch):
         module._get_compiled_kernel.cache_clear()
 
     assert len(compiled) == 8
-    # _make_compile_inputs contributes one sentinel; constexpr flags follow
-    # the launch signature: state_is_bf16, packed_t1, use_lower_bound,
-    # lower_bound, norm_eps, conv_dim_first.
+    # Constexpr flags follow the launch signature: state_is_bf16, packed_t1,
+    # use_lower_bound, conv_dim_first (lower_bound / norm_eps are runtime).
     flags = (False, True)
-    assert {(args[-6], args[-5], args[-1]) for args in compiled} == {
+    assert {(args[-4], args[-3], args[-1]) for args in compiled} == {
         (state_is_bf16, packed_t1, conv_dim_first)
         for state_is_bf16 in flags
         for packed_t1 in flags
@@ -632,7 +630,9 @@ def test_fused_kda_decode_cache_key_distinguishes_state_and_gate(monkeypatch):
             for lower_bound in (-5.0, None):
                 for conv_dim_first in (False, True):
                     kernel_module._get_compiled_kernel(
-                        state_dtype, lower_bound, 1e-5, conv_dim_first=conv_dim_first
+                        state_dtype,
+                        lower_bound is not None,
+                        conv_dim_first=conv_dim_first,
                     )
     finally:
         kernel_module._get_compiled_kernel.cache_clear()
