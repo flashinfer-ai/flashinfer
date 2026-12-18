@@ -20,8 +20,12 @@ bfloat16, but float16 and bfloat16 inputs cannot be mixed within a call. Its
 ``logical_indices`` is int32
 ``[rows, selection_width + 1]`` whose last column holds each row's valid token
 count. ``out`` defaults to the gate dtype. The paged MQA indexer logits kernels
-compute ``sum_h relu(q . k)`` over a float16 or bfloat16 paged KV cache for
-decode and packed prefill.
+compute ``sum_h relu(q . k)`` for decode and packed prefill over a float16 or
+bfloat16 paged KV cache with float16, bfloat16 or FP8 E4M3 queries; FP8 E4M3
+may combine with either cache dtype, float16 and bfloat16 cannot be mixed, and
+bfloat16 formats require compute capability 8.0 or newer. Writable outputs
+(``out`` and ``logits``) must not have internally overlapping elements or
+overlap any input tensor.
 
 Supported devices are identified by ``qsa_native_arch_supported``; newer
 capabilities keep FlashInfer's dedicated QSA implementations and are rejected

@@ -147,6 +147,17 @@ def _check_int(value: Any, name: str, *, minimum: Optional[int] = None) -> int:
     return result
 
 
+def _check_scale(value: Any, name: str, op_name: str) -> float:
+    message = f"{op_name} {name} must be a positive finite number"
+    _check(not isinstance(value, bool), message)
+    try:
+        scale = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(message) from None
+    _check(math.isfinite(scale) and scale > 0, message)
+    return scale
+
+
 def _check_capability(device: torch.device, op_name: str) -> tuple[int, int]:
     _check(device.type == "cuda", f"{op_name} requires CUDA tensors")
     major, minor = get_compute_capability(device)
@@ -322,11 +333,24 @@ def _check_indexer_common(
 
 
 def _check_indexer_layout(
-    q: torch.Tensor, k_cache: torch.Tensor, logits: torch.Tensor
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    page_table: torch.Tensor,
+    visible_blocks: torch.Tensor,
+    logits: torch.Tensor,
+    query_start_loc: Optional[torch.Tensor] = None,
 ) -> None:
     _check_aligned_tensors(
-        ((q, "q", 4), (k_cache, "k_cache", 16), (logits, "logits", 4))
+        (
+            (q, "q", 4),
+            (k_cache, "k_cache", 16),
+            (page_table, "page_table", 4),
+            (visible_blocks, "visible_blocks", 4),
+            (logits, "logits", 4),
+        )
     )
+    if query_start_loc is not None:
+        _check_aligned(query_start_loc, "query_start_loc", 4)
     _check_no_aliased_rows(logits, "logits")
 
 
@@ -408,15 +432,17 @@ def qsa_sparse_paged_attention(
     out : torch.Tensor, optional
         Optional output matching ``q`` in shape, ``output_gate`` in dtype
         (float16 or bfloat16), and on the same device. A new tensor is
-        allocated when omitted. Must not have internally overlapping elements.
+        allocated when omitted. Must not have internally overlapping elements
+        or overlap any input tensor.
     k_scale : float, optional
-        Score scale for FP8 caches; required with ``v_scale`` when the cache
-        dtype is float8_e4m3fn. Ignored and forced to 1.0 for 16-bit caches.
-        Defaults to ``None``.
+        Positive finite score scale for FP8 caches; required with ``v_scale``
+        when the cache dtype is float8_e4m3fn. Ignored and forced to 1.0 for
+        16-bit caches. Defaults to ``None``.
     v_scale : float, optional
-        Value scale for FP8 caches, applied after softmax normalization;
-        required with ``k_scale`` when the cache dtype is float8_e4m3fn.
-        Ignored and forced to 1.0 for 16-bit caches. Defaults to ``None``.
+        Positive finite value scale for FP8 caches, applied after softmax
+        normalization; required with ``k_scale`` when the cache dtype is
+        float8_e4m3fn. Ignored and forced to 1.0 for 16-bit caches. Defaults
+        to ``None``.
     output_gate : torch.Tensor
         Contiguous float16 or bfloat16 ``[rows, num_qo_heads, 256]`` gate with
         the shape of ``q``.
@@ -487,6 +513,8 @@ def qsa_sparse_paged_attention(
         k_scale is not None and v_scale is not None,
         "k_scale and v_scale are required for FP8 caches",
     )
+    k_scale_value = _check_scale(k_scale, "k_scale", "qsa_sparse_paged_attention")
+    v_scale_value = _check_scale(v_scale, "v_scale", "qsa_sparse_paged_attention")
     _check(
         output_gate.shape == q.shape
         and output_gate.dtype in _OUTPUT_DTYPES
@@ -519,6 +547,9 @@ def qsa_sparse_paged_attention(
             (q, "q", 4),
             (k_cache, "k_cache", 16),
             (v_cache, "v_cache", 16),
+            (logical_indices, "logical_indices", 4),
+            (block_table, "block_table", 4),
+            (token_to_req, "token_to_req", 4),
             (output_gate, "output_gate", 4),
             (out, "out", 4),
         )
@@ -541,8 +572,8 @@ def qsa_sparse_paged_attention(
     num_splits = _native_num_splits(
         num_rows, num_kv_heads, num_tiles, kv_format, device
     )
-    score_scale = float(k_scale) * math.log2(math.e) / math.sqrt(head_dim)
-    output_scale = float(v_scale)
+    score_scale = k_scale_value * math.log2(math.e) / math.sqrt(head_dim)
+    output_scale = v_scale_value
     module.run(
         q,
         k_cache,
@@ -595,7 +626,7 @@ def qsa_paged_mqa_logits(
         FP32 ``[num_rows, logits_width]`` output with
         ``logits_width >= table_width * page_size`` and a unit last stride when
         its last dimension exceeds one. Written in place and returned; must not
-        have internally overlapping elements.
+        have internally overlapping elements or overlap any input tensor.
     decode_query_len : int
         Number of decode queries per request; must be at least 1 and satisfy
         ``num_rows == num_requests * decode_query_len``.
@@ -628,7 +659,7 @@ def qsa_paged_mqa_logits(
         f"indexer num_heads must be in [1, {_INDEXER_MAX_HEADS}]",
     )
     _check_same_device(q.device, k_cache, page_table, visible_blocks, logits)
-    _check_indexer_layout(q, k_cache, logits)
+    _check_indexer_layout(q, k_cache, page_table, visible_blocks, logits)
     _check_bf16_capability(capability, (q.dtype, k_cache.dtype), "qsa_paged_mqa_logits")
     q_format = _q_format(q.dtype)
     kv_format = _kv_format(k_cache.dtype)
@@ -689,7 +720,8 @@ def qsa_paged_mqa_prefill_logits(
     logits : torch.Tensor
         FP32 ``[num_queries, logits_width]`` output with a unit last stride
         when its last dimension exceeds one. Written in place and returned;
-        must not have internally overlapping elements.
+        must not have internally overlapping elements or overlap any input
+        tensor.
     max_query_len : int
         Upper bound on the per-request query length used to size the launch
         grid; must be at least 1.
@@ -736,7 +768,9 @@ def qsa_paged_mqa_prefill_logits(
     _check_same_device(
         q.device, k_cache, page_table, query_start_loc, visible_blocks, logits
     )
-    _check_indexer_layout(q, k_cache, logits)
+    _check_indexer_layout(
+        q, k_cache, page_table, visible_blocks, logits, query_start_loc
+    )
     _check_bf16_capability(
         capability, (q.dtype, k_cache.dtype), "qsa_paged_mqa_prefill_logits"
     )

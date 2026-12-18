@@ -21,6 +21,7 @@ from .core import (
     gen_jit_spec,
     refresh_current_compilation_context,
 )
+from .cpp_ext import is_cuda_version_at_least
 
 
 def qsa_native_arch_supported(major: int, minor: int | str) -> bool:
@@ -51,6 +52,9 @@ def gen_qsa_native_module() -> JitSpec:
     # FP8 decode uses FlashInfer's shared vec_cast converter. Bfloat16 inputs,
     # outputs and gates require native bfloat16 support (compute capability
     # 8.0+); kernels for older targets trap rather than emulate BF16 in software.
+    if not is_cuda_version_at_least("11.8"):
+        # cuda_fp8.h requires CUDA >= 11.8.
+        raise RuntimeError("QSA native compilation requires CUDA 11.8 or newer")
     compilation_context = current_compilation_context
     if not compilation_context.TARGET_CUDA_ARCHS:
         compilation_context = refresh_current_compilation_context()

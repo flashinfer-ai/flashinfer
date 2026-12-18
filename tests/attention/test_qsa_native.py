@@ -6,9 +6,9 @@
 The tests follow the structure of FlashInfer's attention tests: helper
 builders for inputs and float32 references, parametrized numerical checks, a
 changed-selection CUDA graph replay test, and invalid-input validation.  Input
-distributions deliberately include random, uniform, discrete palettes, zeros,
-constants, deterministic ramps/alternating signs, one-hot queries, and all
-finite e4m3fn codes so a layout bug cannot hide behind Gaussian data.
+distributions deliberately include random, discrete palettes, deterministic
+ramps, one-hot queries, zeros, gates, and all finite e4m3fn codes so a layout
+bug cannot hide behind Gaussian data.
 """
 
 import ctypes
@@ -1296,6 +1296,12 @@ def test_attention_invalid_inputs():
         )
         bad["v_cache"] = torch.empty_like(bad["k_cache"])
         _call_attention(bad)
+    for field in ("k_scale", "v_scale"):
+        for bad_scale in (float("nan"), float("inf"), 0.0, -1.0, True):
+            bad = dict(case)
+            bad[field] = bad_scale
+            with pytest.raises(ValueError, match="positive finite"):
+                _call_attention(bad)
 
 
 @pytest.mark.parametrize("num_splits", [1, 2])
@@ -2476,6 +2482,29 @@ def test_native_public_apis_reject_bfloat16_before_native_bf16_mma(
         )
 
 
+def test_default_route_reports_bfloat16_capability_on_older_devices(monkeypatch):
+    monkeypatch.setattr(sparse_mod, "get_compute_capability", lambda device: (7, 5))
+    q = torch.empty(1, 6, 256, dtype=torch.bfloat16, device=_DEVICE)
+    k_cache = torch.empty(1, 64, 1, 256, dtype=torch.bfloat16, device=_DEVICE)
+    v_cache = torch.empty_like(k_cache)
+    logical_indices = torch.zeros(1, 2, dtype=torch.int32, device=_DEVICE)
+    block_table = torch.zeros(1, 1, dtype=torch.int32, device=_DEVICE)
+    token_to_req = torch.zeros(1, dtype=torch.int32, device=_DEVICE)
+    output_gate = torch.empty_like(q)
+    with pytest.raises(RuntimeError, match="8.0 or newer for native bfloat16"):
+        sparse_mod.qsa_sparse_paged_attention(
+            q,
+            k_cache,
+            v_cache,
+            logical_indices,
+            block_table,
+            token_to_req,
+            False,
+            output_gate=output_gate,
+            backend="default",
+        )
+
+
 @pytest.mark.parametrize("capability", [(7, 0), (10, 0), (12, 0)])
 def test_native_rejects_unsupported_architectures(monkeypatch, capability):
     monkeypatch.setattr(
@@ -2875,6 +2904,8 @@ def test_native_ffi_validation():
             "kv_format": 0,
             "out_format": 0,
             "num_splits": 1,
+            "score_scale": 1.0,
+            "output_scale": 1.0,
         }
         values.update(overrides)
         mod.run(
@@ -2886,8 +2917,8 @@ def test_native_ffi_validation():
             values["token_to_req"],
             values["gate"],
             values["out"],
-            1.0,
-            1.0,
+            values["score_scale"],
+            values["output_scale"],
             values["q_format"],
             values["kv_format"],
             values["out_format"],
@@ -2902,6 +2933,14 @@ def test_native_ffi_validation():
         expect_error("num_splits", run_attn, num_splits=bad_splits)
     for field, bad_value in (("q_format", 3), ("kv_format", 3), ("out_format", 2)):
         expect_error(field, run_attn, **{field: bad_value})
+    expect_error("format combination", run_attn, kv_format=1, out_format=1)
+    for field, bad_value in (
+        ("score_scale", float("nan")),
+        ("score_scale", float("inf")),
+        ("score_scale", 0.0),
+        ("output_scale", -1.0),
+    ):
+        expect_error("positive finite", run_attn, **{field: bad_value})
     expect_error("unexpected dtype", run_attn, q=attn["q"].float())
     expect_error("must be 3D", run_attn, q=attn["q"].reshape(8, 256))
     expect_error(
@@ -2974,6 +3013,7 @@ def test_native_ffi_validation():
 
     for field, bad_value in (("q_format", 3), ("kv_format", 1)):
         expect_error(field, run_logits, **{field: bad_value})
+    expect_error("format combination", run_logits, q_format=0, kv_format=2)
     for bad_len in (2**31, 0):
         expect_error("decode_query_len", run_logits, decode_query_len=bad_len)
     expect_error(
@@ -3028,6 +3068,7 @@ def test_native_ffi_validation():
     expect_error("max_query_len", run_prefill, max_query_len=0)
     expect_error("query_offset", run_prefill, query_offset=-1)
     expect_error("num_queries", run_prefill, num_queries=2**31)
+    expect_error("format combination", run_prefill, q_format=0, kv_format=2)
     expect_error(
         "query_start_loc", run_prefill, query_start_loc=pf["query_start_loc"][:-1]
     )
@@ -3057,6 +3098,47 @@ def test_native_ffi_validation():
         query_offset=empty_case["query_offset"],
         num_queries=0,
     )
+
+    if not _has_native_bf16():
+        bf16_q = torch.empty(1, 1, 128, dtype=torch.bfloat16, device=_DEVICE)
+        bf16_k = torch.empty(1, 16, 1, 128, dtype=torch.bfloat16, device=_DEVICE)
+        bf16_table = torch.zeros(1, 1, dtype=torch.int32, device=_DEVICE)
+        bf16_visible = torch.ones(1, dtype=torch.int32, device=_DEVICE)
+        bf16_logits = torch.empty(1, 16, dtype=torch.float32, device=_DEVICE)
+        with pytest.raises(RuntimeError, match="compute capability 8.0 or newer"):
+            mod.logits(
+                bf16_q,
+                bf16_k,
+                bf16_table,
+                bf16_visible,
+                bf16_logits,
+                1,
+                2,
+                2,
+            )
+        bf16_mode_q = torch.empty(1, 8, 256, dtype=torch.bfloat16, device=_DEVICE)
+        bf16_mode_kv = torch.empty(1, 16, 1, 256, dtype=torch.bfloat16, device=_DEVICE)
+        bf16_indices = torch.zeros(1, 2, dtype=torch.int32, device=_DEVICE)
+        bf16_token = torch.zeros(1, dtype=torch.int32, device=_DEVICE)
+        bf16_gate = torch.empty_like(bf16_mode_q)
+        bf16_out = torch.empty_like(bf16_mode_q)
+        with pytest.raises(RuntimeError, match="compute capability 8.0 or newer"):
+            mod.run(
+                bf16_mode_q,
+                bf16_mode_kv,
+                bf16_mode_kv,
+                bf16_indices,
+                bf16_table,
+                bf16_token,
+                bf16_gate,
+                bf16_out,
+                1.0,
+                1.0,
+                2,
+                2,
+                1,
+                1,
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -3626,6 +3708,17 @@ def test_aot_native_qsa_requires_cuda_11_8(monkeypatch, cuda_version, expected):
 
 
 @pytest.mark.cpu_only
+def test_qsa_native_jit_requires_cuda_11_8(monkeypatch):
+    import flashinfer.jit.qsa_native as jit_qsa_native
+
+    monkeypatch.setattr(
+        jit_qsa_native, "is_cuda_version_at_least", lambda version: False
+    )
+    with pytest.raises(RuntimeError, match="CUDA 11.8 or newer"):
+        jit_qsa_native.gen_qsa_native_module()
+
+
+@pytest.mark.cpu_only
 def test_qsa_native_jit_refreshes_empty_compilation_context(monkeypatch):
     import flashinfer.jit.qsa_native as jit_qsa_native
 
@@ -3656,6 +3749,9 @@ def test_qsa_native_jit_refreshes_empty_compilation_context(monkeypatch):
         jit_qsa_native, "refresh_current_compilation_context", fake_refresh
     )
     monkeypatch.setattr(jit_qsa_native, "gen_jit_spec", fake_gen_jit_spec)
+    monkeypatch.setattr(
+        jit_qsa_native, "is_cuda_version_at_least", lambda version: True
+    )
 
     assert jit_qsa_native.gen_qsa_native_module() == "spec"
     assert refresh_calls == [True]

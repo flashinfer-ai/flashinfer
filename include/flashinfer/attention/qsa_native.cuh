@@ -402,7 +402,8 @@ __device__ __forceinline__ AttnRowHeadState attn_row_head_state(const Params& p,
   const int safe_req = min(max(request, 0), p.num_requests - 1);
   const int raw_valid_count = p.indices[row * p.indices_stride_row + p.topk];
   s.valid_count = min(max(raw_valid_count, 0), p.topk);
-  s.tile_limit = (s.valid_count + kTileTokens - 1) / kTileTokens;
+  s.tile_limit =
+      static_cast<int>((static_cast<int64_t>(s.valid_count) + kTileTokens - 1) / kTileTokens);
   if (s.tile_limit > p.num_tiles) s.tile_limit = p.num_tiles;
   s.first_head = kv_head * p.group_size;
   s.q_head_base = static_cast<int64_t>(s.first_head) * p.q_stride_head;
@@ -1014,14 +1015,20 @@ struct PrefillTileRange {
 
 template <typename Params>
 __device__ __forceinline__ PrefillTileRange prefill_tile_range(const Params& p, int request) {
-  const int query_base = p.query_start_loc[0];
-  const int req_start = max(p.query_start_loc[request] - query_base, p.query_offset);
-  const int req_end =
-      min(p.query_start_loc[request + 1] - query_base, p.query_offset + p.num_queries);
+  const int64_t query_base = p.query_start_loc[0];
+  const int64_t chunk_start = p.query_offset;
+  const int64_t chunk_end = static_cast<int64_t>(p.query_offset) + p.num_queries;
+  int64_t req_start = static_cast<int64_t>(p.query_start_loc[request]) - query_base;
+  int64_t req_end = static_cast<int64_t>(p.query_start_loc[request + 1]) - query_base;
+  if (req_start < chunk_start) req_start = chunk_start;
+  if (req_start > chunk_end) req_start = chunk_end;
+  if (req_end < chunk_start) req_end = chunk_start;
+  if (req_end > chunk_end) req_end = chunk_end;
+  if (req_end < req_start) req_end = req_start;
   const int max_cols = min(p.columns, p.logits_width);
   const int num_col_tiles = static_cast<int>(
       (static_cast<int64_t>(max_cols) + kIndexerPrefillTileCols - 1) / kIndexerPrefillTileCols);
-  return {req_start, req_end, num_col_tiles};
+  return {static_cast<int>(req_start), static_cast<int>(req_end), num_col_tiles};
 }
 
 template <typename Params>
@@ -1141,7 +1148,7 @@ __global__ void __launch_bounds__(kThreads) paged_mqa_logits_kernel(const Logits
 // ---------------------------------------------------------------------------
 // QSA prefill indexer MQA scoring kernel: logits[row, col] = sum_h relu(q[row,h]·k[col])
 // for packed prefill rows, bounded chunks of the logits workspace, and
-// variable visible-column prefixes per row. k_cache is FP16
+// variable visible-column prefixes per row. k_cache is float16 or bfloat16
 // [blocks, page_size, 1, 128]. One CTA covers one request, up to 64 query rows
 // and 64 compressed columns; 8 warps share the 64-column K tile and each warp
 // consumes a different subset of query rows for tensor-core reuse.
@@ -1190,6 +1197,9 @@ __device__ __forceinline__ void paged_mqa_prefill_logits_tensor_body(const Prefi
   const int g = lane >> 2;
   const int t = lane & 3;
 
+  const int64_t row_tiles =
+      (static_cast<int64_t>(range.req_end) - range.req_start + kIndexerPrefillTileRows - 1) /
+      kIndexerPrefillTileRows;
   // Grid-stride over column tiles so a wider logits workspace can exceed the
   // grid.z limit while still covering every column.
   for (int col_tile = blockIdx.z; col_tile < range.num_col_tiles; col_tile += gridDim.z) {
@@ -1197,9 +1207,10 @@ __device__ __forceinline__ void paged_mqa_prefill_logits_tensor_body(const Prefi
 
     // Grid-stride over row tiles so a max_query_len smaller than the actual
     // request length still covers every row of the chunk.
-    for (int row_tile = blockIdx.y;; row_tile += gridDim.y) {
-      const int row_start = range.req_start + row_tile * kIndexerPrefillTileRows;
-      if (row_start >= range.req_end) break;
+    for (int64_t row_tile = blockIdx.y; row_tile < row_tiles;
+         row_tile += static_cast<int64_t>(gridDim.y)) {
+      const int row_start = static_cast<int>(static_cast<int64_t>(range.req_start) +
+                                             row_tile * kIndexerPrefillTileRows);
       const int tile_rows = min(kIndexerPrefillTileRows, range.req_end - row_start);
       const int max_visible =
           prefill_tile_max_visible(p, row_start, tile_rows, tid, s_width, s_max_visible);

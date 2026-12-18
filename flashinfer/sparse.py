@@ -2345,6 +2345,17 @@ def _qsa_check(condition: bool, message: str) -> None:
         raise ValueError(message)
 
 
+def _qsa_check_scale(value: Any, name: str) -> float:
+    message = f"{name} must be a positive finite number"
+    _qsa_check(not isinstance(value, bool), message)
+    try:
+        scale = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(message) from None
+    _qsa_check(math.isfinite(scale) and scale > 0, message)
+    return scale
+
+
 def _qsa_check_aligned(
     tensor: torch.Tensor, name: str, num_bytes: int, stride: Tuple[int, ...]
 ) -> None:
@@ -2445,11 +2456,7 @@ def _qsa_native_eligible(
         return False
     if not _qsa_default_arch_supported(capability[0]):
         return True
-    return (
-        q.dtype != torch.bfloat16
-        or k_cache.dtype == torch.float16
-        or output_gate.dtype != torch.bfloat16
-    )
+    return q.dtype != torch.bfloat16 or output_gate.dtype != torch.bfloat16
 
 
 def _qsa_sparse_paged_attention_default(
@@ -2494,6 +2501,16 @@ def _qsa_sparse_paged_attention_default(
     device = q.device
     major, minor = get_compute_capability(device)
     if not _qsa_default_arch_supported(major):
+        if (
+            major < 8
+            and qsa_native_arch_supported(major, minor)
+            and _qsa_native_formats_supported(q, k_cache, output_gate)
+            and torch.bfloat16 in (q.dtype, k_cache.dtype, output_gate.dtype)
+        ):
+            raise RuntimeError(
+                "QSA sparse paged attention requires compute capability 8.0 or newer "
+                f"for native bfloat16, got compute capability {major}.{minor}"
+            )
         raise RuntimeError(
             "QSA sparse paged attention supports SM80 through SM90 and SM12x, "
             f"got SM{major}x"
@@ -2571,6 +2588,8 @@ def _qsa_sparse_paged_attention_default(
     _qsa_check(
         k_scale is not None and v_scale is not None, "k_scale and v_scale are required"
     )
+    k_scale_value = _qsa_check_scale(k_scale, "k_scale")
+    v_scale_value = _qsa_check_scale(v_scale, "v_scale")
     _qsa_check(
         output_gate.shape == q.shape
         and output_gate.dtype == torch.bfloat16
@@ -2623,8 +2642,8 @@ def _qsa_sparse_paged_attention_default(
         token_to_req,
         output_gate,
         out,
-        float(k_scale) * math.log2(math.e) / math.sqrt(head_dim),
-        float(v_scale),
+        k_scale_value * math.log2(math.e) / math.sqrt(head_dim),
+        v_scale_value,
         kv_format,
         num_splits,
     )
@@ -2922,8 +2941,8 @@ def qsa_sparse_paged_attention(
         with ``output_gate``'s dtype is
         allocated.
     k_scale, v_scale : float
-        Global (NVFP4) or per-tensor (FP8) dequantization scales of K and V; required for those
-        caches and ignored for FP16 and BF16.
+        Positive finite global (NVFP4) or per-tensor (FP8) dequantization scales of K and V;
+        required for those caches and ignored for FP16 and BF16.
     output_gate : torch.Tensor
         Contiguous gate with the shape of ``q``. BF16 for the default implementation;
         float16 or bfloat16 (bfloat16 requires compute capability 8.0+) matching ``out``

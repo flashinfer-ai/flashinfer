@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 // QSA native sparse-attention kernel (K/V tile buffer shared; see qsa_native.cuh).
+#include <cmath>
 #include <cstdint>
 #include <flashinfer/attention/qsa_native.cuh>
 #include <limits>
@@ -55,6 +56,14 @@ int checked_int(int64_t value, const char* name) {
   return static_cast<int>(value);
 }
 
+bool device_supports_bf16(int device_id) {
+  ffi::CUDADeviceGuard guard(device_id);
+  int major = 0;
+  TVM_FFI_ICHECK_EQ(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device_id),
+                    cudaSuccess);
+  return major >= 8;
+}
+
 void check_tensor(const TensorView& tensor, const char* name, DLDataType dtype, int ndim,
                   int device_id) {
   TVM_FFI_CHECK(tensor.device().device_type == kDLCUDA, ValueError)
@@ -93,6 +102,8 @@ void check_no_aliased_rows(const TensorView& tensor, const char* name) {
   for (int i = 0; i < last; ++i) {
     if (tensor.size(i) <= 1) continue;
     int64_t stride = tensor.strides()[i];
+    TVM_FFI_CHECK(stride != std::numeric_limits<int64_t>::min(), ValueError)
+        << name << " stride overflows";
     if (stride < 0) stride = -stride;
     TVM_FFI_CHECK(active < 2, ValueError) << name << " has too many strided outer dimensions";
     sizes[active] = tensor.size(i);
@@ -113,12 +124,17 @@ void check_no_aliased_rows(const TensorView& tensor, const char* name) {
     std::swap(first_n, second_n);
     std::swap(first_s, second_s);
   }
+  TVM_FFI_CHECK(first_s <= std::numeric_limits<int64_t>::max() / (first_n - 1), ValueError)
+      << name << " strides overflow";
+  TVM_FFI_CHECK(second_s <= std::numeric_limits<int64_t>::max() / (second_n - 1), ValueError)
+      << name << " strides overflow";
   // Adjacent slots in the iterated dimension are at least width apart.
   // Check whether any slot of the other dimension lands closer than width.
   for (int64_t i = 1; i < first_n; ++i) {
     const int64_t target = i * first_s;
     int64_t quotient = target / second_s;
-    if (2 * (target % second_s) >= second_s) ++quotient;
+    const int64_t remainder = target % second_s;
+    if (remainder >= second_s - remainder) ++quotient;
     int64_t other = quotient < 1 ? 1 : quotient;
     if (other > second_n - 1) other = second_n - 1;
     const int64_t diff = target - other * second_s;
@@ -135,12 +151,17 @@ void check_alignment(const TensorView& tensor, const char* name, uint64_t num_by
     const int64_t size = tensor.size(i);
     const int64_t stride = tensor.strides()[i];
     if (size > 1 && stride != 0) {
+      TVM_FFI_CHECK(stride != std::numeric_limits<int64_t>::min(), ValueError)
+          << name << " stride overflows";
       outer_gcd = std::gcd(outer_gcd, stride);
     }
   }
   const uint64_t base = reinterpret_cast<uintptr_t>(tensor.data_ptr());
-  const uint64_t outer_bytes =
-      static_cast<uint64_t>(get_element_size(tensor)) * static_cast<uint64_t>(outer_gcd);
+  const uint64_t elem = static_cast<uint64_t>(get_element_size(tensor));
+  TVM_FFI_CHECK(static_cast<uint64_t>(outer_gcd) <= std::numeric_limits<uint64_t>::max() / elem,
+                ValueError)
+      << name << " strides overflow";
+  const uint64_t outer_bytes = elem * static_cast<uint64_t>(outer_gcd);
   TVM_FFI_CHECK(
       (last_size <= 1 || last_stride == 1) && std::gcd(base, outer_bytes) % num_bytes == 0,
       ValueError)
@@ -292,8 +313,14 @@ void check_indexer_common(const TensorView& q, const TensorView& k_cache,
                           int64_t kv_format, IndexerArgs* args) {
   const DLDataType q_dtype = format_dtype(q_format, "q_format");
   const DLDataType kv_dtype = indexer_kv_format_dtype(kv_format, "kv_format");
+  const int q_fmt = static_cast<int>(q_format);
+  const int kv_fmt = static_cast<int>(kv_format);
+  TVM_FFI_CHECK(qsa_native::qsa_kv_formats_compatible(q_fmt, kv_fmt), ValueError)
+      << "unsupported indexer q/kv format combination";
   TVM_FFI_CHECK(q.device().device_type == kDLCUDA, ValueError) << "q must be a CUDA tensor";
   const int device_id = q.device().device_id;
+  TVM_FFI_CHECK(!(q_fmt == 2 || kv_fmt == 2) || device_supports_bf16(device_id), RuntimeError)
+      << "QSA native bfloat16 indexer requires compute capability 8.0 or newer";
   check_tensor(q, "q", q_dtype, 3, device_id);
   check_tensor(k_cache, "k_cache", kv_dtype, 4, device_id);
   check_tensor(page_table, "page_table", dl_int32, 2, device_id);
@@ -344,6 +371,9 @@ void check_indexer_layouts(const TensorView& q, const TensorView& k_cache,
   check_contiguous_1d(visible, "visible_blocks");
   check_alignment(q, "q", 4);
   check_alignment(k_cache, "k_cache", 16);
+  check_alignment(page_table, "page_table", 4);
+  if (query_start_loc != nullptr) check_alignment(*query_start_loc, "query_start_loc", 4);
+  check_alignment(visible, "visible_blocks", 4);
   check_alignment(logits, "logits", 4);
   check_no_aliased_rows(logits, "logits");
 }
@@ -404,11 +434,25 @@ void QsaNativeSparsePagedAttentionRun(TensorView q, TensorView k_data, TensorVie
   const DLDataType q_dtype = format_dtype(q_format, "q_format");
   const DLDataType kv_dtype = format_dtype(kv_format, "kv_format");
   const DLDataType out_dtype = out_format_dtype(out_format, "out_format");
+  const int q_fmt = static_cast<int>(q_format);
+  const int kv_fmt = static_cast<int>(kv_format);
+  const int out_fmt = static_cast<int>(out_format);
   TVM_FFI_CHECK(num_splits >= 1 && num_splits <= qsa_native::kMaxSplits, ValueError)
       << "num_splits must be in [1, " << qsa_native::kMaxSplits << "]";
+  TVM_FFI_CHECK(qsa_native::qsa_attn_formats_compatible(q_fmt, kv_fmt, out_fmt), ValueError)
+      << "unsupported attention q/kv/out format combination";
+  const float score_scale_f = static_cast<float>(score_scale);
+  const float output_scale_f = static_cast<float>(output_scale);
+  TVM_FFI_CHECK(std::isfinite(score_scale_f) && score_scale_f > 0, ValueError)
+      << "score_scale must be positive finite";
+  TVM_FFI_CHECK(std::isfinite(output_scale_f) && output_scale_f > 0, ValueError)
+      << "output_scale must be positive finite";
 
   TVM_FFI_CHECK(q.device().device_type == kDLCUDA, ValueError) << "q must be a CUDA tensor";
   const int device_id = q.device().device_id;
+  TVM_FFI_CHECK(!(q_fmt == 2 || kv_fmt == 2 || out_fmt == 1) || device_supports_bf16(device_id),
+                RuntimeError)
+      << "QSA native bfloat16 attention requires compute capability 8.0 or newer";
   check_tensor(q, "q", q_dtype, 3, device_id);
   check_tensor(k_data, "k_data", kv_dtype, 4, device_id);
   check_tensor(v_data, "v_data", kv_dtype, 4, device_id);
@@ -471,6 +515,9 @@ void QsaNativeSparsePagedAttentionRun(TensorView q, TensorView k_data, TensorVie
   check_alignment(q, "q", 4);
   check_alignment(k_data, "k_data", 16);
   check_alignment(v_data, "v_data", 16);
+  check_alignment(indices, "indices", 4);
+  check_alignment(block_table, "block_table", 4);
+  check_alignment(token_to_req, "token_to_req", 4);
   check_alignment(gate, "gate", 4);
   check_alignment(out, "out", 4);
   check_no_aliased_rows(out, "out");
@@ -502,8 +549,8 @@ void QsaNativeSparsePagedAttentionRun(TensorView q, TensorView k_data, TensorVie
   p.gate_stride_head = gate.strides()[1] * 2;
   p.out_stride_row = out.strides()[0] * 2;
   p.out_stride_head = out.strides()[1] * 2;
-  p.score_scale = static_cast<float>(score_scale);
-  p.output_scale = static_cast<float>(output_scale);
+  p.score_scale = score_scale_f;
+  p.output_scale = output_scale_f;
   p.num_rows = num_rows;
   p.num_qo_heads = num_qo_heads;
   p.num_kv_heads = num_kv_heads;
