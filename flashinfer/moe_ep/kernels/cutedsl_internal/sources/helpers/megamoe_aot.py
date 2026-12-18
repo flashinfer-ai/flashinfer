@@ -21,17 +21,21 @@ def make_megamoe_aot_callable(function, kernel):
     ready = 2 if kernel.helper_expert_count == 0 else 0
     defaults = (None,) * (ready + trailing)
     wrapper = make_kwargs_wrapper(function, argument_names, arg_defaults=defaults)
-    # A bias is an operand of the compiled entry when the problem has it: there, omitted is an error, not None.
+    # A bias (or the RMSNorm weight and eps) is an operand of the compiled entry when the problem has it: there,
+    # omitted is an error, not None.
     bias_positions = {
         name: argument_names.index(name) for name in ("fc1_bias", "fc2_bias") if getattr(kernel, name, False)
     }
+    if getattr(kernel, "rms_norm", False) and "rms_weight" in argument_names:
+        bias_positions.update({name: argument_names.index(name) for name in ("rms_weight", "rms_eps")})
     if not bias_positions:
         return wrapper
 
     def call_with_bias_operands(*args, **kwargs):
         for name, position in bias_positions.items():
             if (args[position] if position < len(args) else kwargs.get(name)) is None:
-                raise ValueError(f"{name} is an operand of this kernel (the problem has {name}=True): pass the tensor.")
+                flag = "rms_norm" if name.startswith("rms_") else name
+                raise ValueError(f"{name} is an operand of this kernel (the problem has {flag}=True): pass it.")
         return wrapper(*args, **kwargs)
 
     return call_with_bias_operands
