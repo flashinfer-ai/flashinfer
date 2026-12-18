@@ -23,7 +23,7 @@ from flashinfer.fused_moe import (
     QuantFormat,
     ReLU2,
 )
-from flashinfer.fused_moe.batch_invariant.runner import BatchInvariantMoeRunner
+from flashinfer.fused_moe.batch_invariant.runner import BatchInvariantBf16Runner
 from flashinfer.fused_moe.batch_invariant.runner_fp4 import BatchInvariantFp4Runner
 from flashinfer.fused_moe.batch_invariant.runner_fp8 import (
     BatchInvariantFp8PerTensorRunner,
@@ -51,7 +51,7 @@ def _rand_e4m3(shape: tuple[int, ...], seed: int) -> torch.Tensor:
 
 def test_backend_keys_match_runners_and_weight_pack():
     pairs = [
-        (BatchInvariantBf16Config, BatchInvariantMoeRunner),
+        (BatchInvariantBf16Config, BatchInvariantBf16Runner),
         (BatchInvariantFp8BlockConfig, BatchInvariantFp8BlockRunner),
         (BatchInvariantFp8PerTensorConfig, BatchInvariantFp8PerTensorRunner),
         (BatchInvariantFp4Config, BatchInvariantFp4Runner),

@@ -37,7 +37,7 @@ from flashinfer.fused_moe import (
     SwiGLU,
 )
 from flashinfer.fused_moe.layer import NoEligibleBackend
-from flashinfer.fused_moe.batch_invariant.runner import BatchInvariantMoeRunner
+from flashinfer.fused_moe.batch_invariant.runner import BatchInvariantBf16Runner
 from flashinfer.fused_moe.batch_invariant.runner_fp4 import BatchInvariantFp4Runner
 from flashinfer.fused_moe.batch_invariant.runner_fp8 import (
     BatchInvariantFp8PerTensorRunner,
@@ -242,7 +242,7 @@ def test_execution_config_tune_max_num_tokens_none_and_validation():
 def test_batch_invariant_runners_declare_no_max_tokens_ceiling():
     assert MoERunner.requires_max_tokens_ceiling is True
     for cls in (
-        BatchInvariantMoeRunner,
+        BatchInvariantBf16Runner,
         BatchInvariantFp8PerTensorRunner,
         BatchInvariantFp8BlockRunner,
         BatchInvariantFp4Runner,
@@ -357,8 +357,8 @@ def test_moe_layer_init_filters_ceiling_requiring_backends(monkeypatch):
 
     # BatchInvariantBf16Config passes the ceiling filter (requires_max_tokens_ceiling=False)
     # and reaches check_support() / build() rather than being skipped.
-    monkeypatch.setattr(BatchInvariantMoeRunner, "check_support", lambda self: None)
-    monkeypatch.setattr(BatchInvariantMoeRunner, "build", lambda self: None)
+    monkeypatch.setattr(BatchInvariantBf16Runner, "check_support", lambda self: None)
+    monkeypatch.setattr(BatchInvariantBf16Runner, "build", lambda self: None)
     bi_cfg = MoEConfig(
         routing=RoutingConfig(num_experts=8, top_k=2),
         quant=QuantConfig(weight=QuantFormat.BF16, activation=QuantFormat.BF16),
@@ -369,7 +369,7 @@ def test_moe_layer_init_filters_ceiling_requiring_backends(monkeypatch):
         execution=ExecutionConfig(tune_max_num_tokens=None),
     )
     bi_layer = MoELayer(bi_cfg, device=torch.device("cpu"))
-    assert [type(r) for r in bi_layer.runners] == [BatchInvariantMoeRunner]
+    assert [type(r) for r in bi_layer.runners] == [BatchInvariantBf16Runner]
 
 
 @pytest.mark.cpu_only

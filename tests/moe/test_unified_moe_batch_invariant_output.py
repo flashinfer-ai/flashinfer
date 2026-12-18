@@ -24,7 +24,7 @@ from flashinfer.fused_moe import (
     RoutingInputMode,
     SwiGLU,
 )
-from flashinfer.fused_moe.batch_invariant.runner import BatchInvariantMoeRunner
+from flashinfer.fused_moe.batch_invariant.runner import BatchInvariantBf16Runner
 from flashinfer.fused_moe.batch_invariant.runner_fp4 import BatchInvariantFp4Runner
 from flashinfer.fused_moe.batch_invariant.runner_fp8 import (
     BatchInvariantFp8PerTensorRunner,
@@ -145,7 +145,7 @@ def test_bi_bf16_act_output_and_unbounded_ceiling():
     w2 = (torch.randn(E, H, I, generator=g) * 0.05).to(device, torch.bfloat16)
     view = BatchInvariantBf16Config.prepare_weights(w1, w2, activation=SwiGLU())
     pack = MoEWeightPack({})
-    pack.prepare_for(BatchInvariantMoeRunner.backend_key, view)
+    pack.prepare_for(BatchInvariantBf16Runner.backend_key, view)
 
     cfg = MoEConfig(
         routing=RoutingConfig(num_experts=E, top_k=k),

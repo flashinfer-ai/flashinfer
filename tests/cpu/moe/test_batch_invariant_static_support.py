@@ -25,7 +25,7 @@ from flashinfer.fused_moe import (
     RoutingConfig,
     SwiGLU,
 )
-from flashinfer.fused_moe.batch_invariant.runner import BatchInvariantMoeRunner
+from flashinfer.fused_moe.batch_invariant.runner import BatchInvariantBf16Runner
 from flashinfer.fused_moe.batch_invariant.runner_fp4 import BatchInvariantFp4Runner
 from flashinfer.fused_moe.batch_invariant.runner_fp8 import (
     BatchInvariantFp8PerTensorRunner,
@@ -96,7 +96,7 @@ def test_arch_only_supported_and_raise_on_unsupported(cfg_cls):
     [
         (
             BatchInvariantBf16Config,
-            BatchInvariantMoeRunner,
+            BatchInvariantBf16Runner,
             QuantConfig(weight=QuantFormat.BF16, activation=QuantFormat.BF16),
             516,
         ),

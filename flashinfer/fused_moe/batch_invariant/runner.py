@@ -1,6 +1,6 @@
 # Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
-"""The batch-invariant MoE backend of the unified MoE layer (``BatchInvariantBf16Config`` -> ``BatchInvariantMoeRunner``).
+"""The batch-invariant MoE backend of the unified MoE layer (``BatchInvariantBf16Config`` -> ``BatchInvariantBf16Runner``).
 
 The runner serves the bf16 classes on SM100 / SM103 / SM107, one declared chain per typed activation of the layer:
 ``SwiGLU`` with the default parameters is ``moe.bf16.swiglu``; a ``SwiGLU`` with other ``alpha`` / ``beta`` / ``limit``,
@@ -842,7 +842,7 @@ class BatchInvariantMoeRunnerBase(MoERunner):
         return self._launch(x, ids, wts, w, out, c1, c2, plan, inputs)
 
 
-class BatchInvariantMoeRunner(BatchInvariantMoeRunnerBase):
+class BatchInvariantBf16Runner(BatchInvariantMoeRunnerBase):
     """The unified layer's runner for the batch-invariant bf16 MoE classes."""
 
     backend_key = "batch_invariant_bf16"

@@ -56,7 +56,7 @@ from flashinfer.fused_moe import (
     TrtllmFp8BlockConfig,
 )
 from flashinfer.fused_moe.api import ALL_BACKEND_CONFIGS, _DEFAULT_BACKEND
-from flashinfer.fused_moe.batch_invariant.runner import BatchInvariantMoeRunner
+from flashinfer.fused_moe.batch_invariant.runner import BatchInvariantBf16Runner
 from flashinfer.fused_moe.batch_invariant.runner_fp8_block import (
     BatchInvariantFp8BlockRunner,
 )
@@ -282,7 +282,7 @@ def test_backend_is_registered_and_never_a_default_candidate():
     assert not BatchInvariantFp8BlockRunner.supports_quant(QuantConfig())
     assert (
         set(BatchInvariantDeepSeekFp8Runner.supported_activation_classes)
-        == set(BatchInvariantMoeRunner.supported_activation_classes)
+        == set(BatchInvariantBf16Runner.supported_activation_classes)
         == {
             SwiGLU,
             SwiGLUStep,

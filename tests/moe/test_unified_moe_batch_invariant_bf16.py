@@ -57,7 +57,7 @@ from flashinfer.fused_moe import (
 from flashinfer.fused_moe.api import ALL_BACKEND_CONFIGS, _DEFAULT_BACKEND
 from flashinfer.fused_moe.batch_invariant.runner import (
     MOE_BF16_ARCHS,
-    BatchInvariantMoeRunner,
+    BatchInvariantBf16Runner,
 )
 from flashinfer.fused_moe.layer import _BACKEND_RUNNERS
 from flashinfer.tllm_enums import RoutingMethodType
@@ -324,7 +324,7 @@ def _weights(w1: torch.Tensor, w2: torch.Tensor, act=_SWIGLU) -> MoEWeightPack:
         intermediate_size=w2.shape[2],
         activation=act,
     )
-    pack.prepare_for(BatchInvariantMoeRunner.backend_key, view)
+    pack.prepare_for(BatchInvariantBf16Runner.backend_key, view)
     return pack
 
 
@@ -366,7 +366,7 @@ def test_backend_is_registered_and_never_a_default_candidate():
     """The config is a known backend of the layer, mapped to its runner, absent from the default candidates (it is
     reached by naming it), and declares the three routing modes and every activation class of the layer."""
     assert BatchInvariantBf16Config in ALL_BACKEND_CONFIGS
-    assert _BACKEND_RUNNERS[BatchInvariantBf16Config] is BatchInvariantMoeRunner
+    assert _BACKEND_RUNNERS[BatchInvariantBf16Config] is BatchInvariantBf16Runner
     assert not any(
         isinstance(c, BatchInvariantBf16Config) for c in _DEFAULT_BACKEND.candidates
     )
@@ -375,12 +375,12 @@ def test_backend_is_registered_and_never_a_default_candidate():
         for a in (89, 90, 100, 103, 107, 110, 120, 121)
         if BatchInvariantBf16Config.supported(a)
     ] == [100, 103, 107]
-    assert set(BatchInvariantMoeRunner.supported_routing_modes) == {
+    assert set(BatchInvariantBf16Runner.supported_routing_modes) == {
         RoutingInputMode.FromLogits,
         RoutingInputMode.PackedPrecomputed,
         RoutingInputMode.UnpackedPrecomputed,
     }
-    assert set(BatchInvariantMoeRunner.supported_activation_classes) == {
+    assert set(BatchInvariantBf16Runner.supported_activation_classes) == {
         SwiGLU,
         SwiGLUStep,
         GeGLU,
@@ -669,7 +669,7 @@ def test_activation_of_covers_every_activation_config():
         for _, c in inspect.getmembers(A, inspect.isclass)
         if issubclass(c, ActivationConfig) and c is not ActivationConfig
     }
-    supported = set(BatchInvariantMoeRunner.supported_activation_classes)
+    supported = set(BatchInvariantBf16Runner.supported_activation_classes)
     assert len(supported) == 11
     assert classes == supported | {A.ClampedReLU2}
     assert {type(a) for a in ACTIVATIONS} == supported
@@ -1217,7 +1217,7 @@ def test_tuned_records_keep_the_pick_and_gemm2s_two_objects():
             (7168, 2048, 256, 8),
         ):
             base = [
-                BatchInvariantMoeRunner(
+                BatchInvariantBf16Runner(
                     config(QuantConfig(), BatchInvariantBf16Config(), k, E, I), dev
                 ),
                 BatchInvariantFp8PerTensorRunner(
@@ -1729,9 +1729,9 @@ def test_unsupported_device_raises_before_any_kernel():
     """The backend's runner on a CPU device fails its support check with the mode's error naming the class (no fallback, no
     kernel); the layer itself admits CUDA devices only, so the check is driven on the runner."""
     from flashinfer.batch_invariant import BatchInvariantUnsupportedError
-    from flashinfer.fused_moe.batch_invariant.runner import BatchInvariantMoeRunner
+    from flashinfer.fused_moe.batch_invariant.runner import BatchInvariantBf16Runner
 
-    runner = BatchInvariantMoeRunner(_config(8, 64, 256), torch.device("cpu"))
+    runner = BatchInvariantBf16Runner(_config(8, 64, 256), torch.device("cpu"))
     with pytest.raises(BatchInvariantUnsupportedError) as excinfo:
         runner._check_support()
     assert "moe.bf16" in str(excinfo.value) and "cpu" in str(excinfo.value)
@@ -2307,7 +2307,7 @@ def test_every_tactic_computes_the_class_and_autotuning_keeps_the_bits():
     layer = _layer(k, E, I)
     W = _weights(w1, w2)
     runner = layer.runners[0]
-    assert isinstance(runner, BatchInvariantMoeRunner)
+    assert isinstance(runner, BatchInvariantBf16Runner)
     pack = _logits_pack(x, logits)
     ref = bits(layer(pack, W))
     inputs = runner.pack_inputs(pack, W)
@@ -2455,7 +2455,7 @@ def test_unsupported_inputs_raise_and_nothing_falls_back():
     k, H, I, E = 6, 512, 256, 64
     errors = (BatchInvariantUnsupportedError, RuntimeError, NotImplementedError)
     oai = _layer(k, E, I, SwiGLU(alpha=1.702, beta=1.0, limit=7.0))
-    assert isinstance(oai.runners[0], BatchInvariantMoeRunner)
+    assert isinstance(oai.runners[0], BatchInvariantBf16Runner)
     for cfg_kw, what in ((dict(k=17), "top_k"), (dict(E=1025), "num_experts")):
         with pytest.raises(errors) as excinfo:
             _layer(cfg_kw.get("k", k), cfg_kw.get("E", E), I)
@@ -2875,7 +2875,7 @@ def test_poisoned_intermediates_do_not_reach_the_bits(act):
     from flashinfer.fused_moe.batch_invariant.api import MoEWeights, fused_moe, route
     from flashinfer.fused_moe.batch_invariant.schedule import swapped_knobs
 
-    w = MoEWeights.from_view(pack.get_view(BatchInvariantMoeRunner.backend_key))
+    w = MoEWeights.from_view(pack.get_view(BatchInvariantBf16Runner.backend_key))
     ids, wts = route(logits, k)
     sw = swapped_knobs()[0]
     assert torch.equal(
@@ -3555,7 +3555,7 @@ def test_forward_memoises_the_pick_and_the_launch_handles():
     layer = _layer(k, E, I)
     W = _weights(w1, w2)
     runner = layer.runners[0]
-    assert isinstance(runner, BatchInvariantMoeRunner)
+    assert isinstance(runner, BatchInvariantBf16Runner)
     pack = _logits_pack(x, logits)
     ref = bits(layer(pack, W))
     assert runner._act is not None and runner._activation() is runner._act
@@ -4254,7 +4254,7 @@ def test_the_memo_of_picks_is_bounded():
     ``runner.PICKS_MAX`` entries, and a pick taken again afterwards is the same pick."""
     from flashinfer.fused_moe.batch_invariant import runner as R
 
-    r = BatchInvariantMoeRunner(_config(8, 64, 256), torch.device("cuda", 0))
+    r = BatchInvariantBf16Runner(_config(8, 64, 256), torch.device("cuda", 0))
     r._part = (212, "sm_107")  # the ranking's part, as the build sets it
     r._hidden = 1024
     picks = {T: r._pick(T) for T in range(1, 1025)}
@@ -4270,7 +4270,7 @@ def test_a_pick_computed_across_a_clear_of_the_rankings_is_not_kept():
     from flashinfer.fused_moe.batch_invariant.runner import pick_generation
     from flashinfer.gemm.batch_invariant.heuristic import rank
 
-    r = BatchInvariantMoeRunner(_config(8, 64, 256), torch.device("cuda", 0))
+    r = BatchInvariantBf16Runner(_config(8, 64, 256), torch.device("cuda", 0))
     r._part = (212, "sm_107")  # the ranking's part, as the build sets it
     r._hidden = 1024
     orig, calls = r._ranked, []
@@ -4294,7 +4294,7 @@ def test_a_pick_computed_across_a_clear_of_the_rankings_is_not_kept():
 def test_a_pick_is_ranked_and_kept_at_the_calls_hidden_size():
     """A forward passes its hidden size to the pick: the memo's key and the ranking take that one value, whatever the
     runner's last hidden size is by then (another thread's forward at another size moves it between the two reads)."""
-    r = BatchInvariantMoeRunner(_config(8, 64, 256), torch.device("cuda", 0))
+    r = BatchInvariantBf16Runner(_config(8, 64, 256), torch.device("cuda", 0))
     r._part = (212, "sm_107")  # the ranking's part, as the build sets it
     r._hidden = 1024
     want = r._ranked(7)
