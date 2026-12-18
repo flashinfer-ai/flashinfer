@@ -22,6 +22,7 @@ from flashinfer.moe_ep.core.tuning_state import AutoTuningState
 
 from flashinfer.moe_ep.shims.cutedsl_provider import (
     CuTeDslProviderName,
+    kernel_entry_point,
     load_cutedsl_provider,
 )
 from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources import comm
@@ -1085,10 +1086,11 @@ class BlockScaledSymmBuffer:
             )
         impl_desc = ImplDesc(impl_fields)
         if cfg.kernel_variant == "genphase":
-            kernel = provider.kernels.BlackwellInferenceGenphaseMegaMoE
+            kernel = kernel_entry_point(cfg.provider, "sm100", "genphase")
             options = {"separate_tmp_buffer": True} if separate_tmp else {}
             return kernel(problem_desc, impl_desc, **options)
-        return provider.kernels.BlackwellInferenceMegaMoE(problem_desc, impl_desc)
+        kernel = kernel_entry_point(cfg.provider, "sm100", "inference")
+        return kernel(problem_desc, impl_desc)
 
     def note_staged_tokens(self, num_tokens: int) -> None:
         self._staged_tokens = int(num_tokens)

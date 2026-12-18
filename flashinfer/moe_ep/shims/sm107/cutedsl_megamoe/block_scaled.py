@@ -35,6 +35,7 @@ import torch
 from flashinfer.moe_ep._compat import deprecated_aliases
 from flashinfer.moe_ep.shims.cutedsl_provider import (
     CuTeDslProviderName,
+    kernel_entry_point,
     load_cutedsl_provider,
 )
 from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import comm
@@ -1146,13 +1147,14 @@ class Sm107BlockScaledSymmBuffer:
             impl_fields["fallback_cluster_count"] = fallback_count
         impl_desc = provider.api.ImplDesc(impl_fields)
         if cfg.kernel_variant == "genphase":
-            kernel_type = provider.kernels.RubinInferenceGenphaseMegaMoE
+            kernel_type = kernel_entry_point(cfg.provider, "sm107", "genphase")
             if cfg.provider == "cutedsl_internal":
                 return kernel_type(problem_desc, impl_desc)
             return kernel_type(
                 problem_desc, impl_desc, separate_tmp_buffer=separate_tmp
             )
-        return provider.kernels.RubinInferenceMegaMoE(problem_desc, impl_desc)
+        kernel_type = kernel_entry_point(cfg.provider, "sm107", "inference")
+        return kernel_type(problem_desc, impl_desc)
 
     def note_staged_tokens(self, num_tokens: int) -> None:
         self._staged_tokens = int(num_tokens)

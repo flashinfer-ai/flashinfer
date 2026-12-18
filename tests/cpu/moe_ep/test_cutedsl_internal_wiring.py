@@ -1,0 +1,384 @@
+"""Check FlashInfer's use of the vendored ``kernels/cutedsl_internal`` snapshot.
+
+A copy job replaces the snapshot as a whole. The code that connects FlashInfer
+to it reads ``flashinfer/moe_ep/shims/cutedsl_internal_wiring.py``. These tests
+compare that module with the snapshot's ``_exports`` and fail when a refresh
+renames, moves, adds or removes an entry point. Each message names the entry
+point and the file to edit.
+
+The static tests use only the standard library and pytest. They load the wiring
+module by file path and read the snapshot and the shims with ``ast``, so the
+copy job can run this file with ``pytest --noconftest`` where PyTorch is not
+installed. The registry test imports FlashInfer and is skipped there.
+"""
+
+import ast
+import importlib.util
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[3]
+WIRING = "flashinfer/moe_ep/shims/cutedsl_internal_wiring.py"
+LOADER = "flashinfer/moe_ep/shims/cutedsl_provider.py"
+SNAPSHOT = "flashinfer/moe_ep/kernels/cutedsl_internal"
+SHIMS = {
+    "sm100": "flashinfer/moe_ep/shims/sm100/cutedsl_megamoe/sources/block_scaled.py",
+    "sm107": "flashinfer/moe_ep/shims/sm107/cutedsl_megamoe/block_scaled.py",
+}
+REGISTRATIONS = {
+    "sm100": "flashinfer/moe_ep/backends/mega/kernel/sm100/standard_cutedsl.py",
+    "sm107": "flashinfer/moe_ep/backends/mega/kernel/sm107/cutedsl_internal.py",
+}
+VARIANTS = ("inference", "genphase")
+
+# Kernel names that have been released. A name never changes; removing one is an
+# API change that a person decides, together with an edit to this tuple.
+RELEASED_NAMES = (
+    "sm100_nvfp4_nvfp4_bf16_cutedsl_internal",
+    "sm100_mxfp8_mxfp8_bf16_cutedsl_internal",
+    "sm100_mxfp8_mxfp4_bf16_cutedsl_internal",
+    "sm107_mxfp4_mxfp4_bf16_cutedsl_internal",
+    "sm107_mxfp8_mxfp4_bf16_cutedsl_internal",
+    "sm107_mxfp8_mxfp8_bf16_cutedsl_internal",
+    "sm107_nvfp4_nvfp4_bf16_cutedsl_internal",
+)
+
+
+def _load_wiring():
+    name = "_cutedsl_internal_wiring_under_test"
+    spec = importlib.util.spec_from_file_location(name, ROOT / WIRING)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+wiring = _load_wiring()
+
+
+def _tree(path):
+    return ast.parse((ROOT / path).read_text(), filename=path)
+
+
+def _exports():
+    """``_exports`` of the snapshot: entry point -> (module, symbol)."""
+    path = f"{SNAPSHOT}/__init__.py"
+    for node in _tree(path).body:
+        if isinstance(node, ast.Assign) and any(
+            isinstance(target, ast.Name) and target.id == "_exports"
+            for target in node.targets
+        ):
+            exports = ast.literal_eval(node.value)
+            assert all(
+                isinstance(value, tuple) and len(value) == 2
+                for value in exports.values()
+            ), f"{path}: _exports values must be (module, symbol) pairs"
+            return exports
+    pytest.fail(f"{path} has no literal `_exports` assignment for this test to read")
+
+
+def _module_file(module):
+    """Path of a snapshot module given relative to the snapshot package, or None."""
+    base = ROOT / SNAPSHOT / Path(*module.split("."))
+    for candidate in (base.with_suffix(".py"), base / "__init__.py"):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _defines(path, symbol):
+    for node in ast.parse(path.read_text()).body:
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef)) and node.name == symbol:
+            return True
+        if isinstance(node, (ast.Import, ast.ImportFrom)) and any(
+            (alias.asname or alias.name) == symbol for alias in node.names
+        ):
+            return True
+        if isinstance(node, ast.Assign) and any(
+            isinstance(target, ast.Name) and target.id == symbol
+            for target in node.targets
+        ):
+            return True
+    return False
+
+
+def _used():
+    """Entry point -> the registered names and variants that build it."""
+    used = {}
+    for kernel in wiring.INTERNAL_KERNELS:
+        for variant in VARIANTS:
+            used.setdefault(getattr(kernel, variant), []).append(
+                f"{kernel.name} ({variant})"
+            )
+    return used
+
+
+def _report(problems):
+    problems = list(problems)
+    if problems:
+        pytest.fail("\n".join(problems), pytrace=False)
+
+
+def test_rows_follow_the_naming_rule():
+    names = [kernel.name for kernel in wiring.INTERNAL_KERNELS]
+    problems = [
+        f"{WIRING}: INTERNAL_KERNELS lists {name!r} more than once"
+        for name in sorted(set(names))
+        if names.count(name) > 1
+    ]
+    for kernel in wiring.INTERNAL_KERNELS:
+        expected = (
+            f"{kernel.arch}_{kernel.activation}_{kernel.weights}_bf16_cutedsl_internal"
+        )
+        if kernel.arch not in SHIMS or kernel.name != expected:
+            problems.append(
+                f"{WIRING}: row {kernel.name!r} must be named {expected!r} (the "
+                "cutedsl_megamoe kernel name with `_internal` appended) and use "
+                f"one of the architectures {sorted(SHIMS)}"
+            )
+    _report(problems)
+
+
+def test_released_names_are_kept():
+    names = {kernel.name for kernel in wiring.INTERNAL_KERNELS}
+    _report(
+        f"registered kernel {name!r} is missing from INTERNAL_KERNELS in {WIRING}. "
+        "Released names never change. If the snapshot no longer has its entry "
+        "points, a person decides whether to drop the name and edits "
+        "RELEASED_NAMES in this test"
+        for name in RELEASED_NAMES
+        if name not in names
+    )
+
+
+def test_used_entry_points_are_exported():
+    exports = _exports()
+    _report(
+        f"entry point {name!r}, built by {', '.join(users)}, is not in `_exports` "
+        f"of {SNAPSHOT}/__init__.py (exported: {sorted(exports)}). Edit {WIRING}: "
+        "name the entry point the snapshot exports now in those rows of "
+        "INTERNAL_KERNELS"
+        for name, users in sorted(_used().items())
+        if name not in exports
+    )
+
+
+def test_exported_modules_and_symbols_exist():
+    problems = []
+    for name, (module, symbol) in sorted(_exports().items()):
+        path = _module_file(module)
+        if path is None:
+            problems.append(
+                f"`_exports[{name!r}]` in {SNAPSHOT}/__init__.py names module "
+                f"{module!r}, which is not a file in the snapshot. The copy is "
+                "incomplete; fix the export in the copy job, not in FlashInfer"
+            )
+        elif not _defines(path, symbol):
+            problems.append(
+                f"`_exports[{name!r}]` in {SNAPSHOT}/__init__.py names {symbol!r}, "
+                f"which {path.relative_to(ROOT)} does not define. The copy is "
+                "inconsistent; fix the export in the copy job, not in FlashInfer"
+            )
+    _report(problems)
+
+
+def test_loader_modules_exist():
+    _report(
+        f"the provider loader imports {key!r} from {module!r}, which is not a "
+        f"module in {SNAPSHOT}. Edit {WIRING}: set PROVIDER_MODULES[{key!r}] to "
+        "the module's new path"
+        for key, module in sorted(wiring.PROVIDER_MODULES.items())
+        if _module_file(module) is None
+    )
+    assert set(wiring.PROVIDER_MODULES) == {"api", "quant_def", "symmetric_buffer"}, (
+        f"{LOADER} reads exactly the keys api, quant_def and symmetric_buffer of "
+        f"PROVIDER_MODULES in {WIRING}"
+    )
+
+
+def test_nothing_under_pre_unification_is_exposed():
+    exports = _exports()
+    problems = [
+        f"entry point {name!r}, built by {', '.join(users)}, is exported from "
+        f"{exports[name][0]!r}. Only kernels under `sources` are exposed. Edit "
+        f"{WIRING}: remove those rows from INTERNAL_KERNELS and list {name!r} in "
+        "UNEXPOSED_ENTRY_POINTS"
+        for name, users in sorted(_used().items())
+        if name in exports and not exports[name][0].startswith("sources.")
+    ]
+    problems += [
+        f"PROVIDER_MODULES[{key!r}] in {WIRING} is {module!r}; the loader may "
+        "import only modules under `sources`"
+        for key, module in sorted(wiring.PROVIDER_MODULES.items())
+        if not module.startswith("sources.")
+    ]
+    _report(problems)
+
+
+def test_unexposed_entry_points_match_the_reviewed_list():
+    exports = _exports()
+    unexposed = set(exports) - set(_used())
+    reviewed = set(wiring.UNEXPOSED_ENTRY_POINTS)
+    problems = [
+        f"snapshot entry point {name!r} ({exports[name][0]}) has no registered "
+        f"kernel and is not in the reviewed list. Edit {WIRING}: add a row to "
+        "INTERNAL_KERNELS if a cutedsl_megamoe kernel matches it, otherwise add "
+        f"{name!r} to UNEXPOSED_ENTRY_POINTS with the reason"
+        for name in sorted(unexposed - reviewed)
+    ]
+    problems += [
+        f"UNEXPOSED_ENTRY_POINTS in {WIRING} lists {name!r}, which "
+        + (
+            "a row of INTERNAL_KERNELS builds"
+            if name in exports
+            else f"is not in `_exports` of {SNAPSHOT}/__init__.py"
+        )
+        + f". Edit {WIRING}: remove {name!r} from UNEXPOSED_ENTRY_POINTS"
+        for name in sorted(reviewed - unexposed)
+    ]
+    _report(problems)
+
+
+def _string_constants(tree):
+    return {
+        node.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+    }
+
+
+def _calls(tree, function):
+    return [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == function
+    ]
+
+
+def test_shims_and_loader_read_the_table():
+    exports = _exports()
+    problems = []
+    for arch, path in SHIMS.items():
+        tree = _tree(path)
+        direct = sorted(
+            {
+                node.attr
+                for node in ast.walk(tree)
+                if isinstance(node, ast.Attribute)
+                and isinstance(node.value, ast.Attribute)
+                and node.value.attr == "kernels"
+            }
+        )
+        if direct:
+            problems.append(
+                f"{path} reads {direct} from the provider package directly. Edit "
+                f"{path}: call kernel_entry_point(cfg.provider, {arch!r}, variant) "
+                f"so that the name comes from {WIRING}"
+            )
+        seen = set()
+        for call in _calls(tree, "kernel_entry_point"):
+            arguments = [
+                arg.value if isinstance(arg, ast.Constant) else None
+                for arg in call.args[1:3]
+            ]
+            if len(arguments) != 2 or arguments[0] != arch or arguments[1] is None:
+                problems.append(
+                    f"{path}:{call.lineno}: kernel_entry_point needs the literal "
+                    f"architecture {arch!r} and a literal variant"
+                )
+                continue
+            seen.add(arguments[1])
+            name = wiring.entry_point(arch, arguments[1])
+            if name not in exports:
+                problems.append(
+                    f"{path}:{call.lineno} builds entry point {name!r}, which is "
+                    f"not in `_exports` of {SNAPSHOT}/__init__.py. Edit {WIRING}: "
+                    f"fix the {arguments[1]} entry point of the {arch} rows"
+                )
+        if seen != set(VARIANTS):
+            problems.append(
+                f"{path} must build both variants {VARIANTS} through "
+                f"kernel_entry_point; found {sorted(seen)}"
+            )
+    loader = (ROOT / LOADER).read_text()
+    for expression in (
+        "cutedsl_internal_wiring.PROVIDER_MODULES",
+        "cutedsl_internal_wiring.entry_point(",
+    ):
+        if expression not in loader:
+            problems.append(f"{LOADER} must read `{expression}` from {WIRING}")
+    _report(problems)
+
+
+def test_registration_files_cover_every_row():
+    problems = []
+    for arch, path in REGISTRATIONS.items():
+        tree = _tree(path)
+        constants = _string_constants(tree)
+        if not any(
+            call.args
+            and isinstance(call.args[0], ast.Constant)
+            and call.args[0].value == arch
+            for call in _calls(tree, "internal_kernels")
+        ):
+            problems.append(
+                f"{path} must register the rows of internal_kernels({arch!r}) "
+                f"from {WIRING}"
+            )
+        for kernel in wiring.internal_kernels(arch):
+            # SM100 reuses the public backend class; SM107 has one subclass and
+            # one config class per internal name.
+            needed = kernel.public_name if arch == "sm100" else kernel.name
+            if needed not in constants:
+                problems.append(
+                    f"{kernel.name!r} is a row of INTERNAL_KERNELS in {WIRING}, but "
+                    f"{path} has no backend named {needed!r}. Edit {path}: add the "
+                    "backend"
+                    + (" and its config class" if arch == "sm107" else "")
+                    + f", or remove the row from {WIRING}"
+                )
+    _report(problems)
+
+
+def test_registry_matches_the_table():
+    pytest.importorskip("torch")
+    from flashinfer import moe_ep  # noqa: F401  (registers every backend)
+    from flashinfer.moe_ep.backends.mega.kernel.sm107 import cutedsl_internal
+    from flashinfer.moe_ep.core.kernel.registry import _MEGA_KERNEL_REGISTRY
+    from flashinfer.moe_ep.shims import cutedsl_internal_wiring, cutedsl_provider
+
+    assert cutedsl_internal_wiring.INTERNAL_KERNELS == wiring.INTERNAL_KERNELS
+    registered = {name for name in _MEGA_KERNEL_REGISTRY if name.endswith("_internal")}
+    table = {kernel.name for kernel in wiring.INTERNAL_KERNELS}
+    assert registered == table, (
+        f"registered internal kernels differ from INTERNAL_KERNELS in {WIRING}: "
+        f"only registered {sorted(registered - table)}, only in the table "
+        f"{sorted(table - registered)}"
+    )
+    config_names = {
+        config_type.kernel_name
+        for config_type in cutedsl_internal._CONFIG_TYPES.values()
+    }
+    for kernel in wiring.INTERNAL_KERNELS:
+        backend = _MEGA_KERNEL_REGISTRY[kernel.name]
+        assert kernel.public_name in _MEGA_KERNEL_REGISTRY, (
+            f"{kernel.name!r} in {WIRING} has no cutedsl_megamoe kernel "
+            f"{kernel.public_name!r} to match"
+        )
+        public = _MEGA_KERNEL_REGISTRY[kernel.public_name]
+        assert (
+            cutedsl_provider.provider_from_kernel_name(kernel.name)
+            == "cutedsl_internal"
+        )
+        if kernel.arch == "sm100":
+            assert backend is public
+        else:
+            assert issubclass(backend, public) and backend is not public
+            assert backend.kernel_name() == kernel.name
+            assert kernel.name in config_names, (
+                f"{REGISTRATIONS['sm107']} has no config class for {kernel.name!r}"
+            )
