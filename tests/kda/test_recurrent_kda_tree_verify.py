@@ -92,8 +92,6 @@ def _reference(inp, pool0, slots, parents, n, t=T, root_state=None):
     outs = torch.zeros(n * t, HV, D, dtype=torch.float64, device="cuda")
     states = {}
     for i in range(n):
-        if (slots[i] < 0).any():
-            continue
         init = (
             root_state[i]
             if root_state is not None
@@ -102,6 +100,8 @@ def _reference(inp, pool0, slots, parents, n, t=T, root_state=None):
         post = {}
         for j in range(t):
             p = int(parents[i][j])
+            if slots[i, j] < 0 or (j > 0 and p not in post):
+                continue
             src = init if j == 0 else post[p]
             idx = i * t + j
             post[j], outs[idx] = _node_step(
@@ -273,6 +273,40 @@ def test_minus_one_below_the_root_continues_from_the_previous_token():
     assert torch.equal(out_marked, out_chain_edge)
 
 
+@pytest.mark.parametrize("bad", [(3, 3), (4, 6), (6, 7)])
+def test_out_of_range_parent_continues_from_the_previous_token(bad):
+    n = 2
+    inp, num_slots, gen = _make_inputs(n, seed=28)
+    pool = _make_pool(num_slots, torch.float32, gen)
+    slots = _slots(n)
+    node, parent = bad
+    base = [-1, 0, 1, 1, 3, 3, 5, 2]
+    broken = list(base)
+    broken[node] = parent
+    fixed = list(base)
+    fixed[node] = node - 1
+    pool_a, pool_b = pool.clone(), pool.clone()
+    out_a = _run(inp, pool_a, slots, batch_parents(broken, n, "cuda"))
+    out_b = _run(inp, pool_b, slots, batch_parents(fixed, n, "cuda"))
+    assert torch.equal(out_a, out_b)
+    assert torch.equal(pool_a, pool_b)
+
+
+def test_parent_with_slot_minus_one_continues_from_the_previous_token():
+    n = 2
+    inp, num_slots, gen = _make_inputs(n, seed=29)
+    pool = _make_pool(num_slots, torch.float32, gen)
+    slots = _slots(n).clone()
+    slots[:, 2] = -1
+    tree = [-1, 0, 1, 0, 3, 2, 5, 6]
+    chain_edge = [-1, 0, 1, 0, 3, 4, 5, 6]
+    pool_a, pool_b = pool.clone(), pool.clone()
+    out_a = _run(inp, pool_a, slots, batch_parents(tree, n, "cuda"))
+    out_b = _run(inp, pool_b, slots, batch_parents(chain_edge, n, "cuda"))
+    assert torch.equal(out_a, out_b)
+    assert torch.equal(pool_a, pool_b)
+
+
 def test_non_tensor_parents_raise_type_error():
     n = 1
     inp, num_slots, gen = _make_inputs(n, seed=27)
@@ -300,10 +334,10 @@ def test_padded_rows_and_inactive_nodes_stay_in_bounds():
     assert torch.equal(out[0, T : 2 * T], torch.zeros_like(out[0, T : 2 * T]))
     pool0 = canary
     ref_out, ref_states = _reference(inp, pool0, slots, parents.tolist(), n)
-    for i in (0, 3):
-        for j in range(T):
-            assert _rel(out[0, i * T + j], ref_out[i * T + j]) < 1e-2, (i, j)
-            assert _rel(pool[int(slots[i, j])], ref_states[(i, j)]) < 1e-4, (i, j)
+    assert {j for i, j in ref_states if i == 2} == {0, 1, 2}
+    for (i, j), st in ref_states.items():
+        assert _rel(out[0, i * T + j], ref_out[i * T + j]) < 1e-2, (i, j)
+        assert _rel(pool[int(slots[i, j])], st) < 1e-4, (i, j)
 
 
 def test_batched_spec_form_matches_the_oracle():
