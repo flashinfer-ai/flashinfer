@@ -1497,9 +1497,14 @@ def test_dense_mixed_gemm_at_decode_rows_matches_reference():
     from flashinfer.fused_moe.batch_invariant.api_mxfp4w8a import mx_class_of
 
     # The dense GEMM is a cuDNN plan, unlike the MoE layer this file covers.
+    from flashinfer.batch_invariant import BatchInvariantUnsupportedError
+    from flashinfer.batch_invariant.support import require_cudnn_frontend
+
     cudnn = pytest.importorskip("cudnn")
-    if not hasattr(getattr(cudnn, "numerical_note", None), "BATCH_INVARIANT"):
-        pytest.skip("requires nvidia-cudnn-frontend >= 1.34")
+    try:
+        require_cudnn_frontend("gemm.mxfp4w8a", cudnn)
+    except BatchInvariantUnsupportedError:
+        pytest.skip("requires nvidia-cudnn-frontend >= 1.36")
 
     N, K = 256, 512
     g = torch.Generator().manual_seed(11)
