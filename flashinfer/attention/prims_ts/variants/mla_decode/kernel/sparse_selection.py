@@ -18,6 +18,8 @@ resource and layout eligibility is checked separately by the kernel config.
 from dataclasses import dataclass, replace
 from math import ceil
 
+from .row_persistent.config import REF_MOVE_BINADES
+
 
 QUALIFIED_POLICY_HEADS = (8, 16, 32, 64, 128)
 
@@ -1218,8 +1220,10 @@ def sparse_policy_heads(heads, *, dtype, rope_dim):
 # Row-persistent schedule (row_persistent/, SM107 sm_107a only): one CTA per SM serves
 # whole 96-head D576 E4M3 query rows from a native E4M3 pool with lazy per-head anchors
 # of T = softmax_rescale_threshold_log2 binades (the numerics an explicit T requests
-# from the schedules above). It has no KV split, LSE, sinks, extra pool or output
-# quantization; launches with fewer rows than ``min_rows`` keep the split-KV schedules.
+# from the schedules above), or with T = 0 and the probability residual exact
+# rescaling inside a block-scaled PV (scaled PV). It has no KV split, LSE, sinks, extra
+# pool or output quantization; launches with fewer rows than ``min_rows`` keep the
+# split-KV schedules (exact when the residual is requested).
 ROW_PERSISTENT_HEADS = 96
 ROW_PERSISTENT_ROPE_DIM = 64
 # The gather warps hold a row's indices in registers and unroll its tile loop.
@@ -1229,8 +1233,8 @@ ROW_PERSISTENT_MAX_TOPK = 2048
 @dataclass(frozen=True)
 class RowPersistentProfile:
     """Row-persistent schedule of one plan: its compile key (``max_topk``, the
-    canonical ``softmax_rescale_threshold_log2``) and the smallest launch, in query
-    rows, that uses it."""
+    canonical ``softmax_rescale_threshold_log2``, ``p_residual``) and the smallest
+    launch, in query rows, that uses it."""
 
     min_rows: int
     max_topk: int
@@ -1264,9 +1268,8 @@ def resolve_row_persistent_min_rows(sm_count: int, max_topk: int) -> int:
     return 3 * sm_count
 
 
-def select_sparse_mla_row_persistent(
+def row_persistent_eligible(
     *,
-    rows,
     heads,
     rope_dim,
     dtype,
@@ -1279,10 +1282,9 @@ def select_sparse_mla_row_persistent(
     softmax_rescale_threshold_log2,
     host_scales,
     native_sm107_target,
-    sm_count,
     p_residual=False,
 ):
-    """Return the plan's row-persistent profile, or ``None`` to keep the others.
+    """Whether a plan meets every row-persistent condition except its row count.
 
     ``softmax_rescale_threshold_log2`` is the canonical threshold (``0.0``
     without tuning). ``T = 0`` requests exact rescaling: alone it keeps the
@@ -1292,8 +1294,7 @@ def select_sparse_mla_row_persistent(
     ``host_scales`` means host-float softmax/output scales and a unit KV scale.
     ``native_sm107_target`` means an SM107 device with an ``sm_107a`` compile target.
     """
-    min_rows = resolve_row_persistent_min_rows(sm_count, max_topk)
-    if not (
+    return bool(
         native_sm107_target
         and heads == ROW_PERSISTENT_HEADS
         and rope_dim == ROW_PERSISTENT_ROPE_DIM
@@ -1310,11 +1311,25 @@ def select_sparse_mla_row_persistent(
             softmax_rescale_threshold_log2 > 0
             or (softmax_rescale_threshold_log2 == 0 and p_residual)
         )
-        and rows >= min_rows
-    ):
+    )
+
+
+def select_sparse_mla_row_persistent(*, rows, sm_count, **conditions):
+    """Return the plan's row-persistent profile, or ``None`` to keep the others.
+
+    ``conditions`` are the keyword arguments of :func:`row_persistent_eligible`;
+    the plan also needs ``resolve_row_persistent_min_rows`` rows.
+    """
+    if not row_persistent_eligible(**conditions):
+        return None
+    min_rows = resolve_row_persistent_min_rows(sm_count, conditions["max_topk"])
+    if rows < min_rows:
         return None
     return RowPersistentProfile(
-        min_rows, max_topk, softmax_rescale_threshold_log2, bool(p_residual)
+        min_rows,
+        conditions["max_topk"],
+        conditions["softmax_rescale_threshold_log2"],
+        bool(conditions.get("p_residual", False)),
     )
 
 
@@ -1325,12 +1340,15 @@ def select_row_persistent_launch(
 
     It needs ``profile.min_rows`` rows, no caller LSE and a compact 16-byte aligned
     query (read by TMA). The output scale is folded into ``scale / sum``, which stays
-    a normal float unless the scale is below ``2**-126 * 512 * max_topk`` (times 2**32
-    for ``scaled_pv``, whose sum is relative to a reference up to 32 binades back).
+    a normal float unless the scale is below ``2**-126 * 512 * max_topk`` (times
+    ``2**REF_MOVE_BINADES`` = 2**32 for ``scaled_pv``, whose sum is relative to a
+    reference up to that many binades back).
     """
     if profile is None:
         return False
-    sum_range = 512.0 * profile.max_topk * (2.0**32 if profile.scaled_pv else 1.0)
+    sum_range = 512.0 * profile.max_topk
+    if profile.scaled_pv:
+        sum_range *= 2.0**REF_MOVE_BINADES
     return (
         rows >= profile.min_rows
         and not has_lse

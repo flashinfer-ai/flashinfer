@@ -51,17 +51,22 @@ class AttentionTuning:
             without deferred-anchor support (such as FMHA Swaps-MMA-AB) keep
             exact rescaling.
         fp8_probability_residual: Also feed the E5M2 rounding residual of the
-            E4M3 ``P`` to the PV MMA for tiles with subnormal E4M3 ``P``. Only the
-            SM107 96-head row-persistent sparse MLA schedule uses it; other
-            schedules ignore it. A threshold of ``T`` binades moves the E4M3
-            window down by ``T``, which costs peaked rows their small
-            probabilities; with the residual, ``T = 8`` keeps exact-rescale
-            accuracy or better while ``O`` is rescaled only when a row maximum
-            grows by more than ``T``. With ``T = 0`` (exact rescaling) the
-            residual also selects that schedule: it applies each rescale inside
-            a block-scaled PV MMA instead of rescaling ``O`` (integer anchors;
-            the residual is added for tiles with dominant keys), with lower
-            error than the exact path. ``T = 0`` alone keeps the other schedules.
+            E4M3 ``P`` to the PV MMA for tiles with subnormal (or flushed) E4M3
+            ``P``. Only the SM107 96-head row-persistent sparse MLA schedule uses
+            it; the split-KV schedules of a sparse plan that schedule could serve
+            run exact (``T = 0``) instead, and other plans and operations ignore
+            it. A threshold of ``T`` binades moves the E4M3 window down by ``T``,
+            which costs peaked rows their small probabilities; the residual keeps
+            them at E5M2 precision (down to ``P = 2**-16``, on the scale where the
+            anchor's ``P`` is ``448 * 2**-T``) instead of flushing them, while
+            ``O`` is rescaled only when a row maximum grows by more than ``T``
+            (measured on peaked inputs at ``T = 8``: a lower maximum error than
+            exact rescaling). With ``T = 0`` (exact
+            rescaling) the residual also selects that schedule: it applies each
+            rescale inside a block-scaled PV MMA instead of rescaling ``O``
+            (integer anchors; the residual is added for tiles with dominant
+            keys); measured on peaked inputs, its maximum error is lower than the
+            exact path's. ``T = 0`` alone keeps the other schedules.
     """
 
     softmax_rescale_threshold_log2: Optional[float] = None

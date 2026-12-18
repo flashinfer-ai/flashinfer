@@ -25,6 +25,7 @@ from ...common.workspace import append_workspace_section
 from .kernel.device.kv_formats import validate_nvfp4_kv_formats
 from .kernel.sparse_selection import (
     prefer_sparse_d576_reload,
+    row_persistent_eligible,
     select_sparse_mla_profile,
     select_sparse_mla_row_persistent,
     tune_native_fp8_2cta_schedule,
@@ -413,6 +414,7 @@ def resolve_sparse_mla_plan(
     softmax_rescale_threshold_log2 = validate_softmax_rescale_threshold_log2(
         tuning_rescale_threshold(tuning), q_dtype=q_dtype
     )
+    p_residual = tuning_fp8_probability_residual(tuning)
     max_rows = batch_size * max_q_len
     capacity = max(
         256,
@@ -432,6 +434,35 @@ def resolve_sparse_mla_plan(
             compute_capability = None
     # The row-persistent kernel is built and validated for sm_107a only.
     native_sm107_target = compute_capability == (10, 7) and is_sm107a_compile_target()
+    row_persistent_conditions = dict(
+        heads=num_qo_heads,
+        rope_dim=qk_rope_head_dim,
+        dtype="bf16" if q_dtype == torch.bfloat16 else "fp8",
+        kv_cache_format=kv_cache_format,
+        max_topk=max_topk,
+        max_extra_topk=max_extra_topk,
+        use_attention_sinks=use_attention_sinks,
+        return_lse=return_lse,
+        has_output_quant=output_quant is not None,
+        softmax_rescale_threshold_log2=softmax_rescale_threshold_log2,
+        p_residual=p_residual,
+        host_scales=not any(
+            isinstance(scale, torch.Tensor)
+            for scale in (softmax_scale, output_scale, kv_cache_scale)
+        )
+        and kv_cache_scale == 1.0,
+        native_sm107_target=native_sm107_target,
+    )
+    # Only the row-persistent schedule adds the probability residual. The split-KV
+    # kernels of a plan it could serve (for rows below its minimum, a caller LSE, ...)
+    # run exact instead of at T without the residual, which would lose accuracy the
+    # caller asked for; plans it cannot serve (including every reload plan: H64 /
+    # H128) ignore the residual and keep T.
+    fallback_threshold = (
+        0.0
+        if p_residual and row_persistent_eligible(**row_persistent_conditions)
+        else softmax_rescale_threshold_log2
+    )
     profile = select_sparse_mla_profile(
         rows=max_rows,
         heads=num_qo_heads,
@@ -497,9 +528,9 @@ def resolve_sparse_mla_plan(
             q_dtype=q_dtype,
             use_attention_sinks=use_attention_sinks,
             assume_valid_prefix=assume_valid_prefix,
-            threshold=softmax_rescale_threshold_log2,
+            threshold=fallback_threshold,
         )
-    kernel_threshold = softmax_rescale_threshold_log2
+    kernel_threshold = fallback_threshold
     family, tile = profile.family, profile.tile_size_q
     splits, head_dim_ctas = profile.split_kv, profile.head_dim_ctas
     dtype_name = "bf16" if q_dtype == torch.bfloat16 else "e4m3"
@@ -597,25 +628,7 @@ def resolve_sparse_mla_plan(
         packed_query=False,
     )
     row_persistent = select_sparse_mla_row_persistent(
-        rows=max_rows,
-        heads=num_qo_heads,
-        rope_dim=qk_rope_head_dim,
-        dtype="bf16" if q_dtype == torch.bfloat16 else "fp8",
-        kv_cache_format=kv_cache_format,
-        max_topk=max_topk,
-        max_extra_topk=max_extra_topk,
-        use_attention_sinks=use_attention_sinks,
-        return_lse=return_lse,
-        has_output_quant=output_quant is not None,
-        softmax_rescale_threshold_log2=softmax_rescale_threshold_log2,
-        p_residual=tuning_fp8_probability_residual(tuning),
-        host_scales=not any(
-            isinstance(scale, torch.Tensor)
-            for scale in (softmax_scale, output_scale, kv_cache_scale)
-        )
-        and kv_cache_scale == 1.0,
-        native_sm107_target=native_sm107_target,
-        sm_count=sm_count,
+        rows=max_rows, sm_count=sm_count, **row_persistent_conditions
     )
     sections = {}
     byte_end = 0

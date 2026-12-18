@@ -38,12 +38,14 @@ warp 3 also runs the CLC row scheduler); 12 MMA; 13 Q TMA loads. P is E4M3 scale
 448 * 2**-headroom relative to a lazily updated per-head anchor (``headroom`` = the plan's
 softmax_rescale_threshold_log2); O^T is rescaled only when an anchor moves.
 
-``p_residual`` (MLAAttentionTuning.fp8_probability_residual) also stores the E4M3 rounding
-residual of P as E5M2 (3 more P^T stages) and, for tiles whose E4M3 P has subnormal entries,
-adds a second PV group with it. The headroom shifts the E4M3 window down by T binades, so
-small probabilities of peaked rows fall into E4M3 subnormals; the residual restores them, and
-a large T (rare O^T rescales, whose TMEM store-back dominates T ~ 0) keeps exact-rescale
-accuracy or better.
+``p_residual`` (AttentionTuning.fp8_probability_residual) also stores the E4M3 rounding
+residual of P as E5M2 (3 more P^T stages) and, for tiles whose E4M3 P has subnormal entries or
+entries flushed to zero with a nonzero residual, adds a second PV group with it. The headroom
+shifts the E4M3 window down by T binades, so small probabilities of peaked rows fall into E4M3
+subnormals or zero; the residual keeps them at E5M2 precision down to 2^-16, so a large T (rare
+O^T rescales, whose TMEM store-back dominates T ~ 0) measured a lower maximum error than exact
+rescaling on peaked inputs. Keys more than about 18.8 - T binades below the anchor (E4M3 zero)
+keep only E5M2's 2 mantissa bits.
 
 ``scaled_pv`` serves exact rescaling (T = 0) without rescaling O^T: the row's reference is its
 first exact maximum (log2 units), each tile's anchor is the reference plus the integer ceil of the
@@ -53,7 +55,8 @@ sum accumulate relative to the reference, so each "rescale" is applied inside th
 epilogue's 1/sum cancels the reference. The integer offset moves a later row maximum off the E4M3
 grid point 448 by up to one binade, which costs peaked rows their dominant key's precision; with
 ``p_residual`` the E5M2 residual is added for tiles where a softmax warp's largest P exceeds 10 % of
-its key half's running sum (about 5 % of the row's), which brings the error below the exact path's.
+its key half's running sum (about 5 % of the row's), which measured a lower maximum error than the
+exact path on peaked inputs.
 A reference that falls REF_MOVE_BINADES (32) behind the anchor moves to the new exact maximum with
 a classic O^T rescale, which bounds O^T and the sum (relative to the reference) by 2^32 times their
 exact-path range.
@@ -96,14 +99,15 @@ from .config import (
     P_STAGES,
     Q_COL0,
     QLOAD_WARP,
+    REF_MOVE_BINADES,
     ROWS_PER_GATHER,
     S_COL0,
+    SFA_COL,
+    SFB_COL,
     THREADS,
     TMEM_COLS,
     TOK_RING,
 )
-from cutlass._mlir.dialects import llvm as _llvm
-
 from .gather import gather8_rows, tma_load_rows
 from .scheduler import active_length, next_row_id, publish_next_row, row_length
 
@@ -128,30 +132,6 @@ def q_tmem_kblocks(scaled_pv):
     return (D_QK - q_tail_cols(scaled_pv)) // KB
 
 
-SFA_COL = Q_COL0 + (D_V - KB) // 4  # 496: Q k-block 7's columns when it lives in SMEM
-REF_MOVE_BINADES = 32  # scaled_pv: largest anchor - reference before O^T is rescaled
-SFB_COL = SFA_COL + 4  # + 4 * P stage
-
-
-@cutlass.dsl_user_op
-def tmem_st_32x32b(addr, vals, *, loc=None, ip=None):
-    """tcgen05.st 32x32b.x{len(vals)} of this warp's 32 lanes at TMEM address ``addr``."""
-    n = len(vals)
-    regs = ",".join(f"${k + 1}" for k in range(n))
-    _llvm.inline_asm(
-        None,
-        [cutlass.Int32(addr).ir_value(loc=loc, ip=ip)]
-        + [cutlass.Int32(v).ir_value(loc=loc, ip=ip) for v in vals],
-        f"tcgen05.st.sync.aligned.32x32b.x{n}.b32 [$0], {{{regs}}};",
-        "r" + ",r" * n + ",~{memory}",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=_llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-
-
 @cute.jit
 def copy_q_to_tmem(
     sqs, row, qbytes, tptr, sub_layout, tst, st_thr, ov, scaled_pv: cutlass.Constexpr
@@ -166,7 +146,11 @@ def copy_q_to_tmem(
             )
             qw = cute.recast_tensor(qbytes, cutlass.Int32)
             addr = (tptr + Q_COL0 + 96).toint() + (((row // 32) * 32) << 16)
-            tmem_st_32x32b(addr, [qw[k] for k in range(16)])
+            prims.tcgen05_st(
+                "32x32b",
+                prims.make_tmem_ptr(addr, cutlass.Int8),
+                cutlass.Vector.from_elements([qw[k] for k in range(16)], cutlass.Int32),
+            )
         for c in cutlass.range_constexpr(3 if scaled_pv else 4):
             src = cute.local_tile(sqs, (1, 128), (row, c))
             cute.autovec_copy(
@@ -348,7 +332,8 @@ def row_persistent_sparse_mla_kernel(
     cflag = smem.allocate_tensor(cutlass.Int32, cute.make_layout((3, P_STAGES)))
     rflag = cflag
     if cutlass.const_expr(p_residual):
-        # Per (quadrant, key half, P stage): the tile has E4M3-subnormal P, so PV adds the residual.
+        # Per (quadrant, key half, P stage): PV adds the residual (T > 0: the tile has
+        # subnormal or flushed E4M3 P; scaled PV: it has a dominant key).
         rflag = smem.allocate_tensor(cutlass.Int32, cute.make_layout((3, 2, P_STAGES)))
     hsum = smem.allocate_tensor(cutlass.Float32, cute.make_layout((HEADS, 2)))
     # Per-head 1/sum (times the output scale), double-buffered by row parity: softmax may
@@ -590,7 +575,7 @@ def row_persistent_sparse_mla_kernel(
                         if anyneed:
                             cflag[qd, ps] = cutlass.Int32(1)
                 if cutlass.const_expr(p_residual and scaled_pv):
-                    # Dominant keys: this half's largest P (reference units) > 10 % of the row sum.
+                    # Dominant keys: this half's largest P (reference units) > 10 % of its running sum.
                     pmx = cute.math.exp2(
                         hm * qk_log2_scale + bias_spv + e2, fastmath=True
                     )
@@ -600,15 +585,23 @@ def row_persistent_sparse_mla_kernel(
                         if dom:
                             rflag[qd, half, ps] = cutlass.Int32(1)
                 elif cutlass.const_expr(p_residual):
-                    # The residual matters where E4M3 P is subnormal (bytes 1..7 for P >= 0): that
-                    # is where a headroom of T binades costs precision. SWAR over the 32 bytes.
+                    # The residual matters where E4M3 P is subnormal or rounded to zero (bytes 0..7
+                    # for P >= 0): that is where a headroom of T binades costs precision. A zero
+                    # byte counts only with a nonzero residual, so all-zero tiles stay skipped.
+                    # SWAR over the 32 bytes: E4M3 bytes are <= 0x7E and the residual magnitude
+                    # <= 0x7F, so no byte carries into the next.
                     pw = cute.recast_tensor(pk, cutlass.Uint32)
+                    rw = cute.recast_tensor(pk2, cutlass.Uint32)
                     acc = cutlass.Uint32(0)
                     for k in cutlass.range_constexpr(8):
                         w = pw[k]
+                        r = rw[k] & cutlass.Uint32(0x7F7F7F7F)
                         acc = acc | (
                             (~(w + cutlass.Uint32(0x78787878)))
-                            & (w + cutlass.Uint32(0x7F7F7F7F))
+                            & (
+                                (w + cutlass.Uint32(0x7F7F7F7F))
+                                | (r + cutlass.Uint32(0x7F7F7F7F))
+                            )
                         )
                     sub = cute.arch.vote_any_sync(
                         (acc & cutlass.Uint32(0x80808080)) != cutlass.Uint32(0)
@@ -1006,8 +999,9 @@ def row_persistent_sparse_mla_kernel(
                                 tpv, oacc, va[None, None, 0], pb[None, None, 0], oacc
                             )
                     if cutlass.const_expr(p_residual):
-                        # Second PV group (B = residual P^T, E5M2) only for tiles whose E4M3 P
-                        # has subnormal entries; it accumulates onto the first.
+                        # Second PV group (B = residual P^T, E5M2) only for flagged tiles (E4M3 P
+                        # subnormal or flushed; scaled PV: a dominant key); it accumulates onto
+                        # the first.
                         add = (
                             rflag[0, 0, ps]
                             | rflag[1, 0, ps]
@@ -1467,10 +1461,12 @@ def compile_row_persistent(
     p_residual: bool = False,
     scaled_pv: bool = False,
 ):
-    """Compile for one index capacity, softmax headroom (binades), PDL mode and P precision
-    (p_residual: add the E5M2 rounding residual of P where E4M3 P is subnormal; scaled_pv:
-    exact rescaling applied inside a block-scaled PV, headroom 0); query rows, pool rows,
-    the index row stride and both scales are runtime arguments."""
+    """Compile for one index capacity, softmax headroom (binades), PDL mode and P precision.
+
+    p_residual adds the E5M2 rounding residual of P where E4M3 P is subnormal or flushed (with
+    scaled_pv: where a key dominates); scaled_pv applies exact rescaling inside a block-scaled
+    PV (headroom 0). Query rows, pool rows, the index row stride and both scales are runtime
+    arguments."""
 
     def compact(dtype, shape, align=16):
         return cute.runtime.make_fake_compact_tensor(
