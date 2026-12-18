@@ -1316,6 +1316,9 @@ def test_mm_mxfp8_cute_dsl_clc_scheduler_from_ten_waves():
     assert use_clc((256, 128), (2, 1), 128, 128 * 740)
     assert use_clc((128, 128), (1, 1), 128, 128 * 65535)
     assert not use_clc((128, 128), (1, 1), 128, 128 * 65536)
+    # CLC's grid cannot be capped, so a budget always selects static scheduling.
+    with sm_budget(148):
+        assert not use_clc((128, 128), (1, 1), 16384, 1536)
 
 
 @pytest.mark.parametrize("m", [8192, 8, 32])
@@ -1405,6 +1408,42 @@ def test_mm_mxfp8_sm_budget_shrinks_grid(backend):
         budgeted = run()
     _check_budgeted_kernels(caches, budget)
     torch.testing.assert_close(budgeted, full, rtol=0, atol=0)
+
+
+def test_mm_mxfp8_sm_budget_keeps_static_scheduler(monkeypatch):
+    """A GEMM past ten waves runs CLC, whose grid ignores the budget, so under
+    a budget the same tactic must compile and run the static scheduler."""
+    _skip_if_unsupported("cute-dsl")
+    cc = get_compute_capability(torch.device("cuda"))
+    if cc not in ((10, 0), (10, 3)):
+        pytest.skip("the CLC scheduler is part of the SM100/SM103 runner")
+    monkeypatch.setattr(gemm_base, "_CUTE_DSL_MM_MXFP8_KERNEL_CACHE", {})
+    m, n, k, budget = 16384, 1536, 256, 8
+    a, b, a_scale, b_scale = _prepare_mxfp8_tensors(
+        torch.randn([m, k], device="cuda", dtype=torch.bfloat16),
+        torch.randn([n, k], device="cuda", dtype=torch.bfloat16),
+        SfLayout.layout_128x4,
+        SfLayout.layout_128x4,
+        "cute-dsl",
+    )
+    inputs = [a, b.T, a_scale, b_scale, torch.bfloat16]
+    runner = gemm_base._cute_dsl_gemm_mxfp8_runner(
+        *cc, enable_pdl=False, out_dtype=torch.bfloat16
+    )
+    tactic = ((128, 128), (1, 1), False, False, 1)
+    full = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
+    budgeted = torch.empty_like(full)
+    runner([*inputs, full, None], tactic=tactic)
+    with sm_budget(budget):
+        runner([*inputs, budgeted, None], tactic=tactic)
+    # Kernel cache keys: (device, key) unbudgeted, (device, key, budget) under
+    # it; the last key field is the CLC choice.
+    clc_by_budget = {
+        key[2] if len(key) == 3 else None: key[1][-1]
+        for key in gemm_base._CUTE_DSL_MM_MXFP8_KERNEL_CACHE
+    }
+    assert clc_by_budget == {None: True, budget: False}
+    assert torch.equal(budgeted.view(torch.int16), full.view(torch.int16))
 
 
 def _check_budgeted_kernels(caches, budget):

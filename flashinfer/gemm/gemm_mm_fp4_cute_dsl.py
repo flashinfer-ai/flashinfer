@@ -218,8 +218,12 @@ def _mm_mxfp8_use_clc_scheduler(
 ):
     """Use CLC from ten cluster waves, where uncontended GEMM starts to benefit.
     Its per-tile grid must fit CUDA's grid.y limit. Split-K uses its own kernel.
+    Never under an SM budget: CLC launches one cluster per tile, so only the
+    static scheduler's grid can be capped to the budget.
     """
-    if split_k_slices > 1:
+    from ..utils import get_sm_budget
+
+    if split_k_slices > 1 or get_sm_budget() is not None:
         return False
     cta_tile_m = mma_tiler_mn[0] // (2 if mma_tiler_mn[0] == 256 else 1)
     cluster_m, cluster_n = cluster_shape_mn
