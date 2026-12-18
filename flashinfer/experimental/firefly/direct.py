@@ -1,28 +1,17 @@
-"""SM100 NVFP4 direct GEMM (M <= 4) for the per-token MoE.
+"""NVFP4 direct GEMM for M <= 4.
 
-One CTA of 4 warps per (route, 128 weight rows), no warp specialization. The MMA is 128 weight rows
-x 16 activation rows (the TMA box starts at the route's input row, so only accumulator column 0 is used).
+One CTA per (route, 128 weight rows). Warp 1 streams the operands while warp 0
+issues the scale copies and MMAs. All four warps read the result from TMEM
+and run the epilogue. Only the first column of the 128 x 16 accumulator is used.
 
-Structure:
-- prologue: warp 0 prefetches the TMA descriptors (they are read from global memory) and allocates
-  64 TMEM columns; ``griddepcontrol.launch_dependents`` (PDL; after the wait with ``trigger_late``), the
-  expert and the weight loads before ``griddepcontrol.wait`` (see ``DirectGemm``), the row scale after it;
-  mbarrier init by warp 0 without ``fence.mbarrier_init``;
-- shared memory: W stages, W_SF stages, A stages, A_SF stages, ready[S], mma_done[2] in that
-  order (offsets 0 / 65536 / 73728 / 81920 / 90112 / 90144 for 4 stages of BK 256);
-  TMEM: accumulator 128x16 at column 0, weight scales at 16, activation scales at 32;
-- the software pipeline: all stages are filled up front; per K tile every thread waits
-  ``ready[slot]``, warp 0 copies the weight then (after ``bar.sync``) the activation scales to
-  TMEM and issues 4 MMAs + a commit to ``mma_done[ki % 2]``; from the second tile on, every
-  thread waits for the previous MMA and refills its slot. Each TMA is preceded by a CTA-wide
-  ``bar.sync`` and the expect_tx is issued by thread 0;
-- epilogue (SwiGLU): ``tcgen05.ld.32x32b.x16``, column 0 (+0.0), times a_gs * w_gs, the 128
-  values go through shared memory (the rows are interleaved per 8 and a plain ``st.shared`` /
-  ``ld.shared.v2`` pairs them) so that thread j < 64 holds gate j and up j, then one predicated
-  ``st.global.b16`` (``unit_out``: warps 0 and 1 quantize their 32 outputs each to NVFP4 with block scales only).
+The load warp issues the first S stages of weights before the PDL wait. The
+activation arrives after the wait, either through TMA or quantized by the CTA
+in shared memory. A ready barrier counts the bytes for each stage, including
+both the weights and the activation when both arrive through TMA.
 
-Inline PTX is used only for the predicated issue of the TMA loads, block-scale copies and MMAs
-(``[P1]``, ``[P2]``); see ``HANDWRITTEN_PTX.md``.
+Each stage has its own completion barrier. The load warp can reuse a stage
+as soon as its MMA completes, independently of the following stage. A separate
+commit after the K loop releases all four warps for the epilogue.
 """
 
 import cutlass
@@ -30,15 +19,14 @@ import cutlass.cute as cute
 import cutlass.memory
 from cutlass import Float32, Int32, Int64, Uint16, Uint32
 from cutlass._mlir import ir
-from cutlass.cute.nvgpu import warp as nvwarp
-from cutlass.cutlass_dsl import dsl_user_op
+from cutlass.cute.nvgpu import tcgen05, warp as nvwarp
+from cutlass.experimental import primitives as prims
 
 from .activation import as_activation
 from .gemm import (
     LOG2E,
     OPERAND_DESC,
     SCALE_DESC,
-    _asm,
     _encode,
     cvt_e2m1x2,
     cvt_e4m3x2,
@@ -51,143 +39,14 @@ from .gemm import (
     gmem_bf16,
     smem_ptr,
     st_global,
+    tcgen05_cp_32x128b_x4,
+    tcgen05_mma_nvf4,
     tmem_load,
     ld_shared_v2_f32,
     use_pdl,
 )
 
 
-# --------------------------------------------------------------------------------------------
-# Inline PTX (cases and evidence: HANDWRITTEN_PTX.md, ids in brackets)
-# --------------------------------------------------------------------------------------------
-# [P1] The refill predicate (k tile < K) is evaluated inside the asm (``setp`` + ``@p``):
-# an ``Int32(nk < K)`` computed in the DSL was folded to true by CuTeDSL's MLIR pipeline inside the
-# ``if ki > 0`` region, which issued out-of-range TMAs whose zero fill raced with the epilogue's
-# use of stage 0. [P2] The elected lane of warp 0 issues TMA, tcgen05.cp and MMA under a predicate;
-# ``cute.arch.elect_one()`` branches instead.
-@dsl_user_op
-def expect_tx_if_lt(bar, nbytes: int, kk, k: int, *, loc=None, ip=None):
-    """``@p mbarrier.arrive.expect_tx`` with p = kk < k [P1]."""
-    _asm(
-        None,
-        [Int32(bar).ir_value(loc=loc, ip=ip), Int32(kk).ir_value(loc=loc, ip=ip)],
-        f"{{ .reg .pred p; setp.lt.s32 p, $1, {k}; "
-        f"@p mbarrier.arrive.expect_tx.shared::cta.b64 _, [$0], {nbytes}; }}",
-        "r,r",
-        True,
-        loc,
-        ip,
-    )
-
-
-@dsl_user_op
-def tma_load_if_lt(dst, desc, bar, coords, tid, kk, k: int, *, loc=None, ip=None):
-    """``@p cp.async.bulk.tensor.{n}d`` global -> shared (mbarrier completion) by the elected lane of warp 0,
-    p = elect && tid < 32 && kk < k [P1, P2]. No L2 cache policy."""
-    n = len(coords)
-    cs = ", ".join(f"${3 + i}" for i in range(n))
-    ops = [
-        Int32(dst).ir_value(loc=loc, ip=ip),
-        Int64(desc).ir_value(loc=loc, ip=ip),
-        Int32(bar).ir_value(loc=loc, ip=ip),
-    ]
-    ops += [Int32(c).ir_value(loc=loc, ip=ip) for c in coords]
-    ops += [Int32(tid).ir_value(loc=loc, ip=ip), Int32(kk).ir_value(loc=loc, ip=ip)]
-    t, kv = 3 + n, 4 + n
-    _asm(
-        None,
-        ops,
-        f"{{ .reg .pred p, e, w; .reg .b32 r; elect.sync r|e, -1; setp.lt.u32 w, ${t}, 32; "
-        f"setp.lt.s32 p, ${kv}, {k}; and.pred p, p, e; and.pred p, p, w; "
-        f"@p cp.async.bulk.tensor.{n}d.shared::cta.global.mbarrier::complete_tx::bytes [$0], [$1, {{{cs}}}], "
-        f"[$2]; }}",
-        "r,l,r" + ",r" * n + ",r,r",
-        True,
-        loc,
-        ip,
-    )
-
-
-@dsl_user_op
-def tcgen05_cp_x4_elect(tid, taddrs, sdescs, *, loc=None, ip=None):
-    """Elected lane of warp 0 (predicated, no branch): ``tcgen05.cp.cta_group::1.warpx4.32x128b`` per pair [P2]."""
-    n = len(taddrs)
-    ops = [Int32(tid).ir_value(loc=loc, ip=ip)] + [
-        Int32(a).ir_value(loc=loc, ip=ip) for a in taddrs
-    ]
-    ops += [Int64(d).ir_value(loc=loc, ip=ip) for d in sdescs]
-    body = " ".join(
-        f"@p tcgen05.cp.cta_group::1.warpx4.32x128b [${1 + i}], ${1 + n + i};"
-        for i in range(n)
-    )
-    _asm(
-        None,
-        ops,
-        "{ .reg .pred p, w; .reg .b32 r; elect.sync r|p, -1; setp.lt.u32 w, $0, 32; and.pred p, p, w; "
-        + body
-        + " }",
-        "r" + ",r" * n + ",l" * n,
-        True,
-        loc,
-        ip,
-    )
-
-
-@dsl_user_op
-def tcgen05_mma_nvf4_elect(
-    d_taddr,
-    adescs,
-    bdescs,
-    idesc: int,
-    asf_taddrs,
-    bsf_taddrs,
-    first,
-    commit_bar,
-    *,
-    loc=None,
-    ip=None,
-):
-    """One elected lane (predicated): the K block's MMAs (the first accumulates iff ``first`` != 0),
-    then ``tcgen05.commit`` to ``commit_bar`` [P2]."""
-    n = len(adescs)
-    ops = [
-        Int32(d_taddr).ir_value(loc=loc, ip=ip),
-        Int32(first).ir_value(loc=loc, ip=ip),
-        Int32(commit_bar).ir_value(loc=loc, ip=ip),
-    ]
-    ops += [Int64(x).ir_value(loc=loc, ip=ip) for x in adescs] + [
-        Int64(x).ir_value(loc=loc, ip=ip) for x in bdescs
-    ]
-    ops += [Int32(x).ir_value(loc=loc, ip=ip) for x in asf_taddrs] + [
-        Int32(x).ir_value(loc=loc, ip=ip) for x in bsf_taddrs
-    ]
-    a0, b0, sa0, sb0 = 3, 3 + n, 3 + 2 * n, 3 + 3 * n
-    body = []
-    for i in range(n):
-        acc = "q" if i == 0 else "1"
-        body.append(
-            f"@e tcgen05.mma.cta_group::1.kind::mxf4nvf4.block_scale.scale_vec::4X [$0], ${a0 + i}, ${b0 + i}, "
-            f"{idesc}, [${sa0 + i}], [${sb0 + i}], {acc};"
-        )
-    body.append(
-        "@e tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [$2];"
-    )
-    _asm(
-        None,
-        ops,
-        "{ .reg .pred e, q; .reg .b32 r; elect.sync r|e, -1; setp.ne.s32 q, $1, 0; "
-        + " ".join(body)
-        + " }",
-        "r,r,r" + ",l" * (2 * n) + ",r" * (2 * n),
-        True,
-        loc,
-        ip,
-    )
-
-
-# --------------------------------------------------------------------------------------------
-# Conversions through CuTeDSL / NVVM ops
-# --------------------------------------------------------------------------------------------
 def max3_f32(a, b, c):
     """max(a, b, c): two ``max.f32``, which ptxas fuses into one FMNMX3."""
     return cute.arch.fmax(cute.arch.fmax(a, b), c)
@@ -271,8 +130,7 @@ class DirectGemm:
         stages: Stages in flight.
         act: SwiGLU of the gate/up rows interleaved per 8 (output N / 2 columns), else BF16 [routes, N].
         routes_per_row: Routes sharing an input row (topk for gate/up, 1 for down).
-        trigger_late: PDL (always on; every weight load before the wait, see ``__init__``) with launch_dependents after
-            the wait instead of before. The weights are loaded without an L2 cache policy.
+        trigger_late: trigger PDL dependents after waiting for the previous kernel to finish.
     """
 
     def __init__(
@@ -385,9 +243,9 @@ class DirectGemm:
                 cute.struct.MemRange[cutlass.Uint8, S * self.sf_bytes], 1024
             ]
             ready: cute.struct.MemRange[cutlass.Int64, S]
-            mma_done: cute.struct.MemRange[cutlass.Int64, 2]
+            # One barrier per reusable slot, then one for the final accumulator.
+            mma_done: cute.struct.MemRange[cutlass.Int64, S + 1]
             tmem_holding: cute.struct.MemRange[cutlass.Int32, 1]
-            pad: cute.struct.MemRange[cutlass.Uint8, 512]  # unused (keeps the layout)
             # x_quant: the barriers are live while the row is quantized, so its scratch is separate
             qscr: cute.struct.Align[
                 cute.struct.MemRange[cutlass.Uint8, 512 if self.x_quant else 16],
@@ -425,55 +283,33 @@ class DirectGemm:
     def _load(
         self, st, desc, slot, kk, w_row, row, ready, part: cutlass.Constexpr = "all"
     ):
-        """One stage: thread 0 expects the bytes, then warp 0 issues W, W_SF, A, A_SF, each after a
-        CTA-wide bar.sync. Everything is predicated on kk < K inside the PTX.
-        part "w": expect + weights only; "a": the activation loads only."""
-        tidx, _, _ = cute.arch.thread_idx()
+        """Issue one stage from the load warp. Prologue splits W and A around the PDL wait."""
         bar = ready + slot
-        if cutlass.const_expr(part != "a"):
-            if tidx == 0:
-                expect_tx_if_lt(bar.toint(), self.stage_bytes, kk, self.k)
-        sW = st.sW.data_ptr().toint()
-        sWSF = st.sWSF.data_ptr().toint()
-        sA = st.sA.data_ptr().toint()
-        sASF = st.sASF.data_ptr().toint()
-        barv = bar.toint()
-        if cutlass.const_expr(part != "a"):
-            cute.arch.barrier()
-            tma_load_if_lt(
-                sW + slot * self.w_bytes, desc, barv, [kk // 2, w_row], tidx, kk, self.k
-            )
-            cute.arch.barrier()
-            tma_load_if_lt(
-                sWSF + slot * self.sf_bytes,
-                desc + 256,
-                barv,
-                [0, 0, kk // 64, w_row // 128, 0],
-                tidx,
-                kk,
-                self.k,
-            )
-        if cutlass.const_expr(not self.x_quant and part != "w"):
-            cute.arch.barrier()
-            tma_load_if_lt(
-                sA + slot * self.a_bytes,
-                desc + 128,
-                barv,
-                [kk // 2, row],
-                tidx,
-                kk,
-                self.k,
-            )
-            cute.arch.barrier()
-            tma_load_if_lt(
-                sASF + slot * self.sf_bytes,
-                desc + 384,
-                barv,
-                [0, 0, kk // 64, row, 0],
-                tidx,
-                kk,
-                self.k,
-            )
+        with cute.arch.elect_one():
+            if cutlass.const_expr(part != "a"):
+                cute.arch.mbarrier_arrive_and_expect_tx(bar, self.stage_bytes)
+                prims.cp_async_bulk_tensor_shared_cta_global(
+                    st.sW.data_ptr() + slot * self.w_bytes, desc, [kk // 2, w_row], bar
+                )
+                prims.cp_async_bulk_tensor_shared_cta_global(
+                    st.sWSF.data_ptr() + slot * self.sf_bytes,
+                    desc + 256,
+                    [0, 0, kk // 64, w_row // 128, 0],
+                    bar,
+                )
+            if cutlass.const_expr(not self.x_quant and part != "w"):
+                prims.cp_async_bulk_tensor_shared_cta_global(
+                    st.sA.data_ptr() + slot * self.a_bytes,
+                    desc + 128,
+                    [kk // 2, row],
+                    bar,
+                )
+                prims.cp_async_bulk_tensor_shared_cta_global(
+                    st.sASF.data_ptr() + slot * self.sf_bytes,
+                    desc + 384,
+                    [0, 0, kk // 64, row, 0],
+                    bar,
+                )
 
     @cute.kernel
     def kernel(
@@ -497,11 +333,17 @@ class DirectGemm:
         ready = st.ready.data_ptr()
         mma_done = st.mma_done.data_ptr()
         holding = st.tmem_holding.data_ptr()
-        desc = descs.iterator.toint()
+        # The NVVM tensor load takes a generic pointer to the descriptor.
+        desc = cute.make_ptr(
+            cutlass.Uint8,
+            descs.iterator.toint(),
+            cute.AddressSpace.generic,
+            assumed_align=64,
+        )
         if warp == 0:
             with cute.arch.elect_one():
                 for d in cutlass.range_constexpr(4):
-                    prefetch_tensormap(desc + 128 * d)
+                    prefetch_tensormap(desc.toint() + 128 * d)
         if warp == 0:
             cute.arch.alloc_tmem(self.tmem_cols, holding)
         cute.arch.barrier()
@@ -512,22 +354,23 @@ class DirectGemm:
         row = route // self.rpr
         if cutlass.const_expr(not self.trigger_late):
             cute.arch.griddepcontrol_launch_dependents()
-        expert = Int32(0)
         expert = ids[route] - self.base  # the caller's id, skipped outside [0, E)
         expert = Int32(
             cutlass.select_((expert >= 0) & (expert < self.E), expert, Int32(0))
         )
         if warp == 0:
-            for s in cutlass.range_constexpr(S):
-                with cute.arch.elect_one():
+            with cute.arch.elect_one():
+                for s in cutlass.range_constexpr(S):
                     cute.arch.mbarrier_init(ready + s, 1)
-            for s in cutlass.range_constexpr(2):
-                with cute.arch.elect_one():
                     cute.arch.mbarrier_init(mma_done + s, 1)
-        for s in cutlass.range_constexpr(S):
-            self._load(
-                st, desc, s, s * BK, self._w_row(expert, nb), row, ready, part="w"
-            )
+                cute.arch.mbarrier_init(mma_done + S, 1)
+            cute.arch.mbarrier_init_fence()
+            cute.arch.fence_proxy("async.shared", space="cta")
+        cute.arch.barrier()
+        w_row = self._w_row(expert, nb)
+        if warp == 1:
+            for s in cutlass.range_constexpr(S):
+                self._load(st, desc, s, s * BK, w_row, row, ready, part="w")
         cute.arch.griddepcontrol_wait()
         if cutlass.const_expr(self.trigger_late):
             cute.arch.griddepcontrol_launch_dependents()
@@ -538,10 +381,16 @@ class DirectGemm:
             a_scale = Float32(1.0)
         else:
             a_scale = a_gs[row]
-        w_row = self._w_row(expert, nb)
         if cutlass.const_expr(not self.x_quant):
-            for s in cutlass.range_constexpr(S):
-                self._load(st, desc, s, s * BK, w_row, row, ready, part="a")
+            if warp == 1:
+                for s in cutlass.range_constexpr(S):
+                    self._load(st, desc, s, s * BK, w_row, row, ready, part="a")
+                # Refill exactly KT - S slots. No predication at the tail, where
+                # an extra TMA could overwrite the epilogue's shared scratch.
+                for prev in cutlass.range(KT - S, unroll=1):
+                    slot = prev % S
+                    cute.arch.mbarrier_wait(mma_done + slot, (prev // S) % 2)
+                    self._load(st, desc, slot, (prev + S) * BK, w_row, row, ready)
 
         sW = st.sW.data_ptr().toint()
         sWSF = st.sWSF.data_ptr().toint()
@@ -551,53 +400,52 @@ class DirectGemm:
         asf_col = tmem_base + 32
         idesc = mma_idesc(128, 16)
         KC = BK // 64
-        for ki in cutlass.range(KT, unroll=1):
-            slot = ki % S
-            cute.arch.mbarrier_wait(ready + slot, (ki // S) % 2)
-            wsf_desc = Int64(((sWSF + slot * self.sf_bytes) >> 4) & 0x3FFF) | SCALE_DESC
-            asf_desc = Int64(((sASF + slot * self.sf_bytes) >> 4) & 0x3FFF) | SCALE_DESC
-            offs = [
-                (kc * 32) | ((4 * kc) & 7) << 49 for kc in range(KC)
-            ]  # 512 B per 64 K: (off >> 4) | (off >> 7 & 7) << 49
-            tcgen05_cp_x4_elect(
-                tidx,
-                [wsf_col + 4 * kc for kc in range(KC)],
-                [wsf_desc + o for o in offs],
-            )
-            cute.arch.barrier()
-            tcgen05_cp_x4_elect(
-                tidx,
-                [asf_col + 4 * kc for kc in range(KC)],
-                [asf_desc + o for o in offs],
-            )
-            if warp == 0:
+        if warp == 0:
+            for ki in cutlass.range(KT, unroll=1):
+                slot = ki % S
+                cute.arch.mbarrier_wait(ready + slot, (ki // S) % 2)
+                prims.tcgen05_fence("after_thread_sync")
+                wsf_desc = (
+                    Int64(((sWSF + slot * self.sf_bytes) >> 4) & 0x3FFF) | SCALE_DESC
+                )
+                asf_desc = (
+                    Int64(((sASF + slot * self.sf_bytes) >> 4) & 0x3FFF) | SCALE_DESC
+                )
+                offs = [
+                    (kc * 32) | ((4 * kc) & 7) << 49 for kc in range(KC)
+                ]  # 512 B per 64 K: (off >> 4) | (off >> 7 & 7) << 49
                 w_desc = (
                     Int64(((sW + slot * self.w_bytes) >> 4) & 0x3FFF) | OPERAND_DESC
                 )
                 a_desc = (
                     Int64(((sA + slot * self.a_bytes) >> 4) & 0x3FFF) | OPERAND_DESC
                 )
-                tcgen05_mma_nvf4_elect(
-                    tmem_base,
-                    [w_desc + 2 * kb for kb in range(KC)],
-                    [a_desc + 2 * kb for kb in range(KC)],
-                    idesc,
-                    [wsf_col + 4 * kb for kb in range(KC)],
-                    [asf_col + 4 * kb for kb in range(KC)],
-                    ki,
-                    (mma_done + ki % 2).toint(),
-                )
-            if ki > 0:
-                prev = ki - 1
-                cute.arch.mbarrier_wait(mma_done + prev % 2, (prev // 2) % 2)
-                nk = (prev + S) * BK
-                self._load(st, desc, prev % S, nk, w_row, row, ready)
-        last = KT - 1
-        cute.arch.mbarrier_wait(mma_done + last % 2, (last // 2) % 2)
-        cute.arch.barrier()
+                with cute.arch.elect_one():
+                    for kc in cutlass.range_constexpr(KC):
+                        tcgen05_cp_32x128b_x4(wsf_col + 4 * kc, wsf_desc + offs[kc])
+                    for kc in cutlass.range_constexpr(KC):
+                        tcgen05_cp_32x128b_x4(asf_col + 4 * kc, asf_desc + offs[kc])
+                    for kb in cutlass.range_constexpr(KC):
+                        accumulate = (ki > 0) if kb == 0 else True
+                        tcgen05_mma_nvf4(
+                            tmem_base,
+                            w_desc + 2 * kb,
+                            a_desc + 2 * kb,
+                            idesc,
+                            wsf_col + 4 * kb,
+                            asf_col + 4 * kb,
+                            accumulate,
+                        )
+                    tcgen05.commit(mma_done + slot)
+            # The epilogue warps can start waiting before the first stage. Waiting
+            # on a recycled slot could observe an earlier pass of the ring.
+            with cute.arch.elect_one():
+                tcgen05.commit(mma_done + S)
+        cute.arch.mbarrier_wait(mma_done + S, 0)
+        prims.tcgen05_fence("after_thread_sync")
 
         lane = tidx % 32
-        acc = tmem_load(tmem_base, 16, 1, 16, tidx)
+        acc = tmem_load(tmem_base, 1, 1, 1, tidx)
         v = (acc[0] + Float32(0.0)) * (a_scale * w_gs[expert])
         out_base = out.iterator.toint()
         if cutlass.const_expr(self.act):
@@ -689,7 +537,9 @@ class DirectGemm:
             n_cols = self.n  # (``self`` cannot be referenced inside a dynamic ``if``)
             if n_out < n_cols:
                 po[0] = vb
+        prims.tcgen05_fence("before_thread_sync")
         cute.arch.barrier()
+        prims.tcgen05_fence("after_thread_sync")
         if warp == 0:
             cute.arch.dealloc_tmem(
                 cute.make_ptr(
