@@ -3156,6 +3156,51 @@ def test_top_k_tie_break_transform_apis_k_above_filtered_limit(
     _assert_unordered_indices_match(large, offsets.unsqueeze(1) + local_large)
 
 
+@pytest.mark.parametrize("dsa_graph_safe", [False, True], ids=["eager", "graph_safe"])
+def test_top_k_ragged_transform_tie_break_padded_rows(dsa_graph_safe, set_topk_algo):
+    """Rows with padding between them need CUB: the native ragged kernels read a
+    contiguous input.
+
+    The dispatch thresholds leave this shape to FilteredTopK.
+    """
+    _require_cub_tie_break_support()
+    set_topk_algo("auto")
+    device = "cuda"
+    num_rows, max_len, k, dtype = 16, 8192, 1024, torch.bfloat16
+
+    contiguous_scores, local_small, local_large = _make_tie_break_test_case(
+        num_rows, max_len, k, dtype, "boundary_tie"
+    )
+    # The padding outranks every score, so a backend that ignores the row pitch fails
+    storage = torch.full((num_rows, max_len + 16), 200.0, device=device, dtype=dtype)
+    scores = storage[:, :max_len]
+    scores.copy_(contiguous_scores)
+    assert not scores.is_contiguous()
+    lengths = torch.full((num_rows,), max_len, device=device, dtype=torch.int32)
+    row_ids = torch.arange(num_rows, device=device, dtype=torch.int32)
+    offsets = (row_ids + 1) * (max_len + 17)
+
+    small = flashinfer.top_k_ragged_transform(
+        scores,
+        offsets,
+        lengths,
+        k,
+        tie_break=flashinfer.TopKTieBreak.SMALL,
+        dsa_graph_safe=dsa_graph_safe,
+    )
+    large = flashinfer.top_k_ragged_transform(
+        scores,
+        offsets,
+        lengths,
+        k,
+        tie_break=flashinfer.TopKTieBreak.LARGE,
+        dsa_graph_safe=dsa_graph_safe,
+    )
+
+    _assert_unordered_indices_match(small, offsets.unsqueeze(1) + local_small)
+    _assert_unordered_indices_match(large, offsets.unsqueeze(1) + local_large)
+
+
 @pytest.mark.parametrize(
     "tie_break",
     [flashinfer.TopKTieBreak.SMALL, flashinfer.TopKTieBreak.LARGE],

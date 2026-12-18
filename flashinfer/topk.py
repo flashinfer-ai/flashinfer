@@ -1547,6 +1547,14 @@ def top_k_ragged_transform(
         use_cub = _resolve_graph_safe_backend(
             "top_k_ragged_transform", k, algo, cub_supported, device
         )
+    # The native ragged kernels need a contiguous input, CUB also reads padded rows
+    if (
+        not use_cub
+        and cub_supported
+        and not clusters_eligible
+        and not input.is_contiguous()
+    ):
+        use_cub = True
 
     if use_cub:
         topk_module = get_topk_module()
