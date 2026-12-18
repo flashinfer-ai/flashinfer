@@ -448,6 +448,11 @@ class ExpertConfig:
         routed experts, so weights have ``E + S`` rows while routing fields
         remain routed-only. Cross-field constraints are checked by
         :class:`MoEConfig`.
+    hidden_size : Optional[int]
+        Optional hidden dimension ``H`` (keyword-only). When provided, static
+        backend support checks and runner construction validate ``H`` alignment
+        and weight-shape constraints before weights or activations are seen.
+        ``None`` defers hidden-size validation to weight preparation or forward.
     """
 
     intermediate_size: int
@@ -461,12 +466,21 @@ class ExpertConfig:
     # correct. The fields above keep their current binding, so adding this
     # changes nothing for existing callers.
     _: KW_ONLY
+    hidden_size: Optional[int] = None
 
     def __post_init__(self) -> None:
         if self.num_fused_shared_experts < 0:
             raise ValueError(
                 "num_fused_shared_experts must be >= 0, got "
                 f"{self.num_fused_shared_experts}."
+            )
+        if self.hidden_size is not None and (
+            isinstance(self.hidden_size, bool)
+            or not isinstance(self.hidden_size, int)
+            or self.hidden_size <= 0
+        ):
+            raise ValueError(
+                f"hidden_size must be a positive int or None, got {self.hidden_size!r}."
             )
 
     def __repr__(self) -> str:
@@ -477,6 +491,8 @@ class ExpertConfig:
             parts.append(f"local_num_experts={self.local_num_experts!r}")
         if self.num_fused_shared_experts != 0:
             parts.append(f"num_fused_shared_experts={self.num_fused_shared_experts!r}")
+        if self.hidden_size is not None:
+            parts.append(f"hidden_size={self.hidden_size!r}")
         return f"ExpertConfig({', '.join(parts)})"
 
 
@@ -3974,8 +3990,25 @@ class BatchInvariantBf16Config:
     """
 
     @classmethod
-    def supported(cls, arch: int) -> bool:
-        return arch in (100, 103, 107)
+    def supported(
+        cls,
+        arch: int,
+        config: Optional["MoEConfig"] = None,
+        *,
+        raise_on_unsupported: bool = False,
+    ) -> bool:
+        """Return ``True`` if ``arch`` (and optional ``config``) is statically supported on CPU.
+
+        Pass ``raise_on_unsupported=True`` to raise the underlying refusal error with details.
+        """
+        from .batch_invariant.static_support import check_static_support
+
+        return check_static_support(
+            "batch_invariant_bf16",
+            arch,
+            config,
+            raise_on_unsupported=raise_on_unsupported,
+        )
 
     @staticmethod
     def prepare_weights(
@@ -4120,8 +4153,25 @@ class BatchInvariantFp8BlockConfig:
     """
 
     @classmethod
-    def supported(cls, arch: int) -> bool:
-        return arch in (100, 103, 107)
+    def supported(
+        cls,
+        arch: int,
+        config: Optional["MoEConfig"] = None,
+        *,
+        raise_on_unsupported: bool = False,
+    ) -> bool:
+        """Return ``True`` if ``arch`` (and optional ``config``) is statically supported on CPU.
+
+        Pass ``raise_on_unsupported=True`` to raise the underlying refusal error with details.
+        """
+        from .batch_invariant.static_support import check_static_support
+
+        return check_static_support(
+            "batch_invariant_fp8_block",
+            arch,
+            config,
+            raise_on_unsupported=raise_on_unsupported,
+        )
 
     @staticmethod
     def prepare_weights(
@@ -4332,8 +4382,25 @@ class BatchInvariantFp8PerTensorConfig:
     """
 
     @classmethod
-    def supported(cls, arch: int) -> bool:
-        return arch in (100, 103, 107)
+    def supported(
+        cls,
+        arch: int,
+        config: Optional["MoEConfig"] = None,
+        *,
+        raise_on_unsupported: bool = False,
+    ) -> bool:
+        """Return ``True`` if ``arch`` (and optional ``config``) is statically supported on CPU.
+
+        Pass ``raise_on_unsupported=True`` to raise the underlying refusal error with details.
+        """
+        from .batch_invariant.static_support import check_static_support
+
+        return check_static_support(
+            "batch_invariant_fp8_per_tensor",
+            arch,
+            config,
+            raise_on_unsupported=raise_on_unsupported,
+        )
 
     @staticmethod
     def prepare_weights(
@@ -4481,6 +4548,17 @@ class BatchInvariantFp8PerTensorConfig:
         return "BatchInvariantFp8PerTensorConfig()"
 
 
+class _ClassOrInstanceMethod:
+    """Descriptor binding to the instance when accessed on an instance, or to the class otherwise."""
+
+    def __init__(self, fn):
+        self._fn = fn
+
+    def __get__(self, obj, owner):
+        target = owner if obj is None else obj
+        return self._fn.__get__(target, owner)
+
+
 def _fp4_pair(quant: Optional["QuantConfig"]) -> Tuple[QuantFormat, QuantFormat]:
     """The quantization pair of the fp4 backend a ``quant`` selects (``None``: NVFP4 x NVFP4); an unserved pair is refused."""
     if quant is None:
@@ -4603,9 +4681,32 @@ class BatchInvariantFp4Config:
                 f"BatchInvariantFp4Config.intermediate must be 'per_token' or 'static', got {self.intermediate!r}."
             )
 
-    @classmethod
-    def supported(cls, arch: int) -> bool:
-        return arch in (100, 103, 107)
+    @_ClassOrInstanceMethod
+    def supported(
+        cls_or_self,
+        arch: int,
+        config: Optional["MoEConfig"] = None,
+        *,
+        intermediate: Optional[str] = None,
+        raise_on_unsupported: bool = False,
+    ) -> bool:
+        """Return ``True`` if ``arch`` (and optional ``config``) is statically supported on CPU.
+
+        * When called on an instance (e.g. ``BatchInvariantFp4Config(intermediate="static").supported(...)``),
+          defaults ``intermediate`` to ``self.intermediate``.
+        * Pass ``raise_on_unsupported=True`` to raise the underlying refusal error with details.
+        """
+        from .batch_invariant.static_support import check_static_support
+
+        if intermediate is None and isinstance(cls_or_self, BatchInvariantFp4Config):
+            intermediate = cls_or_self.intermediate
+        return check_static_support(
+            "batch_invariant_fp4",
+            arch,
+            config,
+            intermediate=intermediate,
+            raise_on_unsupported=raise_on_unsupported,
+        )
 
     @staticmethod
     def prepare_weights(
@@ -4832,8 +4933,25 @@ class BatchInvariantW4A16Config:
     """
 
     @classmethod
-    def supported(cls, arch: int) -> bool:
-        return arch in (100, 103, 107)
+    def supported(
+        cls,
+        arch: int,
+        config: Optional["MoEConfig"] = None,
+        *,
+        raise_on_unsupported: bool = False,
+    ) -> bool:
+        """Return ``True`` if ``arch`` (and optional ``config``) is statically supported on CPU.
+
+        Pass ``raise_on_unsupported=True`` to raise the underlying refusal error with details.
+        """
+        from .batch_invariant.static_support import check_static_support
+
+        return check_static_support(
+            "batch_invariant_w4a16",
+            arch,
+            config,
+            raise_on_unsupported=raise_on_unsupported,
+        )
 
     @staticmethod
     def prepare_weights(

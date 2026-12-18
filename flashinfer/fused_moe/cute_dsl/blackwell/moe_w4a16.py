@@ -4,6 +4,7 @@
 """SM100 NVFP4-weight, BF16-activation fused MoE launcher."""
 
 from dataclasses import dataclass
+from functools import partial
 from typing import Dict, Optional, Tuple
 
 import cutlass
@@ -24,6 +25,7 @@ from flashinfer.fused_moe.cute_dsl.moe_utils import (
     normalize_cute_dsl_moe_activation_type,
     validate_cute_dsl_moe_situ_config,
 )
+from flashinfer.jit.cute_dsl_core import _compile_in_process
 from flashinfer.tllm_enums import (
     ActivationType,
     DEFAULT_SWIGLU_ALPHA,
@@ -235,7 +237,8 @@ def _get_compiled_kernel(
             gather_input=gather_input,
             gather_top_k=top_k if gather_input else 1,
         )
-        compiled = cute.compile(
+        compile_fn = partial(
+            cute.compile,
             kernel.wrapper,
             weight_ptr,
             weight_sf_ptr,
@@ -261,6 +264,7 @@ def _get_compiled_kernel(
                 else ""
             ),
         )
+        compiled = _compile_in_process(compile_fn)
         _kernel_cache[cache_key] = compiled
     return compiled
 

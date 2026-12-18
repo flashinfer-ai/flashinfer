@@ -230,16 +230,13 @@ def test_benchmark_default_config_preserves_standard_settings(
     assert cfg.activation == "swiglu" and cfg.gate_up_clamp is None
     assert cfg.apply_routing_weights_before_fc2 is True
     assert cfg.knobs is None
-    expected_bulk = None if kind == "mxfp4_mxfp8" else False
-    assert cfg.fc2_use_bulk is expected_bulk
+    assert cfg.fc2_use_bulk is None
     assert cfg.use_tanh_sigmoid is False and cfg.epilogue_warpgroups == 1
 
 
 def test_benchmark_selects_situ_epilogue_options(benchmark_module, monkeypatch):
-    from flashinfer.moe_ep import FleetParams
-    from flashinfer.moe_ep.backends.mega.kernel.sm107.validation import (
-        make_workspace_config,
-    )
+    from flashinfer.moe_ep import BootstrapConfig, FleetParams
+    from flashinfer.moe_ep.core.kernel.registry import create_mega_kernel
 
     monkeypatch.setenv("WORLD_SIZE", "4")
     args, _, _, _ = benchmark_module._parse_args(
@@ -263,14 +260,10 @@ def test_benchmark_selects_situ_epilogue_options(benchmark_module, monkeypatch):
     assert cfg.use_tanh_sigmoid is True and cfg.epilogue_warpgroups == 2
     assert cfg.apply_routing_weights_before_fc2 is False
     assert cfg.knobs == knobs
-    workspace_config = make_workspace_config(
-        cfg,
-        FleetParams(num_experts=8, max_tokens_per_rank=128, token_hidden_size=3584),
-        rank=0,
-        world_size=4,
-        quant_kind="nvfp4",
-        gate_up_clamp=cfg.gate_up_clamp,
-        overrides=cfg.knobs,
+    backend = create_mega_kernel(cfg)
+    backend.bind_ep_bootstrap(BootstrapConfig(rank=0, world_size=4))
+    workspace_config = backend._resolved_config(
+        FleetParams(num_experts=8, max_tokens_per_rank=128, token_hidden_size=3584)
     )
     monkeypatch.setattr(block_scaled, "_max_active_clusters", lambda size: 128 // size)
     kernel = block_scaled.Sm107BlockScaledSymmBuffer._build_kernel(workspace_config)

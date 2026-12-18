@@ -54,11 +54,13 @@ def stage_mega_moe_inputs(
     from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
         Nvfp4BlockSize,
         ceil_div,
+        nvfp4_quantize_per_block_16,
+        round_up,
+    )
+    from flashinfer.moe_ep.backends.mega.kernel.quant_stage import (
         fused_quant_stage,
         fused_quant_stage_supported,
         note_staged_tokens,
-        nvfp4_quantize_per_block_16,
-        round_up,
     )
 
     num_tokens, hidden = hidden_states.shape

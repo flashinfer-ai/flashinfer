@@ -14,6 +14,7 @@
 
 """Host launchers for SM100 split MoE with activations on MMA operand B."""
 
+from functools import partial
 from typing import Any, Dict, Optional, Tuple, Union
 
 import cutlass
@@ -29,6 +30,7 @@ from flashinfer.cute_dsl.utils import (
     make_ptr,
     torch_to_cutlass_dtype,
 )
+from flashinfer.jit.cute_dsl_core import _compile_in_process
 from flashinfer.tllm_enums import (
     ActivationType,
     DEFAULT_SWIGLU_ALPHA,
@@ -319,7 +321,8 @@ def _run_blockscaled_gemm(
                 max_active_clusters=max_active_clusters,
             )
             args = (*pointers, channels, routes, reduction, experts, num_tokens)
-            compiled = cute.compile(kernel.wrapper, *args, stream=stream)
+            compile_fn = partial(cute.compile, kernel.wrapper, *args, stream=stream)
+            compiled = _compile_in_process(compile_fn)
             _blockscaled_kernel_cache[key] = compiled
         # Channels, reduction, and experts already specialize the cache entry.
         # Only routed capacity and token count remain runtime shape arguments.
