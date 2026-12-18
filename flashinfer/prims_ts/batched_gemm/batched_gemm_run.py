@@ -3568,13 +3568,16 @@ def reference_check(
         assert side1_sf_c_torch is not None
         side1_logical = decode_output(side1_c_storage, side1_sf_c_torch, side1_c_torch)
         assert side1_output_scale is not None
-        finite = torch.isfinite(c_logical) & torch.isfinite(side1_logical)
+        # Inactive rows are unspecified and may differ between the two sides.
+        side0_active = _active_routes(c_logical)
+        side1_active = _active_routes(side1_logical)
+        finite = torch.isfinite(side0_active) & torch.isfinite(side1_active)
         same_mask = torch.equal(
-            torch.isfinite(c_logical), torch.isfinite(side1_logical)
+            torch.isfinite(side0_active), torch.isfinite(side1_active)
         )
         locality_sides_ok = same_mask and torch.allclose(
-            side1_logical[finite],
-            side1_output_scale * c_logical[finite],
+            side1_active[finite],
+            side1_output_scale * side0_active[finite],
             rtol=0.08 if (cfg.has_output_block_scaling or cfg.uses_fp8_output) else 0,
             atol=0.25 if (cfg.has_output_block_scaling or cfg.uses_fp8_output) else 0,
         )
@@ -4153,20 +4156,15 @@ def reference_check(
         )
 
     if locality_counters is not None:
-        cluster_m, _, grid_z = compute_launch_grid(
+        expected = _expected_locality_claims(
             cfg,
-            problem_m=M,
-            problem_n=N,
+            M=M,
+            N=N,
             early_exit_max_token_ctas=launch_early_exit_max_token_ctas,
             num_persistent_clusters=ref_io["num_persistent_clusters"],
+            # The routing table has one entry per active token cluster.
+            token_clusters=len(token_layout.tile_idx),
         )
-        weight_cluster_span = cfg.tile_m * cluster_m
-        weight_clusters = (M + weight_cluster_span - 1) // weight_cluster_span
-        # The routing table has one entry per active token cluster.
-        token_clusters = len(token_layout.tile_idx)
-        # Each physical cluster fails exactly one claim on each counter: one
-        # on its home side, then one steal once both sides are exhausted.
-        expected = weight_clusters * token_clusters + grid_z
         counts = locality_counters.tolist()
         if any(count != expected for count in counts):
             reason = f"locality counters: expected each {expected}, got {counts}"
@@ -4217,6 +4215,30 @@ def reference_check(
     )
 
 
+def _expected_locality_claims(
+    cfg,
+    *,
+    M: int,
+    N: int,
+    early_exit_max_token_ctas: int,
+    num_persistent_clusters: int | None,
+    token_clusters: int,
+) -> int:
+    """Expected final value of each side's locality counter after one launch."""
+    cluster_m, _, grid_z = compute_launch_grid(
+        cfg,
+        problem_m=M,
+        problem_n=N,
+        early_exit_max_token_ctas=early_exit_max_token_ctas,
+        num_persistent_clusters=num_persistent_clusters,
+    )
+    weight_cluster_span = cfg.tile_m * cluster_m
+    weight_clusters = (M + weight_cluster_span - 1) // weight_cluster_span
+    # Each physical cluster fails exactly one claim on each counter: one
+    # on its home side, then one steal once both sides are exhausted.
+    return weight_clusters * token_clusters + grid_z
+
+
 def _copy_with_layout(tensor: torch.Tensor, alloc_bytes) -> torch.Tensor:
     """Copy ``tensor``'s whole storage into ``alloc_bytes(nbytes)`` storage and
     view it with the original offset, sizes and strides."""
@@ -4238,11 +4260,12 @@ def _locality_launch_tensors(
     sf_c,
     use_pools: bool,
 ):
-    """Return per-side operands and zeroed counters for one locality launch.
+    """Return per-side operands, zeroed counters, and byte allocators.
 
     Side 1 copies side 0's values: a profile needs distinct buffers, not
     distinct results. Activations are per side only when the config splits
-    them. Each counter has its own 128-byte line.
+    them. Each counter has its own 128-byte line. The returned per-side
+    allocators place additional benchmark buffers in the same domains.
     """
     device = kernel_a.device
     if use_pools:
@@ -4259,14 +4282,14 @@ def _locality_launch_tensors(
             del domain
             return lambda nbytes: torch.empty(nbytes, dtype=torch.uint8, device=device)
 
+    allocators = (allocator(0), allocator(1))
     split_b = cfg.splits_activation_operands
     # Zero the counters with an HtoD copy: a fill kernel would launch before
     # the GEMM and shift profiler kernel indices under --host-input-gen.
     zero_line = torch.zeros(32, dtype=torch.int32)
     sides = []
     counters = []
-    for domain in (0, 1):
-        alloc_bytes = allocator(domain)
+    for domain, alloc_bytes in enumerate(allocators):
         # Without pools, side 0 keeps the buffers it already has.
         copy_side = use_pools or domain == 1
 
@@ -4286,7 +4309,7 @@ def _locality_launch_tensors(
             }
         )
         counters.append(alloc_bytes(128).view(torch.int32).copy_(zero_line))
-    return sides, tuple(counters)
+    return sides, tuple(counters), allocators
 
 
 def _build_launch_io(
@@ -4827,17 +4850,20 @@ def _build_launch_io(
 
     locality_sides = None
     locality_counters = None
+    locality_allocators = None
     if cfg.uses_locality_split:
         assert c_storage is not None, "locality_split requires the swap-A/B path"
-        locality_sides, locality_counters = _locality_launch_tensors(
-            cfg,
-            kernel_a=kernel_a,
-            sf_a=sf_a,
-            kernel_b=kernel_b,
-            sf_b=sf_b,
-            c_storage=c_storage,
-            sf_c=sf_c_torch,
-            use_pools=locality_pools,
+        locality_sides, locality_counters, locality_allocators = (
+            _locality_launch_tensors(
+                cfg,
+                kernel_a=kernel_a,
+                sf_a=sf_a,
+                kernel_b=kernel_b,
+                sf_b=sf_b,
+                c_storage=c_storage,
+                sf_c=sf_c_torch,
+                use_pools=locality_pools,
+            )
         )
         side0 = locality_sides[0]
         kernel_a, sf_a = side0["a"], side0["sfa"]
@@ -4962,6 +4988,7 @@ def _build_launch_io(
                 else int(num_persistent_clusters)
             ),
             "locality_counters": locality_counters,
+            "_locality_allocators": locality_allocators,
         }
     tile_idx_dp = make_ptr(
         cutlass.Int32, tile_idx.data_ptr(), cutlass.AddressSpace.gmem, assumed_align=16
@@ -5506,12 +5533,6 @@ def FLOPS_FORMULA(
     return 2.0 * routed_tokens * n * k
 
 
-_LOCALITY_BENCHMARK_ERROR = (
-    "locality_split benchmarks need the scheduler counters reset before "
-    "every replay; use --profile, or the MoE single-kernel benchmark"
-)
-
-
 def benchmark_compiled(
     compiled_fn,
     io: dict,
@@ -5528,20 +5549,20 @@ def benchmark_compiled(
 ) -> float:
     """Time an already-compiled batched GEMM against one launch IO.
 
-    The generated workspace set rotates only C and SF-C output buffers. Inputs,
-    weights, scale factors, and routing data remain shared and can stay hot in
-    cache; the underlying helper flushes L2 once before its replay loop, not
-    before every iteration. Compilation is intentionally outside this helper
+    The generated workspace set rotates only C and SF-C output buffers (for
+    both sides on locality-split configs). Locality-split configs also receive
+    one pre-zeroed scheduler counter pair per warmup/timed launch, and a
+    post-timing check verifies every launch claimed the full tile range.
+    Inputs, weights, scale factors, and routing data remain shared and can stay
+    hot in cache; the underlying helper flushes L2 once before its replay loop,
+    not before every iteration. Compilation is intentionally outside this helper
     so sweep tools can compile once and measure many runtime shapes that share
     the same compile signature.
     """
-    cfg = io["cfg"]
-    if cfg.uses_locality_split:
-        raise ValueError(_LOCALITY_BENCHMARK_ERROR)
-
     import cutlass.cute.testing as testing
     from cutlass.cute.runtime import make_ptr
 
+    cfg = io["cfg"]
     logical_output_m = io["logical_output_m"]
     logical_output_n = io["logical_output_n"]
     plain_output_dtype = io["plain_output_dtype"]
@@ -5553,67 +5574,6 @@ def benchmark_compiled(
 
     # Pin the domain tensors alive for the whole benchmark (pointers alias them).
     _io_keepalive = io["_keepalive"]
-
-    def generate_tensors():
-        nonlocal prepare_descriptors
-        output_factory = torch.empty if host_input_gen else torch.zeros
-        if cfg.has_output_block_scaling or cfg.uses_fp8_output:
-            c_buf = output_factory(
-                (
-                    _quantized_c_numel(cfg, logical_output_m, logical_output_n)
-                    if cfg.has_output_block_scaling
-                    else logical_output_m * logical_output_n
-                ),
-                dtype=torch.uint8,
-                device="cuda",
-            )
-            c_dtype = (
-                cutlass.Float8E4M3FN
-                if cfg.uses_mxfp8_output_quant or cfg.uses_fp8_output
-                else cutlass.Float4E2M1FN
-            )
-            c_ptr = make_ptr(
-                c_dtype,
-                c_buf.data_ptr(),
-                cutlass.AddressSpace.gmem,
-                assumed_align=16,
-            )
-            if host_input_gen:
-                sf_c_buf = torch.empty_like(sf_c_torch)
-                sf_c_buf.copy_(sf_c_torch)
-            else:
-                sf_c_buf = torch.zeros_like(sf_c_torch)
-            sf_c_ptr = make_ptr(
-                _sf_c_cutlass_dtype(cfg),
-                sf_c_buf.data_ptr(),
-                cutlass.AddressSpace.gmem,
-                assumed_align=16,
-            )
-        else:
-            c_buf = output_factory(
-                logical_output_m,
-                logical_output_n,
-                dtype=plain_output_dtype,
-                device="cuda",
-            )
-            c_ptr = make_ptr(
-                _plain_output_cutlass_dtype(cfg),
-                c_buf.data_ptr(),
-                cutlass.AddressSpace.gmem,
-                assumed_align=16,
-            )
-            sf_c_buf = sf_c_torch
-            sf_c_ptr = sf_c_dp
-        workspace_io = dict(io, c0_dp=c_ptr, sf_c_dp=sf_c_ptr)
-        prepare_descriptors = _prepare_tma_descriptors(
-            workspace_io,
-            stream,
-            prepare=prepare_descriptors,
-            reencode_tma=io.get("_reencode_tma"),
-        )
-        args = testing.JitArguments(*_launch_arg_tuple(workspace_io, stream))
-        args.add_to_scope([c_buf, sf_c_buf, workspace_io])
-        return args
 
     if cfg.is_bf16_mma or cfg.has_cast_a:
         ab_elem_bytes = 2
@@ -5641,37 +5601,274 @@ def benchmark_compiled(
             else 0
         )
     )
-    workspace_count = testing.get_workspace_count(
+    output_rotation_count = testing.get_workspace_count(
         one_workspace_bytes,
         warmup_iters,
         bench_iters,
     )
     if num_rotated_buffers is not None:
-        workspace_count = (
-            1 if num_rotated_buffers <= 0 else min(workspace_count, num_rotated_buffers)
+        output_rotation_count = (
+            1
+            if num_rotated_buffers <= 0
+            else min(output_rotation_count, num_rotated_buffers)
         )
 
-    if cuda_profiler_range:
-        torch.cuda.synchronize()
-        torch.cuda.cudart().cudaProfilerStart()
-    try:
-        return float(
-            testing.benchmark(
-                compiled_fn,
-                workspace_generator=generate_tensors,
-                workspace_count=workspace_count,
-                stream=stream,
-                warmup_iterations=warmup_iters,
-                iterations=bench_iters,
-                use_cuda_graphs=use_cuda_graphs,
-                **({} if use_cupti is None else {"use_cupti": use_cupti}),
+    locality_counter_buffers = None
+    launches = warmup_iters + bench_iters
+    if cfg.uses_locality_split:
+        if launches <= 0:
+            raise ValueError(
+                f"locality_split benchmark requires warmup_iters + bench_iters >= 1, "
+                f"got {launches}"
             )
+        workspace_count = launches
+        locality_allocators = io.get("_locality_allocators")
+        if locality_allocators is None:
+            device = sf_c_torch.device
+            locality_allocators = (
+                lambda nbytes, d=device: torch.empty(
+                    nbytes, dtype=torch.uint8, device=d
+                ),
+                lambda nbytes, d=device: torch.empty(
+                    nbytes, dtype=torch.uint8, device=d
+                ),
+            )
+        # Allocate and zero one 128-byte counter line per launch on each side
+        # before cudaProfilerStart, using a single HtoD copy so no fill kernel
+        # runs inside a profiler range.
+        zero_counters = torch.zeros((launches, 32), dtype=torch.int32)
+        locality_counter_buffers = tuple(
+            alloc_bytes(launches * 128)
+            .view(torch.int32)
+            .view(launches, 32)
+            .copy_(zero_counters)
+            for alloc_bytes in locality_allocators
         )
-    finally:
+        locality_output_slots: list[tuple[dict, list] | None] = [
+            None
+        ] * output_rotation_count
+        locality_launch_index = 0
+
+        def _alloc_locality_output(alloc_bytes, shared_sf_c_dp, shared_sf_c_buf):
+            if cfg.has_output_block_scaling or cfg.uses_fp8_output:
+                c_buf = alloc_bytes(
+                    _quantized_c_numel(cfg, logical_output_m, logical_output_n)
+                    if cfg.has_output_block_scaling
+                    else logical_output_m * logical_output_n
+                )
+                c_dtype = (
+                    cutlass.Float8E4M3FN
+                    if cfg.uses_mxfp8_output_quant or cfg.uses_fp8_output
+                    else cutlass.Float4E2M1FN
+                )
+                c_ptr = make_ptr(
+                    c_dtype,
+                    c_buf.data_ptr(),
+                    cutlass.AddressSpace.gmem,
+                    assumed_align=16,
+                )
+                sf_c_buf = (
+                    alloc_bytes(sf_c_torch.numel() * sf_c_torch.element_size())
+                    .view(sf_c_torch.dtype)
+                    .view(sf_c_torch.shape)
+                )
+                sf_c_ptr = make_ptr(
+                    _sf_c_cutlass_dtype(cfg),
+                    sf_c_buf.data_ptr(),
+                    cutlass.AddressSpace.gmem,
+                    assumed_align=16,
+                )
+                return c_buf, sf_c_buf, c_ptr, sf_c_ptr
+            c_buf = (
+                alloc_bytes(
+                    logical_output_m * logical_output_n * (cfg.dtype_c_bits // 8)
+                )
+                .view(plain_output_dtype)
+                .view(logical_output_m, logical_output_n)
+            )
+            c_ptr = make_ptr(
+                _plain_output_cutlass_dtype(cfg),
+                c_buf.data_ptr(),
+                cutlass.AddressSpace.gmem,
+                assumed_align=16,
+            )
+            return c_buf, shared_sf_c_buf, c_ptr, shared_sf_c_dp
+
+        def generate_tensors():
+            nonlocal locality_launch_index, prepare_descriptors
+            launch_idx = locality_launch_index
+            if launch_idx >= launches:
+                raise RuntimeError(
+                    f"benchmark requested workspace {launch_idx}, exceeding "
+                    f"allocated locality counter slots ({launches})"
+                )
+            locality_launch_index += 1
+            slot_idx = launch_idx % output_rotation_count
+            slot = locality_output_slots[slot_idx]
+            if slot is None:
+                c0_buf, sf_c0_buf, c0_ptr, sf_c0_ptr = _alloc_locality_output(
+                    locality_allocators[0], sf_c_dp, sf_c_torch
+                )
+                c1_buf, sf_c1_buf, c1_ptr, sf_c1_ptr = _alloc_locality_output(
+                    locality_allocators[1], io["side1_sf_c_dp"], None
+                )
+                slot_io = dict(
+                    io,
+                    c0_dp=c0_ptr,
+                    sf_c_dp=sf_c0_ptr,
+                    side1_c_dp=c1_ptr,
+                    side1_sf_c_dp=sf_c1_ptr,
+                )
+                prepare_descriptors = _prepare_tma_descriptors(
+                    slot_io,
+                    stream,
+                    prepare=prepare_descriptors,
+                    reencode_tma=io.get("_reencode_tma"),
+                )
+                slot_keepalive = [
+                    buf
+                    for buf in (c0_buf, sf_c0_buf, c1_buf, sf_c1_buf)
+                    if buf is not None
+                ]
+                slot = (slot_io, slot_keepalive)
+                locality_output_slots[slot_idx] = slot
+            slot_io, slot_keepalive = slot
+            counter0_ptr = make_ptr(
+                cutlass.Int32,
+                locality_counter_buffers[0][launch_idx].data_ptr(),
+                cutlass.AddressSpace.gmem,
+                assumed_align=4,
+            )
+            counter1_ptr = make_ptr(
+                cutlass.Int32,
+                locality_counter_buffers[1][launch_idx].data_ptr(),
+                cutlass.AddressSpace.gmem,
+                assumed_align=4,
+            )
+            workspace_io = dict(
+                slot_io,
+                locality_counter0_dp=counter0_ptr,
+                locality_counter1_dp=counter1_ptr,
+            )
+            args = testing.JitArguments(*_launch_arg_tuple(workspace_io, stream))
+            args.add_to_scope([*slot_keepalive, workspace_io])
+            return args
+
+    else:
+        workspace_count = output_rotation_count
+
+        def generate_tensors():
+            nonlocal prepare_descriptors
+            output_factory = torch.empty if host_input_gen else torch.zeros
+            if cfg.has_output_block_scaling or cfg.uses_fp8_output:
+                c_buf = output_factory(
+                    (
+                        _quantized_c_numel(cfg, logical_output_m, logical_output_n)
+                        if cfg.has_output_block_scaling
+                        else logical_output_m * logical_output_n
+                    ),
+                    dtype=torch.uint8,
+                    device="cuda",
+                )
+                c_dtype = (
+                    cutlass.Float8E4M3FN
+                    if cfg.uses_mxfp8_output_quant or cfg.uses_fp8_output
+                    else cutlass.Float4E2M1FN
+                )
+                c_ptr = make_ptr(
+                    c_dtype,
+                    c_buf.data_ptr(),
+                    cutlass.AddressSpace.gmem,
+                    assumed_align=16,
+                )
+                if host_input_gen:
+                    sf_c_buf = torch.empty_like(sf_c_torch)
+                    sf_c_buf.copy_(sf_c_torch)
+                else:
+                    sf_c_buf = torch.zeros_like(sf_c_torch)
+                sf_c_ptr = make_ptr(
+                    _sf_c_cutlass_dtype(cfg),
+                    sf_c_buf.data_ptr(),
+                    cutlass.AddressSpace.gmem,
+                    assumed_align=16,
+                )
+            else:
+                c_buf = output_factory(
+                    logical_output_m,
+                    logical_output_n,
+                    dtype=plain_output_dtype,
+                    device="cuda",
+                )
+                c_ptr = make_ptr(
+                    _plain_output_cutlass_dtype(cfg),
+                    c_buf.data_ptr(),
+                    cutlass.AddressSpace.gmem,
+                    assumed_align=16,
+                )
+                sf_c_buf = sf_c_torch
+                sf_c_ptr = sf_c_dp
+            workspace_io = dict(io, c0_dp=c_ptr, sf_c_dp=sf_c_ptr)
+            prepare_descriptors = _prepare_tma_descriptors(
+                workspace_io,
+                stream,
+                prepare=prepare_descriptors,
+                reencode_tma=io.get("_reencode_tma"),
+            )
+            args = testing.JitArguments(*_launch_arg_tuple(workspace_io, stream))
+            args.add_to_scope([c_buf, sf_c_buf, workspace_io])
+            return args
+
+    try:
         if cuda_profiler_range:
             torch.cuda.synchronize()
-            torch.cuda.cudart().cudaProfilerStop()
-        # Keep aliases live through the final synchronization in the timer.
+            torch.cuda.cudart().cudaProfilerStart()
+        try:
+            exec_time = float(
+                testing.benchmark(
+                    compiled_fn,
+                    workspace_generator=generate_tensors,
+                    workspace_count=workspace_count,
+                    stream=stream,
+                    warmup_iterations=warmup_iters,
+                    iterations=bench_iters,
+                    use_cuda_graphs=use_cuda_graphs,
+                    **({} if use_cupti is None else {"use_cupti": use_cupti}),
+                )
+            )
+        finally:
+            if cuda_profiler_range:
+                torch.cuda.synchronize()
+                torch.cuda.cudart().cudaProfilerStop()
+
+        if locality_counter_buffers is not None:
+            torch.cuda.synchronize()
+            expected = _expected_locality_claims(
+                cfg,
+                M=io["M"],
+                N=io["N"],
+                early_exit_max_token_ctas=io["launch_early_exit_max_token_ctas"],
+                num_persistent_clusters=io["num_persistent_clusters"],
+                token_clusters=len(io["token_layout"].tile_idx),
+            )
+            for side, counter_buf in enumerate(locality_counter_buffers):
+                counts = counter_buf[:, 0].tolist()
+                bad = [
+                    (launch_idx, count)
+                    for launch_idx, count in enumerate(counts)
+                    if count != expected
+                ]
+                if bad:
+                    sample = ", ".join(
+                        f"launch {launch_idx}={count}" for launch_idx, count in bad[:8]
+                    )
+                    raise RuntimeError(
+                        f"locality benchmark side {side} counters: expected "
+                        f"{expected} claims on each of {launches} launches, "
+                        f"got {len(bad)} mismatch(es) ({sample})"
+                    )
+        return exec_time
+    finally:
+        # Keep aliases live through the final synchronization and counter read.
         del _io_keepalive
 
 
@@ -5698,6 +5895,8 @@ def benchmark(
     early_exit_max_token_ctas=0,
     use_cuda_graphs=True,
     input_device: str = "cuda",
+    num_persistent_clusters=None,
+    locality_pools: bool = False,
     **cfg_overrides,
 ):
     """Benchmark with CUDA graphs and report logical GEMM throughput.
@@ -5706,8 +5905,11 @@ def benchmark(
     receive at least one token, and output once, excluding padding, scale
     factors, and auxiliary tensors.
     """
-    if cfg_overrides.get("locality_split", 0):
-        raise ValueError(_LOCALITY_BENCHMARK_ERROR)
+    locality_io_kwargs = {}
+    if num_persistent_clusters is not None:
+        locality_io_kwargs["num_persistent_clusters"] = num_persistent_clusters
+    if locality_pools:
+        locality_io_kwargs["locality_pools"] = locality_pools
     io = _build_launch_io(
         num_experts=num_experts,
         num_tokens=num_tokens,
@@ -5725,6 +5927,7 @@ def benchmark(
         gemm1_clamp_limit_value=gemm1_clamp_limit_value,
         early_exit_max_token_ctas=early_exit_max_token_ctas,
         input_device=input_device,
+        **locality_io_kwargs,
         **cfg_overrides,
     )
     cfg = io["cfg"]
@@ -5772,7 +5975,9 @@ def benchmark(
 
     print(f"  Average kernel time: {exec_time:.4f} µs ({exec_time / 1000:.4f} ms)")
     routed_tokens = sum(io["token_layout"].tokens_per_expert)
-    flops = 2.0 * routed_tokens * out_hidden * in_hidden
+    sides = 2 if cfg.uses_locality_split else 1
+    act_sides = 2 if cfg.splits_activation_operands else 1
+    flops = sides * 2.0 * routed_tokens * out_hidden * in_hidden
     # Only experts selected by this concrete routing layout read weights.
     active_experts = sum(
         token_count > 0 for token_count in io["token_layout"].tokens_per_expert
@@ -5783,9 +5988,9 @@ def benchmark(
     # Logical A/B reads plus C writes, independent of tile padding and routing
     # reuse. This is an effective rate, not measured device-memory traffic.
     io_bytes = (
-        routed_tokens * in_hidden * activation_bits
-        + active_experts * out_hidden * in_hidden * weight_bits
-        + routed_tokens * output_width * cfg.dtype_c_bits
+        act_sides * routed_tokens * in_hidden * activation_bits
+        + sides * active_experts * out_hidden * in_hidden * weight_bits
+        + sides * routed_tokens * output_width * cfg.dtype_c_bits
     ) / 8
     print(f"  GEMM throughput: {flops / (exec_time * 1e6):.2f} TFLOPS")
     print(
@@ -6175,7 +6380,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=(
             "Run both locality sides in one persistent launch with the atomic "
             "home-first/steal scheduler. Shapes are per side. Supported by the "
-            "default correctness check and --profile, not by --benchmark."
+            "default correctness check, --benchmark (one counter pair per "
+            "launch), and --profile."
         ),
     )
     parser.add_argument(
@@ -6286,10 +6492,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.profile and (args.benchmark or args.validate_only):
         parser.error("--profile cannot be combined with --benchmark or --validate-only")
-    if args.locality_pools and not args.profile:
-        parser.error("--locality-pools requires --profile")
-    if args.locality_split != "off" and args.benchmark:
-        parser.error("--locality-split supports --profile, not --benchmark")
+    if args.locality_pools and not (args.profile or args.benchmark):
+        parser.error("--locality-pools requires --profile or --benchmark")
     overrides = _parse_overrides(args)
     input_device = "cpu" if args.host_input_gen else "cuda"
 
@@ -6377,6 +6581,8 @@ def main(argv: list[str] | None = None) -> int:
             early_exit_max_token_ctas=args.early_exit_max_token_ctas,
             use_cuda_graphs=not args.no_cuda_graphs,
             input_device=input_device,
+            num_persistent_clusters=args.num_persistent_clusters,
+            locality_pools=args.locality_pools,
             **overrides,
         )
     return 0

@@ -16,7 +16,6 @@
 
 import re
 import sys
-from types import SimpleNamespace
 
 import pytest
 
@@ -3623,12 +3622,102 @@ def test_runner_cli_failed_reference_check_returns_nonzero(monkeypatch):
 
 
 @pytest.mark.cpu_only
-def test_benchmark_compiled_rejects_locality_split():
+@pytest.mark.parametrize(
+    ("extra_args", "expect_pools", "expect_clusters"),
+    (
+        (["--locality-split", "weights_output", "--benchmark"], False, None),
+        (
+            [
+                "--locality-split",
+                "weights_output",
+                "--benchmark",
+                "--locality-pools",
+                "--num-persistent-clusters",
+                "4",
+            ],
+            True,
+            4,
+        ),
+        (["--benchmark", "--locality-pools"], True, None),
+    ),
+    ids=(
+        "locality_split_benchmark",
+        "locality_split_benchmark_pools",
+        "benchmark_pools",
+    ),
+)
+def test_runner_cli_locality_benchmark_and_pools(
+    monkeypatch, extra_args, expect_pools, expect_clusters
+):
     import flashinfer.prims_ts.batched_gemm.batched_gemm_run as batched_gemm_run
 
-    io = {"cfg": SimpleNamespace(uses_locality_split=True)}
-    with pytest.raises(ValueError, match="scheduler counters reset"):
-        batched_gemm_run.benchmark_compiled(None, io, None)
+    ref_captured = {}
+    bench_captured = {}
+
+    def fake_ref(**kwargs):
+        ref_captured.update(kwargs)
+        return batched_gemm_run.ReferenceCheckDiagnostics(passed=True)
+
+    monkeypatch.setattr(batched_gemm_run, "reference_check", fake_ref)
+    monkeypatch.setattr(
+        batched_gemm_run, "benchmark", lambda **kwargs: bench_captured.update(kwargs)
+    )
+
+    assert batched_gemm_run.main(extra_args) == 0
+    assert bench_captured["locality_pools"] is expect_pools
+    assert bench_captured["num_persistent_clusters"] == expect_clusters
+    assert "locality_pools" not in ref_captured
+
+
+@pytest.mark.cpu_only
+def test_runner_cli_locality_pools_requires_profile_or_benchmark():
+    import flashinfer.prims_ts.batched_gemm.batched_gemm_run as batched_gemm_run
+
+    with pytest.raises(SystemExit):
+        batched_gemm_run.main(["--locality-pools"])
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    (
+        "cfg_overrides",
+        "M",
+        "N",
+        "early_exit_max_token_ctas",
+        "num_persistent_clusters",
+        "token_clusters",
+        "expected",
+    ),
+    (
+        ({}, 256, 64, 7, 5, 6, 17),
+        ({}, 300, 64, 7, 5, 6, 23),
+        ({"umma_cta_count": 2, "mma_m": 256}, 300, 64, 7, 3, 4, 11),
+    ),
+    ids=("1cta_exact", "1cta_ceil", "2cta_ceil"),
+)
+def test_expected_locality_claims(
+    cfg_overrides,
+    M,
+    N,
+    early_exit_max_token_ctas,
+    num_persistent_clusters,
+    token_clusters,
+    expected,
+):
+    import flashinfer.prims_ts.batched_gemm.batched_gemm_run as batched_gemm_run
+
+    cfg = _locality_config(**cfg_overrides)
+    assert (
+        batched_gemm_run._expected_locality_claims(
+            cfg,
+            M=M,
+            N=N,
+            early_exit_max_token_ctas=early_exit_max_token_ctas,
+            num_persistent_clusters=num_persistent_clusters,
+            token_clusters=token_clusters,
+        )
+        == expected
+    )
 
 
 @pytest.mark.cpu_only
