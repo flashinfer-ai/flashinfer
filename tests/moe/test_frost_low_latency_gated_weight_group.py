@@ -139,6 +139,19 @@ def test_grouped_rows_exclude_tensor_core_tactics():
         runtime.execute(grouped, cfg, ("wgmma", 2, 4, 128))
 
 
+def test_layer_does_not_reuse_canonical_winner_for_grouped_rows():
+    dtype, tokens, intermediate = torch.bfloat16, 4, 512
+    x, w1, w2, ids, scores = _case(dtype, tokens, 2048, intermediate, 10, 10)
+    layer = MoELayer(_config(dtype, 10, 10, intermediate, tokens))
+    act = MoEActivationPack(x, None, ids, scores)
+    expected = layer(act, _pack(_prepare(dtype)(w1, w2))).clone()
+    ((key, (runner, _)),) = layer._winners.items()
+    layer._winners[key] = (runner, ("wgmma", 2, 4, 128))
+    grouped = _pack(_prepare(dtype)(w1, w2, gated_weight_group_size=32))
+    assert torch.equal(layer(act, grouped), expected)
+    assert len(layer._winners) == 2
+
+
 def test_grouped_view_validation():
     dtype, tokens, intermediate = torch.bfloat16, 1, 256
     x, w1, w2, ids, scores = _case(dtype, tokens, 256, intermediate)
