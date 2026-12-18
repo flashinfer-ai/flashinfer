@@ -172,6 +172,11 @@ class MoEEpMegaLayer(nn.Module):
 
             def validate_pack() -> None:
                 if backend.transformed_weights is None:
+                    if not backend.preprocess_weights:
+                        raise MoEEpConfigError(
+                            "preprocess_weights=False requires "
+                            "MegaConfig.transformed_weights at init"
+                        )
                     validate_fleet_weights(
                         weights,
                         fleet_params,
@@ -184,7 +189,8 @@ class MoEEpMegaLayer(nn.Module):
                     )
 
             # With the backend's weight preparation, where that is a collective
-            # step: a rank whose pack is rejected then fails every rank instead
+            # step: a rank whose pack is rejected (or that has neither weights
+            # to preprocess nor kernel-ready ones) then fails every rank instead
             # of leaving them waiting in it. Also with kernel-ready weights
             # (the preparation checks those), so that the ranks issue the same
             # collective steps whichever weight input each has.
@@ -675,11 +681,6 @@ class MoEEpMegaLayer(nn.Module):
         if self._destroyed:
             raise MoEEpConfigError("MegaMoE layer has been destroyed")
         if self._transformed is None:
-            if not self._mega_config.preprocess_weights:
-                raise MoEEpConfigError(
-                    "preprocess_weights=False requires "
-                    "MegaConfig.transformed_weights at init"
-                )
             self._preprocess_weights()
         assert self._transformed is not None
         return self._transformed

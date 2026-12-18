@@ -66,6 +66,19 @@ def usable_sm_count(stream: int) -> Optional[int]:
         return None
 
 
+def stream_id(stream: int) -> Optional[int]:
+    """The driver's ID of ``stream`` (a ``CUstream`` handle): no other stream
+    gets it, while a stream created after this one is destroyed can get its
+    handle. None where the driver cannot tell."""
+    try:
+        from cuda.bindings import driver as cu
+
+        err, sid = cu.cuStreamGetId(stream)
+        return int(sid) if int(err) == 0 else None
+    except Exception:  # noqa: BLE001 - no cuda-bindings or no such query
+        return None
+
+
 def ensure_locality_domain_id(device=None) -> bool:
     """Whether ``cute.arch.locality_domain_id`` is available: the DSL's own, or
     the stand-in installed here for ``device``'s SM-to-die table. False where

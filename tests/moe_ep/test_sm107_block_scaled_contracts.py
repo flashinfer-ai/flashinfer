@@ -1402,6 +1402,8 @@ def test_die_aware_capture_checks_record_no_agreement(monkeypatch):
     first eager launch on that stream still enters the collective step (on
     every rank, whichever streams each captured on). Every launch prepares
     first; an eager first launch on a stream prepares inside the agreement."""
+    from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import die_id
+
     checked, agreed, prepared = [], [], []
     capturing = [True]
     ws = object.__new__(block_scaled.Sm107BlockScaledSymmBuffer)
@@ -1420,6 +1422,7 @@ def test_die_aware_capture_checks_record_no_agreement(monkeypatch):
         fn()
 
     monkeypatch.setattr(comm, "prepare_local", prepare_local)
+    monkeypatch.setattr(die_id, "stream_id", {7: 70}.get)
     stream = SimpleNamespace(cuda_stream=7)
 
     def prepare():
@@ -1440,7 +1443,12 @@ def test_die_aware_on_first_launch_agrees_on_its_compile(monkeypatch):
     collective step that checks its launch stream: a compile that fails on a
     rank fails every rank there, before the stream check and the kernel, and
     records no agreement, so every rank retries it at its next launch; later
-    launches on the agreed stream take no collective step."""
+    launches on the agreed stream take no collective step. A stream is told by
+    the driver's stream ID, not its handle, which a new stream can get once the
+    old one is destroyed; a stream whose ID the driver cannot report is refused
+    in the collective step."""
+    from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import die_id
+
     phases, checked, kernel = [], [], []
     fail = [True]
     ws = object.__new__(block_scaled.Sm107BlockScaledSymmBuffer)
@@ -1465,6 +1473,8 @@ def test_die_aware_on_first_launch_agrees_on_its_compile(monkeypatch):
         fn()
 
     stream = SimpleNamespace(cuda_stream=7)
+    ids = {7: 70}
+    monkeypatch.setattr(die_id, "stream_id", ids.get)
     ws.prepare = prepare
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: stream)
@@ -1483,3 +1493,14 @@ def test_die_aware_on_first_launch_agrees_on_its_compile(monkeypatch):
     assert len(phases) == 2 and checked == [stream] and len(kernel) == 1
     ws.launch(None, None)
     assert len(phases) == 2 and checked == [stream] and len(kernel) == 2
+    # a new stream with the destroyed one's handle: agreed on again
+    ids[7] = 71
+    ws.launch(None, None)
+    assert len(phases) == 3 and checked == [stream] * 2 and len(kernel) == 3
+    ws.launch(None, None)
+    assert len(phases) == 3 and len(kernel) == 4
+    # no ID: refused in the collective step, before the kernel
+    ids.clear()
+    with pytest.raises(RuntimeError, match="cannot report"):
+        ws.launch(None, None)
+    assert len(phases) == 4 and len(kernel) == 4 and ws._agreed_streams == {70, 71}

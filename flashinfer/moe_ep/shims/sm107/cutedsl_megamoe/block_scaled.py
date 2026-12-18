@@ -767,7 +767,8 @@ class Sm107BlockScaledSymmBuffer:
         self._shared_weights: (
             tuple[TransformedBlockScaledWeights, TransformedBlockScaledWeights] | None
         ) = None
-        # die_aware "on": the streams the ranks agreed reach every SM.
+        # die_aware "on": the streams the ranks agreed reach every SM, by the
+        # driver's stream ID (a new stream can get a destroyed one's handle).
         self._agreed_streams: set[int] = set()
 
         self._allocate_execution_state(prepared=execution, allocate_staging=True)
@@ -873,20 +874,30 @@ class Sm107BlockScaledSymmBuffer:
         launching stream reaches every SM. The ranks agree on each eager launch
         stream once, with that launch's preparation (each rank's first eager
         launch on a stream is a collective step, so ranks must take up their
-        launch streams in the same order), so that a rank that cannot launch
-        stops every rank before any of them launches: a peer already in the
-        kernel would wait for it (with in-kernel top-k reduction, in the
-        cross-rank barrier). Under capture nothing executes (nor compiles):
-        each capture checks the rank's own stream, and records no agreement."""
+        launch streams in the same order; a stream is told by the driver's
+        stream ID, and one whose ID the driver cannot report is refused in that
+        step), so that a rank that cannot launch stops every rank before any of
+        them launches: a peer already in the kernel would wait for it (with
+        in-kernel top-k reduction, in the cross-rank barrier). Under capture
+        nothing executes (nor compiles): each capture checks the rank's own
+        stream, and records no agreement."""
         if torch.cuda.is_current_stream_capturing():
             prepare()
             self._require_whole_device(stream)
             return
-        if stream.cuda_stream in self._agreed_streams:
+        from .die_id import stream_id
+
+        key = stream_id(stream.cuda_stream)
+        if key is not None and key in self._agreed_streams:
             prepare()
             return
 
         def agreed() -> None:
+            if key is None:
+                raise RuntimeError(
+                    "die_aware='on' agrees on each launching stream by its ID, "
+                    "which the driver cannot report here (cuStreamGetId)."
+                )
             prepare()
             self._require_whole_device(stream)
 
@@ -896,7 +907,8 @@ class Sm107BlockScaledSymmBuffer:
             self._process_group,
             phase="die_aware launch preparation (compile, stream check)",
         )
-        self._agreed_streams.add(stream.cuda_stream)
+        assert key is not None
+        self._agreed_streams.add(key)
 
     @staticmethod
     def _require_die_ids(device) -> None:

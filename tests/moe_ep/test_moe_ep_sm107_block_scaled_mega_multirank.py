@@ -1111,8 +1111,11 @@ def _die_aware_config(mode, *, in_kernel_reduce=False, cluster=(4, 1)):
     )
 
 
-def _die_aware_layer(case, cfg, *, transformed=None, auto_bootstrap=False):
-    """A layer of ``cfg`` with the case's weights, or with ``transformed``."""
+def _die_aware_layer(
+    case, cfg, *, transformed=None, auto_bootstrap=False, preprocess=True
+):
+    """A layer of ``cfg`` with the case's weights (``preprocess_weights`` as
+    given), or with ``transformed``."""
     return MoEEpLayer(
         bootstrap=BootstrapConfig(
             world_size=case.world, rank=case.rank, auto_bootstrap=auto_bootstrap
@@ -1123,7 +1126,7 @@ def _die_aware_layer(case, cfg, *, transformed=None, auto_bootstrap=False):
             token_hidden_size=HIDDEN,
         ),
         weights=case.pack() if transformed is None else None,
-        backend=MegaConfig(megakernel=cfg)
+        backend=MegaConfig(megakernel=cfg, preprocess_weights=preprocess)
         if transformed is None
         else MegaConfig(
             megakernel=cfg, preprocess_weights=False, transformed_weights=transformed
@@ -1378,6 +1381,49 @@ def test_sm107_nvfp4_die_aware_mixed_weight_inputs(monkeypatch):
 
 @pytest.mark.arch_rubin
 @pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4, architecture=107)
+def test_sm107_nvfp4_die_aware_missing_weights_stop_every_rank(monkeypatch):
+    """Rank 0 gives its weight pack with preprocess_weights=False and no
+    kernel-ready weights, the others another layer's
+    get_transformed_weights(): rank 0 has no weights it can use, which its
+    first weight agreement reports, so every rank raises there rather than the
+    others waiting for rank 0 in the preparation of their weights."""
+    import gc
+
+    import torch.distributed as dist
+
+    from flashinfer.locality_domain import release_deferred
+
+    case = _die_aware_case(monkeypatch)
+    cfg = _die_aware_config("on")
+    runtime = _die_aware_runtime(case.bootstrap, cfg)
+    layers = []
+    shared = None
+    try:
+        layers.append(_die_aware_layer(case, cfg))
+        shared = layers[0].get_transformed_weights()
+        _assert_raises_on_every_rank(
+            RuntimeError,
+            "die_aware weight preparation failed on EP ranks.*"
+            "preprocess_weights=False requires MegaConfig.transformed_weights",
+            lambda: _die_aware_layer(
+                case,
+                cfg,
+                transformed=None if case.rank == 0 else shared,
+                preprocess=False,
+            ),
+        )
+    finally:
+        dist.barrier()
+        for layer in layers:
+            layer.destroy()
+        shared = None
+        gc.collect()
+        release_deferred(torch.cuda.current_device())
+        finalize_moe_ep_runtime(runtime)
+
+
+@pytest.mark.arch_rubin
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4, architecture=107)
 def test_sm107_nvfp4_die_aware_pooled_workspace_releases_a_destroyed_layer(
     monkeypatch,
 ):
@@ -1572,6 +1618,59 @@ def test_sm107_nvfp4_die_aware_rejected_scalars_stop_every_rank(monkeypatch):
             lambda: _die_aware_layer(case, cfg),
         )
         _assert_on_every_rank(not _queued_mappings(), "placed memory left queued")
+    finally:
+        finalize_moe_ep_runtime(runtime)
+
+
+@pytest.mark.arch_rubin
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4, architecture=107)
+@pytest.mark.parametrize(
+    "error,raised,match",
+    [
+        (ValueError, ValueError, "No eligible EP candidate"),
+        (torch.OutOfMemoryError, RuntimeError, "EP candidate preparation failed"),
+    ],
+)
+def test_sm107_nvfp4_die_aware_auto_layer_rank_local_failure(
+    monkeypatch, error, raised, match
+):
+    """An automatic layer's die-aware Mega candidate whose weight conversion
+    fails on rank 0 only: the ranks agree on that rank-local step before any of
+    them enters the Mega layer's constructor, whose weight preparation is
+    collective, so all of them raise together, rejecting the candidate where the
+    failure is one a candidate is skipped for (a ValueError) and stopping the
+    construction where it is not."""
+    from flashinfer.moe_ep import AutoConfig
+    from flashinfer.moe_ep.backends.mega.kernel.sm107.nvfp4_nvfp4_bf16_cutedsl import (
+        backend,
+    )
+
+    case = _die_aware_case(monkeypatch)
+    cfg = _die_aware_config("on")
+    runtime = _die_aware_runtime(case.bootstrap, cfg)
+    if case.rank == 0:
+
+        def failing(self, weights):
+            raise error("injected weight conversion failure")
+
+        monkeypatch.setattr(
+            backend.Sm107Nvfp4BlockScaledMegaKernelBackend, "ep_weight_pack", failing
+        )
+    try:
+        _assert_raises_on_every_rank(
+            raised,
+            f"{match}.*injected weight conversion failure",
+            lambda: MoEEpLayer(
+                bootstrap=replace(case.bootstrap, auto_bootstrap=False),
+                fleet_params=FleetParams(
+                    num_experts=NUM_EXPERTS,
+                    max_tokens_per_rank=MAX_TOKENS,
+                    token_hidden_size=HIDDEN,
+                ),
+                weights=case.pack(),
+                backend=AutoConfig((MegaConfig(megakernel=cfg),)),
+            ),
+        )
     finally:
         finalize_moe_ep_runtime(runtime)
 

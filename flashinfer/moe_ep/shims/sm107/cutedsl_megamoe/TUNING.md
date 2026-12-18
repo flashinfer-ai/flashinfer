@@ -590,10 +590,12 @@ an MPS share) or whose SM count the driver cannot report; work running
 concurrently on one die delays its launch until that work ends. The ranks agree
 on each launching stream at their first eager launch on it, with that launch's
 preparation (the workspace's compile, at its first launch): a collective step,
-so they must take up their launch streams in the same order. If any rank's
-stream falls short or its preparation fails, every rank raises before any
-launches. A first launch under CUDA graph capture checks the rank's own stream
-(nothing executes during capture). `"expert_half"` has no such requirement.
+so they must take up their launch streams in the same order. A stream is told
+by the driver's stream ID (`cuStreamGetId`), as a new stream can get a destroyed
+one's handle. If any rank's stream falls short, its ID cannot be reported or its
+preparation fails, every rank raises before any launches. A first launch under
+CUDA graph capture checks the rank's own stream (nothing executes during
+capture). `"expert_half"` has no such requirement.
 
 The placed weights are driver memory (`flashinfer.locality_domain`), outside
 PyTorch's allocator and its statistics. `MoEEpMegaLayer.destroy()` returns the
