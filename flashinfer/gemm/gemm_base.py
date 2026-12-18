@@ -8266,12 +8266,14 @@ def _check_mm_mxfp8_problem_size(
         )
 
     if b_descale.ndim == 1:
-        # the 8x4 layout is A's only on SM8x, where B's scales stay 128x4
-        b_layout = (
-            SfLayout.layout_128x4
-            if get_compute_capability(a.device)[0] == 8
-            else sf_layout
-        )
+        # the 8x4 layout is A's only on SM8x, where B's scales stay 128x4; with A in
+        # 128x4 the answer is the same on every arch, so the device is not queried
+        b_layout = sf_layout
+        if (
+            sf_layout != SfLayout.layout_128x4
+            and get_compute_capability(a.device)[0] == 8
+        ):
+            b_layout = SfLayout.layout_128x4
         expected_len = _mxfp8_swizzled_scale_len(b.shape[1], b.shape[0], b_layout)
         if b_descale.shape[0] != expected_len:
             raise ValueError(
