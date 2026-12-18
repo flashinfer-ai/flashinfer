@@ -105,16 +105,21 @@ fences to the shared NVLink transport. Check its five input files against
 record the final package hashes.
 
 Apply the selective kernel update of 2026-12-18 after it. The update changes
-the Blackwell and Rubin inference kernels, the NVLink token communication, the
-FC1/FC2 schedulers, the top-k reducer and the Hopper BF16 and FP8 kernels, and
-adds the adaptive dispatch route, dedicated communication CTAs, optional
-per-expert operand checks and the Hopper BF16 dispatch. Its input files are
-the other entries of `selective_base_file_hashes`. Three parts of the source
-are left out. Training and backward-pass code is not vendored. The Rubin
-GenPhase kernel keeps the grouped and phase-interleaved schedules, which the
-SM107 adapter still selects; the source has Decode only. The Hopper heuristic
-tables keep the token-bucket fallback for callers that pass only a token
-count; the source requires every model dimension.
+the Blackwell inference kernels, the Rubin Standard kernel, the NVLink token
+communication, the FC1/FC2 schedulers, the top-k reducer and the Hopper BF16
+and FP8 kernels, and adds the adaptive dispatch route, dedicated communication
+CTAs, optional per-expert operand checks and the Hopper BF16 dispatch. Its
+input files are the other entries of `selective_base_file_hashes`. Three parts
+of the source are left out. Training and backward-pass code is not vendored. The four
+Rubin GenPhase files under `sources/kernel_src/rubin/inference/mega`
+(`block_scaled_swap_ab_mega_moe_kernel_gen_specialized.py`,
+`token_comm_gen_specialized.py`, `genphase_tail.py` and
+`block_scaled_swap_ab_fc12_mainloop_gen_specialized.py`) are not updated. The
+source made Decode the only schedule of that kernel and wrote its later
+changes to these files for Decode, while the SM107 adapter still selects the
+grouped and phase-interleaved schedules. The Hopper heuristic tables keep the
+token-bucket fallback for callers that pass only a token count; the source
+requires every model dimension.
 
 Two argument checks keep FlashInfer's wording because tests match their
 messages. `_MetadataPushRouter` raises "Routing metadata supports at most ..."
