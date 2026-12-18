@@ -116,7 +116,9 @@ from .kernels.utils import (
     _get_sm107_mxfp8_tactics,
     _rank_mm_fp4_autotune_tactics,
     _MM_MXFP8_RANK_POLICY,
+    _SM107_MXFP8_RANK_POLICY,
     _rank_mm_mxfp8_autotune_tactics,
+    _rank_sm107_mxfp8_autotune_tactics,
     _select_sm100_mm_fp4_cute_dsl_tactic,
     _select_sm107_mm_fp4_cute_dsl_tactic,
     _select_sm107_mm_mxfp8_cute_dsl_tactic,
@@ -8607,17 +8609,18 @@ def _split_k_fits_sm_budget(m: int, n: int, mma_tiler_mn, split_k_slices: int) -
 
 
 # Default per-bucket candidate count of the mm_mxfp8 cute-dsl autotune shortlist
-# (see _rank_mm_mxfp8_autotune_tactics).
+# (see _rank_mm_mxfp8_autotune_tactics), and of the SM107 kernel's
+# (see _rank_sm107_mxfp8_autotune_tactics).
 _MM_MXFP8_CUTE_DSL_DEFAULT_MAX_TACTICS = 12
+_MM_MXFP8_SM107_DEFAULT_MAX_TACTICS = 16
 
 
-def _mm_mxfp8_cute_dsl_max_tactics() -> int:
+def _mm_mxfp8_cute_dsl_max_tactics(
+    default: int = _MM_MXFP8_CUTE_DSL_DEFAULT_MAX_TACTICS,
+) -> int:
     """``FLASHINFER_MM_MXFP8_CUTE_DSL_MAX_TACTICS``; 0 is full search."""
     budget = int(
-        os.environ.get(
-            "FLASHINFER_MM_MXFP8_CUTE_DSL_MAX_TACTICS",
-            str(_MM_MXFP8_CUTE_DSL_DEFAULT_MAX_TACTICS),
-        )
+        os.environ.get("FLASHINFER_MM_MXFP8_CUTE_DSL_MAX_TACTICS", str(default))
     )
     if budget < 0:
         raise ValueError("MXFP8 tactic budget must be nonnegative")
@@ -9034,14 +9037,25 @@ def _cute_dsl_gemm_mxfp8_sm107_runner(out_dtype: torch.dtype):
             _, _, _, _, _, out, _ = inputs
             return (str(out.dtype), *sm_budget_cache_key())
 
+        def get_tactic_cache_key(self, inputs: List[torch.Tensor]) -> tuple:
+            # Same reason as the SM100 runner: a budgeted winner must retune when
+            # the budget or the shortlist policy changes.
+            budget = _mm_mxfp8_cute_dsl_max_tactics(_MM_MXFP8_SM107_DEFAULT_MAX_TACTICS)
+            if budget == 0:
+                return ("max_tactics", 0)
+            return ("max_tactics", budget, "rank", _SM107_MXFP8_RANK_POLICY)
+
         def get_valid_tactics(
             self,
             inputs: List[torch.Tensor],
             profile: OptimizationProfile,
         ) -> list:
             a, b, _, _, _, _, _ = inputs
-            return _get_sm107_mxfp8_tactics(
-                a.shape[0], b.shape[1], a.shape[1], c_cutlass_dtype
+            m, n, real_k = a.shape[0], b.shape[1], a.shape[1]
+            tactics = _get_sm107_mxfp8_tactics(m, n, real_k, c_cutlass_dtype)
+            budget = _mm_mxfp8_cute_dsl_max_tactics(_MM_MXFP8_SM107_DEFAULT_MAX_TACTICS)
+            return _rank_sm107_mxfp8_autotune_tactics(
+                tactics, m, n, real_k, get_device_sm_count(a.device), budget
             )
 
         def forward(
