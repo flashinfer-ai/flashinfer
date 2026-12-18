@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Individual-invocation GPU timing for latency-oriented graph workloads."""
+"""Individual-invocation GPU timing for latency-oriented graph and cold-L2 workloads."""
 
 from contextlib import contextmanager
 from statistics import median
@@ -142,3 +142,54 @@ def profile_individual_graph_calls(
         synchronize()
         samples.extend(elapsed_times())
     return median(samples)
+
+
+class EventSamples:
+    """Time each launch with an event pair recorded around it on the stream."""
+
+    def __init__(self, count: int):
+        self._intervals = [
+            (
+                torch.cuda.Event(enable_timing=True),
+                torch.cuda.Event(enable_timing=True),
+            )
+            for _ in range(count)
+        ]
+
+    def capture(self, run: Callable[[], object]) -> None:
+        run()
+
+    def launch(self, index: int, run: Callable[[], object]) -> None:
+        start, end = self._intervals[index]
+        start.record()
+        run()
+        end.record()
+
+    def milliseconds(self, count: int) -> list[float]:
+        return [start.elapsed_time(end) for start, end in self._intervals[:count]]
+
+
+class StampSamples:
+    """Time each graph replay with ``%globaltimer`` stamps captured around its work."""
+
+    def __init__(
+        self,
+        count: int,
+        record_global_timer: Callable[[torch.Tensor], None],
+        device: torch.device,
+    ):
+        self._record = record_global_timer
+        self._latest = torch.zeros(2, dtype=torch.int64, device=device)
+        self._kept = torch.zeros((count, 2), dtype=torch.int64, device=device)
+
+    def capture(self, run: Callable[[], object]) -> None:
+        self._record(self._latest[:1])
+        run()
+        self._record(self._latest[1:])
+
+    def launch(self, index: int, run: Callable[[], object]) -> None:
+        run()
+        self._kept[index].copy_(self._latest)
+
+    def milliseconds(self, count: int) -> list[float]:
+        return [(end - start) / 1e6 for start, end in self._kept[:count].tolist()]

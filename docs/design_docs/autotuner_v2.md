@@ -319,9 +319,18 @@ The default `None` inherits `TuningConfig.use_cuda_graph_individual_timing`, whi
 defaults to `False`. Existing policies retain their cache identity. An explicit
 objective creates a distinct managed-cache namespace and can override a runner's
 default in either direction. It does not enable graph capture by itself; specify
-`execution_mode="cuda_graph"` for that. Cold-L2 profiling keeps its existing
+`execution_mode="cuda_graph"` for that. Cold-L2 profiling keeps its own
 measurement path. Explicit eager or CUPTI policies reject `graph_timing`;
 CUPTI also overrides an inherited per-op individual-timing flag.
+
+Cold-L2 graph samples are timed with `%globaltimer` stamps captured inside the
+graph around the profiled work; the L2 flush runs outside the graph. An event
+pair around the replay measures the front end instead: after a long kernel such
+as the flush, Blackwell event intervals land on a 2.048 us grid and include the
+graph launch, which ties short kernels. `FLASHINFER_AUTOTUNE_TIMER=cuda_event`
+restores the event pair, and so does a stamp kernel that fails to build. The
+timer that ran is part of the cold-L2 graph provenance, so winners timed with
+the other timer are re-ranked once. Eager cold-L2 samples keep the event pair.
 
 `prepare_tactic_profile` applies the same measurement and replay-count overrides
 before preparing the input schedule used by `profile_tactic`. Delegated tuning

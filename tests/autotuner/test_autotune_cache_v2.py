@@ -1316,6 +1316,7 @@ def test_profiling_inside_capture_fails_fast(cache_root, monkeypatch):
 @pytest.mark.parametrize("hydrate", ["preload", "lazy", "reload"])
 @pytest.mark.parametrize("inherited", [False, True])
 def test_effective_profiling_policy_reuse(cache_root, monkeypatch, hydrate, inherited):
+    monkeypatch.setenv("FLASHINFER_AUTOTUNE_TIMER", "cuda_event")
     from flashinfer.autotune_cache import autotune_v2_reload
 
     config = TuningConfig(
@@ -1338,6 +1339,8 @@ def test_effective_profiling_policy_reuse(cache_root, monkeypatch, hydrate, inhe
     assert entry["profiling_policy"] == [
         "cuda_graph_profile_replays",
         20,
+        "cold_l2_timer",
+        "cuda_event",
         "l2_cache_policy",
         "cold",
     ]
