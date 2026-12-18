@@ -214,11 +214,26 @@ def test_untuned_winner_is_not_retimed_inside_cuda_graph_capture(monkeypatch):
 
 @pytest.mark.cpu_only
 def test_execution_config_tune_max_num_tokens_none_and_validation():
+    import numpy as np
+
+    class _Indexable:
+        def __index__(self) -> int:
+            return 4096
+
     cfg = ExecutionConfig(tune_max_num_tokens=None)
     assert cfg.tune_max_num_tokens is None
     assert eval(repr(cfg), {"ExecutionConfig": ExecutionConfig}) == cfg
 
-    for bad in (0, -1, True, False, 1.5, "8192"):
+    cfg_np = ExecutionConfig(tune_max_num_tokens=np.int64(8192))  # type: ignore[arg-type]
+    assert (
+        cfg_np.tune_max_num_tokens == 8192 and type(cfg_np.tune_max_num_tokens) is int
+    )
+    cfg_idx = ExecutionConfig(tune_max_num_tokens=_Indexable())  # type: ignore[arg-type]
+    assert (
+        cfg_idx.tune_max_num_tokens == 4096 and type(cfg_idx.tune_max_num_tokens) is int
+    )
+
+    for bad in (0, -1, np.int64(0), np.int64(-4), True, False, 1.5, "8192"):
         with pytest.raises(ValueError, match="tune_max_num_tokens"):
             ExecutionConfig(tune_max_num_tokens=bad)  # type: ignore[arg-type]
 
@@ -467,11 +482,20 @@ def test_resolve_output_buffer_validation_and_empty_batch():
     with pytest.raises(ValueError, match="16-byte aligned"):
         _resolve_output_buffer(act_misaligned, 4, 16, dev, True, "TestRunner")
 
-    # Empty batch (T == 0): returns caller buffer verbatim even if misaligned slice.
+    # Empty batch (T == 0): returns caller buffer verbatim without checking
+    # 16-byte alignment (pinned via a mock non-16B pointer since PyTorch
+    # returns data_ptr() == 0 for numel() == 0 tensors).
+    class _FakeMisalignedEmptyTensor(torch.Tensor):
+        def data_ptr(self) -> int:  # type: ignore[override]
+            return 2
+
     x0 = torch.zeros(0, 16, dtype=torch.bfloat16, device=dev)
     ids0 = torch.zeros(0, 2, dtype=torch.int32, device=dev)
     wts0 = torch.ones(0, 2, dtype=torch.float32, device=dev)
-    out0 = big[1:1].reshape(0, 16)
+    out0 = torch.empty(0, 16, dtype=torch.bfloat16, device=dev).as_subclass(
+        _FakeMisalignedEmptyTensor
+    )
+    assert out0.data_ptr() % 16 != 0
     act0 = MoEActivationPack(
         x0,
         None,
@@ -481,3 +505,75 @@ def test_resolve_output_buffer_validation_and_empty_batch():
         output=out0,
     )
     assert _resolve_output_buffer(act0, 0, 16, dev, True, "TestRunner") is out0
+
+    # Overlapping / aliased act.output is rejected (exact alias, partial slice
+    # overlap, strided input overlap, and routing-input overlap), whereas
+    # disjoint slices of a shared workspace buffer are accepted.
+    act_exact_alias = MoEActivationPack(
+        x,
+        None,
+        ids,
+        wts,
+        routing_input_mode=RoutingInputMode.UnpackedPrecomputed,
+        output=x,
+    )
+    with pytest.raises(ValueError, match="must not overlap"):
+        _resolve_output_buffer(act_exact_alias, 4, 16, dev, True, "TestRunner")
+
+    # Aligned arena (pad past any misalignment so slices start 16B-aligned).
+    raw_arena = torch.zeros(8 * 16 + 8, dtype=torch.bfloat16, device=dev)
+    pad = ((16 - (raw_arena.data_ptr() % 16)) % 16) // 2
+    arena = raw_arena[pad : pad + 8 * 16].reshape(8, 16)
+    assert arena[0:4].data_ptr() % 16 == 0 and arena[2:6].data_ptr() % 16 == 0
+    assert arena[4:8].data_ptr() % 16 == 0
+
+    act_partial_overlap = MoEActivationPack(
+        arena[0:4],
+        None,
+        ids,
+        wts,
+        routing_input_mode=RoutingInputMode.UnpackedPrecomputed,
+        output=arena[2:6],
+    )
+    with pytest.raises(ValueError, match="must not overlap"):
+        _resolve_output_buffer(act_partial_overlap, 4, 16, dev, True, "TestRunner")
+
+    # Non-contiguous strided x overlapping contiguous output.
+    strided_x = arena.reshape(16, 8).t()[:4, :16]
+    assert not strided_x.is_contiguous()
+    act_strided_overlap = MoEActivationPack(
+        strided_x,
+        None,
+        ids,
+        wts,
+        routing_input_mode=RoutingInputMode.UnpackedPrecomputed,
+        output=arena[0:4],
+    )
+    with pytest.raises(ValueError, match="must not overlap"):
+        _resolve_output_buffer(act_strided_overlap, 4, 16, dev, True, "TestRunner")
+
+    # Routing logits overlap.
+    act_logits_overlap = MoEActivationPack(
+        arena[4:8],
+        None,
+        routing_input_mode=RoutingInputMode.FromLogits,
+        routing_logits=arena[0:4],
+        output=arena[0:4],
+    )
+    with pytest.raises(ValueError, match="must not overlap"):
+        _resolve_output_buffer(act_logits_overlap, 4, 16, dev, True, "TestRunner")
+
+    # Disjoint slices of the same storage are accepted.
+    out_disjoint = arena[4:8]
+    act_disjoint = MoEActivationPack(
+        arena[0:4],
+        None,
+        ids,
+        wts,
+        routing_input_mode=RoutingInputMode.UnpackedPrecomputed,
+        output=out_disjoint,
+    )
+    assert (
+        _resolve_output_buffer(act_disjoint, 4, 16, dev, True, "TestRunner")
+        is out_disjoint
+    )

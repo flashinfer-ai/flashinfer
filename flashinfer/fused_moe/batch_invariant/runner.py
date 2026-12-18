@@ -227,6 +227,42 @@ def routing_term(routing: Any, cls: str) -> Tuple[Optional[Any], bool]:
     return method, grouped_other
 
 
+def _tensor_byte_span(t: torch.Tensor) -> Tuple[int, int]:
+    """Return ``(start_byte, end_byte)`` spanned by non-empty ``t`` in storage."""
+    elem = t.element_size()
+    if t.is_contiguous():
+        start = t.data_ptr()
+        return start, start + t.numel() * elem
+    min_off = 0
+    max_off = 0
+    for size, stride in zip(t.shape, t.stride(), strict=True):
+        span = (size - 1) * stride
+        if span < 0:
+            min_off += span
+        else:
+            max_off += span
+    base = t.data_ptr()
+    return base + min_off * elem, base + (max_off + 1) * elem
+
+
+def _iter_pack_input_tensors(act: MoEActivationPack):
+    for val in (
+        act.hidden_states_q,
+        act.hidden_states_scale,
+        act.topk_ids,
+        act.topk_weights,
+        act.per_token_scale,
+        act.routing_logits,
+        act.routing_bias,
+    ):
+        if isinstance(val, torch.Tensor):
+            yield val
+        elif isinstance(val, (tuple, list)):
+            for sub in val:
+                if isinstance(sub, torch.Tensor):
+                    yield sub
+
+
 def _resolve_output_buffer(
     act: MoEActivationPack,
     num_tokens: int,
@@ -252,8 +288,18 @@ def _resolve_output_buffer(
         )
     if not out.is_contiguous():
         raise ValueError(f"{runner_name}: act.output must be contiguous")
-    if num_tokens > 0 and out.data_ptr() % 16 != 0:
-        raise ValueError(f"{runner_name}: act.output must be 16-byte aligned")
+    if num_tokens > 0:
+        if out.data_ptr() % 16 != 0:
+            raise ValueError(f"{runner_name}: act.output must be 16-byte aligned")
+        out_start = out.data_ptr()
+        out_end = out_start + out.numel() * out.element_size()
+        for inp in _iter_pack_input_tensors(act):
+            if inp.device == out.device and inp.numel() > 0:
+                inp_start, inp_end = _tensor_byte_span(inp)
+                if out_start < inp_end and inp_start < out_end:
+                    raise ValueError(
+                        f"{runner_name}: act.output must not overlap activation or routing inputs"
+                    )
     return out
 
 

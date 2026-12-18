@@ -29,6 +29,7 @@ import ctypes
 import dataclasses
 from collections.abc import Mapping
 import math
+import operator
 import os
 from dataclasses import KW_ONLY, dataclass, field
 from enum import Enum
@@ -551,15 +552,25 @@ class ExecutionConfig:
     tune_max_num_tokens: Optional[int] = 8192
 
     def __post_init__(self) -> None:
-        if self.tune_max_num_tokens is not None and (
-            isinstance(self.tune_max_num_tokens, bool)
-            or not isinstance(self.tune_max_num_tokens, int)
-            or self.tune_max_num_tokens <= 0
-        ):
-            raise ValueError(
-                "ExecutionConfig.tune_max_num_tokens must be a positive int or "
-                f"None, got {self.tune_max_num_tokens!r}."
-            )
+        if self.tune_max_num_tokens is not None:
+            if isinstance(self.tune_max_num_tokens, bool):
+                raise ValueError(
+                    "ExecutionConfig.tune_max_num_tokens must be a positive int or "
+                    f"None, got {self.tune_max_num_tokens!r}."
+                )
+            try:
+                val = operator.index(self.tune_max_num_tokens)
+            except TypeError as exc:
+                raise ValueError(
+                    "ExecutionConfig.tune_max_num_tokens must be a positive int or "
+                    f"None, got {self.tune_max_num_tokens!r}."
+                ) from exc
+            if val <= 0:
+                raise ValueError(
+                    "ExecutionConfig.tune_max_num_tokens must be a positive int or "
+                    f"None, got {self.tune_max_num_tokens!r}."
+                )
+            object.__setattr__(self, "tune_max_num_tokens", val)
 
     def __repr__(self) -> str:
         parts = []
@@ -5448,7 +5459,8 @@ class MoEActivationPack:
         default=None, kw_only=True
     )  # [num_experts] bfloat16 or float32 (independent of logits dtype)
     # Optional contiguous, 16-byte aligned [M, H] bfloat16 buffer on the
-    # device of the activations, for the finalized output.
+    # device of the activations (disjoint from the pack's input tensors), for
+    # the finalized output.
     # Runners that write it in place (Prims-TS, batch-invariant) write it here
     # and return it; the others allocate their own. Callers use the returned tensor.
     output: Optional[Tensor] = field(default=None, kw_only=True)
