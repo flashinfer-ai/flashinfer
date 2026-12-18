@@ -1,6 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
-"""Resolve Rubin's native graph timing and explicit v2 policies."""
+"""Rubin tuner timing: CUDA graph replay unless a MeasurementPolicy says otherwise."""
 
 from flashinfer.moe_ep.core.tuning_measurement import (
     CaptureUnsupported as CaptureUnsupported,
