@@ -227,7 +227,7 @@ class DirectGemm:
         self.inline_input = input_weights_dtype is not None
         self.zero_output = zero_output
         if self.inline_input:
-            assert act and unit_out and trigger_late and k <= 8192
+            assert act and not x_quant and trigger_late and k <= 8192
         assert not zero_output or self.inline_input
         self.stage_bytes = (
             self.w_bytes
