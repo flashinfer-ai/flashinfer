@@ -76,6 +76,7 @@ from .kimi_k3_fp8_projection import (
 from .kimi_k3_fp8_projection import (
     prepare_kimi_k3_fp8_projection_weights as prepare_kimi_k3_fp8_projection_weights,
 )
+from .linear_topk import prepare_linear_topk as prepare_linear_topk
 
 from .gemm_bf16_fp4 import (
     mm_bf16_fp4 as mm_bf16_fp4,
@@ -231,6 +232,7 @@ __all__ = (
         "kimi_k3_fp8_projection_launcher",
         "prepare_kimi_k3_fp8_projection",
         "prepare_kimi_k3_fp8_projection_weights",
+        "prepare_linear_topk",
         "fp8_blockscale_gemm_sm90",
         "fp8_blockscale_gemm",
         "FP8_BLOCKSCALE_GEMM_BACKENDS",
