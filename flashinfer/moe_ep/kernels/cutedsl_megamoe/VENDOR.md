@@ -128,6 +128,15 @@ Blackwell GenPhase `GenphaseTokenComm` raises "pusher_cta_count must exceed
 ..." and leaves a non-positive `sf_pusher_cta_count` to the positive-field
 check; the source combines both into one range check.
 
+The source interleaves the source ranks inside each expert of the token pool
+by default (`DEFAULT_POOL_SOURCE_INTERLEAVE = 128` in
+`sources/communication/nvlink_domain/token_comm.py`). FlashInfer sets that
+default to 0, which is the behaviour before this update. With the interleave
+on, the Rubin Standard kernel hangs at four ranks in
+`tests/moe_ep/test_moe_ep_sm107_block_scaled_mega_multirank.py` and
+`tests/moe_ep/test_sm107_shared_expert.py`. An implementation description
+that gives `pool_source_interleave` still gets the interleave.
+
 Verify every Python file against the manifest and reject missing or extra
 files. The exporter, provider patches and release patch are maintained with
 the source export records and are not included in this package. Make kernel

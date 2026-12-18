@@ -160,7 +160,10 @@ def _copy_atom(dtype, num_bits_per_copy: int):
     return cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), dtype, num_bits_per_copy=num_bits_per_copy)
 
 
-DEFAULT_POOL_SOURCE_INTERLEAVE: int = 128
+# FlashInfer keeps the interleave of source ranks in the token pool off by default; the source's default is
+# 128. With the interleave on, the Rubin Standard kernel hangs at four ranks (VENDOR.md). An implementation
+# description that gives pool_source_interleave still gets it.
+DEFAULT_POOL_SOURCE_INTERLEAVE: int = 0
 
 
 class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
