@@ -151,7 +151,7 @@ from .batch_invariant.runner_fp8 import BatchInvariantFp8PerTensorRunner
 from .batch_invariant.runner_fp8_block import BatchInvariantFp8BlockRunner
 from .batch_invariant.runner_fp4 import BatchInvariantFp4Runner
 from .batch_invariant.runner_w4a16 import BatchInvariantW4A16Runner
-from .utils import map_to_hybrid_bucket
+from .utils import map_to_hybrid_bucket, map_to_hybrid_bucket_uncapped
 
 # Concrete host runners for configured candidates; device kernel loading stays deferred.
 _RunnerT = Union[
@@ -328,6 +328,19 @@ class _CaptureWinner(tuple):
     __slots__ = ()
 
 
+class _UntunedWinner(tuple):
+    """A cached ``(runner, tactic)`` winner selected outside
+    ``flashinfer.autotune(True)``, so per-runner tactics were not profiled.
+
+    It unpacks and compares like the plain tuple; the type only marks the
+    entry, so a later call under ``autotune(True)`` tunes and re-selects the
+    bucket instead of reusing the untuned pick, while repeated calls inside
+    that ``autotune(True)`` block reuse the tuned tuple.
+    """
+
+    __slots__ = ()
+
+
 class MoELayer:
     """Stateful MoE layer with cross-backend autotune.
 
@@ -393,6 +406,15 @@ class MoELayer:
             if runner_cls is None:
                 continue  # MVP scope — skip non-MVP backends silently
             if not runner_cls.supports_quant(config.quant):
+                continue
+            if config.execution.tune_max_num_tokens is None and getattr(
+                runner_cls, "requires_max_tokens_ceiling", True
+            ):
+                rejected.append(
+                    f"{runner_cls.__name__}: requires "
+                    "ExecutionConfig.tune_max_num_tokens to be a positive int, "
+                    "got None."
+                )
                 continue
             try:
                 # Construction is inside the guard because a runner may reject an
@@ -468,6 +490,17 @@ class MoELayer:
                     f"FLASHINFER_NVFP4_4OVER6* environment variables, which "
                     f"leaving the field unset restores."
                 )
+            if config.execution.tune_max_num_tokens is None:
+                supporting = ", ".join(
+                    r.__name__
+                    for r in _BACKEND_RUNNERS.values()
+                    if not getattr(r, "requires_max_tokens_ceiling", True)
+                )
+                hint += (
+                    f" Note tune_max_num_tokens=None: unbounded token counts are "
+                    f"implemented only by [{supporting}], which must also be "
+                    f"configured and supported on this arch."
+                )
             # Per-runner reasons last: they are the ground truth.
             reasons = ""
             if rejected:
@@ -507,9 +540,9 @@ class MoELayer:
         outside ``flashinfer.autotune(True)``: when it accepts the call it wins
         without being timed against the others, because its acceptance
         envelope is where it was measured faster than them. Under
-        ``autotune(True)`` every eligible backend is timed, that backend
-        included, and a bucket whose winner was taken untimed is selected
-        again.
+        ``autotune(True)`` every eligible backend is tuned and timed, that
+        backend included, and a bucket whose cached winner was selected
+        outside ``autotune(True)`` is selected again once.
 
         Nothing is timed, tuned or precompiled inside a CUDA-graph capture
         (each synchronizes the device), also under ``autotune(True)``. A cached
@@ -545,8 +578,8 @@ class MoELayer:
         Raises
         ------
         ValueError
-            If ``act_pack.num_tokens`` exceeds the
-            ``execution.tune_max_num_tokens`` ceiling the layer was built with.
+            If ``execution.tune_max_num_tokens`` is not ``None`` and
+            ``act_pack.num_tokens`` exceeds it.
         NotImplementedError
             If no usable backend supports this pack's ``routing_input_mode``.
         """
@@ -555,7 +588,11 @@ class MoELayer:
         ceiling = self.config.execution.tune_max_num_tokens
         mode = act_pack.routing_input_mode
 
-        bucket = map_to_hybrid_bucket(act_pack.num_tokens, ceiling)
+        bucket = (
+            map_to_hybrid_bucket_uncapped(act_pack.num_tokens)
+            if ceiling is None
+            else map_to_hybrid_bucket(act_pack.num_tokens, ceiling)
+        )
         # Frost's bounded decode tactics can require exactly T=4 or T=8.
         # Sharing their winner with T=3 or T=5..7 is not a valid specialization.
         # Other candidate pools retain hybrid bucketing; Frost admits at most
@@ -648,7 +685,7 @@ class MoELayer:
 
     def _eligible_runners(self, act_pack, weight_pack) -> tuple[int, ...]:
         ceiling = self.config.execution.tune_max_num_tokens
-        if act_pack.num_tokens > ceiling:
+        if ceiling is not None and act_pack.num_tokens > ceiling:
             raise ValueError(
                 f"num_tokens={act_pack.num_tokens} exceeds "
                 f"tune_max_num_tokens={ceiling}. "
@@ -797,17 +834,19 @@ class MoELayer:
         return None
 
     def _retime_untimed_winner(self, winner: tuple) -> bool:
-        """Whether a cached winner that was taken untimed must be selected again.
+        """Whether a cached winner that was not tuned must be selected again.
 
         Never inside a CUDA-graph capture, which cannot time anything. Outside
-        one: a pick made inside a capture (``_CaptureWinner``) on the next
-        call, and a preferred backend taken untimed (``_PreferredWinner``)
-        under ``autotune(True)``, so that autotuning times every eligible
-        backend.
+        one:
+
+        - ``_CaptureWinner`` (picked inside a capture): on the next eager call.
+        - ``_PreferredWinner`` (preferred backend taken untimed) and
+          ``_UntunedWinner`` (selected outside ``autotune(True)``): when
+          ``autotune(True)`` is active.
         """
         if isinstance(winner, _CaptureWinner):
             return not _stream_capturing(self.device)
-        if isinstance(winner, _PreferredWinner):
+        if isinstance(winner, (_PreferredWinner, _UntunedWinner)):
             return self._autotuning() and not _stream_capturing(self.device)
         return False
 
@@ -898,7 +937,10 @@ class MoELayer:
             # autotune bucket. Compile them as part of selecting that bucket's
             # winner so ordinary serving calls need no separate warmup API.
             precompile(best_inputs, best_tactic)
-        return best_runner, best_tactic
+        winner = (best_runner, best_tactic)
+        if not self._autotuning():
+            return _UntunedWinner(winner)
+        return winner
 
     def _capture_tactic(self, runner: _RunnerT, inputs: List[torch.Tensor]) -> Any:
         """``runner``'s tactic for ``inputs`` inside a CUDA-graph capture.
