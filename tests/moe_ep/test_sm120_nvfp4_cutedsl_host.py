@@ -160,6 +160,29 @@ def test_workspace_pool_key_covers_nvfp4_contract(monkeypatch) -> None:
     assert key(gate_up_clamp=10.0) != key()
 
 
+def test_profiler_groups_mixed_cute_kernel_names(capsys, monkeypatch) -> None:
+    bootstrap_paths()
+    from moe_sm120_nvfp4_split.mega_runner import MegaMoETester
+
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+    runner = object.__new__(MegaMoETester)
+    runner.rank = 0
+    # A cached pipeline can keep its original name beside a newly traced reduction.
+    events = [
+        SimpleNamespace(
+            key="kernel_cutlass_fc1fc2_kernel_impl_Tensor_0", device_time_total=16
+        ),
+        SimpleNamespace(
+            key="topk_reduce_bf16_vec_kernel_cutlass_Tensor_0", device_time_total=4
+        ),
+        SimpleNamespace(key="cutlass3x_sm100_tensorop_gemm", device_time_total=100),
+    ]
+    runner._report_torch_profiler_kernel_time(
+        SimpleNamespace(events=lambda: events), num_iters=2
+    )
+    assert "mega=8.00 us topk_reduce=2.00 us total=10.00 us" in capsys.readouterr().out
+
+
 def test_production_modules_do_not_import_mega_runner() -> None:
     package = Path(__file__).parents[2] / "flashinfer" / "moe_ep"
     roots = (

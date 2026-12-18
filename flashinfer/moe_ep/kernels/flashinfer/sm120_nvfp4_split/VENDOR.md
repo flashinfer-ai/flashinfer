@@ -117,6 +117,11 @@ paths (with a warning). Single-rank execution can set `MEGA_NO_DIST=1`.
 
 ## Deviations from the standalone source
 
+- The host profiler in `mega_runner.py` matches `_cutlass_` and separates
+  top-k reduction time for both the legacy and operation-first kernel names.
+  Omit the duplicate fused fill at the end of the report. Only the transport
+  reset owns `fused_ops` and launches that fill.
+
 - Imports: the standalone top-level `common` / `src` packages live under the
   private `support/common/` and `support/src/` (so no generic `common` / `src`
   package can shadow another backend); kernel modules import them by package

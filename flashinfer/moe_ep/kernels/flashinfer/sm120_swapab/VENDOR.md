@@ -67,6 +67,11 @@ replace, what to audit) lives in `SKILL.md`.
 
 ## Pending local diffs vs upstream
 
+- Keep the profiler filters in both `mega_runner.py` files and in
+  `moe_nvfp4_swapab/runner_fc12_common.py` until the source supports both
+  CuTe DSL naming formats. They match `_cutlass_` and separate the
+  reduction time using either spelling of the reduction entry.
+
 - `moe_sm120_mxfp8_swapab/sm120_mma.py` emits scalar-scale MMA directly in PTX
   for compatibility with CuTeDSL releases that removed the intermediate
   SM120 MMA operation. The inline assembly marks the warp-collective MMA as

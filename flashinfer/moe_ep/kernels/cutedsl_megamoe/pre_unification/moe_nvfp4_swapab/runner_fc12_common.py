@@ -1497,7 +1497,7 @@ class Fc12TesterBase:
         matched_event_names = []
         for event in prof.events():
             event_name = getattr(event, "key", "")
-            if not event_name.startswith("kernel_cutlass"):
+            if "_cutlass_" not in event_name:
                 continue
             matched_event_names.append(event_name)
             kernel_time_us += self._profiler_event_cuda_time_us(event)
@@ -1517,7 +1517,7 @@ class Fc12TesterBase:
             f"kernel_cutlass_per_launch={_fmt(kernel_time_us)}"
         )
         if not matched_event_names:
-            print("  warning: no kernel_cutlass* events matched")
+            print("  warning: no CuTe DSL kernel events matched")
 
     def _launch_compiled_kernel_with_torch_profiler(
         self,
@@ -2054,7 +2054,7 @@ def add_common_fc12_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--perf_iters", type=int, default=1,
         help=(
-            "Timed in-process launches; reported kernel_cutlass CUDA time is "
+            "Timed in-process launches; reported CuTe DSL kernel time is "
             "divided by this count."
         ),
     )
