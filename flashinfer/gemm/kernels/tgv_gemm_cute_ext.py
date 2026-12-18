@@ -209,6 +209,26 @@ def get_tgv_cute_ext_valid_tactics(device: torch.device) -> List[int]:
     return list(range(_TGV_CUTE_EXT_FIRST_SM107_TACTIC))
 
 
+def get_tgv_cute_ext_auto_tactics(device: torch.device) -> List[int]:
+    """The default tactic plus, per 2-CTA ``cta_m=64`` tile width, its deepest
+    pipeline: the only tactics that beat every other ``mm_bf16`` auto backend
+    in a full-search sweep on SM100/SM103 (public dense shapes, M <= 8192).
+    SM107 keeps its full list (not measured)."""
+    valid = get_tgv_cute_ext_valid_tactics(device)
+    if _is_sm107(device):
+        return valid
+    deepest: dict = {}
+    for t in valid:
+        cta_m, cta_n, stages, use_2cta = _TGV_CUTE_EXT_TACTIC_CONFIGS[t]
+        if use_2cta and cta_m == 64 and cta_n >= 16:
+            if (
+                cta_n not in deepest
+                or stages > _TGV_CUTE_EXT_TACTIC_CONFIGS[deepest[cta_n]][2]
+            ):
+                deepest[cta_n] = t
+    return [_TGV_CUTE_EXT_DEFAULT_TACTIC, *sorted(deepest.values())]
+
+
 def get_tgv_cute_ext_default_tactic() -> int:
     return _TGV_CUTE_EXT_DEFAULT_TACTIC
 
