@@ -10,10 +10,14 @@ which makes ``rsqrtf`` return NaN and poisons the whole normalized row.  The
 fix clamps the variance to zero before the reciprocal square root.
 
 The CUDA kernel is not reachable from the Python API (the host wrapper keeps
-``use_diff_of_squares = false``), so this test reproduces the exact float32
-arithmetic of the kernel in numpy.  It is a pure-CPU numeric invariant: the
-un-clamped formula must be able to produce a negative variance (fail-on-base),
-and clamping to zero must yield a finite ``rsqrtf`` for every case.
+``use_diff_of_squares = false``), so this module is an illustrative CPU model
+of the float32 arithmetic rather than a bit-exact copy: its sequential
+accumulation and Python double-precision reciprocal differ from the kernel's
+reduction tree and ``rsqrtf``. The GPU regression in
+``tests/norm/test_layernorm_diff_of_squares_clamp_gpu.py`` exercises the real
+kernel. This CPU module only demonstrates the numerical invariant: the
+un-clamped formula can produce a negative variance, while clamping to zero
+keeps the result finite.
 """
 
 import math
@@ -25,7 +29,7 @@ EPS = 1e-5
 
 
 def _single_pass_variance(values, eps=EPS, clamp=False):
-    """Reproduce norm.cuh:979-994 in float32.
+    """Illustrate norm.cuh:979-994 in float32.
 
     Returns ``(variance, rsqrt)``.  Accumulation is done in numpy.float32 to
     mirror the CUDA float32 local sums; a clamp is applied only when requested.
@@ -54,7 +58,7 @@ def _single_pass_variance(values, eps=EPS, clamp=False):
 
 @pytest.mark.cpu_only
 def test_unclamped_variance_can_go_negative():
-    """Fail-on-base evidence: the raw E[x^2]-E[x]^2 can be < 0."""
+    """Illustrative: the raw E[x^2]-E[x]^2 can be < 0 in float32."""
     negative_cases = 0
     for val in (10000.1, 100000.2, 1000.3):
         for n in (3, 8, 16):
