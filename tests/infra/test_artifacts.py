@@ -671,11 +671,23 @@ f9a0b1c2d3e4 kernel.fp8_m_grouped_gemm.0457375eb02f.cubin
     assert len(by_path) == len(cubin_files), "duplicate paths in cubin file list"
 
     # The list comes from the manifests alone: no HTML directory index is
-    # fetched, and only .cubin/.h entries (plus the manifests) are listed.
+    # fetched, and only .cubin/.h/.so entries (plus the manifests) are listed.
     requested = [call.request.url for call in responses.calls]
     assert all(url.endswith("checksums.txt") for url in requested), requested
     assert safe_urljoin(artifact_paths.DEEPGEMM, "kernel_map.json") not in by_path
-    assert not any(path.endswith(".so") for path in by_path)
+
+    # cute-dsl FMHA kernels are .so files (#4432): listed for every arch of the
+    # host CPU, and left out for the OS-independent flashinfer-cubin wheel.
+    dsl_so = "cute_dsl_fmha_bf16_h128_causal_nonpersistent_varlen_tvmffi.so"
+    expected_so = {
+        safe_urljoin(artifact_paths.DSL_FMHA, f"x86_64/{sm_arch}/{dsl_so}")
+        for sm_arch in artifact_paths.DSL_FMHA_ARCHS
+    }
+    assert {path for path in by_path if path.endswith(".so")} == expected_so
+    assert all(by_path[path] == "aabbccdd11223344" for path in expected_so)
+    without_so = dict(get_subdir_file_list(include_shared_objects=False))
+    assert not any(path.endswith(".so") for path in without_so)
+    assert set(by_path) - set(without_so) == expected_so
     fmha_cubins = {
         path.rsplit("/", 1)[1]
         for path in by_path
@@ -751,7 +763,7 @@ def test_download_artifacts_reuses_checksum_verified_cache(monkeypatch, tmp_path
         (name, hashlib.sha256(payload).hexdigest())
         for name, payload in payloads.items()
     ]
-    monkeypatch.setattr(artifacts, "get_subdir_file_list", lambda: iter(cubin_files))
+    monkeypatch.setattr(artifacts, "get_subdir_file_list", lambda *_: iter(cubin_files))
 
     cached_path = cubin_dir / "pin/cached.cubin"
     cached_path.parent.mkdir(parents=True)
@@ -790,7 +802,7 @@ def _single_artifact(monkeypatch, artifacts, tmp_path, payload=b"downloaded"):
     monkeypatch.setattr(
         artifacts,
         "get_subdir_file_list",
-        lambda: iter([("pin/file.cubin", hashlib.sha256(payload).hexdigest())]),
+        lambda *_: iter([("pin/file.cubin", hashlib.sha256(payload).hexdigest())]),
     )
     return cubin_dir
 
@@ -913,7 +925,7 @@ def test_download_artifacts_invalid_retry_window_env_raises(monkeypatch, tmp_pat
     cubin_dir = tmp_path / "cubins"
     monkeypatch.setattr(artifacts, "FLASHINFER_CUBIN_DIR", cubin_dir)
     monkeypatch.setenv("FLASHINFER_CUBIN_RETRY_WINDOW_SECONDS", "abc")
-    monkeypatch.setattr(artifacts, "get_subdir_file_list", lambda: iter([]))
+    monkeypatch.setattr(artifacts, "get_subdir_file_list", lambda *_: iter([]))
 
     with pytest.raises(
         RuntimeError, match="Invalid FLASHINFER_CUBIN_RETRY_WINDOW_SECONDS value"
@@ -928,7 +940,7 @@ def test_download_artifacts_negative_retry_window_env_raises(monkeypatch, tmp_pa
     cubin_dir = tmp_path / "cubins"
     monkeypatch.setattr(artifacts, "FLASHINFER_CUBIN_DIR", cubin_dir)
     monkeypatch.setenv("FLASHINFER_CUBIN_RETRY_WINDOW_SECONDS", "-1")
-    monkeypatch.setattr(artifacts, "get_subdir_file_list", lambda: iter([]))
+    monkeypatch.setattr(artifacts, "get_subdir_file_list", lambda *_: iter([]))
 
     with pytest.raises(
         RuntimeError, match="Invalid FLASHINFER_CUBIN_RETRY_WINDOW_SECONDS value"
@@ -968,7 +980,7 @@ def test_download_artifacts_rejects_bad_download_after_cache_miss(
     monkeypatch.setattr(
         artifacts,
         "get_subdir_file_list",
-        lambda: iter([("pin/file.cubin", hashlib.sha256(b"expected").hexdigest())]),
+        lambda *_: iter([("pin/file.cubin", hashlib.sha256(b"expected").hexdigest())]),
     )
 
     def fake_download(_source, destination, **_kwargs):
