@@ -220,6 +220,11 @@ until the source has the same corrections.
 - `gate_release_threshold` in `token_comm.py` rounds the release threshold
   of the delayed combine warps up. The source rounds down, so 1% of 32
   dispatch warps waits for none.
+- `check_gated_combine_warps` in `token_comm.py` refuses
+  `combine_gated_warps` equal to the combine warps of one CTA when the local
+  FC2 output is in the ring. The source accepts it. Only the combine warps
+  retire a token block of the ring, so dispatch and the delayed warps would
+  wait for each other.
 - The adaptive route's range check in `token_comm.py` also requires a zero
   high word of a 64-bit expert id. The source checks the low word only.
 - `DeviceWorkspace.element_ptr` multiplies the index by the region's stride.
@@ -236,7 +241,8 @@ until the source has the same corrections.
 `tests/moe_ep/test_megamoe_topk_reduce_operands.py` covers the reducer
 changes on SM100, SM103 and SM107.
 `tests/cpu/moe_ep/test_megamoe_kernel_option_checks.py` covers the interleave
-default, the release threshold and the column stride check.
+default, the release threshold, the delayed combine warps with a ring and
+the column stride check.
 
 Verify every Python file against the manifest and reject missing or extra
 files. The exporter, provider patches and release patch are maintained with

@@ -169,6 +169,21 @@ def gate_release_threshold(dispatch_warps: int, percent: int) -> int:
     return (dispatch_warps * percent + 99) // 100
 
 
+def check_gated_combine_warps(gated_warps: int, combine_warps: int, fc2_output_in_ring: bool) -> None:
+    """Refuse a delay of every combine warp when the local FC2 output is in the ring.
+
+    Only the combine warps retire a token block of the ring, and dispatch waits for a retired block once the
+    pool needs more of them than the ring holds. The delayed combine warps start after dispatch, so with all of
+    them delayed neither side could continue. One combine warp without the delay retires every block, because
+    the ring's return path takes token tiles from one shared counter.
+    """
+    if fc2_output_in_ring and 0 < combine_warps <= gated_warps:
+        raise ValueError(
+            "combine_gated_warps must leave one combine warp without the delay when the local FC2 output is in "
+            f"the ring, got {gated_warps} of {combine_warps}."
+        )
+
+
 class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
     """Sort and push routing metadata into each destination rank's final pool."""
 
@@ -2033,6 +2048,7 @@ class TokenCommNonDeterministic(CtaSplitMixin, KernelComponent):
                     "The ring workspace with the local FC2 output in it requires token_back_ready_granularity "
                     "token_tile."
                 )
+            check_gated_combine_warps(self.combine_gated_warps, self.combine_warp_count, self.fc2_output_in_ring)
         if self.token_back_ready_granularity == "token_tile" and (
             self.token_back_mode not in ("standalone_warps", "reuse_dispatch_warps")
             or self.token_back_schedule_mode != "atomic_counter"

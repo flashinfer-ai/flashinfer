@@ -67,6 +67,18 @@ def test_gate_release_threshold_rounds_up(dispatch_warps, percent, expected):
     assert gate_release_threshold(dispatch_warps, percent) == expected
 
 
+def test_gated_combine_warps_keep_one_warp_without_the_delay_with_a_ring_backed_fc2_output():
+    from flashinfer.moe_ep.kernels.cutedsl_megamoe.sources.communication.nvlink_domain.token_comm import (
+        check_gated_combine_warps,
+    )
+
+    check_gated_combine_warps(0, 4, True)
+    check_gated_combine_warps(3, 4, True)
+    check_gated_combine_warps(4, 4, False)
+    with pytest.raises(ValueError, match="without the delay"):
+        check_gated_combine_warps(4, 4, True)
+
+
 def test_token_operand_width_refuses_a_column_stride():
     from flashinfer.moe_ep.kernels.cutedsl_megamoe.sources.helpers.expert_operands import (
         check_token_operand_width,
