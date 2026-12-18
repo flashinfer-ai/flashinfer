@@ -14,9 +14,7 @@ signs, subnormals):
 - R4: the operand layouts the API takes (2-D rows, slices of wider rows, packed ``[tokens, heads, hidden]``), an FP32
   ``out`` against a 16-bit one, and a weight against its exact FP32 widening.
 
-The per-head views of a fused projection and ``out`` being ``input`` are checked bit for bit where the installed engine
-accepts them, and otherwise must raise ``BatchInvariantUnsupportedError``. FlashInfer's regular kernels are a tolerance
-check of the semantics only.
+FlashInfer's regular kernels are a tolerance check of the semantics only.
 """
 
 import gc
@@ -321,9 +319,9 @@ def test_a_capture_on_the_operands_gpu_is_seen_from_another_gpu(monkeypatch):
 
 
 @needs_device
-def test_pdl_launch_keeps_the_bits():
-    """``enable_pdl`` is a launch request: with or without it (and on a frontend whose ``rmsnorm`` takes no
-    ``enable_pdl``) the bits are the same."""
+def test_enable_pdl_is_accepted_and_keeps_the_bits():
+    """``enable_pdl`` is accepted and has no effect: the class launches without PDL, so every value gives the same
+    bits."""
     x, w = adversarial(77, 4096, torch.bfloat16, 6), weight(4096, torch.bfloat16)
     plain = bi_rmsnorm(x, w, enable_pdl=False)
     for pdl in (True, None):
@@ -409,38 +407,6 @@ def test_operand_layouts_and_output_and_weight_dtypes_agree():
     assert same(bi_rmsnorm(x, w.float()), y)
 
 
-def served_or_declined(run):
-    """``run()``'s result where the installed engine accepts the call; otherwise None, the call having raised
-    ``BatchInvariantUnsupportedError`` (any other error fails the test)."""
-    try:
-        return run()
-    except BatchInvariantUnsupportedError:
-        return None
-
-
-@needs_device
-def test_qk_norm_on_the_heads_of_a_fused_projection():
-    """The per-head view of the query heads of a fused QKV projection (a token stride and a head stride) gives the bits
-    of the same rows packed."""
-    tokens, heads, hd, dtype = 41, 8, 128, torch.bfloat16
-    fused = adversarial(tokens, (heads + 4) * hd, dtype, 13)
-    q = fused[:, : heads * hd].view(tokens, heads, hd)
-    w = weight(hd, dtype)
-    y = served_or_declined(lambda: bi_rmsnorm(q, w))
-    if y is not None:
-        assert same(y, bi_rmsnorm(q.contiguous(), w))
-        assert same(y.reshape(-1, hd), reference(q.reshape(-1, hd), w).to(dtype))
-
-
-@needs_device
-def test_in_place():
-    x, w = adversarial(29, 4096, torch.bfloat16, 14), weight(4096, torch.bfloat16)
-    want = bi_rmsnorm(x, w)
-    xb = x.clone()
-    if served_or_declined(lambda: bi_rmsnorm(xb, w, out=xb)) is not None:
-        assert same(xb, want)
-
-
 # ------------------------------------------------------------------------------------------------ the error contract
 
 
@@ -463,6 +429,10 @@ def test_unsupported_inputs_raise_and_nothing_falls_back():
     flat = torch.empty(16 * 4096 + 8, dtype=torch.bfloat16, device="cuda")
     with pytest.raises(BatchInvariantUnsupportedError, match="align"):
         bi_rmsnorm(flat[1 : 1 + 16 * 4096].view(16, 4096), w)
+    # The per-head view of the query heads of a fused QKV projection: its rows are not at one stride.
+    fused = torch.empty(16, 12 * 128, dtype=torch.bfloat16, device="cuda")
+    with pytest.raises(BatchInvariantUnsupportedError, match="one stride"):
+        bi_rmsnorm(fused[:, : 8 * 128].view(16, 8, 128), weight(128, torch.bfloat16))
     rows = torch.empty(17, 4096, dtype=torch.bfloat16, device="cuda")
     rows[:16] = x
     with pytest.raises(BatchInvariantUnsupportedError, match="overlap|disjoint"):

@@ -9,11 +9,10 @@ by the hidden size and the input dtype. ``cudnn_rmsnorm.class_name`` names the c
 (``rmsnorm.bi.v1[bf16,H=4096,V=8,L=128]``).
 
 The layouts the class serves are rows at one row stride (2-D rows, slices of wider rows, and ``[tokens, heads,
-hidden]`` views whose heads continue the token), into an ``out`` disjoint from ``input``. Other layouts, such as the
-per-head views of a fused QKV projection or ``out`` being ``input``, run where the installed frontend's engine accepts
-them and otherwise raise :class:`~flashinfer.batch_invariant.BatchInvariantUnsupportedError` with the engine's reason.
-A frontend whose ``rmsnorm`` takes ``enable_pdl`` launches with programmatic dependent launch as ``enable_pdl`` asks;
-one that does not launches plainly. The bits are the same either way.
+hidden]`` views whose heads continue the token), into an ``out`` that does not overlap ``input``. A ``[tokens, heads,
+hidden]`` view whose rows are not at one stride, such as the query heads of a fused QKV projection, raises
+:class:`~flashinfer.batch_invariant.BatchInvariantUnsupportedError`; the engine refuses an overlapping ``out``.
+The class launches without programmatic dependent launch: ``enable_pdl`` is accepted and has no effect.
 """
 
 from __future__ import annotations
@@ -69,6 +68,19 @@ def check_operands(
             f"out of shape {tuple(out.shape)} on {out.device}",
             f"a tensor of the input's shape {tuple(input.shape)} on {input.device}",
         )
+    for name, t in (("input", input), ("out", out)):
+        tokens, heads = t.shape[0], t.shape[1]
+        if (
+            t.dim() == 3
+            and tokens > 1
+            and heads > 1
+            and t.stride(0) != heads * t.stride(1)
+        ):
+            raise unsupported(
+                CLASS,
+                f"{name} of shape {tuple(t.shape)} and strides {t.stride()}, whose rows are not at one stride",
+                "rows at one stride: 2-D rows, or (tokens, heads, hidden) views whose heads continue each token",
+            )
 
 
 def rmsnorm_batch_invariant(
@@ -90,5 +102,5 @@ def rmsnorm_batch_invariant(
         out = torch.empty_like(input)
     from .cudnn_rmsnorm import rmsnorm
 
-    rmsnorm(input, weight, eps, out, enable_pdl)
+    rmsnorm(input, weight, eps, out)
     return out

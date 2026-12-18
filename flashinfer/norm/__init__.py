@@ -1364,7 +1364,8 @@ def rmsnorm(
         batch or the other rows, and the result is deterministic. This mode
         requires a cuDNN Frontend with the ``batch_invariant_rmsnorm`` engine
         (``nvidia-cudnn-frontend >= 1.34``) on SM100 / SM103 / SM107. Its bits
-        may differ from the regular backends' in the last place. Unsupported
+        may differ from the regular backends' in the last place, and
+        ``enable_pdl`` has no effect: the class launches without PDL. Unsupported
         inputs raise
         :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`
         instead of falling back. See ``flashinfer/batch_invariant/README.md``.

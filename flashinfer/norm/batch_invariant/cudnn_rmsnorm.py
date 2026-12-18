@@ -5,10 +5,10 @@
 One graph serves every row count of an operand layout: it is built with ``is_override_shape_enabled=True``, so its plan
 compiles every placement the engine may pick for the class, and each call passes its row axes as shape overrides. A new
 batch size neither builds a graph nor compiles a kernel, inside a CUDA-graph capture too; only a layout seen for the
-first time builds one, which is refused while capturing (warm the layout up first, as for the cuDNN GEMMs). Graphs are
-keyed by the device, the dtypes, the rank, the hidden size, the compiled head count and the launch with PDL, and kept for
-the process: there are few (a key is a layout family, never a row count), and a graph a captured CUDA graph launches is
-never freed, so a call needs no capture check.
+first time builds one, which is refused while capturing (warm the layout up first). Graphs are keyed by the device, the
+dtypes, the rank and the hidden size, and kept for the process: there are few (a key is a
+layout family, never a row count), and a graph a captured CUDA graph launches is never freed, so a call needs no
+capture check. The class launches without programmatic dependent launch: ``enable_pdl`` has no effect.
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ import functools
 import importlib.util
 import threading
 from collections import OrderedDict
-from typing import Any, NamedTuple, Optional
+from typing import Any, NamedTuple
 
 import torch
 
@@ -59,31 +59,6 @@ def frontend():
     return cudnn
 
 
-@functools.cache
-def _takes_pdl() -> bool:
-    """Whether the frontend's ``rmsnorm`` takes ``enable_pdl``: a frontend that does not raises ``TypeError`` naming
-    it when the node is declared (no build, no device)."""
-    cudnn = frontend()
-    g = cudnn.pygraph()
-    t = functools.partial(
-        g.tensor, dim=[1, 1], stride=[1, 1], data_type=cudnn.data_type.FLOAT
-    )
-    try:
-        g.rmsnorm(
-            norm_forward_phase=cudnn.norm_forward_phase.INFERENCE,
-            input=t(),
-            scale=t(),
-            bias=None,
-            epsilon=t(is_pass_by_value=True),
-            enable_pdl=True,
-        )
-    except TypeError as exc:
-        if "enable_pdl" in str(exc):
-            return False
-        raise
-    return True
-
-
 def class_name(hidden: int, dtype: torch.dtype) -> str:
     """The cuDNN Frontend's name of the class of a row of ``hidden`` elements of the input ``dtype`` (bf16, fp16 or
     fp32), e.g. ``rmsnorm.bi.v1[bf16,H=4096,V=8,L=128]``. The name fixes the granule ``V`` and the lane count ``L`` of
@@ -113,8 +88,6 @@ class _Spec(NamedTuple):
     y_dtype: torch.dtype
     rank: int
     hidden: int
-    heads: int  # rows per token the engine compiles (1: rows at one stride)
-    pdl: bool
 
 
 def _cudnn_type(cudnn, dtype: torch.dtype):
@@ -128,16 +101,15 @@ def _cudnn_type(cudnn, dtype: torch.dtype):
 
 @functools.cache
 def _graph(spec: _Spec):
-    """The override-shape graph of ``spec``, declared for one token. With ``heads > 1`` the declared token stride does
-    not continue the heads, so the engine compiles that head count; every call overrides the row axes."""
+    """The override-shape graph of ``spec``, declared for one row; every call overrides the row axes."""
     cudnn = frontend()
     _configure_cudnn_compiled_cache()
     fp32 = cudnn.data_type.FLOAT
-    hidden, heads = spec.hidden, spec.heads
+    hidden = spec.hidden
     if spec.rank == 2:
         dims, strides = [1, hidden], [hidden, 1]
     else:
-        dims, strides = [1, heads, hidden], [(heads + 1) * hidden, hidden, 1]
+        dims, strides = [1, 1, hidden], [hidden, hidden, 1]
     ones = [1] * spec.rank
     # A handle-less graph runs on the caller's current stream on its build device, as the cuDNN GEMMs' graphs do.
     with gemm_base._batch_invariant_device(spec.device):
@@ -171,14 +143,12 @@ def _graph(spec: _Spec):
                 uid=_EPS,
                 name="eps",
             )
-            pdl = dict(enable_pdl=True) if spec.pdl else {}
             y, _ = graph.rmsnorm(
                 norm_forward_phase=cudnn.norm_forward_phase.INFERENCE,
                 input=x,
                 scale=w,
                 bias=None,
                 epsilon=eps,
-                **pdl,
             )
             y.set_output(True).set_data_type(_cudnn_type(cudnn, spec.y_dtype)).set_dim(
                 dims
@@ -201,24 +171,6 @@ def _epsilon(eps: float) -> torch.Tensor:
     # A host tensor whatever the default device: the engine reads the scalar on the host at every launch, and a
     # captured launch keeps the value it read.
     return torch.full((1,), eps, dtype=torch.float32, device="cpu")
-
-
-def _row_heads(t: torch.Tensor) -> int:
-    """The rows per token the engine cuts a ``[tokens, heads, hidden]`` operand into: its heads when its rows do not lie
-    at one stride (the query or key heads of a fused QKV projection), else 1 (rows at one stride take any cut)."""
-    if t.dim() != 3:
-        return 1
-    heads = t.shape[1]
-    return heads if heads > 1 and t.stride(0) != heads * t.stride(1) else 1
-
-
-def _pdl(enable_pdl: Optional[bool], device: torch.device) -> bool:
-    """FlashInfer's ``enable_pdl`` (None or True: with PDL where the device supports it), where the frontend takes it."""
-    if enable_pdl is False or not _takes_pdl():
-        return False
-    from ...utils import device_support_pdl
-
-    return bool(device_support_pdl(device))
 
 
 # ---------------------------------------------------------------------------
@@ -254,17 +206,11 @@ def _layout(t: torch.Tensor) -> tuple:
     return (t.shape, t.stride(), t.dtype, t.device)
 
 
-def _prepare(
-    input: torch.Tensor,
-    weight: torch.Tensor,
-    out: torch.Tensor,
-    enable_pdl: Optional[bool],
-) -> _Call:
+def _prepare(input: torch.Tensor, weight: torch.Tensor, out: torch.Tensor) -> _Call:
     check_operands(input, weight, out)
     frontend()
     if input.numel() == 0:
         return _NO_ROWS
-    heads = max(_row_heads(input), _row_heads(out))
     spec = _Spec(
         input.device,
         input.dtype,
@@ -272,8 +218,6 @@ def _prepare(
         out.dtype,
         input.dim(),
         input.shape[-1],
-        heads,
-        _pdl(enable_pdl, input.device),
     )
     return _Call(
         _graph(spec),
@@ -285,17 +229,13 @@ def _prepare(
 
 
 def rmsnorm(
-    input: torch.Tensor,
-    weight: torch.Tensor,
-    eps: float,
-    out: torch.Tensor,
-    enable_pdl: Optional[bool],
+    input: torch.Tensor, weight: torch.Tensor, eps: float, out: torch.Tensor
 ) -> None:
     """Run the class on ``input`` into ``out`` (the operands of :func:`.api.rmsnorm_batch_invariant`)."""
-    key = (_layout(input), _layout(weight), _layout(out), enable_pdl)
+    key = (_layout(input), _layout(weight), _layout(out))
     call = _LAYOUTS.get(key)
     if call is None:
-        call = _prepare(input, weight, out, enable_pdl)
+        call = _prepare(input, weight, out)
         with _LAYOUT_LOCK:
             _LAYOUTS[key] = call
             if len(_LAYOUTS) > _MAX_LAYOUTS:
