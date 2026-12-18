@@ -185,6 +185,8 @@ def test_distributed_phase_checks_and_rank_local_shapes(tmp_path, world_size):
         CUDA_VISIBLE_DEVICES="",
         STORE=str(tmp_path / "rendezvous"),
         FLASHINFER_AUTOTUNER_LOAD_FROM_FILE="0",
+        # Lockstep; split mode: tests/cpu/autotuner.
+        FLASHINFER_AUTOTUNE_SPLIT="0",
     )
     for rank, output in enumerate(outputs):
         assert f"OK {rank} local_shapes" in output, diagnostic
@@ -317,4 +319,6 @@ def test_distributed_cache_recovery_and_composite_tactics(tmp_path, world_size, 
         STORE=str(tmp_path / "recovery"),
         CASE=case,
         FLASHINFER_AUTOTUNER_LOAD_FROM_FILE="0",
+        # The patched profile all-reduces every tactic: lockstep.
+        FLASHINFER_AUTOTUNE_SPLIT="0",
     )
