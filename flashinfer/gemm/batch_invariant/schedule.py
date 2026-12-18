@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Weight-shape arithmetic classes and the scheduling model used by Lean conformance.
 
-Standalone GEMMs select their execution plans through cuDNN. The model below
-also supplies the arithmetic class used by the fingerprint and compatibility APIs.
+The block-scale FP8 kernel uses this scheduler. The other standalone GEMMs select
+plans through cuDNN. Grouped MoE uses the shape rules for its expert weights.
 """
 
 from __future__ import annotations
@@ -55,8 +55,8 @@ def chunks_for(N: int, K: int, in_fmt: str = "bf16") -> int:
     a bounded fraction of the operand traffic). An empty weight (N = 0) has no split, as the Lean mirror's natural-number
     division gives. The mixed classes raise the count to a lower bound of ``MIXED_SPLIT_MIN_CHUNKS`` for narrow, long weights
     (``N <= MIXED_SPLIT_MAX_N``, ``K >= MIXED_SPLIT_MIN_K`` in whole runs of that many granules); the block-scale fp8 class has no
-    split variant. Mirrored by ``BIK.GEMM.chunksFor`` / ``chunksForFp8`` / ... / ``chunksForMxW48`` in Lean (checked by the
-    generated conformance cases)."""
+    split variant. The NVFP4 MoE proof uses ``BIK.GEMM.chunksForFp4K128`` to reproduce
+    the instruction choice for each expert weight."""
     if in_fmt in FP8_BLOCKSCALE_FMTS:
         return 1  # the block-scale class has no split variant: its block fold already partitions K
     step = chunk_unit(
