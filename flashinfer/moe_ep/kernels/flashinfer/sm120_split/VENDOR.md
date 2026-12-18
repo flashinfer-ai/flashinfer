@@ -8,6 +8,21 @@ contract is MXFP4 E2M1 x MXFP8 E4M3 with E8M0 K32 scales.
 The FI adapter is `flashinfer/moe_ep/shims/sm120/split_cutedsl/`.
 Backends use its package exports rather than raw modules.
 
+## 2026-12-18 Sync — Single-Session Auto Bridge P2P (`383068fc` W4A8 / `83926b71` W8A8)
+
+- Synced `transport/xnuma_bridge.py`, `transport/nccl/session.py`, `kernel_fc2_combine.py`,
+  `runtime/parallelism.py`, `runtime/green_context.py`, and `transport/xnuma.py` from standalone
+  `hanyueh/sm120-mxfp4mxfp8-split` (`383068fc`) and `hanyueh/sm120-mxfp8-split` (`83926b71`).
+- Wired single-session automatic Bridge P2P (`MEGAMOE_XNUMA_BRIDGE_P2P=auto` default, `=1` pure-LSA
+  no-NIC mode, `=0` pure GIN) in `flashinfer/moe_ep/shims/sm120/split_cutedsl/` and
+  `split_mxfp8_cutedsl/`: on single-node symmetric 2-NUMA `p2p_split` hosts, buckets with
+  `T <= MEGAMOE_XNUMA_BRIDGE_MAX_TOKENS` (default 4) use 1-to-1 cross-NUMA PCIe P2P bridge
+  dispatch + FP32_RX fused K3 combine from disjoint reserved slices, while `T >= 8` buckets use
+  GIN within the exact same `NcclSession`.
+- Adapted `XnumaBridgeTransport` for FlashInfer multi-bucket / multi-layer execution: exact
+  per-tensor input slice push (`input_regions`), disjoint `reserved_base_offset` per bridge
+  bucket, and runtime `fused_k3_out_addr` in `before_k3()`.
+
 ## Changes since `f6d20ba9` (`3aba43e7`)
 
 `KERNEL_CACHE_ABI=54` (per-tile `xnuma` streaming return in K2 + zero-copy

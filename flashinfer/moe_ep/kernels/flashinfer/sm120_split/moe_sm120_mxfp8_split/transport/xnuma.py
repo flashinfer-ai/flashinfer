@@ -164,6 +164,8 @@ class XnumaK2TileFwdConfig:
     cross_mask: int
     hidden_tiles: int
     max_routes: int
+    bridge_slot_done_addr: int = 0
+    bridge_seg1_offset: int = 0
 
 # Flagged records: every 2**REFRESH_LOG2 calls the sender rewrites its whole
 # flagged region (unused words with the previous epoch's tag), so no receive
@@ -896,6 +898,7 @@ class XnumaTransport:
         _dom_members = {}
         for _r, _d in enumerate(_shadow.numa_nodes):
             _dom_members.setdefault(_d, []).append(_r)
+        ME_RANK = int(self.rank)
         _dom_keys = sorted(_dom_members.keys())
         _my_dom_idx = _dom_keys.index(_shadow.numa_nodes[ME_RANK])
         _my_pos = _dom_members[_shadow.numa_nodes[ME_RANK]].index(ME_RANK)

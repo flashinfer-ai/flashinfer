@@ -230,6 +230,8 @@ def init_nccl_memory(
     lsa_required_mask: Optional[int] = None,
     shadow=None,
     reserved_bytes: int = 0,
+    bridge_p2p: bool = False,
+    bridge_probe: bool = False,
 ) -> ParallelContext:
     """Create the EP NCCL symmetric-memory session (LSA; GIN if ``network``).
 
@@ -240,7 +242,8 @@ def init_nccl_memory(
     from moe_sm120_mxfp8_split.transport.nccl import session
 
     nccl_session = session.initialize(
-        context, p2p_bytes, network, lsa_required_mask, shadow, reserved_bytes
+        context, p2p_bytes, network, lsa_required_mask, shadow, reserved_bytes,
+        bridge_p2p=bridge_p2p, bridge_probe=bridge_probe,
     )
     print(
         "[DP/TP/EP bootstrap] "

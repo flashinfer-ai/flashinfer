@@ -80,6 +80,8 @@ def create_session(
     p2p_bytes: int,
     shadow: Any = None,
     reserved_bytes: int = 0,
+    bridge_p2p: bool = False,
+    bridge_probe: bool = False,
 ):
     """Create the workspace's NCCL symmetric-memory session (collective).
 
@@ -104,7 +106,13 @@ def create_session(
         ep_transport_topology=topology,
     )
     signatures: list = [None] * world_size
-    signature = (p2p_bytes, shadow is not None, reserved_bytes)
+    signature = (
+        p2p_bytes,
+        shadow is not None,
+        reserved_bytes,
+        bool(bridge_p2p),
+        bool(bridge_probe),
+    )
     dist.all_gather_object(signatures, signature, group=control_group)
     if any(value != signature for value in signatures):
         raise ValueError(
@@ -113,9 +121,11 @@ def create_session(
     return NcclSession(
         context,
         p2p_bytes,
-        network=shadow is not None,
+        network=(shadow is not None and not bridge_p2p),
         shadow=shadow,
         reserved_bytes=reserved_bytes,
+        bridge_p2p=bridge_p2p,
+        bridge_probe=bridge_probe,
     )
 
 
@@ -148,6 +158,8 @@ def compute_peer_offsets(
     symmetric_tensor: torch.Tensor,
     world_size: int,
     session: Optional[Any] = None,
+    *,
+    bridge: bool = False,
 ) -> tuple[int, tuple[int, ...]]:
     """``(local_base, per-peer byte offsets)`` of the workspace arena."""
 
@@ -155,7 +167,7 @@ def compute_peer_offsets(
         return int(symmetric_tensor.data_ptr()), tuple(0 for _ in range(world_size))
     if session.closed or session.world != world_size:
         raise ValueError("tensor does not belong to the active EP workspace")
-    return session.peer_offsets_for(symmetric_tensor)
+    return session.peer_offsets_for(symmetric_tensor, bridge=bridge)
 
 
 def close_session(session: Optional[Any]) -> None:

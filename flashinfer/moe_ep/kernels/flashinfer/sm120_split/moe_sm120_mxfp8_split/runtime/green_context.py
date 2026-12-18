@@ -564,7 +564,10 @@ class NativeGreenContextGraph:
                     forwarder_done = xnuma.launch_forwarder_from(
                         sender_done if sender_done is not None else capture_ready
                     )
-                elif xnuma is not None:
+                elif (
+                    xnuma is not None
+                    and getattr(xnuma, "compiled_forwarder", None) is not None
+                ):
                     # Forked once K1 retired: K1's SMs are free and K2 is fully
                     # resident, so the polling forwarder never blocks persistent
                     # residency. K1-stream completion includes it.

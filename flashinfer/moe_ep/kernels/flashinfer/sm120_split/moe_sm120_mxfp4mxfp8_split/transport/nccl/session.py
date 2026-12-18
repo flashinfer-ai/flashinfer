@@ -108,11 +108,16 @@ class NcclSession:
     """Process-wide NCCL symmetric memory + optional GIN state."""
 
     def __init__(self, context, p2p_bytes: int, network: bool, lsa_required_mask: Optional[int] = None,
-                 shadow=None, reserved_bytes: int = 0):
+                 shadow=None, reserved_bytes: int = 0, bridge_p2p: bool = False,
+                 bridge_probe: bool = False):
         self.context = context
         self.rank = context.ep_rank
         self.world = context.ep_size
-        self.network = bool(network)
+        self.bridge_p2p = bool(bridge_p2p)
+        self.bridge_probe = bool(bridge_probe) and not self.bridge_p2p
+        self.bridge_available = False
+        self.bridge_peer_offsets: Optional[Tuple[int, ...]] = None
+        self.network = False if self.bridge_p2p else bool(network)
         self.bridge = host_bridge()
         lib = self.bridge.lib
         V, I, U = ctypes.c_void_p, ctypes.c_int, ctypes.c_ulonglong
@@ -130,7 +135,7 @@ class NcclSession:
 
         env = dict(_GIN_ENV_DEFAULTS if self.network else _LSA_ENV_DEFAULTS)
         topology = getattr(context, "ep_transport_topology", None)
-        if getattr(topology, "p2p_scope", "numa") == "host":
+        if getattr(topology, "p2p_scope", "numa") == "host" or self.bridge_p2p or self.bridge_probe:
             # One P2P domain per host: NCCL must map cross-socket pairs for LSA
             # (P2P_LEVEL=SYS) and must not split the host into one NCCL node
             # per socket joined through the NIC (NET_DISABLE_INTRA; on RTX
@@ -138,7 +143,12 @@ class NcclSession:
             # 16 GB/s, giving nNodes=2 and an LSA team of 4).
             env["NCCL_P2P_LEVEL"] = "SYS"
             env["NCCL_NET_DISABLE_INTRA"] = "1"
-        env = {k: (v if k in _FORCED else os.environ.get(k, v)) for k, v in env.items()}
+        _forced = set(_FORCED)
+        if self.bridge_p2p:
+            _forced.update(("NCCL_P2P_LEVEL", "NCCL_NET_DISABLE_INTRA", "NCCL_GIN_ENABLE"))
+        elif self.bridge_probe:
+            _forced.update(("NCCL_P2P_LEVEL", "NCCL_NET_DISABLE_INTRA"))
+        env = {k: (v if k in _forced else os.environ.get(k, v)) for k, v in env.items()}
         hca_map = os.environ.get("MEGAMOE_GIN_HCA_MAP")
         if self.network and hca_map and "NCCL_IB_HCA" not in os.environ:
             hcas = [h.strip() for h in hca_map.split(",")]
@@ -171,8 +181,8 @@ class NcclSession:
         # control region; segment k mirrors the k-th cross-NUMA peer.
         self.shadow = shadow
         if shadow is not None:
-            if not network:
-                raise ValueError("shadow segments need a GIN session")
+            if not self.network and not self.bridge_p2p:
+                raise ValueError("shadow segments need a GIN session or bridge_p2p")
             if shadow.world != self.world or shadow.rank != self.rank:
                 raise ValueError("shadow layout does not match the EP world")
             from .shadow import segment_bytes
@@ -180,15 +190,20 @@ class NcclSession:
             # Segment 0 = own buffers + reserved control region; shadows only
             # mirror the peer's buffers (no reserved region), so the reserved
             # memory is not multiplied by the number of shadows.
+            # bridge_p2p only needs 1 shadow segment (mirroring its 1-to-1 cross partner).
             self.segment_bytes = capacity
             self.segment0_bytes = segment_bytes(capacity, reserved_bytes, _ALIGN)
             self.reserved_offset = capacity
             self.reserved_bytes = self.segment0_bytes - capacity
-            total = _round_up(self.segment0_bytes + capacity * shadow.num_cross, _ARENA_ALIGN)
+            n_shadow_segs = 1 if self.bridge_p2p else shadow.num_cross
+            total = _round_up(self.segment0_bytes + capacity * n_shadow_segs, _ARENA_ALIGN)
             self.p2p = self._new_arena(total, "p2p")
             self.p2p.limit = capacity  # the allocator never enters the reserved region or shadows
             if lsa_required_mask is None:
-                lsa_required_mask = ((1 << self.world) - 1) & ~shadow.cross_mask
+                if self.bridge_p2p:
+                    lsa_required_mask = (1 << self.world) - 1
+                else:
+                    lsa_required_mask = ((1 << self.world) - 1) & ~shadow.cross_mask
         else:
             self.segment_bytes = capacity
             self.segment0_bytes = capacity
@@ -199,6 +214,7 @@ class NcclSession:
         self._network_scope = False
 
         lsa_required = self._lsa_required_mask() if lsa_required_mask is None else int(lsa_required_mask)
+        raw_addrs = []
         offsets = []
         for peer in range(self.world):
             address = U()
@@ -207,15 +223,57 @@ class NcclSession:
                 raise RuntimeError(
                     f"EP peer {peer} is not LSA-reachable from rank {self.rank}; same-NUMA peers need "
                     "NCCL P2P (check NCCL_P2P_DISABLE / topology)")
+            raw_addrs.append(int(address.value))
             offsets.append(address.value - self.p2p.base if address.value else 0)
         # NCCL returns an LSA alias even for the local rank; keep the NVSHMEM
         # convention (offset 0 = direct local access) that the kernels assume.
+        raw_addrs[self.rank] = self.p2p.base
         offsets[self.rank] = 0
-        if shadow is not None:
-            # Cross-NUMA peers resolve to the local shadow segment of that peer.
+        if shadow is not None and (self.bridge_p2p or self.bridge_probe):
+            same_ranks = tuple(sorted(p for p in range(self.world) if not ((shadow.cross_mask >> p) & 1)))
+            cross_ranks = tuple(sorted(p for p in range(self.world) if (shadow.cross_mask >> p) & 1))
+            sym_ok = (len(same_ranks) == len(cross_ranks) and len(same_ranks) > 0)
+            if self.bridge_p2p and not sym_ok:
+                raise ValueError(
+                    f"bridge_p2p requires symmetric 2-NUMA split, got same={same_ranks} cross={cross_ranks}"
+                )
+            all_lsa_local = bool(sym_ok and all(raw_addrs[p] != 0 for p in range(self.world)))
+            if self.bridge_probe:
+                # Collective agreement across all EP ranks before enabling bridge_available.
+                ok_t = torch.tensor([1 if all_lsa_local else 0], dtype=torch.int32, device="cuda")
+                dist.all_reduce(ok_t, op=dist.ReduceOp.MIN, group=self._group)
+                all_lsa = bool(int(ok_t.item()) == 1)
+            else:
+                all_lsa = all_lsa_local
+            if all_lsa:
+                local_idx = same_ranks.index(self.rank)
+                partner = cross_ranks[local_idx]
+                self.bridge_available = True
+                self.bridge_same_ranks = same_ranks
+                self.bridge_cross_ranks = cross_ranks
+                self.bridge_local_idx = local_idx
+                self.bridge_partner = partner
+                self.bridge_partner_base = raw_addrs[partner]
+                self.bridge_same_bases = tuple(raw_addrs[p] for p in same_ranks)
+                seg1_off = self.segment_offset(1)
+                # Cross-NUMA peer p is shadowed in segment 1 of its same-NUMA proxy:
+                # proxy(p) = same_ranks[cross_ranks.index(p)] (local HBM if proxy == rank,
+                # else same-NUMA P2P).
+                b_offsets = list(offsets)
+                for c_idx, peer in enumerate(cross_ranks):
+                    proxy = same_ranks[c_idx]
+                    b_offsets[peer] = (raw_addrs[proxy] + seg1_off) - self.p2p.base
+                self.bridge_peer_offsets = tuple(b_offsets)
+        if shadow is not None and self.bridge_p2p:
+            assert self.bridge_peer_offsets is not None
+            self.peer_offsets: Tuple[int, ...] = self.bridge_peer_offsets
+        elif shadow is not None:
+            # Standard GIN p2p_split: cross-NUMA peers resolve to local shadow segments.
             for peer, segment in shadow.local_segments().items():
                 offsets[peer] = self.segment_offset(segment)
-        self.peer_offsets: Tuple[int, ...] = tuple(offsets)
+            self.peer_offsets = tuple(offsets)
+        else:
+            self.peer_offsets = tuple(offsets)
         self.closed = False
 
     # -- topology -------------------------------------------------------
@@ -267,10 +325,14 @@ class NcclSession:
             raise RuntimeError("network arena must be prepared before network buffers")
         return self.net.zeros(shape, dtype, "network")
 
-    def peer_offsets_for(self, tensor: torch.Tensor) -> Tuple[int, Tuple[int, ...]]:
+    def peer_offsets_for(self, tensor: torch.Tensor, *, bridge: bool = False) -> Tuple[int, Tuple[int, ...]]:
         ptr = int(tensor.data_ptr())
         if not self.p2p.contains(ptr):
             raise ValueError("peer offsets are only defined for tensors in the P2P arena")
+        if bridge:
+            if not self.bridge_available or self.bridge_peer_offsets is None:
+                raise RuntimeError("bridge peer offsets requested on a session without bridge_available")
+            return ptr, self.bridge_peer_offsets
         return ptr, self.peer_offsets
 
     def stream_barrier(self, stream) -> None:
@@ -332,13 +394,17 @@ _SESSION: Optional[NcclSession] = None
 
 
 def initialize(context, p2p_bytes: int, network: bool, lsa_required_mask: Optional[int] = None,
-               shadow=None, reserved_bytes: int = 0) -> NcclSession:
+               shadow=None, reserved_bytes: int = 0, bridge_p2p: bool = False,
+               bridge_probe: bool = False) -> NcclSession:
     """``lsa_required_mask``: peers that must be LSA-reachable (default: every
     peer, or every non-network peer when ``network``)."""
     global _SESSION
     if _SESSION is not None and not _SESSION.closed:
         raise RuntimeError("one MegaMoE NCCL session per process")
-    _SESSION = NcclSession(context, p2p_bytes, network, lsa_required_mask, shadow, reserved_bytes)
+    _SESSION = NcclSession(
+        context, p2p_bytes, network, lsa_required_mask, shadow, reserved_bytes,
+        bridge_p2p=bridge_p2p, bridge_probe=bridge_probe,
+    )
     out = os.environ.get("MEGAMOE_NCCL_RECEIPT_DIR")
     if out:
         Path(out).mkdir(parents=True, exist_ok=True)
