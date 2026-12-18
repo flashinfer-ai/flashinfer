@@ -2622,6 +2622,179 @@ def test_spec_decode_batched_auto_ssi():
     assert final_state.shape == (n_pool, HV, D, D)
 
 
+# ------------------------------------------------------------------------------
+# 4c: a caller output is written in place or refused, never replaced
+# ------------------------------------------------------------------------------
+
+
+# The launcher each T=1 dense route ends in, when it is not the CuTe kernels.
+_CALLER_OUTPUT_ROUTE_LAUNCHER = {
+    "t1_fast_path": "launch_unpacked_kda_decode_cute",
+    "cake": "_run_flash_kda_decode",
+}
+
+
+def _caller_output_route(route, B, state_dtype=torch.bfloat16, seed=9):
+    """Inputs of one decode route that takes a caller ``output``: T=1 dense,
+    T=1 packed (``cu_seqlens``), batched spec decode ``[B, 1+S, ...]``, the
+    T=1 fast path (T=1 dense with H=12) or the Cake route (T=1 dense with
+    ``lower_bound=None`` under ``backend="auto"``)."""
+    torch.manual_seed(seed)
+    device = torch.device("cuda")
+    D, S = 128, 2
+    H = 12 if route == "t1_fast_path" else 8
+    lower_bound = None if route == "cake" else -5.0
+    route = "dense" if route in _CALLER_OUTPUT_ROUTE_LAUNCHER else route
+    lead = {"dense": (B, 1), "packed": (1, B), "spec": (B, 1 + S)}[route]
+    q = torch.randn(*lead, H, D, device=device, dtype=torch.bfloat16)
+    inputs = (
+        q,
+        torch.randn_like(q),
+        torch.randn_like(q),
+        torch.randn_like(q),
+        torch.randn(*lead, H, device=device, dtype=torch.bfloat16),
+    )
+    kwargs = dict(
+        A_log=torch.randn(H, device=device),
+        dt_bias=torch.randn(H * D, device=device),
+        use_gate_in_kernel=True,
+        lower_bound=lower_bound,
+        beta_is_logit=True,
+    )
+    if route == "spec":
+        kwargs["num_spec_tokens"] = S
+        kwargs["ssm_state_indices"] = (
+            torch.arange(B * (1 + S), dtype=torch.int32, device=device).reshape(
+                B, 1 + S
+            )
+            + 2
+        )
+        num_slots = B * (1 + S) + 3
+    else:
+        kwargs["ssm_state_indices"] = torch.arange(
+            1, B + 1, dtype=torch.int32, device=device
+        )
+        num_slots = B + 2
+    if route == "packed":
+        kwargs["cu_seqlens"] = torch.arange(B + 1, dtype=torch.int32, device=device)
+    pool = (torch.randn(num_slots, H, D, D, device=device) * 0.1).to(state_dtype)
+    return inputs, kwargs, pool
+
+
+def _caller_output_window(shape, dtype, window):
+    """A NaN-filled buffer and a view of it with ``shape`` and another layout
+    than the compact one: a token window ``buf[:, :T]``, a head window
+    ``buf[:, :, :HV]``, a feature window ``buf[..., :V]``, padded row strides,
+    or a compact view at a 2-byte offset (an unaligned base)."""
+    n0, n1, HV, V = shape
+    numel = n0 * n1 * HV * V
+
+    def nan(*size):
+        return torch.full(size, float("nan"), device="cuda").to(dtype)
+
+    if window == "token":
+        buf = nan(n0, n1 + 2, HV, V)
+        return buf, buf[:, :n1]
+    if window == "head":
+        buf = nan(n0, n1, 2 * HV, V)
+        return buf, buf[:, :, :HV]
+    if window == "feature":
+        buf = nan(n0, n1, HV, 2 * V)
+        return buf, buf[..., :V]
+    if window == "rowpad":
+        row = HV * V + 1
+        buf = nan(n0 * (n1 * row + 1))
+        return buf, buf.as_strided(shape, (n1 * row + 1, row, V, 1))
+    assert window == "offset", window
+    buf = nan(numel + 1)
+    return buf, buf[1:].view(shape)
+
+
+@pytest.mark.parametrize(
+    "route,B,window,state_dtype",
+    [
+        # grouped kernel (B * HV below the one-warp threshold)
+        ("dense", 4, "token", torch.bfloat16),
+        ("dense", 4, "head", torch.bfloat16),
+        ("dense", 4, "offset", torch.bfloat16),
+        ("packed", 4, "head", torch.bfloat16),
+        ("spec", 4, "token", torch.bfloat16),
+        ("spec", 4, "token", torch.float32),
+        ("spec", 4, "head", torch.bfloat16),
+        ("spec", 4, "offset", torch.bfloat16),
+        # one-warp kernel (B * HV = 128)
+        ("dense", 16, "token", torch.bfloat16),
+        ("dense", 16, "head", torch.bfloat16),
+        ("dense", 16, "feature", torch.bfloat16),
+        ("dense", 16, "rowpad", torch.bfloat16),
+        ("dense", 16, "offset", torch.bfloat16),
+        ("packed", 16, "feature", torch.bfloat16),
+        ("packed", 16, "rowpad", torch.bfloat16),
+        # T=1 fast path and Cake: the output layout does not change the kernel
+        *(
+            (route, B, window, torch.bfloat16)
+            for route in _CALLER_OUTPUT_ROUTE_LAUNCHER
+            for B in (4, 16)
+            for window in ("token", "head", "feature", "rowpad", "offset")
+        ),
+    ],
+)
+def test_decode_writes_caller_output_window(route, B, window, state_dtype, monkeypatch):
+    """A caller output of the documented shape but another layout is written
+    exactly like a contiguous one, by the same kernel, and the caller's tensor
+    is the output returned: the kernel writes it in place when it addresses
+    the layout, and otherwise writes a compact buffer copied into it."""
+    inputs, kwargs, pool = _caller_output_route(route, B, state_dtype)
+    launches = []
+    if route in _CALLER_OUTPUT_ROUTE_LAUNCHER:
+        name = _CALLER_OUTPUT_ROUTE_LAUNCHER[route]
+        launcher = getattr(recurrent_kda_module, name)
+
+        def counted(*args, **kw):
+            launches.append(name)
+            return launcher(*args, **kw)
+
+        monkeypatch.setattr(recurrent_kda_module, name, counted)
+    v = inputs[2]
+    pool_ref = pool.clone()
+    ref, _ = recurrent_kda(
+        *inputs, initial_state=pool_ref, output=torch.empty_like(v), **kwargs
+    )
+    buf, out = _caller_output_window(v.shape, v.dtype, window)
+    inside = torch.zeros(buf.shape, dtype=torch.bool, device=buf.device)
+    inside.as_strided(out.shape, out.stride(), out.storage_offset()).fill_(True)
+    res, _ = recurrent_kda(*inputs, initial_state=pool, output=out, **kwargs)
+    if route in _CALLER_OUTPUT_ROUTE_LAUNCHER:
+        assert len(launches) == 2, launches  # the contiguous run and this one
+    assert res.data_ptr() == out.data_ptr() and res.stride() == out.stride()
+    assert_close("caller_output", ref, out, atol=0, rtol=0)
+    assert torch.isnan(buf[~inside]).all()
+    assert torch.equal(pool, pool_ref)
+
+
+@pytest.mark.parametrize(
+    "route", ["dense", "packed", "spec", *_CALLER_OUTPUT_ROUTE_LAUNCHER]
+)
+@pytest.mark.parametrize("bad", ["dtype", "shape", "device"])
+def test_decode_refuses_mismatched_caller_output(route, bad):
+    """An output of another dtype, shape or device is refused before the state
+    is touched, not replaced by a new tensor."""
+    inputs, kwargs, pool = _caller_output_route(route, 4)
+    v = inputs[2]
+    shape = (v.shape[0] + 1, *v.shape[1:]) if bad == "shape" else v.shape
+    out = torch.full(
+        shape,
+        7.0,
+        dtype=torch.float32 if bad == "dtype" else v.dtype,
+        device="cpu" if bad == "device" else v.device,
+    )
+    pool_before = pool.clone()
+    with pytest.raises(ValueError, match="output must be"):
+        recurrent_kda(*inputs, initial_state=pool, output=out, **kwargs)
+    assert torch.all(out == 7.0)
+    assert torch.equal(pool, pool_before)
+
+
 def _one_token_per_sequence_inputs(num_seqs, H, D, state_dtype):
     device = "cuda"
     torch.manual_seed(0)
