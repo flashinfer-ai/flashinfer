@@ -1131,6 +1131,58 @@ def test_attention_splitk_preserves_weight_with_large_score_offset(entry):
 
 
 @pytest.mark.parametrize("entry", ["run", "run_scalar"])
+@pytest.mark.parametrize("num_splits", [1, 2])
+@pytest.mark.parametrize("q_dtype", [torch.float16, torch.bfloat16])
+def test_attention_large_magnitude_inputs_accumulate_in_float32(
+    entry, num_splits, q_dtype
+):
+    case = _make_attention_case(
+        q_dtype,
+        q_dtype,
+        q_dtype,
+        "zero",
+        layout="vllm",
+        rows=1,
+        q_heads=1,
+        kv_heads=1,
+        topk=33,
+        page_size=64,
+        table_width=1,
+        num_blocks=1,
+        valid_counts=[33],
+        seed=121,
+    )
+    case["q"].fill_(128.0)
+    case["k_cache"].fill_(128.0)
+    case["v_cache"].zero_()
+    # Vary one K dimension so the softmax is non-uniform and give each
+    # selected V a distinct value.
+    case["k_cache"][0, :33, 0, 0] = torch.linspace(
+        127.0, 129.0, 33, dtype=q_dtype, device=_DEVICE
+    )
+    case["v_cache"][0, :33, 0, 0] = torch.linspace(
+        -1.0, 1.0, 33, dtype=q_dtype, device=_DEVICE
+    )
+    case["gate"].fill_(1.0)
+    case["block_table"].zero_()
+    case["logical_indices"].zero_()
+    case["logical_indices"][0, :33] = torch.arange(
+        33, dtype=torch.int32, device=_DEVICE
+    )
+    case["logical_indices"][0, 33] = 33
+
+    # A float16 accumulator would overflow: 128 * 128 * 256 > 65504.
+    raw_dot = 128.0 * 128.0 * case["head_dim"]
+    assert raw_dot > torch.finfo(torch.float16).max
+    ref = _attention_reference(case)
+    assert torch.isfinite(ref).all()
+    out = _direct_attention_call(case, entry, num_splits=num_splits)
+    torch.cuda.synchronize()
+    assert torch.isfinite(out).all()
+    _attention_close(out.float().cpu(), ref, q_dtype)
+
+
+@pytest.mark.parametrize("entry", ["run", "run_scalar"])
 def test_attention_fp8_value_scale_applied_after_split_merge(entry):
     case = _make_attention_case(
         torch.float8_e4m3fn,
@@ -1528,6 +1580,36 @@ def test_indexer_forced_scalar_matches_reference(q_dtype, kv_dtype):
     _direct_indexer_call(case, "logits_scalar")
     ref = _indexer_reference(case)
     torch.testing.assert_close(case["logits_full"].cpu(), ref, atol=2e-4, rtol=1e-4)
+
+
+@pytest.mark.parametrize("entry", ["logits", "logits_scalar"])
+@pytest.mark.parametrize("q_dtype", [torch.float16, torch.bfloat16])
+def test_indexer_large_magnitude_inputs_accumulate_in_float32(entry, q_dtype):
+    case = _make_indexer_case(
+        q_dtype,
+        "zero",
+        kv_dtype=q_dtype,
+        logits_padding=3,
+        num_requests=1,
+        decode_query_len=2,
+        heads=4,
+        page_size=16,
+        table_width=2,
+        num_blocks=2,
+        visible=[32, 17],
+        seed=122,
+    )
+    case["q"].fill_(128.0)
+    case["k_cache"].fill_(128.0)
+
+    # A float16 accumulator would overflow: 128 * 128 * 128 > 65504.
+    raw_dot = 128.0 * 128.0 * case["head_dim"]
+    assert raw_dot > torch.finfo(torch.float16).max
+    ref = _indexer_reference(case)
+    assert torch.isfinite(ref[0, :32]).all()
+    assert ref[0, :32].abs().max() > torch.finfo(torch.float16).max
+    out = _direct_indexer_call(case, entry)
+    torch.testing.assert_close(out.cpu(), ref, atol=2e-4, rtol=1e-4)
 
 
 def test_indexer_fp8_all_finite_codes():
@@ -3424,6 +3506,35 @@ def test_prefill_indexer_forced_scalar_matches_reference(q_dtype, kv_dtype):
     _direct_prefill_call(case, "prefill_logits_scalar")
     ref = _prefill_reference(case)
     torch.testing.assert_close(case["logits_full"].cpu(), ref, atol=2e-4, rtol=2e-4)
+
+
+@pytest.mark.parametrize("entry", ["prefill_logits", "prefill_logits_scalar"])
+@pytest.mark.parametrize("q_dtype", [torch.float16, torch.bfloat16])
+def test_prefill_indexer_large_magnitude_inputs_accumulate_in_float32(entry, q_dtype):
+    case = _make_prefill_case(
+        q_dtype,
+        "zero",
+        kv_dtype=q_dtype,
+        query_lens=(2, 1),
+        logits_padding=2,
+        visible=[32, 17, 9],
+        heads=4,
+        page_size=16,
+        table_width=2,
+        num_blocks=2,
+        seed=123,
+    )
+    case["q"].fill_(128.0)
+    case["k_cache"].fill_(128.0)
+
+    # A float16 accumulator would overflow: 128 * 128 * 128 > 65504.
+    raw_dot = 128.0 * 128.0 * 128
+    assert raw_dot > torch.finfo(torch.float16).max
+    ref = _prefill_reference(case)
+    assert torch.isfinite(ref[:3, :9]).all()
+    assert ref[:3, :9].abs().max() > torch.finfo(torch.float16).max
+    out = _direct_prefill_call(case, entry)
+    torch.testing.assert_close(out.cpu(), ref, atol=2e-4, rtol=1e-4)
 
 
 @pytest.mark.parametrize(
