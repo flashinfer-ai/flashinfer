@@ -91,19 +91,24 @@ def zx_probe(
     device_index: int,
     stream: int,
     record_cuts: bool = False,
+    isolate: bool = False,
 ) -> None:
     """The probe launch on the raw CUDA stream ``stream`` of device ``device_index`` (capturable), from device
     addresses (no tensor per call): ``out`` (int32, ``out_words`` words) receives the C program's item table (words
     ``0 .. ctab_words`` of ``ctab``, on a slow call with the CTA list offsets, words ``csr_at .. csr_at + csr_words``,
     zero). With ``record_cuts``, eligible SM103 H40 calls may use three rows per head in this copy.
-    The int32 word at ``mode`` receives the call's mode (1 slow, 0 fast) from ``windows`` windows of ``window`` tokens
+    With ``isolate``, a checkpoint plan can also select mode 2, removing one head from the regular work
+    and assigning it to the two single-head tables packed after the regular table.
+    The int32 word at ``mode`` receives the call's mode (1 all-head scan, 0 regular, 2 single-head scan) from ``windows`` windows of ``window`` tokens
     spread evenly over the tokens ``rs .. re`` of the long sequence (the plan's host offsets; ``gate`` f32
     [T, heads] dense); on a slow call the ZX workspace's ``flag_words`` flag words at ``flags`` are zeroed. The launch
     follows every earlier launch of ``stream`` and lets the next launch (the C program, a programmatic dependent)
     start at once on a sequence of at most 2048 tokens, else once the mode is decided (it waits for the probe's
     completion before its first read of a route word)."""
 
-    _module(arch).run(
+    module = _module(arch)
+    entry = module.run_isolated if isolate else module.run
+    entry(
         gate,
         ctab,
         ctab_words,

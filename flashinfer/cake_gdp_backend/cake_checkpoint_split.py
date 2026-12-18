@@ -23,6 +23,7 @@ last piece needs no map. No gate-dependent cut is needed on this path.
 
 import array
 import functools
+import math
 import re
 
 import torch
@@ -35,6 +36,7 @@ from .cake_zx_combined import EXACT, _once, build_variant
 # interior piece. The latter computes both Z and I in the first launch.
 _LAYOUT = {("sm_103a", 152): (3, 154), ("sm_107a", 212): (5, 173)}
 _SUFFIX = 32
+_SINGLE = 64
 
 
 def _omit(src, first, stop):
@@ -120,6 +122,11 @@ def _render(src, store):
     src = _states_only(src)
     src = _once(
         src,
+        "[(long long)num_bids * 32ll] == 0",
+        f"[(long long)num_bids * 32ll] != ((flags & {_SINGLE}) ? 2 : 1)",
+    )
+    src = _once(
+        src,
         'extern "C" {',
         "using checkpoint_t = float;\nconstexpr bool vector_store = true;\n"
         + store
@@ -196,7 +203,13 @@ def _module(arch):
 def _plans(arch, sm, total, heads):
     pieces, ratio = _LAYOUT[arch, sm]
     blocks = total // 64
-    span = round(blocks * 100 / (pieces * 100 + ratio))
+    if heads == 1:
+        # Balance the serial map composition against the length of the
+        # parallel pieces. Leave between one and two spans for the prefix.
+        span = max(math.isqrt(blocks) // 2, (blocks + 97) // 98)
+        pieces = (blocks - 1) // span - 1
+    else:
+        span = round(blocks * 100 / (pieces * 100 + ratio))
     prefix = blocks - span * pieces
     grid = heads * pieces
     # A map saves three 64x64 BF16 tiles per token block. Each suffix
@@ -250,19 +263,27 @@ def run(arch, sm, launch, values, checkpoints, device_index, stream, regular):
 
     seeds = table(seed.words)
     tails = table(suffix.words)
+    single = total >= 16384
     count = len(launch.words) // 4
+    source = values["items"]
+    if single:
+        solo, tail, first, width = _plans(arch, sm, total, 1)
+        header = array.array("i", [solo.grid, len(solo.words) // 4])
+        start = count + len(header)
+        middle = start + header[1]
+        source = table(launch.words + header.tobytes() + solo.words + tail.words)
+        count = middle + len(tail.words) // 4
+    slots = max(grid, solo.grid + heads - 1) if single else grid
     work = _zx_buffers(
-        device, count, grid, grid * 8192 * 4, seed.cws_bytes, current, capturing
+        device, count, grid, slots * 8192 * 4, seed.cws_bytes, current, capturing
     )
-    tmap = work.tmap(grid)
-    incoming = work.tws[: grid * 8192 * 4].view(torch.float32)
-    target = _split_workspace(device, grid, 2 * grid, current, capturing)
+    incoming = work.tws[: slots * 8192 * 4].view(torch.float32)
     # The split scans at most 256 expanded chunks. For shorter inputs,
     # prefer the parallel plan once replay reaches about a fifth of T.
     bound = j._ZX_THR_Q * 3 // min(256, total * 3 // (64 * 5))
     _zx_probe.zx_probe(
         values["gate"].data_ptr(),
-        values["items"].data_ptr(),
+        source.data_ptr(),
         count,
         work.ctab_ptr,
         work.ctab_words,
@@ -281,36 +302,64 @@ def run(arch, sm, launch, values, checkpoints, device_index, stream, regular):
         arch=arch,
         device_index=device_index,
         stream=stream,
+        isolate=single,
     )
-    # The probe empties the first CSR on slow gates. Both other launches
-    # read the same mode word and otherwise return before touching data.
-    regular(launch, dict(values, items=work.ctab))
-    args = dict(
-        values,
-        items=seeds,
-        num_items=grid,
-        tensormap_workspace=tmap,
-        output_state=incoming,
-        flags=values["flags"] | j.V6_FLAG_FINAL_STATE,
-        split_workspace=checkpoints[:prefix].view(torch.uint8),
-        zx_tile_workspace=checkpoints[prefix:].view(torch.uint8),
-        zx_workspace=work.cws,
-        zx_tile_capacity=span * 3,
-    )
-    argv = [args[k] for a, k in j._arg_plan(EXACT) if a < 0]
     entry = _module(arch).run
-    with j.tvm_ffi.use_raw_stream(j.ffi_cuda_device(device_index), stream):
-        entry(*argv, grid, 1, 1)
-    regular(
-        suffix,
-        dict(
+
+    def scan(plan, tail_plan, start_items, end_items, first, width, isolated):
+        # The two plans never run together. Align their completion flags so
+        # the probe's one clear covers either launch.
+        n = plan.grid
+        offset = seed.flag_at - plan.flag_at
+        assert offset >= 0 and offset + plan.cws_bytes <= seed.cws_bytes
+        pieces = n if isolated else n // heads
+        # With one physical head h the incoming states use slots p+h.
+        # No need to reserve 40 slots for each piece of a single head.
+        shared = dict(
             values,
-            items=tails,
-            num_items=grid,
-            num_seqs=grid // heads,
-            tensormap_workspace=tmap,
-            initial_state=incoming,
-            split_workspace=target,
-            flags=values["flags"] | _SUFFIX | j.V6_FLAG_INITIAL_STATE,
-        ),
-    )
+            num_items=n,
+            flags=values["flags"] | (_SINGLE if isolated else 0),
+            tensormap_workspace=work.tmap(n),
+            state_stride_slot=8192 if isolated else values["state_stride_slot"],
+        )
+        args = dict(
+            shared,
+            items=start_items,
+            output_state=incoming,
+            flags=shared["flags"] | j.V6_FLAG_FINAL_STATE,
+            split_workspace=checkpoints[:first].view(torch.uint8),
+            zx_tile_workspace=checkpoints[first:].view(torch.uint8),
+            zx_workspace=work.cws[offset:],
+            zx_tile_capacity=width * 3,
+        )
+        argv = [args[k] for a, k in j._arg_plan(EXACT) if a < 0]
+        with j.tvm_ffi.use_raw_stream(j.ffi_cuda_device(device_index), stream):
+            entry(*argv, n, 1, 1)
+        regular(
+            tail_plan,
+            dict(
+                shared,
+                items=end_items,
+                num_seqs=pieces,
+                initial_state=incoming,
+                split_workspace=_split_workspace(
+                    device, pieces * heads, 2 * n, current, capturing
+                ),
+                flags=shared["flags"] | _SUFFIX | j.V6_FLAG_INITIAL_STATE,
+            ),
+        )
+
+    scan(seed, suffix, seeds, tails, prefix, span, False)
+    if single:
+        scan(
+            solo,
+            tail,
+            work.ctab[start:middle],
+            work.ctab[middle:count],
+            first,
+            width,
+            True,
+        )
+    # Run the regular split last. The scan borrows storage belonging to
+    # heads that have not written their checkpoints yet.
+    regular(launch, dict(values, items=work.ctab))

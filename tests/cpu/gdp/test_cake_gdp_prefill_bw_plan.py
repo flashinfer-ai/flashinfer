@@ -1950,3 +1950,24 @@ def test_checkpoint_prefix_layout(arch, sm, pieces):
             *(base * 64 for base in bases),
             total,
         ]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("arch,sm", [("sm_103a", 152), ("sm_107a", 212)])
+def test_isolated_checkpoint_layout(arch, sm):
+    split = cake_package("cake_gdp", "cake_checkpoint_split")
+    for total in (16384, 16385, 32768, 65535, 131071, 262144):
+        dense = split._plans(arch, sm, total, 40)[0]
+        seed, suffix, prefix, span = split._plans(arch, sm, total, 1)
+        n = seed.grid
+        assert 3 <= n == suffix.grid <= dense.grid
+        assert prefix + n * span == total // 64
+        assert 0 < prefix <= 2 * span
+        offset = dense.flag_at - seed.flag_at
+        assert offset >= 0 and offset % 1024 == 0
+        assert seed.flag_bytes <= dense.flag_bytes
+        assert offset + seed.cws_bytes <= dense.cws_bytes
+        for program in (seed, suffix):
+            # The probe inserts the physical head in the low bits of each row.
+            rows = array.array("i", program.words)
+            assert all((h & 65535) == 0 for h in rows[1 : 4 * n : 4])

@@ -155,7 +155,8 @@ def _render(source, binding, dtype, vector_store):
         + f"""
     const bool suffix = (flags & {cake_checkpoint_split._SUFFIX}) != 0;
     if (suffix) {{
-        if (!reinterpret_cast<unsigned int*>(tmap_ws)[gridDim.x * 32] ||
+        if (reinterpret_cast<unsigned int*>(tmap_ws)[gridDim.x * 32] !=
+                ((flags & {cake_checkpoint_split._SINGLE}) ? 2 : 1) ||
             cu_seqlens[0] != 0 || cu_seqlens[1] != total_tokens) return;
         cu_seqlens = items + 4 * num_items + gridDim.x + 2;
     }}

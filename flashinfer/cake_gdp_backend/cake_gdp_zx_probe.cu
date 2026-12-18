@@ -85,6 +85,7 @@ __device__ __forceinline__ int term(float g) {
   return v < 0 ? v : 0;
 }
 
+template <bool Isolate>
 __global__ void __launch_bounds__(kThreads) zx_probe_kernel(Args a) {
   __shared__ int sums[kMaxHeads];
   __shared__ uint32_t masks[kMaxWindows][kMaxHeads / 32];  // CTA 0's: each window's fast heads
@@ -146,7 +147,7 @@ __global__ void __launch_bounds__(kThreads) zx_probe_kernel(Args a) {
   asm volatile("barrier.cluster.wait.aligned;" ::: "memory");
   if (t < kMaxHeads) {
     // In the H40 three-way case the two unused mask words hold the second threshold.
-    const bool mid_lane = three_way && t >= 64;
+    const bool mid_lane = (three_way || Isolate) && t >= 64;
     const int h = mid_lane ? t - 64 : t;
     const uint32_t m =
         __ballot_sync(0xffffffffu, h < H && sums[h] <= (mid_lane ? a.mid_bound : a.bound));
@@ -170,7 +171,10 @@ __global__ void __launch_bounds__(kThreads) zx_probe_kernel(Args a) {
 #if __CUDA_ARCH__ == 1070
       slow_head |= prefix && k == 1 && run == 2;
 #endif
-      if (three_way) {
+      if (Isolate) {
+        // Only isolate a slow head if every other head is fast in every sample.
+        mid_head |= ((masks[k][2 + (t >> 5)] >> (t & 31)) & 1u) == 0;
+      } else if (three_way) {
         const bool quick = (masks[k][2 + (t >> 5)] >> (t & 31)) & 1u;
         mid_run = quick ? 0 : mid_run + 1;
         // A slow prefix delays every later cut. Ignore isolated pairs elsewhere.
@@ -184,6 +188,33 @@ __global__ void __launch_bounds__(kThreads) zx_probe_kernel(Args a) {
   // the item table, on a slow call with every CTA's item list empty
   const int c0 = a.csr_at;
   const int c1 = a.csr_at + a.csr_words;
+  if constexpr (Isolate) {
+    if (slow && __syncthreads_count(mid_head) == 1) {
+      // The second threshold includes every slow head, so the writer is unique.
+      if (slow_head) sums[0] = t;
+      __syncthreads();
+      const int h = sums[0];
+      // The checkpoint table has a sequence count, two offsets and a base after its CSR.
+      // Two more words describe the single-head seed and suffix tables that follow.
+      const int parts = a.ctab[c1 + 4];
+      const int seed = c1 + 6;
+      const int suffix = seed + a.ctab[c1 + 5];
+      const int end = 2 * ((3 * (a.start[7] + a.win) + 127) / 128);
+      for (int i = t; i < a.ctab_words; i += kThreads) {
+        int v = a.ctab[i];
+        // An inactive split row has a positive cut at the padded end and a negative
+        // span. Disable all the head's rows, including its first one, without
+        // disturbing the CSR offsets or the stale-plan guard.
+        if (i < c0 && (i & 3) >= 2 && a.ctab[(i & ~3) + 1] == h) v = (i & 3) == 2 ? end : -6;
+        const int row_word = i >= suffix ? i - suffix : i - seed;
+        if (row_word >= 0 && row_word < 4 * parts && row_word % 4 == 1) v |= h;
+        a.out[i] = v;
+      }
+      for (int i = t; i < a.flag_words; i += kThreads) a.flags[i] = 0;
+      if (t == 0) *a.mode = 2;
+      return;
+    }
+  }
   if (three_way && !slow && __syncthreads_or(mid_head)) {
     // One row per active CTA. Keep the original CSR location and the planned offsets.
     if (t < 120) {
@@ -217,6 +248,7 @@ __global__ void __launch_bounds__(kThreads) zx_probe_kernel(Args a) {
 // sequence's token range (the plan's host offsets). The launch goes to the raw CUDA stream
 // ``stream`` of that device, after every earlier launch of the stream (no programmatic attribute:
 // the earlier call's programs read the route words).
+template <bool Isolate>
 void Run(int64_t gate, int64_t ctab, int64_t ctab_words, int64_t out, int64_t out_words,
          int64_t flags, int64_t flag_words, int64_t rs, int64_t re, int64_t heads, int64_t total,
          int64_t window, int64_t windows, int64_t bound, int64_t mode, int64_t csr_at,
@@ -260,6 +292,12 @@ void Run(int64_t gate, int64_t ctab, int64_t ctab_words, int64_t out, int64_t ou
   a.bound = static_cast<int32_t>(bound);
   a.span = 0;
   a.mid_bound = 0;
+  if constexpr (Isolate) {
+    TVM_FFI_ICHECK(heads == 40 && windows == 8 && window == 64 && rs == 0 && re == total &&
+                   !record_cuts && csr_at + csr_words + 6 <= ctab_words);
+    // Require approximately 0.99 or faster geometric decay on the other heads.
+    a.mid_bound = static_cast<int32_t>(bound < -60816 ? bound : -60816);
+  }
   if (record_cuts && heads == 40 && windows == 8 && window == 64 && rs == 0 && re == total &&
       len >= 8192 && len <= 14336 && csr_words == 153 && csr_at >= 480 && csr_at % 4 == 0 &&
       ctab_words == csr_at + csr_words + 3 && out % 16 == 0) {
@@ -284,11 +322,12 @@ void Run(int64_t gate, int64_t ctab, int64_t ctab_words, int64_t out, int64_t ou
   attribute[0].val.clusterDim.z = 1;
   config.attrs = attribute;
   config.numAttrs = 1;
-  cudaLaunchKernelEx(&config, zx_probe_kernel, a);
+  cudaLaunchKernelEx(&config, zx_probe_kernel<Isolate>, a);
   const cudaError_t status = cudaGetLastError();
   TVM_FFI_ICHECK(status == cudaSuccess) << "zx probe launch failed: " << cudaGetErrorString(status);
 }
 
 }  // namespace cake_gdp_zx_probe
 
-TVM_FFI_DLL_EXPORT_TYPED_FUNC(run, cake_gdp_zx_probe::Run);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(run, cake_gdp_zx_probe::Run<false>);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(run_isolated, cake_gdp_zx_probe::Run<true>);

@@ -55,7 +55,10 @@ For one 40-head sequence of 8,192 to 262,144 tokens on a 152-SM SM103 or
 212-SM SM107 device, the configuration above can use a parallel scan.
 The GPU selects the path on each graph replay. With slow decay, Cake
 computes the incoming state for each piece and then processes the pieces
-in parallel. The scan uses the unwritten part of the checkpoint buffer
+in parallel. Starting at 16,384 tokens, if only one head decays slowly
+and the other heads decay quickly in all sampled windows, the GPU can
+scan that head alone and run the regular split for the others.
+The scan uses the unwritten part of the checkpoint buffer
 as temporary storage. A buffer starting at an address that is not
 128-byte aligned uses the regular split kernel.
 

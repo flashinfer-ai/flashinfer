@@ -263,11 +263,11 @@ def test_reject_short_checkpoint_buffer():
 
 
 @requires_cudnn_linear_attention
-def test_checkpoint_prefix_graph_switch_and_stale_offsets():
+@pytest.mark.parametrize("total", [8193, 16385])
+def test_checkpoint_prefix_graph_switch_and_stale_offsets(total):
     """An aligned prefix, partial last piece, changing gates and a cached plan."""
     if get_compute_capability(bw._device()) not in ((10, 3), (10, 7)):
         pytest.skip("parallel checkpoint prefixes target SM103 and SM107")
-    total = 8193
     inputs = bw._inputs([total], 40, [1], seed=37)
     states = inputs["initial_state"].new_empty((total // 64, 40, bw.V, bw.K))
     final = torch.empty_like(inputs["initial_state"])
@@ -292,19 +292,34 @@ def test_checkpoint_prefix_graph_switch_and_stale_offsets():
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         run()
-    for decay, one in [(0.95, False), (0.95, True), (1.0, False), (0.95, False)]:
+    for decay, slow in [
+        (0.95, ()),
+        (0.95, (39,)),
+        (1.0, ()),
+        (0.95, (0,)),
+        (0.95, (0, 39)),
+        (0.95, ()),
+    ]:
         inputs["g"].fill_(decay)
-        if one:
-            inputs["g"][:, 39] = 0.9999
+        for h in slow:
+            inputs["g"][:, h] = 0.9999
         states.fill_(float("nan"))
         final.fill_(float("nan"))
+        out.fill_(float("nan"))
         graph.replay()
         o, f, c = bw._call(inputs, "cudnn", **options)
         assert_rel_close("output", out, o, 1e-2)
         assert_rel_close("final", final, f, 1e-2)
         rel = (states - c).flatten(1).norm(dim=1) / c.flatten(1).norm(dim=1)
         assert torch.all(rel < 1e-2)
-    inputs["g"].fill_(1.0)
+        for h in slow:
+            rel_h = (states[:, h] - c[:, h]).flatten(1).norm(dim=1) / c[:, h].flatten(
+                1
+            ).norm(dim=1)
+            assert torch.all(rel_h < 1e-2)
+            assert_rel_close("slow final", final[:, h], f[:, h], 1e-2)
+    inputs["g"].fill_(0.95)
+    inputs["g"][:, 17] = 1.0
     inputs["cu_seqlens"][1] = total - 1
     states.fill_(0.25)
     graph.replay()
@@ -357,3 +372,65 @@ def test_slow_half_of_long_checkpoint_sequence():
             assert (copy[4:8] == 0).all()
         else:
             assert torch.equal(copy, table)
+
+
+def test_probe_assigns_only_an_isolated_slow_head():
+    device = bw._device()
+    arch = cake_gdp_backend.arch_for_capability(get_compute_capability(device))
+    length = 16384
+    gates = torch.full((length, 40), 0.95, device=device)
+    # Two rows for the candidate head plus an unrelated head. The header
+    # after the regular plan points to two one-row tables with head 0.
+    rows = [0, 39, 0, 384, 0, 1, 0, 0, 0, 39, 384, 384]
+    csr = [0, 1, 2, 3]
+    seed = [0, 1 << 30, 2, 4]
+    suffix = [0, 0, 0, 0]
+    words = rows + csr + [1, 0, length, 0, 1, len(seed)] + seed + suffix
+    table = torch.tensor(words, device=device, dtype=torch.int32)
+    copy = torch.empty_like(table)
+    mode = torch.empty(1, device=device, dtype=torch.int32)
+    flags = torch.empty_like(mode)
+    for decay, slow, expected in [
+        (0.95, (39,), 2),
+        (0.95, (39, 1), 1),
+        (0.996, (39,), 1),
+        (0.95, (1,), 2),
+        (0.95, (), 0),
+    ]:
+        gates.fill_(decay)
+        for h in slow:
+            gates[:, h] = 0.9999
+        cake_gdp_backend._zx_probe.zx_probe(
+            gates.data_ptr(),
+            table.data_ptr(),
+            table.numel(),
+            copy.data_ptr(),
+            copy.numel(),
+            mode.data_ptr(),
+            flags.data_ptr(),
+            flags.numel(),
+            rs=0,
+            re=length,
+            heads=40,
+            total=length,
+            window=64,
+            windows=8,
+            bound=-945684 * 3 // 153,
+            csr_at=len(rows),
+            csr_words=len(csr),
+            arch=arch,
+            device_index=device.index or 0,
+            stream=torch.cuda.current_stream().cuda_stream,
+            isolate=True,
+        )
+        assert mode.item() == expected
+        want = words.copy()
+        if expected == 2:
+            for i in range(0, len(rows), 4):
+                if rows[i + 1] == slow[0]:
+                    want[i + 2 : i + 4] = [768, -6]
+            want[-7] |= slow[0]
+            want[-3] |= slow[0]
+        elif expected == 1:
+            want[12:16] = [0] * 4
+        assert copy.tolist() == want
