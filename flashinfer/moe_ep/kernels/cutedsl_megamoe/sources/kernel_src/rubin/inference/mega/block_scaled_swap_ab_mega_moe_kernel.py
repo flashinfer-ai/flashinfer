@@ -166,7 +166,7 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
             "comm_stage_depths": OptionalRequirement(tuple),
             "token_back_chunk_bytes": OptionalRequirement(int),
             "dispatch_sf_group": OptionalRequirement(int),
-            "pool_source_interleave": OptionalRequirement(int),
+            "pool_source_interleave": OptionalRequirement(Optional[int]),
             "token_back_schedule_mode": OptionalRequirement(str),
             "token_back_ready_granularity": OptionalRequirement(str),
             "reduce_topk_in_kernel": bool,
@@ -287,7 +287,9 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
         )
         self.dispatch_sf_group = impl_desc.get("dispatch_sf_group", 1)
         # Source ranks take turns inside an expert of the token pool, in blocks of this many tokens (default: 128; 0: off).
-        raw_interleave = impl_desc.get("pool_source_interleave", DEFAULT_POOL_SOURCE_INTERLEAVE)
+        raw_interleave = impl_desc.get("pool_source_interleave")
+        # An unset interleave reaches the router unset, which lowers its default to 0 where the tables do not fit.
+        self._pool_source_interleave_defaulted = raw_interleave is None
         if raw_interleave is None:
             raw_interleave = DEFAULT_POOL_SOURCE_INTERLEAVE
         if isinstance(raw_interleave, bool) or not isinstance(raw_interleave, int):
@@ -517,6 +519,8 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
         self.token_comm = (TokenCommDedup if self.combine_dedup else TokenCommNonDeterministic)(
             problem_desc, token_comm_impl_desc
         )
+        if self._pool_source_interleave_defaulted:
+            self.pool_source_interleave = self.token_comm._router.pool_source_interleave
         if self.combine_dedup:
             TokenCommDedup.validate_copy_slots(
                 copy_slots=self._requested_copy_slots,
@@ -732,7 +736,11 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
             "token_back_chunk_bytes": self.token_back_chunk_bytes,
             "dispatch_sf_group": self.dispatch_sf_group,
             **(
-                {"pool_source_interleave": self.pool_source_interleave}
+                {
+                    "pool_source_interleave": (
+                        None if self._pool_source_interleave_defaulted else self.pool_source_interleave
+                    )
+                }
                 if hasattr(self, "pool_source_interleave")
                 else {}
             ),

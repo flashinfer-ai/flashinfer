@@ -183,9 +183,10 @@ ring, and the reader waits on the rows left unwritten. After a refresh, run
 `tests/moe_ep/test_sm107_shared_expert.py` at four ranks on Rubin: the Rubin
 Standard kernel hung in both with the interleave on before this change.
 
-Six in-tree changes of 2026-12-18 correct options that no FlashInfer shim
-sets. They were made after the export (manifest hashes updated). Preserve them
-across future snapshot refreshes until the source has the same corrections.
+In-tree changes of 2026-12-18 correct options that no FlashInfer shim sets,
+and the default of `pool_source_interleave`. They were made after the export
+(manifest hashes updated). Preserve them across future snapshot refreshes
+until the source has the same corrections.
 
 - `TopkReduce.__call__` in `sources/helpers/topk_reduce.py` keeps the stride
   of `rms_weight`. The source rebuilds the view with unit stride, which reads
@@ -208,9 +209,34 @@ across future snapshot refreshes until the source has the same corrections.
   MMA tile. The source accepts every multiple of the cluster feature tile, and
   an odd multiple with a `(2, 1)` cluster splits a two-CTA MMA pair across the
   dies.
+- `_MetadataPushRouter` and `_DedupMetadataPushRouter` use no interleave when
+  `pool_source_interleave` is unset and the interleave tables exceed the
+  router's shared-memory limit. Both Standard kernels pass an unset value on
+  and take the router's result. The source raises `ValueError` for such a
+  layer, for example 32 ranks with 1,664 experts.
+- The descriptors of both routers, `TokenCommNonDeterministic` and both
+  Standard kernels accept `pool_source_interleave=None` as unset. The
+  source's descriptor check rejects `None`.
+- `gate_release_threshold` in `token_comm.py` rounds the release threshold
+  of the delayed combine warps up. The source rounds down, so 1% of 32
+  dispatch warps waits for none.
+- The adaptive route's range check in `token_comm.py` also requires a zero
+  high word of a 64-bit expert id. The source checks the low word only.
+- `DeviceWorkspace.element_ptr` multiplies the index by the region's stride.
+  The source assumes unit stride.
+- `check_token_operand_width` refuses a static column stride other than 1.
+- `TopkReduce.__call__` refuses `ready_target` without `ready_flags`, and
+  `shared_term` on a reduce built with `rms_norm=True`.
+- The Blackwell Standard MegaMoE kernel passes its `shared_expert` flag to
+  `refuse_unsupported_narrow_tokens`. The source passes `False`.
+- `GenphaseTokenComm._complete_dropped_pick` fills the cell of a dropped pick
+  with zero bits when the combine plane is not bit-inverted. The source
+  writes all ones for both encodings.
 
-`tests/moe_ep/test_megamoe_topk_reduce_strided_operands.py` runs the first two
-on SM100, SM103 and SM107.
+`tests/moe_ep/test_megamoe_topk_reduce_operands.py` covers the reducer
+changes on SM100, SM103 and SM107.
+`tests/cpu/moe_ep/test_megamoe_kernel_option_checks.py` covers the interleave
+default, the release threshold and the column stride check.
 
 Verify every Python file against the manifest and reject missing or extra
 files. The exporter, provider patches and release patch are maintained with

@@ -540,6 +540,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
             # The polled reduce waits for every pick whose id is routed; one a malformed table entry drops has no
             # producer, so the comm completes its cell (GenphaseTokenComm.dropped_pick_cells_region).
             self.token_comm.dropped_pick_cells_region = self.pre_reduced_activation_region
+            self.token_comm.dropped_pick_cells_ll_encoded = self.epilogue.combine_ll_encoded
 
     # ------------------------------------------------------------------
     # Construction-time validation

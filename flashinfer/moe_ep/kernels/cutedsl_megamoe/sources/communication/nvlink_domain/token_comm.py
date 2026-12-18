@@ -163,6 +163,12 @@ def _copy_atom(dtype, num_bits_per_copy: int):
 DEFAULT_POOL_SOURCE_INTERLEAVE: int = 128
 
 
+def gate_release_threshold(dispatch_warps: int, percent: int) -> int:
+    """Dispatch warps that must finish before the gated combine warps start: ``percent`` of them, rounded up,
+    so a positive percentage waits for at least one."""
+    return (dispatch_warps * percent + 99) // 100
+
+
 class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
     """Sort and push routing metadata into each destination rank's final pool."""
 
@@ -237,7 +243,7 @@ class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
             "adaptive_route_experts": OptionalRequirement(int),
             # > 0: inside an expert the source ranks take turns in blocks of this many tokens instead of
             # each owning one contiguous segment. Defaults to 128 for one NVLink domain (0 disables it).
-            "pool_source_interleave": OptionalRequirement(int),
+            "pool_source_interleave": OptionalRequirement(Optional[int]),
         }
 
     def __init__(self, problem_desc: ProblemDesc, impl_desc: ImplDesc) -> None:
@@ -251,8 +257,9 @@ class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
             raise ValueError(f"ranks_per_node={self.ranks_per_node} must divide world_size={self.world_size}.")
         self.num_nodes = self.world_size // self.ranks_per_node
         default_interleave = DEFAULT_POOL_SOURCE_INTERLEAVE if self.num_nodes == 1 else 0
-        raw_interleave = impl_desc.get("pool_source_interleave", default_interleave)
-        if raw_interleave is None:
+        raw_interleave = impl_desc.get("pool_source_interleave")
+        interleave_defaulted = raw_interleave is None
+        if interleave_defaulted:
             raw_interleave = default_interleave
         if isinstance(raw_interleave, bool) or not isinstance(raw_interleave, int):
             raise ValueError(f"pool_source_interleave must be a Python int, got {raw_interleave!r}.")
@@ -301,7 +308,15 @@ class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
         if self.pool_source_interleave > 0:
             if self.num_nodes != 1:
                 raise NotImplementedError("pool_source_interleave is implemented for one NVLink domain only.")
-        self._router_smem_workspace = self._build_router_smem_workspace()
+        try:
+            self._router_smem_workspace = self._build_router_smem_workspace()
+        except ValueError:
+            if not (interleave_defaulted and self.pool_source_interleave > 0):
+                raise
+            # The interleave tables (one count per rank and expert) do not fit the router's shared memory for
+            # this layer. The default is then no interleave. An explicit value still raises.
+            self.pool_source_interleave = 0
+            self._router_smem_workspace = self._build_router_smem_workspace()
 
         self._device_workspace = None
         self._peer_rank_ptr_mapper = None
@@ -1486,6 +1501,9 @@ class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
                 in_range = (expert_registers_u32[register_idx] < cutlass.Uint32(self.adaptive_route_experts)) & (
                     token_idx < actual_token_count
                 )
+                if cutlass.const_expr(topk_indices.dtype.width == 64):
+                    # The register holds the low word. An id with a nonzero high word is out of range.
+                    in_range = in_range & (raw_indices_i32[2 * register_idx + 1] == Int32(0))
                 if in_range:
                     expert_registers[register_idx] = self._adaptive_pick(
                         self._router_adaptive,
@@ -1769,7 +1787,7 @@ class TokenCommNonDeterministic(CtaSplitMixin, KernelComponent):
             # Ask for the LL route exchange (_MetadataPushRouter.ll_route_exchange); in effect where token_in
             # can poll the records itself, see ll_route_exchange_blockers.
             "ll_route_exchange": OptionalRequirement(bool),
-            "pool_source_interleave": OptionalRequirement(int),
+            "pool_source_interleave": OptionalRequirement(Optional[int]),
             "combine_gated_warps": OptionalRequirement(int),
             "combine_warp_start": OptionalRequirement(int),
             "combine_gate_release_percent": OptionalRequirement(int),
@@ -3688,7 +3706,9 @@ class TokenCommNonDeterministic(CtaSplitMixin, KernelComponent):
             if is_gated:
                 dispatch_done = self._device_workspace.ptr(self.dispatch_done_region)
                 while cute.arch.load(dispatch_done, Int32, sem="relaxed", scope="gpu") < Int32(
-                    self.dispatch_cta_count * self.dispatch_warp_count * self.gate_release_percent // 100
+                    gate_release_threshold(
+                        self.dispatch_cta_count * self.dispatch_warp_count, self.gate_release_percent
+                    )
                 ):
                     nanosleep(2000)
             cute.arch.sync_warp()

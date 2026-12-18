@@ -272,6 +272,8 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
     # combine plane. A pick the route drops for a malformed table entry gets no producer, so the exchange that counts
     # the picks stores that pick's cell as the encoded zero the reduce reads as a finished zero term.
     dropped_pick_cells_region: ClassVar[Optional[str]] = None
+    # Whether that plane is bit-inverted (the polled reduce). The kernel sets it with the region.
+    dropped_pick_cells_ll_encoded: ClassVar[bool] = True
     # Named barrier ids the refine groups synchronize on. Barrier 0 belongs to the
     # block-wide `sync_threads`, so the groups start at 1.
     refine_barrier_base: ClassVar[int] = 1
@@ -1917,7 +1919,12 @@ class GenphaseTokenComm(AdaptiveRouteMixin, KernelComponent):
         the reduce may still be clearing. The caller keeps the next call behind the previous call's reduce on one
         stream (or behind an event), as for any reader of the reduce's output."""
         row_bytes = self.hidden_size * 2
-        self._fill_dropped_pick_cell(plane + Int64(route) * Int64(row_bytes), row_bytes, Int64(-1))
+        cell = plane + Int64(route) * Int64(row_bytes)
+        if cutlass.const_expr(self.dropped_pick_cells_ll_encoded):
+            self._fill_dropped_pick_cell(cell, row_bytes, Int64(-1))
+        else:
+            # A plane without the inversion holds BF16 values, where the zero term is all zero bits.
+            self._fill_dropped_pick_cell(cell, row_bytes, Int64(0))
 
     @cute.jit
     def _canonicalize_wire_indices(

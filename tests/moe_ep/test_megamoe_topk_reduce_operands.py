@@ -1,15 +1,15 @@
-"""The vendored top-k reducer reads strided operand views at their own elements.
+"""Operand handling of the vendored top-k reducer.
 
 ``ready_flags`` and ``rms_weight`` are optional operands of the static reduce.
 A caller may pass a view whose stride is larger than one element. The wait must
 then poll the counters of the view, and RMSNorm must take the weights of the
 view. Both tests fail when the reducer steps through the backing storage with
-unit stride.
+unit stride. The last two tests cover operand sets the launch refuses.
 """
 
 from __future__ import annotations
 
-import time
+import threading
 
 import pytest
 import torch
@@ -61,19 +61,25 @@ def test_ready_wait_polls_the_counters_of_a_strided_view():
         ready_target=from_dlpack(target, assumed_align=4),
     )
     executable = cute.compile(reducer, **kwargs)
-    executable(**kwargs)
-    done = torch.cuda.Event()
-    done.record()
-    deadline = time.monotonic() + 30
-    while not done.query() and time.monotonic() < deadline:
-        time.sleep(0.01)
-    finished = done.query()
-    # A reducer that waits on element 1 is released here, so a failure ends
-    # the test.
-    with torch.cuda.stream(torch.cuda.Stream()):
-        backing[1] = 5
-    torch.cuda.synchronize()
-    assert finished, "the reducer waited on a counter outside the view"
+    released = threading.Event()
+
+    def release() -> None:
+        # A reducer that waits on element 1 would never return. This write ends
+        # such a wait, so a failure ends the test.
+        released.set()
+        with torch.cuda.stream(torch.cuda.Stream()):
+            backing[1:2].copy_(torch.tensor([5], dtype=torch.int32))
+
+    timer = threading.Timer(10.0, release)
+    timer.start()
+    try:
+        executable(**kwargs)
+        torch.cuda.synchronize()
+        waited_on_backing = released.is_set()
+    finally:
+        timer.cancel()
+        timer.join()
+    assert not waited_on_backing, "the reducer waited on a counter outside the view"
     assert torch.all(output == _TOPK)
 
 
@@ -111,3 +117,42 @@ def test_rms_norm_takes_the_weights_of_a_strided_view(weight_dtype):
     unit_stride = run(backing[:_HIDDEN].clone())
     assert torch.equal(strided.view(torch.int16), dense.view(torch.int16))
     assert not torch.equal(unit_stride.view(torch.int16), dense.view(torch.int16))
+
+
+def _dense_launch(from_dlpack, cuda):
+    terms = torch.ones((_TOKENS, _TOPK, _HIDDEN), device="cuda", dtype=torch.bfloat16)
+    output = torch.zeros((_TOKENS, _HIDDEN), device="cuda", dtype=torch.bfloat16)
+    return dict(
+        combine_quant=from_dlpack(terms, assumed_align=16),
+        combine_sf=None,
+        reduced_output=from_dlpack(output, assumed_align=16),
+        topk_score=None,
+        stream=cuda.CUstream(torch.cuda.current_stream().cuda_stream),
+    )
+
+
+def test_ready_target_is_refused_without_ready_flags():
+    cuda, cute, from_dlpack, TopkReduce, CombineFormat = _reducer_modules()
+    target = torch.tensor([5], device="cuda", dtype=torch.int32)
+    reducer = TopkReduce(_HIDDEN, _TOPK, CombineFormat.parse("bf16"))
+    kwargs = _dense_launch(from_dlpack, cuda)
+    kwargs["ready_target"] = from_dlpack(target, assumed_align=4)
+    with pytest.raises(Exception, match="ready_flags / ready_target"):
+        cute.compile(reducer, **kwargs)
+
+
+def test_shared_term_is_refused_by_a_reduce_with_rms_norm():
+    cuda, cute, from_dlpack, TopkReduce, CombineFormat = _reducer_modules()
+    from cutlass import Float32
+
+    shared = torch.zeros((_TOKENS, _HIDDEN), device="cuda", dtype=torch.bfloat16)
+    weight = torch.ones((_HIDDEN,), device="cuda", dtype=torch.bfloat16)
+    reducer = TopkReduce(_HIDDEN, _TOPK, CombineFormat.parse("bf16"), rms_norm=True)
+    kwargs = _dense_launch(from_dlpack, cuda)
+    kwargs.update(
+        shared_term=from_dlpack(shared, assumed_align=16),
+        rms_weight=from_dlpack(weight),
+        rms_eps=Float32(1e-6),
+    )
+    with pytest.raises(Exception, match="shared_term is not supported by a reduce"):
+        cute.compile(reducer, **kwargs)

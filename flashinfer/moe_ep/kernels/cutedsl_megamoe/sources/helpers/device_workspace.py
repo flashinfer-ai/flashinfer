@@ -392,7 +392,8 @@ class DeviceWorkspace:
         if cutlass.const_expr(len(region.shape) != 1):
             raise ValueError(f"element_ptr needs a one-dimensional region, {name!r} has shape {region.shape}.")
         element_bytes = region.dtype.width // 8
-        byte_index = Int64(index) * Int64(element_bytes) + Int64(self._offset[name])
+        # tensor(name)[index] is index strides from the region start, so this pointer is too.
+        byte_index = Int64(index) * Int64(element_bytes * self._stride[name][0]) + Int64(self._offset[name])
         address = self._base[region.buffer_space].toint() + byte_index
         return cute.make_ptr(region.dtype, address, AddressSpace.gmem, assumed_align=element_bytes)
 

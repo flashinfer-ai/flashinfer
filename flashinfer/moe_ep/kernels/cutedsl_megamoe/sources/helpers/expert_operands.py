@@ -159,6 +159,12 @@ def check_token_operand_width(activation, activation_hidden_size: int) -> None:
             f"{activation_hidden_size} elements), got a row stride of {row_stride}: pass contiguous rows, not a "
             "slice of wider ones."
         )
+    column_stride = activation.stride[-1]
+    if isinstance(column_stride, int) and column_stride != 1:
+        raise ValueError(
+            f"activation rows must hold consecutive elements (a column stride of 1), got a column stride of "
+            f"{column_stride}."
+        )
 
 
 def check_expert_bias_operands(

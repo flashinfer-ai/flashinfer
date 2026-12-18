@@ -208,7 +208,7 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
             "dedup_poll_max_sleep_ns": OptionalRequirement(int),
             **shared_kernel_impl_requirements(),
             # > 0: source ranks take turns inside an expert in blocks of this many tokens (default: 128 on NVLink domain; 0: off).
-            "pool_source_interleave": OptionalRequirement(int),
+            "pool_source_interleave": OptionalRequirement(Optional[int]),
             "ring_token_blocks": OptionalRequirement(Optional[int]),
         }
 
@@ -353,7 +353,9 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
         )
         self.fallback_cluster_shape_mn = self.mixed_cga_config.fallback_cluster_shape
         default_interleave = 0 if self.internode else DEFAULT_POOL_SOURCE_INTERLEAVE
-        raw_interleave = impl_desc.get("pool_source_interleave", default_interleave)
+        raw_interleave = impl_desc.get("pool_source_interleave")
+        # An unset interleave reaches the router unset, which lowers its default to 0 where the tables do not fit.
+        self._pool_source_interleave_defaulted = raw_interleave is None
         if raw_interleave is None:
             raw_interleave = default_interleave
         if isinstance(raw_interleave, bool) or not isinstance(raw_interleave, int):
@@ -489,7 +491,11 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
                 ),
                 "token_back_ready_granularity": self.fc2_ready_granularity,
                 **(
-                    {"pool_source_interleave": self.pool_source_interleave}
+                    {
+                        "pool_source_interleave": (
+                            None if self._pool_source_interleave_defaulted else self.pool_source_interleave
+                        )
+                    }
                     if not self.internode
                     else {}
                 ),
@@ -503,9 +509,11 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
             if self.combine_dedup
             else _internode_component() if self.internode else TokenCommNonDeterministic
         )(problem_desc, token_comm_impl_desc)
+        if self._pool_source_interleave_defaulted and not self.internode:
+            self.pool_source_interleave = self.token_comm._router.pool_source_interleave
         refuse_unsupported_narrow_tokens(
             narrow=self.activation_hidden_size != self.hidden_size,
-            shared_expert=False,  # this kernel has no shared expert
+            shared_expert=self.shared_expert,
             combine_dedup=self.combine_dedup,
             internode=self.internode,
             ring_token_blocks=self.ring_token_blocks,

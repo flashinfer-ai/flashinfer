@@ -277,7 +277,7 @@ class _DedupMetadataPushRouter(KernelComponent):
             # Size rows and pool records + scores as LL words, as token_comm.py's router (default False).
             "ll_route_exchange": OptionalRequirement(bool),
             # > 0: inside an expert the source ranks take turns in blocks of this many tokens (see token_comm.py).
-            "pool_source_interleave": OptionalRequirement(int),
+            "pool_source_interleave": OptionalRequirement(Optional[int]),
         }
 
     def __init__(self, problem_desc: ProblemDesc, impl_desc: ImplDesc) -> None:
@@ -285,8 +285,9 @@ class _DedupMetadataPushRouter(KernelComponent):
         self.ll_route_exchange = bool(impl_desc.get("ll_route_exchange", False))
         if impl_desc.get("adaptive_route_experts"):
             raise NotImplementedError("The adaptive route is implemented in token_comm.py's router only.")
-        raw_interleave = impl_desc.get("pool_source_interleave", DEFAULT_POOL_SOURCE_INTERLEAVE)
-        if raw_interleave is None:
+        raw_interleave = impl_desc.get("pool_source_interleave")
+        interleave_defaulted = raw_interleave is None
+        if interleave_defaulted:
             raw_interleave = DEFAULT_POOL_SOURCE_INTERLEAVE
         if isinstance(raw_interleave, bool) or not isinstance(raw_interleave, int):
             raise ValueError(f"pool_source_interleave must be a Python int, got {raw_interleave!r}.")
@@ -328,7 +329,15 @@ class _DedupMetadataPushRouter(KernelComponent):
                 "Router grid exceeds promised_launchable_sm_count; all metadata-push CTAs must be concurrently resident."
             )
         self.worst_case_token_count = self.worst_case_padded_tokens(self.token_padding_block)
-        self._router_smem_workspace = self._build_router_smem_workspace()
+        try:
+            self._router_smem_workspace = self._build_router_smem_workspace()
+        except ValueError:
+            if not (interleave_defaulted and self.pool_source_interleave > 0):
+                raise
+            # The interleave tables (one count per rank and expert) do not fit the router's shared memory for
+            # this layer. The default is then no interleave. An explicit value still raises.
+            self.pool_source_interleave = 0
+            self._router_smem_workspace = self._build_router_smem_workspace()
 
         self._device_workspace = None
         self._peer_rank_ptr_mapper = None

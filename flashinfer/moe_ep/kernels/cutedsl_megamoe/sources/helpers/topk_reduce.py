@@ -615,8 +615,8 @@ class TopkReduce:
         if cutlass.const_expr(self.internode is None and topk_indices is not None):
             if cutlass.const_expr(self.num_experts is None):
                 raise ValueError("Masked combine requires a static expert count.")
-        if cutlass.const_expr(ready_flags is not None and (
-            self.persistent or self.ll_encoded or self.internode is not None or ready_target is None
+        if cutlass.const_expr((ready_flags is None) != (ready_target is None) or ready_flags is not None and (
+            self.persistent or self.ll_encoded or self.internode is not None
         )):
             raise ValueError("ready_flags / ready_target are supported on the static reduce only, together.")
         if cutlass.const_expr(self.rms_norm != (rms_weight is not None) or self.rms_norm != (rms_eps is not None)):
@@ -662,6 +662,9 @@ class TopkReduce:
         if cutlass.const_expr(shared_term is not None):
             if cutlass.const_expr(self.internode is not None):
                 raise ValueError("shared_term is not supported by the internode reduce.")
+            if cutlass.const_expr(self.rms_norm):
+                # RMSNorm normalizes the routed sum only, as the constructor states for shared_term=True.
+                raise ValueError("shared_term is not supported by a reduce built with rms_norm=True.")
             shared_term = shared_term_view(shared_term, self.hidden)
 
         if cutlass.const_expr(
