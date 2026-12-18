@@ -251,6 +251,10 @@ void QsaNativeSparsePagedAttentionRun(TensorView q, TensorView k_data, TensorVie
   // Python FFI call manager. Without it, fall back to a single split so the
   // kernel never depends on the optional allocator registration.
   int effective_splits = static_cast<int>(num_splits);
+  if (effective_splits < 1) effective_splits = 1;
+  if (effective_splits > qsa_native::kMaxSplits) {
+    effective_splits = qsa_native::kMaxSplits;
+  }
   if (effective_splits > 1 && TVMFFIEnvGetDLPackManagedTensorAllocator() == nullptr) {
     effective_splits = 1;
   }

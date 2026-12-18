@@ -1297,11 +1297,21 @@ def test_attention_invalid_inputs():
         bad["v_cache"] = torch.empty_like(bad["k_cache"])
         _call_attention(bad)
     for field in ("k_scale", "v_scale"):
-        for bad_scale in (float("nan"), float("inf"), 0.0, -1.0, True):
+        for bad_scale in (
+            float("nan"),
+            float("inf"),
+            0.0,
+            -1.0,
+            True,
+            1.0e40,
+            1.0e-46,
+        ):
             bad = dict(case)
             bad[field] = bad_scale
             with pytest.raises(ValueError, match="positive finite"):
                 _call_attention(bad)
+    with pytest.raises(ValueError, match="overlap"):
+        _call_attention(case, out=case["gate"])
 
 
 @pytest.mark.parametrize("num_splits", [1, 2])
@@ -1760,6 +1770,17 @@ def test_indexer_invalid_inputs():
                 case["logits"],
                 case["decode_query_len"],
             )
+    rows, columns = case["logits"].shape
+    shared = torch.zeros(rows * columns, dtype=torch.int32, device=_DEVICE)
+    with pytest.raises(ValueError, match="overlap"):
+        qsa_paged_mqa_logits(
+            case["q"],
+            case["k_cache"],
+            case["page_table"],
+            shared[:rows],
+            shared.view(torch.float32).view(rows, columns),
+            case["decode_query_len"],
+        )
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
@@ -2201,16 +2222,12 @@ def test_native_dispatch_stats_increment_only_on_success():
 def test_alignment_ignores_unused_singleton_strides():
     base = torch.empty(256, dtype=torch.float16)
     q = torch.as_strided(base, (1, 1, 256), (3, 13, 1))
-    sparse_mod._qsa_check_aligned(q, "q", 8, q.stride())
-    qsa_native_mod._check_aligned(q, "q", 8)
+    qsa_native_mod._check_aligned(q, "q", 8, q.stride())
     table = torch.as_strided(torch.empty(32, dtype=torch.int32), (2, 1), (4, 3))
-    sparse_mod._qsa_check_aligned(table, "block_table", 16, table.stride())
-    qsa_native_mod._check_aligned(table, "block_table", 16)
+    qsa_native_mod._check_aligned(table, "block_table", 16, table.stride())
     bad = torch.as_strided(
         torch.empty(600, dtype=torch.float16), (3, 1, 256), (17, 13, 1)
     )
-    with pytest.raises(ValueError, match="aligned"):
-        sparse_mod._qsa_check_aligned(bad, "q", 8, bad.stride())
     with pytest.raises(ValueError, match="aligned"):
         qsa_native_mod._check_aligned(bad, "q", 8)
     readonly_zero_stride = torch.as_strided(
@@ -3159,7 +3176,7 @@ def test_prefill_indexer_multiple_row_tiles():
     torch.testing.assert_close(case["logits_full"].cpu(), ref, atol=2e-4, rtol=2e-4)
 
 
-def test_prefill_indexer_underreported_max_query_len():
+def test_prefill_indexer_max_query_len_boundaries():
     case = _make_prefill_case(
         torch.float16,
         "discrete",
@@ -3168,12 +3185,13 @@ def test_prefill_indexer_underreported_max_query_len():
         logits_padding=2,
         seed=82,
     )
-    case["max_query_len"] = 1
-    out = _call_prefill(case)
-    torch.cuda.synchronize()
-    assert out is case["logits"]
     ref = _prefill_reference(case)
-    torch.testing.assert_close(case["logits_full"].cpu(), ref, atol=2e-4, rtol=2e-4)
+    for max_query_len in (1, 2**31):
+        case["max_query_len"] = max_query_len
+        out = _call_prefill(case)
+        torch.cuda.synchronize()
+        assert out is case["logits"]
+        torch.testing.assert_close(case["logits_full"].cpu(), ref, atol=2e-4, rtol=2e-4)
 
 
 def test_prefill_indexer_invalid_page_table_entries():

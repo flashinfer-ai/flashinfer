@@ -63,6 +63,8 @@ _INPUT_FORMAT_CODES = {torch.float16: 0, torch.float8_e4m3fn: 1, torch.bfloat16:
 _OUTPUT_FORMAT_CODES = {torch.float16: 0, torch.bfloat16: 1}
 _INPUT_DTYPES = tuple(_INPUT_FORMAT_CODES)
 _OUTPUT_DTYPES = tuple(_OUTPUT_FORMAT_CODES)
+_FLOAT32_MIN_SUBNORMAL = 2.0**-149
+_FLOAT32_MAX = float(torch.finfo(torch.float32).max)
 
 
 @functools.cache
@@ -147,14 +149,22 @@ def _check_int(value: Any, name: str, *, minimum: Optional[int] = None) -> int:
     return result
 
 
-def _check_scale(value: Any, name: str, op_name: str) -> float:
+def _check_scale(
+    value: Any, name: str, op_name: str, *, scale_factor: float = 1.0
+) -> float:
     message = f"{op_name} {name} must be a positive finite number"
     _check(not isinstance(value, bool), message)
     try:
         scale = float(value)
     except (TypeError, ValueError):
         raise ValueError(message) from None
-    _check(math.isfinite(scale) and scale > 0, message)
+    folded = scale * scale_factor
+    _check(
+        math.isfinite(scale)
+        and scale > 0
+        and _FLOAT32_MIN_SUBNORMAL <= folded <= _FLOAT32_MAX,
+        message,
+    )
     return scale
 
 
@@ -182,8 +192,13 @@ def _check_bf16_capability(
         )
 
 
-def _check_aligned(tensor: torch.Tensor, name: str, num_bytes: int) -> None:
-    *outer_strides, last_stride = tensor.stride()
+def _check_aligned(
+    tensor: torch.Tensor,
+    name: str,
+    num_bytes: int,
+    stride: Optional[tuple[int, ...]] = None,
+) -> None:
+    *outer_strides, last_stride = tensor.stride() if stride is None else stride
     *outer_sizes, last_size = tensor.shape
     outer = [
         stride
@@ -240,6 +255,41 @@ def _check_no_aliased_rows(tensor: torch.Tensor, name: str) -> None:
         other = min(max(quotient, 1), size_b - 1)
         if abs(target - other * stride_b) < width:
             raise ValueError(f"{name} must not have overlapping logical elements")
+
+
+def _tensor_byte_range(tensor: torch.Tensor) -> Optional[tuple[int, int]]:
+    if tensor.numel() == 0:
+        return None
+    first = tensor.data_ptr()
+    elem_size = tensor.element_size()
+    offsets = [
+        (size - 1) * stride
+        for size, stride in zip(tensor.shape, tensor.stride(), strict=True)
+        if size > 1
+    ]
+    low = min(0, min(offsets, default=0))
+    high = max(0, max(offsets, default=0))
+    return first + low * elem_size, first + (high + 1) * elem_size
+
+
+def _check_no_storage_overlap(
+    output: torch.Tensor,
+    output_name: str,
+    inputs: tuple[tuple[str, Optional[torch.Tensor]], ...],
+) -> None:
+    output_range = _tensor_byte_range(output)
+    if output_range is None:
+        return
+    start, end = output_range
+    for name, tensor in inputs:
+        if tensor is None:
+            continue
+        other_range = _tensor_byte_range(tensor)
+        if other_range is None:
+            continue
+        other_start, other_end = other_range
+        if start < other_end and other_start < end:
+            raise ValueError(f"{output_name} must not overlap {name}")
 
 
 def _format_code(
@@ -352,6 +402,15 @@ def _check_indexer_layout(
     if query_start_loc is not None:
         _check_aligned(query_start_loc, "query_start_loc", 4)
     _check_no_aliased_rows(logits, "logits")
+    inputs = [
+        ("q", q),
+        ("k_cache", k_cache),
+        ("page_table", page_table),
+        ("visible_blocks", visible_blocks),
+    ]
+    if query_start_loc is not None:
+        inputs.append(("query_start_loc", query_start_loc))
+    _check_no_storage_overlap(logits, "logits", tuple(inputs))
 
 
 def _native_num_splits(
@@ -513,7 +572,10 @@ def qsa_sparse_paged_attention(
         k_scale is not None and v_scale is not None,
         "k_scale and v_scale are required for FP8 caches",
     )
-    k_scale_value = _check_scale(k_scale, "k_scale", "qsa_sparse_paged_attention")
+    score_factor = math.log2(math.e) / math.sqrt(head_dim)
+    k_scale_value = _check_scale(
+        k_scale, "k_scale", "qsa_sparse_paged_attention", scale_factor=score_factor
+    )
     v_scale_value = _check_scale(v_scale, "v_scale", "qsa_sparse_paged_attention")
     _check(
         output_gate.shape == q.shape
@@ -555,6 +617,19 @@ def qsa_sparse_paged_attention(
         )
     )
     _check_no_aliased_rows(out, "out")
+    _check_no_storage_overlap(
+        out,
+        "out",
+        (
+            ("q", q),
+            ("k_cache", k_cache),
+            ("v_cache", v_cache),
+            ("logical_indices", logical_indices),
+            ("block_table", block_table),
+            ("token_to_req", token_to_req),
+            ("output_gate", output_gate),
+        ),
+    )
     _check_bf16_capability(
         capability,
         (q.dtype, k_cache.dtype, v_cache.dtype, output_gate.dtype),
@@ -572,7 +647,7 @@ def qsa_sparse_paged_attention(
     num_splits = _native_num_splits(
         num_rows, num_kv_heads, num_tiles, kv_format, device
     )
-    score_scale = k_scale_value * math.log2(math.e) / math.sqrt(head_dim)
+    score_scale = k_scale_value * score_factor
     output_scale = v_scale_value
     module.run(
         q,
@@ -785,7 +860,7 @@ def qsa_paged_mqa_prefill_logits(
         query_start_loc,
         visible_blocks,
         logits,
-        max_query_len,
+        min(max_query_len, num_queries),
         query_offset,
         num_queries,
         q_format,

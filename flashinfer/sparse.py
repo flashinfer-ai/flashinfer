@@ -36,6 +36,14 @@ from .decode import get_batch_decode_module
 from .prefill import _compute_page_mask_indptr, get_batch_prefill_module
 from .jit.qsa_native import qsa_native_arch_supported
 from .jit.qsa_sparse_paged import gen_qsa_sparse_paged_module
+from .qsa_native import (
+    _INPUT_DTYPES,
+    _OUTPUT_DTYPES,
+    _check,
+    _check_aligned,
+    _check_no_storage_overlap,
+    _check_scale,
+)
 from .quantization import segment_packbits
 from .utils import (
     MaskMode,
@@ -2340,61 +2348,6 @@ def _qsa_num_splits(
     return math.ceil(num_tiles / math.ceil(num_tiles / splits))
 
 
-def _qsa_check(condition: bool, message: str) -> None:
-    if not condition:
-        raise ValueError(message)
-
-
-def _qsa_check_scale(value: Any, name: str) -> float:
-    message = f"{name} must be a positive finite number"
-    _qsa_check(not isinstance(value, bool), message)
-    try:
-        scale = float(value)
-    except (TypeError, ValueError):
-        raise ValueError(message) from None
-    _qsa_check(math.isfinite(scale) and scale > 0, message)
-    return scale
-
-
-def _qsa_check_aligned(
-    tensor: torch.Tensor, name: str, num_bytes: int, stride: Tuple[int, ...]
-) -> None:
-    # The kernel moves rows in num_bytes vectors: base and every used outer stride must be
-    # aligned, i.e. num_bytes divides the gcd of the base and the outer byte strides. stride is
-    # the tensor's strides, read once by the caller. Strides of size-1 dimensions are never
-    # stepped and do not constrain alignment.
-    *outer_strides, last_stride = stride
-    *outer_sizes, last_size = tensor.shape
-    outer = [
-        s for s, n in zip(outer_strides, outer_sizes, strict=True) if n > 1 and s != 0
-    ]
-    if last_size > 1 and last_stride != 1:
-        raise ValueError(
-            f"{name} needs a contiguous last dim and {num_bytes}-byte aligned base and strides"
-        )
-    if (
-        math.gcd(
-            tensor.data_ptr(),
-            tensor.element_size() * math.gcd(*outer) if outer else 0,
-        )
-        % num_bytes
-    ):
-        raise ValueError(
-            f"{name} needs a contiguous last dim and {num_bytes}-byte aligned base and strides"
-        )
-
-
-_QSA_NATIVE_QUERY_DTYPES = (
-    torch.float16,
-    torch.bfloat16,
-    torch.float8_e4m3fn,
-)
-_QSA_NATIVE_CACHE_DTYPES = (
-    torch.float16,
-    torch.bfloat16,
-    torch.float8_e4m3fn,
-)
-_QSA_NATIVE_GATE_DTYPES = (torch.float16, torch.bfloat16)
 _QSA_DEFAULT_MAJOR_VERSIONS = (8, 9, 12)
 
 
@@ -2408,15 +2361,15 @@ def _qsa_native_formats_supported(
     output_gate: torch.Tensor,
 ) -> bool:
     if not (
-        q.dtype in _QSA_NATIVE_QUERY_DTYPES
-        and k_cache.dtype in _QSA_NATIVE_CACHE_DTYPES
-        and output_gate.dtype in _QSA_NATIVE_GATE_DTYPES
+        q.dtype in _INPUT_DTYPES
+        and k_cache.dtype in _INPUT_DTYPES
+        and output_gate.dtype in _OUTPUT_DTYPES
     ):
         return False
     low_precision = {
         dtype
         for dtype in (q.dtype, k_cache.dtype, output_gate.dtype)
-        if dtype in _QSA_NATIVE_GATE_DTYPES
+        if dtype in _OUTPUT_DTYPES
     }
     return len(low_precision) <= 1
 
@@ -2515,24 +2468,24 @@ def _qsa_sparse_paged_attention_default(
             "QSA sparse paged attention supports SM80 through SM90 and SM12x, "
             f"got SM{major}x"
         )
-    _qsa_check(q.ndim == 3 and k_cache.ndim == 4, "q must be 3D and k_cache 4D")
+    _check(q.ndim == 3 and k_cache.ndim == 4, "q must be 3D and k_cache 4D")
     num_rows, num_qo_heads, head_dim = q.shape
     num_blocks, page_size, num_kv_heads, cache_dim = k_cache.shape
-    _qsa_check(q.dtype == torch.bfloat16, "q must be bfloat16")
-    _qsa_check(head_dim == _QSA_HEAD_DIM, f"head_dim must be {_QSA_HEAD_DIM}")
-    _qsa_check(
+    _check(q.dtype == torch.bfloat16, "q must be bfloat16")
+    _check(head_dim == _QSA_HEAD_DIM, f"head_dim must be {_QSA_HEAD_DIM}")
+    _check(
         k_cache.dtype in _QSA_FORMATS,
         "k_cache must be uint8 (NVFP4), float8_e4m3fn or bfloat16",
     )
     kv_format, tile_tokens = _QSA_FORMATS[k_cache.dtype]
     nvfp4 = k_cache.dtype == torch.uint8
-    _qsa_check(
+    _check(
         cache_dim == (head_dim // 2 if nvfp4 else head_dim),
         "k_cache must hold head_dim / 2 packed bytes (uint8 is NVFP4; view an FP8 cache "
         "as float8_e4m3fn) or head_dim values",
     )
     k_stride = k_cache.stride()
-    _qsa_check(
+    _check(
         v_cache.shape == k_cache.shape
         and v_cache.dtype == k_cache.dtype
         and v_cache.stride() == k_stride,
@@ -2553,16 +2506,14 @@ def _qsa_sparse_paged_attention_default(
                 f"k_sf and v_sf must be float8_e4m3fn views of shape {sf_shape} with the same strides"
             )
     else:
-        _qsa_check(
-            k_sf is None and v_sf is None, "k_sf and v_sf are only taken with NVFP4"
-        )
-    _qsa_check(num_blocks > 0 and page_size > 0, "k_cache must not be empty")
-    _qsa_check(
+        _check(k_sf is None and v_sf is None, "k_sf and v_sf are only taken with NVFP4")
+    _check(num_blocks > 0 and page_size > 0, "k_cache must not be empty")
+    _check(
         num_qo_heads % num_kv_heads == 0
         and num_qo_heads // num_kv_heads <= _QSA_MAX_GROUP_SIZE,
         f"num_qo_heads must be a multiple of num_kv_heads, at most {_QSA_MAX_GROUP_SIZE}x",
     )
-    _qsa_check(
+    _check(
         logical_indices.ndim == 2
         and logical_indices.shape[0] == num_rows
         and logical_indices.shape[1] >= 2
@@ -2570,14 +2521,14 @@ def _qsa_sparse_paged_attention_default(
         and logical_indices.stride(1) == 1,
         "logical_indices must be int32 [rows, selection_width + 1] with a contiguous last dim",
     )
-    _qsa_check(
+    _check(
         block_table.ndim == 2
         and block_table.numel() > 0
         and block_table.dtype == torch.int32
         and block_table.stride(1) == 1,
         "block_table must be a non-empty int32 2D tensor with a contiguous last dim",
     )
-    _qsa_check(
+    _check(
         token_to_req.shape == (num_rows,)
         and token_to_req.dtype == torch.int32
         and token_to_req.is_contiguous(),
@@ -2585,12 +2536,15 @@ def _qsa_sparse_paged_attention_default(
     )
     if k_cache.dtype == torch.bfloat16:
         k_scale = v_scale = 1.0
-    _qsa_check(
+    _check(
         k_scale is not None and v_scale is not None, "k_scale and v_scale are required"
     )
-    k_scale_value = _qsa_check_scale(k_scale, "k_scale")
-    v_scale_value = _qsa_check_scale(v_scale, "v_scale")
-    _qsa_check(
+    score_factor = math.log2(math.e) / math.sqrt(head_dim)
+    k_scale_value = _check_scale(
+        k_scale, "k_scale", "qsa_sparse_paged_attention", scale_factor=score_factor
+    )
+    v_scale_value = _check_scale(v_scale, "v_scale", "qsa_sparse_paged_attention")
+    _check(
         output_gate.shape == q.shape
         and output_gate.dtype == torch.bfloat16
         and output_gate.is_contiguous(),
@@ -2598,12 +2552,12 @@ def _qsa_sparse_paged_attention_default(
     )
     if out is None:
         out = torch.empty_like(q)
-    _qsa_check(
+    _check(
         out.shape == q.shape and out.dtype == q.dtype,
         "out must match q in shape and dtype",
     )
     tensors = (q, k_cache, v_cache, k_sf, v_sf, logical_indices, block_table)
-    _qsa_check(
+    _check(
         all(
             x is None or x.device == device
             for x in (*tensors, token_to_req, output_gate, out)
@@ -2611,15 +2565,30 @@ def _qsa_sparse_paged_attention_default(
         "all tensors must be on the same device",
     )
     # v_cache and v_sf share the dtype and strides of k_cache and k_sf.
-    _qsa_check_aligned(q, "q", 8, q.stride())
-    _qsa_check_aligned(k_cache, "k_cache", 16, k_stride)
-    _qsa_check_aligned(v_cache, "v_cache", 16, k_stride)
+    _check_aligned(q, "q", 8, q.stride())
+    _check_aligned(k_cache, "k_cache", 16, k_stride)
+    _check_aligned(v_cache, "v_cache", 16, k_stride)
     if nvfp4:
         sf_stride = k_sf.stride()
-        _qsa_check_aligned(k_sf, "k_sf", 16, sf_stride)
-        _qsa_check_aligned(v_sf, "v_sf", 16, sf_stride)
-    _qsa_check_aligned(output_gate, "output_gate", 16, output_gate.stride())
-    _qsa_check_aligned(out, "out", 16, out.stride())
+        _check_aligned(k_sf, "k_sf", 16, sf_stride)
+        _check_aligned(v_sf, "v_sf", 16, sf_stride)
+    _check_aligned(output_gate, "output_gate", 16, output_gate.stride())
+    _check_aligned(out, "out", 16, out.stride())
+    _check_no_storage_overlap(
+        out,
+        "out",
+        (
+            ("q", q),
+            ("k_cache", k_cache),
+            ("v_cache", v_cache),
+            ("k_sf", k_sf),
+            ("v_sf", v_sf),
+            ("logical_indices", logical_indices),
+            ("block_table", block_table),
+            ("token_to_req", token_to_req),
+            ("output_gate", output_gate),
+        ),
+    )
     if num_rows == 0:
         return out
 
@@ -2642,7 +2611,7 @@ def _qsa_sparse_paged_attention_default(
         token_to_req,
         output_gate,
         out,
-        k_scale_value * math.log2(math.e) / math.sqrt(head_dim),
+        k_scale_value * score_factor,
         v_scale_value,
         kv_format,
         num_splits,
@@ -2780,26 +2749,26 @@ def _qsa_sparse_paged_attention_specialized(
     """
     device = q.device
     num_rows = q.shape[0]
-    _qsa_check(q.dtype == torch.bfloat16, "q must be bfloat16")
-    _qsa_check(
+    _check(q.dtype == torch.bfloat16, "q must be bfloat16")
+    _check(
         block_table.ndim == 2
         and block_table.numel() > 0
         and block_table.dtype == torch.int32
         and block_table.stride(1) == 1,
         "block_table must be a non-empty int32 2D tensor with a contiguous last dim",
     )
-    _qsa_check(k_cache.shape[0] > 0, "k_cache must not be empty")
-    _qsa_check(
+    _check(k_cache.shape[0] > 0, "k_cache must not be empty")
+    _check(
         logical_indices.shape[0] == num_rows and logical_indices.dtype == torch.int32,
         "logical_indices must be int32 [rows, selection_width + 1]",
     )
-    _qsa_check(
+    _check(
         token_to_req.shape == (num_rows,)
         and token_to_req.dtype == torch.int32
         and token_to_req.is_contiguous(),
         "token_to_req must be contiguous int32 [rows]",
     )
-    _qsa_check(
+    _check(
         output_gate.shape == q.shape
         and output_gate.dtype == torch.bfloat16
         and output_gate.is_contiguous(),
@@ -2807,11 +2776,11 @@ def _qsa_sparse_paged_attention_specialized(
     )
     if out is None:
         out = torch.empty_like(q)
-    _qsa_check(
+    _check(
         out.shape == q.shape and out.dtype == q.dtype and out.is_contiguous(),
         "out must be contiguous and match q in shape and dtype",
     )
-    _qsa_check(
+    _check(
         all(
             x.device == device
             for x in (
@@ -2938,8 +2907,8 @@ def qsa_sparse_paged_attention(
         Optional output with the shape of ``q``. BF16 for the default implementation;
         float16 or bfloat16 (bfloat16 requires compute capability 8.0+) for the native
         path on supported devices, matching ``output_gate``. When omitted, a new tensor
-        with ``output_gate``'s dtype is
-        allocated.
+        with ``output_gate``'s dtype is allocated. Must not have internally overlapping
+        elements or overlap any input tensor.
     k_scale, v_scale : float
         Positive finite global (NVFP4) or per-tensor (FP8) dequantization scales of K and V;
         required for those caches and ignored for FP16 and BF16.

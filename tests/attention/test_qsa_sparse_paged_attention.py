@@ -342,6 +342,8 @@ def test_rejects_invalid_inputs():
         {"v_scale": float("inf")},
         {"k_scale": 0.0},
         {"k_scale": True},
+        {"k_scale": 1.0e40},
+        {"out": gate},
         {"output_gate": gate.half()},
         {"k_sf": None},
         {"k_cache": k_data.view(fp8.dtype), "v_cache": v_data.view(fp8.dtype)},
