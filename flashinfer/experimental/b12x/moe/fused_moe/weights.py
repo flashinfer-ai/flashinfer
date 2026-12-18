@@ -45,8 +45,8 @@ class ScaleEncoding(str, Enum):
     PRQ2_G16 = "prq2_g16"
     PRQ2_G32 = "prq2_g32"
     PRQ2_G64 = "prq2_g64"
+    PRQ2_G256 = "prq2_g256"
     PRQ2_G128 = "prq2_g128"
-    PRQ2_G128_W2G64 = "prq2_g128_w2g64"
 
 
 class WeightPacking(str, Enum):
@@ -184,8 +184,8 @@ class PRQ2Weights:
 
     Seeds are uint8 bytes of the little-endian seed words: uint8[E,N,K/4] (P2),
     uint8[E,N,K/8] (P1) or uint8[E,N,3K/8] (P3, prq_codec.pack_p3_seeds(s).view(torch.uint8)).
-    Scales use E4M3[E,N,ceil(K/G)],
-    where PackedSource declares G. Preparation preserves signed scale values.
+    Scales use E4M3[E,N,K/G]. K must be divisible by the group size G in
+    PackedSource. Preparation preserves signed scale values.
     """
 
     w13_seeds: torch.Tensor

@@ -47,11 +47,9 @@ _PRQ2_DENSE_CODEC = BlockCodec("prq2", 256, 64, 2, 0)
 # Dense PRQ seed codecs. Seed bytes per row and K256 block: P2 (prq2) 64, P1
 # (prq1) 32, P3 (prq3) 96. One signed E4M3 scale per group of G weights; the
 # metadata (base) bytes are the scale bytes per row and K256 block (256 / G).
-# G128 is the plain family name with [K/256, N, 2] metadata. G32 and G16 are
-# "<family>_g32" / "<family>_g16" with [K/128, N, 128 / G] metadata, so that a
-# K128 tile stages at most N * K / 16 bytes (the NVFP4 SFB tile of the A4 GEMM).
+# G128 keeps the plain family name. Other groups use "<family>_g<G>".
 PRQ_FAMILIES = ("prq2", "prq1", "prq3")
-PRQ_GROUP_SIZES = (128, 32, 16)
+PRQ_GROUP_SIZES = (128, 32, 16, 64, 256)
 _PRQ_SEED_BYTES = {"prq2": 64, "prq1": 32, "prq3": 96}
 # P1 seed codebooks (b12x._lib.prq_codec.P1_CODEBOOKS). dual32 keeps the plain
 # name; the others add a suffix: "prq1_knuth64", "prq1_g32_lcg64", ...
@@ -122,22 +120,25 @@ def prq_group_size(name: str) -> int:
 
 
 def prq_scale_unit(name: str) -> tuple:
-    """(K per metadata unit, bytes per row and unit): G128 (256, 2), else (128, 128 / G)."""
+    """K per metadata unit and scale bytes per row in that unit."""
     group = prq_group_size(name)
-    return (256, 2) if group == 128 else (128, 128 // group)
+    unit_k = 256 if group >= 128 else 128
+    return unit_k, unit_k // group
 
 
 def prq_metadata_shape(name: str, n: int, k: int) -> tuple:
-    """Dense signed-scale metadata shape: [K/256, N, 2] (G128) or [K/128, N, 128/G].
+    """Dense signed-scale metadata shape: [K/unit_k, N, unit_k/G].
 
     With a K tail (K % unit != 0, K % 64 == 0) the whole units are followed by
-    one partial unit [N, ceil((K % unit) / G)]; the metadata is then the flat
-    byte vector of N * ceil(K / G) scales (no padding).
+    one partial unit [N, (K % unit) / G]; the metadata is then the flat
+    byte vector of N * (K / G) scales (no padding).
     """
     unit_k, unit_bytes = prq_scale_unit(name)
     if k % unit_k:
         group = prq_group_size(name)
-        return (n * ((k + group - 1) // group),)
+        if k % group:
+            raise ValueError(f"PRQ requires K divisible by {group}")
+        return (n * (k // group),)
     return (k // unit_k, n, unit_bytes)
 
 

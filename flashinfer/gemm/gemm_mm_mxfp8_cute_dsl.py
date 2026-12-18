@@ -25,6 +25,7 @@ from ..jit.cpp_ext import get_cuda_version
 from ..utils import (
     get_device_index,
     get_device_sm_count,
+    sm_budget_cache_key,
     supported_compute_capability,
 )
 from .gemm_mm_fp4_cute_dsl import (
@@ -139,6 +140,9 @@ def _b12x_gemm_mxfp8_runner(
 
     class B12xMxfp8GemmRunner(TunableRunner):
         """TunableRunner for b12x block-scaled MXFP8 dense GEMM on SM12x."""
+
+        def get_cache_key_extras(self, inputs: List[torch.Tensor]) -> tuple:
+            return sm_budget_cache_key()
 
         def get_valid_tactics(
             self,

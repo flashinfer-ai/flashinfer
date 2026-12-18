@@ -48,7 +48,6 @@ class SparseMlaProfile:
     reuse_kv_stages: int = 0
     paired_correction: bool = False
     single_kv_stream: bool = False
-    defer_max_update: bool = False
     uniform_offset_cache: bool = False
     kv_pipeline_stages: int = 0
     # Native FP8 2CTA split K/V: K stages within kv_pipeline_stages.
@@ -298,7 +297,6 @@ def choose_bf16_profile(rows, heads, query_length, capacity, sm_count):
             if heads > 8 or (query_length <= 8 and rows >= 4 * sm_count)
             else 5,
             single_kv_stream=True,
-            defer_max_update=True,
             scheduler="clc",
         )
     if (
@@ -357,7 +355,6 @@ def choose_bf16_profile(rows, heads, query_length, capacity, sm_count):
             reuse_kv_stages=10,
             kv_tile_size=64,
             page_pipeline_stages=2,
-            defer_max_update=True,
         )
     if (
         capacity >= 512
@@ -1163,7 +1160,6 @@ def size_profile_buffers(
             profile,
             gather_issue_warps=8,
             uniform_offset_cache=True,
-            defer_max_update=True,
         )
         if query_length <= 8 and rows >= 2 * sm_count:
             profile = replace(profile, scheduler="clc")
@@ -1199,7 +1195,6 @@ def size_profile_buffers(
             gather_issue_warps=8,
             uniform_offset_cache=True,
             scheduler="clc",
-            defer_max_update=True,
         )
     return profile
 
@@ -1239,7 +1234,7 @@ class RowPersistentProfile:
 
     min_rows: int
     max_topk: int
-    rescale_threshold_log2: float
+    softmax_rescale_threshold_log2: float
 
 
 def resolve_row_persistent_min_rows(sm_count: int, max_topk: int) -> int:
@@ -1267,16 +1262,17 @@ def select_sparse_mla_row_persistent(
     use_attention_sinks,
     return_lse,
     has_output_quant,
-    rescale_threshold,
+    softmax_rescale_threshold_log2,
     host_scales,
     native_sm107_target,
     sm_count,
 ):
     """Return the plan's row-persistent profile, or ``None`` to keep the others.
 
-    ``rescale_threshold`` is the canonical ``softmax_rescale_threshold_log2`` (``None``
-    without tuning). ``T = 0`` requests exact rescaling, which this schedule would
-    serve with an O^T correction per new row maximum, so it keeps the others.
+    ``softmax_rescale_threshold_log2`` is the canonical threshold (``0.0``
+    without tuning). ``T = 0`` requests exact rescaling, which this schedule
+    would serve with an O^T correction per new row maximum, so it keeps the
+    others.
     ``host_scales`` means host-float softmax/output scales and a unit KV scale.
     ``native_sm107_target`` means an SM107 device with an ``sm_107a`` compile target.
     """
@@ -1293,12 +1289,12 @@ def select_sparse_mla_row_persistent(
         and not return_lse
         and not has_output_quant
         and host_scales
-        and rescale_threshold is not None
-        and rescale_threshold > 0
+        and softmax_rescale_threshold_log2 is not None
+        and softmax_rescale_threshold_log2 > 0.0
         and rows >= min_rows
     ):
         return None
-    return RowPersistentProfile(min_rows, max_topk, rescale_threshold)
+    return RowPersistentProfile(min_rows, max_topk, softmax_rescale_threshold_log2)
 
 
 def select_row_persistent_launch(

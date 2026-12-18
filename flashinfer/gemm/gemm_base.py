@@ -71,6 +71,7 @@ from ..autotuner import (
     OptimizationProfile,
     TunableRunner,
     TuningConfig,
+    autotune_max_candidates,
     cake_auto_candidate_open,
     is_in_profile_measurement,
 )
@@ -124,10 +125,12 @@ from ..utils import (
     get_device_index,
     get_device_sm_count,
     get_native_fp4_dtype,
+    get_sm_budget,
     is_sm100a_supported,
     is_sm100f_supported,
     is_sm12x_supported,
     LibraryError,
+    sm_budget_cache_key,
     backend_requirement,
     supported_compute_capability,
 )
@@ -1072,6 +1075,17 @@ def _heuristic_func_mm_bf16(
     if "tinygemm" in suitable_backends and out_dtype == torch.bfloat16:
         heuristic_backends.append("tinygemm")
 
+    # On SM100/SM103 CUTLASS and TinyGEMM won no (shape, M bucket) cell of a
+    # full-search sweep against the other auto backends, so auto stops timing
+    # them; FLASHINFER_AUTOTUNE_MAX_CANDIDATES=0 keeps them.
+    if (
+        backend == "auto"
+        and get_compute_capability(a.device) in ((10, 0), (10, 3))
+        and autotune_max_candidates() is not None
+    ):
+        heuristic_backends = [
+            x for x in heuristic_backends if x not in ("cutlass", "tinygemm")
+        ]
     return heuristic_backends
 
 
@@ -1392,7 +1406,9 @@ def mm_bf16(
     else:
         backends = [backend]
 
-    bf16_gemm_sm100(a, b, bias, pdl, out, workspace_buffer, backends)
+    bf16_gemm_sm100(
+        a, b, bias, pdl, out, workspace_buffer, backends, auto=backend == "auto"
+    )
     return out
 
 
@@ -3541,7 +3557,7 @@ _TGV_DEBUG_USE_CPP: bool = False
 
 
 @functools.cache
-def _tgv_gemm_runner(dtype: torch.dtype, use_sm_100f: bool):
+def _tgv_gemm_runner(dtype: torch.dtype, use_sm_100f: bool, auto: bool = False):
     """Unified TGV runner: internally dispatches to either the CuTeDSL
     (``cute_ext``) implementation or the legacy C++ kernel based on
     ``_TGV_DEBUG_USE_CPP``. The 11 tactic ids match across both backends (see
@@ -3574,8 +3590,13 @@ def _tgv_gemm_runner(dtype: torch.dtype, use_sm_100f: bool):
             # toggle, which has its own (smaller) tactic table.
             if _TGV_DEBUG_USE_CPP and inputs[0].dim() == 2:
                 return _get_cpp_runner().get_valid_tactics(inputs, profile)
-            from .kernels.tgv_gemm_cute_ext import get_tgv_cute_ext_valid_tactics
+            from .kernels.tgv_gemm_cute_ext import (
+                get_tgv_cute_ext_auto_tactics,
+                get_tgv_cute_ext_valid_tactics,
+            )
 
+            if auto and autotune_max_candidates() is not None:
+                return get_tgv_cute_ext_auto_tactics(inputs[0].device)
             return get_tgv_cute_ext_valid_tactics(inputs[0].device)
 
         def get_cache_key_extras(self, inputs: List[torch.Tensor]) -> tuple:
@@ -4190,6 +4211,7 @@ def bf16_gemm_sm100(
     out: torch.Tensor,
     workspace_buffer: torch.Tensor,
     runner_names: List[str],
+    auto: bool = False,
 ) -> None:
     use_sm_100f = is_sm100f_supported(a.device)
 
@@ -4216,7 +4238,7 @@ def bf16_gemm_sm100(
     if "tgv" in runner_names:
         # Single TGV runner; dispatches to cute_ext or C++ internally
         # based on ``_TGV_DEBUG_USE_CPP`` (see ``_tgv_gemm_runner``).
-        runners.append(_tgv_gemm_runner(a.dtype, use_sm_100f))
+        runners.append(_tgv_gemm_runner(a.dtype, use_sm_100f, auto=auto))
     if "tinygemm" in runner_names:
         runners.append(_tinygemm_bf16_gemm_runner())
     if "cute-dsl" in runner_names:
@@ -7811,10 +7833,11 @@ def _heuristic_func_mm_fp8(
     )
 
 
-@functools.cache
 def _fp8_unit_scale(device: torch.device) -> torch.Tensor:
-    # Device-resident 1.0 for the per-tensor FP8 runners' second scale.
-    return torch.ones(1, dtype=torch.float32, device=device)
+    # Device-resident 1.0 for the per-tensor FP8 runners' second scale, from
+    # _prepare_alpha_for_launch. Callers must not write it, and call it on the
+    # stream the runners launch on.
+    return _prepare_alpha_for_launch(None, device)
 
 
 @supported_compute_capability([100, 103, 107])
@@ -8631,6 +8654,20 @@ def _sm107_low_m_split_k(
     return 1
 
 
+def _split_k_fits_sm_budget(m: int, n: int, mma_tiler_mn, split_k_slices: int) -> bool:
+    """Whether an MXFP8 split-K launch stays within :func:`flashinfer.sm_budget`.
+
+    The split-K kernel is not persistent: it launches one cluster of
+    ``split_k_slices`` blocks per output tile, so its grid cannot be capped.
+    It runs swapped (kernel M = n, kernel N = m) with one-CTA MMA tiles.
+    """
+    budget = get_sm_budget()
+    if budget is None or split_k_slices == 1:
+        return True
+    tiles = -(-n // mma_tiler_mn[0]) * -(-m // mma_tiler_mn[1])
+    return tiles * split_k_slices <= budget
+
+
 # Default per-bucket candidate count of the mm_mxfp8 cute-dsl autotune shortlist
 # (see _rank_mm_mxfp8_autotune_tactics).
 _MM_MXFP8_CUTE_DSL_DEFAULT_MAX_TACTICS = 12
@@ -8684,8 +8721,10 @@ def _cute_dsl_gemm_mxfp8_runner(
     class CuteDSLMxfp8GemmRunner(TunableRunner):
         def get_cache_key_extras(self, inputs: List[torch.Tensor]) -> tuple:
             _, _, _, _, _, out, _ = inputs
-            extras = (str(out.dtype), enable_pdl)
-            return (*extras, "low_m_only") if low_m_only else extras
+            extras: tuple = (str(out.dtype), enable_pdl)
+            if low_m_only:
+                extras = (*extras, "low_m_only")
+            return (*extras, *sm_budget_cache_key())
 
         def get_tactic_cache_key(self, inputs: List[torch.Tensor]) -> tuple:
             # The tactic budget trims get_valid_tactics() but is not part of the
@@ -8747,6 +8786,8 @@ def _cute_dsl_gemm_mxfp8_runner(
                     real_k,
                     ab_dtype,
                     split_k_slices,
+                ) and _split_k_fits_sm_budget(
+                    m, n, split_k_kernel_cls.mma_tiler_mn_for_m(m), split_k_slices
                 ):
                     valid_tactics.append(
                         (
@@ -8819,6 +8860,10 @@ def _cute_dsl_gemm_mxfp8_runner(
                     if low_m_only
                     else 1
                 )
+                if not _split_k_fits_sm_budget(
+                    m, n, split_k_kernel_cls.mma_tiler_mn_for_m(m), fallback_split
+                ):
+                    fallback_split = 1
                 fallback_tactic = (
                     split_k_kernel_cls.mma_tiler_mn_for_m(m),
                     (1, 1),
@@ -8865,6 +8910,8 @@ def _cute_dsl_gemm_mxfp8_runner(
                         split_k_slices,
                     )
                     and mma_tiler_mn == split_k_kernel_cls.mma_tiler_mn_for_m(m)
+                    # A tactic chosen explicitly can still exceed the budget.
+                    and _split_k_fits_sm_budget(m, n, mma_tiler_mn, split_k_slices)
                 )
                 if not shape_valid:
                     # Autotune cache entries are bucketed by M. A tactic selected
@@ -9047,7 +9094,7 @@ def _cute_dsl_gemm_mxfp8_sm107_runner(out_dtype: torch.dtype):
     class CuteDSLMxfp8Sm107GemmRunner(TunableRunner):
         def get_cache_key_extras(self, inputs: List[torch.Tensor]) -> tuple:
             _, _, _, _, _, out, _ = inputs
-            return (str(out.dtype),)
+            return (str(out.dtype), *sm_budget_cache_key())
 
         def get_valid_tactics(
             self,
@@ -9482,7 +9529,8 @@ def _cute_dsl_mxfp8_runners(
     from ..cute_dsl.availability import is_cute_dsl_experimental_available
 
     # Older DSLs lack cutlass.experimental; only the block-scaled runner remains.
-    if not is_cute_dsl_experimental_available():
+    # Under an SM budget too: warp split-K launches one block per output tile.
+    if not is_cute_dsl_experimental_available() or get_sm_budget() is not None:
         return [_cute_dsl_gemm_mxfp8_runner(sm_major, sm_minor, enable_pdl, out_dtype)]
     warp = _cute_dsl_warp_splitk_mxfp8_gemm_runner(enable_pdl)
     # One autotune call profiles every M bucket with these runners, so whether the
@@ -9520,7 +9568,8 @@ def _cute_dsl_mxfp8_runners_sm107(
     m, k = a.shape
     n = b.shape[1]
     warp = None
-    if is_cute_dsl_experimental_available():
+    # Warp split-K launches one block per output tile, so it cannot honour an SM budget.
+    if is_cute_dsl_experimental_available() and get_sm_budget() is None:
         warp = _cute_dsl_warp_splitk_mxfp8_gemm_runner(enable_pdl=True)
         # The runner set must not depend on M; the warp runner gates M per tactic.
         if not warp.supports_inputs(inputs, check_m=False):
@@ -11412,6 +11461,9 @@ def _cute_dsl_gemm_fp4_runner(
             - use_tma_store: None for sm100, True/False for sm103
         """
 
+        def get_cache_key_extras(self, inputs: List[torch.Tensor]) -> tuple:
+            return sm_budget_cache_key()
+
         def get_valid_tactics(
             self,
             inputs: List[torch.Tensor],
@@ -11473,6 +11525,8 @@ def _cute_dsl_gemm_fp4_runner(
                     ):
                         continue
                     for sk_tile in _SplitKKernel.mma_tilers_for_m(m):
+                        if not _split_k_fits_sm_budget(m, n, sk_tile, split_k_slices):
+                            continue
                         valid_tactics.append(
                             (
                                 sk_tile,
@@ -11700,30 +11754,31 @@ def _cute_dsl_gemm_fp4_runner(
             # decode lives.
             # trtllm_fp4_block_scale_moe, which this path does not touch.
             def untuned_tactic():
-                if sm_version == 107 and Sm107Kernel is not None:
-                    sm_count = get_device_sm_count(a.device)
-                    # Take the SM100 split-K kernel's picks: low-M, large-weight shapes
-                    # otherwise leave most SMs idle.
-                    split_k = (
-                        _select_sm100_mm_fp4_splitk_tactic(
-                            m, n, real_k, sm_count, out.is_contiguous(), sm_minor
-                        )
-                        if use_nvfp4
-                        else None
-                    )
-                    if split_k is not None and split_k[4] == _SM100_SPLITK_KERNEL_TYPE:
-                        return split_k
-                    return _select_sm107_mm_fp4_cute_dsl_tactic(
-                        m, n, real_k, sm_count, sf_vec_size
-                    )
                 sm_count = get_device_sm_count(a.device)
-                return (
+                low_m = (
                     _select_sm100_mm_fp4_splitk_tactic(
                         m, n, real_k, sm_count, out.is_contiguous(), sm_minor
                     )
                     if use_nvfp4
                     else None
-                ) or _select_sm100_mm_fp4_cute_dsl_tactic(
+                )
+                # A split-K grid cannot shrink, so drop the pick if it overflows
+                # the SM budget; the persistent kernels below honour it.
+                if (
+                    low_m is not None
+                    and low_m[4] == _SM100_SPLITK_KERNEL_TYPE
+                    and not _split_k_fits_sm_budget(m, n, low_m[0], low_m[5])
+                ):
+                    low_m = None
+                if sm_version == 107 and Sm107Kernel is not None:
+                    # Take the SM100 split-K kernel's picks: low-M, large-weight shapes
+                    # otherwise leave most SMs idle.
+                    if low_m is not None and low_m[4] == _SM100_SPLITK_KERNEL_TYPE:
+                        return low_m
+                    return _select_sm107_mm_fp4_cute_dsl_tactic(
+                        m, n, real_k, sm_count, sf_vec_size
+                    )
+                return low_m or _select_sm100_mm_fp4_cute_dsl_tactic(
                     m, n, real_k, sm_count, sf_vec_size
                 )
 
@@ -11757,6 +11812,9 @@ def _cute_dsl_gemm_fp4_runner(
                         m, real_k, cutlass.Float4E2M1FN, int(use_tma_store)
                     )
                     or not _SplitKKernel.supports_mma_tiler_for_m(mma_tiler_mn, m)
+                    or not _split_k_fits_sm_budget(
+                        m, n, mma_tiler_mn, int(use_tma_store)
+                    )
                 )
             else:
                 stale = not Sm100BlockScaledPersistentDenseGemmKernel.narrow_tile_ok(
@@ -11963,6 +12021,9 @@ def _b12x_gemm_fp4_runner(
         where kernel_type is always "sm120" and use_tma_store=None selects
         the store path from the output row alignment.
         """
+
+        def get_cache_key_extras(self, inputs: List[torch.Tensor]) -> tuple:
+            return sm_budget_cache_key()
 
         def get_valid_tactics(
             self,

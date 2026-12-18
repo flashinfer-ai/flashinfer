@@ -567,7 +567,10 @@ def test_capture_pick_is_selected_again_outside_capture(monkeypatch):
     assert layer(act, None) == "fast"
     assert timed == ["slow", "fast"]
     assert [key[3] for key in layer._winners] == [(0, 1)]
-    assert type(layer._winners[(8, 128, act.routing_input_mode, (0, 1), ())]) is tuple
+    assert (
+        type(layer._winners[(8, 128, act.routing_input_mode, (0, 1), ())])
+        is layer_module._UntunedWinner
+    )
 
     capturing[0] = True
     assert layer(act, None) == "fast" and len(timed) == 2

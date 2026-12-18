@@ -3,7 +3,7 @@
 """Workspace, descriptor construction, compilation and launch for Blackwell inference.
 
 The Blackwell frontend supplies native device checks and compiler targets.
-The private source package is imported only inside this shim; DSL imports stay lazy.
+Provider imports stay lazy and use the descriptor types from the selected package.
 """
 
 from __future__ import annotations
@@ -16,9 +16,14 @@ from typing import TYPE_CHECKING, Any, Literal, Optional, Tuple
 import torch
 
 from flashinfer.moe_ep._compat import deprecated_aliases
+from flashinfer.moe_ep.config import Sm100SharedExpertConfig
 
 from flashinfer.moe_ep.core.tuning_state import AutoTuningState
 
+from flashinfer.moe_ep.shims.cutedsl_provider import (
+    CuTeDslProviderName,
+    load_cutedsl_provider,
+)
 from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources import comm
 from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources.kernel_helpers import (
     Mxfp8BlockSize,
@@ -144,15 +149,55 @@ class BlockScaledMoeConfig:
     has_fc1_alpha: bool = dataclasses.field(default=True, kw_only=True)
     has_fc2_alpha: bool = dataclasses.field(default=True, kw_only=True)
     has_fc1_norm_const: bool = dataclasses.field(default=True, kw_only=True)
+    shared_expert: Sm100SharedExpertConfig | None = dataclasses.field(
+        default=None, kw_only=True
+    )
+    provider: CuTeDslProviderName = dataclasses.field(
+        default="cutedsl_megamoe", kw_only=True
+    )
 
     def __post_init__(self) -> None:
         """Validate dtype, geometry, epilogue and architecture-specific constraints."""
+        if self.provider not in ("cutedsl_megamoe", "cutedsl_internal"):
+            raise ValueError(f"unsupported CuTe DSL provider {self.provider!r}.")
+        if self.provider == "cutedsl_internal" and self.batch_invariant:
+            raise ValueError("cutedsl_internal does not support batch invariance.")
         if self.quant_kind not in _KIND_TABLE:
             raise ValueError(f"unsupported quant_kind {self.quant_kind!r}.")
         if self.kernel_variant not in ("inference", "genphase"):
             raise ValueError(f"unsupported kernel_variant {self.kernel_variant!r}.")
         if self.combine_dtype not in ("bf16", "nvfp4", "mxfp8"):
             raise ValueError(f"unsupported combine_dtype {self.combine_dtype!r}.")
+        if self.shared_expert is not None:
+            if not isinstance(self.shared_expert, Sm100SharedExpertConfig):
+                raise ValueError(
+                    "shared_expert must be Sm100SharedExpertConfig or None."
+                )
+            if (
+                self.provider == "cutedsl_internal"
+                and self.kernel_variant == "inference"
+            ):
+                raise ValueError(
+                    "cutedsl_internal Blackwell Standard does not support a shared "
+                    "expert. Select kernel_variant='genphase'."
+                )
+            if self.hidden % 128 or self.activation != "swiglu":
+                raise ValueError(
+                    "Shared fusion requires SwiGLU and 128-aligned hidden size."
+                )
+            if self.swiglu_alpha is not None or self.swiglu_beta is not None:
+                raise ValueError("Shared fusion requires default SwiGLU constants.")
+            if (
+                self.batch_invariant
+                or self.reduce_topk_in_kernel
+                or self.combine_dtype != "bf16"
+                or getattr(self, "use_custom_finalize", False)
+                or getattr(self, "use_persistent_finalize_kernel", False)
+                or getattr(self, "enable_fc1_activation_per_token_scale", False)
+            ):
+                raise ValueError(
+                    "Shared fusion requires ordinary separate BF16 reduction."
+                )
         if self.kernel_variant == "genphase" and self.combine_dtype != "bf16":
             raise ValueError("GenPhase requires BF16 combine.")
         if self.combine_dtype != "bf16" and self.reduce_topk_in_kernel:
@@ -318,6 +363,12 @@ class BlockScaledMoeConfig:
                         "fallback_cluster_shape_mn (mixed-CGA occupancy is "
                         "resolved from the hardware probe)."
                     )
+        if (
+            self.shared_expert is not None
+            and self.fallback_cluster_shape_mn is not None
+            and self.kernel_variant != "inference"
+        ):
+            raise ValueError("GenPhase shared fusion requires uniform clusters.")
         if self.token_padding_block % 64 != 0:
             raise ValueError("token_padding_block must be a multiple of 64.")
         if self.sf_padding_block % 128 != 0:
@@ -520,6 +571,10 @@ class BlockScaledSymmBuffer:
     fc2_alpha: torch.Tensor | None
     fc1_norm_const: torch.Tensor | None
     fc1_activation_per_token_scale: torch.Tensor | None
+    shared_x: torch.Tensor
+    shared_x_sf: torch.Tensor
+    shared_x_sf_linear: torch.Tensor
+    shared_output: torch.Tensor
 
     @staticmethod
     def _require_device() -> None:
@@ -555,6 +610,9 @@ class BlockScaledSymmBuffer:
         self._launch_weights: Optional[
             Tuple[TransformedBlockScaledWeights, TransformedBlockScaledWeights]
         ] = None
+        self._shared_weights: (
+            tuple[TransformedBlockScaledWeights, TransformedBlockScaledWeights] | None
+        ) = None
         self._staged_tokens: Optional[int] = None
         self._tuning_inputs: tuple[MoEEpTensors, bool] | None = None
         self._destroyed = False
@@ -607,6 +665,24 @@ class BlockScaledSymmBuffer:
                 else scratch
             ),
         )
+        if cfg.shared_expert is not None:
+            tokens, hidden = cfg.padded_tokens_per_rank, cfg.hidden
+            dtype, scale_dtype, vector_size, _ = _KIND_TABLE[cfg.shared_expert.kind]
+            sf_columns = hidden // vector_size
+            prepared.update(
+                shared_x=torch.empty((tokens, hidden), dtype=dtype, device=device),
+                shared_x_sf_linear=torch.empty(
+                    (tokens, sf_columns), dtype=scale_dtype, device=device
+                ),
+                shared_x_sf=torch.empty(
+                    (swizzled_flat_sf_size(tokens, sf_columns),),
+                    dtype=scale_dtype,
+                    device=device,
+                ),
+                shared_output=torch.empty(
+                    (tokens, hidden), dtype=torch.bfloat16, device=device
+                ),
+            )
         for name in ("fc1_alpha", "fc2_alpha", "fc1_norm_const"):
             prepared[name] = (
                 torch.ones(cfg.experts_per_rank, dtype=torch.float32, device=device)
@@ -839,21 +915,22 @@ class BlockScaledSymmBuffer:
         import cutlass
         from cutlass.cute.nvgpu import OperandMajorMode
 
-        from flashinfer.moe_ep.kernels.cutedsl_megamoe import (
-            BlackwellInferenceGenphaseMegaMoE,
-            BlackwellInferenceMegaMoE,
-        )
-        from flashinfer.moe_ep.kernels.cutedsl_megamoe.sources.api import (
-            ImplDesc,
-            ProblemDesc,
-        )
-        from flashinfer.moe_ep.kernels.cutedsl_megamoe.sources.quant_def import (
-            CombineFormat,
-        )
-
         from flashinfer.moe_ep.backends.mega.kernel.sm100.common.block_scaled_batch_invariant import (
             validate_block_scaled_batch_invariant,
         )
+
+        if (
+            cfg.provider == "cutedsl_internal"
+            and cfg.kernel_variant == "genphase"
+            and separate_tmp
+        ):
+            raise ValueError(
+                "cutedsl_internal Blackwell GenPhase does not support shared scratch."
+            )
+        provider = load_cutedsl_provider(cfg.provider)
+        ProblemDesc = provider.api.ProblemDesc
+        ImplDesc = provider.api.ImplDesc
+        CombineFormat = provider.quant_def.CombineFormat
 
         validate_block_scaled_batch_invariant(cfg)
         tiler = cfg.resolved_mma_tiler_mnk
@@ -938,6 +1015,19 @@ class BlockScaledSymmBuffer:
                 "topk_index_dtype": cutlass.Int32,
                 "max_tokens_per_rank": cfg.padded_tokens_per_rank,
                 "apply_topk_at_fc1": cfg.apply_routing_weights_before_fc2,
+                **(
+                    {
+                        "shared_expert": True,
+                        "shared_quant_kind": cfg.shared_expert.kind,
+                        "shared_hidden_size": cfg.hidden,
+                        "shared_intermediate_gateup_size": 2
+                        * cfg.shared_expert.intermediate_size,
+                        "shared_output_size": cfg.hidden,
+                        "reduce_shared_output": True,
+                    }
+                    if cfg.shared_expert is not None
+                    else {}
+                ),
             }
         )
         impl_fields = {
@@ -958,6 +1048,11 @@ class BlockScaledSymmBuffer:
             "token_back_mode": cfg.token_back_mode,
             "reduce_topk_in_kernel": cfg.reduce_topk_in_kernel,
         }
+        if cfg.shared_expert is not None:
+            for name in ("l2_position", "work_id_mode", "fc1_swizzle"):
+                value = getattr(cfg.shared_expert, name)
+                if value is not None:
+                    impl_fields[f"shared_{name}"] = value
         if cfg.fc2_tma_stages is not None:
             impl_fields["fc2_tma_stages"] = cfg.fc2_tma_stages
         elif cfg.kernel_variant == "genphase":
@@ -990,14 +1085,10 @@ class BlockScaledSymmBuffer:
             )
         impl_desc = ImplDesc(impl_fields)
         if cfg.kernel_variant == "genphase":
-            return (
-                BlackwellInferenceGenphaseMegaMoE(
-                    problem_desc, impl_desc, separate_tmp_buffer=True
-                )
-                if separate_tmp
-                else BlackwellInferenceGenphaseMegaMoE(problem_desc, impl_desc)
-            )
-        return BlackwellInferenceMegaMoE(problem_desc, impl_desc)
+            kernel = provider.kernels.BlackwellInferenceGenphaseMegaMoE
+            options = {"separate_tmp_buffer": True} if separate_tmp else {}
+            return kernel(problem_desc, impl_desc, **options)
+        return provider.kernels.BlackwellInferenceMegaMoE(problem_desc, impl_desc)
 
     def note_staged_tokens(self, num_tokens: int) -> None:
         self._staged_tokens = int(num_tokens)
@@ -1005,17 +1096,63 @@ class BlockScaledSymmBuffer:
     def staged_tokens(self) -> Optional[int]:
         return self._staged_tokens
 
-    def _peer_mapper(self):
-        from flashinfer.moe_ep.kernels.cutedsl_megamoe.sources.communication.nvlink_domain.symmetric_buffer import (
-            SymmetricBufferHost,
-        )
+    @property
+    def _bounds_shared_rows(self) -> bool:
+        return getattr(self.kernel, "supports_shared_execution_rows", False)
 
-        return SymmetricBufferHost(
+    def shared_staging_rows(self, num_tokens: int) -> int:
+        """Leading rows of the shared input buffers that a launch on ``num_tokens`` rows reads.
+
+        A kernel that takes the live row count runs whole token tiles up to that
+        count. Rounding to the widest token tile of any launch keeps the staged
+        extent valid when tuning replaces the kernel after the inputs are staged.
+        """
+        capacity = self.shared_x.shape[0]
+        if not self._bounds_shared_rows:
+            return capacity
+        tile_rows = max(256, self.config.resolved_mma_tiler_mnk[1])
+        return min(capacity, -(-int(num_tokens) // tile_rows) * tile_rows)
+
+    def _peer_mapper(self):
+        provider = load_cutedsl_provider(self.config.provider)
+        return provider.symmetric_buffer.SymmetricBufferHost(
             base_address=self._symmetric_base,
             offsets=tuple(self._peer_offsets),
             rank=self.config.rank,
             max_ranks=self.config.world_size,
         )
+
+    def bind_shared_weights(self, weights) -> None:
+        """Bind the prepared replicated FC1 and FC2 weights for this launch."""
+        if weights is not self._shared_weights:
+            validate_shared_weights(weights, self.config, self.device)
+            self._shared_weights = weights
+        elif weights is None and self.config.shared_expert is not None:
+            raise ValueError(
+                "shared fusion requires prepared shared FC1 and FC2 weights"
+            )
+
+    def _shared_runtime_kwargs(self) -> dict:
+        if self.config.shared_expert is None:
+            return {}
+        if self._shared_weights is None:
+            raise ValueError("bind shared weights before preparing shared fusion")
+        fc1, fc2 = self._shared_weights
+        operands = dict(
+            shared_activation=_to_cute(self.shared_x),
+            shared_activation_sf=_to_cute(self.shared_x_sf),
+            shared_fc1_weight=_to_cute(fc1[0]),
+            shared_fc1_weight_sf=_to_cute(fc1[1]),
+            shared_fc2_weight=_to_cute(fc2[0]),
+            shared_fc2_weight_sf=_to_cute(fc2[1]),
+            shared_output=_to_cute(self.shared_output, assumed_align=32),
+        )
+        if self._bounds_shared_rows:
+            from cutlass import Int32
+
+            # Replaced with the staged row count at every launch.
+            operands["shared_execution_rows"] = Int32(self.config.max_tokens_per_rank)
+        return operands
 
     def _runtime_kwargs(
         self,
@@ -1023,6 +1160,12 @@ class BlockScaledSymmBuffer:
         transformed_l2: TransformedBlockScaledWeights,
     ) -> dict:
         stream = torch.cuda.current_stream()
+        output_alignment = (
+            32
+            if self.config.provider == "cutedsl_internal"
+            and self.config.kernel_variant == "genphase"
+            else 16
+        )
         return {
             "activation": _to_cute(self.x),
             "activation_sf": _to_cute(self.x_sf),
@@ -1032,7 +1175,9 @@ class BlockScaledSymmBuffer:
             "fc1_weight_sf": _to_cute(transformed_l1[1]),
             "fc2_weight": _to_cute(transformed_l2[0]),
             "fc2_weight_sf": _to_cute(transformed_l2[1]),
-            "output_activation": _to_cute(self.output_activation),
+            "output_activation": _to_cute(
+                self.output_activation, assumed_align=output_alignment
+            ),
             "local_workspace": _to_cute_ptr(self.local_workspace),
             "shared_workspace": _to_cute_ptr(self.shared_workspace),
             "peer_rank_ptr_mapper_host": self._peer_mapper(),
@@ -1047,6 +1192,7 @@ class BlockScaledSymmBuffer:
                 for name in ("fc1_alpha", "fc2_alpha", "fc1_norm_const")
                 if self.config.quant_kind == "nvfp4"
             },
+            **self._shared_runtime_kwargs(),
         }
 
     def prepare(
@@ -1067,7 +1213,7 @@ class BlockScaledSymmBuffer:
                 "block-scaled workspace must launch on the CUDA device that owns it."
             )
         self._validate_batch_invariant_scalars()
-        key = (
+        key: tuple[Any, ...] = (
             self.batch_invariant_fingerprint,
             transformed_l1[0].data_ptr(),
             transformed_l1[1].data_ptr(),
@@ -1075,6 +1221,8 @@ class BlockScaledSymmBuffer:
             transformed_l2[1].data_ptr(),
             torch.cuda.current_stream().cuda_stream,
         )
+        if self._shared_weights is not None:
+            key += tuple(t.data_ptr() for leg in self._shared_weights for t in leg)
         if self._compiled is None or self._launch_key != key:
             if self._compiled is None:
                 comm.ensure_not_capturing("block-scaled mega kernel compile")
@@ -1093,6 +1241,14 @@ class BlockScaledSymmBuffer:
         if torch.cuda.is_current_stream_capturing():
             self._tuning_state.graph_captured = True
         self.prepare(transformed_l1, transformed_l2)
+        if "shared_execution_rows" in self._launch_kwargs:
+            from cutlass import Int32
+
+            # The shared FFN runs on the staged rows only; the buffers keep the workspace capacity.
+            rows = self._staged_tokens
+            if rows is None:
+                rows = self.config.max_tokens_per_rank
+            self._launch_kwargs["shared_execution_rows"] = Int32(rows)
         if self.config.batch_invariant and getattr(
             self.config, "use_custom_finalize", False
         ):
@@ -1101,7 +1257,13 @@ class BlockScaledSymmBuffer:
         if self.config.reduce_topk_in_kernel:
             # red.add accumulation base: zero the output every launch.
             self.output_activation.zero_()
-        elif not getattr(self.kernel, "masks_invalid_combine_slots", False):
+        elif not (
+            getattr(self.kernel, "masks_invalid_combine_slots", False)
+            or (
+                self.config.provider == "cutedsl_internal"
+                and self.config.kernel_variant == "genphase"
+            )
+        ):
             # Invalid routes do not write a combine slot. Clear those slots on
             # every launch so a masked route cannot reuse an earlier result.
             invalid = (self.topk_idx < 0) | (
@@ -1207,6 +1369,7 @@ class BlockScaledSymmBuffer:
         self._compiled = None
         self._launch_kwargs = None
         self._launch_weights = None
+        self._shared_weights = None
         self._pre_reduced_activation = None
         self._pre_reduced_activation_sf = None
         for name in ("x", "x_sf", "topk_weights", "shared_workspace"):
@@ -1219,6 +1382,8 @@ class BlockScaledSymmBuffer:
         self.tmp_workspace = None
         self.topk_idx = None
         self.fc1_alpha = self.fc2_alpha = self.fc1_norm_const = None
+        for name in ("shared_x", "shared_x_sf", "shared_x_sf_linear", "shared_output"):
+            setattr(self, name, None)
         self._destroyed = True
 
 
@@ -1247,6 +1412,8 @@ def _validate_weight_leg(
     expected_sf_numel: int,
     cfg: BlockScaledMoeConfig,
     device: torch.device,
+    *,
+    quant_kind: BlockScaledQuantKind | None = None,
 ) -> None:
     if (
         not isinstance(leg, tuple)
@@ -1265,12 +1432,13 @@ def _validate_weight_leg(
             f"{name} scale numel {scale.numel()} != expected "
             f"{expected_sf_numel * expected_weight_shape[0]}."
         )
-    if (
-        weight.dtype != cfg.torch_weight_data_dtype
-        or scale.dtype != cfg.torch_act_sf_dtype
-    ):
+    if quant_kind is None:
+        weight_dtype, scale_dtype = cfg.torch_weight_data_dtype, cfg.torch_act_sf_dtype
+    else:
+        weight_dtype, scale_dtype, _, _ = _KIND_TABLE[quant_kind]
+    if weight.dtype != weight_dtype or scale.dtype != scale_dtype:
         raise ValueError(
-            f"{name} requires {cfg.torch_weight_data_dtype} weights and {cfg.torch_act_sf_dtype} scales."
+            f"{name} requires {weight_dtype} weights and {scale_dtype} scales."
         )
     if not weight.permute(0, 2, 1).is_contiguous() or not scale.is_contiguous():
         raise ValueError(
@@ -1278,6 +1446,31 @@ def _validate_weight_leg(
         )
     if any(t.device != device or t.data_ptr() % 16 for t in leg):
         raise ValueError(f"{name} must be on {device} with 16-byte aligned storage.")
+
+
+def validate_shared_weights(transformed, config, device: torch.device) -> None:
+    """Check the replicated expert's native MXFP8 weight and scale layouts."""
+    shared = config.shared_expert
+    if shared is None:
+        if transformed is not None:
+            raise ValueError("shared weights require shared_expert configuration")
+        return
+    if not isinstance(transformed, tuple) or len(transformed) != 2:
+        raise ValueError("shared fusion requires prepared shared FC1 and FC2 weights")
+    hidden, intermediate = config.hidden, shared.intermediate_size
+    for name, leg, rows, reduction in (
+        ("shared_fc1", transformed[0], 2 * intermediate, hidden),
+        ("shared_fc2", transformed[1], hidden, intermediate),
+    ):
+        _validate_weight_leg(
+            name,
+            leg,
+            (1, reduction, rows),
+            swizzled_flat_sf_size(rows, reduction // Mxfp8BlockSize),
+            config,
+            device,
+            quant_kind=shared.kind,
+        )
 
 
 def block_scaled_mega_moe(
@@ -1379,4 +1572,5 @@ __all__ = [
     "TransformedBlockScaledWeights",
     "block_scaled_mega_launch_thunk",
     "block_scaled_mega_moe",
+    "validate_shared_weights",
 ]
