@@ -1324,7 +1324,8 @@ def test_mm_mxfp8_cute_dsl_clc_scheduler_matches_static(monkeypatch, m):
     cc = get_compute_capability(torch.device("cuda"))
     if cc not in ((10, 0), (10, 3)):
         pytest.skip("the CLC scheduler is part of the SM100/SM103 runner")
-    monkeypatch.delenv("FLASHINFER_MM_MXFP8_CUTE_DSL_MAX_TACTICS", raising=False)
+    # 0 = full tactic search; unset means the default shortlist.
+    monkeypatch.setenv("FLASHINFER_MM_MXFP8_CUTE_DSL_MAX_TACTICS", "0")
     monkeypatch.setattr(gemm_base, "_CUTE_DSL_MM_MXFP8_KERNEL_CACHE", {})
     n, k = 3072, 1024
     input = torch.randn([m, k], device="cuda", dtype=torch.bfloat16)
