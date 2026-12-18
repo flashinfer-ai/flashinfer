@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Fail fast when an AOT spec's explicit nvcc targets break a provider wheel.
+"""Fail fast when an AOT spec's explicit nvcc targets break a provider wheel,
+or when the provider lacks a module a serving path loads.
 
 Release and nightly builds inspect each built provider wheel with ``cuobjdump``
 and reject modules that carry SASS for another architecture or any PTX. This
@@ -8,7 +9,9 @@ compiled: it generates the specs for one provider architecture exactly as the
 provider build does, then checks the ``-gencode`` flags each spec names. Specs
 without explicit gencodes use the compilation context's targets, which are
 already limited to ``FLASHINFER_CUDA_ARCH_LIST``, so only explicit flags can
-cause a mismatch.
+cause a mismatch. It then checks the spec names against
+``provider_served_modules.py``: the modules serving paths load on this
+architecture, and the variants public model configs need.
 
 Needs torch and a CUDA toolkit (spec generation queries ``nvcc``), not a GPU.
 Run one provider per process: the target list is fixed when ``flashinfer`` is
@@ -73,6 +76,10 @@ def main() -> int:
         "_flashinfer_jit_cuda_architecture",
         REPO_ROOT / "flashinfer" / "jit" / "_cuda_architecture.py",
     )
+    served = _load_module(
+        "_flashinfer_provider_served_modules",
+        REPO_ROOT / "scripts" / "infra" / "provider_served_modules.py",
+    )
     from flashinfer import aot
 
     with tempfile.TemporaryDirectory(prefix="flashinfer-spec-lint-") as build_dir:
@@ -90,6 +97,9 @@ def main() -> int:
         f"Provider {provider_tag}: {len(specs)} specs, {checked} with explicit "
         f"-gencode targets checked"
     )
+    coverage = served.coverage_problems(provider_tag, [spec.name for spec in specs])
+    for issue in coverage:
+        print(f"ERROR: {issue}")
     if problems:
         print(f"ERROR: {len(problems)} spec(s) break the {provider_tag} provider rule:")
         print("\n".join(problems))
@@ -99,7 +109,7 @@ def main() -> int:
             "(see gen_ulysses_lowp_module in flashinfer/jit/comm.py)."
         )
         return 1
-    return 0
+    return 1 if coverage else 0
 
 
 if __name__ == "__main__":

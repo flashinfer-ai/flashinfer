@@ -76,6 +76,51 @@ def test_mm_mxfp8_cute_dsl(fake_sm103, n, k):
     assert max(per.values()) <= K, per
 
 
+@pytest.fixture
+def fake_sm100(monkeypatch):
+    """A 148-SM SM100 part for the dense BF16 kernel tactic lists."""
+    from flashinfer.gemm.kernels import dense_bf16_gemm_sm100_splitk as splitk
+
+    props = types.SimpleNamespace(
+        multi_processor_count=148,
+        major=10,
+        minor=0,
+        name="fake-sm100",
+        shared_memory_per_block_optin=232448,
+        total_memory=180 << 30,
+        L2_cache_size=128 << 20,
+    )
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda *a, **k: props)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (10, 0))
+    monkeypatch.setattr(torch.cuda, "device", lambda *a, **k: contextlib.nullcontext())
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        splitk, "_max_active_clusters", lambda device, split_k: 148 // split_k
+    )
+
+
+# Llama-3.1-70B TP8 qkv / o / gate_up per-rank linears (public HF config).
+@full_search("cute-dsl BF16 direct + warp split-K + cluster split-K lists, unranked")
+@pytest.mark.parametrize("n,k", [(1280, 8192), (8192, 1024), (7168, 8192)])
+def test_mm_bf16_cute_dsl(fake_sm100, n, k):
+    from flashinfer.gemm.gemm_base import _CUTE_DSL_BF16_MAX_M
+    from flashinfer.gemm.kernels import dense_bf16_gemm_direct as direct
+    from flashinfer.gemm.kernels import dense_bf16_gemm_sm100_splitk as splitk
+    from flashinfer.gemm.kernels import dense_bf16_gemm_warp_splitk as warp
+
+    def count(m):
+        total = len(warp.autotune_tactics(m, n, k) or ())
+        if direct.is_direct_bf16_gemm_candidate_sm100(m, n):
+            total += len(direct.autotune_tactics(m, n, k))
+        with contextlib.suppress(ValueError):
+            total += len(splitk.autotune_tactics(m, n, k))
+        return total
+
+    buckets = get_hybrid_num_tokens_buckets(8192)
+    per = {m: count(m) for m in buckets if m <= _CUTE_DSL_BF16_MAX_M}
+    assert max(per.values()) <= K, per
+
+
 # (heads_per_group, num_heads) of public Mamba2-style configs.
 @full_search("checkpointing_ssu tactic heuristic pending")
 @pytest.mark.parametrize("heads_per_group,num_heads", [(8, 128), (64, 64)])
