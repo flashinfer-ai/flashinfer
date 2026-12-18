@@ -1,5 +1,5 @@
-"""mm_fp4 CuTe-DSL SM100 kernels take the occupancy at launch, so their
-precompile and jit-cache export need no GPU and serve every SKU."""
+"""mm_fp4 CuTe-DSL kernels take the occupancy at launch, so their precompile
+and jit-cache export need no GPU and serve every SKU."""
 
 import contextlib
 
@@ -16,6 +16,8 @@ pytestmark = pytest.mark.cpu_only
 PERSISTENT = ((128, 128), (1, 1), False, False, "sm100", None)
 DEEP_K = ((128, 16), (1, 1), True, False, "sm100", 8)
 SPLITK = ((128, 8), (1, 1), True, False, fp4._SM100_SPLITK_KERNEL_TYPE, 4)
+SM103 = ((128, 128), (1, 1), False, False, "sm103", True)
+SM107 = ((128, 128), (1, 1), False, False, "sm107", (128, 128, 128, 256, 0))
 
 
 @pytest.fixture
@@ -78,12 +80,29 @@ def test_compile_fn_takes_occupancy_at_launch(monkeypatch, tactic):
     assert isinstance(kernel, Sm100BlockScaledSplitKGemmKernel) == (tactic is SPLITK)
 
 
+@pytest.mark.parametrize("tactic", [SM103, SM107])
+def test_kernel_factory_builds_sm103_and_sm107_kernels(tactic):
+    if tactic is SM107:
+        pytest.importorskip("cutlass.utils.rubin_helpers")
+        from flashinfer.gemm.kernels.dense_blockscaled_gemm_sm107 import (
+            Sm107BlockScaledPersistentDenseGemmKernel as Kernel,
+        )
+    else:
+        from flashinfer.gemm.kernels.dense_blockscaled_gemm_sm103 import (
+            Sm103BlockScaledPersistentDenseGemmKernel as Kernel,
+        )
+    key = fp4._mm_fp4_cache_key(16, tactic, True, torch.bfloat16)
+    assert isinstance(fp4.make_mm_fp4_kernel(key), Kernel)
+    # The prefetch distance tuple renders into a symbol-safe name.
+    assert fp4._blockscaled_kernel_disk_name(key, 1, None).endswith("_macdyn")
+
+
 def test_kernel_factory_rejects_other_kernel_types():
     key = fp4._mm_fp4_cache_key(
-        16, (*PERSISTENT[:4], "sm103", True), True, torch.bfloat16
+        16, (*PERSISTENT[:4], "sm90", None), True, torch.bfloat16
     )
-    with pytest.raises(ValueError, match="not an SM100"):
-        fp4.make_mm_fp4_sm100_kernel(key)
+    with pytest.raises(ValueError, match="not an mm_fp4 kernel type"):
+        fp4.make_mm_fp4_kernel(key)
 
 
 def test_source_fingerprint_covers_splitk_kernel():
@@ -93,3 +112,11 @@ def test_source_fingerprint_covers_splitk_kernel():
         dense_blockscaled_gemm_sm100_splitk.__file__
         in fp4._blockscaled_gemm_cache_key_files()
     )
+
+
+def test_source_fingerprint_covers_sm107_kernel():
+    import os
+
+    files = fp4._blockscaled_gemm_cache_key_files()
+    sm107 = [f for f in files if f.endswith("dense_blockscaled_gemm_sm107.py")]
+    assert len(sm107) == 1 and os.path.isfile(sm107[0])
