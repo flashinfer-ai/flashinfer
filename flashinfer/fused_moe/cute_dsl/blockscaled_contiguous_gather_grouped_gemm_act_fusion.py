@@ -627,7 +627,7 @@ def blockscaled_contiguous_gather_grouped_gemm_act_fusion(
             shape (1,) read by the kernel at runtime. ClampedRelu2 computes
             ``relu(L * tanh(x / L)) ** 2`` on the alpha-scaled FC1 output
             ``x``. Required with ClampedRelu2 and rejected for every other
-            activation. Not supported on SM107.
+            activation. Supported on SM100/SM103 and, with W4A4, on SM107.
         routing_weights: Optional float32 weight per route, shape
             (seq_len * topk,), indexed like ``token_id_mapping``. When given,
             the epilogue rounds the FC1 output, the ClampedRelu2 result, its
