@@ -442,11 +442,22 @@ def test_firefly_skipped_routes_and_expert_parallelism(fused, per_token):
 
 
 @pytest.mark.parametrize("per_token", PER_TOKEN)
-def test_firefly_cuda_graph_replay(per_token):
+@pytest.mark.parametrize(
+    "hidden,inter,ms",
+    [
+        pytest.param(1024, 512, (2, 48), id="per-token-mid-and-grouped"),
+        # Both GEMMs refill exactly one slot after their prologues.
+        pytest.param(1536, 1280, (1,), id="direct-one-refill"),
+        # 16 K tiles in gate/up and 12 in down. Both stage rings wrap more
+        # than once, and their last tiles use different slots.
+        pytest.param(4096, 3072, (1,), id="direct-stage-reuse"),
+    ],
+)
+def test_firefly_cuda_graph_replay(per_token, hidden, inter, ms):
     """A graph captured after the first call replays new inputs correctly."""
-    num_experts, top_k, hidden, inter, act = 16, 4, 1024, 512, SwiGLU()
+    num_experts, top_k, act = 16, 4, SwiGLU()
     g, pack, w1, w2 = _setup(num_experts, top_k, hidden, inter, act)
-    for m in (2, 48):
+    for m in ms:
         layer = _layer(num_experts, top_k, inter, act, m, per_token=per_token)
         x_deq, q, sf, gs, ids, wts = _inputs(
             g, m, hidden, num_experts, top_k, per_token=per_token
@@ -459,6 +470,9 @@ def test_firefly_cuda_graph_replay(per_token):
             per_token_scale=gs,
         )
         layer(act_pack, pack)  # plans and compiles outside the capture
+        if m <= 4:
+            plan = layer.runners[0]._moes[hidden].plan(m, wts.dtype)
+            assert plan.sched.direct
         torch.cuda.synchronize()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
