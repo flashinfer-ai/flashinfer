@@ -9,9 +9,9 @@ point and the file to edit.
 The static tests use only the standard library. They load the wiring module by
 file path and read the snapshot and the shims with ``ast``. The copy job runs
 this file by path (``python tests/cpu/moe_ep/test_cutedsl_internal_wiring.py``)
-where neither pytest nor PyTorch is installed and reads the ``WIRING-RESULT``
-line it prints. The registry and tuning-revision tests import FlashInfer and
-are skipped where PyTorch is missing.
+with an interpreter that may have neither pytest nor PyTorch and reads the
+``WIRING-RESULT`` line it prints. The registry and tuning-revision tests import
+FlashInfer and are skipped where PyTorch is missing.
 """
 
 import ast
@@ -553,16 +553,34 @@ def test_tuning_revisions_carry_the_snapshot_digest():
     assert revision not in knob_cache.BACKEND_REVISION
 
 
-def _main():
-    """Run the tests without pytest and print one machine-readable result line."""
-    # The script's directory holds other tests; FlashInfer is imported from the checkout.
-    sys.path[0] = str(ROOT)
+def test_runner_records_a_skip_raised_by_pytest():
+    # Run by path where pytest is installed and PyTorch is not, a test skips
+    # through pytest. The runner has to count that as a skip.
+    if pytest is None:
+        raise _Skipped("pytest is not installed")
+
+    def skipping():
+        pytest.skip("reason")
+
+    def failing():
+        _report([_problem("EntryPoint", WIRING, "message")])
+
+    tests = [("failing", failing), ("passing", lambda: None), ("skipping", skipping)]
+    try:
+        passed, skipped, failed = _run(tests)
+    except pytest.skip.Exception:
+        # Left to propagate, the skip would mark this test as skipped.
+        raise AssertionError("the runner let a pytest skip end the run") from None
+    assert passed == ["passing"]
+    assert skipped == {"skipping": "reason"}
+    assert failed == {"failing": [_problem("EntryPoint", WIRING, "message")]}
+
+
+def _run(tests):
+    """Call each test and sort the names into passed, skipped and failed."""
+    # pytest.skip raises pytest's own exception, which is not an Exception subclass.
+    skips = (_Skipped,) if pytest is None else (_Skipped, pytest.skip.Exception)
     passed, skipped, failed = [], {}, {}
-    tests = sorted(
-        (name, test)
-        for name, test in globals().items()
-        if name.startswith("test_") and callable(test)
-    )
     for name, test in tests:
         try:
             if "tmp_path" in inspect.signature(test).parameters:
@@ -570,7 +588,7 @@ def _main():
                     test(Path(directory))
             else:
                 test()
-        except _Skipped as reason:
+        except skips as reason:
             skipped[name] = str(reason)
         except WiringProblems as error:
             failed[name] = error.problems
@@ -578,6 +596,20 @@ def _main():
             failed[name] = [_problem(None, None, f"{type(error).__name__}: {error}")]
         else:
             passed.append(name)
+    return passed, skipped, failed
+
+
+def _main():
+    """Run the tests without pytest and print one machine-readable result line."""
+    # The script's directory holds other tests; FlashInfer is imported from the checkout.
+    sys.path[0] = str(ROOT)
+    passed, skipped, failed = _run(
+        sorted(
+            (name, test)
+            for name, test in globals().items()
+            if name.startswith("test_") and callable(test)
+        )
+    )
     for name, problems in failed.items():
         print("FAILED", name)
         for problem in problems:
