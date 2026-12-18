@@ -79,6 +79,7 @@ def tuning_contract(cfg, execution):
     from flashinfer.autotuner.autotuner import _collect_metadata
 
     config = dataclasses.asdict(cfg)
+    provider = config.pop("provider", "cutedsl_megamoe")
     if cfg.shared_expert is None:
         config.pop("shared_expert", None)
     if not cfg.combine_dedup:
@@ -102,7 +103,7 @@ def tuning_contract(cfg, execution):
         props = torch.cuda.get_device_properties(torch.cuda.current_device())
         device = [props.name, props.major, props.minor, props.multi_processor_count]
     return {
-        "backend_revision": knob_cache.BACKEND_REVISION,
+        "backend_revision": knob_cache.backend_revision(provider),
         "environment": _collect_metadata(),
         "config": config,
         "device": device,
@@ -142,6 +143,7 @@ class RubinTuningProtocol:
         self.candidates = (
             sm107_candidates(
                 self.cfg.quant_kind,
+                provider=self.cfg.provider,
                 kernel_variant=self.cfg.kernel_variant,
                 batch_invariant=getattr(self.cfg, "batch_invariant", False),
                 combine_dedup=self.cfg.combine_dedup,
@@ -175,6 +177,7 @@ class RubinTuningProtocol:
         cfg = self.cfg
         return dict(
             dtype=cfg.quant_kind,
+            provider=cfg.provider,
             kernel_variant=cfg.kernel_variant,
             combine_dtype=cfg.combine_dtype,
             world_size=cfg.world_size,
