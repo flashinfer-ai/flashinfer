@@ -14,6 +14,7 @@ from ......config import BootstrapConfig, FleetParams
 from ......core.kernel.base import MegaKernelBackend
 from ......core.kernel.registry import register_mega_kernel
 from ......core.runtime import sm107_block_scaled_runtime_requirements
+from ......shims.cutedsl_provider import provider_from_kernel_name
 from ......core.validation.common import (
     MoEEpConfigError,
     validate_mega_arch_sm107,
@@ -205,6 +206,7 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
         from ...sm100.common.nvfp4_batch_invariant import NVFP4_BATCH_INVARIANT_VERSION
 
         return dict(
+            provider=provider_from_kernel_name(k.kernel_name),
             dtype="nvfp4",
             world_size=self.ep_world_size,
             hidden=fleet_params.token_hidden_size,
@@ -262,6 +264,12 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
     def _knob_overrides(self, fleet_params: FleetParams) -> dict:
         """Resolve the launch controls that override the configured fields."""
         k = self._kernel_config
+        if (
+            k.kernel_variant == "genphase"
+            and provider_from_kernel_name(k.kernel_name) == "cutedsl_internal"
+        ):
+            # The internal GenPhase provider fills unset controls from its own defaults.
+            return self._configured_knobs(fleet_params)
         manual_defaults = {
             name: value
             for name, value in _MANUAL_LAUNCH_DEFAULTS.items()
@@ -345,6 +353,7 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
                 quant_kind="nvfp4",
                 kernel_variant=k.kernel_variant,
                 combine_dtype=k.combine_dtype,
+                provider=provider_from_kernel_name(k.kernel_name),
             )
             if k.combine_dedup:
                 selected.update(
@@ -576,7 +585,7 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
         k = self._kernel_config
         fp = fleet_params
         return (
-            "sm107_nvfp4_nvfp4_bf16_cutedsl",
+            self.kernel_name(),
             k.batch_invariant,
             self.batch_invariant_fingerprint(fleet_params),
             torch.cuda.current_device(),
