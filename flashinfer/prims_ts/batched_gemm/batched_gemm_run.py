@@ -2914,8 +2914,13 @@ def reference_check(
         output_guard_value = torch.tensor(
             123.0, dtype=plain_output_dtype, device=device
         )
+        # Only swapAB takes a row pitch; the guard follows the pitched extent.
+        # The stride sentinel equals the guard value, so one fill covers both.
+        c_extent = (
+            c_storage_elems if cfg.is_swap_ab else logical_output_m * logical_output_n
+        )
         c_storage = torch.full(
-            (logical_output_m * logical_output_n + output_guard_elements,),
+            (c_extent + output_guard_elements,),
             output_guard_value,
             dtype=plain_output_dtype,
             device=device,
@@ -2923,18 +2928,19 @@ def reference_check(
         if cfg.is_swap_ab:
             # Generated transOut kernels store C in M-major physical order.
             # Keep a logical [output_M, output_N] view while matching that layout.
-            c_torch = torch.as_strided(
-                c_storage[: logical_output_m * logical_output_n],
-                (logical_output_m, logical_output_n),
-                (1, logical_output_m),
+            c_torch = _partition_view(
+                c_storage[c_partition_offset:],
+                logical_output_m,
+                logical_output_n,
+                c_pitch,
             )
         else:
-            c_torch = c_storage[: logical_output_m * logical_output_n].view(
+            c_torch = c_storage[:c_extent].view(
                 logical_output_m,
                 logical_output_n,
             )
         c_torch.fill_(_C_UNWRITTEN_POISON_F)
-        c_guard = c_storage[logical_output_m * logical_output_n :]
+        c_guard = c_storage[c_extent:]
         sf_c_torch = torch.zeros((1,), dtype=torch.uint8, device=device)
     else:
         output_guard_value = None
