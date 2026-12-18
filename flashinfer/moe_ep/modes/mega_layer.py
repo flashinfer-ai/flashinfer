@@ -497,7 +497,9 @@ class MoEEpMegaLayer(nn.Module):
                     "cannot override an already allocated default workspace"
                 )
             kernel = create_mega_kernel(
-                dataclasses.replace(self._megakernel_config, **overrides)
+                self._kernel.workspace_override_config(
+                    self._megakernel_config, overrides
+                )
             )
             kernel.bind_ep_bootstrap(self._bootstrap)
         fleet_params = dataclasses.replace(
