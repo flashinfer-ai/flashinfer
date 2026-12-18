@@ -121,9 +121,6 @@ def _render(split, exact, binding):
 
 @functools.cache
 def module():
-    from ..jit.env import FLASHINFER_GEN_SRC_DIR
-    from ..jit.utils import write_if_different
-
     arch = "sm_107a"
     libs = cake_build.libraries_by_name()
     split = libs[f"{SPLIT}_{arch}"]
@@ -131,10 +128,18 @@ def module():
     source, _ = cake_build._verified_sources(split)
     kernel, binding = cake_build._verified_sources(exact)
     bodies = _render(source.read_text(), kernel.read_text(), binding.read_text())
+    return build_variant("combined", arch, bodies, binding, exact, split)
+
+
+def build_variant(kind, arch, bodies, binding, exact, *dependencies):
+    """Build a specialization with the source program's toolchain and flags."""
+    from ..jit.env import FLASHINFER_GEN_SRC_DIR
+    from ..jit.utils import write_if_different
+
     gen_jit_spec, version = cake_build._jit_toolchain(exact["name"])
     cuda = cake_build._local_cuda_version(version)
-    if not all(cake_build._toolkit_builds(e, cuda) for e in (split, exact)):
-        raise RuntimeError("The SM107a GDP programs need a newer CUDA toolkit")
+    if not all(cake_build._toolkit_builds(e, cuda) for e in (*dependencies, exact)):
+        raise RuntimeError(f"The {arch} GDP programs need a newer CUDA toolkit")
     manifest = cake_build.manifest()
     flags = [
         *manifest["arch_flags"][arch],
@@ -145,7 +150,7 @@ def module():
     for part in (*bodies, *flags):
         digest.update(part.encode())
         digest.update(b"\0")
-    name = f"cake_gdp_combined_{arch}_{digest.hexdigest()[:20]}"
+    name = f"cake_gdp_{kind}_{arch}_{digest.hexdigest()[:20]}"
     root = FLASHINFER_GEN_SRC_DIR / name
     root.mkdir(parents=True, exist_ok=True)
     paths = [root / "kernel.cu", root / "binding.cu"]
