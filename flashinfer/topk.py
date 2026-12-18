@@ -1340,7 +1340,11 @@ def top_k_page_table_transform(
         dsa_graph_safe,
         clusters_eligible,
     )
-    if dsa_graph_safe and not use_cub:
+    # Like a graph-safe call, a tie-break call has only FilteredTopK on the native
+    # side, so it goes to CUB when FilteredTopK cannot serve it
+    if not use_cub and (
+        dsa_graph_safe or (cub_supported and tie_break != TopKTieBreak.NONE)
+    ):
         use_cub = _resolve_graph_safe_backend(
             "top_k_page_table_transform", k, algo, cub_supported, device
         )
@@ -1535,7 +1539,11 @@ def top_k_ragged_transform(
         dsa_graph_safe,
         clusters_eligible,
     )
-    if dsa_graph_safe and not use_cub:
+    # Like a graph-safe call, a tie-break call has only FilteredTopK on the native
+    # side, so it goes to CUB when FilteredTopK cannot serve it
+    if not use_cub and (
+        dsa_graph_safe or (cub_supported and tie_break != TopKTieBreak.NONE)
+    ):
         use_cub = _resolve_graph_safe_backend(
             "top_k_ragged_transform", k, algo, cub_supported, device
         )

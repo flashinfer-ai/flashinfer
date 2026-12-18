@@ -3098,6 +3098,65 @@ def test_top_k_tie_break_modes_transform_apis(
 
 
 @pytest.mark.parametrize(
+    ("api", "num_rows", "max_len", "dtype"),
+    [
+        ("page_table", 16, 4096, torch.float32),
+        ("ragged", 16, 8192, torch.bfloat16),
+    ],
+    ids=["page_table_fp32_rows16_l4k", "ragged_bf16_rows16_l8k"],
+)
+@pytest.mark.parametrize("capture", [False, True], ids=["eager", "capture"])
+def test_top_k_tie_break_transform_apis_k_above_filtered_limit(
+    api, num_rows, max_len, dtype, capture, set_topk_algo
+):
+    """A tie-break with k > 2048 needs CUB, also without dsa_graph_safe.
+
+    The dispatch thresholds leave both shapes to FilteredTopK, which stops at
+    k = 2048.
+    """
+    _require_cub_tie_break_support()
+    set_topk_algo("auto")
+    device = "cuda"
+    k = 3072
+
+    scores, local_small, local_large = _make_tie_break_test_case(
+        num_rows, max_len, k, dtype, "boundary_tie"
+    )
+    lengths = torch.full((num_rows,), max_len, device=device, dtype=torch.int32)
+    row_ids = torch.arange(num_rows, device=device, dtype=torch.int32)
+    offsets = (row_ids + 1) * (max_len + 17)
+    src_page_table = (
+        offsets.unsqueeze(1) + torch.arange(max_len, device=device, dtype=torch.int32)
+    ).contiguous()
+
+    def run(tie_break, **kwargs):
+        if api == "page_table":
+            return flashinfer.top_k_page_table_transform(
+                scores, src_page_table, lengths, k, tie_break=tie_break, **kwargs
+            )
+        return flashinfer.top_k_ragged_transform(
+            scores, offsets, lengths, k, tie_break=tie_break, **kwargs
+        )
+
+    if capture:
+        # Graph-safe calls first, so the cached CUB workspace exists before the capture
+        run(flashinfer.TopKTieBreak.SMALL, dsa_graph_safe=True)
+        run(flashinfer.TopKTieBreak.LARGE, dsa_graph_safe=True)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            small = run(flashinfer.TopKTieBreak.SMALL)
+            large = run(flashinfer.TopKTieBreak.LARGE)
+        graph.replay()
+    else:
+        small = run(flashinfer.TopKTieBreak.SMALL)
+        large = run(flashinfer.TopKTieBreak.LARGE)
+
+    _assert_unordered_indices_match(small, offsets.unsqueeze(1) + local_small)
+    _assert_unordered_indices_match(large, offsets.unsqueeze(1) + local_large)
+
+
+@pytest.mark.parametrize(
     "tie_break",
     [flashinfer.TopKTieBreak.SMALL, flashinfer.TopKTieBreak.LARGE],
 )
