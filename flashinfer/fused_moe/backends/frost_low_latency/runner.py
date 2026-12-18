@@ -22,6 +22,7 @@ from ...api import (
 )
 from ...runners import MoERunner, _validate_prerouted_inputs
 from .fma.activation_config import ACTIVATIONS, lower_activation
+from .prepare import gated_weight_group_size
 
 
 class FrostLowLatencyRunner(MoERunner):
@@ -286,6 +287,20 @@ class FrostLowLatencyRunner(MoERunner):
             self.config.execution.enable_pdl,
         )
 
+    def _gate_group(self, inputs):
+        # Shape-only probes pass a partial list; those read canonical rows.
+        if (
+            self.config.quant.weight in (QuantFormat.BF16, QuantFormat.FP16)
+            and len(inputs) > 9
+        ):
+            return inputs[9]
+        return 0
+
+    def _input_cache_key_extras(self, inputs):
+        # Interleaved gated rows restrict BF16/FP16 tuning to FMA tactics.
+        group = self._gate_group(inputs)
+        return ("gated_weight_group_size", group) if group else ()
+
     def get_valid_tactics(self, inputs, profile):
         self._require_built()
         if self.config.quant.weight is QuantFormat.NVFP4 and not self._fp4_weight_only:
@@ -533,6 +548,9 @@ class FrostLowLatencyRunner(MoERunner):
                     tactics += [("warp_mma", group, 2, 128) for group in (2, 4)]
                     if inputs[0].shape[0] == 4:
                         tactics.append(("warp_mma", 4, 4, 128))
+            if self._gate_group(inputs):
+                # Grouped Tensor Core decode reads canonical [up; gate] halves.
+                return tactics
             if (
                 capability in ((8, 0), (9, 0), (12, 0))
                 and self.config.quant.weight in (QuantFormat.BF16, QuantFormat.FP16)
@@ -804,6 +822,9 @@ class FrostLowLatencyRunner(MoERunner):
                 raise ValueError(
                     f"{name} must be aligned contiguous {dtype_name} {shape} on {x.device}"
                 )
+        gate_group = gated_weight_group_size(
+            view.get("gated_weight_group_size"), branches, p
+        )
         packed = act.routing_input_mode == RoutingInputMode.PackedPrecomputed
         narrow = packed and self.config.finalize.do_finalize
         if packed and not narrow:
@@ -822,6 +843,7 @@ class FrostLowLatencyRunner(MoERunner):
             empty((t * k, h), output_dtype),
             empty((t, h), output_dtype),
             narrow,
+            gate_group,
         ]
 
     def forward(self, inputs, tactic=-1, do_preparation=False, **kwargs):

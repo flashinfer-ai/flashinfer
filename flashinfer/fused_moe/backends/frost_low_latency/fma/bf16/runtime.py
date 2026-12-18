@@ -22,9 +22,10 @@ def gate_up(
     name: cutlass.Constexpr,
     gated: cutlass.Constexpr,
     parameters: cutlass.Constexpr,
+    gate_group: cutlass.Constexpr,
     stream,
 ):
-    fc1(x, w, ids, mid, outputs, name, gated, parameters).launch(
+    fc1(x, w, ids, mid, outputs, name, gated, parameters, gate_group=gate_group).launch(
         grid=(cute.size(mid) // (8 * outputs), 1, 1), block=(256, 1, 1), stream=stream
     )
 
@@ -64,9 +65,10 @@ def launch(
     parameters: cutlass.Constexpr,
     narrow: cutlass.Constexpr,
     finalize: cutlass.Constexpr,
+    gate_group: cutlass.Constexpr,
     stream,
 ):
-    gate_up(x, w1, ids, mid, columns, name, gated, parameters, stream)
+    gate_up(x, w1, ids, mid, columns, name, gated, parameters, gate_group, stream)
     down(mid, w2, ids, scores, out, narrow, finalize, down_columns, stream)
 
 
@@ -79,7 +81,8 @@ def execute(inputs, config, tactic):
         ("ffma", first, second) for first in (1, 2, 4, 8) for second in (1, 2, 4, 8)
     ]:
         raise ValueError("BF16/FP16 Frost requires FMA FC1/FC2 output-column tactics")
-    x, ids, scores, w1, w2, mid, routes, output, narrow = inputs
+    x, ids, scores, w1, w2, mid, routes, output, narrow = inputs[:9]
+    gate_group = inputs[9] if len(inputs) > 9 else 0
     columns, down_columns = tactic[1:]
     finalize = config.finalize.do_finalize
     key = (
@@ -97,6 +100,7 @@ def execute(inputs, config, tactic):
         scores.dtype,
         narrow,
         finalize,
+        gate_group,
         x.device,
     )
     with torch.cuda.device(x.device):
@@ -122,6 +126,7 @@ def execute(inputs, config, tactic):
                         parameters,
                         narrow,
                         finalize,
+                        gate_group,
                         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
                         options=f"--gpu-arch sm_{major}{minor}{'' if major == 8 else 'a'} --enable-tvm-ffi",
                     )
