@@ -329,6 +329,33 @@ def test_penalty_is_added_before_selection(head32):
 
 
 @requires_sm100
+def test_penalty_is_not_read_for_padded_rows():
+    """The head pads a batch of 12 rows to 16, and the penalty has 12 rows.
+
+    The penalty is the first 12 rows of a 16-row tensor, so a load for rows 12
+    to 15 would read the positive values stored there.
+    """
+    rows, padded, k = 12, 16, 20
+    weight, hidden = _inputs(VOCAB, DEPTH, rows, seed=11)
+    head = selective_topk_head(weight, k, rows)
+    plain = _snapshot(head.run(hidden))
+    backing = torch.full((padded, VOCAB), 1.0, device="cuda")
+    backing[:rows] = 0.0
+    backing[:rows].scatter_(1, plain[1][:, :3], -0.75)
+    penalty = backing[:rows]
+    compact = penalty.clone()
+    for run in (head.run, head._run_all_rows):
+        expected = _snapshot(run(hidden, compact))
+        got = _snapshot(run(hidden, penalty))
+        assert not got[2] and not expected[2]
+        _assert_same(got, expected)
+    # The last call scored every vocabulary row for all 16 rows. The padded
+    # hidden states are zero, so their scores are zero unless a penalty was
+    # added to them.
+    assert not bool(head._scores[rows:].any())
+
+
+@requires_sm100
 def test_ties_are_ordered_by_token_id():
     k = 20
     weight, hidden = _inputs(VOCAB, DEPTH, 8, seed=4)

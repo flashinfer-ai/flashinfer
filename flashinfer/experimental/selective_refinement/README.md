@@ -149,8 +149,10 @@ the same dimensions (`head.workspace_bytes`, 197 MB at 96 rows for that vocabula
 - One GPU. A head sharded over several GPUs is not covered.
 - Construction quantizes the weight and compiles the kernels (tens of seconds on a cold cache),
   so it belongs to model load.
-- How many rows the screen keeps depends on how peaked the scores are. On flat scores it keeps
-  most of the vocabulary and the selective head costs more than the dense head.
+- How many rows the screen keeps depends on how peaked the scores are. When the scores are nearly
+  flat, almost every vocabulary row passes the screen. The selective head then runs the screen and
+  scores almost every row in BF16, which is more work than the dense head does. This case was not
+  timed.
 
 ## Package layout
 

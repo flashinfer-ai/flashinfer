@@ -89,6 +89,7 @@ def score_intervals(
     V: tl.constexpr,
     VP: tl.constexpr,
     M: tl.constexpr,
+    ROWS: tl.constexpr,
     BV: tl.constexpr,
     QB: tl.constexpr,
     NVT: tl.constexpr,
@@ -129,8 +130,10 @@ def score_intervals(
     witness = tl.max(lo, 0)
     if HAS_PEN:
         # The row with the largest lower limit scores at least that limit plus
-        # the smallest penalty of the tile.
-        pen = tl.load(PEN + hi[None, :] * PSTRIDE + vi[:, None], ok, 0.0)
+        # the smallest penalty of the tile. PEN has ROWS rows, and the rows of
+        # the batch above ROWS are padding.
+        held = ok & (hi < ROWS)[None, :]
+        pen = tl.load(PEN + hi[None, :] * PSTRIDE + vi[:, None], held, 0.0)
         witness = witness + tl.min(pen, 0)
         positive = tl.max(tl.max(pen, 0), 0) > 0
         if positive:
@@ -225,6 +228,7 @@ def rescore(
     V: tl.constexpr,
     D: tl.constexpr,
     M: tl.constexpr,
+    ROWS: tl.constexpr,
     CAPW: tl.constexpr,
     BR: tl.constexpr,
     BD: tl.constexpr,
@@ -283,7 +287,9 @@ def rescore(
         z = acc.to(tl.bfloat16).to(tl.float32)
         ok = (rr < count)[:, None] & (hi < M)[None, :]
         if HAS_PEN:
-            z = z + tl.load(PEN + hi[None, :] * PSTRIDE + rows[:, None], ok, 0.0)
+            # PEN has ROWS rows, and the rows of the batch above ROWS are padding.
+            held = ok & (hi < ROWS)[None, :]
+            z = z + tl.load(PEN + hi[None, :] * PSTRIDE + rows[:, None], held, 0.0)
         tl.store(SC + hi[None, :] * V + rr[:, None], z, ok)
         if FULL:
             best = tl.max(tl.where(ok, z, -float("inf")), 0)
