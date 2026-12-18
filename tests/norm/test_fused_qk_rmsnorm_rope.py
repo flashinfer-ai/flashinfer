@@ -1163,6 +1163,61 @@ def run_small_rope(qkv, channels=(44, 42, 42), **kwargs):
     )
 
 
+def small_rope_reference(
+    qkv,
+    interleave=True,
+    channels=(44, 42, 42),
+    base=10000.0,
+    factor=1.0,
+    low=0.0,
+    high=0.0,
+):
+    """Reference q and k of `run_small_rope`, for any channel split and YaRN setting."""
+    pairs = []
+    for num_channels in channels:
+        for i in range(num_channels // 2):
+            freq = base ** (-2.0 * i / num_channels)
+            if factor != 1.0:
+                high_adj = high + 0.001 if abs(low - high) <= 1e-6 else high
+                ramp = min(max((i - low) / (high_adj - low), 0.0), 1.0)
+                freq = freq / factor * ramp + freq * (1.0 - ramp)
+            pairs.append(freq)
+    device = qkv.device
+    freq_table = torch.tensor(pairs, dtype=torch.float64, device=device)
+
+    # Frequency index and position axis (0 frame, 1 height, 2 width) of each element.
+    elem = torch.arange(SMALL_HEAD_DIM, device=device)
+    mapped = elem if interleave else (elem * 2) % SMALL_HEAD_DIM
+    freq_per_elem = freq_table[mapped // 2]
+    axis = (mapped >= channels[0]).long() + (mapped >= channels[0] + channels[1]).long()
+
+    ppf, pph, ppw = SMALL_SHAPE
+    tok = torch.arange(ppf * pph * ppw, device=device)
+    pos = torch.stack([tok // (pph * ppw), tok % (pph * ppw) // ppw, tok % ppw], -1)
+    theta = pos[:, axis].double() * freq_per_elem
+    freqs_cos = theta.cos().to(qkv.dtype)[None, :, None, :]
+    freqs_sin = theta.sin().to(qkv.dtype)[None, :, None, :]
+
+    hidden = SMALL_HEADS * SMALL_HEAD_DIM
+    norm = nn.RMSNorm(hidden, eps=1e-6, device=device, dtype=qkv.dtype)
+    q_ref, k_ref, _ = reference_qk_norm_rope(
+        *qkv.split(hidden, dim=-1),
+        norm,
+        norm,
+        SMALL_HEADS,
+        freqs_cos,
+        freqs_sin,
+        interleave=interleave,
+    )
+    return q_ref, k_ref
+
+
+def assert_matches_reference(outputs, qkv, **setting):
+    q_ref, k_ref = small_rope_reference(qkv, **setting)
+    torch.testing.assert_close(outputs[0], q_ref, rtol=0, atol=0.1)
+    torch.testing.assert_close(outputs[1], k_ref, rtol=0, atol=0.1)
+
+
 def assert_same_outputs(outputs, expected):
     for out, ref, name in zip(outputs, expected, ("q", "k", "v"), strict=True):
         torch.testing.assert_close(out, ref, rtol=0, atol=0, msg=f"{name} mismatch")
@@ -1197,8 +1252,10 @@ def test_cuda_graph_replay_after_call_with_other_setting(interleave, setting, ot
     graph.replay()
 
     assert_same_outputs(outputs, expected)
+    assert_matches_reference(expected, qkv, interleave=interleave, **setting)
     # The other call must have used its own frequencies, not those of `setting`.
     assert not torch.equal(other_outputs[0], expected[0])
+    assert_matches_reference(other_outputs, qkv, interleave=interleave, **other)
 
 
 def test_first_use_of_setting_while_recording_cuda_graph():
