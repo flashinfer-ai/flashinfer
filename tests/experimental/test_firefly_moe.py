@@ -1545,13 +1545,19 @@ def test_firefly_sm107_short_tiles(inter, limit):
 @pytest.mark.parametrize("fused", [False, True], ids=["unfused", "fused"])
 def test_firefly_sm107_w256_dispatch(fused):
     """Check the low and high intervals, their gap, and both layouts on one layer.
-    The high interval uses the unfused down's padding limit for either finalize."""
+    The high interval uses the unfused down's padding limit for either finalize.
+    ReLU2's gate/up never runs weight-major, its down only in the low interval
+    where the gate/up pairs. An expert-parallel rank counts the routes per
+    expert over all experts, so its plans match the whole layer's."""
     from flashinfer.experimental.firefly import moe as fm
 
     _require_probe()
     e, top_k, h, i = 64, 8, 4096, 2048
-    layer = fm.CuteMoE(
-        e, top_k, h, i, max_tokens=3072, use_fused_finalize=fused, per_token_scale=False
+    kw = dict(max_tokens=3072, use_fused_finalize=fused, per_token_scale=False)
+    layer = fm.CuteMoE(e, top_k, h, i, **kw)
+    relu2 = fm.CuteMoE(e, top_k, h, i, activation=ReLU2(), **kw)
+    rank = fm.CuteMoE(
+        e, top_k, h, i, local_expert_offset=16, local_num_experts=16, **kw
     )
     split = fm.WeightLayout(True, True, True, True)
     for rpe, low, high in (
@@ -1571,6 +1577,16 @@ def test_firefly_sm107_w256_dispatch(fused):
         assert local["w256"] == high
         assert plain["down_w256"] == ((low or high) and not fused)
         assert local["down_w256"] == (high and not fused)
+        for g in (relu2._geometry(m), relu2._geometry(m, split)):
+            assert not g["w256"]
+            assert not g["down_w256"] or (low and not fused)
+        g = relu2._geometry(m)
+        assert g["down_w256"] == (low and not fused and g["two"])
+        if rpe == 144:
+            assert g["two"]  # (the case where ReLU2's down runs weight-major)
+        for ref, lay in ((plain, None), (local, split)):
+            g = rank._geometry(m) if lay is None else rank._geometry(m, lay)
+            assert (g["w256"], g["down_w256"]) == (ref["w256"], ref["down_w256"])
 
     # Exercise the padded unit-scale buffer and both GEMMs at R = 320.
     m = 2560

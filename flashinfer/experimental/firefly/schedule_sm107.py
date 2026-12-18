@@ -282,8 +282,13 @@ class Rules(schedule.Rules):
     max_cta_smem = SM107_CTA_SMEM
 
     def bm32_rpe(self, i):
-        """Gated short batches at M <= 1024. With I through 2048, gathering the inputs in the gate/up instead of
-        scattering them pays up to 24 routes per expert. At I = 4096 the fused path already loses ground there."""
+        """Gated short batches at M <= 1024: block_m 32 (the gate/up gathering its input rows instead of Scatter)
+        up to 24 routes per expert at I <= 2048, else 22. Where the plan changes (22-24 routes per expert): 0.975-0.977x
+        the time unfused and 0.964-0.967x fused in short bursts (geometric means, per-token and per-tensor input; these
+        batches stay below the power limit). At I = 4096 (Muse-Spark at M = 768) 24 was 1.012-1.018x with the fused
+        finalize, and 25 (M = 799) 1.014-1.017x; SM100's 26 was 1.015x there unfused and 1.008x on GLM-5.3-Flash
+        (I = 2048, uncertain). The I bound rests on Muse-Spark alone: no other gated shape of the test set has
+        I > 2048 and reaches 22 routes per expert at M <= 1024."""
         return 24 if i <= 2048 else 22
 
     def w256(
@@ -301,11 +306,29 @@ class Rules(schedule.Rules):
         die_w2,
         die_rules,
     ):
-        """Variable-N weight-major pairs only where the gate/up already pairs. At low fill the unfused down can
-        save the wide token-major pairs' padded MMAs. Stay below the nearly full pairs, where the wide pairs'
-        activation reuse wins, especially at H = 8192. Above 256 use the unfused down's padding limit for both
-        finalize modes. Where it would skip empty halves, use variable N instead, also in the gated gate/up if
-        both layers run by die. The fused down keeps its token-major stores."""
+        """Variable-N weight-major pairs only where the gate/up already runs as token-major CTA pairs, at
+        I >= 2048 a multiple of 256 and H >= 2048 a multiple of 1024. R = M x topk / all experts (with expert
+        parallelism too: the expected routes of each local expert).
+
+        - Low interval, R <= W256_LOW_RPE and H < 8192: the unfused down not by die replaces the token-major down
+          pairs, whose MMAs over the padded rows it skips. Nearly full pairs keep the wide pairs' activation reuse.
+        - High interval, H >= 4096 and R >= DOWN_PAIR_HIGH_RPE (the unfused down's tighter padding limit, for both
+          finalize modes) where the unfused down takes no token-major pairs: the unfused down replaces the
+          weight-major pairs that skip empty halves, and the gated gate/up also runs weight-major where both layers
+          run by die, for either finalize. The fused down keeps its token-major stores.
+
+        Against the previous plan, whole call, sigmoid top-k routing: the test set's changed cells unfused 0.970x in
+        short bursts and 0.945-0.949x at the power limit (geometric means, per-token and per-tensor input), Qwen3.8 at
+        M = 16384 split fused 0.99x and 0.86-0.89x; at the intervals' first and last M and 5% beyond, unfused
+        0.957-0.958x and 0.932-0.933x, fused (the gate/up by die) 1.006-1.007x and 0.911x. The power limit decides
+        where the bursts are slower: by die at H = 4096 up to 1.025x in bursts, 0.88-0.96x at the power limit. The gain
+        comes from the skipped padding: with every expert's rows a multiple of 256 the fused gate/up change is
+        1.02-1.05x in bursts and 1.01-1.04x at the power limit.
+
+        Bounds from single shapes: H < 8192 from Qwen3.8 (the only H = 8192 shape: 1.001-1.004x at the power limit
+        for R = 192-240, up to 1.014x with full pairs at R = 160); 240 from DeepSeek-V4.1-Flash (R = 256 1.006-1.010x
+        at the power limit on some GPUs, 0.993x on others; at R = 228-240 the gain at the power limit fades to
+        0.996-1.016x first measured, within 1% on repeats)."""
         if not two or i < 2048 or i % 256 or h < 2048 or h % 1024:
             return False, False
         routes = m * topk
