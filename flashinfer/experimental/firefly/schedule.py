@@ -245,14 +245,33 @@ def direct_unit_stages(m, n, topk, k, sms, sm_smem):
 
     The most stages (5, 4, 3; 22.5 KB each at BK 256, about 2 KB per CTA beyond them) at which the gate/up's
     m x topk x n / 128 CTAs (one per (route, 128 rows), not persistent) are all resident at once: every CTA then issues
-    its weight loads before its PDL wait. The exception, M = 1 beyond one wave: 5 stages where the gate/up's CTAs fit
-    two waves and the down GEMM's (topk x H / 128 at 4 stages) one."""
+    its weight loads before its PDL wait. At M = 1 we also admit up to two waves at 5 stages if the down GEMM
+    (topk x H / 128 CTAs at 4 stages) fits one wave. In this case use 2 stages if that puts the gate/up back in
+    one wave. Keep the limit on the down GEMM and M: more routes can share experts on the grouped path."""
     slots = lambda st: sms * (sm_smem // (st * 22528 + 2048))  # noqa: E731
     gu, dn = m * topk * (n // 128), m * topk * (k // 128)
     for st in (5, 4, 3):
         if gu <= slots(st):
             return st
-    return 5 if m == 1 and gu <= 2 * slots(5) and dn <= slots(4) else 0
+    if m == 1 and gu <= 2 * slots(5) and dn <= slots(4):
+        return 2 if gu <= slots(2) else 5
+    return 0
+
+
+def compact_direct_down(m, n, topk, k, sms, sm_smem):
+    """Pack activation scales to remove a short second wave from the down GEMM.
+
+    At two stages each CTA saves 2 KiB and five fit per SM instead of four.
+    Leave half of that extra slot per SM as headroom: during the overlap with
+    gate/up, filling the last slots is unreliable. At 4.9-5 CTAs per SM the
+    remaining tail costs about 2%. Only tuned for one token.
+    """
+    if m != 1 or n // 2 < 1024:
+        return False
+    ctas = topk * (k // 128)
+    regular = sms * (sm_smem // (2 * 22528 + 2048))
+    compact = sms * (sm_smem // (2 * 21504 + 2048))
+    return regular < ctas <= (regular + compact) // 2
 
 
 def direct_down_stages(m, n, topk, k, sms, sm_smem):
@@ -281,6 +300,7 @@ def select_schedule(
     sms,
     sm_smem,
     direct_ok=None,
+    compact_down=False,
     bm32_rpe=22,
 ):
     """The schedule of a batch of ``m`` tokens (n = 2 I, k = H): the direct or grouped path, block_m and the gate/up's
@@ -310,7 +330,8 @@ def select_schedule(
 
     ``sms``, ``sm_smem``: the GPU's SM count and shared memory per SM (the direct path's one-wave rule,
     ``direct_unit_stages``; B200: 148 SMs, 228 KB). ``direct_ok``: the architecture's own limit on the unit
-    direct GEMMs, a function of (m, n, topk, k, sms, sm_smem) (sm_107a: ``schedule_sm107.direct_unit``)."""
+    direct GEMMs, a function of (m, n, topk, k, sms, sm_smem) (sm_107a: ``schedule_sm107.direct_unit``).
+    ``compact_down``: use two compact stages on the unit direct path (see ``compact_direct_down``)."""
     if direct and m <= 4 and 512 <= n // 2 <= 768 and (n // 2) % 256 == 0 and k >= 512:
         stages = 4 if m <= 2 else 3
         # gate/up: the most stages (5 / 4 / 3) at which its CTAs are resident in one wave (direct_unit_stages, as the
@@ -339,11 +360,12 @@ def select_schedule(
     ):  # down: >= 2 K stages
         gst = direct_unit_stages(m, n, topk, k, sms, sm_smem)
         if gst and (direct_ok is None or direct_ok(m, n, topk, k, sms, sm_smem)):
+            dst = 2 if compact_down else direct_down_stages(m, n, topk, k, sms, sm_smem)
             return Schedule(
                 True,
                 1,
                 Tiles(128, 256, min(gst, k // 256)),
-                Tiles(128, 256, direct_down_stages(m, n, topk, k, sms, sm_smem)),
+                Tiles(128, 256, dst),
                 False,
                 True,
             )

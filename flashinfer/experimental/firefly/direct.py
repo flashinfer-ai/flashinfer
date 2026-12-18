@@ -84,7 +84,8 @@ GS_SCALE = 1.0 / 2688.0  # 0f39C30C31: global scale = amax / (448 * 6)
 def make_direct_descriptors(gemm: "DirectGemm", a_q, a_sf, w_q, w_sf):
     """[W, A, W_SF, A_SF] descriptors (128 B each): W boxes of 128 rows, A boxes of 16 rows starting at
     the route's input row, block scales as 5-D [256, 2, K/64, tiles, 1] boxes of one 128-row tile (A: one
-    tile per input row)."""
+    tile per input row). With compact_sf the A scale box fetches the first 128 bytes of each 512-byte
+    tile. The global strides are unchanged."""
     import torch
 
     k, bk = gemm.k, gemm.bk
@@ -100,13 +101,13 @@ def make_direct_descriptors(gemm: "DirectGemm", a_q, a_sf, w_q, w_sf):
             True,
         )
 
-    def scales(x):
+    def scales(x, compact=False):
         tiles = x.numel() // row_bytes
         return _encode(
             x.data_ptr(),
             [256, 2, k // 64, tiles, 1],
             [256, 512, row_bytes, tiles * row_bytes],
-            [256, 2, bk // 64, 1, 1],
+            [128, 1, bk // 64, 1, 1] if compact else [256, 2, bk // 64, 1, 1],
             False,
         )
 
@@ -114,7 +115,7 @@ def make_direct_descriptors(gemm: "DirectGemm", a_q, a_sf, w_q, w_sf):
         operand(w_q, 128),
         operand(a_q, 16) if a_q is not None else [0] * 16,
         scales(w_sf),
-        scales(a_sf) if a_sf is not None else [0] * 16,
+        scales(a_sf, gemm.compact_sf) if a_sf is not None else [0] * 16,
     ]
     flat = [v - (1 << 64) if v >= (1 << 63) else v for d in descs for v in d]
     return torch.tensor(flat, dtype=torch.int64, device=w_q.device)
@@ -131,6 +132,7 @@ class DirectGemm:
         act: SwiGLU of the gate/up rows interleaved per 8 (output N / 2 columns), else BF16 [routes, N].
         routes_per_row: Routes sharing an input row (topk for gate/up, 1 for down).
         trigger_late: trigger PDL dependents after waiting for the previous kernel to finish.
+        compact_sf: pack the activation block scales in the two-stage down GEMM.
     """
 
     def __init__(
@@ -151,6 +153,7 @@ class DirectGemm:
         num_experts=1,
         base=0,
         wsplit=False,
+        compact_sf=False,
     ):
         # wsplit (locality.localize_weights(localize="split")): the weights and their block scales in the split layout
         # [2, E, N / 2, ...]: the CTA's 128-row weight tile (expert x, N tile nb) is tile locality.split_tile(x NT + nb)
@@ -204,11 +207,15 @@ class DirectGemm:
         self.w_bytes = 128 * bk // 2
         self.a_bytes = 16 * bk // 2
         self.sf_bytes = bk // 64 * 512
-        self.stage_bytes = (
-            self.w_bytes
-            + self.sf_bytes
-            + (0 if x_quant else self.a_bytes + self.sf_bytes)
-        )
+        # Only column 0 is used (the first four bytes of each scale tile). The down GEMM can pack four 128-byte scale
+        # slices into the first 512 bytes of a 1 KiB buffer. Each tcgen05.cp
+        # still reads 512 bytes, at most through byte 895. Its other columns
+        # are ignored. Keep the full MMA footprint for the activation data.
+        assert not compact_sf or (not act and unit_a_gs and stages == 2)
+        self.compact_sf = compact_sf
+        self.a_sf_bytes = 1024 if compact_sf else self.sf_bytes
+        a_transfer = self.a_bytes + (512 if compact_sf else self.sf_bytes)
+        self.stage_bytes = self.w_bytes + self.sf_bytes + (0 if x_quant else a_transfer)
         self.tmem_cols = 64
         self.threads = 128
 
@@ -240,7 +247,7 @@ class DirectGemm:
                 cute.struct.MemRange[cutlass.Uint8, S * self.a_bytes], 1024
             ]
             sASF: cute.struct.Align[
-                cute.struct.MemRange[cutlass.Uint8, S * self.sf_bytes], 1024
+                cute.struct.MemRange[cutlass.Uint8, S * self.a_sf_bytes], 1024
             ]
             ready: cute.struct.MemRange[cutlass.Int64, S]
             # One barrier per reusable slot, then one for the final accumulator.
@@ -305,7 +312,7 @@ class DirectGemm:
                     bar,
                 )
                 prims.cp_async_bulk_tensor_shared_cta_global(
-                    st.sASF.data_ptr() + slot * self.sf_bytes,
+                    st.sASF.data_ptr() + slot * self.a_sf_bytes,
                     desc + 384,
                     [0, 0, kk // 64, row, 0],
                     bar,
@@ -330,6 +337,12 @@ class DirectGemm:
             nb = (nb % 2) * (self.n // 256) + nb // 2
         smem = cutlass.memory.SmemAllocator()
         st = smem.allocate(self.storage)
+        if cutlass.const_expr(self.compact_sf):
+            # The last three scale copies also read the padding past the box.
+            for s in cutlass.range_constexpr(S):
+                addr = st.sASF.data_ptr().toint() + s * self.a_sf_bytes + 512 + tidx * 4
+                cute.arch.store(smem_ptr(Uint32, addr, 4), Uint32(0))
+            cute.arch.fence_proxy("async.shared", space="cta")
         ready = st.ready.data_ptr()
         mma_done = st.mma_done.data_ptr()
         holding = st.tmem_holding.data_ptr()
@@ -409,7 +422,7 @@ class DirectGemm:
                     Int64(((sWSF + slot * self.sf_bytes) >> 4) & 0x3FFF) | SCALE_DESC
                 )
                 asf_desc = (
-                    Int64(((sASF + slot * self.sf_bytes) >> 4) & 0x3FFF) | SCALE_DESC
+                    Int64(((sASF + slot * self.a_sf_bytes) >> 4) & 0x3FFF) | SCALE_DESC
                 )
                 offs = [
                     (kc * 32) | ((4 * kc) & 7) << 49 for kc in range(KC)
@@ -424,7 +437,9 @@ class DirectGemm:
                     for kc in cutlass.range_constexpr(KC):
                         tcgen05_cp_32x128b_x4(wsf_col + 4 * kc, wsf_desc + offs[kc])
                     for kc in cutlass.range_constexpr(KC):
-                        tcgen05_cp_32x128b_x4(asf_col + 4 * kc, asf_desc + offs[kc])
+                        # Packed scale slices start 128 B (8 descriptor units) apart.
+                        off = 8 * kc if self.compact_sf else offs[kc]
+                        tcgen05_cp_32x128b_x4(asf_col + 4 * kc, asf_desc + off)
                     for kb in cutlass.range_constexpr(KC):
                         accumulate = (ki > 0) if kb == 0 else True
                         tcgen05_mma_nvf4(

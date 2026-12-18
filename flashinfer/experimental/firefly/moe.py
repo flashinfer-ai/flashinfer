@@ -113,6 +113,7 @@ from .schedule import (
     atomic_offsets,
     cdiv,
     claim_tiles,
+    compact_direct_down,
     down_l2_tiles,
     gate_up_4th_stage,
     select_schedule,
@@ -716,6 +717,9 @@ class CuteMoE:
         # layout only remaps the tiles, under the ordinary limits
         if local.w1_split and dr is not None:
             direct_ok = dr.direct_ok(direct_ok)
+        compact_down = not self.sm107 and compact_direct_down(
+            m, N1, T, H, self.sms, self.sm_bytes
+        )
         # (routes per expert: of all experts)
         s = select_schedule(
             m,
@@ -728,10 +732,12 @@ class CuteMoE:
             sms=self.sms,
             sm_smem=self.sm_bytes,
             direct_ok=direct_ok,
+            compact_down=compact_down,
             bm32_rpe=rules.bm32_rpe(self.I),
         )
         g = dict(s=s, routes=m * T)
         if s.direct:
+            g["compact_down"] = compact_down
             return g
         bm, long = s.block_m, not s.launch_pdl
         by_die = (m, T, E, self.E_total, N1, H, self.I, long, bm, self.fused_finalize)
@@ -1071,6 +1077,7 @@ class CuteMoE:
             False,
             1,
             x_quant=not unit,
+            compact_sf=b.g["compact_down"],
             unit_a_gs=unit,
             fused_out=T if fused else 0,
             num_experts=E,
