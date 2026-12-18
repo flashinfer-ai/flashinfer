@@ -1585,7 +1585,9 @@ def chunk_gated_delta_rule(
     use_cp: Literal["auto"] | bool = "auto",
     state_indices: Optional[torch.Tensor] = None,
     _cp_chunk_len: Optional[int] = None,
-    backend: Literal["auto", "flashinfer", "cake_gdn", "cudnn", "sm120_cute"] = "auto",
+    backend: Literal[
+        "auto", "flashinfer", "cake_gdn", "cudnn", "sm120_cute", "factorized_triton"
+    ] = "auto",
     max_seqlen: Optional[int] = None,
     *,
     gate_domain: Literal["linear", "log"] = "linear",
@@ -1737,7 +1739,7 @@ def chunk_gated_delta_rule(
         Internal context-parallel chunk-length override used for testing and
         tuning. ``None`` lets the CP backend select the length automatically;
         an explicit value must be a multiple of 64.
-    backend : {"auto", "flashinfer", "cake_gdn", "cudnn", "sm120_cute"}
+    backend : {"auto", "flashinfer", "cake_gdn", "cudnn", "sm120_cute", "factorized_triton"}
         ``auto`` uses the native SM90/SM100/SM120 kernels and context-parallel
         routing, and may select cuDNN for measured SM100 raw-gate inference
         workloads. Automatic cuDNN selection requires both gate-fusion flags,
@@ -2029,6 +2031,11 @@ def chunk_gated_delta_rule(
 
     Notes
     -----
+    - ``backend="factorized_triton"`` explicitly opts into experimental
+      single-sequence BF16 prefill on SM89/SM120 with indexed states and
+      separate read/write indices. Use normalized Q/K, linear gates and
+      ``use_cp=False``. Sparse checkpoint writes require SM120. Unsupported
+      calls retain native FlashInfer dispatch. Never selected automatically.
     - ``backend="sm120_cute"`` explicitly selects the experimental RTX 6000D
       SM120 D=128 CuTe implementation. Fast calls require native finite FP32
       log gates (``gate_domain="log"``), FP32 beta/state and matching immutable
@@ -2056,6 +2063,13 @@ def chunk_gated_delta_rule(
       sequence is read from ``cu_seqlens_cpu``; without it,
       ``ceil(total_seq_len / num_seqs)`` stands in for it.
     """
+    use_factorized = backend == "factorized_triton"
+    if use_factorized:
+        from .api_logging import warn_experimental_backend_once
+
+        warn_experimental_backend_once("chunk_gated_delta_rule", backend)
+        # Keep native validation and fallback, including slot and CP rules.
+        backend = "flashinfer"
     if backend not in ("auto", "flashinfer", "cake_gdn", "cudnn", "sm120_cute"):
         raise ValueError(f"unsupported GDN backend: {backend!r}")
     if train_states is not None and not batch_invariant:
@@ -2708,6 +2722,36 @@ def chunk_gated_delta_rule(
             name="GDN prefill checkpoint_state_indices",
             allow_minus_one=True,
         )
+
+    if use_factorized and use_cp is False:
+        from .experimental.gdn_factorized_triton import try_prefill
+
+        if try_prefill(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            cu_seqlens,
+            initial_state,
+            output_state,
+            state_indices,
+            output_state_indices,
+            output,
+            state_checkpoints,
+            checkpoint_cu_starts,
+            checkpoint_state_indices,
+            capability=_device_capability,
+            scale=_scale,
+            every=checkpoint_every_n_tokens,
+            prefix_lens=prefix_lens,
+            normalize=use_qk_l2norm_in_kernel,
+            use_cp=use_cp,
+            linear=gate_domain == "linear"
+            and not use_gate_in_kernel
+            and not beta_is_logit,
+        ):
+            return output, output_state
 
     if (
         use_qk_l2norm_in_kernel
