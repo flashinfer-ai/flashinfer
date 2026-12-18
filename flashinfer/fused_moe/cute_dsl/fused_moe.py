@@ -52,6 +52,7 @@ Example (Wrapper API with CUDA Graph):
 
 from typing import Any, Callable, Dict, Optional, Tuple, Union
 
+import os
 import warnings
 import weakref
 
@@ -146,6 +147,14 @@ def _canonicalize_quant_mode(quant_mode: str) -> str:
         )
         return "w4a4"
     return quant_mode
+
+
+def _mid_quant_sf_unit() -> int:
+    """Unit-mode mid-activation quantizer on Rubin (``FLASHINFER_CUTE_MOE_MID_QUANT_SF_UNIT=2``).
+
+    Off by default; the output is bit-identical to the default quantizer.
+    """
+    return int(os.environ.get("FLASHINFER_CUTE_MOE_MID_QUANT_SF_UNIT", "0"))
 
 
 def _check_clamped_relu2_supported(
@@ -1355,6 +1364,23 @@ def _moe_core_impl(
                     sf_zero_alignment=16 if tile_size % 16 == 0 else 0,
                 )
             )
+        elif is_rubin:
+            # Rubin: quantize only live rows (the rest stay padding). sf_unit=2 is the
+            # unit-mode kernel (bit-identical output, see _nvfp4_quantize_per_token_cute_dsl).
+            intermediate, intermediate_sf, intermediate_per_token_scale = (
+                _nvfp4_quantize_per_token_cute_dsl(
+                    intermediate,
+                    fc2_input_scale,
+                    sf_layout=SF_LAYOUT_128x4,
+                    enable_pdl=enable_pdl,
+                    nvfp4_4over6=nvfp4_4over6,
+                    valid_rows=total_num_padded_tokens,
+                    row_limits=tile_idx_to_mn_limit,
+                    rows_per_group=tile_size,
+                    sf_rows_per_group=(tile_size + 127) // 128 * 128,
+                    sf_unit=_mid_quant_sf_unit(),
+                )
+            )
         else:
             intermediate, intermediate_sf, intermediate_per_token_scale = (
                 nvfp4_quantize_per_token_cute_dsl(
@@ -1363,17 +1389,6 @@ def _moe_core_impl(
                     sf_layout=SF_LAYOUT_128x4,
                     enable_pdl=enable_pdl,
                     nvfp4_4over6=nvfp4_4over6,
-                    # Rubin: quantize only live rows (the rest stay padding).
-                    **(
-                        {
-                            "valid_rows": total_num_padded_tokens,
-                            "row_limits": tile_idx_to_mn_limit,
-                            "rows_per_group": tile_size,
-                            "sf_rows_per_group": (tile_size + 127) // 128 * 128,
-                        }
-                        if is_rubin
-                        else {}
-                    ),
                 )
             )
         intermediate_sf = convert_sf_to_mma_layout(
