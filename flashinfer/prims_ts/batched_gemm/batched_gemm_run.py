@@ -2664,14 +2664,14 @@ def reference_check(
             sf_activations,
         )
 
-    if (
-        cfg.uses_locality_split
-        and cfg.has_scale_factor_a
-        and not cfg.uses_mx_scale_factors
-    ):
-        # Side 1 doubles the weight scales. 0x76 (224) is the largest E4M3
-        # value whose double (448) is still finite.
-        sf_weights = sf_weights.clamp(max=0x76)
+    if cfg.uses_locality_split and not cfg.uses_mx_scale_factors:
+        # Side 1 doubles the weight scales, and the activation scales when it
+        # loads its own activations. 0x76 (224) is the largest E4M3 value
+        # whose double (448) is still finite.
+        if cfg.has_scale_factor_a:
+            sf_weights = sf_weights.clamp(max=0x76)
+        if cfg.splits_activation_operands and cfg.has_scale_factor_b:
+            sf_activations = sf_activations.clamp(max=0x76)
 
     # Keep the reference math and kernel launch on CUDA while allowing the
     # expensive random input construction to run on the host.
@@ -3229,25 +3229,41 @@ def reference_check(
                 "locality reference checks require a linear output, or RELU2 "
                 "with block-scaled weights"
             )
-        if side1_output_scale > 0:
-            side1_kernel_a = kernel_a
-        elif cfg.dtype_a == int(DType.BF16):
-            side1_kernel_a = torch.neg(kernel_a)
-        elif _is_packed_e2m1_dtype(cfg.dtype_a):
-            side1_kernel_a = torch.bitwise_xor(kernel_a, 0x88)
-        elif cfg.dtype_a in (int(DType.MXE4M3), int(DType.E4M3)):
-            side1_kernel_a = torch.bitwise_xor(kernel_a, 0x80)
-        else:
-            raise ValueError(f"unsupported locality weight dtype {cfg.dtype_a}")
-        side1_sf_a = sf_a
-        if cfg.has_scale_factor_a:
+
+        def negated(operand, dtype):
+            if dtype == int(DType.BF16):
+                return torch.neg(operand)
+            if _is_packed_e2m1_dtype(dtype):
+                return torch.bitwise_xor(operand, 0x88)
+            if dtype in (int(DType.MXE4M3), int(DType.E4M3)):
+                return torch.bitwise_xor(operand, 0x80)
+            raise ValueError(f"unsupported locality operand dtype {dtype}")
+
+        def doubled_sf(sf):
             sf_dtype = _sf_torch_dtype(cfg)
-            side1_sf_a = (
-                (sf_a.view(sf_dtype).float() * 2).to(sf_dtype).view(torch.uint8)
-            )
-        side1_kernel_b = (
-            kernel_b.clone() if cfg.splits_activation_operands else kernel_b
+            return (sf.view(sf_dtype).float() * 2).to(sf_dtype).view(torch.uint8)
+
+        side1_kernel_a = (
+            kernel_a if side1_output_scale > 0 else negated(kernel_a, cfg.dtype_a)
         )
+        side1_sf_a = doubled_sf(sf_a) if cfg.has_scale_factor_a else sf_a
+        side1_kernel_b = kernel_b
+        side1_sf_b = sf_b
+        if cfg.splits_activation_operands:
+            # Negated, doubled activations give each mix of side-0 and side-1
+            # A, B and SF-B a different multiple of side 0. The split requires
+            # a linear epilogue, so the expected multiple stays exact.
+            side1_output_scale *= -2.0
+            side1_kernel_b = negated(kernel_b, cfg.dtype_b)
+            if cfg.has_scale_factor_b:
+                side1_sf_b = doubled_sf(sf_b)
+            elif cfg.dtype_b == int(DType.BF16):
+                side1_kernel_b = side1_kernel_b * 2
+            else:
+                raise ValueError(
+                    "locality activation-split checks require BF16 or "
+                    "block-scaled activations"
+                )
         side1_c_storage = c_storage.clone()
         if c_torch is not None:
             side1_c_torch = side1_c_storage.as_strided(
@@ -3296,7 +3312,14 @@ def reference_check(
             )
             if cfg.has_scale_factor_a
             else sfa_dp,
-            side1_sfb_dp=sfb_dp,
+            side1_sfb_dp=make_ptr(
+                sf_ab_dtype,
+                side1_sf_b.data_ptr(),
+                cutlass.AddressSpace.gmem,
+                assumed_align=32,
+            )
+            if side1_sf_b is not sf_b
+            else sfb_dp,
             side1_c_dp=side1_c_dp,
             side1_sf_c_dp=make_ptr(
                 sf_c_dtype,
@@ -3339,8 +3362,6 @@ def reference_check(
             output, active_route_mask, is_swap_ab=cfg.is_swap_ab
         )
 
-    first_output = None
-    first_scale = None
     outputs_deterministic = True
     scales_deterministic = True
     active_scale_offsets = None
@@ -3355,25 +3376,65 @@ def reference_check(
             block_size=cfg.output_sf_block_size_c,
             layout=cfg.sf_layout_c,
         )
+    # (storage, SF-C, plain C) per locality side; side 1 shares side 0's layout.
+    output_sides = [(c_storage, sf_c_torch, c_torch)]
+    if side1_c_storage is not None:
+        output_sides.append((side1_c_storage, side1_sf_c_torch, side1_c_torch))
+    first_outputs: list = [None] * len(output_sides)
+    first_scales: list = [None] * len(output_sides)
+
+    def _poison_side(storage, sf, plain, repeat):
+        if cfg.has_output_block_scaling:
+            _poison_checked_output(storage, repeat, c_touched)
+            _poison_checked_output(sf, repeat, sf_c_touched)
+        elif cfg.uses_fp8_output:
+            output_view = torch.as_strided(
+                storage[c_partition_offset:],
+                (logical_output_m, logical_output_n),
+                (1, c_pitch) if cfg.is_swap_ab else (logical_output_n, 1),
+            )
+            output_view.fill_(_C_UNWRITTEN_POISON_E4M3_U8)
+            if cfg.has_deepseek_fp8_c_scale:
+                _poison_checked_output(sf, repeat)
+        else:
+            _poison_checked_output(plain, repeat)
+
+    def _observed_side(storage, sf, plain):
+        scale_tensor = (
+            sf[active_scale_offsets] if active_scale_offsets is not None else sf
+        )
+        if cfg.has_output_block_scaling:
+            output_tensor = _active_quantized_output(
+                storage,
+                active_route_mask,
+                width=logical_output_m if cfg.is_swap_ab else logical_output_n,
+                pitch=c_pitch if cfg.is_swap_ab else logical_output_n,
+                offset=c_partition_offset if cfg.is_swap_ab else 0,
+                values_per_byte=1 if cfg.uses_mxfp8_output_quant else 2,
+            )
+        elif cfg.uses_fp8_output:
+            output_tensor = _active_routes(
+                torch.as_strided(
+                    storage[c_partition_offset:],
+                    (logical_output_m, logical_output_n),
+                    (1, c_pitch) if cfg.is_swap_ab else (logical_output_n, 1),
+                )
+            )
+        else:
+            # Routed loads may leave inactive SMEM rows unspecified, and
+            # an epilogue can store those rows as part of a full tile.
+            # Compare the same observable rows as the numerical reference;
+            # allocation/stride guards remain checked separately below.
+            output_tensor = _active_routes(plain)
+        return output_tensor, scale_tensor
+
     launch_stream = torch.cuda.ExternalStream(int(stream), device=device)
     for repeat in range(repeat_launches):
         launch_stream.wait_stream(torch.cuda.current_stream(device=device))
         with torch.cuda.stream(launch_stream):
             if repeat_launches > 1:
-                if cfg.has_output_block_scaling:
-                    _poison_checked_output(c_storage, repeat, c_touched)
-                    _poison_checked_output(sf_c_torch, repeat, sf_c_touched)
-                elif cfg.uses_fp8_output:
-                    output_view = torch.as_strided(
-                        c_storage[c_partition_offset:],
-                        (logical_output_m, logical_output_n),
-                        (1, c_pitch) if cfg.is_swap_ab else (logical_output_n, 1),
-                    )
-                    output_view.fill_(_C_UNWRITTEN_POISON_E4M3_U8)
-                    if cfg.has_deepseek_fp8_c_scale:
-                        _poison_checked_output(sf_c_torch, repeat)
-                else:
-                    _poison_checked_output(c_torch, repeat)
+                for storage, sf, plain in output_sides:
+                    _poison_side(storage, sf, plain, repeat)
             if require_mixed_cga_runtime:
                 # Count one physical grid, not the sum of repeated launches.
                 num_non_exiting_ctas[1:].zero_()
@@ -3382,51 +3443,20 @@ def reference_check(
             compiled_fn(*_launch_arg_tuple(ref_io, stream))
         torch.cuda.synchronize()
         if repeat_launches > 1:
-            scale_tensor = (
-                sf_c_torch[active_scale_offsets]
-                if active_scale_offsets is not None
-                else sf_c_torch
-            )
-            output_tensor = (
-                c_storage
-                if (cfg.has_output_block_scaling or cfg.uses_fp8_output)
-                else c_torch
-            )
-            if cfg.has_output_block_scaling:
-                output_tensor = _active_quantized_output(
-                    c_storage,
-                    active_route_mask,
-                    width=logical_output_m if cfg.is_swap_ab else logical_output_n,
-                    pitch=c_pitch if cfg.is_swap_ab else logical_output_n,
-                    offset=c_partition_offset if cfg.is_swap_ab else 0,
-                    values_per_byte=1 if cfg.uses_mxfp8_output_quant else 2,
-                )
-            elif cfg.uses_fp8_output:
-                output_tensor = _active_routes(
-                    torch.as_strided(
-                        c_storage[c_partition_offset:],
-                        (logical_output_m, logical_output_n),
-                        (1, c_pitch) if cfg.is_swap_ab else (logical_output_n, 1),
+            for side, (storage, sf, plain) in enumerate(output_sides):
+                output_tensor, scale_tensor = _observed_side(storage, sf, plain)
+                if first_outputs[side] is None:
+                    first_outputs[side] = output_tensor.detach().clone()
+                    if cfg.has_output_block_scaling or cfg.has_deepseek_fp8_c_scale:
+                        first_scales[side] = scale_tensor.detach().clone()
+                else:
+                    outputs_deterministic &= _same_launch_output(
+                        first_outputs[side], output_tensor
                     )
-                )
-            elif not (cfg.has_output_block_scaling or cfg.uses_fp8_output):
-                # Routed loads may leave inactive SMEM rows unspecified, and
-                # an epilogue can store those rows as part of a full tile.
-                # Compare the same observable rows as the numerical reference;
-                # allocation/stride guards remain checked separately below.
-                output_tensor = _active_routes(output_tensor)
-            if first_output is None:
-                first_output = output_tensor.detach().clone()
-                if cfg.has_output_block_scaling or cfg.has_deepseek_fp8_c_scale:
-                    first_scale = scale_tensor.detach().clone()
-            else:
-                outputs_deterministic &= _same_launch_output(
-                    first_output, output_tensor
-                )
-                if first_scale is not None:
-                    scales_deterministic &= _same_launch_output(
-                        first_scale, scale_tensor
-                    )
+                    if first_scales[side] is not None:
+                        scales_deterministic &= _same_launch_output(
+                            first_scales[side], scale_tensor
+                        )
 
     runtime_cga_shapes_ok = True
     if require_mixed_cga_runtime:
@@ -5476,6 +5506,12 @@ def FLOPS_FORMULA(
     return 2.0 * routed_tokens * n * k
 
 
+_LOCALITY_BENCHMARK_ERROR = (
+    "locality_split benchmarks need the scheduler counters reset before "
+    "every replay; use --profile, or the MoE single-kernel benchmark"
+)
+
+
 def benchmark_compiled(
     compiled_fn,
     io: dict,
@@ -5499,10 +5535,13 @@ def benchmark_compiled(
     so sweep tools can compile once and measure many runtime shapes that share
     the same compile signature.
     """
+    cfg = io["cfg"]
+    if cfg.uses_locality_split:
+        raise ValueError(_LOCALITY_BENCHMARK_ERROR)
+
     import cutlass.cute.testing as testing
     from cutlass.cute.runtime import make_ptr
 
-    cfg = io["cfg"]
     logical_output_m = io["logical_output_m"]
     logical_output_n = io["logical_output_n"]
     plain_output_dtype = io["plain_output_dtype"]
@@ -5668,10 +5707,7 @@ def benchmark(
     factors, and auxiliary tensors.
     """
     if cfg_overrides.get("locality_split", 0):
-        raise ValueError(
-            "locality_split benchmarks need the scheduler counters reset before "
-            "every replay; use --profile, or the MoE single-kernel benchmark"
-        )
+        raise ValueError(_LOCALITY_BENCHMARK_ERROR)
     io = _build_launch_io(
         num_experts=num_experts,
         num_tokens=num_tokens,
@@ -6138,8 +6174,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="off",
         help=(
             "Run both locality sides in one persistent launch with the atomic "
-            "home-first/steal scheduler. Shapes are per side; side 1 duplicates "
-            "side 0's operands. Only --profile supports a locality launch."
+            "home-first/steal scheduler. Shapes are per side. Supported by the "
+            "default correctness check and --profile, not by --benchmark."
         ),
     )
     parser.add_argument(
@@ -6241,7 +6277,7 @@ def main(argv: list[str] | None = None) -> int:
 
     Modes:
       --validate-only : schedule validation only, no GPU.
-      (default)       : correctness check on GPU.
+      (default)       : correctness check on GPU; returns 1 when it fails.
       --benchmark     : timed benchmark (preceded by the correctness check
                         unless --skip-ref-check is given).
       --profile       : a single untimed launch, no correctness check.
@@ -6294,7 +6330,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # GPU path: correctness runs by default; --benchmark adds timing.
     if not args.skip_ref_check:
-        reference_check(
+        passed = reference_check(
             num_experts=args.num_experts,
             num_tokens=args.num_tokens,
             top_k=args.top_k,
@@ -6314,6 +6350,8 @@ def main(argv: list[str] | None = None) -> int:
             num_persistent_clusters=args.num_persistent_clusters,
             **overrides,
         )
+        if not passed:
+            return 1
 
     if args.benchmark:
         num_rotated_buffers = 0 if args.no_cold_l2 else args.num_rotated_buffers

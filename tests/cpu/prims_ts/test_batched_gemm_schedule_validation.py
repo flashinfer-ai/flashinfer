@@ -16,6 +16,7 @@
 
 import re
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -3605,6 +3606,32 @@ def test_runner_cli_profile_launches_without_reference_or_benchmark(monkeypatch)
 
 
 @pytest.mark.cpu_only
+def test_runner_cli_failed_reference_check_returns_nonzero(monkeypatch):
+    import flashinfer.prims_ts.batched_gemm.batched_gemm_run as batched_gemm_run
+
+    def unexpected(**kwargs):
+        raise AssertionError("a failed reference check must not run the benchmark")
+
+    monkeypatch.setattr(
+        batched_gemm_run,
+        "reference_check",
+        lambda **kwargs: batched_gemm_run.ReferenceCheckDiagnostics(passed=False),
+    )
+    monkeypatch.setattr(batched_gemm_run, "benchmark", unexpected)
+
+    assert batched_gemm_run.main(["--benchmark"]) == 1
+
+
+@pytest.mark.cpu_only
+def test_benchmark_compiled_rejects_locality_split():
+    import flashinfer.prims_ts.batched_gemm.batched_gemm_run as batched_gemm_run
+
+    io = {"cfg": SimpleNamespace(uses_locality_split=True)}
+    with pytest.raises(ValueError, match="scheduler counters reset"):
+        batched_gemm_run.benchmark_compiled(None, io, None)
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("conflict", ("--benchmark", "--validate-only"))
 def test_runner_cli_profile_rejects_other_modes(conflict):
     import flashinfer.prims_ts.batched_gemm.batched_gemm_run as batched_gemm_run
@@ -3776,9 +3803,17 @@ def test_locality_schedule_and_launch_grid_validate(use_work_throttle):
 @pytest.mark.cpu_only
 @pytest.mark.timeout(180)
 @pytest.mark.parametrize(
-    ("side_source", "raster"), (("SMID_PARITY", "ALONG_M"), ("ZERO", "ALONG_N"))
+    ("side_source", "raster", "umma_cta_count"),
+    (
+        ("SMID_PARITY", "ALONG_M", 1),
+        ("ZERO", "ALONG_N", 1),
+        ("SMID_PARITY", "ALONG_M", 2),
+    ),
+    ids=("smid_parity-along_m-1cta", "zero-along_n-1cta", "smid_parity-along_m-2cta"),
 )
-def test_locality_claim_compiles_to_ptx(tmp_path, monkeypatch, side_source, raster):
+def test_locality_claim_compiles_to_ptx(
+    tmp_path, monkeypatch, side_source, raster, umma_cta_count
+):
     from flashinfer.prims_ts.batched_gemm.config_types import (
         CtaRasterOrder,
         LocalitySideSource,
@@ -3790,9 +3825,15 @@ def test_locality_claim_compiles_to_ptx(tmp_path, monkeypatch, side_source, rast
     if side_source == "ZERO":
         # The side source changes codegen, not the schedule the checker explores.
         monkeypatch.setenv("FLASHINFER_PRIMS_TS_DEBUG_CHECKS", "0")
+    multi_cta = (
+        dict(umma_cta_count=2, mma_m=256, mma_n=16, epi_tile_n=16)
+        if umma_cta_count == 2
+        else {}
+    )
     cfg = _locality_config(
         locality_side_source=int(LocalitySideSource[side_source]),
         cta_raster_order=int(CtaRasterOrder[raster]),
+        **multi_cta,
     )
     ptx = _compile_sm100_ptx(tmp_path, monkeypatch, cfg=cfg)
     # Home claim and steal; no speculative remote probe.
@@ -3802,7 +3843,13 @@ def test_locality_claim_compiles_to_ptx(tmp_path, monkeypatch, side_source, rast
     # token-cluster count is only known on device, so N keeps one division.
     divisions = len(re.findall(r"\b(?:div|rem)\.[su]32\b", ptx))
     assert divisions == (0 if raster == "ALONG_M" else 1)
-    assert "st.async" in ptx
+    # st.async is undefined unless the cluster has more than one CTA, and the
+    # numerical tests cannot see that: singleton clusters must publish locally.
+    assert cfg.preferred_cluster_shape == (umma_cta_count, 1, 1)
+    remote_publish = "st.async.shared::cluster.mbarrier::complete_tx::bytes.v2.u64"
+    assert (remote_publish in ptx) == (umma_cta_count > 1)
+    if umma_cta_count == 1:
+        assert "mbarrier.complete_tx.relaxed.cta.shared::cta.b64" in ptx
     # Every localized task waits for the first claim: dispatch the scheduler first.
     first_task = re.search(r"// \w+: (\w+)\.run_body\[", ptx).group(1)
     assert first_task == "WorkScheduleTask"
