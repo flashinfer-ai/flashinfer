@@ -115,6 +115,7 @@ def test_shared_decode_consumes_staged_rows(
         output_activation=allocated,
         launch=launch,
         staged_tokens=lambda: staged,
+        output_alignment=16,
         _bounds_shared_rows=True,
     )
     output = block_scaled.sm107_block_scaled_mega_moe(
