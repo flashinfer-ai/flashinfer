@@ -36,8 +36,11 @@
 #include <random>
 #include <utility>
 
+#include "flashinfer/trtllm/common/config.h"
 #include "tensorrt_llm/common/NvInferRuntime.h"
-namespace tensorrt_llm::kernels {
+TRTLLM_NAMESPACE_BEGIN
+
+namespace kernels {
 // Change to following declarations must sync with lora.h in public repo
 class LoraImpl;
 
@@ -479,6 +482,10 @@ class CutlassMoeFCRunnerInterface {
   // Returns 0 if the config is incompatible with the current device.
   virtual int queryOccupancyForConfig(cutlass_extensions::CutlassGemmConfig const& config) = 0;
 
+  // num_active_tokens_ptr: optional device int32 scalar, the number of leading rows that hold
+  // tokens. Rows at or beyond it are ignored by the expert-map build and left untouched by the
+  // unfused finalize, so a CUDA graph captured over a fixed buffer pays for the live rows only.
+  // Requires use_fused_finalize_ == false: the fused GEMM2 epilogue zero-fills every row.
   virtual void runMoe(void const* input_activations, void const* input_sf,
                       bool const swizzled_input_sf, int const* token_selected_experts,
                       float const* token_final_scales, void const* fc1_expert_weights,
@@ -491,8 +498,8 @@ class CutlassMoeFCRunnerInterface {
                       MOEParallelismConfig parallelism_config, bool const enable_alltoall,
                       bool use_lora, LoraParams& lora_params, bool use_deepseek_fp8_block_scale,
                       bool use_mxfp8_act_scaling, bool min_latency_mode,
-                      MoeMinLatencyParams& min_latency_params, bool enable_pdl,
-                      cudaStream_t stream) = 0;
+                      MoeMinLatencyParams& min_latency_params, bool enable_pdl, cudaStream_t stream,
+                      int const* num_active_tokens_ptr = nullptr) = 0;
 
   // Aliases for profiling the gemms
   virtual void gemm1(void const* const input, void* const output, void* const intermediate_result,
@@ -563,6 +570,10 @@ class CutlassMoeFCRunnerInterface {
 
   bool is_profiler = false;
   bool use_fused_finalize_ = true;
+  // Store the finalized output as fp32 instead of OutputType (bf16/fp16 runners). The finalize
+  // kernel converts on store; GEMM2 finalize fusion is disabled since that epilogue writes
+  // OutputType.
+  bool fp32_final_output_ = false;
 };
 
 // Assumes inputs activations are row major. Weights need to be preprocessed by
@@ -717,36 +728,35 @@ class CutlassMoeFCRunner : public CutlassMoeFCRunnerInterface {
               MOEParallelismConfig parallelism_config, bool const enable_alltoall, bool use_lora,
               LoraParams& lora_params, bool use_deepseek_fp8_block_scale,
               bool use_mxfp8_act_scaling, bool min_latency_mode,
-              MoeMinLatencyParams& min_latency_params, bool enable_pdl,
-              cudaStream_t stream) override;
+              MoeMinLatencyParams& min_latency_params, bool enable_pdl, cudaStream_t stream,
+              int const* num_active_tokens_ptr = nullptr) override;
 
   // We make these GEMM1 & GEMM2 static because they need to be stateless for the profiler to work
-  static void gemm1(MoeGemmRunner<T, WeightType, OutputType, ScaleBiasType, IsMXFPX,
-                                  Sm90Wfp4Afp8Mode>& gemm_runner,
-                    // This argument must not be null if fp8 block scaling is being used.
-                    // The gemm_runner will be ignored in that case. NOTE: it would
-                    // be great if we could consolidate gemm_runner and fp8_blockscale_gemm_runner.
-                    // For now, they don't share the same interface, so we just use two separate
-                    // arguments.
-                    DeepSeekBlockScaleGemmRunner* fp8_blockscale_gemm_runner, T const* const input,
-                    T* const output, void* const intermediate_result,
-                    int64_t const* const expert_first_token_offset,
-                    int const* const permuted_token_selected_experts,
-                    TmaWarpSpecializedGroupedGemmInput const tma_ws_input_template,
-                    WeightType const* const fc1_expert_weights,
-                    ScaleBiasType const* const fc1_expert_biases,
-                    int64_t const* const num_valid_tokens_ptr,
-                    ScaleBiasType const* const fc1_int_scales, float const* const fc1_fp8_dequant,
-                    float const* const fc2_fp8_quant, float* const act_fp8_token_scale,
-                    TmaWarpSpecializedGroupedGemmInput::ElementSF const* fc1_fp4_act_flat,
-                    TmaWarpSpecializedGroupedGemmInput::ElementSF* fc2_fp4_act_flat,
-                    QuantParams quant_params, int64_t const num_rows,
-                    int64_t const expanded_num_rows, int64_t const hidden_size,
-                    int64_t const inter_size, int const num_experts_per_node,
-                    ActivationParams fc1_activation_type, float const** alpha_scale_ptr_array,
-                    bool bias_is_broadcast, cudaStream_t stream,
-                    cutlass_extensions::CutlassGemmConfig config, bool min_latency_mode,
-                    int* num_active_experts_per, int* active_expert_global_ids, bool enable_pdl);
+  static void gemm1(
+      MoeGemmRunner<T, WeightType, OutputType, ScaleBiasType, IsMXFPX, Sm90Wfp4Afp8Mode>&
+          gemm_runner,
+      // This argument must not be null if fp8 block scaling is being used.
+      // The gemm_runner will be ignored in that case. NOTE: it would
+      // be great if we could consolidate gemm_runner and fp8_blockscale_gemm_runner.
+      // For now, they don't share the same interface, so we just use two separate
+      // arguments.
+      DeepSeekBlockScaleGemmRunner* fp8_blockscale_gemm_runner, T const* const input,
+      T* const output, void* const intermediate_result,
+      int64_t const* const expert_first_token_offset,
+      int const* const permuted_token_selected_experts,
+      TmaWarpSpecializedGroupedGemmInput const tma_ws_input_template,
+      WeightType const* const fc1_expert_weights, ScaleBiasType const* const fc1_expert_biases,
+      int64_t const* const num_valid_tokens_ptr, ScaleBiasType const* const fc1_int_scales,
+      float const* const fc1_fp8_dequant, float const* const fc2_fp8_quant,
+      float* const act_fp8_token_scale,
+      TmaWarpSpecializedGroupedGemmInput::ElementSF const* fc1_fp4_act_flat,
+      TmaWarpSpecializedGroupedGemmInput::ElementSF* fc2_fp4_act_flat, QuantParams quant_params,
+      int64_t const num_rows, int64_t const expanded_num_rows, int64_t const hidden_size,
+      int64_t const inter_size, int const num_experts_per_node,
+      ActivationParams fc1_activation_type, float const** alpha_scale_ptr_array,
+      bool bias_is_broadcast, cudaStream_t stream, cutlass_extensions::CutlassGemmConfig config,
+      bool min_latency_mode, int* num_active_experts_per, int* active_expert_global_ids,
+      bool enable_pdl, int64_t const expected_tokens_per_expert = 0);
 
   static void gemm2(
       MoeGemmRunner<T, WeightType, OutputType, ScaleBiasType, IsMXFPX, Sm90Wfp4Afp8Mode>&
@@ -768,7 +778,7 @@ class CutlassMoeFCRunner : public CutlassMoeFCRunnerInterface {
       void* fc2_lora, cudaStream_t stream, MOEParallelismConfig parallelism_config,
       bool const enable_alltoall, cutlass_extensions::CutlassGemmConfig config,
       bool min_latency_mode, int* num_active_experts_per, int* active_expert_global_ids,
-      bool enable_pdl);
+      bool enable_pdl, int const* num_active_tokens_ptr = nullptr, bool fp32_final_output = false);
 
   // Overrides to allow us to forward on to the internal functions with the pointers using the
   // correct type
@@ -954,7 +964,7 @@ class CutlassMoeFCRunner : public CutlassMoeFCRunnerInterface {
 
   bool mayHaveFinalizeFused() const {
     return moe_gemm_runner_.supportsTmaWarpSpecialized() && moe_gemm_runner_.getSM() >= 90 &&
-           use_fused_finalize_ && !use_sm90_mixed_input_gemm;
+           use_fused_finalize_ && !fp32_final_output_ && !use_sm90_mixed_input_gemm;
   }
 
   static bool mayHaveFinalizeFused(int sm) {
@@ -989,16 +999,14 @@ class CutlassMoeFCRunner : public CutlassMoeFCRunnerInterface {
 
   DeepSeekBlockScaleGemmRunner* getDeepSeekBlockScaleGemmRunner() const;
 
-  static void BlockScaleFC1(DeepSeekBlockScaleGemmRunner& gemm_runner, T const* const input,
-                            T* const output, void* const intermediate_result,
-                            int64_t const* const expert_first_token_offset,
-                            WeightType const* const fc1_expert_weights,
-                            ScaleBiasType const* const fc1_expert_biases,
-                            float const* const fc2_fp8_quant, int64_t const num_rows,
-                            int64_t const expanded_num_rows, int64_t const hidden_size,
-                            int64_t const inter_size, int const num_experts_per_node,
-                            ActivationParams fc1_activation_type, QuantParams& quant_params,
-                            bool enable_pdl, cudaStream_t stream);
+  static void BlockScaleFC1(
+      DeepSeekBlockScaleGemmRunner& gemm_runner, T const* const input, T* const output,
+      void* const intermediate_result, int64_t const* const expert_first_token_offset,
+      WeightType const* const fc1_expert_weights, ScaleBiasType const* const fc1_expert_biases,
+      float const* const fc2_fp8_quant, int64_t const num_rows, int64_t const expanded_num_rows,
+      int64_t const hidden_size, int64_t const inter_size, int const num_experts_per_node,
+      ActivationParams fc1_activation_type, QuantParams& quant_params, bool enable_pdl,
+      cudaStream_t stream, int64_t const expected_tokens_per_expert = 0);
 
   static void BlockScaleFC2(
       DeepSeekBlockScaleGemmRunner& gemm_runner, T const* const input, void* const gemm_output,
@@ -1011,7 +1019,8 @@ class CutlassMoeFCRunner : public CutlassMoeFCRunnerInterface {
       int64_t const expanded_num_rows, int64_t const hidden_size,
       int64_t const unpadded_hidden_size, int64_t const inter_size,
       int64_t const num_experts_per_node, int64_t const k, MOEParallelismConfig parallelism_config,
-      bool const enable_alltoall, QuantParams& quant_params, bool enable_pdl, cudaStream_t stream);
+      bool const enable_alltoall, QuantParams& quant_params, bool enable_pdl, cudaStream_t stream,
+      int const* num_active_tokens_ptr = nullptr, bool fp32_final_output = false);
 
   T const* applyPrequantScale(void* smoothed_act, void const* permuted_data,
                               void const* prequant_scales, int64_t const* num_valid_tokens_ptr,
@@ -1234,4 +1243,6 @@ struct GemmProfilerBackend {
 void populateRandomBuffer(void* buffer_void, size_t size, cudaStream_t stream);
 
 }  // namespace cutlass_kernels
-}  // namespace tensorrt_llm::kernels
+}  // namespace kernels
+
+TRTLLM_NAMESPACE_END

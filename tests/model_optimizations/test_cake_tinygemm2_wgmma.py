@@ -14,6 +14,7 @@ import torch
 import torch.nn.functional as F
 
 from flashinfer.utils import get_compute_capability
+from tests.infra.test_helpers.parametrize import parametrize_product
 
 # (tile, its input views and cluster sizes) as program identifier stems.
 STEMS = (
@@ -77,114 +78,6 @@ CASES = [
     for batch, out in PARITY_ROWS
     for k in _inputs(program)
 ]
-
-
-def _require_sm90():
-    if not torch.cuda.is_available():
-        pytest.skip("tinygemm2_wgmma tests require a CUDA device")
-    from flashinfer.jit import cake_tinygemm2_wgmma as programs
-
-    target = programs.PACKED_U4.target_for(get_compute_capability(torch.device("cuda")))
-    if target is None:
-        pytest.skip("tinygemm2_wgmma requires SM90")
-    return target
-
-
-def _make_case(batch_size, output_features, input_features, seed=0, wide=False):
-    g = torch.Generator(device="cuda").manual_seed(seed)
-
-    def operand(*shape):
-        values = torch.randn(*shape, generator=g, device="cuda") / 8
-        if wide:
-            # Exponents from 2^-8 to 2^8: the chains' adds round and cancel.
-            values = values * torch.exp2(
-                torch.randint(-8, 9, shape, generator=g, device="cuda").float()
-            )
-        return values.bfloat16()
-
-    return (
-        operand(batch_size, input_features),
-        operand(output_features, input_features),
-        operand(output_features),
-    )
-
-
-def _reference(input, weight, bias, use_pdl):
-    from flashinfer.gemm.routergemm import get_tinygemm2_module
-
-    out = torch.zeros(
-        input.shape[0], weight.shape[0], device="cuda", dtype=torch.bfloat16
-    )
-    if bias is None:
-        get_tinygemm2_module().tinygemm2_nobias_op(input, weight, out, use_pdl)
-    else:
-        get_tinygemm2_module().tinygemm2_op(input, weight, bias, out, use_pdl)
-    torch.cuda.synchronize()
-    return out
-
-
-@pytest.mark.parametrize("program,batch_size,output_features,input_features", CASES)
-@pytest.mark.parametrize("wide", [False, True])
-def test_tinygemm2_wgmma_bitwise_parity(
-    program, batch_size, output_features, input_features, wide
-):
-    """Every program is bit-identical to csrc/tinygemm2.cu on every shape it serves."""
-    _require_sm90()
-    from flashinfer.gemm.routergemm import get_tinygemm2_wgmma_op
-
-    input, weight, bias = _make_case(
-        batch_size, output_features, input_features, wide=wide
-    )
-    if "_NOBIAS" in program:
-        bias = None
-    use_pdl = program.endswith("_PDL")
-    out_ref = _reference(input, weight, bias, use_pdl)
-    out = torch.full_like(out_ref, float("nan"))
-    get_tinygemm2_wgmma_op()(program, input, weight, bias, out)
-    torch.cuda.synchronize()
-
-    bits, bits_ref = out.view(torch.int16), out_ref.view(torch.int16)
-    assert torch.equal(bits, bits_ref), (
-        f"{program}: bitwise mismatch vs csrc/tinygemm2.cu at batch={batch_size} "
-        f"M={output_features} K={input_features}: "
-        f"{(bits != bits_ref).sum().item()} differing elements"
-    )
-    if not wide:
-        ref = F.linear(
-            input.float(), weight.float(), None if bias is None else bias.float()
-        )
-        torch.testing.assert_close(out.float(), ref, atol=1e-2, rtol=1e-2)
-
-
-@pytest.mark.parametrize("use_pdl", [False, True])
-@pytest.mark.parametrize("has_bias", [False, True])
-def test_tinygemm2_wgmma_subnormal_sums(has_bias, use_pdl):
-    """Chains that get no input chunk still flush the sum as the reference does:
-    a -0 or subnormal sum of the chains that do becomes +0."""
-    _require_sm90()
-    from flashinfer.gemm.routergemm import get_tinygemm2_wgmma_op
-
-    for program_stem, k in (("CLUSTER_S2U4_C1", 256), ("CLUSTER_S2U4_C3", 704)):
-        program = (
-            program_stem + ("" if has_bias else "_NOBIAS") + ("_PDL" if use_pdl else "")
-        )
-        g = torch.Generator(device="cuda").manual_seed(1)
-        # Products of 2^-70 and 2^-70: subnormal and -0 sums in FP32.
-        input = (
-            torch.randn(5, k, generator=g, device="cuda").sign() * 2.0**-70
-        ).bfloat16()
-        weight = (
-            torch.randn(48, k, generator=g, device="cuda").sign() * 2.0**-70
-        ).bfloat16()
-        bias = (
-            torch.zeros(48, device="cuda", dtype=torch.bfloat16) if has_bias else None
-        )
-        out_ref = _reference(input, weight, bias, use_pdl)
-        out = torch.full_like(out_ref, float("nan"))
-        get_tinygemm2_wgmma_op()(program, input, weight, bias, out)
-        torch.cuda.synchronize()
-        assert torch.equal(out.view(torch.int16), out_ref.view(torch.int16)), program
-
 
 # (batch, output features, input features, bias) -> the program the windows
 # select on SM90, or None for the reference kernel.
@@ -256,6 +149,159 @@ ROUTES = [
 ]
 
 
+# Shapes test_tinygemm_bf16_dispatch_matches_reference routes on SM90.
+DISPATCH_SHAPES = [
+    (1, 128, 720),
+    (2, 16, 256),
+    (4, 2880, 2880),
+    (8, 128, 7168),
+    (8, 1024, 1024),
+    (13, 1024, 2048),
+    (13, 1024, 1088),
+    (16, 1024, 1024),
+    (8, 2048, 2048),
+    (8, 4096, 4096),
+    (16, 2880, 2880),
+    (64, 4096, 3072),
+]
+SUBNORMAL_STEMS = ("CLUSTER_S2U4_C1", "CLUSTER_S2U4_C3")
+
+
+def _parity_regular_cases(axes):
+    # Each program is a separate nvcc build, which is nearly all of this test's
+    # time. The regular lane runs every stem with bias and PDL (the variant SGLang's
+    # GPT-OSS router calls on SM90) plus the programs the dispatch and subnormal
+    # tests build anyway; --full runs all bias/PDL variants of every stem.
+    routed = {route[:4]: route[4] for route in ROUTES}
+    programs = {stem + "_PDL" for stem in STEMS}
+    programs |= {
+        routed[(*shape, has_bias)]
+        for shape in DISPATCH_SHAPES
+        for has_bias in (False, True)
+    }
+    programs |= {
+        stem + bias + pdl
+        for stem in SUBNORMAL_STEMS
+        for bias in ("", "_NOBIAS")
+        for pdl in ("", "_PDL")
+    }
+    cases, wides = axes
+    return [(case, wide) for case in cases if case[0] in programs for wide in wides]
+
+
+def _require_sm90():
+    if not torch.cuda.is_available():
+        pytest.skip("tinygemm2_wgmma tests require a CUDA device")
+    from flashinfer.jit import cake_tinygemm2_wgmma as programs
+
+    target = programs.PACKED_U4.target_for(get_compute_capability(torch.device("cuda")))
+    if target is None:
+        pytest.skip("tinygemm2_wgmma requires SM90")
+    return target
+
+
+def _make_case(batch_size, output_features, input_features, seed=0, wide=False):
+    g = torch.Generator(device="cuda").manual_seed(seed)
+
+    def operand(*shape):
+        values = torch.randn(*shape, generator=g, device="cuda") / 8
+        if wide:
+            # Exponents from 2^-8 to 2^8: the chains' adds round and cancel.
+            values = values * torch.exp2(
+                torch.randint(-8, 9, shape, generator=g, device="cuda").float()
+            )
+        return values.bfloat16()
+
+    return (
+        operand(batch_size, input_features),
+        operand(output_features, input_features),
+        operand(output_features),
+    )
+
+
+def _reference(input, weight, bias, use_pdl):
+    from flashinfer.gemm.routergemm import get_tinygemm2_module
+
+    out = torch.zeros(
+        input.shape[0], weight.shape[0], device="cuda", dtype=torch.bfloat16
+    )
+    if bias is None:
+        get_tinygemm2_module().tinygemm2_nobias_op(input, weight, out, use_pdl)
+    else:
+        get_tinygemm2_module().tinygemm2_op(input, weight, bias, out, use_pdl)
+    torch.cuda.synchronize()
+    return out
+
+
+@parametrize_product(
+    {
+        "program,batch_size,output_features,input_features": CASES,
+        "wide": [False, True],
+    },
+    regular=_parity_regular_cases,
+    ids=lambda case: "-".join(map(str, (case[1], *case[0]))),
+)
+def test_tinygemm2_wgmma_bitwise_parity(
+    program, batch_size, output_features, input_features, wide
+):
+    """Every program is bit-identical to csrc/tinygemm2.cu on every shape it serves."""
+    _require_sm90()
+    from flashinfer.gemm.routergemm import get_tinygemm2_wgmma_op
+
+    input, weight, bias = _make_case(
+        batch_size, output_features, input_features, wide=wide
+    )
+    if "_NOBIAS" in program:
+        bias = None
+    use_pdl = program.endswith("_PDL")
+    out_ref = _reference(input, weight, bias, use_pdl)
+    out = torch.full_like(out_ref, float("nan"))
+    get_tinygemm2_wgmma_op()(program, input, weight, bias, out)
+    torch.cuda.synchronize()
+
+    bits, bits_ref = out.view(torch.int16), out_ref.view(torch.int16)
+    assert torch.equal(bits, bits_ref), (
+        f"{program}: bitwise mismatch vs csrc/tinygemm2.cu at batch={batch_size} "
+        f"M={output_features} K={input_features}: "
+        f"{(bits != bits_ref).sum().item()} differing elements"
+    )
+    if not wide:
+        ref = F.linear(
+            input.float(), weight.float(), None if bias is None else bias.float()
+        )
+        torch.testing.assert_close(out.float(), ref, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("use_pdl", [False, True])
+@pytest.mark.parametrize("has_bias", [False, True])
+def test_tinygemm2_wgmma_subnormal_sums(has_bias, use_pdl):
+    """Chains that get no input chunk still flush the sum as the reference does:
+    a -0 or subnormal sum of the chains that do becomes +0."""
+    _require_sm90()
+    from flashinfer.gemm.routergemm import get_tinygemm2_wgmma_op
+
+    for program_stem, k in (("CLUSTER_S2U4_C1", 256), ("CLUSTER_S2U4_C3", 704)):
+        program = (
+            program_stem + ("" if has_bias else "_NOBIAS") + ("_PDL" if use_pdl else "")
+        )
+        g = torch.Generator(device="cuda").manual_seed(1)
+        # Products of 2^-70 and 2^-70: subnormal and -0 sums in FP32.
+        input = (
+            torch.randn(5, k, generator=g, device="cuda").sign() * 2.0**-70
+        ).bfloat16()
+        weight = (
+            torch.randn(48, k, generator=g, device="cuda").sign() * 2.0**-70
+        ).bfloat16()
+        bias = (
+            torch.zeros(48, device="cuda", dtype=torch.bfloat16) if has_bias else None
+        )
+        out_ref = _reference(input, weight, bias, use_pdl)
+        out = torch.full_like(out_ref, float("nan"))
+        get_tinygemm2_wgmma_op()(program, input, weight, bias, out)
+        torch.cuda.synchronize()
+        assert torch.equal(out.view(torch.int16), out_ref.view(torch.int16)), program
+
+
 @pytest.mark.parametrize("use_pdl", [False, True])
 @pytest.mark.parametrize("batch,out_features,in_features,bias,program", ROUTES)
 def test_tinygemm2_wgmma_routes(
@@ -271,23 +317,7 @@ def test_tinygemm2_wgmma_routes(
     )
 
 
-@pytest.mark.parametrize(
-    "batch_size,output_features,input_features",
-    [
-        (1, 128, 720),
-        (2, 16, 256),
-        (4, 2880, 2880),
-        (8, 128, 7168),
-        (8, 1024, 1024),
-        (13, 1024, 2048),
-        (13, 1024, 1088),
-        (16, 1024, 1024),
-        (8, 2048, 2048),
-        (8, 4096, 4096),
-        (16, 2880, 2880),
-        (64, 4096, 3072),
-    ],
-)
+@pytest.mark.parametrize("batch_size,output_features,input_features", DISPATCH_SHAPES)
 @pytest.mark.parametrize("has_bias", [False, True])
 def test_tinygemm_bf16_dispatch_matches_reference(
     batch_size, output_features, input_features, has_bias

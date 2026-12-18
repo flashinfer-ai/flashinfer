@@ -6,7 +6,54 @@ from typing import Optional
 
 import cutlass
 import cutlass.cute as cute
-from cutlass.cutlass_dsl import Float32, Int32
+from cutlass._mlir.dialects import llvm
+from cutlass.cutlass_dsl import Float32, Int32, T, dsl_user_op
+
+from flashinfer.fused_moe.cute_dsl.blackwell.moe_finalize import (
+    _fma_bf16_pair,
+    _mul_bf16_pair,
+    _to_bf16_pair,
+)
+
+
+@dsl_user_op
+def _unpack_bf16_pair(word, loc=None, ip=None):
+    return cutlass.Uint64(
+        llvm.inline_asm(
+            T.i64(),
+            [cutlass.Uint32(word).ir_value(loc=loc, ip=ip)],
+            "{ .reg .b32 lo, hi; "
+            "shl.b32 lo, $1, 16; and.b32 hi, $1, 0xffff0000; "
+            "mov.b64 $0, {lo, hi}; }",
+            "=l,r",
+            has_side_effects=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _add_bf16_pair(word, accum, loc=None, ip=None):
+    return cutlass.Uint64(
+        llvm.inline_asm(
+            T.i64(),
+            [
+                cutlass.Uint32(word).ir_value(loc=loc, ip=ip),
+                cutlass.Uint64(accum).ir_value(loc=loc, ip=ip),
+            ],
+            "{ .reg .b32 lo, hi; .reg .b64 pair; "
+            "shl.b32 lo, $1, 16; and.b32 hi, $1, 0xffff0000; "
+            "mov.b64 pair, {lo, hi}; "
+            "add.rn.f32x2 $0, $2, pair; }",
+            "=l,r,l",
+            has_side_effects=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
 
 
 class Bf16TopkReduce:
@@ -72,6 +119,63 @@ class Bf16TopkReduce:
             (hidden_per_thread,),
         )[(None,), (hidden_tile_idx,)]
 
+        if cutlass.const_expr(
+            not self.batch_invariant
+            and topk_indices is None
+            and out_dtype == cutlass.BFloat16
+        ):
+            copy_u32 = cute.make_copy_atom(
+                cute.nvgpu.CopyUniversalOp(),
+                cutlass.Uint32,
+                num_bits_per_copy=128,
+            )
+            acc_pairs = cute.make_rmem_tensor((4,), cutlass.Uint64)
+            term_words = cute.make_rmem_tensor((4,), cutlass.Uint32)
+            for k in cutlass.range_constexpr(0, num_topk, 1):
+                src_ptr = cute.make_ptr(
+                    cutlass.Uint32,
+                    terms[k, None].iterator.toint(),
+                    terms.iterator.memspace,
+                    assumed_align=16,
+                )
+                cute.copy(
+                    copy_u32,
+                    cute.make_tensor(src_ptr, cute.make_layout((4,))),
+                    term_words,
+                )
+                if cutlass.const_expr(topk_score is None):
+                    for p in cutlass.range_constexpr(4):
+                        if cutlass.const_expr(k == 0):
+                            acc_pairs[p] = _unpack_bf16_pair(term_words[p])
+                        else:
+                            acc_pairs[p] = _add_bf16_pair(term_words[p], acc_pairs[p])
+                else:
+                    if cutlass.const_expr(not prefetch):
+                        score_reg[k] = topk_score[token_idx, Int32(k)]
+                    score = Float32(score_reg[k])
+                    for p in cutlass.range_constexpr(4):
+                        if cutlass.const_expr(k == 0):
+                            acc_pairs[p] = _mul_bf16_pair(term_words[p], score)
+                        else:
+                            acc_pairs[p] = _fma_bf16_pair(
+                                term_words[p], score, acc_pairs[p]
+                            )
+            out_words = cute.make_rmem_tensor((4,), cutlass.Uint32)
+            for p in cutlass.range_constexpr(4):
+                out_words[p] = _to_bf16_pair(acc_pairs[p])
+            dst_ptr = cute.make_ptr(
+                cutlass.Uint32,
+                dst.iterator.toint(),
+                dst.iterator.memspace,
+                assumed_align=16,
+            )
+            cute.copy(
+                copy_u32,
+                out_words,
+                cute.make_tensor(dst_ptr, cute.make_layout((4,))),
+            )
+            return
+
         load_atom = cute.make_copy_atom(
             cute.nvgpu.CopyUniversalOp(),
             cutlass.BFloat16,
@@ -90,7 +194,7 @@ class Bf16TopkReduce:
             if cutlass.const_expr(topk_indices is not None):
                 expert = topk_indices[token_idx, Int32(k)]
                 valid = (expert >= 0) & (expert < self.num_experts)
-            term.fill(0)
+                term.fill(0)
             if valid:
                 cute.copy(load_atom, terms[k, None], term)
             if cutlass.const_expr(topk_score is not None):

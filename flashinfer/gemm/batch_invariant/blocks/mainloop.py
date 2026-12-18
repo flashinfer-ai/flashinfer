@@ -17,7 +17,7 @@ accumulator) are placements around the fold. The leader CTA of a 2-CTA pair issu
 ``chunks > 1`` (the in-CTA chunk fold of the split classes, ``Knobs.cta_chunks``): per tile the
 fold above is issued once per chunk, chunks ascending, each from a reset accumulator (the fold's
 first step has ``ACCUMULATE`` off) into the next accumulator stage, and each chunk's stage is
-committed to the epilogue, which folds the chunk partials in order (``blocks/epilogue.py``). The
+committed to the epilogue, which folds the chunk partials in order. The
 per-element fold of a chunk is the class's `kstep` digit at that chunk exactly as the workspace
 split computes it on another CTA; nothing in the issue order changes.
 """

@@ -23,8 +23,8 @@ import re
 from shutil import which
 import subprocess
 import sys
+import sysconfig
 import tempfile
-import zipfile
 
 import click
 from packaging.requirements import InvalidRequirement, Requirement
@@ -54,7 +54,7 @@ from .version import __version__
 
 # Keep this in sync with ci/cuda-versions.json. The CLI tests enforce it.
 _SUPPORTED_JIT_CACHE_CUDA_VERSIONS = tuple(
-    Version(version) for version in ("12.9", "13.0", "13.4")
+    Version(version) for version in ("12.9", "13.0", "13.4", "13.5")
 )
 
 
@@ -191,21 +191,14 @@ def _detect_jit_cache_target_tags() -> tuple[str, ...]:
 
 
 def _read_jit_cache_provider_tags(
-    shim_wheel: Path, expected_version: str
+    shim_dir: Path, expected_version: str
 ) -> tuple[str, ...]:
-    """Read the provider inventory from an exact shim wheel."""
+    """Read the provider inventory from an exact shim installed into shim_dir."""
     try:
-        with zipfile.ZipFile(shim_wheel) as archive:
-            metadata_paths = [
-                path
-                for path in archive.namelist()
-                if path.endswith(".dist-info/METADATA")
-            ]
-            if len(metadata_paths) != 1:
-                raise ValueError(
-                    f"expected one METADATA file, found {len(metadata_paths)}"
-                )
-            metadata = BytesParser().parsebytes(archive.read(metadata_paths[0]))
+        metadata_paths = sorted(shim_dir.glob("*.dist-info/METADATA"))
+        if len(metadata_paths) != 1:
+            raise ValueError(f"expected one METADATA file, found {len(metadata_paths)}")
+        metadata = BytesParser().parsebytes(metadata_paths[0].read_bytes())
 
         if canonicalize_name(metadata["Name"] or "") != "flashinfer-jit-cache":
             raise ValueError(f"unexpected distribution {metadata['Name']!r}")
@@ -232,10 +225,10 @@ def _read_jit_cache_provider_tags(
         InvalidVersion,
         OSError,
         ValueError,
-        zipfile.BadZipFile,
     ) as error:
         raise click.ClickException(
-            f"Could not read provider inventory from {shim_wheel.name}: {error}"
+            f"Could not read the flashinfer-jit-cache {expected_version} provider "
+            f"inventory: {error}"
         ) from error
 
     if not provider_tags:
@@ -251,36 +244,28 @@ def _get_available_jit_cache_provider_tags(
     index_url: str,
     nightly: bool,
 ) -> tuple[str, ...]:
-    """Download the small shim wheel and return its published provider set."""
+    """Install the small shim into a temporary directory and return its published
+    provider set."""
     with tempfile.TemporaryDirectory(prefix="flashinfer-jit-cache-shim-") as temp_dir:
         cmd = [
-            sys.executable,
-            "-m",
-            "pip",
-            "download",
-            "--disable-pip-version-check",
+            *_get_pip_install_cmd(),
+            "--target",
+            temp_dir,
             "--no-deps",
             "--only-binary=:all:",
-            "--dest",
-            temp_dir,
         ]
         if nightly:
             cmd.append("--pre")
         cmd.extend(["--index-url", index_url, shim_requirement])
         result = subprocess.run(cmd, check=False, capture_output=True, text=True)
         if result.returncode != 0:
+            output = (result.stderr or result.stdout).strip()
             raise click.ClickException(
                 "Could not resolve the flashinfer-jit-cache shim needed to select "
-                f"a minimal provider (pip download exited with {result.returncode})."
+                f"a minimal provider ({cmd[0]} exited with {result.returncode})"
+                + (f":\n{output}" if output else ".")
             )
-
-        shim_wheels = sorted(Path(temp_dir).glob("*.whl"))
-        if len(shim_wheels) != 1:
-            raise click.ClickException(
-                f"Expected one downloaded flashinfer-jit-cache shim, found "
-                f"{len(shim_wheels)}."
-            )
-        return _read_jit_cache_provider_tags(shim_wheels[0], expected_version)
+        return _read_jit_cache_provider_tags(Path(temp_dir), expected_version)
 
 
 def _select_jit_cache_provider_tags(
@@ -323,8 +308,20 @@ def _build_jit_cache_index_url(cuda_index_label: str, nightly: bool) -> str:
     return f"{base_url}/{cuda_index_label}"
 
 
+def _find_uv() -> str | None:
+    """Find uv where it may be when this environment has no pip. `uv run`
+    exports its own path as UV, and `pip install uv` puts it in the
+    environment's scripts directory, which is only on PATH when activated."""
+    candidates = (
+        os.environ.get("UV"),
+        which("uv", path=sysconfig.get_path("scripts")),
+        which("uv"),
+    )
+    return next((uv for uv in candidates if uv and which(uv)), None)
+
+
 def _get_pip_install_cmd() -> list[str]:
-    uv = which("uv")
+    uv = _find_uv()
     if uv is not None:
         try:
             config = (Path(sys.prefix) / "pyvenv.cfg").read_text(encoding="utf-8")
@@ -335,6 +332,11 @@ def _get_pip_install_cmd() -> list[str]:
         )
         if created_by_uv or find_spec("pip") is None:
             return [uv, "pip", "install", "--python", sys.executable]
+    elif find_spec("pip") is None:
+        raise click.ClickException(
+            f"Neither pip nor uv is available to install packages into "
+            f"{sys.prefix}. Install pip into this environment or put uv on PATH."
+        )
     return [sys.executable, "-m", "pip", "install"]
 
 
@@ -603,9 +605,30 @@ def collect_env_cmd(as_json):
         click.echo(format_report(report))
 
 
+def _count_local_cubins() -> int:
+    """Count the kernel binaries in FLASHINFER_CUBIN_DIR without any download."""
+    return sum(
+        1
+        for _, _, names in os.walk(FLASHINFER_CUBIN_DIR)
+        for name in names
+        if name.endswith((".cubin", ".so"))
+    )
+
+
 @cli.command("show-config")
-def show_config_cmd():
+@click.option(
+    "--offline",
+    is_flag=True,
+    help=(
+        "Report local state only: count the cubins already in "
+        "FLASHINFER_CUBIN_DIR instead of listing the cubin repository, and "
+        "skip module registration, which can download kernel headers. "
+        "FLASHINFER_SHOW_CONFIG_OFFLINE=1 does the same."
+    ),
+)
+def show_config_cmd(offline):
     """Show configuration"""
+    offline = offline or os.environ.get("FLASHINFER_SHOW_CONFIG_OFFLINE", "0") == "1"
 
     click.secho("=== Version Info ===", fg="yellow")
     click.secho("FlashInfer version:", fg="magenta", nl=False)
@@ -670,15 +693,26 @@ def show_config_cmd():
     # Section: Downloaded Cubins
     click.secho("=== Downloaded Cubins ===", fg="yellow")
 
-    status = get_artifacts_status()
-    num_downloaded = sum(1 for _, exists in status if exists)
-    total_cubins = len(status)
+    if offline:
+        click.secho(
+            f"{_count_local_cubins()} cubins in {FLASHINFER_CUBIN_DIR}"
+            " (offline: repository not listed)",
+            fg="cyan",
+        )
+    else:
+        status = get_artifacts_status()
+        num_downloaded = sum(1 for _, exists in status if exists)
+        total_cubins = len(status)
 
-    click.secho(f"Downloaded {num_downloaded}/{total_cubins} cubins", fg="cyan")
+        click.secho(f"Downloaded {num_downloaded}/{total_cubins} cubins", fg="cyan")
     click.secho("", fg="white")
 
     # Section: Module Status
     click.secho("=== Module Status ===", fg="yellow")
+
+    if offline:
+        click.secho("Skipped (offline)", fg="cyan")
+        return
 
     module_statuses = _ensure_modules_registered()
     if module_statuses:

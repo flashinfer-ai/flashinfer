@@ -215,9 +215,9 @@ class MegaMoEBf16Frontend:
 
     def _compile_key(self) -> tuple:
         c = self.config
+        # rank is excluded: the kernel takes it at run time (SymBufferHost.rank_idx).
         return (
             c.world_size,
-            c.rank,
             c.num_tokens_per_rank,
             c.num_topk,
             c.num_total_experts,

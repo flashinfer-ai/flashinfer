@@ -19,7 +19,7 @@ limitations under the License.
 # geometry the generated programs are built for). Runs under its own torchrun::
 #
 #     torchrun --nproc_per_node=4 -m pytest \
-#         tests/moe_ep/test_moe_ep_sm107_nvfp4_cake_mega.py -v -m "gpu_4 and arch_rubin"
+#         tests/moe_ep/test_moe_ep_sm107_nvfp4_cake_mega.py -v -m "gpu_resources and arch_rubin"
 #
 # Every rank builds the same global expert bank (fixed seed) and checks its
 # own tokens' output against the reference over the full bank, for each token
@@ -70,6 +70,19 @@ def _require() -> None:
         pytest.skip(f"{cake_programs.LOADER_MODULE} is not available")
 
 
+def _require_tier_toolchain(max_tokens: int) -> None:
+    from flashinfer.jit.cpp_ext import get_cuda_version, is_cuda_version_at_least
+    from flashinfer.moe_ep.backends.mega.kernel.sm107.nvfp4_nvfp4_bf16_cake.cake_plan import (
+        MIN_CUDA_DEDUP,
+        select_tier,
+    )
+
+    if select_tier(max_tokens).dedup and not is_cuda_version_at_least(MIN_CUDA_DEDUP):
+        pytest.skip(
+            f"the dedup tiers need nvcc {MIN_CUDA_DEDUP}+, found {get_cuda_version()}"
+        )
+
+
 @pytest.fixture(scope="module")
 def runtime():
     """The EP runtime (NVSHMEM), bootstrapped once for the module's tests, as a
@@ -116,7 +129,7 @@ def _problem(tokens: int):
     return w13, w2, x, ids, scores
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4, architecture=107)
 @pytest.mark.arch_rubin
 @pytest.mark.parametrize(
     "max_tokens,tokens", [(1024, 1000), (4096, 4096), (8192, 6000)]
@@ -132,6 +145,7 @@ def test_cake_nvfp4_mega_matches_the_reference(
         weight_pack,
     )
 
+    _require_tier_toolchain(max_tokens)
     rank, world = runtime
     w13, w2, x, ids, scores = _problem(tokens)
     pack, norm, scalars = weight_pack(w13, w2, "nvfp4", scaled=scaled, chunk=1)
@@ -227,7 +241,7 @@ def _local_layer(rank, world, max_tokens, w13, w2, scaled):
     return layer, pack, norm, scalars, local_scalars
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4, architecture=107)
 @pytest.mark.arch_rubin
 @pytest.mark.parametrize(
     "max_tokens,tokens", [(1024, 1000), (4096, 4096), (8192, 6000)]
@@ -244,6 +258,7 @@ def test_cake_nvfp4_mega_serves_a_rank_no_route_reaches(
         quantize,
     )
 
+    _require_tier_toolchain(max_tokens)
     rank, world = runtime
     w13, w2 = _problem(1)[:2]
     layer, pack, norm, scalars, local_scalars = _local_layer(
@@ -275,7 +290,7 @@ def test_cake_nvfp4_mega_serves_a_rank_no_route_reaches(
         layer.destroy()
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4, architecture=107)
 @pytest.mark.arch_rubin
 def test_cake_nvfp4_mega_takes_unaligned_and_strided_views(runtime) -> None:
     """Activations that start one or two elements into their storage, and
@@ -310,7 +325,7 @@ def test_cake_nvfp4_mega_takes_unaligned_and_strided_views(runtime) -> None:
         layer.destroy()
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4, architecture=107)
 @pytest.mark.arch_rubin
 def test_cake_nvfp4_mega_matches_the_cutedsl_route() -> None:
     """The same layer inputs through ``sm107_nvfp4_nvfp4_bf16_cutedsl``: the

@@ -189,16 +189,26 @@ class CuteDslSm120GroupedNvfp4Fc1ActOp:
         return CuteDslSm120MoeNvfp4Fc1Act(self.cfg, grid_x)
 
 
-TACTICS = tuple(
-    (bm, bn, epi)
-    for bm, bn in CuteDslSm120GroupedNvfp4Fc1ActOp.TILES
-    for epi in epi_tactics((bm, bn, PLAIN_TILE_K))
-    if CuteDslSm120GroupedNvfp4Fc1ActOp.is_constructible(
-        (bm, bn, PLAIN_TILE_K),
-        epi,
-        ActivationType.Relu2 if bn == 64 else ActivationType.Swiglu,
+# Built on first use: the entries instantiate kernels, which ask CuTe DSL for the
+# target arch through cuInit and would break fork() after import (#4889).
+@functools.cache
+def _tactics():
+    return tuple(
+        (bm, bn, epi)
+        for bm, bn in CuteDslSm120GroupedNvfp4Fc1ActOp.TILES
+        for epi in epi_tactics((bm, bn, PLAIN_TILE_K))
+        if CuteDslSm120GroupedNvfp4Fc1ActOp.is_constructible(
+            (bm, bn, PLAIN_TILE_K),
+            epi,
+            ActivationType.Relu2 if bn == 64 else ActivationType.Swiglu,
+        )
     )
-)
+
+
+def __getattr__(name):
+    if name == "TACTICS":
+        return _tactics()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def split_tactic(tactic):
@@ -433,7 +443,7 @@ class _Fc1ActRunner(TunableRunner):
         )
         return [
             tactic
-            for tactic in TACTICS
+            for tactic in _tactics()
             if CuteDslSm120GroupedNvfp4Fc1ActOp.can_implement(
                 n=n,
                 k=k,

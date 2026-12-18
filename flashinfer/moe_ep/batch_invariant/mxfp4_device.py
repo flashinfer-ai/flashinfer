@@ -5,28 +5,13 @@
 from __future__ import annotations
 
 import cutlass
-from cutlass._mlir import ir
-from cutlass._mlir.dialects import arith, llvm, vector
+from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import Float32, Int32, T, dsl_user_op
+
+from flashinfer.quantization._block_scaled import _ue8m0_roundtrip
 
 from .nvfp4_device import PackedF32 as _PackedF32
 from .nvfp4_device import ScalarF32 as _ScalarF32
-
-
-@dsl_user_op
-def _ue8m0_roundtrip(value: Float32, *, loc=None, ip=None):
-    packed = llvm.inline_asm(
-        T.i32(),
-        [Float32(value).ir_value(loc=loc, ip=ip)],
-        "{\n .reg .b16 sf;\n cvt.rp.satfinite.ue8m0x2.f32 sf, 0f00000000, $1;\n cvt.rn.bf16x2.ue8m0x2 $0, sf;\n}",
-        "=r,f",
-        has_side_effects=False,
-        loc=loc,
-        ip=ip,
-    )
-    pair = llvm.bitcast(ir.Type.parse("vector<2xbf16>"), packed, loc=loc, ip=ip)
-    low = vector.extract(pair, [], [0], loc=loc, ip=ip)
-    return Float32(arith.extf(T.f32(), low, loc=loc, ip=ip))
 
 
 @dsl_user_op

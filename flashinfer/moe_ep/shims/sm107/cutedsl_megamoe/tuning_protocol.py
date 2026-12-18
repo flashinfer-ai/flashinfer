@@ -74,6 +74,42 @@ def _publish_record(context, record):
             logger.warning(f"[Autotuner]: Cannot write MegaMoE cache file: {exc}")
 
 
+def tuning_contract(cfg, execution):
+    import torch
+    from flashinfer.autotuner.autotuner import _collect_metadata
+
+    config = dataclasses.asdict(cfg)
+    if cfg.shared_expert is None:
+        config.pop("shared_expert", None)
+    if not cfg.combine_dedup:
+        config.pop("combine_dedup", None)
+    for key in (*KNOB_KEYS, "rank", "max_tokens_per_rank"):
+        config.pop(key, None)
+    if getattr(cfg, "batch_invariant", False):
+        from flashinfer.moe_ep.backends.mega.kernel.sm100.common.block_scaled_batch_invariant import (
+            block_scaled_batch_invariant_version,
+            block_scaled_batch_invariant_fingerprint,
+        )
+
+        config["batch_invariant_version"] = block_scaled_batch_invariant_version(cfg)
+        config["batch_invariant_fingerprint"] = (
+            block_scaled_batch_invariant_fingerprint(cfg, arch="sm_107")
+        )
+    elif execution is not None and "input_norm_const" in config:
+        config["input_norm_const"] = 1.0
+    device = None
+    if torch.cuda.is_available():
+        props = torch.cuda.get_device_properties(torch.cuda.current_device())
+        device = [props.name, props.major, props.minor, props.multi_processor_count]
+    return {
+        "backend_revision": knob_cache.BACKEND_REVISION,
+        "environment": _collect_metadata(),
+        "config": config,
+        "device": device,
+        **({"execution": execution} if execution is not None else {}),
+    }
+
+
 class RubinTuningProtocol:
     """Collective candidate selection with managed cache compatibility."""
 
@@ -165,43 +201,12 @@ class RubinTuningProtocol:
         )
 
     def _contract(self):
-        import torch
-        from flashinfer.autotuner.autotuner import _collect_metadata
-
-        config = dataclasses.asdict(self.cfg)
-        if self.cfg.shared_expert is None:
-            config.pop("shared_expert", None)
-        if not self.cfg.combine_dedup:
-            config.pop("combine_dedup", None)
-        for key in (*KNOB_KEYS, "rank", "max_tokens_per_rank"):
-            config.pop(key, None)
-        if getattr(self.cfg, "batch_invariant", False):
-            from flashinfer.moe_ep.backends.mega.kernel.sm100.common.block_scaled_batch_invariant import (
-                block_scaled_batch_invariant_version,
-                block_scaled_batch_invariant_fingerprint,
-            )
-
-            config["batch_invariant_version"] = block_scaled_batch_invariant_version(
-                self.cfg
-            )
-            config["batch_invariant_fingerprint"] = (
-                block_scaled_batch_invariant_fingerprint(self.cfg, arch="sm_107")
-            )
-        device = None
-        if torch.cuda.is_available():
-            props = torch.cuda.get_device_properties(torch.cuda.current_device())
-            device = [props.name, props.major, props.minor, props.multi_processor_count]
-        return {
-            "backend_revision": knob_cache.BACKEND_REVISION,
-            "environment": _collect_metadata(),
-            "config": config,
-            "device": device,
-            **(
-                {"execution": self._gather(self.execution_contract)}
-                if self.make_trial is not None
-                else {}
-            ),
-        }
+        return tuning_contract(
+            self.cfg,
+            self._gather(self.execution_contract)
+            if self.make_trial is not None
+            else None,
+        )
 
     def _compatible(self, record, contract, context, measurement):
         if not isinstance(record, dict):

@@ -32,11 +32,15 @@ class BlockScaledSwapAbFc12Extension:
     fc1_done_counter_pointer: Pointer
     fc2_spin_threshold: Int32
     fc1_ready_counter_pointer: Optional[Pointer] = None
+    shared_fc1_done_counter_pointer: Optional[Pointer] = None
+    shared_fc2_spin_threshold: Optional[Int32] = None
 
     def __post_init__(self) -> None:
         if self.sf_vec_size <= 0:
             raise ValueError(f"sf_vec_size must be positive, got {self.sf_vec_size}.")
         object.__setattr__(self, "fc2_spin_threshold", Int32(self.fc2_spin_threshold))
+        if (self.shared_fc1_done_counter_pointer is None) != (self.shared_fc2_spin_threshold is None):
+            raise ValueError("Shared FC1 counter and FC2 threshold must be passed together.")
 
     def __extract_mlir_values__(self) -> List[ir.Value]:
         values: List[ir.Value] = []
@@ -44,6 +48,9 @@ class BlockScaledSwapAbFc12Extension:
         values.extend(extract_mlir_values(self.fc2_spin_threshold))
         if self.fc1_ready_counter_pointer is not None:
             values.extend(extract_mlir_values(self.fc1_ready_counter_pointer))
+        if self.shared_fc1_done_counter_pointer is not None:
+            values.extend(extract_mlir_values(self.shared_fc1_done_counter_pointer))
+            values.extend(extract_mlir_values(self.shared_fc2_spin_threshold))
         return values
 
     def __new_from_mlir_values__(self, values: List[ir.Value]) -> "BlockScaledSwapAbFc12Extension":
@@ -61,6 +68,11 @@ class BlockScaledSwapAbFc12Extension:
         fc1_ready_counter_pointer = (
             rebuild(self.fc1_ready_counter_pointer) if self.fc1_ready_counter_pointer is not None else None
         )
+        shared_fc1_done_counter_pointer = None
+        shared_fc2_spin_threshold = None
+        if self.shared_fc1_done_counter_pointer is not None:
+            shared_fc1_done_counter_pointer = rebuild(self.shared_fc1_done_counter_pointer)
+            shared_fc2_spin_threshold = rebuild(self.shared_fc2_spin_threshold)
         if value_index != len(values):
             raise ValueError(
                 f"BlockScaledSwapAbFc12Extension MLIR value count mismatch: consumed {value_index}, got {len(values)}."
@@ -70,6 +82,8 @@ class BlockScaledSwapAbFc12Extension:
             fc1_done_counter_pointer=fc1_done_counter_pointer,
             fc2_spin_threshold=fc2_spin_threshold,
             fc1_ready_counter_pointer=fc1_ready_counter_pointer,
+            shared_fc1_done_counter_pointer=shared_fc1_done_counter_pointer,
+            shared_fc2_spin_threshold=shared_fc2_spin_threshold,
         )
 
     @cute.jit
@@ -88,6 +102,12 @@ class BlockScaledSwapAbFc12Extension:
                     if spin_peek(counter_pointer, lambda value: value >= work_tile.valid_tokens_in_cta_tile):
                         peek_flag = Int32(peek_ready_bit)
                     phase_and_flags = work_tile.phase_and_flags | peek_flag
+
+            if cutlass.const_expr(self.shared_fc1_done_counter_pointer is not None):
+                if work_tile.phase == Int32(BlockPhase.SharedLinear2):
+                    counter_pointer = self.shared_fc1_done_counter_pointer + work_tile.tile_n_idx
+                    if spin_peek(counter_pointer, lambda value: value >= self.shared_fc2_spin_threshold):
+                        phase_and_flags = work_tile.phase_and_flags | Int32(peek_ready_bit)
 
             if is_fc2:
                 counter_pointer = self.fc1_done_counter_pointer + counter_slot

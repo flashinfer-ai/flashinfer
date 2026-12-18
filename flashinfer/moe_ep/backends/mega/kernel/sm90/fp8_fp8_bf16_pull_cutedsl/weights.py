@@ -137,8 +137,15 @@ def preprocess_mega_weights(
     fp8_scale_mode: Sm90Fp8ScaleMode = "per_tensor",
     fc1_activation_dequant_scale: float = 1.0,
     fc2_activation_dequant_scale: float = 1.0,
+    fc1_weight_layout: str = "interleaved",
 ) -> TransformedMegaWeights:
     """bf16 canonical weights → kernel-ready SM90 FP8 mega layout.
+
+    ``fc1_weight_layout="canonical_tma"`` keeps the FC1 weight bytes in the
+    canonical gate || up row order (the kernel's TMA gathers the 8-row
+    interleave on load); the scales keep their paired gate/up blocks, so the
+    payload is quantized interleaved and its bytes reordered without
+    requantization.
 
     ``fc1_activation_dequant_scale`` / ``fc2_activation_dequant_scale`` are
     the per-tensor static activation calibration scalars (materialized here as
@@ -222,6 +229,19 @@ def preprocess_mega_weights(
     # the SM90 GEMM's TMA descriptors depend on).
     fc1_weight = torch.stack(fc1_q_parts, dim=0).transpose(1, 2)
     fc2_weight = torch.stack(fc2_q_parts, dim=0).transpose(1, 2)
+    if fc1_weight_layout == "canonical_tma":
+        from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.hopper.gateup_layout import (
+            permute_gateup_weight_bytes,
+        )
+
+        # N (gate/up) is axis 2 of the (E, K, N) K-major view; the helper keeps
+        # the dense stride order.
+        fc1_weight = permute_gateup_weight_bytes(fc1_weight, 2, canonical=True)
+    elif fc1_weight_layout != "interleaved":
+        raise ValueError(
+            "fc1_weight_layout must be 'interleaved' or 'canonical_tma'; "
+            f"got {fc1_weight_layout!r}."
+        )
 
     if blockwise:
         # (E, 2I/128, H/128) / (E, H/128, I/128) fp32 — used by the GEMMs.

@@ -94,7 +94,7 @@ void CutlassGroupGemmFP8GroupwiseScaledSM100(
   ffi::CUDADeviceGuard device_guard(float_workspace_buffer.device().device_id);
   auto stream = get_stream(D.device());
   int num_groups = m_indptr.size(0) - 1;
-  int max_m = SFA.size(1);
+  int max_m = static_cast<int>(SFA.size(1) * scale_granularity_m);
   DISPATCH_DLPACK_INPUT_OUTPUT_DTYPE(A.dtype(), D.dtype(), c_type_in, c_type_out, [&] {
     return DISPATCH_SCALE_MAJOR_K(scale_major_mode, SCALE_MAJOR_K, [&] {
       return DISPATCH_MMA_SM(mma_sm, MMA_SM, [&] {
