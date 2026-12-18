@@ -573,6 +573,11 @@ MoeGemmRunner<T, WeightType, OutputType, ScaleBiasType, IsMXFPX, Sm90Wfp4Afp8Mod
     int sm, bool supports_finalize_fusion) {
   std::vector<cutlass_extensions::CutlassGemmConfig> candidate_configs =
       getTmaWarpSpecializedConfigs(sm, supports_finalize_fusion);
+  // SM10x: the SM80 grouped GEMMs never beat the TMA warp-specialized ones, so they are only
+  // offered when no TMA config exists for this type combination.
+  if (sm >= 100 && sm < 110 && !candidate_configs.empty()) {
+    return candidate_configs;
+  }
   std::vector<cutlass_extensions::CutlassGemmConfig> ampere_configs = getAmpereConfigs(sm);
   std::copy(ampere_configs.begin(), ampere_configs.end(), std::back_inserter(candidate_configs));
   return candidate_configs;
