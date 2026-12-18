@@ -1298,3 +1298,4 @@ def test_first_use_of_setting_while_default_stream_is_busy(interleave, base):
 
     expected = run_small_rope(qkv, interleave=interleave, base=base)
     assert_same_outputs(outputs, expected)
+    assert_matches_reference(outputs, qkv, interleave=interleave, base=base)
