@@ -2,9 +2,9 @@
 
 Status: experimental API and experimental backend, JIT-only. Not part of automatic routing.
 
-`flashinfer.gemm.selective_refinement_head` prepares a vocabulary head that returns, for each row
-of a BF16 hidden-state batch, the `k` largest entries of `hidden @ weight.T` with their token ids,
-in order. It does not score every token in BF16. An INT8 copy of the output embedding gives an
+`flashinfer.gemm.selective_topk_head` prepares a vocabulary head that returns, for each row of a
+BF16 hidden-state batch, the `k` largest entries of `hidden @ weight.T` with their token ids, in
+order. It does not score every token in BF16. An INT8 copy of the output embedding gives an
 interval around every score, and only the rows whose interval can reach the top `k` are scored
 again in BF16.
 
@@ -40,10 +40,10 @@ variable. Triton and CuTe DSL (`nvidia-cutlass-dsl`) must be installed.
 
 ```python
 import torch
-from flashinfer.gemm import selective_refinement_head
+from flashinfer.gemm import selective_topk_head
 
 # weight: BF16 [V, D] output embedding on an SM100 GPU.
-head = selective_refinement_head(weight, k=20, max_batch_size=96)  # quantizes and compiles
+head = selective_topk_head(weight, k=20, max_batch_size=96)  # quantizes and compiles
 
 result = head.run(hidden)                    # hidden: BF16 [96, D]
 if bool(result.fell_back):
@@ -152,7 +152,7 @@ the same dimensions (`head.workspace_bytes`, 197 MB at 96 rows for that vocabula
 
 | File | Content |
 | --- | --- |
-| `api.py` | `SelectiveRefinementHead`, the buffers and the launch order |
+| `api.py` | `SelectiveTopKHead`, the buffers and the launch order |
 | `bank.py` | INT8 quantization, the per-row error bound, CPU references of the interval arithmetic |
 | `kernels.py` | Triton kernels: hidden norms, intervals, cutoff, row lists, rescoring, top-k, and the two grouped top-k kernels |
 | `dense.py` | `DenseTopKHead`: projection, grouped top-k |

@@ -12,8 +12,8 @@ top-k scores and token ids of each row:
                        then the grouped top-k.
 ``deepgemm + grouped`` ``dense_topk_head(projection="deep_gemm")``. Present when
                        ``deep_gemm`` is installed.
-``selective``          ``selective_refinement_head``: INT8 screen, then BF16
-                       rescoring of the rows the screen keeps.
+``selective``          ``selective_topk_head``: INT8 screen, then BF16 rescoring
+                       of the rows the screen keeps.
 ``selective, full``    The selective head with ``route="full"``: its rescoring
                        kernel over every vocabulary row.
 
@@ -50,7 +50,7 @@ import torch
 import torch.nn.functional as F
 
 import flashinfer
-from flashinfer.gemm import dense_topk_head, selective_refinement_head
+from flashinfer.gemm import dense_topk_head, selective_topk_head
 from flashinfer.testing import bench_gpu_time
 
 TOPICS = (
@@ -220,7 +220,7 @@ def main():
     )
 
     use_cupti = importlib.util.find_spec("cupti") is not None
-    head = selective_refinement_head(weight, args.k, rows)
+    head = selective_topk_head(weight, args.k, rows)
     dense_heads = {"torch": dense_topk_head(weight, args.k, rows, projection="torch")}
     if importlib.util.find_spec("deep_gemm") is not None:
         dense_heads["deep_gemm"] = dense_topk_head(

@@ -34,11 +34,11 @@ class TopKHeadResult(NamedTuple):
     fell_back: torch.Tensor  # 0-dim bool on the GPU
 
 
-class SelectiveRefinementHead:
+class SelectiveTopKHead:
     """Ordered top-k of ``hidden @ weight.T`` without scoring every token.
 
-    Built by :func:`flashinfer.gemm.selective_refinement_head`. The head owns
-    the INT8 codes of ``weight``, the compiled kernels and every buffer a call
+    Built by :func:`flashinfer.gemm.selective_topk_head`. The head owns the
+    INT8 codes of ``weight``, the compiled kernels and every buffer a call
     writes, so ``run`` allocates nothing and can be captured in a CUDA graph.
     It keeps a reference to ``weight``; the caller must not modify it.
     """

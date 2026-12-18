@@ -30,7 +30,7 @@ _MAX_BATCH_SIZE = 128
 
 
 @flashinfer_experimental_api(feature="selective refinement vocabulary head")
-def selective_refinement_head(
+def selective_topk_head(
     weight: torch.Tensor,
     k: int,
     max_batch_size: int,
@@ -64,15 +64,15 @@ def selective_refinement_head(
 
     Returns
     -------
-    SelectiveRefinementHead
+    SelectiveTopKHead
         ``head.run(hidden, penalty=None, *, live_rows=None, route="selective")``
         returns ``(values, ids, fell_back)``. See
         ``flashinfer/experimental/selective_refinement/README.md``.
     """
     _check_arguments(weight, k, max_batch_size)
-    from ..experimental.selective_refinement import SelectiveRefinementHead
+    from ..experimental.selective_refinement import SelectiveTopKHead
 
-    return SelectiveRefinementHead(weight, k, max_batch_size, max_candidates)
+    return SelectiveTopKHead(weight, k, max_batch_size, max_candidates)
 
 
 @flashinfer_experimental_api(feature="dense top-k vocabulary head")
@@ -88,8 +88,8 @@ def dense_topk_head(
     The returned head runs a full BF16 projection ``hidden @ weight.T`` and then
     a grouped top-k: the largest score of each group of 16 consecutive tokens,
     the best groups by ``flashinfer.top_k``, and a sort of the tokens in those
-    groups. Its output has the layout of :func:`selective_refinement_head`, so
-    it can stand in for that head.
+    groups. Its output has the layout of :func:`selective_topk_head`, so it can
+    stand in for that head.
 
     Parameters
     ----------

@@ -14,8 +14,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 
 Tests of the vocabulary heads of flashinfer.experimental.selective_refinement:
-the selective head (flashinfer.gemm.selective_refinement_head) and the dense
-head (flashinfer.gemm.dense_topk_head).
+the selective head (flashinfer.gemm.selective_topk_head) and the dense head
+(flashinfer.gemm.dense_topk_head).
 
 The interval arithmetic and the argument checks run on the CPU. The kernel
 tests need an SM100 GPU with Triton and CuTe DSL installed. The reference of
@@ -45,7 +45,7 @@ from flashinfer.experimental.selective_refinement.bank import (
     hidden_norm_reference,
     interval_reference,
 )
-from flashinfer.gemm import dense_topk_head, selective_refinement_head
+from flashinfer.gemm import dense_topk_head, selective_topk_head
 
 pytestmark = pytest.mark.filterwarnings(
     "ignore::flashinfer.api_logging.ExperimentalWarning"
@@ -199,21 +199,21 @@ def test_build_bank_rejects_unsupported_weight():
 @pytest.mark.cpu_only
 def test_prepare_rejects_bad_arguments_before_loading_kernels():
     weight = torch.zeros(4096, 128, dtype=torch.bfloat16)
-    assert selective_refinement_head.is_experimental
+    assert selective_topk_head.is_experimental
     with pytest.raises(ValueError, match="2-D"):
-        selective_refinement_head(weight[0], 4, 8)
+        selective_topk_head(weight[0], 4, 8)
     with pytest.raises(ValueError, match="BF16"):
-        selective_refinement_head(weight.float(), 4, 8)
+        selective_topk_head(weight.float(), 4, 8)
     with pytest.raises(ValueError, match="contiguous"):
-        selective_refinement_head(weight[:, ::2], 4, 8)
+        selective_topk_head(weight[:, ::2], 4, 8)
     for k in (0, 65, True, 4.0):
         with pytest.raises(ValueError, match="k must be"):
-            selective_refinement_head(weight, k, 8)
+            selective_topk_head(weight, k, 8)
     for rows in (0, 129, 8.0):
         with pytest.raises(ValueError, match="max_batch_size"):
-            selective_refinement_head(weight, 4, rows)
+            selective_topk_head(weight, 4, rows)
     with pytest.raises(ValueError, match="CUDA"):
-        selective_refinement_head(weight, 4, 8)
+        selective_topk_head(weight, 4, 8)
 
 
 # ---------------------------------------------------------------------------
@@ -227,7 +227,7 @@ VOCAB, DEPTH = 32768, 512
 def head32():
     """Head for 32 rows and k = 20 with its inputs, shared by several tests."""
     weight, hidden = _inputs(VOCAB, DEPTH, 32, seed=3)
-    return selective_refinement_head(weight, 20, 32), weight, hidden
+    return selective_topk_head(weight, 20, 32), weight, hidden
 
 
 @requires_sm100
@@ -244,7 +244,7 @@ def head32():
 )
 def test_selective_equals_full_route(vocab, depth, rows, k):
     weight, hidden = _inputs(vocab, depth, rows, seed=rows)
-    head = selective_refinement_head(weight, k, rows)
+    head = selective_topk_head(weight, k, rows)
     selective = _snapshot(head.run(hidden))
     kept = head.stats()["rows_kept"]
     full = _snapshot(head.run(hidden, route="full"))
@@ -341,7 +341,7 @@ def test_ties_are_ordered_by_token_id():
     weight[outside[1]] = weight[inside]
     for token in outside[2:]:
         weight[token] = weight[edge]
-    head = selective_refinement_head(weight, k, 8)
+    head = selective_topk_head(weight, k, 8)
     selective = _snapshot(head.run(hidden))
     full = _snapshot(head.run(hidden, route="full"))
     assert not selective[2] and not full[2]
@@ -370,13 +370,13 @@ def test_ties_are_ordered_by_token_id():
 def test_fallback_flag_and_full_route():
     k, rows = 20, 32
     weight, hidden = _inputs(VOCAB, DEPTH, rows, seed=5)
-    reference = selective_refinement_head(weight, k, rows)
+    reference = selective_topk_head(weight, k, rows)
     expected = _snapshot(reference.run(hidden))
     assert not expected[2]
 
     # A row list longer than max_candidates: every score is equal, so the
     # screen keeps the whole vocabulary.
-    small = selective_refinement_head(weight, k, rows, max_candidates=VOCAB // 2)
+    small = selective_topk_head(weight, k, rows, max_candidates=VOCAB // 2)
     assert not _snapshot(small.run(hidden))[2]
     _assert_same(_snapshot(small.run(hidden)), expected)
     flat = torch.zeros_like(hidden)
@@ -420,8 +420,8 @@ def test_fallback_flag_and_full_route():
 def test_cuda_graph_replay_with_new_inputs():
     k, rows = 20, 48
     weight, hidden = _inputs(VOCAB, DEPTH, rows, seed=6)
-    eager = selective_refinement_head(weight, k, rows)
-    head = selective_refinement_head(weight, k, rows, max_candidates=VOCAB // 2)
+    eager = selective_topk_head(weight, k, rows)
+    head = selective_topk_head(weight, k, rows, max_candidates=VOCAB // 2)
     staged = hidden.clone()
     live = torch.tensor(rows, dtype=torch.int32, device="cuda")
     graph = torch.cuda.CUDAGraph()
@@ -452,11 +452,11 @@ def test_cuda_graph_replay_with_new_inputs():
 def test_head_rejects_bad_arguments(head32):
     head, weight, hidden = head32
     with pytest.raises(ValueError, match="multiple of 128"):
-        selective_refinement_head(weight[:, :200].contiguous(), 20, 8)
+        selective_topk_head(weight[:, :200].contiguous(), 20, 8)
     with pytest.raises(ValueError, match="too small"):
-        selective_refinement_head(weight[:2000], 20, 8)
+        selective_topk_head(weight[:2000], 20, 8)
     with pytest.raises(ValueError, match="max_candidates"):
-        selective_refinement_head(weight, 20, 8, max_candidates=10)
+        selective_topk_head(weight, 20, 8, max_candidates=10)
     with pytest.raises(ValueError, match="hidden must be"):
         head.run(hidden[:8])
     with pytest.raises(ValueError, match="hidden must be"):
