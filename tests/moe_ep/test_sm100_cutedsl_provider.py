@@ -7,6 +7,7 @@ import torch
 
 from flashinfer import moe_ep
 from flashinfer.moe_ep.core.kernel.registry import create_mega_kernel
+from flashinfer.moe_ep.core.validation.common import MoEEpConfigError
 from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe import sources as native
 from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources import (
     block_scaled,
@@ -136,6 +137,57 @@ def test_internal_blackwell_genphase_geometry_and_scratch():
     assert {candidate["cluster_shape_mn"] for candidate in candidates} == {(4, 1)}
     with pytest.raises(ValueError, match="does not support shared scratch"):
         native.Sm100GenphaseSymmBuffer._build_kernel(config, separate_tmp=True)
+
+
+@pytest.mark.parametrize(
+    "config_type",
+    [
+        moe_ep.Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig,
+        moe_ep.Sm100_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig,
+        moe_ep.Sm100_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig,
+    ],
+)
+def test_internal_blackwell_shared_expert_requires_genphase(config_type, monkeypatch):
+    """Only the GenPhase kernel of the internal provider fuses a shared expert."""
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(
+        block_scaled, "_max_active_clusters", lambda cluster: 148 // cluster
+    )
+    config = config_type(256, 2, shared_expert=moe_ep.Sm100SharedExpertConfig(128))
+    config = dataclasses.replace(
+        config, kernel_name=config.kernel_name + "_internal", kernel_variant="genphase"
+    )
+    bootstrap = moe_ep.BootstrapConfig(world_size=1, rank=0, auto_bootstrap=False)
+    fleet = moe_ep.FleetParams(4, 128, 512)
+
+    def attach(backend):
+        backend.bind_ep_bootstrap(bootstrap)
+        return backend
+
+    unsupported = "Standard does not support a shared expert"
+    standard = dataclasses.replace(config, kernel_variant="inference")
+    with pytest.raises(ValueError, match=unsupported):
+        attach(create_mega_kernel(standard))._workspace_config(fleet)
+    automatic = dataclasses.replace(config, kernel_variant="auto", knobs="auto")
+    with pytest.raises(MoEEpConfigError, match=unsupported):
+        attach(create_mega_kernel(automatic))._eligible(fleet)
+
+    # tune_workspace() on a GenPhase layer selects its candidates the same way.
+    genphase = attach(create_mega_kernel(config))
+    for request in ("auto", "inference"):
+        tuner = attach(genphase.workspace_tuning_backend(config, request))
+        with pytest.raises(MoEEpConfigError, match=unsupported):
+            tuner._eligible(fleet, request)
+
+    pytest.importorskip("cutlass")
+    tuner = attach(genphase.workspace_tuning_backend(config, "genphase"))
+    eligible = tuner._eligible(fleet, "genphase")
+    assert set(eligible) == {"genphase"}
+    assert eligible["genphase"].provider == "cutedsl_internal"
+    assert eligible["genphase"].shared_expert == config.shared_expert
+    kernel = native.Sm100GenphaseSymmBuffer._build_kernel(eligible["genphase"])
+    assert ".cutedsl_internal." in type(kernel).__module__
+    assert kernel.shared_expert
 
 
 def test_outer_selection_admits_both_blackwell_providers(monkeypatch):

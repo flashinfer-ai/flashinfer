@@ -173,6 +173,14 @@ class BlockScaledMoeConfig:
                 raise ValueError(
                     "shared_expert must be Sm100SharedExpertConfig or None."
                 )
+            if (
+                self.provider == "cutedsl_internal"
+                and self.kernel_variant == "inference"
+            ):
+                raise ValueError(
+                    "cutedsl_internal Blackwell Standard does not support a shared "
+                    "expert. Select kernel_variant='genphase'."
+                )
             if self.hidden % 128 or self.activation != "swiglu":
                 raise ValueError(
                     "Shared fusion requires SwiGLU and 128-aligned hidden size."
