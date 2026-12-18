@@ -1139,21 +1139,22 @@ def qsa_sparse_paged_attention(
             "out needs a contiguous last dim and 16-byte aligned base and strides"
         )
     _check_no_aliased_rows(out, "out")
-    _check_no_storage_overlap(
-        out,
-        "out",
-        (
-            ("q", q),
-            ("k_cache", k_cache),
-            ("v_cache", v_cache),
-            ("k_sf", k_sf),
-            ("v_sf", v_sf),
-            ("logical_indices", logical_indices),
-            ("block_table", block_table),
-            ("token_to_req", token_to_req),
-            ("output_gate", output_gate),
-        ),
+    inputs = (
+        ("q", q),
+        ("k_cache", k_cache),
+        ("v_cache", v_cache),
+        ("k_sf", k_sf),
+        ("v_sf", v_sf),
+        ("logical_indices", logical_indices),
+        ("block_table", block_table),
+        ("token_to_req", token_to_req),
+        ("output_gate", output_gate),
     )
+    _check_no_storage_overlap(out, "out", inputs)
+    if workspace_buffer is not None and workspace_buffer.device == q_device:
+        _check_no_storage_overlap(
+            workspace_buffer, "workspace_buffer", (("out", out), *inputs)
+        )
     if num_rows == 0:
         return out
 

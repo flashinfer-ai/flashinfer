@@ -2276,6 +2276,45 @@ def test_storage_overlap_validation_covers_multidimensional_spans():
     qsa_native_mod._check_no_storage_overlap(adjacent, "out", (("q", source),))
 
 
+def test_default_qsa_rejects_aliased_and_overlapping_output(monkeypatch):
+    monkeypatch.setattr(sparse_mod, "get_compute_capability", lambda device: (8, 0))
+    q = torch.empty(2, 8, 256, dtype=torch.bfloat16, device=_DEVICE)
+    k_cache = torch.empty(1, 16, 1, 256, dtype=torch.bfloat16, device=_DEVICE)
+    logical_indices = torch.zeros(2, 2, dtype=torch.int32, device=_DEVICE)
+    block_table = torch.zeros(1, 1, dtype=torch.int32, device=_DEVICE)
+    token_to_req = torch.zeros(2, dtype=torch.int32, device=_DEVICE)
+    gate = torch.empty_like(q)
+    aliased = torch.as_strided(
+        torch.empty(8, 256, dtype=torch.bfloat16, device=_DEVICE),
+        (2, 8, 256),
+        (0, 256, 1),
+    )
+    with pytest.raises(ValueError, match="zero stride"):
+        sparse_mod._qsa_sparse_paged_attention_default(
+            q,
+            k_cache,
+            torch.empty_like(k_cache),
+            logical_indices,
+            block_table,
+            token_to_req,
+            False,
+            aliased,
+            output_gate=gate,
+        )
+    with pytest.raises(ValueError, match="overlap"):
+        sparse_mod._qsa_sparse_paged_attention_default(
+            q,
+            k_cache,
+            torch.empty_like(k_cache),
+            logical_indices,
+            block_table,
+            token_to_req,
+            False,
+            gate,
+            output_gate=gate,
+        )
+
+
 @pytest.mark.cpu_only
 def test_specialized_qsa_rejects_output_overlap():
     q = torch.empty(1, 6, 256, dtype=torch.bfloat16)

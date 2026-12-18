@@ -65,6 +65,7 @@ _INPUT_DTYPES = tuple(_INPUT_FORMAT_CODES)
 _OUTPUT_DTYPES = tuple(_OUTPUT_FORMAT_CODES)
 _FLOAT32_MIN_SUBNORMAL = 2.0**-149
 _FLOAT32_MAX = float(torch.finfo(torch.float32).max)
+_INT32_MAX = 2**31 - 1
 
 
 @functools.cache
@@ -138,7 +139,13 @@ def _check_compatible_input_dtypes(
     )
 
 
-def _check_int(value: Any, name: str, *, minimum: Optional[int] = None) -> int:
+def _check_int(
+    value: Any,
+    name: str,
+    *,
+    minimum: Optional[int] = None,
+    maximum: Optional[int] = None,
+) -> int:
     _check(
         isinstance(value, numbers.Integral) and not isinstance(value, bool),
         f"{name} must be an integer",
@@ -146,6 +153,8 @@ def _check_int(value: Any, name: str, *, minimum: Optional[int] = None) -> int:
     result = int(value)
     if minimum is not None:
         _check(result >= minimum, f"{name} must be at least {minimum}")
+    if maximum is not None:
+        _check(result <= maximum, f"{name} must be at most {maximum}")
     return result
 
 
@@ -379,6 +388,20 @@ def _check_indexer_common(
         and visible_blocks.is_contiguous(),
         "visible_blocks must be contiguous int32 [num_rows]",
     )
+    columns = page_table.shape[1] * page_size
+    _check(
+        max(
+            num_rows,
+            num_heads,
+            num_blocks,
+            page_size,
+            page_table.shape[0],
+            page_table.shape[1],
+            columns,
+        )
+        <= _INT32_MAX,
+        "indexer dimensions exceed the int32 kernel range",
+    )
     return num_rows, num_heads, page_size, page_table.shape[0]
 
 
@@ -566,6 +589,20 @@ def qsa_sparse_paged_attention(
         and token_to_req.is_contiguous(),
         "token_to_req must be contiguous int32 [rows]",
     )
+    _check(
+        max(
+            num_rows,
+            num_qo_heads,
+            num_kv_heads,
+            num_blocks,
+            page_size,
+            block_table.shape[0],
+            block_table.shape[1],
+            logical_indices.shape[1] - 1,
+        )
+        <= _INT32_MAX,
+        "QSA attention dimensions exceed the int32 kernel range",
+    )
     if k_cache.dtype in (torch.float16, torch.bfloat16):
         k_scale = v_scale = 1.0
     _check(
@@ -712,7 +749,9 @@ def qsa_paged_mqa_logits(
         The ``logits`` tensor written in place.
     """
     capability = _check_capability(q.device, "qsa_paged_mqa_logits")
-    decode_query_len = _check_int(decode_query_len, "decode_query_len", minimum=1)
+    decode_query_len = _check_int(
+        decode_query_len, "decode_query_len", minimum=1, maximum=_INT32_MAX
+    )
     num_rows, num_heads, page_size, num_requests = _check_indexer_common(
         q, k_cache, page_table, visible_blocks, logits, "native QSA indexer"
     )
@@ -813,8 +852,10 @@ def qsa_paged_mqa_prefill_logits(
     """
     capability = _check_capability(q.device, "qsa_paged_mqa_prefill_logits")
     max_query_len = _check_int(max_query_len, "max_query_len", minimum=1)
-    query_offset = _check_int(query_offset, "query_offset", minimum=0)
-    num_queries = _check_int(num_queries, "num_queries", minimum=0)
+    query_offset = _check_int(
+        query_offset, "query_offset", minimum=0, maximum=_INT32_MAX
+    )
+    num_queries = _check_int(num_queries, "num_queries", minimum=0, maximum=_INT32_MAX)
     num_rows, num_heads, _, num_requests = _check_indexer_common(
         q, k_cache, page_table, visible_blocks, logits, "native QSA prefill indexer"
     )
@@ -828,6 +869,7 @@ def qsa_paged_mqa_prefill_logits(
         logits.ndim == 2
         and logits.shape[0] == num_queries
         and logits.shape[1] > 0
+        and logits.shape[1] <= _INT32_MAX
         and logits.dtype == torch.float32
         and (logits.shape[1] <= 1 or logits.stride(1) == 1),
         "logits must be float32 [num_queries, logits_width] with a contiguous last dim",

@@ -992,6 +992,7 @@ def test_rejects_invalid_inputs(monkeypatch):
         {"output_gate": gate.half()},
         {"out": gate},
         {"workspace_buffer": torch.empty(8, dtype=torch.uint8, device="cuda")},
+        {"workspace_buffer": gate.view(torch.uint8).reshape(-1)},
     ):
         with pytest.raises(ValueError):
             cake_backend.qsa_sparse_paged_attention(**{**args, **change})

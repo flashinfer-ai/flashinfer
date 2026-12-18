@@ -41,6 +41,7 @@ from .qsa_native import (
     _OUTPUT_DTYPES,
     _check,
     _check_aligned,
+    _check_no_aliased_rows,
     _check_no_storage_overlap,
     _check_scale,
 )
@@ -2574,6 +2575,7 @@ def _qsa_sparse_paged_attention_default(
         _check_aligned(v_sf, "v_sf", 16, sf_stride)
     _check_aligned(output_gate, "output_gate", 16, output_gate.stride())
     _check_aligned(out, "out", 16, out.stride())
+    _check_no_aliased_rows(out, "out")
     _check_no_storage_overlap(
         out,
         "out",
