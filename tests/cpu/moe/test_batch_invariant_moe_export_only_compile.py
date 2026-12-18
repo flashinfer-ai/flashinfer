@@ -23,7 +23,6 @@ SOURCES = (
     "blocks/compile.py",
     "blocks/fp8bs_small.py",
     "blocks/quant_nvfp4.py",
-    "blocks/swap_w4a16.py",
     "route.py",
     "route_plan.py",
     "permute.py",

@@ -1,70 +1,93 @@
 # Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
-"""The W4A16 batch-invariant MoE backend of the unified MoE layer (``BatchInvariantW4A16Config`` ->
-``BatchInvariantW4A16Runner``): the classes ``moe.w4a16.<act>`` (MXFP4 expert weights x bf16 activations) on SM100 /
-SM103 / SM107.
-
-The class is the bf16 class on the decoded weights (:mod:`.spec_w4a16`), so the runner is the bf16 runner
-(:class:`.runner.BatchInvariantBf16Runner`: bf16 activations, every routing input mode, every typed activation, the
-expert-parallel shard as dropped slots, the unfinalized triple) with the MXFP4 weight view and the W4A16 op; its tactics
-are the W4A16 swapped records (the token tile by the rows per expert first, :func:`.api_w4a16._swapped_default`). Its bits
-are the bf16 backend's on ``MoEWeightsW4A16.dequantize()`` for every tactic.
-"""
+"""Adapt the unified W4A16 MoE layer to cuDNN's batch-invariant MXFP4 x BF16 recipe."""
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, List
 
 import torch
 
 from ...batch_invariant.support import LazyNames, unsupported
-from ..api import QuantFormat
-from .runner import BatchInvariantBf16Runner
+from ...utils import _configure_cudnn_compiled_cache
+from ..api import QuantFormat, RoutingInputMode
+from .runner import BatchInvariantBf16Runner, _PackedInputs, _resolve_output_buffer
 from .spec_w4a16 import CLASS, K_ALIGN
 
 
-def _load_names() -> Dict[str, Any]:
-    from .api import keep_weights, kept_weights
-    from .api_w4a16 import MoEWeightsW4A16, _fused_moe_w4a16_run, check_weights
-    from .blocks.swap_w4a16 import (
-        W4A16_DEFAULT_TILES,
-        default_token_tile,
-        w4a16_knobs,
+def _load_cudnn():
+    # Keep support checks and fingerprints usable without the GPU runtime.
+    try:
+        from cudnn import ops
+        from cudnn.moe.batch_invariant.api_w4a16 import MoEWeightsW4A16
+
+        if not all(
+            callable(fn)
+            for fn in (
+                ops.moe_prepare_weights,
+                ops.moe_forward,
+                MoEWeightsW4A16.view,
+                MoEWeightsW4A16.from_view,
+            )
+        ):
+            raise ImportError("cuDNN MoE operators or weight views are unavailable")
+    except (ImportError, AttributeError) as exc:
+        raise ImportError(
+            "BatchInvariantW4A16Config requires cuDNN Frontend with the "
+            "batch-invariant mxfp4_bf16 MoE recipe"
+        ) from exc
+    # These handle-less ops still use the cuDNN Frontend compiled-kernel cache.
+    _configure_cudnn_compiled_cache()
+    return dict(ops=ops, weights_type=MoEWeightsW4A16)
+
+
+_cudnn = LazyNames(_load_cudnn)
+
+
+def prepare_w4a16(w1, w2, chain, device, *, block_scales=None):
+    """Keep the existing weight view so callers can store or replace individual tensors."""
+    from .api import _WeightView, keep_weights, kept_weights
+
+    ops = _cudnn.ops
+    if device is None and block_scales is None:
+        device = w1.device if w1.is_cuda else torch.device("cuda")
+    # cuDNN checks the source devices before packing. Leave same-device inputs
+    # in place so it can stream CPU-resident floating weights one expert at a time.
+    if device is not None and (
+        w1.device != w2.device or any(s.device != w1.device for s in block_scales or ())
+    ):
+        w1, w2 = w1.to(device=device), w2.to(device=device)
+        if block_scales is not None:
+            block_scales = tuple(s.to(device=device) for s in block_scales)
+    w = ops.moe_prepare_weights(
+        w1,
+        w2,
+        recipe="mxfp4_bf16",
+        batch_invariant=True,
+        gated=chain.gated,
+        activation=chain.act,
+        activation_params=chain.params,
+        block_scales=block_scales,
+        device=device,
     )
-    from .schedule import rows_per_expert
-
-    return dict(
-        MoEWeightsW4A16=MoEWeightsW4A16,
-        check_weights=check_weights,
-        keep_weights=keep_weights,
-        kept_weights=kept_weights,
-        fused_moe_w4a16_run=_fused_moe_w4a16_run,
-        W4A16_DEFAULT_TILES=W4A16_DEFAULT_TILES,
-        default_token_tile=default_token_tile,
-        w4a16_knobs=w4a16_knobs,
-        rows_per_expert=rows_per_expert,
-    )
-
-
-_names = LazyNames(_load_names)
+    view = _WeightView(w.view())
+    _, ticket = kept_weights(view, CLASS)
+    keep_weights(view, ticket, CLASS, w, cache_operands=False)
+    return view
 
 
 class BatchInvariantW4A16Runner(BatchInvariantBf16Runner):
-    """The unified layer's runner for the batch-invariant W4A16 MoE classes."""
+    """cuDNN owns routing, both grouped GEMMs, the tile selection and the combine."""
 
     backend_key = "batch_invariant_w4a16"
     supported_quant_variants = ((QuantFormat.MXFP4, QuantFormat.BF16),)
-
     CLASS = CLASS
-    # H and I in whole 128-element decode stages (the hidden rows' rule of the pack and the intermediate size's)
     ROW_ALIGN = K_ALIGN
     ROW_RULE = "a positive multiple of 128 (whole 128-element decode stages of the MXFP4 weight)"
-    TACTIC_TAG = "moe.w4a16-v2"  # v2: the W4A16 swapped records at every token count (the wide token tiles)
+    TACTIC_TAG = "moe.w4a16-cudnn-v1"
     N_WEIGHT_TENSORS = 4
 
     def _act_tensors(self, act) -> List[torch.Tensor]:
-        """The bf16 rows, refused at a storage offset that is not a multiple of 16 bytes (the gather's vector loads), as
-        ``fused_moe_w4a16`` refuses them (the mxfp8 and fp4 runners' rule)."""
         xs = super()._act_tensors(act)
         if xs[0].data_ptr() % 16:
             raise unsupported(
@@ -75,48 +98,97 @@ class BatchInvariantW4A16Runner(BatchInvariantBf16Runner):
         return xs
 
     def _read_weights(self, view):
-        w, ticket = _names.kept_weights(view, CLASS)
-        if w is not None:
-            return w, None
-        w = _names.MoEWeightsW4A16.from_view(view)
+        from .api import keep_weights, kept_weights
 
-        def pending() -> None:
-            _names.check_weights(w)
-            _names.keep_weights(view, ticket, CLASS, w)
+        w, ticket = kept_weights(view, CLASS)
+        if w is None:
+            w = _cudnn.weights_type.from_view(view)
+            keep_weights(view, ticket, CLASS, w, cache_operands=False)
+        return w, None
 
-        return w, pending
-
-    def _weight_tensors(self, w) -> List[torch.Tensor]:
+    def _weight_tensors(self, w):
         return [w.w1i, w.s1t, w.w2, w.s2t]
 
-    def _weights_from_tensors(self, a, tensors: List[torch.Tensor]):
-        w1i, s1t, w2, s2t = tensors
-        return _names.MoEWeightsW4A16(w1i, s1t, w2, s2t, a.gated, a.act, a.params)
+    def _weights_from_tensors(self, a, tensors):
+        return _cudnn.weights_type(*tensors, a.gated, a.act, a.params)
 
-    def _ranked(self, T: int, H: Optional[int] = None):
-        """The W4A16 swapped records of both GEMMs: the default token tile for the rows per expert (of the global routing),
-        then its neighbours (any record gives the same bits). ``H`` does not enter: the records follow the rows alone."""
-        cfg = self.config
-        tiles = _names.W4A16_DEFAULT_TILES
-        rows = _names.rows_per_expert(T, cfg.routing.top_k, cfg.routing.num_experts)
-        first = tiles.index(_names.default_token_tile(rows))
-        order = sorted(range(len(tiles)), key=lambda i: abs(i - first))[:3]
-        recs = [_names.w4a16_knobs(tiles[i]) for i in order]
-        return recs, recs
+    def pack_inputs(self, act, weights):
+        xs, w = self._validate_layer_inputs(act, weights)
+        if act.routing_input_mode is RoutingInputMode.FromLogits:
+            routing = [act.routing_logits]
+            if act.routing_bias is not None:
+                routing.append(act.routing_bias)
+        else:
+            routing = [act.topk_ids, act.topk_weights]
+        packed = _PackedInputs(xs + self._weight_tensors(w) + routing)
+        packed.weights = w
+        has_output = self.config.finalize.do_finalize and act.output is not None
+        if has_output:
+            x = xs[0]
+            packed.append(
+                _resolve_output_buffer(
+                    act, x.shape[0], x.shape[1], x.device, True, type(self).__name__
+                )
+            )
+        packed.launch_state = (act.routing_input_mode, has_output)
+        return packed
 
-    def _launch(self, x, ids, wts, w, out, c1, c2, plan, inputs):
-        """The op on the validated pack (:meth:`.runner.BatchInvariantMoeRunnerBase._launch`'s, with the W4A16 op)."""
-        T, H = x.shape
-        k, E, I = ids.shape[1], w.num_experts, w.intermediate_size
-        if not self.config.finalize.do_finalize:
-            _, im = _names.fused_moe_w4a16_run(
-                x, ids, wts, w, out, c1, c2, T, H, k, E, I,
-                plan=plan, return_intermediates=True, finalize=False,
-            )  # fmt: skip
-            weights_dtype = getattr(inputs, "weights_dtype", torch.float32)
-            return [im["y"], wts.to(weights_dtype), im["dest"].reshape(-1)]
-        _names.fused_moe_w4a16_run(
-            x, ids, wts, w, out, c1, c2, T, H, k, E, I,
-            plan=plan, w_round=getattr(inputs, "w_round", False),
-        )  # fmt: skip
-        return out
+    def get_valid_tactics(self, inputs, profile):
+        self._require_built()
+        return [0]
+
+    def forward(
+        self,
+        inputs: List[torch.Tensor],
+        tactic: Any = -1,
+        do_preparation: bool = False,
+        *,
+        launch_state=None,
+        **kwargs,
+    ):
+        self._require_built()
+        if tactic not in (-1, None, 0):
+            raise ValueError(f"Unknown cuDNN W4A16 tactic {tactic!r}")
+        start = 1 + self.N_WEIGHT_TENSORS
+        w = getattr(inputs, "weights", None)
+        if w is None:
+            # Profiling may rebuild the tensor list without its Python attributes.
+            w = self._weights_from_tensors(self._activation(), inputs[1:start])
+        state = getattr(inputs, "launch_state", launch_state)
+        if state is None:
+            raise ValueError("W4A16 requires the routing mode from pack_inputs")
+        mode, has_output = state
+        if mode is RoutingInputMode.FromLogits:
+            routing = dict(
+                routing_logits=inputs[start],
+                top_k=self.config.routing.top_k,
+                routing_method=self._method.name,
+                routing_bias=inputs[start + 1] if self._method.bias else None,
+                routing_scale=self._scale_tensor() if self._method.scaled else None,
+            )
+        elif mode in (
+            RoutingInputMode.UnpackedPrecomputed,
+            RoutingInputMode.PackedPrecomputed,
+        ):
+            routing = dict(
+                topk_ids=inputs[start],
+                topk_weights=inputs[start + 1],
+                packed=mode is RoutingInputMode.PackedPrecomputed,
+            )
+        else:
+            raise ValueError("W4A16 requires the routing mode from pack_inputs")
+        finalize = self.config.finalize.do_finalize
+        result = _cudnn.ops.moe_forward(
+            inputs[0],
+            w,
+            batch_invariant=True,
+            local_expert_offset=self._local_experts()[0],
+            num_experts=self.config.routing.num_experts,
+            finalize=finalize,
+            **routing,
+        )
+        if not finalize:
+            return list(result)
+        # The cuDNN forward allocates its result. Only copy for an explicit output buffer.
+        out = result["output"]
+        return inputs[-1].copy_(out) if has_output else out

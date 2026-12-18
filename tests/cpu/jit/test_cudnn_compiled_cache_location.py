@@ -40,6 +40,19 @@ def test_batch_invariant_gemm_configures_cache_without_a_handle(monkeypatch, cal
     assert calls == [jit_env.FLASHINFER_CACHE_DIR / "cudnn_frontend" / "compiled_plans"]
 
 
+def test_batch_invariant_w4a16_moe_configures_cache_without_a_handle(
+    monkeypatch, calls
+):
+    pytest.importorskip(
+        "cudnn.moe.batch_invariant.api_w4a16", exc_type=ModuleNotFoundError
+    )
+    from flashinfer.fused_moe.batch_invariant import runner_w4a16
+
+    monkeypatch.delenv("CUDNN_FRONTEND_COMPILED_CACHE", raising=False)
+    runner_w4a16._load_cudnn()
+    assert calls == [jit_env.FLASHINFER_CACHE_DIR / "cudnn_frontend" / "compiled_plans"]
+
+
 def test_a_user_location_is_never_overridden(monkeypatch, calls, tmp_path):
     monkeypatch.setenv("CUDNN_FRONTEND_COMPILED_CACHE", str(tmp_path))
     assert utils._configure_cudnn_compiled_cache() is None

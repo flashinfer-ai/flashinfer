@@ -1,7 +1,7 @@
-"""GPU time of the op-level forward of the batch-invariant W4A16 MoE (MXFP4 weights x bf16 activations) against the
-bf16 batch-invariant class on the same weights dequantized: ``fused_moe_w4a16`` / ``fused_moe`` (plan, gather, both grouped
-GEMMs, combine; no router, no ``MoELayer``), pre-routed random top-k, at the Kimi-K3 expert shape by default (H 3584,
-I 3072, top-16, SiTU 4 / 25).
+"""Compare batch-invariant W4A16 and BF16 forwards through ``MoELayer`` on the same MXFP4 checkpoint.
+Both layers use precomputed random top-k routing. The timed region includes the permutation, expert GEMMs,
+activation and combine. Checkpoint preparation and the bitwise output check run before timing.
+The default is the Kimi-K3 expert shape (H 3584, I 3072, top-16, SiTU 4 / 25).
 
 Each forward is captured in a CUDA graph and timed by ``bench_gpu_time(enable_cupti=True, use_cuda_graph=True,
 cold_l2_cache=True)``: the L2 is flushed before each replay, a replay's time is the CUPTI span from its first kernel's start
@@ -14,53 +14,104 @@ figure is the median of a backend's replays over its two blocks. ``--raw`` write
 
 import argparse
 import contextlib
+import functools
 import json
 import statistics
+import sys
+from pathlib import Path
+
+if not __package__:
+    for checkout in Path(__file__).resolve().parents:
+        if (checkout / "flashinfer/fused_moe/__init__.py").is_file():
+            sys.path.insert(0, str(checkout))
+            break
 
 import torch
 
-from flashinfer.fused_moe.batch_invariant.api import fused_moe
-from flashinfer.fused_moe.batch_invariant.api_w4a16 import (
-    MoEWeightsW4A16,
-    fused_moe_w4a16,
-)
+import flashinfer.fused_moe as moe
+from flashinfer.fused_moe.batch_invariant.reference_w4a16 import decode_mxfp4
 from flashinfer.testing import bench_gpu_time
-
 
 ABBA = ("bf16", "w4a16", "w4a16", "bf16")
 
 
+def _prepare(E, H, I, k, max_tokens, g):
+    activation = moe.SiTU(gate_scale=4.0, linear_scale=25.0)
+
+    def layer(backend, quant):
+        return moe.MoELayer(
+            moe.MoEConfig(
+                routing=moe.RoutingConfig(num_experts=E, top_k=k),
+                quant=quant,
+                experts=moe.ExpertConfig(intermediate_size=I, hidden_size=H),
+                activation=activation,
+                backend=moe.BackendOptions((backend,)),
+                execution=moe.ExecutionConfig(tune_max_num_tokens=max_tokens),
+            )
+        )
+
+    bf16 = moe.BatchInvariantBf16Config()
+    w4a16 = moe.BatchInvariantW4A16Config()
+    layers = {
+        "bf16": layer(bf16, moe.QuantConfig()),
+        "w4a16": layer(w4a16, moe.QuantConfig(weight=moe.QuantFormat.MXFP4)),
+    }
+
+    def checkpoint(n, width):
+        return (
+            torch.randint(
+                256, (E, n, width // 2), generator=g, dtype=torch.uint8
+            ).cuda(),
+            torch.randint(
+                118, 130, (E, n, width // 32), generator=g, dtype=torch.uint8
+            ).cuda(),
+        )
+
+    c1, s1 = checkpoint(2 * I, H)
+    c2, s2 = checkpoint(H, I)
+    weights = moe.MoEWeightPack({})
+    weights.prepare_for(
+        "batch_invariant_bf16",
+        bf16.prepare_weights(
+            decode_mxfp4(c1, s1), decode_mxfp4(c2, s2), activation=activation
+        ),
+    )
+    weights.prepare_for(
+        "batch_invariant_w4a16",
+        w4a16.prepare_quantized_weights(c1, s1, c2, s2, activation=activation),
+    )
+    return layers, weights
+
+
 def bench(E, H, I, k, tokens, repeat, raw=None):
     g = torch.Generator().manual_seed(0)
-    # random codes with scales around 2^0: every code and the scales' common range, no overflow
-    w = MoEWeightsW4A16.from_quantized(
-        torch.randint(
-            0, 256, (E, 2 * I, H // 2), generator=g, dtype=torch.uint8
-        ).cuda(),
-        torch.randint(
-            118, 130, (E, 2 * I, H // 32), generator=g, dtype=torch.uint8
-        ).cuda(),
-        torch.randint(0, 256, (E, H, I // 2), generator=g, dtype=torch.uint8).cuda(),
-        torch.randint(118, 130, (E, H, I // 32), generator=g, dtype=torch.uint8).cuda(),
-        act="situ",
-        params=(4.0, 25.0, None),
-    )
-    wb = w.dequantize()
+    layers, weights = _prepare(E, H, I, k, max(tokens), g)
     for T in tokens:
         ids = torch.stack([torch.randperm(E, generator=g)[:k] for _ in range(T)])
         ids = ids.to(torch.int32).cuda()
         sc = torch.rand(T, k, generator=g).cuda()
         sc = (sc / sc.sum(-1, keepdim=True)).float()
         x = (torch.randn(T, H, generator=g) * 0.5).to(torch.bfloat16).cuda()
-        backends = {"bf16": (fused_moe, wb), "w4a16": (fused_moe_w4a16, w)}
-        for op, weights in backends.values():  # compile and warm both before any timing
-            op(x, ids, sc, weights)
+        # Keep the FP32 routing weights at full precision in both paths.
+        inputs = moe.MoEActivationPack(
+            x,
+            None,
+            topk_ids=ids,
+            topk_weights=sc,
+            routing_input_mode=moe.RoutingInputMode.UnpackedPrecomputed,
+        )
+        reference = layers["bf16"](inputs, weights)
+        actual = layers["w4a16"](inputs, weights)
+        if not torch.isfinite(reference).all() or not torch.equal(
+            actual.view(torch.uint8), reference.view(torch.uint8)
+        ):
+            raise RuntimeError(f"W4A16/BF16 bitwise check failed for E={E}, T={T}")
+        del reference, actual
         torch.cuda.synchronize()
-        samples = {name: [] for name in backends}
+        samples = {name: [] for name in layers}
         for pos, name in enumerate(ABBA):
-            op, weights = backends[name]
             times = bench_gpu_time(
-                lambda op=op, weights=weights: op(x, ids, sc, weights),
+                functools.partial(layers[name], inputs, weights),
                 enable_cupti=True,
                 use_cuda_graph=True,
                 cold_l2_cache=True,
