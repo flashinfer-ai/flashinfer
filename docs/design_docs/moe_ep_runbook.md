@@ -1042,7 +1042,7 @@ The raw megakernel config must be wrapped in `MegaConfig` — `MoEEpLayer` route
 
 The SM100 NVFP4, MXFP8, and MXFP8-activation/MXFP4-weight CuTe DSL configs
 accept `shared_expert=Sm100SharedExpertConfig(intermediate_size=...)` with
-`kernel_variant="genphase"`.
+`kernel_variant="inference"`, `"genphase"` or `"auto"`.
 Nest one replicated `MoEWeightPack` on each rank in the routed pack's
 `shared_expert` field. The shared FC1 and FC2 weights have shapes
 `[1, 2 * shared_intermediate, hidden]` and `[1, hidden, shared_intermediate]`.
@@ -1052,12 +1052,31 @@ The shared FFN uses MXFP8 on both GEMMs and contributes one BF16 row per
 live input token to the regular output reduction. BF16 hidden states can
 feed both branches. With prequantized routed activations in a different
 format, supply BF16 `MoEEpTensors.shared_hidden_states` or matching
-MXFP8 data with row-major E8M0 `shared_scales`.
+MXFP8 data with row-major E8M0 `shared_scales`. The shared FFN applies the
+routed `gate_up_clamp`.
 
-Fusion is opt-in and requires one NVLink domain, uniform clusters, default
-SwiGLU constants, separate BF16 reduction, and 128-aligned hidden and shared
-intermediate dimensions. For startup tuning, specify
-`kernel_variant="genphase"` in `tune_workspace()` to search GenPhase knobs.
+`knobs="auto"` and `tune_workspace()` keep the shared expert in every
+candidate, and a workspace created from the returned variant and knobs runs
+it. Workspaces in a `create_workspace_group()` share scratch and keep their
+own shared input and output buffers.
+
+Fusion is opt-in and requires one NVLink domain, default SwiGLU constants,
+non-batch-invariant execution, separate BF16 reduction, `finalize_mode=AUTO`
+or `DEFAULT`, no `num_valid_tokens_tensor`, no per-token FC1 scales, and
+128-aligned hidden and shared intermediate dimensions. Standard inference
+returns tokens through the epilogue warps and otherwise accepts the
+routed-only launches, including N256 tiles and 4x1 clusters with a 2x1
+fallback, so its tuning candidates are the routed-only ones. A mixed-cluster
+launch in `atomic_counter` mode rejects a shared expert configured with
+`grid_stride` when its kernel is built, and tuning skips those candidates;
+leave that shared-expert setting unset for such launches. GenPhase
+requires uniform clusters and keeps its 1024-row
+capacity limit and grouped schedule. Both variants run
+the shared FFN and the top-k reduce on the rows of the launch only and stage
+the shared input for those rows rounded up to 256, so a workspace with more
+capacity does not pay for the rows beyond that. Shared input rows past the
+live rows rounded up to 256 and output rows past the live rows keep their
+previous contents; a CUDA graph keeps the row count it was captured with.
 
 ## Sharing scratch between MegaMoE workspaces
 
