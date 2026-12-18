@@ -749,6 +749,8 @@ class DirectGemm:
             ]
             stmatrix_x4(sA + s * self.a_bytes + a_addr, [v, v, v, v])
             stmatrix_x4(sASF + s * self.sf_bytes + s_addr, w)
-        cute.arch.barrier()
+        # Each writer orders its stores before the async reads, then the
+        # barrier publishes them to the thread that issues the MMAs.
         cute.arch.fence_proxy("async.shared", space="cta")
+        cute.arch.barrier()
         return gs
