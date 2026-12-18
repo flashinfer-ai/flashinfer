@@ -15,6 +15,7 @@
 """CPU tests for the sparse MLA row-persistent schedule selection."""
 
 import pytest
+import torch
 
 from flashinfer.attention.prims_ts.variants.mla_decode.kernel import (
     sparse_selection as policy,
@@ -45,6 +46,24 @@ def test_eligible_plan_selects_row_persistent():
     assert profile == policy.RowPersistentProfile(
         policy.resolve_row_persistent_min_rows(SMS, 2048), 2048, 4.0
     )
+
+
+@pytest.mark.cpu_only
+def test_fp8_probability_residual_reaches_the_compile_spec():
+    from flashinfer.attention.prims_ts.variants.mla_decode.launch import (
+        make_row_persistent_compile_spec,
+    )
+
+    profile = policy.select_sparse_mla_row_persistent(**ELIGIBLE, p_residual=True)
+    assert profile.p_residual is True
+    spec = make_row_persistent_compile_spec(torch.device("cuda", 0), profile, True)
+    assert spec.p_residual is True
+    plain = make_row_persistent_compile_spec(
+        torch.device("cuda", 0),
+        policy.select_sparse_mla_row_persistent(**ELIGIBLE),
+        True,
+    )
+    assert plain.p_residual is False and plain != spec
 
 
 @pytest.mark.cpu_only

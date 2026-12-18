@@ -353,7 +353,7 @@ def resolve_sparse_mla_plan(
     takes host-float scales); they do not affect geometry or workspace sizing.
     """
     # Imported here: tuning_rescale_threshold wraps common.tuning in __init__.
-    from . import tuning_rescale_threshold
+    from . import tuning_fp8_probability_residual, tuning_rescale_threshold
     import cutlass
     from flashinfer.attention.prims_ts.variants.mla_decode.kernel.latency_1cta.config import (
         MlaProfile,
@@ -608,6 +608,7 @@ def resolve_sparse_mla_plan(
         return_lse=return_lse,
         has_output_quant=output_quant is not None,
         softmax_rescale_threshold_log2=softmax_rescale_threshold_log2,
+        p_residual=tuning_fp8_probability_residual(tuning),
         host_scales=not any(
             isinstance(scale, torch.Tensor)
             for scale in (softmax_scale, output_scale, kv_cache_scale)

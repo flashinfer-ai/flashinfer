@@ -2305,6 +2305,14 @@ def tuning_rescale_threshold(tuning: object) -> Optional[float]:
     return tuning.softmax_rescale_threshold_log2
 
 
+def tuning_fp8_probability_residual(tuning: object) -> bool:
+    if tuning is None:
+        return False
+    if not isinstance(tuning, AttentionTuning):
+        raise TypeError("tuning must be an AttentionTuning or None")
+    return bool(tuning.fp8_probability_residual)
+
+
 __all__ = [
     "AttentionTuning",
     "BatchMLADecodePagedTSWrapper",

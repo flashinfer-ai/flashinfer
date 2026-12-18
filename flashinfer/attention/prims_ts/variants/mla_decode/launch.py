@@ -123,12 +123,14 @@ class MLAWorkspaceViews:
 @dataclass(frozen=True)
 class RowPersistentCompileSpec:
     """Compile identity of the row-persistent sparse kernel: the index capacity, the
-    softmax headroom and PDL; rows, pool rows, the index stride and scales are runtime."""
+    softmax headroom, PDL and the FP8 P residual; rows, pool rows, the index stride and
+    scales are runtime."""
 
     device_index: int
     max_topk: int
     softmax_rescale_threshold_log2: float
     enable_pdl: bool
+    p_residual: bool = False
 
 
 def bind_mla_workspace(
@@ -361,6 +363,7 @@ def compile_mla_row_persistent(compile_spec: RowPersistentCompileSpec):
         compile_spec.softmax_rescale_threshold_log2,
         compile_spec.enable_pdl,
         ROW_PERSISTENT_COMPILE_OPTIONS,
+        compile_spec.p_residual,
     )
 
 
@@ -681,7 +684,11 @@ def make_row_persistent_compile_spec(
 ) -> RowPersistentCompileSpec:
     index = device.index if device.index is not None else torch.cuda.current_device()
     return RowPersistentCompileSpec(
-        index, profile.max_topk, profile.softmax_rescale_threshold_log2, enable_pdl
+        index,
+        profile.max_topk,
+        profile.softmax_rescale_threshold_log2,
+        enable_pdl,
+        profile.p_residual,
     )
 
 

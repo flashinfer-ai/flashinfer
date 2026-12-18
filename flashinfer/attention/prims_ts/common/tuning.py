@@ -50,9 +50,18 @@ class AttentionTuning:
             quantize ``P`` at ``448 * 2**-T`` instead of ``448``. Schedules
             without deferred-anchor support (such as FMHA Swaps-MMA-AB) keep
             exact rescaling.
+        fp8_probability_residual: Also feed the E5M2 rounding residual of the
+            E4M3 ``P`` to the PV MMA for tiles with subnormal E4M3 ``P``. Only the
+            SM107 96-head row-persistent sparse MLA schedule uses it; other
+            schedules ignore it. A threshold of ``T`` binades moves the E4M3
+            window down by ``T``, which costs peaked rows their small
+            probabilities; with the residual, ``T = 8`` keeps exact-rescale
+            accuracy or better while ``O`` is rescaled only when a row maximum
+            grows by more than ``T``.
     """
 
     softmax_rescale_threshold_log2: Optional[float] = None
+    fp8_probability_residual: bool = False
 
 
 # Backward-compatible alias preserved for MLA decode callers.

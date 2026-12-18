@@ -37,6 +37,13 @@ Warps: 0-2 / 4-6 softmax (row = head = TMEM lane, keys 0..31 / 32..63 of the til
 warp 3 also runs the CLC row scheduler); 12 MMA; 13 Q TMA loads. P is E4M3 scaled by
 448 * 2**-headroom relative to a lazily updated per-head anchor (``headroom`` = the plan's
 softmax_rescale_threshold_log2); O^T is rescaled only when an anchor moves.
+
+``p_residual`` (MLAAttentionTuning.fp8_probability_residual) also stores the E4M3 rounding
+residual of P as E5M2 (3 more P^T stages) and, for tiles whose E4M3 P has subnormal entries,
+adds a second PV group with it. The headroom shifts the E4M3 window down by T binades, so
+small probabilities of peaked rows fall into E4M3 subnormals; the residual restores them, and
+a large T (rare O^T rescales, whose TMEM store-back dominates T ~ 0) keeps exact-rescale
+accuracy or better.
 """
 
 from __future__ import annotations
@@ -185,11 +192,15 @@ def row_persistent_sparse_mla_kernel(
     top_k_static: cutlass.Constexpr,
     headroom: cutlass.Constexpr,
     enable_pdl: cutlass.Constexpr,
+    p_residual: cutlass.Constexpr,
     qk_tmem,
     qk_smem,
     pv_fill,
     pv_use,
     pv_last,
+    pv2_fill,
+    pv2_use,
+    pv2_last,
     sub_mma,
     kv_layout,
     rope_layout,
@@ -250,6 +261,15 @@ def row_persistent_sparse_mla_kernel(
         1024,
         p_layout.inner,
     )
+    sp2 = sp
+    if cutlass.const_expr(p_residual):
+        # E5M2 rounding residual of P, the B operand of the second PV group.
+        sp2 = smem.allocate_tensor(
+            cutlass.Float8E5M2,
+            cute.append(p_layout.outer, cute.make_layout(P_STAGES, stride=HEADS * KT)),
+            1024,
+            p_layout.inner,
+        )
     selected = smem.allocate_tensor(cutlass.Int32, cute.make_layout((KT, KV_STAGES)))
     vmask = smem.allocate_tensor(cutlass.Int32, cute.make_layout((4, KV_STAGES)))
     halfmax = smem.allocate_tensor(
@@ -257,6 +277,10 @@ def row_persistent_sparse_mla_kernel(
     )  # head, half, parity
     alpha = smem.allocate_tensor(cutlass.Float32, cute.make_layout((HEADS, P_STAGES)))
     cflag = smem.allocate_tensor(cutlass.Int32, cute.make_layout((3, P_STAGES)))
+    rflag = cflag
+    if cutlass.const_expr(p_residual):
+        # Per (quadrant, key half, P stage): the tile has E4M3-subnormal P, so PV adds the residual.
+        rflag = smem.allocate_tensor(cutlass.Int32, cute.make_layout((3, 2, P_STAGES)))
     hsum = smem.allocate_tensor(cutlass.Float32, cute.make_layout((HEADS, 2)))
     # Per-head 1/sum (times the output scale), double-buffered by row parity: softmax may
     # finish a short next row before the epilogue has read this one.
@@ -335,6 +359,7 @@ def row_persistent_sparse_mla_kernel(
             cute.make_layout((1, coords.shape[1], coords.shape[2])), cutlass.Float32
         )
         pk = cute.make_rmem_tensor(32, fp8)
+        pk2 = cute.make_rmem_tensor(32, cutlass.Float8E5M2)
         g = cutlass.Int32(0)
         sl_n = row_length(lengths, cta, num_tokens)
         tok = cta
@@ -420,6 +445,16 @@ def row_persistent_sparse_mla_kernel(
                     part = part + sc[j]
                 lsum = lsum + part
                 pk.store(sc.load().to(fp8))
+                if cutlass.const_expr(p_residual):
+                    # P = E4M3(P) + E5M2(P - E4M3(P)): the residual is at most 2^-4 |P|, or the
+                    # E4M3 subnormal step, and E5M2 holds it down to 2^-16.
+                    pk_v = cute.make_tensor(pk.iterator, cute.make_layout(sc.shape))
+                    pk2_v = cute.make_tensor(pk2.iterator, cute.make_layout(sc.shape))
+                    pk2_v.store(
+                        (sc.load() - pk_v.load().to(cutlass.Float32)).to(
+                            cutlass.Float8E5M2
+                        )
+                    )
                 # Correction requests (half 0 owns the alpha write for its head).
                 anyneed = cute.arch.vote_any_sync(need)
                 if g >= P_STAGES:
@@ -430,10 +465,33 @@ def row_persistent_sparse_mla_kernel(
                         cflag[qd, ps] = cutlass.Int32(0)
                         if anyneed:
                             cflag[qd, ps] = cutlass.Int32(1)
+                if cutlass.const_expr(p_residual):
+                    # The residual matters where E4M3 P is subnormal (bytes 1..7 for P >= 0): that
+                    # is where a headroom of T binades costs precision. SWAR over the 32 bytes.
+                    pw = cute.recast_tensor(pk, cutlass.Uint32)
+                    acc = cutlass.Uint32(0)
+                    for k in cutlass.range_constexpr(8):
+                        w = pw[k]
+                        acc = acc | (
+                            (~(w + cutlass.Uint32(0x78787878)))
+                            & (w + cutlass.Uint32(0x7F7F7F7F))
+                        )
+                    sub = cute.arch.vote_any_sync(
+                        (acc & cutlass.Uint32(0x80808080)) != cutlass.Uint32(0)
+                    )
+                    if lane == 0:
+                        rflag[qd, half, ps] = cutlass.Int32(0)
+                        if sub:
+                            rflag[qd, half, ps] = cutlass.Int32(1)
                 dst = cute.local_tile(sp[None, None, ps], (1, 32), (head, half))
                 cute.autovec_copy(
                     cute.make_tensor(pk.iterator, cute.make_layout((1, 32))), dst
                 )
+                if cutlass.const_expr(p_residual):
+                    dst2 = cute.local_tile(sp2[None, None, ps], (1, 32), (head, half))
+                    cute.autovec_copy(
+                        cute.make_tensor(pk2.iterator, cute.make_layout((1, 32))), dst2
+                    )
                 cute.arch.fence_view_async_shared()
                 cute.arch.sync_warp()
                 with cute.arch.elect_one():
@@ -722,6 +780,45 @@ def row_persistent_sparse_mla_kernel(
                         tpv = cute.make_tiled_mma(op.op)
                         tpv.set(tcgen05.Field.ACCUMULATE, i > 1)
                         cute.gemm(tpv, oacc, va[None, None, 0], pb[None, None, 0], oacc)
+                    if cutlass.const_expr(p_residual):
+                        # Second PV group (B = residual P^T, E5M2) only for tiles whose E4M3 P
+                        # has subnormal entries; it accumulates onto the first.
+                        add = (
+                            rflag[0, 0, ps]
+                            | rflag[1, 0, ps]
+                            | rflag[2, 0, ps]
+                            | rflag[0, 1, ps]
+                            | rflag[1, 1, ps]
+                            | rflag[2, 1, ps]
+                        )
+                        if add != 0:
+                            pv2 = pv2_fill.get_slice(0)
+                            pb2 = pv2.make_fragment_B(
+                                pv2.partition_B(sp2[None, None, ps])
+                            )
+                            for blk in cutlass.range_constexpr(4):
+                                va2 = pv2.make_fragment_A(
+                                    pv2.partition_A(
+                                        cute.local_tile(vt, (128, KT), (blk, 0))
+                                    )
+                                )
+                                oacc2 = cute.make_tensor(
+                                    tptr + O_COL0 + blk * HEADS, o_layout
+                                )
+                                op2 = pv2_use
+                                if cutlass.const_expr(blk == 0):
+                                    op2 = pv2_fill
+                                if cutlass.const_expr(blk == 3):
+                                    op2 = pv2_last
+                                tpv2 = cute.make_tiled_mma(op2.op)
+                                tpv2.set(tcgen05.Field.ACCUMULATE, True)
+                                cute.gemm(
+                                    tpv2,
+                                    oacc2,
+                                    va2[None, None, 0],
+                                    pb2[None, None, 0],
+                                    oacc2,
+                                )
                     with cute.arch.elect_one():
                         tcgen05.commit(kv_free + pks)
                         tcgen05.commit(p_free + ps)
@@ -896,11 +993,11 @@ def row_persistent_sparse_mla_kernel(
 
 
 @cute.jit
-def make_fp8_mma(fp8, m, n, src, am, bm, bc):
+def make_fp8_mma(fp8, m, n, src, am, bm, bc, b_dtype=None):
     return cute.make_tiled_mma(
         tcgen05.SM107MmaFP8Op(
             fp8,
-            fp8,
+            fp8 if b_dtype is None else b_dtype,
             cutlass.Float32,
             (m, n, KB),
             tcgen05.CtaGroup.ONE,
@@ -924,6 +1021,7 @@ def launch_row_persistent(
     stream: cuda.CUstream,
     headroom: cutlass.Constexpr = 4.0,
     enable_pdl: cutlass.Constexpr = False,
+    p_residual: cutlass.Constexpr = False,
 ):
     import cutlass.utils.blackwell_helpers as sm100
 
@@ -936,6 +1034,13 @@ def launch_row_persistent(
     pv_fill = make_fp8_mma(fp8, 128, HEADS, S, MN, K, C.FILL)
     pv_use = make_fp8_mma(fp8, 128, HEADS, S, MN, K, C.USE)
     pv_last = make_fp8_mma(fp8, 128, HEADS, S, MN, K, C.LASTUSE)
+    pv2_fill, pv2_use, pv2_last = pv_fill, pv_use, pv_last
+    if cutlass.const_expr(p_residual):
+        # kind::f8f6f4 takes E4M3 A (V^T) with an E5M2 B (residual P^T).
+        e5m2 = cutlass.Float8E5M2
+        pv2_fill = make_fp8_mma(fp8, 128, HEADS, S, MN, K, C.FILL, e5m2)
+        pv2_use = make_fp8_mma(fp8, 128, HEADS, S, MN, K, C.USE, e5m2)
+        pv2_last = make_fp8_mma(fp8, 128, HEADS, S, MN, K, C.LASTUSE, e5m2)
     sub_mma = make_fp8_mma(fp8, 128, 32, S, K, K, C.DISCARD)
     sw64 = tcgen05.make_smem_layout_atom(tcgen05.SmemLayoutAtomKind.K_SW64, fp8)
     sw128 = tcgen05.make_smem_layout_atom(tcgen05.SmemLayoutAtomKind.K_SW128, fp8)
@@ -1010,11 +1115,15 @@ def launch_row_persistent(
         indices.shape[1],
         headroom,
         enable_pdl,
+        p_residual,
         qk_tmem,
         qk_smem,
         pv_fill,
         pv_use,
         pv_last,
+        pv2_fill,
+        pv2_use,
+        pv2_last,
         sub_mma,
         kv_layout,
         rope_layout,
@@ -1043,10 +1152,15 @@ def launch_row_persistent(
 
 
 def compile_row_persistent(
-    max_topk: int, headroom: float, enable_pdl: bool, options: str
+    max_topk: int,
+    headroom: float,
+    enable_pdl: bool,
+    options: str,
+    p_residual: bool = False,
 ):
-    """Compile for one index capacity, softmax headroom (binades) and PDL mode; query rows,
-    pool rows, the index row stride and both scales are runtime arguments."""
+    """Compile for one index capacity, softmax headroom (binades), PDL mode and P precision
+    (p_residual: add the E5M2 rounding residual of P where E4M3 P is subnormal); query
+    rows, pool rows, the index row stride and both scales are runtime arguments."""
 
     def compact(dtype, shape, align=16):
         return cute.runtime.make_fake_compact_tensor(
@@ -1077,5 +1191,6 @@ def compile_row_persistent(
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
         float(headroom),
         bool(enable_pdl),
+        bool(p_residual),
         options=options,
     )

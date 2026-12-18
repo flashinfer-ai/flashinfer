@@ -3234,7 +3234,7 @@ def any_row_count(monkeypatch):
     )
 
 
-def _row_persistent_plan(rows, topk, threshold=4.0, **kwargs):
+def _row_persistent_plan(rows, topk, threshold=4.0, residual=False, **kwargs):
     """Plan ``rows`` packed query rows (one batch) for the row-persistent schedule."""
     w = BatchSparseMLADecodePagedTSWrapper()
     w.plan(
@@ -3245,7 +3245,10 @@ def _row_persistent_plan(rows, topk, threshold=4.0, **kwargs):
         max_q_len=rows,
         packed_query=True,
         q_dtype=torch.float8_e4m3fn,
-        tuning=MLAAttentionTuning(softmax_rescale_threshold_log2=threshold),
+        tuning=MLAAttentionTuning(
+            softmax_rescale_threshold_log2=threshold,
+            fp8_probability_residual=residual,
+        ),
         kv_lora_rank=512,
         qk_rope_head_dim=64,
         **kwargs,
@@ -3374,6 +3377,63 @@ def test_row_persistent_rescale_threshold(threshold, any_row_count):
     _check_row_persistent(
         q, kv, indices, lengths, out, threshold, softmax_scale=softmax_scale
     )
+
+
+@_REQUIRES_ROW_PERSISTENT
+@pytest.mark.parametrize("threshold", [4.0, 8.0])
+def test_row_persistent_fp8_probability_residual(
+    threshold, any_row_count, row_persistent_launches
+):
+    """Peaked rows put most E4M3 probabilities of the threshold-shifted window into
+    subnormals; the E5M2 residual restores them. Flat rows (no subnormal tile) keep the
+    E4M3-only result exactly, so the second PV group is skipped there."""
+    torch.manual_seed(3)
+    rows, topk = 40, 2048
+    q = (torch.randn(rows, 96, 576, device="cuda") * 6).to(torch.float8_e4m3fn)
+    pool = torch.randn(rows * topk, 576, device="cuda").to(torch.float8_e4m3fn)
+    indices = torch.stack(
+        [r * topk + torch.randperm(topk, device="cuda") for r in range(rows)]
+    ).to(torch.int32)
+    lengths = torch.full((rows,), topk, device="cuda", dtype=torch.int32)
+    offsets = torch.tensor([0, rows], device="cuda", dtype=torch.int32)
+    ref, _, bound = _reference(
+        q,
+        pool.reshape(-1, 1, 576),
+        None,
+        indices,
+        lengths=lengths,
+        softmax_scale=_D576_SCALE,
+        p_scale=448.0 * 2.0**-threshold,
+    )
+    err = {}
+    for residual in (False, True):
+        w = _row_persistent_plan(rows, topk, threshold, residual=residual)
+        assert w.state["row_persistent"].p_residual is residual
+        out = w.run(
+            q, pool, indices, lengths, qo_indptr=offsets, softmax_scale=_D576_SCALE
+        )
+        assert torch.isfinite(out.float()).all()
+        err[residual] = (out.double() - ref).abs()
+    assert row_persistent_launches == [rows, rows]
+    assert (err[True] <= bound).all()
+    assert err[True].max() <= 0.5 * err[False].max()
+
+    # Flat rows: no tile has subnormal E4M3 P, so the residual path is bit-identical.
+    flat = (torch.randn(rows, 96, 576, device="cuda") * 0.25).to(torch.float8_e4m3fn)
+    outs = []
+    for residual in (False, True):
+        w = _row_persistent_plan(rows, topk, threshold, residual=residual)
+        outs.append(
+            w.run(
+                flat,
+                pool,
+                indices,
+                lengths,
+                qo_indptr=offsets,
+                softmax_scale=_D576_SCALE,
+            )
+        )
+    assert torch.equal(outs[0], outs[1])
 
 
 @_REQUIRES_ROW_PERSISTENT

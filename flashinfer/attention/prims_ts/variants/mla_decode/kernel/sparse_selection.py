@@ -1235,6 +1235,7 @@ class RowPersistentProfile:
     min_rows: int
     max_topk: int
     softmax_rescale_threshold_log2: float
+    p_residual: bool = False
 
 
 def resolve_row_persistent_min_rows(sm_count: int, max_topk: int) -> int:
@@ -1266,6 +1267,7 @@ def select_sparse_mla_row_persistent(
     host_scales,
     native_sm107_target,
     sm_count,
+    p_residual=False,
 ):
     """Return the plan's row-persistent profile, or ``None`` to keep the others.
 
@@ -1294,7 +1296,9 @@ def select_sparse_mla_row_persistent(
         and rows >= min_rows
     ):
         return None
-    return RowPersistentProfile(min_rows, max_topk, softmax_rescale_threshold_log2)
+    return RowPersistentProfile(
+        min_rows, max_topk, softmax_rescale_threshold_log2, bool(p_residual)
+    )
 
 
 def select_row_persistent_launch(
