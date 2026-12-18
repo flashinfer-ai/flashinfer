@@ -997,32 +997,11 @@ def test_die_aware_candidates_are_genphase_decode(die_aware):
 
 
 def test_die_aware_workspace_runs_the_decode_schedule():
-    from flashinfer.moe_ep import Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig
-    from flashinfer.moe_ep.backends.mega.kernel.sm107.validation import (
-        make_workspace_config,
-    )
-
-    fleet = FleetParams(num_experts=8, max_tokens_per_rank=128, token_hidden_size=1024)
     for die_aware, schedule in (("off", "phase_interleave"), ("on", "decode")):
-        k = Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(
-            intermediate_size=512,
-            top_k=4,
-            kernel_variant="genphase",
-            cluster_shape_mn=(4, 1),
-            fc2_use_bulk=True,
-            die_aware=die_aware,
-        )
-        cfg = make_workspace_config(
-            k,
-            fleet,
-            rank=0,
-            world_size=1,
-            quant_kind="nvfp4",
-            gate_up_clamp=None,
-            overrides={
-                "schedule_policy": ("phase_interleave", None),
-                "work_id_mode": "atomic_counter",
-            },
+        cfg = _die_aware_workspace_config(
+            die_aware,
+            schedule_policy=("phase_interleave", None),
+            work_id_mode="atomic_counter",
         )
         assert cfg.schedule_policy[0] == schedule
         assert cfg.die_aware == die_aware
@@ -1030,7 +1009,7 @@ def test_die_aware_workspace_runs_the_decode_schedule():
         dataclasses.replace(cfg, schedule_policy=("phase_interleave", None))
 
 
-def _die_aware_backend_config(die_aware):
+def _die_aware_backend_config(die_aware, **fields):
     from flashinfer.moe_ep import Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig
 
     return Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(
@@ -1040,25 +1019,21 @@ def _die_aware_backend_config(die_aware):
         cluster_shape_mn=(4, 1),
         fc2_use_bulk=True,
         die_aware=die_aware,
+        **fields,
     )
 
 
-def _die_aware_workspace_config(die_aware, hidden=1024):
-    from flashinfer.moe_ep.backends.mega.kernel.sm107.validation import (
-        make_workspace_config,
-    )
+def _die_aware_workspace_config(die_aware, hidden=1024, **fields):
+    """The workspace config the backend resolves (its launch defaults filled)."""
+    from flashinfer.moe_ep import BootstrapConfig
+    from flashinfer.moe_ep.core.kernel.registry import create_mega_kernel
 
-    fleet = FleetParams(
-        num_experts=8, max_tokens_per_rank=128, token_hidden_size=hidden
+    backend = create_mega_kernel(_die_aware_backend_config(die_aware, **fields))
+    backend.bind_ep_bootstrap(
+        BootstrapConfig(rank=0, world_size=1, auto_bootstrap=False)
     )
-    return make_workspace_config(
-        _die_aware_backend_config(die_aware),
-        fleet,
-        rank=0,
-        world_size=1,
-        quant_kind="nvfp4",
-        gate_up_clamp=None,
-        overrides={},
+    return backend._resolved_config(
+        FleetParams(num_experts=8, max_tokens_per_rank=128, token_hidden_size=hidden)
     )
 
 
@@ -1193,7 +1168,9 @@ def test_die_aware_knob_cache_records_by_mode(tmp_path, monkeypatch):
         tuple(f for f in knob_cache._KEY_FIELDS if f != "die_aware"),
     )
     monkeypatch.setattr(
-        knob_cache, "_revision", lambda die_aware: knob_cache.BACKEND_REVISION
+        knob_cache,
+        "_revision",
+        lambda provider, die_aware: knob_cache.backend_revision(provider),
     )
     assert [epi(m) for m in modes] == [modes["off"]] * 3
     knob_cache.write_record(knob_cache.make_record({"epi_flag_batches": (2, 2)}, **key))
