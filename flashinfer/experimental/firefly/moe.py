@@ -1003,10 +1003,10 @@ class CuteMoE:
         routed = (
             dummy if fused else ws.view("routed", (routes + 1, H), bf16)[1:]
         )  # row -1: zeros (skipped routes)
-        # One or two 16-byte FP4 loads and at most one 4-byte scale load
+        # At most two 16-byte FP4 loads and one 4-byte scale load
         # per thread in a 128-thread CTA. Read the caller's row in gate/up
         # and skip the copy and scale expansion in RouteInput.
-        inline = unit and not self.sm107 and 4096 <= H <= 8192
+        inline = unit and not self.sm107 and H <= 8192
         if not inline:
             # RouteInput waits before triggering gate/up, which can then
             # prefetch weights using the caller's ids before its own wait.

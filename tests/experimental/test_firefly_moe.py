@@ -443,10 +443,11 @@ def test_firefly_skipped_routes_and_expert_parallelism(fused, per_token):
 
 @pytest.mark.parametrize("per_token", PER_TOKEN)
 @pytest.mark.parametrize("fused", [False, True], ids=["unfused", "fused"])
-def test_firefly_direct_input_routing(fused, per_token):
-    """Rebind inputs to the same weights. A partial second load per thread,
-    a nonzero expert offset and a token without any local routes."""
-    m, top_k, hidden, inter, act = 3, 4, 4352, 1024, SwiGLU()
+@pytest.mark.parametrize("hidden", [512, 4352])
+def test_firefly_direct_input_routing(fused, per_token, hidden):
+    """Rebind inputs for a partial first or second load, with a nonzero
+    expert offset and a token without any local routes."""
+    m, top_k, inter, act = 3, 4, 1024, SwiGLU()
     offset, local = 4, 8
     g, pack, w1, w2 = _setup(local, top_k, hidden, inter, act)
     layer = _layer(
@@ -487,6 +488,8 @@ def test_firefly_direct_input_routing(fused, per_token):
         # 16 K tiles in gate/up and 12 in down. Both stage rings wrap more
         # than once, and their last tiles use different slots.
         pytest.param(4096, 3072, 4, (1,), id="direct-stage-reuse"),
+        # The direct gate/up still uses the input-copy kernel above 8192.
+        pytest.param(8448, 1024, 4, (1,), id="direct-input-copy"),
         # 640 down CTAs use compact activation scales on SM100 and SM103.
         pytest.param(8192, 2048, 10, (1,), id="direct-compact-down"),
     ],
@@ -520,7 +523,9 @@ def test_firefly_cuda_graph_replay(per_token, hidden, inter, top_k, ms):
                 assert plan.sched.direct
             if plan.sched.direct:
                 gu, a, sf_a, _, _ = plan.desc_of["gu"]
-                inline = not _sm107() and hidden >= 4096
+                inline = (
+                    not _sm107() and not plan.sched.fuse_quantization and hidden <= 8192
+                )
                 assert gu.inline_input == inline
                 assert (a is None) == (sf_a is None) == inline
                 assert len(plan.launches) == (3 if inline else 4)
@@ -586,13 +591,15 @@ def test_firefly_direct_shared_memory():
     # and compact down. Compiling plans requires no expert weights.
     for hidden, inter, top_k in (
         (2048, 768, 8),
-        (3072, 2048, 8),
+        (8448, 2048, 8),
         (8192, 8192, 4),
         (8192, 2048, 10),
     ):
         plan = fm.CuteMoE(16, top_k, hidden, inter, max_tokens=1).plan(1)
         assert plan.sched.direct
-        # A cache hit reuses the original compiled op and its Storage.
+        # A cache hit reuses the original compiled op and its Storage. This
+        # relies on moe._COMPILED mapping each key to (op, compiled function);
+        # update this lookup if that cache changes.
         compiled = {id(fn): op for op, fn in fm._COMPILED.values()}
         gu, dn = [
             compiled[id(fn)]
