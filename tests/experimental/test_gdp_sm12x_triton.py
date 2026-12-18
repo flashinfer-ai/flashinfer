@@ -315,9 +315,146 @@ def test_public_dispatch_warns_experimental(monkeypatch):
         out, state = _run_case(c)
     assert out.shape == (sum(lens), H, V)
     assert state.shape == (len(lens), H, V, K)
-    assert any(issubclass(w.category, ExperimentalWarning) for w in caught)
+    first = [w for w in caught if issubclass(w.category, ExperimentalWarning)]
+    assert len(first) == 1
     # The warning is emitted once per (api, backend) pair.
     with warnings.catch_warnings(record=True) as again:
         warnings.simplefilter("always")
         _run_case(c)
     assert not any(issubclass(w.category, ExperimentalWarning) for w in again)
+
+
+def test_noncontiguous_offsets_and_state_indices():
+    lens, n, H, dtype = (64, 96), 3, 2, torch.bfloat16
+    c = _make(lens, n, H, dtype, with_state=False)
+    device = c["q"].device
+    # Logical [0, 64, 160] on a stride-2 view (unit stride gives [0, 7, 64]).
+    cu_base = torch.tensor([0, 7, 64, 7, 160, 7], device=device, dtype=torch.int32)
+    cu_view = cu_base[::2]
+    assert not cu_view.is_contiguous() and cu_view.tolist() == [0, 64, 160]
+    gen = torch.Generator(device=device).manual_seed(11)
+    init_pool = (torch.randn(6, H, V, K, device=device, generator=gen) * 0.1).to(
+        torch.float32
+    )
+    idx_base = torch.tensor([3, 1, 5, 1], device=device, dtype=torch.int32)
+    idx_view = idx_base[::2]
+    assert not idx_view.is_contiguous() and idx_view.tolist() == [3, 5]
+    out_pool_a = torch.zeros(6, H, V, K, device=device, dtype=torch.float32)
+    out_pool_b = torch.zeros_like(out_pool_a)
+    kwargs = dict(
+        g=c["g"],
+        beta=c["beta"],
+        num_householder=n,
+        initial_state=init_pool,
+        output_final_state=True,
+        backend="triton_sm12x",
+    )
+    out_a, state_a = chunk_gated_delta_product(
+        c["q"],
+        c["k"],
+        c["v"],
+        cu_seqlens=cu_view,
+        state_indices=idx_view,
+        output_state=out_pool_a,
+        **kwargs,
+    )
+    out_b, state_b = chunk_gated_delta_product(
+        c["q"],
+        c["k"],
+        c["v"],
+        cu_seqlens=c["cu"],
+        state_indices=torch.tensor([3, 5], device=device, dtype=torch.int32),
+        output_state=out_pool_b,
+        **kwargs,
+    )
+    assert torch.equal(out_a, out_b)
+    assert torch.equal(state_a, state_b)
+
+
+def test_invalid_slot_ignores_nan_pool_rows():
+    lens, n, H, dtype = (64,), 3, 2, torch.bfloat16
+    c = _make(lens, n, H, dtype, with_state=False)
+    device = c["q"].device
+    init_pool = torch.full(
+        (2, H, V, K), float("nan"), device=device, dtype=torch.float32
+    )
+    out_pool = torch.full((2, H, V, K), -7.0, device=device, dtype=torch.float32)
+    slots = torch.tensor([-1], device=device, dtype=torch.int32)
+    out, state = chunk_gated_delta_product(
+        c["q"],
+        c["k"],
+        c["v"],
+        g=c["g"],
+        beta=c["beta"],
+        num_householder=n,
+        initial_state=init_pool,
+        output_final_state=True,
+        cu_seqlens=c["cu"],
+        state_indices=slots,
+        output_state=out_pool,
+        backend="triton_sm12x",
+    )
+    ref_out, _ = _reference(
+        c["q"],
+        c["k"],
+        c["v"],
+        c["g"],
+        c["beta"],
+        n,
+        lens,
+        initial_state=None,
+    )
+    _assert_close(out, ref_out, O_ATOL, O_RTOL, "output")
+    assert torch.isfinite(out).all()
+    assert torch.equal(state, torch.full_like(state, -7.0))
+
+
+def test_zero_width_key_rejected():
+    device = torch.device("cuda:0")
+    T_len, H, n, V = 4, 2, 3, 64
+    q = torch.empty((T_len, H, 0), device=device, dtype=torch.bfloat16)
+    k = torch.empty((T_len * n, H, 0), device=device, dtype=torch.bfloat16)
+    v = torch.empty((T_len * n, H, V), device=device, dtype=torch.bfloat16)
+    cu = torch.tensor([0, T_len], device=device, dtype=torch.int32)
+    with pytest.raises(ValueError, match="K must be positive"):
+        chunk_gated_delta_product(
+            q, k, v, num_householder=n, cu_seqlens=cu, backend="triton_sm12x"
+        )
+
+
+def test_output_aliasing_query_is_staged():
+    # K == V so the output buffer can alias q.
+    device = torch.device("cuda:0")
+    lens, n, H = (64, 32), 3, 2
+    Kk = Vv = 128
+    T_len = sum(lens)
+    gen = torch.Generator(device=device).manual_seed(5)
+    q = torch.nn.functional.normalize(
+        torch.randn(T_len, H, Kk, device=device, generator=gen),
+        dim=-1,
+        eps=0.0,
+    ).to(torch.bfloat16)
+    k = torch.nn.functional.normalize(
+        torch.randn(T_len * n, H, Kk, device=device, generator=gen),
+        dim=-1,
+        eps=0.0,
+    ).to(torch.bfloat16)
+    v = torch.randn(T_len * n, H, Vv, device=device, generator=gen).to(torch.bfloat16)
+    g = 1.0 - 0.8 * torch.rand(T_len, H, device=device, generator=gen)
+    beta = torch.rand(T_len * n, H, device=device, generator=gen)
+    cu = torch.tensor([0, 64, T_len], device=device, dtype=torch.int32)
+    ref_out, _ = _reference(q, k, v, g, beta, n, lens, initial_state=None)
+    out_alias = q.clone()
+    out = chunk_gated_delta_product(
+        out_alias,
+        k,
+        v,
+        g=g,
+        beta=beta,
+        num_householder=n,
+        cu_seqlens=cu,
+        output=out_alias,
+        backend="triton_sm12x",
+    )
+    assert out is out_alias
+    _assert_close(out, ref_out, O_ATOL, O_RTOL, "aliased output")

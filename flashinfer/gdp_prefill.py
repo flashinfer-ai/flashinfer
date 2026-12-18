@@ -419,11 +419,11 @@ def chunk_gated_delta_product(
         what is exported.  Only ``backend="cake"`` takes ``output_state_indices`` and
         ``rand_seed``; the other backends raise ``ValueError`` when they are
         given.  ``"triton_sm12x"`` explicitly selects the experimental
-        SM120/SM121 Triton backend (:mod:`flashinfer.experimental.gdp_sm12x_triton`):
+        SM120 Triton backend (:mod:`flashinfer.experimental.gdp_sm12x_triton`):
         packed THD BF16/FP16 input, ``num_householder`` in 1..4, ``K <= 128``,
-        FP32-or-16-bit dense or ``state_indices`` pool state.  It is never
-        selected by ``"auto"``; see the backend README for its qualified
-        domain and limitations.
+        FP32-or-16-bit dense or ``state_indices`` pool state.  SM121 is
+        eligible but not yet validated.  It is never selected by ``"auto"``;
+        see the backend README for its qualified domain and limitations.
     cu_seqlens_cpu : torch.Tensor, optional
         The host copy of ``cu_seqlens`` (a CPU int32 / int64 1-D tensor of ``N +
         1`` entries, as vLLM keeps ``query_start_loc_cpu``).  The Cake backend

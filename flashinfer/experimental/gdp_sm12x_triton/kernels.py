@@ -334,8 +334,8 @@ def _fwd_h_kernel(
     HAS_H0: tl.constexpr,
     HAS_HT: tl.constexpr,
 ):
-    i_v = tl.program_id(0).to(tl.int64)
-    i_nh = tl.program_id(1).to(tl.int64)
+    i_nh = tl.program_id(0).to(tl.int64)
+    i_v = tl.program_id(1).to(tl.int64)
     i_n = i_nh // H
     i_h = i_nh % H
     bos = tl.load(cu_seqlens_ptr + i_n).to(tl.int64)
@@ -413,10 +413,10 @@ def fwd_h(
         if output_final_state
         else None
     )
-    BK = triton.next_power_of_2(K)
+    BK = max(16, triton.next_power_of_2(K))
     BV = 32
     if num_seqs > 0:
-        grid = (triton.cdiv(V, BV), num_seqs * H)
+        grid = (num_seqs * H, triton.cdiv(V, BV))
         _fwd_h_kernel[grid](
             k,
             w,
@@ -602,7 +602,7 @@ def l2norm_rows(x):
     y = torch.empty_like(x)
     n_rows = x.numel() // x.shape[-1]
     if n_rows > 0:
-        BK = triton.next_power_of_2(x.shape[-1])
+        BK = max(16, triton.next_power_of_2(x.shape[-1]))
         _l2norm_kernel[(n_rows,)](x, y, K=x.shape[-1], BK=BK, num_warps=4)
     return y
 
@@ -625,8 +625,8 @@ def _scatter_state_kernel(
     V: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    i_b = tl.program_id(0).to(tl.int64)
-    i_n = tl.program_id(1).to(tl.int64)
+    i_n = tl.program_id(0).to(tl.int64)
+    i_b = tl.program_id(1).to(tl.int64)
     slot = tl.load(slots_ptr + i_n).to(tl.int64)
     o = i_b * BLOCK + tl.arange(0, BLOCK)
     M = H * K * V
@@ -652,7 +652,7 @@ def scatter_state(src, dst, slots, H, K, V):
         return
     pool_size = dst.shape[0]
     BLOCK = 1024
-    grid = (triton.cdiv(H * K * V, BLOCK), n)
+    grid = (n, triton.cdiv(H * K * V, BLOCK))
     _scatter_state_kernel[grid](
         src,
         dst,

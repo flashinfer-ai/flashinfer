@@ -27,7 +27,9 @@ the expanded sub-token timeline.
 
 ## Qualified domain
 
-- SM120 / SM121 (RTX 50-series, RTX PRO 5000/6000, DGX Spark).
+- SM120 (validated on RTX PRO 5000 72GB, 110 SMs). SM121 (DGX Spark / GB10)
+  passes the backend's capability check but is eligible only: it has not been
+  validated against the reference tests yet.
 - Packed THD input only: `q` `[T, H, K]`, `k`/`v` `[T * n, H, K/V]`,
   `g` `[T, H]` (linear-space `alpha`, optional), `beta` `[T * n, H]`
   (post-sigmoid, optional), `cu_seqlens` `[N + 1]` int32/int64 at real-token
