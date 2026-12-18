@@ -48,9 +48,9 @@ def gen_qsa_native_module() -> JitSpec:
     # The tensor-core path uses one K=16 code path on every supported target.
     # Native K=16 MMA is used where the target provides it, otherwise
     # FlashInfer's mma.cuh compatibility layer decomposes it into m16n8k8.
-    # FP8 decode uses FlashInfer's shared vec_cast converter. Bfloat16 and
-    # FP8/low-precision calls use native BF16 MMA where the target provides it
-    # and dispatch to scalar CUDA-core kernels at compile time otherwise.
+    # FP8 decode uses FlashInfer's shared vec_cast converter. Bfloat16 inputs,
+    # outputs and gates require native bfloat16 support (compute capability
+    # 8.0+); kernels for older targets trap rather than emulate BF16 in software.
     compilation_context = current_compilation_context
     if not compilation_context.TARGET_CUDA_ARCHS:
         compilation_context = refresh_current_compilation_context()

@@ -27,10 +27,10 @@ layout everywhere: targets with native K=16 MMA emit m16n8k16/m16n16k16
 instructions for float16 and bfloat16 operands, while other supported targets
 use FlashInfer's mma.cuh compatibility fallback composed from m16n8k8
 instructions for float16/FP8 inputs; FP8-e4m3 decoding goes through
-FlashInfer's shared vec_cast converter. Bfloat16 inputs, and FP8 combinations
-with a single low-precision format, use native BF16 MMA when the compiled
-target provides it and scalar CUDA-core FP32-accumulation fallback kernels
-otherwise. Float16 and bfloat16 inputs cannot be mixed within a call. The
+FlashInfer's shared vec_cast converter. Bfloat16 inputs, outputs and gates
+require native bfloat16 support (compute capability 8.0+) and are rejected on
+older supported targets, which support float16 and float8_e4m3fn formats. Float16
+and bfloat16 inputs cannot be mixed within a call. The
 existing flashinfer.sparse.qsa_sparse_paged_attention API
 routes calls outside the default kernel's contract here on the supported
 compute capabilities.
@@ -59,10 +59,15 @@ _QSA_MAX_GROUP_SIZE = 16
 _INDEXER_HEAD_DIM = 128
 _INDEXER_MAX_HEADS = 8
 _MAX_SPLITS = 128
+_INPUT_FORMAT_CODES = {torch.float16: 0, torch.float8_e4m3fn: 1, torch.bfloat16: 2}
+_OUTPUT_FORMAT_CODES = {torch.float16: 0, torch.bfloat16: 1}
+_INPUT_DTYPES = tuple(_INPUT_FORMAT_CODES)
+_OUTPUT_DTYPES = tuple(_OUTPUT_FORMAT_CODES)
 
 
 @functools.cache
 def get_qsa_native_module() -> Any:
+    """Return the compiled native QSA module, building it on first use."""
     return gen_qsa_native_module().build_and_load()
 
 
@@ -142,15 +147,28 @@ def _check_int(value: Any, name: str, *, minimum: Optional[int] = None) -> int:
     return result
 
 
-def _check_capability(device: torch.device, op_name: str) -> None:
+def _check_capability(device: torch.device, op_name: str) -> tuple[int, int]:
     _check(device.type == "cuda", f"{op_name} requires CUDA tensors")
     major, minor = get_compute_capability(device)
     if qsa_native_arch_supported(major, minor):
-        return
+        return major, minor
     raise RuntimeError(
         f"{op_name} requires a supported CUDA device, got compute capability "
         f"{major}.{minor}"
     )
+
+
+def _check_bf16_capability(
+    capability: tuple[int, int],
+    dtypes: tuple[torch.dtype, ...],
+    op_name: str,
+) -> None:
+    major, minor = capability
+    if major < 8 and torch.bfloat16 in dtypes:
+        raise RuntimeError(
+            f"{op_name} requires compute capability 8.0 or newer for native "
+            f"bfloat16, got compute capability {major}.{minor}"
+        )
 
 
 def _check_aligned(tensor: torch.Tensor, name: str, num_bytes: int) -> None:
@@ -213,39 +231,103 @@ def _check_no_aliased_rows(tensor: torch.Tensor, name: str) -> None:
             raise ValueError(f"{name} must not have overlapping logical elements")
 
 
+def _format_code(
+    dtype: torch.dtype, formats: dict[torch.dtype, int], message: str
+) -> int:
+    code = formats.get(dtype)
+    if code is None:
+        raise ValueError(f"{message}, got {dtype}")
+    return code
+
+
 def _q_format(dtype: torch.dtype) -> int:
-    if dtype == torch.float16:
-        return 0
-    if dtype == torch.float8_e4m3fn:
-        return 1
-    if dtype == torch.bfloat16:
-        return 2
-    raise ValueError(
-        f"native QSA q dtype must be float16, bfloat16 or float8_e4m3fn, got {dtype}"
+    return _format_code(
+        dtype,
+        _INPUT_FORMAT_CODES,
+        "native QSA q dtype must be float16, bfloat16 or float8_e4m3fn",
     )
 
 
 def _kv_format(dtype: torch.dtype) -> int:
-    if dtype == torch.float16:
-        return 0
-    if dtype == torch.float8_e4m3fn:
-        return 1
-    if dtype == torch.bfloat16:
-        return 2
-    raise ValueError(
+    return _format_code(
+        dtype,
+        _INPUT_FORMAT_CODES,
         "native QSA k_cache/v_cache dtype must be float16, bfloat16 or "
-        f"float8_e4m3fn (view uint8 FP8 storage as float8_e4m3fn), got {dtype}"
+        "float8_e4m3fn (view uint8 FP8 storage as float8_e4m3fn)",
     )
 
 
 def _out_format(dtype: torch.dtype) -> int:
-    if dtype == torch.float16:
-        return 0
-    if dtype == torch.bfloat16:
-        return 1
-    raise ValueError(
-        f"native QSA out/gate dtype must be float16 or bfloat16, got {dtype}"
+    return _format_code(
+        dtype,
+        _OUTPUT_FORMAT_CODES,
+        "native QSA out/gate dtype must be float16 or bfloat16",
     )
+
+
+def _check_same_device(device: torch.device, *tensors: torch.Tensor) -> None:
+    _check(
+        all(tensor.device == device for tensor in tensors),
+        "all tensors must be on the same device",
+    )
+
+
+def _check_aligned_tensors(
+    specs: tuple[tuple[torch.Tensor, str, int], ...],
+) -> None:
+    for tensor, name, num_bytes in specs:
+        _check_aligned(tensor, name, num_bytes)
+
+
+def _check_indexer_common(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    page_table: torch.Tensor,
+    visible_blocks: torch.Tensor,
+    logits: torch.Tensor,
+    op_name: str,
+) -> tuple[int, int, int, int]:
+    _check(q.ndim == 3 and k_cache.ndim == 4, "q must be 3D and k_cache 4D")
+    num_rows, num_heads, head_dim = q.shape
+    num_blocks, page_size, num_kv_heads, cache_dim = k_cache.shape
+    _check(
+        head_dim == _INDEXER_HEAD_DIM, f"indexer head_dim must be {_INDEXER_HEAD_DIM}"
+    )
+    _check(
+        q.dtype in _INPUT_DTYPES,
+        "indexer q must be float16, bfloat16 or float8_e4m3fn",
+    )
+    _check(
+        k_cache.dtype in _OUTPUT_DTYPES,
+        "indexer k_cache must be float16 or bfloat16",
+    )
+    _check_compatible_input_dtypes((q, k_cache), op_name)
+    _check(cache_dim == head_dim, "indexer cache last dim must equal head_dim")
+    _check(num_kv_heads == 1, "indexer cache must have one KV head")
+    _check(num_blocks > 0 and page_size > 0, "k_cache must not be empty")
+    _check(
+        page_table.ndim == 2
+        and page_table.numel() > 0
+        and page_table.dtype == torch.int32
+        and (page_table.shape[1] <= 1 or page_table.stride(1) == 1),
+        "page_table must be a non-empty int32 2D tensor with a contiguous last dim",
+    )
+    _check(
+        visible_blocks.shape == (num_rows,)
+        and visible_blocks.dtype == torch.int32
+        and visible_blocks.is_contiguous(),
+        "visible_blocks must be contiguous int32 [num_rows]",
+    )
+    return num_rows, num_heads, page_size, page_table.shape[0]
+
+
+def _check_indexer_layout(
+    q: torch.Tensor, k_cache: torch.Tensor, logits: torch.Tensor
+) -> None:
+    _check_aligned_tensors(
+        ((q, "q", 4), (k_cache, "k_cache", 16), (logits, "logits", 4))
+    )
+    _check_no_aliased_rows(logits, "logits")
 
 
 def _native_num_splits(
@@ -292,10 +374,10 @@ def qsa_sparse_paged_attention(
 
     Matches the semantics of ``flashinfer.sparse.qsa_sparse_paged_attention``
     and accepts float16, bfloat16 or FP8-e4m3 Q and caches, and matching
-    float16/bfloat16 gate/output. Float16/FP8 combinations use the tensor-core
-    path on every supported device; bfloat16 and FP8/low-precision combinations
-    use native BF16 tensor-core MMA when the compiled target provides it and
-    the scalar CUDA-core fallback otherwise. Float8_e4m3fn may be combined
+    float16/bfloat16 gate/output. All supported devices use the tensor-core
+    path; bfloat16 inputs, outputs and gates require native bfloat16 support
+    (compute capability 8.0+) and are rejected on older supported devices,
+    which support float16 and float8_e4m3fn formats. Float8_e4m3fn may be combined
     with float16 or bfloat16, but float16 and bfloat16 cannot be mixed within
     a call.
 
@@ -348,17 +430,17 @@ def qsa_sparse_paged_attention(
     """
     del use_prefill_config
     device = q.device
-    _check_capability(device, "qsa_sparse_paged_attention")
+    capability = _check_capability(device, "qsa_sparse_paged_attention")
     _check(q.ndim == 3 and k_cache.ndim == 4, "q must be 3D and k_cache 4D")
     num_rows, num_qo_heads, head_dim = q.shape
     num_blocks, page_size, num_kv_heads, cache_dim = k_cache.shape
     _check(head_dim == _QSA_HEAD_DIM, f"head_dim must be {_QSA_HEAD_DIM}")
     _check(
-        q.dtype in (torch.float16, torch.bfloat16, torch.float8_e4m3fn),
+        q.dtype in _INPUT_DTYPES,
         "q must be float16, bfloat16 or float8_e4m3fn",
     )
     _check(
-        k_cache.dtype in (torch.float16, torch.bfloat16, torch.float8_e4m3fn),
+        k_cache.dtype in _INPUT_DTYPES,
         "k_cache must be float16, bfloat16 or float8_e4m3fn",
     )
     _check(cache_dim == head_dim, "cache last dim must equal head_dim")
@@ -407,7 +489,7 @@ def qsa_sparse_paged_attention(
     )
     _check(
         output_gate.shape == q.shape
-        and output_gate.dtype in (torch.float16, torch.bfloat16)
+        and output_gate.dtype in _OUTPUT_DTYPES
         and output_gate.is_contiguous(),
         "output_gate must be contiguous float16/bfloat16 with the shape of q",
     )
@@ -421,17 +503,32 @@ def qsa_sparse_paged_attention(
         out.shape == q.shape and out.dtype == output_gate.dtype,
         "out must match q in shape and output_gate in dtype",
     )
-    tensors = (q, k_cache, v_cache, logical_indices, block_table, token_to_req)
-    _check(
-        all(x.device == device for x in (*tensors, output_gate, out)),
-        "all tensors must be on the same device",
+    _check_same_device(
+        device,
+        q,
+        k_cache,
+        v_cache,
+        logical_indices,
+        block_table,
+        token_to_req,
+        output_gate,
+        out,
     )
-    _check_aligned(q, "q", 4)
-    _check_aligned(k_cache, "k_cache", 16)
-    _check_aligned(v_cache, "v_cache", 16)
-    _check_aligned(output_gate, "output_gate", 4)
-    _check_aligned(out, "out", 4)
+    _check_aligned_tensors(
+        (
+            (q, "q", 4),
+            (k_cache, "k_cache", 16),
+            (v_cache, "v_cache", 16),
+            (output_gate, "output_gate", 4),
+            (out, "out", 4),
+        )
+    )
     _check_no_aliased_rows(out, "out")
+    _check_bf16_capability(
+        capability,
+        (q.dtype, k_cache.dtype, v_cache.dtype, output_gate.dtype),
+        "qsa_sparse_paged_attention",
+    )
     if num_rows == 0:
         return out
 
@@ -477,6 +574,7 @@ def qsa_paged_mqa_logits(
     """Paged MQA indexer logits for QSA: sum_h relu(q[row,h] dot k[col]).
 
     Rows are request major with ``decode_query_len`` queries per request.
+    Bfloat16 queries or caches require compute capability 8.0 or newer.
 
     Parameters
     ----------
@@ -507,44 +605,15 @@ def qsa_paged_mqa_logits(
     torch.Tensor
         The ``logits`` tensor written in place.
     """
-    _check_capability(q.device, "qsa_paged_mqa_logits")
+    capability = _check_capability(q.device, "qsa_paged_mqa_logits")
     decode_query_len = _check_int(decode_query_len, "decode_query_len", minimum=1)
-    _check(q.ndim == 3 and k_cache.ndim == 4, "q must be 3D and k_cache 4D")
-    num_rows, num_heads, head_dim = q.shape
-    num_blocks, page_size, num_kv_heads, cache_dim = k_cache.shape
-    _check(
-        head_dim == _INDEXER_HEAD_DIM, f"indexer head_dim must be {_INDEXER_HEAD_DIM}"
+    num_rows, num_heads, page_size, num_requests = _check_indexer_common(
+        q, k_cache, page_table, visible_blocks, logits, "native QSA indexer"
     )
-    _check(
-        q.dtype in (torch.float16, torch.bfloat16, torch.float8_e4m3fn),
-        "indexer q must be float16, bfloat16 or float8_e4m3fn",
-    )
-    _check(
-        k_cache.dtype in (torch.float16, torch.bfloat16),
-        "indexer k_cache must be float16 or bfloat16",
-    )
-    _check_compatible_input_dtypes((q, k_cache), "native QSA indexer")
-    _check(cache_dim == head_dim, "indexer cache last dim must equal head_dim")
-    _check(num_kv_heads == 1, "indexer cache must have one KV head")
-    _check(num_blocks > 0 and page_size > 0, "k_cache must not be empty")
-    _check(
-        page_table.ndim == 2
-        and page_table.numel() > 0
-        and page_table.dtype == torch.int32
-        and (page_table.shape[1] <= 1 or page_table.stride(1) == 1),
-        "page_table must be a non-empty int32 2D tensor with a contiguous last dim",
-    )
-    num_requests = page_table.shape[0]
     columns = page_table.shape[1] * page_size
     _check(
         num_requests * decode_query_len == num_rows,
         "q rows must equal num_requests * decode_query_len",
-    )
-    _check(
-        visible_blocks.shape == (num_rows,)
-        and visible_blocks.dtype == torch.int32
-        and visible_blocks.is_contiguous(),
-        "visible_blocks must be contiguous int32 [num_rows]",
     )
     _check(
         logits.ndim == 2
@@ -558,16 +627,9 @@ def qsa_paged_mqa_logits(
         1 <= num_heads <= _INDEXER_MAX_HEADS,
         f"indexer num_heads must be in [1, {_INDEXER_MAX_HEADS}]",
     )
-    _check(
-        all(
-            x.device == q.device for x in (k_cache, page_table, visible_blocks, logits)
-        ),
-        "all tensors must be on the same device",
-    )
-    _check_aligned(q, "q", 4)
-    _check_aligned(k_cache, "k_cache", 16)
-    _check_aligned(logits, "logits", 4)
-    _check_no_aliased_rows(logits, "logits")
+    _check_same_device(q.device, k_cache, page_table, visible_blocks, logits)
+    _check_indexer_layout(q, k_cache, logits)
+    _check_bf16_capability(capability, (q.dtype, k_cache.dtype), "qsa_paged_mqa_logits")
     q_format = _q_format(q.dtype)
     kv_format = _kv_format(k_cache.dtype)
     _resolve_qsa_native_module(q.device).logits(
@@ -597,6 +659,7 @@ def qsa_paged_mqa_prefill_logits(
 ) -> torch.Tensor:
     """Packed-prefill paged MQA indexer logits for QSA.
 
+    Bfloat16 queries or caches require compute capability 8.0 or newer.
     Request rows are the offsets in ``query_start_loc`` relative to
     ``query_start_loc[0]``, so a non-zero base is allowed; ``q`` and
     ``visible_blocks`` are indexed by the resulting 0-based relative rows. The
@@ -641,47 +704,18 @@ def qsa_paged_mqa_prefill_logits(
     torch.Tensor
         The ``logits`` tensor written in place.
     """
-    _check_capability(q.device, "qsa_paged_mqa_prefill_logits")
+    capability = _check_capability(q.device, "qsa_paged_mqa_prefill_logits")
     max_query_len = _check_int(max_query_len, "max_query_len", minimum=1)
     query_offset = _check_int(query_offset, "query_offset", minimum=0)
     num_queries = _check_int(num_queries, "num_queries", minimum=0)
-    _check(q.ndim == 3 and k_cache.ndim == 4, "q must be 3D and k_cache 4D")
-    num_rows, num_heads, head_dim = q.shape
-    num_blocks, page_size, num_kv_heads, cache_dim = k_cache.shape
-    _check(
-        head_dim == _INDEXER_HEAD_DIM, f"indexer head_dim must be {_INDEXER_HEAD_DIM}"
+    num_rows, num_heads, _, num_requests = _check_indexer_common(
+        q, k_cache, page_table, visible_blocks, logits, "native QSA prefill indexer"
     )
-    _check(
-        q.dtype in (torch.float16, torch.bfloat16, torch.float8_e4m3fn),
-        "indexer q must be float16, bfloat16 or float8_e4m3fn",
-    )
-    _check(
-        k_cache.dtype in (torch.float16, torch.bfloat16),
-        "indexer k_cache must be float16 or bfloat16",
-    )
-    _check_compatible_input_dtypes((q, k_cache), "native QSA prefill indexer")
-    _check(cache_dim == head_dim, "indexer cache last dim must equal head_dim")
-    _check(num_kv_heads == 1, "indexer cache must have one KV head")
-    _check(num_blocks > 0 and page_size > 0, "k_cache must not be empty")
-    _check(
-        page_table.ndim == 2
-        and page_table.numel() > 0
-        and page_table.dtype == torch.int32
-        and (page_table.shape[1] <= 1 or page_table.stride(1) == 1),
-        "page_table must be a non-empty int32 2D tensor with a contiguous last dim",
-    )
-    num_requests = page_table.shape[0]
     _check(
         query_start_loc.shape == (num_requests + 1,)
         and query_start_loc.dtype == torch.int32
         and query_start_loc.is_contiguous(),
         "query_start_loc must be contiguous int32 [num_requests + 1]",
-    )
-    _check(
-        visible_blocks.shape == (num_rows,)
-        and visible_blocks.dtype == torch.int32
-        and visible_blocks.is_contiguous(),
-        "visible_blocks must be contiguous int32 [num_rows]",
     )
     _check(
         logits.ndim == 2
@@ -699,23 +733,13 @@ def qsa_paged_mqa_prefill_logits(
         query_offset + num_queries <= num_rows,
         "query chunk must lie within q rows",
     )
-    _check(
-        all(
-            x.device == q.device
-            for x in (
-                k_cache,
-                page_table,
-                query_start_loc,
-                visible_blocks,
-                logits,
-            )
-        ),
-        "all tensors must be on the same device",
+    _check_same_device(
+        q.device, k_cache, page_table, query_start_loc, visible_blocks, logits
     )
-    _check_aligned(q, "q", 4)
-    _check_aligned(k_cache, "k_cache", 16)
-    _check_aligned(logits, "logits", 4)
-    _check_no_aliased_rows(logits, "logits")
+    _check_indexer_layout(q, k_cache, logits)
+    _check_bf16_capability(
+        capability, (q.dtype, k_cache.dtype), "qsa_paged_mqa_prefill_logits"
+    )
     if num_queries == 0:
         return logits
     q_format = _q_format(q.dtype)

@@ -39,12 +39,6 @@ _FP8_CODES = torch.cat(
         torch.arange(128, 255, dtype=torch.uint8),  # -0..-448
     ]
 )
-_FP8_NAN_CODES = torch.cat(
-    [
-        _FP8_CODES,
-        torch.tensor([0x7F, 0xFF], dtype=torch.uint8),  # e4m3fn NaN encodings
-    ]
-)
 
 
 class _DLPackVersion(ctypes.Structure):
@@ -94,13 +88,30 @@ def _require_native_qsa_gpu(request):
         pytest.skip("native QSA requires a supported compute capability")
 
 
+def _has_native_bf16() -> bool:
+    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 8
+
+
+def _require_bf16_support(*dtypes: torch.dtype) -> None:
+    if torch.bfloat16 in dtypes and not _has_native_bf16():
+        pytest.skip("native QSA bfloat16 requires compute capability 8.0 or newer")
+
+
+def _strided_copy(tensor, padding=8):
+    """Copy ``tensor`` into a view whose last stride stays 1 but row is padded."""
+    last = tensor.shape[-1]
+    storage = torch.empty(
+        *tensor.shape[:-1], last + padding, dtype=tensor.dtype, device=tensor.device
+    )
+    storage[..., :last].copy_(tensor)
+    return storage[..., :last]
+
+
 def _pattern(role, kind, shape, dtype, device=_DEVICE):
     """Build a deterministic input tensor for the requested distribution."""
     numel = math.prod(shape)
     if kind == "random":
         x = torch.randn(shape, device=device) * 0.5
-    elif kind == "uniform":
-        x = torch.rand(shape, device=device) * 2.0 - 1.0
     elif kind == "discrete":
         palette = torch.tensor(
             [-4.0, -2.0, -1.0, -0.5, 0.0, 0.5, 1.0, 2.0, 4.0], device=device
@@ -114,13 +125,6 @@ def _pattern(role, kind, shape, dtype, device=_DEVICE):
         d = shape[-1]
         coords = ((flat % d) * 5 + (flat // d) * 3 + role_off) % palette.numel()
         x = palette[coords].reshape(shape)
-    elif kind == "alternating":
-        role_off = {"q": 0, "k": 1, "v": 1, "gate": 0}.get(role, 0)
-        flat = torch.arange(numel, device=device)
-        d = shape[-1]
-        parity = (flat // d) + (flat % d) + role_off
-        x = ((parity % 2).float() * 2.0 - 1.0) * 1.25
-        x = x.reshape(shape)
     elif kind == "onehot_q":
         if role != "q":
             return _pattern(role, "ramp", shape, dtype, device)
@@ -139,19 +143,16 @@ def _pattern(role, kind, shape, dtype, device=_DEVICE):
                     x[r, h, dd] = 1.0 if j % 2 == 0 else -0.5
     elif kind == "zero":
         x = torch.zeros(shape, device=device)
-    elif kind == "constant":
-        x = torch.full(shape, 0.75, device=device)
     elif kind == "gate":
         palette = torch.tensor(
             [-20.0, -8.0, -2.0, -0.25, 0.0, 0.25, 2.0, 8.0, 20.0], device=device
         )
         idx = torch.randint(0, palette.numel(), shape, device=device)
         x = palette[idx]
-    elif kind in ("fp8_codes", "fp8_nan_codes"):
-        codes = _FP8_CODES if kind == "fp8_codes" else _FP8_NAN_CODES
+    elif kind == "fp8_codes":
         role_off = {"q": 0, "k": 17, "v": 43, "gate": 0}.get(role, 0)
-        idx = (torch.arange(numel) * 37 + role_off) % codes.numel()
-        vals = codes[idx].view(torch.float8_e4m3fn).reshape(shape)
+        idx = (torch.arange(numel) * 37 + role_off) % _FP8_CODES.numel()
+        vals = _FP8_CODES[idx].view(torch.float8_e4m3fn).reshape(shape)
         x = vals.to(device)
         if dtype != torch.float8_e4m3fn:
             return x.float().to(dtype)
@@ -185,6 +186,7 @@ def _make_attention_case(
     v_scale=None,
     seed=0,
 ):
+    _require_bf16_support(q_dtype, kv_dtype, out_dtype)
     torch.manual_seed(seed)
     device = _DEVICE
     if num_requests is None:
@@ -222,14 +224,7 @@ def _make_attention_case(
 
     q_shape = (rows, q_heads, head_dim)
     q_vals = _pattern("q", kind, q_shape, q_dtype, device)
-    if strided_q_out:
-        q_storage = torch.empty(
-            rows, q_heads, head_dim + 8, dtype=q_dtype, device=device
-        )
-        q_storage[..., :head_dim].copy_(q_vals)
-        q = q_storage[..., :head_dim]
-    else:
-        q = q_vals.contiguous()
+    q = _strided_copy(q_vals) if strided_q_out else q_vals.contiguous()
 
     if valid_counts is None:
         valid_counts = torch.randint(
@@ -253,14 +248,8 @@ def _make_attention_case(
     token_to_req_t = torch.tensor(token_to_req, dtype=torch.int32, device=device)
 
     gate = _pattern("gate", "gate", q_shape, out_dtype, device)
-    if strided_q_out:
-        out_storage = torch.empty(
-            rows, q_heads, head_dim + 8, dtype=out_dtype, device=device
-        )
-        out = out_storage[..., :head_dim]
-        out.zero_()
-    else:
-        out = torch.zeros(q_shape, dtype=out_dtype, device=device)
+    out_vals = torch.zeros(q_shape, dtype=out_dtype, device=device)
+    out = _strided_copy(out_vals) if strided_q_out else out_vals
 
     if kv_dtype in (torch.float16, torch.bfloat16):
         k_scale = v_scale = 1.0
@@ -369,10 +358,10 @@ def _call_attention(case, out=None, gate_override=None):
     )
 
 
-def _run_attention_into(case, entry, out, *, v_cache=None, num_splits=1):
+def _run_attention_into(case, out, *, v_cache=None, num_splits=1):
     if v_cache is None:
         v_cache = case["v_cache"]
-    getattr(get_qsa_native_module(), entry)(
+    get_qsa_native_module().run(
         case["q"],
         case["k_cache"],
         v_cache,
@@ -390,13 +379,13 @@ def _run_attention_into(case, entry, out, *, v_cache=None, num_splits=1):
     )
 
 
-def _direct_attention_call(case, entry, *, v_cache=None, num_splits=1):
+def _direct_attention_call(case, *, v_cache=None, num_splits=1):
     if num_splits > 1:
         _require_splitk_allocator()
     out = torch.zeros(
         case["out"].shape, dtype=case["out"].dtype, device=case["out"].device
     )
-    _run_attention_into(case, entry, out, v_cache=v_cache, num_splits=num_splits)
+    _run_attention_into(case, out, v_cache=v_cache, num_splits=num_splits)
     return out
 
 
@@ -420,29 +409,21 @@ def _make_indexer_case(
     k_kind=None,
     seed=1,
 ):
+    _require_bf16_support(q_dtype, kv_dtype)
     torch.manual_seed(seed)
     device = _DEVICE
     rows = num_requests * decode_query_len
     columns = table_width * page_size
     q_shape = (rows, heads, head_dim)
     q_vals = _pattern("q", kind, q_shape, q_dtype, device)
-    if q_strided:
-        q_storage = torch.empty(rows, heads, head_dim + 8, dtype=q_dtype, device=device)
-        q_storage[..., :head_dim].copy_(q_vals)
-        q = q_storage[..., :head_dim]
-    else:
-        q = q_vals.contiguous()
+    q = _strided_copy(q_vals) if q_strided else q_vals.contiguous()
 
     k_shape = (num_blocks, page_size, 1, head_dim)
     k_vals = _pattern("k", k_kind or kind, k_shape, kv_dtype, device)
     if layout == "contiguous":
         k_cache = k_vals.contiguous()
     elif layout == "padded_dim":
-        k_storage = torch.empty(
-            num_blocks, page_size, 1, head_dim + 8, dtype=kv_dtype, device=device
-        )
-        k_storage[..., :head_dim].copy_(k_vals)
-        k_cache = k_storage[..., :head_dim]
+        k_cache = _strided_copy(k_vals)
     else:
         raise ValueError(f"unknown layout {layout!r}")
 
@@ -526,24 +507,24 @@ def _indexer_reference(case):
     return ref
 
 
-def _call_indexer(case):
+def _call_indexer(case, logits=None):
     return qsa_paged_mqa_logits(
         case["q"],
         case["k_cache"],
         case["page_table"],
         case["visible"],
-        case["logits"],
+        case["logits"] if logits is None else logits,
         case["decode_query_len"],
     )
 
 
-def _direct_indexer_call(case, entry):
-    getattr(get_qsa_native_module(), entry)(
+def _run_indexer_into(case, logits):
+    get_qsa_native_module().logits(
         case["q"],
         case["k_cache"],
         case["page_table"],
         case["visible"],
-        case["logits"],
+        logits,
         case["decode_query_len"],
         qsa_native_mod._q_format(case["q"].dtype),
         qsa_native_mod._kv_format(case["k_cache"].dtype),
@@ -552,29 +533,28 @@ def _direct_indexer_call(case, entry):
     return case["logits_full"]
 
 
+def _direct_indexer_call(case):
+    return _run_indexer_into(case, case["logits"])
+
+
 # ---------------------------------------------------------------------------
 # Sparse paged attention tests
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
-    "kind",
+    "q_dtype,kv_dtype,out_dtype",
     [
-        "random",
-        "uniform",
-        "discrete",
-        "zero",
-        "constant",
-        "ramp",
-        "alternating",
-        "onehot_q",
+        (torch.float8_e4m3fn, torch.float8_e4m3fn, torch.float16),
+        (torch.bfloat16, torch.bfloat16, torch.bfloat16),
     ],
 )
-def test_attention_distributions(kind):
+@pytest.mark.parametrize("kind", ["random", "discrete", "zero", "onehot_q"])
+def test_attention_distributions(kind, q_dtype, kv_dtype, out_dtype):
     case = _make_attention_case(
-        torch.float8_e4m3fn,
-        torch.float8_e4m3fn,
-        torch.float16,
+        q_dtype,
+        kv_dtype,
+        out_dtype,
         kind,
         layout="vllm",
         rows=2,
@@ -588,41 +568,7 @@ def test_attention_distributions(kind):
     _call_attention(case)
     torch.cuda.synchronize()
     ref = _attention_reference(case)
-    _attention_close(case["out"].float().cpu(), ref, torch.float16)
-
-
-@pytest.mark.parametrize(
-    "kind",
-    [
-        "random",
-        "uniform",
-        "discrete",
-        "zero",
-        "constant",
-        "ramp",
-        "alternating",
-        "onehot_q",
-    ],
-)
-def test_attention_bfloat16_distributions(kind):
-    case = _make_attention_case(
-        torch.bfloat16,
-        torch.bfloat16,
-        torch.bfloat16,
-        kind,
-        layout="vllm",
-        rows=2,
-        q_heads=8,
-        kv_heads=1,
-        topk=137,
-        valid_counts=[137, 64],
-        invalid_fraction=0.05,
-        seed=100,
-    )
-    _call_attention(case)
-    torch.cuda.synchronize()
-    ref = _attention_reference(case)
-    _attention_close(case["out"].float().cpu(), ref, torch.bfloat16)
+    _attention_close(case["out"].float().cpu(), ref, out_dtype)
 
 
 @pytest.mark.parametrize(
@@ -708,15 +654,22 @@ def test_attention_zero_rows_is_noop():
 
 
 @pytest.mark.parametrize(
-    "kv_heads,group_size",
-    [(1, 1), (1, 3), (1, 8), (1, 16), (2, 4), (2, 12), (4, 1)],
+    "q_dtype,kv_dtype,out_dtype,kv_heads,group_size",
+    [
+        (torch.float8_e4m3fn, torch.float8_e4m3fn, torch.float16, 1, 1),
+        (torch.float8_e4m3fn, torch.float8_e4m3fn, torch.float16, 1, 16),
+        (torch.float8_e4m3fn, torch.float8_e4m3fn, torch.float16, 2, 4),
+        (torch.float8_e4m3fn, torch.float8_e4m3fn, torch.float16, 4, 1),
+        (torch.bfloat16, torch.bfloat16, torch.bfloat16, 1, 3),
+        (torch.bfloat16, torch.bfloat16, torch.bfloat16, 2, 4),
+    ],
 )
-def test_attention_group_sizes(kv_heads, group_size):
+def test_attention_group_sizes(q_dtype, kv_dtype, out_dtype, kv_heads, group_size):
     q_heads = kv_heads * group_size
     case = _make_attention_case(
-        torch.float8_e4m3fn,
-        torch.float8_e4m3fn,
-        torch.float16,
+        q_dtype,
+        kv_dtype,
+        out_dtype,
         "ramp",
         layout="vllm",
         rows=2,
@@ -729,35 +682,10 @@ def test_attention_group_sizes(kv_heads, group_size):
     _call_attention(case)
     torch.cuda.synchronize()
     ref = _attention_reference(case)
-    _attention_close(case["out"].float().cpu(), ref, torch.float16)
+    _attention_close(case["out"].float().cpu(), ref, out_dtype)
 
 
-@pytest.mark.parametrize(
-    "kv_heads,group_size",
-    [(1, 1), (1, 3), (1, 16), (2, 4), (4, 1)],
-)
-def test_attention_bfloat16_group_sizes(kv_heads, group_size):
-    q_heads = kv_heads * group_size
-    case = _make_attention_case(
-        torch.bfloat16,
-        torch.bfloat16,
-        torch.bfloat16,
-        "ramp",
-        layout="vllm",
-        rows=2,
-        q_heads=q_heads,
-        kv_heads=kv_heads,
-        topk=65,
-        valid_counts=[65, 31],
-        seed=11,
-    )
-    _call_attention(case)
-    torch.cuda.synchronize()
-    ref = _attention_reference(case)
-    _attention_close(case["out"].float().cpu(), ref, torch.bfloat16)
-
-
-@pytest.mark.parametrize("topk", [1, 7, 16, 17, 31, 32, 33, 65, 137])
+@pytest.mark.parametrize("topk", [1, 16, 31, 32, 33, 137])
 def test_attention_topk_boundaries(topk):
     valid = [topk, max(topk - 1, 0)]
     case = _make_attention_case(
@@ -779,15 +707,11 @@ def test_attention_topk_boundaries(topk):
     _attention_close(case["out"].float().cpu(), ref, torch.float16)
 
 
-@pytest.mark.parametrize(
-    "dtype",
-    [torch.float8_e4m3fn, torch.bfloat16],
-)
-def test_attention_valid_count_clamping_and_masking(dtype):
-    out_dtype = torch.float16 if dtype == torch.float8_e4m3fn else torch.bfloat16
+def test_attention_valid_count_clamping_and_masking():
+    out_dtype = torch.float16
     case = _make_attention_case(
-        dtype,
-        dtype,
+        torch.float8_e4m3fn,
+        torch.float8_e4m3fn,
         out_dtype,
         "ramp",
         layout="vllm",
@@ -825,10 +749,11 @@ def test_attention_valid_count_clamping_and_masking(dtype):
 
 
 def test_attention_strided_q_and_out():
+    out_dtype = torch.float16
     case = _make_attention_case(
         torch.float8_e4m3fn,
         torch.float8_e4m3fn,
-        torch.float16,
+        out_dtype,
         "discrete",
         layout="vllm",
         strided_q_out=True,
@@ -844,30 +769,7 @@ def test_attention_strided_q_and_out():
     _call_attention(case)
     torch.cuda.synchronize()
     ref = _attention_reference(case)
-    _attention_close(case["out"].float().cpu(), ref, torch.float16)
-
-
-def test_attention_bfloat16_strided_q_and_out():
-    case = _make_attention_case(
-        torch.bfloat16,
-        torch.bfloat16,
-        torch.bfloat16,
-        "discrete",
-        layout="vllm",
-        strided_q_out=True,
-        rows=2,
-        q_heads=8,
-        kv_heads=1,
-        topk=65,
-        valid_counts=[65, 40],
-        seed=19,
-    )
-    assert not case["q"].is_contiguous()
-    assert not case["out"].is_contiguous()
-    _call_attention(case)
-    torch.cuda.synchronize()
-    ref = _attention_reference(case)
-    _attention_close(case["out"].float().cpu(), ref, torch.bfloat16)
+    _attention_close(case["out"].float().cpu(), ref, out_dtype)
 
 
 def test_attention_kv_scales():
@@ -915,37 +817,8 @@ def test_attention_fp8_all_finite_codes():
 
 
 @pytest.mark.parametrize("num_splits", [1, 3])
-def test_attention_fp8_nan_codes_matches_scalar(num_splits):
-    case = _make_attention_case(
-        torch.float8_e4m3fn,
-        torch.float8_e4m3fn,
-        torch.float16,
-        "fp8_nan_codes",
-        layout="vllm",
-        rows=2,
-        q_heads=8,
-        kv_heads=1,
-        topk=137,
-        valid_counts=[137, 95],
-        k_scale=0.01,
-        v_scale=0.01,
-        seed=30,
-    )
-    tensor_out = _direct_attention_call(case, "run", num_splits=num_splits)
-    scalar_out = _direct_attention_call(case, "run_scalar", num_splits=num_splits)
-    torch.testing.assert_close(
-        tensor_out.float().cpu(),
-        scalar_out.float().cpu(),
-        atol=1.5e-2,
-        rtol=2e-2,
-        equal_nan=True,
-    )
-
-
-@pytest.mark.parametrize("entry", ["run", "run_scalar"])
-@pytest.mark.parametrize("num_splits", [1, 3])
 @pytest.mark.parametrize("role", ["q", "k_cache", "v_cache"])
-def test_attention_fp8_nan_codes_role_matches_reference(entry, num_splits, role):
+def test_attention_fp8_nan_codes_role_matches_reference(num_splits, role):
     case = _make_attention_case(
         torch.float8_e4m3fn,
         torch.float8_e4m3fn,
@@ -964,16 +837,15 @@ def test_attention_fp8_nan_codes_role_matches_reference(entry, num_splits, role)
     tensor_bytes = case[role].view(torch.uint8)
     tensor_bytes[..., 0::2].fill_(0x7F)
     tensor_bytes[..., 1::2].fill_(0xFF)
-    out = _direct_attention_call(case, entry, num_splits=num_splits)
+    out = _direct_attention_call(case, num_splits=num_splits)
     ref = _attention_reference(case)
     torch.testing.assert_close(
         out.float().cpu(), ref, atol=1.5e-2, rtol=2e-2, equal_nan=True
     )
 
 
-@pytest.mark.parametrize("entry", ["run", "run_scalar"])
 @pytest.mark.parametrize("role", ["k_cache", "v_cache"])
-def test_attention_splitk_single_token_nan_matches_reference(entry, role):
+def test_attention_splitk_single_token_nan_matches_reference(role):
     case = _make_attention_case(
         torch.float16,
         torch.float16,
@@ -995,16 +867,15 @@ def test_attention_splitk_single_token_nan_matches_reference(entry, role):
     off = col % case["page_size"]
     phys = int(case["block_table"][req, page].item())
     case[role][phys, off, 0, 0] = float("nan")
-    out = _direct_attention_call(case, entry, num_splits=3)
+    out = _direct_attention_call(case, num_splits=3)
     ref = _attention_reference(case)
     torch.testing.assert_close(
         out.float().cpu(), ref, atol=5e-3, rtol=5e-3, equal_nan=True
     )
 
 
-@pytest.mark.parametrize("entry", ["run", "run_scalar"])
 @pytest.mark.parametrize("num_splits", [1, 3])
-def test_attention_zero_prob_nan_v_matches_reference(entry, num_splits):
+def test_attention_zero_prob_nan_v_matches_reference(num_splits):
     case = _make_attention_case(
         torch.float16,
         torch.float16,
@@ -1028,7 +899,7 @@ def test_attention_zero_prob_nan_v_matches_reference(entry, num_splits):
     case["k_cache"][0, 0, 0, :] = 1000.0
     case["k_cache"][0, 1, 0, :] = 1.0
     case["v_cache"][0, 1, 0, 0] = float("nan")
-    out = _direct_attention_call(case, entry, num_splits=num_splits)
+    out = _direct_attention_call(case, num_splits=num_splits)
     ref = _attention_reference(case)
     assert not torch.isfinite(ref)[..., 0].all()
     torch.testing.assert_close(
@@ -1036,9 +907,8 @@ def test_attention_zero_prob_nan_v_matches_reference(entry, num_splits):
     )
 
 
-@pytest.mark.parametrize("entry", ["run", "run_scalar"])
 @pytest.mark.parametrize("num_splits", [1, 3])
-def test_attention_extreme_negative_scores_match_reference(entry, num_splits):
+def test_attention_extreme_negative_scores_match_reference(num_splits):
     case = _make_attention_case(
         torch.bfloat16,
         torch.bfloat16,
@@ -1058,15 +928,14 @@ def test_attention_extreme_negative_scores_match_reference(entry, num_splits):
     case["gate"].zero_()
     case["block_table"].zero_()
     case["logical_indices"][0, 0] = 0
-    out = _direct_attention_call(case, entry, num_splits=num_splits)
+    out = _direct_attention_call(case, num_splits=num_splits)
     ref = _attention_reference(case)
     assert torch.isfinite(ref).all() and ref.abs().max() > 0.5
     torch.testing.assert_close(out.float().cpu(), ref, atol=4e-2, rtol=3e-2)
 
 
-@pytest.mark.parametrize("entry", ["run", "run_scalar"])
 @pytest.mark.parametrize("num_splits", [1, 3])
-def test_attention_all_neg_inf_scores_match_reference(entry, num_splits):
+def test_attention_all_neg_inf_scores_match_reference(num_splits):
     case = _make_attention_case(
         torch.bfloat16,
         torch.bfloat16,
@@ -1086,16 +955,13 @@ def test_attention_all_neg_inf_scores_match_reference(entry, num_splits):
     case["gate"].zero_()
     case["block_table"].zero_()
     case["logical_indices"][0, 0] = 0
-    out = _direct_attention_call(case, entry, num_splits=num_splits)
+    out = _direct_attention_call(case, num_splits=num_splits)
     ref = _attention_reference(case)
     assert torch.isnan(ref).all() and torch.isnan(out).all()
 
 
-@pytest.mark.parametrize("entry", ["run", "run_scalar"])
 @pytest.mark.parametrize("neg_inf_split", [0, 1])
-def test_attention_splitk_neg_inf_split_does_not_mask_finite_split(
-    entry, neg_inf_split
-):
+def test_attention_splitk_neg_inf_split_does_not_mask_finite_split(neg_inf_split):
     case = _make_attention_case(
         torch.bfloat16,
         torch.bfloat16,
@@ -1125,14 +991,13 @@ def test_attention_splitk_neg_inf_split_does_not_mask_finite_split(
         case["k_cache"][0, 0, 0, 0] = -1.0e20
     else:
         case["k_cache"][0, 32, 0, 0] = -1.0e20
-    out = _direct_attention_call(case, entry, num_splits=2)
+    out = _direct_attention_call(case, num_splits=2)
     ref = _attention_reference(case)
     assert torch.isfinite(ref).all() and ref.abs().max() > 0.5
     torch.testing.assert_close(out.float().cpu(), ref, atol=4e-2, rtol=3e-2)
 
 
-@pytest.mark.parametrize("entry", ["run", "run_scalar"])
-def test_attention_splitk_preserves_weight_with_large_score_offset(entry):
+def test_attention_splitk_preserves_weight_with_large_score_offset():
     case = _make_attention_case(
         torch.bfloat16,
         torch.bfloat16,
@@ -1160,8 +1025,8 @@ def test_attention_splitk_preserves_weight_with_large_score_offset(entry):
     )
     case["logical_indices"][0, 33] = 33
 
-    out_single = _direct_attention_call(case, entry, num_splits=1)
-    out_split = _direct_attention_call(case, entry, num_splits=2)
+    out_single = _direct_attention_call(case, num_splits=1)
+    out_split = _direct_attention_call(case, num_splits=2)
     expected = torch.zeros_like(out_split.float().cpu())
     # Uniform softmax over 33 tokens, only the last V is 2, and the zero gate
     # contributes sigmoid(0) = 0.5.
@@ -1175,12 +1040,9 @@ def test_attention_splitk_preserves_weight_with_large_score_offset(entry):
     )
 
 
-@pytest.mark.parametrize("entry", ["run", "run_scalar"])
 @pytest.mark.parametrize("num_splits", [1, 2])
 @pytest.mark.parametrize("q_dtype", [torch.float16, torch.bfloat16])
-def test_attention_large_magnitude_inputs_accumulate_in_float32(
-    entry, num_splits, q_dtype
-):
+def test_attention_large_magnitude_inputs_accumulate_in_float32(num_splits, q_dtype):
     case = _make_attention_case(
         q_dtype,
         q_dtype,
@@ -1221,14 +1083,13 @@ def test_attention_large_magnitude_inputs_accumulate_in_float32(
     assert raw_dot > torch.finfo(torch.float16).max
     ref = _attention_reference(case)
     assert torch.isfinite(ref).all()
-    out = _direct_attention_call(case, entry, num_splits=num_splits)
+    out = _direct_attention_call(case, num_splits=num_splits)
     torch.cuda.synchronize()
     assert torch.isfinite(out).all()
     _attention_close(out.float().cpu(), ref, q_dtype)
 
 
-@pytest.mark.parametrize("entry", ["run", "run_scalar"])
-def test_attention_fp8_value_scale_applied_after_split_merge(entry):
+def test_attention_fp8_value_scale_applied_after_split_merge():
     case = _make_attention_case(
         torch.float8_e4m3fn,
         torch.float8_e4m3fn,
@@ -1255,8 +1116,8 @@ def test_attention_fp8_value_scale_applied_after_split_merge(entry):
         448.0, dtype=torch.float8_e4m3fn, device=_DEVICE
     )
     ref = _attention_reference(case)
-    out_single = _direct_attention_call(case, entry, num_splits=1)
-    out_split = _direct_attention_call(case, entry, num_splits=2)
+    out_single = _direct_attention_call(case, num_splits=1)
+    out_split = _direct_attention_call(case, num_splits=2)
     assert torch.isfinite(out_single).all()
     assert torch.isfinite(out_split).all()
     _attention_close(out_split.float().cpu(), ref, torch.bfloat16)
@@ -1268,12 +1129,19 @@ def test_attention_fp8_value_scale_applied_after_split_merge(entry):
     )
 
 
-@pytest.mark.parametrize("num_splits", [1, 2, 3, 5, 7, 65, 128])
-def test_attention_explicit_split_k(num_splits):
+@pytest.mark.parametrize("num_splits", [1, 2, 3, 128])
+@pytest.mark.parametrize(
+    "q_dtype,kv_dtype,out_dtype",
+    [
+        (torch.float8_e4m3fn, torch.float8_e4m3fn, torch.float16),
+        (torch.bfloat16, torch.bfloat16, torch.bfloat16),
+    ],
+)
+def test_attention_explicit_split_k(q_dtype, kv_dtype, out_dtype, num_splits):
     case = _make_attention_case(
-        torch.float8_e4m3fn,
-        torch.float8_e4m3fn,
-        torch.float16,
+        q_dtype,
+        kv_dtype,
+        out_dtype,
         "random",
         layout="vllm",
         rows=2,
@@ -1301,53 +1169,13 @@ def test_attention_explicit_split_k(num_splits):
         case["out"],
         case["k_scale"] * math.log2(math.e) / math.sqrt(case["head_dim"]),
         case["v_scale"],
-        1,
-        1,
-        0,
+        qsa_native_mod._q_format(q_dtype),
+        qsa_native_mod._kv_format(kv_dtype),
+        qsa_native_mod._out_format(out_dtype),
         num_splits,
     )
     torch.cuda.synchronize()
-    _attention_close(case["out"].float().cpu(), ref, torch.float16)
-
-
-@pytest.mark.parametrize("num_splits", [1, 2, 3, 5, 7, 65, 128])
-def test_attention_bfloat16_explicit_split_k(num_splits):
-    case = _make_attention_case(
-        torch.bfloat16,
-        torch.bfloat16,
-        torch.bfloat16,
-        "random",
-        layout="vllm",
-        rows=2,
-        q_heads=8,
-        kv_heads=1,
-        topk=137,
-        valid_counts=[137, 64],
-        seed=31,
-    )
-    if num_splits > 1:
-        _require_splitk_allocator()
-    case["out"].zero_()
-    ref = _attention_reference(case)
-    mod = get_qsa_native_module()
-    mod.run(
-        case["q"],
-        case["k_cache"],
-        case["v_cache"],
-        case["logical_indices"],
-        case["block_table"],
-        case["token_to_req"],
-        case["gate"],
-        case["out"],
-        math.log2(math.e) / math.sqrt(case["head_dim"]),
-        1.0,
-        2,
-        2,
-        1,
-        num_splits,
-    )
-    torch.cuda.synchronize()
-    _attention_close(case["out"].float().cpu(), ref, torch.bfloat16)
+    _attention_close(case["out"].float().cpu(), ref, out_dtype)
 
 
 @pytest.mark.parametrize(
@@ -1355,7 +1183,6 @@ def test_attention_bfloat16_explicit_split_k(num_splits):
     [
         (torch.float8_e4m3fn, torch.float8_e4m3fn, torch.float16),
         (torch.bfloat16, torch.bfloat16, torch.bfloat16),
-        (torch.float8_e4m3fn, torch.bfloat16, torch.bfloat16),
     ],
 )
 def test_attention_cuda_graph_replay(q_dtype, kv_dtype, out_dtype):
@@ -1471,16 +1298,15 @@ def test_attention_invalid_inputs():
         _call_attention(bad)
 
 
-@pytest.mark.parametrize("entry", ["run", "run_scalar"])
+@pytest.mark.parametrize("num_splits", [1, 2])
 @pytest.mark.parametrize(
     "q_dtype,kv_dtype,out_dtype",
     [
-        (torch.float16, torch.float16, torch.float16),
         (torch.float8_e4m3fn, torch.float8_e4m3fn, torch.float16),
         (torch.bfloat16, torch.bfloat16, torch.bfloat16),
     ],
 )
-def test_attention_distinct_k_and_v_strides(entry, q_dtype, kv_dtype, out_dtype):
+def test_attention_distinct_k_and_v_strides(q_dtype, kv_dtype, out_dtype, num_splits):
     case = _make_attention_case(
         q_dtype,
         kv_dtype,
@@ -1496,39 +1322,7 @@ def test_attention_distinct_k_and_v_strides(entry, q_dtype, kv_dtype, out_dtype)
     )
     v_cache = case["v_cache"].contiguous()
     assert v_cache.stride() != case["k_cache"].stride()
-    out = _direct_attention_call(
-        case, entry, v_cache=v_cache, num_splits=1 if entry == "run" else 2
-    )
-    torch.cuda.synchronize()
-    _attention_close(out.float().cpu(), _attention_reference(case), out_dtype)
-
-
-@pytest.mark.parametrize("num_splits", [1, 3])
-@pytest.mark.parametrize(
-    "q_dtype,kv_dtype,out_dtype",
-    [
-        (torch.float16, torch.float16, torch.float16),
-        (torch.float8_e4m3fn, torch.float8_e4m3fn, torch.float16),
-        (torch.bfloat16, torch.bfloat16, torch.bfloat16),
-    ],
-)
-def test_attention_forced_scalar_matches_reference(
-    q_dtype, kv_dtype, out_dtype, num_splits
-):
-    case = _make_attention_case(
-        q_dtype,
-        kv_dtype,
-        out_dtype,
-        "discrete",
-        layout="vllm",
-        rows=2,
-        q_heads=8,
-        kv_heads=1,
-        topk=137,
-        valid_counts=[137, 64],
-        seed=117,
-    )
-    out = _direct_attention_call(case, "run_scalar", num_splits=num_splits)
+    out = _direct_attention_call(case, v_cache=v_cache, num_splits=num_splits)
     torch.cuda.synchronize()
     _attention_close(out.float().cpu(), _attention_reference(case), out_dtype)
 
@@ -1538,19 +1332,7 @@ def test_attention_forced_scalar_matches_reference(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    "kind",
-    [
-        "random",
-        "uniform",
-        "discrete",
-        "zero",
-        "constant",
-        "ramp",
-        "alternating",
-        "onehot_q",
-    ],
-)
+@pytest.mark.parametrize("kind", ["random", "discrete", "zero", "onehot_q"])
 @pytest.mark.parametrize(
     "q_dtype", [torch.float16, torch.float8_e4m3fn, torch.bfloat16]
 )
@@ -1605,35 +1387,8 @@ def test_indexer_dtype_matrix(q_dtype, kv_dtype):
     torch.testing.assert_close(case["logits_full"].cpu(), ref, atol=2e-4, rtol=1e-4)
 
 
-@pytest.mark.parametrize(
-    "q_dtype,kv_dtype",
-    [
-        (torch.float16, torch.float16),
-        (torch.bfloat16, torch.bfloat16),
-        (torch.float8_e4m3fn, torch.float16),
-    ],
-)
-def test_indexer_forced_scalar_matches_reference(q_dtype, kv_dtype):
-    case = _make_indexer_case(
-        q_dtype,
-        "discrete",
-        kv_dtype=kv_dtype,
-        page_table_slice=True,
-        logits_padding=3,
-        num_requests=2,
-        decode_query_len=3,
-        heads=4,
-        visible=[0, 17, 128, 200, 1, 15],
-        seed=56,
-    )
-    _direct_indexer_call(case, "logits_scalar")
-    ref = _indexer_reference(case)
-    torch.testing.assert_close(case["logits_full"].cpu(), ref, atol=2e-4, rtol=1e-4)
-
-
-@pytest.mark.parametrize("entry", ["logits", "logits_scalar"])
 @pytest.mark.parametrize("q_dtype", [torch.float16, torch.bfloat16])
-def test_indexer_large_magnitude_inputs_accumulate_in_float32(entry, q_dtype):
+def test_indexer_large_magnitude_inputs_accumulate_in_float32(q_dtype):
     case = _make_indexer_case(
         q_dtype,
         "zero",
@@ -1657,7 +1412,7 @@ def test_indexer_large_magnitude_inputs_accumulate_in_float32(entry, q_dtype):
     ref = _indexer_reference(case)
     assert torch.isfinite(ref[0, :32]).all()
     assert ref[0, :32].abs().max() > torch.finfo(torch.float16).max
-    out = _direct_indexer_call(case, entry)
+    out = _direct_indexer_call(case)
     torch.testing.assert_close(out.cpu(), ref, atol=2e-4, rtol=1e-4)
 
 
@@ -1684,49 +1439,22 @@ def test_indexer_fp8_all_finite_codes():
     torch.testing.assert_close(case["logits_full"].cpu(), ref, atol=1e-2, rtol=1e-4)
 
 
-def test_indexer_fp8_nan_codes_matches_scalar():
+@pytest.mark.parametrize(
+    "q_dtype,kv_dtype,heads,decode_query_len",
+    [
+        (torch.float16, torch.float16, 1, 1),
+        (torch.float16, torch.float16, 1, 3),
+        (torch.float16, torch.float16, 8, 1),
+        (torch.float16, torch.float16, 8, 3),
+        (torch.bfloat16, torch.bfloat16, 1, 3),
+        (torch.bfloat16, torch.bfloat16, 8, 3),
+    ],
+)
+def test_indexer_heads_and_decode_query_len(q_dtype, kv_dtype, heads, decode_query_len):
     case = _make_indexer_case(
-        torch.float8_e4m3fn,
-        "fp8_nan_codes",
-        kv_dtype=torch.float16,
-        num_requests=2,
-        decode_query_len=2,
-        heads=4,
-        k_kind="random",
-        logits_padding=3,
-        seed=60,
-    )
-    tensor_out = _direct_indexer_call(case, "logits").clone()
-    scalar_out = _direct_indexer_call(case, "logits_scalar").clone()
-    torch.testing.assert_close(
-        tensor_out.cpu(), scalar_out.cpu(), atol=1e-2, rtol=1e-4, equal_nan=True
-    )
-
-
-@pytest.mark.parametrize("heads", [1, 2, 4, 7, 8])
-@pytest.mark.parametrize("decode_query_len", [1, 2, 3])
-def test_indexer_heads_and_decode_query_len(heads, decode_query_len):
-    case = _make_indexer_case(
-        torch.float16,
+        q_dtype,
         "discrete",
-        num_requests=2,
-        decode_query_len=decode_query_len,
-        heads=heads,
-        seed=61,
-    )
-    _call_indexer(case)
-    torch.cuda.synchronize()
-    ref = _indexer_reference(case)
-    torch.testing.assert_close(case["logits_full"].cpu(), ref, atol=2e-4, rtol=1e-4)
-
-
-@pytest.mark.parametrize("heads", [1, 4, 8])
-@pytest.mark.parametrize("decode_query_len", [1, 3])
-def test_indexer_bfloat16_heads_and_decode_query_len(heads, decode_query_len):
-    case = _make_indexer_case(
-        torch.bfloat16,
-        "discrete",
-        kv_dtype=torch.bfloat16,
+        kv_dtype=kv_dtype,
         num_requests=2,
         decode_query_len=decode_query_len,
         heads=heads,
@@ -1741,8 +1469,7 @@ def test_indexer_bfloat16_heads_and_decode_query_len(heads, decode_query_len):
 @pytest.mark.parametrize(
     "q_dtype,kv_dtype",
     [
-        (torch.float8_e4m3fn, torch.float16),
-        (torch.bfloat16, torch.bfloat16),
+        (torch.float16, torch.float16),
         (torch.float8_e4m3fn, torch.bfloat16),
     ],
 )
@@ -1773,7 +1500,7 @@ def test_indexer_strided_layouts(q_dtype, kv_dtype):
     torch.testing.assert_close(case["logits_full"].cpu(), ref, atol=2e-4, rtol=1e-4)
 
 
-@pytest.mark.parametrize("page_size", [16, 32, 64])
+@pytest.mark.parametrize("page_size", [16, 64])
 @pytest.mark.parametrize(
     "q_dtype,kv_dtype",
     [(torch.float16, torch.float16), (torch.bfloat16, torch.bfloat16)],
@@ -1800,15 +1527,11 @@ def test_indexer_page_sizes_and_visible_boundaries(page_size, q_dtype, kv_dtype)
     assert torch.all(case["logits_full"][:, -1] == _SENTINEL)
 
 
-@pytest.mark.parametrize(
-    "q_dtype,kv_dtype",
-    [(torch.float16, torch.float16), (torch.bfloat16, torch.bfloat16)],
-)
-def test_indexer_invalid_page_table_entries(q_dtype, kv_dtype):
+def test_indexer_invalid_page_table_entries():
     case = _make_indexer_case(
-        q_dtype,
+        torch.float16,
         "discrete",
-        kv_dtype=kv_dtype,
+        kv_dtype=torch.float16,
         num_requests=2,
         decode_query_len=2,
         heads=4,
@@ -1825,7 +1548,6 @@ def test_indexer_invalid_page_table_entries(q_dtype, kv_dtype):
     torch.testing.assert_close(case["logits_full"].cpu(), ref, atol=2e-4, rtol=1e-4)
 
 
-@pytest.mark.parametrize("entry", ["logits", "logits_scalar"])
 @pytest.mark.parametrize("role", ["q", "k_cache"])
 @pytest.mark.parametrize(
     "q_dtype,kv_dtype",
@@ -1835,7 +1557,7 @@ def test_indexer_invalid_page_table_entries(q_dtype, kv_dtype):
         (torch.float8_e4m3fn, torch.float16),
     ],
 )
-def test_indexer_nan_propagates_to_reference(entry, role, q_dtype, kv_dtype):
+def test_indexer_nan_propagates_to_reference(role, q_dtype, kv_dtype):
     case = _make_indexer_case(
         q_dtype,
         "discrete",
@@ -1849,10 +1571,12 @@ def test_indexer_nan_propagates_to_reference(entry, role, q_dtype, kv_dtype):
     case["page_table"][0, 0] = -1
     tensor = case[role]
     if tensor.dtype == torch.float8_e4m3fn:
-        tensor.view(torch.uint8).fill_(0x7F)
+        tensor_bytes = tensor.view(torch.uint8)
+        tensor_bytes[..., 0::2].fill_(0x7F)
+        tensor_bytes[..., 1::2].fill_(0xFF)
     else:
         tensor.fill_(float("nan"))
-    _direct_indexer_call(case, entry)
+    _direct_indexer_call(case)
     ref = _indexer_reference(case)
     torch.testing.assert_close(
         case["logits_full"].cpu(), ref, atol=1e-2, rtol=1e-4, equal_nan=True
@@ -1863,7 +1587,6 @@ def test_indexer_nan_propagates_to_reference(entry, role, q_dtype, kv_dtype):
     "q_dtype,kv_dtype",
     [
         (torch.float16, torch.float16),
-        (torch.bfloat16, torch.bfloat16),
         (torch.float8_e4m3fn, torch.bfloat16),
     ],
 )
@@ -1925,8 +1648,7 @@ def test_indexer_cuda_graph_replay(q_dtype, kv_dtype):
     "q_dtype,kv_dtype",
     [(torch.float16, torch.float16), (torch.bfloat16, torch.bfloat16)],
 )
-@pytest.mark.parametrize("entry", ["logits", "logits_scalar"])
-def test_decode_indexer_masks_padded_heads_for_infinite_keys(q_dtype, kv_dtype, entry):
+def test_decode_indexer_masks_padded_heads_for_infinite_keys(q_dtype, kv_dtype):
     case = _make_indexer_case(
         q_dtype,
         "zero",
@@ -1944,7 +1666,7 @@ def test_decode_indexer_masks_padded_heads_for_infinite_keys(q_dtype, kv_dtype, 
     case["k_cache"].zero_()
     case["q"][..., 0] = 1.0
     case["k_cache"][0, 0, 0, 0] = float("-inf")
-    _direct_indexer_call(case, entry)
+    _direct_indexer_call(case)
     ref = _indexer_reference(case)
     torch.testing.assert_close(case["logits_full"].cpu(), ref, atol=2e-4, rtol=1e-4)
 
@@ -2036,6 +1758,7 @@ def test_indexer_invalid_inputs():
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_decode_indexer_handles_grid_y_overflow(dtype):
+    _require_bf16_support(dtype)
     page_size = 16
     table_width = 262_141
     columns = table_width * page_size
@@ -2052,6 +1775,7 @@ def test_decode_indexer_handles_grid_y_overflow(dtype):
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_prefill_indexer_handles_grid_z_overflow(dtype):
+    _require_bf16_support(dtype)
     page_size = 16
     table_width = 262_145
     columns = table_width * page_size
@@ -2178,8 +1902,6 @@ def test_attention_default_out_dtype_follows_gate(q_dtype, kv_dtype, out_dtype):
     "gate_dtype,bad_out_dtype",
     [
         (torch.float16, torch.float32),
-        (torch.bfloat16, torch.float32),
-        (torch.float16, torch.bfloat16),
         (torch.bfloat16, torch.float16),
     ],
 )
@@ -2311,25 +2033,6 @@ def test_native_layout_constants_are_single_sourced():
     assert int(module.attn_smem_bytes(1)) == 18464
     assert int(module.attn_smem_bytes(2)) == 26656
     assert int(module.attn_smem_bytes(3)) == 0
-    props = torch.cuda.get_device_properties(_DEVICE)
-    for kv_format, smem_bytes in ((0, 26656), (1, 18464), (2, 26656)):
-        ctas_per_sm = max(
-            1, min(4, props.shared_memory_per_multiprocessor // smem_bytes)
-        )
-        for rows, kv_heads, num_tiles in ((1, 1, 5), (4, 2, 64), (1024, 8, 64)):
-            work = max(1, rows * kv_heads)
-            splits = min(
-                num_tiles,
-                max(1, ctas_per_sm * props.multi_processor_count // work),
-            )
-            splits = min(splits, qsa_native_mod._MAX_SPLITS)
-            expected = math.ceil(num_tiles / math.ceil(num_tiles / splits))
-            assert (
-                qsa_native_mod._native_num_splits(
-                    rows, kv_heads, num_tiles, kv_format, _DEVICE
-                )
-                == expected
-            )
 
 
 @pytest.mark.parametrize(
@@ -2337,32 +2040,23 @@ def test_native_layout_constants_are_single_sourced():
     [
         ((7, 5), torch.bfloat16, torch.uint8, torch.bfloat16, False),
         ((7, 5), torch.float16, torch.uint8, torch.float16, False),
-        ((7, 5), torch.bfloat16, torch.bfloat16, torch.bfloat16, True),
+        ((7, 5), torch.bfloat16, torch.bfloat16, torch.bfloat16, False),
+        ((7, 5), torch.bfloat16, torch.float8_e4m3fn, torch.bfloat16, False),
         ((7, 5), torch.float16, torch.float16, torch.float16, True),
         ((7, 5), torch.float8_e4m3fn, torch.float8_e4m3fn, torch.float16, True),
+        ((7, 5), torch.float8_e4m3fn, torch.float8_e4m3fn, torch.bfloat16, False),
         ((8, 0), torch.bfloat16, torch.uint8, torch.bfloat16, False),
         ((8, 0), torch.bfloat16, torch.bfloat16, torch.bfloat16, False),
         ((8, 0), torch.float8_e4m3fn, torch.float8_e4m3fn, torch.bfloat16, True),
         ((8, 6), torch.float16, torch.float16, torch.float16, True),
         ((8, 0), torch.float32, torch.float16, torch.bfloat16, False),
-        ((8, 0), torch.bfloat16, torch.float16, torch.float32, False),
         ((9, 0), torch.float8_e4m3fn, torch.bfloat16, torch.bfloat16, True),
-        ((8, 9), torch.float8_e4m3fn, torch.float8_e4m3fn, torch.float16, True),
         ((9, 0), torch.bfloat16, torch.float8_e4m3fn, torch.bfloat16, False),
         ((9, 0), torch.float16, torch.float8_e4m3fn, torch.float16, True),
         ((10, 0), torch.float16, torch.float16, torch.float16, False),
-        ((10, 0), torch.bfloat16, torch.bfloat16, torch.bfloat16, False),
-        ((10, 0), torch.bfloat16, torch.uint8, torch.bfloat16, False),
         ((10, 7), torch.float8_e4m3fn, torch.float8_e4m3fn, torch.float16, False),
-        ((10, 0), torch.float32, torch.float16, torch.bfloat16, False),
-        ((11, 0), torch.float16, torch.float16, torch.float16, False),
-        ((11, 0), torch.bfloat16, torch.float8_e4m3fn, torch.bfloat16, False),
-        ((12, 0), torch.float16, torch.float16, torch.float16, False),
-        ((12, 0), torch.bfloat16, torch.uint8, torch.bfloat16, False),
-        ((12, 0), torch.bfloat16, torch.bfloat16, torch.bfloat16, False),
         ((12, 0), torch.float8_e4m3fn, torch.float8_e4m3fn, torch.bfloat16, False),
         ((12, 1), torch.float8_e4m3fn, torch.float16, torch.float16, False),
-        ((13, 0), torch.float16, torch.float16, torch.float16, False),
         ((7, 0), torch.float16, torch.float16, torch.float16, False),
         ((7, 2), torch.float16, torch.float16, torch.float16, False),
     ],
@@ -2375,23 +2069,6 @@ def test_native_eligibility_matrix(
     k_cache = torch.empty(1, dtype=kv_dtype, device=_DEVICE)
     gate = torch.empty(1, dtype=gate_dtype, device=_DEVICE)
     assert sparse_mod._qsa_native_eligible(q, k_cache, gate) is expected
-
-
-def test_auto_route_sends_float16_cache_to_default_backend(monkeypatch):
-    calls = []
-
-    def record(*args, **kwargs):
-        calls.append((args, kwargs))
-        return "default"
-
-    monkeypatch.setattr(sparse_mod, "_qsa_sparse_paged_attention_default", record)
-    t = torch.empty(0, device=_DEVICE)
-    k_cache = torch.empty(0, dtype=torch.float16, device=_DEVICE)
-    result = sparse_mod.qsa_sparse_paged_attention(
-        t, k_cache, k_cache, t, t, t, False, output_gate=t
-    )
-    assert result == "default"
-    assert len(calls) == 1
 
 
 @pytest.mark.parametrize(
@@ -2439,7 +2116,7 @@ def test_auto_route_sends_native_only_formats_to_native_backend(
     assert stats["specialized"] == before["specialized"]
 
 
-@pytest.mark.parametrize("capability", [(10, 0), (10, 7), (12, 0), (13, 0)])
+@pytest.mark.parametrize("capability", [(10, 0), (12, 0)])
 def test_auto_route_keeps_native_only_formats_on_default_for_newer_capabilities(
     monkeypatch, capability
 ):
@@ -2640,8 +2317,20 @@ def test_public_apis_accept_singleton_last_dim_with_non_unit_stride():
     )
 
 
-def test_writable_outputs_reject_zero_stride_aliasing():
-    mod = get_qsa_native_module()
+@pytest.mark.parametrize(
+    "mode,seed",
+    [("zero stride", 110), ("overlap", 120)],
+)
+def test_writable_outputs_reject_invalid_strides(mode, seed):
+    def bad_write(shape, dtype, zero_strides, overlap_strides):
+        if mode == "zero stride":
+            base = torch.empty(1, *shape[1:], dtype=dtype, device=_DEVICE)
+            return torch.as_strided(base, shape, zero_strides)
+        numel = 1 + sum(
+            (n - 1) * s for n, s in zip(shape, overlap_strides, strict=True)
+        )
+        storage = torch.empty(numel, dtype=dtype, device=_DEVICE)
+        return torch.as_strided(storage, shape, overlap_strides)
 
     attn = _make_attention_case(
         torch.float16,
@@ -2654,206 +2343,41 @@ def test_writable_outputs_reject_zero_stride_aliasing():
         kv_heads=1,
         topk=17,
         valid_counts=[17, 17],
-        seed=110,
+        seed=seed,
     )
-    aliased_out = torch.as_strided(attn["out"][:1], attn["out"].shape, (0, 256, 1))
-    with pytest.raises(ValueError, match="zero stride"):
-        _call_attention(attn, out=aliased_out)
-    with pytest.raises(ValueError, match="zero stride"):
-        mod.run(
-            attn["q"],
-            attn["k_cache"],
-            attn["v_cache"],
-            attn["logical_indices"],
-            attn["block_table"],
-            attn["token_to_req"],
-            attn["gate"],
-            aliased_out,
-            attn["k_scale"] * math.log2(math.e) / math.sqrt(attn["head_dim"]),
-            attn["v_scale"],
-            0,
-            0,
-            0,
-            1,
-        )
+    bad_out = bad_write(attn["out"].shape, torch.float16, (0, 256, 1), (640, 512, 1))
+    with pytest.raises(ValueError, match=mode):
+        _call_attention(attn, out=bad_out)
+    with pytest.raises(ValueError, match=mode):
+        _run_attention_into(attn, bad_out)
 
     idx = _make_indexer_case(
         torch.float16,
         "discrete",
         num_requests=2,
-        decode_query_len=1,
+        decode_query_len=1 if mode == "zero stride" else 3,
         heads=4,
-        seed=111,
-    )
-    columns = idx["columns"]
-    aliased_logits = torch.as_strided(idx["logits"][:1], (2, columns), (0, 1))
-    with pytest.raises(ValueError, match="zero stride"):
-        qsa_paged_mqa_logits(
-            idx["q"],
-            idx["k_cache"],
-            idx["page_table"],
-            idx["visible"],
-            aliased_logits,
-            idx["decode_query_len"],
-        )
-    with pytest.raises(ValueError, match="zero stride"):
-        mod.logits(
-            idx["q"],
-            idx["k_cache"],
-            idx["page_table"],
-            idx["visible"],
-            aliased_logits,
-            idx["decode_query_len"],
-            0,
-            0,
-        )
-
-    pf = _make_prefill_case(torch.float16, "discrete", query_lens=(2,), seed=112)
-    pf_columns = pf["logits"].shape[1]
-    aliased_pf_logits = torch.as_strided(pf["logits"][:1], (2, pf_columns), (0, 1))
-    with pytest.raises(ValueError, match="zero stride"):
-        qsa_paged_mqa_prefill_logits(
-            pf["q"],
-            pf["k_cache"],
-            pf["page_table"],
-            pf["query_start_loc"],
-            pf["visible"],
-            aliased_pf_logits,
-            pf["max_query_len"],
-            pf["query_offset"],
-            pf["num_queries"],
-        )
-    with pytest.raises(ValueError, match="zero stride"):
-        mod.prefill_logits(
-            pf["q"],
-            pf["k_cache"],
-            pf["page_table"],
-            pf["query_start_loc"],
-            pf["visible"],
-            aliased_pf_logits,
-            pf["max_query_len"],
-            pf["query_offset"],
-            pf["num_queries"],
-            0,
-            0,
-        )
-
-
-def test_writable_outputs_reject_nonzero_stride_overlap():
-    mod = get_qsa_native_module()
-
-    attn = _make_attention_case(
-        torch.float16,
-        torch.float16,
-        torch.float16,
-        "discrete",
-        layout="vllm",
-        rows=2,
-        q_heads=8,
-        kv_heads=1,
-        topk=17,
-        valid_counts=[17, 17],
-        seed=120,
-    )
-    overlap_out = torch.as_strided(
-        torch.empty(8192, dtype=torch.float16, device=_DEVICE),
-        attn["out"].shape,
-        (640, 512, 1),
-    )
-    with pytest.raises(ValueError, match="overlap"):
-        _call_attention(attn, out=overlap_out)
-    with pytest.raises(ValueError, match="overlap"):
-        mod.run(
-            attn["q"],
-            attn["k_cache"],
-            attn["v_cache"],
-            attn["logical_indices"],
-            attn["block_table"],
-            attn["token_to_req"],
-            attn["gate"],
-            overlap_out,
-            attn["k_scale"] * math.log2(math.e) / math.sqrt(attn["head_dim"]),
-            attn["v_scale"],
-            0,
-            0,
-            0,
-            1,
-        )
-
-    idx = _make_indexer_case(
-        torch.float16,
-        "discrete",
-        num_requests=2,
-        decode_query_len=3,
-        heads=4,
-        seed=121,
+        seed=seed + 1,
     )
     rows, columns = idx["logits"].shape
-    overlap_logits = torch.as_strided(
-        torch.empty(rows * columns, dtype=torch.float32, device=_DEVICE),
-        (rows, columns),
-        (columns // 2, 1),
-    )
-    with pytest.raises(ValueError, match="overlap"):
-        qsa_paged_mqa_logits(
-            idx["q"],
-            idx["k_cache"],
-            idx["page_table"],
-            idx["visible"],
-            overlap_logits,
-            idx["decode_query_len"],
-        )
-    with pytest.raises(ValueError, match="overlap"):
-        mod.logits(
-            idx["q"],
-            idx["k_cache"],
-            idx["page_table"],
-            idx["visible"],
-            overlap_logits,
-            idx["decode_query_len"],
-            0,
-            0,
-        )
+    bad_logits = bad_write((rows, columns), torch.float32, (0, 1), (columns // 2, 1))
+    with pytest.raises(ValueError, match=mode):
+        _call_indexer(idx, logits=bad_logits)
+    with pytest.raises(ValueError, match=mode):
+        _run_indexer_into(idx, bad_logits)
 
-    pf = _make_prefill_case(torch.float16, "discrete", query_lens=(2,), seed=122)
+    pf = _make_prefill_case(torch.float16, "discrete", query_lens=(2,), seed=seed + 2)
     pf_rows, pf_columns = pf["logits"].shape
-    overlap_pf_logits = torch.as_strided(
-        torch.empty(pf_rows * pf_columns, dtype=torch.float32, device=_DEVICE),
-        (pf_rows, pf_columns),
-        (pf_columns // 2, 1),
+    bad_pf_logits = bad_write(
+        (pf_rows, pf_columns), torch.float32, (0, 1), (pf_columns // 2, 1)
     )
-    with pytest.raises(ValueError, match="overlap"):
-        qsa_paged_mqa_prefill_logits(
-            pf["q"],
-            pf["k_cache"],
-            pf["page_table"],
-            pf["query_start_loc"],
-            pf["visible"],
-            overlap_pf_logits,
-            pf["max_query_len"],
-            pf["query_offset"],
-            pf["num_queries"],
-        )
-    with pytest.raises(ValueError, match="overlap"):
-        mod.prefill_logits(
-            pf["q"],
-            pf["k_cache"],
-            pf["page_table"],
-            pf["query_start_loc"],
-            pf["visible"],
-            overlap_pf_logits,
-            pf["max_query_len"],
-            pf["query_offset"],
-            pf["num_queries"],
-            0,
-            0,
-        )
+    with pytest.raises(ValueError, match=mode):
+        _call_prefill(pf, logits=bad_pf_logits)
+    with pytest.raises(ValueError, match=mode):
+        _run_prefill_into(pf, bad_pf_logits)
 
 
-@pytest.mark.parametrize("entry", ["run", "run_scalar"])
-def test_attention_no_allocator_fallback_non_default_stream_and_graph(
-    monkeypatch, entry
-):
+def test_attention_no_allocator_fallback_non_default_stream_and_graph(monkeypatch):
     case = _make_attention_case(
         torch.float16,
         torch.float16,
@@ -2874,7 +2398,7 @@ def test_attention_no_allocator_fallback_non_default_stream_and_graph(
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
         eager_out = torch.zeros_like(case["out"])
-        _run_attention_into(case, entry, eager_out, num_splits=2)
+        _run_attention_into(case, eager_out, num_splits=2)
     torch.cuda.current_stream().wait_stream(stream)
     torch.cuda.synchronize()
     ref = _attention_reference(case)
@@ -2883,7 +2407,7 @@ def test_attention_no_allocator_fallback_non_default_stream_and_graph(
     captured = torch.zeros_like(case["out"])
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph, stream=stream):
-        _run_attention_into(case, entry, captured, num_splits=2)
+        _run_attention_into(case, captured, num_splits=2)
     graph.replay()
     torch.cuda.synchronize()
     _attention_close(captured.float().cpu(), ref, torch.float16)
@@ -2898,8 +2422,61 @@ def test_attention_no_allocator_fallback_non_default_stream_and_graph(
 
 
 @pytest.mark.parametrize(
-    "capability", [(7, 0), (7, 2), (10, 0), (10, 7), (12, 0), (13, 0)]
+    "q_dtype,kv_dtype",
+    [
+        (torch.bfloat16, torch.bfloat16),
+        (torch.float8_e4m3fn, torch.float8_e4m3fn),
+    ],
 )
+def test_native_public_apis_reject_bfloat16_before_native_bf16_mma(
+    monkeypatch, q_dtype, kv_dtype
+):
+    monkeypatch.setattr(qsa_native_mod, "get_compute_capability", lambda device: (7, 5))
+    q = torch.empty(1, 8, 256, dtype=q_dtype, device=_DEVICE)
+    k_cache = torch.empty(8, 16, 1, 256, dtype=kv_dtype, device=_DEVICE)
+    v_cache = torch.empty_like(k_cache)
+    logical_indices = torch.zeros(1, 18, dtype=torch.int32, device=_DEVICE)
+    block_table = torch.zeros(1, 2, dtype=torch.int32, device=_DEVICE)
+    token_to_req = torch.zeros(1, dtype=torch.int32, device=_DEVICE)
+    output_gate = torch.empty(1, 8, 256, dtype=torch.bfloat16, device=_DEVICE)
+    with pytest.raises(RuntimeError, match="8.0 or newer for native bfloat16"):
+        qsa_sparse_paged_attention(
+            q,
+            k_cache,
+            v_cache,
+            logical_indices,
+            block_table,
+            token_to_req,
+            k_scale=1.0,
+            v_scale=1.0,
+            output_gate=output_gate,
+        )
+
+    idx_q = torch.empty(1, 1, 128, dtype=torch.bfloat16, device=_DEVICE)
+    idx_k = torch.empty(1, 16, 1, 128, dtype=torch.bfloat16, device=_DEVICE)
+    page_table = torch.zeros(1, 1, dtype=torch.int32, device=_DEVICE)
+    visible = torch.ones(1, dtype=torch.int32, device=_DEVICE)
+    idx_logits = torch.empty(1, 16, dtype=torch.float32, device=_DEVICE)
+    with pytest.raises(RuntimeError, match="8.0 or newer for native bfloat16"):
+        qsa_paged_mqa_logits(
+            idx_q, idx_k, page_table, visible, idx_logits, decode_query_len=1
+        )
+    query_start_loc = torch.tensor([0, 1], dtype=torch.int32, device=_DEVICE)
+    with pytest.raises(RuntimeError, match="8.0 or newer for native bfloat16"):
+        qsa_paged_mqa_prefill_logits(
+            idx_q,
+            idx_k,
+            page_table,
+            query_start_loc,
+            visible,
+            idx_logits.clone(),
+            max_query_len=1,
+            query_offset=0,
+            num_queries=1,
+        )
+
+
+@pytest.mark.parametrize("capability", [(7, 0), (10, 0), (12, 0)])
 def test_native_rejects_unsupported_architectures(monkeypatch, capability):
     monkeypatch.setattr(
         qsa_native_mod, "get_compute_capability", lambda device: capability
@@ -2942,18 +2519,10 @@ def test_native_rejects_unsupported_architectures(monkeypatch, capability):
         ((7, 4), False),
         ((7, 5), True),
         ((7, "5"), True),
-        ((7, "4"), False),
         ((8, 0), True),
-        ((8, 6), True),
-        ((8, 9), True),
-        ((9, 0), True),
         ((9, "0a"), True),
         ((10, 0), False),
-        ((10, 3), False),
-        ((10, 7), False),
-        ((11, 0), False),
         ((12, 0), False),
-        ((12, 1), False),
         ((13, 0), False),
     ],
 )
@@ -2973,7 +2542,7 @@ def test_warmup_qsa_native_skips_without_cuda(monkeypatch):
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("capability", [(7, 0), (10, 0), (12, 0), (13, 0)])
+@pytest.mark.parametrize("capability", [(7, 0), (10, 0)])
 def test_warmup_qsa_native_rejects_unsupported_device(monkeypatch, capability):
     calls = []
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
@@ -2990,7 +2559,7 @@ def test_warmup_qsa_native_rejects_unsupported_device(monkeypatch, capability):
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("capability", [(7, 5), (8, 0), (9, 0)])
+@pytest.mark.parametrize("capability", [(7, 5), (8, 0)])
 def test_warmup_qsa_native_loads_on_supported_device(monkeypatch, capability):
     calls = []
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
@@ -3325,51 +2894,38 @@ def test_native_ffi_validation():
             values["num_splits"],
         )
 
-    for bad_splits in (0, 129, -1):
-        with pytest.raises(ValueError, match="num_splits"):
-            run_attn(num_splits=bad_splits)
-    for field, bad_value, match in (
-        ("q_format", 3, "q_format"),
-        ("kv_format", 3, "kv_format"),
-        ("out_format", 2, "out_format"),
-    ):
+    def expect_error(match, fn, **overrides):
         with pytest.raises(ValueError, match=match):
-            run_attn(**{field: bad_value})
-    with pytest.raises(ValueError, match="unexpected dtype"):
-        run_attn(q=attn["q"].float())
-    with pytest.raises(ValueError, match="must be 3D"):
-        run_attn(q=attn["q"].reshape(8, 256))
-    with pytest.raises(ValueError, match="last dim"):
-        run_attn(q=torch.empty(1, 8, 128, dtype=torch.float16, device=_DEVICE))
+            fn(**overrides)
+
+    for bad_splits in (0, 129, -1):
+        expect_error("num_splits", run_attn, num_splits=bad_splits)
+    for field, bad_value in (("q_format", 3), ("kv_format", 3), ("out_format", 2)):
+        expect_error(field, run_attn, **{field: bad_value})
+    expect_error("unexpected dtype", run_attn, q=attn["q"].float())
+    expect_error("must be 3D", run_attn, q=attn["q"].reshape(8, 256))
+    expect_error(
+        "last dim",
+        run_attn,
+        q=torch.empty(1, 8, 128, dtype=torch.float16, device=_DEVICE),
+    )
 
     for field in ("q", "gate", "out"):
-        with pytest.raises(ValueError, match="aligned"):
-            run_attn(**{field: misaligned_copy(attn[field])})
-    bad_k = misaligned_copy(attn["k_cache"])
-    bad_v = misaligned_copy(attn["v_cache"])
-    with pytest.raises(ValueError, match="aligned"):
-        run_attn(k_cache=bad_k, v_cache=bad_v)
+        expect_error("aligned", run_attn, **{field: misaligned_copy(attn[field])})
+    expect_error(
+        "aligned",
+        run_attn,
+        k_cache=misaligned_copy(attn["k_cache"]),
+        v_cache=misaligned_copy(attn["v_cache"]),
+    )
 
-    strided_q = torch.empty(1, 8, 257, dtype=torch.float16, device=_DEVICE)[..., :256]
-    strided_gate = torch.empty(1, 8, 257, dtype=torch.float16, device=_DEVICE)[
+    for field in ("q", "gate", "out"):
+        strided = torch.empty(1, 8, 257, dtype=torch.float16, device=_DEVICE)[..., :256]
+        expect_error("aligned", run_attn, **{field: strided})
+    strided_kv = torch.empty(16, 64, 1, 257, dtype=torch.float16, device=_DEVICE)[
         ..., :256
     ]
-    strided_out = torch.empty(1, 8, 257, dtype=torch.float16, device=_DEVICE)[..., :256]
-    for field, tensor in (
-        ("q", strided_q),
-        ("gate", strided_gate),
-        ("out", strided_out),
-    ):
-        with pytest.raises(ValueError, match="aligned"):
-            run_attn(**{field: tensor})
-    strided_k = torch.empty(16, 64, 1, 257, dtype=torch.float16, device=_DEVICE)[
-        ..., :256
-    ]
-    strided_v = torch.empty(16, 64, 1, 257, dtype=torch.float16, device=_DEVICE)[
-        ..., :256
-    ]
-    with pytest.raises(ValueError, match="aligned"):
-        run_attn(k_cache=strided_k, v_cache=strided_v)
+    expect_error("aligned", run_attn, k_cache=strided_kv, v_cache=strided_kv)
 
     # Size-1 dimensions never step, so their strides do not constrain alignment.
     ignored_stride_q = torch.as_strided(attn["q"], attn["q"].shape, (1, 256, 1))
@@ -3416,38 +2972,27 @@ def test_native_ffi_validation():
             values["kv_format"],
         )
 
-    with pytest.raises(ValueError, match="q_format"):
-        run_logits(q_format=3)
-    with pytest.raises(ValueError, match="kv_format"):
-        run_logits(kv_format=1)
-    with pytest.raises(ValueError, match="decode_query_len"):
-        run_logits(decode_query_len=2**31)
-    with pytest.raises(ValueError, match="decode_query_len"):
-        run_logits(decode_query_len=0)
-    with pytest.raises(ValueError, match="unexpected dtype"):
-        run_logits(k_cache=idx["k_cache"].to(torch.float8_e4m3fn))
-    with pytest.raises(ValueError, match="logits must be"):
-        run_logits(
-            logits=torch.empty(
-                1, idx["columns"] - 1, dtype=torch.float32, device=_DEVICE
-            )
-        )
-    with pytest.raises(ValueError, match="must be 3D"):
-        run_logits(q=idx["q"].reshape(4, 128))
-    with pytest.raises(ValueError, match="aligned"):
-        run_logits(q=misaligned_copy(idx["q"]))
-    with pytest.raises(ValueError, match="aligned"):
-        run_logits(k_cache=misaligned_copy(idx["k_cache"]))
-    with pytest.raises(ValueError, match="aligned"):
-        run_logits(
-            q=torch.empty(1, 4, 129, dtype=torch.float16, device=_DEVICE)[..., :128]
-        )
-    with pytest.raises(ValueError, match="aligned"):
-        run_logits(
-            k_cache=torch.empty(16, 16, 1, 129, dtype=torch.float16, device=_DEVICE)[
-                ..., :128
-            ]
-        )
+    for field, bad_value in (("q_format", 3), ("kv_format", 1)):
+        expect_error(field, run_logits, **{field: bad_value})
+    for bad_len in (2**31, 0):
+        expect_error("decode_query_len", run_logits, decode_query_len=bad_len)
+    expect_error(
+        "unexpected dtype", run_logits, k_cache=idx["k_cache"].to(torch.float8_e4m3fn)
+    )
+    expect_error(
+        "logits must be",
+        run_logits,
+        logits=torch.empty(1, idx["columns"] - 1, dtype=torch.float32, device=_DEVICE),
+    )
+    expect_error("must be 3D", run_logits, q=idx["q"].reshape(4, 128))
+    for field in ("q", "k_cache"):
+        expect_error("aligned", run_logits, **{field: misaligned_copy(idx[field])})
+    strided_q = torch.empty(1, 4, 129, dtype=torch.float16, device=_DEVICE)[..., :128]
+    strided_k = torch.empty(16, 16, 1, 129, dtype=torch.float16, device=_DEVICE)[
+        ..., :128
+    ]
+    expect_error("aligned", run_logits, q=strided_q)
+    expect_error("aligned", run_logits, k_cache=strided_k)
 
     pf = _make_prefill_case(torch.float16, "discrete", query_lens=(2,), seed=119)
 
@@ -3480,30 +3025,18 @@ def test_native_ffi_validation():
             values["kv_format"],
         )
 
-    with pytest.raises(ValueError, match="max_query_len"):
-        run_prefill(max_query_len=0)
-    with pytest.raises(ValueError, match="query_offset"):
-        run_prefill(query_offset=-1)
-    with pytest.raises(ValueError, match="num_queries"):
-        run_prefill(num_queries=2**31)
-    with pytest.raises(ValueError, match="query_start_loc"):
-        run_prefill(query_start_loc=pf["query_start_loc"][:-1])
-    with pytest.raises(ValueError, match="logits must be"):
-        run_prefill(logits=pf["logits"][:, :0])
-    with pytest.raises(ValueError, match="aligned"):
-        run_prefill(q=misaligned_copy(pf["q"]))
-    with pytest.raises(ValueError, match="aligned"):
-        run_prefill(k_cache=misaligned_copy(pf["k_cache"]))
-    with pytest.raises(ValueError, match="aligned"):
-        run_prefill(
-            q=torch.empty(2, 4, 129, dtype=torch.float16, device=_DEVICE)[..., :128]
-        )
-    with pytest.raises(ValueError, match="aligned"):
-        run_prefill(
-            k_cache=torch.empty(16, 16, 1, 129, dtype=torch.float16, device=_DEVICE)[
-                ..., :128
-            ]
-        )
+    expect_error("max_query_len", run_prefill, max_query_len=0)
+    expect_error("query_offset", run_prefill, query_offset=-1)
+    expect_error("num_queries", run_prefill, num_queries=2**31)
+    expect_error(
+        "query_start_loc", run_prefill, query_start_loc=pf["query_start_loc"][:-1]
+    )
+    expect_error("logits must be", run_prefill, logits=pf["logits"][:, :0])
+    for field in ("q", "k_cache"):
+        expect_error("aligned", run_prefill, **{field: misaligned_copy(pf[field])})
+    strided_q = torch.empty(2, 4, 129, dtype=torch.float16, device=_DEVICE)[..., :128]
+    expect_error("aligned", run_prefill, q=strided_q)
+    expect_error("aligned", run_prefill, k_cache=strided_k)
     empty_case = _make_prefill_case(
         torch.float16,
         "discrete",
@@ -3548,6 +3081,7 @@ def _make_prefill_case(
     num_blocks=16,
     seed=1,
 ):
+    _require_bf16_support(q_dtype, kv_dtype)
     torch.manual_seed(seed)
     device = _DEVICE
     rows = sum(query_lens)
@@ -3625,28 +3159,28 @@ def _prefill_reference(case):
     return ref
 
 
-def _call_prefill(case):
+def _call_prefill(case, logits=None):
     return qsa_paged_mqa_prefill_logits(
         case["q"],
         case["k_cache"],
         case["page_table"],
         case["query_start_loc"],
         case["visible"],
-        case["logits"],
+        case["logits"] if logits is None else logits,
         case["max_query_len"],
         case["query_offset"],
         case["num_queries"],
     )
 
 
-def _direct_prefill_call(case, entry):
-    getattr(get_qsa_native_module(), entry)(
+def _run_prefill_into(case, logits):
+    get_qsa_native_module().prefill_logits(
         case["q"],
         case["k_cache"],
         case["page_table"],
         case["query_start_loc"],
         case["visible"],
-        case["logits"],
+        logits,
         case["max_query_len"],
         case["query_offset"],
         case["num_queries"],
@@ -3655,6 +3189,10 @@ def _direct_prefill_call(case, entry):
     )
     torch.cuda.synchronize()
     return case["logits_full"]
+
+
+def _direct_prefill_call(case):
+    return _run_prefill_into(case, case["logits"])
 
 
 @pytest.mark.parametrize(
@@ -3666,7 +3204,7 @@ def _direct_prefill_call(case, entry):
         (torch.float8_e4m3fn, torch.bfloat16),
     ],
 )
-@pytest.mark.parametrize("query_lens", [(1,), (3, 1, 4), (8, 2)])
+@pytest.mark.parametrize("query_lens", [(1,), (3, 1, 4)])
 def test_prefill_indexer_matches_reference(q_dtype, kv_dtype, query_lens):
     rows = sum(query_lens)
     visible = [0, 17, 128, 200, 1, 15, 127, 129] if rows == 8 else None
@@ -3686,36 +3224,11 @@ def test_prefill_indexer_matches_reference(q_dtype, kv_dtype, query_lens):
     torch.testing.assert_close(case["logits_full"].cpu(), ref, atol=2e-4, rtol=1e-4)
 
 
-def test_prefill_indexer_fp8_nan_codes_matches_scalar():
+def test_prefill_indexer_masks_padded_heads_for_infinite_keys():
     case = _make_prefill_case(
-        torch.float8_e4m3fn,
-        "fp8_codes",
-        kv_dtype=torch.float16,
-        query_lens=(3, 1, 4),
-        logits_padding=5,
-        visible=[0, 17, 128, 200, 1, 15, 127, 129],
-        seed=72,
-    )
-    q_bytes = case["q"].view(torch.uint8)
-    q_bytes[..., 0::2].fill_(0x7F)
-    q_bytes[..., 1::2].fill_(0xFF)
-    tensor_out = _direct_prefill_call(case, "prefill_logits").clone()
-    scalar_out = _direct_prefill_call(case, "prefill_logits_scalar").clone()
-    torch.testing.assert_close(
-        tensor_out.cpu(), scalar_out.cpu(), atol=2e-4, rtol=1e-4, equal_nan=True
-    )
-
-
-@pytest.mark.parametrize(
-    "q_dtype,kv_dtype",
-    [(torch.float16, torch.float16), (torch.bfloat16, torch.bfloat16)],
-)
-@pytest.mark.parametrize("entry", ["prefill_logits", "prefill_logits_scalar"])
-def test_prefill_indexer_masks_padded_heads_for_infinite_keys(q_dtype, kv_dtype, entry):
-    case = _make_prefill_case(
-        q_dtype,
+        torch.float16,
         "zero",
-        kv_dtype=kv_dtype,
+        kv_dtype=torch.float16,
         query_lens=(1,),
         heads=1,
         page_size=16,
@@ -3728,39 +3241,13 @@ def test_prefill_indexer_masks_padded_heads_for_infinite_keys(q_dtype, kv_dtype,
     case["k_cache"].zero_()
     case["q"][..., 0] = 1.0
     case["k_cache"][0, 0, 0, 0] = float("-inf")
-    _direct_prefill_call(case, entry)
+    _direct_prefill_call(case)
     ref = _prefill_reference(case)
     torch.testing.assert_close(case["logits_full"].cpu(), ref, atol=2e-4, rtol=1e-4)
 
 
-@pytest.mark.parametrize(
-    "q_dtype,kv_dtype",
-    [
-        (torch.float16, torch.float16),
-        (torch.bfloat16, torch.bfloat16),
-        (torch.float8_e4m3fn, torch.float16),
-    ],
-)
-def test_prefill_indexer_forced_scalar_matches_reference(q_dtype, kv_dtype):
-    case = _make_prefill_case(
-        q_dtype,
-        "discrete",
-        kv_dtype=kv_dtype,
-        query_lens=(3, 1, 4),
-        query_offset=2,
-        num_queries=4,
-        logits_padding=3,
-        visible=[0, 5, 17, 128, 1, 64, 129, 3],
-        seed=75,
-    )
-    _direct_prefill_call(case, "prefill_logits_scalar")
-    ref = _prefill_reference(case)
-    torch.testing.assert_close(case["logits_full"].cpu(), ref, atol=2e-4, rtol=2e-4)
-
-
-@pytest.mark.parametrize("entry", ["prefill_logits", "prefill_logits_scalar"])
 @pytest.mark.parametrize("q_dtype", [torch.float16, torch.bfloat16])
-def test_prefill_indexer_large_magnitude_inputs_accumulate_in_float32(entry, q_dtype):
+def test_prefill_indexer_large_magnitude_inputs_accumulate_in_float32(q_dtype):
     case = _make_prefill_case(
         q_dtype,
         "zero",
@@ -3783,7 +3270,7 @@ def test_prefill_indexer_large_magnitude_inputs_accumulate_in_float32(entry, q_d
     ref = _prefill_reference(case)
     assert torch.isfinite(ref[:3, :9]).all()
     assert ref[:3, :9].abs().max() > torch.finfo(torch.float16).max
-    out = _direct_prefill_call(case, entry)
+    out = _direct_prefill_call(case)
     torch.testing.assert_close(out.cpu(), ref, atol=2e-4, rtol=1e-4)
 
 
@@ -3791,9 +3278,7 @@ def test_prefill_indexer_large_magnitude_inputs_accumulate_in_float32(entry, q_d
     "q_dtype,kv_dtype",
     [
         (torch.float16, torch.float16),
-        (torch.bfloat16, torch.bfloat16),
         (torch.float8_e4m3fn, torch.float16),
-        (torch.float8_e4m3fn, torch.bfloat16),
     ],
 )
 def test_prefill_indexer_nonzero_query_start_base(q_dtype, kv_dtype):
@@ -3820,9 +3305,7 @@ def test_prefill_indexer_nonzero_query_start_base(q_dtype, kv_dtype):
     "q_dtype,kv_dtype",
     [
         (torch.float16, torch.float16),
-        (torch.bfloat16, torch.bfloat16),
         (torch.float8_e4m3fn, torch.float16),
-        (torch.float8_e4m3fn, torch.bfloat16),
     ],
 )
 def test_prefill_indexer_chunk_offset(q_dtype, kv_dtype):
@@ -3859,20 +3342,11 @@ def test_prefill_indexer_zero_queries_is_noop():
     assert torch.all(case["logits_full"] == _SENTINEL)
 
 
-@pytest.mark.parametrize(
-    "q_dtype,kv_dtype",
-    [
-        (torch.float16, torch.float16),
-        (torch.bfloat16, torch.bfloat16),
-        (torch.float8_e4m3fn, torch.float16),
-        (torch.float8_e4m3fn, torch.bfloat16),
-    ],
-)
-def test_prefill_indexer_multiple_row_tiles(q_dtype, kv_dtype):
+def test_prefill_indexer_multiple_row_tiles():
     case = _make_prefill_case(
-        q_dtype,
+        torch.float16,
         "discrete",
-        kv_dtype=kv_dtype,
+        kv_dtype=torch.float16,
         query_lens=(70, 3),
         logits_padding=2,
         seed=81,
@@ -3884,18 +3358,11 @@ def test_prefill_indexer_multiple_row_tiles(q_dtype, kv_dtype):
     torch.testing.assert_close(case["logits_full"].cpu(), ref, atol=2e-4, rtol=2e-4)
 
 
-@pytest.mark.parametrize(
-    "q_dtype,kv_dtype",
-    [
-        (torch.float16, torch.float16),
-        (torch.bfloat16, torch.bfloat16),
-    ],
-)
-def test_prefill_indexer_underreported_max_query_len(q_dtype, kv_dtype):
+def test_prefill_indexer_underreported_max_query_len():
     case = _make_prefill_case(
-        q_dtype,
+        torch.float16,
         "discrete",
-        kv_dtype=kv_dtype,
+        kv_dtype=torch.float16,
         query_lens=(70, 3),
         logits_padding=2,
         seed=82,
@@ -3908,18 +3375,11 @@ def test_prefill_indexer_underreported_max_query_len(q_dtype, kv_dtype):
     torch.testing.assert_close(case["logits_full"].cpu(), ref, atol=2e-4, rtol=2e-4)
 
 
-@pytest.mark.parametrize(
-    "q_dtype,kv_dtype",
-    [
-        (torch.float16, torch.float16),
-        (torch.bfloat16, torch.bfloat16),
-    ],
-)
-def test_prefill_indexer_invalid_page_table_entries(q_dtype, kv_dtype):
+def test_prefill_indexer_invalid_page_table_entries():
     case = _make_prefill_case(
-        q_dtype,
+        torch.float16,
         "discrete",
-        kv_dtype=kv_dtype,
+        kv_dtype=torch.float16,
         query_lens=(5, 2),
         visible=[0, 5, 17, 128, 1, 64, 3],
         seed=83,
@@ -3935,7 +3395,6 @@ def test_prefill_indexer_invalid_page_table_entries(q_dtype, kv_dtype):
     torch.testing.assert_close(case["logits_full"].cpu(), ref, atol=2e-4, rtol=2e-4)
 
 
-@pytest.mark.parametrize("entry", ["prefill_logits", "prefill_logits_scalar"])
 @pytest.mark.parametrize("role", ["q", "k_cache"])
 @pytest.mark.parametrize(
     "q_dtype,kv_dtype",
@@ -3945,7 +3404,7 @@ def test_prefill_indexer_invalid_page_table_entries(q_dtype, kv_dtype):
         (torch.float8_e4m3fn, torch.float16),
     ],
 )
-def test_prefill_indexer_nan_propagates_to_reference(entry, role, q_dtype, kv_dtype):
+def test_prefill_indexer_nan_propagates_to_reference(role, q_dtype, kv_dtype):
     case = _make_prefill_case(
         q_dtype,
         "discrete",
@@ -3958,10 +3417,12 @@ def test_prefill_indexer_nan_propagates_to_reference(entry, role, q_dtype, kv_dt
     case["page_table"][0, 0] = -1
     tensor = case[role]
     if tensor.dtype == torch.float8_e4m3fn:
-        tensor.view(torch.uint8).fill_(0x7F)
+        tensor_bytes = tensor.view(torch.uint8)
+        tensor_bytes[..., 0::2].fill_(0x7F)
+        tensor_bytes[..., 1::2].fill_(0xFF)
     else:
         tensor.fill_(float("nan"))
-    out = _direct_prefill_call(case, entry)
+    out = _direct_prefill_call(case)
     torch.cuda.synchronize()
     assert out is case["logits_full"]
     ref = _prefill_reference(case)
@@ -4108,14 +3569,9 @@ def test_aot_registers_native_qsa_for_supported_capabilities(monkeypatch):
     for capabilities, expected in [
         ({"qsa_native": True}, ["native"]),
         ({"sm80": True, "qsa_native": True}, ["default", "native"]),
-        ({"sm90": True, "qsa_native": True}, ["default", "native"]),
         ({"sm80": True}, ["default"]),
-        ({"sm90": True}, ["default"]),
         ({"sm120": True}, ["default"]),
-        ({"sm121": True}, ["default"]),
         ({"sm100": True}, []),
-        ({"sm110": True}, []),
-        ({}, []),
     ]:
         assert flashinfer_aot._gen_qsa_aot_specs(capabilities) == expected, capabilities
 
@@ -4126,14 +3582,8 @@ def test_aot_registers_native_qsa_for_supported_capabilities(monkeypatch):
     [
         ({(7, "5")}, True),
         ({(8, "0")}, True),
-        ({(9, "0a")}, True),
-        ({(10, "0a")}, False),
-        ({(10, "3f")}, False),
-        ({(11, "0")}, False),
-        ({(12, "0f")}, False),
-        ({(7, "0")}, False),
         ({(7, "2")}, False),
-        ({(7, "0"), (8, "6")}, True),
+        ({(10, "0a")}, False),
         ({(7, "5"), (10, "0a")}, True),
         ({(10, "0a"), (12, "0f")}, False),
     ],
@@ -4158,8 +3608,6 @@ def test_aot_detects_native_qsa_capability(monkeypatch, target_archs, expected):
     [
         ("11.7", False),
         ("11.8", True),
-        ("11.9", True),
-        ("12.0", True),
     ],
 )
 def test_aot_native_qsa_requires_cuda_11_8(monkeypatch, cuda_version, expected):

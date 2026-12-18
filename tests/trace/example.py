@@ -229,7 +229,7 @@ trtllm_gen_routing_e256_k8_t8.json requires SM100/SM103/SM120/SM121 GPUs.
 qsa_sparse_paged_attention_nvfp4_h12_kv1_d256_ps16.json requires SM80 through SM90 or SM12x GPUs.
 qsa_sparse_paged_attention_fp16_h12_kv1_d256_ps16.json requires a supported compute capability.
 qsa_paged_mqa_logits_h4_d128_ps16_kv1.json requires a supported compute capability.
-qsa_paged_mqa_prefill_logits_h4_d128_ps16_kv1.json requires a supported compute capability.
+qsa_paged_mqa_prefill_logits_h4_d128_ps16_kv1.json requires compute capability 8.0 or newer (bfloat16).
 deco_attention_h16_d128.json requires SM100/SM103/SM107/SM120 GPUs.
 top_k_varlen_n4096_k512.json (windowed prefill mode, gvr_2) requires SM100/SM103/SM107 GPUs.
 softcap_sampling_from_logits_v262144.json requires SM90/SM100/SM103 GPUs.
@@ -714,6 +714,13 @@ def example_qsa_indexer_logits():
     flashinfer.qsa_paged_mqa_logits(
         q, k_cache, page_table, visible_blocks, logits, decode_query_len
     )
+
+    if capability[0] < 8:
+        print(
+            "Skipping QSA native prefill indexer logits example: requires "
+            "compute capability 8.0 or newer for native bfloat16"
+        )
+        return
 
     query_lens = (3, 1)
     num_rows = sum(query_lens)

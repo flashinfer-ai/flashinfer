@@ -32,25 +32,21 @@ using tvm::ffi::Optional;
 namespace {
 
 DLDataType format_dtype(int64_t format, const char* name) {
-  if (format == 0) return dl_float16;
-  if (format == 1) return dl_float8_e4m3fn;
-  if (format == 2) return dl_bfloat16;
-  TVM_FFI_CHECK(false, ValueError) << name << " must be 0, 1 or 2";
-  return dl_float16;
+  static const DLDataType kFormats[] = {dl_float16, dl_float8_e4m3fn, dl_bfloat16};
+  TVM_FFI_CHECK(format >= 0 && format <= 2, ValueError) << name << " must be 0, 1 or 2";
+  return kFormats[format];
 }
 
 DLDataType out_format_dtype(int64_t format, const char* name) {
-  if (format == 0) return dl_float16;
-  if (format == 1) return dl_bfloat16;
-  TVM_FFI_CHECK(false, ValueError) << name << " must be 0 or 1";
-  return dl_float16;
+  static const DLDataType kFormats[] = {dl_float16, dl_bfloat16};
+  TVM_FFI_CHECK(format >= 0 && format <= 1, ValueError) << name << " must be 0 or 1";
+  return kFormats[format];
 }
 
 DLDataType indexer_kv_format_dtype(int64_t format, const char* name) {
-  if (format == 0) return dl_float16;
-  if (format == 2) return dl_bfloat16;
-  TVM_FFI_CHECK(false, ValueError) << name << " must be 0 (float16) or 2 (bfloat16)";
-  return dl_float16;
+  TVM_FFI_CHECK(format == 0 || format == 2, ValueError)
+      << name << " must be 0 (float16) or 2 (bfloat16)";
+  return format == 0 ? dl_float16 : dl_bfloat16;
 }
 
 int checked_int(int64_t value, const char* name) {
@@ -70,15 +66,17 @@ void check_tensor(const TensorView& tensor, const char* name, DLDataType dtype, 
   TVM_FFI_CHECK(tensor.ndim() == ndim, ValueError) << name << " must be " << ndim << "D";
 }
 
+void check_dim_contiguous(const TensorView& tensor, int dim, const char* name,
+                          const char* message) {
+  TVM_FFI_CHECK(tensor.size(dim) <= 1 || tensor.strides()[dim] == 1, ValueError) << name << message;
+}
+
 void check_last_dim_contiguous(const TensorView& tensor, const char* name) {
-  const int last = tensor.ndim() - 1;
-  TVM_FFI_CHECK(tensor.size(last) <= 1 || tensor.strides()[last] == 1, ValueError)
-      << name << " must have a contiguous last dim";
+  check_dim_contiguous(tensor, tensor.ndim() - 1, name, " must have a contiguous last dim");
 }
 
 void check_contiguous_1d(const TensorView& tensor, const char* name) {
-  TVM_FFI_CHECK(tensor.size(0) <= 1 || tensor.strides()[0] == 1, ValueError)
-      << name << " must be contiguous";
+  check_dim_contiguous(tensor, 0, name, " must be contiguous");
 }
 
 void check_no_aliased_rows(const TensorView& tensor, const char* name) {
@@ -154,30 +152,31 @@ constexpr int kMaxGridDimYZ = 65535;
 
 inline int clamp_grid_dim(int value) { return value < kMaxGridDimYZ ? value : kMaxGridDimYZ; }
 
-template <int QFmt, int KVFmt, int OutFmt, bool kForceScalar>
+template <int QFmt, int KVFmt, int OutFmt>
 cudaError_t launch_attn_one(const AttnParams& p, cudaStream_t stream) {
   constexpr size_t kSmem = qsa_native::AttnSmemLayout<KVFmt>::kTotalBytes;
   const int grid_y = clamp_grid_dim(p.num_kv_heads);
-  qsa_native::attn_splitk_kernel<QFmt, KVFmt, OutFmt, kForceScalar>
+  qsa_native::attn_splitk_kernel<QFmt, KVFmt, OutFmt>
       <<<dim3(p.num_rows, grid_y, p.num_splits), qsa_native::kThreads, kSmem, stream>>>(p);
   cudaError_t err = cudaGetLastError();
   if (err != cudaSuccess) return err;
   if (p.num_splits > 1) {
-    MergeParams mp;
-    mp.partial_out = p.partial_out;
-    mp.partial_max = p.partial_max;
-    mp.partial_sum = p.partial_sum;
-    mp.gate = p.gate;
-    mp.out = p.out;
-    mp.gate_stride_row = p.gate_stride_row;
-    mp.gate_stride_head = p.gate_stride_head;
-    mp.out_stride_row = p.out_stride_row;
-    mp.out_stride_head = p.out_stride_head;
-    mp.split_stride = static_cast<int64_t>(p.num_rows) * p.num_qo_heads * qsa_native::kHeadDim;
-    mp.num_rows = p.num_rows;
-    mp.num_qo_heads = p.num_qo_heads;
-    mp.num_splits = p.num_splits;
-    mp.output_scale = p.output_scale;
+    const MergeParams mp{
+        p.partial_out,
+        p.partial_max,
+        p.partial_sum,
+        p.gate,
+        p.out,
+        p.gate_stride_row,
+        p.gate_stride_head,
+        p.out_stride_row,
+        p.out_stride_head,
+        static_cast<int64_t>(p.num_rows) * p.num_qo_heads * qsa_native::kHeadDim,
+        p.num_rows,
+        p.num_qo_heads,
+        p.num_splits,
+        p.output_scale,
+    };
     const int merge_y = clamp_grid_dim(p.num_qo_heads);
     qsa_native::merge_splitk_kernel<OutFmt>
         <<<dim3(p.num_rows, merge_y), qsa_native::kHeadDim, 0, stream>>>(mp);
@@ -186,16 +185,16 @@ cudaError_t launch_attn_one(const AttnParams& p, cudaStream_t stream) {
   return err;
 }
 
-template <int QFmt, int KVFmt, bool kForceScalar>
+template <int QFmt, int KVFmt>
 cudaError_t launch_logits_one(const LogitsParams& p, cudaStream_t stream) {
   const int grid_y = clamp_grid_dim(p.num_tiles);
-  qsa_native::paged_mqa_logits_kernel<QFmt, KVFmt, kForceScalar>
+  qsa_native::paged_mqa_logits_kernel<QFmt, KVFmt>
       <<<dim3(p.num_requests, grid_y), qsa_native::kThreads, qsa_native::kIndexerSmemBytes,
          stream>>>(p);
   return cudaGetLastError();
 }
 
-template <int QFmt, int KVFmt, bool kForceScalar>
+template <int QFmt, int KVFmt>
 cudaError_t launch_prefill_logits_one(const PrefillLogitsParams& p, cudaStream_t stream) {
   const int tile_rows = p.num_queries < p.max_query_len ? p.num_queries : p.max_query_len;
   const int row_tiles =
@@ -206,89 +205,172 @@ cudaError_t launch_prefill_logits_one(const PrefillLogitsParams& p, cudaStream_t
       qsa_native::kIndexerPrefillTileCols);
   const int grid_y = clamp_grid_dim(row_tiles);
   const int grid_z = clamp_grid_dim(col_tiles);
-  qsa_native::paged_mqa_prefill_logits_kernel<QFmt, KVFmt, kForceScalar>
+  qsa_native::paged_mqa_prefill_logits_kernel<QFmt, KVFmt>
       <<<dim3(p.num_requests, grid_y, grid_z), qsa_native::kIndexerPrefillThreads,
          qsa_native::kIndexerPrefillSmemBytes, stream>>>(p);
   return cudaGetLastError();
 }
 
-template <int QFmt, int KVFmt, bool kForceScalar>
-cudaError_t launch_attn_out(const AttnParams& p, int out_format, cudaStream_t stream) {
-  if constexpr (QFmt == 0) {
-    // float16: float16 or FP8 KV, float16 output.
-    if constexpr (KVFmt == 0 || KVFmt == 1) {
-      if (out_format == 0) return launch_attn_one<QFmt, KVFmt, 0, kForceScalar>(p, stream);
-    }
-  } else if constexpr (QFmt == 2) {
-    // bfloat16: bfloat16 or FP8 KV, bfloat16 output.
-    if constexpr (KVFmt == 1 || KVFmt == 2) {
-      if (out_format == 1) return launch_attn_one<QFmt, KVFmt, 1, kForceScalar>(p, stream);
-    }
-  } else if constexpr (QFmt == 1) {
-    // FP8 Q combines with either low-precision format, using that format's output;
-    // FP8 KV accepts either output format.
-    if constexpr (KVFmt == 1) {
-      if (out_format == 0) return launch_attn_one<1, 1, 0, kForceScalar>(p, stream);
-      if (out_format == 1) return launch_attn_one<1, 1, 1, kForceScalar>(p, stream);
-    } else if constexpr (KVFmt == 0) {
-      if (out_format == 0) return launch_attn_one<1, 0, 0, kForceScalar>(p, stream);
-    } else if constexpr (KVFmt == 2) {
-      if (out_format == 1) return launch_attn_one<1, 2, 1, kForceScalar>(p, stream);
+using AttnLauncher = cudaError_t (*)(const AttnParams&, cudaStream_t);
+
+struct AttnFormatEntry {
+  int q_format;
+  int kv_format;
+  int out_format;
+  AttnLauncher launch;
+};
+
+cudaError_t launch_attn_formats(const AttnParams& p, int q_format, int kv_format, int out_format,
+                                cudaStream_t stream) {
+  static constexpr AttnFormatEntry kEntries[] = {
+      {0, 0, 0, &launch_attn_one<0, 0, 0>}, {0, 1, 0, &launch_attn_one<0, 1, 0>},
+      {1, 0, 0, &launch_attn_one<1, 0, 0>}, {1, 1, 0, &launch_attn_one<1, 1, 0>},
+      {1, 1, 1, &launch_attn_one<1, 1, 1>}, {1, 2, 1, &launch_attn_one<1, 2, 1>},
+      {2, 1, 1, &launch_attn_one<2, 1, 1>}, {2, 2, 1, &launch_attn_one<2, 2, 1>},
+  };
+  for (const AttnFormatEntry& e : kEntries) {
+    if (e.q_format == q_format && e.kv_format == kv_format && e.out_format == out_format) {
+      return e.launch(p, stream);
     }
   }
   return cudaErrorInvalidValue;
 }
 
-template <int QFmt, bool kForceScalar>
-cudaError_t launch_attn_kv(const AttnParams& p, int kv_format, int out_format,
-                           cudaStream_t stream) {
-  if (kv_format == 0) return launch_attn_out<QFmt, 0, kForceScalar>(p, out_format, stream);
-  if (kv_format == 1) return launch_attn_out<QFmt, 1, kForceScalar>(p, out_format, stream);
-  if (kv_format == 2) return launch_attn_out<QFmt, 2, kForceScalar>(p, out_format, stream);
+template <typename Params>
+struct IndexerFormatEntry {
+  int q_format;
+  int kv_format;
+  cudaError_t (*launch)(const Params&, cudaStream_t);
+};
+
+template <typename Params, size_t N>
+cudaError_t launch_indexer_formats(const Params& p, int q_format, int kv_format,
+                                   cudaStream_t stream,
+                                   const IndexerFormatEntry<Params> (&entries)[N]) {
+  for (const auto& e : entries) {
+    if (e.q_format == q_format && e.kv_format == kv_format) return e.launch(p, stream);
+  }
   return cudaErrorInvalidValue;
 }
 
-template <bool kForceScalar>
-cudaError_t launch_attn_formats(const AttnParams& p, int q_format, int kv_format, int out_format,
-                                cudaStream_t stream) {
-  if (q_format == 0) return launch_attn_kv<0, kForceScalar>(p, kv_format, out_format, stream);
-  if (q_format == 1) return launch_attn_kv<1, kForceScalar>(p, kv_format, out_format, stream);
-  if (q_format == 2) return launch_attn_kv<2, kForceScalar>(p, kv_format, out_format, stream);
-  return cudaErrorInvalidValue;
-}
-
-template <int QFmt, int KVFmt, bool kForceScalar>
-cudaError_t launch_logits_format(const LogitsParams& p, cudaStream_t stream) {
-  return launch_logits_one<QFmt, KVFmt, kForceScalar>(p, stream);
-}
-
-template <int QFmt, int KVFmt, bool kForceScalar>
-cudaError_t launch_prefill_logits_format(const PrefillLogitsParams& p, cudaStream_t stream) {
-  return launch_prefill_logits_one<QFmt, KVFmt, kForceScalar>(p, stream);
-}
-
-template <bool kForceScalar>
 cudaError_t launch_logits_formats(const LogitsParams& p, int q_format, int kv_format,
                                   cudaStream_t stream) {
-  if (q_format == 0 && kv_format == 0) return launch_logits_format<0, 0, kForceScalar>(p, stream);
-  if (q_format == 2 && kv_format == 2) return launch_logits_format<2, 2, kForceScalar>(p, stream);
-  if (q_format == 1 && kv_format == 0) return launch_logits_format<1, 0, kForceScalar>(p, stream);
-  if (q_format == 1 && kv_format == 2) return launch_logits_format<1, 2, kForceScalar>(p, stream);
-  return cudaErrorInvalidValue;
+  static constexpr IndexerFormatEntry<LogitsParams> kEntries[] = {
+      {0, 0, &launch_logits_one<0, 0>},
+      {1, 0, &launch_logits_one<1, 0>},
+      {1, 2, &launch_logits_one<1, 2>},
+      {2, 2, &launch_logits_one<2, 2>},
+  };
+  return launch_indexer_formats(p, q_format, kv_format, stream, kEntries);
 }
 
-template <bool kForceScalar>
 cudaError_t launch_prefill_logits_formats(const PrefillLogitsParams& p, int q_format, int kv_format,
                                           cudaStream_t stream) {
-  if (q_format == 0 && kv_format == 0)
-    return launch_prefill_logits_format<0, 0, kForceScalar>(p, stream);
-  if (q_format == 2 && kv_format == 2)
-    return launch_prefill_logits_format<2, 2, kForceScalar>(p, stream);
-  if (q_format == 1 && kv_format == 0)
-    return launch_prefill_logits_format<1, 0, kForceScalar>(p, stream);
-  if (q_format == 1 && kv_format == 2)
-    return launch_prefill_logits_format<1, 2, kForceScalar>(p, stream);
-  return cudaErrorInvalidValue;
+  static constexpr IndexerFormatEntry<PrefillLogitsParams> kEntries[] = {
+      {0, 0, &launch_prefill_logits_one<0, 0>},
+      {1, 0, &launch_prefill_logits_one<1, 0>},
+      {1, 2, &launch_prefill_logits_one<1, 2>},
+      {2, 2, &launch_prefill_logits_one<2, 2>},
+  };
+  return launch_indexer_formats(p, q_format, kv_format, stream, kEntries);
+}
+
+struct IndexerArgs {
+  int device_id;
+  int q_rows;
+  int num_heads;
+  int num_blocks;
+  int page_size;
+  int num_requests;
+  int table_width;
+  int columns;
+};
+
+void check_indexer_common(const TensorView& q, const TensorView& k_cache,
+                          const TensorView& page_table, const TensorView* query_start_loc,
+                          const TensorView& visible, const TensorView& logits, int64_t q_format,
+                          int64_t kv_format, IndexerArgs* args) {
+  const DLDataType q_dtype = format_dtype(q_format, "q_format");
+  const DLDataType kv_dtype = indexer_kv_format_dtype(kv_format, "kv_format");
+  TVM_FFI_CHECK(q.device().device_type == kDLCUDA, ValueError) << "q must be a CUDA tensor";
+  const int device_id = q.device().device_id;
+  check_tensor(q, "q", q_dtype, 3, device_id);
+  check_tensor(k_cache, "k_cache", kv_dtype, 4, device_id);
+  check_tensor(page_table, "page_table", dl_int32, 2, device_id);
+  if (query_start_loc != nullptr) {
+    check_tensor(*query_start_loc, "query_start_loc", dl_int32, 1, device_id);
+  }
+  check_tensor(visible, "visible_blocks", dl_int32, 1, device_id);
+  check_tensor(logits, "logits", dl_float32, 2, device_id);
+
+  args->device_id = device_id;
+  args->q_rows = checked_int(q.size(0), "q.size(0)");
+  args->num_heads = checked_int(q.size(1), "q.size(1)");
+  TVM_FFI_CHECK(q.size(2) == qsa_native::kIndexerHeadDim, ValueError)
+      << "q last dim must be " << qsa_native::kIndexerHeadDim;
+  TVM_FFI_CHECK(args->num_heads >= 1 && args->num_heads <= 8, ValueError)
+      << "indexer num_heads must be in [1, 8]";
+  TVM_FFI_CHECK(k_cache.size(2) == 1 && k_cache.size(3) == qsa_native::kIndexerHeadDim, ValueError)
+      << "k_cache must be [num_blocks, page_size, 1, " << qsa_native::kIndexerHeadDim << "]";
+  args->num_blocks = checked_int(k_cache.size(0), "k_cache.size(0)");
+  args->page_size = checked_int(k_cache.size(1), "k_cache.size(1)");
+  TVM_FFI_CHECK(args->num_blocks > 0 && args->page_size > 0, ValueError)
+      << "k_cache must be non-empty";
+  TVM_FFI_CHECK(page_table.size(0) > 0 && page_table.size(1) > 0, ValueError)
+      << "page_table must be non-empty";
+  args->num_requests = checked_int(page_table.size(0), "page_table.size(0)");
+  args->table_width = checked_int(page_table.size(1), "page_table.size(1)");
+  const int64_t columns64 = static_cast<int64_t>(args->table_width) * args->page_size;
+  TVM_FFI_CHECK(columns64 <= std::numeric_limits<int>::max(), ValueError)
+      << "page_table columns exceed int32";
+  args->columns = static_cast<int>(columns64);
+  if (query_start_loc != nullptr) {
+    TVM_FFI_CHECK(query_start_loc->size(0) == static_cast<int64_t>(args->num_requests) + 1,
+                  ValueError)
+        << "query_start_loc must have shape [num_requests + 1]";
+  }
+  TVM_FFI_CHECK(visible.size(0) == q.size(0), ValueError)
+      << "visible_blocks must have shape [rows]";
+}
+
+void check_indexer_layouts(const TensorView& q, const TensorView& k_cache,
+                           const TensorView& page_table, const TensorView* query_start_loc,
+                           const TensorView& visible, const TensorView& logits) {
+  check_last_dim_contiguous(q, "q");
+  check_last_dim_contiguous(k_cache, "k_cache");
+  check_last_dim_contiguous(page_table, "page_table");
+  check_last_dim_contiguous(logits, "logits");
+  if (query_start_loc != nullptr) check_contiguous_1d(*query_start_loc, "query_start_loc");
+  check_contiguous_1d(visible, "visible_blocks");
+  check_alignment(q, "q", 4);
+  check_alignment(k_cache, "k_cache", 16);
+  check_alignment(logits, "logits", 4);
+  check_no_aliased_rows(logits, "logits");
+}
+
+template <typename Params>
+void fill_indexer_params(Params& p, const TensorView& q, const TensorView& k_cache,
+                         const TensorView& page_table, const TensorView& visible,
+                         const TensorView& logits, const IndexerArgs& args) {
+  const int64_t q_elem = get_element_size(q);
+  const int64_t k_elem = get_element_size(k_cache);
+  p.q = static_cast<const uint8_t*>(q.data_ptr());
+  p.k_cache = static_cast<const uint8_t*>(k_cache.data_ptr());
+  p.page_table = static_cast<const int32_t*>(page_table.data_ptr());
+  p.visible = static_cast<const int32_t*>(visible.data_ptr());
+  p.logits = static_cast<float*>(logits.data_ptr());
+  p.q_stride_row = q.strides()[0] * q_elem;
+  p.q_stride_head = q.strides()[1] * q_elem;
+  p.k_stride_block = k_cache.strides()[0] * k_elem;
+  p.k_stride_token = k_cache.strides()[1] * k_elem;
+  p.table_stride_req = page_table.strides()[0];
+  p.logits_stride_row = logits.strides()[0];
+  p.num_requests = args.num_requests;
+  p.num_heads = args.num_heads;
+  p.page_size = args.page_size;
+  p.table_width = args.table_width;
+  p.columns = args.columns;
+  p.num_blocks = args.num_blocks;
 }
 
 }  // namespace
@@ -297,32 +379,28 @@ namespace flashinfer {
 namespace qsa_native {
 
 cudaError_t LaunchSparsePagedAttention(const AttnParams& p, int q_format, int kv_format,
-                                       int out_format, cudaStream_t stream, bool force_scalar) {
-  if (force_scalar) return launch_attn_formats<true>(p, q_format, kv_format, out_format, stream);
-  return launch_attn_formats<false>(p, q_format, kv_format, out_format, stream);
+                                       int out_format, cudaStream_t stream) {
+  return launch_attn_formats(p, q_format, kv_format, out_format, stream);
 }
 
 cudaError_t LaunchPagedMqaLogits(const LogitsParams& p, int q_format, int kv_format,
-                                 cudaStream_t stream, bool force_scalar) {
-  if (force_scalar) return launch_logits_formats<true>(p, q_format, kv_format, stream);
-  return launch_logits_formats<false>(p, q_format, kv_format, stream);
+                                 cudaStream_t stream) {
+  return launch_logits_formats(p, q_format, kv_format, stream);
 }
 
 cudaError_t LaunchPagedMqaPrefillLogits(const PrefillLogitsParams& p, int q_format, int kv_format,
-                                        cudaStream_t stream, bool force_scalar) {
-  if (force_scalar) return launch_prefill_logits_formats<true>(p, q_format, kv_format, stream);
-  return launch_prefill_logits_formats<false>(p, q_format, kv_format, stream);
+                                        cudaStream_t stream) {
+  return launch_prefill_logits_formats(p, q_format, kv_format, stream);
 }
 
 }  // namespace qsa_native
 }  // namespace flashinfer
 
-void QsaNativeSparsePagedAttentionRunImpl(TensorView q, TensorView k_data, TensorView v_data,
-                                          TensorView indices, TensorView block_table,
-                                          TensorView token_to_req, TensorView gate, TensorView out,
-                                          double score_scale, double output_scale, int64_t q_format,
-                                          int64_t kv_format, int64_t out_format, int64_t num_splits,
-                                          bool force_scalar) {
+void QsaNativeSparsePagedAttentionRun(TensorView q, TensorView k_data, TensorView v_data,
+                                      TensorView indices, TensorView block_table,
+                                      TensorView token_to_req, TensorView gate, TensorView out,
+                                      double score_scale, double output_scale, int64_t q_format,
+                                      int64_t kv_format, int64_t out_format, int64_t num_splits) {
   const DLDataType q_dtype = format_dtype(q_format, "q_format");
   const DLDataType kv_dtype = format_dtype(kv_format, "kv_format");
   const DLDataType out_dtype = out_format_dtype(out_format, "out_format");
@@ -461,225 +539,39 @@ void QsaNativeSparsePagedAttentionRunImpl(TensorView q, TensorView k_data, Tenso
   }
   const cudaError_t status = qsa_native::LaunchSparsePagedAttention(
       p, static_cast<int>(q_format), static_cast<int>(kv_format), static_cast<int>(out_format),
-      get_stream(q.device()), force_scalar);
+      get_stream(q.device()));
   TVM_FFI_ICHECK(status == cudaSuccess)
       << "QSA native sparse paged attention failed: " << cudaGetErrorString(status);
-}
-
-void QsaNativeSparsePagedAttentionRun(TensorView q, TensorView k_data, TensorView v_data,
-                                      TensorView indices, TensorView block_table,
-                                      TensorView token_to_req, TensorView gate, TensorView out,
-                                      double score_scale, double output_scale, int64_t q_format,
-                                      int64_t kv_format, int64_t out_format, int64_t num_splits) {
-  QsaNativeSparsePagedAttentionRunImpl(q, k_data, v_data, indices, block_table, token_to_req, gate,
-                                       out, score_scale, output_scale, q_format, kv_format,
-                                       out_format, num_splits, false);
-}
-
-void QsaNativeSparsePagedAttentionRunScalar(TensorView q, TensorView k_data, TensorView v_data,
-                                            TensorView indices, TensorView block_table,
-                                            TensorView token_to_req, TensorView gate,
-                                            TensorView out, double score_scale, double output_scale,
-                                            int64_t q_format, int64_t kv_format, int64_t out_format,
-                                            int64_t num_splits) {
-  QsaNativeSparsePagedAttentionRunImpl(q, k_data, v_data, indices, block_table, token_to_req, gate,
-                                       out, score_scale, output_scale, q_format, kv_format,
-                                       out_format, num_splits, true);
-}
-
-void QsaNativePagedMqaLogitsRunImpl(TensorView q, TensorView k_cache, TensorView page_table,
-                                    TensorView visible, TensorView logits, int64_t decode_query_len,
-                                    int64_t q_format, int64_t kv_format, bool force_scalar) {
-  const DLDataType q_dtype = format_dtype(q_format, "q_format");
-  const DLDataType kv_dtype = indexer_kv_format_dtype(kv_format, "kv_format");
-
-  TVM_FFI_CHECK(q.device().device_type == kDLCUDA, ValueError) << "q must be a CUDA tensor";
-  const int device_id = q.device().device_id;
-  check_tensor(q, "q", q_dtype, 3, device_id);
-  check_tensor(k_cache, "k_cache", kv_dtype, 4, device_id);
-  check_tensor(page_table, "page_table", dl_int32, 2, device_id);
-  check_tensor(visible, "visible_blocks", dl_int32, 1, device_id);
-  check_tensor(logits, "logits", dl_float32, 2, device_id);
-
-  const int num_rows = checked_int(q.size(0), "q.size(0)");
-  const int num_heads = checked_int(q.size(1), "q.size(1)");
-  TVM_FFI_CHECK(q.size(2) == qsa_native::kIndexerHeadDim, ValueError)
-      << "q last dim must be " << qsa_native::kIndexerHeadDim;
-  TVM_FFI_CHECK(num_heads >= 1 && num_heads <= 8, ValueError)
-      << "indexer num_heads must be in [1, 8]";
-  const int decode_qlen = checked_int(decode_query_len, "decode_query_len");
-  TVM_FFI_CHECK(decode_qlen >= 1, ValueError) << "decode_query_len must be at least 1";
-  TVM_FFI_CHECK(k_cache.size(2) == 1 && k_cache.size(3) == qsa_native::kIndexerHeadDim, ValueError)
-      << "k_cache must be [num_blocks, page_size, 1, " << qsa_native::kIndexerHeadDim << "]";
-  const int num_blocks = checked_int(k_cache.size(0), "k_cache.size(0)");
-  const int page_size = checked_int(k_cache.size(1), "k_cache.size(1)");
-  TVM_FFI_CHECK(num_blocks > 0 && page_size > 0, ValueError) << "k_cache must be non-empty";
-  TVM_FFI_CHECK(page_table.size(0) > 0 && page_table.size(1) > 0, ValueError)
-      << "page_table must be non-empty";
-  const int num_requests = checked_int(page_table.size(0), "page_table.size(0)");
-  const int table_width = checked_int(page_table.size(1), "page_table.size(1)");
-  const int64_t columns64 = static_cast<int64_t>(table_width) * page_size;
-  TVM_FFI_CHECK(columns64 <= std::numeric_limits<int>::max(), ValueError)
-      << "page_table columns exceed int32";
-  const int columns = static_cast<int>(columns64);
-  const int64_t expected_rows = static_cast<int64_t>(num_requests) * decode_qlen;
-  TVM_FFI_CHECK(expected_rows == q.size(0), ValueError)
-      << "q rows must equal num_requests * decode_query_len";
-  TVM_FFI_CHECK(visible.size(0) == q.size(0), ValueError)
-      << "visible_blocks must have shape [rows]";
-  TVM_FFI_CHECK(logits.size(0) == q.size(0) && logits.size(1) >= columns64, ValueError)
-      << "logits must be float32 [rows, columns] with at least table_width * page_size "
-         "columns";
-  check_last_dim_contiguous(q, "q");
-  check_last_dim_contiguous(k_cache, "k_cache");
-  check_last_dim_contiguous(page_table, "page_table");
-  check_last_dim_contiguous(logits, "logits");
-  check_contiguous_1d(visible, "visible_blocks");
-  check_alignment(q, "q", 4);
-  check_alignment(k_cache, "k_cache", 16);
-  check_alignment(logits, "logits", 4);
-  check_no_aliased_rows(logits, "logits");
-
-  LogitsParams p{};
-  const int64_t q_elem = get_element_size(q);
-  const int64_t k_elem = get_element_size(k_cache);
-  p.q = static_cast<const uint8_t*>(q.data_ptr());
-  p.k_cache = static_cast<const uint8_t*>(k_cache.data_ptr());
-  p.page_table = static_cast<const int32_t*>(page_table.data_ptr());
-  p.visible = static_cast<const int32_t*>(visible.data_ptr());
-  p.logits = static_cast<float*>(logits.data_ptr());
-  p.q_stride_row = q.strides()[0] * q_elem;
-  p.q_stride_head = q.strides()[1] * q_elem;
-  p.k_stride_block = k_cache.strides()[0] * k_elem;
-  p.k_stride_token = k_cache.strides()[1] * k_elem;
-  p.table_stride_req = page_table.strides()[0];
-  p.logits_stride_row = logits.strides()[0];
-  p.num_requests = num_requests;
-  p.decode_query_len = decode_qlen;
-  p.num_heads = num_heads;
-  p.page_size = page_size;
-  p.table_width = table_width;
-  p.columns = columns;
-  p.num_blocks = num_blocks;
-  p.num_tiles = static_cast<int>((columns64 + qsa_native::kIndexerTileCols - 1) /
-                                 qsa_native::kIndexerTileCols);
-
-  ffi::CUDADeviceGuard device_guard(q.device().device_id);
-  const cudaError_t status =
-      qsa_native::LaunchPagedMqaLogits(p, static_cast<int>(q_format), static_cast<int>(kv_format),
-                                       get_stream(q.device()), force_scalar);
-  TVM_FFI_ICHECK(status == cudaSuccess)
-      << "QSA native paged MQA logits failed: " << cudaGetErrorString(status);
 }
 
 void QsaNativePagedMqaLogitsRun(TensorView q, TensorView k_cache, TensorView page_table,
                                 TensorView visible, TensorView logits, int64_t decode_query_len,
                                 int64_t q_format, int64_t kv_format) {
-  QsaNativePagedMqaLogitsRunImpl(q, k_cache, page_table, visible, logits, decode_query_len,
-                                 q_format, kv_format, false);
-}
+  IndexerArgs args{};
+  check_indexer_common(q, k_cache, page_table, nullptr, visible, logits, q_format, kv_format,
+                       &args);
+  const int decode_qlen = checked_int(decode_query_len, "decode_query_len");
+  TVM_FFI_CHECK(decode_qlen >= 1, ValueError) << "decode_query_len must be at least 1";
+  const int64_t columns64 = static_cast<int64_t>(args.table_width) * args.page_size;
+  const int64_t expected_rows = static_cast<int64_t>(args.num_requests) * decode_qlen;
+  TVM_FFI_CHECK(expected_rows == q.size(0), ValueError)
+      << "q rows must equal num_requests * decode_query_len";
+  TVM_FFI_CHECK(logits.size(0) == q.size(0) && logits.size(1) >= columns64, ValueError)
+      << "logits must be float32 [rows, columns] with at least table_width * page_size "
+         "columns";
+  check_indexer_layouts(q, k_cache, page_table, nullptr, visible, logits);
 
-void QsaNativePagedMqaLogitsRunScalar(TensorView q, TensorView k_cache, TensorView page_table,
-                                      TensorView visible, TensorView logits,
-                                      int64_t decode_query_len, int64_t q_format,
-                                      int64_t kv_format) {
-  QsaNativePagedMqaLogitsRunImpl(q, k_cache, page_table, visible, logits, decode_query_len,
-                                 q_format, kv_format, true);
-}
-
-void QsaNativePagedMqaPrefillLogitsRunImpl(TensorView q, TensorView k_cache, TensorView page_table,
-                                           TensorView query_start_loc, TensorView visible,
-                                           TensorView logits, int64_t max_query_len,
-                                           int64_t query_offset, int64_t num_queries,
-                                           int64_t q_format, int64_t kv_format, bool force_scalar) {
-  const DLDataType q_dtype = format_dtype(q_format, "q_format");
-  const DLDataType kv_dtype = indexer_kv_format_dtype(kv_format, "kv_format");
-
-  TVM_FFI_CHECK(q.device().device_type == kDLCUDA, ValueError) << "q must be a CUDA tensor";
-  const int device_id = q.device().device_id;
-  check_tensor(q, "q", q_dtype, 3, device_id);
-  check_tensor(k_cache, "k_cache", kv_dtype, 4, device_id);
-  check_tensor(page_table, "page_table", dl_int32, 2, device_id);
-  check_tensor(query_start_loc, "query_start_loc", dl_int32, 1, device_id);
-  check_tensor(visible, "visible_blocks", dl_int32, 1, device_id);
-  check_tensor(logits, "logits", dl_float32, 2, device_id);
-
-  const int q_rows = checked_int(q.size(0), "q.size(0)");
-  const int num_heads = checked_int(q.size(1), "q.size(1)");
-  TVM_FFI_CHECK(q.size(2) == qsa_native::kIndexerHeadDim, ValueError)
-      << "q last dim must be " << qsa_native::kIndexerHeadDim;
-  TVM_FFI_CHECK(num_heads >= 1 && num_heads <= 8, ValueError)
-      << "indexer num_heads must be in [1, 8]";
-  TVM_FFI_CHECK(k_cache.size(2) == 1 && k_cache.size(3) == qsa_native::kIndexerHeadDim, ValueError)
-      << "k_cache must be [num_blocks, page_size, 1, " << qsa_native::kIndexerHeadDim << "]";
-  const int num_blocks = checked_int(k_cache.size(0), "k_cache.size(0)");
-  const int page_size = checked_int(k_cache.size(1), "k_cache.size(1)");
-  TVM_FFI_CHECK(num_blocks > 0 && page_size > 0, ValueError) << "k_cache must be non-empty";
-  TVM_FFI_CHECK(page_table.size(0) > 0 && page_table.size(1) > 0, ValueError)
-      << "page_table must be non-empty";
-  const int num_requests = checked_int(page_table.size(0), "page_table.size(0)");
-  const int table_width = checked_int(page_table.size(1), "page_table.size(1)");
-  const int64_t columns64 = static_cast<int64_t>(table_width) * page_size;
-  TVM_FFI_CHECK(columns64 <= std::numeric_limits<int>::max(), ValueError)
-      << "page_table columns exceed int32";
-  const int columns = static_cast<int>(columns64);
-  TVM_FFI_CHECK(query_start_loc.size(0) == static_cast<int64_t>(num_requests) + 1, ValueError)
-      << "query_start_loc must have shape [num_requests + 1]";
-  TVM_FFI_CHECK(visible.size(0) == q.size(0), ValueError)
-      << "visible_blocks must have shape [rows]";
-  const int mql = checked_int(max_query_len, "max_query_len");
-  TVM_FFI_CHECK(mql >= 1, ValueError) << "max_query_len must be at least 1";
-  const int qoff = checked_int(query_offset, "query_offset");
-  const int nq = checked_int(num_queries, "num_queries");
-  TVM_FFI_CHECK(static_cast<int64_t>(qoff) + nq <= q_rows, ValueError)
-      << "query_offset + num_queries must not exceed q rows";
-  TVM_FFI_CHECK(logits.size(0) == nq && logits.size(1) > 0, ValueError)
-      << "logits must be float32 [num_queries, logits_width]";
-  const int logits_width = checked_int(logits.size(1), "logits.size(1)");
-  check_last_dim_contiguous(q, "q");
-  check_last_dim_contiguous(k_cache, "k_cache");
-  check_last_dim_contiguous(page_table, "page_table");
-  check_last_dim_contiguous(logits, "logits");
-  check_contiguous_1d(query_start_loc, "query_start_loc");
-  check_contiguous_1d(visible, "visible_blocks");
-  check_alignment(q, "q", 4);
-  check_alignment(k_cache, "k_cache", 16);
-  check_alignment(logits, "logits", 4);
-  check_no_aliased_rows(logits, "logits");
-  if (nq == 0) return;
-
-  PrefillLogitsParams p{};
-  const int64_t q_elem = get_element_size(q);
-  const int64_t k_elem = get_element_size(k_cache);
-  p.q = static_cast<const uint8_t*>(q.data_ptr());
-  p.k_cache = static_cast<const uint8_t*>(k_cache.data_ptr());
-  p.page_table = static_cast<const int32_t*>(page_table.data_ptr());
-  p.query_start_loc = static_cast<const int32_t*>(query_start_loc.data_ptr());
-  p.visible = static_cast<const int32_t*>(visible.data_ptr());
-  p.logits = static_cast<float*>(logits.data_ptr());
-  p.q_stride_row = q.strides()[0] * q_elem;
-  p.q_stride_head = q.strides()[1] * q_elem;
-  p.k_stride_block = k_cache.strides()[0] * k_elem;
-  p.k_stride_token = k_cache.strides()[1] * k_elem;
-  p.table_stride_req = page_table.strides()[0];
-  p.logits_stride_row = logits.strides()[0];
-  p.num_requests = num_requests;
-  p.num_heads = num_heads;
-  p.page_size = page_size;
-  p.table_width = table_width;
-  p.columns = columns;
-  p.logits_width = logits_width;
-  p.num_blocks = num_blocks;
-  p.max_query_len = mql;
-  p.query_offset = qoff;
-  p.num_queries = nq;
+  LogitsParams p{};
+  fill_indexer_params(p, q, k_cache, page_table, visible, logits, args);
+  p.decode_query_len = decode_qlen;
+  p.num_tiles = static_cast<int>((columns64 + qsa_native::kIndexerTileCols - 1) /
+                                 qsa_native::kIndexerTileCols);
 
   ffi::CUDADeviceGuard device_guard(q.device().device_id);
-  const cudaError_t status = qsa_native::LaunchPagedMqaPrefillLogits(
-      p, static_cast<int>(q_format), static_cast<int>(kv_format), get_stream(q.device()),
-      force_scalar);
+  const cudaError_t status = qsa_native::LaunchPagedMqaLogits(
+      p, static_cast<int>(q_format), static_cast<int>(kv_format), get_stream(q.device()));
   TVM_FFI_ICHECK(status == cudaSuccess)
-      << "QSA native paged MQA prefill logits failed: " << cudaGetErrorString(status);
+      << "QSA native paged MQA logits failed: " << cudaGetErrorString(status);
 }
 
 void QsaNativePagedMqaPrefillLogitsRun(TensorView q, TensorView k_cache, TensorView page_table,
@@ -687,27 +579,42 @@ void QsaNativePagedMqaPrefillLogitsRun(TensorView q, TensorView k_cache, TensorV
                                        TensorView logits, int64_t max_query_len,
                                        int64_t query_offset, int64_t num_queries, int64_t q_format,
                                        int64_t kv_format) {
-  QsaNativePagedMqaPrefillLogitsRunImpl(q, k_cache, page_table, query_start_loc, visible, logits,
-                                        max_query_len, query_offset, num_queries, q_format,
-                                        kv_format, false);
-}
+  IndexerArgs args{};
+  check_indexer_common(q, k_cache, page_table, &query_start_loc, visible, logits, q_format,
+                       kv_format, &args);
+  const int mql = checked_int(max_query_len, "max_query_len");
+  TVM_FFI_CHECK(mql >= 1, ValueError) << "max_query_len must be at least 1";
+  const int qoff = checked_int(query_offset, "query_offset");
+  const int nq = checked_int(num_queries, "num_queries");
+  TVM_FFI_CHECK(static_cast<int64_t>(qoff) + nq <= args.q_rows, ValueError)
+      << "query_offset + num_queries must not exceed q rows";
+  TVM_FFI_CHECK(logits.size(0) == nq && logits.size(1) > 0, ValueError)
+      << "logits must be float32 [num_queries, logits_width]";
+  const int logits_width = checked_int(logits.size(1), "logits.size(1)");
+  check_indexer_layouts(q, k_cache, page_table, &query_start_loc, visible, logits);
+  if (nq == 0) return;
 
-void QsaNativePagedMqaPrefillLogitsRunScalar(TensorView q, TensorView k_cache,
-                                             TensorView page_table, TensorView query_start_loc,
-                                             TensorView visible, TensorView logits,
-                                             int64_t max_query_len, int64_t query_offset,
-                                             int64_t num_queries, int64_t q_format,
-                                             int64_t kv_format) {
-  QsaNativePagedMqaPrefillLogitsRunImpl(q, k_cache, page_table, query_start_loc, visible, logits,
-                                        max_query_len, query_offset, num_queries, q_format,
-                                        kv_format, true);
+  PrefillLogitsParams p{};
+  fill_indexer_params(p, q, k_cache, page_table, visible, logits, args);
+  p.query_start_loc = static_cast<const int32_t*>(query_start_loc.data_ptr());
+  p.logits_width = logits_width;
+  p.max_query_len = mql;
+  p.query_offset = qoff;
+  p.num_queries = nq;
+
+  ffi::CUDADeviceGuard device_guard(q.device().device_id);
+  const cudaError_t status = qsa_native::LaunchPagedMqaPrefillLogits(
+      p, static_cast<int>(q_format), static_cast<int>(kv_format), get_stream(q.device()));
+  TVM_FFI_ICHECK(status == cudaSuccess)
+      << "QSA native paged MQA prefill logits failed: " << cudaGetErrorString(status);
 }
 
 int64_t QsaNativeAttnSmemBytes(int64_t kv_format) {
-  if (kv_format == 0) return qsa_native::AttnSmemLayout<0>::kTotalBytes;
-  if (kv_format == 1) return qsa_native::AttnSmemLayout<1>::kTotalBytes;
-  if (kv_format == 2) return qsa_native::AttnSmemLayout<2>::kTotalBytes;
-  return 0;
+  if (kv_format < 0 || kv_format > 2) return 0;
+  constexpr int64_t kBytes[] = {qsa_native::AttnSmemLayout<0>::kTotalBytes,
+                                qsa_native::AttnSmemLayout<1>::kTotalBytes,
+                                qsa_native::AttnSmemLayout<2>::kTotalBytes};
+  return kBytes[kv_format];
 }
 
 int64_t QsaNativeAttnTileTokens() { return qsa_native::kTileTokens; }

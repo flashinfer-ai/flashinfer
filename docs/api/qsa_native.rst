@@ -5,17 +5,19 @@ flashinfer.qsa_native
 
 Native QSA kernels for compute capabilities 7.5 through 9.x, identified by
 ``qsa_native_arch_supported``. Float16 and FP8 E4M3 inputs use tensor-core
-MMA on every supported device; bfloat16 and FP8/low-precision inputs use
-native BF16 tensor-core MMA when the compiled target provides it and scalar
-CUDA-core FP32-accumulation fallbacks otherwise. They cover capabilities
-without a dedicated QSA implementation for the requested contract, and are
-exposed through :func:`flashinfer.sparse.qsa_sparse_paged_attention`.
+MMA on every supported device. Bfloat16 inputs, outputs and gates require
+native bfloat16 support (compute capability 8.0 or newer) and are
+rejected on older supported devices, which handle float16 and FP8 E4M3 formats
+only. The kernels cover capabilities without a dedicated QSA implementation
+for the requested contract, and are exposed through
+:func:`flashinfer.sparse.qsa_sparse_paged_attention`.
 
 The sparse paged attention kernel computes gated GQA attention over FP8 E4M3,
 float16 or bfloat16 paged KV caches with float16, bfloat16 or FP8 E4M3 queries
-and matching float16/bfloat16 gate/output. Float8 E4M3 may be combined with
-float16 or bfloat16, but float16 and bfloat16 inputs cannot be mixed within a
-call. Its ``logical_indices`` is int32
+and matching float16/bfloat16 gate/output; bfloat16 formats require compute
+capability 8.0 or newer. Float8 E4M3 may be combined with float16 or
+bfloat16, but float16 and bfloat16 inputs cannot be mixed within a call. Its
+``logical_indices`` is int32
 ``[rows, selection_width + 1]`` whose last column holds each row's valid token
 count. ``out`` defaults to the gate dtype. The paged MQA indexer logits kernels
 compute ``sum_h relu(q . k)`` over a float16 or bfloat16 paged KV cache for
@@ -37,3 +39,4 @@ eagerly before capturing graphs.
     qsa_paged_mqa_logits
     qsa_paged_mqa_prefill_logits
     warmup_qsa_native
+    get_qsa_native_module

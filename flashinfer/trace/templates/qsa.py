@@ -249,7 +249,15 @@ qsa_paged_mqa_logits_trace = TraceTemplate(
     constraints=[
         "decode_query_len >= 1",
         "num_rows == decode_query_len * num_requests",
+        "num_rows > 0",
+        "num_blocks >= 1",
+        "num_requests > 0",
+        "table_width > 0",
         "logits_width >= table_width * page_size",
+        "logits_width > 0",
+        "num_heads >= 1",
+        "num_heads <= 8",
+        "head_dim == 128",
         "num_kv_heads == 1",
     ],
 )
@@ -292,9 +300,17 @@ qsa_paged_mqa_prefill_logits_trace = TraceTemplate(
     },
     constraints=[
         "query_start_loc_len == num_requests + 1",
+        "num_blocks >= 1",
+        "num_requests > 0",
+        "table_width > 0",
         "max_query_len >= 1",
         "query_offset >= 0",
+        "num_queries >= 0",
         "query_offset + num_queries <= num_rows",
+        "logits_width > 0",
+        "num_heads >= 1",
+        "num_heads <= 8",
+        "head_dim == 128",
         "num_kv_heads == 1",
     ],
 )

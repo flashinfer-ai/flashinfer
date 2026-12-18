@@ -21,21 +21,9 @@ void QsaNativeSparsePagedAttentionRun(TensorView q, TensorView k_data, TensorVie
                                       double score_scale, double output_scale, int64_t q_format,
                                       int64_t kv_format, int64_t out_format, int64_t num_splits);
 
-void QsaNativeSparsePagedAttentionRunScalar(TensorView q, TensorView k_data, TensorView v_data,
-                                            TensorView indices, TensorView block_table,
-                                            TensorView token_to_req, TensorView gate,
-                                            TensorView out, double score_scale, double output_scale,
-                                            int64_t q_format, int64_t kv_format, int64_t out_format,
-                                            int64_t num_splits);
-
 void QsaNativePagedMqaLogitsRun(TensorView q, TensorView k_cache, TensorView page_table,
                                 TensorView visible, TensorView logits, int64_t decode_query_len,
                                 int64_t q_format, int64_t kv_format);
-
-void QsaNativePagedMqaLogitsRunScalar(TensorView q, TensorView k_cache, TensorView page_table,
-                                      TensorView visible, TensorView logits,
-                                      int64_t decode_query_len, int64_t q_format,
-                                      int64_t kv_format);
 
 void QsaNativePagedMqaPrefillLogitsRun(TensorView q, TensorView k_cache, TensorView page_table,
                                        TensorView query_start_loc, TensorView visible,
@@ -43,22 +31,12 @@ void QsaNativePagedMqaPrefillLogitsRun(TensorView q, TensorView k_cache, TensorV
                                        int64_t query_offset, int64_t num_queries, int64_t q_format,
                                        int64_t kv_format);
 
-void QsaNativePagedMqaPrefillLogitsRunScalar(TensorView q, TensorView k_cache,
-                                             TensorView page_table, TensorView query_start_loc,
-                                             TensorView visible, TensorView logits,
-                                             int64_t max_query_len, int64_t query_offset,
-                                             int64_t num_queries, int64_t q_format,
-                                             int64_t kv_format);
-
 int64_t QsaNativeAttnSmemBytes(int64_t kv_format);
 
 int64_t QsaNativeAttnTileTokens();
 
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(run, QsaNativeSparsePagedAttentionRun);
-TVM_FFI_DLL_EXPORT_TYPED_FUNC(run_scalar, QsaNativeSparsePagedAttentionRunScalar);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(logits, QsaNativePagedMqaLogitsRun);
-TVM_FFI_DLL_EXPORT_TYPED_FUNC(logits_scalar, QsaNativePagedMqaLogitsRunScalar);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(prefill_logits, QsaNativePagedMqaPrefillLogitsRun);
-TVM_FFI_DLL_EXPORT_TYPED_FUNC(prefill_logits_scalar, QsaNativePagedMqaPrefillLogitsRunScalar);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(attn_smem_bytes, QsaNativeAttnSmemBytes);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(attn_tile_tokens, QsaNativeAttnTileTokens);

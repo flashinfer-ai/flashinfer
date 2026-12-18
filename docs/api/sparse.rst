@@ -34,10 +34,11 @@ or BF16 paged KV cache, with the argument order of vLLM's
 ``qsa_sparse_paged_attention``. The default implementation runs every cache
 format it accepts (NVFP4, FP8 and BF16) on the compute capabilities it
 targets. The native backend serves matching calls on other supported devices
-and FP16/FP8 calls outside the default BF16 contract (see
+and FP16/FP8 calls outside the default BF16 contract; on supported devices
+without native BF16 MMA it serves float16 and FP8 calls only (see
 :doc:`qsa_native`). FP16 KV caches and float16 gate/output are supported only
-by the native backend on supported devices; calls on other capabilities raise
-``RuntimeError``. NVFP4 on compute capability 10.0, 10.3, 10.7 and 12.0 is
+by the native backend on supported devices; calls on other capabilities are
+rejected. NVFP4 on compute capability 10.0, 10.3, 10.7 and 12.0 is
 also served by the experimental Cake backend (``backend="cake"``).
 
 .. autosummary::

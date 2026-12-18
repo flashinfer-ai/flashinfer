@@ -2426,8 +2426,9 @@ def _qsa_native_eligible(
     the route for its established BF16 Q / NVFP4, FP8 or BF16 cache / BF16
     gate contract; the native path only picks up the FP16/FP8-Q, FP16-cache
     and FP16-gate forms that the default kernel does not implement. The
-    native kernels support float16, bfloat16 and FP8 element types on every
-    supported device.
+    native kernels support float16, bfloat16 and FP8 element types; bfloat16
+    queries, caches, gates or outputs require compute capability 8.0 or newer
+    and are not offered to the native path on older supported devices.
     """
     if not q.is_cuda:
         return False
@@ -2435,6 +2436,12 @@ def _qsa_native_eligible(
     if not qsa_native_arch_supported(*capability):
         return False
     if not _qsa_native_formats_supported(q, k_cache, output_gate):
+        return False
+    if capability[0] < 8 and torch.bfloat16 in (
+        q.dtype,
+        k_cache.dtype,
+        output_gate.dtype,
+    ):
         return False
     if not _qsa_default_arch_supported(capability[0]):
         return True
@@ -2891,7 +2898,7 @@ def qsa_sparse_paged_attention(
     q : torch.Tensor
         Queries ``[rows, num_qo_heads, 256]``; ``num_qo_heads / num_kv_heads`` is 1 to 16.
         BF16 for the default implementation; float16, bfloat16 or float8_e4m3fn on the
-        native path on supported devices.
+        native path on supported devices, with bfloat16 requiring compute capability 8.0+.
     k_cache, v_cache : torch.Tensor
         ``[num_blocks, page_size, num_kv_heads, D]`` with ``D = 128`` packed E2M1 bytes (uint8,
         NVFP4) or ``D = 256`` float8_e4m3fn, bfloat16 or float16 values. Any strides with a
@@ -2910,15 +2917,17 @@ def qsa_sparse_paged_attention(
         Accepted for signature compatibility; it does not change the result.
     out : Optional[torch.Tensor]
         Optional output with the shape of ``q``. BF16 for the default implementation;
-        float16 or bfloat16 for the native path on supported devices, matching
-        ``output_gate``. When omitted, a new tensor with ``output_gate``'s dtype is
+        float16 or bfloat16 (bfloat16 requires compute capability 8.0+) for the native
+        path on supported devices, matching ``output_gate``. When omitted, a new tensor
+        with ``output_gate``'s dtype is
         allocated.
     k_scale, v_scale : float
         Global (NVFP4) or per-tensor (FP8) dequantization scales of K and V; required for those
         caches and ignored for FP16 and BF16.
     output_gate : torch.Tensor
         Contiguous gate with the shape of ``q``. BF16 for the default implementation;
-        float16 or bfloat16 (matching ``out``) for the native path on supported devices.
+        float16 or bfloat16 (bfloat16 requires compute capability 8.0+) matching ``out``
+        for the native path on supported devices.
         The output is
         ``dtype(attention) * sigmoid(output_gate)``, with the attention rounded to the
         output dtype before the FP32 gate.
@@ -2988,7 +2997,9 @@ def qsa_sparse_paged_attention(
     The native path on compute capabilities 7.5 through 9.x accepts float16,
     bfloat16 or float8_e4m3fn queries, float16, bfloat16 or float8_e4m3fn
     caches (with the same dtype, shape and strides for K and V) and matching
-    float16 or bfloat16 gate/output. Float8_e4m3fn may be combined with
+    float16 or bfloat16 gate/output. Bfloat16 queries, caches, gate or outputs
+    require compute capability 8.0 or newer; older supported devices handle
+    float16 and float8_e4m3fn formats only. Float8_e4m3fn may be combined with
     float16 or bfloat16, but float16 and bfloat16 cannot be mixed within a
     call.
 
