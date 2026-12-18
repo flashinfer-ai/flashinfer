@@ -422,7 +422,7 @@ class ColonelsRunner(MoERunner):
         if is_in_profile_measurement() and torch.cuda.is_current_stream_capturing():
             # We run routing and output zero on 2 streams
             # in profiling this is captured into a graph
-            # and graph with two nodes start slower leading 
+            # and graph with two nodes start slower leading
             # to bad choices in autotuning
             delay_kernel(0)
         gemv = tactic.variant == "bf16_gemv"
