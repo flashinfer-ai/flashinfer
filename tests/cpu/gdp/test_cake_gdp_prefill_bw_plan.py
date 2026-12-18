@@ -380,9 +380,9 @@ def test_an_empty_sequence_takes_the_split_build(arch):
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("arch", sorted(SMS))
+@pytest.mark.parametrize("arch", [*sorted(SMS), "sm_107a"])
 def test_every_plan_names_a_shipped_program(arch):
-    """The registry's Blackwell route ships, per state form (the dense FP32 programs and the FP32, BF16 and FP16
+    """The registry's V6 route ships, per state form (the dense FP32 programs and the FP32, BF16 and FP16
     pool programs), one program with and one without the split, all for n = 3, and the dual-layout twin of the dense
     split program; the route refuses every other n."""
     forms = loader.v6_state_forms(arch)
@@ -404,18 +404,28 @@ def test_every_plan_names_a_shipped_program(arch):
         "alt_grid": True,
     }
     assert shipped | {alt} == names
+    expected = ["sm_100a"] if arch == "sm_100a" else ["sm_103a", "sm_107a"]
+    libraries = loader.cake_build.libraries_by_name()
     for name in names:
         assert loader.MODULES[name]["body"] == loader.V6_BODY
-        assert loader.MODULES[name]["arches"] == [arch]
+        assert loader.MODULES[name]["arches"] == expected
+        builds = [libraries[loader.library_name(name, a)] for a in expected]
+        assert len({b["path"] for b in builds}) == len(expected)
+        assert len({b["closure_sha256"] for b in builds}) == len(expected)
+        for target, entry in zip(expected, builds, strict=True):
+            assert entry["arch"] == target
+            compute = target.replace("sm_", "compute_")
+            assert entry["gencode"] == f"-gencode=arch={compute},code={target}"
     assert loader.v6_householders(arch) == {N_HH}
     assert loader.v6_route_builds(arch) == loader.v6_route_builds(arch, "f32", False)
-    capability = {"sm_100a": (10, 0), "sm_103a": (10, 3)}[arch]
+    capability = {"sm_100a": (10, 0), "sm_103a": (10, 3), "sm_107a": (10, 7)}[arch]
+    sm = SMS.get(arch, 212)  # SM107
     for n in (1, 2, 3, 4):
         assert loader.prefill_route_applies(
             device_capability=capability, num_householder=n
         ) == (n == N_HH)
     for lengths, H in (([65536], 80), ([1] * 4 + [8192], 10), ([256] * 64, 10)):
-        plan = _plan(lengths, H, arch)
+        plan = _plan(lengths, H, arch, sm)
         name = loader.selected_v6_module(arch, plan)
         assert loader.MODULES[name]["select_rule"]["split_items"] == plan.split
         for state_dtype, pool in forms:
@@ -426,7 +436,7 @@ def test_every_plan_names_a_shipped_program(arch):
             assert loader.MODULES[name]["select_rule"]["split_items"] == plan.split
     with pytest.raises(ValueError, match="state_dtype='bf16' and pool=False"):
         loader.selected_v6_module(
-            arch, _plan([64], 4, arch), state_dtype="bf16", pool=False
+            arch, _plan([64], 4, arch, sm), state_dtype="bf16", pool=False
         )
 
 

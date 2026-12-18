@@ -17,9 +17,9 @@
 // The probe of a routed Cake GDP prefill call (ZX ROUTE in the registry): one cluster of one CTA
 // per window reads the gates of the call's long sequence (tokens ``rs .. re``, from the plan's host
 // offsets) over ``windows`` windows of ``window`` tokens spread evenly from its first token to its
-// last, for every head, and decides the call's mode: slow (1) when some head's log2 decay reaches
-// the threshold in none of its windows (a head slow throughout), fast (0) otherwise, so a call
-// takes the ZX program as soon as one head's gates are slow in every probed part: such a head sets
+// last, for every head. A sufficiently long run of slow windows on one head selects ZX (1).
+// Most classes require all windows. Long H40 splits can lose parallelism over just part
+// of the sequence, so they also switch on a sustained slow prefix or suffix. Such a head sets
 // the plan's time (its rows run without saturated cuts), and the ZX program's time does not depend
 // on the gates. Each token's term is ``min(0, rn(log2(g + 1e-10) 65536))`` and a (window, head) sum
 // is an integer, so the decision depends on the gates alone (any order, any launch). CTA 0 then
@@ -27,14 +27,15 @@
 // with every CTA's item list empty: the C program runs no item and writes nothing), and the mode
 // word after the ZX program's tensormap slots, which the ZX program reads (on a fast call it
 // returns at once). On a slow call it also zeroes the ZX program's flag words, which that launch
-// leaves zero again.
+// leaves zero again. On SM103, an intermediate decay can favor three evenly spaced splits
+// per head. These use the C program with fewer active CTAs and the same plan guard.
 //
 // CTA k sums window k: thread t reads head t % H at tokens r, r + R, ... of the window (r = t / H,
 // R = kThreads / H token groups), so a warp reads consecutive words, and each CTA loads its gates
 // (CTA 0 also the item table) in one round trip. Each CTA stores its window's mask of the heads
 // that reach the threshold into CTA 0's shared memory (distributed shared memory, a slot per
 // window: no zeroing; after a first cluster barrier, which every CTA passes once all have started),
-// arrives on a second one and exits; CTA 0 waits on it and ORs the masks.
+// arrives on a second one and exits; CTA 0 waits on it and checks the masks in token order.
 //
 // The C program is the probe's programmatic dependent (PDL): it waits for the probe's completion
 // (griddepcontrol.wait) before its first read of a route word. On a sequence of at most
@@ -72,6 +73,9 @@ struct Args {
   int32_t win;                 // tokens of one probe window (at most the sequence's)
   int32_t bound;               // a (window, head) pair is fast iff its fixed-point sum <= bound
   int32_t early;               // 1: the C program may launch at the probe's start
+  int32_t slow_run;            // consecutive slow windows on any one head that justify ZX
+  int32_t span;                // chunks per row in the three-way split, or zero to keep the plan
+  int32_t mid_bound;           // fast bound for keeping the original cuts
   int32_t* mode;               // the mode word (after the ZX program's tensormap slots)
   int32_t start[kMaxWindows];  // each window's first token (the host's)
 };
@@ -88,6 +92,11 @@ __global__ void __launch_bounds__(kThreads) zx_probe_kernel(Args a) {
   asm volatile("mov.u32 %0, %%cluster_ctarank;" : "=r"(rank));
   const int t = threadIdx.x;
   const int H = a.heads;
+#if __CUDA_ARCH__ == 1030
+  const bool three_way = a.span != 0;
+#else
+  constexpr bool three_way = false;
+#endif
   const int R = kThreads / H;
   const int head = t % H;
   const int r = t / H;
@@ -111,6 +120,14 @@ __global__ void __launch_bounds__(kThreads) zx_probe_kernel(Args a) {
   int start = 0;  // the window's first token (a select over the parameter words, no local copy)
 #pragma unroll
   for (int m = 0; m < kMaxWindows; ++m) start = m == static_cast<int>(rank) ? a.start[m] : start;
+#if __CUDA_ARCH__ == 1070
+  // With five CTAs per head, a slow prefix reaching the first cut can
+  // serialize the first two pieces. Test the end of that prefix directly.
+  const int length = a.start[7] - a.start[0] + a.win;
+  const bool prefix = a.slow_run == 3 && gridDim.x == 8 && a.csr_words == 201 &&
+                      length >= 14337 && length <= 32768 && a.win == 64;
+  if (prefix && rank == 1) start = a.start[0] + length / 5 - a.win;
+#endif
   const bool live = r < R;
   const float* p = a.gate + (static_cast<int64_t>(start) + r) * H + head;
   const int64_t step = static_cast<int64_t>(R) * H;
@@ -128,8 +145,11 @@ __global__ void __launch_bounds__(kThreads) zx_probe_kernel(Args a) {
   __syncthreads();
   asm volatile("barrier.cluster.wait.aligned;" ::: "memory");
   if (t < kMaxHeads) {
-    // warp w's mask: the heads 32 w .. 32 w + 31 whose window sum reaches the bound
-    const uint32_t m = __ballot_sync(0xffffffffu, t < H && sums[t] <= a.bound);
+    // In the H40 three-way case the two unused mask words hold the second threshold.
+    const bool mid_lane = three_way && t >= 64;
+    const int h = mid_lane ? t - 64 : t;
+    const uint32_t m =
+        __ballot_sync(0xffffffffu, h < H && sums[h] <= (mid_lane ? a.mid_bound : a.bound));
     if ((t & 31) == 0) {
       const uint32_t local = static_cast<uint32_t>(__cvta_generic_to_shared(&masks[rank][t >> 5]));
       uint32_t remote;
@@ -140,12 +160,23 @@ __global__ void __launch_bounds__(kThreads) zx_probe_kernel(Args a) {
   asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
   if (rank != 0) return;
   asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
-  // a head is slow throughout when none of its windows reaches the bound
-  int slow_head = 0;
+  int slow_head = 0, mid_head = 0;
   if (t < H) {
-    uint32_t any = 0;
-    for (int k = 0; k < static_cast<int>(gridDim.x); ++k) any |= masks[k][t >> 5];
-    slow_head = (any >> (t & 31)) & 1u ? 0 : 1;
+    int run = 0, mid_run = 0;
+    for (int k = 0; k < static_cast<int>(gridDim.x); ++k) {
+      const bool fast = (masks[k][t >> 5] >> (t & 31)) & 1u;
+      run = fast ? 0 : run + 1;
+      slow_head |= run >= a.slow_run;
+#if __CUDA_ARCH__ == 1070
+      slow_head |= prefix && k == 1 && run == 2;
+#endif
+      if (three_way) {
+        const bool quick = (masks[k][2 + (t >> 5)] >> (t & 31)) & 1u;
+        mid_run = quick ? 0 : mid_run + 1;
+        // A slow prefix delays every later cut. Ignore isolated pairs elsewhere.
+        mid_head |= mid_run >= 3 || (k == 1 && mid_run == 2);
+      }
+    }
   }
   const int slow = __syncthreads_or(slow_head);
   // a longer call's C program may launch now
@@ -153,6 +184,17 @@ __global__ void __launch_bounds__(kThreads) zx_probe_kernel(Args a) {
   // the item table, on a slow call with every CTA's item list empty
   const int c0 = a.csr_at;
   const int c1 = a.csr_at + a.csr_words;
+  if (three_way && !slow && __syncthreads_or(mid_head)) {
+    // One row per active CTA. Keep the original CSR location and the planned offsets.
+    if (t < 120) {
+      reinterpret_cast<int4*>(a.out)[t] = make_int4(0, t % 40, (t / 40) * a.span, a.span);
+    }
+    for (int i = 480 + t; i < c0; i += kThreads) a.out[i] = a.ctab[i];
+    if (t < a.csr_words) a.out[c0 + t] = t < 120 ? t : 120;
+    if (t < 3) a.out[c1 + t] = a.ctab[c1 + t];
+    if (t == 0) *a.mode = 0;
+    return;
+  }
 #pragma unroll
   for (int k = 0; k < kCopy; ++k) {
     const int i = k * kThreads + t;
@@ -178,7 +220,7 @@ __global__ void __launch_bounds__(kThreads) zx_probe_kernel(Args a) {
 void Run(int64_t gate, int64_t ctab, int64_t ctab_words, int64_t out, int64_t out_words,
          int64_t flags, int64_t flag_words, int64_t rs, int64_t re, int64_t heads, int64_t total,
          int64_t window, int64_t windows, int64_t bound, int64_t mode, int64_t csr_at,
-         int64_t csr_words, int64_t device, int64_t stream) {
+         int64_t csr_words, int64_t record_cuts, int64_t device, int64_t stream) {
   TVM_FFI_ICHECK(gate != 0 && ctab != 0 && out != 0 && flags != 0 && mode != 0 && mode % 4 == 0)
       << "a null or misaligned probe address";
   TVM_FFI_ICHECK(rs >= 0 && rs <= re && re <= total) << "the probed sequence lies outside the call";
@@ -205,11 +247,27 @@ void Run(int64_t gate, int64_t ctab, int64_t ctab_words, int64_t out, int64_t ou
   const int64_t win = window < len ? window : len;
   a.win = static_cast<int32_t>(win);
   a.early = len <= kEarlyTokens ? 1 : 0;
+  // One head with three consecutive slow samples can already stall the
+  // split. Two samples also occur on short bursts where the split wins.
+  a.slow_run = static_cast<int>(windows);
+  if (heads == 40 && len >= 8192 && len <= 32768 && windows == 8) {
+    a.slow_run = 3;
+  }
   for (int k = 0; k < kMaxWindows; ++k) {
     a.start[k] = static_cast<int32_t>(
         rs + (k < windows && windows > 1 ? (len - win) * k / (windows - 1) : 0));
   }
   a.bound = static_cast<int32_t>(bound);
+  a.span = 0;
+  a.mid_bound = 0;
+  if (record_cuts && heads == 40 && windows == 8 && window == 64 && rs == 0 && re == total &&
+      len >= 8192 && len <= 14336 && csr_words == 153 && csr_at >= 480 && csr_at % 4 == 0 &&
+      ctab_words == csr_at + csr_words + 3 && out % 16 == 0) {
+    // Three chunks per 64 tokens. Round each third up to the six-chunk split quantum.
+    a.span = static_cast<int32_t>(((len + 383) / 384) * 6);
+    // The same fixed-point log2 threshold as the split, scaled to a replay of len / 24.
+    a.mid_bound = static_cast<int32_t>((-945684LL * 64 * 24) / len);
+  }
   a.mode = reinterpret_cast<int32_t*>(mode);
   a.flags = reinterpret_cast<int32_t*>(flags);
   a.flag_words = static_cast<int32_t>(flag_words);

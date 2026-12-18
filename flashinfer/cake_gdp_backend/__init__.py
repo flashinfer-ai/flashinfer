@@ -21,7 +21,7 @@ MTP-verification kernels behind :mod:`flashinfer.cake_gdp`
 (:func:`cake_gated_delta_product_mtp`; SM90 / SM100 / SM103 / SM107) and the chunked varlen
 prefill kernels behind
 ``flashinfer.gdp_prefill.chunk_gated_delta_product(..., backend="cake")``
-(:func:`cake_chunk_gated_delta_product`; SM90 / SM100 / SM103).  The stable,
+(:func:`cake_chunk_gated_delta_product`; SM90 / SM100 / SM103 / SM107).  The stable,
 ``@flashinfer_api``-decorated entry points and the full user-facing
 documentation live in those modules; import them.
 """
@@ -1243,7 +1243,7 @@ def cake_chunk_gated_delta_product(
 
     The body of ``flashinfer.gdp_prefill.chunk_gated_delta_product(..., backend="cake")``; see that function for
     the full documentation of the arguments and semantics.  Every check here reads shapes, dtypes, strides and
-    Python scalars only.  On SM100 / SM103 the call is one launch of the Blackwell body over the item table of
+    Python scalars only.  On SM100 / SM103 / SM107 the call uses the V6 programs over the item table of
     ``prefill_v6_plan`` (the candidate plan of least modeled time for the batch -- the plan of record unless
     another cut floor or row placement is modeled 3% faster -- cached per batch; short sequences' rows go to the
     least-loaded CTAs; ``num_householder=3``; ``g=None`` / ``beta=None`` filled with ones) on the program of the call's state
@@ -2863,17 +2863,27 @@ def _run_blackwell_v6(
         )
         return
     if zx is not None:
-        # ZX ROUTE: the probe, the C program on the probe's copy of its item table, then the ZX program (each
-        # program runs this call or, as the probe's mode of this call's gates says, runs no item / returns at once);
-        # the C and ZX programs are programmatic dependents (their records' launches), each waiting for the launch
-        # before it ahead of its first read of the route words
+        # The probe selects the C or ZX program on the device. Separate launches
+        # wait for the preceding program before reading the route words. The
+        # combined SM107 launch branches on the same mode in stream order.
         ncw = len(launch.words) // 4
         raw = stream.cuda_stream
         launcher = _loader.v6_zx_launcher(
-            name, zx.name, arch, _zx_probe.zx_probe_entry(arch)
+            name,
+            zx.name,
+            arch,
+            _zx_probe.zx_probe_entry(arch),
+            combined=(
+                arch == "sm_107a"
+                and sm_count == 212
+                and H == 40
+                and N == 1
+                and 14337 <= T <= 32768
+                and launch.grid <= zx.grid
+            ),
         )
         if launcher is not None:
-            # the three launches in one host call (the probe's arguments as ``zx_probe`` takes them, in its order)
+            # Submit the probe and its dependent work in one host call.
             values["@c_items"] = bufs.ctab  # the probe's copy
             values["@c_tmap"] = tmap_ws
             values["@c_num_items"] = launch.num_items
@@ -2912,6 +2922,7 @@ def _run_blackwell_v6(
                         bufs.mode,
                         4 * launch.num_items,
                         launch.grid + 1,
+                        int(bool(launch.flags & _loader.V6_FLAG_RECORD_CUTS)),
                         device_index,
                         raw,
                     ),
@@ -2939,6 +2950,7 @@ def _run_blackwell_v6(
                 bound=zx.bound,
                 csr_at=4 * launch.num_items,
                 csr_words=launch.grid + 1,
+                record_cuts=bool(launch.flags & _loader.V6_FLAG_RECORD_CUTS),
                 arch=arch,
                 device_index=device_index,
                 stream=raw,
