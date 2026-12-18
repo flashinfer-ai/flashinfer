@@ -6681,6 +6681,7 @@ def test_cute_dsl_pinned_4over6_requires_w4a4_per_token():
 
 @sm100_required
 @cute_dsl_available
+@_requires_dsl_arch
 @pytest.mark.parametrize(
     "swap_ab,use_fused_finalize,disable_fp4_quant_fast_math",
     [
