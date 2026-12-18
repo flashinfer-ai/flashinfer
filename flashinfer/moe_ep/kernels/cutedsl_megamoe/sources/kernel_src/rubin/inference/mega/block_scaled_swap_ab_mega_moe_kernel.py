@@ -147,6 +147,7 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
             "sf_padding_block": int,
             "work_id_mode": str,
             "fc2_use_bulk": bool,
+            "fc2_scale_tma": OptionalRequirement(bool),
             "epi_flag_batches": tuple,
             "launch_cluster_count": int,
             "fallback_cluster_shape_mn": OptionalRequirement(Optional[tuple]),
@@ -601,6 +602,8 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
             adaptive_route=self.adaptive_route_experts > 0,
             token_tile_ready=self.token_back_ready_granularity == "token_tile",
         )
+        if impl_desc.get("fc2_scale_tma", False) and not getattr(self.epilogue, "fc2_sf_use_tma", False):
+            raise ValueError("fc2_scale_tma requires local bulk FC2 stores with NVFP4 combine.")
         self._make_shared_epilogue(fc12_problem_desc, resolved_impl_desc)
         if self.fc2_ready_granularity == "token_tile":
             self._validate_token_tile_ready_contract()
@@ -720,15 +723,6 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
         if self.dispatch_sf_group != 4 or (4 % dispatch_depth and dispatch_depth % 4):
             raise ValueError(
                 "Multistage token-in needs dispatch_sf_group=4 and a depth that divides four or is a multiple of it."
-            )
-        # Other token-back warps stage in the token-in overlay; only the dedup combine is validated on that path.
-        if (
-            self.token_comm.token_back_enabled
-            and self.token_back_mode != "standalone_warps"
-            and not self.combine_dedup
-        ):
-            raise ValueError(
-                "Fused multistage token-in with a token-back push requires token_back_mode='standalone_warps'."
             )
 
     def _transfer_impl_desc_fields(self) -> dict:
@@ -1345,6 +1339,7 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
             + f"_{'dedup' if self.combine_dedup else 'nodedup'}"
             # Only the non-default value changes the name, so existing compiled kernels keep their keys.
             + ("_epiwarpgroups2" if self.two_epilogue_warpgroups else "")
+            + ("_fc2sftma" if getattr(self.epilogue, "fc2_sf_use_tma", False) else "")
             + ("_tanhsigmoid" if self.epilogue.use_tanh_sigmoid else "")
             # The SwiGLU constants are codegen-time constants too; plain SwiGLU kernels keep their names.
             + (

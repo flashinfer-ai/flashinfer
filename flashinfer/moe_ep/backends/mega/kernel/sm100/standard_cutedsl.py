@@ -11,6 +11,7 @@ import torch
 from .....config import FinalizeMode
 from .....core.kernel.base import MegaKernelBackend
 from .....core.kernel.registry import register_mega_kernel
+from .....shims.cutedsl_internal_wiring import internal_kernels
 from .....shims.cutedsl_provider import provider_from_kernel_name
 from .....core.runtime import (
     mxfp8_cutedsl_runtime_requirements,
@@ -1057,7 +1058,6 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
         return rows, weights, route_map
 
 
-@register_mega_kernel("sm100_nvfp4_nvfp4_bf16_cutedsl_internal")
 @register_mega_kernel("sm100_nvfp4_nvfp4_bf16_cutedsl")
 class StandardNvfp4Backend(_StandardBlockScaledBackend):
     quant_kind = "nvfp4"
@@ -1087,7 +1087,6 @@ class StandardNvfp4Backend(_StandardBlockScaledBackend):
         return "sm100_nvfp4_nvfp4_bf16_cutedsl"
 
 
-@register_mega_kernel("sm100_mxfp8_mxfp8_bf16_cutedsl_internal")
 @register_mega_kernel("sm100_mxfp8_mxfp8_bf16_cutedsl")
 class StandardMxfp8Backend(_StandardBlockScaledBackend):
     @classmethod
@@ -1095,7 +1094,6 @@ class StandardMxfp8Backend(_StandardBlockScaledBackend):
         return "sm100_mxfp8_mxfp8_bf16_cutedsl"
 
 
-@register_mega_kernel("sm100_mxfp8_mxfp4_bf16_cutedsl_internal")
 @register_mega_kernel("sm100_mxfp8_mxfp4_bf16_cutedsl")
 class StandardMxfp8Mxfp4Backend(_StandardBlockScaledBackend):
     quant_kind = "mxfp4_mxfp8"
@@ -1232,3 +1230,17 @@ class StandardMxfp8Mxfp4Backend(_StandardBlockScaledBackend):
         if any(tensor.device != device for tensor in inputs):
             raise MoEEpConfigError("Inputs must be on the current CUDA device.")
         super().validate_forward(t, fleet_params, quantize_input=quantize_input)
+
+
+# The internal provider runs the same backends. Its kernel names come from the
+# wiring table, which the snapshot refresh keeps in step with the snapshot.
+_STANDARD_BACKENDS = {
+    backend.kernel_name(): backend
+    for backend in (
+        StandardNvfp4Backend,
+        StandardMxfp8Backend,
+        StandardMxfp8Mxfp4Backend,
+    )
+}
+for _kernel in internal_kernels("sm100"):
+    register_mega_kernel(_kernel.name)(_STANDARD_BACKENDS[_kernel.public_name])

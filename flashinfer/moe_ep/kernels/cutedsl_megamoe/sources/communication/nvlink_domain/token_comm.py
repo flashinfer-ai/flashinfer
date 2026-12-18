@@ -2036,9 +2036,16 @@ class TokenCommNonDeterministic(CtaSplitMixin, KernelComponent):
         width_keys = ("hidden_size", "activation_hidden_size")
         if self.activation_is_quantized:
             if self.dispatch_stage_depth > 1 and (
-                self.dispatch_sf_group != 4 or self.dispatch_stage_depth % self.dispatch_sf_group != 0
+                self.dispatch_sf_group != 4
+                or (
+                    self.dispatch_stage_depth % self.dispatch_sf_group != 0
+                    and (
+                        self.cta_specialized
+                        or self.dispatch_sf_group % self.dispatch_stage_depth != 0
+                    )
+                )
             ):
-                raise ValueError("Multi-stage quantized dispatch requires dispatch_sf_group=4 and a stage depth divisible by 4.")
+                raise ValueError("Multistage quantized dispatch requires compatible dispatch stage and scale group sizes.")
             # Scale storage is padded for vector copies; the logical row needs 64-element alignment.
             element_block = max(64, self.activation_sf_vector_size)
             for width_key in width_keys:

@@ -320,5 +320,5 @@ users should normally leave the batch-size policy at its defaults.
 | Plan cake_fmha small-M decode splits on the device's SM count without reading the launch stream (on by default: splits follow the stream's SM partition; turn it off only when no small-M launch runs on a green context; `flashinfer.green_ctx` helpers turn it back on) | `export FLASHINFER_CAKE_FMHA_SM_PARTITIONS=0` |
 | Set SM100-family MXFP8 CuTe-DSL compile workers (default 4; 0/1 means on-demand) | `export FLASHINFER_MM_MXFP8_CUTE_DSL_COMPILE_WORKERS=4` |
 | Set MXFP8 precompile timeout per worker chunk (seconds; default 600; 0 disables) | `export FLASHINFER_MM_MXFP8_CUTE_DSL_COMPILE_TIMEOUT=600` |
-| MXFP8 CuTe-DSL autotune candidates per M bucket (default 12, a modeled shortlist; 0 = full search) | `export FLASHINFER_MM_MXFP8_CUTE_DSL_MAX_TACTICS=0` |
+| MXFP8 CuTe-DSL autotune candidates per M bucket (default 12 for the SM100-family kernel, 16 for the SM107 kernel; a modeled shortlist; 0 = full search) | `export FLASHINFER_MM_MXFP8_CUTE_DSL_MAX_TACTICS=0` |
 | `cutedsl_low_latency` GEMM autotune candidates per call (default 16: the untuned default plus every split-K at four pipeline depths; 0 = full search) | `export FLASHINFER_CUTEDSL_LOW_LATENCY_MAX_TACTICS=0` |

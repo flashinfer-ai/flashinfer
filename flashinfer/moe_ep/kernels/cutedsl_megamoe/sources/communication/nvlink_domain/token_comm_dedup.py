@@ -1205,6 +1205,7 @@ class _DedupMetadataPushRouter(KernelComponent):
             if self._router_thread_idx == Int32(0):
                 while cute.arch.load(sizes_ready, Int32, sem="acquire", scope="sys") != Int32(self.world_size):
                     nanosleep(150)
+                # The size rows published by the flag are read through the TMA proxy.
                 cute.arch.fence_proxy("async.global")
             cute.arch.mbarrier_init_fence()
             cute.arch.sync_threads()
@@ -1857,11 +1858,11 @@ class TokenCommDedup(TokenCommNonDeterministic):
 
     def _order_chunk_bytes_for(self, available_bytes_per_warp: int) -> int:
         """Bytes per hidden chunk of the order buffer / last-copy reduce: the per-warp budget divided by the
-        ``token_back_stage_slots`` chunk slots, capped at the standalone chunk and the row, rounded down to the
+        ``token_back_stage_slots`` chunk slots, capped at the configured chunk size and the row, rounded down to the
         256 B granule; the row's last chunk may be partial (padded in the buffer)."""
         row_bytes = self.output_token_bytes
         granule = self.order_chunk_granule_bytes
-        chunk = min(self.standalone_chunk_bytes, available_bytes_per_warp // self.token_back_stage_slots)
+        chunk = min(self.token_back_chunk_bytes, available_bytes_per_warp // self.token_back_stage_slots)
         chunk = min(chunk, ceil_div(row_bytes, granule) * granule)
         chunk = chunk // granule * granule
         if chunk < granule:

@@ -100,9 +100,13 @@ consumes the replica tables.
 Apply the selective Rubin Decode update after the retained integration
 patches, including the [clamped squared ReLU changes](#clamped-squared-relu).
 The update changes Gather-B padding and GenPhase pusher counts and adds proxy
-fences to the shared NVLink transport. Check its five input files against
-`selective_base_file_hashes` before applying the update. The `files` entries
-record the final package hashes.
+fences to the shared NVLink transport. Before applying the update, check the
+two NVLink transport files and the three GenPhase files against their
+`selective_base_file_hashes` entries.
+
+Next, apply the staged Rubin prefill update. Check the three Rubin inference
+inputs in `selective_base_file_hashes`: the FC12 epilogue, the dedup epilogue,
+and the MegaMoE kernel. The `files` entries record the final package hashes.
 
 Apply the selective kernel update of 2026-12-18 after it. The update changes
 the Blackwell inference kernels, the Rubin Standard kernel, the NVLink token
@@ -127,6 +131,40 @@ before it calls the source's `TokenSrcMetadata.validate_routing_capacity`. The
 Blackwell GenPhase `GenphaseTokenComm` raises "pusher_cta_count must exceed
 ..." and leaves a non-positive `sf_pusher_cta_count` to the positive-field
 check; the source combines both into one range check.
+
+The update of 2026-12-18 replaces the five files of the staged Rubin prefill
+update with the source's later text. That text has the staged dispatch and
+runs the dedup combine on the shared dispatcher. Five FlashInfer differences
+from the staged prefill update stay on top of it. Reapply them after a refresh
+and update the manifest hashes.
+
+- `fc2_scale_tma` is an opt-in implementation option. The Rubin FC12 epilogue
+  and MegaMoE kernel accept it, and the epilogue sets `fc2_sf_use_tma` only
+  when the option is set. The kernel raises when the option is set and the
+  epilogue cannot store the scales with TMA, and the kernel name takes the
+  `_fc2sftma` suffix. The source stores NVFP4 combine scales with TMA whenever
+  the local bulk store allows it.
+- `QuantImpl.packed_bf16_pairs` selects the packed BF16 pair conversion in
+  `nvfp4_combine_quant_regs_in_thread_impl`. `fc2_tma_store_function` sets it
+  when it stages the scales for TMA. The source uses that conversion for every
+  NVFP4 combine.
+- `TokenCommNonDeterministic._validate_configuration` accepts a multistage
+  quantized dispatch whose stage depth divides `dispatch_sf_group` when the
+  kernel has no dedicated communication CTAs. Before the staged prefill update
+  it accepted only depths that are a multiple of the group.
+- `TokenCommDedup._order_chunk_bytes_for` caps the order chunk at
+  `token_back_chunk_bytes`. The source caps it at `standalone_chunk_bytes`.
+- `_validate_fused_token_in_stages` in the Rubin MegaMoE kernel accepts a
+  multistage token-in with a token-back push in every token-back mode. The
+  source refuses it outside `standalone_warps` unless the combine is dedup,
+  and its comment says that only the dedup combine is validated on the
+  token-in overlay. `tests/moe_ep/test_sm107_native_communication.py` runs
+  `reuse_dispatch_warps` with stage depths (2, 2) and (4, 2) at two ranks on
+  Rubin.
+
+After a refresh, run `tests/moe_ep/test_sm107_combine.py`,
+`tests/moe_ep/test_sm107_native_communication.py` and
+`tests/moe_ep/test_sm107_shared_expert.py` at two and four ranks on Rubin.
 
 The source interleaves the source ranks inside each expert of the token pool
 by default (`DEFAULT_POOL_SOURCE_INTERLEAVE = 128` in

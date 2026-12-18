@@ -734,7 +734,9 @@ def test_mm_mxfp8_cute_dsl_sm107(m, n, k, auto_tuning, monkeypatch):
         workspace,
     ]
     runner = make_sm107_runner(torch.bfloat16)
-    tactics = runner.get_valid_tactics(inputs, None)
+    # Every tactic, not the default autotune shortlist.
+    with mock.patch.dict(os.environ, {"FLASHINFER_MM_MXFP8_CUTE_DSL_MAX_TACTICS": "0"}):
+        tactics = runner.get_valid_tactics(inputs, None)
     assert tactics
     for tactic in tactics:
         out.zero_()

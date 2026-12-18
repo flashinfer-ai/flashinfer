@@ -95,6 +95,7 @@ class QuantImpl:
     warp_idx: Optional[Any] = None
     pair_exchange_barrier: Optional[Any] = None
     batch_invariant: bool = False
+    packed_bf16_pairs: bool = False
 
     _directions: ClassVar[Tuple[str, ...]] = ("regs_in_thread", "threads_with_the_same_reg", "regs_in_pair_threads")
 
@@ -373,9 +374,13 @@ class QuantImpl:
             amax = self._amax_thread_bf16(block)
             sf_values.append(amax)
             decode_scale = cutlass.Float32(amax) * cutlass.Float32(self._data_rcp_limit)
-            block_f32 = self._bf16_pairs_to_f32_ssa(block)
-            enc_vec = cute.full_like(block_f32, self._enc_nvfp4(decode_scale), cutlass.Float32)
-            data_blocks.append((block_f32 * enc_vec).to(self.data_dtype))
+            enc_scale = self._enc_nvfp4(decode_scale)
+            if cutlass.const_expr(self.packed_bf16_pairs):
+                block_f32 = self._bf16_pairs_to_f32_ssa(block)
+                enc_vec = cute.full_like(block_f32, enc_scale, cutlass.Float32)
+                data_blocks.append((block_f32 * enc_vec).to(self.data_dtype))
+            else:
+                data_blocks.append(self._scale_to_data_ssa(block, enc_scale))
         self._store_packed_blocks(data, data_blocks)
         sf.store(self._values_to_ssa(sf_values, cutlass.BFloat16))
         return data, sf
@@ -1080,6 +1085,7 @@ class SwapABGatedActEpilogue(KernelComponent):
             "fc1_epi_flag_batch": int,
             "fc2_epi_flag_batch": int,
             "fc2_tma_stages": OptionalRequirement(int),
+            "fc2_scale_tma": OptionalRequirement(bool),
             "reduce_topk_in_kernel": OptionalRequirement(bool),
             "token_back_push_data": OptionalRequirement(bool),
             "token_back_ready_granularity": OptionalRequirement(str),
@@ -1327,7 +1333,8 @@ class SwapABGatedActEpilogue(KernelComponent):
             self.fc2_staging_spec: Optional[SmemRegion] = self._make_fc2_staging_region(self.fc2_tma_stages)
             # A bf16 scale per 16 hidden rides the local TMA store instead of per-thread global stores.
             self.fc2_sf_use_tma = (
-                self.fc2_use_tma
+                impl_desc.get("fc2_scale_tma", False)
+                and self.fc2_use_tma
                 and self.combine_format.is_quantized
                 and self.combine_format.scale_dtype is cutlass.BFloat16
                 and self.combine_format.scale_block == 16
@@ -3735,7 +3742,12 @@ def fc2_tma_store_function(
         raise ValueError("FC2 TMA store requires staged SMEM, a TMA atom, and a token-major output tensor.")
 
     if cutlass.const_expr(epi.combine_format.is_quantized):
-        data_subtile, sf_regs = QuantImpl(epi.combine_format, "regs_in_thread", batch_invariant=epi.batch_invariant)(subtile)
+        data_subtile, sf_regs = QuantImpl(
+            epi.combine_format,
+            "regs_in_thread",
+            batch_invariant=epi.batch_invariant,
+            packed_bf16_pairs=getattr(epi, "sf_smem_tensor", None) is not None,
+        )(subtile)
     else:
         data_subtile = subtile
         sf_regs = None
