@@ -90,6 +90,13 @@ def _quantize_to_fp4_reference(values_f32, block_scale):
     return above.sum(-1).int() + 8 * torch.signbit(scaled).int()
 
 
+def _signed_e2m1_index(nibbles):
+    """E2M1 nibbles are sign-magnitude. As signed magnitude indices, neighboring values
+    are one apart even across zero, and +0 equals -0."""
+    magnitude = nibbles & 7
+    return torch.where((nibbles & 8) != 0, -magnitude, magnitude)
+
+
 def _reference_block_scale_codes(values_f32):
     """E4M3 bytes of amax / 6 for each 16-value block, floored at the smallest positive
     E4M3 value. Positive E4M3 bytes order like their values, so one byte apart is one code."""
@@ -121,7 +128,11 @@ def _assert_nvfp4_matches_reference(packed, block_scale, ref_f32, label):
         packed.view(torch.uint8).reshape(num_tokens, C // 2), num_tokens, C
     )
     ref_nibbles = _quantize_to_fp4_reference(ref_f32, block_scale)
-    _assert_codes_match(kernel_nibbles, ref_nibbles, f"{label} nibbles")
+    _assert_codes_match(
+        _signed_e2m1_index(kernel_nibbles),
+        _signed_e2m1_index(ref_nibbles),
+        f"{label} nibbles",
+    )
 
 
 def dequantize_nvfp4(packed_bytes, scale_row_fp8, num_tokens, C):
