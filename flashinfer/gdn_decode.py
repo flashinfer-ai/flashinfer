@@ -1974,6 +1974,7 @@ def gated_delta_rule_mtp(
     # Set default scale
     if scale is None:
         scale = K**-0.5
+    scale = float(scale)
 
     # Allocate output if not provided
     output_provided = output is not None

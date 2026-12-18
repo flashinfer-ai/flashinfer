@@ -18,6 +18,7 @@ its trtllm-gen path split into groups and launches, other head counts (on
 trtllm-gen), CUDA-graph capture and the workspace contract."""
 
 import functools
+import math
 
 import pytest
 import torch
@@ -473,6 +474,44 @@ def test_trtllm_gen(case):
     assert _zeroed_head_is_zero(workspace)
 
 
+@pytest.mark.parametrize(
+    "rows,workspace_bytes",
+    [(2033, core.DEFAULT_WORKSPACE_BYTES), (2048, core.MIN_WORKSPACE_BYTES)],
+)
+def test_trtllm_gen_large_lse(rows, workspace_bytes):
+    """At 2033 rows, 32 heads need more than 128 MiB for softmax stats and the guard alone."""
+    # Force the fallback even on sm103. Zero scores and V = 6 give a cheap
+    # reference for every row, including padding and the last partial launch.
+    top_k = 1024
+    query = torch.zeros(
+        (rows, HEADS, HEAD_DIM), device="cuda", dtype=torch.float8_e4m3fn
+    )
+    cache = torch.zeros((1, 2, PAGE, 144), device="cuda", dtype=torch.uint8)
+    cache.view(-1)[V_DATA:V_SCALES] = 0x77  # two E2M1 values of 6
+    cache.view(-1)[V_SCALES:] = 0x38  # E4M3 scale 1
+    table = torch.zeros((1, 1), device="cuda", dtype=torch.int32)
+    counts = torch.arange(rows, device="cuda", dtype=torch.int32) % (PAGE + 1)
+    keys = torch.arange(top_k, device="cuda", dtype=torch.int32)
+    positions = torch.where(keys < counts[:, None], keys, -1)
+    workspace = _workspace(torch.cuda.current_device())[:workspace_bytes]
+    out = torch.full_like(query, float("nan"), dtype=torch.bfloat16)
+    lse = torch.full((rows, HEADS), float("nan"), device="cuda")
+    core_attention_nvfp4(
+        query,
+        cache,
+        positions,
+        table,
+        workspace,
+        bmm1_scale=BMM1,
+        bmm2_scale=BMM2,
+        out=out,
+        lse=lse,
+    )
+    torch.testing.assert_close(lse, counts.float().log2()[:, None].expand_as(lse))
+    assert (out == (counts > 0)[:, None, None] * 6).all()
+    assert _zeroed_head_is_zero(workspace)
+
+
 def test_trtllm_gen_sliced_cache():
     """A cache that is a view into a larger allocation (as each layer's cache is
     in vLLM) gives the same bits as a fresh one, on the trtllm-gen path and the
@@ -568,3 +607,356 @@ def test_routed_kernels_fit_min_workspace():
             need = _kernel_workspace_bytes(target, kernel)
             assert need >= 0, kernel
             assert core.ZEROED_WORKSPACE_BYTES + need <= core.MIN_WORKSPACE_BYTES
+
+
+def _reference_lse(a, b):
+    """Base-2 LSE [rows, heads] of request ``b`` (-inf: no keys) over its selected keys."""
+    query, positions, table = a["query"], a["positions"], a["block_table"]
+    rows = query.shape[0] // table.shape[0]
+    selected = positions[b * rows : (b + 1) * rows].long()
+    if not (selected >= 0).any():
+        return torch.full((rows, query.shape[1]), float("-inf"), device="cuda")
+    length = int(selected.max()) + 1
+    pages = a["kv_cache"].view(-1, PAGE_BYTES)[table[b, : -(-length // PAGE)].long()]
+    keys = _dequantize(pages, 0, K_SCALES, False).reshape(-1, HEAD_DIM)
+    q = query[b * rows : (b + 1) * rows].float()
+    scores = torch.einsum("nhd,nkd->nhk", q, keys[selected.clamp(min=0)]) * BMM1
+    scores = scores.masked_fill((selected < 0)[:, None, :], float("-inf"))
+    return torch.logsumexp(scores, dim=-1) * 1.4426950408889634
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        decode(1, 2, 131072),  # key-split mtp0 (R = 2): combine writes the LSE
+        decode(48, 2, 40000),
+        decode(150, 2, 16384, omega=0.9),  # one CTA per row
+        decode(150, 2, 600, empty=3),  # padded rows: lse -inf, output 0
+        # fewer than 2048 valid keys with lengths: the key splits follow the valid keys (rows <= 114
+        # use several splits; the empty ones must not change the output or the LSE)
+        decode(1, 2, 300),
+        decode(48, 2, 700),
+        decode(57, 2, 1500),
+        decode(40, 2, 128 + 1),
+        *PREFILL_CASES,  # sm103 prefill chunks (tcgen05 path): LSE of the group's union
+    ],
+    ids=_case_id,
+)
+@pytest.mark.parametrize("with_lengths", [False, True])
+def test_lse(case, with_lengths):
+    """Cake mtp0 and sm103 prefill match the FP32 reference with and without lengths."""
+    target = _target_module()
+    if target != "sm103":
+        pytest.skip("the LSE variants are built for the sm103 mtp0 and prefill kernels")
+    a = make_inputs(case)
+    rows_total = a["query"].shape[0]
+    lengths = (a["positions"] >= 0).sum(dim=1, dtype=torch.int32)
+    out = torch.full_like(a["query"], float("nan"), dtype=torch.bfloat16)
+    lse = torch.full((rows_total, HEADS), float("nan"), device="cuda")
+    core_attention_nvfp4(
+        a["query"],
+        a["kv_cache"],
+        a["positions"],
+        a["block_table"],
+        _workspace(torch.cuda.current_device()),
+        bmm1_scale=BMM1,
+        bmm2_scale=BMM2,
+        out=out,
+        lse=lse,
+        lengths=lengths if with_lengths else None,
+    )
+    _, batch, rows, _, _, empty = case
+    assert not torch.isnan(out).any() and not torch.isnan(lse).any()
+    live = batch - empty
+    assert (lse[live * rows :] == float("-inf")).all()
+    assert not out[live * rows :].float().any()
+    for b in sorted({0, live // 2, live - 1}):
+        want = _reference_lse(a, b)
+        got = lse[b * rows : (b + 1) * rows]
+        # FP8 rounding of K and P moves the LSE by a few hundredths of a bit
+        assert (got - want).abs().max() < 0.3, float((got - want).abs().max())
+    assert_close(case, a, out)
+
+
+@pytest.mark.parametrize("rows,baseline", [(75, 74), (149, 148), (150, 148)])
+def test_mtp0_legacy_splits(rows, baseline):
+    """Without lengths, the 300 partial slots allow four splits through 75
+    rows and two through 150, even on a 148-SM device with only 296 resident CTAs.
+    """
+    if _target_module() != "sm103":
+        pytest.skip("sm103 mtp0 split policy")
+    a = make_inputs(decode(rows, 1, TOP_K))
+    prefix = {k: v if k == "kv_cache" else v[:baseline] for k, v in a.items()}
+    expected = _run(prefix)
+    assert torch.equal(_run(a)[:baseline], expected)
+    lse = torch.empty((rows, HEADS), device="cuda")
+    out = core_attention_nvfp4(
+        **a,
+        workspace_buffer=_workspace(torch.cuda.current_device()),
+        bmm1_scale=BMM1,
+        bmm2_scale=BMM2,
+        lse=lse,
+    )
+    assert torch.equal(out[:baseline], expected)
+
+
+def test_mtp0_length_split_rounding():
+    """Moving key 128 to a new split changes the maximum used to round FP8 probabilities."""
+    if _target_module() != "sm103":
+        pytest.skip("sm103 mtp0 length-based splits")
+    rows = 114
+    if core._sm_count(torch.cuda.current_device()) < rows:
+        pytest.skip("two length-based splits per row need at least 114 SMs")
+    lengths = torch.arange(rows, dtype=torch.int32, device="cuda") % 2 + 128
+    keys = torch.arange(TOP_K, dtype=torch.int32, device="cuda")
+    positions = torch.where(keys < lengths[:, None], keys, -1)
+    table = torch.arange(3, dtype=torch.int32, device="cuda").repeat(rows, 1)
+    query = torch.zeros((rows, HEADS, HEAD_DIM), device="cuda")
+    query[:, :, 0] = 1
+    query = query.to(torch.float8_e4m3fn)
+    cache = torch.zeros((3, 2, PAGE, 144), device="cuda", dtype=torch.uint8)
+    pages = cache.view(3, PAGE_BYTES)
+    # K[128] = -6, V[0] = -6, V[128] = 18 in channel 0. Each lies at a page start.
+    pages[2, 0], pages[2, K_SCALES] = 0x0F, 0x38
+    pages[0, V_DATA], pages[0, V_SCALES] = 0x0F, 0x38
+    pages[2, V_DATA], pages[2, V_SCALES] = 0x07, 0x44
+
+    # The last key has weight 1/3, so it cancels key 0 when present.
+    weight = (lengths > 128).float() / 3
+    denom = 128 + weight
+    expected = (-6 + 18 * weight) / denom
+    for valid in (None, lengths):
+        lse = torch.full((rows, HEADS), float("nan"), device="cuda")
+        out = core_attention_nvfp4(
+            query,
+            cache,
+            positions,
+            table,
+            _workspace(torch.cuda.current_device()),
+            bmm1_scale=math.log(3) / 6,
+            bmm2_scale=1.0,
+            lse=lse,
+            lengths=valid,
+        )
+        torch.testing.assert_close(lse, denom.log2()[:, None].expand_as(lse))
+        # In a common split E4M3 rounds 448/3 to 144. Separate splits
+        # preserve the ratio until the FP32 combine.
+        got = out[:, :, 0].float()
+        torch.testing.assert_close(
+            got,
+            expected[:, None].expand_as(got),
+            rtol=0,
+            atol=0.002 if valid is None else 1e-6,
+        )
+        assert not out[:, :, 1:].any()
+
+
+def _lse_call_inputs(a, shared):
+    """Positions, block table and lengths of the LSE call; ``shared``: one identity table + pool slots (DCP rank call)."""
+    lengths = (a["positions"] >= 0).sum(dim=1, dtype=torch.int32)
+    if not shared:
+        return a["positions"], a["block_table"], lengths
+    pos, bt = a["positions"], a["block_table"]
+    rows_total = a["query"].shape[0]
+    req = torch.arange(rows_total, device="cuda") // (rows_total // bt.shape[0])
+    page = torch.gather(bt[req].long(), 1, (pos.clamp(min=0) // 64).long())
+    slots = (
+        torch.where(pos >= 0, page * 64 + pos % 64, pos).to(torch.int32).contiguous()
+    )
+    ident = torch.arange(a["kv_cache"].shape[0], dtype=torch.int32, device="cuda")[
+        None, :
+    ].contiguous()
+    return slots, ident, lengths
+
+
+def test_shared_block_table():
+    """One shared identity table + pool slots as positions gives the per-request result (DCP rank call shape)."""
+    if _target_module() != "sm103":
+        pytest.skip("shared_block_table runs the sm103 mtp0 kernel")
+    a = make_inputs(decode(150, 2, 600))
+    rows_total = a["query"].shape[0]
+    ws = _workspace(torch.cuda.current_device())
+    outs = []
+    for shared in (False, True):
+        p, t, lengths = _lse_call_inputs(a, shared)
+        out = torch.zeros_like(a["query"], dtype=torch.bfloat16)
+        lse = torch.empty((rows_total, HEADS), device="cuda")
+        core_attention_nvfp4(
+            a["query"],
+            a["kv_cache"],
+            p,
+            t,
+            ws,
+            bmm1_scale=BMM1,
+            bmm2_scale=BMM2,
+            out=out,
+            lse=lse,
+            lengths=lengths,
+            shared_block_table=shared,
+        )
+        outs.append((out, lse))
+    assert torch.equal(outs[0][0], outs[1][0]) and torch.equal(outs[0][1], outs[1][1])
+
+
+@pytest.mark.parametrize("shared", [False, True], ids=["per-request", "shared-table"])
+@pytest.mark.parametrize(
+    "captured, replayed",
+    [
+        (decode(1, 2, 131072), decode(1, 2, 131072)),  # key-split mtp0
+        (decode(57, 2, 1500), decode(57, 2, 1500)),  # shorter than 2048 keys
+        (decode(150, 2, 600), decode(150, 2, 600, empty=3)),  # rows turn empty
+        (decode(150, 2, 600, empty=3), decode(150, 2, 600)),  # empty rows fill up
+    ],
+    ids=["split", "short", "rows-empty", "rows-filled"],
+)
+def test_cuda_graph_lse(captured, replayed, shared):
+    """A graph captured with ``lse`` and ``lengths`` replays other lengths and padded rows to the eager bits."""
+    if _target_module() != "sm103":
+        pytest.skip("the LSE variants are built for the sm103 mtp0 kernel")
+    a = make_inputs(captured, seed=1)
+    positions, table, lengths = _lse_call_inputs(a, shared)
+    static = {"positions": positions, "block_table": table, "lengths": lengths}
+    out = torch.full_like(a["query"], float("nan"), dtype=torch.bfloat16)
+    lse = torch.full((a["query"].shape[0], HEADS), float("nan"), device="cuda")
+    workspace = _workspace(torch.cuda.current_device())
+
+    def call():
+        core_attention_nvfp4(
+            a["query"],
+            a["kv_cache"],
+            static["positions"],
+            static["block_table"],
+            workspace,
+            bmm1_scale=BMM1,
+            bmm2_scale=BMM2,
+            out=out,
+            lse=lse,
+            lengths=static["lengths"],
+            shared_block_table=shared,
+        )
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        call()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        call()
+    b = make_inputs(replayed, seed=2)
+    for name in ("query", "kv_cache"):
+        a[name].copy_(b[name])
+    for name, new in zip(
+        ("positions", "block_table", "lengths"),
+        _lse_call_inputs(b, shared),
+        strict=False,
+    ):
+        static[name].copy_(new)
+    out.fill_(float("nan"))
+    lse.fill_(float("nan"))
+    graph.replay()
+    torch.cuda.synchronize()
+    got = (out.clone(), lse.clone())
+    out.fill_(float("nan"))
+    lse.fill_(float("nan"))
+    call()
+    torch.cuda.synchronize()
+    assert not torch.isnan(got[0]).any() and not torch.isnan(got[1]).any()
+    assert torch.equal(got[0], out) and torch.equal(got[1], lse)
+
+
+@pytest.mark.parametrize(
+    "shape,dtype,stride_trick",
+    [
+        ((HEADS,), torch.float32, "strided"),  # [rows, 32] view of every other column
+        ((HEADS,), torch.float16, None),
+        ((HEADS + 1,), torch.float32, None),
+    ],
+)
+def test_lse_rejected(shape, dtype, stride_trick):
+    """A strided, wrong-dtype or wrong-shape lse raises on every Cake LSE route; it is never written."""
+    if _target_module() != "sm103":
+        pytest.skip("the LSE variants are built for the sm103 mtp0 and prefill kernels")
+    for case in (decode(20, 2, 600), PREFILL_CASES[0]):
+        a = make_inputs(case)
+        rows_total = a["query"].shape[0]
+        if stride_trick:
+            lse = torch.full((rows_total, 2 * HEADS), 7.0, device="cuda")[:, ::2]
+            backing = lse
+        else:
+            lse = torch.full((rows_total, *shape), 7.0, device="cuda", dtype=dtype)
+            backing = lse
+        before = backing.clone()
+        with pytest.raises((ValueError, RuntimeError)):
+            core_attention_nvfp4(
+                a["query"],
+                a["kv_cache"],
+                a["positions"],
+                a["block_table"],
+                _workspace(torch.cuda.current_device()),
+                bmm1_scale=BMM1,
+                bmm2_scale=BMM2,
+                lse=lse,
+            )
+        torch.cuda.synchronize()
+        assert torch.equal(backing, before)
+
+
+@pytest.mark.parametrize("bad", ["dtype", "shape", "strided"])
+def test_lengths_rejected(bad):
+    if _target_module() != "sm103":
+        pytest.skip("lengths is read by the sm103 mtp0 kernel")
+    a = make_inputs(decode(20, 2, 600))
+    rows_total = a["query"].shape[0]
+    lengths = (a["positions"] >= 0).sum(dim=1, dtype=torch.int32)
+    if bad == "dtype":
+        lengths = lengths.to(torch.int64)
+    elif bad == "shape":
+        lengths = lengths[:-1].contiguous()
+    else:
+        lengths = torch.stack([lengths, lengths], dim=1)[:, 0]
+    lse = torch.empty((rows_total, HEADS), device="cuda")
+    with pytest.raises((ValueError, RuntimeError)):
+        core_attention_nvfp4(
+            a["query"],
+            a["kv_cache"],
+            a["positions"],
+            a["block_table"],
+            _workspace(torch.cuda.current_device()),
+            bmm1_scale=BMM1,
+            bmm2_scale=BMM2,
+            lse=lse,
+            lengths=lengths,
+        )
+
+
+def test_direct_lse_wrappers_reject_misaligned_out():
+    """The direct LSE wrappers apply the same 32-byte alignment check as ``cake.run``."""
+    target = _target_module()
+    if target != "sm103":
+        pytest.skip("the LSE variants are built for the sm103 mtp0 and prefill kernels")
+    ws = _workspace(torch.cuda.current_device())[core.ZEROED_WORKSPACE_BYTES :]
+    for case, wrapper in (
+        (decode(20, 2, 600), cake.run_lse),
+        (PREFILL_CASES[0], cake.run_prefill_lse),
+    ):
+        a = make_inputs(case)
+        rows_total = a["query"].shape[0]
+        flat = torch.zeros(
+            rows_total * HEADS * HEAD_DIM + 1, dtype=torch.bfloat16, device="cuda"
+        )
+        out = flat[1:].view(rows_total, HEADS, HEAD_DIM)  # 2-byte storage offset
+        lse = torch.empty((rows_total, HEADS), device="cuda")
+        with pytest.raises(ValueError, match="aligned"):
+            wrapper(
+                target,
+                a["query"],
+                a["kv_cache"],
+                a["positions"],
+                a["block_table"],
+                ws,
+                BMM1,
+                BMM2,
+                out,
+                lse,
+            )

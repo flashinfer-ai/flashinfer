@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Literal, Optional, Tuple
 
+from ..mxfp8_mxfp8_bf16_cutedsl.config import _MANUAL_LAUNCH_DEFAULTS
 from ..shared_expert import Sm107SharedExpertConfig, validate_feature_config
 
 
@@ -15,6 +16,12 @@ class Sm107_Mxfp4_Mxfp4_Bf16_Cutedsl_MegaMoeConfig:
     The kernel fuses dispatch, FC1, activation, FC2, and combine with BF16 output.
     It uses E8M0 scales per 32 values and 16-row gate/up stripes. SwiGLU is the default;
     SiTU requires both positive, finite beta parameters.
+
+    Distributed SwiGLU inference with BF16 or quantized combine uses a
+    capacity-based schedule when launch controls are omitted, with separate
+    or in-kernel top-k reduction as configured. An explicit schedule, work
+    assignment, bulk FC2 setting, epilogue flags, or fixed knob dictionary
+    keeps the manual defaults for the remaining controls.
     """
 
     intermediate_size: int  # width after activation; FC1 N is 2*intermediate_size
@@ -30,18 +37,18 @@ class Sm107_Mxfp4_Mxfp4_Bf16_Cutedsl_MegaMoeConfig:
         "epi_warps", "standalone_warps", "reuse_dispatch_warps"
     ] = "epi_warps"
     apply_routing_weights_before_fc2: bool = True
-    schedule_policy: Tuple[str, Optional[int]] = ("grouped", None)
-    work_id_mode: Literal["grid_stride", "atomic_counter"] = "grid_stride"
-    fc2_use_bulk: bool = False
+    schedule_policy: Optional[Tuple[str, Optional[int]]] = None
+    work_id_mode: Optional[Literal["grid_stride", "atomic_counter"]] = None
+    fc2_use_bulk: Optional[bool] = None
     fc2_tma_stages: Optional[int] = None
-    epi_flag_batches: Tuple[int, int] = (4, 2)
+    epi_flag_batches: Optional[Tuple[int, int]] = None
     token_in_flag_batch: int = 1
     mma_tiler_mnk: Optional[Tuple[int, int, int]] = None  # None -> (256, 128, 256)
     cluster_shape_mn: Optional[Tuple[int, int]] = None  # None -> (2, 1)
     # Mixed-cluster launch: fill leftover SMs with smaller fallback clusters
-    # (e.g. preferred (4, 1) + fallback (2, 1)). None -> uniform launch.
+    # (e.g. preferred (4, 1) + fallback (2, 1)). None keeps manual launches uniform.
     fallback_cluster_shape_mn: Optional[Tuple[int, int]] = None
-    # None preserves the fields above; a dict overrides KNOB_KEYS.
+    # None uses the configured fields and their defaults; a dict overrides KNOB_KEYS.
     # "cache" uses an offline winner or heuristic; "auto" also permits a
     # search during an enabled FlashInfer autotune warmup, before capture.
     knobs: dict | str | None = None
@@ -62,6 +69,10 @@ class Sm107_Mxfp4_Mxfp4_Bf16_Cutedsl_MegaMoeConfig:
 
     def __post_init__(self):
         validate_feature_config(self)
+        if self.batch_invariant:
+            for name, value in _MANUAL_LAUNCH_DEFAULTS.items():
+                if getattr(self, name) is None:
+                    setattr(self, name, value)
         if not self.batch_invariant and (
             self.swiglu_alpha is not None or self.swiglu_beta is not None
         ):

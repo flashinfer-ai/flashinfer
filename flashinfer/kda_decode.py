@@ -132,6 +132,7 @@ def _dispatch_recurrent_kda_decode(
     disable_state_update: bool,
     correction_cache: Optional[torch.Tensor],
     kg_cache: Optional[torch.Tensor],
+    verify_parents: Optional[torch.Tensor],
     backend: Literal["cute-dsl", "cake", "auto"],
 ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
     """The one decode contract, shared by both public ``recurrent_kda`` facades.
@@ -166,6 +167,11 @@ def _dispatch_recurrent_kda_decode(
             raise ValueError(
                 "num_accepted_tokens applies to the state-updating fused "
                 "spec path, not the frozen-verify mode"
+            )
+        if verify_parents is not None:
+            raise ValueError(
+                "verify_parents applies to the state-updating fused spec path, "
+                "not the frozen-verify mode"
             )
         return _run_frozen_recurrent_kda(
             q=q,
@@ -215,6 +221,7 @@ def _dispatch_recurrent_kda_decode(
         initial_state_source=initial_state_source,
         initial_state_indices=initial_state_indices,
         beta_is_logit=beta_is_logit,
+        verify_parents=verify_parents,
         backend=backend,
     )
 
@@ -246,6 +253,7 @@ def recurrent_kda(
     disable_state_update: bool = False,
     correction_cache: Optional[torch.Tensor] = None,
     kg_cache: Optional[torch.Tensor] = None,
+    verify_parents: Optional[torch.Tensor] = None,
     backend: Optional[Literal["cute-dsl", "cake", "auto"]] = None,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
     r"""Recurrent KDA (Kimi Delta Attention) decode kernel.
@@ -329,6 +337,10 @@ def recurrent_kda(
             with ``initial_state_source``.
         beta_is_logit (bool):
             If ``True``, apply sigmoid to ``beta`` inside the recurrent kernel.
+        verify_parents (Optional[torch.Tensor]):
+            State-updating spec decode only: int32 ``[N, 1+S]`` parent index of
+            each draft token for tree-structured drafts. See
+            :func:`flashinfer.kda_kernels.recurrent_kda.run_recurrent_kda`.
         disable_state_update (bool):
             Frozen / speculative-verify mode (mirrors GDN's
             ``gated_delta_rule_mtp`` flag): compute the outputs for up to 16
@@ -420,6 +432,7 @@ def recurrent_kda(
         disable_state_update=disable_state_update,
         correction_cache=correction_cache,
         kg_cache=kg_cache,
+        verify_parents=verify_parents,
         backend=backend,
     )
 

@@ -189,6 +189,7 @@ class MoEWeightsW4A16:
         act: Optional[str] = None,
         params: Sequence[Optional[float]] = (),
         device: Optional[torch.device] = None,
+        gate_first: bool = False,
     ) -> "MoEWeightsW4A16":
         """bf16 experts (``fc1 [E, N1, H]`` canonical, ``fc2 [E, H, I]``, CPU-resident or on the device) quantized by the
         ``mxfp4.quant`` class (the batch-invariant MXFP4 quantizer, one UE8M0 scale per 32 elements of a row, linear scale
@@ -223,7 +224,8 @@ class MoEWeightsW4A16:
                 )
                 c, s = c.reshape(1, R, K // 2), s.reshape(1, R, K // MX_BLOCK)
                 if interleave:  # the gate / up row permutation of from_quantized, one expert at a time
-                    c, s = interleave_fc1(c), interleave_fc1(s)
+                    c = interleave_fc1(c, gate_first=gate_first)
+                    s = interleave_fc1(s, gate_first=gate_first)
                 codes[e].copy_(c[0])
                 scales[e].copy_(s[0])
             return codes, scales

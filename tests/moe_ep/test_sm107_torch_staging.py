@@ -187,6 +187,7 @@ def test_real_dlpack_binding_is_safe_in_a_new_capture_stream(kind):
     ws.local_workspace = torch.zeros_like(ws.shared_workspace)
     ws.tmp_workspace = torch.zeros_like(ws.shared_workspace)
     ws._pre_reduced_activation = torch.empty(4, 2, 128, device="cuda")
+    ws._pre_reduced_activation_sf = None  # BF16 combine has no scale factors
     ws._symmetric_base = ws.shared_workspace.data_ptr()
     ws._peer_offsets = (0,)
     ws._compiled = lambda **kwargs: ws.output_activation.fill_(3)

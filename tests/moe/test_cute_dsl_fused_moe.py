@@ -7261,3 +7261,88 @@ def test_localized_mxfp8_intermediate_split_matches_full_width(
         )
     for d, out in enumerate(buffers["gemm1_out"]):
         assert domains.pointer_domain(out) == d
+
+
+@cute_dsl_available
+def test_sm107_gather_swiglu_can_implement_sfa_row_alignment():
+    """SFA gather uses 16 B cp.async.cg copies, so scale rows must be 16 B aligned."""
+    import cutlass
+    from flashinfer.fused_moe.cute_dsl.rubin.blockscaled_contiguous_gather_grouped_gemm_swiglu_fusion import (
+        Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel as Kernel,
+    )
+
+    def check(sf_dtype, sf_vec_size: int, k: int) -> bool:
+        return Kernel.can_implement(
+            cutlass.Float4E2M1FN,
+            cutlass.Float4E2M1FN,
+            sf_dtype,
+            sf_vec_size,
+            cutlass.BFloat16,
+            (128, 128, 128),
+            (128, 128, 256),
+            (1, 1),
+            128,
+            256,
+            k,
+            4,
+            "k",
+            "k",
+            "n",
+        )
+
+    assert not check(cutlass.Float8E8M0FNU, 32, 256)
+    assert check(cutlass.Float8E8M0FNU, 32, 512)
+    assert not check(cutlass.Float8E4M3FN, 16, 128)
+    assert check(cutlass.Float8E4M3FN, 16, 256)
+
+
+@cute_dsl_available
+@pytest.mark.skipif(not is_sm107(), reason="Rubin (SM107) CuTe-DSL MoE only")
+def test_sm107_cute_dsl_moe_enable_pdl_false():
+    """Disabling PDL must omit griddepcontrol instructions and match reference."""
+    from flashinfer import cute_dsl_fused_moe
+
+    num_tokens, hidden_size, intermediate_size = 64, 256, 512
+    num_experts, top_k = 8, 2
+    tensors = create_moe_tensors(
+        num_tokens=num_tokens,
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        num_experts=num_experts,
+        num_local_experts=num_experts,
+        top_k=top_k,
+    )
+    api_inputs, ref_inputs = _prepare_moe_quant_mode_inputs(tensors, "w4a4")
+    common = dict(
+        token_selected_experts=tensors["token_selected_experts"],
+        token_final_scales=tensors["token_final_scales"],
+        w1_weight=tensors["w1_weight"],
+        w1_weight_sf=tensors["w1_weight_sf"],
+        w1_alpha=tensors["w1_alpha"],
+        w2_weight=tensors["w2_weight"],
+        w2_weight_sf=tensors["w2_weight_sf"],
+        w2_alpha=tensors["w2_alpha"],
+        num_experts=num_experts,
+        top_k=top_k,
+        num_local_experts=num_experts,
+        quant_mode="w4a4",
+        **api_inputs,
+    )
+    out_no_pdl = cute_dsl_fused_moe(**common, enable_pdl=False)
+    out_pdl = cute_dsl_fused_moe(**common, enable_pdl=True)
+    torch.cuda.synchronize()
+    ref = _compute_moe_quant_mode_reference(
+        tensors,
+        "w4a4",
+        token_selected_experts=tensors["token_selected_experts"],
+        token_final_scales=tensors["token_final_scales"],
+        num_tokens=num_tokens,
+        num_experts=num_experts,
+        top_k=top_k,
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        num_local_experts=num_experts,
+        **ref_inputs,
+    )
+    _assert_moe_quant_mode_reference(out_no_pdl, ref, "w4a4")
+    _assert_moe_quant_mode_reference(out_pdl, ref, "w4a4")

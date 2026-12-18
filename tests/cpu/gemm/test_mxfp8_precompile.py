@@ -483,3 +483,46 @@ def test_budget_change_retunes_through_autotuner(monkeypatch):
     with autotune():
         assert tuner.choose_one("mxfp8_budget", [runner], config, inputs)[1] == fastest
     assert calls == []
+
+
+@pytest.mark.parametrize("m", [1, 32, 64, 512, 1792, 4096, 16384])
+@pytest.mark.parametrize(
+    "n,k", [(1792, 5120), (5120, 576), (28672, 4096), (1280, 8192)]
+)
+def test_sm107_default_shortlist_bounds_candidates(m, n, k):
+    import cutlass
+
+    from flashinfer.gemm import gemm_base
+    from flashinfer.gemm.kernels import utils
+
+    budget = gemm_base._MM_MXFP8_SM107_DEFAULT_MAX_TACTICS
+    pool = utils._get_sm107_mxfp8_tactics(m, n, k, cutlass.BFloat16)
+    rank = utils._rank_sm107_mxfp8_autotune_tactics
+    short = rank(pool, m, n, k, 148, budget)
+    assert len(pool) >= 10 * budget
+    assert 1 <= len(short) <= budget
+    assert len(short) == len(set(short))
+    assert set(short) <= set(pool)
+    assert short == rank(pool, m, n, k, 148, budget)
+    assert short[0] == utils._select_sm107_mm_mxfp8_cute_dsl_tactic(m, n, k, 148)
+    assert rank(pool, m, n, k, 148, 0) == pool
+    if m <= 32:
+        # The split-K runners cover low M; only the untuned pick is profiled here.
+        assert len(short) == 1
+
+
+def test_sm107_runner_tactic_pool_signature_follows_budget(monkeypatch):
+    from flashinfer.gemm import gemm_base
+
+    runner = gemm_base._cute_dsl_gemm_mxfp8_sm107_runner(torch.bfloat16)
+    name = "FLASHINFER_MM_MXFP8_CUTE_DSL_MAX_TACTICS"
+    monkeypatch.delenv(name, raising=False)
+    policy = gemm_base._SM107_MXFP8_RANK_POLICY
+    assert runner.get_tactic_cache_key([]) == (
+        "max_tactics",
+        gemm_base._MM_MXFP8_SM107_DEFAULT_MAX_TACTICS,
+        "rank",
+        policy,
+    )
+    monkeypatch.setenv(name, "0")
+    assert runner.get_tactic_cache_key([]) == ("max_tactics", 0)

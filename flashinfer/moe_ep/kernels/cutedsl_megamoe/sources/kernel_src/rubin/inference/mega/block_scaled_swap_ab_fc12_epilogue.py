@@ -95,6 +95,7 @@ class QuantImpl:
     warp_idx: Optional[Any] = None
     pair_exchange_barrier: Optional[Any] = None
     batch_invariant: bool = False
+    packed_bf16_pairs: bool = False
 
     _directions: ClassVar[Tuple[str, ...]] = ("regs_in_thread", "threads_with_the_same_reg", "regs_in_pair_threads")
 
@@ -373,7 +374,13 @@ class QuantImpl:
             amax = self._amax_thread_bf16(block)
             sf_values.append(amax)
             decode_scale = cutlass.Float32(amax) * cutlass.Float32(self._data_rcp_limit)
-            data_blocks.append(self._scale_to_data_ssa(block, self._enc_nvfp4(decode_scale)))
+            enc_scale = self._enc_nvfp4(decode_scale)
+            if cutlass.const_expr(self.packed_bf16_pairs):
+                block_f32 = self._bf16_pairs_to_f32_ssa(block)
+                enc_vec = cute.full_like(block_f32, enc_scale, cutlass.Float32)
+                data_blocks.append((block_f32 * enc_vec).to(self.data_dtype))
+            else:
+                data_blocks.append(self._scale_to_data_ssa(block, enc_scale))
         self._store_packed_blocks(data, data_blocks)
         sf.store(self._values_to_ssa(sf_values, cutlass.BFloat16))
         return data, sf
@@ -478,6 +485,18 @@ class QuantImpl:
         block_f32 = block.load().to(cutlass.Float32)
         enc_vec = cute.full_like(block_f32, enc, cutlass.Float32)
         return (block_f32 * enc_vec).to(self.data_dtype)
+
+    @cute.jit
+    def _bf16_pairs_to_f32_ssa(self, block: cute.Tensor) -> cute.TensorSSA:
+        # A bf16 is the top half of its fp32, so each packed pair widens with one shift and one mask.
+        pairs = cute.recast_tensor(block, cutlass.Int32)
+        values = []
+        for pair_idx in cutlass.range_constexpr(cute.size(pairs)):
+            pair = cutlass.Int32(pairs[pair_idx])
+            values.append(llvm.bitcast(T.f32(), (pair << cutlass.Int32(16)).ir_value()))
+            values.append(llvm.bitcast(T.f32(), (pair & cutlass.Int32(-65536)).ir_value()))
+        vec = vector.from_elements(T.vector(len(values), T.f32()), values)
+        return cute.TensorSSA(vec, (len(values),), cutlass.Float32)
 
     @cute.jit
     def _concat_blocks_ssa(self, blocks, dtype: Type[cutlass.Numeric]) -> cute.TensorSSA:
@@ -1014,6 +1033,7 @@ class SwapABGatedActEpilogue(KernelComponent):
     smem_scratch_overlay: ClassVar[str] = "rubin.swap_ab_gated_act_epilogue.scratch"
     fc1_staging_region: ClassVar[str] = "rubin.swap_ab_gated_act_epilogue.fc1_staging"
     fc2_staging_region: ClassVar[str] = "rubin.swap_ab_gated_act_epilogue.fc2_staging"
+    fc2_sf_staging_region: ClassVar[str] = "rubin.swap_ab_gated_act_epilogue.fc2_sf_staging"
     shared_fc2_staging_region: ClassVar[str] = "rubin.swap_ab_gated_act_epilogue.fc2_staging.shared"
     _Fc2UblkFp8RowStrideBytes = 144
     # One epilogue warpgroup unless __init__ resolves epilogue_warpgroups. The Local MegaMoE epilogue builds its
@@ -1052,6 +1072,7 @@ class SwapABGatedActEpilogue(KernelComponent):
             "fc1_epi_flag_batch": int,
             "fc2_epi_flag_batch": int,
             "fc2_tma_stages": OptionalRequirement(int),
+            "fc2_scale_tma": OptionalRequirement(bool),
             "reduce_topk_in_kernel": OptionalRequirement(bool),
             "token_back_push_data": OptionalRequirement(bool),
             "token_back_ready_granularity": OptionalRequirement(str),
@@ -1233,10 +1254,10 @@ class SwapABGatedActEpilogue(KernelComponent):
         self.two_epilogue_warpgroups = self.epilogue_warpgroups == 2
         self.fc1_splits_token_halves = self.two_epilogue_warpgroups and self.subtile_cnt < 2
         if self.two_epilogue_warpgroups:
-            # The shared expert's epilogue writes its BF16 FC2 output locally through the TMA store.
-            if not ((self.fc2_use_ublk or self.fc2_use_tma) and not self.combine_format.is_quantized):
+            # The local FC2 TMA store splits by subtile parity for any combine format; the bulk push needs BF16.
+            if not ((self.fc2_use_ublk and not self.combine_format.is_quantized) or self.fc2_use_tma):
                 raise ValueError(
-                    "epilogue_warpgroups=2 needs the BF16 FC2 bulk push of token_back_mode epi_warps (fc2_use_bulk)."
+                    "epilogue_warpgroups=2 needs fc2_use_bulk: the BF16 bulk push of epi_warps or the local FC2 TMA store."
                 )
             if self.needs_pair_amax_exchange and self._EpilogueWarpCnt * 32 * 4 > self.fc1_staging_stage_bytes // 2:
                 raise ValueError("One warpgroup's FC1 amax exchange does not fit in half a staging stage.")
@@ -1261,6 +1282,14 @@ class SwapABGatedActEpilogue(KernelComponent):
                 # Two warpgroups split the FC2 TMA subtiles by parity, each through its own half of the stages.
                 self.fc2_tma_stages += 1 if self.fc2_tma_stages < self.subtile_cnt else -1
             self.fc2_staging_spec: Optional[SmemRegion] = self._make_fc2_staging_region(self.fc2_tma_stages)
+            # A bf16 scale per 16 hidden rides the local TMA store instead of per-thread global stores.
+            self.fc2_sf_use_tma = (
+                impl_desc.get("fc2_scale_tma", False)
+                and self.fc2_use_tma
+                and self.combine_format.is_quantized
+                and self.combine_format.scale_dtype is cutlass.BFloat16
+                and self.combine_format.scale_block == 16
+            )
         else:
             self.fc2_tma_stages = 0
             self.fc2_staging_spec = None
@@ -1309,8 +1338,9 @@ class SwapABGatedActEpilogue(KernelComponent):
             )
         ]
         if self.fc2_staging_spec is not None:
+            fc2_lifetime = overlay.add_lifetime("fc2_staging")
             regions.append(
-                overlay.add_lifetime("fc2_staging").register_tensor(
+                fc2_lifetime.register_tensor(
                     self.fc2_staging_region,
                     self.fc2_staging_spec.dtype,
                     self.fc2_staging_spec.shape,
@@ -1319,6 +1349,16 @@ class SwapABGatedActEpilogue(KernelComponent):
                     byte_alignment=self.fc2_staging_spec.byte_alignment,
                 )
             )
+            if getattr(self, "fc2_sf_use_tma", False):
+                # One (token, scale pair) plane per FC2 stage: 64 tokens by 128 // 32 packed bf16 pairs.
+                sf_pairs = self._EpilogueFc2HiddenTileSize // 32
+                fc2_lifetime.register_tensor(
+                    self.fc2_sf_staging_region,
+                    cutlass.Int32,
+                    (self._EpilogueTokenTileSize, sf_pairs, self.fc2_tma_stages),
+                    stride=(sf_pairs, 1, self._EpilogueTokenTileSize * sf_pairs),
+                    byte_alignment=128,
+                )
         if shared_fc2_staging_spec is not None:
             regions.append(
                 overlay.add_lifetime("shared_fc2_staging").register_tensor(
@@ -1414,7 +1454,10 @@ class SwapABGatedActEpilogue(KernelComponent):
         )
 
     def prepare_tma_store_params(
-        self, fc1_output_template: cute.Tensor, fc2_output_template: cute.Tensor
+        self,
+        fc1_output_template: cute.Tensor,
+        fc2_output_template: cute.Tensor,
+        fc2_sf_template: Optional[cute.Tensor] = None,
     ) -> Tuple[cute.CopyAtom, cute.Tensor, Optional[cute.CopyAtom], Optional[cute.Tensor]]:
         """Build the FC1 TMA store and the optional local FC2 TMA store."""
         fc1_operation = cpasync.CopyBulkTensorTileS2GOp()
@@ -1441,6 +1484,28 @@ class SwapABGatedActEpilogue(KernelComponent):
             fc2_atom, fc2_tensor = cpasync.make_tiled_tma_atom(
                 fc2_operation, fc2_token_major_template, fc2_smem_layout, fc2_tile
             )
+            if cutlass.const_expr(getattr(self, "fc2_sf_use_tma", False) and fc2_sf_template is not None):
+                # The scale plane is (pool token, hidden // 16) bf16, stored by 64-token x 8-scale tiles.
+                sf_cols = self._EpilogueFc2HiddenTileSize // 16
+                fc2_sf_token_major_template = cute.make_tensor(
+                    fc2_sf_template.iterator,
+                    cute.make_layout(
+                        (
+                            cutlass.Int32(fc2_sf_template.shape[0]),
+                            cutlass.Int32(fc2_sf_template.shape[2][1]),
+                            cutlass.Int32(1),
+                        ),
+                        stride=(fc2_sf_template.stride[0], fc2_sf_template.stride[2][1], 0),
+                    ),
+                )
+                fc2_sf_atom, fc2_sf_tensor = cpasync.make_tiled_tma_atom(
+                    cpasync.CopyBulkTensorTileS2GOp(),
+                    fc2_sf_token_major_template,
+                    cute.make_layout((self._EpilogueTokenTileSize, sf_cols), stride=(sf_cols, 1)),
+                    (self._EpilogueTokenTileSize, sf_cols),
+                )
+                fc2_atom = (fc2_atom, fc2_sf_atom)
+                fc2_tensor = (fc2_tensor, fc2_sf_tensor)
         else:
             fc2_atom = None
             fc2_tensor = None
@@ -1484,6 +1549,8 @@ class SwapABGatedActEpilogue(KernelComponent):
         fc1_staging_pointer = smem_workspace.ptr(self.fc1_staging_region, smem_base)
         if cutlass.const_expr(self.fc2_tma_stages > 0):
             fc2_smem_tensor = smem_workspace.tensor(self.fc2_staging_region, smem_base)
+            if cutlass.const_expr(getattr(self, "fc2_sf_use_tma", False) and isinstance(tma_atom_fc2_output, tuple)):
+                fc2_smem_tensor = (fc2_smem_tensor, smem_workspace.tensor(self.fc2_sf_staging_region, smem_base))
         else:
             fc2_smem_tensor = None
         if cutlass.const_expr(self.fc2_use_tma and (tma_atom_fc2_output is None or fc2_tma_output is None)):
@@ -2684,6 +2751,16 @@ class SwapABFc2Epilogue(_ImmutableAfterInit):
         )
         self.warp_idx = self.tidx // 32
         self.lane_idx = self.tidx % 32
+        # Each of these is a (data, scale) pair when the scale plane rides the TMA store.
+        self.sf_smem_tensor = None
+        self.tma_atom_fc2_sf = None
+        self.fc2_sf_tma_output = None
+        if isinstance(smem_tensor, tuple):
+            smem_tensor, self.sf_smem_tensor = smem_tensor
+        if isinstance(tma_atom_fc2_output, tuple):
+            tma_atom_fc2_output, self.tma_atom_fc2_sf = tma_atom_fc2_output
+        if isinstance(fc2_tma_output, tuple):
+            fc2_tma_output, self.fc2_sf_tma_output = fc2_tma_output
         self.tma_atom_fc2_output = tma_atom_fc2_output
         self.fc2_tma_output = fc2_tma_output
         self.fc2_output = fc2_output
@@ -2796,10 +2873,10 @@ class SwapABFc2Epilogue(_ImmutableAfterInit):
             valid_hidden_this_cta_tile=valid_hidden_this_cta_tile,
             reduce_topk_in_epilogue=self.reduce_topk_in_epilogue,
             output_mappings=output_mappings,
-            # With two warpgroups the push mapping spans both (0-255).
+            # With two warpgroups the bulk push mapping spans both (0-255); the TMA store maps each warpgroup's 0-127.
             epi_tid=(
                 self.tidx + self.warpgroup_idx * cutlass.Int32(self._EpilogueWarpCnt * 32)
-                if self.two_epilogue_warpgroups
+                if self.two_epilogue_warpgroups and self.fc2_use_ublk
                 else self.tidx
             ),
             combine_format=self.combine_format,
@@ -3429,12 +3506,18 @@ def fc2_tma_store_function(
         raise ValueError("FC2 TMA store requires staged SMEM, a TMA atom, and a token-major output tensor.")
 
     if cutlass.const_expr(epi.combine_format.is_quantized):
-        data_subtile, sf_regs = QuantImpl(epi.combine_format, "regs_in_thread", batch_invariant=epi.batch_invariant)(subtile)
+        data_subtile, sf_regs = QuantImpl(
+            epi.combine_format,
+            "regs_in_thread",
+            batch_invariant=epi.batch_invariant,
+            packed_bf16_pairs=getattr(epi, "sf_smem_tensor", None) is not None,
+        )(subtile)
     else:
         data_subtile = subtile
         sf_regs = None
 
-    if cutlass.const_expr(sf_regs is not None):
+    sf_via_tma: cutlass.Constexpr[bool] = sf_regs is not None and getattr(epi, "sf_smem_tensor", None) is not None
+    if cutlass.const_expr(sf_regs is not None and not sf_via_tma):
         sf_scales_per_stg: cutlass.Constexpr[int] = 32 // epi.combine_format.scale_block
         token_groups_per_subtile: cutlass.Constexpr[int] = epi._EpilogueTokenTileSize // 32
         for token_group in cutlass.range_constexpr(token_groups_per_subtile):
@@ -3458,6 +3541,12 @@ def fc2_tma_store_function(
     smem_stage = epi.smem_tensor[None, None, stage_idx]
     store_atom = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), data_subtile.element_type, num_bits_per_copy=128)
     tiler_mn = (64, 128)
+    if cutlass.const_expr(sf_via_tma):
+        # This thread holds tokens lane and lane + 32 over hidden [32 * warp, +32): one packed scale pair each.
+        sf_stage = epi.sf_smem_tensor[None, None, stage_idx]
+        sf_pairs = cute.recast_tensor(sf_regs, cutlass.Int32)
+        for token_group in cutlass.range_constexpr(epi._EpilogueTokenTileSize // 32):
+            sf_stage[epi.lane_idx + cutlass.Int32(32 * token_group), epi.warp_idx] = sf_pairs[token_group]
     layout_copy_tv = cute.make_layout(((32, 4), (32, 2)), stride=((1, 2048), (64, 32)))
     tiled_store = cute.make_tiled_copy(store_atom, layout_copy_tv, tiler_mn)
     thread_store = tiled_store.get_slice(epi.tidx)
@@ -3480,6 +3569,22 @@ def fc2_tma_store_function(
         cute.group_modes(gmem_subtile, 0, 2),
     )
 
+    if cutlass.const_expr(sf_via_tma):
+        sf_cols: cutlass.Constexpr[int] = epi._EpilogueFc2HiddenTileSize // 16
+        tiled_sf_output = cute.flat_divide(epi.fc2_sf_tma_output, (epi._EpilogueTokenTileSize, sf_cols))
+        gmem_sf_subtile = tiled_sf_output[None, None, token_tile_idx, work_tile_info.tile_m_idx, 0]
+        sf_stage_bf16 = cute.make_tensor(
+            cute.recast_ptr(sf_stage.iterator, dtype=cutlass.BFloat16),
+            cute.make_layout((epi._EpilogueTokenTileSize, sf_cols), stride=(sf_cols, 1)),
+        )
+        tma_sf_smem_src, tma_sf_gmem_dst = cpasync.tma_partition(
+            epi.tma_atom_fc2_sf,
+            0,
+            cute.make_layout(1),
+            cute.group_modes(sf_stage_bf16, 0, 2),
+            cute.group_modes(gmem_sf_subtile, 0, 2),
+        )
+
     epilogue_barrier = epi._warpgroup_sync_barrier(epi.warpgroup_idx)
     reads_in_flight = epi.fc2_tma_stages - 1
     if cutlass.const_expr(epi.two_epilogue_warpgroups and epi.fc2_tma_stages > 1):
@@ -3489,6 +3594,8 @@ def fc2_tma_store_function(
     epilogue_barrier.arrive_and_wait()
     if epi.warp_idx == cutlass.Int32(0):
         cute.copy(epi.tma_atom_fc2_output, tma_smem_src, tma_gmem_dst)
+        if cutlass.const_expr(sf_via_tma):
+            cute.copy(epi.tma_atom_fc2_sf, tma_sf_smem_src, tma_sf_gmem_dst)
         cute.arch.cp_async_bulk_commit_group()
         cute.arch.cp_async_bulk_wait_group(reads_in_flight, read=True)
     epilogue_barrier.arrive_and_wait()
