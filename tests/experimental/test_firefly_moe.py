@@ -442,6 +442,42 @@ def test_firefly_skipped_routes_and_expert_parallelism(fused, per_token):
 
 
 @pytest.mark.parametrize("per_token", PER_TOKEN)
+@pytest.mark.parametrize("fused", [False, True], ids=["unfused", "fused"])
+def test_firefly_direct_input_routing(fused, per_token):
+    """Rebind inputs to the same weights. A partial second load per thread,
+    a nonzero expert offset and a token without any local routes."""
+    m, top_k, hidden, inter, act = 3, 4, 4352, 1024, SwiGLU()
+    offset, local = 4, 8
+    g, pack, w1, w2 = _setup(local, top_k, hidden, inter, act)
+    layer = _layer(
+        16,
+        top_k,
+        inter,
+        act,
+        m,
+        fused=fused,
+        per_token=per_token,
+        local_expert_offset=offset,
+        local_num_experts=local,
+    )
+    for dtype in (torch.float16, torch.bfloat16, torch.float16):
+        x, q, sf, gs, ids, wts = _inputs(
+            g, m, hidden, 16, top_k, weights_dtype=dtype, per_token=per_token
+        )
+        ids[0] = -1
+        wts[0] = float("nan")
+        ids[1] = torch.tensor([3, 4, 11, 12], device=ids.device)
+        out = layer(_act_pack(q, sf, gs, ids, wts), pack)
+        plan = layer.runners[0]._moes[hidden].plan(m, dtype)
+        if not _sm107():
+            assert plan.sched.direct and plan.desc_of["gu"][0].inline_input
+            assert len(plan.launches) == (2 if fused else 3)
+        ref = _reference(x, ids, wts, w1, w2, act, inter, False, offset=offset)
+        assert out[0].count_nonzero() == 0
+        assert _rel_rmse(out, ref) < (0.0065 if fused else 0.005)
+
+
+@pytest.mark.parametrize("per_token", PER_TOKEN)
 @pytest.mark.parametrize(
     "hidden,inter,top_k,ms",
     [
@@ -482,6 +518,12 @@ def test_firefly_cuda_graph_replay(per_token, hidden, inter, top_k, ms):
                     assert plan.desc_of["dn"][0].compact_sf
             else:
                 assert plan.sched.direct
+            if plan.sched.direct:
+                gu, a, sf_a, _, _ = plan.desc_of["gu"]
+                inline = not _sm107() and hidden >= 4096
+                assert gu.inline_input == inline
+                assert (a is None) == (sf_a is None) == inline
+                assert len(plan.launches) == (3 if inline else 4)
         torch.cuda.synchronize()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
@@ -530,6 +572,41 @@ def test_firefly_direct_down_compact_scales(sms):
     assert not compact(10, 9472)  # 740 CTAs leave too little headroom
     assert not compact(10, 8192, inter=768)
     assert not compact(10, 8192, m=2)
+
+
+def test_firefly_direct_shared_memory():
+    """Check the direct occupancy estimates against the aligned, compiled layouts."""
+    from flashinfer.experimental.firefly import moe as fm
+
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    if _sm107() or props.multi_processor_count not in (148, 152):
+        pytest.skip("Direct stage boundaries for 148 or 152 Blackwell SMs")
+
+    # Small intermediate, ordinary TMA, widest two-stage inline input,
+    # and compact down. Compiling plans requires no expert weights.
+    for hidden, inter, top_k in (
+        (2048, 768, 8),
+        (3072, 2048, 8),
+        (8192, 8192, 4),
+        (8192, 2048, 10),
+    ):
+        plan = fm.CuteMoE(16, top_k, hidden, inter, max_tokens=1).plan(1)
+        assert plan.sched.direct
+        # A cache hit reuses the original compiled op and its Storage.
+        compiled = {id(fn): op for op, fn in fm._COMPILED.values()}
+        gu, dn = [
+            compiled[id(fn)]
+            for fn, _ in plan.launches
+            if isinstance(compiled[id(fn)], fm.DirectGemm)
+        ]
+        assert gu.inline_input == (hidden == 8192)
+        assert dn.compact_sf == (top_k == 10)
+        if inter == 8192:
+            assert gu.stages == 2
+        for op in (gu, dn):
+            stage_bytes = 21504 if op.compact_sf else 22528
+            # Include the driver's 1 KiB per CTA in the occupancy budget.
+            assert op.storage.size_in_bytes() + 1024 <= stage_bytes * op.stages + 2048
 
 
 def test_firefly_config():

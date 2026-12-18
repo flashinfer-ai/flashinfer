@@ -243,9 +243,9 @@ def direct_unit_stages(m, n, topk, k, sms, sm_smem):
     """Gate/up stages of the unit direct GEMMs at M <= 4 (shapes outside 512 <= I <= 768; n = 2 I, k = H), else 0
     (the grouped path).
 
-    The most stages (5, 4, 3; 22.5 KB each at BK 256, about 2 KB per CTA beyond them) at which the gate/up's
-    m x topk x n / 128 CTAs (one per (route, 128 rows), not persistent) are all resident at once: every CTA then issues
-    its weight loads before its PDL wait. At M = 1 we also admit up to two waves at 5 stages if the down GEMM
+    The most stages (5, 4, 3) at which the gate/up's m x topk x n / 128 CTAs (one per (route, 128 rows))
+    fit one wave. Use the same occupancy estimate for both input paths (22 KiB per stage at BK 256 plus
+    2 KiB per CTA). At M = 1 we also admit up to two waves at 5 stages if the down GEMM
     (topk x H / 128 CTAs at 4 stages) fits one wave. In this case use 2 stages if that puts the gate/up back in
     one wave. Keep the limit on the down GEMM and M: more routes can share experts on the grouped path."""
     slots = lambda st: sms * (sm_smem // (st * 22528 + 2048))  # noqa: E731

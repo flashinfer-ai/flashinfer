@@ -4,9 +4,9 @@ The input arrives quantized (FlashInfer's per-token NVFP4 activation format: pac
 block scales [M, H / 16], row scales [M]; or, ``CuteMoE(per_token_scale=False)``, its per-tensor format: the same
 values and block scales with a unit global scale, no row scales). The kernel sequences:
 
-- direct (M <= 4 at 512 <= I <= 768; M <= 4 of other shapes where ``direct_unit_stages`` finds room): route + copy
-  the input rows (``RouteInput``) -> gate/up GEMM per route (``DirectGemm``, SwiGLU; reads the caller's ids to load
-  weights before its PDL wait) -> down GEMM per route (weights loaded before its wait) quantizing the BF16
+- direct (M <= 4 at 512 <= I <= 768; M <= 4 of other shapes where ``direct_unit_stages`` finds room): optional
+  input copy (``RouteInput``) -> gate/up GEMM per route (``DirectGemm``, SwiGLU, also handles routing when the
+  copy is omitted) -> down GEMM per route (weights loaded before its wait) quantizing the BF16
   rows in shared memory (512 <= I <= 768), or loading the NVFP4 rows the gate/up quantized with block scales only ->
   ``ReduceRoutes``;
 - grouped, short batches (M * topk < 8192, and longer ones with fewer routes per expert than ``long_rpe``; PDL):
@@ -40,7 +40,7 @@ scales only (a unit second-level scale) everywhere else (``CuteMoE.mid_unit``).
 ``use_fused_finalize`` (FlashInfer's ``MoEFinalizeConfig`` option of that name): the down GEMM adds each route's output
 times its routing weight into the token's output row and there is no ``ReduceRoutes`` (``CuteMoE.fused_finalize``).
 On the direct path and the short batches with BF16 atomic adds (``DirectGemm(fused_out)``, weight-major
-``GroupedGemm(fused_out)``; the output zeroed by ``RouteInput`` / ``Scatter`` / the gate/up's gather warps); on the
+``GroupedGemm(fused_out)``; the output zeroed by ``RouteInput``, ``Scatter`` or gate/up); on the
 long batches the down GEMM is token-major and adds each tile row with one bulk reduce (``GroupedGemm(token_major,
 fused_out)``, as CTA pairs of 256 tokens x 256 weight rows where ``down_pairs``; the output zeroed by the gate/up's
 load warp, ``GroupedGemm(zero_rows)``). The sum is then rounded to BF16 after every add, in a varying
@@ -54,11 +54,10 @@ FP32, the weights (``weights.KernelWeights``) and the pre-routed ``topk_ids`` / 
 sequence of that M (its ``Plan``, built on the first call of the M) on the current stream and returns the BF16 output [m, H]. Kernels with the same static configuration are compiled once per process; the batch
 sizes of a power-of-two bucket (``token_bucket``) share them.
 
-The routing is the caller's (FlashInfer's precomputed routing): the routing kernel (``SelectExperts`` / ``RouteInput``)
-does no top-k and the kernels read the caller's ids (and our copy of its weights); the direct gate/up reads the ids
-before its PDL wait. Ids outside this rank's experts are skipped as FlashInfer's TRT-LLM routing
-skips them (no row, weight not read, a zero row in front of ``routed`` for ReduceRoutes); expert parallelism
-(``local_expert_offset`` / ``local_num_experts``) only moves that range.
+The routing is the caller's (FlashInfer's precomputed routing). The first kernel waits before reading the caller's
+ids and copying the routing weights. On the direct path subsequent GEMMs can read those ids before their PDL wait.
+Ids outside this rank's experts contribute zero. Expert parallelism (``local_expert_offset`` / ``local_num_experts``)
+only moves that range.
 
 Per-tensor input (``per_token_scale=False``, FlashInfer's ``QuantConfig(per_token_scale=False)``): the same kernels
 with ``unit_a_gs`` / ``row_scales=False``: no row scale is loaded, copied or multiplied, except by the short batches'
@@ -974,7 +973,7 @@ class CuteMoE:
         return pl
 
     def _build_direct(self, pl, b):
-        """M <= 4 (``select_schedule``): RouteInput -> DirectGemm gate/up -> DirectGemm down [-> ReduceRoutes]."""
+        """M <= 4 (``select_schedule``): [RouteInput ->] DirectGemm gate/up -> DirectGemm down [-> ReduceRoutes]."""
         E, N1, H, T = self.E, self.N1, self.H, self.topk
         m, base, wdt, stream = b.m, b.base, b.wdt, b.stream
         act, fused, ws, dummy = (
@@ -1004,35 +1003,40 @@ class CuteMoE:
         routed = (
             dummy if fused else ws.view("routed", (routes + 1, H), bf16)[1:]
         )  # row -1: zeros (skipped routes)
-        # copy the input rows (bound at call time) and the routing weights; every weight load before its GEMM's PDL
-        # wait: both GEMMs read the caller's ids before their wait (the gate/up triggers after its wait)
-        op = RouteInput(
-            H,
-            num_experts=E,
-            topk=T,
-            fused=fused,
-            base=base,
-            win_dtype=wdt,
-            row_scales=self.row_scales,
-        )
-        self._add(
-            pl,
-            op,
-            [
-                _arg("q", U8),
-                _arg("sf", U8, 4),
-                _arg("gs", F32, 4),
-                _ptr(q, U8),
-                _ptr(sf, U8),
-                _ptr(gs, F32),
-                _arg("ids", I32),
-                _arg("wts", F32),
-                _arg("out", BF16),
-                _arg("win", wdt),
-                I32(m),
-            ],
-            stream,
-        )
+        # One or two 16-byte FP4 loads and at most one 4-byte scale load
+        # per thread in a 128-thread CTA. Read the caller's row in gate/up
+        # and skip the copy and scale expansion in RouteInput.
+        inline = unit and not self.sm107 and 4096 <= H <= 8192
+        if not inline:
+            # RouteInput waits before triggering gate/up, which can then
+            # prefetch weights using the caller's ids before its own wait.
+            op = RouteInput(
+                H,
+                num_experts=E,
+                topk=T,
+                fused=fused,
+                base=base,
+                win_dtype=wdt,
+                row_scales=self.row_scales,
+            )
+            self._add(
+                pl,
+                op,
+                [
+                    _arg("q", U8),
+                    _arg("sf", U8, 4),
+                    _arg("gs", F32, 4),
+                    _ptr(q, U8),
+                    _ptr(sf, U8),
+                    _ptr(gs, F32),
+                    _arg("ids", I32),
+                    _arg("wts", F32),
+                    _arg("out", BF16),
+                    _arg("win", wdt),
+                    I32(m),
+                ],
+                stream,
+            )
         # no L2 evict_first on the direct path (the grouped paths: weight_evict)
         gu = DirectGemm(
             N1,
@@ -1042,6 +1046,8 @@ class CuteMoE:
             True,
             T,
             trigger_late=True,
+            input_weights_dtype=wdt if inline else None,
+            zero_output=inline and fused,
             unit_out=unit,
             unit_a_gs=not self.row_scales,
             activation=act,
@@ -1049,19 +1055,29 @@ class CuteMoE:
             base=base,
             wsplit=b.local.w1_split,
         )
-        pl.desc_of["gu"] = (gu, q, sf, "w1", "w1_sf")
+        pl.desc_of["gu"] = (
+            gu,
+            None if inline else q,
+            None if inline else sf,
+            "w1",
+            "w1_sf",
+        )
         mid_t = U8 if unit else BF16
         self._add(
             pl,
             gu,
             [
-                _ptr(gs, F32),
+                _arg("gs", F32, 4) if inline else _ptr(gs, F32),
                 _arg("w1_gs", F32),
                 _arg("ids", I32),
                 _ptr(mid, mid_t),
                 _V(lambda c: pl.desc(c, "gu", dummy)),
                 _ptr(mid_sf, U8) if unit else _ptr(gs, BF16),
-                _ptr(dummy, F32),  # (rw_ptr: the down GEMM's)
+                _arg("wts", F32) if inline else _ptr(dummy, F32),
+                _arg("q", U8) if inline else None,
+                _arg("sf", U8, 4) if inline else None,
+                _arg("win", wdt) if inline else None,
+                _arg("out", BF16) if inline and fused else None,
                 I32(routes),
                 I32(E),
             ],
@@ -1102,6 +1118,10 @@ class CuteMoE:
                 _V(lambda c: pl.desc(c, "dn", dummy)),
                 _ptr(dummy, BF16) if unit else _ptr(mid, BF16),
                 _arg("wts", F32) if fused else _ptr(dummy, F32),
+                None,
+                None,
+                None,
+                None,  # gate/up only: q, sf, route weights, output to clear
                 I32(routes),
                 I32(E),
             ],
@@ -2061,7 +2081,7 @@ class CuteMoE:
           FP16 (FlashInfer's PackedPrecomputed pack fields; used as given, no normalization; BF16 / FP16 converted to
           FP32 exactly, a separate ``Plan``). A route whose id is outside
           [0, E) is skipped, as FlashInfer's TRT-LLM routing skips ids outside the rank's experts (e.g. -1 for CUDA
-          graph padding): it adds nothing and its weight is not read; a token without valid routes gets a zero row.
+          graph padding): its routing weight is ignored; a token without valid routes gets a zero row.
           A token's ids must name distinct experts, as a top-k selection does (not checked: repeated ids cause no
           out-of-bounds access, but their result is unspecified)."""
         m = q.shape[0]

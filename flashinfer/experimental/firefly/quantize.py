@@ -1,5 +1,7 @@
-"""``RouteInput``: the direct path's (M <= 4) input copy and routing weights (pre-routed ids and weights). The direct
-path's intermediate is quantized by its GEMMs (``direct.py``)."""
+"""Optional input copy and route weight conversion for the direct path (M <= 4).
+Gate/up handles both when it reads the input directly. The direct GEMMs
+quantize the intermediate (``direct.py``).
+"""
 
 import cutlass
 import cutlass.cute as cute
