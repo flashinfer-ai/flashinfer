@@ -30,6 +30,7 @@ from flashinfer.prims_ts.batched_gemm.config_types import (
     LocalitySideSource,
     LocalitySplit,
 )
+from flashinfer.prims_ts.utils import is_prims_ts_arch_available
 from flashinfer.utils import is_sm100a_supported
 
 
@@ -38,6 +39,11 @@ pytestmark = [
     pytest.mark.skipif(
         torch.cuda.is_available() and not is_sm100a_supported(torch.device("cuda")),
         reason="locality scheduler tests require SM100+",
+    ),
+    pytest.mark.skipif(
+        torch.cuda.is_available()
+        and not is_prims_ts_arch_available(*torch.cuda.get_device_capability()),
+        reason="the installed CuTe DSL cannot natively target this GPU",
     ),
 ]
 

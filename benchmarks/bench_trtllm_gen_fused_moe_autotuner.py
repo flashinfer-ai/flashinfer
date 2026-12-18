@@ -273,14 +273,21 @@ def _localized_partition(
 def _locality_metadata(
     partition: _LocalizedPartition | None, device_sm_count: int
 ) -> dict:
-    counts = partition.sm_counts if partition is not None else None
     return {
         "locality_device_sm_count": device_sm_count,
         "locality_domain_count": partition.domain_count
         if partition is not None
         else None,
-        "locality_domain_sm_counts": list(counts) if counts is not None else None,
-        "locality_remainder_sm_count": (
+    }
+
+
+def _stream_split_metadata(partition: _LocalizedPartition | None) -> dict:
+    """The green-context SM split of the streams execution, which follows
+    ``--locality-sm-split`` rather than the physical domain sizes."""
+    counts = partition.sm_counts if partition is not None else None
+    return {
+        "locality_stream_sm_counts": list(counts) if counts is not None else None,
+        "locality_stream_remainder_sm_count": (
             partition.remainder_sm_count if partition is not None else None
         ),
     }
@@ -2305,13 +2312,20 @@ if __name__ == "__main__":
             if has_localization
             else None
         )
+        stream_partition = (
+            _localized_partition(
+                torch.device("cuda:0"), args.locality_sm_split, "streams"
+            )
+            if has_localization and "streams" in locality_executions
+            else None
+        )
         timing_method = (
             "CUPTI activity tracing of one CUDA-graph replay"
             if cupti_version is not None and int(cupti_version.split(".")[0]) >= 13
             else "CUDA events around 10-call CUDA-graph replays, divided by 10"
         )
         payload = {
-            "schema_version": 1,
+            "schema_version": 2,
             "environment": {
                 "gpu": device_properties.name,
                 "compute_capability": list(torch.cuda.get_device_capability(0)),
@@ -2368,6 +2382,7 @@ if __name__ == "__main__":
                     if has_localization and "streams" in locality_executions
                     else None
                 ),
+                **_stream_split_metadata(stream_partition),
                 "locality_executions": (
                     locality_executions if has_localization else None
                 ),

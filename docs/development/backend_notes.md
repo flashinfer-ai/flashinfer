@@ -452,6 +452,8 @@ Single-kernel routing zeroes both domain-local scheduler counters after its PDL
 grid-dependency wait. FC1 performs the corresponding early-exit PDL wait before
 reading routing metadata or claiming work. FC2 may skip that wait because FC1
 waits before issuing the programmatic trigger that allows FC2 to proceed.
+Because the routing kernel owns that reset, prebuilt `routing_metadata`, which
+skips routing, is rejected with single-kernel resources.
 
 The `DOMAIN` side source reads `%locality_domain_id` and requires CUTLASS DSL
 built with CUDA 13.5 or newer, a CUDA driver reporting

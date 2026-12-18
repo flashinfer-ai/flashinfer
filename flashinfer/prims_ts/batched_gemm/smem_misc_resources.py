@@ -567,6 +567,33 @@ def _st_async_u64x2_to_peer(
 
 
 @dsl_user_op
+def _st_u64x2_local_complete(dst, mbarrier, lo, hi, *, loc=None, ip=None) -> None:
+    """Store a 16-byte record to local SMEM and complete 16 bytes on ``mbarrier``.
+
+    st.async is undefined unless %cluster_nctarank > 1, so singleton clusters
+    publish with a CTA-scoped release instead.
+    """
+    llvm.inline_asm(
+        None,
+        [
+            Int32(dst.toint()).ir_value(loc=loc, ip=ip),
+            Int32(mbarrier.toint()).ir_value(loc=loc, ip=ip),
+            Int64(lo).ir_value(loc=loc, ip=ip),
+            Int64(hi).ir_value(loc=loc, ip=ip),
+        ],
+        "st.shared::cta.v2.u64 [$0], {$2, $3};\n"
+        "fence.acq_rel.cta;\n"
+        "mbarrier.complete_tx.relaxed.cta.shared::cta.b64 [$1], 16;",
+        "r,r,l,l,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
 def _claim_counter(address, *, loc=None, ip=None) -> Int32:
     """Relaxed GPU-scope ``atomicAdd(counter, 1)`` on a global address."""
     return Int32(
@@ -716,10 +743,15 @@ class LocalityBatchedGemmWorkQueue(BatchedGemmWorkQueue):
     def _publish_tile(self, stage_response_ptr, mbarrier_addr, packed) -> None:
         tidx, _, _ = cute.arch.thread_idx()
         lane_idx = tidx % cutlass.Int32(32)
-        cluster_size = cutlass.Int32(
+        cluster_size = (
             self.cfg.preferred_cluster_shape[0] * self.cfg.preferred_cluster_shape[1]
         )
-        if lane_idx < cluster_size:
+        if cutlass.const_expr(cluster_size == 1):
+            if lane_idx == cutlass.Int32(0):
+                _st_u64x2_local_complete(
+                    stage_response_ptr, mbarrier_addr, packed, cutlass.Int64(0)
+                )
+        elif lane_idx < cutlass.Int32(cluster_size):
             _st_async_u64x2_to_peer(
                 stage_response_ptr,
                 mbarrier_addr,

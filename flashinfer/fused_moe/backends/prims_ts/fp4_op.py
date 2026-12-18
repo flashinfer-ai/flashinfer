@@ -29,6 +29,7 @@ from flashinfer.fused_moe.shared.inputs import (
     unpack_trtllm_moe_output,
 )
 from flashinfer.prims_ts.moe.partition import (
+    MoeLocalizedKernelResources,
     MoePartitionHandle,
     PartitionStrategy,
     prepared_block_major_k_bytes,
@@ -305,6 +306,11 @@ def _fp4_moe_setup(
             )
         )
         if routing_metadata is not None:
+            # The routing kernel resets the localized scheduler counters.
+            if isinstance(partition_resources, MoeLocalizedKernelResources):
+                raise ValueError(
+                    "routing_metadata is not supported with MoeLocalizedKernelResources"
+                )
             _check_routing_metadata_args(
                 routing_metadata=routing_metadata,
                 hidden_states=hidden_states,
@@ -834,7 +840,9 @@ def prims_ts_fp4_block_scale_moe_partitioned(
     routing_metadata : Optional[Union[TrtllmMoERoutingMetadataSlot, TrtllmMoERoutingMetadata]]
         Prebuilt routing metadata; see
         :func:`~flashinfer.fused_moe.prims_ts_fp4_block_scale_moe`. Both partitions
-        read the same metadata. Default ``None`` (route inside the call).
+        read the same metadata. Not supported with
+        :class:`~flashinfer.prims_ts.moe.MoeLocalizedKernelResources`, whose
+        counters the routing kernel resets. Default ``None`` (route inside the call).
 
     Returns
     -------
@@ -1273,11 +1281,12 @@ def prims_ts_fp4_block_scale_moe_routing_tile_n(
     )
     # Checked only for presence before the tactic is chosen; nothing launches.
     present = torch.empty(0, device=topk_ids.device)
-    # The partitioned call raises NotImplementedError for these configs.
+    # The partitioned call rejects these configs or their routing_metadata.
     if shards and (
         per_token_scale is not None
         or not is_gated_activation(activation_type)
         or get_compute_capability(topk_ids.device) != (10, 7)
+        or isinstance(partition_resources, MoeLocalizedKernelResources)
     ):
         return None
     runner, moe_inputs, tuning_config, kwargs, ok, _ = _fp4_moe_setup(

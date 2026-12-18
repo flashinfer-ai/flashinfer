@@ -204,6 +204,8 @@ void Runner::run(void* routingLogits, void* routingBias, int32_t numTokens, int3
     routingData.mPtrCtaIdxXyToBatchIdx = ctaIdxXyToBatchIdx;
     routingData.mPtrCtaIdxXyToMnLimit = ctaIdxXyToMnLimit;
     routingData.mPtrNumNonExitingCtas = numNonExitingCtas;
+    routingData.mPtrLocalityCounters[0] = localityCounters0;
+    routingData.mPtrLocalityCounters[1] = localityCounters1;
 
     routingData.mNumTokens = numTokens;
     routingData.mPtrNumActiveTokens = numActiveTokensPtr;

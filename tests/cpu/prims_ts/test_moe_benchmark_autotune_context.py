@@ -201,8 +201,11 @@ def test_single_kernel_benchmark_reports_device_count_without_sm_split(
     assert bench._locality_metadata(partition, 212) == {
         "locality_device_sm_count": 212,
         "locality_domain_count": 2,
-        "locality_domain_sm_counts": None,
-        "locality_remainder_sm_count": None,
+    }
+    # The physical domain sizes are not a stream split; nothing is reported.
+    assert bench._stream_split_metadata(None) == {
+        "locality_stream_sm_counts": None,
+        "locality_stream_remainder_sm_count": None,
     }
 
 
@@ -215,8 +218,10 @@ def test_stream_benchmark_reports_actual_stream_split(bench):
     assert bench._locality_metadata(partition, 212) == {
         "locality_device_sm_count": 212,
         "locality_domain_count": 2,
-        "locality_domain_sm_counts": [100, 104],
-        "locality_remainder_sm_count": 8,
+    }
+    assert bench._stream_split_metadata(partition) == {
+        "locality_stream_sm_counts": [100, 104],
+        "locality_stream_remainder_sm_count": 8,
     }
 
 

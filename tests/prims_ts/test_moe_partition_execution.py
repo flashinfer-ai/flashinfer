@@ -903,6 +903,40 @@ def test_partitioned_execution_matches_unpartitioned(
         torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
 
 
+@pytest.mark.parametrize(
+    "routing_method",
+    (RoutingMethodType.LogitBiasSigmoidRenorm, RoutingMethodType.LogitBiasSigmoid),
+    ids=("logit_bias_sigmoid_renorm", "logit_bias_sigmoid"),
+)
+def test_single_kernel_logit_bias_routing_resets_counters(
+    routing_method: RoutingMethodType,
+) -> None:
+    num_tokens = 7
+    workload = _prepare_workload("bf16", num_tokens)
+    generator = torch.Generator(device=_DEVICE).manual_seed(0)
+    workload.kwargs.update(
+        enable_pdl=True,
+        routing_method_type=routing_method.value,
+        routing_bias=torch.rand(_NUM_EXPERTS, device=_DEVICE, generator=generator),
+    )
+    resources, alloc, keepalive, _ = _single_kernel_partition_setup()
+    assert keepalive
+    partition = workload.partition("tp_n_tp_n", None, alloc=alloc, resources=resources)
+
+    with autotune(False):
+        expected_result = workload.run(partition=None, do_finalize=True)
+        expected = _comparison_output(_result_tensors(expected_result), num_tokens)
+        expected = expected.clone()
+        # Exhausted counters make FC1/FC2 skip every tile unless routing resets them.
+        for counter_buffer in resources.counters:
+            counter_buffer.fill_(0x7FFFFFFF)
+        actual_result = workload.run(partition=partition, do_finalize=True)
+        actual = _comparison_output(_result_tensors(actual_result), num_tokens)
+    torch.cuda.synchronize()
+
+    assert torch.equal(actual, expected)
+
+
 def test_single_kernel_forced_steal_matches_unpartitioned(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
