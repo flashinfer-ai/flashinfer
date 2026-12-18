@@ -33,12 +33,16 @@ from .epilogue_fp8_common import (
     clamp_and_swiglu_sm90,
     consume_initial_pingpong_work,
     consume_next_pingpong_work,
+    lds_stg_128b,
+    opaque_copy_b32,
     pack_f32x2_to_bf16x2,
     stg_128b_bf16x8,
     stg_128b_bf16x8_at,
     stg_fc1_block_scale_row,
+    stmatrix_x4_trans_b16,
     tma_store_fc1_output,
     tma_store_fc2_output,
+    transpose_token_group_bf16x8,
 )
 
 from ..common.megamoe_constants import Log2E
@@ -111,6 +115,7 @@ class Fp8GluEpilogue:
         inline_legacy_h=False,
         inline_h_beta=1.0,
         inline_h_live_rows=0,
+        dual_swapab_widths: Tuple[int, ...] = (),
     ) -> None:
         if fc2_activation_scale_k not in (64, 128):
             raise ValueError("fc2_activation_scale_k must be 64 or 128")
@@ -118,6 +123,7 @@ class Fp8GluEpilogue:
         self.inline_legacy_h = inline_legacy_h
         self.inline_h_beta = inline_h_beta
         self.inline_h_live_rows = inline_h_live_rows
+        self._dual_swapab_widths = tuple(int(w) for w in dual_swapab_widths)
         self.fc1_output_dtype = fc1_output_dtype
         self.fc1_output_layout = fc1_output_layout
         self.acc_dtype = acc_dtype
@@ -588,11 +594,25 @@ class Fp8GluEpilogue:
                         g_c, o0, o1, o2, o3, token_tile_base + token_row, col,
                     )
 
+    def set_dual_swapab_widths(self, widths: Tuple[int, ...]) -> None:
+        self._dual_swapab_widths = tuple(int(w) for w in widths)
+
     @property
     def fc1_amax_smem_layout(self) -> cute.Layout:
         """Per-row amax exchange between the two epilogue warpgroups of a
-        two-WG h scale block: [WG, M64 fragment, token row]."""
+        two-WG h scale block: [WG, M64 fragment, token row] (or widened to
+        [2, 4, max_w] when dual-orientation W=32/48 is enabled)."""
         if self.fp8_scale_mode == "blockwise" and self._fc1_scale_block_wgs == 2:
+            if 48 in self._dual_swapab_widths:
+                return cute.make_layout(
+                    (2, EpiWarpCount, 48),
+                    stride=(EpiWarpCount * 48, 48, 1),
+                )
+            if 32 in self._dual_swapab_widths:
+                return cute.make_layout(
+                    (2, EpiWarpCount, 32),
+                    stride=(EpiWarpCount * 32, 32, 1),
+                )
             return cute.make_layout(
                 (2, self._m64_fragment_count, 64),
                 stride=(self._m64_fragment_count * 64, 64, 1),
@@ -889,18 +909,32 @@ class Fp8GluEpilogue:
             row0_absmax = self._quad_reduce_max(row0_absmax)
             row1_absmax = self._quad_reduce_max(row1_absmax)
             if cutlass.const_expr(self._fc1_scale_block_wgs == 2):
+                dense_amax = (
+                    cute.make_tensor(
+                        smem_fc1_amax.iterator,
+                        cute.make_layout(
+                            (2, self._m64_fragment_count, 64),
+                            stride=(self._m64_fragment_count * 64, 64, 1),
+                        ),
+                    )
+                    if cutlass.const_expr(
+                        32 in self._dual_swapab_widths
+                        or 48 in self._dual_swapab_widths
+                    )
+                    else smem_fc1_amax
+                )
                 # The block spans both warpgroups' 64-channel halves: publish
                 # this half's per-row amax, meet the other WG, fold its value.
                 # Rows are disjoint per quad, so lane 0 of each quad writes.
                 if lane_mod == cutlass.Int32(0):
-                    smem_fc1_amax[n_half, m_sub, token_row0] = row0_absmax
-                    smem_fc1_amax[n_half, m_sub, token_row1] = row1_absmax
+                    dense_amax[n_half, m_sub, token_row0] = row0_absmax
+                    dense_amax[n_half, m_sub, token_row1] = row1_absmax
                 amax_bar.arrive_and_wait()
                 row0_absmax = fmax(
-                    row0_absmax, smem_fc1_amax[1 - n_half, m_sub, token_row0]
+                    row0_absmax, dense_amax[1 - n_half, m_sub, token_row0]
                 )
                 row1_absmax = fmax(
-                    row1_absmax, smem_fc1_amax[1 - n_half, m_sub, token_row1]
+                    row1_absmax, dense_amax[1 - n_half, m_sub, token_row1]
                 )
             row0_scale = fmax(
                 row0_absmax * self.fp8_output_rcp_limit, scale_epsilon
@@ -1447,6 +1481,542 @@ class Fp8GluEpilogue:
         if _iket_active:
             iket.range_pop()  # nswap_fc2_epi_m64n128
 
+
+    @cute.jit
+    def _run_fc1_epilogue_dual_swapab(
+        self,
+        width: cutlass.Constexpr,
+        work_tile_info,
+        accumulators: cute.Tensor,
+        accum_temp: cute.Tensor,
+        n_half: cutlass.Constexpr,
+        smem_fc1_output_buffer: cute.Tensor,
+        smem_fc1_amax: cute.Tensor,
+        sched_ext,
+        gmem_fc1_output_sf: cute.Tensor,
+        gmem_topk_scores: cute.Tensor,
+        local_warp_idx: int,
+        tidx,
+        store_stage_idx,
+    ) -> None:
+        """Blockwise Swap-AB narrow FC1 epilogue inside Native (64, 256, 128)."""
+        valid_tokens = work_tile_info.valid_tokens_in_cta_tile
+        if valid_tokens > cutlass.Int32(0):
+            real_topk_scores, _ = sched_ext.get_gmem_tensor(
+                "topk", gmem_topk_scores, work_tile_info,
+            )
+            token_group_count = width // 8
+            accum_regs_per_m64 = width // 2
+            folded_values_per_m64 = 2 * token_group_count
+            value_layout = cute.make_layout(2 * folded_values_per_m64)
+            scale_layout = cute.make_layout(2 * token_group_count)
+
+            narrow_acc = cute.make_tensor(
+                accumulators.iterator, cute.make_layout(width)
+            )
+            # Alias dead accum_temp registers for SwiGLU values + reciprocal scales.
+            r_swiglu = cute.make_tensor(accum_temp.iterator, value_layout)
+            r_scale = cute.make_tensor(
+                accum_temp.iterator + cute.size(value_layout), scale_layout
+            )
+
+            thread_in_warp = tidx % WarpThreadCount
+            lane_group = thread_in_warp // 4
+            lane_mod = thread_in_warp % 4
+            token_tile_base = work_tile_info.tile_m_idx * cutlass.Int32(
+                self._cta_tile_m
+            )
+            global_token_base = (
+                work_tile_info.cumulative_data_physical_row + token_tile_base
+            )
+            scale_col_idx = (
+                (
+                    work_tile_info.tile_n_idx
+                    * cutlass.Int32(self._fc1_store_n_splits)
+                    + cutlass.Int32(n_half)
+                )
+                * cutlass.Int32(Fc1EpilogueStoreTileN)
+                // cutlass.Int32(self.fc2_activation_scale_k)
+            )
+            scale_epsilon = Float32(1.0e-30)
+            dual_amax = cute.make_tensor(
+                smem_fc1_amax.iterator,
+                cute.make_layout(
+                    (2, EpiWarpCount, width),
+                    stride=(EpiWarpCount * width, width, 1),
+                ),
+            )
+            amax_bar = pipeline.NamedBarrier(
+                barrier_id=self._fc1_amax_sync_bar_id,
+                num_threads=2 * EpiWarpCount * WarpThreadCount,
+            )
+
+            # (1) SwiGLU + topk score + per-warp amax publish (skip padding groups).
+            for g in cutlass.range_constexpr(token_group_count):
+                run_group = cutlass.Boolean(True)
+                if cutlass.const_expr(g > 0):
+                    run_group = cutlass.Int32(g * 8) < valid_tokens
+                if run_group:
+                    token0 = cutlass.Int32(g * 8) + lane_mod * cutlass.Int32(2)
+                    token1 = token0 + cutlass.Int32(1)
+                    r_gate = cute.make_rmem_tensor((4,), self.acc_dtype)
+                    r_up = cute.make_rmem_tensor((4,), self.acc_dtype)
+                    for m_sub in cutlass.range_constexpr(2):
+                        src = m_sub * accum_regs_per_m64 + g * 4
+                        dst = m_sub * 2
+                        r_gate[dst + 0] = narrow_acc[src + 0]
+                        r_gate[dst + 1] = narrow_acc[src + 1]
+                        r_up[dst + 0] = narrow_acc[src + 2]
+                        r_up[dst + 1] = narrow_acc[src + 3]
+                    r_out = cute.make_rmem_tensor((4,), self.acc_dtype)
+                    clamp_and_swiglu_sm90(
+                        r_out, r_up, r_gate, self.glu_clamp, Float32(1.0)
+                    )
+                    if cutlass.const_expr(self._apply_topk_in_fc1):
+                        s0 = Float32(real_topk_scores[token_tile_base + token0])
+                        s1 = Float32(real_topk_scores[token_tile_base + token1])
+                        r_out[0] = r_out[0] * s0
+                        r_out[1] = r_out[1] * s1
+                        r_out[2] = r_out[2] * s0
+                        r_out[3] = r_out[3] * s1
+                    idx0 = g * 2
+                    idx1 = idx0 + 1
+                    r_swiglu[idx0] = r_out[0]
+                    r_swiglu[idx1] = r_out[1]
+                    r_swiglu[folded_values_per_m64 + idx0] = r_out[2]
+                    r_swiglu[folded_values_per_m64 + idx1] = r_out[3]
+
+                    t0_max = fmax(
+                        fmax(r_out[0], -r_out[0]), fmax(r_out[2], -r_out[2])
+                    )
+                    t1_max = fmax(
+                        fmax(r_out[1], -r_out[1]), fmax(r_out[3], -r_out[3])
+                    )
+                    for delta in (4, 8, 16):
+                        t0_max = fmax(
+                            t0_max, cute.arch.shuffle_sync_bfly(t0_max, offset=delta)
+                        )
+                        t1_max = fmax(
+                            t1_max, cute.arch.shuffle_sync_bfly(t1_max, offset=delta)
+                        )
+                    if lane_group == cutlass.Int32(0):
+                        dual_amax[n_half, local_warp_idx, token0] = t0_max
+                        dual_amax[n_half, local_warp_idx, token1] = t1_max
+
+            amax_bar.arrive_and_wait()
+
+            # (2) Warp-cooperative scale reduction across 2 WGs x 4 warps (<= 8 groups).
+            my_rscale0 = Float32(0.0)
+            my_rscale1 = Float32(0.0)
+            my_active = (lane_group < cutlass.Int32(token_group_count)) & (
+                (lane_group == cutlass.Int32(0))
+                | (lane_group * cutlass.Int32(8) < valid_tokens)
+            )
+            if my_active:
+                tok0 = lane_group * cutlass.Int32(8) + lane_mod * cutlass.Int32(2)
+                tok1 = tok0 + cutlass.Int32(1)
+                t0_max = fmax(
+                    fmax(dual_amax[0, 0, tok0], dual_amax[0, 1, tok0]),
+                    fmax(dual_amax[0, 2, tok0], dual_amax[0, 3, tok0]),
+                )
+                t1_max = fmax(
+                    fmax(dual_amax[0, 0, tok1], dual_amax[0, 1, tok1]),
+                    fmax(dual_amax[0, 2, tok1], dual_amax[0, 3, tok1]),
+                )
+                t0_max = fmax(
+                    t0_max,
+                    fmax(
+                        fmax(dual_amax[1, 0, tok0], dual_amax[1, 1, tok0]),
+                        fmax(dual_amax[1, 2, tok0], dual_amax[1, 3, tok0]),
+                    ),
+                )
+                t1_max = fmax(
+                    t1_max,
+                    fmax(
+                        fmax(dual_amax[1, 0, tok1], dual_amax[1, 1, tok1]),
+                        fmax(dual_amax[1, 2, tok1], dual_amax[1, 3, tok1]),
+                    ),
+                )
+                scale0 = fmax(t0_max * self.fp8_output_rcp_limit, scale_epsilon)
+                scale1 = fmax(t1_max * self.fp8_output_rcp_limit, scale_epsilon)
+                my_rscale0 = Float32(1.0) / scale0
+                my_rscale1 = Float32(1.0) / scale1
+                if cutlass.const_expr(n_half == 0):
+                    if local_warp_idx == cutlass.Int32(0):
+                        if tok0 < valid_tokens:
+                            stg_fc1_block_scale_row(
+                                gmem_fc1_output_sf,
+                                scale_col_idx,
+                                global_token_base + tok0,
+                                scale0,
+                            )
+                        if tok1 < valid_tokens:
+                            stg_fc1_block_scale_row(
+                                gmem_fc1_output_sf,
+                                scale_col_idx,
+                                global_token_base + tok1,
+                                scale1,
+                            )
+
+            for g in cutlass.range_constexpr(token_group_count):
+                src_lane = cutlass.Int32(g * 4) + lane_mod
+                r_scale[g * 2 + 0] = cute.arch.shuffle_sync(my_rscale0, src_lane)
+                r_scale[g * 2 + 1] = cute.arch.shuffle_sync(my_rscale1, src_lane)
+
+            # (3) Quantize and store FP8 directly into Native sC_stage (64, 64).
+            sC_stage = cute.slice_(
+                smem_fc1_output_buffer, (None, None, store_stage_idx)
+            )
+            col0 = cutlass.Int32(local_warp_idx * 8) + lane_group
+            col1 = cutlass.Int32(32) + col0
+            for g in cutlass.range_constexpr(token_group_count):
+                run_group = cutlass.Boolean(True)
+                if cutlass.const_expr(g > 0):
+                    run_group = cutlass.Int32(g * 8) < valid_tokens
+                if run_group:
+                    token0 = cutlass.Int32(g * 8) + lane_mod * cutlass.Int32(2)
+                    token1 = token0 + cutlass.Int32(1)
+                    rcp0 = r_scale[g * 2 + 0]
+                    rcp1 = r_scale[g * 2 + 1]
+                    r_quant = cute.make_rmem_tensor((4,), self.acc_dtype)
+                    r_quant[0] = r_swiglu[g * 2 + 0] * rcp0
+                    r_quant[1] = r_swiglu[g * 2 + 1] * rcp1
+                    r_quant[2] = r_swiglu[folded_values_per_m64 + g * 2 + 0] * rcp0
+                    r_quant[3] = r_swiglu[folded_values_per_m64 + g * 2 + 1] * rcp1
+                    r_fp8 = cute.make_rmem_tensor((4,), self.fc1_output_dtype)
+                    r_fp8.store(r_quant.load().to(self.fc1_output_dtype))
+                    sC_stage[token0, col0] = r_fp8[0]
+                    sC_stage[token1, col0] = r_fp8[1]
+                    sC_stage[token0, col1] = r_fp8[2]
+                    sC_stage[token1, col1] = r_fp8[3]
+
+    @cute.jit
+    def _run_fc2_epilogue_dual_swapab(
+        self,
+        width: cutlass.Constexpr,
+        work_tile_info,
+        accumulators: cute.Tensor,
+        n_half: cutlass.Constexpr,
+        sched_ext,
+        gmem_fc2_output: cute.Tensor,
+        smem_fc1_output_buffer: cute.Tensor,
+        valid_hidden,
+        local_warp_idx: int,
+        tidx,
+        store_group_idx,
+        token_comm_args=None,
+    ) -> None:
+        """Swap-AB narrow FC2 epilogue inside Native (64, 256, 128)."""
+        valid_tokens = work_tile_info.valid_tokens_in_cta_tile
+        if valid_tokens > cutlass.Int32(0):
+            token_group_count = width // 8
+            accum_regs_per_m64 = width // 2
+            narrow_acc = cute.make_tensor(
+                accumulators.iterator, cute.make_layout(width)
+            )
+            lane = tidx % WarpThreadCount
+            lane_group = lane // 4
+            lane_mod = lane % 4
+            hidden_base = (
+                work_tile_info.tile_n_idx * cutlass.Int32(self._cta_tile_n)
+                + cutlass.Int32(n_half * 128)
+            )
+            token_tile_base = work_tile_info.tile_m_idx * cutlass.Int32(
+                self._cta_tile_m
+            )
+            pool_token_base = (
+                work_tile_info.cumulative_data_physical_row + token_tile_base
+            )
+            use_mega_dest = cutlass.const_expr(
+                token_comm_args is not None
+                and (
+                    not self._token_back_by_dispatch
+                    or getattr(token_comm_args, "rank_row_addresses", None)
+                    is not None
+                )
+            )
+
+            if cutlass.const_expr(use_mega_dest):
+                # Reuse this WG's 4096 B sC stage (2048 B needed per 8-token pass)
+                # with stmatrix.x4.trans + 128B coalesced NVLink/L2 writes.
+                stage_addr = opaque_copy_b32(
+                    cutlass.Int32(
+                        smem_fc1_output_buffer.iterator.toint()
+                        + store_group_idx
+                        * self._store_buffer_stages
+                        * self.bytes_per_stage
+                    )
+                )
+                row_bar = pipeline.NamedBarrier(
+                    barrier_id=self._fc1_store_sync_bar_id + store_group_idx,
+                    num_threads=EpiWarpCount * WarpThreadCount,
+                )
+                if cutlass.const_expr(self._fc1_store_pipeline_stages > 1):
+                    if local_warp_idx == cutlass.Int32(0):
+                        cute.arch.cp_async_bulk_wait_group(0, read=True)
+                    row_bar.arrive_and_wait()
+                ld_row = cutlass.Int32(local_warp_idx * 2) + (
+                    lane >> cutlass.Int32(4)
+                )
+                ld_chunk = lane & cutlass.Int32(15)
+                hidden = hidden_base + ld_chunk * cutlass.Int32(8)
+                lane_lo3 = lane & cutlass.Int32(7)
+                st_chunk = (
+                    (lane >> cutlass.Int32(4)) * cutlass.Int32(8)
+                    + cutlass.Int32(local_warp_idx * 2)
+                    + ((lane >> cutlass.Int32(3)) & cutlass.Int32(1))
+                )
+                st_addr = (
+                    stage_addr
+                    + lane_lo3 * cutlass.Int32(256)
+                    + (
+                        (st_chunk & cutlass.Int32(8))
+                        | ((st_chunk ^ lane_lo3) & cutlass.Int32(7))
+                    )
+                    * cutlass.Int32(16)
+                )
+                ld_addr = (
+                    stage_addr
+                    + ld_row * cutlass.Int32(256)
+                    + (
+                        (ld_chunk & cutlass.Int32(8))
+                        | ((ld_chunk ^ ld_row) & cutlass.Int32(7))
+                    )
+                    * cutlass.Int32(16)
+                )
+                leader_lane = (lane >> cutlass.Int32(4)) << cutlass.Int32(4)
+                for g in cutlass.range_constexpr(token_group_count):
+                    run_group = cutlass.Boolean(True)
+                    if cutlass.const_expr(g > 0):
+                        run_group = cutlass.Int32(g * 8) < valid_tokens
+                    if run_group:
+                        token = cutlass.Int32(g * 8) + ld_row
+                        row_lo = cutlass.Uint32(0)
+                        row_hi = cutlass.Uint32(0)
+                        if token < valid_tokens and ld_chunk == cutlass.Int32(0):
+                            metadata_u32 = cute.recast_tensor(
+                                token_comm_args.token_src_metadata, cutlass.Uint32,
+                            )
+                            fc2_output_dest = Fc2OutputDest(
+                                tensor=token_comm_args.combine_output,
+                                metadata=metadata_u32,
+                                peer_rank_ptr_mapper=token_comm_args.peer_rank_ptr_mapper,
+                                reduce_topk_in_kernel=False,
+                                row_addresses=getattr(
+                                    token_comm_args, "rank_row_addresses", None
+                                ),
+                            )
+                            dest_row = fc2_output_dest.resolve_token_row(
+                                pool_token_base + token
+                            )
+                            row_base_i64 = dest_row.iterator.toint()
+                            row_lo = cutlass.Uint32(
+                                row_base_i64 & cutlass.Int64(0xFFFFFFFF)
+                            )
+                            row_hi = cutlass.Uint32(
+                                (row_base_i64 >> cutlass.Int64(32))
+                                & cutlass.Int64(0xFFFFFFFF)
+                            )
+                        words = cute.make_rmem_tensor(4, cutlass.Uint32)
+                        for m_sub in cutlass.range_constexpr(2):
+                            accum_base = m_sub * accum_regs_per_m64 + g * 4
+                            r_fp32 = cute.make_rmem_tensor(4, self.acc_dtype)
+                            for i in cutlass.range_constexpr(4):
+                                r_fp32[i] = narrow_acc[accum_base + i]
+                            r_bf16 = cute.make_rmem_tensor(4, cutlass.BFloat16)
+                            r_bf16.store(r_fp32.load().to(cutlass.BFloat16))
+                            r_u32 = cute.recast_tensor(r_bf16, cutlass.Uint32)
+                            words[2 * m_sub] = r_u32[0]
+                            words[2 * m_sub + 1] = r_u32[1]
+                        stmatrix_x4_trans_b16(
+                            st_addr,
+                            cutlass.Uint32(words[0]),
+                            cutlass.Uint32(words[1]),
+                            cutlass.Uint32(words[2]),
+                            cutlass.Uint32(words[3]),
+                        )
+                        row_bar.arrive_and_wait()
+                        row_lo = cute.arch.shuffle_sync(row_lo, leader_lane)
+                        row_hi = cute.arch.shuffle_sync(row_hi, leader_lane)
+                        dest_addr = (
+                            ((cutlass.Int64(row_hi) << cutlass.Int64(32))
+                             | (cutlass.Int64(row_lo) & cutlass.Int64(0xFFFFFFFF)))
+                            + cutlass.Int64(hidden) * cutlass.Int64(2)
+                        )
+                        if token < valid_tokens:
+                            if hidden + cutlass.Int32(7) < valid_hidden:
+                                lds_stg_128b(ld_addr, dest_addr)
+                        if cutlass.const_expr(g + 1 < token_group_count):
+                            row_bar.arrive_and_wait()
+            else:
+                real_fc2_output, _ = sched_ext.get_gmem_tensor(
+                    "d", gmem_fc2_output, work_tile_info,
+                )
+                g_out = cute.slice_(real_fc2_output, (None, None, 0))
+                lg_b2 = (lane_group >> cutlass.Int32(2)) & cutlass.Int32(1)
+                lg_b1 = (lane_group >> cutlass.Int32(1)) & cutlass.Int32(1)
+                lg_b0 = lane_group & cutlass.Int32(1)
+                hidden = (
+                    hidden_base
+                    + lg_b2 * cutlass.Int32(64)
+                    + cutlass.Int32(local_warp_idx * 16)
+                    + lg_b0 * cutlass.Int32(8)
+                )
+                for g in cutlass.range_constexpr(token_group_count):
+                    run_group = cutlass.Boolean(True)
+                    if cutlass.const_expr(g > 0):
+                        run_group = cutlass.Int32(g * 8) < valid_tokens
+                    if run_group:
+                        token0 = cutlass.Int32(g * 8) + lane_mod * cutlass.Int32(2)
+                        r_fp32 = cute.make_rmem_tensor(8, self.acc_dtype)
+                        for m_sub in cutlass.range_constexpr(2):
+                            accum_base = m_sub * accum_regs_per_m64 + g * 4
+                            for token_sel in cutlass.range_constexpr(2):
+                                v_idx = 2 * m_sub + token_sel
+                                r_fp32[2 * v_idx] = narrow_acc[
+                                    accum_base + token_sel
+                                ]
+                                r_fp32[2 * v_idx + 1] = narrow_acc[
+                                    accum_base + 2 + token_sel
+                                ]
+                        r_pack = cute.make_rmem_tensor(8, cutlass.BFloat16)
+                        r_pack.store(r_fp32.load().to(cutlass.BFloat16))
+                        o0, o1, o2, o3 = transpose_token_group_bf16x8(
+                            r_pack, lane_group
+                        )
+                        token = token0 + lg_b1
+                        if token < valid_tokens and hidden < valid_hidden:
+                            stg_128b_bf16x8(
+                                g_out, o0, o1, o2, o3, token_tile_base + token, hidden,
+                            )
+
+    @cute.jit
+    def _run_fc1_dual_swapab_half(
+        self,
+        width: cutlass.Constexpr,
+        work_tile_info,
+        local_warp_idx: int,
+        sA,
+        sB,
+        accumulators,
+        accum_temp,
+        n_half: cutlass.Constexpr,
+        ab_pipeline,
+        weight_sf_pipeline,
+        ab_consumer_state,
+        smem_activation_sf,
+        smem_weight_sf,
+        k_tile_cnt_fc1,
+        k_tile_cnt_fc2,
+        _iket_active,
+        tidx,
+        smem_fc1_output_buffer,
+        smem_fc1_amax,
+        sched_ext,
+        gmem_fc1_output_sf,
+        gmem_topk_scores,
+        store_stage_idx,
+        run_dual_swapab_wgmma_task_tile,
+    ):
+        ab_consumer_state = run_dual_swapab_wgmma_task_tile(
+            width=width,
+            work_tile_info=work_tile_info,
+            local_warp_idx=local_warp_idx,
+            sA=sA,
+            sB=sB,
+            accumulators=accumulators,
+            accum_temp=accum_temp,
+            n_half=n_half,
+            ab_pipeline=ab_pipeline,
+            weight_sf_pipeline=weight_sf_pipeline,
+            ab_consumer_state=ab_consumer_state,
+            smem_activation_sf=smem_activation_sf,
+            smem_weight_sf=smem_weight_sf,
+            k_tile_cnt_fc1=k_tile_cnt_fc1,
+            k_tile_cnt_fc2=k_tile_cnt_fc2,
+            _iket_active=_iket_active,
+            tidx=tidx,
+        )
+        self._run_fc1_epilogue_dual_swapab(
+            width=width,
+            work_tile_info=work_tile_info,
+            accumulators=accumulators,
+            accum_temp=accum_temp,
+            n_half=n_half,
+            smem_fc1_output_buffer=smem_fc1_output_buffer,
+            smem_fc1_amax=smem_fc1_amax,
+            sched_ext=sched_ext,
+            gmem_fc1_output_sf=gmem_fc1_output_sf,
+            gmem_topk_scores=gmem_topk_scores,
+            local_warp_idx=local_warp_idx,
+            tidx=tidx,
+            store_stage_idx=store_stage_idx,
+        )
+        return ab_consumer_state
+
+    @cute.jit
+    def _run_fc2_dual_swapab_half(
+        self,
+        width: cutlass.Constexpr,
+        work_tile_info,
+        local_warp_idx: int,
+        sA,
+        sB,
+        accumulators,
+        accum_temp,
+        n_half: cutlass.Constexpr,
+        ab_pipeline,
+        weight_sf_pipeline,
+        ab_consumer_state,
+        smem_activation_sf,
+        smem_weight_sf,
+        k_tile_cnt_fc1,
+        k_tile_cnt_fc2,
+        _iket_active,
+        tidx,
+        sched_ext,
+        gmem_fc2_output,
+        smem_fc1_output_buffer,
+        valid_hidden,
+        store_group_idx,
+        token_comm_args,
+        run_dual_swapab_wgmma_task_tile,
+    ):
+        ab_consumer_state = run_dual_swapab_wgmma_task_tile(
+            width=width,
+            work_tile_info=work_tile_info,
+            local_warp_idx=local_warp_idx,
+            sA=sA,
+            sB=sB,
+            accumulators=accumulators,
+            accum_temp=accum_temp,
+            n_half=n_half,
+            ab_pipeline=ab_pipeline,
+            weight_sf_pipeline=weight_sf_pipeline,
+            ab_consumer_state=ab_consumer_state,
+            smem_activation_sf=smem_activation_sf,
+            smem_weight_sf=smem_weight_sf,
+            k_tile_cnt_fc1=k_tile_cnt_fc1,
+            k_tile_cnt_fc2=k_tile_cnt_fc2,
+            _iket_active=_iket_active,
+            tidx=tidx,
+        )
+        self._run_fc2_epilogue_dual_swapab(
+            width=width,
+            work_tile_info=work_tile_info,
+            accumulators=accumulators,
+            n_half=n_half,
+            sched_ext=sched_ext,
+            gmem_fc2_output=gmem_fc2_output,
+            smem_fc1_output_buffer=smem_fc1_output_buffer,
+            valid_hidden=valid_hidden,
+            local_warp_idx=local_warp_idx,
+            tidx=tidx,
+            store_group_idx=store_group_idx,
+            token_comm_args=token_comm_args,
+        )
+        return ab_consumer_state
+
     @cute.jit
     def _run_fc1_half_tile(
         self,
@@ -1484,66 +2054,189 @@ class Fp8GluEpilogue:
         epi_wg_order_barrier,
         epi_wg_order_state,
         gmem_fc1_c,
+        sA=None,
+        sB=None,
+        run_dual_swapab_wgmma_task_tile=None,
     ):
-        if cutlass.const_expr(self._pingpong_order):
-            if _iket_active:
-                iket.range_push("pp_nswap_fc1_math_wait")
-            math_wg_order_barrier.wait(math_wg_order_state)
-            if _iket_active:
-                iket.range_pop()
-                iket.range_push("pp_nswap_fc1_wgmma")
-        ab_consumer_state = run_wgmma_task_tile(
-            work_tile_info=work_tile_info,
-            local_warp_idx=local_warp_idx,
-            tiled_mma=tiled_mma,
-            tCrA=tCrA,
-            tCrB=tCrB,
-            accumulators=accumulators,
-            accum_temp=accum_temp,
-            n_half=n_half,
-            ab_pipeline=ab_pipeline,
-            weight_sf_pipeline=weight_sf_pipeline,
-            ab_consumer_state=ab_consumer_state,
-            smem_activation_sf=smem_activation_sf,
-            smem_weight_sf=smem_weight_sf,
-            k_tile_cnt_fc1=k_tile_cnt_fc1,
-            k_tile_cnt_fc2=k_tile_cnt_fc2,
-            _iket_active=_iket_active,
-            tidx=tidx,
-        )
-        if cutlass.const_expr(self._pingpong_order):
-            if _iket_active:
-                iket.range_pop()
-                iket.range_push("pp_nswap_fc1_math_handoff")
-            math_wg_order_state = math_wg_order_barrier.arrive(
-                math_wg_order_state
+        if cutlass.const_expr(
+            len(self._dual_swapab_widths) > 0
+            and run_dual_swapab_wgmma_task_tile is not None
+        ):
+            w_max = self._dual_swapab_widths[-1]
+            # Place the full M=64 hot path first so dense prefill falls straight
+            # through without branching over the narrow-N code blocks.
+            if work_tile_info.valid_tokens_in_cta_tile > cutlass.Int32(w_max):
+                ab_consumer_state = run_wgmma_task_tile(
+                    work_tile_info=work_tile_info,
+                    local_warp_idx=local_warp_idx,
+                    tiled_mma=tiled_mma,
+                    tCrA=tCrA,
+                    tCrB=tCrB,
+                    accumulators=accumulators,
+                    accum_temp=accum_temp,
+                    n_half=n_half,
+                    ab_pipeline=ab_pipeline,
+                    weight_sf_pipeline=weight_sf_pipeline,
+                    ab_consumer_state=ab_consumer_state,
+                    smem_activation_sf=smem_activation_sf,
+                    smem_weight_sf=smem_weight_sf,
+                    k_tile_cnt_fc1=k_tile_cnt_fc1,
+                    k_tile_cnt_fc2=k_tile_cnt_fc2,
+                    _iket_active=_iket_active,
+                    tidx=tidx,
+                )
+                self._run_fc1_epilogue(
+                    work_tile_info=work_tile_info,
+                    accumulators=accumulators,
+                    n_half=n_half,
+                    smem_fc1_output_buffer=smem_fc1_output_buffer,
+                    smem_fc1_amax=smem_fc1_amax,
+                    tma_atom_fc1_output=tma_atom_fc1_output,
+                    sched_ext=sched_ext,
+                    gmem_fc1_output=gmem_fc1_output,
+                    gmem_fc1_output_sf=gmem_fc1_output_sf,
+                    gmem_topk_scores=gmem_topk_scores,
+                    local_warp_idx=local_warp_idx,
+                    tidx=tidx,
+                    _iket_active=_iket_active,
+                    fc1_act_weight_dequant_scale=fc1_act_weight_dequant_scale,
+                    fc2_act_dequant_scale=fc2_act_dequant_scale,
+                    norm_const=norm_const,
+                    store_stage_idx=store_stage_idx,
+                    gmem_fc1_c=gmem_fc1_c,
+                )
+            else:
+                if cutlass.const_expr(len(self._dual_swapab_widths) == 3):
+                    w0, w1, w2 = self._dual_swapab_widths
+                    if work_tile_info.valid_tokens_in_cta_tile <= cutlass.Int32(w0):
+                        ab_consumer_state = self._run_fc1_dual_swapab_half(
+                            w0, work_tile_info, local_warp_idx, sA, sB,
+                            accumulators, accum_temp, n_half, ab_pipeline,
+                            weight_sf_pipeline, ab_consumer_state,
+                            smem_activation_sf, smem_weight_sf, k_tile_cnt_fc1,
+                            k_tile_cnt_fc2, _iket_active, tidx,
+                            smem_fc1_output_buffer, smem_fc1_amax, sched_ext,
+                            gmem_fc1_output_sf, gmem_topk_scores,
+                            store_stage_idx, run_dual_swapab_wgmma_task_tile,
+                        )
+                    elif work_tile_info.valid_tokens_in_cta_tile <= cutlass.Int32(w1):
+                        ab_consumer_state = self._run_fc1_dual_swapab_half(
+                            w1, work_tile_info, local_warp_idx, sA, sB,
+                            accumulators, accum_temp, n_half, ab_pipeline,
+                            weight_sf_pipeline, ab_consumer_state,
+                            smem_activation_sf, smem_weight_sf, k_tile_cnt_fc1,
+                            k_tile_cnt_fc2, _iket_active, tidx,
+                            smem_fc1_output_buffer, smem_fc1_amax, sched_ext,
+                            gmem_fc1_output_sf, gmem_topk_scores,
+                            store_stage_idx, run_dual_swapab_wgmma_task_tile,
+                        )
+                    else:
+                        ab_consumer_state = self._run_fc1_dual_swapab_half(
+                            w2, work_tile_info, local_warp_idx, sA, sB,
+                            accumulators, accum_temp, n_half, ab_pipeline,
+                            weight_sf_pipeline, ab_consumer_state,
+                            smem_activation_sf, smem_weight_sf, k_tile_cnt_fc1,
+                            k_tile_cnt_fc2, _iket_active, tidx,
+                            smem_fc1_output_buffer, smem_fc1_amax, sched_ext,
+                            gmem_fc1_output_sf, gmem_topk_scores,
+                            store_stage_idx, run_dual_swapab_wgmma_task_tile,
+                        )
+                elif cutlass.const_expr(len(self._dual_swapab_widths) == 2):
+                    w0, w1 = self._dual_swapab_widths
+                    if work_tile_info.valid_tokens_in_cta_tile <= cutlass.Int32(w0):
+                        ab_consumer_state = self._run_fc1_dual_swapab_half(
+                            w0, work_tile_info, local_warp_idx, sA, sB,
+                            accumulators, accum_temp, n_half, ab_pipeline,
+                            weight_sf_pipeline, ab_consumer_state,
+                            smem_activation_sf, smem_weight_sf, k_tile_cnt_fc1,
+                            k_tile_cnt_fc2, _iket_active, tidx,
+                            smem_fc1_output_buffer, smem_fc1_amax, sched_ext,
+                            gmem_fc1_output_sf, gmem_topk_scores,
+                            store_stage_idx, run_dual_swapab_wgmma_task_tile,
+                        )
+                    else:
+                        ab_consumer_state = self._run_fc1_dual_swapab_half(
+                            w1, work_tile_info, local_warp_idx, sA, sB,
+                            accumulators, accum_temp, n_half, ab_pipeline,
+                            weight_sf_pipeline, ab_consumer_state,
+                            smem_activation_sf, smem_weight_sf, k_tile_cnt_fc1,
+                            k_tile_cnt_fc2, _iket_active, tidx,
+                            smem_fc1_output_buffer, smem_fc1_amax, sched_ext,
+                            gmem_fc1_output_sf, gmem_topk_scores,
+                            store_stage_idx, run_dual_swapab_wgmma_task_tile,
+                        )
+                else:
+                    w0 = self._dual_swapab_widths[0]
+                    ab_consumer_state = self._run_fc1_dual_swapab_half(
+                        w0, work_tile_info, local_warp_idx, sA, sB,
+                        accumulators, accum_temp, n_half, ab_pipeline,
+                        weight_sf_pipeline, ab_consumer_state,
+                        smem_activation_sf, smem_weight_sf, k_tile_cnt_fc1,
+                        k_tile_cnt_fc2, _iket_active, tidx,
+                        smem_fc1_output_buffer, smem_fc1_amax, sched_ext,
+                        gmem_fc1_output_sf, gmem_topk_scores,
+                        store_stage_idx, run_dual_swapab_wgmma_task_tile,
+                    )
+        else:
+            if cutlass.const_expr(self._pingpong_order):
+                if _iket_active:
+                    iket.range_push("pp_nswap_fc1_math_wait")
+                math_wg_order_barrier.wait(math_wg_order_state)
+                if _iket_active:
+                    iket.range_pop()
+                    iket.range_push("pp_nswap_fc1_wgmma")
+            ab_consumer_state = run_wgmma_task_tile(
+                work_tile_info=work_tile_info,
+                local_warp_idx=local_warp_idx,
+                tiled_mma=tiled_mma,
+                tCrA=tCrA,
+                tCrB=tCrB,
+                accumulators=accumulators,
+                accum_temp=accum_temp,
+                n_half=n_half,
+                ab_pipeline=ab_pipeline,
+                weight_sf_pipeline=weight_sf_pipeline,
+                ab_consumer_state=ab_consumer_state,
+                smem_activation_sf=smem_activation_sf,
+                smem_weight_sf=smem_weight_sf,
+                k_tile_cnt_fc1=k_tile_cnt_fc1,
+                k_tile_cnt_fc2=k_tile_cnt_fc2,
+                _iket_active=_iket_active,
+                tidx=tidx,
             )
-            if _iket_active:
-                iket.range_pop()
-                iket.range_push("pp_nswap_fc1_epi_wait")
-            epi_wg_order_barrier.wait(epi_wg_order_state)
-            if _iket_active:
-                iket.range_pop()
-        self._run_fc1_epilogue(
-            work_tile_info=work_tile_info,
-            accumulators=accumulators,
-            n_half=n_half,
-            smem_fc1_output_buffer=smem_fc1_output_buffer,
-            smem_fc1_amax=smem_fc1_amax,
-            tma_atom_fc1_output=tma_atom_fc1_output,
-            sched_ext=sched_ext,
-            gmem_fc1_output=gmem_fc1_output,
-            gmem_fc1_output_sf=gmem_fc1_output_sf,
-            gmem_topk_scores=gmem_topk_scores,
-            local_warp_idx=local_warp_idx,
-            tidx=tidx,
-            _iket_active=_iket_active,
-            fc1_act_weight_dequant_scale=fc1_act_weight_dequant_scale,
-            fc2_act_dequant_scale=fc2_act_dequant_scale,
-            norm_const=norm_const,
-            store_stage_idx=store_stage_idx,
-            gmem_fc1_c=gmem_fc1_c,
-        )
+            if cutlass.const_expr(self._pingpong_order):
+                if _iket_active:
+                    iket.range_pop()
+                    iket.range_push("pp_nswap_fc1_math_handoff")
+                math_wg_order_state = math_wg_order_barrier.arrive(
+                    math_wg_order_state
+                )
+                if _iket_active:
+                    iket.range_pop()
+                    iket.range_push("pp_nswap_fc1_epi_wait")
+                epi_wg_order_barrier.wait(epi_wg_order_state)
+                if _iket_active:
+                    iket.range_pop()
+            self._run_fc1_epilogue(
+                work_tile_info=work_tile_info,
+                accumulators=accumulators,
+                n_half=n_half,
+                smem_fc1_output_buffer=smem_fc1_output_buffer,
+                smem_fc1_amax=smem_fc1_amax,
+                tma_atom_fc1_output=tma_atom_fc1_output,
+                sched_ext=sched_ext,
+                gmem_fc1_output=gmem_fc1_output,
+                gmem_fc1_output_sf=gmem_fc1_output_sf,
+                gmem_topk_scores=gmem_topk_scores,
+                local_warp_idx=local_warp_idx,
+                tidx=tidx,
+                _iket_active=_iket_active,
+                fc1_act_weight_dequant_scale=fc1_act_weight_dequant_scale,
+                fc2_act_dequant_scale=fc2_act_dequant_scale,
+                norm_const=norm_const,
+                store_stage_idx=store_stage_idx,
+                gmem_fc1_c=gmem_fc1_c,
+            )
         return ab_consumer_state, math_wg_order_state, epi_wg_order_state
 
     @cute.jit
@@ -1580,63 +2273,184 @@ class Fp8GluEpilogue:
         epi_wg_order_barrier,
         epi_wg_order_state,
         token_comm_args=None,
+        sA=None,
+        sB=None,
+        smem_fc1_output_buffer=None,
+        run_dual_swapab_wgmma_task_tile=None,
     ):
-        if cutlass.const_expr(self._pingpong_order):
-            if _iket_active:
-                iket.range_push("pp_nswap_fc2_math_wait")
-            math_wg_order_barrier.wait(math_wg_order_state)
-            if _iket_active:
-                iket.range_pop()
-                iket.range_push("pp_nswap_fc2_wgmma")
-        ab_consumer_state = run_wgmma_task_tile(
-            work_tile_info=work_tile_info,
-            local_warp_idx=local_warp_idx,
-            tiled_mma=tiled_mma,
-            tCrA=tCrA,
-            tCrB=tCrB,
-            accumulators=accumulators,
-            accum_temp=accum_temp,
-            n_half=n_half,
-            ab_pipeline=ab_pipeline,
-            weight_sf_pipeline=weight_sf_pipeline,
-            ab_consumer_state=ab_consumer_state,
-            smem_activation_sf=smem_activation_sf,
-            smem_weight_sf=smem_weight_sf,
-            k_tile_cnt_fc1=k_tile_cnt_fc1,
-            k_tile_cnt_fc2=k_tile_cnt_fc2,
-            _iket_active=_iket_active,
-            tidx=tidx,
-        )
-        if cutlass.const_expr(self._pingpong_order):
-            if _iket_active:
-                iket.range_pop()
-                iket.range_push("pp_nswap_fc2_math_handoff")
-            math_wg_order_state = math_wg_order_barrier.arrive(
-                math_wg_order_state
+        if cutlass.const_expr(
+            len(self._dual_swapab_widths) > 0
+            and run_dual_swapab_wgmma_task_tile is not None
+        ):
+            w_max = self._dual_swapab_widths[-1]
+            # Place the full M=64 hot path first so dense prefill falls straight
+            # through without branching over the narrow-N code blocks.
+            if work_tile_info.valid_tokens_in_cta_tile > cutlass.Int32(w_max):
+                ab_consumer_state = run_wgmma_task_tile(
+                    work_tile_info=work_tile_info,
+                    local_warp_idx=local_warp_idx,
+                    tiled_mma=tiled_mma,
+                    tCrA=tCrA,
+                    tCrB=tCrB,
+                    accumulators=accumulators,
+                    accum_temp=accum_temp,
+                    n_half=n_half,
+                    ab_pipeline=ab_pipeline,
+                    weight_sf_pipeline=weight_sf_pipeline,
+                    ab_consumer_state=ab_consumer_state,
+                    smem_activation_sf=smem_activation_sf,
+                    smem_weight_sf=smem_weight_sf,
+                    k_tile_cnt_fc1=k_tile_cnt_fc1,
+                    k_tile_cnt_fc2=k_tile_cnt_fc2,
+                    _iket_active=_iket_active,
+                    tidx=tidx,
+                )
+                self._run_fc2_epilogue(
+                    work_tile_info=work_tile_info,
+                    accumulators=accumulators,
+                    n_half=n_half,
+                    sched_ext=sched_ext,
+                    gmem_fc2_output=gmem_fc2_output,
+                    smem_fc2_output_buffer=smem_fc2_output_buffer,
+                    tma_atom_fc2_output=tma_atom_fc2_output,
+                    fc2_store_pipeline=fc2_store_pipeline,
+                    valid_hidden=valid_hidden,
+                    local_warp_idx=local_warp_idx,
+                    tidx=tidx,
+                    _iket_active=_iket_active,
+                    fc2_act_weight_dequant_scale=fc2_act_weight_dequant_scale,
+                    store_group_idx=store_group_idx,
+                    token_comm_args=token_comm_args,
+                )
+            else:
+                if cutlass.const_expr(len(self._dual_swapab_widths) == 3):
+                    w0, w1, w2 = self._dual_swapab_widths
+                    if work_tile_info.valid_tokens_in_cta_tile <= cutlass.Int32(w0):
+                        ab_consumer_state = self._run_fc2_dual_swapab_half(
+                            w0, work_tile_info, local_warp_idx, sA, sB,
+                            accumulators, accum_temp, n_half, ab_pipeline,
+                            weight_sf_pipeline, ab_consumer_state,
+                            smem_activation_sf, smem_weight_sf, k_tile_cnt_fc1,
+                            k_tile_cnt_fc2, _iket_active, tidx, sched_ext,
+                            gmem_fc2_output, smem_fc1_output_buffer,
+                            valid_hidden, store_group_idx, token_comm_args,
+                            run_dual_swapab_wgmma_task_tile,
+                        )
+                    elif work_tile_info.valid_tokens_in_cta_tile <= cutlass.Int32(w1):
+                        ab_consumer_state = self._run_fc2_dual_swapab_half(
+                            w1, work_tile_info, local_warp_idx, sA, sB,
+                            accumulators, accum_temp, n_half, ab_pipeline,
+                            weight_sf_pipeline, ab_consumer_state,
+                            smem_activation_sf, smem_weight_sf, k_tile_cnt_fc1,
+                            k_tile_cnt_fc2, _iket_active, tidx, sched_ext,
+                            gmem_fc2_output, smem_fc1_output_buffer,
+                            valid_hidden, store_group_idx, token_comm_args,
+                            run_dual_swapab_wgmma_task_tile,
+                        )
+                    else:
+                        ab_consumer_state = self._run_fc2_dual_swapab_half(
+                            w2, work_tile_info, local_warp_idx, sA, sB,
+                            accumulators, accum_temp, n_half, ab_pipeline,
+                            weight_sf_pipeline, ab_consumer_state,
+                            smem_activation_sf, smem_weight_sf, k_tile_cnt_fc1,
+                            k_tile_cnt_fc2, _iket_active, tidx, sched_ext,
+                            gmem_fc2_output, smem_fc1_output_buffer,
+                            valid_hidden, store_group_idx, token_comm_args,
+                            run_dual_swapab_wgmma_task_tile,
+                        )
+                elif cutlass.const_expr(len(self._dual_swapab_widths) == 2):
+                    w0, w1 = self._dual_swapab_widths
+                    if work_tile_info.valid_tokens_in_cta_tile <= cutlass.Int32(w0):
+                        ab_consumer_state = self._run_fc2_dual_swapab_half(
+                            w0, work_tile_info, local_warp_idx, sA, sB,
+                            accumulators, accum_temp, n_half, ab_pipeline,
+                            weight_sf_pipeline, ab_consumer_state,
+                            smem_activation_sf, smem_weight_sf, k_tile_cnt_fc1,
+                            k_tile_cnt_fc2, _iket_active, tidx, sched_ext,
+                            gmem_fc2_output, smem_fc1_output_buffer,
+                            valid_hidden, store_group_idx, token_comm_args,
+                            run_dual_swapab_wgmma_task_tile,
+                        )
+                    else:
+                        ab_consumer_state = self._run_fc2_dual_swapab_half(
+                            w1, work_tile_info, local_warp_idx, sA, sB,
+                            accumulators, accum_temp, n_half, ab_pipeline,
+                            weight_sf_pipeline, ab_consumer_state,
+                            smem_activation_sf, smem_weight_sf, k_tile_cnt_fc1,
+                            k_tile_cnt_fc2, _iket_active, tidx, sched_ext,
+                            gmem_fc2_output, smem_fc1_output_buffer,
+                            valid_hidden, store_group_idx, token_comm_args,
+                            run_dual_swapab_wgmma_task_tile,
+                        )
+                else:
+                    w0 = self._dual_swapab_widths[0]
+                    ab_consumer_state = self._run_fc2_dual_swapab_half(
+                        w0, work_tile_info, local_warp_idx, sA, sB,
+                        accumulators, accum_temp, n_half, ab_pipeline,
+                        weight_sf_pipeline, ab_consumer_state,
+                        smem_activation_sf, smem_weight_sf, k_tile_cnt_fc1,
+                        k_tile_cnt_fc2, _iket_active, tidx, sched_ext,
+                        gmem_fc2_output, smem_fc1_output_buffer,
+                        valid_hidden, store_group_idx, token_comm_args,
+                        run_dual_swapab_wgmma_task_tile,
+                    )
+        else:
+            if cutlass.const_expr(self._pingpong_order):
+                if _iket_active:
+                    iket.range_push("pp_nswap_fc2_math_wait")
+                math_wg_order_barrier.wait(math_wg_order_state)
+                if _iket_active:
+                    iket.range_pop()
+                    iket.range_push("pp_nswap_fc2_wgmma")
+            ab_consumer_state = run_wgmma_task_tile(
+                work_tile_info=work_tile_info,
+                local_warp_idx=local_warp_idx,
+                tiled_mma=tiled_mma,
+                tCrA=tCrA,
+                tCrB=tCrB,
+                accumulators=accumulators,
+                accum_temp=accum_temp,
+                n_half=n_half,
+                ab_pipeline=ab_pipeline,
+                weight_sf_pipeline=weight_sf_pipeline,
+                ab_consumer_state=ab_consumer_state,
+                smem_activation_sf=smem_activation_sf,
+                smem_weight_sf=smem_weight_sf,
+                k_tile_cnt_fc1=k_tile_cnt_fc1,
+                k_tile_cnt_fc2=k_tile_cnt_fc2,
+                _iket_active=_iket_active,
+                tidx=tidx,
             )
-            if _iket_active:
-                iket.range_pop()
-                iket.range_push("pp_nswap_fc2_epi_wait")
-            epi_wg_order_barrier.wait(epi_wg_order_state)
-            if _iket_active:
-                iket.range_pop()
-        self._run_fc2_epilogue(
-            work_tile_info=work_tile_info,
-            accumulators=accumulators,
-            n_half=n_half,
-            sched_ext=sched_ext,
-            gmem_fc2_output=gmem_fc2_output,
-            smem_fc2_output_buffer=smem_fc2_output_buffer,
-            tma_atom_fc2_output=tma_atom_fc2_output,
-            fc2_store_pipeline=fc2_store_pipeline,
-            valid_hidden=valid_hidden,
-            local_warp_idx=local_warp_idx,
-            tidx=tidx,
-            _iket_active=_iket_active,
-            fc2_act_weight_dequant_scale=fc2_act_weight_dequant_scale,
-            store_group_idx=store_group_idx,
-            token_comm_args=token_comm_args,
-        )
+            if cutlass.const_expr(self._pingpong_order):
+                if _iket_active:
+                    iket.range_pop()
+                    iket.range_push("pp_nswap_fc2_math_handoff")
+                math_wg_order_state = math_wg_order_barrier.arrive(
+                    math_wg_order_state
+                )
+                if _iket_active:
+                    iket.range_pop()
+                    iket.range_push("pp_nswap_fc2_epi_wait")
+                epi_wg_order_barrier.wait(epi_wg_order_state)
+                if _iket_active:
+                    iket.range_pop()
+            self._run_fc2_epilogue(
+                work_tile_info=work_tile_info,
+                accumulators=accumulators,
+                n_half=n_half,
+                sched_ext=sched_ext,
+                gmem_fc2_output=gmem_fc2_output,
+                smem_fc2_output_buffer=smem_fc2_output_buffer,
+                tma_atom_fc2_output=tma_atom_fc2_output,
+                fc2_store_pipeline=fc2_store_pipeline,
+                valid_hidden=valid_hidden,
+                local_warp_idx=local_warp_idx,
+                tidx=tidx,
+                _iket_active=_iket_active,
+                fc2_act_weight_dequant_scale=fc2_act_weight_dequant_scale,
+                store_group_idx=store_group_idx,
+                token_comm_args=token_comm_args,
+            )
         return ab_consumer_state, math_wg_order_state, epi_wg_order_state
 
     @cute.jit
@@ -1842,6 +2656,9 @@ class Fp8GluEpilogue:
         fc1_offload_mbox=None,
         token_comm_args=None,
         gmem_fc1_c=None,
+        sA=None,
+        sB=None,
+        run_dual_swapab_wgmma_task_tile=None,
     ) -> None:
         """
         Run the full FP8 fc1+fc2 fused MMA+epilogue task-tile loop.
@@ -2032,6 +2849,9 @@ class Fp8GluEpilogue:
                         epi_wg_order_barrier=epi_wg_order_barrier,
                         epi_wg_order_state=epi_wg_order_state,
                         gmem_fc1_c=gmem_fc1_c,
+                        sA=sA,
+                        sB=sB,
+                        run_dual_swapab_wgmma_task_tile=run_dual_swapab_wgmma_task_tile,
                     )
                     self._store_fc1_task_tile(
                         work_tile_info=work_tile_info,
@@ -2089,6 +2909,9 @@ class Fp8GluEpilogue:
                         epi_wg_order_barrier=epi_wg_order_barrier,
                         epi_wg_order_state=epi_wg_order_state,
                         gmem_fc1_c=gmem_fc1_c,
+                        sA=sA,
+                        sB=sB,
+                        run_dual_swapab_wgmma_task_tile=run_dual_swapab_wgmma_task_tile,
                     )
                     self._store_fc1_task_tile(
                         work_tile_info=work_tile_info,
@@ -2172,6 +2995,10 @@ class Fp8GluEpilogue:
                         epi_wg_order_barrier=epi_wg_order_barrier,
                         epi_wg_order_state=epi_wg_order_state,
                         token_comm_args=token_comm_args,
+                        sA=sA,
+                        sB=sB,
+                        smem_fc1_output_buffer=smem_fc1_output_buffer,
+                        run_dual_swapab_wgmma_task_tile=run_dual_swapab_wgmma_task_tile,
                     )
                 else:
                     (
@@ -2212,6 +3039,10 @@ class Fp8GluEpilogue:
                         epi_wg_order_barrier=epi_wg_order_barrier,
                         epi_wg_order_state=epi_wg_order_state,
                         token_comm_args=token_comm_args,
+                        sA=sA,
+                        sB=sB,
+                        smem_fc1_output_buffer=smem_fc1_output_buffer,
+                        run_dual_swapab_wgmma_task_tile=run_dual_swapab_wgmma_task_tile,
                     )
             # Matches the selected nswap_fc1/fc2_task_* range above.
             if _iket_active:

@@ -233,6 +233,11 @@ Source provenance does not imply GPU qualification on every supported device.
 Retain each measurement's source revision, workload and timing boundary when
 refreshing these records.
 
+## SM90 Native FP8 dual-orientation narrow-N fast path
+
+- Hoist stateless `stmatrix_x4_trans_b16`, `opaque_copy_b32`, `lds_stg_128b`, and `transpose_token_group_bf16x8` into `epilogue_fp8_common.py`.
+- Add runtime CTA-uniform Swap-AB narrow-N (`width in (16, 32, 48)`, hot `M=64` fall-through, zero extra registers, SMEM-probed `fc1_amax` with zero AB-stage loss, fast zero-token pipeline drain) inside Native `(64, 256, 128)` blockwise FP8 MegaMoE.
+
 ## Clamped squared ReLU
 
 `activation='clamped_relu2'` selects `(16*tanh(relu(x)/16))**2` with hardware

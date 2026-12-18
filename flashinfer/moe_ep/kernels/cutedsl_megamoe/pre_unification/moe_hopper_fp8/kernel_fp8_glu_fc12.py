@@ -610,6 +610,36 @@ class Sm90SwigluFp8Fc12Kernel:
             self.occupancy,
             self.num_sched_stages,
         )
+        self._dual_swapab_widths = ()
+        if self._dual_swapab_eligible():
+            _, ab_with_w48, _ = self._compute_stages(
+                tiled_mma,
+                self.mma_tiler,
+                self.a_dtype,
+                self.b_dtype,
+                c_bytes_total + 1024,
+                self.smem_capacity,
+                self.occupancy,
+                self.num_sched_stages,
+            )
+            _, ab_with_w32, _ = self._compute_stages(
+                tiled_mma,
+                self.mma_tiler,
+                self.a_dtype,
+                self.b_dtype,
+                c_bytes_total + 512,
+                self.smem_capacity,
+                self.occupancy,
+                self.num_sched_stages,
+            )
+            if ab_with_w48 == self.num_ab_stage:
+                widths = (16, 32, 48)
+            elif ab_with_w32 == self.num_ab_stage:
+                widths = (16, 32)
+            else:
+                widths = (16,)
+            self._dual_swapab_widths = widths
+            self.epilogue.set_dual_swapab_widths(widths)
         self.a_smem_layout_staged = sm90_utils.make_smem_layout_a(
             self.a_layout,
             self.mma_tiler if self.m_wg_split else self.wgmma_tiler,
@@ -1677,6 +1707,183 @@ class Sm90SwigluFp8Fc12Kernel:
                     weight_scale=weight_scale,
                 )
             ab_consumer_state.advance()
+        return ab_consumer_state
+
+
+    def _dual_swapab_eligible(self) -> bool:
+        """Whether Native (64, 256, 128) blockwise FP8 can run narrow Swap-AB tiles."""
+        return (
+            not getattr(self, "is_swap_ab", False)
+            and self.fp8_scale_mode == "blockwise"
+            and self.fc2_act_sf_planes_per_k_tile == 1
+            and tuple(int(v) for v in self.mma_tiler) == (64, 256, 128)
+            and int(self.wgmma_tile_n) == 128
+            and int(self.wgmma_n_splits) == 2
+            and not self.pingpong
+            and not self.m_wg_split
+            and not self.generate_c
+            and not getattr(self, "inline_legacy_h", False)
+            and not self.use_fc2_tma_store
+            and not self.fc2_in_kernel_topk_reduce
+            and not self.fc1_store_offload
+            and getattr(self.epilogue, "_h_scale_block_spans_wgs", False)
+            and self.static_expert_shape is not None
+            and int(self.static_expert_shape[2]) % 128 == 0
+        )
+
+    def _fp8_native_dual_tail_widths(self) -> tuple:
+        """Ascending Swap-AB narrow token widths enabled inside Native (64, 256, 128)."""
+        return getattr(self, "_dual_swapab_widths", ())
+
+    @cute.jit
+    def run_dual_swapab_wgmma_task_tile(
+        self,
+        width: cutlass.Constexpr,
+        work_tile_info,
+        local_warp_idx: int,
+        sA: cute.Tensor,
+        sB: cute.Tensor,
+        accumulators: cute.Tensor,
+        accum_temp: cute.Tensor,
+        n_half: cutlass.Constexpr,
+        ab_pipeline,
+        weight_sf_pipeline,
+        ab_consumer_state,
+        smem_activation_sf: cute.Tensor,
+        smem_weight_sf: cute.Tensor,
+        k_tile_cnt_fc1,
+        k_tile_cnt_fc2,
+        _iket_active,
+        tidx,
+    ):
+        """Execute a partial Native (64, 256, 128) task tile using Swap-AB
+        ``m64n{width}k32`` WGMMA directly over existing K-major SW128 SMEM."""
+        is_phase_linear1 = work_tile_info.phase == cutlass.Int32(
+            BlockPhase.Linear1
+        )
+        k_tile_cnt = k_tile_cnt_fc1
+        if not is_phase_linear1:
+            k_tile_cnt = k_tile_cnt_fc2
+
+        # Empty tail CTA (valid_tokens == 0 under tail_split_pairs): drain the
+        # multicast TMA pipelines without issuing any WGMMA instructions.
+        if work_tile_info.valid_tokens_in_cta_tile == cutlass.Int32(0):
+            for _k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
+                ab_pipeline.consumer_wait(ab_consumer_state)
+                weight_sf_pipeline.consumer_wait(ab_consumer_state)
+                weight_sf_pipeline.consumer_release(ab_consumer_state)
+                ab_pipeline.consumer_release(ab_consumer_state)
+                ab_consumer_state.advance()
+        else:
+            # Build Swap-AB descriptors over existing K-major SW128 sB_half (128x128)
+            # and sA (64x128) inside the narrow branch so they stay dead on M=64 tiles.
+            sB_half = cute.local_tile(
+                sB,
+                cute.slice_(self.wgmma_tiler, (0, None, None)),
+                (n_half, 0, None),
+            )
+            swap_mma_64 = sm90_utils.make_trivial_tiled_mma(
+                self.b_dtype,
+                self.a_dtype,
+                self.b_major_mode,
+                self.a_major_mode,
+                self.acc_dtype,
+                (1, 1, 1),
+                tiler_mn=(64, 64),
+            )
+            thr_swap = swap_mma_64.get_slice(0)
+            tCrA_swap = swap_mma_64.make_fragment_A(thr_swap.partition_A(sB_half))
+            tCrB_swap = swap_mma_64.make_fragment_B(thr_swap.partition_B(sA))
+
+            narrow_mma = sm90_utils.make_trivial_tiled_mma(
+                self.b_dtype,
+                self.a_dtype,
+                self.b_major_mode,
+                self.a_major_mode,
+                self.acc_dtype,
+                (1, 1, 1),
+                tiler_mn=(64, width),
+            )
+            narrow_shape = narrow_mma.partition_shape_C((128, width))
+            narrow_acc = cute.make_tensor(
+                accumulators.iterator, cute.make_layout(narrow_shape)
+            )
+            narrow_temp = cute.make_tensor(
+                accum_temp.iterator, cute.make_layout(narrow_shape)
+            )
+            narrow_acc.fill(0.0)
+
+            token_group_count = width // 8
+            accum_regs_per_m64 = width // 2
+            activation_scales = cute.make_rmem_tensor((token_group_count * 2,), Float32)
+            lane_mod = (tidx % 32) % 4
+            num_k_blocks = cute.size(tCrA_swap, mode=[2])
+
+            for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
+                ab_pipeline.consumer_wait(ab_consumer_state)
+                narrow_mma.set(cute.nvgpu.warpgroup.Field.ACCUMULATE, False)
+                cute.nvgpu.warpgroup.fence()
+                for k_block_idx in cutlass.range_constexpr(num_k_blocks):
+                    tile_crd = (
+                        None, None, k_block_idx, ab_consumer_state.index
+                    )
+                    cute.gemm(
+                        narrow_mma,
+                        narrow_temp,
+                        tCrA_swap[tile_crd],
+                        tCrB_swap[tile_crd],
+                        narrow_temp,
+                    )
+                    narrow_mma.set(cute.nvgpu.warpgroup.Field.ACCUMULATE, True)
+                cute.nvgpu.warpgroup.commit_group()
+
+                weight_sf_pipeline.consumer_wait(ab_consumer_state)
+                scale_plane = k_tile % cutlass.Int32(4)
+                stage_idx = ab_consumer_state.index
+                for token_group in cutlass.range_constexpr(token_group_count):
+                    token0 = (
+                        cutlass.Int32(token_group * 8)
+                        + lane_mod * cutlass.Int32(2)
+                    )
+                    activation_scales[token_group * 2] = Float32(
+                        smem_activation_sf[token0, scale_plane, stage_idx]
+                    )
+                    activation_scales[token_group * 2 + 1] = Float32(
+                        smem_activation_sf[
+                            token0 + cutlass.Int32(1), scale_plane, stage_idx
+                        ]
+                    )
+                weight_scale = Float32(smem_weight_sf[n_half, stage_idx])
+                cute.arch.fence_proxy("async.shared", space="cta")
+                weight_sf_pipeline.consumer_release(ab_consumer_state)
+
+                cute.nvgpu.warpgroup.wait_group(0)
+                ab_pipeline.consumer_release(ab_consumer_state)
+
+                for token_group in cutlass.range_constexpr(token_group_count):
+                    token0_scale = activation_scales[token_group * 2] * weight_scale
+                    token1_scale = (
+                        activation_scales[token_group * 2 + 1] * weight_scale
+                    )
+                    for m_sub in cutlass.range_constexpr(2):
+                        base = m_sub * accum_regs_per_m64 + token_group * 4
+                        narrow_acc[base + 0] = (
+                            narrow_acc[base + 0]
+                            + narrow_temp[base + 0] * token0_scale
+                        )
+                        narrow_acc[base + 1] = (
+                            narrow_acc[base + 1]
+                            + narrow_temp[base + 1] * token1_scale
+                        )
+                        narrow_acc[base + 2] = (
+                            narrow_acc[base + 2]
+                            + narrow_temp[base + 2] * token0_scale
+                        )
+                        narrow_acc[base + 3] = (
+                            narrow_acc[base + 3]
+                            + narrow_temp[base + 3] * token1_scale
+                        )
+                ab_consumer_state.advance()
         return ab_consumer_state
 
     @cute.jit
@@ -4158,6 +4365,12 @@ class Sm90SwigluFp8Fc12Kernel:
                 math_wg_order_barrier=math_wg_order_barrier,
                 epi_wg_order_barrier=epi_wg_order_barrier,
             )
+            if cutlass.const_expr(len(self._fp8_native_dual_tail_widths()) > 0):
+                _run_kwargs.update(
+                    sA=sA,
+                    sB=sB,
+                    run_dual_swapab_wgmma_task_tile=self.run_dual_swapab_wgmma_task_tile,
+                )
             if cutlass.const_expr(self.fc1_store_offload):
                 _run_kwargs.update(
                     fc1_offload_full_mbar_ptr=(
