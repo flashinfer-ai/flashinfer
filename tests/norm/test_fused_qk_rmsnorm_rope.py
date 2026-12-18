@@ -1286,11 +1286,16 @@ def test_first_use_of_setting_while_recording_cuda_graph():
 def test_first_use_of_setting_while_default_stream_is_busy(interleave, base):
     qkv = make_small_qkv()
     run_small_rope(qkv, interleave=interleave)  # compile the module
+    # Do every first-time setup now: it may wait for the default stream, which
+    # would hide the race below.
+    stream = torch.cuda.Stream()
+    torch.cuda._sleep(1)
+    with torch.cuda.stream(stream):
+        run_small_rope(qkv, interleave=interleave)
     torch.cuda.synchronize()
 
     torch.cuda._sleep(2_000_000_000)  # keep the default stream busy
     run_small_rope(qkv, interleave=interleave, base=base)
-    stream = torch.cuda.Stream()
     with torch.cuda.stream(stream):
         outputs = run_small_rope(qkv, interleave=interleave, base=base)
     stream.synchronize()
