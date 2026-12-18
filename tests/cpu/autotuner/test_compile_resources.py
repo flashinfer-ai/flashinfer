@@ -2,12 +2,16 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 import multiprocessing
+import threading
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 from flashinfer import autotune
 from flashinfer.gemm import gemm_mm_fp4_cute_dsl as fp4
+from flashinfer.jit import add_build_listener, cute_dsl_core
+from flashinfer.jit import core as jit_core
 
 pytestmark = pytest.mark.cpu_only
 
@@ -30,10 +34,11 @@ def pools(monkeypatch):
         def __exit__(self, *exc):
             self.closed = True
 
-        def map(self, function, payloads):
+        def imap_unordered(self, function, payloads):
             assert not self.closed
             self.batches.append(payloads)
-            return [(p["kernel_name"], None) for p in payloads]
+            # Each worker reports one build, named after its kernel.
+            return [(p["kernel_name"], None, [p["kernel_name"]]) for p in payloads]
 
     monkeypatch.setattr(
         multiprocessing, "get_context", lambda method: SimpleNamespace(Pool=Pool)
@@ -133,3 +138,50 @@ def test_replay_context_does_not_extend_tuning_worker_lifetime(pools):
             fp4._run_mm_fp4_precompile_pool(payloads())
             assert not pools[0].closed
         assert pools[0].closed
+
+
+def test_worker_builds_reach_the_callers_listeners(pools, monkeypatch):
+    """The builds the workers return reach the listeners on the calling thread."""
+    monkeypatch.setattr(jit_core, "_build_listeners", [])
+    heard = []
+    add_build_listener(lambda build: heard.append((build, threading.current_thread())))
+    fp4._run_mm_fp4_precompile_pool(payloads())
+    thread = threading.current_thread()
+    assert heard == [(f"kernel_{i}", thread) for i in range(4)]
+
+
+def test_interrupted_call_passes_on_returned_builds(pools, monkeypatch):
+    """An interrupted call still passes on the builds of the workers that returned."""
+
+    def imap_unordered(self, function, payloads):
+        yield (payloads[0]["kernel_name"], None, [payloads[0]["kernel_name"]])
+        raise KeyboardInterrupt
+
+    pool = multiprocessing.get_context("spawn").Pool
+    monkeypatch.setattr(pool, "imap_unordered", imap_unordered)
+    monkeypatch.setattr(jit_core, "_build_listeners", [])
+    heard = []
+    add_build_listener(heard.append)
+    with pytest.raises(KeyboardInterrupt):
+        fp4._run_mm_fp4_precompile_pool(payloads())
+    assert heard == ["kernel_0"]
+
+
+def test_worker_returns_its_builds_for_the_parent_only(monkeypatch):
+    """A worker returns its builds instead of calling the listeners it inherited."""
+    heard = []  # a listener the reexecuted __main__ added in the worker
+    monkeypatch.setattr(jit_core, "_build_listeners", [heard.append])
+    monkeypatch.delenv("FLASHINFER_JIT_BUILD_LOG", raising=False)
+    monkeypatch.setenv("CUTE_DSL_ARCH", "sm_100a")
+    monkeypatch.setattr(torch.cuda, "set_device", lambda _: None)
+    monkeypatch.setattr(fp4, "make_mm_fp4_compile_fn", lambda cache_key: None)
+    monkeypatch.setattr(
+        cute_dsl_core.JitSpecCuteDsl,
+        "compile_and_persist",
+        lambda spec, force: jit_core._record_jit_build(
+            "cute_dsl", spec.kernel_name, 1.0
+        ),
+    )
+    payload = dict(kernel_name="k0", device_index=0, cache_key=None, key_files=[])
+    name, error, (build,) = fp4._mm_fp4_precompile_worker(payload)
+    assert (name, error, build.name, heard) == ("k0", None, "k0", [])

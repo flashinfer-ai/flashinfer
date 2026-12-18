@@ -1,13 +1,18 @@
 """Precompile SM100-family MXFP8 tactics into the CuTe-DSL disk cache."""
 
+import contextlib
+import dataclasses
 import hashlib
+import json
 import logging
 import math
 import os
 import pickle
+import secrets
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import torch
 from filelock import FileLock
@@ -95,7 +100,28 @@ def _mm_mxfp8_precompile_worker(payload):
         return name, f"{type(exc).__name__}: {exc}"
 
 
-def _mm_mxfp8_precompile_main():
+def _mm_mxfp8_precompile_main(builds_name=None, *builds_dirs):
+    from ..jit.core import _set_build_listener
+
+    def send(build):
+        line = (json.dumps(dataclasses.asdict(build)) + "\n").encode()
+        for directory in builds_dirs:  # the first that takes a file
+            path = os.path.join(directory, f"{builds_name}.{os.getpid()}.jsonl")
+            try:
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+                try:
+                    os.write(fd, line)
+                finally:
+                    os.close(fd)
+            except OSError:
+                continue
+            return
+        logger.warning(
+            "[mm_mxfp8 cute-dsl] no directory takes the build record of %s", build.name
+        )
+
+    if builds_name:
+        _set_build_listener(send)
     for payload in pickle.load(sys.stdin.buffer):
         name, error = _mm_mxfp8_precompile_worker(payload)
         if error is not None:
@@ -115,7 +141,7 @@ def _get_mm_mxfp8_compile_timeout():
     return timeout or None
 
 
-def _run_mm_mxfp8_precompile_chunk(payloads):
+def _run_mm_mxfp8_precompile_chunk(payloads, builds_args):
     # A spawn Pool reexecutes the application's __main__ while the parent holds
     # the cache lock. An unguarded calling script then deadlocks on that lock.
     # Start a dedicated interpreter entry point and preserve the caller's import
@@ -123,10 +149,10 @@ def _run_mm_mxfp8_precompile_chunk(payloads):
     entry = (
         "import pickle, sys; sys.path = pickle.load(sys.stdin.buffer); "
         "from flashinfer.gemm.gemm_mm_mxfp8_precompile "
-        "import _mm_mxfp8_precompile_main; _mm_mxfp8_precompile_main()"
+        "import _mm_mxfp8_precompile_main; _mm_mxfp8_precompile_main(*sys.argv[1:])"
     )
     subprocess.run(
-        [sys.executable, "-c", entry],
+        [sys.executable, "-c", entry, *builds_args],
         input=pickle.dumps(sys.path) + pickle.dumps(payloads),
         check=True,
         timeout=_get_mm_mxfp8_compile_timeout(),
@@ -134,14 +160,66 @@ def _run_mm_mxfp8_precompile_chunk(payloads):
 
 
 def _run_mm_mxfp8_precompile_pool(payloads, workers):
+    from ..jit import env as jit_env
+    from ..jit.core import (
+        JitBuildEvent,
+        _has_build_listeners,
+        _notify_build_listeners,
+        get_tmpdir,
+    )
+    from ..jit.cute_dsl_core import JitSpecCuteDsl, _read_meta
+
     logger.info(
         "[mm_mxfp8 cute-dsl] precompiling %d tactics with %d workers",
         len(payloads),
         workers,
     )
     chunks = [payloads[i::workers] for i in range(min(workers, len(payloads)))]
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        list(pool.map(_run_mm_mxfp8_precompile_chunk, chunks))
+    name = "mm_mxfp8.builds." + secrets.token_hex(8)
+    dirs = []
+    if _has_build_listeners():  # nobody to pass the workers' builds to otherwise
+        # Workers record their builds in the first of these that takes a file: the
+        # cache's, so a worker that can keep a kernel can keep its record. The
+        # module directory comes after the JIT directory, and only if it is
+        # current: invalidating it removes the files in it.
+        module = JitSpecCuteDsl(
+            "mm_mxfp8", "precompile", None, payloads[0]["source_sha256"]
+        )
+        dirs = [str(get_tmpdir()), str(jit_env.FLASHINFER_JIT_DIR)]
+        if (
+            not module.module_dir.exists()
+            or _read_meta(module.meta_path) == module.expected_meta
+        ):
+            dirs.append(str(module.module_dir))
+    try:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            list(
+                pool.map(
+                    _run_mm_mxfp8_precompile_chunk,
+                    chunks,
+                    [[name, *dirs] if dirs else []] * len(chunks),
+                )
+            )
+    finally:
+        # Only ours: a killed run leaves its files, as a killed export does, and
+        # its builds are not this run's.
+        records = []
+        for directory in dirs:
+            for path in Path(directory).glob(name + ".*"):
+                try:
+                    records += path.read_bytes().splitlines()
+                except OSError as e:
+                    logger.warning(
+                        "[mm_mxfp8 cute-dsl] cannot read build records %s: %s", path, e
+                    )
+                with contextlib.suppress(OSError):
+                    path.unlink()
+        for line in records:
+            try:
+                build = JitBuildEvent(**json.loads(line))
+            except (ValueError, TypeError):
+                continue  # a worker killed mid-write leaves a partial line
+            _notify_build_listeners(build)
 
 
 def precompile_mm_mxfp8_tactics(

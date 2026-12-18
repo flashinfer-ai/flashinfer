@@ -10,8 +10,9 @@ import threading
 import pytest
 from filelock import FileLock
 
+from flashinfer import autotune
 from flashinfer.gemm import gemm_bf16_cute_dsl_precompile as pre
-from flashinfer.jit import core
+from flashinfer.jit import add_build_listener, core
 
 _ECHO_WORKER = (
     "import os, pickle, sys\n"
@@ -138,3 +139,65 @@ def test_busy_lock_retries_when_the_holder_unlinks_the_path(echo_workers):
     finally:
         busy.release()
     waiter.join(10)
+
+
+# The real worker loop, with a stand-in compile that records a build and, for
+# the kernel "dies", exits before its reply.
+_BUILDING_WORKER = (
+    "import os, pickle, sys\n"
+    "sys.path = pickle.load(sys.stdin.buffer)\n"
+    "from flashinfer.gemm import gemm_bf16_cute_dsl_precompile as pre\n"
+    "from flashinfer.jit import core\n"
+    "def compile_payload(payload):\n"
+    "    core._record_jit_build('cute_dsl', payload['kernel_name'], 1.0)\n"
+    "    if payload['kernel_name'] == 'dies':\n"
+    "        os._exit(1)\n"
+    "    return payload['kernel_name'], None\n"
+    "pre._bf16_cute_dsl_precompile_worker = compile_payload\n"
+    "pre._worker_main()\n"
+)
+
+
+@pytest.fixture
+def building_workers(echo_workers, monkeypatch):
+    """The builds the listeners hear, with the thread that heard each."""
+    monkeypatch.setattr(pre._CompileWorkers, "_ENTRY", _BUILDING_WORKER)
+    monkeypatch.delenv("FLASHINFER_JIT_BUILD_LOG", raising=False)
+    monkeypatch.setattr(core, "_build_listeners", [])
+    heard = []
+    add_build_listener(
+        lambda build: heard.append((build.name, threading.current_thread()))
+    )
+    return heard
+
+
+def test_waited_builds_reach_the_callers_listeners(building_workers, monkeypatch):
+    """The caller hears the builds of the kernels it waits for when the wait
+    ends, even one a worker sent before it died without a reply."""
+    monkeypatch.setattr(pre, "get_device_index", lambda device: 0)
+    monkeypatch.setattr(pre, "_get_bf16_cute_dsl_compile_workers", lambda: 2)
+    monkeypatch.setattr(pre, "_bf16_cute_dsl_payloads", lambda requests, _: requests)
+    monkeypatch.setattr(pre, "_worker_env", lambda device_index: dict(os.environ))
+    waited = _payloads("a") + [dict(module_name="m", kernel_name="dies")]
+    with autotune(True):
+        pre.precompile_bf16_cute_dsl_tactics(waited, "cuda:0")
+        thread = threading.current_thread()
+        assert sorted(building_workers) == [
+            (name, thread) for name in ["a0", "a1", "a2", "dies"]
+        ]
+
+
+def test_other_builds_reach_the_listeners_when_the_workers_close(building_workers):
+    """Builds nobody waited for (background compiles) are heard on close."""
+    pool = pre._CompileWorkers(2, dict(os.environ))
+    try:
+        futures = pool.submit(_payloads("b"))
+        # These workers import Torch and FlashInfer, which can take over 40s on
+        # a cold CPU runner.
+        assert [f.result(timeout=120) for f in futures] == [
+            (f"b{i}", None) for i in range(3)
+        ]
+    finally:
+        pool.close()
+    thread = threading.current_thread()
+    assert sorted(building_workers) == [(f"b{i}", thread) for i in range(3)]

@@ -2,12 +2,16 @@
 
 import contextlib
 from concurrent.futures import ThreadPoolExecutor
+import dataclasses
+import io
 import json
 import os
 from pathlib import Path
+import pickle
 import signal
 import subprocess
 import sys
+import tempfile
 import textwrap
 import time
 from unittest.mock import Mock
@@ -20,7 +24,7 @@ pytest.importorskip("cutlass")
 from flashinfer.gemm import gemm_mm_mxfp8_precompile as precompile
 from flashinfer.gemm.gemm_mm_fp4_cute_dsl import _mm_mxfp8_cache_key
 from flashinfer.gemm.kernels.utils import _rank_mm_mxfp8_autotune_tactics
-from flashinfer.jit import cute_dsl_core
+from flashinfer.jit import JitBuildEvent, add_build_listener, core, cute_dsl_core
 
 PERSISTENT = ((128, 128), (1, 1), False, False, 1)
 SPLITK = ((128, 8), (1, 1), True, False, 2)
@@ -300,6 +304,7 @@ def test_timed_out_workers_exit_and_release_cache_lock(cpu_cache, monkeypatch):
         return child
 
     def stalled_worker(command, **kwargs):
+        assert len(command) == 3  # no listener: the workers get no extra arguments
         # Keep the real process/timeout lifecycle, replacing only compiler work.
         return run([sys.executable, "-c", "import time; time.sleep(30)"], **kwargs)
 
@@ -307,6 +312,7 @@ def test_timed_out_workers_exit_and_release_cache_lock(cpu_cache, monkeypatch):
         locks.append(path)
         return lock_type(path, **kwargs)
 
+    monkeypatch.setattr(core, "_build_listeners", [])
     monkeypatch.setenv("FLASHINFER_MM_MXFP8_CUTE_DSL_COMPILE_TIMEOUT", "0.2")
     monkeypatch.setattr(precompile.subprocess, "Popen", record_process)
     monkeypatch.setattr(precompile.subprocess, "run", stalled_worker)
@@ -318,6 +324,133 @@ def test_timed_out_workers_exit_and_release_cache_lock(cpu_cache, monkeypatch):
     assert len(locks) == 1
     with lock_type(locks[0], timeout=0):
         pass
+
+
+def test_builds_written_before_the_timeout_reach_the_listeners(cpu_cache, monkeypatch):
+    builds = [JitBuildEvent("build", "cute_dsl", name, 1.0, 2.0, 3) for name in "ab"]
+    unwritten = iter(builds)
+    run = subprocess.run
+
+    def stalled_worker(command, **kwargs):
+        # One build finished, then the timeout cut the next one's line short.
+        build = next(unwritten)
+        name, directory = command[3], command[4]
+        with open(os.path.join(directory, f"{name}.{build.name}.jsonl"), "ab") as f:
+            f.write(
+                json.dumps(dataclasses.asdict(build)).encode() + b'\n\xff{"event": '
+            )
+        return run([sys.executable, "-c", "import time; time.sleep(30)"], **kwargs)
+
+    monkeypatch.setattr(core, "_build_listeners", [])
+    events = []
+    add_build_listener(events.append)
+    monkeypatch.setenv("FLASHINFER_MM_MXFP8_CUTE_DSL_COMPILE_TIMEOUT", "0.2")
+    monkeypatch.setattr(precompile.subprocess, "run", stalled_worker)
+    with pytest.raises(subprocess.TimeoutExpired):
+        prepare([PERSISTENT, SPLITK])
+    assert sorted(events, key=lambda event: event.name) == builds
+    assert not list(core.get_tmpdir().glob("mm_mxfp8.builds.*"))
+
+
+def test_unreadable_builds_are_reported(cpu_cache, monkeypatch, caplog):
+    build = JitBuildEvent("build", "cute_dsl", "a", 1.0, 2.0, 3)
+
+    def worker(command, **kwargs):
+        # A folder in place of a builds file cannot be read, on any platform.
+        os.makedirs(os.path.join(command[4], f"{command[3]}.0.jsonl"), exist_ok=True)
+        with open(os.path.join(command[4], f"{command[3]}.4.jsonl"), "a") as f:
+            f.write(json.dumps(dataclasses.asdict(build)) + "\n")
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(core, "_build_listeners", [])
+    events = []
+    add_build_listener(events.append)
+    monkeypatch.setattr(precompile.subprocess, "run", worker)
+    prepare([PERSISTENT, SPLITK])
+    assert events == [build, build]
+    assert "cannot read build records" in caplog.text
+
+
+def test_a_killed_runs_builds_are_left_unread(cpu_cache, monkeypatch):
+    old, new = [JitBuildEvent("build", "cute_dsl", name, 1.0, 2.0, 3) for name in "ab"]
+    # Another run's token, a killed run's: its builds are not this run's.
+    other = core.get_tmpdir() / "mm_mxfp8.builds.other.3.jsonl"
+    other.write_text(json.dumps(dataclasses.asdict(old)) + "\n")
+
+    def worker(command, **kwargs):
+        with open(os.path.join(command[4], f"{command[3]}.4.jsonl"), "a") as f:
+            f.write(json.dumps(dataclasses.asdict(new)) + "\n")
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(core, "_build_listeners", [])
+    events = []
+    add_build_listener(events.append)
+    monkeypatch.setattr(precompile.subprocess, "run", worker)
+    prepare([PERSISTENT, SPLITK])
+    assert events == [new, new]
+    assert list(core.get_tmpdir().glob("mm_mxfp8.builds.*")) == [other]
+
+
+def test_a_stale_module_directory_takes_no_builds(cpu_cache, monkeypatch):
+    # Invalidating a stale module directory removes the files in it.
+    stale = cute_dsl_core.JitSpecCuteDsl("mm_mxfp8", "precompile", None, "old")
+    stale.module_dir.mkdir(parents=True)
+    stale.meta_path.write_text(json.dumps(stale.expected_meta))
+    offered = []
+
+    def worker(command, **kwargs):
+        offered.append(command[4:])
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(core, "_build_listeners", [])
+    add_build_listener(lambda build: None)
+    monkeypatch.setattr(precompile.subprocess, "run", worker)
+    prepare([PERSISTENT, SPLITK])
+    assert offered[0] and str(stale.module_dir) not in offered[0]
+    assert tempfile.gettempdir() not in offered[0]
+
+
+@pytest.mark.parametrize("directories", [True, False])
+def test_worker_writes_its_builds_for_the_parent_only(
+    monkeypatch, tmp_path, directories
+):
+    heard = []  # a listener added at the worker's start (a sitecustomize)
+    monkeypatch.setattr(core, "_build_listeners", [heard.append])
+    monkeypatch.delenv("FLASHINFER_JIT_BUILD_LOG", raising=False)
+
+    def compile_payload(payload):
+        core._record_jit_build("cute_dsl", payload["kernel_name"], 1.0)
+        return payload["kernel_name"], None
+
+    monkeypatch.setattr(precompile, "_mm_mxfp8_precompile_worker", compile_payload)
+    stdin = io.BytesIO(pickle.dumps([{"kernel_name": "k0"}]))
+    monkeypatch.setattr(precompile.sys, "stdin", Mock(buffer=stdin))
+    if directories:
+        # The first directory that takes a file.
+        precompile._mm_mxfp8_precompile_main(
+            "builds", str(tmp_path / "absent"), str(tmp_path)
+        )
+        builds = tmp_path / f"builds.{os.getpid()}.jsonl"  # one file per worker
+        records = [json.loads(line) for line in builds.read_text().splitlines()]
+        assert ([record["name"] for record in records], heard) == (["k0"], [])
+    else:  # the parent has no listener: the worker keeps its own
+        precompile._mm_mxfp8_precompile_main()
+        assert [build.name for build in heard] == ["k0"]
+
+
+def test_worker_warns_when_no_directory_takes_its_builds(monkeypatch, tmp_path, caplog):
+    monkeypatch.setattr(core, "_build_listeners", [])
+    monkeypatch.delenv("FLASHINFER_JIT_BUILD_LOG", raising=False)
+
+    def compile_payload(payload):
+        core._record_jit_build("cute_dsl", payload["kernel_name"], 1.0)
+        return payload["kernel_name"], None
+
+    monkeypatch.setattr(precompile, "_mm_mxfp8_precompile_worker", compile_payload)
+    stdin = io.BytesIO(pickle.dumps([{"kernel_name": "k0"}]))
+    monkeypatch.setattr(precompile.sys, "stdin", Mock(buffer=stdin))
+    precompile._mm_mxfp8_precompile_main("builds", str(tmp_path / "absent"))
+    assert "no directory takes the build record of k0" in caplog.text
 
 
 @pytest.mark.parametrize("sm_minor,low_m_only", [(0, False), (3, False), (7, True)])
