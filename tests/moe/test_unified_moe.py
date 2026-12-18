@@ -4739,6 +4739,9 @@ class TestFusedSharedExpertsBackendGating:
         )
 
     def test_every_non_supporting_runner_rejects_at_check_support(self):
+        from flashinfer.fused_moe.batch_invariant.runner_fp4 import (
+            BatchInvariantFp4Runner,
+        )
         from flashinfer.fused_moe.layer import _BACKEND_RUNNERS
 
         checked = 0
@@ -4746,10 +4749,13 @@ class TestFusedSharedExpertsBackendGating:
             if runner_cls.supports_fused_shared_experts:
                 continue
             pair = runner_cls.supported_quant_variants[0]
-            runner = runner_cls.__new__(runner_cls)
-            runner.config = self._shared_cfg(
-                QuantConfig(weight=pair[0], activation=pair[1])
-            )
+            config = self._shared_cfg(QuantConfig(weight=pair[0], activation=pair[1]))
+            if runner_cls is BatchInvariantFp4Runner:
+                runner = runner_cls(config, device=torch.device("cpu"))
+            else:
+                # Some runners require CUDA during initialization.
+                runner = runner_cls.__new__(runner_cls)
+                runner.config = config
             with pytest.raises(
                 NotImplementedError, match="does not support fused shared experts"
             ):
