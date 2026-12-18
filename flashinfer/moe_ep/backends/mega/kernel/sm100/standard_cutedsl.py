@@ -11,7 +11,7 @@ import torch
 from .....config import FinalizeMode
 from .....core.kernel.base import MegaKernelBackend
 from .....core.kernel.registry import register_mega_kernel
-from .....shims.cutedsl_internal_wiring import internal_kernels
+from .....shims.cutedsl_internal_wiring import internal_kernels, snapshot_revision
 from .....shims.cutedsl_provider import provider_from_kernel_name
 from .....core.runtime import (
     mxfp8_cutedsl_runtime_requirements,
@@ -228,7 +228,8 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
         if self._config.knobs == "auto" and self._config.enable_in_kernel_fc2_reduce:
             contract["revision"] = "blackwell-complete-ep-ikr-v2"
         if provider_from_kernel_name(self._config.kernel_name) == "cutedsl_internal":
-            contract["revision"] += "-internal"
+            # Tuning made with an older snapshot must not match a refreshed one.
+            contract["revision"] += "-internal-" + snapshot_revision()
         return contract
 
     def runtime_requirements(self, bootstrap):

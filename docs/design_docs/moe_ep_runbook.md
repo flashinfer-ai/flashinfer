@@ -1084,7 +1084,8 @@ The block-scaled Blackwell and Rubin CuTe DSL selectors ending in
 `_cutedsl_internal` run the alternate provider. Existing selectors keep
 their current dispatch. Both providers use the FlashInfer layer API and
 weight preparation, with separate compiled kernels, workspace pools, and
-tuning records.
+tuning records. Tuning records of the alternate provider carry a digest of
+its vendored sources, so they stop matching when those sources are refreshed.
 
 On Blackwell, pass the suffixed `kernel_name` to the existing configuration.
 For example, pass `kernel_name="sm100_mxfp8_mxfp4_bf16_cutedsl_internal"`

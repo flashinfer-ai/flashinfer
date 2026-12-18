@@ -14,6 +14,8 @@ loads it by file path so that it also runs where PyTorch is not installed.
 
 from __future__ import annotations
 
+import hashlib
+from functools import cache
 from pathlib import Path
 from typing import NamedTuple
 
@@ -102,3 +104,28 @@ def entry_point(arch: str, variant: str) -> str:
             f"{sorted(names)}"
         )
     return names.pop()
+
+
+@cache
+def snapshot_digest(root: Path | None = None) -> str:
+    """SHA-256 over the path and bytes of every Python file in the snapshot."""
+    root = SNAPSHOT_ROOT if root is None else Path(root)
+    files = sorted(
+        (path.relative_to(root).as_posix(), path) for path in root.rglob("*.py")
+    )
+    digest = hashlib.sha256()
+    for relative, path in files:
+        data = path.read_bytes()
+        for part in (relative.encode(), data):
+            digest.update(len(part).to_bytes(8, "little"))
+            digest.update(part)
+    return digest.hexdigest()
+
+
+def snapshot_revision() -> str:
+    """Short snapshot digest for tuning keys.
+
+    Tuning records made with the internal provider carry it, so records made
+    with older kernels stop matching once a refresh changes any snapshot file.
+    """
+    return snapshot_digest()[:16]
