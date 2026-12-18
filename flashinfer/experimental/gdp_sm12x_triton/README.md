@@ -31,8 +31,11 @@ the expanded sub-token timeline.
   passes the backend's capability check but is eligible only: it has not been
   validated against the reference tests yet.
 - Packed THD input only: `q` `[T, H, K]`, `k`/`v` `[T * n, H, K/V]`,
-  `g` `[T, H]` (linear-space `alpha`, optional; positive FP32 subnormals are
-  preserved), `beta` `[T * n, H]` (post-sigmoid, optional), `cu_seqlens`
+  `g` `[T, H]` (linear-space `alpha` in `(0, 1]`, optional; non-positive
+  values map to a finite zero-decay floor so they reset the state instead of
+  producing NaN, and Triton's fp32 `exp2` flushes decay factors below the
+  normal FP32 range to zero, so subnormal gates behave like zero decay),
+  `beta` `[T * n, H]` (post-sigmoid, optional), `cu_seqlens`
   `[N + 1]` int32/int64 at real-token offsets. Strides are honored by copying
   to contiguous layout. When `cu_seqlens_cpu` is supplied, those host offsets
   define both the chunk tables and the device addressing used by the kernels
