@@ -630,6 +630,7 @@ def _grouped_kda_kernel(
     cu: cute.Tensor,
     ssm_idx: cute.Tensor,
     nat: cute.Tensor,
+    parents: cute.Tensor,
     state: cute.Tensor,
     src: cute.Tensor,
     src_idx: cute.Tensor,
@@ -647,6 +648,7 @@ def _grouped_kda_kernel(
     USE_L2: cutlass.Constexpr[int],
     USE_SRC: cutlass.Constexpr[int],
     VSPLIT: cutlass.Constexpr[int],
+    HAS_PARENTS: cutlass.Constexpr[int],
 ):
     tid, _, _ = cute.arch.thread_idx()
     hv, n, vz = cute.arch.block_idx()
@@ -786,6 +788,24 @@ def _grouped_kda_kernel(
         slot = slots[t]
         in_row = t < seq_len
         active = in_row & (slot >= 0)
+        if cutlass.const_expr(HAS_PARENTS == 1 and t > 0):
+            if active:
+                par = parents[n, t]
+                if par < 0:
+                    par = cutlass.Int32(t - 1)
+                if par >= t:
+                    par = cutlass.Int32(t - 1)
+                if par != t - 1:
+                    pslot = ssm_idx[n, par]
+                    if pslot >= 0:
+                        row_p = state[pslot, hv, v_idx, None]
+                        grow_p = cute.make_tensor(
+                            row_p.iterator,
+                            cute.make_layout((8, G, KS), stride=(1, KS * 8, 8)),
+                        )
+                        sbp = cute.make_rmem_tensor((8, G), state.element_type)
+                        cute.autovec_copy(grow_p[None, None, part], sbp)
+                        s.store(sbp.load().to(cutlass.Float32))
         if active:
             pidx = token_base + t
             ve = ves[t]
@@ -875,6 +895,7 @@ def _grouped_kda_host(
     cu: cute.Tensor,
     ssm_idx: cute.Tensor,
     nat: cute.Tensor,
+    parents: cute.Tensor,
     state: cute.Tensor,
     src: cute.Tensor,
     src_idx: cute.Tensor,
@@ -899,6 +920,7 @@ def _grouped_kda_host(
     USE_L2: cutlass.Constexpr[int],
     USE_SRC: cutlass.Constexpr[int],
     VSPLIT: cutlass.Constexpr[int],
+    HAS_PARENTS: cutlass.Constexpr[int],
 ):
     qt = q_total
     st0 = cute.assume(state_stride0, divby=8)
@@ -933,6 +955,9 @@ def _grouped_kda_host(
     sx1 = cute.make_tensor(
         src_idx.iterator, cute.make_layout((n_seq,), stride=(src_idx_stride,))
     )
+    vp2 = cute.make_tensor(
+        parents.iterator, cute.make_layout((n_seq, T), stride=(T, 1))
+    )
 
     kern = _grouped_kda_kernel(
         q3,
@@ -945,6 +970,7 @@ def _grouped_kda_host(
         cu,
         si2,
         nat,
+        vp2,
         st4,
         sr4,
         sx1,
@@ -962,6 +988,7 @@ def _grouped_kda_host(
         USE_L2,
         USE_SRC,
         VSPLIT,
+        HAS_PARENTS,
     )
     kern.launch(
         grid=(HV, n_seq, VSPLIT),
@@ -989,6 +1016,7 @@ def _get_grouped_compiled(
     cu_seqlens,
     ssm_state_indices,
     num_accepted_tokens,
+    verify_parents,
     initial_state,
     initial_state_source,
     initial_state_indices,
@@ -996,7 +1024,7 @@ def _get_grouped_compiled(
 ):
     fn = _grouped_compiled_cache.get(key)
     if fn is None:
-        D, T, H, HV, gm, hdb, bl, ul2, us, _state_dtype = key
+        D, T, H, HV, gm, hdb, bl, ul2, us, _state_dtype, hp = key
         KS = 4 if T == 1 else 2
         VSPLIT = 4
 
@@ -1018,6 +1046,7 @@ def _get_grouped_compiled(
                 dyn(cu_seqlens, 0),
                 dyn(ssm_state_indices, 1),
                 dyn(num_accepted_tokens, 0),
+                dyn(verify_parents, 0),
                 dyn(initial_state, 3),
                 dyn(initial_state_source, 3),
                 from_dlpack(
@@ -1044,6 +1073,7 @@ def _get_grouped_compiled(
                 ul2,
                 us,
                 VSPLIT,
+                hp,
                 options="--enable-tvm-ffi",
             )
 
@@ -1065,6 +1095,7 @@ def _get_grouped_compiled(
                         cu_seqlens,
                         ssm_state_indices,
                         num_accepted_tokens,
+                        verify_parents,
                         initial_state,
                         initial_state_source,
                         initial_state_indices,
@@ -1922,6 +1953,23 @@ def _run_flash_kda_decode(
     module.run(*common_args, int(beta_is_logit), _current_raw_stream(q.device))
 
 
+_VALIDATE_VERIFY_PARENTS = (
+    os.environ.get("FLASHINFER_VALIDATE_VERIFY_PARENTS", "0") == "1"
+)
+
+
+def _assert_verify_parents(parents: torch.Tensor) -> None:
+    """Device-side ``parent[i] < i`` check; FLASHINFER_VALIDATE_VERIFY_PARENTS=1 only."""
+    if not _VALIDATE_VERIFY_PARENTS:
+        return
+    steps = torch.arange(parents.shape[1], device=parents.device, dtype=parents.dtype)
+    lower = torch.where(steps == 0, -1, 0)
+    torch._assert_async(
+        ((parents >= lower) & (parents < steps.clamp_min(1))).all(),
+        "verify_parents[:, i] must be in [0, i) for i >= 1 (the root may be -1 or 0)",
+    )
+
+
 def run_recurrent_kda(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -1945,6 +1993,7 @@ def run_recurrent_kda(
     initial_state_indices: Optional[torch.Tensor] = None,
     beta_is_logit: bool = False,
     *,
+    verify_parents: Optional[torch.Tensor] = None,
     backend: Literal["cute-dsl", "cake", "auto"] = "cute-dsl",
 ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
     r"""Recurrent KDA (Kimi Delta Attention) decode kernel.
@@ -2038,6 +2087,20 @@ def run_recurrent_kda(
         beta_is_logit (bool):
             If True, apply sigmoid to ``beta`` inside the recurrent kernel.
             Default False preserves the pre-sigmoided input contract.
+        verify_parents (Optional[torch.Tensor]):
+            Int32 ``[N, 1+S]`` parent index of each draft token for
+            tree-structured drafts (spec mode only). Token ``i`` continues from
+            the state token ``verify_parents[n, i]`` left in its checkpoint
+            slot instead of from token ``i - 1``, so a fork reloads that slot.
+            Requires ``0 <= parent[i] < i`` for ``i >= 1`` (``-1`` is valid only
+            at index 0, it is not a second root); the root entry may be -1 or 0.
+            The slots of one row of ``ssm_state_indices`` must be distinct, since
+            a fork reloads a slot an earlier token wrote. Committing an accepted leaf needs no extra call: pass
+            ``num_accepted_tokens = leaf_index + 1`` on the next round. With
+            ``None`` the draft is a chain. Checked on device only when
+            ``FLASHINFER_VALIDATE_VERIFY_PARENTS=1``; with the check off, an
+            out-of-range parent or one whose slot is ``-1`` continues from
+            token ``i - 1``. Not supported with ``backend="cake"``.
         backend (Literal["cute-dsl", "cake", "auto"]):
             ``"cute-dsl"`` preserves the existing implementation.
             ``"cake"`` strictly selects one exported Cake specialization and
@@ -2076,6 +2139,11 @@ def run_recurrent_kda(
         raise ValueError(
             f"backend must be 'cute-dsl', 'cake', or 'auto', got {backend!r}"
         )
+    if verify_parents is not None:
+        if backend == "cake":
+            raise ValueError("verify_parents is not supported by backend='cake'")
+        if num_spec_tokens is None:
+            raise ValueError("verify_parents requires num_spec_tokens (spec decode)")
 
     B, T, H, K = q.shape
     _, _, HV, V = v.shape
@@ -2283,6 +2351,21 @@ def run_recurrent_kda(
         grid_seqs = N
         sequence_heads = grid_seqs * HV
         use_one_warp = NUM_TOKENS == 1 and sequence_heads >= ONE_WARP_MIN_SEQUENCE_HEADS
+        if verify_parents is not None:
+            if not isinstance(verify_parents, torch.Tensor):
+                raise TypeError("verify_parents must be a torch.Tensor")
+            if verify_parents.dtype != torch.int32:
+                raise TypeError(
+                    f"verify_parents must be int32, got {verify_parents.dtype}"
+                )
+            if verify_parents.device != device:
+                raise ValueError("verify_parents must be on the query device")
+            if tuple(verify_parents.shape) != (N, NUM_TOKENS):
+                raise ValueError(
+                    f"verify_parents must have shape [{N}, {NUM_TOKENS}], "
+                    f"got {list(verify_parents.shape)}"
+                )
+            _assert_verify_parents(verify_parents)
         if initial_state_indices is not None and initial_state_indices.shape[0] < N:
             raise ValueError(
                 "initial_state_indices must contain one entry per sequence, "
@@ -2745,6 +2828,12 @@ def run_recurrent_kda(
             USE_QK_NORM,
             HAS_SOURCE,
             state.dtype,
+            1 if verify_parents is not None else 0,
+        )
+        parents_grouped = (
+            verify_parents.contiguous().view(-1)
+            if verify_parents is not None
+            else dc["i32_1"]
         )
         compiled_grouped = _get_grouped_compiled(
             grouped_key,
@@ -2758,6 +2847,7 @@ def run_recurrent_kda(
             cu_grouped,
             state_indices_grouped,
             num_accepted_tokens_i32,
+            parents_grouped,
             state,
             source_grouped,
             source_indices_grouped,
@@ -2774,6 +2864,7 @@ def run_recurrent_kda(
             cu_grouped,
             state_indices_grouped,
             num_accepted_tokens_i32,
+            parents_grouped,
             state,
             source_grouped,
             source_indices_grouped,
