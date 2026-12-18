@@ -119,7 +119,7 @@ class DenseTopKHead:
         self._maxima = buffer(rows, self._groups)
         self._values = buffer(rows, k)
         self._ids = buffer(rows, k, dtype=torch.int64)
-        self._fell_back = buffer(dtype=torch.bool)
+        self._invalid = buffer(dtype=torch.bool)
         # Compile both kernel variants and build the top_k module now: a first
         # call inside CUDA graph capture must not compile.
         hidden = buffer(rows, depth, dtype=torch.bfloat16)
@@ -144,7 +144,7 @@ class DenseTopKHead:
         TopKHeadResult
             ``values`` (FP32, descending) and ``ids`` (int64) are views of
             buffers the head owns and the next call overwrites. Ties are
-            ordered by ascending token id. ``fell_back`` is always false: this
+            ordered by ascending token id. ``invalid`` is always false: this
             head has no condition under which its result is not valid. Scores
             must not be NaN.
         """
@@ -206,4 +206,4 @@ class DenseTopKHead:
             num_warps=4,
             enable_fp_fusion=False,
         )
-        return TopKHeadResult(self._values, self._ids, self._fell_back)
+        return TopKHeadResult(self._values, self._ids, self._invalid)

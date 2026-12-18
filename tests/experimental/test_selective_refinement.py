@@ -84,7 +84,7 @@ def _inputs(vocab, depth, rows, seed=0, device="cuda"):
 
 
 def _snapshot(result):
-    return result.values.clone(), result.ids.clone(), bool(result.fell_back)
+    return result.values.clone(), result.ids.clone(), bool(result.invalid)
 
 
 def _assert_same(got, expected):
@@ -394,7 +394,7 @@ def test_ties_are_ordered_by_token_id():
 
 
 @requires_sm100
-def test_fallback_flag_and_dense_rerun():
+def test_invalid_flag_and_dense_rerun():
     k, rows = 20, 32
     weight, hidden = _inputs(VOCAB, DEPTH, rows, seed=5)
     reference = selective_topk_head(weight, k, rows)
@@ -418,7 +418,7 @@ def test_fallback_flag_and_dense_rerun():
     assert not rerun[2]
     assert bool((rerun[0] == 0).all())
     assert torch.equal(rerun[1], recovered[1])
-    # The flag clears on the next call that needs no fallback.
+    # The flag clears on the next call whose result is valid.
     again = _snapshot(small.run(hidden))
     assert not again[2]
     _assert_same(again, expected)
@@ -488,15 +488,15 @@ def test_cuda_graph_replay_with_new_inputs():
         expected = _snapshot(eager._run_all_rows(fresh, live_rows=count))
         assert not got[2]
         _assert_same((got[0][:count], got[1][:count]), expected)
-    # The fallback flag is produced inside the graph and clears on the next
+    # The invalid flag is produced inside the graph and clears on the next
     # replay.
     staged.zero_()
     live.fill_(rows)
     graph.replay()
-    assert bool(captured.fell_back)
+    assert bool(captured.invalid)
     staged.copy_(hidden)
     graph.replay()
-    assert not bool(captured.fell_back)
+    assert not bool(captured.invalid)
     _assert_same(_snapshot(captured), _snapshot(eager.run(hidden)))
 
 

@@ -18,7 +18,7 @@ head = selective_topk_head(weight, k, rows)
 dense = dense_topk_head(weight, k, rows)
 
 result = head.run(hidden)
-if bool(result.fell_back):
+if bool(result.invalid):
     result = dense.run(hidden)
 values, ids = result.values, result.ids  # FP32 [rows, k] descending, int64 [rows, k]
 print(head.stats())

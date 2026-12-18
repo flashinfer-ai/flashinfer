@@ -30,7 +30,7 @@ MAX_BATCH_SIZE = 128
 class TopKHeadResult(NamedTuple):
     values: torch.Tensor  # [rows, k] float32, descending
     ids: torch.Tensor  # [rows, k] int64
-    fell_back: torch.Tensor  # 0-dim bool on the GPU
+    invalid: torch.Tensor  # 0-dim bool on the GPU
 
 
 class SelectiveTopKHead:
@@ -115,7 +115,7 @@ class SelectiveTopKHead:
         self._ids = buffer(m, k, dtype=torch.int64)
         self._live = buffer(dtype=torch.int32)
         self._err = buffer(dtype=torch.int32)
-        self._fell_back = buffer(dtype=torch.bool)
+        self._invalid = buffer(dtype=torch.bool)
         self._all_rows = False
 
         # Triton builds the TMA descriptor of ``rescore`` in memory it requests
@@ -174,7 +174,7 @@ class SelectiveTopKHead:
             ``values`` and ``ids`` are views of buffers the head owns and the
             next call overwrites. They have ``live_rows`` rows when it is an
             integer and ``max_batch_size`` rows otherwise. Ties are ordered by
-            ascending token id. When ``fell_back`` is true the values and ids
+            ascending token id. When ``invalid`` is true the values and ids
             are not valid and the caller reruns on the dense head
             (:func:`flashinfer.gemm.dense_topk_head`).
         """
@@ -232,7 +232,7 @@ class SelectiveTopKHead:
             shown = live_rows
         self._hidden[:rows].copy_(hidden)
         self._launch(penalty, all_rows)
-        return TopKHeadResult(self._values[:shown], self._ids[:shown], self._fell_back)
+        return TopKHeadResult(self._values[:shown], self._ids[:shown], self._invalid)
 
     def _launch(self, penalty: Optional[torch.Tensor], all_rows: bool = False) -> None:
         kn, tr = self._kernels, self._triton
@@ -341,7 +341,7 @@ class SelectiveTopKHead:
             full,
             num_warps=4,
         )
-        torch.ne(self._err, 0, out=self._fell_back)
+        torch.ne(self._err, 0, out=self._invalid)
         self._all_rows = all_rows
 
     def _kth_cutoff(self, source: torch.Tensor, tiles: int, reset: bool) -> None:
@@ -383,6 +383,6 @@ class SelectiveTopKHead:
             "rows_kept": sum(counts),
             "tiles": tiles,
             "waves": -(-tiles // self._programs),
-            "fell_back": error != 0,
+            "invalid": error != 0,
             "error_bits": error,
         }

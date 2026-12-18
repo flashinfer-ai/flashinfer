@@ -10,7 +10,7 @@ again in BF16.
 
 `flashinfer.gemm.dense_topk_head` prepares a dense head with the same output: a full
 BF16 projection followed by a grouped top-k. A caller reruns on it when the selective head sets
-its fallback flag, and uses it alone for inputs on which the screen keeps most of the vocabulary.
+its `invalid` flag, and uses it alone for inputs on which the screen keeps most of the vocabulary.
 It is described under [The dense head](#the-dense-head).
 
 ```
@@ -30,7 +30,7 @@ screen reads one byte per weight instead of two, and the BF16 pass then touches 
 can matter.
 
 It is experimental because it is a new algorithm that supports few configurations (one GPU
-architecture, one weight dtype, fixed `k` per head) and an API that returns a fallback flag the
+architecture, one weight dtype, fixed `k` per head) and an API that returns an `invalid` flag the
 caller has to act on.
 
 ## Usage
@@ -47,7 +47,7 @@ head = selective_topk_head(weight, k=20, max_batch_size=96)  # quantizes and com
 dense = dense_topk_head(weight, k=20, max_batch_size=96)     # the head to rerun on
 
 result = head.run(hidden, penalty)           # BF16 [96, D] hidden, optional penalty
-if bool(result.fell_back):
+if bool(result.invalid):
     result = dense.run(hidden, penalty)      # full BF16 projection, then top-k
 values, ids = result.values, result.ids      # FP32 [96, 20] descending, int64 [96, 20]
 ```
@@ -61,7 +61,7 @@ values, ids = result.values, result.ids      # FP32 [96, 20] descending, int64 [
   0-dim int32 CUDA tensor returns all rows and can change between replays of a CUDA graph.
 
 The returned `values` and `ids` are views of buffers the head owns, overwritten by the next call.
-A call allocates nothing after construction, so it can be captured in a CUDA graph; the fallback
+A call allocates nothing after construction, so it can be captured in a CUDA graph; the `invalid`
 flag is a GPU tensor produced inside the graph. `head.stats()` reports how many rows the last
 call kept. `examples/experimental/selective_refinement.py` runs a call and samples from the
 result.
@@ -82,9 +82,9 @@ guarantee. A dense GEMM accumulates in a different order, so a score can differ 
 ids were equal to BF16 `F.linear` followed by a stable sort; the tests assert agreement within
 one BF16 step and print the number of differing entries.
 
-## The fallback flag
+## The `invalid` flag
 
-`fell_back` is true when the selective result is not valid. There are four conditions:
+`invalid` is true when the selective result is not valid. There are four conditions:
 
 1. A group of 32 hidden rows needs more than `max_candidates` vocabulary rows. This cannot
    happen with the default `max_candidates = V`.
@@ -127,7 +127,7 @@ out.
 `max_batch_size` rows. Its result equals the plain path on the same logits (the projection, then
 a stable sort) in scores, token ids and order, with ties by ascending token id; a score of `-0.0`
 is returned as `0.0`. With `projection="torch"` the tests check this against `F.linear`. Scores
-must not be NaN. `fell_back` is always false. The call can be captured in a CUDA graph;
+must not be NaN. `invalid` is always false. The call can be captured in a CUDA graph;
 `flashinfer.top_k` allocates its two small outputs per call.
 
 ## Memory
@@ -192,11 +192,11 @@ environment of this run.
 
 On these inputs the selective head rescored 5,016 to 8,390 (group, token) pairs per call out of
 744,960 (3 groups of 32 rows, 248,320 tokens), in one round of rescoring programs, and never set
-`fell_back`. All 7,680 scores and ids of the selective head and of the dense head were equal to
+`invalid`. All 7,680 scores and ids of the selective head and of the dense head were equal to
 `F.linear` followed by a stable sort.
 
 ## Ownership and graduation
 
-Owner: Anerudhan Gopal (GitHub `Anerudhan`). Graduation needs a settled definition of the fallback
+Owner: Anerudhan Gopal (GitHub `Anerudhan`). Graduation needs a settled definition of the `invalid`
 flag, a decision on where the choice between the head and a dense head belongs, a trace template
 and use in a serving engine. The module is removed if that use does not arrive or its tests break.

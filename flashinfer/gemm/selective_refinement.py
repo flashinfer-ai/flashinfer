@@ -59,14 +59,14 @@ def selective_topk_head(
         batch may hold fewer live rows (``live_rows``).
     max_candidates : Optional[int]
         Longest list of rows a group of 32 hidden states may rescore. A call
-        that needs more sets ``fell_back``. Defaults to ``V``, which never cuts
+        that needs more sets ``invalid``. Defaults to ``V``, which never cuts
         a list.
 
     Returns
     -------
     SelectiveTopKHead
         ``head.run(hidden, penalty=None, *, live_rows=None)`` returns
-        ``(values, ids, fell_back)``. When ``fell_back`` is true the caller
+        ``(values, ids, invalid)``. When ``invalid`` is true the caller
         reruns on :func:`dense_topk_head`. See
         ``flashinfer/experimental/selective_refinement/README.md``.
     """
@@ -90,7 +90,7 @@ def dense_topk_head(
     a grouped top-k: the largest score of each group of 16 consecutive tokens,
     the best groups by ``flashinfer.top_k``, and a sort of the tokens in those
     groups. Its output has the layout of :func:`selective_topk_head`, and a
-    caller reruns on it when that head sets ``fell_back``.
+    caller reruns on it when that head sets ``invalid``.
 
     Parameters
     ----------
@@ -109,8 +109,8 @@ def dense_topk_head(
     Returns
     -------
     DenseTopKHead
-        ``head.run(hidden, penalty=None)`` returns ``(values, ids, fell_back)``
-        with ``fell_back`` always false. ``head.projection`` names the
+        ``head.run(hidden, penalty=None)`` returns ``(values, ids, invalid)``
+        with ``invalid`` always false. ``head.projection`` names the
         projection that runs.
     """
     _check_arguments(weight, k, max_batch_size)
