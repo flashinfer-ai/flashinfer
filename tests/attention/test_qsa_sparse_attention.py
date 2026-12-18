@@ -919,6 +919,8 @@ def test_contract_violations_raise_value_error():
     bad_gate["output_gate"] = strided
     with pytest.raises(ValueError, match="output_gate"):
         run_api(bad_gate, backend="specialized")
+    with pytest.raises(ValueError, match="overlap"):
+        run_api(inputs, out=inputs["output_gate"], backend="specialized")
 
 
 @pytest.mark.parametrize("lengths", [(6001, 5999), (8001, 5999), (8192, 8191)])

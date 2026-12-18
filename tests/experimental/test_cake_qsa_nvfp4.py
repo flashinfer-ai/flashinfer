@@ -987,7 +987,10 @@ def test_rejects_invalid_inputs(monkeypatch):
         {"logical_indices": indices.long()},
         {"token_to_req": token_to_req[:-1]},
         {"k_scale": None},
+        {"k_scale": float("nan")},
+        {"v_scale": 1.0e40},
         {"output_gate": gate.half()},
+        {"out": gate},
         {"workspace_buffer": torch.empty(8, dtype=torch.uint8, device="cuda")},
     ):
         with pytest.raises(ValueError):

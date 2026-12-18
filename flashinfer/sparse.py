@@ -2795,6 +2795,19 @@ def _qsa_sparse_paged_attention_specialized(
         ),
         "all tensors must be on the same device",
     )
+    _check_no_storage_overlap(
+        out,
+        "out",
+        (
+            ("q", q),
+            ("k_cache", k_cache),
+            ("v_cache", v_cache),
+            ("logical_indices", logical_indices),
+            ("block_table", block_table),
+            ("token_to_req", token_to_req),
+            ("output_gate", output_gate),
+        ),
+    )
     if num_rows == 0:
         return out
     from .triton.kernels import qsa_sparse_attention as _specialized_impl

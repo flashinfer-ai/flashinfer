@@ -267,8 +267,8 @@ def _tensor_byte_range(tensor: torch.Tensor) -> Optional[tuple[int, int]]:
         for size, stride in zip(tensor.shape, tensor.stride(), strict=True)
         if size > 1
     ]
-    low = min(0, min(offsets, default=0))
-    high = max(0, max(offsets, default=0))
+    low = sum(min(0, offset) for offset in offsets)
+    high = sum(max(0, offset) for offset in offsets)
     return first + low * elem_size, first + (high + 1) * elem_size
 
 

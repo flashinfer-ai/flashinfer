@@ -2265,6 +2265,39 @@ def test_writable_layout_overlap_validation():
             )
 
 
+@pytest.mark.cpu_only
+def test_storage_overlap_validation_covers_multidimensional_spans():
+    storage = torch.empty(256, dtype=torch.float16)
+    source = torch.as_strided(storage, (2, 4, 16), (64, 16, 1))
+    overlapping = torch.as_strided(storage, (2, 4, 16), (64, 16, 1), 70)
+    with pytest.raises(ValueError, match="overlap"):
+        qsa_native_mod._check_no_storage_overlap(overlapping, "out", (("q", source),))
+    adjacent = torch.as_strided(storage, (2, 4, 16), (64, 16, 1), 128)
+    qsa_native_mod._check_no_storage_overlap(adjacent, "out", (("q", source),))
+
+
+@pytest.mark.cpu_only
+def test_specialized_qsa_rejects_output_overlap():
+    q = torch.empty(1, 6, 256, dtype=torch.bfloat16)
+    k_cache = torch.empty(1, 64, 1, 256, dtype=torch.float8_e4m3fn)
+    logical_indices = torch.full((1, 2052), -1, dtype=torch.int32)
+    block_table = torch.zeros(1, 1, dtype=torch.int32)
+    token_to_req = torch.zeros(1, dtype=torch.int32)
+    gate = torch.empty_like(q)
+    with pytest.raises(ValueError, match="overlap"):
+        sparse_mod._qsa_sparse_paged_attention_specialized(
+            q,
+            k_cache,
+            torch.empty_like(k_cache),
+            logical_indices,
+            block_table,
+            token_to_req,
+            gate,
+            output_gate=gate,
+            automatic=False,
+        )
+
+
 def test_public_apis_accept_singleton_last_dim_with_non_unit_stride():
     attn = _make_attention_case(
         torch.float16,

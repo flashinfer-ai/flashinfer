@@ -180,6 +180,11 @@ from typing import Any, Callable, Optional
 import torch
 
 from . import cake_jit
+from ...qsa_native import (
+    _check_no_aliased_rows,
+    _check_no_storage_overlap,
+    _check_scale,
+)
 
 HEAD_DIM = 256
 TILE_TOKENS = cake_jit.TILE_TOKENS
@@ -1039,6 +1044,17 @@ def qsa_sparse_paged_attention(
         raise ValueError("token_to_req must be contiguous int32 [rows]")
     if k_scale is None or v_scale is None:
         raise ValueError("k_scale and v_scale are required")
+    score_factor = _LOG2E / _SQRT_HEAD_DIM
+    score_scale = (
+        _check_scale(
+            k_scale,
+            "k_scale",
+            "qsa_sparse_paged_attention",
+            scale_factor=score_factor,
+        )
+        * score_factor
+    )
+    output_scale = _check_scale(v_scale, "v_scale", "qsa_sparse_paged_attention")
     if not (
         output_gate.shape == q_shape
         and output_gate.dtype == torch.bfloat16
@@ -1122,6 +1138,22 @@ def qsa_sparse_paged_attention(
         raise ValueError(
             "out needs a contiguous last dim and 16-byte aligned base and strides"
         )
+    _check_no_aliased_rows(out, "out")
+    _check_no_storage_overlap(
+        out,
+        "out",
+        (
+            ("q", q),
+            ("k_cache", k_cache),
+            ("v_cache", v_cache),
+            ("k_sf", k_sf),
+            ("v_sf", v_sf),
+            ("logical_indices", logical_indices),
+            ("block_table", block_table),
+            ("token_to_req", token_to_req),
+            ("output_gate", output_gate),
+        ),
+    )
     if num_rows == 0:
         return out
 
@@ -1177,8 +1209,8 @@ def qsa_sparse_paged_attention(
         table_stride[0],
         out_stride[0],
         out_stride[1],
-        float(k_scale) * _LOG2E / _SQRT_HEAD_DIM,  # score_scale
-        float(v_scale),  # output_scale
+        score_scale,
+        output_scale,
         num_rows,
         table_shape[0],  # num_requests
         num_blocks,
