@@ -535,7 +535,11 @@ def testRmsnorm(args):
                 cur_res["eps"] = eps
                 cur_res["enable_pdl"] = enable_pdl
                 cur_res["backend"] = backend
-                cur_res["resolved_backend"] = _resolved_norm_backend(device)
+                cur_res["resolved_backend"] = (
+                    backend
+                    if backend == "batch_invariant"
+                    else _resolved_norm_backend(device)
+                )
                 cur_res["case_tag"] = args.case_tag
                 res.append(cur_res)
     return res

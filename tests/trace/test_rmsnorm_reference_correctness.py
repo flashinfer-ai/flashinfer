@@ -1,7 +1,9 @@
 """Reference correctness test for the rmsnorm trace API."""
 
-import torch
+import importlib.util
+
 import pytest
+import torch
 
 from tests.trace.reference_utils import (
     _assert_finite,
@@ -29,18 +31,22 @@ def test_rmsnorm_reference_correctness(shape_kwargs):
 
 
 def _batch_invariant_class_runs_here() -> bool:
+    """The class's prerequisites: an SM100 / SM103 / SM107 device and a cuDNN Frontend with the engine."""
     if not torch.cuda.is_available():
         return False
-    import flashinfer.batch_invariant as bi
     from flashinfer.norm.batch_invariant.api import ARCHS
+    from flashinfer.utils import get_compute_capability
 
-    if not bi.is_supported_device(torch.device("cuda"), ARCHS):
+    if get_compute_capability(torch.device("cuda")) not in ARCHS:
         return False
     try:
-        bi.fingerprint("rmsnorm", hidden=128, dtype=torch.bfloat16)
-    except bi.BatchInvariantUnsupportedError:
+        import cudnn
+    except ModuleNotFoundError:
         return False
-    return True
+    return (
+        hasattr(getattr(cudnn, "numerical_note", None), "BATCH_INVARIANT")
+        and importlib.util.find_spec("cudnn.norm.batch_invariant") is not None
+    )
 
 
 @pytest.mark.skipif(

@@ -215,7 +215,7 @@ def test_matches_reference(dtype, hidden, rows):
 def test_an_fp32_out_holds_the_unrounded_y():
     x, w = adversarial(19, 4096, torch.bfloat16, 3), weight(4096, torch.bfloat16)
     out = torch.empty(19, 4096, dtype=torch.float32, device="cuda")
-    bi_rmsnorm(x, w, out=out)
+    assert bi_rmsnorm(x, w, out=out) is out
     assert same(out, reference(x, w))
 
 
@@ -289,6 +289,7 @@ def test_a_new_layout_is_not_built_inside_a_capture(monkeypatch):
     assert same(bi_rmsnorm(x, w), reference(x, w).to(torch.bfloat16))
 
 
+@pytest.mark.gpu_resources(count=2)
 @needs_device
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two GPUs")
 def test_a_capture_on_the_operands_gpu_is_seen_from_another_gpu(monkeypatch):
@@ -326,6 +327,39 @@ def test_enable_pdl_is_accepted_and_keeps_the_bits():
     plain = bi_rmsnorm(x, w, enable_pdl=False)
     for pdl in (True, None):
         assert same(bi_rmsnorm(x, w, enable_pdl=pdl), plain)
+
+
+@needs_device
+def test_concurrent_first_calls_share_one_graph():
+    """Threads making the first calls of one graph's layouts at once get one graph instance, the one the process keeps
+    (a captured CUDA graph may launch the graph of any of those layouts)."""
+    import threading
+
+    hidden = 2816  # no other test builds this graph: the calls below are its first
+    x, w = adversarial(8, hidden, torch.bfloat16, 21), weight(hidden, torch.bfloat16)
+    barrier, results = threading.Barrier(4), {}
+
+    def first_call(rows):
+        barrier.wait()
+        results[rows] = bi_rmsnorm(x[:rows].clone(), w)
+
+    threads = [
+        threading.Thread(target=first_call, args=(rows,)) for rows in (2, 3, 5, 7)
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    graphs = {
+        id(call.graph)
+        for key, call in cudnn_rmsnorm._LAYOUTS.items()
+        if key[0][0][-1] == hidden
+    }
+    assert len(graphs) == 1, len(graphs)
+    kept = [g for spec, g in cudnn_rmsnorm._GRAPHS.items() if spec.hidden == hidden]
+    assert graphs == {id(kept[0])} and len(kept) == 1
+    for rows, y in results.items():
+        assert same(y, reference(x[:rows], w).to(torch.bfloat16)), rows
 
 
 @needs_device
@@ -402,7 +436,7 @@ def test_operand_layouts_and_output_and_weight_dtypes_agree():
     assert same(bi_rmsnorm(wide[:, 128:256], w), y)
     assert same(bi_rmsnorm(x.view(32, 8, 128), w).view(256, 128), y)
     out32 = torch.empty(256, 128, dtype=torch.float32, device="cuda")
-    bi_rmsnorm(x, w, out=out32)
+    assert bi_rmsnorm(x, w, out=out32) is out32
     assert same(out32.to(torch.bfloat16), y)
     assert same(bi_rmsnorm(x, w.float()), y)
 
@@ -423,7 +457,8 @@ def test_lazy_negative_views_raise_cold_and_warm():
     }
     with pytest.raises(BatchInvariantUnsupportedError, match="negative bit"):
         negated["input"]()  # the layout's first call
-    want = bi_rmsnorm(x, w, out=out).clone()
+    assert bi_rmsnorm(x, w, out=out) is out
+    want = out.clone()
     for name, run in negated.items():
         with pytest.raises(
             BatchInvariantUnsupportedError, match=f"{name} with the negative bit"
@@ -455,6 +490,8 @@ def test_unsupported_inputs_raise_and_nothing_falls_back():
     fused = torch.empty(16, 12 * 128, dtype=torch.bfloat16, device="cuda")
     with pytest.raises(BatchInvariantUnsupportedError, match="one stride"):
         bi_rmsnorm(fused[:, : 8 * 128].view(16, 8, 128), weight(128, torch.bfloat16))
+    with pytest.raises(BatchInvariantUnsupportedError, match="hidden size 0"):
+        bi_rmsnorm(x[:, :0], w[:0])
     rows = torch.empty(17, 4096, dtype=torch.bfloat16, device="cuda")
     rows[:16] = x
     with pytest.raises(BatchInvariantUnsupportedError, match="overlap|disjoint"):

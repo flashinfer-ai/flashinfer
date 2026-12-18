@@ -99,8 +99,24 @@ def _cudnn_type(cudnn, dtype: torch.dtype):
     }[dtype]
 
 
-@functools.cache
+#: The built graphs, one instance per spec, kept for the process.
+_GRAPHS: dict = {}
+_GRAPH_LOCK = threading.Lock()
+
+
 def _graph(spec: _Spec):
+    """The graph of ``spec``, built once under a lock: every caller gets the instance the process keeps, which a captured
+    CUDA graph may launch."""
+    graph = _GRAPHS.get(spec)
+    if graph is None:
+        with _GRAPH_LOCK:
+            graph = _GRAPHS.get(spec)
+            if graph is None:
+                graph = _GRAPHS[spec] = _build_graph(spec)
+    return graph
+
+
+def _build_graph(spec: _Spec):
     """The override-shape graph of ``spec``, declared for one row; every call overrides the row axes."""
     cudnn = frontend()
     _configure_cudnn_compiled_cache()

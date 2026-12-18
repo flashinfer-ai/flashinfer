@@ -53,6 +53,8 @@ def check_operands(
         if t.dtype not in DTYPES:
             raise unsupported(CLASS, f"{name} dtype {t.dtype}", dtypes)
     hidden = input.shape[-1]
+    if hidden <= 0:
+        raise unsupported(CLASS, f"hidden size {hidden}", "a positive hidden size")
     if (
         weight.device != input.device
         or weight.shape != (hidden,)
