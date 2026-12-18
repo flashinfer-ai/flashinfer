@@ -840,6 +840,55 @@ class TestSaveKeepsAnotherWritersEntry:
         assert self._saved(path) == {self._key("op1"): 2}
         assert self._saved(other) == {self._key("op1"): 2}
 
+    @pytest.mark.cpu_only
+    def test_saved_winner_beats_entry_loaded_from_another_file(self, tmp_path):
+        """A winner already saved here is not replaced by an entry that was
+        loaded from a different file, when nothing changed this file."""
+        path, other = str(tmp_path / "cache.json"), str(tmp_path / "other.json")
+        self._save(self._process(), other, "op1", 5)
+        tuner = self._process()
+        self._save(tuner, path, "op1", 1)
+        assert tuner.load_configs(other)  # loads op1 = 5
+        self._save(tuner, path)
+        assert self._saved(path) == {self._key("op1"): 1}
+
+    @pytest.mark.cpu_only
+    def test_blocked_winner_stays_unsaved_until_it_is_allowed(self, tmp_path):
+        """A tuned winner the save skipped as blocklisted was not written, so
+        a later save writes it once the blocklist permits it."""
+        path = str(tmp_path / "cache.json")
+        self._save(self._process(), path, "op1", 1)
+        tuner = self._process()
+        assert tuner.load_configs(path)
+        _populate_cache(tuner, FakeRunnerA(), "op1", self.PROFILE, 2)  # re-tune
+        assert tuner.load_configs(path)  # reload the old file: op1 = 1
+        listing = tmp_path / "blocklist.json"
+        listing.write_text(json.dumps({"invalid_tactics": {"op1::FakeRunnerA": [2]}}))
+        tuner._blocklist.load(str(listing))
+        tuner.save_configs(path)  # skips the blocked winner
+        assert self._saved(path) == {self._key("op1"): 1}
+        listing.write_text(json.dumps({"invalid_tactics": {"op1::FakeRunnerA": [99]}}))
+        tuner._blocklist.load(str(listing))
+        tuner.save_configs(path)
+        assert self._saved(path) == {self._key("op1"): 2}
+
+    @pytest.mark.cpu_only
+    def test_loaded_namespace_reaches_another_existing_file(self, tmp_path):
+        """A namespace this process loaded but did not change fills a
+        different existing file that lacks it; the same file keeps another
+        writer's update."""
+        path, other = str(tmp_path / "cache.json"), str(tmp_path / "other.json")
+        key = autotuner_module._NAMESPACED_RECORDS_KEY
+        writer = self._process()
+        writer.publish_namespaced_records("ns", {"k": 1})
+        writer.save_configs(path)
+        self._save(self._process(), other, "op1", 5)  # existing, no "ns"
+        loader = self._process()
+        assert loader.load_configs(path)
+        loader.save_configs(other)
+        with open(other) as f:
+            assert json.load(f)[key]["ns"] == {"k": 1}
+
 
 # ---------------------------------------------------------------------------
 # Tests: file cache key collision (reproduces GitHub issue #3363)

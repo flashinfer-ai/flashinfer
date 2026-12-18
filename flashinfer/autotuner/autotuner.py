@@ -5875,8 +5875,10 @@ class AutoTuner:
 
         When configs were previously loaded via ``load_configs()``, those
         entries are included in the output as well (with in-memory profiling
-        results taking priority for overlapping keys). This ensures the saved
-        file is always a complete, self-contained config. A loaded entry does
+        results taking priority for overlapping keys, except a winner already
+        saved to this file, which yields to a different loaded entry). This
+        ensures the saved file is always a complete, self-contained config. A
+        loaded entry does
         not replace an entry another writer saved over it in this file since
         this process loaded it from there. Entries include their
         replay/L2 measurement policy when known, so tuning can reuse results
@@ -5950,6 +5952,10 @@ class AutoTuner:
             # Tuned winners that replace a loaded entry in this save, as
             # (runner, tactic, policy, selection) for _file_configs below.
             retuned_loaded: dict[str, tuple[str, Any, Any, Any]] = {}
+            # Unsaved winners the overlay skipped as blocklisted, and those it
+            # wrote: a skipped winner stays unsaved for this file.
+            blocked_unsaved: set[str] = set()
+            written_unsaved: set[str] = set()
 
             # Overlay in-memory profiling results: unsaved results take priority
             # over loaded configs; already-saved results fill missing keys without
@@ -5960,29 +5966,40 @@ class AutoTuner:
                 # Use hash-free key including extras so runner specific parameters
                 # are preserved across save or load.
                 file_key = cache_key.file_key
+                is_unsaved = file_key in unsaved_tuned_file_keys
                 if self._blocklist.is_blocked(
                     cache_key.custom_op, cache_key.runner_class_name, tactic
                 ):
-                    continue
-                if (
-                    file_key not in unsaved_tuned_file_keys
-                    and file_key in loaded_file_keys
-                ):
+                    if is_unsaved:
+                        blocked_unsaved.add(file_key)
                     continue
 
                 # Store runner class name (not positional index) for robustness
                 tactic_json = _tactic_to_json(tactic)
-                configs[file_key] = [cache_key.runner_class_name, tactic_json]
+                entry = [cache_key.runner_class_name, tactic_json]
                 policy = self._profiling_cache_policies.get((None, cache_key))
                 selection = None
                 if policy is not None:
-                    configs[file_key].append(policy)
+                    entry.append(policy)
                     # How the winner was chosen follows its policy, so that
                     # loaders reading only [runner, tactic, policy] still work.
                     selection = self._profiling_cache_selections.get((None, cache_key))
                     if selection is not None:
-                        configs[file_key].append(selection)
-                if file_key in loaded_file_keys:
+                        entry.append(selection)
+                # An already-saved winner yields to a loaded entry unless this
+                # file last held that very winner (what it received from this
+                # process's own save): an entry loaded from another file must
+                # not replace it.
+                if (
+                    not is_unsaved
+                    and file_key in loaded_file_keys
+                    and json.loads(json.dumps(entry)) != loaded_here.get(file_key)
+                ):
+                    continue
+                configs[file_key] = entry
+                if is_unsaved:
+                    written_unsaved.add(file_key)
+                if is_unsaved and file_key in loaded_file_keys:
                     retuned_loaded[file_key] = (
                         cache_key.runner_class_name,
                         tactic,
@@ -6078,9 +6095,14 @@ class AutoTuner:
                 configs = disk_configs
                 original_metadata = disk_meta
                 if isinstance(disk_namespaced_records, dict):
-                    for ns in dirty_namespaces:
-                        if ns in namespaced_records:
-                            disk_namespaced_records[ns] = namespaced_records[ns]
+                    # Changed namespaces replace the file's; the others only
+                    # fill a namespace the file lacks, so another writer's
+                    # update is kept.
+                    for ns, records in namespaced_records.items():
+                        if ns in dirty_namespaces:
+                            disk_namespaced_records[ns] = records
+                        else:
+                            disk_namespaced_records.setdefault(ns, records)
                     namespaced_records = disk_namespaced_records
             # else: the on-disk entries were tuned in an environment the
             # writer could not identify ("unknown") — drop them and replace
@@ -6145,8 +6167,13 @@ class AutoTuner:
             saved_here = self._loaded_file_entries.setdefault(abs_path, {})
             saved_here.update(normalized_written)
             # This file now holds these winners; other files still need them.
+            # A winner skipped as blocklisted was not written: it stays unsaved.
             self._saved_tuned_generations.setdefault(abs_path, {}).update(
-                unsaved_tuned_generations
+                {
+                    file_key: generation
+                    for file_key, generation in unsaved_tuned_generations.items()
+                    if file_key not in blocked_unsaved - written_unsaved
+                }
             )
             # A loaded entry that this save replaced with a tuned winner is
             # superseded: later saves (to any file) must not write it back.
