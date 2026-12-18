@@ -411,6 +411,28 @@ def test_operand_layouts_and_output_and_weight_dtypes_agree():
 
 
 @needs_device
+def test_lazy_negative_views_raise_cold_and_warm():
+    """An operand with the negative bit set has the layout and the storage of the tensor it negates, so it would compute
+    with the wrong sign: it raises on a layout's first call and after a warm call of that layout."""
+    x, w = adversarial(3, 192, torch.bfloat16, 20), weight(192, torch.bfloat16)
+    out = torch.empty_like(x)
+    negated = {
+        "input": lambda: bi_rmsnorm(torch._neg_view(x), w, out=out),
+        "weight": lambda: bi_rmsnorm(x, torch._neg_view(w), out=out),
+        "out": lambda: bi_rmsnorm(x, w, out=torch._neg_view(out)),
+    }
+    with pytest.raises(BatchInvariantUnsupportedError, match="negative bit"):
+        negated["input"]()  # the layout's first call
+    want = bi_rmsnorm(x, w, out=out).clone()
+    for name, run in negated.items():
+        with pytest.raises(
+            BatchInvariantUnsupportedError, match=f"{name} with the negative bit"
+        ):
+            run()
+    assert same(bi_rmsnorm(x, w, out=out), want)
+
+
+@needs_device
 def test_unsupported_inputs_raise_and_nothing_falls_back():
     x, w = adversarial(16, 4096, torch.bfloat16, 15), weight(4096, torch.bfloat16)
     with pytest.raises(BatchInvariantUnsupportedError, match="weight"):

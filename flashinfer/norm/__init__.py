@@ -1331,7 +1331,8 @@ def rmsnorm(
         Every backend honours it the same way: ``None`` and ``True`` launch
         with PDL where the device supports it, ``False`` without. It does not
         change which backend ``"auto"`` selects, so toggling PDL preserves
-        the numerical behavior.
+        the numerical behavior. With ``batch_invariant=True`` it has no
+        effect: the batch-invariant class launches without PDL.
     backend: str
         One of ``("auto", "specialized", "cuda", "cute-dsl")``.
         ``"specialized"`` selects the specialized SM90 serve-shape kernel,
@@ -1364,8 +1365,7 @@ def rmsnorm(
         batch or the other rows, and the result is deterministic. This mode
         requires a cuDNN Frontend with the ``batch_invariant_rmsnorm`` engine
         (``nvidia-cudnn-frontend >= 1.34``) on SM100 / SM103 / SM107. Its bits
-        may differ from the regular backends' in the last place, and
-        ``enable_pdl`` has no effect: the class launches without PDL. Unsupported
+        may differ from the regular backends' in the last place. Unsupported
         inputs raise
         :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`
         instead of falling back. See ``flashinfer/batch_invariant/README.md``.

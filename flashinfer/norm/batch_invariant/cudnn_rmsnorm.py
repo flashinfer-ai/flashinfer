@@ -206,6 +206,23 @@ def _layout(t: torch.Tensor) -> tuple:
     return (t.shape, t.stride(), t.dtype, t.device)
 
 
+def _refuse_negative_views(
+    input: torch.Tensor, weight: torch.Tensor, out: torch.Tensor
+) -> None:
+    """Raise for an operand with the negative bit set. Its layout and its storage are those of the tensor it negates,
+    and the engine reads the storage, so the call would compute with the wrong sign."""
+    names = [
+        name
+        for name, t in (("input", input), ("weight", weight), ("out", out))
+        if t.is_neg()
+    ]
+    raise unsupported(
+        CLASS,
+        f"{' and '.join(names)} with the negative bit set (a lazy negative view)",
+        "tensors without the negative bit: call .resolve_neg() first",
+    )
+
+
 def _prepare(input: torch.Tensor, weight: torch.Tensor, out: torch.Tensor) -> _Call:
     check_operands(input, weight, out)
     frontend()
@@ -232,6 +249,9 @@ def rmsnorm(
     input: torch.Tensor, weight: torch.Tensor, eps: float, out: torch.Tensor
 ) -> None:
     """Run the class on ``input`` into ``out`` (the operands of :func:`.api.rmsnorm_batch_invariant`)."""
+    # On every call: the negative bit is not part of the layout, so a cached layout does not cover it.
+    if input.is_neg() or weight.is_neg() or out.is_neg():
+        _refuse_negative_views(input, weight, out)
     key = (_layout(input), _layout(weight), _layout(out))
     call = _LAYOUTS.get(key)
     if call is None:

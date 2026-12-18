@@ -11,7 +11,8 @@ by the hidden size and the input dtype. ``cudnn_rmsnorm.class_name`` names the c
 The layouts the class serves are rows at one row stride (2-D rows, slices of wider rows, and ``[tokens, heads,
 hidden]`` views whose heads continue the token), into an ``out`` that does not overlap ``input``. A ``[tokens, heads,
 hidden]`` view whose rows are not at one stride, such as the query heads of a fused QKV projection, raises
-:class:`~flashinfer.batch_invariant.BatchInvariantUnsupportedError`; the engine refuses an overlapping ``out``.
+:class:`~flashinfer.batch_invariant.BatchInvariantUnsupportedError`, and so does an operand with the negative bit
+set (a lazy negative view); the engine refuses an overlapping ``out``.
 The class launches without programmatic dependent launch: ``enable_pdl`` is accepted and has no effect.
 """
 
