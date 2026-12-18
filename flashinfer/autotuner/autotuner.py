@@ -44,7 +44,11 @@ from flashinfer.utils import (
 
 from flashinfer.jit.core import logger
 from flashinfer.version import __version__ as _flashinfer_version
-from flashinfer.autotuner._graph_timing import profile_graph_pool
+from flashinfer.autotuner._graph_timing import (
+    EventSamples,
+    StampSamples,
+    profile_graph_pool,
+)
 from flashinfer.autotuner.initializers import (
     TensorInitializer,
     autotuner_initializer_rand_scaled,
@@ -2073,6 +2077,13 @@ class _CuptiInfraError(RuntimeError):
     another profiler holding the legacy single-subscriber slot.  Distinct
     from kernel failures so the caller can fall back to CUDA events for the
     process instead of marking every tactic as failed."""
+
+
+def _cold_l2_stamp() -> Optional[Callable[[torch.Tensor], None]]:
+    """Stamp kernel for cold-L2 graph samples, or None to time them with events."""
+    if os.getenv("FLASHINFER_AUTOTUNE_TIMER", "").lower() == "cuda_event":
+        return None
+    return get_globaltimer_kernel()
 
 
 def _sync_cupti_status(status: int) -> int:
@@ -5109,6 +5120,12 @@ class AutoTuner:
             num_samples = repeat * profile_replays
             graph = torch.cuda.CUDAGraph() if tuning_config.use_cuda_graph else None
             chain = graph is not None and tuning_config.uses_cold_chain
+            stamp = _cold_l2_stamp() if graph is not None else None
+            clock = (
+                EventSamples(num_samples)
+                if stamp is None
+                else StampSamples(num_samples, stamp, device)
+            )
 
             def _run_once(profile_inputs):
                 runner(profile_inputs, tactic=tactic, **kwargs)
@@ -5116,11 +5133,15 @@ class AutoTuner:
             captured_batches = (
                 input_tensor_batches if chain else input_tensor_batches[-1:]
             )
+
+            def _run_captured():
+                for profile_inputs in captured_batches:
+                    _run_once(profile_inputs)
+
             with torch.cuda.stream(stream):
                 if graph is not None:
                     with torch.cuda.graph(graph, pool=profile_graph_pool()):
-                        for profile_inputs in captured_batches:
-                            _run_once(profile_inputs)
+                        clock.capture(_run_captured)
                     # Exercise the captured graph before collecting samples;
                     # every measured replay below is cold independently.
                     warm_start = torch.cuda.Event(enable_timing=True)
@@ -5139,17 +5160,19 @@ class AutoTuner:
                             int(self._COLD_CHAIN_SAMPLE_BUDGET_MS // chain_ms),
                         ),
                     )
-                starts = [
-                    torch.cuda.Event(enable_timing=True) for _ in range(num_samples)
-                ]
-                ends = [
-                    torch.cuda.Event(enable_timing=True) for _ in range(num_samples)
-                ]
                 delay_kernel_time_usec = (
                     self._CUDA_GRAPH_DELAY_MICRO_SECS
                     if graph is not None
                     else self.stream_delay_micro_secs
                 )
+
+                def launch_sample(sample_idx: int) -> None:
+                    if graph is not None:
+                        graph.replay()
+                    else:
+                        _run_once(
+                            input_tensor_batches[sample_idx % len(input_tensor_batches)]
+                        )
 
                 def run_samples(begin: int, end: int) -> None:
                     # The delay kernel keeps host launch overhead out of the
@@ -5158,20 +5181,11 @@ class AutoTuner:
                         delay_kernel(delay_kernel_time_usec)
                     for sample_idx in range(begin, end):
                         l2_flush()
-                        starts[sample_idx].record(stream)
-                        if graph is not None:
-                            graph.replay()
-                        else:
-                            _run_once(
-                                input_tensor_batches[
-                                    sample_idx % len(input_tensor_batches)
-                                ]
-                            )
-                        ends[sample_idx].record(stream)
+                        clock.launch(sample_idx, lambda: launch_sample(sample_idx))
                     stream.synchronize()
 
                 def median_of(count: int) -> float:
-                    samples = [starts[i].elapsed_time(ends[i]) for i in range(count)]
+                    samples = clock.milliseconds(count)
                     return statistics.median(samples) / len(captured_batches)
 
                 first = num_samples
@@ -5361,6 +5375,9 @@ class AutoTuner:
                     # Loading the delay helper after candidate warmup can skew
                     # the first candidate. Initialize it before warming inputs.
                     get_trtllm_utils_module()
+                if tuning_config.use_cold_l2_cache and tuning_config.use_cuda_graph:
+                    # The stamp kernel loads lazily too; load it with the helper.
+                    _cold_l2_stamp()
                 # Rotating input batches (up to ~3x L2 of clones under
                 # cold_l2) are only used by the event path; allocating them
                 # before the routing decision would double the transient
@@ -5762,9 +5779,11 @@ class AutoTuner:
                 if tuning_config.use_cuda_graph
                 else None
             ),
-            "l2_cache_policy",
-            tuning_config.l2_cache_policy,
         )
+        if tuning_config.use_cold_l2_cache and tuning_config.use_cuda_graph:
+            timer = "cuda_event" if _cold_l2_stamp() is None else "globaltimer"
+            policy += ("cold_l2_timer", timer)
+        policy += ("l2_cache_policy", tuning_config.l2_cache_policy)
         # Preserve the existing provenance for all legacy callers. A tuning
         # request with a different timing objective must remeasure its tactics.
         if (

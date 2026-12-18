@@ -16,6 +16,7 @@ import torch
 import flashinfer.autotuner.autotuner as autotuner_module
 import flashinfer.fused_moe.core as core_mod
 from flashinfer import autotune
+from flashinfer.autotuner._graph_timing import StampSamples
 from flashinfer.autotuner.initializers import autotuner_initializer_randn
 from flashinfer.fused_moe.shared.inputs import MoeRunnerInputs
 from flashinfer.fused_moe.shared.tuning import (
@@ -1840,6 +1841,7 @@ def test_cuda_graph_profile_replay_change_reprofiles(monkeypatch):
 
 
 def test_cold_l2_policy_reprofiles_legacy_hot_cache(monkeypatch):
+    monkeypatch.setenv("FLASHINFER_AUTOTUNE_TIMER", "cuda_event")
     tuner = reset_autotuner()
     runner = DummyRunner(valid_tactics=(0,))
     inputs = [torch.empty((128, 32), dtype=torch.float32)]
@@ -1863,7 +1865,14 @@ def test_cold_l2_policy_reprofiles_legacy_hot_cache(monkeypatch):
 
     assert seen_policies == [
         ("cuda_graph_profile_replays", 1, "l2_cache_policy", "hot"),
-        ("cuda_graph_profile_replays", 1, "l2_cache_policy", "cold"),
+        (
+            "cuda_graph_profile_replays",
+            1,
+            "cold_l2_timer",
+            "cuda_event",
+            "l2_cache_policy",
+            "cold",
+        ),
     ]
 
 
@@ -1941,6 +1950,9 @@ def _cuda_chain_setup(monkeypatch, sample_ms, weight, repeat=2):
         torch.testing.assert_close(batch[0], weight)
     # Every timed sample, including the warm replay, reports sample_ms.
     monkeypatch.setattr(torch.cuda.Event, "elapsed_time", lambda self, end: sample_ms)
+    monkeypatch.setattr(
+        StampSamples, "milliseconds", lambda self, count: [sample_ms] * count
+    )
     return tuner, inputs, config, batches
 
 
