@@ -6,24 +6,31 @@ compare that module with the snapshot's ``_exports`` and fail when a refresh
 renames, moves, adds or removes an entry point. Each message names the entry
 point and the file to edit.
 
-The static tests use only the standard library and pytest. They load the wiring
-module by file path and read the snapshot and the shims with ``ast``, so the
-copy job can run this file with ``pytest --noconftest`` where PyTorch is not
-installed. The registry and tuning-revision tests import FlashInfer and are
-skipped there.
+The static tests use only the standard library. They load the wiring module by
+file path and read the snapshot and the shims with ``ast``. The copy job runs
+this file by path (``python tests/cpu/moe_ep/test_cutedsl_internal_wiring.py``)
+where neither pytest nor PyTorch is installed and reads the ``WIRING-RESULT``
+line it prints. The registry and tuning-revision tests import FlashInfer and
+are skipped where PyTorch is missing.
 """
 
 import ast
 import importlib.util
+import inspect
+import json
 import sys
+import tempfile
 from pathlib import Path
 
-import pytest
+try:
+    import pytest
+except ImportError:  # run by path on a host without pytest
+    pytest = None
 
-ROOT = Path(__file__).resolve().parents[3]
 WIRING = "flashinfer/moe_ep/shims/cutedsl_internal_wiring.py"
 LOADER = "flashinfer/moe_ep/shims/cutedsl_provider.py"
 SNAPSHOT = "flashinfer/moe_ep/kernels/cutedsl_internal"
+EXPORTS = f"{SNAPSHOT}/__init__.py"
 SHIMS = {
     "sm100": "flashinfer/moe_ep/shims/sm100/cutedsl_megamoe/sources/block_scaled.py",
     "sm107": "flashinfer/moe_ep/shims/sm107/cutedsl_megamoe/block_scaled.py",
@@ -46,6 +53,12 @@ RELEASED_NAMES = (
     "sm107_nvfp4_nvfp4_bf16_cutedsl_internal",
 )
 
+for ROOT in Path(__file__).resolve().parents:
+    if (ROOT / WIRING).is_file():
+        break
+else:
+    raise ImportError("Could not locate the FlashInfer checkout for this test")
+
 
 def _load_wiring():
     name = "_cutedsl_internal_wiring_under_test"
@@ -59,25 +72,73 @@ def _load_wiring():
 wiring = _load_wiring()
 
 
+class WiringProblems(AssertionError):
+    """Mismatches between the wiring and the snapshot.
+
+    Each problem is a dict with the ``entry_point`` it concerns, the file to
+    ``edit`` and a ``message``; the first two are None where they do not apply.
+    """
+
+    def __init__(self, problems):
+        super().__init__("\n".join(problem["message"] for problem in problems))
+        self.problems = problems
+
+
+class _Skipped(Exception):
+    pass
+
+
+def _problem(entry_point, edit, message):
+    return {"entry_point": entry_point, "edit": edit, "message": message}
+
+
+def _report(problems):
+    __tracebackhide__ = True
+    problems = list(problems)
+    if problems:
+        raise WiringProblems(problems)
+
+
+def _needs_torch():
+    try:
+        import torch  # noqa: F401
+    except ImportError:
+        if pytest is not None:
+            pytest.skip("PyTorch is not installed")
+        raise _Skipped("PyTorch is not installed") from None
+
+
 def _tree(path):
     return ast.parse((ROOT / path).read_text(), filename=path)
 
 
 def _exports():
     """``_exports`` of the snapshot: entry point -> (module, symbol)."""
-    path = f"{SNAPSHOT}/__init__.py"
-    for node in _tree(path).body:
+    for node in _tree(EXPORTS).body:
         if isinstance(node, ast.Assign) and any(
             isinstance(target, ast.Name) and target.id == "_exports"
             for target in node.targets
         ):
-            exports = ast.literal_eval(node.value)
-            assert all(
+            try:
+                exports = ast.literal_eval(node.value)
+            except ValueError:
+                break
+            if isinstance(exports, dict) and all(
                 isinstance(value, tuple) and len(value) == 2
                 for value in exports.values()
-            ), f"{path}: _exports values must be (module, symbol) pairs"
-            return exports
-    pytest.fail(f"{path} has no literal `_exports` assignment for this test to read")
+            ):
+                return exports
+            break
+    _report(
+        [
+            _problem(
+                None,
+                None,
+                f"{EXPORTS} has no `_exports` dict literal of (module, symbol) "
+                "pairs. The copy job writes that file; this test reads it",
+            )
+        ]
+    )
 
 
 def _module_file(module):
@@ -116,16 +177,12 @@ def _used():
     return used
 
 
-def _report(problems):
-    problems = list(problems)
-    if problems:
-        pytest.fail("\n".join(problems), pytrace=False)
-
-
 def test_rows_follow_the_naming_rule():
     names = [kernel.name for kernel in wiring.INTERNAL_KERNELS]
     problems = [
-        f"{WIRING}: INTERNAL_KERNELS lists {name!r} more than once"
+        _problem(
+            None, WIRING, f"{WIRING}: INTERNAL_KERNELS lists {name!r} more than once"
+        )
         for name in sorted(set(names))
         if names.count(name) > 1
     ]
@@ -135,9 +192,13 @@ def test_rows_follow_the_naming_rule():
         )
         if kernel.arch not in SHIMS or kernel.name != expected:
             problems.append(
-                f"{WIRING}: row {kernel.name!r} must be named {expected!r} (the "
-                "cutedsl_megamoe kernel name with `_internal` appended) and use "
-                f"one of the architectures {sorted(SHIMS)}"
+                _problem(
+                    None,
+                    WIRING,
+                    f"{WIRING}: row {kernel.name!r} must be named {expected!r} (the "
+                    "cutedsl_megamoe kernel name with `_internal` appended) and "
+                    f"use one of the architectures {sorted(SHIMS)}",
+                )
             )
     _report(problems)
 
@@ -145,10 +206,14 @@ def test_rows_follow_the_naming_rule():
 def test_released_names_are_kept():
     names = {kernel.name for kernel in wiring.INTERNAL_KERNELS}
     _report(
-        f"registered kernel {name!r} is missing from INTERNAL_KERNELS in {WIRING}. "
-        "Released names never change. If the snapshot no longer has its entry "
-        "points, a person decides whether to drop the name and edits "
-        "RELEASED_NAMES in this test"
+        _problem(
+            None,
+            WIRING,
+            f"registered kernel {name!r} is missing from INTERNAL_KERNELS in "
+            f"{WIRING}. Released names never change. If the snapshot no longer has "
+            "its entry points, a person decides whether to drop the name and "
+            "edits RELEASED_NAMES in this test",
+        )
         for name in RELEASED_NAMES
         if name not in names
     )
@@ -157,10 +222,14 @@ def test_released_names_are_kept():
 def test_used_entry_points_are_exported():
     exports = _exports()
     _report(
-        f"entry point {name!r}, built by {', '.join(users)}, is not in `_exports` "
-        f"of {SNAPSHOT}/__init__.py (exported: {sorted(exports)}). Edit {WIRING}: "
-        "name the entry point the snapshot exports now in those rows of "
-        "INTERNAL_KERNELS"
+        _problem(
+            name,
+            WIRING,
+            f"entry point {name!r}, built by {', '.join(users)}, is not in "
+            f"`_exports` of {EXPORTS} (exported: {sorted(exports)}). Edit {WIRING}: "
+            "name the entry point the snapshot exports now in those rows of "
+            "INTERNAL_KERNELS",
+        )
         for name, users in sorted(_used().items())
         if name not in exports
     )
@@ -172,46 +241,72 @@ def test_exported_modules_and_symbols_exist():
         path = _module_file(module)
         if path is None:
             problems.append(
-                f"`_exports[{name!r}]` in {SNAPSHOT}/__init__.py names module "
-                f"{module!r}, which is not a file in the snapshot. The copy is "
-                "incomplete; fix the export in the copy job, not in FlashInfer"
+                _problem(
+                    name,
+                    None,
+                    f"`_exports[{name!r}]` in {EXPORTS} names module {module!r}, "
+                    "which is not a file in the snapshot. The copy is incomplete; "
+                    "fix the export in the copy job, not in FlashInfer",
+                )
             )
         elif not _defines(path, symbol):
             problems.append(
-                f"`_exports[{name!r}]` in {SNAPSHOT}/__init__.py names {symbol!r}, "
-                f"which {path.relative_to(ROOT)} does not define. The copy is "
-                "inconsistent; fix the export in the copy job, not in FlashInfer"
+                _problem(
+                    name,
+                    None,
+                    f"`_exports[{name!r}]` in {EXPORTS} names {symbol!r}, which "
+                    f"{path.relative_to(ROOT)} does not define. The copy is "
+                    "inconsistent; fix the export in the copy job, not in FlashInfer",
+                )
             )
     _report(problems)
 
 
 def test_loader_modules_exist():
-    _report(
-        f"the provider loader imports {key!r} from {module!r}, which is not a "
-        f"module in {SNAPSHOT}. Edit {WIRING}: set PROVIDER_MODULES[{key!r}] to "
-        "the module's new path"
+    problems = [
+        _problem(
+            None,
+            WIRING,
+            f"the provider loader imports {key!r} from {module!r}, which is not a "
+            f"module in {SNAPSHOT}. Edit {WIRING}: set PROVIDER_MODULES[{key!r}] "
+            "to the module's new path",
+        )
         for key, module in sorted(wiring.PROVIDER_MODULES.items())
         if _module_file(module) is None
-    )
-    assert set(wiring.PROVIDER_MODULES) == {"api", "quant_def", "symmetric_buffer"}, (
-        f"{LOADER} reads exactly the keys api, quant_def and symmetric_buffer of "
-        f"PROVIDER_MODULES in {WIRING}"
-    )
+    ]
+    if set(wiring.PROVIDER_MODULES) != {"api", "quant_def", "symmetric_buffer"}:
+        problems.append(
+            _problem(
+                None,
+                WIRING,
+                f"{LOADER} reads exactly the keys api, quant_def and "
+                f"symmetric_buffer of PROVIDER_MODULES in {WIRING}",
+            )
+        )
+    _report(problems)
 
 
 def test_nothing_under_pre_unification_is_exposed():
     exports = _exports()
     problems = [
-        f"entry point {name!r}, built by {', '.join(users)}, is exported from "
-        f"{exports[name][0]!r}. Only kernels under `sources` are exposed. Edit "
-        f"{WIRING}: remove those rows from INTERNAL_KERNELS and list {name!r} in "
-        "UNEXPOSED_ENTRY_POINTS"
+        _problem(
+            name,
+            WIRING,
+            f"entry point {name!r}, built by {', '.join(users)}, is exported from "
+            f"{exports[name][0]!r}. Only kernels under `sources` are exposed. Edit "
+            f"{WIRING}: remove those rows from INTERNAL_KERNELS and list {name!r} "
+            "in UNEXPOSED_ENTRY_POINTS",
+        )
         for name, users in sorted(_used().items())
         if name in exports and not exports[name][0].startswith("sources.")
     ]
     problems += [
-        f"PROVIDER_MODULES[{key!r}] in {WIRING} is {module!r}; the loader may "
-        "import only modules under `sources`"
+        _problem(
+            None,
+            WIRING,
+            f"PROVIDER_MODULES[{key!r}] in {WIRING} is {module!r}; the loader may "
+            "import only modules under `sources`",
+        )
         for key, module in sorted(wiring.PROVIDER_MODULES.items())
         if not module.startswith("sources.")
     ]
@@ -223,20 +318,28 @@ def test_unexposed_entry_points_match_the_reviewed_list():
     unexposed = set(exports) - set(_used())
     reviewed = set(wiring.UNEXPOSED_ENTRY_POINTS)
     problems = [
-        f"snapshot entry point {name!r} ({exports[name][0]}) has no registered "
-        f"kernel and is not in the reviewed list. Edit {WIRING}: add a row to "
-        "INTERNAL_KERNELS if a cutedsl_megamoe kernel matches it, otherwise add "
-        f"{name!r} to UNEXPOSED_ENTRY_POINTS with the reason"
+        _problem(
+            name,
+            WIRING,
+            f"snapshot entry point {name!r} ({exports[name][0]}) has no registered "
+            f"kernel and is not in the reviewed list. Edit {WIRING}: add a row to "
+            "INTERNAL_KERNELS if a cutedsl_megamoe kernel matches it, otherwise "
+            f"add {name!r} to UNEXPOSED_ENTRY_POINTS with the reason",
+        )
         for name in sorted(unexposed - reviewed)
     ]
     problems += [
-        f"UNEXPOSED_ENTRY_POINTS in {WIRING} lists {name!r}, which "
-        + (
-            "a row of INTERNAL_KERNELS builds"
-            if name in exports
-            else f"is not in `_exports` of {SNAPSHOT}/__init__.py"
+        _problem(
+            name,
+            WIRING,
+            f"UNEXPOSED_ENTRY_POINTS in {WIRING} lists {name!r}, which "
+            + (
+                "a row of INTERNAL_KERNELS builds"
+                if name in exports
+                else f"is not in `_exports` of {EXPORTS}"
+            )
+            + f". Edit {WIRING}: remove {name!r} from UNEXPOSED_ENTRY_POINTS",
         )
-        + f". Edit {WIRING}: remove {name!r} from UNEXPOSED_ENTRY_POINTS"
         for name in sorted(reviewed - unexposed)
     ]
     _report(problems)
@@ -274,12 +377,16 @@ def test_shims_and_loader_read_the_table():
                 and node.value.attr == "kernels"
             }
         )
-        if direct:
-            problems.append(
-                f"{path} reads {direct} from the provider package directly. Edit "
+        problems += [
+            _problem(
+                name,
+                path,
+                f"{path} reads {name!r} from the provider package directly. Edit "
                 f"{path}: call kernel_entry_point(cfg.provider, {arch!r}, variant) "
-                f"so that the name comes from {WIRING}"
+                f"so that the name comes from {WIRING}",
             )
+            for name in direct
+        ]
         seen = set()
         for call in _calls(tree, "kernel_entry_point"):
             arguments = [
@@ -288,30 +395,48 @@ def test_shims_and_loader_read_the_table():
             ]
             if len(arguments) != 2 or arguments[0] != arch or arguments[1] is None:
                 problems.append(
-                    f"{path}:{call.lineno}: kernel_entry_point needs the literal "
-                    f"architecture {arch!r} and a literal variant"
+                    _problem(
+                        None,
+                        path,
+                        f"{path}:{call.lineno}: kernel_entry_point needs the "
+                        f"literal architecture {arch!r} and a literal variant",
+                    )
                 )
                 continue
             seen.add(arguments[1])
-            name = wiring.entry_point(arch, arguments[1])
+            try:
+                name = wiring.entry_point(arch, arguments[1])
+            except (LookupError, AttributeError) as error:
+                problems.append(_problem(None, WIRING, f"{WIRING}: {error}"))
+                continue
             if name not in exports:
                 problems.append(
-                    f"{path}:{call.lineno} builds entry point {name!r}, which is "
-                    f"not in `_exports` of {SNAPSHOT}/__init__.py. Edit {WIRING}: "
-                    f"fix the {arguments[1]} entry point of the {arch} rows"
+                    _problem(
+                        name,
+                        WIRING,
+                        f"{path}:{call.lineno} builds entry point {name!r}, which "
+                        f"is not in `_exports` of {EXPORTS}. Edit {WIRING}: fix "
+                        f"the {arguments[1]} entry point of the {arch} rows",
+                    )
                 )
         if seen != set(VARIANTS):
             problems.append(
-                f"{path} must build both variants {VARIANTS} through "
-                f"kernel_entry_point; found {sorted(seen)}"
+                _problem(
+                    None,
+                    path,
+                    f"{path} must build both variants {VARIANTS} through "
+                    f"kernel_entry_point; found {sorted(seen)}",
+                )
             )
     loader = (ROOT / LOADER).read_text()
-    for expression in (
-        "cutedsl_internal_wiring.PROVIDER_MODULES",
-        "cutedsl_internal_wiring.entry_point(",
-    ):
-        if expression not in loader:
-            problems.append(f"{LOADER} must read `{expression}` from {WIRING}")
+    problems += [
+        _problem(None, LOADER, f"{LOADER} must read `{expression}` from {WIRING}")
+        for expression in (
+            "cutedsl_internal_wiring.PROVIDER_MODULES",
+            "cutedsl_internal_wiring.entry_point(",
+        )
+        if expression not in loader
+    ]
     _report(problems)
 
 
@@ -327,8 +452,12 @@ def test_registration_files_cover_every_row():
             for call in _calls(tree, "internal_kernels")
         ):
             problems.append(
-                f"{path} must register the rows of internal_kernels({arch!r}) "
-                f"from {WIRING}"
+                _problem(
+                    None,
+                    path,
+                    f"{path} must register the rows of internal_kernels({arch!r}) "
+                    f"from {WIRING}",
+                )
             )
         for kernel in wiring.internal_kernels(arch):
             # SM100 reuses the public backend class; SM107 has one subclass and
@@ -336,11 +465,15 @@ def test_registration_files_cover_every_row():
             needed = kernel.public_name if arch == "sm100" else kernel.name
             if needed not in constants:
                 problems.append(
-                    f"{kernel.name!r} is a row of INTERNAL_KERNELS in {WIRING}, but "
-                    f"{path} has no backend named {needed!r}. Edit {path}: add the "
-                    "backend"
-                    + (" and its config class" if arch == "sm107" else "")
-                    + f", or remove the row from {WIRING}"
+                    _problem(
+                        None,
+                        path,
+                        f"{kernel.name!r} is a row of INTERNAL_KERNELS in {WIRING}, "
+                        f"but {path} has no backend named {needed!r}. Edit {path}: "
+                        "add the backend"
+                        + (" and its config class" if arch == "sm107" else "")
+                        + f", or remove the row from {WIRING}",
+                    )
                 )
     _report(problems)
 
@@ -358,25 +491,18 @@ def test_snapshot_digest_follows_the_files(tmp_path):
     assert base == wiring.snapshot_digest(tree("same", {**files, "notes.txt": "x"}))
     changed = {**files, "sources/kernel.py": "VALUE = 2\n"}
     moved = {"__init__.py": files["__init__.py"], "sources/moved.py": "VALUE = 1\n"}
-    assert (
-        len(
-            {
-                base,
-                *(
-                    wiring.snapshot_digest(tree(n, f))
-                    for n, f in (("changed", changed), ("moved", moved))
-                ),
-            }
-        )
-        == 3
-    )
+    others = {
+        wiring.snapshot_digest(tree(name, content))
+        for name, content in (("changed", changed), ("moved", moved))
+    }
+    assert len(others) == 2 and base not in others
     revision = wiring.snapshot_revision()
     assert revision == wiring.snapshot_digest()[:16]
     assert len(revision) == 16 and int(revision, 16) >= 0
 
 
 def test_registry_matches_the_table():
-    pytest.importorskip("torch")
+    _needs_torch()
     from flashinfer import moe_ep  # noqa: F401  (registers every backend)
     from flashinfer.moe_ep.backends.mega.kernel.sm107 import cutedsl_internal
     from flashinfer.moe_ep.core.kernel.registry import _MEGA_KERNEL_REGISTRY
@@ -416,7 +542,7 @@ def test_registry_matches_the_table():
 
 
 def test_tuning_revisions_carry_the_snapshot_digest():
-    pytest.importorskip("torch")
+    _needs_torch()
     from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import knob_cache
 
     revision = wiring.snapshot_revision()
@@ -425,3 +551,42 @@ def test_tuning_revisions_carry_the_snapshot_digest():
     )
     assert knob_cache.backend_revision("cutedsl_megamoe") == knob_cache.BACKEND_REVISION
     assert revision not in knob_cache.BACKEND_REVISION
+
+
+def _main():
+    """Run the tests without pytest and print one machine-readable result line."""
+    # The script's directory holds other tests; FlashInfer is imported from the checkout.
+    sys.path[0] = str(ROOT)
+    passed, skipped, failed = [], {}, {}
+    tests = sorted(
+        (name, test)
+        for name, test in globals().items()
+        if name.startswith("test_") and callable(test)
+    )
+    for name, test in tests:
+        try:
+            if "tmp_path" in inspect.signature(test).parameters:
+                with tempfile.TemporaryDirectory() as directory:
+                    test(Path(directory))
+            else:
+                test()
+        except _Skipped as reason:
+            skipped[name] = str(reason)
+        except WiringProblems as error:
+            failed[name] = error.problems
+        except Exception as error:
+            failed[name] = [_problem(None, None, f"{type(error).__name__}: {error}")]
+        else:
+            passed.append(name)
+    for name, problems in failed.items():
+        print("FAILED", name)
+        for problem in problems:
+            print("  " + problem["message"])
+    print(f"{len(passed)} passed, {len(failed)} failed, {len(skipped)} skipped")
+    result = {"schema": 1, "passed": passed, "skipped": skipped, "failed": failed}
+    print("WIRING-RESULT " + json.dumps(result, sort_keys=True))
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(_main())
