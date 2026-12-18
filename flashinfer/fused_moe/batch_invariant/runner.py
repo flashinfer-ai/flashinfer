@@ -1,6 +1,6 @@
 # Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
-"""The batch-invariant MoE backend of the unified MoE layer (``BatchInvariantBf16Config`` -> ``BatchInvariantMoeRunner``).
+"""The batch-invariant MoE backend of the unified MoE layer (``BatchInvariantBf16Config`` -> ``BatchInvariantBf16Runner``).
 
 The runner serves the bf16 classes on SM100 / SM103 / SM107, one declared chain per typed activation of the layer:
 ``SwiGLU`` with the default parameters is ``moe.bf16.swiglu``; a ``SwiGLU`` with other ``alpha`` / ``beta`` / ``limit``,
@@ -227,6 +227,82 @@ def routing_term(routing: Any, cls: str) -> Tuple[Optional[Any], bool]:
     return method, grouped_other
 
 
+def _tensor_byte_span(t: torch.Tensor) -> Tuple[int, int]:
+    """Return ``(start_byte, end_byte)`` spanned by non-empty ``t`` in storage."""
+    elem = t.element_size()
+    if t.is_contiguous():
+        start = t.data_ptr()
+        return start, start + t.numel() * elem
+    min_off = 0
+    max_off = 0
+    for size, stride in zip(t.shape, t.stride(), strict=True):
+        span = (size - 1) * stride
+        if span < 0:
+            min_off += span
+        else:
+            max_off += span
+    base = t.data_ptr()
+    return base + min_off * elem, base + (max_off + 1) * elem
+
+
+def _iter_pack_input_tensors(act: MoEActivationPack):
+    for val in (
+        act.hidden_states_q,
+        act.hidden_states_scale,
+        act.topk_ids,
+        act.topk_weights,
+        act.per_token_scale,
+        act.routing_logits,
+        act.routing_bias,
+    ):
+        if isinstance(val, torch.Tensor):
+            yield val
+        elif isinstance(val, (tuple, list)):
+            for sub in val:
+                if isinstance(sub, torch.Tensor):
+                    yield sub
+
+
+def _resolve_output_buffer(
+    act: MoEActivationPack,
+    num_tokens: int,
+    hidden_size: int,
+    device: torch.device,
+    do_finalize: bool,
+    runner_name: str,
+) -> torch.Tensor:
+    """Validate and return ``act.output`` when ``do_finalize`` is True, else allocate."""
+    out = act.output if do_finalize else None
+    if out is None:
+        return torch.empty(num_tokens, hidden_size, dtype=torch.bfloat16, device=device)
+    if out.dtype != torch.bfloat16:
+        raise ValueError(f"{runner_name}: act.output must be bfloat16, got {out.dtype}")
+    if out.device != device:
+        raise ValueError(
+            f"{runner_name}: act.output must be on {device}, got {out.device}"
+        )
+    if tuple(out.shape) != (num_tokens, hidden_size):
+        raise ValueError(
+            f"{runner_name}: act.output must have shape ({num_tokens}, {hidden_size}), "
+            f"got {tuple(out.shape)}"
+        )
+    if not out.is_contiguous():
+        raise ValueError(f"{runner_name}: act.output must be contiguous")
+    if num_tokens > 0:
+        if out.data_ptr() % 16 != 0:
+            raise ValueError(f"{runner_name}: act.output must be 16-byte aligned")
+        out_start = out.data_ptr()
+        out_end = out_start + out.numel() * out.element_size()
+        for inp in _iter_pack_input_tensors(act):
+            if inp.device == out.device and inp.numel() > 0:
+                inp_start, inp_end = _tensor_byte_span(inp)
+                if out_start < inp_end and inp_start < out_end:
+                    raise ValueError(
+                        f"{runner_name}: act.output must not overlap activation or routing inputs"
+                    )
+    return out
+
+
 class _PackedInputs(list):
     """The packed inputs with the mode's weight dtype attached (the dtype the unfinalized form returns the weights in; the
     autotuner's profiling lists carry no attribute and read as fp32, the class's own weight dtype)."""
@@ -262,6 +338,7 @@ class BatchInvariantMoeRunnerBase(MoERunner):
         RoutingInputMode.UnpackedPrecomputed,
     )
     supported_output_formats = (QuantFormat.BF16,)
+    requires_max_tokens_ceiling = False
     # every typed activation of the layer: a declared chain of the classes each (``spec.activation_of``)
     supported_activation_classes = (
         SwiGLU,
@@ -328,67 +405,22 @@ class BatchInvariantMoeRunnerBase(MoERunner):
             self.config.routing.num_experts if n is None else n
         )
 
-    def _check_experts(self) -> None:
-        """The class's rule on the expert range: the bf16 classes compute a shard's local experts (a range inside the
-        experts); a class without the EP form refuses a shard."""
-        cfg = self.config
-        e_off, e_local = self._local_experts()
-        if not (
-            e_off >= 0 and e_local >= 1 and e_off + e_local <= cfg.routing.num_experts
-        ):
-            raise unsupported(
-                self.CLASS,
-                f"local experts [{e_off}, {e_off + e_local}) of {cfg.routing.num_experts}",
-                "a local expert range inside [0, num_experts)",
-            )
-
     def _check_support_extra(self) -> None:
         """The class's rules beyond the shared ones (none for the bf16 classes)."""
 
     def _check_support(self) -> None:
+        from .static_support import check_static_support
+
+        check_static_support(
+            self.backend_key,
+            arch=None,
+            config=self.config,
+            allowed_pairs=self.supported_quant_variants,
+        )
         MoERunner._check_support(self)
-        cfg = self.config
         check_device(self.device, self.CLASS, self.ARCHS)
-        try:
-            self._activation()
-        except ValueError as e:
-            raise unsupported(
-                self.CLASS,
-                f"activation {cfg.activation!r}",
-                "one of the layer's typed activations",
-            ) from e
-        experts = cfg.experts
-        if experts.num_fused_shared_experts:
-            raise unsupported(
-                self.CLASS,
-                "fused shared experts",
-                "num_fused_shared_experts = 0 (a shared expert is one more routed slot)",
-            )
-        self._check_experts()
-        if experts.intermediate_size % self.ROW_ALIGN or experts.intermediate_size <= 0:
-            raise unsupported(
-                self.CLASS,
-                f"intermediate_size {experts.intermediate_size}",
-                self.ROW_RULE,
-            )
-        routing = cfg.routing
-        from .spec import MAX_TOP_K
-
-        if not 1 <= routing.top_k <= min(routing.num_experts, MAX_TOP_K):
-            raise unsupported(
-                self.CLASS,
-                f"top_k {routing.top_k}",
-                f"1 <= top_k <= min(num_experts, {MAX_TOP_K})",
-            )
-        from .blocks.scheduler import MAX_E
-
-        if not 1 <= routing.num_experts <= MAX_E:
-            raise unsupported(
-                self.CLASS,
-                f"num_experts {routing.num_experts}",
-                f"1 <= num_experts <= {MAX_E}",
-            )
-        self._routing_term(routing, self.CLASS)
+        self._activation()
+        self._routing_term(self.config.routing, self.CLASS)
         self._check_support_extra()
 
     def _routing_term(self, routing: Any, cls: str) -> None:
@@ -535,11 +567,20 @@ class BatchInvariantMoeRunnerBase(MoERunner):
             x.shape[1] != w.hidden_size
             or w.num_experts != e_local
             or cfg.experts.intermediate_size != w.intermediate_size
+            or (
+                cfg.experts.hidden_size is not None
+                and cfg.experts.hidden_size != w.hidden_size
+            )
         ):
+            cfg_h = (
+                f", configured H {cfg.experts.hidden_size}"
+                if cfg.experts.hidden_size is not None
+                else ""
+            )
             raise unsupported(
                 cls,
                 f"weights (E {w.num_experts}, I {w.intermediate_size}, H {w.hidden_size}) for hidden {x.shape[1]}, "
-                f"local experts {e_local}, I {cfg.experts.intermediate_size}",
+                f"local experts {e_local}, I {cfg.experts.intermediate_size}{cfg_h}",
                 "weights prepared for this configuration (the local experts of a shard)",
             )
         if x.shape[1] % self.ROW_ALIGN:
@@ -641,7 +682,14 @@ class BatchInvariantMoeRunnerBase(MoERunner):
             if wts.dtype != torch.float32:
                 wts = wts.to(torch.float32)
             wts = wts.contiguous()
-        out = torch.empty(T, x.shape[1], dtype=torch.bfloat16, device=x.device)
+        out = _resolve_output_buffer(
+            act,
+            T,
+            x.shape[1],
+            x.device,
+            self.config.finalize.do_finalize,
+            type(self).__name__,
+        )
         packed = _PackedInputs(xs + [ids, wts] + self._weight_tensors(w) + [out] + plan)
         packed.weights_dtype = weights_dtype
         packed.w_round = w_round
@@ -794,7 +842,7 @@ class BatchInvariantMoeRunnerBase(MoERunner):
         return self._launch(x, ids, wts, w, out, c1, c2, plan, inputs)
 
 
-class BatchInvariantMoeRunner(BatchInvariantMoeRunnerBase):
+class BatchInvariantBf16Runner(BatchInvariantMoeRunnerBase):
     """The unified layer's runner for the batch-invariant bf16 MoE classes."""
 
     backend_key = "batch_invariant_bf16"

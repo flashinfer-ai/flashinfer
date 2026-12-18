@@ -60,6 +60,7 @@ from flashinfer.tllm_enums import (
     DEFAULT_SWIGLU_BETA,
     DEFAULT_SWIGLU_LIMIT,
 )
+from flashinfer.jit.cute_dsl_core import _compile_in_process
 from flashinfer.utils import get_compute_capability
 from flashinfer.cute_dsl.utils import (
     get_cutlass_dtype,
@@ -441,7 +442,8 @@ def _get_compiled_gather_kernel(
         #  clamped_relu2_limit_ptr, routing_weights_ptr], orig_m, m, n, k, l,
         #  tile_size, scaling_vector_size,
         #  max_active_clusters, stream)
-        compiled_gemm = cute.compile(
+        compile_fn = functools.partial(
+            cute.compile,
             wrapper_fn,
             a_ptr,
             b_ptr,
@@ -473,6 +475,11 @@ def _get_compiled_gather_kernel(
             scaling_vector_size=sf_vec_size,
             max_active_clusters=max_active_clusters,
             stream=stream,
+            **(
+                {}
+                if is_rubin or zero_out_ptr is not None
+                else {"options": "--enable-tvm-ffi"}
+            ),
             # Rubin strides must be runtime Int64s, not Python constexprs.
             **(
                 {
@@ -485,7 +492,8 @@ def _get_compiled_gather_kernel(
             **({"zero_out_ptr": zero_out_ptr} if zero_out_ptr is not None else {}),
         )
 
-        _gather_kernel_cache[cache_key] = compiled_gemm
+        # CuTe compiler options are shared across kernels in this process.
+        _gather_kernel_cache[cache_key] = _compile_in_process(compile_fn)
 
     return _gather_kernel_cache[cache_key]
 
@@ -1133,41 +1141,75 @@ def blockscaled_contiguous_gather_grouped_gemm_act_fusion(
     #  tile_idx_ptr, mn_limit_ptr, token_id_ptr, num_tiles_ptr, global_sf_ptr,
     #  [a_per_token_scale_ptr, clamped_relu2_limit_ptr, routing_weights_ptr],
     #  orig_m, m, n, k, l, stream)
-    compiled_gemm(
-        a_ptr,
-        b_ptr,
-        a_sf_ptr,
-        b_sf_ptr,
-        c_ptr,
-        c_sf_ptr,
-        alpha_ptr,
-        tile_idx_ptr,
-        mn_limit_ptr,
-        token_id_ptr,
-        num_tiles_ptr,
-        norm_const_ptr,
-        *(
-            []
-            if is_rubin
-            else [a_per_token_scale_ptr, clamped_relu2_limit_ptr, routing_weights_ptr]
-        ),
-        seq_len,  # orig_m
-        permuted_m,
-        n,
-        k,
-        num_experts,
-        stream=stream,
-        # Match the runtime stride arguments traced by the Rubin wrapper.
-        **(
-            {
-                "c_stride_m": c_stride_m_val,
-                "c_sf_n_tile_offset": c_sf_n_tile_offset_val,
-            }
-            if is_rubin
-            else {}
-        ),
-        **({"zero_out_ptr": zero_out_ptr} if zero_out_ptr is not None else {}),
-    )
+    # Preserve the native executor for signatures with extra runtime keywords.
+    if is_rubin or zero_out_ptr is not None:
+        compiled_gemm(
+            a_ptr,
+            b_ptr,
+            a_sf_ptr,
+            b_sf_ptr,
+            c_ptr,
+            c_sf_ptr,
+            alpha_ptr,
+            tile_idx_ptr,
+            mn_limit_ptr,
+            token_id_ptr,
+            num_tiles_ptr,
+            norm_const_ptr,
+            *(
+                []
+                if is_rubin
+                else [
+                    a_per_token_scale_ptr,
+                    clamped_relu2_limit_ptr,
+                    routing_weights_ptr,
+                ]
+            ),
+            seq_len,  # orig_m
+            permuted_m,
+            n,
+            k,
+            num_experts,
+            stream=stream,
+            # Match the runtime stride arguments traced by the Rubin wrapper.
+            **(
+                {
+                    "c_stride_m": c_stride_m_val,
+                    "c_sf_n_tile_offset": c_sf_n_tile_offset_val,
+                }
+                if is_rubin
+                else {}
+            ),
+            **({"zero_out_ptr": zero_out_ptr} if zero_out_ptr is not None else {}),
+        )
+    else:
+        compiled_gemm(
+            a_ptr.address,
+            b_ptr.address,
+            a_sf_ptr.address,
+            b_sf_ptr.address,
+            c_ptr.address,
+            c_sf_ptr.address if c_sf_ptr is not None else None,
+            alpha_ptr.address,
+            tile_idx_ptr.address,
+            mn_limit_ptr.address,
+            token_id_ptr.address,
+            num_tiles_ptr.address,
+            norm_const_ptr.address if norm_const_ptr is not None else None,
+            a_per_token_scale_ptr.address
+            if a_per_token_scale_ptr is not None
+            else None,
+            clamped_relu2_limit_ptr.address
+            if clamped_relu2_limit_ptr is not None
+            else None,
+            routing_weights_ptr.address if routing_weights_ptr is not None else None,
+            seq_len,
+            permuted_m,
+            n,
+            k,
+            num_experts,
+            torch_stream.cuda_stream,
+        )
 
     return out, out_scale if generate_sfc else None
 

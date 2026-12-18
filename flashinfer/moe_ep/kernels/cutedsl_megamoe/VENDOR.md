@@ -134,6 +134,13 @@ shared-expert fusion, deduplicated combine, GenPhase inbox lifetime and rollover
 handling, and batch-invariant arithmetic. Both variants keep their supported
 communication settings and separate compiled identities.
 
+Rubin inference can use ready-tagged route records for fused dispatch within
+one NVLink domain. With this exchange, each activation pull waits on its own
+record. Staged dispatch, dedicated communication CTAs, and deduplicated
+epilogue-tail combine use the fenced protocol.
+Apply the route-exchange patch from the source export records and check the
+four updated file hashes when refreshing the package.
+
 The reference-op helper kernels in
 `pre_unification/moe_nvfp4_swapab/cute_ref_ops.py` launch on the caller's current
 CUDA stream, passed as a launch argument. Preserve this across future snapshot
@@ -255,3 +262,40 @@ Update these files' SHA-256 entries in `export_manifest.json` after reapplying
 the changes; it records the final vendored bytes. Run
 `tests/moe_ep/test_provider_package.py` and the affected SM107 activation and
 EP4 graph-replay tests before accepting the refresh.
+
+Blackwell Standard uses the retained GenPhase shared-expert components to
+run an optional MXFP8 FFN. These are FlashInfer changes to the provider
+snapshot, so a refresh overwrites them. On refresh, retain the shared FC1
+readiness, tile loads, and final reduction in the Standard
+`block_scaled_swap_ab_fc12_extension.py`,
+`block_scaled_swap_ab_fc12_mainloop.py`, and
+`block_scaled_swap_ab_mega_moe_kernel.py` files under
+`sources/kernel_src/blackwell/inference/mega/`. Also retain
+`pad_fc1_scale_factors` in
+`sources/kernel_src/blackwell/inference/genphase/block_scaled_swap_ab_fc12_epilogue.py`:
+Standard FC2 loads whole four-block scale-factor atoms of the routed FC1
+output, so the shared Standard build has this epilogue initialize the padding
+when the routed intermediate size is not a multiple of four blocks. GenPhase
+builds leave it off.
+
+The shared Standard build also runs at N256, where SM100 keeps two accumulator
+stages that overlap by the scale-factor columns, and under preferred and
+fallback clusters. Retain `supports_overlapping_accumulator` in the same
+epilogue file with the subtile order, early accumulator release and preloaded
+transpose workspace it selects in the FC1 and FC2 tile loops; the merge of
+the routed and shared overlapping TMEM plans and `shared_target_epilogue_class`
+in `sources/kernel_src/blackwell/inference/genphase/shared_expert_helper.py`;
+and the preferred and fallback shared token atoms in the Standard mainloop's
+`run_tma_b`. Epilogues that leave the flag off, GenPhase included, compile the
+previous loops.
+
+The shared Standard and GenPhase kernels also take the live row count as the
+trailing `shared_execution_rows` launch scalar and limit the shared FC1 and
+FC2 tiles to those rows. Retain `takes_shared_execution_rows`,
+`_clamp_shared_execution_rows` and `_bind_shared_execution_rows` in
+`shared_expert_helper.py`, and in both kernel files the scalar in `__call__`
+(after `tmp_buffer` in the split GenPhase entry), `_launch`, `_kernel` and the
+AOT fake arguments and defaults. The same
+scalar limits the separate top-k reduce through `_bound_reduce_rows`, with
+`_wait_for_fc12_tail` launched in its place when no row is staged. Verify both the shared and routed-only kernels
+before updating their manifest hashes.

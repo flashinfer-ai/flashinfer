@@ -11,6 +11,7 @@ import torch
 from .....config import FinalizeMode
 from .....core.kernel.base import MegaKernelBackend
 from .....core.kernel.registry import register_mega_kernel
+from .....shims.cutedsl_provider import provider_from_kernel_name
 from .....core.runtime import (
     mxfp8_cutedsl_runtime_requirements,
     nvfp4_cutedsl_runtime_requirements,
@@ -21,8 +22,16 @@ from .....core.validation.common import (
     validate_mega_fleet_params,
 )
 from .....weights import PrequantizedMoEWeights
+from ..shared_expert import validate_shared_inputs
 from ..weight_validation import check_transformed_mega_weights_structure
 from .genphase_config import GenphaseConfigMixin
+from .shared_expert import (
+    Sm100SharedExpertWeights,
+    bind_shared_weights,
+    prepare_shared_weights,
+    split_shared_weights,
+    stage_shared_inputs,
+)
 
 from .common.activation_batch_invariant import batch_invariant_numerical_metadata
 
@@ -51,6 +60,7 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
         | Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig
     )
     supports_output_view = True
+    supports_shared_expert = True
     supports_auto_workspaces = True
     supports_variant_tuning = True
     supports_live_token_tuning = True
@@ -65,15 +75,48 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
             return BlackwellVariantBackend(config, cls)
         return cls(config)
 
+    def workspace_override_config(self, config, overrides):
+        if (
+            config.kernel_variant == "genphase"
+            and overrides.get("kernel_variant") == "inference"
+        ):
+            # Standard takes its geometry from knobs, so clear the layer's
+            # GenPhase pins instead of carrying them over.
+            pins = dict.fromkeys(self._genphase_constraints())
+            if isinstance(config.knobs, dict):
+                # A GenPhase knob dictionary holds only those pins. Knobs the
+                # caller passes for this workspace replace the default below.
+                defaults = {f.name: f.default for f in dataclasses.fields(config)}
+                pins["knobs"] = defaults["knobs"]
+            overrides = {**pins, **overrides}
+        return super().workspace_override_config(config, overrides)
+
     def workspace_tuning_backend(self, config, kernel_variant):
+        from .variant_selection import BlackwellVariantBackend
+
         if config.kernel_variant == "genphase":
             constraints = self._genphase_constraints()
-            if constraints:
+            if kernel_variant == "inference":
+                config = self.workspace_override_config(
+                    config, {"kernel_variant": kernel_variant}
+                )
+            elif kernel_variant == "auto" and constraints:
+                # Search both variants: the pins constrain the GenPhase
+                # candidates and are left out of the Standard search.
+                return BlackwellVariantBackend(
+                    dataclasses.replace(
+                        config,
+                        **dict.fromkeys(constraints),
+                        kernel_variant="auto",
+                        knobs="auto",
+                    ),
+                    type(self),
+                    genphase_pins=constraints,
+                )
+            elif constraints:
                 config = dataclasses.replace(config, **constraints)
         if kernel_variant != "genphase":
             return super().workspace_tuning_backend(config, kernel_variant)
-
-        from .variant_selection import BlackwellVariantBackend
 
         return BlackwellVariantBackend(
             dataclasses.replace(config, kernel_variant="genphase", knobs="auto"),
@@ -153,7 +196,10 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
 
     def _finalize_mode(self, fleet):
         """Resolve AUTO for inference; GenPhase requires default finalization."""
-        if self._config.kernel_variant == "genphase":
+        if (
+            self._config.kernel_variant == "genphase"
+            or self._config.shared_expert is not None
+        ):
             return FinalizeMode.DEFAULT
         mode = self._config.finalize_mode
         if mode is not FinalizeMode.AUTO:
@@ -173,9 +219,15 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
         return self.quant_kind or self._config.kind
 
     def ep_tuning_contract(self, fleet_params):
+        if self._config.shared_expert is not None:
+            raise NotImplementedError(
+                "Mega versus Split tuning requires routed-only experts"
+            )
         contract = super().ep_tuning_contract(fleet_params)
         if self._config.knobs == "auto" and self._config.enable_in_kernel_fc2_reduce:
             contract["revision"] = "blackwell-complete-ep-ikr-v2"
+        if provider_from_kernel_name(self._config.kernel_name) == "cutedsl_internal":
+            contract["revision"] += "-internal"
         return contract
 
     def runtime_requirements(self, bootstrap):
@@ -204,6 +256,13 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
                 self._config, arch=self._arithmetic_arch
             )
         self._ensure_ep_bootstrap(bootstrap)
+        if (
+            self._config.shared_expert is not None
+            and fleet_params.token_hidden_size % 128
+        ):
+            raise MoEEpConfigError(
+                "Blackwell shared_expert requires hidden size divisible by 128"
+            )
         validate_mega_fleet_params(
             fleet_params,
             bootstrap.world_size,
@@ -333,6 +392,7 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
                 rank=self.ep_rank,
                 world_size=self.ep_world_size,
                 quant_kind=self._kind(),
+                provider=provider_from_kernel_name(k.kernel_name),
                 gate_up_clamp=k.gate_up_clamp
                 if k.gate_up_clamp is not None
                 else k.activation_clamp,
@@ -367,6 +427,10 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
         # Legacy FP4 permits N256/K256; standard inference requires K128 at N256.
         if kind == "nvfp4" and knobs.get("mma_tiler_mnk") == (256, 256, 256):
             knobs["mma_tiler_mnk"] = (256, 256, 128)
+        if k.shared_expert is not None:
+            # The fused shared tiles return through the epilogue warps.
+            knobs["token_back_mode"] = "epi_warps"
+            knobs.pop("token_back_by_dispatch", None)
         if isinstance(k.knobs, dict) and not native:
             knobs.update(k.knobs)
         if not knobs.pop("force_static_sched", True):
@@ -435,6 +499,8 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
             rank=self.ep_rank,
             world_size=self.ep_world_size,
             quant_kind=kind,
+            shared_expert=k.shared_expert,
+            provider=provider_from_kernel_name(k.kernel_name),
             mma_tiler_mnk=tile,
             cluster_shape_mn=cluster[:2],
             schedule_policy=(schedule, knobs.get("group_hint")),
@@ -488,7 +554,7 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
             def typed_scale(scale):
                 return scale.view(scale_dtype) if scale.dtype == torch.uint8 else scale
 
-            return preprocess_prequantized_block_scaled_weights(
+            routed = preprocess_prequantized_block_scaled_weights(
                 weights.w13,
                 weights.w2,
                 typed_scale(weights.w13_scale),
@@ -496,7 +562,9 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
                 hidden_size=fleet_params.token_hidden_size,
                 **kwargs,
             )
-        return preprocess_block_scaled_weights(weights.w13, weights.w2, **kwargs)
+        else:
+            routed = preprocess_block_scaled_weights(weights.w13, weights.w2, **kwargs)
+        return prepare_shared_weights(self._config, weights, routed, fleet_params)
 
     def validate_transformed_weights(
         self, transformed_weights, bootstrap, fleet_params
@@ -504,12 +572,15 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
         from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources import (
             validate_standard_weights,
         )
-
-        validate_standard_weights(
-            transformed_weights,
-            self._workspace_config(fleet_params),
-            torch.device("cuda", torch.cuda.current_device()),
+        from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources.block_scaled import (
+            validate_shared_weights,
         )
+
+        routed, shared = split_shared_weights(self._config, transformed_weights)
+        cfg = self._workspace_config(fleet_params)
+        device = torch.device("cuda", torch.cuda.current_device())
+        validate_standard_weights(routed, cfg, device)
+        validate_shared_weights(shared, cfg, device)
 
     def _allocate_workspace(self, fleet_params):
         """Allocate variant-specific buffers and initialize expert scale tensors."""
@@ -613,6 +684,9 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
         return staging
 
     def validate_forward(self, t, fleet_params, *, quantize_input):
+        validate_shared_inputs(
+            self._config, t, fleet_params, quantize_input=quantize_input
+        )
         staging = self._staging()
         if self._kind() == "nvfp4":
             staging.validate_nvfp4_forward_inputs(
@@ -661,7 +735,7 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
         *,
         quantize_input: bool,
     ) -> None:
-        from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
+        from flashinfer.moe_ep.backends.mega.kernel.quant_stage import (
             fused_quant_stage_supported,
         )
 
@@ -841,11 +915,12 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
                     workspace.topk_idx[:n].copy_(t.topk_ids)
                     workspace.topk_weights[:n].copy_(t.topk_weights)
                 workspace.topk_idx[n:].fill_(-1)
-            from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
+            from flashinfer.moe_ep.backends.mega.kernel.quant_stage import (
                 note_staged_tokens,
             )
 
             note_staged_tokens(workspace.topk_idx, n)
+        stage_shared_inputs(t, workspace, quantize_input=quantize_input)
         workspace.note_staged_tokens(n)
         if (
             self.supports_unfinalized_output
@@ -903,6 +978,7 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
 
         from .automatic import prepare_auto_configuration
 
+        bind_shared_weights(workspace, transformed_weights)
         if self._config.knobs == "auto":
             prepare_auto_configuration(
                 self, workspace, transformed_weights, output, workspace.staged_tokens()
@@ -981,22 +1057,27 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
         return rows, weights, route_map
 
 
+@register_mega_kernel("sm100_nvfp4_nvfp4_bf16_cutedsl_internal")
 @register_mega_kernel("sm100_nvfp4_nvfp4_bf16_cutedsl")
 class StandardNvfp4Backend(_StandardBlockScaledBackend):
     quant_kind = "nvfp4"
 
     def prepare_transformed_weights(self, transformed_weights, bootstrap, fleet_params):
-        check_transformed_mega_weights_structure(transformed_weights)
+        routed, shared = split_shared_weights(self._config, transformed_weights)
+        check_transformed_mega_weights_structure(routed)
         prepared = []
-        for leg in transformed_weights:
+        for leg in routed:
             weight, scale = leg
             # Older callers supplied E4M3 scales as byte views.
             if isinstance(scale, torch.Tensor) and scale.dtype == torch.uint8:
                 leg = (weight, scale.view(torch.float8_e4m3fn))
             prepared.append(leg)
         fc1, fc2 = prepared
-        if fc1 is not transformed_weights[0] or fc2 is not transformed_weights[1]:
-            transformed_weights = (fc1, fc2)
+        if fc1 is not routed[0] or fc2 is not routed[1]:
+            routed = (fc1, fc2)
+            transformed_weights = (
+                routed if shared is None else Sm100SharedExpertWeights(routed, shared)
+            )
         return super().prepare_transformed_weights(
             transformed_weights, bootstrap, fleet_params
         )
@@ -1006,6 +1087,7 @@ class StandardNvfp4Backend(_StandardBlockScaledBackend):
         return "sm100_nvfp4_nvfp4_bf16_cutedsl"
 
 
+@register_mega_kernel("sm100_mxfp8_mxfp8_bf16_cutedsl_internal")
 @register_mega_kernel("sm100_mxfp8_mxfp8_bf16_cutedsl")
 class StandardMxfp8Backend(_StandardBlockScaledBackend):
     @classmethod
@@ -1013,6 +1095,7 @@ class StandardMxfp8Backend(_StandardBlockScaledBackend):
         return "sm100_mxfp8_mxfp8_bf16_cutedsl"
 
 
+@register_mega_kernel("sm100_mxfp8_mxfp4_bf16_cutedsl_internal")
 @register_mega_kernel("sm100_mxfp8_mxfp4_bf16_cutedsl")
 class StandardMxfp8Mxfp4Backend(_StandardBlockScaledBackend):
     quant_kind = "mxfp4_mxfp8"

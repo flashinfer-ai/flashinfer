@@ -25,14 +25,13 @@ directions of every band switch on one workspace."""
 from __future__ import annotations
 
 import importlib
-import multiprocessing as mp
-import socket
 
 import pytest
 import torch
 
 import flashinfer.comm as comm
 from flashinfer.jit import cake_fused_norm_combine as loader
+from tests.comm.test_helpers.distributed import file_rendezvous, run_processes
 
 # ``flashinfer.comm`` re-exports the launch function under the module's own name, so the
 # attribute path resolves to the function; bind the module object explicitly.
@@ -236,17 +235,6 @@ def test_comm_package_exports_the_public_entry_points() -> None:
     assert comm.CakeFusedNormCombineWorkspace is api.CakeFusedNormCombineWorkspace
 
 
-def _get_open_port() -> int:
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            sock.bind(("127.0.0.1", 0))
-            return int(sock.getsockname()[1])
-    except OSError:
-        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as sock:
-            sock.bind(("::1", 0))
-            return int(sock.getsockname()[1])
-
-
 def _source_ordered_square_sum(values: torch.Tensor) -> torch.Tensor:
     """FP32 sum of squares over the hidden axis in the kernel's accumulation order.
 
@@ -342,7 +330,7 @@ def _assert_close_all_ranks(
         )
 
 
-def _worker(rank: int, world_size: int, port: int) -> None:
+def _worker(rank: int, world_size: int, init_method: str) -> None:
     import torch.distributed as dist
 
     torch.cuda.set_device(rank)
@@ -350,7 +338,7 @@ def _worker(rank: int, world_size: int, port: int) -> None:
     sm_count = torch.cuda.get_device_properties(rank).multi_processor_count
     dist.init_process_group(
         backend="nccl",
-        init_method=f"tcp://127.0.0.1:{port}",
+        init_method=init_method,
         rank=rank,
         world_size=world_size,
         device_id=device,
@@ -443,20 +431,9 @@ def _exported_eight_gpu_node() -> bool:
 )
 def test_eight_peer_fused_norm_combine_matches_the_reference() -> None:
     world_size = 8
-    port = _get_open_port()
-    context = mp.get_context("spawn")
-    processes = [
-        context.Process(target=_worker, args=(rank, world_size, port), daemon=False)
-        for rank in range(world_size)
-    ]
-    for process in processes:
-        process.start()
-    for process in processes:
-        process.join(timeout=WORKER_TIMEOUT_SECONDS)
-    alive = [process for process in processes if process.is_alive()]
-    for process in alive:
-        process.kill()
-    assert not alive, "distributed fused norm-combine workers timed out"
-    assert all(process.exitcode == 0 for process in processes), [
-        process.exitcode for process in processes
-    ]
+    with file_rendezvous() as init_method:
+        run_processes(
+            _worker,
+            [(rank, world_size, init_method) for rank in range(world_size)],
+            timeout=WORKER_TIMEOUT_SECONDS,
+        )

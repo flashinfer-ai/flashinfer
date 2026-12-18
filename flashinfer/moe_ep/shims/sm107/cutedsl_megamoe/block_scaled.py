@@ -33,6 +33,10 @@ from typing import TYPE_CHECKING, Any, Literal, Optional, Protocol, Tuple
 import torch
 
 from flashinfer.moe_ep._compat import deprecated_aliases
+from flashinfer.moe_ep.shims.cutedsl_provider import (
+    CuTeDslProviderName,
+    load_cutedsl_provider,
+)
 from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import comm
 from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.activation import (
     fc1_rows_per_intermediate,
@@ -41,6 +45,7 @@ from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.dependencies import require_s
 from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.kernel_helpers import (
     Mxfp8BlockSize,
     Nvfp4BlockSize,
+    ceil_div,
     swizzled_flat_sf_size,
 )
 from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.shared_expert import (
@@ -148,6 +153,9 @@ class Sm107BlockScaledMoeConfig:
     rank: int
     world_size: int
     quant_kind: Sm107QuantKind = "mxfp8_e4m3"
+    provider: CuTeDslProviderName = dataclasses.field(
+        default="cutedsl_megamoe", kw_only=True
+    )
     mma_tiler_mnk: Optional[Tuple[int, int, int]] = None  # None -> (256, 128, 2*ik)
     cluster_shape_mn: Tuple[int, int] = (2, 1)
     # Mixed-CGA launch: alongside the preferred clusters, fill leftover SMs with
@@ -192,6 +200,19 @@ class Sm107BlockScaledMoeConfig:
 
     def __post_init__(self) -> None:
         validate_feature_config(self)
+        if self.provider == "cutedsl_internal":
+            if self.batch_invariant or self.activation == "clamped_relu2":
+                raise ValueError(
+                    "The internal Rubin provider does not support batch invariance or clamped_relu2."
+                )
+            if (
+                self.kernel_variant == "inference"
+                and not self.apply_routing_weights_before_fc2
+            ):
+                raise ValueError(
+                    "Internal Rubin Inference requires early routing weights. "
+                    "Select kernel_variant='genphase' for late routing weights."
+                )
         if self.shared_expert is not None:
             if self.hidden % 128:
                 raise ValueError("shared fusion requires hidden size divisible by 128")
@@ -415,6 +436,14 @@ class Sm107BlockScaledMoeConfig:
         if len(self.schedule_policy) != 2:
             raise ValueError("schedule_policy requires (mode, hint).")
         mode, hint = self.schedule_policy
+        if (
+            self.provider == "cutedsl_internal"
+            and self.kernel_variant == "genphase"
+            and mode != "decode"
+        ):
+            raise ValueError(
+                "The internal Rubin GenPhase kernel requires Decode scheduling."
+            )
         if mode not in ("grouped", "phase_interleave", "decode"):
             raise ValueError(f"unknown schedule mode {mode!r}.")
         if hint is not None:
@@ -494,8 +523,14 @@ class Sm107BlockScaledMoeConfig:
                 and (
                     self.quant_kind == "mxfp8_e4m3"
                     or (
-                        self.quant_kind in ("mxfp4_mxfp8", "nvfp4")
-                        and self.cluster_shape_mn == (4, 1)
+                        self.cluster_shape_mn == (4, 1)
+                        and (
+                            self.quant_kind in ("mxfp4_mxfp8", "nvfp4")
+                            or (
+                                mode == "decode"
+                                and self.quant_kind in ("mxfp4", "mxfp8_e5m2")
+                            )
+                        )
                     )
                 )
             )
@@ -517,14 +552,28 @@ class Sm107BlockScaledMoeConfig:
                 raise ValueError(
                     "GenPhase requires tile N 128 or 256, or an admitted N64 decode geometry."
                 )
-            if n64_decode and self.world_size > 1 and mode != "grouped":
-                # EP1 phase-interleave coverage does not establish multirank
-                # liveness: an EP2 dense/replay case stalls with this geometry.
-                # Reject before allocation or compilation; autotune applies
-                # this same config validation through is_valid_sm107.
+            if (
+                n64_decode
+                and self.world_size > 1
+                and mode == "decode"
+                and self.shared_expert is not None
+            ):
                 raise ValueError(
-                    "GenPhase N64 with world_size > 1 requires grouped scheduling; "
-                    "multirank phase_interleave/decode is not qualified."
+                    "Multirank GenPhase Decode with shared experts requires tile N128 or N256."
+                )
+            # An EP2 N64 phase-interleave run stalled in changing-route qualification.
+            # The provider's N64 Decode schedule uses a uniform (4, 1) cluster.
+            if (
+                n64_decode
+                and self.world_size > 1
+                and (
+                    mode == "phase_interleave"
+                    or (mode == "decode" and self.cluster_shape_mn != (4, 1))
+                )
+            ):
+                raise ValueError(
+                    "Multirank GenPhase N64 requires grouped scheduling "
+                    "or Decode with cluster (4, 1)."
                 )
             if tiler[2] != 2 * instruction_k:
                 raise ValueError(
@@ -639,6 +688,7 @@ class Sm107BlockScaledSymmBuffer:
         self.topk_idx = prepared.pop("topk_idx")
         self.__dict__.update(prepared)
         self._staged_tokens: Optional[int] = None
+        self._shared_staged_rows: Optional[int] = None
         self._destroyed = False
         self._tuning_state = AutoTuningState()
         self._tuning_inputs: tuple[MoEEpTensors, bool] | None = None
@@ -748,7 +798,7 @@ class Sm107BlockScaledSymmBuffer:
         if local.data_ptr() % 128:
             raise RuntimeError("SM107 mega workspaces must be 128-byte aligned.")
         tmp = scratch
-        if tmp is None and kernel.separate_tmp_buffer:
+        if tmp is None and getattr(kernel, "separate_tmp_buffer", False):
             tmp = torch.empty(
                 (max(int(kernel.get_tmp_buffer_bytes()), 1),),
                 dtype=torch.uint8,
@@ -941,17 +991,12 @@ class Sm107BlockScaledSymmBuffer:
         from flashinfer.moe_ep.backends.mega.kernel.sm100.common.block_scaled_batch_invariant import (
             validate_block_scaled_batch_invariant,
         )
-        from flashinfer.moe_ep.kernels.cutedsl_megamoe import (
-            RubinInferenceGenphaseMegaMoE,
-            RubinInferenceMegaMoE,
-        )
-        from flashinfer.moe_ep.kernels.cutedsl_megamoe.sources.api import (
-            ImplDesc,
-            ProblemDesc,
-        )
-        from flashinfer.moe_ep.kernels.cutedsl_megamoe.sources.quant_def import (
-            CombineFormat,
-        )
+
+        provider = load_cutedsl_provider(cfg.provider)
+        if separate_tmp and cfg.provider == "cutedsl_internal":
+            raise ValueError(
+                "The internal Rubin provider requires independent workspaces."
+            )
 
         validate_block_scaled_batch_invariant(cfg, arch="sm_107")
         tiler = cfg.resolved_mma_tiler_mnk
@@ -1003,7 +1048,7 @@ class Sm107BlockScaledSymmBuffer:
             if cfg.batch_invariant
             else None
         )
-        problem_desc = ProblemDesc(
+        problem_desc = provider.api.ProblemDesc(
             {
                 "expert_count": cfg.num_total_experts,
                 "batch_invariant": cfg.batch_invariant,
@@ -1019,7 +1064,7 @@ class Sm107BlockScaledSymmBuffer:
                 "quant_kind": cfg.quant_kind,
                 "a_major_mode": OperandMajorMode.K,
                 "b_major_mode": OperandMajorMode.K,
-                "combine_format": CombineFormat.parse(
+                "combine_format": provider.quant_def.CombineFormat.parse(
                     {
                         "bf16": "bf16",
                         "nvfp4": "16e2m1xbf16",
@@ -1099,18 +1144,49 @@ class Sm107BlockScaledSymmBuffer:
             )
             impl_fields["preferred_cluster_count"] = preferred_count
             impl_fields["fallback_cluster_count"] = fallback_count
-        impl_desc = ImplDesc(impl_fields)
+        impl_desc = provider.api.ImplDesc(impl_fields)
         if cfg.kernel_variant == "genphase":
-            return RubinInferenceGenphaseMegaMoE(
+            kernel_type = provider.kernels.RubinInferenceGenphaseMegaMoE
+            if cfg.provider == "cutedsl_internal":
+                return kernel_type(problem_desc, impl_desc)
+            return kernel_type(
                 problem_desc, impl_desc, separate_tmp_buffer=separate_tmp
             )
-        return RubinInferenceMegaMoE(problem_desc, impl_desc)
+        return provider.kernels.RubinInferenceMegaMoE(problem_desc, impl_desc)
 
     def note_staged_tokens(self, num_tokens: int) -> None:
         self._staged_tokens = int(num_tokens)
 
     def staged_tokens(self) -> Optional[int]:
         return self._staged_tokens
+
+    @property
+    def _bounds_shared_rows(self) -> bool:
+        return getattr(self.kernel, "supports_shared_execution_rows", False)
+
+    def shared_staging_rows(self, num_tokens: int) -> int:
+        capacity = self.shared_x.shape[0]
+        if not self._bounds_shared_rows:
+            return capacity
+        tile_rows = self.kernel.cta_tile_n
+        return min(capacity, ceil_div(num_tokens, tile_rows) * tile_rows)
+
+    def _extend_shared_staging(self, num_tokens: int) -> None:
+        # A tuned tactic may consume a wider final tile, or the whole workspace.
+        previous = self._shared_staged_rows
+        if previous is None:
+            return
+        rows = self.shared_staging_rows(num_tokens)
+        if rows <= previous:
+            return
+        self.shared_x[previous:rows].view(torch.uint8).zero_()
+        self.shared_x_sf_linear[previous:rows].view(torch.uint8).zero_()
+        sf_cols = self.shared_x_sf_linear.shape[1]
+        start = swizzled_flat_sf_size(previous, sf_cols)
+        end = swizzled_flat_sf_size(rows, sf_cols)
+        if start < end:
+            self.shared_x_sf[start:end].view(torch.uint8).zero_()
+        self._shared_staged_rows = rows
 
     def bind_scalars(self, values: dict) -> None:
         """Bind per-call NVFP4 scalar tensors (``fc1_alpha`` / ``fc2_alpha`` /
@@ -1131,11 +1207,8 @@ class Sm107BlockScaledSymmBuffer:
         return value if value is not None else getattr(self, name)
 
     def _peer_mapper(self):
-        from flashinfer.moe_ep.kernels.cutedsl_megamoe.sources.communication.nvlink_domain.symmetric_buffer import (
-            SymmetricBufferHost,
-        )
-
-        return SymmetricBufferHost(
+        provider = load_cutedsl_provider(self.config.provider)
+        return provider.symmetric_buffer.SymmetricBufferHost(
             base_address=self._symmetric_base,
             offsets=tuple(self._peer_offsets),
             rank=self.config.rank,
@@ -1187,7 +1260,7 @@ class Sm107BlockScaledSymmBuffer:
         if self._shared_weights is None:
             raise ValueError("bind shared weights before preparing shared fusion")
         fc1, fc2 = self._shared_weights
-        return dict(
+        operands = dict(
             shared_activation=_to_cute(self.shared_x),
             shared_activation_sf=_to_cute(self.shared_x_sf),
             shared_fc1_weight=_to_cute(fc1[0]),
@@ -1196,6 +1269,15 @@ class Sm107BlockScaledSymmBuffer:
             shared_fc2_weight_sf=_to_cute(fc2[1]),
             shared_output=_to_cute(self.shared_output, assumed_align=32),
         )
+        if self._bounds_shared_rows:
+            from cutlass import Int32
+
+            operands["shared_execution_rows"] = Int32(self.config.max_tokens_per_rank)
+        return operands
+
+    @property
+    def output_alignment(self) -> int:
+        return 32 if self.config.provider == "cutedsl_internal" else 16
 
     def _runtime_kwargs(
         self,
@@ -1214,7 +1296,11 @@ class Sm107BlockScaledSymmBuffer:
         # Separate reduction can write only the live rows, directly into the
         # caller's output. Keep the row extent dynamic so warmed kernels also
         # accept another batch size during CUDA graph capture.
-        output_cute = _to_cute(output, dynamic_leading=False)
+        output_cute = _to_cute(
+            output,
+            assumed_align=self.output_alignment,
+            dynamic_leading=False,
+        )
         output_cute.mark_compact_shape_dynamic(mode=0, stride_order=(0, 1))
         return {
             **self._shared_runtime_kwargs(),
@@ -1263,7 +1349,7 @@ class Sm107BlockScaledSymmBuffer:
             or output.dtype != torch.bfloat16
             or output.device != self.device
             or not output.is_contiguous()
-            or output.data_ptr() % 16
+            or output.data_ptr() % self.output_alignment
         ):
             raise ValueError(
                 "Direct output requires separate reduction and an aligned, "
@@ -1323,29 +1409,53 @@ class Sm107BlockScaledSymmBuffer:
         transformed_l2: TransformedBlockScaledWeights,
         *,
         output: Optional[torch.Tensor] = None,
+        num_tokens: Optional[int] = None,
     ) -> None:
         """Compile on first use, then launch the fused mega kernel."""
         if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
             self._tuning_state.graph_captured = True
         self.prepare(transformed_l1, transformed_l2, output=output)
+        if "shared_execution_rows" in self._launch_kwargs:
+            from cutlass import Int32
+
+            rows = self._staged_tokens if num_tokens is None else num_tokens
+            if rows is None:
+                rows = (
+                    self.config.max_tokens_per_rank
+                    if output is None
+                    else output.shape[0]
+                )
+            self._launch_kwargs["shared_execution_rows"] = Int32(rows)
         if self.config.reduce_topk_in_kernel:
             # red.add accumulation base: zero the output every launch.
             self.output_activation.zero_()
-        elif not self.config.combine_dedup and not getattr(
-            self.kernel, "masks_invalid_combine_slots", False
+        elif not self.config.combine_dedup and not (
+            getattr(self.kernel, "masks_invalid_combine_slots", False)
+            or (
+                self.config.provider == "cutedsl_internal"
+                and self.config.kernel_variant == "genphase"
+            )
         ):
             # Invalid routes do not write a combine slot. Clear those slots on
             # every launch so a masked route cannot reuse an earlier result.
-            invalid = (self.topk_idx < 0) | (
-                self.topk_idx >= self.config.num_total_experts
-            )
-            self._pre_reduced_activation.masked_fill_(invalid.unsqueeze(-1), 0)
+            indices = self.topk_idx
+            slots = self._pre_reduced_activation
+            scales = self._pre_reduced_activation_sf
+            if output is not None and self.config.provider == "cutedsl_internal":
+                # The reducer only reads rows covered by its bound output.
+                rows = output.shape[0]
+                indices = indices[:rows]
+                slots = slots[:rows]
+                if scales is not None:
+                    scales = scales[:rows]
+            invalid = (
+                (indices < 0) | (indices >= self.config.num_total_experts)
+            ).unsqueeze(-1)
+            slots.masked_fill_(invalid, 0)
             if self.config.combine_dtype != "bf16":
                 # Clear BF16 amax for NVFP4; E8M0 byte 127 is unit scale for MXFP8.
                 sf_byte = 0 if self.config.combine_dtype == "nvfp4" else 127
-                self._pre_reduced_activation_sf.masked_fill_(
-                    invalid.unsqueeze(-1), sf_byte
-                )
+                scales.masked_fill_(invalid, sf_byte)
         self._compiled(**self._launch_kwargs)
 
     def _release_execution_state(self) -> None:
@@ -1407,8 +1517,14 @@ class Sm107BlockScaledSymmBuffer:
             self._release_execution_state()
             self.config, self.kernel = config, kernel
             self._allocate_execution_state(prepared=local)
+
+        def prepare_winner():
+            if self._staged_tokens is not None:
+                self._extend_shared_staging(self._staged_tokens)
+            self.prepare(transformed_l1, transformed_l2)
+
         comm.prepare_local(
-            lambda: self.prepare(transformed_l1, transformed_l2),
+            prepare_winner,
             self.config.world_size,
             self._process_group,
             phase="winner compilation",
@@ -1426,13 +1542,14 @@ class Sm107BlockScaledSymmBuffer:
         self._tuning_inputs = None
         self._bound_scalars = {}
         self._shared_weights = None
+        self._shared_staged_rows = None
         for name in ("shared_x", "shared_x_sf", "shared_x_sf_linear"):
             setattr(self, name, None)
         for name in ("x", "x_sf", "topk_weights"):
             comm.free_sym_tensor(getattr(self, name, None))
             setattr(self, name, None)
         if self.config.quant_kind == "nvfp4":
-            from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification.quant_stage import (
+            from flashinfer.moe_ep.backends.mega.kernel.quant_stage import (
                 forget_staged_tokens,
             )
 
@@ -1620,8 +1737,9 @@ def sm107_block_scaled_mega_moe(
     """Fused dispatch, FC1, SwiGLU/SiTU, FC2, and combine; writes ``y[:num_tokens]``.
 
     The caller must have staged ``symm_buffer.x`` / ``.x_sf`` and the routing
-    slices first. With ``y=None`` returns a workspace view (valid under stream
-    ordering until the next launch).
+    slices first. Record the full input count with ``note_staged_tokens`` when
+    requesting a prefix of a shared Decode batch. With ``y=None`` returns a
+    workspace view (valid under stream ordering until the next launch).
     """
     if not fast_math:
         import warnings
@@ -1662,30 +1780,36 @@ def sm107_block_scaled_mega_moe(
         "fc2", transformed_l2, fc2_shape, fc2_sf, cfg, symm_buffer.device
     )
 
-    if (
-        y is not None
+    execution_rows = num_tokens
+    if cfg.shared_expert is not None and symm_buffer._bounds_shared_rows:
+        staged_rows = symm_buffer.staged_tokens()
+        if staged_rows is not None:
+            # The reducer clears the combine slot for every staged route.
+            execution_rows = staged_rows
+
+    # A shorter output uses workspace storage so reduction still consumes the
+    # entire staged batch. REDG also requires its symmetric destination.
+    target = (
+        y[:num_tokens]
+        if y is not None
         and num_tokens > 0
+        and execution_rows <= num_tokens
         and not cfg.reduce_topk_in_kernel
         and y.is_contiguous()
-        and y.data_ptr() % 16 == 0
-    ):
-        # TopkReduce runs locally and needs no symmetric output allocation.
-        # REDG still uses the workspace's registered symmetric destination.
-        symm_buffer.launch(transformed_l1, transformed_l2, output=y[:num_tokens])
-        if sync:
-            torch.cuda.synchronize()
-        return None
-
-    symm_buffer.launch(transformed_l1, transformed_l2)
-    out = symm_buffer.output_activation[:num_tokens]
-    if y is None:
-        if sync:
-            torch.cuda.synchronize()
-        return out
-    y[:num_tokens].copy_(out)
+        and y.data_ptr() % symm_buffer.output_alignment == 0
+        else None
+    )
+    symm_buffer.launch(
+        transformed_l1, transformed_l2, output=target, num_tokens=execution_rows
+    )
+    out = symm_buffer.output_activation[:num_tokens] if target is None else target
+    if execution_rows < num_tokens:
+        out[execution_rows:].zero_()
+    if y is not None and target is None:
+        y[:num_tokens].copy_(out)
     if sync:
         torch.cuda.synchronize()
-    return None
+    return out if y is None else None
 
 
 def sm107_block_scaled_mega_launch_thunk(

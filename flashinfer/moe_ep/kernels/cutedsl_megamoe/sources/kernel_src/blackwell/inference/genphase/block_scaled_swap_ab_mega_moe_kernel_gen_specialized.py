@@ -127,6 +127,8 @@ _aot_symbol_prefix = "blackwell_genphase_mega_moe_aot"
 class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
     """Compose generation-phase dispatch, persistent FC12, and the return path."""
 
+    takes_shared_execution_rows = True
+
     fc1_output_region: ClassVar[str] = "blackwell.genphase_moe.fc1_output"
     fc1_output_sf_region: ClassVar[str] = "blackwell.genphase_moe.fc1_output_sf"
     fc1_done_counter_region: ClassVar[str] = "blackwell.genphase_moe.fc1_done_counter"
@@ -896,6 +898,8 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
         fake_arguments.update(self._shared_fake_arguments(fake_tensor, tokens))
         if self.separate_tmp_buffer:
             fake_arguments.update(tmp_buffer=make_ptr(cutlass.Uint8, 0, AddressSpace.gmem, assumed_align=128))
+        if self.supports_shared_execution_rows:
+            fake_arguments["shared_execution_rows"] = Int32(tokens)
 
         compiled = cute.compile[cute.EnableTVMFFI(True)](self, **fake_arguments)
         if out_path is None:
@@ -911,7 +915,10 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
         from cutlass.cute.runtime import load_module
 
         function = getattr(load_module(path, enable_tvm_ffi=True), self._aot_symbol_name())
-        return make_megamoe_aot_callable(function, self)
+        scalar_defaults = (
+            {"shared_execution_rows": self.max_tokens_per_rank} if self.supports_shared_execution_rows else None
+        )
+        return make_megamoe_aot_callable(function, self, scalar_defaults=scalar_defaults)
 
     # ------------------------------------------------------------------
     # Host entry
@@ -946,6 +953,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
         shared_fc2_weight: Optional[cute.Tensor] = None,  # (1, shared_intermediate_downproj, shared_output)
         shared_fc2_weight_sf: Optional[cute.Tensor] = None,  # (1, packed)
         shared_output: Optional[cute.Tensor] = None,  # (max_tokens_per_rank, shared_output) BF16, local
+        shared_execution_rows: Optional[Int32] = None,  # live rows in the capacity-sized shared buffers
     ) -> None:
         """Launch generation-phase dispatch, fused FC12, and the optional top-k reduce."""
         self._launch(
@@ -955,7 +963,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
             fc1_alpha, fc2_alpha, fc1_norm_const,
             hot_expert_weight_ready_flags, hot_expert_weight_ready_generation,
             shared_activation, shared_activation_sf, shared_fc1_weight, shared_fc1_weight_sf,
-            shared_fc2_weight, shared_fc2_weight_sf, shared_output, None,
+            shared_fc2_weight, shared_fc2_weight_sf, shared_output, None, shared_execution_rows,
         )
 
     @cute.jit
@@ -987,7 +995,9 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
         shared_fc2_weight_sf: Optional[cute.Tensor],
         shared_output: Optional[cute.Tensor],
         tmp_buffer: Optional[cute.Pointer],
+        shared_execution_rows: Optional[Int32],
     ) -> None:
+        shared_execution_rows = self._clamp_shared_execution_rows(shared_execution_rows)
         check_reduce_operand_alignment(output_activation=output_activation, shared_output=shared_output)
 
         helper_ready_bundle = (hot_expert_weight_ready_flags, hot_expert_weight_ready_generation)
@@ -1294,6 +1304,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
             shared_fc2_output_tma_atom,
             shared_fc2_output_tma_tensor,
             shared_fc2_output,
+            shared_execution_rows,
         ).launch(
             grid=grid,
             block=[self.threads_per_cta, 1, 1],
@@ -1304,15 +1315,20 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
         )
         if cutlass.const_expr(not self.reduce_topk_in_kernel):
             reduce_scores = None if cutlass.const_expr(self.apply_topk_at_fc1) else topk_scores
-            self._topk_reduce(
-                pre_reduced_activation,
-                None,
-                output_activation,
-                reduce_scores,
-                stream,
-                topk_indices=topk_indices,
-                shared_term=shared_output if cutlass.const_expr(self.reduce_shared_output) else None,
-            )
+            output_activation, run_reduce = self._bound_reduce_rows(output_activation, shared_execution_rows)
+            if run_reduce:
+                self._topk_reduce(
+                    pre_reduced_activation,
+                    None,
+                    output_activation,
+                    reduce_scores,
+                    stream,
+                    topk_indices=topk_indices,
+                    shared_term=shared_output if cutlass.const_expr(self.reduce_shared_output) else None,
+                )
+            elif cutlass.const_expr(shared_execution_rows is not None):
+                # Keep the tail-ordered dependency on ranks with no local rows.
+                self._wait_for_fc12_tail().launch(grid=[1, 1, 1], block=[32, 1, 1], stream=stream, use_pdl=True)
 
     @property
     def lazy_comm_waits(self) -> bool:
@@ -1524,6 +1540,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
         shared_fc2_output_tma_atom: Optional[cute.CopyAtom],
         shared_fc2_output_tma_tensor: Optional[cute.Tensor],
         shared_fc2_output: Optional[cute.Tensor],
+        shared_execution_rows: Optional[Int32],
     ):
         """Compose scheduler, mainloop, epilogue, and the workspace tail reset."""
         self._mainloop.materialize_codegen_members()
@@ -1622,6 +1639,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
                 smem_base=smem_base,
                 device_workspace=self._device_workspace,
             )
+            self._bind_shared_execution_rows(shared_execution_rows)
         scheduler = self.scheduler
 
         fc2_spin_threshold = (intermediate_gateup + self._mainloop.cta_tile_m - 1) // self._mainloop.cta_tile_m
@@ -2022,6 +2040,7 @@ class _SplitTmpGenphaseMoeKernel(BlockScaledSwapAbGenphaseMoeKernel):
         shared_fc2_weight_sf: Optional[cute.Tensor] = None,
         shared_output: Optional[cute.Tensor] = None,
         tmp_buffer: Optional[cute.Pointer] = None,
+        shared_execution_rows: Optional[Int32] = None,
     ) -> None:
         if cutlass.const_expr(tmp_buffer is None):
             raise ValueError("Split GenPhase workspace requires tmp_buffer.")
@@ -2032,7 +2051,7 @@ class _SplitTmpGenphaseMoeKernel(BlockScaledSwapAbGenphaseMoeKernel):
             fc1_alpha, fc2_alpha, fc1_norm_const,
             hot_expert_weight_ready_flags, hot_expert_weight_ready_generation,
             shared_activation, shared_activation_sf, shared_fc1_weight, shared_fc1_weight_sf,
-            shared_fc2_weight, shared_fc2_weight_sf, shared_output, tmp_buffer,
+            shared_fc2_weight, shared_fc2_weight_sf, shared_output, tmp_buffer, shared_execution_rows,
         )
 
 

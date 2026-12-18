@@ -107,6 +107,8 @@ mhc_pre_trace = TraceTemplate(
         "mhc_post_mult_value": Scalar("float32", optional=True),
         "sinkhorn_repeat": Scalar("int32", optional=True),
         "backend": Scalar("string", optional=True),
+        "norm_weight": Tensor(["hidden_size"], optional=True),
+        "norm_eps": Scalar("float32", optional=True),
     },
     outputs={
         "post_mix": Tensor(["num_tokens", "hc", "one"], dtype="float32"),

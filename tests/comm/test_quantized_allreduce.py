@@ -27,14 +27,19 @@ Run standalone:
 
 import argparse
 import os
+import sys
 import tempfile
+from pathlib import Path
 
 # Suppress NCCL watchdog timeout during Triton JIT compilation
 os.environ.setdefault("TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC", "1800")
 os.environ.setdefault("TORCH_NCCL_ENABLE_MONITORING", "0")
 
-import pytest
+# Direct script execution puts tests/comm, rather than the checkout, on sys.path.
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+import pytest
 import torch
 import torch.distributed as dist
 import torch.distributed._symmetric_memory as symm_mem
@@ -42,14 +47,6 @@ import torch.multiprocessing as mp
 
 from flashinfer.comm import quantized_all_reduce
 from flashinfer.utils import get_compute_capability
-
-# Direct script execution puts tests/comm, rather than the checkout, on sys.path.
-if not __package__:
-    import sys
-    from pathlib import Path
-
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-
 from tests.comm.test_helpers.distributed import gpu_cases
 
 

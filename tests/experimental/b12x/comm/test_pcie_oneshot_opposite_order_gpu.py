@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import os
-import socket
 import time
 from datetime import timedelta
 
@@ -11,6 +10,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from b12x.comm.pcie.pcie_oneshot import PCIeOneshotAllReducePool
+from tests.comm.test_helpers.distributed import file_rendezvous, run_processes
 
 
 pytestmark = pytest.mark.skipif(
@@ -26,12 +26,6 @@ EAGER_ITERS = int(os.getenv("B12X_PCIE_OPPOSITE_EAGER_ITERS", "64"))
 GRAPH_REPLAYS = int(os.getenv("B12X_PCIE_OPPOSITE_GRAPH_REPLAYS", "64"))
 TEST_TIMEOUT_SECONDS = float(os.getenv("B12X_PCIE_OPPOSITE_TIMEOUT_SECONDS", "180"))
 NUMEL = int(os.getenv("B12X_PCIE_OPPOSITE_NUMEL", "32768"))
-
-
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
 
 
 def _expected(base: float, world_size: int, device: torch.device) -> torch.Tensor:
@@ -221,12 +215,12 @@ def _run_graph_opposite_order(
             _assert_reduced(outputs[name], bases[name], world_size, device)
 
 
-def _worker(rank: int, world_size: int, port: int) -> None:
+def _worker(rank: int, world_size: int, init_method: str) -> None:
     torch.cuda.set_device(rank)
     device = torch.device(f"cuda:{rank}")
     dist.init_process_group(
         "nccl",
-        init_method=f"tcp://127.0.0.1:{port}",
+        init_method=init_method,
         rank=rank,
         world_size=world_size,
         timeout=timedelta(seconds=TEST_TIMEOUT_SECONDS),
@@ -255,34 +249,6 @@ def _worker(rank: int, world_size: int, port: int) -> None:
             dist.destroy_process_group()
 
 
-def _spawn_with_timeout(port: int) -> None:
-    context = mp.spawn(
-        _worker,
-        args=(WORLD_SIZE, port),
-        nprocs=WORLD_SIZE,
-        join=False,
-    )
-    deadline = time.monotonic() + TEST_TIMEOUT_SECONDS
-    while time.monotonic() < deadline:
-        remaining = deadline - time.monotonic()
-        if context.join(timeout=min(1.0, remaining), grace_period=5):
-            return
-
-    for process in context.processes:
-        if process.is_alive():
-            process.terminate()
-    for process in context.processes:
-        process.join(timeout=5)
-    for process in context.processes:
-        if process.is_alive():
-            process.kill()
-        process.join()
-    pytest.fail(
-        "four-rank opposite-order eager/graph PCIe oneshot test exceeded "
-        f"{TEST_TIMEOUT_SECONDS:.0f}s; probable collective deadlock"
-    )
-
-
 def test_pcie_oneshot_four_rank_opposite_channel_order() -> None:
     if not torch.cuda.is_available():
         pytest.skip("CUDA is not available")
@@ -290,4 +256,9 @@ def test_pcie_oneshot_four_rank_opposite_channel_order() -> None:
         pytest.skip(
             f"need {WORLD_SIZE} CUDA devices, found {torch.cuda.device_count()}"
         )
-    _spawn_with_timeout(_free_port())
+    with file_rendezvous() as init_method:
+        run_processes(
+            _worker,
+            [(rank, WORLD_SIZE, init_method) for rank in range(WORLD_SIZE)],
+            timeout=TEST_TIMEOUT_SECONDS,
+        )

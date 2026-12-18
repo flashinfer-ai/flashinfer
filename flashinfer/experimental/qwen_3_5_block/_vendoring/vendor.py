@@ -18,11 +18,12 @@ read live when a cuDNN Frontend install is importable, else from the recorded co
   alone (they resolve inside the vendored tree).  No regular expression touches anything that is not an import statement; the
   ONE string-literal site that importlib resolves at runtime (``engines/manifest.py``'s ``("cudnn._gemm_validate", ...)``
   family references) is rewritten by locating ``ast.Constant`` nodes in that one named file.
-* Seven declared PATCHES (P0-P3, P5-P7, listed in VENDOR.md): P0-P2, exact text, make the copy importable without the nanobind
+* Eight declared PATCHES (P0-P3, P5-P8, listed in VENDOR.md): P0-P2, exact text, make the copy importable without the nanobind
   extension; P3, context-anchored regular expressions that name nothing themselves, rewords the comment / docstring lines that
   named internal hosts or internal file paths; P5-P6, exact text, prune what the vendored subset does not carry (the lazy
-  exports outside the closure, the sm120 arch family); P7 uses FlashInfer's Portalocker-backed descriptor adapter. Everything else is byte-identical
-  to the commit, SPDX headers included.
+  exports outside the closure, the sm120 arch family); P7 uses FlashInfer's Portalocker-backed descriptor adapter; P8, exact text,
+  drains the sm107 d256 decode kernel's KV ring before its load warp exits. Everything else is byte-identical to the commit, SPDX
+  headers included.
   P4 (the cache-write launcher's one-device check, carried ahead of its upstream landing) was RETIRED at the d8b0a7ed5
   re-vendor: the same hunk is in the pinned commit, so ``kernels/cache_write.py`` is byte-faithful again; a patch id is never
   reused.
@@ -82,7 +83,27 @@ GEN_HEADER = "# Copyright (c) 2026 by FlashInfer team. Licensed under Apache-2.0
 #     gate imported the sm120 compiler).
 # P7: use FlashInfer's Portalocker-backed descriptor adapter for persistent compilation,
 #     retaining the upstream best-effort error handling and stable lock paths.
+# P8: the sm107 d256 decode kernel's TMA load warp drains the KV ring before it exits: the MMA warp frees each slot with an
+#     async tcgen05.commit on kv_empty and nothing waited for the last STAGES of those, so a release could land after the
+#     CTA exited.  Carried ahead of its upstream landing; retired once the pinned commit has the drain.
+_P8_DECODE_KV_LOOP_END = (
+    "            _load_kv(sKV[kv_state.idx], tma_v, block_table_v_tensor, batch_idx, kv_head_idx, n_pages_b, kv_tile, bars.mb_kv_full[kv_state.idx].smem_ptr)\n"
+    "            kv_state = advance(kv_state, STAGES)\n"
+)
 PATCHES = {
+    "sdpa/fwd/kernels/sm107/decode_d256_f16.py": [
+        (
+            "P8",
+            _P8_DECODE_KV_LOOP_END + "\n\n@cute.jit\n",
+            _P8_DECODE_KV_LOOP_END
+            + "        # [vendor.py P8] Producer tail: the MMA warp frees each slot with an async tcgen05.commit on kv_empty, and the\n"
+            "        # last STAGES of those are waited by nobody above; wait for them so none lands after the CTA has exited.\n"
+            "        for _s in cutlass.range_constexpr(STAGES):\n"
+            "            bars.mb_kv_empty[kv_state.idx].wait(kv_state.phase, spin=SPIN_RING_WAITS)\n"
+            "            kv_state = advance(kv_state, STAGES)\n"
+            "\n\n@cute.jit\n",
+        ),
+    ],
     "frost/compiled_cache.py": [
         (
             "P7",
@@ -803,6 +824,8 @@ def gen_vendor_md(
         "family is refused by name, never a `ModuleNotFoundError` at the facade import), and `TEMPLATES` drops the sm120 registrations (their template files are not vendored, and their "
         "block-quant gate imported the sm120 compiler) |\n",
         "| P7 | `frost/compiled_cache.py` (2) | use FlashInfer's Portalocker-backed descriptor adapter; preserve stable lock paths, release on close and upstream best-effort error handling |\n",
+        "| P8 | `sdpa/fwd/kernels/sm107/decode_d256_f16.py` | the TMA load warp waits for the last `STAGES` `kv_empty` releases (the MMA warp's async `tcgen05.commit`s) before it exits, so none lands after the CTA "
+        "has exited; carried ahead of its upstream landing and retired once the pinned commit has the drain |\n",
         '| string sites | `engines/manifest.py`, `gated_attention_block/qsa_topk.py` | the `("cudnn._gemm_validate", "validate_graph")`-style module references importlib resolves at runtime are rewritten to the vendored path (the same rule renames that module\'s logger, `logging.getLogger("cudnn.engines.manifest")`, into the vendored namespace), and the decode top-k facade\'s `QSA_TOPK_DECODE_KERNEL_MODULE` constant (the kernel module it imports by name at check_support) |\n',
         "## Excluded (not in the closure; a lazily imported excluded path raises `ModuleNotFoundError` at the call site, never silently)\n",
         "".join(f"- `{k}`: {v}\n" for k, v in closure["excluded"].items()),
