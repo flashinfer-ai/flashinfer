@@ -262,6 +262,51 @@ def test_bf16_output_contract_and_independent_call_buffers(
             )
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_bf16_finalized_output_is_written_in_place(dtype):
+    cfg, x, w1, w2, ids, scores, pack = _inputs(
+        SwiGLU(), dtype=dtype, output_dtype=dtype
+    )
+    runner = FrostLowLatencyRunner(cfg, x.device)
+    runner.check_support()
+    runner.build()
+    expected = runner.forward(
+        runner.pack_inputs(MoEActivationPack(x, None, ids, scores), pack)
+    ).clone()
+    output = torch.full_like(x, float("nan"))
+    inputs = runner.pack_inputs(
+        MoEActivationPack(x, None, ids, scores, output=output), pack
+    )
+    runner.forward(inputs)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        result = runner.forward(inputs)
+    assert result is output
+    output.fill_(float("nan"))
+    graph.replay()
+    assert torch.equal(output, expected)
+    layer = MoELayer(cfg)
+    reference = layer(MoEActivationPack(x, None, ids, scores), pack).clone()
+    layer_output = torch.empty_like(x)
+    result = layer(MoEActivationPack(x, None, ids, scores, output=layer_output), pack)
+    assert result.data_ptr() == layer_output.data_ptr()
+    assert torch.equal(result, reference)
+    for bad in (output.float(), output[:1], output.t().contiguous().t(), x):
+        with pytest.raises(ValueError, match="output"):
+            runner.pack_inputs(
+                MoEActivationPack(x, None, ids, scores, output=bad), pack
+            )
+    raw = FrostLowLatencyRunner(
+        replace(cfg, finalize=MoEFinalizeConfig(do_finalize=False)), x.device
+    )
+    raw.check_support()
+    raw.build()
+    routes = raw.forward(
+        raw.pack_inputs(MoEActivationPack(x, None, ids, scores, output=output), pack)
+    )
+    assert routes[0].data_ptr() != output.data_ptr()
+
+
 def test_bf16_public_layer_and_metadata_rejections():
     cfg, x, _, _, ids, scores, pack = _inputs(ReLU2())
     layer = MoELayer(cfg)
