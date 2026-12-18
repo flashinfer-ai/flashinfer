@@ -206,6 +206,19 @@ lanes repeat the check. After wheel builds,
 `cuobjdump` inspection. Register multi-architecture sources only for targets in
 `current_compilation_context.TARGET_CUDA_ARCHS`; see `gen_ulysses_lowp_module`.
 
+### Cold-start coverage checks
+
+A module that serving paths load but a provider lacks compiles on every cold start.
+The same lint compares each provider's spec names with
+`scripts/infra/provider_served_modules.py`: modules that serving paths load per
+architecture, and the XQA variants that public model configs need at TP 1-8. CPU
+tests do the same for CuTe-DSL
+(`tests/cpu/jit/test_cute_dsl_provider_coverage.py`: every `cute-dsl` backend ships
+for each architecture its `is_backend_supported` accepts) and reject compile keys
+built from memory-sized values such as KV pages or state-pool rows
+(`tests/cpu/jit/test_compile_key_hygiene.py`). Known gaps are listed with a tracking
+issue; shipping one fails until its entry is removed.
+
 Before parallel provider lint, `scripts/infra/prefetch_jit_spec_headers.py` fills the
 shared artifact cache with the pinned TRT-LLM manifests and export headers.
 A slow cold download must finish before another architecture starts waiting
