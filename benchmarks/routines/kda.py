@@ -495,10 +495,14 @@ def _refcheck(args, backend, reference, actual, tol=2e-2, what="Output tensor"):
 def _refcheck_all(args, backend, checks):
     """Run every ``(what, reference, actual)`` check for one backend.
 
-    Returns whether its row may be emitted; a failure (or an exception in the
-    check itself) is reported as [ERROR] and costs only this backend's row.
+    ``checks`` may be a callable returning that list, so that building it
+    (state gathers, which allocate) is guarded as well. Returns whether the row
+    may be emitted; a failure (or an exception in the check or its preparation)
+    is reported as [ERROR] and costs only this backend's row.
     """
     try:
+        if callable(checks):
+            checks = checks()
         ok = all(
             [_refcheck(args, backend, ref, got, what=what) for what, ref, got in checks]
         )
@@ -661,18 +665,19 @@ def _warm_and_time(args, backend, runner, restore, spy_default, eager=False):
             captured = runner()
             torch.cuda.synchronize()
         route = spy.label(spy_default)
+        # The snapshot allocates; a failure here costs this backend's row only.
+        if not args.refcheck:
+            captured = None  # only the refcheck reads it
+        elif isinstance(captured, torch.Tensor):
+            captured = captured.clone()
+        elif isinstance(captured, tuple):
+            captured = tuple(
+                t.clone() if isinstance(t, torch.Tensor) else t for t in captured
+            )
+        restore()
     except Exception as exc:  # noqa: BLE001 -- reported, never silent
         print(f"[ERROR] backend {backend} failed to run: {type(exc).__name__}: {exc}")
         return [], "", None
-    if not args.refcheck:
-        captured = None  # only the refcheck reads it
-    elif isinstance(captured, torch.Tensor):
-        captured = captured.clone()
-    elif isinstance(captured, tuple):
-        captured = tuple(
-            t.clone() if isinstance(t, torch.Tensor) else t for t in captured
-        )
-    restore()
     if args.verbose >= 1:
         print(f"[INFO] backend {backend} resolved to: {route}")
     try:
@@ -903,6 +908,7 @@ def _prefill_runner(backend, inputs, args, output, final_state, device):
     )
     if backend in _PREFILL_API_BACKENDS:
         api_backend = _PREFILL_API_BACKENDS[backend]
+        state_dtype = dtype_str_to_torch_dtype(args.state_dtype)
         # The public SM120 route (auto / cute-dsl on CC 12.0) allocates its own
         # bfloat16 final state when no initial state is passed
         # (kda_prefill._sm120_final_state_scratch); the row would be labelled
@@ -929,7 +935,18 @@ def _prefill_runner(backend, inputs, args, output, final_state, device):
                 output_final_state=True,
                 backend=api_backend,
             )
-            return output, inputs["initial_state"] if state is None else state
+            if state is None:
+                return output, inputs["initial_state"]
+            # Without an initial state some routes allocate the final state
+            # themselves, in a dtype of their own; the row's label, reference
+            # and byte count all assume --state_dtype.
+            if state.dtype != state_dtype:
+                raise ValueError(
+                    f"{backend} returned a {state.dtype} final state for "
+                    f"--state_dtype {args.state_dtype}; pass the matching "
+                    "--state_dtype or --has_initial_state"
+                )
+            return output, state
 
         return call
 
@@ -1115,18 +1132,18 @@ def testRecurrentKDAPrefill(args):
         if not times:
             continue
         if reference_output is not None:
-            final = captured[1]
-            indices = inputs["ssm_state_indices"]
-            if indices is not None and final.shape[0] != indices.shape[0]:
-                final = final[indices.long()]  # pool: the sequences' slots
-            if not _refcheck_all(
-                args,
-                backend,
-                [
+
+            def checks(captured=captured):
+                final = captured[1]
+                indices = inputs["ssm_state_indices"]
+                if indices is not None and final.shape[0] != indices.shape[0]:
+                    final = final[indices.long()]  # pool: the sequences' slots
+                return [
                     ("Output tensor", reference_output, captured[0]),
                     ("Final state", reference_state, final),
-                ],
-            ):
+                ]
+
+            if not _refcheck_all(args, backend, checks):
                 continue
         if backend in _SM120_VARIANT_BACKENDS or backend in _EXTERNAL_BACKENDS:
             route = backend
@@ -1299,7 +1316,7 @@ def testRecurrentKDADecode(args):
         if reference is not None and not _refcheck_all(
             args,
             backend,
-            [
+            lambda captured=captured: [
                 ("Output tensor", reference, captured[0]),
                 ("Final state", reference_state, captured[1][final_slots]),
             ],
@@ -1679,7 +1696,7 @@ def testFusedKDADecode(args):
         if reference is not None and not _refcheck_all(
             args,
             backend,
-            [
+            lambda captured=captured: [
                 ("Output tensor", reference[0], captured[0]),
                 ("Final state", reference[1], captured[1][slots]),
                 ("Conv state", reference[2], captured[2][slots]),
@@ -1759,7 +1776,7 @@ def testPackedFusedKDADecode(args):
         if reference is not None and not _refcheck_all(
             args,
             backend,
-            [
+            lambda captured=captured: [
                 ("Output tensor", reference[0], captured[0]),
                 ("Checkpointed states", reference[1], captured[1][slots]),
             ],

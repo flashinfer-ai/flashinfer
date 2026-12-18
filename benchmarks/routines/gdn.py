@@ -863,7 +863,11 @@ def _backend_failed(args, backend, exc):
 
 
 def _each_backend(args, backends, fn):
-    """Call fn(backend) for every backend, isolating exceptions per backend."""
+    """Run the refcheck step fn(backend) for every backend, one at a time.
+
+    A backend that raises loses its row like any failed backend, and its check
+    did not complete: the standalone driver exits nonzero, as for a mismatch.
+    """
     for backend in backends:
         if backend in args.gdn_failed_backends:
             continue
@@ -871,6 +875,19 @@ def _each_backend(args, backends, fn):
             fn(backend)
         except Exception as e:  # noqa: BLE001
             _backend_failed(args, backend, e)
+            args.refcheck_failed = True
+
+
+def _cupti_usable() -> bool:
+    """Whether bench_gpu_time can time with CUPTI (else it falls back to CUDA events)."""
+    try:
+        from importlib.metadata import version
+
+        from cupti import cupti  # noqa: F401
+
+        return int(version("cupti-python").split(".")[0]) >= 13
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _time_backends(
@@ -1571,12 +1588,13 @@ def _testGdnDecodeLike(args, seq_len):
     # The localized pool cannot be rotated (a clone loses its per-die
     # placement), so CUDA-event timing has no cold-L2 method for rubin_ugpu
     # that is the same in graph and eager mode: time it warm in both. CUPTI
-    # timing (the default) flushes L2 between calls for every backend.
+    # timing (the default) flushes L2 between calls for every backend. The
+    # timer also uses CUDA events when CUPTI is missing or older than 13.
     warm_l2 = ()
-    if "rubin_ugpu" in backends and not args.use_cupti:
+    if "rubin_ugpu" in backends and not (args.use_cupti and _cupti_usable()):
         warm_l2 = ("rubin_ugpu",)
         print(
-            "[WARNING] rubin_ugpu: timed with a warm L2 under --use_cuda_events "
+            "[WARNING] rubin_ugpu: timed with a warm L2 under CUDA-event timing "
             "(the localized state pool cannot be rotated); the other backends "
             "are timed cold."
         )
@@ -1903,15 +1921,18 @@ def testChunkGatedDeltaRule(args):
             )
 
             cc = get_compute_capability(device)
-            # SM8x has its own CP rule on the exact longest sequence
-            # (gdn_prefill.py should_use_cp_sm80_host); not reproduced here.
             if cc[0] == 11:
                 from flashinfer.gdn_kernels.delta_rule_dsl.varlen_helper import (
                     should_use_cp_sm110_host,
                 )
 
+                # The auto row passes no max_seqlen, so the library evaluates
+                # this rule on its balanced-batch estimate, not the longest
+                # sequence (gdn_prefill.py _cake_gdn_cp_band_max_seqlen).
                 heuristic = should_use_cp_sm110_host(
-                    num_seqs * num_sab_heads, cc, max_seq_len=max_seqlen
+                    num_seqs * num_sab_heads,
+                    cc,
+                    max_seq_len=-(-total_tokens // num_seqs),
                 )
             else:
                 heuristic = cc[0] in (9, 10, 12) and should_use_cp_host(
@@ -1924,9 +1945,15 @@ def testChunkGatedDeltaRule(args):
                 "CP dispatch is unavailable" in str(w.message) for w in caught
             )
             wants_cp = heuristic if cli_use_cp == "auto" else cli_use_cp
-            kernels["flashinfer"] = (
-                "cute-dsl-cp" if wants_cp and not fell_back else "cute-dsl"
-            )
+            if cc[0] == 8 and cli_use_cp == "auto":
+                # SM8x has its own CP rule on the exact longest sequence
+                # (gdn_prefill.py should_use_cp_sm80_host), not reproduced
+                # here: leave the row labelled as the auto route.
+                kernels["flashinfer"] = "flashinfer"
+            else:
+                kernels["flashinfer"] = (
+                    "cute-dsl-cp" if wants_cp and not fell_back else "cute-dsl"
+                )
             print(f"[INFO] flashinfer (auto) dispatches to: {kernels['flashinfer']}")
 
     # Reference check (all but fla; fla uses a different gate

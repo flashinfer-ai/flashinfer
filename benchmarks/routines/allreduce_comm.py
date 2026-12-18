@@ -251,24 +251,58 @@ class PlainAllReduceWorkspace:
     VLLM_NUM_CTAS = 36  # vLLM's block limit (kMaxBlocks).
 
     def __init__(self, backend, rank, max_token_num, hidden_dim, dtype):
+        """Rank-local setup only; connect() then makes the collective calls.
+
+        A failure in either is kept in self.error instead of raised, so the
+        caller can vote on it before any rank enters the next collective.
+        """
         import torch.distributed as dist
 
         self.backend = backend
+        self.rank = rank
         self.group = dist.group.WORLD
         self.max_bytes = (
             max_token_num * hidden_dim * torch.tensor([], dtype=dtype).element_size()
         )
         self.graph_capturable = backend != "vllm"
-        # vllm: a setup failure is kept here instead of raised, so the caller can
-        # vote on it and every rank then releases the same stages in destroy().
         self.error = None
         self._fa = self._meta_ptrs = self._buffer_ptrs = None
-        if backend == "vllm":
-            world_size = dist.get_world_size()
-            if world_size % 2 or world_size > 8:
-                # Same on every rank, before any shared buffer exists.
-                raise ValueError("vllm_all_reduce needs an even world size <= 8")
-            try:
+        try:
+            if backend == "vllm":
+                world_size = dist.get_world_size()
+                if world_size % 2 or world_size > 8:
+                    raise ValueError("vllm_all_reduce needs an even world size <= 8")
+                # connect() allocates this rank's share of both shared buffers
+                # inside a collective, where a rank that fails alone leaves the
+                # others waiting. Try the same allocations here, where it can
+                # still be voted on.
+                trial = []
+                try:
+                    for size in (vllm_meta_size() + self.max_bytes, self.max_bytes):
+                        trial.append(cudart.cudaMalloc(size))
+                finally:
+                    for pointer in trial:
+                        cudart.cudaFree(pointer)
+                self._rank_data = torch.empty(
+                    8 * 1024 * 1024, dtype=torch.uint8, device="cuda"
+                )
+            else:
+                # Lazy: flashinfer.comm exposes it lazily too (it pulls in Triton).
+                from flashinfer.comm import quantized_all_reduce
+
+                self._quantized_all_reduce = quantized_all_reduce
+                shape = (max_token_num, hidden_dim)
+                self._warm = (
+                    torch.zeros(shape, dtype=dtype, device="cuda"),
+                    torch.empty(shape, dtype=dtype, device="cuda"),
+                )
+        except Exception as e:  # noqa: BLE001
+            self.error = e
+
+    def connect(self):
+        """Collective setup; every rank calls it once all ranks passed __init__."""
+        try:
+            if self.backend == "vllm":
                 # Both collectives first; every step after them is rank-local.
                 self._meta_ptrs = create_shared_buffer(
                     vllm_meta_size() + self.max_bytes, group=self.group
@@ -280,29 +314,24 @@ class PlainAllReduceWorkspace:
                 # every rank's counters (the Signal header) to start equal. The
                 # caller's vote on self.error orders this before the first launch.
                 cudart.cudaMemset(
-                    ctypes.c_void_p(self._meta_ptrs[rank]), 0, vllm_meta_size()
+                    ctypes.c_void_p(self._meta_ptrs[self.rank]), 0, vllm_meta_size()
                 )
                 torch.cuda.synchronize()
-                self._rank_data = torch.empty(
-                    8 * 1024 * 1024, dtype=torch.uint8, device="cuda"
-                )
                 self._fa = vllm_init_custom_ar(
-                    self._meta_ptrs, self._rank_data, rank, True
+                    self._meta_ptrs, self._rank_data, self.rank, True
                 )
                 vllm_register_buffer(self._fa, self._buffer_ptrs)
-                self._reg_buffer = self._buffer_ptrs[rank]
-            except Exception as e:  # noqa: BLE001
-                self.error = e
-        else:
-            # Lazy: flashinfer.comm exposes it lazily too (it pulls in Triton).
-            from flashinfer.comm import quantized_all_reduce
-
-            self._quantized_all_reduce = quantized_all_reduce
-            # The first call allocates the symmetric buffer collectively; do it
-            # here, at the largest size, so it never happens inside a capture.
-            warm = torch.zeros((max_token_num, hidden_dim), dtype=dtype, device="cuda")
-            quantized_all_reduce(warm, self.group)
-            torch.cuda.synchronize()
+                self._reg_buffer = self._buffer_ptrs[self.rank]
+            else:
+                # The first call allocates the symmetric buffer collectively; do
+                # it here, at the largest size, so it never happens inside a
+                # capture. Input and output were allocated before the vote.
+                warm, warm_out = self._warm
+                self._quantized_all_reduce(warm, self.group, output=warm_out)
+                torch.cuda.synchronize()
+                self._warm = None
+        except Exception as e:  # noqa: BLE001
+            self.error = e
 
     def is_buffer_size_sufficient(self, tp_size, num_tokens, hidden_dim, dtype, *_):
         size = num_tokens * hidden_dim * torch.tensor([], dtype=dtype).element_size()
@@ -323,8 +352,15 @@ class PlainAllReduceWorkspace:
 
     def destroy(self):
         if self._fa is not None:
-            torch.cuda.synchronize()
-            vllm_dispose(self._fa)
+            try:
+                torch.cuda.synchronize()
+                vllm_dispose(self._fa)
+            except Exception as e:  # noqa: BLE001
+                # Every rank must still enter the collective frees below.
+                print(
+                    f"[WARNING] rank {self.rank}: vllm teardown: "
+                    f"{type(e).__name__}: {e}"
+                )
             self._fa = None
         # Collective frees, keyed on the buffers that exist (the same set on every
         # rank), not on whether this rank's setup finished.
@@ -363,6 +399,19 @@ def _layout_name(pattern_code: int, args) -> str:
     if pattern_code not in FP4_PATTERNS | MXFP8_PATTERNS:
         return ""
     return args.layout_code or "swizzled_128x4"
+
+
+def _cutedsl_local_check() -> None:
+    """This rank's device checks for the MNNVL CuTe DSL workspace; raises.
+
+    The workspace constructor is collective, so a rank whose device fails them
+    (no NVLink multicast, say) must be found before any rank enters it.
+    """
+    import flashinfer.comm.mnnvl_cutedsl_ar as cutedsl_ar
+
+    check_device = getattr(cutedsl_ar, "_check_device", None)
+    if check_device is not None:
+        check_device(torch.device("cuda", torch.cuda.current_device()))
 
 
 def _cutedsl_workspace_kwargs(pattern_code: int) -> dict:
@@ -666,6 +715,18 @@ def _validate_allreduce(
     torch.manual_seed(42)
     needs_bcast = pattern_code != AllReduceFusionPattern.kAllReduce
 
+    def setup_failed(error) -> bool:
+        """Vote on a rank-local step; report and return True if any rank failed."""
+        if comm.allreduce(error is None, op=MPI.LAND):
+            return False
+        if error is not None:
+            print(
+                f"[VALIDATE] rank {rank} setup failed: {type(error).__name__}: {error}"
+            )
+        elif rank == 0:
+            print("[VALIDATE] FAILED: setup failed on another rank")
+        return True
+
     # Rank-local preparation, voted on before the broadcasts: a rank that failed
     # to allocate must not leave the others waiting in comm.bcast.
     residual_cpu, norm_weight_cpu, error = None, None, None
@@ -684,13 +745,7 @@ def _validate_allreduce(
             norm_weight_cpu = norm_weight.cpu().float().numpy()
     except Exception as e:  # noqa: BLE001
         error = e
-    if not comm.allreduce(error is None, op=MPI.LAND):
-        if error is not None:
-            print(
-                f"[VALIDATE] rank {rank} setup failed: {type(error).__name__}: {error}"
-            )
-        elif rank == 0:
-            print("[VALIDATE] FAILED: setup failed on another rank")
+    if setup_failed(error):
         return False
 
     if needs_bcast:
@@ -698,6 +753,9 @@ def _validate_allreduce(
         residual_cpu = comm.bcast(residual_cpu, root=0)
         norm_weight_cpu = comm.bcast(norm_weight_cpu, root=0)
 
+    # Everything the launch needs is allocated here and voted on, so no rank
+    # enters the all-reduce while another failed to get its operands.
+    operands, error = None, None
     try:
         if needs_bcast:
             residual = torch.from_numpy(residual_cpu).to(
@@ -706,10 +764,18 @@ def _validate_allreduce(
             norm_weight = torch.from_numpy(norm_weight_cpu).to(
                 device="cuda", dtype=input_dtype
             )
+        operands = _validate_operands(
+            x_full, x_local, residual, norm_weight, pattern_code, args
+        )
+    except Exception as e:  # noqa: BLE001
+        error = e
+    if setup_failed(error):
+        return False
+
+    try:
         passed = _validate_local(
             workspace,
-            x_full,
-            x_local,
+            operands,
             residual,
             norm_weight,
             pattern_code,
@@ -735,10 +801,37 @@ def _validate_allreduce(
     return all_passed
 
 
+def _validate_operands(x_full, x_local, residual, norm_weight, pattern_code, args):
+    """Allocate what this rank's validation launch needs.
+
+    Returns ``(allreduce_ref, inp, kwargs)``: the reference sum, the launch
+    input and its keyword operands (only ``output`` for the plain pattern).
+    """
+    num_tokens, hidden_size = x_local.shape
+    allreduce_ref = x_full.sum(dim=0)
+    if pattern_code == AllReduceFusionPattern.kAllReduce:
+        return allreduce_ref, x_local, {"output": torch.empty_like(x_local)}
+    # Same seed on every rank -> identical MoE operands, so the allreduce of the
+    # local expert reduction is world_size times the local value.
+    torch.manual_seed(43)
+    inp, kwargs, _ = _build_pattern_operands(
+        pattern_code,
+        num_tokens,
+        hidden_size,
+        x_local.dtype,
+        args,
+        "cuda",
+        residual=residual,
+        norm_weight=norm_weight,
+    )
+    if pattern_code not in MOE_PATTERNS:
+        inp = x_local
+    return allreduce_ref, inp, kwargs
+
+
 def _validate_local(
     workspace,
-    x_full,
-    x_local,
+    operands,
     residual,
     norm_weight,
     pattern_code,
@@ -747,13 +840,12 @@ def _validate_local(
     rank,
     args,
 ) -> bool:
-    """This rank's check; raises AssertionError on a mismatch."""
-    num_tokens, hidden_size = x_local.shape
-    input_dtype = x_local.dtype
-    allreduce_ref = x_full.sum(dim=0)
+    """This rank's launch and check; raises AssertionError on a mismatch."""
+    allreduce_ref, inp, kwargs = operands
+    input_dtype = residual.dtype
 
     if pattern_code == AllReduceFusionPattern.kAllReduce:
-        output = torch.empty_like(x_local)
+        x_local, output = inp, kwargs["output"]
         if isinstance(workspace, PlainAllReduceWorkspace):
             workspace.all_reduce(x_local, output)
         else:
@@ -776,22 +868,6 @@ def _validate_local(
         return True
 
     eps = RMS_EPS
-    # Same seed on every rank -> identical MoE operands, so the allreduce of the
-    # local expert reduction is world_size times the local value.
-    torch.manual_seed(43)
-    inp, kwargs, _ = _build_pattern_operands(
-        pattern_code,
-        num_tokens,
-        hidden_size,
-        input_dtype,
-        args,
-        "cuda",
-        residual=residual,
-        norm_weight=norm_weight,
-    )
-    if pattern_code not in MOE_PATTERNS:
-        inp = x_local
-
     allreduce_fusion(
         input=inp,
         workspace=workspace,
@@ -1321,12 +1397,36 @@ def test_allreduce_fusion(args):
             # Create workspace sized for the largest shape
             comm_backend = TorchDistBackend() if torch_dist_initialized else None
 
+            def any_rank_failed(error, backend=backend) -> bool:
+                if comm.allreduce(error is None, op=MPI.LAND):
+                    return False
+                if error is not None or rank == 0:
+                    print(
+                        f"[ERROR] rank {rank}: no workspace for backend={backend}: "
+                        f"{error if error is not None else 'failed on another rank'}"
+                    )
+                return True
+
+            # Rank-local setup and checks first, voted on: the constructors
+            # below are collective, and a rank that failed alone before
+            # entering one would leave the others waiting in it.
             workspace, error = None, None
             try:
                 if backend in PLAIN_BACKENDS:
                     workspace = PlainAllReduceWorkspace(
                         backend, rank, num_tokens, hidden_size, input_dtype
                     )
+                    error = workspace.error
+                elif backend == "mnnvl-cutedsl":
+                    _cutedsl_local_check()
+            except Exception as e:  # noqa: BLE001
+                error = e
+            if any_rank_failed(error):
+                continue
+
+            try:
+                if backend in PLAIN_BACKENDS:
+                    workspace.connect()
                     error = workspace.error
                 elif backend == "mnnvl-cutedsl":
                     # Not reachable through create_allreduce_fusion_workspace: the
@@ -1361,12 +1461,7 @@ def test_allreduce_fusion(args):
                     )
             except Exception as e:  # noqa: BLE001
                 error = e
-            if not comm.allreduce(error is None, op=MPI.LAND):
-                if error is not None or rank == 0:
-                    print(
-                        f"[ERROR] rank {rank}: no workspace for backend={backend}: "
-                        f"{error if error is not None else 'failed on another rank'}"
-                    )
+            if any_rank_failed(error):
                 if workspace is not None:
                     workspace.destroy()
                 continue
