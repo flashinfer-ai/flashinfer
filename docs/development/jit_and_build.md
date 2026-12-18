@@ -123,6 +123,12 @@ The SM90 BF16 fused MoE GEMMs (`sm90_moe_gemm1`, `sm90_moe_gemm2`) take
 `top_k` and the cluster occupancy at launch, so their sm90a forms cover every
 tactic the autotuner can pick for the packaged activations, independent of
 model shape and SM count.
+The fp32-state GDN MTP verify (`gdn_kernels/gdn_decode_mtp_aot.py`) ships sm90a
+only: the speculative-decoding verify forms for a contiguous state pool, per
+(H, HV, T) of the listed models and TP sizes, as the dispatcher picks them for
+B = 1..256. On that path the runtime compiles from fake tensors through
+`_mtp_kernel_spec_args`, the closure the export uses; the strided 4-D pool,
+per-token scatter and ReplaySSM paths keep compiling from the live tensors.
 
 ### Source-key coverage
 
