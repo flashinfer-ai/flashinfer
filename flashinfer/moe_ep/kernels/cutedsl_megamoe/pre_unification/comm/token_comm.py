@@ -4786,7 +4786,7 @@ class TokenInPullTokenBackPush:
                             pull_buffer_ptr
                             + (warp_idx * Int32(R) + Int32(r)) * Int32(self.hidden_bytes),
                             inp_tok_local_base + cur_peer_offset
-                            + Int64(src_token * Int32(self.hidden_bytes)),
+                            + Int64(src_token) * Int64(self.hidden_bytes),
                             pull_mbar_ptr + warp_idx * Int32(R) + Int32(r),
                             Int32(self.hidden_bytes),
                         )
@@ -6594,7 +6594,7 @@ class TokenInPullTokenBackPush:
                         early_lane_off = Int64(lane_idx) * Int64(16)
                         early_data_src = (
                             input_token_base
-                            + Int64(token_idx * Int32(self.hidden_bytes))
+                            + Int64(token_idx) * Int64(self.hidden_bytes)
                             + early_lane_off
                         )
                         early_lo = []
@@ -9032,7 +9032,7 @@ class TokenInPullTokenBackPush:
                     tma_src_addr = (
                         inp_tok_local_base
                         + cur_peer_offset
-                        + Int64(src_token * Int32(self.hidden_bytes))
+                        + Int64(src_token) * Int64(self.hidden_bytes)
                     )
                     tma_load_1d_raw(
                         pull_buffer_warp_ptr,

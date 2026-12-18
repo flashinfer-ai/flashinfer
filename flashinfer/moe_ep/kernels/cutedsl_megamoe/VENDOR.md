@@ -237,12 +237,16 @@ until the source has the same corrections.
 - `GenphaseTokenComm._complete_dropped_pick` fills the cell of a dropped pick
   with zero bits when the combine plane is not bit-inverted. The source
   writes all ones for both encodings.
+- `pre_unification/comm/token_comm.py` widens a token row to 64 bits before
+  the multiplication by the row's byte width, in the two pull paths and the
+  push path. The source multiplies in 32 bits, so a BF16 row of hidden 8192
+  gives a negative offset from row 131,072.
 
 `tests/moe_ep/test_megamoe_topk_reduce_operands.py` covers the reducer
 changes on SM100, SM103 and SM107.
 `tests/cpu/moe_ep/test_megamoe_kernel_option_checks.py` covers the interleave
-default, the release threshold, the delayed combine warps with a ring and
-the column stride check.
+default, the release threshold, the delayed combine warps with a ring, the
+column stride check and the 64-bit row offsets.
 
 Verify every Python file against the manifest and reject missing or extra
 files. The exporter, provider patches and release patch are maintained with

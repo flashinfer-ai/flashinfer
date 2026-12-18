@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import ast
+import importlib.util
 import types
+from pathlib import Path
 
 import pytest
 
@@ -89,3 +92,38 @@ def test_token_operand_width_refuses_a_column_stride():
         check_token_operand_width(
             types.SimpleNamespace(shape=(8, 64), stride=(64, 0)), 64
         )
+
+
+def test_pre_unification_row_offsets_are_multiplied_in_64_bits():
+    """A token row times the row's byte width must not be multiplied in Int32.
+
+    A BF16 row of hidden 8192 takes 16,384 bytes, so the Int32 product is negative from row 131,072 and the
+    address would be below the buffer.
+    """
+    spec = importlib.util.find_spec(
+        "flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.comm.token_comm"
+    )
+    tree = ast.parse(Path(spec.origin).read_text())
+
+    def is_int32_row_bytes(node):
+        return (
+            isinstance(node, ast.Call)
+            and getattr(node.func, "id", None) == "Int32"
+            and [ast.unparse(argument) for argument in node.args]
+            == ["self.hidden_bytes"]
+        )
+
+    narrow = [
+        node.lineno
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and getattr(node.func, "id", None) == "Int64"
+        and len(node.args) == 1
+        and isinstance(node.args[0], ast.BinOp)
+        and isinstance(node.args[0].op, ast.Mult)
+        and (
+            is_int32_row_bytes(node.args[0].left)
+            or is_int32_row_bytes(node.args[0].right)
+        )
+    ]
+    assert narrow == []
