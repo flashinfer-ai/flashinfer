@@ -355,6 +355,7 @@ def gen_attention(
     has_sm90: bool,
     has_sm100: bool,
     has_sm103: bool,
+    has_sm107: bool,
     has_sm110: bool,
     add_gemma: bool,
     add_oai_oss: bool,
@@ -544,8 +545,9 @@ def gen_attention(
             use_logits_soft_cap=False,
         )
 
-    if has_sm100 or has_sm103:
-        # trtllm_gen_fmha loads prebuilt SM10x cubins, so SM110 cannot share it.
+    if has_sm100 or has_sm103 or has_sm107:
+        # trtllm_gen_fmha loads prebuilt trtllm-gen cubins, which exist for
+        # SM100/SM103/SM107 but not SM110, so SM110 cannot share it.
         yield gen_trtllm_gen_fmha_module()
 
     # MLA
@@ -786,6 +788,7 @@ def gen_all_modules(
             has_sm90,
             has_sm100,
             has_sm103,
+            has_sm107,
             has_sm110,
             add_gemma,
             add_oai_oss,

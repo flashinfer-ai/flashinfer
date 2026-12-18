@@ -556,3 +556,30 @@ def test_tinygemm2_sm100_aot_miss_with_cuda_12_8_does_not_compile(
     assert not any(flag.startswith("-gencode=") for flag in spec.extra_cuda_cflags)
     with pytest.raises(RuntimeError, match="cannot build it"):
         spec.build_and_load()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "sm_capabilities",
+    [
+        {"sm100": True, "sm100a_exact": True, "sm100f": True},
+        {"sm103": True, "sm103a_exact": True},
+        {"sm107": True, "sm107a_exact": True},
+    ],
+    ids=["sm100a", "sm103a", "sm107a"],
+)
+def test_trtllm_gen_fmha_is_prebuilt_for_every_target_with_cubins(
+    monkeypatch, sm_capabilities
+):
+    # trtllm-gen FMHA cubins ship for SM100/SM103/SM107, so each provider must
+    # also ship the fmha_gen launcher; otherwise it JIT-compiles on first use.
+    registered = _registered_generators(monkeypatch, sm_capabilities)
+
+    assert "gen_trtllm_gen_fmha_module" in registered
+
+
+@pytest.mark.cpu_only
+def test_trtllm_gen_fmha_is_not_prebuilt_for_sm110(monkeypatch):
+    registered = _registered_generators(monkeypatch, {"sm110": True})
+
+    assert "gen_trtllm_gen_fmha_module" not in registered
