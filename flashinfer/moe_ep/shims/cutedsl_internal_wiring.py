@@ -7,9 +7,6 @@ modules the provider loader imports, and the entry points that are left
 unexposed on purpose. The kernel registrations, the loader and the SM100 and
 SM107 shims read these tables, and ``tests/cpu/moe_ep/test_cutedsl_internal_wiring.py``
 checks them against the snapshot's ``_exports``.
-
-Keep this module free of FlashInfer and third-party imports: the wiring test
-loads it by file path so that it also runs where PyTorch is not installed.
 """
 
 from __future__ import annotations
