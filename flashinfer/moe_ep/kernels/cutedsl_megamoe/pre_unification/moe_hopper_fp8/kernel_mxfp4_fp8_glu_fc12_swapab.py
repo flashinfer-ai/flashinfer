@@ -946,11 +946,10 @@ class Sm90SwapABSwigluMxfp4Fp8Fc12Kernel(
             not getattr(self, "_skip_empty_epilogue", False)
             or type(self).__name__ != "Sm90MegaMoESwapABMxfp4Fp8Kernel"
             or self.fp8_scale_mode != "mxfp4_hybrid"
-            or self.mma_tiler[2] != MXFP4_K_TILE
+            or self.mma_tiler[2] not in (MXFP4_K_TILE, 2 * MXFP4_K_TILE)
             or getattr(self, "_mxfp4_fc1_ready_mode", "tile") != "tile"
             or self.pingpong
             or self.tail_split_pairs
-            or self.fold_producer_warps
             or self.fc2_in_kernel_topk_reduce
             or self.token_back_by_dispatch
         ):
@@ -2077,17 +2076,63 @@ class Sm90SwapABSwigluMxfp4Fp8Fc12Kernel(
         the others stay 0.0 and are never stored.
         """
         widths = self._tail_widths()
-        if valid_tokens <= cutlass.Int32(widths[0]):
-            ab_consumer_state = self._mma_mxfp4_hybrid_narrow(
-                layer, widths[0], local_warp_idx, packed_smem_a, tCrB,
-                accumulators, ab_pipeline, weight_sf_pipeline,
-                ab_consumer_state, smem_activation_sf, smem_weight_sf,
-                k_tile_cnt, n_half, tidx,
-            )
-        else:
-            if valid_tokens <= cutlass.Int32(widths[1]):
+        if cutlass.const_expr(len(widths) == 1):
+            if valid_tokens <= cutlass.Int32(widths[0]):
+                ab_consumer_state = self._mma_mxfp4_hybrid_narrow(
+                    layer, widths[0], local_warp_idx, packed_smem_a, tCrB,
+                    accumulators, ab_pipeline, weight_sf_pipeline,
+                    ab_consumer_state, smem_activation_sf, smem_weight_sf,
+                    k_tile_cnt, n_half, tidx,
+                )
+            else:
+                ab_consumer_state = layer(
+                    local_warp_idx, tiled_mma, packed_smem_a, tCrB,
+                    accumulators, accum_temp, ab_pipeline,
+                    weight_sf_pipeline, ab_consumer_state,
+                    smem_activation_sf, smem_weight_sf, k_tile_cnt,
+                    n_half, tidx,
+                )
+        elif cutlass.const_expr(len(widths) == 2):
+            if valid_tokens <= cutlass.Int32(widths[0]):
+                ab_consumer_state = self._mma_mxfp4_hybrid_narrow(
+                    layer, widths[0], local_warp_idx, packed_smem_a, tCrB,
+                    accumulators, ab_pipeline, weight_sf_pipeline,
+                    ab_consumer_state, smem_activation_sf, smem_weight_sf,
+                    k_tile_cnt, n_half, tidx,
+                )
+            elif valid_tokens <= cutlass.Int32(widths[1]):
                 ab_consumer_state = self._mma_mxfp4_hybrid_narrow(
                     layer, widths[1], local_warp_idx, packed_smem_a, tCrB,
+                    accumulators, ab_pipeline, weight_sf_pipeline,
+                    ab_consumer_state, smem_activation_sf, smem_weight_sf,
+                    k_tile_cnt, n_half, tidx,
+                )
+            else:
+                ab_consumer_state = layer(
+                    local_warp_idx, tiled_mma, packed_smem_a, tCrB,
+                    accumulators, accum_temp, ab_pipeline,
+                    weight_sf_pipeline, ab_consumer_state,
+                    smem_activation_sf, smem_weight_sf, k_tile_cnt,
+                    n_half, tidx,
+                )
+        else:
+            if valid_tokens <= cutlass.Int32(widths[0]):
+                ab_consumer_state = self._mma_mxfp4_hybrid_narrow(
+                    layer, widths[0], local_warp_idx, packed_smem_a, tCrB,
+                    accumulators, ab_pipeline, weight_sf_pipeline,
+                    ab_consumer_state, smem_activation_sf, smem_weight_sf,
+                    k_tile_cnt, n_half, tidx,
+                )
+            elif valid_tokens <= cutlass.Int32(widths[1]):
+                ab_consumer_state = self._mma_mxfp4_hybrid_narrow(
+                    layer, widths[1], local_warp_idx, packed_smem_a, tCrB,
+                    accumulators, ab_pipeline, weight_sf_pipeline,
+                    ab_consumer_state, smem_activation_sf, smem_weight_sf,
+                    k_tile_cnt, n_half, tidx,
+                )
+            elif valid_tokens <= cutlass.Int32(widths[2]):
+                ab_consumer_state = self._mma_mxfp4_hybrid_narrow(
+                    layer, widths[2], local_warp_idx, packed_smem_a, tCrB,
                     accumulators, ab_pipeline, weight_sf_pipeline,
                     ab_consumer_state, smem_activation_sf, smem_weight_sf,
                     k_tile_cnt, n_half, tidx,
@@ -2157,22 +2202,32 @@ class Sm90SwapABSwigluMxfp4Fp8Fc12Kernel(
                 if cutlass.const_expr(
                     self.mma_tiler[2] == 2 * MXFP4_K_TILE
                 ):
-                    ab_consumer_state = self._mma_mxfp4_hybrid_fc1_k256(
-                        local_warp_idx=local_warp_idx,
-                        tiled_mma=tiled_mma,
-                        packed_smem_a=tCrA,
-                        tCrB=tCrB,
-                        accumulators=accumulators,
-                        accum_temp=accum_temp,
-                        ab_pipeline=ab_pipeline,
-                        weight_sf_pipeline=weight_sf_pipeline,
-                        ab_consumer_state=ab_consumer_state,
-                        smem_activation_sf=smem_activation_sf,
-                        smem_weight_sf=smem_weight_sf,
-                        k_tile_cnt=k_tile_cnt,
-                        n_half=n_half,
-                        tidx=tidx,
-                    )
+                    if cutlass.const_expr(len(self._tail_widths()) > 0):
+                        ab_consumer_state = self._mma_mxfp4_hybrid_narrow_layer(
+                            self._mma_mxfp4_hybrid_fc1_k256,
+                            work_tile_info.valid_tokens_in_cta_tile,
+                            local_warp_idx, tiled_mma, tCrA, tCrB, accumulators,
+                            accum_temp, ab_pipeline, weight_sf_pipeline,
+                            ab_consumer_state, smem_activation_sf, smem_weight_sf,
+                            k_tile_cnt, n_half, tidx,
+                        )
+                    else:
+                        ab_consumer_state = self._mma_mxfp4_hybrid_fc1_k256(
+                            local_warp_idx=local_warp_idx,
+                            tiled_mma=tiled_mma,
+                            packed_smem_a=tCrA,
+                            tCrB=tCrB,
+                            accumulators=accumulators,
+                            accum_temp=accum_temp,
+                            ab_pipeline=ab_pipeline,
+                            weight_sf_pipeline=weight_sf_pipeline,
+                            ab_consumer_state=ab_consumer_state,
+                            smem_activation_sf=smem_activation_sf,
+                            smem_weight_sf=smem_weight_sf,
+                            k_tile_cnt=k_tile_cnt,
+                            n_half=n_half,
+                            tidx=tidx,
+                        )
                 elif cutlass.const_expr(len(self._tail_widths()) > 0):
                     ab_consumer_state = self._mma_mxfp4_hybrid_narrow_layer(
                         self._mma_mxfp4_hybrid_fc1,
@@ -2203,25 +2258,38 @@ class Sm90SwapABSwigluMxfp4Fp8Fc12Kernel(
                 if cutlass.const_expr(
                     self.mma_tiler[2] == 2 * MXFP4_K_TILE
                 ):
-                    ab_consumer_state = (
-                        self._mma_mxfp4_hybrid_fc2_k256_tail_select(
-                            valid_tokens=work_tile_info.valid_tokens_in_cta_tile,
-                            local_warp_idx=local_warp_idx,
-                            tiled_mma=tiled_mma,
-                            packed_smem_a=tCrA,
-                            tCrB=tCrB,
-                            accumulators=accumulators,
-                            accum_temp=accum_temp,
-                            ab_pipeline=ab_pipeline,
-                            weight_sf_pipeline=weight_sf_pipeline,
-                            ab_consumer_state=ab_consumer_state,
-                            smem_activation_sf=smem_activation_sf,
-                            smem_weight_sf=smem_weight_sf,
-                            k_tile_cnt=k_tile_cnt,
-                            n_half=n_half,
-                            tidx=tidx,
+                    if cutlass.const_expr(
+                        len(self._tail_widths()) > 0
+                        and not self.mxfp4_optimizations.fc2_tail_n8
+                    ):
+                        ab_consumer_state = self._mma_mxfp4_hybrid_narrow_layer(
+                            self._mma_mxfp4_hybrid_fc2_k256_half,
+                            work_tile_info.valid_tokens_in_cta_tile,
+                            local_warp_idx, tiled_mma, tCrA, tCrB, accumulators,
+                            accum_temp, ab_pipeline, weight_sf_pipeline,
+                            ab_consumer_state, smem_activation_sf, smem_weight_sf,
+                            k_tile_cnt, n_half, tidx,
                         )
-                    )
+                    else:
+                        ab_consumer_state = (
+                            self._mma_mxfp4_hybrid_fc2_k256_tail_select(
+                                valid_tokens=work_tile_info.valid_tokens_in_cta_tile,
+                                local_warp_idx=local_warp_idx,
+                                tiled_mma=tiled_mma,
+                                packed_smem_a=tCrA,
+                                tCrB=tCrB,
+                                accumulators=accumulators,
+                                accum_temp=accum_temp,
+                                ab_pipeline=ab_pipeline,
+                                weight_sf_pipeline=weight_sf_pipeline,
+                                ab_consumer_state=ab_consumer_state,
+                                smem_activation_sf=smem_activation_sf,
+                                smem_weight_sf=smem_weight_sf,
+                                k_tile_cnt=k_tile_cnt,
+                                n_half=n_half,
+                                tidx=tidx,
+                            )
+                        )
                 elif cutlass.const_expr(len(self._tail_widths()) > 0):
                     ab_consumer_state = self._mma_mxfp4_hybrid_narrow_layer(
                         self._mma_mxfp4_hybrid_fc2,

@@ -2241,17 +2241,27 @@ class Sm90MegaMoESwapABMxfp4Fp8Kernel(
         )
 
     def _tail_widths(self) -> tuple:
-        """Narrower WGMMA token widths of this kernel; () = none."""
+        """Ascending narrow WGMMA token widths for partial tiles; () = off.
+
+        Uses SM90 WGMMA widths ``(8, 16, 32)`` strictly narrower than the
+        physical token tile whenever ``n_tile >= 32`` (``N <= 16`` stays
+        un-narrowed because ``m64n8`` and ``m64n16`` share SM90's minimum
+        issue cycle floor). Enabled universally on both K=128 and K=256
+        ``mxfp4_hybrid`` Swap-AB M=256 layouts.
+        """
         tc = self.token_comm
+        m_tile, n_tile, k_tile = (int(v) for v in self.mma_tiler_mnk)
         if (
-            not self._tail_width_select
-            or type(self).__name__ != "Sm90MegaMoESwapABMxfp4Fp8Kernel"
+            type(self).__name__ != "Sm90MegaMoESwapABMxfp4Fp8Kernel"
             or self.fp8_scale_mode != "mxfp4_hybrid"
-            or tuple(int(v) for v in self.mma_tiler_mnk[1:]) != (32, 128)
+            or m_tile != 256
+            or self.wgmma_tile_m != 128
+            or n_tile < 32
+            or self.wgmma_tile_n != n_tile
+            or k_tile not in (128, 256)
             or self._mxfp4_fc1_ready_mode != "tile"
             or self.pingpong
             or self.tail_split_pairs
-            or self.fold_producer_warps
             or self.fc2_in_kernel_topk_reduce
             or self.rank_dedup
             or tc.grouped_token_back
@@ -2259,7 +2269,7 @@ class Sm90MegaMoESwapABMxfp4Fp8Kernel(
             or tc.enable_token_back
         ):
             return ()
-        return (8, 16)
+        return tuple(w for w in (8, 16, 32) if w < n_tile)
 
     @cute.jit
     def _set_unfolded_warpgroup_registers(self, warp_idx):
