@@ -149,12 +149,20 @@ def _canonicalize_quant_mode(quant_mode: str) -> str:
     return quant_mode
 
 
-def _mid_quant_sf_unit() -> int:
-    """Unit-mode mid-activation quantizer on Rubin (``FLASHINFER_CUTE_MOE_MID_QUANT_SF_UNIT=2``).
+# Routed rows (tokens * top_k) from which the unit-mode mid quantizer is faster than the
+# default one on Rubin (measured crossover between about 20k and 40k rows; below it the
+# default kernel wins by up to 4 us).
+_MID_QUANT_SF_UNIT_MIN_ROUTED_ROWS = 32768
 
-    Off by default; the output is bit-identical to the default quantizer.
+
+def _mid_quant_sf_unit(num_routed_rows: int) -> int:
+    """Unit-mode mid-activation quantizer on Rubin (bit-identical to the default one).
+
+    On by default for large calls; ``FLASHINFER_CUTE_MOE_MID_QUANT_SF_UNIT`` overrides
+    it (``0`` = never, ``2`` = always).
     """
-    return int(os.environ.get("FLASHINFER_CUTE_MOE_MID_QUANT_SF_UNIT", "0"))
+    default = "2" if num_routed_rows >= _MID_QUANT_SF_UNIT_MIN_ROUTED_ROWS else "0"
+    return int(os.environ.get("FLASHINFER_CUTE_MOE_MID_QUANT_SF_UNIT", default))
 
 
 def _check_clamped_relu2_supported(
@@ -1378,7 +1386,7 @@ def _moe_core_impl(
                     row_limits=tile_idx_to_mn_limit,
                     rows_per_group=tile_size,
                     sf_rows_per_group=(tile_size + 127) // 128 * 128,
-                    sf_unit=_mid_quant_sf_unit(),
+                    sf_unit=_mid_quant_sf_unit(num_tokens * top_k),
                 )
             )
         else:

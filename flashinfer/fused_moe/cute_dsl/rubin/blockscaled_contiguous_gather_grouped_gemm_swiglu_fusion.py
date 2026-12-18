@@ -3856,8 +3856,8 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
         # Default ACC stages
         num_acc_stage = 1 if (with_breuse and mma_tiler_mnk[1] in {192, 256}) else 2
 
-        # Default C stages
-        num_c_stage = 2
+        # Default C stages (4 overlaps the TMA store of a subtile with the next ones)
+        num_c_stage = 4
 
         # Default Tile info stages
         num_tile_stage = 2

@@ -1633,6 +1633,12 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                         acc_vec = tiled_copy_r2s.retile(tTR_rAcc).load()
                         acc_vec_final = (alpha_val_iter * acc_vec).to(self.c_dtype)
                         tRS_rC.store(acc_vec_final)
+                        if n_iter_idx == 0:
+                            # Each thread owns its rows of sC, so it only has to wait for its
+                            # own bulk reductions of the previous tile before overwriting them
+                            # (the wait is deferred from the end of that tile, which hides it
+                            # behind this tile's accumulator loads and math).
+                            cute.arch.cp_async_bulk_wait_group(0, read=True)
                         if is_valid_row:
                             # Use grouped tRS_sC with tuple indexing to preserve rank
                             # tRS_sC_grouped: ((1,32), (2,4), 1)
@@ -1703,11 +1709,9 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                                     sC[sC_row, None, 0],
                                     valid_copy_size,
                                 )
-                # The next tile reuses sC. Finish the async reductions' reads
-                # before any epilogue thread overwrites its shared rows.
+                # The next tile reuses sC; its first shared-memory store waits for
+                # these reductions' reads (see above), so no wait or barrier here.
                 cute.arch.cp_async_bulk_commit_group()
-                cute.arch.cp_async_bulk_wait_group(0, read=True)
-                self.epilog_sync_barrier.arrive_and_wait()
                 # ============================================================
                 # END OF NEW CODE
                 # ============================================================
@@ -1721,6 +1725,8 @@ class Sm107BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                 tile_info_pipeline.consumer_release(tile_info_consumer_state)
                 tile_info_consumer_state.advance()
 
+            # The last tile's reductions must finish reading sC before the CTA exits.
+            cute.arch.cp_async_bulk_wait_group(0, read=True)
             # Dealloc tensor memory
             tmem.relinquish_alloc_permit()
             self.epilog_sync_barrier.arrive_and_wait()
