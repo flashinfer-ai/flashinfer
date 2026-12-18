@@ -260,3 +260,100 @@ def test_reject_short_checkpoint_buffer():
             checkpoint_after_block=True,
             state_checkpoints=torch.empty_like(inputs["initial_state"]),
         )
+
+
+@requires_cudnn_linear_attention
+def test_checkpoint_prefix_graph_switch_and_stale_offsets():
+    """An aligned prefix, partial last piece, changing gates and a cached plan."""
+    if get_compute_capability(bw._device()) not in ((10, 3), (10, 7)):
+        pytest.skip("parallel checkpoint prefixes target SM103 and SM107")
+    total = 8193
+    inputs = bw._inputs([total], 40, [1], seed=37)
+    states = inputs["initial_state"].new_empty((total // 64, 40, bw.V, bw.K))
+    final = torch.empty_like(inputs["initial_state"])
+    out = inputs["v"].new_empty((total, 40, bw.V))
+    options = dict(
+        checkpoint_every_n_tokens=192,
+        checkpoint_after_block=True,
+        checkpoint_dtype=torch.float32,
+    )
+
+    def run():
+        bw._call(
+            inputs,
+            "cake",
+            output=out,
+            output_state=final,
+            state_checkpoints=states,
+            **options,
+        )
+
+    run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    for decay, one in [(0.95, False), (0.95, True), (1.0, False), (0.95, False)]:
+        inputs["g"].fill_(decay)
+        if one:
+            inputs["g"][:, 39] = 0.9999
+        states.fill_(float("nan"))
+        final.fill_(float("nan"))
+        graph.replay()
+        o, f, c = bw._call(inputs, "cudnn", **options)
+        assert_rel_close("output", out, o, 1e-2)
+        assert_rel_close("final", final, f, 1e-2)
+        rel = (states - c).flatten(1).norm(dim=1) / c.flatten(1).norm(dim=1)
+        assert torch.all(rel < 1e-2)
+    inputs["g"].fill_(1.0)
+    inputs["cu_seqlens"][1] = total - 1
+    states.fill_(0.25)
+    graph.replay()
+    assert out[0, 0, :2].isnan().all()
+    assert final[0, 0, 0, 0].isnan()
+    assert (states == 0.25).all()
+
+
+def test_slow_half_of_long_checkpoint_sequence():
+    """Three slow windows on the same head suffice, even past 32K."""
+    device = bw._device()
+    arch = cake_gdp_backend.arch_for_capability(get_compute_capability(device))
+    length = 65536
+    gates = torch.full((length, 40), 0.95, device=device)
+    table = torch.arange(12, device=device, dtype=torch.int32)
+    copy = torch.empty_like(table)
+    mode = torch.empty(1, device=device, dtype=torch.int32)
+    flags = torch.empty_like(mode)
+    for first, last, expected in (
+        (0, length // 2, 1),
+        (length // 2, length, 1),
+        (0, length // 4, 0),
+    ):
+        gates.fill_(0.95)
+        gates[first:last, 17] = 0.9999
+        cake_gdp_backend._zx_probe.zx_probe(
+            gates.data_ptr(),
+            table.data_ptr(),
+            table.numel(),
+            copy.data_ptr(),
+            copy.numel(),
+            mode.data_ptr(),
+            flags.data_ptr(),
+            flags.numel(),
+            rs=0,
+            re=length,
+            heads=40,
+            total=length,
+            window=64,
+            windows=8,
+            bound=-945684 * 3 // 256,
+            csr_at=4,
+            csr_words=4,
+            arch=arch,
+            device_index=device.index or 0,
+            stream=torch.cuda.current_stream().cuda_stream,
+        )
+        assert mode.item() == expected
+        if expected:
+            assert (copy[4:8] == 0).all()
+        else:
+            assert torch.equal(copy, table)

@@ -250,7 +250,7 @@ void Run(int64_t gate, int64_t ctab, int64_t ctab_words, int64_t out, int64_t ou
   // One head with three consecutive slow samples can already stall the
   // split. Two samples also occur on short bursts where the split wins.
   a.slow_run = static_cast<int>(windows);
-  if (heads == 40 && len >= 8192 && len <= 32768 && windows == 8) {
+  if (heads == 40 && len >= 8192 && len <= 262144 && windows == 8) {
     a.slow_run = 3;
   }
   for (int k = 0; k < kMaxWindows; ++k) {

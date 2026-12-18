@@ -2743,9 +2743,10 @@ def _run_blackwell_v6(
     if checkpoints is not None:
         from . import cake_checkpoints
 
+        checkpoint_cu = tuple(cu_cpu.tolist())
         launch = cake_checkpoints.plan(
             arch,
-            tuple(cu_cpu.tolist()),
+            checkpoint_cu,
             T,
             H,
             n,
@@ -2910,6 +2911,8 @@ def _run_blackwell_v6(
                 checkpoint_after,
                 device_index,
                 stream.cuda_stream,
+                sm_count,
+                checkpoint_cu,
             )
         return
     if launch.num_rows:

@@ -143,7 +143,7 @@ def _probe_mode(g, lengths, H, launch):
     if prefix:
         starts[1] = rs + length // 5 - win
     sums = torch.stack([terms[start : start + win].sum(0) for start in starts])
-    run = 3 if H == 40 and 8192 <= length <= 32768 else nw
+    run = 3 if H == 40 and 8192 <= length <= 262144 else nw
     stat = int(sums.unfold(0, run, 1).amin(-1).amax())
     if prefix:
         stat = max(stat, int(sums[:2].amin(0).amax()))

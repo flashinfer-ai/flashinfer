@@ -1907,3 +1907,46 @@ def test_cut_batches_take_the_sequence_slots(arch, monkeypatch):
         monkeypatch.setattr(loader, "SEQ_SLOTS_MODE", "auto")
         loader.clear_plan_caches()
     assert taken >= len(SEQ_SLOT_BATCHES), taken
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("arch,sm,pieces", [("sm_103a", 152, 3), ("sm_107a", 212, 5)])
+def test_checkpoint_prefix_layout(arch, sm, pieces):
+    """Check the two item tables, workspace reuse and an incomplete final block."""
+    split = cake_package("cake_gdp", "cake_checkpoint_split")
+    heads = 40
+    for total in (8192, 8193, 16383, 16384, 32769, 131071, 262144):
+        seed, suffix, prefix, span = split._plans(arch, sm, total, heads)
+        assert 0 < seed.grid == suffix.grid == pieces * heads <= sm
+        assert prefix + pieces * span == total // 64
+        # The leading states and inverse scratch occupy disjoint ranges.
+        scratch = (pieces - 1) * heads * span * 3 * 8192
+        assert scratch <= (total // 64 - prefix) * heads * 64 * 128 * 4
+        items = array.array("i", seed.words)
+        start = seed.grid * 4 + 3
+        assert list(items[start : start + 4]) == [heads, 2, 0, pieces]
+        for h in range(heads):
+            pos = start + 4 + h * 3
+            leading, inner, count = items[pos : pos + 3]
+            assert count == pieces
+            assert list(items[4 * leading : 4 * leading + 4]) == [
+                0,
+                h | loader.ZX_S0_BIT,
+                0,
+                prefix,
+            ]
+            for p in range(1, pieces):
+                idx = 4 * (inner + p - 1)
+                assert list(items[idx : idx + 4]) == [
+                    0,
+                    h | loader.ZX_ZI_BIT,
+                    prefix + (p - 1) * span,
+                    span,
+                ]
+        table = array.array("i", suffix.words)
+        bases = [prefix + i * span for i in range(pieces)]
+        assert list(table[-pieces:]) == bases
+        assert list(table[-2 * pieces - 1 : -pieces]) == [
+            *(base * 64 for base in bases),
+            total,
+        ]

@@ -14,8 +14,8 @@
 
 """Intermediate states from the regular dense FP32 GDP split program.
 
-Segment-local states in the alternative two-pass program need a correction.
-Use the regular recurrence here so each exported state includes its prefix.
+The regular recurrence writes complete prefix states. Long slow-decay
+calls can seed several such recurrences in parallel.
 """
 
 import array
@@ -23,7 +23,7 @@ import functools
 
 import torch
 
-from . import cake_build, cake_jit
+from . import cake_build, cake_checkpoint_split, cake_jit
 from .cake_zx_combined import _once, build_variant
 
 
@@ -106,7 +106,8 @@ _INCOMING = """
 """
 _OUTGOING = """
                     auto* last_cp = cp_after ? checkpoint_at(cstart_1 + nch_1) : nullptr;
-                    const bool save_final = owns_end_1 != 0 && (flags & 2) != 0;
+                    const bool save_final = owns_end_1 != 0 && (flags & 2) != 0 &&
+                                            (!suffix || seq_1 == num_seqs - 1);
                     if (save_final || last_cp) {"""
 _SAVE_LAST = """
                             if (last_cp)
@@ -143,6 +144,28 @@ def _render(source, binding, dtype, vector_store):
     types = f"using checkpoint_t = {ctype};\nconstexpr bool vector_store = {int(vector_store)};\n"
     source = _once(source, 'extern "C" {', types + _STORE + '\nextern "C" {')
     source = _once(source, "int num_seqs)\n{", "int num_seqs" + extra + ")\n{")
+    # For seeded pieces, check the caller's original offsets before using
+    # the static piece offsets from the plan. The regular launch signals
+    # a stale plan. Only the last piece writes the caller's final state.
+    anchor = "const int tid = threadIdx.x;"
+    source = _once(
+        source,
+        anchor,
+        anchor
+        + f"""
+    const bool suffix = (flags & {cake_checkpoint_split._SUFFIX}) != 0;
+    if (suffix) {{
+        if (!reinterpret_cast<unsigned int*>(tmap_ws)[gridDim.x * 32] ||
+            cu_seqlens[0] != 0 || cu_seqlens[1] != total_tokens) return;
+        cu_seqlens = items + 4 * num_items + gridDim.x + 2;
+    }}
+""",
+    )
+    source = _once(
+        source,
+        "long long fs_top = head_off1 +",
+        "long long fs_top = (suffix ? (long long)head_1 * 8192 : head_off1) +",
+    )
     anchor = "int wstart_1 = cut_1;"
     source = _once(source, anchor, anchor + _PROLOGUE)
     anchor = "                    float gamma1 = approx_exp2(cs63);"
@@ -186,13 +209,44 @@ def _module(name, arch, dtype, vector_store):
     return build_variant("checkpoints", arch, bodies, binding, entry)
 
 
-def run(arch, launch, values, checkpoints, interval, after, device_index, stream):
+def run(
+    arch,
+    launch,
+    values,
+    checkpoints,
+    interval,
+    after,
+    device_index,
+    stream,
+    sm_count,
+    cu,
+):
     # Specialize on alignment once, outside the hot recurrence.
     aligned = checkpoints.data_ptr() % 8 == 0
     vector_store = checkpoints.dtype == torch.float32 and aligned
     entry = _module(launch.name, arch, checkpoints.dtype, vector_store).run
-    args = [values[key] for axis, key in cake_jit._arg_plan(launch.name) if axis < 0]
-    with cake_jit.tvm_ffi.use_raw_stream(
-        cake_jit.ffi_cuda_device(device_index), stream
+
+    def regular(plan, operands):
+        args = [
+            operands[key] for axis, key in cake_jit._arg_plan(plan.name) if axis < 0
+        ]
+        with cake_jit.tvm_ffi.use_raw_stream(
+            cake_jit.ffi_cuda_device(device_index), stream
+        ):
+            entry(*args, checkpoints, interval // 64, int(after), plan.grid, 1, 1)
+
+    total = values["total_tokens"]
+    if (
+        (arch, sm_count) in cake_checkpoint_split._LAYOUT
+        and values["num_heads"] == 40
+        and 8192 <= total <= 262144
+        and cu == (0, total)
+        and interval == 192
+        and after
+        and vector_store
+        and checkpoints.data_ptr() % 128 == 0
     ):
-        entry(*args, checkpoints, interval // 64, int(after), launch.grid, 1, 1)
+        return cake_checkpoint_split.run(
+            arch, sm_count, launch, values, checkpoints, device_index, stream, regular
+        )
+    regular(launch, values)
