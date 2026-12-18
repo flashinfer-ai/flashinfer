@@ -81,21 +81,64 @@ def _host_offsets(cu_seqlens: torch.Tensor, cu_seqlens_cpu):
     return host
 
 
-def _build_chunk_meta(lengths, chunk_size: int, device: torch.device):
-    """Host-built [NT, 2] (sequence, chunk) table and [N + 1] chunk offsets."""
+def _chunk_meta_lists(lengths, chunk_size: int):
+    """Host-side chunk lists: (sequence, chunk) pairs and per-sequence offsets."""
     indices = []
     offsets = [0]
     for seq, length in enumerate(lengths):
         n_chunks = (length + chunk_size - 1) // chunk_size
         offsets.append(offsets[-1] + n_chunks)
-        for c in range(n_chunks):
-            indices.append((seq, c))
-    if indices:
-        chunk_indices = torch.tensor(indices, dtype=torch.int32, device=device)
-    else:
-        chunk_indices = torch.empty((0, 2), dtype=torch.int32, device=device)
-    chunk_offsets = torch.tensor(offsets, dtype=torch.int32, device=device)
-    return chunk_indices, chunk_offsets
+        indices.extend((seq, c) for c in range(n_chunks))
+    return indices, offsets
+
+
+def _plan_tensors(host_offsets, lengths, num_householder: int, device: torch.device):
+    """Upload the whole call plan with one host-to-device copy.
+
+    The host offsets define both the chunk tables and the device addressing used
+    by the kernels, so a stale ``cu_seqlens_cpu`` cannot size ``h`` from one plan
+    and index it with another.  The upload is a blocking pageable copy (the route
+    is eager-only); see the README.
+    """
+    real_indices, real_offsets = _chunk_meta_lists(lengths, _k.BT)
+    sub_indices, sub_offsets = _chunk_meta_lists(
+        [length * num_householder for length in lengths], _k.BT
+    )
+    num_seqs = len(lengths)
+    flat = torch.cat(
+        [
+            torch.tensor(host_offsets, dtype=torch.int64),
+            torch.tensor(real_offsets, dtype=torch.int64),
+            torch.tensor(sub_offsets, dtype=torch.int64),
+            torch.tensor(real_indices, dtype=torch.int64).reshape(-1),
+            torch.tensor(sub_indices, dtype=torch.int64).reshape(-1),
+        ]
+    ).to(device)
+    pos = 0
+    cu_dev = flat[pos : pos + num_seqs + 1]
+    pos += num_seqs + 1
+    chunk_offsets_real = flat[pos : pos + num_seqs + 1]
+    pos += num_seqs + 1
+    chunk_offsets_sub = flat[pos : pos + num_seqs + 1]
+    pos += num_seqs + 1
+    n_real = len(real_indices)
+    chunk_indices_real = (
+        flat[pos : pos + 2 * n_real].view(n_real, 2)
+        if n_real
+        else flat.new_empty((0, 2))
+    )
+    pos += 2 * n_real
+    n_sub = len(sub_indices)
+    chunk_indices_sub = (
+        flat[pos : pos + 2 * n_sub].view(n_sub, 2) if n_sub else flat.new_empty((0, 2))
+    )
+    return (
+        cu_dev,
+        chunk_indices_real,
+        chunk_offsets_real,
+        chunk_indices_sub,
+        chunk_offsets_sub,
+    )
 
 
 def chunk_gated_delta_product(
@@ -295,12 +338,15 @@ def chunk_gated_delta_product(
         )
 
     # ---- host-side chunk metadata (no chunk work for empty batches) ----------
-    chunk_indices_real, chunk_offsets_real = _build_chunk_meta(lengths, _k.BT, device)
-    chunk_indices_sub, _ = _build_chunk_meta(
-        [length * n for length in lengths], _k.BT, device
-    )
+    (
+        cu_dev,
+        chunk_indices_real,
+        chunk_offsets_real,
+        chunk_indices_sub,
+        chunk_offsets_sub,
+    ) = _plan_tensors(offsets_list, lengths, n, device)
     num_chunks_real = int(chunk_indices_real.shape[0])
-    cu_sub = (cu_seqlens.to(torch.int64) * n).contiguous()
+    cu_sub = (cu_dev * n).contiguous()
 
     # ---- gate preparation ---------------------------------------------------
     if g is None:
@@ -327,7 +373,7 @@ def chunk_gated_delta_product(
             q_c = _k.l2norm_rows(q_c)
             k_c = _k.l2norm_rows(k_c)
 
-        g2_real = _k.local_cumsum(g_log, cu_seqlens, chunk_indices_real, H)
+        g2_real = _k.local_cumsum(g_log, cu_dev, chunk_indices_real, H)
         g2_sub = _k.local_cumsum(g_sub, cu_sub, chunk_indices_sub, H)
         A = _k.scaled_dot_kkt(k_c, g2_sub, beta_f, cu_sub, chunk_indices_sub, H, K)
         M = _k.solve_tril(A, cu_sub, chunk_indices_sub, H, torch.float32)
@@ -362,6 +408,7 @@ def chunk_gated_delta_product(
             g2_sub,
             cu_sub,
             chunk_offsets_real,
+            chunk_offsets_sub,
             num_chunks_real,
             num_seqs,
             H,
@@ -392,7 +439,7 @@ def chunk_gated_delta_product(
             v_new,
             h,
             g2_real,
-            cu_seqlens,
+            cu_dev,
             chunk_indices_real,
             chunk_offsets_real,
             scale_f,

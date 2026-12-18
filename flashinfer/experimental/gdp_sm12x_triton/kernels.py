@@ -324,6 +324,7 @@ def _fwd_h_kernel(
     ht_ptr,
     cu_seqlens_ptr,
     chunk_offsets_ptr,
+    chunk_offsets_sub_ptr,
     H: tl.constexpr,
     K: tl.constexpr,
     V: tl.constexpr,
@@ -341,7 +342,10 @@ def _fwd_h_kernel(
     bos = tl.load(cu_seqlens_ptr + i_n).to(tl.int64)
     eos = tl.load(cu_seqlens_ptr + i_n + 1).to(tl.int64)
     T = eos - bos
-    NT = tl.cdiv(T, BT)
+    # Bound the loop by the host-derived sub-chunk offsets that also size ``h``.
+    NT = tl.load(chunk_offsets_sub_ptr + i_n + 1).to(tl.int64) - tl.load(
+        chunk_offsets_sub_ptr + i_n
+    ).to(tl.int64)
     boh = tl.load(chunk_offsets_ptr + i_n).to(tl.int64)
     o_k = tl.arange(0, BK)
     o_v = i_v * BV + tl.arange(0, BV)
@@ -397,6 +401,7 @@ def fwd_h(
     g_sub,
     cu_seqlens_sub,
     chunk_offsets,
+    chunk_offsets_sub,
     num_chunks,
     num_seqs,
     H,
@@ -428,6 +433,7 @@ def fwd_h(
             ht if ht is not None else k,
             cu_seqlens_sub,
             chunk_offsets,
+            chunk_offsets_sub,
             H=H,
             K=K,
             V=V,

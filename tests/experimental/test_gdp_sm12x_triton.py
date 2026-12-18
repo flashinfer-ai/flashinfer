@@ -137,16 +137,18 @@ def _make(
     with_state=True,
     l2norm=False,
     gen_seed=SEED,
+    Kk=K,
+    Vv=V,
 ):
     device = torch.device("cuda:0")
     gen = torch.Generator(device=device).manual_seed(gen_seed)
     T = sum(lens)
-    q = torch.randn(T, H, K, device=device, generator=gen)
-    k = torch.randn(T * n, H, K, device=device, generator=gen)
+    q = torch.randn(T, H, Kk, device=device, generator=gen)
+    k = torch.randn(T * n, H, Kk, device=device, generator=gen)
     if not l2norm:
         q = torch.nn.functional.normalize(q, dim=-1, eps=0.0)
         k = torch.nn.functional.normalize(k, dim=-1, eps=0.0)
-    v = torch.randn(T * n, H, V, device=device, generator=gen)
+    v = torch.randn(T * n, H, Vv, device=device, generator=gen)
     offsets = [0, *itertools.accumulate(lens)]
     cu = torch.tensor(offsets, device=device, dtype=torch.int32)
     g = None
@@ -157,7 +159,7 @@ def _make(
         beta = torch.rand(T * n, H, device=device, generator=gen)
     initial = None
     if with_state:
-        initial = torch.randn(len(lens), H, V, K, device=device, generator=gen) * 0.1
+        initial = torch.randn(len(lens), H, Vv, Kk, device=device, generator=gen) * 0.1
     return dict(
         q=q.to(dtype),
         k=k.to(dtype),
@@ -236,6 +238,100 @@ def test_l2norm_and_unit_gates(l2norm, use_g, use_beta):
     )
     _assert_close(out, ref_out, O_ATOL, O_RTOL, "output")
     _assert_close(state, ref_state, S_ATOL, S_RTOL, "final state")
+
+
+@pytest.mark.parametrize(
+    "n,Kk,Vv",
+    [(2, 32, 32), (4, 96, 64), (2, 96, 32), (4, 64, 128)],
+)
+def test_varied_householder_and_head_sizes(n, Kk, Vv):
+    lens, H, dtype = (96, 160, 64), 2, torch.bfloat16
+    c = _make(lens, n, H, dtype, Kk=Kk, Vv=Vv)
+    out, state = _run_case(c)
+    ref_out, ref_state = _reference(
+        c["q"],
+        c["k"],
+        c["v"],
+        c["g"],
+        c["beta"],
+        n,
+        lens,
+        initial_state=c["initial_state"],
+        l2norm=False,
+    )
+    _assert_close(out, ref_out, O_ATOL, O_RTOL, "output")
+    _assert_close(state, ref_state, S_ATOL, S_RTOL, "final state")
+
+
+def test_bf16_state_pool_round_trip():
+    lens, n, H, dtype = (64, 96), 3, 2, torch.bfloat16
+    c = _make(lens, n, H, dtype, with_state=False)
+    device = c["q"].device
+    N = len(lens)
+    gen = torch.Generator(device=device).manual_seed(9)
+    init_pool = (torch.randn(N + 1, H, V, K, device=device, generator=gen) * 0.1).to(
+        torch.bfloat16
+    )
+    out_pool = torch.full((N + 1, H, V, K), -7.0, device=device, dtype=torch.bfloat16)
+    slots = torch.tensor([1, 2], device=device, dtype=torch.int32)
+    out, state = chunk_gated_delta_product(
+        c["q"],
+        c["k"],
+        c["v"],
+        g=c["g"],
+        beta=c["beta"],
+        num_householder=n,
+        initial_state=init_pool,
+        output_final_state=True,
+        cu_seqlens=c["cu"],
+        state_indices=slots,
+        output_state=out_pool,
+        backend="triton_sm12x",
+    )
+    ref_out, ref_state = _reference(
+        c["q"],
+        c["k"],
+        c["v"],
+        c["g"],
+        c["beta"],
+        n,
+        lens,
+        initial_state=init_pool[slots.long()],
+    )
+    _assert_close(out, ref_out, O_ATOL, O_RTOL, "output")
+    _assert_close(state[1], ref_state[0], 1e-2, 1e-3, "bf16 state slot 1")
+    _assert_close(state[2], ref_state[1], 1e-2, 1e-3, "bf16 state slot 2")
+    assert torch.equal(state[0], torch.full_like(state[0], -7.0))
+
+
+def test_bf16_initial_fp32_output_state():
+    lens, n, H, dtype = (64, 96), 3, 2, torch.bfloat16
+    c = _make(lens, n, H, dtype)
+    init_bf16 = c["initial_state"].to(torch.bfloat16)
+    out_state = torch.full_like(init_bf16, -7.0, dtype=torch.float32)
+    out, state = _run_case(c, initial_state=init_bf16, output_state=out_state)
+    ref_out, ref_state = _reference(
+        c["q"],
+        c["k"],
+        c["v"],
+        c["g"],
+        c["beta"],
+        n,
+        lens,
+        initial_state=init_bf16,
+    )
+    _assert_close(out, ref_out, O_ATOL, O_RTOL, "output")
+    _assert_close(state, ref_state, S_ATOL, S_RTOL, "fp32 output state")
+    assert state.dtype == torch.float32
+
+
+def test_cu_seqlens_cpu_matches_device_plan():
+    lens, n, H, dtype = (64, 96), 3, 2, torch.bfloat16
+    c = _make(lens, n, H, dtype)
+    out_a, state_a = _run_case(c)
+    out_b, state_b = _run_case(c, cu_seqlens_cpu=c["cu"].detach().cpu().contiguous())
+    assert torch.equal(out_a, out_b)
+    assert torch.equal(state_a, state_b)
 
 
 def test_output_and_state_are_written_in_place():

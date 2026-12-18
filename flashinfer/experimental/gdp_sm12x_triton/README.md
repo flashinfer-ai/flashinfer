@@ -31,9 +31,13 @@ the expanded sub-token timeline.
   passes the backend's capability check but is eligible only: it has not been
   validated against the reference tests yet.
 - Packed THD input only: `q` `[T, H, K]`, `k`/`v` `[T * n, H, K/V]`,
-  `g` `[T, H]` (linear-space `alpha`, optional), `beta` `[T * n, H]`
-  (post-sigmoid, optional), `cu_seqlens` `[N + 1]` int32/int64 at real-token
-  offsets. Strides are honored by copying to contiguous layout.
+  `g` `[T, H]` (linear-space `alpha`, optional; positive FP32 subnormals are
+  preserved), `beta` `[T * n, H]` (post-sigmoid, optional), `cu_seqlens`
+  `[N + 1]` int32/int64 at real-token offsets. Strides are honored by copying
+  to contiguous layout. When `cu_seqlens_cpu` is supplied, those host offsets
+  define both the chunk tables and the device addressing used by the kernels
+  (the device `cu_seqlens` is validated for device/rank/dtype/length, not
+  compared value by value).
 - `q` / `k` / `v` share one dtype (bfloat16 or float16); `num_householder`
   in 1..4; `K <= 128`; `V >= 16`. The Nemotron Shortcut shape
   (`n=3, K=128, V=64`) is the primary target.
@@ -52,9 +56,12 @@ the expanded sub-token timeline.
 ## Not yet qualified
 
 - No `backend="auto"` routing; callers opt in explicitly.
-- CUDA graph capture: the host-side chunk table is derived from `cu_seqlens_cpu`
-  when given, else from a device-to-host copy of `cu_seqlens`. Treat the route
-  as eager-only until a graph-safe plan cache is added.
+- CUDA graph capture / host synchronization: the chunk tables (and the device
+  offsets when `cu_seqlens_cpu` is given) are rebuilt on the host and uploaded
+  with one blocking pageable host-to-device copy on every call, which waits for
+  work queued on the current stream. Without `cu_seqlens_cpu`, reading the
+  offsets adds a device-to-host copy too. Treat the route as eager-only until a
+  pinned, graph-safe plan cache is added.
 - `output_state_indices` and `rand_seed` (stochastic state rounding) remain
   cake-only and are rejected by the shared API validation.
 - Performance is functional-first: not yet tuned for long sequences or
@@ -69,5 +76,7 @@ pytest -q tests/experimental/test_gdp_sm12x_triton.py
 
 The tests compare against an FP64 token-serial reference (output tolerance
 1e-2/1e-2, final-state tolerance 5e-3/1e-3) over varlen packed inputs,
-`n=1/3`, BF16/FP16, unit gates, L2 normalization, in-place output/state
-buffers and a state pool with an invalid read slot.
+`n` in 1..4, `K` in {32, 64, 96, 128}, `V` in {32, 64, 128}, BF16/FP16,
+unit gates, L2 normalization, in-place output/state buffers, BF16 state
+pools and dense BF16-to-FP32 state conversion, `cu_seqlens_cpu`, and a state
+pool with an invalid read slot.
