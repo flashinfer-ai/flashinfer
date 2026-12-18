@@ -284,6 +284,84 @@ def test_tinygemm2_is_prebuilt_for_every_arch_that_loads_it(monkeypatch, arch):
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "arch",
+    ["sm80", "sm89", "sm90", "sm100", "sm103", "sm107", "sm110", "sm120", "sm121"],
+)
+def test_trtllm_utils_is_prebuilt_for_every_arch(monkeypatch, arch):
+    # The autotuner loads it (delay_kernel) on every arch.
+    registered = _registered_generators(monkeypatch, {arch: True})
+
+    assert "gen_trtllm_utils_module" in registered
+
+
+@pytest.mark.cpu_only
+def test_sm107_provider_ships_the_sm100_named_modules_it_loads(monkeypatch):
+    registered = _registered_generators(
+        monkeypatch, {"sm107": True, "sm107a_exact": True}
+    )
+
+    assert {
+        "gen_gemm_sm100_module",
+        "gen_gemm_sm100_module_cutlass_fp4",
+        "gen_gemm_sm100_module_cutlass_mxfp8",
+        "gen_mxfp8_quantization_sm100_module",
+        "gen_fp4_kv_quantization_module",
+        "gen_trtllm_comm_module",
+        "gen_trtllm_mnnvl_comm_module",
+        "gen_dcp_alltoall_module",
+    } <= registered
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("arch", ["sm100", "sm103", "sm107", "sm110", "sm120", "sm121"])
+def test_mxfp8_quantize_is_prebuilt_for_every_sm10x_and_newer(monkeypatch, arch):
+    # mxfp8_quantize(backend="auto") loads this SM100-named module on SM >= 10.
+    registered = _registered_generators(monkeypatch, {arch: True})
+
+    assert "gen_mxfp8_quantization_sm100_module" in registered
+
+
+def _xqa_stub(
+    input_dtype,
+    kv_cache_dtype,
+    page_size,
+    head_dim,
+    head_group_ratio,
+    use_sliding_window,
+    output_dtype,
+):
+    return SimpleNamespace(
+        name=f"xqa:{head_dim}:{head_group_ratio}:{use_sliding_window}"
+    )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("arch", "expected"),
+    [("sm90", True), ("sm120", True), ("sm121", True), ("sm100", False)],
+)
+def test_xqa_extra_head_group_ratios(monkeypatch, arch, expected):
+    from flashinfer import aot
+
+    registered = _registered_generators(
+        monkeypatch, {arch: True}, overrides={"gen_xqa_module": _xqa_stub}
+    )
+
+    extra = {
+        f"xqa:{head_dim}:{ratio}:False"
+        for head_dim, ratio in aot.XQA_EXTRA_HEAD_DIM_GROUP_RATIOS
+    }
+    assert "xqa:256:6:False" in extra
+    if expected:
+        assert extra <= registered
+    else:
+        assert not extra & registered
+    # The 1/2/4/8 product is unchanged.
+    assert "xqa:256:8:False" in registered
+
+
+@pytest.mark.cpu_only
 def test_tinygemm2_is_prebuilt_without_moe(monkeypatch):
     registered = _registered_generators(monkeypatch, {"sm100": True}, add_moe=False)
 
