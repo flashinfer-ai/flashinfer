@@ -631,8 +631,8 @@ class GroupedGemm:
         token_major: The MMA's M is the tile's bm = 128 tokens (activations as operand A), N the bn weight rows
             (bn 256). The long batches' gate/up (act, x_sf_gather 3) and, with fused_out, the long batches'
             down GEMM (x_sf_gather 0: the TMA brings the tile-packed activation scales as the MMA's A scales).
-        w_l2_256: With token_major: the weights' TMA with 256 B L2 promotion (else the descriptor's 128 B; the same
-            output bits).
+        w_l2_256: Use 256 B L2 promotion for the weights of token-major GEMMs and the K-128 w256 gate/up
+            (otherwise the descriptor's 128 B).
         clear: With fused_out: Int32 count at clr_ptr zeroed after the wait (the expert route counts, which ReduceRoutes
             zeroes without fusion); with token_major (the long batches' gate/up): SelectExperts(atomic_offsets)'
             expert totals, which ScatterChunks has read.
@@ -806,8 +806,7 @@ class GroupedGemm:
             act,
         )
         self.launch_pdl = launch_pdl
-        # token-major: operand TMA through per-CTA descriptor copies with 256 B L2 promotion (``_l2_256_desc``; the
-        # weights only with w_l2_256). Needs tmap_ptr (grid_ctas x 512 B).
+        # 256 B L2 promotion via per-CTA descriptor copies (_l2_256_desc) needs tmap_ptr (grid_ctas x 512 B).
         self.w_l2_256 = w_l2_256
         # l2_tiles (PDL, weight-major): before its griddepcontrol.wait the load warp also L2-prefetches the weights
         # and weight scales of the CTA's tiles 1 .. l2_tiles (cp.async.bulk.prefetch.L2 holds the kernel's completion).
@@ -2266,7 +2265,10 @@ class GroupedGemm:
             )
 
         dw, dx = {}, {}
-        if cutlass.const_expr(self.token_major):
+        # The K-128 w256 gate/up also benefits from weight promotion. It gathers the activation by row.
+        if cutlass.const_expr(
+            self.token_major or (self.w256 and self.k128 and self.act)
+        ):
             # Operands only; the scales' loads use the kernel-parameter descriptors.
             if cutlass.const_expr(self.w_l2_256):
                 dw = {"tma_desc_ptr": self._l2_256_desc(tma_w, tmap_base)}
@@ -3511,9 +3513,22 @@ class GroupedGemm:
                         for kc in cutlass.range_constexpr(KC):
                             for sb in cutlass.range_constexpr(SB):
                                 off = (sb * KC + kc) * 512
+                                src = xsf_desc + ((off >> 4) | ((off >> 7) & 7) << 49)
+                                if cutlass.const_expr(
+                                    self.w256 and self.k128 and sb == 1 and kc % 2 == 0
+                                ):
+                                    # K 128 reads two consecutive K blocks, each with ceil(N / 128) token blocks.
+                                    # For N <= 128 put the next K block's first scales in the unused second slot.
+                                    alt = (kc + 1) * 512
+                                    src = cutlass.select_(
+                                        n <= 128,
+                                        xsf_desc
+                                        + ((alt >> 4) | ((alt >> 7) & 7) << 49),
+                                        src,
+                                    )
                                 tcgen05_cp_32x128b_x4(
                                     xsf_col + 4 * (SB * kc + sb),
-                                    xsf_desc + ((off >> 4) | ((off >> 7) & 7) << 49),
+                                    src,
                                     TWO,
                                 )
                     with cute.arch.elect_one():
@@ -3546,7 +3561,7 @@ class GroupedGemm:
                                         x_desc + x_k,
                                         tile_idesc,
                                         wsf_col + 8 * kb,
-                                        xsf_col + 8 * kb,
+                                        xsf_col + 8 * SB * kb,
                                         acc,
                                         TWO,
                                     )

@@ -309,7 +309,7 @@ class DieRules:
 
     def gate_up_w256(self, m, topk, h, total_experts):
         """By die (``by_die`` and ``gate_up``), whether the gated gate/up's CTA pairs run weight-major as without the
-        dies (``schedule.Rules.gate_up_w256``): ``die_gate_up_w256`` (sm_107a keeps its token-major pairs)."""
+        dies on SM100 / SM103 (``schedule.Rules.w256``). On sm_107a ``schedule_sm107.Rules.w256`` decides both layers."""
         return not self.sm107 and die_gate_up_w256(m, topk, h, total_experts)
 
     def cta_smem(self, h, cta_smem, down, fused):

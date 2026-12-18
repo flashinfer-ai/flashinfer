@@ -1080,9 +1080,7 @@ def _gemms(moe, m, weights):
     ]
 
 
-@pytest.mark.skipif(
-    _sm107(), reason="SM100 / SM103 rules (sm_107a keeps token-major pairs)"
-)
+@pytest.mark.skipif(_sm107(), reason="SM100 / SM103 gate/up pairing rules")
 @pytest.mark.parametrize(
     "act,fused,per_token",
     [
@@ -1382,6 +1380,124 @@ def test_firefly_long_batch_pdl(fused):
         if not fused:
             base = nopdl(q, sf, gs, view, topk_ids=ids, topk_weights=wts)
             assert torch.equal(out, base)
+
+
+@pytest.mark.skipif(not _sm107(), reason="SM107 short-batch rules")
+@pytest.mark.parametrize("inter,limit", [(2048, 24), (4096, 22)])
+def test_firefly_sm107_short_tiles(inter, limit):
+    """At M <= 1024 the last bm32 batch depends on the intermediate width."""
+    from flashinfer.experimental.firefly import moe as fm
+
+    last = limit * 32
+    layer = fm.CuteMoE(256, 8, 4096, inter, max_tokens=last + 1)
+    assert layer._geometry(last)["bm"] == 32
+    assert layer._geometry(last + 1)["bm"] == 64
+
+
+@pytest.mark.skipif(
+    not _sm107() or not _locality_domains(),
+    reason="needs SM107 with two locality domains",
+)
+@pytest.mark.parametrize("fused", [False, True], ids=["unfused", "fused"])
+def test_firefly_sm107_w256_dispatch(fused):
+    """Check the low and high intervals, their gap, and both layouts on one layer.
+    The high interval uses the unfused down's padding limit for either finalize."""
+    from flashinfer.experimental.firefly import moe as fm
+
+    _require_probe()
+    e, top_k, h, i = 64, 8, 4096, 2048
+    layer = fm.CuteMoE(
+        e, top_k, h, i, max_tokens=3072, use_fused_finalize=fused, per_token_scale=False
+    )
+    split = fm.WeightLayout(True, True, True, True)
+    for rpe, low, high in (
+        (128, False, False),
+        (144, True, False),
+        (240, True, False),
+        (241, False, False),
+        (287, False, False),
+        (288, False, True),
+        (320, False, True),
+        (384, False, False),
+    ):
+        m = rpe * e // top_k
+        plain = layer._geometry(m)
+        local = layer._geometry(m, split)
+        assert not plain["w256"]
+        assert local["w256"] == high
+        assert plain["down_w256"] == ((low or high) and not fused)
+        assert local["down_w256"] == (high and not fused)
+
+    # Exercise the padded unit-scale buffer and both GEMMs at R = 320.
+    m = 2560
+    g = torch.Generator(device="cuda").manual_seed(0)
+    w1, w2 = _bf16_experts(g, e, top_k, h, i)
+    view = FireflyNvfp4Config.prepare_weights(
+        w1,
+        w2,
+        num_local_experts=e,
+        hidden_size=h,
+        intermediate_size=i,
+        activation=SwiGLU(),
+        localize=True,
+    )
+    x, q, sf, gs, ids, wts = _inputs(g, m, h, e, top_k, per_token=False)
+    out = layer(q, sf, gs, view, topk_ids=ids, topk_weights=wts)
+    gate_up, down = _gemms(layer, m, view)
+    assert gate_up.die and gate_up.w256 and gate_up.k128 and gate_up.w_l2_256
+    assert down.w256 == (not fused) and down.token_major == fused
+    assert not down.launch_pdl and not gate_up.trigger_early
+    ref = _reference(
+        x, ids, wts, _dequant_experts(w1), _dequant_experts(w2), SwiGLU(), i, False
+    )
+    assert _rel_rmse(out, ref) < 0.005
+
+
+@pytest.mark.skipif(not _sm107(), reason="K-128 MMAs and long-batch PDL need SM107")
+def test_firefly_w256_k128_tails(monkeypatch):
+    """Exercise both scale layouts of a K-128 MMA and the 128-row pair table
+    in either GEMM. At this shape the usual down is 1-CTA with PDL. A w256
+    down must also suppress the gate/up's early trigger when it uses the table."""
+    from flashinfer.experimental.firefly import moe as fm, schedule_sm107 as rubin
+
+    counts = (1, 127, 128, 129, 255, 256, 257, 383)
+    top_k, hidden, inter, act, m = 8, 1536, 1024, SwiGLU(), sum(counts)
+    num_experts = len(counts) * top_k
+    g = torch.Generator(device="cuda").manual_seed(0)
+    w1, w2 = _bf16_experts(g, num_experts, top_k, hidden, inter)
+    view = FireflyNvfp4Config.prepare_weights(
+        w1,
+        w2,
+        num_local_experts=num_experts,
+        hidden_size=hidden,
+        intermediate_size=inter,
+        activation=act,
+    )
+    x_deq, q, sf, gs, ids, wts = _inputs(g, m, hidden, num_experts, top_k)
+    groups = torch.arange(num_experts, device="cuda", dtype=ids.dtype).view(-1, top_k)
+    ids.copy_(groups.repeat_interleave(torch.tensor(counts, device="cuda"), dim=0))
+    ref = _reference(
+        x_deq, ids, wts, _dequant_experts(w1), _dequant_experts(w2), act, inter, False
+    )
+    base = None
+    for gu, dn in ((False, False), (True, False), (False, True), (True, True)):
+        monkeypatch.setattr(
+            rubin.Rules, "w256", lambda self, *args, v=(gu, dn), **kw: v
+        )
+        monkeypatch.setattr(fm, "_SIZES", {})  # padding and pair table change
+        moe = fm.CuteMoE(num_experts, top_k, hidden, inter, max_tokens=m)
+        out = moe(q, sf, gs, view, topk_ids=ids, topk_weights=wts)
+        gate_up, down = _gemms(moe, m, view)
+        assert gate_up.k128 and down.k128
+        assert gate_up.w256 == gu and down.w256 == dn
+        assert gate_up.pair_table == (gu and not dn)
+        assert down.pair_table == (dn and not gu)
+        assert gate_up.trigger_early == down.launch_pdl == (not dn)
+        if base is None:
+            assert _rel_rmse(out, ref) < 0.005
+            base = out
+        else:
+            assert torch.equal(out, base), (gu, dn)
 
 
 @pytest.mark.skipif(
@@ -1726,7 +1842,7 @@ def test_firefly_split_down_after_gate_up_pairs(w256, monkeypatch):
 
     _require_probe()
     if w256 and _sm107():
-        pytest.skip("sm_107a keeps token-major pairs")
+        pytest.skip("sm_107a keeps token-major pairs at I = 512")
     if not w256:
         monkeypatch.setattr(sdie.DieRules, "gate_up_w256", lambda self, *a: False)
         monkeypatch.setattr(fm, "_SIZES", {})  # (cached per configuration)
@@ -1760,9 +1876,7 @@ def test_firefly_split_down_after_gate_up_pairs(w256, monkeypatch):
     assert torch.equal(out, moe(q, sf, gs, plain, topk_ids=ids, topk_weights=wts))
 
 
-@pytest.mark.skipif(
-    _sm107(), reason="SM100 / SM103 rules (sm_107a keeps its down GEMMs)"
-)
+@pytest.mark.skipif(_sm107(), reason="SM100 / SM103 down pairing rules")
 @pytest.mark.parametrize(
     "hidden,num_experts,m,table",
     [
@@ -1879,9 +1993,7 @@ def test_firefly_layouts_alternate_on_one_object():
         assert down.w256 and down.die
 
 
-@pytest.mark.skipif(
-    _sm107(), reason="SM100 / SM103 rules (sm_107a keeps token-major pairs)"
-)
+@pytest.mark.skipif(_sm107(), reason="SM100 / SM103 gate/up pairing rules")
 @pytest.mark.parametrize("hidden", [8192, 8448])
 def test_firefly_gate_up_weight_major_pairs_wide_hidden(hidden, monkeypatch):
     """The long batches' gate/up pairs chosen by the rules themselves (E=64,
