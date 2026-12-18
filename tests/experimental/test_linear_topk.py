@@ -13,7 +13,9 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
-Tests of the selective vocabulary head (flashinfer.gemm.prepare_linear_topk).
+Tests of the vocabulary heads of flashinfer.experimental.linear_topk: the
+selective head (flashinfer.gemm.prepare_linear_topk) and the dense head
+(flashinfer.gemm.prepare_dense_linear_topk).
 
 The interval arithmetic and the argument checks run on the CPU. The kernel
 tests need an SM100 GPU with Triton and CuTe DSL installed. The reference of
@@ -22,6 +24,12 @@ vocabulary row with the same kernel: score bits, token ids and order must be
 equal. The comparison with the dense path (BF16 ``F.linear`` and
 ``flashinfer.top_k``) uses a tolerance of one BF16 step because the two
 accumulate in a different order, and prints how many scores differ in bits.
+
+The dense head with the ``F.linear`` projection must equal ``F.linear`` followed
+by a stable sort in scores, token ids and order. With the DeepGEMM projection
+(skipped unless ``deep_gemm`` is installed) the grouped top-k must be exact on
+the logits DeepGEMM wrote, and the difference from the ``F.linear`` logits is
+printed.
 """
 
 import importlib.util
@@ -37,7 +45,7 @@ from flashinfer.experimental.linear_topk.bank import (
     hidden_norm_reference,
     interval_reference,
 )
-from flashinfer.gemm import prepare_linear_topk
+from flashinfer.gemm import prepare_dense_linear_topk, prepare_linear_topk
 
 pytestmark = pytest.mark.filterwarnings(
     "ignore::flashinfer.api_logging.ExperimentalWarning"
@@ -462,3 +470,161 @@ def test_plan_rejects_bad_arguments(plan32):
             plan.run(hidden, live_rows=count)
     assert plan.memory_bytes == VOCAB * (DEPTH + 8)
     assert plan.workspace_bytes > 0
+
+
+# ---------------------------------------------------------------------------
+# SM100: dense head (full BF16 projection, grouped top-k)
+# ---------------------------------------------------------------------------
+
+
+def _assert_equals_dense(got, hidden, weight, k, penalty=None, label=""):
+    """Scores, token ids and order equal F.linear followed by a stable sort,
+    and the scores and token sets equal flashinfer.top_k on the same logits."""
+    scores, values, ids = _dense_topk(hidden, weight, k, penalty)
+    assert not got[2]
+    assert torch.equal(got[0], values)
+    assert torch.equal(got[1], ids)
+    top_values, top_ids = flashinfer.top_k(
+        scores,
+        k,
+        sorted=True,
+        deterministic=True,
+        tie_break=flashinfer.topk.TopKTieBreak.SMALL,
+    )
+    assert torch.equal(got[0], top_values)
+    assert torch.equal(got[1].sort(dim=1).values, top_ids.sort(dim=1).values)
+    print(
+        f"flashinfer.top_k comparison {label}: scores and token sets equal, "
+        f"{int((got[1] != top_ids).sum())} of {top_ids.numel()} ids at another "
+        f"position among equal scores"
+    )
+
+
+@requires_sm100
+@pytest.mark.parametrize(
+    "vocab,rows,k",
+    [
+        (VOCAB, 1, 1),
+        (VOCAB, 32, 16),
+        (VOCAB, 96, 20),
+        (VOCAB + 37, 128, 32),
+        (VOCAB, 70, 64),
+    ],
+)
+def test_dense_head_equals_projection_and_top_k(vocab, rows, k):
+    weight, hidden = _inputs(vocab, DEPTH, rows, seed=40 + k)
+    plan = prepare_dense_linear_topk(weight, k, rows, projection="torch")
+    assert plan.projection == "torch"
+    got = _snapshot(plan.run(hidden))
+    assert got[0].shape == (rows, k) and got[1].shape == (rows, k)
+    _assert_equals_dense(got, hidden, weight, k, label=f"V={vocab} rows={rows} k={k}")
+
+
+@requires_sm100
+@pytest.mark.parametrize("k", [16, 20, 32, 64])
+def test_dense_head_ties_inside_and_across_groups(k):
+    rows = 8
+    weight, hidden = _inputs(VOCAB, DEPTH, rows, seed=50 + k)
+    order = F.linear(hidden[:1], weight).float()[0].argsort(descending=True)
+    # A tie inside one group of 16 tokens: the second best row and its neighbor.
+    second = int(order[1])
+    weight[second ^ 1] = weight[second]
+    # A tie across groups at the last top-k position: copies of that row in six
+    # other groups. When k is a power of two the picked groups end inside this
+    # tie, so the group selection has to prefer the smaller group index.
+    order = F.linear(hidden[:1], weight).float()[0].argsort(descending=True)
+    edge = int(order[k - 1])
+    copies = [int(t) for t in order[4 * k :: 997][:6]]
+    for token in copies:
+        weight[token] = weight[edge]
+    plan = prepare_dense_linear_topk(weight, k, rows, projection="torch")
+    got = _snapshot(plan.run(hidden))
+    _assert_equals_dense(got, hidden, weight, k, label=f"ties k={k}")
+    row = got[1][0].tolist()
+    tied = sorted([edge] + copies)
+    assert second in row and (second ^ 1) in row
+    assert [token in row for token in tied] == [True] + [False] * 6
+
+    # Every score equal: every group maximum ties, and the result is 0..k-1.
+    flat = _snapshot(plan.run(torch.zeros_like(hidden)))
+    assert bool((flat[0] == 0).all())
+    assert torch.equal(flat[1], torch.arange(k, device="cuda").expand(rows, k))
+
+
+@requires_sm100
+def test_dense_head_penalty():
+    k, rows = 20, 32
+    weight, hidden = _inputs(VOCAB, DEPTH, rows, seed=61)
+    plan = prepare_dense_linear_topk(weight, k, rows, projection="torch")
+    plain = _snapshot(plan.run(hidden))
+    penalty = torch.zeros(rows, VOCAB, device="cuda")
+    penalty.scatter_(1, plain[1][:, :3], float("-inf"))
+    penalty.scatter_(1, plain[1][:, 3:6], -0.75)
+    penalty[:, 7] = 5.0
+    got = _snapshot(plan.run(hidden, penalty))
+    _assert_equals_dense(got, hidden, weight, k, penalty, "with penalty")
+    assert not bool((got[1][:, :, None] == plain[1][:, None, :3]).any())
+    shared = torch.zeros(1, VOCAB, device="cuda")
+    shared[0, plain[1][0, :4]] = -2.0
+    expanded = _snapshot(plan.run(hidden, shared.expand(rows, VOCAB)))
+    _assert_equals_dense(
+        expanded, hidden, weight, k, shared.repeat(rows, 1), "shared penalty row"
+    )
+
+
+@requires_sm100
+def test_dense_head_cuda_graph_replay():
+    k, rows = 20, 48
+    weight, hidden = _inputs(VOCAB, DEPTH, rows, seed=62)
+    plan = prepare_dense_linear_topk(weight, k, rows, projection="torch")
+    staged = hidden.clone()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = plan.run(staged)
+    for step in range(3):
+        fresh = _hidden(weight, rows, seed=200 + step)
+        staged.copy_(fresh)
+        graph.replay()
+        _assert_equals_dense(
+            _snapshot(captured), fresh, weight, k, label=f"graph replay {step}"
+        )
+    staged.zero_()
+    graph.replay()
+    flat = _snapshot(captured)
+    assert torch.equal(flat[1], torch.arange(k, device="cuda").expand(rows, k))
+
+
+@requires_sm100
+def test_dense_head_with_deep_gemm_projection():
+    pytest.importorskip("deep_gemm")
+    k, rows = 20, 96
+    weight, hidden = _inputs(VOCAB, DEPTH, rows, seed=63)
+    plan = prepare_dense_linear_topk(weight, k, rows, projection="deep_gemm")
+    assert plan.projection == "deep_gemm"
+    assert prepare_dense_linear_topk(weight, k, rows).projection == "deep_gemm"
+    got = _snapshot(plan.run(hidden))
+    # The grouped top-k is exact on the logits DeepGEMM wrote.
+    values, ids = torch.sort(plan._logits.float(), dim=1, descending=True, stable=True)
+    assert torch.equal(got[0], values[:, :k])
+    assert torch.equal(got[1], ids[:, :k])
+    # DeepGEMM may round a logit differently from F.linear. The assertion
+    # allows one BF16 step and the printed line counts the differences.
+    _assert_close_to_dense(got, hidden, weight, k, label="DeepGEMM projection")
+
+
+@requires_sm100
+def test_dense_head_rejects_bad_arguments():
+    weight, hidden = _inputs(VOCAB, DEPTH, 8, seed=64)
+    with pytest.raises(ValueError, match="projection"):
+        prepare_dense_linear_topk(weight, 20, 8, projection="cublas")
+    with pytest.raises(ValueError, match="too small"):
+        prepare_dense_linear_topk(weight[:500], 20, 8)
+    if importlib.util.find_spec("deep_gemm") is None:
+        with pytest.raises(RuntimeError, match="DeepGEMM"):
+            prepare_dense_linear_topk(weight, 20, 8, projection="deep_gemm")
+        assert prepare_dense_linear_topk(weight, 20, 8).projection == "torch"
+    plan = prepare_dense_linear_topk(weight, 20, 8, projection="torch")
+    with pytest.raises(ValueError, match="hidden must be"):
+        plan.run(hidden[:4])
+    with pytest.raises(ValueError, match="penalty must be"):
+        plan.run(hidden, torch.zeros(8, VOCAB, device="cuda", dtype=torch.float64))

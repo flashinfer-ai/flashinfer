@@ -1,4 +1,4 @@
-# Linear top-k: a selective vocabulary head (SM100, experimental)
+# Linear top-k: vocabulary heads that return the top k (SM100, experimental)
 
 Status: experimental API and experimental backend, JIT-only. Not part of automatic routing.
 
@@ -7,6 +7,11 @@ BF16 hidden-state batch, the `k` largest entries of `hidden @ weight.T` with the
 order. It does not score every token in BF16. An INT8 copy of the output embedding gives an
 interval around every score, and only the rows whose interval can reach the top `k` are scored
 again in BF16.
+
+`flashinfer.gemm.prepare_dense_linear_topk` prepares a dense head with the same output: a full
+BF16 projection followed by a grouped top-k. It is the comparison point for the selective head
+and a head for inputs on which the screen keeps most of the vocabulary. It is described under
+[The dense head](#the-dense-head).
 
 ```
 screen   = INT8 codes (per-row scale) x BF16 hidden       one GEMM over the whole vocabulary
@@ -24,7 +29,7 @@ vocabulary of about 250,000 tokens the head is one of the larger GEMMs of a deco
 screen reads one byte per weight instead of two, and the BF16 pass then touches only the rows that
 can matter.
 
-It is experimental because it is a new algorithm with a narrow supported surface (one GPU
+It is experimental because it is a new algorithm that supports few configurations (one GPU
 architecture, one weight dtype, fixed `k` per plan) and an API that returns a fallback flag the
 caller has to act on.
 
@@ -52,7 +57,7 @@ values, ids = result.values, result.ids      # FP32 [96, 20] descending, int64 [
   logit bias or banned tokens (`-inf`). On the selective route no entry may be positive.
 - `live_rows` is the number of leading rows that hold requests. The other rows are padding: their
   content is ignored and their outputs are not meaningful. An integer trims the returned views; a
-  0-dim int32 CUDA tensor keeps the full shape and can change between replays of a CUDA graph.
+  0-dim int32 CUDA tensor returns all rows and can change between replays of a CUDA graph.
 - `route="full"` scores every vocabulary row with the rescoring kernel.
 
 The returned `values` and `ids` are views of buffers the plan owns, overwritten by the next call.
@@ -89,6 +94,37 @@ The caller then reruns with `route="full"`, which accepts positive penalties. Th
 conditions are input errors and set the flag on the full route too. Nothing switches routes
 automatically.
 
+`route="full"` is a reference and costs several times a dense head (see
+[Measurements](#measurements)). A caller that needs a valid top-k and can accept scores from a
+different GEMM reruns on the dense head instead.
+
+## The dense head
+
+```python
+from flashinfer.gemm import prepare_dense_linear_topk
+
+plan = prepare_dense_linear_topk(weight, k=20, max_batch_size=96)  # projection="auto"
+values, ids, _ = plan.run(hidden)            # FP32 [96, 20] descending, int64 [96, 20]
+print(plan.projection)                       # "deep_gemm" or "torch"
+```
+
+The projection writes all `V` logits in BF16. `projection="deep_gemm"` calls DeepGEMM's
+`bf16_gemm_nt` and needs the `deep_gemm` package; `projection="torch"` runs the cuBLAS GEMM of
+`F.linear`; `"auto"` takes DeepGEMM when it is installed. `plan.projection` names the one in use.
+
+The top-k does not select over the whole vocabulary. One kernel takes the largest score of each
+group of 16 consecutive tokens, `flashinfer.top_k` picks the best groups with ties going to the
+smaller group index, and a second kernel sorts the tokens of the picked groups. As many groups
+are picked as `k` rounded up to a power of two, so no top-k token can be in a group that was left
+out.
+
+`plan.run(hidden, penalty=None)` takes a penalty of either sign and always processes
+`max_batch_size` rows. Its result equals the plain path on the same logits (the projection, then
+a stable sort) in scores, token ids and order, with ties by ascending token id; a score of `-0.0`
+is returned as `0.0`. With `projection="torch"` the tests check this against `F.linear`. Scores
+must not be NaN. `fell_back` is always false. The call can be captured in a CUDA graph;
+`flashinfer.top_k` allocates its two small outputs per call.
+
 ## Memory
 
 The plan keeps the INT8 codes and two FP32 numbers per token next to the caller's BF16 weight:
@@ -117,19 +153,41 @@ the same dimensions (`plan.workspace_bytes`, 197 MB at 96 rows for that vocabula
 | --- | --- |
 | `api.py` | `LinearTopKPlan`, the buffers and the launch order |
 | `bank.py` | INT8 quantization, the per-row error bound, CPU references of the interval arithmetic |
-| `kernels.py` | Triton kernels: hidden norms, intervals, cutoff, row lists, rescoring, top-k |
+| `kernels.py` | Triton kernels: hidden norms, intervals, cutoff, row lists, rescoring, top-k, and the two grouped top-k kernels |
+| `dense.py` | `DenseLinearTopKPlan`: projection, grouped top-k |
 | `screen.py` | compilation and launch of the INT8 x BF16 screen GEMM |
 | `screen_sm100.py` | the CuTe DSL mixed-input GEMM kernel from the CUTLASS examples (BSD-3-Clause) |
 
-The public function is `flashinfer/gemm/linear_topk.py`. It validates its arguments and imports
-this package inside the function.
+The public functions are in `flashinfer/gemm/linear_topk.py`. They validate their arguments and
+import this package inside the function.
 
-## Benchmark
+## Measurements
 
-`benchmarks/experimental/bench_linear_topk.py` times the selective route, the full route and a
-dense head (BF16 `F.linear` plus `flashinfer.top_k`) in CUDA graphs, in alternating order. Its
-inputs are the output embedding and decode-step hidden states of a Hugging Face checkpoint, a
-saved copy of them, or random tensors.
+`benchmarks/experimental/bench_linear_topk.py` times the heads in CUDA graphs, in rounds that
+start from a different head each time. Its inputs are the output embedding and decode-step hidden
+states of a Hugging Face checkpoint, a saved copy of them, or random tensors.
+
+One B200, Qwen3.5-9B output embedding (`V = 248,320`, `D = 4,096`), 96 rows, `k = 20`, no
+penalty. The hidden states are four decode steps of 96 requests that the benchmark generated
+from the checkpoint. A sample is the GPU time of one call measured with CUPTI, from the start of
+its first kernel to the end of its last, with the L2 cache flushed before the call. Each row
+has 480 samples: 4 batches, 6 rounds, 20 samples.
+
+| Head | Median (us) | Min (us) | Max (us) |
+| --- | ---: | ---: | ---: |
+| BF16 `F.linear`, then `flashinfer.top_k(sorted=True, deterministic=True)` | 448.0 | 441.6 | 455.4 |
+| BF16 `F.linear`, then `flashinfer.top_k` with default arguments (unordered result) | 424.4 | 418.6 | 431.7 |
+| Dense head, `projection="torch"` | 383.2 | 377.5 | 393.2 |
+| Selective head | 315.5 | 311.1 | 320.2 |
+| Selective plan, `route="full"` | 1567.4 | 1561.5 | 2087.2 |
+
+The dense head with `projection="deep_gemm"` was not timed: DeepGEMM was not installed in the
+environment of this run.
+
+On these inputs the selective head rescored 5,016 to 8,390 (group, token) pairs per call out of
+744,960 (3 groups of 32 rows, 248,320 tokens), in one round of rescoring programs, and never set
+`fell_back`. Its output was equal to `route="full"` in bits, and all 7,680 scores and ids of the
+selective head and of the dense head were equal to `F.linear` followed by a stable sort.
 
 ## Ownership and graduation
 

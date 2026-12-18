@@ -36,6 +36,9 @@ routes compute a score with the same tile shape and accumulation order.
 Error bits written to ``ERR``: 1 a row list is longer than its capacity,
 2 the live count is outside [1, M], 4 a live row has fewer than k finite
 scores at or above its cutoff, 8 a penalty is positive.
+
+The dense head (``dense.py``) uses ``group_maxima`` and ``expand_groups`` on
+the logits of a dense projection.
 """
 
 import triton
@@ -48,6 +51,8 @@ SELECT_ROWS = 256  # vocabulary rows per program of select_tiles
 DEPTH_TILE = 128  # hidden-size chunk of one rescoring MMA
 SURVIVOR_CAPACITY = 512  # scores sorted in one pass by select_topk
 SCAN_BLOCK = 1024  # scores read per step by select_topk
+GROUP_WIDTH = 16  # consecutive tokens per group of the dense head
+GROUP_BLOCK = 128  # groups per program of group_maxima
 
 ERR_CAPACITY = 1
 ERR_LIVE = 2
@@ -392,3 +397,72 @@ def select_topk(
     short = is_live & (tl.sum(usable.to(tl.int32), 0) < K)
     if short:
         tl.atomic_or(ERR, 4)
+
+
+@triton.jit
+def group_maxima(
+    Y,
+    PEN,
+    PSTRIDE,
+    OUT,
+    V,
+    G,
+    W: tl.constexpr,
+    BLOCK: tl.constexpr,
+    HAS_PEN: tl.constexpr,
+):
+    """OUT[row, g] = largest score among the W consecutive tokens of group g.
+
+    Y holds BF16 logits [rows, V]; the score of a token is its logit plus its
+    penalty. -0.0 is stored as 0.0 because the selection that follows compares
+    bit patterns.
+    """
+    row = tl.program_id(0)
+    group = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    col = group[:, None] * W + tl.arange(0, W)[None, :]
+    inside = col < V
+    z = tl.load(Y + row.to(tl.int64) * V + col, inside, 0.0).to(tl.float32)
+    if HAS_PEN:
+        z += tl.load(PEN + row.to(tl.int64) * PSTRIDE + col, inside, 0.0)
+    z = tl.where(z == 0.0, 0.0, z)
+    z = tl.where(inside, z, -float("inf"))
+    tl.store(OUT + row * G + group, tl.max(z, axis=1), group < G)
+
+
+@triton.jit
+def expand_groups(
+    Y,
+    PEN,
+    PSTRIDE,
+    GROUPS,
+    VALS,
+    IDS,
+    V,
+    G,
+    K: tl.constexpr,
+    KS: tl.constexpr,
+    W: tl.constexpr,
+    HAS_PEN: tl.constexpr,
+):
+    """Ordered top K of the W * KS tokens in the KS groups listed for a row:
+    score descending, then token id ascending. A score of -0.0 is returned as
+    0.0."""
+    MINK: tl.constexpr = -9223372036854775807
+    row = tl.program_id(0)
+    slot = tl.arange(0, W * KS)
+    group = tl.load(GROUPS + row * KS + slot // W).to(tl.int32)
+    group = tl.minimum(tl.maximum(group, 0), G - 1)
+    col = group * W + slot % W
+    inside = col < V
+    z = tl.load(Y + row.to(tl.int64) * V + col, inside, 0.0).to(tl.float32)
+    if HAS_PEN:
+        z += tl.load(PEN + row.to(tl.int64) * PSTRIDE + col, inside, 0.0)
+    z = tl.where(z == 0.0, 0.0, z)
+    keys = tl.where(inside, _key(z, col), MINK)
+    top = _head(tl.sort(keys, descending=True), W * KS, KS)
+    j = tl.arange(0, KS)
+    hi32 = (top >> 32) + 0x80000000
+    bits = tl.where(hi32 >= 0x80000000, hi32 - 0x80000000, 0xFFFFFFFF - hi32)
+    val = bits.to(tl.uint32).to(tl.int32, bitcast=True).to(tl.float32, bitcast=True)
+    tl.store(VALS + row * K + j, val, j < K)
+    tl.store(IDS + row * K + j, 0xFFFFFFFF - (top & 0xFFFFFFFF), j < K)

@@ -22,8 +22,8 @@ import torch
 
 from ..api_logging import flashinfer_experimental_api
 
-# Thin experimental entry point. The kernels, their compilation and the plan
-# object live in flashinfer.experimental.linear_topk.
+# Thin experimental entry points. The kernels, their compilation and the plan
+# objects live in flashinfer.experimental.linear_topk.
 
 _MAX_K = 64
 _MAX_BATCH_SIZE = 128
@@ -69,6 +69,56 @@ def prepare_linear_topk(
         returns ``(values, ids, fell_back)``; see
         ``flashinfer/experimental/linear_topk/README.md``.
     """
+    _check_arguments(weight, k, max_batch_size)
+    from ..experimental.linear_topk import LinearTopKPlan
+
+    return LinearTopKPlan(weight, k, max_batch_size, max_candidates)
+
+
+@flashinfer_experimental_api(feature="linear top-k (dense vocabulary head)")
+def prepare_dense_linear_topk(
+    weight: torch.Tensor,
+    k: int,
+    max_batch_size: int,
+    *,
+    projection: str = "auto",
+) -> Any:
+    r"""Prepare a vocabulary head that scores every token and returns the top k.
+
+    The returned plan runs a full BF16 projection ``hidden @ weight.T`` and then
+    a grouped top-k: the largest score of each group of 16 consecutive tokens,
+    the best groups by ``flashinfer.top_k``, and a sort of the tokens in those
+    groups. Its output has the layout of :func:`prepare_linear_topk`, so it can
+    stand in for that head.
+
+    Parameters
+    ----------
+    weight : torch.Tensor
+        Output embedding ``[V, D]``, BF16, contiguous, on an SM100 GPU. ``V`` is
+        at least 16 times ``k`` rounded up to a power of two.
+    k : int
+        Number of scores per row, fixed for the plan, ``1 <= k <= 64``.
+    max_batch_size : int
+        Rows of every hidden-state batch passed to ``run``, at most 128.
+    projection : str
+        ``"deep_gemm"`` for DeepGEMM's ``bf16_gemm_nt`` (needs the ``deep_gemm``
+        package), ``"torch"`` for the cuBLAS GEMM of ``F.linear``, or ``"auto"``
+        for DeepGEMM when it is installed and ``"torch"`` otherwise.
+
+    Returns
+    -------
+    DenseLinearTopKPlan
+        ``plan.run(hidden, penalty=None)`` returns ``(values, ids, fell_back)``
+        with ``fell_back`` always false. ``plan.projection`` names the
+        projection that runs.
+    """
+    _check_arguments(weight, k, max_batch_size)
+    from ..experimental.linear_topk import DenseLinearTopKPlan
+
+    return DenseLinearTopKPlan(weight, k, max_batch_size, projection)
+
+
+def _check_arguments(weight: torch.Tensor, k: int, max_batch_size: int) -> None:
     if not isinstance(weight, torch.Tensor) or weight.dim() != 2:
         raise ValueError("weight must be a 2-D tensor [V, D]")
     if weight.dtype != torch.bfloat16:
@@ -88,6 +138,3 @@ def prepare_linear_topk(
         )
     if not weight.is_cuda:
         raise ValueError("weight must be on a CUDA device")
-    from ..experimental.linear_topk import LinearTopKPlan
-
-    return LinearTopKPlan(weight, k, max_batch_size, max_candidates)

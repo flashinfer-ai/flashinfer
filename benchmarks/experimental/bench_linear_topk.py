@@ -1,19 +1,29 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Time the vocabulary heads around ``flashinfer.gemm.prepare_linear_topk``.
+"""Time the vocabulary heads of ``flashinfer.experimental.linear_topk``.
 
 Every arm starts from one BF16 hidden-state batch on the GPU and ends with the
-ordered top-k scores and token ids of each row:
+top-k scores and token ids of each row:
 
-``selective``   ``plan.run(hidden)``: INT8 screen, then BF16 rescoring of the
-                rows the screen keeps.
-``full route``  ``plan.run(hidden, route="full")``: the same rescoring kernel
-                over every vocabulary row.
-``dense``       BF16 ``F.linear`` followed by ``flashinfer.top_k`` on the logits.
+``linear + top_k``     BF16 ``F.linear``, then ``flashinfer.top_k`` with
+                       ``sorted=True, deterministic=True``.
+``linear + top_k raw`` BF16 ``F.linear``, then ``flashinfer.top_k`` with its
+                       default arguments. The k results are not ordered.
+``linear + grouped``   ``prepare_dense_linear_topk(projection="torch")``: the
+                       same GEMM, then the grouped top-k.
+``deepgemm + grouped`` ``prepare_dense_linear_topk(projection="deep_gemm")``.
+                       Present when ``deep_gemm`` is installed.
+``selective``          ``prepare_linear_topk``: INT8 screen, then BF16 rescoring
+                       of the rows the screen keeps.
+``selective, full``    The selective plan with ``route="full"``: its rescoring
+                       kernel over every vocabulary row.
 
-Each arm is captured in a CUDA graph and timed by ``bench_gpu_time``; a sample is
-the replay time of the graph divided by the number of calls in it. The arms run
-in rounds, and each round starts from a different arm. Compilation, plan
-construction and input capture are outside the timed region.
+Each arm is captured in a CUDA graph and timed by ``bench_gpu_time``. With
+``cupti-python`` installed a sample is the GPU time of one replay, from the start
+of its first kernel to the end of its last, with the L2 cache flushed before
+each replay. Without it a sample is the CUDA-event time of one replay divided by
+the number of calls in the graph, which includes launch gaps and depends on the
+host load. The arms run in rounds, and each round starts from a different arm.
+Compilation, plan construction and input capture are outside the timed region.
 
 Inputs come from one of three places::
 
@@ -32,6 +42,7 @@ Take timings on an otherwise idle GPU.
 """
 
 import argparse
+import importlib.util
 import json
 import statistics
 
@@ -39,7 +50,7 @@ import torch
 import torch.nn.functional as F
 
 import flashinfer
-from flashinfer.gemm import prepare_linear_topk
+from flashinfer.gemm import prepare_dense_linear_topk, prepare_linear_topk
 from flashinfer.testing import bench_gpu_time
 
 TOPICS = (
@@ -127,18 +138,27 @@ def synthetic_inputs(vocab, depth, rows, batches, device):
     return weight, hidden
 
 
-def make_arms(plan, weight, hidden, k):
-    return {
-        "selective": lambda: plan.run(hidden),
-        "full route": lambda: plan.run(hidden, route="full"),
-        "dense": lambda: flashinfer.top_k(
+def make_arms(plan, dense_plans, weight, hidden, k):
+    arms = {
+        "linear + top_k": lambda: flashinfer.top_k(
             F.linear(hidden, weight), k, sorted=True, deterministic=True
         ),
+        "linear + top_k raw": lambda: flashinfer.top_k(F.linear(hidden, weight), k),
+        "linear + grouped": lambda: dense_plans["torch"].run(hidden),
     }
+    if "deep_gemm" in dense_plans:
+        arms["deepgemm + grouped"] = lambda: dense_plans["deep_gemm"].run(hidden)
+    arms["selective"] = lambda: plan.run(hidden)
+    arms["selective, full"] = lambda: plan.run(hidden, route="full")
+    return arms
 
 
-def check_outputs(plan, weight, hidden, k):
-    """Compare the arms on one batch and return the counters of the selective call."""
+def check_outputs(plan, dense_plans, weight, hidden, k):
+    """Compare the heads on one batch and return the counters of the selective call.
+
+    The reference is BF16 ``F.linear`` followed by a stable sort, which orders
+    equal scores by token id.
+    """
     selective = plan.run(hidden)
     values, ids = selective.values.clone(), selective.ids.clone()
     stats = plan.stats()
@@ -148,9 +168,16 @@ def check_outputs(plan, weight, hidden, k):
         and torch.equal(ids, full.ids)
     )
     logits = F.linear(hidden, weight).float()
-    dense_values, dense_ids = torch.sort(logits, dim=1, descending=True, stable=True)
-    stats["scores_differing_from_dense"] = int((values != dense_values[:, :k]).sum())
-    stats["ids_differing_from_dense"] = int((ids != dense_ids[:, :k]).sum())
+    ref_values, ref_ids = torch.sort(logits, dim=1, descending=True, stable=True)
+    ref_values, ref_ids = ref_values[:, :k], ref_ids[:, :k]
+    stats["scores_differing_from_reference"] = int((values != ref_values).sum())
+    stats["ids_differing_from_reference"] = int((ids != ref_ids).sum())
+    for name, dense in dense_plans.items():
+        got = dense.run(hidden)
+        stats[f"{name}_grouped_scores_differing"] = int(
+            (got.values != ref_values).sum()
+        )
+        stats[f"{name}_grouped_ids_differing"] = int((got.ids != ref_ids).sum())
     return stats
 
 
@@ -192,12 +219,20 @@ def main():
         f"k={args.k} batches={batches}"
     )
 
+    use_cupti = importlib.util.find_spec("cupti") is not None
     plan = prepare_linear_topk(weight, args.k, rows)
+    dense_plans = {
+        "torch": prepare_dense_linear_topk(weight, args.k, rows, projection="torch")
+    }
+    if importlib.util.find_spec("deep_gemm") is not None:
+        dense_plans["deep_gemm"] = prepare_dense_linear_topk(
+            weight, args.k, rows, projection="deep_gemm"
+        )
     samples, counters = {}, []
     for index in range(batches):
         batch = hidden[index].contiguous()
-        counters.append(check_outputs(plan, weight, batch, args.k))
-        arms = make_arms(plan, weight, batch, args.k)
+        counters.append(check_outputs(plan, dense_plans, weight, batch, args.k))
+        arms = make_arms(plan, dense_plans, weight, batch, args.k)
         names = list(arms)
         for round_index in range(args.rounds):
             shift = (index + round_index) % len(names)
@@ -206,23 +241,29 @@ def main():
                     arms[name],
                     dry_run_iters=5,
                     repeat_iters=args.iterations,
+                    enable_cupti=use_cupti,
                     use_cuda_graph=True,
                     num_iters_within_graph=args.calls_per_graph,
-                    cold_l2_cache=False,
+                    cold_l2_cache=use_cupti,
                 )
                 samples.setdefault(name, []).extend(times)
         print(f"batch {index}: {counters[-1]}")
 
-    print(f"\n{'arm':<12}{'median us':>12}{'min us':>10}{'max us':>10}{'samples':>9}")
+    print(f"\n{'arm':<20}{'median us':>12}{'min us':>10}{'max us':>10}{'samples':>9}")
     for name, times in samples.items():
         print(
-            f"{name:<12}{statistics.median(times) * 1e3:>12.1f}"
+            f"{name:<20}{statistics.median(times) * 1e3:>12.1f}"
             f"{min(times) * 1e3:>10.1f}{max(times) * 1e3:>10.1f}{len(times):>9}"
         )
+    timer = (
+        "CUPTI, GPU time of one graph replay with a cold L2 cache"
+        if use_cupti
+        else f"CUDA events, one replay of {args.calls_per_graph} calls divided by "
+        f"{args.calls_per_graph}"
+    )
     print(
-        f"one sample = one graph replay of {args.calls_per_graph} calls, divided by "
-        f"{args.calls_per_graph}; {args.rounds} rounds x {args.iterations} samples "
-        f"per batch"
+        f"one sample = {timer}; {args.rounds} rounds x {args.iterations} samples "
+        f"per batch, {batches} batches"
     )
     if args.json:
         with open(args.json, "w") as file:

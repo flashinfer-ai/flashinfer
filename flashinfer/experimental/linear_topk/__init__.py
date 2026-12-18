@@ -13,11 +13,14 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
-Experimental selective vocabulary head for SM100: exact ordered top-k of
-``hidden @ weight.T`` without scoring every token. The public entry point is
-``flashinfer.gemm.prepare_linear_topk``; see README.md in this directory.
+Experimental vocabulary heads for SM100 that return the ordered top-k of
+``hidden @ weight.T``: a selective head that does not score every token
+(``flashinfer.gemm.prepare_linear_topk``) and a dense head with a grouped top-k
+(``flashinfer.gemm.prepare_dense_linear_topk``). See README.md in this
+directory.
 """
 
 from .api import LinearTopKPlan, LinearTopKResult
+from .dense import DenseLinearTopKPlan
 
-__all__ = ["LinearTopKPlan", "LinearTopKResult"]
+__all__ = ["DenseLinearTopKPlan", "LinearTopKPlan", "LinearTopKResult"]
