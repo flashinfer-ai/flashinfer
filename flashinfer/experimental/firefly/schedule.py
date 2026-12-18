@@ -262,16 +262,16 @@ def compact_direct_down(m, n, topk, k, sms, sm_smem):
     """Pack activation scales to remove a short second wave from the down GEMM.
 
     At two stages each CTA saves 2 KiB and five fit per SM instead of four.
-    Leave half of that extra slot per SM as headroom: during the overlap with
-    gate/up, filling the last slots is unreliable. At 4.9-5 CTAs per SM the
-    remaining tail costs about 2%. Only tuned for one token.
+    Up to five per SM, one compact wave matches or beats a regular wave plus
+    a tail at every count measured from 4.6 to 5 per SM (up to 4.4% faster).
+    Only tuned for one token.
     """
     if m != 1 or n // 2 < 1024:
         return False
     ctas = topk * (k // 128)
     regular = sms * (sm_smem // (2 * 22528 + 2048))
     compact = sms * (sm_smem // (2 * 21504 + 2048))
-    return regular < ctas <= (regular + compact) // 2
+    return regular < ctas <= compact
 
 
 def direct_down_stages(m, n, topk, k, sms, sm_smem):

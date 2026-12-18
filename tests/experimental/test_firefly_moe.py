@@ -443,7 +443,9 @@ def test_firefly_skipped_routes_and_expert_parallelism(fused, per_token):
 
 @pytest.mark.parametrize("per_token", PER_TOKEN)
 @pytest.mark.parametrize("fused", [False, True], ids=["unfused", "fused"])
-@pytest.mark.parametrize("hidden,inter", [(512, 1024), (4352, 1024), (2048, 768)])
+@pytest.mark.parametrize(
+    "hidden,inter", [(512, 1024), (4352, 1024), (2048, 768), (8448, 768)]
+)
 def test_firefly_direct_input_routing(fused, per_token, hidden, inter):
     """Rebind inputs for a partial first or second load, with a nonzero
     expert offset and a token without any local routes."""
@@ -470,7 +472,7 @@ def test_firefly_direct_input_routing(fused, per_token, hidden, inter):
         ids[1] = torch.tensor([3, 4, 11, 12], device=ids.device)
         out = layer(_act_pack(q, sf, gs, ids, wts), pack)
         plan = layer.runners[0]._moes[hidden].plan(m, dtype)
-        inline = inter == 1024 or _sm107()
+        inline = hidden <= 8192
         assert plan.sched.direct and plan.mid_unit == (inter == 1024)
         assert plan.desc_of["gu"][0].inline_input == inline
         assert len(plan.launches) == (2 if fused else 3) + int(not inline)
@@ -526,7 +528,7 @@ def test_firefly_cuda_graph_replay(per_token, hidden, inter, top_k, ms):
                 assert plan.sched.direct
             if plan.sched.direct:
                 gu, a, sf_a, _, _ = plan.desc_of["gu"]
-                inline = hidden <= 8192 and (_sm107() or plan.mid_unit)
+                inline = hidden <= 8192
                 assert gu.inline_input == inline
                 assert (a is None) == (sf_a is None) == inline
                 assert len(plan.launches) == (3 if inline else 4)
@@ -567,15 +569,17 @@ def test_firefly_direct_gate_up_stages(sms):
 
 @pytest.mark.parametrize("sms", [148, 152])
 def test_firefly_direct_down_compact_scales(sms):
-    """Spend the fifth slot only on a short tail of a single token."""
+    """Spend the fifth slot when it fits a single token's down in one wave."""
     from flashinfer.experimental.firefly.schedule import compact_direct_down
 
     def compact(top_k, hidden, inter=2048, m=1):
         return compact_direct_down(m, 2 * inter, top_k, hidden, sms, 228 * 1024)
 
+    full = 5 * sms * 128 // 10  # hidden at five CTAs per SM for top_k 10
     assert compact(10, 8192)  # 640 CTAs
     assert not compact(8, 9216)  # 576 CTAs already fit
-    assert not compact(10, 9472)  # 740 CTAs leave too little headroom
+    assert compact(10, full)  # exactly one compact wave
+    assert not compact(10, full + 128)  # a second wave either way
     assert not compact(10, 8192, inter=768)
     assert not compact(10, 8192, m=2)
 
@@ -610,7 +614,7 @@ def test_firefly_direct_shared_memory():
             for fn, _ in plan.launches
             if isinstance(compiled[id(fn)], fm.DirectGemm)
         ]
-        assert gu.inline_input == (hidden <= 8192 and (_sm107() or plan.mid_unit))
+        assert gu.inline_input == (hidden <= 8192)
         assert dn.compact_sf == (top_k == 10)
         if inter == 8192:
             assert gu.stages == 2
