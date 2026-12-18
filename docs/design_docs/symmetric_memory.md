@@ -48,8 +48,9 @@ allocate_mnnvl_handles(comm, dev_id, make_prop)
     if it still failed: raise with every rank's error
 
 choose_mnnvl_handle_type(comm, dev_id)      # one allgather of (host, reason, cluster UUID)
-    one host:   FABRIC if every GPU reports FABRIC support, else POSIX
-    many hosts: FABRIC if every GPU reports FABRIC support and the same
+    one host:   FABRIC if every GPU reports FABRIC support and, when the driver
+                registers IMEX channels, the process can access one; else POSIX
+    many hosts: FABRIC if every GPU passes those checks and reports the same
                 non-zero NVML fabric cluster UUID, else raise with each rank's reason
 
 attempt(handle_type)                        # _create_and_import_handles
