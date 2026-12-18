@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
+
 import pytest
 import torch
 
@@ -48,15 +50,12 @@ pytestmark = [
 ]
 
 
-def _bf16_persistent_reference_check(routing, **overrides):
-    from flashinfer.prims_ts.batched_gemm.batched_gemm_run import reference_check
-
+def _bf16_persistent_kwargs(routing, **overrides):
     kwargs = dict(
         num_experts=4,
         num_tokens=257,
         top_k=2,
         routing=routing,
-        repeat_launches=3,
         tile_n=16,
         tile_k=128,
         mma_n=16,
@@ -85,6 +84,14 @@ def _bf16_persistent_reference_check(routing, **overrides):
         **uniform_pipeline_stage_overrides(4),
     )
     kwargs.update(overrides)
+    return kwargs
+
+
+def _bf16_persistent_reference_check(routing, **overrides):
+    from flashinfer.prims_ts.batched_gemm.batched_gemm_run import reference_check
+
+    kwargs = _bf16_persistent_kwargs(routing, **overrides)
+    kwargs.setdefault("repeat_launches", 3)
     return reference_check(**kwargs)
 
 
@@ -240,3 +247,28 @@ def test_mxfp4_locality_side1_scale_and_quantized_output(
         locality_side_source=int(LocalitySideSource.SMID_PARITY),
         **uniform_pipeline_stage_overrides(6),
     )
+
+
+@pytest.mark.parametrize("use_cuda_graphs", (True, False), ids=("graph", "eager"))
+@pytest.mark.parametrize(
+    "num_persistent_clusters",
+    (1, None),
+    ids=("forced_multiwave", "resident_grid"),
+)
+def test_bf16_locality_benchmark_claims_every_launch(
+    use_cuda_graphs, num_persistent_clusters
+):
+    from flashinfer.prims_ts.batched_gemm.batched_gemm_run import benchmark
+
+    exec_time = benchmark(
+        **_bf16_persistent_kwargs(
+            "uniform",
+            locality_split=int(LocalitySplit.WEIGHTS_OUTPUT),
+            locality_side_source=int(LocalitySideSource.SMID_PARITY),
+            num_persistent_clusters=num_persistent_clusters,
+            warmup_iters=3,
+            bench_iters=5,
+            use_cuda_graphs=use_cuda_graphs,
+        )
+    )
+    assert math.isfinite(exec_time) and exec_time > 0
