@@ -1423,6 +1423,7 @@ def resolve_hopper_mxfp4_knobs(
     from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.mxfp4_optimization import (
         hopper_fp4_shared_default_tactic,
         hopper_mxfp4_fused_default_tactic,
+        select_mxfp4_density_default_tactic,
     )
 
     default = hopper_mxfp4_fused_default_tactic(
@@ -1444,6 +1445,18 @@ def resolve_hopper_mxfp4_knobs(
             routing_profile=routing_profile,
             num_topk=num_topk,
             fc2_act_scale_k=fc2_act_scale_k,
+        )
+    if default is None:
+        default = select_mxfp4_density_default_tactic(
+            num_max_tokens,
+            hidden=hidden,
+            intermediate=intermediate,
+            num_experts=num_total_experts,
+            world_size=world_size,
+            num_topk=num_topk,
+            routing_profile=routing_profile,
+            fc2_act_scale_k=fc2_act_scale_k,
+            fc1_activation=fc1_activation,
         )
     if default is not None:
         if fc1_activation == "relu2" and default.get("fc1_ready_mode") == "k256":

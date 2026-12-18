@@ -893,6 +893,92 @@ def hopper_fp4_shared_default_tactic(
     return dict(tactic)
 
 
+def select_mxfp4_density_default_tactic(
+    max_tokens: int,
+    *,
+    hidden: int,
+    intermediate: int,
+    num_experts: int,
+    world_size: int,
+    num_topk: int,
+    routing_profile: str = MXFP4_BLOCK_PERMUTATION_ROUTING_PROFILE,
+    fc2_act_scale_k: int = 128,
+    fc1_activation: str = "swiglu",
+) -> dict[str, Any] | None:
+    """Analytical density-based MXFP4 decode default for untabled multi-rank shapes."""
+    from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.mxfp4_tuner import (
+        is_hopper_mxfp4_tactic_h_block_compatible,
+        is_hopper_mxfp4_tactic_shape_compatible,
+    )
+
+    if (
+        type(max_tokens) is not int
+        or max_tokens <= 0
+        or type(num_topk) is not int
+        or num_topk <= 0
+        or type(hidden) is not int
+        or hidden <= 0
+        or type(intermediate) is not int
+        or intermediate <= 0
+        or type(num_experts) is not int
+        or num_experts <= 0
+        or type(world_size) is not int
+        or world_size <= 1
+        or num_experts % world_size != 0
+        or (fc1_activation == "relu2" and fc2_act_scale_k != 128)
+        or normalize_hopper_mxfp4_routing_profile(routing_profile)
+        != MXFP4_BLOCK_PERMUTATION_ROUTING_PROFILE
+    ):
+        return None
+    e_local = num_experts // world_size
+    mu = (max_tokens * num_topk) / float(e_local)
+    tile_k = 256 if (hidden % 256 == 0 and intermediate % 256 == 0) else 128
+    if mu <= 4.0:
+        tactic = _decode(
+            (256, 8, tile_k),
+            active_dispatch_warps=1,
+            solo_dispatch_preamble=(max_tokens <= 64),
+            early_cta_exit=(max_tokens <= 128),
+            skip_empty_epilogue=True,
+        )
+    elif mu <= 8.0:
+        tactic = _decode(
+            (256, 16, tile_k),
+            active_dispatch_warps=1,
+            solo_dispatch_preamble=(max_tokens <= 64),
+            early_cta_exit=(max_tokens <= 128),
+            skip_empty_epilogue=True,
+        )
+    elif mu <= 40.0:
+        tactic = _decode(
+            (256, 32, tile_k),
+            active_dispatch_warps=1 if tile_k == 256 else 2,
+            compact=(tile_k == 256),
+            solo_dispatch_preamble=(max_tokens <= 64),
+            early_cta_exit=(max_tokens <= 128),
+            skip_empty_epilogue=True,
+        )
+    else:
+        return None
+    if not is_hopper_mxfp4_tactic_shape_compatible(
+        tactic, hidden=hidden, intermediate=intermediate
+    ) or not is_hopper_mxfp4_tactic_h_block_compatible(
+        tactic, fc2_act_scale_k=fc2_act_scale_k, fc1_activation=fc1_activation
+    ):
+        return None
+    try:
+        resolve_mxfp4_tactic_optimizations(
+            tactic,
+            hidden=hidden,
+            intermediate=intermediate,
+            num_experts=num_experts,
+            world_size=world_size,
+        )
+    except ValueError:
+        return None
+    return tactic
+
+
 def mxfp4_fused_default_provenance(routing_profile: str) -> dict[str, Any] | None:
     """Bind the per-bucket defaults that join the candidates into the cache."""
     tables = _FUSED_DEFAULTS.get(
