@@ -9,7 +9,8 @@ unit stride. The last two tests cover operand sets the launch refuses.
 
 from __future__ import annotations
 
-import threading
+import subprocess
+import sys
 
 import pytest
 import torch
@@ -42,45 +43,52 @@ def _reducer_modules():
     return cuda, cute, from_dlpack, TopkReduce, CombineFormat
 
 
+# Runs in a child process: a reducer that waits on a counter outside the view
+# never returns from its launch, and only ending the process stops it.
+_READY_WAIT_CHILD = """
+import cuda.bindings.driver as cuda
+import cutlass.cute as cute
+import torch
+from cutlass.cute.runtime import from_dlpack
+
+from flashinfer.moe_ep.kernels.cutedsl_megamoe.sources.helpers.topk_reduce import TopkReduce
+from flashinfer.moe_ep.kernels.cutedsl_megamoe.sources.quant_def import CombineFormat
+
+hidden, tokens, topk = {hidden}, {tokens}, {topk}
+terms = torch.ones((tokens, topk, hidden), device="cuda", dtype=torch.bfloat16)
+output = torch.zeros((tokens, hidden), device="cuda", dtype=torch.bfloat16)
+# The two rank counters are elements 0 and 2. Element 1 lies outside the view
+# and stays below the target.
+backing = torch.tensor([5, 0, 5], device="cuda", dtype=torch.int32)
+target = torch.tensor([5], device="cuda", dtype=torch.int32)
+reducer = TopkReduce(hidden, topk, CombineFormat.parse("bf16"))
+kwargs = dict(
+    combine_quant=from_dlpack(terms, assumed_align=16),
+    combine_sf=None,
+    reduced_output=from_dlpack(output, assumed_align=16),
+    topk_score=None,
+    stream=cuda.CUstream(torch.cuda.current_stream().cuda_stream),
+    ready_flags=from_dlpack(backing[::2], assumed_align=4),
+    ready_target=from_dlpack(target, assumed_align=4),
+)
+cute.compile(reducer, **kwargs)(**kwargs)
+torch.cuda.synchronize()
+assert torch.all(output == topk)
+print("reduced")
+"""
+
+
 def test_ready_wait_polls_the_counters_of_a_strided_view():
-    cuda, cute, from_dlpack, TopkReduce, CombineFormat = _reducer_modules()
-    terms = torch.ones((_TOKENS, _TOPK, _HIDDEN), device="cuda", dtype=torch.bfloat16)
-    output = torch.zeros((_TOKENS, _HIDDEN), device="cuda", dtype=torch.bfloat16)
-    # The two rank counters are elements 0 and 2. Element 1 lies outside the
-    # view and stays below the target.
-    backing = torch.tensor([5, 0, 5], device="cuda", dtype=torch.int32)
-    target = torch.tensor([5], device="cuda", dtype=torch.int32)
-    reducer = TopkReduce(_HIDDEN, _TOPK, CombineFormat.parse("bf16"))
-    kwargs = dict(
-        combine_quant=from_dlpack(terms, assumed_align=16),
-        combine_sf=None,
-        reduced_output=from_dlpack(output, assumed_align=16),
-        topk_score=None,
-        stream=cuda.CUstream(torch.cuda.current_stream().cuda_stream),
-        ready_flags=from_dlpack(backing[::2], assumed_align=4),
-        ready_target=from_dlpack(target, assumed_align=4),
-    )
-    executable = cute.compile(reducer, **kwargs)
-    released = threading.Event()
-
-    def release() -> None:
-        # A reducer that waits on element 1 would never return. This write ends
-        # such a wait, so a failure ends the test.
-        released.set()
-        with torch.cuda.stream(torch.cuda.Stream()):
-            backing[1:2].copy_(torch.tensor([5], dtype=torch.int32))
-
-    timer = threading.Timer(10.0, release)
-    timer.start()
+    _reducer_modules()
+    script = _READY_WAIT_CHILD.format(hidden=_HIDDEN, tokens=_TOKENS, topk=_TOPK)
     try:
-        executable(**kwargs)
-        torch.cuda.synchronize()
-        waited_on_backing = released.is_set()
-    finally:
-        timer.cancel()
-        timer.join()
-    assert not waited_on_backing, "the reducer waited on a counter outside the view"
-    assert torch.all(output == _TOPK)
+        child = subprocess.run(
+            [sys.executable, "-c", script], capture_output=True, text=True, timeout=240
+        )
+    except subprocess.TimeoutExpired:
+        pytest.fail("the reducer waited on a counter outside the view")
+    assert child.returncode == 0, child.stderr[-2000:]
+    assert "reduced" in child.stdout
 
 
 @pytest.mark.parametrize("weight_dtype", (torch.bfloat16, torch.float32))
