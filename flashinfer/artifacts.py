@@ -253,7 +253,14 @@ def _get_host_cpu_arch() -> str:
     return "x86_64"
 
 
-def get_subdir_file_list() -> Generator[tuple[str, str], None, None]:
+def get_subdir_file_list(
+    include_shared_objects: bool = True,
+) -> Generator[tuple[str, str], None, None]:
+    """List (path, sha256) for every artifact to prefetch.
+
+    ``include_shared_objects`` adds the cute-dsl FMHA ``.so`` kernels for the
+    host CPU arch. The OS-independent flashinfer-cubin wheel leaves them out.
+    """
     cpu_arch = _get_host_cpu_arch()
 
     cubin_dirs = [
@@ -284,12 +291,13 @@ def get_subdir_file_list() -> Generator[tuple[str, str], None, None]:
     # Enumerate from the checksum manifests rather than artifactory's HTML
     # directory index: the FMHA index is a ~13 MB page that is slow to serve
     # and was the most frequent CI download failure. The manifests list the
-    # same .cubin/.h files and are already fetched above.
+    # same files and are already fetched above.
+    suffixes = (".cubin", ".h", ".so") if include_shared_objects else (".cubin", ".h")
     for cubin_dir in cubin_dirs:
         checksum_path = safe_urljoin(cubin_dir, "checksums.txt")
         yield (checksum_path, CheckSumHash.map_checksums[checksum_path])
         for full_path, sha256 in manifests[cubin_dir].items():
-            if full_path.endswith((".cubin", ".h")) and full_path not in meta_headers:
+            if full_path.endswith(suffixes) and full_path not in meta_headers:
                 yield (full_path, sha256)
 
 
@@ -305,10 +313,10 @@ _RETRY_BACKOFF_BASE_SECONDS = 5.0
 _RETRY_BACKOFF_CAP_SECONDS = 150.0
 
 
-def download_artifacts() -> None:
+def download_artifacts(include_shared_objects: bool = True) -> None:
     from tqdm.contrib.logging import tqdm_logging_redirect
 
-    cubin_files = list[tuple[str, str]](get_subdir_file_list())
+    cubin_files = list[tuple[str, str]](get_subdir_file_list(include_shared_objects))
     num_threads = int(os.environ.get("FLASHINFER_CUBIN_DOWNLOAD_THREADS", "4"))
 
     retry_window_env = os.environ.get("FLASHINFER_CUBIN_RETRY_WINDOW_SECONDS", "0")
