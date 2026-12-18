@@ -1111,6 +1111,22 @@ def _amax8_bf16(
 # chunks. A warp owns 8 consecutive rows of one 32-row group of a 128-row tile; the 4 warps of a CTA together fill the 28 chunks of 128 B that
 # the 128x4 swizzle puts at (tile, row%32 in [8m, 8m+8)), so L2 sees full sectors (partial-sector SF byte stores cost ~15 us at 16k rows).
 _SSTRIDE = 144  # smem bytes per 128-byte SF chunk (padded so the 28 chunks of a unit hit distinct banks)
+_UNIT_MODE_STAGES = 2
+
+
+def _unit_mode_smem_bytes(k: int, itemsize: int = 2) -> int:
+    """Upper bound of the unit-mode CTA's shared memory for row width ``k``: the 4-warp row
+    ring, its barriers, the 128x4 scale-factor staging, the reduction scalar and alignment."""
+    ncg = (((k // NVFP4_SF_VEC_SIZE) + 3) // 4 * 4) // 4
+    ring = 4 * _UNIT_MODE_STAGES * k * itemsize
+    return ring + 4 * _UNIT_MODE_STAGES * 8 + 2 * ncg * _SSTRIDE + 4 + 3 * 128
+
+
+def _unit_mode_fits(k: int, device: torch.device) -> bool:
+    """Whether the unit-mode CTA fits in the device's opt-in per-block shared memory
+    (1 KiB is reserved by the driver)."""
+    smem = torch.cuda.get_device_properties(device).shared_memory_per_block_optin
+    return _unit_mode_smem_bytes(k) <= smem - 1024
 
 
 @dsl_user_op
@@ -1451,6 +1467,9 @@ class NVFP4QuantizePerTokenKernel:
             total = my_n * Int32(8)
             for st0 in cutlass.range_constexpr(ST):
                 r0 = self._unit_row(Int32(st0), bidx, gdim, wid)
+                lim0 = Int32(0)
+                if Int32(st0) < total:
+                    lim0 = mRowLimits[r0 // Int32(128)]
                 self._bulk_issue(
                     mInput,
                     sData,
@@ -1459,7 +1478,7 @@ class NVFP4QuantizePerTokenKernel:
                     Int32(st0),
                     r0,
                     M,
-                    mRowLimits[r0 // Int32(128)],
+                    lim0,
                     lane_in_row,
                     Int32(st0) < total,
                 )
@@ -4114,9 +4133,21 @@ def _nvfp4_quantize_per_token_cute_dsl(
     threads, threads_per_row = _per_token_cta_config(
         k, rows_for_cta, strict_4over6=strict_4over6
     )
+    if sf_unit and not (
+        input.dtype == torch.bfloat16
+        and sf_layout == SF_LAYOUT_128x4
+        and group_rows == 128
+        and scale_group_rows == 128
+        and k % 8 == 0
+        and nvfp4_4over6_config is None
+        and not disable_fp4_quant_fast_math
+        and not fold_out_scale
+        and _unit_mode_fits(k, input.device)
+    ):
+        # Same conditions as the kernel's own gate, plus the shared-memory budget.
+        sf_unit = 0
     if sf_unit:
-        # One row per warp, 4 warps per CTA, 4 CTAs per SM (the kernel ignores
-        # sf_unit when the call is not eligible and this is a plain warp-per-row launch).
+        # One row per warp, 4 warps per CTA, 4 CTAs per SM.
         threads, threads_per_row = 4 * WARP_SIZE, WARP_SIZE
     rows_per_cta = threads // threads_per_row
     target_threads_per_sm = _per_token_target_threads_per_sm(

@@ -23,10 +23,6 @@ import pytest
 import torch
 
 from flashinfer.cute_dsl import is_cute_dsl_available
-from flashinfer.quantization.kernels.nvfp4_quantize import (
-    SF_LAYOUT_128x4,
-    _nvfp4_quantize_per_token_cute_dsl,
-)
 
 TILE = 128
 K = 1792  # a routed-MoE intermediate size (112 scale blocks per row)
@@ -61,6 +57,11 @@ def _routed_activation(num_tokens, seed, num_experts=64, top_k=4, k=K):
 
 
 def _quantize(x, limits, valid, sf_unit):
+    from flashinfer.quantization.kernels.nvfp4_quantize import (
+        SF_LAYOUT_128x4,
+        _nvfp4_quantize_per_token_cute_dsl,
+    )
+
     scale = torch.tensor(1.0 / (448 * 6.0), dtype=torch.float32, device="cuda")
     return _nvfp4_quantize_per_token_cute_dsl(
         x,
@@ -97,6 +98,46 @@ def test_unit_mode_ignored_when_not_eligible():
     out = _quantize(x, limits, valid, sf_unit=2)
     rows = torch.arange(x.shape[0], device="cuda")
     live = rows < limits[rows // TILE]
+    torch.testing.assert_close(out[0][live], ref[0][live], rtol=0, atol=0)
+    torch.testing.assert_close(out[1], ref[1], rtol=0, atol=0)
+    torch.testing.assert_close(out[2][live], ref[2][live], rtol=0, atol=0)
+
+
+def test_unit_mode_one_tile_with_idle_ctas():
+    """One 128-row group has one row limit; the launch has more CTAs than the unit
+    mode has work for, and the idle ones must not read past the row limits."""
+    x, limits, valid = _routed_activation(1, 5)
+    x = x[:TILE].contiguous()
+    limits = limits[:1].contiguous()
+    valid = torch.tensor([TILE], dtype=torch.int32, device="cuda")
+    ref = _quantize(x, limits, valid, sf_unit=0)
+    out = _quantize(x, limits, valid, sf_unit=2)
+    live = torch.arange(TILE, device="cuda") < limits[0]
+    torch.testing.assert_close(out[0][live], ref[0][live], rtol=0, atol=0)
+    torch.testing.assert_close(out[1], ref[1], rtol=0, atol=0)
+    torch.testing.assert_close(out[2][live], ref[2][live], rtol=0, atol=0)
+
+
+def test_unit_mode_shared_memory_budget():
+    """The row ring plus scale staging must fit the device: a 1792-wide row does, an
+    18432-wide row (294912 B ring alone) does not and falls back to the default kernel."""
+    from flashinfer.quantization.kernels.nvfp4_quantize import (
+        _unit_mode_fits,
+        _unit_mode_smem_bytes,
+    )
+
+    device = torch.device("cuda")
+    assert _unit_mode_smem_bytes(18432) > 294912 + 82944
+    assert _unit_mode_fits(K, device)
+    assert not _unit_mode_fits(18432, device)
+
+    x, limits, valid = _routed_activation(64, 6, k=18432)
+    ref = _quantize(x, limits, valid, sf_unit=0)
+    out = _quantize(x, limits, valid, sf_unit=2)
+    live = (
+        torch.arange(x.shape[0], device="cuda")
+        < limits[torch.arange(x.shape[0], device="cuda") // TILE]
+    )
     torch.testing.assert_close(out[0][live], ref[0][live], rtol=0, atol=0)
     torch.testing.assert_close(out[1], ref[1], rtol=0, atol=0)
     torch.testing.assert_close(out[2][live], ref[2][live], rtol=0, atol=0)
