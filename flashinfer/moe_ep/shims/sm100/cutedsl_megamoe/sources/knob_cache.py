@@ -19,7 +19,6 @@ from pathlib import Path
 from typing import Any
 
 from flashinfer.moe_ep.core.tuning import select_token_entries, token_bucket_sort_key
-from flashinfer.moe_ep.shims.cutedsl_internal_wiring import snapshot_revision
 from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources.tuning import (
     knob_keys,
     is_valid_sm100_knobs,
@@ -79,10 +78,6 @@ def _key(config, device: str | None = None) -> dict:
         spec.pop("shared_expert", None)
     if spec.get("provider") == "cutedsl_megamoe":
         spec.pop("provider")
-    elif spec.get("provider") == "cutedsl_internal":
-        # The snapshot is refreshed without a manual revision bump; records
-        # made with older kernels must stop matching.
-        spec["provider_revision"] = snapshot_revision()
     if getattr(config, "batch_invariant", False):
         from flashinfer.moe_ep.backends.mega.kernel.sm100.common.block_scaled_batch_invariant import (
             block_scaled_batch_invariant_version,

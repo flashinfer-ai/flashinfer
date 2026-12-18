@@ -10,8 +10,8 @@ The static tests use only the standard library. They load the wiring module by
 file path and read the snapshot and the shims with ``ast``. The copy job runs
 this file by path (``python tests/cpu/moe_ep/test_cutedsl_internal_wiring.py``)
 with an interpreter that may have neither pytest nor PyTorch and reads the
-``WIRING-RESULT`` line it prints. The registry and tuning-revision tests import
-FlashInfer and are skipped where PyTorch is missing.
+``WIRING-RESULT`` line it prints. The registry test imports FlashInfer and is
+skipped where PyTorch is missing.
 """
 
 import ast
@@ -478,29 +478,6 @@ def test_registration_files_cover_every_row():
     _report(problems)
 
 
-def test_snapshot_digest_follows_the_files(tmp_path):
-    def tree(name, files):
-        root = tmp_path / name
-        for relative, text in files.items():
-            (root / relative).parent.mkdir(parents=True, exist_ok=True)
-            (root / relative).write_text(text)
-        return root
-
-    files = {"__init__.py": "_exports = {}\n", "sources/kernel.py": "VALUE = 1\n"}
-    base = wiring.snapshot_digest(tree("base", files))
-    assert base == wiring.snapshot_digest(tree("same", {**files, "notes.txt": "x"}))
-    changed = {**files, "sources/kernel.py": "VALUE = 2\n"}
-    moved = {"__init__.py": files["__init__.py"], "sources/moved.py": "VALUE = 1\n"}
-    others = {
-        wiring.snapshot_digest(tree(name, content))
-        for name, content in (("changed", changed), ("moved", moved))
-    }
-    assert len(others) == 2 and base not in others
-    revision = wiring.snapshot_revision()
-    assert revision == wiring.snapshot_digest()[:16]
-    assert len(revision) == 16 and int(revision, 16) >= 0
-
-
 def test_registry_matches_the_table():
     _needs_torch()
     from flashinfer import moe_ep  # noqa: F401  (registers every backend)
@@ -539,18 +516,6 @@ def test_registry_matches_the_table():
             assert kernel.name in config_names, (
                 f"{REGISTRATIONS['sm107']} has no config class for {kernel.name!r}"
             )
-
-
-def test_tuning_revisions_carry_the_snapshot_digest():
-    _needs_torch()
-    from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import knob_cache
-
-    revision = wiring.snapshot_revision()
-    assert knob_cache.backend_revision("cutedsl_internal") == (
-        f"sm107-cutedsl-internal-v1-{revision}"
-    )
-    assert knob_cache.backend_revision("cutedsl_megamoe") == knob_cache.BACKEND_REVISION
-    assert revision not in knob_cache.BACKEND_REVISION
 
 
 def test_runner_records_a_skip_raised_by_pytest():

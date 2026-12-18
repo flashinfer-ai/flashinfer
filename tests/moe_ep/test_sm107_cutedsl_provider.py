@@ -65,9 +65,9 @@ def test_rubin_descriptors_and_cache_provider(name, variant, monkeypatch):
     workspace._peer_offsets = (0, 1)
     assert ".cutedsl_internal." in type(workspace._peer_mapper()).__module__
 
-    revision = knob_cache.backend_revision("cutedsl_internal")
-    assert revision.endswith("-" + wiring.snapshot_revision())
-    assert revision != knob_cache.backend_revision("cutedsl_megamoe")
+    assert knob_cache.backend_revision("cutedsl_internal") != (
+        knob_cache.backend_revision("cutedsl_megamoe")
+    )
 
 
 @pytest.mark.parametrize("name", _KERNELS)

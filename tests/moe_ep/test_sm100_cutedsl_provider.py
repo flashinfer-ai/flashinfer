@@ -8,7 +8,6 @@ import torch
 from flashinfer import moe_ep
 from flashinfer.moe_ep.core.kernel.registry import create_mega_kernel
 from flashinfer.moe_ep.core.validation.common import MoEEpConfigError
-from flashinfer.moe_ep.shims.cutedsl_internal_wiring import snapshot_revision
 from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe import sources as native
 from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources import (
     block_scaled,
@@ -118,11 +117,7 @@ def test_blackwell_descriptors_and_cache_provider(
     assert "provider" not in default_key["problem"]
     assert internal_key == {
         **default_key,
-        "problem": {
-            **default_key["problem"],
-            "provider": "cutedsl_internal",
-            "provider_revision": snapshot_revision(),
-        },
+        "problem": {**default_key["problem"], "provider": "cutedsl_internal"},
     }
 
 
@@ -253,8 +248,6 @@ def test_outer_selection_admits_both_blackwell_providers(monkeypatch):
         assert layer.rejected_candidates == {}
         assert set(layer._prototypes) == {0, 1}
         revisions = layer._mega_revisions[0]
-        assert revisions["1"]["revision"] == (
-            revisions["0"]["revision"] + "-internal-" + snapshot_revision()
-        )
+        assert revisions["1"]["revision"] == revisions["0"]["revision"] + "-internal"
     finally:
         layer.destroy()

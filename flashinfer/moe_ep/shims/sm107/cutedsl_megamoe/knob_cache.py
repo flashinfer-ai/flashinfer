@@ -27,7 +27,6 @@ import warnings
 from typing import Any, Dict, List, Optional, Tuple
 
 from flashinfer.moe_ep._compat import deprecated_aliases
-from flashinfer.moe_ep.shims.cutedsl_internal_wiring import snapshot_revision
 from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.shared_expert import (
     Sm107SharedExpertConfig,
 )
@@ -38,11 +37,11 @@ _INTERNAL_BACKEND_REVISION = "sm107-cutedsl-internal-v1"
 
 
 def backend_revision(provider: str) -> str:
-    if provider == "cutedsl_internal":
-        # The snapshot is refreshed without a manual bump, so its content
-        # digest is part of the revision.
-        return f"{_INTERNAL_BACKEND_REVISION}-{snapshot_revision()}"
-    return BACKEND_REVISION
+    return (
+        _INTERNAL_BACKEND_REVISION
+        if provider == "cutedsl_internal"
+        else BACKEND_REVISION
+    )
 
 
 _KEY_FIELDS = (
