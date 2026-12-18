@@ -7135,6 +7135,37 @@ class BatchPrefillWithPagedKVCacheWrapper:
         self._rope_theta = rope_theta
         return self.run(q, paged_kv_cache, k_scale=k_scale, v_scale=v_scale)
 
+    def _run_cudnn_plan_on_trtllm_gen(
+        self, q, k_cache, v_cache, out, sinks, sm_scale, window_left, enable_pdl
+    ):
+        """Run a cuDNN plan that trtllm-gen also serves on trtllm-gen; ``sinks`` may be None."""
+        out, sinks, out_dst = _trtllm_gen_compact_io(out, sinks)
+        result = trtllm_batch_context_with_kv_cache(
+            q,
+            (k_cache, _trtllm_gen_paged_v(k_cache, v_cache)),
+            self._float_workspace_buffer,
+            _trtllm_gen_block_table(self._block_tables, cuda_graph=False),
+            self._kv_lens_buffer[: self._batch_size],
+            self._max_q_len,
+            self._max_kv_len,
+            sm_scale,
+            1.0,
+            self._batch_size,
+            self._qo_indptr_buf,
+            self._trtllm_gen_kv_indptr,
+            window_left=window_left,
+            out=out,
+            kv_layout="HND",
+            enable_pdl=enable_pdl,
+            sinks=sinks,
+            causal=self._causal,
+            multi_ctas_kv_counter_buffer=self._trtllm_gen_multi_ctas_kv_counter_buffer,
+        )
+        if out_dst is not None:
+            out_dst.copy_(result)
+            return out_dst
+        return result
+
     @overload
     def run(
         self,
@@ -7813,26 +7844,8 @@ class BatchPrefillWithPagedKVCacheWrapper:
         ):
             # cuDNN's sink path loses to trtllm-gen on the short chunks auto gives
             # cuDNN (gpt-oss D64 over 16K-32K caches: 1.4-2.6x).
-            return trtllm_batch_context_with_kv_cache(
-                q,
-                (k_cache, _trtllm_gen_paged_v(k_cache, v_cache)),
-                self._float_workspace_buffer,
-                _trtllm_gen_block_table(self._block_tables, cuda_graph=False),
-                self._kv_lens_buffer[: self._batch_size],
-                self._max_q_len,
-                self._max_kv_len,
-                sm_scale,
-                1.0,
-                self._batch_size,
-                self._qo_indptr_buf,
-                self._trtllm_gen_kv_indptr,
-                window_left=window_left,
-                out=out,
-                kv_layout="HND",
-                enable_pdl=enable_pdl,
-                sinks=sinks.contiguous(),
-                causal=self._causal,
-                multi_ctas_kv_counter_buffer=self._trtllm_gen_multi_ctas_kv_counter_buffer,
+            return self._run_cudnn_plan_on_trtllm_gen(
+                q, k_cache, v_cache, out, sinks, sm_scale, window_left, enable_pdl
             )
         if self._backend == "cudnn":
             # The cuDNN graph declares dense output and Stats strides.

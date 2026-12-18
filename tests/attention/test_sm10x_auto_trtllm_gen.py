@@ -911,6 +911,32 @@ def test_prefill_auto_cudnn_sink_fallback_reads_v_with_its_own_strides():
     assert torch.equal(out, ref)
 
 
+@pytest.mark.parametrize("strided_out", [False, True])
+def test_prefill_auto_cudnn_plan_on_trtllm_gen_without_sinks(strided_out):
+    """The trtllm-gen launch of an auto cuDNN plan also runs sink-less calls."""
+    hq, hk, d = 64, 8, 64
+    q_lens, kv_lens = [128] * 2, [16384] * 2
+    kv, indptr, indices, last, table = _pool(kv_lens, hk, d, torch.bfloat16)
+    q = torch.randn(sum(q_lens), hq, d, device="cuda", dtype=torch.bfloat16) * 0.5
+    qo = torch.tensor([0, *torch.tensor(q_lens).cumsum(0).tolist()], dtype=torch.int32)
+    args = (q, kv, qo, indptr, indices, last, table, kv_lens, hq, hk, d)
+    _, ref = _prefill("trtllm-gen", *args)
+    w, _ = _prefill("auto", *args)
+    if w._backend != "cudnn":
+        pytest.skip("this cuDNN install does not serve the paged auto rule")
+    out = None
+    if strided_out:
+        out = torch.zeros(ref.shape[0], hq, 2 * d, device="cuda", dtype=ref.dtype)[
+            ..., :d
+        ]
+    got = w._run_cudnn_plan_on_trtllm_gen(
+        q, kv[:, 0], kv[:, 1], out, None, 1.0 / math.sqrt(d), -1, False
+    )
+    assert torch.equal(got, ref)
+    if strided_out:
+        assert got is out
+
+
 def test_decode_workspace_size_resolves_this_request_after_a_trtllm_gen_plan():
     hq, hk, d = 32, 8, 128
     kv, indptr, indices, last, _ = _pool([700, 3000], hk, d, torch.bfloat16)
