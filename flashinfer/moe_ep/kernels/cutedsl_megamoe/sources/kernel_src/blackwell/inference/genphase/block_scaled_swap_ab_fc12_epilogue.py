@@ -1103,6 +1103,12 @@ class SwapABGatedActEpilogue(KernelComponent):
         # The tanh sigmoid evaluates sigmoid(gate) itself; the SwiGLU alpha scales its argument.
         if self.use_tanh_sigmoid and self.swiglu_alpha is not None:
             raise ValueError("use_tanh_sigmoid excludes the SwiGLU alpha/beta constants.")
+        # The batch-invariant fallback computes SwiGLU without the constants. Only an activation variant
+        # applies them.
+        if self.batch_invariant and self.batch_invariant_activation is None and self.swiglu_alpha is not None:
+            raise ValueError(
+                "batch_invariant with SwiGLU alpha/beta constants requires batch_invariant_activation."
+            )
         # The Blackwell epilogue accepts gate_activation="quick_geglu"; this one has not been
         # ported yet. Refuse rather than silently computing SwiGLU for a quick_geglu descriptor.
         if problem_desc.get("gate_activation") not in (None, "swiglu"):
@@ -1881,12 +1887,12 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
                     if subtile_idx % cutlass.Int32(2) == self.warpgroup_idx:
                         self._whole_subtile(
                             work_tile_info, subtile_idx, tmem_subtile_tensor, alpha_val, norm_const, is_shared, same_kind,
-                            fc1_gate_bias, fc1_up_bias,
+                            fc1_gate_bias=fc1_gate_bias, fc1_up_bias=fc1_up_bias,
                         )
                 else:
                     self._whole_subtile(
                         work_tile_info, subtile_idx, tmem_subtile_tensor, alpha_val, norm_const, is_shared, same_kind,
-                        fc1_gate_bias, fc1_up_bias,
+                        fc1_gate_bias=fc1_gate_bias, fc1_up_bias=fc1_up_bias,
                     )
 
         if cutlass.const_expr(not self.overlapping_accum):

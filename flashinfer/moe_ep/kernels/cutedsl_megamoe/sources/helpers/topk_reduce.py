@@ -622,7 +622,10 @@ class TopkReduce:
         if cutlass.const_expr(self.rms_norm != (rms_weight is not None) or self.rms_norm != (rms_eps is not None)):
             raise ValueError("rms_weight and rms_eps come exactly with a reduce built with rms_norm=True.")
         if cutlass.const_expr(rms_weight is not None):
-            rms_weight = cute.make_tensor(rms_weight.iterator, cute.make_layout((self.hidden,), stride=(1,)))
+            # Keep the caller's stride, so a strided view reads its own elements.
+            rms_weight = cute.make_tensor(
+                rms_weight.iterator, cute.make_layout((self.hidden,), stride=(rms_weight.stride[0],))
+            )
         threads = self.cta_threads
         if cutlass.const_expr(self.persistent):
             if cutlass.const_expr(counters is None or num_tokens_dev is None):
@@ -930,7 +933,9 @@ class TopkReduce:
         if cute.arch.thread_idx()[0] == Int32(0):
             target = cute.arch.load(ready_target.iterator, Int32, sem="relaxed", scope="gpu")
             for rank in cutlass.range_constexpr(cute.size(ready_flags.shape)):
-                while cute.arch.load(ready_flags.iterator + rank, Int32, sem="acquire", scope="sys") < target:
+                # Rank r's counter is element r of the view, which is r strides from its first element.
+                flag = ready_flags.iterator + rank * ready_flags.stride[0]
+                while cute.arch.load(flag, Int32, sem="acquire", scope="sys") < target:
                     nanosleep(64)
         cute.arch.sync_threads()
 

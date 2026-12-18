@@ -568,17 +568,22 @@ class GenphaseDecodeFc12Scheduler(SharedExpertStreamMixin, SchedulerBase):
             if type(value) is not int or not 0 < value < (1 << 31):
                 raise ValueError(f"{name} must be a positive Python int below 2**31, got {value!r}.")
         feature_tile = self.feature_tile
+        mma_tile_m = self.mma_tiler_mnk[0]
         if self.die_aware == "on" and (
             self.intermediate_gateup_size % feature_tile
             or self.hidden_size % feature_tile
             or self.intermediate_gateup_size < 2 * feature_tile
             or self.hidden_size < 2 * feature_tile
+            or (self.intermediate_gateup_size // 2) % mma_tile_m
+            or (self.hidden_size // 2) % mma_tile_m
         ):
-            # each die's half must be whole cluster tiles, so a block never straddles the dies
+            # Each die's half must be whole cluster tiles, so a block never straddles the dies, and whole MMA
+            # tiles, so the two CTAs of a two-CTA MMA stay paired inside one die.
             raise ValueError(
                 f"n_split splits every expert's weight rows across the two dies: intermediate "
                 f"{self.intermediate_gateup_size} and hidden {self.hidden_size} must be multiples of a cluster "
-                f"feature tile ({feature_tile} rows) and at least two cluster feature tiles ({2 * feature_tile} rows)."
+                f"feature tile ({feature_tile} rows) and at least two cluster feature tiles ({2 * feature_tile} rows), "
+                f"and each half must be a multiple of the MMA tile ({mma_tile_m} rows)."
             )
         if self.die_aware == "expert_half" and self.expert_count % 2:
             raise ValueError("die_aware expert_half needs an even local expert count (each die owns an expert half).")

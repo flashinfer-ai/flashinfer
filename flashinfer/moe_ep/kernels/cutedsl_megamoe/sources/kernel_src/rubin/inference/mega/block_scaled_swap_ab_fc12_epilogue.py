@@ -1157,6 +1157,12 @@ class SwapABGatedActEpilogue(KernelComponent):
         # The tanh sigmoid evaluates sigmoid(gate) itself; the SwiGLU alpha scales its argument.
         if self.use_tanh_sigmoid and self.swiglu_alpha is not None:
             raise ValueError("use_tanh_sigmoid excludes the SwiGLU alpha/beta constants.")
+        # The batch-invariant fallback computes SwiGLU without the constants. Only an activation variant
+        # applies them.
+        if self.batch_invariant and self.batch_invariant_activation is None and self.swiglu_alpha is not None:
+            raise ValueError(
+                "batch_invariant with SwiGLU alpha/beta constants requires batch_invariant_activation."
+            )
         # The Blackwell epilogue accepts gate_activation="quick_geglu"; this one has not been
         # ported yet. Refuse rather than silently computing SwiGLU for a quick_geglu descriptor.
         self.nongated_relu2 = problem_desc.get("gate_activation") == "clamped_relu2"

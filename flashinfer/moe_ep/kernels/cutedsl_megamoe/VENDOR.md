@@ -183,6 +183,35 @@ ring, and the reader waits on the rows left unwritten. After a refresh, run
 `tests/moe_ep/test_sm107_shared_expert.py` at four ranks on Rubin: the Rubin
 Standard kernel hung in both with the interleave on before this change.
 
+Six in-tree changes of 2026-12-18 correct options that no FlashInfer shim
+sets. They were made after the export (manifest hashes updated). Preserve them
+across future snapshot refreshes until the source has the same corrections.
+
+- `TopkReduce.__call__` in `sources/helpers/topk_reduce.py` keeps the stride
+  of `rms_weight`. The source rebuilds the view with unit stride, which reads
+  other elements when the caller passes a strided view.
+- `TopkReduce._wait_ready` reads the counter of rank r at r strides of
+  `ready_flags`. The source reads consecutive elements and can wait on an
+  element outside a strided view.
+- The Blackwell GenPhase and Rubin FC12 epilogues refuse `batch_invariant`
+  with `swiglu_alpha` and `swiglu_beta` when `batch_invariant_activation` is
+  absent. The source then computes SwiGLU without the constants.
+- The Blackwell GenPhase FC12 epilogue passes the FC1 bias to
+  `_whole_subtile` by keyword. The source passes it by position, where it
+  takes the place of `preload_acc`.
+- `_validate_ring_workspace` in the Blackwell Standard MegaMoE kernel refuses
+  a ring workspace with a shared expert. The source accepts it and puts shared
+  tiles into the block form of the ring, so a shared FC2 tile waits on the
+  counter of another block.
+- `GenphaseDecodeFc12Scheduler` with `die_aware="on"` requires half of
+  `intermediate_gateup_size` and half of `hidden_size` to be multiples of the
+  MMA tile. The source accepts every multiple of the cluster feature tile, and
+  an odd multiple with a `(2, 1)` cluster splits a two-CTA MMA pair across the
+  dies.
+
+`tests/moe_ep/test_megamoe_topk_reduce_strided_operands.py` runs the first two
+on SM100, SM103 and SM107.
+
 Verify every Python file against the manifest and reject missing or extra
 files. The exporter, provider patches and release patch are maintained with
 the source export records and are not included in this package. Make kernel

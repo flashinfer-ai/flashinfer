@@ -912,6 +912,10 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
         ring_token_blocks = self.requested_ring_token_blocks
         if not ring_token_blocks:
             return
+        if self.shared_expert:
+            # The extension puts every tile into the ring's block form. A shared tile keeps its own N index
+            # and dense rows, so its FC2 would wait on the counter of another block.
+            raise NotImplementedError("The ring workspace does not support a shared expert.")
         if self.schedule_mode != "phase_interleave":
             # grouped runs the FC1 tiles of a whole expert group before its FC2 tiles: every block of the
             # group is live at once, and a single expert can hold every routed token.
