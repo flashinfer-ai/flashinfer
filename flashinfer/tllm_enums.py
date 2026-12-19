@@ -54,7 +54,7 @@ class RoutingInputMode(IntEnum):
     FromLogits = 0
     # Mode 2: Pre-computed routing with packed format
     # - Input: topk_ids contains packed ``(expert_id << 16) | weight`` (high
-    #   16 bits = int16 expert id, low 16 bits = float16/bfloat16 weight, see
+    #   16 bits = int16 expert id, low 16 bits = bfloat16 weight bits, see
     #   PackedScoreIdx in include/flashinfer/trtllm/fused_moe/RoutingKernel.h)
     # - topk_ids: INPUT with packed values
     # - topk_weights: OUTPUT buffer for extracted weights
