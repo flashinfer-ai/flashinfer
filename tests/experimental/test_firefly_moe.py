@@ -2093,6 +2093,88 @@ def test_firefly_down_weight_major_pairs(
     assert torch.equal(outs[True], outs[False])
 
 
+@pytest.mark.skipif(_sm107(), reason="SM100 / SM103 down pairing rules")
+@pytest.mark.parametrize("act", [SwiGLU(), ReLU2()], ids=["swiglu", "relu2"])
+def test_firefly_down_weight_major_pair_tails(act, monkeypatch):
+    """The w256 down GEMM over uneven experts (top_k=8, H=2048, I=1024, groups
+    of eight experts with 0, 1, 127, 0, 128, 129, 255, 256, 257, 382 or 383
+    and 1 rows: empty experts before full ones, single-block experts followed
+    by other experts, one row at the end), with the pair rules forced at two
+    batch sizes of one object: at M=1537 the gate/up as CTA pairs (w256 when
+    gated, token-major for ReLU2) and the down over their 256-row padding; at
+    M=1536 a 1-CTA gate/up and the down over the pair table (rows padded to
+    128). Alternating on one object (the workspace shared) gives the bits of
+    the plans without the w256 down, and the reference. The rule itself keeps
+    the w256 down off with the fused finalize and where 256 does not divide
+    I."""
+    from flashinfer.experimental.firefly import moe as fm, schedule as sched
+
+    top_k, hidden, inter = 8, 2048, 1024
+    head = (0, 1, 127, 0, 128, 129, 255, 256, 257)
+    counts = {1537: head + (383, 1), 1536: head + (382, 1)}
+    num_experts = len(head + (0, 0)) * top_k
+    pair_m = 1537
+    rules = sched.Rules()
+    assert rules.down_w256(pair_m, top_k, inter, num_experts, False)
+    assert not rules.down_w256(pair_m, top_k, inter, num_experts, True)
+    assert not rules.down_w256(pair_m, top_k, inter + 128, num_experts, False)
+
+    g = torch.Generator(device="cuda").manual_seed(0)
+    rows = 2 * inter if act.is_gated else inter
+    w1_bf = (
+        torch.randn((num_experts, rows, hidden), generator=g, device="cuda") * 0.02
+    ).bfloat16()
+    w2_bf = (
+        torch.randn((num_experts, hidden, inter), generator=g, device="cuda") * 0.02
+    ).bfloat16()
+    view = FireflyNvfp4Config.prepare_weights(
+        w1_bf,
+        w2_bf,
+        num_local_experts=num_experts,
+        hidden_size=hidden,
+        intermediate_size=inter,
+        activation=act,
+    )
+    w1, w2 = _dequant_experts(w1_bf), _dequant_experts(w2_bf)
+    groups = torch.arange(num_experts, device="cuda", dtype=torch.int32).view(-1, top_k)
+    inputs = {}
+    for m, c in counts.items():
+        x_deq, q, sf, gs, ids, wts = _inputs(g, m, hidden, num_experts, top_k)
+        ids.copy_(groups.repeat_interleave(torch.tensor(c, device="cuda"), dim=0))
+        inputs[m] = (x_deq, q, sf, gs, ids, wts)
+
+    def build(down):
+        pairs = lambda m: m == pair_m  # noqa: E731
+        monkeypatch.setattr(
+            sched.Rules, "two_cta_gate_up", lambda self, m, *a: pairs(m)
+        )
+        monkeypatch.setattr(
+            sched.Rules,
+            "w256",
+            lambda self, m, *a, gated, **k: (gated and pairs(m), down),
+        )
+        monkeypatch.setattr(fm, "_SIZES", {})  # (the rows' padding changed)
+        return fm.CuteMoE(
+            num_experts, top_k, hidden, inter, max_tokens=pair_m, activation=act
+        )
+
+    base = build(False)
+    want = {}
+    for m, (x_deq, q, sf, gs, ids, wts) in inputs.items():
+        want[m] = base(q, sf, gs, view, topk_ids=ids, topk_weights=wts)
+        ref = _reference(x_deq, ids, wts, w1, w2, act, inter, False)
+        assert _rel_rmse(want[m], ref) < 0.005, f"M={m}"
+    moe = build(True)
+    for m in (pair_m, 1536, pair_m, 1536):
+        _, q, sf, gs, ids, wts = inputs[m]
+        out = moe(q, sf, gs, view, topk_ids=ids, topk_weights=wts)
+        assert torch.equal(out, want[m]), f"M={m}"
+        gate_up, down = _gemms(moe, m, view)
+        assert gate_up.two_cta == (m == pair_m), f"M={m}"
+        assert gate_up.w256 == (act.is_gated and m == pair_m), f"M={m}"
+        assert down.w256 and down.x_rows and down.pair_table == (m != pair_m)
+
+
 @pytest.mark.skipif(
     not torch.cuda.is_available() or not _locality_domains(),
     reason="needs a GPU with two locality domains",
