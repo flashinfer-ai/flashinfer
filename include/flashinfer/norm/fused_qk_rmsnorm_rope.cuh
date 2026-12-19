@@ -321,28 +321,34 @@ constexpr int THREADS_PER_WARP = 32;
 template <int head_dim, bool interleave, int MAX_HEADS = 32, bool OUTPUT_FP8 = false,
           bool HAS_YARN = false>
 __global__ void fusedQKNormRopeKernel(
-    __nv_bfloat16 const* qkv_in, void* q_out, void* k_out, void* v_out, int const num_heads_q,
-    int const num_heads_k, int const num_heads_v, float const eps, __nv_bfloat16 const* q_weight,
-    __nv_bfloat16 const* k_weight, float const* freq_table, int64_t const num_tokens,
-    IntFastDiv const seq_len, IntFastDiv const ppw, IntFastDiv const pphppw,
-    int const num_frame_channels, int const num_height_channels, int const num_width_channels,
-    float attention_factor, bool is_qk_norm, float output_quant_scale, float v_quant_scale) {
+    __nv_bfloat16 const* __restrict__ qkv_in, void* __restrict__ q_out, void* __restrict__ k_out,
+    void* __restrict__ v_out, int const num_heads_q, int const num_heads_k, int const num_heads_v,
+    float const eps, __nv_bfloat16 const* __restrict__ q_weight,
+    __nv_bfloat16 const* __restrict__ k_weight, float const* __restrict__ freq_table,
+    int64_t const num_tokens, IntFastDiv const seq_len, IntFastDiv const ppw,
+    IntFastDiv const pphppw, int const num_frame_channels, int const num_height_channels,
+    int const num_width_channels, float attention_factor, bool is_qk_norm,
+    float output_quant_scale, float v_quant_scale) {
   static_assert((head_dim & (head_dim - 1)) == 0,
                 "head_dim must be a power of 2 (required for bitwise modulo in NeoX RoPE path)");
-  static_assert(
-      head_dim % (THREADS_PER_WARP * 2) == 0,
-      "head_dim must be divisible by 64 (each warp processes one head with even element count)");
-  constexpr int log_head_dim = cuda::std::countr_zero(static_cast<unsigned int>(head_dim));
-  constexpr int numElemsPerThread = head_dim / THREADS_PER_WARP;
-  static_assert(numElemsPerThread % 2 == 0, "numElemsPerThread must be divisible by 2");
-  constexpr int numFloat2PerThread = numElemsPerThread / 2;
-  constexpr int elemSizeBytes = numElemsPerThread * sizeof(__nv_bfloat16);
-  static_assert(elemSizeBytes % 4 == 0, "elemSizeBytes must be a multiple of 4");
-  constexpr int vecSize = elemSizeBytes / 4;
-  using vec_T = typename fused_rope_detail::packed_as<unsigned int, vecSize>::type;
+  static_assert(head_dim == 64 || head_dim == 128 || head_dim == 256,
+                "head_dim must be 64, 128, or 256");
+
+  // Always use 128-bit (16 B = 8 BF16) vectorized global loads/stores:
+  //   head_dim =  64 ->  8 threads/head (quarter-warp)
+  //   head_dim = 128 -> 16 threads/head (half-warp)
+  //   head_dim = 256 -> 32 threads/head (full warp)
+  constexpr int numElemsPerThread = 8;
+  constexpr int numFloat2PerThread = numElemsPerThread / 2;  // 4
+  constexpr int THREADS_PER_HEAD = head_dim / numElemsPerThread;
+  constexpr int HALF_HD = head_dim / 2;
+  constexpr int NEOX_SHFL_MASK = THREADS_PER_HEAD / 2;
+  using vec_T = uint4;
 
   int const warpId = threadIdx.x / THREADS_PER_WARP;
   int const laneId = threadIdx.x % THREADS_PER_WARP;
+  int const headIdx = threadIdx.x / THREADS_PER_HEAD;
+  int const laneInHead = threadIdx.x & (THREADS_PER_HEAD - 1);
 
   int64_t const tokenIdx = blockIdx.x;
   int const blockType = blockIdx.y;
@@ -351,11 +357,9 @@ __global__ void fusedQKNormRopeKernel(
 
   int const num_heads = num_heads_q + num_heads_k + num_heads_v;
   int64_t const baseOffset = tokenIdx * (int64_t)(num_heads * head_dim);
-  int const headIdx = warpId;
+  int const threadHeadOffset = headIdx * head_dim + laneInHead * numElemsPerThread;
 
-  int const threadHeadOffset = headIdx * head_dim + laneId * numElemsPerThread;
-
-  // ========== V blocks: simple copy + optional FP8 quantize ==========
+  // ========== V blocks: 128-bit copy + optional 64-bit vectorized FP8 quantize ==========
   if (blockType == 2) {
     if (headIdx >= num_heads_v) return;
 
@@ -368,7 +372,7 @@ __global__ void fusedQKNormRopeKernel(
     if constexpr (OUTPUT_FP8) {
       float2 elements[numFloat2PerThread];
 #pragma unroll
-      for (int i = 0; i < vecSize; i++) {
+      for (int i = 0; i < numFloat2PerThread; i++) {
         elements[i] = __bfloat1622float2(
             *reinterpret_cast<__nv_bfloat162*>(reinterpret_cast<unsigned int*>(&vec) + i));
       }
@@ -383,38 +387,62 @@ __global__ void fusedQKNormRopeKernel(
 
   // ========== Q/K blocks: RMSNorm + RoPE + optional FP8 quantize ==========
   __shared__ float sharedSumOfSquares[MAX_HEADS];
+  __shared__ float sharedCos[HALF_HD];
+  __shared__ float sharedSin[HALF_HD];
 
   bool const isQ = (blockType == 0);
-
   int const num_heads_this = isQ ? num_heads_q : num_heads_k;
-
   bool const validHead = (headIdx < num_heads_this);
   int const hidden_dim_this = num_heads_this * head_dim;
-
-  float2 elements[numFloat2PerThread];
-  float2 r_weight[numFloat2PerThread];
-
   int const qkSegmentStart = isQ ? 0 : num_heads_q * head_dim;
   int64_t const inputOffset = baseOffset + qkSegmentStart + threadHeadOffset;
 
+  // Issue 128-bit global loads first so HBM latency overlaps with sin/cos computation below.
+  // Keep weight_vec in packed uint4 (4 regs) across __syncthreads() to minimize register pressure.
+  vec_T vec{};
+  vec_T weight_vec{};
+  if (validHead) {
+    vec = *reinterpret_cast<vec_T const*>(&qkv_in[inputOffset]);
+    if (is_qk_norm) {
+      __nv_bfloat16 const* weight_ptr = isQ ? q_weight : k_weight;
+      weight_vec = __ldg(reinterpret_cast<vec_T const*>(&weight_ptr[threadHeadOffset]));
+    }
+  }
+
+  // Compute 3D RoPE cos/sin ONCE per token (HALF_HD entries) into shared memory,
+  // eliminating redundant IntFastDiv + freq_table loads + __sincosf across all heads
+  // and piggybacking on the existing RMSNorm __syncthreads() barrier.
+  {
+    int const height_slice_start = num_frame_channels;
+    int const width_slice_start = num_frame_channels + num_height_channels;
+    for (int i = threadIdx.x; i < HALF_HD; i += blockDim.x) {
+      int const dim_idx = i * 2;
+      int const token_idx_in_seq = static_cast<int>(tokenIdx) % seq_len;
+      int const pos_id_t = token_idx_in_seq / pphppw;
+      int const pos_id_x = token_idx_in_seq % pphppw;
+      int const pos_id_h = pos_id_x / ppw;
+      int const pos_id_w = pos_id_x % ppw;
+      int const pos_id = dim_idx >= width_slice_start    ? pos_id_w
+                         : dim_idx >= height_slice_start ? pos_id_h
+                                                         : pos_id_t;
+      float const theta = pos_id * __ldg(&freq_table[i]);
+      __sincosf(theta, &sharedSin[i], &sharedCos[i]);
+    }
+  }
+
+  float2 elements[numFloat2PerThread];
+#pragma unroll
+  for (int i = 0; i < numFloat2PerThread; i++) elements[i] = make_float2(0.0f, 0.0f);
   float2 sumOfSquares = make_float2(0.0f, 0.0f);
 
   if (validHead) {
-    __nv_bfloat16 const* weight_ptr = isQ ? q_weight : k_weight;
-
-    vec_T weight_vec = *reinterpret_cast<vec_T const*>(&weight_ptr[threadHeadOffset]);
-    vec_T vec = *reinterpret_cast<vec_T const*>(&qkv_in[inputOffset]);
-
 #pragma unroll
-    for (int i = 0; i < vecSize; i++) {
-      r_weight[i] = __bfloat1622float2(
-          *reinterpret_cast<__nv_bfloat162*>(reinterpret_cast<unsigned int*>(&weight_vec) + i));
-
+    for (int i = 0; i < numFloat2PerThread; i++) {
       float2 vals = __bfloat1622float2(
           *reinterpret_cast<__nv_bfloat162*>(reinterpret_cast<unsigned int*>(&vec) + i));
-
-      sumOfSquares = ffma2(vals, vals, sumOfSquares);
-
+      if (is_qk_norm) {
+        sumOfSquares = ffma2(vals, vals, sumOfSquares);
+      }
       elements[i] = vals;
     }
   }
@@ -428,9 +456,9 @@ __global__ void fusedQKNormRopeKernel(
     }
 
     if (laneId == 0) {
-      sharedSumOfSquares[warpId] = validHead ? sumOfSquaresScalar : 0.0f;
+      sharedSumOfSquares[warpId] = sumOfSquaresScalar;
     }
-    __syncthreads();
+    __syncthreads();  // Publishes both sharedSumOfSquares and sharedCos/sharedSin.
 
     int const warpsPerBlock = blockDim.x / THREADS_PER_WARP;
     float totalSumOfSquares = (laneId < warpsPerBlock) ? sharedSumOfSquares[laneId] : 0.0f;
@@ -446,7 +474,9 @@ __global__ void fusedQKNormRopeKernel(
       float2 rms_rcp_vec = make_float2(rms_rcp, rms_rcp);
 #pragma unroll
       for (int i = 0; i < numFloat2PerThread; i++) {
-        elements[i] = fmul2(fmul2(elements[i], rms_rcp_vec), r_weight[i]);
+        float2 w = __bfloat1622float2(
+            *reinterpret_cast<__nv_bfloat162*>(reinterpret_cast<unsigned int*>(&weight_vec) + i));
+        elements[i] = fmul2(fmul2(elements[i], rms_rcp_vec), w);
 
         // Round to BF16 and back to match the precision of the unfused reference.
         // Without this, the fused kernel carries extra float32 mantissa bits
@@ -459,82 +489,46 @@ __global__ void fusedQKNormRopeKernel(
         }
       }
     }
+  } else {
+    __syncthreads();  // Ensure sharedCos/sharedSin are visible to all warps.
   }
 
-  // Apply RoPE to normalized elements
+  // Apply RoPE using cached sharedCos/sharedSin.
+  // With head_dim < 256 a warp spans several heads, so validHead is not warp-uniform:
+  // the full-mask NeoX shuffle must be executed by all lanes, outside the validHead guard.
+  float2 elements2[numFloat2PerThread];
+  if constexpr (interleave) {
+#pragma unroll
+    for (int ii = 0; ii < numFloat2PerThread; ii++) {
+      elements2[ii] = make_float2(-elements[ii].y, elements[ii].x);
+    }
+  } else {
+#pragma unroll
+    for (int ii = 0; ii < numFloat2PerThread; ii++) {
+      float elem_x = __shfl_xor_sync(0xffffffff, elements[ii].x, NEOX_SHFL_MASK);
+      float elem_y = __shfl_xor_sync(0xffffffff, elements[ii].y, NEOX_SHFL_MASK);
+      if (laneInHead < NEOX_SHFL_MASK) {
+        elem_x = -elem_x;
+        elem_y = -elem_y;
+      }
+      elements2[ii] = make_float2(elem_x, elem_y);
+    }
+  }
+
   if (validHead) {
-    float2 elements2[numFloat2PerThread];
     float2 cos_vals[numFloat2PerThread];
     float2 sin_vals[numFloat2PerThread];
-
-    int const token_idx_in_seq = static_cast<int>(tokenIdx) % seq_len;
-    int const pos_id_t = token_idx_in_seq / pphppw;
-    int const pos_id_x = token_idx_in_seq % pphppw;
-    int const pos_id_h = pos_id_x / ppw;
-    int const pos_id_w = pos_id_x % ppw;
-
-    int32_t height_slice_start = num_frame_channels;
-    int32_t width_slice_start = num_frame_channels + num_height_channels;
-
-    if constexpr (interleave) {
 #pragma unroll
-      for (int ii = 0; ii < numFloat2PerThread; ii++) {
-        int dim_idx_x = laneId * numElemsPerThread + ii * 2;
-        int pos_id = dim_idx_x >= width_slice_start    ? pos_id_w
-                     : dim_idx_x >= height_slice_start ? pos_id_h
-                                                       : pos_id_t;
-
-        float freq_xy = freq_table[dim_idx_x >> 1];
-        float theta_xy = pos_id * freq_xy;
-        float sin_xy, cos_xy;
-        __sincosf(theta_xy, &sin_xy, &cos_xy);
-
-        sin_vals[ii] = make_float2(sin_xy, sin_xy);
-        cos_vals[ii] = make_float2(cos_xy, cos_xy);
-
-        elements2[ii] = make_float2(-elements[ii].y, elements[ii].x);
+    for (int ii = 0; ii < numFloat2PerThread; ii++) {
+      if constexpr (interleave) {
+        int const fidx = laneInHead * numFloat2PerThread + ii;
+        cos_vals[ii] = make_float2(sharedCos[fidx], sharedCos[fidx]);
+        sin_vals[ii] = make_float2(sharedSin[fidx], sharedSin[fidx]);
+      } else {
+        int const fidx_x = (laneInHead * numElemsPerThread + ii * 2) & (HALF_HD - 1);
+        cos_vals[ii] = make_float2(sharedCos[fidx_x], sharedCos[fidx_x + 1]);
+        sin_vals[ii] = make_float2(sharedSin[fidx_x], sharedSin[fidx_x + 1]);
       }
-    } else {
-      __syncwarp();
-#pragma unroll
-      for (int ii = 0; ii < numFloat2PerThread; ii++) {
-        float elem_x = __shfl_xor_sync(0xffffffff, elements[ii].x, 16);
-        float elem_y = __shfl_xor_sync(0xffffffff, elements[ii].y, 16);
-        if (laneId < 16) {
-          elem_x = -elem_x;
-          elem_y = -elem_y;
-        }
-        elements2[ii] = make_float2(elem_x, elem_y);
-      }
-
-#pragma unroll
-      for (int ii = 0; ii < numFloat2PerThread; ii++) {
-        int dim_idx_x = laneId * numElemsPerThread + ii * 2;
-        dim_idx_x = (dim_idx_x * 2) & ((1 << log_head_dim) - 1);
-        int pos_id = dim_idx_x >= width_slice_start    ? pos_id_w
-                     : dim_idx_x >= height_slice_start ? pos_id_h
-                                                       : pos_id_t;
-
-        float freq_x = freq_table[dim_idx_x >> 1];
-        float theta_x = pos_id * freq_x;
-        float sin_x, cos_x;
-        __sincosf(theta_x, &sin_x, &cos_x);
-
-        int dim_idx_y = laneId * numElemsPerThread + ii * 2 + 1;
-        dim_idx_y = (dim_idx_y * 2) & ((1 << log_head_dim) - 1);
-        pos_id = dim_idx_y >= width_slice_start    ? pos_id_w
-                 : dim_idx_y >= height_slice_start ? pos_id_h
-                                                   : pos_id_t;
-
-        float freq_y = freq_table[dim_idx_y >> 1];
-        float theta_y = pos_id * freq_y;
-        float sin_y, cos_y;
-        __sincosf(theta_y, &sin_y, &cos_y);
-
-        sin_vals[ii] = make_float2(sin_x, sin_y);
-        cos_vals[ii] = make_float2(cos_x, cos_y);
-      }
-      __syncwarp();
     }
 
     if constexpr (HAS_YARN) {
@@ -561,18 +555,18 @@ __global__ void fusedQKNormRopeKernel(
     } else {
       __nv_bfloat16* bf16_out =
           isQ ? reinterpret_cast<__nv_bfloat16*>(q_out) : reinterpret_cast<__nv_bfloat16*>(k_out);
-      vec_T vec;
-      for (int ii = 0; ii < vecSize; ii++) {
+      vec_T out_vec;
+#pragma unroll
+      for (int ii = 0; ii < numFloat2PerThread; ii++) {
         __nv_bfloat162 vals = __float22bfloat162_rn(elements[ii]);
-        reinterpret_cast<__nv_bfloat162&>(*(reinterpret_cast<unsigned int*>(&vec) + ii)) = vals;
+        reinterpret_cast<__nv_bfloat162&>(*(reinterpret_cast<unsigned int*>(&out_vec) + ii)) = vals;
       }
-      vec_T* outputPtr = reinterpret_cast<vec_T*>(&bf16_out[outputOffset]);
-      *outputPtr = vec;
+      *reinterpret_cast<vec_T*>(&bf16_out[outputOffset]) = out_vec;
     }
   }
 }
 
-////////////////////////////////////////////////////////////////////////////////////////////////////
+////
 // Section 7: Dispatch macros
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
@@ -723,9 +717,18 @@ inline void launchFusedQKNormRope(void const* qkv_in, void* q_out, void* k_out, 
   }
 
   int const maxHeads = max(max(num_heads_q, num_heads_k), num_heads_v);
-  int const warpsPerBlock = maxHeads;
+  int const threadsPerHead = head_dim / 8;
+  int const warpsPerBlock = (maxHeads * threadsPerHead + THREADS_PER_WARP - 1) / THREADS_PER_WARP;
+  FLASHINFER_FUSED_CHECK(warpsPerBlock <= 32);
   int const blockSize = warpsPerBlock * THREADS_PER_WARP;
 
+  // 128-bit vectorized access requires 16 B aligned BF16 tensors (8 B for FP8 outputs).
+  auto is_aligned = [](void const* p, uintptr_t a) { return reinterpret_cast<uintptr_t>(p) % a == 0; };
+  uintptr_t const out_align = output_fp8 ? 8 : 16;
+  FLASHINFER_FUSED_CHECK(is_aligned(qkv_in, 16) && is_aligned(q_weight, 16) &&
+                         is_aligned(k_weight, 16));
+  FLASHINFER_FUSED_CHECK(is_aligned(q_out, out_align) && is_aligned(k_out, out_align) &&
+                         is_aligned(v_out, out_align));
   FLASHINFER_FUSED_CHECK(num_tokens > 0);
   FLASHINFER_FUSED_CHECK(num_tokens <= static_cast<int64_t>(INT32_MAX));
   dim3 gridDim(static_cast<unsigned int>(num_tokens), 3);
