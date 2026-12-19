@@ -4532,6 +4532,11 @@ def _create_cutlass_fp4_gemm_module(
                 # is filled later.
                 self._stream_k_tactics_cache: Optional[FrozenSet[int]] = None
 
+            def get_cache_key_extras(self, inputs: List[torch.Tensor]) -> tuple:
+                # The binding dispatches the epilogue on out.dtype, even though
+                # FP16 and BF16 share the same tactic indices.
+                return (inputs[6].dtype,)
+
             def _stream_k(self) -> FrozenSet[int]:
                 # Builds the set of stream-K tactics on the first call and caches it.
                 # Without is_stream_k_tactic it returns an empty set and caches nothing.
@@ -8100,6 +8105,10 @@ def _create_cutlass_mxfp8_gemm_module(module, op_name: str, tuner_name: str):
 
     def cutlass_mxfp8_gemm_runner():
         class CutlassMxfp8GemmRunner(TunableRunner):
+            def get_cache_key_extras(self, inputs: List[torch.Tensor]) -> tuple:
+                # inputs: a, b, a_descale, b_descale, out_dtype, out, workspace
+                return (inputs[5].dtype,)
+
             def get_valid_tactics(
                 self,
                 inputs: List[torch.Tensor],
