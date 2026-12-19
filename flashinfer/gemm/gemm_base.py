@@ -48,7 +48,7 @@ from flashinfer.trtllm_low_latency_gemm import trtllm_low_latency_gemm
 
 from ..api_logging import flashinfer_api
 from ..trace.templates.gemm import (
-    batch_deepgemm_fp8_nt_groupwise_trace,
+    batch_deepgemm_fp8_nt_groupwise_trace_dispatch,
     bmm_bf16_trace,
     bmm_fp8_trace_dispatch,
     bmm_mxfp8_trace_dispatch,
@@ -128,6 +128,7 @@ from .kernels.utils import (
     _select_sm107_mm_mxfp8_cute_dsl_tactic,
 )
 from ..utils import (
+    check_shape_dtype_device,
     get_device_index,
     get_device_sm_count,
     get_native_fp4_dtype,
@@ -15413,6 +15414,54 @@ def _check_batch_deepgemm_fp8_nt_groupwise_deepgemm(
     )
 
 
+@supported_compute_capability([120])
+def _check_batch_deepgemm_fp8_nt_groupwise_cute(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    a_scale: torch.Tensor,
+    b_scale: torch.Tensor,
+    masked_m: torch.Tensor,
+    expected_m: int,
+    scale_granularity_mnk: Tuple[int, int, int] = (1, 128, 128),
+    out: Optional[torch.Tensor] = None,
+    out_dtype: Optional[torch.dtype] = None,
+    backend: str = "cute",
+) -> bool:
+    if a.ndim != 3 or b.ndim != 3 or not a.is_cuda:
+        raise ValueError("cute requires batched CUDA tensors a and b")
+    groups, m, k = a.shape
+    n = b.shape[1]
+    if not isinstance(expected_m, int) or min(groups, m, n, k, expected_m) <= 0:
+        raise ValueError(
+            "Group count, M, N, K and expected_m must be positive integers"
+        )
+    if m % 4 or n % 128 or k % 128 or scale_granularity_mnk != (1, 128, 128):
+        raise ValueError(
+            "cute requires M aligned to 4, N and K aligned to 128 and (1, 128, 128) scales"
+        )
+    check_shape_dtype_device(a, None, torch.float8_e4m3fn, None, "a")
+    check_shape_dtype_device(b, (groups, n, k), torch.float8_e4m3fn, a.device, "b")
+    check_shape_dtype_device(
+        a_scale, (groups, m, k // 128), torch.float32, a.device, "a_scale"
+    )
+    check_shape_dtype_device(
+        b_scale, (groups, n // 128, k // 128), torch.float32, a.device, "b_scale"
+    )
+    check_shape_dtype_device(masked_m, (groups,), torch.int32, a.device, "masked_m")
+    if out is not None:
+        check_shape_dtype_device(out, (groups, m, n), torch.bfloat16, a.device, "out")
+    elif out_dtype not in (None, torch.bfloat16):
+        raise ValueError("cute requires bfloat16 output")
+    if not masked_m.is_contiguous():
+        raise ValueError("masked_m must be contiguous")
+    for tensor in (a, b, out):
+        if tensor is not None and (
+            not tensor.is_contiguous() or tensor.data_ptr() % 16
+        ):
+            raise ValueError("cute requires contiguous, 16-byte aligned a, b and out")
+    return True
+
+
 def _open_batch_deepgemm_fp8_nt_groupwise_cake_call(*args, **kwargs) -> bool:
     """Start of every :func:`batch_deepgemm_fp8_nt_groupwise` call (the
     ``bypass`` hook of its ``backend_requirement``; never bypasses): with
@@ -15433,12 +15482,13 @@ def _open_batch_deepgemm_fp8_nt_groupwise_cake_call(*args, **kwargs) -> bool:
     {
         "deepgemm": _check_batch_deepgemm_fp8_nt_groupwise_deepgemm,
         "cake": _check_batch_deepgemm_fp8_nt_groupwise_cake,
+        "cute": _check_batch_deepgemm_fp8_nt_groupwise_cute,
     },
     # Never bypasses (returns False): opens a backend="cake" call before its
     # admission check, so the check's resolved problem is reused by this call.
     bypass=_open_batch_deepgemm_fp8_nt_groupwise_cake_call,
 )
-@flashinfer_api(trace=batch_deepgemm_fp8_nt_groupwise_trace)
+@flashinfer_api(trace=batch_deepgemm_fp8_nt_groupwise_trace_dispatch)
 def batch_deepgemm_fp8_nt_groupwise(
     a: torch.Tensor,  # (batch_size, m, k)
     b: torch.Tensor,  # (batch_size, n, k)
@@ -15449,9 +15499,9 @@ def batch_deepgemm_fp8_nt_groupwise(
     scale_granularity_mnk: Tuple[int, int, int] = (1, 128, 128),
     out: Optional[torch.Tensor] = None,  # (batch_size, m, n)
     out_dtype: Optional[torch.dtype] = None,
-    backend: Literal["deepgemm", "cake"] = "deepgemm",
+    backend: Literal["deepgemm", "cake", "cute"] = "deepgemm",
 ):
-    r"""Perform batch matrix multiplication with FP8 data types using DeepGEMM backend.
+    r"""Perform masked batched matrix multiplication with groupwise FP8 scales.
 
     This function performs a batch GEMM operation where each group in tensor `b` is multiplied
     with the corresponding group of rows in tensor `a`. The results of each group are masked by
@@ -15463,7 +15513,8 @@ def batch_deepgemm_fp8_nt_groupwise(
     >>> for i in range(num_groups):
     >>>     output[i, :masked_m[i]] = a[i, :masked_m[i]] @ b[i].T
 
-    Currently only supported on NVIDIA Blackwell (SM100) architecture.
+    The default backend targets SM8x, SM100, SM103 and SM107. Select
+    ``backend="cute"`` on SM120. Only the first ``masked_m[i]`` rows per group are defined.
 
     Parameters
     ----------
@@ -15480,7 +15531,7 @@ def batch_deepgemm_fp8_nt_groupwise(
     a_scale : torch.Tensor
         Scaling factors for tensor `a` of shape ``(batch_size, m, k // block_size)`` with ``torch.float32`` dtype.
         These are typically generated from per-token quantization of the original float32 tensor.
-        On SM100 / SM103 / SM107 the default DeepGEMM backend consumes UE8M0 scales: each
+        The default backend consumes UE8M0 scales: each
         ``torch.float32`` scale is converted by keeping only its exponent, i.e.
         to ``2 ** floor(log2(scale))``, so a scale that is not a power of two is
         applied up to 2x too small, without an error. Pass power-of-two scales
@@ -15498,7 +15549,7 @@ def batch_deepgemm_fp8_nt_groupwise(
 
     masked_m : torch.Tensor
         Masking tensor of shape ``(batch_size,)`` with ``torch.int32`` dtype. Each element
-        specifies the effective rows to be multiplied in each group.
+        specifies the effective rows to be multiplied in each group, in ``[0, m]``.
         For example, if ``masked_m[i] = j``, then first ``j`` rows in `a[i]` will be multiplied with
         group ``i`` in `b`.
 
@@ -15519,8 +15570,16 @@ def batch_deepgemm_fp8_nt_groupwise(
         Data type of the output tensor. If `out` is provided, this parameter is ignored.
         Default is ``torch.bfloat16``.
 
-    backend : {"deepgemm", "cake"}, optional
-        ``"deepgemm"`` (default) runs the bundled DeepGEMM masked kernel.
+    backend : {"deepgemm", "cake", "cute"}, optional
+        ``"deepgemm"`` (default) runs a dense GEMM on SM8x and the
+        bundled DeepGEMM masked kernel on SM100, SM103 and SM107.
+        ``"cute"`` uses the SM120 CuTe C++ kernel for contiguous E4M3 operands,
+        BF16 output and float32 ``(1, 128, 128)`` scales. M must be a multiple of
+        4, N and K multiples of 128. Pass contiguous, 16-byte aligned operands
+        and output. The kernel uses the float32 scales directly. Scales with
+        contiguous M / N axes avoid a layout conversion. The device reads
+        ``masked_m`` on every launch, including CUDA graph replays. The host
+        hint ``expected_m`` only affects the tile choice.
         ``"cake"`` runs the generated Cake programs for the band they own
         (SM100a / SM103a; ``(n, k)`` in ``{(128, 512), (512, 128),
         (4096, 7168), (7168, 2048), (6144, 7168), (7168, 3072), (4096, 4096),
@@ -15588,10 +15647,8 @@ def batch_deepgemm_fp8_nt_groupwise(
 
     Notes
     -----
-    - This function requires NVIDIA Blackwell (SM100) architecture
     - The scaling factors should be generated using appropriate quantization functions
       like ``per_token_cast_to_fp8`` for `a` and ``per_block_cast_to_fp8`` for `b`
-    - The function internally uses the DeepGEMM backend for optimized FP8 computation
     - All input tensors must be on the same CUDA device
     - The block size for scaling is determined by the ``scale_granularity_mnk`` parameter
     """
@@ -15616,6 +15673,28 @@ def batch_deepgemm_fp8_nt_groupwise(
         out = torch.empty(
             a.shape[0], a.shape[1], b.shape[1], dtype=out_dtype, device=a.device
         )
+
+    if backend == "cute":
+        from ..grouped_mm.cute_sm120_fp8_groupwise.core import (
+            get_gemm_sm120_module_cute_fp8,
+        )
+
+        # Keep the public [G, M or N/128, K/128] convention. The kernel reads
+        # [G, K/128, M or N/128] with contiguous rows within a K block.
+        a_scale_mn = a_scale.mT.contiguous()
+        # contiguous() can return a storage-offset view. The A scale uses TMA.
+        if a_scale_mn.data_ptr() % 16:
+            a_scale_mn = a_scale_mn.clone()
+        get_gemm_sm120_module_cute_fp8().group_gemm_fp8_nt_groupwise_masked(
+            a,
+            b,
+            a_scale_mn,
+            b_scale.mT.contiguous(),
+            masked_m,
+            out,
+            expected_m,
+        )
+        return out
 
     if get_compute_capability(a.device)[0] == 8:  # SM8x runs its dense GEMM
         from .fp8_gemm_sm8x import sm8x_deepgemm_fp8_nt_groupwise

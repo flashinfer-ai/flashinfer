@@ -325,13 +325,13 @@ template <typename ElementType, typename OutElementType, typename AccumElementTy
           typename BlockScaleElementType>
 void CuteSm12xFp8GemmRunner<ElementType, OutElementType, AccumElementType, BlockScaleElementType>::
     group_gemm_fp8_nt_groupwise_masked(void* D, void const* A, void const* B,
-                                       int32_t const* masked_m, int num_groups, int max_m, int n,
-                                       int k, cudaStream_t stream, float const* SFA,
-                                       float const* SFB, int scale_granularity_m,
+                                       int32_t const* masked_m, int num_groups, int max_m,
+                                       int expected_m, int n, int k, cudaStream_t stream,
+                                       float const* SFA, float const* SFB, int scale_granularity_m,
                                        int scale_granularity_n, int scale_granularity_k) {
   check_scale_granularity_mnk(scale_granularity_m, scale_granularity_n, scale_granularity_k);
-  group_gemm_fp8_nt_groupwise_masked_impl(D, A, B, masked_m, num_groups, max_m, n, k, stream, SFA,
-                                          SFB);
+  group_gemm_fp8_nt_groupwise_masked_impl(D, A, B, masked_m, num_groups, max_m, expected_m, n, k,
+                                          stream, SFA, SFB);
 }
 
 template <typename ElementType, typename OutElementType, typename AccumElementType,
@@ -339,8 +339,8 @@ template <typename ElementType, typename OutElementType, typename AccumElementTy
 void CuteSm12xFp8GemmRunner<ElementType, OutElementType, AccumElementType, BlockScaleElementType>::
     group_gemm_fp8_nt_groupwise_masked_impl(void* D, void const* A, void const* B,
                                             int32_t const* masked_m, int num_groups, int max_m,
-                                            int n, int k, cudaStream_t stream, float const* SFA,
-                                            float const* SFB) {
+                                            int expected_m, int n, int k, cudaStream_t stream,
+                                            float const* SFA, float const* SFB) {
   constexpr auto kGT = sm120_common::GemmType::MGroupedMasked;
   using KT_M128 = sm120_blockscaling::SM120BlockScalingBuilder<128, 128, 128, 2, 1, 128, 128, kGT>;
   using KT_M64 = sm120_blockscaling::SM120BlockScalingBuilder<64, 128, 128, 2, 1, 128, 128, kGT>;
@@ -355,7 +355,9 @@ void CuteSm12xFp8GemmRunner<ElementType, OutElementType, AccumElementType, Block
   auto ptr_D = reinterpret_cast<typename KT_M128::ElementD*>(D);
 
   int num_sms = sm120_blockscaling::get_num_sms();
-  int tile_m = select_fp8_flat_tile_m(max_m, n, num_groups, num_sms);
+  // Only the tile choice uses the hint. The TMA strides use the capacity and
+  // the scheduler reads each expert's live count from masked_m on every replay.
+  int tile_m = select_fp8_flat_tile_m(expected_m, n, num_groups, num_sms);
 
   if (tile_m == KT_SWAPAB_N8::kTileN) {
     sm120_blockscaling::launch_masked_gemm<KT_SWAPAB_N8>(

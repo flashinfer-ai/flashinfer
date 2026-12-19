@@ -58,7 +58,7 @@ __forceinline__ typename Kernel::Arguments make_launch_args(
   }
 }
 
-template <typename Kernel>
+template <typename Kernel, bool EnablePDL = true>
 __forceinline__ void launch_kernel(typename Kernel::Params const& params, int num_sms,
                                    cudaStream_t stream) {
   cudaLaunchConfig_t launch_config;
@@ -70,8 +70,8 @@ __forceinline__ void launch_kernel(typename Kernel::Params const& params, int nu
   launch_config.blockDim = Kernel::get_block_shape();
   launch_config.dynamicSmemBytes = Kernel::kSmemSize;
   launch_config.stream = stream;
-  launch_config.attrs = attrs;
-  launch_config.numAttrs = 1;
+  launch_config.attrs = EnablePDL ? attrs : nullptr;
+  launch_config.numAttrs = EnablePDL ? 1 : 0;
 
   auto kernel_ptr = &cutlass::device_kernel<Kernel>;
   CUTE_CHECK_ERROR(cudaFuncSetAttribute(kernel_ptr, cudaFuncAttributeMaxDynamicSharedMemorySize,
@@ -129,7 +129,10 @@ void launch_masked_gemm(typename KT::ElementA const* ptr_A, typename KT::Element
   auto args =
       make_launch_args<KT, Kernel>(ptr_A, ptr_B, ptr_SFA, ptr_SFB, ptr_D, max_m, N, K, masked_m);
   auto problem_shape = make_shape(max_m, N, K, num_groups);
-  launch_kernel<Kernel>(Kernel::to_underlying_arguments(problem_shape, args), num_sms, stream);
+  // The masked scheduler reads the producer's row counts without a dependency
+  // wait. Use ordinary stream ordering even when the producer signals early.
+  launch_kernel<Kernel, false>(Kernel::to_underlying_arguments(problem_shape, args), num_sms,
+                               stream);
 }
 
 }  // namespace sm120_blockscaling
