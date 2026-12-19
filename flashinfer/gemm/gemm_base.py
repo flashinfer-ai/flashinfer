@@ -6205,8 +6205,12 @@ def execute_cudnn_gemm_fp4_graph_override_shape(
     """Execute FP4 GEMM cuDNN graph with dynamic-shape overrides."""
     _retain_cudnn_graph_if_capturing(graph)
 
-    real_a_shape, real_a_stride = _get_real_fp4_shape_from_packed_uint8(a)
-    real_b_shape, real_b_stride = _get_real_fp4_shape_from_packed_uint8(b)
+    real_a_shape, real_a_stride = _get_real_fp4_shape_from_packed_uint8(
+        a, packed_dim=-1
+    )
+    real_b_shape, real_b_stride = _get_real_fp4_shape_from_packed_uint8(
+        b, packed_dim=-2
+    )
     batch = real_a_shape[0]
     expanded_a_descale_shape, expanded_a_descale_stride = (
         _expand_block_scale_tensor_shape(a_descale, batch)
@@ -7661,16 +7665,44 @@ def _cudnn_gemm_bf16_runner(
     return CudnnBf16GemmRunner(is_a_k_major, is_b_k_major)
 
 
-def _get_real_fp4_shape_from_packed_uint8(packed_fp4_tensor):
-    # the FP4 data are packed into uint8, we need to expand the shape and stride information to get the real shape and stride to be used in the cuDNN graph.
+def _get_real_fp4_shape_from_packed_uint8(
+    packed_fp4_tensor, *, packed_dim: Optional[int] = None
+):
     return _real_fp4_shape_stride(
-        tuple(packed_fp4_tensor.shape), tuple(packed_fp4_tensor.stride())
+        tuple(packed_fp4_tensor.shape), tuple(packed_fp4_tensor.stride()), packed_dim
     )
 
 
 @functools.lru_cache(maxsize=1024)
-def _real_fp4_shape_stride(shape: tuple, stride: tuple):
-    is_column_major = stride[-2] == 1
+def _real_fp4_shape_stride(
+    shape: tuple, stride: tuple, packed_dim: Optional[int] = None
+):
+    if len(shape) < 2 or len(stride) != len(shape):
+        raise ValueError(
+            "Packed FP4 tensors require at least two dimensions and matching "
+            f"shape and stride lengths, got {shape=}, {stride=}."
+        )
+
+    if packed_dim is not None:
+        if packed_dim not in (-1, -2):
+            raise ValueError(f"packed_dim must be -1 or -2, got {packed_dim}.")
+        if stride[packed_dim] != 1:
+            raise ValueError(
+                "Packed FP4 operands cannot be strided along their packed K dimension, "
+                f"got {packed_dim=}, {shape=}, {stride=}."
+            )
+        is_column_major = packed_dim == -2
+    else:
+        if stride[-2] != 1 and stride[-1] != 1:
+            raise ValueError(
+                "A packed FP4 tensor must have stride 1 along its packed dimension "
+                f"(dim -1 or dim -2), got {shape=}, {stride=}."
+            )
+        # A single row can have unit stride in both dimensions.
+        is_column_major = stride[-2] == 1 and not (
+            stride[-1] == 1 and shape[-2] == 1 and shape[-1] > 1
+        )
+
     real_shape = list(shape)
     real_stride = list(stride)
 
@@ -10269,8 +10301,12 @@ def _cudnn_gemm_fp4(
     # the fp4 cudnn graph will be shared for both mm and bmm, so
     # here we need to get the 3d shape and stride including the
     # batch dimension for both input and block scale tensors.
-    real_a_shape, real_a_stride = _get_real_fp4_shape_from_packed_uint8(a)
-    real_b_shape, real_b_stride = _get_real_fp4_shape_from_packed_uint8(b)
+    real_a_shape, real_a_stride = _get_real_fp4_shape_from_packed_uint8(
+        a, packed_dim=-1
+    )
+    real_b_shape, real_b_stride = _get_real_fp4_shape_from_packed_uint8(
+        b, packed_dim=-2
+    )
     batch = real_a_shape[0]
     expanded_a_descale_shape, expanded_a_descale_stride = (
         _expand_block_scale_tensor_shape(a_descale, batch)
@@ -10345,8 +10381,8 @@ def _cudnn_gemm_fp4_runner(tuning_config):
         def _get_override_graph(
             self, a, b, alpha, out_dtype, block_size, use_nvfp4, tactic=-1
         ):
-            real_a_shape, _ = _get_real_fp4_shape_from_packed_uint8(a)
-            real_b_shape, _ = _get_real_fp4_shape_from_packed_uint8(b)
+            real_a_shape, _ = _get_real_fp4_shape_from_packed_uint8(a, packed_dim=-1)
+            real_b_shape, _ = _get_real_fp4_shape_from_packed_uint8(b, packed_dim=-2)
 
             batch = real_a_shape[0]
             actual_m = real_a_shape[1]
@@ -10410,8 +10446,12 @@ def _cudnn_gemm_fp4_runner(tuning_config):
                     a, b, alpha, out_dtype, block_size, use_nvfp4, tactic=0
                 )
             else:
-                real_a_shape, real_a_stride = _get_real_fp4_shape_from_packed_uint8(a)
-                real_b_shape, real_b_stride = _get_real_fp4_shape_from_packed_uint8(b)
+                real_a_shape, real_a_stride = _get_real_fp4_shape_from_packed_uint8(
+                    a, packed_dim=-1
+                )
+                real_b_shape, real_b_stride = _get_real_fp4_shape_from_packed_uint8(
+                    b, packed_dim=-2
+                )
                 batch = real_a_shape[0]
                 expanded_a_descale_shape, expanded_a_descale_stride = (
                     _expand_block_scale_tensor_shape(a_descale, batch)
@@ -10609,15 +10649,22 @@ def _cudnn_gemm_fp4_requirement(
     out: Optional[torch.Tensor] = None,  # unused
     block_size: int = 16,
     use_8x4_sf_layout: bool = False,
-    backend: Literal[
-        "cudnn", "trtllm", "cutlass", "cute-dsl", "b12x", "auto"
-    ] = "auto",  # unused
+    backend: Literal["cudnn", "trtllm", "cutlass", "cute-dsl", "b12x", "auto"] = "auto",
     use_nvfp4: bool = True,
     enable_pdl: bool = True,  # unused
     batch_invariant: bool = False,  # unused
 ):
     if use_8x4_sf_layout:
         raise ValueError("Only TRTLLM FP4 GEMM supports 8x4 scale factor layout.")
+
+    if a.stride(-1) != 1 or b.stride(-2) != 1:
+        if backend == "cudnn":
+            raise ValueError(
+                "mm_fp4 with backend='cudnn' requires packed FP4 operands to have "
+                "unit stride along K (a.stride(-1) == 1 and b.stride(-2) == 1), "
+                f"got {a.shape=}, {a.stride()=}, {b.shape=}, {b.stride()=}."
+            )
+        return False
 
     if (
         out is not None
@@ -12544,9 +12591,11 @@ def mm_fp4(
     ----------
     a: torch.Tensor
         Input tensor, shape (m, k), fp4 e2m1fn_x2 or uint8.
+        ``backend="cudnn"`` requires unit stride along packed K (``a.stride(-1) == 1``).
 
     b: torch.Tensor
         Mat2 tensor, shape (k, n), should be column major, fp4 e2m1fn_x2 or uint8.
+        ``backend="cudnn"`` requires unit stride along packed K (``b.stride(-2) == 1``).
 
     a_descale: torch.Tensor
         Block scale tensor for A, shape (m, k // block_size), float8_e4m3fn or uint8.
