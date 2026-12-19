@@ -22,7 +22,6 @@ launcher with replays interleaved with eager calls.
 """
 
 import gc
-import random
 import warnings
 import weakref
 
@@ -35,6 +34,7 @@ import torch.multiprocessing as mp
 from flashinfer.comm import all_gather_matmul, prepare_all_gather_matmul
 from flashinfer.comm.all_gather_matmul import cake_all_gather_matmul as backend
 from flashinfer.utils import get_compute_capability
+from tests.comm.test_helpers.distributed import file_rendezvous, gpu_cases
 
 K = 8192
 # Llama-3.1-70B column-parallel widths per tensor-parallel degree (qkv, gate_up).
@@ -79,7 +79,11 @@ def _replayed_launcher(launcher, static, device, expected_of, eager_sample, chec
 
 
 def _run_cake_subgroup(
-    rank: int, world_size: int, port: int, dtype: torch.dtype, symm_backend: str
+    rank: int,
+    world_size: int,
+    init_method: str,
+    dtype: torch.dtype,
+    symm_backend: str,
 ):
     device = torch.device(f"cuda:{rank}")
     torch.cuda.set_device(device)
@@ -87,7 +91,7 @@ def _run_cake_subgroup(
         symm_mem.set_backend("NVSHMEM")
     dist.init_process_group(
         backend="nccl",
-        init_method=f"tcp://localhost:{port}",
+        init_method=init_method,
         rank=rank,
         world_size=world_size,
         device_id=device,
@@ -398,10 +402,7 @@ def _run_cake_subgroup(
     dist.destroy_process_group()
 
 
-@pytest.mark.skipif(
-    torch.cuda.device_count() not in (2, 4, 8),
-    reason="Cake all-gather matmul e2e requires exactly two, four, or eight visible GPUs",
-)
+@pytest.mark.parametrize("world_size", gpu_cases([2, 4, 8]))
 @pytest.mark.skipif(
     torch.cuda.device_count() == 0
     or get_compute_capability(torch.device("cuda:0")) not in ((10, 0), (10, 3)),
@@ -422,12 +423,13 @@ def _run_cake_subgroup(
         ),
     ],
 )
-def test_all_gather_matmul_cake_arbitrary_subgroup(dtype, symm_backend):
-    world_size = torch.cuda.device_count()
-    port = random.randint(30000, 60000)
-    mp.spawn(
-        _run_cake_subgroup,
-        args=(world_size, port, dtype, symm_backend),
-        nprocs=world_size,
-        join=True,
-    )
+def test_all_gather_matmul_cake_arbitrary_subgroup(world_size, dtype, symm_backend):
+    if torch.cuda.device_count() < world_size:
+        pytest.skip(f"requires {world_size} GPUs")
+    with file_rendezvous() as init_method:
+        mp.spawn(
+            _run_cake_subgroup,
+            args=(world_size, init_method, dtype, symm_backend),
+            nprocs=world_size,
+            join=True,
+        )

@@ -6,7 +6,13 @@ import math
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal, Optional
 
-from flashinfer.moe_ep.config import FinalizeMode, validate_finalize_mode
+from flashinfer.moe_ep.config import (
+    FinalizeMode,
+    Sm100SharedExpertConfig,
+    validate_finalize_mode,
+)
+
+from ..shared_expert import validate_shared_config
 
 if TYPE_CHECKING:
     import torch
@@ -27,11 +33,12 @@ class Sm100_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig:
     ``kernel_variant="genphase"`` opts into the Blackwell decoding pipeline.
     It supports E4M3, E5M2 and ``kind="mxfp4_mxfp8"`` (packed MXFP4 weights
     with E4M3 activations). The latter requires 128-aligned intermediate size.
-    Its ``knobs=None`` selects an exact cached profile or a host heuristic;
+    Its ``knobs="cache"`` selects a compatible cached profile or a host heuristic;
     dictionaries and explicit tile/cluster/schedule fields constrain selection.
     GenPhase and standard inference use ``knobs="auto"``
     with ``autotune_v2()`` for collective warmup before graph capture.
-    Both variants support independent automatic handles through
+    Set ``kernel_variant="auto", knobs="auto"`` to compare their complete
+    forwards during warmup. Both variants support independent handles through
     ``create_workspace()``.
 
     ``kernel_name="sm100_mxfp8_mxfp8_bf16_cutedsl"`` selects the standard
@@ -62,12 +69,13 @@ class Sm100_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig:
     num_valid_tokens_tensor: Optional["torch.Tensor"] = field(
         default=None, kw_only=True
     )
-    # None uses the heuristic or an exact GenPhase cache entry. Dictionaries
-    # constrain native knobs; "auto" searches within autotune_v2().
+    # None uses configured fields and built-in defaults without cache lookup.
+    # "cache" uses compatible offline tuning, then heuristics; dictionaries
+    # constrain native knobs. "auto" searches within autotune_v2().
     knobs: dict | str | None = None
     # Select standard inference or the GenPhase decoding pipeline.
-    kernel_variant: Literal["inference", "genphase"] = "inference"
-    # GenPhase only: None selects cached knobs or geometry-based heuristics.
+    kernel_variant: Literal["inference", "genphase", "auto"] = "inference"
+    # GenPhase only: None uses geometry-based defaults for this field.
     # Explicit fields constrain the heuristic and automatic candidate sweep.
     mma_tiler_mnk: tuple[int, int, int] | None = None
     cluster_shape_mn: tuple[int, int] | None = None
@@ -83,7 +91,11 @@ class Sm100_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig:
     swiglu_beta: float | None = field(default=None, kw_only=True)
     apply_routing_weights_before_fc2: bool = field(default=True, kw_only=True)
 
+    shared_expert: Sm100SharedExpertConfig | None = field(default=None, kw_only=True)
+
     def __post_init__(self) -> None:
+        validate_shared_config(self)
+        standard_kernel = self.kernel_name.removesuffix("_internal")
         if self.combine_dtype not in ("bf16", "nvfp4", "mxfp8"):
             raise ValueError("unsupported combine_dtype")
         if self.combine_dtype != "bf16" and self.kernel_variant == "genphase":
@@ -99,6 +111,8 @@ class Sm100_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig:
 
             if self.kind not in ("mxfp8_e4m3", "mxfp8_e5m2", "mxfp4_mxfp8"):
                 raise ValueError("unsupported batch_invariant MX quantization kind")
+            if standard_kernel != self.kernel_name:
+                raise ValueError("cutedsl_internal does not support batch invariance.")
             if self.kernel_name not in (
                 "sm100_mxfp8_mxfp4_bf16_cutedsl",
                 "sm100_mxfp8_mxfp8_bf16_cutedsl",
@@ -117,7 +131,7 @@ class Sm100_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig:
         if (
             self.kind == "mxfp4_mxfp8"
             and self.kernel_variant != "genphase"
-            and self.kernel_name
+            and standard_kernel
             not in (
                 "sm100_mxfp8_mxfp8_bf16_cutedsl",
                 "sm100_mxfp8_mxfp4_bf16_cutedsl",
@@ -169,7 +183,7 @@ class Sm100_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig:
                 raise ValueError(
                     "finalize_mode=NONE requires enable_in_kernel_fc2_reduce=False."
                 )
-            if self.knobs == "auto" and self.kernel_name not in (
+            if self.knobs == "auto" and standard_kernel not in (
                 "sm100_mxfp8_mxfp8_bf16_cutedsl",
                 "sm100_mxfp8_mxfp4_bf16_cutedsl",
             ):

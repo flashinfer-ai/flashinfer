@@ -24,7 +24,7 @@ struct alignas(128) Shared {
   GatherPipeline::SharedStorage pipeline;
   alignas(128) uint8_t kv[2][Tile * 528];
   alignas(128) E4 q[HeadGroups][16 * 512];
-  uint8_t qs[HeadGroups][16 * 16];
+  alignas(16) uint8_t qs[HeadGroups][16 * 16];
   float scores[HeadGroups][8 * Tile];
   int ids[2][Tile];
 };
@@ -42,15 +42,17 @@ __device__ __forceinline__ void merge_vector(Params const& p, int token, int h, 
   // merge.
   float sink = p.sink ? p.sink[h] * LOG2E : -INFINITY;
   float split_lse = lane < splits ? __ldcg(stats + lane) : -INFINITY;
-  float peak = fmaxf(sink, split_lse);
-  // Caller-managed schedules can contain more splits than a warp.
-  for (int z = lane + 32; z < splits; z += 32) peak = fmaxf(peak, __ldcg(stats + z));
+  float split_lse_hi = lane + 32 < splits ? __ldcg(stats + lane + 32) : -INFINITY;
+  float peak = fmaxf(sink, fmaxf(split_lse, split_lse_hi));
+  // Caller-managed schedules can contain more splits than two warp widths.
+  for (int z = lane + 64; z < splits; z += 32) peak = fmaxf(peak, __ldcg(stats + z));
 #pragma unroll
   for (int delta = 16; delta > 0; delta /= 2)
     peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, delta));
   float weight = isfinite(split_lse) ? exp2f(split_lse - peak) : 0.f;
-  float total = weight;
-  for (int z = lane + 32; z < splits; z += 32) {
+  float weight_hi = isfinite(split_lse_hi) ? exp2f(split_lse_hi - peak) : 0.f;
+  float total = weight + weight_hi;
+  for (int z = lane + 64; z < splits; z += 32) {
     float lse = __ldcg(stats + z);
     total += isfinite(lse) ? exp2f(lse - peak) : 0.f;
   }
@@ -58,13 +60,14 @@ __device__ __forceinline__ void merge_vector(Params const& p, int token, int h, 
   for (int delta = 16; delta > 0; delta /= 2) total += __shfl_xor_sync(0xffffffff, total, delta);
   if (isfinite(sink)) total += exp2f(sink - peak);
   float acc[8] = {};
+  const bf16* partial_base =
+      p.partial + (size_t(token) * p.partial_heads + h) * p.partial_stride * 512 + d;
   if constexpr (FixedSplits == 8) {
     // Issue all split loads before consuming them to expose memory parallelism.
     uint4 loaded[8];
 #pragma unroll
     for (int z = 0; z < splits; ++z)
-      loaded[z] = __ldcg(reinterpret_cast<const uint4*>(
-          p.partial + ((size_t(token) * p.partial_heads + h) * p.partial_stride + z) * 512 + d));
+      loaded[z] = __ldcg(reinterpret_cast<const uint4*>(partial_base + size_t(z) * 512));
 #pragma unroll
     for (int z = 0; z < splits; ++z) {
       float w = __shfl_sync(0xffffffff, weight, z);
@@ -73,20 +76,38 @@ __device__ __forceinline__ void merge_vector(Params const& p, int token, int h, 
       for (int i = 0; i < 8; ++i) acc[i] += to_float(v[i]) * w;
     }
   } else {
+    auto split_weight = [&](int z) {
+      if (z < 32) return __shfl_sync(0xffffffff, weight, z);
+      if (z < 64) return __shfl_sync(0xffffffff, weight_hi, z - 32);
+      float lse = __ldcg(stats + z);
+      return isfinite(lse) ? exp2f(lse - peak) : 0.f;
+    };
+    int z = 0;
+    for (; z + 4 <= splits; z += 4) {
+      uint4 b0 = __ldcg(reinterpret_cast<const uint4*>(partial_base + size_t(z) * 512));
+      uint4 b1 = __ldcg(reinterpret_cast<const uint4*>(partial_base + size_t(z + 1) * 512));
+      uint4 b2 = __ldcg(reinterpret_cast<const uint4*>(partial_base + size_t(z + 2) * 512));
+      uint4 b3 = __ldcg(reinterpret_cast<const uint4*>(partial_base + size_t(z + 3) * 512));
+      float w0 = split_weight(z);
+      float w1 = split_weight(z + 1);
+      float w2 = split_weight(z + 2);
+      float w3 = split_weight(z + 3);
+      auto* v0 = reinterpret_cast<const bf16*>(&b0);
+      auto* v1 = reinterpret_cast<const bf16*>(&b1);
+      auto* v2 = reinterpret_cast<const bf16*>(&b2);
+      auto* v3 = reinterpret_cast<const bf16*>(&b3);
 #pragma unroll
-    for (int z = 0; z < splits; ++z) {
-      float w;
-      if (splits <= 32) {
-        w = __shfl_sync(0xffffffff, weight, z);
-      } else {
-        float lse = __ldcg(stats + z);
-        w = isfinite(lse) ? exp2f(lse - peak) : 0.f;
-      }
-      uint4 bits = __ldcg(reinterpret_cast<const uint4*>(
-          p.partial + ((size_t(token) * p.partial_heads + h) * p.partial_stride + z) * 512 + d));
+      for (int i = 0; i < 8; ++i)
+        acc[i] = fmaf(to_float(v3[i]), w3,
+                      fmaf(to_float(v2[i]), w2,
+                           fmaf(to_float(v1[i]), w1, fmaf(to_float(v0[i]), w0, acc[i]))));
+    }
+    for (; z < splits; ++z) {
+      float w = split_weight(z);
+      uint4 bits = __ldcg(reinterpret_cast<const uint4*>(partial_base + size_t(z) * 512));
       auto* v = reinterpret_cast<const bf16*>(&bits);
 #pragma unroll
-      for (int i = 0; i < 8; ++i) acc[i] += to_float(v[i]) * w;
+      for (int i = 0; i < 8; ++i) acc[i] = fmaf(to_float(v[i]), w, acc[i]);
     }
   }
   float norm = total > 0.f ? 1.f / total : 0.f;
@@ -130,11 +151,12 @@ __global__ void merge(Params p) {
 // The caller-managed adapter preserves its original scratch strides and KV
 // chunk boundaries through partial_heads/partial_stride/chunks_per_block.
 template <int HeadGroups, bool Mega = true, int FixedSplits = 0, bool Inline = true,
-          bool PartialOnly = false>
+          bool PartialOnly = false, ScaleMode Scale = ScaleMode::Ue8m0G32>
 __global__ __launch_bounds__((HeadGroups * 4 + 1) * 32, 1) void decode(Params p) {
   constexpr int WarpsPerGroup = 4;
   static_assert(HeadGroups >= 1 && HeadGroups <= 2);
   static_assert(FixedSplits == 0 || FixedSplits == 8);
+  static_assert(Scale == ScaleMode::Ue8m0G32 || (!Mega && Inline));
   constexpr int Tile = Candidates<HeadGroups>;
   const int splits = FixedSplits ? FixedSplits : p.splits;
   extern __shared__ __align__(128) unsigned char raw[];
@@ -149,6 +171,9 @@ __global__ __launch_bounds__((HeadGroups * 4 + 1) * 32, 1) void decode(Params p)
   using VTLayout = Layout<Shape<_512, Int<Tile>>, Stride<_1, Int<528>>>;
   auto scale_factor = [&](int slot, int group, int n) {
     return sm.kv[slot][n * 528 + 512 + group];
+  };
+  auto scale_factor_fp32 = [&](int slot, int group, int n) {
+    return *reinterpret_cast<const float*>(sm.kv[slot] + n * 528 + 512 + group * 4);
   };
   typename Pipeline::Params pp;
   pp.transaction_bytes = Tile * 528;
@@ -190,12 +215,14 @@ __global__ __launch_bounds__((HeadGroups * 4 + 1) * 32, 1) void decode(Params p)
       for (int n = lane; n < Tile; n += 32) {
         int id = sm.ids[slot][n];
         auto* barrier = pipeline.producer_get_barrier(write_state);
+        constexpr bool AllowPageGap = (Scale == ScaleMode::ArbitraryFp32G128);
         const uint8_t* data =
-            id >= 0 ? cache_row<Inline, false>(p, extra, id) : sparse_mla_zero_row;
+            id >= 0 ? cache_row<Inline, false, AllowPageGap>(p, extra, id) : sparse_mla_zero_row;
         if constexpr (Inline) {
           SM90_BULK_COPY_G2S::copy(data, barrier, sm.kv[slot] + n * 528, 528);
         } else {
-          const uint8_t* sf = id >= 0 ? cache_row<Inline, true>(p, extra, id) : sparse_mla_zero_row;
+          const uint8_t* sf =
+              id >= 0 ? cache_row<Inline, true, AllowPageGap>(p, extra, id) : sparse_mla_zero_row;
           SM90_BULK_COPY_G2S::copy(data, barrier, sm.kv[slot] + n * 528, 512);
           SM90_BULK_COPY_G2S::copy(sf, barrier, sm.kv[slot] + n * 528 + 512, 16);
         }
@@ -228,35 +255,76 @@ __global__ __launch_bounds__((HeadGroups * 4 + 1) * 32, 1) void decode(Params p)
   clear(rO);
   if (worker == 0) {
     // Phase 1: one warp per head group rotates and quantizes Q.
-    const float* qcs = nullptr;
-    if constexpr (Mega) qcs = p.cos_sin + size_t(p.positions[token]) * 64;
+    if constexpr (Scale == ScaleMode::ArbitraryFp32G128) {
+      float* q_scales = reinterpret_cast<float*>(sm.qs[warp]);
 #pragma unroll
-    for (int group = 0; group < 16; ++group) {
-      float vals[8], amax = 1.e-4f;
-      const int d0 = group * 32 + (lane % 4) * 8;
-      const auto qbits = h0 + own_head < p.heads
-                             ? *reinterpret_cast<const uint4*>(
-                                   p.q + (size_t(token) * p.heads + h0 + own_head) * 512 + d0)
-                             : uint4{};
-      auto qvals = make_tensor(make_rmem_ptr(reinterpret_cast<const bf16*>(&qbits)), Layout<_8>{});
+      for (int g = 0; g < 4; ++g) {
+        float amax = 1.e-4f;
 #pragma unroll
-      for (int i = 0; i < 8; ++i) {
-        float x = to_float(qvals(i));
-        if constexpr (Mega) {
-          if (group >= 14)
-            x = to_float(to_bf16(mega_rotate<false>(x, to_float(qvals(i ^ 1)), d0 + i, qcs)));
+        for (int sub = 0; sub < 4; ++sub) {
+          const int d0 = g * 128 + sub * 32 + (lane % 4) * 8;
+          const auto qbits = h0 + own_head < p.heads
+                                 ? *reinterpret_cast<const uint4*>(
+                                       p.q + (size_t(token) * p.heads + h0 + own_head) * 512 + d0)
+                                 : uint4{};
+          auto qvals =
+              make_tensor(make_rmem_ptr(reinterpret_cast<const bf16*>(&qbits)), Layout<_8>{});
+#pragma unroll
+          for (int i = 0; i < 8; ++i) amax = fmaxf(amax, fabsf(to_float(qvals(i))));
         }
-        vals[i] = x;
-        amax = fmaxf(amax, fabsf(x));
+        amax = row_max4(amax);
+        float scale = amax / 448.f;
+        float inv = 1.f / scale;
+        if (lane % 4 == 0) q_scales[own_head * 4 + g] = scale;
+#pragma unroll
+        for (int sub = 0; sub < 4; ++sub) {
+          const int d0 = g * 128 + sub * 32 + (lane % 4) * 8;
+          const auto qbits = h0 + own_head < p.heads
+                                 ? *reinterpret_cast<const uint4*>(
+                                       p.q + (size_t(token) * p.heads + h0 + own_head) * 512 + d0)
+                                 : uint4{};
+          auto qvals =
+              make_tensor(make_rmem_ptr(reinterpret_cast<const bf16*>(&qbits)), Layout<_8>{});
+          uint2 packed;
+          packed.x = cvt_e4m3x4(to_float(qvals(0)) * inv, to_float(qvals(1)) * inv,
+                                to_float(qvals(2)) * inv, to_float(qvals(3)) * inv);
+          packed.y = cvt_e4m3x4(to_float(qvals(4)) * inv, to_float(qvals(5)) * inv,
+                                to_float(qvals(6)) * inv, to_float(qvals(7)) * inv);
+          *reinterpret_cast<uint2*>(&sQ(own_head, d0)) = packed;
+        }
       }
-      amax = row_max4(amax);
-      uint32_t bits = (__float_as_uint(amax / 448.f) + 0x007fffff) & 0x7f800000;
-      float scale = __uint_as_float(bits);
-      if (lane % 4 == 0) sm.qs[warp][own_head * 16 + group] = bits >> 23;
-      uint2 packed;
-      packed.x = cvt_e4m3x4(vals[0] / scale, vals[1] / scale, vals[2] / scale, vals[3] / scale);
-      packed.y = cvt_e4m3x4(vals[4] / scale, vals[5] / scale, vals[6] / scale, vals[7] / scale);
-      *reinterpret_cast<uint2*>(&sQ(own_head, group * 32 + (lane % 4) * 8)) = packed;
+    } else {
+      const float* qcs = nullptr;
+      if constexpr (Mega) qcs = p.cos_sin + size_t(p.positions[token]) * 64;
+#pragma unroll
+      for (int group = 0; group < 16; ++group) {
+        float vals[8], amax = 1.e-4f;
+        const int d0 = group * 32 + (lane % 4) * 8;
+        const auto qbits = h0 + own_head < p.heads
+                               ? *reinterpret_cast<const uint4*>(
+                                     p.q + (size_t(token) * p.heads + h0 + own_head) * 512 + d0)
+                               : uint4{};
+        auto qvals =
+            make_tensor(make_rmem_ptr(reinterpret_cast<const bf16*>(&qbits)), Layout<_8>{});
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          float x = to_float(qvals(i));
+          if constexpr (Mega) {
+            if (group >= 14)
+              x = to_float(to_bf16(mega_rotate<false>(x, to_float(qvals(i ^ 1)), d0 + i, qcs)));
+          }
+          vals[i] = x;
+          amax = fmaxf(amax, fabsf(x));
+        }
+        amax = row_max4(amax);
+        uint32_t bits = (__float_as_uint(amax / 448.f) + 0x007fffff) & 0x7f800000;
+        float scale = __uint_as_float(bits);
+        if (lane % 4 == 0) sm.qs[warp][own_head * 16 + group] = bits >> 23;
+        uint2 packed;
+        packed.x = cvt_e4m3x4(vals[0] / scale, vals[1] / scale, vals[2] / scale, vals[3] / scale);
+        packed.y = cvt_e4m3x4(vals[4] / scale, vals[5] / scale, vals[6] / scale, vals[7] / scale);
+        *reinterpret_cast<uint2*>(&sQ(own_head, group * 32 + (lane % 4) * 8)) = packed;
+      }
     }
 
     for (int vec = lane; vec < 8 * 32; vec += 32)
@@ -279,29 +347,65 @@ __global__ __launch_bounds__((HeadGroups * 4 + 1) * 32, 1) void decode(Params p)
     auto rScore = thr_mma.partition_fragment_C(cScore);
     clear(rScore);
     auto sKV = make_tensor(make_smem_ptr(reinterpret_cast<E4*>(sm.kv[slot])), KVLayout{});
-#pragma unroll
-    for (int group = 0; group < 16; ++group) {
-      auto sQt = local_tile(sQ, Shape<_16, _32>{}, make_coord(_0{}, group));
-      auto sK = local_tile(sKV, Shape<Int<Tile / 4>, _32>{}, make_coord(worker, group));
-      auto rQ = thr_mma.partition_fragment_A(sQt);
-      auto rK = thr_mma.partition_fragment_B(sK);
+    if constexpr (Scale == ScaleMode::ArbitraryFp32G128) {
+      const float* q_scales = reinterpret_cast<const float*>(sm.qs[warp]);
+      auto rPartial = thr_mma.partition_fragment_C(cScore);
       auto cq = make_tiled_copy_A(Copy_Atom<SM75_U32x4_LDSM_N, E4>{}, mma);
       auto ck = make_tiled_copy_B(Copy_Atom<SM75_U32x2_LDSM_N, E4>{}, mma);
       auto tq = cq.get_slice(lane);
       auto tk = ck.get_slice(lane);
-      auto rqcv = tq.retile_D(rQ);
-      auto rkcv = tk.retile_D(rK);
-      copy(cq, tq.partition_S(sQt), rqcv);
-      copy(ck, tk.partition_S(sK), rkcv);
-      auto sfA = make_tensor<uint8_t>(Layout<_32, _0>{});
-      auto sfB = make_tensor<uint8_t>(Layout<_32, _0>{});
-      sfA(0) = sm.qs[warp][(lane / 4 + (lane % 2) * 8) * 16 + group];
 #pragma unroll
-      for (int n = 0; n < Tile / 32; ++n) {
-        sfB(0) = scale_factor(slot, group, worker * (Tile / 4) + n * 8 + lane / 4);
-        auto score = rScore(_, 0, n);
-        scaled_mma.call(score, make_zip_tensor(rQ(_, 0, 0), sfA), make_zip_tensor(rK(_, n, 0), sfB),
-                        score);
+      for (int g = 0; g < 4; ++g) {
+        clear(rPartial);
+#pragma unroll
+        for (int sub = 0; sub < 4; ++sub) {
+          int group = g * 4 + sub;
+          auto sQt = local_tile(sQ, Shape<_16, _32>{}, make_coord(_0{}, group));
+          auto sK = local_tile(sKV, Shape<Int<Tile / 4>, _32>{}, make_coord(worker, group));
+          auto rQ = thr_mma.partition_fragment_A(sQt);
+          auto rK = thr_mma.partition_fragment_B(sK);
+          auto rqcv = tq.retile_D(rQ);
+          auto rkcv = tk.retile_D(rK);
+          copy(cq, tq.partition_S(sQt), rqcv);
+          copy(ck, tk.partition_S(sK), rkcv);
+          gemm(mma, rQ, rK, rPartial);
+        }
+#pragma unroll
+        for (int i = 0; i < size(rPartial); ++i) {
+          auto c = tScore(i);
+          int h = get<0>(c), n = worker * (Tile / 4) + get<1>(c);
+          if (h < 8) {
+            float qs = q_scales[h * 4 + g];
+            float ks = scale_factor_fp32(slot, g, n);
+            rScore(i) = fmaf(rPartial(i), qs * ks, rScore(i));
+          }
+        }
+      }
+    } else {
+#pragma unroll
+      for (int group = 0; group < 16; ++group) {
+        auto sQt = local_tile(sQ, Shape<_16, _32>{}, make_coord(_0{}, group));
+        auto sK = local_tile(sKV, Shape<Int<Tile / 4>, _32>{}, make_coord(worker, group));
+        auto rQ = thr_mma.partition_fragment_A(sQt);
+        auto rK = thr_mma.partition_fragment_B(sK);
+        auto cq = make_tiled_copy_A(Copy_Atom<SM75_U32x4_LDSM_N, E4>{}, mma);
+        auto ck = make_tiled_copy_B(Copy_Atom<SM75_U32x2_LDSM_N, E4>{}, mma);
+        auto tq = cq.get_slice(lane);
+        auto tk = ck.get_slice(lane);
+        auto rqcv = tq.retile_D(rQ);
+        auto rkcv = tk.retile_D(rK);
+        copy(cq, tq.partition_S(sQt), rqcv);
+        copy(ck, tk.partition_S(sK), rkcv);
+        auto sfA = make_tensor<uint8_t>(Layout<_32, _0>{});
+        auto sfB = make_tensor<uint8_t>(Layout<_32, _0>{});
+        sfA(0) = sm.qs[warp][(lane / 4 + (lane % 2) * 8) * 16 + group];
+#pragma unroll
+        for (int n = 0; n < Tile / 32; ++n) {
+          sfB(0) = scale_factor(slot, group, worker * (Tile / 4) + n * 8 + lane / 4);
+          auto score = rScore(_, 0, n);
+          scaled_mma.call(score, make_zip_tensor(rQ(_, 0, 0), sfA),
+                          make_zip_tensor(rK(_, n, 0), sfB), score);
+        }
       }
     }
 #pragma unroll
@@ -344,39 +448,79 @@ __global__ __launch_bounds__((HeadGroups * 4 + 1) * 32, 1) void decode(Params p)
     }
     // Phase 5: PV. Fold per-candidate V scales into P before FP8 MMA.
     auto sVT = make_tensor(make_smem_ptr(reinterpret_cast<E4*>(sm.kv[slot])), VTLayout{});
-#pragma unroll
-    for (int local_group = 0; local_group < 16 / WarpsPerGroup; ++local_group) {
-      int group = worker * (16 / WarpsPerGroup) + local_group;
+    if constexpr (Scale == ScaleMode::ArbitraryFp32G128) {
+      // Each worker owns 128 output features == one 128-wide V scale group.
       auto rScaled = make_tensor_like(rP);
       float amax = 1.e-10f;
 #pragma unroll
       for (int i = 0; i < size(rP); ++i) {
         int n = get<1>(tPcP(i));
-        rScaled(i) = rP(i) * ue8(scale_factor(slot, group, n));
+        rScaled(i) = rP(i) * scale_factor_fp32(slot, worker, n);
         amax = fmaxf(amax, fabsf(rScaled(i)));
       }
       float ps = row_max4(amax) / 448.f;
+      float ps_inv = 1.f / ps;
       auto rP8 = make_tensor<E4>(shape(rP));
       auto packed = recast<uint32_t>(rP8);
 #pragma unroll
-      for (int i = 0; i < size(packed); ++i)
-        packed(i) = cvt_e4m3x4(rScaled(i * 4) / ps, rScaled(i * 4 + 1) / ps,
-                               rScaled(i * 4 + 2) / ps, rScaled(i * 4 + 3) / ps);
-      auto sV = local_tile(sVT, Shape<_32, Int<Tile>>{}, make_coord(group, _0{}));
-      auto rV = thr_mma.partition_fragment_A(sV);
-      auto tc = make_tiled_copy_A(Copy_Atom<SM120_U8x16_LDSM_T_RAW, E4>{}, mma);
-      auto copy_thread = tc.get_slice(lane);
-      auto rVcv = copy_thread.retile_D(rV);
-      copy(tc, copy_thread.partition_S(sV), rVcv);
-      auto rPV = thr_mma.partition_fragment_C(make_identity_tensor(Shape<_32, _8>{}));
-      clear(rPV);
-      gemm(mma, rV, rP8, rPV);
+      for (int i = 0; i < size(packed); ++i) {
+        packed(i) = cvt_e4m3x4(rScaled(i * 4) * ps_inv, rScaled(i * 4 + 1) * ps_inv,
+                               rScaled(i * 4 + 2) * ps_inv, rScaled(i * 4 + 3) * ps_inv);
+      }
       float s0 = __shfl_sync(0xffffffff, ps, (lane % 4) * 8),
             s1 = __shfl_sync(0xffffffff, ps, (lane % 4) * 8 + 4);
+      auto tc = make_tiled_copy_A(Copy_Atom<SM120_U8x16_LDSM_T_RAW, E4>{}, mma);
+      auto copy_thread = tc.get_slice(lane);
+      auto rPV = thr_mma.partition_fragment_C(make_identity_tensor(Shape<_32, _8>{}));
 #pragma unroll
-      for (int m = 0; m < 2; ++m)
-        for (int v = 0; v < 4; ++v)
-          rO(v, local_group * 2 + m, 0) += rPV(v, m, 0) * (v % 2 ? s1 : s0);
+      for (int local_group = 0; local_group < 16 / WarpsPerGroup; ++local_group) {
+        int group = worker * (16 / WarpsPerGroup) + local_group;
+        auto sV = local_tile(sVT, Shape<_32, Int<Tile>>{}, make_coord(group, _0{}));
+        auto rV = thr_mma.partition_fragment_A(sV);
+        auto rVcv = copy_thread.retile_D(rV);
+        copy(tc, copy_thread.partition_S(sV), rVcv);
+        clear(rPV);
+        gemm(mma, rV, rP8, rPV);
+#pragma unroll
+        for (int m = 0; m < 2; ++m)
+          for (int v = 0; v < 4; ++v)
+            rO(v, local_group * 2 + m, 0) += rPV(v, m, 0) * (v % 2 ? s1 : s0);
+      }
+    } else {
+#pragma unroll
+      for (int local_group = 0; local_group < 16 / WarpsPerGroup; ++local_group) {
+        int group = worker * (16 / WarpsPerGroup) + local_group;
+        auto rScaled = make_tensor_like(rP);
+        float amax = 1.e-10f;
+#pragma unroll
+        for (int i = 0; i < size(rP); ++i) {
+          int n = get<1>(tPcP(i));
+          rScaled(i) = rP(i) * ue8(scale_factor(slot, group, n));
+          amax = fmaxf(amax, fabsf(rScaled(i)));
+        }
+        float ps = row_max4(amax) / 448.f;
+        auto rP8 = make_tensor<E4>(shape(rP));
+        auto packed = recast<uint32_t>(rP8);
+#pragma unroll
+        for (int i = 0; i < size(packed); ++i)
+          packed(i) = cvt_e4m3x4(rScaled(i * 4) / ps, rScaled(i * 4 + 1) / ps,
+                                 rScaled(i * 4 + 2) / ps, rScaled(i * 4 + 3) / ps);
+        auto sV = local_tile(sVT, Shape<_32, Int<Tile>>{}, make_coord(group, _0{}));
+        auto rV = thr_mma.partition_fragment_A(sV);
+        auto tc = make_tiled_copy_A(Copy_Atom<SM120_U8x16_LDSM_T_RAW, E4>{}, mma);
+        auto copy_thread = tc.get_slice(lane);
+        auto rVcv = copy_thread.retile_D(rV);
+        copy(tc, copy_thread.partition_S(sV), rVcv);
+        auto rPV = thr_mma.partition_fragment_C(make_identity_tensor(Shape<_32, _8>{}));
+        clear(rPV);
+        gemm(mma, rV, rP8, rPV);
+        float s0 = __shfl_sync(0xffffffff, ps, (lane % 4) * 8),
+              s1 = __shfl_sync(0xffffffff, ps, (lane % 4) * 8 + 4);
+#pragma unroll
+        for (int m = 0; m < 2; ++m)
+          for (int v = 0; v < 4; ++v)
+            rO(v, local_group * 2 + m, 0) += rPV(v, m, 0) * (v % 2 ? s1 : s0);
+      }
     }
     // Last consumer releases this stage to the loader; other stages can
     // overlap.

@@ -22,11 +22,13 @@ autotuner profiles under ``batch_invariant``.
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import math
-from typing import TYPE_CHECKING, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, List, Optional, Sequence, Tuple, Union
 
 from ...gemm.batch_invariant.generator import CLUSTERS, Knobs, knob_product
+from ...gemm.batch_invariant.heuristic import on_rank_cache_clear
 
 if TYPE_CHECKING:
     from .blocks.epilogue import GroupedEpilogueBlock
@@ -35,6 +37,8 @@ ChainLike = Union[str, "GroupedEpilogueBlock"]
 
 #: How many ranked records per GEMM the autotuner profiles (the Cartesian product over the two GEMMs is the tactic space).
 TOP_K = 3
+#: Compiled objects of GEMM2 among the records handed to the autotuner (:func:`tuned_head`); GEMM1 hands its ranked head.
+TUNE_OBJECTS_GEMM2 = 2
 #: Cycles per node of a chain's term in the exposed-epilogue term (empirical: a thread's dependent fp32 chain runs about one
 #: node of the spec's S-expression per cycle; the term is the same for every part).
 CHAIN_NODE_CYCLES = 1.0
@@ -47,6 +51,34 @@ _EPI_WARPGROUPS_FP4 = 4
 #: token tile per k-tile of which only the live rows are real, the swapped body a narrow one; the dense estimate's HBM floor hides
 #: the difference at a few rows per expert, this term prices it.
 ZERO_FILL_BYTES_PER_CLK = {"sm_107": 24.0, "sm_100": 56.0, "sm_103": 56.0}
+
+
+def object_key(cfg: Knobs) -> Knobs:
+    """The compiled object a ranked record launches: the record without its launch arguments -- a grouped record's raster
+    order and grid (``blocks.compile.object_record``, restated here so the dispatcher imports no kernel module: a raster
+    twin or another grid of a record is that record's object), a swapped record's grid."""
+    if cfg.swap_ab:
+        return dataclasses.replace(cfg, grid_clusters=0)
+    return dataclasses.replace(cfg, raster_along="m", grid_clusters=0)
+
+
+def tuned_head(
+    ranked: Sequence[Knobs], objects: int = TUNE_OBJECTS_GEMM2
+) -> List[Knobs]:
+    """The records of a ranked list the autotuner profiles: in rank order, those of its first ``objects`` compiled objects
+    (the first record always, whatever ``objects``; a later record of an object already kept stays: it compiles nothing).
+    A part of the ranked list in its order, so the dispatcher's pick, the list's first record, is untouched."""
+    objects = max(1, objects)
+    kept: List[Knobs] = []
+    out: List[Knobs] = []
+    for cfg in ranked:
+        key = object_key(cfg)
+        if key not in kept:
+            if len(kept) >= objects:
+                continue
+            kept.append(key)
+        out.append(cfg)
+    return out
 
 
 def active_experts(T: int, k: int, E: int) -> int:
@@ -236,13 +268,13 @@ def exposed_epilogue_cycles(
 ) -> float:
     """The chain work of a CTA's last tile, which no mainloop overlaps (the earlier tiles' epilogues run behind the next tile's
     mainloop through the accumulator stages): a thread's chains times the chain's node cycles. The grouped body computes a
-    row's outputs per thread, the tile's columns split between its epilogue warpgroups (the gated chain pairs two accumulator
-    columns per output); the swapped body computes a weight row's token columns per thread, the whole token tile of them: the
-    quantizing classes' chains run for every column of the tile, and the tile is what the MMA issues whatever the live
-    rows, so the dead columns of a wide tile at a few live rows are priced as work (a class whose guards skip the dead
-    columns' chains pays less here than the term says, which the ranking tolerates: the narrow tile is its pick anyway). The
-    64-row swapped tile gives a thread two weight rows at a quarter of the columns: its busiest thread holds half the chains
-    (plain), a quarter when one of its rows is the gate."""
+    row's outputs per thread, the tile's columns split between its epilogue warpgroups (``epi_warpgroups``: the bf16 classes'
+    two, the block-scaled classes' four; the gated chain pairs two accumulator columns per output); the swapped body computes a
+    weight row's token columns per thread, the whole token tile of them: the quantizing classes' chains run for every column
+    of the tile, and the tile is what the MMA issues whatever the live rows, so the dead columns of a wide tile at a few live
+    rows are priced as work (a class whose guards skip the dead columns' chains pays less here than the term says, which the
+    ranking tolerates: the narrow tile is its pick anyway). The 64-row swapped tile gives a thread two weight rows at a quarter
+    of the columns: its busiest thread holds half the chains (plain), a quarter when one of its rows is the gate."""
     if cfg.swap_ab:
         chains = cfg.tile_n * cfg.tile_m / 128
         if pair and cfg.tile_m < 128:
@@ -389,14 +421,19 @@ def record_cost(
     sm_count: Optional[int] = None,
     in_fmt: str = "bf16",
     nominal: bool = False,
+    *,
+    epi_warpgroups: Optional[int] = None,
     overrides: Optional[dict] = None,
+    fill_fmt: Optional[str] = None,
 ) -> float:
     """The shared contract's cost of one grouped record at the launch's shape ``(rows per expert, n_active x N, K)``, the key
     every class's ``rank_grouped_*`` sorts by: the dense estimate with the MoE ranking's constant overrides
     (`estimate_overrides`, with a class's own ``overrides`` layered on top: its promotion counts and the like; the dense
     dispatcher's constants untouched), times the pair term and the swapped records' tiles term, plus the exposed epilogue
-    chain and the token box's exposed fill; in SM cycles (a launch's fixed cost is the same for both bodies on
-    every measured part, so it is no term)."""
+    chain (over the body's ``epi_warpgroups``: the format's default when not given) and the token box's exposed fill; in SM cycles (a launch's fixed cost is the
+    same for both bodies on every measured part, so it is no term). The class-specific arguments are keyword-only: a class
+    that does not pass them gets the shared defaults. ``fill_fmt``: the token rows' element format for the fill term where it
+    differs from the class's (the mixed classes' e4m3 tokens against the e2m1 weights the class is named by)."""
     import dataclasses
 
     from ...gemm.batch_invariant.heuristic import estimate_cycles
@@ -408,13 +445,15 @@ def record_cost(
 
     canon = dataclasses.replace(cfg, raster_along="m")
     fp4 = in_fmt in FP4_FMTS
+    if epi_warpgroups is None:
+        epi_warpgroups = _EPI_WARPGROUPS_FP4 if fp4 else _EPI_WARPGROUPS
     epi = exposed_epilogue_cycles(
         cfg,
         rows,
         nodes,
         pair,
         scalar_store=fp4,
-        epi_warpgroups=_EPI_WARPGROUPS_FP4 if fp4 else _EPI_WARPGROUPS,
+        epi_warpgroups=epi_warpgroups,
     )
     est = estimate_cycles(
         canon,
@@ -433,7 +472,7 @@ def record_cost(
     return (
         est * pair_term(cfg, rows) * tiles_term(cfg, rows)
         + epi
-        + zero_fill_cycles(cfg, rows, K, family, in_fmt)
+        + zero_fill_cycles(cfg, rows, K, family, fill_fmt or in_fmt)
     )
 
 
@@ -571,6 +610,11 @@ def _rank_grouped(
             out.append(rec)
             seen.add(rec)
     return tuple(out[:k])
+
+
+on_rank_cache_clear(
+    _rank_grouped.cache_clear
+)  # the memo follows the dispatcher's rankings (a device's registered numbers)
 
 
 def default_configs(

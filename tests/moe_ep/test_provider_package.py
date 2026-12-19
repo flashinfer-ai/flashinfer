@@ -2,15 +2,14 @@
 
 import ast
 import hashlib
-from importlib import metadata
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
+from importlib import metadata
+from pathlib import Path
 
 import pytest
-
 
 _PACKAGE_ROOT = Path(__file__).resolve().parents[2] / "flashinfer"
 if not _PACKAGE_ROOT.is_dir():
@@ -78,5 +77,5 @@ getattr(provider, "RubinInferenceGenphaseMegaMoE")
 assert all(sys.modules[name] is value for name, value in foreign.items())
 assert not torch.cuda.is_initialized()
 """
-    environment = dict(os.environ, CUDA_VISIBLE_DEVICES="")
+    environment = dict(os.environ, CUDA_VISIBLE_DEVICES="-1")
     subprocess.run([sys.executable, "-c", script], env=environment, check=True)

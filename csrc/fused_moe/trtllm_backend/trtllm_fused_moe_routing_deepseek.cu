@@ -182,6 +182,13 @@ __global__ void routingMainKernel(KernelParams params) {
   }
 #endif
 
+  // Rows at or beyond the device token count hold no token: this block has nothing to route.
+  // The expert-count initialisation above is the one duty it shares with the other blocks, and
+  // the exit counts as its trigger for the dependent kernels.
+  if (blockIdx.x >= routingActiveTokenCount(params)) {
+    return;
+  }
+
   if (params.mPtrScores != nullptr) {
     // get our assigned thread score; each warp represents one expert group
     float score =
@@ -583,9 +590,11 @@ void run(Data& data, void* stream) {
 
   // Step 2: Permutation pipeline (reads from mPtrTopKPacked written by step 1)
   if (data.mPtrPermutedIdxSize != nullptr) {
+    // Below SM90 (no clusters, no grid sync) the histogram kernels take every batch.
+    int const smMajor = tensorrt_llm::common::getSMVersion() / 10;
     int numThreadsPerCluster = numThreadsHist * NumBlocksPerCluster;
     bool const useSingleCluster =
-        data.mNumTokens <= 1024 && data.mNumTokens * topK <= numThreadsPerCluster;
+        smMajor >= 9 && data.mNumTokens <= 1024 && data.mNumTokens * topK <= numThreadsPerCluster;
     if (!useSingleCluster) {
       FLASHINFER_CHECK(data.mPtrExpertCounts != nullptr,
                        "When #tokens is large, `mPtrExpertCounts` is a required input.");
@@ -596,12 +605,15 @@ void run(Data& data, void* stream) {
     if (useSingleCluster) {
       launchClusterKernel(data, numThreadsHist, stream);
     } else {
-      static int const smCount = tensorrt_llm::common::getMultiProcessorCount();
-      CoopLaunchSMCounts const coopLaunchSMCounts = getCoopLaunchSMCounts(smCount);
+      CoopLaunchSMCounts coopLaunchSMCounts{};
+      if (smMajor >= 9) {
+        static int const smCount = tensorrt_llm::common::getMultiProcessorCount();
+        coopLaunchSMCounts = getCoopLaunchSMCounts(smCount);
+      }
       int const numBlocksCoop = coopLaunchSMCounts.moeSms;
       int const maxTokensCoop = (numBlocksCoop * numThreadsHist * 64) / data.mTopK;
 
-      if (data.mNumTokens <= maxTokensCoop) {
+      if (smMajor >= 9 && data.mNumTokens <= maxTokensCoop) {
         logCoopLaunchSMCounts(coopLaunchSMCounts);
         launchCoopKernel(data, numBlocksCoop, numThreadsHist, stream);
       } else {

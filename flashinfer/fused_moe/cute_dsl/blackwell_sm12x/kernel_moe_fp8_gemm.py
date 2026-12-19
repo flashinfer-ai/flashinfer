@@ -285,6 +285,8 @@ def load_sf_tma(
                 pred=tBpSFB,
             )
         cute.arch.cp_async_mbarrier_arrive_noinc(sf_full + sf_stage)
+        # One cp.async group per stage, so copies into a reused stage never share a group.
+        cute.arch.cp_async_commit_group()
         sf_stage += 1
         if sf_stage == sf_stages:
             sf_stage = i32(0)
@@ -364,6 +366,8 @@ def load_sf_swap(
                 pred=tBpSFB,
             )
         cute.arch.cp_async_mbarrier_arrive_noinc(sf_full + sf_stage)
+        # One cp.async group per stage, so copies into a reused stage never share a group.
+        cute.arch.cp_async_commit_group()
         sf_stage += 1
         if sf_stage == sf_stages:
             sf_stage = i32(0)
@@ -417,6 +421,8 @@ def mma(
 
     cute.arch.mbarrier_wait(sf_full + read_stage, ab_phase)
     copy_scale_s2r(read_stage, tCsSFA, tCsSFB, tCrSFA, tCrSFB, tscale_mn)
+    # Generic-proxy reads of the stage before its TMA (async-proxy) refill.
+    cute.arch.fence_proxy("async.shared", space="cta")
     cute.arch.mbarrier_arrive(sf_empty + read_stage)
 
     cute.arch.mbarrier_wait(ab_full + read_stage, ab_phase)
@@ -435,6 +441,8 @@ def mma(
                 tiledmma, tmp, tCrA[None, None, k_block], tCrB[None, None, k_block], tmp
             )
             if k_block == k_blocks - 1:
+                # Generic-proxy reads of the stage before its TMA (async-proxy) refill.
+                cute.arch.fence_proxy("async.shared", space="cta")
                 cute.arch.mbarrier_arrive(ab_empty + read_stage)
                 read_stage += 1
                 if read_stage == ab_stages:
@@ -448,6 +456,8 @@ def mma(
                 rescale(acc, tmp, tCrSFA, tCrSFB, tscale_mn)
                 cute.arch.mbarrier_wait(sf_full + read_stage, ab_phase)
                 copy_scale_s2r(read_stage, tCsSFA, tCsSFB, tCrSFA, tCrSFB, tscale_mn)
+                # Generic-proxy reads of the stage before its TMA (async-proxy) refill.
+                cute.arch.fence_proxy("async.shared", space="cta")
                 cute.arch.mbarrier_arrive(sf_empty + read_stage)
 
     for k_block in cutlass.range_constexpr(0, k_blocks):
@@ -456,6 +466,8 @@ def mma(
             cute.copy(s2r_a, tAsA_s[None, None, k_next], tCrA_v[None, None, k_next])
             cute.copy(s2r_b, tBsB_s[None, None, k_next], tCrB_v[None, None, k_next])
         if k_block == k_blocks - 1:
+            # Generic-proxy reads of the stage before its TMA (async-proxy) refill.
+            cute.arch.fence_proxy("async.shared", space="cta")
             cute.arch.mbarrier_arrive(ab_empty + read_stage)
             read_stage += 1
             if read_stage == ab_stages:
@@ -771,6 +783,10 @@ class CuteDslSm120MoeFp8Grouped:
                         ab_phase,
                     )
                     tile = cons.get_next_tile(sWork, sfull, sempty)
+                # Retire this warp's own cp.async copies before it exits: they complete only through
+                # cp.async.mbarrier.arrive.noinc, and exiting with copies in flight is undefined in PTX.
+                cute.arch.cp_async_commit_group()
+                cute.arch.cp_async_wait_group(0)
 
             if warp_idx == cfg.load_warp_1:
                 cons = moe_scheduler.MoeSchedConsumer.create(cfg.sched_stages)
@@ -813,6 +829,10 @@ class CuteDslSm120MoeFp8Grouped:
                             sf_phase,
                         )
                     tile = cons.get_next_tile(sWork, sfull, sempty)
+                # Retire this warp's own cp.async copies before it exits: they complete only through
+                # cp.async.mbarrier.arrive.noinc, and exiting with copies in flight is undefined in PTX.
+                cute.arch.cp_async_commit_group()
+                cute.arch.cp_async_wait_group(0)
 
             if cutlass.const_expr(cfg.epi.HAS_STORE_WARP):
                 if warp_idx == cfg.store_warp:

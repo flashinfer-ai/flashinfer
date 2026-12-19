@@ -245,7 +245,6 @@ def _compile_and_create_tensor_api(
 
 @functools.cache
 def _get_compiled_bmm_sm107(
-    batch: int,
     ab_dtype: Type[cutlass.Numeric],
     c_dtype: Type[cutlass.Numeric],
     acc_dtype: Type[cutlass.Numeric],
@@ -323,13 +322,9 @@ def _compile_and_run_bmm_sm107(
                            b_scale_tensor in its epilogue, so no host-side product is needed.
     :param b_scale_tensor: 1-element Float32 tensor on GPU.
     """
-    batch, m, k = a_tensor.shape
-
-    # Get cached compiled kernel (M, N, K are symbolic - kernel handles any size at runtime)
-    # Only batch, dtypes, layouts, and config params are in the cache key
+    # Batch, M, N and K are symbolic, so only dtypes, layouts and config are keyed.
     # Note: cutlass types are hashable but mypy doesn't recognize this
     tensor_api = _get_compiled_bmm_sm107(
-        batch,
         ab_dtype,  # type: ignore[arg-type]
         c_dtype,  # type: ignore[arg-type]
         acc_dtype,  # type: ignore[arg-type]
