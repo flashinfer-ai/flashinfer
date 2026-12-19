@@ -1105,7 +1105,9 @@ def gen_all_modules(
         # SM80 W4A16 MoE (BF16, FP16) and FP4 routing; needs CUDA 12.8's E8M0
         if has_sm80 and get_cuda_version() >= Version("12.8"):
             jit_specs.append(gen_w4a16_moe_sm80_module())
+            jit_specs.append(gen_w4a16_moe_sm80_module(compact=True))
             jit_specs.append(gen_w4a16_moe_sm80_module(f16=True))
+            jit_specs.append(gen_w4a16_moe_sm80_module(f16=True, compact=True))
             jit_specs.append(gen_trtllm_gen_routing_module())  # FP4 MoE routing
         if has_sm90:
             jit_specs.append(gen_gemm_sm90_module())

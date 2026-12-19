@@ -9266,13 +9266,25 @@ class SM80Nvfp4Bf16Runner(MoERunner):
                     f"with the backend config's prepare_weights."
                 )
         # A gated MXFP4 expert may scale its halves apart: [rows, 2], up then gate.
-        halves = gated and self.config.quant.weight is QuantFormat.MXFP4
+        is_mxfp4 = self.config.quant.weight is QuantFormat.MXFP4
+        halves = gated and is_mxfp4
         bytes1 = _w4a16_sm80_geometry(inter * (1 + gated), hidden_size, gated)[3]
         bytes2 = _w4a16_sm80_geometry(hidden_size, inter, False)[3]
+        shapes1 = ((rows, bytes1),)
+        shapes2 = ((rows, bytes2),)
+        if is_mxfp4:
+            bytes1_c = _w4a16_sm80_geometry(
+                inter * (1 + gated), hidden_size, gated, compact=True
+            )[3]
+            bytes2_c = _w4a16_sm80_geometry(
+                hidden_size, inter, False, compact=True
+            )[3]
+            shapes1 = ((rows, bytes1), (rows, bytes1_c))
+            shapes2 = ((rows, bytes2), (rows, bytes2_c))
         expected = {
-            "w1": (((rows, bytes1),), torch.uint8),
+            "w1": (shapes1, torch.uint8),
             "w1_global_scale": (((rows,), (rows, 2))[: 1 + halves], torch.float32),
-            "w2": (((rows, bytes2),), torch.uint8),
+            "w2": (shapes2, torch.uint8),
             "w2_global_scale": (((rows,),), torch.float32),
         }
         for name, (shapes, dtype) in expected.items():

@@ -708,3 +708,178 @@ def test_unified_moe_sm80(case, tokens):
         graph.replay()
         _eq(replayed, layer(act, pack))
         assert not torch.equal(replayed, out)
+
+
+def _pack_mx_pair(w1, s1, w2, s2, act):
+    """Build both compact and legacy packed weights for the same MXFP4 tensors."""
+    gated = act.is_gated
+    try:
+        u1_c, a1 = fm.prepare._mxfp4_scales_to_u5(w1, s1, 1, compact=True)
+        u1_l, _ = fm.prepare._mxfp4_scales_to_u5(w1, s1, 1, compact=False)
+    except ValueError:
+        if not gated:
+            raise
+        u1_c, a1 = fm.prepare._mxfp4_scales_to_u5(w1, s1, 2, compact=True)
+        u1_l, _ = fm.prepare._mxfp4_scales_to_u5(w1, s1, 2, compact=False)
+    u2_c, a2 = fm.prepare._mxfp4_scales_to_u5(w2, s2, 1, compact=True)
+    u2_l, _ = fm.prepare._mxfp4_scales_to_u5(w2, s2, 1, compact=False)
+    a1 = a1.view(len(w1), -1).squeeze(-1).contiguous()
+    a2 = a2.view(len(w2)).contiguous()
+    r1_c = fm.prepare._sm80_pack_weights(w1, u1_c, gated, u5=True, compact=True)
+    r1_l = fm.prepare._sm80_pack_weights(w1, u1_l, gated, u5=True, compact=False)
+    r2_c = fm.prepare._sm80_pack_weights(w2, u2_c, False, u5=True, compact=True)
+    r2_l = fm.prepare._sm80_pack_weights(w2, u2_l, False, u5=True, compact=False)
+    return (r1_c, a1, r2_c, a2), (r1_l, a1, r2_l, a2)
+
+
+@pytest.mark.parametrize("gated", [True, False])
+@pytest.mark.parametrize("h,i", [(512, 256), (320, 192), (192, 64)])
+def test_mxfp4_compact_matches_legacy_bitwise(gated, h, i):
+    """Compact MXFP4 packing (one U5 byte per 32 weights) saves 512 B/tile and is bit-identical
+    to legacy packing across full K, K tail <= 64, gated/non-gated, and every tactic."""
+    torch.manual_seed(7)
+    experts, top_k = 4, 2
+    act = fm.ActivationType.Swiglu if gated else fm.ActivationType.Relu2
+    rows1 = i * (2 if gated else 1)
+    u8 = {"dtype": torch.uint8, "device": "cuda"}
+    w1 = torch.randint(256, (experts, rows1, h // 2), **u8)
+    s1 = torch.randint(118, 124, (experts, rows1, h // 32), **u8)
+    w2 = torch.randint(256, (experts, h, i // 2), **u8)
+    s2 = torch.randint(118, 124, (experts, h, i // 32), **u8)
+    api_rec = fm.prepare_sm80_mxfp4_weights(
+        w1, s1, w2, s2, activation_type=act, num_local_experts=experts,
+        hidden_size=h, intermediate_size=i,
+    )  # fmt: skip
+    (r1_c, a1, r2_c, a2), (r1_l, _, r2_l, _) = _pack_mx_pair(w1, s1, w2, s2, act)
+    assert torch.equal(api_rec["w1"], r1_c) and torch.equal(api_rec["w2"], r2_c)
+    g1_c = fm.prepare._w4a16_sm80_geometry(rows1, h, gated, compact=True)
+    g1_l = fm.prepare._w4a16_sm80_geometry(rows1, h, gated, compact=False)
+    g2_c = fm.prepare._w4a16_sm80_geometry(h, i, False, compact=True)
+    g2_l = fm.prepare._w4a16_sm80_geometry(h, i, False, compact=False)
+    assert r1_c.shape == (experts, g1_c[3]) and r1_l.shape == (experts, g1_l[3])
+    assert r2_c.shape == (experts, g2_c[3]) and r2_l.shape == (experts, g2_l[3])
+    assert r1_c.shape[1] < r1_l.shape[1] and r2_c.shape[1] < r2_l.shape[1]
+    assert (r1_l.shape[1] - r1_c.shape[1]) % 512 == 0
+    assert (r2_l.shape[1] - r2_c.shape[1]) % 512 == 0
+
+    for tokens in (1, 37, 140):
+        x = torch.randn(tokens, h, dtype=torch.bfloat16, device="cuda") / 4
+        ids = torch.randint(experts, (tokens, top_k), dtype=torch.int32, device="cuda")
+        weights = torch.randn(tokens, top_k, device="cuda").softmax(-1)
+        out = torch.empty(tokens, h, dtype=torch.bfloat16, device="cuda")
+        for tactic in W4A16_SM80_TACTICS:
+            oc = _sm80_moe(
+                [x, ids, weights, r1_c, a1, r2_c, a2, out.clone()],
+                i, gated, tokens, tactic=tactic,
+            )  # fmt: skip
+            ol = _sm80_moe(
+                [x, ids, weights, r1_l, a1, r2_l, a2, out.clone()],
+                i, gated, tokens, tactic=tactic,
+            )  # fmt: skip
+            assert torch.equal(oc, ol), (
+                f"mismatch gated={gated} h={h} i={i} t={tokens} tactic={tactic}"
+            )
+            # Also verify finalize=False (returns [tokens * top_k, h])
+            oc_u = _sm80_moe(
+                [x, ids, weights, r1_c, a1, r2_c, a2, None],
+                i, gated, tokens, tactic=tactic,
+            )  # fmt: skip
+            ol_u = _sm80_moe(
+                [x, ids, weights, r1_l, a1, r2_l, a2, None],
+                i, gated, tokens, tactic=tactic,
+            )  # fmt: skip
+            assert torch.equal(oc_u, ol_u)
+
+    # Reject wrong packed width and mixed-format rejection is handled per-matrix.
+    bad = r1_c[:, :-16].contiguous()
+    with pytest.raises(ValueError, match="packed weights"):
+        _sm80_moe(
+            [x, ids, weights, bad, a1, r2_c, a2, out.clone()],
+            i, gated, tokens, tactic=W4A16_SM80_TACTICS[0],
+        )  # fmt: skip
+    # NVFP4 path must reject compact-shaped weights instead of reading them as K/32.
+    with pytest.raises(ValueError, match="packed weights"):
+        _sm80_moe(
+            [x, ids, weights, r1_c, a1, r2_c, a2, out.clone()],
+            i, gated, tokens, tactic=W4A16_SM80_TACTICS[0], allow_compact=False,
+        )  # fmt: skip
+    # Mixed r1/r2 (both directions) work cleanly because each GEMM selects its own module.
+    mix_tactic = W4A16_SM80_TACTICS[3]
+    ol_mix = _sm80_moe(
+        [x, ids, weights, r1_l, a1, r2_l, a2, out.clone()],
+        i, gated, tokens, tactic=mix_tactic,
+    )  # fmt: skip
+    om_cl = _sm80_moe(
+        [x, ids, weights, r1_c, a1, r2_l, a2, out.clone()],
+        i, gated, tokens, tactic=mix_tactic,
+    )  # fmt: skip
+    om_lc = _sm80_moe(
+        [x, ids, weights, r1_l, a1, r2_c, a2, out.clone()],
+        i, gated, tokens, tactic=mix_tactic,
+    )  # fmt: skip
+    assert torch.equal(om_cl, ol_mix) and torch.equal(om_lc, ol_mix)
+    # MXFP8 activation path (extension module compiled with compact scales).
+    codes, sf, _ = _mxfp8(x)
+    x8 = codes.view(torch.float8_e4m3fn)
+    m_c = {"w1": w1, "w2": w2, "r1": r1_c, "r2": r2_c, "w1_g": a1, "w2_g": a2, "act": act}
+    m_l = {"w1": w1, "w2": w2, "r1": r1_l, "r2": r2_l, "w1_g": a1, "w2_g": a2, "act": act}
+    assert torch.equal(
+        _trt(m_c, x8, sf, ids, weights, None, a1, a2, inter=i, num_experts=experts),
+        _trt(m_l, x8, sf, ids, weights, None, a1, a2, inter=i, num_experts=experts),
+    )
+    # compact=True requires u5=True.
+    with pytest.raises(ValueError, match="u5=True"):
+        fm.prepare._sm80_pack_weights(w1, s1, gated, u5=False, compact=True)
+
+
+@pytest.mark.parametrize("i", [96, 128])
+def test_mxfp4_compact_f16_and_long_tail(i):
+    """FP16 (distinct kF16 U5 decoder), 64 < K % 128 < 128 tails (i=96), and full-K kVS (i=128)
+    stay bit-identical to legacy, and public NVFP4 rejects compact-shaped packed weights."""
+    torch.manual_seed(19)
+    experts, top_k, tokens, h, gated = 4, 2, 37, 224, False
+    act = fm.ActivationType.Relu2
+    rows1 = i
+    u8 = {"dtype": torch.uint8, "device": "cuda"}
+    w1 = torch.randint(256, (experts, rows1, h // 2), **u8)
+    s1 = torch.randint(120, 126, (experts, rows1, h // 32), **u8)
+    w2 = torch.randint(256, (experts, h, i // 2), **u8)
+    s2 = torch.randint(120, 126, (experts, h, i // 32), **u8)
+    (r1_c, a1, r2_c, a2), (r1_l, _, r2_l, _) = _pack_mx_pair(w1, s1, w2, s2, act)
+    ids = torch.randint(experts, (tokens, top_k), dtype=torch.int32, device="cuda")
+    weights = torch.randn(tokens, top_k, device="cuda").softmax(-1)
+    # Cover SC==1, SC==2, and SC==4 (both !kVS (64, 3, 4) and kVS (64, 3, 5)) on FP16 and BF16.
+    tactics = (
+        W4A16_SM80_TACTICS[0],
+        W4A16_SM80_TACTICS[3],
+        W4A16_SM80_TACTICS[8],
+        W4A16_SM80_TACTICS[10],
+        W4A16_SM80_TACTICS[-1],
+    )
+    for dtype in (torch.bfloat16, torch.float16):
+        x = torch.randn(tokens, h, dtype=dtype, device="cuda") / 4
+        out = torch.empty(tokens, h, dtype=dtype, device="cuda")
+        for tactic in tactics:
+            oc = _sm80_moe(
+                [x, ids, weights, r1_c, a1, r2_c, a2, out.clone()],
+                i, gated, tokens, tactic=tactic,
+            )  # fmt: skip
+            ol = _sm80_moe(
+                [x, ids, weights, r1_l, a1, r2_l, a2, out.clone()],
+                i, gated, tokens, tactic=tactic,
+            )  # fmt: skip
+            assert torch.equal(oc, ol), f"mismatch dtype={dtype} tactic={tactic}"
+    # Public cutlass_fused_moe NVFP4 path must reject compact-shaped weights.
+    x = torch.randn(tokens, h, dtype=torch.bfloat16, device="cuda") / 4
+    with pytest.raises(ValueError, match="packed weights"):
+        fm.cutlass_fused_moe(
+            input=x,
+            token_selected_experts=ids,
+            token_final_scales=weights,
+            fc1_expert_weights=w1.view(torch.int64),
+            fc2_expert_weights=w2.view(torch.int64),
+            output_dtype=torch.bfloat16,
+            quant_scales=[r1_c, a1, r2_c, a2],
+            activation_type=act,
+            use_packed_weights=False,
+        )

@@ -265,6 +265,7 @@ def gen_w4a16_moe_sm80_module(
     act: Optional[int] = None,
     f16: Union[bool, str] = False,
     out: Optional[str] = None,
+    compact: bool = False,
 ) -> JitSpec:
     """SM80 W4A16 MoE kernels (BF16, or FP16 if ``f16``, or NVFP4 activations; ``f16="acc"``:
     FP16 with the dense GEMM's k128 sums in FP16; ``f16="acc_bf16"``: that dense GEMM alone on a
@@ -274,7 +275,8 @@ def gen_w4a16_moe_sm80_module(
     ``NVFP44Over6Config``) and without fast math if ``disable_fp4_quant_fast_math``
     (FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH), a module each; with ``act`` (an ``ActivationType``)
     the GEMMs' epilogue extensions for that activation. ``out`` ("f16" or "f32"): a BF16 module
-    whose GEMM2 (alone: no finalize, no row scales) writes FP16 or FP32."""
+    whose GEMM2 (alone: no finalize, no row scales) writes FP16 or FP32. ``compact``: one U5 scale
+    byte per 32 weights (512 B per tile, MXFP4 packed weights)."""
     from ..quantization.nvfp4_quantization_utils import nvfp4_4over6_cache_key
 
     archs = current_compilation_context.TARGET_CUDA_ARCHS
@@ -317,6 +319,8 @@ def gen_w4a16_moe_sm80_module(
         if f16 or out not in ("f16", "f32"):
             raise ValueError(f"out={out!r}: 'f16' or 'f32', a BF16 module's")
         defines, name = defines + f" W4A16_SM80_OUT_{out.upper()}", name + f"_out_{out}"
+    if compact:
+        defines, name = defines + " W4A16_SM80_COMPACT_SCALE", name + "_compact"
     nv_internal = jit_env.FLASHINFER_CSRC_DIR / "nv_internal"
     return gen_jit_spec(
         name,
