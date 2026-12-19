@@ -1231,8 +1231,8 @@ __global__ __launch_bounds__(KTraits::NUM_THREADS) void BatchMLAPageAttentionHop
 
 #pragma unroll
       for (uint32_t j = 0; j < 2; ++j) {
-        d[j] += __shfl_xor_sync(0x11111111, d[j], 0x2);
-        d[j] += __shfl_xor_sync(0x11111111, d[j], 0x1);
+        d[j] += __shfl_xor_sync(0xffffffff, d[j], 0x2);
+        d[j] += __shfl_xor_sync(0xffffffff, d[j], 0x1);
         if (lane_idx % 4 == 0) {
           smem_storage.m[warp_idx_in_wg * 16 + j * 8 + lane_idx / 4] = m[j];
           smem_storage.d[warp_idx_in_wg * 16 + j * 8 + lane_idx / 4] = d[j];

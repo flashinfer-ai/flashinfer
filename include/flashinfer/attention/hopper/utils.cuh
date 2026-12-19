@@ -150,7 +150,9 @@ __forceinline__ __device__ auto convert_type(Tensor<Engine, Layout> const& tenso
       convert_op;
   // HACK: this requires tensor to be "contiguous"
   auto frag = convert_op(*reinterpret_cast<const cutlass::Array<From_type, numel>*>(tensor.data()));
-  return make_tensor(make_rmem_ptr<To_type>(&frag), tensor.layout());
+  auto out = make_tensor<To_type>(tensor.layout());
+  cute::copy(make_tensor(make_rmem_ptr<To_type>(&frag), tensor.layout()), out);
+  return out;
 }
 
 template <bool init = false, int wg_wait = 0, typename TensorA, typename TensorB, typename TensorC,
