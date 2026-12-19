@@ -576,9 +576,16 @@ XQA_EXTRA_HEAD_DIM_GROUP_RATIOS: Tuple[Tuple[int, int], ...] = (
     (128, 6),
     (128, 12),
     (128, 16),
+    (256, 3),
     (256, 6),
     (256, 16),
 )
+# Speculative-decode (MTP) forms of the Qwen3.5/3.8-27B attention (head_dim 256,
+# ratio 6, bf16): q_seq_len = 1 + draft tokens, uniform and ragged Q, at the
+# pages vLLM's FlashInfer backend offers off SM10x.
+XQA_SPEC_DEC_HEAD_DIM_GROUP_RATIOS: Tuple[Tuple[int, int], ...] = ((256, 6),)
+XQA_SPEC_DEC_Q_SEQ_LENS: Tuple[int, ...] = (2, 3, 4)
+XQA_SPEC_DEC_PAGE_SIZES: Tuple[int, ...] = (16, 32, 64)
 
 
 def gen_xqa(
@@ -1526,6 +1533,37 @@ def gen_all_modules(
                     has_sm121,
                 )
             )
+        if has_sm90 or has_sm120 or has_sm121:
+            for (
+                (xqa_head_size, xqa_head_grp_size),
+                fp8_kv_cache,
+                token_per_page,
+                q_seq_len,
+                use_ragged_q,
+            ) in product(
+                XQA_SPEC_DEC_HEAD_DIM_GROUP_RATIOS,
+                xqa_fp8_kv_cache_,
+                XQA_SPEC_DEC_PAGE_SIZES,
+                XQA_SPEC_DEC_Q_SEQ_LENS,
+                [False, True],
+            ):
+                # Ragged Q yields the uniform module's name unless it changes
+                # the build (SM90 targets only); dedup below drops the repeat.
+                jit_specs.append(
+                    gen_xqa_module(
+                        input_dtype=torch.bfloat16,
+                        kv_cache_dtype=(
+                            torch.float8_e4m3fn if fp8_kv_cache else torch.bfloat16
+                        ),
+                        page_size=token_per_page,
+                        head_dim=xqa_head_size,
+                        head_group_ratio=xqa_head_grp_size,
+                        use_sliding_window=False,
+                        output_dtype=torch.bfloat16,
+                        q_seq_len=q_seq_len,
+                        use_ragged_q=use_ragged_q,
+                    )
+                )
 
     if has_sm90:
         jit_specs.append(gen_mla_swa_sm90_module())

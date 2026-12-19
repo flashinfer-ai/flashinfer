@@ -322,18 +322,21 @@ def test_mxfp8_quantize_is_prebuilt_for_every_sm10x_and_newer(monkeypatch, arch)
     assert "gen_mxfp8_quantization_sm100_module" in registered
 
 
-def _xqa_stub(
-    input_dtype,
-    kv_cache_dtype,
-    page_size,
-    head_dim,
-    head_group_ratio,
-    use_sliding_window,
-    output_dtype,
-):
-    return SimpleNamespace(
-        name=f"xqa:{head_dim}:{head_group_ratio}:{use_sliding_window}"
+def _xqa_stub(*args, q_seq_len=1, use_ragged_q=False, **kwargs):
+    names = (
+        "input_dtype",
+        "kv_cache_dtype",
+        "page_size",
+        "head_dim",
+        "head_group_ratio",
+        "use_sliding_window",
+        "output_dtype",
     )
+    a = {**dict(zip(names[: len(args)], args, strict=True)), **kwargs}
+    name = f"xqa:{a['head_dim']}:{a['head_group_ratio']}:{a['use_sliding_window']}"
+    if q_seq_len > 1:
+        name += f":q{q_seq_len}:p{a['page_size']}"
+    return SimpleNamespace(name=name)
 
 
 @pytest.mark.cpu_only
@@ -357,6 +360,11 @@ def test_xqa_extra_head_group_ratios(monkeypatch, arch, expected):
         assert extra <= registered
     else:
         assert not extra & registered
+    spec_dec = {f"xqa:256:6:False:q{q}:p{p}" for q in (2, 3, 4) for p in (16, 32, 64)}
+    if expected:
+        assert spec_dec <= registered
+    else:
+        assert not spec_dec & registered
     # The 1/2/4/8 product is unchanged.
     assert "xqa:256:8:False" in registered
 
