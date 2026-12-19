@@ -17,6 +17,7 @@
 // clang-format off
 // Include order matters: headers → config (defines Ktraits) → kernel (uses Ktraits)
 #include <algorithm>
+#include <cstdint>
 #include <flashinfer/norm/ln_silu_headers.cuh>
 #include "rmsnorm_silu_config.inc"
 #include <flashinfer/norm/ln_fwd_silu_kernel.cuh>
@@ -26,9 +27,23 @@
 
 void rmsnorm_silu(TensorView output, TensorView input, TensorView weight, double eps,
                   TensorView workspace, TensorView scale_row_out, int64_t sm_count) {
-  CHECK_LAST_DIM_CONTIGUOUS_INPUT(input);
-  CHECK_LAST_DIM_CONTIGUOUS_INPUT(output);
-  CHECK_LAST_DIM_CONTIGUOUS_INPUT(weight);
+  // The kernel indexes packed rows through the vector types selected by the JIT.
+  // A contiguous slice can still start partway through a vector.
+  auto check_layout = [](TensorView tensor, size_t alignment, const char* name) {
+    CHECK_CUDA(tensor);
+    check_contiguous(tensor, name);
+    TVM_FFI_CHECK(reinterpret_cast<uintptr_t>(tensor.data_ptr()) % alignment == 0, ValueError)
+        << name << " must be aligned to " << alignment << " bytes";
+  };
+  check_layout(input, alignof(Ktraits::Ivec::Vec_type), "input");
+  check_layout(weight, alignof(Ktraits::Wvec::Vec_type), "weight");
+  check_layout(output, alignof(Ktraits::Ovec::Vec_type), "out");
+  if (isFP4Out) {
+    CHECK_DEVICE(input, scale_row_out);
+    // One E4M3 scale per 16 elements, stored as a vector by lane zero.
+    using ScaleVec = Vec<nv_fp8_e4m3, 32 * Ktraits::NUM_ELTS / 16>;
+    check_layout(scale_row_out, alignof(ScaleVec::Vec_type), "block_scale");
+  }
   CHECK_DEVICE(input, weight);
   CHECK_DIM(2, input);
   CHECK_DIM(2, output);
