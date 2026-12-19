@@ -5910,16 +5910,25 @@ def _validate_bf16_output_dtype(dtype: torch.dtype):
         )
 
 
+# cuDNN's heuristic plan list depends on cache_m: small-M kernels are only
+# offered by graphs built at a small cache_m (MXFP8 at M <= 64 on B200).
+_CUDNN_SHARED_CACHE_M_TIERS = (8, 64)
+
+
 def _cudnn_override_cache_m(tuning_config, actual_m: int, shared: bool) -> int:
     """cache_m of a cuDNN override-shape graph.
 
-    Tuning enumerates and times (engine, knobs) tactics on one all-plans graph
-    per problem with M left out (``shared``) instead of one per M bucket;
-    serving builds only the tuned tactic at the bucket's ``cache_m``.
+    Tuning enumerates and times (engine, knobs) tactics on a few all-plans
+    graphs per problem, one per M tier (``shared``), instead of one per M
+    bucket; serving builds only the tuned tactic at the bucket's ``cache_m``.
     """
+    cache_m = _effective_cache_m(tuning_config, actual_m)
     if shared:
-        return _OVERRIDE_SHAPE_CACHE_M
-    return _effective_cache_m(tuning_config, actual_m)
+        return next(
+            (t for t in _CUDNN_SHARED_CACHE_M_TIERS if cache_m <= t),
+            _OVERRIDE_SHAPE_CACHE_M,
+        )
+    return cache_m
 
 
 def _times_on_shared_cudnn_graph(tactic) -> bool:

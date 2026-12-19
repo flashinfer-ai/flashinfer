@@ -1,8 +1,8 @@
-"""cuDNN GEMM runners tune on one shared all-plans graph and serve per bucket.
+"""cuDNN GEMM runners tune on shared all-plans graphs and serve per bucket.
 
 Tuning enumerates and times (engine, knobs) tactics on one policy=ALL
-override-shape graph per problem with M left out; a later call builds only the
-tuned tactic at its bucket's cache_m. The fp8 runner is covered in
+override-shape graph per problem and M tier instead of one per M bucket; a
+later call builds only the tuned tactic at its bucket's cache_m. The fp8 runner is covered in
 test_autotuner_bmm_fp8.py.
 """
 
@@ -101,7 +101,10 @@ def test_cudnn_tuning_shares_one_all_plans_graph(op, monkeypatch):
     with autotune(tune_mode=True):
         run(256)  # tunes every bucket up to 256
     all_plans = {cache_m for cache_m, tactic in builds if tactic == 0}
-    assert all_plans == {gemm_base._OVERRIDE_SHAPE_CACHE_M}
+    assert all_plans == {
+        *gemm_base._CUDNN_SHARED_CACHE_M_TIERS,
+        gemm_base._OVERRIDE_SHAPE_CACHE_M,
+    }
 
     builds.clear()
     run(100)  # bucket 128: built for the tuned tactic only
