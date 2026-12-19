@@ -54,8 +54,6 @@ from .fp4_common import (
     # PTX intrinsics - basic ops
     st_global_u64,
     get_ptr_as_int64,
-    get_smem_ptr_as_int32,
-    ld_shared_v4_u32,
     rcp_approx_ftz,
     fmin_f32,
     fmax_f32,
@@ -87,33 +85,9 @@ from .fp4_common import (
     quantize_and_pack_16,
     # Helper functions for Float32 shared memory processing
     load_f32_16_from_smem,
+    load_8_half2_from_smem,
     compute_y_and_max_abs_f32,
 )
-
-
-@cute.jit
-def _load_8_half2_from_smem(
-    sX: cute.Tensor,
-    sW: cute.Tensor,
-    row_idx: Int32,
-    col_offset: Int32,
-    row_stride: int,
-):
-    """Load 16 packed fp16/bf16 values from each shared-memory tile."""
-    x_h2 = cute.make_rmem_tensor((8,), Uint32)
-    w_h2 = cute.make_rmem_tensor((8,), Uint32)
-    base = row_idx * row_stride + col_offset
-
-    x_addr0 = get_smem_ptr_as_int32(sX, base)
-    x_addr1 = get_smem_ptr_as_int32(sX, base + Int32(8))
-    x_h2[0], x_h2[1], x_h2[2], x_h2[3] = ld_shared_v4_u32(x_addr0)
-    x_h2[4], x_h2[5], x_h2[6], x_h2[7] = ld_shared_v4_u32(x_addr1)
-
-    w_addr0 = get_smem_ptr_as_int32(sW, base)
-    w_addr1 = get_smem_ptr_as_int32(sW, base + Int32(8))
-    w_h2[0], w_h2[1], w_h2[2], w_h2[3] = ld_shared_v4_u32(w_addr0)
-    w_h2[4], w_h2[5], w_h2[6], w_h2[7] = ld_shared_v4_u32(w_addr1)
-    return x_h2, w_h2
 
 
 # =============================================================================
@@ -767,7 +741,7 @@ class AddRMSNormFP4QuantKernel:
 
                     if cutlass.const_expr(block_size == 16):
                         if cutlass.const_expr(cluster_n == 1):
-                            h_h2, w_h2 = _load_8_half2_from_smem(
+                            h_h2, w_h2 = load_8_half2_from_smem(
                                 sH,
                                 sW,
                                 row_in_block,

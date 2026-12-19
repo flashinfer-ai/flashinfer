@@ -56,6 +56,7 @@ from .fp4_common import (
     ue8m0_to_output_scale,
     # Helper functions for block processing
     load_8_half2,
+    load_8_half2_from_smem,
     half2_mul_8,
     half2_max_abs_8,
     half2_to_float16,
@@ -95,6 +96,7 @@ class RMSNormFP4QuantKernel:
         is_fp16: bool,
         sm_version: int | None = None,
         scale_format: str | None = None,  # "e4m3" or "ue8m0", None = auto
+        stage_weight: bool = False,
     ):
         self.dtype = dtype
         self.H = H
@@ -117,6 +119,9 @@ class RMSNormFP4QuantKernel:
 
         # Compute cluster size
         self.cluster_n = self._compute_cluster_n(H, dtype, self.sm_version)
+        # Stage W next to X so that the quantization pass reads both from shared
+        # memory (single-CTA path only).
+        self.stage_weight = stage_weight and self.cluster_n == 1
 
         # H per CTA for cluster case
         self.H_per_cta = H // self.cluster_n
@@ -241,8 +246,10 @@ class RMSNormFP4QuantKernel:
 
     def _smem_size_in_bytes(self) -> int:
         """Calculate shared memory requirement."""
-        # Input tile
+        # Input tile, plus the weight tile when it is staged
         tile_bytes = self.rows_per_block * self.cols_per_tile * (self.dtype.width // 8)
+        if self.stage_weight:
+            tile_bytes *= 2
 
         # Reduction buffer (with cluster support)
         if self.cluster_n == 1:
@@ -373,6 +380,12 @@ class RMSNormFP4QuantKernel:
             cute.make_ordered_layout(tiler_mn, order=(1, 0)),
             byte_alignment=16,
         )
+        if cutlass.const_expr(self.stage_weight):
+            sW = smem.allocate_tensor(
+                mW.element_type,
+                cute.make_ordered_layout(tiler_mn, order=(1, 0)),
+                byte_alignment=16,
+            )
 
         # Reduction buffer (with cluster support)
         if cutlass.const_expr(cluster_n == 1):
@@ -414,9 +427,7 @@ class RMSNormFP4QuantKernel:
             mW.layout, cute.make_layout((tiler_mn[0],), stride=(0,))
         )
         mW_2d = cute.make_tensor(mW.iterator, mW_expanded_layout)
-        _ = cute.local_tile(
-            mW_2d, tiler_mn, (0, cluster_y)
-        )  # gW unused but call needed
+        gW = cute.local_tile(mW_2d, tiler_mn, (0, cluster_y))
 
         # ==================================================================
         # Create TiledCopy for sum-of-squares phase
@@ -437,6 +448,10 @@ class RMSNormFP4QuantKernel:
         tXsX = thr_copy_X.partition_D(sX)
         tXcX = thr_copy_X.partition_S(cX)
 
+        if cutlass.const_expr(self.stage_weight):
+            tWgW = thr_copy_X.partition_S(gW)
+            tWsW = thr_copy_X.partition_D(sW)
+
         # Register fragments
         tXrX = cute.make_fragment_like(tXgX)
 
@@ -453,6 +468,10 @@ class RMSNormFP4QuantKernel:
         # ==================================================================
         if row_in_bounds:
             cute.copy(copy_atom_load_async, tXgX, tXsX, pred=tXpX)
+            # Loaded now, W's latency hides behind the reduction instead of
+            # following it in the quantization pass.
+            if cutlass.const_expr(self.stage_weight):
+                cute.copy(copy_atom_load_async, tWgW, tWsW, pred=tXpX)
 
         cute.arch.cp_async_commit_group()
         cute.arch.cp_async_wait_group(0)
@@ -508,15 +527,16 @@ class RMSNormFP4QuantKernel:
                 if sf_idx < num_sf_blocks_per_row:
                     block_start = sf_idx * block_size
 
-                    # =======================================================
-                    # Load elements from GLOBAL MEMORY as Half2
-                    # =======================================================
-
                     if cutlass.const_expr(block_size == 16):
                         # Load 16 elements as 8 half2 pairs
-                        x_h2, w_h2 = load_8_half2(
-                            mX, mW, actual_row_idx, block_start, H
-                        )
+                        if cutlass.const_expr(self.stage_weight):
+                            x_h2, w_h2 = load_8_half2_from_smem(
+                                sX, sW, row_in_block, block_start, self.cols_per_tile
+                            )
+                        else:
+                            x_h2, w_h2 = load_8_half2(
+                                mX, mW, actual_row_idx, block_start, H
+                            )
 
                         # Multiply x * w and compute max_abs
                         if cutlass.const_expr(is_fp16):
@@ -575,14 +595,24 @@ class RMSNormFP4QuantKernel:
 
                     else:
                         # block_size == 32: Process in 2 chunks of 16
-                        # Load chunk 0 (first 16 elements)
-                        x_h2_c0, w_h2_c0 = load_8_half2(
-                            mX, mW, actual_row_idx, block_start, H
-                        )
-                        # Load chunk 1 (next 16 elements)
-                        x_h2_c1, w_h2_c1 = load_8_half2(
-                            mX, mW, actual_row_idx, block_start + Int32(16), H
-                        )
+                        if cutlass.const_expr(self.stage_weight):
+                            x_h2_c0, w_h2_c0 = load_8_half2_from_smem(
+                                sX, sW, row_in_block, block_start, self.cols_per_tile
+                            )
+                            x_h2_c1, w_h2_c1 = load_8_half2_from_smem(
+                                sX,
+                                sW,
+                                row_in_block,
+                                block_start + Int32(16),
+                                self.cols_per_tile,
+                            )
+                        else:
+                            x_h2_c0, w_h2_c0 = load_8_half2(
+                                mX, mW, actual_row_idx, block_start, H
+                            )
+                            x_h2_c1, w_h2_c1 = load_8_half2(
+                                mX, mW, actual_row_idx, block_start + Int32(16), H
+                            )
 
                         # Multiply and compute max_abs for both chunks
                         if cutlass.const_expr(is_fp16):
@@ -693,6 +723,7 @@ def _get_compiled_kernel(
     scale_format: str,
     is_sf_swizzled_layout: bool,
     enable_pdl: bool = False,
+    stage_weight: bool = False,
 ) -> Callable:
     """
     Get a compiled kernel closure that takes torch.Tensor directly.
@@ -710,6 +741,7 @@ def _get_compiled_kernel(
         is_fp16=is_fp16,
         sm_version=sm_version,
         scale_format=scale_format,
+        stage_weight=stage_weight,
     )
 
     # Use symbolic size for dynamic M dimension
@@ -986,6 +1018,10 @@ def rmsnorm_fp4quant(
         actual_scale_format,
         is_sf_swizzled_layout,
         enable_pdl,
+        # A staged W doubles the CTA's shared memory: it pays off while the kernel
+        # is latency-bound and costs occupancy once it is bandwidth-bound. Same
+        # bound as the fused-add kernel's SM100 launch config.
+        hidden_size * batch_size < (1 << 22),
     )
     tensor_api(
         input_2d.contiguous(),
