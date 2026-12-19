@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <cfloat>
 #include <cmath>
 
 #include "../../utils/layout.cuh"
@@ -561,7 +562,7 @@ struct SoftmaxFused {
 
       float sum = row_sum(mi);
 
-      float inv_sum = (sum == 0.f || sum != sum) ? 0.f : 1.f / sum;
+      float inv_sum = (sum < FLT_MIN || sum != sum) ? 0.f : 1.f / sum;
 
       CUTLASS_PRAGMA_UNROLL
       for (int ni = 0; ni < size<1>(o_store_reduction_view); ++ni) {
