@@ -332,6 +332,8 @@ def _check(
     ``b`` ``(batch, K, N)`` (or the trtllm weight) and ``out`` ``(batch, M, N)`` on one device;
     True: ``b`` is the trtllm backend's prepared weight."""
     _one_device(_DEV_FP8, a, b, out, *scales)
+    if any(s.numel() != 1 for s in scales):
+        raise ValueError("FP8 GEMM scales must be scalar (tensorwide FP32)")
     if a.dtype not in _FMT or b.dtype not in _FMT:
         raise ValueError(f"FP8 GEMM requires FP8 operands, got {a.dtype} and {b.dtype}")
     k = int(a.shape[2])

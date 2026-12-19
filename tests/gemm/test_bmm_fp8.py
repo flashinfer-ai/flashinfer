@@ -318,8 +318,9 @@ def test_bmm_fp8_cutlass_pdl_waits_for_scale(m: int, api: str) -> None:
     op = bmm_fp8 if api == "bmm_fp8" else mm_fp8
     if not op.is_backend_supported("cutlass", major * 10 + minor):
         pytest.skip(f"{api} has no cutlass backend on this GPU.")
-    if major == 12:
-        # SM12x runs a different CUTLASS kernel, with copy kernels before it.
+    if major in (8, 12):
+        # SM12x runs a different CUTLASS kernel, with copy kernels before it, and
+        # SM8x runs its own dense GEMM; the helper kernel needs griddepcontrol.
         pytest.skip("Covers the SM100-family CUTLASS FP8 GEMM only.")
     torch.manual_seed(0)
     n = k = 4096

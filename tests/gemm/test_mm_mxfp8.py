@@ -602,9 +602,11 @@ def test_mm_mxfp8_cute_dsl_waits_for_pdl_producer(m, n, k, auto_tuning):
     """The cute-dsl GEMM launches with PDL; it must not read the weight or its
     scales before the kernel that writes them has finished."""
     _skip_if_unsupported("cute-dsl")
+    major, minor = get_compute_capability(torch.device("cuda"))
+    if major == 8:
+        pytest.skip("SM8x runs no CuTe-DSL kernel")
     from torch.utils.cpp_extension import load_inline
 
-    major, minor = get_compute_capability(torch.device("cuda"))
     producer = load_inline(
         name="test_mm_mxfp8_pdl_producer",
         cpp_sources=[
