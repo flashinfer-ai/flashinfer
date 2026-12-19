@@ -27,6 +27,7 @@ boundary, enough to double the error), so the relative RMSE is about 0.0025
 
 from __future__ import annotations
 
+import math
 import warnings
 
 import pytest
@@ -1223,6 +1224,99 @@ def _gemms(moe, m, weights):
         for op, _ in _plan_launches(moe, m, weights)
         if type(op).__name__ == "GroupedGemm"
     ]
+
+
+def test_firefly_w256_rotation_scope():
+    """Leave single-row experts and mixed pair counts near a boundary in the original order; else the
+    pair rows most experts have."""
+    from flashinfer.experimental.firefly.schedule import rotate_w256
+
+    # 22 routes per token, 512 experts. The mean crosses 256 and 512 near 5958 and 11916 tokens.
+    for m in (4096, 6144, 6732, 10929, 12288, 12991):
+        assert rotate_w256(m, 22, 512) == 0
+    for m in (6733, 8192, 10928):
+        assert rotate_w256(m, 22, 512) == 2
+    for m in (12992, 13312, 14336, 16384):
+        assert rotate_w256(m, 22, 512) == 3
+    assert rotate_w256(10240, 8, 256) == 2
+
+
+def test_firefly_w256_rotation():
+    """Compare the kernel's stateless step with the closed form for each pair rank."""
+    from flashinfer.experimental.firefly.gemm import _w256_next, _w256_rotation
+
+    assert _w256_rotation(0, 4, 2) == (0, 0, 0)
+    for rows in (2, 3, 4):
+        for g in (1, 2, 3, 4, 36, 37, 38, 39, 40, 50, 52, 53, 54, 55, 56, 74, 76, 106):
+            for width in (1, 3, 4, 8, 9, 10, 14, 16, 18, 28, 32):
+                params = _w256_rotation(g, width, rows)
+                u = math.gcd(g, width)
+                d = math.gcd(g // u, rows)
+                q = rows * width // (u * d)
+                # the original order already balances the period exactly when d == 1
+                assert (params[1] == 0) == (d == 1)
+                for rank in range(g):
+                    visits = [0] * rows
+                    j = rank
+                    for i in range(q * d):
+                        shift = u * (i // q) if d > 1 else 0
+                        assert j == i * g + (rank + shift) % g
+                        visits[j // width % rows] += 1
+                        nxt = _w256_next(j, params)
+                        assert nxt > j
+                        j = nxt
+                    # Equal work for costs repeating every `rows` pair rows.
+                    assert visits == [width // u] * rows
+
+
+@pytest.mark.parametrize("groups", [(76,), (36, 40), (39, 37), (38, 38), (56, 50)])
+def test_firefly_w256_rotation_coverage(groups):
+    """A partial last wave can end different ranks early. Cover both lists exactly once."""
+    from flashinfer.experimental.firefly.gemm import (
+        GroupedGemm,
+        _w256_next,
+        _w256_rotation,
+    )
+    from flashinfer.experimental.firefly.locality import SmTable
+
+    table = SmTable((), tuple(2 * g for g in groups)) if len(groups) == 2 else None
+    for width in (1, 4, 9, 14, 18):
+        op = GroupedGemm(
+            256 * width * len(groups),
+            2048,
+            128,
+            128,
+            256,
+            5,
+            False,
+            two_cta=True,
+            w256=True,
+            x_gather=True,
+            x_sf_gather=3,
+            unit_a_gs=True,
+            die=table,
+            wsplit=64 if table else 0,
+        )
+        op.set_w256_grid(2 * sum(groups), 3)
+        steps = tuple(_w256_rotation(g, width, 3) for g in groups)
+        assert op.rotation == (steps if any(u for _, u, _ in steps) else ())
+        rows = {0, 1, 127}
+        for g in groups:
+            for n in (g, 2 * g, 7 * g):
+                rows.update(((n - 1) // width, n // width, n // width + 1))
+        for count in rows:
+            size = count * width
+            seen = set()
+            for die, g in enumerate(groups):
+                for rank in range(g):
+                    j = rank
+                    while j < size:
+                        row, col = divmod(j, width)
+                        tile = (row * len(groups) + die) * width + col
+                        assert tile not in seen
+                        seen.add(tile)
+                        j = _w256_next(j, op.rotation[die]) if op.rotation else j + g
+            assert seen == set(range(size * len(groups)))
 
 
 @pytest.mark.skipif(_sm107(), reason="SM100 / SM103 gate/up pairing rules")
