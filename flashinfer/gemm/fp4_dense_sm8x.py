@@ -958,7 +958,8 @@ def sm8x_mm_fp4_quantize_a(
     contiguous, ``a_global_scale`` FP32 [1], ``b`` ``[K/2, N]`` uint8 (the transposed weight),
     ``b_descale`` 128x4-swizzled bytes; ``nvfp4_4over6`` resolved as ``fp4_quantize`` does.
     Each k128 is summed in FP32; on SM86 and SM89 the autotuner may instead pick the candidate
-    that sums it in FP16, which loses products below FP16's subnormal range."""
+    that sums it in FP16, which loses products below FP16's subnormal range. An internal hook
+    for vLLM's linear layers, not exported from ``flashinfer``."""
     nvfp4_4over6_config = resolve_nvfp4_4over6(nvfp4_4over6)
     m, n = int(a.shape[0]), int(b.shape[1])
     k = 2 * int(b.shape[0])
