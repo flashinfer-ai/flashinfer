@@ -10598,6 +10598,198 @@ def _check_mm_fp4_problem_size(
     return True
 
 
+def _fp4_short_scale_message(
+    name: str,
+    have: int,
+    need: int,
+    rows: int,
+    cols: int,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    block_size: int,
+    a_is_128x4: bool,
+) -> str:
+    eight_by_four = name == "a_descale" and not a_is_128x4
+    return (
+        f"{name} has {have} bytes of storage behind its data pointer, but the "
+        f"{'8x4' if eight_by_four else '128x4'} block-scale layout for this "
+        f"call reads {need} ({rows} padded rows of {cols} scales, in the "
+        f"quantizer's row-major orientation); the backend would read past the "
+        f"tensor's end. Quantize with that layout (fp4_quantize's "
+        f"{'is_sf_8x4_layout=True' if eight_by_four else 'default'}) rather "
+        f"than passing a linear "
+        f"({a.shape[0] if name == 'a_descale' else b.shape[1]}, "
+        f"{a.shape[1] * 2 // block_size}) array of scales."
+        + (
+            ""
+            if name == "a_descale"
+            else " Pass B's scales transposed, as the quantizer's output .T."
+        )
+    )
+
+
+# The scale checks run on every mm_fp4 call, once per backend asked in auto mode.
+# On the passing path this one reads only the element count and size, storage
+# size and offset (the transposed-copy check reads strides); messages are built
+# on failure.
+def _fp4_short_scale_check(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    a_descale: torch.Tensor,
+    b_descale: torch.Tensor,
+    block_size: int,
+    a_is_128x4: bool,
+    sf_m: int,
+    sf_n: int,
+    sf_k: int,
+) -> Optional[str]:
+    problems = None
+    for name, t, rows in (
+        ("a_descale", a_descale, sf_m),
+        ("b_descale", b_descale, sf_n),
+    ):
+        size = t.element_size()
+        have = (
+            t.untyped_storage().nbytes() - t.storage_offset() * size if t.numel() else 0
+        )
+        need = rows * sf_k * size
+        if have < need:
+            problems = problems or []
+            problems.append(
+                _fp4_short_scale_message(
+                    name, have, need, rows, sf_k, a, b, block_size, a_is_128x4
+                )
+            )
+    return " ".join(problems) if problems else None
+
+
+def _fp4_scale_matrix(t: torch.Tensor) -> torch.Tensor:
+    # The 2-D matrix a scale tensor of another rank holds once its size-1
+    # dimensions are dropped, such as a (1, r, c) or an (r, 1, c) tensor; the
+    # tensor itself otherwise. Layout dims are at least 4, so squeeze() never
+    # drops one of them. A backend that reads the bytes at the data pointer
+    # reads such a tensor as it reads that matrix.
+    if t.dim() != 2:
+        matrix = t.squeeze()
+        if matrix.dim() == 2:
+            return matrix
+    return t
+
+
+def _fp4_transposed_copy(t: torch.Tensor, rows: int, cols: int) -> bool:
+    # A contiguous (cols, rows) tensor, or a (rows, cols) tensor whose strides are
+    # those of a transposed contiguous one. Layout dims are at least 4, so no size-1
+    # dimension makes the stride test differ from t.t().is_contiguous().
+    if t.dim() != 2 or rows == cols:
+        return False
+    if t.is_contiguous():
+        return tuple(t.shape) == (cols, rows)
+    return tuple(t.shape) == (rows, cols) and t.stride() == (1, rows)
+
+
+def _fp4_short_scale_problem(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    a_descale: torch.Tensor,
+    b_descale: torch.Tensor,
+    block_size: int,
+) -> Optional[str]:
+    """Return a message when a block-scale tensor cannot hold the layout a backend reads.
+
+    A 128x4 backend reads the scales from the data pointer, whatever the
+    tensor's shape. It reads rows padded to a multiple of 128 and columns
+    padded to a multiple of 4. A tensor with fewer bytes behind its data
+    pointer is read past its end. That gives wrong values with no error, so
+    such a tensor is rejected. A tensor with enough bytes passes, whatever its
+    shape. The byte count cannot tell a linear array on a large enough buffer
+    (for example m a multiple of 128) from the layout.
+
+    Returns ``None`` when both scale tensors pass. Otherwise returns one message
+    per rejected tensor, joined with spaces.
+    """
+    sf_m, sf_n, sf_k = _calculate_block_scale_dims(
+        a.shape[0], b.shape[1], a.shape[1] * 2, block_size
+    )
+    return _fp4_short_scale_check(
+        a, b, a_descale, b_descale, block_size, True, sf_m, sf_n, sf_k
+    )
+
+
+def _fp4_scale_byte_order_problem(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    a_descale: torch.Tensor,
+    b_descale: torch.Tensor,
+    block_size: int,
+    a_is_128x4: bool = True,
+) -> Optional[str]:
+    """Describe a 128x4 block-scale tensor that is a transposed copy of the quantizer output.
+
+    The CUTLASS, b12x and TRT-LLM backends, and CuTe DSL on SM100, read the scale
+    tensors' bytes from the data pointer in the order fp4 quantization writes
+    them. The SM12x CuTe DSL path checks shape and stride itself. For the others,
+    shape and strides do not change what they read. So any tensor over the
+    quantizer's bytes gives the documented result: A's scales as returned, the
+    transpose of B's, a view of either, or a reshape to another shape. A copy
+    that holds the same values in a different byte order gives a wrong result.
+    Shape and strides identify two such copies of an ``(r, c)`` quantizer output
+    when ``r != c``. One is a contiguous ``(c, r)`` tensor, a contiguous copy of
+    the transpose. The other is an ``(r, c)`` tensor with transposed strides,
+    that copy transposed back. The quantizer output reshaped to
+    ``(c, r)`` looks the same as the first copy and is rejected too. This check
+    looks only at 2-D shapes and strides. A tensor of another rank whose other
+    dimensions have size 1, such as a batch of one, is checked as the 2-D matrix
+    it holds; other layouts are left to the backend. A's scales
+    are checked only when ``a_is_128x4``; TRT-LLM can take them in its 8x4
+    layout.
+
+    The storage check ``_fp4_short_scale_check`` runs first. It rejects a scale
+    tensor with fewer bytes behind its data pointer than the backend reads,
+    whatever its rank.
+    One limit remains: a tensor of the full size with its scales in a different
+    order looks the same in shape, strides and storage, so neither check can
+    see it.
+
+    Returns ``None`` when neither scale tensor is a transposed copy or too short,
+    else a message.
+    """
+    sf_m, sf_n, sf_k = _calculate_block_scale_dims(
+        a.shape[0], b.shape[1], a.shape[1] * 2, block_size
+    )
+    short = _fp4_short_scale_check(
+        a,
+        b,
+        a_descale,
+        b_descale,
+        block_size,
+        a_is_128x4,
+        sf_m if a_is_128x4 else (a.shape[0] + 7) // 8 * 8,
+        sf_n,
+        sf_k,
+    )
+    if short is not None:
+        return short
+    a_matrix = _fp4_scale_matrix(a_descale)
+    b_matrix = _fp4_scale_matrix(b_descale)
+    problems = []
+    if a_is_128x4 and _fp4_transposed_copy(a_matrix, sf_m, sf_k):
+        problems.append(
+            "a_descale must hold the block scales in the order fp4 quantization of A "
+            "writes them; pass them as returned. Got shape "
+            f"{tuple(a_descale.shape)} with stride {tuple(a_descale.stride())}, the "
+            "layout a transposed copy of the scales has."
+        )
+    if _fp4_transposed_copy(b_matrix, sf_n, sf_k):
+        problems.append(
+            "b_descale must hold the block scales in the order fp4 quantization of B "
+            "writes them; pass the transpose of the (n, k // block_size) quantizer "
+            "output as a view (that output's .T). Got shape "
+            f"{tuple(b_descale.shape)} with stride {tuple(b_descale.stride())}, the "
+            "layout a transposed copy of the scales has."
+        )
+    return " ".join(problems) if problems else None
+
+
 @supported_compute_capability([100, 103, 107, 110, 120, 121])
 def _cudnn_gemm_fp4_requirement(
     a: torch.Tensor,
@@ -10616,6 +10808,14 @@ def _cudnn_gemm_fp4_requirement(
     enable_pdl: bool = True,  # unused
     batch_invariant: bool = False,  # unused
 ):
+    """Return whether the cuDNN backend can run this ``mm_fp4`` call.
+
+    The 8x4 scale-factor layout raises for any backend. Otherwise, with
+    ``backend="cudnn"`` an unsupported call raises: the library's errors when
+    cuDNN or its FP4 support is missing, and ``ValueError`` when a 2-D
+    block-scale tensor does not match the 128x4 layout. With ``backend="auto"``
+    such a call returns False, so another backend is chosen.
+    """
     if use_8x4_sf_layout:
         raise ValueError("Only TRTLLM FP4 GEMM supports 8x4 scale factor layout.")
 
@@ -10649,23 +10849,105 @@ def _cudnn_gemm_fp4_requirement(
             return False
         raise LibraryError(CUDNN_FP4_MXFP4_SM120_CUDNN_VERSION_ERROR)
 
+    # cuDNN reads the scale bytes at the data pointer as a 128x4 layout. A linear
+    # 2-D array or a short 3-D tensor holds fewer bytes than that, so cuDNN reads
+    # past its end and gives wrong values with no error. The shape check below
+    # looks only at 2-D tensors and 3-D tensors with a batch of one. The storage
+    # check _fp4_short_scale_problem runs before it and catches a short tensor of
+    # any rank. It also
+    # catches linear scales whose buffer holds fewer bytes than the 128x4
+    # block-scale layout reads. At k = 512 a row holds 512 / 16 = 32 one-byte
+    # scales. At m = 120 nvfp4_quantize's linear scales hold 120 x 32 = 3840
+    # bytes and are caught. At m = 128 they hold 128 x 32 = 4096 bytes, as many
+    # as the layout reads, and pass the check. When the check catches a tensor,
+    # the call raises with backend="cudnn"; in auto mode this requirement returns
+    # False instead, so cuDNN is skipped.
+    short = _fp4_short_scale_problem(a, b, a_descale, b_descale, block_size)
+    if short is not None:
+        if backend != "cudnn":
+            return False
+        raise ValueError(short)
+
+    # cuDNN builds its block-scale descriptors from the scale tensors' shapes and
+    # reads their bytes in the 128x4-swizzled order that fp4 quantization writes.
+    # A's scales must therefore be the quantizer's output as returned, and B's
+    # the transposed view of the quantizer's (n, k // block_size) output. The
+    # untransposed B tensor (wrong shape) and a re-laid-out copy of either
+    # (right shape, wrong byte order) are not rejected by cuDNN and give wrong
+    # results or fault the device. Each 2-D scale tensor is checked on its own,
+    # and a 3-D tensor with a batch of one as its 2-D matrix: cuDNN builds the
+    # same descriptor for both.
+    if a.dim() == 2:
+        m, k, n = a.shape[0], a.shape[1] * 2, b.shape[1]
+        sf_m, sf_n, sf_k = _calculate_block_scale_dims(m, n, k, block_size)
+        a_matrix = (
+            a_descale[0]
+            if a_descale.dim() == 3 and a_descale.shape[0] == 1
+            else a_descale
+        )
+        b_matrix = (
+            b_descale[0]
+            if b_descale.dim() == 3 and b_descale.shape[0] == 1
+            else b_descale
+        )
+        a_bad_shape = a_matrix.dim() == 2 and tuple(a_matrix.shape) != (sf_m, sf_k)
+        a_bad_order = (
+            a_matrix.dim() == 2
+            and not a_bad_shape
+            and tuple(a_matrix.stride()) != (sf_k, 1)
+        )
+        b_bad_shape = b_matrix.dim() == 2 and tuple(b_matrix.shape) != (sf_k, sf_n)
+        b_bad_order = (
+            b_matrix.dim() == 2
+            and not b_bad_shape
+            and tuple(b_matrix.stride()) != (1, sf_k)
+        )
+        if a_bad_shape or a_bad_order or b_bad_shape or b_bad_order:
+            if backend != "cudnn":
+                return False
+            problems = []
+            if a_bad_shape or b_bad_shape:
+                problems.append(
+                    "cuDNN FP4 GEMM expects 128x4-layout block scales with a_descale "
+                    f"of shape {(sf_m, sf_k)} and b_descale of shape {(sf_k, sf_n)} "
+                    f"for m={m}, n={n}, k={k}, block_size={block_size}; got "
+                    f"{tuple(a_descale.shape)} and {tuple(b_descale.shape)}. If "
+                    "b_descale comes from fp4 quantization of B (n, k), pass its "
+                    "transpose."
+                )
+            if a_bad_order:
+                problems.append(
+                    "cuDNN FP4 GEMM reads a_descale in the byte order that fp4 "
+                    "quantization of A writes, so a_descale must be those scales "
+                    f"as returned, with stride {(sf_k, 1)}; got stride "
+                    f"{tuple(a_matrix.stride())}. Pass the quantized scales "
+                    "unchanged, not a re-laid-out copy."
+                )
+            if b_bad_order:
+                problems.append(
+                    "cuDNN FP4 GEMM reads b_descale in the byte order that fp4 "
+                    "quantization of B (n, k) writes, so b_descale must be the "
+                    f"transposed view of those scales, with stride {(1, sf_k)}; got "
+                    f"stride {tuple(b_matrix.stride())}. Pass the transpose of the "
+                    "quantizer output as a view (that output's .T)."
+                )
+            raise ValueError(" ".join(problems))
+
     return True
 
 
 @supported_compute_capability([100, 103, 107])
 def _trtllm_gemm_fp4_requirement(
-    a: torch.Tensor,  # unused
-    b: torch.Tensor,  # unused
-    a_descale: torch.Tensor,  # unused
-    b_descale: torch.Tensor,  # unused
+    a: torch.Tensor,
+    b: torch.Tensor,
+    a_descale: torch.Tensor,
+    b_descale: torch.Tensor,
     alpha: Optional[torch.Tensor] = None,  # unused
     out_dtype: torch.dtype = torch.bfloat16,
     out: Optional[torch.Tensor] = None,  # unused
-    block_size: int = 16,  # unused
-    use_8x4_sf_layout: bool = False,  # unused
-    backend: Literal[
-        "cudnn", "trtllm", "cutlass", "cute-dsl", "b12x", "auto"
-    ] = "auto",  # unused
+    block_size: int = 16,
+    use_8x4_sf_layout: bool = False,
+    backend: Literal["cudnn", "trtllm", "cutlass", "cute-dsl", "b12x", "auto"] = "auto",
     use_nvfp4: bool = True,
     enable_pdl: bool = True,  # unused
     batch_invariant: bool = False,  # unused
@@ -10677,6 +10959,19 @@ def _trtllm_gemm_fp4_requirement(
             f"Unsupported output dtype: {out_dtype}. "
             f"Only torch.bfloat16 is supported for TRTLLM FP4 GEMM operations."
         )
+    # B's scales are 128x4 in both modes; A's are 8x4 when use_8x4_sf_layout is set
+    problem = _fp4_scale_byte_order_problem(
+        a,
+        b,
+        a_descale,
+        b_descale,
+        block_size,
+        a_is_128x4=not use_8x4_sf_layout,
+    )
+    if problem is not None:
+        if backend != "trtllm":
+            return False
+        raise ValueError(f"TRTLLM FP4 GEMM: {problem}")
     return True
 
 
@@ -10684,12 +10979,12 @@ def _trtllm_gemm_fp4_requirement(
 def _cutlass_gemm_fp4_requirement(
     a: torch.Tensor,
     b: torch.Tensor,
-    a_descale: torch.Tensor,  # unused
-    b_descale: torch.Tensor,  # unused
+    a_descale: torch.Tensor,
+    b_descale: torch.Tensor,
     alpha: Optional[torch.Tensor] = None,  # unused
     out_dtype: torch.dtype = torch.bfloat16,  # unused
     out: Optional[torch.Tensor] = None,
-    block_size: int = 16,  # unused
+    block_size: int = 16,
     use_8x4_sf_layout: bool = False,
     backend: Literal["cudnn", "trtllm", "cutlass", "cute-dsl", "b12x", "auto"] = "auto",
     use_nvfp4: bool = True,
@@ -10713,6 +11008,11 @@ def _cutlass_gemm_fp4_requirement(
             "The CUTLASS FP4 GEMM backend requires a contiguous (M, K) tensor "
             "and a column-major (K, N) tensor."
         )
+    problem = _fp4_scale_byte_order_problem(a, b, a_descale, b_descale, block_size)
+    if problem is not None:
+        if backend != "cutlass":
+            return False
+        raise ValueError(f"CUTLASS FP4 GEMM: {problem}")
     return True
 
 
@@ -10720,12 +11020,12 @@ def _cutlass_gemm_fp4_requirement(
 def _cute_dsl_gemm_fp4_requirement(
     a: torch.Tensor,
     b: torch.Tensor,
-    a_descale: torch.Tensor,  # unused
-    b_descale: torch.Tensor,  # unused
+    a_descale: torch.Tensor,
+    b_descale: torch.Tensor,
     alpha: Optional[torch.Tensor] = None,
     out_dtype: torch.dtype = torch.bfloat16,  # unused
     out: Optional[torch.Tensor] = None,  # unused
-    block_size: int = 16,  # unused
+    block_size: int = 16,
     use_8x4_sf_layout: bool = False,
     backend: Literal["cudnn", "trtllm", "cutlass", "cute-dsl", "b12x", "auto"] = "auto",
     use_nvfp4: bool = True,
@@ -10781,6 +11081,11 @@ def _cute_dsl_gemm_fp4_requirement(
                 "CuTe-DSL FP4 GEMM per-token alpha is implemented on SM100/SM103 "
                 f"only, got SM{major}{minor}."
             )
+    problem = _fp4_scale_byte_order_problem(a, b, a_descale, b_descale, block_size)
+    if problem is not None:
+        if backend != "cute-dsl":
+            return False
+        raise ValueError(f"CuTe-DSL FP4 GEMM: {problem}")
     _check_cute_dsl_availability()
     _check_cute_dsl_arch(a.device)
     return True
@@ -10795,7 +11100,7 @@ def _cutedsl_low_latency_gemm_fp4_requirement(
     alpha: Optional[torch.Tensor] = None,  # unused
     out_dtype: torch.dtype = torch.bfloat16,  # unused
     out: Optional[torch.Tensor] = None,  # unused
-    block_size: int = 16,  # unused
+    block_size: int = 16,
     use_8x4_sf_layout: bool = False,
     backend: Literal["cutedsl_low_latency", "auto"] = "auto",
     use_nvfp4: bool = True,
@@ -10821,6 +11126,11 @@ def _cutedsl_low_latency_gemm_fp4_requirement(
         raise ValueError(
             f"cutedsl_low_latency FP4 GEMM requires M <= 8 and K divisible by {k_alignment}"
         )
+    problem = _fp4_scale_byte_order_problem(a, b, a_descale, b_descale, block_size)
+    if problem is not None:
+        if backend != "cutedsl_low_latency":
+            return False
+        raise ValueError(f"cutedsl_low_latency FP4 GEMM: {problem}")
     return True
 
 
@@ -10828,16 +11138,14 @@ def _cutedsl_low_latency_gemm_fp4_requirement(
 def _b12x_gemm_fp4_requirement(
     a: torch.Tensor,
     b: torch.Tensor,
-    a_descale: torch.Tensor,  # unused
-    b_descale: torch.Tensor,  # unused
+    a_descale: torch.Tensor,
+    b_descale: torch.Tensor,
     alpha: Optional[torch.Tensor] = None,  # unused
     out_dtype: torch.dtype = torch.bfloat16,  # unused
     out: Optional[torch.Tensor] = None,  # unused
-    block_size: int = 16,  # unused
+    block_size: int = 16,
     use_8x4_sf_layout: bool = False,
-    backend: Literal[
-        "cudnn", "trtllm", "cutlass", "cute-dsl", "b12x", "auto"
-    ] = "auto",  # unused
+    backend: Literal["cudnn", "trtllm", "cutlass", "cute-dsl", "b12x", "auto"] = "auto",
     use_nvfp4: bool = True,
     enable_pdl: bool = True,  # unused
     batch_invariant: bool = False,  # unused
@@ -10862,6 +11170,11 @@ def _b12x_gemm_fp4_requirement(
             "b12x FP4 GEMM requires the contraction dim K to be a multiple of 32 "
             f"(TMA 16-byte alignment). Got K={real_k}."
         )
+    problem = _fp4_scale_byte_order_problem(a, b, a_descale, b_descale, block_size)
+    if problem is not None:
+        if backend != "b12x":
+            return False
+        raise ValueError(f"b12x FP4 GEMM: {problem}")
     _check_cute_dsl_availability()
     return True
 
@@ -12549,10 +12862,16 @@ def mm_fp4(
         Mat2 tensor, shape (k, n), should be column major, fp4 e2m1fn_x2 or uint8.
 
     a_descale: torch.Tensor
-        Block scale tensor for A, shape (m, k // block_size), float8_e4m3fn or uint8.
+        Block scale tensor for A, shape (m, k // block_size), float8_e4m3fn or uint8:
+        the scales that fp4 quantization of A returns, unchanged. With the 128x4
+        layout both dimensions are padded (m to a multiple of 128, k // block_size
+        to a multiple of 4).
 
     b_descale: torch.Tensor
-        Block scale tensor for B, shape (k, n // block_size), float8_e4m3fn or uint8.
+        Block scale tensor for B, shape (k // block_size, n), float8_e4m3fn or uint8:
+        the transpose of the (n, k // block_size) scales that fp4 quantization of B
+        returns. With the 128x4 layout both dimensions are padded (k // block_size to a
+        multiple of 4, n to a multiple of 128).
 
     alpha: Optional[torch.Tensor]
         Global scale tensor, float scalar, or a float32 tensor of ``m``
