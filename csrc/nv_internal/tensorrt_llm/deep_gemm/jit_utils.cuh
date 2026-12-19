@@ -141,7 +141,9 @@ inline GemmConfig get_best_gemm_config(uint32_t shape_m, uint32_t shape_n, uint3
                                        int num_groups, int num_device_sms,
                                        bool is_grouped_contiguous = false, bool swap_ab = false) {
   // Choose candidate block sizes
+  const bool dense_swap = swap_ab && num_groups == 1;
   std::vector<int> block_ms;
+  if (dense_swap && !is_grouped_contiguous && shape_m > 64) block_ms.push_back(64);
   block_ms.push_back((!is_grouped_contiguous && shape_m <= 64) ? 64 : 128);
 
   // Candidate block sizes for N dimension
@@ -181,9 +183,17 @@ inline GemmConfig get_best_gemm_config(uint32_t shape_m, uint32_t shape_n, uint3
         // Check last wave utilization
         int util = get_last_wave_util(block_m, block_n);
         int best_util = get_last_wave_util(best_block_m, best_block_n);
-        success = util > best_util ||
-                  (util == best_util &&
-                   (block_m > best_block_m || (block_m == best_block_m && block_n < best_block_n)));
+        success = util > best_util;
+        if (util == best_util) {
+          // After swapping, each additional N tile rereads the weight matrix.
+          const int n_blocks = div_up(shape_n, block_n);
+          const int best_n_blocks = div_up(shape_n, best_block_n);
+          if (dense_swap && n_blocks != best_n_blocks) {
+            success = n_blocks < best_n_blocks;
+          } else {
+            success = block_m > best_block_m || (block_m == best_block_m && block_n < best_block_n);
+          }
+        }
       }
 
       if (success) {

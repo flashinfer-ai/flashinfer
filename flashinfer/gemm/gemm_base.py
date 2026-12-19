@@ -15496,17 +15496,38 @@ def batch_deepgemm_fp8_nt_groupwise(
     return out
 
 
-@functools.cache
-def get_fp8_blockscale_gemm_runner_sm90():
-    """Get the FP8 block scale GEMM runner module for SM90."""
-    module = gen_fp8_blockscale_gemm_sm90_module().build_and_load()
-    from ..jit import env as jit_env
+_fp8_blockscale_sm90_module_lock = threading.Lock()
+_fp8_blockscale_sm90_module = None
 
-    deepgemm_include_dir = str(
-        jit_env.FLASHINFER_CSRC_DIR / "nv_internal" / "tensorrt_llm"
-    )
-    module.set_deepgemm_jit_include_dirs([deepgemm_include_dir])
-    return module.init()
+
+def _get_fp8_blockscale_gemm_module_sm90():
+    global _fp8_blockscale_sm90_module
+    if _fp8_blockscale_sm90_module is not None:
+        return _fp8_blockscale_sm90_module
+    with _fp8_blockscale_sm90_module_lock:
+        if _fp8_blockscale_sm90_module is None:
+            module = gen_fp8_blockscale_gemm_sm90_module().build_and_load()
+            from ..jit import env as jit_env
+
+            deepgemm_include_dir = str(
+                jit_env.FLASHINFER_CSRC_DIR / "nv_internal" / "tensorrt_llm"
+            )
+            module.set_deepgemm_jit_include_dirs([deepgemm_include_dir])
+            _fp8_blockscale_sm90_module = module
+    return _fp8_blockscale_sm90_module
+
+
+_fp8_blockscale_sm90_state = threading.local()
+
+
+def get_fp8_blockscale_gemm_runner_sm90():
+    # configure_workspace and run_gemm are separate FFI calls. A concurrent
+    # caller must not replace this thread's stream-specific scratch pointer.
+    runner = getattr(_fp8_blockscale_sm90_state, "runner", None)
+    if runner is None:
+        runner = _get_fp8_blockscale_gemm_module_sm90().init()
+        _fp8_blockscale_sm90_state.runner = runner
+    return runner
 
 
 @flashinfer_api(trace=fp8_blockscale_gemm_sm90_trace)
@@ -15522,9 +15543,8 @@ def fp8_blockscale_gemm_sm90(
 ) -> torch.Tensor:
     """
     Perform FP8 block-scaled GEMM with automatic swapAB optimization.
-    This function automatically selects between normal and swapAB kernel based on
-    the M dimension. For small M (< 32), it uses the swapAB kernel for
-    better performance.
+    DeepGEMM selects the swapAB kernel for M < 64 on 78-SM devices and
+    M < 32 on other Hopper devices.
 
     Supported Dtype Combinations
     -----------------------------
@@ -15608,7 +15628,6 @@ def fp8_blockscale_gemm_sm90(
     Notes
     -----
     - This function requires NVIDIA Hopper (SM90) architecture and CUDA 12.8+
-    - SwapAB kernel is automatically used when M < 32 (threshold)
     - For FP8 inputs, scaling factors must be provided
     - For BF16 inputs, quantization and scaling happen internally
     - Weight scales support two granularities:
@@ -15767,11 +15786,17 @@ def fp8_blockscale_gemm_sm90(
     # Get the runner
     runner = get_fp8_blockscale_gemm_runner_sm90()
 
-    # Allocate workspace
-    workspace_size = runner.get_workspace_size(M, N, K)
-    workspace = None
+    # Older prebuilt modules expose only the both-operands workspace query.
+    get_size = getattr(runner, "get_workspace_size_for_dtypes", None)
+    workspace_size = (
+        get_size(M, N, K, input_is_fp8, weight_is_fp8)
+        if get_size is not None
+        else runner.get_workspace_size(M, N, K)
+    )
     if workspace_size > 0:
-        workspace = torch.empty(workspace_size, dtype=torch.uint8, device=input.device)
+        workspace = _get_stream_cache_buf(
+            "fp8_blockscale_gemm_sm90_workspace", workspace_size, input.device
+        )
         runner.configure_workspace(workspace)
 
     runner.run_gemm(input, weight, out, input_scale, weight_scale)
