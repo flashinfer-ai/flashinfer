@@ -8,6 +8,7 @@ import torch
 import torch.nn.functional as F
 
 from flashinfer import autotune, bmm_fp8, mm_fp8
+from flashinfer.gemm import gemm_base
 from flashinfer.gemm.gemm_base import get_gemm_module
 from flashinfer.utils import get_compute_capability
 from tests.utils.test_helpers.pdl import late_store
@@ -365,6 +366,124 @@ def test_bmm_fp8_cutlass_pdl_waits_for_scale(m: int, api: str) -> None:
     gemm(scale, out)
 
     torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
+def _bmm_fp8_cudnn_gate():
+    major, minor = get_compute_capability(torch.device("cuda"))
+    if not bmm_fp8.is_backend_supported("cudnn", major * 10 + minor):
+        pytest.skip("bmm_fp8 cudnn backend requires SM89+.")
+
+
+# The fuzzer has no strided-out axis, so the cuDNN refusal is anchored here (#10789).
+def test_bmm_fp8_cudnn_refuses_strided_out_without_override_shape(monkeypatch):
+    """The cuDNN requirement refuses a strided out when the override-shape path
+    is unavailable, instead of writing it packed past the view (#10789)."""
+    _bmm_fp8_cudnn_gate()
+    monkeypatch.setattr(gemm_base, "_is_cudnn_override_shape_available", lambda: False)
+    A = torch.zeros([2, 128, 256], device="cuda").to(torch.float8_e4m3fn)
+    Bq = torch.zeros([2, 192, 256], device="cuda").to(torch.float8_e4m3fn)
+    B = Bq.transpose(1, 2)
+    scale = torch.ones(1, device="cuda", dtype=torch.float32)
+    buf = torch.zeros([2, 128, 320], device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="requires a contiguous out"):
+        gemm_base._cudnn_bmm_fp8_requirement(
+            A, B, scale, scale, torch.bfloat16, out=buf[..., :192], backend="cudnn"
+        )
+
+
+def test_bmm_fp8_cudnn_requirement_returns_false_for_auto(monkeypatch):
+    """backend="auto" drops cuDNN for a strided out instead of raising (#10789)."""
+    _bmm_fp8_cudnn_gate()
+    monkeypatch.setattr(gemm_base, "_is_cudnn_override_shape_available", lambda: False)
+    A = torch.zeros([2, 128, 256], device="cuda").to(torch.float8_e4m3fn)
+    Bq = torch.zeros([2, 192, 256], device="cuda").to(torch.float8_e4m3fn)
+    B = Bq.transpose(1, 2)
+    scale = torch.ones(1, device="cuda", dtype=torch.float32)
+    buf = torch.zeros([2, 128, 320], device="cuda", dtype=torch.bfloat16)
+    assert not gemm_base._cudnn_bmm_fp8_requirement(
+        A, B, scale, scale, torch.bfloat16, out=buf[..., :192], backend="auto"
+    )
+
+
+def test_bmm_fp8_cudnn_requires_contiguous_out_in_fallback_without_override_shape(
+    monkeypatch,
+):
+    """Without the override-shape path, the tactic-failure fallback's per-shape
+    graph still refuses a strided out instead of writing it packed (#10789)."""
+    _bmm_fp8_cudnn_gate()
+    pytest.importorskip("cudnn")
+    factory = gemm_base._cudnn_gemm_fp8_runner
+    factory.cache_clear()
+    try:
+        runner = factory()
+        monkeypatch.setattr(runner, "_use_override_shape", False)
+        A = torch.zeros([2, 128, 256], device="cuda").to(torch.float8_e4m3fn)
+        Bq = torch.zeros([2, 192, 256], device="cuda").to(torch.float8_e4m3fn)
+        B = Bq.transpose(1, 2)
+        scale = torch.ones(1, device="cuda", dtype=torch.float32)
+        buf = torch.zeros([2, 128, 320], device="cuda", dtype=torch.bfloat16)
+        workspace = torch.zeros(1024, device="cuda", dtype=torch.uint8)
+        inputs = [A, B, scale, scale, buf[..., :192], workspace]
+        with (
+            pytest.warns(UserWarning, match="falling back to default tactic=-1"),
+            pytest.raises(ValueError, match="requires a contiguous out"),
+        ):
+            runner.forward(inputs, tactic=0)
+    finally:
+        factory.cache_clear()
+
+
+def test_bmm_fp8_cudnn_fallback_retries_override_graph_for_strided_out(monkeypatch):
+    """With the override-shape path, the tactic-failure fallback retries the
+    override graph with tactic=-1, which writes a strided out in place (#10789)."""
+    _bmm_fp8_cudnn_gate()
+    pytest.importorskip("cudnn")
+    if not gemm_base._is_cudnn_override_shape_available():
+        pytest.skip("The cuDNN override-shape path requires cuDNN >= 9.23.1.")
+    factory = gemm_base._cudnn_gemm_fp8_runner
+    factory.cache_clear()
+    try:
+        runner = factory()
+        get_override_graph = runner._get_override_graph
+
+        def fail_tuned_tactic(a, b, out, tactic=-1):
+            if tactic != -1:
+                raise RuntimeError("simulated tactic failure")
+            return get_override_graph(a, b, out, tactic=tactic)
+
+        monkeypatch.setattr(runner, "_get_override_graph", fail_tuned_tactic)
+        A = torch.zeros([2, 128, 256], device="cuda").to(torch.float8_e4m3fn)
+        Bq = torch.zeros([2, 192, 256], device="cuda").to(torch.float8_e4m3fn)
+        B = Bq.transpose(1, 2)
+        scale = torch.ones(1, device="cuda", dtype=torch.float32)
+        # Zero inputs give a zero product: a packed write would leave view rows
+        # at the sentinel and zero cells past the view.
+        buf = torch.full([2, 128, 320], -123.0, device="cuda", dtype=torch.bfloat16)
+        workspace = torch.empty(
+            gemm_base.DEFAULT_WORKSPACE_SIZE, device="cuda", dtype=torch.uint8
+        )
+        inputs = [A, B, scale, scale, buf[..., :192], workspace]
+        with pytest.warns(UserWarning, match="falling back to default tactic=-1"):
+            runner.forward(inputs, tactic=0)
+        assert torch.all(buf[..., :192] == 0)
+        assert torch.all(buf[..., 192:] == -123.0)
+    finally:
+        factory.cache_clear()
+
+
+def test_bmm_fp8_cudnn_allows_contiguous_out_without_override_shape(monkeypatch):
+    """A contiguous out stays eligible on the strideless cuDNN path (#10789)."""
+    _bmm_fp8_cudnn_gate()
+    pytest.importorskip("cudnn")
+    monkeypatch.setattr(gemm_base, "_is_cudnn_override_shape_available", lambda: False)
+    A = torch.zeros([2, 128, 256], device="cuda").to(torch.float8_e4m3fn)
+    Bq = torch.zeros([2, 192, 256], device="cuda").to(torch.float8_e4m3fn)
+    B = Bq.transpose(1, 2)
+    scale = torch.ones(1, device="cuda", dtype=torch.float32)
+    out = torch.zeros([2, 128, 192], device="cuda", dtype=torch.bfloat16)
+    assert gemm_base._cudnn_bmm_fp8_requirement(
+        A, B, scale, scale, torch.bfloat16, out=out, backend="cudnn"
+    )
 
 
 if __name__ == "__main__":
