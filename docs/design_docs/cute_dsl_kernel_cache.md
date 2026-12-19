@@ -267,6 +267,15 @@ next enabled; serving from them is unchanged. The newer warp split-K runner and
 SM12x paths are outside this change; the SM107 low-M runner (M <= 32) applies
 the budget.
 
+The SM107 kernel's runner (`CuteDSLMxfp8Sm107GemmRunner`) applies the same
+variable with a default of 16. Its shortlist is the untuned selector's pick,
+then a fixed per-M-band portfolio (`_SM107_MXFP8_PORTFOLIO`, picked greedily
+from full-search sweeps of public dense shapes), filtered to the tactics that
+can run the shape and topped up from the selector's score to the band's size.
+Up to M = 32 the split-K runners win, so only the selector's pick is profiled
+there. The budget and `_SM107_MXFP8_RANK_POLICY` are part of the runner's
+tactic cache key. `bmm_mxfp8` on SM107 still enumerates its full list.
+
 Use the following regression harness with a **new** output directory:
 
 ```bash

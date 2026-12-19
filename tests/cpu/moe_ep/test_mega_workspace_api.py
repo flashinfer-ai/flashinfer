@@ -568,6 +568,7 @@ def test_unfinalized_output_borrows_route_metadata_and_launches_empty_batches(
         Sm100_Bf16_Nvfp4_Bf16_Cutedsl_MegaMoeConfig,
         Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig,
     )
+    from flashinfer.moe_ep.backends.mega.kernel import quant_stage
     from flashinfer.moe_ep.core.kernel.registry import create_mega_kernel
     from flashinfer.moe_ep.kernels.flashinfer import bf16_nvfp4 as bf16_nvfp4
     from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe import (
@@ -642,7 +643,7 @@ def test_unfinalized_output_borrows_route_metadata_and_launches_empty_batches(
     assert kernel.supports_unfinalized_output
     with pytest.raises(ValueError, match="requires compute_unfinalized"):
         kernel.compute(workspace, (), output=None)
-    monkeypatch.setattr(cutedsl_megamoe, "staged_tokens", lambda _: None)
+    monkeypatch.setattr(quant_stage, "staged_tokens", lambda _: None)
     with pytest.raises(ValueError, match="requires stage_inputs"):
         kernel.compute_unfinalized(workspace, ())
     weights_storage = raw._unfinalized_weights.untyped_storage().data_ptr()
@@ -655,7 +656,7 @@ def test_unfinalized_output_borrows_route_metadata_and_launches_empty_batches(
     monkeypatch.setattr(torch, "ones_like", mock.Mock(side_effect=AssertionError))
 
     for live_tokens in (3, 0, 5):
-        monkeypatch.setattr(cutedsl_megamoe, "staged_tokens", lambda _: live_tokens)
+        monkeypatch.setattr(quant_stage, "staged_tokens", lambda _: live_tokens)
         raw._staging_inputs = (
             raw.x[:live_tokens],
             raw.topk_idx[:live_tokens],
