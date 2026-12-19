@@ -122,11 +122,13 @@ def _make_layer(
 
 
 @pytest.mark.arch_sm120
-def test_sm120_nvfp4_single_rank_replay_and_outer_cuda_graph() -> None:
+def test_sm120_nvfp4_single_rank_replay_and_outer_cuda_graph(monkeypatch) -> None:
     if not torch.cuda.is_available():
         pytest.skip("needs CUDA")
     if int(os.environ.get("WORLD_SIZE", "1")) != 1:
         pytest.skip("single-rank test")
+    # MegaMoE reads MEGA_NO_DIST when called, not at import.
+    monkeypatch.setenv("MEGA_NO_DIST", "1")
 
     reason = runtime_prerequisite_reason(torch.cuda.current_device())
     if reason:
@@ -704,14 +706,16 @@ def test_sm120_nvfp4_lazy_bucket_after_inflight_outer_graph() -> None:
 
 
 @pytest.mark.arch_sm120
-def test_sm120_nvfp4_explicit_workspace_handles_and_output_view():
+def test_sm120_nvfp4_explicit_workspace_handles_and_output_view(monkeypatch):
     """Main's capacity handles retain independent captures and shared weights."""
-    from flashinfer.moe_ep import MoEEpConfigError
-
     if not torch.cuda.is_available():
         pytest.skip("needs CUDA")
     if int(os.environ.get("WORLD_SIZE", "1")) != 1:
         pytest.skip("single-rank test")
+    # MegaMoE reads MEGA_NO_DIST when called, not at import.
+    monkeypatch.setenv("MEGA_NO_DIST", "1")
+    from flashinfer.moe_ep import MoEEpConfigError
+
     reason = runtime_prerequisite_reason(torch.cuda.current_device())
     if reason:
         pytest.skip("Unsupported MegaMoE integration environment: " + reason)
