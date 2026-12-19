@@ -150,3 +150,140 @@ def test_cuda_dlpack_dtype_view_retains_allocation():
     del view
     gc.collect()
     assert owner_ref() is None
+
+
+@pytest.mark.parametrize("argument", ["a", "b", "out"])
+@pytest.mark.parametrize("invalid_kind", ["not_tensor", "rank_one", "rank_three"])
+def test_tf32_validator_rejects_non_tensor_and_non_matrix_inputs(
+    argument, invalid_kind
+):
+    """Requires no GPU: type and rank validation precede CUDA validation."""
+    from flashinfer.gemm.kernels.utils import validate_tf32_gemm_inputs
+
+    inputs = {
+        "a": torch.empty((3, 4), device="cpu", dtype=torch.float32),
+        "b": torch.empty((5, 4), device="cpu", dtype=torch.float32).t(),
+        "out": torch.empty((3, 5), device="cpu", dtype=torch.float32),
+    }
+    if invalid_kind == "not_tensor":
+        inputs[argument] = object()
+        expected_message = "a, b and out must be torch tensors"
+    else:
+        if invalid_kind == "rank_one":
+            inputs[argument] = inputs[argument].reshape(-1)
+        else:
+            inputs[argument] = inputs[argument].unsqueeze(0)
+        expected_message = "TF32 split-K GEMM accepts only 2D tensors"
+
+    with pytest.raises(ValueError) as error:
+        validate_tf32_gemm_inputs(**inputs)
+    assert str(error.value) == expected_message
+
+
+def test_tf32_validator_rejects_cpu_operands_without_output():
+    """Requires no GPU: otherwise valid CPU operands must be rejected."""
+    from flashinfer.gemm.kernels.utils import validate_tf32_gemm_inputs
+
+    left = torch.empty((3, 4), device="cpu", dtype=torch.float32)
+    right = torch.empty((5, 4), device="cpu", dtype=torch.float32).t()
+
+    with pytest.raises(ValueError) as error:
+        validate_tf32_gemm_inputs(left, right)
+    assert str(error.value) == "all tensors must be on the same CUDA device"
+
+
+@pytest.mark.parametrize(
+    "invalid_case,expected_message",
+    [
+        ("cpu_b", "all tensors must be on the same CUDA device"),
+        ("cpu_out", "all tensors must be on the same CUDA device"),
+        ("column_major_out", "out must be row-major"),
+        (
+            "incompatible_k",
+            "incompatible shapes: a is (3, 4), b is (8, 5)",
+        ),
+        ("wrong_output_rows", "out must have shape (3, 5), got (4, 5)"),
+        ("wrong_output_columns", "out must have shape (3, 5), got (3, 6)"),
+    ],
+)
+def test_tf32_validator_rejects_invalid_device_layout_and_shapes(
+    invalid_case, expected_message
+):
+    """Requires one CUDA GPU of any architecture; launches no GEMM kernel."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+
+    from flashinfer.gemm.kernels.utils import validate_tf32_gemm_inputs
+
+    inputs = {
+        "a": torch.empty((3, 4), device="cuda", dtype=torch.float32),
+        "b": torch.empty((5, 4), device="cuda", dtype=torch.float32).t(),
+        "out": torch.empty((3, 5), device="cuda", dtype=torch.float32),
+    }
+    assert validate_tf32_gemm_inputs(**inputs) == (3, 5, 4)
+
+    if invalid_case == "cpu_b":
+        inputs["b"] = torch.empty(
+            (5, 4), device="cpu", dtype=torch.float32
+        ).t()
+    elif invalid_case == "cpu_out":
+        inputs["out"] = torch.empty((3, 5), device="cpu", dtype=torch.float32)
+    elif invalid_case == "column_major_out":
+        inputs["out"] = torch.empty(
+            (5, 3), device="cuda", dtype=torch.float32
+        ).t()
+        assert inputs["out"].shape == (3, 5)
+        assert not inputs["out"].is_contiguous()
+    elif invalid_case == "incompatible_k":
+        inputs["b"] = torch.empty(
+            (5, 8), device="cuda", dtype=torch.float32
+        ).t()
+    elif invalid_case == "wrong_output_rows":
+        inputs["out"] = torch.empty((4, 5), device="cuda", dtype=torch.float32)
+    else:
+        inputs["out"] = torch.empty((3, 6), device="cuda", dtype=torch.float32)
+
+    with pytest.raises(ValueError) as error:
+        validate_tf32_gemm_inputs(**inputs)
+    assert str(error.value) == expected_message
+
+
+@pytest.mark.parametrize("argument", ["a", "b", "out"])
+def test_tf32_validator_checks_view_pointer_alignment_for_each_operand(argument):
+    """Requires one CUDA GPU of any architecture; validates views without GEMM."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+
+    from flashinfer.gemm.kernels.utils import validate_tf32_gemm_inputs
+
+    inputs = {
+        "a": torch.empty((3, 4), device="cuda", dtype=torch.float32),
+        "b": torch.empty((5, 4), device="cuda", dtype=torch.float32).t(),
+        "out": torch.empty((3, 5), device="cuda", dtype=torch.float32),
+    }
+    storage_shape = (5, 4) if argument == "b" else tuple(inputs[argument].shape)
+    element_count = inputs[argument].numel()
+    backing = torch.empty(element_count + 4, device="cuda", dtype=torch.float32)
+    aligned = backing[4:].view(storage_shape)
+    misaligned = backing[1 : element_count + 1].view(storage_shape)
+    if argument == "b":
+        aligned = aligned.t()
+        misaligned = misaligned.t()
+        assert aligned.t().is_contiguous()
+        assert misaligned.t().is_contiguous()
+    else:
+        assert aligned.is_contiguous()
+        assert misaligned.is_contiguous()
+
+    assert aligned.storage_offset() == 4
+    assert misaligned.storage_offset() == 1
+    assert aligned.data_ptr() % 16 == 0
+    assert misaligned.data_ptr() % 16 == 4
+    inputs[argument] = aligned
+    assert validate_tf32_gemm_inputs(**inputs) == (3, 5, 4)
+
+    inputs[argument] = misaligned
+    with pytest.raises(ValueError) as error:
+        validate_tf32_gemm_inputs(**inputs)
+    assert str(error.value) == "a, b and out must be 16-byte aligned"
+
