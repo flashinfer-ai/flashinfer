@@ -10,6 +10,7 @@ from flashinfer import (
     SfLayout,
     autotune,
     mm_fp4,
+    sm_budget,
     nvfp4_quantize,
     mxfp4_quantize,
 )
@@ -20,13 +21,23 @@ from flashinfer.utils import (
     version_at_least,
     LibraryError,
 )
-from flashinfer.gemm.gemm_base import CUDNN_FP4_MXFP4_SM120_CUDNN_VERSION_ERROR
+from flashinfer.autotuner import AutoTuner
+from flashinfer.autotuner.initializers import autotuner_initializer_empty
+from flashinfer.gemm.gemm_base import (
+    CUDNN_FP4_MXFP4_SM120_CUDNN_VERSION_ERROR,
+    DEFAULT_WORKSPACE_SIZE,
+    _MIN_B12X_CUDA_VERSION,
+    _MM_FP4_TUNING_CONFIG_8x4,
+    _MM_FP4_TUNING_CONFIG_128x4,
+)
+from flashinfer.jit.cpp_ext import is_cuda_version_at_least
 from tests.utils.test_helpers.pdl import late_store
 
 
 def _test_mm_fp4(
     m, n, k, res_dtype, backend, use_128x4_sf_layout, auto_tuning, fp4_type
 ):
+    """Compare a supported FP4 GEMM backend with a dequantized reference."""
     use_nvfp4 = fp4_type == "nvfp4"
 
     compute_capability = get_compute_capability(torch.device(device="cuda"))
@@ -181,10 +192,69 @@ _CUTEDSL_LOW_LATENCY_MODEL_CASES = [
 def test_mm_fp4(
     m, n, k, res_dtype, backend, use_128x4_sf_layout, auto_tuning, fp4_type
 ):
+    """Check explicit FP4 backends across the curated smoke and model shapes."""
     # Non-auto backends
     _test_mm_fp4(
         m, n, k, res_dtype, backend, use_128x4_sf_layout, auto_tuning, fp4_type
     )
+
+
+@pytest.mark.parametrize("use_8x4_sf_layout", [False, True])
+def test_mm_fp4_autotune_profile_initializers(use_8x4_sf_layout):
+    """Verify FP4 autotune profiles use uninitialized output and workspace buffers."""
+    config = (
+        _MM_FP4_TUNING_CONFIG_8x4 if use_8x4_sf_layout else _MM_FP4_TUNING_CONFIG_128x4
+    )
+    inputs = [
+        torch.empty((1, 64), dtype=torch.uint8),
+        torch.empty((128, 64), dtype=torch.uint8).T,
+        torch.empty((128, 8), dtype=torch.uint8),
+        torch.empty((128, 8), dtype=torch.uint8).T,
+        torch.ones(()),
+        torch.bfloat16,
+        torch.empty((1, 128), dtype=torch.bfloat16),
+        16,
+        True,
+        torch.empty(1, dtype=torch.uint8),
+    ]
+    profile = AutoTuner.get()._generate_optimization_profiles(config, inputs)[0]
+    assert profile.tensor_initializers[6] is autotuner_initializer_empty
+    assert profile.tensor_initializers[9] is autotuner_initializer_empty
+
+
+@pytest.mark.parametrize("use_8x4_sf_layout", [False, True])
+def test_mm_fp4_autotune_profile_memory(use_8x4_sf_layout):
+    """Reject large FP32 temporaries when preparing FP4 output and workspace."""
+    config = (
+        _MM_FP4_TUNING_CONFIG_8x4 if use_8x4_sf_layout else _MM_FP4_TUNING_CONFIG_128x4
+    )
+    inputs = [
+        torch.empty((1, 64), dtype=torch.uint8, device="cuda"),
+        torch.empty((128, 64), dtype=torch.uint8, device="cuda").T,
+        torch.empty((128, 8), dtype=torch.uint8, device="cuda"),
+        torch.empty((128, 8), dtype=torch.uint8, device="cuda").T,
+        torch.ones((), device="cuda"),
+        torch.bfloat16,
+        torch.empty((1, 128), dtype=torch.bfloat16, device="cuda"),
+        16,
+        True,
+        torch.empty(DEFAULT_WORKSPACE_SIZE, dtype=torch.uint8, device="cuda"),
+    ]
+    tuner = AutoTuner.get()
+    profile = tuner._generate_optimization_profiles(config, inputs)[0]
+    assert profile.tensor_initializers[6] is autotuner_initializer_empty
+    assert profile.tensor_initializers[9] is autotuner_initializer_empty
+    torch.cuda.synchronize()
+    before = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    prepared = tuner._prepare_input_tensors(profile, inputs)
+    torch.cuda.synchronize()
+    peak_extra = torch.cuda.max_memory_allocated() - before
+    assert prepared[6].shape == inputs[6].shape
+    assert prepared[9].shape == inputs[9].shape
+    # A one-token profile needs one scratch buffer and tiny activations,
+    # without large FP32 intermediates for its output or workspace.
+    assert peak_extra < 2 * DEFAULT_WORKSPACE_SIZE
 
 
 # Auto backend: one case per fp4_type, autotune on/off and boundary M covered.
@@ -261,6 +331,65 @@ def _nvfp4_operands(m, n, k):
     return a, b, a_fp4, a_s, b_fp4, b_s, 1.0 / (g_in * g_w)
 
 
+def _nvfp4_operands_wide_range(m, n, k, seed):
+    # Log-normal magnitudes, seeded so a run is repeatable. With plain randn operands,
+    # every SM120 tactic returned the same bits at this test's shapes, stream-K
+    # included (RTX 5090 and RTX 5060 Ti). A test built on them could not tell a
+    # data-parallel tactic from a stream-K one. With the magnitudes spread over
+    # several powers of two (sigma 2.5), the stream-K tactics return different bits
+    # on most seeds. Narrower and wider spreads were measured to be worse.
+    gen = torch.Generator(device="cuda").manual_seed(seed)
+    a = torch.randn([m, k], device="cuda", dtype=torch.float32, generator=gen)
+    b = torch.randn([n, k], device="cuda", dtype=torch.float32, generator=gen)
+    a = (a * torch.exp(2.5 * torch.randn(a.shape, device="cuda", generator=gen))).to(
+        torch.bfloat16
+    )
+    b = (b * torch.exp(2.5 * torch.randn(b.shape, device="cuda", generator=gen))).to(
+        torch.bfloat16
+    )
+    g_in = (448 * 6) / a.float().abs().nan_to_num().max()
+    g_w = (448 * 6) / b.float().abs().nan_to_num().max()
+    a_fp4, a_s = nvfp4_quantize(
+        a, g_in, sfLayout=SfLayout.layout_128x4, do_shuffle=False
+    )
+    b_fp4, b_s = nvfp4_quantize(
+        b, g_w, sfLayout=SfLayout.layout_128x4, do_shuffle=False
+    )
+    return a_fp4, a_s, b_fp4, b_s, 1.0 / (g_in * g_w)
+
+
+def _exact_b12x_fp4_operands(m, n, k, use_nvfp4):
+    # Every block has max=6*scale, with power-of-two scales and E2M1 values.
+    # Quantization is lossless, so the original inputs give an independent oracle.
+    block_size = 16 if use_nvfp4 else 32
+
+    def operand(rows, global_scale):
+        x = torch.randint(-2, 3, (rows, k), device="cuda").to(torch.bfloat16)
+        x[:, ::block_size] = 6
+        exponents = (
+            torch.arange(rows, device="cuda")[:, None]
+            + torch.arange(k // block_size, device="cuda")[None, :]
+        ) % 3 - 1
+        x *= (2.0**exponents).repeat_interleave(block_size, dim=1)
+        if use_nvfp4:
+            q, sf = nvfp4_quantize(
+                x,
+                torch.tensor(global_scale, device="cuda"),
+                sfLayout=SfLayout.layout_128x4,
+                do_shuffle=False,
+                nvfp4_4over6=None,
+            )
+        else:
+            q, sf = mxfp4_quantize(x)
+        return x, q, sf
+
+    a, a_fp4, a_s = operand(m, 2.0)
+    b, b_fp4, b_s = operand(n, 4.0)
+    alpha = torch.tensor(1.0 / 8, device="cuda") if use_nvfp4 else None
+    reference = a.float() @ b.float().T
+    return a_fp4, a_s, b_fp4, b_s, alpha, reference
+
+
 @pytest.mark.parametrize(
     "m,n,out_dtype,backend,use_nvfp4,auto_tuning",
     [
@@ -276,23 +405,28 @@ def test_mm_fp4_b12x_output_row_alignment(
     m, n, out_dtype, backend, use_nvfp4, auto_tuning
 ):
     """Unaligned output rows must not use TMA, including cached FP4 tactics."""
+    min_cuda = "12.9" if use_nvfp4 else "13.0"
     if not (
-        is_sm12x_supported(torch.device("cuda"))
-        and version_at_least(torch.version.cuda, "13.0")
+        is_sm12x_supported(torch.device("cuda")) and is_cuda_version_at_least(min_cuda)
     ):
-        pytest.skip("b12x NVFP4/MXFP4 requires SM120/SM121 + CUDA 13+.")
+        pytest.skip(f"b12x FP4 requires SM120/SM121 + CUDA {min_cuda}+.")
 
+    from flashinfer.gemm.gemm_base import _b12x_gemm_fp4_runner
+
+    sm_major, sm_minor = get_compute_capability(torch.device("cuda"))
+    runner = _b12x_gemm_fp4_runner(sm_major, sm_minor, True, out_dtype, use_nvfp4)
     torch.manual_seed(0)
     k = 256
+    # These bounded, lossless inputs accumulate exactly in FP32 at K=256,
+    # including whichever backend "auto" selects; only the output cast rounds.
     # Alternate store modes in one process: the compiled-kernel cache must
     # distinguish the aligned TMA path from the predicated global-store path.
     aligned_n = (n + 7) // 8 * 8
     for cols in (aligned_n, n, aligned_n):
-        a, b, a_fp4, a_s, b_fp4, b_s, alpha = _nvfp4_operands(m, cols, k)
-        if not use_nvfp4:
-            a_fp4, a_s = mxfp4_quantize(a)
-            b_fp4, b_s = mxfp4_quantize(b)
-            alpha = None
+        a_fp4, a_s, b_fp4, b_s, alpha, reference = _exact_b12x_fp4_operands(
+            m, cols, k, use_nvfp4
+        )
+        reference = reference.to(out_dtype)
         guard = 128
         storage = torch.full(
             (guard + m * cols + m * 128 + guard,),
@@ -318,28 +452,53 @@ def test_mm_fp4_b12x_output_row_alignment(
                 skip_check=False,
             )
 
+        tuning_buckets = (m,) if auto_tuning else None
         # Profile this regression shape without allocating unrelated M buckets.
-        with autotune(auto_tuning, tuning_buckets=(m,)):
+        with autotune(auto_tuning, tuning_buckets=tuning_buckets):
             run()
-        torch.cuda.synchronize()
-        assert torch.all(storage[:guard] == 42)
-        assert torch.all(storage[guard + m * cols :] == 42)
-        assert torch.isfinite(out).all()
-        reference = torch.mm(a, b.T).float()
-        assert torch.all(F.cosine_similarity(reference, out.float(), dim=1) > 0.97)
+
+        def check_output():
+            torch.cuda.synchronize()
+            assert torch.all(storage[:guard] == 42)
+            assert torch.all(storage[guard + m * cols :] == 42)
+            torch.testing.assert_close(out, reference, rtol=0, atol=0)
+
+        check_output()
 
         if cols == n:
-            expected = out.clone()
+            # Profiling only times candidates. Verify every advertised tactic,
+            # including candidates that do not win autotuning, on the tail-N path.
+            inputs = [
+                a_fp4,
+                b_fp4.T,
+                a_s,
+                b_s.T,
+                alpha,
+                out_dtype,
+                out,
+                16 if use_nvfp4 else 32,
+                use_nvfp4,
+                None,
+            ]
+            tactics = runner.get_valid_tactics(inputs, None)
+            assert tactics, "b12x must advertise tactics for this supported shape"
+            for tactic in tactics:
+                out.fill_(float("nan"))
+                runner.forward(inputs, tactic=tactic)
+                check_output()
+
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
+            # Keep the same bucket scope as warmup so AutoTuner lookup and cuDNN
+            # override-shape cache_m reuse the warmed plan during capture.
+            with (
+                autotune(False, tuning_buckets=tuning_buckets),
+                torch.cuda.graph(graph),
+            ):
                 run()
             for _ in range(2):
                 out.fill_(float("nan"))
                 graph.replay()
-                torch.cuda.synchronize()
-                torch.testing.assert_close(out, expected, rtol=0, atol=0)
-                assert torch.all(storage[:guard] == 42)
-                assert torch.all(storage[guard + m * cols :] == 42)
+                check_output()
 
 
 def test_mm_fp4_b12x_short_k_multi_wave():
@@ -373,6 +532,69 @@ def test_mm_fp4_b12x_short_k_multi_wave():
             reference.reshape(-1).float(), res.reshape(-1).float(), dim=0
         ).item()
         assert cos_sim > 0.97
+
+
+def _skip_unless_nvfp4_cute_dsl_backend(backend):
+    """Skip where mm_fp4 does not offer *backend* for NVFP4 with 128x4 scales."""
+    cc = get_compute_capability(torch.device("cuda"))
+    if not mm_fp4.is_backend_supported(backend, cc[0] * 10 + cc[1]):
+        pytest.skip(f"{backend} is not supported on SM{cc[0]}{cc[1]}")
+    # SM12x cute-dsl needs CUDA 13, read from torch.version.cuda as its runner
+    # does (and as test_mm_fp4_sm12x_cute.py skips).
+    if (
+        backend == "cute-dsl"
+        and cc[0] == 12
+        and (
+            torch.version.cuda is None
+            or not version_at_least(torch.version.cuda, "13.0")
+        )
+    ):
+        pytest.skip("SM12x cute-dsl requires CUDA 13 or newer")
+    if backend == "b12x" and not is_cuda_version_at_least(str(_MIN_B12X_CUDA_VERSION)):
+        pytest.skip(f"b12x NVFP4 backend requires CUDA {_MIN_B12X_CUDA_VERSION}+.")
+    from flashinfer.cute_dsl.availability import (
+        is_cute_dsl_arch_supported,
+        is_cute_dsl_available,
+    )
+
+    if not is_cute_dsl_available():
+        pytest.skip(f"the {backend} backend requires nvidia-cutlass-dsl")
+    if not is_cute_dsl_arch_supported(*cc):
+        pytest.skip(f"the installed CuTe DSL cannot target SM{cc[0]}{cc[1]}")
+
+
+@pytest.mark.parametrize("backend", ["cute-dsl", "b12x"])
+def test_mm_fp4_cute_dsl_without_alpha_in_cuda_graph(backend, monkeypatch):
+    # alpha=None under CUDA graphs, captured before the cached 1.0 exists. Replayed in reverse order, each
+    # graph must match the eager reference, so neither reads a 1.0 that only
+    # the other fills.
+    from flashinfer.gemm import gemm_mm_fp4_cute_dsl
+
+    _skip_unless_nvfp4_cute_dsl_backend(backend)
+    m, n, k = 128, 512, 512
+    _, _, a_fp4, a_s, b_fp4, b_s, _ = _nvfp4_operands(m, n, k)
+
+    def run(out):
+        mm_fp4(a_fp4, b_fp4.T, a_s, b_s.T, None, torch.bfloat16, out, backend=backend)
+
+    # Running the reference eagerly also compiles the kernel, which cannot
+    # happen during capture. It passes alpha=None, like the captured calls, so
+    # the autotuner picks the same tactic for both.
+    ref = torch.empty([m, n], device="cuda", dtype=torch.bfloat16)
+    run(ref)
+    monkeypatch.setattr(gemm_mm_fp4_cute_dsl, "_CUTE_DSL_ALPHA_ONE_CACHE", {})
+    outs, graphs = [], []
+    for _ in range(2):
+        out = torch.empty([m, n], device="cuda", dtype=torch.bfloat16)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            run(out)
+        outs.append(out)
+        graphs.append(graph)
+    graphs[1].replay()
+    graphs[0].replay()
+    torch.cuda.synchronize()
+    assert torch.equal(outs[1], ref) and torch.equal(outs[0], ref)
 
 
 def test_mm_fp4_cute_dsl_misaligned_n_raises():
@@ -473,6 +695,93 @@ def test_mm_fp4_cute_dsl_stale_split_k_tactic_falls_back(m, tile_n):
     _run_cute_dsl_fp4_tactic(
         m, 256, 2048, "nvfp4", ((128, tile_n), (1, 1), True, False, "sm100sk", 2)
     )
+
+
+@pytest.mark.parametrize("backend", ["cute-dsl", "auto"])
+def test_mm_fp4_empty_batch_returns_empty_output(backend):
+    """m = 0 returns the empty (0, n) output; the CuTe-DSL kernel used to kill
+    the process with SIGFPE."""
+    if get_compute_capability(torch.device("cuda"))[0] != 10:
+        pytest.skip("cute_dsl backend only supports SM100/SM103 GPUs.")
+    n, k = 512, 256
+    _, _, _, _, b_fp4, b_s, alpha = _nvfp4_operands(1, n, k)
+    a_fp4 = torch.empty((0, k // 2), dtype=b_fp4.dtype, device="cuda")
+    a_s = torch.empty((0, k // 16), dtype=b_s.dtype, device="cuda")
+    res = mm_fp4(
+        a_fp4,
+        b_fp4.T,
+        a_s,
+        b_s.T,
+        alpha,
+        torch.bfloat16,
+        None,
+        block_size=16,
+        backend=backend,
+    )
+    torch.cuda.synchronize()
+    assert res.shape == (0, n) and res.dtype == torch.bfloat16
+
+
+def _row_window(x):
+    """x as the leading columns of a wider buffer (row stride x.shape[1] + 16)."""
+    buf = torch.zeros((x.shape[0], x.shape[1] + 16), dtype=torch.uint8, device=x.device)
+    buf[:, : x.shape[1]] = x.view(torch.uint8)
+    return buf[:, : x.shape[1]].view(x.dtype)
+
+
+@pytest.mark.parametrize("strided", ["a", "b"])
+def test_mm_fp4_cute_dsl_rejects_strided_inputs(strided):
+    """A row window of a, or b as the column-major view of a K-window, is
+    refused under backend="cute-dsl" and backend="cutlass", which read both as
+    compact matrices; backend="auto" serves it with a backend that takes the
+    view, or raises when none is available."""
+    if get_compute_capability(torch.device("cuda"))[0] != 10:
+        pytest.skip("cute_dsl backend only supports SM100/SM103 GPUs.")
+    m, n, k = 24, 512, 256
+    a, b, a_fp4, a_s, b_fp4, b_s, alpha = _nvfp4_operands(m, n, k)
+    if strided == "a":
+        a_fp4 = _row_window(a_fp4)
+    else:
+        b_fp4 = _row_window(b_fp4)
+    args = (a_fp4, b_fp4.T, a_s, b_s.T, alpha, torch.bfloat16, None)
+    with pytest.raises(ValueError, match=r"contiguous \(M, K\) tensor"):
+        mm_fp4(*args, block_size=16, backend="cute-dsl")
+    with pytest.raises(ValueError, match=r"contiguous \(M, K\) tensor"):
+        mm_fp4(*args, block_size=16, backend="cutlass")
+    try:
+        res = mm_fp4(*args, block_size=16, backend="auto")
+    except BackendSupportedError:
+        return  # no backend of this build takes the view (no cuDNN FP4 here)
+    cos_sim = F.cosine_similarity(
+        torch.mm(a, b.T).reshape(-1).float(), res.reshape(-1).float(), dim=0
+    ).item()
+    assert cos_sim > 0.97
+
+
+@pytest.mark.parametrize("strided", ["a", "b"])
+def test_mm_fp4_auto_per_token_alpha_rejects_strided_inputs(strided):
+    """Only cute-dsl serves a per-token alpha, so backend="auto" has no
+    backend for a strided a or b and raises instead of misreading it."""
+    _skip_unless_per_token_alpha_gpu()
+    m, n, k = 24, 512, 256
+    _, _, a_fp4, a_s, b_fp4, b_s, alpha = _nvfp4_operands(m, n, k)
+    if strided == "a":
+        a_fp4 = _row_window(a_fp4)
+    else:
+        b_fp4 = _row_window(b_fp4)
+    per_token_alpha = alpha.float().reshape(1).repeat(m)
+    with pytest.raises(BackendSupportedError, match="No suitable auto backends"):
+        mm_fp4(
+            a_fp4,
+            b_fp4.T,
+            a_s,
+            b_s.T,
+            per_token_alpha,
+            torch.bfloat16,
+            None,
+            block_size=16,
+            backend="auto",
+        )
 
 
 def _skip_unless_per_token_alpha_gpu():
@@ -794,6 +1103,84 @@ def test_mm_fp4_per_token_alpha_low_m_untuned(m, n, k, res_dtype):
     _check_per_token_alpha_untuned(m, n, k, res_dtype)
 
 
+@pytest.mark.parametrize("m", [1, 16, 128])
+def test_mm_fp4_cutlass_sm120_disable_stream_k(m, monkeypatch):
+    # With FLASHINFER_FP4_GEMM_DISABLE_STREAM_K=1 the SM120 CUTLASS runner offers the
+    # autotuner only data-parallel tactics. On wide-dynamic-range operands they all
+    # return the same bits, and the stream-K tactics do not. So the test checks both
+    # halves: the offered set agrees, and the excluded set would not have. The second
+    # half is checked from m = 16 up. At m = 1 the stream-K tactics differed on only
+    # 2 of 24 seeds on an RTX 5090 and 1 of 24 on a 36-SM RTX 5060 Ti, so a control
+    # there would be flaky.
+    from flashinfer.gemm import gemm_base
+
+    if not is_sm12x_supported(torch.device("cuda")):
+        pytest.skip("The SM120 CUTLASS FP4 GEMM needs SM12x.")
+    n, k = 4096, 4096
+    workspace = torch.empty(
+        gemm_base.DEFAULT_WORKSPACE_SIZE, device="cuda", dtype=torch.uint8
+    )
+    runner = gemm_base.get_gemm_sm120_module_cutlass_fp4().cutlass_fp4_gemm_runner()
+
+    def run(operands, tactic):
+        a_fp4, a_s, b_fp4, b_s, alpha = operands
+        alpha = torch.tensor([alpha], device="cuda", dtype=torch.float32)
+        out = torch.empty([m, n], device="cuda", dtype=torch.bfloat16)
+        inputs = [a_fp4, b_fp4.T, a_s, b_s.T, alpha, None, out, None, None, workspace]
+        runner(inputs=inputs, tactic=tactic)
+        torch.cuda.synchronize()
+        return out
+
+    monkeypatch.delenv("FLASHINFER_FP4_GEMM_DISABLE_STREAM_K", raising=False)
+    all_tactics = runner.get_valid_tactics([], None)
+    for value in ("0", "", "false", "true"):
+        monkeypatch.setenv("FLASHINFER_FP4_GEMM_DISABLE_STREAM_K", value)
+        assert runner.get_valid_tactics([], None) == all_tactics
+    monkeypatch.setenv("FLASHINFER_FP4_GEMM_DISABLE_STREAM_K", "1")
+    tactics = runner.get_valid_tactics([], None)
+    # Two of the four configs of each tile shape are data-parallel.
+    assert len(tactics) == len(all_tactics) // 2 and set(tactics) < set(all_tactics)
+    # a stream-K tactic loaded from a saved autotune cache is rejected too
+    excluded = sorted(set(all_tactics) - set(tactics))
+    assert not any(runner.validate_tactic([], t) for t in excluded)
+    assert all(runner.validate_tactic([], t) for t in tactics + [-1])
+    # an index past the end of the config list is rejected, not passed to C++
+    assert not runner.validate_tactic([], len(all_tactics))
+
+    # Several seeds: whether a stream-K tactic rounds differently depends on the
+    # operands. At m = 16, 2 of 24 seeds showed no difference on an RTX 5090 and 7 of
+    # 24 on a 36-SM RTX 5060 Ti; at m = 128, 1 of 24 on both. So the equality half is
+    # checked on every seed tried. The negative control draws seeds until one shows a
+    # stream-K difference: four seeds always, then up to eight more while none has
+    # differed. A part where the first four happen to agree then does not fail a
+    # healthy test.
+    stream_k_differs = False
+    first_seed, min_seeds, max_seeds = 20261029, 4, 12
+    for i in range(max_seeds):
+        if i >= min_seeds and (m < 16 or stream_k_differs):
+            break
+        seed = first_seed + i
+        operands = _nvfp4_operands_wide_range(m, n, k, seed)
+        ref = run(operands, tactics[0])
+        for t in tactics[1:]:
+            assert torch.equal(run(operands, t), ref), (
+                f"tactic {t} differs from tactic {tactics[0]} (seed {seed})"
+            )
+        if m >= 16:
+            stream_k_differs |= any(
+                not torch.equal(run(operands, t), ref) for t in excluded
+            )
+    # Negative control: the same equality over the excluded stream-K tactics must fail
+    # on some seed, or the operands could not have told a stream-K tactic apart from a
+    # data-parallel one and the assertion above would be empty.
+    if m >= 16:
+        assert stream_k_differs, (
+            f"every stream-K tactic matched the data-parallel output on all {max_seeds} "
+            "seeds; the operands do not expose the summation order, so the equality check "
+            "above could not fail"
+        )
+
+
 if __name__ == "__main__":
     pytest.main([__file__])
 
@@ -865,3 +1252,116 @@ def test_mm_fp4_pdl_waits_for_alpha(backend, m, n, k):
     out = run()
 
     torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("backend", ["cute-dsl", "b12x"])
+def test_mm_fp4_sm_budget_shrinks_grid(backend):
+    from flashinfer.autotuner import AutoTuner
+    from flashinfer.gemm import gemm_base
+
+    device = torch.device("cuda")
+    if backend == "cute-dsl" and get_compute_capability(device)[0] != 10:
+        pytest.skip("cute-dsl FP4 GEMM needs SM100/SM103.")
+    if backend == "b12x" and not (
+        is_sm12x_supported(device) and version_at_least(torch.version.cuda, "13.0")
+    ):
+        pytest.skip("b12x backend requires SM120/SM121 + CUDA 13+.")
+    m, n, k, budget = 4096, 3072, 3072, 8
+    _, _, a_fp4, a_s, b_fp4, b_s, alpha = _nvfp4_operands(m, n, k)
+    caches = (
+        gemm_base._CUTE_DSL_MM_FP4_KERNEL_CACHE,
+        gemm_base._B12X_MM_FP4_KERNEL_CACHE,
+    )
+
+    def run(tune=False):
+        AutoTuner.get().clear_cache()
+        with autotune(tune):
+            return mm_fp4(
+                a_fp4,
+                b_fp4.T,
+                a_s,
+                b_s.T,
+                alpha,
+                torch.bfloat16,
+                None,
+                block_size=16,
+                use_8x4_sf_layout=False,
+                backend=backend,
+                use_nvfp4=True,
+            )
+
+    # Same (untuned) tactic, so only the grid differs: outputs match exactly.
+    full = run()
+    with sm_budget(budget):
+        budgeted = run()
+        # Tuning compiles through the precompile pool as well as in-process;
+        # both must build budgeted kernels.
+        run(tune=True)
+    # SMs a kernel can occupy: clusters x blocks per cluster (key[1][2]).
+    budget_entries = [
+        mac * key[1][2][0] * key[1][2][1]
+        for cache in caches
+        for key, (_, mac) in cache.items()
+        if len(key) == 3 and key[2] == budget
+    ]
+    assert budget_entries and all(sms <= budget for sms in budget_entries)
+    assert (
+        max(
+            mac * key[1][2][0] * key[1][2][1]
+            for cache in caches
+            for key, (_, mac) in cache.items()
+        )
+        > budget
+    )
+    torch.testing.assert_close(budgeted, full, rtol=0, atol=0)
+
+
+def test_mm_fp4_sm_budget_skips_oversized_split_k():
+    """Untuned, this decode shape takes four-way cluster split-K (9 weight tiles
+    x 4 = 36 blocks). Split-K launches one cluster per tile, so under a smaller
+    budget the persistent kernel must run instead."""
+    from flashinfer.autotuner import AutoTuner
+    from flashinfer.gemm import gemm_base
+
+    if get_compute_capability(torch.device("cuda")) not in ((10, 0), (10, 3)):
+        pytest.skip("cute-dsl FP4 split-K runs on SM100/SM103.")
+    m, n, k, budget = 1, 1152, 16384, 16
+    _, _, a_fp4, a_s, b_fp4, b_s, alpha = _nvfp4_operands(m, n, k)
+    cache = gemm_base._CUTE_DSL_MM_FP4_KERNEL_CACHE
+
+    def run():
+        AutoTuner.get().clear_cache()
+        return mm_fp4(
+            a_fp4,
+            b_fp4.T,
+            a_s,
+            b_s.T,
+            alpha,
+            torch.bfloat16,
+            None,
+            block_size=16,
+            use_8x4_sf_layout=False,
+            backend="cute-dsl",
+            use_nvfp4=True,
+        )
+
+    def kernel_types(budgeted):
+        # key[1] is the mm_fp4 cache key; [5] its kernel_type
+        return {
+            key[1][5]
+            for key in cache
+            if (len(key) == 3 and key[2] == budget) == budgeted
+        }
+
+    full = run()
+    assert gemm_base._SM100_SPLITK_KERNEL_TYPE in kernel_types(False)
+    with sm_budget(budget):
+        budgeted = run()
+    assert kernel_types(True) and (
+        gemm_base._SM100_SPLITK_KERNEL_TYPE not in kernel_types(True)
+    )
+    # A different kernel sums K in another order, so compare by direction.
+    cos = torch.nn.functional.cosine_similarity(
+        budgeted.float().flatten(), full.float().flatten(), dim=0
+    )
+    assert cos > 0.999, cos

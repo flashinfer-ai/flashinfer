@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import dataclasses
 import os
 from typing import TYPE_CHECKING
 
@@ -42,6 +41,7 @@ class ForwardExecution:
                 value.device.type,
             ]
 
+        cfg = self.backend._kernel_config
         batched = (
             "hidden_states",
             "topk_ids",
@@ -57,23 +57,22 @@ class ForwardExecution:
                 batched = (*batched, name)
         for name in ("fc1_alpha", "fc2_alpha", "fc1_norm_const"):
             value = getattr(self.tensors, name)
-            inputs[name] = (
-                value
-                if value is not None
-                else getattr(self.backend._kernel_config, name, None)
-            )
+            inputs[name] = value if value is not None else getattr(cfg, name, None)
+        # Staging takes normalization as a runtime scalar. Preserve its exact
+        # value in the batch-invariant arithmetic contract.
+        input_norm_const = (
+            getattr(cfg, "input_norm_const", 1.0)
+            if getattr(cfg, "batch_invariant", False)
+            else 1.0
+        )
         return {
             "quantize_input": self.quantize_input,
-            "input_norm_const": getattr(
-                self.backend._kernel_config, "input_norm_const", 1.0
-            ),
+            "input_norm_const": input_norm_const,
             "inputs": {
                 name: layout(value, batched=name in batched)
                 for name, value in inputs.items()
             },
-            "num_valid_tokens": layout(
-                getattr(self.backend._kernel_config, "num_valid_tokens_tensor", None)
-            ),
+            "num_valid_tokens": layout(getattr(cfg, "num_valid_tokens_tensor", None)),
             "output": layout(self.output, batched=True),
             "staging": {
                 name: os.environ.get(name, default)
@@ -87,13 +86,9 @@ class ForwardExecution:
         }
 
     def make_trial(self, workspace):
-        from .....kernel_src.sm107.next_cutedsl_megamoe import KNOB_KEYS
+        from .automatic import ep_selected_config
 
-        config = dataclasses.replace(
-            self.backend._kernel_config,
-            kernel_variant=workspace.config.kernel_variant,
-            knobs={name: getattr(workspace.config, name) for name in KNOB_KEYS},
-        )
+        config = ep_selected_config(self.backend, workspace)
         backend = type(self.backend)(config)
         backend.bind_ep_bootstrap(self.backend._ep_bootstrap)
         if self.shared_weights is not None:
@@ -101,10 +96,10 @@ class ForwardExecution:
         return _ForwardTrial(self, backend, workspace)
 
     def tune(self, l1, l2, workspace, *, force_tune=False, **kwargs):
-        from .....kernel_src.sm107.next_cutedsl_megamoe.shim.autotune import (
+        from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.autotune import (
             _choose_protocol,
         )
-        from .....kernel_src.sm107.next_cutedsl_megamoe.shim.tuning_protocol import (
+        from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.tuning_protocol import (
             RubinTuningProtocol,
         )
 

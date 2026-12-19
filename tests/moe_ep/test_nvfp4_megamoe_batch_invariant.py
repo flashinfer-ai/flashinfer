@@ -15,7 +15,9 @@ import os
 
 import pytest
 
-pytestmark = pytest.mark.gpu
+from tests.comm.test_helpers.distributed import gpu_cases
+
+pytestmark = [pytest.mark.gpu, pytest.mark.megamoe_bi]
 
 
 def _device(provider):
@@ -139,7 +141,7 @@ def _config(
     return moe_ep.Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(
         **common,
         kernel_name="sm100_nvfp4_nvfp4_bf16_cutedsl"
-        + ("_next" if provider != "legacy" else ""),
+        + ("_legacy" if provider == "legacy" else ""),
         kernel_variant="genphase" if provider == "genphase" else "inference",
         finalize_mode=(
             moe_ep.FinalizeMode.PERSISTENT
@@ -468,7 +470,7 @@ def test_nvfp4_batch_invariant_prequantized_batches(provider, early, monkeypatch
     if int(os.environ.get("WORLD_SIZE", "1")) != 1:
         pytest.skip("single-rank test")
     _device(provider)
-    from flashinfer.moe_ep.kernel_src.sm100.cutedsl_megamoe import (
+    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
         nvfp4_quantize_per_block_16,
     )
 
@@ -570,7 +572,7 @@ def _torch_reference(
 def _distributed_oracle(provider, early, rank, world):
     from types import SimpleNamespace
 
-    from flashinfer.moe_ep.kernel_src.sm100.cutedsl_megamoe import (
+    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
         nvfp4_quantize_per_block_16,
     )
     from ._megamoe_bi_helpers import (
@@ -651,7 +653,7 @@ def test_nvfp4_batch_invariant_independent_reference(
     if int(os.environ.get("WORLD_SIZE", "1")) != 1:
         pytest.skip("single-rank test")
     _device(provider)
-    from flashinfer.moe_ep.kernel_src.sm100.cutedsl_megamoe import (
+    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
         nvfp4_quantize_per_block_16,
     )
     from tests.moe_ep.test_nvfp4_cutedsl_kernel_vs_reference import _oracle_atol
@@ -703,10 +705,12 @@ def test_nvfp4_batch_invariant_independent_reference(
         assert error.item() < 0.02
 
 
-@pytest.mark.gpu_2
+@pytest.mark.parametrize("ep_world_size", gpu_cases([2, 4, 8], launcher="torchrun"))
 @pytest.mark.parametrize("provider", ("legacy", "standard", "genphase"))
 @pytest.mark.parametrize("early", (False, True))
-def test_nvfp4_batch_invariant_expert_parallel(provider, early, request, _ieee_matmul):
+def test_nvfp4_batch_invariant_expert_parallel(
+    ep_world_size, provider, early, request, _ieee_matmul
+):
     from flashinfer import moe_ep
     from flashinfer.moe_ep.core.kernel.registry import create_mega_kernel
 

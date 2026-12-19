@@ -61,13 +61,16 @@
 #include "./moe_gemm_template_dispatch_tma_ws.h"
 #include "./moe_gemm_template_dispatch_tma_ws_mixed_dtype.h"
 #include "./moe_tma_warp_specialized_traits.h"
+#include "flashinfer/trtllm/common/config.h"
 #include "tensorrt_llm/common/assert.h"
 #include "tensorrt_llm/common/cudaUtils.h"
 #include "tensorrt_llm/common/logger.h"
 #include "tensorrt_llm/kernels/cutlass_kernels/cutlass_heuristic.h"
 #include "tensorrt_llm/kernels/cutlass_kernels/cutlass_type_conversion.h"
 
-namespace tensorrt_llm::kernels::cutlass_kernels_oss {
+TRTLLM_NAMESPACE_BEGIN
+
+namespace kernels::cutlass_kernels_oss {
 #if defined(ENABLE_FP4)
 using tensorrt_llm::kernels::cutlass_kernels::Fp4Type;
 #endif
@@ -547,9 +550,13 @@ void dispatchMoeGemmToCutlass(
   }
 }
 
-}  // namespace tensorrt_llm::kernels::cutlass_kernels_oss
+}  // namespace kernels::cutlass_kernels_oss
 
-namespace tensorrt_llm::kernels::cutlass_kernels {
+TRTLLM_NAMESPACE_END
+
+TRTLLM_NAMESPACE_BEGIN
+
+namespace kernels::cutlass_kernels {
 
 template <typename T, typename WeightType, typename OutputType, typename ScaleBiasType,
           bool IsMXFPX, Sm90Wfp4Afp8ScaleMode Sm90Wfp4Afp8Mode>
@@ -566,6 +573,11 @@ MoeGemmRunner<T, WeightType, OutputType, ScaleBiasType, IsMXFPX, Sm90Wfp4Afp8Mod
     int sm, bool supports_finalize_fusion) {
   std::vector<cutlass_extensions::CutlassGemmConfig> candidate_configs =
       getTmaWarpSpecializedConfigs(sm, supports_finalize_fusion);
+  // SM10x: the SM80 grouped GEMMs never beat the TMA warp-specialized ones, so they are only
+  // offered when no TMA config exists for this type combination.
+  if (sm >= 100 && sm < 110 && !candidate_configs.empty()) {
+    return candidate_configs;
+  }
   std::vector<cutlass_extensions::CutlassGemmConfig> ampere_configs = getAmpereConfigs(sm);
   std::copy(ampere_configs.begin(), ampere_configs.end(), std::back_inserter(candidate_configs));
   return candidate_configs;
@@ -1170,4 +1182,6 @@ int MoeGemmRunner<T, WeightType, OutputType, ScaleBiasType, IsMXFPX, Sm90Wfp4Afp
   return occupancy;
 }
 
-}  // namespace tensorrt_llm::kernels::cutlass_kernels
+}  // namespace kernels::cutlass_kernels
+
+TRTLLM_NAMESPACE_END

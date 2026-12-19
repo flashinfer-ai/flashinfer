@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """BF16 combine must ignore stale payloads and scores for invalid routes."""
 
+from importlib import import_module
+
 import pytest
 import torch
 
@@ -18,14 +20,14 @@ def test_masked_combine_graph(tokens, hidden, topk, weighted):
     from cuda.bindings import driver as cuda
     from cutlass.cute.runtime import from_dlpack
 
-    from flashinfer.moe_ep.kernel_src.sm107 import next_cutedsl_megamoe as pkg
+    from flashinfer.moe_ep.shims.sm107 import cutedsl_megamoe as pkg
 
     pkg.require_sm107_dsl()
     pkg.bootstrap_paths()
-    from flashinfer.moe_ep.kernel_src.sm107.next_cutedsl_megamoe.src.sources.helpers.topk_reduce import (
+    from flashinfer.moe_ep.kernels.cutedsl_megamoe.sources.helpers.topk_reduce import (
         TopkReduce,
     )
-    from flashinfer.moe_ep.kernel_src.sm107.next_cutedsl_megamoe.src.sources.quant_def import (
+    from flashinfer.moe_ep.kernels.cutedsl_megamoe.sources.quant_def import (
         CombineFormat,
     )
 
@@ -105,19 +107,17 @@ def test_masked_combine_graph(tokens, hidden, topk, weighted):
 @pytest.mark.arch_rubin
 @pytest.mark.parametrize("hidden", [256, 264])
 @pytest.mark.parametrize("topk", [3, 17])
-def test_polled_combine_masks_scores(hidden, topk):
+@pytest.mark.parametrize("provider", ["cutedsl_megamoe", "cutedsl_internal"])
+def test_polled_combine_masks_scores(hidden, topk, provider):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7):
         pytest.skip("Requires SM107")
     import cutlass.cute as cute
     from cuda.bindings import driver as cuda
     from cutlass.cute.runtime import from_dlpack
 
-    from flashinfer.moe_ep.kernel_src.sm107.next_cutedsl_megamoe.src.sources.helpers.topk_reduce import (
-        TopkReduce,
-    )
-    from flashinfer.moe_ep.kernel_src.sm107.next_cutedsl_megamoe.src.sources.quant_def import (
-        CombineFormat,
-    )
+    package = f"flashinfer.moe_ep.kernels.{provider}.sources"
+    TopkReduce = import_module(f"{package}.helpers.topk_reduce").TopkReduce
+    CombineFormat = import_module(f"{package}.quant_def").CombineFormat
 
     experts, tokens = 64, 2
     terms = torch.zeros((tokens, topk, hidden), device="cuda", dtype=torch.bfloat16)
@@ -170,10 +170,10 @@ def test_dedup_reduce_graph_with_16_byte_output(tokens, hidden, world, with_shar
     from cuda.bindings import driver as cuda
     from cutlass.cute.runtime import from_dlpack
 
-    from flashinfer.moe_ep.kernel_src.sm107.next_cutedsl_megamoe.src.sources.kernel_src.rubin.inference.mega.topk_reduce_dedup import (
+    from flashinfer.moe_ep.kernels.cutedsl_megamoe.sources.helpers.topk_reduce_dedup import (
         TopkReduceDedup,
     )
-    from flashinfer.moe_ep.kernel_src.sm107.next_cutedsl_megamoe.src.sources.quant_def import (
+    from flashinfer.moe_ep.kernels.cutedsl_megamoe.sources.quant_def import (
         CombineFormat,
     )
 

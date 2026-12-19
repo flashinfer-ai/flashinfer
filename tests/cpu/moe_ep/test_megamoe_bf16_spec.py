@@ -277,12 +277,15 @@ assert current < 2 * 1024**2, current
 assert receipts[1] == 'megamoe-bf16-e438134b1e5b5353', receipts
 print(json.dumps(dict(peak=peak, retained=current, receipts=receipts)))
 """
+    # The assertions check memory bounds, not speed. This test takes 27-34 s on
+    # the internal CPU lane, and a busy runner can stretch that past 60 s, so
+    # keep generous headroom while still failing if the child hangs.
     result = subprocess.run(
         [sys.executable, "-c", code],
         capture_output=True,
         text=True,
         check=False,
-        timeout=60,
+        timeout=180,
     )
     assert result.returncode == 0, result.stdout + result.stderr
 
@@ -428,7 +431,7 @@ import sys
 from flashinfer.batch_invariant import fingerprint
 value = fingerprint('megamoe_bf16', hidden=96, intermediate=128, top_k=3,
                     num_experts=4, arch=sys.argv[1])
-prefix = 'flashinfer.moe_ep.kernel_src.sm100.cutedsl_megamoe'
+prefix = 'flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification'
 assert not any(name == prefix or name.startswith(prefix + '.') for name in sys.modules)
 print(value)
 """
@@ -448,7 +451,7 @@ def test_autotune_records_the_effective_launch_clamp_receipt(
 ):
     import torch
 
-    from flashinfer.moe_ep.kernel_src.sm100.cutedsl_megamoe.shim import (
+    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
         autotune,
         bf16,
         knob_cache,

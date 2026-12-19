@@ -15,7 +15,7 @@ Example (four GPUs in one NVLink domain, CUTE_DSL_ARCH=sm_107a exported):
     torchrun --standalone --nproc_per_node=4 benchmarks/moe_ep/backends/mega/kernel/sm107/bench_moe_ep_sm107_block_scaled_mega.py \\
         --quant-kind all --routing both --mode forward --execution graph --no-l2-flush
 
-See kernel_src/sm107/next_cutedsl_megamoe/TUNING.md for the complete
+See shims/sm107/cutedsl_megamoe/TUNING.md for the complete
 qualification matrix and the distinction between default, heuristic,
 cached, and historically reported knob profiles.
 """
@@ -136,7 +136,7 @@ def _local_transformed_weights(
 ):
     """Random local expert slice, quantized chunk-wise to bound peak memory."""
     from flashinfer.moe_ep import MoEWeightPack
-    from flashinfer.moe_ep.kernel_src.sm107.next_cutedsl_megamoe import (
+    from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import (
         concatenate_block_scaled_weights,
     )
 
@@ -314,12 +314,21 @@ def _selected_knobs(
     quant_kind,
     world,
     kernel_variant="inference",
+    *,
+    provider="cutedsl_megamoe",
 ):
     if policy == "default":
         return None
     if policy == "heuristic":
+        # CI uses the same driver with the baseline FlashInfer source.
+        provider_kwargs = (
+            {"provider": provider} if provider != "cutedsl_megamoe" else {}
+        )
         return pkg.default_knobs(
-            capacity, quant_kind=quant_kind, kernel_variant=kernel_variant
+            capacity,
+            quant_kind=quant_kind,
+            kernel_variant=kernel_variant,
+            **provider_kwargs,
         )
     if policy == "cache":
         return "cache"
@@ -357,12 +366,20 @@ def _selected_knobs(
 
 
 def _make_backend_config(args, selection, quant_kind):
-    from flashinfer.moe_ep import (
-        Sm107_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig,
-        Sm107_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig,
-        Sm107_Mxfp4_Mxfp4_Bf16_Cutedsl_MegaMoeConfig,
-        Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig,
-    )
+    if getattr(args, "implementation", "default") == "internal":
+        from flashinfer.moe_ep import (
+            Sm107_Mxfp4_Mxfp4_Bf16_CutedslInternal_MegaMoeConfig as Mxfp4Config,
+            Sm107_Mxfp8_Mxfp4_Bf16_CutedslInternal_MegaMoeConfig as MixedConfig,
+            Sm107_Mxfp8_Mxfp8_Bf16_CutedslInternal_MegaMoeConfig as Mxfp8Config,
+            Sm107_Nvfp4_Nvfp4_Bf16_CutedslInternal_MegaMoeConfig as Nvfp4Config,
+        )
+    else:
+        from flashinfer.moe_ep import (
+            Sm107_Mxfp4_Mxfp4_Bf16_Cutedsl_MegaMoeConfig as Mxfp4Config,
+            Sm107_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig as MixedConfig,
+            Sm107_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig as Mxfp8Config,
+            Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig as Nvfp4Config,
+        )
 
     common = dict(
         intermediate_size=INTERMEDIATE,
@@ -390,20 +407,20 @@ def _make_backend_config(args, selection, quant_kind):
     if args.epilogue_warpgroups != 1:
         common["epilogue_warpgroups"] = args.epilogue_warpgroups
     return (
-        Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(**common)
+        Nvfp4Config(**common)
         if quant_kind == "nvfp4"
-        else Sm107_Mxfp4_Mxfp4_Bf16_Cutedsl_MegaMoeConfig(**common)
+        else Mxfp4Config(**common)
         if quant_kind == "mxfp4"
-        else Sm107_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig(**common)
+        else MixedConfig(**common)
         if quant_kind == "mxfp4_mxfp8"
-        else Sm107_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig(kind=quant_kind, **common)
+        else Mxfp8Config(kind=quant_kind, **common)
     )
 
 
 def _bench_one(rank, world, tokens, capacity, routing, transformed, args, quant_kind):
     import dataclasses
 
-    import flashinfer.moe_ep.kernel_src.sm107.next_cutedsl_megamoe as pkg
+    import flashinfer.moe_ep.shims.sm107.cutedsl_megamoe as pkg
     from flashinfer.moe_ep import (
         BootstrapConfig,
         FleetParams,
@@ -412,6 +429,11 @@ def _bench_one(rank, world, tokens, capacity, routing, transformed, args, quant_
         MoEEpTensors,
     )
 
+    provider = (
+        "cutedsl_internal"
+        if getattr(args, "implementation", "default") == "internal"
+        else "cutedsl_megamoe"
+    )
     selection = _selected_knobs(
         pkg,
         args.knobs,
@@ -421,6 +443,7 @@ def _bench_one(rank, world, tokens, capacity, routing, transformed, args, quant_
         quant_kind,
         world,
         args.kernel_variant,
+        provider=provider,
     )
     if args.variant is not None and isinstance(selection, dict):
         selection = dict(selection, reduce_topk_in_kernel=args.variant == "ikr")
@@ -557,6 +580,7 @@ def _bench_one(rank, world, tokens, capacity, routing, transformed, args, quant_
         result = dict(
             schema_version=3,
             case_id=args.case_id,
+            implementation=getattr(args, "implementation", "default"),
             kernel_variant=workspace.config.kernel_variant,
             prequantized=args.prequantized,
             rank=rank,
@@ -755,6 +779,9 @@ def _parse_args(argv=None):
     )
     parser.add_argument("--case-id", default="standalone")
     parser.add_argument(
+        "--implementation", choices=["default", "internal"], default="default"
+    )
+    parser.add_argument(
         "--kernel-variant", choices=["inference", "genphase"], default="inference"
     )
     parser.add_argument("--prequantized", action="store_true")
@@ -892,9 +919,7 @@ def main():
         finalize_moe_ep_runtime,
     )
     from flashinfer.moe_ep.core.runtime import sm107_block_scaled_runtime_requirements
-    from flashinfer.moe_ep.kernel_src.sm107.next_cutedsl_megamoe import (
-        require_sm107_dsl,
-    )
+    from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import require_sm107_dsl
 
     bootstrap = BootstrapConfig(world_size=world, rank=rank)
     ensure_moe_ep_cuda_device(bootstrap)
