@@ -1,6 +1,7 @@
 from typing import Optional
 
 import torch
+import triton
 
 from .kernels.cascade import (
     merge_state_in_place_kernel,
@@ -36,7 +37,7 @@ def merge_state(
     head_dim = v_a.size(2)
     v_merged = torch.empty_like(v_a).to(s_a.device)
     s_merged = torch.empty((seq_len, num_heads)).to(s_a.device)
-    bdx = head_dim
+    bdx = triton.next_power_of_2(head_dim)
     bdy = num_heads
 
     merge_state_kernel[lambda meta: (seq_len,)](
@@ -76,7 +77,7 @@ def merge_state_in_place(
     num_heads = v.size(1)
     head_dim = v.size(2)
 
-    bdx = head_dim
+    bdx = triton.next_power_of_2(head_dim)
     bdy = num_heads
     merge_state_in_place_kernel[(seq_len,)](
         v, s, v_other, s_other, num_heads, head_dim, mask, bdx=bdx, bdy=bdy
