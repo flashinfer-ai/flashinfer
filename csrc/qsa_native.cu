@@ -207,13 +207,44 @@ void QsaNativeSparsePagedAttentionRun(TensorView q, TensorView k_data, TensorVie
                                       TensorView indices, TensorView block_table,
                                       TensorView token_to_req, TensorView gate, TensorView out,
                                       double score_scale, double output_scale, int64_t q_format,
-                                      int64_t kv_format, int64_t out_format, int64_t num_splits) {
+                                      int64_t kv_format, int64_t out_format, int64_t num_splits,
+                                      Optional<TensorView> k_sf, Optional<TensorView> v_sf) {
   AttnParams p{};
   const int64_t q_elem = get_element_size(q);
   const int64_t kv_elem = get_element_size(k_data);
   p.q = static_cast<const uint8_t*>(q.data_ptr());
   p.k_data = static_cast<const uint8_t*>(k_data.data_ptr());
   p.v_data = static_cast<const uint8_t*>(v_data.data_ptr());
+  p.k_scale = nullptr;
+  p.v_scale = nullptr;
+  TVM_FFI_ICHECK_EQ(k_sf.has_value(), v_sf.has_value())
+      << "k_sf and v_sf must be provided together";
+  if (k_sf.has_value()) {
+    const TensorView& ks = k_sf.value();
+    const TensorView& vs = v_sf.value();
+    CHECK_CUDA(ks);
+    CHECK_CUDA(vs);
+    CHECK_DEVICE(ks, q);
+    CHECK_DEVICE(vs, q);
+    CHECK_DIM(3, ks);
+    CHECK_DIM(3, vs);
+    CHECK_INPUT_TYPE(ks, dl_float32);
+    CHECK_INPUT_TYPE(vs, dl_float32);
+    TVM_FFI_ICHECK_EQ(ks.size(0), k_data.size(0)) << "k_sf block dim must match k_data";
+    TVM_FFI_ICHECK_EQ(ks.size(1), k_data.size(1)) << "k_sf page dim must match k_data";
+    TVM_FFI_ICHECK_EQ(ks.size(2), k_data.size(2)) << "k_sf head dim must match k_data";
+    TVM_FFI_ICHECK_EQ(vs.size(0), v_data.size(0)) << "v_sf block dim must match v_data";
+    TVM_FFI_ICHECK_EQ(vs.size(1), v_data.size(1)) << "v_sf page dim must match v_data";
+    TVM_FFI_ICHECK_EQ(vs.size(2), v_data.size(2)) << "v_sf head dim must match v_data";
+    p.k_scale = static_cast<const float*>(ks.data_ptr());
+    p.v_scale = static_cast<const float*>(vs.data_ptr());
+    p.k_scale_stride_block = ks.stride(0);
+    p.k_scale_stride_token = ks.stride(1);
+    p.k_scale_stride_head = ks.stride(2);
+    p.v_scale_stride_block = vs.stride(0);
+    p.v_scale_stride_token = vs.stride(1);
+    p.v_scale_stride_head = vs.stride(2);
+  }
   p.indices = static_cast<const int32_t*>(indices.data_ptr());
   p.block_table = static_cast<const int32_t*>(block_table.data_ptr());
   p.token_to_req = static_cast<const int32_t*>(token_to_req.data_ptr());

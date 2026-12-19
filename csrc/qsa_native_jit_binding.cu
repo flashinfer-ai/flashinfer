@@ -15,11 +15,14 @@
  */
 #include "tvm_ffi_utils.h"
 
+using tvm::ffi::Optional;
+
 void QsaNativeSparsePagedAttentionRun(TensorView q, TensorView k_data, TensorView v_data,
                                       TensorView indices, TensorView block_table,
                                       TensorView token_to_req, TensorView gate, TensorView out,
                                       double score_scale, double output_scale, int64_t q_format,
-                                      int64_t kv_format, int64_t out_format, int64_t num_splits);
+                                      int64_t kv_format, int64_t out_format, int64_t num_splits,
+                                      Optional<TensorView> k_sf, Optional<TensorView> v_sf);
 
 void QsaNativePagedMqaLogitsRun(TensorView q, TensorView k_cache, TensorView page_table,
                                 TensorView visible, TensorView logits, int64_t decode_query_len,

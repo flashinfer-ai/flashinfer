@@ -356,6 +356,38 @@ def _check_aligned_tensors(
         _check_aligned(tensor, name, num_bytes)
 
 
+def _check_pth_scale(
+    tensor: torch.Tensor, name: str, shape: tuple[int, int, int]
+) -> None:
+    """Validate a per-(token, head) FP8 float32 scale view.
+
+    The view is commonly carved out of an inline cache slot, so the last dim
+    need not be contiguous; only shape, dtype, alignment and non-overlapping
+    positive strides are required.
+    """
+    _check(
+        tensor.shape == shape and tensor.dtype == torch.float32,
+        f"{name} must be float32 with shape {shape}, got "
+        f"{tensor.dtype} {tuple(tensor.shape)}",
+    )
+    _check(tensor.data_ptr() % 4 == 0, f"{name} needs a 4-byte aligned base")
+    # The inline slot can place the token dim inside a head-major layout, so
+    # active strides need not be monotonic; sort them widest-last to check
+    # that no two active dims overlap.
+    active = sorted(
+        (stride, size)
+        for size, stride in zip(shape, tensor.stride(), strict=True)
+        if size > 1
+    )
+    span = 1
+    for stride, size in active:
+        _check(
+            stride > 0 and stride >= span,
+            f"{name} must have positive, non-overlapping strides",
+        )
+        span = (size - 1) * stride + 1
+
+
 def _check_indexer_common(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -449,8 +481,8 @@ def _native_num_splits(
     num_sms = props.multi_processor_count
     # K and V share one tile buffer in AttnSmemLayout<KVFmt>; ask the module
     # for that layout's byte count so the split rule cannot drift from the
-    # kernel. FP8 is 18 KiB (up to 3 CTAs/SM at 64 KiB shared memory), FP16 is
-    # 26.5 KiB (up to 2 CTAs/SM).
+    # kernel. FP8 is 18.3 KiB (up to 3 CTAs/SM at 64 KiB shared memory), FP16 is
+    # 26.3 KiB (up to 2 CTAs/SM).
     smem_bytes = int(_resolve_qsa_native_module(device).attn_smem_bytes(kv_format))
     _check(smem_bytes > 0, f"unsupported native QSA kv_format {kv_format}")
     ctas_per_sm = max(1, min(4, props.shared_memory_per_multiprocessor // smem_bytes))
@@ -520,18 +552,26 @@ def qsa_sparse_paged_attention(
         or overlap any input tensor.
     k_scale : float, optional
         Positive finite score scale for FP8 caches; required with ``v_scale``
-        when the cache dtype is float8_e4m3fn. Ignored and forced to 1.0 for
-        16-bit caches. Defaults to ``None``.
+        when the cache dtype is float8_e4m3fn and ``k_sf``/``v_sf`` are not
+        given. Ignored and forced to 1.0 for 16-bit caches; must be omitted or
+        1.0 with per-token-head scales. Defaults to ``None``.
     v_scale : float, optional
         Positive finite value scale for FP8 caches, applied after softmax
         normalization; required with ``k_scale`` when the cache dtype is
-        float8_e4m3fn. Ignored and forced to 1.0 for 16-bit caches. Defaults
-        to ``None``.
+        float8_e4m3fn and ``k_sf``/``v_sf`` are not given. Ignored and forced
+        to 1.0 for 16-bit caches; must be omitted or 1.0 with per-token-head
+        scales. Defaults to ``None``.
     output_gate : torch.Tensor
         Contiguous float16 or bfloat16 ``[rows, num_qo_heads, 256]`` gate with
         the shape of ``q``.
     k_sf, v_sf : torch.Tensor, optional
-        Not used by native QSA; must be ``None``. Default to ``None``.
+        Float32 per-(token, KV head) scales ``[num_blocks, page_size,
+        num_kv_heads]`` for an FP8 per-token-head cache (``k_cache.dtype``
+        float8_e4m3fn). They may be non-contiguous inline views of the cache
+        slots and multiply the FP8 data per token and KV head: K scores by
+        ``k_sf`` and V values by ``v_sf``. Must be provided together, with a
+        float16 or bfloat16 ``q`` and
+        omitted/unit ``k_scale``/``v_scale``. Default to ``None``.
 
     Returns
     -------
@@ -554,15 +594,33 @@ def qsa_sparse_paged_attention(
         "k_cache must be float16, bfloat16 or float8_e4m3fn",
     )
     _check(cache_dim == head_dim, "cache last dim must equal head_dim")
-    _check(k_sf is None and v_sf is None, "k_sf/v_sf are not used by native QSA")
     _check(
         v_cache.shape == k_cache.shape
         and v_cache.dtype == k_cache.dtype
         and v_cache.stride() == k_cache.stride(),
         "k_cache and v_cache must have the same dtype, shape and strides",
     )
+    pth = k_sf is not None or v_sf is not None
+    if pth:
+        _check(
+            k_sf is not None and v_sf is not None,
+            "k_sf and v_sf must be provided together",
+        )
+        _check(
+            k_cache.dtype == torch.float8_e4m3fn
+            and v_cache.dtype == torch.float8_e4m3fn,
+            "k_sf/v_sf require float8_e4m3fn caches",
+        )
+        _check(
+            q.dtype in (torch.float16, torch.bfloat16),
+            "per-token-head FP8 QSA (k_sf/v_sf) requires float16 or bfloat16 q",
+        )
     _check(num_blocks > 0 and page_size > 0, "k_cache must not be empty")
     _check(num_kv_heads > 0, "k_cache must have at least one KV head")
+    if pth:
+        scale_shape = (num_blocks, page_size, num_kv_heads)
+        _check_pth_scale(k_sf, "k_sf", scale_shape)
+        _check_pth_scale(v_sf, "v_sf", scale_shape)
     _check(
         num_qo_heads % num_kv_heads == 0
         and 1 <= num_qo_heads // num_kv_heads <= _QSA_MAX_GROUP_SIZE,
@@ -603,15 +661,25 @@ def qsa_sparse_paged_attention(
     )
     if k_cache.dtype in (torch.float16, torch.bfloat16):
         k_scale = v_scale = 1.0
-    _check(
-        k_scale is not None and v_scale is not None,
-        "k_scale and v_scale are required for FP8 caches",
-    )
     score_factor = math.log2(math.e) / math.sqrt(head_dim)
-    k_scale_value = _check_scale(
-        k_scale, "k_scale", "qsa_sparse_paged_attention", scale_factor=score_factor
-    )
-    v_scale_value = _check_scale(v_scale, "v_scale", "qsa_sparse_paged_attention")
+    if pth:
+        for name, value in (("k_scale", k_scale), ("v_scale", v_scale)):
+            if value is not None:
+                scale = _check_scale(value, name, "qsa_sparse_paged_attention")
+                _check(
+                    scale == 1.0,
+                    f"{name} must be omitted or 1.0 with k_sf/v_sf",
+                )
+        k_scale_value = v_scale_value = 1.0
+    else:
+        _check(
+            k_scale is not None and v_scale is not None,
+            "k_scale and v_scale are required for FP8 caches",
+        )
+        k_scale_value = _check_scale(
+            k_scale, "k_scale", "qsa_sparse_paged_attention", scale_factor=score_factor
+        )
+        v_scale_value = _check_scale(v_scale, "v_scale", "qsa_sparse_paged_attention")
     _check(
         output_gate.shape == q.shape
         and output_gate.dtype in _OUTPUT_DTYPES
@@ -628,8 +696,7 @@ def qsa_sparse_paged_attention(
         out.shape == q.shape and out.dtype == output_gate.dtype,
         "out must match q in shape and output_gate in dtype",
     )
-    _check_same_device(
-        device,
+    same_device_tensors = [
         q,
         k_cache,
         v_cache,
@@ -638,7 +705,10 @@ def qsa_sparse_paged_attention(
         token_to_req,
         output_gate,
         out,
-    )
+    ]
+    if pth:
+        same_device_tensors.extend((k_sf, v_sf))
+    _check_same_device(device, *same_device_tensors)
     _check_aligned_tensors(
         (
             (q, "q", 4),
@@ -663,6 +733,8 @@ def qsa_sparse_paged_attention(
             ("block_table", block_table),
             ("token_to_req", token_to_req),
             ("output_gate", output_gate),
+            ("k_sf", k_sf),
+            ("v_sf", v_sf),
         ),
     )
     _check_bf16_capability(
@@ -699,6 +771,8 @@ def qsa_sparse_paged_attention(
         kv_format,
         out_format,
         num_splits,
+        k_sf,
+        v_sf,
     )
     return out
 

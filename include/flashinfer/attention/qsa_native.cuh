@@ -274,6 +274,35 @@ __device__ __forceinline__ void split_stats(float m, float l, bool any_valid, fl
   }
 }
 
+// Multiply a packed pair of 16-bit values by independent float32 scales in
+// float32, rounding once to the operand type. This keeps small FP8 value scales
+// (which can be below the FP16 subnormal range) from underflowing before the
+// multiply.
+template <bool kUseBf16Mma>
+__device__ __forceinline__ void apply_scale_packed2(uint32_t* frag, float sx, float sy) {
+  const uint32_t bits = *frag;
+  const uint16_t lo = static_cast<uint16_t>(bits & 0xFFFFu);
+  const uint16_t hi = static_cast<uint16_t>(bits >> 16);
+  if constexpr (kUseBf16Mma) {
+    *frag = pack_bf16x2_bits(bf16_bits_to_float(lo) * sx, bf16_bits_to_float(hi) * sy);
+  } else {
+    *frag = pack_half2_bits(__half2float(__ushort_as_half(lo)) * sx,
+                            __half2float(__ushort_as_half(hi)) * sy);
+  }
+}
+
+// Apply the per-(token, head) FP8 V scales to a transposed-B (V) fragment.
+// In this K=16 layout, b_frag[0, 2] hold KV tokens {tok_base, tok_base + 1}
+// and b_frag[1, 3] hold {tok_base + 8, tok_base + 9}, so the four scales sit
+// at v_scale + {0, 1, 8, 9}.
+template <bool kUseBf16Mma>
+__device__ __forceinline__ void apply_v_token_head_scale(uint32_t* b_frag, const float* v_scale) {
+  apply_scale_packed2<kUseBf16Mma>(&b_frag[0], v_scale[0], v_scale[1]);
+  apply_scale_packed2<kUseBf16Mma>(&b_frag[1], v_scale[8], v_scale[9]);
+  apply_scale_packed2<kUseBf16Mma>(&b_frag[2], v_scale[0], v_scale[1]);
+  apply_scale_packed2<kUseBf16Mma>(&b_frag[3], v_scale[8], v_scale[9]);
+}
+
 // Normalize a single-split output accumulator and apply the value scale after
 // normalization, before output rounding and gating.
 __device__ __forceinline__ float normalized_output(float value, float m, float l, bool any_valid,
@@ -306,8 +335,8 @@ struct AttnSmemLayout {
   static constexpr int kKBytes = kTileTokens * kRowBytes;
   // K and V share one tile buffer: QK^T finishes with K (followed by the
   // row-max barrier) before V is loaded, so V overwrites K in place. This
-  // cuts the FP8 tile from 27 KiB to 18 KiB (2 -> 3 CTAs/SM at 64 KiB shared
-  // memory) and the FP16 tile from 43.5 KiB to 26.5 KiB (1 -> 2 CTAs/SM).
+  // cuts the FP8 tile from 27 KiB to 18.3 KiB (2 -> 3 CTAs/SM at 64 KiB shared
+  // memory) and the FP16 tile from 43.5 KiB to 26.3 KiB (1 -> 2 CTAs/SM).
   static constexpr int kVOffset = kKOffset;
   static constexpr int kPOffset = kKOffset + kKBytes;
   // [4 token chunks][32 lanes] uint2; PV combines two chunks per K=16 step.
@@ -318,13 +347,21 @@ struct AttnSmemLayout {
   static constexpr int kRowSumBytes = 4 * 16 * 4;
   static constexpr int kValidOffset = kRowSumOffset + kRowSumBytes;
   static constexpr int kValidBytes = 32;
-  static constexpr int kTotalBytes = kValidOffset + kValidBytes;
+  // Per-(token, head) FP8 K/V scales for the current tile (one float per token).
+  static constexpr int kKScaleOffset = kValidOffset + kValidBytes;
+  static constexpr int kKScaleBytes = kTileTokens * 4;
+  static constexpr int kVScaleOffset = kKScaleOffset + kKScaleBytes;
+  static constexpr int kVScaleBytes = kTileTokens * 4;
+  static constexpr int kTotalBytes = kVScaleOffset + kVScaleBytes;
 };
 
 struct AttnParams {
   const uint8_t* q;
   const uint8_t* k_data;
   const uint8_t* v_data;
+  // Optional float32 per-(token, kv_head) scales for an FP8 per-token-head cache.
+  const float* k_scale;
+  const float* v_scale;
   const int32_t* indices;
   const int32_t* block_table;
   const int32_t* token_to_req;
@@ -342,6 +379,12 @@ struct AttnParams {
   int64_t v_stride_block;
   int64_t v_stride_token;
   int64_t v_stride_head;
+  int64_t k_scale_stride_block;
+  int64_t k_scale_stride_token;
+  int64_t k_scale_stride_head;
+  int64_t v_scale_stride_block;
+  int64_t v_scale_stride_token;
+  int64_t v_scale_stride_head;
   int64_t indices_stride_row;
   int64_t table_stride_req;
   int64_t gate_stride_row;
@@ -416,9 +459,12 @@ __device__ __forceinline__ AttnRowHeadState attn_row_head_state(const Params& p,
 template <typename Params>
 __device__ __forceinline__ bool resolve_attn_token(const Params& p, int row, int64_t table_req_base,
                                                    int col, bool req_valid, int valid_count,
-                                                   int64_t& k_src_off, int64_t& v_src_off) {
+                                                   int64_t& k_src_off, int64_t& v_src_off,
+                                                   int& physical_out, int& page_off_out) {
   k_src_off = 0;
   v_src_off = 0;
+  physical_out = -1;
+  page_off_out = 0;
   if (!req_valid || col >= valid_count) return false;
   const int sel = p.indices[row * p.indices_stride_row + col];
   if (sel < 0) return false;
@@ -431,6 +477,8 @@ __device__ __forceinline__ bool resolve_attn_token(const Params& p, int row, int
               static_cast<int64_t>(page_off) * p.k_stride_token;
   v_src_off = static_cast<int64_t>(physical) * p.v_stride_block +
               static_cast<int64_t>(page_off) * p.v_stride_token;
+  physical_out = physical;
+  page_off_out = page_off;
   return true;
 }
 
@@ -460,6 +508,8 @@ __device__ __forceinline__ void attn_splitk_tensor_body(const AttnParams& p, uin
   float* row_max_smem = reinterpret_cast<float*>(smem_raw + Smem::kRowMaxOffset);
   float* row_sum_smem = reinterpret_cast<float*>(smem_raw + Smem::kRowSumOffset);
   uint8_t* valid_smem = smem_raw + Smem::kValidOffset;
+  float* k_scale_smem = reinterpret_cast<float*>(smem_raw + Smem::kKScaleOffset);
+  float* v_scale_smem = reinterpret_cast<float*>(smem_raw + Smem::kVScaleOffset);
   constexpr int kRowBytes = Smem::kRowBytes;
 
   const int tid = threadIdx.x;
@@ -520,9 +570,29 @@ __device__ __forceinline__ void attn_splitk_tensor_body(const AttnParams& p, uin
       const int tile_base = tile * kTileTokens;
       const int col = tile_base + load_token;
       int64_t k_src_off, v_src_off;
-      const bool valid = resolve_attn_token(p, row, st.table_req_base, col, st.req_valid,
-                                            st.valid_count, k_src_off, v_src_off);
-      if (load_sub == 0) valid_smem[load_token] = valid ? 1u : 0u;
+      int physical = -1;
+      int page_off = 0;
+      const bool valid =
+          resolve_attn_token(p, row, st.table_req_base, col, st.req_valid, st.valid_count,
+                             k_src_off, v_src_off, physical, page_off);
+      if (load_sub == 0) {
+        valid_smem[load_token] = valid ? 1u : 0u;
+        if (p.k_scale != nullptr) {
+          if (valid) {
+            const int64_t ksf_off = static_cast<int64_t>(physical) * p.k_scale_stride_block +
+                                    static_cast<int64_t>(page_off) * p.k_scale_stride_token +
+                                    static_cast<int64_t>(kv_head) * p.k_scale_stride_head;
+            const int64_t vsf_off = static_cast<int64_t>(physical) * p.v_scale_stride_block +
+                                    static_cast<int64_t>(page_off) * p.v_scale_stride_token +
+                                    static_cast<int64_t>(kv_head) * p.v_scale_stride_head;
+            k_scale_smem[load_token] = p.k_scale[ksf_off];
+            v_scale_smem[load_token] = p.v_scale[vsf_off];
+          } else {
+            k_scale_smem[load_token] = 1.0f;
+            v_scale_smem[load_token] = 1.0f;
+          }
+        }
+      }
 
       uint8_t* kdst = k_smem + load_token * kRowBytes;
       uint8_t* vdst = v_smem + load_token * kRowBytes;
@@ -560,6 +630,14 @@ __device__ __forceinline__ void attn_splitk_tensor_body(const AttnParams& p, uin
       float s1 = sc[1] * p.score_scale;
       float s2 = sc[2] * p.score_scale;
       float s3 = sc[3] * p.score_scale;
+      if (p.k_scale != nullptr) {
+        const float ks0 = k_scale_smem[tok0];
+        const float ks1 = k_scale_smem[tok0 + 1];
+        s0 *= ks0;
+        s2 *= ks0;
+        s1 *= ks1;
+        s3 *= ks1;
+      }
       if (!v0) {
         s0 = -INFINITY;
         s2 = -INFINITY;
@@ -695,6 +773,9 @@ __device__ __forceinline__ void attn_splitk_tensor_body(const AttnParams& p, uin
           b[1] = __byte_perm(d[2][c], d[3][c], 0x5410u);
           b[2] = __byte_perm(d[0][c], d[1][c], 0x7632u);
           b[3] = __byte_perm(d[2][c], d[3][c], 0x7632u);
+          if (p.v_scale != nullptr) {
+            apply_v_token_head_scale<kUseBf16Mma>(b, v_scale_smem + tok_base);
+          }
           mma::mma_sync_m16n16k16_row_col_f16f16f32<PvType>(o[c], avec, b);
         }
       }

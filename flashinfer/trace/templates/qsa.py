@@ -67,7 +67,12 @@ qsa_indexed_forward_trace = TraceTemplate(
 
 
 def _qsa_sparse_paged_attention_trace_template(
-    *, nvfp4: bool, name_prefix: str, description: str, include_backend: bool = True
+    *,
+    nvfp4: bool,
+    pth: bool = False,
+    name_prefix: str,
+    description: str,
+    include_backend: bool = True,
 ) -> TraceTemplate:
     axes: dict[str, Var | Const] = {
         "num_rows": Var(),
@@ -107,6 +112,17 @@ def _qsa_sparse_paged_attention_trace_template(
         inputs["v_sf"] = Tensor(
             ["num_blocks", "page_size", "num_kv_heads", "num_scales"], optional=True
         )
+    elif pth:
+        inputs["k_sf"] = Tensor(
+            ["num_blocks", "page_size", "num_kv_heads"],
+            dtype="float32",
+            optional=True,
+        )
+        inputs["v_sf"] = Tensor(
+            ["num_blocks", "page_size", "num_kv_heads"],
+            dtype="float32",
+            optional=True,
+        )
     if include_backend:
         inputs["backend"] = Scalar("string", optional=True)
     return TraceTemplate(
@@ -123,8 +139,8 @@ def _qsa_sparse_paged_attention_trace_template(
     )
 
 
-# One definition per cache format: NVFP4 carries block scales; the FP8, FP16 and
-# BF16 axes are otherwise identical.
+# One definition per cache format: NVFP4 carries 4D block scales, FP8 optionally
+# carries 3D per-token-head scales; the FP16 and BF16 axes are otherwise identical.
 _qsa_sparse_paged_attention_nvfp4_trace = _qsa_sparse_paged_attention_trace_template(
     nvfp4=True,
     name_prefix="qsa_sparse_paged_attention_nvfp4",
@@ -135,6 +151,7 @@ _qsa_sparse_paged_attention_nvfp4_trace = _qsa_sparse_paged_attention_trace_temp
 )
 _qsa_sparse_paged_attention_fp8_trace = _qsa_sparse_paged_attention_trace_template(
     nvfp4=False,
+    pth=True,
     name_prefix="qsa_sparse_paged_attention_fp8",
     description=(
         "Gated sparse paged GQA attention over an FP8 (e4m3) KV cache with logical token "
@@ -177,6 +194,7 @@ cast(Any, qsa_sparse_paged_attention_trace).templates = tuple(
 _QSA_NATIVE_SPARSE_PAGED_ATTENTION_TRACES = {
     cache_dtype: _qsa_sparse_paged_attention_trace_template(
         nvfp4=False,
+        pth=cache_dtype == torch.float8_e4m3fn,
         name_prefix=prefix,
         description=description,
         include_backend=False,

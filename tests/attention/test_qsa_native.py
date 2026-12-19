@@ -360,6 +360,8 @@ def _run_attention_into(case, out, *, v_cache=None, num_splits=1):
         qsa_native_mod._kv_format(case["k_cache"].dtype),
         qsa_native_mod._out_format(out.dtype),
         num_splits,
+        None,
+        None,
     )
 
 
@@ -864,6 +866,183 @@ def test_attention_fp8_value_scale_applied_after_split_merge():
         atol=1e-2,
         rtol=3e-2,
     )
+
+
+def _make_pth_attention_case(q_dtype, seed=17):
+    """Build an inline-slot FP8 per-(token, head) cache via the public writer."""
+    _require_bf16_support(q_dtype)
+    torch.manual_seed(seed)
+    device = _DEVICE
+    head_dim = 256
+    slot_bytes = head_dim + 16
+    rows, q_heads, kv_heads = 3, 8, 1
+    topk, page_size, table_width, num_blocks = 41, 16, 3, 8
+    num_requests = rows
+    raw = torch.zeros(
+        num_blocks,
+        page_size,
+        kv_heads,
+        2 * slot_bytes,
+        dtype=torch.uint8,
+        device=device,
+    )
+    k_slot, v_slot = raw.split(slot_bytes, dim=-1)
+    k_data = k_slot[..., :head_dim].view(torch.float8_e4m3fn)
+    v_data = v_slot[..., :head_dim].view(torch.float8_e4m3fn)
+    k_sf = k_slot[..., head_dim : head_dim + 4].view(torch.float32).squeeze(-1)
+    v_sf = v_slot[..., head_dim : head_dim + 4].view(torch.float32).squeeze(-1)
+
+    total_slots = num_blocks * page_size
+    amplitudes = torch.linspace(0.05, 4.0, total_slots, device=device).view(-1, 1, 1)
+    k_append = (
+        torch.randn(total_slots, kv_heads, head_dim, device=device) * amplitudes
+    ).to(q_dtype)
+    v_append = (
+        torch.randn(total_slots, kv_heads, head_dim, device=device) * amplitudes.flip(0)
+    ).to(q_dtype)
+    slots = torch.arange(total_slots, device=device, dtype=torch.int32)
+    flashinfer.fp8_token_head_quantize_append_paged_kv_cache_with_slot_mapping(
+        k_append,
+        v_append,
+        slots,
+        (k_slot, v_slot),
+        (k_sf, v_sf),
+        kv_layout="NHD",
+        kv_data_type="e4m3",
+    )
+
+    q = (torch.randn(rows, q_heads, head_dim, device=device) * 0.5).to(q_dtype)
+    gate = _pattern("gate", "gate", (rows, q_heads, head_dim), q_dtype, device)
+    valid_counts = torch.tensor([41, 17, 0], dtype=torch.int32, device=device)
+    logical_indices = torch.empty((rows, topk + 1), dtype=torch.int32, device=device)
+    logical_indices[:, :topk] = torch.randint(
+        0, table_width * page_size, (rows, topk), dtype=torch.int32, device=device
+    )
+    logical_indices[:, topk] = valid_counts
+    block_table = torch.randint(
+        0, num_blocks, (num_requests, table_width), dtype=torch.int32, device=device
+    )
+    token_to_req = torch.arange(rows, dtype=torch.int32, device=device)
+    return {
+        "q": q,
+        "k_data": k_data,
+        "v_data": v_data,
+        "k_sf": k_sf,
+        "v_sf": v_sf,
+        "logical_indices": logical_indices,
+        "block_table": block_table,
+        "token_to_req": token_to_req,
+        "gate": gate,
+        "rows": rows,
+        "kv_heads": kv_heads,
+        "head_dim": head_dim,
+        "topk": topk,
+        "page_size": page_size,
+        "table_width": table_width,
+        "num_blocks": num_blocks,
+        "out_dtype": q_dtype,
+    }
+
+
+@pytest.mark.parametrize("q_dtype", [torch.float16, torch.bfloat16])
+def test_attention_fp8_per_token_head_scales(q_dtype):
+    case = _make_pth_attention_case(q_dtype)
+    assert not case["k_sf"].is_contiguous()
+    out = flashinfer.qsa_sparse_paged_attention(
+        case["q"],
+        case["k_data"],
+        case["v_data"],
+        case["logical_indices"],
+        case["block_table"],
+        case["token_to_req"],
+        False,
+        output_gate=case["gate"],
+        k_sf=case["k_sf"],
+        v_sf=case["v_sf"],
+    )
+    torch.cuda.synchronize()
+    assert out.shape == case["q"].shape and out.dtype == q_dtype
+    # Reference uses the dequantized cache values with unit global scales.
+    ref_case = {
+        **case,
+        "k_cache": case["k_data"].float() * case["k_sf"].unsqueeze(-1),
+        "v_cache": case["v_data"].float() * case["v_sf"].unsqueeze(-1),
+        "k_scale": 1.0,
+        "v_scale": 1.0,
+    }
+    ref = _attention_reference(ref_case)
+    _attention_close(out.float().cpu(), ref, q_dtype)
+
+
+def test_pth_scales_validation_and_routing(monkeypatch):
+    case = _make_pth_attention_case(torch.float16)
+
+    def call(**overrides):
+        kwargs = {
+            "q": case["q"],
+            "k_cache": case["k_data"],
+            "v_cache": case["v_data"],
+            "logical_indices": case["logical_indices"],
+            "block_table": case["block_table"],
+            "token_to_req": case["token_to_req"],
+            "output_gate": case["gate"],
+            "k_sf": case["k_sf"],
+            "v_sf": case["v_sf"],
+        }
+        kwargs.update(overrides)
+        return qsa_sparse_paged_attention(**kwargs)
+
+    with pytest.raises(ValueError, match="provided together"):
+        call(k_sf=None)
+    non_fp8_cache = torch.empty(1, 16, 1, 256, dtype=torch.float16, device=_DEVICE)
+    with pytest.raises(ValueError, match="float8_e4m3fn"):
+        call(k_cache=non_fp8_cache, v_cache=non_fp8_cache)
+    with pytest.raises(ValueError, match="float32"):
+        call(k_sf=case["k_sf"].to(torch.float16))
+    expanded = torch.zeros(1, 1, 1, dtype=torch.float32, device=_DEVICE).expand(
+        case["k_sf"].shape
+    )
+    with pytest.raises(ValueError, match="non-overlapping"):
+        call(k_sf=expanded)
+    with pytest.raises(ValueError, match="float16 or bfloat16 q"):
+        case_fp8 = dict(case)
+        case_fp8["q"] = (case["q"].float() / 448.0).to(torch.float8_e4m3fn)
+        call(q=case_fp8["q"])
+    with pytest.raises(ValueError, match="omitted or 1.0"):
+        call(k_scale=2.0)
+
+    monkeypatch.setattr(sparse_mod, "get_compute_capability", lambda device: (8, 0))
+    q = torch.empty(1, dtype=torch.bfloat16, device=_DEVICE)
+    k_fp8 = torch.empty(1, dtype=torch.float8_e4m3fn, device=_DEVICE)
+    gate = torch.empty(1, dtype=torch.bfloat16, device=_DEVICE)
+    sf = torch.empty(1, dtype=torch.float32, device=_DEVICE)
+    # Per-token-head scales are native-only even for the default BF16 contract.
+    assert sparse_mod._qsa_native_eligible(q, k_fp8, gate, k_sf=sf, v_sf=sf)
+    k_nvfp4 = torch.empty(1, dtype=torch.uint8, device=_DEVICE)
+    assert not sparse_mod._qsa_native_eligible(q, k_nvfp4, gate, k_sf=sf, v_sf=sf)
+
+    calls = []
+
+    def record(*args, **kwargs):
+        calls.append(kwargs)
+        return "native"
+
+    monkeypatch.setattr(qsa_native_mod, "qsa_sparse_paged_attention", record)
+    result = sparse_mod.qsa_sparse_paged_attention(
+        q.new_empty(1, 6, 256),
+        k_fp8.new_empty(1, 64, 1, 256),
+        k_fp8.new_empty(1, 64, 1, 256),
+        torch.full((1, 2), -1, dtype=torch.int32, device=_DEVICE),
+        torch.zeros(1, 1, dtype=torch.int32, device=_DEVICE),
+        torch.zeros(1, dtype=torch.int32, device=_DEVICE),
+        False,
+        output_gate=q.new_empty(1, 6, 256),
+        k_sf=torch.empty(1, 64, 1, dtype=torch.float32, device=_DEVICE),
+        v_sf=torch.empty(1, 64, 1, dtype=torch.float32, device=_DEVICE),
+    )
+    assert result == "native"
+    assert len(calls) == 1
+    assert calls[0]["k_sf"] is not None and calls[0]["v_sf"] is not None
 
 
 @pytest.mark.parametrize(
@@ -1378,9 +1557,9 @@ def test_mixed_float16_bfloat16_inputs_are_rejected(q_dtype, kv_dtype):
 def test_native_layout_constants_are_single_sourced():
     module = get_qsa_native_module()
     assert int(module.attn_tile_tokens()) == 32
-    assert int(module.attn_smem_bytes(0)) == 26656
-    assert int(module.attn_smem_bytes(1)) == 18464
-    assert int(module.attn_smem_bytes(2)) == 26656
+    assert int(module.attn_smem_bytes(0)) == 26912
+    assert int(module.attn_smem_bytes(1)) == 18720
+    assert int(module.attn_smem_bytes(2)) == 26912
     assert int(module.attn_smem_bytes(3)) == 0
 
 
@@ -1935,18 +2114,37 @@ def test_qsa_sparse_paged_attention_trace_supports_float16_cache():
     assert "k_sf" in nvfp4.inputs
     assert "v_sf" in nvfp4.inputs
     assert "num_scales" in nvfp4.axes
-    for cache_dtype, prefix in (
-        (torch.float8_e4m3fn, "qsa_sparse_paged_attention_fp8"),
-        (torch.bfloat16, "qsa_sparse_paged_attention_bf16"),
-    ):
-        other = qsa_sparse_paged_attention_trace(
-            k_cache=torch.empty(0, dtype=cache_dtype)
-        )
-        assert other is not None
-        assert other.name_prefix == prefix
-        assert "k_sf" not in other.inputs
-        assert "v_sf" not in other.inputs
-        assert "num_scales" not in other.axes
+    fp8 = qsa_sparse_paged_attention_trace(
+        k_cache=torch.empty(0, dtype=torch.float8_e4m3fn)
+    )
+    assert fp8 is not None
+    assert fp8.name_prefix == "qsa_sparse_paged_attention_fp8"
+    for name in ("k_sf", "v_sf"):
+        assert fp8.inputs[name].optional
+        assert fp8.inputs[name].dim_names == ["num_blocks", "page_size", "num_kv_heads"]
+    assert "num_scales" not in fp8.axes
+    bf16 = qsa_sparse_paged_attention_trace(
+        k_cache=torch.empty(0, dtype=torch.bfloat16)
+    )
+    assert bf16 is not None
+    assert bf16.name_prefix == "qsa_sparse_paged_attention_bf16"
+    assert "k_sf" not in bf16.inputs
+    assert "v_sf" not in bf16.inputs
+    assert "num_scales" not in bf16.axes
+    from flashinfer.trace.templates.qsa import qsa_native_sparse_paged_attention_trace
+
+    native_fp8 = qsa_native_sparse_paged_attention_trace(
+        k_cache=torch.empty(0, dtype=torch.float8_e4m3fn)
+    )
+    assert native_fp8 is not None
+    assert "k_sf" in native_fp8.inputs
+    assert "v_sf" in native_fp8.inputs
+    assert (
+        "k_sf"
+        not in qsa_native_sparse_paged_attention_trace(
+            k_cache=torch.empty(0, dtype=torch.float16)
+        ).inputs
+    )
     fi_trace = trace.build_fi_trace_fn("flashinfer.sparse.qsa_sparse_paged_attention")
     definition = fi_trace(
         q=torch.empty(2, 8, 256, dtype=torch.float16),
@@ -1965,6 +2163,31 @@ def test_qsa_sparse_paged_attention_trace_supports_float16_cache():
     assert "k_sf" not in definition["inputs"]
     assert "v_sf" not in definition["inputs"]
     assert "num_scales" not in definition["axes"]
+    fp8 = qsa_sparse_paged_attention_trace(
+        k_cache=torch.empty(0, dtype=torch.float8_e4m3fn)
+    )
+    pth_definition = fp8.build_fi_trace_fn(
+        "flashinfer.sparse.qsa_sparse_paged_attention"
+    )(
+        q=torch.empty(2, 8, 256, dtype=torch.float16),
+        k_cache=torch.empty(4, 16, 1, 272, dtype=torch.float8_e4m3fn),
+        v_cache=torch.empty(4, 16, 1, 272, dtype=torch.float8_e4m3fn),
+        k_sf=torch.empty(4, 16, 1, dtype=torch.float32),
+        v_sf=torch.empty(4, 16, 1, dtype=torch.float32),
+        logical_indices=torch.empty(2, 129, dtype=torch.int32),
+        block_table=torch.empty(2, 8, dtype=torch.int32),
+        token_to_req=torch.empty(2, dtype=torch.int32),
+        output_gate=torch.empty(2, 8, 256, dtype=torch.float16),
+        use_prefill_config=False,
+    )
+    assert pth_definition["name"].startswith("qsa_sparse_paged_attention_fp8_")
+    for name in ("k_sf", "v_sf"):
+        assert pth_definition["inputs"][name]["dtype"] == "float32"
+        assert pth_definition["inputs"][name]["shape"] == [
+            "num_blocks",
+            "page_size",
+            "num_kv_heads",
+        ]
 
 
 @pytest.mark.cpu_only

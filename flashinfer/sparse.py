@@ -2379,6 +2379,8 @@ def _qsa_native_eligible(
     q: torch.Tensor,
     k_cache: torch.Tensor,
     output_gate: torch.Tensor,
+    k_sf: Optional[torch.Tensor] = None,
+    v_sf: Optional[torch.Tensor] = None,
 ) -> bool:
     """Whether the native implementation serves this call.
 
@@ -2390,10 +2392,13 @@ def _qsa_native_eligible(
     device. On devices the default implementation supports, the default stays
     the route for its established BF16 Q / NVFP4, FP8 or BF16 cache / BF16
     gate contract; the native path only picks up the FP16/FP8-Q, FP16-cache
-    and FP16-gate forms that the default kernel does not implement. The
-    native kernels support float16, bfloat16 and FP8 element types; bfloat16
-    queries, caches, gates or outputs require compute capability 8.0 or newer
-    and are not offered to the native path on older supported devices.
+    and FP16-gate forms that the default kernel does not implement. FP8
+    per-token-head scales (float32 ``k_sf``/``v_sf`` with a float8_e4m3fn
+    cache) are served only by the native path on every supported capability.
+    The native kernels support float16, bfloat16 and FP8 element types;
+    bfloat16 queries, caches, gates or outputs require compute capability 8.0
+    or newer and are not offered to the native path on older supported
+    devices.
     """
     if not q.is_cuda:
         return False
@@ -2408,6 +2413,8 @@ def _qsa_native_eligible(
         output_gate.dtype,
     ):
         return False
+    if k_sf is not None or v_sf is not None:
+        return k_cache.dtype == torch.float8_e4m3fn
     if not _qsa_default_arch_supported(capability[0]):
         return True
     return q.dtype != torch.bfloat16 or output_gate.dtype != torch.bfloat16
@@ -2429,7 +2436,7 @@ def _qsa_sparse_paged_attention_default(
     k_sf: Optional[torch.Tensor] = None,
     v_sf: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    if _qsa_native_eligible(q, k_cache, output_gate):
+    if _qsa_native_eligible(q, k_cache, output_gate, k_sf=k_sf, v_sf=v_sf):
         from .qsa_native import qsa_sparse_paged_attention as _qsa_native_attention
 
         result = _qsa_native_attention(
@@ -2507,7 +2514,11 @@ def _qsa_sparse_paged_attention_default(
                 f"k_sf and v_sf must be float8_e4m3fn views of shape {sf_shape} with the same strides"
             )
     else:
-        _check(k_sf is None and v_sf is None, "k_sf and v_sf are only taken with NVFP4")
+        _check(
+            k_sf is None and v_sf is None,
+            "k_sf and v_sf are only supported with NVFP4 caches or the native "
+            "FP8 per-token-head path",
+        )
     _check(num_blocks > 0 and page_size > 0, "k_cache must not be empty")
     _check(
         num_qo_heads % num_kv_heads == 0
@@ -2689,7 +2700,7 @@ def _qsa_specialized_unservable_reason(
     if k_cache.dtype != torch.float8_e4m3fn or v_cache.dtype != torch.float8_e4m3fn:
         return "specialized serves float8_e4m3fn caches only"
     if k_sf is not None or v_sf is not None:
-        return "specialized takes no NVFP4 block scales"
+        return "specialized serves unit-scale caches only"
     if q.dtype != torch.bfloat16:
         return "specialized serves bfloat16 queries only"
     if output_gate.dtype != torch.bfloat16:
@@ -2881,16 +2892,17 @@ def qsa_sparse_paged_attention(
     r"""Gated sparse paged GQA attention over an NVFP4, FP8, FP16 or BF16 KV cache.
 
     This is vLLM's ``qsa_sparse_paged_attention`` (Qwen QSA) contract: the same arguments in the
-    same order, plus the block scales ``k_sf`` / ``v_sf`` of an NVFP4 cache. The default
+    same order, plus the scales ``k_sf`` / ``v_sf``: E4M3 block scales of an NVFP4 cache
+    or float32 per-(token, KV head) scales of an FP8 per-token-head cache. The default
     implementation runs every cache format it accepts (NVFP4, FP8 and BF16) on the compute
     capabilities it targets. Calls outside that BF16 contract (float16 or float8_e4m3fn
     queries, float16 caches, or float16 gate/output) on devices the default implementation
     targets, and calls on other compute capabilities within the native kernels' range, are
-    served by the native implementation. FP16 KV caches and float16 gate/output are
-    provided only by the native implementation, which supports devices identified by
-    ``qsa_native_arch_supported`` (compute capabilities 7.5 through 9.x); capabilities
-    from 10.x onward keep their existing QSA implementations or report the unsupported
-    device.
+    served by the native implementation. FP16 KV caches, float16 gate/output and FP8
+    per-token-head caches are provided only by the native implementation, which supports
+    devices identified by ``qsa_native_arch_supported`` (compute capabilities 7.5 through
+    9.x); capabilities from 10.x onward keep their existing QSA implementations or report
+    the unsupported device.
     NVFP4 on 10.0, 10.3, 10.7 and 12.0 is also served by the experimental Cake backend, and
     an FP8 cache on SM107 at the Qwen QSA TP4 geometry (6 query heads over 1 kv head, page
     size 64, unit scales, selection width 2052) is served by the specialized backend (see
@@ -2926,7 +2938,8 @@ def qsa_sparse_paged_attention(
         elements or overlap any input tensor.
     k_scale, v_scale : float
         Positive finite global (NVFP4) or per-tensor (FP8) dequantization scales of K and V;
-        required for those caches and ignored for FP16 and BF16.
+        required for those caches (or omitted/1.0 with per-token-head ``k_sf``/``v_sf``) and
+        ignored for FP16 and BF16.
     output_gate : torch.Tensor
         Contiguous gate with the shape of ``q``. BF16 for the default implementation;
         float16 or bfloat16 (bfloat16 requires compute capability 8.0+) matching ``out``
@@ -2935,9 +2948,13 @@ def qsa_sparse_paged_attention(
         ``dtype(attention) * sigmoid(output_gate)``, with the attention rounded to the
         output dtype before the FP32 gate.
     k_sf, v_sf : Optional[torch.Tensor]
-        NVFP4 only: E4M3 block scales ``[num_blocks, page_size, num_kv_heads, 16]``, one per 16
-        dims. Data and scales use the layout that
-        ``nvfp4_quantize_append_paged_kv_cache_with_slot_mapping`` writes.
+        Cache scales. For an NVFP4 (uint8) cache, E4M3 block scales
+        ``[num_blocks, page_size, num_kv_heads, 16]``, one per 16 dims, using the layout that
+        ``nvfp4_quantize_append_paged_kv_cache_with_slot_mapping`` writes. For a float8_e4m3fn
+        per-token-head cache, float32 per-(token, KV head) scales
+        ``[num_blocks, page_size, num_kv_heads]`` (possibly non-contiguous inline views of the
+        cache slots), served only by the native path with a float16 or bfloat16 query and
+        omitted or unit ``k_scale``/``v_scale``.
     backend : str
         ``"default"`` runs the default implementation on the compute capabilities it
         targets, with the native implementation standing in for the FP16/FP8 calls
