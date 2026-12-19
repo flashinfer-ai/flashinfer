@@ -572,8 +572,9 @@ def _chunk_store(
 
 class ScatterChunks:
     """Long batches: scatter with in-kernel placement, organized around the routing kernel's counting chunks (the
-    input arrives quantized; each routed row gets its token, for the token-major gate/up that gathers the FP4 rows
-    itself, and copies of the token's row-major block scales and row scale).
+    input arrives quantized; each routed row gets its token, for the long batches' gate/up that gathers the FP4 rows
+    itself, and copies of the token's row-major block scales and row scale; with ``block_scales`` BlockScales writes
+    the block scales instead).
 
     A CTA takes ``tokens_per_cta`` tokens of one chunk (two warps per token), issues all its global loads first (the
     tokens' block scales and row scales, the experts' totals and the chunk's offsets, the chunk's ids), scans the
@@ -605,22 +606,22 @@ class ScatterChunks:
         totals_first=False,
         block_scales=False,
     ):
-        # block_scales (the gate/up as weight-major CTA pairs, GroupedGemm w256): no copy of the block scales, which
-        # BlockScales writes in the 128x4 layout after this kernel
+        # block_scales: BlockScales writes the block scales (in the 128x4 layout, after this kernel), so this kernel
+        # does not copy them (the gate/up as weight-major CTA pairs, GroupedGemm w256)
         self.block_scales = block_scales
         # totals_first: Partial as SelectExperts(atomic_offsets) leaves it (totals in row 0, chunk c's offsets in row
         # c + 1), else as ScanCounts does (chunk c's offsets in row c, totals in row chunks)
         self.totals_first = totals_first
-        # pairs (the fused down GEMM as CTA pairs, GroupedGemm(pair_table)): also the pair tiles: each expert's 128-row
-        # blocks two by two (the last one alone at an odd count); pairs[0] the pair tiles' count, pairs[1 + q] pair
-        # tile q's first row block
+        # pairs (the pair table, GroupedGemm(pair_table): the token-major down pairs, fused or not, and the w256 GEMMs
+        # over rows padded to 128): also the pair tiles: each expert's 128-row blocks two by two (the last one alone at
+        # an odd count); pairs[0] the pair tiles' count, pairs[1 + q] pair tile q's first row block
         self.pairs = pairs
         # routes whose id is outside [0, E) get no row (inverse -1) and are not copied; base: the rank's first expert
         # (expert parallelism), local expert = id - base; row_scales: as Scatter's (False:
         # per-tensor input, no row scales copied)
         self.base = base
         self.row_scales = row_scales
-        # the token-major gate/up gathers the input rows (GroupedGemm x_gather): each row's token (Int32 at q_ptr)
+        # the long batches' gate/up gathers the input rows (GroupedGemm x_gather): each row's token (Int32 at q_ptr)
         # instead of the FP4 row
         # any hidden size (a multiple of 64) and E (the expert scan takes ceil(E / 32) warps; threads past E add
         # nothing); chunk: the routes of one routing CTA's tokens (moe: ROUTE_TOKENS * topk, 128 at topk 8)
@@ -1089,9 +1090,9 @@ class BlockScales:
     groups w, w + warps, ...; for each, lane l loads the group's 16 bytes of rows l + 32 j (j < 4) from the input by the
     rows' tokens (``ScatterChunks``' Int32 per row; padding rows' stale tokens clamped into [0, tokens)) and stores the
     16-byte chunks l of the scale blocks 4 g + i (i < 4), 4 x 512 contiguous bytes per group. A warp issues all its
-    loads before its stores. 16 warps: at H = 4096-8192 as fast as or faster than 8 or 32 (one group per warp, 32
-    warps at H = 8192, was 13% slower). ScatterChunks writing this layout itself, per routed row four bytes into each
-    block, made the call about 2% slower at the test shapes' CTA-pair batches."""
+    loads before its stores. 16 warps: at H = 4096-8192 as fast as or faster than 8 or 32. A separate kernel because
+    ScatterChunks writing this layout itself (four bytes per routed row into each block) made the call about 2%
+    slower where the gate/up runs as CTA pairs."""
 
     def __init__(self, k, warps=16):
         assert k % 256 == 0, f"BlockScales: hidden {k}"
@@ -1125,9 +1126,8 @@ class BlockScales:
         tokens: Int32,
     ):
         K, G, W = self.k, self.groups, self.warps
-        NI = (
-            G + W - 1
-        ) // W  # groups per warp (the last round partial where W does not divide G)
+        # groups per warp (the last round partial where W does not divide G)
+        NI = (G + W - 1) // W
         b, _, _ = cute.arch.block_idx()
         t, _, _ = cute.arch.thread_idx()
         lane = t % 32

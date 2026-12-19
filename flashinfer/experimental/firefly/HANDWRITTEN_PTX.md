@@ -36,7 +36,7 @@ Under this rule:
 
 **Two more places are not PTX, but do not go through the regular interfaces either**:
 - `.maxnreg 128`: CuTeDSL's LaunchConfig has no such setting, so `CuTeDSL._generate_kernel_attrs` is patched to add `nvvm.maxnreg`; the code is at the top of `gemm.py` (`launch_regs`). The public alternative `launch(max_number_threads=[512, 1, 1], min_blocks_per_mp=1)` also fixes the count at 128 registers, but adds 7-8 instructions at the start of GroupedGemm and 8 bytes of spill in some kernels, and makes the ReLU2 long batch 1-3% slower; it serves only as a fallback, switched to automatically when the private method does not exist, its signature has changed, or it is no longer called (`gemm.MAXNREG_PATCH`).
-- The direct GEMM encodes TMA descriptors on the host with `cuTensorMapEncodeTiled` (`_encode`, `make_direct_descriptors`). The load warp passes the descriptor addresses to the TMA primitive. Warp 0 prefetches them at entry.
+- The direct GEMM encodes TMA descriptors on the host with `cuTensorMapEncodeTiled` (`_encode`, `make_direct_descriptors`). The load warp passes the descriptor addresses to the TMA primitive. Warp 0 prefetches them at entry. This is kept from the earlier predicated design; it has not been measured against CuTe's TMA atom since the load and MMA warps were split.
 
 ## 2. Interfaces used in place of hand-written PTX
 
@@ -63,7 +63,8 @@ Under this rule:
 | Predicated `st.global.b16` (down, SwiGLU, direct) | A DSL `if p:` that assigns to a single-element BF16 tensor inside (`gmem_bf16`) | `st.global.b16` | `cute.arch.store` does not accept a BF16 scalar; use tensor element assignment. The body of a dynamic `if` cannot reference `self`; first copy `self.n` into a local variable. The down write-back uses one base address plus constant offsets, with no spill; time ratio 0.951-1.003 (hand-written 0.960-1.002) |
 | `tcgen05.ld.32x32b.x{1,4,16,32,64}` plus `tcgen05.wait::ld` | `tcgen05.Ld32x32bOp` copy atom, `make_tmem_copy`, `cute.arch.fence_view_async_tmem_load` | Same | The two token-major warpgroups interleave by 4 columns: the TMEM tensor layout is written as `(128, (4, 32)):(65536, (1, 8))`, the base address plus `4g`, and the slice uses `tidx % 128` |
 | TMA (grouped GEMM) | CuTe's TMA atom (descriptor passed as a kernel parameter) | `cp.async.bulk.tensor` with `.L2::cache_hint`; the scale box is 3D | Same time as the version with host-encoded descriptors, a 5D box, and no cache hint; no `prefetch.tensormap` needed |
-| `tcgen05.cp` and `tcgen05.mma` (the grouped GEMM's MMA warp) | `tcgen05_cp` and `tcgen05_mma_block_scale` from `cutlass.experimental.primitives`, with descriptors computed as "base + constant" | `tcgen05.mma ... kind::mxf4nvf4.block_scale.block16.collector::a::discard` (block16 is `scale_vec::4X`) | CuTe's high-level tiled MMA (`raw_mma=False`) is not used because at BK=512 it hoists the 16 SF descriptors out of the loop, which spills in the 32-register worker. **primitives maps `Tcgen05MMAScaleVecSize.X4` to block32 and `X2` to block16, the opposite of the PTX definition; `BLOCK16` must be written explicitly**. TMEM pointers must be generated with `llvm.inttoptr`; `cute.make_ptr(..., tmem).llvm_ptr` leaves an unrealized cast that libNVVM does not accept |
+| TMA (direct GEMM) | `prims.cp_async_bulk_tensor_shared_cta_global` on a generic pointer to a host-encoded descriptor, with `cute.arch.mbarrier_arrive_and_expect_tx`, under one `cute.arch.elect_one()` | `cp.async.bulk.tensor` without a cache hint; 5D boxes | Warp 0 prefetches the descriptors (`prefetch.tensormap`); re-check these calls after a CuTeDSL upgrade |
+| `tcgen05.cp` and `tcgen05.mma` (the MMA warps of the grouped and direct GEMMs) | `tcgen05_cp` and `tcgen05_mma_block_scale` from `cutlass.experimental.primitives`, with descriptors computed as "base + constant" | `tcgen05.mma ... kind::mxf4nvf4.block_scale.block16.collector::a::discard` (block16 is `scale_vec::4X`) | CuTe's high-level tiled MMA (`raw_mma=False`) is not used because at BK=512 it hoists the 16 SF descriptors out of the loop, which spills in the 32-register worker. **primitives maps `Tcgen05MMAScaleVecSize.X4` to block32 and `X2` to block16, the opposite of the PTX definition; `BLOCK16` must be written explicitly**. TMEM pointers must be generated with `llvm.inttoptr`; `cute.make_ptr(..., tmem).llvm_ptr` leaves an unrealized cast that libNVVM does not accept |
 
 ## 3. Interface versions vs. hand-written versions
 
@@ -74,11 +75,11 @@ Under this rule:
   | grouped, M=4096/2048 | 0.995-1.009 | 0.991-1.008 |
   | grouped, M=1024/512 (PDL) | 0.970-0.989 | 0.963-0.985 |
   | grouped, M=8-256 (BM 16/32) | 0.963-0.996 | 0.964-0.993 |
-  | direct, M=1-4 | 0.973-1.000 | 0.971-1.006 |
+  | direct, M=1-4 (before the direct GEMM split its load and MMA warps) | 0.973-1.000 | 0.971-1.006 |
 
   The direct M=2 gate/up measured 0.985 and 1.009 on two GPUs with 2000 replays each. This item by itself fluctuates by ±1%, and its SASS instruction statistics are the same as the hand-written version's.
 - The interface versions use the same number of registers as the hand-written versions, and both have a 0-byte stack (`ptxas -v`).
-- SASS instruction statistics: the counts of floating-point, smem, TMEM, and MMA instructions are the same; the only differences are in integer and branch instructions, and in the form of the TMA (the interface version uses a 3D box and needs no prefetch; the hand-written version uses a 5D box).
+- SASS instruction statistics: the counts of floating-point, smem, TMEM, and MMA instructions are the same; the only differences are in integer and branch instructions, and in the form of the TMA (the interface version uses a 3D box and needs no prefetch; the hand-written version uses a 5D box). The direct GEMM now keeps 5D host-encoded descriptors and prefetches them.
 
 ## 4. How to re-check
 

@@ -603,16 +603,10 @@ def test_firefly_direct_shared_memory():
     else:
         cases.extend([(8192, 8192, 4), (8192, 2048, 10)])
     for hidden, inter, top_k in cases:
-        plan = fm.CuteMoE(16, top_k, hidden, inter, max_tokens=1).plan(1)
-        assert plan.sched.direct
-        # A cache hit reuses the original compiled op and its Storage. This
-        # relies on moe._COMPILED mapping each key to (op, compiled function);
-        # update this lookup if that cache changes.
-        compiled = {id(fn): op for op, fn in fm._COMPILED.values()}
+        moe = fm.CuteMoE(16, top_k, hidden, inter, max_tokens=1)
+        assert moe.plan(1).sched.direct
         gu, dn = [
-            compiled[id(fn)]
-            for fn, _ in plan.launches
-            if isinstance(compiled[id(fn)], fm.DirectGemm)
+            op for op, _ in _plan_launches(moe, 1) if isinstance(op, fm.DirectGemm)
         ]
         assert gu.inline_input == (hidden <= 8192)
         assert dn.compact_sf == (top_k == 10)
@@ -1208,13 +1202,16 @@ def _require_probe():
     )
 
 
-def _plan_launches(moe, m, weights):
+def _plan_launches(moe, m, weights=None):
     """The launches of ``moe``'s plan for M=m with these weights (FP32 routing
-    weights, as ``_inputs``): (kernel object, argument specs), the kernel
-    objects found by their compiled functions."""
+    weights, as ``_inputs``; without weights the ordinary layout's plan, built
+    here if not yet): (kernel object, argument specs), the kernel objects found
+    by their compiled functions. This relies on moe._COMPILED mapping each key
+    to (op, compiled function); a cache hit reuses the original op."""
     from flashinfer.experimental.firefly import moe as fm
 
-    plan = moe.plan(m, torch.float32, moe._weights(weights)[2])  # (built first)
+    local = fm.ORDINARY if weights is None else moe._weights(weights)[2]
+    plan = moe.plan(m, torch.float32, local)
     ops = {id(compiled): op for op, compiled in fm._COMPILED.values()}
     return [(ops[id(compiled)], specs) for compiled, specs in plan.launches]
 
@@ -1252,12 +1249,7 @@ def test_firefly_gate_up_weight_major_pairs(act, fused, per_token, monkeypatch):
     monkeypatch.setattr(sched, "two_cta_gate_up", lambda *a, **k: True)
     num_experts, top_k, hidden, inter = 32, 8, 1024, 768
     g = torch.Generator(device="cuda").manual_seed(0)
-    w1_bf = (
-        torch.randn((num_experts, 2 * inter, hidden), generator=g, device="cuda") * 0.02
-    ).bfloat16()
-    w2_bf = (
-        torch.randn((num_experts, hidden, inter), generator=g, device="cuda") * 0.02
-    ).bfloat16()
+    w1_bf, w2_bf = _bf16_experts(g, num_experts, top_k, hidden, inter)
     view = FireflyNvfp4Config.prepare_weights(
         w1_bf,
         w2_bf,
@@ -1812,9 +1804,10 @@ def test_firefly_localized_weights(fused, monkeypatch):
     assert layouts and layouts[-1] == fm.WeightLayout(True, True, False, False)
 
 
-def _bf16_experts(g, num_experts, top_k, hidden, inter):
+def _bf16_experts(g, num_experts, top_k, hidden, inter, gated=True):
+    rows = 2 * inter if gated else inter
     w1 = (
-        torch.randn((num_experts, 2 * inter, hidden), generator=g, device="cuda") * 0.02
+        torch.randn((num_experts, rows, hidden), generator=g, device="cuda") * 0.02
     ).bfloat16()
     w2 = (
         torch.randn((num_experts, hidden, inter), generator=g, device="cuda") * 0.02
@@ -2120,13 +2113,7 @@ def test_firefly_down_weight_major_pair_tails(act, monkeypatch):
     assert not rules.down_w256(pair_m, top_k, inter + 128, num_experts, False)
 
     g = torch.Generator(device="cuda").manual_seed(0)
-    rows = 2 * inter if act.is_gated else inter
-    w1_bf = (
-        torch.randn((num_experts, rows, hidden), generator=g, device="cuda") * 0.02
-    ).bfloat16()
-    w2_bf = (
-        torch.randn((num_experts, hidden, inter), generator=g, device="cuda") * 0.02
-    ).bfloat16()
+    w1_bf, w2_bf = _bf16_experts(g, num_experts, top_k, hidden, inter, act.is_gated)
     view = FireflyNvfp4Config.prepare_weights(
         w1_bf,
         w2_bf,

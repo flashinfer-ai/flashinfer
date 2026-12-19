@@ -195,9 +195,9 @@ before any capture, or it raises `RuntimeError`.
 | `router.py` | `SelectExperts`: reads the routing, counts and ranks the routes per expert |
 | `placement.py` | `ScanCounts` (long batches), L2 prefetch |
 | `scatter.py` | `Scatter`, `ScatterChunks`: row placement and copies; `BlockScales`: the activation block scales in the MMA's layout for the weight-major gate/up pairs |
-| `gemm.py` | `GroupedGemm`: the persistent, warp-specialized grouped GEMM (gate/up with the activation and NVFP4 quantization in the epilogue, as CTA pairs in long batches token-major or, on SM100 / SM103, weight-major over each pair's live rows; down, optionally with the fused finalize) |
+| `gemm.py` | `GroupedGemm`: the persistent, warp-specialized grouped GEMM (gate/up with the activation and NVFP4 quantization in the epilogue, as CTA pairs in long batches, token-major or weight-major over each pair's live rows; down, optionally with the fused finalize, unfused also as weight-major pairs over live rows) |
 | `direct.py` | `DirectGemm`: the M <= 4 path |
-| `quantize.py` | `RouteInput` (M <= 4) |
+| `quantize.py` | `RouteInput`: the direct path's input copy and route weights where the gate/up cannot read the caller's row itself (H > 8192) |
 | `reduce.py` | `ReduceRoutes`: the unfused finalize |
 | `activation.py` | the activations, accepting FlashInfer's `ActivationConfig` objects |
 | `weights.py` | weight quantization and the weight view (`localize_weights`: split copies on two-domain GPUs) |
