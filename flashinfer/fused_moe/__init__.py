@@ -18,7 +18,12 @@ import importlib
 import warnings
 
 # Unified MoE API
-from .api import (  # noqa: F401
+from .backends.colonels.tactics import get_colonels_tactics as get_colonels_tactics
+from .api import (
+    ColonelsBf16Config,
+    ColonelsFp8BlockConfig,
+    ColonelsTactic,
+    ClampedReLU2,  # noqa: F401
     # Typed activation values
     ActivationConfig,
     GELU,
@@ -35,6 +40,9 @@ from .api import (  # noqa: F401
     # Unified configs and packs
     B12xNvfp4Config,
     B12xW4A16Config,
+    SM80Nvfp4Bf16Config,
+    SM80Nvfp4Config,
+    SM80Mxfp4Config,
     SpecializedW4A16Config,
     BackendOptions,
     CakeStepFunConfig,
@@ -50,6 +58,7 @@ from .api import (  # noqa: F401
     CuteDslConfig,
     FireflyNvfp4Config,
     BatchInvariantBf16Config,
+    BatchInvariantW4A16Config,
     BatchInvariantFp8BlockConfig,
     BatchInvariantFp4Config,
     BatchInvariantFp8PerTensorConfig,
@@ -91,6 +100,7 @@ from .api import (  # noqa: F401
     SM12xMxfp8Mxfp4Config,
     SM12xNvfp4Bf16Config,
     SM12xNvfp4Config,
+    SpecializedMoEConfig,
     TrtllmBf16Config,
     TrtllmFp4Config,
     TrtllmFp8BlockConfig,
@@ -137,6 +147,9 @@ from .runners import (  # noqa: F401
     CuTileNvfp4Runner,
     CuteDslRunner,
     FireflyNvfp4Runner,
+    SM80Mxfp4Runner,
+    SM80Nvfp4Bf16Runner,
+    SM80Nvfp4Runner,
     SM12xFp8Runner,
     SpecializedFp8BlockRunner,
     SM12xMxfp8Mxfp4Runner,
@@ -230,6 +243,8 @@ from .prepare import (
     interleave_cute_dsl_moe_weights,
     interleave_moe_scales_for_sm90_mixed_gemm,
     interleave_moe_weights_for_sm90_mixed_gemm,
+    prepare_sm80_mxfp4_weights,
+    prepare_sm80_nvfp4_weights,
     preprocess_moe_weights_for_sm90_mixed_gemm_humming,
 )
 
@@ -333,6 +348,11 @@ try:
         cute_dsl_sm12x_fc2_finalize_fp8,
         cute_dsl_sm12x_fc2_finalize_mxfp8_mxfp4,
     )
+    from .multi_head_latent_moe import (
+        MultiHeadLatentMoEWeights,
+        multi_head_latent_moe,
+        prepare_multi_head_latent_moe_weights,
+    )
 
     _cute_dsl_available = True
 except ImportError:
@@ -365,6 +385,11 @@ def __getattr__(name: str):
 
 
 __all__ = [
+    "ColonelsBf16Config",
+    "ColonelsFp8BlockConfig",
+    "ColonelsTactic",
+    "ClampedReLU2",
+    "get_colonels_tactics",
     "alphamoe_fp8_block_scale_aligned_moe",
     "alphamoe_interleave_gated_weights",
     # Typed activation values
@@ -385,6 +410,12 @@ __all__ = [
     "B12xNvfp4Runner",
     "B12xW4A16Config",
     "B12xW4A16Runner",
+    "SM80Nvfp4Bf16Config",
+    "SM80Nvfp4Bf16Runner",
+    "SM80Nvfp4Config",
+    "SM80Nvfp4Runner",
+    "SM80Mxfp4Config",
+    "SM80Mxfp4Runner",
     "SpecializedW4A16Config",
     "SpecializedW4A16Runner",
     "BackendOptions",
@@ -409,6 +440,7 @@ __all__ = [
     "CuteDslConfig",
     "FireflyNvfp4Config",
     "BatchInvariantBf16Config",
+    "BatchInvariantW4A16Config",
     "BatchInvariantFp8BlockConfig",
     "BatchInvariantFp4Config",
     "BatchInvariantFp8PerTensorConfig",
@@ -495,6 +527,7 @@ __all__ = [
     "SM12xNvfp4Runner",
     "SpecializedFp8BlockSmallTConfig",
     "SpecializedFp8BlockSmallTRunner",
+    "SpecializedMoEConfig",
     "TrtllmBf16Config",
     "TrtllmFp4Config",
     "TrtllmFp8BlockConfig",
@@ -511,6 +544,8 @@ __all__ = [
     "interleave_moe_scales_for_sm90_mixed_gemm",
     "interleave_cute_dsl_moe_weights",
     "interleave_moe_weights_for_sm90_mixed_gemm",
+    "prepare_sm80_mxfp4_weights",
+    "prepare_sm80_nvfp4_weights",
     "preprocess_moe_weights_for_sm90_mixed_gemm_humming",
     "gen_cutlass_fused_moe_sm120_module",
     "gen_cutlass_fused_moe_sm103_module",
@@ -610,4 +645,7 @@ if _cute_dsl_available:
         "cute_dsl_sm12x_fc1_act_q1_mxfp8_mxfp4",
         "cute_dsl_sm12x_fc2_finalize_fp8",
         "cute_dsl_sm12x_fc2_finalize_mxfp8_mxfp4",
+        "MultiHeadLatentMoEWeights",
+        "multi_head_latent_moe",
+        "prepare_multi_head_latent_moe_weights",
     ]

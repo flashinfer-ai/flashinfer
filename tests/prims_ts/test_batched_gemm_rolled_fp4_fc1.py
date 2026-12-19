@@ -205,6 +205,7 @@ def test_rolled_fc1_accumulator_release_follows_stores(tile_m, rolled):
     from cutlass.experimental.task_scheduling.enums import ScheduleStage
     from flashinfer.prims_ts.batched_gemm.batched_gemm_kernel import (
         _build_schedule_validate,
+        _schedule_sections,
     )
 
     options = rolled_fc1_options(tile_m, (2, 4), routed=True)
@@ -212,7 +213,7 @@ def test_rolled_fc1_accumulator_release_follows_stores(tile_m, rolled):
     cfg = make_config(**options)
     tasks, _, _, _ = _build_schedule_validate(cfg, num_k_tiles=9)
     epilogue = next(task for task in tasks if task.name == "EpilogueTask0")
-    tail = epilogue.tail_schedule_list
+    _, _, tail = _schedule_sections(epilogue)
     labels = [entry[-1] for entry in tail]
     # Verify that the option selects one runtime-loop call, rather than
     # silently retaining the unrolled calls, and preserves the TMEM lifetime.
@@ -227,12 +228,12 @@ def test_rolled_fc1_accumulator_release_follows_stores(tile_m, rolled):
     ]
     wait_positions = [
         i
-        for i, (resource, stage, _, _) in enumerate(tail)
+        for i, (resource, stage, _) in enumerate(tail)
         if resource.name == "TmemC" and stage == ScheduleStage.ConsumerWait
     ]
     release_positions = [
         i
-        for i, (resource, stage, _, _) in enumerate(tail)
+        for i, (resource, stage, _) in enumerate(tail)
         if resource.name == "TmemC" and stage == ScheduleStage.ConsumerRelease
     ]
     assert len(wait_positions) == len(release_positions) == 1

@@ -84,6 +84,7 @@ class EstimateBook:
         self._first_by_node: dict[str, DurationEstimate] = {}
         for estimate in self.durations:
             self._first_by_node.setdefault(estimate.nodeid, estimate)
+        self._runtime_function_totals: dict[str, tuple[float, int]] | None = None
         self._by_node: dict[str, list[DurationEstimate]] = defaultdict(list)
         self._overhead = {
             (estimate.profile, estimate.source_file): estimate
@@ -137,13 +138,22 @@ class EstimateBook:
 
     @classmethod
     def from_files(
-        cls, duration_path: Path | None = None, overhead_path: Path | None = None
+        cls,
+        duration_path: Path | None = None,
+        overhead_path: Path | None = None,
+        *,
+        source_files: frozenset[str] | None = None,
     ) -> "EstimateBook":
         durations: list[DurationEstimate] = []
         if duration_path is not None and duration_path.exists():
             opener = gzip.open if duration_path.suffix == ".gz" else open
             with opener(duration_path, "rt", newline="", encoding="utf-8") as stream:
                 for row in csv.DictReader(stream):
+                    if (
+                        source_files is not None
+                        and source_file_for_nodeid(row["nodeid"]) not in source_files
+                    ):
+                        continue
                     durations.append(
                         DurationEstimate(
                             profile=row.get("profile", ""),
@@ -159,6 +169,11 @@ class EstimateBook:
                 overhead_path, "rt", newline="", encoding="utf-8"
             ) as stream:
                 for row in csv.DictReader(stream):
+                    if (
+                        source_files is not None
+                        and row["source_file"] not in source_files
+                    ):
+                        continue
                     overheads.append(
                         OverheadEstimate(
                             profile=row.get("profile", ""),
@@ -194,6 +209,28 @@ class EstimateBook:
             else default_source_overhead_seconds
         )
         return max(0, round(seconds * 1000))
+
+    def function_runtime_seconds(
+        self, function: str, case_count: int, default_case_seconds: float
+    ) -> tuple[float, int]:
+        """Estimate a static function scope using the runtime's first-row policy.
+
+        Static parameter counts can be incomplete, so retain all observed cases
+        and add the normal per-case fallback only for unobserved cases.
+        """
+        if self._runtime_function_totals is None:
+            self._runtime_function_totals = {}
+            for nodeid, estimate in self._first_by_node.items():
+                key = base_function_for_nodeid(nodeid)
+                seconds, count = self._runtime_function_totals.get(key, (0.0, 0))
+                self._runtime_function_totals[key] = (
+                    seconds + estimate.estimated_seconds,
+                    count + 1,
+                )
+        seconds, observed = self._runtime_function_totals.get(function, (0.0, 0))
+        if not math.isfinite(seconds) or seconds < 0:
+            raise ValueError(f"invalid duration estimates for {function}")
+        return seconds + max(0, case_count - observed) * default_case_seconds, observed
 
     def lookup(
         self,

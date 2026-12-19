@@ -48,6 +48,7 @@ def _single_rank_layer(
     intermediate: int = 1024,
     knobs=None,
     quantize_input: bool = True,
+    config_overrides: dict | None = None,
 ):
     """MoEEpMegaLayer on one rank (MEGA_NO_DIST) with bf16 staging."""
     import torch
@@ -93,6 +94,8 @@ def _single_rank_layer(
     options = (
         {"knobs": {} if knobs is None else knobs} if backend_name == "w4a16" else {}
     )
+    if config_overrides:
+        options.update(config_overrides)
     mk = config_type(
         intermediate_size=intermediate, top_k=topk, gate_up_clamp=10.0, **options
     )
@@ -423,3 +426,142 @@ def test_mega_layer_multi_size_graphs_and_eager_interleave(
             assert torch.equal(view, y32_ref)
     finally:
         layer.destroy()
+
+
+@pytest.mark.arch_blackwell
+def test_w4a16_scalar_epilogue_survives_captured_tensor_override(monkeypatch, request):
+    """Replaying a graph that copies a noncontiguous epilogue override into
+    workspace.<name> must not corrupt subsequent eager calls using a configured
+    scalar epilogue value."""
+    import torch
+
+    from flashinfer.moe_ep import MoEEpTensors
+
+    _require_blackwell()
+    monkeypatch.setenv("MEGA_NO_DIST", "1")
+    request.getfixturevalue("w4a16_single_rank_runtime")
+
+    layer, problem = _single_rank_layer("w4a16", config_overrides={"fc2_alpha": 2.0})
+    graph = None
+    try:
+        t_default = _random_batch(problem, seed=71, num_tokens=32)
+        layer.warmup(t_default)
+        y_default = layer.forward(t_default).clone()
+        torch.cuda.synchronize()
+
+        noncontig_alpha = torch.full(
+            (2 * problem["num_experts"],), 3.0, dtype=torch.float32, device="cuda"
+        )[::2]
+        assert not noncontig_alpha.is_contiguous()
+        t_override = MoEEpTensors(
+            hidden_states=t_default.hidden_states,
+            topk_ids=t_default.topk_ids,
+            topk_weights=t_default.topk_weights,
+            fc2_alpha=noncontig_alpha,
+        )
+        y_override_ref = layer.forward(t_override).clone()
+        torch.cuda.synchronize()
+        assert not torch.equal(y_override_ref, y_default)
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            y_graph = layer.forward(t_override)
+
+        # Interleave eager default -> graph replay (writes 3.0 into workspace.fc2_alpha)
+        # -> eager default (must still use configured scalar 2.0).
+        y_before = layer.forward(t_default).clone()
+        graph.replay()
+        y_after = layer.forward(t_default).clone()
+        torch.cuda.synchronize()
+
+        assert torch.equal(y_before, y_default)
+        assert torch.equal(y_graph, y_override_ref)
+        assert torch.equal(y_after, y_default)
+    finally:
+        if graph is not None:
+            graph.reset()
+        layer.destroy()
+
+
+@pytest.mark.arch_blackwell
+def test_w4a16_aliased_workspace_epilogue_scales(monkeypatch, request):
+    """Passing a workspace epilogue or token-staging buffer as a scale must
+    preserve the supplied scale value without breaking direct binding for
+    independent tensors."""
+    import torch
+
+    from flashinfer.moe_ep import MoEEpTensors
+
+    _require_blackwell()
+    monkeypatch.setenv("MEGA_NO_DIST", "1")
+    request.getfixturevalue("w4a16_single_rank_runtime")
+
+    layer, problem = _single_rank_layer("w4a16")
+    ref_layer, _ = _single_rank_layer("w4a16")
+    try:
+        num_experts = problem["num_experts"]
+        batch = _random_batch(problem, seed=89, num_tokens=32)
+        layer.warmup(batch)
+        ref_layer.warmup(batch)
+
+        ws = layer._workspace
+        ws.fc2_alpha.fill_(2.0)
+        noncontig_fc2 = torch.full(
+            (2 * num_experts,), 3.0, dtype=torch.float32, device="cuda"
+        )[::2]
+        assert not noncontig_fc2.is_contiguous()
+        t_aliased = MoEEpTensors(
+            hidden_states=batch.hidden_states,
+            topk_ids=batch.topk_ids,
+            topk_weights=batch.topk_weights,
+            fc1_alpha=ws.fc2_alpha,
+            fc2_alpha=noncontig_fc2,
+        )
+        y_aliased = layer.forward(t_aliased).clone()
+
+        t_ref = MoEEpTensors(
+            hidden_states=batch.hidden_states,
+            topk_ids=batch.topk_ids,
+            topk_weights=batch.topk_weights,
+            fc1_alpha=torch.full(
+                (num_experts,), 2.0, dtype=torch.float32, device="cuda"
+            ),
+            fc2_alpha=torch.full(
+                (num_experts,), 3.0, dtype=torch.float32, device="cuda"
+            ),
+        )
+        y_ref = ref_layer.forward(t_ref).clone()
+        torch.cuda.synchronize()
+        assert torch.equal(y_aliased, y_ref)
+
+        # Aliasing a token-staging buffer (ws.topk_weights[0]) must copy the
+        # scale before fused staging overwrites ws.topk_weights.
+        assert ws.topk_weights[0].shape == (num_experts,)
+        ws.topk_weights[0].fill_(2.0)
+        t_staging_aliased = MoEEpTensors(
+            hidden_states=batch.hidden_states,
+            topk_ids=batch.topk_ids,
+            topk_weights=batch.topk_weights,
+            fc2_alpha=ws.topk_weights[0],
+        )
+        y_staging_aliased = layer.forward(t_staging_aliased).clone()
+
+        indep_scale = torch.full(
+            (num_experts,), 2.0, dtype=torch.float32, device="cuda"
+        )
+        t_indep = MoEEpTensors(
+            hidden_states=batch.hidden_states,
+            topk_ids=batch.topk_ids,
+            topk_weights=batch.topk_weights,
+            fc2_alpha=indep_scale,
+        )
+        layer._kernel.stage_inputs(t_indep, ws, quantize_input=False)
+        assert ws._live_fc2_alpha is indep_scale
+        y_layer_indep = layer.forward(t_indep).clone()
+        y_indep = ref_layer.forward(t_indep).clone()
+        torch.cuda.synchronize()
+        assert torch.equal(y_staging_aliased, y_indep)
+        assert torch.equal(y_layer_indep, y_indep)
+    finally:
+        layer.destroy()
+        ref_layer.destroy()

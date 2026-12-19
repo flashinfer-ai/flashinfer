@@ -9,6 +9,9 @@ from copy import deepcopy
 from typing import TYPE_CHECKING
 
 from flashinfer.autotuner import TuningContext, TuningResult
+from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.tuning_measurement import (
+    measurement_settings,
+)
 from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.tuning_protocol import (
     NAMESPACE as NATIVE_NAMESPACE,
 )
@@ -55,14 +58,24 @@ class RubinVariantBackend(VariantBackend):
     variant_namespace = NAMESPACE
     native_namespace = NATIVE_NAMESPACE
     _validate_context = staticmethod(validate_context)
+    _measurement_settings = staticmethod(measurement_settings)
 
-    def _protocol(self, workspace, weights, output):
-        return _VariantProtocol(self, workspace, weights, output)
+    def _protocol(
+        self, workspace, weights, output, *, install_winner=True, kernel_variant="auto"
+    ):
+        return _VariantProtocol(
+            self,
+            workspace,
+            weights,
+            output,
+            install_winner=install_winner,
+            kernel_variant=kernel_variant,
+        )
 
     def _prepare_capture(self, workspace, weights):
         workspace.kernel.ep_prepare_fixed(workspace.workspace, weights)
 
-    def _eligible(self, fleet):
+    def _eligible(self, fleet, kernel_variant="auto"):
         from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import (
             Sm107BlockScaledSymmBuffer,
             sm107_candidates,
@@ -72,7 +85,10 @@ class RubinVariantBackend(VariantBackend):
         )
 
         eligible = []
-        for variant in ("inference", "genphase"):
+        variants = (
+            ("inference", "genphase") if kernel_variant == "auto" else (kernel_variant,)
+        )
+        for variant in variants:
             backend = self._backend(variant)
             error = None
             try:
@@ -80,6 +96,7 @@ class RubinVariantBackend(VariantBackend):
                 valid = False
                 for knobs in sm107_candidates(
                     cfg.quant_kind,
+                    provider=cfg.provider,
                     kernel_variant=variant,
                     allow_in_kernel_fc2_reduce=self._config.in_kernel_fc2_reduce
                     and cfg.combine_dtype == "bf16",
@@ -127,6 +144,7 @@ class _VariantProtocol:
         warmup_iters: int = 3,
         timed_iters: int = 10,
         install_winner: bool = True,
+        kernel_variant: str = "auto",
     ):
         if owner.tensors is None:
             raise RuntimeError("Stage inputs before selecting a variant")
@@ -136,10 +154,11 @@ class _VariantProtocol:
         self.candidates = candidates
         self.warmup_iters, self.timed_iters = warmup_iters, timed_iters
         self.install_winner = install_winner
+        self.kernel_variant = kernel_variant
 
     def _contract(self, variants, context):
         from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.tuning_protocol import (
-            RubinTuningProtocol,
+            tuning_contract,
         )
 
         owner = self.owner
@@ -150,21 +169,13 @@ class _VariantProtocol:
             output=self.output,
             shared_weights=getattr(self.weights, "shared", None),
         )
-        # Native compatibility covers numerical settings, SM budget and environment.
-        if isinstance(self.weights, Sm107SharedExpertWeights):
-            owner.workspace.bind_shared_weights(self.weights.shared)
-        native = RubinTuningProtocol(
-            self.output,
-            self.weights[0],
-            self.weights[1],
-            owner.workspace,
-            num_tokens=self.tensors.num_tokens,
-            process_group=self.backend.ep_comm_group
-            if self.backend.ep_world_size > 1
-            else None,
-            make_trial=execution.make_trial,
-            execution_contract=execution.contract(),
-        )._contract()
+        if owner.workspace is None:
+            cfg = owner.kernel._resolved_config(owner.fleet)
+        else:
+            cfg = owner.workspace.config
+            if isinstance(self.weights, Sm107SharedExpertWeights):
+                owner.workspace.bind_shared_weights(self.weights.shared)
+        native = tuning_contract(cfg, self.backend._gather(execution.contract()))
         native["config"].pop("kernel_variant")
         return {
             # Earlier outer winners could come from another workload's knobs.
@@ -236,7 +247,6 @@ class _VariantProtocol:
             return False
 
     def run(self, context: TuningContext):
-        from .....core.tuning_measurement import measurement_settings
         from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.tuning_protocol import (
             NAMESPACE as NATIVE_NAMESPACE,
             RubinTuningProtocol,
@@ -260,6 +270,15 @@ class _VariantProtocol:
             self.warmup_iters,
             self.timed_iters,
             self.install_winner,
+            self.kernel_variant,
+            # Agree on the actual scalar independently of its timing key.
+            None
+            if context.skipped
+            else getattr(
+                backend._config if owner.workspace is None else owner.workspace.config,
+                "input_norm_const",
+                1.0,
+            ),
         )
         if any(value != controls for value in backend._gather(controls)):
             raise ValueError("EP ranks disagree on variant tuning controls")
@@ -276,7 +295,7 @@ class _VariantProtocol:
             state.lookup_scope = (context.scope, _cache_identity(context))
             state.record_selection(None, _cache_identity(context), None)
             return TuningResult(None)
-        variants = backend._eligible(owner.fleet)
+        variants = backend._eligible(owner.fleet, self.kernel_variant)
         contract = self._contract(variants, context)
         if any(value != contract for value in backend._gather(contract)):
             raise ValueError(
@@ -349,6 +368,7 @@ class _VariantProtocol:
                     if self.candidates is not None
                     else sm107_candidates(
                         workspace.config.quant_kind,
+                        provider=workspace.config.provider,
                         kernel_variant=variant,
                         allow_in_kernel_fc2_reduce=backend._config.in_kernel_fc2_reduce
                         and workspace.config.combine_dtype == "bf16",
@@ -443,6 +463,8 @@ class _VariantProtocol:
 
         record = deepcopy(record)
         record["knobs"] = knob_cache._knobs_from_json(record["knobs"])
+        if cache_hit and owner.workspace is None:
+            return TuningResult(record, cache_hit=True)
         if self.install_winner:
             self._install(record)
         error = None

@@ -71,6 +71,21 @@ __device__ __forceinline__ uint32_t cvt_bf16x2_e4m3x2(uint16_t src) {
 #endif
     return dst;
 }
+__device__ __forceinline__ float2 mul_f32x2(float2 a, float2 b) {
+    float2 r;
+    asm("mul.rn.ftz.f32x2 %0, %1, %2;"
+        : "=l"(*(unsigned long long*)&r)
+        : "l"(*(unsigned long long*)&a), "l"(*(unsigned long long*)&b));
+    return r;
+}
+__device__ __forceinline__ float2 mul_f32x2_rn_noftz(float2 a, float2 b) {
+    float2 r;
+    asm("mul.rn.f32x2 %0, %1, %2;"
+        : "=l"(*(unsigned long long*)&r)
+        : "l"(*(const unsigned long long*)&a),
+          "l"(*(const unsigned long long*)&b));
+    return r;
+}
 
 #define FLASHINFER_INF CUDART_INF_F
 #define NUM_MAIN_STAGES 1
@@ -3333,8 +3348,8 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_1(uint8_t* __restri
     if (token < local_num_tokens) {
         unsigned long long target_base = (local_workspace_base + topk_target_ranks_offset) / 4ull + (unsigned long long)token * (unsigned long long)TOP_K;
         unsigned long long send_base = (local_workspace_base + topk_send_indices_offset) / 4ull + (unsigned long long)token * (unsigned long long)TOP_K;
-        int target_ranks[1];
-        int send_indices[1];
+        alignas(8) int target_ranks[1];
+        alignas(8) int send_indices[1];
         #pragma unroll
         for (int route_load = 0; route_load < TOP_K; route_load++) {
             target_ranks[route_load] = workspace_i32[target_base + (unsigned long long)route_load];
@@ -3344,12 +3359,12 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_1(uint8_t* __restri
         for (int column_base = 0; column_base < elements_per_token; column_base += 512) {
             int column = column_base + 2 * tid;
             int active = 0;
-            float carrier_values[2];
+            alignas(8) float carrier_values[2];
             carrier_values[0] = 0.0f;
             carrier_values[1] = 0.0f;
             if (column < elements_per_token) {
                 active = 1;
-                float contributions[2];
+                alignas(8) float contributions[2];
                 contributions[0] = 0.0f;
                 contributions[1] = 0.0f;
                 #pragma unroll
@@ -3360,7 +3375,7 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_1(uint8_t* __restri
                         unsigned long long payload_item = ((unsigned long long)ep_rank * (unsigned long long)max_tokens_per_rank + (unsigned long long)send_index) * (unsigned long long)elements_per_token + (unsigned long long)column;
                         unsigned long long byte_index = (unsigned long long)target_rank * workspace_stride_bytes + combine_payload_offset + payload_item * (unsigned long long)payload_element_bytes;
                         if (payload_dtype_code == 0 || payload_dtype_code == 1) {
-                            unsigned int pair_word[1];
+                            alignas(8) unsigned int pair_word[1];
                             {
                                 pair_word[0] = *reinterpret_cast<const unsigned int*>(workspace_u32 + (byte_index / 4ull));
                             }
@@ -3473,11 +3488,23 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_1(uint8_t* __restri
                     float _rcp_14 = approx_rcp(fp8_scale * reciprocal_scalar);
                     actual_scale = _rcp_14;
                 }
+            } else if (quant_mode == 1) {
+                int max_bits = 0;
+                max_bits = reinterpret_cast<int*>(&block_max)[0];
+                int shifted = max_bits - 65011713 >> 23;
+                if (shifted > 0) {
+                    scale_byte = shifted;
+                }
+                if (max_bits == 2139095040) {
+                    scale_byte = 254;
+                }
+                if (max_bits > 2139095040) {
+                    scale_byte = 0;
+                }
+                int inverse_bits = 254 - scale_byte << 23;
+                actual_scale = reinterpret_cast<float*>(&inverse_bits)[0];
             } else {
                 float denominator = 6.0f;
-                if (quant_mode == 1) {
-                    denominator = 448.0f;
-                }
                 float _rcp_15 = approx_rcp(denominator);
                 float raw_scale = block_max * _rcp_15;
                 int raw_bits = 0;
@@ -3498,10 +3525,7 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_1(uint8_t* __restri
                         scale_byte = 254;
                     }
                 }
-                if (quant_mode == 1) {
-                    int inverse_bits = 254 - scale_byte << 23;
-                    actual_scale = reinterpret_cast<float*>(&inverse_bits)[0];
-                } else if (block_max != 0.0f) {
+                if (block_max != 0.0f) {
                     if (scale_byte == 0) {
                         actual_scale = 1.0f;
                     } else {
@@ -3532,16 +3556,21 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_1(uint8_t* __restri
                         scales_u8[scale_index] = scale_byte;
                     }
                 }
-                float normalized_low = carrier_values[0] * actual_scale;
-                float normalized_high = carrier_values[1] * actual_scale;
                 if (quant_mode == 1) {
-                    uint16_t _cvt_satfinite_e4m3x2_f32_18;
-                    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(_cvt_satfinite_e4m3x2_f32_18) : "f"(normalized_high), "f"(normalized_low));
-                    *reinterpret_cast<unsigned short*>(quantized_fp8 + (token * elements_per_token + column)) = (unsigned short)(_cvt_satfinite_e4m3x2_f32_18);
+                    alignas(8) float normalized[2];
+                    const float2 _scale2_18 = {actual_scale, actual_scale};
+                    #pragma unroll
+                    for (int _ls = 0; _ls < 1; _ls++)
+                        reinterpret_cast<float2*>(normalized)[_ls] = mul_f32x2_rn_noftz(reinterpret_cast<float2*>(carrier_values)[_ls], _scale2_18);
+                    uint16_t _cvt_satfinite_e4m3x2_f32_19;
+                    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(_cvt_satfinite_e4m3x2_f32_19) : "f"(normalized[1]), "f"(normalized[0]));
+                    *reinterpret_cast<unsigned short*>(quantized_fp8 + (token * elements_per_token + column)) = (unsigned short)(_cvt_satfinite_e4m3x2_f32_19);
                 } else {
-                    uint32_t _fp4_e2m1_pack_pair_19;
-                    asm("{\n"             ".reg .b8 byte0;\n"             "cvt.rn.satfinite.e2m1x2.f32 byte0, %2, %1;\n"             "mov.b32 %0, {byte0, 0, 0, 0};\n"             "}\n"             : "=r"(_fp4_e2m1_pack_pair_19) : "f"(normalized_low), "f"(normalized_high));
-                    quantized_packed[token * (elements_per_token / 2) + column / 2] = _fp4_e2m1_pack_pair_19;
+                    float normalized_low = carrier_values[0] * actual_scale;
+                    float normalized_high = carrier_values[1] * actual_scale;
+                    uint32_t _fp4_e2m1_pack_pair_20;
+                    asm("{\n"             ".reg .b8 byte0;\n"             "cvt.rn.satfinite.e2m1x2.f32 byte0, %2, %1;\n"             "mov.b32 %0, {byte0, 0, 0, 0};\n"             "}\n"             : "=r"(_fp4_e2m1_pack_pair_20) : "f"(normalized_low), "f"(normalized_high));
+                    quantized_packed[token * (elements_per_token / 2) + column / 2] = _fp4_e2m1_pack_pair_20;
                 }
             }
         }
@@ -3591,8 +3620,8 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_2(uint8_t* __restri
     if (token < local_num_tokens) {
         unsigned long long target_base = (local_workspace_base + topk_target_ranks_offset) / 4ull + (unsigned long long)token * (unsigned long long)TOP_K;
         unsigned long long send_base = (local_workspace_base + topk_send_indices_offset) / 4ull + (unsigned long long)token * (unsigned long long)TOP_K;
-        int target_ranks[2];
-        int send_indices[2];
+        alignas(8) int target_ranks[2];
+        alignas(8) int send_indices[2];
         #pragma unroll
         for (int route_load = 0; route_load < TOP_K; route_load++) {
             target_ranks[route_load] = workspace_i32[target_base + (unsigned long long)route_load];
@@ -3602,12 +3631,12 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_2(uint8_t* __restri
         for (int column_base = 0; column_base < elements_per_token; column_base += 512) {
             int column = column_base + 2 * tid;
             int active = 0;
-            float carrier_values[2];
+            alignas(8) float carrier_values[2];
             carrier_values[0] = 0.0f;
             carrier_values[1] = 0.0f;
             if (column < elements_per_token) {
                 active = 1;
-                float contributions[4];
+                alignas(8) float contributions[4];
                 contributions[0] = 0.0f;
                 contributions[1] = 0.0f;
                 contributions[2] = 0.0f;
@@ -3620,7 +3649,7 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_2(uint8_t* __restri
                         unsigned long long payload_item = ((unsigned long long)ep_rank * (unsigned long long)max_tokens_per_rank + (unsigned long long)send_index) * (unsigned long long)elements_per_token + (unsigned long long)column;
                         unsigned long long byte_index = (unsigned long long)target_rank * workspace_stride_bytes + combine_payload_offset + payload_item * (unsigned long long)payload_element_bytes;
                         if (payload_dtype_code == 0 || payload_dtype_code == 1) {
-                            unsigned int pair_word[1];
+                            alignas(8) unsigned int pair_word[1];
                             {
                                 pair_word[0] = *reinterpret_cast<const unsigned int*>(workspace_u32 + (byte_index / 4ull));
                             }
@@ -3735,11 +3764,23 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_2(uint8_t* __restri
                     float _rcp_14 = approx_rcp(fp8_scale * reciprocal_scalar);
                     actual_scale = _rcp_14;
                 }
+            } else if (quant_mode == 1) {
+                int max_bits = 0;
+                max_bits = reinterpret_cast<int*>(&block_max)[0];
+                int shifted = max_bits - 65011713 >> 23;
+                if (shifted > 0) {
+                    scale_byte = shifted;
+                }
+                if (max_bits == 2139095040) {
+                    scale_byte = 254;
+                }
+                if (max_bits > 2139095040) {
+                    scale_byte = 0;
+                }
+                int inverse_bits = 254 - scale_byte << 23;
+                actual_scale = reinterpret_cast<float*>(&inverse_bits)[0];
             } else {
                 float denominator = 6.0f;
-                if (quant_mode == 1) {
-                    denominator = 448.0f;
-                }
                 float _rcp_15 = approx_rcp(denominator);
                 float raw_scale = block_max * _rcp_15;
                 int raw_bits = 0;
@@ -3760,10 +3801,7 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_2(uint8_t* __restri
                         scale_byte = 254;
                     }
                 }
-                if (quant_mode == 1) {
-                    int inverse_bits = 254 - scale_byte << 23;
-                    actual_scale = reinterpret_cast<float*>(&inverse_bits)[0];
-                } else if (block_max != 0.0f) {
+                if (block_max != 0.0f) {
                     if (scale_byte == 0) {
                         actual_scale = 1.0f;
                     } else {
@@ -3794,16 +3832,21 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_2(uint8_t* __restri
                         scales_u8[scale_index] = scale_byte;
                     }
                 }
-                float normalized_low = carrier_values[0] * actual_scale;
-                float normalized_high = carrier_values[1] * actual_scale;
                 if (quant_mode == 1) {
-                    uint16_t _cvt_satfinite_e4m3x2_f32_18;
-                    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(_cvt_satfinite_e4m3x2_f32_18) : "f"(normalized_high), "f"(normalized_low));
-                    *reinterpret_cast<unsigned short*>(quantized_fp8 + (token * elements_per_token + column)) = (unsigned short)(_cvt_satfinite_e4m3x2_f32_18);
+                    alignas(8) float normalized[2];
+                    const float2 _scale2_18 = {actual_scale, actual_scale};
+                    #pragma unroll
+                    for (int _ls = 0; _ls < 1; _ls++)
+                        reinterpret_cast<float2*>(normalized)[_ls] = mul_f32x2_rn_noftz(reinterpret_cast<float2*>(carrier_values)[_ls], _scale2_18);
+                    uint16_t _cvt_satfinite_e4m3x2_f32_19;
+                    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(_cvt_satfinite_e4m3x2_f32_19) : "f"(normalized[1]), "f"(normalized[0]));
+                    *reinterpret_cast<unsigned short*>(quantized_fp8 + (token * elements_per_token + column)) = (unsigned short)(_cvt_satfinite_e4m3x2_f32_19);
                 } else {
-                    uint32_t _fp4_e2m1_pack_pair_19;
-                    asm("{\n"             ".reg .b8 byte0;\n"             "cvt.rn.satfinite.e2m1x2.f32 byte0, %2, %1;\n"             "mov.b32 %0, {byte0, 0, 0, 0};\n"             "}\n"             : "=r"(_fp4_e2m1_pack_pair_19) : "f"(normalized_low), "f"(normalized_high));
-                    quantized_packed[token * (elements_per_token / 2) + column / 2] = _fp4_e2m1_pack_pair_19;
+                    float normalized_low = carrier_values[0] * actual_scale;
+                    float normalized_high = carrier_values[1] * actual_scale;
+                    uint32_t _fp4_e2m1_pack_pair_20;
+                    asm("{\n"             ".reg .b8 byte0;\n"             "cvt.rn.satfinite.e2m1x2.f32 byte0, %2, %1;\n"             "mov.b32 %0, {byte0, 0, 0, 0};\n"             "}\n"             : "=r"(_fp4_e2m1_pack_pair_20) : "f"(normalized_low), "f"(normalized_high));
+                    quantized_packed[token * (elements_per_token / 2) + column / 2] = _fp4_e2m1_pack_pair_20;
                 }
             }
         }
@@ -3853,8 +3896,8 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_4(uint8_t* __restri
     if (token < local_num_tokens) {
         unsigned long long target_base = (local_workspace_base + topk_target_ranks_offset) / 4ull + (unsigned long long)token * (unsigned long long)TOP_K;
         unsigned long long send_base = (local_workspace_base + topk_send_indices_offset) / 4ull + (unsigned long long)token * (unsigned long long)TOP_K;
-        int target_ranks[4];
-        int send_indices[4];
+        alignas(8) int target_ranks[4];
+        alignas(8) int send_indices[4];
         #pragma unroll
         for (int route_load = 0; route_load < TOP_K; route_load++) {
             target_ranks[route_load] = workspace_i32[target_base + (unsigned long long)route_load];
@@ -3864,12 +3907,12 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_4(uint8_t* __restri
         for (int column_base = 0; column_base < elements_per_token; column_base += 512) {
             int column = column_base + 2 * tid;
             int active = 0;
-            float carrier_values[2];
+            alignas(8) float carrier_values[2];
             carrier_values[0] = 0.0f;
             carrier_values[1] = 0.0f;
             if (column < elements_per_token) {
                 active = 1;
-                float contributions[8];
+                alignas(8) float contributions[8];
                 contributions[0] = 0.0f;
                 contributions[1] = 0.0f;
                 contributions[2] = 0.0f;
@@ -3886,7 +3929,7 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_4(uint8_t* __restri
                         unsigned long long payload_item = ((unsigned long long)ep_rank * (unsigned long long)max_tokens_per_rank + (unsigned long long)send_index) * (unsigned long long)elements_per_token + (unsigned long long)column;
                         unsigned long long byte_index = (unsigned long long)target_rank * workspace_stride_bytes + combine_payload_offset + payload_item * (unsigned long long)payload_element_bytes;
                         if (payload_dtype_code == 0 || payload_dtype_code == 1) {
-                            unsigned int pair_word[1];
+                            alignas(8) unsigned int pair_word[1];
                             {
                                 pair_word[0] = *reinterpret_cast<const unsigned int*>(workspace_u32 + (byte_index / 4ull));
                             }
@@ -4005,11 +4048,23 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_4(uint8_t* __restri
                     float _rcp_14 = approx_rcp(fp8_scale * reciprocal_scalar);
                     actual_scale = _rcp_14;
                 }
+            } else if (quant_mode == 1) {
+                int max_bits = 0;
+                max_bits = reinterpret_cast<int*>(&block_max)[0];
+                int shifted = max_bits - 65011713 >> 23;
+                if (shifted > 0) {
+                    scale_byte = shifted;
+                }
+                if (max_bits == 2139095040) {
+                    scale_byte = 254;
+                }
+                if (max_bits > 2139095040) {
+                    scale_byte = 0;
+                }
+                int inverse_bits = 254 - scale_byte << 23;
+                actual_scale = reinterpret_cast<float*>(&inverse_bits)[0];
             } else {
                 float denominator = 6.0f;
-                if (quant_mode == 1) {
-                    denominator = 448.0f;
-                }
                 float _rcp_15 = approx_rcp(denominator);
                 float raw_scale = block_max * _rcp_15;
                 int raw_bits = 0;
@@ -4030,10 +4085,7 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_4(uint8_t* __restri
                         scale_byte = 254;
                     }
                 }
-                if (quant_mode == 1) {
-                    int inverse_bits = 254 - scale_byte << 23;
-                    actual_scale = reinterpret_cast<float*>(&inverse_bits)[0];
-                } else if (block_max != 0.0f) {
+                if (block_max != 0.0f) {
                     if (scale_byte == 0) {
                         actual_scale = 1.0f;
                     } else {
@@ -4064,16 +4116,21 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_4(uint8_t* __restri
                         scales_u8[scale_index] = scale_byte;
                     }
                 }
-                float normalized_low = carrier_values[0] * actual_scale;
-                float normalized_high = carrier_values[1] * actual_scale;
                 if (quant_mode == 1) {
-                    uint16_t _cvt_satfinite_e4m3x2_f32_18;
-                    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(_cvt_satfinite_e4m3x2_f32_18) : "f"(normalized_high), "f"(normalized_low));
-                    *reinterpret_cast<unsigned short*>(quantized_fp8 + (token * elements_per_token + column)) = (unsigned short)(_cvt_satfinite_e4m3x2_f32_18);
+                    alignas(8) float normalized[2];
+                    const float2 _scale2_18 = {actual_scale, actual_scale};
+                    #pragma unroll
+                    for (int _ls = 0; _ls < 1; _ls++)
+                        reinterpret_cast<float2*>(normalized)[_ls] = mul_f32x2_rn_noftz(reinterpret_cast<float2*>(carrier_values)[_ls], _scale2_18);
+                    uint16_t _cvt_satfinite_e4m3x2_f32_19;
+                    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(_cvt_satfinite_e4m3x2_f32_19) : "f"(normalized[1]), "f"(normalized[0]));
+                    *reinterpret_cast<unsigned short*>(quantized_fp8 + (token * elements_per_token + column)) = (unsigned short)(_cvt_satfinite_e4m3x2_f32_19);
                 } else {
-                    uint32_t _fp4_e2m1_pack_pair_19;
-                    asm("{\n"             ".reg .b8 byte0;\n"             "cvt.rn.satfinite.e2m1x2.f32 byte0, %2, %1;\n"             "mov.b32 %0, {byte0, 0, 0, 0};\n"             "}\n"             : "=r"(_fp4_e2m1_pack_pair_19) : "f"(normalized_low), "f"(normalized_high));
-                    quantized_packed[token * (elements_per_token / 2) + column / 2] = _fp4_e2m1_pack_pair_19;
+                    float normalized_low = carrier_values[0] * actual_scale;
+                    float normalized_high = carrier_values[1] * actual_scale;
+                    uint32_t _fp4_e2m1_pack_pair_20;
+                    asm("{\n"             ".reg .b8 byte0;\n"             "cvt.rn.satfinite.e2m1x2.f32 byte0, %2, %1;\n"             "mov.b32 %0, {byte0, 0, 0, 0};\n"             "}\n"             : "=r"(_fp4_e2m1_pack_pair_20) : "f"(normalized_low), "f"(normalized_high));
+                    quantized_packed[token * (elements_per_token / 2) + column / 2] = _fp4_e2m1_pack_pair_20;
                 }
             }
         }
@@ -4123,8 +4180,8 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_6(uint8_t* __restri
     if (token < local_num_tokens) {
         unsigned long long target_base = (local_workspace_base + topk_target_ranks_offset) / 4ull + (unsigned long long)token * (unsigned long long)TOP_K;
         unsigned long long send_base = (local_workspace_base + topk_send_indices_offset) / 4ull + (unsigned long long)token * (unsigned long long)TOP_K;
-        int target_ranks[6];
-        int send_indices[6];
+        alignas(8) int target_ranks[6];
+        alignas(8) int send_indices[6];
         #pragma unroll
         for (int route_load = 0; route_load < TOP_K; route_load++) {
             target_ranks[route_load] = workspace_i32[target_base + (unsigned long long)route_load];
@@ -4134,12 +4191,12 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_6(uint8_t* __restri
         for (int column_base = 0; column_base < elements_per_token; column_base += 512) {
             int column = column_base + 2 * tid;
             int active = 0;
-            float carrier_values[2];
+            alignas(8) float carrier_values[2];
             carrier_values[0] = 0.0f;
             carrier_values[1] = 0.0f;
             if (column < elements_per_token) {
                 active = 1;
-                float contributions[12];
+                alignas(8) float contributions[12];
                 contributions[0] = 0.0f;
                 contributions[1] = 0.0f;
                 contributions[2] = 0.0f;
@@ -4160,7 +4217,7 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_6(uint8_t* __restri
                         unsigned long long payload_item = ((unsigned long long)ep_rank * (unsigned long long)max_tokens_per_rank + (unsigned long long)send_index) * (unsigned long long)elements_per_token + (unsigned long long)column;
                         unsigned long long byte_index = (unsigned long long)target_rank * workspace_stride_bytes + combine_payload_offset + payload_item * (unsigned long long)payload_element_bytes;
                         if (payload_dtype_code == 0 || payload_dtype_code == 1) {
-                            unsigned int pair_word[1];
+                            alignas(8) unsigned int pair_word[1];
                             {
                                 pair_word[0] = *reinterpret_cast<const unsigned int*>(workspace_u32 + (byte_index / 4ull));
                             }
@@ -4283,11 +4340,23 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_6(uint8_t* __restri
                     float _rcp_14 = approx_rcp(fp8_scale * reciprocal_scalar);
                     actual_scale = _rcp_14;
                 }
+            } else if (quant_mode == 1) {
+                int max_bits = 0;
+                max_bits = reinterpret_cast<int*>(&block_max)[0];
+                int shifted = max_bits - 65011713 >> 23;
+                if (shifted > 0) {
+                    scale_byte = shifted;
+                }
+                if (max_bits == 2139095040) {
+                    scale_byte = 254;
+                }
+                if (max_bits > 2139095040) {
+                    scale_byte = 0;
+                }
+                int inverse_bits = 254 - scale_byte << 23;
+                actual_scale = reinterpret_cast<float*>(&inverse_bits)[0];
             } else {
                 float denominator = 6.0f;
-                if (quant_mode == 1) {
-                    denominator = 448.0f;
-                }
                 float _rcp_15 = approx_rcp(denominator);
                 float raw_scale = block_max * _rcp_15;
                 int raw_bits = 0;
@@ -4308,10 +4377,7 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_6(uint8_t* __restri
                         scale_byte = 254;
                     }
                 }
-                if (quant_mode == 1) {
-                    int inverse_bits = 254 - scale_byte << 23;
-                    actual_scale = reinterpret_cast<float*>(&inverse_bits)[0];
-                } else if (block_max != 0.0f) {
+                if (block_max != 0.0f) {
                     if (scale_byte == 0) {
                         actual_scale = 1.0f;
                     } else {
@@ -4342,16 +4408,21 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_6(uint8_t* __restri
                         scales_u8[scale_index] = scale_byte;
                     }
                 }
-                float normalized_low = carrier_values[0] * actual_scale;
-                float normalized_high = carrier_values[1] * actual_scale;
                 if (quant_mode == 1) {
-                    uint16_t _cvt_satfinite_e4m3x2_f32_18;
-                    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(_cvt_satfinite_e4m3x2_f32_18) : "f"(normalized_high), "f"(normalized_low));
-                    *reinterpret_cast<unsigned short*>(quantized_fp8 + (token * elements_per_token + column)) = (unsigned short)(_cvt_satfinite_e4m3x2_f32_18);
+                    alignas(8) float normalized[2];
+                    const float2 _scale2_18 = {actual_scale, actual_scale};
+                    #pragma unroll
+                    for (int _ls = 0; _ls < 1; _ls++)
+                        reinterpret_cast<float2*>(normalized)[_ls] = mul_f32x2_rn_noftz(reinterpret_cast<float2*>(carrier_values)[_ls], _scale2_18);
+                    uint16_t _cvt_satfinite_e4m3x2_f32_19;
+                    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(_cvt_satfinite_e4m3x2_f32_19) : "f"(normalized[1]), "f"(normalized[0]));
+                    *reinterpret_cast<unsigned short*>(quantized_fp8 + (token * elements_per_token + column)) = (unsigned short)(_cvt_satfinite_e4m3x2_f32_19);
                 } else {
-                    uint32_t _fp4_e2m1_pack_pair_19;
-                    asm("{\n"             ".reg .b8 byte0;\n"             "cvt.rn.satfinite.e2m1x2.f32 byte0, %2, %1;\n"             "mov.b32 %0, {byte0, 0, 0, 0};\n"             "}\n"             : "=r"(_fp4_e2m1_pack_pair_19) : "f"(normalized_low), "f"(normalized_high));
-                    quantized_packed[token * (elements_per_token / 2) + column / 2] = _fp4_e2m1_pack_pair_19;
+                    float normalized_low = carrier_values[0] * actual_scale;
+                    float normalized_high = carrier_values[1] * actual_scale;
+                    uint32_t _fp4_e2m1_pack_pair_20;
+                    asm("{\n"             ".reg .b8 byte0;\n"             "cvt.rn.satfinite.e2m1x2.f32 byte0, %2, %1;\n"             "mov.b32 %0, {byte0, 0, 0, 0};\n"             "}\n"             : "=r"(_fp4_e2m1_pack_pair_20) : "f"(normalized_low), "f"(normalized_high));
+                    quantized_packed[token * (elements_per_token / 2) + column / 2] = _fp4_e2m1_pack_pair_20;
                 }
             }
         }
@@ -4401,8 +4472,8 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_8(uint8_t* __restri
     if (token < local_num_tokens) {
         unsigned long long target_base = (local_workspace_base + topk_target_ranks_offset) / 4ull + (unsigned long long)token * (unsigned long long)TOP_K;
         unsigned long long send_base = (local_workspace_base + topk_send_indices_offset) / 4ull + (unsigned long long)token * (unsigned long long)TOP_K;
-        int target_ranks[8];
-        int send_indices[8];
+        alignas(8) int target_ranks[8];
+        alignas(8) int send_indices[8];
         #pragma unroll
         for (int route_load = 0; route_load < TOP_K; route_load++) {
             target_ranks[route_load] = workspace_i32[target_base + (unsigned long long)route_load];
@@ -4412,12 +4483,12 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_8(uint8_t* __restri
         for (int column_base = 0; column_base < elements_per_token; column_base += 512) {
             int column = column_base + 2 * tid;
             int active = 0;
-            float carrier_values[2];
+            alignas(8) float carrier_values[2];
             carrier_values[0] = 0.0f;
             carrier_values[1] = 0.0f;
             if (column < elements_per_token) {
                 active = 1;
-                float contributions[16];
+                alignas(8) float contributions[16];
                 contributions[0] = 0.0f;
                 contributions[1] = 0.0f;
                 contributions[2] = 0.0f;
@@ -4442,7 +4513,7 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_8(uint8_t* __restri
                         unsigned long long payload_item = ((unsigned long long)ep_rank * (unsigned long long)max_tokens_per_rank + (unsigned long long)send_index) * (unsigned long long)elements_per_token + (unsigned long long)column;
                         unsigned long long byte_index = (unsigned long long)target_rank * workspace_stride_bytes + combine_payload_offset + payload_item * (unsigned long long)payload_element_bytes;
                         if (payload_dtype_code == 0 || payload_dtype_code == 1) {
-                            unsigned int pair_word[1];
+                            alignas(8) unsigned int pair_word[1];
                             {
                                 pair_word[0] = *reinterpret_cast<const unsigned int*>(workspace_u32 + (byte_index / 4ull));
                             }
@@ -4569,11 +4640,23 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_8(uint8_t* __restri
                     float _rcp_14 = approx_rcp(fp8_scale * reciprocal_scalar);
                     actual_scale = _rcp_14;
                 }
+            } else if (quant_mode == 1) {
+                int max_bits = 0;
+                max_bits = reinterpret_cast<int*>(&block_max)[0];
+                int shifted = max_bits - 65011713 >> 23;
+                if (shifted > 0) {
+                    scale_byte = shifted;
+                }
+                if (max_bits == 2139095040) {
+                    scale_byte = 254;
+                }
+                if (max_bits > 2139095040) {
+                    scale_byte = 0;
+                }
+                int inverse_bits = 254 - scale_byte << 23;
+                actual_scale = reinterpret_cast<float*>(&inverse_bits)[0];
             } else {
                 float denominator = 6.0f;
-                if (quant_mode == 1) {
-                    denominator = 448.0f;
-                }
                 float _rcp_15 = approx_rcp(denominator);
                 float raw_scale = block_max * _rcp_15;
                 int raw_bits = 0;
@@ -4594,10 +4677,7 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_8(uint8_t* __restri
                         scale_byte = 254;
                     }
                 }
-                if (quant_mode == 1) {
-                    int inverse_bits = 254 - scale_byte << 23;
-                    actual_scale = reinterpret_cast<float*>(&inverse_bits)[0];
-                } else if (block_max != 0.0f) {
+                if (block_max != 0.0f) {
                     if (scale_byte == 0) {
                         actual_scale = 1.0f;
                     } else {
@@ -4628,16 +4708,21 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_8(uint8_t* __restri
                         scales_u8[scale_index] = scale_byte;
                     }
                 }
-                float normalized_low = carrier_values[0] * actual_scale;
-                float normalized_high = carrier_values[1] * actual_scale;
                 if (quant_mode == 1) {
-                    uint16_t _cvt_satfinite_e4m3x2_f32_18;
-                    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(_cvt_satfinite_e4m3x2_f32_18) : "f"(normalized_high), "f"(normalized_low));
-                    *reinterpret_cast<unsigned short*>(quantized_fp8 + (token * elements_per_token + column)) = (unsigned short)(_cvt_satfinite_e4m3x2_f32_18);
+                    alignas(8) float normalized[2];
+                    const float2 _scale2_18 = {actual_scale, actual_scale};
+                    #pragma unroll
+                    for (int _ls = 0; _ls < 1; _ls++)
+                        reinterpret_cast<float2*>(normalized)[_ls] = mul_f32x2_rn_noftz(reinterpret_cast<float2*>(carrier_values)[_ls], _scale2_18);
+                    uint16_t _cvt_satfinite_e4m3x2_f32_19;
+                    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(_cvt_satfinite_e4m3x2_f32_19) : "f"(normalized[1]), "f"(normalized[0]));
+                    *reinterpret_cast<unsigned short*>(quantized_fp8 + (token * elements_per_token + column)) = (unsigned short)(_cvt_satfinite_e4m3x2_f32_19);
                 } else {
-                    uint32_t _fp4_e2m1_pack_pair_19;
-                    asm("{\n"             ".reg .b8 byte0;\n"             "cvt.rn.satfinite.e2m1x2.f32 byte0, %2, %1;\n"             "mov.b32 %0, {byte0, 0, 0, 0};\n"             "}\n"             : "=r"(_fp4_e2m1_pack_pair_19) : "f"(normalized_low), "f"(normalized_high));
-                    quantized_packed[token * (elements_per_token / 2) + column / 2] = _fp4_e2m1_pack_pair_19;
+                    float normalized_low = carrier_values[0] * actual_scale;
+                    float normalized_high = carrier_values[1] * actual_scale;
+                    uint32_t _fp4_e2m1_pack_pair_20;
+                    asm("{\n"             ".reg .b8 byte0;\n"             "cvt.rn.satfinite.e2m1x2.f32 byte0, %2, %1;\n"             "mov.b32 %0, {byte0, 0, 0, 0};\n"             "}\n"             : "=r"(_fp4_e2m1_pack_pair_20) : "f"(normalized_low), "f"(normalized_high));
+                    quantized_packed[token * (elements_per_token / 2) + column / 2] = _fp4_e2m1_pack_pair_20;
                 }
             }
         }
@@ -4687,8 +4772,8 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_10(uint8_t* __restr
     if (token < local_num_tokens) {
         unsigned long long target_base = (local_workspace_base + topk_target_ranks_offset) / 4ull + (unsigned long long)token * (unsigned long long)TOP_K;
         unsigned long long send_base = (local_workspace_base + topk_send_indices_offset) / 4ull + (unsigned long long)token * (unsigned long long)TOP_K;
-        int target_ranks[10];
-        int send_indices[10];
+        alignas(8) int target_ranks[10];
+        alignas(8) int send_indices[10];
         #pragma unroll
         for (int route_load = 0; route_load < TOP_K; route_load++) {
             target_ranks[route_load] = workspace_i32[target_base + (unsigned long long)route_load];
@@ -4698,12 +4783,12 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_10(uint8_t* __restr
         for (int column_base = 0; column_base < elements_per_token; column_base += 512) {
             int column = column_base + 2 * tid;
             int active = 0;
-            float carrier_values[2];
+            alignas(8) float carrier_values[2];
             carrier_values[0] = 0.0f;
             carrier_values[1] = 0.0f;
             if (column < elements_per_token) {
                 active = 1;
-                float contributions[20];
+                alignas(8) float contributions[20];
                 contributions[0] = 0.0f;
                 contributions[1] = 0.0f;
                 contributions[2] = 0.0f;
@@ -4732,7 +4817,7 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_10(uint8_t* __restr
                         unsigned long long payload_item = ((unsigned long long)ep_rank * (unsigned long long)max_tokens_per_rank + (unsigned long long)send_index) * (unsigned long long)elements_per_token + (unsigned long long)column;
                         unsigned long long byte_index = (unsigned long long)target_rank * workspace_stride_bytes + combine_payload_offset + payload_item * (unsigned long long)payload_element_bytes;
                         if (payload_dtype_code == 0 || payload_dtype_code == 1) {
-                            unsigned int pair_word[1];
+                            alignas(8) unsigned int pair_word[1];
                             {
                                 pair_word[0] = *reinterpret_cast<const unsigned int*>(workspace_u32 + (byte_index / 4ull));
                             }
@@ -4863,11 +4948,23 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_10(uint8_t* __restr
                     float _rcp_14 = approx_rcp(fp8_scale * reciprocal_scalar);
                     actual_scale = _rcp_14;
                 }
+            } else if (quant_mode == 1) {
+                int max_bits = 0;
+                max_bits = reinterpret_cast<int*>(&block_max)[0];
+                int shifted = max_bits - 65011713 >> 23;
+                if (shifted > 0) {
+                    scale_byte = shifted;
+                }
+                if (max_bits == 2139095040) {
+                    scale_byte = 254;
+                }
+                if (max_bits > 2139095040) {
+                    scale_byte = 0;
+                }
+                int inverse_bits = 254 - scale_byte << 23;
+                actual_scale = reinterpret_cast<float*>(&inverse_bits)[0];
             } else {
                 float denominator = 6.0f;
-                if (quant_mode == 1) {
-                    denominator = 448.0f;
-                }
                 float _rcp_15 = approx_rcp(denominator);
                 float raw_scale = block_max * _rcp_15;
                 int raw_bits = 0;
@@ -4888,10 +4985,7 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_10(uint8_t* __restr
                         scale_byte = 254;
                     }
                 }
-                if (quant_mode == 1) {
-                    int inverse_bits = 254 - scale_byte << 23;
-                    actual_scale = reinterpret_cast<float*>(&inverse_bits)[0];
-                } else if (block_max != 0.0f) {
+                if (block_max != 0.0f) {
                     if (scale_byte == 0) {
                         actual_scale = 1.0f;
                     } else {
@@ -4922,16 +5016,21 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_10(uint8_t* __restr
                         scales_u8[scale_index] = scale_byte;
                     }
                 }
-                float normalized_low = carrier_values[0] * actual_scale;
-                float normalized_high = carrier_values[1] * actual_scale;
                 if (quant_mode == 1) {
-                    uint16_t _cvt_satfinite_e4m3x2_f32_18;
-                    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(_cvt_satfinite_e4m3x2_f32_18) : "f"(normalized_high), "f"(normalized_low));
-                    *reinterpret_cast<unsigned short*>(quantized_fp8 + (token * elements_per_token + column)) = (unsigned short)(_cvt_satfinite_e4m3x2_f32_18);
+                    alignas(8) float normalized[2];
+                    const float2 _scale2_18 = {actual_scale, actual_scale};
+                    #pragma unroll
+                    for (int _ls = 0; _ls < 1; _ls++)
+                        reinterpret_cast<float2*>(normalized)[_ls] = mul_f32x2_rn_noftz(reinterpret_cast<float2*>(carrier_values)[_ls], _scale2_18);
+                    uint16_t _cvt_satfinite_e4m3x2_f32_19;
+                    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(_cvt_satfinite_e4m3x2_f32_19) : "f"(normalized[1]), "f"(normalized[0]));
+                    *reinterpret_cast<unsigned short*>(quantized_fp8 + (token * elements_per_token + column)) = (unsigned short)(_cvt_satfinite_e4m3x2_f32_19);
                 } else {
-                    uint32_t _fp4_e2m1_pack_pair_19;
-                    asm("{\n"             ".reg .b8 byte0;\n"             "cvt.rn.satfinite.e2m1x2.f32 byte0, %2, %1;\n"             "mov.b32 %0, {byte0, 0, 0, 0};\n"             "}\n"             : "=r"(_fp4_e2m1_pack_pair_19) : "f"(normalized_low), "f"(normalized_high));
-                    quantized_packed[token * (elements_per_token / 2) + column / 2] = _fp4_e2m1_pack_pair_19;
+                    float normalized_low = carrier_values[0] * actual_scale;
+                    float normalized_high = carrier_values[1] * actual_scale;
+                    uint32_t _fp4_e2m1_pack_pair_20;
+                    asm("{\n"             ".reg .b8 byte0;\n"             "cvt.rn.satfinite.e2m1x2.f32 byte0, %2, %1;\n"             "mov.b32 %0, {byte0, 0, 0, 0};\n"             "}\n"             : "=r"(_fp4_e2m1_pack_pair_20) : "f"(normalized_low), "f"(normalized_high));
+                    quantized_packed[token * (elements_per_token / 2) + column / 2] = _fp4_e2m1_pack_pair_20;
                 }
             }
         }
@@ -4981,8 +5080,8 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_12(uint8_t* __restr
     if (token < local_num_tokens) {
         unsigned long long target_base = (local_workspace_base + topk_target_ranks_offset) / 4ull + (unsigned long long)token * (unsigned long long)TOP_K;
         unsigned long long send_base = (local_workspace_base + topk_send_indices_offset) / 4ull + (unsigned long long)token * (unsigned long long)TOP_K;
-        int target_ranks[12];
-        int send_indices[12];
+        alignas(8) int target_ranks[12];
+        alignas(8) int send_indices[12];
         #pragma unroll
         for (int route_load = 0; route_load < TOP_K; route_load++) {
             target_ranks[route_load] = workspace_i32[target_base + (unsigned long long)route_load];
@@ -4992,12 +5091,12 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_12(uint8_t* __restr
         for (int column_base = 0; column_base < elements_per_token; column_base += 512) {
             int column = column_base + 2 * tid;
             int active = 0;
-            float carrier_values[2];
+            alignas(8) float carrier_values[2];
             carrier_values[0] = 0.0f;
             carrier_values[1] = 0.0f;
             if (column < elements_per_token) {
                 active = 1;
-                float contributions[24];
+                alignas(8) float contributions[24];
                 contributions[0] = 0.0f;
                 contributions[1] = 0.0f;
                 contributions[2] = 0.0f;
@@ -5030,7 +5129,7 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_12(uint8_t* __restr
                         unsigned long long payload_item = ((unsigned long long)ep_rank * (unsigned long long)max_tokens_per_rank + (unsigned long long)send_index) * (unsigned long long)elements_per_token + (unsigned long long)column;
                         unsigned long long byte_index = (unsigned long long)target_rank * workspace_stride_bytes + combine_payload_offset + payload_item * (unsigned long long)payload_element_bytes;
                         if (payload_dtype_code == 0 || payload_dtype_code == 1) {
-                            unsigned int pair_word[1];
+                            alignas(8) unsigned int pair_word[1];
                             {
                                 pair_word[0] = *reinterpret_cast<const unsigned int*>(workspace_u32 + (byte_index / 4ull));
                             }
@@ -5151,11 +5250,23 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_12(uint8_t* __restr
                     float _rcp_14 = approx_rcp(fp8_scale * reciprocal_scalar);
                     actual_scale = _rcp_14;
                 }
+            } else if (quant_mode == 1) {
+                int max_bits = 0;
+                max_bits = reinterpret_cast<int*>(&block_max)[0];
+                int shifted = max_bits - 65011713 >> 23;
+                if (shifted > 0) {
+                    scale_byte = shifted;
+                }
+                if (max_bits == 2139095040) {
+                    scale_byte = 254;
+                }
+                if (max_bits > 2139095040) {
+                    scale_byte = 0;
+                }
+                int inverse_bits = 254 - scale_byte << 23;
+                actual_scale = reinterpret_cast<float*>(&inverse_bits)[0];
             } else {
                 float denominator = 6.0f;
-                if (quant_mode == 1) {
-                    denominator = 448.0f;
-                }
                 float _rcp_15 = approx_rcp(denominator);
                 float raw_scale = block_max * _rcp_15;
                 int raw_bits = 0;
@@ -5176,10 +5287,7 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_12(uint8_t* __restr
                         scale_byte = 254;
                     }
                 }
-                if (quant_mode == 1) {
-                    int inverse_bits = 254 - scale_byte << 23;
-                    actual_scale = reinterpret_cast<float*>(&inverse_bits)[0];
-                } else if (block_max != 0.0f) {
+                if (block_max != 0.0f) {
                     if (scale_byte == 0) {
                         actual_scale = 1.0f;
                     } else {
@@ -5210,16 +5318,21 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_12(uint8_t* __restr
                         scales_u8[scale_index] = scale_byte;
                     }
                 }
-                float normalized_low = carrier_values[0] * actual_scale;
-                float normalized_high = carrier_values[1] * actual_scale;
                 if (quant_mode == 1) {
-                    uint16_t _cvt_satfinite_e4m3x2_f32_18;
-                    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(_cvt_satfinite_e4m3x2_f32_18) : "f"(normalized_high), "f"(normalized_low));
-                    *reinterpret_cast<unsigned short*>(quantized_fp8 + (token * elements_per_token + column)) = (unsigned short)(_cvt_satfinite_e4m3x2_f32_18);
+                    alignas(8) float normalized[2];
+                    const float2 _scale2_18 = {actual_scale, actual_scale};
+                    #pragma unroll
+                    for (int _ls = 0; _ls < 1; _ls++)
+                        reinterpret_cast<float2*>(normalized)[_ls] = mul_f32x2_rn_noftz(reinterpret_cast<float2*>(carrier_values)[_ls], _scale2_18);
+                    uint16_t _cvt_satfinite_e4m3x2_f32_19;
+                    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(_cvt_satfinite_e4m3x2_f32_19) : "f"(normalized[1]), "f"(normalized[0]));
+                    *reinterpret_cast<unsigned short*>(quantized_fp8 + (token * elements_per_token + column)) = (unsigned short)(_cvt_satfinite_e4m3x2_f32_19);
                 } else {
-                    uint32_t _fp4_e2m1_pack_pair_19;
-                    asm("{\n"             ".reg .b8 byte0;\n"             "cvt.rn.satfinite.e2m1x2.f32 byte0, %2, %1;\n"             "mov.b32 %0, {byte0, 0, 0, 0};\n"             "}\n"             : "=r"(_fp4_e2m1_pack_pair_19) : "f"(normalized_low), "f"(normalized_high));
-                    quantized_packed[token * (elements_per_token / 2) + column / 2] = _fp4_e2m1_pack_pair_19;
+                    float normalized_low = carrier_values[0] * actual_scale;
+                    float normalized_high = carrier_values[1] * actual_scale;
+                    uint32_t _fp4_e2m1_pack_pair_20;
+                    asm("{\n"             ".reg .b8 byte0;\n"             "cvt.rn.satfinite.e2m1x2.f32 byte0, %2, %1;\n"             "mov.b32 %0, {byte0, 0, 0, 0};\n"             "}\n"             : "=r"(_fp4_e2m1_pack_pair_20) : "f"(normalized_low), "f"(normalized_high));
+                    quantized_packed[token * (elements_per_token / 2) + column / 2] = _fp4_e2m1_pack_pair_20;
                 }
             }
         }
@@ -5269,8 +5382,8 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_14(uint8_t* __restr
     if (token < local_num_tokens) {
         unsigned long long target_base = (local_workspace_base + topk_target_ranks_offset) / 4ull + (unsigned long long)token * (unsigned long long)TOP_K;
         unsigned long long send_base = (local_workspace_base + topk_send_indices_offset) / 4ull + (unsigned long long)token * (unsigned long long)TOP_K;
-        int target_ranks[14];
-        int send_indices[14];
+        alignas(8) int target_ranks[14];
+        alignas(8) int send_indices[14];
         #pragma unroll
         for (int route_load = 0; route_load < TOP_K; route_load++) {
             target_ranks[route_load] = workspace_i32[target_base + (unsigned long long)route_load];
@@ -5280,12 +5393,12 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_14(uint8_t* __restr
         for (int column_base = 0; column_base < elements_per_token; column_base += 512) {
             int column = column_base + 2 * tid;
             int active = 0;
-            float carrier_values[2];
+            alignas(8) float carrier_values[2];
             carrier_values[0] = 0.0f;
             carrier_values[1] = 0.0f;
             if (column < elements_per_token) {
                 active = 1;
-                float contributions[28];
+                alignas(8) float contributions[28];
                 contributions[0] = 0.0f;
                 contributions[1] = 0.0f;
                 contributions[2] = 0.0f;
@@ -5322,7 +5435,7 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_14(uint8_t* __restr
                         unsigned long long payload_item = ((unsigned long long)ep_rank * (unsigned long long)max_tokens_per_rank + (unsigned long long)send_index) * (unsigned long long)elements_per_token + (unsigned long long)column;
                         unsigned long long byte_index = (unsigned long long)target_rank * workspace_stride_bytes + combine_payload_offset + payload_item * (unsigned long long)payload_element_bytes;
                         if (payload_dtype_code == 0 || payload_dtype_code == 1) {
-                            unsigned int pair_word[1];
+                            alignas(8) unsigned int pair_word[1];
                             {
                                 pair_word[0] = *reinterpret_cast<const unsigned int*>(workspace_u32 + (byte_index / 4ull));
                             }
@@ -5443,11 +5556,23 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_14(uint8_t* __restr
                     float _rcp_14 = approx_rcp(fp8_scale * reciprocal_scalar);
                     actual_scale = _rcp_14;
                 }
+            } else if (quant_mode == 1) {
+                int max_bits = 0;
+                max_bits = reinterpret_cast<int*>(&block_max)[0];
+                int shifted = max_bits - 65011713 >> 23;
+                if (shifted > 0) {
+                    scale_byte = shifted;
+                }
+                if (max_bits == 2139095040) {
+                    scale_byte = 254;
+                }
+                if (max_bits > 2139095040) {
+                    scale_byte = 0;
+                }
+                int inverse_bits = 254 - scale_byte << 23;
+                actual_scale = reinterpret_cast<float*>(&inverse_bits)[0];
             } else {
                 float denominator = 6.0f;
-                if (quant_mode == 1) {
-                    denominator = 448.0f;
-                }
                 float _rcp_15 = approx_rcp(denominator);
                 float raw_scale = block_max * _rcp_15;
                 int raw_bits = 0;
@@ -5468,10 +5593,7 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_14(uint8_t* __restr
                         scale_byte = 254;
                     }
                 }
-                if (quant_mode == 1) {
-                    int inverse_bits = 254 - scale_byte << 23;
-                    actual_scale = reinterpret_cast<float*>(&inverse_bits)[0];
-                } else if (block_max != 0.0f) {
+                if (block_max != 0.0f) {
                     if (scale_byte == 0) {
                         actual_scale = 1.0f;
                     } else {
@@ -5502,16 +5624,21 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_14(uint8_t* __restr
                         scales_u8[scale_index] = scale_byte;
                     }
                 }
-                float normalized_low = carrier_values[0] * actual_scale;
-                float normalized_high = carrier_values[1] * actual_scale;
                 if (quant_mode == 1) {
-                    uint16_t _cvt_satfinite_e4m3x2_f32_18;
-                    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(_cvt_satfinite_e4m3x2_f32_18) : "f"(normalized_high), "f"(normalized_low));
-                    *reinterpret_cast<unsigned short*>(quantized_fp8 + (token * elements_per_token + column)) = (unsigned short)(_cvt_satfinite_e4m3x2_f32_18);
+                    alignas(8) float normalized[2];
+                    const float2 _scale2_18 = {actual_scale, actual_scale};
+                    #pragma unroll
+                    for (int _ls = 0; _ls < 1; _ls++)
+                        reinterpret_cast<float2*>(normalized)[_ls] = mul_f32x2_rn_noftz(reinterpret_cast<float2*>(carrier_values)[_ls], _scale2_18);
+                    uint16_t _cvt_satfinite_e4m3x2_f32_19;
+                    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(_cvt_satfinite_e4m3x2_f32_19) : "f"(normalized[1]), "f"(normalized[0]));
+                    *reinterpret_cast<unsigned short*>(quantized_fp8 + (token * elements_per_token + column)) = (unsigned short)(_cvt_satfinite_e4m3x2_f32_19);
                 } else {
-                    uint32_t _fp4_e2m1_pack_pair_19;
-                    asm("{\n"             ".reg .b8 byte0;\n"             "cvt.rn.satfinite.e2m1x2.f32 byte0, %2, %1;\n"             "mov.b32 %0, {byte0, 0, 0, 0};\n"             "}\n"             : "=r"(_fp4_e2m1_pack_pair_19) : "f"(normalized_low), "f"(normalized_high));
-                    quantized_packed[token * (elements_per_token / 2) + column / 2] = _fp4_e2m1_pack_pair_19;
+                    float normalized_low = carrier_values[0] * actual_scale;
+                    float normalized_high = carrier_values[1] * actual_scale;
+                    uint32_t _fp4_e2m1_pack_pair_20;
+                    asm("{\n"             ".reg .b8 byte0;\n"             "cvt.rn.satfinite.e2m1x2.f32 byte0, %2, %1;\n"             "mov.b32 %0, {byte0, 0, 0, 0};\n"             "}\n"             : "=r"(_fp4_e2m1_pack_pair_20) : "f"(normalized_low), "f"(normalized_high));
+                    quantized_packed[token * (elements_per_token / 2) + column / 2] = _fp4_e2m1_pack_pair_20;
                 }
             }
         }
@@ -5561,8 +5688,8 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_16(uint8_t* __restr
     if (token < local_num_tokens) {
         unsigned long long target_base = (local_workspace_base + topk_target_ranks_offset) / 4ull + (unsigned long long)token * (unsigned long long)TOP_K;
         unsigned long long send_base = (local_workspace_base + topk_send_indices_offset) / 4ull + (unsigned long long)token * (unsigned long long)TOP_K;
-        int target_ranks[16];
-        int send_indices[16];
+        alignas(8) int target_ranks[16];
+        alignas(8) int send_indices[16];
         #pragma unroll
         for (int route_load = 0; route_load < TOP_K; route_load++) {
             target_ranks[route_load] = workspace_i32[target_base + (unsigned long long)route_load];
@@ -5572,12 +5699,12 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_16(uint8_t* __restr
         for (int column_base = 0; column_base < elements_per_token; column_base += 512) {
             int column = column_base + 2 * tid;
             int active = 0;
-            float carrier_values[2];
+            alignas(8) float carrier_values[2];
             carrier_values[0] = 0.0f;
             carrier_values[1] = 0.0f;
             if (column < elements_per_token) {
                 active = 1;
-                float contributions[32];
+                alignas(8) float contributions[32];
                 contributions[0] = 0.0f;
                 contributions[1] = 0.0f;
                 contributions[2] = 0.0f;
@@ -5618,7 +5745,7 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_16(uint8_t* __restr
                         unsigned long long payload_item = ((unsigned long long)ep_rank * (unsigned long long)max_tokens_per_rank + (unsigned long long)send_index) * (unsigned long long)elements_per_token + (unsigned long long)column;
                         unsigned long long byte_index = (unsigned long long)target_rank * workspace_stride_bytes + combine_payload_offset + payload_item * (unsigned long long)payload_element_bytes;
                         if (payload_dtype_code == 0 || payload_dtype_code == 1) {
-                            unsigned int pair_word[1];
+                            alignas(8) unsigned int pair_word[1];
                             {
                                 pair_word[0] = *reinterpret_cast<const unsigned int*>(workspace_u32 + (byte_index / 4ull));
                             }
@@ -5761,11 +5888,23 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_16(uint8_t* __restr
                     float _rcp_14 = approx_rcp(fp8_scale * reciprocal_scalar);
                     actual_scale = _rcp_14;
                 }
+            } else if (quant_mode == 1) {
+                int max_bits = 0;
+                max_bits = reinterpret_cast<int*>(&block_max)[0];
+                int shifted = max_bits - 65011713 >> 23;
+                if (shifted > 0) {
+                    scale_byte = shifted;
+                }
+                if (max_bits == 2139095040) {
+                    scale_byte = 254;
+                }
+                if (max_bits > 2139095040) {
+                    scale_byte = 0;
+                }
+                int inverse_bits = 254 - scale_byte << 23;
+                actual_scale = reinterpret_cast<float*>(&inverse_bits)[0];
             } else {
                 float denominator = 6.0f;
-                if (quant_mode == 1) {
-                    denominator = 448.0f;
-                }
                 float _rcp_15 = approx_rcp(denominator);
                 float raw_scale = block_max * _rcp_15;
                 int raw_bits = 0;
@@ -5786,10 +5925,7 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_16(uint8_t* __restr
                         scale_byte = 254;
                     }
                 }
-                if (quant_mode == 1) {
-                    int inverse_bits = 254 - scale_byte << 23;
-                    actual_scale = reinterpret_cast<float*>(&inverse_bits)[0];
-                } else if (block_max != 0.0f) {
+                if (block_max != 0.0f) {
                     if (scale_byte == 0) {
                         actual_scale = 1.0f;
                     } else {
@@ -5820,16 +5956,21 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_16(uint8_t* __restr
                         scales_u8[scale_index] = scale_byte;
                     }
                 }
-                float normalized_low = carrier_values[0] * actual_scale;
-                float normalized_high = carrier_values[1] * actual_scale;
                 if (quant_mode == 1) {
-                    uint16_t _cvt_satfinite_e4m3x2_f32_18;
-                    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(_cvt_satfinite_e4m3x2_f32_18) : "f"(normalized_high), "f"(normalized_low));
-                    *reinterpret_cast<unsigned short*>(quantized_fp8 + (token * elements_per_token + column)) = (unsigned short)(_cvt_satfinite_e4m3x2_f32_18);
+                    alignas(8) float normalized[2];
+                    const float2 _scale2_18 = {actual_scale, actual_scale};
+                    #pragma unroll
+                    for (int _ls = 0; _ls < 1; _ls++)
+                        reinterpret_cast<float2*>(normalized)[_ls] = mul_f32x2_rn_noftz(reinterpret_cast<float2*>(carrier_values)[_ls], _scale2_18);
+                    uint16_t _cvt_satfinite_e4m3x2_f32_19;
+                    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(_cvt_satfinite_e4m3x2_f32_19) : "f"(normalized[1]), "f"(normalized[0]));
+                    *reinterpret_cast<unsigned short*>(quantized_fp8 + (token * elements_per_token + column)) = (unsigned short)(_cvt_satfinite_e4m3x2_f32_19);
                 } else {
-                    uint32_t _fp4_e2m1_pack_pair_19;
-                    asm("{\n"             ".reg .b8 byte0;\n"             "cvt.rn.satfinite.e2m1x2.f32 byte0, %2, %1;\n"             "mov.b32 %0, {byte0, 0, 0, 0};\n"             "}\n"             : "=r"(_fp4_e2m1_pack_pair_19) : "f"(normalized_low), "f"(normalized_high));
-                    quantized_packed[token * (elements_per_token / 2) + column / 2] = _fp4_e2m1_pack_pair_19;
+                    float normalized_low = carrier_values[0] * actual_scale;
+                    float normalized_high = carrier_values[1] * actual_scale;
+                    uint32_t _fp4_e2m1_pack_pair_20;
+                    asm("{\n"             ".reg .b8 byte0;\n"             "cvt.rn.satfinite.e2m1x2.f32 byte0, %2, %1;\n"             "mov.b32 %0, {byte0, 0, 0, 0};\n"             "}\n"             : "=r"(_fp4_e2m1_pack_pair_20) : "f"(normalized_low), "f"(normalized_high));
+                    quantized_packed[token * (elements_per_token / 2) + column / 2] = _fp4_e2m1_pack_pair_20;
                 }
             }
         }
@@ -5879,8 +6020,8 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_18(uint8_t* __restr
     if (token < local_num_tokens) {
         unsigned long long target_base = (local_workspace_base + topk_target_ranks_offset) / 4ull + (unsigned long long)token * (unsigned long long)TOP_K;
         unsigned long long send_base = (local_workspace_base + topk_send_indices_offset) / 4ull + (unsigned long long)token * (unsigned long long)TOP_K;
-        int target_ranks[18];
-        int send_indices[18];
+        alignas(8) int target_ranks[18];
+        alignas(8) int send_indices[18];
         #pragma unroll
         for (int route_load = 0; route_load < TOP_K; route_load++) {
             target_ranks[route_load] = workspace_i32[target_base + (unsigned long long)route_load];
@@ -5890,12 +6031,12 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_18(uint8_t* __restr
         for (int column_base = 0; column_base < elements_per_token; column_base += 512) {
             int column = column_base + 2 * tid;
             int active = 0;
-            float carrier_values[2];
+            alignas(8) float carrier_values[2];
             carrier_values[0] = 0.0f;
             carrier_values[1] = 0.0f;
             if (column < elements_per_token) {
                 active = 1;
-                float contributions[36];
+                alignas(8) float contributions[36];
                 contributions[0] = 0.0f;
                 contributions[1] = 0.0f;
                 contributions[2] = 0.0f;
@@ -5940,7 +6081,7 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_18(uint8_t* __restr
                         unsigned long long payload_item = ((unsigned long long)ep_rank * (unsigned long long)max_tokens_per_rank + (unsigned long long)send_index) * (unsigned long long)elements_per_token + (unsigned long long)column;
                         unsigned long long byte_index = (unsigned long long)target_rank * workspace_stride_bytes + combine_payload_offset + payload_item * (unsigned long long)payload_element_bytes;
                         if (payload_dtype_code == 0 || payload_dtype_code == 1) {
-                            unsigned int pair_word[1];
+                            alignas(8) unsigned int pair_word[1];
                             {
                                 pair_word[0] = *reinterpret_cast<const unsigned int*>(workspace_u32 + (byte_index / 4ull));
                             }
@@ -6061,11 +6202,23 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_18(uint8_t* __restr
                     float _rcp_14 = approx_rcp(fp8_scale * reciprocal_scalar);
                     actual_scale = _rcp_14;
                 }
+            } else if (quant_mode == 1) {
+                int max_bits = 0;
+                max_bits = reinterpret_cast<int*>(&block_max)[0];
+                int shifted = max_bits - 65011713 >> 23;
+                if (shifted > 0) {
+                    scale_byte = shifted;
+                }
+                if (max_bits == 2139095040) {
+                    scale_byte = 254;
+                }
+                if (max_bits > 2139095040) {
+                    scale_byte = 0;
+                }
+                int inverse_bits = 254 - scale_byte << 23;
+                actual_scale = reinterpret_cast<float*>(&inverse_bits)[0];
             } else {
                 float denominator = 6.0f;
-                if (quant_mode == 1) {
-                    denominator = 448.0f;
-                }
                 float _rcp_15 = approx_rcp(denominator);
                 float raw_scale = block_max * _rcp_15;
                 int raw_bits = 0;
@@ -6086,10 +6239,7 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_18(uint8_t* __restr
                         scale_byte = 254;
                     }
                 }
-                if (quant_mode == 1) {
-                    int inverse_bits = 254 - scale_byte << 23;
-                    actual_scale = reinterpret_cast<float*>(&inverse_bits)[0];
-                } else if (block_max != 0.0f) {
+                if (block_max != 0.0f) {
                     if (scale_byte == 0) {
                         actual_scale = 1.0f;
                     } else {
@@ -6120,16 +6270,21 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_18(uint8_t* __restr
                         scales_u8[scale_index] = scale_byte;
                     }
                 }
-                float normalized_low = carrier_values[0] * actual_scale;
-                float normalized_high = carrier_values[1] * actual_scale;
                 if (quant_mode == 1) {
-                    uint16_t _cvt_satfinite_e4m3x2_f32_18;
-                    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(_cvt_satfinite_e4m3x2_f32_18) : "f"(normalized_high), "f"(normalized_low));
-                    *reinterpret_cast<unsigned short*>(quantized_fp8 + (token * elements_per_token + column)) = (unsigned short)(_cvt_satfinite_e4m3x2_f32_18);
+                    alignas(8) float normalized[2];
+                    const float2 _scale2_18 = {actual_scale, actual_scale};
+                    #pragma unroll
+                    for (int _ls = 0; _ls < 1; _ls++)
+                        reinterpret_cast<float2*>(normalized)[_ls] = mul_f32x2_rn_noftz(reinterpret_cast<float2*>(carrier_values)[_ls], _scale2_18);
+                    uint16_t _cvt_satfinite_e4m3x2_f32_19;
+                    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(_cvt_satfinite_e4m3x2_f32_19) : "f"(normalized[1]), "f"(normalized[0]));
+                    *reinterpret_cast<unsigned short*>(quantized_fp8 + (token * elements_per_token + column)) = (unsigned short)(_cvt_satfinite_e4m3x2_f32_19);
                 } else {
-                    uint32_t _fp4_e2m1_pack_pair_19;
-                    asm("{\n"             ".reg .b8 byte0;\n"             "cvt.rn.satfinite.e2m1x2.f32 byte0, %2, %1;\n"             "mov.b32 %0, {byte0, 0, 0, 0};\n"             "}\n"             : "=r"(_fp4_e2m1_pack_pair_19) : "f"(normalized_low), "f"(normalized_high));
-                    quantized_packed[token * (elements_per_token / 2) + column / 2] = _fp4_e2m1_pack_pair_19;
+                    float normalized_low = carrier_values[0] * actual_scale;
+                    float normalized_high = carrier_values[1] * actual_scale;
+                    uint32_t _fp4_e2m1_pack_pair_20;
+                    asm("{\n"             ".reg .b8 byte0;\n"             "cvt.rn.satfinite.e2m1x2.f32 byte0, %2, %1;\n"             "mov.b32 %0, {byte0, 0, 0, 0};\n"             "}\n"             : "=r"(_fp4_e2m1_pack_pair_20) : "f"(normalized_low), "f"(normalized_high));
+                    quantized_packed[token * (elements_per_token / 2) + column / 2] = _fp4_e2m1_pack_pair_20;
                 }
             }
         }
@@ -6179,8 +6334,8 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_22(uint8_t* __restr
     if (token < local_num_tokens) {
         unsigned long long target_base = (local_workspace_base + topk_target_ranks_offset) / 4ull + (unsigned long long)token * (unsigned long long)TOP_K;
         unsigned long long send_base = (local_workspace_base + topk_send_indices_offset) / 4ull + (unsigned long long)token * (unsigned long long)TOP_K;
-        int target_ranks[22];
-        int send_indices[22];
+        alignas(8) int target_ranks[22];
+        alignas(8) int send_indices[22];
         #pragma unroll
         for (int route_load = 0; route_load < TOP_K; route_load++) {
             target_ranks[route_load] = workspace_i32[target_base + (unsigned long long)route_load];
@@ -6190,12 +6345,12 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_22(uint8_t* __restr
         for (int column_base = 0; column_base < elements_per_token; column_base += 512) {
             int column = column_base + 2 * tid;
             int active = 0;
-            float carrier_values[2];
+            alignas(8) float carrier_values[2];
             carrier_values[0] = 0.0f;
             carrier_values[1] = 0.0f;
             if (column < elements_per_token) {
                 active = 1;
-                float contributions[44];
+                alignas(8) float contributions[44];
                 contributions[0] = 0.0f;
                 contributions[1] = 0.0f;
                 contributions[2] = 0.0f;
@@ -6248,7 +6403,7 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_22(uint8_t* __restr
                         unsigned long long payload_item = ((unsigned long long)ep_rank * (unsigned long long)max_tokens_per_rank + (unsigned long long)send_index) * (unsigned long long)elements_per_token + (unsigned long long)column;
                         unsigned long long byte_index = (unsigned long long)target_rank * workspace_stride_bytes + combine_payload_offset + payload_item * (unsigned long long)payload_element_bytes;
                         if (payload_dtype_code == 0 || payload_dtype_code == 1) {
-                            unsigned int pair_word[1];
+                            alignas(8) unsigned int pair_word[1];
                             {
                                 pair_word[0] = *reinterpret_cast<const unsigned int*>(workspace_u32 + (byte_index / 4ull));
                             }
@@ -6403,11 +6558,23 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_22(uint8_t* __restr
                     float _rcp_14 = approx_rcp(fp8_scale * reciprocal_scalar);
                     actual_scale = _rcp_14;
                 }
+            } else if (quant_mode == 1) {
+                int max_bits = 0;
+                max_bits = reinterpret_cast<int*>(&block_max)[0];
+                int shifted = max_bits - 65011713 >> 23;
+                if (shifted > 0) {
+                    scale_byte = shifted;
+                }
+                if (max_bits == 2139095040) {
+                    scale_byte = 254;
+                }
+                if (max_bits > 2139095040) {
+                    scale_byte = 0;
+                }
+                int inverse_bits = 254 - scale_byte << 23;
+                actual_scale = reinterpret_cast<float*>(&inverse_bits)[0];
             } else {
                 float denominator = 6.0f;
-                if (quant_mode == 1) {
-                    denominator = 448.0f;
-                }
                 float _rcp_15 = approx_rcp(denominator);
                 float raw_scale = block_max * _rcp_15;
                 int raw_bits = 0;
@@ -6428,10 +6595,7 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_22(uint8_t* __restr
                         scale_byte = 254;
                     }
                 }
-                if (quant_mode == 1) {
-                    int inverse_bits = 254 - scale_byte << 23;
-                    actual_scale = reinterpret_cast<float*>(&inverse_bits)[0];
-                } else if (block_max != 0.0f) {
+                if (block_max != 0.0f) {
                     if (scale_byte == 0) {
                         actual_scale = 1.0f;
                     } else {
@@ -6462,16 +6626,21 @@ kernel_flashinfer_mnnvl_moe_alltoall_combine_quantized_top_k_22(uint8_t* __restr
                         scales_u8[scale_index] = scale_byte;
                     }
                 }
-                float normalized_low = carrier_values[0] * actual_scale;
-                float normalized_high = carrier_values[1] * actual_scale;
                 if (quant_mode == 1) {
-                    uint16_t _cvt_satfinite_e4m3x2_f32_18;
-                    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(_cvt_satfinite_e4m3x2_f32_18) : "f"(normalized_high), "f"(normalized_low));
-                    *reinterpret_cast<unsigned short*>(quantized_fp8 + (token * elements_per_token + column)) = (unsigned short)(_cvt_satfinite_e4m3x2_f32_18);
+                    alignas(8) float normalized[2];
+                    const float2 _scale2_18 = {actual_scale, actual_scale};
+                    #pragma unroll
+                    for (int _ls = 0; _ls < 1; _ls++)
+                        reinterpret_cast<float2*>(normalized)[_ls] = mul_f32x2_rn_noftz(reinterpret_cast<float2*>(carrier_values)[_ls], _scale2_18);
+                    uint16_t _cvt_satfinite_e4m3x2_f32_19;
+                    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(_cvt_satfinite_e4m3x2_f32_19) : "f"(normalized[1]), "f"(normalized[0]));
+                    *reinterpret_cast<unsigned short*>(quantized_fp8 + (token * elements_per_token + column)) = (unsigned short)(_cvt_satfinite_e4m3x2_f32_19);
                 } else {
-                    uint32_t _fp4_e2m1_pack_pair_19;
-                    asm("{\n"             ".reg .b8 byte0;\n"             "cvt.rn.satfinite.e2m1x2.f32 byte0, %2, %1;\n"             "mov.b32 %0, {byte0, 0, 0, 0};\n"             "}\n"             : "=r"(_fp4_e2m1_pack_pair_19) : "f"(normalized_low), "f"(normalized_high));
-                    quantized_packed[token * (elements_per_token / 2) + column / 2] = _fp4_e2m1_pack_pair_19;
+                    float normalized_low = carrier_values[0] * actual_scale;
+                    float normalized_high = carrier_values[1] * actual_scale;
+                    uint32_t _fp4_e2m1_pack_pair_20;
+                    asm("{\n"             ".reg .b8 byte0;\n"             "cvt.rn.satfinite.e2m1x2.f32 byte0, %2, %1;\n"             "mov.b32 %0, {byte0, 0, 0, 0};\n"             "}\n"             : "=r"(_fp4_e2m1_pack_pair_20) : "f"(normalized_low), "f"(normalized_high));
+                    quantized_packed[token * (elements_per_token / 2) + column / 2] = _fp4_e2m1_pack_pair_20;
                 }
             }
         }
@@ -6519,7 +6688,7 @@ kernel_flashinfer_mnnvl_moe_alltoall_quantize_combine(uint8_t* __restrict__ accu
     int block_column = logical_block - token * blocks_per_row;
     int column = block_column * block_size + block_chunk * 16;
     int active = ((token < tokens) ? 1 : 0);
-    float values[16];
+    alignas(8) float values[16];
     #pragma unroll
     for (int element = 0; element < 16; element++) {
         values[element] = 0.0f;
@@ -6598,65 +6767,33 @@ kernel_flashinfer_mnnvl_moe_alltoall_quantize_combine(uint8_t* __restrict__ accu
             unsigned long long fp8_index = accumulated_item * (unsigned long long)payload_element_bytes;
             {
                 uint64_t _fp8x8_3 = *reinterpret_cast<const uint64_t*>(source_fp8 + fp8_index);
-                uint16_t _e4m3x2_0_3 = (uint16_t)((_fp8x8_3 >> 0) & 0xFFFFull);
-                uint32_t _f16x2_0_3;
-                asm volatile("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(_f16x2_0_3) : "h"(_e4m3x2_0_3));
-                uint16_t _h0_3 = (uint16_t)((_f16x2_0_3 >> 0) & 0xFFFFu);
-                asm volatile("cvt.f32.f16 %0, %1;" : "=f"(values[0 + 0]) : "h"(_h0_3));
-                uint16_t _h1_3 = (uint16_t)((_f16x2_0_3 >> 16) & 0xFFFFu);
-                asm volatile("cvt.f32.f16 %0, %1;" : "=f"(values[0 + 1]) : "h"(_h1_3));
-                uint16_t _e4m3x2_1_3 = (uint16_t)((_fp8x8_3 >> 16) & 0xFFFFull);
-                uint32_t _f16x2_1_3;
-                asm volatile("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(_f16x2_1_3) : "h"(_e4m3x2_1_3));
-                uint16_t _h2_3 = (uint16_t)((_f16x2_1_3 >> 0) & 0xFFFFu);
-                asm volatile("cvt.f32.f16 %0, %1;" : "=f"(values[0 + 2]) : "h"(_h2_3));
-                uint16_t _h3_3 = (uint16_t)((_f16x2_1_3 >> 16) & 0xFFFFu);
-                asm volatile("cvt.f32.f16 %0, %1;" : "=f"(values[0 + 3]) : "h"(_h3_3));
-                uint16_t _e4m3x2_2_3 = (uint16_t)((_fp8x8_3 >> 32) & 0xFFFFull);
-                uint32_t _f16x2_2_3;
-                asm volatile("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(_f16x2_2_3) : "h"(_e4m3x2_2_3));
-                uint16_t _h4_3 = (uint16_t)((_f16x2_2_3 >> 0) & 0xFFFFu);
-                asm volatile("cvt.f32.f16 %0, %1;" : "=f"(values[0 + 4]) : "h"(_h4_3));
-                uint16_t _h5_3 = (uint16_t)((_f16x2_2_3 >> 16) & 0xFFFFu);
-                asm volatile("cvt.f32.f16 %0, %1;" : "=f"(values[0 + 5]) : "h"(_h5_3));
-                uint16_t _e4m3x2_3_3 = (uint16_t)((_fp8x8_3 >> 48) & 0xFFFFull);
-                uint32_t _f16x2_3_3;
-                asm volatile("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(_f16x2_3_3) : "h"(_e4m3x2_3_3));
-                uint16_t _h6_3 = (uint16_t)((_f16x2_3_3 >> 0) & 0xFFFFu);
-                asm volatile("cvt.f32.f16 %0, %1;" : "=f"(values[0 + 6]) : "h"(_h6_3));
-                uint16_t _h7_3 = (uint16_t)((_f16x2_3_3 >> 16) & 0xFFFFu);
-                asm volatile("cvt.f32.f16 %0, %1;" : "=f"(values[0 + 7]) : "h"(_h7_3));
+                asm("{ .reg .b16 p0, p1, h0, h1, h2, h3; .reg .b32 x0, x1;\n"
+                    "mov.b32 {p0, p1}, %4;\n"
+                    "cvt.rn.f16x2.e4m3x2 x0, p0; cvt.rn.f16x2.e4m3x2 x1, p1;\n"
+                    "mov.b32 {h0, h1}, x0; mov.b32 {h2, h3}, x1;\n"
+                    "cvt.f32.f16 %0, h0; cvt.f32.f16 %1, h1; cvt.f32.f16 %2, h2; cvt.f32.f16 %3, h3; }"
+                    : "=f"(values[0 + 0]), "=f"(values[0 + 1]), "=f"(values[0 + 2]), "=f"(values[0 + 3]) : "r"((uint32_t)(_fp8x8_3)));
+                asm("{ .reg .b16 p0, p1, h0, h1, h2, h3; .reg .b32 x0, x1;\n"
+                    "mov.b32 {p0, p1}, %4;\n"
+                    "cvt.rn.f16x2.e4m3x2 x0, p0; cvt.rn.f16x2.e4m3x2 x1, p1;\n"
+                    "mov.b32 {h0, h1}, x0; mov.b32 {h2, h3}, x1;\n"
+                    "cvt.f32.f16 %0, h0; cvt.f32.f16 %1, h1; cvt.f32.f16 %2, h2; cvt.f32.f16 %3, h3; }"
+                    : "=f"(values[0 + 4]), "=f"(values[0 + 5]), "=f"(values[0 + 6]), "=f"(values[0 + 7]) : "r"((uint32_t)(_fp8x8_3 >> 32)));
             }
             {
                 uint64_t _fp8x8_4 = *reinterpret_cast<const uint64_t*>(source_fp8 + fp8_index + 8ull);
-                uint16_t _e4m3x2_0_4 = (uint16_t)((_fp8x8_4 >> 0) & 0xFFFFull);
-                uint32_t _f16x2_0_4;
-                asm volatile("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(_f16x2_0_4) : "h"(_e4m3x2_0_4));
-                uint16_t _h0_4 = (uint16_t)((_f16x2_0_4 >> 0) & 0xFFFFu);
-                asm volatile("cvt.f32.f16 %0, %1;" : "=f"(values[8 + 0]) : "h"(_h0_4));
-                uint16_t _h1_4 = (uint16_t)((_f16x2_0_4 >> 16) & 0xFFFFu);
-                asm volatile("cvt.f32.f16 %0, %1;" : "=f"(values[8 + 1]) : "h"(_h1_4));
-                uint16_t _e4m3x2_1_4 = (uint16_t)((_fp8x8_4 >> 16) & 0xFFFFull);
-                uint32_t _f16x2_1_4;
-                asm volatile("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(_f16x2_1_4) : "h"(_e4m3x2_1_4));
-                uint16_t _h2_4 = (uint16_t)((_f16x2_1_4 >> 0) & 0xFFFFu);
-                asm volatile("cvt.f32.f16 %0, %1;" : "=f"(values[8 + 2]) : "h"(_h2_4));
-                uint16_t _h3_4 = (uint16_t)((_f16x2_1_4 >> 16) & 0xFFFFu);
-                asm volatile("cvt.f32.f16 %0, %1;" : "=f"(values[8 + 3]) : "h"(_h3_4));
-                uint16_t _e4m3x2_2_4 = (uint16_t)((_fp8x8_4 >> 32) & 0xFFFFull);
-                uint32_t _f16x2_2_4;
-                asm volatile("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(_f16x2_2_4) : "h"(_e4m3x2_2_4));
-                uint16_t _h4_4 = (uint16_t)((_f16x2_2_4 >> 0) & 0xFFFFu);
-                asm volatile("cvt.f32.f16 %0, %1;" : "=f"(values[8 + 4]) : "h"(_h4_4));
-                uint16_t _h5_4 = (uint16_t)((_f16x2_2_4 >> 16) & 0xFFFFu);
-                asm volatile("cvt.f32.f16 %0, %1;" : "=f"(values[8 + 5]) : "h"(_h5_4));
-                uint16_t _e4m3x2_3_4 = (uint16_t)((_fp8x8_4 >> 48) & 0xFFFFull);
-                uint32_t _f16x2_3_4;
-                asm volatile("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(_f16x2_3_4) : "h"(_e4m3x2_3_4));
-                uint16_t _h6_4 = (uint16_t)((_f16x2_3_4 >> 0) & 0xFFFFu);
-                asm volatile("cvt.f32.f16 %0, %1;" : "=f"(values[8 + 6]) : "h"(_h6_4));
-                uint16_t _h7_4 = (uint16_t)((_f16x2_3_4 >> 16) & 0xFFFFu);
-                asm volatile("cvt.f32.f16 %0, %1;" : "=f"(values[8 + 7]) : "h"(_h7_4));
+                asm("{ .reg .b16 p0, p1, h0, h1, h2, h3; .reg .b32 x0, x1;\n"
+                    "mov.b32 {p0, p1}, %4;\n"
+                    "cvt.rn.f16x2.e4m3x2 x0, p0; cvt.rn.f16x2.e4m3x2 x1, p1;\n"
+                    "mov.b32 {h0, h1}, x0; mov.b32 {h2, h3}, x1;\n"
+                    "cvt.f32.f16 %0, h0; cvt.f32.f16 %1, h1; cvt.f32.f16 %2, h2; cvt.f32.f16 %3, h3; }"
+                    : "=f"(values[8 + 0]), "=f"(values[8 + 1]), "=f"(values[8 + 2]), "=f"(values[8 + 3]) : "r"((uint32_t)(_fp8x8_4)));
+                asm("{ .reg .b16 p0, p1, h0, h1, h2, h3; .reg .b32 x0, x1;\n"
+                    "mov.b32 {p0, p1}, %4;\n"
+                    "cvt.rn.f16x2.e4m3x2 x0, p0; cvt.rn.f16x2.e4m3x2 x1, p1;\n"
+                    "mov.b32 {h0, h1}, x0; mov.b32 {h2, h3}, x1;\n"
+                    "cvt.f32.f16 %0, h0; cvt.f32.f16 %1, h1; cvt.f32.f16 %2, h2; cvt.f32.f16 %3, h3; }"
+                    : "=f"(values[8 + 4]), "=f"(values[8 + 5]), "=f"(values[8 + 6]), "=f"(values[8 + 7]) : "r"((uint32_t)(_fp8x8_4 >> 32)));
             }
         }
         if (payload_dtype_code == 3) {
@@ -6723,11 +6860,23 @@ kernel_flashinfer_mnnvl_moe_alltoall_quantize_combine(uint8_t* __restrict__ accu
             float _rcp_14 = approx_rcp(fp8_scale * reciprocal_scalar);
             actual_scale = _rcp_14;
         }
+    } else if (quant_mode == 1) {
+        int max_bits = 0;
+        max_bits = reinterpret_cast<int*>(&block_max)[0];
+        int shifted = max_bits - 65011713 >> 23;
+        if (shifted > 0) {
+            scale_byte = shifted;
+        }
+        if (max_bits == 2139095040) {
+            scale_byte = 254;
+        }
+        if (max_bits > 2139095040) {
+            scale_byte = 0;
+        }
+        int inverse_bits = 254 - scale_byte << 23;
+        actual_scale = reinterpret_cast<float*>(&inverse_bits)[0];
     } else {
         float denominator = 6.0f;
-        if (quant_mode == 1) {
-            denominator = 448.0f;
-        }
         float _rcp_15 = approx_rcp(denominator);
         float raw_scale = block_max * _rcp_15;
         int raw_bits = 0;
@@ -6748,10 +6897,7 @@ kernel_flashinfer_mnnvl_moe_alltoall_quantize_combine(uint8_t* __restrict__ accu
                 scale_byte = 254;
             }
         }
-        if (quant_mode == 1) {
-            int inverse_bits = 254 - scale_byte << 23;
-            actual_scale = reinterpret_cast<float*>(&inverse_bits)[0];
-        } else if (block_max != 0.0f) {
+        if (block_max != 0.0f) {
             if (scale_byte == 0) {
                 actual_scale = 1.0f;
             } else {
@@ -6778,13 +6924,13 @@ kernel_flashinfer_mnnvl_moe_alltoall_quantize_combine(uint8_t* __restrict__ accu
                 scales_u8[scale_index] = scale_byte;
             }
         }
-        float normalized[16];
-        #pragma unroll
-        for (int element_2 = 0; element_2 < 16; element_2++) {
-            normalized[element_2] = values[element_2] * actual_scale;
-        }
+        alignas(8) float normalized[16];
         if (quant_mode == 1) {
-            unsigned int fp8_words[4];
+            const float2 _scale2_18 = {actual_scale, actual_scale};
+            #pragma unroll
+            for (int _ls = 0; _ls < 8; _ls++)
+                reinterpret_cast<float2*>(normalized)[_ls] = mul_f32x2_rn_noftz(reinterpret_cast<float2*>(values)[_ls], _scale2_18);
+            alignas(8) unsigned int fp8_words[4];
             {
                 uint32_t _packed;
                 asm volatile("{\n\t"
@@ -6839,7 +6985,11 @@ kernel_flashinfer_mnnvl_moe_alltoall_quantize_combine(uint8_t* __restrict__ accu
             }
             reinterpret_cast<int4*>(quantized_fp8 + (token * elements_per_token + column))[0] = reinterpret_cast<int4*>(fp8_words)[0];
         } else {
-            unsigned int fp4_words[2];
+            const float2 _scale2_19 = {actual_scale, actual_scale};
+            #pragma unroll
+            for (int _ls = 0; _ls < 8; _ls++)
+                reinterpret_cast<float2*>(normalized)[_ls] = mul_f32x2(reinterpret_cast<float2*>(values)[_ls], _scale2_19);
+            alignas(8) unsigned int fp4_words[2];
             asm volatile(" { .reg .b8 __b0, __b1, __b2, __b3; \n"             " cvt.rn.satfinite.e2m1x2.f32 __b0, %2, %1; \n"             " cvt.rn.satfinite.e2m1x2.f32 __b1, %4, %3; \n"             " cvt.rn.satfinite.e2m1x2.f32 __b2, %6, %5; \n"             " cvt.rn.satfinite.e2m1x2.f32 __b3, %8, %7; \n"             " mov.b32 %0, {__b0, __b1, __b2, __b3}; \n"             " } \n"             : "=r"(fp4_words[0]) : "f"(normalized[0]), "f"(normalized[1]), "f"(normalized[2]), "f"(normalized[3]), "f"(normalized[4]), "f"(normalized[5]), "f"(normalized[6]), "f"(normalized[7]));
             asm volatile(" { .reg .b8 __b0, __b1, __b2, __b3; \n"             " cvt.rn.satfinite.e2m1x2.f32 __b0, %2, %1; \n"             " cvt.rn.satfinite.e2m1x2.f32 __b1, %4, %3; \n"             " cvt.rn.satfinite.e2m1x2.f32 __b2, %6, %5; \n"             " cvt.rn.satfinite.e2m1x2.f32 __b3, %8, %7; \n"             " mov.b32 %0, {__b0, __b1, __b2, __b3}; \n"             " } \n"             : "=r"(fp4_words[1]) : "f"(normalized[8]), "f"(normalized[9]), "f"(normalized[10]), "f"(normalized[11]), "f"(normalized[12]), "f"(normalized[13]), "f"(normalized[14]), "f"(normalized[15]));
             reinterpret_cast<int2*>(quantized_packed + (token * (elements_per_token / 2) + column / 2))[0] = reinterpret_cast<int2*>(fp4_words)[0];

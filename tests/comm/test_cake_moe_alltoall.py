@@ -17,7 +17,6 @@ limitations under the License.
 from enum import IntEnum
 import itertools
 import pytest
-import pynvml
 import torch
 
 from flashinfer.fused_moe.utils import make_random_topk_ids
@@ -29,9 +28,9 @@ from tests.utils_fp8 import mxfp8_quantize_reference
 
 from flashinfer.moe_ep.backends.split.comm.cake import kernels as cake_kernels
 
-from .conftest import mnnvl_available
+from .conftest import init_nvml, mnnvl_available
 
-pynvml.nvmlInit()
+init_nvml()
 
 # The Cake kernels are built only for SM100 and SM103.
 pytestmark = pytest.mark.skipif(
@@ -1423,6 +1422,33 @@ def test_moe_combine_mxfp8_zero_blocks(
     )
 
 
+@pytest.mark.parametrize(
+    "sf_layout",
+    [SfLayout.layout_linear, SfLayout.layout_128x4, SfLayout.layout_8x4],
+)
+@pytest.mark.parametrize(
+    "world_size,num_tokens,vector_dim,top_k", MXFP8_ZERO_BLOCK_PARAMS
+)
+def test_moe_combine_mxfp8_tiny_scales(
+    world_size, num_tokens, vector_dim, top_k, sf_layout
+):
+    # A 32-element block whose scale lies in (2^-127, 2^-126) has scale byte 1,
+    # not 0, and its codes do not saturate.
+    check_moe_combine_multi_rank(
+        world_size,
+        num_tokens,
+        vector_dim,
+        top_k,
+        torch.bfloat16,
+        True,
+        CombineQuantMode.MXFP8,
+        sf_layout,
+        False,
+        True,
+        tiny_block_stride=3,
+    )
+
+
 def check_moe_combine_multi_rank(
     world_size,
     num_tokens,
@@ -1435,6 +1461,7 @@ def check_moe_combine_multi_rank(
     use_lora,
     enable_pdl,
     zero_block_stride=0,
+    tiny_block_stride=0,
 ):
     torch.cuda.set_device(0)
     compute_capability = get_compute_capability(torch.device("cuda"))
@@ -1474,6 +1501,16 @@ def check_moe_combine_multi_rank(
         # the whole first token; the combined sums of these blocks are exactly zero.
         reference_tensor.view(total_tokens, -1, 32)[:, ::zero_block_stride] = 0
         reference_tensor[0] = 0
+    if tiny_block_stride:
+        # Every tiny_block_stride-th 32-column block of each token, from the second,
+        # holds values in [0, c] with c at its first column. The expert scales of a
+        # token's top_k routes sum to (0.5, 1.5] * top_k, so the combined block's
+        # amax / 448 lies in (1.1, 3.3] * 2^-127: a scale just above the subnormal
+        # 2^-127, the UE8M0 byte 1 or 2.
+        c = 448.0 * 2.0**-127 * 2.2 / top_k
+        tiny = reference_tensor.view(total_tokens, -1, 32)[:, 1::tiny_block_stride]
+        tiny.copy_(torch.rand(tiny.shape, device=tiny.device) * c)
+        tiny[..., 0] = c
     input_tensors = [
         token_selected_experts,
         reference_tensor,

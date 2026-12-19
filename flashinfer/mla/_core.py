@@ -53,6 +53,7 @@ from ..api_logging import (
     _CAKE_AUTO_CANDIDATES_ENV_VAR,
     flashinfer_api,
     flashinfer_experimental_api,
+    warn_experimental_backend_once,
 )
 from ..trace.templates.attention import (
     trtllm_batch_decode_mla_trace_dispatch,
@@ -1974,7 +1975,9 @@ def trtllm_batch_decode_sparse_mla_dsv4(
     are compressed entries into ``compressed_kv_cache``. ``sparse_topk_lens``
     gives the total active sparse length for each query token and must include
     the fixed 128 SWA entries. ``seq_lens`` provides the original KV sequence
-    length for the SWA validity window.
+    length for the SWA validity window. With ``swa_topk_lens``, the launcher
+    dispatches each metadata row as a single-query request. This mode is
+    incompatible with RopeQuant because SWA lengths omit absolute query positions.
 
     On SM120/SM121, this calls the packed sparse backend. ``swa_kv_cache`` is
     the required packed uint8 SWA pool: 584 bytes per token for FP8, 528 for
@@ -2133,8 +2136,8 @@ def trtllm_batch_decode_sparse_mla_dsv4(
         replaced by ``extra_sparse_topk_lens``.
     seq_lens : Optional[torch.Tensor]
         Original KV sequence lengths, shape ``[batch_size]`` INT32. Required
-        by ``trtllm-gen`` and by compressed-page-aligned HCA metadata
-        conversion. ``backend="cake"`` derives the per-token SWA validity
+        by ``trtllm-gen`` without ``swa_topk_lens`` and by compressed-page-aligned HCA
+        metadata conversion. ``backend="cake"`` derives the per-token SWA validity
         window from it (see above) and binds it, with ``cum_seq_lens_q`` /
         ``max_q_len`` / the dense batch layout, to every kernel variant.
     out : Optional[torch.Tensor]
@@ -2176,6 +2179,17 @@ def trtllm_batch_decode_sparse_mla_dsv4(
         Active SWA segment lengths, shape ``[sum_q]`` INT32. On SM120/SM121
         these are sparse-segment lengths. HCA requires them as its per-row
         visible sliding-window lengths in the range 0 through 128.
+        TRTLLM-GEN accepts a contiguous INT32 tensor of shape
+        ``[metadata_rows]`` on the query device. CUDA ``gridDim.z`` requires
+        ``1 <= metadata_rows <= 65535``. When building metadata, the caller
+        must retain 1 to 128 SWA entries per active query row. The default
+        path avoids a device-to-host sync. Values outside ``[1, 128]`` raise
+        ``ValueError`` only with ``FLASHINFER_VALIDATE_INPUTS=1`` outside
+        CUDA graph capture.
+        Optional ``seq_lens`` is checked against the original request batch.
+        A preallocated ``out`` must be contiguous in this mode.
+        With trailing query padding, only the metadata prefix is dispatched
+        and returned as a flattened view.
     extra_sparse_indices : Optional[torch.Tensor]
         Optional SM120/SM121 compressed segment indices into
         ``compressed_kv_cache``. With ``backend="cake"``, the separate
@@ -2283,7 +2297,8 @@ def trtllm_batch_decode_sparse_mla_dsv4(
         Caller-owned, zero-initialized ``uint8`` buffer for the TRTLLM-GEN
         multi-CTA KV split semaphores, sized by
         :func:`flashinfer.utils.get_trtllm_gen_multi_ctas_kv_counter_bytes`
-        (``batch_size``, ``num_heads``, SM count). The kernel resets the
+        (``batch_size``, ``num_heads``, SM count). With ``swa_topk_lens``, use
+        the metadata row count as batch size and the query head count. The kernel resets the
         counters at the end of every launch, so one buffer can be reused across
         launches and CUDA-graph replays. When ``None`` (default) a fresh buffer
         is allocated per call, which is not CUDA-graph friendly. Only used by
@@ -2398,6 +2413,11 @@ def trtllm_batch_decode_sparse_mla_dsv4(
         raise ValueError("dsv4_output_scale requires dsv4_inv_rope_cos_sin_cache")
     if rope_quant and backend != "trtllm-gen":
         raise ValueError("DSv4 RopeQuant requires backend='trtllm-gen'")
+    if rope_quant and swa_topk_lens is not None:
+        raise ValueError(
+            "swa_topk_lens cannot be combined with dsv4_inv_rope_cos_sin_cache: "
+            "per-row SWA lengths do not provide absolute query positions"
+        )
 
     if backend != "trtllm-gen" and (
         remapped_sparse_indices_buffer is not None
@@ -2685,23 +2705,23 @@ def trtllm_batch_decode_sparse_mla_dsv4(
         )
 
     if backend != "cake":
-        if (
-            swa_topk_lens is not None
-            or extra_sparse_indices is not None
-            or extra_sparse_topk_lens is not None
-        ):
+        if extra_sparse_indices is not None or extra_sparse_topk_lens is not None:
             raise ValueError(
-                "swa_topk_lens, extra_sparse_indices, and extra_sparse_topk_lens "
+                "extra_sparse_indices and extra_sparse_topk_lens "
                 "are only supported on SM120/SM121 and by backend='cake'"
             )
         if sparse_topk_lens_offset != 0:
             raise ValueError(
                 "sparse_topk_lens_offset is only supported by backend='cake'"
             )
-        if sparse_topk_lens is None or compressed_kv_cache is None or seq_lens is None:
+        if (
+            sparse_topk_lens is None
+            or compressed_kv_cache is None
+            or (seq_lens is None and swa_topk_lens is None)
+        ):
             raise ValueError(
                 f"backend={backend!r} requires compressed_kv_cache, "
-                "sparse_topk_lens, and seq_lens"
+                "sparse_topk_lens, and either seq_lens or swa_topk_lens"
             )
         cake_lens = sparse_topk_lens
     else:
@@ -2776,11 +2796,12 @@ def trtllm_batch_decode_sparse_mla_dsv4(
         # (route-dependent output base phase, see cake_dsv4._OUT_PHASE_BY_ROUTE).
         out = torch.empty(expected_out_shape, dtype=torch.bfloat16, device=query.device)
 
-    check_shape_dtype_device(
-        seq_lens, (batch_size,), torch.int32, query.device, "seq_lens"
-    )
+    if seq_lens is not None:
+        check_shape_dtype_device(
+            seq_lens, (batch_size,), torch.int32, query.device, "seq_lens"
+        )
     validate_sync_inputs = _validate_dsv4_sync_checks(query.device)
-    if validate_sync_inputs:
+    if validate_sync_inputs and seq_lens is not None:
         if cum_seq_lens_q is None:
             q_lens = seq_lens.new_full((batch_size,), q_len_per_request)
         else:
@@ -2832,6 +2853,9 @@ def trtllm_batch_decode_sparse_mla_dsv4(
             enable_pdl=bool(enable_pdl),
         )
 
+    if swa_topk_lens is not None and not out.is_contiguous():
+        raise ValueError("out must be contiguous for TRTLLM-GEN with swa_topk_lens")
+
     primary_kv_cache = compressed_kv_cache
     # Padded DP/MTP batches: ``query``/``out`` may carry more rows than the
     # metadata tables. Only the metadata rows are attended; the cubin never sees
@@ -2843,7 +2867,7 @@ def trtllm_batch_decode_sparse_mla_dsv4(
                 "padded query rows are not supported together with "
                 "dsv4_inv_rope_cos_sin_cache"
             )
-        if cum_seq_lens_q is None:
+        if swa_topk_lens is None and cum_seq_lens_q is None:
             if metadata_rows % q_len_per_request:
                 raise ValueError(
                     "dense padded queries must pad whole requests: "
@@ -2851,7 +2875,7 @@ def trtllm_batch_decode_sparse_mla_dsv4(
                     f"q_len {q_len_per_request}"
                 )
             batch_size = metadata_rows // q_len_per_request
-        else:
+        elif swa_topk_lens is None:
             # Ragged padding drops trailing requests: the kernel takes its
             # token count from cum_seq_lens_q, so the offsets are cut at the
             # request boundary that equals the metadata row count.
@@ -2863,13 +2887,34 @@ def trtllm_batch_decode_sparse_mla_dsv4(
                 )
             batch_size = offsets.index(metadata_rows)
             cum_seq_lens_q = cum_seq_lens_q[: batch_size + 1]
-        if seq_lens.numel() > batch_size:
-            seq_lens = seq_lens[:batch_size]
         query_flat = query_flat[:metadata_rows]
         out = out.reshape(-1, *out.shape[-2:])[:metadata_rows]
+        if seq_lens is not None:
+            seq_lens = seq_lens[:batch_size]
+            check_shape_dtype_device(
+                seq_lens, (batch_size,), torch.int32, query.device, "seq_lens"
+            )
+    if swa_topk_lens is not None:
+        if metadata_rows > 65535:
+            raise ValueError(
+                "swa_topk_lens on backend='trtllm-gen' supports at most 65535 "
+                f"metadata rows (CUDA gridDim.z limit), got {metadata_rows}"
+            )
         check_shape_dtype_device(
-            seq_lens, (batch_size,), torch.int32, query.device, "seq_lens"
+            swa_topk_lens, (metadata_rows,), torch.int32, query.device, "swa_topk_lens"
         )
+        if not swa_topk_lens.is_contiguous():
+            raise ValueError("swa_topk_lens must be contiguous")
+        if (
+            validate_sync_inputs
+            and torch.any((swa_topk_lens < 1) | (swa_topk_lens > 128)).item()
+        ):
+            raise ValueError("swa_topk_lens values must be in [1, 128]")
+        # With Q=1 the cubin uses each SWA length directly as its causal window.
+        batch_size = metadata_rows
+        q_len_per_request = 1
+        cum_seq_lens_q = None
+        seq_lens = swa_topk_lens
     sparse_indices = sparse_indices.reshape(metadata_rows, -1).contiguous()
     sparse_topk_lens = sparse_topk_lens.contiguous()
     has_strided_pages = any(
@@ -3052,9 +3097,10 @@ _CAKE_MLA_AUTO_OFFERS: Dict[
         ("mla_bf16_splitkv", 4096, 1, 1),
         ("mla_bf16_splitkv", 8192, 2, 3),
         ("mla_bf16_splitkv", 16384, 1, 3),
-        ("mla_bf16_splitkv", 32768, 1, 1),
+        ("mla_bf16_splitkv", 32768, 1, 3),
         ("mla_bf16_splitkv", 65536, 1, 3),
         ("mla_bf16_splitkv", 131072, 1, 1),
+        ("mla_bf16_splitkv", 262144, 1, 1),
         ("mla_bf16_vquarter", 1024, 8, 15),
     ),
     ("sm_100a", 148, "bfloat16", 32, 2, False): (
@@ -3086,8 +3132,10 @@ _CAKE_MLA_AUTO_OFFERS: Dict[
         ("mla_bf16_splitkv", 4096, 1, 1),
         ("mla_bf16_splitkv", 8192, 1, 3),
         ("mla_bf16_splitkv", 16384, 1, 1),
-        ("mla_bf16_splitkv", 32768, 1, 1),
-        ("mla_bf16_splitkv", 65536, 1, 1),
+        ("mla_bf16_splitkv", 32768, 1, 3),
+        ("mla_bf16_splitkv", 65536, 1, 3),
+        ("mla_bf16_splitkv", 131072, 1, 1),
+        ("mla_bf16_splitkv", 262144, 1, 1),
         ("mla_bf16_vquarter", 1024, 8, 15),
     ),
     ("sm_100a", 148, "bfloat16", 64, 2, False): (
@@ -3137,7 +3185,10 @@ _CAKE_MLA_AUTO_OFFERS: Dict[
         ("mla_bf16_splitkv", 4096, 1, 1),
         ("mla_bf16_splitkv", 8192, 2, 7),
         ("mla_bf16_splitkv", 16384, 1, 1),
+        ("mla_bf16_splitkv", 16384, 4, 7),
         ("mla_bf16_splitkv", 32768, 1, 1),
+        ("mla_bf16_splitkv", 65536, 1, 1),
+        ("mla_bf16_splitkv", 262144, 1, 1),
         ("mla_bf16_vquarter", 1024, 8, 15),
     ),
     ("sm_103a", 152, "bfloat16", 32, 2, False): (
@@ -3172,8 +3223,12 @@ _CAKE_MLA_AUTO_OFFERS: Dict[
     ("sm_103a", 152, "bfloat16", 64, 1, True): (
         ("mla_bf16_splitkv", 4096, 1, 1),
         ("mla_bf16_splitkv", 8192, 1, 1),
+        ("mla_bf16_splitkv", 8192, 4, 7),
         ("mla_bf16_splitkv", 16384, 1, 1),
-        ("mla_bf16_splitkv", 32768, 1, 1),
+        ("mla_bf16_splitkv", 32768, 1, 3),
+        ("mla_bf16_splitkv", 65536, 1, 1),
+        ("mla_bf16_splitkv", 131072, 1, 1),
+        ("mla_bf16_splitkv", 262144, 1, 1),
         ("mla_bf16_vquarter", 1024, 8, 15),
     ),
     ("sm_103a", 152, "bfloat16", 64, 2, False): (
@@ -3274,14 +3329,15 @@ def _cake_mla_module():
 
 
 # Host facts of the Cake candidate that depend only on scalars, on the offer
-# table and on the split-KV device ranges: per (arch, SM count, dtype, page
-# size, q_len, max_seq_len bucket) the offered batch ranges, and per request
-# sizes and batch the launched families (keyed only by the parts of
-# max_seq_len they read, and by the device's split-KV range, which decides the
-# domain). They are derived from the objects ``_CAKE_MLA_TABLE_MEMO_OWNER``
-# holds (the offer table and the Cake module's ``_SPLITKV_RANGE``) and are
-# dropped when either name another object. Bounded: cleared when it grows past
-# ``_CAKE_MLA_MEMO_LIMIT`` entries.
+# table and on the split-KV device ranges and one-split direct starts: per
+# (arch, SM count, dtype, page size, q_len, max_seq_len bucket) the offered
+# batch ranges, and per request sizes and batch the launched families (keyed
+# only by the parts of max_seq_len they read, and by the device's split-KV
+# range and one-split direct start, which decide the domain). They are derived
+# from the objects ``_CAKE_MLA_TABLE_MEMO_OWNER`` holds (the offer table and
+# the Cake module's ``_SPLITKV_RANGE`` and ``_SPLITKV_DIRECT_FROM``) and are
+# dropped when one of them names another object. Bounded: cleared when it
+# grows past ``_CAKE_MLA_MEMO_LIMIT`` entries.
 _CAKE_MLA_TABLE_MEMO: Dict[Any, Any] = {}
 _CAKE_MLA_TABLE_MEMO_OWNER: List[Any] = [None]
 _CAKE_MLA_MEMO_LIMIT = 4096
@@ -3294,11 +3350,18 @@ _CAKE_MLA_NO_PROGRAM_DEVICES: Set[Tuple[Any, int]] = set()
 
 def _cake_mla_table_memo() -> Dict[Any, Any]:
     table = _CAKE_MLA_AUTO_OFFERS
-    split_ranges = _cake_mla_module()._SPLITKV_RANGE
+    cake = _cake_mla_module()
+    split_ranges = cake._SPLITKV_RANGE
+    direct_starts = cake._SPLITKV_DIRECT_FROM
     owner = _CAKE_MLA_TABLE_MEMO_OWNER[0]
-    if owner is None or owner[0] is not table or owner[1] is not split_ranges:
+    if (
+        owner is None
+        or owner[0] is not table
+        or owner[1] is not split_ranges
+        or owner[2] is not direct_starts
+    ):
         _CAKE_MLA_TABLE_MEMO.clear()
-        _CAKE_MLA_TABLE_MEMO_OWNER[0] = (table, split_ranges)
+        _CAKE_MLA_TABLE_MEMO_OWNER[0] = (table, split_ranges, direct_starts)
     elif len(_CAKE_MLA_TABLE_MEMO) > _CAKE_MLA_MEMO_LIMIT:
         _CAKE_MLA_TABLE_MEMO.clear()
     return _CAKE_MLA_TABLE_MEMO
@@ -3593,6 +3656,105 @@ def _cake_trtllm_mla_blackwell_supports(
     )
 
 
+def _cake_rubin_dsv32_sparse_mla_decode(
+    *,
+    query: torch.Tensor,
+    kv_cache: torch.Tensor,
+    workspace_buffer: torch.Tensor,
+    kv_lora_rank: int,
+    qk_rope_head_dim: int,
+    block_tables: torch.Tensor,
+    seq_lens: Optional[torch.Tensor],
+    max_seq_len: int,
+    sparse_mla_top_k: int,
+    out: Optional[torch.Tensor],
+    bmm1_scale: Union[float, torch.Tensor],
+    bmm2_scale: Union[float, torch.Tensor],
+    sinks: Optional[List[torch.Tensor]],
+    skip_softmax_threshold_scale_factor: Optional[float],
+    enable_pdl: Optional[bool],
+    uses_shared_paged_kv_idx: bool,
+    lse: Optional[torch.Tensor],
+    return_lse: bool,
+    cum_seq_lens_q: Optional[torch.Tensor],
+    sparse_mla_top_k_lens: Optional[torch.Tensor],
+    enable_dcp: bool,
+    use_fp16_softmax: Optional[bool],
+    multi_ctas_kv_counter_buffer: Optional[torch.Tensor],
+) -> torch.Tensor:
+    """``backend="cake"`` sparse MLA decode on SM107: the experimental Cake
+    DeepSeek-V3.2 static sparse decode (128 heads, E4M3 or BF16 query and
+    cache, BF16 output), ``flashinfer.experimental.
+    cake_rubin_dsv32_sparse_mla_decode``.  Token ``q`` of a request attends
+    the first ``min(seq_len - (q_len - 1 - q), sparse_mla_top_k)`` entries of
+    its index list, as trtllm-gen's sparse MLA.  Refused with a
+    ``ValueError``: what the backend does not serve (see its ``README.md``).
+    """
+    warn_experimental_backend_once("trtllm_batch_decode_with_kv_cache_mla", "cake")
+    unsupported = []
+    if cum_seq_lens_q is not None:
+        unsupported.append("cum_seq_lens_q")
+    if return_lse or lse is not None:
+        unsupported.append("lse")
+    if sinks is not None:
+        unsupported.append("sinks")
+    if skip_softmax_threshold_scale_factor is not None:
+        unsupported.append("skip_softmax_threshold_scale_factor")
+    if use_fp16_softmax:
+        unsupported.append("use_fp16_softmax")
+    if sparse_mla_top_k_lens is not None:
+        unsupported.append("sparse_mla_top_k_lens")
+    if not uses_shared_paged_kv_idx:
+        unsupported.append("uses_shared_paged_kv_idx=False")
+    if enable_dcp:
+        unsupported.append("enable_dcp")
+    if multi_ctas_kv_counter_buffer is not None:
+        unsupported.append("multi_ctas_kv_counter_buffer")
+    if isinstance(bmm1_scale, torch.Tensor) or isinstance(bmm2_scale, torch.Tensor):
+        unsupported.append("tensor bmm1_scale / bmm2_scale")
+    elif float(bmm2_scale) != 1.0:
+        unsupported.append("bmm2_scale != 1")
+    if seq_lens is None:
+        unsupported.append("seq_lens=None")
+    if unsupported:
+        raise ValueError(
+            "backend='cake' sparse MLA decode on SM107 does not support "
+            + ", ".join(unsupported)
+        )
+    from ..experimental.cake_rubin_dsv32_sparse_mla_decode import cake_backend
+
+    reason = cake_backend.unsupported_reason(
+        num_heads=int(query.shape[-2]),
+        dtype=query.dtype,
+        kv_lora_rank=kv_lora_rank,
+        qk_rope_head_dim=qk_rope_head_dim,
+        sparse_mla_top_k=int(sparse_mla_top_k),
+    )
+    if reason is not None:
+        raise ValueError(f"backend='cake' sparse MLA decode on SM107 serves {reason}")
+    if out is None:
+        out = torch.empty(
+            (*query.shape[:-1], kv_lora_rank),
+            dtype=torch.bfloat16,
+            device=query.device,
+        )
+    assert seq_lens is not None
+    return cake_backend.rubin_dsv32_sparse_mla_decode(
+        query,
+        kv_cache,
+        block_tables,
+        seq_lens,
+        out,
+        workspace_buffer,
+        max_seq_len=int(max_seq_len),
+        sparse_mla_top_k=int(sparse_mla_top_k),
+        bmm1_scale=float(bmm1_scale),
+        enable_pdl=(
+            device_support_pdl(query.device) if enable_pdl is None else enable_pdl
+        ),
+    )
+
+
 def _cake_mla_auto_candidate_reason(
     *,
     query: torch.Tensor,
@@ -3875,8 +4037,8 @@ class _CakeTrtllmMlaBlackwellRunner(TunableRunner):
         ``batch_size`` requests when given) on a device of ``arch`` with
         ``num_sms`` SMs, or ``None`` when it does not launch within the row cap
         or takes the generic tail program. Without ``arch`` the device-specific
-        split-KV domain is never selected (``_families`` and ``_launch_plan``
-        pass the device's)."""
+        split-KV and one-split direct domains are never selected (``_families``
+        and ``_launch_plan`` pass the device's)."""
         query, block_tables, seq_lens, out = inputs[:4]
         if not (
             query.is_contiguous()
@@ -3918,6 +4080,10 @@ class _CakeTrtllmMlaBlackwellRunner(TunableRunner):
         )
         if batch_size * q_len > max_rows:
             return None
+        # ``out_aligned_32`` stays at its default: the decision does not read
+        # the output's address, and the offer table lists no unit of the
+        # one-split direct domain, the only one that needs a 32-byte aligned
+        # output (its binding rejects another one).
         try:
             domain = cake.select_domain(
                 dtype=dtype,
@@ -3974,6 +4140,7 @@ class _CakeTrtllmMlaBlackwellRunner(TunableRunner):
         _, q_len, num_heads, qk_dim = query.shape
         table_width = int(block_tables.shape[-1])
         splitkv_range = cake._SPLITKV_RANGE.get((arch, num_sms))
+        direct = cake._SPLITKV_DIRECT_FROM.get((arch, num_sms))
         sizes = (
             "families",
             arch,
@@ -3989,13 +4156,18 @@ class _CakeTrtllmMlaBlackwellRunner(TunableRunner):
             self.sinks is not None,
             self._bmm2_scale,
             # The families read max_seq_len only through its bucket (the offer
-            # table's units) and whether it reaches the device's split-KV range,
-            # which with the range decides whether the split-KV domain serves
+            # table's units), the split-KV row cap active at max_seq_len, and
+            # whether it reaches the device's one-split direct start, which
+            # decide whether the split-KV or the one-split direct domain serves
             # these sizes; the domain reads it otherwise only to reject the
             # generic tail, which launches nothing here either way.
             _round_to_seq_len_bucket(self._max_seq_len),
             splitkv_range,
-            None if splitkv_range is None else self._max_seq_len >= splitkv_range[0],
+            None
+            if splitkv_range is None
+            else cake._splitkv_max_rows(splitkv_range, self._max_seq_len),
+            direct,
+            None if direct is None else self._max_seq_len >= direct.max_seq_len,
         )
         memo = _cake_mla_table_memo()
         families = None
@@ -4392,7 +4564,7 @@ class _MlaStageOneWinnerRunner(TunableRunner):
                 inputs=self._inputs,
                 require_profiling_policy=True,
                 profiling_candidates=_ProfilingCandidates.from_runners(
-                    self._runners, self._inputs
+                    self._runners, self._inputs, race_default=tuner._in_v2_context
                 ),
                 validation_profile=profile,
             )
@@ -4527,14 +4699,15 @@ def _mla_cake_margin_tuning_config(
 # caller's) holds every argument and tensor size, dtype and device the two
 # stages' lookups and the Cake checks read. A value is ``(weak reference
 # to the tuner, tuner state, offer table, families, launch plan, FP8 decode
-# table, copy of the split-KV device ranges)``; ``families`` is ``None`` for a
-# decision to run the first stage's selection. The offer table and the Cake
-# module's ``_SPLITKV_RANGE`` decide the launched domain with the memo key (its
+# table, copy of the split-KV device ranges, copy of the one-split direct
+# starts)``; ``families`` is ``None`` for a decision to run the first stage's
+# selection. The offer table and the Cake module's ``_SPLITKV_RANGE`` and
+# ``_SPLITKV_DIRECT_FROM`` decide the launched domain with the memo key (its
 # device and max_seq_len), so an entry is reused only while the offer table is
-# the object and the ranges equal the values it was decided with (also after an
-# in-place change of a range). The weak reference keeps an entry from holding a
-# discarded tuner alive. See ``_mla_cake_stage_two``. Bounded like
-# ``_CAKE_MLA_TABLE_MEMO``.
+# the object and the ranges and starts equal the values it was decided with
+# (also after an in-place change of one). The weak reference keeps an entry
+# from holding a discarded tuner alive. See ``_mla_cake_stage_two``. Bounded
+# like ``_CAKE_MLA_TABLE_MEMO``.
 # The dispatcher memoizes whole decisions in ``_CAKE_MLA_AUTO_MEMO`` instead;
 # this memo serves callers of ``_mla_cake_stage_two`` without one.
 _CAKE_MLA_STAGE_TWO_MEMO: Dict[Any, Any] = {}
@@ -4881,7 +5054,8 @@ def _mla_cake_stage_two(
     when the call needs it). With a ``memo_key`` (the dispatcher's), a
     lookup-only decision is memoized per ``(memo_key, batch_ranges, first-stage
     selection)`` and reused while ``_mla_cake_memo_state``, the offer table
-    and the values of the split-KV device ranges are unchanged: a decision to
+    and the values of the split-KV device ranges and one-split direct starts
+    are unchanged: a decision to
     run Cake while its families stay loaded and available (else the call
     looks up again), a decision to run the first stage's selection only when
     no readiness check decided it (a Cake choice that does not launch for
@@ -4897,7 +5071,7 @@ def _mla_cake_stage_two(
     (and of one no second-stage bucket covers): ``None`` for running
     ``selected``, else ``(Cake tactic, families, launch plan, FP8 decode
     table)``; the dispatcher keys the decision on the split-KV device ranges
-    as this memo does.
+    and one-split direct starts as this memo does.
     """
     skip_ops = tuner._effective_skip_ops
     if skip_ops and (_MLA_DECODE_OP in skip_ops or _MLA_CAKE_MARGIN_OP in skip_ops):
@@ -4925,6 +5099,7 @@ def _mla_cake_stage_two(
             and entry[1] == state
             and entry[2] is _CAKE_MLA_AUTO_OFFERS
             and entry[6] == _cake_mla_module()._SPLITKV_RANGE
+            and entry[7] == _cake_mla_module()._SPLITKV_DIRECT_FROM
         ):
             families = entry[3]
             if families is None:
@@ -5030,6 +5205,7 @@ def _mla_cake_stage_two(
                 plan,
                 lut,
                 dict(_cake_mla_module()._SPLITKV_RANGE),
+                dict(_cake_mla_module()._SPLITKV_DIRECT_FROM),
             )
     return (cake, tactic) if cake_ok else selected
 
@@ -5037,7 +5213,8 @@ def _mla_cake_stage_two(
 # Whole ``backend="auto"`` decisions (both stages) of lookup-only calls of
 # listed batches, keyed by the dispatcher's ``memo_key``. A value is ``(weak
 # reference to the tuner, tuner state, offer table, decision, copy of the
-# split-KV device ranges)``, reused while the ranges equal the copy (as in
+# split-KV device ranges, copy of the one-split direct starts)``, reused while
+# the ranges and starts equal the copies (as in
 # ``_CAKE_MLA_STAGE_TWO_MEMO``); ``decision``
 # is ``(index of the first stage's runner in the call's runner names,
 # first-stage tactic, cake)``, ``cake`` as ``_mla_cake_stage_two`` reports it
@@ -5060,7 +5237,7 @@ def _mla_cake_stage_two(
 # KV tile count, the tuning config its KV tile count, for the CuTe DSL batch
 # cap, and its exact value only for the profiling initializers, which a
 # lookup does not run; the Cake domain reads whether it reaches the device's
-# split-KV range); and the stored-tactic
+# split-KV range and one-split direct start); and the stored-tactic
 # revalidation (``AutoTuner._tactic_still_valid``), which calls no validator
 # for TRTLLM-GEN, modular CuTe DSL or the incumbent, accepts only tactic -1 for
 # functional monolithic CuTe DSL, and for Cake reads the sizes, the contiguity
@@ -5071,8 +5248,9 @@ def _mla_cake_stage_two(
 # eligibility check requires (else the call runs the first stage's selection,
 # as that check makes it) and the families' readiness (else it selects).
 # The launch plan of a Cake decision reads ``max_seq_len`` only through the
-# key's field (its domain through the split-KV side, its split counts through
-# the KV tile count), so it is the plan of every ``max_seq_len`` of the key; a
+# key's field (its domain through the split-KV and one-split direct sides, its
+# split counts through the KV tile count), so it is the plan of every
+# ``max_seq_len`` of the key; a
 # reused decision builds the selected runner with the call's exact
 # ``max_seq_len``, which the kernels of the first stage (and a Cake decision
 # without a plan) read.
@@ -5081,25 +5259,33 @@ _CAKE_MLA_AUTO_MEMO: Dict[Any, Any] = {}
 
 def _mla_auto_memo_seq_len(
     max_seq_len: int, device_index: int
-) -> Tuple[int, int, Optional[bool]]:
+) -> Tuple[int, int, Optional[int], Optional[bool]]:
     """What a ``backend="auto"`` decision on the device of ``device_index``
     (one with Cake programs) reads of ``max_seq_len``, the field of the
     dispatcher's memo key that stands for it: its power-of-two bucket (the
     offer table and the TRTLLM-GEN, modular CuTe DSL and Cake cache keys), its
     128-token KV tile count (the monolithic CuTe DSL cache key and batch cap,
-    and the split counts of a resolved Cake launch) and whether it reaches the
-    device's split-KV range (the Cake domain; ``None`` for a device
-    ``_SPLITKV_RANGE`` does not list). The comparison is kept apart from the
-    bucket: a range need not start at a bucket edge. Calls whose
-    ``max_seq_len`` gives the same value select the same runner and tactic and
-    resolve the same Cake launch, so a caller that varies ``max_seq_len``
-    selects once per bucket, KV tile count and side of the range."""
+    and the split counts of a resolved Cake launch), the active split-KV row
+    cap at ``max_seq_len`` (the Cake domain; ``None`` for a device
+    ``_SPLITKV_RANGE`` does not list), and whether it reaches the device's
+    one-split direct start (the Cake domain of a request with sinks; ``None``
+    for a device ``_SPLITKV_DIRECT_FROM`` does not list). The lookups are kept
+    apart from the bucket: a range band or start need not be a bucket edge.
+    Calls whose ``max_seq_len`` gives the same value select the same runner
+    and tactic and resolve the same Cake launch, so a caller that varies
+    ``max_seq_len`` selects once per bucket, KV tile count, split-KV band, and
+    side of the direct start."""
     cake = _cake_mla_module()
-    splitkv_range = cake._SPLITKV_RANGE.get(cake._device_facts(device_index))
+    facts = cake._device_facts(device_index)
+    splitkv_range = cake._SPLITKV_RANGE.get(facts)
+    direct = cake._SPLITKV_DIRECT_FROM.get(facts)
     return (
         _round_to_seq_len_bucket(max_seq_len),
         (max_seq_len + 127) // 128,
-        None if splitkv_range is None else max_seq_len >= splitkv_range[0],
+        None
+        if splitkv_range is None
+        else cake._splitkv_max_rows(splitkv_range, max_seq_len),
+        None if direct is None else max_seq_len >= direct.max_seq_len,
     )
 
 
@@ -5116,7 +5302,8 @@ def _mla_cake_auto_memo_get(
 ) -> Optional[tuple]:
     """The memoized decision of this call, ``(first-stage runner index,
     first-stage tactic, cake)``, or ``None`` when the call selects: no entry,
-    another tuner, offer table, split-KV device ranges or ``state`` (the call's
+    another tuner, offer table, split-KV device ranges, one-split direct
+    starts or ``state`` (the call's
     ``_mla_cake_memo_state``, not ``None``), or a Cake decision whose families
     are not ready. A Cake decision for tensors that are not all contiguous, or
     for sinks that are not one contiguous FP32 value per head on the query's
@@ -5129,6 +5316,7 @@ def _mla_cake_auto_memo_get(
         or entry[2] is not _CAKE_MLA_AUTO_OFFERS
         or entry[1] != state
         or entry[4] != _cake_mla_module()._SPLITKV_RANGE
+        or entry[5] != _cake_mla_module()._SPLITKV_DIRECT_FROM
     ):
         return None
     decision = entry[3]
@@ -5183,6 +5371,7 @@ def _mla_cake_auto_memo_put(
         offers,
         (index, selected[1], cake),
         dict(_cake_mla_module()._SPLITKV_RANGE),
+        dict(_cake_mla_module()._SPLITKV_DIRECT_FROM),
     )
 
 
@@ -5888,6 +6077,10 @@ def _mla_with_kv_cache_impl(
         never selects it; under ``flashinfer.autotune(True)`` its dense
         Blackwell route can win a uniform-Q ``"auto"`` request (see Autotune
         below).
+        On SM107, ``"cake"`` with ``sparse_mla_top_k > 0`` runs the
+        experimental Cake DeepSeek-V3.2 sparse decode
+        (``flashinfer/experimental/cake_rubin_dsv32_sparse_mla_decode``):
+        128 heads, E4M3 or BF16 Q/KV, BF16 output, ``bmm2_scale=1``, no LSE.
         cuDNN sparse MLA requires SM100/SM103, H64, BF16 Q/KV, latent rank 512,
         QK dimension 512 or 576, contiguous aligned packed Q/KV, scalar scales,
         and ``bmm2_scale=1``. Sinks, PDL, skip-softmax, DCP, and TRTLLM counter
@@ -6158,7 +6351,8 @@ def _mla_with_kv_cache_impl(
     tensors and that its programs are loaded, and launches the programs it
     resolved for those sizes. A ``max_seq_len`` counts as the same argument
     while its power-of-two bucket, its 128-token KV tile count and whether it
-    reaches the device's split-KV range are the same (the decision reads
+    reaches the device's split-KV range and one-split direct start are the
+    same (the decision reads
     nothing else of it). A call with new arguments
     under the same tuner state (such as a ``max_seq_len`` of another bucket)
     selects, but reuses the last check of whether Cake joins.
@@ -6573,7 +6767,8 @@ def _mla_with_kv_cache_impl(
                             # ``_CAKE_MLA_AUTO_MEMO``. Of ``max_seq_len`` only
                             # what the decision reads, so a caller varying it
                             # selects once per bucket, KV tile count and side
-                            # of the split-KV range. The
+                            # of the split-KV range and of the one-split
+                            # direct start. The
                             # sign of ``bmm2_scale`` keeps -0.0 and 0.0 apart
                             # (the launch plan holds it).
                             cake_memo_key = (
@@ -7024,6 +7219,35 @@ def _mla_with_kv_cache_impl(
             enable_pdl,
         )
     elif resolved_backend == "cake":
+        if sparse_mla_top_k > 0 and get_compute_capability(query.device) == (10, 7):
+            # SM107 sparse MLA: the experimental Cake DeepSeek-V3.2 static
+            # sparse decode, before the families below (neither has an SM107
+            # sparse program).
+            return _cake_rubin_dsv32_sparse_mla_decode(
+                query=query,
+                kv_cache=kv_cache,
+                workspace_buffer=workspace_buffer,
+                kv_lora_rank=kv_lora_rank,
+                qk_rope_head_dim=qk_rope_head_dim,
+                block_tables=block_tables,
+                seq_lens=seq_lens,
+                max_seq_len=max_seq_len,
+                sparse_mla_top_k=sparse_mla_top_k,
+                out=out,
+                bmm1_scale=bmm1_scale,
+                bmm2_scale=bmm2_scale,
+                sinks=sinks,
+                skip_softmax_threshold_scale_factor=skip_softmax_threshold_scale_factor,
+                enable_pdl=enable_pdl,
+                uses_shared_paged_kv_idx=uses_shared_paged_kv_idx,
+                lse=lse,
+                return_lse=return_lse,
+                cum_seq_lens_q=cum_seq_lens_q,
+                sparse_mla_top_k_lens=sparse_mla_top_k_lens,
+                enable_dcp=enable_dcp,
+                use_fp16_softmax=use_fp16_softmax,
+                multi_ctas_kv_counter_buffer=multi_ctas_kv_counter_buffer,
+            )
         if not enable_dcp and _cake_trtllm_mla_blackwell_supports(
             query, qk_nope_head_dim, kv_lora_rank, qk_rope_head_dim, sparse_mla_top_k
         ):

@@ -168,9 +168,11 @@ serving collectives and does not provide concurrent tuning/serving support.
 ```text
 <root>/v2/<environment_hash>/
 ├── manifest.json                 # canonical environment, human-readable
-└── entries/
-    ├── <operation_hash>.json     # one atomic file per tuned operation
-    └── ...
+├── entries/
+│   ├── <operation_hash>.json     # one atomic file per tuned operation
+│   └── ...
+└── locks/
+    └── <operation_hash>.lock     # writers of that entry take turns (§2.4)
 ```
 
 - `<root>` defaults to `FLASHINFER_CACHE_DIR/autotune`, overridable with
@@ -194,7 +196,10 @@ non-default `MeasurementPolicy` fields. v1 compares those fields at load time an
 mismatched file wholesale; v2 *hashes* them into the directory name instead.
 
 That difference matters more than it looks. Under v1, a changed environment means the file is
-unusable and `save_configs` refuses to write back to it — the user must pick a new path.
+unusable and `save_configs` refuses to write back to it — the user must pick a new path. The
+exception is an upgrade (same GPU, software versions only newer): the file can never be served
+again, so `save_configs` replaces it rather than leaving a fixed cache path to re-tune on every
+start.
 Under v2 a changed environment is simply a different directory: nothing to invalidate manually,
 old generations stay on disk, and downgrading finds its own entries intact. Invalidation is
 therefore structural, not procedural.
@@ -202,7 +207,9 @@ therefore structural, not procedural.
 **Autotune caches do not persist across FlashInfer versions**, and never have —
 `flashinfer_version` is in v1's metadata and in v2's manifest, so a patch bump alone retires
 every entry. This is intentional: paying the tuning cost once after an upgrade is cheaper than
-maintaining a migration path for data that is, by construction, an optimization.
+maintaining a migration path for data that is, by construction, an optimization. To make that
+cost visible, attaching a store that has no entries while other environment directories under
+the same root do logs one warning naming the fields that differ.
 
 ### 2.4 Concurrency and crash safety
 
@@ -210,12 +217,19 @@ maintaining a migration path for data that is, by construction, an optimization.
   tempfile + `os.replace` in the same directory (same-filesystem rename, atomic). There is no
   read/merge/write cycle and no exit-time save, so a crashed or killed tuning run keeps every
   winner it had already measured.
-- **No locks.** Concurrent writers do redundant work and the last valid write wins. Atomic
-  publication protects individual files, not agreement on cache hits. It is a deliberate
-  divergence from FlashInfer's JIT kernel cache, which takes a cross-process
+- **No locks around tuning.** Concurrent writers do redundant work and the last valid write
+  wins. Atomic publication protects individual files, not agreement on cache hits. It is a
+  deliberate divergence from FlashInfer's JIT kernel cache, which takes a cross-process
   `FileLock` for single-flight: that is correct there and wrong here. Compiling the same kernel
   twice wastes minutes of CPU, whereas ranks tune *inside collectives*, so a cross-rank lock
   would either serialize warmup or deadlock it. Redundant measurement is the cheaper failure.
+  Writers of one entry still take turns: publish's replace and a conditional discard's check
+  and removal hold that entry's `flock` (`locks/<operation_hash>.lock`) for the file operation
+  only, never while tuning or inside a collective, so the discard decides on the record it
+  removes. Readers never lock. A writer that cannot lock (no `fcntl`, a filesystem without
+  `flock`, or a holder stuck for 10 s) proceeds unlocked, and `flock` that works only within
+  one node does not order writers on different hosts; there, a publish can land between a
+  discard's check and its removal.
 - **Invalid is a miss, never an error.** A missing file, malformed JSON, or an embedded-key
   mismatch logs a warning and returns "not found". A corrupt entry costs one retune, not a dead
   server, and cannot take the other entries with it.
@@ -406,9 +420,13 @@ Persistence and orchestration stay separate responsibilities.
 - **Cache agreement**: each profile reduces its hit flag and a digest of the
   cached runner/tactic. Only an all-hit group with matching selections skips
   profiling; any miss or disagreement makes all ranks discard that profile's
-  winner/shortlist and re-profile. Malformed persisted selections remain cache
-  misses. Warm tuning still performs startup gates; serving with tuning disabled
-  adds no collective. Distributed tuning must run outside CUDA Graph capture.
+  winner/shortlist and re-profile. A persisted winner whose tactic the rank's
+  tactics blocklist lists stays on disk for processes without that
+  blocklist. The store decides on the file, not on its lookup memos, under
+  the entry's writer lock, so no publish lands between the check and the
+  removal. Malformed persisted selections remain cache misses. Warm tuning
+  still performs startup gates; serving with tuning disabled adds no
+  collective. Distributed tuning must run outside CUDA Graph capture.
 - **Timer fallback**: CUPTI availability and initialization are checked across the tuning
   group before candidate warmup or graph capture. If tracing fails on any rank, all ranks
   fall back to CUDA events. Candidate exceptions still disqualify the tactic rather than

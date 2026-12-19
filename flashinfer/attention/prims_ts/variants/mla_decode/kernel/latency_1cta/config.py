@@ -224,7 +224,6 @@ class MlaConfig(Nvfp4KVConfig):
     extra_kv_cache_format: str = "native"
     sparse_reuse_kv: bool = False
     paired_sparse_correction: bool = False
-    defer_sparse_max_update: bool = False
     cache_uniform_sparse_quads: bool = False
     fuse_sparse_epilogue: bool = False
     fuse_sparse_cluster_epilogue: bool = False
@@ -234,9 +233,11 @@ class MlaConfig(Nvfp4KVConfig):
     coalesce_keeps_output: bool = False
     # Programmatic dependent launch for the attention kernel itself: it waits
     # for the preceding grid before any input read and releases dependents.
+    # The kernel sets it from its ``enable_pdl``.
     use_pdl: bool = False
-    # Grids of at most this many CTAs release PDL dependents right after the
-    # entry wait instead of at exit (0: never). Dependents always wait for the
+    # Grids of at most this many CTAs release PDL dependents right after their
+    # PDL wait (at entry, or after the prologue below) instead of at exit
+    # (0: never). Dependents always wait for the
     # whole grid; an early release only moves their launch and prologue onto
     # SMs this grid leaves idle, which crowds them once the grid is large.
     pdl_entry_trigger_max_ctas: int = 0
@@ -247,11 +248,10 @@ class MlaConfig(Nvfp4KVConfig):
     # preceding grid. It still waits before allocating TMEM, which a
     # co-resident predecessor that releases its dependents early may yet
     # need. Other grids keep the entry wait
-    # (ThroughputLatencyMlaDecodeTs.waits_after_prologue). Like use_pdl, it is
-    # set on the kernel object by callers that launch it directly with PDL,
+    # (ThroughputLatencyMlaDecodeTs.waits_after_prologue). Like enable_pdl, it
+    # is set on the kernel object by callers that launch it directly with PDL,
     # such as TensorRT-LLM's DeepSeek-V4.1 CSA2 decode. No FlashInfer entry
-    # point enables it: the sparse MLA wrapper launches without PDL, and the
-    # DeepSeek-V4.1 backend binds a KV producer, which keeps the entry wait.
+    # point sets it, so their PDL launches keep the entry wait.
     pdl_wait_after_prologue: bool = False
     sparse_valid_prefix: bool = False
     sparse_direct_capacities: tuple[int, int] = (0, 0)
@@ -927,8 +927,6 @@ def configure_sparse_mla(
         raise ValueError("uniform coordinate caching requires a qualified reuse layout")
     if profile.balanced_registers and (keep or cfg.tile_size_q not in (8, 16)):
         raise ValueError("balanced registers require Swap-AB M8/M16")
-    if profile.defer_max_update and cfg.is_fp8_qkv():
-        raise ValueError("deferred maxima require native BF16 probabilities")
     if profile.paired_correction and not keep:
         raise ValueError("paired correction requires Keep-AB")
     if profile.page_pipeline_stages and (profile.page_pipeline_stages < 1 or not keep):
@@ -947,13 +945,6 @@ def configure_sparse_mla(
         raise ValueError("fused output requires one logical query per virtual request")
     if direct_inputs and (not finalize_output or cfg.qkv_dtype not in ("bf16", "e4m3")):
         raise ValueError("separate sparse indices require native BF16/FP8 final output")
-    if profile.defer_max_update and cfg.softmax_rescale_threshold_log2 > 0.0:
-        # The sparse fixed-bound deferral takes precedence in update_softmax;
-        # a threshold would then only change the FP8 P scale.
-        raise ValueError(
-            "softmax_rescale_threshold_log2 is not supported with deferred "
-            "sparse max updates"
-        )
     cfg = dataclass_replace(
         cfg,
         num_insts_kv=1 if keep or single else 2,
@@ -962,7 +953,6 @@ def configure_sparse_mla(
         sparse_reuse_kv=reuse,
         cache_uniform_sparse_quads=uniform,
         paired_sparse_correction=profile.paired_correction,
-        defer_sparse_max_update=profile.defer_max_update,
         sparse_direct=direct_inputs,
         sparse_valid_prefix=assume_valid_prefix,
         sparse_direct_capacities=source_capacities if direct_inputs else (0, 0),

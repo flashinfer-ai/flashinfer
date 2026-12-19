@@ -14,13 +14,15 @@ See the License for the specific language governing permissions and
 limitations under the License.
 """
 
+from functools import partial
+
 import pytest
 import torch
+
 from tests.jit.test_helpers.jit_utils import (
     gen_decode_attention_modules,
     gen_prefill_attention_modules,
 )
-from functools import partial
 import flashinfer
 from flashinfer.utils import has_flashinfer_jit_cache
 

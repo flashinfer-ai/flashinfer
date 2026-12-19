@@ -90,6 +90,7 @@ def _sweep_sm100_mega_moe(
             type(n) is int and n > 0
             for n in (warmup_iters, timed_iters, calls_per_sample)
         )
+        and (cfg.shared_expert is None or symm_buffer._shared_weights is not None)
     )
     hardware = device_identity()
     spec = dataclasses.asdict(cfg)
@@ -218,6 +219,12 @@ def _sweep_sm100_mega_moe(
                 getattr(trial, name).view(torch.uint8).copy_(
                     getattr(symm_buffer, name).view(torch.uint8)
                 )
+            if cfg.shared_expert is not None:
+                trial.bind_shared_weights(symm_buffer._shared_weights)
+                for name in ("shared_x", "shared_x_sf", "shared_x_sf_linear"):
+                    getattr(trial, name).view(torch.uint8).copy_(
+                        getattr(symm_buffer, name).view(torch.uint8)
+                    )
             for name in (
                 "fc1_alpha",
                 "fc2_alpha",

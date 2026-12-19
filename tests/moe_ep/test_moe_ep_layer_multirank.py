@@ -1,7 +1,7 @@
 """Phase 2 / C3 — multi-rank roundtrip on 4+ GPUs via MoEEpLayer + Identity kernel.
 
 Launched via torchrun:
-    torchrun --nproc_per_node=4 -m pytest tests/moe_ep/test_moe_ep_layer_multirank.py -v -m "nvep and gpu_4" --backend=nccl_ep      # or nixl_ep
+    torchrun --nproc_per_node=4 -m pytest tests/moe_ep/test_moe_ep_layer_multirank.py -v -m "nvep and gpu_resources" --backend=nccl_ep      # or nixl_ep
 
 The identity inner compute makes ``dispatch → identity → combine`` a
 roundtrip of the per-rank ``hidden_states`` weighted by ``sum(topk_weights)``.
@@ -15,6 +15,10 @@ import os
 from datetime import timedelta
 
 import pytest
+
+from tests.comm.test_helpers.distributed import new_rank_tcp_store
+
+pytestmark = pytest.mark.usefixtures("require_split_backend")
 
 # First-use JIT compile of reference kernels (e.g. fused_moe_trtllm_sm100)
 # can exceed torch's 10-min default watchdog while other ranks wait in a
@@ -34,7 +38,7 @@ def pytest_generate_tests(metafunc):
 
 
 @pytest.mark.nvep
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 def test_moe_ep_roundtrip_ll_bf16_h4096(comm_backend):
     """MoEEpLayer + IdentityConfig roundtrips hidden_states on 4+ GPUs.
 
@@ -95,17 +99,7 @@ def test_moe_ep_roundtrip_ll_bf16_h4096(comm_backend):
         torch.randn(num_tokens, topk, device="cuda", generator=g), dim=-1
     )
 
-    if comm_backend == "nixl_ep":
-        master_addr = os.environ.get("MASTER_ADDR", "127.0.0.1")
-        master_port = int(os.environ.get("MASTER_PORT", "29500"))
-        tcp_store = dist.TCPStore(
-            host_name=master_addr,
-            port=master_port + 1,
-            world_size=world_size,
-            is_master=(rank == 0),
-        )
-    else:
-        tcp_store = None
+    tcp_store = new_rank_tcp_store() if comm_backend == "nixl_ep" else None
 
     comm = NvepConfig() if comm_backend == "nixl_ep" else NCCLEPConfig()
     layer = MoEEpLayer(

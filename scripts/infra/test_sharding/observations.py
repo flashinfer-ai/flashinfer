@@ -179,16 +179,30 @@ def refresh_estimates(
     book = EstimateBook.from_files(duration_file, overhead_file)
     existing = {(row.profile, row.nodeid): row for row in book.durations}
     eligible: dict[tuple[str, str], list[ObservedCase]] = defaultdict(list)
+    skipped: dict[tuple[str, str], list[ObservedCase]] = defaultdict(list)
     for observation in observations:
-        if not observation.synthetic and observation.outcome in {"passed", "failed"}:
-            eligible[(observation.profile, observation.nodeid)].append(observation)
+        if observation.synthetic:
+            continue
+        key = (observation.profile, observation.nodeid)
+        if observation.outcome in {"passed", "failed"}:
+            eligible[key].append(observation)
+        elif observation.outcome == "skipped":
+            skipped[key].append(observation)
+    # A case that skips on a profile still costs its measured time: setup, any
+    # work before a late pytest.skip(), or a whole xfail run. Without a row the
+    # planner charges it the default per-case estimate. Use skipped samples
+    # only when the window has no passed or failed sample for the node, so a
+    # case that sometimes runs keeps the estimate of its real runs.
+    for duration_key, skipped_samples in skipped.items():
+        if duration_key not in eligible:
+            eligible[duration_key] = skipped_samples
     updated = dict(existing)
     for duration_key, duration_samples in eligible.items():
         old_duration = existing.get(duration_key)
         passing = [
             sample.adjusted_seconds
             for sample in duration_samples
-            if sample.outcome == "passed"
+            if sample.outcome in {"passed", "skipped"}
         ]
         failing = [
             sample.adjusted_seconds
@@ -197,6 +211,8 @@ def refresh_estimates(
         ]
         candidates: list[float] = []
         if passing:
+            # Skipped samples follow the passing rule: an existing estimate,
+            # perhaps from earlier real runs, decreases by at most 10%.
             passing_candidate = 1.2 * nearest_rank_p90(passing)
             candidates.append(
                 max(0.9 * old_duration.estimated_seconds, passing_candidate)

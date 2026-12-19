@@ -29,6 +29,8 @@ would return quietly wrong numbers, so the negative cases below matter more
 than the positive one and are tested first-class rather than as an afterthought.
 """
 
+import math
+
 import pytest
 import torch
 
@@ -304,6 +306,104 @@ def test_auto_declines_outside_cutlass_head_dims(d_qk, d_vo):
         f"auto upgraded to cutlass at d_qk={d_qk}/d_vo={d_vo}, which "
         f"get_fmha_module does not serve"
     )
+
+
+@pytest.mark.parametrize("d", [64, 512])
+def test_auto_takes_cudnn_for_wide_head_dims(d):
+    """D64 / D512 ride cuDNN on SM10x (and D512 on SM120)."""
+    if not torch.cuda.is_available():
+        pytest.skip("needs a GPU")
+    dev = torch.device("cuda")
+    eligible = _cudnn_supports_direct_seqlens(DTYPE) and (
+        is_sm100a_supported(dev)
+        or (d == 512 and torch.cuda.get_device_capability() == (12, 0))
+    )
+    if not eligible:
+        pytest.skip("needs SM10x (D512: or SM120)")
+    assert _plan_only("auto", 4, 1024, 1024, 16, 2, d, d) == "cudnn"
+
+
+def _varlen_reference(q, k, v, lens, causal, window_left, sinks):
+    """fp32 output and base-2 LSE per token from the definitions (self-attention, bottom-right)."""
+    h_qo, h_kv, d = q.shape[1], k.shape[1], q.shape[2]
+    group = h_qo // h_kv
+    outs, lses = [], []
+    start = 0
+    for n in lens.tolist():
+        qs = q[start : start + n].float().transpose(0, 1)
+        ks = k[start : start + n].float().repeat_interleave(group, 1).transpose(0, 1)
+        vs = v[start : start + n].float().repeat_interleave(group, 1).transpose(0, 1)
+        sc = qs @ ks.transpose(1, 2) / d**0.5
+        pos = torch.arange(n, device=q.device)
+        rel = pos.view(1, -1) - pos.view(-1, 1)
+        mask = torch.ones(n, n, dtype=torch.bool, device=q.device)
+        if causal:
+            mask &= rel <= 0
+        if window_left >= 0:
+            mask &= rel >= -window_left
+        sc = sc.masked_fill(~mask, float("-inf"))
+        if sinks is not None:
+            # The sink logit joins the softmax denominator, and so the LSE.
+            sc = torch.cat([sc, sinks.float().view(-1, 1, 1).expand(-1, n, 1)], -1)
+        lse = torch.logsumexp(sc, -1)
+        pr = torch.softmax(sc, -1)[..., :n]
+        outs.append((pr @ vs).transpose(0, 1))
+        lses.append((lse / math.log(2)).transpose(0, 1))
+        start += n
+    return torch.cat(outs), torch.cat(lses)
+
+
+@pytest.mark.parametrize("d", [64, 512])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("h_qo,h_kv", [(16, 2), (8, 8)])
+@pytest.mark.parametrize("mask", ["causal", "noncausal", "window", "sinks"])
+def test_auto_wide_head_dims_match_reference(d, dtype, h_qo, h_kv, mask):
+    """Numerical qualification of the D64 / D512 routes: auto must pick cuDNN and run() must match an fp32
+    reference in output and base-2 LSE over random lengths, for every admitted dtype and mask."""
+    if not torch.cuda.is_available():
+        pytest.skip("needs a GPU")
+    dev = torch.device("cuda")
+    eligible = _cudnn_supports_direct_seqlens(dtype) and (
+        is_sm100a_supported(dev)
+        or (d == 512 and torch.cuda.get_device_capability() == (12, 0))
+    )
+    if not eligible:
+        pytest.skip("needs SM10x (D512: or SM120)")
+    g = torch.Generator().manual_seed(d + h_kv)
+    lens = torch.randint(33, 257, (3,), generator=g)
+    indptr = torch.zeros(4, dtype=torch.int32)
+    indptr[1:] = torch.cumsum(lens, 0)
+    total = int(indptr[-1])
+    torch.manual_seed(d + h_kv)
+    q = torch.randn(total, h_qo, d, dtype=dtype, device=dev)
+    k = torch.randn(total, h_kv, d, dtype=dtype, device=dev)
+    v = torch.randn(total, h_kv, d, dtype=dtype, device=dev)
+    causal = mask != "noncausal"
+    window_left = 48 if mask == "window" else -1
+    sinks = torch.randn(h_qo, device=dev) if mask == "sinks" else None
+    wrapper = _new_wrapper("auto")
+    if sinks is not None:
+        wrapper._sinks = sinks
+    indptr = indptr.to(dev)
+    wrapper.plan(
+        indptr,
+        indptr,
+        h_qo,
+        h_kv,
+        d,
+        head_dim_vo=d,
+        causal=causal,
+        window_left=window_left,
+        q_data_type=dtype,
+        kv_data_type=dtype,
+    )
+    assert wrapper._backend == "cudnn"
+    out, lse = wrapper.run(q, k, v, return_lse=True)
+    exp_out, exp_lse = _varlen_reference(q, k, v, lens, causal, window_left, sinks)
+    rel = ((out.float() - exp_out).abs().max() / exp_out.abs().max()).item()
+    assert rel < 2e-2, f"output rel_max={rel:.3e}"
+    lse_diff = (lse.float() - exp_lse).abs().max().item()
+    assert lse_diff < 2e-2, f"base-2 LSE max_abs={lse_diff:.3e}"
 
 
 @requires_cutlass_arch
