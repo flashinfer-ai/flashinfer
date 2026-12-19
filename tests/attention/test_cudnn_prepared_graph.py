@@ -579,7 +579,8 @@ def test_paged_explicit_lengths_cudnn924_retained_capture(dtype, backend, return
     ):
         pytest.skip("requires B200, cuDNN 9.24+, FE 1.32+ and its DSL runtime")
     torch.manual_seed(171)
-    batch, capacity, max_kv, hq, hk, dim, page = 2, 128, 4096, 32, 8, 128, 16
+    # A group of eight keeps auto eligible for short queries in both plans.
+    batch, capacity, max_kv, hq, hk, dim, page = 2, 128, 4096, 32, 4, 128, 16
     pages = max_kv // page
     # T3HD Q storage must not be confused with the contiguous output stride.
     q_storage = torch.randn(batch * capacity, 3, hq, dim, device="cuda", dtype=dtype)
