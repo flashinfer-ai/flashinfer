@@ -921,7 +921,6 @@ class SymmDeviceMemory:
         self.group_size = group_size
         self.group_rank = group_rank
         self.buf_size = buf_size
-        self.signal_pad_offset = 0
         self.allocation_size = 0
         self.comm_backend = comm_backend_for_handle_transfer or MPIBackend()
         self._enable_multicast = enable_multicast
@@ -938,8 +937,7 @@ class SymmDeviceMemory:
         ] = []  # std::vector<CUmemGenericAllocationHandle> mUcHandles
         self._mapped = False
 
-        # Signal pad constants
-        self.SIGNAL_PAD_ALIGNMENT = 16
+        # Signal pad constant
         self.SIGNAL_PAD_SIZE = SIGNAL_PAD_SIZE
 
         # Check if device supports multicasting
@@ -948,8 +946,10 @@ class SymmDeviceMemory:
                 "[SymmDeviceMemory] Device does not support multicasting."
             )
 
-        # Calculate signal pad offset with alignment (matching C++ exactly)
-        self.signal_pad_offset = round_up(buf_size, self.SIGNAL_PAD_ALIGNMENT)
+        self._exchanger: Optional[HandleExchanger] = None
+        self._create_and_map_handles(self.comm_backend)
+        # Lamport initialization covers all usable bytes, including allocation padding.
+        self.signal_pad_offset = self.allocation_size - self.SIGNAL_PAD_SIZE
 
         logging.info(
             f"[SymmDeviceMemory] Rank: {group_rank}, Group size: {group_size}, "
@@ -957,21 +957,16 @@ class SymmDeviceMemory:
             f"Signal pad offset: {self.signal_pad_offset}"
         )
 
-        self._exchanger: Optional[HandleExchanger] = None
-        self._create_and_map_handles(self.comm_backend)
-
         if allocate_signal_pads:
-            # Initialize signal pads
-            self.signal_pads = [0] * self.group_size
-            for i in range(self.group_size):
-                self.signal_pads[i] = self.uc_ptrs[i] + self.signal_pad_offset
-                if i == self.group_rank:
-                    checkCudaErrors(
-                        cuda.cuMemsetD8(self.signal_pads[i], 0, self.SIGNAL_PAD_SIZE)
-                    )
-
+            self.signal_pads = [ptr + self.signal_pad_offset for ptr in self.uc_ptrs]
+            self._zero_local_signal_pad()
             self.signal_pads_dev = alloc_and_copy_to_cuda(self.signal_pads)
         self.uc_ptrs_dev = alloc_and_copy_to_cuda(self.uc_ptrs)
+
+    def _zero_local_signal_pad(self) -> None:
+        checkCudaErrors(
+            cuda.cuMemsetD8(self.signal_pads[self.group_rank], 0, self.SIGNAL_PAD_SIZE)
+        )
 
     def __del__(self):
         """Destructor - cleanup allocated memory"""
@@ -1093,34 +1088,40 @@ class SymmDeviceMemory:
         """Create physical backing and map it at the reserved addresses."""
         self._verify_cuda_context()
 
-        # Allocate and exchange the unicast buffers; this settles the handle
-        # type, which the multicast object then shares.
-        mc_props: Dict[Any, Any] = {}
+        if not self._mapped:
+            # Allocate and exchange the unicast buffers; this settles the handle
+            # type, which the multicast object then shares.
+            mc_props: Dict[Any, Any] = {}
 
-        def make_prop(handle_type):
-            allocation_prop, mc_props[handle_type] = self._get_allocation_prop(
-                self.buf_size, handle_type
+            def make_prop(handle_type):
+                allocation_prop, mc_props[handle_type] = self._get_allocation_prop(
+                    self.buf_size, handle_type
+                )
+                return allocation_prop, self.allocation_size
+
+            self.uc_handles, handle_type = allocate_mnnvl_handles(
+                comm, self.device_idx, make_prop
             )
-            return allocation_prop, self.allocation_size
+            self._exchanger = HandleExchanger(
+                comm=comm,
+                rank=self.group_rank,
+                size=self.group_size,
+                handle_type=handle_type,
+            )
+            mc_prop = mc_props[handle_type]
+            self._map_unicast_buffers()
 
-        self.uc_handles, handle_type = allocate_mnnvl_handles(
-            comm, self.device_idx, make_prop
-        )
-        self._exchanger = HandleExchanger(
-            comm=comm,
-            rank=self.group_rank,
-            size=self.group_size,
-            handle_type=handle_type,
-        )
-        mc_prop = mc_props[handle_type]
-        self._map_unicast_buffers()
+            # Setup multicast object, exchange handles, map and bind memory
+            if self._enable_multicast:
+                self._setup_multicast(mc_prop)
 
-        # Setup multicast object, exchange handles, map and bind memory
-        if self._enable_multicast:
-            self._setup_multicast(mc_prop)
+            self.comm_backend = comm
+            self._mapped = True
 
+        # On restore the virtual addresses survive, but the backing is new.
+        if self.signal_pads:
+            self._zero_local_signal_pad()
         self.comm_backend = comm
-        self._mapped = True
 
     def _unmap_and_release_handles(self) -> None:
         """Unmap and release physical backing while retaining reserved addresses."""
@@ -1183,27 +1184,47 @@ class SymmDeviceMemory:
             )
         )
 
-        self.allocation_size = round_up(
-            buf_size + self.SIGNAL_PAD_SIZE, alloc_granularity
-        )
+        # On restore the VAs, rank pitch, and signal-pad offsets are already reserved:
+        # keep allocation_size frozen and verify the restored granularities are compatible.
+        restoring = bool(self.uc_ptrs)
+        if restoring:
+            if self.allocation_size % alloc_granularity != 0:
+                raise RuntimeError(
+                    f"[SymmDeviceMemory] Restored allocation granularity {alloc_granularity} "
+                    f"is incompatible with reserved allocation size {self.allocation_size}."
+                )
+            alloc_size = self.allocation_size
+        else:
+            alloc_size = round_up(buf_size + self.SIGNAL_PAD_SIZE, alloc_granularity)
 
-        self._mc_granularity = alloc_granularity
+        mc_granularity = alloc_granularity
         mc_prop = None
         if self._enable_multicast:
             # Set up multicast properties
             mc_prop = cuda.CUmulticastObjectProp()
             mc_prop.numDevices = self.group_size
-            mc_prop.size = self.allocation_size
+            mc_prop.size = alloc_size
             mc_prop.handleTypes = handle_type
 
             # Get multicast granularity and adjust allocation size
-            self._mc_granularity = checkCudaErrors(
+            mc_granularity = checkCudaErrors(
                 cuda.cuMulticastGetGranularity(
                     mc_prop,
                     cuda.CUmulticastGranularity_flags.CU_MULTICAST_GRANULARITY_RECOMMENDED,
                 )
             )
-            self.allocation_size = round_up(self.allocation_size, self._mc_granularity)
+            if restoring:
+                if alloc_size % mc_granularity != 0:
+                    raise RuntimeError(
+                        f"[SymmDeviceMemory] Restored multicast granularity {mc_granularity} "
+                        f"is incompatible with reserved allocation size {alloc_size}."
+                    )
+            else:
+                alloc_size = round_up(alloc_size, mc_granularity)
+            mc_prop.size = alloc_size
+
+        self.allocation_size = alloc_size
+        self._mc_granularity = mc_granularity
 
         return allocation_prop, mc_prop
 
