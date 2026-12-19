@@ -948,8 +948,7 @@ def _compute_cute_dsl_sm100(
             "a, b, and b_descale must be on the same CUDA device; got "
             f"{a.device}, {b.device}, and {b_descale.device}."
         )
-    if not a.is_contiguous() or not b.is_contiguous():
-        raise ValueError("SM100 cute-dsl requires contiguous a and b tensors.")
+    _check_bf16_fp4_dense_layout("cute-dsl", a=a, b=b)
     if a.dtype != torch.bfloat16:
         raise TypeError(
             f"SM100 cute-dsl currently requires a bfloat16 activation; got {a.dtype}."
@@ -979,11 +978,11 @@ def _compute_cute_dsl_sm100(
             raise ValueError(f"out shape {tuple(out.shape)} != expected {(m, n)}")
         if out.dtype != out_dtype:
             raise TypeError(f"out dtype {out.dtype} != requested out_dtype {out_dtype}")
-        if out.device != a.device or not out.is_contiguous():
+        if out.device != a.device:
             raise ValueError(
-                "out must be contiguous and on the same device as a; got "
-                f"device={out.device}, contiguous={out.is_contiguous()}."
+                f"out must be on the same device as a; got device={out.device}."
             )
+        _check_bf16_fp4_dense_layout("cute-dsl", out=out)
 
     alpha_for_launch = _prepare_bf16_fp4_alpha(alpha, a.device)
     tuner = AutoTuner.get()

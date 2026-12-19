@@ -73,7 +73,11 @@ def _check_mm_bf16_fp4_problem_size(
 def _check_bf16_fp4_dense_layout(
     backend: str, **tensors: Optional[torch.Tensor]
 ) -> None:
-    """The cudnn and cute-dsl kernels read their inputs and write ``out`` as packed row-major."""
+    """Raise ValueError unless each tensor passed here is contiguous.
+
+    The cudnn, cute-dsl and blackwell kernels read these tensors (and write
+    ``out``) as packed row-major.
+    """
     for name, t in tensors.items():
         if t is not None and not t.is_contiguous():
             raise ValueError(
