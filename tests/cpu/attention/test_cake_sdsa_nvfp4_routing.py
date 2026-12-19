@@ -23,7 +23,11 @@ import flashinfer.cake_sdsa_nvfp4 as cake
 MTP0, SMALL, LARGE, PREFILL = cake.MTP0, cake.SMALL, cake.LARGE, cake.PREFILL
 TRTLLM_GEN = cake.TRTLLM_GEN
 # The kernels each target's module has.
-TARGET_KERNELS = {"sm100": {MTP0, SMALL, LARGE}, "sm103": {MTP0, LARGE, PREFILL}}
+TARGET_KERNELS = {
+    "sm90": {SMALL, LARGE, PREFILL},
+    "sm100": {MTP0, SMALL, LARGE},
+    "sm103": {MTP0, LARGE, PREFILL},
+}
 
 
 def test_routing_tables():
@@ -35,7 +39,9 @@ def test_routing_tables():
             starts = [start for start, _ in tiers]
             assert starts[0] == 1 and starts == sorted(set(starts))
             for _, choice in tiers:
-                assert choice == TRTLLM_GEN or choice in TARGET_KERNELS[target]
+                # Hopper has no trtllm-gen.
+                fallback = () if target == "sm90" else (TRTLLM_GEN,)
+                assert choice in fallback or choice in TARGET_KERNELS[target]
 
 
 @pytest.mark.parametrize(
@@ -52,7 +58,20 @@ def test_routing_tables():
         # its rows per request: 2 rows stay on mtp0, 3 reach large.
         ("sm103", 2, 512, MTP0),
         ("sm103", 3, 27, LARGE),
+        # Hopper: 16 requests of 1 row on large, 17 on small; 3 rows per
+        # request take the 4-row table.
+        ("sm90", 1, 16, LARGE),
+        ("sm90", 1, 17, SMALL),
+        ("sm90", 3, 32, LARGE),
+        ("sm90", 9, 1, PREFILL),
     ],
 )
 def test_select_kernel_boundaries(target, rows, batch, expected):
     assert cake.select_kernel(target, rows, batch) == expected
+
+
+def test_sm90_large_cache_on_small():
+    """Caches of more pages than the sm90 large kernel indexes run on small."""
+    limit = cake.SM90_LARGE_MAX_PAGES
+    assert cake.select_kernel("sm90", 1, 12, pages=limit) == LARGE
+    assert cake.select_kernel("sm90", 1, 12, pages=limit + 1) == SMALL

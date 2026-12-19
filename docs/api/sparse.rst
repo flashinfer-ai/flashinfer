@@ -98,15 +98,20 @@ SDSA Core Attention
 -------------------
 
 Attend each query row to its selected keys in an NVFP4 KV cache, computing in
-FP8, on Cake kernels tuned for nemotron-shortcut on SM100 and SM103 (CUDA 13.4
-or newer); other calls convert the selected keys to FP8 once per request, then
-run trtllm-gen token-sparse attention.
+FP8, on Cake kernels tuned for nemotron-shortcut on SM90, SM100 and SM103 (CUDA
+13.4 or newer on SM100 and SM103); other calls convert the selected keys to FP8
+once per request, then run trtllm-gen token-sparse attention (on SM90, calls
+of fewer heads or keys run on its kernels, padded).
+
+On SM90, ``core_attention_fp8`` reads an FP8 E4M3 KV cache directly for
+decode and prefill.
 
 .. currentmodule:: flashinfer.sdsa
 
 .. autosummary::
     :toctree: ../generated
 
+    core_attention_fp8
     core_attention_nvfp4
 
 
