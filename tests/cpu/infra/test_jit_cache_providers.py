@@ -457,6 +457,40 @@ test "${{PIP_BUILD_CONSTRAINT}}" = /tmp/original-build-constraint
     assert trap_marker.is_file()
 
 
+@pytest.mark.cpu_only
+def test_jit_cache_build_setup_constrains_provider_runtime_stack(tmp_path):
+    repo_root = Path(__file__).resolve().parents[3]
+    common_script = repo_root / "scripts" / "infra" / "jit_cache_build_common.sh"
+    fake_python = tmp_path / "python"
+    # Answer the torch probes; run the build_utils query for real.
+    fake_python.write_text(
+        "#!/bin/bash\n"
+        'if [ "${1:-}" = "-c" ]; then\n'
+        '  case "$2" in *build_utils*) exec "' + sys.executable + '" "$@";; esac\n'
+        "  printf '%s\\n' 'torch==2.9.0+cu130'\n"
+        "fi\n"
+    )
+    fake_python.chmod(0o755)
+    saved = tmp_path / "constraints.txt"
+    script = f"""
+set -euo pipefail
+source "{common_script}"
+setup_jit_cache_python_build "{fake_python}" 13.0 cu130
+cp "${{PIP_CONSTRAINT}}" "{saved}"
+cleanup_jit_cache_python_build
+"""
+
+    subprocess.run(["bash", "-c", script], check=True, capture_output=True)
+
+    stack = json.loads((repo_root / "ci" / "cuda-versions.json").read_text())[
+        "provider_runtime_stack"
+    ]
+    assert saved.read_text().splitlines() == [
+        "torch==2.9.0+cu130",
+        *(f"{package}=={version}" for package, version in stack.items()),
+    ]
+
+
 def _sccache_free_env():
     """Return os.environ without the sccache state of an enclosing CI lane.
 
@@ -1558,13 +1592,27 @@ def test_aot_script_overlaps_providers_in_private_package_copies():
     assert "AOT_PROVIDER_CONCURRENCY > MAX_JOBS" in text
 
 
+def _stack_string(stack, libs=("base", "core", "cu12", "cu13")):
+    """A ``cute_dsl_provider_version`` as an install of ``stack`` records it."""
+    dsl = stack["nvidia-cutlass-dsl"]
+    return ";".join(
+        sorted(
+            [
+                f"apache-tvm-ffi=={stack['apache-tvm-ffi']}",
+                f"nvidia-cutlass-dsl=={dsl}",
+                *(f"nvidia-cutlass-dsl-libs-{lib}=={dsl}" for lib in libs),
+            ]
+        )
+    )
+
+
 def _cute_dsl_provider_wheel(tmp_path, validation, *, meta=None, manifest_extra=()):
     provider = "sm103a"
     prefix = f"flashinfer_jit_cache/providers/{provider}"
     module = f"bf16_gemm_direct_{provider}_cute_dsl"
     meta = meta or {
         "arch": provider,
-        "cute_dsl_provider_version": "nvidia-cutlass-dsl==4.8.0",
+        "cute_dsl_provider_version": _stack_string(validation.provider_runtime_stack()),
         "source_sha256": "0" * 64,
     }
     manifest = {
@@ -1602,6 +1650,43 @@ def test_provider_validation_accepts_cute_dsl_modules(
     wheel = _cute_dsl_provider_wheel(tmp_path, validation)
     with pytest.raises(ValueError, match="entry point"):
         # Module checks pass; the synthetic wheel has no entry points file.
+        validation.validate_provider(wheel, "sm103a", "0.7.8+cu130")
+
+
+@pytest.mark.cpu_only
+def test_provider_runtime_stack_issues(provider_validation_module):
+    validation = provider_validation_module
+    stack = {"apache-tvm-ffi": "0.1.11", "nvidia-cutlass-dsl": "4.8.0"}
+    assert validation.cute_dsl_stack_issues(_stack_string(stack), stack) == []
+    # The 0.7.8.dev20261218 nightly objects, which vLLM / SGLang never load.
+    nightly = _stack_string({"apache-tvm-ffi": "0.1.16", "nvidia-cutlass-dsl": "4.9.0"})
+    issues = validation.cute_dsl_stack_issues(nightly, stack)
+    assert "apache-tvm-ffi==0.1.16 (expected 0.1.11)" in issues
+    assert "nvidia-cutlass-dsl-libs-cu13==4.9.0 (expected 4.8.0)" in issues
+    # A libs package left at another version is as unloadable as the main one.
+    mixed = _stack_string(stack).replace("libs-core==4.8.0", "libs-core==4.9.0")
+    assert validation.cute_dsl_stack_issues(mixed, stack) == [
+        "nvidia-cutlass-dsl-libs-core==4.9.0 (expected 4.8.0)"
+    ]
+    assert validation.cute_dsl_stack_issues("nvidia-cutlass-dsl==4.8.0", stack) == [
+        "apache-tvm-ffi missing"
+    ]
+
+
+@pytest.mark.cpu_only
+def test_provider_validation_rejects_engine_incompatible_cute_dsl_stack(
+    tmp_path, provider_validation_module
+):
+    validation = provider_validation_module
+    meta = {
+        "arch": "sm103a",
+        "cute_dsl_provider_version": _stack_string(
+            {"apache-tvm-ffi": "0.1.16", "nvidia-cutlass-dsl": "4.9.0"}
+        ),
+        "source_sha256": "0" * 64,
+    }
+    wheel = _cute_dsl_provider_wheel(tmp_path, validation, meta=meta)
+    with pytest.raises(ValueError, match="stack the serving engines cannot load"):
         validation.validate_provider(wheel, "sm103a", "0.7.8+cu130")
 
 
