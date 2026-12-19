@@ -1606,10 +1606,8 @@ def _make_bind_with_defaults(sig: inspect.Signature) -> Callable:
     params = list(sig.parameters.values())
     fast = all(p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY) for p in params)
     positional = tuple(p.name for p in params if p.kind == p.POSITIONAL_OR_KEYWORD)
+    ordered = tuple((p.name, p.default) for p in params)
     empty = inspect.Parameter.empty
-    # Signature order, with ``empty`` left in place for parameters without a default.
-    template = {p.name: p.default for p in params}
-    required = tuple(p.name for p in params if p.default is empty)
 
     def slow(args, kwargs):
         bound = sig.bind(*args, **kwargs)
@@ -1619,18 +1617,19 @@ def _make_bind_with_defaults(sig: inspect.Signature) -> Callable:
     def bind(args, kwargs):
         if not fast or len(args) > len(positional):
             return slow(args, kwargs)
-        # A name given both positionally and by keyword is a TypeError in ``slow``.
-        if args and kwargs and not kwargs.keys().isdisjoint(positional[: len(args)]):
-            return slow(args, kwargs)
-        out = template.copy()
-        out.update(zip(positional, args, strict=False))
-        out.update(kwargs)
-        # An unknown keyword grows ``out``; a missing required argument stays ``empty``.
-        if len(out) != len(template):
-            return slow(args, kwargs)
-        for name in required:
-            if out[name] is empty:
+        given = dict(zip(positional, args, strict=False))
+        for name, value in kwargs.items():
+            if name in given or name not in sig.parameters:
                 return slow(args, kwargs)
+            given[name] = value
+        out = {}
+        for name, default in ordered:
+            if name in given:
+                out[name] = given[name]
+            elif default is empty:
+                return slow(args, kwargs)
+            else:
+                out[name] = default
         return out
 
     return bind
@@ -1790,7 +1789,7 @@ def backend_requirement(
 
         def is_backend_supported(backend, cc=None):
             # No backend-specific checks
-            if not backend_checks:
+            if not has_backend_choices():
                 raise ValueError(
                     f"Invalid is_backend_supported call: no backend choices for {func.__name__}"
                 )
@@ -1830,7 +1829,7 @@ def backend_requirement(
             backend = kwargs.get("backend")
 
             # Handle empty backend_checks case
-            if not backend_checks:
+            if not has_backend_choices():
                 return common_check(*args, **kwargs)
 
             if backend not in backend_checks:
@@ -1899,13 +1898,11 @@ def backend_requirement(
             # Assume all tensors are on the same device/capability.
             # We could consider check all tensors at a performance cost.
             tensor_arg = None
-            if args and isinstance(args[0], torch.Tensor):
-                tensor_arg = args[0]
-            else:
-                for value in args + tuple(kwargs.values()):
-                    if isinstance(value, torch.Tensor):
-                        tensor_arg = value
-                        break
+            all_args = args + tuple(kwargs.values())
+            for value in all_args:
+                if isinstance(value, torch.Tensor):
+                    tensor_arg = value
+                    break
 
             if tensor_arg is not None:
                 # Get compute capability from the first tensor
@@ -1933,12 +1930,12 @@ def backend_requirement(
                 kwargs_with_defaults = bind_with_defaults(args, kwargs)
                 backend = kwargs_with_defaults.get("backend")
                 capability = _get_capability(*args, **kwargs)
-                if not backend_checks and common_check is None:
+                if not has_backend_choices() and common_check is None:
                     raise ValueError(
                         f"Invalid @backend_requirement decorator usage: no backend choices and no common_check for {func.__name__}"
                     )
 
-                if backend_checks:
+                if has_backend_choices():
                     if backend == "auto":
                         if not suitable_auto_backends(
                             capability, **kwargs_with_defaults
@@ -1963,15 +1960,7 @@ def backend_requirement(
                             raise BackendSupportedError(
                                 f"{func.__name__} does not support backend '{backend}'{extra}"
                             )
-                        # backend is a key of backend_checks here (checked above).
-                        req_checker = backend_checks[backend]
-                        if common_check is not None:
-                            supported = common_check(
-                                **kwargs_with_defaults
-                            ) and req_checker(**kwargs_with_defaults)
-                        else:
-                            supported = req_checker(**kwargs_with_defaults)
-                        if not supported:
+                        if not _is_problem_size_supported(**kwargs_with_defaults):
                             raise ValueError(
                                 f"Problem size is not supported for {func.__name__}"
                             )
