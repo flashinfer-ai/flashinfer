@@ -43,6 +43,32 @@ class _DomainPools:
     allocators: tuple[Any, Any]
 
 
+@dataclass(frozen=True, eq=False)
+class LocalityDomainPools:
+    """Locality-domain memory pools without green-context compute streams."""
+
+    device: torch.device
+    domain_count: int
+    pools: tuple[Any, Any]
+    _module: Any = field(repr=False, compare=False)
+    _allocators: tuple[Any, Any] = field(repr=False, compare=False)
+
+    def empty(
+        self,
+        domain: int,
+        shape: Sequence[int],
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """Allocate a contiguous tensor in one device locality domain."""
+        return _empty_in_domain(
+            self._module, self.pools, self.device, domain, shape, dtype
+        )
+
+    def pointer_domain(self, tensor: torch.Tensor) -> int:
+        """Return the CUDA locality-domain ordinal backing ``tensor``."""
+        return _tensor_pointer_domain(self._module, self.device, tensor)
+
+
 @dataclass(frozen=True)
 class _LocalizedStreams:
     streams: tuple[torch.cuda.ExternalStream, torch.cuda.ExternalStream]
@@ -73,25 +99,42 @@ class LocalizedDomains:
         dtype: torch.dtype,
     ) -> torch.Tensor:
         """Allocate a contiguous tensor in one device locality domain."""
-
-        if domain not in range(_DOMAIN_COUNT):
-            raise ValueError(f"locality domain must be 0 or 1, got {domain}")
-        try:
-            with _use_mem_pool()(self.pools[domain], device=self.device):
-                return torch.empty(tuple(shape), dtype=dtype, device=self.device)
-        except torch.OutOfMemoryError as exc:
-            detail = str(self._module.last_error())
-            suffix = f": {detail}" if detail else ""
-            raise LocalityDomainError(
-                f"allocation in CUDA locality domain {domain} failed{suffix}"
-            ) from exc
+        return _empty_in_domain(
+            self._module, self.pools, self.device, domain, shape, dtype
+        )
 
     def pointer_domain(self, tensor: torch.Tensor) -> int:
         """Return the CUDA locality-domain ordinal backing ``tensor``."""
+        return _tensor_pointer_domain(self._module, self.device, tensor)
 
-        if tensor.device != self.device:
-            raise ValueError(f"tensor must be on {self.device}, got {tensor.device}")
-        return int(self._module.pointer_domain(tensor.data_ptr()))
+
+def _empty_in_domain(
+    module: Any,
+    pools: tuple[Any, Any],
+    device: torch.device,
+    domain: int,
+    shape: Sequence[int],
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    if domain not in range(_DOMAIN_COUNT):
+        raise ValueError(f"locality domain must be 0 or 1, got {domain}")
+    try:
+        with _use_mem_pool()(pools[domain], device=device):
+            return torch.empty(tuple(shape), dtype=dtype, device=device)
+    except torch.OutOfMemoryError as exc:
+        detail = str(module.last_error())
+        suffix = f": {detail}" if detail else ""
+        raise LocalityDomainError(
+            f"allocation in CUDA locality domain {domain} failed{suffix}"
+        ) from exc
+
+
+def _tensor_pointer_domain(
+    module: Any, device: torch.device, tensor: torch.Tensor
+) -> int:
+    if tensor.device != device:
+        raise ValueError(f"tensor must be on {device}, got {tensor.device}")
+    return int(module.pointer_domain(tensor.data_ptr()))
 
 
 def _cuda_pluggable_allocator():
@@ -317,12 +360,7 @@ def _localized_streams(
     )
 
 
-@functools.cache
-def _get_localized_domains(
-    device_index: int,
-    sm_split: SmSplit,
-) -> LocalizedDomains:
-    module, _ = _load_locality_module(device_index)
+def _query_domain_count(module: Any, device_index: int) -> int:
     try:
         domain_count = int(module.domain_count(device_index))
     except Exception as exc:
@@ -340,6 +378,16 @@ def _get_localized_domains(
             f"device {device_index} exposes only {domain_count} locality domains"
             f"{suffix}"
         )
+    return domain_count
+
+
+@functools.cache
+def _get_localized_domains(
+    device_index: int,
+    sm_split: SmSplit,
+) -> LocalizedDomains:
+    module, _ = _load_locality_module(device_index)
+    domain_count = _query_domain_count(module, device_index)
     streams = _localized_streams(device_index, sm_split)
     pools = _domain_pools(device_index)
     return LocalizedDomains(
@@ -374,6 +422,29 @@ def get_localized_domains(
     return _get_localized_domains(resolved.index, split)
 
 
+@functools.cache
+def _get_locality_domain_pools(device_index: int) -> LocalityDomainPools:
+    module, _ = _load_locality_module(device_index)
+    domain_count = _query_domain_count(module, device_index)
+    pools = _domain_pools(device_index)
+    return LocalityDomainPools(
+        device=torch.device("cuda", device_index),
+        domain_count=domain_count,
+        pools=pools.pools,
+        _module=module,
+        _allocators=pools.allocators,
+    )
+
+
+def get_locality_domain_pools(
+    device: torch.device | str | int | None = None,
+) -> LocalityDomainPools:
+    """Return process-lifetime locality-domain pools without creating streams."""
+    resolved = _normalize_device(device)
+    assert resolved.index is not None
+    return _get_locality_domain_pools(resolved.index)
+
+
 def locality_domain_unsupported_reason(
     device: torch.device | str | int | None = None,
     *,
@@ -390,8 +461,10 @@ def locality_domain_unsupported_reason(
 
 __all__ = [
     "LocalizedDomains",
+    "LocalityDomainPools",
     "LocalityDomainError",
     "SmSplit",
     "get_localized_domains",
+    "get_locality_domain_pools",
     "locality_domain_unsupported_reason",
 ]

@@ -382,6 +382,34 @@ def test_use_shuffled_matrix_cli_accepts_boolean_spelling(value, expected):
 
 
 @pytest.mark.cpu_only
+def test_locality_cli_mapping():
+    from flashinfer.prims_ts.batched_gemm.batched_gemm_run import (
+        _parse_overrides,
+        build_arg_parser,
+    )
+    from flashinfer.prims_ts.batched_gemm.config_types import (
+        LocalitySideSource,
+        LocalitySplit,
+    )
+
+    parser = build_arg_parser()
+    defaults = _parse_overrides(parser.parse_args([]))
+    assert defaults["locality_split"] == int(LocalitySplit.OFF)
+    assert defaults["locality_side_source"] == int(LocalitySideSource.DOMAIN)
+    args = parser.parse_args(
+        [
+            "--locality-split",
+            "weights_activations_output",
+            "--locality-side-source",
+            "zero",
+        ]
+    )
+    overrides = _parse_overrides(args)
+    assert overrides["locality_split"] == int(LocalitySplit.WEIGHTS_ACTIVATIONS_OUTPUT)
+    assert overrides["locality_side_source"] == int(LocalitySideSource.ZERO)
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("distribution", ("default", "allZeros"))
 def test_data_distribution_cli_matches_trtllm_gen_spelling(distribution):
     from flashinfer.prims_ts.batched_gemm.batched_gemm_run import build_arg_parser
@@ -1588,7 +1616,7 @@ def test_entry_wait_and_pdl_off_schedules_have_no_task_waits(use_pdl):
     assert task_manager._assume_pdl_wait_completed == bool(use_pdl)
 
 
-def _compile_sm100_ptx(tmp_path, monkeypatch, **cfg_overrides):
+def _compile_sm100_ptx(tmp_path, monkeypatch, *, cfg=None, **cfg_overrides):
     """Compile a BF16 batched GEMM for SM100 and return its PTX (no GPU needed)."""
     import cutlass
     from cutlass.cute.runtime import make_fake_stream, make_ptr
@@ -1596,6 +1624,8 @@ def _compile_sm100_ptx(tmp_path, monkeypatch, **cfg_overrides):
     from flashinfer.prims_ts.batched_gemm.batched_gemm_config import make_config
     from flashinfer.prims_ts.batched_gemm.batched_gemm_run import _compile_for_launch
 
+    if cfg is None:
+        cfg = make_config(**cfg_overrides)
     bf16, i32, f32 = cutlass.BFloat16, cutlass.Int32, cutlass.Float32
     pointer_types = (
         ("a_dp", bf16),
@@ -1618,15 +1648,27 @@ def _compile_sm100_ptx(tmp_path, monkeypatch, **cfg_overrides):
         ("gemm1_beta_dp", f32),
         ("gemm1_clamp_limit_dp", f32),
     )
+    if cfg.uses_locality_split:
+        pointer_types += (
+            ("side1_a_dp", bf16),
+            ("side1_b_dp", bf16),
+            ("side1_sfa_dp", bf16),
+            ("side1_sfb_dp", bf16),
+            ("side1_c_dp", bf16),
+            ("side1_sf_c_dp", bf16),
+            ("locality_counter0_dp", i32),
+            ("locality_counter1_dp", i32),
+        )
     io = {
         name: make_ptr(dtype, (1 << 20) + 4096 * slot, cutlass.AddressSpace.gmem, 16)
         for slot, (name, dtype) in enumerate(pointer_types)
     }
     m, n, k, num_experts, num_tokens = 256, 512, 1024, 2, 256
     io.update(
-        cfg=make_config(**cfg_overrides),
+        cfg=cfg,
         shape=(m, n, k, num_experts, num_tokens),
         launch_early_exit_max_token_ctas=4,
+        num_persistent_clusters=3 if cfg.uses_locality_split else 0,
         c_row_stride=m,
     )
     monkeypatch.setenv(
@@ -3563,6 +3605,176 @@ def test_runner_cli_profile_launches_without_reference_or_benchmark(monkeypatch)
 
 
 @pytest.mark.cpu_only
+def test_runner_cli_failed_reference_check_returns_nonzero(monkeypatch):
+    import flashinfer.prims_ts.batched_gemm.batched_gemm_run as batched_gemm_run
+
+    def unexpected(**kwargs):
+        raise AssertionError("a failed reference check must not run the benchmark")
+
+    monkeypatch.setattr(
+        batched_gemm_run,
+        "reference_check",
+        lambda **kwargs: batched_gemm_run.ReferenceCheckDiagnostics(passed=False),
+    )
+    monkeypatch.setattr(batched_gemm_run, "benchmark", unexpected)
+
+    assert batched_gemm_run.main(["--benchmark"]) == 1
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("extra_args", "expect_pools", "expect_clusters"),
+    (
+        (["--locality-split", "weights_output", "--benchmark"], False, None),
+        (
+            [
+                "--locality-split",
+                "weights_output",
+                "--benchmark",
+                "--locality-pools",
+                "--num-persistent-clusters",
+                "4",
+            ],
+            True,
+            4,
+        ),
+    ),
+    ids=(
+        "locality_split_benchmark",
+        "locality_split_benchmark_pools",
+    ),
+)
+def test_runner_cli_locality_benchmark_and_pools(
+    monkeypatch, extra_args, expect_pools, expect_clusters
+):
+    import flashinfer.prims_ts.batched_gemm.batched_gemm_run as batched_gemm_run
+
+    ref_captured = {}
+    bench_captured = {}
+
+    def fake_ref(**kwargs):
+        ref_captured.update(kwargs)
+        return batched_gemm_run.ReferenceCheckDiagnostics(passed=True)
+
+    monkeypatch.setattr(batched_gemm_run, "reference_check", fake_ref)
+    monkeypatch.setattr(
+        batched_gemm_run, "benchmark", lambda **kwargs: bench_captured.update(kwargs)
+    )
+
+    assert batched_gemm_run.main(extra_args) == 0
+    assert bench_captured["locality_pools"] is expect_pools
+    assert bench_captured["num_persistent_clusters"] == expect_clusters
+    assert "locality_pools" not in ref_captured
+
+
+@pytest.mark.cpu_only
+def test_runner_cli_locality_pools_requires_profile_or_benchmark():
+    import flashinfer.prims_ts.batched_gemm.batched_gemm_run as batched_gemm_run
+
+    with pytest.raises(SystemExit):
+        batched_gemm_run.main(
+            ["--locality-split", "weights_output", "--locality-pools"]
+        )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("mode", ("--benchmark", "--profile"))
+def test_runner_cli_locality_pools_requires_locality_split(monkeypatch, mode):
+    import flashinfer.prims_ts.batched_gemm.batched_gemm_run as batched_gemm_run
+
+    def unexpected(**kwargs):
+        raise AssertionError("--locality-pools without a split must not launch")
+
+    for name in ("reference_check", "benchmark", "profile"):
+        monkeypatch.setattr(batched_gemm_run, name, unexpected)
+
+    with pytest.raises(SystemExit):
+        batched_gemm_run.main([mode, "--locality-pools"])
+
+
+@pytest.mark.cpu_only
+def test_flops_formula_counts_both_locality_sides():
+    from flashinfer.prims_ts.batched_gemm.batched_gemm_run import FLOPS_FORMULA
+    from flashinfer.prims_ts.batched_gemm.config_types import LocalitySplit
+
+    shape = dict(num_tokens=64, top_k=2, problem_n=256, problem_k=512)
+    single = FLOPS_FORMULA(**shape)
+    assert single == 2.0 * 64 * 2 * 256 * 512
+    assert FLOPS_FORMULA(**shape, locality_split=int(LocalitySplit.OFF)) == single
+    for split in (
+        LocalitySplit.WEIGHTS_OUTPUT,
+        LocalitySplit.WEIGHTS_ACTIVATIONS_OUTPUT,
+    ):
+        assert FLOPS_FORMULA(**shape, locality_split=int(split)) == 2 * single
+
+
+@pytest.mark.cpu_only
+def test_auto_scale_c_budgets_peak_multiple():
+    from types import SimpleNamespace
+
+    from flashinfer.prims_ts.batched_gemm.batched_gemm_config import ActKind, DType
+    from flashinfer.prims_ts.batched_gemm.batched_gemm_run import _resolve_scale_c
+
+    cfg = SimpleNamespace(
+        dtype_c=int(DType.E2M1),
+        uses_global_scales=True,
+        is_bf16_mma=False,
+        has_cast_a=False,
+        is_fp8_mma=False,
+        act_kind=int(ActKind.RELU2),
+        has_gemm1_clamp_limit=False,
+    )
+    kwargs = dict(cfg=cfg, in_hidden=4096, scale_gate_value=1.0)
+    base = _resolve_scale_c(None, **kwargs)
+    assert base < 1.0
+    assert _resolve_scale_c(None, **kwargs, peak_multiple=4.0) == base / 4
+    assert _resolve_scale_c(0.5, **kwargs, peak_multiple=4.0) == 0.5
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    (
+        "cfg_overrides",
+        "M",
+        "N",
+        "early_exit_max_token_ctas",
+        "num_persistent_clusters",
+        "token_clusters",
+        "expected",
+    ),
+    (
+        ({}, 256, 64, 7, 5, 6, 17),
+        ({}, 300, 64, 7, 5, 6, 23),
+        ({"umma_cta_count": 2, "mma_m": 256}, 300, 64, 7, 3, 4, 11),
+    ),
+    ids=("1cta_exact", "1cta_ceil", "2cta_ceil"),
+)
+def test_expected_locality_claims(
+    cfg_overrides,
+    M,
+    N,
+    early_exit_max_token_ctas,
+    num_persistent_clusters,
+    token_clusters,
+    expected,
+):
+    import flashinfer.prims_ts.batched_gemm.batched_gemm_run as batched_gemm_run
+
+    cfg = _locality_config(**cfg_overrides)
+    assert (
+        batched_gemm_run._expected_locality_claims(
+            cfg,
+            M=M,
+            N=N,
+            early_exit_max_token_ctas=early_exit_max_token_ctas,
+            num_persistent_clusters=num_persistent_clusters,
+            token_clusters=token_clusters,
+        )
+        == expected
+    )
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("conflict", ("--benchmark", "--validate-only"))
 def test_runner_cli_profile_rejects_other_modes(conflict):
     import flashinfer.prims_ts.batched_gemm.batched_gemm_run as batched_gemm_run
@@ -3684,3 +3896,207 @@ def test_validation_rejects_plain_fp8_output_without_activation_side():
     )
     with pytest.raises(ValueError, match="Plain FP8 C output"):
         validate_config(cfg)
+
+
+def _locality_config(**overrides):
+    from flashinfer.prims_ts.batched_gemm.batched_gemm_config import (
+        BatchMode,
+        DType,
+        TileScheduler,
+        make_config,
+    )
+    from flashinfer.prims_ts.batched_gemm.config_types import LocalitySplit
+
+    values = dict(
+        batch_mode=int(BatchMode.BATCH_N),
+        tile_scheduler=int(TileScheduler.PERSISTENT),
+        dtype_a=int(DType.BF16),
+        dtype_b=int(DType.BF16),
+        dtype_c=int(DType.BF16),
+        mma_k=16,
+        tile_k=64,
+        tile_n=16,
+        use_early_exit=1,
+        use_clc_fast_drain=0,
+        locality_split=int(LocalitySplit.WEIGHTS_OUTPUT),
+    )
+    values.update(overrides)
+    return make_config(**values)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("use_work_throttle", (0, 1))
+def test_locality_schedule_and_launch_grid_validate(use_work_throttle):
+    from flashinfer.prims_ts.batched_gemm.batched_gemm_config import (
+        compute_launch_grid,
+        validate_config,
+    )
+
+    cfg = _locality_config(use_work_throttle=use_work_throttle)
+    validate_config(cfg)
+    assert compute_launch_grid(
+        cfg,
+        problem_m=256,
+        problem_n=64,
+        early_exit_max_token_ctas=4,
+        num_persistent_clusters=5,
+    ) == (cfg.preferred_cluster_shape[0], cfg.preferred_cluster_shape[1], 5)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.timeout(180)
+@pytest.mark.parametrize(
+    ("side_source", "raster", "umma_cta_count"),
+    (
+        ("SMID_PARITY", "ALONG_M", 1),
+        ("ZERO", "ALONG_N", 1),
+        ("SMID_PARITY", "ALONG_M", 2),
+    ),
+    ids=("smid_parity-along_m-1cta", "zero-along_n-1cta", "smid_parity-along_m-2cta"),
+)
+def test_locality_claim_compiles_to_ptx(
+    tmp_path, monkeypatch, side_source, raster, umma_cta_count
+):
+    from flashinfer.prims_ts.batched_gemm.config_types import (
+        CtaRasterOrder,
+        LocalitySideSource,
+    )
+
+    # Cover both a runtime home side and a constant home side that must still
+    # switch to the remote counter after exhausting its local work, and both
+    # claim-index decodes (host-encoded M divisor, device-routed token count).
+    if side_source == "ZERO":
+        # The side source changes codegen, not the schedule the checker explores.
+        monkeypatch.setenv("FLASHINFER_PRIMS_TS_DEBUG_CHECKS", "0")
+    multi_cta = (
+        dict(umma_cta_count=2, mma_m=256, mma_n=16, epi_tile_n=16)
+        if umma_cta_count == 2
+        else {}
+    )
+    cfg = _locality_config(
+        locality_side_source=int(LocalitySideSource[side_source]),
+        cta_raster_order=int(CtaRasterOrder[raster]),
+        **multi_cta,
+    )
+    ptx = _compile_sm100_ptx(tmp_path, monkeypatch, cfg=cfg)
+    # Home claim and steal; no speculative remote probe.
+    assert ptx.count("atom.relaxed.gpu.global.add.u32") == 2
+    assert "ld.relaxed.gpu.global" not in ptx
+    # M rasterization decodes with a host-encoded fast divisor. The routed
+    # token-cluster count is only known on device, so N keeps one division.
+    divisions = len(re.findall(r"\b(?:div|rem)\.[su]32\b", ptx))
+    assert divisions == (0 if raster == "ALONG_M" else 1)
+    # st.async is undefined unless the cluster has more than one CTA, and the
+    # numerical tests cannot see that: singleton clusters must publish locally.
+    assert cfg.preferred_cluster_shape == (umma_cta_count, 1, 1)
+    remote_publish = "st.async.shared::cluster.mbarrier::complete_tx::bytes.v2.u64"
+    assert (remote_publish in ptx) == (umma_cta_count > 1)
+    if umma_cta_count == 1:
+        assert "mbarrier.complete_tx.relaxed.cta.shared::cta.b64" in ptx
+    # Every localized task waits for the first claim: dispatch the scheduler first.
+    first_task = re.search(r"// \w+: (\w+)\.run_body\[", ptx).group(1)
+    assert first_task == "WorkScheduleTask"
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("m_tiles", "token_ctas", "match"),
+    (
+        (65536, 4, "packs M/N tile indices into 16 bits"),
+        (2, 65536, "packs M/N tile indices into 16 bits"),
+        (65535, 65535, "fewer than 2\\*\\*30 clusters per side"),
+    ),
+    ids=("m_tiles", "token_ctas", "clusters_per_side"),
+)
+def test_locality_launch_rejects_unrepresentable_grids(m_tiles, token_ctas, match):
+    from flashinfer.prims_ts.batched_gemm.batched_gemm_config import (
+        compute_launch_grid,
+    )
+
+    cfg = _locality_config()
+    # The cluster-count case needs 1x1 clusters to reach 2**30 per side.
+    assert cfg.preferred_cluster_shape[:2] == (1, 1)
+    # Swap-A/B early exit sizes the token axis from early_exit_max_token_ctas.
+    with pytest.raises(ValueError, match=match):
+        compute_launch_grid(
+            cfg,
+            problem_m=m_tiles * cfg.tile_m,
+            problem_n=64,
+            early_exit_max_token_ctas=token_ctas,
+            num_persistent_clusters=1,
+        )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("overrides", "match"),
+    (
+        ({"tile_scheduler": 0}, "persistent"),
+        ({"fallback_cluster_dim_x": 1, "fallback_cluster_dim_y": 1}, "flexible"),
+        ({"use_clc_fast_drain": 1}, "fast drain"),
+        ({"use_early_exit": 0}, "early exit"),
+        ({"fused_finalize_top_k": 1}, "fused finalize"),
+        ({"bias_type": 1}, "per-channel bias"),
+    ),
+)
+def test_locality_schedule_rejects_incompatible_options(overrides, match):
+    from flashinfer.prims_ts.batched_gemm.batched_gemm_config import validate_config
+
+    with pytest.raises(ValueError, match=match):
+        validate_config(_locality_config(**overrides))
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("output_kind", ("activation", "fp8", "per_channel_scale"))
+def test_locality_schedule_rejects_unmerged_epilogue_inputs_and_outputs(output_kind):
+    from flashinfer.prims_ts.batched_gemm.batched_gemm_config import (
+        ActKind,
+        DType,
+        validate_config,
+    )
+    from flashinfer.prims_ts.batched_gemm.config_types import LocalitySplit
+
+    overrides = {}
+    match = ""
+    if output_kind == "activation":
+        overrides["locality_split"] = int(LocalitySplit.WEIGHTS_ACTIVATIONS_OUTPUT)
+        overrides["act_kind"] = int(ActKind.RELU2)
+        match = "linear, unquantized epilogue"
+    else:
+        overrides.update(
+            dtype_a=int(DType.E4M3),
+            dtype_b=int(DType.E4M3),
+            dtype_c=int(DType.E4M3),
+            tile_k=32,
+            mma_k=32,
+        )
+        if output_kind == "fp8":
+            overrides["locality_split"] = int(LocalitySplit.WEIGHTS_ACTIVATIONS_OUTPUT)
+            match = "linear, unquantized epilogue"
+        else:
+            overrides["use_per_token_sf_a"] = 1
+            match = "per-channel weight scale"
+
+    with pytest.raises(ValueError, match=match):
+        validate_config(_locality_config(**overrides))
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("route_field", "match"),
+    (("route_act", "route_act=NONE"), ("route_sfs_act", "sf_route=NONE")),
+)
+def test_locality_activation_split_rejects_routed_operands(route_field, match):
+    from flashinfer.prims_ts.batched_gemm.batched_gemm_config import validate_config
+    from flashinfer.prims_ts.batched_gemm.config_types import (
+        LocalitySplit,
+        RouteImpl,
+    )
+
+    with pytest.raises(ValueError, match=match):
+        validate_config(
+            _locality_config(
+                locality_split=int(LocalitySplit.WEIGHTS_ACTIVATIONS_OUTPUT),
+                **{route_field: int(RouteImpl.TMA)},
+            )
+        )

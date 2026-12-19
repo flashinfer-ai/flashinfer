@@ -308,3 +308,31 @@ def test_run_binds_compiled_mode_across_environment_change(monkeypatch, reencode
     with pytest.raises(ValueError, match="recompile"):
         runner.run(executable, io, None)
     assert len(launches) == 1
+
+
+def test_run_resets_locality_counters_before_each_launch(monkeypatch):
+    import cuda.bindings.driver as cuda_drv
+
+    events = []
+
+    def memset(ptr, value, count, stream):
+        events.append(("memset", ptr, value, count))
+        return (cuda_drv.CUresult.CUDA_SUCCESS,)
+
+    monkeypatch.setattr(cuda_drv, "cuMemsetD32Async", memset)
+    monkeypatch.setattr(runner, "_prepare_tma_descriptors", lambda *a, **k: None)
+    io = _io()
+    io["locality_counters"] = tuple(
+        SimpleNamespace(data_ptr=lambda ptr=ptr: ptr, numel=lambda: 32)
+        for ptr in (0x1000, 0x2000)
+    )
+    executable = runner._BatchedGemmExecutable(
+        compiled_fn=lambda *args: events.append(("launch",)),
+        shape=io["shape"],
+        cfg=io["cfg"],
+        reencode_tma=runner._reencode_tma_on_launch(io["cfg"]),
+    )
+    for _ in range(2):
+        runner.run(executable, io, None)
+    reset = [("memset", 0x1000, 0, 32), ("memset", 0x2000, 0, 32)]
+    assert events == [*reset, ("launch",), *reset, ("launch",)]

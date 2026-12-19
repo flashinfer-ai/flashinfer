@@ -24,7 +24,7 @@ import os
 import threading
 from copy import copy
 from dataclasses import replace
-from typing import Any
+from typing import Any, NamedTuple, Optional
 
 from ..cutlass_dsl import (
     clc_exit_cluster_barrier_required,
@@ -74,7 +74,7 @@ from .batched_gemm_config import (
     SfLayout,
     SfSmemToTmemCopy,
     TileScheduler,
-    _ldgsts_sfb_producer_commit_prefetch_depth,
+    _resolved_ldgsts_sfb_producer_commit_prefetch_depth,
     compute_num_k_tiles,
     compute_warp_layout,
     make_config,
@@ -105,6 +105,7 @@ from .batched_gemm_resources import (
     SmemTmaGatherResource,
     ProxyClusterBarrierResource,
     BatchedGemmWorkQueue,
+    LocalityBatchedGemmWorkQueue,
     StaticBatchedGemmWorkQueue,
     WorkThrottleBarrierResource,
     SmemSfAResource,
@@ -737,6 +738,18 @@ class _ProductionTaskManager(_BatchedGemmTaskManager):
         self._verify_register_budget()
         self._verify_smem_capacity()
         self._verify_tmem_capacity()
+
+
+def _place_workid_task(cfg: BatchedGemmConfig, task_list: list, workid) -> list:
+    """Append the scheduler task, or put it first for the locality queue.
+
+    TaskManager dispatches tasks through one warp-index branch per task in
+    list order, so each earlier body costs a later task an instruction-cache
+    miss. Every localized task waits for the scheduler's first claim.
+    """
+    if cfg.uses_locality_split:
+        return [workid, *task_list]
+    return [*task_list, workid]
 
 
 def _round_up_tmem_columns(num_columns: int, *, sm_arch: int = 100) -> int:
@@ -1396,17 +1409,27 @@ def _build_schedule_validate(cfg, num_k_tiles=4):
             ),
             tile_scheduler_params=None,
         )
-        queue_type = (
-            StaticBatchedGemmWorkQueue
-            if cfg.is_static_persistent
-            else BatchedGemmWorkQueue
-        )
-        work_queue = queue_type(
-            tile_scheduler_config=tile_sched_cfg,
-            cfg=cfg,
-            pipeline_config=pcfgs.get("workid"),
-            name="WorkQueue",
-        )
+        if cfg.uses_locality_split:
+            work_queue = LocalityBatchedGemmWorkQueue(
+                tile_scheduler_config=tile_sched_cfg,
+                cfg=cfg,
+                locality_counter0_tensor=None,
+                locality_counter1_tensor=None,
+                pipeline_config=pcfgs.get("workid"),
+                name="WorkQueue",
+            )
+        else:
+            queue_type = (
+                StaticBatchedGemmWorkQueue
+                if cfg.is_static_persistent
+                else BatchedGemmWorkQueue
+            )
+            work_queue = queue_type(
+                tile_scheduler_config=tile_sched_cfg,
+                cfg=cfg,
+                pipeline_config=pcfgs.get("workid"),
+                name="WorkQueue",
+            )
     else:
         tile_sched_cfg = TileSchedulerConfig(
             tile_scheduler_type=TileSchedulerType.StaticPersistent,
@@ -1610,7 +1633,9 @@ def _build_schedule_validate(cfg, num_k_tiles=4):
                     cfg=cfg,
                     pipeline_config=pcfgs["smem_sfb"],
                     producer_commit_prefetch_depth=(
-                        _ldgsts_sfb_producer_commit_prefetch_depth(cfg)
+                        _resolved_ldgsts_sfb_producer_commit_prefetch_depth(
+                            cfg, num_k_tiles=num_k_tiles
+                        )
                     ),
                     num_k_tiles=num_k_tiles,
                     name="SmemSfB",
@@ -2000,7 +2025,7 @@ def _build_schedule_validate(cfg, num_k_tiles=4):
             num_k_tiles,
             work_throttle=work_throttle,
         )
-        task_list.append(workid)
+        task_list = _place_workid_task(cfg, task_list, workid)
 
     # Dependency graph
     resource_dependency_graph = {
@@ -2278,6 +2303,16 @@ def _batched_gemm_kernel_bf16_body(
     tma_sfb_desc: cutlass.GridConstant[cuda.TensorMap] | None,
     c_tensor: cute.Tensor,
     sf_c_tensor: cute.Tensor,
+    side1_tma_a_desc: cutlass.GridConstant[cuda.TensorMap] | None,
+    side1_tma_b_desc: cutlass.GridConstant[cuda.TensorMap] | None,
+    side1_tma_c_desc: cutlass.GridConstant[cuda.TensorMap] | None,
+    side1_tma_sfa_desc: cutlass.GridConstant[cuda.TensorMap] | None,
+    side1_tma_sfb_desc: cutlass.GridConstant[cuda.TensorMap] | None,
+    side1_c_tensor: cute.Tensor | None,
+    side1_sf_c_tensor: cute.Tensor | None,
+    locality_counter0_tensor: cute.Tensor | None,
+    locality_counter1_tensor: cute.Tensor | None,
+    locality_tile_divisor: cute.FastDivmodDivisor | None,
     bias_tensor: cute.Tensor,
     scale_c_tensor: cute.Tensor,
     scale_gate_tensor: cute.Tensor,
@@ -2303,6 +2338,7 @@ def _batched_gemm_kernel_bf16_body(
     problem_m: cutlass.Int32,
     c_row_stride: cutlass.Int32,
     sf_c_m_offset: cutlass.Int32,
+    side1_sf_c_m_offset: cutlass.Int32,
     problem_n: cutlass.Int32,
     problem_k: cutlass.Int32,
     num_tokens: cutlass.Int32,
@@ -2344,6 +2380,16 @@ def _batched_gemm_kernel_bf16_body(
                 tma_sfb_desc,
                 c_tensor,
                 sf_c_tensor,
+                side1_tma_a_desc,
+                side1_tma_b_desc,
+                side1_tma_c_desc,
+                side1_tma_sfa_desc,
+                side1_tma_sfb_desc,
+                side1_c_tensor,
+                side1_sf_c_tensor,
+                locality_counter0_tensor,
+                locality_counter1_tensor,
+                locality_tile_divisor,
                 bias_tensor,
                 scale_c_tensor,
                 scale_gate_tensor,
@@ -2369,6 +2415,7 @@ def _batched_gemm_kernel_bf16_body(
                 problem_m,
                 c_row_stride,
                 sf_c_m_offset,
+                side1_sf_c_m_offset,
                 problem_n,
                 problem_k,
                 num_tokens,
@@ -2388,6 +2435,16 @@ def _batched_gemm_kernel_bf16_body(
                 tma_sfb_desc,
                 c_tensor,
                 sf_c_tensor,
+                side1_tma_a_desc,
+                side1_tma_b_desc,
+                side1_tma_c_desc,
+                side1_tma_sfa_desc,
+                side1_tma_sfb_desc,
+                side1_c_tensor,
+                side1_sf_c_tensor,
+                locality_counter0_tensor,
+                locality_counter1_tensor,
+                locality_tile_divisor,
                 bias_tensor,
                 scale_c_tensor,
                 scale_gate_tensor,
@@ -2413,6 +2470,7 @@ def _batched_gemm_kernel_bf16_body(
                 problem_m,
                 c_row_stride,
                 sf_c_m_offset,
+                side1_sf_c_m_offset,
                 problem_n,
                 problem_k,
                 num_tokens,
@@ -2434,6 +2492,16 @@ def _batched_gemm_kernel_bf16_body(
             tma_sfb_desc,
             c_tensor,
             sf_c_tensor,
+            side1_tma_a_desc,
+            side1_tma_b_desc,
+            side1_tma_c_desc,
+            side1_tma_sfa_desc,
+            side1_tma_sfb_desc,
+            side1_c_tensor,
+            side1_sf_c_tensor,
+            locality_counter0_tensor,
+            locality_counter1_tensor,
+            locality_tile_divisor,
             bias_tensor,
             scale_c_tensor,
             scale_gate_tensor,
@@ -2459,6 +2527,7 @@ def _batched_gemm_kernel_bf16_body(
             problem_m,
             c_row_stride,
             sf_c_m_offset,
+            side1_sf_c_m_offset,
             problem_n,
             problem_k,
             num_tokens,
@@ -2480,6 +2549,16 @@ def _batched_gemm_kernel_bf16_body_impl(
     tma_sfb_desc: cutlass.GridConstant[cuda.TensorMap],
     c_tensor: cute.Tensor,
     sf_c_tensor: cute.Tensor,
+    side1_tma_a_desc: cutlass.GridConstant[cuda.TensorMap] | None,
+    side1_tma_b_desc: cutlass.GridConstant[cuda.TensorMap] | None,
+    side1_tma_c_desc: cutlass.GridConstant[cuda.TensorMap] | None,
+    side1_tma_sfa_desc: cutlass.GridConstant[cuda.TensorMap] | None,
+    side1_tma_sfb_desc: cutlass.GridConstant[cuda.TensorMap] | None,
+    side1_c_tensor: cute.Tensor | None,
+    side1_sf_c_tensor: cute.Tensor | None,
+    locality_counter0_tensor: cute.Tensor | None,
+    locality_counter1_tensor: cute.Tensor | None,
+    locality_tile_divisor: cute.FastDivmodDivisor | None,
     bias_tensor: cute.Tensor,
     scale_c_tensor: cute.Tensor,
     scale_gate_tensor: cute.Tensor,
@@ -2505,6 +2584,7 @@ def _batched_gemm_kernel_bf16_body_impl(
     problem_m: cutlass.Int32,
     c_row_stride: cutlass.Int32,
     sf_c_m_offset: cutlass.Int32,
+    side1_sf_c_m_offset: cutlass.Int32,
     problem_n: cutlass.Int32,
     problem_k: cutlass.Int32,
     num_tokens: cutlass.Int32,
@@ -2563,21 +2643,44 @@ def _batched_gemm_kernel_bf16_body_impl(
 
     tma_a_ptr = _partitioned_tma_pointer(cfg, tma_a_desc, tma_a_partition_desc)
     tma_sfa_ptr = None
+    side1_tma_sfa_ptr = None
     if cutlass.const_expr(uses_sfa_tma_desc(cfg)):
         assert tma_sfa_desc is not None
         tma_sfa_ptr = _partitioned_tma_pointer(
             cfg, tma_sfa_desc, tma_sfa_partition_desc
         )
+        if cutlass.const_expr(cfg.uses_locality_split):
+            assert side1_tma_sfa_desc is not None
+            side1_tma_sfa_ptr = side1_tma_sfa_desc.get_ptr()
     tma_b_ptr = tma_b_desc.get_ptr()
     tma_c_ptr = tma_c_desc.get_ptr()
+    side1_tma_a_ptr = None
+    side1_tma_b_ptr = None
+    side1_tma_c_ptr = None
     prims.prefetch_tensormap(tma_a_ptr)
     prims.prefetch_tensormap(tma_b_ptr)
+    if cutlass.const_expr(cfg.uses_locality_split):
+        assert side1_tma_a_desc is not None
+        assert side1_tma_b_desc is not None
+        assert side1_tma_c_desc is not None
+        side1_tma_a_ptr = side1_tma_a_desc.get_ptr()
+        side1_tma_b_ptr = side1_tma_b_desc.get_ptr()
+        side1_tma_c_ptr = side1_tma_c_desc.get_ptr()
+        prims.prefetch_tensormap(side1_tma_a_ptr)
+        prims.prefetch_tensormap(side1_tma_c_ptr)
+        if cutlass.const_expr(cfg.splits_activation_operands):
+            prims.prefetch_tensormap(side1_tma_b_ptr)
     if cutlass.const_expr(uses_sfa_tma_desc(cfg)):
         assert tma_sfa_desc is not None
         prims.prefetch_tensormap(tma_sfa_ptr)
+        if cutlass.const_expr(cfg.uses_locality_split):
+            prims.prefetch_tensormap(side1_tma_sfa_ptr)
     if cutlass.const_expr(uses_sfb_tma_desc(cfg)):
         assert tma_sfb_desc is not None
         prims.prefetch_tensormap(tma_sfb_desc.get_ptr())
+        if cutlass.const_expr(cfg.splits_activation_operands):
+            assert side1_tma_sfb_desc is not None
+            prims.prefetch_tensormap(side1_tma_sfb_desc.get_ptr())
     prims.prefetch_tensormap(tma_c_ptr)
 
     # tile_idx_tensor: maps token tiles to expert indices.
@@ -2617,6 +2720,7 @@ def _batched_gemm_kernel_bf16_body_impl(
             tma_a_desc=tma_a_ptr,
             weight_tile_idx_view=tile_idx_view,
             weight_num_token_tiles_view=weight_num_token_tiles_view,
+            side1_tma_a_desc=side1_tma_a_ptr,
             pipeline_config=pcfgs["smem_a"],
             name="SmemA",
         )
@@ -2659,6 +2763,7 @@ def _batched_gemm_kernel_bf16_body_impl(
             tma_a_desc=tma_a_ptr,
             weight_tile_idx_view=tile_idx_view,
             weight_num_token_tiles_view=weight_num_token_tiles_view,
+            side1_tma_a_desc=side1_tma_a_ptr,
             pipeline_config=pcfgs["smem_a"],
             name="SmemA",
         )
@@ -2695,12 +2800,14 @@ def _batched_gemm_kernel_bf16_body_impl(
             tma_a_desc=tma_a_ptr,
             weight_tile_idx_view=tile_idx_view,
             weight_num_token_tiles_view=weight_num_token_tiles_view,
+            side1_tma_a_desc=side1_tma_a_ptr,
             pipeline_config=pcfgs["smem_a"],
             name="SmemA",
         )
         smem_b = SmemBResource(
             cfg=cfg,
             tma_b_desc=tma_b_ptr,
+            side1_tma_b_desc=side1_tma_b_ptr,
             pipeline_config=pcfgs["smem_b"],
             name="SmemB",
         )
@@ -2726,6 +2833,7 @@ def _batched_gemm_kernel_bf16_body_impl(
             tma_sfa_desc=tma_sfa_ptr,
             weight_tile_idx_view=tile_idx_view,
             weight_num_token_tiles_view=weight_num_token_tiles_view,
+            side1_tma_sfa_desc=side1_tma_sfa_ptr,
             pipeline_config=pcfgs["smem_sfa"],
             name="SmemSfA",
         )
@@ -2738,9 +2846,13 @@ def _batched_gemm_kernel_bf16_body_impl(
     # Scale factor resources (FP4/FP8 only)
     if cutlass.const_expr(cfg.has_input_block_scaling):
         tma_sfb_ptr = None
+        side1_tma_sfb_ptr = None
         if cutlass.const_expr(uses_sfb_tma_desc(cfg)):
             assert tma_sfb_desc is not None
             tma_sfb_ptr = tma_sfb_desc.get_ptr()
+            if cutlass.const_expr(cfg.uses_locality_split):
+                assert side1_tma_sfb_desc is not None
+                side1_tma_sfb_ptr = side1_tma_sfb_desc.get_ptr()
         gmem_sfa = GmemSfAResource(
             cfg=cfg,
             tile_idx_view=tile_idx_view,
@@ -2766,6 +2878,7 @@ def _batched_gemm_kernel_bf16_body_impl(
                     tma_sfa_desc=tma_sfa_ptr,
                     weight_tile_idx_view=tile_idx_view,
                     weight_num_token_tiles_view=weight_num_token_tiles_view,
+                    side1_tma_sfa_desc=side1_tma_sfa_ptr,
                     pipeline_config=pcfgs["smem_sfa"],
                     name="SmemSfA",
                 )
@@ -2789,6 +2902,7 @@ def _batched_gemm_kernel_bf16_body_impl(
                 smem_sfb = SmemSfBResource(
                     cfg=cfg,
                     tma_sfb_desc=tma_sfb_ptr,
+                    side1_tma_sfb_desc=side1_tma_sfb_ptr,
                     pipeline_config=pcfgs["smem_sfb"],
                     name="SmemSfB",
                 )
@@ -2808,6 +2922,7 @@ def _batched_gemm_kernel_bf16_body_impl(
                     tma_sfa_desc=tma_sfa_ptr,
                     weight_tile_idx_view=tile_idx_view,
                     weight_num_token_tiles_view=weight_num_token_tiles_view,
+                    side1_tma_sfa_desc=side1_tma_sfa_ptr,
                     pipeline_config=pcfgs["smem_sfa"],
                     name="SmemSfA",
                 )
@@ -2819,7 +2934,7 @@ def _batched_gemm_kernel_bf16_body_impl(
                     mn_limit=mn_limit_sf,
                     pipeline_config=pcfgs["smem_sfb"],
                     producer_commit_prefetch_depth=(
-                        _ldgsts_sfb_producer_commit_prefetch_depth(cfg)
+                        _resolved_ldgsts_sfb_producer_commit_prefetch_depth(cfg)
                     ),
                     num_k_tiles=k_tile_cnt,
                     name="SmemSfB",
@@ -2839,6 +2954,7 @@ def _batched_gemm_kernel_bf16_body_impl(
                 smem_sfb = SmemSfBResource(
                     cfg=cfg,
                     tma_sfb_desc=tma_sfb_ptr,
+                    side1_tma_sfb_desc=side1_tma_sfb_ptr,
                     pipeline_config=pcfgs["smem_sfb"],
                     name="SmemSfB",
                 )
@@ -2848,12 +2964,14 @@ def _batched_gemm_kernel_bf16_body_impl(
                 tma_sfa_desc=tma_sfa_ptr,
                 weight_tile_idx_view=tile_idx_view,
                 weight_num_token_tiles_view=weight_num_token_tiles_view,
+                side1_tma_sfa_desc=side1_tma_sfa_ptr,
                 pipeline_config=pcfgs["smem_sfa"],
                 name="SmemSfA",
             )
             smem_sfb = SmemSfBResource(
                 cfg=cfg,
                 tma_sfb_desc=tma_sfb_ptr,
+                side1_tma_sfb_desc=side1_tma_sfb_ptr,
                 pipeline_config=pcfgs["smem_sfb"],
                 name="SmemSfB",
             )
@@ -2944,6 +3062,9 @@ def _batched_gemm_kernel_bf16_body_impl(
         c_tensor=c_tensor,
         sf_c_tensor=sf_c_tensor,
         tma_c_desc=tma_c_ptr,
+        side1_c_tensor=side1_c_tensor,
+        side1_sf_c_tensor=side1_sf_c_tensor,
+        side1_tma_c_desc=side1_tma_c_ptr,
         bias_tensor=bias_tensor,
         scale_c_tensor=scale_c_tensor,
         scale_gate_tensor=scale_gate_tensor,
@@ -2962,6 +3083,7 @@ def _batched_gemm_kernel_bf16_body_impl(
         problem_m=problem_m,
         c_row_stride=c_row_stride,
         sf_c_m_offset=sf_c_m_offset,
+        side1_sf_c_m_offset=side1_sf_c_m_offset,
         problem_n=problem_n,
         finalize_out_tensor=(
             finalize_out_tensor
@@ -3212,16 +3334,31 @@ def _batched_gemm_kernel_bf16_body_impl(
             if cfg.is_static_persistent
             else BatchedGemmWorkQueue
         )
-        work_queue = queue_type(
-            tile_scheduler_config=tile_sched_cfg,
-            cfg=cfg,
-            num_non_exiting_ctas_tensor=num_non_exiting_ctas_tensor,
-            num_non_exiting_ctas_value=num_non_exiting_ctas_value,
-            fast_drain_response_ptr=fast_drain_response_ptr,
-            fast_drain_mbar_ptr=fast_drain_mbar_ptr,
-            pipeline_config=pcfgs["workid"],
-            name="WorkQueue",
-        )
+        if cutlass.const_expr(cfg.uses_locality_split):
+            assert locality_counter0_tensor is not None
+            assert locality_counter1_tensor is not None
+            work_queue = LocalityBatchedGemmWorkQueue(
+                tile_scheduler_config=tile_sched_cfg,
+                cfg=cfg,
+                num_non_exiting_ctas_tensor=num_non_exiting_ctas_tensor,
+                num_non_exiting_ctas_value=num_non_exiting_ctas_value,
+                locality_counter0_tensor=locality_counter0_tensor,
+                locality_counter1_tensor=locality_counter1_tensor,
+                locality_tile_divisor=locality_tile_divisor,
+                pipeline_config=pcfgs["workid"],
+                name="WorkQueue",
+            )
+        else:
+            work_queue = queue_type(
+                tile_scheduler_config=tile_sched_cfg,
+                cfg=cfg,
+                num_non_exiting_ctas_tensor=num_non_exiting_ctas_tensor,
+                num_non_exiting_ctas_value=num_non_exiting_ctas_value,
+                fast_drain_response_ptr=fast_drain_response_ptr,
+                fast_drain_mbar_ptr=fast_drain_mbar_ptr,
+                pipeline_config=pcfgs["workid"],
+                name="WorkQueue",
+            )
     else:
         tile_sched_cfg = (
             TileSchedulerConfig.create_static_persistent_tile_scheduler_params(
@@ -3643,7 +3780,7 @@ def _batched_gemm_kernel_bf16_body_impl(
             k_tile_cnt,
             work_throttle=work_throttle,
         )
-        task_list.append(workid)
+        task_list = _place_workid_task(cfg, task_list, workid)
 
     resource_dependency_graph = {
         smem_a: [gmem_a],
@@ -3939,6 +4076,16 @@ def batched_gemm_kernel_bf16(
     tma_sfb_desc: cutlass.GridConstant[cuda.TensorMap] | None,
     c_tensor: cute.Tensor,
     sf_c_tensor: cute.Tensor,
+    side1_tma_a_desc: cutlass.GridConstant[cuda.TensorMap] | None,
+    side1_tma_b_desc: cutlass.GridConstant[cuda.TensorMap] | None,
+    side1_tma_c_desc: cutlass.GridConstant[cuda.TensorMap] | None,
+    side1_tma_sfa_desc: cutlass.GridConstant[cuda.TensorMap] | None,
+    side1_tma_sfb_desc: cutlass.GridConstant[cuda.TensorMap] | None,
+    side1_c_tensor: cute.Tensor | None,
+    side1_sf_c_tensor: cute.Tensor | None,
+    locality_counter0_tensor: cute.Tensor | None,
+    locality_counter1_tensor: cute.Tensor | None,
+    locality_tile_divisor: cute.FastDivmodDivisor | None,
     bias_tensor: cute.Tensor,
     scale_c_tensor: cute.Tensor,
     scale_gate_tensor: cute.Tensor,
@@ -3964,6 +4111,7 @@ def batched_gemm_kernel_bf16(
     problem_m: cutlass.Int32,
     c_row_stride: cutlass.Int32,
     sf_c_m_offset: cutlass.Int32,
+    side1_sf_c_m_offset: cutlass.Int32,
     problem_n: cutlass.Int32,
     problem_k: cutlass.Int32,
     num_tokens: cutlass.Int32,
@@ -3985,6 +4133,16 @@ def batched_gemm_kernel_bf16(
         tma_sfb_desc,
         c_tensor,
         sf_c_tensor,
+        side1_tma_a_desc,
+        side1_tma_b_desc,
+        side1_tma_c_desc,
+        side1_tma_sfa_desc,
+        side1_tma_sfb_desc,
+        side1_c_tensor,
+        side1_sf_c_tensor,
+        locality_counter0_tensor,
+        locality_counter1_tensor,
+        locality_tile_divisor,
         bias_tensor,
         scale_c_tensor,
         scale_gate_tensor,
@@ -4010,6 +4168,7 @@ def batched_gemm_kernel_bf16(
         problem_m,
         c_row_stride,
         sf_c_m_offset,
+        side1_sf_c_m_offset,
         problem_n,
         problem_k,
         num_tokens,
@@ -4094,54 +4253,55 @@ def prepare_gemm_descriptors(args: tuple, cfg: cutlass.Constexpr):
     gemm(*args[:-2], cfg, args[-2], args[-1], True)
 
 
-@cute.jit
-def gemm(
-    a_raw_ptr: cute.Pointer,
-    b_raw_ptr: cute.Pointer,
-    sfa_raw_ptr: cute.Pointer,
-    sfb_raw_ptr: cute.Pointer,
-    c_raw_ptr: cute.Pointer,
-    sf_c_raw_ptr: cute.Pointer,
-    tile_idx_raw_ptr: cute.Pointer,
-    route_map_raw_ptr: cute.Pointer,  # Int32 route map (gather only)
-    mn_limit_raw_ptr: cute.Pointer,  # Int32 per-tile mn limit (gather only)
-    num_non_exiting_ctas_raw_ptr: cute.Pointer,  # Int32 scalar for early exit
-    total_num_padded_tokens_raw_ptr: cute.Pointer,  # Int32 scalar for routed token stride
-    act_raw_ptr: cute.Pointer,  # BF16 activation ptr (gather only)
-    per_token_sf_a_raw_ptr: cute.Pointer,
-    per_token_sf_b_raw_ptr: cute.Pointer,
-    bias_raw_ptr,
-    scale_c_raw_ptr,
-    scale_gate_raw_ptr,
-    gemm1_alpha_raw_ptr,
-    gemm1_beta_raw_ptr,
-    gemm1_clamp_limit_raw_ptr,
-    finalize_out_raw_ptr: cute.Pointer,  # MoE output (fused finalize only)
-    expanded_idx_raw_ptr: cute.Pointer,  # Int32 expanded-to-permuted map (fused finalize)
-    expert_weights_raw_ptr: cute.Pointer,  # routing weights (fused finalize only)
-    finalize_scale_raw_ptr,
-    finalize_route_raw_ptr,
-    problem_size: tuple,
-    early_exit_max_token_ctas: cutlass.Int32,
-    c_row_stride: cutlass.Int32,
-    sf_c_m_offset: cutlass.Int32,
-    cfg: cutlass.Constexpr[BatchedGemmConfig],
-    stream,
-    tma_desc_storage=None,
-    prepare_only: cutlass.Constexpr = False,
-):
-    """Prepare workspace descriptors or launch with already prepared descriptors."""
-    m, n, k, num_experts_dim, num_tokens = problem_size
-    compute_warp_layout(cfg)
-    validate_config(cfg, problem_mnk=(m, n, k))
+TMA_DESC_SLOTS_PER_SIDE = 7
+"""Prepared TensorMaps per locality side: A, B, C, SFA, SFB, partitioned A, SFA."""
 
-    # Typed pointers passed from host-side make_ptr (cute.runtime.make_ptr)
+
+class _OperandDescs(NamedTuple):
+    a: Any
+    b: Any
+    sfa: Any
+    sfb: Any
+    c: Any
+    c_tensor: Any
+    sf_c_tensor: Any
+    a_partition: Any
+    sfa_partition: Any
+
+
+def _make_operand_descs(
+    *,
+    a_raw_ptr,
+    b_raw_ptr,
+    sfa_raw_ptr,
+    sfb_raw_ptr,
+    c_raw_ptr,
+    sf_c_raw_ptr,
+    m,
+    n,
+    k,
+    num_experts_dim,
+    num_tokens,
+    c_row_stride,
+    cfg,
+    tma_desc_storage,
+    prepare_only,
+    side,
+    reuse_b_desc=None,
+    reuse_sfb_desc=None,
+    reuse_activation_operands=False,
+):
+    """Build one side's operand descriptors and output views."""
+    assert a_raw_ptr is not None
+    assert c_raw_ptr is not None
+    assert sf_c_raw_ptr is not None
+    if not reuse_activation_operands:
+        assert b_raw_ptr is not None
+    slot = side * TMA_DESC_SLOTS_PER_SIDE
     a_ptr = a_raw_ptr
     b_ptr = b_raw_ptr
     sfa_ptr = sfa_raw_ptr
     sfb_ptr = sfb_raw_ptr
-    per_token_sf_a_ptr = per_token_sf_a_raw_ptr
-    per_token_sf_b_ptr = per_token_sf_b_raw_ptr
 
     # TensorMap encoding converts element strides to bits before bytes. Keep
     # matrix strides in 64 bits: even a 13312x65536 FP4 matrix overflows the
@@ -4198,45 +4358,13 @@ def gemm(
         )
         a_tensor = cute.make_tensor(a_ptr, a_layout)
 
-    if cutlass.const_expr(cfg.uses_block_major_k_weight_b):
-        b_block_k = cfg.block_major_k_elems
-        b_layout = cute.make_layout(
-            (b_block_k, n, cute.assume(k // b_block_k, 1), num_experts_dim),
-            stride=(
-                1,
-                b_block_k,
-                cute.assume(cutlass.Int64(n) * b_block_k, 32),
-                matrix_stride_b,
-            ),
-        )
-    elif cutlass.const_expr(routed_act_is_compact and cfg.is_swap_ab):
-        b_layout = cute.make_layout(
-            (cute.assume(k, 32), num_tokens), stride=(1, cute.assume(k, 32))
-        )
-    elif cutlass.const_expr(cfg.use_tma_oob_opt_b):
-        b_layout = cute.make_layout(
-            (cute.assume(k, 32), cfg.tile_n, TMA_DIM_MAX, TMA_DIM_MAX),
-            stride=(1, cute.assume(k, 32), TMA_XLARGE_N - k, cute.assume(k, 32)),
-        )
-    else:
-        b_layout = cute.make_layout(
-            (cute.assume(k, 32), n, num_experts_dim),
-            stride=(1, cute.assume(k, 32), matrix_stride_b),
-        )
-    b_tensor = cute.make_tensor(b_ptr, b_layout)
-
     # TMA descriptors for A and B: K32 MXFP4 expands to 8-bit SMEM while Rubin
     # K64 keeps native 4-bit staging, so select each operand independently.
     native_mx_fp4 = cfg.uses_native_mx_fp4_operands
     tma_format_a = _tma_format_for_dtype(cfg.dtype_a, cfg.has_cast_a or native_mx_fp4)
-    tma_format_b = _tma_format_for_dtype(cfg.dtype_b, native_mx_fp4)
     a_box_k = _tma_box_k_for_dtype(cfg, cfg.dtype_a, cfg.has_cast_a or native_mx_fp4)
-    b_box_k = _tma_box_k_for_dtype(cfg, cfg.dtype_b, native_mx_fp4)
     a_tma_swizzle = _tma_swizzle_for_fastest_dim_bytes(
         a_box_k * cfg.dtype_a_smem_bits // 8
-    )
-    b_tma_swizzle = _tma_swizzle_for_fastest_dim_bytes(
-        b_box_k * cfg.dtype_b_smem_bits // 8
     )
 
     if cutlass.const_expr(cfg.uses_block_major_k_weight_a):
@@ -4244,7 +4372,7 @@ def gemm(
         tma_a_desc = _prepared_a_tensor_map(
             cfg,
             tma_desc_storage,
-            0,
+            slot + 0,
             prepare_only,
             tensor=a_tensor,
             box_dims=(
@@ -4261,7 +4389,7 @@ def gemm(
         tma_a_desc = _prepared_a_tensor_map(
             cfg,
             tma_desc_storage,
-            0,
+            slot + 0,
             prepare_only,
             tensor=a_tensor,
             box_dims=(a_box_k, 1),
@@ -4273,7 +4401,7 @@ def gemm(
         tma_a_desc = _prepared_a_tensor_map(
             cfg,
             tma_desc_storage,
-            0,
+            slot + 0,
             prepare_only,
             tensor=a_tensor,
             box_dims=(64, cfg.tile_m, cfg.tile_k // 64, 1),
@@ -4285,7 +4413,7 @@ def gemm(
         tma_a_desc = _prepared_a_tensor_map(
             cfg,
             tma_desc_storage,
-            0,
+            slot + 0,
             prepare_only,
             tensor=a_tensor,
             box_dims=(a_box_k, cfg.tile_m, 1, 1),
@@ -4297,7 +4425,7 @@ def gemm(
         tma_a_desc = _prepared_a_tensor_map(
             cfg,
             tma_desc_storage,
-            0,
+            slot + 0,
             prepare_only,
             tensor=a_tensor,
             box_dims=(a_box_k, cfg.tile_m, 1),
@@ -4306,65 +4434,99 @@ def gemm(
             tma_format=tma_format_a,
         )
 
-    if cutlass.const_expr(routed_act_is_compact and cfg.is_swap_ab):
-        tma_b_desc = _prepared_tensor_map(
-            tma_desc_storage,
-            1,
-            prepare_only,
-            tensor=b_tensor,
-            box_dims=(b_box_k, 1),
-            stride_order=(0, 1),
-            swizzle=b_tma_swizzle,
-            tma_format=tma_format_b,
-        )
-    else:
-        b_box_rows = cfg.tile_n
-        if cutlass.const_expr(cfg.split_b_across_ctas):
-            b_box_rows = cfg.tile_n // cfg.umma_cta_count
+    tma_b_desc = reuse_b_desc
+    if cutlass.const_expr(not reuse_activation_operands):
         if cutlass.const_expr(cfg.uses_block_major_k_weight_b):
-            b_tile_block_k = cfg.block_major_k_tile_block_elems
-            tma_b_desc = _prepared_tensor_map(
-                tma_desc_storage,
-                1,
-                prepare_only,
-                tensor=b_tensor,
-                box_dims=(
-                    b_tile_block_k,
-                    b_box_rows,
-                    cfg.block_major_k_tile_slices,
+            b_block_k = cfg.block_major_k_elems
+            b_layout = cute.make_layout(
+                (b_block_k, n, cute.assume(k // b_block_k, 1), num_experts_dim),
+                stride=(
                     1,
+                    b_block_k,
+                    cute.assume(cutlass.Int64(n) * b_block_k, 32),
+                    matrix_stride_b,
                 ),
-                stride_order=(0, 1, 2, 3),
-                swizzle=b_tma_swizzle,
-                tma_format=tma_format_b,
+            )
+        elif cutlass.const_expr(routed_act_is_compact and cfg.is_swap_ab):
+            b_layout = cute.make_layout(
+                (cute.assume(k, 32), num_tokens), stride=(1, cute.assume(k, 32))
             )
         elif cutlass.const_expr(cfg.use_tma_oob_opt_b):
+            b_layout = cute.make_layout(
+                (cute.assume(k, 32), cfg.tile_n, TMA_DIM_MAX, TMA_DIM_MAX),
+                stride=(1, cute.assume(k, 32), TMA_XLARGE_N - k, cute.assume(k, 32)),
+            )
+        else:
+            b_layout = cute.make_layout(
+                (cute.assume(k, 32), n, num_experts_dim),
+                stride=(1, cute.assume(k, 32), matrix_stride_b),
+            )
+        b_tensor = cute.make_tensor(b_ptr, b_layout)
+        tma_format_b = _tma_format_for_dtype(cfg.dtype_b, native_mx_fp4)
+        b_box_k = _tma_box_k_for_dtype(cfg, cfg.dtype_b, native_mx_fp4)
+        b_tma_swizzle = _tma_swizzle_for_fastest_dim_bytes(
+            b_box_k * cfg.dtype_b_smem_bits // 8
+        )
+
+        if cutlass.const_expr(routed_act_is_compact and cfg.is_swap_ab):
             tma_b_desc = _prepared_tensor_map(
                 tma_desc_storage,
-                1,
+                slot + 1,
                 prepare_only,
                 tensor=b_tensor,
-                box_dims=(b_box_k, b_box_rows, 1, 1),
-                stride_order=(0, 1, 2, 3),
+                box_dims=(b_box_k, 1),
+                stride_order=(0, 1),
                 swizzle=b_tma_swizzle,
                 tma_format=tma_format_b,
             )
         else:
-            tma_b_desc = _prepared_tensor_map(
-                tma_desc_storage,
-                1,
-                prepare_only,
-                tensor=b_tensor,
-                box_dims=(b_box_k, b_box_rows, 1),
-                stride_order=(0, 1, 2),
-                swizzle=b_tma_swizzle,
-                tma_format=tma_format_b,
-            )
+            b_box_rows = cfg.tile_n
+            if cutlass.const_expr(cfg.split_b_across_ctas):
+                b_box_rows = cfg.tile_n // cfg.umma_cta_count
+            if cutlass.const_expr(cfg.uses_block_major_k_weight_b):
+                b_tile_block_k = cfg.block_major_k_tile_block_elems
+                tma_b_desc = _prepared_tensor_map(
+                    tma_desc_storage,
+                    slot + 1,
+                    prepare_only,
+                    tensor=b_tensor,
+                    box_dims=(
+                        b_tile_block_k,
+                        b_box_rows,
+                        cfg.block_major_k_tile_slices,
+                        1,
+                    ),
+                    stride_order=(0, 1, 2, 3),
+                    swizzle=b_tma_swizzle,
+                    tma_format=tma_format_b,
+                )
+            elif cutlass.const_expr(cfg.use_tma_oob_opt_b):
+                tma_b_desc = _prepared_tensor_map(
+                    tma_desc_storage,
+                    slot + 1,
+                    prepare_only,
+                    tensor=b_tensor,
+                    box_dims=(b_box_k, b_box_rows, 1, 1),
+                    stride_order=(0, 1, 2, 3),
+                    swizzle=b_tma_swizzle,
+                    tma_format=tma_format_b,
+                )
+            else:
+                tma_b_desc = _prepared_tensor_map(
+                    tma_desc_storage,
+                    slot + 1,
+                    prepare_only,
+                    tensor=b_tensor,
+                    box_dims=(b_box_k, b_box_rows, 1),
+                    stride_order=(0, 1, 2),
+                    swizzle=b_tma_swizzle,
+                    tma_format=tma_format_b,
+                )
 
     # SF TMA descriptors (only for FP4/FP8/CastA with scale factors).
     # E8M0 scale factors are packed 2 per uint16 for TMA transport.
     tma_sfa_desc = None
-    tma_sfb_desc = None
+    tma_sfb_desc = reuse_sfb_desc
     if cutlass.const_expr(cfg.has_scale_factor_a):
         sf_vec_size = cfg.input_sf_block_size_a
         sf_tma_ptr_dtype = cutlass.Uint8
@@ -4402,7 +4564,7 @@ def gemm(
             )
             tma_sfa_desc = _prepared_tensor_map(
                 tma_desc_storage,
-                3,
+                slot + 3,
                 prepare_only,
                 tensor=sfa_tensor,
                 box_dims=(sf_k_per_tile, 1),
@@ -4427,7 +4589,7 @@ def gemm(
                 sfa_outer_tiles = (sfa_outer_rows + 127) // 128
                 tma_sfa_desc = _prepared_tensor_map(
                     tma_desc_storage,
-                    3,
+                    slot + 3,
                     prepare_only,
                     global_address=sfa_ptr.toint(),
                     dtype=cutlass.Uint8,
@@ -4466,7 +4628,7 @@ def gemm(
                 sfa_tensor_fp16 = cute.make_tensor(sfa_ptr_fp16, sfa_layout)
                 tma_sfa_desc = _prepared_tensor_map(
                     tma_desc_storage,
-                    3,
+                    slot + 3,
                     prepare_only,
                     tensor=sfa_tensor_fp16,
                     box_dims=(sfa_dim0, rest_k_per_tile, 1),
@@ -4475,116 +4637,117 @@ def gemm(
                     tma_format=cuda.TensorMapDataFormat.DEFAULT,
                 )
 
-        # SFB descriptor: routed TMA gather4 (2D linear) or regular tiled SF
-        # layout. LDGSTS-routed SFB leaves the descriptor unset.
-        if cutlass.const_expr(uses_routed_sfb_tma_desc(cfg)):
-            # Routed SF storage has one row per input token. Padded output
-            # capacity can exceed this allocation and is not its TMA extent.
-            sf_k_total = ((k // sf_vec_size + 15) // 16) * 16
-            sfb_2d_layout = cute.make_layout(
-                (sf_k_total, num_tokens),
-                stride=(1, sf_k_total),
-            )
-            sfb_tensor = cute.make_tensor(
-                cute.recast_ptr(sfb_ptr, dtype=sf_tma_ptr_dtype), sfb_2d_layout
-            )
-            tma_sfb_desc = _prepared_tensor_map(
-                tma_desc_storage,
-                4,
-                prepare_only,
-                tensor=sfb_tensor,
-                box_dims=(sf_k_per_tile, 1),
-                stride_order=(0, 1),
-                swizzle=routed_sf_swizzle,
-                tma_format=cuda.TensorMapDataFormat.BYTE,
-            )
-        elif cutlass.const_expr(uses_sfb_tma_desc(cfg)):
-            # Tiled SF layout with the same folded-weight/no-L-activation
-            # convention as SFA. Legacy tiled descriptors are rank-3.
-            if cutlass.const_expr(cfg.uses_split_r128c4_sfb_tma_desc):
-                sfb_outer_tiles = (sfb_outer_rows + 127) // 128
-                sfb_tile_outer = (cfg.tile_n + 127) // 128
-                if cutlass.const_expr(cfg.dense_partition_tma_loads):
-                    sfb_tile_outer //= 2
-                sfb_layout = cute.make_layout(
-                    (256, 2, cute.assume(rest_k_blocks, 4), sfb_outer_tiles),
-                    stride=(
-                        1,
-                        256,
-                        512,
-                        cute.assume(512 * rest_k_blocks, 512 * 4),
-                    ),
+        if cutlass.const_expr(not reuse_activation_operands):
+            # SFB descriptor: routed TMA gather4 (2D linear) or regular tiled SF
+            # layout. LDGSTS-routed SFB leaves the descriptor unset.
+            if cutlass.const_expr(uses_routed_sfb_tma_desc(cfg)):
+                # Routed SF storage has one row per input token. Padded output
+                # capacity can exceed this allocation and is not its TMA extent.
+                sf_k_total = ((k // sf_vec_size + 15) // 16) * 16
+                sfb_2d_layout = cute.make_layout(
+                    (sf_k_total, num_tokens),
+                    stride=(1, sf_k_total),
                 )
                 sfb_tensor = cute.make_tensor(
-                    cute.recast_ptr(sfb_ptr, dtype=sf_tma_ptr_dtype),
-                    sfb_layout,
+                    cute.recast_ptr(sfb_ptr, dtype=sf_tma_ptr_dtype), sfb_2d_layout
                 )
                 tma_sfb_desc = _prepared_tensor_map(
                     tma_desc_storage,
-                    4,
+                    slot + 4,
                     prepare_only,
                     tensor=sfb_tensor,
-                    box_dims=(256, 2, rest_k_per_tile, sfb_tile_outer),
-                    stride_order=(0, 1, 2, 3),
-                    swizzle=cuda.TensorMapSwizzle.none,
+                    box_dims=(sf_k_per_tile, 1),
+                    stride_order=(0, 1),
+                    swizzle=routed_sf_swizzle,
                     tma_format=cuda.TensorMapDataFormat.BYTE,
                 )
-            elif cutlass.const_expr(cfg.uses_sfb_8x4_load):
-                sfb_outer_tiles = (sfb_outer_rows + 7) // 8
-                sfb_outer_per_tile = (cfg.tile_n + 7) // 8
-                sfb_layout = cute.make_layout(
-                    (
-                        32,
-                        cute.assume(rest_k_blocks, 4),
-                        sfb_outer_tiles,
-                    ),
-                    stride=(
-                        1,
-                        32,
-                        cute.assume(32 * rest_k_blocks, 32 * 4),
-                    ),
-                )
-                sfb_tensor = cute.make_tensor(
-                    cute.recast_ptr(sfb_ptr, dtype=sf_tma_ptr_dtype),
-                    sfb_layout,
-                )
-                tma_sfb_desc = _prepared_tensor_map(
-                    tma_desc_storage,
-                    4,
-                    prepare_only,
-                    tensor=sfb_tensor,
-                    box_dims=(32, rest_k_per_tile, sfb_outer_per_tile),
-                    stride_order=(0, 1, 2),
-                    swizzle=cuda.TensorMapSwizzle.none,
-                    tma_format=cuda.TensorMapDataFormat.BYTE,
-                )
-            else:
-                sfb_dim0 = cfg.tile_n * k_atoms_per_block // 2
-                sfb_rest_n = sfb_outer_rows // cfg.tile_n
-                sfb_ptr_fp16 = cute.recast_ptr(sfb_ptr, dtype=cutlass.Float16)
-                sfb_layout = cute.make_layout(
-                    (
-                        sfb_dim0,
-                        cute.assume(rest_k_blocks, 4),
-                        sfb_rest_n,
-                    ),
-                    stride=(
-                        1,
-                        sfb_dim0,
-                        cute.assume(sfb_dim0 * rest_k_blocks, sfb_dim0 * 4),
-                    ),
-                )
-                sfb_tensor_fp16 = cute.make_tensor(sfb_ptr_fp16, sfb_layout)
-                tma_sfb_desc = _prepared_tensor_map(
-                    tma_desc_storage,
-                    4,
-                    prepare_only,
-                    tensor=sfb_tensor_fp16,
-                    box_dims=(sfb_dim0, rest_k_per_tile, 1),
-                    stride_order=(0, 1, 2),
-                    swizzle=cuda.TensorMapSwizzle.none,
-                    tma_format=cuda.TensorMapDataFormat.DEFAULT,
-                )
+            elif cutlass.const_expr(uses_sfb_tma_desc(cfg)):
+                # Tiled SF layout with the same folded-weight/no-L-activation
+                # convention as SFA. Legacy tiled descriptors are rank-3.
+                if cutlass.const_expr(cfg.uses_split_r128c4_sfb_tma_desc):
+                    sfb_outer_tiles = (sfb_outer_rows + 127) // 128
+                    sfb_tile_outer = (cfg.tile_n + 127) // 128
+                    if cutlass.const_expr(cfg.dense_partition_tma_loads):
+                        sfb_tile_outer //= 2
+                    sfb_layout = cute.make_layout(
+                        (256, 2, cute.assume(rest_k_blocks, 4), sfb_outer_tiles),
+                        stride=(
+                            1,
+                            256,
+                            512,
+                            cute.assume(512 * rest_k_blocks, 512 * 4),
+                        ),
+                    )
+                    sfb_tensor = cute.make_tensor(
+                        cute.recast_ptr(sfb_ptr, dtype=sf_tma_ptr_dtype),
+                        sfb_layout,
+                    )
+                    tma_sfb_desc = _prepared_tensor_map(
+                        tma_desc_storage,
+                        slot + 4,
+                        prepare_only,
+                        tensor=sfb_tensor,
+                        box_dims=(256, 2, rest_k_per_tile, sfb_tile_outer),
+                        stride_order=(0, 1, 2, 3),
+                        swizzle=cuda.TensorMapSwizzle.none,
+                        tma_format=cuda.TensorMapDataFormat.BYTE,
+                    )
+                elif cutlass.const_expr(cfg.uses_sfb_8x4_load):
+                    sfb_outer_tiles = (sfb_outer_rows + 7) // 8
+                    sfb_outer_per_tile = (cfg.tile_n + 7) // 8
+                    sfb_layout = cute.make_layout(
+                        (
+                            32,
+                            cute.assume(rest_k_blocks, 4),
+                            sfb_outer_tiles,
+                        ),
+                        stride=(
+                            1,
+                            32,
+                            cute.assume(32 * rest_k_blocks, 32 * 4),
+                        ),
+                    )
+                    sfb_tensor = cute.make_tensor(
+                        cute.recast_ptr(sfb_ptr, dtype=sf_tma_ptr_dtype),
+                        sfb_layout,
+                    )
+                    tma_sfb_desc = _prepared_tensor_map(
+                        tma_desc_storage,
+                        slot + 4,
+                        prepare_only,
+                        tensor=sfb_tensor,
+                        box_dims=(32, rest_k_per_tile, sfb_outer_per_tile),
+                        stride_order=(0, 1, 2),
+                        swizzle=cuda.TensorMapSwizzle.none,
+                        tma_format=cuda.TensorMapDataFormat.BYTE,
+                    )
+                else:
+                    sfb_dim0 = cfg.tile_n * k_atoms_per_block // 2
+                    sfb_rest_n = sfb_outer_rows // cfg.tile_n
+                    sfb_ptr_fp16 = cute.recast_ptr(sfb_ptr, dtype=cutlass.Float16)
+                    sfb_layout = cute.make_layout(
+                        (
+                            sfb_dim0,
+                            cute.assume(rest_k_blocks, 4),
+                            sfb_rest_n,
+                        ),
+                        stride=(
+                            1,
+                            sfb_dim0,
+                            cute.assume(sfb_dim0 * rest_k_blocks, sfb_dim0 * 4),
+                        ),
+                    )
+                    sfb_tensor_fp16 = cute.make_tensor(sfb_ptr_fp16, sfb_layout)
+                    tma_sfb_desc = _prepared_tensor_map(
+                        tma_desc_storage,
+                        slot + 4,
+                        prepare_only,
+                        tensor=sfb_tensor_fp16,
+                        box_dims=(sfb_dim0, rest_k_per_tile, 1),
+                        stride_order=(0, 1, 2),
+                        swizzle=cuda.TensorMapSwizzle.none,
+                        tma_format=cuda.TensorMapDataFormat.DEFAULT,
+                    )
 
     # Preferred Y issuers multicast disjoint A rows / SFA K blocks. The
     # 2x1 fallback keeps the full descriptors; both share the same SMEM tile.
@@ -4599,7 +4762,7 @@ def gemm(
         tma_a_partition_desc = _prepared_a_tensor_map(
             cfg,
             tma_desc_storage,
-            5,
+            slot + 5,
             prepare_only,
             tensor=a_tensor,
             box_dims=(a_box_k, cfg.tile_m // partitions, 1),
@@ -4609,7 +4772,7 @@ def gemm(
         )
         tma_sfa_partition_desc = _prepared_tensor_map(
             tma_desc_storage,
-            6,
+            slot + 6,
             prepare_only,
             global_address=sfa_ptr.toint(),
             dtype=cutlass.Uint8,
@@ -4618,52 +4781,6 @@ def gemm(
             global_strides=(16, 32, cute.assume(32 * rest_k_blocks, 128)),
             box_dims=(256, 2, rest_k_per_tile // partitions, 1),
             swizzle=cuda.TensorMapSwizzle.none,
-        )
-
-    # Grid and tile scheduler
-    num_tiles_m = (m + cfg.tile_m - 1) // cfg.tile_m
-    num_tiles_n = (n + cfg.tile_n - 1) // cfg.tile_n
-    launch_num_tiles_m = num_tiles_m
-    launch_num_tiles_n = num_tiles_n
-    if cutlass.const_expr(cfg.use_early_exit):
-        if cutlass.const_expr(cfg.is_swap_ab):
-            launch_num_tiles_n = early_exit_max_token_ctas
-        else:
-            launch_num_tiles_m = early_exit_max_token_ctas
-    block = cfg.warp_layout.threads_per_cta
-    cluster_shape = cfg.preferred_cluster_shape
-    fallback_cluster_shape = cfg.fallback_cluster_shape
-
-    if cutlass.const_expr(cfg.is_static_persistent):
-        tile_sched_params = utils.PersistentTileSchedulerParams(
-            (launch_num_tiles_m, launch_num_tiles_n, 1),
-            cluster_shape,
-            raster_along_m=cfg.raster_along_m,
-            fallback_cluster_shape_mnk=fallback_cluster_shape,
-        )
-        grid = utils.StaticPersistentTileScheduler.get_grid_shape(
-            tile_sched_params, Int32(cfg.static_persistent_clusters)
-        )
-    elif cutlass.const_expr(cfg.is_persistent):
-        tile_sched_params = utils.ClcDynamicPersistentTileSchedulerParams(
-            (launch_num_tiles_m, launch_num_tiles_n, 1),
-            cluster_shape,
-            1,
-            cfg.raster_along_m,
-            fallback_cluster_shape_mnk=fallback_cluster_shape,
-        )
-        grid = utils.ClcDynamicPersistentTileScheduler.get_grid_shape(tile_sched_params)
-    else:
-        # Non-persistent: launch one CTA per logical output tile.
-        tile_sched_params = utils.PersistentTileSchedulerParams(
-            (launch_num_tiles_m, launch_num_tiles_n, 1),
-            cluster_shape,
-            fallback_cluster_shape_mnk=fallback_cluster_shape,
-        )
-        grid = (
-            cute.ceil_div(launch_num_tiles_m, cluster_shape[0]) * cluster_shape[0],
-            cute.ceil_div(launch_num_tiles_n, cluster_shape[1]) * cluster_shape[1],
-            1,
         )
 
     # C output tensor
@@ -4749,7 +4866,7 @@ def gemm(
             if cutlass.const_expr(not cfg.is_swap_ab):
                 tma_c_desc = _prepared_tensor_map(
                     tma_desc_storage,
-                    2,
+                    slot + 2,
                     prepare_only,
                     tensor=c_tensor,
                     box_dims=(128, tma_store_cols),
@@ -4760,7 +4877,7 @@ def gemm(
             elif cutlass.const_expr(cfg.use_tma_oob_opt):
                 tma_c_desc = _prepared_tensor_map(
                     tma_desc_storage,
-                    2,
+                    slot + 2,
                     prepare_only,
                     tensor=c_tensor,
                     box_dims=(cfg.swap_tma_store_rows, tma_store_cols, 1, 1),
@@ -4771,7 +4888,7 @@ def gemm(
             else:
                 tma_c_desc = _prepared_tensor_map(
                     tma_desc_storage,
-                    2,
+                    slot + 2,
                     prepare_only,
                     tensor=c_tensor,
                     box_dims=(cfg.swap_tma_store_rows, tma_store_cols),
@@ -4800,7 +4917,7 @@ def gemm(
             if cutlass.const_expr(cfg.use_tma_oob_opt):
                 tma_c_desc = _prepared_tensor_map(
                     tma_desc_storage,
-                    2,
+                    slot + 2,
                     prepare_only,
                     tensor=c_tensor,
                     box_dims=(cfg.swap_tma_store_rows, tma_store_cols, 1, 1),
@@ -4811,7 +4928,7 @@ def gemm(
             else:
                 tma_c_desc = _prepared_tensor_map(
                     tma_desc_storage,
-                    2,
+                    slot + 2,
                     prepare_only,
                     tensor=c_tensor,
                     box_dims=(cfg.swap_tma_store_rows, tma_store_cols),
@@ -4827,7 +4944,7 @@ def gemm(
             tma_c_swizzle = _tma_swizzle_for_fastest_dim_bytes(cfg.c_tma_swizzle_bytes)
             tma_c_desc = _prepared_tensor_map(
                 tma_desc_storage,
-                2,
+                slot + 2,
                 prepare_only,
                 tensor=c_tensor,
                 box_dims=(128, tma_store_cols),
@@ -4882,6 +4999,205 @@ def gemm(
         ),
         sf_c_layout,
     )
+
+    return _OperandDescs(
+        tma_a_desc,
+        tma_b_desc,
+        tma_sfa_desc,
+        tma_sfb_desc,
+        tma_c_desc,
+        c_tensor,
+        sf_c_tensor,
+        tma_a_partition_desc,
+        tma_sfa_partition_desc,
+    )
+
+
+@cute.jit
+def gemm(
+    a_raw_ptr: cute.Pointer,
+    b_raw_ptr: cute.Pointer,
+    sfa_raw_ptr: cute.Pointer,
+    sfb_raw_ptr: cute.Pointer,
+    c_raw_ptr: cute.Pointer,
+    sf_c_raw_ptr: cute.Pointer,
+    tile_idx_raw_ptr: cute.Pointer,
+    route_map_raw_ptr: cute.Pointer,  # Int32 route map (gather only)
+    mn_limit_raw_ptr: cute.Pointer,  # Int32 per-tile mn limit (gather only)
+    num_non_exiting_ctas_raw_ptr: cute.Pointer,  # Int32 scalar for early exit
+    total_num_padded_tokens_raw_ptr: cute.Pointer,  # Int32 scalar for routed token stride
+    act_raw_ptr: cute.Pointer,  # BF16 activation ptr (gather only)
+    per_token_sf_a_raw_ptr: cute.Pointer,
+    per_token_sf_b_raw_ptr: cute.Pointer,
+    bias_raw_ptr,
+    scale_c_raw_ptr,
+    scale_gate_raw_ptr,
+    gemm1_alpha_raw_ptr,
+    gemm1_beta_raw_ptr,
+    gemm1_clamp_limit_raw_ptr,
+    finalize_out_raw_ptr: cute.Pointer,  # MoE output (fused finalize only)
+    expanded_idx_raw_ptr: cute.Pointer,  # Int32 expanded-to-permuted map (fused finalize)
+    expert_weights_raw_ptr: cute.Pointer,  # routing weights (fused finalize only)
+    finalize_scale_raw_ptr,
+    finalize_route_raw_ptr,
+    problem_size: tuple,
+    early_exit_max_token_ctas: cutlass.Int32,
+    c_row_stride: cutlass.Int32,
+    sf_c_m_offset: cutlass.Int32,
+    side1_a_raw_ptr: Optional[cute.Pointer],
+    side1_b_raw_ptr: Optional[cute.Pointer],
+    side1_sfa_raw_ptr: Optional[cute.Pointer],
+    side1_sfb_raw_ptr: Optional[cute.Pointer],
+    side1_c_raw_ptr: Optional[cute.Pointer],
+    side1_sf_c_raw_ptr: Optional[cute.Pointer],
+    side1_sf_c_m_offset: cutlass.Int32,
+    locality_counter0_raw_ptr: Optional[cute.Pointer],
+    locality_counter1_raw_ptr: Optional[cute.Pointer],
+    num_persistent_clusters: cutlass.Int32,
+    cfg: cutlass.Constexpr[BatchedGemmConfig],
+    stream,
+    tma_desc_storage=None,
+    prepare_only: cutlass.Constexpr = False,
+):
+    """Prepare workspace descriptors or launch with already prepared descriptors."""
+    m, n, k, num_experts_dim, num_tokens = problem_size
+    compute_warp_layout(cfg)
+    validate_config(cfg, problem_mnk=(m, n, k))
+
+    # Typed pointers passed from host-side make_ptr (cute.runtime.make_ptr)
+    a_ptr = a_raw_ptr
+    b_ptr = b_raw_ptr
+    sfa_ptr = sfa_raw_ptr
+    sfb_ptr = sfb_raw_ptr
+    per_token_sf_a_ptr = per_token_sf_a_raw_ptr
+    per_token_sf_b_ptr = per_token_sf_b_raw_ptr
+
+    (
+        tma_a_desc,
+        tma_b_desc,
+        tma_sfa_desc,
+        tma_sfb_desc,
+        tma_c_desc,
+        c_tensor,
+        sf_c_tensor,
+        tma_a_partition_desc,
+        tma_sfa_partition_desc,
+    ) = _make_operand_descs(
+        a_raw_ptr=a_ptr,
+        b_raw_ptr=b_ptr,
+        sfa_raw_ptr=sfa_ptr,
+        sfb_raw_ptr=sfb_ptr,
+        c_raw_ptr=c_raw_ptr,
+        sf_c_raw_ptr=sf_c_raw_ptr,
+        m=m,
+        n=n,
+        k=k,
+        num_experts_dim=num_experts_dim,
+        num_tokens=num_tokens,
+        c_row_stride=c_row_stride,
+        cfg=cfg,
+        tma_desc_storage=tma_desc_storage,
+        prepare_only=prepare_only,
+        side=0,
+    )
+
+    # Grid and tile scheduler
+    num_tiles_m = (m + cfg.tile_m - 1) // cfg.tile_m
+    num_tiles_n = (n + cfg.tile_n - 1) // cfg.tile_n
+    launch_num_tiles_m = num_tiles_m
+    launch_num_tiles_n = num_tiles_n
+    if cutlass.const_expr(cfg.use_early_exit):
+        if cutlass.const_expr(cfg.is_swap_ab):
+            launch_num_tiles_n = early_exit_max_token_ctas
+        else:
+            launch_num_tiles_m = early_exit_max_token_ctas
+    block = cfg.warp_layout.threads_per_cta
+    cluster_shape = cfg.preferred_cluster_shape
+    fallback_cluster_shape = cfg.fallback_cluster_shape
+
+    if cutlass.const_expr(cfg.is_static_persistent):
+        tile_sched_params = utils.PersistentTileSchedulerParams(
+            (launch_num_tiles_m, launch_num_tiles_n, 1),
+            cluster_shape,
+            raster_along_m=cfg.raster_along_m,
+            fallback_cluster_shape_mnk=fallback_cluster_shape,
+        )
+        grid = utils.StaticPersistentTileScheduler.get_grid_shape(
+            tile_sched_params, Int32(cfg.static_persistent_clusters)
+        )
+    elif cutlass.const_expr(cfg.is_persistent):
+        tile_sched_params = utils.ClcDynamicPersistentTileSchedulerParams(
+            (launch_num_tiles_m, launch_num_tiles_n, 1),
+            cluster_shape,
+            1,
+            cfg.raster_along_m,
+            fallback_cluster_shape_mnk=fallback_cluster_shape,
+        )
+        if cutlass.const_expr(cfg.uses_locality_split):
+            clusters_per_side = cute.ceil_div(
+                launch_num_tiles_m, cluster_shape[0]
+            ) * cute.ceil_div(launch_num_tiles_n, cluster_shape[1])
+            grid = (
+                cluster_shape[0],
+                cluster_shape[1],
+                min(num_persistent_clusters, Int32(2) * clusters_per_side),
+            )
+        else:
+            grid = utils.ClcDynamicPersistentTileScheduler.get_grid_shape(
+                tile_sched_params
+            )
+    else:
+        # Non-persistent: launch one CTA per logical output tile.
+        tile_sched_params = utils.PersistentTileSchedulerParams(
+            (launch_num_tiles_m, launch_num_tiles_n, 1),
+            cluster_shape,
+            fallback_cluster_shape_mnk=fallback_cluster_shape,
+        )
+        grid = (
+            cute.ceil_div(launch_num_tiles_m, cluster_shape[0]) * cluster_shape[0],
+            cute.ceil_div(launch_num_tiles_n, cluster_shape[1]) * cluster_shape[1],
+            1,
+        )
+
+    side1_tma_a_desc = None
+    side1_tma_b_desc = None
+    side1_tma_sfa_desc = None
+    side1_tma_sfb_desc = None
+    side1_tma_c_desc = None
+    side1_c_tensor = None
+    side1_sf_c_tensor = None
+    if cutlass.const_expr(cfg.uses_locality_split):
+        (
+            side1_tma_a_desc,
+            side1_tma_b_desc,
+            side1_tma_sfa_desc,
+            side1_tma_sfb_desc,
+            side1_tma_c_desc,
+            side1_c_tensor,
+            side1_sf_c_tensor,
+            _,
+            _,
+        ) = _make_operand_descs(
+            a_raw_ptr=side1_a_raw_ptr,
+            b_raw_ptr=side1_b_raw_ptr,
+            sfa_raw_ptr=side1_sfa_raw_ptr,
+            sfb_raw_ptr=side1_sfb_raw_ptr,
+            c_raw_ptr=side1_c_raw_ptr,
+            sf_c_raw_ptr=side1_sf_c_raw_ptr,
+            m=m,
+            n=n,
+            k=k,
+            num_experts_dim=num_experts_dim,
+            num_tokens=num_tokens,
+            c_row_stride=c_row_stride,
+            cfg=cfg,
+            tma_desc_storage=tma_desc_storage,
+            prepare_only=prepare_only,
+            side=1,
+            reuse_b_desc=tma_b_desc,
+            reuse_sfb_desc=tma_sfb_desc,
+            reuse_activation_operands=not cfg.splits_activation_operands,
+        )
 
     bias_layout = cute.make_layout(
         (cute.assume(m, 32), num_experts_dim),
@@ -5043,6 +5359,26 @@ def gemm(
         expanded_layout = cute.make_layout((1,), stride=(1,))
     expanded_idx_tensor = cute.make_tensor(expanded_idx_raw_ptr, expanded_layout)
     expert_weights_tensor = cute.make_tensor(expert_weights_raw_ptr, expanded_layout)
+    locality_counter0_tensor = None
+    locality_counter1_tensor = None
+    locality_tile_divisor = None
+    if cutlass.const_expr(cfg.uses_locality_split and cfg.raster_along_m):
+        # Encode once on the host so each claim decodes with a multiply.
+        locality_tile_divisor = cute.FastDivmodDivisor(
+            tile_sched_params.problem_layout_ncluster_mnl.shape[0]
+        )
+    if cutlass.const_expr(cfg.uses_locality_split):
+        assert locality_counter0_raw_ptr is not None
+        assert locality_counter1_raw_ptr is not None
+        counter_layout = cute.make_layout((1,), stride=(1,))
+        locality_counter0_tensor = cute.make_tensor(
+            cute.recast_ptr(locality_counter0_raw_ptr, dtype=cutlass.Int32),
+            counter_layout,
+        )
+        locality_counter1_tensor = cute.make_tensor(
+            cute.recast_ptr(locality_counter1_raw_ptr, dtype=cutlass.Int32),
+            counter_layout,
+        )
 
     if cutlass.const_expr(prepare_only):
         return
@@ -5055,6 +5391,16 @@ def gemm(
         tma_sfb_desc,
         c_tensor,
         sf_c_tensor,
+        side1_tma_a_desc,
+        side1_tma_b_desc,
+        side1_tma_c_desc,
+        side1_tma_sfa_desc,
+        side1_tma_sfb_desc,
+        side1_c_tensor,
+        side1_sf_c_tensor,
+        locality_counter0_tensor,
+        locality_counter1_tensor,
+        locality_tile_divisor,
         bias_tensor,
         scale_c_tensor,
         scale_gate_tensor,
@@ -5080,6 +5426,7 @@ def gemm(
         m,
         c_row_stride,
         sf_c_m_offset,
+        side1_sf_c_m_offset,
         n,
         k,
         num_tokens,

@@ -70,6 +70,14 @@ def nonnegative_mod(value, divisor: int):
     return value % Int32(divisor)
 
 
+def nonnegative_gap_to_multiple(value, divisor: int):
+    """Distance from a nonnegative index up to the next multiple of a positive constant."""
+
+    if divisor > 0 and divisor & (divisor - 1) == 0:
+        return (Int32(0) - value) & Int32(divisor - 1)
+    return nonnegative_div(value + Int32(divisor - 1), divisor) * Int32(divisor) - value
+
+
 Constexpr = cutlass.Constexpr
 
 
