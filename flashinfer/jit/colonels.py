@@ -11,7 +11,7 @@ from .utils import write_if_different
 
 @cache
 def gen_colonels_module(variant, parameters, activation, arch):
-    """Compile one tile family; K, N and Blackwell pipeline depth remain dynamic."""
+    """Compile one tile family with runtime K, N and GEMM pipeline depth."""
     if activation not in (0, 1, 2):
         raise ValueError("Unknown Colonels activation")
     if variant.startswith("w8a8") and activation != 0:
@@ -61,16 +61,19 @@ def gen_colonels_module(variant, parameters, activation, arch):
 
 def gen_colonels_aot_modules(arch):
     """Prebuild the complete configuration catalogue for the architecture."""
+    from ..fused_moe.api import ClampedReLU2, ReLU2, SwiGLU
+    from ..fused_moe.backends.colonels.activations import activation_kind
     from ..fused_moe.backends.colonels.tactics import get_colonels_tactics
 
     modules = {}
     for fp8 in (False, True) if arch == 90 else (False,):
-        for tactic in get_colonels_tactics(arch, fp8=fp8):
-            for activation in (0,) if fp8 else (0, 1, 2):
-                spec = gen_colonels_module(
-                    tactic.variant, tactic.compilation_parameters(), activation, arch
+        for activation in (SwiGLU(),) if fp8 else (SwiGLU(), ReLU2(), ClampedReLU2()):
+            kind = activation_kind(activation)
+            for tactic in get_colonels_tactics(arch, fp8=fp8, activation=activation):
+                key = (
+                    tactic.variant,
+                    tactic.compilation_parameters(gated=activation.is_gated),
+                    kind,
                 )
-                modules[
-                    (tactic.variant, tactic.compilation_parameters(), activation)
-                ] = spec
+                modules[key] = gen_colonels_module(*key, arch)
     return list(modules.values())

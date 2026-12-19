@@ -1,5 +1,3 @@
-from math import gcd
-
 import torch
 
 from ...api import SwiGLU
@@ -25,8 +23,10 @@ def interleave_gate_up(tensor, rep):
 
 def block_weights(weight):
     e, n, k = weight.shape
-    # Narrow GEMV-only shapes use the largest K block that divides the width.
-    block_k = gcd(k, 64)
+    # GEMV stages narrow intermediate tails from a row-major descriptor.
+    block_k = 64
+    if k % block_k:
+        return weight.contiguous()
     return (
         weight.reshape(e, n, k // block_k, block_k)
         .permute(0, 2, 1, 3)
@@ -64,7 +64,7 @@ def prepare_weights(
     if min(num_local_experts, hidden_size, intermediate_size) <= 0:
         raise ValueError("Expert and weight dimensions must be positive")
     rows = intermediate_size * (2 if activation.is_gated else 1)
-    if hidden_size % (256 if fp8 else 128) or rows % (256 if fp8 else 16):
+    if hidden_size % (256 if fp8 else 64) or rows % (256 if fp8 else 16):
         raise ValueError(
             "Colonels weights do not meet hidden/intermediate alignment requirements"
         )
@@ -150,4 +150,5 @@ def prepare_activations(x):
     blocks = x.float().reshape(x.shape[0], x.shape[1] // 128, 128)
     scales = blocks.abs().amax(dim=-1).clamp_min(1e-4) / 448.0
     q = (blocks / scales.unsqueeze(-1)).clamp(-448, 448).reshape(x.shape)
-    return q.to(torch.float8_e4m3fn), scales.T.contiguous()
+    # Expose [H/128, M] as a view so the kernel can reuse token-major storage.
+    return q.to(torch.float8_e4m3fn), scales.T
