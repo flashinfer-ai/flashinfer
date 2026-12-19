@@ -253,7 +253,8 @@ def test_bmm_fp8_heuristic_gates_cudnn_on_sm12x_without_override_shape(monkeypat
 
 def test_cudnn_fp8_tuning_shares_one_all_plans_graph(monkeypatch):
     """Tuning enumerates and times cuDNN tactics on one policy=ALL graph per
-    (n, k, dtypes); serving builds only the winner at the bucket's cache_m."""
+    (n, k, dtypes) and M tier; serving builds only the winner at the bucket's
+    cache_m."""
     cc = get_compute_capability(torch.device(device="cuda"))
     cc = cc[0] * 10 + cc[1]
     if not bmm_fp8.is_backend_supported("cudnn", cc):
@@ -288,7 +289,10 @@ def test_cudnn_fp8_tuning_shares_one_all_plans_graph(monkeypatch):
     with autotune(tune_mode=True):
         run(256)  # tunes every bucket up to 256
     all_plans = {cache_m for cache_m, tactic in builds if tactic == 0}
-    assert all_plans == {gemm_base._OVERRIDE_SHAPE_CACHE_M}
+    assert all_plans == {
+        *gemm_base._CUDNN_SHARED_CACHE_M_TIERS,
+        gemm_base._OVERRIDE_SHAPE_CACHE_M,
+    }
 
     builds.clear()
     run(100)  # bucket 128: built for the tuned winner only
