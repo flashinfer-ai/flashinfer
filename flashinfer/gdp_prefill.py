@@ -516,8 +516,8 @@ def chunk_gated_delta_product(
         checkpoints. With three updates per token, use 192 to save every
         64 real tokens. Cake supports dense FP32 recurrent state on SM100,
         SM103 and SM107. Long single-sequence, 40-head calls saving FP32
-        states after every 64 tokens can use a parallel prefix scan on SM103
-        and SM107. Other calls use the regular split kernel.
+        states after every 64 tokens can use a parallel prefix scan on SM100,
+        SM103 and SM107. Other calls use the regular split kernel.
     checkpoint_after_block : bool
         For a sequence of ``L`` expanded updates, save after each complete
         interval (positions ``C, 2*C, ..., floor(L/C)*C``) when true.
